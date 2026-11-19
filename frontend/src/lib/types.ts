@@ -493,3 +493,42 @@ export interface SectorWaterFact {
   trade_date: string | null;
   boards: SectorWaterRow[];
 }
+
+export interface AuctionRow {
+  code: string;
+  name: string | null;
+  auction_price: string | null;
+  prev_close: string | null;
+  change_pct: string | null;
+  limit_up: string | null;
+  is_limit: boolean;
+  auction_volume: number | null;
+  auction_amount: string | null;
+  match_ratio: string | null;
+  captured_at: string | null;
+}
+
+export interface AuctionSummary {
+  count: number;
+  counts: {
+    up5: number;
+    up3: number;
+    up0: number;
+    flat: number;
+    down0: number;
+    down3: number;
+    down5: number;
+  };
+  avg_pct: number | null;
+  amount: string;
+  snapshot_rows: number;
+  is_snapshot: boolean;
+  limit_count: number;
+  up_ratio: number;
+}
+
+export interface AuctionBoardFact {
+  trade_date: string | null;
+  summary: AuctionSummary;
+  rows: AuctionRow[];
+}

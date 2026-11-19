@@ -188,6 +188,13 @@ async def get_news(request: Request, limit: int = 30, source: str | None = None)
     return api_ok(result.to_dict())
 
 
+@router.get("/auction-board")
+async def get_auction_board(request: Request, trade_date: DateQuery = None, limit: int = 500):
+    """集合竞价全表 + 强弱分布（竞价额降序）。"""
+    result = await _container(request).get_auction_board.execute(trade_date=trade_date, limit=limit)
+    return api_ok(result.to_dict())
+
+
 @router.get("/auction")
 async def get_auction(request: Request, trade_date: DateQuery = None, limit: int = 50):
     """集合竞价榜：竞价额前 N（默认最近一天）。"""

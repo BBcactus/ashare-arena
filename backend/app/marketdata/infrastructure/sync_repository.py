@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1097,6 +1097,33 @@ class SqlSyncRepository:
                 for row in rows
             ],
         }
+
+    async def auction_board(self, *, trade_date: date | None, limit: int = 500) -> dict:
+        """竞价榜：当日全表（按竞价额降序），昨收缺失时用前一根日线收盘回填。"""
+        day = trade_date or await self._session.scalar(select(func.max(AuctionDaily.trade_date)))
+        if day is None:
+            return {"trade_date": None, "rows": []}
+        sql = text(
+            """
+            select a.code, s.name, a.trade_date, a.auction_price, a.auction_volume,
+                   a.auction_amount, a.match_ratio, coalesce(a.prev_close, k.close) as prev_close,
+                   a.limit_up, a.is_limit, a.captured_at
+              from auction_daily a
+              left join securities s on s.code = a.code
+              left join lateral (
+                    select k.close
+                      from kline_daily k
+                     where k.code = a.code and k.trade_date < a.trade_date
+                     order by k.trade_date desc
+                     limit 1
+              ) k on true
+             where a.trade_date = :day
+             order by a.auction_amount desc nulls last, a.code
+             limit :limit
+            """
+        )
+        rows = (await self._session.execute(sql, {"day": day, "limit": limit})).mappings().all()
+        return {"trade_date": day, "rows": [dict(row) for row in rows]}
 
     async def commit(self) -> None:
         await self._session.commit()

@@ -12,6 +12,7 @@ import httpx
 from app.core.config import Settings
 from app.marketdata.application.board_history import (
     GetAuction,
+    GetAuctionBoard,
     GetBoardHistory,
     GetNews,
     GetSealDay,
@@ -196,6 +197,7 @@ class MarketDataContainer:
         self.get_sector_water = GetSectorWater(market_repo_scope)
         self.get_news = GetNews(market_repo_scope)
         self.get_auction = GetAuction(market_repo_scope)
+        self.get_auction_board = GetAuctionBoard(market_repo_scope)
         self.get_stock_profile = GetStockProfile(
             self.quote_port,
             self.eastmoney,

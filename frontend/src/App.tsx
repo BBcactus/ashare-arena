@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes } from "react-router-dom";
 import { AppLayout } from "@/components/layout/app-layout";
+import { AuctionPage } from "@/pages/AuctionPage"
 import { ArenaPage } from "@/pages/ArenaPage";
 import { ChatPage } from "@/pages/ChatPage";
 import { DragonTigerPage } from "@/pages/DragonTigerPage";
@@ -23,6 +24,7 @@ export default function App() {
         <Route path="/market/limit-up" element={<LimitUpPage />} />
         <Route path="/market/dragon-tiger" element={<DragonTigerPage />} />
         <Route path="/market/sectors" element={<SectorsPage />} />
+        <Route path="/market/auction" element={<AuctionPage />} />
         <Route path="/watchlist" element={<WatchlistPage />} />
         <Route path="/arena" element={<ArenaPage />} />
         <Route path="/me" element={<MePage />} />

@@ -14,6 +14,7 @@ import type {
   KlineFact,
   StockProfileFact,
   LadderFact,
+  AuctionBoardFact,
   PoolFact,
   SealFact,
   SectorWaterFact,
@@ -105,6 +106,15 @@ export function useSectorWater(kind = "industry", limit = 8) {
     queryFn: () =>
       apiGet<ToolResult<SectorWaterFact>>("/market/sector-water", { kind, limit }),
     refetchInterval: 60000,
+  });
+}
+
+/** 集合竞价全表：30s 刷新（盘后读库稳定）。 */
+export function useAuctionBoard(limit = 500) {
+  return useQuery({
+    queryKey: ["market", "auction-board", limit],
+    queryFn: () => apiGet<ToolResult<AuctionBoardFact>>("/market/auction-board", { limit }),
+    refetchInterval: 30000,
   });
 }
 

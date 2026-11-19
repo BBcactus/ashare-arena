@@ -7,9 +7,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
+from decimal import Decimal
 
 from app.shared.kernel.result import ToolResult, jsonable
 from app.shared.kernel.time import now_utc
+from app.shared.kernel.trading_rules import limit_prices
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
 
@@ -148,3 +150,98 @@ class GetAuction:
         if not fact.get("rows"):
             return ToolResult.missing("auction.empty", as_of=now_utc())
         return ToolResult.ok_result(fact, as_of=now_utc())
+
+
+def _bucket(pct: float | None) -> str:
+    if pct is None:
+        return "flat"
+    if pct > 0.05:
+        return "up5"
+    if pct > 0.03:
+        return "up3"
+    if pct > 0:
+        return "up0"
+    if pct == 0:
+        return "flat"
+    if pct >= -0.03:
+        return "down0"
+    if pct >= -0.05:
+        return "down3"
+    return "down5"
+
+
+class GetAuctionBoard:
+    """集合竞价全表 + 强弱分布（读本地库，昨收缺失时用前一根日线回填）。"""
+
+    def __init__(self, repo_scope: RepoScope) -> None:
+        self._repo_scope = repo_scope
+
+    async def execute(self, *, trade_date=None, limit: int = 500) -> ToolResult:
+        async with self._repo_scope() as repo:
+            raw = await repo.auction_board(trade_date=trade_date, limit=6000)
+        rows = raw.get("rows") or []
+        if not rows:
+            return ToolResult.missing("auction.empty", as_of=now_utc())
+
+        counts = {"up5": 0, "up3": 0, "up0": 0, "flat": 0, "down0": 0, "down3": 0, "down5": 0}
+        pcts: list[float] = []
+        total_amount = Decimal(0)
+        snapshot = 0
+        limit_count = 0
+        enriched: list[dict] = []
+        for row in rows:
+            price = row.get("auction_price")
+            prev_close = row.get("prev_close")
+            change_pct = row.get("change_pct")
+            if change_pct is None and price and prev_close:
+                change_pct = (Decimal(price) / Decimal(prev_close) - 1).quantize(Decimal("0.0001"))
+            limit_up = row.get("limit_up")
+            if limit_up is None and prev_close:
+                limit_up = limit_prices(Decimal(prev_close), row["code"], row.get("name"))[0]
+            is_limit = bool(price and limit_up and Decimal(price) >= Decimal(limit_up))
+            amount = row.get("auction_amount")
+            if amount is not None:
+                total_amount += Decimal(amount)
+                snapshot += 1
+            if is_limit:
+                limit_count += 1
+            pct_value = float(change_pct) if change_pct is not None else None
+            if pct_value is not None:
+                pcts.append(pct_value)
+            counts[_bucket(pct_value)] += 1
+            enriched.append(
+                {
+                    "code": row["code"],
+                    "name": row.get("name"),
+                    "auction_price": price,
+                    "prev_close": prev_close,
+                    "change_pct": change_pct,
+                    "limit_up": limit_up,
+                    "is_limit": is_limit,
+                    "auction_volume": row.get("auction_volume"),
+                    "auction_amount": amount,
+                    "match_ratio": row.get("match_ratio"),
+                    "captured_at": row.get("captured_at"),
+                }
+            )
+        summary = {
+            "count": len(enriched),
+            "counts": counts,
+            "avg_pct": round(sum(pcts) / len(pcts), 4) if pcts else None,
+            "amount": total_amount,
+            "snapshot_rows": snapshot,
+            "is_snapshot": snapshot > 0,
+            "limit_count": limit_count,
+            "up_ratio": round(
+                (counts["up5"] + counts["up3"] + counts["up0"]) / len(enriched), 4
+            ),
+        }
+        return ToolResult.ok_result(
+            {
+                "trade_date": raw["trade_date"],
+                "summary": summary,
+                "rows": enriched[: max(limit, 1)],
+            },
+            as_of=now_utc(),
+            evidence="auction_daily",
+        )
