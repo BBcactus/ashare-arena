@@ -81,6 +81,7 @@ cd backend
 python -m venv .venv && .\.venv\Scripts\activate
 pip install -e ".[dev]"
 copy .env.example .env    # 把 CHANGE_ME 换成本机真实密码（PG / Redis 各一套）
+alembic upgrade head      # 建表（迁移集中在 backend/alembic，URL 取自 .env）
 uvicorn app.main:app --reload --port 8700
 
 # 2. 前端

@@ -29,6 +29,10 @@ redis:7（队列 wake_queue / 缓存 / 租约）
 > 各常驻进程职责见 `collection-schedule.md` §一。单实例进程靠 `pg_try_advisory_lock` 保证（拿不到锁就退出，等下一轮拉起）。
 
 > **本地开发不走容器**：WSL（Ubuntu-24.04）里已有 PostgreSQL 16（127.0.0.1:5432，库 `ashare_arena` / 角色 `ashare_arena_app`）+ Redis 7（127.0.0.1:6379，带 requirepass），两者靠 `/etc/rc2.d` 随发行版启动，连接串只写 `backend/.env`。`docker/docker-compose.yml` 的宿主机端口已改为 15432 / 16379（`POSTGRES_PORT` / `REDIS_PORT` 可覆盖），两套可并存但凭据不通用。
+>
+> **迁移**：`cd backend && alembic upgrade head`。迁移集中在 `backend/alembic`，URL 由 `alembic/env.py` 从 `settings.database_url` 读（只装 asyncpg，走异步引擎），迁移文件里不出现凭据。两处坑：`alembic.ini` 必须保持纯 ASCII（Windows 中文 locale 是 GBK，非 ASCII 注释会让它 `UnicodeDecodeError`）；新增领域模型后要登记进 `app/shared/infra/db.py` 的 `import_all_models()`，否则 autogenerate 会漏表。
+>
+> **历史数据回填**：`backend/scripts/import_longtou.sh` 把同机 `longtou` 库里的行情历史灌进本库（`kline_daily` 1800 万行 / 90 年代至今、`index_kline` 6 条指数、涨跌停池、板块水位、竞价、资讯），省掉重新向东财拉历史。跑法：`wsl.exe -d Ubuntu-24.04 -u root bash /mnt/d/projects/ashare-arena/backend/scripts/import_longtou.sh`（两边都走 `runuser -u postgres` 的 peer 认证，脚本内无口令）。每张表先 `TRUNCATE` 再灌，可重跑。口径转换写在脚本注释里，三条要点：价格用源侧前复权主列（源侧 `hfq_*` 后复权列与 `raw_*` 日收益对不上，不可信）、`volume` 由「手」×100 转「股」、`change_pct` 由百分数 ÷100 转小数。**已回填结果**：`kline_daily` 17,727,462 行（1990-12-19..2026-11-19，5,926 只）、`index_kline` 29,572、`securities` 5,927、`zt_pool` 1,425、`zb_pool` 708、`dt_pool` 592、`sector_daily` 159,541、`auction_daily` 43,671、`news` 15,909 —— 前七项与源库对得上；`kline_daily` 比源库少 649,294 行是**主动过滤**的停牌占位行（`close<=0`，源侧用 0 价表示停牌）。已知源侧瑕疵保持原样不修正：早期（1992-2011）前复权序列在价格趋零处算出失真涨跌幅（如 600258 2000-06-01 源值 27225%，共 100 行 `|change_pct|>20`）；`auction_daily.match_ratio` 少数 >1 是停牌股集合竞价量超前一交易日全天成交额所致。`news` 比勘察时多 32 行是源库仍在实时采集。
 
 ## 三、容器化（docker-compose 扩展）
 

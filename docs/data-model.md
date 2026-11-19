@@ -4,9 +4,13 @@
 
 ## 约定
 
-- 主键统一 `id bigint`（自增）；业务幂等键用 `UNIQUE`。
+- 主键默认 `id bigint`（自增）；业务幂等键用 `UNIQUE`。
+  **例外**：时序大表（`kline_daily` / `index_kline` / `quote_tick` / `quote_book` / `zt_pool` / `zb_pool` / `dt_pool` / `auction_daily` / `sector_daily`）直接用业务唯一键做**复合主键**，不加 `id`——
+  `kline_daily` 单表 1800 万行级、`quote_tick` 每天 500 万行，多一个 `id` 代理主键就多养一棵同量级索引 + 每行 8 字节，纯浪费。事件流类（`event` / `audit_log` / `wake_queue` / `run_record`）保留 `id`，因为消费方按自增序做游标翻页。
 - 时间戳 `timestamptz`；「事实时点」用 `as_of`、「入库时点」用 `ingested_at`（见 `time-semantics.md`）。
 - 金额 `Decimal(18,2)`（按分 ROUND_HALF_UP）；价格 `Decimal(10,3)`；数量 `int`（股）；比例 `Decimal(5,4)`（20% = 0.2000）。
+  **涨跌幅 `change_pct` 一律存小数**（+9.99% → `0.0999`），不存百分数；数据源给的是百分数时先 ÷100。
+  列宽取 `Decimal(7,4)` 而非 `(5,4)`：新股首日有 +1800%（`18.0000`）这种真值，`(5,4)` 会溢出。
 - 扩展内容一律 `jsonb`，不放独立列。
 - 写操作表带 `trace_id`（可观测性），audit_log 记录所有写。
 
@@ -27,11 +31,11 @@ status          text        -- active/delisted
 ```
 code            text
 trade_date      date
-open/high/low/close  Decimal(10,3)
-volume          bigint      -- 股
-amount          Decimal(18,2)
-change_pct      Decimal(7,4)
-UNIQUE(code, trade_date)
+open/high/low/close  Decimal(10,3)   -- 前复权（东财 fqt=1 口径）
+volume          bigint      -- 股（数据源多给「手」，入库前 ×100）
+amount          Decimal(18,2) NULL   -- 90 年代早期个别行源侧就没有成交额 → NULL，不填 0
+change_pct      Decimal(7,4)         -- 小数口径，0.0999 = +9.99%
+PK(code, trade_date)                 -- 时序大表用自然复合主键，见 §约定
 ```
 
 ### index_kline（指数日线，与个股分表，000001 撞号）

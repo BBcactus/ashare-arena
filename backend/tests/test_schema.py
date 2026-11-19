@@ -1,0 +1,123 @@
+"""表结构契约测试：ORM 模型必须与 `docs/data-model.md` 的口径一致。
+
+不连库：只校验 `Base.metadata`，所以能在 CI 里裸跑；连库的迁移校验用 `alembic check`。
+"""
+from __future__ import annotations
+
+from sqlalchemy import Numeric
+
+from app.shared.infra.db import Base, import_all_models
+
+import_all_models()
+
+EXPECTED_TABLES = {
+    # 横切
+    "audit_log",
+    "config",
+    # 事件中枢
+    "event",
+    "wake_policy",
+    "wake_queue",
+    "run_record",
+    # marketdata
+    "securities",
+    "kline_daily",
+    "index_kline",
+    "quote_tick",
+    "quote_book",
+    "zt_pool",
+    "zb_pool",
+    "dt_pool",
+    "sector_daily",
+    "news",
+    "auction_daily",
+}
+
+# 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
+MARKETDATA_TABLES = EXPECTED_TABLES - {
+    "audit_log",
+    "config",
+    "event",
+    "wake_policy",
+    "wake_queue",
+    "run_record",
+}
+
+
+def test_all_tables_registered() -> None:
+    assert set(Base.metadata.tables) == EXPECTED_TABLES
+
+
+def test_marketdata_tables_carry_ingested_at() -> None:
+    missing = [
+        name
+        for name in MARKETDATA_TABLES
+        if "ingested_at" not in Base.metadata.tables[name].c
+    ]
+    assert missing == [], f"缺少 ingested_at：{missing}"
+
+
+def test_precision_convention() -> None:
+    kline = Base.metadata.tables["kline_daily"].c
+    assert (kline["open"].type.precision, kline["open"].type.scale) == (10, 3)  # 价格
+    assert (kline["amount"].type.precision, kline["amount"].type.scale) == (18, 2)  # 金额
+    assert (kline["change_pct"].type.precision, kline["change_pct"].type.scale) == (7, 4)
+    assert isinstance(kline["open"].type, Numeric)
+
+
+def test_event_dedupe_key_is_unique() -> None:
+    event = Base.metadata.tables["event"]
+    uniques = {
+        tuple(sorted(c.name for c in constraint.columns))
+        for constraint in event.constraints
+        if constraint.__class__.__name__ == "UniqueConstraint"
+    }
+    assert ("dedupe_key",) in uniques
+
+
+def test_timestamps_are_timezone_aware() -> None:
+    for table in Base.metadata.tables.values():
+        for column in table.columns:
+            if column.name in {"as_of", "ingested_at", "created_at", "ts"}:
+                assert column.type.timezone is True, f"{table.name}.{column.name} 必须 timestamptz"
+
+
+# 时序大表用自然复合主键，不养 `id` 代理列（见 models 模块 docstring）：
+# kline_daily 单表就是 1800 万行级，多一个 id 索引 = 多一棵同规模的树。
+NATURAL_PK = {
+    "kline_daily": ("code", "trade_date"),
+    "index_kline": ("code", "trade_date"),
+    "quote_tick": ("code", "ts"),
+    "quote_book": ("code", "ts"),
+    "zt_pool": ("code", "trade_date"),
+    "zb_pool": ("code", "trade_date"),
+    "dt_pool": ("code", "trade_date"),
+    "auction_daily": ("code", "trade_date"),
+    "sector_daily": ("board_code", "kind", "trade_date"),
+}
+
+
+def test_big_tables_use_natural_composite_pk() -> None:
+    for name, expected in NATURAL_PK.items():
+        table = Base.metadata.tables[name]
+        pk = tuple(column.name for column in table.primary_key.columns)
+        assert pk == expected, f"{name} 主键应为 {expected}，实际 {pk}"
+        assert "id" not in table.c, f"{name} 不该再有 id 代理列（白养一棵索引）"
+
+
+def test_pool_tables_index_trade_date_and_rank() -> None:
+    zt = Base.metadata.tables["zt_pool"]
+    indexes = {index.name: [c.name for c in index.columns] for index in zt.indexes}
+    assert indexes["ix_zt_pool_trade_date"] == ["trade_date"]
+    assert indexes["ix_zt_pool_date_days"] == ["trade_date", "limit_days"]
+
+
+def test_wake_queue_dedupes_event_per_agent() -> None:
+    wake_queue = Base.metadata.tables["wake_queue"]
+    uniques = {
+        tuple(sorted(c.name for c in constraint.columns))
+        for constraint in wake_queue.constraints
+        if constraint.__class__.__name__ == "UniqueConstraint"
+    }
+    assert ("agent_id", "event_id") in uniques, "同一事件不能对同一 agent 重复入队"
+
