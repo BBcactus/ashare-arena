@@ -15,6 +15,7 @@ node_modules/
 dist/
 .vite/
 *.local
+*.tsbuildinfo
 
 # ---- 数据 / 缓存 ----
 data/

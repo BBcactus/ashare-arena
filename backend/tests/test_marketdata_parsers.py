@@ -48,6 +48,50 @@ def test_parse_quote_missing_price_raises_gap():
         )
 
 
+def test_parse_ranking_item():
+    # 东财 clist/get 样例响应的一行（fltt=2 口径）
+    row = {
+        "f2": 11.0,
+        "f3": 10.0,        # 涨跌幅 % → 比例 0.1000
+        "f5": 123456,      # 手 → 股
+        "f6": 138000000.0,
+        "f8": 1.5,         # 换手率 % → 比例 0.0150
+        "f12": "600000",
+        "f14": "浦发银行",
+        "f124": 1763448600,
+    }
+    item = EastmoneyAdapter.parse_ranking_item(row, ingested_at=INGESTED)
+    assert item.code == "600000"
+    assert item.name == "浦发银行"
+    assert item.price == Decimal("11.0")
+    assert item.change_pct == Decimal("0.1000")
+    assert item.volume == 12345600          # 手 → 股
+    assert item.amount == Decimal("138000000.0")
+    assert item.turnover_rate == Decimal("0.0150")
+    assert item.as_of is not None
+
+
+def test_parse_ranking_item_missing_fields_stay_none():
+    # 停牌股：东财用 "-" 表示缺失，解析为 None（gap），不得填 0
+    row = {"f2": "-", "f3": "-", "f5": "-", "f6": "-", "f8": "-", "f12": "000001", "f14": "平安银行"}
+    item = EastmoneyAdapter.parse_ranking_item(row, ingested_at=INGESTED)
+    assert item.price is None
+    assert item.change_pct is None
+    assert item.volume is None
+    assert item.amount is None
+    assert item.turnover_rate is None
+    payload = item.to_payload()
+    assert payload["price"] is None
+    assert payload["volume"] is None
+
+
+def test_parse_ranking_item_missing_code_raises():
+    with pytest.raises(DataUnavailable):
+        EastmoneyAdapter.parse_ranking_item(
+            {"f12": "-", "f14": "无代码"}, ingested_at=INGESTED
+        )
+
+
 def test_parse_kline():
     row = "2026-11-18,10.00,11.00,11.20,9.90,12345,135000000.0,1.0,1.0,1.0,1.0"
     bar = EastmoneyAdapter.parse_kline(row, code="600000", ingested_at=INGESTED)

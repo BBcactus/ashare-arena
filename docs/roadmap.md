@@ -93,8 +93,28 @@
 - 真实数据源已抽查通过：行情、五档、K 线、涨停池（41 只）、龙虎榜（82 条）、板块资金流（100 条）
 - 单测 55 条通过、ruff 全绿：时段边界 / 日历 / 涨跌停与费用 / 数据源解析 fixture / gap 不当 0 / 涨停池时点解析
 
-### ⏭ 下一片
+### ⏭ 切片计划（2026-11-19 定稿，三片，每片前后端同步交付）
 
-- `agent` 域：MCP Server 注册行情 6 工具（复用同一批用例）
-- 采集调度（`system`）：涨停池/龙虎榜/资金流定时落库 + 交易日历初始化
-- `trading` 域：账户账本 + 撮合引擎（先资金三态与 T+1）
+**切片 A：前端骨架 + 行情栏**
+- 后端：`GET /api/v1/market/ranking`（东财全市场行情列表，行情栏 StockTable 数据源）
+- 前端：shadcn/ui 初始化（token 化，涨红 `#e64545` 跌绿 `#0aa869`）+ 5 栏路由骨架（`/chat` 默认落地占位）+ API client（`{code,message,data}` envelope 解包）+ 行情页四 Tab（个股/涨停池/龙虎榜/板块资金）+ `KlineChart`/`DepthChart` 封装 + `StockDetail` 抽屉
+- 验收：浏览器打开 5173 看行情/涨停池/龙虎榜/资金流，点开个股看 K 线与五档
+
+**切片 B：trading 交易闭环（核心）**
+- 后端：account/order/trade/position 4 表迁移 + 订单状态机（`submitted → partial → filled / cancelled`，无 rejected）+ `PlaceOrder` 前置检查（涨跌停价/申报单位/资金按限价冻结）+ Matcher（每 3 秒扫队列、五档吃单、盘口年龄>10s 不撮）+ REST `/portfolio/account|position|order|trade` + `POST /order` `POST /order/{id}/cancel`
+- 前端：「我的」栏 + 持仓子页（AccountSummary 资金三态 + Position/Order/Trade 表 + OrderPanel 下单面板，乐观更新+失败回滚）
+- 验收：前端下单 → 撮合成交 → 资金/持仓正确 → T+1 卖出拦截 → 费用精确（佣金万2.5最低5/印花税卖出0.05%/过户费双边0.001%）
+- 门闸：费用/涨跌停/申报单位/T+1/资金不变量精确单测
+- 技术决策（2026-11-19 定）：
+  - dev 免鉴权：seed 脚本建默认账户（principal_id=1，source='personal'，初始资金 100 万），REST 从配置读 dev 账户，identity 切片 D 接管
+  - 五档来源：matcher 每轮对待撮合 code 实时调腾讯 GetDepth（内存快照 + ts，盘口年龄>10s 不撮），**不建 quote_book 表**（快照落库留切片 C）
+  - matcher 进程形态：先作 FastAPI startup 的 asyncio 后台任务（每 3 秒一轮），切片 C 拆独立调度进程
+  - 前置检查做 trading-engine §三 7 项中的 6 项（mandate 角色风控留切片 D）
+  - T+1：matcher 轮首 `maybe_roll_t1`（09:15 后首跑 roll，oms_roll 幂等表去重）
+
+**切片 C：采集调度落库**
+- 后端：交易日历初始化落库 + apscheduler（涨停池 15:05 后 / 龙虎榜 16:00 后 / 资金流快照）+ 落库写事件中枢
+- 前端：「我的→数据源」轻量面板（各任务最近落库时间）
+- 验收：跑一天后 DB 有当日全量数据，行情页可按落库口径回放
+
+**暂缓到切片 D**：identity 鉴权（本地 dev 免鉴权，避免验收被登录卡住）/ 自选栏 / MCP 工具注册（agent 域行情 6 工具）/ Agent Bridge

@@ -7,8 +7,9 @@ from decimal import Decimal
 import pytest
 
 from app.marketdata.application.get_quote import GetKline, GetQuote
+from app.marketdata.application.get_ranking import GetRanking
 from app.marketdata.application.get_snapshot import GetZtPool
-from app.marketdata.domain.models import Quote, ZtStock
+from app.marketdata.domain.models import Quote, RankingItem, ZtStock
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.time import CN_TZ, ZT_POOL_READY, combine_cn
@@ -150,3 +151,51 @@ async def test_zt_pool_rejects_future_date():
     now = datetime(2026, 11, 18, 15, 30, tzinfo=CN_TZ)
     with pytest.raises(InvalidArgument):
         await use_case.execute(date(2026, 11, 19), now=now)
+
+
+def _ranking_item(turnover: Decimal | None = Decimal("0.0150")) -> RankingItem:
+    now = datetime(2026, 11, 18, 10, 0, tzinfo=CN_TZ)
+    return RankingItem(
+        code="600000",
+        name="浦发银行",
+        price=Decimal("11.00"),
+        change_pct=Decimal("0.1000"),
+        volume=12345600,
+        amount=Decimal(138000000),
+        turnover_rate=turnover,
+        as_of=now,
+        ingested_at=now,
+    )
+
+
+class FakeRankingPort:
+    def __init__(self, items: list[RankingItem]):
+        self.items = items
+        self.called_with: dict | None = None
+
+    async def get_ranking(self, *, sort="change_pct", direction="desc", count=100):
+        self.called_with = {"sort": sort, "direction": direction, "count": count}
+        return self.items
+
+
+async def test_get_ranking_returns_fact_and_gap_for_missing_fields():
+    port = FakeRankingPort([_ranking_item(), _ranking_item(turnover=None)])
+    result = await GetRanking(port).execute(count=10, sort="amount")
+    assert result.gap is not None and "turnover_rate(1)" in result.gap
+    assert result.fact["count"] == 2
+    assert result.fact["sort"] == "amount"
+    assert port.called_with == {"sort": "amount", "direction": "desc", "count": 10}
+
+
+async def test_get_ranking_full_fields_has_no_gap():
+    result = await GetRanking(FakeRankingPort([_ranking_item()])).execute()
+    assert result.gap is None
+    assert result.fact["items"][0]["turnover_rate"] == "0.0150"
+
+
+async def test_get_ranking_rejects_invalid_sort_and_count():
+    use_case = GetRanking(FakeRankingPort([]))
+    with pytest.raises(InvalidArgument):
+        await use_case.execute(sort="prev_close")
+    with pytest.raises(InvalidArgument):
+        await use_case.execute(count=0)

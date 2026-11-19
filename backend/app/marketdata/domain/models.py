@@ -60,6 +60,41 @@ class Quote:
 
 
 @dataclass(frozen=True, slots=True)
+class RankingItem:
+    """全市场排行列表的一行。拿不到的字段为 None（进 gap），绝不填 0。
+
+    `change_pct` / `turnover_rate` 与 Quote 一致，是比例（0.0512 = +5.12%）。
+    """
+
+    code: str
+    name: str
+    price: PRICE | None
+    change_pct: RATIO | None
+    volume: int | None      # 成交量（股）
+    amount: AMOUNT | None   # 成交额（元）
+    turnover_rate: RATIO | None
+    as_of: datetime
+    ingested_at: datetime
+    source: str = "eastmoney"
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "name": self.name,
+            "price": _pt(self.price),
+            "change_pct": str(self.change_pct) if self.change_pct is not None else None,
+            "volume": self.volume,
+            "amount": str(self.amount) if self.amount is not None else None,
+            "turnover_rate": (
+                str(self.turnover_rate) if self.turnover_rate is not None else None
+            ),
+            "as_of": self.as_of.isoformat(),
+            "ingested_at": self.ingested_at.isoformat(),
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class DepthLevel:
     price: PRICE
     qty: int  # 股

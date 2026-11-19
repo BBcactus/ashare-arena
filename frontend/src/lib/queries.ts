@@ -1,0 +1,126 @@
+/**
+ * marketdata 查询定义（TanStack Query）。
+ * queryKey 约定：['market', resource, ...params]。
+ */
+import { useQuery } from "@tanstack/react-query";
+
+import { apiGet } from "@/lib/api";
+import type {
+  Depth,
+  DragonTigerFact,
+  IndexKlineFact,
+  KlineFact,
+  Quote,
+  RankingFact,
+  RankingSort,
+  SectorFlowFact,
+  ToolResult,
+  ZtPoolFact,
+} from "@/lib/types";
+
+/** 指数条：上证 / 深成 / 创业板（后端 _INDEX_ALIASES 支持）。 */
+export const INDEX_ITEMS = [
+  { key: "sh", label: "上证指数" },
+  { key: "sz", label: "深证成指" },
+  { key: "cyb", label: "创业板指" },
+] as const;
+
+export type IndexKey = (typeof INDEX_ITEMS)[number]["key"];
+
+/** 个股排行：3s 刷新。 */
+export function useRanking(sort: RankingSort) {
+  return useQuery({
+    queryKey: ["market", "ranking", sort],
+    queryFn: () =>
+      apiGet<ToolResult<RankingFact>>("/market/ranking", {
+        count: 100,
+        sort,
+      }),
+    refetchInterval: 3000,
+  });
+}
+
+/** 指数最新两根日 K（用于算涨跌）：3s 刷新。 */
+export function useIndexKline(index: IndexKey) {
+  return useQuery({
+    queryKey: ["market", "index", index, "kline"],
+    queryFn: () =>
+      apiGet<ToolResult<IndexKlineFact>>(`/market/index/${index}/kline`, {
+        period: "1d",
+        count: 2,
+      }),
+    refetchInterval: 3000,
+  });
+}
+
+/** 涨停池：10s 刷新。 */
+export function useLimitUpPool() {
+  return useQuery({
+    queryKey: ["market", "limit-up-pool"],
+    queryFn: () =>
+      apiGet<ToolResult<ZtPoolFact>>("/market/limit-up-pool", undefined),
+    refetchInterval: 10000,
+  });
+}
+
+/** 龙虎榜：10s 刷新。 */
+export function useDragonTiger() {
+  return useQuery({
+    queryKey: ["market", "dragon-tiger"],
+    queryFn: () =>
+      apiGet<ToolResult<DragonTigerFact>>("/market/dragon-tiger", undefined),
+    refetchInterval: 10000,
+  });
+}
+
+/** 板块资金流：10s 刷新。 */
+export function useSectorFlow() {
+  return useQuery({
+    queryKey: ["market", "sector-flow"],
+    queryFn: () =>
+      apiGet<ToolResult<SectorFlowFact>>("/market/sector-flow", undefined),
+    refetchInterval: 10000,
+  });
+}
+
+/* -------------------- 个股详情（打开时拉一次，不自动刷新） -------------------- */
+
+export function useQuote(code: string | null) {
+  return useQuery({
+    queryKey: ["market", "quote", code],
+    queryFn: () => {
+      if (!code) throw new Error("缺少股票代码");
+      return apiGet<ToolResult<Quote>>(`/market/quote/${code}`);
+    },
+    enabled: Boolean(code),
+    refetchInterval: false,
+  });
+}
+
+export function useDepth(code: string | null) {
+  return useQuery({
+    queryKey: ["market", "depth", code],
+    queryFn: () => {
+      if (!code) throw new Error("缺少股票代码");
+      return apiGet<ToolResult<Depth>>(`/market/depth/${code}`);
+    },
+    enabled: Boolean(code),
+    refetchInterval: false,
+  });
+}
+
+export function useStockKline(code: string | null) {
+  return useQuery({
+    queryKey: ["market", "kline", code, "1d", "qfq"],
+    queryFn: () => {
+      if (!code) throw new Error("缺少股票代码");
+      return apiGet<ToolResult<KlineFact>>(`/market/kline/${code}`, {
+        period: "1d",
+        count: 100,
+        adjust: "qfq",
+      });
+    },
+    enabled: Boolean(code),
+    refetchInterval: false,
+  });
+}

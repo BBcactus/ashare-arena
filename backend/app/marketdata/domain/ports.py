@@ -14,6 +14,7 @@ from app.marketdata.domain.models import (
     Kline,
     News,
     Quote,
+    RankingItem,
     SectorFlow,
     ZtStock,
 )
@@ -27,6 +28,15 @@ class QuotePort(Protocol):
     async def get_quote(self, code: str) -> Quote: ...
 
     async def get_quotes(self, codes: list[str]) -> dict[str, Quote]: ...
+
+
+@runtime_checkable
+class RankingPort(Protocol):
+    """全市场（沪深京 A 股）行情排行。`sort` 为白名单字段，`direction` 为 asc/desc。"""
+
+    async def get_ranking(
+        self, *, sort: str = "change_pct", direction: str = "desc", count: int = 100
+    ) -> list[RankingItem]: ...
 
 
 @runtime_checkable

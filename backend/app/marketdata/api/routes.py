@@ -19,6 +19,10 @@ PeriodQuery = Annotated[str, Query(pattern="^(1d|1w|1m)$")]
 CountQuery = Annotated[int, Query(ge=1, le=2000)]
 AdjustQuery = Annotated[str, Query(pattern="^(qfq|hfq|none)$")]
 DateQuery = Annotated[date | None, Query(alias="date")]
+RankingSortQuery = Annotated[
+    str, Query(pattern="^(change_pct|volume|amount|turnover_rate)$")
+]
+RankingCountQuery = Annotated[int, Query(ge=1, le=500)]
 
 
 def _container(request: Request) -> MarketDataContainer:
@@ -82,4 +86,14 @@ async def get_dragon_tiger(request: Request, trade_date: DateQuery = None):
 @router.get("/sector-flow")
 async def get_sector_flow(request: Request):
     result = await _container(request).get_sector_flow.execute()
+    return api_ok(result.to_dict())
+
+
+@router.get("/ranking")
+async def get_ranking(
+    request: Request,
+    count: RankingCountQuery = 100,
+    sort: RankingSortQuery = "change_pct",
+):
+    result = await _container(request).get_ranking.execute(count=count, sort=sort)
     return api_ok(result.to_dict())

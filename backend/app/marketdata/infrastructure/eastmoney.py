@@ -24,6 +24,7 @@ from app.marketdata.domain.models import (
     Kline,
     News,
     Quote,
+    RankingItem,
     SectorFlow,
     ZtStock,
 )
@@ -63,6 +64,16 @@ INDEX_SECIDS: dict[str, str] = {
 
 _ADJUST_TO_FQT = {"none": "0", "qfq": "1", "hfq": "2"}
 _PERIOD_TO_KLT = {"1d": "101", "1w": "102", "1m": "103"}
+
+# 全市场排行：沪深京 A 股过滤条件与排序字段映射（docs/data-source-inventory.md §1.1）
+ALL_A_SHARE_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
+RANKING_SORT_FID = {
+    "change_pct": "f3",
+    "volume": "f5",
+    "amount": "f6",
+    "turnover_rate": "f8",
+}
+RANKING_FIELDS = "f2,f3,f5,f6,f8,f12,f14,f124"
 
 
 def _num(value: Any) -> float | None:
@@ -210,6 +221,57 @@ class EastmoneyAdapter:
         if not data:
             raise DataUnavailable(f"{code} 行情不存在或已停牌")
         return self.parse_quote(data, ingested_at=now_utc())
+
+    # --------------------------------------------------------------- 全市场排行
+    async def get_ranking(
+        self, *, sort: str = "change_pct", direction: str = "desc", count: int = 100
+    ) -> list[RankingItem]:
+        if sort not in RANKING_SORT_FID:
+            raise InvalidArgument(f"sort 仅支持 {sorted(RANKING_SORT_FID)}")
+        if direction not in ("asc", "desc"):
+            raise InvalidArgument("direction 仅支持 asc / desc")
+        if not 1 <= count <= 500:
+            raise InvalidArgument("count 必须在 1..500")
+        return await self._cache.get_or_set(
+            f"ranking:{sort}:{direction}:{count}",
+            self._quote_ttl,
+            lambda: self._fetch_ranking(sort, direction, count),
+        )
+
+    async def _fetch_ranking(
+        self, sort: str, direction: str, count: int
+    ) -> list[RankingItem]:
+        payload = await self._get_json(
+            f"{self._base}/api/qt/clist/get",
+            {
+                "pn": "1",
+                "pz": str(count),
+                "po": "1" if direction == "desc" else "0",
+                "np": "1",
+                "fltt": "2",
+                "invt": "2",
+                "fid": RANKING_SORT_FID[sort],
+                "fs": ALL_A_SHARE_FS,
+                "fields": RANKING_FIELDS,
+            },
+            endpoint="clist/get/ranking",
+        )
+        data = (payload or {}).get("data") or {}
+        diff = data.get("diff") or []
+        if isinstance(diff, dict):  # 有的接口返回 { "0": {...} }
+            diff = list(diff.values())
+        if not diff:
+            raise DataUnavailable("全市场行情排行无数据")
+        ingested = now_utc()
+        items: list[RankingItem] = []
+        for row in diff:
+            try:
+                items.append(self.parse_ranking_item(row, ingested_at=ingested))
+            except DataUnavailable:
+                continue
+        if not items:
+            raise DataUnavailable("全市场行情排行无有效记录（代码字段缺失）")
+        return items
 
     # ------------------------------------------------------------------ 五档
     async def get_depth(self, code: str) -> Depth:  # 东财不提供五档 → 明确拒绝
@@ -503,6 +565,43 @@ class EastmoneyAdapter:
             high=_dec(data.get("f44")),
             low=_dec(data.get("f45")),
             as_of=_epoch_to_cn(data.get("f86")) or ingested_at,
+            ingested_at=ingested_at,
+        )
+
+    @staticmethod
+    def parse_ranking_item(row: dict[str, Any], *, ingested_at: datetime) -> RankingItem:
+        """解析 `clist/get` 的一行（fltt=2 口径）。
+
+        东财对停牌/无数据的字段返回 `-`：一律解析为 None（上层进 gap），绝不填 0。
+        """
+        raw_code = str(row.get("f12") or "").strip()
+        if not raw_code.isdigit():
+            raise DataUnavailable(f"排行记录缺代码或格式非法: {row.get('f12')!r}")
+        code = normalize_code(raw_code)
+        change_raw = _dec(row.get("f3"))
+        turnover_raw = _dec(row.get("f8"))
+        volume_hands = _int(row.get("f5"))
+        return RankingItem(
+            code=code,
+            name=str(row.get("f14") or "").strip(),
+            price=_dec(row.get("f2")),
+            change_pct=(
+                None
+                if change_raw is None
+                else (change_raw / Decimal(100)).quantize(
+                    Decimal("0.0001"), rounding=ROUND_HALF_UP
+                )
+            ),
+            volume=None if volume_hands is None else volume_hands * 100,
+            amount=_dec(row.get("f6")),
+            turnover_rate=(
+                None
+                if turnover_raw is None
+                else (turnover_raw / Decimal(100)).quantize(
+                    Decimal("0.0001"), rounding=ROUND_HALF_UP
+                )
+            ),
+            as_of=_epoch_to_cn(row.get("f124")) or ingested_at,
             ingested_at=ingested_at,
         )
 

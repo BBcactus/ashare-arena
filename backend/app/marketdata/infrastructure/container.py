@@ -9,6 +9,7 @@ import httpx
 
 from app.core.config import Settings
 from app.marketdata.application.get_quote import GetDepth, GetIndexKline, GetKline, GetQuote
+from app.marketdata.application.get_ranking import GetRanking
 from app.marketdata.application.get_snapshot import GetDragonTiger, GetSectorFlow, GetZtPool
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter, EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
@@ -36,12 +37,19 @@ class MarketDataContainer:
         self.get_zt_pool: GetZtPool | None = None
         self.get_dragon_tiger: GetDragonTiger | None = None
         self.get_sector_flow: GetSectorFlow | None = None
+        self.get_ranking: GetRanking | None = None
 
     async def start(self) -> None:
         if self._client is not None:
             return
         s = self._settings
-        self._client = httpx.AsyncClient()
+        limits = httpx.Limits(
+            max_connections=20,
+            max_keepalive_connections=10,
+            keepalive_expiry=30.0,
+        )
+        transport = httpx.AsyncHTTPTransport(retries=1, limits=limits)
+        self._client = httpx.AsyncClient(transport=transport)
         self.eastmoney = EastmoneyAdapter(
             self._client,
             base_url=s.eastmoney_base,
@@ -69,6 +77,7 @@ class MarketDataContainer:
         self.get_zt_pool = GetZtPool(self.eastmoney, self.calendar)
         self.get_dragon_tiger = GetDragonTiger(self.eastmoney, self.calendar)
         self.get_sector_flow = GetSectorFlow(self.eastmoney)
+        self.get_ranking = GetRanking(self.eastmoney)
 
     async def stop(self) -> None:
         if self._client is not None:
