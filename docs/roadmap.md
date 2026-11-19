@@ -103,7 +103,7 @@
 - `marketdata/domain/ports.py` 增 `SyncRepository` Protocol（`upsert_pools / upsert_sector_daily / upsert_index_kline / replace_lhb / commit`），`KlinePort` 增 `get_index_kline_all`；应用层 `application/sync.py` 提供 `SyncPools / SyncSectorDaily / SyncIndexKline / SyncLhb`，取不到数据走 `missing` 记 gap 而非写 0。
 - `infrastructure/sync_repository.py`：PG `insert ... on conflict do update`，**`set_` 必须用 `stmt.excluded`**（引用 `table.c` 是保持旧值的空操作，曾导致池子字段刷新失效）；插入按 1000 行分批，避开 asyncpg 单语句 32767 参数上限；`replace_lhb` 先删当日再插；指数 `change_pct` 由相邻 close 计算。
 - 表结构：`zt_pool/zb_pool/dt_pool` 扩 `name/last_limit_time/seal_ratio/float_cap/amount/turnover_pct/break_count/sector/zt_stat`（可空），`index_kline` 补 `change_pct`，新增 `lhb_record`（PK trade_date+code）与 `lhb_seat`（PK trade_date+code+side+rank）；迁移 `20261119_634ca7cb3e70`。
-- CLI：`python -m scripts.sync_marketdata --what pools,lhb,sector,index [--date YYYY-MM-DD] [--index sh,bj50]`；实测 `pools,lhb` 与 `index` 全绿，`sector` 因 push2 clist 本机限流暂时 gap。
+- CLI：`python -m scripts.sync_marketdata --what pools,lhb,sector,sector-flow,members,index [--date YYYY-MM-DD] [--board BK0475] [--index sh,bj50]`；实测 `pools,lhb` 与 `index` 全绿；`sector`/`members` 依赖 push2 clist（本机限流，gap）；`sector-flow` 已回填 **560 个板块 / 48955 行**（`fflow/daykline` 90 天），剩余板块因东财对本机并发限流（`Server disconnected`）暂缺，重跑幂等可补齐。
 - 未接：`system` 域调度（当前 CLI 手动跑）、日线 raw+hfq 入库、分钟线、封单快照、涨停原因/题材/申万/情绪。
 
 
