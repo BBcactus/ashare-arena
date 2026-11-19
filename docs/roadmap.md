@@ -196,3 +196,19 @@
 - 首页：`MarketPage` 改为 12 栏 Dashboard（情绪大卡 + 天气 6 格 + 情绪趋势 + 连板梯队 + 封单走势 + 板块水位 + 题材归因 + 资金面 + 领涨/炸板/跌停 + 四表 Tabs）。
 - 调度：`DataScheduler` 14 个盘后任务 + `GET /system/schedule`。
 
+### ✅ 已落地：盘面紧凑化 + 涨停全景/龙虎榜照搬龙头战法（2026-11-20）
+
+- 首页（`MarketPage`）：个股区只保留全市场个股表（去掉涨停池/龙虎榜/板块三个 Tab，各有独立页），
+  个股表占左 8 栏整宽；底部小卡（竞价/天气/板块水位/题材/资金面）改 `DashboardCard size="auto"` 横排三栏、`scroll={false}`，卡片本身不出滚动条。
+- 涨停页（`LimitUpPage` + `limit-up-board.tsx`）：照龙头战法 Ladder 页——池子切换（涨停/炸板/跌停/强势，带家数）、
+  52px 台阶卡片流（名称/代码、价/涨幅、封单额/封单比、行业/首封、涨停原因）、行业集中 chips 过滤、
+  右侧涨停因素面板（封板质量六格 + 原因 + 题材标签 + 跳个股），默认选中最高板第一只。
+- 龙虎榜页（`DragonTigerPage`）：日期条（每日净买额/机构净额）+ 三档（上榜个股/活跃席位/资金画像）+
+  类型筛选（全部/机构净买/游资净买/北向净买）+ 排序（净买额/涨跌幅/净占比）+ 搜索（代码/名称/原因/席位）。
+  上榜个股每条记录一行（`trade_id`），列含机构/游资/北向/普通/净占比/买一卖一（带游资别名）。
+- 后端：`/market/lhb/{detail,dates,seats,profiles}`；`db_snapshot.get_lhb_detail` 席位按 `(code, trade_id)` 归组并回填
+  `trade_id/is_primary/buy_amt/sell_amt`；`application/lhb_view.py` 派生机构/北向/游资/普通净额与净占比（成交额≤0 留空）；
+  新增 `lhb_seat_alias`/`lhb_alias_seat`/`lhb_alias_profile` 三表与迁移，历史已导入 286/287/93 行；
+  连板梯队在读库模式下合并同花顺涨停原因。
+- 验证：`pytest` 128 passed、ruff 干净；`tsc -b` + `npm run build` 通过；1440/760 宽截图验收无横向滚动。
+
