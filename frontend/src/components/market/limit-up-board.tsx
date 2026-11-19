@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
@@ -78,6 +78,20 @@ export function LimitUpBoard({
   data: LadderFact | null | undefined;
   isLoading: boolean;
 }) {
+  const [sector, setSector] = useState<string | null>(null);
+  const allStocks = useMemo(
+    () => ((data?.ladder ?? []) as unknown as LadderLevelItem[]).flatMap((level) => level.stocks),
+    [data?.ladder]
+  );
+  const sectors = useMemo(() => {
+    const counter = new Map<string, number>();
+    for (const stock of allStocks) {
+      const key = stock.sector;
+      if (!key) continue;
+      counter.set(key, (counter.get(key) ?? 0) + 1);
+    }
+    return [...counter.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+  }, [allStocks]);
   if (isLoading && !data) {
     return (
       <div className="space-y-3">
@@ -91,9 +105,43 @@ export function LimitUpBoard({
   if (ladder.length === 0) {
     return <p className="p-4 text-xs text-muted-foreground">暂无涨停数据</p>;
   }
+  const visible = sector
+    ? ladder
+        .map((level) => ({ ...level, stocks: level.stocks.filter((s) => s.sector === sector) }))
+        .filter((level) => level.stocks.length > 0)
+    : ladder;
+
   return (
-    <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
-      {ladder.map((level: LadderLevelItem) => (
+    <div className="flex min-h-0 flex-1 flex-col gap-2">
+      {sectors.length > 0 ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setSector(null)}
+            className={cn(
+              "rounded-full border px-2 py-0.5 text-[10px]",
+              sector === null ? "border-primary text-primary" : "border-border text-muted-foreground"
+            )}
+          >
+            全部 {allStocks.length}
+          </button>
+          {sectors.map(([name, count]) => (
+            <button
+              key={name}
+              type="button"
+              onClick={() => setSector(sector === name ? null : name)}
+              className={cn(
+                "rounded-full border px-2 py-0.5 text-[10px]",
+                sector === name ? "border-primary text-primary" : "border-border text-muted-foreground"
+              )}
+            >
+              {name} <span className="num">{count}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+      {visible.map((level: LadderLevelItem) => (
         <div key={level.days} className="grid grid-cols-[52px_minmax(0,1fr)] gap-2">
           <div className="flex flex-col items-center justify-start rounded-lg bg-muted/50 py-2">
             <span className="num text-sm font-semibold">{level.days}</span>
@@ -112,6 +160,7 @@ export function LimitUpBoard({
           </div>
         </div>
       ))}
+      </div>
     </div>
   );
 }

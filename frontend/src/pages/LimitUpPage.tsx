@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 
@@ -107,6 +107,13 @@ export function LimitUpPage() {
   const sprint = useSprintPool();
 
   const fact = ladder.data?.fact ?? null;
+
+  // 默认选中梯队最高板的第一只，右侧因素面板不留空白
+  useEffect(() => {
+    if (selected) return;
+    const first = fact?.ladder?.[0]?.stocks?.[0];
+    if (first?.code) setSelected(first as unknown as LadderStockItem);
+  }, [fact?.ladder, selected]);
   const emotionFact = emotion.data?.fact ?? null;
   const counts: Record<PoolKey, number | null> = {
     zt: emotionFact?.zt_count ?? fact?.count ?? null,

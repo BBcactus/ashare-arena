@@ -28,11 +28,19 @@ import { cn } from "@/lib/utils";
 
 type TabKey = "stocks" | "seats" | "profiles";
 type SortKey = "net_buy" | "change_pct" | "net_ratio";
+type FilterKey = "all" | "inst" | "active" | "north";
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "stocks", label: "上榜个股" },
   { key: "seats", label: "活跃席位" },
   { key: "profiles", label: "资金画像" },
+];
+
+const FILTERS: { key: FilterKey; label: string }[] = [
+  { key: "all", label: "全部" },
+  { key: "inst", label: "机构净买" },
+  { key: "active", label: "游资净买" },
+  { key: "north", label: "北向净买" },
 ];
 
 const SORTS: { key: SortKey; label: string }[] = [
@@ -289,6 +297,7 @@ export function DragonTigerPage() {
   const [tab, setTab] = useState<TabKey>("stocks");
   const [date, setDate] = useState<string | undefined>(undefined);
   const [sort, setSort] = useState<SortKey>("net_buy");
+  const [filter, setFilter] = useState<FilterKey>("all");
   const [keyword, setKeyword] = useState("");
 
   const dates = useLhbDates(12);
@@ -313,12 +322,18 @@ export function DragonTigerPage() {
               .some((name) => (name as string).includes(query))
         )
       : list;
-    return filtered.sort((a, b) => {
+    const byType = filtered.filter((row) => {
+      if (filter === "inst") return num(row.inst_net) > 0;
+      if (filter === "active") return num(row.active_net) > 0;
+      if (filter === "north") return num(row.north_net) > 0;
+      return true;
+    });
+    return byType.sort((a, b) => {
       if (sort === "change_pct") return num(b.change_pct) - num(a.change_pct);
       if (sort === "net_ratio") return num(b.net_ratio) - num(a.net_ratio);
       return num(b.net_buy) - num(a.net_buy);
     });
-  }, [fact?.stocks, keyword, sort]);
+  }, [fact?.stocks, keyword, sort, filter]);
 
   return (
     <div className="space-y-4">
@@ -353,6 +368,18 @@ export function DragonTigerPage() {
             ))}
             {tab === "stocks" ? (
               <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                {FILTERS.map((item) => (
+                  <Button
+                    key={item.key}
+                    size="sm"
+                    variant={filter === item.key ? "secondary" : "ghost"}
+                    className="h-7 px-2 text-[11px]"
+                    onClick={() => setFilter(item.key)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+                <span className="mx-1 h-4 w-px bg-border" />
                 {SORTS.map((item) => (
                   <Button
                     key={item.key}
