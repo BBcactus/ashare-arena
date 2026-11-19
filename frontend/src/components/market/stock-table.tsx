@@ -98,14 +98,14 @@ export function StockTable({
             <p className="mb-2 text-xs text-muted-foreground">{result.gap}</p>
           ) : null}
           <div className="min-h-0 flex-1 overflow-auto">
-          <Table className="min-w-[720px]">
+          <Table className="min-w-[560px] md:min-w-[720px]">
             <TableHeader>
               <TableRow>
                 <TableHead>代码</TableHead>
                 <TableHead>名称</TableHead>
                 <TableHead className="text-right">现价</TableHead>
                 <TableHead className="text-right">涨跌幅</TableHead>
-                <TableHead className="text-right">成交量</TableHead>
+                <TableHead className="hidden text-right md:table-cell">成交量</TableHead>
                 <TableHead className="text-right">成交额</TableHead>
                 <TableHead className="text-right">换手率</TableHead>
               </TableRow>
@@ -139,7 +139,7 @@ export function StockTable({
                   >
                     {formatRatioPct(item.change_pct)}
                   </TableCell>
-                  <TableCell className="text-right tabular-nums">
+                  <TableCell className="hidden text-right tabular-nums md:table-cell">
                     {formatLots(item.volume)}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">

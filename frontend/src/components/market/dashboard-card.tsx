@@ -26,7 +26,7 @@ export function DashboardCard({
   return (
     <Card
       className={cn(
-        "flex min-h-0 flex-col",
+        "flex min-h-0 min-w-0 flex-col",
         size === "auto" ? "" : "min-[900px]:overflow-hidden",
         SIZE[size],
         className
