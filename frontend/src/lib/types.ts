@@ -436,3 +436,23 @@ export interface BoardHistoryFact {
   overseas: OverseasRow[];
   lhb_market: LhbMarketRow[];
 }
+
+/** 炸板/跌停池（行情首页右侧小卡只需最小字段）。 */
+export interface PoolRow {
+  code: string;
+  name: string;
+  price: string | null;
+  change_pct: string | null;
+  break_count?: number | null;
+  open_times?: number | null;
+  limit_days?: number | null;
+  days?: number | null;
+  turnover_pct?: string | null;
+  sector?: string | null;
+}
+
+export interface PoolFact {
+  trade_date: string | null;
+  count: number;
+  stocks: PoolRow[];
+}

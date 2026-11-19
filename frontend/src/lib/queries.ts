@@ -14,6 +14,7 @@ import type {
   KlineFact,
   StockProfileFact,
   LadderFact,
+  PoolFact,
   Quote,
   RankingFact,
   RankingSort,
@@ -63,6 +64,25 @@ export function useLimitUpPool() {
     queryKey: ["market", "limit-up-pool"],
     queryFn: () =>
       apiGet<ToolResult<ZtPoolFact>>("/market/limit-up-pool", undefined),
+    refetchInterval: 10000,
+  });
+}
+
+/** 炸板池：10s 刷新。 */
+export function useBrokenBoardPool() {
+  return useQuery({
+    queryKey: ["market", "broken-board-pool"],
+    queryFn: () =>
+      apiGet<ToolResult<PoolFact>>("/market/broken-board-pool", undefined),
+    refetchInterval: 10000,
+  });
+}
+
+/** 跌停池：10s 刷新。 */
+export function useLimitDownPool() {
+  return useQuery({
+    queryKey: ["market", "limit-down-pool"],
+    queryFn: () => apiGet<ToolResult<PoolFact>>("/market/limit-down-pool", undefined),
     refetchInterval: 10000,
   });
 }

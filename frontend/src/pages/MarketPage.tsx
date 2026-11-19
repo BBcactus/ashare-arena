@@ -11,12 +11,13 @@ import { LimitUpLadder } from "@/components/market/limit-up-ladder";
 import { LimitUpPoolTable } from "@/components/market/limit-up-pool-table";
 import { SectorFlowBoard } from "@/components/market/sector-flow-board";
 import { StockTable } from "@/components/market/stock-table";
+import { PoolMiniCard } from "@/components/market/pool-mini-card";
 import { ThemeCard } from "@/components/market/theme-card";
 import { WeatherGrid } from "@/components/market/weather-grid";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { useEmotion } from "@/lib/queries";
+import { useBrokenBoardPool, useEmotion, useLimitDownPool } from "@/lib/queries";
 
 function FullPageLink({ to }: { to: string }) {
   return (
@@ -37,6 +38,8 @@ export function MarketPage() {
   const openStock = (code: string) => navigate(`/market/stock/${code}`);
   const emotion = useEmotion();
   const fact = emotion.data?.fact ?? null;
+  const brokenBoard = useBrokenBoardPool();
+  const limitDown = useLimitDownPool();
 
   return (
     <div className="space-y-4">
@@ -110,6 +113,23 @@ export function MarketPage() {
               <SectorFlowBoard />
             </CardContent>
           </Card>
+          <PoolMiniCard
+            title="炸板股"
+            data={brokenBoard.data}
+            isLoading={brokenBoard.isLoading}
+            onSelect={openStock}
+            hint={(row) => (row.open_times ? `炸 ${row.open_times} 次` : null)}
+          />
+          <PoolMiniCard
+            title="跌停股"
+            data={limitDown.data}
+            isLoading={limitDown.isLoading}
+            onSelect={openStock}
+            hint={(row) => {
+              const days = row.days ?? row.limit_days
+              return days ? `连跌 ${days} 天` : null
+            }}
+          />
           <ThemeCard />
           <CapitalCard />
         </div>
