@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date
+from datetime import date, datetime
 
 from app.marketdata.domain.models import (
     DtStock,
@@ -18,7 +18,12 @@ from app.marketdata.domain.models import (
     ZbStock,
     ZtStock,
 )
-from app.marketdata.domain.ports import KlinePort, MarketSnapshotPort, SyncRepository
+from app.marketdata.domain.ports import (
+    KlinePort,
+    MarketSnapshotPort,
+    SyncRepository,
+    ZtReasonPort,
+)
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn, now_utc, trade_date_of
@@ -279,4 +284,32 @@ class SyncSectorMembers:
             {"boards": boards, "rows": total, "gaps": gaps[:5], "gap_count": len(gaps)},
             evidence="东财 push2 clist/get（fs=b:BKxxxx）",
             as_of=ingested_at,
+        )
+
+
+class SyncZtReasons:
+    """涨停原因落库（同花顺涨停揭秘）：按 (trade_date, code) 幂等 upsert。"""
+
+    def __init__(self, port: ZtReasonPort, repo: SyncRepository) -> None:
+        self._port = port
+        self._repo = repo
+
+    async def execute(self, trade_date: date, *, now: datetime | None = None) -> ToolResult:
+        ingested = now_utc()
+        try:
+            rows = await self._port.get_zt_reasons(trade_date)
+        except DataUnavailable as exc:
+            return missing(str(exc), as_of=ingested)
+        if not rows:
+            return missing(f"{trade_date} 无涨停原因", as_of=ingested)
+        written = await self._repo.upsert_zt_reasons(rows, ingested_at=ingested)
+        await self._repo.commit()
+        return ok(
+            {
+                "trade_date": trade_date.isoformat(),
+                "rows": written,
+                "with_reason": sum(1 for row in rows if row.reason),
+            },
+            evidence="同花顺 limit_up_pool reason_type",
+            as_of=ingested,
         )

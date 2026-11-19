@@ -5,7 +5,7 @@
     .venv/Scripts/python.exe -m scripts.sync_marketdata --what lhb --date 2026-11-18
     .venv/Scripts/python.exe -m scripts.sync_marketdata --what index --index sh --index hs300
 
-`--what` 取值：`pools`（涨停/炸板/跌停）、`lhb`（龙虎榜+席位）、`sector`（板块资金流）、
+`--what` 取值：`pools`（涨停/炸板/跌停）、`reasons`（同花顺涨停原因）、`lhb`（龙虎榜+席位）、`sector`（板块资金流）、
 `sector-flow`（板块资金流历史回填）、`members`（板块成分股）、`index`（指数全历史日线）。默认全跑。每个用例自己 commit，互不影响。
 """
 from __future__ import annotations
@@ -30,13 +30,15 @@ from app.marketdata.application.sync import (
     SyncSectorDaily,
     SyncSectorFlowHistory,
     SyncSectorMembers,
+    SyncZtReasons,
 )
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.result import ToolResult
+from app.shared.kernel.time import now_cn
 
-ALL_WHAT = ("pools", "lhb", "sector", "sector-flow", "members", "index")
+ALL_WHAT = ("pools", "reasons", "lhb", "sector", "sector-flow", "members", "index")
 DEFAULT_INDEXES = ("sh", "sz", "cyb", "kc50", "bj50", "hs300")
 
 
@@ -74,6 +76,9 @@ async def _run(args: argparse.Namespace) -> int:
             tasks: list[tuple[str, ToolResult]] = []
             if "pools" in what:
                 tasks.append(("pools", await SyncPools(container.eastmoney, repo).execute(trade_date=trade_date)))
+            if "reasons" in what:
+                day = trade_date or now_cn().date()
+                tasks.append(("reasons", await SyncZtReasons(container.ths, repo).execute(day)))
             if "lhb" in what:
                 tasks.append(("lhb", await SyncLhb(container.eastmoney, repo).execute(trade_date=trade_date)))
             if "sector" in what:

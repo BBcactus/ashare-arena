@@ -382,6 +382,38 @@ class LhbSeat:
 
 
 @dataclass(frozen=True, slots=True)
+class ZtReason:
+    """涨停原因（同花顺涨停揭秘）：reason 原样存「A+B+C」，tags 是拆开的标签。"""
+
+    trade_date: date
+    code: str
+    name: str
+    reason: str | None
+    tags: tuple[str, ...]
+    limit_up_type: str | None
+    high_days: str | None
+    first_seal: str | None
+    as_of: datetime
+    ingested_at: datetime
+    source: str = "10jqka"
+
+    def to_payload(self) -> dict:
+        return {
+            "trade_date": self.trade_date.isoformat(),
+            "code": self.code,
+            "name": self.name,
+            "reason": self.reason,
+            "tags": list(self.tags),
+            "limit_up_type": self.limit_up_type,
+            "high_days": self.high_days,
+            "first_seal": self.first_seal,
+            "as_of": self.as_of.isoformat(),
+            "ingested_at": self.ingested_at.isoformat(),
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class LhbDetail:
     """个股龙虎榜明细（含买卖席位），比 `DragonTiger` 多席位与换手/成交额。"""
 

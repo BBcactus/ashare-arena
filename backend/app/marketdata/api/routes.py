@@ -107,6 +107,12 @@ async def get_sprint_pool(request: Request):
     return api_ok(result.to_dict())
 
 
+@router.get("/zt-reasons")
+async def get_zt_reasons(request: Request, date: DateQuery = None):
+    result = await _container(request).get_zt_reasons.execute(date)
+    return api_ok(result.to_dict())
+
+
 @router.get("/dragon-tiger")
 async def get_dragon_tiger(request: Request, trade_date: DateQuery = None):
     result = await _container(request).get_dragon_tiger.execute(trade_date)

@@ -316,6 +316,19 @@ export interface LhbDetail {
   source: string;
 }
 
+/** 涨停原因（同花顺涨停揭秘）。 */
+export interface ZtReasonRow {
+  trade_date: string;
+  code: string;
+  name: string;
+  reason: string | null;
+  tags: string[];
+  limit_up_type: string | null;
+  high_days: string | null;
+  first_seal: string | null;
+  source: string;
+}
+
 /** 个股详情聚合：行情 + 估值资金 + 涨停身份 + 龙虎榜身份。 */
 export interface StockProfileFact {
   quote: Quote;
@@ -323,5 +336,6 @@ export interface StockProfileFact {
   traits: { board: string; is_st: boolean; industry: string | null };
   limit_up: (ZtStock & { trade_date?: string }) | null;
   lhb: (LhbDetail & { trade_date?: string }) | null;
+  zt_reason: (ZtReasonRow & { trade_date?: string }) | null;
   notes: string[];
 }

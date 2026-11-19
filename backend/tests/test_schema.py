@@ -26,6 +26,7 @@ EXPECTED_TABLES = {
     "quote_tick",
     "quote_book",
     "zt_pool",
+    "zt_reason",
     "zb_pool",
     "dt_pool",
     "sector_daily",

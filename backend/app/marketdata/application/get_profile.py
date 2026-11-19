@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from app.marketdata.application.get_snapshot import GetLhbDetail, GetZtPool
+from app.marketdata.application.get_snapshot import GetLhbDetail, GetZtPool, GetZtReasons
 from app.marketdata.domain.ports import QuotePort, StockProfilePort
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing, ok
@@ -22,11 +22,13 @@ class GetStockProfile:
         extras: StockProfilePort | None = None,
         zt_pool: GetZtPool | None = None,
         lhb_detail: GetLhbDetail | None = None,
+        reasons: GetZtReasons | None = None,
     ) -> None:
         self._quotes = quotes
         self._extras = extras
         self._zt_pool = zt_pool
         self._lhb_detail = lhb_detail
+        self._reasons = reasons
 
     async def execute(self, code: str, *, now: datetime | None = None) -> ToolResult:
         normalized = normalize_code(code)
@@ -45,6 +47,7 @@ class GetStockProfile:
 
         zt_info = await self._find(self._zt_pool, normalized, now=now, notes=notes)
         lhb_info = await self._find(self._lhb_detail, normalized, now=now, notes=notes)
+        reason_info = await self._find(self._reasons, normalized, now=now, notes=notes)
 
         fact = {
             "quote": quote.to_payload(),
@@ -56,6 +59,7 @@ class GetStockProfile:
             },
             "limit_up": zt_info,
             "lhb": lhb_info,
+            "zt_reason": reason_info,
             "notes": notes,
         }
         return ok(fact, evidence="东财行情 + ulist + 涨停池 + 龙虎榜", as_of=quote.as_of)

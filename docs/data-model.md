@@ -86,6 +86,22 @@ open_times      int         -- 炸板次数（zb_pool）
 status          text        -- 最终封住/炸板
 ```
 
+### zt_reason（涨停原因，同花顺涨停揭秘）
+```
+trade_date      date
+code            text
+name            text
+reason          text        -- 原样整串：「厨房小家电+机器人投资+"羊"字辈」
+tags            jsonb       -- 按 + 拆分后的标签数组
+limit_up_type   text        -- 换手板/一字板/…
+high_days       text        -- 几天几板（同花顺口径，可能与 zt_pool 差一天，不覆盖 zt_pool）
+first_seal      text        -- HH:MM:SS
+source          text        -- 10jqka
+ingested_at     timestamptz
+updated_at      timestamptz
+PRIMARY KEY (trade_date, code)
+```
+
 ### sector_daily（板块水位，行业/概念/申万四口径）
 ```
 board_code      text

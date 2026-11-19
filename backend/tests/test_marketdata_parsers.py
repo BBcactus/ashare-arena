@@ -1,7 +1,7 @@
 """数据源解析单测：用固定报文 fixture，不依赖网络（docs/testing.md）。"""
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
@@ -328,3 +328,25 @@ def test_parse_lhb_detail_marks_institution_and_north():
     assert detail.sell_inst == Decimal(10000000)
     assert [seat.seat_type for seat in detail.seats_buy] == ["inst", "north"]
     assert len(detail.to_payload()["seats_sell"]) == 1
+
+
+def test_parse_zt_reason_splits_tags_and_keeps_reason():
+    from app.marketdata.infrastructure.ths import parse_zt_reason
+
+    row = parse_zt_reason(
+        {
+            "code": "2242",
+            "name": "九阳股份",
+            "reason_type": "厨房小家电+机器人投资+“羊”字辈",
+            "limit_up_type": "换手板",
+            "high_days": "3天2板",
+            "first_limit_up_time": 1794293787,
+        },
+        trade_date=date(2026, 11, 19),
+        ingested_at=datetime(2026, 11, 19, 7, 0, tzinfo=timezone.utc),
+    )
+    assert row.code == "002242"
+    assert row.tags == ("厨房小家电", "机器人投资", "“羊”字辈")
+    assert row.reason.startswith("厨房小家电+")
+    assert row.limit_up_type == "换手板" and row.high_days == "3天2板"
+    assert row.first_seal and len(row.first_seal) == 8

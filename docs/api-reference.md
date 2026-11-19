@@ -32,6 +32,7 @@
 | GET | `/market/broken-board-pool?date=` | 炸板池（炸板次数/首次封板时间） |
 | GET | `/market/limit-down-pool?date=` | 跌停池（含连续跌停天数） |
 | GET | `/market/sprint-pool` | 强势股池（涨幅 ≥7%，**不可回查历史**） |
+| GET | `/market/zt-reasons?date=` | 涨停原因（同花顺涨停揭秘，reason 整串 + tags 拆分 + 首封/几天几板） |
 | GET | `/market/dragon-tiger?date=` | 龙虎榜榜单（16:00 后才有当日） |
 | GET | `/market/dragon-tiger/detail?date=` | 龙虎榜买入/卖出各五席位 + 机构/北向分类 |
 | GET | `/market/sector-flow?kind=industry\|concept` | 板块资金流/水位（东财不可用时行业自动降级新浪，缺主力净流入） |

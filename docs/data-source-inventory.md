@@ -123,3 +123,10 @@
 - 板块资金流回填：`--what sector-flow` 走 `fflow/daykline`（每板 90 天），板块清单默认取本地 `sector_daily` 并只保留 `BKxxxx`（申万 801xxx 在 `sector_daily` 里但东财不认）。
 - 用例：`marketdata/application/sync.py`（`SyncPools / SyncSectorDaily / SyncIndexKline / SyncLhb`），端口 `SyncRepository`，实现 `infrastructure/sync_repository.py`。
 - 指数全历史：东财 `kline/get` 按 `end` 向前翻页（单次上限 2000）→ 腾讯 `fqkline/get`（约 640 根）→ 新浪（1023 根）。
+
+## 附：同花顺涨停揭秘（涨停原因）
+
+- 端点：`https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool`，参数 `filter=HS,GEM2STAR&order_field=330324&order_type=0&limit=200&field=…&date=YYYYMMDD`。
+- 必带 `Referer: https://data.10jqka.com.cn/market/ztgc/` 与浏览器 UA；偶尔直接断 TLS（SSLEOF），重试两次能过。
+- `reason_type` 是「A+B+C」整串（拆成 `tags`），`first_limit_up_time` 是 unix 秒，`high_days` 是文本（如 `3天2板`）。
+- 纪律：原因原样存、tags 拆分存；**不拿它覆盖东财涨停池的首封/板数**（两边口径可能差一天）。

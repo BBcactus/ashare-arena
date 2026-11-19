@@ -25,7 +25,13 @@ import {
   useStockKline,
   useStockProfile,
 } from "@/lib/queries";
-import type { LhbDetail, Quote, StockExtras, ZtStock } from "@/lib/types";
+import type {
+  LhbDetail,
+  Quote,
+  StockExtras,
+  ZtReasonRow,
+  ZtStock,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { EmptyState, ErrorState } from "./data-state";
@@ -282,6 +288,36 @@ function LhbCard({ lhb }: { lhb: LhbDetail & { trade_date?: string } }) {
   );
 }
 
+function ReasonCard({ row }: { row: ZtReasonRow & { trade_date?: string } }) {
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center justify-between text-base">
+          <span>涨停原因</span>
+          <span className="flex gap-1">
+            {row.limit_up_type ? (
+              <Badge variant="secondary">{row.limit_up_type}</Badge>
+            ) : null}
+            {row.high_days ? <Badge variant="outline">{row.high_days}</Badge> : null}
+          </span>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        <p className="text-sm">{row.reason ?? "上游未给出原因"}</p>
+        <div className="flex flex-wrap gap-1">
+          {row.tags.map((tag) => (
+            <Badge key={tag} variant="outline">
+              {tag}
+            </Badge>
+          ))}
+        </div>
+        <Field label="首次封板" value={row.first_seal ?? "-"} />
+        <Field label="数据日" value={formatDate(row.trade_date)} />
+      </CardContent>
+    </Card>
+  );
+}
+
 function MoneyCard({
   extras,
   sector,
@@ -418,6 +454,7 @@ export function StockDetailContent({ code }: { code: string }) {
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         <MoneyCard extras={extras} sector={extras?.industry ?? null} />
         {fact?.limit_up ? <LimitUpCard stock={fact.limit_up} /> : null}
+        {fact?.zt_reason ? <ReasonCard row={fact.zt_reason} /> : null}
         {fact?.lhb ? <LhbCard lhb={fact.lhb} /> : null}
       </div>
 

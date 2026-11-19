@@ -89,6 +89,12 @@
 - 前端：`components/market/stock-detail.tsx` 重写为东财式排版——价格区 + 15 项指标网格 + 日/周/月 K 切换 + 五档 + 资金/板块、涨停、龙虎榜三张身份卡；`useStockKline(code, period)` 支持周期，新增 `useStockProfile`。
 - 验证：`pytest` 107 passed、`ruff` 全绿、`npm run typecheck` / `npm run build` 通过；600000（银行Ⅱ、PE 6.59）与 002242（涨停 3日3板、龙虎榜席位）实测有值。
 
+### ✅ 已落地：涨停原因（同花顺涨停揭秘）2026-11-19
+
+- 后端：`domain/models.py::ZtReason`、`ports.py::ZtReasonPort`、`infrastructure/ths.py::ThsZtReasonAdapter`（分页 200/页、SSLEOF 重试）、`application/get_snapshot.py::GetZtReasons`、`application/sync.py::SyncZtReasons`、`GET /market/zt-reasons?date=`、采集 CLI `--what reasons`；表 `zt_reason`（PK trade_date+code，tags jsonb，带 ingested_at）。
+- 个股详情：`/market/stock/{code}/profile` 增加 `zt_reason`，前端新增「涨停原因」卡片（原因整串 + 标签 Badge + 换手板/几天几板 + 首封时间）。
+- 验证：`pytest` 108 passed、`ruff` 全绿、`npm run typecheck`/`build` 通过；2026-11-19 实测 23 只全部有原因并落库（九阳股份 = 厨房小家电+机器人投资+「羊」字辈）。
+
 ## 六、实现进度（代码）
 
 ### ✅ 已落地：盘后读库 + 前端独立页 + 连板天梯（2026-11-19）

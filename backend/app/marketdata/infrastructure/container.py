@@ -22,6 +22,7 @@ from app.marketdata.application.get_snapshot import (
     GetSprintPool,
     GetZbPool,
     GetZtPool,
+    GetZtReasons,
 )
 from app.marketdata.infrastructure.db_snapshot import (
     DbKlineAdapter,
@@ -35,6 +36,7 @@ from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter, EastmoneyC
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
 from app.marketdata.infrastructure.sina import SinaKlineAdapter, SinaSectorAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
+from app.marketdata.infrastructure.ths import ThsZtReasonAdapter
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.db import session_scope
 from app.shared.infra.raw_store import RawStore
@@ -126,6 +128,7 @@ class MarketDataContainer:
             self._client, raw_store=self.raw_store, cache=self.cache, timeout=s.http_timeout
         )
         self.sina_kline = SinaKlineAdapter(self._client, timeout=s.http_timeout)
+        self.ths = ThsZtReasonAdapter(self._client, timeout=s.http_timeout)
         self.quote_port = FallbackQuotePort(self.eastmoney, self.tencent)
         # 盘后读库：池子/龙虎榜/板块在数据定格后直接读 PG，减少上游调用；K 线同理
         self.db_snapshot = DbSnapshotAdapter(session_scope)
@@ -149,9 +152,14 @@ class MarketDataContainer:
         self.get_sector_members = GetSectorMembers(self.eastmoney)
         self.get_sector_flow_history = GetSectorFlowHistory(self.eastmoney)
         self.get_lhb_detail = GetLhbDetail(self.snapshot_port, self.calendar)
+        self.get_zt_reasons = GetZtReasons(self.ths, self.calendar)
         self.get_ranking = GetRanking(self.eastmoney)
         self.get_stock_profile = GetStockProfile(
-            self.quote_port, self.eastmoney, self.get_zt_pool, self.get_lhb_detail
+            self.quote_port,
+            self.eastmoney,
+            self.get_zt_pool,
+            self.get_lhb_detail,
+            self.get_zt_reasons,
         )
 
     async def stop(self) -> None:

@@ -23,6 +23,7 @@ from app.marketdata.domain.models import (
     SprintStock,
     StockExtras,
     ZbStock,
+    ZtReason,
     ZtStock,
 )
 from app.shared.infra.calendar import TradingCalendar
@@ -35,6 +36,13 @@ class QuotePort(Protocol):
     async def get_quote(self, code: str) -> Quote: ...
 
     async def get_quotes(self, codes: list[str]) -> dict[str, Quote]: ...
+
+
+@runtime_checkable
+class ZtReasonPort(Protocol):
+    """涨停原因（同花顺涨停揭秘）。"""
+
+    async def get_zt_reasons(self, trade_date: date) -> list[ZtReason]: ...
 
 
 @runtime_checkable
@@ -121,6 +129,8 @@ class SyncRepository(Protocol):
     async def list_sector_codes(self, kind: str | None = None) -> list[str]: ...
 
     async def replace_lhb(self, trade_date, details, *, ingested_at) -> tuple[int, int]: ...
+
+    async def upsert_zt_reasons(self, rows, *, ingested_at) -> int: ...
 
     async def commit(self) -> None: ...
 

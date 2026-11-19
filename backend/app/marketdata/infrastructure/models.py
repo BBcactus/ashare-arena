@@ -205,6 +205,25 @@ class DtPool(_PoolColumns, Base):
     __table_args__ = (Index("ix_dt_pool_trade_date", "trade_date"),)
 
 
+class ZtReason(Base):
+    """涨停原因（同花顺涨停揭秘）：reason 原样整串，tags 为拆分后的 jsonb 数组。"""
+
+    __tablename__ = "zt_reason"
+    __table_args__ = (Index("ix_zt_reason_trade_date", "trade_date"),)
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    reason: Mapped[str | None] = mapped_column(TEXT)
+    tags: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    limit_up_type: Mapped[str | None] = mapped_column(TEXT)
+    high_days: Mapped[str | None] = mapped_column(TEXT)
+    first_seal: Mapped[str | None] = mapped_column(TEXT)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'10jqka'"))
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
 class SectorDaily(Base):
     """板块水位（行业/概念/申万四口径）。crowd = share / 5日均值。"""
 

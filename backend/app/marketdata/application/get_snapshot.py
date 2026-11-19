@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from app.marketdata.application.trading_dates import resolve_trade_date
-from app.marketdata.domain.ports import MarketSnapshotPort, TradingCalendarPort
+from app.marketdata.domain.ports import MarketSnapshotPort, TradingCalendarPort, ZtReasonPort
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import DRAGON_TIGER_READY, ZT_POOL_READY, now_cn, snapshot_as_of
@@ -280,6 +280,45 @@ class GetSectorFlowHistory:
             },
             evidence="东财 push2his fflow/daykline/get（板块 kline/get 的 f62 恒 0）",
             as_of=now_cn(),
+        )
+
+
+class GetZtReasons:
+    """涨停原因（同花顺涨停揭秘），时点口径与涨停池一致（15:05 后最终）。"""
+
+    def __init__(
+        self,
+        port: ZtReasonPort,
+        calendar: TradingCalendarPort | None = None,
+    ) -> None:
+        self._port = port
+        self._calendar = calendar
+
+    async def execute(
+        self, trade_date: date | None = None, *, now: datetime | None = None
+    ) -> ToolResult:
+        resolved = await resolve_trade_date(
+            self._calendar,
+            ready_at=ZT_POOL_READY,
+            label="涨停原因",
+            explicit=trade_date,
+            now=now,
+        )
+        as_of = snapshot_as_of(resolved.trade_date, ZT_POOL_READY, now=now)
+        try:
+            rows = await self._port.get_zt_reasons(resolved.trade_date)
+        except DataUnavailable as exc:
+            return missing(str(exc), evidence="同花顺 dataapi limit_up_pool", as_of=as_of)
+        return ok(
+            {
+                "trade_date": resolved.trade_date.isoformat(),
+                "is_final": resolved.is_final,
+                "count": len(rows),
+                "stocks": [row.to_payload() for row in rows],
+                "notes": [],
+            },
+            evidence="同花顺涨停揭秘 reason_type（原样整串 + tags 拆分）",
+            as_of=as_of,
         )
 
 

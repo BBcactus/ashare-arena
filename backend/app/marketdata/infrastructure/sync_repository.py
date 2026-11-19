@@ -34,6 +34,7 @@ from app.marketdata.infrastructure.models import (
     SectorMember,
     ZbPool,
     ZtPool,
+    ZtReason,
 )
 from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
@@ -318,6 +319,40 @@ class SqlSyncRepository:
         if seats:
             await self._session.execute(insert(LhbSeatRow).values(seats))
         return len(records), len(seats)
+
+    async def upsert_zt_reasons(self, rows, *, ingested_at: datetime) -> int:
+        """涨停原因：reason 原样整串，tags 存 jsonb；按 (trade_date, code) 幂等。"""
+        if not rows:
+            return 0
+        table = ZtReason
+        values = [
+            {
+                "trade_date": row.trade_date,
+                "code": row.code,
+                "name": row.name,
+                "reason": row.reason,
+                "tags": list(row.tags),
+                "limit_up_type": row.limit_up_type,
+                "high_days": row.high_days,
+                "first_seal": row.first_seal,
+                "source": row.source,
+                "ingested_at": ingested_at,
+                "updated_at": ingested_at,
+            }
+            for row in rows
+        ]
+        for chunk in _chunks(values):
+            stmt = insert(table).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[table.trade_date, table.code],
+                set_={
+                    col: getattr(stmt.excluded, col)
+                    for col in chunk[0]
+                    if col not in ("trade_date", "code")
+                },
+            )
+            await self._session.execute(stmt)
+        return len(values)
 
     async def commit(self) -> None:
         await self._session.commit()
