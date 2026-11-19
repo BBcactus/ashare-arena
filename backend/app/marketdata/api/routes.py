@@ -89,6 +89,13 @@ async def get_limit_up_ladder(request: Request, trade_date: DateQuery = None):
     return api_ok(result.to_dict())
 
 
+@router.get("/emotion")
+async def get_emotion(request: Request, trade_date: DateQuery = None):
+    """盘面情绪：涨停/炸板/跌停家数、连板天梯、六项指标、天气卡、一句话结论。"""
+    result = await _container(request).get_emotion.execute(trade_date=trade_date)
+    return api_ok(result.to_dict())
+
+
 @router.get("/limit-down-pool")
 async def get_limit_down_pool(request: Request, trade_date: DateQuery = None):
     result = await _container(request).get_dt_pool.execute(trade_date)

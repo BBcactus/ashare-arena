@@ -27,11 +27,27 @@ from app.marketdata.domain.models import (
 )
 from app.marketdata.infrastructure.models import (
     DtPool,
+    EmotionDaily,
     IndexKline,
+    IndexMeta,
+    KlineDaily,
+    KlineMinute,
+    LhbMarketStat,
+    LhbOrg,
     LhbRecord,
+    LhbSeatStats,
+    LhbStockStat,
+    MarginNorthDaily,
+    MarketIntraday,
+    OverseasKline,
+    PoolFlow,
+    SealSnapshot,
     SectorDaily,
     SectorFlowDaily,
     SectorMember,
+    StockFlow,
+    StockTheme,
+    ThemeDaily,
     ZbPool,
     ZtPool,
     ZtReason,
@@ -283,8 +299,13 @@ class SqlSyncRepository:
         records = [
             {
                 "trade_date": trade_date,
+                "trade_id": detail.trade_id or f"{detail.code}:{detail.reason}",
                 "code": detail.code,
                 "name": detail.name,
+                "trade_market": detail.trade_market,
+                "is_primary": detail.is_primary,
+                "buy_amt": detail.buy_amt,
+                "sell_amt": detail.sell_amt,
                 "close_price": detail.close_price,
                 "change_pct": detail.change_pct,
                 "turnover_rate": detail.turnover_rate,
@@ -304,14 +325,18 @@ class SqlSyncRepository:
                     seats.append(
                         {
                             "trade_date": trade_date,
+                            "trade_id": detail.trade_id or f"{detail.code}:{detail.reason}",
                             "code": detail.code,
                             "side": side,
                             "rank": rank,
                             "seat_name": seat.name,
+                            "seat_code": seat.seat_code,
                             "seat_type": seat.seat_type,
                             "buy": seat.buy,
                             "sell": seat.sell,
                             "net": seat.net,
+                            "total_buy_rio": seat.total_buy_rio,
+                            "rise_prob_3d": seat.rise_prob_3d,
                             "ingested_at": ingested_at,
                         }
                     )
@@ -349,6 +374,481 @@ class SqlSyncRepository:
                     col: getattr(stmt.excluded, col)
                     for col in chunk[0]
                     if col not in ("trade_date", "code")
+                },
+            )
+            await self._session.execute(stmt)
+        return len(values)
+
+    # ------------------------------------------------------------------ 情绪
+    async def upsert_emotion(self, board, *, ingested_at: datetime) -> int:
+        """一天的盘面情绪（含连板天梯分布），按 trade_date 幂等。"""
+        table = EmotionDaily
+        values = {
+            "trade_date": board.trade_date,
+            "zt_count": board.zt_count,
+            "zb_count": board.zb_count,
+            "dt_count": board.dt_count,
+            "zb_rate": board.zb_rate,
+            "max_board": board.max_board,
+            "ladder": {str(level.days): level.count for level in board.ladder},
+            "promote_rate": board.promote_rate,
+            "premium_avg": board.premium_avg,
+            "sentiment": board.sentiment,
+            "metrics": board.metrics,
+            "computed_at": ingested_at,
+            "ingested_at": ingested_at,
+        }
+        stmt = insert(table).values(values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[table.trade_date],
+            set_={key: getattr(stmt.excluded, key) for key in values if key != "trade_date"},
+        )
+        await self._session.execute(stmt)
+        return 1
+
+    async def get_emotion(self, trade_date) -> dict | None:
+        row = (
+            await self._session.execute(
+                select(EmotionDaily).where(EmotionDaily.trade_date == trade_date)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        return {
+            "trade_date": row.trade_date,
+            "zt_count": row.zt_count,
+            "zb_count": row.zb_count,
+            "dt_count": row.dt_count,
+            "zb_rate": row.zb_rate,
+            "max_board": row.max_board,
+            "ladder": row.ladder or {},
+            "promote_rate": row.promote_rate,
+            "premium_avg": row.premium_avg,
+            "sentiment": row.sentiment,
+            "metrics": row.metrics or {},
+        }
+
+    async def list_zt_codes(self, trade_date) -> list[str]:
+        result = await self._session.execute(
+            select(ZtPool.code).where(ZtPool.trade_date == trade_date)
+        )
+        return [row[0] for row in result.all()]
+
+    # -------------------------------------------------------------- 个股日线
+    async def upsert_stock_kline(self, code: str, bars: Sequence[Kline], *, ingested_at: datetime) -> int:
+        """日线：原始价（raw）与后复权（hfq）都落，前复权只作 adj_* 派生列。"""
+        if not bars:
+            return 0
+        rows = [
+            {
+                "code": normalize_code(code),
+                "trade_date": bar.trade_date,
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+                "volume": bar.volume,
+                "amount": bar.amount,
+                "change_pct": bar.change_pct,
+                "hfq_open": bar.hfq_open,
+                "hfq_high": bar.hfq_high,
+                "hfq_low": bar.hfq_low,
+                "hfq_close": bar.hfq_close,
+                "ingested_at": ingested_at,
+            }
+            for bar in bars
+        ]
+        table = KlineDaily
+        for chunk in _chunks(rows):
+            stmt = insert(table).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[table.code, table.trade_date],
+                set_={
+                    col: getattr(stmt.excluded, col)
+                    for col in chunk[0]
+                    if col not in ("code", "trade_date")
+                },
+            )
+            await self._session.execute(stmt)
+        return len(rows)
+
+    # -------------------------------------------------------------- 分钟线
+    async def replace_kline_minute(self, code: str, trade_date, bars, *, ingested_at: datetime) -> int:
+        code = normalize_code(code)
+        await self._session.execute(
+            delete(KlineMinute).where(KlineMinute.code == code, KlineMinute.trade_date == trade_date)
+        )
+        if not bars:
+            return 0
+        rows = [
+            {
+                "code": code,
+                "bar_time": bar.bar_time,
+                "klt": bar.klt,
+                "trade_date": trade_date,
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+                "volume": bar.volume,
+                "amount": bar.amount,
+                "source": bar.source,
+                "ingested_at": ingested_at,
+            }
+            for bar in bars
+        ]
+        for chunk in _chunks(rows):
+            await self._session.execute(insert(KlineMinute).values(chunk))
+        return len(rows)
+
+    # -------------------------------------------------------------- 资金流
+    async def upsert_stock_flows(self, trade_date, rows, *, ingested_at: datetime) -> int:
+        if not rows:
+            return 0
+        table = StockFlow
+        values = [
+            {
+                "code": normalize_code(row.code),
+                "trade_date": trade_date,
+                "main_net": row.main_net,
+                "main_pct": row.main_pct,
+                "super_net": row.super_net,
+                "super_pct": row.super_pct,
+                "big_net": row.big_net,
+                "big_pct": row.big_pct,
+                "small_net": row.small_net,
+                "small_pct": row.small_pct,
+                "ingested_at": ingested_at,
+            }
+            for row in rows
+        ]
+        for chunk in _chunks(values):
+            stmt = insert(table).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[table.code, table.trade_date],
+                set_={
+                    col: getattr(stmt.excluded, col)
+                    for col in chunk[0]
+                    if col not in ("code", "trade_date")
+                },
+            )
+            await self._session.execute(stmt)
+        return len(values)
+
+    async def replace_pool_flow(self, trade_date, rows, *, ingested_at: datetime) -> int:
+        await self._session.execute(delete(PoolFlow).where(PoolFlow.trade_date == trade_date))
+        if not rows:
+            return 0
+        values = [
+            {
+                "trade_date": trade_date,
+                "kind": row.kind,
+                "board_code": row.board_code,
+                "main_net": row.main_net,
+                "zt_main_net": row.zt_main_net,
+                "share_pct": row.share_pct,
+                "ingested_at": ingested_at,
+            }
+            for row in rows
+        ]
+        for chunk in _chunks(values):
+            await self._session.execute(insert(PoolFlow).values(chunk))
+        return len(values)
+
+    # -------------------------------------------------------------- 两融北向
+    async def upsert_margin_north(self, row, *, ingested_at: datetime) -> int:
+        table = MarginNorthDaily
+        values = {
+            "trade_date": row.trade_date,
+            "margin_balance": row.margin_balance,
+            "margin_finance": row.margin_finance,
+            "margin_securities": row.margin_securities,
+            "margin_stock_count": row.margin_stock_count,
+            "north_deal_amount": row.north_deal_amount,
+            "north_quota_balance": row.north_quota_balance,
+            "ingested_at": ingested_at,
+        }
+        stmt = insert(table).values(values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[table.trade_date],
+            set_={key: getattr(stmt.excluded, key) for key in values if key != "trade_date"},
+        )
+        await self._session.execute(stmt)
+        return 1
+
+    # -------------------------------------------------------------- 题材
+    async def upsert_stock_themes(self, trade_date, rows, *, ingested_at: datetime) -> int:
+        if not rows:
+            return 0
+        table = StockTheme
+        values = [
+            {
+                "code": normalize_code(row.code),
+                "trade_date": trade_date,
+                "name": row.name,
+                "industry": row.industry,
+                "region": row.region,
+                "themes": list(row.themes),
+                "ingested_at": ingested_at,
+            }
+            for row in rows
+        ]
+        for chunk in _chunks(values):
+            stmt = insert(table).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[table.code, table.trade_date],
+                set_={
+                    col: getattr(stmt.excluded, col)
+                    for col in chunk[0]
+                    if col not in ("code", "trade_date")
+                },
+            )
+            await self._session.execute(stmt)
+        return len(values)
+
+    async def replace_theme_daily(self, trade_date, rows, *, ingested_at: datetime) -> int:
+        await self._session.execute(delete(ThemeDaily).where(ThemeDaily.trade_date == trade_date))
+        if not rows:
+            return 0
+        values = [
+            {
+                "trade_date": trade_date,
+                "theme": row.theme,
+                "zt_count": row.zt_count,
+                "max_board": row.max_board,
+                "board_sum": row.board_sum,
+                "codes": list(row.codes),
+                "ingested_at": ingested_at,
+            }
+            for row in rows
+        ]
+        for chunk in _chunks(values):
+            await self._session.execute(insert(ThemeDaily).values(chunk))
+        return len(values)
+
+    # -------------------------------------------------------------- 封单快照
+    async def replace_seal_snapshot(self, trade_date, slot: str, rows, *, ingested_at: datetime) -> int:
+        await self._session.execute(
+            delete(SealSnapshot).where(
+                SealSnapshot.trade_date == trade_date, SealSnapshot.slot == slot
+            )
+        )
+        if not rows:
+            return 0
+        values = [
+            {
+                "trade_date": trade_date,
+                "slot": slot,
+                "code": normalize_code(row.code),
+                "name": row.name,
+                "price": row.price,
+                "seal_amount": row.seal_amount,
+                "float_cap": row.float_cap,
+                "seal_ratio": row.seal_ratio,
+                "break_count": row.break_count,
+                "first_limit_time": row.first_limit_time,
+                "board_count": row.board_count,
+                "ts": row.ts,
+                "late": row.late,
+                "source": row.source,
+                "ingested_at": ingested_at,
+            }
+            for row in rows
+        ]
+        for chunk in _chunks(values):
+            await self._session.execute(insert(SealSnapshot).values(chunk))
+        return len(values)
+
+    # -------------------------------------------------------------- 盘中快照
+    async def upsert_market_intraday(self, row, *, ingested_at: datetime) -> int:
+        table = MarketIntraday
+        values = {
+            "trade_date": row.trade_date,
+            "captured_at": row.captured_at,
+            "zt_count": row.zt_count,
+            "zb_count": row.zb_count,
+            "dt_count": row.dt_count,
+            "zb_rate": row.zb_rate,
+            "max_board": row.max_board,
+            "payload": row.payload,
+            "ingested_at": ingested_at,
+        }
+        stmt = insert(table).values(values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[table.trade_date, table.captured_at],
+            set_={
+                key: getattr(stmt.excluded, key)
+                for key in values
+                if key not in ("trade_date", "captured_at")
+            },
+        )
+        await self._session.execute(stmt)
+        return 1
+
+    # -------------------------------------------------------------- 指数/外盘
+    async def upsert_index_meta(self, rows, *, ingested_at: datetime) -> int:
+        if not rows:
+            return 0
+        table = IndexMeta
+        values = [
+            {
+                "code": row.code,
+                "name": row.name,
+                "secid": row.secid,
+                "kind": row.kind,
+                "ingested_at": ingested_at,
+            }
+            for row in rows
+        ]
+        stmt = insert(table).values(values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[table.code],
+            set_={key: getattr(stmt.excluded, key) for key in values[0] if key != "code"},
+        )
+        await self._session.execute(stmt)
+        return len(values)
+
+    async def upsert_overseas_kline(self, secid: str, bars, *, ingested_at: datetime) -> int:
+        if not bars:
+            return 0
+        table = OverseasKline
+        values = [
+            {
+                "secid": secid,
+                "us_date": bar.trade_date,
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+                "change_pct": bar.change_pct,
+                "volume": bar.volume,
+                "amount": bar.amount,
+                "ingested_at": ingested_at,
+            }
+            for bar in bars
+        ]
+        for chunk in _chunks(values):
+            stmt = insert(table).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[table.secid, table.us_date],
+                set_={
+                    col: getattr(stmt.excluded, col)
+                    for col in chunk[0]
+                    if col not in ("secid", "us_date")
+                },
+            )
+            await self._session.execute(stmt)
+        return len(values)
+
+    # -------------------------------------------------------------- 龙虎榜派生
+    async def replace_lhb_derived(
+        self,
+        trade_date,
+        *,
+        stock_stats,
+        market_stat,
+        orgs,
+        ingested_at: datetime,
+    ) -> tuple[int, int]:
+        await self._session.execute(
+            delete(LhbStockStat).where(LhbStockStat.trade_date == trade_date)
+        )
+        await self._session.execute(delete(LhbOrg).where(LhbOrg.trade_date == trade_date))
+        await self._session.execute(
+            delete(LhbMarketStat).where(LhbMarketStat.trade_date == trade_date)
+        )
+        stock_rows = [
+            {
+                "trade_date": trade_date,
+                "code": normalize_code(row.code),
+                "primary_trade_id": row.primary_trade_id,
+                "inst_net_amt": row.inst_net_amt,
+                "inst_gap": row.inst_gap,
+                "seat_inst_net_amt": row.seat_inst_net_amt,
+                "north_net_amt": row.north_net_amt,
+                "active_net_amt": row.active_net_amt,
+                "normal_net_amt": row.normal_net_amt,
+                "top_buy_seat": row.top_buy_seat,
+                "concentration": row.concentration,
+                "seat_check": row.seat_check,
+                "ingested_at": ingested_at,
+            }
+            for row in stock_stats
+        ]
+        org_rows = [
+            {
+                "trade_date": trade_date,
+                "code": normalize_code(row.code),
+                "explanation": row.explanation,
+                "buy_amt": row.buy_amt,
+                "sell_amt": row.sell_amt,
+                "net_amt": row.net_amt,
+                "ratio": row.ratio,
+                "buy_times": row.buy_times,
+                "sell_times": row.sell_times,
+                "is_primary": row.is_primary,
+                "ingested_at": ingested_at,
+            }
+            for row in orgs
+        ]
+        if stock_rows:
+            for chunk in _chunks(stock_rows):
+                await self._session.execute(insert(LhbStockStat).values(chunk))
+        if org_rows:
+            for chunk in _chunks(org_rows):
+                await self._session.execute(insert(LhbOrg).values(chunk))
+        if market_stat is not None:
+            await self._session.execute(
+                insert(LhbMarketStat).values(
+                    trade_date=trade_date,
+                    lhb_count=market_stat.lhb_count,
+                    record_count=market_stat.record_count,
+                    net_amt=market_stat.net_amt,
+                    inst_net_amt=market_stat.inst_net_amt,
+                    active_net_amt=market_stat.active_net_amt,
+                    capital_score=market_stat.capital_score,
+                    capital_state=market_stat.capital_state,
+                    top_net=market_stat.top_net,
+                    metrics=market_stat.metrics,
+                    ingested_at=ingested_at,
+                )
+            )
+        return len(stock_rows), len(org_rows)
+
+    async def upsert_seat_stats(self, rows, *, ingested_at: datetime) -> int:
+        if not rows:
+            return 0
+        table = LhbSeatStats
+        values = [
+            {
+                "seat_code": row.seat_code,
+                "as_of_date": row.as_of_date,
+                "seat_name": row.seat_name,
+                "window_days": row.window_days,
+                "n_buy": row.n_buy,
+                "n_sell": row.n_sell,
+                "net_sum": row.net_sum,
+                "ret1_mean": row.ret1_mean,
+                "ret3_mean": row.ret3_mean,
+                "win1": row.win1,
+                "lianban_hit": row.lianban_hit,
+                "inst_cooccur": row.inst_cooccur,
+                "hhi": row.hhi,
+                "score": row.score,
+                "grade": row.grade,
+                "tags": list(row.tags),
+                "ingested_at": ingested_at,
+            }
+            for row in rows
+        ]
+        for chunk in _chunks(values):
+            stmt = insert(table).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[table.seat_code, table.as_of_date],
+                set_={
+                    col: getattr(stmt.excluded, col)
+                    for col in chunk[0]
+                    if col not in ("seat_code", "as_of_date")
                 },
             )
             await self._session.execute(stmt)

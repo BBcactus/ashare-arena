@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from decimal import ROUND_HALF_UP, Decimal
@@ -632,52 +633,60 @@ class EastmoneyAdapter:
             "RPT_DAILYBILLBOARD_DETAILSNEW",
             trade_date,
             (
-                "SECURITY_CODE,SECURITY_NAME_ABBR,CLOSE_PRICE,CHANGE_RATE,TURNOVERRATE,"
-                "ACCUM_AMOUNT,BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,"
-                "EXPLANATION,SECURITY_TYPE_CODE"
+                "TRADE_ID,TRADE_MARKET,SECURITY_CODE,SECURITY_NAME_ABBR,CLOSE_PRICE,"
+                "CHANGE_RATE,TURNOVERRATE,ACCUM_AMOUNT,BILLBOARD_NET_AMT,"
+                "BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,EXPLANATION,SECURITY_TYPE_CODE"
             ),
         )
         if not detail_rows:
             raise DataUnavailable(f"{trade_date} 龙虎榜尚未公布或无数据")
+        seat_columns = (
+            "TRADE_ID,SECURITY_CODE,OPERATEDEPT_CODE,OPERATEDEPT_NAME,BUY,SELL,NET,"
+            "TOTAL_BUYRIO,RISE_PROBABILITY_3DAY"
+        )
         buy_rows = await self._lhb_rows(
-            "RPT_BILLBOARD_DAILYDETAILSBUY",
-            trade_date,
-            "SECURITY_CODE,OPERATEDEPT_NAME,BUY,SELL,NET",
+            "RPT_BILLBOARD_DAILYDETAILSBUY", trade_date, seat_columns
         )
         sell_rows = await self._lhb_rows(
-            "RPT_BILLBOARD_DAILYDETAILSSELL",
-            trade_date,
-            "SECURITY_CODE,OPERATEDEPT_NAME,BUY,SELL,NET",
+            "RPT_BILLBOARD_DAILYDETAILSSELL", trade_date, seat_columns
         )
         as_of = snapshot_as_of(trade_date, dt_time(16, 0))
         ingested = now_utc()
+        # 席位按 trade_id 归属：同一只股票的多条上榜记录各自带自己的席位
         seats: dict[str, dict[str, list[LhbSeat]]] = {}
         for side, rows in (("buy", buy_rows), ("sell", sell_rows)):
             for row in rows:
-                code = normalize_code(str(row.get("SECURITY_CODE") or "").strip())
-                if not code:
+                trade_id = str(row.get("TRADE_ID") or "").strip()
+                if not trade_id:
                     continue
                 try:
                     seat = self._parse_lhb_seat(row, side=side)
                 except DataUnavailable:
                     continue
-                seats.setdefault(code, {"buy": [], "sell": []})[side].append(seat)
-        merged: dict[str, LhbDetail] = {}
+                seats.setdefault(trade_id, {"buy": [], "sell": []})[side].append(seat)
+        items: list[LhbDetail] = []
         for row in detail_rows:
             type_code = str(row.get("SECURITY_TYPE_CODE") or "058001001")
             if not type_code.startswith("05800100"):
                 continue
-            item = self.parse_lhb_detail(
-                row,
-                trade_date=trade_date,
-                seats=seats.get(normalize_code(str(row.get("SECURITY_CODE") or ""))),
-                as_of=as_of,
-                ingested_at=ingested,
+            trade_id = str(row.get("TRADE_ID") or "").strip()
+            items.append(
+                self.parse_lhb_detail(
+                    row,
+                    trade_date=trade_date,
+                    seats=seats.get(trade_id),
+                    as_of=as_of,
+                    ingested_at=ingested,
+                )
             )
-            prev = merged.get(item.code)
+        # 一只股票可能因多个原因各上一条榜，标出 |净额| 最大的那条作 primary
+        best: dict[str, LhbDetail] = {}
+        for item in items:
+            prev = best.get(item.code)
             if prev is None or abs(item.net_buy) > abs(prev.net_buy):
-                merged[item.code] = item
-        return list(merged.values())
+                best[item.code] = item
+        primary_ids = {item.trade_id for item in best.values()}
+        return [replace(item, is_primary=item.trade_id in primary_ids) for item in items]
 
     @staticmethod
     def _parse_lhb_seat(row: dict[str, Any], *, side: str) -> LhbSeat:
@@ -696,7 +705,17 @@ class EastmoneyAdapter:
             seat_type = "north"
         else:
             seat_type = "normal"
-        return LhbSeat(name=name, side=side, buy=buy, sell=sell, net=net, seat_type=seat_type)
+        return LhbSeat(
+            name=name,
+            side=side,
+            buy=buy,
+            sell=sell,
+            net=net,
+            seat_type=seat_type,
+            seat_code=(str(row.get("OPERATEDEPT_CODE") or "").strip() or None),
+            total_buy_rio=_ratio(row.get("TOTAL_BUYRIO")),
+            rise_prob_3d=_ratio(row.get("RISE_PROBABILITY_3DAY")),
+        )
 
     @staticmethod
     def parse_lhb_detail(
@@ -728,6 +747,10 @@ class EastmoneyAdapter:
             buy_inst=sum((s.buy for s in buy_seats if s.seat_type == "inst"), Decimal(0)),
             sell_inst=sum((s.sell for s in sell_seats if s.seat_type == "inst"), Decimal(0)),
             reason=str(row.get("EXPLANATION") or ""),
+            trade_id=(str(row.get("TRADE_ID") or "").strip() or f"{code}:{row.get('EXPLANATION') or ''}"),
+            trade_market=(str(row.get("TRADE_MARKET") or "").strip() or None),
+            buy_amt=buy_amount,
+            sell_amt=sell_amount,
             seats_buy=tuple(buy_seats),
             seats_sell=tuple(sell_seats),
             as_of=as_of,

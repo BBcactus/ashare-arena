@@ -77,6 +77,11 @@ class KlineDaily(Base):
     adj_high: Mapped[Decimal | None] = mapped_column(PRICE)
     adj_low: Mapped[Decimal | None] = mapped_column(PRICE)
     adj_close: Mapped[Decimal | None] = mapped_column(PRICE)
+    # 后复权派生列（对应 longtou 的 hfq_*，回测/长周期收益用）
+    hfq_open: Mapped[Decimal | None] = mapped_column(PRICE)
+    hfq_high: Mapped[Decimal | None] = mapped_column(PRICE)
+    hfq_low: Mapped[Decimal | None] = mapped_column(PRICE)
+    hfq_close: Mapped[Decimal | None] = mapped_column(PRICE)
     volume: Mapped[int] = mapped_column(ID, nullable=False)  # 股
     amount: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 90 年代早期个别行缺成交额 → NULL
     change_pct: Mapped[Decimal | None] = mapped_column(RATIO)
@@ -247,6 +252,11 @@ class SectorDaily(Base):
     rank_pct: Mapped[Decimal | None] = mapped_column(RATIO)  # 60 日分位
     crowd: Mapped[Decimal | None] = mapped_column(RATIO)
     share_delta: Mapped[Decimal | None] = mapped_column(RATIO)
+    # 板块榜行情列（longtou sector_daily 口径）：涨跌家数与当日涨停数
+    up_count: Mapped[int | None] = mapped_column(Integer)
+    down_count: Mapped[int | None] = mapped_column(Integer)
+    main_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    zt_count: Mapped[int | None] = mapped_column(Integer)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
@@ -324,14 +334,24 @@ class AuctionDaily(Base):
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
     auction_price: Mapped[Decimal | None] = mapped_column(PRICE)
+    prev_close: Mapped[Decimal | None] = mapped_column(PRICE)
+    change_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    limit_up: Mapped[Decimal | None] = mapped_column(PRICE)
+    is_limit: Mapped[bool | None] = mapped_column(Boolean)  # 竞价即涨停
     auction_volume: Mapped[int | None] = mapped_column(ID)
     auction_amount: Mapped[Decimal | None] = mapped_column(AMOUNT)
     match_ratio: Mapped[Decimal | None] = mapped_column(RATIO)
+    captured_at: Mapped[datetime | None] = mapped_column(TZ)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
 class LhbRecord(Base):
-    """龙虎榜个股榜单（16:00 后公布）。主键 `(trade_date, code)`：一天一只一次。"""
+    """龙虎榜个股榜单（16:00 后公布）。
+
+    主键 `(trade_date, trade_id)`：东财一条 TRADE_ID 就是一条上榜记录（同一只股票可能因
+    「日涨幅偏离」「连续三日」等多个原因各出一条），**金额不可跨记录相加**，所以不能按
+    code 去重，否则会丢记录、金额也会算错。
+    """
 
     __tablename__ = "lhb_record"
     __table_args__ = (
@@ -340,8 +360,13 @@ class LhbRecord(Base):
     )
 
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
-    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_id: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    trade_market: Mapped[str | None] = mapped_column(TEXT)
+    is_primary: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    buy_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    sell_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
     close_price: Mapped[Decimal | None] = mapped_column(PRICE)
     change_pct: Mapped[Decimal | None] = mapped_column(RATIO)
     turnover_rate: Mapped[Decimal | None] = mapped_column(RATIO)
@@ -364,12 +389,285 @@ class LhbSeat(Base):
     __table_args__ = (Index("ix_lhb_seat_code_date", "code", "trade_date"),)
 
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
-    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_id: Mapped[str] = mapped_column(TEXT, primary_key=True)
     side: Mapped[str] = mapped_column(TEXT, primary_key=True)  # buy/sell
     rank: Mapped[int] = mapped_column(Integer, primary_key=True)  # 1..5
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
     seat_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    seat_code: Mapped[str | None] = mapped_column(TEXT)
     seat_type: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'normal'"))
     buy: Mapped[Decimal | None] = mapped_column(AMOUNT)
     sell: Mapped[Decimal | None] = mapped_column(AMOUNT)
     net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    total_buy_rio: Mapped[Decimal | None] = mapped_column(RATIO)  # 买入占总额比
+    rise_prob_3d: Mapped[Decimal | None] = mapped_column(RATIO)  # 席位 3 日上涨概率
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class EmotionDaily(Base):
+    """每日情绪指标（longtou `emotion_daily` 口径）。
+
+    收盘后由三池 + 前一日情绪算出，`ladder` 是 {"1": 12, "2": 5} 这样的连板天梯分布；
+    盘中首页走实时现算，不读这张表。
+    """
+
+    __tablename__ = "emotion_daily"
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    zt_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    zb_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    dt_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    zb_rate: Mapped[Decimal | None] = mapped_column(RATIO)
+    max_board: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    ladder: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    promote_rate: Mapped[Decimal | None] = mapped_column(RATIO)
+    premium_avg: Mapped[Decimal | None] = mapped_column(RATIO)
+    sentiment: Mapped[str | None] = mapped_column(TEXT)
+    metrics: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    computed_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class SealSnapshot(Base):
+    """封单快照：4 个时点（10:00/11:00/14:30/15:00）拉涨停池，错过的时点不补。"""
+
+    __tablename__ = "seal_snapshot"
+    __table_args__ = (Index("ix_seal_snapshot_date_slot", "trade_date", "slot"),)
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    slot: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    name: Mapped[str | None] = mapped_column(TEXT)
+    price: Mapped[Decimal | None] = mapped_column(PRICE)
+    seal_amount: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    float_cap: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    seal_ratio: Mapped[Decimal | None] = mapped_column(RATIO)
+    break_count: Mapped[int | None] = mapped_column(Integer)
+    first_limit_time: Mapped[datetime | None] = mapped_column(TZ)
+    board_count: Mapped[int | None] = mapped_column(Integer)
+    ts: Mapped[datetime | None] = mapped_column(TZ)
+    late: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default="eastmoney")
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class KlineMinute(Base):
+    """5 分钟线：只采当日涨停/炸板/跌停/持仓/自选（<=800 只），60 天滚动。"""
+
+    __tablename__ = "kline_minute"
+    __table_args__ = (Index("ix_kline_minute_code_date", "code", "trade_date"),)
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    bar_time: Mapped[datetime] = mapped_column(TZ, primary_key=True)
+    klt: Mapped[int] = mapped_column(Integer, primary_key=True, server_default=text("5"))
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    open: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
+    high: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
+    low: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
+    close: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
+    volume: Mapped[int] = mapped_column(ID, nullable=False)
+    amount: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default="eastmoney")
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class StockTheme(Base):
+    """个股题材标签（东财 f100 行业 / f127 地域 / f129 概念）。"""
+
+    __tablename__ = "stock_theme"
+    __table_args__ = (Index("ix_stock_theme_trade_date", "trade_date"),)
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    name: Mapped[str | None] = mapped_column(TEXT)
+    industry: Mapped[str | None] = mapped_column(TEXT)
+    region: Mapped[str | None] = mapped_column(TEXT)
+    themes: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default="eastmoney")
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class ThemeDaily(Base):
+    """每日题材榜：按题材聚合涨停家数、最高板、涉及个股。"""
+
+    __tablename__ = "theme_daily"
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    theme: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    zt_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    max_board: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    board_sum: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    codes: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class StockFlow(Base):
+    """个股资金流（东财 ulist f62/f66/f72/f84 口径，比例字段已转 ratio）。"""
+
+    __tablename__ = "stock_flow"
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    main_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    main_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    super_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    super_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    big_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    big_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    small_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    small_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class MarginNorthDaily(Base):
+    """两融与北向日频。北向净买入 2024-08 起停发，只存成交额与额度余额。"""
+
+    __tablename__ = "margin_north_daily"
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    margin_balance: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    margin_finance: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    margin_securities: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    margin_stock_count: Mapped[int | None] = mapped_column(Integer)
+    north_deal_amount: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    north_quota_balance: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class PoolFlow(Base):
+    """板块资金池日频（longtou pool_flow：板块主力净流入与涨停股主力净流入）。"""
+
+    __tablename__ = "pool_flow"
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    kind: Mapped[str] = mapped_column(TEXT, primary_key=True)  # industry/concept/zt
+    board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    main_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    zt_main_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    share_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class IndexMeta(Base):
+    """指数元数据（6 只：sh/sz/cyb/kc50/bj50/hs300）。"""
+
+    __tablename__ = "index_meta"
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    secid: Mapped[str | None] = mapped_column(TEXT)
+    kind: Mapped[str | None] = mapped_column(TEXT)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class OverseasKline(Base):
+    """外盘指数日线（纳指/道指/恒生等），`us_date` 是美股当地交易日。"""
+
+    __tablename__ = "overseas_kline"
+
+    secid: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    us_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    open: Mapped[Decimal | None] = mapped_column(PRICE)
+    high: Mapped[Decimal | None] = mapped_column(PRICE)
+    low: Mapped[Decimal | None] = mapped_column(PRICE)
+    close: Mapped[Decimal | None] = mapped_column(PRICE)
+    change_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    volume: Mapped[int | None] = mapped_column(ID)
+    amount: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class MarketIntraday(Base):
+    """盘中情绪快照（每 3 分钟一行），用于首页盘中曲线。"""
+
+    __tablename__ = "market_intraday"
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    captured_at: Mapped[datetime] = mapped_column(TZ, primary_key=True)
+    zt_count: Mapped[int | None] = mapped_column(Integer)
+    zb_count: Mapped[int | None] = mapped_column(Integer)
+    dt_count: Mapped[int | None] = mapped_column(Integer)
+    zb_rate: Mapped[Decimal | None] = mapped_column(RATIO)
+    max_board: Mapped[int | None] = mapped_column(Integer)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class LhbOrg(Base):
+    """龙虎榜机构专用席位统计（按上榜原因分组）。"""
+
+    __tablename__ = "lhb_org"
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    explanation: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    buy_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    sell_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    ratio: Mapped[Decimal | None] = mapped_column(RATIO)
+    buy_times: Mapped[int | None] = mapped_column(Integer)
+    sell_times: Mapped[int | None] = mapped_column(Integer)
+    is_primary: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class LhbStockStat(Base):
+    """龙虎榜个股统计（派生）：机构净额、机构与席位差、资金拆分、集中度。"""
+
+    __tablename__ = "lhb_stock_stat"
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    primary_trade_id: Mapped[str | None] = mapped_column(TEXT)
+    inst_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    inst_gap: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    seat_inst_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    north_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    active_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    normal_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    top_buy_seat: Mapped[str | None] = mapped_column(TEXT)
+    concentration: Mapped[Decimal | None] = mapped_column(RATIO)
+    seat_check: Mapped[str | None] = mapped_column(TEXT)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class LhbMarketStat(Base):
+    """龙虎榜全市场统计（派生）：上榜家数、资金合计、资金温度分。"""
+
+    __tablename__ = "lhb_market_stat"
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    lhb_count: Mapped[int | None] = mapped_column(Integer)
+    record_count: Mapped[int | None] = mapped_column(Integer)
+    net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    inst_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    active_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    capital_score: Mapped[Decimal | None] = mapped_column(RATIO)
+    capital_state: Mapped[str | None] = mapped_column(TEXT)
+    top_net: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    metrics: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class LhbSeatStats(Base):
+    """席位画像（派生）：近 N 日买卖次数、次日/三日收益、连板命中、HHI、评分等级。"""
+
+    __tablename__ = "lhb_seat_stats"
+
+    seat_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    as_of_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    seat_name: Mapped[str | None] = mapped_column(TEXT)
+    window_days: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("90"))
+    n_buy: Mapped[int | None] = mapped_column(Integer)
+    n_sell: Mapped[int | None] = mapped_column(Integer)
+    net_sum: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    ret1_mean: Mapped[Decimal | None] = mapped_column(RATIO)
+    ret3_mean: Mapped[Decimal | None] = mapped_column(RATIO)
+    win1: Mapped[Decimal | None] = mapped_column(RATIO)
+    lianban_hit: Mapped[Decimal | None] = mapped_column(RATIO)
+    inst_cooccur: Mapped[Decimal | None] = mapped_column(RATIO)
+    hhi: Mapped[Decimal | None] = mapped_column(RATIO)
+    score: Mapped[Decimal | None] = mapped_column(RATIO)
+    grade: Mapped[str | None] = mapped_column(TEXT)
+    tags: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

@@ -1,7 +1,7 @@
 """数据源解析单测：用固定报文 fixture，不依赖网络（docs/testing.md）。"""
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
@@ -343,7 +343,7 @@ def test_parse_zt_reason_splits_tags_and_keeps_reason():
             "first_limit_up_time": 1794293787,
         },
         trade_date=date(2026, 11, 19),
-        ingested_at=datetime(2026, 11, 19, 7, 0, tzinfo=timezone.utc),
+        ingested_at=datetime(2026, 11, 19, 7, 0, tzinfo=UTC),
     )
     assert row.code == "002242"
     assert row.tags == ("厨房小家电", "机器人投资", "“羊”字辈")

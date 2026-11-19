@@ -163,7 +163,6 @@ class DbSnapshotAdapter:
                 days=row.limit_days or 0,
                 turnover_pct=row.turnover_pct or Decimal(0),
                 sector=row.sector,
-                amount=row.amount,
                 as_of=_cn_at(trade_date, ZT_POOL_READY),
                 ingested_at=row.ingested_at,
                 source="db",

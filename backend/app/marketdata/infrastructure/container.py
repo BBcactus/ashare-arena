@@ -5,9 +5,12 @@
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 import httpx
 
 from app.core.config import Settings
+from app.marketdata.application.emotion import GetEmotion
 from app.marketdata.application.get_profile import GetStockProfile
 from app.marketdata.application.get_quote import GetDepth, GetIndexKline, GetKline, GetQuote
 from app.marketdata.application.get_ranking import GetRanking
@@ -35,12 +38,30 @@ from app.marketdata.infrastructure.db_snapshot import (
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter, EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
 from app.marketdata.infrastructure.sina import SinaKlineAdapter, SinaSectorAdapter
+from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.marketdata.infrastructure.tencent import TencentAdapter
 from app.marketdata.infrastructure.ths import ThsZtReasonAdapter
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.db import session_scope
 from app.shared.infra.raw_store import RawStore
 from app.shared.net import edge
+
+
+@asynccontextmanager
+async def market_repo_scope():
+    """只读用的短事务：一次请求一个 session，读完即释放。"""
+    async with session_scope() as session:
+        yield SqlSyncRepository(session)
+
+
+async def _load_emotion(trade_date):
+    async with market_repo_scope() as repo:
+        return await repo.get_emotion(trade_date)
+
+
+async def _load_zt_codes(trade_date):
+    async with market_repo_scope() as repo:
+        return await repo.list_zt_codes(trade_date)
 
 
 class MarketDataContainer:
@@ -154,6 +175,15 @@ class MarketDataContainer:
         self.get_lhb_detail = GetLhbDetail(self.snapshot_port, self.calendar)
         self.get_zt_reasons = GetZtReasons(self.ths, self.calendar)
         self.get_ranking = GetRanking(self.eastmoney)
+        self.get_emotion = GetEmotion(
+            zt_pool=self.get_zt_pool,
+            zb_pool=self.get_zb_pool,
+            dt_pool=self.get_dt_pool,
+            quotes=self.quote_port,
+            load_emotion=_load_emotion,
+            load_zt_codes=_load_zt_codes,
+            calendar=self.calendar,
+        )
         self.get_stock_profile = GetStockProfile(
             self.quote_port,
             self.eastmoney,

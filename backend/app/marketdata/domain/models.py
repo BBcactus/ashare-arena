@@ -172,6 +172,11 @@ class Kline:
     as_of: datetime
     ingested_at: datetime
     source: str = "eastmoney"
+    # 后复权口径（longtou hfq_* 列）：raw 存原始价，hfq 存后复权，前复权只作 adj_* 派生
+    hfq_open: PRICE | None = None
+    hfq_high: PRICE | None = None
+    hfq_low: PRICE | None = None
+    hfq_close: PRICE | None = None
 
     def to_payload(self) -> dict:
         return {
@@ -369,6 +374,9 @@ class LhbSeat:
     sell: AMOUNT
     net: AMOUNT
     seat_type: str = "normal"   # inst / north / normal
+    seat_code: str | None = None
+    total_buy_rio: RATIO | None = None    # 买入占当日总成交比
+    rise_prob_3d: RATIO | None = None     # 席位近 3 日上涨概率
 
     def to_payload(self) -> dict:
         return {
@@ -378,6 +386,9 @@ class LhbSeat:
             "sell": str(self.sell),
             "net": str(self.net),
             "seat_type": self.seat_type,
+            "seat_code": self.seat_code,
+            "total_buy_rio": None if self.total_buy_rio is None else str(self.total_buy_rio),
+            "rise_prob_3d": None if self.rise_prob_3d is None else str(self.rise_prob_3d),
         }
 
 
@@ -430,6 +441,11 @@ class LhbDetail:
     reason: str
     as_of: datetime
     ingested_at: datetime
+    trade_id: str = ""          # 东财一条上榜记录的唯一 ID（金额不可跨记录相加）
+    trade_market: str | None = None
+    buy_amt: AMOUNT = Decimal(0)
+    sell_amt: AMOUNT = Decimal(0)
+    is_primary: bool = True     # 同一只股票多条上榜记录时，|净额| 最大的那条
     source: str = "eastmoney"
     seats_buy: tuple[LhbSeat, ...] = ()
     seats_sell: tuple[LhbSeat, ...] = ()
@@ -439,10 +455,15 @@ class LhbDetail:
             "code": self.code,
             "name": self.name,
             "trade_date": self.trade_date.isoformat(),
+            "trade_id": self.trade_id,
+            "trade_market": self.trade_market,
+            "is_primary": self.is_primary,
             "close_price": _pt(self.close_price),
             "change_pct": str(self.change_pct),
             "turnover_rate": str(self.turnover_rate),
             "accum_amount": str(self.accum_amount),
+            "buy_amt": str(self.buy_amt),
+            "sell_amt": str(self.sell_amt),
             "net_buy": str(self.net_buy),
             "buy_inst": str(self.buy_inst),
             "sell_inst": str(self.sell_inst),
@@ -562,4 +583,257 @@ class News:
             "content": self.content,
             "published_at": self.published_at.isoformat(),
             "ingested_at": self.ingested_at.isoformat(),
+        }
+@dataclass(frozen=True, slots=True)
+class MinuteBar:
+    """分钟 K 线；`bar_time` 是 K 线结束时刻，`klt=5` 表示 5 分钟。"""
+
+    bar_time: datetime
+    open: PRICE
+    high: PRICE
+    low: PRICE
+    close: PRICE
+    volume: int
+    amount: AMOUNT | None = None
+    klt: int = 5
+    source: str = "eastmoney"
+
+    def to_payload(self) -> dict:
+        return {
+            "bar_time": self.bar_time.isoformat(),
+            "klt": self.klt,
+            "open": str(self.open),
+            "high": str(self.high),
+            "low": str(self.low),
+            "close": str(self.close),
+            "volume": self.volume,
+            "amount": None if self.amount is None else str(self.amount),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StockFlowRow:
+    """个股资金流一行（比例已转 ratio）。"""
+
+    code: str
+    main_net: AMOUNT | None = None
+    main_pct: RATIO | None = None
+    super_net: AMOUNT | None = None
+    super_pct: RATIO | None = None
+    big_net: AMOUNT | None = None
+    big_pct: RATIO | None = None
+    small_net: AMOUNT | None = None
+    small_pct: RATIO | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "main_net": None if self.main_net is None else str(self.main_net),
+            "main_pct": None if self.main_pct is None else str(self.main_pct),
+            "super_net": None if self.super_net is None else str(self.super_net),
+            "big_net": None if self.big_net is None else str(self.big_net),
+            "small_net": None if self.small_net is None else str(self.small_net),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class MarginNorthRow:
+    trade_date: date
+    margin_balance: AMOUNT | None = None
+    margin_finance: AMOUNT | None = None
+    margin_securities: AMOUNT | None = None
+    margin_stock_count: int | None = None
+    north_deal_amount: AMOUNT | None = None
+    north_quota_balance: AMOUNT | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "trade_date": self.trade_date.isoformat(),
+            "margin_balance": None if self.margin_balance is None else str(self.margin_balance),
+            "margin_finance": None if self.margin_finance is None else str(self.margin_finance),
+            "margin_securities": None if self.margin_securities is None else str(self.margin_securities),
+            "margin_stock_count": self.margin_stock_count,
+            "north_deal_amount": None if self.north_deal_amount is None else str(self.north_deal_amount),
+            "north_quota_balance": None if self.north_quota_balance is None else str(self.north_quota_balance),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PoolFlowRow:
+    kind: str
+    board_code: str
+    main_net: AMOUNT | None = None
+    zt_main_net: AMOUNT | None = None
+    share_pct: RATIO | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StockThemeRow:
+    code: str
+    name: str | None = None
+    industry: str | None = None
+    region: str | None = None
+    themes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ThemeDailyRow:
+    theme: str
+    zt_count: int = 0
+    max_board: int = 1
+    board_sum: int = 0
+    codes: tuple[str, ...] = ()
+
+    def to_payload(self) -> dict:
+        return {
+            "theme": self.theme,
+            "zt_count": self.zt_count,
+            "max_board": self.max_board,
+            "board_sum": self.board_sum,
+            "codes": list(self.codes),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SealRow:
+    """封单快照一行（一个时点一只票）。"""
+
+    code: str
+    name: str | None = None
+    price: PRICE | None = None
+    seal_amount: AMOUNT | None = None
+    float_cap: AMOUNT | None = None
+    seal_ratio: RATIO | None = None
+    break_count: int | None = None
+    first_limit_time: datetime | None = None
+    board_count: int | None = None
+    ts: datetime | None = None
+    late: bool = False
+    source: str = "eastmoney"
+
+
+@dataclass(frozen=True, slots=True)
+class IntradayRow:
+    trade_date: date
+    captured_at: datetime
+    zt_count: int | None = None
+    zb_count: int | None = None
+    dt_count: int | None = None
+    zb_rate: RATIO | None = None
+    max_board: int | None = None
+    payload: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexMetaRow:
+    code: str
+    name: str
+    secid: str | None = None
+    kind: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LhbStockStatRow:
+    code: str
+    primary_trade_id: str | None = None
+    inst_net_amt: AMOUNT | None = None
+    inst_gap: AMOUNT | None = None
+    seat_inst_net_amt: AMOUNT | None = None
+    north_net_amt: AMOUNT | None = None
+    active_net_amt: AMOUNT | None = None
+    normal_net_amt: AMOUNT | None = None
+    top_buy_seat: str | None = None
+    concentration: RATIO | None = None
+    seat_check: str | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "primary_trade_id": self.primary_trade_id,
+            "inst_net_amt": None if self.inst_net_amt is None else str(self.inst_net_amt),
+            "inst_gap": None if self.inst_gap is None else str(self.inst_gap),
+            "north_net_amt": None if self.north_net_amt is None else str(self.north_net_amt),
+            "active_net_amt": None if self.active_net_amt is None else str(self.active_net_amt),
+            "normal_net_amt": None if self.normal_net_amt is None else str(self.normal_net_amt),
+            "top_buy_seat": self.top_buy_seat,
+            "concentration": None if self.concentration is None else str(self.concentration),
+            "seat_check": self.seat_check,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class LhbOrgRow:
+    code: str
+    explanation: str
+    buy_amt: AMOUNT | None = None
+    sell_amt: AMOUNT | None = None
+    net_amt: AMOUNT | None = None
+    ratio: RATIO | None = None
+    buy_times: int | None = None
+    sell_times: int | None = None
+    is_primary: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class LhbMarketStatRow:
+    trade_date: date
+    lhb_count: int | None = None
+    record_count: int | None = None
+    net_amt: AMOUNT | None = None
+    inst_net_amt: AMOUNT | None = None
+    active_net_amt: AMOUNT | None = None
+    capital_score: RATIO | None = None
+    capital_state: str | None = None
+    top_net: tuple[dict, ...] = ()
+    metrics: dict = field(default_factory=dict)
+
+    def to_payload(self) -> dict:
+        return {
+            "trade_date": self.trade_date.isoformat(),
+            "lhb_count": self.lhb_count,
+            "record_count": self.record_count,
+            "net_amt": None if self.net_amt is None else str(self.net_amt),
+            "inst_net_amt": None if self.inst_net_amt is None else str(self.inst_net_amt),
+            "active_net_amt": None if self.active_net_amt is None else str(self.active_net_amt),
+            "capital_score": None if self.capital_score is None else str(self.capital_score),
+            "capital_state": self.capital_state,
+            "top_net": list(self.top_net),
+            "metrics": self.metrics,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class LhbSeatStatsRow:
+    seat_code: str
+    as_of_date: date
+    seat_name: str | None = None
+    window_days: int = 90
+    n_buy: int | None = None
+    n_sell: int | None = None
+    net_sum: AMOUNT | None = None
+    ret1_mean: RATIO | None = None
+    ret3_mean: RATIO | None = None
+    win1: RATIO | None = None
+    lianban_hit: RATIO | None = None
+    inst_cooccur: RATIO | None = None
+    hhi: RATIO | None = None
+    score: RATIO | None = None
+    grade: str | None = None
+    tags: tuple[str, ...] = ()
+
+    def to_payload(self) -> dict:
+        return {
+            "seat_code": self.seat_code,
+            "as_of_date": self.as_of_date.isoformat(),
+            "seat_name": self.seat_name,
+            "n_buy": self.n_buy,
+            "n_sell": self.n_sell,
+            "net_sum": None if self.net_sum is None else str(self.net_sum),
+            "ret1_mean": None if self.ret1_mean is None else str(self.ret1_mean),
+            "ret3_mean": None if self.ret3_mean is None else str(self.ret3_mean),
+            "lianban_hit": None if self.lianban_hit is None else str(self.lianban_hit),
+            "hhi": None if self.hhi is None else str(self.hhi),
+            "score": None if self.score is None else str(self.score),
+            "grade": self.grade,
+            "tags": list(self.tags),
         }
