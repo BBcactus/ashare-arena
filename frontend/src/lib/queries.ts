@@ -6,6 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { apiGet } from "@/lib/api";
 import type {
+  BoardHistoryFact,
   Depth,
   DragonTigerFact,
   EmotionFact,
@@ -158,6 +159,14 @@ export function useStockProfile(code: string | null) {
 }
 
 /** 盘面情绪：盘中 3s 刷新（三池是实时快照，盘后走库）。 */
+export function useBoardHistory(days = 30) {
+  return useQuery({
+    queryKey: ["market", "board-history", days],
+    queryFn: () => apiGet<ToolResult<BoardHistoryFact>>("/market/board-history", { days }),
+    refetchInterval: 30_000,
+  });
+}
+
 export function useEmotion() {
   return useQuery({
     queryKey: ["market", "emotion"],

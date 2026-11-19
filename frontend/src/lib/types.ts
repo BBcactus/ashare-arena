@@ -380,3 +380,59 @@ export interface EmotionFact {
   ladder: LadderLevelItem[];
   warnings: string[];
 }
+
+export interface EmotionPoint {
+  trade_date: string;
+  zt_count: number | null;
+  zb_count: number | null;
+  dt_count: number | null;
+  zb_rate: string | null;
+  max_board: number | null;
+  sentiment: string | null;
+}
+
+export interface MarginFact {
+  trade_date: string;
+  margin_balance: string | null;
+  margin_finance: string | null;
+  margin_securities: string | null;
+  margin_stock_count: number | null;
+  north_deal_amount: string | null;
+  north_quota_balance: string | null;
+}
+
+export interface ThemeRow {
+  trade_date: string;
+  theme: string;
+  zt_count: number | null;
+  max_board: number | null;
+  board_sum: string | null;
+  codes: string | null;
+}
+
+export interface OverseasRow {
+  secid: string;
+  label: string;
+  us_date: string | null;
+  close: string | null;
+  change_pct: string | null;
+}
+
+export interface LhbMarketRow {
+  trade_date: string;
+  lhb_count: number | null;
+  net_amt: string | null;
+  inst_net_amt: string | null;
+  active_net_amt: string | null;
+  capital_score: number | null;
+  capital_state: string | null;
+  top_net: string | null;
+}
+
+export interface BoardHistoryFact {
+  emotion: EmotionPoint[];
+  margin: MarginFact | null;
+  themes: ThemeRow[];
+  overseas: OverseasRow[];
+  lhb_market: LhbMarketRow[];
+}

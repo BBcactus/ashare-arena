@@ -115,3 +115,5 @@
 2. 下单/撤单走 `POST /order` / `/order/{id}/cancel`，**与 agent 的 `order.place`/`order.cancel` 同一用例**，风控一致。
 3. 行情/事件/对话实时类走 SSE，不轮询（降低后端压力）。
 4. 写操作（下单/撤单/配置）返回「已受理/已入队」，最终状态靠查询确认，不假设同步完成。
+
+| `GET /api/v1/market/board-history?days=30` | 盘面历史聚合：情绪趋势 `emotion[]`、资金面 `margin`（两融/北向，单位亿元）、题材榜 `themes[]`、外盘 `overseas[]`、龙虎榜资金面 `lhb_market[]`，全部读本地库 |

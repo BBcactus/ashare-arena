@@ -1,14 +1,17 @@
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowUpRight } from "lucide-react";
 
+import { CapitalCard } from "@/components/market/capital-card";
 import { DragonTigerTable } from "@/components/market/dragon-tiger-table";
 import { EmotionSummary } from "@/components/market/emotion-summary";
+import { EmotionTrend } from "@/components/market/emotion-trend";
 import { IndexBar } from "@/components/market/index-bar";
 import { LeadersCard } from "@/components/market/leaders-card";
 import { LimitUpLadder } from "@/components/market/limit-up-ladder";
 import { LimitUpPoolTable } from "@/components/market/limit-up-pool-table";
 import { SectorFlowBoard } from "@/components/market/sector-flow-board";
 import { StockTable } from "@/components/market/stock-table";
+import { ThemeCard } from "@/components/market/theme-card";
 import { WeatherGrid } from "@/components/market/weather-grid";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -51,6 +54,8 @@ export function MarketPage() {
               <LimitUpLadder onSelect={openStock} />
             </CardContent>
           </Card>
+
+          <EmotionTrend />
 
           <Card>
             <CardContent className="p-3 sm:p-4">
@@ -105,6 +110,8 @@ export function MarketPage() {
               <SectorFlowBoard />
             </CardContent>
           </Card>
+          <ThemeCard />
+          <CapitalCard />
         </div>
       </div>
     </div>

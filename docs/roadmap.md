@@ -95,6 +95,15 @@
 - 个股详情：`/market/stock/{code}/profile` 增加 `zt_reason`，前端新增「涨停原因」卡片（原因整串 + 标签 Badge + 换手板/几天几板 + 首封时间）。
 - 验证：`pytest` 108 passed、`ruff` 全绿、`npm run typecheck`/`build` 通过；2026-11-19 实测 23 只全部有原因并落库（九阳股份 = 厨房小家电+机器人投资+「羊」字辈）。
 
+## ✅ 已落地：照搬龙头战法行情数据域（2026-11-19）
+
+- **表结构**：`kline_daily` 增加 `hfq_*`；`auction_daily/sector_daily/lhb_*` 补列；新增 `emotion_daily / seal_snapshot / kline_minute / stock_theme / theme_daily / stock_flow / margin_north_daily / pool_flow / index_meta / overseas_kline / market_intraday / lhb_org / lhb_stock_stat / lhb_market_stat / lhb_seat_stats`（迁移 `20261119_e4764879e186`）。
+- **派生计算**（`marketdata/domain/sentiment.py` + `application/emotion.py`）：情绪五档、六指标、天气 6 格、连板梯队（首板/2板/…）、晋级率、昨日涨停溢价。
+- **采集**（`scripts/sync_marketdata.py`）：`--what emotion|flows|themes|minute|seal|reasons` 增量采集；龙虎榜派生 `lhb_stock_stat/lhb_market_stat/lhb_org`（一条 TRADE_ID 一条记录，金额不跨记录相加）。
+- **历史搬迁**（`scripts/import_from_longtou.py`）：从龙头战法 PG 库分批 COPY 到本项目，幂等；已搬 18,376,756 根日线（含 hfq 回填）、龙虎榜 5 年 92,482 条记录 / 923,774 条席位、板块 159,541 行 + 资金流 127,577 行 + 成分股 96,759 行、情绪 31 天、分钟线 65,760 根、封单 2,988 行、指数 29,572 根等。
+- **接口**：`GET /market/emotion`、`GET /market/board-history`（情绪趋势/资金面/题材/外盘/龙虎榜资金）。
+- **前端**：行情首页改为龙头战法式 Dashboard（指数条 → 情绪大卡 → 左 8 栏天梯+四表 → 右 4 栏天气/领涨/主线板块/题材归因/资金面），并新增 `EmotionTrend` 迷你趋势图。
+
 ## 六、实现进度（代码）
 
 ### ✅ 已落地：盘后读库 + 前端独立页 + 连板天梯（2026-11-19）

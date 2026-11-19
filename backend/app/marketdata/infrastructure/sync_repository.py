@@ -854,5 +854,91 @@ class SqlSyncRepository:
             await self._session.execute(stmt)
         return len(values)
 
+    # ---- 盘面读接口（历史/资金面/题材/外盘），全部只读 ----
+
+    async def list_emotion(self, *, days: int = 30) -> list[dict]:
+        stmt = select(EmotionDaily).order_by(EmotionDaily.trade_date.desc()).limit(days)
+        rows = (await self._session.execute(stmt)).scalars().all()
+        out = []
+        for row in reversed(rows):
+            out.append(
+                {
+                    "trade_date": row.trade_date.isoformat(),
+                    "zt_count": row.zt_count,
+                    "zb_count": row.zb_count,
+                    "dt_count": row.dt_count,
+                    "zb_rate": row.zb_rate,
+                    "max_board": row.max_board,
+                    "promote_rate": row.promote_rate,
+                    "premium_avg": row.premium_avg,
+                    "sentiment": row.sentiment,
+                    "metrics": row.metrics,
+                }
+            )
+        return out
+
+    async def latest_margin(self) -> dict | None:
+        stmt = select(MarginNorthDaily).order_by(MarginNorthDaily.trade_date.desc()).limit(1)
+        row = (await self._session.execute(stmt)).scalars().first()
+        if row is None:
+            return None
+        return {
+            "trade_date": row.trade_date.isoformat(),
+            "margin_balance": row.margin_balance,
+            "margin_finance": row.margin_finance,
+            "margin_securities": row.margin_securities,
+            "margin_stock_count": row.margin_stock_count,
+            "north_deal_amount": row.north_deal_amount,
+            "north_quota_balance": row.north_quota_balance,
+            "ingested_at": row.ingested_at,
+        }
+
+    async def list_theme_daily(self, *, trade_date=None, limit: int = 12) -> list[dict]:
+        stmt = select(ThemeDaily).order_by(ThemeDaily.trade_date.desc(), ThemeDaily.zt_count.desc())
+        if trade_date is not None:
+            stmt = stmt.where(ThemeDaily.trade_date == trade_date)
+        rows = (await self._session.execute(stmt.limit(limit))).scalars().all()
+        return [
+            {
+                "trade_date": row.trade_date.isoformat(),
+                "theme": row.theme,
+                "zt_count": row.zt_count,
+                "max_board": row.max_board,
+                "board_sum": row.board_sum,
+                "codes": row.codes,
+            }
+            for row in rows
+        ]
+
+    async def recent_overseas(self, *, days: int = 2) -> list[dict]:
+        stmt = select(OverseasKline).order_by(OverseasKline.us_date.desc()).limit(days * 12)
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [
+            {
+                "secid": row.secid,
+                "us_date": row.us_date.isoformat() if row.us_date else None,
+                "close": row.close,
+                "change_pct": row.change_pct,
+            }
+            for row in rows
+        ]
+
+    async def latest_lhb_market(self, *, days: int = 5) -> list[dict]:
+        stmt = select(LhbMarketStat).order_by(LhbMarketStat.trade_date.desc()).limit(days)
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [
+            {
+                "trade_date": row.trade_date.isoformat(),
+                "lhb_count": row.lhb_count,
+                "net_amt": row.net_amt,
+                "inst_net_amt": row.inst_net_amt,
+                "active_net_amt": row.active_net_amt,
+                "capital_score": row.capital_score,
+                "capital_state": row.capital_state,
+                "top_net": row.top_net,
+            }
+            for row in rows
+        ]
+
     async def commit(self) -> None:
         await self._session.commit()
