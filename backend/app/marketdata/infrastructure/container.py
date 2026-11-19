@@ -14,6 +14,7 @@ from app.marketdata.application.get_snapshot import (
     GetDragonTiger,
     GetDtPool,
     GetLhbDetail,
+    GetLimitUpLadder,
     GetSectorFlow,
     GetSectorFlowHistory,
     GetSectorMembers,
@@ -21,12 +22,22 @@ from app.marketdata.application.get_snapshot import (
     GetZbPool,
     GetZtPool,
 )
+from app.marketdata.infrastructure.db_snapshot import (
+    DbKlineAdapter,
+    DbQuoteAdapter,
+    DbSnapshotAdapter,
+    LockedFirstKline,
+    LockedFirstQuote,
+    LockedFirstSnapshot,
+)
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter, EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
 from app.marketdata.infrastructure.sina import SinaKlineAdapter, SinaSectorAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
 from app.shared.infra.cache import TTLCache
+from app.shared.infra.db import session_scope
 from app.shared.infra.raw_store import RawStore
+from app.shared.net import edge
 
 
 class MarketDataContainer:
@@ -64,6 +75,13 @@ class MarketDataContainer:
     async def start(self) -> None:
         if self._client is not None:
             return
+        # 东财边缘钉 IP：脚本/服务都从同一条路装，避免 sync CLI 走正常 DNS 被断连
+        edge.configure(
+            enabled=self._settings.em_edge_enabled,
+            pins=self._settings.em_edge_pins,
+            probe_ttl=self._settings.em_edge_probe_ttl,
+        )
+        edge.install()
         s = self._settings
         limits = httpx.Limits(
             max_connections=20,
@@ -108,20 +126,28 @@ class MarketDataContainer:
         )
         self.sina_kline = SinaKlineAdapter(self._client, timeout=s.http_timeout)
         self.quote_port = FallbackQuotePort(self.eastmoney, self.tencent)
-        self.kline_port = FallbackKlinePort(self.eastmoney, self.tencent, self.sina_kline)
+        # 盘后读库：池子/龙虎榜/板块在数据定格后直接读 PG，减少上游调用；K 线同理
+        self.db_snapshot = DbSnapshotAdapter(session_scope)
+        self.snapshot_port = LockedFirstSnapshot(self.db_snapshot, self.eastmoney)
+        self.quote_port = LockedFirstQuote(DbQuoteAdapter(session_scope), self.quote_port)
+        self.kline_port = LockedFirstKline(
+            DbKlineAdapter(session_scope),
+            FallbackKlinePort(self.eastmoney, self.tencent, self.sina_kline),
+        )
         self.get_quote = GetQuote(self.quote_port)
         self.get_depth = GetDepth(self.tencent)
         self.get_kline = GetKline(self.kline_port)
         self.get_index_kline = GetIndexKline(self.kline_port)
-        self.get_zt_pool = GetZtPool(self.eastmoney, self.calendar)
-        self.get_zb_pool = GetZbPool(self.eastmoney, self.calendar)
-        self.get_dt_pool = GetDtPool(self.eastmoney, self.calendar)
+        self.get_zt_pool = GetZtPool(self.snapshot_port, self.calendar)
+        self.get_limit_up_ladder = GetLimitUpLadder(self.get_zt_pool)
+        self.get_zb_pool = GetZbPool(self.snapshot_port, self.calendar)
+        self.get_dt_pool = GetDtPool(self.snapshot_port, self.calendar)
         self.get_sprint_pool = GetSprintPool(self.eastmoney)
-        self.get_dragon_tiger = GetDragonTiger(self.eastmoney, self.calendar)
-        self.get_sector_flow = GetSectorFlow(self.eastmoney, fallback=self.sina)
+        self.get_dragon_tiger = GetDragonTiger(self.snapshot_port, self.calendar)
+        self.get_sector_flow = GetSectorFlow(self.snapshot_port, fallback=self.sina)
         self.get_sector_members = GetSectorMembers(self.eastmoney)
         self.get_sector_flow_history = GetSectorFlowHistory(self.eastmoney)
-        self.get_lhb_detail = GetLhbDetail(self.eastmoney, self.calendar)
+        self.get_lhb_detail = GetLhbDetail(self.snapshot_port, self.calendar)
         self.get_ranking = GetRanking(self.eastmoney)
 
     async def stop(self) -> None:

@@ -27,6 +27,7 @@
 | GET | `/market/quote/{code}` | 现价/涨跌/五档/昨收/涨跌停价 |
 | GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m） |
 | GET | `/market/limit-up-pool?date=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值 |
+| GET | `/market/limit-up-ladder?date=` | 连板天梯（按 board_count 聚合，含 max_days） |
 | GET | `/market/broken-board-pool?date=` | 炸板池（炸板次数/首次封板时间） |
 | GET | `/market/limit-down-pool?date=` | 跌停池（含连续跌停天数） |
 | GET | `/market/sprint-pool` | 强势股池（涨幅 ≥7%，**不可回查历史**） |
@@ -38,6 +39,8 @@
 | GET | `/market/news?keyword=&topic=` | 资讯（财联社落库） |
 
 > 日期参数统一用 `?date=YYYY-MM-DD`（内部别名 `date`，写 `trade_date` 会被忽略）。
+>
+> 盘后读库：15:05 后三池、16:00 后龙虎榜、15:30 后板块与日线行情/K 线自动从本地 PG 读取（`source="db"`），库里没有才回退上游；盘中仍走实时源。日线行情在当日日线入库前会回退实时源。
 
 ### 自选（watchlist，前端「自选」栏）
 

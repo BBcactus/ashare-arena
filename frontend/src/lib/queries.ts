@@ -10,6 +10,7 @@ import type {
   DragonTigerFact,
   IndexKlineFact,
   KlineFact,
+  LadderFact,
   Quote,
   RankingFact,
   RankingSort,
@@ -59,6 +60,16 @@ export function useLimitUpPool() {
     queryKey: ["market", "limit-up-pool"],
     queryFn: () =>
       apiGet<ToolResult<ZtPoolFact>>("/market/limit-up-pool", undefined),
+    refetchInterval: 10000,
+  });
+}
+
+/** 连板天梯：10s 刷新。 */
+export function useLimitUpLadder() {
+  return useQuery({
+    queryKey: ["market", "limit-up-ladder"],
+    queryFn: () =>
+      apiGet<ToolResult<LadderFact>>("/market/limit-up-ladder", undefined),
     refetchInterval: 10000,
   });
 }

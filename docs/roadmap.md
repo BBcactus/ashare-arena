@@ -85,6 +85,13 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：盘后读库 + 前端独立页 + 连板天梯（2026-11-19）
+
+- 盘后读库：`marketdata/infrastructure/db_snapshot.py` 新增 `DbSnapshotAdapter` / `DbKlineAdapter` / `DbQuoteAdapter` 与 `LockedFirst*` 包装；三池 15:05、龙虎榜 16:00、板块与日线 15:30 之后优先读 PG（`source="db"`），库里没有才回退上游，盘中仍走实时源。
+- 连板天梯：`application/get_snapshot.py::GetLimitUpLadder` + `GET /market/limit-up-ladder`。
+- 东财边缘钉 IP：`shared/net/edge.py`（DoH 发现 + 探测 + `socket.getaddrinfo` patch，修复 httpx 传 bytes 主机的坑），push2/push2his 直连恢复。
+- 前端：新增 `/market/stocks`、`/market/limit-up`（天梯 + 涨停池）、`/market/dragon-tiger`、`/market/sectors` 四个独立页，行情栏每个 Tab 右上角「查看全部」跳转。
+
 ### ✅ 已落地：照搬「龙头战法」数据能力（读接口层，2026-11-19）
 
 目标：把 longtou 项目已验证的数据源与解析口径搬进 `marketdata`，个股/涨停池/指数/龙虎榜+席位/板块全打通。

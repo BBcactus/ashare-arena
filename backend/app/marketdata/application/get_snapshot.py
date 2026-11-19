@@ -84,6 +84,45 @@ class GetZbPool(_PoolBase):
     kind = "zb"
 
 
+class GetLimitUpLadder:
+    """连板天梯：把涨停池按连续板数聚合（盘后读库时同样适用）。"""
+
+    def __init__(self, pools: GetZtPool) -> None:
+        self._pools = pools
+
+    async def execute(
+        self, trade_date: date | None = None, *, now: datetime | None = None
+    ) -> ToolResult:
+        result = await self._pools.execute(trade_date, now=now)
+        if result.fact is None:
+            return result
+        buckets: dict[int, list[dict]] = {}
+        for stock in result.fact["stocks"]:
+            days = int(stock.get("board_count") or 0)
+            buckets.setdefault(days, []).append(stock)
+        ladder = [
+            {
+                "days": days,
+                "label": f"{days}板" if days > 0 else "首板待定",
+                "count": len(items),
+                "stocks": sorted(items, key=lambda item: item.get("code") or ""),
+            }
+            for days, items in sorted(buckets.items(), reverse=True)
+        ]
+        return ToolResult.ok_result(
+            {
+                "trade_date": result.fact["trade_date"],
+                "is_final": result.fact["is_final"],
+                "count": result.fact["count"],
+                "max_days": max(buckets) if buckets else 0,
+                "ladder": ladder,
+                "notes": result.fact.get("notes", []),
+            },
+            evidence=result.evidence,
+            as_of=result.as_of,
+        )
+
+
 class GetDtPool(_PoolBase):
     kind = "dt"
 

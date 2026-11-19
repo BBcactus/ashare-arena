@@ -27,10 +27,19 @@ from app.marketdata.api.routes import router as market_router
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
+from app.shared.net import edge
 from app.trading.api.routes import router as trading_router
 from app.trading.infrastructure.container import TradingContainer
 
 logger = logging.getLogger(__name__)
+
+# 东财 push2/push2his 被 CDN 边缘断连时钉到可用边缘（必须在任何 httpx 客户端建立前装好）
+edge.configure(
+    enabled=settings.em_edge_enabled,
+    pins=settings.em_edge_pins,
+    probe_ttl=settings.em_edge_probe_ttl,
+)
+edge.install()
 
 
 @asynccontextmanager

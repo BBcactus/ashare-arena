@@ -77,6 +77,12 @@ async def get_limit_up_pool(request: Request, trade_date: DateQuery = None):
     return api_ok(result.to_dict())
 
 
+@router.get("/limit-up-ladder")
+async def get_limit_up_ladder(request: Request, trade_date: DateQuery = None):
+    result = await _container(request).get_limit_up_ladder.execute(trade_date)
+    return api_ok(result.to_dict())
+
+
 @router.get("/limit-down-pool")
 async def get_limit_down_pool(request: Request, trade_date: DateQuery = None):
     result = await _container(request).get_dt_pool.execute(trade_date)

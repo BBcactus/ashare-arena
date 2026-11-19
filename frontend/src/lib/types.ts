@@ -108,12 +108,34 @@ export interface ZtStock {
   seal_amount: string;
   turnover_pct: string;
   limit_days: number;
+  board_count: number;
+  zt_stat: string | null;
+  seal_ratio: string | null;
+  float_cap: string | null;
+  amount: string | null;
   price: string | null;
   change_pct: string | null;
   sector: string | null;
   as_of: string;
   ingested_at: string;
   source: string;
+}
+
+export interface LadderRung {
+  days: number;
+  label: string;
+  count: number;
+  stocks: ZtStock[];
+}
+
+/** 连板天梯：涨停池按 board_count 聚合。 */
+export interface LadderFact {
+  trade_date: string;
+  is_final: boolean;
+  count: number;
+  max_days: number;
+  ladder: LadderRung[];
+  notes: string[];
 }
 
 export interface ZtPoolFact {

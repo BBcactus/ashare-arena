@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     rate_limit_per_min: int = 120
 
+    # 数据源网络（东财边缘钉 IP，见 app/shared/net/edge.py）
+    em_edge_enabled: bool = True
+    em_edge_pins: str = ""  # JSON，形如 {"push2.eastmoney.com":["1.2.3.4"]}
+    em_edge_probe_ttl: float = 600.0
+
     # 交易（切片 B）
     dev_principal_id: int = 1  # dev 免鉴权时使用的种子账户主人；切片 D 接 identity 后废弃
     matcher_enabled: bool = True
