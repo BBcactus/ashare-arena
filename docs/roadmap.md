@@ -93,9 +93,19 @@
 - 涨停/炸板/跌停/强势股：`_PoolBase` 统一池子用例，新增 `GET /market/broken-board-pool|limit-down-pool|sprint-pool`；`ZtStock` 补 `board_count/zt_stat/seal_ratio/float_cap/amount`，`ZbStock`/`DtStock`/`SprintStock` 三种新模型。跌停池 `sort=zdp:asc` 的坑已固化在适配器里。
 - 龙虎榜 + 席位：新增 `GET /market/dragon-tiger/detail?date=`，拉 3 张报表（榜单 + 买入席位 + 卖出席位），`seat_type` 分类 `inst/north/normal`，聚合 `buy_inst/sell_inst` 与买卖各五席。
 - 板块：`SectorFlow` 补 `kind/change_pct/turnover_pct/amount/up_count/down_count`，行业/概念分页（每页 0.9s）拉全；新增 `GET /market/sector/{code}/members`（按 total 翻页，避开每页 100 上限）与 `GET /market/sector/{code}/flow-history?days=90`（走 `fflow/daykline`，因为板块 `kline/get` 的 f62 恒 0）；行业板块新增新浪 `newSinaHy` 兜底（明确标注 `net_inflow_missing`）。
-- 指数：`index_kline` 表与 `GET /market/index/{code}/kline` 已有，历史回填脚本 `backend/scripts/import_longtou.sh` 可一次灌全量。
-- 验证：后端单测 **102 passed**（新增 `test_marketdata_fallbacks.py`：腾讯主板/科创量纲、新浪解析、主备切换）+ `ruff` 全绿；真机冒烟：涨停池 23 / 炸板 24 / 跌停 68 / 强势股 94、龙虎榜 82 只含席位、板块资金流历史 20 天、东财 push2 被封时行情与行业板块自动降级。
-- 未搬（后续）：指数/日线/分钟线/封单/涨停原因/题材/申万/情绪的**落库与调度**（当前是读接口层，`Sync*` 用例与定时任务未建）。
+- 指数：`index_kline` 表与 `GET /market/index/{code}/kline` 已有；新增 `EastmoneyAdapter.get_index_kline_all` 向前翻页拉全历史（单次上限 2000），腾讯 `get_index_kline_all` 与新浪 `SinaKlineAdapter` 依次兜底（北证 50 腾讯只有 1 根，靠「少于 100 根视为不可用」切到新浪补 1023 根）。
+- 验证：后端单测 **104 passed**（`test_marketdata_fallbacks.py` 覆盖腾讯主板/科创量纲、新浪 JSONP 解析、主备切换、K 线源按历史长度择源）+ `ruff` 全绿；真机冒烟：涨停池 23 / 炸板 24 / 跌停 68 / 强势股 94、龙虎榜 78 只含 890 席位、板块资金流历史 20 天、东财 push2 被封时行情与行业板块自动降级、六大指数全历史入库（sh 8767 / sz 8722 / hs300 5313 / cyb 3999 / kc50 1668 / bj50 1105 根）。
+
+### ✅ 已落地：行情数据落库层（Sync，2026-11-19）
+
+目标：把 longtou 的「采集入库」能力搬过来，不再只有读接口。
+
+- `marketdata/domain/ports.py` 增 `SyncRepository` Protocol（`upsert_pools / upsert_sector_daily / upsert_index_kline / replace_lhb / commit`），`KlinePort` 增 `get_index_kline_all`；应用层 `application/sync.py` 提供 `SyncPools / SyncSectorDaily / SyncIndexKline / SyncLhb`，取不到数据走 `missing` 记 gap 而非写 0。
+- `infrastructure/sync_repository.py`：PG `insert ... on conflict do update`，**`set_` 必须用 `stmt.excluded`**（引用 `table.c` 是保持旧值的空操作，曾导致池子字段刷新失效）；插入按 1000 行分批，避开 asyncpg 单语句 32767 参数上限；`replace_lhb` 先删当日再插；指数 `change_pct` 由相邻 close 计算。
+- 表结构：`zt_pool/zb_pool/dt_pool` 扩 `name/last_limit_time/seal_ratio/float_cap/amount/turnover_pct/break_count/sector/zt_stat`（可空），`index_kline` 补 `change_pct`，新增 `lhb_record`（PK trade_date+code）与 `lhb_seat`（PK trade_date+code+side+rank）；迁移 `20261119_634ca7cb3e70`。
+- CLI：`python -m scripts.sync_marketdata --what pools,lhb,sector,index [--date YYYY-MM-DD] [--index sh,bj50]`；实测 `pools,lhb` 与 `index` 全绿，`sector` 因 push2 clist 本机限流暂时 gap。
+- 未接：`system` 域调度（当前 CLI 手动跑）、日线 raw+hfq 入库、分钟线、封单快照、涨停原因/题材/申万/情绪。
+
 
 ### ✅ 已落地：trading 交易闭环（切片 B，2026-11-19）
 

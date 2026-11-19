@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -381,8 +381,41 @@ class EastmoneyAdapter:
             ),
         )
 
+    async def get_index_kline_all(
+        self, index: str, *, adjust: str = "none"
+    ) -> list[Kline]:
+        """指数全历史日线：源站单次上限 2000 根，按 `end` 向前翻页直到取空。
+
+        指数通常只有几千根（上证 8000+ 根 = 4~5 页），封顶 30 页防御性止损。
+        """
+        key = index.strip().lower()
+        secid = secid_for_index(key)
+        fqt = _ADJUST_TO_FQT.get(adjust, "0")
+
+        async def _load() -> list[Kline]:
+            bars: dict[date, Kline] = {}
+            end = "20500101"
+            for _ in range(30):
+                page = await self._fetch_kline(
+                    secid, key, 2000, fqt, _PERIOD_TO_KLT["1d"], end=end
+                )
+                new = [bar for bar in page if bar.trade_date not in bars]
+                if not new:
+                    break
+                for bar in new:
+                    bars[bar.trade_date] = bar
+                if len(page) < 2000:
+                    break
+                earliest = min(bar.trade_date for bar in page)
+                end = (earliest - timedelta(days=1)).strftime("%Y%m%d")
+            return [bars[day] for day in sorted(bars)]
+
+        return await self._cache.get_or_set(
+            f"index_kline_all:{secid}:{adjust}", self._kline_ttl, _load
+        )
+
     async def _fetch_kline(
-        self, secid: str, code: str, count: int, fqt: str, klt: str
+        self, secid: str, code: str, count: int, fqt: str, klt: str, *, end: str = "20500101"
     ) -> list[Kline]:
         if count < 1 or count > 2000:
             raise InvalidArgument("count 必须在 1..2000")
@@ -393,7 +426,7 @@ class EastmoneyAdapter:
                 "klt": klt,
                 "fqt": fqt,
                 "lmt": str(count),
-                "end": "20500101",
+                "end": end,
                 "fields1": QUOTE_FIELDS1,
                 "fields2": KLINE_FIELDS2,
             },

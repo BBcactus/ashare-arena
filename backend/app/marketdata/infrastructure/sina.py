@@ -15,15 +15,26 @@ from decimal import ROUND_HALF_UP, Decimal
 
 import httpx
 
-from app.marketdata.domain.models import SectorFlow
+from app.marketdata.domain.models import Kline, SectorFlow
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
 from app.shared.kernel.errors import DataUnavailable
-from app.shared.kernel.time import now_cn, now_utc
+from app.shared.kernel.time import combine_cn, now_cn, now_utc
 
 logger = logging.getLogger(__name__)
 
 SINA_HY_URL = "https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php?param=block"
+SINA_KLINE_URL = (
+    "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData"
+)
+SINA_INDEX_SYMBOLS = {
+    "sh": "sh000001",
+    "sz": "sz399001",
+    "cyb": "sz399006",
+    "kc50": "sh000688",
+    "bj50": "bj899050",
+    "hs300": "sh000300",
+}
 
 
 def _dec(value: str) -> Decimal | None:
@@ -124,3 +135,74 @@ class SinaSectorAdapter:
         if not sectors:
             raise DataUnavailable("新浪行业板块为空")
         return sectors
+
+
+class SinaKlineAdapter:
+    """指数日线兜底（腾讯没有北证 50 的历史，新浪有）。
+
+    接口：`CN_MarketDataService.getKLineData`，JSONP 包裹，`datalen` 上限 1023 根。
+    注：新浪日线不返回成交额（缺数据不当 0），`volume` 是股。
+    """
+
+    def __init__(self, client: httpx.AsyncClient, *, timeout: float = 8.0) -> None:
+        self._client = client
+        self._timeout = timeout
+
+    async def get_index_kline(
+        self, index: str, count: int = 120, adjust: str = "none", *, period: str = "1d"
+    ) -> list[Kline]:
+        bars = await self.get_index_kline_all(index, adjust=adjust)
+        return bars[-count:]
+
+    async def get_index_kline_all(self, index: str, *, adjust: str = "none") -> list[Kline]:
+        key = index.strip().lower()
+        symbol = SINA_INDEX_SYMBOLS.get(key)
+        if symbol is None:
+            raise DataUnavailable(f"新浪不支持的指数 {index}，仅支持 {sorted(SINA_INDEX_SYMBOLS)}")
+        try:
+            resp = await self._client.get(
+                SINA_KLINE_URL,
+                params={"symbol": symbol, "scale": 240, "ma": "no", "datalen": 1023},
+                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"},
+                timeout=self._timeout,
+            )
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise DataUnavailable(f"新浪指数日线请求失败: {symbol}（{exc}）") from exc
+        return self.parse_index_kline(resp.text, code=key)
+
+    @staticmethod
+    def parse_index_kline(text: str, *, code: str) -> list[Kline]:
+        import json
+        from datetime import date, time
+
+        start = text.find("([")
+        end = text.rfind("])")
+        if start < 0 or end < 0:
+            raise DataUnavailable("新浪指数日线返回格式异常")
+        try:
+            rows = json.loads(text[start + 1 : end + 1])
+        except ValueError as exc:
+            raise DataUnavailable(f"新浪指数日线 JSON 解析失败: {exc}") from exc
+        ingested = now_utc()
+        bars: list[Kline] = []
+        for row in rows:
+            trade_date = date.fromisoformat(row["day"])
+            bars.append(
+                Kline(
+                    code=code,
+                    trade_date=trade_date,
+                    open=Decimal(row["open"]),
+                    close=Decimal(row["close"]),
+                    high=Decimal(row["high"]),
+                    low=Decimal(row["low"]),
+                    volume=int(Decimal(row["volume"])),
+                    amount=None,
+                    as_of=combine_cn(trade_date, time(15, 0)),
+                    ingested_at=ingested,
+                    source="sina",
+                )
+            )
+        if not bars:
+            raise DataUnavailable(f"新浪指数日线为空: {code}")
+        return bars

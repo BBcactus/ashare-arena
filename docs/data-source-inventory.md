@@ -112,3 +112,13 @@
 11. **ulist 与 stock/get 字段编号不同**：批量行情 `ulist.np/get` 用 `f2,f3,f5,f6,f8,f12,f14,f15,f16,f17,f18,f124`，直接套 `stock/get` 的 `f43,f44...` 会全空。
 12. **板块成分股每页硬上限 100**：`clist?fs=b:BK0475&pz=200` 实际返回 100 条，必须按 `total` 翻页（否则只存到前 100 只）。
 13. **请求头**：东财对裸 `python-httpx` 客户端会直接断连，必须带浏览器 `User-Agent` + `Referer`。
+14. **腾讯 f6 单位不一致**：主板/创业/北交的成交量字段是「手」，科创板（68 开头）直接是「股」；统一乘 100 会让科创量放大百倍。判断 `code.startswith("68")`。
+15. **腾讯不覆盖北证 50 历史**：`param=bj899050,day,,,640,` 只回 1 根且 HTTP 200，不能靠异常发现；全历史兜底链按「返回根数 < 100 视为该源不可用」换源，最终新浪 `CN_MarketDataService.getKLineData`（`datalen` 上限 1023）补齐。
+16. **池子字段刷新必须用 `excluded`**：`insert ... on conflict do update set_={col: table.c[col]}` 是「保持旧值」的空操作，只有 `stmt.excluded[col]` 才会用本次抓到的值（曾导致涨停池的 `name/封单` 一直是 NULL）。
+17. **asyncpg 单语句参数上限 32767**：批量入库按 1000 行分批，否则 `InterfaceError: the number of query arguments cannot exceed 32767`。
+
+### 采集入库（Sync）
+
+- CLI：`cd backend && .venv/Scripts/python -m scripts.sync_marketdata --what pools,lhb,sector,index [--date YYYY-MM-DD] [--index sh,sz,cyb,kc50,bj50,hs300]`
+- 用例：`marketdata/application/sync.py`（`SyncPools / SyncSectorDaily / SyncIndexKline / SyncLhb`），端口 `SyncRepository`，实现 `infrastructure/sync_repository.py`。
+- 指数全历史：东财 `kline/get` 按 `end` 向前翻页（单次上限 2000）→ 腾讯 `fqkline/get`（约 640 根）→ 新浪（1023 根）。

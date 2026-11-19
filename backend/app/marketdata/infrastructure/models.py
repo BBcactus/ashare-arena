@@ -97,6 +97,7 @@ class IndexKline(Base):
     high: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
     low: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
     close: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
+    change_pct: Mapped[Decimal | None] = mapped_column(RATIO)  # 源未给时由相邻收盘价算出
     volume: Mapped[int] = mapped_column(ID, nullable=False)
     amount: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 早期数据可能缺成交额 → NULL
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
@@ -158,11 +159,22 @@ class _PoolColumns:
 
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    name: Mapped[str | None] = mapped_column(TEXT)
+    price: Mapped[Decimal | None] = mapped_column(PRICE)
+    change_pct: Mapped[Decimal | None] = mapped_column(RATIO)
     first_limit_time: Mapped[datetime | None] = mapped_column(TZ)  # 首封时间
+    last_limit_time: Mapped[datetime | None] = mapped_column(TZ)  # 最后封板时间
     limit_days: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
     seal_amount: Mapped[Decimal] = mapped_column(
         AMOUNT, nullable=False, server_default=text("0")
     )
+    seal_ratio: Mapped[Decimal | None] = mapped_column(RATIO)  # 封单额 / 流通市值
+    float_cap: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 流通市值
+    amount: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 成交额
+    turnover_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    break_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    sector: Mapped[str | None] = mapped_column(TEXT)  # 所属行业（东财 hybk）
+    zt_stat: Mapped[str | None] = mapped_column(TEXT)  # "N日M板"，仅涨停池
     status: Mapped[str | None] = mapped_column(TEXT)  # 最终封住/炸板
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
@@ -260,4 +272,49 @@ class AuctionDaily(Base):
     auction_volume: Mapped[int | None] = mapped_column(ID)
     auction_amount: Mapped[Decimal | None] = mapped_column(AMOUNT)
     match_ratio: Mapped[Decimal | None] = mapped_column(RATIO)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class LhbRecord(Base):
+    """龙虎榜个股榜单（16:00 后公布）。主键 `(trade_date, code)`：一天一只一次。"""
+
+    __tablename__ = "lhb_record"
+    __table_args__ = (
+        Index("ix_lhb_record_trade_date", "trade_date"),
+        Index("ix_lhb_record_code_date", "code", "trade_date"),
+    )
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    close_price: Mapped[Decimal | None] = mapped_column(PRICE)
+    change_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    turnover_rate: Mapped[Decimal | None] = mapped_column(RATIO)
+    accum_amount: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    net_buy: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 买入席位合计 - 卖出席位合计
+    buy_inst: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 机构专用席位买入合计
+    sell_inst: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    reason: Mapped[str | None] = mapped_column(TEXT)  # 上榜原因（EXPLANATION）
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class LhbSeat(Base):
+    """龙虎榜席位明细：每只股票买/卖各至多 5 席，`rank` 为榜单名次。
+
+    `seat_type` 是分类口径（`inst` 机构专用 / `north` 沪深股通 / `normal` 普通营业部），
+    由适配器按席位名称判定，落库时固化，避免每次查询重算法则漂移。
+    """
+
+    __tablename__ = "lhb_seat"
+    __table_args__ = (Index("ix_lhb_seat_code_date", "code", "trade_date"),)
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    side: Mapped[str] = mapped_column(TEXT, primary_key=True)  # buy/sell
+    rank: Mapped[int] = mapped_column(Integer, primary_key=True)  # 1..5
+    seat_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    seat_type: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'normal'"))
+    buy: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    sell: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    net: Mapped[Decimal | None] = mapped_column(AMOUNT)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

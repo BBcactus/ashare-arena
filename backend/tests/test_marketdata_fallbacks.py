@@ -6,8 +6,8 @@ from decimal import Decimal
 
 import pytest
 
-from app.marketdata.infrastructure.fallback import FallbackQuotePort
-from app.marketdata.infrastructure.sina import SinaSectorAdapter
+from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.sina import SinaKlineAdapter, SinaSectorAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import CN_TZ
@@ -126,3 +126,38 @@ async def test_fallback_quote_port_keeps_primary_when_healthy():
     await port.get_quote("600000")
     assert primary.calls == 1
     assert secondary.calls == 0
+
+
+class _KlinePort:
+    def __init__(self, bars):
+        self._bars = bars
+        self.calls = 0
+
+    async def get_index_kline_all(self, index, *, adjust="none"):
+        self.calls += 1
+        return self._bars
+
+
+@pytest.mark.asyncio
+async def test_fallback_kline_port_skips_sources_with_too_little_history():
+    thin = _KlinePort([object()])
+    full = _KlinePort([object()] * 120)
+    chain = FallbackKlinePort(thin, full)
+    bars = await chain.get_index_kline_all("bj50")
+    assert len(bars) == 120
+    assert thin.calls == 1 and full.calls == 1
+
+
+def test_sina_index_kline_parses_jsonp():
+    text = (
+        "/*<script>location.href='//sina.com';</script>*/ var _=(["
+        '{"day":"2026-11-18","open":"100.1","high":"101.2","low":"99.8","close":"100.9","volume":"12345"},'
+        '{"day":"2026-11-19","open":"100.9","high":"102.0","low":"100.5","close":"101.5","volume":"22345"}'
+        "]);"
+    )
+    bars = SinaKlineAdapter.parse_index_kline(text, code="bj50")
+    assert [b.trade_date.isoformat() for b in bars] == ["2026-11-18", "2026-11-19"]
+    assert bars[-1].close == Decimal("101.5")
+    assert bars[-1].amount is None
+    assert bars[-1].source == "sina"
+    assert bars[-1].as_of.hour == 15

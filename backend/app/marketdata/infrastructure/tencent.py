@@ -7,21 +7,32 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 
 import httpx
 
-from app.marketdata.domain.models import Depth, DepthLevel, Quote
+from app.marketdata.domain.models import Depth, DepthLevel, Kline, Quote
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
 from app.shared.kernel.errors import DataUnavailable
-from app.shared.kernel.time import CN_TZ, now_utc
+from app.shared.kernel.time import CN_TZ, combine_cn, now_utc
 from app.shared.kernel.trading_rules import normalize_code
 
 logger = logging.getLogger(__name__)
 
 TENCENT_BASE = "https://qt.gtimg.cn/q="
+TENCENT_KLINE = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+
+# 指数内码 → 腾讯符号（上证/深成/创业板/科创50/北证50/沪深300）
+INDEX_SYMBOLS = {
+    "sh": "sh000001",
+    "sz": "sz399001",
+    "cyb": "sz399006",
+    "kc50": "sh000688",
+    "bj50": "bj899050",
+    "hs300": "sh000300",
+}
 
 
 def tencent_symbol(code: str) -> str:
@@ -82,6 +93,104 @@ class TencentAdapter:
         text = resp.content.decode("gbk", errors="replace")
         await self._save_raw(symbol, text)
         return self.parse_depth(text, code=code)
+
+    # ---------------------------------------------------------------- 指数日线
+    async def get_index_kline(
+        self, index: str, count: int = 120, adjust: str = "none", *, period: str = "1d"
+    ) -> list[Kline]:
+        key = index.strip().lower()
+        symbol = INDEX_SYMBOLS.get(key)
+        if symbol is None:
+            raise DataUnavailable(f"腾讯不支持的指数 {index}，仅支持 {sorted(INDEX_SYMBOLS)}")
+        if period != "1d":
+            raise DataUnavailable(f"腾讯兜底只提供日线，收到 period={period}")
+        rows = await self._fetch_kline_rows(symbol, end=None, count=min(count, 640))
+        return [self.parse_kline_row(row, code=key, ingested_at=now_utc()) for row in rows][-count:]
+
+    async def get_index_kline_all(self, index: str, *, adjust: str = "none") -> list[Kline]:
+        """向前翻页抓全历史（源站单次最多约 640 根），封顶 40 页。"""
+        key = index.strip().lower()
+        symbol = INDEX_SYMBOLS.get(key)
+        if symbol is None:
+            raise DataUnavailable(f"腾讯不支持的指数 {index}，仅支持 {sorted(INDEX_SYMBOLS)}")
+        seen: dict[str, list] = {}
+        end: str | None = None
+        for _ in range(40):
+            rows = await self._fetch_kline_rows(symbol, end=end, count=640)
+            new = [row for row in rows if row[0] not in seen]
+            if not new:
+                break
+            for row in new:
+                seen[row[0]] = row
+            if len(rows) < 640:
+                break
+            end = min(row[0] for row in rows)
+        if not seen:
+            raise DataUnavailable(f"腾讯指数日线为空: {key}")
+        ingested = now_utc()
+        return [
+            self.parse_kline_row(seen[day], code=key, ingested_at=ingested)
+            for day in sorted(seen)
+        ]
+
+    async def get_kline_daily(
+        self, code: str, count: int = 120, adjust: str = "qfq", *, period: str = "1d"
+    ) -> list[Kline]:
+        """个股日线兜底（东财 kline/get 不可用时）。腾讯一次最多 ~640 根。"""
+        if period != "1d":
+            raise DataUnavailable(f"腾讯兜底只提供日线，收到 period={period}")
+        symbol = tencent_symbol(code)
+        fq = "" if adjust in ("none", "") else "qfq"
+        rows = await self._fetch_kline_rows(symbol, end=None, count=min(count, 640), fq=fq)
+        ingested = now_utc()
+        return [
+            self.parse_kline_row(row, code=normalize_code(code), ingested_at=ingested)
+            for row in rows
+        ][-count:]
+
+    async def _fetch_kline_rows(
+        self, symbol: str, *, end: str | None, count: int, fq: str = ""
+    ) -> list[list]:
+        param = f"{symbol},day,,{end or ''},{count},{fq}"
+        try:
+            resp = await self._client.get(
+                TENCENT_KLINE,
+                params={"param": param},
+                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
+                timeout=self._timeout,
+            )
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise DataUnavailable(f"腾讯 K 线请求失败: {symbol}（{exc}）") from exc
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise DataUnavailable(f"腾讯 K 线返回非 JSON: {symbol}") from exc
+        data = (payload.get("data") or {}).get(symbol) or {}
+        rows = data.get("day") or data.get("qfqday") or []
+        if not rows:
+            raise DataUnavailable(f"腾讯 K 线无数据: {symbol}")
+        return rows
+
+    @staticmethod
+    def parse_kline_row(row: list, *, code: str, ingested_at: datetime) -> Kline:
+        """腾讯一行：`[date, open, close, high, low, volume(手)]`（后两项可能没有成交额）。"""
+        if len(row) < 6:
+            raise DataUnavailable(f"腾讯 K 线字段不足: {row!r}")
+        trade_date = date.fromisoformat(str(row[0]))
+        return Kline(
+            code=code,
+            trade_date=trade_date,
+            open=_dec(str(row[1])) or Decimal(0),
+            close=_dec(str(row[2])) or Decimal(0),
+            high=_dec(str(row[3])) or Decimal(0),
+            low=_dec(str(row[4])) or Decimal(0),
+            volume=int(_dec(str(row[5])) or 0) * 100,
+            amount=None,  # 腾讯日线不返回成交额：缺数据不当 0
+            as_of=combine_cn(trade_date, time(15, 0)),
+            ingested_at=ingested_at,
+            source="tencent",
+        )
 
     async def get_quote(self, code: str) -> Quote:
         """单只实时行情（东财不可用时的兜底源）。"""

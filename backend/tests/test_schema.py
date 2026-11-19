@@ -30,6 +30,8 @@ EXPECTED_TABLES = {
     "dt_pool",
     "sector_daily",
     "news",
+    "lhb_record",
+    "lhb_seat",
     "auction_daily",
     # trading
     "capital_account",

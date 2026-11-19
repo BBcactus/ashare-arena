@@ -22,8 +22,8 @@ from app.marketdata.application.get_snapshot import (
     GetZtPool,
 )
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter, EastmoneyCalendarAdapter
-from app.marketdata.infrastructure.fallback import FallbackQuotePort
-from app.marketdata.infrastructure.sina import SinaSectorAdapter
+from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.sina import SinaKlineAdapter, SinaSectorAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
@@ -43,7 +43,9 @@ class MarketDataContainer:
         self.calendar: EastmoneyCalendarAdapter | None = None
 
         self.quote_port: FallbackQuotePort | None = None
+        self.kline_port: FallbackKlinePort | None = None
         self.sina: SinaSectorAdapter | None = None
+        self.sina_kline: SinaKlineAdapter | None = None
         self.get_quote: GetQuote | None = None
         self.get_depth: GetDepth | None = None
         self.get_kline: GetKline | None = None
@@ -104,11 +106,13 @@ class MarketDataContainer:
         self.sina = SinaSectorAdapter(
             self._client, raw_store=self.raw_store, cache=self.cache, timeout=s.http_timeout
         )
+        self.sina_kline = SinaKlineAdapter(self._client, timeout=s.http_timeout)
         self.quote_port = FallbackQuotePort(self.eastmoney, self.tencent)
+        self.kline_port = FallbackKlinePort(self.eastmoney, self.tencent, self.sina_kline)
         self.get_quote = GetQuote(self.quote_port)
         self.get_depth = GetDepth(self.tencent)
-        self.get_kline = GetKline(self.eastmoney)
-        self.get_index_kline = GetIndexKline(self.eastmoney)
+        self.get_kline = GetKline(self.kline_port)
+        self.get_index_kline = GetIndexKline(self.kline_port)
         self.get_zt_pool = GetZtPool(self.eastmoney, self.calendar)
         self.get_zb_pool = GetZbPool(self.eastmoney, self.calendar)
         self.get_dt_pool = GetDtPool(self.eastmoney, self.calendar)

@@ -64,6 +64,10 @@ class KlinePort(Protocol):
         self, index: str, count: int = 120, adjust: str = "none", *, period: str = "1d"
     ) -> list[Kline]: ...
 
+    async def get_index_kline_all(
+        self, index: str, *, adjust: str = "none"
+    ) -> list[Kline]: ...
+
 
 @runtime_checkable
 class MarketSnapshotPort(Protocol):
@@ -88,6 +92,23 @@ class MarketSnapshotPort(Protocol):
     async def get_sector_flow_history(
         self, sector_code: str, days: int = 90
     ) -> list[SectorFlowPoint]: ...
+
+
+@runtime_checkable
+class SyncRepository(Protocol):
+    """落库端口：幂等 upsert + 榜单替换。事务由调用方（基础设施容器）控制。"""
+
+    async def upsert_pools(self, kind, trade_date, stocks, *, ingested_at) -> int: ...
+
+    async def upsert_sector_daily(
+        self, trade_date, kind, sectors, *, ingested_at
+    ) -> int: ...
+
+    async def upsert_index_kline(self, index, bars, *, ingested_at) -> int: ...
+
+    async def replace_lhb(self, trade_date, details, *, ingested_at) -> tuple[int, int]: ...
+
+    async def commit(self) -> None: ...
 
 
 @runtime_checkable

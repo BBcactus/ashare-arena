@@ -136,7 +136,7 @@ class Kline:
     low: PRICE
     close: PRICE
     volume: int
-    amount: AMOUNT
+    amount: AMOUNT | None
     as_of: datetime
     ingested_at: datetime
     source: str = "eastmoney"
@@ -150,7 +150,7 @@ class Kline:
             "low": str(self.low),
             "close": str(self.close),
             "volume": self.volume,
-            "amount": str(self.amount),
+            "amount": str(self.amount) if self.amount is not None else None,
             "as_of": self.as_of.isoformat(),
             "ingested_at": self.ingested_at.isoformat(),
             "source": self.source,
