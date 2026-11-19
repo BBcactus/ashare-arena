@@ -92,6 +92,14 @@
 - 东财边缘钉 IP：`shared/net/edge.py`（DoH 发现 + 探测 + `socket.getaddrinfo` patch，修复 httpx 传 bytes 主机的坑），push2/push2his 直连恢复。
 - 前端：新增 `/market/stocks`、`/market/limit-up`（天梯 + 涨停池）、`/market/dragon-tiger`、`/market/sectors` 四个独立页，行情栏每个 Tab 右上角「查看全部」跳转。
 
+### ✅ 已落地：盘后读库 + 连板天梯 + 行情独立页（2026-11-19）
+
+- 东财边缘钉 IP：`shared/net/edge.py`（`DEFAULT_PINS` + DoH 发现 + 探测 + `socket.getaddrinfo` patch）；必须同时处理 `str` 与 `bytes` 主机名，否则 httpx 仍走 DNS 断连。
+- 盘后读库：`marketdata/infrastructure/db_snapshot.py` 的 `DbSnapshotAdapter`（三池/龙虎榜/板块）、`DbKlineAdapter`、`DbQuoteAdapter`，外包 `LockedFirstSnapshot/LockedFirstKline/LockedFirstQuote`：三池 15:05、龙虎榜 16:00、板块/日线/行情 15:30 后优先读 PG（`source="db"`），库内没有才回退上游。
+- 连板天梯：`application/get_snapshot.py::GetLimitUpLadder` + `GET /market/limit-up-ladder`（按 `board_count` 聚合，含 `max_days`）。
+- 前端独立页：`/market/stocks`（个股）、`/market/limit-up`（天梯 + 涨停池）、`/market/dragon-tiger`、`/market/sectors`；行情栏四个 Tab 右上角「查看全部」跳转，天梯个股可直接开详情。
+- 验证：`pytest` 107 passed、`ruff` 全绿、`npm run typecheck`/`build` 通过；8720 实例实测涨停池/天梯 `source=db`、`/market/quote/600000` 盘后读库（10.700，浦发银行）。
+
 ### ✅ 已落地：照搬「龙头战法」数据能力（读接口层，2026-11-19）
 
 目标：把 longtou 项目已验证的数据源与解析口径搬进 `marketdata`，个股/涨停池/指数/龙虎榜+席位/板块全打通。
