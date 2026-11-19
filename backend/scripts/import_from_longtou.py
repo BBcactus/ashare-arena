@@ -363,13 +363,38 @@ TABLES: dict[str, Mapping] = {
         batch=10000,
         update_cols=("hfq_open", "hfq_high", "hfq_low", "hfq_close"),
     ),
+    "news": Mapping(
+        source="news",
+        target="news",
+        columns=("id", "source", "title", "content", "topics", "published_at", "ingested_at"),
+        select=(
+            "select id, source, title, content,"
+            " jsonb_build_object('sectors', sectors, 'stocks', stocks, 'level', level),"
+            " to_timestamp(ts), now() from news"
+        ),
+        order="order by ts",
+        batch=2000,
+    ),
+    "auction": Mapping(
+        source="auction_daily",
+        target="auction_daily",
+        columns=("code", "trade_date", "auction_price", "auction_volume", "auction_amount",
+                 "match_ratio", "prev_close", "change_pct", "limit_up", "is_limit",
+                 "captured_at", "ingested_at"),
+        select=(
+            "select code, trade_date, price, volume, amount, turnover, prev_close, change_pct,"
+            " limit_up, is_limit, captured_at, now() from auction_daily"
+        ),
+        order="order by trade_date, code",
+        batch=5000,
+    ),
 }
 
 DEFAULT_WHAT = (
     "pools", "zb", "dt", "emotion", "index", "index_meta", "flows", "themes", "theme_daily",
     "seal", "minute", "margin", "pool_flow", "lhb", "lhb_seat", "lhb_org", "lhb_stat",
     "lhb_market", "lhb_seat_stats", "zt_reason", "intraday", "overseas", "sector", "board_flow",
-    "members",
+    "members", "news", "auction",
 )
 
 # 目标表主键（用于 ON CONFLICT DO NOTHING）
@@ -398,6 +423,8 @@ CONFLICT_KEYS: dict[str, str] = {
     "overseas_kline": "(secid, us_date)",
     "sector_daily": "(board_code, kind, trade_date)",
     "sector_flow_daily": "(board_code, trade_date)",
+    "news": "(id)",
+    "auction_daily": "(code, trade_date)",
     "sector_member": "(board_code, code)",
     "kline_daily": "(code, trade_date)",
 }

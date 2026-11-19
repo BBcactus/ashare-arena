@@ -179,3 +179,17 @@ async def get_sector_water(request: Request, kind: str = "industry", limit: int 
     """板块水位：成交额占比与相对 5 日均值的水位（本地库）。"""
     result = await _container(request).get_sector_water.execute(kind=kind, limit=limit)
     return api_ok(result.to_dict())
+
+
+@router.get("/news")
+async def get_news(request: Request, limit: int = 30, source: str | None = None):
+    """资讯流（本地库，按发布时间倒序）。"""
+    result = await _container(request).get_news.execute(limit=limit, source=source)
+    return api_ok(result.to_dict())
+
+
+@router.get("/auction")
+async def get_auction(request: Request, trade_date: DateQuery = None, limit: int = 50):
+    """集合竞价榜：竞价额前 N（默认最近一天）。"""
+    result = await _container(request).get_auction.execute(trade_date=trade_date, limit=limit)
+    return api_ok(result.to_dict())

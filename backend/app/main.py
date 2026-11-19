@@ -24,11 +24,11 @@ from fastapi.responses import JSONResponse
 from app.core.config import settings
 from app.core.middleware import TraceMiddleware
 from app.marketdata.api.routes import router as market_router
-from app.system.api.routes import router as system_router
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
 from app.shared.net import edge
+from app.system.api.routes import router as system_router
 from app.system.application.scheduler import DataScheduler
 from app.trading.api.routes import router as trading_router
 from app.trading.infrastructure.container import TradingContainer

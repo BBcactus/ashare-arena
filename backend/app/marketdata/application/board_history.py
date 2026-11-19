@@ -120,3 +120,31 @@ class GetSectorWater:
         if not fact.get("boards"):
             return ToolResult.missing("sector_water.empty", as_of=now_utc())
         return ToolResult.ok_result(fact, as_of=now_utc(), evidence=f"sector_daily {fact['kind']}")
+
+
+class GetNews:
+    """资讯流：按发布时间倒序读本地库（财联社电报等）。"""
+
+    def __init__(self, repo_scope: RepoScope) -> None:
+        self._repo_scope = repo_scope
+
+    async def execute(self, *, limit: int = 30, source: str | None = None) -> ToolResult:
+        async with self._repo_scope() as repo:
+            rows = await repo.recent_news(limit=min(limit, 100), source=source)
+        if not rows:
+            return ToolResult.missing("news.empty", as_of=now_utc())
+        return ToolResult.ok_result({"count": len(rows), "news": rows}, as_of=now_utc())
+
+
+class GetAuction:
+    """集合竞价榜：某交易日竞价额前 N 名（默认最近一天）。"""
+
+    def __init__(self, repo_scope: RepoScope) -> None:
+        self._repo_scope = repo_scope
+
+    async def execute(self, *, trade_date=None, limit: int = 50) -> ToolResult:
+        async with self._repo_scope() as repo:
+            fact = await repo.auction_top(trade_date=trade_date, limit=min(limit, 200))
+        if not fact.get("rows"):
+            return ToolResult.missing("auction.empty", as_of=now_utc())
+        return ToolResult.ok_result(fact, as_of=now_utc())

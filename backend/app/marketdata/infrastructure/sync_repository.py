@@ -9,10 +9,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +26,7 @@ from app.marketdata.domain.models import (
     ZtStock,
 )
 from app.marketdata.infrastructure.models import (
+    AuctionDaily,
     DtPool,
     EmotionDaily,
     IndexKline,
@@ -39,6 +40,7 @@ from app.marketdata.infrastructure.models import (
     LhbStockStat,
     MarginNorthDaily,
     MarketIntraday,
+    News,
     OverseasKline,
     PoolFlow,
     SealSnapshot,
@@ -1048,6 +1050,53 @@ class SqlSyncRepository:
         for index, item in enumerate(boards, start=1):
             item["rank"] = index
         return {"kind": kind, "trade_date": latest.isoformat(), "boards": boards[:limit]}
+
+    async def recent_news(self, *, limit: int = 30, source: str | None = None) -> list[dict]:
+        stmt = select(News).order_by(News.published_at.desc()).limit(limit)
+        if source:
+            stmt = stmt.where(News.source == source)
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [
+            {
+                "id": row.id,
+                "source": row.source,
+                "title": row.title,
+                "content": row.content,
+                "topics": row.topics or [],
+                "published_at": row.published_at,
+            }
+            for row in rows
+        ]
+
+    async def auction_top(self, *, trade_date: date | None, limit: int = 50) -> dict:
+        day = trade_date or await self._session.scalar(select(func.max(AuctionDaily.trade_date)))
+        if day is None:
+            return {"trade_date": None, "rows": []}
+        stmt = (
+            select(AuctionDaily)
+            .where(AuctionDaily.trade_date == day)
+            .order_by(AuctionDaily.auction_amount.desc().nulls_last())
+            .limit(limit)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return {
+            "trade_date": day,
+            "rows": [
+                {
+                    "code": row.code,
+                    "auction_price": row.auction_price,
+                    "prev_close": row.prev_close,
+                    "change_pct": row.change_pct,
+                    "limit_up": row.limit_up,
+                    "is_limit": row.is_limit,
+                    "auction_volume": row.auction_volume,
+                    "auction_amount": row.auction_amount,
+                    "match_ratio": row.match_ratio,
+                    "captured_at": row.captured_at,
+                }
+                for row in rows
+            ],
+        }
 
     async def commit(self) -> None:
         await self._session.commit()
