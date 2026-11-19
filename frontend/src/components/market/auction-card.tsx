@@ -17,9 +17,9 @@ import { cn } from "@/lib/utils";
 /** 行情首页的集合竞价迷你卡：竞价额前 12 名，整卡/单行点击进独立竞价页。 */
 export function AuctionCard() {
   const navigate = useNavigate();
-  const { data, isLoading } = useAuctionBoard(1, 12, "amount", "all");
+  const { data, isLoading } = useAuctionBoard(1, 10, "amount", "all");
   const fact = data?.fact;
-  const rows = (fact?.rows ?? fact?.items ?? []).slice(0, 12);
+  const rows = (fact?.rows ?? fact?.items ?? []).slice(0, 10);
   const open = (code?: string) =>
     navigate(code ? `/market/auction?q=${code}` : "/market/auction");
 
@@ -49,7 +49,7 @@ export function AuctionCard() {
             variant="ghost"
             size="sm"
             onClick={() => open(row.code)}
-            className="h-auto w-full justify-between gap-2 px-1 py-1 text-xs font-normal"
+            className="h-auto w-full justify-between gap-2 px-1 py-0.5 text-xs font-normal"
           >
             <span className="flex min-w-0 items-center gap-1.5">
               <span className="truncate">{row.name ?? row.code}</span>

@@ -97,8 +97,8 @@ export function MarketPage() {
               <CardTitle className="text-sm">主线板块</CardTitle>
               <span className="text-[11px] text-muted-foreground">主力净流入</span>
             </DashboardCardHeader>
-            <DashboardCardBody className="p-0">
-              <SectorFlowBoard />
+            <DashboardCardBody className="p-3">
+              <SectorFlowBoard compact />
             </DashboardCardBody>
           </DashboardCard>
           <PoolMiniCard

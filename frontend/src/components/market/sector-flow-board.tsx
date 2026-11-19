@@ -19,11 +19,16 @@ import { cn } from "@/lib/utils";
 
 import { EmptyState, ErrorState, TableSkeleton } from "./data-state";
 
+interface SectorFlowBoardProps {
+  /** 迷你卡模式：只取前 8 行、不出分页条（首页右栏「主线板块」用）。 */
+  compact?: boolean;
+}
+
 /** 板块资金流（主力净流入，10s 刷新）。 */
-export function SectorFlowBoard() {
+export function SectorFlowBoard({ compact = false }: SectorFlowBoardProps) {
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(50);
-  const query = useSectorFlow("industry", page, pageSize);
+  const [pageSize, setPageSize] = useState(compact ? 8 : 50);
+  const query = useSectorFlow("industry", page, compact ? 8 : pageSize);
   useEffect(() => {
     setPage(1);
   }, [pageSize]);
@@ -46,11 +51,13 @@ export function SectorFlowBoard() {
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
-      <div className="text-xs text-muted-foreground">
-        共 {fact.count} 个行业板块 · 按主力净流入排序
-      </div>
+      {!compact && (
+        <div className="text-xs text-muted-foreground">
+          共 {fact.count} 个行业板块 · 按主力净流入排序
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-auto">
-      <Table className="min-w-[520px]">
+      <Table className={compact ? "min-w-0" : "min-w-[520px]"}>
         <TableHeader>
           <TableRow>
             <TableHead className="w-12 text-right">排名</TableHead>
@@ -89,13 +96,15 @@ export function SectorFlowBoard() {
         </TableBody>
       </Table>
       </div>
-      <Pagination
-        className="shrink-0"
-        pagination={fact.pagination}
-        onChange={setPage}
-        onPageSizeChange={(size) => setPageSize(size)}
-        unit="个板块"
-      />
+      {compact ? null : (
+        <Pagination
+          className="shrink-0"
+          pagination={fact.pagination}
+          onChange={setPage}
+          onPageSizeChange={(size) => setPageSize(size)}
+          unit="个板块"
+        />
+      )}
     </div>
   );
 }
