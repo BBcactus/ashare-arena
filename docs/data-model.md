@@ -448,7 +448,7 @@ action          text        -- place_order/cancel/wake.done/config.set...
 subject_type    text
 subject_id      text
 trace_id        text
-result          text        -- ok/denied/error
+result          text        -- success/rejected/failed（与 backend/CLAUDE.md §10 统一；rejected=风控拒单，failed=执行出错）
 detail          jsonb
 created_at      timestamptz
 ```
