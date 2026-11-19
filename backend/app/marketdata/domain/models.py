@@ -19,6 +19,10 @@ def _pt(price: Decimal | None) -> str | None:
     return None if price is None else str(price)
 
 
+def _str(value: Decimal | None) -> str | None:
+    return None if value is None else str(value)
+
+
 @dataclass(frozen=True, slots=True)
 class Quote:
     """实时行情。`change_pct` 是比例（0.0512 = +5.12%）。"""
@@ -91,6 +95,34 @@ class RankingItem:
             "as_of": self.as_of.isoformat(),
             "ingested_at": self.ingested_at.isoformat(),
             "source": self.source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StockExtras:
+    """个股详情页的估值/资金字段（东财 ulist 专有，腾讯/新浪没有）。"""
+
+    code: str
+    turnover_rate: RATIO | None = None   # 换手率（比例）
+    volume_ratio: RATIO | None = None    # 量比
+    pe_ttm: RATIO | None = None          # 市盈率（动）
+    pb: RATIO | None = None              # 市净率
+    float_cap: AMOUNT | None = None      # 流通市值（元）
+    total_cap: AMOUNT | None = None      # 总市值（元）
+    main_net: AMOUNT | None = None       # 主力净流入（元）
+    industry: str | None = None          # 所属行业（东财口径）
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "turnover_rate": _str(self.turnover_rate),
+            "volume_ratio": _str(self.volume_ratio),
+            "pe_ttm": _str(self.pe_ttm),
+            "pb": _str(self.pb),
+            "float_cap": _str(self.float_cap),
+            "total_cap": _str(self.total_cap),
+            "main_net": _str(self.main_net),
+            "industry": self.industry,
         }
 
 

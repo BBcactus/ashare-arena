@@ -21,6 +21,7 @@ from app.marketdata.domain.models import (
     SectorFlowPoint,
     SectorMember,
     SprintStock,
+    StockExtras,
     ZbStock,
     ZtStock,
 )
@@ -34,6 +35,13 @@ class QuotePort(Protocol):
     async def get_quote(self, code: str) -> Quote: ...
 
     async def get_quotes(self, codes: list[str]) -> dict[str, Quote]: ...
+
+
+@runtime_checkable
+class StockProfilePort(Protocol):
+    """个股详情附加字段（换手/量比/估值/市值/主力净流入/行业）。"""
+
+    async def get_stock_extras(self, code: str) -> StockExtras: ...
 
 
 @runtime_checkable

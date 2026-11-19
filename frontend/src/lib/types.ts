@@ -272,3 +272,56 @@ export interface OrderFact extends OrderItem {
   frozen_remaining: string;
   duplicate?: boolean;
 }
+
+/** 个股详情附加字段（东财 ulist；腾讯/新浪没有这些列时整套为 null）。 */
+export interface StockExtras {
+  code: string;
+  turnover_rate: string | null;
+  volume_ratio: string | null;
+  pe_ttm: string | null;
+  pb: string | null;
+  float_cap: string | null;
+  total_cap: string | null;
+  main_net: string | null;
+  industry: string | null;
+}
+
+/** 龙虎榜席位。 */
+export interface LhbSeatRow {
+  name: string;
+  side: string;
+  buy: string;
+  sell: string;
+  net: string;
+  seat_type: string;
+}
+
+/** 龙虎榜明细（个股详情页用）。 */
+export interface LhbDetail {
+  code: string;
+  name: string;
+  trade_date: string;
+  close_price: string;
+  change_pct: string;
+  turnover_rate: string;
+  accum_amount: string;
+  net_buy: string;
+  buy_inst: string;
+  sell_inst: string;
+  reason: string;
+  seats_buy: LhbSeatRow[];
+  seats_sell: LhbSeatRow[];
+  as_of: string;
+  ingested_at: string;
+  source: string;
+}
+
+/** 个股详情聚合：行情 + 估值资金 + 涨停身份 + 龙虎榜身份。 */
+export interface StockProfileFact {
+  quote: Quote;
+  extras: StockExtras | null;
+  traits: { board: string; is_st: boolean; industry: string | null };
+  limit_up: (ZtStock & { trade_date?: string }) | null;
+  lhb: (LhbDetail & { trade_date?: string }) | null;
+  notes: string[];
+}

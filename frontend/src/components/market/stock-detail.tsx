@@ -1,159 +1,431 @@
+import { useState } from "react";
+import { Link } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 
 import { DepthChart } from "@/components/charts/DepthChart";
 import { KlineChart } from "@/components/charts/KlineChart";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   changeClass,
   formatAmount,
+  formatDate,
   formatLots,
   formatPrice,
   formatRatioPct,
+  formatSignedAmount,
+  formatTime,
+  toNumber,
 } from "@/lib/format";
-import { useDepth, useQuote, useStockKline } from "@/lib/queries";
-import type { Quote } from "@/lib/types";
+import {
+  useDepth,
+  useStockKline,
+  useStockProfile,
+} from "@/lib/queries";
+import type { LhbDetail, Quote, StockExtras, ZtStock } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { EmptyState, ErrorState } from "./data-state";
 
-function Field({ label, value }: { label: string; value: string }) {
+const BOARD_LABEL: Record<string, string> = {
+  main: "主板",
+  gem: "创业板",
+  star: "科创板",
+  bse: "北交所",
+};
+
+const PERIODS = [
+  { value: "1d", label: "日K" },
+  { value: "1w", label: "周K" },
+  { value: "1m", label: "月K" },
+] as const;
+
+type Period = (typeof PERIODS)[number]["value"];
+
+function Field({
+  label,
+  value,
+  className,
+}: {
+  label: string;
+  value: string;
+  className?: string;
+}) {
   return (
-    <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start sm:gap-0.5">
+    <div className="flex items-baseline justify-between gap-2 sm:block">
       <span className="text-xs text-muted-foreground">{label}</span>
-      <span className="tabular-nums">{value}</span>
+      <span className={cn("text-sm tabular-nums", className)}>{value}</span>
     </div>
   );
 }
 
-function QuoteHeader({ quote }: { quote: Quote }) {
+function changeAmount(quote: Quote): number | null {
+  const price = toNumber(quote.price);
+  const prev = toNumber(quote.prev_close);
+  if (price === null || prev === null) return null;
+  return price - prev;
+}
+
+function amplitude(quote: Quote): number | null {
+  const high = toNumber(quote.high);
+  const low = toNumber(quote.low);
+  const prev = toNumber(quote.prev_close);
+  if (high === null || low === null || !prev) return null;
+  return (high - low) / prev;
+}
+
+function HeaderCard({
+  quote,
+  extras,
+  board,
+  isSt,
+}: {
+  quote: Quote;
+  extras: StockExtras | null;
+  board?: string;
+  isSt?: boolean;
+}) {
+  const delta = changeAmount(quote);
+  const amp = amplitude(quote);
+  return (
+    <Card>
+      <CardContent className="pt-6">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="truncate text-xl font-semibold">{quote.name}</h1>
+              <span className="text-sm text-muted-foreground">{quote.code}</span>
+              {board ? (
+                <Badge variant="secondary">{BOARD_LABEL[board] ?? board}</Badge>
+              ) : null}
+              {isSt ? <Badge variant="destructive">ST</Badge> : null}
+              {extras?.industry ? (
+                <Badge variant="outline">{extras.industry}</Badge>
+              ) : null}
+            </div>
+            <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <span
+                className={cn(
+                  "text-3xl font-semibold tabular-nums",
+                  changeClass(quote.change_pct)
+                )}
+              >
+                {formatPrice(quote.price)}
+              </span>
+              <span
+                className={cn(
+                  "text-sm tabular-nums",
+                  changeClass(quote.change_pct)
+                )}
+              >
+                {delta === null
+                  ? "-"
+                  : `${delta > 0 ? "+" : ""}${delta.toFixed(2)}`}
+              </span>
+              <span
+                className={cn(
+                  "text-sm tabular-nums",
+                  changeClass(quote.change_pct)
+                )}
+              >
+                {formatRatioPct(quote.change_pct)}
+              </span>
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-x-6 gap-y-1.5 text-xs text-muted-foreground sm:grid-cols-4">
+            <Field label="今开" value={formatPrice(quote.open)} />
+            <Field label="最高" value={formatPrice(quote.high)} />
+            <Field label="最低" value={formatPrice(quote.low)} />
+            <Field label="昨收" value={formatPrice(quote.prev_close)} />
+            <Field label="涨停" value={formatPrice(quote.limit_up)} className="text-up" />
+            <Field
+              label="跌停"
+              value={formatPrice(quote.limit_down)}
+              className="text-down"
+            />
+            <Field label="振幅" value={formatRatioPct(amp, 2, false)} />
+            <Field label="成交量" value={formatLots(quote.volume)} />
+            <Field label="成交额" value={formatAmount(quote.amount)} />
+            <Field
+              label="换手率"
+              value={formatRatioPct(extras?.turnover_rate, 2, false)}
+            />
+            <Field
+              label="量比"
+              value={
+                extras?.volume_ratio === null || extras?.volume_ratio === undefined
+                  ? "-"
+                  : Number(extras.volume_ratio).toFixed(2)
+              }
+            />
+            <Field
+              label="市盈率"
+              value={
+                extras?.pe_ttm === null || extras?.pe_ttm === undefined
+                  ? "-"
+                  : Number(extras.pe_ttm).toFixed(2)
+              }
+            />
+            <Field
+              label="市净率"
+              value={
+                extras?.pb === null || extras?.pb === undefined
+                  ? "-"
+                  : Number(extras.pb).toFixed(2)
+              }
+            />
+            <Field label="流通市值" value={formatAmount(extras?.float_cap)} />
+            <Field label="总市值" value={formatAmount(extras?.total_cap)} />
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function LimitUpCard({ stock }: { stock: ZtStock & { trade_date?: string } }) {
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center justify-between text-base">
+          <span>涨停</span>
+          <Badge>{stock.zt_stat ?? `${stock.board_count}连板`}</Badge>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="grid grid-cols-2 gap-y-2">
+        <Field label="连板数" value={`${stock.board_count} 板`} />
+        <Field label="开板次数" value={`${stock.break_count} 次`} />
+        <Field label="首次封板" value={stock.first_limit_time ?? "-"} />
+        <Field label="最后封板" value={stock.last_limit_time ?? "-"} />
+        <Field label="封单金额" value={formatAmount(stock.seal_amount)} />
+        <Field
+          label="封单/流通"
+          value={formatRatioPct(stock.seal_ratio, 2, false)}
+        />
+        <Field label="成交额" value={formatAmount(stock.amount)} />
+        <Field
+          label="换手率"
+          value={formatRatioPct(stock.turnover_pct, 2, false)}
+        />
+        <Field label="所属板块" value={stock.sector ?? "-"} />
+        <Field label="数据日" value={formatDate(stock.trade_date)} />
+      </CardContent>
+    </Card>
+  );
+}
+
+function SeatList({
+  title,
+  seats,
+}: {
+  title: string;
+  seats: LhbDetail["seats_buy"];
+}) {
+  if (seats.length === 0) return null;
   return (
     <div>
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <span
-          className={cn(
-            "text-3xl font-semibold tabular-nums",
-            changeClass(quote.change_pct)
-          )}
-        >
-          {formatPrice(quote.price)}
-        </span>
-        <span
-          className={cn("text-sm tabular-nums", changeClass(quote.change_pct))}
-        >
-          {formatRatioPct(quote.change_pct)}
-        </span>
-      </div>
-      <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm sm:grid-cols-4">
-        <Field label="昨收" value={formatPrice(quote.prev_close)} />
-        <Field label="涨停" value={formatPrice(quote.limit_up)} />
-        <Field label="跌停" value={formatPrice(quote.limit_down)} />
-        <Field label="今开" value={formatPrice(quote.open)} />
-        <Field label="最高" value={formatPrice(quote.high)} />
-        <Field label="最低" value={formatPrice(quote.low)} />
-        <Field label="成交量" value={formatLots(quote.volume)} />
-        <Field label="成交额" value={formatAmount(quote.amount)} />
-      </div>
+      <div className="mb-1 text-xs text-muted-foreground">{title}</div>
+      <ul className="space-y-1">
+        {seats.slice(0, 5).map((seat, index) => (
+          <li
+            key={`${seat.name}-${index}`}
+            className="flex items-center justify-between gap-2 text-xs"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="w-3 shrink-0 text-muted-foreground">
+                {index + 1}
+              </span>
+              <span className="truncate">{seat.name}</span>
+              {seat.seat_type !== "normal" ? (
+                <Badge variant="outline" className="shrink-0">
+                  {seat.seat_type === "inst" ? "机构" : "北向"}
+                </Badge>
+              ) : null}
+            </span>
+            <span className={cn("tabular-nums", changeClass(seat.net))}>
+              {formatSignedAmount(seat.net)}
+            </span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
 
-/** 个股详情：行情 / 日K / 五档，独立页使用（15:30 后行情与 K 线走后端库读）。 */
+function LhbCard({ lhb }: { lhb: LhbDetail & { trade_date?: string } }) {
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center justify-between text-base">
+          <span>龙虎榜</span>
+          <Badge variant="secondary">{formatDate(lhb.trade_date)}</Badge>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <p className="text-xs text-muted-foreground">{lhb.reason || "-"}</p>
+        <div className="grid grid-cols-3 gap-y-2">
+          <Field
+            label="净买入"
+            value={formatSignedAmount(lhb.net_buy)}
+            className={changeClass(lhb.net_buy)}
+          />
+          <Field label="机构买" value={formatAmount(lhb.buy_inst)} />
+          <Field label="机构卖" value={formatAmount(lhb.sell_inst)} />
+        </div>
+        <SeatList title="买入席位" seats={lhb.seats_buy} />
+        <SeatList title="卖出席位" seats={lhb.seats_sell} />
+      </CardContent>
+    </Card>
+  );
+}
+
+function MoneyCard({
+  extras,
+  sector,
+}: {
+  extras: StockExtras | null;
+  sector: string | null;
+}) {
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-base">资金 / 板块</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        <Field
+          label="主力净流入"
+          value={formatSignedAmount(extras?.main_net)}
+          className={changeClass(extras?.main_net)}
+        />
+        <Field label="所属行业" value={sector ?? "-"} />
+        <Button variant="outline" size="sm" className="w-full" asChild>
+          <Link to="/market/sectors">查看板块资金流</Link>
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}
+
+/** 个股详情：东财/同花顺式排版（价格区 + 指标网格 + 周期K + 五档 + 涨停/龙虎榜/资金）。 */
 export function StockDetailContent({ code }: { code: string }) {
   const queryClient = useQueryClient();
+  const [period, setPeriod] = useState<Period>("1d");
 
-  const quoteQuery = useQuote(code);
+  const profileQuery = useStockProfile(code);
   const depthQuery = useDepth(code);
-  const klineQuery = useStockKline(code);
+  const klineQuery = useStockKline(code, period, 120);
 
-  const quote = quoteQuery.data?.fact ?? null;
+  const fact = profileQuery.data?.fact ?? null;
+  const quote = fact?.quote ?? null;
+  const extras = fact?.extras ?? null;
   const depth = depthQuery.data?.fact ?? null;
-  const klineBars = klineQuery.data?.fact?.bars ?? [];
+  const bars = klineQuery.data?.fact?.bars ?? [];
 
   const refresh = () => {
-    void queryClient.invalidateQueries({ queryKey: ["market", "quote", code] });
+    void queryClient.invalidateQueries({ queryKey: ["market", "profile", code] });
     void queryClient.invalidateQueries({ queryKey: ["market", "depth", code] });
     void queryClient.invalidateQueries({ queryKey: ["market", "kline", code] });
   };
 
   return (
     <div className="space-y-4">
-      <Card>
-        <CardHeader className="flex flex-row items-start justify-between space-y-0">
-          <div className="min-w-0">
-            <CardTitle className="truncate">
-              {quote?.name ?? code}
-            </CardTitle>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {code} · 行情 / 日K / 五档
-            </p>
-          </div>
-          <Button variant="outline" size="sm" onClick={refresh}>
-            <RefreshCw />
-            刷新
-          </Button>
-        </CardHeader>
-        <CardContent>
-          {quoteQuery.isPending ? (
-            <div className="space-y-3">
-              <Skeleton className="h-9 w-32" />
-              <Skeleton className="h-4 w-56" />
-              <Skeleton className="h-16 w-full" />
+      <div className="flex items-center justify-between">
+        <div className="text-xs text-muted-foreground">
+          {quote?.source ? `行情源 ${quote.source}` : "行情加载中"}
+          {quote?.as_of ? ` · ${formatTime(quote.as_of)}` : ""}
+        </div>
+        <Button variant="outline" size="sm" onClick={refresh}>
+          <RefreshCw />
+          刷新
+        </Button>
+      </div>
+
+      {profileQuery.isPending ? (
+        <Skeleton className="h-40 w-full" />
+      ) : profileQuery.isError ? (
+        <ErrorState
+          message={profileQuery.error.message}
+          onRetry={() => void profileQuery.refetch()}
+        />
+      ) : quote ? (
+        <HeaderCard
+          quote={quote}
+          extras={extras}
+          board={fact?.traits.board}
+          isSt={fact?.traits.is_st}
+        />
+      ) : (
+        <EmptyState message={profileQuery.data?.gap ?? "行情暂无数据"} />
+      )}
+
+      <div className="grid gap-4 lg:grid-cols-3">
+        <Card className="lg:col-span-2">
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+            <CardTitle className="text-base">K 线（前复权）</CardTitle>
+            <div className="flex gap-1">
+              {PERIODS.map((item) => (
+                <Button
+                  key={item.value}
+                  size="sm"
+                  variant={period === item.value ? "default" : "outline"}
+                  onClick={() => setPeriod(item.value)}
+                >
+                  {item.label}
+                </Button>
+              ))}
             </div>
-          ) : quoteQuery.isError ? (
-            <ErrorState
-              message={quoteQuery.error.message}
-              onRetry={() => void quoteQuery.refetch()}
-            />
-          ) : quote ? (
-            <QuoteHeader quote={quote} />
-          ) : (
-            <EmptyState message={quoteQuery.data?.gap ?? "行情暂无数据"} />
-          )}
-        </CardContent>
-      </Card>
+          </CardHeader>
+          <CardContent>
+            {klineQuery.isPending ? (
+              <Skeleton className="h-[320px] w-full sm:h-[360px]" />
+            ) : klineQuery.isError ? (
+              <ErrorState
+                message={klineQuery.error.message}
+                onRetry={() => void klineQuery.refetch()}
+              />
+            ) : bars.length === 0 ? (
+              <EmptyState message={klineQuery.data?.gap ?? "暂无 K 线数据"} />
+            ) : (
+              <KlineChart bars={bars} />
+            )}
+          </CardContent>
+        </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">日K（前复权）</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {klineQuery.isPending ? (
-            <Skeleton className="h-[320px] w-full sm:h-[360px]" />
-          ) : klineQuery.isError ? (
-            <ErrorState
-              message={klineQuery.error.message}
-              onRetry={() => void klineQuery.refetch()}
-            />
-          ) : klineBars.length === 0 ? (
-            <EmptyState message={klineQuery.data?.gap ?? "暂无 K 线数据"} />
-          ) : (
-            <KlineChart bars={klineBars} />
-          )}
-        </CardContent>
-      </Card>
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base">五档盘口</CardTitle>
+          </CardHeader>
+          <CardContent>
+            {depthQuery.isPending ? (
+              <Skeleton className="h-[260px] w-full" />
+            ) : depthQuery.isError ? (
+              <ErrorState
+                message={depthQuery.error.message}
+                onRetry={() => void depthQuery.refetch()}
+              />
+            ) : depth ? (
+              <DepthChart depth={depth} />
+            ) : (
+              <EmptyState message={depthQuery.data?.gap ?? "暂无五档数据"} />
+            )}
+          </CardContent>
+        </Card>
+      </div>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">五档盘口</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {depthQuery.isPending ? (
-            <Skeleton className="h-[260px] w-full sm:h-[300px]" />
-          ) : depthQuery.isError ? (
-            <ErrorState
-              message={depthQuery.error.message}
-              onRetry={() => void depthQuery.refetch()}
-            />
-          ) : depth ? (
-            <DepthChart depth={depth} />
-          ) : (
-            <EmptyState message={depthQuery.data?.gap ?? "暂无五档数据"} />
-          )}
-        </CardContent>
-      </Card>
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <MoneyCard extras={extras} sector={extras?.industry ?? null} />
+        {fact?.limit_up ? <LimitUpCard stock={fact.limit_up} /> : null}
+        {fact?.lhb ? <LhbCard lhb={fact.lhb} /> : null}
+      </div>
+
+      {fact?.notes?.length ? (
+        <p className="text-xs text-muted-foreground">
+          数据缺口：{fact.notes.join("；")}
+        </p>
+      ) : null}
     </div>
   );
 }

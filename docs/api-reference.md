@@ -24,8 +24,9 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/market/quote/{code}` | 现价/涨跌/五档/昨收/涨跌停价 |
-| GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m） |
+| GET | `/market/quote/{code}` | 现价/涨跌/昨收/涨跌停价（盘后读库，`source=db`） |
+| GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m；盘后读库） |
+| GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ 涨停身份 + 龙虎榜身份 |
 | GET | `/market/limit-up-pool?date=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值 |
 | GET | `/market/limit-up-ladder?date=` | 连板天梯（按 board_count 聚合，含 max_days） |
 | GET | `/market/broken-board-pool?date=` | 炸板池（炸板次数/首次封板时间） |

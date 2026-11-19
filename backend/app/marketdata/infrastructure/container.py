@@ -8,6 +8,7 @@ from __future__ import annotations
 import httpx
 
 from app.core.config import Settings
+from app.marketdata.application.get_profile import GetStockProfile
 from app.marketdata.application.get_quote import GetDepth, GetIndexKline, GetKline, GetQuote
 from app.marketdata.application.get_ranking import GetRanking
 from app.marketdata.application.get_snapshot import (
@@ -149,6 +150,9 @@ class MarketDataContainer:
         self.get_sector_flow_history = GetSectorFlowHistory(self.eastmoney)
         self.get_lhb_detail = GetLhbDetail(self.snapshot_port, self.calendar)
         self.get_ranking = GetRanking(self.eastmoney)
+        self.get_stock_profile = GetStockProfile(
+            self.quote_port, self.eastmoney, self.get_zt_pool, self.get_lhb_detail
+        )
 
     async def stop(self) -> None:
         if self._client is not None:

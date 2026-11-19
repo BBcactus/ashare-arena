@@ -83,6 +83,12 @@
 5. **横切**：安全细则（H）/ 通知通道（I）/ 测试规范（K）
 6. **外围**：前端页面结构（F）/ 部署运维（J）
 
+### ✅ 已落地：个股详情页按东财/同花顺排版（2026-11-19）
+
+- 后端：`marketdata/domain/models.py::StockExtras`、`ports.py::StockProfilePort`、`eastmoney.get_stock_extras()`（ulist `f8,f9,f10,f20,f21,f23,f62,f100`）、`application/get_profile.py::GetStockProfile`、`GET /api/v1/market/stock/{code}/profile`（行情走 quote 端口，盘后自动读库）。
+- 前端：`components/market/stock-detail.tsx` 重写为东财式排版——价格区 + 15 项指标网格 + 日/周/月 K 切换 + 五档 + 资金/板块、涨停、龙虎榜三张身份卡；`useStockKline(code, period)` 支持周期，新增 `useStockProfile`。
+- 验证：`pytest` 107 passed、`ruff` 全绿、`npm run typecheck` / `npm run build` 通过；600000（银行Ⅱ、PE 6.59）与 002242（涨停 3日3板、龙虎榜席位）实测有值。
+
 ## 六、实现进度（代码）
 
 ### ✅ 已落地：盘后读库 + 前端独立页 + 连板天梯（2026-11-19）

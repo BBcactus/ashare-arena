@@ -10,6 +10,7 @@ import type {
   DragonTigerFact,
   IndexKlineFact,
   KlineFact,
+  StockProfileFact,
   LadderFact,
   Quote,
   RankingFact,
@@ -120,18 +121,37 @@ export function useDepth(code: string | null) {
   });
 }
 
-export function useStockKline(code: string | null) {
+export function useStockKline(
+  code: string | null,
+  period: "1d" | "1w" | "1m" = "1d",
+  count = 120
+) {
   return useQuery({
-    queryKey: ["market", "kline", code, "1d", "qfq"],
+    queryKey: ["market", "kline", code, period, "qfq"],
     queryFn: () => {
       if (!code) throw new Error("缺少股票代码");
       return apiGet<ToolResult<KlineFact>>(`/market/kline/${code}`, {
-        period: "1d",
-        count: 100,
+        period,
+        count,
         adjust: "qfq",
       });
     },
     enabled: Boolean(code),
     refetchInterval: false,
+  });
+}
+
+/** 个股详情聚合（行情 + 估值/资金 + 涨停/龙虎榜身份）。 */
+export function useStockProfile(code: string | null) {
+  return useQuery({
+    queryKey: ["market", "profile", code],
+    queryFn: () => {
+      if (!code) throw new Error("缺少股票代码");
+      return apiGet<ToolResult<StockProfileFact>>(
+        `/market/stock/${code}/profile`
+      );
+    },
+    enabled: Boolean(code),
+    refetchInterval: 5000,
   });
 }

@@ -1,0 +1,77 @@
+"""个股详情聚合用例：行情 + 估值/资金 + 涨停身份 + 龙虎榜身份。
+
+对应同花顺/东财个股页首屏：价格区、关键指标、涨停原因、龙虎榜。
+行情走 quote 端口（盘后自动读库），附加字段走东财 ulist；涨停/龙虎榜复用已有用例。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from app.marketdata.application.get_snapshot import GetLhbDetail, GetZtPool
+from app.marketdata.domain.ports import QuotePort, StockProfilePort
+from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.result import ToolResult, missing, ok
+from app.shared.kernel.time import now_cn
+from app.shared.kernel.trading_rules import board_of, is_st, normalize_code
+
+
+class GetStockProfile:
+    def __init__(
+        self,
+        quotes: QuotePort,
+        extras: StockProfilePort | None = None,
+        zt_pool: GetZtPool | None = None,
+        lhb_detail: GetLhbDetail | None = None,
+    ) -> None:
+        self._quotes = quotes
+        self._extras = extras
+        self._zt_pool = zt_pool
+        self._lhb_detail = lhb_detail
+
+    async def execute(self, code: str, *, now: datetime | None = None) -> ToolResult:
+        normalized = normalize_code(code)
+        try:
+            quote = await self._quotes.get_quote(normalized)
+        except DataUnavailable as exc:
+            return missing(str(exc), evidence="东财/腾讯实时行情 → 盘后本地日线")
+
+        notes: list[str] = []
+        extras = None
+        if self._extras is not None:
+            try:
+                extras = await self._extras.get_stock_extras(normalized)
+            except Exception as exc:  # noqa: BLE001 - 附加字段缺失不影响主行情
+                notes.append(f"估值/资金字段缺失：{exc}")
+
+        zt_info = await self._find(self._zt_pool, normalized, now=now, notes=notes)
+        lhb_info = await self._find(self._lhb_detail, normalized, now=now, notes=notes)
+
+        fact = {
+            "quote": quote.to_payload(),
+            "extras": extras.to_payload() if extras is not None else None,
+            "traits": {
+                "board": str(board_of(normalized)),
+                "is_st": is_st(quote.name),
+                "industry": extras.industry if extras is not None else None,
+            },
+            "limit_up": zt_info,
+            "lhb": lhb_info,
+            "notes": notes,
+        }
+        return ok(fact, evidence="东财行情 + ulist + 涨停池 + 龙虎榜", as_of=quote.as_of)
+
+    @staticmethod
+    async def _find(usecase, code: str, *, now: datetime | None, notes: list[str]):
+        if usecase is None:
+            return None
+        try:
+            result = await usecase.execute(now=now or now_cn())
+        except DataUnavailable as exc:
+            notes.append(str(exc))
+            return None
+        fact = result.fact or {}
+        rows = fact.get("stocks") or []
+        for row in rows:
+            if row.get("code") == code:
+                return {**row, "trade_date": fact.get("trade_date")}
+        return None

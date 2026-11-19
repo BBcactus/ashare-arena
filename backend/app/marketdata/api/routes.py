@@ -32,6 +32,12 @@ def _container(request: Request) -> MarketDataContainer:
     return container
 
 
+@router.get("/stock/{code}/profile")
+async def get_stock_profile(code: str, request: Request):
+    result = await _container(request).get_stock_profile.execute(code)
+    return api_ok(result.to_dict())
+
+
 @router.get("/quote/{code}")
 async def get_quote(code: str, request: Request):
     result = await _container(request).get_quote.execute(code)

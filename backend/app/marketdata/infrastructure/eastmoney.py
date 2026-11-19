@@ -32,6 +32,7 @@ from app.marketdata.domain.models import (
     SectorFlowPoint,
     SectorMember,
     SprintStock,
+    StockExtras,
     ZbStock,
     ZtStock,
 )
@@ -67,6 +68,8 @@ QUOTE_FIELDS = "f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86,f169,f170"
 # ulist.np/get 的字段编号与 stock/get 不同：f2 现价 / f3 涨跌幅% / f12 代码 /
 # f14 名称 / f17 开 / f15 高 / f16 低 / f18 昨收 / f124 快照时间戳。
 ULIST_FIELDS = "f2,f3,f5,f6,f8,f12,f14,f15,f16,f17,f18,f124"
+# 个股详情附加字段：换手率/市盈率/量比/总市值/流通市值/市净率/主力净流入/行业
+PROFILE_FIELDS = "f8,f9,f10,f12,f20,f21,f23,f62,f100"
 QUOTE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
 KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 
@@ -213,6 +216,27 @@ class EastmoneyAdapter:
         except DataUnavailable as exc:
             logger.info("ulist 批量行情失败，退化为单只并发：%s", exc)
         return await self._fetch_quotes_each(normalized)
+
+    async def get_stock_extras(self, code: str) -> StockExtras:
+        """个股详情页的估值/资金字段（东财 ulist 专有；腾讯/新浪没有这些列）。"""
+        c = normalize_code(code)
+        payload = await self._get_json(
+            f"{self._base}/api/qt/ulist.np/get",
+            {
+                "ut": PUSH2_UT,
+                "fltt": "2",
+                "invt": "2",
+                "fields": PROFILE_FIELDS,
+                "secids": secid_for_code(c),
+            },
+            endpoint="ulist.np/get",
+        )
+        diff = (((payload or {}).get("data") or {}).get("diff")) or []
+        if isinstance(diff, dict):
+            diff = list(diff.values())
+        if not diff:
+            raise DataUnavailable(f"个股详情无数据: {c}")
+        return parse_stock_extras(diff[0])
 
     async def _fetch_quotes_ulist(self, codes: list[str]) -> dict[str, Quote]:
         secids = ",".join(secid_for_code(c) for c in codes)
@@ -1277,3 +1301,26 @@ class EastmoneyCalendarAdapter:
         await self._cache.set("calendar", calendar, 3600.0)
         return calendar
 
+
+def parse_stock_extras(data: dict[str, Any]) -> StockExtras:
+    """解析 ulist 的附加字段（百分比 ÷100，市值/净流入元）。"""
+    code = str(data.get("f12") or "").strip()
+    if not code:
+        raise DataUnavailable("个股详情缺少代码")
+    turnover = _dec(data.get("f8"))
+    industry = data.get("f100")
+    return StockExtras(
+        code=code,
+        turnover_rate=(
+            None
+            if turnover is None
+            else (turnover / Decimal(100)).quantize(Decimal("0.0001"))
+        ),
+        volume_ratio=_dec(data.get("f10")),
+        pe_ttm=_dec(data.get("f9")),
+        pb=_dec(data.get("f23")),
+        float_cap=_dec(data.get("f21")),
+        total_cap=_dec(data.get("f20")),
+        main_net=_dec(data.get("f62")),
+        industry=str(industry).strip() if industry else None,
+    )
