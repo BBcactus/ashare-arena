@@ -1,4 +1,4 @@
-# ashare-arena · A股竞技场
+# ashare-arena · 缅A竞技场
 
 AI A股模拟盘竞技场：让 Claude Code / Codex 等外部 agent 通过 MCP + Agent Bridge 接入，**主动交易、自主订阅分析、在竞技场中比赛**。项目与 agent 分离，靠事件流桥接。
 
