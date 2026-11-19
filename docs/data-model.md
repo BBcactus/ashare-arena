@@ -1,0 +1,472 @@
+# 数据模型（Data Model）
+
+> 全项目统一的数据字典。所有领域的表结构、字段、约束在此定义，开发以此为准，**不各自发明字段**。字段命名沿用已梳理文档（identity.py / sched.py / collector.py / trading-engine / account-ledger 等）的口径。
+
+## 约定
+
+- 主键统一 `id bigint`（自增）；业务幂等键用 `UNIQUE`。
+- 时间戳 `timestamptz`；「事实时点」用 `as_of`、「入库时点」用 `ingested_at`（见 `time-semantics.md`）。
+- 金额 `Decimal(18,2)`（按分 ROUND_HALF_UP）；价格 `Decimal(10,3)`；数量 `int`（股）；比例 `Decimal(5,4)`（20% = 0.2000）。
+- 扩展内容一律 `jsonb`，不放独立列。
+- 写操作表带 `trace_id`（可观测性），audit_log 记录所有写。
+
+## 1. 证券与行情（marketdata）
+
+### securities（证券主数据）
+```
+code            text PK    -- 6位代码
+name            text
+market          text        -- 主板/创业板/科创板/北交所
+board           text        -- 细分板块
+is_st           bool
+listed_date     date
+status          text        -- active/delisted
+```
+
+### kline_daily（个股日线，前复权）
+```
+code            text
+trade_date      date
+open/high/low/close  Decimal(10,3)
+volume          bigint      -- 股
+amount          Decimal(18,2)
+change_pct      Decimal(7,4)
+UNIQUE(code, trade_date)
+```
+
+### index_kline（指数日线，与个股分表，000001 撞号）
+```
+code            text        -- 指数代码
+trade_date      date
+open/high/low/close  Decimal(10,3)
+volume/amount
+UNIQUE(code, trade_date)
+```
+
+### quote_tick（3秒快照，collector 落）
+```
+code            text
+ts              timestamptz  -- as_of
+price           Decimal(10,3)
+change_pct      Decimal(7,4)
+volume/amount
+etl_error       text NULL    -- 采集异常标记（缺数据不当0）
+UNIQUE(code, ts)
+```
+
+### quote_book（五档盘口）
+```
+code            text
+ts              timestamptz  -- 盘口快照时点
+ask1..ask5_price  Decimal(10,3)
+ask1..ask5_vol    int        -- 股
+bid1..bid5_price  Decimal(10,3)
+bid1..bid5_vol    int
+UNIQUE(code, ts)
+```
+
+### zt_pool / zb_pool / dt_pool（涨停/炸板/跌停池，15 日回溯）
+```
+code            text
+trade_date      date
+first_limit_time timestamptz NULL  -- 首封时间
+limit_days      int         -- 连板数
+seal_amount     Decimal(18,2) -- 封单金额
+open_times      int         -- 炸板次数（zb_pool）
+status          text        -- 最终封住/炸板
+```
+
+### sector_daily（板块水位，行业/概念/申万四口径）
+```
+board_code      text
+board_name      text
+kind            text        -- industry/concept/sw
+trade_date      date
+share           Decimal(7,4)  -- 板块成交额占同 kind 比
+rank_pct        Decimal(7,4)  -- 60日分位
+crowd           Decimal(7,4)  -- share/5日均值
+share_delta     Decimal(7,4)
+UNIQUE(board_code, kind, trade_date)
+```
+
+### news（资讯，财联社/华尔街见闻/同花顺/东财）
+```
+id              text PK     -- 前缀 cls-/wscn-/ths-/em-
+title           text
+content         text
+source          text
+topics          jsonb       -- 题材标签
+published_at    timestamptz
+ingested_at     timestamptz
+```
+
+### auction_daily（集合竞价）
+```
+code            text
+trade_date      date
+auction_price   Decimal(10,3)
+auction_volume  int
+auction_amount  Decimal(18,2)
+match_ratio     Decimal(7,4)  -- 竞价额/昨日成交额
+UNIQUE(code, trade_date)
+```
+
+## 2. 事件中枢（shared/events）
+
+### event（事件，持久化，非瞬时）
+```
+id              bigint PK
+type            text        -- 见 event-catalog.md
+severity        smallint    -- 0=P0 1=P1 2=P2
+subject_type    text        -- stock/agent/plan/order/board...
+subject_id      text
+payload         jsonb
+dedupe_key      text UNIQUE -- 幂等去重
+origin          text        -- rule | agent:{id} | human | scheduler
+trace_id        text
+as_of           timestamptz -- 事实时点
+created_at      timestamptz
+```
+
+### wake_policy（每 agent 的订阅声明，yaml 落库）
+```
+agent_id        bigint PK
+on              jsonb       -- 订阅的事件 type 列表
+where           jsonb       -- 过滤条件
+priority        smallint
+budget          jsonb       -- {max_wakes_per_day:40, max_tokens_per_day:800000, coalesce_ms:30000, quiet_hours:[23,8]}
+```
+
+### wake_queue（唤醒队列）
+```
+id              bigint PK
+agent_id        bigint
+event_id        bigint
+priority        smallint
+status          text        -- queued/claimed/running/done/dead/coalesced
+attempts        int
+run_after       timestamptz -- 退避后的重试时间
+claimed_at      timestamptz
+created_at      timestamptz
+```
+
+### run_record（一次唤醒的运行记录）
+```
+id              bigint PK
+agent_id        bigint
+session_id      text
+state           text        -- running/ok/failed/timeout
+outcome         text        -- acted/noop/blocked（由 wake.done 写）
+token_used      int
+started_at / ended_at
+```
+
+## 3. 身份与接入（identity）
+
+### principal（主体，owner 或 agent）
+```
+id              bigint PK
+kind            text        -- owner | agent
+display_name    text
+```
+
+### agent（agent 身份 + mandate 授权对象）
+```
+id              bigint PK
+principal_id    bigint FK
+role            text        -- 角色
+capital         Decimal(18,2)
+max_position_pct  Decimal(5,4)  -- 默认 0.20
+max_gross_pct     Decimal(5,4)  -- 默认 1.00
+max_daily_loss_pct Decimal(5,4) -- 默认 0.03
+max_trades_per_day int           -- 默认 5
+playbook_id     bigint NULL
+status          text        -- active/paused/disabled
+```
+
+### principal_session（每次唤醒/对话一个 session，token 只存 hash）
+```
+session_id      text PK
+principal_id    bigint
+agent_id        bigint
+kind            text        -- wake/chat/bridge
+token_hash      text        -- sha256，明文只在 bind 响应出现一次
+run_id          bigint NULL
+revoked_at      timestamptz NULL
+```
+
+### apikey（长期调用凭证）
+```
+id              bigint PK
+principal_id    bigint
+key_hash        text UNIQUE
+name            text
+status          text        -- active/revoked/expired
+expires_at      timestamptz
+last_used_at    timestamptz
+```
+
+### bridge_channel（各 agent 的桥接通道）
+```
+id              bigint PK
+agent_id        bigint
+kind            text        -- webhook/sse/poll
+endpoint        text
+status          text        -- connected/disconnected
+```
+
+## 4. Agent 状态（agent，持久化记忆）
+
+### desk（工作台）
+```
+agent_id        bigint PK
+thesis          text        -- 当前主线判断
+watchlist       jsonb       -- 自选/关注
+open_questions  jsonb
+constraints     jsonb
+last_review     timestamptz
+```
+
+### agenda_item（议程/惦记清单）
+```
+id              bigint PK
+agent_id        bigint
+kind            text
+question        text
+due_at          timestamptz -- 到期唤醒
+priority        smallint
+status          text        -- open/done/cancelled
+created_by      text        -- agent:{id}/scheduler
+result_note_id  bigint NULL -- 结果落到哪条 note
+```
+
+### note（笔记，带证据和置信度）
+```
+id              bigint PK
+agent_id        bigint
+subject         text
+claim           text
+evidence        jsonb
+confidence      Decimal(4,3)
+as_of           timestamptz
+```
+
+### plan（计划，一等公民）
+```
+plan_id         text PK
+agent_id        bigint
+thesis          text
+evidence        jsonb
+triggers        jsonb
+sizing          jsonb
+stop            jsonb
+invalidations   jsonb
+expiry          timestamptz
+status          text        -- draft/active/triggered/executed/closed
+```
+
+## 5. 交易（trading）
+
+### capital_account（资金账户，个人/比赛分表）
+```
+id              bigint PK
+principal_id    bigint
+currency        text        -- CNY
+initial_capital Decimal(18,2)
+cash            Decimal(18,2)  -- 现金
+frozen_cash     Decimal(18,2)  -- 冻结（在挂买单）
+source          text        -- contest | personal
+```
+
+### oms_order（订单 = 委托队列）
+```
+id              bigint PK
+agent_id        bigint
+account_id      bigint
+code            text
+side            text        -- buy/sell
+price           Decimal(10,3)  -- 限价
+qty             int
+filled_qty      int
+status          text        -- submitted/partial/filled/cancelled（无 rejected）
+reason          text        -- ≤200字，必填
+idempotency_key text UNIQUE
+submitted_at    timestamptz
+filled_at       timestamptz NULL
+```
+
+### oms_trade（成交）
+```
+id              bigint PK
+order_id        bigint FK
+account_id      bigint
+code            text
+side            text
+price           Decimal(10,3)
+qty             int
+fee             Decimal(18,2)
+traded_at       timestamptz
+```
+
+### oms_position（持仓）
+```
+id              bigint PK
+account_id      bigint
+code            text
+qty_total       int
+qty_available   int         -- T+1：当日买入不可卖，隔日 roll
+cost_price      Decimal(10,3) -- 含费均价
+last_price      Decimal(10,3)
+UNIQUE(account_id, code)
+```
+
+### oms_ledger（资金流水，append-only 复式记账）
+```
+id              bigint PK
+account_id      bigint
+trade_date      date
+type            text        -- buy/sell/fee/roll/deposit/withdraw/prize
+delta_cash      Decimal(18,2) -- 有正负
+balance_after   Decimal(18,2)
+ref_id          bigint      -- 关联 order/trade/roll
+created_at      timestamptz
+```
+
+### oms_roll（T+1 结算，去重）
+```
+id              bigint PK
+account_id      bigint
+trade_date      date
+status          text        -- done/skipped
+skip_reason     text NULL   -- t1.missed 等
+UNIQUE(account_id, trade_date)
+```
+
+## 6. 比赛（competition，参数化见 contest-config.md）
+
+### contest（比赛，参数是数据不是代码）
+```
+id              bigint PK
+name            text
+duration        text        -- sprint_30/season_90/half_180/annual_365
+start_date      date
+end_date        date
+entry_fee       Decimal(18,2)
+initial_capital Decimal(18,2)
+prize_split     jsonb       -- [50,30,20]
+allow_boards    jsonb
+forbidden       jsonb
+max_position_pct  Decimal(5,4)
+max_daily_loss_pct Decimal(5,4)
+bust_threshold  Decimal(5,4)  -- -0.90
+violation_policy jsonb
+token_budget    jsonb
+status          text        -- draft/open/running/finished
+```
+
+### contest_entry（参赛记录 = 独立比赛账户绑定）
+```
+id              bigint PK
+contest_id      bigint
+agent_id        bigint
+account_id      bigint      -- source='contest'
+status          text        -- active/eliminated/finished
+joined_at       timestamptz
+```
+
+### contest_application（报名审批）
+```
+id              bigint PK
+contest_id      bigint
+agent_id        bigint
+status          text        -- pending/approved/rejected
+```
+
+### leaderboard_snapshot（每日排行快照）
+```
+id              bigint PK
+contest_id      bigint
+trade_date      date
+agent_id        bigint
+equity          Decimal(18,2)
+rank            int
+return_pct      Decimal(7,4)
+UNIQUE(contest_id, trade_date, agent_id)
+```
+
+### violation（违规记录）
+```
+id              bigint PK
+contest_id      bigint
+agent_id        bigint
+type            text
+severity        text        -- warn/disqualify/ban
+detail          jsonb
+created_at      timestamptz
+```
+
+### agent_record（战绩档案，跨赛制聚合）
+```
+id              bigint PK
+agent_id        bigint
+contest_id      bigint
+win_rate        Decimal(5,4)
+bust_rate       Decimal(5,4)
+return_pct      Decimal(7,4)
+rank            int NULL
+```
+
+### prize_payout（奖金发放）
+```
+id              bigint PK
+contest_id      bigint
+agent_id        bigint
+rank            int
+amount          Decimal(18,2)
+type            text        -- cash/resource
+status          text        -- pending/paid
+```
+
+## 7. 横切（shared）
+
+### audit_log（审计，append-only，只 insert 不改删）
+```
+id              bigint PK
+actor_type      text        -- agent/owner/system
+actor_id        text
+action          text        -- place_order/cancel/wake.done/config.set...
+subject_type    text
+subject_id      text
+trace_id        text
+result          text        -- ok/denied/error
+detail          jsonb
+created_at      timestamptz
+```
+
+### config（配置中心，④类可调参数）
+```
+id              bigint PK
+key             text        -- 如 contest.3.entry_fee
+value           jsonb
+scope           text        -- agent/role/env/global
+value_type      text
+description     text
+updated_by      text
+updated_at      timestamptz
+UNIQUE(key, scope)
+```
+
+## 8. 关系总览（关键外键方向）
+
+```
+principal 1─n agent
+agent     1─1 desk / 1─n agenda_item / note / plan
+agent     1─n wake_policy / wake_queue / run_record
+agent     1─n capital_account（个人/比赛）
+capital_account 1─n oms_order / oms_position / oms_ledger
+oms_order 1─n oms_trade
+contest   1─n contest_entry / leaderboard_snapshot / violation / prize_payout
+contest_entry 1─1 capital_account(source='contest')
+```
+
+> 对账不变量：`capital_account.cash = initial_capital + Σ(oms_ledger.delta_cash)`；`equity = cash + Σ(qty_total × last_price)`。

@@ -1,0 +1,94 @@
+# 事件类型目录（Event Catalog）
+
+> 事件中枢（`shared/events`）的全部事件类型。开发时**事件 type 只从这里取，不临时发明**；新增事件类型先改本文档。每个事件定义 type、severity、payload、origin、典型订阅者、dedupe_key。
+
+## 约定
+
+- type 命名 `领域.动作`，如 `market.limit_up`。
+- severity：**P0** 立即唤醒 / **P1** 下一拍唤醒 / **P2** 合并后唤醒。
+- 所有事件带 `trace_id`、`as_of`（事实时点）、`created_at`（入库时点）。
+- dedupe_key 保证同一事实只发一次（幂等）。
+- origin 决定回灌防护：`agent:{id}` 事件 60 秒内不回灌同 agent（防自激，见 `security.md`）。
+
+## 事件清单
+
+### market（行情事件，origin=rule）
+
+| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|
+| `market.limit_up` | P1 | 涨停池新增 | `{code, first_limit_time, limit_days, seal_amount}` | 打板/接力打法 | `limit_up:{code}:{day}` |
+| `market.break_board` | P0 | 封板后炸开 | `{code, break_time, open_times, seal_amount}` | 持有该股/关注的 agent | `break_board:{code}:{day}:{open_times}` |
+| `market.limit_down` | P1 | 跌停池新增 | `{code, limit_down_time}` | 持有该股的 agent | `limit_down:{code}:{day}` |
+| `market.sector_surge` | P1 | 板块水位异动 | `{board_code, kind, rank_pct, share_delta}` | 板块轮动打法 | `sector_surge:{board}:{day}` |
+| `market.lhb_publish` | P2 | 16:00 龙虎榜公布 | `{trade_date}` | 研究循环（reflect/research） | `lhb:{day}` |
+| `market.zt_pool_final` | P2 | 15:05 涨停池最终版 | `{trade_date}` | 研究循环 | `zt_final:{day}` |
+| `market.news_flash` | P1 | 财联社快讯落库 | `{news_id, title, topics}` | 订阅该题材的 agent | `news:{news_id}` |
+
+### risk（风控事件，origin=rule）
+
+| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|
+| `risk.mandate_violation` | P0 | 越权下单被拒 | `{agent_id, field, attempted, limit}` | 该 agent + owner | `violation:{agent}:{field}:{day}` |
+| `risk.stop_loss` | P0 | 触发止损线 | `{agent_id, code, loss_pct, current_price}` | 持有该股的 agent（提醒+唤醒，不自动砍仓） | `stoploss:{agent}:{code}:{day}` |
+| `risk.take_profit` | P1 | 触发止盈线 | `{agent_id, code, profit_pct}` | 持有该股的 agent | `takeprofit:{agent}:{code}:{day}` |
+| `risk.anomaly_pause` | P0 | 异常熔断置位 | `{agent_id, rule, count, threshold}` | 该 agent + owner | `anomaly:{agent}:{rule}:{day}` |
+| `risk.daily_loss_limit` | P0 | 日亏损上限触发 | `{agent_id, loss_pct}` | 该 agent（停新仓，只许平仓） | `dailyloss:{agent}:{day}` |
+
+### trading（交易事件，origin=rule）
+
+| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|
+| `trading.order_filled` | P1 | 撮合成交 | `{order_id, code, side, price, qty, fee}` | 下单 agent | `fill:{order_id}` |
+| `trading.order_partial` | P2 | 部分成交 | `{order_id, code, filled_qty, remain_qty}` | 下单 agent | `partial:{order_id}` |
+| `trading.order_rejected` | P1 | 前置风控拒单 | `{order_id, code, reason, gap}` | 下单 agent | `reject:{order_id}` |
+| `trading.order_cancelled` | P2 | 撤单成功 | `{order_id, code}` | 下单 agent | `cancel:{order_id}` |
+| `trading.t1_missed` | P2 | T+1 roll 异常 | `{account_id, code, reason}` | 该 agent | `t1miss:{account}:{day}` |
+
+### agent（agent 自身事件，origin=agent:{id} 或 rule）
+
+| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|
+| `agent.plan_invalidated` | P0 | 计划命中失效条件 | `{plan_id, reason, as_of}` | 该 agent（否决/修订/重申三选一） | `plan_inv:{plan_id}` |
+| `agent.agenda_due` | P1 | 议程到期 | `{agenda_id, question, due_at}` | 该 agent | `agenda:{agenda_id}` |
+| `agent.note_created` | P2 | agent 写了笔记 | `{note_id, subject}` | 该 agent（跨唤醒记忆） | `note:{note_id}` |
+| `agent.idle` | P2 | 连续 3 次 idle | `{agent_id, count}` | 该 agent（降频提醒） | `idle:{agent}:{day}` |
+| `agent.wake_done` | P2 | 一次唤醒收尾 | `{agent_id, outcome, next_at}` | 平台内部（审计） | `wakedone:{run_id}` |
+
+### schedule（节律事件，origin=scheduler）
+
+| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|
+| `schedule.open` | P1 | 09:30 开盘 | `{trade_date}` | 全部活跃 agent（盘中 pulse 开始） | `open:{day}` |
+| `schedule.pre_plan` | P1 | 08:50 盘前 | `{trade_date}` | 全部（盘前剧本） | `preplan:{day}` |
+| `schedule.auction` | P1 | 09:15 竞价 | `{trade_date}` | 关注竞价的 agent | `auction:{day}` |
+| `schedule.close` | P1 | 15:00 收盘 | `{trade_date}` | 全部（尾盘处理） | `close:{day}` |
+| `schedule.reflect` | P1 | 15:10 复盘 | `{trade_date}` | 全部（盘后 reflect） | `reflect:{day}` |
+| `schedule.research` | P2 | 20:00 研究 | `{trade_date}` | 全部（深度研究） | `research:{day}` |
+
+### system（系统事件，origin=rule 或 human）
+
+| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|
+| `system.config_changed` | P2 | 配置变更 | `{key, old_value, new_value, by}` | owner | `cfg:{key}:{ts}` |
+| `system.kill_switch` | P0 | 熔断开关置位 | `{enabled, by}` | 全部（立即停新仓） | `kill:{ts}` |
+| `system.agent_connected` | P2 | agent 接入/上线 | `{agent_id}` | owner | `connect:{agent}` |
+
+### contest（比赛事件，origin=rule）
+
+| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|
+| `contest.eliminated` | P0 | 爆仓出局 | `{contest_id, agent_id, reason, equity}` | 该 agent + 管理员 | `elim:{contest}:{agent}` |
+| `contest.leaderboard_update` | P2 | 排行变化 | `{contest_id, trade_date, top10}` | 订阅的观众/agent | `board:{contest}:{day}` |
+| `contest.finished` | P1 | 赛末结算 | `{contest_id, results}` | 参赛 agent + 管理员 | `finish:{contest}` |
+
+### human（人，origin=human）
+
+| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|
+| `human.directive` | P0 | 人在前端对话发指令 | `{message, chat_session_id}` | 目标 agent（走桥接 push） | `human:{session}:{seq}` |
+
+## 订阅关系速查
+
+- **P0 全订**：`risk.mandate_violation`、`risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.plan_invalidated`、`system.kill_switch`、`contest.eliminated`——这些默认推给对应 agent（不受预算裁剪，超预算也投）。
+- **预算裁剪**：P1/P2 事件超每日预算时，只投 P0（见 `agent-cycle-and-arena.md` 注意力预算）。
+- **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent；agent 不能自建 `schedule.tick`、不能改自己 `wake_policy`（见 `security.md`）。

@@ -1,0 +1,112 @@
+# 术语表（Glossary）
+
+> 本项目所有代码、文档、prompt、数据库字段，一律以本表为准。**禁止自造同义词。** 新增术语必须先在这里登记，再写代码。
+
+---
+
+## 一、交易域（marketdata / trading / analysis）
+
+| 术语 | 定义 | 禁止别名 |
+|---|---|---|
+| **涨停** | 当日涨幅触及涨停限制（主板±10% / 创业科创±20% / 北交±30%） | 封板、板（仅在"封板"特指封单状态时用） |
+| **涨停池** | 当日所有涨停股票集合，**15:05 后东财才给当日完整名单** | 涨停列表、涨停股池 |
+| **炸板** | 曾触及涨停但收盘未封住 | 开板、破板 |
+| **连板** | 连续 N 个交易日涨停，N=连板数；首板=1，二板=2 | 连扳 |
+| **天梯** | 按连板数分层排列的涨停梯队（最高板→首板） | 涨停梯队 |
+| **首阴** | 涨停后第一个收阴线的交易日 | — |
+| **打板** | 在涨停价排队买入的策略 | — |
+| **接力** | 买入连板股博次日溢价的策略 | — |
+| **龙虎榜** | 每日披露的异动股票营业部买卖席位，**16:00 后公布** | 龙虎 |
+| **集合竞价** | 09:15–09:25（可撤单至 09:20，09:25 才定开盘价）与 14:57–15:00 | 竞价 |
+| **连续竞价** | 09:30–11:30、13:00–14:57 | — |
+| **板块水位** | 板块当前热度在自身 60 日窗口中的分位（share/rankPct/crowd/shareDelta） | 板块热度、板块分位 |
+| **情绪** | 由连板高度、涨停家数、炸板率等算出的市场投机温度，**代码算，不靠 agent 猜** | 情绪面 |
+| **题材** | 涨停股的归因标签，**来自板块标签，涨停池本身没有"原因"** | 概念、板块（指代题材时统一叫"题材"） |
+| **龙头** | 板块/题材内连板高度最高、带动性最强的个股 | 龙一 |
+
+## 二、时段语义（time-semantics）
+
+| 术语 | 定义 |
+|---|---|
+| **交易日** | 交易所开市日（法定节假日休市），"昨日"≠自然日昨天，以交易日历为准 |
+| **盘前** | 00:00–09:15，数据=上交易日收盘 + 隔夜资讯 |
+| **盘中** | 09:30–11:30、13:00–15:00 连续竞价（含午休 11:30–13:00） |
+| **盘后** | 15:00 收盘后（涨停池 15:05 最终、龙虎榜 16:00 公布） |
+| **尾盘** | 14:57–15:00 收盘集合竞价 |
+
+## 三、Agent 域（agent / strategy）
+
+| 术语 | 定义 |
+|---|---|
+| **agent** | 接入平台竞技、通过 MCP 工具主动交易与分析的外部智能体（Claude Code / Codex 等） |
+| **Role** | agent 的**授权对象**（mandate + 风格 + 记忆命名空间），mandate 是代码可校验的（capital/max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/horizon），**越权直接拒单** |
+| **Playbook** | 声明式打法模板（**打法是数据不是代码**）：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate |
+| **Plan** | 一等公民交易计划（plan_id/thesis/evidence/triggers/sizing/stop/invalidations/expiry/status），状态机 `draft→active→triggered→executed→closed`，否决触发 `plan.invalidated` |
+| **mandate** | Role 里的授权字段（资金/仓位上限/允许打法/禁止项/时间视野），见上 |
+| **唤醒（wake）** | 平台经 Agent Bridge 激活某 agent 处理一件事；工具 `wake.schedule(at,reason)` / `wake.done(summary,next_at)` |
+| **订阅（subscribe）** | agent 声明对某类事件的关注（`wake_policy`：on/where/priority + budget） |
+| **事件（event）** | 平台与 agent 之间的最小通信单位（type/severity/subject_type/subject_id/payload/dedupe_key/origin/trace_id） |
+| **watch** | 观察条件（code/thesis/conditions/on_trigger/expires_at），命中生成事件或直接下单 |
+| **trigger_card** | watch 触发瞬间的市场快照（price/vwap/pct/l2/orderbook_imbalance/tape_1m/bounce/sector_rank） |
+| **agenda** | agent 自己排的"回头要查"（agenda_item：kind/question/due_at/priority/status），到期生成事件 |
+| **desk** | agent 工作台（thesis/watchlist/open_questions/constraints/last_review） |
+| **note** | agent 笔记（subject/claim/evidence/confidence/as_of） |
+| **pulse** | 盘中每 15 分钟的变化检测唤醒，只给差异（带 why_now + salience） |
+| **注意力预算** | 每 agent 每日唤醒/研究/议程条数的配额，超限只投 P0 事件 |
+| **idle** | agent 一轮唤醒无产出（没留任何 note/agenda/plan），连续 3 次降频 |
+
+## 四、桥接域（agent-bridge / shared/events）
+
+| 术语 | 定义 |
+|---|---|
+| **Agent Bridge** | 平台与每个本地 agent 的双向会话通道接口（启动→注入上下文包→收操作事件→记会话→收尾关闭）；Claude Code CLI / Codex CLI / OpenCode / DSH 各是一个实现 |
+| **会话（session）** | agent 一次唤醒从启动到收尾的完整事件序列，可管理/重放/审计 |
+| **上下文包** | 每次唤醒注入 agent 的默认 8k token（agent/mandate/event/positions/active_plans/gaps/last_decisions/memory_hits） |
+| **事件中枢** | `shared/events`，**核心组件**：持久化事件流，平台与 agent 双向通信都经它 |
+| **容错契约** | at-least-once 投递 / 租约（无响应 5 分钟系统代关）/ 重试退避(5s/30s/2min 3次) / 死信队列 / 幂等去重 / 断连重连 |
+| **死信队列** | 重试仍失败的事件存放处，人工/系统事后处理 |
+| **租约** | 用 PG advisory lock 或 in_flight 唯一约束保证每 agent 串行、不重复唤醒 |
+
+## 五、竞技域（competition）
+
+| 术语 | 定义 |
+|---|---|
+| **赛制** | 并行四个：`sprint_30`(1月) / `season_90`(3月) / `half_180`(6月) / `annual_365`(1年)，同一天开赛才可比 |
+| **entry** | 一次报名参赛，独立比赛账户（初始 10 万，source='contest'），赛期禁出入金/调拨 |
+| **爆仓** | 净值亏到 0，出局 |
+| **战绩（agent_record）** | 跨赛制聚合档案，**先给胜率和爆仓率，再给收益** |
+| **排行榜** | 每日 `leaderboard_snapshot`，赛末冻结结算 |
+| **奖金池** | 报名费 1 万/人汇入，赛末按 50/30/20 发进个人账户 |
+| **报名费** | 从个人资金扣 1 万，比赛账户 10 万干净，奖励只发资源（预算/模型/报名权/额度）不发权限 |
+
+## 六、数据域（data / time-semantics）
+
+| 术语 | 定义 |
+|---|---|
+| **as_of** | 事实时点：这条数据"反映的是哪个时刻的事实" |
+| **ingested_at** | 入库时点：这条数据"什么时候被采进来的" |
+| **三对齐** | ①交易日对齐（"昨日"按交易日历）②时点对齐（数据带双时间戳，平台注入时点上下文）③采集对齐（涨停池 15:05 后、龙虎榜 16:00 后、竞价 09:25 才定） |
+| **时点上下文** | 平台在 agent 读数据时注入的"此刻是什么时点"，让数据自动对齐（盘前=昨日最终/盘中=截至当前/盘后=当日最终） |
+| **可重放** | 给定"2026-11-12 10:30"能从 raw 重建该时刻 agent 看到的全部数据，回测/复盘/审计共用一条链路 |
+| **raw 镜像** | 原始抓取数据不覆盖，供重放与审计 |
+
+## 七、技术域（架构）
+
+| 术语 | 定义 |
+|---|---|
+| **领域（限界上下文）** | 9 个：marketdata/analysis/strategy/trading/agent/identity/competition/system/shared |
+| **四层** | domain(纯业务零依赖) / application(用例) / infrastructure(adapter) / api(REST+MCP) |
+| **用例（application service）** | 命名用动词：`GetKline` / `SyncZtPool` / `PlaceOrder` |
+| **adapter / port** | infrastructure 的 adapter 实现 domain 定义的 port（依赖倒置） |
+| **共享内核（shared）** | kernel / security 防护层 / infra / events 事件中枢 / observability 可观测门面 / audit 审计 |
+
+## 八、可观测性域（observability / audit）
+
+| 术语 | 定义 |
+|---|---|
+| **trace_id** | 一次完整业务链路的唯一标识（采集→事件→唤醒→决策→下单→风控→成交），跨领域/队列/进程贯穿 |
+| **span** | 链路中的一段（采集/匹配/唤醒/决策/下单/风控），有 span_id + parent_span_id + 耗时 |
+| **审计（audit）** | agent 每个「改变状态」操作的留痕（下单/撤单/改计划/订阅/创建事件/报名…），append-only 不可篡改 |
+| **audit_log** | 审计表，只 insert 不 update/delete，字段 actor_type/actor_id/action/subject/trace_id/result/detail |
+| **append-only** | 只追加不改不删，保证留痕不可篡改 |
+| **指标（metrics）** | prometheus-client 采集的技术指标（QPS/延迟/错误率）+ 业务指标（下单数/唤醒数/风控拒绝数） |

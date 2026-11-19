@@ -1,0 +1,104 @@
+# 数据对接清单（迁移自「龙头战法」）
+
+> 目标：把 `D:\龙头战法` 里已验证可用的数据对接能力，作为 `ashare-arena` 的数据层基座输入。
+> 结论先行：**全部外部数据源零密钥、零账号**，主力是东方财富公开接口。
+> 龙头战法旧实现用 `requests`（同步）；**迁移到 ashare-arena 时全部换成 `httpx.AsyncClient`**，全异步栈：
+> 抓取 `httpx` / 数据库 `asyncpg` / ORM `SQLAlchemy asyncio` / 队列 `arq` / 定时 `APScheduler(AsyncIOScheduler)`。
+> 唯一同步点是 `pandas`（CPU 密集解析/指标计算），用 `anyio.to_thread.run_sync` 丢线程池，不阻塞事件循环。
+> 龙头战法当前暴露 **240+ 个 REST 端点**，覆盖行情 / K 线 / 板块 / 资讯 / 情绪 / 账户 / 任务调度（回测/策略端点不迁移，已剔除）。
+
+---
+
+## 1. 外部数据源清单（可直接复用）
+
+### 1.1 东方财富公开接口（主力，零密钥）
+
+| 用途 | 接口 | 备注 |
+|---|---|---|
+| 涨停 / 炸板 / 跌停池 | `push2ex.eastmoney.com/getTopicZTPool` / `getTopicZBPool` / `getTopicDTPool` | `date=YYYYMMDD` 可回溯，但**只能回约 15 个交易日** |
+| 个股日/周/月/分钟 K 线 | `push2his.eastmoney.com/api/qt/stock/kline/get` | `klt` 1/5/15/30/60/101/102/103，`fqt=1` 前复权 |
+| 个股分时 | `push2his.eastmoney.com/api/qt/stock/trends2/get` | `ndays=1` 121 点、`ndays=5` 五日，含均价线 |
+| 实时行情 / 板块排行 | `push2.eastmoney.com/api/qt/clist/get` / `ulist.np/get` | 行业 `m:90+t:2`、概念 `m:90+t:3`、地域 `m:90+t:1` |
+| 板块历史 K 线 | 同个股 K 线，`secid=90.BK1201` | 每根 K 线第 7 字段 = 当天成交额 |
+| 全市场股票名单 | `clist` + `fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048` | 已灌 5927 只 |
+| 指数 K 线 | 同上 `kline/get` | 上证/深成/创业板/科创50/北证50/沪深300，内码 `sh/sz/cyb/kc50/bj50/hs300` |
+| 外盘 | `realtime.py` GLOBALS | 韩国 KOSPI secid = `100.KS11` |
+| 集合竞价快照 | `clist/get`（`pn` 翻页、`pz` 上限 100） | 09:25:05 抓，5927 只约 15–25 秒 |
+
+### 1.2 资讯源
+
+| 源 | 接口 | 状态 | 作用 |
+|---|---|---|---|
+| 财联社电报 | `cls.cn/v1/roll/get_roll_list` | 主源 | A 股最快，**唯一带题材标签**，`sign=md5(sha1(...))` 公开算法 |
+| 华尔街见闻全球 | `api-one.wallstcn.com/apiv1/content/lives` | 可用 | 海外/宏观，`score>=2` 标重要 |
+| 同花顺 7×24 | `news.10jqka.com.cn/tapp/news/push/stock` | 可用 | 国内公司新闻，`tags` 当题材、`stock` 当股票 |
+| 东财快讯 102/103 | `newsapi.eastmoney.com/kuaixun/v1/getlist_102_ajaxResult_50_{page}_.html` | 兜底 | 无题材/级别字段，响应前缀 `var ajaxResult=` |
+| 金十 | `flash-api.jin10.com/get_flash_list` | **502 不可用** | 别接 |
+
+### 1.3 申万行业（互斥口径，补东财板块重叠的缺口）
+
+| 用途 | 接口 | 备注 |
+|---|---|---|
+| 当日行情 | `swsresearch.com/institute-sw/api/index_publish/current/` | 一级 31 个、二级 124 个，`l5`=成交额（百万元） |
+| 历史日线 | `.../trend/?swindexcode=801010&period=DAY` | `bargainsum`=成交额（亿元） |
+
+⚠️ 站点证书链不完整，requests 必须 `verify=False`。
+
+---
+
+## 2. API 端点领域分组（240+ 个）
+
+| 领域 | 端点（前缀 `/api/v1/`） | 说明 |
+|---|---|---|
+| **行情/分时/K线** | `quotes` `market` `market/intraday` `kline/{code}` `minute/{code}` `trend/{code}` `stockdetail/{code}` `stocks?q=` | 实时价、K线、分时、个股画像 |
+| **涨停/炸板/跌停** | `zt/{day}` `zt-reason` `ztflow` `limitlive` `livedash` `seal/{code}` `seal/tick/{code}` `seal/day/{day}` `broken/{day}` `auction*` | 涨停池、封单、炸板、集合竞价 |
+| **板块/水位** | `sectorwater` `sectorhist/{board}` `sectorkinds` `sectormembers/{board}` `sectors/{day}` `sector/pool` `newconcepts` | 行业/概念/申万四口径水位、成分股 |
+| **指数** | `indexlist` `indexkline/{code}` `indexdetail/{code}` `indextrend/{code}` | 大盘指数 K 线 |
+| **资讯** | `news` `news/topics` `news/sync` `briefing` `advice` | 财联社电报 + 题材热度 |
+| **情绪/事件日历** | `emotion` `emotion/{day}` `calendar*` `candidates/{day}` `leaders/{day}` `themes/{day}` `themes/stock/{code}` | 市场情绪、事件日历、龙头/题材 |
+| **龙虎榜** | `lhb/{day}` `lhb/stock/{code}` `lhb/aliases` `lhb/dates` `lhb/market` `lhb/inst` `lhb/active` | 龙虎榜、游资别名 |
+| **账户/持仓/成交** | `accounts*` `positions` `positions/live` `trades` `trades/import` `trades/imports` `pnl/daily` `pnl/record` `assets` `gates/accounts` | 模拟账户、仓位、交割单导入、盈亏 |
+| **观察池** | `watchlist*` | 自选池（观察池，区别于持仓） |
+| **Agent/编排** | `agent/runs` `agent/actions` `agent/decisions` `agent/slots` `agent/checks` `council*` `tools*` `signals*` | agent 运行、决策、工具、信号 |
+| **调度/守护** | `tasks*` `auto/rules` `auto/status` `auto/tick` `daily/close` `watchdog*` `coverage*` `selfcheck*` `health*` | 定时任务、自动买入、收盘例行、自检 |
+| **元信息/系统** | `meta/routes` `meta/schema` `system/status` `system/tables` `system/data` `system/doctor` `config*` `dates` `market-days` | 路由清单、配置、交易日 |
+
+---
+
+## 3. 数据库表（PostgreSQL，schema 目录）
+
+| 类别 | 表 | 说明 |
+|---|---|---|
+| 证券主数据 | `securities` | 全市场 5927 只代码/名称 |
+| K 线 | `kline_daily`（656 万根，前复权）`index_kline` | 指数与个股分表（000001 撞号） |
+| 板块 | `sector_daily`（含 `kind`）`sector_members` | 行业/概念/申万四口径水位 |
+| 涨停池 | `zt_pool` `zb_pool` `dt_pool` | 涨停/炸板/跌停池（15 日回溯） |
+| 竞价 | `auction_daily` `auction_runs` | 集合竞价快照 + 流水 |
+| 资讯 | `news` | `id` 前缀 `cls-/wscn-/ths-/em-` |
+| 情绪/日历 | `emotion_daily` `calendar_events` | 情绪 + 事件日历 |
+| 账户/交易 | `accounts` `trades` `trade_imports` `positions` | 模拟账户、成交、交割单 |
+| 观察池 | `watchlist` | `expire_at` 过期自动清 |
+| 调度 | `tasks` `task_runs` `auto_state` | 定时任务、自动买入规则 |
+
+---
+
+## 4. 核心算法（可直接搬）
+
+- **板块水位**：`share = 板块成交额 ÷ 同 kind 板块成交额之和`；`rankPct = 今日 share 在近 60 日序列分位`；`crowd = share ÷ 近 5 日均值`；`shareDelta = share − 昨日 share`。读法：高水位+涨=主线，高水位+跌=放量出货。
+- **涨停判定**（无涨停字段，按板块阈值反推）：主板 `change_pct >= 9.7`、创业/科创 `>= 19.5`、北交 `>= 29.5`。
+- **连板数**：窗口函数推连续涨停天数，`grp` 分组 + `row_number() - 1`（那个 `-1` 不能省，否则首板显示成 2 板）。
+- **集合竞价强弱**：竞价额 ÷ 昨日成交额 > 5% 且高开 3%+ = 9:25 被抢。
+
+---
+
+## 5. 复用要点与坑（防踩）
+
+1. **字符集**：东财接口是 UTF-8（不是 gbk），早期按 gbk 解出乱码。
+2. **无 SLA**：东财公开接口随时可能改字段，所有解析要做 `len(parts)` 与 `_num()` 容错，失败返回结构化错误而非抛异常。
+3. **软限流**：个股 K 线/分时 20s 缓存、板块水位 60s 缓存、板块回填 8 路线程池（496 板块 130 天 38s）。
+4. **涨停池 15 日限制**：历史只能从现在开始攒（10/16 起）；15:05 后采集，早了拿的是上一交易日快照。
+5. **财联社不能翻页**：`rn` 上限 50，必须定时落库（停机超 1h 永久丢数据）。
+6. **题材榜只从财联社重算**（`source='cls'`），否则同一件事被算多次。
+7. **概念板块是重叠标签**，占比只在同 `kind` 内归一；申万 `sw1/sw2` 才互斥。
+8. **集合竞价硬窗口** 09:25–09:30，起来晚于 09:31 当天不补（宁缺毋滥）。
+9. **DB timestamptz 带时区**，与本地 naive 时间相减会 `TypeError`，统一 `_naive_local()`。

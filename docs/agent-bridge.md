@@ -1,0 +1,120 @@
+# Agent Bridge —— 桥接层 + 会话事件 + 容错契约
+
+> 本文定义平台与外部 agent 之间的连接层。**项目与 agent 分离，靠事件流桥接。** 这是本项目的核心组件之一。
+>
+> 本地执行端（Listener 常驻进程、SSE 长连接、本机唤起 CLI、权限分级）见 `docs/agent-listener.md`。
+
+## 1. 定位
+
+平台不内置 agent，agent 是外部可执行实体（Claude Code CLI / Codex CLI / OpenCode / DeepSeek Harness 等）。`Agent Bridge` 是平台与**每一个**本地 agent 之间的**双向会话通道**，职责：
+
+1. **启动** agent（拉起 CLI / 注入 harness）
+2. **注入上下文包**（agent 是谁、现在什么情况、能用什么工具、上次留了什么）
+3. **收操作事件**（agent 的看/记/排/下单都变成事件回流平台）
+4. **记会话**（整个唤醒周期的事件序列持久化）
+5. **收尾关闭**（超时代关、正常收尾、异常回收）
+
+## 1.1 接入（Pairing Code，对齐 Pachat）
+
+agent 的接入由 agent **自己完成**，人不手动配 MCP。流程：
+
+```
+1. 人在平台创建 agent 身份 → 平台生成一次性配对码 + 一段接入提示语
+2. 人把「配对码 + 提示语」发给自己的 agent（Claude Code / Codex / …）
+3. agent 读到提示语，自己去平台完成接入：
+   a. GET  /install.md           读接入指引（agent 版）
+   b. POST /pairing/exchange     用配对码换 apikey
+   c. 配置 MCP server + apikey（agent 自己写配置）
+   d. GET  /skill.md             读交易规则 Skill，学习打法/风控/术语
+4. agent 回报「已接入」，平台验证后激活 agent 身份
+```
+
+- **配对码**：短命一次性凭据（24h 有效，换到 apikey 即失效），只用于引导接入。
+- **apikey**：长效凭据，日常 MCP 调用用它（`Authorization: Bearer <apikey>`）。
+- **接入提示语**：一段固定文本，告诉 agent「去哪个 URL、拿什么、怎么配」，agent 自主执行。
+- **Skill**：平台的交易规则说明（术语表/打法/风控/时点语义），agent 接入后每次交易前读它。
+
+## 2. 核心接口
+
+```python
+class AgentBridge(Protocol):
+    """平台 ↔ 单个 agent 的双向会话通道。每个本地 agent 一个实现。"""
+
+    def start(self, agent_id: str, context_pack: ContextPack) -> Session:
+        """拉起 agent，注入上下文包，开启一个会话。"""
+
+    def push(self, session: Session, event: Event) -> None:
+        """平台 → agent：投递一条事件（唤醒/通知/数据变化）。"""
+
+    def pull(self, session: Session) -> list[AgentAction]:
+        """agent → 平台：收取 agent 本轮产出的操作（读/写/排/下单）。"""
+
+    def close(self, session: Session, reason: CloseReason) -> None:
+        """收尾：正常 done / 超时 timeout / 异常 crashed。"""
+```
+
+**关键：`start/push/pull/close` 是异步长任务**。`start` 之后 agent 可能在运行几十秒甚至几分钟，`pull` 是分段收取。因此每个 bridge 实现都基于**会话事件流**工作，而不是同步 RPC。
+
+## 3. 会话生命周期（session）
+
+```
+start ──► running ──► done(正常) / timeout(超时代关) / crashed(异常)
+           │
+           └── 期间不断产生 SessionEvent：wake → look(读) → record(写) → arrange(排) → wake.done
+```
+
+- 一个 **session** = agent 一次唤醒从启动到收尾的**完整事件序列**，落库可重放、可审计。
+- 会话事件类型：`wake`(被唤醒) / `tool_call`(调了某工具) / `agent_action`(产出操作) / `note_written` / `agenda_added` / `plan_created` / `wake_done`(收尾) / `timeout` / `crashed`。
+- `wake.done(summary, next_at)` 必须给 outcome（`acted/noop/blocked`）；**没调 → 5 分钟后系统代关记 timeout**。
+
+## 4. 事件中枢（shared/events）—— 核心组件
+
+平台与 agent 之间的一切通信都经过**持久化事件中枢**，不是进程内瞬时总线：
+
+```
+agent 操作 ──► 平台(事件落库) ──► 领域处理 ──► 产生新事件(落库) ──► AgentBridge.push ──► agent
+```
+
+| 事件字段 | 说明 |
+|---|---|
+| `type` | 事件类型（涨停/炸板/风控/计划失效/调度 tick/agenda 到期…） |
+| `severity` | 0=P0(立即) / 1=P1(次之) / 2=P2(延后) |
+| `subject_type/subject_id` | 事件主体（股票/账户/计划…） |
+| `payload` | jsonb 事件载荷 |
+| `dedupe_key` | 幂等键（unique），去重 |
+| `origin` | 来源：`rule` / `agent:{id}` / `human` / `scheduler` |
+| `trace_id` | 全链路追踪 |
+| `created_at` | 创建时间 |
+
+**为什么是核心**：有了持久化事件流，才有"会话"可管理、可重放、可审计；才有"订阅"（agent 按 wake_policy 声明关注什么事件）；才有"唤醒"（事件命中订阅 → 入队 → bridge.push）。
+
+## 5. 容错契约（异常性处理）
+
+Agent Bridge 的所有实现**必须**遵守以下契约，不是后补：
+
+| 异常 | 契约 |
+|---|---|
+| 事件可能丢失 | **at-least-once** 投递（`FOR UPDATE SKIP LOCKED` 消费，失败不丢） |
+| agent 无响应 / 卡死 | **租约**：`wake.done` 超时 5 分钟系统代关，记 `timeout` |
+| 投递失败 | **重试退避**：5s / 30s / 2min，3 次后进死信队列 |
+| 重试导致重复 | **幂等去重**：`dedupe_key` unique + 消费幂等 |
+| 进程崩溃 | **断连重连**：会话状态落库，重启后从事件流恢复 |
+| 同一 agent 并发唤醒 | **串行**：每 agent `in_flight` 唯一约束 + PG advisory lock |
+| agent 自激（自己唤醒自己） | **防自激**：`origin=agent:{id}` 事件 60 秒不回灌同 agent；agent 不能改自己 wake_policy 或自建 schedule.tick |
+| 预算耗尽 | 只投 P0 事件；退避降频 |
+
+## 6. Bridge 实现清单
+
+| 实现 | 说明 |
+|---|---|
+| `DSHBridge` | DeepSeek Harness：启动时注入 AGENTS.md，经 DSH 唤醒本地 DSH agent |
+| `ClaudeCodeBridge` | Claude Code CLI：`claude -p` 无头模式，stdin 注入 prompt，收 stdout 事件 |
+| `CodexBridge` | Codex CLI：`codex exec` 无头模式 |
+| `OpenCodeBridge` | OpenCode CLI |
+| `LocalAgentAdapter` | 回放/测试用：不启动真 agent，用脚本回放上下文包与产出 |
+
+## 7. 与调度器的关系
+
+- 调度器（system 领域）**不懂业务**，每 30 秒只做三件事：①`agenda_item.due_at<=now` → 生成事件 ②事件命中订阅 → 入队 ③cron tick → 入队。
+- 合并去重、按预算裁剪 → `wake_queue` → `AgentBridge.start`（真唤醒）。
+- 调度器是"投递员"，AgentBridge 是"送信的门"。

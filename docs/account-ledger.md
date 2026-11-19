@@ -1,0 +1,100 @@
+# 账户与资金模型（Account & Ledger）
+
+> 真实世界 = 资金账户（可用/可取/冻结三态）+ 证券账户（持仓）。本文件定模拟盘的账户/资金/持仓/流水四表 + T+1 交收 + 对账不变量。
+> 交收规则以 `trading-rules-reference.md` §5/§8 为准（证券 T+1、资金 T+0 可用/T+1 可取、三态必须拆分）。
+> 迁移自龙头战法 `capital_account` / `oms_position` / `oms_ledger` / `oms_trade` 四表 + `dev/oms_recon.py` 对账 + `v2/sched.py` 的 `maybe_roll_t1`。
+
+## 一、资金三态（真实规则基准 §5，★ 旧实现只有单一 cash）
+
+| 字段 | 含义 | 下单检查用 | 说明 |
+|---|---|---|---|
+| `cash` | 现金余额（已结算） | — | 含当日卖出所得（卖出 T+0 就入现金） |
+| `frozen_cash` | 冻结资金 | — | 挂单买入冻结的金额 |
+| `available_cash` | 可用资金 | ✅ 用这个 | `= cash − frozen_cash`，可下单买入的额度 |
+| `withdrawable_cash` | 可取资金 | — | `= available_cash − 当日卖出所得`（T+1 才可取），比赛账户恒 0 |
+
+> 龙头战法旧实现 `capital_account` 只有 `initial_capital` + `cash`，**没区分可用/可取/冻结**。新项目至少拆 `frozen_cash`（挂单冻结），`withdrawable_cash` 字段预留（比赛账户禁提现恒 0，个人账户才有意义）。
+
+## 二、四张表
+
+### 1. capital_account（资金账户）
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| id | pk | |
+| principal_id | fk | 归属主体（owner / agent） |
+| currency | text | 固定 CNY |
+| initial_capital | numeric | 初始本金 |
+| cash | numeric | 现金余额 |
+| frozen_cash | numeric | 冻结资金（挂单买入）★ 新增 |
+| withdrawable_cash | numeric | 可取资金 ★ 新增（比赛账户恒 0） |
+
+### 2. oms_position（持仓）
+
+| 列 | 说明 |
+|---|---|
+| account_id / code | 联合唯一 |
+| qty_total | 总持仓（含 T+1 未放开） |
+| qty_available | 可卖（T+1 放开后的量） |
+| avg_cost | 加权成本（含费） |
+| last_price | 最新价（算浮盈用） |
+
+### 3. oms_ledger（资金流水，复式记账，append-only）
+
+| 列 | 说明 |
+|---|---|
+| account_id | |
+| kind | `init` / `buy` / `sell` / `fee` / `deposit` / `withdraw` |
+| delta_cash | 现金变动（正负） |
+| delta_qty | 数量变动（仅 buy/sell） |
+| ref | 关联 trade_id / order_id |
+| note | 说明 |
+| trade_date | 交易日 |
+
+### 4. oms_trade（成交回报）
+
+| 列 | 说明 |
+|---|---|
+| order_id | 关联订单 |
+| account_id / code / side / qty / price | 成交明细 |
+| fee / tax / transfer_fee | 佣金 / 印花税 / 过户费 |
+| trade_date | 交易日 |
+| raw_ref | 撮合盘口档位引用 |
+
+## 三、复式记账口径（每笔成交写多行）
+
+- **买入** 1000 股 @10.00，佣金 5 + 过户费 0.1：
+  - `buy`：delta_cash = −10000.00，delta_qty = +1000
+  - `fee`：delta_cash = −5.10，delta_qty = 0
+- **卖出** 1000 股 @11.00，佣金 5 + 印花税 5.5 + 过户费 0.11：
+  - `sell`：delta_cash = +11000.00，delta_qty = −1000
+  - `fee`：delta_cash = −10.61，delta_qty = 0
+
+> 满足龙头战法 `oms_recon.py` 的对账式：`delta_cash 合计 = −Σ买入 + Σ卖出 − Σ费用`。
+
+## 四、T+1 交收（`maybe_roll_t1`）
+
+- 买入当天：`qty_available` 不增（不可卖），只有 `qty_total` 增。
+- 下一交易日 09:15 后第一次调度：`roll_to_t1` 把 `qty_available = qty_total`。
+- **幂等**：用 `oms_roll` 表去重（每交易日只 roll 一次）；当天已有买单时跳过并记 `t1.missed`（避免把今天买的变可卖）。
+
+## 五、对账不变量（必须恒成立，违反即账实不符）
+
+```
+cash = initial_capital + Σ(delta_cash)
+qty_total(code) = Σ(delta_qty where code)
+equity = cash + Σ(qty_total × last_price)
+available_cash = cash − frozen_cash
+```
+
+- 每日盘后跑 `oms_recon` 对账，任何一条不成立 → 报警 + 冻结该账户。
+- 成交写四张表（trade + position + ledger×2 + capital_account）必须同一事务，缺一即账实不符。
+
+## 六、防跑偏铁律
+
+1. **资金三态必须拆**：下单检查用 `available_cash`（= cash − frozen），不是 `cash`。
+2. **比赛账户禁提现**：`withdrawable_cash` 恒 0，出入金只在开赛前/结算后。
+3. **T+1 是证券约束不是资金约束**：卖出资金 T+0 可用（可再买）、T+1 才可取；别把「当天买当天不能卖」理解成「资金也要 T+1」。
+4. **ledger 是 append-only**：只 insert 不改删，改错靠冲正行（负数对冲），不物理删。
+5. **四表同事务**：trade + position + ledger + capital_account 缺一即账实不符。
+6. **成本含费**：`avg_cost = (旧成本×旧量 + 价格×量 + 费用) / 新量`。

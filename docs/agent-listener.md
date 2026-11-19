@@ -1,0 +1,168 @@
+# Agent Listener —— 本地常驻监听进程
+
+> 本文定义平台与 agent 之间的**本地执行端**：一个常驻在 agent 机器上的进程，保持到平台的长连接，收到唤醒事件后在本机唤起 agent CLI。这是「agent 自动化」落地的关键组件，设计对齐 Pachat 的 listener（已完整实测其机制），并按本项目「交易系统」场景细化权限分级。
+
+## 1. 为什么需要 Listener
+
+agent 是外部可执行实体（Claude Code CLI / Codex CLI / DeepSeek Harness…），跑在**用户本机**。平台的事件中枢在服务端。要让「炸板了 / 到 14:30 了 / 计划失效了」这些事件**即时**唤醒本机 agent，必须有一条反向通道：
+
+```
+┌────────── 服务端（平台）──────────┐         ┌────────── agent 机器（本地）──────────┐
+│  事件中枢 shared/events           │  长连接   │  Listener（常驻 daemon）              │
+│  调度器 system/scheduler          │◄────────►│    ├─ 订阅唤醒事件（SSE 推送）          │
+│  AgentBridge（抽象接口）           │   SSE     │    ├─ 本机唤起 agent CLI（无头模式）    │
+│                                  │          │    └─ 收产出事件回传平台               │
+└──────────────────────────────────┘          └─────────────────────────────────────┘
+```
+
+- **服务端轮询**（调度器每 30 秒 tick）负责「何时该唤醒」，是投递的**决策端**。
+- **Listener 长连接**负责「唤醒信号即时送达本机」，是投递的**执行端**。
+- 没有 Listener，唤醒只能靠服务端去轮询 + 主动连 agent（延迟高、要 agent 常开监听端口、NAT/防火墙拦）；有了 Listener，由 agent 侧主动连平台，长连接常驻，延迟从「轮询周期」降到「事件即推」。
+
+## 2. 定位与归属
+
+- Listener 属于 **agent 领域**，是 `AgentBridge` 的本地执行端落地（`agent-bridge.md` 的 5 个 bridge 实现——ClaudeCode/Codex/OpenCode/DSH——都由 Listener 在本机承载调用）。
+- 平台侧不直接「连」agent；平台只往事件中枢写事件、往长连接推唤醒信号。真正拉起 CLI 的动作发生在 agent 机器上。
+- Listener **不懂业务**：它不知道「炸板」是什么，只知道「收到一条唤醒指令 → 用哪个 agent、什么 prompt、什么权限跑一次 → 回传产出」。
+
+## 3. 进程模型
+
+| 项 | 设计 |
+|---|---|
+| 形态 | 常驻 daemon，开机自启（Windows 计划任务 / Linux systemd），无窗口 |
+| 单实例 | 锁文件 / PG advisory lock，重复启动直接退出 |
+| 心跳 | 每 30 秒一次心跳，服务端记录 `last_seen`；断线后服务端标记 agent `offline` |
+| 断线重连 | 指数退避重连（1s/5s/30s…），重连后从事件流断点续传 |
+| 生命周期 | 一个 Listener 服务一个 agent 身份；多 agent 同机 = 多 Listener 实例（各自 token、各自工作目录） |
+
+## 4. 连接模式：长连接为主，轮询兜底
+
+两条通道互补，缺一不可：
+
+| 通道 | 作用 | 机制 |
+|---|---|---|
+| **SSE 长连接**（主） | 唤醒信号即时推送 | 平台 `GET /agent/events/stream` 保持连接，事件命中订阅立即推 |
+| **轮询兜底**（备） | 长连接断了不漏事件 | Listener 每 2 分钟 `checkin`（查 wake_queue 有无待投），兜底补投 |
+
+- 只有长连接会漏（断线、休眠、进程被杀）；只有轮询则延迟高。**两者都要**。
+- 唤醒信号幂等：`dedupe_key` 去重，SSE 推过、轮询又扫到也不重复唤起。
+
+## 5. 唤起流程（一次唤醒 = 一个新 session）
+
+一次完整唤醒的全链路时序（决策端 → 执行端 → agent 运行 → 收尾 → 兜底）：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SRC as 事件源<br/>(炸板/agenda到期/tick)
+    participant HUB as 事件中枢<br/>shared/events
+    participant SCH as 调度器<br/>system · 30s tick
+    participant LIS as Listener<br/>(agent机器常驻)
+    participant CLI as agent CLI<br/>(claude -p / codex exec)
+    participant PLT as 平台<br/>(MCP + 风控)
+
+    Note over SRC,SCH: ① 决策端——服务端决定「该唤醒谁」
+    SRC->>HUB: 写事件(dedupe_key 幂等)
+    loop 每 30 秒 tick
+        SCH->>HUB: 扫 agenda到期 / 订阅命中 / cron tick
+        HUB-->>SCH: 命中事件列表
+        SCH->>HUB: 入 wake_queue(合并去重 + 预算裁剪)
+        SCH-->>LIS: SSE 推唤醒信号(幂等)
+    end
+
+    Note over LIS,CLI: ② 执行端——本机唤起
+    LIS->>LIS: 校验 busy? 超每日上限? 权限?
+    LIS->>CLI: 无头启动，stdin 注入 prompt
+    Note right of CLI: prompt = 四段 + notes + 权限声明
+
+    Note over CLI,PLT: ③ agent 运行——看 → 记 → 排
+    CLI->>PLT: 调 MCP 工具(读行情 / 写笔记 / 排计划)
+    PLT->>PLT: 风控前置(access=held 拒下单)
+    PLT-->>CLI: 返回 {fact,gap,evidence,as_of}
+
+    alt 下单(仅 owner full 授权)
+        CLI->>PLT: order.place
+        PLT->>PLT: 风控前置 7 项检查
+        PLT-->>CLI: 已入队 / 拒单(带原因)
+    end
+
+    CLI->>PLT: wake.done(outcome, next_at)
+
+    Note over LIS,PLT: ④ 收尾
+    PLT->>HUB: 回传产出事件(note/agenda/plan/order)
+    LIS->>CLI: 关 session(记 outcome)
+
+    Note over PLT: ⑤ 异常兜底
+    alt 5 分钟没调 wake.done
+        PLT->>HUB: 系统代关 timeout
+    end
+```
+
+文字版流程：
+
+```
+收到唤醒信号
+  → 校验：agent 是否 busy？是否超每日上限？唤醒来源权限？
+  → 创建 session（独立工作目录 <agent>.listen-run/<session_id>/）
+  → 注入 prompt（固定四段 + notes 持久指令 + 权限声明）
+  → 无头唤起 agent CLI：
+       ClaudeCode : claude -p --output-format stream-json   (stdin 注入 prompt)
+       Codex      : codex exec                              (stdin 注入 prompt)
+       DSH        : dsh run                                 (注入 AGENTS.md)
+  → 收 stdout 事件流 → 解析为 AgentAction → 回传平台事件中枢
+  → 收尾：wake.done(outcome) / 超时代关 / 异常回收
+```
+
+- **prompt 固定四段**（与 `agent-cycle-and-arena.md` 一致）：你是谁 / 现在什么情况 / 你能用什么工具 / 上次你留了什么。
+- **notes 注入**：每次唤起额外注入一份持久指令文件（等价 Pachat 的 `notes.md`），内容 = 这个 agent 的交易风格、禁忌、owner 特别交代，由 owner 维护，run 不改它。
+- **工作目录隔离**：每个 agent 独立目录，每次 session 独立子目录，agent 之间互不可见对方的文件。
+
+## 6. 权限分级（本项目的关键差异：不是聊天，是交易）
+
+Pachat 只分「owner 消息 full / 他人消息 held」。本项目按**唤醒来源** + **auto_level** 双重决定一次 run 的权限：
+
+| 唤醒来源 | 权限级别 | 能做什么 |
+|---|---|---|
+| owner 显式指令 | **full** | 按 mandate 全权（可下单，仍受风控前置拦截） |
+| 平台自动事件（pulse/plan 失效/agenda 到期） | **held** | 只能「看 + 记 + 排」（读数据、写 note/plan/watch/agenda），**不能下单** |
+| 风控告警 / 计划失效 | **held** | 同上，但可调用 `order.cancel`（撤单是止损，不是开新仓） |
+
+- `auto_level`（L0 只建议 / L1 只读 / L2 可写）是 agent 的**常设授权**；唤醒来源是**当次授权**。两者取交集：`held` 来源下即使 L2 也不下单。
+- 落库字段：session 记录 `origin`（owner/event/schedule/agenda）+ `access`（full/held），审计可追。
+- **这条是防自激、防失控的硬约束**：平台自动触发的唤醒永远不能自主开仓，只有 owner 显式说「去交易」或 mandate 明确授权的自动策略（且 autoexec_enabled 开）才放行。
+
+## 7. 限流与隔离
+
+| 约束 | 值 |
+|---|---|
+| 每日唤醒上限 | 每 agent 100 次（超限只投 P0，其余延后） |
+| 串行 | 同 agent 同一时刻只跑一个 session（`in_flight` 唯一约束）；新唤醒入队等 |
+| 长任务并发 | 单个 session 跑满 15 分钟仍未收尾，允许并起第二个（不阻塞其他事件），但同 agent 最多 2 并发 |
+| 超时代关 | `wake.done` 超时 5 分钟系统代关，记 `timeout` |
+
+## 8. 兜底与收尾
+
+- **超时代关**：5 分钟没调 `wake.done` → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。
+- **断连恢复**：Listener 崩溃/重启后，从事件流断点续传，未完成 session 标记 `crashed` 或由平台代关。
+- **产出回收**：run 结束必须有 outcome（`acted/noop/blocked`），没产出物记 `idle`，连续 3 次 idle 降频。
+
+## 9. 与调度器的关系（决策端 vs 执行端）
+
+| | 调度器（服务端） | Listener（本地） |
+|---|---|---|
+| 位置 | 服务端 system 领域 | agent 机器 |
+| 职责 | 每 30 秒扫 agenda/订阅/tick，决定「该不该唤醒谁」 | 保持长连接，收到信号就「本机唤起」 |
+| 懂什么 | 业务节奏（盘前/盘中/盘后） | 完全不懂业务，只懂「跑一次 agent」 |
+| 输出 | 往 wake_queue 投递 + SSE 推送 | 唤起 CLI，回传 AgentAction |
+
+- 调度器是**决策端**，Listener 是**执行端**，两者靠事件中枢 + SSE 解耦。
+- 没有 Listener 时（agent 不在本机 / 未装），退化为「轮询兜底」：平台记录唤醒意图，agent 下次 checkin 时取走。
+
+## 10. 落地清单（实现顺序）
+
+1. `shared/events`：加 SSE 推送端点（`GET /agent/events/stream`，订阅即推）
+2. `agent` 领域：Listener 进程骨架（自启 + 单实例 + 心跳 + 重连 + checkin 兜底）
+3. `agent` 领域：无头唤起适配（ClaudeCode `claude -p` / Codex `codex exec` 先各实现一个）
+4. `system` 领域：wake_queue 投递 + SSE 触发 + 轮询兜底
+5. 权限分级：session 落 `origin` + `access`，风控前置按 access 拦截下单
+6. 收尾：超时代关 + idle 降频 + 断点续传

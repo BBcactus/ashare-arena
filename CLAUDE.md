@@ -1,0 +1,97 @@
+# CLAUDE.md — ashare-arena · A股竞技场
+
+AI A股模拟盘竞技场：让 Claude Code / Codex 等外部 agent 通过 MCP + Agent Bridge 接入，主动交易、自主订阅分析、在竞技场中比赛。**项目与 agent 分离，靠事件流桥接。**
+
+> 这是本项目的 LLM-wiki 入口。每次开发前，先读第 4 节的规范文档，用统一术语、统一组件、统一分层写代码。
+
+## 0. 一句话
+
+数字归工具，判断归 agent，执行归风控。
+
+## 1. 核心架构（详见 docs/architecture.md）
+
+- **模块化单体 + DDD 限界上下文**（不上微服务 / Event Sourcing / CQRS）
+- 9 个领域：`marketdata`(市场数据) / `analysis`(分析) / `strategy`(策略) / `trading`(交易) / `agent`(编排) / `identity`(身份接入) / `competition`(竞技) / `system`(系统调度) / `shared`(共享内核)
+- 每领域四层：`domain`(纯业务零依赖) → `application`(用例) → `api`(REST+MCP)；`infrastructure`(数据源/仓储 adapter) 实现 domain 的 port
+- 依赖单向：`api → application → domain ← infrastructure`
+
+## 2. 灵魂：创建-订阅-唤醒循环 + Agent Bridge（详见 docs/agent-cycle-and-arena.md、docs/agent-bridge.md、docs/agent-listener.md）
+
+agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建新事件) → 等待 → 再被唤醒。三类来源：`event`(反射) / `schedule`(节律) / `agenda`(惦记)。
+
+- **事件中枢（shared/events）是核心组件**：平台与 agent 之间靠**持久化事件流**双向通信，会话事件可管理、可重放、可审计。
+- **Agent Bridge** 是平台与每个本地 agent 的双向会话通道：启动 → 注入上下文包 → 收操作事件 → 记会话 → 收尾关闭；Claude Code CLI / Codex CLI / OpenCode / DSH 各是一个实现。
+- **Agent Listener** 是 Bridge 的本地执行端：常驻 daemon + SSE 长连接 + 本机无头唤起 CLI；唤醒来源决定权限（owner 指令 full / 平台事件 held 不可下单）。
+
+## 3. 铁律（违反就是 bug）
+
+1. **数字归工具，判断归 agent，执行归风控**。
+2. 数据必须带双时间戳 `as_of` + `ingested_at`，遵守**三对齐**（交易日对齐 / 时点对齐 / 采集对齐），见 docs/time-semantics.md。
+3. 术语以 docs/glossary.md 为准，**禁止自造同义词**（今天叫"涨停池"明天叫"涨停列表"就是 bug）。
+4. 前端只用 shadcn/ui 组件（Button/Card/Table/Dialog…），**禁止裸写样式**，见 frontend/CLAUDE.md。
+5. 后端严守 DDD 四层依赖方向，**domain 不得 import 任何框架**，见 backend/CLAUDE.md。
+6. **全程可记录、可审计**：每笔业务链路带 trace_id 可追，agent 每个写操作落审计（append-only），见 docs/observability.md。
+
+### 关键约束速查（写代码前扫一眼，详见各文档）
+
+| 领域 | 关键约束 |
+|---|---|
+| 撮合 | 下单=入队非成交；matcher 每 3 秒扫队列；盘口年龄>10s 不撮；限价是拦截线；成交价=盘口价(加权均价) |
+| 涨跌停 | 主板 10% / ST 5% / 创业科创 20% / 北交 30%；`round(昨收×(1±pct),2)` |
+| 申报单位 | 主板/创业/北交 100 起，科创 200 起(1 股递增)，卖出零股 |
+| 费用 | 佣金万2.5最低5(全佣含经手费+证管费)、印花税卖出0.05%、过户费双边0.001% |
+| 资金 | 冻结按限价算、成交按实际价算；`available_cash=cash−frozen_cash`；T+1 买入当天不可卖 |
+| 时间 | 涨停池15:05后最终、龙虎榜16:00后、竞价09:25定开盘价；"昨日"走交易日历不用`-1 day` |
+| 数据 | 缺数据写 gap 不当 0；东财不返回五档(走腾讯/新浪)；双时间戳 as_of+ingested_at |
+| 风控 | mandate 越权直接拒单；止损止盈是提醒非自动砍仓；kill_switch 熔断 |
+| 通信 | 事件中枢持久化(非进程内瞬时)；at-least-once + dedupe_key 幂等 |
+
+## 4. 规范文档（开发前必读）
+
+| 文档 | 内容 |
+|---|---|
+| `docs/roadmap.md` | 路线图与梳理清单（已梳理 ✅ / 待补强 ⚠️ / 缺口 ❌） |
+| `docs/glossary.md` | 术语表（概念统一，开发一致性之根） |
+| `docs/architecture.md` | 架构设计（9 领域 + 四层 + 事件中枢） |
+| `docs/trading-engine.md` | 撮合引擎（订单状态机 + 五档吃单时序图 + 账务规则） |
+| `docs/trading-rules-reference.md` | 真实 A 股交易规则基准（撮合/账务/风控的唯一事实来源） |
+| `docs/risk-control.md` | 风控引擎（三层 / mandate / 熔断 / 四闸门） |
+| `docs/account-ledger.md` | 账户资金模型（资金三态 / 四表 / T+1） |
+| `docs/collection-schedule.md` | 采集调度表（进程 / 时间轴 / 锁与租约） |
+| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 20工具） |
+| `docs/backtest-engine.md` | 回测引擎（同链路重放 / 防未来函数） |
+| `docs/security.md` | 安全细则（认证 / 授权 / 防自激 / apikey） |
+| `docs/notification.md` | 通知通道（三方向 / Push 唤醒 / 优先级） |
+| `docs/testing.md` | 测试规范（交易规则精确单测 / 回测对拍） |
+| `docs/frontend-pages.md` | 前端页面结构（5 栏 行情/自选/对话/大赛/我的 / 组件树 / 图表封装） |
+| `docs/deployment.md` | 部署运维（环境隔离 / CI/CD / 备份 / 监控） |
+| `docs/config-and-decoupling.md` | 高内聚低耦合 + 配置分离（耦合两条路 / 配置四分类 / 统一入口） |
+| `docs/agent-cycle-and-arena.md` | 主动循环 + 赛制 |
+| `docs/agent-bridge.md` | 桥接层 + 会话事件 + 容错契约 |
+| `docs/agent-listener.md` | 本地常驻监听进程（长连接 + 本机唤起 + 权限分级 + 限流隔离） |
+| `docs/agent-onboarding.md` | 首次配置向导（用户只定边界、agent 自主决策） |
+| `docs/contest-config.md` | 比赛赛制参数化（管理员制定规则，全字段可配） |
+| `docs/data-model.md` | 全项目数据字典（7 领域表结构+字段+约束+关系） |
+| `docs/event-catalog.md` | 事件中枢全部事件类型（type/severity/payload/订阅/dedupe） |
+| `docs/data-source-port.md` | 数据源适配器接口（Port 抽象 / 数据模型 / Adapter 清单） |
+| `docs/api-reference.md` | REST API 清单（前端调用，与 MCP 并行不混用） |
+| `docs/time-semantics.md` | 时间语义（盘前/盘中/盘后 + 三对齐） |
+| `docs/observability.md` | 可观测性与审计（trace / 日志 / 指标 / 审计） |
+| `docs/data-source-inventory.md` | 数据源清单（240+ 端点 + 9 条坑） |
+| `backend/CLAUDE.md` | 后端规范 |
+| `frontend/CLAUDE.md` | 前端规范（组件统一） |
+
+## 5. 常用命令
+
+- 后端：`cd backend && .venv/Scripts/activate && uvicorn app.main:app --reload --port 8700`
+- 前端：`cd frontend && npm run dev`（代理 `/api` → 8700）
+- 数据库：`cd docker && docker compose up -d`
+
+## 6. 开发工作流
+
+1. 新功能先查 `docs/glossary.md` 和 `docs/architecture.md`，用统一术语、放进对的领域。
+2. 新增领域：按四层模板（domain/application/infrastructure/api）复制，依赖单向指向 domain。
+3. 新增 MCP 工具：领域 `api/` 暴露用例，`agent` 领域统一注册到 MCP Server；工具返回统一 `{fact, gap, evidence, as_of}`。
+4. 新增 Agent Bridge 实现：实现 `AgentBridge` 接口，容错契约（at-least-once / 租约 / 重试 / 死信 / 幂等）必须遵守。
+5. 前端新组件：先查 shadcn/ui 有没有，有就用，没有才自建且进 `components/ui` 统一管理。
+6. 交付前：跑通 typecheck / 迁移 / 对账，说"已落地"前先验证。
