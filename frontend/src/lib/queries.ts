@@ -8,6 +8,7 @@ import { apiGet } from "@/lib/api";
 import type {
   Depth,
   DragonTigerFact,
+  EmotionFact,
   IndexKlineFact,
   KlineFact,
   StockProfileFact,
@@ -153,5 +154,15 @@ export function useStockProfile(code: string | null) {
     },
     enabled: Boolean(code),
     refetchInterval: 5000,
+  });
+}
+
+/** 盘面情绪：盘中 3s 刷新（三池是实时快照，盘后走库）。 */
+export function useEmotion() {
+  return useQuery({
+    queryKey: ["market", "emotion"],
+    queryFn: () => apiGet<ToolResult<EmotionFact>>("/market/emotion"),
+    refetchInterval: 3000,
+    staleTime: 3000,
   });
 }

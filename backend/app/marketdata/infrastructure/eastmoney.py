@@ -26,6 +26,7 @@ from app.marketdata.domain.models import (
     Kline,
     LhbDetail,
     LhbSeat,
+    MinuteBar,
     News,
     Quote,
     RankingItem,
@@ -34,6 +35,8 @@ from app.marketdata.domain.models import (
     SectorMember,
     SprintStock,
     StockExtras,
+    StockFlowRow,
+    StockThemeRow,
     ZbStock,
     ZtStock,
 )
@@ -73,6 +76,9 @@ ULIST_FIELDS = "f2,f3,f5,f6,f8,f12,f14,f15,f16,f17,f18,f124"
 PROFILE_FIELDS = "f8,f9,f10,f12,f20,f21,f23,f62,f100"
 QUOTE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
 KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+FLOW_FIELDS = "f12,f14,f62,f184,f66,f69,f72,f75,f84,f87"
+THEME_FIELDS = "f57,f58,f127,f128,f129,f100"
+MINUTE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57"
 
 INDEX_SECIDS: dict[str, str] = {
     "sh": "1.000001",      # 上证指数
@@ -238,6 +244,117 @@ class EastmoneyAdapter:
         if not diff:
             raise DataUnavailable(f"个股详情无数据: {c}")
         return parse_stock_extras(diff[0])
+
+    async def get_stock_flows(self, codes: list[str]) -> dict[str, StockFlowRow]:
+        """批量个股资金流（ulist 一次最多 100 只，f62/f184 等字段）。"""
+        wanted = [normalize_code(c) for c in codes if str(c).strip()]
+        if not wanted:
+            return {}
+        out: dict[str, StockFlowRow] = {}
+        failures = 0
+        for start in range(0, len(wanted), 100):
+            chunk = wanted[start : start + 100]
+            try:
+                payload = await self._get_json(
+                    f"{self._base}/api/qt/ulist.np/get",
+                    {
+                        "ut": PUSH2_UT,
+                        "fltt": "2",
+                        "invt": "2",
+                        "fields": FLOW_FIELDS,
+                        "secids": ",".join(secid_for_code(c) for c in chunk),
+                    },
+                    endpoint="ulist.np/get",
+                )
+            except DataUnavailable:
+                failures += 1
+                continue
+            diff = (((payload or {}).get("data") or {}).get("diff")) or []
+            if isinstance(diff, dict):
+                diff = list(diff.values())
+            for item in diff:
+                try:
+                    row = parse_stock_flow(item)
+                except DataUnavailable:
+                    continue
+                out[row.code] = row
+        if not out and failures:
+            raise DataUnavailable("个股资金流整批缺失")
+        return out
+
+    async def get_stock_themes(
+        self, codes: list[str], *, concurrency: int = 4
+    ) -> dict[str, StockThemeRow]:
+        """批量个股题材标签（stock/get 单只接口，f129 是逗号分隔的概念串）。"""
+        wanted = [normalize_code(c) for c in codes if str(c).strip()]
+        if not wanted:
+            return {}
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+        out: dict[str, StockThemeRow] = {}
+
+        async def _one(code: str) -> None:
+            async with semaphore:
+                try:
+                    payload = await self._get_json(
+                        f"{self._base}/api/qt/stock/get",
+                        {
+                            "ut": PUSH2_UT,
+                            "fltt": "2",
+                            "invt": "2",
+                            "fields": THEME_FIELDS,
+                            "secid": secid_for_code(code),
+                        },
+                        endpoint="stock/get",
+                    )
+                except DataUnavailable:
+                    return
+                data = (payload or {}).get("data") or {}
+                try:
+                    row = parse_stock_theme(data)
+                except DataUnavailable:
+                    return
+                out[row.code] = row
+
+        await asyncio.gather(*(_one(code) for code in wanted))
+        return out
+
+    async def get_overseas_kline(self, secid: str, *, count: int = 520) -> list[Kline]:
+        """外盘指数日线（secid 形如 `100.NDX`）。
+
+        口径：日期取 kline 自己的日期列，涨跌幅由 usecase 用 close 自算
+        （上游 f58 是绝对值、不带方向，照抄会把 -5.5% 写成 +5.5%）。
+        """
+        if count < 1 or count > 2000:
+            raise InvalidArgument("count 必须在 1..2000")
+        return await self._fetch_kline(
+            secid, secid, count, "0", _PERIOD_TO_KLT["1d"]
+        )
+
+    async def get_minute_bars(
+        self, code: str, *, klt: int = 5, count: int = 240
+    ) -> list[MinuteBar]:
+        """分钟 K 线（klt=5 默认），盘中用于看当日走势。"""
+        c = normalize_code(code)
+        if count < 1 or count > 1000:
+            raise InvalidArgument("count 必须在 1..1000")
+        payload = await self._get_json(
+            f"{self._his}/api/qt/stock/kline/get",
+            {
+                "secid": secid_for_code(c),
+                "klt": str(klt),
+                "fqt": "1",
+                "lmt": str(count),
+                "end": "20500101",
+                "fields1": QUOTE_FIELDS1,
+                "fields2": MINUTE_FIELDS2,
+            },
+            endpoint="kline/get(minute)",
+        )
+        rows = (((payload or {}).get("data") or {}).get("klines")) or []
+        if not rows:
+            raise DataUnavailable(f"{c} 无 {klt} 分钟 K 线")
+        ingested = now_utc()
+        return [parse_minute_bar(row, ingested_at=ingested, klt=klt) for row in rows]
 
     async def _fetch_quotes_ulist(self, codes: list[str]) -> dict[str, Quote]:
         secids = ",".join(secid_for_code(c) for c in codes)
@@ -1346,4 +1463,67 @@ def parse_stock_extras(data: dict[str, Any]) -> StockExtras:
         total_cap=_dec(data.get("f20")),
         main_net=_dec(data.get("f62")),
         industry=str(industry).strip() if industry else None,
+    )
+
+
+def parse_stock_flow(data: dict[str, Any]) -> StockFlowRow:
+    """解析 ulist 资金流一行（占比字段是百分数，÷100 转 ratio）。"""
+    code = str(data.get("f12") or "").strip()
+    if not code:
+        raise DataUnavailable("资金流缺少代码")
+    return StockFlowRow(
+        code=code,
+        main_net=_dec(data.get("f62")),
+        main_pct=_ratio(data.get("f184")),
+        super_net=_dec(data.get("f66")),
+        super_pct=_ratio(data.get("f69")),
+        big_net=_dec(data.get("f72")),
+        big_pct=_ratio(data.get("f75")),
+        small_net=_dec(data.get("f84")),
+        small_pct=_ratio(data.get("f87")),
+    )
+
+
+def parse_stock_theme(data: dict[str, Any]) -> StockThemeRow:
+    """解析 stock/get 的题材字段：f129 是用逗号拼起来的概念标签串。"""
+    code = str(data.get("f57") or "").strip()
+    if not code:
+        raise DataUnavailable("题材缺少代码")
+    region = data.get("f128")
+    region_text = str(region).strip() if region not in (None, "", "-") else None
+    raw = str(data.get("f129") or "")
+    themes = tuple(
+        part.strip()
+        for part in raw.replace("|", ",").replace(";", ",").split(",")
+        if part.strip() and part.strip() != "-"
+    )
+    return StockThemeRow(
+        code=code,
+        name=str(data.get("f58") or "").strip() or None,
+        industry=str(data.get("f100") or "").strip() or None,
+        region=region_text,
+        themes=themes,
+    )
+
+
+def parse_minute_bar(row: str, *, ingested_at: datetime, klt: int = 5) -> MinuteBar:
+    """解析分钟 K 线一行：`YYYY-MM-DD HH:MM,open,close,high,low,volume,amount`。"""
+    parts = str(row).split(",")
+    if len(parts) < 6:
+        raise DataUnavailable(f"分钟 K 线字段不足: {row!r}")
+    try:
+        bar_time = datetime.fromisoformat(parts[0].strip()).replace(tzinfo=CN_TZ)
+    except ValueError as exc:  # pragma: no cover - 上游格式变化
+        raise DataUnavailable(f"分钟 K 线时间无法解析: {parts[0]!r}") from exc
+    volume_hands = _int(parts[5]) or 0
+    return MinuteBar(
+        bar_time=bar_time,
+        open=_dec(parts[1]) or Decimal(0),
+        close=_dec(parts[2]) or Decimal(0),
+        high=_dec(parts[3]) or Decimal(0),
+        low=_dec(parts[4]) or Decimal(0),
+        volume=volume_hands * 100,
+        amount=_dec(parts[6]) if len(parts) > 6 else None,
+        klt=klt,
+        ingested_at=ingested_at,
     )

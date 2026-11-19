@@ -159,9 +159,26 @@ class SyncLhb:
         records, seats = await self._repo.replace_lhb(
             target, details, ingested_at=ingested_at
         )
+        from app.marketdata.application.lhb_stats import derive_lhb
+
+        stats, market, orgs = derive_lhb(details, target)
+        stat_count, market_count = await self._repo.replace_lhb_derived(
+            target,
+            stock_stats=stats,
+            market_stat=market,
+            orgs=orgs,
+            ingested_at=ingested_at,
+        )
         await self._repo.commit()
         return ok(
-            {"trade_date": target.isoformat(), "records": records, "seats": seats},
+            {
+                "trade_date": target.isoformat(),
+                "records": records,
+                "seats": seats,
+                "stats": stat_count,
+                "market": market_count,
+                "orgs": len(orgs),
+            },
             evidence="东财 datacenter 龙虎榜 3 报表",
             as_of=ingested_at,
         )

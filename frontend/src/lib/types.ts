@@ -339,3 +339,44 @@ export interface StockProfileFact {
   zt_reason: (ZtReasonRow & { trade_date?: string }) | null;
   notes: string[];
 }
+
+/** 盘面情绪（GET /market/emotion）。比例字段是 ratio，0.05 = 5%。 */
+export interface WeatherCell {
+  key: string;
+  label: string;
+  value: string;
+  state: "good" | "mid" | "bad";
+  hint: string;
+}
+
+export interface LadderStockItem {
+  code: string;
+  name: string;
+  price: string | null;
+  change_pct: string | null;
+  seal_ratio: string | null;
+  first_limit_time: string | null;
+}
+
+export interface LadderLevelItem {
+  days: number;
+  label: string;
+  count: number;
+  stocks: LadderStockItem[];
+}
+
+export interface EmotionFact {
+  trade_date: string;
+  zt_count: number;
+  zb_count: number;
+  dt_count: number;
+  max_board: number;
+  zb_rate: string | null;
+  promote_rate: string | null;
+  premium_avg: string | null;
+  sentiment: "冰点" | "退潮" | "震荡" | "修复" | "高潮" | "unknown";
+  metrics: Record<string, string | null>;
+  weather: WeatherCell[];
+  ladder: LadderLevelItem[];
+  warnings: string[];
+}

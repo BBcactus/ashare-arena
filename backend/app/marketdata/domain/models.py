@@ -597,17 +597,19 @@ class MinuteBar:
     amount: AMOUNT | None = None
     klt: int = 5
     source: str = "eastmoney"
+    ingested_at: datetime | None = None
 
     def to_payload(self) -> dict:
         return {
             "bar_time": self.bar_time.isoformat(),
-            "klt": self.klt,
             "open": str(self.open),
             "high": str(self.high),
             "low": str(self.low),
             "close": str(self.close),
             "volume": self.volume,
             "amount": None if self.amount is None else str(self.amount),
+            "klt": self.klt,
+            "source": self.source,
         }
 
 

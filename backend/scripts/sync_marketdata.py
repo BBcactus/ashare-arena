@@ -6,7 +6,10 @@
     .venv/Scripts/python.exe -m scripts.sync_marketdata --what index --index sh --index hs300
 
 `--what` 取值：`pools`（涨停/炸板/跌停）、`reasons`（同花顺涨停原因）、`lhb`（龙虎榜+席位）、`sector`（板块资金流）、
-`sector-flow`（板块资金流历史回填）、`members`（板块成分股）、`index`（指数全历史日线）。默认全跑。每个用例自己 commit，互不影响。
+`sector-flow`（板块资金流历史回填）、`members`（板块成分股）、`index`（指数全历史日线）、
+`emotion`（盘面情绪日表）、`flows`（个股资金流）、`themes`（题材标签+题材榜）、`minute`（5 分钟线）、
+`seal`（封单快照）。默认全跑（不含 flows/themes/minute/seal，它们按池子逐只取，单独触发更合适）。
+每个用例自己 commit，互不影响。
 """
 from __future__ import annotations
 
@@ -32,19 +35,32 @@ from app.marketdata.application.sync import (
     SyncSectorMembers,
     SyncZtReasons,
 )
+from app.marketdata.application.sync_extras import (
+    SyncEmotion,
+    SyncMinuteBars,
+    SyncSealSnapshot,
+    SyncStockFlows,
+    SyncStockThemes,
+    pool_universe,
+)
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.result import ToolResult
 from app.shared.kernel.time import now_cn
 
-ALL_WHAT = ("pools", "reasons", "lhb", "sector", "sector-flow", "members", "index")
+ALL_WHAT = ("pools", "reasons", "lhb", "sector", "sector-flow", "members", "index", "emotion")
+EXTRA_WHAT = ("flows", "themes", "minute", "seal")
 DEFAULT_INDEXES = ("sh", "sz", "cyb", "kc50", "bj50", "hs300")
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="marketdata 采集落库")
-    parser.add_argument("--what", default=",".join(ALL_WHAT), help="逗号分隔：pools,lhb,sector,sector-flow,members,index")
+    parser.add_argument(
+        "--what",
+        default=",".join(ALL_WHAT),
+        help="逗号分隔：pools,lhb,sector,sector-flow,members,index,emotion,flows,themes,minute,seal",
+    )
     parser.add_argument("--date", default=None, help="交易日 YYYY-MM-DD（pools/lhb/sector 用）")
     parser.add_argument(
         "--board", action="append", default=None, help="板块代码（BKxxxx），可重复；默认取本地清单"
@@ -58,9 +74,35 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+async def _universe(container: MarketDataContainer, trade_date: date | None) -> list[str]:
+    """池子并集：涨停 ∪ 炸板 ∪ 跌停 ∪ 强势股（采集 flows/themes/minute 的默认股票池）。"""
+    from app.shared.kernel.time import now_cn as _now
+
+    target = trade_date or _now().date()
+    buckets = {}
+    for name in ("zt", "zb", "dt"):
+        try:
+            result = await getattr(container, f"get_{name}_pool").execute(trade_date=target)
+        except Exception:  # noqa: BLE001 - 单个池子失败不拖垮整体
+            result = None
+        fact = getattr(result, "fact", None) if result is not None else None
+        buckets[name] = (fact or {}).get("stocks", []) if isinstance(fact, dict) else []
+    try:
+        sprint = await container.get_sprint_pool.execute()
+        sprint_rows = (sprint.fact or {}).get("stocks", []) if isinstance(sprint.fact, dict) else []
+    except Exception:  # noqa: BLE001
+        sprint_rows = []
+    return pool_universe(
+        buckets.get("zt"),
+        buckets.get("zb"),
+        buckets.get("dt"),
+        sprint_rows,
+    )
+
+
 async def _run(args: argparse.Namespace) -> int:
     what = [item.strip() for item in args.what.split(",") if item.strip()]
-    unknown = [item for item in what if item not in ALL_WHAT]
+    unknown = [item for item in what if item not in ALL_WHAT and item not in EXTRA_WHAT]
     if unknown:
         print(f"未知 --what: {unknown}", file=sys.stderr)
         return 2
@@ -74,6 +116,20 @@ async def _run(args: argparse.Namespace) -> int:
         async with session_scope() as session:
             repo = SqlSyncRepository(session)
             tasks: list[tuple[str, ToolResult]] = []
+            universe: list[str] = []
+            if any(kind in what for kind in EXTRA_WHAT):
+                universe = await _universe(container, trade_date)
+                print(f"-- 池子并集 {len(universe)} 只，用于 flows/themes/minute")
+            if "emotion" in what:
+                tasks.append(("emotion", await SyncEmotion(container.get_emotion, repo).execute(trade_date=trade_date)))
+            if "flows" in what:
+                tasks.append(("flows", await SyncStockFlows(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
+            if "themes" in what:
+                tasks.append(("themes", await SyncStockThemes(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
+            if "minute" in what:
+                tasks.append(("minute", await SyncMinuteBars(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
+            if "seal" in what:
+                tasks.append(("seal", await SyncSealSnapshot(container.snapshot_port, repo).execute(trade_date=trade_date)))
             if "pools" in what:
                 tasks.append(("pools", await SyncPools(container.eastmoney, repo).execute(trade_date=trade_date)))
             if "reasons" in what:

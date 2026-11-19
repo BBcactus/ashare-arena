@@ -52,6 +52,7 @@ class GetEmotion:
 
     async def execute(self, *, trade_date: date | None = None, now=None) -> ToolResult:
         moment = now or now_cn()
+        self.last_board: EmotionBoard | None = None
         notes: list[str] = []
         zt_result = await self._zt_pool.execute(trade_date)
         zt = zt_result.fact
@@ -124,6 +125,7 @@ class GetEmotion:
             weather=weather,
             warnings=tuple(notes),
         )
+        self.last_board = board
         return ToolResult.ok_result(
             board.to_payload(),
             as_of=moment,
