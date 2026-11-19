@@ -1,0 +1,46 @@
+"""trading 领域的容器：把 domain 端口接到 marketdata 与 SQLAlchemy 适配器上。"""
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+from app.core.config import Settings
+from app.marketdata.infrastructure.container import MarketDataContainer
+from app.trading.application.matching import OrderMatcher
+from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
+from app.trading.infrastructure.sql_repository import (
+    SqlTradingRepository,
+    trading_repo_scope,
+)
+
+
+@dataclass
+class TradingContainer:
+    settings: Settings
+    market: MarketDataMarketAdapter
+    matcher: OrderMatcher
+
+    @classmethod
+    def build(
+        cls, settings: Settings, marketdata: MarketDataContainer
+    ) -> TradingContainer:
+        market = MarketDataMarketAdapter(marketdata)
+        matcher = OrderMatcher(
+            repo_scope=trading_repo_scope,
+            market=market,
+            settings=settings,
+            calendar=marketdata.calendar,
+        )
+        return cls(settings=settings, market=market, matcher=matcher)
+
+    @asynccontextmanager
+    async def repo_scope(self) -> AsyncIterator[SqlTradingRepository]:
+        async with trading_repo_scope() as repo:
+            yield repo
+
+    async def start(self) -> None:
+        await self.matcher.start()
+
+    async def stop(self) -> None:
+        await self.matcher.stop()

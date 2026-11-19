@@ -72,6 +72,8 @@ def test_lot_rules():
     assert lot_rule("688981").min_lot == 200
     assert lot_rule("688981").step == 1
     assert lot_rule("830799").min_lot == 100
+    assert lot_rule("830799").step == 1  # 北交：100 股起，1 股递增
+    assert validate_buy_qty("830799", 101) == (True, None)
 
 
 def test_validate_buy_qty():

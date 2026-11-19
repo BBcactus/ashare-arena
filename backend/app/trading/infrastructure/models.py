@@ -1,0 +1,177 @@
+"""交易 ORM 模型（`docs/data-model.md` §5）。
+
+六张表：资金账户 / 委托 / 成交 / 持仓 / 资金流水 / T+1 解锁记录。
+- `capital_account` 资金三态：`cash`（总额）/ `frozen_cash`（挂单冻结）/ `withdrawable_cash`（预留）
+- `oms_order` 只有 submitted/partial/filled/cancelled 四态，**没有 rejected**：拒单在前置检查，
+  不入委托队列（否则 agent 会把废单当"已受理"反复重试）
+- `oms_position.frozen_qty` 是挂单卖出的冻结，`qty_available` 是 T+1 解锁后的可卖量
+"""
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+
+from sqlalchemy import (
+    Date,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.shared.infra.columns import AMOUNT, ID, PRICE, TEXT, TZ
+from app.shared.infra.db import Base
+
+
+class CapitalAccount(Base):
+    __tablename__ = "capital_account"
+    __table_args__ = (Index("ix_capital_account_principal", "principal_id"),)
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    currency: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'CNY'"))
+    initial_capital: Mapped[Decimal] = mapped_column(
+        AMOUNT, nullable=False, server_default=text("1000000.00")
+    )
+    cash: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False, server_default=text("0.00"))
+    frozen_cash: Mapped[Decimal] = mapped_column(
+        AMOUNT, nullable=False, server_default=text("0.00")
+    )
+    withdrawable_cash: Mapped[Decimal] = mapped_column(
+        AMOUNT, nullable=False, server_default=text("0.00")
+    )
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'personal'"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class OmsOrder(Base):
+    __tablename__ = "oms_order"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key"),
+        Index("ix_oms_order_account_submitted", "account_id", "submitted_at"),
+        Index("ix_oms_order_status_submitted", "status", "submitted_at"),
+        Index("ix_oms_order_code", "code"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("capital_account.id"), nullable=False
+    )
+    agent_id: Mapped[int | None] = mapped_column(ID)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    side: Mapped[str] = mapped_column(TEXT, nullable=False)  # buy / sell
+    price: Mapped[Decimal] = mapped_column(PRICE, nullable=False)  # 限价（拦截线）
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    filled_qty: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    filled_amount: Mapped[Decimal] = mapped_column(
+        AMOUNT, nullable=False, server_default=text("0.00")
+    )
+    # 下单时按限价预估的费用（含最低佣金），成交/撤单按它解冻
+    est_fee: Mapped[Decimal] = mapped_column(
+        AMOUNT, nullable=False, server_default=text("0.00")
+    )
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'submitted'")
+    )
+    reason: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    idempotency_key: Mapped[str | None] = mapped_column(TEXT)
+    submitted_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    filled_at: Mapped[datetime | None] = mapped_column(TZ)
+    cancelled_at: Mapped[datetime | None] = mapped_column(TZ)
+
+
+class OmsTrade(Base):
+    __tablename__ = "oms_trade"
+    __table_args__ = (
+        Index("ix_oms_trade_account_traded", "account_id", "traded_at"),
+        Index("ix_oms_trade_order", "order_id"),
+        Index("ix_oms_trade_code_traded", "code", "traded_at"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    order_id: Mapped[int] = mapped_column(ID, ForeignKey("oms_order.id"), nullable=False)
+    account_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("capital_account.id"), nullable=False
+    )
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    side: Mapped[str] = mapped_column(TEXT, nullable=False)
+    price: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    amount: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    fee: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)  # 费用合计
+    commission: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    stamp_tax: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    transfer_fee: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    traded_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class OmsPosition(Base):
+    __tablename__ = "oms_position"
+    __table_args__ = (
+        UniqueConstraint("account_id", "code"),
+        Index("ix_oms_position_code", "code"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("capital_account.id"), nullable=False
+    )
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    qty_total: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    qty_available: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    frozen_qty: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    cost_price: Mapped[Decimal] = mapped_column(
+        Numeric(10, 4), nullable=False, server_default=text("0.0000")
+    )
+    last_price: Mapped[Decimal] = mapped_column(
+        PRICE, nullable=False, server_default=text("0.000")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class OmsLedger(Base):
+    __tablename__ = "oms_ledger"
+    __table_args__ = (
+        Index("ix_oms_ledger_account_date", "account_id", "trade_date"),
+        Index("ix_oms_ledger_ref", "ref_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("capital_account.id"), nullable=False
+    )
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    type: Mapped[str] = mapped_column(TEXT, nullable=False)  # buy/sell/fee
+    delta_cash: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    delta_qty: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    balance_after: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    ref_id: Mapped[int | None] = mapped_column(ID)
+    note: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class OmsRoll(Base):
+    __tablename__ = "oms_roll"
+    __table_args__ = (UniqueConstraint("account_id", "trade_date"),)
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("capital_account.id"), nullable=False
+    )
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'done'"))
+    skip_reason: Mapped[str | None] = mapped_column(TEXT)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

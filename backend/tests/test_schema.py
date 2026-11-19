@@ -31,6 +31,13 @@ EXPECTED_TABLES = {
     "sector_daily",
     "news",
     "auction_daily",
+    # trading
+    "capital_account",
+    "oms_order",
+    "oms_trade",
+    "oms_position",
+    "oms_ledger",
+    "oms_roll",
 }
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
@@ -41,6 +48,13 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "wake_policy",
     "wake_queue",
     "run_record",
+    # trading 表有自己的时间列（submitted_at/traded_at/created_at），无 ingested_at
+    "capital_account",
+    "oms_order",
+    "oms_trade",
+    "oms_position",
+    "oms_ledger",
+    "oms_roll",
 }
 
 

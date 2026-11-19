@@ -168,3 +168,85 @@ export interface SectorFlowFact {
 
 /** 个股排序字段（与后端 SORTS 对齐）。 */
 export type RankingSort = "change_pct" | "volume" | "amount" | "turnover_rate";
+
+// ---------------------------------------------------------------------------
+// trading 接口类型（与 backend/app/trading 领域模型 to_payload 一一对应）
+// ---------------------------------------------------------------------------
+
+export type OrderSide = "buy" | "sell";
+export type OrderStatus = "submitted" | "partial" | "filled" | "cancelled";
+
+/** 资金账户（金额均为字符串 Decimal）。 */
+export interface TradingAccount {
+  id: number;
+  principal_id: number;
+  currency: string;
+  initial_capital: string;
+  cash: string;
+  frozen_cash: string;
+  available_cash: string;
+  withdrawable_cash: string;
+  source: string;
+}
+
+/** 账户概览 = 账户 + 实时重估（equity = cash + 持仓市值）。 */
+export interface AccountFact extends TradingAccount {
+  market_value: string;
+  equity: string;
+  total_pnl: string;
+  positions: PositionItem[];
+}
+
+export interface PositionItem {
+  code: string;
+  name: string | null;
+  qty_total: number;
+  qty_available: number;
+  frozen_qty: number;
+  sellable_qty: number;
+  cost_price: string;
+  last_price: string;
+  market_value: string;
+  pnl: string;
+  quote_as_of: string | null;
+}
+
+export interface OrderItem {
+  id: number;
+  account_id: number;
+  code: string;
+  side: OrderSide;
+  price: string;
+  qty: number;
+  filled_qty: number;
+  remaining_qty: number;
+  avg_fill_price: string | null;
+  status: OrderStatus;
+  reason: string;
+  submitted_at: string;
+  filled_at: string | null;
+  cancelled_at: string | null;
+}
+
+export interface TradeItem {
+  id: number;
+  order_id: number;
+  code: string;
+  side: OrderSide;
+  price: string;
+  qty: number;
+  amount: string;
+  fee: string;
+  commission: string;
+  stamp_tax: string;
+  transfer_fee: string;
+  traded_at: string;
+}
+
+/** 下单返回 = 委托 + 账户快照 + 预估费/剩余冻结。 */
+export interface OrderFact extends OrderItem {
+  account: TradingAccount;
+  est_fee: string;
+  frozen_remaining: string;
+  duplicate?: boolean;
+}

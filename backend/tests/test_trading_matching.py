@@ -1,0 +1,170 @@
+"""撮合纯函数单测：盘口闸门 / 价格笼子 / 五档吃单 / 费用累计。"""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+
+from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.trading_rules import Side, calc_fee
+from app.trading.domain.matching import book_gap, check_price, plan_fills
+from app.trading.domain.models import BookLevel, BookView, money
+
+NOW = datetime(2026, 11, 19, 10, 0, 0, tzinfo=CN_TZ)
+TODAY = date(2026, 11, 19)
+
+
+def _book(*, asks=(), bids=(), ts=NOW, trade_date=TODAY) -> BookView:
+    return BookView(
+        code="600000",
+        bids=tuple(BookLevel(price=Decimal(p), qty=q) for p, q in bids),
+        asks=tuple(BookLevel(price=Decimal(p), qty=q) for p, q in asks),
+        ts=ts,
+        ingested_at=ts or NOW,
+        trade_date=trade_date,
+        source="test",
+    )
+
+
+def test_book_gate():
+    assert book_gap(_book(ts=None, trade_date=None), now=NOW, max_age_seconds=10) == "book.no_trade_date"
+    assert (
+        book_gap(_book(trade_date=date(2026, 11, 18)), now=NOW, max_age_seconds=10)
+        == "book.not_today"
+    )
+    assert (
+        book_gap(_book(ts=NOW - timedelta(seconds=11)), now=NOW, max_age_seconds=10)
+        == "book.stale"
+    )
+    assert book_gap(_book(ts=NOW - timedelta(seconds=9)), now=NOW, max_age_seconds=10) is None
+
+
+def test_buy_eats_multiple_levels_and_charges_min_commission_once():
+    book = _book(asks=[("10.00", 500), ("10.01", 1000)], bids=[("9.99", 100)])
+    plan = plan_fills(
+        side=Side.BUY,
+        limit_price=Decimal("10.05"),
+        remaining_qty=1000,
+        book=book,
+    )
+    assert [f.qty for f in plan.fills] == [500, 500]
+    assert plan.fills[0].fee.total == Decimal("5.05")
+    # 第二档只补 0.05：最低佣金 5 元已在第一档收过
+    assert plan.fills[1].fee.total == Decimal("0.05")
+    assert sum(f.fee.total for f in plan.fills) == calc_fee(
+        Side.BUY, Decimal("10005.00")
+    ).total
+    assert plan.avg_price == money(Decimal(10005) / Decimal(1000))
+
+
+def test_limit_price_is_the_intercept_line():
+    book = _book(asks=[("10.10", 500)], bids=[("9.99", 500)])
+    plan = plan_fills(
+        side=Side.BUY, limit_price=Decimal("10.00"), remaining_qty=500, book=book
+    )
+    assert plan.fills == ()
+    assert "book.no_fill_in_limit" in plan.gaps
+
+
+def test_cash_cap_never_overdraws():
+    book = _book(asks=[("10.00", 1000)], bids=[("9.99", 100)])
+    plan = plan_fills(
+        side=Side.BUY,
+        limit_price=Decimal("10.10"),
+        remaining_qty=1000,
+        book=book,
+        cash_for_order=Decimal("6000.00"),
+    )
+    filled = sum(f.qty for f in plan.fills)
+    spent = sum((f.amount + f.fee.total for f in plan.fills), Decimal("0.00"))
+    assert filled == 599  # 600 股要 6000 + 5.10 费用
+    assert spent <= Decimal("6000.00")
+    assert "risk.cash" in plan.gaps
+
+
+def test_zero_cash_yields_gap_without_fills():
+    book = _book(asks=[("10.00", 1000)])
+    plan = plan_fills(
+        side=Side.BUY,
+        limit_price=Decimal("10.00"),
+        remaining_qty=100,
+        book=book,
+        cash_for_order=Decimal("0.00"),
+    )
+    assert plan.fills == ()
+    assert "risk.cash" in plan.gaps
+
+
+def test_sell_only_hits_bids_above_limit():
+    book = _book(bids=[("10.10", 300), ("10.00", 500)], asks=[("10.11", 100)])
+    plan = plan_fills(
+        side=Side.SELL,
+        limit_price=Decimal("10.05"),
+        remaining_qty=600,
+        book=book,
+        qty_for_order=600,
+    )
+    assert [f.qty for f in plan.fills] == [300]
+    assert plan.fills[0].price == Decimal("10.10")
+    # 卖出费用含印花税，按累计成交额计
+    assert plan.fills[0].fee.total == calc_fee(Side.SELL, Decimal("3030.00")).total
+
+
+def test_sell_capped_by_sellable_qty():
+    book = _book(bids=[("10.10", 1000)], asks=[("10.11", 100)])
+    plan = plan_fills(
+        side=Side.SELL,
+        limit_price=Decimal("10.00"),
+        remaining_qty=500,
+        book=book,
+        qty_for_order=200,
+    )
+    assert sum(f.qty for f in plan.fills) == 200
+    assert "risk.available" in plan.gaps
+
+
+def test_empty_book_gaps():
+    assert "book.empty_asks" in plan_fills(
+        side=Side.BUY, limit_price=Decimal(10), remaining_qty=100, book=_book()
+    ).gaps
+    assert "book.empty_bids" in plan_fills(
+        side=Side.SELL, limit_price=Decimal(10), remaining_qty=100, book=_book()
+    ).gaps
+
+
+def test_star_board_price_cage():
+    book = _book(asks=[("100.00", 100)], bids=[("99.99", 100)])
+    # 买入基准 = 卖一 100 → 102 是上限
+    assert check_price(
+        "688981",
+        side=Side.BUY,
+        price=Decimal("102.01"),
+        limit_up=Decimal("120.00"),
+        limit_down=Decimal("80.00"),
+        book=book,
+    ) == ["risk.price_out_of_cage"]
+    assert check_price(
+        "688981",
+        side=Side.BUY,
+        price=Decimal("102.00"),
+        limit_up=Decimal("120.00"),
+        limit_down=Decimal("80.00"),
+        book=book,
+    ) == []
+    # 主板无笼子
+    assert check_price(
+        "600000",
+        side=Side.BUY,
+        price=Decimal("102.01"),
+        limit_up=Decimal("120.00"),
+        limit_down=Decimal("80.00"),
+        book=book,
+    ) == []
+    # 涨跌停硬边界对所有板生效
+    assert "risk.price_out_of_cage" in check_price(
+        "600000",
+        side=Side.BUY,
+        price=Decimal("120.01"),
+        limit_up=Decimal("120.00"),
+        limit_down=Decimal("80.00"),
+        book=_book(),
+    )

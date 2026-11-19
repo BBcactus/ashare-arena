@@ -26,19 +26,47 @@ export async function apiGet<T>(
   path: string,
   params?: QueryParams
 ): Promise<T> {
+  return request<T>("GET", path, undefined, params);
+}
+
+export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
+  return request<T>("POST", path, body);
+}
+
+async function request<T>(
+  method: "GET" | "POST",
+  path: string,
+  body?: unknown,
+  params?: QueryParams
+): Promise<T> {
   const normalized = path.startsWith("/") ? path : `/${path}`;
-  const response = await fetch(`${API_PREFIX}${normalized}${buildQuery(params)}`, {
-    method: "GET",
-    headers: { Accept: "application/json" },
-  });
+  const response = await fetch(
+    `${API_PREFIX}${normalized}${buildQuery(params)}`,
+    {
+      method,
+      headers: {
+        Accept: "application/json",
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }
+  );
+
+  const payload = (await response.json().catch(() => null)) as
+    | ApiEnvelope<T>
+    | null;
 
   if (!response.ok) {
-    throw new Error(`请求失败：HTTP ${response.status}`);
+    // 后端的业务错误也走统一 envelope（code/message），优先透出 message
+    throw new Error(
+      payload?.message || `请求失败：HTTP ${response.status}`
+    );
   }
-
-  const envelope = (await response.json()) as ApiEnvelope<T>;
-  if (envelope.code !== 0) {
-    throw new Error(envelope.message || `请求失败：code ${envelope.code}`);
+  if (payload === null) {
+    throw new Error("响应不是合法 JSON");
   }
-  return envelope.data;
+  if (payload.code !== 0) {
+    throw new Error(payload.message || `请求失败：code ${payload.code}`);
+  }
+  return payload.data;
 }

@@ -1,0 +1,336 @@
+"""交易领域模型：账户 / 委托 / 成交 / 持仓 / 流水。
+
+纯数据 + 不变量，**不依赖任何框架**（`backend/CLAUDE.md` §1）。金额一律 `Decimal`，
+对外序列化由 `shared.kernel.result.jsonable` 转成字符串，避免前端二进制浮点误差。
+
+口径（docs/data-model.md §5、docs/account-ledger.md）：
+- `available_cash = cash - frozen_cash`（挂单买入先冻结，成交按实际价扣）
+- `sellable_qty = qty_available - frozen_qty`（T+1 决定 `qty_available`，挂单卖出冻结 `frozen_qty`）
+- 订单状态只有 `submitted → partial → filled / cancelled`，拒单在前置检查，不入队
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
+from enum import StrEnum
+
+from app.shared.kernel.trading_rules import Fee, Side
+
+ZERO = Decimal("0.00")
+
+
+def money(value: Decimal | int | str) -> Decimal:
+    """金额/价格统一四舍五入到分（ROUND_HALF_UP）。"""
+    return Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+class OrderStatus(StrEnum):
+    SUBMITTED = "submitted"
+    PARTIAL = "partial"
+    FILLED = "filled"
+    CANCELLED = "cancelled"
+
+    @property
+    def is_open(self) -> bool:
+        return self in (OrderStatus.SUBMITTED, OrderStatus.PARTIAL)
+
+
+class LedgerType(StrEnum):
+    BUY = "buy"
+    SELL = "sell"
+    FEE = "fee"
+
+
+# --------------------------------------------------------------------------- 账户
+
+
+@dataclass(slots=True)
+class Account:
+    """资金账户（一个 principal 一个模拟盘账户）。"""
+
+    id: int | None
+    principal_id: int
+    currency: str = "CNY"
+    initial_capital: Decimal = Decimal("1000000.00")
+    cash: Decimal = Decimal("1000000.00")
+    frozen_cash: Decimal = ZERO
+    withdrawable_cash: Decimal = Decimal("1000000.00")
+    source: str = "personal"
+
+    @property
+    def available_cash(self) -> Decimal:
+        return money(self.cash - self.frozen_cash)
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "principal_id": self.principal_id,
+            "currency": self.currency,
+            "initial_capital": self.initial_capital,
+            "cash": self.cash,
+            "frozen_cash": self.frozen_cash,
+            "available_cash": self.available_cash,
+            "withdrawable_cash": self.withdrawable_cash,
+            "source": self.source,
+        }
+
+
+# --------------------------------------------------------------------------- 持仓
+
+
+@dataclass(slots=True)
+class Position:
+    account_id: int
+    code: str
+    qty_total: int = 0                # 总持仓
+    qty_available: int = 0            # 可卖（T+1 之前买入的不计入）
+    frozen_qty: int = 0               # 挂单卖出冻结
+    cost_price: Decimal = ZERO        # 含费摊薄成本
+    last_price: Decimal = ZERO        # 最近成交/快照价（估值用）
+
+    @property
+    def sellable_qty(self) -> int:
+        return max(0, self.qty_available - self.frozen_qty)
+
+    @property
+    def market_value(self) -> Decimal:
+        return money(self.last_price * self.qty_total)
+
+    @property
+    def pnl(self) -> Decimal:
+        return money((self.last_price - self.cost_price) * self.qty_total)
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "qty_total": self.qty_total,
+            "qty_available": self.qty_available,
+            "frozen_qty": self.frozen_qty,
+            "sellable_qty": self.sellable_qty,
+            "cost_price": self.cost_price,
+            "last_price": self.last_price,
+            "market_value": self.market_value,
+            "pnl": self.pnl,
+        }
+
+
+# --------------------------------------------------------------------------- 委托
+
+
+@dataclass(slots=True)
+class Order:
+    account_id: int
+    code: str
+    side: Side
+    price: Decimal                   # 限价（拦截线）
+    qty: int
+    id: int | None = None
+    filled_qty: int = 0
+    filled_amount: Decimal = ZERO    # 累计成交额（算均价 / 累计费用）
+    est_fee: Decimal = ZERO          # 下单时按限价预估的费用（解冻用）
+    status: OrderStatus = OrderStatus.SUBMITTED
+    reason: str = ""
+    idempotency_key: str | None = None
+    submitted_at: datetime | None = None
+    filled_at: datetime | None = None
+    cancelled_at: datetime | None = None
+
+    @property
+    def remaining_qty(self) -> int:
+        return max(0, self.qty - self.filled_qty)
+
+    @property
+    def avg_fill_price(self) -> Decimal | None:
+        if self.filled_qty <= 0:
+            return None
+        return money(self.filled_amount / Decimal(self.filled_qty))
+
+    @property
+    def frozen_total(self) -> Decimal:
+        """该委托占用的全部冻结（买单 = 限价×数量 + 预估费；卖单不冻资金）。"""
+        if self.side is not Side.BUY:
+            return ZERO
+        return money(self.price * self.qty + self.est_fee)
+
+    def frozen_target(self, filled_qty: int | None = None) -> Decimal:
+        """累计成交 `filled_qty` 后仍应冻结的买单金额（望远镜法解冻）。
+
+        `target(0) = 限价×数量 + 预估费 = frozen_total`，`target(qty) = 0`；
+        每次成交解冻 `target(after) - target(before)`，最后正好清零，
+        不会因为逐档四舍五入留下 ±0.01 的尾巴。
+        """
+        if self.side is not Side.BUY or self.qty <= 0:
+            return ZERO
+        filled = self.filled_qty if filled_qty is None else filled_qty
+        filled = max(0, min(self.qty, filled))
+        if filled >= self.qty:
+            return ZERO
+        left = Decimal(self.qty - filled)
+        reserved = self.price * left + self.est_fee * left / Decimal(self.qty)
+        return money(reserved)
+
+    def frozen_remaining(self) -> Decimal:
+        return money(self.frozen_target(self.filled_qty))
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "account_id": self.account_id,
+            "code": self.code,
+            "side": str(self.side),
+            "price": self.price,
+            "qty": self.qty,
+            "filled_qty": self.filled_qty,
+            "remaining_qty": self.remaining_qty,
+            "avg_fill_price": self.avg_fill_price,
+            "status": str(self.status),
+            "reason": self.reason,
+            "submitted_at": self.submitted_at,
+            "filled_at": self.filled_at,
+            "cancelled_at": self.cancelled_at,
+        }
+
+
+# --------------------------------------------------------------------------- 成交 / 流水
+
+
+@dataclass(slots=True)
+class Trade:
+    order_id: int
+    account_id: int
+    code: str
+    side: Side
+    price: Decimal
+    qty: int
+    amount: Decimal
+    fee: Fee
+    id: int | None = None
+    traded_at: datetime | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "order_id": self.order_id,
+            "code": self.code,
+            "side": str(self.side),
+            "price": self.price,
+            "qty": self.qty,
+            "amount": self.amount,
+            "fee": self.fee.total,
+            "commission": self.fee.commission,
+            "stamp_tax": self.fee.stamp_tax,
+            "transfer_fee": self.fee.transfer_fee,
+            "traded_at": self.traded_at,
+        }
+
+
+@dataclass(slots=True)
+class LedgerEntry:
+    account_id: int
+    trade_date: date
+    type: LedgerType
+    delta_cash: Decimal
+    delta_qty: int
+    balance_after: Decimal
+    ref_id: int | None = None
+    note: str = ""
+    id: int | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "trade_date": self.trade_date,
+            "type": str(self.type),
+            "delta_cash": self.delta_cash,
+            "delta_qty": self.delta_qty,
+            "balance_after": self.balance_after,
+            "ref_id": self.ref_id,
+            "note": self.note,
+        }
+
+
+@dataclass(slots=True)
+class T1Roll:
+    """T+1 解锁记录（幂等表，一天一账户一行）。"""
+
+    account_id: int
+    trade_date: date
+    status: str = "done"          # done / skipped
+    skip_reason: str | None = None
+    id: int | None = None
+
+
+# --------------------------------------------------------------------------- 行情视图
+
+
+@dataclass(frozen=True, slots=True)
+class QuoteView:
+    """下单/估值用的行情切片（trading 自己的端口模型，不直接依赖 marketdata）。"""
+
+    code: str
+    name: str
+    price: Decimal
+    prev_close: Decimal
+    limit_up: Decimal
+    limit_down: Decimal
+    as_of: datetime
+    ingested_at: datetime
+    trade_date: date
+
+
+@dataclass(frozen=True, slots=True)
+class BookLevel:
+    price: Decimal
+    qty: int
+
+
+@dataclass(frozen=True, slots=True)
+class BookView:
+    """五档盘口。bids 由高到低、asks 由低到高，撮合直接顺序吃。"""
+
+    code: str
+    bids: tuple[BookLevel, ...]
+    asks: tuple[BookLevel, ...]
+    ts: datetime | None
+    ingested_at: datetime
+    trade_date: date | None
+    source: str = ""
+
+    @property
+    def ask1(self) -> Decimal | None:
+        return self.asks[0].price if self.asks else None
+
+    @property
+    def bid1(self) -> Decimal | None:
+        return self.bids[0].price if self.bids else None
+
+    @property
+    def mid(self) -> Decimal | None:
+        if self.asks and self.bids:
+            return (self.asks[0].price + self.bids[0].price) / Decimal(2)
+        return self.ask1 or self.bid1
+
+
+@dataclass(frozen=True, slots=True)
+class Security:
+    code: str
+    name: str
+    market: str
+    board: str | None
+    is_st: bool
+    status: str
+
+
+@dataclass(slots=True)
+class MatchSummary:
+    """一轮撮合的账（可观测：扫了多少、成了多少、剩下什么 gap）。"""
+
+    scanned: int = 0
+    filled_orders: int = 0
+    filled_trades: int = 0
+    skipped: dict[str, int] = field(default_factory=dict)
+    gaps: list[str] = field(default_factory=list)
+
+    def skip(self, reason: str) -> None:
+        self.skipped[reason] = self.skipped.get(reason, 0) + 1

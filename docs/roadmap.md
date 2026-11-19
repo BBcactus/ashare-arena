@@ -85,6 +85,17 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：trading 交易闭环（切片 B，2026-11-19）
+
+- `backend/app/trading/domain/`：`models`（Account/Position/Order/Trade/LedgerEntry/T1Roll + 冻结望远镜法 `frozen_target`）、`matching`（盘口闸门 `book_gap`、价格笼子 `price_cage`、逐档吃单 `plan_fills`、按累计成交额计费的 `fee_delta`）、`ports`（`TradingRepository` / `MarketReadPort`）
+- `backend/app/trading/infrastructure/`：6 表 ORM（`capital_account/oms_order/oms_trade/oms_position/oms_ledger/oms_roll`）+ `SqlTradingRepository`（`pg_try_advisory_xact_lock` 账户锁）+ 行情适配器 + 容器
+- `backend/app/trading/application/`：`place_order`（6 项前置检查 + 限价冻结 + 审计）、`cancel_order`（解冻）、`OrderMatcher`（3s 后台任务、轮首 T+1 roll、同事务落四表）、`portfolio`（账户/持仓/委托/成交/流水）
+- `backend/app/trading/api/routes.py`：`GET /api/v1/portfolio/{account,position,order,trade,ledger}`、`GET /api/v1/order/{id}`、`POST /api/v1/order`、`POST /api/v1/order/{id}/cancel`、`POST /api/v1/trading/roll-t1`
+- 迁移 `20261119_19627702d860_trading_oms_tables.py` + seed `backend/scripts/seed_dev_account.py`（principal 1，100 万）
+- 前端「我的」：`AccountSummary`（资金三态 + 市值/总资产/盈亏）+ `OrderPanel`（限价拦单、买卖切换、持仓预填）+ 持仓/委托/成交三 Tab，`lib/trading-queries.ts` 接管服务端状态
+- 验证：真实 PG 冒烟（下单→两档成交→账务/费用/T+1 全对）+ HTTP 冒烟（下单、成交、T+1 拒单、撤单解冻）+ 后端单测 92 条全绿 + `ruff` 全绿 + 前端 typecheck/build 通过
+- dev 演示开关：`MATCHER_FORCE_SESSION` / `MATCHER_BOOK_MAX_AGE_SECONDS` / `RISK_QUOTE_MAX_AGE_SECONDS`（默认严格，盘后演示才放宽）
+
 ### ✅ 已落地：shared 内核 + marketdata 第一切片（2026-11-19）
 
 - `backend/app/shared/kernel/`：`time`（时段边界 + 双时间戳 + `snapshot_as_of`）、`trading_rules`（板块/涨跌停/申报单位/费用）、`errors`（DomainError 体系）、`result`（`{fact,gap,evidence,as_of}`）、`trace`、`envelope`

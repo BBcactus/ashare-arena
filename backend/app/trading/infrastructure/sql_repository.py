@@ -1,0 +1,466 @@
+"""`TradingRepository` 的 SQLAlchemy 实现。
+
+只做「领域对象 ↔ ORM 行」的搬运和查询组合，不写业务判断。
+事务由调用方控制（API 里一个请求一个 session，matcher 每单一个 session），
+提交/回滚统一走 `commit()/rollback()`。
+"""
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import date, time, timedelta
+
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.shared.audit.records import AuditRecord
+from app.shared.infra.db import session_scope
+from app.shared.kernel.time import combine_cn, now_utc, to_utc
+from app.shared.kernel.trading_rules import Side
+from app.trading.domain.models import (
+    Account,
+    LedgerEntry,
+    LedgerType,
+    Order,
+    OrderStatus,
+    Position,
+    Security,
+    T1Roll,
+    Trade,
+)
+from app.trading.infrastructure.models import (
+    CapitalAccount,
+    OmsLedger,
+    OmsOrder,
+    OmsPosition,
+    OmsRoll,
+    OmsTrade,
+)
+
+# 咨询锁命名空间，避免和别的模块的 advisory lock 撞 key
+_LOCK_NS = 0x5452  # "TR"
+
+
+def _account(row: CapitalAccount) -> Account:
+    return Account(
+        id=row.id,
+        principal_id=row.principal_id,
+        currency=row.currency,
+        initial_capital=row.initial_capital,
+        cash=row.cash,
+        frozen_cash=row.frozen_cash,
+        withdrawable_cash=row.withdrawable_cash,
+        source=row.source,
+    )
+
+
+def _position(row: OmsPosition) -> Position:
+    return Position(
+        account_id=row.account_id,
+        code=row.code,
+        qty_total=row.qty_total,
+        qty_available=row.qty_available,
+        frozen_qty=row.frozen_qty,
+        cost_price=row.cost_price,
+        last_price=row.last_price,
+    )
+
+
+def _order(row: OmsOrder) -> Order:
+    return Order(
+        id=row.id,
+        account_id=row.account_id,
+        code=row.code,
+        side=Side(row.side),
+        price=row.price,
+        qty=row.qty,
+        filled_qty=row.filled_qty,
+        filled_amount=row.filled_amount,
+        est_fee=row.est_fee,
+        status=OrderStatus(row.status),
+        reason=row.reason or "",
+        idempotency_key=row.idempotency_key,
+        submitted_at=row.submitted_at,
+        filled_at=row.filled_at,
+        cancelled_at=row.cancelled_at,
+    )
+
+
+def _trade(row: OmsTrade) -> Trade:
+    from app.shared.kernel.trading_rules import Fee
+
+    return Trade(
+        id=row.id,
+        order_id=row.order_id,
+        account_id=row.account_id,
+        code=row.code,
+        side=Side(row.side),
+        price=row.price,
+        qty=row.qty,
+        amount=row.amount,
+        fee=Fee(
+            commission=row.commission,
+            stamp_tax=row.stamp_tax,
+            transfer_fee=row.transfer_fee,
+            total=row.fee,
+        ),
+        traded_at=row.traded_at,
+    )
+
+
+class SqlTradingRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    # ------------------------------------------------------------------ 账户
+
+    async def get_account(self, account_id: int, *, for_update: bool = False) -> Account | None:
+        stmt = select(CapitalAccount).where(CapitalAccount.id == account_id)
+        if for_update:
+            stmt = stmt.with_for_update()
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _account(row) if row else None
+
+    async def get_account_by_principal(
+        self, principal_id: int, *, for_update: bool = False
+    ) -> Account | None:
+        stmt = (
+            select(CapitalAccount)
+            .where(CapitalAccount.principal_id == principal_id)
+            .order_by(CapitalAccount.id.desc())
+            .limit(1)
+        )
+        if for_update:
+            stmt = stmt.with_for_update()
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _account(row) if row else None
+
+    async def list_accounts(self) -> list[Account]:
+        rows = (await self.session.execute(select(CapitalAccount))).scalars().all()
+        return [_account(row) for row in rows]
+
+    async def save_account(self, account: Account) -> None:
+        row = await self.session.get(CapitalAccount, account.id)
+        if row is None:
+            raise LookupError(f"账户不存在: {account.id}")
+        row.cash = account.cash
+        row.frozen_cash = account.frozen_cash
+        row.withdrawable_cash = account.withdrawable_cash
+        row.currency = account.currency
+        row.source = account.source
+        row.initial_capital = account.initial_capital
+
+    async def add_account(self, account: Account) -> Account:
+        row = CapitalAccount(
+            principal_id=account.principal_id,
+            currency=account.currency,
+            initial_capital=account.initial_capital,
+            cash=account.cash,
+            frozen_cash=account.frozen_cash,
+            withdrawable_cash=account.withdrawable_cash,
+            source=account.source,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        account.id = row.id
+        return account
+
+    # ------------------------------------------------------------------ 证券
+
+    async def security(self, code: str) -> Security | None:
+        from app.marketdata.infrastructure.models import Security as SecurityRow
+
+        row = await self.session.get(SecurityRow, code)
+        if row is None:
+            return None
+        return Security(
+            code=row.code,
+            name=row.name,
+            market=row.market,
+            board=row.board,
+            is_st=row.is_st,
+            status=row.status,
+        )
+
+    # ------------------------------------------------------------------ 持仓
+
+    async def get_position(
+        self, account_id: int, code: str, *, for_update: bool = False
+    ) -> Position | None:
+        stmt = select(OmsPosition).where(
+            OmsPosition.account_id == account_id, OmsPosition.code == code
+        )
+        if for_update:
+            stmt = stmt.with_for_update()
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _position(row) if row else None
+
+    async def list_positions(self, account_id: int) -> list[Position]:
+        rows = (
+            await self.session.execute(
+                select(OmsPosition)
+                .where(
+                    OmsPosition.account_id == account_id,
+                    OmsPosition.qty_total > 0,
+                )
+                .order_by(OmsPosition.code)
+            )
+        ).scalars().all()
+        return [_position(row) for row in rows]
+
+    async def save_position(self, position: Position) -> None:
+        row = (
+            await self.session.execute(
+                select(OmsPosition).where(
+                    OmsPosition.account_id == position.account_id,
+                    OmsPosition.code == position.code,
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            row = OmsPosition(account_id=position.account_id, code=position.code)
+            self.session.add(row)
+        row.qty_total = position.qty_total
+        row.qty_available = position.qty_available
+        row.frozen_qty = position.frozen_qty
+        row.cost_price = position.cost_price
+        row.last_price = position.last_price
+
+    # ------------------------------------------------------------------ 委托
+
+    async def add_order(self, order: Order) -> Order:
+        row = OmsOrder(
+            account_id=order.account_id,
+            code=order.code,
+            side=str(order.side),
+            price=order.price,
+            qty=order.qty,
+            filled_qty=order.filled_qty,
+            filled_amount=order.filled_amount,
+            est_fee=order.est_fee,
+            status=str(order.status),
+            reason=order.reason,
+            idempotency_key=order.idempotency_key,
+            submitted_at=order.submitted_at or now_utc(),
+        )
+        self.session.add(row)
+        await self.session.flush()
+        order.id = row.id
+        order.submitted_at = row.submitted_at
+        return order
+
+    async def get_order(self, order_id: int) -> Order | None:
+        row = await self.session.get(OmsOrder, order_id)
+        return _order(row) if row else None
+
+    async def get_order_for_update(self, order_id: int) -> Order | None:
+        row = (
+            await self.session.execute(
+                select(OmsOrder).where(OmsOrder.id == order_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        return _order(row) if row else None
+
+    async def find_order_by_idempotency(self, key: str) -> Order | None:
+        row = (
+            await self.session.execute(
+                select(OmsOrder).where(OmsOrder.idempotency_key == key)
+            )
+        ).scalar_one_or_none()
+        return _order(row) if row else None
+
+    async def save_order(self, order: Order) -> None:
+        row = await self.session.get(OmsOrder, order.id)
+        if row is None:
+            raise LookupError(f"委托不存在: {order.id}")
+        row.filled_qty = order.filled_qty
+        row.filled_amount = order.filled_amount
+        row.est_fee = order.est_fee
+        row.status = str(order.status)
+        row.reason = order.reason
+        row.filled_at = order.filled_at
+        row.cancelled_at = order.cancelled_at
+
+    async def list_orders(
+        self,
+        account_id: int,
+        *,
+        statuses: list[OrderStatus] | None = None,
+        limit: int = 100,
+    ) -> list[Order]:
+        stmt = select(OmsOrder).where(OmsOrder.account_id == account_id)
+        if statuses:
+            stmt = stmt.where(OmsOrder.status.in_([str(s) for s in statuses]))
+        stmt = stmt.order_by(OmsOrder.id.desc()).limit(limit)
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_order(row) for row in rows]
+
+    async def list_open_orders(self, limit: int = 50) -> list[Order]:
+        rows = (
+            await self.session.execute(
+                select(OmsOrder)
+                .where(OmsOrder.status.in_(["submitted", "partial"]))
+                .order_by(OmsOrder.submitted_at.asc(), OmsOrder.id.asc())
+                .limit(limit)
+            )
+        ).scalars().all()
+        return [_order(row) for row in rows]
+
+    # ------------------------------------------------------------------ 成交 / 流水
+
+    async def add_trade(self, trade: Trade) -> Trade:
+        row = OmsTrade(
+            order_id=trade.order_id,
+            account_id=trade.account_id,
+            code=trade.code,
+            side=str(trade.side),
+            price=trade.price,
+            qty=trade.qty,
+            amount=trade.amount,
+            fee=trade.fee.total,
+            commission=trade.fee.commission,
+            stamp_tax=trade.fee.stamp_tax,
+            transfer_fee=trade.fee.transfer_fee,
+            traded_at=trade.traded_at or now_utc(),
+        )
+        self.session.add(row)
+        await self.session.flush()
+        trade.id = row.id
+        trade.traded_at = row.traded_at
+        return trade
+
+    async def list_trades(self, account_id: int, limit: int = 100) -> list[Trade]:
+        rows = (
+            await self.session.execute(
+                select(OmsTrade)
+                .where(OmsTrade.account_id == account_id)
+                .order_by(OmsTrade.id.desc())
+                .limit(limit)
+            )
+        ).scalars().all()
+        return [_trade(row) for row in rows]
+
+    async def add_ledger(self, entry: LedgerEntry) -> None:
+        self.session.add(
+            OmsLedger(
+                account_id=entry.account_id,
+                trade_date=entry.trade_date,
+                type=str(entry.type),
+                delta_cash=entry.delta_cash,
+                delta_qty=entry.delta_qty,
+                balance_after=entry.balance_after,
+                ref_id=entry.ref_id,
+                note=entry.note,
+            )
+        )
+
+    async def list_ledger(self, account_id: int, limit: int = 100) -> list[LedgerEntry]:
+        rows = (
+            await self.session.execute(
+                select(OmsLedger)
+                .where(OmsLedger.account_id == account_id)
+                .order_by(OmsLedger.id.desc())
+                .limit(limit)
+            )
+        ).scalars().all()
+        return [
+            LedgerEntry(
+                id=row.id,
+                account_id=row.account_id,
+                trade_date=row.trade_date,
+                type=LedgerType(row.type),
+                delta_cash=row.delta_cash,
+                delta_qty=row.delta_qty,
+                balance_after=row.balance_after,
+                ref_id=row.ref_id,
+                note=row.note,
+            )
+            for row in rows
+        ]
+
+    # ------------------------------------------------------------------ 锁 / T+1
+
+    async def try_lock_account(self, account_id: int) -> bool:
+        """账户级事务咨询锁：拿不到说明另一笔成交正在记账，本轮跳过、3 秒后再来。"""
+        result = await self.session.execute(
+            text("SELECT pg_try_advisory_xact_lock(:ns, :key)"),
+            {"ns": _LOCK_NS, "key": account_id},
+        )
+        return bool(result.scalar())
+
+    async def get_roll(self, account_id: int, trade_date: date) -> T1Roll | None:
+        row = (
+            await self.session.execute(
+                select(OmsRoll).where(
+                    OmsRoll.account_id == account_id, OmsRoll.trade_date == trade_date
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        return T1Roll(
+            id=row.id,
+            account_id=row.account_id,
+            trade_date=row.trade_date,
+            status=row.status,
+            skip_reason=row.skip_reason,
+        )
+
+    async def add_roll(self, roll: T1Roll) -> T1Roll:
+        row = OmsRoll(
+            account_id=roll.account_id,
+            trade_date=roll.trade_date,
+            status=roll.status,
+            skip_reason=roll.skip_reason,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        roll.id = row.id
+        return roll
+
+    async def count_trades(
+        self, account_id: int, trade_date: date, *, side: Side | None = None
+    ) -> int:
+        start = to_utc(combine_cn(trade_date, time.min))
+        end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
+        stmt = select(func.count(OmsTrade.id)).where(
+            OmsTrade.account_id == account_id,
+            OmsTrade.traded_at >= start,
+            OmsTrade.traded_at < end,
+        )
+        if side is not None:
+            stmt = stmt.where(OmsTrade.side == str(side))
+        return int((await self.session.execute(stmt)).scalar() or 0)
+
+    # ------------------------------------------------------------------ 审计
+
+    async def add_audit(self, record: AuditRecord) -> None:
+        from app.shared.infra.models import AuditLog
+
+        self.session.add(
+            AuditLog(
+                actor_type=record.actor_type,
+                actor_id=record.actor_id,
+                action=record.action,
+                subject_type=record.subject_type,
+                subject_id=record.subject_id,
+                trace_id=record.trace_id,
+                result=record.result,
+                detail=record.detail,
+            )
+        )
+
+    # ------------------------------------------------------------------ 事务
+
+    async def commit(self) -> None:
+        await self.session.commit()
+
+    async def rollback(self) -> None:
+        await self.session.rollback()
+
+
+@asynccontextmanager
+async def trading_repo_scope() -> AsyncIterator[SqlTradingRepository]:
+    """一个独立事务的仓储（matcher 每单一个、API 每请求一个）。"""
+    async with session_scope() as session:
+        yield SqlTradingRepository(session)

@@ -1,0 +1,396 @@
+"""下单 / 撤单用例（交易链路的核心写路径）。
+
+**铁律**：数字归工具，判断归 agent，执行归风控。
+- 数字（涨跌停价、申报单位、费用）全走 `shared.kernel.trading_rules` 纯函数；
+- 判断（买不买）由调用方决定，这里只做「合法性与资金/持仓是否够」的硬检查；
+- 执行（撮合）不在这里发生——下单只入队 + 冻结，matcher 每 3 秒扫队列。
+
+委单被拒**不入队**（没有 rejected 状态）：返回稳定错误码，agent 按码修正重试。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+
+from app.core.config import Settings
+from app.shared.audit.records import AuditRecord
+from app.shared.kernel.errors import (
+    Conflict,
+    DataUnavailable,
+    DomainError,
+    InvalidArgument,
+    NotFound,
+)
+from app.shared.kernel.result import ToolResult, ok
+from app.shared.kernel.time import now_cn, trade_date_of
+from app.shared.kernel.trace import ensure_trace_id
+from app.shared.kernel.trading_rules import (
+    Side,
+    calc_fee,
+    normalize_code,
+    validate_buy_qty,
+    validate_sell_qty,
+)
+from app.trading.domain.matching import check_price
+from app.trading.domain.models import (
+    Account,
+    BookView,
+    LedgerType,  # noqa: F401  (留作文档锚点：撤单不动资金流水)
+    Order,
+    OrderStatus,
+    QuoteView,
+    money,
+)
+from app.trading.domain.ports import MarketReadPort, TradingRepository
+
+
+@dataclass(frozen=True, slots=True)
+class PlaceOrderCommand:
+    code: str
+    side: str
+    price: Decimal
+    qty: int
+    reason: str = ""
+    idempotency_key: str | None = None
+    agent_id: int | None = None
+
+
+def parse_side(raw: str) -> Side:
+    try:
+        return Side(raw.strip().lower())
+    except ValueError as exc:
+        raise InvalidArgument(
+            f"买卖方向必须是 buy / sell，收到 {raw!r}", code="risk.bad_side"
+        ) from exc
+
+
+async def resolve_account(repo: TradingRepository, settings: Settings) -> Account:
+    """dev 环境取种子账户；切片 D 接 identity 后改成按请求身份解析。"""
+    account = await repo.get_account_by_principal(settings.dev_principal_id)
+    if account is None:
+        raise NotFound(
+            f"principal={settings.dev_principal_id} 没有模拟盘账户，请先跑 scripts/seed_dev_account.py",
+            code="account.not_found",
+        )
+    return account
+
+
+async def _audit(
+    repo: TradingRepository,
+    *,
+    action: str,
+    result: str,
+    actor_id: str,
+    subject_type: str | None = None,
+    subject_id: str | None = None,
+    detail: dict | None = None,
+) -> None:
+    await repo.add_audit(
+        AuditRecord(
+            actor_type="owner",
+            actor_id=actor_id,
+            action=action,
+            result=result,
+            subject_type=subject_type,
+            subject_id=subject_id,
+            trace_id=ensure_trace_id(),
+            detail=detail or {},
+        )
+    )
+
+
+def _order_fact(order: Order, account: Account, **extra) -> dict:
+    payload = order.to_payload()
+    payload.update(
+        {
+            "account": account.to_payload(),
+            "est_fee": order.est_fee,
+            "frozen_remaining": order.frozen_remaining(),
+        }
+    )
+    payload.update(extra)
+    return payload
+
+
+async def place_order(
+    repo: TradingRepository,
+    market: MarketReadPort,
+    settings: Settings,
+    cmd: PlaceOrderCommand,
+    *,
+    now: datetime | None = None,
+) -> ToolResult:
+    now = now or now_cn()
+    side = parse_side(cmd.side)
+    code = normalize_code(cmd.code)
+    account = await resolve_account(repo, settings)
+    actor_id = str(account.principal_id)
+
+    if cmd.idempotency_key:
+        existing = await repo.find_order_by_idempotency(cmd.idempotency_key)
+        if existing is not None:
+            return ok(
+                _order_fact(existing, account),
+                evidence="idempotency_key 命中，返回原委托（未重复冻结）",
+                as_of=existing.submitted_at,
+                duplicate=True,
+            )
+
+    try:
+        if cmd.qty <= 0:
+            raise InvalidArgument("申报数量必须为正", code="risk.bad_qty")
+        if cmd.price <= 0:
+            raise InvalidArgument("限价必须为正", code="risk.bad_price")
+        price = money(cmd.price)
+
+        security = await repo.security(code)
+        if security is None:
+            raise NotFound(f"证券不存在: {code}", code="stock.not_found")
+
+        position = await repo.get_position(account.id, code, for_update=True)
+        if side is Side.BUY:
+            valid, reason = validate_buy_qty(code, cmd.qty)
+        else:
+            holding = position.qty_total if position else 0
+            valid, reason = validate_sell_qty(code, cmd.qty, holding)
+        if not valid:
+            raise InvalidArgument(reason or "申报数量不合法", code="risk.bad_qty")
+
+        # ---- 行情新鲜度（三对齐：时点对齐 + 采集对齐） ----
+        try:
+            quote = await market.quote(code)
+        except DataUnavailable as exc:
+            raise DataUnavailable(f"{code} 行情不可用：{exc.message}", code="quote.missing") from exc
+        if quote.prev_close <= 0:
+            raise DataUnavailable(f"{code} 昨收缺失，无法计算涨跌停", code="quote.no_prev_close")
+        if quote.trade_date != trade_date_of(now):
+            raise Conflict(
+                f"{code} 行情不是今天的（as_of={quote.as_of.isoformat()}）",
+                code="quote.stale",
+            )
+        age = (now - quote.as_of).total_seconds()
+        if age > settings.risk_quote_max_age_seconds:
+            raise Conflict(
+                f"{code} 行情已过期 {age:.0f}s > {settings.risk_quote_max_age_seconds:.0f}s",
+                code="quote.stale",
+            )
+
+        # ---- 涨跌停 + 价格笼子（科创/创业需要盘口基准） ----
+        book = BookView(
+            code=code, bids=(), asks=(), ts=None, ingested_at=now, trade_date=None
+        )
+        book_gap: str | None = None
+        try:
+            book = await market.book(code)
+        except DataUnavailable:
+            book_gap = "book.missing"
+        gaps = check_price(
+            code,
+            side=side,
+            price=price,
+            limit_up=quote.limit_up,
+            limit_down=quote.limit_down,
+            book=book,
+            last_price=quote.price,
+            prev_close=quote.prev_close,
+        )
+        if gaps:
+            raise InvalidArgument(
+                f"{code} 申报价 {price} 超出有效区间"
+                f"（跌停 {quote.limit_down} ~ 涨停 {quote.limit_up}）",
+                code="risk.price_out_of_cage",
+                detail={
+                    "price": str(price),
+                    "limit_up": str(quote.limit_up),
+                    "limit_down": str(quote.limit_down),
+                },
+            )
+
+        # ---- 资金 / 持仓 ----
+        amount = money(price * cmd.qty)
+        est_fee = calc_fee(Side.BUY, amount).total if side is Side.BUY else Decimal("0.00")
+        if side is Side.BUY:
+            required = money(amount + est_fee)
+            if account.available_cash < required:
+                raise Conflict(
+                    f"可用资金不足：需要 {required}（含预估费 {est_fee}），"
+                    f"可用 {account.available_cash}",
+                    code="risk.insufficient_cash",
+                    detail={
+                        "required": str(required),
+                        "available": str(account.available_cash),
+                        "est_fee": str(est_fee),
+                    },
+                )
+        else:
+            sellable = position.sellable_qty if position else 0
+            if cmd.qty > sellable:
+                raise Conflict(
+                    f"可卖数量不足：申报 {cmd.qty} 股，可卖 {sellable} 股"
+                    "（T+1：当天买入的股票次日才能卖）",
+                    code="risk.insufficient_position",
+                    detail={"qty": cmd.qty, "sellable": sellable},
+                )
+
+        # ---- 入队 + 冻结（冻结按限价算，成交按实际价算） ----
+        order = Order(
+            account_id=account.id,
+            code=code,
+            side=side,
+            price=price,
+            qty=cmd.qty,
+            est_fee=est_fee,
+            reason=cmd.reason,
+            idempotency_key=cmd.idempotency_key,
+            submitted_at=now,
+        )
+        order = await repo.add_order(order)
+
+        if side is Side.BUY:
+            account.frozen_cash = money(account.frozen_cash + amount + est_fee)
+            account.withdrawable_cash = money(account.cash - account.frozen_cash)
+            await repo.save_account(account)
+        else:
+            assert position is not None
+            position.frozen_qty += cmd.qty
+            await repo.save_position(position)
+
+        await _audit(
+            repo,
+            action="place_order",
+            result="success",
+            actor_id=actor_id,
+            subject_type="order",
+            subject_id=str(order.id),
+            detail={
+                "code": code,
+                "side": str(side),
+                "price": str(price),
+                "qty": cmd.qty,
+                "est_fee": str(est_fee),
+                "frozen_cash": str(account.frozen_cash),
+            },
+        )
+        await repo.commit()
+
+        evidence = (
+            f"已入队（未成交）：matcher 每 {settings.matcher_interval_seconds:g}s 扫队列，"
+            f"盘口年龄>{settings.matcher_book_max_age_seconds:g}s 不撮"
+        )
+        if book_gap:
+            evidence += f"；{book_gap}，价格笼子按最新价兜底"
+        return ok(
+            _order_fact(
+                order,
+                account,
+                quote=_quote_payload(quote),
+                gaps=[book_gap] if book_gap else [],
+            ),
+            evidence=evidence,
+            as_of=quote.as_of,
+        )
+
+    except DomainError as exc:
+        await _audit(
+            repo,
+            action="place_order",
+            result="rejected",
+            actor_id=actor_id,
+            subject_type="stock",
+            subject_id=code,
+            detail={
+                "code": code,
+                "side": str(side),
+                "price": str(cmd.price),
+                "qty": cmd.qty,
+                "error": exc.code,
+                "message": exc.message,
+                **(exc.detail or {}),
+            },
+        )
+        await repo.commit()
+        raise
+
+
+def _quote_payload(quote: QuoteView) -> dict:
+    return {
+        "code": quote.code,
+        "name": quote.name,
+        "price": quote.price,
+        "prev_close": quote.prev_close,
+        "limit_up": quote.limit_up,
+        "limit_down": quote.limit_down,
+        "as_of": quote.as_of,
+    }
+
+
+async def cancel_order(
+    repo: TradingRepository,
+    settings: Settings,
+    order_id: int,
+    *,
+    reason: str = "",
+    now: datetime | None = None,
+) -> ToolResult:
+    now = now or now_cn()
+    existing = await repo.get_order(order_id)
+    if existing is None:
+        raise NotFound(f"委托不存在: {order_id}", code="order.not_found")
+    account = await repo.get_account(existing.account_id)
+    if account is None:
+        raise NotFound("账户不存在", code="account.not_found")
+    actor_id = str(account.principal_id)
+
+    if existing.status is OrderStatus.FILLED:
+        raise Conflict("委托已全部成交，无法撤单", code="order.already_filled")
+    if existing.status is OrderStatus.CANCELLED:
+        return ok(
+            _order_fact(existing, account),
+            evidence="委托已是已撤状态（幂等返回）",
+            as_of=existing.cancelled_at,
+            duplicate=True,
+        )
+
+    if not await repo.try_lock_account(account.id):
+        raise Conflict("账户正在记账，请稍后重试", code="account.busy")
+
+    order = await repo.get_order_for_update(order_id)
+    if order is None or order.status is not OrderStatus.SUBMITTED and order.status is not OrderStatus.PARTIAL:
+        raise Conflict("委托状态已变化，请刷新后重试", code="order.state_changed")
+    account = await repo.get_account(account.id, for_update=True)
+    assert account is not None
+
+    remaining = order.remaining_qty
+    if order.side is Side.BUY:
+        unfreeze = order.frozen_remaining()
+        account.frozen_cash = money(max(Decimal("0.00"), account.frozen_cash - unfreeze))
+        account.withdrawable_cash = money(account.cash - account.frozen_cash)
+        await repo.save_account(account)
+    else:
+        position = await repo.get_position(account.id, order.code, for_update=True)
+        if position is not None:
+            position.frozen_qty = max(0, position.frozen_qty - remaining)
+            await repo.save_position(position)
+
+    order.status = OrderStatus.CANCELLED
+    order.cancelled_at = now
+    if reason:
+        order.reason = f"{order.reason} | 撤单：{reason}" if order.reason else f"撤单：{reason}"
+    await repo.save_order(order)
+
+    await _audit(
+        repo,
+        action="cancel_order",
+        result="success",
+        actor_id=actor_id,
+        subject_type="order",
+        subject_id=str(order.id),
+        detail={"remaining_qty": remaining, "reason": reason},
+    )
+    await repo.commit()
+    return ok(
+        _order_fact(order, account),
+        evidence="已撤单并释放冻结（资金/数量）",
+        as_of=now,
+    )

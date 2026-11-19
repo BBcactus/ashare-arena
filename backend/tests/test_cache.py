@@ -29,7 +29,8 @@ async def test_different_keys_do_not_block_each_other():
 
     # B 不应被 A 的慢 factory 阻塞：B 在 A 完成之前就应返回
     assert b_done_at and b_done_at[0] - started < 0.25
-    assert time.monotonic() - started >= 0.3  # A 仍在 0.3s 后完成
+    # Windows 上 asyncio.sleep(0.3) 可能提前 1~3ms 返回，给足容差
+    assert time.monotonic() - started >= 0.28  # A 仍在 0.3s 后完成
 
 
 async def test_same_key_singleflight_calls_factory_once():

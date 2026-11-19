@@ -27,6 +27,8 @@ from app.marketdata.api.routes import router as market_router
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
+from app.trading.api.routes import router as trading_router
+from app.trading.infrastructure.container import TradingContainer
 
 logger = logging.getLogger(__name__)
 
@@ -41,11 +43,17 @@ async def lifespan(app: FastAPI):
     await marketdata.start()
     app.state.marketdata = marketdata
     logger.info("marketdata container started")
+
+    trading = TradingContainer.build(settings, marketdata)
+    await trading.start()
+    app.state.trading = trading
+    logger.info("trading container started")
     try:
         yield
     finally:
+        await trading.stop()
         await marketdata.stop()
-        logger.info("marketdata container stopped")
+        logger.info("containers stopped")
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
@@ -68,6 +76,7 @@ async def domain_error_handler(request: Request, exc: DomainError) -> JSONRespon
 
 
 app.include_router(market_router)
+app.include_router(trading_router)
 
 
 @app.get("/health", tags=["system"])

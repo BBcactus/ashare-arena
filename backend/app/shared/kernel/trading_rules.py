@@ -116,11 +116,15 @@ def lot_rule(code: str) -> LotRule:
     """买入最小申报数量与递增单位。
 
     - 科创板：200 股起，1 股递增；
-    - 主板/创业板/北交所：100 股起，100 股整数倍；
+    - 北交所：100 股起，1 股递增；
+    - 主板/创业板：100 股起，100 股整数倍；
     - 卖出允许零股一次性卖出（`odd_lot_sell_allowed`）。
     """
-    if board_of(code) is Board.STAR:
+    board = board_of(code)
+    if board is Board.STAR:
         return LotRule(min_lot=200, step=1)
+    if board is Board.BSE:
+        return LotRule(min_lot=100, step=1)
     return LotRule(min_lot=100, step=100)
 
 

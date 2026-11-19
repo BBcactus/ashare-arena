@@ -42,6 +42,15 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     rate_limit_per_min: int = 120
 
+    # 交易（切片 B）
+    dev_principal_id: int = 1  # dev 免鉴权时使用的种子账户主人；切片 D 接 identity 后废弃
+    matcher_enabled: bool = True
+    matcher_interval_seconds: float = 3.0
+    matcher_batch_size: int = 50
+    matcher_book_max_age_seconds: float = 10.0  # 盘口年龄闸门（真实规则）
+    matcher_force_session: bool = False  # dev 演示：非交易时段也撮合，盘前盘后跑
+    risk_quote_max_age_seconds: float = 60.0  # 下单时行情新鲜度闸门
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

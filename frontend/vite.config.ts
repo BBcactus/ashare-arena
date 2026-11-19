@@ -13,7 +13,8 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/api": {
-        target: "http://localhost:8700",
+        // 后端端口可用 VITE_API_TARGET 覆盖（8700 被占用时可指向备用实例）
+        target: process.env.VITE_API_TARGET ?? "http://localhost:8700",
         changeOrigin: true,
       },
     },
