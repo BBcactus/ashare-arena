@@ -1,0 +1,112 @@
+"""交易规则精确单测（docs/testing.md + docs/trading-rules-reference.md）。"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+
+from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.trading_rules import (
+    Board,
+    Side,
+    board_of,
+    calc_fee,
+    limit_prices,
+    lot_rule,
+    normalize_code,
+    round_price,
+    validate_buy_qty,
+    validate_sell_qty,
+)
+
+
+def test_normalize_code_strips_prefix_and_suffix():
+    assert normalize_code("sh600000") == "600000"
+    assert normalize_code("000001.SZ") == "000001"
+    assert normalize_code("1") == "000001"
+    with pytest.raises(InvalidArgument):
+        normalize_code("abcdef")
+    with pytest.raises(InvalidArgument):
+        normalize_code("1234567")
+
+
+def test_board_of():
+    assert board_of("600000") is Board.MAIN
+    assert board_of("000001") is Board.MAIN
+    assert board_of("300750") is Board.GEM
+    assert board_of("688981") is Board.STAR
+    assert board_of("830799") is Board.BSE
+    assert board_of("920001") is Board.BSE
+
+
+def test_limit_prices_main_board_10pct():
+    up, down = limit_prices(Decimal("10.00"), "600000", "浦发银行")
+    assert up == Decimal("11.00")
+    assert down == Decimal("9.00")
+
+
+def test_limit_prices_st_5pct():
+    up, down = limit_prices(Decimal("10.00"), "600000", "ST 浦发")
+    assert up == Decimal("10.50")
+    assert down == Decimal("9.50")
+
+
+def test_limit_prices_gem_star_20pct():
+    assert limit_prices(Decimal("10.00"), "300750", "宁德时代")[0] == Decimal("12.00")
+    assert limit_prices(Decimal("10.00"), "688981", "中芯国际")[0] == Decimal("12.00")
+
+
+def test_limit_prices_bse_30pct():
+    assert limit_prices(Decimal("10.00"), "830799", "艾融软件")[0] == Decimal("13.00")
+
+
+def test_limit_price_rounds_half_up_to_cent():
+    # 10.05 × 1.1 = 11.055 → 11.06（四舍五入到分，不是银行家舍入）
+    assert limit_prices(Decimal("10.05"), "600000", "浦发银行")[0] == Decimal("11.06")
+    assert round_price(Decimal("11.055")) == Decimal("11.06")
+
+
+def test_lot_rules():
+    assert lot_rule("600000").min_lot == 100
+    assert lot_rule("300750").min_lot == 100
+    assert lot_rule("688981").min_lot == 200
+    assert lot_rule("688981").step == 1
+    assert lot_rule("830799").min_lot == 100
+
+
+def test_validate_buy_qty():
+    assert validate_buy_qty("600000", 200) == (True, None)
+    ok, reason = validate_buy_qty("600000", 150)
+    assert not ok and "100" in reason
+    assert validate_buy_qty("688981", 200) == (True, None)
+    assert validate_buy_qty("688981", 201) == (True, None)
+    ok, reason = validate_buy_qty("688981", 199)
+    assert not ok and "200" in reason
+
+
+def test_validate_sell_qty_allows_odd_lot_only_when_selling_all():
+    assert validate_sell_qty("600000", 150, 150) == (True, None)
+    ok, reason = validate_sell_qty("600000", 150, 500)
+    assert not ok and "零股" in reason
+    assert validate_sell_qty("600000", 300, 500) == (True, None)
+
+
+def test_fee_buy():
+    fee = calc_fee(Side.BUY, Decimal(100000))
+    assert fee.commission == Decimal("25.00")   # 万 2.5
+    assert fee.stamp_tax == Decimal("0.00")     # 买入免印花税
+    assert fee.transfer_fee == Decimal("1.00")  # 0.001%
+    assert fee.total == Decimal("26.00")
+
+
+def test_fee_sell_includes_stamp_tax():
+    fee = calc_fee("sell", Decimal(100000))
+    assert fee.commission == Decimal("25.00")
+    assert fee.stamp_tax == Decimal("50.00")    # 0.05%
+    assert fee.transfer_fee == Decimal("1.00")
+    assert fee.total == Decimal("76.00")
+
+
+def test_fee_min_commission():
+    fee = calc_fee(Side.BUY, Decimal(1000))
+    assert fee.commission == Decimal("5.00")    # 万 2.5 = 0.25 → 最低 5

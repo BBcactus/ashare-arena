@@ -1,0 +1,76 @@
+"""marketdata 领域端口（Port）：domain 定义、infrastructure 实现。
+
+业务层只依赖这些 Protocol，不知道数据来自东财、腾讯还是 akshare。
+任何一个 Port 失败都必须抛 `DataUnavailable`（上层转 gap），不得返回伪造的 0。
+"""
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Protocol, runtime_checkable
+
+from app.marketdata.domain.models import (
+    Depth,
+    DragonTiger,
+    Kline,
+    News,
+    Quote,
+    SectorFlow,
+    ZtStock,
+)
+from app.shared.infra.calendar import TradingCalendar
+
+
+@runtime_checkable
+class QuotePort(Protocol):
+    """实时行情。"""
+
+    async def get_quote(self, code: str) -> Quote: ...
+
+    async def get_quotes(self, codes: list[str]) -> dict[str, Quote]: ...
+
+
+@runtime_checkable
+class DepthPort(Protocol):
+    """五档盘口（东财不提供，走腾讯/新浪）。"""
+
+    async def get_depth(self, code: str) -> Depth: ...
+
+
+@runtime_checkable
+class KlinePort(Protocol):
+    """个股 / 指数 K 线。"""
+
+    async def get_kline_daily(
+        self, code: str, count: int = 120, adjust: str = "qfq", *, period: str = "1d"
+    ) -> list[Kline]: ...
+
+    async def get_index_kline(
+        self, index: str, count: int = 120, adjust: str = "none", *, period: str = "1d"
+    ) -> list[Kline]: ...
+
+
+@runtime_checkable
+class MarketSnapshotPort(Protocol):
+    """快照类数据（涨停池 / 龙虎榜 / 板块资金流）。"""
+
+    async def get_zt_pool(self, trade_date: date) -> list[ZtStock]: ...
+
+    async def get_dragon_tiger(self, trade_date: date) -> list[DragonTiger]: ...
+
+    async def get_sector_flow(self) -> list[SectorFlow]: ...
+
+
+@runtime_checkable
+class NewsPort(Protocol):
+    """资讯。since 为「只要这个时点之后的」。"""
+
+    async def get_news(self, topic: str | None, since: datetime) -> list[News]: ...
+
+
+@runtime_checkable
+class TradingCalendarPort(Protocol):
+    """交易日历来源：以指数日线出现过的日期为准。"""
+
+    async def get_calendar(self) -> TradingCalendar: ...
+
+    async def refresh(self) -> TradingCalendar: ...

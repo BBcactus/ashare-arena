@@ -29,6 +29,14 @@ class Settings(BaseSettings):
     eastmoney_his_base: str = "https://push2his.eastmoney.com"
     eastmoney_ex_base: str = "https://push2ex.eastmoney.com"
 
+    # 采集 / 缓存
+    raw_store_dir: str = "data/raw"
+    raw_store_enabled: bool = True
+    http_timeout: float = 10.0
+    quote_ttl: float = 20.0
+    kline_ttl: float = 20.0
+    snapshot_ttl: float = 60.0
+
     # 防护层
     api_token: str = ""
     cors_origins: str = "http://localhost:5173"

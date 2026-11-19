@@ -1,0 +1,85 @@
+"""marketdata REST 接口（`/api/v1/market/*`）。
+
+只做协议层：取参数 → 调用用例 → `{code,message,data}` 包裹。
+数据缺失写在 `data.gap` 里，HTTP 仍是 200（agent/前端按 gap 判断，不当 0）。
+"""
+from __future__ import annotations
+
+from datetime import date
+from typing import Annotated
+
+from fastapi import APIRouter, Query, Request
+
+from app.marketdata.infrastructure.container import MarketDataContainer
+from app.shared.kernel.envelope import api_ok
+
+router = APIRouter(prefix="/api/v1/market", tags=["market"])
+
+PeriodQuery = Annotated[str, Query(pattern="^(1d|1w|1m)$")]
+CountQuery = Annotated[int, Query(ge=1, le=2000)]
+AdjustQuery = Annotated[str, Query(pattern="^(qfq|hfq|none)$")]
+DateQuery = Annotated[date | None, Query(alias="date")]
+
+
+def _container(request: Request) -> MarketDataContainer:
+    container = getattr(request.app.state, "marketdata", None)
+    if container is None or container.get_quote is None:
+        raise RuntimeError("marketdata 容器尚未启动")
+    return container
+
+
+@router.get("/quote/{code}")
+async def get_quote(code: str, request: Request):
+    result = await _container(request).get_quote.execute(code)
+    return api_ok(result.to_dict())
+
+
+@router.get("/depth/{code}")
+async def get_depth(code: str, request: Request):
+    result = await _container(request).get_depth.execute(code)
+    return api_ok(result.to_dict())
+
+
+@router.get("/kline/{code}")
+async def get_kline(
+    code: str,
+    request: Request,
+    period: PeriodQuery = "1d",
+    count: CountQuery = 100,
+    adjust: AdjustQuery = "qfq",
+):
+    result = await _container(request).get_kline.execute(
+        code, period=period, count=count, adjust=adjust
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/index/{index}/kline")
+async def get_index_kline(
+    index: str,
+    request: Request,
+    period: PeriodQuery = "1d",
+    count: CountQuery = 100,
+):
+    result = await _container(request).get_index_kline.execute(
+        index, period=period, count=count
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/limit-up-pool")
+async def get_limit_up_pool(request: Request, trade_date: DateQuery = None):
+    result = await _container(request).get_zt_pool.execute(trade_date)
+    return api_ok(result.to_dict())
+
+
+@router.get("/dragon-tiger")
+async def get_dragon_tiger(request: Request, trade_date: DateQuery = None):
+    result = await _container(request).get_dragon_tiger.execute(trade_date)
+    return api_ok(result.to_dict())
+
+
+@router.get("/sector-flow")
+async def get_sector_flow(request: Request):
+    result = await _container(request).get_sector_flow.execute()
+    return api_ok(result.to_dict())

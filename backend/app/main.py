@@ -14,23 +14,43 @@
 """
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.core.config import settings
+from app.core.middleware import TraceMiddleware
+from app.marketdata.api.routes import router as market_router
+from app.marketdata.infrastructure.container import MarketDataContainer
+from app.shared.kernel.envelope import api_error
+from app.shared.kernel.errors import DomainError
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 启动时：初始化连接池、调度器等（后续填充）
-    yield
-    # 关闭时：优雅释放资源
+    logging.basicConfig(
+        level=settings.log_level.upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    marketdata = MarketDataContainer(settings)
+    await marketdata.start()
+    app.state.marketdata = marketdata
+    logger.info("marketdata container started")
+    try:
+        yield
+    finally:
+        await marketdata.stop()
+        logger.info("marketdata container stopped")
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 
+app.add_middleware(TraceMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
@@ -38,6 +58,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(DomainError)
+async def domain_error_handler(request: Request, exc: DomainError) -> JSONResponse:
+    """领域异常统一转 `{code,message,data}`；code 用默认 HTTP 状态码。"""
+    logger.warning("domain error %s: %s", exc.code, exc.message)
+    return JSONResponse(status_code=exc.http_status, content=api_error(exc))
+
+
+app.include_router(market_router)
 
 
 @app.get("/health", tags=["system"])

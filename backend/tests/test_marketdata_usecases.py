@@ -1,0 +1,152 @@
+"""用例层单测：gap 不当 0、参数校验、涨停池时点解析（用 fake port，不联网）。"""
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+
+import pytest
+
+from app.marketdata.application.get_quote import GetKline, GetQuote
+from app.marketdata.application.get_snapshot import GetZtPool
+from app.marketdata.domain.models import Quote, ZtStock
+from app.shared.infra.calendar import TradingCalendar
+from app.shared.kernel.errors import DataUnavailable, InvalidArgument
+from app.shared.kernel.time import CN_TZ, ZT_POOL_READY, combine_cn
+
+
+def _quote(price: Decimal = Decimal("11.00")) -> Quote:
+    now = datetime(2026, 11, 18, 10, 0, tzinfo=CN_TZ)
+    return Quote(
+        code="600000",
+        name="浦发银行",
+        price=price,
+        change_pct=Decimal("0.10"),
+        prev_close=Decimal("10.00"),
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+        volume=100,
+        amount=Decimal(1100),
+        as_of=now,
+        ingested_at=now,
+    )
+
+
+class FakeQuotePort:
+    def __init__(self, quote: Quote | None = None, error: Exception | None = None):
+        self.quote = quote
+        self.error = error
+
+    async def get_quote(self, code: str) -> Quote:
+        if self.error:
+            raise self.error
+        return self.quote
+
+    async def get_quotes(self, codes: list[str]) -> dict[str, Quote]:
+        return {c: self.quote for c in codes}
+
+
+class FakeKlinePort:
+    async def get_kline_daily(self, code, count=120, adjust="qfq", *, period="1d"):
+        return []
+
+    async def get_index_kline(self, index, count=120, adjust="none", *, period="1d"):
+        return []
+
+
+class FakeCalendar:
+    def __init__(self, days: list[date]):
+        self._cal = TradingCalendar.from_dates(days)
+
+    async def get_calendar(self) -> TradingCalendar:
+        return self._cal
+
+    async def refresh(self) -> TradingCalendar:
+        return self._cal
+
+
+class FakeSnapshotPort:
+    def __init__(self, rows: list[ZtStock]):
+        self.rows = rows
+        self.called_with: date | None = None
+
+    async def get_zt_pool(self, trade_date: date) -> list[ZtStock]:
+        self.called_with = trade_date
+        return self.rows
+
+    async def get_dragon_tiger(self, trade_date: date):
+        return []
+
+    async def get_sector_flow(self):
+        return []
+
+
+async def test_get_quote_returns_fact():
+    result = await GetQuote(FakeQuotePort(_quote())).execute("sh600000")
+    assert result.gap is None
+    assert result.fact["code"] == "600000"
+    assert result.fact["price"] == "11.00"
+
+
+async def test_get_quote_data_unavailable_becomes_gap():
+    result = await GetQuote(FakeQuotePort(error=DataUnavailable("停牌"))).execute("600000")
+    assert result.gap == "停牌"
+    assert result.fact is None
+
+
+async def test_get_quote_zero_price_is_gap_not_zero():
+    result = await GetQuote(FakeQuotePort(_quote(Decimal(0)))).execute("600000")
+    assert result.gap is not None
+    assert result.fact is None
+
+
+async def test_get_quote_rejects_invalid_code():
+    with pytest.raises(InvalidArgument):
+        await GetQuote(FakeQuotePort(_quote())).execute("abc")
+
+
+async def test_get_kline_rejects_bad_period():
+    with pytest.raises(InvalidArgument):
+        await GetKline(FakeKlinePort()).execute("600000", period="5m")
+
+
+async def test_get_kline_empty_is_gap():
+    result = await GetKline(FakeKlinePort()).execute("600000")
+    assert result.gap is not None
+
+
+async def test_zt_pool_defaults_to_prev_trading_day_before_1505():
+    days = [date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18)]
+    port = FakeSnapshotPort([])
+    use_case = GetZtPool(port, FakeCalendar(days))
+    now = datetime(2026, 11, 18, 14, 0, tzinfo=CN_TZ)
+
+    result = await use_case.execute(now=now)
+
+    assert port.called_with == date(2026, 11, 17)
+    assert result.gap is not None  # 空池 → gap，不当 0
+    assert result.as_of == combine_cn(date(2026, 11, 17), ZT_POOL_READY)
+
+
+async def test_zt_pool_uses_today_after_1505():
+    days = [date(2026, 11, 17), date(2026, 11, 18)]
+    port = FakeSnapshotPort([])
+    use_case = GetZtPool(port, FakeCalendar(days))
+    now = datetime(2026, 11, 18, 15, 30, tzinfo=CN_TZ)
+
+    await use_case.execute(now=now)
+
+    assert port.called_with == date(2026, 11, 18)
+
+
+async def test_zt_pool_rejects_non_trading_day():
+    days = [date(2026, 11, 17)]
+    use_case = GetZtPool(FakeSnapshotPort([]), FakeCalendar(days))
+    with pytest.raises(InvalidArgument):
+        await use_case.execute(date(2026, 11, 15))  # 周六
+
+
+async def test_zt_pool_rejects_future_date():
+    use_case = GetZtPool(FakeSnapshotPort([]), FakeCalendar([date(2026, 11, 18)]))
+    now = datetime(2026, 11, 18, 15, 30, tzinfo=CN_TZ)
+    with pytest.raises(InvalidArgument):
+        await use_case.execute(date(2026, 11, 19), now=now)

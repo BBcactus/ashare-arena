@@ -1,6 +1,6 @@
 # 路线图与梳理清单（Roadmap）
 
-> 记录「已梳理」与「待梳理」的边界，避免遗漏。**当前阶段：只梳理、不写代码。** 每聊透一项就落一份文档，本表同步勾掉。
+> 记录「已梳理」与「待梳理」的边界，避免遗漏。**当前阶段：文档梳理已完成，进入实现（第一切片：shared 内核 + marketdata）。** 每落地一片就更新第六节。
 
 ## 一、已梳理（wiki 已记录，✅）
 
@@ -82,3 +82,19 @@
 4. **agent 的「脑」**：回测引擎（G）——依赖 A/B/C 定完
 5. **横切**：安全细则（H）/ 通知通道（I）/ 测试规范（K）
 6. **外围**：前端页面结构（F）/ 部署运维（J）
+
+## 六、实现进度（代码）
+
+### ✅ 已落地：shared 内核 + marketdata 第一切片（2026-11-19）
+
+- `backend/app/shared/kernel/`：`time`（时段边界 + 双时间戳 + `snapshot_as_of`）、`trading_rules`（板块/涨跌停/申报单位/费用）、`errors`（DomainError 体系）、`result`（`{fact,gap,evidence,as_of}`）、`trace`、`envelope`
+- `backend/app/shared/infra/`：`calendar`（从指数日线倒推，不硬编码节假日）、`cache`（TTL + 防击穿）、`raw_store`（先落盘 JSONL）
+- `backend/app/marketdata/`：domain models/ports、东财适配器（行情/五档明确 gap/K 线/涨停池/龙虎榜/板块资金流/日历）、腾讯五档适配器、用例（GetQuote/GetDepth/GetKline/GetIndexKline/GetZtPool/GetDragonTiger/GetSectorFlow）、REST `/api/v1/market/*`、容器组装
+- 真实数据源已抽查通过：行情、五档、K 线、涨停池（41 只）、龙虎榜（82 条）、板块资金流（100 条）
+- 单测 55 条通过、ruff 全绿：时段边界 / 日历 / 涨跌停与费用 / 数据源解析 fixture / gap 不当 0 / 涨停池时点解析
+
+### ⏭ 下一片
+
+- `agent` 域：MCP Server 注册行情 6 工具（复用同一批用例）
+- 采集调度（`system`）：涨停池/龙虎榜/资金流定时落库 + 交易日历初始化
+- `trading` 域：账户账本 + 撮合引擎（先资金三态与 T+1）
