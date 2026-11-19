@@ -69,22 +69,27 @@ graph TD
 
 ## 快速开始（骨架已就位，业务代码开发中）
 
-```powershell
-# 1. 起中间件
-docker compose -f docker/docker-compose.yml up -d
+本地中间件默认用 WSL（Ubuntu-24.04）里的 PostgreSQL 16 + Redis 7：库 `ashare_arena`、角色 `ashare_arena_app`，连接串写在 `backend/.env`（不入库）。两个服务随发行版启动自动拉起。
 
-# 2. 后端
+```powershell
+# 0. 确认 WSL 中间件在跑
+wsl -d Ubuntu-24.04 -u root service postgresql status
+wsl -d Ubuntu-24.04 -u root service redis-server status
+
+# 1. 后端
 cd backend
 python -m venv .venv && .\.venv\Scripts\activate
 pip install -e ".[dev]"
-copy .env.example .env
+copy .env.example .env    # 把 CHANGE_ME 换成本机真实密码（PG / Redis 各一套）
 uvicorn app.main:app --reload --port 8700
 
-# 3. 前端
+# 2. 前端
 cd frontend
 npm install
 npm run dev
 ```
+
+需要与 WSL 服务隔离的干净环境时再用 Docker：`docker compose -f docker/docker-compose.yml up -d`，宿主机端口是 15432 / 16379（避开 WSL 的 5432 / 6379），用 `DATABASE_URL` / `REDIS_URL` 环境变量覆盖 `.env` 即可切过去。
 
 后端文档 http://localhost:8700/docs · 前端 http://localhost:5173
 

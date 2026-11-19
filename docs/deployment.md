@@ -28,6 +28,8 @@ redis:7（队列 wake_queue / 缓存 / 租约）
 
 > 各常驻进程职责见 `collection-schedule.md` §一。单实例进程靠 `pg_try_advisory_lock` 保证（拿不到锁就退出，等下一轮拉起）。
 
+> **本地开发不走容器**：WSL（Ubuntu-24.04）里已有 PostgreSQL 16（127.0.0.1:5432，库 `ashare_arena` / 角色 `ashare_arena_app`）+ Redis 7（127.0.0.1:6379，带 requirepass），两者靠 `/etc/rc2.d` 随发行版启动，连接串只写 `backend/.env`。`docker/docker-compose.yml` 的宿主机端口已改为 15432 / 16379（`POSTGRES_PORT` / `REDIS_PORT` 可覆盖），两套可并存但凭据不通用。
+
 ## 三、容器化（docker-compose 扩展）
 
 - `postgres:16` + `redis:7`（已有），加上 `backend` / `collector` / `matcher` / `sched` / `evaluator` / `watchdog` 各一个容器，`frontend` 构建后挂 nginx。
