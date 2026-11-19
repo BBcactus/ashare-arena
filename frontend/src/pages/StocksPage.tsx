@@ -1,8 +1,6 @@
-import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 
-import { StockDetail } from "@/components/market/stock-detail";
 import { StockTable } from "@/components/market/stock-table";
 import { Button } from "@/components/ui/button";
 import {
@@ -15,7 +13,7 @@ import {
 
 /** 个股独立页：全量排行 + 点击打开详情。 */
 export function StocksPage() {
-  const [selectedCode, setSelectedCode] = useState<string | null>(null);
+  const navigate = useNavigate();
 
   return (
     <div className="space-y-4">
@@ -32,17 +30,9 @@ export function StocksPage() {
           </Button>
         </CardHeader>
         <CardContent>
-          <StockTable onSelect={setSelectedCode} />
+          <StockTable onSelect={(code) => navigate(`/market/stock/${code}`)} />
         </CardContent>
       </Card>
-
-      <StockDetail
-        code={selectedCode}
-        open={selectedCode !== null}
-        onOpenChange={(open) => {
-          if (!open) setSelectedCode(null);
-        }}
-      />
     </div>
   );
 }

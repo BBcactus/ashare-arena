@@ -1,10 +1,8 @@
-import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 
 import { LimitUpLadder } from "@/components/market/limit-up-ladder";
 import { LimitUpPoolTable } from "@/components/market/limit-up-pool-table";
-import { StockDetail } from "@/components/market/stock-detail";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -17,7 +15,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 /** 涨停独立页：连板天梯 + 涨停池明细。 */
 export function LimitUpPage() {
-  const [selectedCode, setSelectedCode] = useState<string | null>(null);
+  const navigate = useNavigate();
 
   return (
     <div className="space-y-4">
@@ -40,7 +38,9 @@ export function LimitUpPage() {
               <TabsTrigger value="pool">涨停池</TabsTrigger>
             </TabsList>
             <TabsContent value="ladder" className="mt-4">
-              <LimitUpLadder onSelect={setSelectedCode} />
+              <LimitUpLadder
+                onSelect={(code) => navigate(`/market/stock/${code}`)}
+              />
             </TabsContent>
             <TabsContent value="pool" className="mt-4">
               <LimitUpPoolTable />
@@ -48,14 +48,6 @@ export function LimitUpPage() {
           </Tabs>
         </CardContent>
       </Card>
-
-      <StockDetail
-        code={selectedCode}
-        open={selectedCode !== null}
-        onOpenChange={(open) => {
-          if (!open) setSelectedCode(null);
-        }}
-      />
     </div>
   );
 }

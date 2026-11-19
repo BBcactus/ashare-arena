@@ -1,12 +1,10 @@
-import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { ArrowUpRight } from "lucide-react";
 
 import { DragonTigerTable } from "@/components/market/dragon-tiger-table";
 import { IndexBar } from "@/components/market/index-bar";
 import { LimitUpPoolTable } from "@/components/market/limit-up-pool-table";
 import { SectorFlowBoard } from "@/components/market/sector-flow-board";
-import { StockDetail } from "@/components/market/stock-detail";
 import { StockTable } from "@/components/market/stock-table";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -25,7 +23,8 @@ function FullPageLink({ to }: { to: string }) {
 }
 
 export function MarketPage() {
-  const [selectedCode, setSelectedCode] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const openStock = (code: string) => navigate(`/market/stock/${code}`);
 
   return (
     <div className="space-y-4">
@@ -43,7 +42,7 @@ export function MarketPage() {
 
             <TabsContent value="stocks" className="mt-4">
               <FullPageLink to="/market/stocks" />
-              <StockTable onSelect={setSelectedCode} />
+              <StockTable onSelect={openStock} />
             </TabsContent>
             <TabsContent value="limit-up" className="mt-4">
               <FullPageLink to="/market/limit-up" />
@@ -60,14 +59,6 @@ export function MarketPage() {
           </Tabs>
         </CardContent>
       </Card>
-
-      <StockDetail
-        code={selectedCode}
-        open={selectedCode !== null}
-        onOpenChange={(open) => {
-          if (!open) setSelectedCode(null);
-        }}
-      />
     </div>
   );
 }
