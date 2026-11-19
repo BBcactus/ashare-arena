@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useEffect, useState } from "react"
 import { Link, useNavigate } from "react-router-dom"
 import { ArrowLeft } from "lucide-react"
 
@@ -12,6 +12,7 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { Pagination } from "@/components/ui/pagination"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
   Table,
@@ -23,12 +24,9 @@ import {
 } from "@/components/ui/table"
 import { changeClass, formatAmount, formatPercent, formatPrice, formatRatioPct } from "@/lib/format"
 import { useAuctionBoard } from "@/lib/queries"
-import type { AuctionRow } from "@/lib/types"
 
 type Order = "amount" | "pct" | "desc"
 type Filter = "all" | "limit" | "up3" | "down3"
-
-const PAGE_SIZE = 100
 
 const BUCKETS = [
   { key: "up5", label: "高开 >5%", tone: "up" },
@@ -40,55 +38,32 @@ const BUCKETS = [
   { key: "down5", label: "低开 >5%", tone: "down" },
 ] as const
 
-function num(value: string | null): number {
-  return value == null ? Number.NaN : Number(value)
-}
+type BucketKey = (typeof BUCKETS)[number]["key"]
 
-/** 集合竞价：强弱分布 + 竞价榜（09:25 快照，盘后读本地库）。 */
+/** 集合竞价：强弱分布 + 竞价明细（服务端排序/筛选/搜索 + 统一分页）。 */
 export function AuctionPage() {
   const navigate = useNavigate()
-  const { data, isLoading } = useAuctionBoard(800)
   const [order, setOrder] = useState<Order>("amount")
   const [filter, setFilter] = useState<Filter>("all")
   const [search, setSearch] = useState("")
-  const [page, setPage] = useState(0)
+  const [keyword, setKeyword] = useState("")
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(100)
 
+  // 输入防抖：300ms 后才发请求，避免每敲一个字打一次库
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setKeyword(search.trim())
+      setPage(1)
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [search])
+
+  const { data, isLoading } = useAuctionBoard(page, pageSize, order, filter, keyword)
   const fact = data?.fact
   const summary = fact?.summary
-  const rows = fact?.rows ?? []
-
-  const sorted = useMemo(() => {
-    const keyword = search.trim().toLowerCase()
-    const filtered = rows.filter((row) => {
-      if (keyword) {
-        const hit =
-          row.code.toLowerCase().includes(keyword) ||
-          (row.name ?? "").toLowerCase().includes(keyword)
-        if (!hit) return false
-      }
-      const pct = num(row.change_pct) * 100
-      if (filter === "limit") return row.is_limit
-      if (filter === "up3") return pct > 3
-      if (filter === "down3") return pct < -3
-      return true
-    })
-    const pick = (row: AuctionRow) => {
-      if (order === "pct") return num(row.change_pct)
-      if (order === "desc") return -num(row.change_pct)
-      return num(row.auction_amount)
-    }
-    return [...filtered].sort((a, b) => {
-      const left = pick(a)
-      const right = pick(b)
-      if (Number.isNaN(left)) return 1
-      if (Number.isNaN(right)) return -1
-      return right - left
-    })
-  }, [rows, order, filter, search])
-
-  const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE))
-  const safePage = Math.min(page, totalPages - 1)
-  const pageRows = sorted.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE)
+  const rows = fact?.items ?? []
+  const counts = (summary?.counts ?? {}) as Partial<Record<BucketKey, number>>
 
   return (
     <div className="space-y-4">
@@ -126,13 +101,12 @@ export function AuctionPage() {
           <CardContent className="space-y-3">
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
               {BUCKETS.map((bucket) => {
-                const value = summary?.counts?.[bucket.key] ?? 0
                 const tone =
                   bucket.tone === "up" ? "text-up" : bucket.tone === "down" ? "text-down" : "text-foreground"
                 return (
                   <div key={bucket.key} className="rounded-md border p-2">
                     <div className="text-[11px] text-muted-foreground">{bucket.label}</div>
-                    <div className={`num text-lg font-semibold ${tone}`}>{value}</div>
+                    <div className={`num text-lg font-semibold ${tone}`}>{counts[bucket.key] ?? 0}</div>
                   </div>
                 )
               })}
@@ -154,9 +128,7 @@ export function AuctionPage() {
               </div>
               <div>
                 <div className="text-muted-foreground">高开占比</div>
-                <div className="num">
-                  {summary ? formatPercent(summary.up_ratio * 100, 1) : "—"}
-                </div>
+                <div className="num">{summary ? formatPercent(summary.up_ratio * 100, 1) : "—"}</div>
               </div>
             </div>
           </CardContent>
@@ -167,17 +139,14 @@ export function AuctionPage() {
         <CardHeader className="gap-2 pb-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="text-sm">
-              竞价明细{sorted.length ? ` · ${sorted.length} 只` : ""}
+              竞价明细{fact?.pagination ? ` · ${fact.pagination.total} 只` : ""}
             </CardTitle>
             <div className="flex flex-wrap items-center gap-2">
               <Input
                 className="h-8 w-40"
                 placeholder="搜索代码或名称"
                 value={search}
-                onChange={(event) => {
-                  setSearch(event.currentTarget.value)
-                  setPage(0)
-                }}
+                onChange={(event) => setSearch(event.currentTarget.value)}
               />
               {(
                 [
@@ -190,7 +159,10 @@ export function AuctionPage() {
                   key={key}
                   size="sm"
                   variant={order === key ? "default" : "outline"}
-                  onClick={() => setOrder(key)}
+                  onClick={() => {
+                    setOrder(key)
+                    setPage(1)
+                  }}
                 >
                   {label}
                 </Button>
@@ -209,7 +181,7 @@ export function AuctionPage() {
                   variant={filter === key ? "secondary" : "ghost"}
                   onClick={() => {
                     setFilter(key)
-                    setPage(0)
+                    setPage(1)
                   }}
                 >
                   {label}
@@ -221,16 +193,16 @@ export function AuctionPage() {
         <CardContent className="pt-0">
           {isLoading ? (
             <Skeleton className="h-64 w-full" />
-          ) : sorted.length === 0 ? (
+          ) : rows.length === 0 ? (
             <div className="py-8 text-center text-xs text-muted-foreground">
-              这一天没有竞价数据（非交易日，或者 09:25 还没抓）
+              没有符合条件的竞价数据（非交易日，或者 09:25 还没抓）
             </div>
           ) : (
             <div className="overflow-x-auto">
               <Table className="min-w-[720px]">
                 <TableHeader>
                   <TableRow>
-                    <TableHead className="w-12">#</TableHead>
+                    <TableHead className="w-14">#</TableHead>
                     <TableHead>股票</TableHead>
                     <TableHead className="text-right">竞价涨跌</TableHead>
                     <TableHead className="text-right">竞价价</TableHead>
@@ -240,65 +212,54 @@ export function AuctionPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {pageRows.map((row, index) => (
-                    <TableRow
-                      key={row.code}
-                      className="cursor-pointer"
-                      onClick={() => navigate(`/market/stock/${row.code}`)}
-                    >
-                      <TableCell className="num text-muted-foreground">
-                        {safePage * PAGE_SIZE + index + 1}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex items-center gap-1.5">
-                          <span>{row.name ?? row.code}</span>
-                          {row.is_limit && <Badge>竞价涨停</Badge>}
-                        </div>
-                        <div className="num text-[11px] text-muted-foreground">{row.code}</div>
-                      </TableCell>
-                      <TableCell className={`num text-right ${changeClass(num(row.change_pct))}`}>
-                        {formatRatioPct(row.change_pct, 2)}
-                      </TableCell>
-                      <TableCell className="num text-right">{formatPrice(row.auction_price)}</TableCell>
-                      <TableCell className="num text-right">{formatAmount(row.auction_amount)}</TableCell>
-                      <TableCell className="num text-right text-muted-foreground">
-                        {row.match_ratio ? `${(Number(row.match_ratio) * 100).toFixed(1)}%` : "—"}
-                      </TableCell>
-                      <TableCell className="num text-right text-muted-foreground">
-                        {formatPrice(row.limit_up)}
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                  {rows.map((row, index) => {
+                    const rank =
+                      ((fact?.pagination?.page ?? 1) - 1) * (fact?.pagination?.page_size ?? pageSize) +
+                      index +
+                      1
+                    const pct = row.change_pct == null ? null : Number(row.change_pct)
+                    return (
+                      <TableRow
+                        key={row.code}
+                        className="cursor-pointer"
+                        onClick={() => navigate(`/market/stock/${row.code}`)}
+                      >
+                        <TableCell className="num text-muted-foreground">{rank}</TableCell>
+                        <TableCell>
+                          <div className="flex items-center gap-1.5">
+                            <span>{row.name ?? row.code}</span>
+                            {row.is_limit && <Badge>竞价涨停</Badge>}
+                          </div>
+                          <div className="num text-[11px] text-muted-foreground">{row.code}</div>
+                        </TableCell>
+                        <TableCell className={`num text-right ${changeClass(pct)}`}>
+                          {formatRatioPct(row.change_pct, 2)}
+                        </TableCell>
+                        <TableCell className="num text-right">{formatPrice(row.auction_price)}</TableCell>
+                        <TableCell className="num text-right">{formatAmount(row.auction_amount)}</TableCell>
+                        <TableCell className="num text-right text-muted-foreground">
+                          {row.match_ratio ? `${(Number(row.match_ratio) * 100).toFixed(1)}%` : "—"}
+                        </TableCell>
+                        <TableCell className="num text-right text-muted-foreground">
+                          {formatPrice(row.limit_up)}
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
                 </TableBody>
               </Table>
             </div>
           )}
-          {totalPages > 1 && (
-            <div className="mt-2 flex items-center justify-between border-t pt-2 text-[11px] text-muted-foreground">
-              <span>
-                第 <b className="num text-foreground">{safePage + 1}</b> / {totalPages} 页 · 共{" "}
-                {sorted.length} 只
-              </span>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={safePage === 0}
-                  onClick={() => setPage(safePage - 1)}
-                >
-                  上一页
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={safePage >= totalPages - 1}
-                  onClick={() => setPage(safePage + 1)}
-                >
-                  下一页
-                </Button>
-              </div>
-            </div>
-          )}
+          <Pagination
+            className="mt-2"
+            pagination={fact?.pagination}
+            onChange={setPage}
+            onPageSizeChange={(size) => {
+              setPageSize(size)
+              setPage(1)
+            }}
+            unit="只"
+          />
         </CardContent>
       </Card>
     </div>

@@ -1,6 +1,11 @@
 import { useSectorWater } from "@/lib/queries"
 import { Badge } from "@/components/ui/badge"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { CardTitle } from "@/components/ui/card"
+import {
+  DashboardCard,
+  DashboardCardBody,
+  DashboardCardHeader,
+} from "@/components/market/dashboard-card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { formatAmount } from "@/lib/format"
 
@@ -13,12 +18,12 @@ export function SectorWaterCard() {
   if (isLoading) return <Skeleton className="h-36 w-full" />
 
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+    <DashboardCard size="md">
+      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-sm">板块水位</CardTitle>
         <span className="text-[11px] text-muted-foreground">{fact?.trade_date ?? "无数据"}</span>
-      </CardHeader>
-      <CardContent className="space-y-1.5 pt-0">
+      </DashboardCardHeader>
+      <DashboardCardBody className="space-y-1.5">
         {boards.length === 0 && <div className="text-xs text-muted-foreground">暂无板块数据</div>}
         {boards.map((row) => (
           <div key={row.board_code} className="flex items-center justify-between gap-2 text-xs">
@@ -36,7 +41,7 @@ export function SectorWaterCard() {
             </span>
           </div>
         ))}
-      </CardContent>
-    </Card>
+      </DashboardCardBody>
+    </DashboardCard>
   )
 }

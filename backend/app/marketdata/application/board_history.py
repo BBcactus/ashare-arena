@@ -9,6 +9,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from decimal import Decimal
 
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult, jsonable
 from app.shared.kernel.time import now_utc
 from app.shared.kernel.trading_rules import limit_prices
@@ -170,13 +171,32 @@ def _bucket(pct: float | None) -> str:
     return "down5"
 
 
+def _num(value: object) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class GetAuctionBoard:
     """集合竞价全表 + 强弱分布（读本地库，昨收缺失时用前一根日线回填）。"""
 
     def __init__(self, repo_scope: RepoScope) -> None:
         self._repo_scope = repo_scope
 
-    async def execute(self, *, trade_date=None, limit: int = 500) -> ToolResult:
+    async def execute(
+        self,
+        *,
+        trade_date=None,
+        limit: int = 6000,
+        order: str = "amount",
+        filter: str = "all",
+        q: str | None = None,
+    ) -> ToolResult:
+        if order not in {"amount", "pct", "desc"}:
+            raise InvalidArgument("order 仅支持 amount / pct / desc")
+        if filter not in {"all", "limit", "up3", "down3"}:
+            raise InvalidArgument("filter 仅支持 all / limit / up3 / down3")
         async with self._repo_scope() as repo:
             raw = await repo.auction_board(trade_date=trade_date, limit=6000)
         rows = raw.get("rows") or []
@@ -236,11 +256,31 @@ class GetAuctionBoard:
                 (counts["up5"] + counts["up3"] + counts["up0"]) / len(enriched), 4
             ),
         }
+        keyword = (q or "").strip().lower()
+        picked = []
+        for row in enriched:
+            if keyword and keyword not in row["code"].lower() and keyword not in (row["name"] or "").lower():
+                continue
+            pct = float(row["change_pct"]) if row["change_pct"] is not None else None
+            if filter == "limit" and not row["is_limit"]:
+                continue
+            if filter == "up3" and (pct is None or pct <= 0.03):
+                continue
+            if filter == "down3" and (pct is None or pct >= -0.03):
+                continue
+            picked.append(row)
+        pickers = {
+            "amount": lambda r: (r["auction_amount"] is None, -_num(r["auction_amount"])),
+            "pct": lambda r: (r["change_pct"] is None, -_num(r["change_pct"])),
+            "desc": lambda r: (r["change_pct"] is None, _num(r["change_pct"])),
+        }
+        picked.sort(key=pickers[order])
         return ToolResult.ok_result(
             {
                 "trade_date": raw["trade_date"],
                 "summary": summary,
-                "rows": enriched[: max(limit, 1)],
+                "rows": picked[: max(limit, 1)],
+                "filters": {"order": order, "filter": filter, "q": q or ""},
             },
             as_of=now_utc(),
             evidence="auction_daily",

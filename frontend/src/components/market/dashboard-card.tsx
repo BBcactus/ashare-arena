@@ -1,0 +1,61 @@
+import type * as React from "react";
+
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { cn } from "@/lib/utils";
+
+/**
+ * 盘面 Dashboard 卡片：桌面（≥900px）固定高度、内部滚动，窄屏自然高度不裁切。
+ * `size` 必须走静态映射，Tailwind 才能扫到类名。
+ */
+const SIZE = {
+  sm: "min-[900px]:h-[220px]",
+  md: "min-[900px]:h-[300px]",
+  lg: "min-[900px]:h-[360px]",
+  xl: "min-[900px]:h-[560px]",
+} as const;
+
+export type DashboardCardSize = keyof typeof SIZE;
+
+export function DashboardCard({
+  size = "md",
+  className,
+  ...props
+}: React.ComponentProps<typeof Card> & { size?: DashboardCardSize }) {
+  return (
+    <Card
+      className={cn(
+        "flex min-h-0 flex-col min-[900px]:overflow-hidden",
+        SIZE[size],
+        className
+      )}
+      {...props}
+    />
+  );
+}
+
+/** 卡片头：压缩 shadcn 默认 p-6，并固定在顶部不参与滚动。 */
+export function DashboardCardHeader({
+  className,
+  ...props
+}: React.ComponentProps<typeof CardHeader>) {
+  return (
+    <div
+      data-slot="card-header"
+      className={cn("shrink-0 px-4 pb-2 pt-4", className)}
+      {...props}
+    />
+  );
+}
+
+/** 卡片正文：占满剩余高度并纵向滚动（`min-h-0` 是 flex 滚动的必要条件）。 */
+export function DashboardCardBody({
+  className,
+  ...props
+}: React.ComponentProps<typeof CardContent>) {
+  return (
+    <CardContent
+      className={cn("min-h-0 flex-1 overflow-y-auto p-3 pt-0", className)}
+      {...props}
+    />
+  );
+}

@@ -2,7 +2,7 @@
  * marketdata 查询定义（TanStack Query）。
  * queryKey 约定：['market', resource, ...params]。
  */
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
 import { apiGet } from "@/lib/api";
 import type {
@@ -36,15 +36,17 @@ export const INDEX_ITEMS = [
 export type IndexKey = (typeof INDEX_ITEMS)[number]["key"];
 
 /** 个股排行：3s 刷新。 */
-export function useRanking(sort: RankingSort) {
+export function useRanking(sort: RankingSort, page = 1, pageSize = 20) {
   return useQuery({
-    queryKey: ["market", "ranking", sort],
+    queryKey: ["market", "ranking", sort, page, pageSize],
     queryFn: () =>
       apiGet<ToolResult<RankingFact>>("/market/ranking", {
-        count: 100,
         sort,
+        page,
+        page_size: pageSize,
       }),
     refetchInterval: 3000,
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -62,11 +64,11 @@ export function useIndexKline(index: IndexKey) {
 }
 
 /** 涨停池：10s 刷新。 */
-export function useLimitUpPool() {
+export function useLimitUpPool(page = 1, pageSize = 50) {
   return useQuery({
-    queryKey: ["market", "limit-up-pool"],
+    queryKey: ["market", "limit-up-pool", page, pageSize],
     queryFn: () =>
-      apiGet<ToolResult<ZtPoolFact>>("/market/limit-up-pool", undefined),
+      apiGet<ToolResult<ZtPoolFact>>("/market/limit-up-pool", { page, page_size: pageSize }),
     refetchInterval: 10000,
   });
 }
@@ -76,7 +78,7 @@ export function useBrokenBoardPool() {
   return useQuery({
     queryKey: ["market", "broken-board-pool"],
     queryFn: () =>
-      apiGet<ToolResult<PoolFact>>("/market/broken-board-pool", undefined),
+      apiGet<ToolResult<PoolFact>>("/market/broken-board-pool", { page_size: 200 }),
     refetchInterval: 10000,
   });
 }
@@ -85,7 +87,7 @@ export function useBrokenBoardPool() {
 export function useLimitDownPool() {
   return useQuery({
     queryKey: ["market", "limit-down-pool"],
-    queryFn: () => apiGet<ToolResult<PoolFact>>("/market/limit-down-pool", undefined),
+    queryFn: () => apiGet<ToolResult<PoolFact>>("/market/limit-down-pool", { page_size: 200 }),
     refetchInterval: 10000,
   });
 }
@@ -110,10 +112,23 @@ export function useSectorWater(kind = "industry", limit = 8) {
 }
 
 /** 集合竞价全表：30s 刷新（盘后读库稳定）。 */
-export function useAuctionBoard(limit = 500) {
+export function useAuctionBoard(
+  page = 1,
+  pageSize = 100,
+  order: "amount" | "pct" | "desc" = "amount",
+  filter: "all" | "limit" | "up3" | "down3" = "all",
+  q = ""
+) {
   return useQuery({
-    queryKey: ["market", "auction-board", limit],
-    queryFn: () => apiGet<ToolResult<AuctionBoardFact>>("/market/auction-board", { limit }),
+    queryKey: ["market", "auction-board", page, pageSize, order, filter, q],
+    queryFn: () =>
+      apiGet<ToolResult<AuctionBoardFact>>("/market/auction-board", {
+        page,
+        page_size: pageSize,
+        order,
+        filter,
+        q: q || undefined,
+      }),
     refetchInterval: 30000,
   });
 }
@@ -129,21 +144,25 @@ export function useLimitUpLadder() {
 }
 
 /** 龙虎榜：10s 刷新。 */
-export function useDragonTiger() {
+export function useDragonTiger(page = 1, pageSize = 50) {
   return useQuery({
-    queryKey: ["market", "dragon-tiger"],
+    queryKey: ["market", "dragon-tiger", page, pageSize],
     queryFn: () =>
-      apiGet<ToolResult<DragonTigerFact>>("/market/dragon-tiger", undefined),
+      apiGet<ToolResult<DragonTigerFact>>("/market/dragon-tiger", { page, page_size: pageSize }),
     refetchInterval: 10000,
   });
 }
 
 /** 板块资金流：10s 刷新。 */
-export function useSectorFlow() {
+export function useSectorFlow(kind: "industry" | "concept" = "industry", page = 1, pageSize = 50) {
   return useQuery({
-    queryKey: ["market", "sector-flow"],
+    queryKey: ["market", "sector-flow", kind, page, pageSize],
     queryFn: () =>
-      apiGet<ToolResult<SectorFlowFact>>("/market/sector-flow", undefined),
+      apiGet<ToolResult<SectorFlowFact>>("/market/sector-flow", {
+        kind,
+        page,
+        page_size: pageSize,
+      }),
     refetchInterval: 10000,
   });
 }

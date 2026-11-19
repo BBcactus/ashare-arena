@@ -9,7 +9,7 @@ import pytest
 from app.marketdata.application.get_quote import GetKline, GetQuote
 from app.marketdata.application.get_ranking import GetRanking
 from app.marketdata.application.get_snapshot import GetZtPool
-from app.marketdata.domain.models import Quote, RankingItem, ZtStock
+from app.marketdata.domain.models import Quote, RankingItem, RankingPage, ZtStock
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.time import CN_TZ, ZT_POOL_READY, combine_cn
@@ -169,13 +169,29 @@ def _ranking_item(turnover: Decimal | None = Decimal("0.0150")) -> RankingItem:
 
 
 class FakeRankingPort:
-    def __init__(self, items: list[RankingItem]):
+    def __init__(
+        self, items: list[RankingItem], total: int | None = None, *, unknown_total: bool = False
+    ):
         self.items = items
+        self.total = None if unknown_total else (total if total is not None else len(items))
         self.called_with: dict | None = None
+        self.page_called_with: dict | None = None
 
     async def get_ranking(self, *, sort="change_pct", direction="desc", count=100):
         self.called_with = {"sort": sort, "direction": direction, "count": count}
-        return self.items
+        return self.items[:count]
+
+    async def get_ranking_page(
+        self, *, sort="change_pct", direction="desc", page=1, page_size=100
+    ):
+        self.page_called_with = {
+            "sort": sort,
+            "direction": direction,
+            "page": page,
+            "page_size": page_size,
+        }
+        start = (page - 1) * page_size
+        return RankingPage(items=self.items[start : start + page_size], total=self.total)
 
 
 async def test_get_ranking_returns_fact_and_gap_for_missing_fields():
@@ -191,6 +207,35 @@ async def test_get_ranking_full_fields_has_no_gap():
     result = await GetRanking(FakeRankingPort([_ranking_item()])).execute()
     assert result.gap is None
     assert result.fact["items"][0]["turnover_rate"] == "0.0150"
+
+
+async def test_get_ranking_pages_with_upstream_total():
+    items = [_ranking_item() for _ in range(5)]
+    port = FakeRankingPort(items, total=5400)
+    result = await GetRanking(port).execute(page=2, page_size=2)
+    assert result.fact["total"] == 5400
+    assert len(result.fact["items"]) == 2
+    assert port.page_called_with == {
+        "sort": "change_pct",
+        "direction": "desc",
+        "page": 2,
+        "page_size": 2,
+    }
+
+
+async def test_get_ranking_missing_total_falls_back_to_lower_bound():
+    result = await GetRanking(
+        FakeRankingPort([_ranking_item()], unknown_total=True)
+    ).execute(page=1, page_size=1)
+    assert result.gap is not None
+    assert "下界" in result.gap
+
+
+async def test_get_ranking_rejects_bad_page_size():
+    with pytest.raises(InvalidArgument):
+        await GetRanking(FakeRankingPort([])).execute(page_size=101)
+    with pytest.raises(InvalidArgument):
+        await GetRanking(FakeRankingPort([])).execute(page=0)
 
 
 async def test_get_ranking_rejects_invalid_sort_and_count():

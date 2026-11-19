@@ -1,4 +1,9 @@
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { CardTitle } from "@/components/ui/card";
+import {
+  DashboardCard,
+  DashboardCardBody,
+  DashboardCardHeader,
+} from "@/components/market/dashboard-card";
 import type { WeatherCell } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -11,11 +16,11 @@ const STATE_STYLE: Record<WeatherCell["state"], string> = {
 export function WeatherGrid({ cells }: { cells: WeatherCell[] }) {
   if (cells.length === 0) return null;
   return (
-    <Card>
-      <CardHeader className="pb-2">
+    <DashboardCard size="md">
+      <DashboardCardHeader>
         <CardTitle className="text-sm">今日天气</CardTitle>
-      </CardHeader>
-      <CardContent className="grid grid-cols-2 gap-2 p-3 pt-0 sm:grid-cols-3 xl:grid-cols-6">
+      </DashboardCardHeader>
+      <DashboardCardBody className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-3">
         {cells.map((cell) => (
           <div
             key={cell.key}
@@ -26,7 +31,7 @@ export function WeatherGrid({ cells }: { cells: WeatherCell[] }) {
             <div className="text-sm font-semibold tabular-nums">{cell.value}</div>
           </div>
         ))}
-      </CardContent>
-    </Card>
+      </DashboardCardBody>
+    </DashboardCard>
   );
 }

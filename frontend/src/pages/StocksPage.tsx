@@ -1,4 +1,4 @@
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 
 import { StockTable } from "@/components/market/stock-table";
@@ -10,18 +10,48 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import type { RankingSort } from "@/lib/types";
 
-/** 个股独立页：全量排行 + 点击打开详情。 */
+const SORTS: RankingSort[] = ["change_pct", "amount", "turnover_rate"];
+const SIZES = [20, 50, 100];
+
+function positiveInt(raw: string | null, fallback: number, max = Number.MAX_SAFE_INTEGER) {
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  const int = Math.floor(value);
+  return int >= 1 && int <= max ? int : fallback;
+}
+
+/** 个股独立页：全市场排行 + 点击打开详情。页码/排序写进 URL，刷新不丢。 */
 export function StocksPage() {
   const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+
+  const sortRaw = params.get("sort");
+  const sort: RankingSort = SORTS.includes(sortRaw as RankingSort)
+    ? (sortRaw as RankingSort)
+    : "change_pct";
+  const page = positiveInt(params.get("page"), 1);
+  const pageSize = positiveInt(params.get("size"), 20, 100);
+  const safeSize = SIZES.includes(pageSize) ? pageSize : 20;
+
+  const update = (next: Record<string, string | number>) => {
+    const merged = new URLSearchParams(params);
+    for (const [key, value] of Object.entries(next)) {
+      merged.set(key, String(value));
+    }
+    setParams(merged, { replace: true });
+  };
 
   return (
     <div className="space-y-4">
-      <Card>
-        <CardHeader className="flex flex-row items-center justify-between space-y-0">
+      <Card className="flex min-h-0 flex-col min-[900px]:h-[calc(100vh-140px)]">
+        <CardHeader className="flex shrink-0 flex-row items-center justify-between space-y-0">
           <div>
             <CardTitle>个股行情</CardTitle>
-            <CardDescription>按涨跌幅 / 成交额 / 换手率排序，3 秒刷新</CardDescription>
+            <CardDescription>
+              全市场分页（约 5000+ 只），按涨跌幅 / 成交额 / 换手率排序，3 秒刷新
+            </CardDescription>
           </div>
           <Button variant="outline" size="sm" asChild>
             <Link to="/market">
@@ -29,8 +59,16 @@ export function StocksPage() {
             </Link>
           </Button>
         </CardHeader>
-        <CardContent>
-          <StockTable onSelect={(code) => navigate(`/market/stock/${code}`)} />
+        <CardContent className="flex min-h-0 flex-1 flex-col">
+          <StockTable
+            onSelect={(code) => navigate(`/market/stock/${code}`)}
+            sort={sort}
+            page={page}
+            pageSize={safeSize}
+            onSortChange={(next) => update({ sort: next, page: 1 })}
+            onPageChange={(next) => update({ page: next })}
+            onPageSizeChange={(next) => update({ size: next, page: 1 })}
+          />
         </CardContent>
       </Card>
     </div>

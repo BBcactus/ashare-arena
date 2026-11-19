@@ -11,6 +11,9 @@ import {
   formatPercent,
   formatSignedAmount,
 } from "@/lib/format";
+import { useEffect, useState } from "react";
+
+import { Pagination } from "@/components/ui/pagination";
 import { useSectorFlow } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
@@ -18,7 +21,12 @@ import { EmptyState, ErrorState, TableSkeleton } from "./data-state";
 
 /** 板块资金流（主力净流入，10s 刷新）。 */
 export function SectorFlowBoard() {
-  const query = useSectorFlow();
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const query = useSectorFlow("industry", page, pageSize);
+  useEffect(() => {
+    setPage(1);
+  }, [pageSize]);
 
   if (query.isPending) return <TableSkeleton rows={12} />;
   if (query.isError) {
@@ -37,10 +45,11 @@ export function SectorFlowBoard() {
   }
 
   return (
-    <div className="space-y-3">
+    <div className="flex h-full min-h-0 flex-col gap-3">
       <div className="text-xs text-muted-foreground">
         共 {fact.count} 个行业板块 · 按主力净流入排序
       </div>
+      <div className="min-h-0 flex-1 overflow-auto">
       <Table className="min-w-[520px]">
         <TableHeader>
           <TableRow>
@@ -79,6 +88,14 @@ export function SectorFlowBoard() {
           ))}
         </TableBody>
       </Table>
+      </div>
+      <Pagination
+        className="shrink-0"
+        pagination={fact.pagination}
+        onChange={setPage}
+        onPageSizeChange={(size) => setPageSize(size)}
+        unit="个板块"
+      />
     </div>
   );
 }

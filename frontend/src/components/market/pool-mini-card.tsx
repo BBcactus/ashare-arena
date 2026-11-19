@@ -1,5 +1,10 @@
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { CardTitle } from "@/components/ui/card"
+import {
+  DashboardCard,
+  DashboardCardBody,
+  DashboardCardHeader,
+} from "@/components/market/dashboard-card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { changeClass, formatRatioPct } from "@/lib/format"
 import type { PoolFact, ToolResult } from "@/lib/types"
@@ -19,14 +24,14 @@ export function PoolMiniCard({ title, data, isLoading, onSelect, hint }: PoolMin
   const rows = fact?.stocks ?? []
 
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+    <DashboardCard size="md">
+      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-sm">{title}</CardTitle>
         <span className="text-[11px] text-muted-foreground">
           {fact?.trade_date ?? "-"} · {fact?.count ?? 0} 只
         </span>
-      </CardHeader>
-      <CardContent className="space-y-1.5 pt-0">
+      </DashboardCardHeader>
+      <DashboardCardBody className="space-y-1.5">
         {isLoading && <Skeleton className="h-16 w-full" />}
         {!isLoading && rows.length === 0 && (
           <div className="text-xs text-muted-foreground">暂无数据</div>
@@ -52,7 +57,7 @@ export function PoolMiniCard({ title, data, isLoading, onSelect, hint }: PoolMin
             </span>
           </Button>
         ))}
-      </CardContent>
-    </Card>
+      </DashboardCardBody>
+    </DashboardCard>
   )
 }

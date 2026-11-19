@@ -1,5 +1,10 @@
 import { useBoardHistory } from "@/lib/queries"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { CardTitle } from "@/components/ui/card"
+import {
+  DashboardCard,
+  DashboardCardBody,
+  DashboardCardHeader,
+} from "@/components/market/dashboard-card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { changeClass, formatAmount, formatRatioPct } from "@/lib/format"
 
@@ -32,15 +37,15 @@ export function CapitalCard() {
   ]
 
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0">
+    <DashboardCard size="md">
+      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-sm">资金面</CardTitle>
         <span className="text-[11px] text-muted-foreground">
           {margin?.trade_date ?? "无数据"}
           {lhb?.capital_state ? ` · 龙虎榜 ${lhb.capital_state}` : ""}
         </span>
-      </CardHeader>
-      <CardContent className="space-y-3">
+      </DashboardCardHeader>
+      <DashboardCardBody className="space-y-3">
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           {cells.map((cell) => (
             <div key={cell.label}>
@@ -59,7 +64,7 @@ export function CapitalCard() {
             <span>炸板率 {lastEmotion?.zb_rate ? formatRatioPct(lastEmotion.zb_rate) : "-"}</span>
           </div>
         )}
-      </CardContent>
-    </Card>
+      </DashboardCardBody>
+    </DashboardCard>
   )
 }

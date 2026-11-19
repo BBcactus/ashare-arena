@@ -1,3 +1,11 @@
+/** 后端统一分页元数据（`fact.pagination`）。 */
+export interface PaginationMeta {
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
+}
+
 /**
  * marketdata 接口类型（与 backend/app/marketdata 领域模型 to_payload 一一对应）。
  *
@@ -28,6 +36,7 @@ export interface RankingItem {
 }
 
 export interface RankingFact {
+  pagination?: PaginationMeta;
   count: number;
   sort: string;
   direction: string;
@@ -139,6 +148,7 @@ export interface LadderFact {
 }
 
 export interface ZtPoolFact {
+  pagination?: PaginationMeta;
   trade_date: string;
   is_final: boolean;
   count: number;
@@ -161,6 +171,7 @@ export interface DragonTigerRow {
 }
 
 export interface DragonTigerFact {
+  pagination?: PaginationMeta;
   trade_date: string;
   count: number;
   rows: DragonTigerRow[];
@@ -184,6 +195,7 @@ export interface SectorFlowItem {
 }
 
 export interface SectorFlowFact {
+  pagination?: PaginationMeta;
   count: number;
   sectors: SectorFlowItem[];
 }
@@ -452,6 +464,7 @@ export interface PoolRow {
 }
 
 export interface PoolFact {
+  pagination?: PaginationMeta;
   trade_date: string | null;
   count: number;
   stocks: PoolRow[];
@@ -528,6 +541,8 @@ export interface AuctionSummary {
 }
 
 export interface AuctionBoardFact {
+  pagination?: PaginationMeta;
+  items?: AuctionRow[];
   trade_date: string | null;
   summary: AuctionSummary;
   rows: AuctionRow[];

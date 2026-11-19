@@ -38,6 +38,8 @@
 | GET | `/market/sector-flow?kind=industry\|concept` | 板块资金流/水位（东财不可用时行业自动降级新浪，缺主力净流入） |
 | GET | `/market/sector/{sector_code}/members` | 板块成分股（`BK0475` 这类板块代码） |
 | GET | `/market/sector/{sector_code}/flow-history?days=90` | 板块主力净流入历史（日线） |
+| GET | `/market/ranking?sort=&direction=&page=&page_size=` | 全市场个股排行（涨跌幅/成交额/换手率），**服务端分页**，`pagination.total` 为 A 股总数（约 5900）；`count=` 为兼容旧参数 |
+| GET | `/market/auction-board?page=&page_size=&order=&filter=&q=` | 集合竞价全表（竞价额/竞价涨幅排序，涨停/高开筛选，代码名称搜索），服务端分页 |
 | GET | `/market/news?keyword=&topic=` | 资讯（财联社落库） |
 
 > 日期参数统一用 `?date=YYYY-MM-DD`（内部别名 `date`，写 `trade_date` 会被忽略）。

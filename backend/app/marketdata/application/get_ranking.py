@@ -20,32 +20,66 @@ class GetRanking:
         self._port = port
 
     async def execute(
-        self, *, count: int = 100, sort: str = "change_pct", direction: str = "desc"
+        self,
+        *,
+        sort: str = "change_pct",
+        direction: str = "desc",
+        page: int = 1,
+        page_size: int = 20,
+        count: int | None = None,
     ) -> ToolResult:
         if sort not in SORTS:
             raise InvalidArgument(f"sort 仅支持 {sorted(SORTS)}")
         if direction not in DIRECTIONS:
             raise InvalidArgument("direction 仅支持 asc / desc")
-        if not 1 <= count <= 500:
-            raise InvalidArgument("count 必须在 1..500")
-        try:
-            items = await self._port.get_ranking(
-                sort=sort, direction=direction, count=count
-            )
-        except DataUnavailable as exc:
-            return missing(str(exc), evidence=_EVIDENCE)
+
+        notes: list[str] = []
+        if count is not None:  # 旧签名：单页取前 count 条，最大 500
+            if not 1 <= count <= 500:
+                raise InvalidArgument("count 必须在 1..500")
+            try:
+                items = await self._port.get_ranking(
+                    sort=sort, direction=direction, count=count
+                )
+            except DataUnavailable as exc:
+                return missing(str(exc), evidence=_EVIDENCE)
+            total: int | None = len(items)
+            page, page_size = 1, count
+        else:
+            if page < 1:
+                raise InvalidArgument("page 必须 ≥ 1")
+            if not 1 <= page_size <= 100:
+                raise InvalidArgument("page_size 必须在 1..100")
+            try:
+                result = await self._port.get_ranking_page(
+                    sort=sort, direction=direction, page=page, page_size=page_size
+                )
+            except DataUnavailable as exc:
+                return missing(str(exc), evidence=_EVIDENCE)
+            items, total = result.items, result.total
+            if total is None:
+                total = (page - 1) * page_size + len(items)
+                notes.append("上游未返回 total，总数为当前页推算下界")
+
         if not items:
-            return missing("全市场行情排行为空（非交易日 / 数据源未返回）", evidence=_EVIDENCE)
+            return missing("该页无数据（已到末尾 / 非交易日）", evidence=_EVIDENCE)
         fact = {
             "count": len(items),
+            "total": total,
             "sort": sort,
             "direction": direction,
+            "page": page,
+            "page_size": page_size,
             "items": [item.to_payload() for item in items],
         }
         as_of = max(item.as_of for item in items)
         gap = _missing_gap(items)
         if gap is not None:
-            return ToolResult(fact=fact, gap=gap, evidence=_EVIDENCE, as_of=as_of)
+            notes.insert(0, gap)
+        if notes:
+            return ToolResult(
+                fact=fact, gap="；".join(notes), evidence=_EVIDENCE, as_of=as_of
+            )
         return ok(fact, evidence=_EVIDENCE, as_of=as_of)
 
 

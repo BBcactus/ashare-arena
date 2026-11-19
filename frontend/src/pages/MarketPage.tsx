@@ -1,7 +1,12 @@
-import { Link, useNavigate } from "react-router-dom";
-import { ArrowUpRight } from "lucide-react";
+import { useNavigate } from "react-router-dom";
 
+import { AuctionCard } from "@/components/market/auction-card";
 import { CapitalCard } from "@/components/market/capital-card";
+import {
+  DashboardCard,
+  DashboardCardBody,
+  DashboardCardHeader,
+} from "@/components/market/dashboard-card";
 import { DragonTigerTable } from "@/components/market/dragon-tiger-table";
 import { EmotionSummary } from "@/components/market/emotion-summary";
 import { EmotionTrend } from "@/components/market/emotion-trend";
@@ -9,31 +14,21 @@ import { IndexBar } from "@/components/market/index-bar";
 import { LeadersCard } from "@/components/market/leaders-card";
 import { LimitUpLadder } from "@/components/market/limit-up-ladder";
 import { LimitUpPoolTable } from "@/components/market/limit-up-pool-table";
-import { SectorFlowBoard } from "@/components/market/sector-flow-board";
-import { StockTable } from "@/components/market/stock-table";
-import { SealTrendCard } from "@/components/market/seal-trend-card";
-import { SectorWaterCard } from "@/components/market/sector-water-card";
 import { PoolMiniCard } from "@/components/market/pool-mini-card";
+import { SealTrendCard } from "@/components/market/seal-trend-card";
+import { SectorFlowBoard } from "@/components/market/sector-flow-board";
+import { SectorWaterCard } from "@/components/market/sector-water-card";
+import { StockTable } from "@/components/market/stock-table";
 import { ThemeCard } from "@/components/market/theme-card";
 import { WeatherGrid } from "@/components/market/weather-grid";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useBrokenBoardPool, useEmotion, useLimitDownPool } from "@/lib/queries";
 
-function FullPageLink({ to }: { to: string }) {
-  return (
-    <Button variant="link" size="sm" asChild className="h-auto px-0">
-      <Link to={to}>
-        查看全部 <ArrowUpRight />
-      </Link>
-    </Button>
-  );
-}
-
 /**
  * 行情首页（盘面 Dashboard，参照龙头战法 Board 页）：
- * 指数条 → 情绪大卡 → 左 8 栏（连板梯队 + 个股/池子/龙虎榜/板块表）→ 右 4 栏（天气/领涨/板块资金）。
+ * 指数条 → 情绪大卡 → 左 8 栏（梯队/趋势/表格）→ 右 4 栏（天气/竞价/领涨/板块/池子/题材/资金）。
+ * 桌面（≥900px）每张卡固定高度、内容在卡内滚动；窄屏自然高度堆叠。
  */
 export function MarketPage() {
   const navigate = useNavigate();
@@ -50,72 +45,62 @@ export function MarketPage() {
 
       <div className="grid gap-4 lg:grid-cols-12">
         <div className="space-y-4 lg:col-span-8">
-          <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+          <DashboardCard size="lg">
+            <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
               <CardTitle className="text-sm">连板梯队</CardTitle>
-              <FullPageLink to="/market/limit-up" />
-            </CardHeader>
-            <CardContent className="p-3 pt-0">
+              <span className="text-[11px] text-muted-foreground">
+                {fact?.trade_date ?? "-"} · 最高 {fact?.max_board ?? "-"} 板
+              </span>
+            </DashboardCardHeader>
+            <DashboardCardBody className="p-3">
               <LimitUpLadder onSelect={openStock} />
-            </CardContent>
-          </Card>
+            </DashboardCardBody>
+          </DashboardCard>
 
           <EmotionTrend />
           <SealTrendCard />
 
-          <Card>
-            <CardContent className="p-3 sm:p-4">
-              <Tabs defaultValue="stocks">
-                <div className="flex items-center justify-between gap-2">
-                  <TabsList className="grid w-full max-w-md grid-cols-4">
-                    <TabsTrigger value="stocks">个股</TabsTrigger>
-                    <TabsTrigger value="limit-up">涨停池</TabsTrigger>
-                    <TabsTrigger value="dragon-tiger">龙虎榜</TabsTrigger>
-                    <TabsTrigger value="sector-flow">板块资金</TabsTrigger>
-                  </TabsList>
-                </div>
-
-                <TabsContent value="stocks" className="mt-3">
-                  <div className="mb-2 flex justify-end">
-                    <FullPageLink to="/market/stocks" />
-                  </div>
+          <DashboardCard size="xl">
+            <Tabs defaultValue="stocks" className="flex min-h-0 flex-1 flex-col">
+              <DashboardCardHeader className="flex flex-row items-center justify-between gap-2">
+                <TabsList className="grid w-full max-w-md grid-cols-4">
+                  <TabsTrigger value="stocks">个股</TabsTrigger>
+                  <TabsTrigger value="limit-up">涨停池</TabsTrigger>
+                  <TabsTrigger value="dragon-tiger">龙虎榜</TabsTrigger>
+                  <TabsTrigger value="sector-flow">板块资金</TabsTrigger>
+                </TabsList>
+              </DashboardCardHeader>
+              <DashboardCardBody className="flex flex-col p-3 pt-0">
+                <TabsContent value="stocks" className="mt-2 min-h-0 flex-1">
                   <StockTable onSelect={openStock} />
                 </TabsContent>
-                <TabsContent value="limit-up" className="mt-3">
-                  <div className="mb-2 flex justify-end">
-                    <FullPageLink to="/market/limit-up" />
-                  </div>
+                <TabsContent value="limit-up" className="mt-2 min-h-0 flex-1">
                   <LimitUpPoolTable />
                 </TabsContent>
-                <TabsContent value="dragon-tiger" className="mt-3">
-                  <div className="mb-2 flex justify-end">
-                    <FullPageLink to="/market/dragon-tiger" />
-                  </div>
+                <TabsContent value="dragon-tiger" className="mt-2 min-h-0 flex-1">
                   <DragonTigerTable />
                 </TabsContent>
-                <TabsContent value="sector-flow" className="mt-3">
-                  <div className="mb-2 flex justify-end">
-                    <FullPageLink to="/market/sectors" />
-                  </div>
+                <TabsContent value="sector-flow" className="mt-2 min-h-0 flex-1">
                   <SectorFlowBoard />
                 </TabsContent>
-              </Tabs>
-            </CardContent>
-          </Card>
+              </DashboardCardBody>
+            </Tabs>
+          </DashboardCard>
         </div>
 
         <div className="space-y-4 lg:col-span-4">
           {fact ? <WeatherGrid cells={fact.weather} /> : null}
+          <AuctionCard />
           <LeadersCard onSelect={openStock} />
-          <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+          <DashboardCard size="md">
+            <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
               <CardTitle className="text-sm">主线板块</CardTitle>
-              <FullPageLink to="/market/sectors" />
-            </CardHeader>
-            <CardContent className="max-h-[360px] overflow-auto p-3 pt-0">
+              <span className="text-[11px] text-muted-foreground">主力净流入</span>
+            </DashboardCardHeader>
+            <DashboardCardBody className="p-0">
               <SectorFlowBoard />
-            </CardContent>
-          </Card>
+            </DashboardCardBody>
+          </DashboardCard>
           <PoolMiniCard
             title="炸板股"
             data={brokenBoard.data}
@@ -129,8 +114,8 @@ export function MarketPage() {
             isLoading={limitDown.isLoading}
             onSelect={openStock}
             hint={(row) => {
-              const days = row.days ?? row.limit_days
-              return days ? `连跌 ${days} 天` : null
+              const days = row.days ?? row.limit_days;
+              return days ? `连跌 ${days} 天` : null;
             }}
           />
           <SectorWaterCard />

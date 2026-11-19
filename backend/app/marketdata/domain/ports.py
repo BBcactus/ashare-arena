@@ -17,6 +17,7 @@ from app.marketdata.domain.models import (
     News,
     Quote,
     RankingItem,
+    RankingPage,
     SectorFlow,
     SectorFlowPoint,
     SectorMember,
@@ -55,6 +56,15 @@ class StockProfilePort(Protocol):
 @runtime_checkable
 class RankingPort(Protocol):
     """全市场（沪深京 A 股）行情排行。`sort` 为白名单字段，`direction` 为 asc/desc。"""
+
+    async def get_ranking_page(
+        self,
+        *,
+        sort: str = "change_pct",
+        direction: str = "desc",
+        page: int = 1,
+        page_size: int = 100,
+    ) -> RankingPage: ...
 
     async def get_ranking(
         self, *, sort: str = "change_pct", direction: str = "desc", count: int = 100

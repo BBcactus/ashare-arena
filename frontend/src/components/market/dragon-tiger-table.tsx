@@ -6,6 +6,9 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useEffect, useState } from "react";
+
+import { Pagination } from "@/components/ui/pagination";
 import { changeClass, formatSignedAmount } from "@/lib/format";
 import { useDragonTiger } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -18,7 +21,12 @@ function joinInstitutions(rows: string[]): string {
 
 /** 龙虎榜（16:00 后公布当日；10s 刷新）。 */
 export function DragonTigerTable() {
-  const query = useDragonTiger();
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const query = useDragonTiger(page, pageSize);
+  useEffect(() => {
+    setPage(1);
+  }, [pageSize]);
 
   if (query.isPending) return <TableSkeleton rows={8} />;
   if (query.isError) {
@@ -37,12 +45,13 @@ export function DragonTigerTable() {
   }
 
   return (
-    <div className="space-y-3">
+    <div className="flex h-full min-h-0 flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <span>{fact.trade_date}</span>
         <span>共 {fact.count} 只</span>
         {fact.notes.length > 0 ? <span>{fact.notes.join("；")}</span> : null}
       </div>
+      <div className="min-h-0 flex-1 overflow-auto">
       <Table className="min-w-[880px]">
         <TableHeader>
           <TableRow>
@@ -90,6 +99,14 @@ export function DragonTigerTable() {
           })}
         </TableBody>
       </Table>
+      </div>
+      <Pagination
+        className="shrink-0"
+        pagination={fact.pagination}
+        onChange={setPage}
+        onPageSizeChange={(size) => setPageSize(size)}
+        unit="只"
+      />
     </div>
   );
 }

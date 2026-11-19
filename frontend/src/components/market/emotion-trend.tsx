@@ -1,5 +1,10 @@
 import { useBoardHistory } from "@/lib/queries"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { CardTitle } from "@/components/ui/card"
+import {
+  DashboardCard,
+  DashboardCardBody,
+  DashboardCardHeader,
+} from "@/components/market/dashboard-card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { formatRatioPct } from "@/lib/format"
 import type { EmotionPoint } from "@/lib/types"
@@ -12,12 +17,14 @@ export function EmotionTrend() {
   if (isLoading) return <Skeleton className="h-40 w-full" />
   if (points.length === 0) {
     return (
-      <Card>
-        <CardHeader>
+      <DashboardCard size="sm">
+        <DashboardCardHeader>
           <CardTitle className="text-sm">情绪趋势</CardTitle>
-        </CardHeader>
-        <CardContent className="text-xs text-muted-foreground">本地库暂无情绪历史</CardContent>
-      </Card>
+        </DashboardCardHeader>
+        <DashboardCardBody className="text-xs text-muted-foreground">
+          本地库暂无情绪历史
+        </DashboardCardBody>
+      </DashboardCard>
     )
   }
 
@@ -47,8 +54,8 @@ export function EmotionTrend() {
   const first = points[0]
 
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0">
+    <DashboardCard size="sm">
+      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-sm">情绪趋势</CardTitle>
         <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
           {series.map((item) => (
@@ -58,8 +65,8 @@ export function EmotionTrend() {
             </span>
           ))}
         </div>
-      </CardHeader>
-      <CardContent className="space-y-2">
+      </DashboardCardHeader>
+      <DashboardCardBody className="space-y-2">
         <svg viewBox={`0 0 ${width} ${height}`} className="h-24 w-full" preserveAspectRatio="none">
           <line x1="0" y1={height - 4} x2={width} y2={height - 4} stroke="#e5e5ea" strokeWidth="1" />
           {series.map((item) => (
@@ -74,7 +81,7 @@ export function EmotionTrend() {
             {last.zb_rate ? formatRatioPct(last.zb_rate) : "-"}
           </span>
         </div>
-      </CardContent>
-    </Card>
+      </DashboardCardBody>
+    </DashboardCard>
   )
 }

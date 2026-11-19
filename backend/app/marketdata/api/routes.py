@@ -12,6 +12,7 @@ from fastapi import APIRouter, Query, Request
 
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.pagination import attach_pagination, page_fact
 
 router = APIRouter(prefix="/api/v1/market", tags=["market"])
 
@@ -23,6 +24,9 @@ RankingSortQuery = Annotated[
     str, Query(pattern="^(change_pct|volume|amount|turnover_rate)$")
 ]
 RankingCountQuery = Annotated[int, Query(ge=1, le=500)]
+PageQuery = Annotated[int, Query(ge=1)]
+PageSizeQuery = Annotated[int, Query(ge=1, le=200)]
+RankingDirectionQuery = Annotated[str, Query(pattern="^(asc|desc)$")]
 
 
 def _container(request: Request) -> MarketDataContainer:
@@ -78,9 +82,17 @@ async def get_index_kline(
 
 
 @router.get("/limit-up-pool")
-async def get_limit_up_pool(request: Request, trade_date: DateQuery = None):
+async def get_limit_up_pool(
+    request: Request,
+    trade_date: DateQuery = None,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = 50,
+):
     result = await _container(request).get_zt_pool.execute(trade_date)
-    return api_ok(result.to_dict())
+    fact = result.to_dict()
+    if fact.get("fact"):
+        fact["fact"] = page_fact(fact["fact"], key="stocks", page=page, page_size=page_size)
+    return api_ok(fact)
 
 
 @router.get("/limit-up-ladder")
@@ -97,15 +109,31 @@ async def get_emotion(request: Request, trade_date: DateQuery = None):
 
 
 @router.get("/limit-down-pool")
-async def get_limit_down_pool(request: Request, trade_date: DateQuery = None):
+async def get_limit_down_pool(
+    request: Request,
+    trade_date: DateQuery = None,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = 50,
+):
     result = await _container(request).get_dt_pool.execute(trade_date)
-    return api_ok(result.to_dict())
+    fact = result.to_dict()
+    if fact.get("fact"):
+        fact["fact"] = page_fact(fact["fact"], key="stocks", page=page, page_size=page_size)
+    return api_ok(fact)
 
 
 @router.get("/broken-board-pool")
-async def get_broken_board_pool(request: Request, trade_date: DateQuery = None):
+async def get_broken_board_pool(
+    request: Request,
+    trade_date: DateQuery = None,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = 50,
+):
     result = await _container(request).get_zb_pool.execute(trade_date)
-    return api_ok(result.to_dict())
+    fact = result.to_dict()
+    if fact.get("fact"):
+        fact["fact"] = page_fact(fact["fact"], key="stocks", page=page, page_size=page_size)
+    return api_ok(fact)
 
 
 @router.get("/sprint-pool")
@@ -121,9 +149,17 @@ async def get_zt_reasons(request: Request, date: DateQuery = None):
 
 
 @router.get("/dragon-tiger")
-async def get_dragon_tiger(request: Request, trade_date: DateQuery = None):
+async def get_dragon_tiger(
+    request: Request,
+    trade_date: DateQuery = None,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = 50,
+):
     result = await _container(request).get_dragon_tiger.execute(trade_date)
-    return api_ok(result.to_dict())
+    fact = result.to_dict()
+    if fact.get("fact"):
+        fact["fact"] = page_fact(fact["fact"], key="items", page=page, page_size=page_size)
+    return api_ok(fact)
 
 
 @router.get("/dragon-tiger/detail")
@@ -133,9 +169,17 @@ async def get_dragon_tiger_detail(request: Request, trade_date: DateQuery = None
 
 
 @router.get("/sector-flow")
-async def get_sector_flow(request: Request, kind: str = "industry"):
+async def get_sector_flow(
+    request: Request,
+    kind: str = "industry",
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = 50,
+):
     result = await _container(request).get_sector_flow.execute(kind)
-    return api_ok(result.to_dict())
+    fact = result.to_dict()
+    if fact.get("fact"):
+        fact["fact"] = page_fact(fact["fact"], key="sectors", page=page, page_size=page_size)
+    return api_ok(fact)
 
 
 @router.get("/sector/{sector_code}/members")
@@ -153,11 +197,30 @@ async def get_sector_flow_history(sector_code: str, request: Request, days: int 
 @router.get("/ranking")
 async def get_ranking(
     request: Request,
-    count: RankingCountQuery = 100,
     sort: RankingSortQuery = "change_pct",
+    direction: RankingDirectionQuery = "desc",
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = 20,
+    count: int | None = Query(None, ge=1, le=500, deprecated=True),
 ):
-    result = await _container(request).get_ranking.execute(count=count, sort=sort)
-    return api_ok(result.to_dict())
+    """全市场排行：服务端分页（`pagination.total` 取上游 A 股总数）。"""
+    kwargs: dict = {"sort": sort, "direction": direction}
+    if count is not None:
+        kwargs["count"] = count
+    else:
+        kwargs.update(page=page, page_size=page_size)
+    result = await _container(request).get_ranking.execute(**kwargs)
+    payload = result.to_dict()
+    fact = payload.get("fact")
+    if fact:
+        payload["fact"] = attach_pagination(
+            fact,
+            key="items",
+            page=1 if count is not None else page,
+            page_size=count if count is not None else page_size,
+            total=fact.get("total"),
+        )
+    return api_ok(payload)
 
 
 @router.get("/board-history")
@@ -189,10 +252,24 @@ async def get_news(request: Request, limit: int = 30, source: str | None = None)
 
 
 @router.get("/auction-board")
-async def get_auction_board(request: Request, trade_date: DateQuery = None, limit: int = 500):
-    """集合竞价全表 + 强弱分布（竞价额降序）。"""
-    result = await _container(request).get_auction_board.execute(trade_date=trade_date, limit=limit)
-    return api_ok(result.to_dict())
+async def get_auction_board(
+    request: Request,
+    trade_date: DateQuery = None,
+    limit: int = 6000,
+    order: str = "amount",
+    filter: str = "all",
+    q: str | None = None,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = 100,
+):
+    """集合竞价全表 + 强弱分布（排序/筛选/搜索后统一分页）。"""
+    result = await _container(request).get_auction_board.execute(
+        trade_date=trade_date, limit=limit, order=order, filter=filter, q=q
+    )
+    fact = result.to_dict()
+    if fact.get("fact"):
+        fact["fact"] = page_fact(fact["fact"], key="rows", page=page, page_size=page_size)
+    return api_ok(fact)
 
 
 @router.get("/auction")

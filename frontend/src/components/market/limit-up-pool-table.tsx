@@ -14,6 +14,9 @@ import {
   formatRatioPct,
   formatTime,
 } from "@/lib/format";
+import { useEffect, useState } from "react";
+
+import { Pagination } from "@/components/ui/pagination";
 import { useLimitUpPool } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
@@ -21,7 +24,12 @@ import { EmptyState, ErrorState, TableSkeleton } from "./data-state";
 
 /** 涨停池（trade_date / is_final / notes 来自用例，10s 刷新）。 */
 export function LimitUpPoolTable() {
-  const query = useLimitUpPool();
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const query = useLimitUpPool(page, pageSize);
+  useEffect(() => {
+    setPage(1);
+  }, [pageSize]);
 
   if (query.isPending) return <TableSkeleton rows={10} />;
   if (query.isError) {
@@ -40,7 +48,7 @@ export function LimitUpPoolTable() {
   }
 
   return (
-    <div className="space-y-3">
+    <div className="flex h-full min-h-0 flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <span>{fact.trade_date}</span>
         <Badge variant={fact.is_final ? "secondary" : "outline"}>
@@ -49,6 +57,7 @@ export function LimitUpPoolTable() {
         <span>共 {fact.count} 只</span>
         {fact.notes.length > 0 ? <span>{fact.notes.join("；")}</span> : null}
       </div>
+      <div className="min-h-0 flex-1 overflow-auto">
       <Table className="min-w-[960px]">
         <TableHeader>
           <TableRow>
@@ -111,6 +120,14 @@ export function LimitUpPoolTable() {
           ))}
         </TableBody>
       </Table>
+      </div>
+      <Pagination
+        className="shrink-0"
+        pagination={fact.pagination}
+        onChange={setPage}
+        onPageSizeChange={(size) => setPageSize(size)}
+        unit="只"
+      />
     </div>
   );
 }

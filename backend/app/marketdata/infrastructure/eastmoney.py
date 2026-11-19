@@ -30,6 +30,7 @@ from app.marketdata.domain.models import (
     News,
     Quote,
     RankingItem,
+    RankingPage,
     SectorFlow,
     SectorFlowPoint,
     SectorMember,
@@ -94,6 +95,8 @@ _PERIOD_TO_KLT = {"1d": "101", "1w": "102", "1m": "103"}
 
 # 全市场排行：沪深京 A 股过滤条件与排序字段映射（docs/data-source-inventory.md §1.1）
 ALL_A_SHARE_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
+RANKING_PAGE_SIZE = 100  # 上游 clist 每页硬上限，pz 调大也无效
+
 RANKING_SORT_FID = {
     "change_pct": "f3",
     "volume": "f5",
@@ -134,6 +137,12 @@ def _ratio(value: Any) -> Decimal:
 def _int(value: Any) -> int | None:
     n = _num(value)
     return None if n is None else int(n)
+
+
+def _ranking_window(page: int, page_size: int) -> tuple[int, int, int]:
+    """把 (page, page_size) 换成「从第几个上游块取起 + 块内偏移 + 需要多少条」。"""
+    offset = (page - 1) * page_size
+    return offset // RANKING_PAGE_SIZE + 1, offset % RANKING_PAGE_SIZE, page_size
 
 
 def _epoch_to_cn(value: Any) -> datetime | None:
@@ -421,26 +430,95 @@ class EastmoneyAdapter:
     async def get_ranking(
         self, *, sort: str = "change_pct", direction: str = "desc", count: int = 100
     ) -> list[RankingItem]:
+        """旧接口：取排序后前 count 条（count 上限 500，内部按 100/块拼）。"""
+        if not 1 <= count <= 500:
+            raise InvalidArgument("count 必须在 1..500")
+        items: list[RankingItem] = []
+        page = 1
+        while len(items) < count:
+            result = await self.get_ranking_page(
+                sort=sort, direction=direction, page=page, page_size=RANKING_PAGE_SIZE
+            )
+            if not result.items:
+                break
+            items.extend(result.items)
+            if result.total is not None and len(items) >= result.total:
+                break
+            if len(result.items) < RANKING_PAGE_SIZE:
+                break
+            page += 1
+        return items[:count]
+
+    async def get_ranking_page(
+        self,
+        *,
+        sort: str = "change_pct",
+        direction: str = "desc",
+        page: int = 1,
+        page_size: int = 100,
+    ) -> RankingPage:
+        """按页取全市场排行：上游固定 100 条/块，本地按窗口切片，深翻页只多取 1 块。"""
         if sort not in RANKING_SORT_FID:
             raise InvalidArgument(f"sort 仅支持 {sorted(RANKING_SORT_FID)}")
         if direction not in ("asc", "desc"):
             raise InvalidArgument("direction 仅支持 asc / desc")
-        if not 1 <= count <= 500:
-            raise InvalidArgument("count 必须在 1..500")
-        return await self._cache.get_or_set(
-            f"ranking:{sort}:{direction}:{count}",
-            self._quote_ttl,
-            lambda: self._fetch_ranking(sort, direction, count),
+        if page < 1:
+            raise InvalidArgument("page 必须 ≥ 1")
+        if not 1 <= page_size <= RANKING_PAGE_SIZE:
+            raise InvalidArgument(f"page_size 必须在 1..{RANKING_PAGE_SIZE}")
+        items, total = await self._fetch_ranking_window(
+            sort=sort, direction=direction, page=page, page_size=page_size
         )
+        if not items and page > 1:
+            # 越界页或尾页：先拿第一块探明 total，再收敛到最后一页
+            first = await self._fetch_ranking_block(sort, direction, 1)
+            if total is None:
+                total = first.total
+        if not items and page > 1 and total is not None and total > 0:
+            # 越界页：clamp 到最后一页重取一次
+            last = max(1, -(-total // page_size))
+            items, total = await self._fetch_ranking_window(
+                sort=sort, direction=direction, page=last, page_size=page_size
+            )
+        return RankingPage(items=items, total=total)
 
-    async def _fetch_ranking(
-        self, sort: str, direction: str, count: int
-    ) -> list[RankingItem]:
+    async def _fetch_ranking_window(
+        self, *, sort: str, direction: str, page: int, page_size: int
+    ) -> tuple[list[RankingItem], int | None]:
+        first_pn, skip, need = _ranking_window(page, page_size)
+        collected: list[RankingItem] = []
+        total: int | None = None
+        pn = first_pn
+        while len(collected) < skip + need:
+            block = await self._cache.get_or_set(
+                f"ranking_blk:{sort}:{direction}:{pn}",
+                self._quote_ttl,
+                lambda pn=pn: self._fetch_ranking_block(sort, direction, pn),
+            )
+            if total is None and block.total is not None:
+                total = block.total
+            if not block.items:
+                break
+            collected.extend(block.items)
+            if len(block.items) < RANKING_PAGE_SIZE:
+                break
+            if total is not None and pn * RANKING_PAGE_SIZE >= total:
+                break
+            pn += 1
+            await asyncio.sleep(0.9)  # 上游限流：跨块才等，通常 1–2 块
+        items = collected[skip : skip + need]
+        if not items and page == 1:
+            raise DataUnavailable("全市场行情排行无数据")
+        return items, total
+
+    async def _fetch_ranking_block(
+        self, sort: str, direction: str, pn: int
+    ) -> RankingPage:
         payload = await self._get_json(
             f"{self._base}/api/qt/clist/get",
             {
-                "pn": "1",
-                "pz": str(count),
+                "pn": str(pn),
+                "pz": str(RANKING_PAGE_SIZE),
                 "po": "1" if direction == "desc" else "0",
                 "np": "1",
                 "fltt": "2",
@@ -455,8 +533,8 @@ class EastmoneyAdapter:
         diff = data.get("diff") or []
         if isinstance(diff, dict):  # 有的接口返回 { "0": {...} }
             diff = list(diff.values())
-        if not diff:
-            raise DataUnavailable("全市场行情排行无数据")
+        total = data.get("total")
+        total_value = int(total) if isinstance(total, (int, float)) and total > 0 else None
         ingested = now_utc()
         items: list[RankingItem] = []
         for row in diff:
@@ -464,9 +542,7 @@ class EastmoneyAdapter:
                 items.append(self.parse_ranking_item(row, ingested_at=ingested))
             except DataUnavailable:
                 continue
-        if not items:
-            raise DataUnavailable("全市场行情排行无有效记录（代码字段缺失）")
-        return items
+        return RankingPage(items=items, total=total_value)
 
     # ------------------------------------------------------------------ 五档
     async def get_depth(self, code: str) -> Depth:  # 东财不提供五档 → 明确拒绝

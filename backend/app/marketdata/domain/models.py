@@ -64,6 +64,14 @@ class Quote:
 
 
 @dataclass(frozen=True, slots=True)
+class RankingPage:
+    """排行分页结果。`total` 来自上游 `data.total`；None 表示上游未返回，绝不伪造。"""
+
+    items: list[RankingItem]
+    total: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RankingItem:
     """全市场排行列表的一行。拿不到的字段为 None（进 gap），绝不填 0。
 

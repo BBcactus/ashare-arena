@@ -1,4 +1,9 @@
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { CardTitle } from "@/components/ui/card";
+import {
+  DashboardCard,
+  DashboardCardBody,
+  DashboardCardHeader,
+} from "@/components/market/dashboard-card";
 import { changeClass, formatAmount, formatPrice, formatRatioPct } from "@/lib/format";
 import { useRanking } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -12,11 +17,11 @@ export function LeadersCard({ onSelect }: { onSelect: (code: string) => void }) 
   const heavy = (amount.data?.fact?.items ?? []).slice(0, 4);
 
   return (
-    <Card>
-      <CardHeader className="pb-2">
+    <DashboardCard size="md">
+      <DashboardCardHeader>
         <CardTitle className="text-sm">领涨与活跃</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-3 p-3 pt-0">
+      </DashboardCardHeader>
+      <DashboardCardBody className="space-y-3">
         {top.length === 0 && (
           <p className="text-xs text-muted-foreground">涨幅榜暂无数据</p>
         )}
@@ -61,7 +66,7 @@ export function LeadersCard({ onSelect }: { onSelect: (code: string) => void }) 
             </div>
           </div>
         )}
-      </CardContent>
-    </Card>
+      </DashboardCardBody>
+    </DashboardCard>
   );
 }

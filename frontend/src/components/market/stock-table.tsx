@@ -17,6 +17,7 @@ import {
   formatPrice,
   formatRatioPct,
 } from "@/lib/format";
+import { Pagination } from "@/components/ui/pagination";
 import { useRanking } from "@/lib/queries";
 import type { RankingSort } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -31,12 +32,49 @@ const SORT_OPTIONS: { value: RankingSort; label: string }[] = [
 
 interface StockTableProps {
   onSelect: (code: string) => void;
+  /** 受控模式（如 `/market/stocks` 把状态放 URL）；不传则组件内部管理。 */
+  sort?: RankingSort;
+  page?: number;
+  pageSize?: number;
+  onSortChange?: (sort: RankingSort) => void;
+  onPageChange?: (page: number) => void;
+  onPageSizeChange?: (pageSize: number) => void;
 }
 
-/** 个股列表：100 只，3s 刷新，行点击打开详情抽屉。 */
-export function StockTable({ onSelect }: StockTableProps) {
-  const [sort, setSort] = useState<RankingSort>("change_pct");
-  const query = useRanking(sort);
+/** 个股列表：全市场（约 5000+ 只）服务端分页，3s 刷新。 */
+export function StockTable({
+  onSelect,
+  sort: sortProp,
+  page: pageProp,
+  pageSize: sizeProp,
+  onSortChange,
+  onPageChange,
+  onPageSizeChange,
+}: StockTableProps) {
+  const [innerSort, setInnerSort] = useState<RankingSort>("change_pct");
+  const [innerPage, setInnerPage] = useState(1);
+  const [innerPageSize, setInnerPageSize] = useState(20);
+
+  const sort = sortProp ?? innerSort;
+  const page = pageProp ?? innerPage;
+  const pageSize = sizeProp ?? innerPageSize;
+
+  const setSort = (next: RankingSort) => {
+    setInnerSort(next);
+    onSortChange?.(next);
+    setPage(1);
+  };
+  const setPage = (next: number) => {
+    setInnerPage(next);
+    onPageChange?.(next);
+  };
+  const setPageSize = (next: number) => {
+    setInnerPageSize(next);
+    onPageSizeChange?.(next);
+    setPage(1);
+  };
+
+  const query = useRanking(sort, page, pageSize);
 
   let content: ReactNode;
   if (query.isPending) {
@@ -55,10 +93,11 @@ export function StockTable({ onSelect }: StockTableProps) {
       content = <EmptyState message={result?.gap ?? "暂无个股行情"} />;
     } else {
       content = (
-        <>
+        <div className="flex h-full min-h-0 flex-col">
           {result.gap ? (
             <p className="mb-2 text-xs text-muted-foreground">{result.gap}</p>
           ) : null}
+          <div className="min-h-0 flex-1 overflow-auto">
           <Table className="min-w-[720px]">
             <TableHeader>
               <TableRow>
@@ -113,13 +152,24 @@ export function StockTable({ onSelect }: StockTableProps) {
               ))}
             </TableBody>
           </Table>
-        </>
+          </div>
+          <Pagination
+            className="mt-2 shrink-0"
+            pagination={result.fact.pagination}
+            onChange={setPage}
+            onPageSizeChange={(size) => {
+              setPageSize(size);
+              setPage(1);
+            }}
+            unit="只"
+          />
+        </div>
       );
     }
   }
 
   return (
-    <div className="space-y-3">
+    <div className="flex h-full min-h-0 flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs text-muted-foreground">排序</span>
         {SORT_OPTIONS.map((option) => (
