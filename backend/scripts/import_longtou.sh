@@ -45,37 +45,48 @@ copy_table securities \
 
 # ── 个股日线 ─────────────────────────────────────────────────────────────────
 # 口径：
-# - 主列 open/high/low/close 是**前复权**（源侧锚定 2026-11-06）；2026-11-09 起的 21 万行
-#   只有 raw_*/hfq_*，且 hfq_* 与 raw_* 的日收益对不上（源侧后复权列不可信），
-#   所以这段用 raw_* 顶替（前复权在最新日 == 不复权），并对齐 change_pct。
+# - 主列 open/high/low/close 存**不复权原价**（raw_*，真实成交价，唯一事实且不随未来
+#   分红而变）；源侧主列（前复权）落到 adj_*，只在前复权 > 0 时保留——累计分红送转多的
+#   老票会被源侧算成 0 或负数（如 600000 2000-01-04：原价 25.57 → 前复权 -2.08），
+#   这类行 adj_* 落 NULL，符合「缺数据不当 0」。这样 1837 万行一行不丢。
+# - source 侧 hfq_*（后复权）与 raw_* 的日收益对不上，不可信，不用。
 # - volume 源侧单位是「手」，我方是「股」，×100。
-# - 价格 <= 0 的是停牌占位行，直接丢弃（停牌不产生 K 线，缺数据不当 0）。
 # - change_pct 源侧是**百分数**（9.99 = +9.99%），我方 RATIO 是**小数**（0.0999），÷100。
-#   新股首日有 +1800% 这类真值，按小数存 18.0000 刚好不溢出 Numeric(7,4)。
+#   源侧缺值（最近 9 个交易日 + 早期少量行）时用原价序列前后差补算，但只在 |涨跌幅| ≤ 50%
+#   时采用——超过的极可能是除权跳空，宁可 NULL 也不编一个假涨跌。新股首日 +1800% 这类
+#   真值走源侧值，按小数存 18.0000，列宽 Numeric(7,4) 刚好不溢出。
 copy_table kline_daily \
-  "code,trade_date,open,high,low,close,volume,amount,change_pct,ingested_at" \
+  "code,trade_date,open,high,low,close,adj_open,adj_high,adj_low,adj_close,volume,amount,change_pct,ingested_at" \
   "WITH src AS (
      SELECT code, trade_date,
-            coalesce(open,  raw_open,  raw_close) AS o,
-            coalesce(high,  raw_high,  raw_close) AS h,
-            coalesce(low,   raw_low,   raw_close) AS l,
-            coalesce(close, raw_close)            AS c,
+            raw_open AS o, raw_high AS h, raw_low AS l, raw_close AS c,
+            CASE WHEN open > 0 AND high > 0 AND low > 0 AND close > 0 THEN open  END AS adj_o,
+            CASE WHEN open > 0 AND high > 0 AND low > 0 AND close > 0 THEN high  END AS adj_h,
+            CASE WHEN open > 0 AND high > 0 AND low > 0 AND close > 0 THEN low   END AS adj_l,
+            CASE WHEN open > 0 AND high > 0 AND low > 0 AND close > 0 THEN close END AS adj_c,
             volume, amount, change_pct
        FROM kline_daily
-      WHERE coalesce(close, raw_close) > 0
+      WHERE raw_open > 0 AND raw_high > 0 AND raw_low > 0 AND raw_close > 0
    ), calc AS (
      SELECT *,
             round((c / lag(c) OVER (PARTITION BY code ORDER BY trade_date) - 1) * 100, 4) AS pct_calc
        FROM src
+   ), fin AS (
+     SELECT *,
+            coalesce(change_pct, CASE WHEN abs(pct_calc) <= 50 THEN pct_calc END) AS pct
+       FROM calc
    )
    SELECT code, trade_date,
           round(o, 3), round(h, 3), round(l, 3), round(c, 3),
+          round(adj_o, 3), round(adj_h, 3), round(adj_l, 3), round(adj_c, 3),
           round(volume * 100)::bigint,
           round(amount, 2),
-          coalesce(change_pct, pct_calc) / 100,
+          -- 源侧涨跌幅与原价序列自相矛盾时（原价只动了几毛，源侧却报 >2000%）：说明源侧
+          -- 前复权前一日被算到接近 0，这个百分比是废数，置 NULL 而不是照抄。
+          CASE WHEN abs(pct) > 2000 AND abs(pct_calc) <= 50 THEN NULL
+               ELSE round(pct / 100, 4) END,
           now()
-     FROM calc
-    WHERE o > 0 AND h > 0 AND l > 0
+     FROM fin
     ORDER BY code, trade_date"
 
 # ── 指数日线 ─────────────────────────────────────────────────────────────────

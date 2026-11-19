@@ -47,7 +47,13 @@ class Security(Base):
 
 
 class KlineDaily(Base):
-    """个股日线（前复权）。主键 `(code, trade_date)`：单票取序列、全断面取截面都靠它。"""
+    """个股日线。主键 `(code, trade_date)`：单票取序列、全断面取截面都靠它。
+
+    价格两套口径并存：`open/high/low/close` 是**不复权原价**（真实成交价，唯一事实，
+    且不随未来分红而变——可审计可重放）；`adj_*` 是数据源给的**前复权**派生列，
+    供回测/长周期指标使用。前复权在累计分红送转多的老票上会被算成 0 或负数
+    （如 600000 2000-01-04 原价 25.57 → 前复权 -2.08），这类行 `adj_*` 落 NULL。
+    """
 
     __tablename__ = "kline_daily"
     __table_args__ = (
@@ -62,10 +68,15 @@ class KlineDaily(Base):
 
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
-    open: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
+    open: Mapped[Decimal] = mapped_column(PRICE, nullable=False)  # 原价（不复权）
     high: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
     low: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
     close: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
+    # 前复权派生列：源侧算成 0/负数时为 NULL（缺数据不当 0）
+    adj_open: Mapped[Decimal | None] = mapped_column(PRICE)
+    adj_high: Mapped[Decimal | None] = mapped_column(PRICE)
+    adj_low: Mapped[Decimal | None] = mapped_column(PRICE)
+    adj_close: Mapped[Decimal | None] = mapped_column(PRICE)
     volume: Mapped[int] = mapped_column(ID, nullable=False)  # 股
     amount: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 90 年代早期个别行缺成交额 → NULL
     change_pct: Mapped[Decimal | None] = mapped_column(RATIO)

@@ -27,16 +27,22 @@ listed_date     date
 status          text        -- active/delisted
 ```
 
-### kline_daily（个股日线，前复权）
+### kline_daily（个股日线，原价 + 前复权派生）
 ```
 code            text
 trade_date      date
-open/high/low/close  Decimal(10,3)   -- 前复权（东财 fqt=1 口径）
+open/high/low/close  Decimal(10,3)   -- 不复权原价：真实成交价，唯一事实，可审计可重放
+adj_open/adj_high/adj_low/adj_close  Decimal(10,3) NULL  -- 前复权派生，源侧算成 0/负数时 NULL
 volume          bigint      -- 股（数据源多给「手」，入库前 ×100）
 amount          Decimal(18,2) NULL   -- 90 年代早期个别行源侧就没有成交额 → NULL，不填 0
-change_pct      Decimal(7,4)         -- 小数口径，0.0999 = +9.99%
+change_pct      Decimal(7,4) NULL    -- 小数口径，0.0999 = +9.99%；源侧缺值且疑似除权跳空时 NULL
 PK(code, trade_date)                 -- 时序大表用自然复合主键，见 §约定
 ```
+
+> **为什么主存原价**：前复权价每次分红送转都会整体重算，历史数据会「变」，不可审计不可重放；
+> 而且累计分红多的老票前复权会被算成 0 或负数（600000 2000-01-04：原价 25.57 → 前复权 -2.08）。
+> 所以主列存不复权原价，前复权只作为派生列给回测/长周期指标用；退化行 `adj_*` 落 NULL。
+> 回测取价规则：有 `adj_close` 用 `adj_close`，为 NULL 时该段必须显式降级（写 gap），不许静默拼接。
 
 ### index_kline（指数日线，与个股分表，000001 撞号）
 ```

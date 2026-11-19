@@ -65,6 +65,16 @@ def test_precision_convention() -> None:
     assert isinstance(kline["open"].type, Numeric)
 
 
+def test_kline_stores_raw_prices_and_adjusted_derivatives() -> None:
+    """主列是不复权原价（真实成交价，可审计），前复权是派生列、允许 NULL。"""
+    kline = Base.metadata.tables["kline_daily"].c
+    for col in ("open", "high", "low", "close"):
+        assert kline[col].nullable is False, f"{col} 是真实成交价，不能缺"
+        assert kline[col].type.precision == 10
+    for col in ("adj_open", "adj_high", "adj_low", "adj_close"):
+        assert kline[col].nullable is True, f"{col} 在源侧算成 0/负数时为 NULL"
+
+
 def test_event_dedupe_key_is_unique() -> None:
     event = Base.metadata.tables["event"]
     uniques = {
