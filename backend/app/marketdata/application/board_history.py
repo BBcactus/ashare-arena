@@ -92,3 +92,31 @@ class GetBoardHistory:
             evidence="，".join(evidence) if evidence else None,
             notes=list(gaps),
         )
+
+
+class GetSealDay:
+    """封单走势：当日 4 个时点的封单家数/总额/平均封单比 + 最新时点前 5 名。"""
+
+    def __init__(self, repo_scope: RepoScope) -> None:
+        self._repo_scope = repo_scope
+
+    async def execute(self) -> ToolResult:
+        async with self._repo_scope() as repo:
+            fact = await repo.seal_day()  # type: ignore[attr-defined]
+        if not fact.get("slots"):
+            return ToolResult.missing("seal.empty", as_of=now_utc())
+        return ToolResult.ok_result(fact, as_of=now_utc())
+
+
+class GetSectorWater:
+    """板块水位：成交额占比 + 相对 5 日均值的水位（crowd）。"""
+
+    def __init__(self, repo_scope: RepoScope) -> None:
+        self._repo_scope = repo_scope
+
+    async def execute(self, *, kind: str = "industry", limit: int = 8) -> ToolResult:
+        async with self._repo_scope() as repo:
+            fact = await repo.sector_water(kind=kind, limit=limit)  # type: ignore[attr-defined]
+        if not fact.get("boards"):
+            return ToolResult.missing("sector_water.empty", as_of=now_utc())
+        return ToolResult.ok_result(fact, as_of=now_utc(), evidence=f"sector_daily {fact['kind']}")

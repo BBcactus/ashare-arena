@@ -1,0 +1,42 @@
+import { useSectorWater } from "@/lib/queries"
+import { Badge } from "@/components/ui/badge"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Skeleton } from "@/components/ui/skeleton"
+import { formatAmount } from "@/lib/format"
+
+/** 板块水位：成交额占比前 N 名 + 相对 5 日均值的 crowd（>1 放量、<1 缩量）。 */
+export function SectorWaterCard() {
+  const { data, isLoading } = useSectorWater()
+  const fact = data?.fact
+  const boards = fact?.boards ?? []
+
+  if (isLoading) return <Skeleton className="h-36 w-full" />
+
+  return (
+    <Card>
+      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+        <CardTitle className="text-sm">板块水位</CardTitle>
+        <span className="text-[11px] text-muted-foreground">{fact?.trade_date ?? "无数据"}</span>
+      </CardHeader>
+      <CardContent className="space-y-1.5 pt-0">
+        {boards.length === 0 && <div className="text-xs text-muted-foreground">暂无板块数据</div>}
+        {boards.map((row) => (
+          <div key={row.board_code} className="flex items-center justify-between gap-2 text-xs">
+            <span className="min-w-0 truncate">
+              <span className="num mr-1 text-muted-foreground">{row.rank}</span>
+              {row.board_name}
+            </span>
+            <span className="flex shrink-0 items-center gap-2">
+              <span className="num text-[11px] text-muted-foreground">
+                {formatAmount(row.amount)}
+              </span>
+              <Badge variant={row.crowd && row.crowd > 1.1 ? "default" : "secondary"} className="num">
+                {(row.share * 100).toFixed(1)}%
+              </Badge>
+            </span>
+          </div>
+        ))}
+      </CardContent>
+    </Card>
+  )
+}

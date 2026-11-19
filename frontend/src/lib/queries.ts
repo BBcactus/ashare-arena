@@ -15,6 +15,8 @@ import type {
   StockProfileFact,
   LadderFact,
   PoolFact,
+  SealFact,
+  SectorWaterFact,
   Quote,
   RankingFact,
   RankingSort,
@@ -84,6 +86,25 @@ export function useLimitDownPool() {
     queryKey: ["market", "limit-down-pool"],
     queryFn: () => apiGet<ToolResult<PoolFact>>("/market/limit-down-pool", undefined),
     refetchInterval: 10000,
+  });
+}
+
+/** 封单走势：30s 刷新。 */
+export function useSealSnapshot() {
+  return useQuery({
+    queryKey: ["market", "seal-snapshot"],
+    queryFn: () => apiGet<ToolResult<SealFact>>("/market/seal-snapshot", undefined),
+    refetchInterval: 30000,
+  });
+}
+
+/** 板块水位：60s 刷新。 */
+export function useSectorWater(kind = "industry", limit = 8) {
+  return useQuery({
+    queryKey: ["market", "sector-water", kind, limit],
+    queryFn: () =>
+      apiGet<ToolResult<SectorWaterFact>>("/market/sector-water", { kind, limit }),
+    refetchInterval: 60000,
   });
 }
 

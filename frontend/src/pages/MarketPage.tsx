@@ -11,6 +11,8 @@ import { LimitUpLadder } from "@/components/market/limit-up-ladder";
 import { LimitUpPoolTable } from "@/components/market/limit-up-pool-table";
 import { SectorFlowBoard } from "@/components/market/sector-flow-board";
 import { StockTable } from "@/components/market/stock-table";
+import { SealTrendCard } from "@/components/market/seal-trend-card";
+import { SectorWaterCard } from "@/components/market/sector-water-card";
 import { PoolMiniCard } from "@/components/market/pool-mini-card";
 import { ThemeCard } from "@/components/market/theme-card";
 import { WeatherGrid } from "@/components/market/weather-grid";
@@ -59,6 +61,7 @@ export function MarketPage() {
           </Card>
 
           <EmotionTrend />
+          <SealTrendCard />
 
           <Card>
             <CardContent className="p-3 sm:p-4">
@@ -130,6 +133,7 @@ export function MarketPage() {
               return days ? `连跌 ${days} 天` : null
             }}
           />
+          <SectorWaterCard />
           <ThemeCard />
           <CapitalCard />
         </div>

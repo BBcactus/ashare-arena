@@ -165,3 +165,17 @@ async def get_board_history(request: Request, days: int = 30):
     """盘面历史：情绪趋势 / 两融北向 / 题材榜 / 外盘 / 龙虎榜资金面（本地库）。"""
     result = await _container(request).get_board_history.execute(days=days)
     return api_ok(result.to_dict())
+
+
+@router.get("/seal-snapshot")
+async def get_seal_snapshot(request: Request):
+    """封单走势：当日各时点封单家数/总额/平均封单比（本地库）。"""
+    result = await _container(request).get_seal_day.execute()
+    return api_ok(result.to_dict())
+
+
+@router.get("/sector-water")
+async def get_sector_water(request: Request, kind: str = "industry", limit: int = 8):
+    """板块水位：成交额占比与相对 5 日均值的水位（本地库）。"""
+    result = await _container(request).get_sector_water.execute(kind=kind, limit=limit)
+    return api_ok(result.to_dict())

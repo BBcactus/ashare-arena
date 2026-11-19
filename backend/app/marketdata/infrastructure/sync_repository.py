@@ -940,5 +940,114 @@ class SqlSyncRepository:
             for row in rows
         ]
 
+    async def seal_day(self, *, trade_date=None) -> dict:
+        """封单快照：按时点聚合（家数/封单总额/平均封单比），并给最新时点前 5 名。"""
+        day = trade_date
+        if day is None:
+            day = (
+                await self._session.execute(
+                    select(SealSnapshot.trade_date)
+                    .order_by(SealSnapshot.trade_date.desc())
+                    .limit(1)
+                )
+            ).scalar()
+        if day is None:
+            return {"trade_date": None, "slots": [], "top": []}
+        rows = (
+            await self._session.execute(
+                select(SealSnapshot)
+                .where(SealSnapshot.trade_date == day)
+                .order_by(SealSnapshot.slot)
+            )
+        ).scalars().all()
+        slots: dict[str, dict] = {}
+        for row in rows:
+            slot = slots.setdefault(
+                row.slot,
+                {"slot": row.slot, "count": 0, "seal_amount": 0.0, "seal_ratio_sum": 0.0, "late": 0},
+            )
+            slot["count"] += 1
+            slot["seal_amount"] += float(row.seal_amount or 0)
+            slot["seal_ratio_sum"] += float(row.seal_ratio or 0)
+            slot["late"] += 1 if row.late else 0
+        slot_list = []
+        for slot in slots.values():
+            count = slot["count"] or 1
+            slot_list.append(
+                {
+                    "slot": slot["slot"],
+                    "count": slot["count"],
+                    "seal_amount": round(slot["seal_amount"], 2),
+                    "avg_seal_ratio": round(slot["seal_ratio_sum"] / count, 4),
+                    "late": slot["late"],
+                }
+            )
+        latest = max(slots) if slots else None
+        top = sorted(
+            (row for row in rows if row.slot == latest),
+            key=lambda row: float(row.seal_amount or 0),
+            reverse=True,
+        )[:5]
+        return {
+            "trade_date": day.isoformat(),
+            "slots": slot_list,
+            "top": [
+                {
+                    "code": row.code,
+                    "name": row.name,
+                    "seal_amount": row.seal_amount,
+                    "seal_ratio": row.seal_ratio,
+                    "board_count": row.board_count,
+                }
+                for row in top
+            ],
+        }
+
+    async def sector_water(self, *, kind: str = "industry", limit: int = 8) -> dict:
+        """板块水位：成交额占比 share + 相对过去 5 日均值的水位 crowd。"""
+        rows = (
+            await self._session.execute(
+                select(SectorDaily)
+                .where(SectorDaily.kind == kind)
+                .order_by(SectorDaily.trade_date.desc())
+            )
+        ).scalars().all()
+        if not rows:
+            return {"kind": kind, "trade_date": None, "boards": []}
+        days = sorted({row.trade_date for row in rows}, reverse=True)[:6]
+        latest = days[0]
+        by_board: dict[str, dict] = {}
+        for row in rows:
+            if row.trade_date in days and row.share is not None:
+                by_board.setdefault(row.board_code, {"name": row.board_name, "shares": {}})
+                by_board[row.board_code]["shares"][row.trade_date] = float(row.share)
+        boards = []
+        for row in rows:
+            if row.trade_date != latest or row.board_code not in by_board:
+                continue
+            history = [
+                by_board[row.board_code]["shares"][day]
+                for day in days[1:]
+                if day in by_board[row.board_code]["shares"]
+            ]
+            base = sum(history) / len(history) if history else None
+            share = float(row.share or 0)
+            boards.append(
+                {
+                    "board_code": row.board_code,
+                    "board_name": row.board_name,
+                    "share": round(share, 4),
+                    "crowd": round(share / base, 3) if base else None,
+                    "amount": row.amount,
+                    "up_count": row.up_count,
+                    "down_count": row.down_count,
+                    "main_net": row.main_net,
+                }
+            )
+        boards.sort(key=lambda item: item["share"], reverse=True)
+        for index, item in enumerate(boards, start=1):
+            item["rank"] = index
+        return {"kind": kind, "trade_date": latest.isoformat(), "boards": boards[:limit]}
+
     async def commit(self) -> None:
         await self._session.commit()

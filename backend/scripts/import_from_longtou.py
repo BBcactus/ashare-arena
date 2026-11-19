@@ -320,13 +320,14 @@ TABLES: dict[str, Mapping] = {
     "sector": Mapping(
         source="sector_daily",
         target="sector_daily",
-        columns=("board_code", "trade_date", "board_name", "kind", "up_count", "down_count",
-                 "main_net", "zt_count", "ingested_at"),
+        columns=("board_code", "trade_date", "board_name", "kind", "amount", "share",
+                 "up_count", "down_count", "main_net", "zt_count", "ingested_at"),
         select=(
-            "select board_code, trade_date, board_name, kind, up_count, down_count, main_net,"
-            " zt_count, now() from sector_daily"
+            "select board_code, trade_date, board_name, kind, amount, share_bp / 10000.0,"
+            " up_count, down_count, main_net, zt_count, now() from sector_daily"
         ),
         order="order by trade_date, kind, board_code",
+        update_cols=("amount", "share"),
     ),
     "board_flow": Mapping(
         source="board_flow",

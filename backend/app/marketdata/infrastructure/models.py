@@ -248,6 +248,7 @@ class SectorDaily(Base):
     kind: Mapped[str] = mapped_column(TEXT, primary_key=True)  # industry/concept/sw
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
     board_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    amount: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 板块成交额（元）
     share: Mapped[Decimal | None] = mapped_column(RATIO)  # 成交额占同 kind 比
     rank_pct: Mapped[Decimal | None] = mapped_column(RATIO)  # 60 日分位
     crowd: Mapped[Decimal | None] = mapped_column(RATIO)

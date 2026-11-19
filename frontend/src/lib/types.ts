@@ -456,3 +456,40 @@ export interface PoolFact {
   count: number;
   stocks: PoolRow[];
 }
+
+export interface SealSlot {
+  slot: string;
+  count: number;
+  seal_amount: number;
+  avg_seal_ratio: number;
+  late: number;
+}
+
+export interface SealTopRow {
+  code: string;
+  name: string | null;
+  seal_amount: string | null;
+  seal_ratio: string | null;
+  board_count: number | null;
+}
+
+export interface SealFact {
+  trade_date: string | null;
+  slots: SealSlot[];
+  top: SealTopRow[];
+}
+
+export interface SectorWaterRow {
+  board_code: string;
+  board_name: string;
+  share: number;
+  crowd: number | null;
+  amount: string | null;
+  rank: number;
+}
+
+export interface SectorWaterFact {
+  kind: string;
+  trade_date: string | null;
+  boards: SectorWaterRow[];
+}

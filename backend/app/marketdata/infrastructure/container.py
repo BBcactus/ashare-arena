@@ -10,7 +10,11 @@ from contextlib import asynccontextmanager
 import httpx
 
 from app.core.config import Settings
-from app.marketdata.application.board_history import GetBoardHistory
+from app.marketdata.application.board_history import (
+    GetBoardHistory,
+    GetSealDay,
+    GetSectorWater,
+)
 from app.marketdata.application.emotion import GetEmotion
 from app.marketdata.application.get_profile import GetStockProfile
 from app.marketdata.application.get_quote import GetDepth, GetIndexKline, GetKline, GetQuote
@@ -186,6 +190,8 @@ class MarketDataContainer:
             calendar=self.calendar,
         )
         self.get_board_history = GetBoardHistory(market_repo_scope)
+        self.get_seal_day = GetSealDay(market_repo_scope)
+        self.get_sector_water = GetSectorWater(market_repo_scope)
         self.get_stock_profile = GetStockProfile(
             self.quote_port,
             self.eastmoney,
