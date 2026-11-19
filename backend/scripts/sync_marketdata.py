@@ -100,6 +100,62 @@ async def _universe(container: MarketDataContainer, trade_date: date | None) -> 
     )
 
 
+async def run_sync(
+    container: MarketDataContainer,
+    what: list[str],
+    *,
+    session_scope,
+    trade_date: date | None = None,
+    indexes: tuple[str, ...] = DEFAULT_INDEXES,
+    boards: list[str] | None = None,
+    universe: list[str] | None = None,
+) -> dict[str, dict]:
+    """按 `what` 跑采集，返回 {任务名: 结果 payload}。调用方负责 container 生命周期。"""
+    results: dict[str, dict] = {}
+    async with session_scope() as session:
+        repo = SqlSyncRepository(session)
+        tasks: list[tuple[str, ToolResult]] = []
+        if universe is None and any(kind in what for kind in EXTRA_WHAT):
+            universe = await _universe(container, trade_date)
+        universe = universe or []
+        if "emotion" in what:
+            tasks.append(("emotion", await SyncEmotion(container.get_emotion, repo).execute(trade_date=trade_date)))
+        if "flows" in what:
+            tasks.append(("flows", await SyncStockFlows(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
+        if "themes" in what:
+            tasks.append(("themes", await SyncStockThemes(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
+        if "minute" in what:
+            tasks.append(("minute", await SyncMinuteBars(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
+        if "seal" in what:
+            tasks.append(("seal", await SyncSealSnapshot(container.snapshot_port, repo).execute(trade_date=trade_date)))
+        if "pools" in what:
+            tasks.append(("pools", await SyncPools(container.eastmoney, repo).execute(trade_date=trade_date)))
+        if "reasons" in what:
+            day = trade_date or now_cn().date()
+            tasks.append(("reasons", await SyncZtReasons(container.ths, repo).execute(day)))
+        if "lhb" in what:
+            tasks.append(("lhb", await SyncLhb(container.eastmoney, repo).execute(trade_date=trade_date)))
+        if "sector" in what:
+            tasks.append(("sector", await SyncSectorDaily(container.eastmoney, repo).execute(trade_date=trade_date)))
+        if "sector-flow" in what:
+            tasks.append((
+                "sector-flow",
+                await SyncSectorFlowHistory(container.eastmoney, repo).execute(board_codes=boards),
+            ))
+        if "members" in what:
+            tasks.append((
+                "members",
+                await SyncSectorMembers(container.eastmoney, repo).execute(board_codes=boards),
+            ))
+        if "index" in what:
+            for index in indexes:
+                result = await SyncIndexKline(container.kline_port, repo).execute(index)
+                tasks.append((f"index:{index}", result))
+        for name, result in tasks:
+            results[name] = result.to_dict()
+    return results
+
+
 async def _run(args: argparse.Namespace) -> int:
     what = [item.strip() for item in args.what.split(",") if item.strip()]
     unknown = [item for item in what if item not in ALL_WHAT and item not in EXTRA_WHAT]
@@ -111,59 +167,22 @@ async def _run(args: argparse.Namespace) -> int:
 
     container = MarketDataContainer(settings)
     await container.start()
-    results: dict[str, dict] = {}
     try:
-        async with session_scope() as session:
-            repo = SqlSyncRepository(session)
-            tasks: list[tuple[str, ToolResult]] = []
-            universe: list[str] = []
-            if any(kind in what for kind in EXTRA_WHAT):
-                universe = await _universe(container, trade_date)
-                print(f"-- 池子并集 {len(universe)} 只，用于 flows/themes/minute")
-            if "emotion" in what:
-                tasks.append(("emotion", await SyncEmotion(container.get_emotion, repo).execute(trade_date=trade_date)))
-            if "flows" in what:
-                tasks.append(("flows", await SyncStockFlows(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
-            if "themes" in what:
-                tasks.append(("themes", await SyncStockThemes(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
-            if "minute" in what:
-                tasks.append(("minute", await SyncMinuteBars(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
-            if "seal" in what:
-                tasks.append(("seal", await SyncSealSnapshot(container.snapshot_port, repo).execute(trade_date=trade_date)))
-            if "pools" in what:
-                tasks.append(("pools", await SyncPools(container.eastmoney, repo).execute(trade_date=trade_date)))
-            if "reasons" in what:
-                day = trade_date or now_cn().date()
-                tasks.append(("reasons", await SyncZtReasons(container.ths, repo).execute(day)))
-            if "lhb" in what:
-                tasks.append(("lhb", await SyncLhb(container.eastmoney, repo).execute(trade_date=trade_date)))
-            if "sector" in what:
-                tasks.append(("sector", await SyncSectorDaily(container.eastmoney, repo).execute(trade_date=trade_date)))
-            if "sector-flow" in what:
-                tasks.append((
-                    "sector-flow",
-                    await SyncSectorFlowHistory(container.eastmoney, repo).execute(
-                        board_codes=args.board
-                    ),
-                ))
-            if "members" in what:
-                tasks.append((
-                    "members",
-                    await SyncSectorMembers(container.eastmoney, repo).execute(board_codes=args.board),
-                ))
-            if "index" in what:
-                for index in indexes:
-                    result = await SyncIndexKline(container.kline_port, repo).execute(index)
-                    tasks.append((f"index:{index}", result))
-            for name, result in tasks:
-                payload = result.to_dict()
-                results[name] = payload
-                print(f"== {name}: {'OK' if payload.get('fact') else 'GAP'} "
-                      f"{json.dumps(payload.get('fact') or payload.get('gap'), ensure_ascii=False)}")
+        results = await run_sync(
+            container,
+            what,
+            session_scope=session_scope,
+            trade_date=trade_date,
+            indexes=indexes,
+            boards=args.board,
+        )
     finally:
         await container.stop()
+    for name, payload in results.items():
+        print(f"== {name}: {'OK' if payload.get('fact') else 'GAP'} "
+              f"{json.dumps(payload.get('fact') or payload.get('gap'), ensure_ascii=False)}")
     failed = [name for name, payload in results.items() if payload.get("fact") is None]
-    print(f"\n完成 {len(results) - len(failed)}/{len(results)}，gap: {failed or '无'}")
+    print(f"完成 {len(results) - len(failed)}/{len(results)}，gap: {failed or '无'}")
     return 0
 
 

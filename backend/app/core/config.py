@@ -54,7 +54,12 @@ class Settings(BaseSettings):
     matcher_batch_size: int = 50
     matcher_book_max_age_seconds: float = 10.0  # 盘口年龄闸门（真实规则）
     matcher_force_session: bool = False  # dev 演示：非交易时段也撮合，盘前盘后跑
-    risk_quote_max_age_seconds: float = 60.0  # 下单时行情新鲜度闸门
+    risk_quote_max_age_seconds: float = 60.0
+
+    # 行情数据定时采集（system 域）
+    scheduler_enabled: bool = True
+    scheduler_interval_seconds: float = 20.0
+    scheduler_force_session: bool = False  # dev 演示：启动即跑所有采集任务（仍按交易日去重）
 
     @property
     def cors_origin_list(self) -> list[str]:

@@ -24,10 +24,12 @@ from fastapi.responses import JSONResponse
 from app.core.config import settings
 from app.core.middleware import TraceMiddleware
 from app.marketdata.api.routes import router as market_router
+from app.system.api.routes import router as system_router
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
 from app.shared.net import edge
+from app.system.application.scheduler import DataScheduler
 from app.trading.api.routes import router as trading_router
 from app.trading.infrastructure.container import TradingContainer
 
@@ -51,6 +53,9 @@ async def lifespan(app: FastAPI):
     marketdata = MarketDataContainer(settings)
     await marketdata.start()
     app.state.marketdata = marketdata
+    scheduler = DataScheduler(settings, marketdata, interval_seconds=settings.scheduler_interval_seconds)
+    await scheduler.start()
+    app.state.scheduler = scheduler
     logger.info("marketdata container started")
 
     trading = TradingContainer.build(settings, marketdata)
@@ -61,6 +66,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await trading.stop()
+        await scheduler.stop()
         await marketdata.stop()
         logger.info("containers stopped")
 
@@ -85,6 +91,7 @@ async def domain_error_handler(request: Request, exc: DomainError) -> JSONRespon
 
 
 app.include_router(market_router)
+app.include_router(system_router)
 app.include_router(trading_router)
 
 

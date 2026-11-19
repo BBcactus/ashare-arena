@@ -187,3 +187,12 @@
 - 验收：跑一天后 DB 有当日全量数据，行情页可按落库口径回放
 
 **暂缓到切片 D**：identity 鉴权（本地 dev 免鉴权，避免验收被登录卡住）/ 自选栏 / MCP 工具注册（agent 域行情 6 工具）/ Agent Bridge
+
+### ✅ 已落地：龙头战法行情域迁移 + 盘面 Dashboard（2026-11-19/20）
+
+- 表结构：新增 15 张行情表（情绪/封单/分钟线/题材/资金流/两融北向/板块资金流/指数元数据/外盘/盘中/龙虎榜派生），`sector_daily` 补 `amount`，`kline_daily` 补 `hfq_*`。
+- 历史搬迁：`scripts/import_from_longtou.py` 分批 COPY + upsert，已搬日线 1837 万行（hfq 回填 1837 万）、龙虎榜 9.2 万条 + 92 万席位、板块 16 万行 + 资金流 12.8 万行 + 成分股 9.7 万行、分钟线 6.6 万根、指数 3 万根。
+- 接口：`/market/emotion`、`/market/board-history`、`/market/seal-snapshot`、`/market/sector-water`、`/market/zt-reasons`、`/market/limit-up-ladder` 等。
+- 首页：`MarketPage` 改为 12 栏 Dashboard（情绪大卡 + 天气 6 格 + 情绪趋势 + 连板梯队 + 封单走势 + 板块水位 + 题材归因 + 资金面 + 领涨/炸板/跌停 + 四表 Tabs）。
+- 调度：`DataScheduler` 14 个盘后任务 + `GET /system/schedule`。
+
