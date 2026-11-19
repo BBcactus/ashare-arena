@@ -182,10 +182,12 @@ class DbSnapshotAdapter:
             ).scalars().all()
         if not records:
             raise DataUnavailable(f"本地库没有 {trade_date} 龙虎榜（16:00 后跑 sync_marketdata --what lhb）")
-        by_code: dict[str, dict[str, list[LhbSeat]]] = {}
+        # 同一天同一只票可能有多条上榜记录（不同 TRADE_ID），席位必须按 trade_id 归组，
+        # 否则「买一/卖一」与机构/北向合计会把另一条榜单的席位混进来。
+        by_trade: dict[tuple[str, str], dict[str, list[LhbSeat]]] = {}
         for seat in seats:
-            bucket = by_code.setdefault(seat.code, {"buy": [], "sell": []})
-            bucket[seat.side].append(
+            bucket = by_trade.setdefault((seat.code, seat.trade_id or ""), {"buy": [], "sell": []})
+            bucket.setdefault(seat.side, []).append(
                 LhbSeat(
                     name=seat.seat_name,
                     side=seat.side,
@@ -193,6 +195,9 @@ class DbSnapshotAdapter:
                     sell=seat.sell,
                     net=seat.net,
                     seat_type=seat.seat_type,
+                    seat_code=seat.seat_code,
+                    total_buy_rio=seat.total_buy_rio,
+                    rise_prob_3d=seat.rise_prob_3d,
                 )
             )
         return [
@@ -211,8 +216,13 @@ class DbSnapshotAdapter:
                 as_of=_cn_at(trade_date, time(16, 0)),
                 ingested_at=record.ingested_at,
                 source="db",
-                seats_buy=tuple(by_code.get(record.code, {}).get("buy", [])),
-                seats_sell=tuple(by_code.get(record.code, {}).get("sell", [])),
+                trade_id=record.trade_id,
+                trade_market=record.trade_market,
+                buy_amt=record.buy_amt or 0,
+                sell_amt=record.sell_amt or 0,
+                is_primary=bool(record.is_primary),
+                seats_buy=tuple(by_trade.get((record.code, record.trade_id), {}).get("buy", [])),
+                seats_sell=tuple(by_trade.get((record.code, record.trade_id), {}).get("sell", [])),
             )
             for record in records
         ]

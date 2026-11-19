@@ -24,7 +24,7 @@ export function AuctionCard() {
     navigate(code ? `/market/auction?q=${code}` : "/market/auction");
 
   return (
-    <DashboardCard size="md">
+    <DashboardCard size="auto">
       <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-sm">集合竞价</CardTitle>
         <div className="flex items-center gap-2">
@@ -38,7 +38,7 @@ export function AuctionCard() {
           </Button>
         </div>
       </DashboardCardHeader>
-      <DashboardCardBody className="space-y-1">
+      <DashboardCardBody scroll={false} className="space-y-1">
         {isLoading && <Skeleton className="h-24 w-full" />}
         {!isLoading && rows.length === 0 && (
           <div className="text-xs text-muted-foreground">暂无竞价数据</div>

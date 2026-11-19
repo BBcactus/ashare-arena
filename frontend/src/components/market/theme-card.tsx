@@ -27,12 +27,12 @@ export function ThemeCard() {
   )[0] ?? ["", []]
 
   return (
-    <DashboardCard size="md">
+    <DashboardCard size="auto">
       <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-sm">题材归因</CardTitle>
         <span className="text-[11px] text-muted-foreground">{latestDate || "无数据"}</span>
       </DashboardCardHeader>
-      <DashboardCardBody className="space-y-2">
+      <DashboardCardBody scroll={false} className="space-y-2">
         {latestRows.length === 0 && (
           <div className="text-xs text-muted-foreground">本地库暂无题材数据</div>
         )}

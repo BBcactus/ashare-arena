@@ -37,7 +37,7 @@ export function CapitalCard() {
   ]
 
   return (
-    <DashboardCard size="md">
+    <DashboardCard size="auto">
       <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-sm">资金面</CardTitle>
         <span className="text-[11px] text-muted-foreground">
@@ -45,7 +45,7 @@ export function CapitalCard() {
           {lhb?.capital_state ? ` · 龙虎榜 ${lhb.capital_state}` : ""}
         </span>
       </DashboardCardHeader>
-      <DashboardCardBody className="space-y-3">
+      <DashboardCardBody scroll={false} className="space-y-3">
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           {cells.map((cell) => (
             <div key={cell.label}>

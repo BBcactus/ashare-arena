@@ -16,11 +16,11 @@ const STATE_STYLE: Record<WeatherCell["state"], string> = {
 export function WeatherGrid({ cells }: { cells: WeatherCell[] }) {
   if (cells.length === 0) return null;
   return (
-    <DashboardCard size="md">
+    <DashboardCard size="auto">
       <DashboardCardHeader>
         <CardTitle className="text-sm">今日天气</CardTitle>
       </DashboardCardHeader>
-      <DashboardCardBody className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-3">
+      <DashboardCardBody scroll={false} className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-3">
         {cells.map((cell) => (
           <div
             key={cell.key}

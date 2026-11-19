@@ -284,6 +284,46 @@ TABLES: dict[str, Mapping] = {
         ),
         order="order by as_of_date, seat_code",
     ),
+    "lhb_seat_alias": Mapping(
+        source="lhb_seat_alias",
+        target="lhb_seat_alias",
+        columns=("seat_code", "alias", "style", "confidence", "source", "valid_from",
+                 "valid_to", "note", "created_at", "ingested_at"),
+        select=(
+            "select seat_code, alias, style, confidence, source, valid_from, valid_to, note,"
+            " created_at, now() from lhb_seat_alias"
+        ),
+        order="order by seat_code",
+    ),
+    "lhb_alias_seat": Mapping(
+        source="lhb_alias_seat",
+        target="lhb_alias_seat",
+        columns=("alias", "seat_code", "seat_name", "source", "confidence", "note",
+                 "created_at", "ingested_at"),
+        select=(
+            "select alias, seat_code, seat_name, source, confidence, note, created_at, now()"
+            " from lhb_alias_seat"
+        ),
+        order="order by alias, seat_code",
+    ),
+    "lhb_alias_profile": Mapping(
+        source="lhb_alias_profile",
+        target="lhb_alias_profile",
+        columns=("alias", "alias_type", "style", "description", "seat_count", "window_days",
+                 "n_buy", "n_sell", "n_days", "n_codes", "buy_sum", "sell_sum", "net_sum",
+                 "avg_net", "ret1_mean", "ret3_mean", "gap1_mean", "win1", "lianban_hit",
+                 "inst_cooccur", "max_net", "max_net_code", "max_net_date", "activity_rank",
+                 "score", "grade", "tags", "top_seats", "top_codes", "last_active", "source",
+                 "confidence", "updated_at", "ingested_at"),
+        select=(
+            "select alias, alias_type, style, description, seat_count, window_days, n_buy, n_sell,"
+            " n_days, n_codes, buy_sum, sell_sum, net_sum, avg_net, ret1_mean, ret3_mean,"
+            " gap1_mean, win1, lianban_hit, inst_cooccur, max_net, max_net_code, max_net_date,"
+            " activity_rank, score, grade, to_jsonb(tags)::text, top_seats, top_codes,"
+            " last_active, source, confidence, updated_at, now() from lhb_alias_profile"
+        ),
+        order="order by alias",
+    ),
     "zt_reason": Mapping(
         source="zt_reason",
         target="zt_reason",
@@ -394,7 +434,7 @@ DEFAULT_WHAT = (
     "pools", "zb", "dt", "emotion", "index", "index_meta", "flows", "themes", "theme_daily",
     "seal", "minute", "margin", "pool_flow", "lhb", "lhb_seat", "lhb_org", "lhb_stat",
     "lhb_market", "lhb_seat_stats", "zt_reason", "intraday", "overseas", "sector", "board_flow",
-    "members", "news", "auction",
+    "members", "news", "auction", "lhb_seat_alias", "lhb_alias_seat", "lhb_alias_profile",
 )
 
 # 目标表主键（用于 ON CONFLICT DO NOTHING）
@@ -427,6 +467,9 @@ CONFLICT_KEYS: dict[str, str] = {
     "auction_daily": "(code, trade_date)",
     "sector_member": "(board_code, code)",
     "kline_daily": "(code, trade_date)",
+    "lhb_seat_alias": "(seat_code)",
+    "lhb_alias_seat": "(alias, seat_code)",
+    "lhb_alias_profile": "(alias)",
 }
 
 

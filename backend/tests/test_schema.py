@@ -39,6 +39,9 @@ EXPECTED_TABLES = {
     "lhb_stock_stat",
     "lhb_market_stat",
     "lhb_seat_stats",
+    "lhb_seat_alias",
+    "lhb_alias_seat",
+    "lhb_alias_profile",
     "auction_daily",
     # marketdata · 照搬龙头战法新增
     "emotion_daily",

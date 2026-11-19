@@ -24,14 +24,14 @@ export function PoolMiniCard({ title, data, isLoading, onSelect, hint }: PoolMin
   const rows = fact?.stocks ?? []
 
   return (
-    <DashboardCard size="md">
+    <DashboardCard size="auto">
       <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-sm">{title}</CardTitle>
         <span className="text-[11px] text-muted-foreground">
           {fact?.trade_date ?? "-"} · {fact?.count ?? 0} 只
         </span>
       </DashboardCardHeader>
-      <DashboardCardBody className="space-y-1.5">
+      <DashboardCardBody scroll={false} className="space-y-1.5">
         {isLoading && <Skeleton className="h-16 w-full" />}
         {!isLoading && rows.length === 0 && (
           <div className="text-xs text-muted-foreground">暂无数据</div>

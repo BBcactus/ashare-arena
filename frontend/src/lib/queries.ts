@@ -14,6 +14,10 @@ import type {
   KlineFact,
   StockProfileFact,
   LadderFact,
+  LhbDatesFact,
+  LhbDetailRow,
+  LhbProfilesFact,
+  LhbSeatsFact,
   AuctionBoardFact,
   PoolFact,
   SealFact,
@@ -149,6 +153,55 @@ export function useDragonTiger(page = 1, pageSize = 50) {
     queryKey: ["market", "dragon-tiger", page, pageSize],
     queryFn: () =>
       apiGet<ToolResult<DragonTigerFact>>("/market/dragon-tiger", { page, page_size: pageSize }),
+    refetchInterval: 10000,
+  });
+}
+
+/** 龙虎榜明细（按日期，含派生列）。 */
+export function useLhbDetail(date?: string) {
+  return useQuery({
+    queryKey: ["market", "lhb-detail", date ?? "latest"],
+    queryFn: () =>
+      apiGet<ToolResult<{ trade_date: string; count: number; stocks: LhbDetailRow[]; notes: string[] }>>(
+        "/market/lhb/detail",
+        date ? { date } : undefined
+      ),
+    refetchInterval: 10000,
+  });
+}
+
+/** 龙虎榜日期条：最近 N 个交易日。 */
+export function useLhbDates(limit = 12) {
+  return useQuery({
+    queryKey: ["market", "lhb-dates", limit],
+    queryFn: () => apiGet<ToolResult<LhbDatesFact>>("/market/lhb/dates", { limit }),
+    staleTime: 60000,
+  });
+}
+
+/** 活跃席位画像。 */
+export function useLhbSeats(limit = 50) {
+  return useQuery({
+    queryKey: ["market", "lhb-seats", limit],
+    queryFn: () => apiGet<ToolResult<LhbSeatsFact>>("/market/lhb/seats", { limit }),
+    staleTime: 300000,
+  });
+}
+
+/** 资金画像（游资别名）。 */
+export function useLhbProfiles(limit = 50) {
+  return useQuery({
+    queryKey: ["market", "lhb-profiles", limit],
+    queryFn: () => apiGet<ToolResult<LhbProfilesFact>>("/market/lhb/profiles", { limit }),
+    staleTime: 300000,
+  });
+}
+
+/** 强势股池（冲刺）。 */
+export function useSprintPool() {
+  return useQuery({
+    queryKey: ["market", "sprint-pool"],
+    queryFn: () => apiGet<ToolResult<PoolFact>>("/market/sprint-pool", undefined),
     refetchInterval: 10000,
   });
 }

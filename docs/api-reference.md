@@ -35,6 +35,10 @@
 | GET | `/market/zt-reasons?date=` | 涨停原因（同花顺涨停揭秘，reason 整串 + tags 拆分 + 首封/几天几板） |
 | GET | `/market/dragon-tiger?date=` | 龙虎榜榜单（16:00 后才有当日） |
 | GET | `/market/dragon-tiger/detail?date=` | 龙虎榜买入/卖出各五席位 + 机构/北向分类 |
+| GET | `/market/lhb/detail?date=` | 同上（龙虎榜页别名），每条记录带派生列：机构/北向/游资/普通净额、净占比、买一卖一（含游资别名）、`trade_id`/`is_primary` |
+| GET | `/market/lhb/dates?limit=12` | 日期条：最近 N 个榜单日的净买额/机构净额/上榜家数/资金状态 |
+| GET | `/market/lhb/seats?limit=50` | 活跃席位画像（`lhb_seat_stats`：评级/评分/次日与 3 日收益/胜率/连板命中） |
+| GET | `/market/lhb/profiles?limit=50&alias_type=` | 资金画像（`lhb_alias_profile`：游资别名/风格/净买入/收益） |
 | GET | `/market/sector-flow?kind=industry\|concept` | 板块资金流/水位（东财不可用时行业自动降级新浪，缺主力净流入） |
 | GET | `/market/sector/{sector_code}/members` | 板块成分股（`BK0475` 这类板块代码） |
 | GET | `/market/sector/{sector_code}/flow-history?days=90` | 板块主力净流入历史（日线） |

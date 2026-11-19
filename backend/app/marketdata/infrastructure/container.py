@@ -35,6 +35,12 @@ from app.marketdata.application.get_snapshot import (
     GetZtPool,
     GetZtReasons,
 )
+from app.marketdata.application.lhb_history import (
+    GetLhbDates,
+    GetLhbProfiles,
+    GetLhbSeats,
+)
+from app.marketdata.application.lhb_view import enrich_lhb_rows
 from app.marketdata.infrastructure.db_snapshot import (
     DbKlineAdapter,
     DbQuoteAdapter,
@@ -171,8 +177,11 @@ class MarketDataContainer:
         self.get_depth = GetDepth(self.tencent)
         self.get_kline = GetKline(self.kline_port)
         self.get_index_kline = GetIndexKline(self.kline_port)
+        self.get_zt_reasons = GetZtReasons(self.ths, self.calendar)
         self.get_zt_pool = GetZtPool(self.snapshot_port, self.calendar)
-        self.get_limit_up_ladder = GetLimitUpLadder(self.get_zt_pool)
+        self.get_limit_up_ladder = GetLimitUpLadder(
+            self.get_zt_pool, reasons=self.get_zt_reasons
+        )
         self.get_zb_pool = GetZbPool(self.snapshot_port, self.calendar)
         self.get_dt_pool = GetDtPool(self.snapshot_port, self.calendar)
         self.get_sprint_pool = GetSprintPool(self.eastmoney)
@@ -180,8 +189,12 @@ class MarketDataContainer:
         self.get_sector_flow = GetSectorFlow(self.snapshot_port, fallback=self.sina)
         self.get_sector_members = GetSectorMembers(self.eastmoney)
         self.get_sector_flow_history = GetSectorFlowHistory(self.eastmoney)
-        self.get_lhb_detail = GetLhbDetail(self.snapshot_port, self.calendar)
-        self.get_zt_reasons = GetZtReasons(self.ths, self.calendar)
+        self.get_lhb_detail = GetLhbDetail(
+            self.snapshot_port, self.calendar, decorator=self._decorate_lhb
+        )
+        self.get_lhb_dates = GetLhbDates(market_repo_scope)
+        self.get_lhb_seats = GetLhbSeats(market_repo_scope)
+        self.get_lhb_profiles = GetLhbProfiles(market_repo_scope)
         self.get_ranking = GetRanking(self.eastmoney)
         self.get_emotion = GetEmotion(
             zt_pool=self.get_zt_pool,
@@ -205,6 +218,19 @@ class MarketDataContainer:
             self.get_lhb_detail,
             self.get_zt_reasons,
         )
+
+    async def _decorate_lhb(self, rows: list[dict]) -> list[dict]:
+        """补龙虎榜派生列：机构/北向/活跃/普通净额 + 买一卖一别名。"""
+        codes = {
+            seat.get("seat_code")
+            for row in rows
+            for seat in (row.get("seats_buy") or []) + (row.get("seats_sell") or [])
+            if seat.get("seat_code")
+        }
+        async with market_repo_scope() as repo:
+            aliases = await repo.seat_alias_map(sorted(codes))
+            active = await repo.active_seat_codes()
+        return enrich_lhb_rows(rows, aliases=aliases, active=active)
 
     async def stop(self) -> None:
         if self._client is not None:

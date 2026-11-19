@@ -672,3 +672,76 @@ class LhbSeatStats(Base):
     grade: Mapped[str | None] = mapped_column(TEXT)
     tags: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class LhbSeatAlias(Base):
+    """席位展示别名（一个席位一个别名，来自龙头战法 lhb_seat_alias）。"""
+
+    __tablename__ = "lhb_seat_alias"
+
+    seat_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    alias: Mapped[str] = mapped_column(TEXT, nullable=False)
+    style: Mapped[str | None] = mapped_column(TEXT)
+    confidence: Mapped[Decimal | None] = mapped_column(RATIO)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False)
+    valid_from: Mapped[date | None] = mapped_column(Date)
+    valid_to: Mapped[date | None] = mapped_column(Date)
+    note: Mapped[str | None] = mapped_column(TEXT)
+    created_at: Mapped[datetime] = mapped_column(TZ, server_default=func.now())
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class LhbAliasSeat(Base):
+    """别名与席位多对多（同一席位可被多个别名共用）。"""
+
+    __tablename__ = "lhb_alias_seat"
+
+    alias: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    seat_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    seat_name: Mapped[str | None] = mapped_column(TEXT)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False)
+    confidence: Mapped[Decimal | None] = mapped_column(RATIO)
+    note: Mapped[str | None] = mapped_column(TEXT)
+    created_at: Mapped[datetime] = mapped_column(TZ, server_default=func.now())
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class LhbAliasProfile(Base):
+    """游资/机构画像（别名维度聚合）：龙头战法 lhb_alias_profile 投影。"""
+
+    __tablename__ = "lhb_alias_profile"
+
+    alias: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    alias_type: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'youzi'"))
+    style: Mapped[str | None] = mapped_column(TEXT)
+    description: Mapped[str | None] = mapped_column(TEXT)
+    seat_count: Mapped[int | None] = mapped_column(Integer)
+    window_days: Mapped[int | None] = mapped_column(Integer)
+    n_buy: Mapped[int | None] = mapped_column(Integer)
+    n_sell: Mapped[int | None] = mapped_column(Integer)
+    n_days: Mapped[int | None] = mapped_column(Integer)
+    n_codes: Mapped[int | None] = mapped_column(Integer)
+    buy_sum: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    sell_sum: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    net_sum: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    avg_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    ret1_mean: Mapped[Decimal | None] = mapped_column(RATIO)
+    ret3_mean: Mapped[Decimal | None] = mapped_column(RATIO)
+    gap1_mean: Mapped[Decimal | None] = mapped_column(RATIO)
+    win1: Mapped[Decimal | None] = mapped_column(RATIO)
+    lianban_hit: Mapped[Decimal | None] = mapped_column(RATIO)
+    inst_cooccur: Mapped[Decimal | None] = mapped_column(RATIO)
+    max_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    max_net_code: Mapped[str | None] = mapped_column(TEXT)
+    max_net_date: Mapped[date | None] = mapped_column(Date)
+    activity_rank: Mapped[int | None] = mapped_column(Integer)
+    score: Mapped[Decimal | None] = mapped_column(RATIO)
+    grade: Mapped[str | None] = mapped_column(TEXT)
+    tags: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    top_seats: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    top_codes: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    last_active: Mapped[date | None] = mapped_column(Date)
+    source: Mapped[str | None] = mapped_column(TEXT)
+    confidence: Mapped[Decimal | None] = mapped_column(RATIO)
+    updated_at: Mapped[datetime] = mapped_column(TZ, server_default=func.now())
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

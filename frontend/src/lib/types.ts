@@ -134,7 +134,9 @@ export interface LadderRung {
   days: number;
   label: string;
   count: number;
-  stocks: ZtStock[];
+  stocks: Array<
+    Partial<LadderStockItem> & Pick<LadderStockItem, "code" | "name">
+  >;
 }
 
 /** 连板天梯：涨停池按 board_count 聚合。 */
@@ -306,6 +308,19 @@ export interface LhbSeatRow {
   sell: string;
   net: string;
   seat_type: string;
+  seat_code?: string | null;
+  alias?: string | null;
+  total_buy_rio?: string | null;
+  rise_prob_3d?: string | null;
+}
+
+/** 买一/卖一（含游资别名）。 */
+export interface LhbTopSeat {
+  name: string;
+  seat_code: string | null;
+  seat_type: string;
+  alias: string | null;
+  amount: string;
 }
 
 /** 龙虎榜明细（个股详情页用）。 */
@@ -326,6 +341,85 @@ export interface LhbDetail {
   as_of: string;
   ingested_at: string;
   source: string;
+}
+
+/** 龙虎榜记录 + 派生列（后端 enrich_lhb_rows 输出）。 */
+export interface LhbDetailRow extends LhbDetail {
+  trade_id?: string;
+  trade_market?: string | null;
+  buy_amt?: string;
+  sell_amt?: string;
+  is_primary?: boolean;
+  inst_net?: string | null;
+  north_net?: string | null;
+  active_net?: string | null;
+  normal_net?: string | null;
+  net_ratio?: string | null;
+  top_buy?: LhbTopSeat | null;
+  top_sell?: LhbTopSeat | null;
+}
+
+/** 龙虎榜日期条。 */
+export interface LhbDateRow {
+  trade_date: string;
+  net_amt: string | null;
+  inst_net_amt: string | null;
+  lhb_count: number | null;
+  capital_state: string | null;
+}
+
+export interface LhbDatesFact {
+  count: number;
+  dates: LhbDateRow[];
+}
+
+/** 活跃席位画像（lhb_seat_stats）。 */
+export interface LhbSeatStat {
+  seat_code: string;
+  seat_name: string;
+  as_of_date: string;
+  window_days: number | null;
+  n_buy: number | null;
+  n_sell: number | null;
+  net_sum: string | null;
+  ret1_mean: string | null;
+  ret3_mean: string | null;
+  win1: string | null;
+  lianban_hit: string | null;
+  score: string | null;
+  grade: string | null;
+  tags: string[] | null;
+}
+
+export interface LhbSeatsFact {
+  count: number;
+  seats: LhbSeatStat[];
+}
+
+/** 资金画像（游资别名汇总）。 */
+export interface LhbProfileRow {
+  alias: string;
+  alias_type: string;
+  style: string | null;
+  description: string | null;
+  seat_count: number | null;
+  window_days: number | null;
+  n_buy: number | null;
+  n_sell: number | null;
+  net_sum: string | null;
+  ret1_mean: string | null;
+  ret3_mean: string | null;
+  win1: string | null;
+  lianban_hit: string | null;
+  activity_rank: number | null;
+  score: string | null;
+  grade: string | null;
+  tags: string[] | null;
+}
+
+export interface LhbProfilesFact {
+  count: number;
+  profiles: LhbProfileRow[];
 }
 
 /** 涨停原因（同花顺涨停揭秘）。 */
@@ -368,6 +462,14 @@ export interface LadderStockItem {
   change_pct: string | null;
   seal_ratio: string | null;
   first_limit_time: string | null;
+  last_limit_time?: string | null;
+  seal_amount?: string | null;
+  board_count?: number | null;
+  break_count?: number | null;
+  sector?: string | null;
+  zt_stat?: string | null;
+  reason?: string | null;
+  tags?: string[] | null;
 }
 
 export interface LadderLevelItem {

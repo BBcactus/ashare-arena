@@ -33,9 +33,11 @@ from app.marketdata.infrastructure.models import (
     IndexMeta,
     KlineDaily,
     KlineMinute,
+    LhbAliasProfile,
     LhbMarketStat,
     LhbOrg,
     LhbRecord,
+    LhbSeatAlias,
     LhbSeatStats,
     LhbStockStat,
     MarginNorthDaily,
@@ -938,6 +940,132 @@ class SqlSyncRepository:
                 "capital_score": row.capital_score,
                 "capital_state": row.capital_state,
                 "top_net": row.top_net,
+            }
+            for row in rows
+        ]
+
+    async def recent_lhb_dates(self, *, limit: int = 12) -> list[dict]:
+        """最近 N 个有龙虎榜的交易日（按日期倒序），带当日净额与上榜家数。"""
+        stmt = select(LhbMarketStat).order_by(LhbMarketStat.trade_date.desc()).limit(limit)
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [
+            {
+                "trade_date": row.trade_date.isoformat(),
+                "net_amt": str(row.net_amt) if row.net_amt is not None else None,
+                "inst_net_amt": str(row.inst_net_amt) if row.inst_net_amt is not None else None,
+                "lhb_count": row.lhb_count,
+                "capital_state": row.capital_state,
+            }
+            for row in rows
+        ]
+
+    async def latest_seat_stats(self, *, limit: int = 50) -> list[dict]:
+        """最新一版席位画像（窗口内买卖次数、次日收益、评分等级）。"""
+        latest = (
+            await self._session.execute(
+                select(LhbSeatStats.as_of_date).order_by(LhbSeatStats.as_of_date.desc()).limit(1)
+            )
+        ).scalar()
+        if latest is None:
+            return []
+        rows = (
+            await self._session.execute(
+                select(LhbSeatStats)
+                .where(LhbSeatStats.as_of_date == latest)
+                .order_by(LhbSeatStats.score.desc().nullslast())
+                .limit(limit)
+            )
+        ).scalars().all()
+        return [
+            {
+                "seat_code": row.seat_code,
+                "seat_name": row.seat_name,
+                "as_of_date": row.as_of_date.isoformat(),
+                "window_days": row.window_days,
+                "n_buy": row.n_buy,
+                "n_sell": row.n_sell,
+                "net_sum": str(row.net_sum) if row.net_sum is not None else None,
+                "ret1_mean": str(row.ret1_mean) if row.ret1_mean is not None else None,
+                "ret3_mean": str(row.ret3_mean) if row.ret3_mean is not None else None,
+                "win1": str(row.win1) if row.win1 is not None else None,
+                "lianban_hit": str(row.lianban_hit) if row.lianban_hit is not None else None,
+                "score": str(row.score) if row.score is not None else None,
+                "grade": row.grade,
+                "tags": row.tags or [],
+            }
+            for row in rows
+        ]
+
+    async def active_seat_codes(self) -> set[str]:
+        """活跃席位 = 最新席位画像里评级 S/A/B 的营业部。"""
+        latest = (
+            await self._session.execute(
+                select(LhbSeatStats.as_of_date).order_by(LhbSeatStats.as_of_date.desc()).limit(1)
+            )
+        ).scalar()
+        if latest is None:
+            return set()
+        rows = (
+            await self._session.execute(
+                select(LhbSeatStats.seat_code).where(
+                    LhbSeatStats.as_of_date == latest,
+                    LhbSeatStats.grade.in_(("S", "A", "B")),
+                )
+            )
+        ).scalars().all()
+        return set(rows)
+
+    async def seat_alias_map(self, seat_codes: Sequence[str]) -> dict[str, str]:
+        """席位代码 → 展示别名（游资名号）。"""
+        codes = [code for code in seat_codes if code]
+        if not codes:
+            return {}
+        rows = (
+            await self._session.execute(
+                select(LhbSeatAlias.seat_code, LhbSeatAlias.alias).where(
+                    LhbSeatAlias.seat_code.in_(codes)
+                )
+            )
+        ).all()
+        return {row[0]: row[1] for row in rows}
+
+    async def alias_profiles(
+        self, *, limit: int = 50, alias_type: str | None = None
+    ) -> list[dict]:
+        """资金画像：按评分、活跃度排序的别名画像。"""
+        stmt = select(LhbAliasProfile).order_by(
+            LhbAliasProfile.score.desc().nullslast(),
+            LhbAliasProfile.activity_rank.asc().nullslast(),
+        )
+        if alias_type:
+            stmt = stmt.where(LhbAliasProfile.alias_type == alias_type)
+        rows = (await self._session.execute(stmt.limit(limit))).scalars().all()
+        return [
+            {
+                "alias": row.alias,
+                "alias_type": row.alias_type,
+                "style": row.style,
+                "description": row.description,
+                "seat_count": row.seat_count,
+                "window_days": row.window_days,
+                "n_buy": row.n_buy,
+                "n_sell": row.n_sell,
+                "n_days": row.n_days,
+                "n_codes": row.n_codes,
+                "buy_sum": str(row.buy_sum) if row.buy_sum is not None else None,
+                "sell_sum": str(row.sell_sum) if row.sell_sum is not None else None,
+                "net_sum": str(row.net_sum) if row.net_sum is not None else None,
+                "ret1_mean": str(row.ret1_mean) if row.ret1_mean is not None else None,
+                "ret3_mean": str(row.ret3_mean) if row.ret3_mean is not None else None,
+                "win1": str(row.win1) if row.win1 is not None else None,
+                "lianban_hit": str(row.lianban_hit) if row.lianban_hit is not None else None,
+                "activity_rank": row.activity_rank,
+                "score": str(row.score) if row.score is not None else None,
+                "grade": row.grade,
+                "tags": row.tags or [],
+                "top_seats": row.top_seats or [],
+                "top_codes": row.top_codes or [],
+                "last_active": row.last_active.isoformat() if row.last_active else None,
             }
             for row in rows
         ]

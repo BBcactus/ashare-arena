@@ -17,11 +17,11 @@ export function LeadersCard({ onSelect }: { onSelect: (code: string) => void }) 
   const heavy = (amount.data?.fact?.items ?? []).slice(0, 4);
 
   return (
-    <DashboardCard size="md">
+    <DashboardCard size="auto">
       <DashboardCardHeader>
         <CardTitle className="text-sm">领涨与活跃</CardTitle>
       </DashboardCardHeader>
-      <DashboardCardBody className="space-y-3">
+      <DashboardCardBody scroll={false} className="space-y-3">
         {top.length === 0 && (
           <p className="text-xs text-muted-foreground">涨幅榜暂无数据</p>
         )}

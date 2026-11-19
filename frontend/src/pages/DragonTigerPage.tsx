@@ -1,7 +1,8 @@
-import { Link } from "react-router-dom";
+import { useMemo, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 
-import { DragonTigerTable } from "@/components/market/dragon-tiger-table";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -10,25 +11,376 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { useLhbDates, useLhbDetail, useLhbProfiles, useLhbSeats } from "@/lib/queries";
+import type { LhbDateRow, LhbDetailRow } from "@/lib/types";
+import { changeClass, formatAmount, formatRatioPct } from "@/lib/format";
+import { cn } from "@/lib/utils";
 
-/** 龙虎榜独立页：16:00 后公布当日榜单。 */
-export function DragonTigerPage() {
+type TabKey = "stocks" | "seats" | "profiles";
+type SortKey = "net_buy" | "change_pct" | "net_ratio";
+
+const TABS: { key: TabKey; label: string }[] = [
+  { key: "stocks", label: "上榜个股" },
+  { key: "seats", label: "活跃席位" },
+  { key: "profiles", label: "资金画像" },
+];
+
+const SORTS: { key: SortKey; label: string }[] = [
+  { key: "net_buy", label: "净买额" },
+  { key: "change_pct", label: "涨跌幅" },
+  { key: "net_ratio", label: "净占比" },
+];
+
+const num = (value: string | null | undefined) => {
+  const parsed = Number(value ?? 0);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+function SignedAmount({ value }: { value: string | null | undefined }) {
+  const amount = num(value);
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0">
-        <div>
-          <CardTitle>龙虎榜</CardTitle>
-          <CardDescription>营业部 / 机构席位买卖明细，16:00 后公布</CardDescription>
+    <span className={cn("num", amount > 0 ? "text-up" : amount < 0 ? "text-down" : "text-muted-foreground")}>
+      {amount === 0 ? "—" : `${amount > 0 ? "+" : ""}${formatAmount(amount)}`}
+    </span>
+  );
+}
+
+function DatesBar({
+  dates,
+  active,
+  onPick,
+  currentNet,
+}: {
+  dates: LhbDateRow[];
+  active: string | undefined;
+  onPick: (date: string) => void;
+  currentNet?: string | null;
+}) {
+  if (dates.length === 0) return null;
+  return (
+    <div className="flex gap-1.5 overflow-x-auto pb-1">
+      {dates.map((row) => {
+        const on = row.trade_date === active;
+        return (
+          <button
+            key={row.trade_date}
+            type="button"
+            onClick={() => onPick(row.trade_date)}
+            className={cn(
+              "flex shrink-0 flex-col items-start rounded-lg border px-2.5 py-1 text-left transition-colors",
+              on ? "border-primary bg-primary/5" : "border-border hover:bg-muted/60"
+            )}
+          >
+            <span className="num text-[11px] font-medium">{row.trade_date.slice(5)}</span>
+            <span className={cn("num text-[10px]", num(row.net_amt) >= 0 ? "text-up" : "text-down")}>
+              {formatAmount(row.net_amt)}
+            </span>
+          </button>
+        );
+      })}
+      {currentNet !== undefined ? <span className="hidden">{currentNet}</span> : null}
+    </div>
+  );
+}
+
+function StocksTable({
+  rows,
+  isLoading,
+}: {
+  rows: LhbDetailRow[];
+  isLoading: boolean;
+}) {
+  const navigate = useNavigate();
+  if (isLoading && rows.length === 0) return <Skeleton className="h-72 w-full" />;
+  if (rows.length === 0) {
+    return <p className="py-10 text-center text-xs text-muted-foreground">当日无上榜个股</p>;
+  }
+  return (
+    <div className="min-h-0 flex-1 overflow-auto">
+      <Table className="min-w-[1080px]">
+        <TableHeader className="sticky top-0 z-10 bg-card">
+          <TableRow>
+            <TableHead className="w-[72px]">代码</TableHead>
+            <TableHead className="min-w-[96px] whitespace-nowrap">名称</TableHead>
+            <TableHead className="text-right">涨跌幅</TableHead>
+            <TableHead className="text-right">净买额</TableHead>
+            <TableHead className="text-right">机构</TableHead>
+            <TableHead className="text-right">游资</TableHead>
+            <TableHead className="text-right">北向</TableHead>
+            <TableHead className="text-right">普通</TableHead>
+            <TableHead className="text-right">净占比</TableHead>
+            <TableHead>买一 / 卖一</TableHead>
+            <TableHead>上榜原因</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((row) => (
+            <TableRow
+              key={`${row.code}-${row.trade_id ?? row.trade_date}`}
+              className="cursor-pointer"
+              onClick={() => navigate(`/market/stock/${row.code}`)}
+            >
+              <TableCell className="num text-xs text-muted-foreground">{row.code}</TableCell>
+              <TableCell className="whitespace-nowrap text-xs font-medium">
+                {row.name}
+                {row.is_primary === false ? (
+                  <Badge variant="outline" className="ml-1 whitespace-nowrap text-[10px]">
+                    非主榜
+                  </Badge>
+                ) : null}
+              </TableCell>
+              <TableCell className={cn("num whitespace-nowrap text-right text-xs", changeClass(row.change_pct))}>
+                {formatRatioPct(row.change_pct, 2)}
+              </TableCell>
+              <TableCell className="whitespace-nowrap text-right text-xs">
+                <SignedAmount value={row.net_buy} />
+              </TableCell>
+              <TableCell className="whitespace-nowrap text-right text-xs">
+                <SignedAmount value={row.inst_net} />
+              </TableCell>
+              <TableCell className="whitespace-nowrap text-right text-xs">
+                <SignedAmount value={row.active_net} />
+              </TableCell>
+              <TableCell className="whitespace-nowrap text-right text-xs">
+                <SignedAmount value={row.north_net} />
+              </TableCell>
+              <TableCell className="whitespace-nowrap text-right text-xs">
+                <SignedAmount value={row.normal_net} />
+              </TableCell>
+              <TableCell className="num whitespace-nowrap text-right text-xs">
+                {row.net_ratio ? formatRatioPct(row.net_ratio, 2) : "—"}
+              </TableCell>
+              <TableCell className="text-[11px]">
+                <p className="truncate text-muted-foreground">
+                  买 {row.top_buy?.alias ?? row.top_buy?.name ?? "—"}
+                </p>
+                <p className="truncate text-muted-foreground">
+                  卖 {row.top_sell?.alias ?? row.top_sell?.name ?? "—"}
+                </p>
+              </TableCell>
+              <TableCell className="max-w-[220px] truncate text-[11px] text-muted-foreground">
+                {row.reason || "—"}
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
+
+function SeatsTable({ rows, isLoading }: { rows: ReturnType<typeof useLhbSeats>["data"]; isLoading: boolean }) {
+  const seats = rows?.fact?.seats ?? [];
+  if (isLoading && seats.length === 0) return <Skeleton className="h-72 w-full" />;
+  if (seats.length === 0) {
+    return <p className="py-10 text-center text-xs text-muted-foreground">暂无席位画像</p>;
+  }
+  return (
+    <div className="min-h-0 flex-1 overflow-auto">
+      <Table className="min-w-[860px]">
+        <TableHeader className="sticky top-0 z-10 bg-card">
+          <TableRow>
+            <TableHead className="w-20">评级</TableHead>
+            <TableHead>营业部</TableHead>
+            <TableHead className="text-right">净买入</TableHead>
+            <TableHead className="text-right">次日均涨</TableHead>
+            <TableHead className="text-right">3日均涨</TableHead>
+            <TableHead className="text-right">次日胜率</TableHead>
+            <TableHead className="text-right">连板命中</TableHead>
+            <TableHead className="text-right">评分</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {seats.map((seat) => (
+            <TableRow key={seat.seat_code} className="align-top">
+              <TableCell>
+                <Badge variant={seat.grade === "S" ? "default" : "secondary"} className="text-[10px]">
+                  {seat.grade ?? "—"}
+                </Badge>
+              </TableCell>
+              <TableCell className="text-xs">
+                <p className="max-w-[320px] truncate">{seat.seat_name}</p>
+                {seat.tags && seat.tags.length > 0 ? (
+                  <p className="text-[10px] text-muted-foreground">{seat.tags.join(" · ")}</p>
+                ) : null}
+              </TableCell>
+              <TableCell className="whitespace-nowrap text-right text-xs">
+                <SignedAmount value={seat.net_sum} />
+              </TableCell>
+              <TableCell className={cn("num text-right text-xs", changeClass(seat.ret1_mean))}>
+                {formatRatioPct(seat.ret1_mean, 2)}
+              </TableCell>
+              <TableCell className={cn("num text-right text-xs", changeClass(seat.ret3_mean))}>
+                {formatRatioPct(seat.ret3_mean, 2)}
+              </TableCell>
+              <TableCell className="num whitespace-nowrap text-right text-xs">{formatRatioPct(seat.win1, 1)}</TableCell>
+              <TableCell className="num whitespace-nowrap text-right text-xs">{formatRatioPct(seat.lianban_hit, 1)}</TableCell>
+              <TableCell className="num whitespace-nowrap text-right text-xs">{Number(seat.score ?? 0).toFixed(1)}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
+
+function ProfilesTable({ data, isLoading }: { data: ReturnType<typeof useLhbProfiles>["data"]; isLoading: boolean }) {
+  const rows = data?.fact?.profiles ?? [];
+  if (isLoading && rows.length === 0) return <Skeleton className="h-72 w-full" />;
+  if (rows.length === 0) {
+    return <p className="py-10 text-center text-xs text-muted-foreground">暂无资金画像</p>;
+  }
+  return (
+    <div className="space-y-2 overflow-y-auto">
+      {rows.map((row) => (
+        <div key={row.alias} className="rounded-lg border p-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-medium">{row.alias}</span>
+              <Badge variant="outline" className="text-[10px]">
+                {row.alias_type}
+              </Badge>
+              <Badge variant="secondary" className="text-[10px]">
+                {row.grade ?? "—"}
+              </Badge>
+              <span className="text-[11px] text-muted-foreground">
+                {row.seat_count ?? 0} 个席位 · {row.window_days ?? 0} 天窗口
+              </span>
+            </div>
+            <span className="text-xs">
+              净买入 <SignedAmount value={row.net_sum} />
+            </span>
+          </div>
+          {row.description ? (
+            <p className="mt-1 text-[11px] text-muted-foreground">{row.description}</p>
+          ) : null}
+          <div className="mt-2 flex flex-wrap gap-3 text-[11px] text-muted-foreground">
+            <span>
+              次日 <span className={cn("num", changeClass(row.ret1_mean))}>{formatRatioPct(row.ret1_mean, 2)}</span>
+            </span>
+            <span>
+              3日 <span className={cn("num", changeClass(row.ret3_mean))}>{formatRatioPct(row.ret3_mean, 2)}</span>
+            </span>
+            <span>胜率 {formatRatioPct(row.win1, 1)}</span>
+            <span>命中 {formatRatioPct(row.lianban_hit, 1)}</span>
+            {row.tags?.length ? <span>{row.tags.join(" · ")}</span> : null}
+          </div>
         </div>
-        <Button variant="outline" size="sm" asChild>
-          <Link to="/market">
-            <ArrowLeft /> 返回行情
-          </Link>
-        </Button>
-      </CardHeader>
-      <CardContent>
-        <DragonTigerTable />
-      </CardContent>
-    </Card>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * 龙虎榜独立页（照龙头战法 Lhb 页）：
+ * 日期条（每日净买额）→ 三档（上榜个股 / 活跃席位 / 资金画像）+ 排序 + 搜索。
+ */
+export function DragonTigerPage() {
+  const [tab, setTab] = useState<TabKey>("stocks");
+  const [date, setDate] = useState<string | undefined>(undefined);
+  const [sort, setSort] = useState<SortKey>("net_buy");
+  const [keyword, setKeyword] = useState("");
+
+  const dates = useLhbDates(12);
+  const detail = useLhbDetail(date);
+  const seats = useLhbSeats(50);
+  const profiles = useLhbProfiles(50);
+
+  const fact = detail.data?.fact ?? null;
+  const activeDate = date ?? fact?.trade_date;
+
+  const rows = useMemo(() => {
+    const list = [...(fact?.stocks ?? [])];
+    const query = keyword.trim();
+    const filtered = query
+      ? list.filter(
+          (row) =>
+            row.code.includes(query) ||
+            row.name.includes(query) ||
+            (row.reason ?? "").includes(query) ||
+            [row.top_buy?.alias, row.top_buy?.name, row.top_sell?.alias, row.top_sell?.name]
+              .filter(Boolean)
+              .some((name) => (name as string).includes(query))
+        )
+      : list;
+    return filtered.sort((a, b) => {
+      if (sort === "change_pct") return num(b.change_pct) - num(a.change_pct);
+      if (sort === "net_ratio") return num(b.net_ratio) - num(a.net_ratio);
+      return num(b.net_buy) - num(a.net_buy);
+    });
+  }, [fact?.stocks, keyword, sort]);
+
+  return (
+    <div className="space-y-4">
+      <Card className="flex min-h-[calc(100vh-120px)] flex-col">
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+          <div>
+            <CardTitle>龙虎榜</CardTitle>
+            <CardDescription>
+              {activeDate ?? "-"} · 上榜 {fact?.count ?? "-"} 家 · 16:00 后公布（一条记录一行，金额不跨记录相加）
+            </CardDescription>
+          </div>
+          <Button variant="outline" size="sm" asChild>
+            <Link to="/market">
+              <ArrowLeft /> 返回行情
+            </Link>
+          </Button>
+        </CardHeader>
+        <CardContent className="flex min-h-0 flex-1 flex-col gap-3">
+          <DatesBar dates={dates.data?.fact?.dates ?? []} active={activeDate} onPick={setDate} />
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {TABS.map((item) => (
+              <Button
+                key={item.key}
+                size="sm"
+                variant={tab === item.key ? "default" : "outline"}
+                className="h-7 px-3 text-xs"
+                onClick={() => setTab(item.key)}
+              >
+                {item.label}
+              </Button>
+            ))}
+            {tab === "stocks" ? (
+              <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                {SORTS.map((item) => (
+                  <Button
+                    key={item.key}
+                    size="sm"
+                    variant={sort === item.key ? "secondary" : "ghost"}
+                    className="h-7 px-2 text-[11px]"
+                    onClick={() => setSort(item.key)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+                <Input
+                  value={keyword}
+                  onChange={(event) => setKeyword(event.target.value)}
+                  placeholder="代码 / 名称 / 原因 / 席位"
+                  className="h-7 w-[200px] text-xs"
+                />
+              </div>
+            ) : null}
+          </div>
+
+          {tab === "stocks" ? <StocksTable rows={rows} isLoading={detail.isLoading} /> : null}
+          {tab === "seats" ? <SeatsTable rows={seats.data} isLoading={seats.isLoading} /> : null}
+          {tab === "profiles" ? (
+            <ProfilesTable data={profiles.data} isLoading={profiles.isLoading} />
+          ) : null}
+        </CardContent>
+      </Card>
+    </div>
   );
 }

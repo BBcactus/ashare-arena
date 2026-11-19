@@ -18,12 +18,12 @@ export function SectorWaterCard() {
   if (isLoading) return <Skeleton className="h-36 w-full" />
 
   return (
-    <DashboardCard size="md">
+    <DashboardCard size="auto">
       <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-sm">板块水位</CardTitle>
         <span className="text-[11px] text-muted-foreground">{fact?.trade_date ?? "无数据"}</span>
       </DashboardCardHeader>
-      <DashboardCardBody className="space-y-1.5">
+      <DashboardCardBody scroll={false} className="space-y-1.5">
         {boards.length === 0 && <div className="text-xs text-muted-foreground">暂无板块数据</div>}
         {boards.map((row) => (
           <div key={row.board_code} className="flex items-center justify-between gap-2 text-xs">

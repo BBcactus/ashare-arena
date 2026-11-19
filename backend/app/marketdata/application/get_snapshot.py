@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime
 
 from app.marketdata.application.trading_dates import resolve_trade_date
@@ -14,11 +15,21 @@ from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import DRAGON_TIGER_READY, ZT_POOL_READY, now_cn, snapshot_as_of
 
+LhbDecorator = Callable[[list[dict]], Awaitable[list[dict]]]
+
 _POOL_META = {
     "zt": ("涨停池", "东财 push2ex getTopicZTPool"),
     "zb": ("炸板池", "东财 push2ex getTopicZBPool"),
     "dt": ("跌停池", "东财 push2ex getTopicDTPool"),
 }
+
+
+def _ratio_value(value: object) -> float:
+    """seal_ratio 可能是 Decimal / str / None，排序时统一成 float。"""
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class _PoolBase:
@@ -87,8 +98,9 @@ class GetZbPool(_PoolBase):
 class GetLimitUpLadder:
     """连板天梯：把涨停池按连续板数聚合（盘后读库时同样适用）。"""
 
-    def __init__(self, pools: GetZtPool) -> None:
+    def __init__(self, pools: GetZtPool, reasons: GetZtReasons | None = None) -> None:
         self._pools = pools
+        self._reasons = reasons
 
     async def execute(
         self, trade_date: date | None = None, *, now: datetime | None = None
@@ -96,16 +108,29 @@ class GetLimitUpLadder:
         result = await self._pools.execute(trade_date, now=now)
         if result.fact is None:
             return result
+        reason_map = await self._reason_map(
+            result.fact.get("stocks") or [],
+            day=date.fromisoformat(result.fact["trade_date"]),
+            now=now,
+        )
         buckets: dict[int, list[dict]] = {}
         for stock in result.fact["stocks"]:
             days = int(stock.get("board_count") or 0)
-            buckets.setdefault(days, []).append(stock)
+            enriched = dict(stock)
+            hit = reason_map.get(stock.get("code") or "")
+            if hit is not None:
+                enriched["reason"] = hit[0]
+                enriched["tags"] = hit[1]
+            buckets.setdefault(days, []).append(enriched)
         ladder = [
             {
                 "days": days,
                 "label": f"{days}板" if days > 0 else "首板待定",
                 "count": len(items),
-                "stocks": sorted(items, key=lambda item: item.get("code") or ""),
+                "stocks": sorted(
+                    items,
+                    key=lambda item: (-_ratio_value(item.get("seal_ratio")), item.get("code") or ""),
+                ),
             }
             for days, items in sorted(buckets.items(), reverse=True)
         ]
@@ -121,6 +146,26 @@ class GetLimitUpLadder:
             evidence=result.evidence,
             as_of=result.as_of,
         )
+
+    async def _reason_map(
+        self, stocks: list[dict], *, day: date, now: datetime | None
+    ) -> dict[str, tuple[str, list[str]]]:
+        """涨停原因按 code 合并进天梯；取不到原因不让整页失败。"""
+        if self._reasons is None or not stocks:
+            return {}
+        try:
+            reasons = await self._reasons.execute(day, now=now)
+        except Exception:  # noqa: BLE001 - 原因只是增强信息
+            return {}
+        rows = (reasons.fact or {}).get("stocks") or []
+        return {
+            str(row.get("code") or ""): (
+                str(row.get("reason") or ""),
+                list(row.get("tags") or []),
+            )
+            for row in rows
+            if row.get("code")
+        }
 
 
 class GetDtPool(_PoolBase):
@@ -329,9 +374,11 @@ class GetLhbDetail:
         self,
         port: MarketSnapshotPort,
         calendar: TradingCalendarPort | None = None,
+        decorator: LhbDecorator | None = None,
     ) -> None:
         self._port = port
         self._calendar = calendar
+        self._decorator = decorator
 
     async def execute(
         self, trade_date: date | None = None, *, now: datetime | None = None
@@ -354,12 +401,18 @@ class GetLhbDetail:
                 evidence="东财 datacenter 龙虎榜 3 报表",
                 as_of=as_of,
             )
+        rows = [detail.to_payload() for detail in details]
+        if self._decorator is not None:
+            try:
+                rows = await self._decorator(rows)
+            except Exception:  # noqa: BLE001 - 派生列失败不影响原始榜单
+                rows = [detail.to_payload() for detail in details]
         return ok(
             {
                 "trade_date": resolved.trade_date.isoformat(),
                 "is_final": resolved.is_final,
                 "count": len(details),
-                "stocks": [detail.to_payload() for detail in details],
+                "stocks": rows,
                 "notes": list(resolved.notes),
             },
             evidence=(

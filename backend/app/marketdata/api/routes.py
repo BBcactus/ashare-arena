@@ -168,6 +168,35 @@ async def get_dragon_tiger_detail(request: Request, trade_date: DateQuery = None
     return api_ok(result.to_dict())
 
 
+# 龙虎榜页专用别名：/lhb/* 与 /dragon-tiger/* 同源，前端按页面语义取用
+@router.get("/lhb/detail")
+async def get_lhb_detail(request: Request, trade_date: DateQuery = None):
+    result = await _container(request).get_lhb_detail.execute(trade_date)
+    return api_ok(result.to_dict())
+
+
+@router.get("/lhb/dates")
+async def get_lhb_dates(request: Request, limit: int = 12):
+    result = await _container(request).get_lhb_dates.execute(limit=limit)
+    return api_ok(result.to_dict())
+
+
+@router.get("/lhb/seats")
+async def get_lhb_seats(request: Request, limit: int = 50):
+    result = await _container(request).get_lhb_seats.execute(limit=limit)
+    return api_ok(result.to_dict())
+
+
+@router.get("/lhb/profiles")
+async def get_lhb_profiles(
+    request: Request, limit: int = 50, alias_type: str | None = None
+):
+    result = await _container(request).get_lhb_profiles.execute(
+        limit=limit, alias_type=alias_type
+    )
+    return api_ok(result.to_dict())
+
+
 @router.get("/sector-flow")
 async def get_sector_flow(
     request: Request,
