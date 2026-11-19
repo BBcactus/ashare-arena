@@ -21,11 +21,18 @@ import httpx
 from app.marketdata.domain.models import (
     Depth,
     DragonTiger,
+    DtStock,
     Kline,
+    LhbDetail,
+    LhbSeat,
     News,
     Quote,
     RankingItem,
     SectorFlow,
+    SectorFlowPoint,
+    SectorMember,
+    SprintStock,
+    ZbStock,
     ZtStock,
 )
 from app.shared.infra.cache import TTLCache
@@ -49,7 +56,17 @@ logger = logging.getLogger(__name__)
 PUSH2_UT = "fa5fd1943c7b386f172d6893dbfba10b"
 ZT_POOL_UT = "7eea3edcaed734bea9cbfc24409ed989"
 
+_POOL_TOPICS = {
+    "zt": "getTopicZTPool",
+    "zb": "getTopicZBPool",
+    "dt": "getTopicDTPool",
+}
+_POOL_LABELS = {"zt": "涨停池", "zb": "炸板池", "dt": "跌停池"}
+
 QUOTE_FIELDS = "f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86,f169,f170"
+# ulist.np/get 的字段编号与 stock/get 不同：f2 现价 / f3 涨跌幅% / f12 代码 /
+# f14 名称 / f17 开 / f15 高 / f16 低 / f18 昨收 / f124 快照时间戳。
+ULIST_FIELDS = "f2,f3,f5,f6,f8,f12,f14,f15,f16,f17,f18,f124"
 QUOTE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
 KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 
@@ -94,6 +111,14 @@ def _num(value: Any) -> float | None:
 def _dec(value: Any) -> Decimal | None:
     n = _num(value)
     return None if n is None else Decimal(str(n))
+
+
+def _ratio(value: Any) -> Decimal:
+    """百分数 → 比例（5.12 → 0.0512），缺值按 0 处理（龙虎榜字段可缺）。"""
+    n = _dec(value)
+    if n is None:
+        return Decimal(0)
+    return (n / Decimal(100)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
 
 def _int(value: Any) -> int | None:
@@ -174,18 +199,30 @@ class EastmoneyAdapter:
         )
 
     async def get_quotes(self, codes: list[str]) -> dict[str, Quote]:
-        """批量行情（一次请求），用于集合竞价 / 多股同时读。"""
-        normalized = [normalize_code(c) for c in codes if normalize_code(c)]
+        """批量行情。
+
+        首选 `ulist.np/get` 一次拿全；该接口会整段 `Server disconnected`
+        （龙头战法 2026-11 实测，且与字段集无关），失败后并发退化为单只
+        `stock/get`，语义仍是「能拿多少拿多少，全拿不到才抛 DataUnavailable」。
+        """
+        normalized = list(dict.fromkeys(normalize_code(c) for c in codes if normalize_code(c)))
         if not normalized:
             return {}
-        secids = ",".join(secid_for_code(c) for c in normalized)
+        try:
+            return await self._fetch_quotes_ulist(normalized)
+        except DataUnavailable as exc:
+            logger.info("ulist 批量行情失败，退化为单只并发：%s", exc)
+        return await self._fetch_quotes_each(normalized)
+
+    async def _fetch_quotes_ulist(self, codes: list[str]) -> dict[str, Quote]:
+        secids = ",".join(secid_for_code(c) for c in codes)
         payload = await self._get_json(
             f"{self._base}/api/qt/ulist.np/get",
             {
                 "ut": PUSH2_UT,
                 "fltt": "2",
                 "invt": "2",
-                "fields": QUOTE_FIELDS,
+                "fields": ULIST_FIELDS,
                 "secids": secids,
             },
             endpoint="ulist.np/get",
@@ -197,12 +234,28 @@ class EastmoneyAdapter:
         result: dict[str, Quote] = {}
         for item in diff:
             try:
-                quote = self.parse_quote(item, ingested_at=ingested)
+                quote = self.parse_ulist_quote(item, ingested_at=ingested)
             except DataUnavailable:
                 continue
             result[quote.code] = quote
         if not result:
-            raise DataUnavailable(f"批量行情无数据: {normalized[:5]}…")
+            raise DataUnavailable(f"批量行情无数据: {codes[:5]}…")
+        return result
+
+    async def _fetch_quotes_each(self, codes: list[str]) -> dict[str, Quote]:
+        semaphore = asyncio.Semaphore(8)
+
+        async def one(code: str) -> Quote | None:
+            async with semaphore:
+                try:
+                    return await self._fetch_quote(code)
+                except (DataUnavailable, httpx.HTTPError):
+                    return None
+
+        quotes = await asyncio.gather(*(one(code) for code in codes))
+        result = {q.code: q for q in quotes if q is not None}
+        if not result:
+            raise DataUnavailable(f"批量行情无数据（单只退化也失败）: {codes[:5]}…")
         return result
 
     async def _fetch_quote(self, code: str) -> Quote:
@@ -353,36 +406,98 @@ class EastmoneyAdapter:
         ingested = now_utc()
         return [self.parse_kline(row, code=code, ingested_at=ingested) for row in klines]
 
-    # --------------------------------------------------------------- 涨停池
+    # ------------------------------------------------- 涨停 / 炸板 / 跌停 / 强势池
     async def get_zt_pool(self, trade_date: date) -> list[ZtStock]:
         return await self._cache.get_or_set(
             f"zt_pool:{trade_date.isoformat()}",
             self._snapshot_ttl,
-            lambda: self._fetch_zt_pool(trade_date),
+            lambda: self._fetch_pool("zt", trade_date),
         )
 
-    async def _fetch_zt_pool(self, trade_date: date) -> list[ZtStock]:
+    async def get_zb_pool(self, trade_date: date) -> list[ZbStock]:
+        return await self._cache.get_or_set(
+            f"zb_pool:{trade_date.isoformat()}",
+            self._snapshot_ttl,
+            lambda: self._fetch_pool("zb", trade_date),
+        )
+
+    async def get_dt_pool(self, trade_date: date) -> list[DtStock]:
+        return await self._cache.get_or_set(
+            f"dt_pool:{trade_date.isoformat()}",
+            self._snapshot_ttl,
+            lambda: self._fetch_pool("dt", trade_date),
+        )
+
+    async def get_sprint_pool(self) -> list[SprintStock]:
+        """强势股池：上游只认当日，`date` 必传但不认历史（龙头战法 2026-11-06 实测）。"""
+        return await self._cache.get_or_set(
+            "sprint_pool",
+            self._snapshot_ttl,
+            self._fetch_sprint_pool,
+        )
+
+    async def _fetch_pool_items(self, kind: str, trade_date: date) -> list[dict[str, Any]]:
+        topic = _POOL_TOPICS[kind]
+        # 跌停池没有 fbt 字段，必须按 zdp 排序，否则上游返回 tc=15 但 pool=[]
+        sort = "zdp:asc" if kind == "dt" else "fbt:asc"
         payload = await self._get_json(
-            f"{self._ex}/getTopicZTPool",
+            f"{self._ex}/{topic}",
             {
                 "ut": ZT_POOL_UT,
                 "dpt": "wz.ztzt",
                 "Pageindex": "0",
                 "pagesize": "300",
-                "sort": "fbt:asc",
+                "sort": sort,
                 "date": trade_date.strftime("%Y%m%d"),
             },
-            endpoint="getTopicZTPool",
+            endpoint=topic,
         )
         data = (payload or {}).get("data")
         if data is None:
-            raise DataUnavailable(f"{trade_date} 涨停池无返回（可能非交易日或超 15 日回溯）")
-        pool = data.get("pool") or []
+            label = _POOL_LABELS[kind]
+            raise DataUnavailable(
+                f"{trade_date} {label}无返回（可能非交易日或超 15 日回溯）"
+            )
+        return list(data.get("pool") or [])
+
+    async def _fetch_pool(self, kind: str, trade_date: date):
+        items = await self._fetch_pool_items(kind, trade_date)
+        as_of = snapshot_as_of(trade_date, ZT_POOL_READY)
+        ingested = now_utc()
+        parser = {
+            "zt": self.parse_zt_stock,
+            "zb": self.parse_zb_stock,
+            "dt": self.parse_dt_stock,
+        }[kind]
+        return [
+            parser(item, trade_date=trade_date, as_of=as_of, ingested_at=ingested)
+            for item in items
+        ]
+
+    async def _fetch_sprint_pool(self) -> list[SprintStock]:
+        trade_date = now_cn().date()
+        payload = await self._get_json(
+            f"{self._ex}/getTopicQSPool",
+            {
+                "ut": ZT_POOL_UT,
+                "dpt": "wz.ztzt",
+                "Pageindex": "0",
+                "pagesize": "300",
+                "sort": "zdp:desc",
+                "date": trade_date.strftime("%Y%m%d"),
+            },
+            endpoint="getTopicQSPool",
+        )
+        data = (payload or {}).get("data")
+        if data is None:
+            raise DataUnavailable("强势股池无返回（非交易日 / 上游限流）")
         as_of = snapshot_as_of(trade_date, ZT_POOL_READY)
         ingested = now_utc()
         return [
-            self.parse_zt_stock(item, trade_date=trade_date, as_of=as_of, ingested_at=ingested)
-            for item in pool
+            self.parse_sprint_stock(
+                item, trade_date=trade_date, as_of=as_of, ingested_at=ingested
+            )
+            for item in (data.get("pool") or [])
         ]
 
     # --------------------------------------------------------------- 龙虎榜
@@ -428,46 +543,313 @@ class EastmoneyAdapter:
                 merged[item.code] = item
         return list(merged.values())
 
-    # ------------------------------------------------------------- 板块资金流
-    async def get_sector_flow(self) -> list[SectorFlow]:
+    async def get_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
+        """龙虎榜明细 + 买卖前五席位（3 张报表：明细 / 买入席位 / 卖出席位）。"""
         return await self._cache.get_or_set(
-            "sector_flow", self._snapshot_ttl, self._fetch_sector_flow
+            f"lhb_detail:{trade_date.isoformat()}",
+            self._snapshot_ttl,
+            lambda: self._fetch_lhb_detail(trade_date),
         )
 
-    async def _fetch_sector_flow(self) -> list[SectorFlow]:
+    async def _lhb_rows(self, report: str, trade_date: date, columns: str) -> list[dict]:
         payload = await self._get_json(
-            f"{self._base}/api/qt/clist/get",
+            f"{self._datacenter}/api/data/v1/get",
             {
-                "pn": "1",
-                "pz": "200",
-                "po": "1",
-                "np": "1",
-                "fltt": "2",
-                "invt": "2",
-                "fid": "f62",
-                "fs": "m:90+t:2",  # 行业板块
-                "fields": "f12,f14,f62,f184",
+                "reportName": report,
+                "columns": columns,
+                "filter": f"(TRADE_DATE='{trade_date.isoformat()}')",
+                "pageNumber": "1",
+                "pageSize": "500",
+                "source": "WEB",
+                "client": "WEB",
             },
-            endpoint="clist/get",
+            endpoint=f"datacenter/{report}",
         )
-        data = (payload or {}).get("data") or {}
-        diff = data.get("diff") or []
-        if isinstance(diff, dict):
-            diff = list(diff.values())
-        if not diff:
-            raise DataUnavailable("板块资金流无数据")
+        result = (payload or {}).get("result")
+        if result is None:
+            return []
+        return result.get("data") or []
+
+    async def _fetch_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
+        detail_rows = await self._lhb_rows(
+            "RPT_DAILYBILLBOARD_DETAILSNEW",
+            trade_date,
+            (
+                "SECURITY_CODE,SECURITY_NAME_ABBR,CLOSE_PRICE,CHANGE_RATE,TURNOVERRATE,"
+                "ACCUM_AMOUNT,BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,"
+                "EXPLANATION,SECURITY_TYPE_CODE"
+            ),
+        )
+        if not detail_rows:
+            raise DataUnavailable(f"{trade_date} 龙虎榜尚未公布或无数据")
+        buy_rows = await self._lhb_rows(
+            "RPT_BILLBOARD_DAILYDETAILSBUY",
+            trade_date,
+            "SECURITY_CODE,OPERATEDEPT_NAME,BUY,SELL,NET",
+        )
+        sell_rows = await self._lhb_rows(
+            "RPT_BILLBOARD_DAILYDETAILSSELL",
+            trade_date,
+            "SECURITY_CODE,OPERATEDEPT_NAME,BUY,SELL,NET",
+        )
+        as_of = snapshot_as_of(trade_date, dt_time(16, 0))
+        ingested = now_utc()
+        seats: dict[str, dict[str, list[LhbSeat]]] = {}
+        for side, rows in (("buy", buy_rows), ("sell", sell_rows)):
+            for row in rows:
+                code = normalize_code(str(row.get("SECURITY_CODE") or "").strip())
+                if not code:
+                    continue
+                try:
+                    seat = self._parse_lhb_seat(row, side=side)
+                except DataUnavailable:
+                    continue
+                seats.setdefault(code, {"buy": [], "sell": []})[side].append(seat)
+        merged: dict[str, LhbDetail] = {}
+        for row in detail_rows:
+            type_code = str(row.get("SECURITY_TYPE_CODE") or "058001001")
+            if not type_code.startswith("05800100"):
+                continue
+            item = self.parse_lhb_detail(
+                row,
+                trade_date=trade_date,
+                seats=seats.get(normalize_code(str(row.get("SECURITY_CODE") or ""))),
+                as_of=as_of,
+                ingested_at=ingested,
+            )
+            prev = merged.get(item.code)
+            if prev is None or abs(item.net_buy) > abs(prev.net_buy):
+                merged[item.code] = item
+        return list(merged.values())
+
+    @staticmethod
+    def _parse_lhb_seat(row: dict[str, Any], *, side: str) -> LhbSeat:
+        name = str(row.get("OPERATEDEPT_NAME") or "").strip()
+        if not name:
+            raise DataUnavailable(f"龙虎榜席位缺名称: {row!r}")
+        buy = _dec(row.get("BUY")) or Decimal(0)
+        sell = _dec(row.get("SELL")) or Decimal(0)
+        net = _dec(row.get("NET"))
+        if net is None:
+            net = buy - sell
+        lowered = name.replace(" ", "")
+        if "机构专用" in lowered:
+            seat_type = "inst"
+        elif "沪股通" in lowered or "深股通" in lowered or "香港中央结算" in lowered:
+            seat_type = "north"
+        else:
+            seat_type = "normal"
+        return LhbSeat(name=name, side=side, buy=buy, sell=sell, net=net, seat_type=seat_type)
+
+    @staticmethod
+    def parse_lhb_detail(
+        row: dict[str, Any],
+        *,
+        trade_date: date,
+        as_of: datetime,
+        ingested_at: datetime,
+        seats: dict[str, list[LhbSeat]] | None = None,
+    ) -> LhbDetail:
+        code = normalize_code(str(row.get("SECURITY_CODE") or "").strip())
+        if not code:
+            raise DataUnavailable(f"龙虎榜记录缺代码: {row!r}")
+        buy_amount = _dec(row.get("BILLBOARD_BUY_AMT")) or Decimal(0)
+        sell_amount = _dec(row.get("BILLBOARD_SELL_AMT")) or Decimal(0)
+        net = _dec(row.get("BILLBOARD_NET_AMT"))
+        seat_map = seats or {"buy": [], "sell": []}
+        buy_seats = seat_map.get("buy") or []
+        sell_seats = seat_map.get("sell") or []
+        return LhbDetail(
+            code=code,
+            name=str(row.get("SECURITY_NAME_ABBR") or ""),
+            trade_date=trade_date,
+            close_price=_dec(row.get("CLOSE_PRICE")) or Decimal(0),
+            change_pct=_ratio(row.get("CHANGE_RATE")),
+            turnover_rate=_ratio(row.get("TURNOVERRATE")),
+            accum_amount=_dec(row.get("ACCUM_AMOUNT")) or Decimal(0),
+            net_buy=net if net is not None else buy_amount - sell_amount,
+            buy_inst=sum((s.buy for s in buy_seats if s.seat_type == "inst"), Decimal(0)),
+            sell_inst=sum((s.sell for s in sell_seats if s.seat_type == "inst"), Decimal(0)),
+            reason=str(row.get("EXPLANATION") or ""),
+            seats_buy=tuple(buy_seats),
+            seats_sell=tuple(sell_seats),
+            as_of=as_of,
+            ingested_at=ingested_at,
+        )
+
+    # ------------------------------------------------------------- 板块资金流
+    async def get_sector_flow(self, kind: str = "industry") -> list[SectorFlow]:
+        """行业/概念板块资金流。分页拉全（上游每页最多 100），页间隔 0.9s 防掐。"""
+        if kind not in ("industry", "concept"):
+            raise InvalidArgument(f"未知板块类型: {kind}")
+        return await self._cache.get_or_set(
+            f"sector_flow:{kind}", self._snapshot_ttl, lambda: self._fetch_sector_flow(kind)
+        )
+
+    async def _fetch_sector_flow(self, kind: str) -> list[SectorFlow]:
+        fs = "m:90+t:2" if kind == "industry" else "m:90+t:3"
+        collected: list[dict] = []
+        total: int | None = None
+        for page in range(1, 6):  # 行业 ~86，概念 ~500
+            payload = await self._get_json(
+                f"{self._base}/api/qt/clist/get",
+                {
+                    "pn": str(page),
+                    "pz": "100",
+                    "po": "1",
+                    "np": "1",
+                    "fltt": "2",
+                    "invt": "2",
+                    "fid": "f62",
+                    "fs": fs,
+                    "fields": "f12,f14,f2,f3,f6,f8,f62,f104,f105,f184",
+                },
+                endpoint="clist/get",
+            )
+            data = (payload or {}).get("data") or {}
+            diff = data.get("diff") or []
+            if isinstance(diff, dict):
+                diff = list(diff.values())
+            if total is None:
+                total = _int(data.get("total")) or 0
+            if not diff:
+                break
+            collected.extend(diff)
+            if len(collected) >= total or len(diff) < 100:
+                break
+            await asyncio.sleep(0.9)
+        if not collected:
+            raise DataUnavailable(f"板块资金流无数据（kind={kind}）")
         now = now_cn()
+        ingested = now_utc()
         return [
             SectorFlow(
                 sector_code=str(row.get("f12") or ""),
                 sector_name=str(row.get("f14") or ""),
                 net_inflow=_dec(row.get("f62")) or Decimal(0),
-                level={"net_inflow_pct": str(_dec(row.get("f184")) or Decimal(0))},
+                level={
+                    "net_inflow_pct": str(_dec(row.get("f184")) or Decimal(0)),
+                    "limit_up_count": _int(row.get("f104")) or 0,
+                    "limit_down_count": _int(row.get("f105")) or 0,
+                },
+                kind=kind,
+                change_pct=_ratio(row.get("f3")),
+                turnover_pct=_ratio(row.get("f8")),
+                amount=_dec(row.get("f6")) or Decimal(0),
+                up_count=_int(row.get("f104")) or 0,
+                down_count=_int(row.get("f105")) or 0,
                 as_of=now,
-                ingested_at=now_utc(),
+                ingested_at=ingested,
             )
-            for row in diff
+            for row in collected
         ]
+
+    async def get_sector_members(self, sector_code: str) -> list[SectorMember]:
+        code = sector_code.upper().strip()
+        if not code.startswith("BK"):
+            raise InvalidArgument(f"板块代码应为 BKxxxx: {sector_code}")
+        return await self._cache.get_or_set(
+            f"sector_members:{code}", self._snapshot_ttl, lambda: self._fetch_sector_members(code)
+        )
+
+    async def _fetch_sector_members(self, sector_code: str) -> list[SectorMember]:
+        collected: list[dict] = []
+        page_size = 100  # 上游实测每页最多 100，pz 调大也无效
+        total: int | None = None
+        for page in range(1, 21):
+            payload = await self._get_json(
+                f"{self._base}/api/qt/clist/get",
+                {
+                    "pn": str(page),
+                    "pz": str(page_size),
+                    "po": "1",
+                    "np": "1",
+                    "fltt": "2",
+                    "invt": "2",
+                    "fid": "f3",
+                    "fs": f"b:{sector_code}",
+                    "fields": "f12,f14,f2,f3,f6,f8",
+                },
+                endpoint="clist/get",
+            )
+            data = (payload or {}).get("data") or {}
+            diff = data.get("diff") or []
+            if isinstance(diff, dict):
+                diff = list(diff.values())
+            if total is None:
+                total = _int(data.get("total")) or 0
+            if not diff:
+                break
+            collected.extend(diff)
+            if len(collected) >= total or len(diff) < page_size:
+                break
+            await asyncio.sleep(0.9)
+        members: list[SectorMember] = []
+        for row in collected:
+            raw_code = str(row.get("f12") or "").strip()
+            if not raw_code.isdigit():
+                continue
+            price = _dec(row.get("f2"))
+            members.append(
+                SectorMember(
+                    sector_code=sector_code,
+                    code=normalize_code(raw_code),
+                    name=str(row.get("f14") or ""),
+                    price=price if price is not None else Decimal(0),
+                    change_pct=_ratio(row.get("f3")),
+                    amount=_dec(row.get("f6")) or Decimal(0),
+                    turnover_pct=_ratio(row.get("f8")),
+                )
+            )
+        return members
+
+    async def get_sector_flow_history(
+        self, sector_code: str, days: int = 90
+    ) -> list[SectorFlowPoint]:
+        """板块资金流历史：必须走 fflow/daykline（板块 kline/get 的 f62 恒 0）。"""
+        code = sector_code.upper().strip()
+        if not code.startswith("BK"):
+            raise InvalidArgument(f"板块代码应为 BKxxxx: {sector_code}")
+        limit = max(1, min(int(days), 250))
+        payload = await self._get_json(
+            f"{self._his}/api/qt/stock/fflow/daykline/get",
+            {
+                "lmt": str(limit),
+                "klt": "101",
+                "secid": f"90.{code}",
+                "fields1": "f1,f2,f3,f7",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65",
+                "ut": "b2884a393a59ad64002292a3e90d46a5",
+            },
+            endpoint="fflow/daykline/get",
+        )
+        data = (payload or {}).get("data") or {}
+        klines = data.get("klines") or []
+        points: list[SectorFlowPoint] = []
+        for line in klines:
+            parts = str(line).split(",")
+            if len(parts) < 15:
+                continue
+            try:
+                trade_date = date.fromisoformat(parts[0])
+            except ValueError:
+                continue
+            points.append(
+                SectorFlowPoint(
+                    trade_date=trade_date,
+                    main_net=_dec(parts[1]) or Decimal(0),
+                    small_net=_dec(parts[2]) or Decimal(0),
+                    mid_net=_dec(parts[3]) or Decimal(0),
+                    big_net=_dec(parts[4]) or Decimal(0),
+                    super_net=_dec(parts[5]) or Decimal(0),
+                    main_pct=_ratio(parts[6]),
+                    close=_dec(parts[11]) or Decimal(0),
+                    change_pct=_ratio(parts[12]),
+                )
+            )
+        if not points:
+            raise DataUnavailable(f"{sector_code} 无板块资金流历史")
+        return points
 
     # ----------------------------------------------------------------- 资讯
     async def get_news(self, topic: str | None, since: datetime) -> list[News]:
@@ -569,6 +951,44 @@ class EastmoneyAdapter:
         )
 
     @staticmethod
+    def parse_ulist_quote(data: dict[str, Any], *, ingested_at: datetime) -> Quote:
+        """解析 `ulist.np/get` 的一行（字段编号与 stock/get 不同，见 ULIST_FIELDS）。"""
+        raw_code = str(data.get("f12") or "").strip()
+        if not raw_code.isdigit():
+            raise DataUnavailable(f"批量行情缺代码: {data.get('f12')!r}")
+        code = normalize_code(raw_code)
+        name = str(data.get("f14") or "").strip()
+        price = _dec(data.get("f2"))
+        prev_close = _dec(data.get("f18"))
+        if price is None or prev_close is None or price <= 0 or prev_close <= 0:
+            raise DataUnavailable(f"{code} 行情字段不完整（停牌或无现价）")
+        change_raw = _dec(data.get("f3"))
+        change_pct = (
+            (change_raw / Decimal(100)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            if change_raw is not None
+            else (price / prev_close - 1).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        )
+        limit_up, limit_down = limit_prices(prev_close, code, name)
+        volume_hands = _int(data.get("f5")) or 0
+        return Quote(
+            code=code,
+            name=name,
+            price=price,
+            change_pct=change_pct,
+            prev_close=prev_close,
+            limit_up=limit_up,
+            limit_down=limit_down,
+            volume=volume_hands * 100,
+            amount=_dec(data.get("f6")) or Decimal(0),
+            open=_dec(data.get("f17")),
+            high=_dec(data.get("f15")),
+            low=_dec(data.get("f16")),
+            as_of=_epoch_to_cn(data.get("f124")) or ingested_at,
+            ingested_at=ingested_at,
+            source="eastmoney_ulist",
+        )
+
+    @staticmethod
     def parse_ranking_item(row: dict[str, Any], *, ingested_at: datetime) -> RankingItem:
         """解析 `clist/get` 的一行（fltt=2 口径）。
 
@@ -646,17 +1066,126 @@ class EastmoneyAdapter:
             price = price / Decimal(1000)  # 该接口价格放大 1000 倍
         zdp = _dec(row.get("zdp"))
         hs = _dec(row.get("hs"))
+        board_count = _int(row.get("lbc")) or 1
+        seal_amount = _dec(row.get("fund")) or Decimal(0)
+        float_cap = _dec(row.get("ltsz"))
+        stat = row.get("zttj") or {}
+        stat_days = _int(stat.get("days")) if isinstance(stat, dict) else None
+        stat_ct = _int(stat.get("ct")) if isinstance(stat, dict) else None
         return ZtStock(
             code=code,
             name=str(row.get("n") or ""),
             first_limit_time=EastmoneyAdapter._pool_time(trade_date, row.get("fbt")),
             last_limit_time=EastmoneyAdapter._pool_time(trade_date, row.get("lbt")),
             break_count=_int(row.get("zbc")) or 0,
-            seal_amount=_dec(row.get("fund")) or Decimal(0),
+            seal_amount=seal_amount,
             turnover_pct=(hs / Decimal(100)) if hs is not None else Decimal(0),
-            limit_days=_int(row.get("lbc")) or 1,
+            limit_days=board_count,
             price=price,
             change_pct=(zdp / Decimal(100)) if zdp is not None else None,
+            sector=str(row.get("hybk") or "") or None,
+            board_count=board_count,
+            zt_stat=(
+                f"{stat_days}日{stat_ct}板"
+                if stat_days is not None and stat_ct is not None
+                else None
+            ),
+            seal_ratio=(
+                (seal_amount / float_cap).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                if float_cap and float_cap > 0
+                else None
+            ),
+            float_cap=float_cap,
+            amount=_dec(row.get("amount")),
+            as_of=as_of,
+            ingested_at=ingested_at,
+        )
+
+    @staticmethod
+    def parse_zb_stock(
+        row: dict[str, Any],
+        *,
+        trade_date: date,
+        as_of: datetime,
+        ingested_at: datetime,
+    ) -> ZbStock:
+        """炸板池（无 lbt / fund 字段）。"""
+        raw_code = str(row.get("c") or "").strip()
+        if not raw_code.isdigit():
+            raise DataUnavailable(f"炸板池记录缺代码: {row!r}")
+        code = normalize_code(raw_code)
+        price = _dec(row.get("p"))
+        if price is not None:
+            price = price / Decimal(1000)
+        zdp = _dec(row.get("zdp"))
+        hs = _dec(row.get("hs"))
+        return ZbStock(
+            code=code,
+            name=str(row.get("n") or ""),
+            first_limit_time=EastmoneyAdapter._pool_time(trade_date, row.get("fbt")),
+            break_count=_int(row.get("zbc")) or 0,
+            turnover_pct=(hs / Decimal(100)) if hs is not None else Decimal(0),
+            price=price,
+            change_pct=(zdp / Decimal(100)) if zdp is not None else None,
+            sector=str(row.get("hybk") or "") or None,
+            amount=_dec(row.get("amount")),
+            as_of=as_of,
+            ingested_at=ingested_at,
+        )
+
+    @staticmethod
+    def parse_dt_stock(
+        row: dict[str, Any],
+        *,
+        trade_date: date,
+        as_of: datetime,
+        ingested_at: datetime,
+    ) -> DtStock:
+        """跌停池（`days` 是连续跌停天数；无 fbt/lbt）。"""
+        raw_code = str(row.get("c") or "").strip()
+        if not raw_code.isdigit():
+            raise DataUnavailable(f"跌停池记录缺代码: {row!r}")
+        code = normalize_code(raw_code)
+        price = _dec(row.get("p"))
+        if price is not None:
+            price = price / Decimal(1000)
+        zdp = _dec(row.get("zdp"))
+        hs = _dec(row.get("hs"))
+        return DtStock(
+            code=code,
+            name=str(row.get("n") or ""),
+            days=_int(row.get("days")) or 1,
+            turnover_pct=(hs / Decimal(100)) if hs is not None else Decimal(0),
+            price=price,
+            change_pct=(zdp / Decimal(100)) if zdp is not None else None,
+            sector=str(row.get("hybk") or "") or None,
+            as_of=as_of,
+            ingested_at=ingested_at,
+        )
+
+    @staticmethod
+    def parse_sprint_stock(
+        row: dict[str, Any],
+        *,
+        trade_date: date,
+        as_of: datetime,
+        ingested_at: datetime,
+    ) -> SprintStock:
+        raw_code = str(row.get("c") or "").strip()
+        if not raw_code.isdigit():
+            raise DataUnavailable(f"强势股池记录缺代码: {row!r}")
+        code = normalize_code(raw_code)
+        price = _dec(row.get("p"))
+        if price is not None:
+            price = price / Decimal(1000)
+        zdp = _dec(row.get("zdp"))
+        hs = _dec(row.get("hs"))
+        return SprintStock(
+            code=code,
+            name=str(row.get("n") or ""),
+            price=price,
+            change_pct=(zdp / Decimal(100)) if zdp is not None else None,
+            turnover_pct=(hs / Decimal(100)) if hs is not None else None,
             sector=str(row.get("hybk") or "") or None,
             as_of=as_of,
             ingested_at=ingested_at,

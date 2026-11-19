@@ -175,6 +175,11 @@ class ZtStock:
     price: PRICE | None = None
     change_pct: RATIO | None = None
     sector: str | None = None
+    board_count: int | None = None      # 连板数（= lbc，与 limit_days 同源，语义更直观）
+    zt_stat: str | None = None          # "N日M板"
+    seal_ratio: RATIO | None = None     # 封单额 / 流通市值
+    float_cap: AMOUNT | None = None     # 流通市值
+    amount: AMOUNT | None = None        # 成交额
 
     def to_payload(self) -> dict:
         return {
@@ -186,8 +191,105 @@ class ZtStock:
             "seal_amount": str(self.seal_amount),
             "turnover_pct": str(self.turnover_pct),
             "limit_days": self.limit_days,
+            "board_count": self.board_count if self.board_count is not None else self.limit_days,
+            "zt_stat": self.zt_stat,
+            "seal_ratio": str(self.seal_ratio) if self.seal_ratio is not None else None,
+            "float_cap": str(self.float_cap) if self.float_cap is not None else None,
+            "amount": str(self.amount) if self.amount is not None else None,
             "price": _pt(self.price),
             "change_pct": str(self.change_pct) if self.change_pct is not None else None,
+            "sector": self.sector,
+            "as_of": self.as_of.isoformat(),
+            "ingested_at": self.ingested_at.isoformat(),
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ZbStock:
+    """炸板池个股（曾涨停但收盘未封住）。"""
+
+    code: str
+    name: str
+    first_limit_time: datetime | None
+    break_count: int
+    turnover_pct: RATIO
+    as_of: datetime
+    ingested_at: datetime
+    source: str = "eastmoney"
+    price: PRICE | None = None
+    change_pct: RATIO | None = None
+    sector: str | None = None
+    amount: AMOUNT | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "name": self.name,
+            "first_limit_time": self.first_limit_time.isoformat() if self.first_limit_time else None,
+            "break_count": self.break_count,
+            "turnover_pct": str(self.turnover_pct),
+            "price": _pt(self.price),
+            "change_pct": str(self.change_pct) if self.change_pct is not None else None,
+            "sector": self.sector,
+            "amount": str(self.amount) if self.amount is not None else None,
+            "as_of": self.as_of.isoformat(),
+            "ingested_at": self.ingested_at.isoformat(),
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DtStock:
+    """跌停池个股。`days` 是连续跌停天数。"""
+
+    code: str
+    name: str
+    days: int
+    turnover_pct: RATIO
+    as_of: datetime
+    ingested_at: datetime
+    source: str = "eastmoney"
+    price: PRICE | None = None
+    change_pct: RATIO | None = None
+    sector: str | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "name": self.name,
+            "days": self.days,
+            "turnover_pct": str(self.turnover_pct),
+            "price": _pt(self.price),
+            "change_pct": str(self.change_pct) if self.change_pct is not None else None,
+            "sector": self.sector,
+            "as_of": self.as_of.isoformat(),
+            "ingested_at": self.ingested_at.isoformat(),
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SprintStock:
+    """强势股池（涨幅居前的非涨停股，仅当日口径，上游不认历史日期）。"""
+
+    code: str
+    name: str
+    price: PRICE | None
+    change_pct: RATIO | None
+    turnover_pct: RATIO | None
+    as_of: datetime
+    ingested_at: datetime
+    source: str = "eastmoney"
+    sector: str | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "name": self.name,
+            "price": _pt(self.price),
+            "change_pct": str(self.change_pct) if self.change_pct is not None else None,
+            "turnover_pct": str(self.turnover_pct) if self.turnover_pct is not None else None,
             "sector": self.sector,
             "as_of": self.as_of.isoformat(),
             "ingested_at": self.ingested_at.isoformat(),
@@ -226,6 +328,70 @@ class DragonTiger:
 
 
 @dataclass(frozen=True, slots=True)
+class LhbSeat:
+    """龙虎榜席位（买/卖前五）。`seat_type` 用于快速筛机构/北向。"""
+
+    name: str
+    side: str               # buy / sell
+    buy: AMOUNT
+    sell: AMOUNT
+    net: AMOUNT
+    seat_type: str = "normal"   # inst / north / normal
+
+    def to_payload(self) -> dict:
+        return {
+            "name": self.name,
+            "side": self.side,
+            "buy": str(self.buy),
+            "sell": str(self.sell),
+            "net": str(self.net),
+            "seat_type": self.seat_type,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class LhbDetail:
+    """个股龙虎榜明细（含买卖席位），比 `DragonTiger` 多席位与换手/成交额。"""
+
+    code: str
+    name: str
+    trade_date: date
+    close_price: PRICE
+    change_pct: RATIO
+    turnover_rate: RATIO
+    accum_amount: AMOUNT
+    net_buy: AMOUNT
+    buy_inst: AMOUNT
+    sell_inst: AMOUNT
+    reason: str
+    as_of: datetime
+    ingested_at: datetime
+    source: str = "eastmoney"
+    seats_buy: tuple[LhbSeat, ...] = ()
+    seats_sell: tuple[LhbSeat, ...] = ()
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "name": self.name,
+            "trade_date": self.trade_date.isoformat(),
+            "close_price": _pt(self.close_price),
+            "change_pct": str(self.change_pct),
+            "turnover_rate": str(self.turnover_rate),
+            "accum_amount": str(self.accum_amount),
+            "net_buy": str(self.net_buy),
+            "buy_inst": str(self.buy_inst),
+            "sell_inst": str(self.sell_inst),
+            "reason": self.reason,
+            "seats_buy": [seat.to_payload() for seat in self.seats_buy],
+            "seats_sell": [seat.to_payload() for seat in self.seats_sell],
+            "as_of": self.as_of.isoformat(),
+            "ingested_at": self.ingested_at.isoformat(),
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class SectorFlow:
     """板块资金流 + 水位。"""
 
@@ -236,16 +402,80 @@ class SectorFlow:
     as_of: datetime | None = None
     ingested_at: datetime | None = None
     source: str = "eastmoney"
+    kind: str = "industry"              # industry / concept
+    change_pct: RATIO = Decimal(0)
+    turnover_pct: RATIO = Decimal(0)
+    amount: AMOUNT = Decimal(0)
+    up_count: int = 0
+    down_count: int = 0
 
     def to_payload(self) -> dict:
         return {
             "sector_code": self.sector_code,
             "sector_name": self.sector_name,
+            "kind": self.kind,
             "net_inflow": str(self.net_inflow),
+            "change_pct": str(self.change_pct),
+            "turnover_pct": str(self.turnover_pct),
+            "amount": str(self.amount),
+            "up_count": self.up_count,
+            "down_count": self.down_count,
             "level": self.level,
             "as_of": self.as_of.isoformat() if self.as_of else None,
             "ingested_at": self.ingested_at.isoformat() if self.ingested_at else None,
             "source": self.source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SectorMember:
+    """板块成分股（东财 b:BKxxxx）。"""
+
+    sector_code: str
+    code: str
+    name: str
+    price: PRICE
+    change_pct: RATIO
+    amount: AMOUNT
+    turnover_pct: RATIO
+
+    def to_payload(self) -> dict:
+        return {
+            "sector_code": self.sector_code,
+            "code": self.code,
+            "name": self.name,
+            "price": _pt(self.price),
+            "change_pct": str(self.change_pct),
+            "amount": str(self.amount),
+            "turnover_pct": str(self.turnover_pct),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SectorFlowPoint:
+    """板块资金流历史（fflow/daykline）。"""
+
+    trade_date: date
+    main_net: AMOUNT
+    main_pct: RATIO
+    small_net: AMOUNT
+    mid_net: AMOUNT
+    big_net: AMOUNT
+    super_net: AMOUNT
+    close: PRICE
+    change_pct: RATIO
+
+    def to_payload(self) -> dict:
+        return {
+            "trade_date": self.trade_date.isoformat(),
+            "main_net": str(self.main_net),
+            "main_pct": str(self.main_pct),
+            "small_net": str(self.small_net),
+            "mid_net": str(self.mid_net),
+            "big_net": str(self.big_net),
+            "super_net": str(self.super_net),
+            "close": _pt(self.close),
+            "change_pct": str(self.change_pct),
         }
 
 

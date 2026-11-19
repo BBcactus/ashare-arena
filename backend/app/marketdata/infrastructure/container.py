@@ -10,8 +10,20 @@ import httpx
 from app.core.config import Settings
 from app.marketdata.application.get_quote import GetDepth, GetIndexKline, GetKline, GetQuote
 from app.marketdata.application.get_ranking import GetRanking
-from app.marketdata.application.get_snapshot import GetDragonTiger, GetSectorFlow, GetZtPool
+from app.marketdata.application.get_snapshot import (
+    GetDragonTiger,
+    GetDtPool,
+    GetLhbDetail,
+    GetSectorFlow,
+    GetSectorFlowHistory,
+    GetSectorMembers,
+    GetSprintPool,
+    GetZbPool,
+    GetZtPool,
+)
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter, EastmoneyCalendarAdapter
+from app.marketdata.infrastructure.fallback import FallbackQuotePort
+from app.marketdata.infrastructure.sina import SinaSectorAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
@@ -30,13 +42,21 @@ class MarketDataContainer:
         self.tencent: TencentAdapter | None = None
         self.calendar: EastmoneyCalendarAdapter | None = None
 
+        self.quote_port: FallbackQuotePort | None = None
+        self.sina: SinaSectorAdapter | None = None
         self.get_quote: GetQuote | None = None
         self.get_depth: GetDepth | None = None
         self.get_kline: GetKline | None = None
         self.get_index_kline: GetIndexKline | None = None
         self.get_zt_pool: GetZtPool | None = None
+        self.get_zb_pool: GetZbPool | None = None
+        self.get_dt_pool: GetDtPool | None = None
+        self.get_sprint_pool: GetSprintPool | None = None
         self.get_dragon_tiger: GetDragonTiger | None = None
         self.get_sector_flow: GetSectorFlow | None = None
+        self.get_sector_members: GetSectorMembers | None = None
+        self.get_sector_flow_history: GetSectorFlowHistory | None = None
+        self.get_lhb_detail: GetLhbDetail | None = None
         self.get_ranking: GetRanking | None = None
 
     async def start(self) -> None:
@@ -49,7 +69,18 @@ class MarketDataContainer:
             keepalive_expiry=30.0,
         )
         transport = httpx.AsyncHTTPTransport(retries=1, limits=limits)
-        self._client = httpx.AsyncClient(transport=transport)
+        self._client = httpx.AsyncClient(
+            transport=transport,
+            headers={
+                # 东财对裸 python 客户端会直接断连（龙头战法实测），带上浏览器指纹更稳
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+                ),
+                "Referer": "https://quote.eastmoney.com/",
+                "Accept": "*/*",
+            },
+        )
         self.eastmoney = EastmoneyAdapter(
             self._client,
             base_url=s.eastmoney_base,
@@ -70,13 +101,23 @@ class MarketDataContainer:
         )
         self.calendar = EastmoneyCalendarAdapter(self.eastmoney, cache=self.cache)
 
-        self.get_quote = GetQuote(self.eastmoney)
+        self.sina = SinaSectorAdapter(
+            self._client, raw_store=self.raw_store, cache=self.cache, timeout=s.http_timeout
+        )
+        self.quote_port = FallbackQuotePort(self.eastmoney, self.tencent)
+        self.get_quote = GetQuote(self.quote_port)
         self.get_depth = GetDepth(self.tencent)
         self.get_kline = GetKline(self.eastmoney)
         self.get_index_kline = GetIndexKline(self.eastmoney)
         self.get_zt_pool = GetZtPool(self.eastmoney, self.calendar)
+        self.get_zb_pool = GetZbPool(self.eastmoney, self.calendar)
+        self.get_dt_pool = GetDtPool(self.eastmoney, self.calendar)
+        self.get_sprint_pool = GetSprintPool(self.eastmoney)
         self.get_dragon_tiger = GetDragonTiger(self.eastmoney, self.calendar)
-        self.get_sector_flow = GetSectorFlow(self.eastmoney)
+        self.get_sector_flow = GetSectorFlow(self.eastmoney, fallback=self.sina)
+        self.get_sector_members = GetSectorMembers(self.eastmoney)
+        self.get_sector_flow_history = GetSectorFlowHistory(self.eastmoney)
+        self.get_lhb_detail = GetLhbDetail(self.eastmoney, self.calendar)
         self.get_ranking = GetRanking(self.eastmoney)
 
     async def stop(self) -> None:

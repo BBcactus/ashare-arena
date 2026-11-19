@@ -12,7 +12,7 @@ from decimal import Decimal
 
 import httpx
 
-from app.marketdata.domain.models import Depth, DepthLevel
+from app.marketdata.domain.models import Depth, DepthLevel, Quote
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
 from app.shared.kernel.errors import DataUnavailable
@@ -82,6 +82,101 @@ class TencentAdapter:
         text = resp.content.decode("gbk", errors="replace")
         await self._save_raw(symbol, text)
         return self.parse_depth(text, code=code)
+
+    async def get_quote(self, code: str) -> Quote:
+        """单只实时行情（东财不可用时的兜底源）。"""
+        c = normalize_code(code)
+        return await self._cache.get_or_set(
+            f"tq:{c}", 3.0, lambda: self._fetch_quote(c)
+        )
+
+    async def get_quotes(self, codes: list[str]) -> dict[str, Quote]:
+        """批量行情：腾讯单请求最多 ~50 只，超出自动分批。"""
+        normalized = list(dict.fromkeys(normalize_code(c) for c in codes if normalize_code(c)))
+        if not normalized:
+            return {}
+        result: dict[str, Quote] = {}
+        for start in range(0, len(normalized), 50):
+            chunk = normalized[start : start + 50]
+            result.update(await self._fetch_quotes_chunk(chunk))
+        if not result:
+            raise DataUnavailable(f"腾讯批量行情无数据: {normalized[:5]}…")
+        return result
+
+    async def _fetch_quotes_chunk(self, codes: list[str]) -> dict[str, Quote]:
+        symbols = ",".join(tencent_symbol(c) for c in codes)
+        try:
+            resp = await self._client.get(
+                f"{TENCENT_BASE}{symbols}",
+                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
+                timeout=self._timeout,
+            )
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise DataUnavailable(f"腾讯批量行情请求失败: {symbols}（{exc}）") from exc
+        text = resp.content.decode("gbk", errors="replace")
+        await self._save_raw(symbols, text)
+        ingested = now_utc()
+        result: dict[str, Quote] = {}
+        for line in text.split(";"):
+            if '="' not in line:
+                continue
+            try:
+                quote = self.parse_quote(line, ingested_at=ingested)
+            except DataUnavailable:
+                continue
+            result[quote.code] = quote
+        return result
+
+    async def _fetch_quote(self, code: str) -> Quote:
+        quotes = await self._fetch_quotes_chunk([code])
+        quote = quotes.get(normalize_code(code))
+        if quote is None:
+            raise DataUnavailable(f"腾讯行情无 {code} 数据")
+        return quote
+
+    @staticmethod
+    def parse_quote(text: str, *, ingested_at: datetime | None = None) -> Quote:
+        """解析腾讯 `v_sh600000="1~浦发银行~600000~10.70~10.57~..."`。"""
+        if '="' not in text:
+            raise DataUnavailable("腾讯行情返回格式异常")
+        body = text.split('=\"', 1)[1].rstrip('\";')
+        parts = body.split("~")
+        if len(parts) < 39:
+            raise DataUnavailable(f"腾讯行情字段不足（{len(parts)}）")
+        code = normalize_code(parts[2])
+        price = _dec(parts[3])
+        prev_close = _dec(parts[4])
+        if price is None or prev_close is None or price <= 0 or prev_close <= 0:
+            raise DataUnavailable(f"腾讯行情无有效价格: {code}")
+        change_pct = _dec(parts[32])
+        if change_pct is None:
+            change_pct = (price / prev_close - 1) * 100
+        amount_wan = _dec(parts[37]) or Decimal(0)
+        raw_volume = _dec(parts[6]) or Decimal(0)
+        # 腾讯 f6 单位：主板/创业/北交是「手」，科创板（688）直接是「股」
+        volume = int(raw_volume) if code.startswith("68") else int(raw_volume) * 100
+        ts = TencentAdapter._parse_ts(parts[30]) if len(parts) > 30 else None
+        from app.shared.kernel.trading_rules import limit_prices  # 局部导入避免循环
+
+        limit_up, limit_down = limit_prices(prev_close, code, parts[1])
+        return Quote(
+            code=code,
+            name=parts[1].strip(),
+            price=price,
+            change_pct=(change_pct / Decimal(100)).quantize(Decimal("0.0001")),
+            prev_close=prev_close,
+            limit_up=limit_up,
+            limit_down=limit_down,
+            volume=volume,
+            amount=amount_wan * Decimal(10000),
+            open=_dec(parts[5]),
+            high=_dec(parts[33]),
+            low=_dec(parts[34]),
+            as_of=ts or (ingested_at or now_utc()),
+            ingested_at=ingested_at or now_utc(),
+            source="tencent",
+        )
 
     async def _save_raw(self, symbol: str, text: str) -> None:
         if self._raw is None:

@@ -77,15 +77,51 @@ async def get_limit_up_pool(request: Request, trade_date: DateQuery = None):
     return api_ok(result.to_dict())
 
 
+@router.get("/limit-down-pool")
+async def get_limit_down_pool(request: Request, trade_date: DateQuery = None):
+    result = await _container(request).get_dt_pool.execute(trade_date)
+    return api_ok(result.to_dict())
+
+
+@router.get("/broken-board-pool")
+async def get_broken_board_pool(request: Request, trade_date: DateQuery = None):
+    result = await _container(request).get_zb_pool.execute(trade_date)
+    return api_ok(result.to_dict())
+
+
+@router.get("/sprint-pool")
+async def get_sprint_pool(request: Request):
+    result = await _container(request).get_sprint_pool.execute()
+    return api_ok(result.to_dict())
+
+
 @router.get("/dragon-tiger")
 async def get_dragon_tiger(request: Request, trade_date: DateQuery = None):
     result = await _container(request).get_dragon_tiger.execute(trade_date)
     return api_ok(result.to_dict())
 
 
+@router.get("/dragon-tiger/detail")
+async def get_dragon_tiger_detail(request: Request, trade_date: DateQuery = None):
+    result = await _container(request).get_lhb_detail.execute(trade_date)
+    return api_ok(result.to_dict())
+
+
 @router.get("/sector-flow")
-async def get_sector_flow(request: Request):
-    result = await _container(request).get_sector_flow.execute()
+async def get_sector_flow(request: Request, kind: str = "industry"):
+    result = await _container(request).get_sector_flow.execute(kind)
+    return api_ok(result.to_dict())
+
+
+@router.get("/sector/{sector_code}/members")
+async def get_sector_members(sector_code: str, request: Request):
+    result = await _container(request).get_sector_members.execute(sector_code)
+    return api_ok(result.to_dict())
+
+
+@router.get("/sector/{sector_code}/flow-history")
+async def get_sector_flow_history(sector_code: str, request: Request, days: int = 90):
+    result = await _container(request).get_sector_flow_history.execute(sector_code, days)
     return api_ok(result.to_dict())
 
 

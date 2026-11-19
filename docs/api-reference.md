@@ -26,10 +26,18 @@
 |---|---|---|
 | GET | `/market/quote/{code}` | 现价/涨跌/五档/昨收/涨跌停价 |
 | GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m） |
-| GET | `/market/limit-up-pool?date=` | 涨停池（盘前=昨日最终，盘后=当日） |
-| GET | `/market/dragon-tiger?date=` | 龙虎榜（16:00 后才有当日） |
-| GET | `/market/sector-flow` | 板块资金流/水位 |
+| GET | `/market/limit-up-pool?date=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值 |
+| GET | `/market/broken-board-pool?date=` | 炸板池（炸板次数/首次封板时间） |
+| GET | `/market/limit-down-pool?date=` | 跌停池（含连续跌停天数） |
+| GET | `/market/sprint-pool` | 强势股池（涨幅 ≥7%，**不可回查历史**） |
+| GET | `/market/dragon-tiger?date=` | 龙虎榜榜单（16:00 后才有当日） |
+| GET | `/market/dragon-tiger/detail?date=` | 龙虎榜买入/卖出各五席位 + 机构/北向分类 |
+| GET | `/market/sector-flow?kind=industry\|concept` | 板块资金流/水位（东财不可用时行业自动降级新浪，缺主力净流入） |
+| GET | `/market/sector/{sector_code}/members` | 板块成分股（`BK0475` 这类板块代码） |
+| GET | `/market/sector/{sector_code}/flow-history?days=90` | 板块主力净流入历史（日线） |
 | GET | `/market/news?keyword=&topic=` | 资讯（财联社落库） |
+
+> 日期参数统一用 `?date=YYYY-MM-DD`（内部别名 `date`，写 `trade_date` 会被忽略）。
 
 ### 自选（watchlist，前端「自选」栏）
 

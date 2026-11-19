@@ -11,11 +11,17 @@ from typing import Protocol, runtime_checkable
 from app.marketdata.domain.models import (
     Depth,
     DragonTiger,
+    DtStock,
     Kline,
+    LhbDetail,
     News,
     Quote,
     RankingItem,
     SectorFlow,
+    SectorFlowPoint,
+    SectorMember,
+    SprintStock,
+    ZbStock,
     ZtStock,
 )
 from app.shared.infra.calendar import TradingCalendar
@@ -65,9 +71,23 @@ class MarketSnapshotPort(Protocol):
 
     async def get_zt_pool(self, trade_date: date) -> list[ZtStock]: ...
 
+    async def get_zb_pool(self, trade_date: date) -> list[ZbStock]: ...
+
+    async def get_dt_pool(self, trade_date: date) -> list[DtStock]: ...
+
+    async def get_sprint_pool(self) -> list[SprintStock]: ...
+
     async def get_dragon_tiger(self, trade_date: date) -> list[DragonTiger]: ...
 
-    async def get_sector_flow(self) -> list[SectorFlow]: ...
+    async def get_lhb_detail(self, trade_date: date) -> list[LhbDetail]: ...
+
+    async def get_sector_flow(self, kind: str = "industry") -> list[SectorFlow]: ...
+
+    async def get_sector_members(self, sector_code: str) -> list[SectorMember]: ...
+
+    async def get_sector_flow_history(
+        self, sector_code: str, days: int = 90
+    ) -> list[SectorFlowPoint]: ...
 
 
 @runtime_checkable

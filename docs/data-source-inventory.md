@@ -15,7 +15,13 @@
 
 | 用途 | 接口 | 备注 |
 |---|---|---|
-| 涨停 / 炸板 / 跌停池 | `push2ex.eastmoney.com/getTopicZTPool` / `getTopicZBPool` / `getTopicDTPool` | `date=YYYYMMDD` 可回溯，但**只能回约 15 个交易日** |
+| 涨停 / 炸板 / 跌停池 | `push2ex.eastmoney.com/getTopicZTPool` / `getTopicZBPool` / `getTopicDTPool` | `date=YYYYMMDD` 可回溯，但**只能回约 15 个交易日**；跌停池必须 `sort=zdp:asc`，否则返回空池 |
+| 强势股池 | `push2ex.eastmoney.com/getTopicQSPool` | `sort=zdp:desc`，date 必传但**不认历史**，只能实时抓 |
+| 龙虎榜榜单 | `datacenter-web.eastmoney.com/api/data/v1/get` `RPT_DAILYBILLBOARD_DETAILSNEW` | `filter=(TRADE_DATE='YYYY-MM-DD')`，pageSize 上限 500 |
+| 龙虎榜买卖席位 | 同上报 `RPT_BILLBOARD_DAILYDETAILSBUY` / `...SELL` | 每只各 5 席，含机构专用/沪深股通分类依据 |
+| 板块主力净流入历史 | `push2his.eastmoney.com/api/qt/stock/fflow/daykline/get` | **板块 `kline/get` 的 f62 恒 0**，历史资金流必须走 fflow |
+| 行业板块兜底 | `vip.stock.finance.sina.com.cn/q/view/newSinaHy.php?param=block` | GBK；有涨跌幅/成交额/领涨股，**无主力净流入、无概念板块** |
+| 个股行情兜底 | `qt.gtimg.cn/q=sh600000,sz000001` | GBK；单请求 ≤50 只；**科创板 f6 单位是股，其余是手** |
 | 个股日/周/月/分钟 K 线 | `push2his.eastmoney.com/api/qt/stock/kline/get` | `klt` 1/5/15/30/60/101/102/103，`fqt=1` 前复权 |
 | 个股分时 | `push2his.eastmoney.com/api/qt/stock/trends2/get` | `ndays=1` 121 点、`ndays=5` 五日，含均价线 |
 | 实时行情 / 板块排行 | `push2.eastmoney.com/api/qt/clist/get` / `ulist.np/get` | 行业 `m:90+t:2`、概念 `m:90+t:3`、地域 `m:90+t:1` |
@@ -102,3 +108,7 @@
 7. **概念板块是重叠标签**，占比只在同 `kind` 内归一；申万 `sw1/sw2` 才互斥。
 8. **集合竞价硬窗口** 09:25–09:30，起来晚于 09:31 当天不补（宁缺毋滥）。
 9. **DB timestamptz 带时区**，与本地 naive 时间相减会 `TypeError`，统一 `_naive_local()`。
+10. **`push2` 与 `push2ex`/`push2his` 是不同网关**：2026-11-19 实测 `push2`（clist/stock/ulist）会整体返回空响应（本机 IP 被限流，curl 同样失败），而 `push2ex`（池子）与 `push2his`（K 线/资金流）正常。因此行情与行业板块都做了兜底：东财 → 腾讯行情 / 新浪行业。
+11. **ulist 与 stock/get 字段编号不同**：批量行情 `ulist.np/get` 用 `f2,f3,f5,f6,f8,f12,f14,f15,f16,f17,f18,f124`，直接套 `stock/get` 的 `f43,f44...` 会全空。
+12. **板块成分股每页硬上限 100**：`clist?fs=b:BK0475&pz=200` 实际返回 100 条，必须按 `total` 翻页（否则只存到前 100 只）。
+13. **请求头**：东财对裸 `python-httpx` 客户端会直接断连，必须带浏览器 `User-Agent` + `Referer`。

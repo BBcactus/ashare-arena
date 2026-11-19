@@ -17,10 +17,10 @@ class MarketDataMarketAdapter:
         self._container = container
 
     async def quote(self, code: str) -> QuoteView:
-        eastmoney = self._container.eastmoney
-        if eastmoney is None:
+        port = self._container.quote_port or self._container.eastmoney
+        if port is None:
             raise DataUnavailable("行情适配器尚未启动")
-        quote = await eastmoney.get_quote(code)
+        quote = await port.get_quote(code)
         if quote.price <= 0:
             raise DataUnavailable(f"{code} 最新价为 0（停牌 / 未开盘 / 数据源异常）")
         if quote.prev_close <= 0:
@@ -40,10 +40,10 @@ class MarketDataMarketAdapter:
         )
 
     async def quotes(self, codes: list[str]) -> dict[str, QuoteView]:
-        eastmoney = self._container.eastmoney
-        if eastmoney is None or not codes:
+        port = self._container.quote_port or self._container.eastmoney
+        if port is None or not codes:
             return {}
-        raw = await eastmoney.get_quotes(codes)
+        raw = await port.get_quotes(codes)
         result: dict[str, QuoteView] = {}
         for code, quote in raw.items():
             if quote.price <= 0 or quote.prev_close <= 0:

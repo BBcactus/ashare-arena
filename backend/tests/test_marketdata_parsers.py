@@ -198,3 +198,133 @@ def test_tool_result_serializes_decimals_and_dates():
     assert result["fact"]["trade_date"] == "2026-11-18"
     assert result["as_of"].startswith("2026-11-18T15:30")
     assert jsonable(Decimal("1.5")) == "1.5"
+
+
+# ---------------------------------------------------------------- 龙头战法口径补齐
+def test_parse_zt_stock_keeps_lianban_and_seal_ratio():
+    row = {
+        "c": "002242",
+        "n": "九阳股份",
+        "p": 31210,          # ÷1000
+        "zdp": 10.01,
+        "lbc": 3,
+        "fbt": 92500,
+        "lbt": 144757,
+        "fund": 64486788.0,
+        "ltsz": 23774705156.25,
+        "zbc": 13,
+        "hs": 23.74,
+        "amount": 5129187840.0,
+        "hybk": "家电",
+        "zttj": {"days": 3, "ct": 2},
+    }
+    stock = EastmoneyAdapter.parse_zt_stock(
+        row, trade_date=date(2026, 11, 19), as_of=INGESTED, ingested_at=INGESTED
+    )
+    assert stock.price == Decimal("31.21")
+    assert stock.board_count == 3
+    assert stock.zt_stat == "3日2板"
+    assert stock.seal_ratio == Decimal("0.0027")
+    assert stock.float_cap == Decimal("23774705156.25")
+    assert stock.to_payload()["board_count"] == 3
+
+
+def test_parse_zb_and_dt_and_sprint():
+    zb = EastmoneyAdapter.parse_zb_stock(
+        {"c": "000889", "n": "中嘉博创", "p": 3580, "zdp": 5.91, "hs": 26.15, "zbc": 12, "fbt": 92500},
+        trade_date=date(2026, 11, 19),
+        as_of=INGESTED,
+        ingested_at=INGESTED,
+    )
+    assert zb.price == Decimal("3.58")
+    assert zb.break_count == 12
+    assert zb.turnover_pct == Decimal("0.2615")
+
+    dt = EastmoneyAdapter.parse_dt_stock(
+        {"c": "301010", "n": "晶雪节能", "p": 19920, "zdp": -20.0, "hs": 17.17, "days": 2},
+        trade_date=date(2026, 11, 19),
+        as_of=INGESTED,
+        ingested_at=INGESTED,
+    )
+    assert dt.days == 2
+    assert dt.price == Decimal("19.92")
+
+    sp = EastmoneyAdapter.parse_sprint_stock(
+        {"c": "600000", "n": "浦发银行", "p": 10700, "zdp": 7.5, "hs": 3.2},
+        trade_date=date(2026, 11, 19),
+        as_of=INGESTED,
+        ingested_at=INGESTED,
+    )
+    assert sp.change_pct == Decimal("0.075")
+    assert sp.turnover_pct == Decimal("0.032")
+
+
+def test_parse_ulist_quote_uses_ulist_field_numbers():
+    quote = EastmoneyAdapter.parse_ulist_quote(
+        {
+            "f2": 10.70,
+            "f3": 1.23,
+            "f5": 123456,   # 手
+            "f6": 130000000.0,
+            "f12": "600000",
+            "f14": "浦发银行",
+            "f15": 10.80,
+            "f16": 10.50,
+            "f17": 10.55,
+            "f18": 10.57,
+            "f124": 1763541600,
+        },
+        ingested_at=INGESTED,
+    )
+    assert quote.code == "600000"
+    assert quote.price == Decimal("10.70")
+    assert quote.change_pct == Decimal("0.0123")
+    assert quote.volume == 12345600
+    assert quote.limit_up == Decimal("11.63")
+
+
+def test_parse_lhb_detail_marks_institution_and_north():
+    seats = {
+        "buy": [
+            EastmoneyAdapter._parse_lhb_seat(
+                {"OPERATEDEPT_NAME": "机构专用", "BUY": 50000000, "SELL": 0, "NET": 50000000},
+                side="buy",
+            ),
+            EastmoneyAdapter._parse_lhb_seat(
+                {"OPERATEDEPT_NAME": "沪股通专用", "BUY": 20000000, "SELL": 0, "NET": 20000000},
+                side="buy",
+            ),
+        ],
+        "sell": [
+            EastmoneyAdapter._parse_lhb_seat(
+                {"OPERATEDEPT_NAME": "机构专用", "BUY": 0, "SELL": 10000000, "NET": -10000000},
+                side="sell",
+            ),
+        ],
+    }
+    detail = EastmoneyAdapter.parse_lhb_detail(
+        {
+            "SECURITY_CODE": "600000",
+            "SECURITY_NAME_ABBR": "浦发银行",
+            "CLOSE_PRICE": 10.7,
+            "CHANGE_RATE": 9.98,
+            "TURNOVERRATE": 5.12,
+            "ACCUM_AMOUNT": 1300000000.0,
+            "BILLBOARD_BUY_AMT": 70000000,
+            "BILLBOARD_SELL_AMT": 10000000,
+            "BILLBOARD_NET_AMT": 60000000,
+            "EXPLANATION": "日涨幅偏离值达7%",
+        },
+        trade_date=date(2026, 11, 18),
+        as_of=INGESTED,
+        ingested_at=INGESTED,
+        seats=seats,
+    )
+    assert detail.code == "600000"
+    assert detail.change_pct == Decimal("0.0998")
+    assert detail.turnover_rate == Decimal("0.0512")
+    assert detail.net_buy == Decimal(60000000)
+    assert detail.buy_inst == Decimal(50000000)
+    assert detail.sell_inst == Decimal(10000000)
+    assert [seat.seat_type for seat in detail.seats_buy] == ["inst", "north"]
+    assert len(detail.to_payload()["seats_sell"]) == 1

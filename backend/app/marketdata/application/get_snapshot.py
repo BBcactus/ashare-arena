@@ -14,8 +14,18 @@ from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import DRAGON_TIGER_READY, ZT_POOL_READY, now_cn, snapshot_as_of
 
+_POOL_META = {
+    "zt": ("涨停池", "东财 push2ex getTopicZTPool"),
+    "zb": ("炸板池", "东财 push2ex getTopicZBPool"),
+    "dt": ("跌停池", "东财 push2ex getTopicDTPool"),
+}
 
-class GetZtPool:
+
+class _PoolBase:
+    """三池共用骨架：时点解析 + gap 上报（跌停池无 fbt，解析器各自处理）。"""
+
+    kind: str = "zt"
+
     def __init__(
         self,
         port: MarketSnapshotPort,
@@ -24,27 +34,33 @@ class GetZtPool:
         self._port = port
         self._calendar = calendar
 
+    async def _fetch(self, trade_date: date):
+        if self.kind == "zt":
+            return await self._port.get_zt_pool(trade_date)
+        if self.kind == "zb":
+            return await self._port.get_zb_pool(trade_date)
+        return await self._port.get_dt_pool(trade_date)
+
     async def execute(
         self, trade_date: date | None = None, *, now: datetime | None = None
     ) -> ToolResult:
+        label, source = _POOL_META[self.kind]
         resolved = await resolve_trade_date(
             self._calendar,
             ready_at=ZT_POOL_READY,
-            label="涨停池",
+            label=label,
             explicit=trade_date,
             now=now,
         )
         as_of = snapshot_as_of(resolved.trade_date, ZT_POOL_READY, now=now)
         try:
-            stocks = await self._port.get_zt_pool(resolved.trade_date)
+            stocks = await self._fetch(resolved.trade_date)
         except DataUnavailable as exc:
-            return missing(
-                str(exc), evidence="东财 push2ex getTopicZTPool", as_of=as_of
-            )
+            return missing(str(exc), evidence=source, as_of=as_of)
         if not stocks:
             return missing(
-                f"{resolved.trade_date} 涨停池为空（非交易日 / 数据源未返回）",
-                evidence="东财 push2ex getTopicZTPool",
+                f"{resolved.trade_date} {label}为空（非交易日 / 数据源未返回）",
+                evidence=source,
                 as_of=as_of,
             )
         return ok(
@@ -55,7 +71,44 @@ class GetZtPool:
                 "stocks": [stock.to_payload() for stock in stocks],
                 "notes": list(resolved.notes),
             },
-            evidence="东财 push2ex getTopicZTPool（价格 p 字段 ÷1000，连板数 lbc）",
+            evidence=source + "（价格 p 字段 ÷1000；比例字段已转 ratio）",
+            as_of=as_of,
+        )
+
+
+class GetZtPool(_PoolBase):
+    kind = "zt"
+
+
+class GetZbPool(_PoolBase):
+    kind = "zb"
+
+
+class GetDtPool(_PoolBase):
+    kind = "dt"
+
+
+class GetSprintPool:
+    """强势股池：上游只认当日（`date` 必传但不认历史），不参与历史时点解析。"""
+
+    def __init__(self, port: MarketSnapshotPort) -> None:
+        self._port = port
+
+    async def execute(self, *, now: datetime | None = None) -> ToolResult:
+        as_of = now or now_cn()
+        try:
+            stocks = await self._port.get_sprint_pool()
+        except DataUnavailable as exc:
+            return missing(str(exc), evidence="东财 push2ex getTopicQSPool", as_of=as_of)
+        return ok(
+            {
+                "trade_date": as_of.date().isoformat(),
+                "is_final": False,
+                "count": len(stocks),
+                "stocks": [stock.to_payload() for stock in stocks],
+                "notes": ["强势股池上游只认当日口径，不能回查历史"],
+            },
+            evidence="东财 push2ex getTopicQSPool",
             as_of=as_of,
         )
 
@@ -101,19 +154,139 @@ class GetDragonTiger:
 
 
 class GetSectorFlow:
-    def __init__(self, port: MarketSnapshotPort) -> None:
-        self._port = port
+    """行业 / 概念板块资金流（分页拉全，带涨跌家数与换手）。"""
 
-    async def execute(self) -> ToolResult:
+    def __init__(self, port: MarketSnapshotPort, *, fallback=None) -> None:
+        self._port = port
+        self._fallback = fallback
+
+    async def execute(self, kind: str = "industry") -> ToolResult:
+        degraded: str | None = None
         try:
-            flows = await self._port.get_sector_flow()
+            flows = await self._port.get_sector_flow(kind)
         except DataUnavailable as exc:
-            return missing(str(exc), evidence="东财 push2 clist/get 板块资金流")
+            if self._fallback is None:
+                return missing(str(exc), evidence="东财 push2 clist/get 板块资金流")
+            degraded = str(exc)
+            try:
+                flows = await self._fallback.get_sector_flow(kind)
+            except DataUnavailable as fb_exc:
+                return missing(
+                    f"{exc}；备用源亦失败：{fb_exc}",
+                    evidence="东财 push2 clist/get + 新浪 newSinaHy",
+                )
         if not flows:
             return missing("板块资金流为空", evidence="东财 push2 clist/get 板块资金流")
         as_of = max((flow.as_of for flow in flows if flow.as_of), default=now_cn())
+        source = flows[0].source
+        notes = (
+            [f"主源降级：{degraded}", "备用源无主力净流入字段（level.gap=net_inflow_missing）"]
+            if degraded
+            else []
+        )
         return ok(
-            {"count": len(flows), "sectors": [flow.to_payload() for flow in flows]},
-            evidence="东财 push2 clist/get f62 主力净流入",
+            {
+                "kind": kind,
+                "count": len(flows),
+                "sectors": [flow.to_payload() for flow in flows],
+                "notes": notes,
+            },
+            evidence=(
+                "东财 push2 clist/get（f62 主力净流入 / f104 涨停家数）"
+                if source == "eastmoney"
+                else "新浪 newSinaHy 行业板块（降级源）"
+            ),
+            as_of=as_of,
+        )
+
+
+class GetSectorMembers:
+    def __init__(self, port: MarketSnapshotPort) -> None:
+        self._port = port
+
+    async def execute(self, sector_code: str) -> ToolResult:
+        try:
+            members = await self._port.get_sector_members(sector_code)
+        except DataUnavailable as exc:
+            return missing(str(exc), evidence="东财 push2 clist/get b:BKxxxx")
+        if not members:
+            return missing(f"{sector_code} 无成分股", evidence="东财 push2 clist/get b:BKxxxx")
+        return ok(
+            {
+                "sector_code": sector_code.upper(),
+                "count": len(members),
+                "members": [m.to_payload() for m in members],
+            },
+            evidence="东财 push2 clist/get fs=b:BKxxxx（逐页全量）",
+            as_of=now_cn(),
+        )
+
+
+class GetSectorFlowHistory:
+    def __init__(self, port: MarketSnapshotPort) -> None:
+        self._port = port
+
+    async def execute(self, sector_code: str, days: int = 90) -> ToolResult:
+        try:
+            points = await self._port.get_sector_flow_history(sector_code, days)
+        except DataUnavailable as exc:
+            return missing(str(exc), evidence="东财 push2his fflow/daykline/get")
+        if not points:
+            return missing(f"{sector_code} 无资金流历史", evidence="东财 push2his fflow/daykline/get")
+        return ok(
+            {
+                "sector_code": sector_code.upper(),
+                "count": len(points),
+                "points": [p.to_payload() for p in points],
+            },
+            evidence="东财 push2his fflow/daykline/get（板块 kline/get 的 f62 恒 0）",
+            as_of=now_cn(),
+        )
+
+
+class GetLhbDetail:
+    """龙虎榜明细 + 买卖前五席位（机构/北向已标注 seat_type）。"""
+
+    def __init__(
+        self,
+        port: MarketSnapshotPort,
+        calendar: TradingCalendarPort | None = None,
+    ) -> None:
+        self._port = port
+        self._calendar = calendar
+
+    async def execute(
+        self, trade_date: date | None = None, *, now: datetime | None = None
+    ) -> ToolResult:
+        resolved = await resolve_trade_date(
+            self._calendar,
+            ready_at=DRAGON_TIGER_READY,
+            label="龙虎榜",
+            explicit=trade_date,
+            now=now,
+        )
+        as_of = snapshot_as_of(resolved.trade_date, DRAGON_TIGER_READY, now=now)
+        try:
+            details = await self._port.get_lhb_detail(resolved.trade_date)
+        except DataUnavailable as exc:
+            return missing(str(exc), evidence="东财 datacenter 龙虎榜 3 报表", as_of=as_of)
+        if not details:
+            return missing(
+                f"{resolved.trade_date} 龙虎榜为空（未公布 / 无上榜股）",
+                evidence="东财 datacenter 龙虎榜 3 报表",
+                as_of=as_of,
+            )
+        return ok(
+            {
+                "trade_date": resolved.trade_date.isoformat(),
+                "is_final": resolved.is_final,
+                "count": len(details),
+                "stocks": [detail.to_payload() for detail in details],
+                "notes": list(resolved.notes),
+            },
+            evidence=(
+                "东财 datacenter RPT_DAILYBILLBOARD_DETAILSNEW + "
+                "RPT_BILLBOARD_DAILYDETAILSBUY/SELL（席位前五）"
+            ),
             as_of=as_of,
         )

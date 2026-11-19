@@ -85,6 +85,18 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：照搬「龙头战法」数据能力（读接口层，2026-11-19）
+
+目标：把 longtou 项目已验证的数据源与解析口径搬进 `marketdata`，个股/涨停池/指数/龙虎榜+席位/板块全打通。
+
+- 个股行情：`EastmoneyAdapter.get_quotes` 改用正确的 ulist 字段组（`ULIST_FIELDS`），失败自动降级单只并发；新增 `TencentAdapter.get_quote/get_quotes`（70 字段行情，单请求 ≤50 只）与 `FallbackQuotePort`（东财 → 腾讯整调用级兜底，结果 `source` 标真实来源）；撮合取价同样走组合端口，东财被限流时交易不断。
+- 涨停/炸板/跌停/强势股：`_PoolBase` 统一池子用例，新增 `GET /market/broken-board-pool|limit-down-pool|sprint-pool`；`ZtStock` 补 `board_count/zt_stat/seal_ratio/float_cap/amount`，`ZbStock`/`DtStock`/`SprintStock` 三种新模型。跌停池 `sort=zdp:asc` 的坑已固化在适配器里。
+- 龙虎榜 + 席位：新增 `GET /market/dragon-tiger/detail?date=`，拉 3 张报表（榜单 + 买入席位 + 卖出席位），`seat_type` 分类 `inst/north/normal`，聚合 `buy_inst/sell_inst` 与买卖各五席。
+- 板块：`SectorFlow` 补 `kind/change_pct/turnover_pct/amount/up_count/down_count`，行业/概念分页（每页 0.9s）拉全；新增 `GET /market/sector/{code}/members`（按 total 翻页，避开每页 100 上限）与 `GET /market/sector/{code}/flow-history?days=90`（走 `fflow/daykline`，因为板块 `kline/get` 的 f62 恒 0）；行业板块新增新浪 `newSinaHy` 兜底（明确标注 `net_inflow_missing`）。
+- 指数：`index_kline` 表与 `GET /market/index/{code}/kline` 已有，历史回填脚本 `backend/scripts/import_longtou.sh` 可一次灌全量。
+- 验证：后端单测 **102 passed**（新增 `test_marketdata_fallbacks.py`：腾讯主板/科创量纲、新浪解析、主备切换）+ `ruff` 全绿；真机冒烟：涨停池 23 / 炸板 24 / 跌停 68 / 强势股 94、龙虎榜 82 只含席位、板块资金流历史 20 天、东财 push2 被封时行情与行业板块自动降级。
+- 未搬（后续）：指数/日线/分钟线/封单/涨停原因/题材/申万/情绪的**落库与调度**（当前是读接口层，`Sync*` 用例与定时任务未建）。
+
 ### ✅ 已落地：trading 交易闭环（切片 B，2026-11-19）
 
 - `backend/app/trading/domain/`：`models`（Account/Position/Order/Trade/LedgerEntry/T1Roll + 冻结望远镜法 `frozen_target`）、`matching`（盘口闸门 `book_gap`、价格笼子 `price_cage`、逐档吃单 `plan_fills`、按累计成交额计费的 `fee_delta`）、`ports`（`TradingRepository` / `MarketReadPort`）
