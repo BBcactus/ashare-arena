@@ -119,6 +119,7 @@
 
 ### 采集入库（Sync）
 
-- CLI：`cd backend && .venv/Scripts/python -m scripts.sync_marketdata --what pools,lhb,sector,index [--date YYYY-MM-DD] [--index sh,sz,cyb,kc50,bj50,hs300]`
+- CLI：`cd backend && .venv/Scripts/python -m scripts.sync_marketdata --what pools,lhb,sector,sector-flow,members,index [--date YYYY-MM-DD] [--board BK0475] [--index sh,sz,cyb,kc50,bj50,hs300]`
+- 板块资金流回填：`--what sector-flow` 走 `fflow/daykline`（每板 90 天），板块清单默认取本地 `sector_daily` 并只保留 `BKxxxx`（申万 801xxx 在 `sector_daily` 里但东财不认）。
 - 用例：`marketdata/application/sync.py`（`SyncPools / SyncSectorDaily / SyncIndexKline / SyncLhb`），端口 `SyncRepository`，实现 `infrastructure/sync_repository.py`。
 - 指数全历史：东财 `kline/get` 按 `end` 向前翻页（单次上限 2000）→ 腾讯 `fqkline/get`（约 640 根）→ 新浪（1023 根）。

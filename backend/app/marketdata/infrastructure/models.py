@@ -231,6 +231,42 @@ class SectorDaily(Base):
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class SectorFlowDaily(Base):
+    """板块资金流日线（对应 longtou 的 board_flow：fflow/daykline 口径）。
+
+    与 `sector_daily`（水位/占比口径，来自 clist 当日快照）互补：这里按天存主力/超大/大/中/小单，
+    可以回溯历史，`sector_daily` 只能从当日快照攒。
+    """
+
+    __tablename__ = "sector_flow_daily"
+    __table_args__ = (Index("ix_sector_flow_daily_date", "trade_date"),)
+
+    board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    main_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    main_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    small_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    mid_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    big_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    super_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    close: Mapped[Decimal | None] = mapped_column(PRICE)
+    change_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default="eastmoney")
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class SectorMember(Base):
+    """板块成分股（概念板块是重叠标签，一只股票可属多个板块）。"""
+
+    __tablename__ = "sector_member"
+
+    board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    board_name: Mapped[str | None] = mapped_column(TEXT)
+    weight: Mapped[Decimal | None] = mapped_column(RATIO)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
 class News(Base):
     """资讯。id 带来源前缀（cls-/wscn-/ths-/em-），必须定时落库（源站会翻页丢失）。"""
 

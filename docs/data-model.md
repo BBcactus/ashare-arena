@@ -99,6 +99,36 @@ share_delta     Decimal(7,4)
 UNIQUE(board_code, kind, trade_date)
 ```
 
+### sector_flow_daily（板块资金流日线，回溯用）
+
+```
+board_code      text
+trade_date      date
+main_net        Decimal(18,2)   -- 主力净流入（超大+大单）
+main_pct        Decimal(7,4)    -- 主力净占比
+small_net/mid_net/big_net/super_net  Decimal(18,2)
+close           Decimal(10,3)
+change_pct      Decimal(7,4)
+source          text            -- eastmoney
+PK(board_code, trade_date)
+```
+
+> 与 `sector_daily` 的区别：`sector_daily` 是「当日快照 + 占比/水位」口径，只能从当天开始攒；
+> `sector_flow_daily` 来自 `fflow/daykline`，可按板块回补最近 90 天。
+
+### sector_member（板块成分股）
+
+```
+board_code      text
+code            text
+board_name      text
+weight          Decimal(7,4)    -- 暂无权重，留空
+ingested_at     timestamptz
+PK(board_code, code)
+```
+
+> 概念板块是重叠标签，一只股票可属多个板块；成分股整板「先删后插」，避免退出的股票残留。
+
 ### news（资讯，财联社/华尔街见闻/同花顺/东财）
 ```
 id              text PK     -- 前缀 cls-/wscn-/ths-/em-

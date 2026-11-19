@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import date
 
 from app.marketdata.domain.models import (
@@ -18,7 +19,7 @@ from app.marketdata.domain.models import (
     ZtStock,
 )
 from app.marketdata.domain.ports import KlinePort, MarketSnapshotPort, SyncRepository
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn, now_utc, trade_date_of
 
@@ -157,5 +158,125 @@ class SyncLhb:
         return ok(
             {"trade_date": target.isoformat(), "records": records, "seats": seats},
             evidence="东财 datacenter 龙虎榜 3 报表",
+            as_of=ingested_at,
+        )
+
+
+class SyncSectorFlowHistory:
+    """回填板块资金流历史（fflow/daykline，每板块最多 90 天）。
+
+    板块清单默认取本地 `sector_daily` 已有的 board_code —— 这样即使 push2 clist 被限流
+    （拿不到当日板块榜），也能用历史清单继续回填资金流。
+    """
+
+    def __init__(self, port: MarketSnapshotPort, repo: SyncRepository) -> None:
+        self._port = port
+        self._repo = repo
+
+    async def execute(
+        self,
+        *,
+        board_codes: list[str] | None = None,
+        kind: str | None = None,
+        days: int = 90,
+        concurrency: int = 2,
+        pause_seconds: float = 0.25,
+        max_errors: int = 30,
+    ) -> ToolResult:
+        ingested_at = now_utc()
+        codes = board_codes or await self._repo.list_sector_codes(kind)
+        if board_codes is None:
+            # 申万代码（801010）走的是 swsresearch，不是东财 BKxxxx，本地清单里要排除
+            codes = [code for code in codes if code.upper().startswith("BK")]
+        if not codes:
+            return missing("本地没有板块清单，先跑一次 --what sector 或传入 --board", as_of=ingested_at)
+        sem = asyncio.Semaphore(max(1, concurrency))
+        gaps: list[str] = []
+
+        stopped = False
+
+        async def one(code: str) -> int:
+            nonlocal stopped
+            async with sem:
+                if stopped:
+                    return 0
+                try:
+                    points = await self._port.get_sector_flow_history(code, days)
+                except (DataUnavailable, InvalidArgument) as exc:
+                    gaps.append(f"{code}: {exc}")
+                    if len(gaps) >= max_errors:
+                        stopped = True
+                    return 0
+                finally:
+                    # 东财 fflow 并发稍高就整段断连（Server disconnected），必须限速
+                    await asyncio.sleep(pause_seconds)
+                return await self._repo.upsert_sector_flow(code, points, ingested_at=ingested_at)
+
+        written = await asyncio.gather(*(one(code) for code in codes))
+        total = sum(written)
+        if total == 0:
+            return missing("；".join(gaps) or "无资金流数据", as_of=ingested_at)
+        await self._repo.commit()
+        return ok(
+            {
+                "boards": len(codes),
+                "rows": total,
+                "gaps": gaps[:5],
+                "gap_count": len(gaps),
+                "stopped": stopped,
+            },
+            evidence="东财 push2his fflow/daykline",
+            as_of=ingested_at,
+        )
+
+
+class SyncSectorMembers:
+    """刷新板块成分股（clist `fs=b:BKxxxx`，每页硬上限 100，按 total 翻页）。"""
+
+    def __init__(self, port: MarketSnapshotPort, repo: SyncRepository) -> None:
+        self._port = port
+        self._repo = repo
+
+    async def execute(
+        self,
+        *,
+        board_codes: list[str] | None = None,
+        kind: str | None = None,
+        concurrency: int = 2,
+    ) -> ToolResult:
+        ingested_at = now_utc()
+        codes = board_codes or await self._repo.list_sector_codes(kind)
+        if board_codes is None:
+            codes = [code for code in codes if code.upper().startswith("BK")]
+        if not codes:
+            return missing("本地没有板块清单，先跑一次 --what sector 或传入 --board", as_of=ingested_at)
+        sem = asyncio.Semaphore(max(1, concurrency))
+        gaps: list[str] = []
+        boards = 0
+
+        async def one(code: str) -> int:
+            nonlocal boards
+            async with sem:
+                try:
+                    members = await self._port.get_sector_members(code)
+                except (DataUnavailable, InvalidArgument) as exc:
+                    gaps.append(f"{code}: {exc}")
+                    return 0
+                if not members:
+                    gaps.append(f"{code}: 空成分")
+                    return 0
+                boards += 1
+                return await self._repo.replace_sector_members(
+                    code, None, [m.code for m in members], ingested_at=ingested_at
+                )
+
+        written = await asyncio.gather(*(one(code) for code in codes))
+        total = sum(written)
+        if total == 0:
+            return missing("；".join(gaps) or "无成分股数据", as_of=ingested_at)
+        await self._repo.commit()
+        return ok(
+            {"boards": boards, "rows": total, "gaps": gaps[:5], "gap_count": len(gaps)},
+            evidence="东财 push2 clist/get（fs=b:BKxxxx）",
             as_of=ingested_at,
         )

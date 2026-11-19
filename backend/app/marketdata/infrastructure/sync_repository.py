@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +21,7 @@ from app.marketdata.domain.models import (
     Kline,
     LhbDetail,
     SectorFlow,
+    SectorFlowPoint,
     ZbStock,
     ZtStock,
 )
@@ -29,12 +30,15 @@ from app.marketdata.infrastructure.models import (
     IndexKline,
     LhbRecord,
     SectorDaily,
+    SectorFlowDaily,
+    SectorMember,
     ZbPool,
     ZtPool,
 )
 from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
 )
+from app.shared.kernel.trading_rules import normalize_code
 
 _POOL_TABLES = {"zt": ZtPool, "zb": ZbPool, "dt": DtPool}
 
@@ -190,6 +194,79 @@ class SqlSyncRepository:
             )
             await self._session.execute(stmt)
         return len(rows)
+
+    async def upsert_sector_flow(
+        self,
+        board_code,
+        points: Sequence[SectorFlowPoint],
+        *,
+        ingested_at: datetime,
+    ) -> int:
+        rows = [
+            {
+                "board_code": board_code,
+                "trade_date": point.trade_date,
+                "main_net": point.main_net,
+                "main_pct": point.main_pct,
+                "small_net": point.small_net,
+                "mid_net": point.mid_net,
+                "big_net": point.big_net,
+                "super_net": point.super_net,
+                "close": point.close,
+                "change_pct": point.change_pct,
+                "source": "eastmoney",
+                "ingested_at": ingested_at,
+            }
+            for point in points
+        ]
+        if not rows:
+            return 0
+        for chunk in _chunks(rows):
+            stmt = insert(SectorFlowDaily).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[SectorFlowDaily.board_code, SectorFlowDaily.trade_date],
+                set_={
+                    col: getattr(stmt.excluded, col)
+                    for col in rows[0]
+                    if col not in ("board_code", "trade_date")
+                },
+            )
+            await self._session.execute(stmt)
+        return len(rows)
+
+    async def replace_sector_members(
+        self,
+        board_code,
+        board_name: str | None,
+        codes: Sequence[str],
+        *,
+        ingested_at: datetime,
+    ) -> int:
+        await self._session.execute(
+            delete(SectorMember).where(SectorMember.board_code == board_code)
+        )
+        rows = [
+            {
+                "board_code": board_code,
+                "code": normalize_code(code),
+                "board_name": board_name,
+                "weight": None,
+                "ingested_at": ingested_at,
+            }
+            for code in codes
+        ]
+        if not rows:
+            return 0
+        for chunk in _chunks(rows):
+            await self._session.execute(insert(SectorMember).values(chunk))
+        return len(rows)
+
+    async def list_sector_codes(self, kind: str | None = None) -> list[str]:
+        stmt = select(SectorDaily.board_code).distinct()
+        if kind:
+            stmt = stmt.where(SectorDaily.kind == kind)
+        result = await self._session.execute(stmt.order_by(SectorDaily.board_code))
+        return [row[0] for row in result.all()]
 
     async def replace_lhb(
         self,

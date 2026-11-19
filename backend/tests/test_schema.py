@@ -29,6 +29,8 @@ EXPECTED_TABLES = {
     "zb_pool",
     "dt_pool",
     "sector_daily",
+    "sector_flow_daily",
+    "sector_member",
     "news",
     "lhb_record",
     "lhb_seat",

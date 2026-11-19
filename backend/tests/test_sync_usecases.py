@@ -1,0 +1,101 @@
+"""落库用例单测（假端口 + 假仓储，不连库）。"""
+from __future__ import annotations
+
+from datetime import date
+
+import pytest
+
+from app.marketdata.application.sync import SyncSectorFlowHistory, SyncSectorMembers
+from app.marketdata.domain.models import SectorFlowPoint, SectorMember
+from app.shared.kernel.errors import DataUnavailable
+
+
+class _SnapPort:
+    def __init__(self, *, flow=None, members=None, fail_boards=()):
+        self._flow = flow or []
+        self._members = members or []
+        self._fail = set(fail_boards)
+
+    async def get_sector_flow_history(self, code, days=90):
+        if code in self._fail:
+            raise DataUnavailable(f"{code} boom")
+        return self._flow
+
+    async def get_sector_members(self, code):
+        if code in self._fail:
+            raise DataUnavailable(f"{code} boom")
+        return self._members
+
+
+class _Repo:
+    def __init__(self, codes):
+        self._codes = codes
+        self.flows: dict[str, int] = {}
+        self.members: dict[str, list[str]] = {}
+        self.commits = 0
+
+    async def list_sector_codes(self, kind=None):
+        return list(self._codes)
+
+    async def upsert_sector_flow(self, board_code, points, *, ingested_at):
+        self.flows[board_code] = len(points)
+        return len(points)
+
+    async def replace_sector_members(self, board_code, board_name, codes, *, ingested_at):
+        self.members[board_code] = list(codes)
+        return len(codes)
+
+    async def commit(self):
+        self.commits += 1
+
+
+def _point(day: date) -> SectorFlowPoint:
+    return SectorFlowPoint(
+        trade_date=day,
+        main_net=1,
+        main_pct=0.01,
+        small_net=0,
+        mid_net=0,
+        big_net=0,
+        super_net=0,
+        close=1,
+        change_pct=0.01,
+    )
+
+
+@pytest.mark.asyncio
+async def test_sector_flow_history_backfills_listed_boards():
+    repo = _Repo(["BK0475", "BK0816"])
+    port = _SnapPort(flow=[_point(date(2026, 11, 18)), _point(date(2026, 11, 19))])
+    result = await SyncSectorFlowHistory(port, repo).execute()
+    assert result.fact["boards"] == 2
+    assert result.fact["rows"] == 4
+    assert repo.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_sector_flow_history_reports_gap_when_all_fail():
+    repo = _Repo(["BK0475"])
+    port = _SnapPort(fail_boards={"BK0475"})
+    result = await SyncSectorFlowHistory(port, repo).execute()
+    assert result.fact is None
+    assert "BK0475" in result.gap
+    assert repo.commits == 0
+
+
+@pytest.mark.asyncio
+async def test_sector_members_replaces_codes():
+    repo = _Repo(["BK0475"])
+    port = _SnapPort(
+        members=[
+            SectorMember(
+                sector_code="BK0475", code="600000", name="浦发银行", price=10, change_pct=0.01, amount=1, turnover_pct=0.01
+            ),
+            SectorMember(
+                sector_code="BK0475", code="600036", name="招商银行", price=20, change_pct=0.01, amount=1, turnover_pct=0.01
+            ),
+        ]
+    )
+    result = await SyncSectorMembers(port, repo).execute()
+    assert result.fact["rows"] == 2
+    assert repo.members["BK0475"] == ["600000", "600036"]
