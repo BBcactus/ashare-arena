@@ -25,6 +25,7 @@ from app.shared.kernel.time import is_continuous_trading, now_cn, trade_date_of
 from app.system.domain.pulse_rules import (
     MAX_SECTOR_EVENTS,
     Signal,
+    dec,
     pool_signals,
     position_signals,
     sector_signals,
@@ -50,6 +51,7 @@ class PulseResult:
     ran: bool = False
     skipped: str = ""
     counts: dict[str, int] = field(default_factory=dict)
+    marked: int = 0  # 本轮按行情刷新 last_price 的持仓数
     gaps: list[str] = field(default_factory=list)
     as_of: datetime | None = None
 
@@ -58,6 +60,7 @@ class PulseResult:
             "ran": self.ran,
             "skipped": self.skipped or None,
             "counts": dict(self.counts),
+            "marked": self.marked,
             "gaps": list(self.gaps),
             "as_of": self.as_of.isoformat() if self.as_of else None,
         }
@@ -94,6 +97,8 @@ class PulseEngine:
             positions = await self._positions()
             if positions:
                 quotes = await self._quotes([p["code"] for p in positions])
+                # 先把当日价写回持仓：熔断/净值/排行榜看 last_price，不能停在「上次成交价」
+                result.marked = await self._mark_to_market(quotes)
                 signals, gaps = position_signals(positions, quotes, day)
                 result.gaps.extend(gaps)
                 await self._publish(publisher, signals, as_of, result)
@@ -200,6 +205,27 @@ class PulseEngine:
                         }
                     )
         return out
+
+    async def _mark_to_market(self, quotes: dict[str, dict]) -> int:
+        """按最新行情刷新持仓 `last_price`（缺价就跳过，不拿 0 顶）。"""
+        if not quotes:
+            return 0
+        marked = 0
+        async with self.trading.repo_scope() as repo:
+            for account in await repo.list_accounts():
+                for pos in await repo.list_positions(account.id):
+                    row = quotes.get(pos.code)
+                    if not row:
+                        continue
+                    price = dec(row.get("price"))
+                    if price <= 0 or price == pos.last_price:
+                        continue
+                    pos.last_price = price
+                    await repo.save_position(pos)
+                    marked += 1
+            if marked:
+                await repo.commit()
+        return marked
 
     async def _quotes(self, codes: list[str]) -> dict[str, dict]:
         codes = sorted({code for code in codes if code})

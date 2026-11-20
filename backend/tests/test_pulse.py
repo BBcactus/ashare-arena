@@ -135,6 +135,12 @@ class FakeRepo:
     async def list_positions(self, account_id):
         return self._positions
 
+    async def save_position(self, position) -> None:
+        pass
+
+    async def commit(self) -> None:
+        pass
+
 
 class FakeRepoScope:
     def __init__(self, positions) -> None:
@@ -181,7 +187,9 @@ def test_pulse_publishes_and_dedupes_within_a_day():
         sectors=[{"sector_code": "BK1", "sector_name": "机器人", "change_pct": "0.05", "net_inflow": "1e8"}],
         quotes=[{"code": "600000", "price": "9.0"}],
     )
-    positions = [SimpleNamespace(code="600000", qty_total=100, cost_price=Decimal(10))]
+    positions = [SimpleNamespace(
+        code="600000", qty_total=100, cost_price=Decimal(10), last_price=Decimal(10)
+    )]
     engine = PulseEngine(
         market, FakeRepoScope(positions), publisher_factory=_factory(publisher)
     )
@@ -203,3 +211,22 @@ def test_pulse_publishes_and_dedupes_within_a_day():
 def test_pulse_force_ignores_session_gate():
     engine = PulseEngine(_market(), FakeRepoScope([]), publisher_factory=_factory(FakePublisher()))
     assert asyncio.run(engine.execute(now=AFTER_HOURS, force=True)).ran is True
+
+
+def test_pulse_marks_positions_to_market() -> None:
+    """巡检把当日行情写回 last_price；缺价的持仓不动（不拿 0 顶）。"""
+    held = SimpleNamespace(
+        code="600000", qty_total=100, cost_price=Decimal(10), last_price=Decimal(10)
+    )
+    missing = SimpleNamespace(
+        code="000001", qty_total=200, cost_price=Decimal(12), last_price=Decimal(12)
+    )
+    engine = PulseEngine(
+        _market(quotes=[{"code": "600000", "price": 10.87}]),
+        FakeRepoScope([held, missing]),
+        publisher_factory=_factory(FakePublisher()),
+    )
+    result = asyncio.run(engine.execute(now=INTRADAY, force=True))
+    assert result.marked == 1
+    assert held.last_price == Decimal("10.87")
+    assert missing.last_price == Decimal(12)

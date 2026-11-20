@@ -98,3 +98,13 @@ available_cash = cash − frozen_cash
 4. **ledger 是 append-only**：只 insert 不改删，改错靠冲正行（负数对冲），不物理删。
 5. **四表同事务**：trade + position + ledger + capital_account 缺一即账实不符。
 6. **成本含费**：`avg_cost = (旧成本×旧量 + 价格×量 + 费用) / 新量`。
+
+## 十、持仓 mark-to-market（已落地）
+
+- `position.last_price` 的语义是「最近一次估值价」，不再只是「上次成交价」：
+  盘中巡检（pulse，默认 300s）每轮用批量行情把有价的持仓写回，缺价保持原值并记 gap，
+  **不拿 0 顶**。
+- 价格没变化就不写库（避免每轮空转更新），本轮刷新条数记在 `PulseResult.marked`。
+- 影响面：净值 `equity = cash + Σ(qty_total × last_price)`、浮盈、日亏损熔断基准、排行榜收益率，
+  都以它为输入；因此熔断与排行的时效从「上次成交」提升到「巡检周期」。
+- 仍未做：盘后收盘价回写（收盘后应以当日收盘价定格）、停牌/退市的估值规则。
