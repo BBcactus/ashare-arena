@@ -77,3 +77,18 @@ export interface SendDirectiveResult {
   event_id: number;
   woken_agents: number[];
 }
+
+export type ActivityKind = "wake" | "note" | "plan" | "agenda";
+
+export interface ActivityItem {
+  kind: ActivityKind;
+  /** ISO 时间（后端已转 +08:00） */
+  at: string;
+  title: string;
+  detail: Record<string, unknown>;
+}
+
+export interface ActivityFact {
+  items: ActivityItem[];
+  count: number;
+}

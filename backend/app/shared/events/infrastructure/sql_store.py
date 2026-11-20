@@ -318,6 +318,17 @@ class SqlEventStore:
 
     # ---------------------------------------------------------------- 运行账
 
+    async def list_runs(self, agent_id: int, limit: int = 50) -> list[RunRecord]:
+        rows = (
+            await self.session.execute(
+                select(RunRecordRow)
+                .where(RunRecordRow.agent_id == agent_id)
+                .order_by(RunRecordRow.id.desc())
+                .limit(limit)
+            )
+        ).scalars()
+        return [_run(row) for row in rows]
+
     async def open_run(
         self,
         *,

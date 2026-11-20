@@ -112,6 +112,16 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：对话页活动流（切片 I，2026-11-20）
+
+> 对话只有「我说它答」，看不到 agent 自己干了什么。活动流把 run_record / note / plan / agenda 合成一条时间线，owner 一眼看到「它被什么唤醒、醒来做了什么」。
+
+- **后端**：`GET /api/v1/activity?limit=50`（`app/agent/application/activity.py`）—— 合并唤醒运行账（含 `origin`/`access`/`outcome`）、笔记、计划、议程，按时间倒序；只读聚合，无副作用；时间统一转 `+08:00`。
+- **新增端口方法**：`EventStorePort.list_runs(agent_id, limit)`。
+- **前端**：`components/chat/activity-panel.tsx`（按 kind 上不同图标、`held（只读）` 标出降权会话、`line-clamp-2` 摘要不铺 JSON）；`ChatPage` 改为 Tabs「对话 / 活动」，活动 tab 带条数徽标，15s 轮询（对话仍是 3s）。
+- **验证**：`pytest` **228 passed**（新增活动流排序用例）；真库 `GET /activity` 返回 `wake:11~14`（`origin=rule access=held outcome=acted`）；`npm run typecheck` + `npm run build` 通过。
+- **与规范的差距**：没有分页游标（一次最多 200 条）；活动流没做筛选（按 kind/时间）；agent 的 `tool_call` 级细粒度调用链还没落库（会话事件表尚未建）。
+
 ### ✅ 已落地：盘中巡检 pulse（切片 H，2026-11-20）
 
 > 「创建-订阅-唤醒」闭环的**事件生产端**：在此之前唤醒事件只能靠人手动发。巡检把市场异动变成事实事件，agent 才真的会被市场叫醒。

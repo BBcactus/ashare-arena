@@ -85,6 +85,7 @@ agent 的回复由本地 listener / CLI 回灌。前端 3s 轮询消息（无服
 | GET | `/chat/messages?after_id=&limit=` | 历史消息（id 升序，`after_id` 增量拉取，limit 1–200） |
 | POST | `/chat/messages` | 发指令 `{content, trace_id?}` → 落库 + 投 `human.directive` |
 | POST | `/chat/messages/agent` | agent 回灌 `{content, role?, meta?, trace_id?}`（`role=system` 发系统提示） |
+| GET | `/activity?limit=50` | agent 活动流：`{items:[{kind:wake\|note\|plan\|agenda, at, title, detail}]}`，倒序合并 run_record / note / plan / agenda_item（只读、无副作用） |
 
 ### 事件中枢（events，唤醒通道）
 

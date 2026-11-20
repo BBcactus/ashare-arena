@@ -1,6 +1,10 @@
 import { useRef, useState } from "react";
-import { Loader2, PlugZap } from "lucide-react";
+import { Activity, Loader2, MessageSquare, PlugZap } from "lucide-react";
 
+import {
+  ActivityPanel,
+  ActivityPanelSkeleton,
+} from "@/components/chat/activity-panel";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { InputBar } from "@/components/chat/input-bar";
 import { MessageList, MessageListSkeleton } from "@/components/chat/message-list";
@@ -15,12 +19,14 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import {
+  useAgentActivity,
   useAgentMe,
   useChatMessages,
   useCreateAgent,
   useSendDirective,
 } from "@/lib/agent-queries";
 import { ErrorState } from "@/components/market/data-state";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 /** 首次接入：还没有 agent 时引导创建（dev 模式免 owner key）。 */
 function OnboardingCard({
@@ -89,6 +95,7 @@ GET /api/v1/skill.md     # 工具清单与调用约定`}
 export function ChatPage() {
   const me = useAgentMe();
   const messages = useChatMessages(200);
+  const activity = useAgentActivity(50);
   const send = useSendDirective();
   const [draft, setDraft] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -117,18 +124,60 @@ export function ChatPage() {
     <Card className="flex h-[calc(100dvh-7.5rem)] min-h-[480px] flex-col overflow-hidden">
       <ChatHeader me={me.data} />
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {messages.isPending ? (
-          <MessageListSkeleton />
-        ) : messages.isError ? (
-          <ErrorState
-            message={(messages.error as Error).message}
-            onRetry={() => void messages.refetch()}
-          />
-        ) : (
-          <MessageList messages={list} pending={send.isPending} />
-        )}
-      </div>
+      <Tabs defaultValue="chat" className="flex min-h-0 flex-1 flex-col">
+        <div className="flex items-center gap-2 border-b px-3 py-2">
+          <TabsList className="h-8">
+            <TabsTrigger value="chat" className="gap-1.5 text-xs">
+              <MessageSquare className="size-3.5" />
+              对话
+            </TabsTrigger>
+            <TabsTrigger value="activity" className="gap-1.5 text-xs">
+              <Activity className="size-3.5" />
+              活动
+              {activity.data?.fact?.count ? (
+                <span className="rounded bg-muted-foreground/15 px-1 tabular-nums">
+                  {activity.data.fact.count}
+                </span>
+              ) : null}
+            </TabsTrigger>
+          </TabsList>
+          <span className="ml-auto text-[11px] text-muted-foreground">
+            活动 = 它被什么唤醒、记了什么、计划怎么变
+          </span>
+        </div>
+
+        <TabsContent
+          value="chat"
+          className="mt-0 min-h-0 flex-1 overflow-y-auto data-[state=inactive]:hidden"
+        >
+          {messages.isPending ? (
+            <MessageListSkeleton />
+          ) : messages.isError ? (
+            <ErrorState
+              message={(messages.error as Error).message}
+              onRetry={() => void messages.refetch()}
+            />
+          ) : (
+            <MessageList messages={list} pending={send.isPending} />
+          )}
+        </TabsContent>
+
+        <TabsContent
+          value="activity"
+          className="mt-0 min-h-0 flex-1 overflow-y-auto data-[state=inactive]:hidden"
+        >
+          {activity.isPending ? (
+            <ActivityPanelSkeleton />
+          ) : activity.isError ? (
+            <ErrorState
+              message={(activity.error as Error).message}
+              onRetry={() => void activity.refetch()}
+            />
+          ) : (
+            <ActivityPanel items={activity.data?.fact?.items ?? []} />
+          )}
+        </TabsContent>
+      </Tabs>
 
       <div className="space-y-2 border-t px-3 pt-3">
         <QuickActions

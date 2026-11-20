@@ -101,6 +101,10 @@ class EventStorePort(Protocol):
 
     # -- 运行账 -----------------------------------------------------------
 
+    async def list_runs(self, agent_id: int, limit: int = 50) -> Sequence[RunRecord]:
+        """该 agent 最近的运行账（按 id 倒序）。"""
+        ...
+
     async def open_run(
         self,
         *,

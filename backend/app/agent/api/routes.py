@@ -10,6 +10,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 
+from app.agent.application.activity import GetActivity
 from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
 from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
 from app.agent.application.watchlist import AddWatch, ListWatch, RemoveWatch
@@ -432,6 +433,19 @@ async def expire_plans():
 
 
 # --------------------------------------------------------------------- chat
+
+
+@router.get("/activity")
+async def get_activity(
+    identity: AgentIdentityDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    """agent 活动流：唤醒 / 笔记 / 计划 / 议程合成一条倒序时间线（只读）。"""
+    async with session_scope() as session:
+        result = await GetActivity(
+            SqlAgentRepository(session), SqlEventStore(session)
+        ).execute(identity.agent.id, limit=limit)
+    return api_ok(result.to_dict())  # 已是四段结构，别再包一层
 
 
 @router.get("/chat/messages")

@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiDelete, apiGet, apiPost } from "@/lib/api";
 import type {
+  ActivityFact,
   AgentMe,
   ChatMessagesResult,
   QuotesResult,
@@ -38,7 +39,8 @@ export function useCreateAgent() {
   });
 }
 
-/** 对话消息：3s 轮询（agent 回复由本地 listener 回灌，前端无推送通道）。 */export function useChatMessages(limit = 100) {
+/** 对话消息：3s 轮询（agent 回复由本地 listener 回灌，前端无推送通道）。 */
+export function useChatMessages(limit = 100) {
   return useQuery({
     queryKey: ["agent", "messages", limit],
     queryFn: () =>
@@ -108,5 +110,14 @@ export function useRemoveWatch() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["watch"] });
     },
+  });
+}
+
+/** agent 活动流：唤醒 / 笔记 / 计划 / 议程（15s 轮询，比对话松一档）。 */
+export function useAgentActivity(limit = 50) {
+  return useQuery({
+    queryKey: ["agent", "activity", limit],
+    queryFn: () => apiGet<ToolResult<ActivityFact>>("/activity", { limit }),
+    refetchInterval: 15_000,
   });
 }

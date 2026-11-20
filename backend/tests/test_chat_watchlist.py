@@ -6,11 +6,13 @@ agent 回灌、自选规范化/去重/上限/删除、按来源过滤。
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 
+from app.agent.application.activity import GetActivity
 from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
 from app.agent.application.watchlist import AddWatch, ListWatch, RemoveWatch
 from app.agent.domain.models import (
@@ -18,6 +20,7 @@ from app.agent.domain.models import (
     MAX_WATCH_ITEMS,
     ChatMessage,
     ChatRole,
+    Note,
     WatchItem,
     WatchSource,
 )
@@ -25,6 +28,7 @@ from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
+    RunRecord,
     WakePolicyRecord,
 )
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
@@ -310,3 +314,64 @@ async def test_remove_watch_reports_missing() -> None:
 
     with pytest.raises(NotFound):
         await RemoveWatch(repo).execute(agent_id=1, code="600000")
+
+
+# -- 活动流 ---------------------------------------------------------------
+
+
+class FakeActivityRepo:
+    """活动流只需要三个只读方法。"""
+
+    def __init__(self, *, notes=(), plans=(), agenda=()) -> None:
+        self._notes = list(notes)
+        self._plans = list(plans)
+        self._agenda = list(agenda)
+
+    async def list_notes(self, *, agent_id, subject=None, limit=50):
+        return self._notes[:limit]
+
+    async def list_plans(self, *, agent_id, status=None, limit=50):
+        return self._plans[:limit]
+
+    async def list_agenda(self, *, agent_id, status=None, limit=50):
+        return self._agenda[:limit]
+
+
+class FakeRunStore:
+    def __init__(self, runs) -> None:
+        self._runs = list(runs)
+
+    async def list_runs(self, agent_id: int, limit: int = 50):
+        return self._runs[:limit]
+
+
+def test_activity_merges_and_sorts_newest_first() -> None:
+    run = RunRecord(
+        id=1,
+        agent_id=1,
+        session_id="wake:9",
+        state="ok",
+        outcome="acted",
+        token_used=0,
+        started_at=datetime(2026, 11, 20, 2, 0, tzinfo=UTC),  # 10:00 上海
+        ended_at=datetime(2026, 11, 20, 2, 1, tzinfo=UTC),
+        origin="rule",
+        access="held",
+    )
+    note = Note(
+        id=1,
+        agent_id=1,
+        subject="600000",
+        claim="封单很强",
+        evidence="盘口",
+        confidence=0.7,
+        as_of=datetime(2026, 11, 20, 3, 0, tzinfo=UTC),
+        created_at=datetime(2026, 11, 20, 3, 0, tzinfo=UTC),  # 11:00
+    )
+    activity = GetActivity(FakeActivityRepo(notes=[note]), FakeRunStore([run]))
+
+    fact = (asyncio.run(activity.execute(1, limit=10))).fact
+
+    assert [item["kind"] for item in fact["items"]] == ["note", "wake"]
+    assert fact["items"][1]["detail"]["access"] == "held"
+    assert fact["items"][1]["at"].startswith("2026-11-20T10:00")
