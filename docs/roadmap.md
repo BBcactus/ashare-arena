@@ -123,6 +123,7 @@
 - **REST**：`POST /contests`（owner）、`GET /contests`、`GET /contests/{id}`、`POST /contests/{id}/join`、`GET /contests/{id}/leaderboard`，全项目路由 73 → **77** 条。建赛 / 报名落审计（`contest.create` / `contest.join`）。
 - **前端**：`lib/competition-{types,queries}.ts`；`components/ui/dialog.tsx`（radix 已装，补齐 shadcn Dialog）；`components/arena/{contest-info,leaderboard-table,create-contest-dialog}.tsx`；重写 `pages/ArenaPage.tsx`（赛事切换条 + 赛制卡 + 排行榜 10s 轮询 + 报名按钮，已参赛显示徽标、当前 agent 行高亮）。
 - **验证**：`pytest` **208 passed**（新增 `test_competition.py` 9 例）+ `ruff` 全绿 + `alembic upgrade head` 通过（复查拼音索引在）+ 真库冒烟（建赛 `id=1` → 报名开账户 `account_id=8` → 奖金池 0 → 1000 → 排行榜 1 行、收益率 0%、奖金 500）+ 前端 `typecheck` / `build` 通过。
+- **顺手补齐：交易账户按请求身份解析（真 bug 修复）**。原先 `trading/application/orders.py::resolve_account` 恒取 `settings.dev_principal_id`，多 agent 下单都会写进同一个种子账户，与排行榜口径冲突。现改为 `resolve_account(repo, settings, principal_id=None)`——带身份时取该 principal 最新账户（同一 principal 有比赛账户时按 id 倒序命中比赛账户），`place_order` / `get_account` / `list_positions` / `list_orders` / `list_trades` / `/portfolio/ledger` 全部透传 `identity.principal.id`；命令行脚本不传身份仍退化到 dev 账户。
 - **与规范的差距（待补）**：①报名费尚未从个人账户实扣（只在奖金池记累加）；②比赛账户与个人账户未硬隔离（v1 共用 principal 账户，`source="contest"` 仅作标记）；③爆仓只做标记未自动 `eliminated` 结算、淘汰/晋级/战绩归档（`agent_record`）未接入；④`max_entries` / `approval` 审批流 / 后台配置表单未做。
 
 ### ✅ 已落地：对话栏 + 自选栏（切片 E，2026-11-20）

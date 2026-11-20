@@ -7,6 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
+from app.identity.api.deps import AgentIdentityDep
 from app.shared.kernel.envelope import api_ok
 from app.trading.application import orders as order_uc
 from app.trading.application import portfolio as portfolio_uc
@@ -34,24 +35,35 @@ class CancelOrderBody(BaseModel):
 
 
 @router.get("/portfolio/account")
-async def get_account(request: Request):
+async def get_account(request: Request, identity: AgentIdentityDep):
     container = _container(request)
     async with container.repo_scope() as repo:
-        result = await portfolio_uc.get_account(repo, container.market, container.settings)
+        result = await portfolio_uc.get_account(
+            repo,
+            container.market,
+            container.settings,
+            principal_id=identity.principal.id,
+        )
     return api_ok(result.to_dict())
 
 
 @router.get("/portfolio/position")
-async def list_positions(request: Request):
+async def list_positions(request: Request, identity: AgentIdentityDep):
     container = _container(request)
     async with container.repo_scope() as repo:
-        result = await portfolio_uc.list_positions(repo, container.market, container.settings)
+        result = await portfolio_uc.list_positions(
+            repo,
+            container.market,
+            container.settings,
+            principal_id=identity.principal.id,
+        )
     return api_ok(result.to_dict())
 
 
 @router.get("/portfolio/order")
 async def list_orders(
     request: Request,
+    identity: AgentIdentityDep,
     status: Annotated[
         list[str] | None, Query(description="submitted/partial/filled/cancelled")
     ] = None,
@@ -60,28 +72,43 @@ async def list_orders(
     container = _container(request)
     async with container.repo_scope() as repo:
         result = await portfolio_uc.list_orders(
-            repo, container.settings, statuses=status, limit=limit
+            repo,
+            container.settings,
+            statuses=status,
+            limit=limit,
+            principal_id=identity.principal.id,
         )
     return api_ok(result.to_dict())
 
 
 @router.get("/portfolio/trade")
 async def list_trades(
-    request: Request, limit: Annotated[int, Query(ge=1, le=500)] = 50
+    request: Request,
+    identity: AgentIdentityDep,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        result = await portfolio_uc.list_trades(repo, container.settings, limit=limit)
+        result = await portfolio_uc.list_trades(
+            repo,
+            container.settings,
+            limit=limit,
+            principal_id=identity.principal.id,
+        )
     return api_ok(result.to_dict())
 
 
 @router.get("/portfolio/ledger")
 async def list_ledger(
-    request: Request, limit: Annotated[int, Query(ge=1, le=500)] = 100
+    request: Request,
+    identity: AgentIdentityDep,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        account = await order_uc.resolve_account(repo, container.settings)
+        account = await order_uc.resolve_account(
+            repo, container.settings, identity.principal.id
+        )
         entries = await repo.list_ledger(account.id, limit=limit)
     return api_ok({"entries": [e.to_payload() for e in entries], "account_id": account.id})
 
@@ -95,7 +122,7 @@ async def get_order(request: Request, order_id: int):
 
 
 @router.post("/order")
-async def place_order(request: Request, body: PlaceOrderBody):
+async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIdentityDep):
     container = _container(request)
     cmd = order_uc.PlaceOrderCommand(
         code=body.code,
@@ -107,7 +134,11 @@ async def place_order(request: Request, body: PlaceOrderBody):
     )
     async with container.repo_scope() as repo:
         result = await order_uc.place_order(
-            repo, container.market, container.settings, cmd
+            repo,
+            container.market,
+            container.settings,
+            cmd,
+            principal_id=identity.principal.id,
         )
     return api_ok(result.to_dict())
 

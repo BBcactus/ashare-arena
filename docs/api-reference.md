@@ -114,6 +114,9 @@ agent 的回复由本地 listener / CLI 回灌。前端 3s 轮询消息（无服
 
 ### 持仓/交易（trading，前端「我的→持仓」）
 
+账户按**请求身份**解析：带 apikey 取该 principal 最新账户（有比赛账户时命中比赛账户），
+dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_principal_id`。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/portfolio/account` | 资金三态（cash/frozen/available/withdrawable/equity） |

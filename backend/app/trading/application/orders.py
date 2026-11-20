@@ -65,12 +65,21 @@ def parse_side(raw: str) -> Side:
         ) from exc
 
 
-async def resolve_account(repo: TradingRepository, settings: Settings) -> Account:
-    """dev 环境取种子账户；切片 D 接 identity 后改成按请求身份解析。"""
-    account = await repo.get_account_by_principal(settings.dev_principal_id)
+async def resolve_account(
+    repo: TradingRepository,
+    settings: Settings,
+    principal_id: int | None = None,
+) -> Account:
+    """按请求身份取账户；未带身份（如命令行脚本）退化到 `settings.dev_principal_id`。
+
+    同一 principal 可能既有个人账户也有比赛账户（`source='contest'`），仓库按 id 倒序
+    取最新一个 —— 比赛期间 agent 的下单落在比赛账户上，与大赛排行榜口径一致。
+    """
+    target = principal_id if principal_id is not None else settings.dev_principal_id
+    account = await repo.get_account_by_principal(target)
     if account is None:
         raise NotFound(
-            f"principal={settings.dev_principal_id} 没有模拟盘账户，请先跑 scripts/seed_dev_account.py",
+            f"principal={target} 没有模拟盘账户，请先跑 scripts/seed_dev_account.py 或报名赛事开户",
             code="account.not_found",
         )
     return account
@@ -119,12 +128,13 @@ async def place_order(
     settings: Settings,
     cmd: PlaceOrderCommand,
     *,
+    principal_id: int | None = None,
     now: datetime | None = None,
 ) -> ToolResult:
     now = now or now_cn()
     side = parse_side(cmd.side)
     code = normalize_code(cmd.code)
-    account = await resolve_account(repo, settings)
+    account = await resolve_account(repo, settings, principal_id)
     actor_id = str(account.principal_id)
 
     if cmd.idempotency_key:
