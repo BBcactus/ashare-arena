@@ -64,6 +64,48 @@
 
 > **越权拒单不是 bug，是特性**。agent 试越权时，返回明确的 `risk.mandate.*` 码 + 它在 mandate 里的现值，让 agent 知道自己超了什么，而不是黑盒拒绝。
 
+### 实现现状（2026-11-20）
+
+已落地的四项（`max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`），
+`allowed_playbooks` / `forbidden` / `horizon` 仍是待补（`playbook` / `forbidden` 码已在映射表里预留）。
+
+**落点**：`backend/app/trading/domain/mandate.py` 纯函数（`MandateLimits` / `equity_snapshot` /
+`check_mandate` + 四个单项函数）；`place_order` 在「资金/持仓检查之后、入队之前」调用，
+排在券商检查之后，拒单时 `audit_log.detail.scope="platform"`；
+mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agent_id`**（可伪造），
+不传 mandate 的内部调用（脚本/测试）回落到 `Settings.default_max_*`，**没有旁路**。
+
+**公式**（`equity = cash + Σ(qty_total × last_price)`，同 `account-ledger.md` §五）：
+
+| 检查 | 条件 | 边界 |
+|---|---|---|
+| 单票 | `(该股现有市值 + 本单金额) / equity > max_position_pct` | 严格 `>` |
+| 总仓 | `(Σ持仓市值 + 本单金额) / equity > max_gross_pct` | 严格 `>` |
+| 单日亏损 | `(day_start_equity − equity) / day_start_equity ≥ max_daily_loss_pct` | `>=`（触及即熔断） |
+| 单日笔数 | `orders_today + 1 > max_trades_per_day` | 第 `max+1` 笔拒 |
+
+**口径与判定**：
+
+- **只拦买入**。卖出四个检查全放行——减仓在降低风险，止损通道必须一直通着。
+  代价是 `max_trades_per_day` 语义变成「单日开仓次数」的上界（卖出也占额度但不被拒）。
+  备选「只统计买入单」未采用：口径要能一句话说清，且「已入队订单」与 `oms_order` 一一对应、可审计。
+- **笔数按已入队订单**：`submitted_at >= 当日 00:00`，submitted/partial/filled/cancelled 全算；
+  拒单不入 `oms_order` 故天然不计；幂等命中在下单前返回，不重复计数。
+- **日亏损用基准权益列**：`capital_account.day_start_equity` + `day_start_date`，
+  由调度器每交易日 09:20 记录（`mandate-baseline`），首次买入再惰性补齐；
+  只在「今天还没记过」时写，绝不覆盖。晚启动/首笔买入晚于 09:20 时基准就是首笔买入时点，
+  这是一条已知盲区（不做历史推算，推算出来的数字没有可审计来源）。
+- **缺数据 fail-closed**：有持仓但 `last_price <= 0` → 买入抛 `risk.mandate.equity_unpriced`（409），
+  不把持仓当 0 估值；`equity <= 0` → `risk.mandate.equity_invalid`。卖出仍放行。
+- **并发**：买入风控块先拿账户锁（`pg_try_advisory_xact_lock`，与 matcher 同一把），
+  拿不到抛 `account.busy`（409）让 agent 重试；否则 count-then-insert 会一起放行。
+
+**已知限制**（不装看不见）：
+
+- 未成交挂单不计入单票/总仓（只算已成交持仓）→ 多笔挂单可同时通过、成交后可能超限。
+- `last_price` 只在成交时更新（无定时 mark-to-market）→ equity 是「最后成交价估值」，日亏损可能滞后。
+- 本次只做**前置拒单**，没有生成 `risk.breaker.daily_loss` 熔断事件/当日禁新仓状态（§五 待补）。
+
 ---
 
 ## 四、限额风控（平台可配置，迁移自 `settings.py` trading 组）

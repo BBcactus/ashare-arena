@@ -1,20 +1,28 @@
 """下单/撤单/T+1 的应用层单测：冻结不变量 + 拒单码 + 幂等。"""
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 
 import pytest
 
 from app.core.config import Settings
-from app.shared.kernel.errors import Conflict, InvalidArgument
-from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument
+from app.shared.kernel.time import CN_TZ, combine_cn
 from app.shared.kernel.trading_rules import Side, calc_fee
 from app.trading.application.matching import roll_t1
 from app.trading.application.orders import (
     PlaceOrderCommand,
     cancel_order,
     place_order,
+)
+from app.trading.domain.mandate import (
+    CODE_DAILY_LOSS,
+    CODE_GROSS,
+    CODE_POSITION,
+    CODE_TRADES,
+    CODE_UNPRICED,
+    MandateLimits,
 )
 from app.trading.domain.models import (
     Account,
@@ -125,6 +133,16 @@ class FakeRepo:
         roll.id = len(self.rolls) + 1
         self.rolls[(roll.account_id, roll.trade_date)] = roll
         return roll
+
+    async def count_orders_since(self, account_id: int, since, *, until=None) -> int:
+        return sum(
+            1
+            for o in self.orders.values()
+            if o.account_id == account_id
+            and o.submitted_at is not None
+            and o.submitted_at >= since
+            and (until is None or o.submitted_at < until)
+        )
 
     async def count_trades(self, account_id: int, trade_date: date, *, side=None) -> int:
         return sum(
@@ -355,3 +373,198 @@ async def test_roll_t1_skips_when_buy_filled_today():
     results = await roll_t1(repo, calendar=None, now=morning, force_session=True)
     assert results == [{"account_id": 1, "status": "skipped"}]
     assert repo.positions[(1, "600000")].qty_available == 0
+
+
+# --------------------------------------------------------------------- mandate 前置风控
+# 口径见 docs/risk-control.md §三：只拦买入；笔数按「已入队订单」；日亏损用基准权益列。
+
+
+def _buy(qty: int, price: str = "10.00") -> PlaceOrderCommand:
+    return PlaceOrderCommand(code="600000", side="buy", price=Decimal(price), qty=qty)
+
+
+@pytest.mark.asyncio
+async def test_mandate_position_rejects_and_reports_value():
+    repo, market = _setup()
+    with pytest.raises(Forbidden) as excinfo:
+        await place_order(
+            repo,
+            market,
+            _settings(),
+            _buy(2000),  # 20000 / 100000 = 20%
+            mandate=MandateLimits(max_position_pct=Decimal("0.10")),
+            now=NOW,
+        )
+    assert excinfo.value.code == CODE_POSITION
+    assert excinfo.value.detail["mandate_value"] == "0.10"
+    assert excinfo.value.detail["actual"] == "0.200000"
+    assert excinfo.value.detail["violations"] == [CODE_POSITION]
+    assert repo.orders == {}  # 越权单不入队
+    assert repo.audits[-1].result == "rejected"
+    assert repo.audits[-1].detail["scope"] == "platform"
+
+
+@pytest.mark.asyncio
+async def test_mandate_position_counts_existing_holding():
+    repo, market = _setup(cash="90000.00")
+    repo.positions[(1, "600000")] = Position(
+        account_id=1,
+        code="600000",
+        qty_total=1000,
+        qty_available=1000,
+        cost_price=Decimal("10.00"),
+        last_price=Decimal("10.00"),
+    )
+    # 已有 10000 + 本单 10000 = 20%，恰好在上限，放行
+    await place_order(repo, market, _settings(), _buy(1000), now=NOW)
+
+    repo2, market2 = _setup(cash="90000.00")
+    repo2.positions[(1, "600000")] = Position(
+        account_id=1,
+        code="600000",
+        qty_total=1000,
+        qty_available=1000,
+        cost_price=Decimal("10.00"),
+        last_price=Decimal("10.00"),
+    )
+    with pytest.raises(Forbidden) as excinfo:
+        await place_order(repo2, market2, _settings(), _buy(1100), now=NOW)  # 21%
+    assert excinfo.value.code == CODE_POSITION
+
+
+@pytest.mark.asyncio
+async def test_mandate_gross_rejects():
+    repo, market = _setup(cash="60000.00")
+    repo.positions[(1, "600000")] = Position(
+        account_id=1,
+        code="600000",
+        qty_total=4000,
+        qty_available=4000,
+        cost_price=Decimal("10.00"),
+        last_price=Decimal("10.00"),
+    )
+    with pytest.raises(Forbidden) as excinfo:
+        await place_order(
+            repo,
+            market,
+            _settings(),
+            _buy(1500),  # 市值 40000 + 15000 = 55%
+            mandate=MandateLimits(
+                max_position_pct=Decimal("0.60"), max_gross_pct=Decimal("0.50")
+            ),
+            now=NOW,
+        )
+    assert excinfo.value.code == CODE_GROSS
+
+
+@pytest.mark.asyncio
+async def test_mandate_daily_loss_rejects():
+    repo, market = _setup(cash="96000.00")
+    account = repo.accounts[1]
+    account.day_start_equity = Decimal("100000.00")
+    account.day_start_date = TODAY
+    with pytest.raises(Forbidden) as excinfo:
+        await place_order(repo, market, _settings(), _buy(100), now=NOW)
+    assert excinfo.value.code == CODE_DAILY_LOSS
+    assert excinfo.value.detail["day_start_equity"] == "100000.00"
+
+
+@pytest.mark.asyncio
+async def test_mandate_lazy_baseline_written_on_first_buy():
+    repo, market = _setup()
+    await place_order(repo, market, _settings(), _buy(100), now=NOW)
+    account = repo.accounts[1]
+    assert account.day_start_equity == Decimal("100000.00")
+    assert account.day_start_date == TODAY
+
+
+@pytest.mark.asyncio
+async def test_mandate_trades_rejects_over_limit():
+    repo, market = _setup()
+    mandate = MandateLimits(max_trades_per_day=1)
+    await place_order(repo, market, _settings(), _buy(100), mandate=mandate, now=NOW)
+    with pytest.raises(Forbidden) as excinfo:
+        await place_order(repo, market, _settings(), _buy(100), mandate=mandate, now=NOW)
+    assert excinfo.value.code == CODE_TRADES
+    assert excinfo.value.detail["orders_today"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_mandate_never_blocks_sell():
+    repo, market = _setup()
+    repo.positions[(1, "600000")] = Position(
+        account_id=1,
+        code="600000",
+        qty_total=500,
+        qty_available=500,
+        cost_price=Decimal("10.00"),
+        last_price=Decimal("10.00"),
+    )
+    result = await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(code="600000", side="sell", price=Decimal("10.00"), qty=200),
+        mandate=MandateLimits(
+            max_position_pct=Decimal("0.0001"),
+            max_gross_pct=Decimal("0.0001"),
+            max_daily_loss_pct=Decimal("0.0001"),
+            max_trades_per_day=0,
+        ),
+        now=NOW,
+    )
+    assert result.fact["status"] == "submitted"
+    assert repo.positions[(1, "600000")].frozen_qty == 200
+
+
+@pytest.mark.asyncio
+async def test_mandate_unpriced_position_fails_closed():
+    repo, market = _setup(cash="90000.00")
+    repo.positions[(1, "600000")] = Position(
+        account_id=1,
+        code="600000",
+        qty_total=1000,
+        qty_available=1000,
+        cost_price=Decimal("10.00"),
+        last_price=Decimal(0),
+    )
+    with pytest.raises(Conflict) as excinfo:
+        await place_order(repo, market, _settings(), _buy(100), now=NOW)
+    assert excinfo.value.code == CODE_UNPRICED
+    assert excinfo.value.detail["codes"] == ["600000"]
+
+
+@pytest.mark.asyncio
+async def test_mandate_defaults_used_when_not_passed():
+    repo, market = _setup()
+    with pytest.raises(Forbidden) as excinfo:
+        await place_order(repo, market, _settings(), _buy(2500), now=NOW)  # 25% > 默认 20%
+    assert excinfo.value.code == CODE_POSITION
+    assert excinfo.value.detail["mandate_value"] == "0.2"
+
+
+@pytest.mark.asyncio
+async def test_count_orders_since_counts_all_statuses():
+    repo, _ = _setup()
+    yesterday = datetime(2026, 11, 18, 10, 0, tzinfo=CN_TZ)
+    for index, (status, submitted) in enumerate(
+        [
+            (OrderStatus.SUBMITTED, NOW),
+            (OrderStatus.CANCELLED, NOW),
+            (OrderStatus.FILLED, NOW),
+            (OrderStatus.FILLED, yesterday),
+        ]
+    ):
+        order = Order(
+            account_id=1,
+            code="600000",
+            side=Side.BUY,
+            price=Decimal("10.00"),
+            qty=100,
+            status=status,
+            submitted_at=submitted,
+        )
+        repo.orders[index + 1] = order
+    today_start = combine_cn(TODAY, time.min)
+    assert await repo.count_orders_since(1, today_start) == 3  # 昨日那笔不算
+    assert await repo.count_orders_since(1, today_start, until=NOW) == 0  # until 是开区间

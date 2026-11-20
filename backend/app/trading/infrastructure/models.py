@@ -45,6 +45,9 @@ class CapitalAccount(Base):
         AMOUNT, nullable=False, server_default=text("0.00")
     )
     source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'personal'"))
+    # 当日基准权益（mandate 单日亏损口径，`docs/risk-control.md` §三）；历史行可为 NULL
+    day_start_equity: Mapped[Decimal | None] = mapped_column(AMOUNT, nullable=True)
+    day_start_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()

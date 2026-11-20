@@ -57,6 +57,9 @@ class Account:
     frozen_cash: Decimal = ZERO
     withdrawable_cash: Decimal = Decimal("1000000.00")
     source: str = "personal"
+    # 当日基准权益：09:20 调度记录 / 首次买入惰性补齐，mandate 单日亏损用它算
+    day_start_equity: Decimal | None = None
+    day_start_date: date | None = None
 
     @property
     def available_cash(self) -> Decimal:
@@ -73,6 +76,8 @@ class Account:
             "available_cash": self.available_cash,
             "withdrawable_cash": self.withdrawable_cash,
             "source": self.source,
+            "day_start_equity": self.day_start_equity,
+            "day_start_date": self.day_start_date,
         }
 
 

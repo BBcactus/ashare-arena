@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Protocol
 
 from app.shared.audit.records import AuditRecord
@@ -106,6 +106,15 @@ class TradingRepository(Protocol):
     async def count_trades(
         self, account_id: int, trade_date: date, *, side: Side | None = None
     ) -> int: ...
+
+    async def count_orders_since(
+        self, account_id: int, since: datetime, *, until: datetime | None = None
+    ) -> int:
+        """统计 `submitted_at ∈ [since, until)` 的委托数（**不分状态**）。
+
+        mandate 的单日笔数按「已入队订单」计：拒单不入库天然不计，幂等命中在下单前返回不计数。
+        """
+        ...
 
     # 审计（append-only）
     async def add_audit(self, record: AuditRecord) -> None: ...

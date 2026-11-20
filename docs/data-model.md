@@ -332,7 +332,13 @@ initial_capital Decimal(18,2)
 cash            Decimal(18,2)  -- 现金
 frozen_cash     Decimal(18,2)  -- 冻结（在挂买单）
 source          text        -- contest | personal
+day_start_equity Decimal(18,2) NULL  -- 当日权益基准（mandate 日亏损校验用）
+day_start_date  date        NULL     -- 基准所属交易日
 ```
+
+> `day_start_equity` / `day_start_date` 由调度器每交易日 09:20 记录（`mandate-baseline`），
+> 首次买入惰性补齐；只在「今天还没记过」时写，历史行不回填。
+> 日亏损 = `(day_start_equity − equity) / day_start_equity`，见 `docs/risk-control.md` §三。
 
 ### oms_order（订单 = 委托队列）
 ```

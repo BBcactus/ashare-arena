@@ -97,3 +97,41 @@ def test_force_session_moves_every_job_to_midnight():
     assert scheduler._jobs
     assert {job.at for job in scheduler._jobs} == {time(0, 0)}
     assert len({job.name for job in scheduler._jobs}) == len(scheduler._jobs)
+
+
+def test_add_daily_job_runs_once_per_trading_day():
+    """mandate 基准权益那类任务：每交易日 `at` 之后跑一次，重启也会补跑。"""
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("baseline")
+        return {}
+
+    scheduler = _scheduler()
+    scheduler.add_daily_job("mandate-baseline", time(9, 20), _run)
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(9, 19)) == []
+        assert await scheduler.tick(now=_at(9, 20)) == ["mandate-baseline"]
+        await asyncio.sleep(0)
+        assert await scheduler.tick(now=_at(9, 21)) == []
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert calls == ["baseline"]
+
+
+def test_add_daily_job_force_session_moves_to_midnight():
+    """`scheduler_force_session=True` 时把时点挪到 00:00，本地/测试可直接触发。"""
+    scheduler = _scheduler()
+    original = settings.scheduler_force_session
+
+    async def _run() -> dict:
+        return {}
+
+    try:
+        settings.scheduler_force_session = True
+        scheduler.add_daily_job("mandate-baseline", time(9, 20), _run)
+    finally:
+        settings.scheduler_force_session = original
+    assert scheduler._jobs[-1].at == time(0, 0)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,6 +54,8 @@ def _account(row: CapitalAccount) -> Account:
         frozen_cash=row.frozen_cash,
         withdrawable_cash=row.withdrawable_cash,
         source=row.source,
+        day_start_equity=row.day_start_equity,
+        day_start_date=row.day_start_date,
     )
 
 
@@ -152,6 +154,11 @@ class SqlTradingRepository:
         row.currency = account.currency
         row.source = account.source
         row.initial_capital = account.initial_capital
+        # 基准权益「非 None 才写」：没从库里读过这两个字段的 Account 被保存时不得把基准清空
+        if account.day_start_equity is not None:
+            row.day_start_equity = account.day_start_equity
+        if account.day_start_date is not None:
+            row.day_start_date = account.day_start_date
 
     async def add_account(self, account: Account) -> Account:
         row = CapitalAccount(
@@ -162,6 +169,8 @@ class SqlTradingRepository:
             frozen_cash=account.frozen_cash,
             withdrawable_cash=account.withdrawable_cash,
             source=account.source,
+            day_start_equity=account.day_start_equity,
+            day_start_date=account.day_start_date,
         )
         self.session.add(row)
         await self.session.flush()
@@ -433,6 +442,18 @@ class SqlTradingRepository:
         )
         if side is not None:
             stmt = stmt.where(OmsTrade.side == str(side))
+        return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def count_orders_since(
+        self, account_id: int, since: datetime, *, until: datetime | None = None
+    ) -> int:
+        # 不分状态：submitted/partial/filled/cancelled 都算「已入队」；命中 ix_oms_order_account_submitted
+        stmt = select(func.count(OmsOrder.id)).where(
+            OmsOrder.account_id == account_id,
+            OmsOrder.submitted_at >= to_utc(since),
+        )
+        if until is not None:
+            stmt = stmt.where(OmsOrder.submitted_at < to_utc(until))
         return int((await self.session.execute(stmt)).scalar() or 0)
 
     # ------------------------------------------------------------------ 审计

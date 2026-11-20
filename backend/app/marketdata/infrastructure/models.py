@@ -35,6 +35,13 @@ class Security(Base):
     """证券主数据。代码即主键：全市场唯一的 6 位代码，撞号的指数单独放 `index_kline`。"""
 
     __tablename__ = "securities"
+    __table_args__ = (
+        # 拼音模糊搜索走 prefix 匹配（`LIKE 'xx%'`），必须 text_pattern_ops 才能用上索引。
+        # 这两个索引最早是裸 SQL 建的、没进 ORM，导致每次 autogenerate 都误报 drop_index——
+        # 在这里声明出来，索引就由迁移统一管理了。
+        Index("ix_securities_pinyin", "name_pinyin", postgresql_ops={"name_pinyin": "text_pattern_ops"}),
+        Index("ix_securities_initials", "name_initials", postgresql_ops={"name_initials": "text_pattern_ops"}),
+    )
 
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     name: Mapped[str] = mapped_column(TEXT, nullable=False)
@@ -303,6 +310,13 @@ class SectorMeta(Base):
     """板块名称与拼音索引（板块名散落在 sector_daily/sector_member，搜索需要一处唯一来源）。"""
 
     __tablename__ = "sector_meta"
+    __table_args__ = (
+        Index(
+            "ix_sector_meta_initials",
+            "name_initials",
+            postgresql_ops={"name_initials": "text_pattern_ops"},
+        ),
+    )
 
     board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     board_name: Mapped[str] = mapped_column(TEXT, nullable=False)

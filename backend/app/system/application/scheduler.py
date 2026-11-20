@@ -73,6 +73,15 @@ class DataScheduler:
         """注册常驻节律任务（如议程派发 / 唤醒超时代关）。"""
         self._interval_jobs.append(IntervalJob(name, seconds, run))
 
+    def add_daily_job(self, name: str, at: time, run: Callable[[], Awaitable[object]]) -> None:
+        """注册「每交易日 `at` 之后跑一次」的任务（如 09:20 记录当日基准权益）。
+
+        `scheduler_force_session=True` 时把时点挪到 00:00，方便本地/测试直接触发。
+        """
+        if self._settings.scheduler_force_session:
+            at = time(0, 0)
+        self._jobs.append(Job(name, at, run))
+
     # -- 生命周期 ---------------------------------------------------------
 
     async def start(self) -> None:

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time
 from decimal import Decimal
 
 from app.core.config import Settings
@@ -19,11 +19,12 @@ from app.shared.kernel.errors import (
     Conflict,
     DataUnavailable,
     DomainError,
+    Forbidden,
     InvalidArgument,
     NotFound,
 )
 from app.shared.kernel.result import ToolResult, ok
-from app.shared.kernel.time import now_cn, trade_date_of
+from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
 from app.shared.kernel.trace import ensure_trace_id
 from app.shared.kernel.trading_rules import (
     Side,
@@ -33,6 +34,14 @@ from app.shared.kernel.trading_rules import (
     validate_sell_qty,
 )
 from app.trading.application.events import order_event
+from app.trading.application.mandate import ensure_day_start_equity, limits_from_settings
+from app.trading.domain.mandate import (
+    CODE_EQUITY_INVALID,
+    CODE_UNPRICED,
+    MandateLimits,
+    check_mandate,
+    equity_snapshot,
+)
 from app.trading.domain.matching import check_price
 from app.trading.domain.models import (
     Account,
@@ -131,6 +140,7 @@ async def place_order(
     cmd: PlaceOrderCommand,
     *,
     principal_id: int | None = None,
+    mandate: MandateLimits | None = None,
     now: datetime | None = None,
 ) -> ToolResult:
     now = now or now_cn()
@@ -243,6 +253,59 @@ async def place_order(
                     "（T+1：当天买入的股票次日才能卖）",
                     code="risk.insufficient_position",
                     detail={"qty": cmd.qty, "sellable": sellable},
+                )
+
+        # ---- mandate 前置风控（只拦买入；越权不是 bug 是特性） ----
+        if side is Side.BUY:
+            # 先锁账户：笔数是 count-then-insert，不加锁两笔并发会一起看到 4 笔都放行
+            if not await repo.try_lock_account(account.id):
+                raise Conflict(
+                    "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
+                )
+            limits = mandate or limits_from_settings(settings)
+            positions = await repo.list_positions(account.id)
+            snapshot = equity_snapshot(account.cash, positions)
+            if snapshot.unpriced:
+                raise Conflict(
+                    f"持仓估值缺失（{','.join(snapshot.unpriced)} 无最新价），"
+                    "无法判断仓位是否越权，已拦截本单",
+                    code=CODE_UNPRICED,
+                    detail={"codes": list(snapshot.unpriced)},
+                )
+            if snapshot.equity <= 0:
+                raise Conflict(
+                    f"账户权益 {snapshot.equity} 非正，无法判断仓位",
+                    code=CODE_EQUITY_INVALID,
+                    detail={"equity": str(snapshot.equity)},
+                )
+            today = trade_date_of(now)
+            await ensure_day_start_equity(
+                repo, account, equity=snapshot.equity, today=today
+            )
+            # 笔数按「已入队」算：当日 00:00 之后入库的委托，不分状态（拒单不入库故天然不计）
+            orders_today = await repo.count_orders_since(
+                account.id, combine_cn(today, time.min)
+            )
+            violations = check_mandate(
+                limits,
+                side=side,
+                code=code,
+                order_amount=amount,
+                positions=positions,
+                snapshot=snapshot,
+                day_start_equity=account.day_start_equity,
+                orders_today=orders_today,
+            )
+            if violations:
+                first = violations[0]
+                raise Forbidden(
+                    first.message,
+                    code=first.code,
+                    detail={
+                        **first.to_detail(),
+                        "mandate": limits.to_payload(),
+                        "violations": [v.code for v in violations],
+                    },
                 )
 
         # ---- 入队 + 冻结（冻结按限价算，成交按实际价算） ----

@@ -29,7 +29,10 @@ def test_mandate_and_breaker_are_platform_scope() -> None:
     for code in (
         "risk.mandate.position",
         "risk.mandate.gross",
+        "risk.mandate.daily_loss",
         "risk.mandate.trades",
+        "risk.mandate.equity_unpriced",
+        "risk.mandate.equity_invalid",
         "risk.mandate.forbidden",
         "risk.breaker.daily_loss",
         "risk.held_session_forbidden",

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from datetime import time
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -44,6 +45,7 @@ from app.system.api.routes import router as system_router
 from app.system.application.pulse import PulseEngine
 from app.system.application.scheduler import DataScheduler
 from app.trading.api.routes import router as trading_router
+from app.trading.application.mandate import record_day_start_equity
 from app.trading.infrastructure.container import TradingContainer
 
 logger = logging.getLogger(__name__)
@@ -126,6 +128,13 @@ async def lifespan(app: FastAPI):
 
     if settings.pulse_enabled:
         scheduler.add_interval_job("pulse", settings.pulse_interval_seconds, _pulse)
+
+    # mandate 单日亏损的基准权益：每交易日 09:20 记一次（首次买入还会惰性补齐）
+    async def _record_mandate_baseline() -> dict:
+        async with trading.repo_scope() as repo:
+            return await record_day_start_equity(repo)
+
+    scheduler.add_daily_job("mandate-baseline", time(9, 20), _record_mandate_baseline)
     try:
         yield
     finally:

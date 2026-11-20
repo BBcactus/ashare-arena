@@ -112,6 +112,18 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：mandate 前置风控（切片 L，2026-11-20）
+
+> `docs/risk-control.md` §三 把 mandate 写成「代码可校验的授权对象」，但此前四项校验一行没实现——mandate 只是 `/agent/me` 里的展示数字，agent 单票 100% 仓、一天下十笔都不会被拦。这个切片把它接进下单链路。
+
+- **领域纯函数**：`backend/app/trading/domain/mandate.py` —— `MandateLimits`（默认 20%/100%/3%/5，自带区间校验）、`equity_snapshot`（缺价不计 0）、四个单项检查 + `check_mandate`（只拦 BUY，返回全部违规）。比例**比原值、报量化值**（`ROUND_CEILING`），刚越 1 分也会被拦下。
+- **接入**：`place_order` 在「资金/持仓检查之后、入队之前」调用；买入块先 `try_lock_account`（与 matcher 同一把 advisory lock，拿不到 409 `account.busy`），再算 equity → 惰性补基准 → 数当日笔数 → 校验。拒单 `Forbidden` 带 `mandate_value/actual/mandate/violations`，`scope="platform"`。
+- **基准权益**：`capital_account` 加 `day_start_equity` + `day_start_date`（迁移 `de56ced7c0c4`）；调度器 `mandate-baseline` 每交易日 09:20 记录 + 首次买入惰性补齐。
+- **mandate 来源**：认证身份的 `identity.agent.mandate`，**不看请求体 `agent_id`**；未传的内部调用回落 `Settings.default_max_*`，没有旁路。
+- **顺手治坑**：三个 `text_pattern_ops` 拼音索引声明进 ORM（`Security`/`SectorMeta` 的 `__table_args__`），`alembic check` 从此干净，不用每次手工删 autogenerate 误报的 `drop_index`。
+- **验证**：`pytest` **287 passed**（新增 mandate 领域 29 例 + 下单流程 10 例 + 调度器 2 例）；`ruff` 全绿；`alembic check` 无待生成操作；真库冒烟——买 2100 股 @11.00（24%）→ **403 `risk.mandate.position`**（`actual=0.241883`，同时列出笔数越权），把基准改成 105000 后小额买单 → **403 `risk.mandate.daily_loss`**（`actual=0.047667`），`audit_log` 的 `scope` 分别为 `platform` / `broker`。
+- **与规范的差距**：`allowed_playbooks`/`forbidden`/`horizon` 未做；未成交挂单不计入仓位与总仓（多笔挂单可同时通过）；`last_price` 只在成交时更新，权益是「最后成交价估值」；只做前置拒单，没有 `risk.breaker.daily_loss` 熔断事件与当日禁新仓状态（§五 待补）；日亏损基准的盲区是「晚启动且首笔买入晚于 09:20」，此时基准即首笔买入时点。
+
 ### ✅ 已落地：事件补全（event.list 工具 + prompt 最近事件）（切片 K，2026-11-20）
 
 > 合并投递省了唤醒次数，但也带来新问题：一次唤醒只带一个事件，agent 看不到「一起发生的另一批」。这个切片把上下文补回来。
