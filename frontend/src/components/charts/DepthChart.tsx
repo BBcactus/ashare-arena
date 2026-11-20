@@ -1,8 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as echarts from "echarts";
 import type { EChartsOption } from "echarts";
 
-import { formatLots, formatPrice } from "@/lib/format";
+import { formatAmount, formatLots, formatPrice } from "@/lib/format";
 import type { Depth, DepthLevel } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { DOWN_COLOR, UP_COLOR, chartTokens } from "./chart-theme";
@@ -14,28 +14,38 @@ interface DepthChartProps {
 
 interface DepthRow {
   label: string;
-  qty: number;
+  value: number;
   color: string;
 }
 
-function buildRows(bids: DepthLevel[], asks: DepthLevel[]): DepthRow[] {
-  // 顶部由上到下：卖5 → 卖1 → 买1 → 买5；买红（右侧）、卖绿（左侧）。
+type DisplayMode = "lots" | "amount";
+
+function buildRows(
+  bids: DepthLevel[],
+  asks: DepthLevel[],
+  mode: DisplayMode
+): DepthRow[] {
+  // 买卖档统一从零向右，顶部由卖5到卖1、买1到买5。
   const askRows = [...asks].reverse().map((level, index) => ({
     label: `卖${asks.length - index} ${formatPrice(level.price)}`,
-    qty: -level.qty,
+    value: mode === "lots" ? level.qty : Number(level.price) * level.qty,
     color: DOWN_COLOR,
   }));
   const bidRows = bids.map((level, index) => ({
     label: `买${index + 1} ${formatPrice(level.price)}`,
-    qty: level.qty,
+    value: mode === "lots" ? level.qty : Number(level.price) * level.qty,
     color: UP_COLOR,
   }));
   return [...askRows, ...bidRows];
 }
 
-function buildOption(depth: Depth): EChartsOption {
+function formatValue(value: number, mode: DisplayMode) {
+  return mode === "lots" ? formatLots(value) : formatAmount(value);
+}
+
+function buildOption(depth: Depth, mode: DisplayMode): EChartsOption {
   const tokens = chartTokens();
-  const rows = buildRows(depth.bids, depth.asks);
+  const rows = buildRows(depth.bids, depth.asks, mode);
 
   return {
     animation: false,
@@ -43,7 +53,7 @@ function buildOption(depth: Depth): EChartsOption {
     tooltip: {
       trigger: "axis",
       axisPointer: { type: "shadow" },
-      valueFormatter: (value) => formatLots(Math.abs(Number(value))),
+      valueFormatter: (value) => formatValue(Number(value), mode),
     },
     xAxis: {
       type: "value",
@@ -51,7 +61,7 @@ function buildOption(depth: Depth): EChartsOption {
       axisTick: { show: false },
       axisLabel: {
         color: tokens.muted,
-        formatter: (value: number) => formatLots(Math.abs(value)),
+        formatter: (value: number) => formatValue(value, mode),
       },
       splitLine: { lineStyle: { color: tokens.grid } },
     },
@@ -68,8 +78,15 @@ function buildOption(depth: Depth): EChartsOption {
         type: "bar",
         name: "委托量",
         barWidth: "60%",
+        label: {
+          show: true,
+          position: "right",
+          color: tokens.muted,
+          fontSize: 10,
+          formatter: (params) => formatValue(Number(params.value), mode),
+        },
         data: rows.map((row) => ({
-          value: row.qty,
+          value: row.value,
           itemStyle: { color: row.color },
         })),
       },
@@ -77,8 +94,9 @@ function buildOption(depth: Depth): EChartsOption {
   };
 }
 
-/** 五档盘口封装：买红向右、卖绿向左。 */
+/** 五档盘口：买卖委托均从零向右，并可切换手数和金额。 */
 export function DepthChart({ depth, className }: DepthChartProps) {
+  const [mode, setMode] = useState<DisplayMode>("lots");
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<ReturnType<typeof echarts.init> | null>(null);
 
@@ -102,13 +120,33 @@ export function DepthChart({ depth, className }: DepthChartProps) {
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    chart.setOption(buildOption(depth), { notMerge: true });
-  }, [depth]);
+    chart.setOption(buildOption(depth, mode), { notMerge: true });
+  }, [depth, mode]);
 
   return (
-    <div
-      ref={containerRef}
-      className={cn("h-[260px] w-full sm:h-[300px]", className)}
-    />
+    <div className={className}>
+      <div className="mb-2 flex justify-end gap-1" aria-label="盘口显示单位">
+        {([
+          ["lots", "手数"],
+          ["amount", "金额"],
+        ] as const).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            aria-pressed={mode === value}
+            onClick={() => setMode(value)}
+            className={cn(
+              "rounded-md border px-2.5 py-1 text-xs transition-colors",
+              mode === value
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-input bg-background text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+            )}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div ref={containerRef} className="h-[260px] w-full sm:h-[300px]" />
+    </div>
   );
 }

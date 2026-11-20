@@ -48,6 +48,7 @@ export function MarketPage() {
     <div className="space-y-4">
       <IndexBar />
       <OverseasCard />
+      {fact ? <WeatherGrid cells={fact.weather} /> : null}
       <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />
 
       <div className="grid gap-4 lg:grid-cols-12">
@@ -122,7 +123,6 @@ export function MarketPage() {
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <AuctionCard />
-        {fact ? <WeatherGrid cells={fact.weather} /> : null}
         <SectorWaterCard />
         <ThemeCard />
         <CapitalCard />

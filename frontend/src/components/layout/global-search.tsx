@@ -18,7 +18,7 @@ type Hit =
   | { kind: "sector"; row: MarketSearchSector };
 
 /** 顶栏全局搜索：个股 + 板块，支持拼音首字母（yhdz → 银河电子）。 */
-export function GlobalSearch() {
+export function GlobalSearch({ className }: { className?: string }) {
   const navigate = useNavigate();
   const [text, setText] = useState("");
   const [keyword, setKeyword] = useState("");
@@ -83,7 +83,7 @@ export function GlobalSearch() {
   };
 
   return (
-    <div ref={boxRef} className="relative w-[260px] shrink-0">
+    <div ref={boxRef} className={cn("relative w-[260px] shrink-0", className)}>
       <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
       <Input
         value={text}

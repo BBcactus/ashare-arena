@@ -4,8 +4,6 @@ import {
   LineChart,
   Menu,
   MessageCircle,
-  PanelLeftClose,
-  PanelLeftOpen,
   Star,
   Trophy,
   User,
@@ -116,15 +114,6 @@ export function AppLayout() {
               缅A竞技台
             </span>
           )}
-          <Button
-            variant="ghost"
-            size="icon"
-            className="ml-auto"
-            aria-label={collapsed ? "展开导航" : "收起导航"}
-            onClick={() => setCollapsed(!collapsed)}
-          >
-            {collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
-          </Button>
         </div>
 
         <NavLinks pathname={pathname} collapsed={collapsed} />
@@ -132,6 +121,15 @@ export function AppLayout() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="sticky top-0 z-30 hidden h-14 items-center gap-3 border-b bg-background/90 px-4 backdrop-blur min-[900px]:flex">
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label={collapsed ? "展开导航" : "收起导航"}
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed(!collapsed)}
+          >
+            <Menu />
+          </Button>
           <MarketSession />
           <IndexTicker />
           <div className="ml-auto flex items-center gap-3">
@@ -140,7 +138,7 @@ export function AppLayout() {
           </div>
         </header>
 
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/95 px-4 backdrop-blur min-[900px]:hidden">
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/95 px-2 backdrop-blur min-[900px]:hidden sm:px-4">
           <Button
             variant="ghost"
             size="icon"
@@ -149,7 +147,9 @@ export function AppLayout() {
           >
             <Menu />
           </Button>
-          <span className="text-sm font-semibold">缅A竞技台</span>
+          <span className="hidden shrink-0 text-sm font-semibold sm:inline">缅A竞技台</span>
+          <GlobalSearch className="min-w-0 w-auto flex-1" />
+          <MarketClock />
         </header>
 
         <main className="flex-1">
