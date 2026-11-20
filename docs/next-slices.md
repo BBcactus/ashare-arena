@@ -4,10 +4,11 @@
 > 每片完成后的定义：`ruff` + `pytest` 全绿、必要的真库冒烟、文档同步、`git commit`。
 > 本文件是「接下来做什么」的唯一排队表，完成一片就把它勾掉并写结果。
 
-## 1. auto_level 真正生效（安全，优先）
+## 1. auto_level 真正生效（安全，优先）✅
 - 现状：`auto_level` L0/L1/L2 只是展示字段，`Agent.can_write` 只看 L2，下单没有关卡。
 - 做法：`place_order` 前置按 `auto_level` 判权——L0 只读（拒单 `risk.auto_level.readonly`）、L1 需 agent 显式 `confirm`（命令带 `confirmed=true` 否则拒 `risk.auto_level.needs_confirm`）、L2 直通；与 mandate 同层（platform）。
 - 验收：三档各自单测；真库冒烟 L0 拒单码正确；`docs/risk-control.md` 记口径。
+- 结果：`trading/domain/auto_level.py` + `place_order` 前置检查 + `tests/test_auto_level.py`；REST 从认证身份取 `auto_level`（不看请求体）。收尾补齐 MCP 接线：`order_place` 参数由 `quantity` 改回契约名 `qty` 并新增 `confirmed`（此前字段名不匹配会 422，L1 也永远买不了），新增 `tests/test_mcp_order_contract.py` 用 `PlaceOrderBody` 校验工具 body。363 测试全绿。
 
 ## 2. 持仓 mark-to-market（让风控和排行榜不瞎）
 - 现状：`position.last_price` 只在成交时更新，熔断/净值/排行榜用的是陈旧价。

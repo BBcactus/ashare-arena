@@ -92,18 +92,25 @@ async def position_query() -> dict[str, Any]:
 
 
 @server.tool(
-    description="下单：code/side(buy|sell)/price/quantity/reason(必填,为什么)。"
+    description="下单：code/side(buy|sell)/price/qty/reason(必填,为什么)/confirmed。"
+    "L1 半自动档买入必须 confirmed=true（卖出不需要，保证能止损离场）；L0 档一律拒单。"
     "返回「已入队」，不是已成交——成交由撮合器异步完成"
 )
 async def order_place(
-    code: str, side: str, price: float, quantity: int, reason: str
+    code: str,
+    side: str,
+    price: float,
+    qty: int,
+    reason: str,
+    confirmed: bool = False,
 ) -> dict[str, Any]:
     body = {
         "code": code,
         "side": side,
         "price": price,
-        "quantity": quantity,
+        "qty": qty,
         "reason": reason,
+        "confirmed": confirmed,
     }
     try:
         return await _request("POST", "/api/v1/order", json=body)

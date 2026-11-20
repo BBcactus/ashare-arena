@@ -25,7 +25,10 @@ class AgentStatus(StrEnum):
 
 
 class AutoLevel(StrEnum):
-    """常设授权：L0 只建议 / L1 只读 / L2 可写。"""
+    """常设授权（口径见 docs/risk-control.md §五·补）：
+
+    L0 只读（下单全拒）/ L1 半自动（买入需显式确认，卖出放行）/ L2 全自动。
+    """
 
     L0 = "L0"
     L1 = "L1"
