@@ -65,7 +65,28 @@ start ──► running ──► done(正常) / timeout(超时代关) / crashed
 
 - 一个 **session** = agent 一次唤醒从启动到收尾的**完整事件序列**，落库可重放、可审计。
 - 会话事件类型：`wake`(被唤醒) / `tool_call`(调了某工具) / `agent_action`(产出操作) / `note_written` / `agenda_added` / `plan_created` / `wake_done`(收尾) / `timeout` / `crashed`。
-- `wake.done(summary, next_at)` 必须给 outcome（`acted/noop/blocked`）；**没调 → 5 分钟后系统代关记 timeout**。
+- `wake.done(summary, next_at)` 必须给 outcome（`acted/noop/blocked`）；**没调 → 30 分钟后系统代关记 timeout**（正在跑的 codex 长任务不少，5 分钟太紧）。
+- 认领与通知分离：SSE 只 **peek** 通知，认领只由 listener 自己 `/wakes/claim` 做；认领后崩溃，超租约 120s 自动回队，不会直接 dead。
+
+### 3.1 一轮对话 = 一个 turn（batch）
+
+用户消息带 `client_message_id` 时，服务端算 `batch_id = turn-{client_message_id}`，
+落一条 `chat_message`(user) 并投 `human.directive`（payload 带 `batch_id`）。
+listener 认领后**不再自己拼消息**（不调 start_message/chunk/finish），
+只把 CLI 输出映射成事件写库，由服务端物化 agent 气泡：
+
+| kind | 说明 |
+|---|---|
+| `reset` | 本轮开始（重跑时清掉上次残留增量） |
+| `delta` | 增量文本 `{text}`（listener 攒 0.4s / 400 字发一次） |
+| `progress` | 过程提示 `{message}`（可选） |
+| `done` | 收尾 `{text, exit_code, timed_out, duration_s}` → 服务端物化一条 agent 气泡 |
+| `error` | 失败 `{message}`，不物化（增量仍可回放） |
+
+- 写：`POST /agent/turns/{batch_id}/events`，`source_event_id` 幂等（重发不重复写，序号可留洞）。
+- 读：`GET /agent/turns/{batch_id}/events`（SSE）按 `sequence` 回放后 live tail，支持 `Last-Event-ID` 续传；`done|error` 后发 `event: end` 关流。
+- 序号由服务端 `UPDATE agent_conversation SET last_sequence=last_sequence+N RETURNING` 原子分配，并发写不撞号。
+- `chat_message` 部分唯一索引 `(agent_id, batch_id) WHERE role='agent'`：一轮只物化一条气泡，重复 `done` 幂等。
 
 ## 4. 事件中枢（shared/events）—— 核心组件
 

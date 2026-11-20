@@ -145,3 +145,141 @@ def test_prompt_lists_recent_events_when_coalesced() -> None:
     assert "market.break_board · 600002" in prompt
     assert prompt.index("## 四、") < prompt.index("## 最近事件")
     assert prompt.index("## 最近事件") < prompt.index("## 收尾")
+
+
+# -- turn 事件映射（新链路：listener 只写事件，不拼消息）------------------------
+
+
+class FakeTurnClient:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.batches: list[tuple[str, dict]] = []
+        self.fail = fail
+        self.start_message_calls = 0
+        self.say_calls = 0
+
+    async def turn_events(self, batch_id: str, events: list[dict]) -> dict:
+        if self.fail:
+            raise RuntimeError("网络断了")
+        for event in events:
+            self.batches.append((batch_id, event))
+        return {"count": len(events)}
+
+    async def start_message(self, content: str) -> None:
+        self.start_message_calls += 1
+
+    async def say(self, content: str) -> None:
+        self.say_calls += 1
+
+    def kinds(self) -> list[str]:
+        return [event["kind"] for _, event in self.batches]
+
+
+async def test_turn_writer_emits_reset_delta_done() -> None:
+    from app.agent.listener.turn import TurnWriter
+
+    client = FakeTurnClient()
+    writer = TurnWriter(client, batch_id="turn-m1", run_id="run-1")
+
+    await writer.start()
+    await writer.delta("你")
+    await writer.delta("好")
+    await writer.done("你好")
+
+    assert client.kinds() == ["reset", "delta", "done"]
+    delta = client.batches[1][1]
+    assert delta["payload"]["text"] == "你好"
+    assert delta["source_event_id"].startswith("run-1:")
+    done = client.batches[2][1]
+    assert done["payload"]["text"] == "你好"
+    ids = [event["source_event_id"] for _, event in client.batches]
+    assert len(set(ids)) == len(ids)  # 同一次唤醒内不重复
+
+
+async def test_turn_writer_flushes_large_output_without_waiting() -> None:
+    from app.agent.listener.turn import TurnWriter
+
+    client = FakeTurnClient()
+    writer = TurnWriter(client, batch_id="turn-m2", run_id="run-2")
+
+    await writer.delta("x" * 500)
+
+    assert client.kinds() == ["delta"]
+    assert len(client.batches[0][1]["payload"]["text"]) == 500
+
+
+async def test_turn_writer_swallows_transport_failure() -> None:
+    from app.agent.listener.turn import TurnWriter
+
+    writer = TurnWriter(FakeTurnClient(fail=True), batch_id="turn-m3", run_id="run-3")
+
+    await writer.start()
+    await writer.done("照样收尾")  # 不抛异常：写不了事件也不能拖死唤醒
+
+
+async def test_run_session_uses_turn_events_when_batch_present(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    async def fake_run(preset, prompt, *, cwd, env=None, timeout=0, on_line=None):
+        if on_line is not None:
+            await on_line("PO")
+            await on_line("NG")
+        return RunResult(exit_code=0, stdout="PONG", stderr="", duration_s=0.2, timed_out=False)
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="echo", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (
+            _ctx(event_payload={"batch_id": "turn-m4"}),
+            {"thesis": ""},
+            [],
+            [],
+        )
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:90", "run_id": 45, "agent_id": 7, "event_payload": {"batch_id": "turn-m4"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    assert client.start_message_calls == 0  # 新链路不再自己开消息
+    assert client.say_calls == 0
+    assert client.kinds() == ["reset", "delta", "done"]
+    assert client.batches[-1][1]["payload"]["text"] == "PONG"
+
+
+async def test_run_session_falls_back_to_legacy_without_batch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    async def fake_run(preset, prompt, *, cwd, env=None, timeout=0, on_line=None):
+        return RunResult(exit_code=0, stdout="旧路径", stderr="", duration_s=0.1, timed_out=False)
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="echo", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={}), {"thesis": ""}, [], [])
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    await listener._run_session({"session_id": "wake:91", "agent_id": 7, "event_payload": {}})
+
+    assert client.kinds() == []
+    assert client.say_calls == 1  # 旧链路：没有流式就一次性发送

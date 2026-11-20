@@ -14,6 +14,7 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -81,6 +82,14 @@ class ArenaClient:
             await self._post(f"/chat/messages/{message_id}/finish", {})
         except Exception:  # noqa: BLE001 - 收尾失败不影响主流程
             return
+
+    async def turn_events(
+        self, batch_id: str, events: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """把一批 turn 事件写回平台（`source_event_id` 幂等，重发不重复写）。"""
+        return await self._post(
+            f"/turns/{quote(str(batch_id), safe='')}/events", {"events": events}
+        )
 
     async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=self.timeout) as client:

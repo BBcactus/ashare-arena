@@ -20,6 +20,7 @@ from typing import Any
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.prompt import WakeContext, build_prompt
 from app.agent.listener.runner import PRESETS, CliPreset, run_cli_streaming
+from app.agent.listener.turn import TurnWriter
 
 logger = logging.getLogger(__name__)
 
@@ -289,31 +290,77 @@ class Listener:
             ctx.origin,
             ctx.access,
         )
-        # 流式：先开一条 agent 消息，CLI 每吐一行就往回追加；失败则退回一次性发送
-        message_id = await self.client.start_message("…")
+        # 新链路：一轮对话 = 一个 batch，把 CLI 输出映射成 turn 事件写库，
+        # 消息由服务端在 done 时物化；旧唤醒（payload 无 batch_id）仍走老路径。
+        batch_id = str(ctx.event_payload.get("batch_id") or "")
         streamed: list[str] = []
+        if batch_id:
+            writer = TurnWriter(
+                self.client,
+                batch_id=batch_id,
+                run_id=str(item.get("run_id") or session_id),
+            )
+            await writer.start()
 
-        async def on_line(delta: str) -> None:
-            if not delta.strip() or message_id is None:
-                return
-            streamed.append(delta)
-            await self.client.chunk(message_id, delta)
+            async def on_turn_line(delta: str) -> None:
+                if not delta.strip():
+                    return
+                streamed.append(delta)
+                await writer.delta(delta)
 
-        result = await run_cli_streaming(
-            self.config.preset,
-            prompt,
-            cwd=session_dir,
-            env=env,
-            timeout=self.config.run_timeout,
-            on_line=on_line,
-        )
-        if message_id is not None:
-            await self.client.finish_message(message_id)
-        if not streamed and result.stdout.strip():
-            # 没流式（比如 CLI 不逐行输出）：退回一次性发送
-            await self.client.say(result.stdout.strip()[:4000])
-        (session_dir / "stdout.log").write_text(result.stdout, encoding="utf-8")
-        (session_dir / "stderr.log").write_text(result.stderr, encoding="utf-8")
+            result = await run_cli_streaming(
+                self.config.preset,
+                prompt,
+                cwd=session_dir,
+                env=env,
+                timeout=self.config.run_timeout,
+                on_line=on_turn_line,
+            )
+            (session_dir / "stdout.log").write_text(result.stdout, encoding="utf-8")
+            (session_dir / "stderr.log").write_text(result.stderr, encoding="utf-8")
+            text = "".join(streamed).strip() or result.stdout.strip()
+            if text:
+                await writer.done(
+                    text,
+                    exit_code=result.exit_code,
+                    timed_out=result.timed_out,
+                    duration_s=round(result.duration_s, 1),
+                )
+            else:
+                reason = (
+                    result.stderr.strip()[-800:] or f"CLI 退出码 {result.exit_code}"
+                )
+                await writer.error(
+                    reason,
+                    exit_code=result.exit_code,
+                    timed_out=result.timed_out,
+                    duration_s=round(result.duration_s, 1),
+                )
+        else:
+            # 旧链路：先开一条 agent 消息，CLI 每吐一行就往回追加；失败退回一次性发送
+            message_id = await self.client.start_message("…")
+
+            async def on_line(delta: str) -> None:
+                if not delta.strip() or message_id is None:
+                    return
+                streamed.append(delta)
+                await self.client.chunk(message_id, delta)
+
+            result = await run_cli_streaming(
+                self.config.preset,
+                prompt,
+                cwd=session_dir,
+                env=env,
+                timeout=self.config.run_timeout,
+                on_line=on_line,
+            )
+            if message_id is not None:
+                await self.client.finish_message(message_id)
+            if not streamed and result.stdout.strip():
+                # 没流式（比如 CLI 不逐行输出）：退回一次性发送
+                await self.client.say(result.stdout.strip()[:4000])
+            (session_dir / "stdout.log").write_text(result.stdout, encoding="utf-8")
+            (session_dir / "stderr.log").write_text(result.stderr, encoding="utf-8")
 
         outcome = DEFAULT_OUTCOME if result.ok else "blocked"
         summary = result.summary()

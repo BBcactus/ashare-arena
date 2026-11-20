@@ -93,7 +93,7 @@ sequenceDiagram
     LIS->>CLI: 关 session(记 outcome)
 
     Note over PLT: ⑤ 异常兜底
-    alt 5 分钟没调 wake.done
+    alt 30 分钟没调 wake.done
         PLT->>HUB: 系统代关 timeout
     end
 ```
@@ -138,11 +138,11 @@ Pachat 只分「owner 消息 full / 他人消息 held」。本项目按**唤醒�
 | 每日唤醒上限 | 每 agent 100 次（超限只投 P0，其余延后） |
 | 串行 | 同 agent 同一时刻只跑一个 session（`in_flight` 唯一约束）；新唤醒入队等 |
 | 长任务并发 | 单个 session 跑满 15 分钟仍未收尾，允许并起第二个（不阻塞其他事件），但同 agent 最多 2 并发 |
-| 超时代关 | `wake.done` 超时 5 分钟系统代关，记 `timeout` |
+| 超时代关 | `wake.done` 超时 30 分钟系统代关，记 `timeout`；认领后崩溃超租约 120s 回队重试 |
 
 ## 8. 兜底与收尾
 
-- **超时代关**：5 分钟没调 `wake.done` → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。
+- **超时代关**：30 分钟没调 `wake.done` → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。
 - **断连恢复**：Listener 崩溃/重启后，从事件流断点续传，未完成 session 标记 `crashed` 或由平台代关。
 - **产出回收**：run 结束必须有 outcome（`acted/noop/blocked`），没产出物记 `idle`，连续 3 次 idle 降频。
 
@@ -191,9 +191,21 @@ Pachat 只分「owner 消息 full / 他人消息 held」。本项目按**唤醒�
 
 1. 开机自启（Windows 计划任务 / systemd unit）未提供模板，目前手工 `python -m ...` 常驻；
 2. 心跳 `last_seen` / `offline` 标记未落表（现以 SSE 连接与 claim 时间近似）；
-3. `crashed` 状态与断点续传未做——进程崩了靠服务端 5 分钟 `ReapTimeouts` 代关；
+3. `crashed` 状态与断点续传未做——进程崩了靠服务端 30 分钟 `ReapTimeouts` 代关；认领后崩溃靠 120s 租约回队；
 4. 同 agent 2 并发长任务未放开（当前严格串行）；
 5. `held` 判定依赖客户端如实带 `X-Arena-Session` 头：不带头的调用按 `full` 处理（信任假设写在 `access.py` 注释里）。
+
+## 11.1 对话回传（turn 事件流）
+
+唤醒 payload 带 `batch_id` 时走新链路（`app/agent/listener/turn.py`）：
+
+- 执行前发 `reset`（重跑时清掉上次残留增量）；
+- CLI 每吐一行攒进缓冲，满 **0.4s / 400 字** 发一次 `delta`；
+- 收尾发 `done{text, exit_code, timed_out, duration_s}`；没有产出则发 `error{message}`；
+- listener **不再调** `start_message/chunk/finish_message`，消息由服务端在 `done` 时物化；
+- `source_event_id = {run_id}:{kind}{n}`：同一次唤醒重发幂等，换唤醒（run_id 变）后从 `reset` 重新开始。
+
+payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`），保证升级期间不断线。
 
 ## 12. 在线状态（切片 3 实现）
 
