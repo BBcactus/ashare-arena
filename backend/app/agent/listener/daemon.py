@@ -12,14 +12,21 @@ import asyncio
 import contextlib
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from app.agent.listener.client import ArenaClient
-from app.agent.listener.prompt import WakeContext, build_prompt
-from app.agent.listener.runner import PRESETS, CliPreset, run_cli_streaming
+from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
+from app.agent.listener.runner import (
+    PRESETS,
+    CliPreset,
+    claude_session_args,
+    resume_command,
+    run_cli_streaming,
+)
 from app.agent.listener.turn import TurnWriter
 
 logger = logging.getLogger(__name__)
@@ -155,6 +162,7 @@ class Listener:
                     with contextlib.suppress(asyncio.CancelledError):
                         await sse_task
         finally:
+            await self.client.aclose()
             self._lock.release()
         return 0
 
@@ -260,22 +268,22 @@ class Listener:
         ), desk, notes, recent
 
     async def _run_session(self, item: dict[str, Any]) -> SessionOutcome | None:
+        claimed_at = time.monotonic()
         session_id = str(item.get("session_id") or "")
         if not session_id:
             logger.warning("唤醒项缺 session_id，跳过：%s", item)
             return None
 
-        session_dir = self.config.workdir / session_id.replace(":", "-")
-        session_dir.mkdir(parents=True, exist_ok=True)
+        # CLI 的工作目录必须稳定（claude/codex 的会话按 cwd 归档，换目录就 resume 不上）；
+        # 每轮的 prompt/日志另放 runs/<session> 下，方便排查。
+        agent_dir = self.config.workdir / f"agent-{item.get('agent_id') or self.config.agent_id}"
+        run_dir = agent_dir / "runs" / session_id.replace(":", "-")
+        run_dir.mkdir(parents=True, exist_ok=True)
 
         ctx, desk, notes, recent = await self._context(item)
         owner_notes = ""
         if self.config.notes_path and self.config.notes_path.exists():
             owner_notes = self.config.notes_path.read_text(encoding="utf-8")
-        prompt = build_prompt(
-            ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
-        )
-        (session_dir / "prompt.md").write_text(prompt, encoding="utf-8")
 
         env = {
             "ARENA_BASE_URL": self.config.base_url,
@@ -290,10 +298,26 @@ class Listener:
             ctx.origin,
             ctx.access,
         )
+        preset = self.config.preset
+        cli = self.config.cli
+        # claude 的全局配置里没有竞技场 MCP：每次唤起显式挂上（--strict-mcp-config 顺带挡掉无关 MCP）；
+        # 对话轮（human）再裁掉与交易无关的内置工具，压 token（见 docs/agent-chat-latency.md §D）。
+        extra_args: tuple[str, ...] = ()
+        if cli == "claude":
+            extra_args = claude_session_args(
+                python=sys.executable,
+                backend_dir=str(Path(__file__).resolve().parents[3]),
+                base_url=self.config.base_url,
+                api_key=self.config.api_key,
+                session_id=session_id,
+                trim_tools=ctx.origin == "human",
+            )
         # 新链路：一轮对话 = 一个 batch，把 CLI 输出映射成 turn 事件写库，
         # 消息由服务端在 done 时物化；旧唤醒（payload 无 batch_id）仍走老路径。
         batch_id = str(ctx.event_payload.get("batch_id") or "")
         streamed: list[str] = []
+        writer: TurnWriter | None = None
+        message_id: int | None = None
         if batch_id:
             writer = TurnWriter(
                 self.client,
@@ -301,23 +325,94 @@ class Listener:
                 run_id=str(item.get("run_id") or session_id),
             )
             await writer.start()
+        else:
+            # 旧链路：先开一条 agent 消息，CLI 每吐一行就往回追加
+            message_id = await self.client.start_message("…")
 
-            async def on_turn_line(delta: str) -> None:
-                if not delta.strip():
-                    return
-                streamed.append(delta)
+        async def on_line(delta: str) -> None:
+            if not delta.strip():
+                return
+            streamed.append(delta)
+            if writer is not None:
                 await writer.delta(delta)
+            elif message_id is not None:
+                await self.client.chunk(message_id, delta)
 
+        async def on_progress(message: str) -> None:
+            if writer is not None:
+                await writer.progress(message)
+
+        # 续用上一轮 CLI 会话（优化项 C）：只补增量 prompt，不重灌四段上下文
+        resume_id = await self.client.cli_session(cli) if preset.resume else ""
+        attempt = 0
+        while True:
+            resumed_command = resume_command(preset, resume_id)
+            command = (resumed_command or preset.command) + extra_args
+            prompt = (
+                build_resume_prompt(ctx, owner_notes=owner_notes)
+                if resumed_command
+                else build_prompt(
+                    ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+                )
+            )
+            (run_dir / ("prompt.md" if attempt == 0 else f"prompt.retry{attempt}.md")).write_text(
+                prompt, encoding="utf-8"
+            )
+            if writer is not None:
+                await writer.progress("续用上一轮会话" if command else "加载上下文")
+            spawn_at = time.monotonic()
             result = await run_cli_streaming(
-                self.config.preset,
+                preset,
                 prompt,
-                cwd=session_dir,
+                cwd=agent_dir,
                 env=env,
                 timeout=self.config.run_timeout,
-                on_line=on_turn_line,
+                command=command,
+                on_line=on_line,
+                on_progress=on_progress,
             )
-            (session_dir / "stdout.log").write_text(result.stdout, encoding="utf-8")
-            (session_dir / "stderr.log").write_text(result.stderr, encoding="utf-8")
+            if resumed_command and attempt == 0 and (
+                not result.ok or not result.stdout.strip()
+            ):
+                # 会话过期/换机：清掉会话号，退回全量 prompt 再跑一次
+                logger.warning(
+                    "续用会话失败（exit=%s），清掉会话号重跑：%s",
+                    result.exit_code,
+                    result.stderr.strip()[-200:],
+                )
+                await self.client.set_cli_session(cli, "")
+                resume_id = ""
+                attempt = 1
+                streamed.clear()
+                if writer is not None:
+                    await writer.start()  # reset：覆盖刚才流出去的半截内容
+                continue
+            break
+
+        if result.session_id:
+            await self.client.set_cli_session(cli, result.session_id)
+        (run_dir / ("stdout.log" if attempt == 0 else f"stdout.retry{attempt}.log")).write_text(
+            result.stdout, encoding="utf-8"
+        )
+        (run_dir / ("stderr.log" if attempt == 0 else f"stderr.retry{attempt}.log")).write_text(
+            result.stderr, encoding="utf-8"
+        )
+
+        timing = {
+            "cli": cli,
+            "resumed": bool(resumed_command),
+            "context_ms": round((spawn_at - claimed_at) * 1000),
+            "spawn_to_first_delta_ms": (
+                round(result.first_output_s * 1000)
+                if result.first_output_s is not None
+                else None
+            ),
+            "run_ms": round(result.duration_s * 1000),
+            "total_ms": round((time.monotonic() - claimed_at) * 1000),
+        }
+        timing.update(result.usage)
+
+        if writer is not None:
             text = "".join(streamed).strip() or result.stdout.strip()
             if text:
                 await writer.done(
@@ -325,6 +420,7 @@ class Listener:
                     exit_code=result.exit_code,
                     timed_out=result.timed_out,
                     duration_s=round(result.duration_s, 1),
+                    timing=timing,
                 )
             else:
                 reason = (
@@ -335,32 +431,28 @@ class Listener:
                     exit_code=result.exit_code,
                     timed_out=result.timed_out,
                     duration_s=round(result.duration_s, 1),
+                    timing=timing,
                 )
         else:
-            # 旧链路：先开一条 agent 消息，CLI 每吐一行就往回追加；失败退回一次性发送
-            message_id = await self.client.start_message("…")
-
-            async def on_line(delta: str) -> None:
-                if not delta.strip() or message_id is None:
-                    return
-                streamed.append(delta)
-                await self.client.chunk(message_id, delta)
-
-            result = await run_cli_streaming(
-                self.config.preset,
-                prompt,
-                cwd=session_dir,
-                env=env,
-                timeout=self.config.run_timeout,
-                on_line=on_line,
-            )
             if message_id is not None:
                 await self.client.finish_message(message_id)
             if not streamed and result.stdout.strip():
                 # 没流式（比如 CLI 不逐行输出）：退回一次性发送
                 await self.client.say(result.stdout.strip()[:4000])
-            (session_dir / "stdout.log").write_text(result.stdout, encoding="utf-8")
-            (session_dir / "stderr.log").write_text(result.stderr, encoding="utf-8")
+
+        logger.info(
+            "turn.timing session=%s cli=%s resumed=%s context=%dms first_delta=%sms "
+            "run=%dms total=%dms in_tokens=%s out_tokens=%s",
+            session_id,
+            cli,
+            timing["resumed"],
+            timing["context_ms"],
+            timing["spawn_to_first_delta_ms"],
+            timing["run_ms"],
+            timing["total_ms"],
+            int(timing.get("input_tokens") or 0),
+            int(timing.get("output_tokens") or 0),
+        )
 
         outcome = DEFAULT_OUTCOME if result.ok else "blocked"
         summary = result.summary()

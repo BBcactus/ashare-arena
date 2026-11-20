@@ -152,6 +152,10 @@ class AgentConversation(Base):
     title: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     # 由 `UPDATE ... last_sequence = last_sequence + N RETURNING` 原子分配
     last_sequence: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    #: `{cli_name: session_id}`——listener 下一轮 `--resume` 续用（省一次上下文重灌）
+    cli_sessions: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()

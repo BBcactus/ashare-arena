@@ -76,7 +76,7 @@ A股盘面问答要的是"秒回 + 能干活"，所以这三件事都得打掉�
   4. 会话失效（CLI 报找不到 session）→ 清空 `cli_session_id` 走首轮路径，用户无感。
 - 收益：token 降 50–70%，首字延迟随之下移；多轮连贯（"它记得上一句"）。
 - 风险：跨轮记忆会让审计变模糊 → 对策是**每轮仍然落 `chat_message` 与 turn 事件**，审计以事件流为准，不以 CLI 会话为准。
-- 配置开关：`listener --session-reuse on|off`，默认 off 起步，按 CLI 验证后开。
+- 配置开关：原计划 `listener --session-reuse on|off` 默认 off；实测后直接**默认开**（失效自动回退一次），暂不加开关，需要时再加。
 
 ### D. 工具集裁剪（token 瘦身）
 
@@ -106,6 +106,37 @@ A股盘面问答要的是"秒回 + 能干活"，所以这三件事都得打掉�
 | P2 | 会话续用（C） | `cli_session_id` + 增量 prompt + 失效回退 | 首字 p50 ≤ 3s、token 降 ≥ 50% |
 | P3 | 常驻进程（E）评估 | 设计稿，不写码 | — |
 
+### 5.1 落地状态（2026-11-21，P0–P2 已上线）
+
+| 项 | 状态 | 位置 |
+|---|---|---|
+| P0 埋点 | ✅ `timing` 进 done payload + `turn.timing` 一行日志（含 `in_tokens/out_tokens`） | `backend/app/agent/listener/daemon.py` |
+| P0 claude 流式 | ✅ `StreamParser` 解析 `stream_event/content_block_delta/text_delta`，无 partial 时用 `assistant/result` 兜底 | `backend/app/agent/listener/runner.py` |
+| P1 progress（B） | ✅ spawn 前发"加载上下文/续用上一轮会话"（+0.06s），init/tool_use/stderr hook 都映射进度；2s 节流、单轮上限 20 | `runner.py` + `turn.py` |
+| P1 工具集裁剪（D） | ✅ 对话轮（`origin=human`）`--disallowedTools` 裁掉编码类内置工具；`--mcp-config ... --strict-mcp-config` 只挂竞技场 MCP | `runner.claude_session_args` + `daemon._run_session` |
+| P2 会话续用（C） | ✅ `agent_conversation.cli_sessions` 存 `${cli: session_id}`；`claude --resume` / `codex exec resume`；增量 prompt；失败自动清号重跑 | 迁移 `20261121_c4d5e6f7a8b9`、`runner.resume_command`、`prompt.build_resume_prompt` |
+| P3 常驻进程（E） | ⏸ 未做（按文档只评估） | — |
+
+**实测（同一台机器，agent 3，claude 2.1.329，模型走网关）**
+
+| 轮次 | 模式 | reset→首 delta | 整轮 | input tokens |
+|---|---|---|---|---|
+| codex 基线（历史） | 每轮全量 prompt | 32–43s | 32–54s | 16k–24k |
+| claude 首轮 | 全量 prompt | 18.6s | 20.0s | 23.4k |
+| claude 第 2 轮 | 全量（会话号读错，未续用） | 33.1s | 34.3s | — |
+| claude 第 3 轮 | `--resume` | **9.3s** | **10.6s** | — |
+| claude 对话轮 + 查账户 | `--resume` + MCP 工具 | 17.8s | 19.6s | 36.0k（含 108k cache read） |
+
+结论：续用把首字从 33s 压到 9s；带工具的一轮受"ToolSearch → 工具 → 回答"三次模型往返影响回到 ~18s。
+P2 的"首字 p50 ≤ 3s"**未达成**——剩余时间主要是 CLI 冷启动（~6.7s 到 init）与模型往返，需要 P3 常驻进程才能继续下压；
+token 降幅在纯问答轮为 23.4k→16.1k（−31%，未到 −50%），差的那部分主要是 Claude Code 自身系统提示，不是本项目的 prompt。
+
+**两个 Windows/CLI 坑（已修，别再踩）**
+
+1. `claude` 是 npm 的 `claude.cmd` 垫片，`asyncio.create_subprocess_exec("claude")` 直接 exit 127；统一走 `resolve_command()`（`shutil.which` 按 PATHEXT 解析全名）。
+2. `/api/v1/cli-session` 返回 `{data:{fact:{...}}}`，读会话号必须取 `fact` 内层，否则永远续不上（症状：`resumed=false` + 每轮 33s）。
+3. claude 的全局配置里没有竞技场 MCP，listener 必须每轮注入 `--mcp-config`（含 `PYTHONPATH=<backend>`），否则 agent 查不了账户/行情。
+
 ## 6. 度量怎么做（P0 必须先落地，否则后面全靠感觉）
 
 - listener 在 `done` payload 里加 `timing`：`{claimed_at, spawn_at, first_output_at, first_delta_at, done_at}`（都是本地时钟，服务端以 `created_at` 校准）；同时打一行结构化日志 `turn.timing agent=3 batch=… spawn_ms=… first_ms=… total_ms=…`。
@@ -131,7 +162,7 @@ A股盘面问答要的是"秒回 + 能干活"，所以这三件事都得打掉�
 | 风险 | 影响 | 对策 |
 |---|---|---|
 | CLI 版本差异导致 resume/--json 不可用 | C/A 失效 | preset 里声明能力，启动自检 + 降级到现状 |
-| 跨轮会话导致"串味"（上一轮上下文污染判断） | 判断质量 | 每轮仍注入第 2 段"现在什么情况"，并以 `reset` 划界；提供 `--session-reuse off` |
+| 跨轮会话导致"串味"（上一轮上下文污染判断） | 判断质量 | 每轮仍注入第 2 段"现在什么情况"，并以 `reset` 划界；需要时再加 `--session-reuse off` |
 | 工具集裁剪裁掉了 agent 依赖的工具 | 功能退化 | 裁剪清单进文档 + 每 preset 一轮冒烟（"查行情→下单→撤单→笔记"） |
 | progress 太吵 | 界面闪 | 同文案 2s 节流、单轮上限 20 |
 

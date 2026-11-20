@@ -153,6 +153,37 @@ def _last_time(desk: dict[str, Any] | None, notes: list[dict[str, Any]] | None) 
     return "## 四、上次你留了什么\n\n" + "\n".join(lines)
 
 
+def build_resume_prompt(ctx: WakeContext, *, owner_notes: str = "") -> str:
+    """续用会话时的增量 prompt（`docs/agent-chat-latency.md` 优化项 C）。
+
+    `--resume` 已经把上一轮的身份、desk、笔记、owner 指令全部带回来了，
+    这里只补「这一轮新发生了什么 + 当次授权」，避免每次重灌 3.6KB 上下文。
+    """
+    lines = [
+        "## 新的一轮唤醒（接着上次的会话继续，不要重复自我介绍）",
+        "",
+        f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
+        f"- 触发事件：`{ctx.event_type or '未指定'}`",
+        f"- 会话号：`{ctx.session_id}`",
+        f"- 现在：{ctx.now_text or '以 MCP 工具返回的 as_of 为准'}",
+    ]
+    if ctx.event_payload:
+        lines.append(f"- 事件内容：`{ctx.event_payload}`")
+    if ctx.access == "held":
+        lines.append(
+            "- **当次授权：held**（本次是平台自动唤醒，不能开新仓；可读、可记、可排、可撤单）"
+        )
+    else:
+        lines.append("- **当次授权：full**（按 mandate 全权，仍受风控前置检查）")
+    if owner_notes.strip():
+        lines.append("")
+        lines.append("## owner 的持久指令（只读，不许改）")
+        lines.append(owner_notes.strip())
+    lines.append("")
+    lines.append(CLOSING_RULES)
+    return "\n".join(lines) + "\n"
+
+
 def build_prompt(
     ctx: WakeContext,
     *,

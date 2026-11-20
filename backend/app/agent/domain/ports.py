@@ -217,3 +217,11 @@ class ConversationRepositoryPort(Protocol):
     async def has_terminal_event(self, *, conversation_id: int, batch_id: str) -> bool:
         """该 batch 是否已出现终态事件（done/error）：决定 SSE 能否收尾。"""
         ...
+
+    async def get_cli_session(self, *, agent_id: int, cli: str) -> str:
+        """取该 agent 在某个 CLI 上的上一轮会话号（空 = 没有，走全量 prompt）。"""
+        ...
+
+    async def set_cli_session(self, *, agent_id: int, cli: str, session_id: str) -> None:
+        """记录 CLI 会话号；`session_id` 为空 = 清掉（续用失败时降级）。"""
+        ...

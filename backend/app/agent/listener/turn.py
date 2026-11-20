@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 FLUSH_INTERVAL_SECONDS = 0.4
 FLUSH_CHARS = 400
 MAX_TEXT_CHARS = 4000
+#: 进度提示节流：同一句 2s 内只发一次，整轮最多 30 条（前端只显示最后一条）
+PROGRESS_MIN_INTERVAL_SECONDS = 2.0
+MAX_PROGRESS_EVENTS = 30
 
 
 class TurnWriter:
@@ -32,6 +35,10 @@ class TurnWriter:
         self._chars = 0
         self._last_flush = time.monotonic()
         self._failed = 0
+        self._last_progress = ""
+        self._last_progress_at = 0.0
+        self._progress_count = 0
+        self.timing: dict[str, Any] = {}
 
     # -- 内部 -----------------------------------------------------------
 
@@ -85,12 +92,28 @@ class TurnWriter:
         await self._send("delta", {"text": text})
 
     async def progress(self, message: str) -> None:
-        await self._send("progress", {"message": message[:500]})
+        """过程提示（工具调用/状态）。节流 + 去重，避免把事件流灌满。"""
+        text = message.strip()[:500]
+        now = time.monotonic()
+        if not text or self._progress_count >= MAX_PROGRESS_EVENTS:
+            return
+        if text == self._last_progress and now - self._last_progress_at < PROGRESS_MIN_INTERVAL_SECONDS:
+            return
+        self._last_progress = text
+        self._last_progress_at = now
+        self._progress_count += 1
+        await self._send("progress", {"message": text})
 
     async def done(self, text: str, **extra: Any) -> None:
         await self.flush()
-        await self._send("done", {"text": text[:MAX_TEXT_CHARS], **extra})
+        payload = {"text": text[:MAX_TEXT_CHARS], **extra}
+        if self.timing:
+            payload["timing"] = self.timing
+        await self._send("done", payload)
 
     async def error(self, message: str, **extra: Any) -> None:
         await self.flush()
-        await self._send("error", {"message": message[:1000], **extra})
+        payload = {"message": message[:1000], **extra}
+        if self.timing:
+            payload["timing"] = self.timing
+        await self._send("error", payload)

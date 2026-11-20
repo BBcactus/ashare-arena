@@ -156,6 +156,8 @@ class FakeTurnClient:
         self.fail = fail
         self.start_message_calls = 0
         self.say_calls = 0
+        self.session_id = ""
+        self.session_writes: list[str] = []
 
     async def turn_events(self, batch_id: str, events: list[dict]) -> dict:
         if self.fail:
@@ -169,6 +171,16 @@ class FakeTurnClient:
 
     async def say(self, content: str) -> None:
         self.say_calls += 1
+
+    async def cli_session(self, cli: str) -> str:
+        return self.session_id
+
+    async def set_cli_session(self, cli: str, session_id: str) -> None:
+        self.session_id = session_id
+        self.session_writes.append(session_id)
+
+    async def done(self, *, session_id: str, outcome: str, summary: str) -> None:
+        self.done_calls = getattr(self, "done_calls", 0) + 1
 
     def kinds(self) -> list[str]:
         return [event["kind"] for _, event in self.batches]
@@ -222,11 +234,17 @@ async def test_run_session_uses_turn_events_when_batch_present(
     from app.agent.listener import daemon as daemon_mod
     from app.agent.listener.runner import RunResult
 
-    async def fake_run(preset, prompt, *, cwd, env=None, timeout=0, on_line=None):
+    async def fake_run(
+        preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
+        on_progress=None, on_session=None,
+    ):
         if on_line is not None:
             await on_line("PO")
             await on_line("NG")
-        return RunResult(exit_code=0, stdout="PONG", stderr="", duration_s=0.2, timed_out=False)
+        return RunResult(
+            exit_code=0, stdout="PONG", stderr="", duration_s=0.2,
+            timed_out=False, first_output_s=0.1, session_id="sid-1",
+        )
 
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
 
@@ -253,8 +271,10 @@ async def test_run_session_uses_turn_events_when_batch_present(
     assert outcome is not None and outcome.outcome == "acted"
     assert client.start_message_calls == 0  # 新链路不再自己开消息
     assert client.say_calls == 0
-    assert client.kinds() == ["reset", "delta", "done"]
+    assert client.kinds() == ["reset", "progress", "delta", "done"]
     assert client.batches[-1][1]["payload"]["text"] == "PONG"
+    assert client.batches[-1][1]["payload"]["timing"]["resumed"] is False
+    assert client.session_writes == ["sid-1"]  # 会话号落库，下一轮可续用
 
 
 async def test_run_session_falls_back_to_legacy_without_batch(
@@ -263,7 +283,10 @@ async def test_run_session_falls_back_to_legacy_without_batch(
     from app.agent.listener import daemon as daemon_mod
     from app.agent.listener.runner import RunResult
 
-    async def fake_run(preset, prompt, *, cwd, env=None, timeout=0, on_line=None):
+    async def fake_run(
+        preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
+        on_progress=None, on_session=None,
+    ):
         return RunResult(exit_code=0, stdout="旧路径", stderr="", duration_s=0.1, timed_out=False)
 
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
@@ -283,3 +306,283 @@ async def test_run_session_falls_back_to_legacy_without_batch(
 
     assert client.kinds() == []
     assert client.say_calls == 1  # 旧链路：没有流式就一次性发送
+
+
+# -- CLI 输出解析 / 会话续用（docs/agent-chat-latency.md 优化项 A、C）--------------
+
+
+def test_stream_parser_claude_emits_partial_deltas_and_tool_progress() -> None:
+    import json
+
+    from app.agent.listener.runner import PARSER_CLAUDE, StreamParser
+
+    parser = StreamParser(PARSER_CLAUDE)
+
+    def feed(obj: dict) -> list[tuple[str, str]]:
+        return parser.feed(json.dumps(obj))
+
+    init = feed({"type": "system", "subtype": "init", "session_id": "sid-9"})
+    assert ("session", "sid-9") in init
+    assert parser.session_id == "sid-9"
+
+    tool = feed(
+        {
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_start",
+                "content_block": {"type": "tool_use", "name": "quote_get"},
+            },
+        }
+    )
+    assert tool == [("progress", "调用 quote_get")]
+
+    delta = feed(
+        {
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": "在"},
+            },
+        }
+    )
+    assert delta == [("delta", "在")]
+
+    # 已经流式过：整段 assistant / result 不再重复吐
+    assert feed({"type": "assistant", "message": {"content": [{"type": "text", "text": "在线"}]}}) == []
+    assert feed({"type": "result", "session_id": "sid-9", "result": "在线"}) == []
+
+
+def test_stream_parser_claude_uses_assistant_without_partials() -> None:
+    import json
+
+    from app.agent.listener.runner import PARSER_CLAUDE, StreamParser
+
+    parser = StreamParser(PARSER_CLAUDE)
+    chunks = parser.feed(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "整段回答"}]},
+            }
+        )
+    )
+    assert chunks == [("delta", "整段回答")]
+    assert parser.feed(json.dumps({"type": "system", "subtype": "hook_started"})) == []
+
+
+def test_resume_command_per_preset() -> None:
+    from app.agent.listener.runner import PRESETS, resume_command
+
+    claude = resume_command(PRESETS["claude"], "abc")
+    assert claude is not None and claude[-2:] == ("--resume", "abc")
+    assert "--include-partial-messages" in claude
+
+    codex = resume_command(PRESETS["codex"], "thread-1")
+    assert codex == ("codex", "exec", "resume", "thread-1", "-")
+
+    assert resume_command(PRESETS["echo"], "x") is None
+    assert resume_command(PRESETS["codex"], "") is None
+
+
+def test_stderr_progress_maps_known_hints() -> None:
+    from app.agent.listener.runner import stderr_progress
+
+    assert stderr_progress("hook: PreToolUse Bash") == "工具前置检查 Bash"
+    assert stderr_progress("mcp: ashare-arena/quote_get started") == "调用 MCP 工具 ashare-arena/quote_get started"
+    assert stderr_progress("random noise") == ""
+
+
+async def test_turn_writer_throttles_duplicate_progress() -> None:
+    from app.agent.listener.turn import TurnWriter
+
+    client = FakeTurnClient()
+    writer = TurnWriter(client, batch_id="turn-p1", run_id="run-p")
+
+    await writer.progress("调用 quote_get")
+    await writer.progress("调用 quote_get")  # 2s 内同一句：丢掉
+
+    assert client.kinds() == ["progress"]
+
+
+async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> None:
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    seen: dict[str, object] = {}
+
+    async def fake_run(
+        preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
+        on_progress=None, on_session=None,
+    ):
+        seen["command"] = command
+        seen["prompt"] = prompt
+        seen["cwd"] = cwd
+        return RunResult(
+            exit_code=0, stdout="续上", stderr="", duration_s=0.1,
+            timed_out=False, first_output_s=0.05, session_id="sid-new",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    client.session_id = "sid-old"
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-r1"}), {}, [], [])
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    await listener._run_session(
+        {"session_id": "wake:92", "agent_id": 7, "event_payload": {"batch_id": "turn-r1"}}
+    )
+
+    command = seen["command"]
+    assert command is not None
+    # 续用参数与运行时注入的 MCP 配置共存
+    assert command[command.index("--resume") + 1] == "sid-old"
+    assert "--strict-mcp-config" in command
+    assert "ashare-arena" in command[command.index("--mcp-config") + 1]
+    # 续用走增量 prompt：不再有四段上下文
+    assert "新的一轮唤醒" in str(seen["prompt"])
+    assert "## 一、你是谁" not in str(seen["prompt"])
+    # 工作目录稳定在 agent 级（否则 --resume 找不到会话）
+    assert str(seen["cwd"]).endswith("agent-7")
+    assert client.session_writes == ["sid-new"]
+
+
+async def test_run_session_retries_full_prompt_when_resume_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    prompts: list[str] = []
+    commands: list[object] = []
+
+    async def fake_run(
+        preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
+        on_progress=None, on_session=None,
+    ):
+        prompts.append(prompt)
+        commands.append(command)
+        if command is not None and "--resume" in command:
+            return RunResult(
+                exit_code=1, stdout="", stderr="session not found",
+                duration_s=0.1, timed_out=False,
+            )
+        return RunResult(
+            exit_code=0, stdout="重跑成功", stderr="", duration_s=0.1,
+            timed_out=False, session_id="sid-2",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    client.session_id = "sid-dead"
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-r2"}), {}, [], [])
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:93", "agent_id": 7, "event_payload": {"batch_id": "turn-r2"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    assert commands[0] is not None and "--resume" in commands[0]
+    assert commands[1] is not None and "--resume" not in commands[1]
+    assert "## 一、你是谁" in prompts[1]  # 退回全量四段 prompt
+    # 先清掉坏会话号，再写入新一轮的
+    assert client.session_writes == ["", "sid-2"]
+    assert client.kinds().count("reset") == 2  # 重跑前 reset，覆盖半截内容
+    assert client.batches[-1][1]["payload"]["text"] == "重跑成功"
+
+
+def test_resolve_command_keeps_absolute_and_unknown_paths() -> None:
+    import sys
+
+    from app.agent.listener.runner import resolve_command
+
+    assert resolve_command((sys.executable, "-c", "pass"))[0] == sys.executable
+    assert resolve_command(("no-such-cli-xyz", "-p")) == ("no-such-cli-xyz", "-p")
+
+
+async def test_cli_session_reads_fact_envelope() -> None:
+    import httpx
+
+    from app.agent.listener.client import ArenaClient
+
+    client = ArenaClient("http://arena.test")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["cli"] == "claude"
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "message": "ok",
+                "data": {"fact": {"cli": "claude", "session_id": "sid-1"}},
+            },
+        )
+
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert await client.cli_session("claude") == "sid-1"
+    await client.aclose()
+
+
+def test_claude_session_args_inject_mcp_and_trim_chat_tools() -> None:
+    import json
+
+    from app.agent.listener.runner import claude_session_args
+
+    trimmed = claude_session_args(
+        python="py.exe",
+        backend_dir="/backend",
+        base_url="http://arena",
+        api_key="zt_x",
+        session_id="wake:1",
+        trim_tools=True,
+    )
+    config = json.loads(trimmed[trimmed.index("--mcp-config") + 1])
+    server = config["mcpServers"]["ashare-arena"]
+    assert server["env"]["ARENA_SESSION"] == "wake:1"
+    assert server["env"]["PYTHONPATH"] == "/backend"
+    assert "--strict-mcp-config" in trimmed
+    assert "--disallowedTools" in trimmed and "Bash" in trimmed
+
+    full = claude_session_args(
+        python="py.exe", backend_dir="/backend", base_url="http://arena",
+        api_key="zt_x", session_id="wake:2", trim_tools=False,
+    )
+    assert "--disallowedTools" not in full
+
+
+def test_claude_parser_collects_token_usage() -> None:
+    import json
+
+    from app.agent.listener.runner import PARSER_CLAUDE, StreamParser
+
+    parser = StreamParser(PARSER_CLAUDE)
+    parser.feed(
+        json.dumps(
+            {
+                "type": "result",
+                "session_id": "sid-9",
+                "result": "好",
+                "usage": {"input_tokens": 1234, "output_tokens": 56},
+                "total_cost_usd": 0.01,
+            }
+        )
+    )
+    assert parser.usage["input_tokens"] == 1234
+    assert parser.usage["output_tokens"] == 56
+    assert parser.usage["total_cost_usd"] == 0.01

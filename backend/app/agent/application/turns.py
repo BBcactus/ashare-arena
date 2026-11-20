@@ -114,6 +114,32 @@ class ListTurnEvents:
         }
 
 
+class GetCliSession:
+    """读该 agent 在某个 CLI 上的会话号（listener 每轮开跑前问一次）。"""
+
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(self, *, agent_id: int, cli: str) -> dict:
+        return {
+            "cli": cli,
+            "session_id": await self.conversations.get_cli_session(agent_id=agent_id, cli=cli),
+        }
+
+
+class SetCliSession:
+    """记录/清除 CLI 会话号（续用失败时传空串降级回全量 prompt）。"""
+
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(self, *, agent_id: int, cli: str, session_id: str) -> dict:
+        await self.conversations.set_cli_session(
+            agent_id=agent_id, cli=cli, session_id=session_id
+        )
+        return {"cli": cli, "session_id": session_id}
+
+
 def _event_payload(event) -> dict:
     return {
         "sequence": event.sequence,

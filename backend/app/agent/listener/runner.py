@@ -2,19 +2,29 @@
 
 每次唤醒 = 一个新进程 + 一个独立工作目录。prompt 走 stdin，产出走 stdout。
 Listener 不解析 agent 的业务判断，只认「进程退出码 + 有没有调 wake_done」。
+
+CLI 输出各家格式不同，由 `StreamParser` 按 preset 归一成三类信号：
+`delta`（可显示的增量文本）/ `progress`（工具调用、状态提示）/ `session`（会话号，
+供下一轮 `--resume` 续用，见 `docs/agent-chat-latency.md` 优化项 C）。
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import shutil
 import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 #: 一次 run 的默认上限（15 分钟；超过由平台 5 分钟无心跳代关，见 agent-bridge §5）
 DEFAULT_RUN_TIMEOUT_SECONDS = 900
+
+#: 解析器类型：raw = 原样透传（逐行文本），claude = stream-json（含 partial messages）
+PARSER_RAW = "raw"
+PARSER_CLAUDE = "claude"
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,15 +34,34 @@ class CliPreset:
     name: str
     #: 无头调用命令（prompt 一律从 stdin 喂进去）
     command: tuple[str, ...]
+    #: 输出解析器（见 `StreamParser`）
+    parser: str = PARSER_RAW
+    #: 续用上一轮会话的命令模板（`{session_id}` 占位）；空 = 不支持续用
+    resume: tuple[str, ...] = ()
 
 
 #: 已支持的 CLI（新增实现加一行；`echo` 用于自测，不调模型）
 PRESETS: dict[str, CliPreset] = {
     "claude": CliPreset(
         name="claude",
-        command=("claude", "-p", "--output-format", "stream-json", "--verbose"),
+        # `--include-partial-messages` 才会吐 stream_event 增量（否则整段一次性给）
+        command=(
+            "claude",
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ),
+        parser=PARSER_CLAUDE,
+        resume=("claude", "-p", "--output-format", "stream-json", "--verbose",
+                "--include-partial-messages", "--resume", "{session_id}"),
     ),
-    "codex": CliPreset(name="codex", command=("codex", "exec", "-")),
+    "codex": CliPreset(
+        name="codex",
+        command=("codex", "exec", "-"),
+        resume=("codex", "exec", "resume", "{session_id}", "-"),
+    ),
     # 兼容其它 agent CLI：只要能「无头吃 stdin、把回答写 stdout」就能接
     # （qwen-code / dsh / workerbuddy 等，命令名与参数按各自文档填；不支持无头模式的只能走 pty，另议）
     "qwen": CliPreset(name="qwen", command=("qwen", "-p")),
@@ -46,6 +75,64 @@ PRESETS: dict[str, CliPreset] = {
 }
 
 
+def resolve_command(argv: tuple[str, ...]) -> tuple[str, ...]:
+    """Windows 上 `claude` 是 `claude.cmd` 垫片，CreateProcess 只认 PATHEXT 解析出的全名。"""
+    if not argv:
+        return argv
+    found = shutil.which(argv[0])
+    return (found, *argv[1:]) if found else argv
+
+
+#: 对话轮（human 来源）裁掉的 claude 内置工具：编码/系统工具与交易无关，
+#: 它们的 schema 是 token 大头（实测裁掉后 input_tokens 23.4k → 16.1k）。
+CHAT_DISALLOWED_TOOLS: tuple[str, ...] = (
+    "Bash", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep",
+    "WebFetch", "WebSearch", "NotebookEdit", "TodoWrite", "Task",
+)
+
+
+def claude_session_args(
+    *,
+    python: str,
+    backend_dir: str,
+    base_url: str,
+    api_key: str,
+    session_id: str,
+    trim_tools: bool,
+) -> tuple[str, ...]:
+    """claude 每次唤起都要显式挂竞技场 MCP（全局配置里没有），并按轮次裁内置工具。"""
+    mcp = {
+        "mcpServers": {
+            "ashare-arena": {
+                "command": python,
+                "args": ["-m", "app.agent.api.mcp_server"],
+                "env": {
+                    "ARENA_BASE_URL": base_url,
+                    "ARENA_API_KEY": api_key,
+                    "ARENA_SESSION": session_id,
+                    "PYTHONPATH": backend_dir,
+                },
+            }
+        }
+    }
+    args: list[str] = [
+        "--mcp-config",
+        json.dumps(mcp, ensure_ascii=False),
+        "--strict-mcp-config",
+    ]
+    if trim_tools:
+        args.append("--disallowedTools")
+        args.extend(CHAT_DISALLOWED_TOOLS)
+    return tuple(args)
+
+
+def resume_command(preset: CliPreset, session_id: str) -> tuple[str, ...] | None:
+    """拼出续用命令；preset 不支持或没会话号时返回 None（走全量 prompt）。"""
+    if not session_id or not preset.resume:
+        return None
+    return tuple(part.replace("{session_id}", session_id) for part in preset.resume)
+
+
 @dataclass(slots=True)
 class RunResult:
     exit_code: int
@@ -53,6 +140,12 @@ class RunResult:
     stderr: str
     duration_s: float
     timed_out: bool = False
+    #: 首条可显示增量距进程启动的秒数（None = 全程没吐字）
+    first_output_s: float | None = None
+    #: CLI 报出的会话号（claude session_id / codex thread id），供下轮续用
+    session_id: str = ""
+    #: CLI 报的 token 用量（input_tokens/output_tokens/total_cost_usd），没有就是空
+    usage: dict[str, float] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -64,7 +157,7 @@ class RunResult:
         if not text:
             return "无输出"
         tail = text[-limit:]
-        return tail if len(text) <= limit else "…" + tail
+        return text if len(text) <= limit else "…" + tail
 
 
 async def run_cli(
@@ -80,7 +173,7 @@ async def run_cli(
     merged_env = {**os.environ, **(env or {})}
     try:
         process = await asyncio.create_subprocess_exec(
-            *preset.command,
+            *resolve_command(preset.command),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -121,18 +214,30 @@ async def run_cli_streaming(
     cwd: Path,
     env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_RUN_TIMEOUT_SECONDS,
+    command: tuple[str, ...] | None = None,
     on_line: Callable[[str], Awaitable[None]] | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    on_session: Callable[[str], Awaitable[None]] | None = None,
 ) -> RunResult:
-    """同 `run_cli`，但逐行把 stdout 交给 `on_line`（流式回传用）。
+    """同 `run_cli`，但逐行把 stdout 解析成增量/进度交给回调。
 
-    CLI 输出 JSON 行时只取其中的文本增量（`delta`/`text`/`content`），否则原文透传。
+    - `command` 覆盖 preset 的默认命令（续用会话时用 `resume_command` 拼）；
+    - `on_line`：可显示文本增量；
+    - `on_progress`：过程提示（工具调用 / 状态）；
+    - `on_session`：CLI 报出的会话号（落库供下一轮 resume）；
+    - stderr 边跑边排空（否则 verbose 输出会把管道写满卡死进程），逐行转进度。
     """
     started = time.monotonic()
     merged_env = {**os.environ, **(env or {})}
-    chunks: list[str] = []
+    argv = resolve_command(command or preset.command)
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    first_output_s: float | None = None
+    parser = StreamParser(preset.parser)
+
     try:
         process = await asyncio.create_subprocess_exec(
-            *preset.command,
+            *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -140,51 +245,205 @@ async def run_cli_streaming(
             env=merged_env,
         )
     except FileNotFoundError:
-        return RunResult(exit_code=127, stdout="", stderr=f"命令不存在：{preset.command[0]}", duration_s=0.0)
+        return RunResult(exit_code=127, stdout="", stderr=f"命令不存在：{argv[0]}", duration_s=0.0)
 
-    async def pump() -> None:
+    async def pump_stdout() -> None:
+        nonlocal first_output_s
         assert process.stdout is not None
         while True:
             raw = await process.stdout.readline()
             if not raw:
                 break
             line = raw.decode("utf-8", "replace")
-            chunks.append(line)
-            if on_line is not None:
-                await on_line(_delta_of(line))
+            stdout_chunks.append(line)
+            for kind, value in parser.feed(line):
+                if kind == "delta":
+                    if first_output_s is None and value.strip():
+                        first_output_s = time.monotonic() - started
+                    if on_line is not None:
+                        await on_line(value)
+                elif kind == "progress":
+                    if on_progress is not None:
+                        await on_progress(value)
+                elif kind == "session" and on_session is not None:
+                    await on_session(value)
+
+    async def pump_stderr() -> None:
+        assert process.stderr is not None
+        while True:
+            raw = await process.stderr.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", "replace")
+            stderr_chunks.append(line)
+            hint = stderr_progress(line)
+            if hint and on_progress is not None:
+                await on_progress(hint)
 
     try:
         assert process.stdin is not None
         process.stdin.write(prompt.encode("utf-8"))
         await process.stdin.drain()
         process.stdin.close()
-        await asyncio.wait_for(asyncio.gather(pump(), process.wait()), timeout=timeout)
+        await asyncio.wait_for(
+            asyncio.gather(pump_stdout(), pump_stderr(), process.wait()), timeout=timeout
+        )
         timed_out = False
     except TimeoutError:
         process.kill()
         timed_out = True
-    stderr = (await process.stderr.read()).decode("utf-8", "replace") if process.stderr else ""
+        # 管道要排空，否则 kill 后 read 会挂住
+        await asyncio.gather(pump_stdout(), pump_stderr(), return_exceptions=True)
     return RunResult(
         exit_code=process.returncode or 0,
-        stdout="".join(chunks),
-        stderr=stderr,
+        stdout="".join(stdout_chunks),
+        stderr="".join(stderr_chunks),
         duration_s=time.monotonic() - started,
         timed_out=timed_out,
+        first_output_s=first_output_s,
+        session_id=parser.session_id,
+        usage=dict(parser.usage),
     )
+
+
+class StreamParser:
+    """把 CLI 的一行输出解析成 `(kind, value)` 序列（`delta` / `progress` / `session`）。"""
+
+    def __init__(self, parser: str = PARSER_RAW) -> None:
+        self.parser = parser
+        self.session_id = ""
+        #: claude result 里的 token 用量
+        self.usage: dict[str, float] = {}
+        #: claude 没开 partial 时只有整段 `assistant`，用它兜底；已流式则忽略避免重复
+        self._partial_seen = False
+
+    def feed(self, line: str) -> list[tuple[str, str]]:
+        if not line.strip():
+            return []
+        if self.parser == PARSER_CLAUDE:
+            return self._feed_claude(line)
+        text = _delta_of(line)
+        return [("delta", text)] if text else []
+
+    # -- claude stream-json --------------------------------------------
+
+    def _feed_claude(self, line: str) -> list[tuple[str, str]]:
+        text = line.strip()
+        if not text.startswith("{"):
+            return [("delta", line)]
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            return [("delta", line)]
+        if not isinstance(obj, dict):
+            return []
+
+        kind = obj.get("type")
+        if kind == "system":
+            subtype = obj.get("subtype")
+            if subtype == "init":
+                sid = str(obj.get("session_id") or "")
+                events = [("progress", "已启动")]
+                if sid:
+                    self.session_id = sid
+                    events.insert(0, ("session", sid))
+                return events
+            return []
+        if kind == "stream_event":
+            return self._feed_stream_event(obj.get("event") or {})
+        if kind == "assistant":
+            # 已经逐块流过就不再重复整段（partial 与 assistant 是同一份内容）
+            if self._partial_seen:
+                return []
+            return self._text_blocks((obj.get("message") or {}).get("content"))
+        if kind == "result":
+            sid = str(obj.get("session_id") or "")
+            if sid:
+                self.session_id = sid
+            self._collect_usage(obj)
+            if self._partial_seen:
+                return []
+            result = obj.get("result")
+            return [("delta", result)] if isinstance(result, str) and result else []
+        return []
+
+    def _collect_usage(self, obj: dict) -> None:
+        """把 result 事件里的 usage/cost 收起来（验收「token 降 ≥50%」用）。"""
+        usage = obj.get("usage")
+        if isinstance(usage, dict):
+            for key in ("input_tokens", "output_tokens"):
+                value = usage.get(key)
+                if isinstance(value, (int, float)):
+                    self.usage[key] = float(value)
+            cached = usage.get("cache_read_input_tokens")
+            if isinstance(cached, (int, float)):
+                self.usage["cache_read_input_tokens"] = float(cached)
+        cost = obj.get("total_cost_usd")
+        if isinstance(cost, (int, float)):
+            self.usage["total_cost_usd"] = float(cost)
+
+    def _feed_stream_event(self, event: dict) -> list[tuple[str, str]]:
+        etype = event.get("type")
+        if etype == "content_block_delta":
+            delta = event.get("delta") or {}
+            if delta.get("type") == "text_delta":
+                piece = str(delta.get("text") or "")
+                if not piece:
+                    return []
+                self._partial_seen = True
+                return [("delta", piece)]
+            return []
+        if etype == "content_block_start":
+            block = event.get("content_block") or {}
+            if block.get("type") == "tool_use":
+                return [("progress", f"调用 {block.get('name') or '工具'}")]
+            return []
+        return []
+
+    @staticmethod
+    def _text_blocks(content) -> list[tuple[str, str]]:
+        if not isinstance(content, list):
+            return []
+        out: list[tuple[str, str]] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                value = block.get("text")
+                if isinstance(value, str) and value:
+                    out.append(("delta", value))
+        return out
+
+
+#: CLI stderr 里的工具/hook 行 → 人话进度（不同 CLI 前缀不同，认不出就丢）
+_STDERR_HINTS: tuple[tuple[str, str], ...] = (
+    ("hook: PreToolUse", "工具前置检查"),
+    ("hook: PostToolUse", "工具执行完成"),
+    ("mcp: ", "调用 MCP 工具"),
+)
+
+
+def stderr_progress(line: str) -> str:
+    """把 stderr 的一行映射成进度提示；噪声行返回空串。"""
+    text = line.strip()
+    if not text:
+        return ""
+    for prefix, label in _STDERR_HINTS:
+        if prefix in text:
+            detail = text.split(prefix, 1)[1].strip(" :")
+            return f"{label} {detail}".strip()[:200]
+    return ""
 
 
 def _delta_of(line: str) -> str:
     """从 CLI 的一行里抠出可显示的增量。"""
-    import json as _json
-
     text = line.strip()
     if text.startswith("{"):
         try:
-            obj = _json.loads(text)
+            obj = json.loads(text)
         except ValueError:
             return line
         for key in ("delta", "text", "content", "message"):
             value = obj.get(key)
             if isinstance(value, str) and value:
                 return value
+        return ""
     return line

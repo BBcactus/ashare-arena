@@ -15,7 +15,12 @@ from pydantic import BaseModel, Field
 
 from app.agent.application.activity import GetActivity
 from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
-from app.agent.application.turns import AppendTurnEvents, ListTurnEvents
+from app.agent.application.turns import (
+    AppendTurnEvents,
+    GetCliSession,
+    ListTurnEvents,
+    SetCliSession,
+)
 from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
 from app.agent.application.watchlist import AddWatch, ListWatch, RemoveWatch
 from app.agent.application.workspace import (
@@ -676,6 +681,35 @@ class MessageBody(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
     client_message_id: str | None = Field(None, min_length=1, max_length=200)
     trace_id: str | None = None
+
+
+class CliSessionBody(BaseModel):
+    cli: str = Field(min_length=1, max_length=50)
+    session_id: str = Field("", max_length=200)
+
+
+@router.get("/cli-session")
+async def get_cli_session(
+    identity: AgentIdentityDep,
+    cli: Annotated[str, Query(min_length=1, max_length=50)],
+):
+    """listener 每轮开跑前问一次：有没有可续用的 CLI 会话（省一次上下文重灌）。"""
+    async with session_scope() as session:
+        fact = await GetCliSession(SqlConversationRepository(session)).execute(
+            agent_id=identity.agent.id, cli=cli
+        )
+    return ok(fact=fact, evidence="agent_conversation.cli_sessions")
+
+
+@router.put("/cli-session")
+async def set_cli_session(body: CliSessionBody, identity: AgentIdentityDep):
+    """listener 收尾时写回 CLI 会话号；空串 = 清掉（续用失败降级）。"""
+    async with session_scope() as session:
+        fact = await SetCliSession(SqlConversationRepository(session)).execute(
+            agent_id=identity.agent.id, cli=body.cli, session_id=body.session_id
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_conversation.cli_sessions 已更新")
 
 
 @router.post("/messages")

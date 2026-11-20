@@ -172,6 +172,8 @@ class AgentConversation:
     agent_id: int
     title: str = ""
     last_sequence: int = 0
+    #: `{cli_name: session_id}`——下一轮 `--resume` 用（`docs/agent-chat-latency.md` 优化项 C）
+    cli_sessions: dict = field(default_factory=dict)
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

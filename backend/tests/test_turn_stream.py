@@ -70,6 +70,7 @@ class FakeConversationRepo:
     def __init__(self) -> None:
         self.conversations: dict[int, AgentConversation] = {}
         self.events: list[ConversationEvent] = []
+        self.cli_sessions: dict[tuple[int, str], str] = {}
         self._next_conv = 1
         self._next_event = 1
 
@@ -149,6 +150,17 @@ class FakeConversationRepo:
             elif event.kind == ConversationEventKind.RESET:
                 buf = str(event.payload.get("text") or "")
         return buf
+
+    async def get_cli_session(self, *, agent_id: int, cli: str) -> str:
+        key = (agent_id, cli)
+        return self.cli_sessions.get(key, "")
+
+    async def set_cli_session(self, *, agent_id: int, cli: str, session_id: str) -> None:
+        key = (agent_id, cli)
+        if session_id:
+            self.cli_sessions[key] = session_id
+        else:
+            self.cli_sessions.pop(key, None)
 
     async def has_terminal_event(self, *, conversation_id: int, batch_id: str) -> bool:
         return any(
@@ -293,3 +305,21 @@ async def test_list_events_replays_by_sequence_and_reports_terminal() -> None:
     )
     assert tail["items"] == []
     assert tail["finished"] is True  # 断线重连读到空切片也能收尾
+
+async def test_cli_session_roundtrip_per_agent_and_cli() -> None:
+    from app.agent.application.turns import GetCliSession, SetCliSession
+
+    repo = FakeConversationRepo()
+    setter = SetCliSession(repo)  # type: ignore[arg-type]
+    getter = GetCliSession(repo)  # type: ignore[arg-type]
+
+    assert (await getter.execute(agent_id=1, cli="claude"))["session_id"] == ""
+
+    await setter.execute(agent_id=1, cli="claude", session_id="sid-a")
+    await setter.execute(agent_id=1, cli="codex", session_id="sid-b")
+    assert (await getter.execute(agent_id=1, cli="claude"))["session_id"] == "sid-a"
+    assert (await getter.execute(agent_id=1, cli="codex"))["session_id"] == "sid-b"
+    # 降级：传空串清掉，不影响其它 CLI
+    await setter.execute(agent_id=1, cli="claude", session_id="")
+    assert (await getter.execute(agent_id=1, cli="claude"))["session_id"] == ""
+    assert (await getter.execute(agent_id=1, cli="codex"))["session_id"] == "sid-b"

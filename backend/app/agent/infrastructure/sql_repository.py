@@ -585,6 +585,7 @@ def _conversation(row: ConversationRow) -> AgentConversation:
         agent_id=row.agent_id,
         title=row.title or "",
         last_sequence=row.last_sequence or 0,
+        cli_sessions=dict(row.cli_sessions or {}),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -709,3 +710,20 @@ class SqlConversationRepository:
             .limit(1)
         )
         return (await self.session.execute(stmt)).first() is not None
+
+    async def get_cli_session(self, *, agent_id: int, cli: str) -> str:
+        conversation = await self.get_or_create_conversation(agent_id=agent_id)
+        return str((conversation.cli_sessions or {}).get(cli) or "")
+
+    async def set_cli_session(self, *, agent_id: int, cli: str, session_id: str) -> None:
+        conversation = await self.get_or_create_conversation(agent_id=agent_id)
+        expression = (
+            ConversationRow.cli_sessions.op("||")(func.jsonb_build_object(cli, session_id))
+            if session_id
+            else ConversationRow.cli_sessions.op("-")(cli)
+        )
+        await self.session.execute(
+            update(ConversationRow)
+            .where(ConversationRow.id == conversation.id)
+            .values(cli_sessions=expression, updated_at=func.now())
+        )

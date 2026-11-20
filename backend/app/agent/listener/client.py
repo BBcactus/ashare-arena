@@ -41,6 +41,18 @@ class ArenaClient:
         self.api_key = api_key
         self.listener_id = listener_id or f"pid{os.getpid()}"
         self.timeout = timeout
+        #: 复用连接：每轮对话几十次 POST，新建 TCP/TLS 会拖慢首字与收尾
+        self._http: httpx.AsyncClient | None = None
+
+    def _shared(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(timeout=self.timeout)
+        return self._http
+
+    async def aclose(self) -> None:
+        if self._http is not None and not self._http.is_closed:
+            await self._http.aclose()
+        self._http = None
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -92,10 +104,37 @@ class ArenaClient:
         )
 
     async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(self._url(path), json=body, headers=self._headers)
+        response = await self._shared().post(
+            self._url(path), json=body, headers=self._headers
+        )
+        response.raise_for_status()
+        return self._unwrap(response.json())
+
+    async def cli_session(self, cli: str) -> str:
+        """问平台要上一轮的 CLI 会话号（拿不到就空串 = 走全量 prompt）。"""
+        try:
+            response = await self._shared().get(
+                self._url("/cli-session"), params={"cli": cli}, headers=self._headers
+            )
             response.raise_for_status()
-            return self._unwrap(response.json())
+            fact = self._unwrap(response.json()).get("fact") or {}
+            return str(fact.get("session_id") or "")
+        except Exception:  # noqa: BLE001 - 续用只是优化，失败退回全量
+            return ""
+
+    async def set_cli_session(self, cli: str, session_id: str) -> None:
+        """记下 CLI 会话号（空串 = 清除），供下一轮 `--resume`。"""
+        try:
+            await self._put("/cli-session", {"cli": cli, "session_id": session_id})
+        except Exception:  # noqa: BLE001 - 记不住只是下一轮慢一点
+            logger.warning("写 cli_session 失败（cli=%s）", cli)
+
+    async def _put(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        response = await self._shared().put(
+            self._url(path), json=body, headers=self._headers
+        )
+        response.raise_for_status()
+        return self._unwrap(response.json())
 
     async def heartbeat(self) -> dict | None:
         """打一次在线心跳（失败静默：在线只是观测，不影响干活）。"""
