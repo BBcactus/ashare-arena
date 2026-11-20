@@ -51,11 +51,24 @@ class ArenaClient:
             raise ArenaError(str(payload.get("message") or "平台返回错误"))
         return payload.get("data") or {}
 
+    async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.post(self._url(path), json=body, headers=self._headers)
+            response.raise_for_status()
+            return self._unwrap(response.json())
+
     async def heartbeat(self) -> dict | None:
         """打一次在线心跳（失败静默：在线只是观测，不影响干活）。"""
         try:
-            return (await self._request("POST", "/agent/heartbeat", {"endpoint": self.base_url})).get("data")
+            return await self._post("/agent/heartbeat", {"endpoint": self.base_url})
         except Exception:  # noqa: BLE001 - 心跳失败不该打断唤醒循环
+            return None
+
+    async def say(self, content: str) -> dict | None:
+        """往会话里发一条 agent 消息（listener 上线/下线都该让用户看得见）。"""
+        try:
+            return await self._post("/chat/messages/agent", {"content": content})
+        except Exception:  # noqa: BLE001 - 报话失败不影响干活
             return None
 
     async def claim(self, *, agent_id: int | None = None, limit: int = 5) -> list[dict]:
