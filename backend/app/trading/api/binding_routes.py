@@ -165,7 +165,16 @@ async def bind_my_account(
             ),
         )
         await repo.commit()
-    return api_ok({**binding.to_payload(), "created": created})
+    # 口径提示：mandate.capital 是授权额度，账户 initial_capital 是实际本金，两者不一致不拒绝但要说清
+    warnings: list[str] = []
+    if agent.mandate is not None and account.initial_capital != agent.mandate.capital:
+        warnings.append(
+            f"账户初始资金 {account.initial_capital} 与 agent 授权额度 "
+            f"{agent.mandate.capital} 不一致：权益按账户算，风控比例按授权额度算"
+        )
+    return api_ok(
+        {**binding.to_payload(), "created": created, "warnings": warnings}
+    )
 
 
 @router.delete("/my/agents/{agent_id}/accounts/{account_id}")
