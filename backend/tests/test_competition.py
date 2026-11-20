@@ -106,7 +106,9 @@ class FakeTrading:
         self.created: list[tuple[int, Decimal]] = []
         self._account_by_principal: dict[int, int] = {}
 
-    async def ensure_account(self, principal_id: int, initial_capital: Decimal) -> int:
+    async def ensure_account(
+        self, principal_id: int, initial_capital: Decimal, *, agent_id: int | None = None
+    ) -> int:
         if principal_id in self._account_by_principal:
             return self._account_by_principal[principal_id]
         account_id = 100 + principal_id

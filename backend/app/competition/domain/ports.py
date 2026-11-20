@@ -60,7 +60,7 @@ class TradingAccountPort(Protocol):
     """账户与净值读写（trading 领域提供，竞技只读 + 报名时建账户）。"""
 
     async def ensure_account(
-        self, principal_id: int, initial_capital: Decimal
+        self, principal_id: int, initial_capital: Decimal, *, agent_id: int | None = None
     ) -> int:
         """确保该 principal 有模拟盘账户，返回 account_id（无则按初始资金开一个）。"""
         ...

@@ -177,6 +177,7 @@ class Order:
     submitted_at: datetime | None = None
     filled_at: datetime | None = None
     cancelled_at: datetime | None = None
+    agent_id: int | None = None      # 哪个 agent 下的单（归因；脚本路径为 None）
 
     @property
     def remaining_qty(self) -> int:

@@ -69,6 +69,7 @@ class PlaceOrderCommand:
     reason: str = ""
     idempotency_key: str | None = None
     agent_id: int | None = None
+    account_id: int | None = None
 
 
 def parse_side(raw: str) -> Side:
@@ -84,12 +85,36 @@ async def resolve_account(
     repo: TradingRepository,
     settings: Settings,
     principal_id: int | None = None,
+    *,
+    agent_id: int | None = None,
+    account_id: int | None = None,
 ) -> Account:
     """按请求身份取账户；未带身份（如命令行脚本）退化到 `settings.dev_principal_id`。
 
     同一 principal 可能既有个人账户也有比赛账户（`source='contest'`），仓库按 id 倒序
     取最新一个 —— 比赛期间 agent 的下单落在比赛账户上，与大赛排行榜口径一致。
     """
+    if agent_id is not None:
+        # 带 agent 身份：只认绑定（用户口径：没绑定就不许下单）；显式 account_id 必须绑过
+        if account_id is not None:
+            binding = await repo.get_binding(agent_id, account_id)
+            if binding is None:
+                raise NotFound("账户不存在", code="account.not_found")
+            hit = await repo.get_account(account_id)
+            if hit is None:
+                raise NotFound("账户不存在", code="account.not_found")
+            return hit
+        bindings = await repo.list_bindings_by_agent(agent_id)
+        if not bindings:
+            raise NotFound(
+                "agent 尚未绑定任何证券账户，请先在「我的」页授权账户",
+                code="account.not_bound",
+            )
+        binding = bindings[0]
+        hit = await repo.get_account(binding.account_id)
+        if hit is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        return hit
     target = principal_id if principal_id is not None else settings.dev_principal_id
     account = await repo.get_account_by_principal(target)
     if account is None:
@@ -150,8 +175,11 @@ async def place_order(
     now = now or now_cn()
     side = parse_side(cmd.side)
     code = normalize_code(cmd.code)
-    account = await resolve_account(repo, settings, principal_id)
-    actor_id = str(account.principal_id)
+    account = await resolve_account(
+        repo, settings, principal_id, agent_id=cmd.agent_id, account_id=cmd.account_id
+    )
+    # 归因：agent 下的单记 agent，脚本/未认证路径退回 principal
+    actor_id = str(cmd.agent_id) if cmd.agent_id is not None else str(account.principal_id)
 
     if cmd.idempotency_key:
         existing = await repo.find_order_by_idempotency(cmd.idempotency_key)
@@ -350,6 +378,7 @@ async def place_order(
         # ---- 入队 + 冻结（冻结按限价算，成交按实际价算） ----
         order = Order(
             account_id=account.id,
+            agent_id=cmd.agent_id,
             code=code,
             side=side,
             price=price,

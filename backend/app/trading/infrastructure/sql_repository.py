@@ -124,6 +124,7 @@ def _order(row: OmsOrder) -> Order:
     return Order(
         id=row.id,
         account_id=row.account_id,
+        agent_id=row.agent_id,
         code=row.code,
         side=Side(row.side),
         price=row.price,
@@ -376,6 +377,7 @@ class SqlTradingRepository:
     async def add_order(self, order: Order) -> Order:
         row = OmsOrder(
             account_id=order.account_id,
+            agent_id=order.agent_id,
             code=order.code,
             side=str(order.side),
             price=order.price,

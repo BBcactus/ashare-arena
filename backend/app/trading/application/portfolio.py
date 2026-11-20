@@ -79,8 +79,12 @@ async def get_account(
     settings: Settings,
     *,
     principal_id: int | None = None,
+    agent_id: int | None = None,
+    account_id: int | None = None,
 ) -> ToolResult:
-    account = await resolve_account(repo, settings, principal_id)
+    account = await resolve_account(
+        repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+    )
     rows, gaps, market_value = await _positions_with_price(repo, market, account)
     fact = _account_payload(account, market_value)
     fact["positions"] = rows
@@ -93,8 +97,12 @@ async def list_positions(
     settings: Settings,
     *,
     principal_id: int | None = None,
+    agent_id: int | None = None,
+    account_id: int | None = None,
 ) -> ToolResult:
-    account = await resolve_account(repo, settings, principal_id)
+    account = await resolve_account(
+        repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+    )
     rows, gaps, _ = await _positions_with_price(repo, market, account)
     return ok(rows, evidence=f"共 {len(rows)} 只持仓", gaps=gaps, as_of=now_cn())
 
@@ -106,10 +114,14 @@ async def list_orders(
     statuses: list[str] | None = None,
     limit: int = 100,
     principal_id: int | None = None,
+    agent_id: int | None = None,
+    account_id: int | None = None,
 ) -> ToolResult:
     from app.trading.domain.models import OrderStatus
 
-    account = await resolve_account(repo, settings, principal_id)
+    account = await resolve_account(
+        repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+    )
     parsed = [OrderStatus(s) for s in statuses] if statuses else None
     orders = await repo.list_orders(account.id, statuses=parsed, limit=limit)
     return ok(
@@ -125,8 +137,12 @@ async def list_trades(
     *,
     limit: int = 100,
     principal_id: int | None = None,
+    agent_id: int | None = None,
+    account_id: int | None = None,
 ) -> ToolResult:
-    account = await resolve_account(repo, settings, principal_id)
+    account = await resolve_account(
+        repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+    )
     trades = await repo.list_trades(account.id, limit=limit)
     return ok(
         [t.to_payload() for t in trades],

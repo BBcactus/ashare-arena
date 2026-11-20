@@ -148,7 +148,7 @@ class JoinContest:
             raise Forbidden(f"agent 当前状态为 {agent.status}，不能报名")
 
         account_id = await self.trading.ensure_account(
-            agent.principal_id, contest.initial_capital
+            agent.principal_id, contest.initial_capital, agent_id=agent_id
         )
         entry = await self.repo.create_entry(
             ContestEntry(

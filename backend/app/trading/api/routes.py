@@ -57,6 +57,7 @@ class PlaceOrderBody(BaseModel):
     qty: int = Field(..., gt=0, description="申报数量（股）")
     reason: str = Field("", max_length=500, description="下单理由（审计用）")
     idempotency_key: str | None = Field(None, max_length=80)
+    account_id: int | None = Field(None, ge=1, description="绑定的账户 id（不传走默认绑定）")
 
 
 class CancelOrderBody(BaseModel):
@@ -72,6 +73,7 @@ async def get_account(request: Request, identity: AgentIdentityDep):
             container.market,
             container.settings,
             principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
         )
     return api_ok(result.to_dict())
 
@@ -85,6 +87,7 @@ async def list_positions(request: Request, identity: AgentIdentityDep):
             container.market,
             container.settings,
             principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
         )
     return api_ok(result.to_dict())
 
@@ -106,6 +109,7 @@ async def list_orders(
             statuses=status,
             limit=limit,
             principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
         )
     return api_ok(result.to_dict())
 
@@ -123,6 +127,7 @@ async def list_trades(
             container.settings,
             limit=limit,
             principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
         )
     return api_ok(result.to_dict())
 
@@ -161,6 +166,8 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
         qty=body.qty,
         reason=body.reason,
         idempotency_key=body.idempotency_key,
+        agent_id=identity.agent.id,
+        account_id=body.account_id,
     )
     async with container.repo_scope() as repo:
         result = await order_uc.place_order(

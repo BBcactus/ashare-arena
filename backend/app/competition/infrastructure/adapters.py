@@ -12,7 +12,7 @@ from app.core.config import Settings
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn, trade_date_of
-from app.trading.domain.models import Account
+from app.trading.domain.models import Account, AccountBinding
 from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
 from app.trading.infrastructure.sql_repository import trading_repo_scope
 
@@ -42,11 +42,12 @@ class TradingAccountAdapter:
         self.market = market
 
     async def ensure_account(
-        self, principal_id: int, initial_capital: Decimal
+        self, principal_id: int, initial_capital: Decimal, *, agent_id: int | None = None
     ) -> int:
         async with trading_repo_scope() as repo:
             existing = await repo.get_account_by_principal(principal_id)
             if existing is not None and existing.id is not None:
+                await self._ensure_binding(repo, existing.id, agent_id)
                 return existing.id
             account = await repo.add_account(
                 Account(
@@ -58,10 +59,29 @@ class TradingAccountAdapter:
                     source="contest",
                 )
             )
+            await self._ensure_binding(repo, account.id, agent_id)
             await repo.commit()
         if account.id is None:  # pragma: no cover - add_account 必回填主键
             raise RuntimeError("账户创建失败")
         return account.id
+
+    @staticmethod
+    async def _ensure_binding(repo, account_id: int | None, agent_id: int | None) -> None:
+        """比赛账户建/取后自动授权给该 agent（没绑定就不能下单）。"""
+        if agent_id is None or account_id is None:
+            return
+        if await repo.get_binding(agent_id, account_id) is not None:
+            return
+        first = not await repo.list_bindings_by_agent(agent_id)
+        await repo.add_binding(
+            AccountBinding(
+                agent_id=agent_id,
+                account_id=account_id,
+                is_default=first,
+                source="contest",
+                created_by="system:contest",
+            )
+        )
 
     async def snapshot(self, account_id: int) -> AccountSnapshot | None:
         async with trading_repo_scope() as repo:
