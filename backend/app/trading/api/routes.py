@@ -58,6 +58,7 @@ class PlaceOrderBody(BaseModel):
     reason: str = Field("", max_length=500, description="下单理由（审计用）")
     idempotency_key: str | None = Field(None, max_length=80)
     account_id: int | None = Field(None, ge=1, description="绑定的账户 id（不传走默认绑定）")
+    confirmed: bool = Field(False, description="L1 半自动档的显式确认")
 
 
 class CancelOrderBody(BaseModel):
@@ -168,6 +169,8 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
         idempotency_key=body.idempotency_key,
         agent_id=identity.agent.id,
         account_id=body.account_id,
+        confirmed=body.confirmed,
+        auto_level=identity.agent.auto_level,
     )
     async with container.repo_scope() as repo:
         result = await order_uc.place_order(

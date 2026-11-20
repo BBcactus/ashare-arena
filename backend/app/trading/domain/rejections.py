@@ -23,7 +23,13 @@ class RejectionScope(StrEnum):
 _MARKET_CODES = frozenset({"risk.bad_qty", "risk.price_out_of_cage"})
 
 #: 平台层拒单码前缀（mandate / 熔断 / 会话降权）
-_PLATFORM_PREFIXES = ("risk.mandate.", "risk.breaker.", "risk.frozen", "risk.held_session")
+_PLATFORM_PREFIXES = (
+    "risk.mandate.",
+    "risk.breaker.",
+    "risk.auto_level.",
+    "risk.frozen",
+    "risk.held_session",
+)
 
 
 def scope_of(code: str | None) -> RejectionScope:

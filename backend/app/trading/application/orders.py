@@ -37,6 +37,7 @@ from app.trading.application.breaker import active_breaker, trip_daily_loss
 from app.trading.application.events import order_event
 from app.trading.application.kill_switch import ensure_not_killed
 from app.trading.application.mandate import ensure_day_start_equity, limits_from_settings
+from app.trading.domain.auto_level import check_auto_level
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER
 from app.trading.domain.mandate import (
     CODE_DAILY_LOSS,
@@ -70,6 +71,8 @@ class PlaceOrderCommand:
     idempotency_key: str | None = None
     agent_id: int | None = None
     account_id: int | None = None
+    confirmed: bool = False        # L1 半自动档的显式确认
+    auto_level: str | None = None  # 当次授权档位（api 从身份取）
 
 
 def parse_side(raw: str) -> Side:
@@ -194,6 +197,7 @@ async def place_order(
     try:
         # 全局紧急停止最优先：事故态下不看行情、不算额度，直接拒（撤单不经过这里）
         await ensure_not_killed(repo)
+        check_auto_level(cmd.auto_level, side=cmd.side, confirmed=cmd.confirmed)
 
         if cmd.qty <= 0:
             raise InvalidArgument("申报数量必须为正", code="risk.bad_qty")

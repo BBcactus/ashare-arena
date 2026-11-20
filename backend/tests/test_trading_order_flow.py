@@ -636,6 +636,21 @@ async def test_mandate_unpriced_position_fails_closed():
 
 
 @pytest.mark.asyncio
+async def test_auto_level_blocks_order_before_market_lookup() -> None:
+    """L0 只读档直接拒单（拒单码归 platform 层）。"""
+    repo, market = _setup("100000.00")
+    cmd = PlaceOrderCommand(
+        code="600000", side="buy", price=Decimal("10.00"), qty=100, auto_level="L0"
+    )
+    with pytest.raises(Forbidden) as exc:
+        await place_order(repo, market, _settings(), cmd, now=NOW)
+    assert exc.value.code == "risk.auto_level.readonly"
+    from app.trading.domain.rejections import RejectionScope, scope_of
+
+    assert scope_of(exc.value.code) is RejectionScope.PLATFORM
+    assert not repo.orders
+
+
 async def test_mandate_defaults_used_when_not_passed():
     repo, market = _setup()
     with pytest.raises(Forbidden) as excinfo:

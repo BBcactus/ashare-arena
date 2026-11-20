@@ -184,6 +184,19 @@ mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agen
 
 ---
 
+## 五·补、auto_level 授权档位（已落地）
+
+| 档位 | 语义 | 下单结果 |
+|---|---|---|
+| L2 全自动 | 记 + 排 + 执行，风控前置照旧 | 直接放行 |
+| L1 半自动 | 记 + 排，开仓需人确认 | 买需 `confirmed=true`，否则 `risk.auto_level.needs_confirm`；**卖出放行**（半自动也能止损离场） |
+| L0 只读 | 只能看 + 记 | 买卖都拒 `risk.auto_level.readonly` |
+
+- 拒单码归 **platform** 层（`scope_of` 前缀 `risk.auto_level.`）。
+- `place_order` 关口位置：kill_switch 之后、数量/行情校验之前（档位不对不必看行情）。
+- 不传档位（`None`/空：脚本、巡检、内部路径）不设关卡；**给了脏值按 L0 拒**。
+- REST：`POST /api/v1/order` 支持 `confirmed`；MCP `order_place` 同名参数可透传。
+
 ## 六、四闸门（gates，默认关，先记录 5 日再开）
 
 龙头战法 `settings.py` 的四道市场环境闸门，**系数是数据不是代码**（可调）：
