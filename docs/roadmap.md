@@ -112,6 +112,14 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：共用账户日亏损巡检逐 agent 评估（切片 R 批次 3，2026-11-20）
+
+- `scan_daily_loss` 按账户取绑定，逐个 `profile_of_agent` 用各自 mandate 判定；无绑定账户仍走 `profile_of_principal` 旧路径。
+- 任一 agent 越线即置位账户级熔断，归因取最紧阈值 agent；绑定指向的 agent 档案缺失记 `agent:{id}.profile.missing` 并跳过（fail-closed，不回退默认阈值）。
+- 口径：账户级熔断 + 阈值按 agent + 基准按账户 + 触发者归因；`risk_breaker` 唯一键未扩。
+- 验证：`pytest` 341 passed、`ruff` 全绿（无表结构变更，`alembic check` 无新操作）。
+- 缺口：解除后当日不再自动置位；无 agent 级独立冻结；逐 agent 评估用例待补（现有用例覆盖账户级路径）。
+
 ### ✅ 已落地：账户绑定（切片 R 批次 1，2026-11-20）
 
 agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一个 agent 管多账户」铺底。

@@ -130,22 +130,59 @@ async def scan_daily_loss(
             gaps.append(f"account:{account.id}.quote.missing")
             continue
 
-        profile: AgentProfile | None = None
-        if profiles is not None:
-            profile = await profiles.profile_of_principal(account.principal_id)
-            if profile is None:
-                gaps.append(f"principal:{account.principal_id}.agent.missing")
-        limits = profile.limits if profile is not None else default_limits
+        # 阈值按 agent：账户上有绑定就逐个用各自 mandate；孤儿账户退回 principal 口径
+        bindings = await repo.list_bindings_by_account(account.id or 0)
+        candidates: list[tuple[int | None, MandateLimits]] = []
+        if bindings:
+            for binding in bindings:
+                profile: AgentProfile | None = None
+                if profiles is not None:
+                    profile = await profiles.profile_of_agent(binding.agent_id)
+                    if profile is None:
+                        # fail-closed：绑定指向的 agent 档案缺失，不给默认阈值开口子
+                        gaps.append(f"agent:{binding.agent_id}.profile.missing")
+                        continue
+                candidates.append(
+                    (
+                        binding.agent_id,
+                        profile.limits if profile is not None else default_limits,
+                    )
+                )
+        else:
+            profile = None
+            if profiles is not None:
+                profile = await profiles.profile_of_principal(account.principal_id)
+                if profile is None:
+                    gaps.append(f"principal:{account.principal_id}.agent.missing")
+            candidates.append(
+                (
+                    profile.agent_id if profile is not None else None,
+                    profile.limits if profile is not None else default_limits,
+                )
+            )
+
+        loss = loss_ratio(account.day_start_equity, snapshot.equity)
+        breaching = [
+            (agent_id, limits)
+            for agent_id, limits in candidates
+            if loss >= limits.max_daily_loss_pct
+        ]
+        if not breaching:
+            continue
+        # 归因确定化：取阈值最紧的 agent（并列取 agent_id 小者）
+        trigger_agent, trigger_limits = min(
+            breaching, key=lambda pair: (pair[1].max_daily_loss_pct, pair[0] or 0)
+        )
         existing = await repo.get_breaker(account.id or 0, today)
         breaker = await trip_daily_loss(
             repo,
             account=account,
             snapshot=snapshot,
-            limits=limits,
+            limits=trigger_limits,
             today=today,
             now=at,
-            agent_id=profile.agent_id if profile is not None else None,
-            note="盘中巡检置位",
+            agent_id=trigger_agent,
+            note=f"盘中巡检置位（触发 agent={trigger_agent}）",
         )
         if breaker is not None and existing is not None:
             already += 1

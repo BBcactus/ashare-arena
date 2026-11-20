@@ -30,9 +30,13 @@ class FakeRepo:
         self.positions: dict[int, list[Position]] = {}
         self.breakers: dict[int, object] = {}
         self.events: list = []
+        self.bindings: dict[int, list] = {}
 
     async def list_accounts(self) -> list[Account]:
         return list(self.accounts)
+
+    async def list_bindings_by_account(self, account_id: int, *, active_only: bool = True):
+        return list(self.bindings.get(account_id, []))
 
     async def list_positions(self, account_id: int) -> list[Position]:
         return list(self.positions.get(account_id, []))
@@ -75,6 +79,9 @@ class FakeRepo:
 class FakeProfiles:
     def __init__(self, profiles: dict[int, AgentProfile]) -> None:
         self.profiles = profiles
+
+    async def profile_of_agent(self, agent_id: int) -> AgentProfile | None:
+        return next((p for p in self.profiles.values() if p.agent_id == agent_id), None)
 
     async def profile_of_principal(self, principal_id: int) -> AgentProfile | None:
         return self.profiles.get(principal_id)

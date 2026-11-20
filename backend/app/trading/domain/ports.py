@@ -48,6 +48,8 @@ class AgentProfilePort(Protocol):
 
     async def profile_of_principal(self, principal_id: int) -> AgentProfile | None: ...
 
+    async def profile_of_agent(self, agent_id: int) -> AgentProfile | None: ...
+
 
 class TradingRepository(Protocol):
     """交易仓储。写操作由应用层在同一个事务里调用，最后显式 `commit()`。"""
