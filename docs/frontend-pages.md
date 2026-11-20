@@ -29,6 +29,13 @@
 - 行情/自选表格在移动端转**卡片流**（表格列太多手机放不下）。
 - 个股详情、下单面板在移动端用**底部抽屉（bottom sheet）**，桌面端用侧边抽屉。
 
+## 二·补、登录态与 agent 切换（切片 P）
+
+- 路由：`/login` 公开（`pages/LoginPage.tsx`，登录/注册两个 Tabs，注册成功自动登录）；`/chat`、`/watchlist`、`/arena`、`/me` 包在 `components/auth/require-user.tsx::RequireUser` 下；行情页不要求登录。
+- 顶栏：`components/layout/agent-switcher.tsx` —— 未登录显示「登录」；已登录显示当前 agent 名，下拉可切换 agent（切换即改 `X-Arena-Agent` 并清缓存）、进「管理我的 agent」、退出登录。
+- 「我的」页顶部：`components/agents/my-agents-card.tsx` —— 账号下的 agent 卡片网格（当前项高亮），`CreateAgentDialog` 调 `POST /my/agents`，卡片显示单票/日亏熔断/日均笔数等 mandate 摘要。
+- 数据层：`lib/auth-storage.ts`（zustand + localStorage）、`lib/user-auth.ts`（HTTP + 类型）、`lib/user-queries.ts`（`useUserMe`/`useMyAgents`/`useSelectedAgent`/`useCreateMyAgent`）。
+
 ## 三、5 栏组件树
 
 ### 1. 行情 `market`（嵌套市场数据）

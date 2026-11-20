@@ -188,3 +188,4 @@ class AgentIdentity:
     principal: Principal
     agent: Agent
     api_key_id: int | None = None
+    user_id: int | None = None  # 走用户 JWT 选 agent 时记下是谁（审计归因）

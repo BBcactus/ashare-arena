@@ -12,7 +12,7 @@ from fastapi import Depends, Request
 
 from app.core.config import settings
 from app.identity.application.agents import Authenticate
-from app.identity.application.users import UserContext, load_user
+from app.identity.application.users import UserContext, load_user, pick_owned_agent
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
@@ -48,9 +48,39 @@ async def dev_identity() -> AgentIdentity:
         return AgentIdentity(principal=principal, agent=agent, api_key_id=None)
 
 
+AGENT_HEADER = "X-Arena-Agent"
+
+
+def _looks_like_jwt(token: str) -> bool:
+    return token.count(".") == 2
+
+
+async def user_identity(token: str, wanted: str) -> AgentIdentity:
+    """用户 JWT → 选一个「我的 agent」作为操作身份（`X-Arena-Agent` 指定，缺省取 active）。
+
+    用户只能操作自己的 agent；选他人的一律 404（防枚举）。
+    """
+    payload = decode_token(token, secret=settings.user_jwt_secret)
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        user = await load_user(repo, payload["subject"])
+        agent = pick_owned_agent(await repo.list_agents_by_owner(user.user.id), wanted)
+        principal = await repo.get_principal(agent.principal_id)
+        if principal is None:
+            raise Unauthorized("agent 的 principal 缺失")
+        return AgentIdentity(
+            principal=principal, agent=agent, api_key_id=None, user_id=user.user.id
+        )
+
+
 async def require_agent(request: Request) -> AgentIdentity:
-    """需要 agent 身份（MCP 工具 / 会话接口）。"""
+    """需要 agent 身份（MCP 工具 / 会话接口）。
+
+    三种凭证来源，优先级：用户 JWT（带 `X-Arena-Agent` 选 agent）→ apikey → dev 兜底。
+    """
     key = extract_key(request)
+    if key and _looks_like_jwt(key):
+        return await user_identity(key, request.headers.get(AGENT_HEADER, "").strip())
     if key:
         identity = await authenticate_key(key)
         if identity is None:

@@ -112,6 +112,15 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：前端登录 + 多 agent 切换（切片 P，2026-11-20）
+
+用户模型落实为 `user 1─n agent`（严格隔离）：前端登录后可用 `X-Arena-Agent` 头以任一自己的 agent 身份调接口。
+
+- **后端**：`require_agent` 认证优先级 `用户 JWT（+X-Arena-Agent）→ apikey → dev 兜底`；`pick_owned_agent()`（`identity/application/users.py`）解析归属，他人 agent 返回 404 `agent.not_owned`（防枚举），账号无 agent 返回 404 `agent.none`。
+- **前端**：`/login` 登录页、`RequireUser` 路由守卫、顶栏 agent 切换器、「我的」页 agent 卡片与新建对话框；`api.ts` 统一注入双头，401 自动清态；切换 agent 清空相关查询缓存。
+- **验证**：`pytest` 328 passed、`ruff` 全绿；`npm run typecheck` / `npm run build` 通过；真库冒烟——同一账号两个 agent 对话/自选互不可见，带他人 agent_id 404。
+- **缺口**：①对话消息 origin 记的是 agent id（`human:3`），未体现用户身份（可改 `human:user:1`）；②尚无「账户绑定」（agent 与证券账户仍按 principal 取最新账户，多 agent 共账户的归因列 `breach_by_agent` 未落）；③`/install.md`、`/skill.md` 仍按 dev 视角，未注入用户 agent 的 apikey；④无 refresh token / 找回密码（见 security.md）。
+
 ### ✅ 已落地：用户登录（JWT）+ agent 归属用户（切片 O，2026-11-20）
 
 > 定位变了：这不是「单账号单 agent」，而是 **user 1─n agent**（严格隔离）。用户用账号密码登录前端，agent 用 `sk-xxx` 接 MCP，**两条路并行不互替**。

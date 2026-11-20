@@ -1,6 +1,7 @@
 import { Navigate, Route, Routes } from "react-router-dom";
 import { AdminLayout } from "@/components/admin/admin-layout";
 import { RequireAdmin } from "@/components/admin/require-admin";
+import { RequireUser } from "@/components/auth/require-user";
 import { AppLayout } from "@/components/layout/app-layout";
 import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
 import { AdminForbiddenPage } from "@/pages/admin/AdminForbiddenPage";
@@ -11,6 +12,7 @@ import { ArenaPage } from "@/pages/ArenaPage";
 import { ChatPage } from "@/pages/ChatPage";
 import { DragonTigerPage } from "@/pages/DragonTigerPage";
 import { LimitUpPage } from "@/pages/LimitUpPage";
+import { LoginPage } from "@/pages/LoginPage";
 import { MarketPage } from "@/pages/MarketPage";
 import { SectorsPage } from "@/pages/SectorsPage";
 import { IndexDetailPage } from "@/pages/IndexDetailPage";
@@ -39,9 +41,9 @@ export default function App() {
           <Route path="*" element={<Navigate to="/admin" replace />} />
         </Route>
       </Route>
+      <Route path="/login" element={<LoginPage />} />
       <Route element={<AppLayout />}>
         <Route path="/" element={<Navigate to="/chat" replace />} />
-        <Route path="/chat" element={<ChatPage />} />
         <Route path="/market" element={<MarketPage />} />
         <Route path="/market/stocks" element={<StocksPage />} />
         <Route path="/market/stock/:code" element={<StockDetailPage />} />
@@ -50,9 +52,12 @@ export default function App() {
         <Route path="/market/dragon-tiger" element={<DragonTigerPage />} />
         <Route path="/market/sectors" element={<SectorsPage />} />
         <Route path="/market/auction" element={<AuctionPage />} />
-        <Route path="/watchlist" element={<WatchlistPage />} />
-        <Route path="/arena" element={<ArenaPage />} />
-        <Route path="/me" element={<MePage />} />
+        <Route element={<RequireUser />}>
+          <Route path="/chat" element={<ChatPage />} />
+          <Route path="/watchlist" element={<WatchlistPage />} />
+          <Route path="/arena" element={<ArenaPage />} />
+          <Route path="/me" element={<MePage />} />
+        </Route>
         <Route path="*" element={<Navigate to="/chat" replace />} />
       </Route>
     </Routes>

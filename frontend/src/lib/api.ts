@@ -1,4 +1,16 @@
+import { currentAgentId, currentToken, useAuthStore } from "@/lib/auth-storage";
+
 export const API_PREFIX = "/api/v1";
+
+/** 请求头：登录后自动带 JWT 与当前 agent（未登录则一个都不带，兼容 dev）。 */
+function authHeaders(): Record<string, string> {
+  const token = currentToken();
+  if (!token) return {};
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  const agentId = currentAgentId();
+  if (agentId !== null) headers["X-Arena-Agent"] = String(agentId);
+  return headers;
+}
 
 export interface ApiEnvelope<T> {
   code: number;
@@ -57,6 +69,7 @@ async function request<T>(
       method,
       headers: {
         Accept: "application/json",
+        ...authHeaders(),
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -68,6 +81,10 @@ async function request<T>(
     | null;
 
   if (!response.ok) {
+    // 401/403 且是凭证问题：清掉本地登录态，让路由守卫把用户送回登录页
+    if (response.status === 401 && currentToken()) {
+      useAuthStore.getState().logout();
+    }
     // 后端的业务错误也走统一 envelope（code/message），优先透出 message
     throw new Error(
       payload?.message || `请求失败：HTTP ${response.status}`

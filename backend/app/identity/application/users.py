@@ -108,6 +108,26 @@ class ListMyAgents:
         return await self.repo.list_agents_by_owner(principal_id)
 
 
+def pick_owned_agent(agents: list[Agent], wanted: int | str | None) -> Agent:
+    """在「我的 agent」里选一个：带了 id 就必须是自己的，没带就按 active 优先取第一个。
+
+    选不到一律 403/404，不泄露他人 agent 是否存在。
+    """
+    if not agents:
+        raise NotFound("账号下还没有 agent，先建一个", code="agent.none")
+    if wanted in (None, ""):
+        active = [a for a in agents if a.tradable]
+        return (active or agents)[0]
+    try:
+        agent_id = int(wanted)
+    except (TypeError, ValueError) as exc:
+        raise InvalidArgument("agent_id 必须是数字", code="agent.bad_id") from exc
+    for agent in agents:
+        if agent.id == agent_id:
+            return agent
+    raise NotFound("agent 不存在", code="agent.not_owned")
+
+
 async def load_user(repo: IdentityRepositoryPort, principal_id: int) -> UserContext:
     user = await repo.get_user_by_principal(principal_id)
     if user is None:

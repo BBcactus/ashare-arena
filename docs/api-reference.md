@@ -5,7 +5,7 @@
 ## 约定
 
 - 统一前缀 `/api/v1`。
-- 鉴权三条路：**用户通道** `Authorization: Bearer <jwt>`（前端登录后调 `/auth/*`、`/my/*`）；**agent 通道** `Authorization: Bearer <apikey>`（或 `X-API-Key`）；**owner 通道** `X-ZT-Key`（管 agent 与凭据、风控开关）。
+- 鉴权三条路：**用户通道** `Authorization: Bearer <jwt>`（前端登录后调 `/auth/*`、`/my/*`；再带 `X-Arena-Agent: <agent_id>` 即可**以某个 agent 的身份**调 `/agent/*`、`/chat/*`、`/watchlist`、`/portfolio/*`、`/order`）；；**agent 通道** `Authorization: Bearer <apikey>`（或 `X-API-Key`）；**owner 通道** `X-ZT-Key`（管 agent 与凭据、风控开关）。
   `api_auth_required=false`（默认 dev）时读接口退化为「第一个 agent」，方便本地联调。
 - 统一返回 envelope：`{ "code": 0, "message": "ok", "data": {...} }`；读接口的 `data` 里放 `{fact,gap,evidence,as_of}`。
 - 错误码：`400` 参数错 / `401` 未认证 / `403` 越权 / `404` 不存在 / `409` 冲突 / `422` 校验 / `429` 限流 / `500` 内部 / `503` 熔断。

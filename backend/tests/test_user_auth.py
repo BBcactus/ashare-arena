@@ -8,12 +8,18 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import jwt
 import pytest
 
-from app.identity.application.users import LoginUser, RegisterUser, load_user
+from app.identity.application.users import (
+    LoginUser,
+    RegisterUser,
+    load_user,
+    pick_owned_agent,
+)
 from app.identity.domain.models import (
     Agent,
     AgentStatus,
@@ -252,3 +258,24 @@ async def test_my_agents_only_returns_owned():
 async def test_load_user_missing_principal():
     with pytest.raises(NotFound):
         await load_user(FakeRepo(), 999)
+
+
+# ------------------------------------------------------------------ 用户 JWT 选 agent
+
+
+def test_pick_owned_agent_prefers_active_then_first():
+    agents = [replace(_agent(1, 1), status=AgentStatus.PAUSED), _agent(2, 1), _agent(3, 1)]
+    assert pick_owned_agent(agents, None).id == 2  # 跳过 paused
+    assert pick_owned_agent(agents, "").id == 2
+    assert pick_owned_agent(agents, "3").id == 3
+    assert pick_owned_agent(agents, 1).id == 1  # 显式指定，paused 也照给（后续下单才拦）
+
+
+def test_pick_owned_agent_rejects_foreign_and_bad_ids():
+    agents = [_agent(2, 1)]
+    with pytest.raises(NotFound):
+        pick_owned_agent(agents, "9")  # 不在「我的」列表里
+    with pytest.raises(InvalidArgument):
+        pick_owned_agent(agents, "abc")
+    with pytest.raises(NotFound):
+        pick_owned_agent([], None)  # 账号下没 agent

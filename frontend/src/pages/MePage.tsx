@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { MyAgentsCard } from "@/components/agents/my-agents-card";
 import { AccountSummary } from "@/components/portfolio/account-summary";
 import { OrderPanel } from "@/components/portfolio/order-panel";
 import { OrdersTable } from "@/components/portfolio/orders-table";
@@ -37,6 +38,8 @@ export function MePage() {
 
   return (
     <div className="space-y-4">
+      <MyAgentsCard />
+
       <AccountSummary
         account={account.data?.fact}
         loading={account.isLoading}

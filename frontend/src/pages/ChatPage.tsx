@@ -22,13 +22,13 @@ import {
   useAgentActivity,
   useAgentMe,
   useChatMessages,
-  useCreateAgent,
   useSendDirective,
 } from "@/lib/agent-queries";
 import { ErrorState } from "@/components/market/data-state";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useCreateMyAgent } from "@/lib/user-queries";
 
-/** 首次接入：还没有 agent 时引导创建（dev 模式免 owner key）。 */
+/** 首次接入：账号下还没有 agent 时引导创建（建在「我的」名下，别的账号看不到）。 */
 function OnboardingCard({
   error,
   onRetry,
@@ -37,7 +37,7 @@ function OnboardingCard({
   onRetry: () => void;
 }) {
   const [name, setName] = useState("阿戊");
-  const create = useCreateAgent();
+  const create = useCreateMyAgent();
 
   return (
     <Card>
@@ -82,8 +82,8 @@ function OnboardingCard({
           </p>
         ) : null}
         <pre className="overflow-x-auto rounded-md bg-muted p-3 text-[11px] leading-relaxed">
-          {`# 手动方式（线上需 X-ZT-Key）
-curl -X POST /api/v1/agents -d '{"name":"阿戊"}'
+          {`# 手动方式（登录态）
+curl -X POST /api/v1/my/agents -H "Authorization: Bearer <token>" -d '{"name":"阿戊"}'
 GET /api/v1/install.md   # 接入指引
 GET /api/v1/skill.md     # 工具清单与调用约定`}
         </pre>
