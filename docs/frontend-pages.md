@@ -69,13 +69,19 @@ WatchlistPage
 ```
 ChatPage
 ├─ ChatHeader              # 当前对话 agent（身份/状态/online/auto_level）
-├─ MessageList             # 消息流（用户 + agent，markdown 统一渲染）
-│   ├─ 用户消息            # 用户以 agent 身份发的指令/提问
-│   └─ agent 消息          # agent 回复（含结论 + 可展开的思考/工具调用）
+├─ AgentChat               # 对话流（服务端历史 + 乐观消息 + 本轮流式气泡）
+│   ├─ MessageBubble       # user / agent(markdown) / system 三态
+│   └─ StreamingBubble     # 本轮事件流：思考中三点 → 输出光标 → 失败红字
 ├─ ThinkingPanel           # agent 当前在做什么（正在调哪个工具、看什么）
 ├─ QuickActions            # 快捷指令：今天计划 / 复盘 / 看下持仓 / 为什么买XX
-└─ InputBar                # 输入框 + 发送
+└─ InputBar                # 输入框 + 发送（乐观插入 pending-{clientId}）
 ```
+
+对话走 **turn 事件流**（见 `agent-bridge.md` §3.1）：发消息带 `client_message_id`，
+前端先乐观插入 `pending-{clientId}`，再用 `useTurnStream(batchId)` 订阅
+`GET /agent/turns/{batch}/events`（fetch + ReadableStream 解析 SSE，带 Bearer 头）；
+`done` 后服务端物化 agent 气泡，前端 invalidate 消息列表并用落库内容替换流式内容。
+发送失败保留气泡 + 重试按钮（复用同一 `client_message_id`，服务端幂等不会重复落库）。
 
 ### 4. 大赛 `arena`
 
@@ -130,12 +136,12 @@ MinePage
 核心：**前端对话 = Agent Bridge 的一个 UI 端点**（见 `agent-bridge.md`）。
 
 ```
-用户在前端发消息
-  → 后端（identity 鉴权，用户代理 agent 身份）
-  → Agent Bridge（start / push）
-  → 本地 agent CLI（claude -p / codex exec，无头唤起）
-  → agent 回复（SSE 流式）
-  → Bridge → 后端 → 前端 MessageList
+用户在前端发消息（带 client_message_id）
+  → 后端（identity 鉴权，用户代理 agent 身份）：落 chat_message + 投 human.directive(batch_id)
+  → listener 认领唤醒 → 本地 agent CLI（claude -p / codex exec，无头唤起）
+  → listener 把 CLI 输出映射成 turn 事件（reset/delta/progress/done/error）写库
+  → 服务端在 done 时物化 agent 气泡
+  → 前端 SSE（GET /agent/turns/{batch}/events）按 sequence 回放 + live tail
 ```
 
 - **用户代理 agent 身份**：用户登录后以某个 agent 的身份对话，看到的是该 agent 的账户/持仓/决策/记忆。前端是「给人看的」，agent 本体在本地 CLI 跑。
