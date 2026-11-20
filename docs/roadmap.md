@@ -112,6 +112,18 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：日亏损熔断（切片 M，2026-11-20）
+
+> 切片 L 只会「拒这一单」，账户亏穿以后每一单都要重新算一遍；熔断把它变成**账户当日状态**——置位一次，之后连 mandate 都不用算，只许平仓。
+
+- **表**：`risk_breaker`（迁移 `e34df84fc0fa`），唯一键「账户 × 交易日 × 种类」，解除只改 `status` 留痕。
+- **置位两条路**：①下单触发日亏损越权 → 同事务置位 + 投 P0 事件（事件与拒单审计同落库）；②`PulseEngine` 每轮调 `scan_daily_loss()` 重估所有账户权益，账户不下单也会被盯住。阈值取该 agent 的 mandate（`AgentProfilePort` 适配 identity），查不到 agent 用平台默认并记 gap。
+- **拦截**：`place_order` 买入块最前面查 `active_breaker`，命中即 403 `risk.breaker.daily_loss`（detail 带 breaker_id / loss_pct / limit_pct / triggered_at）；卖出、撤单不受影响。
+- **事件**：`risk.daily_loss_limit`（P0，origin=rule），dedupe `dailyloss:{agent}:{day}`，一天只投一次。
+- **解除**：`GET /api/v1/risk/breakers`、`POST /api/v1/risk/breakers/{id}/clear`（owner 通道 + 审计 `risk.breaker.clear`）。
+- **验证**：`pytest` **295 passed**（新增 `tests/test_breaker.py` 7 例 + 下单流程熔断 1 例）；`ruff` 全绿；`alembic check` 干净（上一轮把拼音索引声明进 ORM 后，autogenerate 不再误报）；真库冒烟——把账户基准抬到「亏 6%」→ `POST /system/pulse?force=true` 置位并投事件（`severity=0`、dedupe `dailyloss:2:2026-11-20`、队列 priority 0）→ 买入 **403 `risk.breaker.daily_loss`** → 人工解除 200（`cleared_by=owner:dev`，审计留痕）→ 再买回落 **403 `risk.mandate.daily_loss`**。
+- **与规范的差距**：`kill_switch` / `anomaly_pause`（§五 另一层）未做；解除后当日不再重新置位（人工签字即当日放行）；熔断不撤已有挂单（挂单仍可成交）；日亏损基准的盲区同切片 L（晚启动 + 首笔买入晚于 09:20）。
+
 ### ✅ 已落地：mandate 前置风控（切片 L，2026-11-20）
 
 > `docs/risk-control.md` §三 把 mandate 写成「代码可校验的授权对象」，但此前四项校验一行没实现——mandate 只是 `/agent/me` 里的展示数字，agent 单票 100% 仓、一天下十笔都不会被拦。这个切片把它接进下单链路。

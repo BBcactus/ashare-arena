@@ -33,9 +33,12 @@ from app.shared.kernel.trading_rules import (
     validate_buy_qty,
     validate_sell_qty,
 )
+from app.trading.application.breaker import active_breaker, trip_daily_loss
 from app.trading.application.events import order_event
 from app.trading.application.mandate import ensure_day_start_equity, limits_from_settings
+from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER
 from app.trading.domain.mandate import (
+    CODE_DAILY_LOSS,
     CODE_EQUITY_INVALID,
     CODE_UNPRICED,
     MandateLimits,
@@ -279,6 +282,25 @@ async def place_order(
                     detail={"equity": str(snapshot.equity)},
                 )
             today = trade_date_of(now)
+            # 熔断（事故态）：当日已置位就只许平仓，连 mandate 都不用再算
+            breaker = await active_breaker(repo, account.id, today)
+            if breaker is not None:
+                raise Forbidden(
+                    f"当日已熔断（亏损 {breaker.loss_pct:.2%}，上限 "
+                    f"{breaker.limit_pct:.2%}），只能平仓不能开新仓；需人工解除",
+                    code=CODE_DAILY_LOSS_BREAKER,
+                    detail={
+                        "breaker_id": breaker.id,
+                        "loss_pct": str(breaker.loss_pct),
+                        "limit_pct": str(breaker.limit_pct),
+                        "day": today.isoformat(),
+                        "triggered_at": (
+                            breaker.triggered_at.isoformat()
+                            if breaker.triggered_at
+                            else None
+                        ),
+                    },
+                )
             await ensure_day_start_equity(
                 repo, account, equity=snapshot.equity, today=today
             )
@@ -297,6 +319,19 @@ async def place_order(
                 orders_today=orders_today,
             )
             if violations:
+                # 日亏损越权不只是拒单，还要置位熔断（§三「触及即熔断」）：
+                # 事件与拒单审计同一事务落库，agent 被 P0 叫醒时状态一致
+                if any(v.code == CODE_DAILY_LOSS for v in violations):
+                    await trip_daily_loss(
+                        repo,
+                        account=account,
+                        snapshot=snapshot,
+                        limits=limits,
+                        today=today,
+                        now=now,
+                        agent_id=cmd.agent_id,
+                        note="下单触发",
+                    )
                 first = violations[0]
                 raise Forbidden(
                     first.message,

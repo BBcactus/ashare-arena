@@ -121,7 +121,16 @@ class FakeRepo:
         self._positions = positions
 
     async def list_accounts(self):
-        return [SimpleNamespace(id=1, principal_id=1)]
+        # 无当日基准权益：熔断巡检跳过（本文件只测异动事件，熔断见 test_breaker.py）
+        return [
+            SimpleNamespace(
+                id=1,
+                principal_id=1,
+                day_start_equity=None,
+                day_start_date=None,
+                cash=Decimal(100000),
+            )
+        ]
 
     async def list_positions(self, account_id):
         return self._positions

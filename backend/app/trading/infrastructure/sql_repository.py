@@ -18,8 +18,10 @@ from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import NotFound
 from app.shared.kernel.time import combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
+from app.trading.domain.breaker import Breaker, BreakerKind, BreakerStatus
 from app.trading.domain.models import (
     Account,
     LedgerEntry,
@@ -38,10 +40,31 @@ from app.trading.infrastructure.models import (
     OmsPosition,
     OmsRoll,
     OmsTrade,
+    RiskBreaker,
 )
 
 # 咨询锁命名空间，避免和别的模块的 advisory lock 撞 key
 _LOCK_NS = 0x5452  # "TR"
+
+
+def _breaker(row: RiskBreaker) -> Breaker:
+    return Breaker(
+        id=row.id,
+        kind=BreakerKind(row.kind),
+        account_id=row.account_id,
+        principal_id=row.principal_id,
+        agent_id=row.agent_id,
+        day=row.day,
+        status=BreakerStatus(row.status),
+        loss_pct=row.loss_pct,
+        limit_pct=row.limit_pct,
+        equity=row.equity,
+        day_start_equity=row.day_start_equity,
+        triggered_at=row.triggered_at,
+        cleared_at=row.cleared_at,
+        cleared_by=row.cleared_by,
+        note=row.note,
+    )
 
 
 def _account(row: CapitalAccount) -> Account:
@@ -455,6 +478,74 @@ class SqlTradingRepository:
         if until is not None:
             stmt = stmt.where(OmsOrder.submitted_at < to_utc(until))
         return int((await self.session.execute(stmt)).scalar() or 0)
+
+    # ------------------------------------------------------------------ 熔断
+
+    async def add_breaker(self, breaker: Breaker) -> Breaker:
+        # 唯一约束 (account_id, kind, day)：并发置位时后到者读到既有行即可（幂等）
+        existing = await self.get_breaker(breaker.account_id, breaker.day, breaker.kind)
+        if existing is not None:
+            return existing
+        row = RiskBreaker(
+            kind=str(breaker.kind),
+            account_id=breaker.account_id,
+            principal_id=breaker.principal_id,
+            agent_id=breaker.agent_id,
+            day=breaker.day,
+            status=str(breaker.status),
+            loss_pct=breaker.loss_pct,
+            limit_pct=breaker.limit_pct,
+            equity=breaker.equity,
+            day_start_equity=breaker.day_start_equity,
+            note=breaker.note,
+            triggered_at=breaker.triggered_at or now_utc(),
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _breaker(row)
+
+    async def get_breaker(
+        self, account_id: int, day: date, kind: BreakerKind = BreakerKind.DAILY_LOSS
+    ) -> Breaker | None:
+        row = (
+            await self.session.execute(
+                select(RiskBreaker).where(
+                    RiskBreaker.account_id == account_id,
+                    RiskBreaker.day == day,
+                    RiskBreaker.kind == str(kind),
+                )
+            )
+        ).scalar_one_or_none()
+        return _breaker(row) if row is not None else None
+
+    async def list_breakers(
+        self, *, status: BreakerStatus | None = BreakerStatus.ACTIVE, limit: int = 100
+    ) -> list[Breaker]:
+        stmt = select(RiskBreaker).order_by(RiskBreaker.id.desc()).limit(limit)
+        if status is not None:
+            stmt = stmt.where(RiskBreaker.status == str(status))
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_breaker(row) for row in rows]
+
+    async def clear_breaker(
+        self, breaker_id: int, *, by: str, now: datetime, note: str = ""
+    ) -> Breaker:
+        row = (
+            await self.session.execute(
+                select(RiskBreaker).where(RiskBreaker.id == breaker_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise NotFound(f"熔断记录 {breaker_id} 不存在", code="risk.breaker.not_found")
+        if row.status != str(BreakerStatus.ACTIVE):
+            return _breaker(row)  # 已解除，幂等返回
+        row.status = str(BreakerStatus.CLEARED)
+        row.cleared_at = now_utc()
+        row.cleared_by = by
+        if note:
+            row.note = f"{row.note} | {note}" if row.note else note
+        await self.session.flush()
+        return _breaker(row)
 
     # ------------------------------------------------------------------ 审计
 

@@ -29,6 +29,9 @@ from app.system.domain.pulse_rules import (
     position_signals,
     sector_signals,
 )
+from app.trading.application.breaker import scan_daily_loss
+from app.trading.application.mandate import limits_from_settings
+from app.trading.domain.mandate import MandateLimits
 
 #: 巡检产出的发布器工厂（测试可注入假的，不必连库）
 PublisherFactory = Callable[[], AbstractAsyncContextManager["PublishEvent"]]
@@ -65,7 +68,7 @@ class PulseEngine:
     """一轮盘中巡检：持仓风控 → 涨停池 → 炸板池 → 板块异动。"""
 
     market: Any  # MarketDataContainer（只用其用例，不碰 adapter）
-    trading: Any  # TradingContainer（只用 repo_scope）
+    trading: Any  # TradingContainer（只用 repo_scope / agents / settings）
     publisher_factory: PublisherFactory | None = None
 
     async def execute(
@@ -79,6 +82,13 @@ class PulseEngine:
 
         result.ran = True
         day = trade_date_of(as_of)
+
+        # 熔断巡检（§三「触及即熔断」的自愈面）：账户不主动下单也要被盯住
+        tripped, gaps = await self._scan_breakers(as_of)
+        if tripped:
+            result.counts["risk.daily_loss_limit"] = tripped
+        result.gaps.extend(gaps)
+
         factory = self.publisher_factory or _session_publisher
         async with factory() as publisher:
             positions = await self._positions()
@@ -140,6 +150,20 @@ class PulseEngine:
             )
             if receipt.created:
                 result.counts[signal.type] = result.counts.get(signal.type, 0) + 1
+
+    # -- 熔断巡检 -------------------------------------------------------
+
+    async def _scan_breakers(self, as_of: datetime) -> tuple[int, list[str]]:
+        """重估每个账户权益，亏到 agent mandate 的线就置位（事件 dedupe 一天一次）。"""
+        profiles = getattr(self.trading, "agents", None)
+        settings = getattr(self.trading, "settings", None)
+        # 真实容器给 Settings；测试/精简容器退回 domain 默认（与 Settings 默认同值）
+        limits = limits_from_settings(settings) if settings else MandateLimits()
+        async with self.trading.repo_scope() as repo:
+            report = await scan_daily_loss(
+                repo, profiles, default_limits=limits, now=as_of
+            )
+        return int(report["tripped"]), [str(g) for g in report["gaps"]]
 
     # -- 数据获取 -------------------------------------------------------
 

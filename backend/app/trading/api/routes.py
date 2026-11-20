@@ -7,15 +7,19 @@ from typing import Annotated
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
-from app.identity.api.deps import AgentIdentityDep
+from app.identity.api.deps import AgentIdentityDep, OwnerDep
 from app.identity.domain.models import AgentIdentity
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.events.domain.models import AccessLevel
 from app.shared.events.infrastructure.access import SESSION_HEADER, access_of_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Forbidden
+from app.trading.application import breaker as breaker_uc
 from app.trading.application import orders as order_uc
 from app.trading.application import portfolio as portfolio_uc
 from app.trading.application.matching import roll_t1
+from app.trading.domain.breaker import BreakerStatus
 from app.trading.domain.mandate import MandateLimits
 from app.trading.infrastructure.container import TradingContainer
 
@@ -201,3 +205,50 @@ async def trigger_roll_t1(request: Request):
             force_session=container.settings.matcher_force_session,
         )
     return api_ok({"results": results})
+
+
+# ---------------------------------------------------------------- 熔断（事故态）
+
+
+class ClearBreakerBody(BaseModel):
+    note: str = Field(default="", max_length=200)
+
+
+@router.get("/risk/breakers")
+async def list_breakers(
+    request: Request,
+    status: Annotated[str | None, Query(description="active / cleared / all")] = "active",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    """熔断列表（前端/运维看「今天谁被冻了」）。"""
+    container = _container(request)
+    wanted = None if status == "all" else BreakerStatus(status or "active")
+    async with container.repo_scope() as repo:
+        rows = await repo.list_breakers(status=wanted, limit=limit)
+    return api_ok({"items": [row.to_payload() for row in rows], "count": len(rows)})
+
+
+@router.post("/risk/breakers/{breaker_id}/clear")
+async def clear_breaker(
+    request: Request, breaker_id: int, body: ClearBreakerBody, actor: OwnerDep
+):
+    """人工解除熔断（`docs/risk-control.md` §五：事故态必需人工签字）。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        breaker = await breaker_uc.clear_breaker(
+            repo, breaker_id, by=actor, note=body.note
+        )
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=actor,
+                action="risk.breaker.clear",
+                subject_type="breaker",
+                subject_id=str(breaker_id),
+                result="success",
+                detail={"account_id": breaker.account_id, "note": body.note},
+            ),
+        )
+        await repo.commit()
+    return api_ok(breaker.to_payload())

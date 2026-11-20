@@ -137,6 +137,18 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 | GET | `/portfolio/trade?date=` | 当日成交 |
 | POST | `/order` | 下单（走风控前置，返回已入队） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理） |
+| GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
+| POST | `/risk/breakers/{id}/clear` | 人工解除熔断（owner 通道 `X-ZT-Key`，审计 `risk.breaker.clear`） |
+
+风控拒单码（`detail` 里带 mandate 现值与实际值，`audit_log.scope` 标分层）：
+
+| 码 | 层 | 含义 |
+|---|---|---|
+| `risk.bad_qty` / `risk.price_out_of_cage` | market | 申报单位/价格笼子不对，市场根本不接 |
+| `risk.insufficient_cash` / `risk.insufficient_position` | broker | 券商层资金/持仓不足 |
+| `risk.mandate.position` / `.gross` / `.daily_loss` / `.trades` | platform | 超出 agent 的 mandate |
+| `risk.breaker.daily_loss` | platform | 当日已熔断，只许平仓（`POST /risk/breakers/{id}/clear` 人工解除） |
+| `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）不得开仓 |
 
 ### 大赛（competition，前端「大赛」栏）
 

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from app.core.config import Settings
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.trading.application.matching import OrderMatcher
+from app.trading.infrastructure.identity_adapter import SqlAgentProfileAdapter
 from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
 from app.trading.infrastructure.sql_repository import (
     SqlTradingRepository,
@@ -20,6 +21,8 @@ class TradingContainer:
     settings: Settings
     market: MarketDataMarketAdapter
     matcher: OrderMatcher
+    #: principal → agent 档案（熔断巡检要 agent_id + 该 agent 的 mandate 阈值）
+    agents: SqlAgentProfileAdapter
 
     @classmethod
     def build(
@@ -32,7 +35,12 @@ class TradingContainer:
             settings=settings,
             calendar=marketdata.calendar,
         )
-        return cls(settings=settings, market=market, matcher=matcher)
+        return cls(
+            settings=settings,
+            market=market,
+            matcher=matcher,
+            agents=SqlAgentProfileAdapter(),
+        )
 
     @asynccontextmanager
     async def repo_scope(self) -> AsyncIterator[SqlTradingRepository]:

@@ -178,3 +178,35 @@ class OmsRoll(Base):
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'done'"))
     skip_reason: Mapped[str | None] = mapped_column(TEXT)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class RiskBreaker(Base):
+    """熔断记录（`docs/risk-control.md` §五 事故态）。
+
+    一个账户、一个交易日、一种熔断只留一条（唯一约束），当日有效；
+    解除只改 `status`，不删行——事故态要留痕。
+    """
+
+    __tablename__ = "risk_breaker"
+    __table_args__ = (
+        UniqueConstraint("account_id", "kind", "day", name="uq_risk_breaker_account_day_kind"),
+        Index("ix_risk_breaker_status_day", "status", "day"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    account_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("capital_account.id"), nullable=False
+    )
+    principal_id: Mapped[int | None] = mapped_column(ID)
+    agent_id: Mapped[int | None] = mapped_column(ID)
+    day: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    loss_pct: Mapped[Decimal] = mapped_column(Numeric(7, 6), nullable=False)
+    limit_pct: Mapped[Decimal] = mapped_column(Numeric(7, 6), nullable=False)
+    equity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    day_start_equity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    note: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    triggered_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    cleared_at: Mapped[datetime | None] = mapped_column(TZ)
+    cleared_by: Mapped[str | None] = mapped_column(TEXT)

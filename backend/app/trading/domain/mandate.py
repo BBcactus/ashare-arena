@@ -251,3 +251,15 @@ def check_mandate(
         if violation is not None:
             violations.append(violation)
     return violations
+
+
+@dataclass(frozen=True, slots=True)
+class AgentProfile:
+    """`principal → agent` 的最小只读投影（熔断巡检用）。
+
+    trading 不 import identity：由 `trading/infrastructure/identity_adapter.py` 适配，
+    测试可注入假实现。`agent_id` 进事件载荷，`limits` 决定该账户的熔断阈值。
+    """
+
+    agent_id: int
+    limits: MandateLimits

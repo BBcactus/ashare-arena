@@ -11,6 +11,8 @@ from typing import Protocol
 from app.shared.audit.records import AuditRecord
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.trading_rules import Side
+from app.trading.domain.breaker import Breaker, BreakerKind, BreakerStatus
+from app.trading.domain.mandate import AgentProfile
 from app.trading.domain.models import (
     Account,
     BookView,
@@ -33,6 +35,16 @@ class MarketReadPort(Protocol):
     async def quotes(self, codes: list[str]) -> dict[str, QuoteView]: ...
 
     async def book(self, code: str) -> BookView: ...
+
+
+class AgentProfilePort(Protocol):
+    """principal → agent 档案的只读查询（熔断巡检要 agent_id + 该 agent 的 mandate）。
+
+    trading 不认识 identity，由 `trading/infrastructure` 适配；查不到返回 `None`，
+    巡检退回 Settings 默认阈值，事件 dedupe 退回 `p{principal_id}`（见 `Breaker.agent_key`）。
+    """
+
+    async def profile_of_principal(self, principal_id: int) -> AgentProfile | None: ...
 
 
 class TradingRepository(Protocol):
@@ -114,6 +126,23 @@ class TradingRepository(Protocol):
 
         mandate 的单日笔数按「已入队订单」计：拒单不入库天然不计，幂等命中在下单前返回不计数。
         """
+        ...
+
+    # 熔断（事故态，账户 × 交易日 × 种类唯一）
+    async def add_breaker(self, breaker: Breaker) -> Breaker:
+        """置位一条熔断；同账户同日同类已存在时返回既有记录（幂等）。"""
+        ...
+
+    async def get_breaker(
+        self, account_id: int, day: date, kind: BreakerKind = BreakerKind.DAILY_LOSS
+    ) -> Breaker | None: ...
+
+    async def list_breakers(
+        self, *, status: BreakerStatus | None = BreakerStatus.ACTIVE, limit: int = 100
+    ) -> list[Breaker]: ...
+
+    async def clear_breaker(self, breaker_id: int, *, by: str, now: datetime, note: str = "") -> Breaker:
+        """人工解除；不存在抛 `NotFound`，已解除返回原记录（幂等）。"""
         ...
 
     # 审计（append-only）

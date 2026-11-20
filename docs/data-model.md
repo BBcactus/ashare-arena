@@ -340,6 +340,29 @@ day_start_date  date        NULL     -- 基准所属交易日
 > 首次买入惰性补齐；只在「今天还没记过」时写，历史行不回填。
 > 日亏损 = `(day_start_equity − equity) / day_start_equity`，见 `docs/risk-control.md` §三。
 
+### risk_breaker（熔断记录，事故态留痕）
+```
+id                bigint PK
+kind              text        -- daily_loss（目前唯一）
+account_id        bigint FK → capital_account.id
+principal_id      bigint NULL
+agent_id          bigint NULL   -- 事件载荷用；巡检查不到 agent 时为 NULL
+day               date
+status            text        -- active | cleared
+loss_pct          Decimal(7,6)  -- 触发时的当日亏损比例
+limit_pct         Decimal(7,6)  -- 该 agent 的 max_daily_loss_pct
+equity            Decimal(18,2) -- 触发时权益
+day_start_equity  Decimal(18,2) -- 触发时基准
+note              text        -- 「下单触发」/「盘中巡检置位」/解除备注
+triggered_at      timestamptz
+cleared_at        timestamptz NULL
+cleared_by        text NULL   -- owner 通道 actor
+UNIQUE (account_id, kind, day)   -- 一个账户一天一种熔断只有一条
+INDEX  (status, day)
+```
+
+> 当日有效：`status='active' and day = 今天` 才算熔断中；跨日自动失效，不写库。
+
 ### oms_order（订单 = 委托队列）
 ```
 id              bigint PK

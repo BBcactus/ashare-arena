@@ -148,6 +148,21 @@ mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agen
 
 > 迁移自 `signals.py:940`：异常熔断**只防自激，不做「日预算硬停」**——预算超了只告警，关不关由人决定。这条语义别改。
 
+### 实现现状（2026-11-20，切片 M）
+
+已落地的是 §三 引出的**第三层熔断：`daily_loss`**（`kill_switch` / `anomaly_pause` 仍待补）。
+
+| 项 | 现状 |
+|---|---|
+| 种类 | 只有 `daily_loss`（`BreakerKind.DAILY_LOSS`），表 `risk_breaker`，唯一键「账户 × 交易日 × 种类」 |
+| 触发 | ①下单链路：本单触发 `risk.mandate.daily_loss` 时同事务置位；②盘中巡检：`PulseEngine` 每轮 `scan_daily_loss()` 重估所有账户权益，亏到该 agent mandate 的线就置位（账户不下单也会被盯住） |
+| 阈值 | 取该账户所属 agent 的 `max_daily_loss_pct`（经 `AgentProfilePort` 适配 identity）；查不到 agent 用平台默认 3% 并记 gap |
+| 效果 | **只拦买入**，拒单码 `risk.breaker.daily_loss`（`platform` 层）；卖出/撤单照常放行 |
+| 事件 | `risk.daily_loss_limit`（P0，origin=`rule`），dedupe `dailyloss:{agent}:{day}`，一天只投一次；载荷带 `agent_id/account_id/loss_pct/limit_pct/equity/day_start_equity` |
+| 生效期 | 当日有效（`Breaker.is_active(day)`），跨日自动失效，不写库 |
+| 解除 | 只能人工：`POST /api/v1/risk/breakers/{id}/clear`（owner 通道 + 审计 `risk.breaker.clear`），置 `status=cleared` 留痕不删行 |
+| 缺口 | 解除后**当日不再重新置位**（人工签字即当日放行，次日重新记基准）；`kill_switch` / `anomaly_pause` 未实现；熔断不影响 matcher 已有挂单（挂单仍可成交） |
+
 ---
 
 ## 六、四闸门（gates，默认关，先记录 5 日再开）

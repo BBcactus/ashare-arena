@@ -1,6 +1,7 @@
 """下单/撤单/T+1 的应用层单测：冻结不变量 + 拒单码 + 幂等。"""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, time
 from decimal import Decimal
 
@@ -16,6 +17,7 @@ from app.trading.application.orders import (
     cancel_order,
     place_order,
 )
+from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER, BreakerStatus
 from app.trading.domain.mandate import (
     CODE_DAILY_LOSS,
     CODE_GROSS,
@@ -46,6 +48,7 @@ class FakeRepo:
         self.positions: dict[tuple[int, str], Position] = {}
         self.orders: dict[int, Order] = {}
         self.trades: list = []
+        self.breakers: dict[int, object] = {}
         self.events: list = []
         self.ledger: list = []
         self.audits: list = []
@@ -142,6 +145,29 @@ class FakeRepo:
             and o.submitted_at is not None
             and o.submitted_at >= since
             and (until is None or o.submitted_at < until)
+        )
+
+    async def add_breaker(self, breaker):
+        existing = await self.get_breaker(breaker.account_id, breaker.day, breaker.kind)
+        if existing is not None:
+            return existing
+        breaker = replace(breaker, id=len(self.breakers) + 1)
+        self.breakers[breaker.id] = breaker
+        return breaker
+
+    async def get_breaker(self, account_id: int, day, kind=None):
+        for breaker in self.breakers.values():
+            if breaker.account_id == account_id and breaker.day == day:
+                return breaker
+        return None
+
+    async def list_breakers(self, *, status=None, limit: int = 100):
+        return list(self.breakers.values())[:limit]
+
+    async def clear_breaker(self, breaker_id: int, *, by: str, now, note: str = ""):
+        breaker = self.breakers[breaker_id]
+        return replace(
+            breaker, status=BreakerStatus.CLEARED, cleared_at=now, cleared_by=by
         )
 
     async def count_trades(self, account_id: int, trade_date: date, *, side=None) -> int:
@@ -383,6 +409,10 @@ def _buy(qty: int, price: str = "10.00") -> PlaceOrderCommand:
     return PlaceOrderCommand(code="600000", side="buy", price=Decimal(price), qty=qty)
 
 
+def _sell(qty: int, price: str = "10.00") -> PlaceOrderCommand:
+    return PlaceOrderCommand(code="600000", side="sell", price=Decimal(price), qty=qty)
+
+
 @pytest.mark.asyncio
 async def test_mandate_position_rejects_and_reports_value():
     repo, market = _setup()
@@ -467,6 +497,41 @@ async def test_mandate_daily_loss_rejects():
         await place_order(repo, market, _settings(), _buy(100), now=NOW)
     assert excinfo.value.code == CODE_DAILY_LOSS
     assert excinfo.value.detail["day_start_equity"] == "100000.00"
+
+
+@pytest.mark.asyncio
+async def test_daily_loss_trips_breaker_then_only_sells_pass():
+    """§三「触及即熔断」：第一单被 mandate 拒 + 置位；之后买单被熔断拦，卖单放行。"""
+    repo, market = _setup(cash="96000.00")
+    account = repo.accounts[1]
+    account.day_start_equity = Decimal("100000.00")
+    account.day_start_date = TODAY
+
+    with pytest.raises(Forbidden) as first:
+        await place_order(repo, market, _settings(), _buy(100), now=NOW)
+    assert first.value.code == CODE_DAILY_LOSS  # 触发那一单仍报 mandate
+    assert len(repo.breakers) == 1  # 并且置位
+    assert [e.type for e in repo.events] == ["risk.daily_loss_limit"]
+    assert repo.events[0].payload["account_id"] == 1
+
+    with pytest.raises(Forbidden) as second:
+        await place_order(repo, market, _settings(), _buy(100), now=NOW)
+    assert second.value.code == CODE_DAILY_LOSS_BREAKER
+    assert second.value.detail["breaker_id"] == 1
+
+    # 卖出（平仓）不被熔断挡：需要可卖持仓
+    repo.positions[(1, "600000")] = Position(
+        account_id=1,
+        code="600000",
+        qty_total=500,
+        qty_available=500,
+        cost_price=Decimal("10.00"),
+        last_price=Decimal("10.00"),
+    )
+    result = await place_order(
+        repo, market, _settings(), _sell(200), now=NOW
+    )
+    assert result.fact["status"] == "submitted"
 
 
 @pytest.mark.asyncio
