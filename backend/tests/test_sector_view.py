@@ -78,7 +78,7 @@ class FakeRepo:
             "flow": [{"trade_date": "2026-11-20", "main_net": Decimal(1500000000)}],
         }
 
-    async def sector_member_rows(self, board_code: str, *, limit: int = 200) -> list[dict]:
+    async def sector_member_rows(self, board_code: str, *, limit: int = 5000) -> list[dict]:
         return [{"code": "688981", "name": "中芯国际", "board_name": "半导体"}]
 
 

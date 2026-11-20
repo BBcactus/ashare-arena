@@ -113,7 +113,7 @@ export function AppLayout() {
           </span>
           {!collapsed && (
             <span className="min-w-0 flex-1 truncate text-sm font-semibold">
-              ashare-arena
+              缅A竞技台
             </span>
           )}
           <Button
@@ -149,7 +149,7 @@ export function AppLayout() {
           >
             <Menu />
           </Button>
-          <span className="text-sm font-semibold">ashare-arena</span>
+          <span className="text-sm font-semibold">缅A竞技台</span>
         </header>
 
         <main className="flex-1">
@@ -162,7 +162,7 @@ export function AppLayout() {
       <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
         <SheetContent side="left" className="w-[240px] p-0">
           <SheetHeader className="border-b px-4 py-3 text-left">
-            <SheetTitle>ashare-arena</SheetTitle>
+            <SheetTitle>缅A竞技台</SheetTitle>
           </SheetHeader>
           <div className="p-2">
             <NavLinks

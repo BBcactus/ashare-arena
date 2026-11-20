@@ -1393,7 +1393,7 @@ class SqlSyncRepository:
             ],
         }
 
-    async def sector_member_rows(self, board_code: str, *, limit: int = 200) -> list[dict]:
+    async def sector_member_rows(self, board_code: str, *, limit: int = 5000) -> list[dict]:
         board_code = board_code.upper()
         rows = (
             await self._session.execute(
