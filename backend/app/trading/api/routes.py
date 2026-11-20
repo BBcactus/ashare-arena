@@ -26,6 +26,15 @@ from app.trading.infrastructure.container import TradingContainer
 
 router = APIRouter(prefix="/api/v1", tags=["trading"])
 
+def _as_items(result) -> dict:
+    """统一口径：`fact` 一律 `{items, count}`（此前持仓/委托/成交返回裸数组）。"""
+    payload = result.to_dict()
+    fact = payload.get("fact")
+    if isinstance(fact, list):
+        payload["fact"] = {"items": fact, "count": len(fact)}
+    return payload
+
+
 
 def _container(request: Request) -> TradingContainer:
     return request.app.state.trading
@@ -90,7 +99,7 @@ async def list_positions(request: Request, identity: AgentIdentityDep):
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
         )
-    return api_ok(result.to_dict())
+    return api_ok(_as_items(result))
 
 
 @router.get("/portfolio/order")
@@ -112,7 +121,7 @@ async def list_orders(
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
         )
-    return api_ok(result.to_dict())
+    return api_ok(_as_items(result))
 
 
 @router.get("/portfolio/trade")
@@ -130,7 +139,7 @@ async def list_trades(
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
         )
-    return api_ok(result.to_dict())
+    return api_ok(_as_items(result))
 
 
 @router.get("/portfolio/ledger")
@@ -153,7 +162,7 @@ async def get_order(request: Request, order_id: int):
     container = _container(request)
     async with container.repo_scope() as repo:
         result = await portfolio_uc.get_order(repo, container.settings, order_id)
-    return api_ok(result.to_dict())
+    return api_ok(_as_items(result))
 
 
 @router.post("/order")

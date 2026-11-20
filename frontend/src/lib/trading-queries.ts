@@ -31,11 +31,21 @@ export function useAccount() {
   });
 }
 
+/** 后端统一返回 `{items, count}`，这里摊平成数组供组件直接用。 */
+function itemsOf<T>(r: ToolResult<{ items: T[]; count: number }>): ToolResult<T[]> {
+  return { ...r, fact: r.fact?.items ?? [] };
+}
+
 /** 持仓：3s 刷新。 */
 export function usePositions() {
   return useQuery({
     queryKey: ["portfolio", "positions"],
-    queryFn: () => apiGet<ToolResult<PositionItem[]>>("/portfolio/position"),
+    queryFn: async () =>
+      itemsOf<PositionItem>(
+        await apiGet<ToolResult<{ items: PositionItem[]; count: number }>>(
+          "/portfolio/position",
+        ),
+      ),
     refetchInterval: 3000,
   });
 }
@@ -44,8 +54,13 @@ export function usePositions() {
 export function useOrders(limit = 50) {
   return useQuery({
     queryKey: ["portfolio", "orders", limit],
-    queryFn: () =>
-      apiGet<ToolResult<OrderItem[]>>("/portfolio/order", { limit }),
+    queryFn: async () =>
+      itemsOf<OrderItem>(
+        await apiGet<ToolResult<{ items: OrderItem[]; count: number }>>(
+          "/portfolio/order",
+          { limit },
+        ),
+      ),
     refetchInterval: 2000,
   });
 }
@@ -54,8 +69,13 @@ export function useOrders(limit = 50) {
 export function useTrades(limit = 50) {
   return useQuery({
     queryKey: ["portfolio", "trades", limit],
-    queryFn: () =>
-      apiGet<ToolResult<TradeItem[]>>("/portfolio/trade", { limit }),
+    queryFn: async () =>
+      itemsOf<TradeItem>(
+        await apiGet<ToolResult<{ items: TradeItem[]; count: number }>>(
+          "/portfolio/trade",
+          { limit },
+        ),
+      ),
     refetchInterval: 5000,
   });
 }
