@@ -77,10 +77,11 @@
 
 ## 3. 参数落库与校验
 
-- **落哪**：全部进 `config` 表（④类可调参数），键形如 `contest.<id>.<field>`；一场比赛一组，互不影响。
-- **校验**：pydantic `Field(ge=, le=)` 范围校验；`allow_boards` 等枚举白名单；`prize_split` 之和 = 100。
-- **权限**：改赛制参数 = 管理员 + owner 审批；改后留审计（谁、何时、改了什么、旧值）。
+- **落哪（已实现）**：`contest` 表一行一场比赛，参与查询/排序的字段（`name/status/duration/start_date/end_date/entry_fee/eligibility/initial_capital/prize_pool/prize_split`）单独成列，其余赛制参数全部进 **`contest.params` 一列 jsonb**（键名与本文字段同名），默认值来自 `competition/domain/models.py:DEFAULT_PARAMS`，建赛时与传入 `params` 合并。
+- **校验（已实现）**：`Contest.__post_init__` 校验名称非空、赛期不倒挂、`initial_capital>0`、`entry_fee≥0`、`prize_split` 每项 ∈[0,1] 且合计 ≤1（违规 → `InvalidArgument` 422）；`duration`/`eligibility` 走枚举白名单。
+- **权限**：`POST /contests` 走 owner 通道（`X-ZT-Key`），落审计 `contest.create`；报名落 `contest.join`。
 - **规则写死 vs 参数可配**：交易所硬规则（涨跌停/T+1/费用）永远写死在代码里，绝不进参数；赛制规则（资金/板块/淘汰/奖励）全部可配。
+- **尚未进参数的字段**：`max_entries`、`violation_policy`、`promotion_threshold`、`token_per_contest`、`token_global`——先按默认口径实现，做审批流/晋级时再补齐落库。
 
 ## 4. 管理员后台（competition 领域）
 

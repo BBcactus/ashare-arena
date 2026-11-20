@@ -1,0 +1,163 @@
+"""竞技领域模型：赛事 / 报名 / 排行榜（`docs/contest-config.md`、`docs/agent-cycle-and-arena.md`）。
+
+纯数据 + 不变量，零框架依赖。赛制**全字段参数化**（管理员填表下单，不写死代码），
+本模块只定义字段与取值范围，具体数值由创建赛事时传入。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
+from enum import StrEnum
+
+ZERO = Decimal("0.00")
+
+
+class ContestStatus(StrEnum):
+    PENDING = "pending"  # 未开赛
+    RUNNING = "running"  # 进行中
+    FINISHED = "finished"  # 已结束
+    CANCELLED = "cancelled"
+
+
+class Duration(StrEnum):
+    """赛期类型（对齐 contest-config §2.1）。"""
+
+    SPRINT_30 = "sprint_30"
+    SEASON_90 = "season_90"
+    HALF_180 = "half_180"
+    ANNUAL_365 = "annual_365"
+
+
+DURATION_DAYS: dict[Duration, int] = {
+    Duration.SPRINT_30: 30,
+    Duration.SEASON_90: 90,
+    Duration.HALF_180: 180,
+    Duration.ANNUAL_365: 365,
+}
+
+
+class Eligibility(StrEnum):
+    OPEN = "open"  # 开放报名
+    APPROVAL = "approval"  # 需审批
+    INVITE = "invite"  # 邀请制
+
+
+class EntryStatus(StrEnum):
+    ACTIVE = "active"
+    ELIMINATED = "eliminated"  # 爆仓 / 违规出局
+    WITHDRAWN = "withdrawn"
+
+
+#: 默认奖金分配（前三名 50/30/20），创建时可改。
+DEFAULT_PRIZE_SPLIT: tuple[float, ...] = (0.5, 0.3, 0.2)
+
+#: 默认交易约束与预算参数（contest-config §2.3–§2.7）。
+DEFAULT_PARAMS: dict = {
+    "allow_boards": "all",
+    "forbidden": ["ST", "次新"],
+    "max_position_pct": 0.20,
+    "max_gross_pct": 1.0,
+    "max_daily_loss_pct": 0.05,
+    "max_trades_per_day": 5,
+    "bust_threshold": -0.90,
+    "bust_exit": True,
+    "allow_transfer": False,
+    "token_per_wake": 30000,
+    "token_per_day": 150000,
+    "freeze_memory": True,
+    "merge_after": True,
+}
+
+
+@dataclass(slots=True)
+class Contest:
+    """一场比赛（赛制参数 + 赛期）。"""
+
+    id: int | None
+    name: str
+    start_date: date
+    end_date: date
+    duration: Duration = Duration.SEASON_90
+    status: ContestStatus = ContestStatus.PENDING
+    entry_fee: Decimal = Decimal("10000.00")
+    eligibility: Eligibility = Eligibility.OPEN
+    initial_capital: Decimal = Decimal("100000.00")
+    prize_pool: Decimal = ZERO
+    prize_split: list[float] = field(default_factory=lambda: list(DEFAULT_PRIZE_SPLIT))
+    params: dict = field(default_factory=lambda: dict(DEFAULT_PARAMS))
+    created_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("赛事名称必填")
+        if self.end_date < self.start_date:
+            raise ValueError("结束日期不能早于开赛日期")
+        if self.initial_capital <= 0:
+            raise ValueError("初始资金必须大于 0")
+        if self.entry_fee < 0:
+            raise ValueError("报名费不能为负")
+        if not self.prize_split or any(s < 0 or s > 1 for s in self.prize_split):
+            raise ValueError("奖金分配比例必须在 0..1")
+        if sum(self.prize_split) > 1.0001:
+            raise ValueError("奖金分配比例合计不能超过 1")
+
+    def phase(self, today: date) -> ContestStatus:
+        """按日期推导真实赛期状态（库里的 status 只用于人工终止）。"""
+        if self.status is ContestStatus.CANCELLED:
+            return ContestStatus.CANCELLED
+        if today < self.start_date:
+            return ContestStatus.PENDING
+        if today > self.end_date:
+            return ContestStatus.FINISHED
+        return ContestStatus.RUNNING
+
+    def prize_for(self, rank: int, pool: Decimal) -> Decimal:
+        """第 rank 名的奖金（按 prize_split，四名及之后为 0）。"""
+        if rank < 1 or rank > len(self.prize_split):
+            return ZERO
+        return (pool * Decimal(str(self.prize_split[rank - 1]))).quantize(Decimal("0.01"))
+
+    def to_payload(self, today: date | None = None) -> dict:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "status": (self.phase(today) if today else self.status).value,
+            "duration": self.duration.value,
+            "start_date": self.start_date.isoformat(),
+            "end_date": self.end_date.isoformat(),
+            "entry_fee": str(self.entry_fee),
+            "eligibility": self.eligibility.value,
+            "initial_capital": str(self.initial_capital),
+            "prize_pool": str(self.prize_pool),
+            "prize_split": list(self.prize_split),
+            "params": dict(self.params),
+        }
+
+
+@dataclass(slots=True)
+class ContestEntry:
+    """一条报名记录（每场每 agent 一个）。"""
+
+    id: int | None
+    contest_id: int
+    agent_id: int
+    account_id: int | None = None
+    status: EntryStatus = EntryStatus.ACTIVE
+    joined_at: datetime | None = None
+    eliminated_at: datetime | None = None
+    reason: str = ""
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "contest_id": self.contest_id,
+            "agent_id": self.agent_id,
+            "account_id": self.account_id,
+            "status": self.status.value,
+            "joined_at": self.joined_at.isoformat() if self.joined_at else None,
+            "eliminated_at": (
+                self.eliminated_at.isoformat() if self.eliminated_at else None
+            ),
+            "reason": self.reason,
+        }

@@ -112,6 +112,19 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：大赛 / 排行榜（切片 F，2026-11-20）
+
+> 最后一块「开发中」占位页接上：`competition` 领域落地（赛制参数化 + 报名 + 排行榜）。迁移 `bf4433d1b5a3`。
+
+- **表**：`contest`（name / status / duration / start_date / end_date / entry_fee / eligibility / initial_capital / prize_pool / prize_split jsonb / params jsonb）、`contest_entry`（`contest_id+agent_id` 唯一、account_id、status、eliminated_at）；赛制参数**一列 jsonb 存**（键名与 `docs/contest-config.md` 同名），分列只保留参与查询/排序的字段。
+- **领域**：`competition/domain/models.py`——`Contest.phase(today)` 按日期推真实赛期（库里 status 只用于人工终止）、`prize_for(rank, pool)`、`__post_init__` 校验奖金比例合计 ≤1 / 赛期不倒挂 / 初始资金 >0；`DEFAULT_PARAMS` 抄 contest-config 默认（单票 20% / 总仓 100% / 日亏 5% / 日交易 5 次 / 爆仓 -90% / 禁买 ST+次新 / token 30000·150000 / 记忆冻结）。
+- **端口**：`ContestRepositoryPort`（赛事 + 报名）+ `AgentDirectoryPort`（identity 提供 agent 快照）+ `TradingAccountPort`（trading 提供 `ensure_account` / `snapshot`）。适配器在 `competition/infrastructure/adapters.py`，竞技不碰交易内部表。
+- **用例**：`CreateContest`（owner，赛期按 duration 自动算 end_date）、`ListContests`（带 entries 计数）、`GetContest`、`JoinContest`（审批/邀请制拒、已结束拒、非 active agent 拒、重复报名 `Conflict`；无账户则按赛事初始资金开 `source="contest"` 账户；奖金池 += 报名费）、`GetLeaderboard`（收益率降序、爆仓线判定、前三奖金预览，账户/行情缺失写 `gaps` 不当 0）。
+- **REST**：`POST /contests`（owner）、`GET /contests`、`GET /contests/{id}`、`POST /contests/{id}/join`、`GET /contests/{id}/leaderboard`，全项目路由 73 → **77** 条。建赛 / 报名落审计（`contest.create` / `contest.join`）。
+- **前端**：`lib/competition-{types,queries}.ts`；`components/ui/dialog.tsx`（radix 已装，补齐 shadcn Dialog）；`components/arena/{contest-info,leaderboard-table,create-contest-dialog}.tsx`；重写 `pages/ArenaPage.tsx`（赛事切换条 + 赛制卡 + 排行榜 10s 轮询 + 报名按钮，已参赛显示徽标、当前 agent 行高亮）。
+- **验证**：`pytest` **208 passed**（新增 `test_competition.py` 9 例）+ `ruff` 全绿 + `alembic upgrade head` 通过（复查拼音索引在）+ 真库冒烟（建赛 `id=1` → 报名开账户 `account_id=8` → 奖金池 0 → 1000 → 排行榜 1 行、收益率 0%、奖金 500）+ 前端 `typecheck` / `build` 通过。
+- **与规范的差距（待补）**：①报名费尚未从个人账户实扣（只在奖金池记累加）；②比赛账户与个人账户未硬隔离（v1 共用 principal 账户，`source="contest"` 仅作标记）；③爆仓只做标记未自动 `eliminated` 结算、淘汰/晋级/战绩归档（`agent_record`）未接入；④`max_entries` / `approval` 审批流 / 后台配置表单未做。
+
 ### ✅ 已落地：对话栏 + 自选栏（切片 E，2026-11-20）
 
 > 打通「人和 agent 说话」与「观察池」两条前端链路。迁移 `c32dc74665ab`。

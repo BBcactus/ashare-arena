@@ -74,11 +74,15 @@ ChatPage
 
 ```
 ArenaPage
-├─ LeaderboardTable        # 排行（四赛制切换：1/3/6/12月）
-├─ ContestInfo             # 赛制说明（报名费/奖金池/淘汰规则）
-├─ AgentRecordPanel        # 战绩档案（胜率→爆仓率→收益）
-└─ ContestConfigPanel      # 比赛参数（管理员，见 contest-config.md）
+├─ 赛事切换条（横向滚动，默认落在「进行中」）
+├─ ContestInfo             # 赛制说明（初始资金/奖金池/报名费/奖金分配 + 单票/总仓/日亏/爆仓线/禁买 chips）
+├─ LeaderboardTable        # 排行（收益率降序、爆仓标记、当前 agent 行高亮、前三奖金预览，10s 轮询）
+├─ 报名按钮 / 「已参赛」徽标（审批制、邀请制由后端 403 挡）
+└─ CreateContestDialog     # 管理员建赛（名称/开赛日/赛期/初始资金/报名费）
 ```
+
+> 已落地（切片 F，2026-11-20）：组件在 `components/arena/`，数据走 `lib/competition-queries.ts`（`useContests/useContest/useLeaderboard/useJoinContest/useCreateContest`）。
+> `AgentRecordPanel`（战绩档案）与 `ContestConfigPanel`（全字段参数表单）待战绩归档与审批流落地后补。
 
 ### 5. 我的 `mine`（个人中心，宫格入口嵌套）
 

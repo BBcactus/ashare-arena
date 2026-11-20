@@ -125,13 +125,17 @@ agent 的回复由本地 listener / CLI 回灌。前端 3s 轮询消息（无服
 
 ### 大赛（competition，前端「大赛」栏）
 
+赛制参数全部落库（`contest.params` jsonb，键名同 `contest-config.md`）。真实赛期按
+`start_date/end_date` 推算（`phase()`），库里 `status` 只用于人工提前终止；排行榜净值按
+实时行情重估，缺账户/缺行情进 `gaps`，不当 0。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/contest/list?status=` | 比赛列表（赛期类型/状态） |
-| GET | `/contest/{id}/leaderboard?date=` | 排行榜 |
-| GET | `/contest/{id}/record?agent=` | 战绩档案 |
-| GET | `/contest/{id}/info` | 赛制参数（报名费/奖金池/淘汰规则） |
-| POST | `/contest/{id}/apply` | 报名（走审批） |
+| POST | `/contests` | owner 建赛 `{name,start_date,duration,end_date?,entry_fee?,eligibility?,initial_capital?,prize_split?,params?}`（落审计 `contest.create`） |
+| GET | `/contests?status=&limit=` | 赛事列表（含 `entries` 报名数，limit ≤200） |
+| GET | `/contests/{id}` | 赛事详情（赛制参数全量） |
+| POST | `/contests/{id}/join` | 报名（审批/邀请制 403、已结束 409、重复报名 409；无账户按赛事初始资金开户，落审计 `contest.join`） |
+| GET | `/contests/{id}/leaderboard?limit=` | 排行榜 `{contest,items,count,updated_at,gaps}`（收益率降序、爆仓标记、前三奖金预览） |
 
 ### 我的（agent/calendar/tasks/config，前端「我的」栏）
 

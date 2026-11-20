@@ -1,0 +1,155 @@
+"""`ContestRepositoryPort` 的 PostgreSQL 实现。只做行 ↔ 领域对象搬运。"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.competition.domain.models import (
+    Contest,
+    ContestEntry,
+    ContestStatus,
+    Duration,
+    Eligibility,
+    EntryStatus,
+)
+from app.competition.infrastructure.models import Contest as ContestRow
+from app.competition.infrastructure.models import ContestEntry as EntryRow
+
+
+def _contest(row: ContestRow) -> Contest:
+    return Contest(
+        id=row.id,
+        name=row.name,
+        start_date=row.start_date,
+        end_date=row.end_date,
+        duration=Duration(row.duration),
+        status=ContestStatus(row.status),
+        entry_fee=Decimal(row.entry_fee),
+        eligibility=Eligibility(row.eligibility),
+        initial_capital=Decimal(row.initial_capital),
+        prize_pool=Decimal(row.prize_pool),
+        prize_split=[float(x) for x in (row.prize_split or [])],
+        params=dict(row.params or {}),
+        created_at=row.created_at,
+    )
+
+
+def _entry(row: EntryRow) -> ContestEntry:
+    return ContestEntry(
+        id=row.id,
+        contest_id=row.contest_id,
+        agent_id=row.agent_id,
+        account_id=row.account_id,
+        status=EntryStatus(row.status),
+        joined_at=row.joined_at,
+        eliminated_at=row.eliminated_at,
+        reason=row.reason,
+    )
+
+
+class SqlContestRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    # ------------------------------------------------------------------ 赛事
+
+    async def create_contest(self, contest: Contest) -> Contest:
+        row = ContestRow(
+            name=contest.name,
+            status=contest.status.value,
+            duration=contest.duration.value,
+            start_date=contest.start_date,
+            end_date=contest.end_date,
+            entry_fee=contest.entry_fee,
+            eligibility=contest.eligibility.value,
+            initial_capital=contest.initial_capital,
+            prize_pool=contest.prize_pool,
+            prize_split=list(contest.prize_split),
+            params=dict(contest.params),
+        )
+        self.session.add(row)
+        await self.session.flush()
+        contest.id = row.id
+        contest.created_at = row.created_at
+        return contest
+
+    async def get_contest(self, contest_id: int) -> Contest | None:
+        row = await self.session.get(ContestRow, contest_id)
+        return _contest(row) if row is not None else None
+
+    async def list_contests(
+        self, status: ContestStatus | str | None = None, limit: int = 50
+    ) -> list[Contest]:
+        stmt = select(ContestRow).order_by(ContestRow.id.desc()).limit(limit)
+        if status is not None:
+            raw = status.value if isinstance(status, ContestStatus) else str(status)
+            stmt = stmt.where(ContestRow.status == raw)
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_contest(row) for row in rows]
+
+    async def save_contest(self, contest: Contest) -> None:
+        if contest.id is None:
+            return
+        row = await self.session.get(ContestRow, contest.id)
+        if row is None:
+            return
+        row.status = contest.status.value
+        row.end_date = contest.end_date
+        row.prize_pool = contest.prize_pool
+        row.params = dict(contest.params)
+        await self.session.flush()
+
+    # ------------------------------------------------------------------ 报名
+
+    async def create_entry(self, entry: ContestEntry) -> ContestEntry:
+        row = EntryRow(
+            contest_id=entry.contest_id,
+            agent_id=entry.agent_id,
+            account_id=entry.account_id,
+            status=entry.status.value,
+            reason=entry.reason,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        entry.id = row.id
+        entry.joined_at = row.joined_at
+        return entry
+
+    async def get_entry(self, contest_id: int, agent_id: int) -> ContestEntry | None:
+        stmt = select(EntryRow).where(
+            EntryRow.contest_id == contest_id, EntryRow.agent_id == agent_id
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _entry(row) if row is not None else None
+
+    async def list_entries(self, contest_id: int) -> list[ContestEntry]:
+        stmt = (
+            select(EntryRow)
+            .where(EntryRow.contest_id == contest_id)
+            .order_by(EntryRow.id.asc())
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_entry(row) for row in rows]
+
+    async def count_entries(self, contest_id: int) -> int:
+        stmt = select(func.count()).select_from(EntryRow).where(
+            EntryRow.contest_id == contest_id
+        )
+        return int((await self.session.execute(stmt)).scalar_one())
+
+    async def save_entry(self, entry: ContestEntry) -> None:
+        if entry.id is None:
+            return
+        row = await self.session.get(EntryRow, entry.id)
+        if row is None:
+            return
+        row.status = entry.status.value
+        row.account_id = entry.account_id
+        row.eliminated_at = entry.eliminated_at
+        row.reason = entry.reason
+        await self.session.flush()
+
+    async def commit(self) -> None:
+        await self.session.commit()

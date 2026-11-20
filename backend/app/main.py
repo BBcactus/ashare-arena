@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 from app.agent.api.routes import router as agent_router
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.competition.api.routes import router as competition_router
 from app.core.config import settings
 from app.core.middleware import TraceMiddleware
 from app.identity.api.routes import router as identity_router
@@ -131,6 +132,7 @@ app.include_router(trading_router)
 app.include_router(events_router)
 app.include_router(identity_router)
 app.include_router(agent_router)
+app.include_router(competition_router)
 
 
 @app.get("/health", tags=["system"])

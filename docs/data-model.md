@@ -400,34 +400,43 @@ UNIQUE(account_id, trade_date)
 
 ## 6. 比赛（competition，参数化见 contest-config.md）
 
+> 已落地（迁移 `bf4433d1b5a3`）：`contest` + `contest_entry` 两张表。**赛制参数收敛进 `contest.params` 一列 jsonb**（键名同 contest-config.md），
+> 只有参与查询/排序的字段单独成列——加一种赛制不再加列。`contest_application` / `leaderboard_snapshot` /
+> `violation` / `agent_record` / `prize_payout` 仍是规划表，做审批流与战绩归档时再建。
+
 ### contest（比赛，参数是数据不是代码）
 ```
 id              bigint PK
-name            text
-duration        text        -- sprint_30/season_90/half_180/annual_365
-start_date      date
-end_date        date
-entry_fee       Decimal(18,2)
-initial_capital Decimal(18,2)
-prize_split     jsonb       -- [50,30,20]
-allow_boards    jsonb
-forbidden       jsonb
-max_position_pct  Decimal(5,4)
-max_daily_loss_pct Decimal(5,4)
-bust_threshold  Decimal(5,4)  -- -0.90
-violation_policy jsonb
-token_budget    jsonb
-status          text        -- draft/open/running/finished
+name            text          NOT NULL
+status          text          NOT NULL default 'pending'   -- pending/running/finished/cancelled（人工终止用；真实赛期由 start/end_date 推算）
+duration        text          NOT NULL default 'season_90' -- sprint_30/season_90/half_180/annual_365
+start_date      date          NOT NULL
+end_date        date          NOT NULL                     -- 未传则 start_date + duration
+entry_fee       Decimal(18,2) NOT NULL default 10000
+eligibility     text          NOT NULL default 'open'      -- open/approval/invite
+initial_capital Decimal(18,2) NOT NULL default 100000
+prize_pool      Decimal(18,2) NOT NULL default 0           -- Σ报名费 + 平台赞助
+prize_split     jsonb         NOT NULL default [0.5,0.3,0.2]
+params          jsonb         NOT NULL default {}          -- 其余赛制参数：allow_boards/forbidden/max_position_pct/max_gross_pct/
+                                                           --   max_daily_loss_pct/max_trades_per_day/bust_threshold/bust_exit/
+                                                           --   allow_transfer/token_per_wake/token_per_day/freeze_memory/merge_after
+created_at      timestamptz   NOT NULL default now()
+INDEX ix_contest_status_start (status, start_date)
 ```
 
 ### contest_entry（参赛记录 = 独立比赛账户绑定）
 ```
 id              bigint PK
-contest_id      bigint
-agent_id        bigint
-account_id      bigint      -- source='contest'
-status          text        -- active/eliminated/finished
-joined_at       timestamptz
+contest_id      bigint      NOT NULL
+agent_id        bigint      NOT NULL
+account_id      bigint      -- source='contest'，报名时按 initial_capital 建
+status          text        NOT NULL default 'active'   -- active/eliminated/withdrawn
+joined_at       timestamptz NOT NULL default now()
+eliminated_at   timestamptz
+reason          text        NOT NULL default ''
+UNIQUE (contest_id, agent_id)  -- uq_contest_entry_agent：每场每 agent 一条
+INDEX ix_contest_entry_agent (agent_id)
+INDEX ix_contest_entry_status (contest_id, status)
 ```
 
 ### contest_application（报名审批）

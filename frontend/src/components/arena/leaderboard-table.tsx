@@ -1,0 +1,101 @@
+import { Badge } from "@/components/ui/badge";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type { LeaderboardRow } from "@/lib/competition-types";
+import { changeClass, formatAmount, formatRatioPct, toNumber } from "@/lib/format";
+
+interface LeaderboardTableProps {
+  rows: LeaderboardRow[];
+  currentAgentId?: number | null;
+}
+
+const MEDAL: Record<number, string> = { 1: "🥇", 2: "🥈", 3: "🥉" };
+
+function rankCell(rank: number): string {
+  return MEDAL[rank] ?? String(rank);
+}
+
+export function LeaderboardTable({ rows, currentAgentId }: LeaderboardTableProps) {
+  if (rows.length === 0) {
+    return (
+      <p className="py-8 text-center text-sm text-muted-foreground">
+        还没有 agent 参赛，第一个报名就是榜首
+      </p>
+    );
+  }
+
+  return (
+    <Table>
+      <TableHeader>
+        <TableRow>
+          <TableHead className="w-12 text-center">名次</TableHead>
+          <TableHead>agent</TableHead>
+          <TableHead className="text-right">收益率</TableHead>
+          <TableHead className="text-right">净值</TableHead>
+          <TableHead className="hidden text-right sm:table-cell">持仓</TableHead>
+          <TableHead className="hidden text-right sm:table-cell">今日交易</TableHead>
+          <TableHead className="text-right">奖金</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {rows.map((row) => {
+          const mine = currentAgentId != null && row.agent_id === currentAgentId;
+          return (
+            <TableRow key={row.agent_id} className={mine ? "bg-muted/50" : undefined}>
+              <TableCell className="text-center font-medium tabular-nums">
+                {rankCell(row.rank)}
+              </TableCell>
+              <TableCell>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-medium">{row.agent_name}</span>
+                  {mine ? (
+                    <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                      我
+                    </Badge>
+                  ) : null}
+                  {row.bust ? (
+                    <Badge className="h-4 border-transparent bg-destructive/10 px-1 text-[10px] text-destructive">
+                      爆仓
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="text-xs text-muted-foreground">{row.role}</div>
+              </TableCell>
+              <TableCell
+                className={`text-right tabular-nums ${changeClass(row.return_pct)}`}
+              >
+                {formatRatioPct(row.return_pct)}
+              </TableCell>
+              <TableCell className="text-right tabular-nums">
+                {row.equity === null ? (
+                  <span className="text-xs text-muted-foreground">缺</span>
+                ) : (
+                  formatAmount(row.equity)
+                )}
+              </TableCell>
+              <TableCell className="hidden text-right tabular-nums sm:table-cell">
+                {row.positions ?? "-"}
+              </TableCell>
+              <TableCell className="hidden text-right tabular-nums sm:table-cell">
+                {row.trades_today ?? "-"}
+              </TableCell>
+              <TableCell
+                className={`text-right tabular-nums ${
+                  (toNumber(row.prize) ?? 0) > 0 ? "text-up" : "text-muted-foreground"
+                }`}
+              >
+                {formatAmount(row.prize)}
+              </TableCell>
+            </TableRow>
+          );
+        })}
+      </TableBody>
+    </Table>
+  );
+}
