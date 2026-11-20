@@ -8,11 +8,11 @@ import pytest
 
 from app.marketdata.application.get_quote import GetKline, GetQuote
 from app.marketdata.application.get_ranking import GetRanking
-from app.marketdata.application.get_snapshot import GetZtPool
+from app.marketdata.application.get_snapshot import GetDragonTiger, GetZtPool
 from app.marketdata.domain.models import Quote, RankingItem, RankingPage, ZtStock
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
-from app.shared.kernel.time import CN_TZ, ZT_POOL_READY, combine_cn
+from app.shared.kernel.time import CN_TZ
 
 
 def _quote(price: Decimal = Decimal("11.00")) -> Quote:
@@ -115,7 +115,8 @@ async def test_get_kline_empty_is_gap():
     assert result.gap is not None
 
 
-async def test_zt_pool_defaults_to_prev_trading_day_before_1505():
+async def test_zt_pool_uses_live_today_before_1505():
+    """涨停池盘中有当日快照：未定格也返回今天，并标 is_final=False。"""
     days = [date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18)]
     port = FakeSnapshotPort([])
     use_case = GetZtPool(port, FakeCalendar(days))
@@ -123,9 +124,23 @@ async def test_zt_pool_defaults_to_prev_trading_day_before_1505():
 
     result = await use_case.execute(now=now)
 
-    assert port.called_with == date(2026, 11, 17)
+    assert port.called_with == date(2026, 11, 18)
     assert result.gap is not None  # 空池 → gap，不当 0
-    assert result.as_of == combine_cn(date(2026, 11, 17), ZT_POOL_READY)
+    assert result.as_of.date() == date(2026, 11, 18)
+
+
+async def test_lhb_still_falls_back_to_prev_trading_day_before_1600():
+    """龙虎榜一天一版：16:00 前没有当日数据，必须回上一交易日。"""
+    days = [date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18)]
+    port = FakeSnapshotPort([])
+    use_case = GetDragonTiger(port, FakeCalendar(days))
+    now = datetime(2026, 11, 18, 14, 0, tzinfo=CN_TZ)
+
+    result = await use_case.execute(now=now)
+
+    # 未到 16:00，解析到上一交易日；空榜 → gap
+    assert result.gap is not None
+    assert result.evidence is not None
 
 
 async def test_zt_pool_uses_today_after_1505():

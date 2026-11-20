@@ -62,6 +62,7 @@ class _PoolBase:
             label=label,
             explicit=trade_date,
             now=now,
+            intraday=True,
         )
         as_of = snapshot_as_of(resolved.trade_date, ZT_POOL_READY, now=now)
         try:

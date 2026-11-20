@@ -29,8 +29,14 @@ async def resolve_trade_date(
     label: str,
     explicit: date | None = None,
     now: datetime | None = None,
+    intraday: bool = False,
 ) -> TradeDateResolution:
-    """解析目标交易日；非交易日 / 未来日期抛 `InvalidArgument`。"""
+    """解析目标交易日；非交易日 / 未来日期抛 `InvalidArgument`。
+
+    `intraday=True` 表示这类数据**盘中就有当日快照**（涨停/炸板/跌停池），
+    未到定格时点也返回今天并标 `is_final=False`；龙虎榜这类一天一版的榜单保持
+    「未发布就回上一交易日」。
+    """
     current = now_cn() if now is None else now
     today = trade_date_of(current)
     ready_moment = combine_cn(today, ready_at)
@@ -58,6 +64,13 @@ async def resolve_trade_date(
 
     if _is_trading_day(cal, today) and current >= ready_moment:
         return TradeDateResolution(today, True)
+
+    if intraday and _is_trading_day(cal, today):
+        return TradeDateResolution(
+            today,
+            False,
+            (f"{label}盘中快照，{ready_at.strftime('%H:%M')} 后定格",),
+        )
 
     try:
         previous = cal.prev_trading_day(today)
