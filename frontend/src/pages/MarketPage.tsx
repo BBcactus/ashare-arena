@@ -12,6 +12,7 @@ import { EmotionSummary } from "@/components/market/emotion-summary";
 import { EmotionTrend } from "@/components/market/emotion-trend";
 import { IndexBar } from "@/components/market/index-bar";
 import { LeadersCard } from "@/components/market/leaders-card";
+import { LhbCard } from "@/components/market/lhb-card";
 import { LimitUpLadder } from "@/components/market/limit-up-ladder";
 import { PoolMiniCard } from "@/components/market/pool-mini-card";
 import { SealTrendCard } from "@/components/market/seal-trend-card";
@@ -95,6 +96,7 @@ export function MarketPage() {
               <SectorFlowBoard compact />
             </DashboardCardBody>
           </DashboardCard>
+          <LhbCard onSelect={openStock} />
           <PoolMiniCard
             title="炸板股"
             data={brokenBoard.data}
