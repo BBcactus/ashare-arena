@@ -150,9 +150,10 @@ class SqlIdentityRepository:
         # 一个 agent 一种 kind 只留一行；按 (agent_id, kind) 冲突时更新活跃时间
         existing = (
             await self.session.execute(
-                select(BridgeChannel).where(
-                    BridgeChannel.agent_id == agent_id, BridgeChannel.kind == kind
-                )
+                select(BridgeChannel)
+                .where(BridgeChannel.agent_id == agent_id, BridgeChannel.kind == kind)
+                .order_by(BridgeChannel.id.desc())
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is None:
