@@ -156,7 +156,7 @@ async def quote_get(code: str) -> dict[str, Any]:
 async def kline_get(code: str, period: str = "day", limit: int = 60) -> dict[str, Any]:
     try:
         return await _request(
-            "GET", f"/api/v1/kline/{code}", params={"period": period, "limit": limit}
+            "GET", f"/api/v1/market/kline/{code}", params={"period": period, "limit": limit}
         )
     except ArenaError as exc:
         return _gap(exc)
@@ -165,7 +165,7 @@ async def kline_get(code: str, period: str = "day", limit: int = 60) -> dict[str
 @server.tool(description="涨停池：当日涨停家数/最高板/连板梯队（15:05 后为最终数据）")
 async def limit_up_pool_get() -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/limit-up-pool")
+        return await _request("GET", "/api/v1/market/limit-up-pool")
     except ArenaError as exc:
         return _gap(exc)
 
@@ -174,7 +174,7 @@ async def limit_up_pool_get() -> dict[str, Any]:
 async def dragon_tiger_get(date: str | None = None) -> dict[str, Any]:
     try:
         params = {"date": date} if date else {}
-        return await _request("GET", "/api/v1/dragon-tiger", params=params)
+        return await _request("GET", "/api/v1/market/dragon-tiger", params=params)
     except ArenaError as exc:
         return _gap(exc)
 
@@ -182,7 +182,7 @@ async def dragon_tiger_get(date: str | None = None) -> dict[str, Any]:
 @server.tool(description="板块资金流：主力/超大单净流入排行")
 async def sector_flow_get() -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/sector-flow")
+        return await _request("GET", "/api/v1/market/sector-flow")
     except ArenaError as exc:
         return _gap(exc)
 
@@ -190,7 +190,7 @@ async def sector_flow_get() -> dict[str, Any]:
 @server.tool(description="快讯：limit 默认 20 条（带时间戳，按发布先后）")
 async def news_get(limit: int = 20) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/news", params={"limit": limit})
+        return await _request("GET", "/api/v1/market/news", params={"limit": limit})
     except ArenaError as exc:
         return _gap(exc)
 
