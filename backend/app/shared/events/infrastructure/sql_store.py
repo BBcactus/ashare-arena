@@ -32,6 +32,7 @@ from app.shared.events.infrastructure.models import (
     RunRecord as RunRecordRow,
 )
 from app.shared.kernel.time import now_utc
+from app.shared.kernel.trace import ensure_trace_id
 
 
 def _event(row: Event) -> EventRecord:
@@ -112,7 +113,9 @@ class SqlEventStore:
                 payload=event.payload,
                 dedupe_key=event.dedupe_key,
                 origin=event.origin,
-                trace_id=event.trace_id,
+                # 审计要求「全程带 trace_id」（docs/observability.md）：没给就生成一个，
+                # 不写 null（event.trace_id 是 NOT NULL）。
+                trace_id=event.trace_id or ensure_trace_id(),
                 as_of=event.as_of or now_utc(),
             )
             .on_conflict_do_nothing(index_elements=[Event.dedupe_key])

@@ -20,7 +20,13 @@ from app.marketdata.application.board_history import (
 )
 from app.marketdata.application.emotion import GetEmotion
 from app.marketdata.application.get_profile import GetStockProfile
-from app.marketdata.application.get_quote import GetDepth, GetIndexKline, GetKline, GetQuote
+from app.marketdata.application.get_quote import (
+    GetDepth,
+    GetIndexKline,
+    GetKline,
+    GetQuote,
+    GetQuotes,
+)
 from app.marketdata.application.get_ranking import GetRanking
 from app.marketdata.application.get_snapshot import (
     GetDragonTiger,
@@ -102,6 +108,7 @@ class MarketDataContainer:
         self.sina: SinaSectorAdapter | None = None
         self.sina_kline: SinaKlineAdapter | None = None
         self.get_quote: GetQuote | None = None
+        self.get_quotes: GetQuotes | None = None
         self.get_depth: GetDepth | None = None
         self.get_kline: GetKline | None = None
         self.get_index_kline: GetIndexKline | None = None
@@ -180,6 +187,7 @@ class MarketDataContainer:
             FallbackKlinePort(self.eastmoney, self.tencent, self.sina_kline),
         )
         self.get_quote = GetQuote(self.quote_port)
+        self.get_quotes = GetQuotes(self.quote_port)
         self.get_depth = GetDepth(self.tencent)
         self.get_kline = GetKline(self.kline_port)
         self.get_index_kline = GetIndexKline(self.kline_port)

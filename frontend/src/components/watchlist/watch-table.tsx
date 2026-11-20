@@ -1,0 +1,141 @@
+import { useNavigate } from "react-router-dom";
+import { Trash2 } from "lucide-react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { useRemoveWatch } from "@/lib/agent-queries";
+import type { WatchItem } from "@/lib/agent-types";
+import type { Quote } from "@/lib/types";
+import {
+  changeClass,
+  formatPrice,
+  formatRatioPct,
+} from "@/lib/format";
+import { cn } from "@/lib/utils";
+
+const SOURCE_LABEL: Record<WatchItem["source"], string> = {
+  user: "我的",
+  agent: "agent",
+};
+
+/** 自选表：行情按 `GET /market/quotes` 批量补，缺数据显式标「缺」，不当 0。 */
+export function WatchTable({
+  items,
+  quotes,
+  missing,
+  loading = false,
+}: {
+  items: WatchItem[];
+  quotes: Map<string, Quote>;
+  missing: string[];
+  loading?: boolean;
+}) {
+  const navigate = useNavigate();
+  const remove = useRemoveWatch();
+
+  if (loading) {
+    return (
+      <div className="space-y-2 p-1">
+        {Array.from({ length: 6 }).map((_, index) => (
+          <Skeleton key={index} className="h-9 w-full" />
+        ))}
+      </div>
+    );
+  }
+
+  if (items.length === 0) {
+    return (
+      <div className="py-10 text-center text-sm text-muted-foreground">
+        自选还是空的。加一只票，或让 agent 自己往里放。
+      </div>
+    );
+  }
+
+  return (
+    <Table>
+      <TableHeader>
+        <TableRow>
+          <TableHead className="w-[120px]">代码</TableHead>
+          <TableHead>名称</TableHead>
+          <TableHead className="text-right">现价</TableHead>
+          <TableHead className="text-right">涨跌幅</TableHead>
+          <TableHead className="w-[90px]">来源</TableHead>
+          <TableHead className="hidden md:table-cell">备注</TableHead>
+          <TableHead className="w-[60px] text-right">操作</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {items.map((item) => {
+          const quote = quotes.get(item.code);
+          const isMissing = !quote && missing.includes(item.code);
+          return (
+            <TableRow
+              key={item.id}
+              className="cursor-pointer"
+              onClick={() => navigate(`/market/stock/${item.code}`)}
+            >
+              <TableCell className="font-mono text-xs">{item.code}</TableCell>
+              <TableCell className="font-medium">
+                {quote?.name || item.name || "-"}
+              </TableCell>
+              <TableCell className="text-right tabular-nums">
+                {isMissing ? (
+                  <span className="text-xs text-muted-foreground">缺</span>
+                ) : (
+                  formatPrice(quote?.price)
+                )}
+              </TableCell>
+              <TableCell
+                className={cn(
+                  "text-right tabular-nums",
+                  changeClass(quote?.change_pct)
+                )}
+              >
+                {isMissing ? "-" : formatRatioPct(quote?.change_pct)}
+              </TableCell>
+              <TableCell>
+                <Badge
+                  variant={item.source === "agent" ? "secondary" : "outline"}
+                  className="text-[10px]"
+                >
+                  {SOURCE_LABEL[item.source]}
+                </Badge>
+              </TableCell>
+              <TableCell className="hidden max-w-[280px] truncate text-xs text-muted-foreground md:table-cell">
+                {item.note || "-"}
+              </TableCell>
+              <TableCell className="text-right">
+                {item.source === "user" ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    aria-label={`删除 ${item.code}`}
+                    disabled={remove.isPending}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      remove.mutate({ code: item.code, source: "user" });
+                    }}
+                  >
+                    <Trash2 className="size-4" />
+                  </Button>
+                ) : (
+                  <span className="text-xs text-muted-foreground">只读</span>
+                )}
+              </TableCell>
+            </TableRow>
+          );
+        })}
+      </TableBody>
+    </Table>
+  );
+}

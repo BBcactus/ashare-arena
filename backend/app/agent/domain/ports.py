@@ -8,10 +8,14 @@ from app.agent.domain.models import (
     AgendaItem,
     AgendaKind,
     AgendaStatus,
+    ChatMessage,
+    ChatRole,
     Desk,
     Note,
     Plan,
     PlanStatus,
+    WatchItem,
+    WatchSource,
 )
 
 
@@ -113,5 +117,49 @@ class AgentRepositoryPort(Protocol):
     async def update_plan(self, plan_id: str, fields: dict) -> Plan | None: ...
 
     async def expire_plans(self, now: datetime) -> int: ...
+
+    # -- chat -------------------------------------------------------------
+
+    async def create_chat_message(
+        self,
+        *,
+        agent_id: int,
+        role: ChatRole | str,
+        content: str,
+        trace_id: str | None = None,
+        meta: dict | None = None,
+    ) -> ChatMessage: ...
+
+    async def list_chat_messages(
+        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+    ) -> list[ChatMessage]: ...
+
+    # -- watchlist --------------------------------------------------------
+
+    async def create_watch_item(
+        self,
+        *,
+        agent_id: int,
+        code: str,
+        name: str = "",
+        source: WatchSource | str = WatchSource.USER,
+        note: str = "",
+    ) -> WatchItem: ...
+
+    async def list_watch_items(
+        self, *, agent_id: int, source: WatchSource | str | None = None
+    ) -> list[WatchItem]: ...
+
+    async def get_watch_item(
+        self, *, agent_id: int, code: str, source: WatchSource | str
+    ) -> WatchItem | None: ...
+
+    async def delete_watch_item(
+        self, *, agent_id: int, code: str, source: WatchSource | str | None = None
+    ) -> int: ...
+
+    async def count_watch_items(
+        self, *, agent_id: int, source: WatchSource | str | None = None
+    ) -> int: ...
 
     async def commit(self) -> None: ...

@@ -5,20 +5,28 @@
 ## 约定
 
 - 统一前缀 `/api/v1`。
-- 鉴权：`Authorization: Bearer <token>`（`principal_session` 或 `apikey`）。
-- 统一返回 envelope：`{ "code": 0, "message": "ok", "data": {...} }`。
+- 鉴权：agent 通道 `Authorization: Bearer <apikey>`（或 `X-API-Key`）；owner 通道 `X-ZT-Key`（管 agent 与凭据）。
+  `api_auth_required=false`（默认 dev）时读接口退化为「第一个 agent」，方便本地联调。
+- 统一返回 envelope：`{ "code": 0, "message": "ok", "data": {...} }`；读接口的 `data` 里放 `{fact,gap,evidence,as_of}`。
 - 错误码：`400` 参数错 / `401` 未认证 / `403` 越权 / `404` 不存在 / `409` 冲突 / `422` 校验 / `429` 限流 / `500` 内部 / `503` 熔断。
-- 实时类（行情/事件/对话）优先 SSE，非实时走普通 JSON。
+- 实时类：唤醒走 SSE（`/agent/events/stream`），其余前端按需短轮询（`frontend-pages.md`）。
 
 ## 端点清单
 
-### 认证（identity）
+### 认证与接入（identity）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/auth/login` | 登录（owner 或 agent 身份），返回 session token |
-| POST | `/auth/pairing/exchange` | 配对码换 apikey（agent 接入用，见 agent-bridge §1.1） |
-| POST | `/auth/pairing/issue` | 签发配对码（owner 在「我的→桥接配置」点） |
+| POST | `/agents` | owner 建 agent（principal + agent + 默认 wake_policy，一个事务） |
+| GET | `/agents` | agent 列表 |
+| GET | `/agents/{id}` | agent 详情（mandate / 状态 / auto_level） |
+| POST | `/agents/{id}/pairing-code` | 签发配对码（24h、一次性） |
+| POST | `/pairing/exchange` | 配对码换 apikey（agent 接入，见 agent-bridge §1.1） |
+| POST | `/agents/{id}/apikeys` | 签发 apikey（明文只返回一次，库里存 sha256） |
+| POST | `/apikeys/{id}/revoke` | 吊销 apikey |
+| GET | `/agent/me` | agent 自述：身份 + mandate + 可写性（agent 无权改） |
+| GET | `/install.md` | 接入指引（纯文本，给 agent 读） |
+| GET | `/skill.md` | 工具清单与调用约定（纯文本，给 agent 读） |
 
 ### 行情（marketdata，前端「行情」栏）
 
@@ -50,6 +58,7 @@
 | GET | `/market/search?q=&limit=&kind=` | 个股 + 板块模糊搜索（代码/名称/全拼/首字母，精确代码优先；limit 1–50） |
 | GET | `/market/index-snapshot` | 6 个 A 股指数最新点位 + 9 个外盘（盘中缺当日时按指数补实时；外盘缺失 `unavailable=true`，不换标的） |
 | GET | `/market/news?keyword=&topic=` | 资讯（财联社落库） |
+| GET | `/market/quotes?codes=600000,000001` | 批量行情（自选表补价用，≤50 只；拿不到的进 `missing`，不当 0） |
 
 > 日期参数统一用 `?date=YYYY-MM-DD`（内部别名 `date`，写 `trade_date` 会被忽略）。
 >
@@ -57,19 +66,51 @@
 
 ### 自选（watchlist，前端「自选」栏）
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/watchlist` | 自选列表（分组：agent 关注/我的关注） |
-| POST | `/watchlist` | 加自选 `{code, group}` |
-| DELETE | `/watchlist/{code}` | 删自选 |
-
-### 对话（chat，前端「对话」栏，SSE）
+自选 = **观察池**（还没买），区别于「我的 → 持仓」（已买）。行情由前端按代码批量补 `/market/quotes`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/chat/send` | 发消息 `{agent_id, message}` → 走桥接 push |
-| GET | `/chat/messages?session=` | SSE 流式收 agent 回复 |
-| GET | `/chat/history?agent=&limit=` | 历史消息 |
+| GET | `/watchlist?source=user\|agent` | 自选列表（来源过滤；省略 = 全部） |
+| POST | `/watchlist` | 加自选 `{code, name?, source?, note?}`（重复 / 超 50 只报 409） |
+| DELETE | `/watchlist/{code}?source=` | 删自选（`source=agent` 只读，删报 404） |
+
+### 对话（chat，前端「对话」栏）
+
+对话只负责「留痕 + 触发」：用户指令落库后投 `human.directive`（P0、定向）唤醒该 agent；
+agent 的回复由本地 listener / CLI 回灌。前端 3s 轮询消息（无服务端推送管道），
+唤醒的实时推送走事件中枢 SSE（`/agent/events/stream`，给 listener 用）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/chat/messages?after_id=&limit=` | 历史消息（id 升序，`after_id` 增量拉取，limit 1–200） |
+| POST | `/chat/messages` | 发指令 `{content, trace_id?}` → 落库 + 投 `human.directive` |
+| POST | `/chat/messages/agent` | agent 回灌 `{content, role?, meta?, trace_id?}`（`role=system` 发系统提示） |
+
+### 事件中枢（events，唤醒通道）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/events` | 发布事件（未注册 type 报 422；agent 不能发 `schedule.*`） |
+| GET | `/events?types=&subject_type=&subject_id=&since=&limit=` | 事件流查询（可重放、可审计） |
+| GET | `/agent/events/stream?agent_id=` | SSE 唤醒推送（listener 长连接，2s 心跳） |
+| POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once） |
+| GET | `/wakes?status=&agent_id=` | 唤醒队列查看 |
+| POST | `/agent/wake/done` | 收尾 `{session_id, outcome, summary, next_at, token_used}`（幂等） |
+| POST | `/wakes/reap` | 超时（>5min）代关 |
+
+### agent 工作台（desk / agenda / note / plan）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET / PUT | `/desk` | 工作台（thesis / watchlist / open_questions / constraints），PUT 为部分更新 |
+| GET / POST | `/agenda` | 议程列表 / 追加（`due_at` 必须晚于当前、最远 30 天，pending ≤ 50） |
+| POST | `/agenda/{id}/close` | 关闭议程（done / dropped） |
+| GET / POST | `/notes` | 笔记（`claim` + `evidence` 必填，`confidence` ∈ [0,1]） |
+| GET / POST | `/plans` | 计划（五段式 thesis/triggers/sizing/stop/invalidations 缺一报 422） |
+| PATCH | `/plans/{plan_id}` | 计划状态机流转（跳步报 409，终态不可回退） |
+| POST | `/wake/schedule` | 到点唤醒（写议程，到点派发 `agent.agenda_due`） |
+| POST | `/events/self-trigger` | agent 自建触发事件（每天 3 条，超限 429） |
+| POST | `/system/expire-plans` | 到期计划置 `expired`（幂等，调度用） |
 
 ### 持仓/交易（trading，前端「我的→持仓」）
 
@@ -94,21 +135,21 @@
 
 ### 我的（agent/calendar/tasks/config，前端「我的」栏）
 
+> ⚠️ 本节多为**规划中**：日历 / 任务 / 配置 / 桥接通道尚未落地；
+> 已实现的身份与凭据见上文「认证与接入」，agent 列表用 `GET /agents`。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/calendar?date=&range=` | 事件日历（计划/任务/盈亏/交易日/唤醒事件，时间轴视图） |
 | GET | `/tasks?status=` | 任务（agenda + plan） |
-| GET | `/agent/list` | agent 列表（状态/资产/盈亏） |
-| GET | `/agent/{id}/mandate` | mandate（只读） |
 | GET | `/agent/{id}/memory` | desk/agenda/note |
 | GET | `/agent/{id}/audit` | 审计流水 |
-| GET | `/agent/{id}/conversation` | 唤醒对话记录 |
+| GET | `/agent/{id}/conversation` | 唤醒对话记录（当前用 `/chat/messages`） |
 | GET | `/wake/policy` | 唤醒策略（wake_policy） |
 | GET | `/wake/budget` | 预算使用（wake/day/token 已用多少） |
 | GET | `/bridge/channels` | 各 agent 桥接通道状态 |
 | GET | `/config` | 配置列表（④类参数） |
 | PUT | `/config/{key}` | 改配置（owner，审计） |
-| GET | `/apikey` / POST `/apikey` / DELETE `/apikey/{id}` | apikey 生命周期 |
 
 ## 与 MCP 工具的关系
 
@@ -118,13 +159,13 @@
 | REST API | 前端（浏览器） | 人看行情/对话/持仓/大赛/设置 | 本文 |
 
 - 两者**底层共用同一套应用服务**（下单都走 `trading.place_order` 用例），只是暴露协议不同（MCP 给 agent，REST 给前端）。
-- 对话：前端 `POST /chat/send` → 后端 → Agent Bridge → 本地 agent，回复经 SSE 回前端（`frontend-pages.md` §四）。
+- 对话：前端 `POST /chat/messages` → 后端落库 + 投 `human.directive` → listener 认领并唤起本地 agent → agent 回复 `POST /chat/messages/agent` → 前端轮询可见（`frontend-pages.md` §四）。
 
 ## 防跑偏铁律
 
 1. 前端**只走 REST**，不直接调 MCP；agent 只走 MCP，不直接调 REST——协议边界清晰，不混用。
 2. 下单/撤单走 `POST /order` / `/order/{id}/cancel`，**与 agent 的 `order.place`/`order.cancel` 同一用例**，风控一致。
-3. 行情/事件/对话实时类走 SSE，不轮询（降低后端压力）。
+3. 行情/事件实时类走 SSE（`/agent/events/stream`），其余按需短轮询；不新增长连接。
 4. 写操作（下单/撤单/配置）返回「已受理/已入队」，最终状态靠查询确认，不假设同步完成。
 
 | `GET /api/v1/market/board-history?days=30` | 盘面历史聚合：情绪趋势 `emotion[]`、资金面 `margin`（两融/北向，单位亿元）、题材榜 `themes[]`、外盘 `overseas[]`、龙虎榜资金面 `lhb_market[]`，全部读本地库 |

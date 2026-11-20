@@ -1,6 +1,8 @@
 """读行情用例：行情 / 盘口 / K 线。数字归工具，判断归 agent。"""
 from __future__ import annotations
 
+import asyncio
+
 from app.marketdata.domain.ports import DepthPort, KlinePort, QuotePort
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
@@ -9,6 +11,8 @@ from app.shared.kernel.trading_rules import normalize_code
 _PERIODS = {"1d", "1w", "1m"}
 _ADJUSTS = {"qfq", "hfq", "none"}
 _INDEX_ALIASES = {"sh", "sz", "cyb", "kc50", "bj50", "hs300"}
+# 批量行情上限：自选/持仓一次最多补 50 只，防一次请求打爆上游
+MAX_BATCH_QUOTES = 50
 
 
 class GetQuote:
@@ -31,6 +35,52 @@ class GetQuote:
             quote.to_payload(),
             evidence=f"东财 push2 stock/get；涨跌停按 {c} 所属板块规则计算",
             as_of=quote.as_of,
+        )
+
+
+class GetQuotes:
+    """批量行情：自选 / 持仓一次补价（并发拉、缺的不填 0，进 gap）。"""
+
+    def __init__(self, port: QuotePort) -> None:
+        self._port = port
+
+    async def execute(self, codes: list[str]) -> ToolResult:
+        cleaned: list[str] = []
+        for raw in codes:
+            code = normalize_code(raw)
+            if code and code not in cleaned:
+                cleaned.append(code)
+        if not cleaned:
+            raise InvalidArgument("codes 不能为空")
+        if len(cleaned) > MAX_BATCH_QUOTES:
+            raise InvalidArgument(f"一次最多补 {MAX_BATCH_QUOTES} 只")
+
+        quotes = await asyncio.gather(
+            *(self._port.get_quote(code) for code in cleaned), return_exceptions=True
+        )
+        items: list[dict] = []
+        missing_codes: list[str] = []
+        as_of = None
+        for code, result in zip(cleaned, quotes, strict=True):
+            if isinstance(result, BaseException):
+                missing_codes.append(code)
+                continue
+            if result.price <= 0:
+                missing_codes.append(code)
+                continue
+            payload = result.to_payload()
+            payload.pop("ingested_at", None)
+            items.append(payload)
+            as_of = max(as_of, result.as_of) if as_of else result.as_of
+
+        gap = None
+        if missing_codes:
+            gap = f"{len(missing_codes)} 只没有实时价（停牌/未开盘/数据源异常）：{','.join(missing_codes)}"
+        return ToolResult(
+            fact={"items": items, "count": len(items), "missing": missing_codes},
+            gap=gap,
+            evidence="东财 push2 stock/get（批量并发）",
+            as_of=as_of,
         )
 
 

@@ -112,6 +112,18 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：对话栏 + 自选栏（切片 E，2026-11-20）
+
+> 打通「人和 agent 说话」与「观察池」两条前端链路。迁移 `c32dc74665ab`。
+
+- **对话（后端）**：`chat_message` 表（append-only，`agent_id+id` 索引）；`agent/application/chat.py`——`SendDirective` 落 user 消息 + 投 `human.directive`（P0、payload 带 `target_agent_id`，`origin=human:{id}`）、`AppendAgentReply`（agent / system 回灌）、`ListMessages`（`after_id` 增量、limit 1–200）。
+- **定向投递**：`shared/events/application/publish.py::_targeted_away`——payload 带 `target_agent_id` 时只投给该 agent，其余订阅者跳过（用户指令不惊动全平台）。
+- **trace_id 兜底（真 bug 修复）**：`event.trace_id` 是 NOT NULL，而 `PostEvent` 允许不传 → 之前对话发指令 500（`NotNullViolationError`）。`SqlEventStore.append` 改为缺省用 `ensure_trace_id()` 生成，保持审计「全程带 trace_id」；`app/main.py` 补 `Exception` 兜底 handler，未捕获异常也回统一 envelope（前端只解析 JSON）。
+- **自选（后端）**：`watch_item` 表（`agent_id+code+source` 唯一）；`agent/application/watchlist.py`——规范化代码、重复/超 50 只报 `Conflict`、`source=agent` 只读；`GET /market/quotes?codes=` 批量补行情（≤50 只并发、拿不到的进 `missing` 不当 0）。
+- **REST**：`/chat/messages`（GET/POST）、`/chat/messages/agent`、`/watchlist`（GET/POST）、`/watchlist/{code}`（DELETE）、`/market/quotes`，全项目路由 68 → **73** 条。
+- **前端**：`lib/agent-queries.ts`（agent / 消息 / 自选 / 批量行情 + mutation）、`lib/agent-types.ts`、`api.ts` 补 `apiPatch/apiDelete`；`components/ui/{markdown,textarea}.tsx`（markdown 统一用 `react-markdown`）；`components/chat/{chat-header,message-list,quick-actions,input-bar}.tsx`（消息流自动滚底、IME 组字不误发、快捷指令）；`components/watchlist/{add-watch-form,watch-table}.tsx`；重写 `pages/ChatPage.tsx`（无 agent 时给一键接入卡片）、`pages/WatchlistPage.tsx`（全部/我的/agent 分组 Tab，行点击进个股详情）。
+- **验证**：`pytest` **199 passed**（新增 `test_chat_watchlist.py` 8 例）+ `ruff` 全绿 + `alembic upgrade head` 通过（复查 3 个 `text_pattern_ops` 拼音索引仍在）+ 真库冒烟（建 agent → 发指令 → 事件 `human.directive` + 唤醒队列 priority 0 定向 agent 2 → agent 回灌 → 加/删自选 → 批量行情 600000 成功）+ 前端 `typecheck` / `build` 通过。
+
 ### ✅ 已落地：事件中枢 + 身份接入 + agent 工作台 + MCP Server（切片 D，2026-11-20）
 
 > 这一片把「平台 ↔ agent」的通信底座接通：事件流、唤醒队列、身份认证、agent 的外置大脑、MCP 工具面。迁移 `69f5b898ca54`。

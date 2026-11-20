@@ -1,0 +1,312 @@
+"""对话 / 自选单测（不连库）。
+
+覆盖：用户指令落库 + `human.directive` 定向投递、消息长度与 limit 边界、
+agent 回灌、自选规范化/去重/上限/删除、按来源过滤。
+连库语义（唯一约束、索引）由 `alembic upgrade head` + 迁移冒烟覆盖。
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+
+import pytest
+
+from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
+from app.agent.application.watchlist import AddWatch, ListWatch, RemoveWatch
+from app.agent.domain.models import (
+    MAX_CHAT_CHARS,
+    MAX_WATCH_ITEMS,
+    ChatMessage,
+    ChatRole,
+    WatchItem,
+    WatchSource,
+)
+from app.shared.events.application.publish import PublishEvent
+from app.shared.events.domain.models import (
+    EventRecord,
+    NewEvent,
+    WakePolicyRecord,
+)
+from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
+from app.shared.kernel.time import CN_TZ
+
+NOW = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
+
+
+class FakeAgentRepo:
+    """chat_message + watch_item 的内存实现。"""
+
+    def __init__(self) -> None:
+        self.chat: list[ChatMessage] = []
+        self.watch: list[WatchItem] = []
+        self._next_chat = 1
+        self._next_watch = 1
+
+    async def create_chat_message(
+        self,
+        *,
+        agent_id: int,
+        role: ChatRole | str,
+        content: str,
+        trace_id: str | None = None,
+        meta: dict | None = None,
+    ) -> ChatMessage:
+        message = ChatMessage(
+            id=self._next_chat,
+            agent_id=agent_id,
+            role=ChatRole(str(role)),
+            content=content,
+            trace_id=trace_id,
+            meta=meta or {},
+            created_at=NOW,
+        )
+        self._next_chat += 1
+        self.chat.append(message)
+        return message
+
+    async def list_chat_messages(
+        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+    ) -> list[ChatMessage]:
+        rows = [m for m in self.chat if m.agent_id == agent_id]
+        if after_id is not None:
+            rows = [m for m in rows if m.id > after_id]
+        return rows[-limit:]
+
+    async def create_watch_item(
+        self,
+        *,
+        agent_id: int,
+        code: str,
+        name: str = "",
+        source: WatchSource | str = WatchSource.USER,
+        note: str = "",
+    ) -> WatchItem:
+        item = WatchItem(
+            id=self._next_watch,
+            agent_id=agent_id,
+            code=code,
+            name=name,
+            source=WatchSource(str(source)),
+            note=note,
+            created_at=NOW,
+        )
+        self._next_watch += 1
+        self.watch.append(item)
+        return item
+
+    async def list_watch_items(
+        self, *, agent_id: int, source: WatchSource | str | None = None
+    ) -> list[WatchItem]:
+        rows = [w for w in self.watch if w.agent_id == agent_id]
+        if source is not None:
+            rows = [w for w in rows if w.source == WatchSource(str(source))]
+        return rows
+
+    async def get_watch_item(
+        self, *, agent_id: int, code: str, source: WatchSource | str
+    ) -> WatchItem | None:
+        for item in self.watch:
+            if (
+                item.agent_id == agent_id
+                and item.code == code
+                and item.source == WatchSource(str(source))
+            ):
+                return item
+        return None
+
+    async def delete_watch_item(
+        self, *, agent_id: int, code: str, source: WatchSource | str | None = None
+    ) -> int:
+        before = len(self.watch)
+        self.watch = [
+            w
+            for w in self.watch
+            if not (
+                w.agent_id == agent_id
+                and w.code == code
+                and (source is None or w.source == WatchSource(str(source)))
+            )
+        ]
+        return before - len(self.watch)
+
+    async def count_watch_items(
+        self, *, agent_id: int, source: WatchSource | str | None = None
+    ) -> int:
+        return len(await self.list_watch_items(agent_id=agent_id, source=source))
+
+
+class FakeStore:
+    """事件端口最小实现：只关心「发出来了」和「投给了谁」。"""
+
+    def __init__(self) -> None:
+        self.events: list[EventRecord] = []
+        self.by_dedupe: dict[str, EventRecord] = {}
+        self.policies: dict[int, WakePolicyRecord] = {}
+        self.wakes: list[tuple[int, int]] = []  # (event_id, agent_id)
+        self._next = 1
+
+    def subscribe(self, agent_id: int, on: Sequence[str] = ("human.directive",)) -> None:
+        self.policies[agent_id] = WakePolicyRecord(
+            agent_id=agent_id,
+            subscribe_on=list(on),
+            subscribe_where={},
+            priority=2,
+            budget={"max_wakes_per_day": 100},
+        )
+
+    async def append(self, event: NewEvent) -> tuple[EventRecord, bool]:
+        key = event.dedupe_key or f"{event.type}:{self._next}"
+        existing = self.by_dedupe.get(key)
+        if existing is not None:
+            return existing, False
+        record = EventRecord(
+            id=self._next,
+            type=event.type,
+            severity=event.severity if event.severity is not None else 0,
+            subject_type=event.subject_type,
+            subject_id=event.subject_id,
+            payload=dict(event.payload),
+            dedupe_key=key,
+            origin=event.origin or "rule",
+            trace_id=event.trace_id,
+            as_of=event.as_of or NOW,
+            created_at=NOW,
+        )
+        self._next += 1
+        self.events.append(record)
+        self.by_dedupe[key] = record
+        return record, True
+
+    async def list_policies(
+        self, *, agent_ids: Sequence[int] | None = None
+    ) -> list[WakePolicyRecord]:
+        return list(self.policies.values())
+
+    async def enqueue_wake(
+        self,
+        *,
+        event_id: int,
+        agent_id: int,
+        priority: int,
+        run_after: datetime | None = None,
+    ) -> bool:
+        self.wakes.append((event_id, agent_id))
+        return True
+
+    async def count_wakes_since(self, agent_id: int, since: datetime) -> int:
+        return sum(1 for _, a in self.wakes if a == agent_id)
+
+    async def commit(self) -> None:
+        return None
+
+
+# ------------------------------------------------------------------ 对话
+
+
+async def test_send_directive_persists_and_wakes_only_target() -> None:
+    repo = FakeAgentRepo()
+    store = FakeStore()
+    store.subscribe(1)
+    store.subscribe(2)
+
+    fact = await SendDirective(repo, PublishEvent(store)).execute(
+        agent_id=1, content="看下 600000 为什么涨停"
+    )
+
+    assert fact["message"]["role"] == "user"
+    assert fact["message"]["content"] == "看下 600000 为什么涨停"
+    assert repo.chat[0].meta["origin"] == "human:1"
+    assert fact["event_id"] == 1
+    # 定向投递：只有 agent 1 被唤醒
+    assert store.wakes == [(1, 1)]
+    assert fact["woken_agents"] == [1]
+    assert store.events[0].type == "human.directive"
+    assert store.events[0].payload["target_agent_id"] == 1
+
+
+async def test_send_directive_rejects_blank_and_oversize() -> None:
+    repo = FakeAgentRepo()
+    case = SendDirective(repo, PublishEvent(FakeStore()))
+    with pytest.raises(InvalidArgument):
+        await case.execute(agent_id=1, content="   ")
+    with pytest.raises(InvalidArgument):
+        await case.execute(agent_id=1, content="x" * (MAX_CHAT_CHARS + 1))
+    assert repo.chat == []
+
+
+async def test_list_messages_orders_and_supports_after_id() -> None:
+    repo = FakeAgentRepo()
+    for i in range(5):
+        await repo.create_chat_message(agent_id=1, role=ChatRole.USER, content=f"m{i}")
+    await repo.create_chat_message(agent_id=2, role=ChatRole.USER, content="other")
+
+    rows = await ListMessages(repo).execute(agent_id=1)
+    assert [r["content"] for r in rows] == ["m0", "m1", "m2", "m3", "m4"]
+
+    tail = await ListMessages(repo).execute(agent_id=1, after_id=3)
+    assert [r["content"] for r in tail] == ["m3", "m4"]
+
+    with pytest.raises(InvalidArgument):
+        await ListMessages(repo).execute(agent_id=1, limit=0)
+
+
+async def test_append_agent_reply_keeps_role_and_meta() -> None:
+    repo = FakeAgentRepo()
+    fact = await AppendAgentReply(repo).execute(
+        agent_id=1,
+        content="拒单：超过单票上限",
+        role=ChatRole.SYSTEM,
+        trace_id="t-1",
+        meta={"reason": "risk"},
+    )
+    assert fact["role"] == "system"
+    assert fact["trace_id"] == "t-1"
+    assert fact["meta"] == {"reason": "risk"}
+
+    with pytest.raises(InvalidArgument):
+        await AppendAgentReply(repo).execute(agent_id=1, content="  ")
+
+
+# ------------------------------------------------------------------ 自选
+
+
+async def test_add_watch_normalizes_and_dedupes() -> None:
+    repo = FakeAgentRepo()
+    fact = await AddWatch(repo).execute(agent_id=1, code="sh600000", name="浦发银行")
+    assert fact["code"] == "600000"
+    assert fact["source"] == "user"
+
+    with pytest.raises(Conflict):
+        await AddWatch(repo).execute(agent_id=1, code="600000")
+
+
+async def test_add_watch_caps_total_items() -> None:
+    repo = FakeAgentRepo()
+    for i in range(MAX_WATCH_ITEMS):
+        await repo.create_watch_item(agent_id=1, code=f"{i:06d}")
+    with pytest.raises(Conflict):
+        await AddWatch(repo).execute(agent_id=1, code="600001")
+
+
+async def test_list_watch_filters_by_source() -> None:
+    repo = FakeAgentRepo()
+    await AddWatch(repo).execute(agent_id=1, code="600000", source=WatchSource.USER)
+    await AddWatch(repo).execute(agent_id=1, code="000001", source=WatchSource.AGENT)
+
+    user_rows = await ListWatch(repo).execute(agent_id=1, source=WatchSource.USER)
+    assert [r["code"] for r in user_rows] == ["600000"]
+
+    agent_rows = await ListWatch(repo).execute(agent_id=1, source=WatchSource.AGENT)
+    assert [r["code"] for r in agent_rows] == ["000001"]
+
+    assert len(await ListWatch(repo).execute(agent_id=1)) == 2
+
+
+async def test_remove_watch_reports_missing() -> None:
+    repo = FakeAgentRepo()
+    await AddWatch(repo).execute(agent_id=1, code="600000")
+    fact = await RemoveWatch(repo).execute(agent_id=1, code="600000")
+    assert fact == {"code": "600000", "removed": 1}
+
+    with pytest.raises(NotFound):
+        await RemoveWatch(repo).execute(agent_id=1, code="600000")

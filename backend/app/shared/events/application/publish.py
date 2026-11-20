@@ -68,6 +68,17 @@ def _where_matches(payload: dict[str, Any], where: dict[str, Any]) -> bool:
     return True
 
 
+def _targeted_away(payload: dict[str, Any], agent_id: int) -> bool:
+    """payload 带 `target_agent_id` 时是定向事件，只投给指定 agent。"""
+    target = payload.get("target_agent_id")
+    if target is None:
+        return False
+    try:
+        return int(target) != int(agent_id)
+    except (TypeError, ValueError):
+        return False
+
+
 def _is_reflow(policy: WakePolicyRecord, event, now: datetime) -> bool:
     """agent 自己发的事件 60 秒内不回灌给同一 agent。"""
     if event.origin != f"agent:{policy.agent_id}":
@@ -119,6 +130,9 @@ class PublishEvent:
             if not any(match_type(pattern, record.type) for pattern in policy.subscribe_on):
                 continue
             if policy.subscribe_where and not _where_matches(record.payload, policy.subscribe_where):
+                continue
+            # 定向投递：payload.target_agent_id 存在时只唤醒该 agent（如 human.directive）
+            if _targeted_away(record.payload, policy.agent_id):
                 continue
             if _is_reflow(policy, record, now):
                 skipped.append(policy.agent_id)

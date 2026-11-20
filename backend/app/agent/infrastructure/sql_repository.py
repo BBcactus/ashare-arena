@@ -5,7 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,13 +13,20 @@ from app.agent.domain.models import (
     AgendaItem,
     AgendaKind,
     AgendaStatus,
+    ChatMessage,
+    ChatRole,
     Desk,
     Note,
     Plan,
     PlanStatus,
+    WatchItem,
+    WatchSource,
 )
 from app.agent.infrastructure.models import (
     AgendaItem as AgendaRow,
+)
+from app.agent.infrastructure.models import (
+    ChatMessage as ChatRow,
 )
 from app.agent.infrastructure.models import (
     Desk as DeskRow,
@@ -29,6 +36,9 @@ from app.agent.infrastructure.models import (
 )
 from app.agent.infrastructure.models import (
     Plan as PlanRow,
+)
+from app.agent.infrastructure.models import (
+    WatchItem as WatchRow,
 )
 
 
@@ -89,10 +99,33 @@ def _plan(row: PlanRow) -> Plan:
     )
 
 
+def _chat(row: ChatRow) -> ChatMessage:
+    return ChatMessage(
+        id=row.id,
+        agent_id=row.agent_id,
+        role=ChatRole(row.role),
+        content=row.content,
+        trace_id=row.trace_id,
+        meta=dict(row.meta or {}),
+        created_at=row.created_at,
+    )
+
+
+def _watch(row: WatchRow) -> WatchItem:
+    return WatchItem(
+        id=row.id,
+        agent_id=row.agent_id,
+        code=row.code,
+        name=row.name or "",
+        source=WatchSource(row.source),
+        note=row.note or "",
+        created_at=row.created_at,
+    )
+
+
 class SqlAgentRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
-
     async def commit(self) -> None:
         await self.session.commit()
 
@@ -336,3 +369,103 @@ class SqlAgentRepository:
         )
         result = await self.session.execute(stmt)
         return int(result.rowcount or 0)
+
+    # -- chat -------------------------------------------------------------
+
+    async def create_chat_message(
+        self,
+        *,
+        agent_id: int,
+        role: ChatRole | str,
+        content: str,
+        trace_id: str | None = None,
+        meta: dict | None = None,
+    ) -> ChatMessage:
+        row = ChatRow(
+            agent_id=agent_id,
+            role=str(role),
+            content=content,
+            trace_id=trace_id,
+            meta=meta or {},
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _chat(row)
+
+    async def list_chat_messages(
+        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+    ) -> list[ChatMessage]:
+        """取最近 limit 条（按 id 升序返回，前端直接渲染）；`after_id` 用于增量拉取。"""
+        stmt = select(ChatRow).where(ChatRow.agent_id == agent_id).order_by(ChatRow.id.desc())
+        if after_id is not None:
+            stmt = stmt.where(ChatRow.id > after_id)
+        stmt = stmt.limit(limit)
+        rows = list((await self.session.execute(stmt)).scalars())
+        return [_chat(r) for r in reversed(rows)]
+
+    # -- watchlist --------------------------------------------------------
+
+    async def create_watch_item(
+        self,
+        *,
+        agent_id: int,
+        code: str,
+        name: str = "",
+        source: WatchSource | str = WatchSource.USER,
+        note: str = "",
+    ) -> WatchItem:
+        row = WatchRow(
+            agent_id=agent_id,
+            code=code,
+            name=name,
+            source=str(source),
+            note=note,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _watch(row)
+
+    async def list_watch_items(
+        self, *, agent_id: int, source: WatchSource | str | None = None
+    ) -> list[WatchItem]:
+        stmt = (
+            select(WatchRow)
+            .where(WatchRow.agent_id == agent_id)
+            .order_by(WatchRow.id.desc())
+        )
+        if source is not None:
+            stmt = stmt.where(WatchRow.source == str(source))
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_watch(r) for r in rows]
+
+    async def get_watch_item(
+        self, *, agent_id: int, code: str, source: WatchSource | str
+    ) -> WatchItem | None:
+        stmt = select(WatchRow).where(
+            WatchRow.agent_id == agent_id,
+            WatchRow.code == code,
+            WatchRow.source == str(source),
+        )
+        row = (await self.session.execute(stmt)).scalars().first()
+        return _watch(row) if row is not None else None
+
+    async def delete_watch_item(
+        self, *, agent_id: int, code: str, source: WatchSource | str | None = None
+    ) -> int:
+        stmt = delete(WatchRow).where(WatchRow.agent_id == agent_id, WatchRow.code == code)
+        if source is not None:
+            stmt = stmt.where(WatchRow.source == str(source))
+        result = await self.session.execute(stmt)
+        return int(result.rowcount or 0)
+
+    async def count_watch_items(
+        self, *, agent_id: int, source: WatchSource | str | None = None
+    ) -> int:
+        stmt = (
+            select(func.count())
+            .select_from(WatchRow)
+            .where(WatchRow.agent_id == agent_id)
+        )
+        if source is not None:
+            stmt = stmt.where(WatchRow.source == str(source))
+        return int((await self.session.execute(stmt)).scalar_one())

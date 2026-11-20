@@ -1,14 +1,18 @@
-"""编排领域模型：Desk / Agenda / Note / Plan（`docs/agent-cycle-and-arena.md` §三）。
+"""编排领域模型：Desk / Agenda / Note / Plan / Chat / Watch（`docs/agent-cycle-and-arena.md` §三）。
 
 四张表就是 agent 的「外置大脑」：
 - `desk`：当前立场（论点、盯什么、还有什么没想清楚、约束），**会被唤醒时先读**；
 - `agenda`：惦记（到点要回答的问题），唤醒的来源之一；
 - `note`：判断留痕（append-only，不写等于没判断过）；
 - `plan`：待执行的意图（含触发/失效条件），状态机严格。
+
+另加两张「人 ↔ agent」的表：
+- `chat_message`：对话记录（用户指令 + agent 回复 + 系统提示），是 Agent Bridge 的 UI 端点；
+- `watch_item`：自选（观察池，还没买的票），与「我的 → 持仓」区分。
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import StrEnum
 
@@ -113,3 +117,49 @@ class Plan:
 
     def can_transition_to(self, target: PlanStatus) -> bool:
         return target in PLAN_TRANSITIONS[self.status]
+
+
+class ChatRole(StrEnum):
+    """一条对话消息的发出方。"""
+
+    USER = "user"  # 人在场发的指令（`origin=human:{id}`，full 权限）
+    AGENT = "agent"  # agent 的回复 / 动作播报
+    SYSTEM = "system"  # 系统提示（风控拒单、熔断、超时等）
+
+
+class WatchSource(StrEnum):
+    """自选来源：agent 关注（desk 镜像，用户只读）/ 我的关注（用户自己加）。"""
+
+    AGENT = "agent"
+    USER = "user"
+
+
+# 对话与自选的上限：防一条消息撑爆上下文、防自选无限增长
+MAX_CHAT_CHARS = 4000
+MAX_WATCH_ITEMS = 50
+
+
+@dataclass(frozen=True, slots=True)
+class ChatMessage:
+    """对话记录（append-only）：谁说的、说了什么、贯穿哪条 trace。"""
+
+    id: int
+    agent_id: int
+    role: ChatRole
+    content: str
+    trace_id: str | None = None
+    meta: dict = field(default_factory=dict)
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WatchItem:
+    """自选（观察池）：关注的票，还没买。"""
+
+    id: int
+    agent_id: int
+    code: str
+    name: str
+    source: WatchSource
+    note: str = ""
+    created_at: datetime | None = None

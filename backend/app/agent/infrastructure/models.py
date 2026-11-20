@@ -1,4 +1,4 @@
-"""编排领域持久化表（desk / agenda_item / note / plan）。"""
+"""编排领域持久化表（desk / agenda_item / note / plan / chat_message / watch_item）。"""
 from __future__ import annotations
 
 from datetime import date, datetime
@@ -79,7 +79,6 @@ class Plan(Base):
 
     __tablename__ = "plan"
     __table_args__ = (
-        UniqueConstraint("plan_id"),
         Index("ix_plan_agent_status", "agent_id", "status"),
         Index("ix_plan_expiry", "expiry"),
     )
@@ -104,3 +103,38 @@ class Plan(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class ChatMessage(Base):
+    """对话记录（append-only）：前端「对话」栏 = Agent Bridge 的一个 UI 端点。"""
+
+    __tablename__ = "chat_message"
+    __table_args__ = (Index("ix_chat_message_agent_id", "agent_id", "id"),)
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    role: Mapped[str] = mapped_column(TEXT, nullable=False)  # user/agent/system
+    content: Mapped[str] = mapped_column(TEXT, nullable=False)
+    trace_id: Mapped[str | None] = mapped_column(TEXT)
+    meta: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class WatchItem(Base):
+    """自选（观察池）：source=agent 是 desk 镜像（用户只读），source=user 是用户自己加的。"""
+
+    __tablename__ = "watch_item"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "code", "source", name="uq_watch_item_owner"),
+        Index("ix_watch_item_agent_source", "agent_id", "source"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'user'"))
+    note: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

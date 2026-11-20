@@ -118,6 +118,13 @@ async def domain_error_handler(request: Request, exc: DomainError) -> JSONRespon
     return JSONResponse(status_code=exc.http_status, content=api_error(exc))
 
 
+@app.exception_handler(Exception)
+async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    """兜底：未捕获异常也回统一 envelope（前端只解析 JSON，不认纯文本 500）。"""
+    logger.exception("unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content=api_error(f"服务内部错误：{type(exc).__name__}"))
+
+
 app.include_router(market_router)
 app.include_router(system_router)
 app.include_router(trading_router)

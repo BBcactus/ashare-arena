@@ -48,6 +48,13 @@ async def get_quote(code: str, request: Request):
     return api_ok(result.to_dict())
 
 
+@router.get("/quotes")
+async def get_quotes(request: Request, codes: str = Query(..., max_length=800)):
+    """批量行情（自选/持仓补价）：`codes=600000,000001`，一次最多 50 只。"""
+    result = await _container(request).get_quotes.execute(codes.split(","))
+    return api_ok(result.to_dict())
+
+
 @router.get("/depth/{code}")
 async def get_depth(code: str, request: Request):
     result = await _container(request).get_depth.execute(code)

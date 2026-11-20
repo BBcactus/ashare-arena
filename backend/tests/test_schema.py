@@ -75,6 +75,8 @@ EXPECTED_TABLES = {
     "agenda_item",
     "note",
     "plan",
+    "chat_message",
+    "watch_item",
 }
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
@@ -103,6 +105,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "agenda_item",
     "note",
     "plan",
+    "chat_message",
+    "watch_item",
 }
 
 

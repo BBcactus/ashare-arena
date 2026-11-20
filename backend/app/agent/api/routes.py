@@ -10,7 +10,9 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 
+from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
 from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
+from app.agent.application.watchlist import AddWatch, ListWatch, RemoveWatch
 from app.agent.application.workspace import (
     AddAgenda,
     CloseAgenda,
@@ -23,11 +25,12 @@ from app.agent.application.workspace import (
     UpdatePlan,
     WriteNote,
 )
-from app.agent.domain.models import AgendaKind, AgendaStatus, PlanStatus
+from app.agent.domain.models import AgendaKind, AgendaStatus, ChatRole, PlanStatus, WatchSource
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.identity.api.deps import AgentIdentityDep
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
+from app.shared.events.application.publish import PublishEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
@@ -102,6 +105,25 @@ class SelfTriggerBody(BaseModel):
     subject_id: str = Field(..., min_length=1, max_length=64)
     payload: dict = Field(default_factory=dict)
     reason: str = Field("", max_length=200)
+
+
+class ChatBody(BaseModel):
+    content: str = Field(..., min_length=1, max_length=4000)
+    trace_id: str | None = Field(None, max_length=64)
+
+
+class AgentReplyBody(BaseModel):
+    content: str = Field(..., min_length=1, max_length=4000)
+    role: ChatRole = ChatRole.AGENT
+    trace_id: str | None = Field(None, max_length=64)
+    meta: dict = Field(default_factory=dict)
+
+
+class WatchBody(BaseModel):
+    code: str = Field(..., min_length=1, max_length=16)
+    name: str = Field("", max_length=32)
+    source: WatchSource = WatchSource.USER
+    note: str = Field("", max_length=200)
 
 
 # --------------------------------------------------------------------- desk
@@ -407,3 +429,138 @@ async def expire_plans():
     async with session_scope() as session:
         count = await ExpirePlans(SqlAgentRepository(session)).execute()
     return api_ok({"expired": count})
+
+
+# --------------------------------------------------------------------- chat
+
+
+@router.get("/chat/messages")
+async def list_chat_messages(
+    identity: AgentIdentityDep,
+    after_id: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    """对话消息（升序）：`after_id` 做增量拉取，前端首屏不带 after_id。"""
+    async with session_scope() as session:
+        items = await ListMessages(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id, after_id=after_id, limit=limit
+        )
+    return ok(fact={"items": items, "count": len(items)}, evidence="chat_message 表（append-only）")
+
+
+@router.post("/chat/messages")
+async def send_directive(body: ChatBody, identity: AgentIdentityDep):
+    """用户指令：落库 + 投 `human.directive`（P0、定向）唤醒该 agent。"""
+    async with session_scope() as session:
+        agent_id = identity.agent.id
+        fact = await SendDirective(
+            SqlAgentRepository(session), PublishEvent(SqlEventStore(session))
+        ).execute(agent_id=agent_id, content=body.content, trace_id=body.trace_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=str(agent_id),
+                action="chat.directive",
+                subject_type="chat_message",
+                subject_id=str(fact["message"]["id"]),
+                result="success",
+                detail={"event_id": fact["event_id"], "woken": fact["woken_agents"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_message 已落库 + human.directive 已投递")
+
+
+@router.post("/chat/messages/agent")
+async def append_agent_message(body: AgentReplyBody, identity: AgentIdentityDep):
+    """agent 侧回灌（listener / CLI 用）：也可发 role=system 的系统提示。"""
+    async with session_scope() as session:
+        fact = await AppendAgentReply(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id,
+            content=body.content,
+            role=body.role,
+            trace_id=body.trace_id,
+            meta=body.meta,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="chat.reply",
+                subject_type="chat_message",
+                subject_id=str(fact["id"]),
+                result="success",
+                detail={"role": fact["role"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_message 已追加")
+
+
+# ---------------------------------------------------------------- watchlist
+
+
+@router.get("/watchlist")
+async def list_watchlist(
+    identity: AgentIdentityDep,
+    source: Annotated[WatchSource | None, Query()] = None,
+):
+    async with session_scope() as session:
+        items = await ListWatch(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id, source=source
+        )
+    return ok(fact={"items": items, "count": len(items)}, evidence="watch_item 表")
+
+
+@router.post("/watchlist")
+async def add_watchlist(body: WatchBody, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        fact = await AddWatch(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id,
+            code=body.code,
+            name=body.name,
+            source=body.source,
+            note=body.note,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="watch.add",
+                subject_type="watch_item",
+                subject_id=fact["code"],
+                result="success",
+                detail={"source": fact["source"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="watch_item 表已插入")
+
+
+@router.delete("/watchlist/{code}")
+async def remove_watchlist(
+    code: str,
+    identity: AgentIdentityDep,
+    source: Annotated[WatchSource | None, Query()] = None,
+):
+    async with session_scope() as session:
+        fact = await RemoveWatch(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id, code=code, source=source
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="watch.remove",
+                subject_type="watch_item",
+                subject_id=fact["code"],
+                result="success",
+                detail={"removed": fact["removed"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="watch_item 已删除")
