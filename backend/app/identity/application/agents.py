@@ -1,0 +1,290 @@
+"""身份接入用例：建 agent / 发配对码 / 换 apikey / 认证（`docs/security.md`、`docs/agent-bridge.md` §2）。
+
+三条铁律落在这里：
+1. **身份只来自绑定**：认证只认 apikey hash，绝不看请求体里的 `agent_id`；
+2. **明文只出现一次**：apikey / 配对码只在签发响应里返回，库里只有 sha256；
+3. **agent 改不了自己的授权**：mandate / auto_level 只能由 owner 通道写，这里不提供 agent 侧入口。
+"""
+from __future__ import annotations
+
+import hashlib
+import secrets
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+from app.identity.domain.models import (
+    AccessLevel,
+    Agent,
+    AgentIdentity,
+    ApiKey,
+    ApiKeyStatus,
+    AutoLevel,
+    Mandate,
+    PairingCode,
+    PrincipalKind,
+)
+from app.identity.domain.ports import IdentityRepositoryPort
+from app.shared.events.domain.catalog import EVENT_SEVERITY
+from app.shared.events.domain.models import WakePolicyRecord
+from app.shared.events.domain.ports import EventStorePort
+from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.time import now_utc
+
+# 默认订阅：P0 全订 + 节律 + 行情/风控/成交 + owner 指令
+DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = (
+    *(t for t, s in sorted(EVENT_SEVERITY.items()) if s == 0),
+    "schedule.*",
+    "market.*",
+    "risk.*",
+    "trading.order_filled",
+    "trading.order_partial",
+    "trading.order_rejected",
+    "trading.order_cancelled",
+    "agent.agenda_due",
+    "agent.plan_invalidated",
+    "human.directive",
+)
+
+# 注意力预算（`agent-cycle-and-arena.md` §5）
+DEFAULT_BUDGET: dict = {
+    "max_wakes_per_day": 100,
+    "max_tokens_per_day": 800_000,
+    "coalesce_ms": 0,
+    "quiet_hours": [23, 8],
+}
+
+PAIRING_CODE_TTL_HOURS = 24
+APIKEY_TTL_DAYS = 365
+
+
+def hash_secret(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def new_secret(prefix: str = "") -> str:
+    return f"{prefix}{secrets.token_urlsafe(32)}"
+
+
+@dataclass(slots=True)
+class CreateAgent:
+    """建一个 agent：principal(agent) + agent + 默认 wake_policy（一个事务）。"""
+
+    repo: IdentityRepositoryPort
+    events: EventStorePort
+
+    async def execute(
+        self,
+        *,
+        name: str,
+        role: str,
+        capital: float,
+        max_position_pct: float = 0.20,
+        max_gross_pct: float = 1.00,
+        max_daily_loss_pct: float = 0.03,
+        max_trades_per_day: int = 5,
+        auto_level: str = AutoLevel.L2.value,
+        memory_namespace: str | None = None,
+    ) -> Agent:
+        if not name.strip():
+            raise InvalidArgument("agent name 必填")
+        mandate = Mandate(
+            capital=_to_decimal(capital),
+            max_position_pct=_to_decimal(max_position_pct),
+            max_gross_pct=_to_decimal(max_gross_pct),
+            max_daily_loss_pct=_to_decimal(max_daily_loss_pct),
+            max_trades_per_day=max_trades_per_day,
+        )
+        principal = await self.repo.create_principal(
+            kind=PrincipalKind.AGENT.value, display_name=name
+        )
+        agent = await self.repo.create_agent(
+            principal_id=principal.id,
+            name=name,
+            role=role,
+            capital=float(mandate.capital),
+            max_position_pct=float(mandate.max_position_pct),
+            max_gross_pct=float(mandate.max_gross_pct),
+            max_daily_loss_pct=float(mandate.max_daily_loss_pct),
+            max_trades_per_day=mandate.max_trades_per_day,
+            auto_level=auto_level,
+            memory_namespace=memory_namespace or f"agent.{name}",
+        )
+        await self.events.upsert_policy(
+            WakePolicyRecord(
+                agent_id=agent.id,
+                subscribe_on=list(DEFAULT_SUBSCRIPTIONS),
+                subscribe_where={},
+                priority=2,
+                budget=dict(DEFAULT_BUDGET),
+            )
+        )
+        await self.repo.commit()
+        return agent
+
+
+@dataclass(slots=True)
+class IssuePairingCode:
+    """签发一次性配对码（24h 有效，明文只返回这一次）。"""
+
+    repo: IdentityRepositoryPort
+
+    async def execute(
+        self, *, agent_id: int, ttl_hours: int = PAIRING_CODE_TTL_HOURS, now: datetime | None = None
+    ) -> tuple[str, PairingCode]:
+        now = now or now_utc()
+        agent = await self.repo.get_agent(agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        plain = new_secret("pair_")
+        code = await self.repo.create_pairing_code(
+            principal_id=agent.principal_id,
+            agent_id=agent.id,
+            code_hash=hash_secret(plain),
+            expires_at=now + timedelta(hours=ttl_hours),
+        )
+        await self.repo.commit()
+        return plain, code
+
+
+@dataclass(slots=True)
+class ExchangePairingCode:
+    """用配对码换 apikey（一条配对码只能换一次）。"""
+
+    repo: IdentityRepositoryPort
+
+    async def execute(
+        self,
+        *,
+        code: str,
+        name: str = "default",
+        ttl_days: int = APIKEY_TTL_DAYS,
+        now: datetime | None = None,
+    ) -> tuple[str, ApiKey, Agent]:
+        now = now or now_utc()
+        pairing = await self.repo.get_pairing_by_hash(hash_secret(code))
+        if pairing is None:
+            raise NotFound("配对码无效")
+        if pairing.used_at is not None:
+            raise Forbidden("配对码已使用")
+        if pairing.expires_at <= now:
+            raise Forbidden("配对码已过期")
+        if pairing.agent_id is None:
+            raise Forbidden("配对码未绑定 agent")
+        agent = await self.repo.get_agent(pairing.agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在")
+        plain = new_secret("zt_")
+        api_key = await self.repo.create_api_key(
+            principal_id=pairing.principal_id,
+            key_hash=hash_secret(plain),
+            name=name,
+            expires_at=now + timedelta(days=ttl_days),
+        )
+        await self.repo.mark_pairing_used(pairing.id, now)
+        await self.repo.commit()
+        return plain, api_key, agent
+
+
+@dataclass(slots=True)
+class IssueApiKey:
+    """owner 通道直接签发 apikey（用于 CI / 重装）。"""
+
+    repo: IdentityRepositoryPort
+
+    async def execute(
+        self,
+        *,
+        agent_id: int,
+        name: str = "default",
+        ttl_days: int = APIKEY_TTL_DAYS,
+        now: datetime | None = None,
+    ) -> tuple[str, ApiKey]:
+        now = now or now_utc()
+        agent = await self.repo.get_agent(agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        plain = new_secret("zt_")
+        api_key = await self.repo.create_api_key(
+            principal_id=agent.principal_id,
+            key_hash=hash_secret(plain),
+            name=name,
+            expires_at=now + timedelta(days=ttl_days),
+        )
+        await self.repo.commit()
+        return plain, api_key
+
+
+@dataclass(slots=True)
+class RevokeApiKey:
+    repo: IdentityRepositoryPort
+
+    async def execute(self, *, key_id: int, now: datetime | None = None) -> ApiKey:
+        now = now or now_utc()
+        key = await self.repo.get_api_key_by_id(key_id)
+        if key is None:
+            raise NotFound("apikey 不存在", detail={"key_id": key_id})
+        await self.repo.revoke_api_key(key_id, now)
+        await self.repo.commit()
+        return ApiKey(
+            id=key.id,
+            principal_id=key.principal_id,
+            name=key.name,
+            status=ApiKeyStatus.REVOKED,
+            expires_at=key.expires_at,
+            last_used_at=key.last_used_at,
+            created_at=key.created_at,
+            revoked_at=now,
+        )
+
+
+@dataclass(slots=True)
+class Authenticate:
+    """apikey → 身份。任一环节不满足都返回 None（由调用方决定 401 文案）。"""
+
+    repo: IdentityRepositoryPort
+    touch: bool = True
+
+    async def execute(self, plain_key: str, *, now: datetime | None = None) -> AgentIdentity | None:
+        if not plain_key:
+            return None
+        now = now or now_utc()
+        key = await self.repo.get_api_key_by_hash(hash_secret(plain_key))
+        if key is None or key.status != ApiKeyStatus.ACTIVE:
+            return None
+        if key.expires_at is not None and key.expires_at <= now:
+            return None
+        principal = await self.repo.get_principal(key.principal_id)
+        agent = await self.repo.get_agent_by_principal(key.principal_id)
+        if principal is None or agent is None:
+            return None
+        if self.touch:
+            await self.repo.touch_api_key(key.id, now)
+            await self.repo.commit()
+        return AgentIdentity(principal=principal, agent=agent, api_key_id=key.id)
+
+
+@dataclass(slots=True)
+class SessionAccess:
+    """唤醒来源 → 权限（owner 指令 full，平台事件 held）。"""
+
+    @staticmethod
+    def for_origin(origin: str) -> AccessLevel:
+        return AccessLevel.FULL if origin == "owner" else AccessLevel.HELD
+
+
+def _to_decimal(value: float | str) -> Decimal:
+    return Decimal(str(value))
+
+
+__all__ = [
+    "Authenticate",
+    "CreateAgent",
+    "ExchangePairingCode",
+    "IssueApiKey",
+    "IssuePairingCode",
+    "RevokeApiKey",
+    "SessionAccess",
+    "hash_secret",
+    "new_secret",
+]

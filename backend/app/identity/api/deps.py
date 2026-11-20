@@ -1,0 +1,74 @@
+"""认证依赖：apikey → agent 身份（`docs/security.md` §二）。
+
+身份**只**来自 `Authorization: Bearer <apikey>` 或 `X-API-Key`，
+请求体里的任何 `agent_id` 一律不认（防越权）。
+`api_auth_required=false`（默认）时退化为 dev 主体，方便本地起前端。
+"""
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import Depends, Request
+
+from app.core.config import settings
+from app.identity.application.agents import Authenticate
+from app.identity.domain.models import AgentIdentity
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import Forbidden, Unauthorized
+
+
+def extract_key(request: Request) -> str:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.headers.get("x-api-key", "").strip()
+
+
+async def authenticate_key(key: str) -> AgentIdentity | None:
+    async with session_scope() as session:
+        return await Authenticate(SqlIdentityRepository(session)).execute(key)
+
+
+async def dev_identity() -> AgentIdentity:
+    """dev 兜底：取 `dev_principal_id` 对应 agent，否则取第一个 agent。"""
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        agent = await repo.get_agent(settings.dev_principal_id)
+        if agent is None:
+            agents = await repo.list_agents()
+            agent = agents[0] if agents else None
+        if agent is None:
+            raise Unauthorized("尚未创建 agent，先 POST /api/v1/agents 建一个")
+        principal = await repo.get_principal(agent.principal_id)
+        if principal is None:
+            raise Unauthorized("agent 的 principal 缺失")
+        return AgentIdentity(principal=principal, agent=agent, api_key_id=None)
+
+
+async def require_agent(request: Request) -> AgentIdentity:
+    """需要 agent 身份（MCP 工具 / 会话接口）。"""
+    key = extract_key(request)
+    if key:
+        identity = await authenticate_key(key)
+        if identity is None:
+            raise Unauthorized("apikey 无效或已过期")
+        return identity
+    if settings.api_auth_required:
+        raise Unauthorized("缺少 apikey（Authorization: Bearer <key>）")
+    return await dev_identity()
+
+
+async def require_owner(request: Request) -> str:
+    """需要 owner 通道（管理 agent / 签发 apikey）。返回 actor_id。"""
+    if not settings.zt_owner_key:
+        if settings.api_auth_required:
+            raise Forbidden("未配置 ZT_OWNER_KEY，owner 写接口已关闭")
+        return "owner:dev"
+    if request.headers.get("x-zt-key", "") != settings.zt_owner_key:
+        raise Forbidden("owner key 无效")
+    return "owner:main"
+
+
+AgentIdentityDep = Annotated[AgentIdentity, Depends(require_agent)]
+OwnerDep = Annotated[str, Depends(require_owner)]

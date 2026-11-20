@@ -1,0 +1,116 @@
+"""事件中枢的仓储端口（domain 层，零框架依赖）。
+
+`infrastructure/sql_store.py` 用 PostgreSQL 实现；application 用例只依赖本协议。
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Protocol
+
+from app.shared.events.domain.models import (
+    EventRecord,
+    NewEvent,
+    RunRecord,
+    WakeItem,
+    WakePolicyRecord,
+)
+
+
+class EventStorePort(Protocol):
+    """持久化事件流 + 唤醒队列 + 运行账。"""
+
+    # -- 事件 -------------------------------------------------------------
+
+    async def append(self, event: NewEvent) -> tuple[EventRecord, bool]:
+        """追加事件；返回 (事件, 是否新建)。`dedupe_key` 冲突时返回已存在的行。"""
+
+    async def get_event(self, event_id: int) -> EventRecord | None: ...
+
+    async def list_events(
+        self,
+        *,
+        types: Sequence[str] | None = None,
+        subject_type: str | None = None,
+        subject_id: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[EventRecord]: ...
+
+    async def count_events(
+        self,
+        *,
+        types: Sequence[str] | None = None,
+        origin: str | None = None,
+        since: datetime | None = None,
+    ) -> int:
+        """按类型/来源/时间窗计数（自激防护配额用）。"""
+
+    # -- 订阅 -------------------------------------------------------------
+
+    async def list_policies(
+        self, *, agent_ids: Sequence[int] | None = None
+    ) -> list[WakePolicyRecord]: ...
+
+    async def upsert_policy(self, policy: WakePolicyRecord) -> WakePolicyRecord: ...
+
+    # -- 唤醒队列 ---------------------------------------------------------
+
+    async def enqueue_wake(
+        self,
+        *,
+        event_id: int,
+        agent_id: int,
+        priority: int,
+        run_after: datetime | None = None,
+    ) -> bool:
+        """入队；同一事件对同一 agent 只入一次（唯一键兜底）。"""
+
+    async def count_wakes_since(self, agent_id: int, since: datetime) -> int: ...
+
+    async def claim_wakes(
+        self, *, limit: int, now: datetime, agent_id: int | None = None
+    ) -> list[WakeItem]:
+        """`FOR UPDATE SKIP LOCKED` 认领 queued 项（at-least-once）。
+
+        `agent_id` 用于 SSE 长连接：只认领该 agent 的唤醒项，别的 agent 不受影响。
+        """
+
+    async def update_wake(
+        self,
+        wake_id: int,
+        *,
+        status: str,
+        attempts: int | None = None,
+        run_after: datetime | None = None,
+    ) -> None: ...
+
+    async def list_wakes(
+        self,
+        *,
+        agent_id: int | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[WakeItem]: ...
+
+    # -- 运行账 -----------------------------------------------------------
+
+    async def open_run(self, *, agent_id: int, session_id: str) -> RunRecord: ...
+
+    async def close_run(
+        self,
+        run_id: int,
+        *,
+        state: str,
+        outcome: str | None = None,
+        token_used: int = 0,
+        ended_at: datetime | None = None,
+    ) -> None: ...
+
+    async def list_running_runs(self, *, older_than: datetime) -> list[RunRecord]: ...
+
+    async def get_run_by_session(self, session_id: str) -> RunRecord | None: ...
+
+    async def commit(self) -> None: ...

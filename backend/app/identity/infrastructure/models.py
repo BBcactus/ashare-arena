@@ -1,0 +1,140 @@
+"""身份接入的持久化表（`docs/data-model.md` §3）。
+
+`principal` 是「谁」（owner 或 agent），`agent` 是「以 agent 身份操作时的 mandate」，
+`apikey` / `pairing_code` 是凭据，`principal_session` 是当次授权。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import Boolean, Index, UniqueConstraint, func, text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.shared.infra.columns import AMOUNT, ID, PCT, TEXT, TZ
+from app.shared.infra.db import Base
+
+
+class Principal(Base):
+    """主体：owner（人）或 agent（外部可执行实体）。"""
+
+    __tablename__ = "principal"
+    __table_args__ = (Index("ix_principal_kind", "kind"),)
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # owner | agent
+    display_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class Agent(Base):
+    """agent 身份 + mandate（授权对象）。agent 无权自改这些字段。"""
+
+    __tablename__ = "agent"
+    __table_args__ = (
+        UniqueConstraint("principal_id"),
+        UniqueConstraint("name"),
+        Index("ix_agent_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    role: Mapped[str] = mapped_column(TEXT, nullable=False)  # 稳健打板手 / 趋势跟随…
+    capital: Mapped[float] = mapped_column(AMOUNT, nullable=False)
+    max_position_pct: Mapped[float] = mapped_column(PCT, nullable=False, server_default=text("0.20"))
+    max_gross_pct: Mapped[float] = mapped_column(PCT, nullable=False, server_default=text("1.00"))
+    max_daily_loss_pct: Mapped[float] = mapped_column(
+        PCT, nullable=False, server_default=text("0.03")
+    )
+    max_trades_per_day: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("5"))
+    playbook_id: Mapped[int | None] = mapped_column(ID)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    auto_level: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'L2'"))
+    autoexec_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    memory_namespace: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ApiKey(Base):
+    """长效调用凭证：只存 sha256 hash，明文只在签发响应出现一次。"""
+
+    __tablename__ = "apikey"
+    __table_args__ = (
+        UniqueConstraint("key_hash"),
+        Index("ix_apikey_principal", "principal_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    key_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'default'"))
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    expires_at: Mapped[datetime | None] = mapped_column(TZ)
+    last_used_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    revoked_at: Mapped[datetime | None] = mapped_column(TZ)
+
+
+class PairingCode(Base):
+    """一次性配对码：24h 过期，换到 apikey 即失效。"""
+
+    __tablename__ = "pairing_code"
+    __table_args__ = (
+        UniqueConstraint("code_hash"),
+        Index("ix_pairing_code_agent", "agent_id", "used_at"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[int | None] = mapped_column(ID)
+    code_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class PrincipalSession(Base):
+    """每次唤醒/对话一个 session；token 只存 hash，跑完 revoke。"""
+
+    __tablename__ = "principal_session"
+    __table_args__ = (
+        Index("ix_principal_session_agent", "agent_id", "created_at"),
+        Index("ix_principal_session_principal", "principal_id"),
+    )
+
+    session_id: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[int | None] = mapped_column(ID)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # wake/chat/bridge
+    origin: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'event'")
+    )  # owner/event/schedule/agenda
+    access: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'held'")
+    )  # full/held
+    token_hash: Mapped[str | None] = mapped_column(TEXT)
+    run_id: Mapped[int | None] = mapped_column(ID)
+    revoked_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class BridgeChannel(Base):
+    """各 agent 的桥接通道（webhook/sse/poll + 在线状态）。"""
+
+    __tablename__ = "bridge_channel"
+    __table_args__ = (Index("ix_bridge_channel_agent", "agent_id", "status"),)
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # webhook/sse/poll
+    endpoint: Mapped[str | None] = mapped_column(TEXT)
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'disconnected'")
+    )  # connected/disconnected
+    last_seen_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

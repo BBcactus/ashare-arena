@@ -1,0 +1,143 @@
+"""事件中枢领域模型（`docs/event-catalog.md`、`docs/agent-bridge.md` §4）。
+
+事件中枢是平台 ↔ agent 的唯一通信通道，因此模型全部是**不可变事实**：
+- `NewEvent` 是待发布事件（还没有 id）；
+- `EventRecord` 是落库后的事件（带 id / created_at）；
+- `WakeItem` 是一次「唤醒某人」的队列项（一个事件可唤醒多个 agent）；
+- `RunRecord` 是一次唤醒的运行账。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import IntEnum, StrEnum
+from typing import Any
+
+
+class Severity(IntEnum):
+    """事件优先级：0=P0 立即唤醒 / 1=P1 / 2=P2 合并后唤醒。"""
+
+    P0 = 0
+    P1 = 1
+    P2 = 2
+
+
+class WakeStatus(StrEnum):
+    """唤醒队列状态机：queued → claimed → running → done / dead / coalesced。"""
+
+    QUEUED = "queued"
+    CLAIMED = "claimed"
+    RUNNING = "running"
+    DONE = "done"
+    DEAD = "dead"
+    COALESCED = "coalesced"
+
+
+class RunState(StrEnum):
+    """一次唤醒的运行状态。"""
+
+    RUNNING = "running"
+    OK = "ok"
+    FAILED = "failed"
+    TIMEOUT = "timeout"
+
+
+class WakeOutcome(StrEnum):
+    """`wake.done` 的产出：真的主动 / 空转 / 被阻塞。"""
+
+    ACTED = "acted"
+    NOOP = "noop"
+    BLOCKED = "blocked"
+
+
+@dataclass(frozen=True, slots=True)
+class NewEvent:
+    """待发布事件。`as_of` 必须是事实时点，禁止拿 now() 冒充。"""
+
+    type: str
+    subject_type: str
+    subject_id: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    dedupe_key: str = ""
+    origin: str = "rule"  # rule | agent:{id} | human | scheduler
+    # 不传则按 `catalog.severity_of(type)` 兜底——**不能默认 P2**，
+    # 否则 P0 事件会被当 P2 合并掉（调用方漏传是常见情况）。
+    severity: int | None = None
+    trace_id: str = ""
+    as_of: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EventRecord:
+    """落库后的事件（append-only）。"""
+
+    id: int
+    type: str
+    severity: int
+    subject_type: str
+    subject_id: str
+    payload: dict[str, Any]
+    dedupe_key: str
+    origin: str
+    trace_id: str
+    as_of: datetime
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class WakePolicyRecord:
+    """agent 的订阅声明（`wake_policy` 行）。"""
+
+    agent_id: int
+    subscribe_on: list[str]
+    subscribe_where: dict[str, Any]
+    priority: int
+    budget: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class WakeItem:
+    """唤醒队列项。"""
+
+    id: int
+    agent_id: int
+    event_id: int
+    priority: int
+    status: str
+    attempts: int
+    run_after: datetime | None
+    claimed_at: datetime | None
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class RunRecord:
+    """一次唤醒的运行账（`run_record` 行）。"""
+
+    id: int
+    agent_id: int
+    session_id: str
+    state: str
+    outcome: str | None
+    token_used: int
+    started_at: datetime
+    ended_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class Subscriber:
+    """订阅匹配结果：谁对这条事件感兴趣、用什么优先级。"""
+
+    agent_id: int
+    priority: int
+    budget: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class PublishReceipt:
+    """发布回执：幂等与投递结果。"""
+
+    event: EventRecord
+    created: bool
+    woken_agents: list[int]
+    skipped_agents: list[int]

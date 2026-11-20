@@ -1,0 +1,268 @@
+"""事件中枢 REST + SSE（`docs/agent-bridge.md` §4、`docs/agent-listener.md` §4）。
+
+两条通道互补：
+- **SSE 长连接**（`GET /api/v1/agent/events/stream`）：唤醒信号即时推送，认领即标 running；
+- **轮询兜底**（`POST /api/v1/wakes/claim`）：长连接断了不漏事件。
+
+两者都走同一套 `FOR UPDATE SKIP LOCKED` 认领，`dedupe_key` + `wake_queue` 唯一键保证不重复唤醒。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import datetime
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from app.shared.events.application.publish import PublishEvent
+from app.shared.events.application.wake import ClaimWakes, CompleteWake, ReapTimeouts
+from app.shared.events.domain.models import NewEvent, WakeOutcome
+from app.shared.events.domain.ports import EventStorePort
+from app.shared.events.infrastructure.sql_store import SqlEventStore
+from app.shared.infra.db import session_scope
+from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.result import jsonable
+from app.shared.kernel.time import now_utc
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/v1", tags=["events"])
+
+# SSE 轮询间隔 / 心跳间隔（秒）
+SSE_TICK_SECONDS = 2.0
+SSE_HEARTBEAT_SECONDS = 15.0
+
+
+def _store(request: Request) -> EventStorePort:
+    """容器优先（可注入假仓储做测试），没装容器时退化为直连 session。"""
+    container = getattr(request.app.state, "events", None)
+    return container.store if container is not None else SqlEventStore  # type: ignore[return-value]
+
+
+class PublishEventBody(BaseModel):
+    type: str = Field(..., description="事件类型，见 docs/event-catalog.md")
+    subject_type: str = Field(..., description="stock/agent/plan/order/board...")
+    subject_id: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    dedupe_key: str | None = Field(None, max_length=200)
+    origin: str = Field("rule", description="rule / agent:{id} / human / scheduler")
+    severity: int | None = Field(None, ge=0, le=2)
+    trace_id: str = ""
+    as_of: datetime | None = None
+
+
+class WakeDoneBody(BaseModel):
+    session_id: str
+    outcome: WakeOutcome
+    summary: str = Field("", max_length=2000)
+    next_at: datetime | None = None
+    token_used: int = Field(0, ge=0)
+
+
+@router.post("/events")
+async def publish_event(body: PublishEventBody):
+    async with session_scope() as session:
+        receipt = await PublishEvent(SqlEventStore(session)).execute(
+            NewEvent(
+                type=body.type,
+                subject_type=body.subject_type,
+                subject_id=body.subject_id,
+                payload=body.payload,
+                dedupe_key=body.dedupe_key or "",
+                origin=body.origin,
+                severity=body.severity if body.severity is not None else 2,
+                trace_id=body.trace_id,
+                as_of=body.as_of,
+            )
+        )
+    return api_ok(
+        {
+            "event_id": receipt.event.id,
+            "type": receipt.event.type,
+            "severity": receipt.event.severity,
+            "dedupe_key": receipt.event.dedupe_key,
+            "deduped": not receipt.created,
+            "woken_agents": receipt.woken_agents,
+            "skipped_agents": receipt.skipped_agents,
+        }
+    )
+
+
+@router.get("/events")
+async def list_events(
+    types: Annotated[list[str] | None, Query(description="事件类型，可多值")] = None,
+    subject_type: Annotated[str | None, Query()] = None,
+    subject_id: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    async with session_scope() as session:
+        rows = await SqlEventStore(session).list_events(
+            types=types,
+            subject_type=subject_type,
+            subject_id=subject_id,
+            limit=limit,
+            offset=offset,
+        )
+    return api_ok(
+        {
+            "events": [
+                {
+                    "id": r.id,
+                    "type": r.type,
+                    "severity": r.severity,
+                    "subject_type": r.subject_type,
+                    "subject_id": r.subject_id,
+                    "payload": r.payload,
+                    "dedupe_key": r.dedupe_key,
+                    "origin": r.origin,
+                    "trace_id": r.trace_id,
+                    "as_of": jsonable(r.as_of),
+                    "created_at": jsonable(r.created_at),
+                }
+                for r in rows
+            ],
+            "count": len(rows),
+        }
+    )
+
+
+@router.get("/agent/events/stream")
+async def stream_events(
+    request: Request,
+    agent_id: Annotated[int, Query(ge=1, description="订阅唤醒的 agent")],
+):
+    """SSE 长连接：认领该 agent 的唤醒项并即时推送（每 2 秒一拍）。"""
+
+    async def event_source():
+        last_beat = now_utc()
+        while True:
+            if await request.is_disconnected():
+                break
+            try:
+                async with session_scope() as session:
+                    claimed = await ClaimWakes(SqlEventStore(session)).execute(
+                        limit=5, agent_id=agent_id
+                    )
+            except Exception:  # pragma: no cover - 数据库抖动不应断流
+                logger.exception("SSE 认领唤醒失败")
+                claimed = []
+            for wake, run in claimed:
+                payload = {
+                    "wake_id": wake.id,
+                    "event_id": wake.event_id,
+                    "agent_id": wake.agent_id,
+                    "priority": wake.priority,
+                    "session_id": run.session_id,
+                    "run_id": run.id,
+                }
+                yield f"event: wake\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                last_beat = now_utc()
+            if (now_utc() - last_beat).total_seconds() >= SSE_HEARTBEAT_SECONDS:
+                yield ": ping\n\n"
+                last_beat = now_utc()
+            await asyncio.sleep(SSE_TICK_SECONDS)
+
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/wakes/claim")
+async def claim_wakes(
+    agent_id: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+):
+    """轮询兜底：长连接不可用时，listener 定时来这里取唤醒项。"""
+    async with session_scope() as session:
+        claimed = await ClaimWakes(SqlEventStore(session)).execute(
+            limit=limit, agent_id=agent_id
+        )
+    return api_ok(
+        {
+            "items": [
+                {
+                    "wake_id": wake.id,
+                    "event_id": wake.event_id,
+                    "agent_id": wake.agent_id,
+                    "priority": wake.priority,
+                    "session_id": run.session_id,
+                    "run_id": run.id,
+                }
+                for wake, run in claimed
+            ],
+            "count": len(claimed),
+        }
+    )
+
+
+@router.get("/wakes")
+async def list_wakes(
+    agent_id: Annotated[int | None, Query(ge=1)] = None,
+    status: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    async with session_scope() as session:
+        rows = await SqlEventStore(session).list_wakes(
+            agent_id=agent_id, status=status, limit=limit
+        )
+    return api_ok(
+        {
+            "items": [
+                {
+                    "id": r.id,
+                    "agent_id": r.agent_id,
+                    "event_id": r.event_id,
+                    "priority": r.priority,
+                    "status": r.status,
+                    "attempts": r.attempts,
+                    "run_after": jsonable(r.run_after),
+                    "claimed_at": jsonable(r.claimed_at),
+                    "created_at": jsonable(r.created_at),
+                }
+                for r in rows
+            ],
+            "count": len(rows),
+        }
+    )
+
+
+@router.post("/agent/wake/done")
+async def wake_done(body: WakeDoneBody):
+    """`wake.done`：结束本轮，必须给 outcome（否则 5 分钟后系统代关记 timeout）。"""
+    async with session_scope() as session:
+        fact = await CompleteWake(SqlEventStore(session)).execute(
+            session_id=body.session_id,
+            outcome=body.outcome,
+            summary=body.summary,
+            next_at=body.next_at,
+            token_used=body.token_used,
+        )
+    return api_ok(fact)
+
+
+@router.post("/wakes/reap")
+async def reap_timeouts(
+    timeout_seconds: Annotated[int, Query(ge=1)] = 300,
+):
+    """超时代关：供调度器/运维手动触发（同一个用例，幂等）。"""
+    async with session_scope() as session:
+        reaped = await ReapTimeouts(
+            SqlEventStore(session), timeout_seconds=timeout_seconds
+        ).execute()
+    return api_ok(
+        {
+            "reaped": len(reaped),
+            "runs": [{"id": r.id, "agent_id": r.agent_id, "session_id": r.session_id} for r in reaped],
+        }
+    )

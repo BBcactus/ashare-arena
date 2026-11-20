@@ -21,10 +21,18 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.agent.api.routes import router as agent_router
+from app.agent.application.wake import AgendaDispatcher, ExpirePlans
+from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.core.config import settings
 from app.core.middleware import TraceMiddleware
+from app.identity.api.routes import router as identity_router
 from app.marketdata.api.routes import router as market_router
 from app.marketdata.infrastructure.container import MarketDataContainer
+from app.shared.events.api.routes import router as events_router
+from app.shared.events.application.wake import ReapTimeouts
+from app.shared.events.infrastructure.sql_store import SqlEventStore
+from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
 from app.shared.net import edge
@@ -54,6 +62,26 @@ async def lifespan(app: FastAPI):
     await marketdata.start()
     app.state.marketdata = marketdata
     scheduler = DataScheduler(settings, marketdata, interval_seconds=settings.scheduler_interval_seconds)
+
+    # 常驻节律：议程到点派发 / 唤醒超时代关 / 计划过期（与交易日无关）
+    async def _dispatch_agenda() -> int:
+        async with session_scope() as session:
+            return await AgendaDispatcher(
+                SqlAgentRepository(session), SqlEventStore(session)
+            ).execute()
+
+    async def _reap_wakes() -> int:
+        async with session_scope() as session:
+            return await ReapTimeouts(SqlEventStore(session)).execute()
+
+    async def _expire_plans() -> int:
+        async with session_scope() as session:
+            return await ExpirePlans(SqlAgentRepository(session)).execute()
+
+    scheduler.add_interval_job("agenda-dispatch", 30.0, _dispatch_agenda)
+    scheduler.add_interval_job("wake-reap", 60.0, _reap_wakes)
+    scheduler.add_interval_job("plan-expire", 300.0, _expire_plans)
+
     await scheduler.start()
     app.state.scheduler = scheduler
     logger.info("marketdata container started")
@@ -93,6 +121,9 @@ async def domain_error_handler(request: Request, exc: DomainError) -> JSONRespon
 app.include_router(market_router)
 app.include_router(system_router)
 app.include_router(trading_router)
+app.include_router(events_router)
+app.include_router(identity_router)
+app.include_router(agent_router)
 
 
 @app.get("/health", tags=["system"])

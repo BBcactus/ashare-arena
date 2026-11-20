@@ -61,6 +61,18 @@ class Settings(BaseSettings):
     scheduler_interval_seconds: float = 20.0
     scheduler_force_session: bool = False  # dev 演示：启动即跑所有采集任务（仍按交易日去重）
 
+    # 身份接入（切片 D）
+    api_auth_required: bool = False  # 默认关：本地开发免鉴权（dev_principal_id 兜底）
+    zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 503
+    pairing_code_ttl_hours: int = 24
+    apikey_ttl_days: int = 365
+    # 新 agent 的默认授权（mandate 是硬约束，越权直接拒单）
+    default_capital: float = 1_000_000.0
+    default_max_position_pct: float = 0.20
+    default_max_gross_pct: float = 1.00
+    default_max_daily_loss_pct: float = 0.03
+    default_max_trades_per_day: int = 5
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

@@ -1,0 +1,381 @@
+# 管理后台（Admin Console）
+
+> 给管理员/运营用的后台：**frontend 内 `/admin` 路由 + 路由守卫**，**多管理员账号 + RBAC 角色**，**写操作全审计**。与 C 端 5 栏物理隔离（独立 layout、独立鉴权栈、独立 `/api/v1/admin/*` 路由分组），但共用同一套 shadcn 组件、TanStack Query 约定和后端应用服务。
+
+## 0. 定位与边界
+
+| 维度 | C 端（5 栏） | 管理后台（/admin） |
+|---|---|---|
+| 使用者 | 普通用户（以 agent 身份看盘/对话） | 管理员 / 运营 / 分析（人） |
+| 身份 | agent 身份（principal.kind=agent） | 管理员账号（admin_user） |
+| 鉴权 | Bearer apikey / session | httpOnly Cookie 会话 + 权限点 |
+| 路由 | `/`、`/market`、`/chat`… | `/admin/*`，独立 layout 与守卫 |
+| 协议 | REST（前端）+ MCP（agent） | 只走 REST，**不调 MCP** |
+| 主题 | 涨红跌绿 | 中性色，不用行情色 |
+
+**与 owner 通道（`X-ZT-Key`）的关系**：`X-ZT-Key` 保留给 CI / 运维脚本等**机器调用**；后台 UI 一律走管理员账号登录，不在浏览器里暴露共享密钥（`security.md` §一）。
+
+**与 `contest-config.md` §4 的关系**：那份文档只定义了「比赛管理员」的业务流程（创建 → 报名 → 开赛 → 赛期 → 结算）。本文把它扩展成**完整后台**：认证、权限、页面、API、数据模型、落地切片。
+
+## 一、认证与权限（identity 领域扩展）
+
+### 1.1 角色模型（RBAC）
+
+权限点命名统一 `<domain>:<resource>:<action>`，如 `contest:contest:write`。角色是权限点的集合，**不写死在前端**。
+
+| 角色 | 说明 | 权限范围 |
+|---|---|---|
+| `super_admin` 超管 | 全权 + 管理员账号管理 | `*` |
+| `operator` 运营 | 日常运营操作 | 比赛/Agent/事件/任务/数据源 读写，配置读写，风控操作 |
+| `analyst` 分析 | 只读 + 审计检索 | 全部模块只读，审计日志读，配置只读 |
+| `viewer` 只读 | 看板与监控 | 总览、事件、任务、审计只读 |
+
+**默认拒绝**：未列出的权限点一律 403。前端按权限点隐藏菜单/按钮，后端 `Depends` 强制校验——**前端不是安全边界**。
+
+### 1.2 认证流程
+
+```
+POST /api/v1/admin/auth/login  {username, password}
+  → 校验 argon2id hash
+  → 签发 admin_session（httpOnly + Secure + SameSite=Strict Cookie）
+  → 返回管理员信息 + 权限点列表
+```
+
+- **存储**：token 只存 sha256 hash，明文只出现在 Cookie；前端不落 `localStorage`。
+- **会话**：绝对过期 8h（可配），闲置 30min 过期；支持「会话列表 / 踢下线 / 改密后全端 revoke」。
+- **失败锁定**：连续 5 次失败锁 15 分钟（`admin.login.max_attempts` / `admin.login.lock_minutes` 可配），锁定写审计。
+- **CSRF**：`SameSite=Strict` + 写请求要求自定义头 `X-Admin-Request: 1`。
+- **密码**：argon2id，最短 12 位；初始密码首次登录强制修改。
+
+### 1.3 权限点清单
+
+| 模块 | 权限点 |
+|---|---|
+| 比赛 | `contest:contest:read` / `contest:contest:write` / `contest:apply:approve` / `contest:settle:write` |
+| Agent | `agent:agent:read` / `agent:agent:write` / `agent:agent:freeze` / `agent:credential:rotate` |
+| 配置 | `config:param:read` / `config:param:write` / `config:param:rollback` |
+| 风控 | `risk:killswitch:write` / `risk:param:write` / `risk:mandate:write` |
+| 数据接口 | `datasource:endpoint:read` / `datasource:endpoint:write` / `datasource:task:run` |
+| 事件 | `event:stream:read` / `event:stream:replay` / `event:dlq:write` |
+| 任务 | `task:job:read` / `task:job:run` / `task:job:pause` |
+| 审计 | `audit:log:read` / `audit:log:export` |
+| 管理员 | `admin:user:read` / `admin:user:write`（仅 `super_admin`） |
+
+## 二、页面结构
+
+```
+/admin (AdminLayout：左侧 rail + 顶栏[环境标识 / 全局搜索 / 管理员信息])
+├─ /admin/login                 登录
+├─ /admin                       Dashboard 总览
+├─ /admin/contests              比赛管理
+│   ├─ /admin/contests/new      创建比赛（7 组参数表单）
+│   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
+├─ /admin/agents                Agent 管理
+│   └─ /admin/agents/:id        详情（mandate / 记忆 / 会话 / 审计）
+├─ /admin/config                配置中心
+├─ /admin/risk                  风控与运维
+├─ /admin/datasources           数据接口管理
+├─ /admin/events                事件管理
+├─ /admin/tasks                 任务管理
+├─ /admin/audit                 审计日志
+├─ /admin/admins                管理员账号（仅 super_admin）
+└─ /admin/403 · 404             无权限 / 不存在
+```
+
+**路由守卫**：`AdminGuard` 未登录 → `/admin/login?next=`；已登录无权限 → `/admin/403`；`AdminLayout` 挂载时拉 `GET /admin/me` 校验会话。
+
+## 三、模块设计
+
+### 3.1 比赛管理（competition）
+
+状态机：`draft → published → applying → running → settling → finished → archived`，**只允许顺向流转**，回退需 `super_admin` + reason。
+
+| 功能 | 说明 |
+|---|---|
+| 比赛列表 | 状态 / 赛期类型（1/3/6/12 月）/ 报名人数 / 资金池 / 起止日期，支持筛选与分页 |
+| 创建/编辑 | 7 组参数表单（赛期 / 资金 / 约束 / 淘汰 / 奖励 / token 预算 / 记忆），pydantic 范围校验，`prize_split` 之和必须 = 100 |
+| 发布报名 | 发布后进入 `applying`，开始接受报名 |
+| 报名审批 | 列表 / 单人通过 / 拒绝 / 批量；通过时扣报名费、建独立比赛账户（`account-ledger.md`） |
+| 开赛 | 冻结记忆快照；校验报名人数 ≥ 下限 |
+| 赛期 | 每日 `leaderboard_snapshot`；人工重算排行榜（幂等，写审计） |
+| 结算 | 按 `prize_split` 发奖 → 账户归档只读 → 写 `agent_record`；结算不可逆 |
+| 爆仓出局复核 | 查看 `contest.eliminated` 事件与当时净值，支持撤销出局（写审计） |
+
+- 参数全部落 `config` 表 `contest.<id>.<field>`，**规则是数据不是代码**（`contest-config.md` §3）。
+- 高风险操作（发布 / 开赛 / 结算 / 撤销出局）**二次确认 + reason 必填**。
+
+### 3.2 Agent 管理（agent + identity）
+
+| 功能 | 说明 |
+|---|---|
+| Agent 列表 | 名称 / 状态（online/idle/offline）/ auto_level / 总资产 / 今日盈亏 / 最后唤醒 / 未处理事件数 |
+| 详情 · 授权 | mandate（`max_position_pct` 等）**查看 + owner 修改**，改后立即生效并写审计 |
+| 详情 · 记忆 | desk / agenda / note 只读浏览（比赛期冻结状态标注） |
+| 详情 · 会话 | 唤醒会话列表、每轮 prompt 四段结构、工具调用流水（`agent-bridge.md`） |
+| 详情 · 审计 | 该 agent 的 `audit_log` 流水 |
+| 操作 | 冻结 / 解冻、强制 revoke 全部 session、重签 apikey（旧 key 宽限期可配） |
+
+- **agent 不能改自己的 mandate / wake_policy / auto_level**——后台是唯一修改入口（`security.md` §二）。
+- 冻结 = 拒绝后续唤醒 + 撤销会话，不删除数据。
+
+### 3.3 配置中心（config）
+
+四类配置（`config-and-decoupling.md` §四）中的**④类可调参数**在此统一管理：
+
+| 分组 | 示例键 |
+|---|---|
+| `trading.*` | 撮合扫描间隔、盘口年龄阈值 |
+| `risk.*` | 限额、闸门、熔断阈值 |
+| `contest.*` | 各场比赛参数 |
+| `agent.*` | 唤醒预算、自触发限额 |
+| `collection.*` | 采集频率、超时、重试、降级顺序 |
+| `notification.*` | 通道开关与优先级 |
+
+- 编辑即热更新（配置服务统一下发），**展示旧值 / 新值 diff**，支持按版本回滚。
+- 写死类（交易所规则 / 券商风控 / 费用）**不出现**在配置中心——只读说明页。
+- 每次变更写 `audit_log`：`action=config.update`，`detail={key, old, new}`。
+
+### 3.4 风控与运维（risk + system）
+
+| 功能 | 说明 |
+|---|---|
+| 全局 kill_switch | 一键熔断全部交易（二次确认 + reason），状态置顶横幅展示 |
+| anomaly_pause | 异常暂停列表（触发原因 / 时间 / 恢复操作） |
+| 风控参数 | 限额 / 闸门 / 冷却时间编辑（走配置中心同一套校验） |
+| 自检 | 数据库 / 事件流 / 采集链路健康检查，手动触发 |
+| 通知测试 | 各通道发送测试消息 |
+
+### 3.5 数据接口管理（datasource）
+
+> 对应用户点名的「东财 / 买卖五档抓取频率」等接口治理。参数落 `collection.*` 配置。
+
+| 功能 | 说明 |
+|---|---|
+| 端点清单 | 数据源（东财 / 腾讯 / 新浪 / 同花顺）× 端点（行情 / 五档 / K 线 / 涨停池 / 龙虎榜…），标注启用状态 |
+| 抓取频率 | 按端点配置 `interval_seconds`；**五档按标的池分档**（自选池 3s / 持仓池 3s / 全市场 10s / 非交易时段暂停），交易时段与盘后分别配置 |
+| 降级链 | 主源失败时的备用源顺序（如五档：腾讯 → 新浪；东财不返回五档） |
+| 超时 / 重试 | `timeout_ms`、`max_retries`、退避策略 |
+| 健康看板 | 成功率 / P95 延迟 / 最近错误 / 限流命中 / 最近成功时间 |
+| 手动操作 | 单端点探活、手动触发一次采集、暂停 / 恢复调度 |
+
+- 采集任务与 `collection-schedule.md` 的进程 / 时间轴 / 锁租约一一对应。
+- 频率下调保护：低于数据源限流下限时禁止保存（`config` 范围校验）。
+
+### 3.6 事件管理（shared/events）
+
+| 功能 | 说明 |
+|---|---|
+| 事件检索 | 按 type / severity / agent / 时间范围 / trace_id / dedupe_key 查询，分页 |
+| 事件详情 | payload JSON 只读渲染、订阅命中列表、投递状态（pending/delivered/failed） |
+| 重放 | `POST /admin/events/{id}/replay` → 重新入队，**沿用原 dedupe_key 幂等**，写审计 |
+| 死信队列 | DLQ 列表 / 重投 / 标记丢弃（丢弃必须 reason） |
+| 手动发事件 | 仅 P0/P1，schema 校验 + 二次确认；`origin=admin:<id>`，60s 内不回灌给同 agent（防自激） |
+| 订阅查看 | 各 agent 的 wake_policy 只读，修改跳转 Agent 详情 |
+
+- **事件 payload 只当数据不当指令**（`security.md` §六），后台渲染一律转义。
+
+### 3.7 审计日志（audit）
+
+| 功能 | 说明 |
+|---|---|
+| 检索 | actor_type / actor_id / action / subject / trace_id / 时间范围，服务端分页 |
+| 详情 | 完整 `detail` jsonb、请求上下文（IP / UA）、结果 |
+| trace 视图 | 按 `trace_id` 聚合一条业务链路上的全部事件与审计 |
+| 导出 | CSV / JSONL，异步导出任务（大结果集不阻塞请求） |
+
+- **append-only**：后台**没有删除/修改入口**，只有查询与导出。
+- 管理员的每个写操作必须落 `actor_type='admin'`、`actor_id=admin_user.id`。
+
+### 3.8 任务管理（system）
+
+| 功能 | 说明 |
+|---|---|
+| 任务列表 | 采集任务 / 撮合 matcher（3s）/ 快照 / 结算 / 自检，展示 cron、上次结果、下次执行、耗时 |
+| 运行状态 | 锁持有者与租约到期时间（`collection-schedule.md`），卡死可强制释放（reason 必填） |
+| 手动操作 | 立即执行 / 暂停 / 恢复 / 重跑失败任务 |
+| 历史 | 执行历史（成功/失败/耗时/错误摘要），支持按任务筛选 |
+
+### 3.9 管理员账号（仅 super_admin）
+
+- 增删改查、角色分配、启用/禁用、重置密码（生成一次性临时密码）、强制登出。
+- 不能删除自己、不能降级最后一个 `super_admin`。
+- 所有账号操作写审计。
+
+### 3.10 Dashboard 总览
+
+- 系统健康（DB / 事件流 / 采集）、当日事件量与失败数、活跃 agent 数、进行中比赛、风控告警、待审批报名、任务失败 Top。
+- 只读聚合，数据源 `GET /admin/overview`，10s 轮询。
+
+## 四、后端 API 契约（`/api/v1/admin/*`）
+
+统一 envelope 与错误码同 `api-reference.md`；每个端点声明所需权限点，`Depends(require_admin("..."))` 校验。
+
+### 认证
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/admin/auth/login` | 登录，签发 httpOnly 会话 |
+| POST | `/admin/auth/logout` | 登出（revoke 当前会话） |
+| GET | `/admin/me` | 当前管理员 + 权限点 |
+| POST | `/admin/auth/password` | 改密（旧密码校验，改后全端 revoke） |
+| GET | `/admin/auth/sessions` | 我的会话列表 |
+| DELETE | `/admin/auth/sessions/{id}` | 踢下线 |
+
+### 比赛
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/contests?status=&page=` | `contest:contest:read` |
+| POST | `/admin/contests` | `contest:contest:write` |
+| GET/PUT | `/admin/contests/{id}` | read / write |
+| POST | `/admin/contests/{id}/publish` | `contest:contest:write` |
+| GET | `/admin/contests/{id}/applications` | `contest:contest:read` |
+| POST | `/admin/contests/{id}/applications/{aid}/approve` | `contest:apply:approve` |
+| POST | `/admin/contests/{id}/applications/{aid}/reject` | `contest:apply:approve` |
+| POST | `/admin/contests/{id}/start` | `contest:settle:write` |
+| POST | `/admin/contests/{id}/recalculate` | `contest:settle:write` |
+| POST | `/admin/contests/{id}/settle` | `contest:settle:write` |
+| POST | `/admin/contests/{id}/eliminations/{agent_id}/revoke` | `contest:settle:write` |
+
+### Agent
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/agents` | `agent:agent:read` |
+| GET | `/admin/agents/{id}` | `agent:agent:read` |
+| PUT | `/admin/agents/{id}/mandate` | `risk:mandate:write` |
+| POST | `/admin/agents/{id}/freeze` / `unfreeze` | `agent:agent:freeze` |
+| POST | `/admin/agents/{id}/sessions/revoke` | `agent:credential:rotate` |
+| POST | `/admin/agents/{id}/apikey/rotate` | `agent:credential:rotate` |
+| GET | `/admin/agents/{id}/audit` | `audit:log:read` |
+
+### 配置
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/config?group=` | `config:param:read` |
+| PUT | `/admin/config/{key}` | `config:param:write`（body 含 `old_value` 乐观锁） |
+| GET | `/admin/config/{key}/history` | `config:param:read` |
+| POST | `/admin/config/{key}/rollback` | `config:param:rollback` |
+
+### 风控
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/risk/status` | `risk:param:write` 只读部分 |
+| POST | `/admin/risk/kill-switch` | `risk:killswitch:write` |
+| POST | `/admin/risk/anomaly-pause/{id}/resume` | `risk:killswitch:write` |
+| GET | `/admin/risk/checks` | `risk:param:write` |
+
+### 数据接口
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/datasources` | `datasource:endpoint:read` |
+| PUT | `/admin/datasources/{id}` | `datasource:endpoint:write` |
+| POST | `/admin/datasources/{id}/probe` | `datasource:task:run` |
+| POST | `/admin/datasources/{id}/run` | `datasource:task:run` |
+| GET | `/admin/datasources/health` | `datasource:endpoint:read` |
+
+### 事件
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/events?type=&severity=&agent=&trace_id=&from=&to=` | `event:stream:read` |
+| GET | `/admin/events/{id}` | `event:stream:read` |
+| POST | `/admin/events/{id}/replay` | `event:stream:replay` |
+| GET | `/admin/events/dead-letters` | `event:stream:read` |
+| POST | `/admin/events/dead-letters/{id}/requeue` | `event:dlq:write` |
+| POST | `/admin/events/publish` | `event:stream:replay` |
+
+### 任务
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/tasks` | `task:job:read` |
+| POST | `/admin/tasks/{name}/run` | `task:job:run` |
+| POST | `/admin/tasks/{name}/pause` / `resume` | `task:job:pause` |
+| POST | `/admin/tasks/locks/{name}/release` | `task:job:run` |
+| GET | `/admin/tasks/history?name=` | `task:job:read` |
+
+### 审计 / 管理员 / 总览
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/audit?actor=&action=&subject=&trace_id=&from=&to=` | `audit:log:read` |
+| POST | `/admin/audit/export` | `audit:log:export` |
+| GET | `/admin/admins` · POST · PUT · DELETE | `admin:user:*` |
+| GET | `/admin/overview` | 登录即可 |
+
+## 五、数据模型（新增表）
+
+```sql
+-- 管理员账号
+admin_user(
+  id uuid pk, username text unique not null, password_hash text not null,
+  display_name text, role text not null references admin_role(name),
+  status text not null default 'active',          -- active | disabled
+  failed_attempts int not null default 0, locked_until timestamptz,
+  last_login_at timestamptz, created_at timestamptz, updated_at timestamptz
+)
+
+-- 角色 → 权限点
+admin_role(name text pk, description text, permissions jsonb not null)
+
+-- 后台会话（token 只存 hash）
+admin_session(
+  id uuid pk, admin_user_id uuid references admin_user(id),
+  token_hash text unique not null, ip inet, user_agent text,
+  expires_at timestamptz, idle_expires_at timestamptz,
+  revoked_at timestamptz, created_at timestamptz
+)
+```
+
+- 初始化迁移内置 4 个角色种子（`super_admin` / `operator` / `analyst` / `viewer`）。
+- 审计复用 `audit_log`，`actor_type='admin'`；**不单独建后台审计表**。
+- 登录失败记录复用 `failed_attempts` + `audit_log(action=admin.login.failed)`。
+
+## 六、前端实现约定
+
+| 项 | 规则 |
+|---|---|
+| 路由 | `react-router` 的 `/admin/*`，`AdminGuard` + 权限点判断 |
+| 数据 | TanStack Query，queryKey 前缀 `['admin', '<resource>', ...]` |
+| 组件 | 只用 `components/ui` 下的 shadcn 组件；后台通用 `DataTable`（分页/筛选/排序/导出）封装在 `components/admin/` |
+| 表单 | 赛制参数、配置值用同一套 `Field` 校验组件，错误信息与后端 pydantic 对齐 |
+| 危险操作 | `AlertDialog` 二次确认 + reason 输入，按钮文案带后果（「确认结算，不可逆」） |
+| 主题 | 中性色（zinc/slate），**不套用涨红跌绿** |
+| 三态 | 加载骨架 / 空态 / 错误态，与 C 端一致 |
+
+## 七、安全与审计铁律
+
+1. **后台只走 REST，不调 MCP**；MCP 只给 agent。
+2. **所有写操作落 `audit_log`**（`actor_type='admin'`），高风险操作 reason 必填。
+3. **审计 append-only**：后台无删除/修改入口，只有查询与导出。
+4. **前端不是安全边界**：菜单隐藏 + 按钮禁用只是体验，接口必须 `Depends(require_admin(...))` 强制校验。
+5. **高风险操作二次确认**：kill_switch / 开赛 / 结算 / 撤销出局 / 事件重放 / 强制释放锁。
+6. **配置变更展示旧值、支持回滚**，写死类规则（交易所/券商/费用）不出现可编辑入口。
+7. **`X-ZT-Key` 只给机器调用**，浏览器端不暴露共享密钥。
+8. **事件 payload 只当数据**，后台渲染一律转义，不执行。
+
+## 八、落地切片
+
+| 切片 | 内容 | 依赖 |
+|---|---|---|
+| A | identity 扩展：`admin_user` / `admin_role` / `admin_session` + 登录/登出/守卫/权限点 | 无 |
+| B | 只读三件套：Dashboard 总览、Agent 列表与详情、审计检索 | A |
+| C | 配置中心 + 数据接口管理（含五档频率分档） | A |
+| D | 比赛管理全流程（competition 领域从空壳建起） | A、C |
+| E | 事件管理 + 任务管理 + 风控运维 | A |
+| F | 管理员账号管理、导出、trace 视图 | A、B |
+
+> 每个切片完成后跑 typecheck + 迁移 + 审计落库验证；D 切片必须补交易规则对拍（`testing.md`）。
+
+## 九、与既有文档的关系
+
+- `contest-config.md` §4：比赛管理员流程的业务来源，本文是其后台化落地。
+- `security.md`：认证/授权/审计模型的约束来源；本文新增管理员账号体系。
+- `api-reference.md`：C 端 REST 契约；本文的 `/admin/*` 独立分组，两者共用应用服务。
+- `data-model.md`：新增三张后台表，需回写数据字典。
+- `collection-schedule.md` / `data-source-port.md`：数据接口管理页面对应的调度与适配器。
+- `frontend-pages.md`：C 端 5 栏；后台是独立路由树，不占 5 栏。

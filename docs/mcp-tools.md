@@ -69,8 +69,9 @@
 
 ## 六、工具总数与分组
 
-- **交易 6**（对齐真实券商柜台，最小闭环）+ **行情 6** + **分析 5**（desk/agenda/note/plan/watch）+ **唤醒 3**（wake.schedule/wake.done/event.create）= **20 个**。
+- **交易 6**（对齐真实券商柜台，最小闭环）+ **行情 6** + **分析 8**（desk.get/set、agenda.add、note.add、plan.create/update、watch.create/cancel）+ **唤醒 3**（wake.schedule/wake.done/event.create）= **23 个**。
 - 每个工具的返回都遵守 §一 的 `{fact,gap,evidence,as_of}`，写操作额外落 `audit_log`（actor/action/trace_id/result）。
+- 实现在 `backend/app/agent/api/mcp_server.py`（独立 stdio 进程，通过 REST 调 `ARENA_BASE_URL`，用 `ARENA_API_KEY` 认证）；工具名把 `.` 换成 `_`（MCP 工具名规范），即 `account.query` → `account_query`。
 
 ## 七、字段级 schema（关键工具，防跑偏）
 

@@ -58,12 +58,13 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `docs/risk-control.md` | 风控引擎（三层 / mandate / 熔断 / 四闸门） |
 | `docs/account-ledger.md` | 账户资金模型（资金三态 / 四表 / T+1） |
 | `docs/collection-schedule.md` | 采集调度表（进程 / 时间轴 / 锁与租约） |
-| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 20工具） |
+| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 23工具） |
 | `docs/backtest-engine.md` | 回测引擎（同链路重放 / 防未来函数） |
 | `docs/security.md` | 安全细则（认证 / 授权 / 防自激 / apikey） |
 | `docs/notification.md` | 通知通道（三方向 / Push 唤醒 / 优先级） |
 | `docs/testing.md` | 测试规范（交易规则精确单测 / 回测对拍） |
 | `docs/frontend-pages.md` | 前端页面结构（5 栏 行情/自选/对话/大赛/我的 / 组件树 / 图表封装） |
+| `docs/admin-console.md` | 管理后台（/admin 路由 + 多管理员 RBAC + 比赛/Agent/配置/风控/数据接口/事件/任务/审计 9 模块 + `/api/v1/admin/*` 契约） |
 | `docs/deployment.md` | 部署运维（环境隔离 / CI/CD / 备份 / 监控） |
 | `docs/config-and-decoupling.md` | 高内聚低耦合 + 配置分离（耦合两条路 / 配置四分类 / 统一入口） |
 | `docs/agent-cycle-and-arena.md` | 主动循环 + 赛制 |

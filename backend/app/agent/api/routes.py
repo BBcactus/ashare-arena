@@ -1,0 +1,409 @@
+"""编排领域 REST（前端「对话/我的」与 MCP 工具共用同一批用例）。
+
+身份一律来自认证依赖（`agent_id` 不取请求体）；写操作落审计。
+"""
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Annotated
+
+from fastapi import APIRouter, Query
+from pydantic import BaseModel, Field
+
+from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
+from app.agent.application.workspace import (
+    AddAgenda,
+    CloseAgenda,
+    CreatePlan,
+    GetDesk,
+    ListAgenda,
+    ListNotes,
+    ListPlans,
+    SetDesk,
+    UpdatePlan,
+    WriteNote,
+)
+from app.agent.domain.models import AgendaKind, AgendaStatus, PlanStatus
+from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.identity.api.deps import AgentIdentityDep
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
+from app.shared.events.infrastructure.sql_store import SqlEventStore
+from app.shared.infra.db import session_scope
+from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.result import ok as _tool_ok
+
+router = APIRouter(prefix="/api/v1", tags=["agent"])
+
+
+def ok(fact=None, **kwargs) -> dict:
+    """本地薄封装：`{fact,gap,evidence,as_of}` 塞进 REST envelope 的 data。"""
+    return api_ok(_tool_ok(fact, **kwargs).to_dict())
+
+
+class DeskBody(BaseModel):
+    thesis: str | None = Field(None, max_length=2000)
+    watchlist: list[str] | None = None
+    open_questions: list[str] | None = None
+    constraints: dict | None = None
+    last_review: date | None = None
+
+
+class AgendaBody(BaseModel):
+    kind: AgendaKind = AgendaKind.PLAN
+    question: str = Field(..., min_length=1, max_length=500)
+    due_at: datetime
+    priority: int = Field(2, ge=0, le=2)
+
+
+class CloseAgendaBody(BaseModel):
+    status: AgendaStatus = AgendaStatus.DONE
+    result_note_id: int | None = None
+
+
+class NoteBody(BaseModel):
+    subject: str = Field(..., min_length=1, max_length=200)
+    claim: str = Field(..., min_length=1, max_length=2000)
+    evidence: str = Field(..., min_length=1, max_length=4000)
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    as_of: datetime | None = None
+
+
+class PlanBody(BaseModel):
+    plan_id: str = Field(..., min_length=1, max_length=64)
+    thesis: str = Field(..., min_length=1, max_length=2000)
+    evidence: str = ""
+    triggers: dict
+    sizing: dict
+    stop: dict
+    invalidations: list
+    expiry: datetime | None = None
+
+
+class PlanPatch(BaseModel):
+    status: PlanStatus | None = None
+    thesis: str | None = None
+    triggers: dict | None = None
+    sizing: dict | None = None
+    stop: dict | None = None
+    invalidations: list | None = None
+    expiry: datetime | None = None
+
+
+class ScheduleWakeBody(BaseModel):
+    due_at: datetime
+    reason: str = Field(..., min_length=1, max_length=500)
+    kind: AgendaKind = AgendaKind.PLAN
+    priority: int = Field(2, ge=0, le=2)
+
+
+class SelfTriggerBody(BaseModel):
+    subject_type: str = Field(..., min_length=1, max_length=32)
+    subject_id: str = Field(..., min_length=1, max_length=64)
+    payload: dict = Field(default_factory=dict)
+    reason: str = Field("", max_length=200)
+
+
+# --------------------------------------------------------------------- desk
+
+
+@router.get("/desk")
+async def get_desk(identity: AgentIdentityDep):
+    async with session_scope() as session:
+        desk = await GetDesk(SqlAgentRepository(session)).execute(identity.agent.id)
+    return ok(
+        fact={
+            "thesis": desk.thesis,
+            "watchlist": desk.watchlist,
+            "open_questions": desk.open_questions,
+            "constraints": desk.constraints,
+            "last_review": desk.last_review.isoformat() if desk.last_review else None,
+        },
+        evidence="desk 表（agent 当前立场）",
+    )
+
+
+@router.put("/desk")
+async def set_desk(body: DeskBody, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        agent_id = identity.agent.id
+        desk = await SetDesk(SqlAgentRepository(session)).execute(
+            agent_id=agent_id,
+            thesis=body.thesis,
+            watchlist=body.watchlist,
+            open_questions=body.open_questions,
+            constraints=body.constraints,
+            last_review=body.last_review,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(agent_id),
+                action="desk.set",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={"fields": [k for k, v in body.model_dump().items() if v is not None]},
+            ),
+        )
+        await session.commit()
+    return ok(
+        fact={
+            "thesis": desk.thesis,
+            "watchlist": desk.watchlist,
+            "open_questions": desk.open_questions,
+            "constraints": desk.constraints,
+        },
+        evidence="desk 表已更新",
+    )
+
+
+# ------------------------------------------------------------------- agenda
+
+
+@router.get("/agenda")
+async def list_agenda(
+    identity: AgentIdentityDep,
+    status: Annotated[AgendaStatus | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    async with session_scope() as session:
+        items = await ListAgenda(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id, status=status, limit=limit
+        )
+    return ok(fact={"items": items, "count": len(items)}, evidence="agenda_item 表")
+
+
+@router.post("/agenda")
+async def add_agenda(body: AgendaBody, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        fact = await AddAgenda(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id,
+            kind=body.kind,
+            question=body.question,
+            due_at=body.due_at,
+            priority=body.priority,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="agenda.add",
+                subject_type="agenda",
+                subject_id=str(fact["agenda_id"]),
+                result="success",
+                detail={"question": body.question, "due_at": body.due_at.isoformat()},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agenda_item 表已插入")
+
+
+@router.post("/agenda/{agenda_id}/close")
+async def close_agenda(agenda_id: int, body: CloseAgendaBody, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        fact = await CloseAgenda(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id,
+            agenda_id=agenda_id,
+            status=body.status,
+            result_note_id=body.result_note_id,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="agenda.close",
+                subject_type="agenda",
+                subject_id=str(agenda_id),
+                result="success",
+                detail={"status": fact["status"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agenda_item 状态已更新")
+
+
+# --------------------------------------------------------------------- note
+
+
+@router.get("/notes")
+async def list_notes(
+    identity: AgentIdentityDep,
+    subject: Annotated[str | None, Query(max_length=200)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    async with session_scope() as session:
+        items = await ListNotes(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id, subject=subject, limit=limit
+        )
+    return ok(fact={"items": items, "count": len(items)}, evidence="note 表（append-only）")
+
+
+@router.post("/notes")
+async def add_note(body: NoteBody, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        fact = await WriteNote(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id,
+            subject=body.subject,
+            claim=body.claim,
+            evidence=body.evidence,
+            confidence=body.confidence,
+            as_of=body.as_of,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="note.write",
+                subject_type="note",
+                subject_id=str(fact["note_id"]),
+                result="success",
+                detail={"subject": body.subject, "confidence": body.confidence},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="note 表已追加")
+
+
+# --------------------------------------------------------------------- plan
+
+
+@router.get("/plans")
+async def list_plans(
+    identity: AgentIdentityDep,
+    status: Annotated[PlanStatus | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    async with session_scope() as session:
+        items = await ListPlans(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id, status=status, limit=limit
+        )
+    return ok(fact={"items": items, "count": len(items)}, evidence="plan 表")
+
+
+@router.post("/plans")
+async def create_plan(body: PlanBody, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        fact = await CreatePlan(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id,
+            plan_id=body.plan_id,
+            thesis=body.thesis,
+            evidence=body.evidence,
+            triggers=body.triggers,
+            sizing=body.sizing,
+            stop=body.stop,
+            invalidations=body.invalidations,
+            expiry=body.expiry,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="plan.create",
+                subject_type="plan",
+                subject_id=body.plan_id,
+                result="success",
+                detail={"thesis": body.thesis[:200]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="plan 表已插入（draft）")
+
+
+@router.patch("/plans/{plan_id}")
+async def update_plan(plan_id: str, body: PlanPatch, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        fact = await UpdatePlan(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id,
+            plan_id=plan_id,
+            status=body.status,
+            thesis=body.thesis,
+            triggers=body.triggers,
+            sizing=body.sizing,
+            stop=body.stop,
+            invalidations=body.invalidations,
+            expiry=body.expiry,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="plan.update",
+                subject_type="plan",
+                subject_id=plan_id,
+                result="success",
+                detail={"fields": fact["updated_fields"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="plan 表状态已更新")
+
+
+# --------------------------------------------------------------------- wake
+
+
+@router.post("/wake/schedule")
+async def schedule_wake(body: ScheduleWakeBody, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        fact = await ScheduleWake(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id,
+            due_at=body.due_at,
+            reason=body.reason,
+            kind=body.kind,
+            priority=body.priority,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="wake.schedule",
+                subject_type="agenda",
+                subject_id=str(fact["agenda_id"]),
+                result="success",
+                detail={"due_at": body.due_at.isoformat(), "reason": body.reason},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="已排入 agenda_item，到点由调度器投递")
+
+
+@router.post("/events/self-trigger")
+async def self_trigger(body: SelfTriggerBody, identity: AgentIdentityDep):
+    """`event.create`：agent 自建触发事件（每天 3 条上限，防自激）。"""
+    async with session_scope() as session:
+        fact = await CreateSelfTrigger(SqlEventStore(session)).execute(
+            agent_id=identity.agent.id,
+            subject_type=body.subject_type,
+            subject_id=body.subject_id,
+            payload=body.payload,
+            reason=body.reason,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="event.create",
+                subject_type=body.subject_type,
+                subject_id=body.subject_id,
+                result="success",
+                detail={"event_id": fact["event_id"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="event 表已追加（agent.self_trigger）")
+
+
+@router.post("/system/expire-plans")
+async def expire_plans():
+    """运维/调度：把到期计划置 expired（幂等）。"""
+    async with session_scope() as session:
+        count = await ExpirePlans(SqlAgentRepository(session)).execute()
+    return api_ok({"expired": count})

@@ -35,6 +35,15 @@ class Job:
     run: Callable[[], Awaitable[dict]]
 
 
+@dataclass(frozen=True)
+class IntervalJob:
+    """常驻节律任务：每 `seconds` 秒跑一次（与交易日无关，议程/超时/过期都要跑）。"""
+
+    name: str
+    seconds: float
+    run: Callable[[], Awaitable[object]]
+
+
 class DataScheduler:
     """行情采集调度器（进程内，单实例）。"""
 
@@ -55,6 +64,14 @@ class DataScheduler:
         self._calendar_day: tuple[date, bool] | None = None
         self._gate = asyncio.Semaphore(2)  # 采集并发上限，避免把上游/数据库打满
         self._jobs = self._build_jobs()
+        self._interval_jobs: list[IntervalJob] = []
+        self._last_run: dict[str, float] = {}
+
+    def add_interval_job(
+        self, name: str, seconds: float, run: Callable[[], Awaitable[object]]
+    ) -> None:
+        """注册常驻节律任务（如议程派发 / 唤醒超时代关）。"""
+        self._interval_jobs.append(IntervalJob(name, seconds, run))
 
     # -- 生命周期 ---------------------------------------------------------
 
@@ -80,6 +97,9 @@ class DataScheduler:
             "force_session": self._settings.scheduler_force_session,
             "interval_seconds": self._interval,
             "jobs": [{"name": job.name, "at": job.at.strftime("%H:%M")} for job in self._jobs],
+            "interval_jobs": [
+                {"name": job.name, "seconds": job.seconds} for job in self._interval_jobs
+            ],
             "done": {name: day.isoformat() for name, day in self._done.items()},
             "running": sorted(self._running),
             "server_time": now_cn().isoformat(),
@@ -100,9 +120,9 @@ class DataScheduler:
         """跑一轮到点的任务，返回本轮启动的任务名。"""
         moment = now or now_cn()
         day = moment.date()
+        started = await self._tick_intervals()
         if not await self._is_trading_day(day):
-            return []
-        started: list[str] = []
+            return started
         for job in self._jobs:
             if job.name in self._running or self._done.get(job.name) == day:
                 continue
@@ -112,6 +132,33 @@ class DataScheduler:
             asyncio.create_task(self._run(job, day), name=f"market-job:{job.name}")
             started.append(job.name)
         return started
+
+    async def _tick_intervals(self) -> list[str]:
+        """常驻节律任务：按 monotonic 冷却时间触发，与交易日无关。"""
+        if not self._interval_jobs:
+            return []
+        loop_now = asyncio.get_running_loop().time()
+        started: list[str] = []
+        for job in self._interval_jobs:
+            if job.name in self._running:
+                continue
+            last = self._last_run.get(job.name)
+            if last is not None and loop_now - last < job.seconds:
+                continue
+            self._last_run[job.name] = loop_now
+            self._running.add(job.name)
+            asyncio.create_task(self._run_interval(job), name=f"agent-job:{job.name}")
+            started.append(job.name)
+        return started
+
+    async def _run_interval(self, job: IntervalJob) -> None:
+        try:
+            result = await job.run()
+            logger.debug("节律任务完成 %s：%s", job.name, result)
+        except Exception:
+            logger.exception("节律任务失败 %s", job.name)
+        finally:
+            self._running.discard(job.name)
 
     async def _run(self, job: Job, day: date) -> None:
         try:

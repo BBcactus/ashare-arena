@@ -1,0 +1,157 @@
+"""身份接入领域模型（`docs/data-model.md` §3、`docs/security.md`）。
+
+身份只来自「绑定」不来自请求体：工具永远不看请求里的 `agent_id`，
+只认 `apikey/session → principal → agent`。因此这里把三者定义成不可变值对象，
+mandate 是**硬约束**（越权直接拒单），不是建议。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from enum import StrEnum
+
+
+class PrincipalKind(StrEnum):
+    OWNER = "owner"
+    AGENT = "agent"
+
+
+class AgentStatus(StrEnum):
+    ACTIVE = "active"
+    PAUSED = "paused"
+    DISABLED = "disabled"
+
+
+class AutoLevel(StrEnum):
+    """常设授权：L0 只建议 / L1 只读 / L2 可写。"""
+
+    L0 = "L0"
+    L1 = "L1"
+    L2 = "L2"
+
+
+class AccessLevel(StrEnum):
+    """当次授权：owner 指令 full（可下单）/ 平台事件 held（不可下单）。"""
+
+    FULL = "full"
+    HELD = "held"
+
+
+class SessionKind(StrEnum):
+    WAKE = "wake"
+    CHAT = "chat"
+    BRIDGE = "bridge"
+
+
+class ApiKeyStatus(StrEnum):
+    ACTIVE = "active"
+    REVOKED = "revoked"
+    EXPIRED = "expired"
+
+
+@dataclass(frozen=True, slots=True)
+class Mandate:
+    """授权对象（`agent-cycle-and-arena.md` §二 Role）。"""
+
+    capital: Decimal
+    max_position_pct: Decimal
+    max_gross_pct: Decimal
+    max_daily_loss_pct: Decimal
+    max_trades_per_day: int
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("max_position_pct", self.max_position_pct),
+            ("max_gross_pct", self.max_gross_pct),
+            ("max_daily_loss_pct", self.max_daily_loss_pct),
+        ):
+            if not (Decimal(0) < value <= Decimal(1)):
+                raise ValueError(f"{name} 必须在 (0, 1] 区间，当前 {value}")
+        if self.capital <= 0:
+            raise ValueError("capital 必须为正")
+        if self.max_trades_per_day < 0:
+            raise ValueError("max_trades_per_day 不能为负")
+
+
+@dataclass(frozen=True, slots=True)
+class Principal:
+    id: int
+    kind: PrincipalKind
+    display_name: str
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Agent:
+    """agent 身份 + mandate。`principal_id` 指向它的 principal 行。"""
+
+    id: int
+    principal_id: int
+    name: str
+    role: str
+    mandate: Mandate
+    status: AgentStatus
+    auto_level: AutoLevel
+    autoexec_enabled: bool
+    memory_namespace: str
+    playbook_id: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    @property
+    def tradable(self) -> bool:
+        return self.status == AgentStatus.ACTIVE
+
+    @property
+    def can_write(self) -> bool:
+        return self.auto_level == AutoLevel.L2 and self.tradable
+
+
+@dataclass(frozen=True, slots=True)
+class ApiKey:
+    id: int
+    principal_id: int
+    name: str
+    status: ApiKeyStatus
+    expires_at: datetime | None
+    last_used_at: datetime | None
+    created_at: datetime | None = None
+    revoked_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PairingCode:
+    """一次性配对码（24h 有效），只存 hash。"""
+
+    id: int
+    principal_id: int
+    agent_id: int | None
+    code_hash: str
+    expires_at: datetime
+    used_at: datetime | None
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PrincipalSession:
+    """一次唤醒/对话一个 session，token 只存 hash（明文只在 bind 响应出现一次）。"""
+
+    session_id: str
+    principal_id: int
+    agent_id: int | None
+    kind: SessionKind
+    origin: str
+    access: AccessLevel
+    run_id: int | None
+    revoked_at: datetime | None
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentIdentity:
+    """认证结果：一个 apikey 对应的 agent 身份 + 当次授权。"""
+
+    principal: Principal
+    agent: Agent
+    api_key_id: int | None = None

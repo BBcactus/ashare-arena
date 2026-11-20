@@ -63,6 +63,18 @@ EXPECTED_TABLES = {
     "oms_position",
     "oms_ledger",
     "oms_roll",
+    # identity（身份接入）
+    "principal",
+    "agent",
+    "apikey",
+    "pairing_code",
+    "principal_session",
+    "bridge_channel",
+    # agent（编排：外置大脑）
+    "desk",
+    "agenda_item",
+    "note",
+    "plan",
 }
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
@@ -80,6 +92,17 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "oms_position",
     "oms_ledger",
     "oms_roll",
+    # identity / agent 表由各自领域管理（无 ingested_at）
+    "principal",
+    "agent",
+    "apikey",
+    "pairing_code",
+    "principal_session",
+    "bridge_channel",
+    "desk",
+    "agenda_item",
+    "note",
+    "plan",
 }
 
 

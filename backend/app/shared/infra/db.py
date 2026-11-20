@@ -100,6 +100,8 @@ def import_all_models() -> None:
     Alembic autogenerate 只认「已经被 import 过的模型」，漏一个就会丢一张表，
     所以这里集中登记，env.py 和测试都调它。
     """
+    from app.agent.infrastructure import models as _agent  # noqa: F401
+    from app.identity.infrastructure import models as _identity  # noqa: F401
     from app.marketdata.infrastructure import models as _marketdata  # noqa: F401
     from app.shared.events.infrastructure import models as _events  # noqa: F401
     from app.shared.infra import models as _shared  # noqa: F401

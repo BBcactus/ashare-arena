@@ -1,0 +1,338 @@
+"""`AgentRepositoryPort` 的 PostgreSQL 实现。"""
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent.domain.models import (
+    AgendaItem,
+    AgendaKind,
+    AgendaStatus,
+    Desk,
+    Note,
+    Plan,
+    PlanStatus,
+)
+from app.agent.infrastructure.models import (
+    AgendaItem as AgendaRow,
+)
+from app.agent.infrastructure.models import (
+    Desk as DeskRow,
+)
+from app.agent.infrastructure.models import (
+    Note as NoteRow,
+)
+from app.agent.infrastructure.models import (
+    Plan as PlanRow,
+)
+
+
+def _desk(row: DeskRow) -> Desk:
+    return Desk(
+        agent_id=row.agent_id,
+        thesis=row.thesis or "",
+        watchlist=list(row.watchlist or []),
+        open_questions=list(row.open_questions or []),
+        constraints=dict(row.constraints or {}),
+        last_review=row.last_review,
+        updated_at=row.updated_at,
+    )
+
+
+def _agenda(row: AgendaRow) -> AgendaItem:
+    return AgendaItem(
+        id=row.id,
+        agent_id=row.agent_id,
+        kind=AgendaKind(row.kind),
+        question=row.question,
+        due_at=row.due_at,
+        priority=int(row.priority),
+        status=AgendaStatus(row.status),
+        created_by=row.created_by,
+        result_note_id=row.result_note_id,
+        created_at=row.created_at,
+    )
+
+
+def _note(row: NoteRow) -> Note:
+    return Note(
+        id=row.id,
+        agent_id=row.agent_id,
+        subject=row.subject,
+        claim=row.claim,
+        evidence=row.evidence,
+        confidence=float(Decimal(str(row.confidence))),
+        as_of=row.as_of,
+        created_at=row.created_at,
+    )
+
+
+def _plan(row: PlanRow) -> Plan:
+    return Plan(
+        plan_id=row.plan_id,
+        agent_id=row.agent_id,
+        thesis=row.thesis,
+        evidence=row.evidence or "",
+        triggers=dict(row.triggers or {}),
+        sizing=dict(row.sizing or {}),
+        stop=dict(row.stop or {}),
+        invalidations=list(row.invalidations or []),
+        expiry=row.expiry,
+        status=PlanStatus(row.status),
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+class SqlAgentRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def commit(self) -> None:
+        await self.session.commit()
+
+    # -- desk -------------------------------------------------------------
+
+    async def get_desk(self, agent_id: int) -> Desk | None:
+        row = await self.session.get(DeskRow, agent_id)
+        return _desk(row) if row is not None else None
+
+    async def upsert_desk(
+        self,
+        *,
+        agent_id: int,
+        thesis: str | None = None,
+        watchlist: list[str] | None = None,
+        open_questions: list[str] | None = None,
+        constraints: dict | None = None,
+        last_review: date | None = None,
+    ) -> Desk:
+        """只更新传了的字段（`desk.set` 是部分更新）。"""
+        values: dict[str, Any] = {"agent_id": agent_id}
+        if thesis is not None:
+            values["thesis"] = thesis
+        if watchlist is not None:
+            values["watchlist"] = watchlist
+        if open_questions is not None:
+            values["open_questions"] = open_questions
+        if constraints is not None:
+            values["constraints"] = constraints
+        if last_review is not None:
+            values["last_review"] = last_review
+        stmt = (
+            pg_insert(DeskRow)
+            .values(**values)
+            .on_conflict_do_update(
+                index_elements=[DeskRow.agent_id],
+                set_={k: v for k, v in values.items() if k != "agent_id"} | {"updated_at": func.now()},
+            )
+            .returning(DeskRow)
+        )
+        row = (await self.session.execute(stmt)).scalar_one()
+        return _desk(row)
+
+    # -- agenda -----------------------------------------------------------
+
+    async def create_agenda(
+        self,
+        *,
+        agent_id: int,
+        kind: AgendaKind | str,
+        question: str,
+        due_at: datetime,
+        priority: int = 2,
+        created_by: str = "agent",
+    ) -> AgendaItem:
+        row = AgendaRow(
+            agent_id=agent_id,
+            kind=str(kind),
+            question=question,
+            due_at=due_at,
+            priority=priority,
+            status=AgendaStatus.PENDING.value,
+            created_by=created_by,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _agenda(row)
+
+    async def get_agenda(self, agenda_id: int) -> AgendaItem | None:
+        row = await self.session.get(AgendaRow, agenda_id)
+        return _agenda(row) if row is not None else None
+
+    async def list_agenda(
+        self,
+        *,
+        agent_id: int,
+        status: AgendaStatus | str | None = None,
+        limit: int = 50,
+    ) -> list[AgendaItem]:
+        stmt = (
+            select(AgendaRow)
+            .where(AgendaRow.agent_id == agent_id)
+            .order_by(AgendaRow.due_at)
+            .limit(limit)
+        )
+        if status is not None:
+            stmt = stmt.where(AgendaRow.status == str(status))
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_agenda(r) for r in rows]
+
+    async def count_pending_agenda(self, agent_id: int) -> int:
+        stmt = (
+            select(func.count())
+            .select_from(AgendaRow)
+            .where(
+                AgendaRow.agent_id == agent_id,
+                AgendaRow.status.in_(
+                    [AgendaStatus.PENDING.value, AgendaStatus.DUE.value]
+                ),
+            )
+        )
+        return int((await self.session.execute(stmt)).scalar_one())
+
+    async def update_agenda(
+        self,
+        agenda_id: int,
+        *,
+        status: AgendaStatus | str | None = None,
+        result_note_id: int | None = None,
+    ) -> None:
+        values: dict[str, Any] = {}
+        if status is not None:
+            values["status"] = str(status)
+        if result_note_id is not None:
+            values["result_note_id"] = result_note_id
+        if values:
+            await self.session.execute(
+                update(AgendaRow).where(AgendaRow.id == agenda_id).values(**values)
+            )
+
+    async def due_agenda(self, now: datetime) -> list[AgendaItem]:
+        stmt = select(AgendaRow).where(
+            AgendaRow.status == AgendaStatus.PENDING.value, AgendaRow.due_at <= now
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_agenda(r) for r in rows]
+
+    # -- note -------------------------------------------------------------
+
+    async def create_note(
+        self,
+        *,
+        agent_id: int,
+        subject: str,
+        claim: str,
+        evidence: str,
+        confidence: float,
+        as_of: datetime,
+    ) -> Note:
+        row = NoteRow(
+            agent_id=agent_id,
+            subject=subject,
+            claim=claim,
+            evidence=evidence,
+            confidence=confidence,
+            as_of=as_of,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _note(row)
+
+    async def list_notes(
+        self, *, agent_id: int, subject: str | None = None, limit: int = 50
+    ) -> list[Note]:
+        stmt = (
+            select(NoteRow)
+            .where(NoteRow.agent_id == agent_id)
+            .order_by(NoteRow.id.desc())
+            .limit(limit)
+        )
+        if subject:
+            stmt = stmt.where(NoteRow.subject == subject)
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_note(r) for r in rows]
+
+    # -- plan -------------------------------------------------------------
+
+    async def create_plan(
+        self,
+        *,
+        plan_id: str,
+        agent_id: int,
+        thesis: str,
+        evidence: str,
+        triggers: dict,
+        sizing: dict,
+        stop: dict,
+        invalidations: list,
+        expiry: datetime | None,
+        status: PlanStatus | str,
+    ) -> Plan:
+        row = PlanRow(
+            plan_id=plan_id,
+            agent_id=agent_id,
+            thesis=thesis,
+            evidence=evidence,
+            triggers=triggers,
+            sizing=sizing,
+            stop=stop,
+            invalidations=invalidations,
+            expiry=expiry,
+            status=str(status),
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _plan(row)
+
+    async def get_plan(self, plan_id: str) -> Plan | None:
+        row = await self.session.get(PlanRow, plan_id)
+        return _plan(row) if row is not None else None
+
+    async def list_plans(
+        self,
+        *,
+        agent_id: int,
+        status: PlanStatus | str | None = None,
+        limit: int = 50,
+    ) -> list[Plan]:
+        stmt = (
+            select(PlanRow)
+            .where(PlanRow.agent_id == agent_id)
+            .order_by(PlanRow.created_at.desc())
+            .limit(limit)
+        )
+        if status is not None:
+            stmt = stmt.where(PlanRow.status == str(status))
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_plan(r) for r in rows]
+
+    async def update_plan(self, plan_id: str, fields: dict) -> Plan | None:
+        if fields:
+            await self.session.execute(
+                update(PlanRow)
+                .where(PlanRow.plan_id == plan_id)
+                .values(**fields, updated_at=func.now())
+            )
+        row = await self.session.get(PlanRow, plan_id)
+        return _plan(row) if row is not None else None
+
+    async def expire_plans(self, now: datetime) -> int:
+        stmt = (
+            update(PlanRow)
+            .where(
+                PlanRow.status.in_(
+                    [PlanStatus.DRAFT.value, PlanStatus.ACTIVE.value, PlanStatus.TRIGGERED.value]
+                ),
+                PlanRow.expiry.is_not(None),
+                PlanRow.expiry <= now,
+            )
+            .values(status=PlanStatus.EXPIRED.value, updated_at=func.now())
+        )
+        result = await self.session.execute(stmt)
+        return int(result.rowcount or 0)

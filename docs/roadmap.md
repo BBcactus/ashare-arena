@@ -45,7 +45,7 @@
 | A | **风控引擎细则** | ✅ 已补 → `docs/risk-control.md`（三层/mandate/限额/熔断/四闸门） | 完成 |
 | B | **撮合 / 订单状态机** | ✅ 已补 → `docs/trading-engine.md`（时序图 + 五档吃单 + 账务 + gap 码） | 完成 |
 | C | **账户 / 资金模型** | ✅ 已补 → `docs/account-ledger.md`（资金三态/四表/T+1/对账） | 完成 |
-| D | **MCP 工具清单** | ✅ 已补 → `docs/mcp-tools.md`（20工具/交易6对齐柜台/统一返回） | 完成 |
+| D | **MCP 工具清单** | ✅ 已补 → `docs/mcp-tools.md`（23工具/交易6对齐柜台/统一返回） | 完成 |
 | E | **采集任务调度表** | ✅ 已补 → `docs/collection-schedule.md`（进程/时间轴/锁与租约） | 完成 |
 | F | **前端页面结构** | ✅ 已补 → `docs/frontend-pages.md`（8页/组件树/数据获取/图表封装） | 完成 |
 | G | **回测引擎** | ✅ 已补 → `docs/backtest-engine.md`（同链路重放/防未来函数/评估指标） | 完成 |
@@ -111,6 +111,19 @@
 - **前端**：行情首页改为龙头战法式 Dashboard（指数条 → 情绪大卡 → 左 8 栏天梯+四表 → 右 4 栏天气/领涨/主线板块/题材归因/资金面），并新增 `EmotionTrend` 迷你趋势图。
 
 ## 六、实现进度（代码）
+
+### ✅ 已落地：事件中枢 + 身份接入 + agent 工作台 + MCP Server（切片 D，2026-11-20）
+
+> 这一片把「平台 ↔ agent」的通信底座接通：事件流、唤醒队列、身份认证、agent 的外置大脑、MCP 工具面。迁移 `69f5b898ca54`。
+
+- **shared/events（事件中枢）**：`domain/catalog.py`（35 个事件 type + severity + 通配匹配）、`domain/models.py`、`domain/ports.py`；`application/publish.py::PublishEvent` 过五道关（type 注册 / agent 不能造 `schedule.*` / `dedupe_key` 幂等 / `where` 条件订阅 / 60s 回灌防护 + 每日唤醒预算 P0 兜底）；`application/wake.py`（`ClaimWakes` 用 `FOR UPDATE SKIP LOCKED`、`CompleteWake` 幂等收尾、`FailWake` 5s/30s/2min 退避后进死信、`ReapTimeouts` 5 分钟超时代关）；`infrastructure/sql_store.py`（`ON CONFLICT DO NOTHING RETURNING`）。
+- **identity（身份接入）**：`principal/agent/apikey/pairing_code/principal_session/bridge_channel` 六表；`application/agents.py`（建 agent 自动带默认订阅与预算、配对码一次性、apikey 只存 sha256、`SessionAccess` owner=full/其它=held）；`api/deps.py` 认证依赖（`Authorization: Bearer` / `X-API-Key`，owner 通道 `X-ZT-Key`）；`GET /install.md`、`GET /skill.md` 让 agent 自助接入。
+- **agent（编排 / 外置大脑）**：`desk/agenda_item/note/plan` 四表 + 用例（desk 部分更新、agenda 30 天窗口与 50 条上限、note 必带 evidence+confidence、plan 五段式与状态机跳步拒绝）；`application/wake.py`（`wake.schedule` 落议程、`event.create` 每天 3 条防自激、`AgendaDispatcher` 到点投 `agent.agenda_due`、`ExpirePlans`）。
+- **REST**：新增 `/api/v1/{desk,agenda,notes,plans,wake,events,pairing,apikeys,agents,agent}/*` 与 SSE `GET /api/v1/agent/events/stream`，全项目路由 46 → **68** 条。
+- **MCP Server**：`agent/api/mcp_server.py` 23 个工具（交易 6 / 行情 6 / 分析 8 / 唤醒 3），独立 stdio 进程经 REST 转调，错误转 `gap` 不抛给 agent。
+- **调度**：`DataScheduler` 新增 `add_interval_job`（与交易日无关的节律），常驻 `agenda-dispatch`(30s) / `wake-reap`(60s) / `plan-expire`(300s)。
+- **审计**：`shared/audit/store.py::record()`，写操作 append-only 落 `audit_log`。
+- **验证**：`pytest` **191 passed**（新增 `test_event_hub.py` 22 例、`test_identity_workspace.py` 25 例）+ `ruff` 全绿 + 迁移 `alembic upgrade head` 通过 + 真库全链路冒烟（建 agent → 配对码换 key → 认证 → desk/note/plan → 议程派发 → 认领 → `wake.done` → 自建触发 → 幂等发布）全通。
 
 ### ✅ 已落地：盘后读库 + 前端独立页 + 连板天梯（2026-11-19）
 
