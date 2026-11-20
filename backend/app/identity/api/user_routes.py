@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
-from app.identity.api.deps import UserDep, require_owner
+from app.identity.api.deps import AgentIdentityDep, UserDep, require_owner
 from app.identity.application.agents import (
     APIKEY_TTL_DAYS,
     PAIRING_CODE_TTL_HOURS,
@@ -25,6 +25,7 @@ from app.identity.application.onboarding import (
     mcp_config,
     onboarding_prompt,
 )
+from app.identity.application.presence import heartbeat, presence_map
 from app.identity.application.users import (
     ListMyAgents,
     LoginUser,
@@ -115,15 +116,35 @@ async def login(body: LoginBody):
 @router.get("/auth/me")
 async def me(user: UserDep):
     async with session_scope() as session:
-        agents = await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
+        repo = SqlIdentityRepository(session)
+        agents = await ListMyAgents(repo).execute(user.user.id)
     return api_ok({**user.to_payload(), "agent_count": len(agents)})
+
+
+@router.post("/agent/heartbeat")
+async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
+    """listener 心跳（30s 一次）：落 bridge_channel.last_seen_at。"""
+    async with session_scope() as session:
+        payload = await heartbeat(
+            SqlIdentityRepository(session),
+            agent_id=identity.agent.id,
+            endpoint=str(request.base_url),
+        )
+    return api_ok(payload)
 
 
 @router.get("/my/agents")
 async def my_agents(user: UserDep):
     async with session_scope() as session:
-        agents = await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
-    return api_ok({"items": [_agent_payload(a) for a in agents], "count": len(agents)})
+        repo = SqlIdentityRepository(session)
+        agents = await ListMyAgents(repo).execute(user.user.id)
+        presence = await presence_map(repo, [a.id for a in agents])
+    items = []
+    for agent in agents:
+        payload = _agent_payload(agent)
+        payload.update(presence.get(agent.id, {"online": False, "last_seen_at": None}))
+        items.append(payload)
+    return api_ok({"items": items, "count": len(items)})
 
 
 @router.post("/my/agents")

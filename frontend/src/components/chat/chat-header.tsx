@@ -5,7 +5,7 @@ import type { AgentMe } from "@/lib/agent-types";
 import { cn } from "@/lib/utils";
 
 const STATUS_LABEL: Record<AgentMe["status"], string> = {
-  active: "在线",
+  active: "启用",
   paused: "暂停",
   disabled: "停用",
 };

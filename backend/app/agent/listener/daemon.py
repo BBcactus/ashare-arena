@@ -24,7 +24,8 @@ from app.agent.listener.runner import PRESETS, CliPreset, run_cli
 logger = logging.getLogger(__name__)
 
 #: 轮询兜底间隔（`agent-listener.md` §4：每 2 分钟 checkin）
-POLL_INTERVAL_SECONDS = 120.0
+POLL_INTERVAL_SECONDS = 120
+HEARTBEAT_SECONDS = 30.0
 #: SSE 断线重连退避（秒）
 RECONNECT_BACKOFF = (1.0, 5.0, 30.0, 60.0)
 #: 唤醒来源 → wake.done 的 outcome 归因（跑成功但没产出也算 acted，由 agent 自己报 noop）
@@ -139,9 +140,13 @@ class Listener:
                 if self.config.use_sse
                 else None
             )
+            heartbeat_task = asyncio.create_task(
+                self._heartbeat_loop(), name="listener-heartbeat"
+            )
             try:
                 await self._main_loop()
             finally:
+                heartbeat_task.cancel()
                 if sse_task is not None:
                     sse_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -166,6 +171,15 @@ class Listener:
         )
 
     # -- 主循环 ---------------------------------------------------------
+
+    async def _heartbeat_loop(self) -> None:
+        """每 30s 报一次在线（服务端 90s 内没心跳算离线）。"""
+        while not self._stop.is_set():
+            try:
+                await self.client.heartbeat()
+            except Exception:  # noqa: BLE001
+                logger.debug("心跳失败，下轮重试")
+            await asyncio.sleep(HEARTBEAT_SECONDS)
 
     async def _main_loop(self) -> None:
         while not self._stop.is_set():

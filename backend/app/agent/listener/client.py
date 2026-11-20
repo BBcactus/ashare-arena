@@ -51,6 +51,13 @@ class ArenaClient:
             raise ArenaError(str(payload.get("message") or "平台返回错误"))
         return payload.get("data") or {}
 
+    async def heartbeat(self) -> dict | None:
+        """打一次在线心跳（失败静默：在线只是观测，不影响干活）。"""
+        try:
+            return (await self._request("POST", "/agent/heartbeat", {"endpoint": self.base_url})).get("data")
+        except Exception:  # noqa: BLE001 - 心跳失败不该打断唤醒循环
+            return None
+
     async def claim(self, *, agent_id: int | None = None, limit: int = 5) -> list[dict]:
         """取走待投递的唤醒项（幂等：同一 wake 不会被两个 listener 同时拿到）。"""
         params: dict[str, Any] = {"limit": limit}

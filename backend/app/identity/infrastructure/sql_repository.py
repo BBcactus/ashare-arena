@@ -130,6 +130,68 @@ class SqlIdentityRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
+    # ------------------------------------------------------------- 在线通道
+
+    async def touch_channel(
+        self, agent_id: int, *, kind: str, endpoint: str = "", now=None
+    ) -> None:
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        from app.identity.infrastructure.models import BridgeChannel
+
+        at = now
+        stmt = pg_insert(BridgeChannel).values(
+            agent_id=agent_id,
+            kind=kind,
+            endpoint=endpoint or None,
+            status="connected",
+            last_seen_at=at,
+        )
+        # 一个 agent 一种 kind 只留一行；按 (agent_id, kind) 冲突时更新活跃时间
+        existing = (
+            await self.session.execute(
+                select(BridgeChannel).where(
+                    BridgeChannel.agent_id == agent_id, BridgeChannel.kind == kind
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            await self.session.execute(stmt)
+        else:
+            existing.last_seen_at = at
+            existing.status = "connected"
+            if endpoint:
+                existing.endpoint = endpoint
+        await self.session.flush()
+
+    async def get_channel(self, agent_id: int, *, kind: str):
+        from app.identity.infrastructure.models import BridgeChannel
+
+        row = (
+            await self.session.execute(
+                select(BridgeChannel)
+                .where(BridgeChannel.agent_id == agent_id, BridgeChannel.kind == kind)
+                .order_by(BridgeChannel.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return {"last_seen_at": row.last_seen_at, "status": row.status} if row else None
+
+    async def list_channels(self, agent_ids, *, kind: str) -> dict[int, object]:
+        from app.identity.infrastructure.models import BridgeChannel
+
+        ids = list(agent_ids)
+        if not ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(BridgeChannel).where(
+                    BridgeChannel.agent_id.in_(ids), BridgeChannel.kind == kind
+                )
+            )
+        ).scalars().all()
+        return {r.agent_id: r.last_seen_at for r in rows}
+
     async def commit(self) -> None:
         await self.session.commit()
 

@@ -194,3 +194,11 @@ Pachat 只分「owner 消息 full / 他人消息 held」。本项目按**唤醒�
 3. `crashed` 状态与断点续传未做——进程崩了靠服务端 5 分钟 `ReapTimeouts` 代关；
 4. 同 agent 2 并发长任务未放开（当前严格串行）；
 5. `held` 判定依赖客户端如实带 `X-Arena-Session` 头：不带头的调用按 `full` 处理（信任假设写在 `access.py` 注释里）。
+
+## 12. 在线状态（切片 3 实现）
+
+- listener 启动即打一次、之后每 **30 秒** `POST /api/v1/agent/heartbeat`（`ARENA_API_KEY` 或用户 JWT 身份），
+  服务端把 `bridge_channel(kind="listener")` 的 `last_seen_at` 更新、`status="connected"`。
+- 前端读的是**观测值**：`GET /api/v1/my/agents` 每项带 `online` 与 `last_seen_at`，
+  判定 TTL = **90 秒**（心跳 30s × 3）；离线不是故障，只是没人来领唤醒。
+- 心跳失败静默重试，不打断唤醒主循环；`--once` 模式也会打一次，便于本地自检。
