@@ -27,11 +27,36 @@ WAKE_TIMEOUT_SECONDS = 1800
 # 失败重试退避：5s / 30s / 2min，3 次后进死信（agent-bridge §5）
 RETRY_BACKOFF_SECONDS = (5, 30, 120)
 MAX_ATTEMPTS = len(RETRY_BACKOFF_SECONDS) + 1
+# 认领租约：claimed 后这么久还没开跑，判定进程崩了，回队列重投
+CLAIM_LEASE_SECONDS = 120
 
 
 def session_of(wake: WakeItem) -> str:
     """唤醒项 ↔ 运行会话号的唯一映射（wake.done 靠它回查）。"""
     return f"wake:{wake.id}"
+
+
+@dataclass(slots=True)
+class PeekWakes:
+    """只读看一眼队列（SSE 通知专用）：**绝不认领**。
+
+    SSE 曾直接在服务端 `ClaimWakes` 再把载荷丢掉，listener 随即轮询拿不到已认领项，
+    唤醒饿死成 dead（wake 88）。通知与认领从此彻底分离：SSE 只推 wake_id，
+    认领只发生在 listener 自己的 `POST /wakes/claim`。
+    """
+
+    store: EventStorePort
+
+    async def execute(
+        self,
+        *,
+        agent_id: int,
+        now: datetime | None = None,
+        limit: int = 20,
+    ) -> list[WakeItem]:
+        now = now or now_utc()
+        queued = await self.store.list_wakes(agent_id=agent_id, status="queued", limit=limit)
+        return [w for w in queued if w.run_after is None or w.run_after <= now]
 
 
 @dataclass(slots=True)
@@ -164,6 +189,35 @@ class ReapTimeouts:
                 await self.store.update_wake(wake_id, status="dead")
         await self.store.commit()
         return stale
+
+
+@dataclass(slots=True)
+class ReapStaleClaims:
+    """认领后进程崩了：超租约还没开跑的唤醒回队列，不重复计次。
+
+    `claim_wakes` 认领时已把 `attempts+1`；这里回退 1，让 `attempts` 保持
+    「真的执行过几次」的语义，避免一次崩溃就吃掉重试额度。
+    """
+
+    store: EventStorePort
+    lease_seconds: int = CLAIM_LEASE_SECONDS
+
+    async def execute(self, *, now: datetime | None = None) -> list[WakeItem]:
+        now = now or now_utc()
+        deadline = now - timedelta(seconds=self.lease_seconds)
+        requeued: list[WakeItem] = []
+        for wake in await self.store.list_wakes(status="claimed", limit=500):
+            if wake.claimed_at is not None and wake.claimed_at > deadline:
+                continue
+            run = await self.store.get_run_by_session(session_of(wake))
+            if run is not None and run.state == RunState.RUNNING.value:
+                continue
+            await self.store.update_wake(
+                wake.id, status="queued", attempts=max(wake.attempts - 1, 0)
+            )
+            requeued.append(wake)
+        await self.store.commit()
+        return requeued
 
 
 def _wake_id(session_id: str) -> int | None:

@@ -95,7 +95,9 @@ Agent Bridge 的所有实现**必须**遵守以下契约，不是后补：
 | 异常 | 契约 |
 |---|---|
 | 事件可能丢失 | **at-least-once** 投递（`FOR UPDATE SKIP LOCKED` 消费，失败不丢） |
-| agent 无响应 / 卡死 | **租约**：`wake.done` 超时 5 分钟系统代关，记 `timeout` |
+| 通知与认领 | **分离**：SSE 只推 `wake_id`（peek，不改状态），认领只由 listener 的 `POST /wakes/claim` 做。SSE 代认领会把载荷丢掉，唤醒被饿死成 dead |
+| agent 无响应 / 卡死 | **租约**：`wake.done` 超时 30 分钟系统代关，记 `timeout` |
+| 认领后进程崩溃 | **超租约回收**：`claimed` 超过 120s 且无 running run → 回 `queued`，`attempts` 回退不重复计次 |
 | 投递失败 | **重试退避**：5s / 30s / 2min，3 次后进死信队列 |
 | 重试导致重复 | **幂等去重**：`dedupe_key` unique + 消费幂等 |
 | 进程崩溃 | **断连重连**：会话状态落库，重启后从事件流恢复 |

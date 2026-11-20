@@ -20,7 +20,13 @@ from pydantic import BaseModel, Field
 
 from app.identity.api.deps import AgentIdentityDep, extract_key
 from app.shared.events.application.publish import PublishEvent
-from app.shared.events.application.wake import ClaimWakes, CompleteWake, ReapTimeouts
+from app.shared.events.application.wake import (
+    ClaimWakes,
+    CompleteWake,
+    PeekWakes,
+    ReapStaleClaims,
+    ReapTimeouts,
+)
 from app.shared.events.domain.models import NewEvent, WakeOutcome
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -151,35 +157,42 @@ async def stream_events(
     identity: AgentIdentityDep,
     agent_id: Annotated[int | None, Query(ge=1, description="订阅唤醒的 agent")] = None,
 ):
-    """SSE 长连接：认领该 agent 的唤醒项并即时推送（每 2 秒一拍）。"""
+    """SSE 长连接：只是**通知**，不认领（每 2 秒看一眼 queued）。
+
+    认领必须留给 listener 的 `POST /wakes/claim`：SSE 一旦代认领，
+    listener 随后轮询就拿不到该项，唤醒会被饿死成 dead（wake 88 事故）。
+    """
     agent_id = _agent_scope(request, identity, agent_id)
 
     async def event_source():
         last_beat = now_utc()
+        last_ids: tuple[int, ...] = ()
         while True:
             if await request.is_disconnected():
                 break
             try:
                 async with session_scope() as session:
-                    claimed = await ClaimWakes(SqlEventStore(session)).execute(
+                    queued = await PeekWakes(SqlEventStore(session)).execute(
                         limit=5, agent_id=agent_id
                     )
             except Exception:  # pragma: no cover - 数据库抖动不应断流
-                logger.exception("SSE 认领唤醒失败")
-                claimed = []
-            for wake, run in claimed:
-                payload = {
-                    "wake_id": wake.id,
-                    "event_id": wake.event_id,
-                    "agent_id": wake.agent_id,
-                    "priority": wake.priority,
-                    "session_id": run.session_id,
-                    "run_id": run.id,
-                    "origin": run.origin,
-                    "access": run.access,
-                }
-                yield f"event: wake\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                logger.exception("SSE 查看唤醒队列失败")
+                queued = []
+            ids = tuple(w.id for w in queued)
+            if ids and ids != last_ids:
+                # 同一条唤醒只推一次；listener 拿到信号后自己去 claim
+                for wake in queued:
+                    payload = {
+                        "wake_id": wake.id,
+                        "agent_id": wake.agent_id,
+                        "priority": wake.priority,
+                        "status": wake.status,
+                    }
+                    yield f"event: wake\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                last_ids = ids
                 last_beat = now_utc()
+            elif not ids:
+                last_ids = ()
             if (now_utc() - last_beat).total_seconds() >= SSE_HEARTBEAT_SECONDS:
                 yield ": ping\n\n"
                 last_beat = now_utc()
@@ -294,14 +307,16 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
 async def reap_timeouts(
     timeout_seconds: Annotated[int, Query(ge=1)] = 300,
 ):
-    """超时代关：供调度器/运维手动触发（同一个用例，幂等）。"""
+    """超时代关 + 超租约认领回收：供调度器/运维手动触发（同一个用例，幂等）。"""
     async with session_scope() as session:
-        reaped = await ReapTimeouts(
-            SqlEventStore(session), timeout_seconds=timeout_seconds
-        ).execute()
+        store = SqlEventStore(session)
+        reaped = await ReapTimeouts(store, timeout_seconds=timeout_seconds).execute()
+        requeued = await ReapStaleClaims(store).execute()
     return api_ok(
         {
             "reaped": len(reaped),
+            "requeued": len(requeued),
             "runs": [{"id": r.id, "agent_id": r.agent_id, "session_id": r.session_id} for r in reaped],
+            "wakes": [{"id": w.id, "agent_id": w.agent_id, "attempts": w.attempts} for w in requeued],
         }
     )
