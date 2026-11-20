@@ -37,6 +37,9 @@ export interface MyAgent {
   auto_level: string;
   owner_user_id: number | null;
   mandate: MyAgentMandate;
+  /** 在线状态来自 listener 心跳（30s 一次，90s 无心跳算离线） */
+  online?: boolean;
+  last_seen_at?: string | null;
 }
 
 export interface LoginResult {

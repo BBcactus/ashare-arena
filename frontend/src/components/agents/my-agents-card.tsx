@@ -25,8 +25,8 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAuthStore } from "@/lib/auth-storage";
 import { formatRatioPct } from "@/lib/format";
-import { useCreateMyAgent, useSelectedAgent } from "@/lib/user-queries";
 import { cn } from "@/lib/utils";
+import { useCreateMyAgent, useSelectedAgent } from "@/lib/user-queries";
 
 function CreateAgentDialog() {
   const [open, setOpen] = useState(false);
@@ -102,6 +102,12 @@ function CreateAgentDialog() {
   );
 }
 
+function formatTime(value: string): string {
+  const at = new Date(value);
+  if (Number.isNaN(at.getTime())) return "—";
+  return at.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+}
+
 /** 「我的」页顶部的 agent 列表：点一下就切到它（对话/自选/持仓都跟着换）。 */
 export function MyAgentsCard() {
   const { agent: selected, agents, isLoading } = useSelectedAgent();
@@ -140,6 +146,19 @@ export function MyAgentsCard() {
               <div className="flex items-center gap-2">
                 <Bot className="size-4 shrink-0" />
                 <span className="truncate text-sm font-medium">{item.name}</span>
+                <span
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    item.online ? "bg-emerald-500" : "bg-muted-foreground/40"
+                  )}
+                  title={
+                    item.online
+                      ? "listener 在线"
+                      : item.last_seen_at
+                        ? `最后心跳 ${formatTime(item.last_seen_at)}`
+                        : "还没有 listener 连上"
+                  }
+                />
                 {active && (
                   <Badge variant="secondary" className="ml-auto text-[10px]">
                     当前
@@ -151,7 +170,9 @@ export function MyAgentsCard() {
                   </Badge>
                 )}
               </div>
-              <span className="text-xs text-muted-foreground">{item.role}</span>
+              <span className="text-xs text-muted-foreground">
+                {item.role} · {item.online ? "在线" : "离线"}
+              </span>
               <span className="text-xs text-muted-foreground">
                 单票 {formatRatioPct(item.mandate.max_position_pct, 0, false)} · 日亏熔断{" "}
                 {formatRatioPct(item.mandate.max_daily_loss_pct, 1, false)} · 日均{" "}

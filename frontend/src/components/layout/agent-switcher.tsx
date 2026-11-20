@@ -85,6 +85,12 @@ export function AgentSwitcher({ collapsed = false }: { collapsed?: boolean }) {
             className="gap-2"
           >
             <Bot className="size-4 shrink-0" />
+            <span
+              className={cn(
+                "size-1.5 shrink-0 rounded-full",
+                item.online ? "bg-emerald-500" : "bg-muted-foreground/40"
+              )}
+            />
             <span className="min-w-0 flex-1 truncate">{item.name}</span>
             {item.status !== "active" && (
               <Badge variant="secondary" className="text-[10px]">
