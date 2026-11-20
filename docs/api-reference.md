@@ -38,6 +38,11 @@
 | GET | `/my/agents` | 我的 agent 列表（严格 1:n；**他人的 agent 不在列表里**） |
 | POST | `/my/agents` | 在我的号下建 agent（归属当前用户；mandate 缺省取 `settings.default_*`） |
 | GET | `/my/agents/{agent_id}` | 我的 agent 详情；不是自己的返回 **404**（防枚举） |
+| GET | `/my/agents/{agent_id}/connect` | 接入总览：`base_url`、`urls{install_md, skill_md, stream}`、`mcp_config`（apikey 占位）、`onboarding_prompt` |
+| POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt` |
+| POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |
+| GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
+| POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
 
 ### 行情（marketdata，前端「行情」栏）
 

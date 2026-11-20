@@ -112,6 +112,15 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：用户自助接入配置（切片 Q，2026-11-20）
+
+用户在自己的页面里拿到 agent 的接入物料，不必再要 owner key。
+
+- **后端**：`identity/application/onboarding.py`（`connect_info` / `onboarding_prompt` / `mcp_config`，apikey 只放占位符）+ `user_routes.py` 新增 5 个 `/my/*` 端点（归属校验失败一律 404 `agent.not_owned` / `apikey.not_found`），写操作落审计 `my.pairing.issue` / `my.apikey.issue` / `my.apikey.revoke`。REST 94→**98** 条。
+- **前端**：`components/ui/copy-button.tsx`、`components/agents/agent-connect-card.tsx`（配对码 / apikey / MCP 三 Tab，含 key 列表与吊销），插在「我的」页 `MyAgentsCard` 之后。
+- **验证**：`pytest` 332 passed、`ruff` 全绿、`npm run build` 通过；真库冒烟——`awu` 登录后 `/connect` 返回 8799 的 base 与 MCP 模板、配对码 200、签发 key 后列表可见可吊销、他人 agent 与不存在的 key 均 404。
+- **缺口**：①MCP 配置里的 `command` 假定后端可被本机 `python -m app.agent.api.mcp_server` 调用（远程部署需改成 http 传输）；②配对码换 key 的页面闭环没做（用户仍需把码交给 agent）；③key 列表没有「最近使用 IP」等审计细节。
+
 ### ✅ 已落地：前端登录 + 多 agent 切换（切片 P，2026-11-20）
 
 用户模型落实为 `user 1─n agent`（严格隔离）：前端登录后可用 `X-Arena-Agent` 头以任一自己的 agent 身份调接口。
@@ -119,7 +128,7 @@
 - **后端**：`require_agent` 认证优先级 `用户 JWT（+X-Arena-Agent）→ apikey → dev 兜底`；`pick_owned_agent()`（`identity/application/users.py`）解析归属，他人 agent 返回 404 `agent.not_owned`（防枚举），账号无 agent 返回 404 `agent.none`。
 - **前端**：`/login` 登录页、`RequireUser` 路由守卫、顶栏 agent 切换器、「我的」页 agent 卡片与新建对话框；`api.ts` 统一注入双头，401 自动清态；切换 agent 清空相关查询缓存。
 - **验证**：`pytest` 328 passed、`ruff` 全绿；`npm run typecheck` / `npm run build` 通过；真库冒烟——同一账号两个 agent 对话/自选互不可见，带他人 agent_id 404。
-- **缺口**：①对话消息 origin 记的是 agent id（`human:3`），未体现用户身份（可改 `human:user:1`）；②尚无「账户绑定」（agent 与证券账户仍按 principal 取最新账户，多 agent 共账户的归因列 `breach_by_agent` 未落）；③`/install.md`、`/skill.md` 仍按 dev 视角，未注入用户 agent 的 apikey；④无 refresh token / 找回密码（见 security.md）。
+- **缺口**：①对话消息 origin 记的是 agent id（`human:3`），未体现用户身份（可改 `human:user:1`）；②尚无「账户绑定」（agent 与证券账户仍按 principal 取最新账户，多 agent 共账户的归因列 `breach_by_agent` 未落）；③~~`/install.md`、`/skill.md` 仍按 dev 视角~~（已在切片 Q 解决：用户页面自助生成配对码 / 签发 apikey / 取 MCP 配置）；④无 refresh token / 找回密码（见 security.md）。
 
 ### ✅ 已落地：用户登录（JWT）+ agent 归属用户（切片 O，2026-11-20）
 

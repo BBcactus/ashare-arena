@@ -1,0 +1,47 @@
+import { useState } from "react";
+import { Check, Copy } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+
+/**
+ * 复制一段文本（配对码 / apikey / MCP 配置）。
+ * 浏览器不给剪贴板权限时静默失败——文本本身是可选中复制的。
+ */
+export function CopyButton({
+  value,
+  label = "复制",
+  className,
+  variant = "outline",
+  size = "sm",
+}: {
+  value: string;
+  label?: string;
+  className?: string;
+  variant?: "default" | "outline" | "ghost" | "secondary";
+  size?: "default" | "sm" | "lg" | "icon";
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // 无剪贴板权限（http / 老浏览器）：不打扰用户
+    }
+  };
+
+  return (
+    <Button
+      type="button"
+      variant={variant}
+      size={size}
+      className={className}
+      onClick={copy}
+    >
+      {copied ? <Check /> : <Copy />}
+      {copied ? "已复制" : label}
+    </Button>
+  );
+}

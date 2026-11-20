@@ -14,6 +14,12 @@ from datetime import UTC, datetime, timedelta
 import jwt
 import pytest
 
+from app.identity.application.onboarding import (
+    APIKEY_PLACEHOLDER,
+    connect_info,
+    mcp_config,
+    onboarding_prompt,
+)
 from app.identity.application.users import (
     LoginUser,
     RegisterUser,
@@ -279,3 +285,44 @@ def test_pick_owned_agent_rejects_foreign_and_bad_ids():
         pick_owned_agent(agents, "abc")
     with pytest.raises(NotFound):
         pick_owned_agent([], None)  # 账号下没 agent
+
+
+# -- 接入配置（切片 Q） ------------------------------------------------------------
+
+
+def test_connect_info_points_at_the_documented_endpoints() -> None:
+    info = connect_info(_agent(3, 1), "http://127.0.0.1:8700/")
+
+    assert info["base_url"] == "http://127.0.0.1:8700"  # 尾斜杠要去掉，否则拼出 //
+    assert info["agent"]["agent_id"] == 3
+    urls = info["urls"]
+    assert urls["install_md"] == "http://127.0.0.1:8700/api/v1/install.md"
+    assert urls["skill_md"] == "http://127.0.0.1:8700/api/v1/skill.md"
+    assert urls["stream"].endswith("/agent/events/stream?agent_id=3")
+
+    env = info["mcp_config"]["mcpServers"]["ashare-arena"]["env"]  # type: ignore[index]
+    assert env["ARENA_BASE_URL"] == "http://127.0.0.1:8700"
+    # 明文 apikey 只会出现在签发响应里，模板里永远是占位符
+    assert env["ARENA_API_KEY"] == APIKEY_PLACEHOLDER
+
+
+def test_onboarding_prompt_with_code_carries_the_exchange_command() -> None:
+    text = onboarding_prompt(_agent(3, 1), "http://h", code="pair_abc")
+
+    assert "pair_abc" in text
+    assert "/api/v1/pairing/exchange" in text
+    assert "install.md" in text and "skill.md" in text
+    # 带配对码时不该再提「人会把 apikey 给你」
+    assert "人会把 apikey 直接给你" not in text
+
+
+def test_onboarding_prompt_without_code_mentions_manual_key() -> None:
+    text = onboarding_prompt(_agent(3, 1), "http://h")
+
+    assert "人会把 apikey 直接给你" in text
+    assert "pair_" not in text
+
+
+def test_mcp_config_accepts_a_real_key_for_the_paste_ready_case() -> None:
+    cfg = mcp_config("http://h", apikey="zt_live")
+    assert cfg["mcpServers"]["ashare-arena"]["env"]["ARENA_API_KEY"] == "zt_live"  # type: ignore[index]

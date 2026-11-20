@@ -102,6 +102,20 @@
 
 - onboarding 问答是**一次性的**，之后要改走「改边界」动作（改 mandate/config），不走「每笔审批」。
 
+## 4.1 用户自助接入（前端「我的」页，切片 Q）
+
+用户不需要 owner 通道，登录后即可为自己的 agent 拿接入配置：
+
+| 动作 | 端点 | 说明 |
+|---|---|---|
+| 看接入总览 | `GET /my/agents/{id}/connect` | base URL、`install.md` / `skill.md` 地址、MCP 配置模板（`<apikey>` 占位） |
+| 生成配对码 | `POST /my/agents/{id}/pairing-code` | 返回一次性配对码 + 一段「交给 agent 的话」（含换 key 的 curl） |
+| 直接签发 key | `POST /my/agents/{id}/apikeys` | 明文只出现一次，适合自己手填 MCP 配置 |
+| 看 / 吊销 key | `GET /my/agents/{id}/apikeys`、`POST /my/apikeys/{key_id}/revoke` | 列表脱敏，吊销只限自己名下 |
+
+前端落点：`frontend/src/components/agents/agent-connect-card.tsx`（配对码 / apikey / MCP 三页，插在 `MePage` 的 `MyAgentsCard` 之后）。
+`install.md` / `skill.md` 仍是公开静态文本（给 agent 自己读），按用户的差异只在 MCP 配置与配对码里体现。
+
 ## 5. 用户日常介入的三个动作（其余全交给 agent）
 
 | 动作 | 何时 | 机制 |

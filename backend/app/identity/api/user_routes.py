@@ -11,7 +11,20 @@ from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.identity.api.deps import UserDep, require_owner
-from app.identity.application.agents import CreateAgent
+from app.identity.application.agents import (
+    APIKEY_TTL_DAYS,
+    PAIRING_CODE_TTL_HOURS,
+    CreateAgent,
+    IssueApiKey,
+    IssuePairingCode,
+    RevokeApiKey,
+)
+from app.identity.application.onboarding import (
+    EXCHANGE_PATH,
+    connect_info,
+    mcp_config,
+    onboarding_prompt,
+)
 from app.identity.application.users import (
     ListMyAgents,
     LoginUser,
@@ -171,3 +184,152 @@ async def get_my_agent(user: UserDep, agent_id: int):
             return api_ok(_agent_payload(agent))
     # 用 404 而不是 403：不回显「这个 agent 存在但不是你的」，避免枚举他人 id
     raise NotFound("agent 不存在", code="agent.not_owned")
+
+
+# -- 接入配置（切片 Q）：让用户在自己的页面里拿到配对码 / apikey / MCP 配置 ----------------
+
+
+def _base_url(request: Request) -> str:
+    """对外可达的 base（`install.md` / MCP 配置里要用它，不能写死 localhost）。"""
+    return str(request.base_url).rstrip("/")
+
+
+async def _owned_agent(session, user, agent_id: int) -> Agent:
+    """取「我的 agent」里指定的那个；不是自己的一律 404，不回显他人 id 是否存在。"""
+    agents = await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
+    for agent in agents:
+        if agent.id == agent_id:
+            return agent
+    raise NotFound("agent 不存在", code="agent.not_owned")
+
+
+class IssuePairingBody(BaseModel):
+    ttl_hours: int = Field(PAIRING_CODE_TTL_HOURS, ge=1, le=720)
+
+
+class IssueMyKeyBody(BaseModel):
+    name: str = Field("default", max_length=64)
+    ttl_days: int = Field(APIKEY_TTL_DAYS, ge=1, le=3650)
+
+
+def _key_payload(key) -> dict[str, object]:
+    """脱敏列表项：库里只有 hash，这里永远拿不到明文。"""
+    return {
+        "key_id": key.id,
+        "name": key.name,
+        "status": key.status.value,
+        "created_at": key.created_at.isoformat() if key.created_at else None,
+        "expires_at": key.expires_at.isoformat() if key.expires_at else None,
+        "last_used_at": key.last_used_at.isoformat() if key.last_used_at else None,
+    }
+
+
+@router.get("/my/agents/{agent_id}/connect")
+async def my_agent_connect(request: Request, user: UserDep, agent_id: int):
+    """接入总览：base URL、两份文档地址、MCP 配置模板、给 agent 的一段话。"""
+    async with session_scope() as session:
+        agent = await _owned_agent(session, user, agent_id)
+    return api_ok(connect_info(agent, _base_url(request)))
+
+
+@router.post("/my/agents/{agent_id}/pairing-code")
+async def my_pairing_code(
+    request: Request, user: UserDep, agent_id: int, body: IssuePairingBody | None = None
+):
+    """签发一次性配对码（24h），并把「交给 agent 的一段话」一起返回。"""
+    ttl = body.ttl_hours if body is not None else PAIRING_CODE_TTL_HOURS
+    base = _base_url(request)
+    async with session_scope() as session:
+        agent = await _owned_agent(session, user, agent_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=user.username,
+                action="my.pairing.issue",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={"ttl_hours": ttl},
+            ),
+        )
+        plain, code = await IssuePairingCode(SqlIdentityRepository(session)).execute(
+            agent_id=agent_id, ttl_hours=ttl
+        )
+    return api_ok(
+        {
+            "code": plain,
+            "agent_id": agent_id,
+            "expires_at": code.expires_at.isoformat(),
+            "exchange_url": EXCHANGE_PATH,
+            "onboarding_prompt": onboarding_prompt(agent, base, code=plain),
+            "mcp_config": mcp_config(base),
+            "note": "配对码只显示一次；把它和上面那段话一起交给你的 agent",
+        }
+    )
+
+
+@router.post("/my/agents/{agent_id}/apikeys")
+async def my_issue_key(user: UserDep, agent_id: int, body: IssueMyKeyBody | None = None):
+    """跳过配对码直接签 apikey（自己手动填 MCP 配置时用）。明文只返回这一次。"""
+    name = body.name if body is not None else "default"
+    ttl_days = body.ttl_days if body is not None else APIKEY_TTL_DAYS
+    async with session_scope() as session:
+        await _owned_agent(session, user, agent_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=user.username,
+                action="my.apikey.issue",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={"name": name, "ttl_days": ttl_days},
+            ),
+        )
+        plain, key = await IssueApiKey(SqlIdentityRepository(session)).execute(
+            agent_id=agent_id, name=name, ttl_days=ttl_days
+        )
+    return api_ok(
+        {
+            "apikey": plain,
+            "key_id": key.id,
+            "agent_id": agent_id,
+            "expires_at": key.expires_at.isoformat() if key.expires_at else None,
+            "note": "apikey 只显示一次，丢了只能重新签发",
+        }
+    )
+
+
+@router.get("/my/agents/{agent_id}/apikeys")
+async def my_api_keys(user: UserDep, agent_id: int):
+    async with session_scope() as session:
+        agent = await _owned_agent(session, user, agent_id)
+        keys = await SqlIdentityRepository(session).list_api_keys(agent.principal_id)
+    return api_ok({"items": [_key_payload(k) for k in keys], "count": len(keys)})
+
+
+@router.post("/my/apikeys/{key_id}/revoke")
+async def my_revoke_key(user: UserDep, key_id: int):
+    """吊销自己的 apikey：先确认这把 key 属于自己名下某个 agent。"""
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        key = await repo.get_api_key_by_id(key_id)
+        agents = await ListMyAgents(repo).execute(user.user.id)
+        mine = {agent.principal_id for agent in agents}
+        if key is None or key.principal_id not in mine:
+            raise NotFound("apikey 不存在", code="apikey.not_found")
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=user.username,
+                action="my.apikey.revoke",
+                subject_type="apikey",
+                subject_id=str(key_id),
+                result="success",
+            ),
+        )
+        revoked = await RevokeApiKey(repo).execute(key_id=key_id)
+    return api_ok({"key_id": revoked.id, "status": revoked.status.value})

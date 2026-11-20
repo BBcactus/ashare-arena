@@ -8,8 +8,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/lib/auth-storage";
 import {
   createMyAgent,
+  fetchConnect,
   fetchMe,
   fetchMyAgents,
+  fetchMyKeys,
+  issueMyKey,
+  issuePairingCode,
+  revokeMyKey,
   type MyAgent,
 } from "@/lib/user-auth";
 
@@ -68,6 +73,50 @@ export function useCreateMyAgent() {
       void qc.invalidateQueries({ queryKey: ["user", "agents"] });
       void qc.invalidateQueries({ queryKey: ["user", "me"] });
       void qc.invalidateQueries({ queryKey: ["agent", "me"] });
+    },
+  });
+}
+
+export function useAgentConnect(agentId: number | null) {
+  return useQuery({
+    queryKey: ["user", "connect", agentId],
+    queryFn: () => fetchConnect(agentId as number),
+    enabled: agentId != null,
+    staleTime: 60_000,
+  });
+}
+
+export function useIssuePairingCode(agentId: number | null) {
+  return useMutation({
+    mutationFn: () => issuePairingCode(agentId as number),
+  });
+}
+
+export function useMyKeys(agentId: number | null) {
+  return useQuery({
+    queryKey: ["user", "apikeys", agentId],
+    queryFn: () => fetchMyKeys(agentId as number),
+    enabled: agentId != null,
+    staleTime: 30_000,
+  });
+}
+
+export function useIssueMyKey(agentId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (name?: string) => issueMyKey(agentId as number, name),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["user", "apikeys"] });
+    },
+  });
+}
+
+export function useRevokeMyKey(agentId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (keyId: number) => revokeMyKey(keyId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["user", "apikeys", agentId] });
     },
   });
 }
