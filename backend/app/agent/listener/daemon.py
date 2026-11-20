@@ -307,6 +307,8 @@ class Listener:
             timeout=self.config.run_timeout,
             on_line=on_line,
         )
+        if message_id is not None:
+            await self.client.finish_message(message_id)
         if not streamed and result.stdout.strip():
             # 没流式（比如 CLI 不逐行输出）：退回一次性发送
             await self.client.say(result.stdout.strip()[:4000])

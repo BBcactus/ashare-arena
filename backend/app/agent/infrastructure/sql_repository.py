@@ -419,6 +419,8 @@ class SqlAgentRepository:
         meta = dict(row.meta or {})
         meta["streaming"] = False
         row.meta = meta
+        # 占位符 `…` 只是为了让消息先存在，收尾时去掉
+        row.content = row.content.lstrip("…").lstrip()
         await self.session.flush()
         return _chat(row)
 

@@ -70,6 +70,12 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 单个增量丢了不影响收尾
             return
 
+    async def finish_message(self, message_id: int) -> None:
+        try:
+            await self._post(f"/chat/messages/{message_id}/finish", {})
+        except Exception:  # noqa: BLE001 - 收尾失败不影响主流程
+            return
+
     async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(self._url(path), json=body, headers=self._headers)

@@ -40,7 +40,8 @@ function MessageRow({ message }: { message: ChatMessage }) {
   }
 
   const streaming = message.role === "agent" && (message.meta as { streaming?: boolean })?.streaming;
-  const hasText = message.content.trim().length > 0 && message.content.trim() !== "…";
+  const visible = message.content.replace(/^…/, "").trim();
+  const hasText = visible.length > 0;
   return (
     <div className={cn("flex gap-2", isUser ? "flex-row-reverse" : "flex-row")}>
       <span
@@ -86,7 +87,7 @@ function MessageRow({ message }: { message: ChatMessage }) {
             </div>
           ) : (
             <>
-              <Markdown className="markdown">{message.content}</Markdown>
+              <Markdown className="markdown">{visible}</Markdown>
               {streaming ? (
                 <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-emerald-500 align-middle" />
               ) : null}

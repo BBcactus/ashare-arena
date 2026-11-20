@@ -507,6 +507,17 @@ async def append_chat_chunk(message_id: int, body: ChatChunkBody, identity: Agen
     return ok(fact=row.to_payload(), evidence="chat_message 增量追加")
 
 
+@router.post("/chat/messages/{message_id}/finish")
+async def finish_chat_stream(message_id: int, identity: AgentIdentityDep):
+    """流式收尾：清 streaming 标记并去掉占位符。"""
+    async with session_scope() as session:
+        row = await SqlAgentRepository(session).finish_chat_stream(message_id)
+        if row is None:
+            raise NotFound("消息不存在", code="chat.message_not_found")
+        await session.commit()
+    return ok(fact=row.to_payload(), evidence="chat_message 流式收尾")
+
+
 @router.get("/chat/stream")
 def stream_chat_messages(
     identity: AgentIdentityDep,
