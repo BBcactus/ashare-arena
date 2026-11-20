@@ -23,7 +23,7 @@ from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc
 
 # `wake.done` 超时 5 分钟系统代关（agent-bridge §5）
-WAKE_TIMEOUT_SECONDS = 300
+WAKE_TIMEOUT_SECONDS = 960
 # 失败重试退避：5s / 30s / 2min，3 次后进死信（agent-bridge §5）
 RETRY_BACKOFF_SECONDS = (5, 30, 120)
 MAX_ATTEMPTS = len(RETRY_BACKOFF_SECONDS) + 1

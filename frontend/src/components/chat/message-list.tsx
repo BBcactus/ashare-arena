@@ -39,6 +39,8 @@ function MessageRow({ message }: { message: ChatMessage }) {
     );
   }
 
+  const streaming = message.role === "agent" && (message.meta as { streaming?: boolean })?.streaming;
+  const hasText = message.content.trim().length > 0 && message.content.trim() !== "…";
   return (
     <div className={cn("flex gap-2", isUser ? "flex-row-reverse" : "flex-row")}>
       <span
@@ -60,6 +62,7 @@ function MessageRow({ message }: { message: ChatMessage }) {
       >
         <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
           <span>{ROLE_LABEL[message.role]}</span>
+          {streaming ? <span className="text-emerald-600">正在输出</span> : null}
           <span>{formatTime(message.created_at)}</span>
         </div>
         <div
@@ -74,8 +77,20 @@ function MessageRow({ message }: { message: ChatMessage }) {
             <div className="text-sm break-words whitespace-pre-wrap">
               {message.content}
             </div>
+          ) : streaming && !hasText ? (
+            <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
+              <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
+              <span className="size-1.5 animate-pulse rounded-full bg-emerald-500 [animation-delay:150ms]" />
+              <span className="size-1.5 animate-pulse rounded-full bg-emerald-500 [animation-delay:300ms]" />
+              <span className="ml-1">思考中…</span>
+            </div>
           ) : (
-            <Markdown className="markdown">{message.content}</Markdown>
+            <>
+              <Markdown className="markdown">{message.content}</Markdown>
+              {streaming ? (
+                <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-emerald-500 align-middle" />
+              ) : null}
+            </>
           )}
         </div>
       </div>

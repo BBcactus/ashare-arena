@@ -58,7 +58,9 @@ class ArenaClient:
                 "/chat/messages/agent",
                 {"content": content, "meta": {"streaming": True, "seq": 0}},
             )
-            return int((data.get("fact") or {}).get("message", {}).get("id") or 0) or None
+            fact = data.get("fact") or {}
+            mid = fact.get("id") or (fact.get("message") or {}).get("id")
+            return int(mid or 0) or None
         except Exception:  # noqa: BLE001 - 流式失败要能退回一次性发送
             return None
 

@@ -24,7 +24,7 @@ function fmtCapital(value: number): string {
 }
 
 /** 对话页头：agent 身份 + 授权边界（mandate 由用户定，agent 无权改）。 */
-export function ChatHeader({ me }: { me: AgentMe }) {
+export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
   const active = me.status === "active";
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-3">
@@ -40,6 +40,15 @@ export function ChatHeader({ me }: { me: AgentMe }) {
                 className={cn("size-3", active ? "text-emerald-600" : "")}
               />
               {STATUS_LABEL[me.status]}
+            </Badge>
+            <Badge variant="outline" className="gap-1">
+              <span
+                className={cn(
+                  "size-2 rounded-full",
+                  online ? "bg-emerald-500" : "bg-muted-foreground/40",
+                )}
+              />
+              {online ? "在线" : "离线"}
             </Badge>
             <Badge variant="outline">{me.auto_level}</Badge>
           </div>

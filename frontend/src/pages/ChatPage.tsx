@@ -26,7 +26,7 @@ import {
 } from "@/lib/agent-queries";
 import { ErrorState } from "@/components/market/data-state";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { useCreateMyAgent } from "@/lib/user-queries";
+import { useCreateMyAgent, useMyAgents } from "@/lib/user-queries";
 
 /** 首次接入：账号下还没有 agent 时引导创建（建在「我的」名下，别的账号看不到）。 */
 function OnboardingCard({
@@ -94,6 +94,10 @@ GET /api/v1/skill.md     # 工具清单与调用约定`}
 
 export function ChatPage() {
   const me = useAgentMe();
+  const myAgents = useMyAgents();
+  const online = Boolean(
+    myAgents.data?.items?.find((a) => a.agent_id === me.data?.agent_id)?.online,
+  );
   const messages = useChatMessages(200);
   const activity = useAgentActivity(50);
   const send = useSendDirective();
@@ -122,7 +126,7 @@ export function ChatPage() {
 
   return (
     <Card className="flex h-[calc(100dvh-7.5rem)] min-h-[480px] flex-col overflow-hidden">
-      <ChatHeader me={me.data} />
+      <ChatHeader me={me.data} online={online} />
 
       <Tabs defaultValue="chat" className="flex min-h-0 flex-1 flex-col">
         <div className="flex items-center gap-2 border-b px-3 py-2">

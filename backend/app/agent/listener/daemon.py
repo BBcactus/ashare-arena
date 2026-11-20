@@ -175,12 +175,17 @@ class Listener:
     # -- 主循环 ---------------------------------------------------------
 
     async def _greet(self) -> None:
-        """上线先往会话里发一句，用户才知道 listener 真的连上了。"""
+        """首次连接才打招呼（之后靠心跳与在线圆点表示状态，不再刷屏）。"""
+        marker = self.config.workdir / ".greeted"
+        if marker.exists():
+            return
         preset = self.config.cli
         await self.client.say(
             f"listener 已连接（cli={preset}），在线后每 30s 心跳；"
             "平台事件会把我唤醒，权限 held（只看/记/排），owner 指令才是 full。"
         )
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1", encoding="utf-8")
 
     async def _heartbeat_loop(self) -> None:
         """每 30s 报一次在线（服务端 90s 内没心跳算离线）。"""
