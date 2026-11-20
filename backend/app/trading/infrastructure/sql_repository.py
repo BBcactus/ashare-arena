@@ -14,6 +14,9 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.audit.records import AuditRecord
+from app.shared.events.application.publish import PublishEvent
+from app.shared.events.domain.models import NewEvent
+from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
@@ -451,6 +454,13 @@ class SqlTradingRepository:
         )
 
     # ------------------------------------------------------------------ 事务
+
+    async def emit(self, event: NewEvent) -> bool:
+        """在成交事务里投事件（不 commit，由调用方收口）。"""
+        receipt = await PublishEvent(SqlEventStore(self.session)).execute(
+            event, commit=False
+        )
+        return receipt.created
 
     async def commit(self) -> None:
         await self.session.commit()

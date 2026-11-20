@@ -92,7 +92,14 @@ class PublishEvent:
 
     store: EventStorePort
 
-    async def execute(self, event: NewEvent, *, now: datetime | None = None) -> PublishReceipt:
+    async def execute(
+        self,
+        event: NewEvent,
+        *,
+        now: datetime | None = None,
+        commit: bool = True,
+    ) -> PublishReceipt:
+        """发布一条事件。`commit=False` 用于「调用方自己管事务」的场景（如撮合成交同事务投事件）。"""
         now = now or now_utc()
         if not event.type:
             raise InvalidArgument("事件 type 必填")
@@ -120,7 +127,8 @@ class PublishEvent:
         )
         if not created:
             # 幂等命中：同 dedupe_key 已经发过，不再入队
-            await self.store.commit()
+            if commit:
+                await self.store.commit()
             return PublishReceipt(event=record, created=False, woken_agents=[], skipped_agents=[])
 
         policies = await self.store.list_policies()
@@ -164,7 +172,8 @@ class PublishEvent:
                 woken.append(policy.agent_id)
             else:
                 skipped.append(policy.agent_id)
-        await self.store.commit()
+        if commit:
+            await self.store.commit()
         return PublishReceipt(
             event=record, created=True, woken_agents=woken, skipped_agents=skipped
         )

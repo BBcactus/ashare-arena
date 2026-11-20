@@ -32,6 +32,7 @@ from app.shared.kernel.trading_rules import (
     validate_buy_qty,
     validate_sell_qty,
 )
+from app.trading.application.events import order_event
 from app.trading.domain.matching import check_price
 from app.trading.domain.models import (
     Account,
@@ -388,6 +389,9 @@ async def cancel_order(
     if reason:
         order.reason = f"{order.reason} | 撤单：{reason}" if order.reason else f"撤单：{reason}"
     await repo.save_order(order)
+    event = order_event(order, as_of=now, reason=reason or None)
+    if event is not None:
+        await repo.emit(event)
 
     await _audit(
         repo,

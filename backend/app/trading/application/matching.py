@@ -29,6 +29,7 @@ from app.shared.kernel.time import (
     trade_date_of,
 )
 from app.shared.kernel.trading_rules import Side
+from app.trading.application.events import order_event
 from app.trading.domain.matching import MatchPlan, book_gap, fee_delta, plan_fills
 from app.trading.domain.models import (
     Account,
@@ -275,6 +276,7 @@ class OrderMatcher:
         assert position is not None
 
         prior_amount = order.filled_amount
+        last_trade: Trade | None = None
         for fill in plan.fills:
             fee = fee_delta(order.side, prior_amount, fill.amount)
             amount = money(fill.amount)
@@ -317,19 +319,18 @@ class OrderMatcher:
             order.filled_amount = money(prior_amount + amount)
             prior_amount = order.filled_amount
 
-            await repo.add_trade(
-                Trade(
-                    order_id=order.id or 0,
-                    account_id=account.id,
-                    code=order.code,
-                    side=order.side,
-                    price=fill.price,
-                    qty=fill.qty,
-                    amount=amount,
-                    fee=fee,
-                    traded_at=now,
-                )
+            last_trade = Trade(
+                order_id=order.id or 0,
+                account_id=account.id,
+                code=order.code,
+                side=order.side,
+                price=fill.price,
+                qty=fill.qty,
+                amount=amount,
+                fee=fee,
+                traded_at=now,
             )
+            await repo.add_trade(last_trade)
             await repo.add_ledger(
                 LedgerEntry(
                     account_id=account.id,
@@ -372,6 +373,10 @@ class OrderMatcher:
         await repo.save_account(account)
         await repo.save_position(position)
         await repo.save_order(order)
+        # 成交事实回灌事件中枢（与成交同事务：不会出现「有成交没事件」）
+        event = order_event(order, as_of=now, trade=last_trade)
+        if event is not None:
+            await repo.emit(event)
 
     # ---------------- T+1 ----------------
     async def _roll_t1(self, now: datetime) -> None:

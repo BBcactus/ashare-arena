@@ -38,6 +38,7 @@ class FakeRepo:
         self.positions: dict[tuple[int, str], Position] = {}
         self.orders: dict[int, Order] = {}
         self.trades: list = []
+        self.events: list = []
         self.ledger: list = []
         self.audits: list = []
         self.rolls: dict[tuple[int, date], T1Roll] = {}
@@ -136,6 +137,11 @@ class FakeRepo:
 
     async def add_audit(self, record) -> None:
         self.audits.append(record)
+
+    async def emit(self, event) -> bool:
+        """事件回灌：测试里只记录，不连事件中枢。"""
+        self.events.append(event)
+        return True
 
     async def commit(self) -> None:
         self.commits += 1

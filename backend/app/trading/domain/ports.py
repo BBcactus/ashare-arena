@@ -9,6 +9,7 @@ from datetime import date
 from typing import Protocol
 
 from app.shared.audit.records import AuditRecord
+from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.models import (
     Account,
@@ -110,6 +111,10 @@ class TradingRepository(Protocol):
     async def add_audit(self, record: AuditRecord) -> None: ...
 
     # 事务
+    async def emit(self, event: NewEvent) -> bool:
+        """同一事务里投一条事件（成交/撤单回灌），返回是否新建（dedupe 命中返回 False）。"""
+        ...
+
     async def commit(self) -> None: ...
 
     async def rollback(self) -> None: ...

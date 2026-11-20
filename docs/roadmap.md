@@ -112,6 +112,16 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：交易事件回灌（切片 J，2026-11-20）
+
+> 闭环的第三只脚。下单只是排队，成交由 matcher 异步完成——没有事件，agent 只能轮询券商状态，等于「下了单不知道成没成」。
+
+- **翻译层**：`app/trading/application/events.py::order_event()` —— `filled`→`trading.order_filled`、`partial`→`order_partial`、`cancelled`→`order_cancelled`；`submitted` 不发；载荷含 `order_id/status/filled_qty/avg_price/last_trade{fee}`；dedupe `order:{id}:{status}:{filled_qty}`。
+- **同事务**：`TradingRepository.emit(event)` 端口由 `SqlTradingRepository` 实现（内部 `PublishEvent(SqlEventStore(session)).execute(..., commit=False)`）；`PublishEvent.execute` 新增 `commit=False` 供调用方收口事务——**「有成交没事件」在结构上不可能发生**。
+- **接入点**：`OrderMatcher._settle()` 落完四表后投一次（带最后一笔 `Trade`）；`cancel_order()` 置 `cancelled` 后投一次（带撤单理由）。
+- **验证**：`pytest` **232 passed**（新增 `tests/test_trading_events.py` 4 例：submitted 不发、filled 映射与载荷、逐档 dedupe 不同、撤单不带编造均价）；真库冒烟——`POST /order` → `POST /order/11/cancel` 产出 `trading.order_cancelled`（severity 2，`note=smoke-cancel`）并给 agent 2 入队优先级 2 的唤醒；`MATCHER_FORCE_SESSION=true` 下 `600000` 11.00 买单立即成交，产出 `trading.order_filled`（severity 1，`avg_price=10.87`、`last_trade.fee=5.01`、`trace_id` 贯穿）。
+- **与规范的差距**：`trading.order_rejected` 未发（风控拒单抛异常、事务回滚，要发得另开事务或在审计后补发）；成交事件没带 `contest_id`（比赛内成交无法按赛事过滤）；`trading.t1_missed` 只在 T+1 漏跑时记日志，未转事件。
+
 ### ✅ 已落地：对话页活动流（切片 I，2026-11-20）
 
 > 对话只有「我说它答」，看不到 agent 自己干了什么。活动流把 run_record / note / plan / agenda 合成一条时间线，owner 一眼看到「它被什么唤醒、醒来做了什么」。
