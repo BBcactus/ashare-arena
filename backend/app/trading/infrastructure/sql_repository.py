@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +33,7 @@ from app.trading.domain.kill_switch import (
 )
 from app.trading.domain.models import (
     Account,
+    AccountBinding,
     LedgerEntry,
     LedgerType,
     Order,
@@ -43,6 +44,7 @@ from app.trading.domain.models import (
     Trade,
 )
 from app.trading.infrastructure.models import (
+    AgentAccountBinding,
     CapitalAccount,
     OmsLedger,
     OmsOrder,
@@ -100,6 +102,21 @@ def _position(row: OmsPosition) -> Position:
         frozen_qty=row.frozen_qty,
         cost_price=row.cost_price,
         last_price=row.last_price,
+    )
+
+
+def _binding(row: AgentAccountBinding) -> AccountBinding:
+    return AccountBinding(
+        id=row.id,
+        agent_id=row.agent_id,
+        account_id=row.account_id,
+        owner_user_id=row.owner_user_id,
+        is_default=row.is_default,
+        source=row.source or "user",
+        created_by=row.created_by or "",
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        revoked_at=row.revoked_at,
     )
 
 
@@ -175,6 +192,90 @@ class SqlTradingRepository:
     async def list_accounts(self) -> list[Account]:
         rows = (await self.session.execute(select(CapitalAccount))).scalars().all()
         return [_account(row) for row in rows]
+
+    async def list_accounts_by_principal(self, principal_id: int) -> list[Account]:
+        stmt = (
+            select(CapitalAccount)
+            .where(CapitalAccount.principal_id == principal_id)
+            .order_by(CapitalAccount.id)
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_account(r) for r in rows]
+
+    # -------------------------------------------------------------- 账户绑定
+
+    async def list_bindings_by_agent(
+        self, agent_id: int, *, active_only: bool = True
+    ) -> list[AccountBinding]:
+        stmt = select(AgentAccountBinding).where(AgentAccountBinding.agent_id == agent_id)
+        if active_only:
+            stmt = stmt.where(AgentAccountBinding.revoked_at.is_(None))
+        stmt = stmt.order_by(
+            AgentAccountBinding.is_default.desc(),
+            AgentAccountBinding.created_at.desc(),
+            AgentAccountBinding.id.desc(),
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_binding(r) for r in rows]
+
+    async def list_bindings_by_account(
+        self, account_id: int, *, active_only: bool = True
+    ) -> list[AccountBinding]:
+        stmt = select(AgentAccountBinding).where(AgentAccountBinding.account_id == account_id)
+        if active_only:
+            stmt = stmt.where(AgentAccountBinding.revoked_at.is_(None))
+        rows = (await self.session.execute(stmt.order_by(AgentAccountBinding.id))).scalars().all()
+        return [_binding(r) for r in rows]
+
+    async def get_binding(
+        self, agent_id: int, account_id: int, *, active_only: bool = True
+    ) -> AccountBinding | None:
+        stmt = select(AgentAccountBinding).where(
+            AgentAccountBinding.agent_id == agent_id,
+            AgentAccountBinding.account_id == account_id,
+        )
+        if active_only:
+            stmt = stmt.where(AgentAccountBinding.revoked_at.is_(None))
+        row = (await self.session.execute(stmt.limit(1))).scalar_one_or_none()
+        return _binding(row) if row else None
+
+    async def add_binding(self, binding: AccountBinding) -> AccountBinding:
+        row = AgentAccountBinding(
+            agent_id=binding.agent_id,
+            account_id=binding.account_id,
+            owner_user_id=binding.owner_user_id,
+            is_default=binding.is_default,
+            source=binding.source,
+            created_by=binding.created_by,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _binding(row)
+
+    async def save_binding(self, binding: AccountBinding) -> None:
+        row = await self.session.get(AgentAccountBinding, binding.id)
+        if row is None:
+            return
+        row.is_default = binding.is_default
+        row.revoked_at = binding.revoked_at
+        row.source = binding.source
+        await self.session.flush()
+
+    async def clear_default_binding(
+        self, agent_id: int, *, except_binding_id: int | None = None
+    ) -> None:
+        stmt = (
+            update(AgentAccountBinding)
+            .where(
+                AgentAccountBinding.agent_id == agent_id,
+                AgentAccountBinding.revoked_at.is_(None),
+                AgentAccountBinding.is_default.is_(True),
+            )
+            .values(is_default=False, updated_at=func.now())
+        )
+        if except_binding_id is not None:
+            stmt = stmt.where(AgentAccountBinding.id != except_binding_id)
+        await self.session.execute(stmt)
 
     async def save_account(self, account: Account) -> None:
         row = await self.session.get(CapitalAccount, account.id)

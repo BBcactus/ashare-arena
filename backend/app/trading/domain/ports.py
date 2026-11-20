@@ -16,6 +16,7 @@ from app.trading.domain.kill_switch import KillSwitch
 from app.trading.domain.mandate import AgentProfile
 from app.trading.domain.models import (
     Account,
+    AccountBinding,
     BookView,
     LedgerEntry,
     Order,
@@ -65,6 +66,29 @@ class TradingRepository(Protocol):
     async def save_account(self, account: Account) -> None: ...
 
     async def add_account(self, account: Account) -> Account: ...
+
+    # 账户绑定（agent ↔ account）：授权叠加层，不动 `capital_account.principal_id`
+    async def list_bindings_by_agent(
+        self, agent_id: int, *, active_only: bool = True
+    ) -> list[AccountBinding]: ...
+
+    async def list_bindings_by_account(
+        self, account_id: int, *, active_only: bool = True
+    ) -> list[AccountBinding]: ...
+
+    async def get_binding(
+        self, agent_id: int, account_id: int, *, active_only: bool = True
+    ) -> AccountBinding | None: ...
+
+    async def add_binding(self, binding: AccountBinding) -> AccountBinding: ...
+
+    async def save_binding(self, binding: AccountBinding) -> None: ...
+
+    async def clear_default_binding(
+        self, agent_id: int, *, except_binding_id: int | None = None
+    ) -> None: ...
+
+    async def list_accounts_by_principal(self, principal_id: int) -> list[Account]: ...
 
     # 证券
     async def security(self, code: str) -> Security | None: ...

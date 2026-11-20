@@ -358,6 +358,26 @@ day_start_date  date        NULL     -- 基准所属交易日
 > 首次买入惰性补齐；只在「今天还没记过」时写，历史行不回填。
 > 日亏损 = `(day_start_equity − equity) / day_start_equity`，见 `docs/risk-control.md` §三。
 
+### agent_account_binding（agent ↔ 证券账户授权，切片 R 批次 1）
+
+`capital_account.principal_id` 仍是**归属人**；绑定回答「谁在用这个账户」。
+
+| 字段 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | bigint | PK | |
+| agent_id | bigint | not null | 不建跨域 FK（同 `risk_breaker.agent_id`） |
+| account_id | bigint | not null FK→capital_account.id | `ON DELETE RESTRICT` |
+| owner_user_id | bigint | null | 授权发起用户；迁移回填取 `agent.owner_user_id` |
+| is_default | bool | not null default false | 每 agent 至多一个 active 默认 |
+| source | text | not null default 'user' | user / migration / contest / owner |
+| created_by | text | not null default '' | 审计 actor（`user:alice` / `system:migration`） |
+| created_at / updated_at | timestamptz | not null | |
+| revoked_at | timestamptz | null | 软撤销；NULL=active |
+
+约束/索引：`UNIQUE (agent_id, account_id)`；`(agent_id, revoked_at)`、`(account_id, revoked_at)`、`(owner_user_id)`；
+部分唯一索引 `(agent_id) WHERE is_default AND revoked_at IS NULL`。
+迁移 `0c681047121d` 回填「每个 agent 绑其 principal 名下 id 最大的账户（默认）」，复刻旧的 `get_account_by_principal` 行为。
+
 ### risk_breaker（熔断记录，事故态留痕）
 ```
 id                bigint PK

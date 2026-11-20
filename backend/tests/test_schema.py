@@ -64,6 +64,7 @@ EXPECTED_TABLES = {
     "oms_ledger",
     "oms_roll",
     "risk_breaker",
+    "agent_account_binding",
     # identity（身份接入）
     "principal",
     "agent",
@@ -104,6 +105,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "oms_ledger",
     "oms_roll",
     "risk_breaker",
+    "agent_account_binding",
     # identity / agent 表由各自领域管理（无 ingested_at）
     "principal",
     "agent",

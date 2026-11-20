@@ -84,6 +84,43 @@ class Account:
 # --------------------------------------------------------------------------- 持仓
 
 
+@dataclass(frozen=True, slots=True)
+class AccountBinding:
+    """agent ↔ 证券账户的授权关系（`docs/data-model.md` §5）。
+
+    账户归属人仍是 `capital_account.principal_id`；绑定回答的是「谁在用这个账户」。
+    一个账户可以绑多个 agent（共账户），一个 agent 也可以绑多个账户（下单时指定）。
+    `revoked_at` 为软撤销：保留授权历史，重绑同一对时清空即可。
+    """
+
+    agent_id: int
+    account_id: int
+    id: int | None = None
+    owner_user_id: int | None = None
+    is_default: bool = False
+    source: str = "user"
+    created_by: str = ""
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    revoked_at: datetime | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.revoked_at is None
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "binding_id": self.id,
+            "agent_id": self.agent_id,
+            "account_id": self.account_id,
+            "owner_user_id": self.owner_user_id,
+            "is_default": self.is_default,
+            "source": self.source,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "revoked_at": self.revoked_at.isoformat() if self.revoked_at else None,
+        }
+
+
 @dataclass(slots=True)
 class Position:
     account_id: int

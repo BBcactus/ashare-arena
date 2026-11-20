@@ -12,6 +12,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    Boolean,
     Date,
     ForeignKey,
     Index,
@@ -178,6 +179,43 @@ class OmsRoll(Base):
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'done'"))
     skip_reason: Mapped[str | None] = mapped_column(TEXT)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class AgentAccountBinding(Base):
+    """agent ↔ 证券账户授权（`docs/data-model.md` §5）。
+
+    账户归属人仍是 `capital_account.principal_id`；这里回答「谁在用这个账户」。
+    `revoked_at` 为软撤销：保留授权历史，重绑同一对时清空即可。
+    """
+
+    __tablename__ = "agent_account_binding"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "account_id", name="uq_agent_account_binding"),
+        Index("ix_agent_account_binding_agent", "agent_id", "revoked_at"),
+        Index("ix_agent_account_binding_account", "account_id", "revoked_at"),
+        Index("ix_agent_account_binding_owner", "owner_user_id"),
+        Index(
+            "uq_agent_account_binding_default",
+            "agent_id",
+            unique=True,
+            postgresql_where=text("is_default AND revoked_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    account_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("capital_account.id", ondelete="RESTRICT"), nullable=False
+    )
+    owner_user_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'user'"))
+    created_by: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
 
 
 class RiskBreaker(Base):

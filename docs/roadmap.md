@@ -112,6 +112,17 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：账户绑定（切片 R 批次 1，2026-11-20）
+
+agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一个 agent 管多账户」铺底。
+
+- **表**：`agent_account_binding`（软撤销 + `is_default` 部分唯一索引），迁移 `0c681047121d`，回填「每个 agent 绑其 principal 最新账户」。
+- **领域/端口**：`AccountBinding` + 7 个仓储方法。
+- **用例**：`BindAccount`（第一个自动默认、幂等、复活软删）、`UnbindAccount`（撤默认自动晋升）、`SetDefaultAccount`、`ListAgentAccounts`、`CreateAccount`。
+- **API**：`GET/POST /my/accounts`、`GET/POST /my/agents/{id}/accounts`、`DELETE .../{account_id}`、`POST .../{account_id}/default`；审计 `my.account.create`、`my.agent.account.{bind,unbind,default}`。
+- **验证**：`pytest` 341 passed、`ruff` 全绿、`alembic upgrade head` + `check` 干净；真库冒烟——开账户→授权→列表（默认标记正确）。
+- **尚未做（批次 2/3）**：①下单/查询仍按 principal 解析（`resolve_account` 待加 `agent_id/account_id`，回填已保证不炸）；②`oms_order.agent_id` 仍漏写；③巡检仍按 principal 取单个 agent 阈值。口径已定：**账户级熔断 + 触发者归因**，`risk_breaker` 唯一键不扩。
+
 ### ✅ 已落地：用户自助接入配置（切片 Q，2026-11-20）
 
 用户在自己的页面里拿到 agent 的接入物料，不必再要 owner key。

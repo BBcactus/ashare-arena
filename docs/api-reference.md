@@ -44,6 +44,17 @@
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
 
+### 用户通道（账户与绑定）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/my/accounts` | 我的账户（含名下 agent 的账户），带 `bound_agent_ids` |
+| POST | `/my/accounts` | 在本人 principal 下开一个模拟盘账户（`{initial_capital}`） |
+| GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户（含绑定字段） |
+| POST | `/my/agents/{id}/accounts` | 授权账户 `{account_id, is_default}`；重复绑定幂等，第一个自动成默认 |
+| DELETE | `/my/agents/{id}/accounts/{account_id}` | 撤销授权（软删）；撤默认时把剩下最新的提升为默认 |
+| POST | `/my/agents/{id}/accounts/{account_id}/default` | 切换默认账户（同事务清旧默认） |
+
 ### 行情（marketdata，前端「行情」栏）
 
 | 方法 | 路径 | 说明 |

@@ -45,6 +45,7 @@ from app.shared.net import edge
 from app.system.api.routes import router as system_router
 from app.system.application.pulse import PulseEngine
 from app.system.application.scheduler import DataScheduler
+from app.trading.api.binding_routes import router as binding_router
 from app.trading.api.routes import router as trading_router
 from app.trading.application.mandate import record_day_start_equity
 from app.trading.infrastructure.container import TradingContainer
@@ -174,6 +175,7 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
 app.include_router(market_router)
 app.include_router(system_router)
 app.include_router(trading_router)
+app.include_router(binding_router)
 app.include_router(events_router)
 app.include_router(identity_router)
 app.include_router(user_router)
