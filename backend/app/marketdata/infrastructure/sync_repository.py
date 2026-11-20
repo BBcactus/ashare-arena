@@ -325,6 +325,14 @@ class SqlSyncRepository:
         result = await self._session.execute(stmt.order_by(SectorDaily.board_code))
         return [row[0] for row in result.all()]
 
+    async def list_sector_flow_latest(self) -> dict[str, date]:
+        """每板块已落库的最新资金流交易日（一次查询，判断哪些板块已回填到最新）。"""
+        stmt = select(
+            SectorFlowDaily.board_code, func.max(SectorFlowDaily.trade_date)
+        ).group_by(SectorFlowDaily.board_code)
+        result = await self._session.execute(stmt)
+        return {row[0]: row[1] for row in result.all()}
+
     async def replace_lhb(
         self,
         trade_date,

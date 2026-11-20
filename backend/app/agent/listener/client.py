@@ -51,6 +51,23 @@ class ArenaClient:
             raise ArenaError(str(payload.get("message") or "平台返回错误"))
         return payload.get("data") or {}
 
+    async def start_message(self, content: str) -> int | None:
+        """开一条 agent 消息（streaming 标记），返回 message_id。"""
+        try:
+            data = await self._post(
+                "/chat/messages/agent",
+                {"content": content, "meta": {"streaming": True, "seq": 0}},
+            )
+            return int((data.get("fact") or {}).get("message", {}).get("id") or 0) or None
+        except Exception:  # noqa: BLE001 - 流式失败要能退回一次性发送
+            return None
+
+    async def chunk(self, message_id: int, delta: str) -> None:
+        try:
+            await self._post(f"/chat/messages/{message_id}/chunk", {"delta": delta})
+        except Exception:  # noqa: BLE001 - 单个增量丢了不影响收尾
+            return
+
     async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(self._url(path), json=body, headers=self._headers)

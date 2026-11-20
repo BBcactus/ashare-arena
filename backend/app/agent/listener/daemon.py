@@ -19,7 +19,7 @@ from typing import Any
 
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.prompt import WakeContext, build_prompt
-from app.agent.listener.runner import PRESETS, CliPreset, run_cli
+from app.agent.listener.runner import PRESETS, CliPreset, run_cli_streaming
 
 logger = logging.getLogger(__name__)
 
@@ -284,13 +284,27 @@ class Listener:
             ctx.origin,
             ctx.access,
         )
-        result = await run_cli(
+        # 流式：先开一条 agent 消息，CLI 每吐一行就往回追加；失败则退回一次性发送
+        message_id = await self.client.start_message("…")
+        streamed: list[str] = []
+
+        async def on_line(delta: str) -> None:
+            if not delta.strip() or message_id is None:
+                return
+            streamed.append(delta)
+            await self.client.chunk(message_id, delta)
+
+        result = await run_cli_streaming(
             self.config.preset,
             prompt,
             cwd=session_dir,
             env=env,
             timeout=self.config.run_timeout,
+            on_line=on_line,
         )
+        if not streamed and result.stdout.strip():
+            # 没流式（比如 CLI 不逐行输出）：退回一次性发送
+            await self.client.say(result.stdout.strip()[:4000])
         (session_dir / "stdout.log").write_text(result.stdout, encoding="utf-8")
         (session_dir / "stderr.log").write_text(result.stderr, encoding="utf-8")
 

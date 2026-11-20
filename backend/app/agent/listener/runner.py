@@ -9,7 +9,7 @@ import asyncio
 import os
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -112,3 +112,79 @@ async def run_cli(
         duration_s=time.monotonic() - started,
         timed_out=timed_out,
     )
+
+
+async def run_cli_streaming(
+    preset: CliPreset,
+    prompt: str,
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout: float = DEFAULT_RUN_TIMEOUT_SECONDS,
+    on_line: Callable[[str], Awaitable[None]] | None = None,
+) -> RunResult:
+    """同 `run_cli`，但逐行把 stdout 交给 `on_line`（流式回传用）。
+
+    CLI 输出 JSON 行时只取其中的文本增量（`delta`/`text`/`content`），否则原文透传。
+    """
+    started = time.monotonic()
+    merged_env = {**os.environ, **(env or {})}
+    chunks: list[str] = []
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *preset.command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(cwd),
+            env=merged_env,
+        )
+    except FileNotFoundError:
+        return RunResult(exit_code=127, stdout="", stderr=f"命令不存在：{preset.command[0]}", duration_s=0.0)
+
+    async def pump() -> None:
+        assert process.stdout is not None
+        while True:
+            raw = await process.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", "replace")
+            chunks.append(line)
+            if on_line is not None:
+                await on_line(_delta_of(line))
+
+    try:
+        assert process.stdin is not None
+        process.stdin.write(prompt.encode("utf-8"))
+        await process.stdin.drain()
+        process.stdin.close()
+        await asyncio.wait_for(asyncio.gather(pump(), process.wait()), timeout=timeout)
+        timed_out = False
+    except TimeoutError:
+        process.kill()
+        timed_out = True
+    stderr = (await process.stderr.read()).decode("utf-8", "replace") if process.stderr else ""
+    return RunResult(
+        exit_code=process.returncode or 0,
+        stdout="".join(chunks),
+        stderr=stderr,
+        duration_s=time.monotonic() - started,
+        timed_out=timed_out,
+    )
+
+
+def _delta_of(line: str) -> str:
+    """从 CLI 的一行里抠出可显示的增量。"""
+    import json as _json
+
+    text = line.strip()
+    if text.startswith("{"):
+        try:
+            obj = _json.loads(text)
+        except ValueError:
+            return line
+        for key in ("delta", "text", "content", "message"):
+            value = obj.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return line

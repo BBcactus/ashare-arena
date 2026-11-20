@@ -32,14 +32,18 @@ class _SnapPort:
 
 
 class _Repo:
-    def __init__(self, codes):
+    def __init__(self, codes, latest=None):
         self._codes = codes
+        self.latest = latest or {}
         self.flows: dict[str, int] = {}
         self.members: dict[str, list[str]] = {}
         self.commits = 0
 
     async def list_sector_codes(self, kind=None):
         return list(self._codes)
+
+    async def list_sector_flow_latest(self):
+        return dict(self.latest)
 
     async def upsert_sector_flow(self, board_code, points, *, ingested_at):
         self.flows[board_code] = len(points)
@@ -75,6 +79,31 @@ async def test_sector_flow_history_backfills_listed_boards():
     assert result.fact["boards"] == 2
     assert result.fact["rows"] == 4
     assert repo.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_sector_flow_history_skips_boards_already_current():
+    repo = _Repo(
+        ["BK0475", "BK0816"],
+        latest={"BK0475": date(2026, 11, 20), "BK0816": date(2026, 11, 19)},
+    )
+    port = _SnapPort(flow=[_point(date(2026, 11, 20))])
+    result = await SyncSectorFlowHistory(port, repo).execute()
+    assert result.fact["skipped"] == 1
+    assert list(repo.flows) == ["BK0816"]
+
+
+@pytest.mark.asyncio
+async def test_sector_flow_history_all_current_makes_no_requests():
+    repo = _Repo(
+        ["BK0475"],
+        latest={"BK0475": date(2026, 11, 20)},
+    )
+    port = _SnapPort(flow=[_point(date(2026, 11, 20))])
+    result = await SyncSectorFlowHistory(port, repo).execute()
+    assert result.fact["rows"] == 0
+    assert result.fact["skipped"] == 1
+    assert repo.flows == {}
 
 
 @pytest.mark.asyncio

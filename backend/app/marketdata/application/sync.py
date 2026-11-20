@@ -210,7 +210,30 @@ class SyncSectorFlowHistory:
         if board_codes is None:
             # 申万代码（801010）走的是 swsresearch，不是东财 BKxxxx，本地清单里要排除
             codes = [code for code in codes if code.upper().startswith("BK")]
+        # 已回填到最新交易日的板块不再重复请求：进程重启（uvicorn --reload）会补跑当天
+        # 错过的时点，不跳过的话每次重启都会把上千个板块的 90 天历史重拉一遍。
+        skipped: list[str] = []
+        if board_codes is None and codes:
+            latest = await self._repo.list_sector_flow_latest()
+            newest = max(latest.values(), default=None)
+            if newest is not None:
+                skipped = [code for code in codes if latest.get(code) == newest]
+                stale = set(skipped)
+                codes = [code for code in codes if code not in stale]
         if not codes:
+            if skipped:
+                return ok(
+                    {
+                        "boards": 0,
+                        "rows": 0,
+                        "skipped": len(skipped),
+                        "gaps": [],
+                        "gap_count": 0,
+                        "stopped": False,
+                    },
+                    evidence="东财 push2his fflow/daykline（全部板块已回填到最新交易日，跳过）",
+                    as_of=ingested_at,
+                )
             return missing("本地没有板块清单，先跑一次 --what sector 或传入 --board", as_of=ingested_at)
         sem = asyncio.Semaphore(max(1, concurrency))
         gaps: list[str] = []
@@ -243,6 +266,7 @@ class SyncSectorFlowHistory:
             {
                 "boards": len(codes),
                 "rows": total,
+                "skipped": len(skipped),
                 "gaps": gaps[:5],
                 "gap_count": len(gaps),
                 "stopped": stopped,
