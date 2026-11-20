@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from app.competition.domain.models import (
@@ -150,6 +150,14 @@ class JoinContest:
         account_id = await self.trading.ensure_account(
             agent.principal_id, contest.initial_capital, agent_id=agent_id
         )
+        # 报名费实扣（contest-config §2.1）：钱不够就不报名，避免「进了场但没付钱」
+        if contest.entry_fee > 0 and not await self.trading.charge(
+            account_id, contest.entry_fee, note=f"contest:{contest_id}:entry"
+        ):
+            raise Conflict(
+                f"账户可用资金不足 {contest.entry_fee}，无法支付报名费",
+                code="contest.insufficient_funds",
+            )
         entry = await self.repo.create_entry(
             ContestEntry(
                 id=None,
@@ -268,3 +276,66 @@ class GetLeaderboard:
             evidence="净值按实时行情重估；初始资金取账户建户值",
             as_of=now_cn(),
         )
+
+
+class SettleContest:
+    """结算：按最终榜单发奖入账、标淘汰、赛事置 finished（幂等）。"""
+
+    def __init__(
+        self,
+        repo: ContestRepositoryPort,
+        directory: AgentDirectoryPort,
+        trading: TradingAccountPort,
+    ) -> None:
+        self.repo = repo
+        self.directory = directory
+        self.trading = trading
+
+    async def execute(self, *, contest_id: int, now: datetime | None = None) -> dict:
+        at = now or now_cn()
+        board = await GetLeaderboard(self.repo, self.directory, self.trading).execute(
+            contest_id=contest_id
+        )
+        fact = board.fact or {}
+        contest = fact["contest"]
+        items = fact["items"]
+        paid: list[dict] = []
+        eliminated: list[dict] = []
+        gaps = list(fact.get("gaps") or [])
+
+        for row in items:
+            entry = await self.repo.get_entry(contest_id, row["agent_id"])
+            if entry is None:
+                continue
+            if row.get("bust") and entry.status is EntryStatus.ACTIVE:
+                entry.status = EntryStatus.ELIMINATED
+                entry.eliminated_at = at
+                entry.reason = "爆仓线（bust_threshold）"
+                await self.repo.save_entry(entry)
+                eliminated.append({"agent_id": row["agent_id"], "reason": entry.reason})
+            if row.get("bust"):
+                continue  # 爆仓不计奖（榜单仍显示名次，但不发钱）
+            prize = Decimal(str(row.get("prize") or 0))
+            if prize <= 0 or entry.account_id is None:
+                continue
+            if await self.trading.credit(
+                entry.account_id, prize, note=f"contest:{contest_id}:prize"
+            ):
+                paid.append({"agent_id": row["agent_id"], "prize": str(prize)})
+            else:
+                gaps.append(f"agent:{row['agent_id']}.account.missing")
+
+        if contest["status"] != ContestStatus.FINISHED.value:
+            stored = await self.repo.get_contest(contest_id)
+            if stored is not None:
+                stored.status = ContestStatus.FINISHED
+                await self.repo.save_contest(stored)
+        await self.repo.commit()
+        return {
+            "contest_id": contest_id,
+            "status": ContestStatus.FINISHED.value,
+            "paid": paid,
+            "eliminated": eliminated,
+            "gaps": gaps,
+            "as_of": at.isoformat(),
+        }

@@ -17,6 +17,7 @@ from app.competition.application.contests import (
     GetLeaderboard,
     JoinContest,
     ListContests,
+    SettleContest,
 )
 from app.competition.domain.models import ContestStatus, Duration, Eligibility
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
@@ -133,3 +134,29 @@ async def leaderboard(
             SqlContestRepository(session), SqlAgentDirectory(), _trading(request)
         ).execute(contest_id=contest_id, limit=limit)
     return api_ok(result.to_dict())
+
+
+@router.post("/contests/{contest_id}/settle")
+async def settle(
+    request: Request, contest_id: int, owner: OwnerDep
+) -> dict:
+    """结算（owner）：按最终榜单发奖入账、爆仓淘汰、赛事置 finished。"""
+    async with session_scope() as session:
+        result = await SettleContest(
+            SqlContestRepository(session),
+            SqlAgentDirectory(),
+            _trading(request),
+        ).execute(contest_id=contest_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=owner.username if hasattr(owner, "username") else "owner",
+                action="contest.settle",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                result="ok",
+                detail={"paid": result["paid"], "eliminated": result["eliminated"]},
+            ),
+        )
+    return api_ok(result)

@@ -12,7 +12,7 @@ from app.core.config import Settings
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn, trade_date_of
-from app.trading.domain.models import Account, AccountBinding
+from app.trading.domain.models import Account, AccountBinding, money
 from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
 from app.trading.infrastructure.sql_repository import trading_repo_scope
 
@@ -82,6 +82,32 @@ class TradingAccountAdapter:
                 created_by="system:contest",
             )
         )
+
+    async def charge(self, account_id: int, amount: Decimal, *, note: str = "") -> bool:
+        if amount <= 0:
+            return True
+        async with trading_repo_scope() as repo:
+            account = await repo.get_account(account_id)
+            if account is None:
+                return False
+            if account.available_cash < amount:
+                return False
+            account.cash = money(account.cash - amount)
+            await repo.save_account(account)
+            await repo.commit()
+        return True
+
+    async def credit(self, account_id: int, amount: Decimal, *, note: str = "") -> bool:
+        if amount <= 0:
+            return True
+        async with trading_repo_scope() as repo:
+            account = await repo.get_account(account_id)
+            if account is None:
+                return False
+            account.cash = money(account.cash + amount)
+            await repo.save_account(account)
+            await repo.commit()
+        return True
 
     async def snapshot(self, account_id: int) -> AccountSnapshot | None:
         async with trading_repo_scope() as repo:

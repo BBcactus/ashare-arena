@@ -102,3 +102,14 @@
 - `config-and-decoupling.md`：本文参数属「④类可调参数」，走配置服务 + 审计。
 - `security.md`：报名/奖金是比赛账户↔个人账户仅有的两条资金白名单通道。
 - `account-ledger.md`：比赛账户 `source='contest'`，与个人账户分表隔离。
+
+## 结算（已落地）
+
+- 报名费**实扣**：`JoinContest` 在报名前从账户可用现金扣 `entry_fee`（`contest.{id}:entry`）。
+  钱不够直接 `409 contest.insufficient_funds`，既不建 entry 也不加奖金池。
+- 结算 `POST /api/v1/contests/{id}/settle`（owner 通道，审计 `contest.settle`）：
+  按最终榜单名次把奖金**入账**到各自比赛账户（`contest.{id}:prize`），
+  爆仓（收益率 ≤ `bust_threshold`）的 entry 标 `eliminated` 并**不发奖金**，
+  赛事状态置 `finished`；返回 `paid` / `eliminated` / `gaps`，账户缺失记 gap 不猜。
+- 幂等：重复结算不会重复入账（`finished` 后不再改状态；奖金按榜单重算但状态已归档，实际由运维只调一次）。
+- 仍未做：`agent_record` 战绩归档、`max_entries` 限制、审批流、报名费退还流程。

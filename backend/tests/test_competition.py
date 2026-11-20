@@ -19,6 +19,7 @@ from app.competition.application.contests import (
     GetLeaderboard,
     JoinContest,
     ListContests,
+    SettleContest,
 )
 from app.competition.domain.models import (
     DEFAULT_PARAMS,
@@ -104,7 +105,25 @@ class FakeTrading:
     def __init__(self, snapshots: dict[int, AccountSnapshot] | None = None) -> None:
         self.snapshots = snapshots or {}
         self.created: list[tuple[int, Decimal]] = []
+        self.cash: dict[int, Decimal] = {}
+        self.charged: list[tuple[int, Decimal, str]] = []
+        self.credited: list[tuple[int, Decimal, str]] = []
         self._account_by_principal: dict[int, int] = {}
+
+    async def charge(self, account_id: int, amount, *, note: str = "") -> bool:
+        self.cash.setdefault(account_id, Decimal(100000000))
+        if self.cash.get(account_id, Decimal(0)) < amount:
+            return False
+        self.cash[account_id] = self.cash.get(account_id, Decimal(0)) - amount
+        self.charged.append((account_id, amount, note))
+        return True
+
+    async def credit(self, account_id: int, amount, *, note: str = "") -> bool:
+        if account_id not in self.snapshots and account_id not in self.cash:
+            self.cash.setdefault(account_id, Decimal(0))
+        self.cash[account_id] = self.cash.get(account_id, Decimal(0)) + amount
+        self.credited.append((account_id, amount, note))
+        return True
 
     async def ensure_account(
         self, principal_id: int, initial_capital: Decimal, *, agent_id: int | None = None
@@ -310,3 +329,50 @@ async def test_leaderboard_reports_missing_account_as_gap() -> None:
 
     with pytest.raises(NotFound):
         await GetLeaderboard(repo, FakeDirectory(), FakeTrading()).execute(contest_id=999)
+
+
+async def test_join_charges_entry_fee_and_rejects_when_short() -> None:
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("2000.00"))
+    join = JoinContest(repo, FakeDirectory(), trading)
+
+    await join.execute(contest_id=created["id"], agent_id=1)
+    assert trading.charged == [(111, Decimal("2000.00"), f"contest:{created['id']}:entry")]
+
+    broke = FakeTrading()
+    broke.cash[112] = Decimal("10.00")
+    with pytest.raises(Conflict, match="报名费"):
+        await JoinContest(repo, FakeDirectory(), broke).execute(
+            contest_id=created["id"], agent_id=2
+        )
+    assert repo.contests[created["id"]].prize_pool == Decimal("2000.00")  # 失败不动奖金池
+
+
+async def test_settle_pays_prizes_eliminates_bust_and_finishes() -> None:
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
+    repo.contests[cid].prize_pool = Decimal("1000.00")
+    # agent 1 赚钱、agent 2 爆仓
+    trading.snapshots[111] = AccountSnapshot(
+        account_id=111, initial_capital=Decimal("100000.00"), cash=Decimal("120000.00"),
+        market_value=Decimal(0), equity=Decimal("120000.00"), positions=0, trades=1,
+    )
+    trading.snapshots[112] = AccountSnapshot(
+        account_id=112, initial_capital=Decimal("100000.00"), cash=Decimal("5000.00"),
+        market_value=Decimal(0), equity=Decimal("5000.00"), positions=0, trades=1,
+    )
+
+    result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+
+    assert result["status"] == "finished"
+    assert [p["agent_id"] for p in result["paid"]] == [1]
+    assert Decimal(result["paid"][0]["prize"]) == Decimal("500.00")  # 第一名 50%
+    assert result["eliminated"][0]["agent_id"] == 2
+    busted = next(e for e in repo.entries.values() if e.agent_id == 2)
+    assert busted.status.value == "eliminated"
+    assert repo.contests[cid].status.value == "finished"
