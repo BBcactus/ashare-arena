@@ -84,7 +84,7 @@ class GetEmotion:
         previous_codes = await self._load_zt_codes(prev_day) if self._load_zt_codes else []
         today_codes = {_code(stock) for stock in zt_stocks}
         promotions = len(today_codes.intersection(previous_codes)) if previous_codes else None
-        premium = await self._premium(prev_day, notes)
+        premium, prev_red_rate = await self._premium(prev_day, notes)
 
         metrics = build_metrics(
             zt_count=len(zt_stocks),
@@ -99,11 +99,9 @@ class GetEmotion:
         )
         sentiment = judge_sentiment(metrics)
         weather = build_weather(
-            zt_count=len(zt_stocks),
-            zb_count=len(zb_stocks),
-            dt_count=len(dt_stocks),
-            max_board=max_board,
-            metrics=metrics,
+            zt_stocks=zt_stocks,
+            zb_stocks=zb_stocks,
+            prev_red_rate=prev_red_rate,
         )
         zb_rate = None
         if zt_stocks:
@@ -147,23 +145,25 @@ class GetEmotion:
             notes.append("上一个交易日未知，环比指标留空")
             return day
 
-    async def _premium(self, prev_day: date, notes: list[str]) -> Decimal | None:
-        """昨日涨停股今天的平均涨幅：打板赚钱效应的最直接代理。"""
+    async def _premium(
+        self, prev_day: date, notes: list[str]
+    ) -> tuple[Decimal | None, Decimal | None]:
+        """昨日涨停股今天的平均涨幅与红盘率：打板赚钱效应的两个代理。"""
         if self._quotes is None or self._load_zt_codes is None:
-            return None
+            return None, None
         try:
             codes = [code for code in await self._load_zt_codes(prev_day) if code][:300]
         except Exception:  # pragma: no cover - 仓储异常不该拖垮情绪接口
             logger.exception("读取昨日涨停清单失败")
-            return None
+            return None, None
         if not codes:
-            return None
+            return None, None
         try:
             quotes = await self._quotes.get_quotes(codes)
         except Exception:
             logger.exception("批量取昨日涨停股行情失败")
             notes.append("昨日涨停股行情缺失，打板溢价未计算")
-            return None
+            return None, None
         if isinstance(quotes, dict):
             quotes = list(quotes.values())
         changes = [
@@ -173,10 +173,15 @@ class GetEmotion:
         ]
         if not changes:
             notes.append("昨日涨停股行情缺失，打板溢价未计算")
-            return None
-        return (sum(changes) / Decimal(len(changes))).quantize(
+            return None, None
+        average = (sum(changes) / Decimal(len(changes))).quantize(
             Decimal("0.0001"), rounding=ROUND_HALF_UP
         )
+        reds = sum(1 for value in changes if value > 0)
+        red_rate = (Decimal(reds) / Decimal(len(changes))).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_UP
+        )
+        return average, red_rate
 
 
 def _dec(value) -> Decimal | None:

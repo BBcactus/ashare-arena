@@ -5,8 +5,9 @@ agent 只读结论。所有比例都是 ratio（0.0512 = +5.12%），金额是�
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 
 ZERO = Decimal(0)
@@ -238,28 +239,138 @@ def judge_sentiment(metrics: dict) -> str:
 
 def build_weather(
     *,
-    zt_count: int,
-    zb_count: int,
-    dt_count: int,
-    max_board: int,
-    metrics: dict,
+    zt_stocks: Sequence[object] = (),
+    zb_stocks: Sequence[object] = (),
+    prev_red_rate: Decimal | None = None,
 ) -> tuple[WeatherCell, ...]:
-    """首页 6 格天气卡：红=好、灰=中、绿=差（与个股涨跌色一致）。"""
-    def state_of(value: float, good: float, bad: float) -> str:
+    """首页 6 格天气卡：只放「前面大卡没有的第二层信息」，红=好、灰=中、绿=差。
+
+    不复述涨停家数/炸板率/跌停家数/最高板/打板溢价/封板强度（这些在情绪大卡与 6 项指标里），
+    而是回答「板的质量好不好」：连板厚度、封单厚度、卡位早晚、换手分歧、炸板承接、昨日红盘率。
+    """
+    def state_of(value: float | None, good: float, bad: float) -> str:
+        if value is None:
+            return "mid"
         if value >= good:
             return "good"
         if value <= bad:
             return "bad"
         return "mid"
 
-    zb_rate = zb_count / zt_count if zt_count else 0.0
-    premium = float(metrics.get("premium_avg") or 0)
+    stocks = [_as_dict(item) for item in zt_stocks]
+    broken = [_as_dict(item) for item in zb_stocks]
+    total = len(stocks)
+
+    boards = [_int(stock.get("board_count") or stock.get("limit_days")) for stock in stocks]
+    lianban = sum(1 for value in boards if value and value >= 2)
+    lianban_ratio = (lianban / total) if total else None
+
+    seal_amounts = [_dec(stock.get("seal_amount")) for stock in stocks]
+    seal_amounts = [value for value in seal_amounts if value is not None and value > 0]
+    avg_seal = sum(seal_amounts) / len(seal_amounts) if seal_amounts else None
+
+    seals = sorted(filter(None, (_minutes(stock.get("first_limit_time")) for stock in stocks)))
+    median_seal = seals[(len(seals) - 1) // 2] if seals else None
+
+    turnovers = [_dec(stock.get("turnover_pct")) for stock in stocks]
+    turnovers = [value for value in turnovers if value is not None]
+    avg_turnover = sum(turnovers) / len(turnovers) if turnovers else None
+
+    gains = [_dec(stock.get("change_pct")) for stock in broken]
+    gains = [value for value in gains if value is not None]
+    avg_gain = sum(gains) / len(gains) if gains else None
+
     cells = [
-        WeatherCell("zt", "涨停家数", f"{zt_count} 家", state_of(zt_count, 60, 20), "越多越热"),
-        WeatherCell("zb", "炸板率", f"{zb_rate * 100:.1f}%", "bad" if zb_rate > 0.4 else ("good" if zb_rate < 0.2 else "mid"), "越低越好"),
-        WeatherCell("height", "最高连板", f"{max_board} 板", "good" if max_board >= 5 else ("mid" if max_board >= 3 else "bad"), "空间高度"),
-        WeatherCell("premium", "打板溢价", f"{premium * 100:+.2f}%", "good" if premium > 0.02 else ("bad" if premium < 0 else "mid"), "昨日涨停今日表现"),
-        WeatherCell("dt", "跌停家数", f"{dt_count} 家", "bad" if dt_count >= 10 else ("mid" if dt_count >= 3 else "good"), "亏钱效应"),
-        WeatherCell("seal", "封板强度", f"{float(metrics.get('seal_strength') or 0) * 100:.0f}", "good" if float(metrics.get("seal_strength") or 0) > 0.60 else ("bad" if float(metrics.get("seal_strength") or 0) < 0.25 else "mid"), "封单额/流通市值"),
+        WeatherCell(
+            "lianban",
+            "连板厚度",
+            f"{lianban}/{total} 只" if total else "—",
+            state_of(lianban_ratio, 0.30, 0.12),
+            "2 板及以上占比",
+        ),
+        WeatherCell(
+            "seal_amount",
+            "平均封单",
+            f"{float(avg_seal) / 1e8:.2f} 亿" if avg_seal is not None else "—",
+            state_of(float(avg_seal) / 1e8 if avg_seal is not None else None, 1.0, 0.2),
+            "封单额均值",
+        ),
+        WeatherCell(
+            "first_seal",
+            "首封中位",
+            _clock(median_seal) if median_seal is not None else "—",
+            "good" if median_seal is not None and median_seal <= 10 * 60 else ("bad" if median_seal is not None and median_seal >= 13 * 60 else "mid"),
+            "越早越强",
+        ),
+        WeatherCell(
+            "turnover",
+            "涨停均换手",
+            f"{float(avg_turnover) * 100:.1f}%" if avg_turnover is not None else "—",
+            "good" if avg_turnover is not None and avg_turnover <= Decimal("0.08") else ("bad" if avg_turnover is not None and avg_turnover >= Decimal("0.15") else "mid"),
+            "越低越惜筹",
+        ),
+        WeatherCell(
+            "zb_gain",
+            "炸板均涨幅",
+            f"{float(avg_gain) * 100:+.2f}%" if avg_gain is not None else "—",
+            state_of(float(avg_gain) * 100 if avg_gain is not None else None, 2.0, -1.0),
+            "炸板后承接",
+        ),
+        WeatherCell(
+            "red_rate",
+            "昨涨停红盘率",
+            f"{float(prev_red_rate) * 100:.1f}%" if prev_red_rate is not None else "—",
+            state_of(float(prev_red_rate) if prev_red_rate is not None else None, 0.60, 0.35),
+            "昨日涨停今日收红占比",
+        ),
     ]
     return tuple(cells)
+
+
+def _as_dict(item: object) -> dict:
+    if isinstance(item, dict):
+        return item
+    payload = getattr(item, "to_payload", None)
+    if callable(payload):
+        return payload()
+    return {key: getattr(item, key, None) for key in ("board_count", "limit_days", "seal_amount", "first_limit_time", "turnover_pct", "change_pct")}
+
+
+def _int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _minutes(value) -> int | None:
+    """首封时间（datetime / ISO 字符串 / "09:35:00" / "093500"）→ 当日分钟数（北京时间）。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        moment = value
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(timezone(timedelta(hours=8)))
+        return moment.hour * 60 + moment.minute
+    text = str(value).strip()
+    if text.isdigit():
+        digits = text.zfill(6)
+        hour, minute = int(digits[:2]), int(digits[2:4])
+        return hour * 60 + minute if hour < 24 else None
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        moment = None
+    if moment is not None:
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(timezone(timedelta(hours=8)))
+        return moment.hour * 60 + moment.minute
+    parts = text.split(":")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        hour, minute = int(parts[0]), int(parts[1])
+        return hour * 60 + minute if hour < 24 else None
+    return None
+
+
+def _clock(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"

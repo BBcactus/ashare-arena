@@ -44,7 +44,7 @@ export function MarketPage() {
 
       <div className="grid gap-4 lg:grid-cols-12">
         <div className="space-y-4 lg:col-span-8">
-          <DashboardCard size="lg">
+          <DashboardCard size="auto">
             <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
               <CardTitle className="text-sm">连板梯队</CardTitle>
               <Link
@@ -54,7 +54,7 @@ export function MarketPage() {
                 涨停全景 ↗
               </Link>
             </DashboardCardHeader>
-            <DashboardCardBody className="p-3">
+            <DashboardCardBody scroll={false} className="p-3">
               <LimitUpLadder onSelect={openStock} />
             </DashboardCardBody>
           </DashboardCard>
@@ -64,20 +64,25 @@ export function MarketPage() {
             <SealTrendCard />
           </div>
 
-          <DashboardCard size="xl">
-            <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
-              <CardTitle className="text-sm">个股行情</CardTitle>
-              <Link
-                to="/market/stocks"
-                className="text-[11px] text-muted-foreground hover:text-foreground"
-              >
-                全市场筛选 ↗
-              </Link>
-            </DashboardCardHeader>
-            <DashboardCardBody className="flex flex-col p-3 pt-0">
-              <StockTable onSelect={openStock} />
-            </DashboardCardBody>
-          </DashboardCard>
+          <div className="grid gap-4 sm:grid-cols-2">
+          <PoolMiniCard
+            title="炸板股"
+            data={brokenBoard.data}
+            isLoading={brokenBoard.isLoading}
+            onSelect={openStock}
+            hint={(row) => (row.open_times ? `炸 ${row.open_times} 次` : null)}
+          />
+          <PoolMiniCard
+            title="跌停股"
+            data={limitDown.data}
+            isLoading={limitDown.isLoading}
+            onSelect={openStock}
+            hint={(row) => {
+              const days = row.days ?? row.limit_days;
+              return days ? `连跌 ${days} 天` : null;
+            }}
+          />
+          </div>
         </div>
 
         <div className="space-y-4 lg:col-span-4">
@@ -97,23 +102,6 @@ export function MarketPage() {
             </DashboardCardBody>
           </DashboardCard>
           <LhbCard onSelect={openStock} />
-          <PoolMiniCard
-            title="炸板股"
-            data={brokenBoard.data}
-            isLoading={brokenBoard.isLoading}
-            onSelect={openStock}
-            hint={(row) => (row.open_times ? `炸 ${row.open_times} 次` : null)}
-          />
-          <PoolMiniCard
-            title="跌停股"
-            data={limitDown.data}
-            isLoading={limitDown.isLoading}
-            onSelect={openStock}
-            hint={(row) => {
-              const days = row.days ?? row.limit_days;
-              return days ? `连跌 ${days} 天` : null;
-            }}
-          />
         </div>
       </div>
 
@@ -124,6 +112,21 @@ export function MarketPage() {
         <ThemeCard />
         <CapitalCard />
       </div>
+
+      <DashboardCard size="auto">
+        <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+          <CardTitle className="text-sm">个股行情</CardTitle>
+          <Link
+            to="/market/stocks"
+            className="text-[11px] text-muted-foreground hover:text-foreground"
+          >
+            全市场筛选 ↗
+          </Link>
+        </DashboardCardHeader>
+        <DashboardCardBody scroll={false} className="p-3 pt-0">
+          <StockTable onSelect={openStock} />
+        </DashboardCardBody>
+      </DashboardCard>
     </div>
   );
 }
