@@ -1,3 +1,4 @@
+
 """Listener ↔ 平台的 HTTP 客户端（只走 REST，不直连数据库）。
 
 三条通道：
@@ -5,10 +6,12 @@
 - `claim`：轮询兜底（`POST /wakes/claim`），长连接断了不漏事件；
 - `done`：收尾（`POST /agent/wake/done`），幂等。
 """
+
 from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -31,9 +34,11 @@ class ArenaClient:
         api_key: str = "",
         *,
         timeout: float = 30.0,
+        listener_id: str = "",
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self.api_key = api_key.strip()
+        self.api_key = api_key
+        self.listener_id = listener_id or f"pid{os.getpid()}"
         self.timeout = timeout
 
     @property
@@ -41,6 +46,7 @@ class ArenaClient:
         headers = {"accept": "application/json"}
         if self.api_key:
             headers["authorization"] = f"Bearer {self.api_key}"
+        headers["x-arena-listener"] = self.listener_id
         return headers
 
     def _url(self, path: str) -> str:

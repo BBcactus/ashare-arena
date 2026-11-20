@@ -208,6 +208,16 @@ async def claim_wakes(
     async with session_scope() as session:
         store = SqlEventStore(session)
         claimed = await ClaimWakes(store).execute(limit=limit, agent_id=agent_id)
+        if claimed:
+            # 谁认领的必须可查：曾在无 wake 目录的情况下出现 dead，排查无从下手
+            logger.info(
+                "wake.claim by=%s agent=%s ua=%s count=%d sessions=%s",
+                request.headers.get("x-arena-listener") or "-",
+                agent_id,
+                request.headers.get("user-agent", "-")[:60],
+                len(claimed),
+                [wake.id for wake, _ in claimed],
+            )
         # 唤醒项带上事件类型与载荷：listener 要用它写 prompt（它不懂业务，只负责转述）
         events = {wake.event_id: await store.get_event(wake.event_id) for wake, _ in claimed}
 
