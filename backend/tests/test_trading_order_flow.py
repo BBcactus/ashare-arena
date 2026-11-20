@@ -328,6 +328,32 @@ async def test_reject_when_cash_insufficient_and_audit_rejected():
 
 
 @pytest.mark.asyncio
+async def test_reject_emits_order_rejected_event_with_scope():
+    """拒单不入队，但必须进事件流：agent 才能被叫醒/在 event_list 里看到原因。"""
+    repo, market = _setup()
+    with pytest.raises(Forbidden) as exc:
+        await place_order(
+            repo,
+            market,
+            _settings(),
+            PlaceOrderCommand(
+                code="600000", side="buy", price=Decimal("10.00"), qty=100, auto_level="L0"
+            ),
+            now=NOW,
+        )
+    assert exc.value.code == "risk.auto_level.readonly"
+    assert repo.orders == {}
+    (event,) = repo.events
+    assert event.type == "trading.order_rejected"
+    assert event.severity == 1
+    assert event.subject_type == "stock" and event.subject_id == "600000"
+    assert event.payload["reason_code"] == "risk.auto_level.readonly"
+    assert event.payload["scope"] == "platform"
+    assert event.payload["code"] == "600000"
+    assert event.dedupe_key == f"reject:1:{NOW.isoformat()}:600000"
+
+
+@pytest.mark.asyncio
 async def test_reject_bad_lot():
     repo, market = _setup()
     with pytest.raises(InvalidArgument) as exc:
@@ -521,7 +547,10 @@ async def test_daily_loss_trips_breaker_then_only_sells_pass():
         await place_order(repo, market, _settings(), _buy(100), now=NOW)
     assert first.value.code == CODE_DAILY_LOSS  # 触发那一单仍报 mandate
     assert len(repo.breakers) == 1  # 并且置位
-    assert [e.type for e in repo.events] == ["risk.daily_loss_limit"]
+    assert [e.type for e in repo.events] == [
+        "risk.daily_loss_limit",
+        "trading.order_rejected",
+    ]
     assert repo.events[0].payload["account_id"] == 1
 
     with pytest.raises(Forbidden) as second:

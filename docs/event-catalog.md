@@ -12,7 +12,7 @@
 - **合并**：P1/P2 同类事件，若该 agent 已有一条同类型的未认领唤醒，则只落事件不再入队（`has_pending_wake`）；P0 永不合并。agent 醒来读事件流即可看到这一批全部事件。
 - **生产者**：`market.*` / `risk.*` 的事实判定由盘中巡检（`app/system/domain/pulse_rules.py`，`POST /system/pulse`）产出，`origin=rule`；被它唤醒的会话 `access=held`（只看+记+排，不能开仓）。
 - **紧急停止**：`system.kill_switch` 由人工翻转开关时投出（置位与解除各一条，`origin=human:{actor}`，dedupe `kill:{ts}` 保证同一时刻只投一次），载荷 `{enabled, by, reason, hint}`。重复点同一个方向不投（`changed=false`）。
-- **交易事件**：`trading.order_filled / order_partial / order_cancelled / order_expired` 由撮合、撤单与日终废单在**同一个事务里**投出（`TradingRepository.emit` → `PublishEvent(commit=False)`），`origin=trading`，dedupe `order:{id}:{status}:{filled_qty}`（逐档成交各一条）。`submitted` 不发（只是排队）；`trading.order_rejected` 暂未发（风控拒单直接抛错、事务回滚，见 roadmap 差距）。
+- **交易事件**：`trading.order_filled / order_partial / order_cancelled / order_expired` 由撮合、撤单与日终废单在**同一个事务里**投出（`TradingRepository.emit` → `PublishEvent(commit=False)`），`origin=trading`，dedupe `order:{id}:{status}:{filled_qty}`（逐档成交各一条）。`submitted` 不发（只是排队）；`trading.order_rejected` 在 `place_order` 的拒单路径投出（拒单不入队、**没有 order_id**，故 dedupe 用 `reject:{account}:{as_of}:{code}`，payload 带 `reason_code/scope`，P1）。
 
 ## 事件清单
 
@@ -44,7 +44,7 @@
 |---|---|---|---|---|---|
 | `trading.order_filled` | P1 | 撮合成交 | `{order_id, code, side, price, qty, fee}` | 下单 agent | `fill:{order_id}` |
 | `trading.order_partial` | P2 | 部分成交 | `{order_id, code, filled_qty, remain_qty}` | 下单 agent | `partial:{order_id}` |
-| `trading.order_rejected` | P1 | 前置风控拒单 | `{order_id, code, reason, gap}` | 下单 agent | `reject:{order_id}` |
+| `trading.order_rejected` | P1 | 前置风控拒单（不入队，无 order_id） | `{account_id, agent_id, target_agent_id?, code, side, price, qty, reason_code, scope, message, detail?}` | 下单 agent（定向） | `reject:{account}:{as_of}:{code}` |
 | `trading.order_cancelled` | P2 | 撤单成功 | `{order_id, code}` | 下单 agent | `cancel:{order_id}` |
 | `trading.order_expired` | P2 | 收盘废单（日终 15:05 作业把当日未成交委托置 `expired`） | `{order_id, code, filled_qty, remain_qty, reason}` | 下单 agent | `order:{id}:expired:{filled_qty}` |
 | `trading.t1_missed` | P2 | T+1 roll 异常 | `{account_id, code, reason}` | 该 agent | `t1miss:{account}:{day}` |

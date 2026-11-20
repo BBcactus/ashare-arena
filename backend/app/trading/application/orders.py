@@ -34,7 +34,7 @@ from app.shared.kernel.trading_rules import (
     validate_sell_qty,
 )
 from app.trading.application.breaker import active_breaker, trip_daily_loss
-from app.trading.application.events import order_event
+from app.trading.application.events import order_event, rejected_event
 from app.trading.application.kill_switch import ensure_not_killed
 from app.trading.application.mandate import ensure_day_start_equity, limits_from_settings
 from app.trading.domain.auto_level import check_auto_level
@@ -439,6 +439,21 @@ async def place_order(
         )
 
     except DomainError as exc:
+        # 拒单也进事件流：agent 不该靠轮询才知道自己被打回（P1，dedupe 见 rejected_event）
+        await repo.emit(
+            rejected_event(
+                account_id=account.id,
+                agent_id=cmd.agent_id,
+                code=code,
+                side=str(side),
+                price=cmd.price,
+                qty=cmd.qty,
+                reason_code=exc.code or "error.unknown",
+                message=exc.message,
+                as_of=now,
+                detail=exc.detail,
+            )
+        )
         await _audit(
             repo,
             action="place_order",
