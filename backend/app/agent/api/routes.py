@@ -4,10 +4,13 @@
 """
 from __future__ import annotations
 
+import asyncio
+import json
 from datetime import date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.application.activity import GetActivity
@@ -35,7 +38,10 @@ from app.shared.events.application.publish import PublishEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.errors import NotFound
 from app.shared.kernel.result import ok as _tool_ok
+
+_SSE_NL = chr(10)
 
 router = APIRouter(prefix="/api/v1", tags=["agent"])
 
@@ -111,6 +117,10 @@ class SelfTriggerBody(BaseModel):
 class ChatBody(BaseModel):
     content: str = Field(..., min_length=1, max_length=4000)
     trace_id: str | None = Field(None, max_length=64)
+
+
+class ChatChunkBody(BaseModel):
+    delta: str = Field(..., min_length=1, max_length=4000)
 
 
 class AgentReplyBody(BaseModel):
@@ -484,6 +494,56 @@ async def send_directive(body: ChatBody, identity: AgentIdentityDep):
         )
         await session.commit()
     return ok(fact=fact, evidence="chat_message 已落库 + human.directive 已投递")
+
+
+@router.post("/chat/messages/{message_id}/chunk")
+async def append_chat_chunk(message_id: int, body: ChatChunkBody, identity: AgentIdentityDep):
+    """流式增量：agent/listener 边跑边追加，前端轮询或 SSE 都能看到气泡变长。"""
+    async with session_scope() as session:
+        row = await SqlAgentRepository(session).append_chat_chunk(message_id, body.delta)
+        if row is None:
+            raise NotFound("消息不存在", code="chat.message_not_found")
+        await session.commit()
+    return ok(fact=row.to_payload(), evidence="chat_message 增量追加")
+
+
+@router.get("/chat/stream")
+def stream_chat_messages(
+    identity: AgentIdentityDep,
+    after_id: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+):
+    """SSE：把「新增 + 内容有变化」的消息推给前端；用户不在页面时消息仍在库里。"""
+    agent_id = identity.agent.id
+
+    async def generator():
+        cursor = after_id or 0
+        seen: dict[int, int] = {}
+        idle = 0
+        while True:
+            async with session_scope() as session:
+                rows = await SqlAgentRepository(session).list_chat_messages(
+                    agent_id, after_id=cursor or None, limit=limit
+                )
+            changed = []
+            for row in rows:
+                payload = row.to_payload()
+                seq = int((payload.get("meta") or {}).get("seq") or 0)
+                if seen.get(row.id) != seq:
+                    seen[row.id] = seq
+                    cursor = max(cursor, row.id)
+                    changed.append(payload)
+            if changed:
+                idle = 0
+                payload = json.dumps(changed, ensure_ascii=False)
+                yield f"event: messages{_SSE_NL}data: {payload}{_SSE_NL}{_SSE_NL}"
+            else:
+                idle += 1
+                if idle % 15 == 0:
+                    yield f": ping{_SSE_NL}{_SSE_NL}"
+            await asyncio.sleep(1.0)
+
+    return StreamingResponse(generator(), media_type="text/event-stream")
 
 
 @router.post("/chat/messages/agent")

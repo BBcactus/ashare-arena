@@ -392,6 +392,36 @@ class SqlAgentRepository:
         await self.session.flush()
         return _chat(row)
 
+    async def append_chat_chunk(self, message_id: int, delta: str) -> ChatMessage | None:
+        """流式追加：把 delta 接到消息内容尾部，`meta.seq` 自增（幂等由调用方 dedupe）。"""
+        row = (
+            await self.session.execute(
+                select(ChatRow).where(ChatRow.id == message_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        meta = dict(row.meta or {})
+        meta["seq"] = int(meta.get("seq") or 0) + 1
+        row.content = f"{row.content}{delta}"
+        row.meta = meta
+        await self.session.flush()
+        return _chat(row)
+
+    async def finish_chat_stream(self, message_id: int) -> ChatMessage | None:
+        row = (
+            await self.session.execute(
+                select(ChatRow).where(ChatRow.id == message_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        meta = dict(row.meta or {})
+        meta["streaming"] = False
+        row.meta = meta
+        await self.session.flush()
+        return _chat(row)
+
     async def list_chat_messages(
         self, *, agent_id: int, after_id: int | None = None, limit: int = 50
     ) -> list[ChatMessage]:
