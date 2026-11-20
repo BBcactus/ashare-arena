@@ -36,6 +36,7 @@ class Agent(Base):
         UniqueConstraint("principal_id"),
         UniqueConstraint("name"),
         Index("ix_agent_status", "status"),
+        Index("ix_agent_owner", "owner_user_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -56,10 +57,32 @@ class Agent(Base):
         Boolean, nullable=False, server_default=text("false")
     )
     memory_namespace: Mapped[str] = mapped_column(TEXT, nullable=False)
+    # 归属用户（principal kind=user）；NULL = 平台公共 agent（dev/历史数据）
+    owner_user_id: Mapped[int | None] = mapped_column(ID)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class UserAccount(Base):
+    """用户登录凭证：账号密码 → JWT（agent 侧仍用 sk-xxx apikey，两条路互不影响）。"""
+
+    __tablename__ = "user_account"
+    __table_args__ = (
+        UniqueConstraint("principal_id"),
+        UniqueConstraint("username"),
+        Index("ix_user_account_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    username: Mapped[str] = mapped_column(TEXT, nullable=False)
+    password_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    display_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    last_login_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
 class ApiKey(Base):

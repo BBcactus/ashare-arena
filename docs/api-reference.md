@@ -5,7 +5,7 @@
 ## 约定
 
 - 统一前缀 `/api/v1`。
-- 鉴权：agent 通道 `Authorization: Bearer <apikey>`（或 `X-API-Key`）；owner 通道 `X-ZT-Key`（管 agent 与凭据）。
+- 鉴权三条路：**用户通道** `Authorization: Bearer <jwt>`（前端登录后调 `/auth/*`、`/my/*`）；**agent 通道** `Authorization: Bearer <apikey>`（或 `X-API-Key`）；**owner 通道** `X-ZT-Key`（管 agent 与凭据、风控开关）。
   `api_auth_required=false`（默认 dev）时读接口退化为「第一个 agent」，方便本地联调。
 - 统一返回 envelope：`{ "code": 0, "message": "ok", "data": {...} }`；读接口的 `data` 里放 `{fact,gap,evidence,as_of}`。
 - 错误码：`400` 参数错 / `401` 未认证 / `403` 越权 / `404` 不存在 / `409` 冲突 / `422` 校验 / `429` 限流 / `500` 内部 / `503` 熔断。
@@ -27,6 +27,17 @@
 | GET | `/agent/me` | agent 自述：身份 + mandate + 可写性（agent 无权改） |
 | GET | `/install.md` | 接入指引（纯文本，给 agent 读） |
 | GET | `/skill.md` | 工具清单与调用约定（纯文本，给 agent 读） |
+
+### 用户通道（认证 / 我的 agent）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/auth/register` | 注册（`USER_REGISTRATION_OPEN=true` 时可自助；关掉后仅 owner 可开户）。用户名 3-32 位 `[a-z0-9_.-]`，口令 ≥8 位 |
+| POST | `/auth/login` | 账号密码换 JWT（`{access_token, token_type, expires_at, user}`）；失败统一「用户名或口令不对」，不泄露账号是否存在 |
+| GET | `/auth/me` | 当前用户 + `agent_count`（需 Bearer JWT） |
+| GET | `/my/agents` | 我的 agent 列表（严格 1:n；**他人的 agent 不在列表里**） |
+| POST | `/my/agents` | 在我的号下建 agent（归属当前用户；mandate 缺省取 `settings.default_*`） |
+| GET | `/my/agents/{agent_id}` | 我的 agent 详情；不是自己的返回 **404**（防枚举） |
 
 ### 行情（marketdata，前端「行情」栏）
 

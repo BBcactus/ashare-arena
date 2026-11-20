@@ -85,6 +85,7 @@ class CreateAgent:
         max_trades_per_day: int = 5,
         auto_level: str = AutoLevel.L2.value,
         memory_namespace: str | None = None,
+        owner_user_id: int | None = None,
     ) -> Agent:
         if not name.strip():
             raise InvalidArgument("agent name 必填")
@@ -109,6 +110,7 @@ class CreateAgent:
             max_trades_per_day=mandate.max_trades_per_day,
             auto_level=auto_level,
             memory_namespace=memory_namespace or f"agent.{name}",
+            owner_user_id=owner_user_id,
         )
         await self.events.upsert_policy(
             WakePolicyRecord(

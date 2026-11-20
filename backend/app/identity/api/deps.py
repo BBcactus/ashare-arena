@@ -12,10 +12,12 @@ from fastapi import Depends, Request
 
 from app.core.config import settings
 from app.identity.application.agents import Authenticate
+from app.identity.application.users import UserContext, load_user
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Forbidden, Unauthorized
+from app.shared.kernel.jwt import decode_token
 
 
 def extract_key(request: Request) -> str:
@@ -72,3 +74,25 @@ async def require_owner(request: Request) -> str:
 
 AgentIdentityDep = Annotated[AgentIdentity, Depends(require_agent)]
 OwnerDep = Annotated[str, Depends(require_owner)]
+
+
+# ---------------------------------------------------------------- 用户通道（JWT）
+
+USER_HEADER = "Authorization"
+
+
+async def require_user(request: Request) -> UserContext:
+    """需要用户身份（前端登录后的 `/my/*` 接口）：`Authorization: Bearer <jwt>`。
+
+    与 agent 的 apikey 分开：一个 header，两种凭证，按前缀解出 `typ=user` 才算用户。
+    """
+    token = extract_key(request)
+    if not token:
+        raise Unauthorized("缺少登录凭证（Authorization: Bearer <token>）", code="auth.missing_token")
+    payload = decode_token(token, secret=settings.user_jwt_secret)
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        return await load_user(repo, payload["subject"])
+
+
+UserDep = Annotated[UserContext, Depends(require_user)]

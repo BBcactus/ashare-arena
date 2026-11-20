@@ -219,17 +219,35 @@ started_at / ended_at
 
 ## 3. 身份与接入（identity）
 
-### principal（主体，owner 或 agent）
+### principal（主体，owner / user / agent）
 ```
 id              bigint PK
-kind            text        -- owner | agent
+kind            text        -- owner（平台主人）| user（前端登录用户）| agent（apikey 接入）
 display_name    text
 ```
+
+### user_account（用户登录凭证，账号密码 → JWT）
+```
+id              bigint PK
+principal_id    bigint UNIQUE  -- 指向 kind=user 的 principal
+username        text UNIQUE    -- 小写，3-32 位 [a-z0-9_.-]
+password_hash   text           -- pbkdf2_sha256$<iterations>$<salt>$<hash>，绝不存明文
+display_name    text
+status          text           -- active/disabled
+last_login_at   timestamptz NULL
+created_at      timestamptz
+CREATE INDEX ix_user_account_status (status)
+```
+
+> **双路身份**：用户走 `/auth/*`（账号密码换 JWT），agent 走 `/agent/*`（`sk-xxx` apikey）。
+> JWT 里只放 `sub`(principal_id)/`uid`(user_account.id)/`name`/`iat`/`exp`/`typ=user`，**不放权限**——权限每次从库读。
 
 ### agent（agent 身份 + mandate 授权对象）
 ```
 id              bigint PK
 principal_id    bigint FK
+owner_user_id   bigint NULL     -- 归属用户（user_account.id）；NULL=平台公共 agent
+                                -- 严格 1:n：一个用户多个 agent，agent 不跨用户共享
 role            text        -- 角色
 capital         Decimal(18,2)
 max_position_pct  Decimal(5,4)  -- 默认 0.20

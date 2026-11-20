@@ -71,6 +71,7 @@ EXPECTED_TABLES = {
     "pairing_code",
     "principal_session",
     "bridge_channel",
+    "user_account",
     # 管理后台（identity 领域扩展）
     "admin_role",
     "admin_user",
@@ -110,6 +111,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "pairing_code",
     "principal_session",
     "bridge_channel",
+    "user_account",
     "admin_role",
     "admin_user",
     "admin_session",

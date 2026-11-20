@@ -125,12 +125,14 @@ class FakeIdentityRepo:
         auto_level: str,
         memory_namespace: str,
         playbook_id: int | None = None,
+        owner_user_id: int | None = None,
     ) -> Agent:
         agent = Agent(
             id=self._id(),
             principal_id=principal_id,
             name=name,
             role=role,
+            owner_user_id=owner_user_id,
             mandate=Mandate(
                 capital=Decimal(str(capital)),
                 max_position_pct=Decimal(str(max_position_pct)),

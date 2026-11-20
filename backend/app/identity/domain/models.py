@@ -13,8 +13,9 @@ from enum import StrEnum
 
 
 class PrincipalKind(StrEnum):
-    OWNER = "owner"
-    AGENT = "agent"
+    OWNER = "owner"  # 平台主人（admin 通道）
+    USER = "user"  # 普通用户（前端账号密码登录）
+    AGENT = "agent"  # agent（apikey 接入 MCP）
 
 
 class AgentStatus(StrEnum):
@@ -95,6 +96,7 @@ class Agent:
     auto_level: AutoLevel
     autoexec_enabled: bool
     memory_namespace: str
+    owner_user_id: int | None = None  # 归属用户（principal kind=user）；NULL=平台公共 agent
     playbook_id: int | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -106,6 +108,37 @@ class Agent:
     @property
     def can_write(self) -> bool:
         return self.auto_level == AutoLevel.L2 and self.tradable
+
+
+@dataclass(frozen=True, slots=True)
+class UserAccount:
+    """用户在平台上的登录身份（`principal(kind=user)` 的凭据）。
+
+    与 agent 的 principal 分开：agent 用 `sk-xxx` 接入 MCP，用户用账号密码换 JWT 访问前端。
+    """
+
+    id: int
+    principal_id: int
+    username: str
+    display_name: str
+    status: str = "active"
+    last_login_at: datetime | None = None
+    created_at: datetime | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.status == "active"
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "principal_id": self.principal_id,
+            "username": self.username,
+            "display_name": self.display_name,
+            "status": self.status,
+            "last_login_at": self.last_login_at.isoformat() if self.last_login_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
 
 
 @dataclass(frozen=True, slots=True)

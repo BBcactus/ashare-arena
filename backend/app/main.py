@@ -30,6 +30,7 @@ from app.core.config import settings
 from app.core.middleware import TraceMiddleware
 from app.identity.api.admin_routes import router as admin_router
 from app.identity.api.routes import router as identity_router
+from app.identity.api.user_routes import router as user_router
 from app.identity.application.admin_auth import AdminAuthPolicy, ensure_bootstrap_admin
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.marketdata.api.routes import router as market_router
@@ -175,6 +176,7 @@ app.include_router(system_router)
 app.include_router(trading_router)
 app.include_router(events_router)
 app.include_router(identity_router)
+app.include_router(user_router)
 app.include_router(admin_router)
 app.include_router(agent_router)
 app.include_router(competition_router)

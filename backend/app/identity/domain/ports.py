@@ -10,6 +10,7 @@ from app.identity.domain.models import (
     PairingCode,
     Principal,
     PrincipalSession,
+    UserAccount,
 )
 
 
@@ -34,6 +35,7 @@ class IdentityRepositoryPort(Protocol):
         auto_level: str,
         memory_namespace: str,
         playbook_id: int | None = None,
+        owner_user_id: int | None = None,
     ) -> Agent: ...
 
     async def get_agent(self, agent_id: int) -> Agent | None: ...
@@ -41,6 +43,29 @@ class IdentityRepositoryPort(Protocol):
     async def get_agent_by_principal(self, principal_id: int) -> Agent | None: ...
 
     async def list_agents(self) -> list[Agent]: ...
+
+    async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]: ...
+
+    # -- 用户账号（前端登录） ----------------------------------------------
+
+    async def create_user_account(
+        self,
+        *,
+        principal_id: int,
+        username: str,
+        password_hash: str,
+        display_name: str,
+    ) -> UserAccount: ...
+
+    async def get_user_by_username(self, username: str) -> UserAccount | None: ...
+
+    async def get_user_by_principal(self, principal_id: int) -> UserAccount | None: ...
+
+    async def touch_user_login(self, user_account_id: int, *, at: datetime) -> None: ...
+
+    async def get_password_hash(self, user_account_id: int) -> str | None:
+        """只给登录校验用：哈希不挂在值对象上，避免到处流转。"""
+        ...
 
     # -- apikey -----------------------------------------------------------
 

@@ -1,0 +1,254 @@
+"""用户通道单测：口令哈希、JWT、注册/登录、我的 agent 隔离。
+
+不连库（Fake 仓储）。三条要守住的口径：
+1. 口令只存 `pbkdf2_sha256$...`，脏哈希一律校验失败（不能变成「口令正确」）；
+2. JWT 过期 / 伪造 / `typ` 不对都抛 `Forbidden`，错误信息不泄露细节；
+3. 登录失败不区分「用户不存在」和「口令错」，避免枚举用户名。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import jwt
+import pytest
+
+from app.identity.application.users import LoginUser, RegisterUser, load_user
+from app.identity.domain.models import (
+    Agent,
+    AgentStatus,
+    AutoLevel,
+    Mandate,
+    Principal,
+    PrincipalKind,
+    UserAccount,
+)
+from app.identity.domain.password import hash_password, verify_password
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.jwt import TokenError, decode_token, encode_token
+
+SECRET = "test-secret-0123456789abcdef0123456789"
+NOW = datetime(2026, 11, 20, 10, 0, tzinfo=UTC)
+
+
+class FakeRepo:
+    def __init__(self) -> None:
+        self.principals: dict[int, Principal] = {}
+        self.users: dict[int, UserAccount] = {}
+        self.hashes: dict[int, str] = {}
+        self.agents: list[Agent] = []
+        self.logins: list[tuple[int, datetime]] = []
+        self.commits = 0
+
+    async def create_principal(self, *, kind: str, display_name: str) -> Principal:
+        principal = Principal(
+            id=len(self.principals) + 1,
+            kind=PrincipalKind(kind),
+            display_name=display_name,
+            created_at=NOW,
+        )
+        self.principals[principal.id] = principal
+        return principal
+
+    async def create_user_account(
+        self, *, principal_id: int, username: str, password_hash: str, display_name: str
+    ) -> UserAccount:
+        user = UserAccount(
+            id=len(self.users) + 1,
+            principal_id=principal_id,
+            username=username,
+            display_name=display_name,
+        )
+        self.users[user.id] = user
+        self.hashes[user.id] = password_hash
+        return user
+
+    async def get_user_by_username(self, username: str) -> UserAccount | None:
+        return next((u for u in self.users.values() if u.username == username), None)
+
+    async def get_user_by_principal(self, principal_id: int) -> UserAccount | None:
+        return next((u for u in self.users.values() if u.principal_id == principal_id), None)
+
+    async def get_password_hash(self, user_account_id: int) -> str | None:
+        return self.hashes.get(user_account_id)
+
+    async def touch_user_login(self, user_account_id: int, *, at: datetime) -> None:
+        self.logins.append((user_account_id, at))
+
+    async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]:
+        return [a for a in self.agents if a.owner_user_id == owner_user_id]
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+def _agent(agent_id: int, owner: int | None) -> Agent:
+    return Agent(
+        id=agent_id,
+        principal_id=100 + agent_id,
+        name=f"a{agent_id}",
+        role="稳健打板手",
+        mandate=Mandate(
+            capital=1_000_000,  # type: ignore[arg-type]
+            max_position_pct=0.2,  # type: ignore[arg-type]
+            max_gross_pct=1.0,  # type: ignore[arg-type]
+            max_daily_loss_pct=0.03,  # type: ignore[arg-type]
+            max_trades_per_day=5,
+        ),
+        status=AgentStatus.ACTIVE,
+        auto_level=AutoLevel.L2,
+        autoexec_enabled=False,
+        memory_namespace=f"agent.a{agent_id}",
+        owner_user_id=owner,
+    )
+
+
+# ------------------------------------------------------------------ 口令
+
+
+def test_password_round_trip_and_salt():
+    h1, h2 = hash_password("correct horse"), hash_password("correct horse")
+    assert h1 != h2  # 每次加盐
+    assert verify_password("correct horse", h1)
+    assert not verify_password("wrong horse", h1)
+
+
+@pytest.mark.parametrize("stored", ["", "garbage", "md5$1$aa$bb", "pbkdf2_sha256$x$aa$bb"])
+def test_dirty_hash_never_verifies(stored):
+    assert verify_password("anything", stored) is False
+
+
+def test_empty_password_refused():
+    with pytest.raises(ValueError):
+        hash_password("")
+
+
+# ------------------------------------------------------------------ JWT
+
+
+def test_token_round_trip():
+    token, expires_at = encode_token(
+        subject=42, claims={"uid": 7, "name": "awu"}, secret=SECRET, ttl_hours=1
+    )
+    payload = decode_token(token, secret=SECRET)
+    assert payload["subject"] == 42
+    assert payload["uid"] == 7
+    assert expires_at > datetime.now(UTC)
+
+
+def test_expired_token_rejected():
+    now = int((datetime.now(UTC) - timedelta(hours=2)).timestamp())
+    expired = jwt.encode(
+        {"sub": "1", "typ": "user", "iat": now, "exp": now + 60}, SECRET, algorithm="HS256"
+    )
+    with pytest.raises(TokenError):
+        decode_token(expired, secret=SECRET)
+
+
+def test_wrong_secret_and_wrong_type_rejected():
+    token, _ = encode_token(subject=1, secret=SECRET, ttl_hours=1)
+    with pytest.raises(TokenError):
+        decode_token(token, secret="other-secret-0123456789abcdef0123456")
+    agent_token = jwt.encode(
+        {"sub": "1", "typ": "agent", "exp": int(NOW.timestamp()) + 600}, SECRET, algorithm="HS256"
+    )
+    with pytest.raises(TokenError):
+        decode_token(agent_token, secret=SECRET)
+
+
+# ------------------------------------------------------------------ 注册 / 登录
+
+
+@pytest.mark.asyncio
+async def test_register_normalizes_and_hashes():
+    repo = FakeRepo()
+    user = await RegisterUser(repo).execute(username="  AWu  ", password="12345678")
+    assert user.username == "awu"
+    assert user.display_name == "awu"
+    assert repo.hashes[user.id].startswith("pbkdf2_sha256$")
+    assert "12345678" not in repo.hashes[user.id]
+    assert repo.principals[user.principal_id].kind is PrincipalKind.USER
+    assert repo.commits == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("username", ["ab", "有中文", "a b", "x" * 33])
+async def test_register_rejects_bad_username(username):
+    with pytest.raises(InvalidArgument):
+        await RegisterUser(FakeRepo()).execute(username=username, password="12345678")
+
+
+@pytest.mark.asyncio
+async def test_register_rejects_weak_password_and_duplicates():
+    repo = FakeRepo()
+    with pytest.raises(InvalidArgument):
+        await RegisterUser(repo).execute(username="awu", password="short")
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    with pytest.raises(Conflict):
+        await RegisterUser(repo).execute(username="awu", password="12345678")
+
+
+@pytest.mark.asyncio
+async def test_login_issues_token_and_touches_last_login():
+    repo = FakeRepo()
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    token, expires_at, user = await LoginUser(
+        repo, jwt_secret=SECRET, ttl_hours=168
+    ).execute(username="AWU", password="12345678")
+    payload = decode_token(token, secret=SECRET)
+    assert payload["subject"] == user.principal_id
+    assert payload["uid"] == user.id
+    assert repo.logins and repo.logins[0][0] == user.id
+    assert expires_at > datetime.now(UTC)
+
+
+@pytest.mark.asyncio
+async def test_login_failures_are_indistinguishable():
+    repo = FakeRepo()
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    uc = LoginUser(repo, jwt_secret=SECRET, ttl_hours=1)
+    with pytest.raises(Forbidden) as wrong_pwd:
+        await uc.execute(username="awu", password="bad-password")
+    with pytest.raises(Forbidden) as no_user:
+        await uc.execute(username="nobody", password="12345678")
+    assert wrong_pwd.value.message == no_user.value.message
+
+
+@pytest.mark.asyncio
+async def test_disabled_user_cannot_login_or_load():
+    repo = FakeRepo()
+    user = await RegisterUser(repo).execute(username="awu", password="12345678")
+    repo.users[user.id] = UserAccount(
+        id=user.id,
+        principal_id=user.principal_id,
+        username=user.username,
+        display_name=user.display_name,
+        status="disabled",
+    )
+    with pytest.raises(Forbidden) as login:
+        await LoginUser(repo, jwt_secret=SECRET, ttl_hours=1).execute(
+            username="awu", password="12345678"
+        )
+    assert login.value.code == "auth.user_disabled"
+    with pytest.raises(Forbidden):
+        await load_user(repo, user.principal_id)
+
+
+# ------------------------------------------------------------------ 我的 agent
+
+
+@pytest.mark.asyncio
+async def test_my_agents_only_returns_owned():
+    repo = FakeRepo()
+    user = await RegisterUser(repo).execute(username="awu", password="12345678")
+    other = await RegisterUser(repo).execute(username="bwu", password="12345678")
+    repo.agents = [_agent(1, user.id), _agent(2, other.id), _agent(3, None)]
+
+    mine = await repo.list_agents_by_owner(user.id)
+    assert [a.id for a in mine] == [1]  # 别人的、平台的都不出现
+
+
+@pytest.mark.asyncio
+async def test_load_user_missing_principal():
+    with pytest.raises(NotFound):
+        await load_user(FakeRepo(), 999)

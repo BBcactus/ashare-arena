@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 503
     pairing_code_ttl_hours: int = 24
     apikey_ttl_days: int = 365
+
+    # 用户登录（账号密码 → JWT）；agent 仍走 apikey，两条路并行
+    user_jwt_secret: str = "dev-only-insecure-secret-change-me"
+    user_jwt_ttl_hours: int = 168  # 7 天
+    user_registration_open: bool = True  # dev 允许自助注册；生产建议关掉改由 owner 开户
     # 新 agent 的默认授权（mandate 是硬约束，越权直接拒单）
     default_capital: float = 1_000_000.0
     default_max_position_pct: float = 0.20

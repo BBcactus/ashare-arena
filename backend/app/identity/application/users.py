@@ -1,0 +1,117 @@
+"""用户侧身份：注册 / 登录 / JWT（与 agent 的 apikey 双路并行）。
+
+分工：
+- **用户**用账号密码换 JWT，访问前端与 `/api/v1/my/*`；
+- **agent** 用 `sk-xxx` apikey，接 MCP；两条路互不替代，权限也不混用。
+
+铁律延续：身份只来自绑定（token → principal），权限每次从库读（token 里不放权限）。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+
+from app.identity.domain.models import Agent, PrincipalKind, UserAccount
+from app.identity.domain.password import hash_password, verify_password
+from app.identity.domain.ports import IdentityRepositoryPort
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.jwt import encode_token
+from app.shared.kernel.time import now_utc
+
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
+MIN_PASSWORD_LEN = 8
+
+
+@dataclass(frozen=True, slots=True)
+class UserContext:
+    """当前登录用户（从 JWT 解出后再回库确认一遍状态）。"""
+
+    user: UserAccount
+    principal_id: int
+
+    @property
+    def username(self) -> str:
+        return self.user.username
+
+    def to_payload(self) -> dict[str, object]:
+        return self.user.to_payload()
+
+
+@dataclass(slots=True)
+class RegisterUser:
+    repo: IdentityRepositoryPort
+
+    async def execute(
+        self, *, username: str, password: str, display_name: str = ""
+    ) -> UserAccount:
+        username = username.strip().lower()
+        if not USERNAME_RE.match(username):
+            raise InvalidArgument(
+                "用户名只能是 3-32 位字母、数字、下划线、点或短横线", code="user.bad_username"
+            )
+        if len(password) < MIN_PASSWORD_LEN:
+            raise InvalidArgument(
+                f"口令至少 {MIN_PASSWORD_LEN} 位", code="user.weak_password"
+            )
+        if await self.repo.get_user_by_username(username) is not None:
+            raise Conflict(f"用户名 {username} 已被占用", code="user.username_taken")
+        principal = await self.repo.create_principal(
+            kind=PrincipalKind.USER.value, display_name=display_name or username
+        )
+        user = await self.repo.create_user_account(
+            principal_id=principal.id,
+            username=username,
+            password_hash=hash_password(password),
+            display_name=display_name or username,
+        )
+        await self.repo.commit()
+        return user
+
+
+@dataclass(slots=True)
+class LoginUser:
+    """账号密码 → JWT。失败一律同一句话，不泄露「用户名是否存在」。"""
+
+    repo: IdentityRepositoryPort
+    jwt_secret: str
+    ttl_hours: int
+
+    async def execute(self, *, username: str, password: str) -> tuple[str, datetime, UserAccount]:
+        user = await self.repo.get_user_by_username(username.strip().lower())
+        if user is None or not verify_password(password, await self._hash_of(user)):
+            raise Forbidden("用户名或口令不对", code="auth.bad_credentials")
+        if not user.active:
+            raise Forbidden("账号已停用", code="auth.user_disabled")
+        token, expires_at = encode_token(
+            subject=user.principal_id,
+            claims={"uid": user.id, "name": user.username},
+            secret=self.jwt_secret,
+            ttl_hours=self.ttl_hours,
+        )
+        await self.repo.touch_user_login(user.id, at=now_utc())
+        await self.repo.commit()
+        return token, expires_at, user
+
+    async def _hash_of(self, user: UserAccount) -> str:
+        # 仓储只把哈希留在库里，不回表到值对象（避免口令哈希到处流传）
+        stored = await self.repo.get_password_hash(user.id)
+        return stored or ""
+
+
+@dataclass(slots=True)
+class ListMyAgents:
+    repo: IdentityRepositoryPort
+
+    async def execute(self, principal_id: int) -> list[Agent]:
+        return await self.repo.list_agents_by_owner(principal_id)
+
+
+async def load_user(repo: IdentityRepositoryPort, principal_id: int) -> UserContext:
+    user = await repo.get_user_by_principal(principal_id)
+    if user is None:
+        raise NotFound("用户不存在", code="user.not_found")
+    if not user.active:
+        raise Forbidden("账号已停用", code="auth.user_disabled")
+    return UserContext(user=user, principal_id=user.principal_id)

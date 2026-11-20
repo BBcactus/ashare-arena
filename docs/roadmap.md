@@ -112,6 +112,18 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：用户登录（JWT）+ agent 归属用户（切片 O，2026-11-20）
+
+> 定位变了：这不是「单账号单 agent」，而是 **user 1─n agent**（严格隔离）。用户用账号密码登录前端，agent 用 `sk-xxx` 接 MCP，**两条路并行不互替**。
+
+- **模型**：`principal.kind` 增加 `user`；新表 `user_account`（`principal_id` / `username` 唯一 / `password_hash` / `status` / `last_login_at`）；`agent.owner_user_id`（NULL=平台公共 agent，历史数据保持可用）。迁移 `d13db1c29a3b`。
+- **口令**：`identity/domain/password.py` 用 PBKDF2-HMAC-SHA256（24 万轮、16 字节盐），格式 `pbkdf2_sha256$<iters>$<salt>$<hash>`，迭代数随哈希存，将来调高不用强制改密；脏哈希一律校验失败。
+- **JWT**：`shared/kernel/jwt.py`（PyJWT HS256），claims 只放 `sub`(principal_id)/`uid`/`name`/`iat`/`exp`/`typ=user`，**不放权限**（改权限立即生效）；过期/伪造/`typ` 不对统一 `auth.token_invalid`。
+- **端点**：`POST /auth/register`（自助注册受 `USER_REGISTRATION_OPEN` 控制）、`POST /auth/login`、`GET /auth/me`、`GET|POST /my/agents`、`GET /my/agents/{id}`（非本人 404 防枚举）。
+- **隔离**：`/my/agents` 只返回 `owner_user_id = 当前用户` 的 agent；创建时强制归属当前用户（不看请求体里的 owner）。
+- **验证**：`pytest` **326 passed**（新增 `tests/test_user_auth.py` 20 例：口令加盐/脏哈希/过期 token/`typ` 混用/登录不泄露账号存在/停用账号/归属隔离）；`ruff` 全绿；`alembic check` 干净；REST 89→**94** 条。真库冒烟：注册 awu → 重复注册 409 → 错密码 403（文案与不存在的用户一致）→ 登录拿 JWT → `/auth/me` 带 `last_login_at` → 建 `awu-alpha`/`awu-beta` 两个 agent 均 `owner_user_id=1` → 另一用户 bwu 的 `/my/agents` 为空、读 awu 的 agent 得 404 → 无 token 401、乱 token 403。
+- **缺口**：无找回密码 / 邮箱验证 / refresh token（7 天过期即重登）/ 登录失败限流；前端登录页与 agent 切换器未做（切片 P）；账户与 agent 绑定未做（切片 Q）。
+
 ### ✅ 已落地：kill_switch 全局紧急停止（切片 N，2026-11-20）
 
 > 日亏损熔断是**自动、按账户、按日**；kill_switch 是**人工、平台级、事故态**——出问题时先按下这个。

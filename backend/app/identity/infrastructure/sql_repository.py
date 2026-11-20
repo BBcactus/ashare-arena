@@ -20,6 +20,7 @@ from app.identity.domain.models import (
     PrincipalKind,
     PrincipalSession,
     SessionKind,
+    UserAccount,
 )
 from app.identity.infrastructure.models import (
     Agent as AgentRow,
@@ -35,6 +36,9 @@ from app.identity.infrastructure.models import (
 )
 from app.identity.infrastructure.models import (
     PrincipalSession as SessionRow,
+)
+from app.identity.infrastructure.models import (
+    UserAccount as UserAccountRow,
 )
 
 
@@ -64,9 +68,22 @@ def _agent(row: AgentRow) -> Agent:
         auto_level=AutoLevel(row.auto_level),
         autoexec_enabled=bool(row.autoexec_enabled),
         memory_namespace=row.memory_namespace,
+        owner_user_id=row.owner_user_id,
         playbook_id=row.playbook_id,
         created_at=row.created_at,
         updated_at=row.updated_at,
+    )
+
+
+def _user_account(row: UserAccountRow) -> UserAccount:
+    return UserAccount(
+        id=row.id,
+        principal_id=row.principal_id,
+        username=row.username,
+        display_name=row.display_name,
+        status=row.status,
+        last_login_at=row.last_login_at,
+        created_at=row.created_at,
     )
 
 
@@ -142,6 +159,7 @@ class SqlIdentityRepository:
         auto_level: str,
         memory_namespace: str,
         playbook_id: int | None = None,
+        owner_user_id: int | None = None,
     ) -> Agent:
         row = AgentRow(
             principal_id=principal_id,
@@ -155,6 +173,7 @@ class SqlIdentityRepository:
             auto_level=auto_level,
             memory_namespace=memory_namespace,
             playbook_id=playbook_id,
+            owner_user_id=owner_user_id,
             status=AgentStatus.ACTIVE.value,
         )
         self.session.add(row)
@@ -173,6 +192,66 @@ class SqlIdentityRepository:
     async def list_agents(self) -> list[Agent]:
         rows = (await self.session.execute(select(AgentRow).order_by(AgentRow.id))).scalars()
         return [_agent(r) for r in rows]
+
+    async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]:
+        rows = (
+            await self.session.execute(
+                select(AgentRow)
+                .where(AgentRow.owner_user_id == owner_user_id)
+                .order_by(AgentRow.id)
+            )
+        ).scalars()
+        return [_agent(r) for r in rows]
+
+    # -- 用户账号（前端登录） ----------------------------------------------
+
+    async def create_user_account(
+        self,
+        *,
+        principal_id: int,
+        username: str,
+        password_hash: str,
+        display_name: str,
+    ) -> UserAccount:
+        row = UserAccountRow(
+            principal_id=principal_id,
+            username=username,
+            password_hash=password_hash,
+            display_name=display_name,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _user_account(row)
+
+    async def get_user_by_username(self, username: str) -> UserAccount | None:
+        row = (
+            await self.session.execute(
+                select(UserAccountRow).where(UserAccountRow.username == username)
+            )
+        ).scalar_one_or_none()
+        return _user_account(row) if row is not None else None
+
+    async def get_user_by_principal(self, principal_id: int) -> UserAccount | None:
+        row = (
+            await self.session.execute(
+                select(UserAccountRow).where(UserAccountRow.principal_id == principal_id)
+            )
+        ).scalar_one_or_none()
+        return _user_account(row) if row is not None else None
+
+    async def get_password_hash(self, user_account_id: int) -> str | None:
+        return (
+            await self.session.execute(
+                select(UserAccountRow.password_hash).where(UserAccountRow.id == user_account_id)
+            )
+        ).scalar_one_or_none()
+
+    async def touch_user_login(self, user_account_id: int, *, at: datetime) -> None:
+        await self.session.execute(
+            update(UserAccountRow)
+            .where(UserAccountRow.id == user_account_id)
+            .values(last_login_at=at)
+        )
 
     # -- apikey -----------------------------------------------------------
 
