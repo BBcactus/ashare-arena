@@ -2,6 +2,7 @@
  * agent 查询/变更定义（TanStack Query）：身份 / 对话 / 自选。
  * queryKey 约定：['agent', resource, ...params]、['watch', resource, ...params]。
  */
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiDelete, apiGet, apiPost } from "@/lib/api";
@@ -11,10 +12,12 @@ import type {
   ChatMessagesResult,
   QuotesResult,
   SendDirectiveResult,
+  SendMessageResult,
   WatchItem,
   WatchSource,
   WatchlistResult,
 } from "@/lib/agent-types";
+import { streamTurnEvents } from "@/lib/turn-stream";
 import type { ToolResult } from "@/lib/types";
 
 /** 当前 agent 身份（dev 模式下后端退化为第一个 agent）。 */
@@ -59,6 +62,208 @@ export function useSendDirective() {
       void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
     },
   });
+}
+
+export interface OptimisticTurn {
+  clientMessageId: string;
+  batchId: string;
+  content: string;
+  status: "sending" | "failed" | "sent";
+  error?: string;
+}
+
+/** 前端幂等键（老浏览器 / 非 https 环境没有 randomUUID）。 */
+export function newClientMessageId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+  return `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * 对话：服务端历史 + 乐观消息 + 本轮实时事件流。
+ *
+ * - 乐观消息先以 `pending-{clientMessageId}` 的身份出现在列表里；
+ * - 失败保留在列表里可原地重试（同一个 client_message_id，后端幂等）；
+ * - 服务端出现同 `client_message_id` 的消息后，乐观气泡自动让位。
+ */
+export function useAgentChat(limit = 200) {
+  const qc = useQueryClient();
+  const messages = useChatMessages(limit);
+  const [turns, setTurns] = useState<OptimisticTurn[]>([]);
+
+  const send = useMutation({
+    mutationFn: (input: { content: string; clientMessageId: string }) =>
+      apiPost<ToolResult<SendMessageResult>>("/messages", {
+        content: input.content,
+        client_message_id: input.clientMessageId,
+      }),
+    onSuccess: (data, input) => {
+      const batchId =
+        data.fact?.batch_id ?? `turn-${input.clientMessageId}`;
+      setTurns((prev) =>
+        prev.map((turn) =>
+          turn.clientMessageId === input.clientMessageId
+            ? { ...turn, batchId, status: "sent" as const }
+            : turn
+        )
+      );
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+    },
+    onError: (error, input) => {
+      setTurns((prev) =>
+        prev.map((turn) =>
+          turn.clientMessageId === input.clientMessageId
+            ? { ...turn, status: "failed" as const, error: (error as Error).message }
+            : turn
+        )
+      );
+    },
+  });
+
+  const submit = (content: string): string | null => {
+    const trimmed = content.trim();
+    if (!trimmed) return null;
+    const clientMessageId = newClientMessageId();
+    setTurns((prev) => [
+      ...prev,
+      {
+        clientMessageId,
+        batchId: `turn-${clientMessageId}`,
+        content: trimmed,
+        status: "sending",
+      },
+    ]);
+    send.mutate({ content: trimmed, clientMessageId });
+    return clientMessageId;
+  };
+
+  const retry = (clientMessageId: string) => {
+    const turn = turns.find((item) => item.clientMessageId === clientMessageId);
+    if (!turn || turn.status === "sending") return;
+    setTurns((prev) =>
+      prev.map((item) =>
+        item.clientMessageId === clientMessageId
+          ? { ...item, status: "sending" as const, error: undefined }
+          : item
+      )
+    );
+    send.mutate({ content: turn.content, clientMessageId });
+  };
+
+  const items = messages.data?.fact?.items ?? [];
+  const serverClientIds = new Set(
+    items
+      .map((item) => item.client_message_id)
+      .filter((value): value is string => Boolean(value))
+  );
+  const pending = turns.filter(
+    (turn) => !serverClientIds.has(turn.clientMessageId)
+  );
+
+  // 本轮的 batch：刚发出的那轮优先；刷新后若最后一轮还没落 agent 气泡，也接上
+  const lastSent = [...turns].reverse().find((turn) => turn.status === "sent");
+  const lastUser = [...items]
+    .reverse()
+    .find((item) => item.role === "user" && item.batch_id);
+  const lastUserAnswered = lastUser
+    ? items.some(
+        (item) => item.role === "agent" && item.batch_id === lastUser.batch_id
+      )
+    : true;
+  const activeBatchId =
+    lastSent?.batchId ?? (!lastUserAnswered ? lastUser?.batch_id : null) ?? null;
+
+  return {
+    messages,
+    items,
+    pending,
+    activeBatchId,
+    submit,
+    retry,
+    sending: send.isPending,
+  };
+}
+
+export interface TurnStreamState {
+  text: string;
+  progress: string | null;
+  status: "idle" | "streaming" | "done" | "error";
+  error: string | null;
+}
+
+const IDLE_TURN: TurnStreamState = {
+  text: "",
+  progress: null,
+  status: "idle",
+  error: null,
+};
+
+/** 订阅一轮对话的 turn 事件（reset/delta/progress/done/error）。 */
+export function useTurnStream(batchId: string | null): TurnStreamState {
+  const qc = useQueryClient();
+  const [state, setState] = useState<TurnStreamState>(IDLE_TURN);
+
+  useEffect(() => {
+    if (!batchId) {
+      setState(IDLE_TURN);
+      return;
+    }
+    const controller = new AbortController();
+    setState({ text: "", progress: null, status: "streaming", error: null });
+
+    void streamTurnEvents(batchId, {
+      signal: controller.signal,
+      onEvent: (event) => {
+        setState((prev) => {
+          switch (event.kind) {
+            case "reset":
+              return { ...prev, text: "", progress: null, status: "streaming" };
+            case "delta":
+              return {
+                ...prev,
+                text: prev.text + String(event.payload.text ?? ""),
+              };
+            case "progress":
+              return {
+                ...prev,
+                progress: String(event.payload.message ?? ""),
+              };
+            case "done": {
+              const final =
+                typeof event.payload.text === "string" && event.payload.text
+                  ? event.payload.text
+                  : prev.text;
+              return { ...prev, text: final, progress: null, status: "done" };
+            }
+            case "error":
+              return {
+                ...prev,
+                progress: null,
+                status: "error",
+                error: String(event.payload.message ?? "执行失败"),
+              };
+            default:
+              return prev;
+          }
+        });
+        if (event.kind === "done" || event.kind === "error") {
+          void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+        }
+      },
+    }).catch((error: unknown) => {
+      if (controller.signal.aborted) return;
+      setState((prev) =>
+        prev.status === "done"
+          ? prev
+          : { ...prev, status: "error", error: (error as Error).message }
+      );
+    });
+
+    return () => controller.abort();
+  }, [batchId, qc]);
+
+  return state;
 }
 
 /** 自选清单（source 省略 = 用户 + agent 全部）。 */

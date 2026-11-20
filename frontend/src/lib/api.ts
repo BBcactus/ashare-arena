@@ -3,7 +3,7 @@ import { currentAgentId, currentToken, useAuthStore } from "@/lib/auth-storage";
 export const API_PREFIX = "/api/v1";
 
 /** 请求头：登录后自动带 JWT 与当前 agent（未登录则一个都不带，兼容 dev）。 */
-function authHeaders(): Record<string, string> {
+export function authHeaders(): Record<string, string> {
   const token = currentToken();
   if (!token) return {};
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };

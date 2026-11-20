@@ -7,7 +7,7 @@ import {
 } from "@/components/chat/activity-panel";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { InputBar } from "@/components/chat/input-bar";
-import { MessageList, MessageListSkeleton } from "@/components/chat/message-list";
+import { AgentChat, AgentChatSkeleton } from "@/components/chat/agent-chat";
 import { QuickActions } from "@/components/chat/quick-actions";
 import { Button } from "@/components/ui/button";
 import {
@@ -20,9 +20,9 @@ import {
 import { Input } from "@/components/ui/input";
 import {
   useAgentActivity,
+  useAgentChat,
   useAgentMe,
-  useChatMessages,
-  useSendDirective,
+  useTurnStream,
 } from "@/lib/agent-queries";
 import { ErrorState } from "@/components/market/data-state";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -98,16 +98,16 @@ export function ChatPage() {
   const online = Boolean(
     myAgents.data?.items?.find((a) => a.agent_id === me.data?.agent_id)?.online,
   );
-  const messages = useChatMessages(200);
+  const chat = useAgentChat(200);
+  const stream = useTurnStream(chat.activeBatchId);
   const activity = useAgentActivity(50);
-  const send = useSendDirective();
   const [draft, setDraft] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   if (me.isPending) {
     return (
       <Card className="h-[calc(100dvh-7.5rem)] min-h-[420px]">
-        <MessageListSkeleton />
+        <AgentChatSkeleton />
       </Card>
     );
   }
@@ -121,8 +121,6 @@ export function ChatPage() {
     );
   }
 
-  const fact = messages.data?.fact;
-  const list = fact?.items ?? [];
 
   return (
     <Card className="flex h-[calc(100dvh-7.5rem)] min-h-[480px] flex-col overflow-hidden">
@@ -154,15 +152,22 @@ export function ChatPage() {
           value="chat"
           className="mt-0 min-h-0 flex-1 overflow-y-auto data-[state=inactive]:hidden"
         >
-          {messages.isPending ? (
-            <MessageListSkeleton />
-          ) : messages.isError ? (
+          {chat.messages.isPending ? (
+            <AgentChatSkeleton />
+          ) : chat.messages.isError ? (
             <ErrorState
-              message={(messages.error as Error).message}
-              onRetry={() => void messages.refetch()}
+              message={(chat.messages.error as Error).message}
+              onRetry={() => void chat.messages.refetch()}
             />
           ) : (
-            <MessageList messages={list} pending={send.isPending} />
+            <AgentChat
+              items={chat.items}
+              pending={chat.pending}
+              stream={stream}
+              activeBatchId={chat.activeBatchId}
+              onRetry={chat.retry}
+              retrying={chat.sending}
+            />
           )}
         </TabsContent>
 
@@ -185,26 +190,21 @@ export function ChatPage() {
 
       <div className="space-y-2 border-t px-3 pt-3">
         <QuickActions
-          disabled={send.isPending}
+          disabled={chat.sending}
           onPick={(text) => {
             setDraft(text);
             textareaRef.current?.focus();
           }}
         />
-        {send.isError ? (
-          <p className="text-xs text-destructive">
-            {(send.error as Error).message}
-          </p>
-        ) : null}
       </div>
 
       <InputBar
         ref={textareaRef}
         value={draft}
         onValueChange={setDraft}
-        sending={send.isPending}
+        sending={chat.sending}
         disabled={me.data.status !== "active"}
-        onSend={(text) => send.mutate(text)}
+        onSend={(text) => chat.submit(text)}
       />
     </Card>
   );

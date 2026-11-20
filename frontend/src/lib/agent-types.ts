@@ -15,6 +15,10 @@ export interface ChatMessage {
   role: MessageRole;
   content: string;
   trace_id: string | null;
+  /** 一轮对话的批次（`turn-{client_message_id}`），agent 气泡与事件流对齐用 */
+  batch_id?: string | null;
+  /** 前端幂等键：乐观消息与后端消息按它对齐 */
+  client_message_id?: string | null;
   meta: Record<string, unknown>;
   created_at: string | null;
 }
@@ -76,6 +80,15 @@ export interface SendDirectiveResult {
   message: ChatMessage;
   event_id: number;
   woken_agents: number[];
+}
+
+export interface SendMessageResult {
+  message: ChatMessage;
+  event_id: number | null;
+  woken_agents: number[];
+  batch_id: string;
+  /** 幂等命中：同一条 message 已存在，不会再唤醒 */
+  deduped: boolean;
 }
 
 export type ActivityKind = "wake" | "note" | "plan" | "agenda";
