@@ -18,6 +18,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.identity.api.deps import AgentIdentityDep, extract_key
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.wake import ClaimWakes, CompleteWake, ReapTimeouts
 from app.shared.events.domain.models import NewEvent, WakeOutcome
@@ -25,6 +26,7 @@ from app.shared.events.domain.ports import EventStorePort
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.errors import Forbidden
 from app.shared.kernel.result import jsonable
 from app.shared.kernel.time import now_utc
 
@@ -132,12 +134,25 @@ async def list_events(
     )
 
 
+
+def _agent_scope(request: Request, identity, requested: int | None) -> int:
+    """带凭证时只认自己（防领他人队列）；dev 无凭证时沿用 query 的 agent_id。
+
+    唤醒通道是「谁的 agent 谁来领」，不是管理员通道：凭证 = apikey 或用户 JWT。
+    """
+    if extract_key(request):
+        return identity.agent.id
+    return requested or identity.agent.id
+
+
 @router.get("/agent/events/stream")
 async def stream_events(
     request: Request,
-    agent_id: Annotated[int, Query(ge=1, description="订阅唤醒的 agent")],
+    identity: AgentIdentityDep,
+    agent_id: Annotated[int | None, Query(ge=1, description="订阅唤醒的 agent")] = None,
 ):
     """SSE 长连接：认领该 agent 的唤醒项并即时推送（每 2 秒一拍）。"""
+    agent_id = _agent_scope(request, identity, agent_id)
 
     async def event_source():
         last_beat = now_utc()
@@ -183,10 +198,13 @@ async def stream_events(
 
 @router.post("/wakes/claim")
 async def claim_wakes(
+    request: Request,
+    identity: AgentIdentityDep,
     agent_id: Annotated[int | None, Query(ge=1)] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ):
     """轮询兜底：长连接不可用时，listener 定时来这里取唤醒项。"""
+    agent_id = _agent_scope(request, identity, agent_id)
     async with session_scope() as session:
         store = SqlEventStore(session)
         claimed = await ClaimWakes(store).execute(limit=limit, agent_id=agent_id)
@@ -245,9 +263,13 @@ async def list_wakes(
 
 
 @router.post("/agent/wake/done")
-async def wake_done(body: WakeDoneBody):
+async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentityDep):
     """`wake.done`：结束本轮，必须给 outcome（否则 5 分钟后系统代关记 timeout）。"""
     async with session_scope() as session:
+        if extract_key(request):
+            run = await SqlEventStore(session).get_run_by_session(body.session_id)
+            if run is None or run.agent_id != identity.agent.id:
+                raise Forbidden("这个唤醒会话不属于当前 agent", code="wake.not_owned")
         fact = await CompleteWake(SqlEventStore(session)).execute(
             session_id=body.session_id,
             outcome=body.outcome,
