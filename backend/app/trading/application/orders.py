@@ -44,6 +44,7 @@ from app.trading.domain.models import (
     money,
 )
 from app.trading.domain.ports import MarketReadPort, TradingRepository
+from app.trading.domain.rejections import scope_of
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,6 +318,8 @@ async def place_order(
                 "qty": cmd.qty,
                 "error": exc.code,
                 "message": exc.message,
+                # 拒单分层：市场不接(market) / 券商不接(broker) / 平台不授权(platform)
+                "scope": scope_of(exc.code).value,
                 **(exc.detail or {}),
             },
         )

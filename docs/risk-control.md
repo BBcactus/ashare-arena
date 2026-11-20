@@ -34,6 +34,16 @@
 
 > 第 6 项是**两道校验合一**：主板只查涨跌停区间；科创/创业先查涨跌停区间再∩价格笼子（`[卖出基准×0.98, 买入基准×1.02]`），见 `trading-rules-reference.md` §2/§3。
 
+**分层落库（实现现状）**：拒单时 `audit_log.result='rejected'`，`detail.scope` 记 `market` / `broker` / `platform`，与 `detail.error`（拒单码）并列，agent 一眼分清「市场不接」还是「平台不授权」。映射在 `backend/app/trading/domain/rejections.py::scope_of()`：
+
+| scope | 拒单码 |
+|---|---|
+| `market` | `risk.bad_qty`、`risk.price_out_of_cage` |
+| `platform` | `risk.mandate.*`、`risk.breaker.*`、`risk.frozen*`、`risk.held_session*` |
+| `broker`（兜底） | 其余（`risk.bad_side` / `risk.bad_price` / `quote.*` / `stock.not_found` / `account.*` / `risk.insufficient_*`） |
+
+> 未知码按 `broker` 归类——宁可说「市场不接」，也不要把规则问题误报成 agent 越权。
+
 ---
 
 ## 三、Role mandate（授权对象，平台风控的根）
