@@ -1624,16 +1624,35 @@ class SqlSyncRepository:
         return grouped
 
     async def latest_overseas(self) -> list[dict]:
-        """每个外盘指数最近一根（按 us_date 取最新）。"""
+        """每个外盘指数最近一根，涨跌幅用最近两根收盘价现算（不信任库里的口径）。
+
+        历史上 longtou 导入的 `change_pct` 是百分数、实时采集写的是比例，
+        直接读会差 100 倍；这里统一用 close/prev_close-1 得到比例。
+        """
         sql = text(
             """
-            select distinct on (secid) secid, us_date, close, change_pct
-              from overseas_kline
+            select secid, us_date, close, change_pct, rn
+              from (
+                select secid, us_date, close, change_pct,
+                       row_number() over (partition by secid order by us_date desc) as rn
+                  from overseas_kline
+              ) t
+             where rn <= 2
              order by secid, us_date desc
             """
         )
         rows = (await self._session.execute(sql)).mappings().all()
-        return [dict(row) for row in rows]
+        latest: dict[str, dict] = {}
+        for row in rows:
+            item = latest.setdefault(
+                row["secid"], {"secid": row["secid"], "us_date": row["us_date"], "close": row["close"], "change_pct": None}
+            )
+            if row["rn"] == 2 and item.get("close") and row["close"]:
+                try:
+                    item["change_pct"] = float(item["close"]) / float(row["close"]) - 1
+                except (ArithmeticError, TypeError, ValueError):
+                    item["change_pct"] = None
+        return list(latest.values())
 
     async def commit(self) -> None:
         await self._session.commit()

@@ -7,6 +7,7 @@ import { DragonTigerPage } from "@/pages/DragonTigerPage";
 import { LimitUpPage } from "@/pages/LimitUpPage";
 import { MarketPage } from "@/pages/MarketPage";
 import { SectorsPage } from "@/pages/SectorsPage";
+import { IndexDetailPage } from "@/pages/IndexDetailPage";
 import { StockDetailPage } from "@/pages/StockDetailPage";
 import { StocksPage } from "@/pages/StocksPage";
 import { MePage } from "@/pages/MePage";
@@ -21,6 +22,7 @@ export default function App() {
         <Route path="/market" element={<MarketPage />} />
         <Route path="/market/stocks" element={<StocksPage />} />
         <Route path="/market/stock/:code" element={<StockDetailPage />} />
+        <Route path="/market/index/:key" element={<IndexDetailPage />} />
         <Route path="/market/limit-up" element={<LimitUpPage />} />
         <Route path="/market/dragon-tiger" element={<DragonTigerPage />} />
         <Route path="/market/sectors" element={<SectorsPage />} />

@@ -47,6 +47,7 @@ export function MarketPage() {
   return (
     <div className="space-y-4">
       <IndexBar />
+      <OverseasCard />
       <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />
 
       <div className="grid gap-4 lg:grid-cols-12">
@@ -125,7 +126,6 @@ export function MarketPage() {
         <SectorWaterCard />
         <ThemeCard />
         <CapitalCard />
-        <OverseasCard />
       </div>
 
       <DashboardCard size="auto">

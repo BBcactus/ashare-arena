@@ -101,6 +101,19 @@ export function useIndexKline(index: IndexKey) {
   });
 }
 
+/** 指数日线历史（详情页）：60s 刷新，默认近一年。 */
+export function useIndexHistory(index: IndexKey, count = 250) {
+  return useQuery({
+    queryKey: ["market", "index", index, "history", count],
+    queryFn: () =>
+      apiGet<ToolResult<IndexKlineFact>>(`/market/index/${index}/kline`, {
+        period: "1d",
+        count,
+      }),
+    refetchInterval: 60000,
+  });
+}
+
 /** 涨停池：10s 刷新。 */
 export function useLimitUpPool(page = 1, pageSize = 50) {
   return useQuery({

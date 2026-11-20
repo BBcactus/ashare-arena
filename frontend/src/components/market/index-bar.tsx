@@ -1,3 +1,5 @@
+import { Link } from "react-router-dom";
+
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
@@ -12,9 +14,12 @@ function IndexCard({ item, hint }: { item: IndexSnapshotItem; hint?: string }) {
     item.change_pct !== null ? item.change_pct / 100 : null;
 
   return (
-    <Card>
+    <Card className="transition-colors hover:border-primary/50">
       <CardContent className="p-4" title={close === null ? hint : undefined}>
-        <div className="text-xs text-muted-foreground">{item.name}</div>
+        <div className="flex items-center justify-between text-xs text-muted-foreground">
+          <span>{item.name}</span>
+          <span className="text-[10px] opacity-0 transition-opacity group-hover:opacity-100">详情 ↗</span>
+        </div>
         <div
           className={cn(
             "mt-1 text-xl font-semibold tabular-nums",
@@ -69,7 +74,9 @@ export function IndexBar() {
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 xl:grid-cols-6">
       {indexes.map((item) => (
-        <IndexCard key={item.key} item={item} hint={hint} />
+        <Link key={item.key} to={`/market/index/${item.key}`} className="group block">
+          <IndexCard item={item} hint={hint} />
+        </Link>
       ))}
     </div>
   );
