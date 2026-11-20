@@ -35,6 +35,24 @@ if (-not (Test-Port 6379)) {
 Write-Host "      中间件 OK" -ForegroundColor Green
 
 # 2. 后端
+
+function Stop-StaleListener {
+    param([int]$port)
+    # 旧实例占着端口会很坑：新进程起不来、请求打到旧代码。启动前先按端口清理。
+    $pids = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty OwningProcess -Unique
+    foreach ($p in $pids) {
+        try {
+            Stop-Process -Id $p -Force -ErrorAction Stop
+            Write-Host "[clean] 已停止占用 $port 的旧进程 PID $p" -ForegroundColor Yellow
+        } catch {
+            Write-Host "[clean] 占用 $port 的 PID $p 停不掉（可能是 WSL/其它会话）：在 WSL 里执行 wsl -e pkill -f uvicorn" -ForegroundColor Red
+        }
+    }
+    if ($pids) { Start-Sleep -Seconds 2 }
+}
+Stop-StaleListener -port 8700
+
 Write-Host "[2/3] 启动后端 http://localhost:8700 ..." -ForegroundColor Cyan
 Start-Process powershell -ArgumentList @(
     "-NoExit", "-Command",

@@ -33,6 +33,11 @@ PRESETS: dict[str, CliPreset] = {
         command=("claude", "-p", "--output-format", "stream-json", "--verbose"),
     ),
     "codex": CliPreset(name="codex", command=("codex", "exec", "-")),
+    # 兼容其它 agent CLI：只要能「无头吃 stdin、把回答写 stdout」就能接
+    # （qwen-code / dsh / workerbuddy 等，命令名与参数按各自文档填；不支持无头模式的只能走 pty，另议）
+    "qwen": CliPreset(name="qwen", command=("qwen", "-p")),
+    "dsh": CliPreset(name="dsh", command=("dsh", "-p")),
+    "workerbuddy": CliPreset(name="workerbuddy", command=("workerbuddy", "-p")),
     # 自测用：把 prompt 原样打回来，不调模型、不依赖外部命令
     "echo": CliPreset(
         name="echo",
