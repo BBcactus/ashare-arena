@@ -109,3 +109,39 @@ def test_file_lock_is_single_instance(tmp_path: Path) -> None:
     first.release()
     assert second.acquire()
     second.release()
+
+
+def test_prompt_lists_recent_events_when_coalesced() -> None:
+    """一次唤醒可能代表一批事件（合并投递），prompt 必须把这一批列出来。"""
+    ctx = WakeContext(
+        agent_id=2,
+        agent_name="阿戊",
+        session_id="wake:12",
+        origin="rule",
+        access="held",
+        event_type="market.limit_up",
+        event_payload={"code": "600001", "name": "甲"},
+        mandate={"capital": 100000},
+        now_text="2026-11-20 10:30:00",
+    )
+    recent = [
+        {
+            "type": "market.limit_up",
+            "subject_id": "600001",
+            "payload": {"name": "甲"},
+            "as_of": "2026-11-20T10:29:00+08:00",
+        },
+        {
+            "type": "market.break_board",
+            "subject_id": "600002",
+            "payload": {},
+            "as_of": "2026-11-20T10:28:00+08:00",
+        },
+    ]
+    prompt = build_prompt(ctx, recent=recent)
+
+    assert "## 最近事件" in prompt
+    assert "market.limit_up · 600001 甲" in prompt
+    assert "market.break_board · 600002" in prompt
+    assert prompt.index("## 四、") < prompt.index("## 最近事件")
+    assert prompt.index("## 最近事件") < prompt.index("## 收尾")

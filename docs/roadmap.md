@@ -112,6 +112,15 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：事件补全（event.list 工具 + prompt 最近事件）（切片 K，2026-11-20）
+
+> 合并投递省了唤醒次数，但也带来新问题：一次唤醒只带一个事件，agent 看不到「一起发生的另一批」。这个切片把上下文补回来。
+
+- **MCP 新工具** `event_list(types, subject_id, limit=20)`（唤醒组，第 24 个工具）：读事件中枢最近事件，`types` 逗号分隔。
+- **Listener prompt 新增「最近事件」段**（`_recent()`，最多 10 条 + 「还有 N 条用 event_list 查」提示）：`daemon._context()` 先 `client.recent_events(limit=10)`，再 `build_prompt(..., recent=...)`；插在第四段之后、收尾规则之前。
+- **验证**：`pytest` **233 passed**（新增 prompt 最近事件段用例）；`server.list_tools()` = **24**；真机 `--cli echo --once` 生成的 `prompt.md` 第 33 行起确实列出 `trading.order_filled` / `trading.order_cancelled` / `market.sector_surge` 等最近事件。
+- **与规范的差距**：`event_list` 不支持按时间游标（`after_id`）增量拉；prompt 里的事件是「全局最近 10 条」，不是「本次唤醒对应的那批」（靠 `dedupe`/时间近似）；agent 侧仍无 MCP 工具读 `run_record`（活动流仅前端可见）。
+
 ### ✅ 已落地：交易事件回灌（切片 J，2026-11-20）
 
 > 闭环的第三只脚。下单只是排队，成交由 matcher 异步完成——没有事件，agent 只能轮询券商状态，等于「下了单不知道成没成」。

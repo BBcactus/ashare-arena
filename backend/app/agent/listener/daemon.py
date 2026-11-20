@@ -212,9 +212,10 @@ class Listener:
 
     async def _context(
         self, item: dict[str, Any]
-    ) -> tuple[WakeContext, dict[str, Any], list[dict[str, Any]]]:
+    ) -> tuple[WakeContext, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
         desk = await self.client.desk()
         notes = await self.client.notes(limit=3)
+        recent = await self.client.recent_events(limit=10)
         me = await self.client.me()
         return WakeContext(
             agent_id=int(item.get("agent_id") or self.config.agent_id),
@@ -226,7 +227,7 @@ class Listener:
             event_payload=item.get("event_payload") or {},
             mandate=me.get("mandate") or {},
             now_text=time.strftime("%Y-%m-%d %H:%M:%S"),
-        ), desk, notes
+        ), desk, notes, recent
 
     async def _run_session(self, item: dict[str, Any]) -> SessionOutcome | None:
         session_id = str(item.get("session_id") or "")
@@ -237,11 +238,13 @@ class Listener:
         session_dir = self.config.workdir / session_id.replace(":", "-")
         session_dir.mkdir(parents=True, exist_ok=True)
 
-        ctx, desk, notes = await self._context(item)
+        ctx, desk, notes, recent = await self._context(item)
         owner_notes = ""
         if self.config.notes_path and self.config.notes_path.exists():
             owner_notes = self.config.notes_path.read_text(encoding="utf-8")
-        prompt = build_prompt(ctx, desk=desk, notes=notes, owner_notes=owner_notes)
+        prompt = build_prompt(
+            ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+        )
         (session_dir / "prompt.md").write_text(prompt, encoding="utf-8")
 
         env = {

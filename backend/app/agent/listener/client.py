@@ -97,6 +97,20 @@ class ArenaClient:
             logger.warning("读 desk 失败：%s", exc)
             return {}
 
+    async def recent_events(self, limit: int = 10) -> list[dict[str, Any]]:
+        """最近事件：合并投递后一次唤醒可能代表一批事件，读回来补全上下文。"""
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    self._url("/events"),
+                    params={"limit": limit},
+                    headers=self._headers,
+                )
+                response.raise_for_status()
+                return list(self._unwrap(response.json()).get("events") or [])
+        except (httpx.HTTPError, KeyError, ValueError):
+            return []
+
     async def notes(self, limit: int = 3) -> list[dict[str, Any]]:
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:

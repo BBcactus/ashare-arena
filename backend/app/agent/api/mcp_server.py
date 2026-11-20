@@ -375,6 +375,30 @@ async def event_create(
         return _gap(exc)
 
 
+@server.tool(
+    description="读最近事件（合并投递后用来补全上下文）：types 逗号分隔，subject_id 过滤单标的"
+)
+async def event_list(
+    types: str = "", subject_id: str = "", limit: int = 20
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": max(1, min(limit, 100))}
+    if types:
+        params["types"] = [t.strip() for t in types.split(",") if t.strip()]
+    if subject_id:
+        params["subject_id"] = subject_id
+    try:
+        data = await _request("GET", "/api/v1/events", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+    events = data.get("events") or []
+    return {
+        "fact": {"items": events, "count": data.get("count", len(events))},
+        "gap": None if events else "该条件下没有事件",
+        "evidence": "事件中枢持久化事件流（倒序最新在前）",
+        "as_of": data.get("as_of"),
+    }
+
+
 def main() -> None:
     """stdio 启动（Claude Code / Codex CLI 会以子进程方式拉起）。"""
     server.run(transport="stdio")

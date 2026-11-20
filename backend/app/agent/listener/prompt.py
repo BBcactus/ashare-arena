@@ -29,6 +29,22 @@ SOURCE_LABELS: dict[str, str] = {
 }
 
 #: 四段之外的收尾指令（每次都要求，否则唤醒没有闭环）
+def _recent(events: list[dict[str, Any]], limit: int = 10) -> str:
+    """一次性事件洪峰（如一轮 28 只涨停）只唤醒一次，这里把这一批补齐。"""
+    lines = ["## 最近事件（倒序，最新在前）", ""]
+    for event in events[:limit]:
+        subject = event.get("subject_id") or ""
+        payload = event.get("payload") or {}
+        detail = payload.get("name") or payload.get("sector_name") or ""
+        stamp = str(event.get("as_of") or event.get("created_at") or "")[:19]
+        lines.append(
+            f"- [{stamp}] {event.get('type')} · {subject} {detail}".rstrip()
+        )
+    if len(events) > limit:
+        lines.append(f"- …… 还有 {len(events) - limit} 条，用 `event_list` 工具查全量")
+    return "\n".join(lines)
+
+
 CLOSING_RULES = """\
 ## 收尾（必须）
 
@@ -143,9 +159,12 @@ def build_prompt(
     desk: dict[str, Any] | None = None,
     notes: list[dict[str, Any]] | None = None,
     owner_notes: str = "",
+    recent: list[dict[str, Any]] | None = None,
 ) -> str:
-    """拼出一次唤醒的完整 prompt（四段 + owner 持久指令 + 收尾规则）。"""
+    """拼出一次唤醒的完整 prompt（四段 + 最近事件 + owner 持久指令 + 收尾规则）。"""
     parts = [_who(ctx), _situation(ctx), _tools(ctx), _last_time(desk, notes)]
+    if recent:
+        parts.append(_recent(recent))
     if owner_notes.strip():
         parts.append(
             "## 五、owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip()

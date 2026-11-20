@@ -58,7 +58,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `docs/risk-control.md` | 风控引擎（三层 / mandate / 熔断 / 四闸门） |
 | `docs/account-ledger.md` | 账户资金模型（资金三态 / 四表 / T+1） |
 | `docs/collection-schedule.md` | 采集调度表（进程 / 时间轴 / 锁与租约） |
-| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 23工具） |
+| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 24工具） |
 | `docs/backtest-engine.md` | 回测引擎（同链路重放 / 防未来函数） |
 | `docs/security.md` | 安全细则（认证 / 授权 / 防自激 / apikey） |
 | `docs/notification.md` | 通知通道（三方向 / Push 唤醒 / 优先级） |
