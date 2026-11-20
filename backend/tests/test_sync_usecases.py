@@ -6,7 +6,11 @@ from datetime import date
 import pytest
 
 from app.marketdata.application.sync import SyncSectorFlowHistory, SyncSectorMembers
-from app.marketdata.domain.models import SectorFlowPoint, SectorMember
+from app.marketdata.domain.models import (
+    SectorFlowPoint,
+    SectorMember,
+    StockThemeRow,
+)
 from app.shared.kernel.errors import DataUnavailable
 
 
@@ -99,3 +103,39 @@ async def test_sector_members_replaces_codes():
     result = await SyncSectorMembers(port, repo).execute()
     assert result.fact["rows"] == 2
     assert repo.members["BK0475"] == ["600000", "600036"]
+
+
+class _ThemePort:
+    async def get_stock_themes(self, codes, concurrency=4):
+        return {"600000": StockThemeRow(code="600000", name="浦发银行", themes=("银行",))}
+
+
+class _ThemeRepo:
+    def __init__(self):
+        self.rebuilt: list[date] = []
+        self.commits = 0
+
+    async def upsert_stock_themes(self, trade_date, rows, *, ingested_at):
+        return len(rows)
+
+    async def rebuild_theme_daily(self, trade_date, *, ingested_at):
+        self.rebuilt.append(trade_date)
+        return 7
+
+    async def commit(self):
+        self.commits += 1
+
+
+@pytest.mark.asyncio
+async def test_stock_themes_rebuilds_daily_from_zt_pool_only():
+    """题材榜必须按当日涨停池重算，不能拿三池并集数家数（曾出现 65 家 vs 实际 6 家）。"""
+    from app.marketdata.application.sync_extras import SyncStockThemes
+
+    repo = _ThemeRepo()
+    result = await SyncStockThemes(_ThemePort(), repo).execute(
+        ["600000"], trade_date=date(2026, 11, 19)
+    )
+    assert result.gap is None
+    assert repo.rebuilt == [date(2026, 11, 19)]
+    assert result.fact["themes"] == 7
+    assert repo.commits == 1

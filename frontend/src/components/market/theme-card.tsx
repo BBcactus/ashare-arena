@@ -41,10 +41,10 @@ export function ThemeCard() {
             <span className="truncate">{row.theme}</span>
             <span className="flex shrink-0 items-center gap-1.5">
               <Badge variant="secondary" className="num">
-                {row.zt_count ?? 0} 板
+                {row.zt_count ?? 0} 家
               </Badge>
               <span className="num text-[11px] text-muted-foreground">
-                最高 {row.max_board ?? "-"}
+                最高 {row.max_board ?? "-"} 板
               </span>
             </span>
           </div>

@@ -646,6 +646,46 @@ class SqlSyncRepository:
             await self._session.execute(stmt)
         return len(values)
 
+    async def rebuild_theme_daily(self, trade_date, *, ingested_at: datetime) -> int:
+        """按「当日涨停池 ∩ 个股题材标签」重算题材榜。
+
+        题材归因的口径是「这条故事今天有几家涨停」，所以只能统计当日涨停的股票；
+        拿三池并集（含炸板/跌停/强势股）去数会把家数放大好几倍。
+        """
+        await self._session.execute(
+            text("delete from theme_daily where trade_date = :day"),
+            {"day": trade_date},
+        )
+        result = await self._session.execute(
+            text(
+                """
+                insert into theme_daily
+                    (trade_date, theme, zt_count, max_board, board_sum, codes, ingested_at)
+                select :day,
+                       t.theme,
+                       count(*) as zt_count,
+                       max(coalesce(z.limit_days, 1)) as max_board,
+                       sum(coalesce(z.limit_days, 1)) as board_sum,
+                       jsonb_agg(
+                           jsonb_build_object(
+                               'code', z.code,
+                               'name', z.name,
+                               'board', coalesce(z.limit_days, 1)
+                           )
+                           order by coalesce(z.limit_days, 1) desc, z.code
+                       ) as codes,
+                       :ingested_at
+                  from stock_theme s
+                  join zt_pool z on z.code = s.code and z.trade_date = s.trade_date
+                 cross join lateral jsonb_array_elements_text(s.themes) as t(theme)
+                 where s.trade_date = :day
+                 group by t.theme
+                """
+            ),
+            {"day": trade_date, "ingested_at": ingested_at},
+        )
+        return result.rowcount or 0
+
     async def replace_theme_daily(self, trade_date, rows, *, ingested_at: datetime) -> int:
         await self._session.execute(delete(ThemeDaily).where(ThemeDaily.trade_date == trade_date))
         if not rows:

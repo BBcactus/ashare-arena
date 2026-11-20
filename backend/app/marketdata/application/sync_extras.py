@@ -170,9 +170,9 @@ class SyncStockThemes:
         written = await self._repo.upsert_stock_themes(
             target, list(rows.values()), ingested_at=ingested_at
         )
-        board_rows = build_theme_daily(rows.values())
-        themes_written = await self._repo.replace_theme_daily(
-            target, board_rows, ingested_at=ingested_at
+        # 题材榜只统计当日涨停的股票（题材归因的口径是「有几家涨停」）
+        themes_written = await self._repo.rebuild_theme_daily(
+            target, ingested_at=ingested_at
         )
         await self._repo.commit()
         return ok(
@@ -185,20 +185,6 @@ class SyncStockThemes:
             evidence="东财 stock/get（f57/f58/f100/f128/f129）",
             as_of=ingested_at,
         )
-
-
-def build_theme_daily(rows: Sequence[StockThemeRow]) -> list:
-    """按题材聚合当日涨停归属：只保留至少出现一次的题材。"""
-    from app.marketdata.domain.models import ThemeDailyRow
-
-    counts: dict[str, list[str]] = {}
-    for row in rows:
-        for theme in row.themes:
-            counts.setdefault(theme, []).append(row.code)
-    return [
-        ThemeDailyRow(theme=theme, zt_count=len(codes), board_sum=len(codes), codes=tuple(codes))
-        for theme, codes in sorted(counts.items(), key=lambda item: (-len(item[1]), item[0]))
-    ]
 
 
 class SyncMinuteBars:
