@@ -431,8 +431,11 @@ export function StockDetailContent({ code }: { code: string }) {
         </Card>
 
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
             <CardTitle className="text-base">五档盘口</CardTitle>
+            <span className="text-[10px] text-muted-foreground">
+              5 秒自动刷新{depth?.ts ? ` · ${formatTime(depth.ts)}` : ""}
+            </span>
           </CardHeader>
           <CardContent>
             {depthQuery.isPending ? (

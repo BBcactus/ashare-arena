@@ -254,7 +254,7 @@ export function useSectorFlow(kind: "industry" | "concept" = "industry", page = 
   });
 }
 
-/* -------------------- 个股详情（打开时拉一次，不自动刷新） -------------------- */
+/* -------------------- 个股详情（现价与五档 5 秒一轮，K 线按需） -------------------- */
 
 export function useQuote(code: string | null) {
   return useQuery({
@@ -264,10 +264,12 @@ export function useQuote(code: string | null) {
       return apiGet<ToolResult<Quote>>(`/market/quote/${code}`);
     },
     enabled: Boolean(code),
-    refetchInterval: false,
+    refetchInterval: 5000,
+    refetchIntervalInBackground: false,
   });
 }
 
+/** 买卖五档：5 秒一轮（腾讯源内部 1s 防抖；盘后走库基本不变）。 */
 export function useDepth(code: string | null) {
   return useQuery({
     queryKey: ["market", "depth", code],
@@ -276,7 +278,9 @@ export function useDepth(code: string | null) {
       return apiGet<ToolResult<Depth>>(`/market/depth/${code}`);
     },
     enabled: Boolean(code),
-    refetchInterval: false,
+    refetchInterval: 5000,
+    refetchIntervalInBackground: false,
+    placeholderData: keepPreviousData,
   });
 }
 
