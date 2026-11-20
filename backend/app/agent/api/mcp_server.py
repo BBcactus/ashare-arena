@@ -143,7 +143,11 @@ async def trade_query() -> dict[str, Any]:
 @server.tool(description="实时快照：现价/涨跌幅/成交额/换手/五档（东财不返回五档时走腾讯新浪）")
 async def quote_get(code: str) -> dict[str, Any]:
     try:
-        return await _request("GET", f"/api/v1/quote/{code}")
+        data = await _request("GET", "/api/v1/market/quotes", params={"codes": code})
+        items = (data.get("fact") or {}).get("items") or []
+        if not items:
+            return {"fact": None, "gap": f"quote.missing:{code}", "evidence": "东财批量行情", "as_of": None}
+        return {"fact": items[0], "gap": None, "evidence": "东财批量行情", "as_of": (data.get("fact") or {}).get("as_of")}
     except ArenaError as exc:
         return _gap(exc)
 
@@ -305,19 +309,19 @@ async def plan_update(plan_id: str, status: str) -> dict[str, Any]:
 @server.tool(
     description="盯盘：条件满足前别忘（本质是一条机会类议程，到点会被唤醒）"
 )
-async def watch_create(condition: str, check_at: str) -> dict[str, Any]:
-    body = {"question": f"盯：{condition}", "due_at": check_at, "kind": "opportunity"}
+async def watch_create(code: str, note: str = "", source: str = "agent") -> dict[str, Any]:
+    body = {"code": code, "note": note, "source": source}
     try:
-        return await _request("POST", "/api/v1/agenda", json=body)
+        return await _request("POST", "/api/v1/watchlist", json=body)
     except ArenaError as exc:
         return _gap(exc)
 
 
 @server.tool(description="取消盯盘：按 agenda_id 丢弃（不影响其它议程）")
-async def watch_cancel(agenda_id: int) -> dict[str, Any]:
+async def watch_cancel(code: str, source: str = "agent") -> dict[str, Any]:
     try:
         return await _request(
-            "POST", f"/api/v1/agenda/{agenda_id}/close", json={"status": "dropped"}
+            "DELETE", f"/api/v1/watchlist/{code}", params={"source": source}
         )
     except ArenaError as exc:
         return _gap(exc)
