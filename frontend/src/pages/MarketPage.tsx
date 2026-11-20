@@ -2,7 +2,6 @@ import { Link } from "react-router-dom";
 import { useNavigate } from "react-router-dom";
 
 import { AuctionCard } from "@/components/market/auction-card";
-import { CapitalCard } from "@/components/market/capital-card";
 import {
   DashboardCard,
   DashboardCardBody,
@@ -12,7 +11,7 @@ import { EmotionSummary } from "@/components/market/emotion-summary";
 import { EmotionTrend } from "@/components/market/emotion-trend";
 import { IndexBar } from "@/components/market/index-bar";
 import { LeadersCard } from "@/components/market/leaders-card";
-import { LhbCard } from "@/components/market/lhb-card";
+import { CapitalLhbCard } from "@/components/market/capital-lhb-card";
 import { LimitUpBoard } from "@/components/market/limit-up-board";
 import { PoolMiniCard } from "@/components/market/pool-mini-card";
 import { SealTrendCard } from "@/components/market/seal-trend-card";
@@ -117,7 +116,7 @@ export function MarketPage() {
               <SectorFlowBoard compact />
             </DashboardCardBody>
           </DashboardCard>
-          <LhbCard onSelect={openStock} />
+          <CapitalLhbCard onSelect={openStock} />
         </div>
       </div>
 
@@ -125,7 +124,6 @@ export function MarketPage() {
         <AuctionCard />
         <SectorWaterCard />
         <ThemeCard />
-        <CapitalCard />
       </div>
 
       <DashboardCard size="auto">
