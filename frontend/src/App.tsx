@@ -1,5 +1,11 @@
 import { Navigate, Route, Routes } from "react-router-dom";
+import { AdminLayout } from "@/components/admin/admin-layout";
+import { RequireAdmin } from "@/components/admin/require-admin";
 import { AppLayout } from "@/components/layout/app-layout";
+import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
+import { AdminForbiddenPage } from "@/pages/admin/AdminForbiddenPage";
+import { AdminLoginPage } from "@/pages/admin/AdminLoginPage";
+import { AdminPlaceholderPage } from "@/pages/admin/AdminPlaceholderPage";
 import { AuctionPage } from "@/pages/AuctionPage"
 import { ArenaPage } from "@/pages/ArenaPage";
 import { ChatPage } from "@/pages/ChatPage";
@@ -16,6 +22,23 @@ import { WatchlistPage } from "@/pages/WatchlistPage";
 export default function App() {
   return (
     <Routes>
+      <Route path="/admin/login" element={<AdminLoginPage />} />
+      <Route path="/admin" element={<RequireAdmin />}>
+        <Route element={<AdminLayout />}>
+          <Route index element={<AdminDashboardPage />} />
+          <Route path="contests" element={<AdminPlaceholderPage />} />
+          <Route path="agents" element={<AdminPlaceholderPage />} />
+          <Route path="config" element={<AdminPlaceholderPage />} />
+          <Route path="risk" element={<AdminPlaceholderPage />} />
+          <Route path="datasources" element={<AdminPlaceholderPage />} />
+          <Route path="events" element={<AdminPlaceholderPage />} />
+          <Route path="tasks" element={<AdminPlaceholderPage />} />
+          <Route path="audit" element={<AdminPlaceholderPage />} />
+          <Route path="admins" element={<AdminPlaceholderPage />} />
+          <Route path="403" element={<AdminForbiddenPage />} />
+          <Route path="*" element={<Navigate to="/admin" replace />} />
+        </Route>
+      </Route>
       <Route element={<AppLayout />}>
         <Route path="/" element={<Navigate to="/chat" replace />} />
         <Route path="/chat" element={<ChatPage />} />

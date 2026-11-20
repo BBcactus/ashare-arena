@@ -70,6 +70,10 @@ EXPECTED_TABLES = {
     "pairing_code",
     "principal_session",
     "bridge_channel",
+    # 管理后台（identity 领域扩展）
+    "admin_role",
+    "admin_user",
+    "admin_session",
     # agent（编排：外置大脑）
     "desk",
     "agenda_item",
@@ -104,6 +108,9 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "pairing_code",
     "principal_session",
     "bridge_channel",
+    "admin_role",
+    "admin_user",
+    "admin_session",
     "desk",
     "agenda_item",
     "note",

@@ -36,7 +36,7 @@
 
 ```
 POST /api/v1/admin/auth/login  {username, password}
-  → 校验 argon2id hash
+  → 校验 scrypt hash
   → 签发 admin_session（httpOnly + Secure + SameSite=Strict Cookie）
   → 返回管理员信息 + 权限点列表
 ```
@@ -45,7 +45,9 @@ POST /api/v1/admin/auth/login  {username, password}
 - **会话**：绝对过期 8h（可配），闲置 30min 过期；支持「会话列表 / 踢下线 / 改密后全端 revoke」。
 - **失败锁定**：连续 5 次失败锁 15 分钟（`admin.login.max_attempts` / `admin.login.lock_minutes` 可配），锁定写审计。
 - **CSRF**：`SameSite=Strict` + 写请求要求自定义头 `X-Admin-Request: 1`。
-- **密码**：argon2id，最短 12 位；初始密码首次登录强制修改。
+- **密码**：scrypt（Python stdlib，零外部依赖；参数 N=2^14/r=8/p=1），最短 12 位；初始密码首次登录强制修改。
+- **Cookie 路径**：`Path=/api/v1/admin`，不随业务接口发送；`Secure` 由 `ADMIN_COOKIE_SECURE` 控制，开发环境 http 下默认关闭，生产必须开启。
+- **引导账号**：`ADMIN_BOOTSTRAP_USERNAME` / `ADMIN_BOOTSTRAP_PASSWORD` 仅在 `admin_user` 为空时生效；也可用 `python -m scripts.create_admin` 手工建号。
 
 ### 1.3 权限点清单
 
@@ -220,6 +222,9 @@ POST /api/v1/admin/auth/login  {username, password}
 | POST | `/admin/auth/password` | 改密（旧密码校验，改后全端 revoke） |
 | GET | `/admin/auth/sessions` | 我的会话列表 |
 | DELETE | `/admin/auth/sessions/{id}` | 踢下线 |
+| GET | `/admin/health` | 后台健康检查（app/env/time），不依赖 `/health` 是否被网关放行 |
+
+> 以上认证端点已在切片 A 落地（`backend/app/identity/api/admin_routes.py`）。
 
 ### 比赛
 

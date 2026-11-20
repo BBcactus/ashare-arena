@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, Index, UniqueConstraint, func, text
+from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, func, text
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.shared.infra.columns import AMOUNT, ID, PCT, TEXT, TZ
@@ -137,4 +139,79 @@ class BridgeChannel(Base):
         TEXT, nullable=False, server_default=text("'disconnected'")
     )  # connected/disconnected
     last_seen_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+# ---------------------------------------------------------------- 管理后台
+# 与 agent 身份分开：管理员只操作后台，没有 mandate、不能下单（docs/admin-console.md §5）。
+
+
+class AdminRole(Base):
+    """角色 → 权限点集合。`permissions` 是字符串数组，如 `["contest:contest:read"]`。"""
+
+    __tablename__ = "admin_role"
+
+    name: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    description: Mapped[str | None] = mapped_column(TEXT)
+    permissions: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+
+
+class AdminUser(Base):
+    """管理员账号。密码只存 scrypt hash；连续失败与锁定时限落在这里。"""
+
+    __tablename__ = "admin_user"
+    __table_args__ = (
+        UniqueConstraint("username"),
+        Index("ix_admin_user_role", "role"),
+        Index("ix_admin_user_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    username: Mapped[str] = mapped_column(TEXT, nullable=False)
+    password_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    display_name: Mapped[str | None] = mapped_column(TEXT)
+    role: Mapped[str] = mapped_column(
+        TEXT, ForeignKey("admin_role.name", ondelete="RESTRICT"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    failed_attempts: Mapped[int] = mapped_column(
+        ID, nullable=False, server_default=text("0")
+    )
+    locked_until: Mapped[datetime | None] = mapped_column(TZ)
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AdminSession(Base):
+    """后台会话：Cookie 里的明文 token 只出现一次，库里只存 sha256。"""
+
+    __tablename__ = "admin_session"
+    __table_args__ = (
+        UniqueConstraint("token_hash"),
+        Index("ix_admin_session_user", "admin_user_id", "created_at"),
+        Index("ix_admin_session_expiry", "expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    admin_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("admin_user.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    ip: Mapped[str | None] = mapped_column(TEXT)
+    user_agent: Mapped[str | None] = mapped_column(TEXT)
+    expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    idle_expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

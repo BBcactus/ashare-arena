@@ -27,7 +27,10 @@ from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.competition.api.routes import router as competition_router
 from app.core.config import settings
 from app.core.middleware import TraceMiddleware
+from app.identity.api.admin_routes import router as admin_router
 from app.identity.api.routes import router as identity_router
+from app.identity.application.admin_auth import AdminAuthPolicy, ensure_bootstrap_admin
+from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.marketdata.api.routes import router as market_router
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.events.api.routes import router as events_router
@@ -60,6 +63,27 @@ async def lifespan(app: FastAPI):
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    if settings.admin_bootstrap_username and settings.admin_bootstrap_password:
+        try:
+            async with session_scope() as session:
+                created = await ensure_bootstrap_admin(
+                    SqlAdminRepository(session),
+                    username=settings.admin_bootstrap_username,
+                    password=settings.admin_bootstrap_password,
+                    policy=AdminAuthPolicy(
+                        session_hours=settings.admin_session_hours,
+                        idle_minutes=settings.admin_idle_minutes,
+                        max_attempts=settings.admin_login_max_attempts,
+                        lock_minutes=settings.admin_login_lock_minutes,
+                        min_password_length=settings.admin_password_min_length,
+                    ),
+                )
+            if created is not None:
+                logger.warning(
+                    "已创建初始管理员 %s，首次登录必须改密", created.username
+                )
+        except Exception:  # 数据库未起时不要让后台启动失败
+            logger.exception("初始管理员创建失败（检查数据库与 ADMIN_BOOTSTRAP_* 配置）")
     marketdata = MarketDataContainer(settings)
     await marketdata.start()
     app.state.marketdata = marketdata
@@ -142,6 +166,7 @@ app.include_router(system_router)
 app.include_router(trading_router)
 app.include_router(events_router)
 app.include_router(identity_router)
+app.include_router(admin_router)
 app.include_router(agent_router)
 app.include_router(competition_router)
 

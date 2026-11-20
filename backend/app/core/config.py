@@ -76,6 +76,18 @@ class Settings(BaseSettings):
     default_max_daily_loss_pct: float = 0.03
     default_max_trades_per_day: int = 5
 
+    # 管理后台（identity 领域扩展，docs/admin-console.md §1）
+    admin_cookie_name: str = "admin_session"
+    admin_cookie_secure: bool = False  # 生产 HTTPS 环境置 True
+    admin_session_hours: float = 8.0
+    admin_idle_minutes: float = 30.0
+    admin_login_max_attempts: int = 5
+    admin_login_lock_minutes: float = 15.0
+    admin_password_min_length: int = 12
+    # 首次启动自动建超管：两者都非空且库里没有任何管理员时才生效
+    admin_bootstrap_username: str = ""
+    admin_bootstrap_password: str = ""
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

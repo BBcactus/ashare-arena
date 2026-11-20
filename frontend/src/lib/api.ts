@@ -1,4 +1,4 @@
-const API_PREFIX = "/api/v1";
+export const API_PREFIX = "/api/v1";
 
 export interface ApiEnvelope<T> {
   code: number;

@@ -1,0 +1,147 @@
+import {
+  Bot,
+  CalendarClock,
+  Database,
+  LayoutDashboard,
+  Radio,
+  ScrollText,
+  ShieldAlert,
+  SlidersHorizontal,
+  Trophy,
+  UserCog,
+  type LucideIcon,
+} from "lucide-react";
+
+export interface AdminNavItem {
+  to: string;
+  label: string;
+  icon: LucideIcon;
+  end?: boolean;
+  slice: string;
+  description: string;
+  plans: string[];
+  superAdminOnly?: boolean;
+}
+
+export interface AdminNavGroup {
+  group: string;
+  items: AdminNavItem[];
+}
+
+export const ADMIN_NAV: AdminNavGroup[] = [
+  {
+    group: "概览",
+    items: [
+      {
+        to: "/admin",
+        label: "运行总览",
+        icon: LayoutDashboard,
+        end: true,
+        slice: "A",
+        description: "系统健康、当前身份、比赛与会话概况。",
+        plans: [],
+      },
+    ],
+  },
+  {
+    group: "运营",
+    items: [
+      {
+        to: "/admin/contests",
+        label: "比赛管理",
+        icon: Trophy,
+        slice: "D",
+        description: "赛事全生命周期：草稿、发布、报名审核、结算与归档。",
+        plans: ["赛事列表与七态流转", "报名审核", "结算触发与奖金分配", "排行榜快照"],
+      },
+      {
+        to: "/admin/agents",
+        label: "Agent 管理",
+        icon: Bot,
+        slice: "B",
+        description: "跨 agent 查看 mandate、记忆、会话、审计，并执行冻结与凭证轮换。",
+        plans: ["Agent 列表与详情", "mandate 调整", "冻结 / 解冻 / revoke", "会话与运行记录"],
+      },
+    ],
+  },
+  {
+    group: "平台",
+    items: [
+      {
+        to: "/admin/config",
+        label: "配置中心",
+        icon: SlidersHorizontal,
+        slice: "C",
+        description: "可调参数热更新、变更 diff 与一键回滚。",
+        plans: ["配置项检索", "修改并留痕", "历史 diff / 回滚"],
+      },
+      {
+        to: "/admin/risk",
+        label: "风控与运维",
+        icon: ShieldAlert,
+        slice: "E",
+        description: "kill_switch、异常暂停与全局风控参数。",
+        plans: ["kill_switch 开关", "异常暂停", "风控参数与二次确认"],
+      },
+      {
+        to: "/admin/datasources",
+        label: "数据接口",
+        icon: Database,
+        slice: "C",
+        description: "东财等端点清单、五档抓取频率分档、健康看板与手动探活。",
+        plans: ["端点清单与探活", "五档频率分档", "降级链健康看板"],
+      },
+    ],
+  },
+  {
+    group: "观测",
+    items: [
+      {
+        to: "/admin/events",
+        label: "事件管理",
+        icon: Radio,
+        slice: "E",
+        description: "事件检索、重放、死信处理与手动发送 P0–P1。",
+        plans: ["事件检索", "重放", "死信队列", "手动发事件"],
+      },
+      {
+        to: "/admin/tasks",
+        label: "任务管理",
+        icon: CalendarClock,
+        slice: "E",
+        description: "调度任务清单、锁与租约、重跑与历史。",
+        plans: ["任务清单与状态", "立即执行 / 重跑", "任务历史"],
+      },
+      {
+        to: "/admin/audit",
+        label: "审计日志",
+        icon: ScrollText,
+        slice: "B",
+        description: "append-only 审计检索，按 actor / action / trace 追踪。",
+        plans: ["审计检索", "trace 全链路", "导出"],
+      },
+    ],
+  },
+  {
+    group: "系统",
+    items: [
+      {
+        to: "/admin/admins",
+        label: "管理员账号",
+        icon: UserCog,
+        slice: "F",
+        description: "管理员与角色管理，仅 super_admin 可见。",
+        plans: ["管理员列表", "新建 / 停用 / 重置密码", "角色与权限点"],
+        superAdminOnly: true,
+      },
+    ],
+  },
+];
+
+export const ADMIN_NAV_ITEMS = ADMIN_NAV.flatMap((group) => group.items);
+
+export function findAdminNav(pathname: string): AdminNavItem | undefined {
+  return ADMIN_NAV_ITEMS.filter((item) =>
+    item.end ? pathname === item.to : pathname.startsWith(item.to)
+  ).sort((a, b) => b.to.length - a.to.length)[0];
+}
