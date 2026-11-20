@@ -11,6 +11,7 @@
 - origin 决定回灌防护：`agent:{id}` 事件 60 秒内不回灌同 agent（防自激，见 `security.md`）。
 - **合并**：P1/P2 同类事件，若该 agent 已有一条同类型的未认领唤醒，则只落事件不再入队（`has_pending_wake`）；P0 永不合并。agent 醒来读事件流即可看到这一批全部事件。
 - **生产者**：`market.*` / `risk.*` 的事实判定由盘中巡检（`app/system/domain/pulse_rules.py`，`POST /system/pulse`）产出，`origin=rule`；被它唤醒的会话 `access=held`（只看+记+排，不能开仓）。
+- **紧急停止**：`system.kill_switch` 由人工翻转开关时投出（置位与解除各一条，`origin=human:{actor}`，dedupe `kill:{ts}` 保证同一时刻只投一次），载荷 `{enabled, by, reason, hint}`。重复点同一个方向不投（`changed=false`）。
 - **交易事件**：`trading.order_filled / order_partial / order_cancelled` 由撮合与撤单在**同一个事务里**投出（`TradingRepository.emit` → `PublishEvent(commit=False)`），`origin=trading`，dedupe `order:{id}:{status}:{filled_qty}`（逐档成交各一条）。`submitted` 不发（只是排队）；`trading.order_rejected` 暂未发（风控拒单直接抛错、事务回滚，见 roadmap 差距）。
 
 ## 事件清单

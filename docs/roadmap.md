@@ -112,6 +112,16 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：kill_switch 全局紧急停止（切片 N，2026-11-20）
+
+> 日亏损熔断是**自动、按账户、按日**；kill_switch 是**人工、平台级、事故态**——出问题时先按下这个。
+
+- **存储**：`config` 表一行 `key=risk.kill_switch` / `scope=global` / `value={enabled, by, reason, since}`（热改 + 留痕 + 可回滚，不新增表、无需迁移）。
+- **翻转**：`GET /api/v1/risk/kill-switch`、`POST /api/v1/risk/kill-switch`（owner 通道）；每次真翻转写审计 `system.kill_switch` 并投 `system.kill_switch`（P0，dedupe `kill:{ts}`）通知全体 agent；同一方向重复点返回 `changed=false`、不重复投事件。
+- **拦截**：`place_order` 的**第一道关**（早于行情、额度、资金），命中即 503 `risk.breaker.kill_switch`（`platform` 层）；买卖**都拒**，撤单照常（撤单只降风险）。
+- **验证**：`pytest` **306 passed**（新增 `tests/test_kill_switch.py` 10 例 + 下单流程 1 例）；`ruff` 全绿；REST 88→**89** 条；真库冒烟——置位 → 买/卖各 503 且审计 `scope=platform`、`error=risk.breaker.kill_switch` → 熔断期间撤单 200 → 解除 → 再买回落 `risk.mandate.trades`（5 笔日限额），两层顺序正确；事件两条 `severity=0`、唤醒队列 priority 0；冒烟数据已清理（config 行删除，审计/事件按 append-only 保留）。
+- **与规范的差距**：`anomaly_pause`（自动异常熔断）未做；不撤已有挂单、不停撮合；admin console 的开关页仍是占位（后端已就绪，前端待接）。
+
 ### ✅ 已落地：日亏损熔断（切片 M，2026-11-20）
 
 > 切片 L 只会「拒这一单」，账户亏穿以后每一单都要重新算一遍；熔断把它变成**账户当日状态**——置位一次，之后连 mandate 都不用算，只许平仓。

@@ -8,7 +8,7 @@ from decimal import Decimal
 import pytest
 
 from app.core.config import Settings
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument
+from app.shared.kernel.errors import Conflict, Forbidden, Frozen, InvalidArgument
 from app.shared.kernel.time import CN_TZ, combine_cn
 from app.shared.kernel.trading_rules import Side, calc_fee
 from app.trading.application.matching import roll_t1
@@ -18,6 +18,7 @@ from app.trading.application.orders import (
     place_order,
 )
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER, BreakerStatus
+from app.trading.domain.kill_switch import CODE_KILL_SWITCH, KillSwitch
 from app.trading.domain.mandate import (
     CODE_DAILY_LOSS,
     CODE_GROSS,
@@ -49,6 +50,7 @@ class FakeRepo:
         self.orders: dict[int, Order] = {}
         self.trades: list = []
         self.breakers: dict[int, object] = {}
+        self.kill_switch = KillSwitch()
         self.events: list = []
         self.ledger: list = []
         self.audits: list = []
@@ -181,6 +183,13 @@ class FakeRepo:
 
     async def add_audit(self, record) -> None:
         self.audits.append(record)
+
+    async def get_kill_switch(self):
+        return self.kill_switch
+
+    async def set_kill_switch(self, switch, *, by: str, now):
+        self.kill_switch = switch
+        return switch
 
     async def emit(self, event) -> bool:
         """事件回灌：测试里只记录，不连事件中枢。"""
@@ -532,6 +541,33 @@ async def test_daily_loss_trips_breaker_then_only_sells_pass():
         repo, market, _settings(), _sell(200), now=NOW
     )
     assert result.fact["status"] == "submitted"
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_rejects_both_sides():
+    """§五 全局紧急停止：买卖都拒（撤单不经过place_order，另行验证）。"""
+    repo, market = _setup()
+    repo.kill_switch = KillSwitch(enabled=True, by="owner:dev", reason="演练")
+
+    with pytest.raises(Frozen) as buy:
+        await place_order(repo, market, _settings(), _buy(100), now=NOW)
+    assert buy.value.code == CODE_KILL_SWITCH
+    assert buy.value.detail["reason"] == "演练"
+
+    repo.positions[(1, "600000")] = Position(
+        account_id=1,
+        code="600000",
+        qty_total=500,
+        qty_available=500,
+        cost_price=Decimal("10.00"),
+        last_price=Decimal("10.00"),
+    )
+    with pytest.raises(Frozen):
+        await place_order(repo, market, _settings(), _sell(100), now=NOW)
+
+    # 拒单照样落审计（事故态也要留痕），且没有产生委托
+    assert repo.orders == {}
+    assert any(a.result == "rejected" and a.action == "place_order" for a in repo.audits)
 
 
 @pytest.mark.asyncio

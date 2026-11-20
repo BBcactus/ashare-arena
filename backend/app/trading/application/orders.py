@@ -35,6 +35,7 @@ from app.shared.kernel.trading_rules import (
 )
 from app.trading.application.breaker import active_breaker, trip_daily_loss
 from app.trading.application.events import order_event
+from app.trading.application.kill_switch import ensure_not_killed
 from app.trading.application.mandate import ensure_day_start_equity, limits_from_settings
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER
 from app.trading.domain.mandate import (
@@ -163,6 +164,9 @@ async def place_order(
             )
 
     try:
+        # 全局紧急停止最优先：事故态下不看行情、不算额度，直接拒（撤单不经过这里）
+        await ensure_not_killed(repo)
+
         if cmd.qty <= 0:
             raise InvalidArgument("申报数量必须为正", code="risk.bad_qty")
         if cmd.price <= 0:

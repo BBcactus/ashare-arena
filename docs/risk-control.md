@@ -148,9 +148,22 @@ mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agen
 
 > 迁移自 `signals.py:940`：异常熔断**只防自激，不做「日预算硬停」**——预算超了只告警，关不关由人决定。这条语义别改。
 
-### 实现现状（2026-11-20，切片 M）
+### 实现现状（2026-11-20，切片 M / N）
 
-已落地的是 §三 引出的**第三层熔断：`daily_loss`**（`kill_switch` / `anomaly_pause` 仍待补）。
+两层里已落地 `daily_loss`（切片 M）与 `kill_switch`（切片 N），`anomaly_pause` 仍待补。
+
+#### N. `kill_switch` 全局紧急停止
+
+| 项 | 现状 |
+|---|---|
+| 存储 | `config` 表一行：`key=risk.kill_switch`、`scope=global`、`value={enabled, by, reason, since}`（热改、留痕、可回滚） |
+| 翻转 | `POST /api/v1/risk/kill-switch`（owner 通道）→ 写 config + 投 `system.kill_switch`（P0，dedupe `kill:{ts}`）+ 审计 `system.kill_switch`；**重复置位不重复投事件**（`changed=false`） |
+| 效果 | `place_order` 第一道关（早于行情与额度）直接 503 `risk.breaker.kill_switch`（`platform` 层）；**买卖都拒**，撤单不经过该链路、照常放行；matcher 已有挂单仍可成交 |
+| 读取 | `GET /api/v1/risk/kill-switch`（只读，前端顶部横幅用） |
+| 解除 | 同一个 POST 传 `enabled=false`，同样留痕 + 投「已解除」事件 |
+| 缺口 | 未接前端后台开关（admin console 的「事件/任务/风控」页仍是占位）；`anomaly_pause` 未实现；仅新委托拦截，不撤单、不停撮合 |
+
+#### M. `daily_loss` 日亏损熔断
 
 | 项 | 现状 |
 |---|---|
@@ -161,7 +174,7 @@ mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agen
 | 事件 | `risk.daily_loss_limit`（P0，origin=`rule`），dedupe `dailyloss:{agent}:{day}`，一天只投一次；载荷带 `agent_id/account_id/loss_pct/limit_pct/equity/day_start_equity` |
 | 生效期 | 当日有效（`Breaker.is_active(day)`），跨日自动失效，不写库 |
 | 解除 | 只能人工：`POST /api/v1/risk/breakers/{id}/clear`（owner 通道 + 审计 `risk.breaker.clear`），置 `status=cleared` 留痕不删行 |
-| 缺口 | 解除后**当日不再重新置位**（人工签字即当日放行，次日重新记基准）；`kill_switch` / `anomaly_pause` 未实现；熔断不影响 matcher 已有挂单（挂单仍可成交） |
+| 缺口 | 解除后**当日不再重新置位**（人工签字即当日放行，次日重新记基准）；熔断不影响 matcher 已有挂单（挂单仍可成交） |
 
 ---
 

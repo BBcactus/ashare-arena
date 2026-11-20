@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 
 from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.audit.records import AuditRecord
@@ -18,10 +19,18 @@ from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
+from app.shared.infra.models import ConfigEntry
 from app.shared.kernel.errors import NotFound
 from app.shared.kernel.time import combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.breaker import Breaker, BreakerKind, BreakerStatus
+from app.trading.domain.kill_switch import (
+    KEY_KILL_SWITCH,
+    SCOPE_GLOBAL,
+    KillSwitch,
+    from_value,
+    to_value,
+)
 from app.trading.domain.models import (
     Account,
     LedgerEntry,
@@ -546,6 +555,46 @@ class SqlTradingRepository:
             row.note = f"{row.note} | {note}" if row.note else note
         await self.session.flush()
         return _breaker(row)
+
+    # ---------------------------------------------------- 全局紧急停止（kill_switch）
+
+    async def get_kill_switch(self) -> KillSwitch:
+        row = (
+            await self.session.execute(
+                select(ConfigEntry).where(
+                    ConfigEntry.key == KEY_KILL_SWITCH, ConfigEntry.scope == SCOPE_GLOBAL
+                )
+            )
+        ).scalar_one_or_none()
+        return from_value(row.value if row is not None else None)
+
+    async def set_kill_switch(
+        self, switch: KillSwitch, *, by: str, now: datetime
+    ) -> KillSwitch:
+        value = to_value(switch)
+        stmt = (
+            pg_insert(ConfigEntry)
+            .values(
+                key=KEY_KILL_SWITCH,
+                scope=SCOPE_GLOBAL,
+                value=value,
+                value_type="bool",
+                description="全局紧急停止：置位后一切新委托被拒，人工解除",
+                updated_by=by,
+                updated_at=to_utc(now),
+            )
+            .on_conflict_do_update(
+                index_elements=[ConfigEntry.key, ConfigEntry.scope],
+                set_={
+                    "value": value,
+                    "updated_by": by,
+                    "updated_at": to_utc(now),
+                },
+            )
+            .returning(ConfigEntry)
+        )
+        row = (await self.session.execute(stmt)).scalar_one()
+        return from_value(row.value)
 
     # ------------------------------------------------------------------ 审计
 

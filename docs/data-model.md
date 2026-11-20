@@ -550,6 +550,12 @@ updated_at      timestamptz
 UNIQUE(key, scope)
 ```
 
+已占用的 key：
+
+| key | scope | value | 用途 |
+|---|---|---|---|
+| `risk.kill_switch` | `global` | `{enabled, by, reason, since}` | 全局紧急停止（`risk-control.md` §五）；置位时一切新委托被拒，人工解除 |
+
 ## 8. 关系总览（关键外键方向）
 
 ```

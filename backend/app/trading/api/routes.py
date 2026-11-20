@@ -16,6 +16,7 @@ from app.shared.events.infrastructure.access import SESSION_HEADER, access_of_se
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Forbidden
 from app.trading.application import breaker as breaker_uc
+from app.trading.application import kill_switch as kill_switch_uc
 from app.trading.application import orders as order_uc
 from app.trading.application import portfolio as portfolio_uc
 from app.trading.application.matching import roll_t1
@@ -212,6 +213,44 @@ async def trigger_roll_t1(request: Request):
 
 class ClearBreakerBody(BaseModel):
     note: str = Field(default="", max_length=200)
+
+
+class KillSwitchBody(BaseModel):
+    enabled: bool
+    reason: str = Field(default="", max_length=200)
+
+
+@router.get("/risk/kill-switch")
+async def get_kill_switch(request: Request):
+    """全局紧急停止当前状态（只读，前端/后台横幅用）。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        switch = await kill_switch_uc.read_switch(repo)
+    return api_ok(switch.to_payload())
+
+
+@router.post("/risk/kill-switch")
+async def set_kill_switch(request: Request, body: KillSwitchBody, actor: OwnerDep):
+    """置位 / 解除全局紧急停止（owner 通道，二次动作靠前端确认；落审计 + 投 P0 事件）。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        switch, changed = await kill_switch_uc.set_switch(
+            repo, enabled=body.enabled, by=actor, reason=body.reason
+        )
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=actor,
+                action="system.kill_switch",
+                subject_type="system",
+                subject_id="kill_switch",
+                result="success",
+                detail={"enabled": switch.enabled, "reason": switch.reason},
+            ),
+        )
+        await repo.commit()
+    return api_ok({**switch.to_payload(), "changed": changed})
 
 
 @router.get("/risk/breakers")

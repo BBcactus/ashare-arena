@@ -12,6 +12,7 @@ from app.shared.audit.records import AuditRecord
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.breaker import Breaker, BreakerKind, BreakerStatus
+from app.trading.domain.kill_switch import KillSwitch
 from app.trading.domain.mandate import AgentProfile
 from app.trading.domain.models import (
     Account,
@@ -152,6 +153,13 @@ class TradingRepository(Protocol):
     async def emit(self, event: NewEvent) -> bool:
         """同一事务里投一条事件（成交/撤单回灌），返回是否新建（dedupe 命中返回 False）。"""
         ...
+
+    # 全局紧急停止（平台级，存 config 一行；只有人能翻转）
+    async def get_kill_switch(self) -> KillSwitch: ...
+
+    async def set_kill_switch(
+        self, switch: KillSwitch, *, by: str, now: datetime
+    ) -> KillSwitch: ...
 
     async def commit(self) -> None: ...
 
