@@ -36,7 +36,7 @@ from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.marketdata.api.routes import router as market_router
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.events.api.routes import router as events_router
-from app.shared.events.application.wake import ReapTimeouts
+from app.shared.events.application.wake import WAKE_TIMEOUT_SECONDS, ReapTimeouts
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_error
@@ -103,7 +103,7 @@ async def lifespan(app: FastAPI):
 
     async def _reap_wakes() -> int:
         async with session_scope() as session:
-            return await ReapTimeouts(SqlEventStore(session)).execute()
+            return await ReapTimeouts(SqlEventStore(session), timeout_seconds=WAKE_TIMEOUT_SECONDS).execute()
 
     async def _expire_plans() -> int:
         async with session_scope() as session:

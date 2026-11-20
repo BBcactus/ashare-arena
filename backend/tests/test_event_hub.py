@@ -661,8 +661,8 @@ async def test_reap_timeouts_closes_stale_runs() -> None:
     wake = await _queued(store)
     (_, run) = (await ClaimWakes(store).execute(now=NOW))[0]
 
-    assert await ReapTimeouts(store).execute(now=NOW + timedelta(seconds=299)) == []
-    reaped = await ReapTimeouts(store).execute(now=NOW + timedelta(seconds=301))
+    assert await ReapTimeouts(store).execute(now=NOW + timedelta(seconds=1799)) == []
+    reaped = await ReapTimeouts(store).execute(now=NOW + timedelta(seconds=1801))
     assert [r.id for r in reaped] == [run.id]
     assert store.runs[run.id].state == RunState.TIMEOUT.value
     assert store.wakes[0].status == WakeStatus.DEAD.value
