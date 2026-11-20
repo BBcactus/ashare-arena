@@ -129,6 +129,19 @@ async def test_zt_pool_uses_live_today_before_1505():
     assert result.as_of.date() == date(2026, 11, 18)
 
 
+async def test_zt_pool_before_open_uses_previous_trading_day():
+    """盘前（09:15 前）当日没有快照：涨停池必须回上一交易日的最终数据。"""
+    days = [date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18)]
+    port = FakeSnapshotPort([])
+    use_case = GetZtPool(port, FakeCalendar(days))
+    now = datetime(2026, 11, 18, 8, 50, tzinfo=CN_TZ)
+
+    result = await use_case.execute(now=now)
+
+    assert port.called_with == date(2026, 11, 17)
+    assert result.as_of.date() == date(2026, 11, 17)
+
+
 async def test_lhb_still_falls_back_to_prev_trading_day_before_1600():
     """龙虎榜一天一版：16:00 前没有当日数据，必须回上一交易日。"""
     days = [date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18)]

@@ -1,7 +1,7 @@
 """快照类数据的「交易日 / 时点」解析（涨停池、龙虎榜共用）。
 
 规则（docs/time-semantics.md）：
-- 涨停池：盘前=昨日最终；盘中=截至当前（可炸板）；15:05 后=当日最终。
+- 涨停池：盘前（09:15 前）=昨日最终；盘中=截至当前（可炸板）；15:05 后=当日最终。
 - 龙虎榜：16:00 后才有当日数据；盘中看昨日。
 - "昨日" 必须走交易日历，**禁止 `-1 day`**。
 """
@@ -12,7 +12,7 @@ from datetime import date, datetime, time
 
 from app.marketdata.domain.ports import TradingCalendarPort
 from app.shared.kernel.errors import DomainError, InvalidArgument
-from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
+from app.shared.kernel.time import PRE_MARKET_END, combine_cn, now_cn, trade_date_of
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +65,8 @@ async def resolve_trade_date(
     if _is_trading_day(cal, today) and current >= ready_moment:
         return TradeDateResolution(today, True)
 
-    if intraday and _is_trading_day(cal, today):
+    # 盘前（09:15 之前）当日还没有盘口，必须回到上一交易日的最终数据
+    if intraday and _is_trading_day(cal, today) and current.timetz().replace(tzinfo=None) >= PRE_MARKET_END:
         return TradeDateResolution(
             today,
             False,
