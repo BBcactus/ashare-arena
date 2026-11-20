@@ -107,7 +107,7 @@ async def list_orders(
     request: Request,
     identity: AgentIdentityDep,
     status: Annotated[
-        list[str] | None, Query(description="submitted/partial/filled/cancelled")
+        list[str] | None, Query(description="submitted/partial/filled/cancelled/expired")
     ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
 ):

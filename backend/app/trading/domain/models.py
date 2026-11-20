@@ -30,10 +30,16 @@ class OrderStatus(StrEnum):
     PARTIAL = "partial"
     FILLED = "filled"
     CANCELLED = "cancelled"
+    # 收盘废单：A 股委托当日有效，收盘后未成交部分由日终作业自动失效（不是用户撤单）
+    EXPIRED = "expired"
 
     @property
     def is_open(self) -> bool:
         return self in (OrderStatus.SUBMITTED, OrderStatus.PARTIAL)
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.EXPIRED)
 
 
 class LedgerType(StrEnum):
@@ -177,6 +183,7 @@ class Order:
     submitted_at: datetime | None = None
     filled_at: datetime | None = None
     cancelled_at: datetime | None = None
+    expired_at: datetime | None = None  # 收盘废单时间（日终作业写入）
     agent_id: int | None = None      # 哪个 agent 下的单（归因；脚本路径为 None）
 
     @property
@@ -232,6 +239,7 @@ class Order:
             "submitted_at": self.submitted_at,
             "filled_at": self.filled_at,
             "cancelled_at": self.cancelled_at,
+            "expired_at": self.expired_at,
         }
 
 

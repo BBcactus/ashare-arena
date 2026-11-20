@@ -411,12 +411,17 @@ side            text        -- buy/sell
 price           Decimal(10,3)  -- 限价
 qty             int
 filled_qty      int
-status          text        -- submitted/partial/filled/cancelled（无 rejected）
+status          text        -- submitted/partial/filled/cancelled/expired（无 rejected）
 reason          text        -- ≤200字，必填
 idempotency_key text UNIQUE
 submitted_at    timestamptz
 filled_at       timestamptz NULL
+cancelled_at    timestamptz NULL   -- 主动撤单时间
+expired_at      timestamptz NULL   -- 收盘废单时间（日终 15:05 作业写入）
 ```
+
+> `expired` = 收盘废单：A 股委托当日有效，收盘后未成交部分自动失效（不是撤单），
+> 与撤单走同一套解冻账务，事件 `trading.order_expired`。
 
 ### oms_trade（成交）
 ```

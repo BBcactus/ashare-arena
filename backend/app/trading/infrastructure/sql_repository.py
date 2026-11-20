@@ -138,6 +138,7 @@ def _order(row: OmsOrder) -> Order:
         submitted_at=row.submitted_at,
         filled_at=row.filled_at,
         cancelled_at=row.cancelled_at,
+        expired_at=row.expired_at,
     )
 
 
@@ -427,6 +428,7 @@ class SqlTradingRepository:
         row.reason = order.reason
         row.filled_at = order.filled_at
         row.cancelled_at = order.cancelled_at
+        row.expired_at = order.expired_at
 
     async def list_orders(
         self,
@@ -582,7 +584,7 @@ class SqlTradingRepository:
     async def count_orders_since(
         self, account_id: int, since: datetime, *, until: datetime | None = None
     ) -> int:
-        # 不分状态：submitted/partial/filled/cancelled 都算「已入队」；命中 ix_oms_order_account_submitted
+        # 不分状态：submitted/partial/filled/cancelled/expired 都算「已入队」；命中 ix_oms_order_account_submitted
         stmt = select(func.count(OmsOrder.id)).where(
             OmsOrder.account_id == account_id,
             OmsOrder.submitted_at >= to_utc(since),

@@ -21,7 +21,7 @@
 | # | MCP 工具 | 对齐真实柜台接口 | 参数 | 说明 |
 |---|---|---|---|---|
 | 1 | `order.place` | OrderInsert（委托下单） | code, side, qty, price, order_type(limit/market), reason | 下单 = 入队，不是成交（见 trading-engine） |
-| 2 | `order.cancel` | OrderCancel（撤单） | order_id | 只能撤 submitted/partial |
+| 2 | `order.cancel` | OrderCancel（撤单） | order_id | 只能撤 submitted/partial；`filled` 拒、`cancelled` 幂等、`expired` 返回 `order.expired`（收盘废单已由日终作业作废） |
 | 3 | `order.query` | OrderQuery（委托查询） | status?, date? | 当日委托列表 + 状态 |
 | 4 | `trade.query` | TradeQuery（成交查询） | date? | 当日成交回报（价/量/费） |
 | 5 | `position.query` | PositionQuery（持仓查询） | code? | 持仓 + 可卖 + 成本 + 浮盈 |
@@ -99,7 +99,7 @@
 **order.query（委托查询）**
 ```json
 // 请求
-{ "status?": "submitted|partial|filled|cancelled", "date?": "2026-11-19" }
+{ "status?": "submitted|partial|filled|cancelled|expired", "date?": "2026-11-19" }
 // 返回 fact.orders[]
 { "order_id", "code", "side", "price", "qty", "filled_qty", "status", "reason" }
 ```

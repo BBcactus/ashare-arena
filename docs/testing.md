@@ -61,6 +61,20 @@ backend/tests/
 - 参数化测试：`@pytest.mark.parametrize` 覆盖边界。
 - CI 跑单测 + 集成，回测对拍单独一个 job（数据大）。
 
+## 六点五、静态检查
+
+```bash
+cd backend && .venv/Scripts/python.exe -m ruff check app scripts tests   # 风格/未用导入
+cd backend && .venv/Scripts/python.exe -m mypy app/trading/application     # 类型
+cd frontend && npm run typecheck                                           # 前端类型
+```
+
+- `mypy` 配置在 `backend/pyproject.toml`（`explicit_package_bases = true`，否则 `app.x` 和 `x` 会被
+  当成两个模块报 "Source file found twice"）。
+- **存量代码还有约 140 条历史类型告警**（主要是 `X | None` 容器属性的 `union-attr`），
+  当前口径是「新改的文件不新增告警」，不是「一次清零」。改动后至少对改过的文件跑一遍：
+  `.venv/Scripts/python.exe -m mypy app/trading/application/orders.py`。
+
 ## 七、防跑偏铁律
 
 1. **交易规则函数必须有精确单测**，否则「数字归工具」是空话。

@@ -29,6 +29,7 @@ EVENT_SEVERITY: dict[str, int] = {
     "trading.order_partial": int(Severity.P2),
     "trading.order_rejected": int(Severity.P1),
     "trading.order_cancelled": int(Severity.P2),
+    "trading.order_expired": int(Severity.P2),
     "trading.t1_missed": int(Severity.P2),
     # agent（agent 自身）
     "agent.plan_invalidated": int(Severity.P0),

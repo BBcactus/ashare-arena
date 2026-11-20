@@ -263,7 +263,12 @@ export type RankingSort = "change_pct" | "volume" | "amount" | "turnover_rate";
 // ---------------------------------------------------------------------------
 
 export type OrderSide = "buy" | "sell";
-export type OrderStatus = "submitted" | "partial" | "filled" | "cancelled";
+export type OrderStatus =
+  | "submitted"
+  | "partial"
+  | "filled"
+  | "cancelled"
+  | "expired";
 
 /** 资金账户（金额均为字符串 Decimal）。 */
 export interface TradingAccount {
@@ -315,6 +320,7 @@ export interface OrderItem {
   submitted_at: string;
   filled_at: string | null;
   cancelled_at: string | null;
+  expired_at: string | null;
 }
 
 export interface TradeItem {

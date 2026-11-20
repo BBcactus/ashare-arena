@@ -22,6 +22,7 @@ const STATUS_LABEL: Record<OrderStatus, string> = {
   partial: "部分成交",
   filled: "已成交",
   cancelled: "已撤单",
+  expired: "收盘废单",
 };
 
 const STATUS_VARIANT: Record<
@@ -32,6 +33,7 @@ const STATUS_VARIANT: Record<
   partial: "secondary",
   filled: "default",
   cancelled: "destructive",
+  expired: "outline",
 };
 
 export function OrdersTable({ orders }: { orders: OrderItem[] }) {

@@ -19,6 +19,7 @@ _STATUS_EVENTS = {
     OrderStatus.FILLED: "trading.order_filled",
     OrderStatus.PARTIAL: "trading.order_partial",
     OrderStatus.CANCELLED: "trading.order_cancelled",
+    OrderStatus.EXPIRED: "trading.order_expired",
 }
 
 

@@ -168,3 +168,28 @@ def test_star_board_price_cage():
         limit_down=Decimal("80.00"),
         book=_book(),
     )
+
+
+def test_split_stale_orders_stops_overnight_orders_from_matching():
+    """隔夜委托不参与撮合（A 股当日有效）；当日单照常撮。"""
+    from app.trading.application.matching import split_stale_orders
+    from app.trading.domain.models import Order, OrderStatus
+
+    def _order(order_id: int, submitted: datetime) -> Order:
+        return Order(
+            account_id=1,
+            code="600000",
+            side=Side.BUY,
+            price=Decimal("10.00"),
+            qty=100,
+            status=OrderStatus.SUBMITTED,
+            submitted_at=submitted,
+            id=order_id,
+        )
+
+    yesterday = _order(1, NOW - timedelta(days=1))
+    today = _order(2, NOW)
+    fresh, stale = split_stale_orders([yesterday, today], NOW)
+
+    assert [o.id for o in fresh] == [2]
+    assert [o.id for o in stale] == [1]

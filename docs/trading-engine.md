@@ -12,24 +12,33 @@
 
 ## 二、订单状态机
 
-订单只有四种状态，没有「rejected」——**风控拒单在前置发生，拒单不入队**。
+订单只有五种状态，没有「rejected」——**风控拒单在前置发生，拒单不入队**。
 
 ```mermaid
 stateDiagram-v2
     [*] --> submitted: 下单（前置风控通过，入队）
     submitted --> partial: 撮合吃掉一部分
     submitted --> filled: 撮合一次吃全
-    submitted --> cancelled: 撤单
+    submitted --> cancelled: 撤单（用户/agent 主动）
+    submitted --> expired: 收盘废单（日终作业）
     partial --> filled: 后续轮次撮合补齐
     partial --> cancelled: 撤单（撤掉剩余未成交）
+    partial --> expired: 收盘废单（日终作业）
     filled --> [*]
     cancelled --> [*]
+    expired --> [*]
 ```
 
 - `submitted`：已入队，一股未成交。
 - `partial`：成交了一部分，剩余继续挂在队列里等下一轮。
 - `filled`：全部成交。
 - `cancelled`：已撤单（只能撤 `submitted` / `partial`）。
+- `expired`：**收盘废单**。A 股委托当日有效（券商 GFO 口径），收盘后未成交部分自动失效，
+  不是谁撤的单。日终作业 `order-expiry` 每交易日 **15:05** 跑（`app/main.py`），
+  也可手动跑 `scripts/expire_open_orders.py`（`--dry-run` 先看）。作废与撤单走**同一套解冻账务**
+  （买解冻 `frozen_remaining()`、卖解冻 `position.frozen_qty`），只把状态和 `expired_at` 写成本态，
+  事件是 `trading.order_expired`（P2），agent 能区分「被日终作废」和「被撤单」。
+  对 `expired` 再撤单返回 `order.expired` 拒绝码。
 
 ## 三、下单时序（前置风控）
 
@@ -290,7 +299,7 @@ sequenceDiagram
 ```
 
 撤单要点：
-1. 只能撤 `submitted` / `partial`；`filled` 不可撤，`cancelled` 幂等返回。
+1. 只能撤 `submitted` / `partial`；`filled` 不可撤，`cancelled` 幂等返回，`expired` 返回 `order.expired`（已由日终作业作废）。
 2. **partial 撤单只撤「剩余未成交」部分**，已成交的成交回报不受影响。
 3. 撤单与撮合竞争同一把账户锁 + 订单锁，谁先拿到谁先处理，另一方 `for update` 后复检状态。
 4. 撤单结果：状态 `cancelled`，剩余量 `qty - filled_qty` 对应的冻结全部解冻。

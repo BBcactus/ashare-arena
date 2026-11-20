@@ -2,7 +2,7 @@
 
 六张表：资金账户 / 委托 / 成交 / 持仓 / 资金流水 / T+1 解锁记录。
 - `capital_account` 资金三态：`cash`（总额）/ `frozen_cash`（挂单冻结）/ `withdrawable_cash`（预留）
-- `oms_order` 只有 submitted/partial/filled/cancelled 四态，**没有 rejected**：拒单在前置检查，
+- `oms_order` 有 submitted/partial/filled/cancelled/expired 五态，**没有 rejected**：拒单在前置检查，
   不入委托队列（否则 agent 会把废单当"已受理"反复重试）
 - `oms_position.frozen_qty` 是挂单卖出的冻结，`qty_available` 是 T+1 解锁后的可卖量
 """
@@ -91,6 +91,7 @@ class OmsOrder(Base):
     submitted_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     filled_at: Mapped[datetime | None] = mapped_column(TZ)
     cancelled_at: Mapped[datetime | None] = mapped_column(TZ)
+    expired_at: Mapped[datetime | None] = mapped_column(TZ)
 
 
 class OmsTrade(Base):

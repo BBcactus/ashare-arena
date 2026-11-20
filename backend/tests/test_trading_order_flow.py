@@ -15,6 +15,7 @@ from app.trading.application.matching import roll_t1
 from app.trading.application.orders import (
     PlaceOrderCommand,
     cancel_order,
+    expire_open_orders,
     place_order,
 )
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER, BreakerStatus
@@ -684,3 +685,113 @@ async def test_count_orders_since_counts_all_statuses():
     today_start = combine_cn(TODAY, time.min)
     assert await repo.count_orders_since(1, today_start) == 3  # 昨日那笔不算
     assert await repo.count_orders_since(1, today_start, until=NOW) == 0  # until 是开区间
+
+
+# ---------------------------------------------------------------- 日终废单（收盘过期）
+
+
+async def test_expire_buy_order_after_close_releases_frozen_cash():
+    """收盘后买单作废：状态 expired，冻结资金全退，审计 + 事件各一条。"""
+    repo, market = _setup()
+    placed = await place_order(repo, market, _settings(), _buy(100), now=NOW)
+    order_id = placed.to_dict()["fact"]["id"]
+    account = repo.accounts[1]
+    frozen_before = account.frozen_cash
+    assert frozen_before > 0
+
+    after_close = datetime(2026, 11, 19, 15, 6, tzinfo=CN_TZ)
+    result = await expire_open_orders(repo, _settings(), now=after_close)
+
+    assert result.fact["expired"] == 1
+    assert repo.orders[order_id].status is OrderStatus.EXPIRED
+    assert repo.orders[order_id].expired_at == after_close
+    assert "收盘废单" in repo.orders[order_id].reason
+    assert repo.accounts[1].frozen_cash == Decimal("0.00")
+    assert repo.accounts[1].withdrawable_cash == repo.accounts[1].cash
+    assert repo.audits[-1].action == "expire_order"  # 前面还有一条 place_order
+    assert [e.type for e in repo.events] == ["trading.order_expired"]
+
+
+async def test_expire_partial_sell_order_releases_frozen_qty():
+    """部分成交的卖单作废：只解冻剩余未成交部分，已成交部分不动。"""
+    repo, _ = _setup()
+    repo.positions[(1, "600000")] = Position(
+        account_id=1,
+        code="600000",
+        qty_total=1000,
+        qty_available=400,
+        frozen_qty=600,
+        cost_price=Decimal("10.00"),
+    )
+    repo.orders[7] = Order(
+        account_id=1,
+        code="600000",
+        side=Side.SELL,
+        price=Decimal("10.20"),
+        qty=1000,
+        filled_qty=400,
+        filled_amount=Decimal("4080.00"),
+        status=OrderStatus.PARTIAL,
+        submitted_at=NOW,
+        id=7,
+    )
+
+    after_close = datetime(2026, 11, 19, 15, 6, tzinfo=CN_TZ)
+    result = await expire_open_orders(repo, _settings(), now=after_close)
+
+    assert result.fact["expired"] == 1
+    assert repo.orders[7].status is OrderStatus.EXPIRED
+    position = repo.positions[(1, "600000")]
+    assert position.frozen_qty == 0
+    assert position.qty_total == 1000  # 持仓数量不变，只是不再被占用
+
+
+async def test_expire_skips_intraday_orders():
+    """盘中不能废单——那等于替用户撤单；只有收盘后/隔夜残留才处理。"""
+    repo, market = _setup()
+    await place_order(repo, market, _settings(), _buy(100), now=NOW)
+
+    result = await expire_open_orders(
+        repo, _settings(), now=datetime(2026, 11, 19, 10, 30, tzinfo=CN_TZ)
+    )
+
+    assert result.fact["expired"] == 0
+    assert result.fact["skipped"] == ["600000:not_closed"]
+    assert repo.orders[1].status is OrderStatus.SUBMITTED
+
+
+async def test_expire_yesterday_survivor_is_due_any_time():
+    """隔夜残留（昨天下的单）不管几点都算到期，重启后能被补作废。"""
+    repo, _ = _setup()
+    repo.orders[9] = Order(
+        account_id=1,
+        code="600000",
+        side=Side.BUY,
+        price=Decimal("10.00"),
+        qty=100,
+        status=OrderStatus.SUBMITTED,
+        submitted_at=datetime(2026, 11, 18, 14, 0, tzinfo=CN_TZ),
+        id=9,
+    )
+
+    result = await expire_open_orders(
+        repo, _settings(), now=datetime(2026, 11, 19, 9, 40, tzinfo=CN_TZ)
+    )
+
+    assert result.fact["expired"] == 1
+    assert repo.orders[9].status is OrderStatus.EXPIRED
+
+
+async def test_expire_is_idempotent():
+    """重复跑没有副作用：第二次扫扫扫，废 0 笔，账务不再动。"""
+    repo, market = _setup()
+    await place_order(repo, market, _settings(), _buy(100), now=NOW)
+    after_close = datetime(2026, 11, 19, 15, 6, tzinfo=CN_TZ)
+
+    first = await expire_open_orders(repo, _settings(), now=after_close)
+    cash_after_first = repo.accounts[1].withdrawable_cash
+    second = await expire_open_orders(repo, _settings(), now=after_close)
+
+    assert first.fact["expired"] == 1
+    assert second.fact["expired"] == 0
+    assert repo.accounts[1].withdrawable_cash == cash_after_first

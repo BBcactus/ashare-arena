@@ -3,7 +3,7 @@
 **下单 ≠ 成交**：下单只入队 + 冻结；这里才真正改资金/持仓。规矩：
 
 - 每轮先跑 T+1 解锁（09:15 后首次，`oms_roll` 幂等去重）；
-- 只撮 `submitted/partial`；每单一个独立事务，先拿账户级咨询锁（拿不到跳单，不阻塞循环）；
+- 只撮当日的 `submitted/partial`（隔夜残留直接跳过，等日终作业废单）；每单一个独立事务，先拿账户级咨询锁（拿不到跳单，不阻塞循环）；
 - 盘口必须「今天 + 新鲜（年龄≤10s）」，否则本轮跳过（订单不废，下一轮再看）；
 - 限价是拦截线：买吃 price≤限价 的卖档，卖吃 price≥限价 的买档；
 - 成交写四表同事务：`oms_trade` + `oms_position` + `oms_ledger`×2 + `capital_account`；
@@ -50,6 +50,25 @@ from app.trading.domain.ports import MarketReadPort, TradingRepository
 logger = logging.getLogger(__name__)
 
 RepoScope = Callable[[], AbstractAsyncContextManager[TradingRepository]]
+
+
+def split_stale_orders(
+    orders: list[Order], now: datetime
+) -> tuple[list[Order], list[Order]]:
+    """把隔夜残留委托（提交日期早于今天）摘出来：`(可撮, 应作废)`。
+
+    A 股委托当日有效。正常情况下日终作业 15:05 已把它们置为 `expired`，
+    这里只是兜底：日终作业没跑（进程当时没起）时，撮合绝不能用昨天的单撮今天的盘口。
+    """
+    today = trade_date_of(now)
+    fresh: list[Order] = []
+    stale: list[Order] = []
+    for order in orders:
+        if order.submitted_at is not None and trade_date_of(order.submitted_at) < today:
+            stale.append(order)
+        else:
+            fresh.append(order)
+    return fresh, stale
 
 
 class OrderMatcher:
@@ -124,6 +143,12 @@ class OrderMatcher:
         summary.scanned = len(orders)
         if not orders:
             return summary
+
+        # 防御：隔夜残留（昨天及更早提交的未成交单）一律不撮，等日终作业作废。
+        # A 股委托当日有效，拿昨天的单去撮今天的盘口就是凭空造了一笔成交。
+        orders, stale = split_stale_orders(orders, now)
+        for order in stale:
+            summary.skip(f"{order.code}:stale_order")
 
         quotes: dict[str, QuoteView | None] = {}
         books: dict[str, BookView | None] = {}

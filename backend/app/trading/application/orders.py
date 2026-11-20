@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time
 from decimal import Decimal
 
@@ -24,7 +24,7 @@ from app.shared.kernel.errors import (
     NotFound,
 )
 from app.shared.kernel.result import ToolResult, ok
-from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
+from app.shared.kernel.time import MARKET_CLOSE, combine_cn, now_cn, trade_date_of
 from app.shared.kernel.trace import ensure_trace_id
 from app.shared.kernel.trading_rules import (
     Side,
@@ -493,6 +493,11 @@ async def cancel_order(
 
     if existing.status is OrderStatus.FILLED:
         raise Conflict("委托已全部成交，无法撤单", code="order.already_filled")
+    if existing.status is OrderStatus.EXPIRED:
+        raise Conflict(
+            "委托已收盘废单（A 股委托当日有效），无需撤单",
+            code="order.expired",
+        )
     if existing.status is OrderStatus.CANCELLED:
         return ok(
             _order_fact(existing, account),
@@ -544,5 +549,135 @@ async def cancel_order(
     return ok(
         _order_fact(order, account),
         evidence="已撤单并释放冻结（资金/数量）",
+        as_of=now,
+    )
+
+
+# ----------------------------------------------------------------- 日终废单
+
+
+@dataclass(slots=True)
+class ExpirySummary:
+    """一轮日终废单的结果（数字归工具：扫了多少、废了多少、为什么没废）。"""
+
+    day: str = ""
+    scanned: int = 0
+    expired: int = 0
+    skipped: list[str] = field(default_factory=list)
+    accounts: list[int] = field(default_factory=list)
+
+    def to_payload(self) -> dict:
+        return {
+            "day": self.day,
+            "scanned": self.scanned,
+            "expired": self.expired,
+            "accounts": self.accounts,
+            "skipped": self.skipped,
+        }
+
+
+def is_expiry_due(order: Order, now: datetime) -> bool:
+    """这张委托是否已到「当日有效」的终点。
+
+    券商口径：A 股委托当日有效（GFO），收盘后未成交部分自动失效。
+    - 早于今天下的单：隔夜残留，任何时刻都该废；
+    - 今天下的单：仅在收盘（15:00）之后才废——盘中不能动，否则等于收盘前撤单。
+    """
+    submitted = order.submitted_at or now
+    if trade_date_of(submitted) < trade_date_of(now):
+        return True
+    return now.timetz().replace(tzinfo=None) >= MARKET_CLOSE
+
+
+async def expire_open_orders(
+    repo: TradingRepository,
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    reason: str = "收盘废单（当日委托当日有效）",
+) -> ToolResult:
+    """日终废单：把到期的 `submitted`/`partial` 委托置为 `expired` 并释放冻结。
+
+    与撤单同一套账务：买单解冻 `frozen_remaining()`，卖单解冻 `position.frozen_qty`；
+    状态写 `expired`（不是 `cancelled`——不是用户撤的，交易所/券商日终作废）。
+    幂等：已终态的单不再处理，重复跑没有副作用。
+    """
+    now = now or now_cn()
+    summary = ExpirySummary(day=trade_date_of(now).isoformat())
+    seen: set[int] = set()
+
+    while True:
+        orders = await repo.list_open_orders(limit=200)
+        batch = [o for o in orders if o.id is not None and o.id not in seen]
+        if not batch:
+            break
+        for order in batch:
+            assert order.id is not None
+            seen.add(order.id)
+            summary.scanned += 1
+            if not is_expiry_due(order, now):
+                summary.skipped.append(f"{order.code}:not_closed")
+                continue
+            if not await repo.try_lock_account(order.account_id):
+                summary.skipped.append(f"{order.code}:account.busy")
+                continue
+            fresh = await repo.get_order_for_update(order.id)
+            if fresh is None or not fresh.status.is_open:
+                continue
+            account = await repo.get_account(order.account_id, for_update=True)
+            if account is None:
+                summary.skipped.append(f"{order.code}:account.not_found")
+                continue
+
+            remaining = fresh.remaining_qty
+            if fresh.side is Side.BUY:
+                unfreeze = fresh.frozen_remaining()
+                account.frozen_cash = money(
+                    max(Decimal("0.00"), account.frozen_cash - unfreeze)
+                )
+                account.withdrawable_cash = money(account.cash - account.frozen_cash)
+                await repo.save_account(account)
+            else:
+                position = await repo.get_position(
+                    account.id, fresh.code, for_update=True
+                )
+                if position is not None:
+                    position.frozen_qty = max(0, position.frozen_qty - remaining)
+                    await repo.save_position(position)
+
+            fresh.status = OrderStatus.EXPIRED
+            fresh.expired_at = now
+            fresh.reason = (
+                f"{fresh.reason} | {reason}" if fresh.reason else reason
+            )
+            await repo.save_order(fresh)
+            event = order_event(fresh, as_of=now, reason=reason)
+            if event is not None:
+                await repo.emit(event)
+
+            await _audit(
+                repo,
+                action="expire_order",
+                result="success",
+                actor_id=str(account.principal_id),
+                subject_type="order",
+                subject_id=str(fresh.id),
+                detail={"remaining_qty": remaining, "reason": reason},
+            )
+            await repo.commit()
+            summary.expired += 1
+            if account.id is not None and account.id not in summary.accounts:
+                summary.accounts.append(account.id)
+
+    fact = summary.to_payload()
+    gaps = [f"order:{item}" for item in summary.skipped]
+    return ok(
+        fact,
+        evidence=(
+            f"日终废单：扫 {summary.scanned} 笔，作废 {summary.expired} 笔"
+            if summary.expired
+            else f"日终废单：扫 {summary.scanned} 笔，无未成交委托"
+        ),
+        gaps=gaps,
         as_of=now,
     )

@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from app.shared.events.domain.catalog import is_registered, severity_of
+from app.shared.events.domain.models import Severity
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.events import order_event
@@ -66,6 +67,20 @@ def test_partial_and_cancelled_payloads() -> None:
     assert cancelled.payload["reason"] == "换标的"  # 委托自带理由
     assert "note" not in cancelled.payload  # 撤单侧理由由调用方另传
     assert cancelled.payload["avg_price"] is None  # 没成交就不编均价
+
+
+def test_expired_order_maps_to_registered_event() -> None:
+    """收盘废单是独立事件类型（不是撤单），agent 要能区分「被日终作废」。"""
+    event = order_event(
+        _order(status=OrderStatus.EXPIRED, reason="收盘废单"), as_of=NOW
+    )
+
+    assert event is not None
+    assert event.type == "trading.order_expired"
+    assert is_registered(event.type)
+    assert int(severity_of(event.type)) == int(Severity.P2)
+    assert event.payload["status"] == "expired"
+    assert event.dedupe_key == "order:7:expired:0"  # _order() 的固定 id=7
 
 
 def test_dedupe_key_distinguishes_progressive_fills() -> None:

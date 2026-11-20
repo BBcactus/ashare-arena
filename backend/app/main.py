@@ -48,6 +48,7 @@ from app.system.application.scheduler import DataScheduler
 from app.trading.api.binding_routes import router as binding_router
 from app.trading.api.routes import router as trading_router
 from app.trading.application.mandate import record_day_start_equity
+from app.trading.application.orders import expire_open_orders
 from app.trading.infrastructure.container import TradingContainer
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,13 @@ async def lifespan(app: FastAPI):
             return await record_day_start_equity(repo)
 
     scheduler.add_daily_job("mandate-baseline", time(9, 20), _record_mandate_baseline)
+
+    # 日终废单：A 股委托当日有效，收盘后未成交部分自动失效（释放冻结）
+    async def _expire_orders() -> dict:
+        async with trading.repo_scope() as repo:
+            return (await expire_open_orders(repo, settings)).to_dict()
+
+    scheduler.add_daily_job("order-expiry", time(15, 5), _expire_orders)
     try:
         yield
     finally:
