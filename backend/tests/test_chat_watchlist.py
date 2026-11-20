@@ -53,6 +53,8 @@ class FakeAgentRepo:
         role: ChatRole | str,
         content: str,
         trace_id: str | None = None,
+        batch_id: str | None = None,
+        client_message_id: str | None = None,
         meta: dict | None = None,
     ) -> ChatMessage:
         message = ChatMessage(
@@ -61,12 +63,48 @@ class FakeAgentRepo:
             role=ChatRole(str(role)),
             content=content,
             trace_id=trace_id,
+            batch_id=batch_id,
+            client_message_id=client_message_id,
             meta=meta or {},
             created_at=NOW,
         )
         self._next_chat += 1
         self.chat.append(message)
         return message
+
+    async def ensure_chat_message(
+        self,
+        *,
+        agent_id: int,
+        role: ChatRole | str,
+        content: str,
+        batch_id: str | None = None,
+        client_message_id: str | None = None,
+        trace_id: str | None = None,
+        meta: dict | None = None,
+    ) -> tuple[ChatMessage, bool]:
+        for message in self.chat:
+            if message.agent_id != agent_id:
+                continue
+            if client_message_id is not None and message.client_message_id == client_message_id:
+                return message, False
+            if (
+                client_message_id is None
+                and batch_id is not None
+                and message.batch_id == batch_id
+                and message.role == ChatRole(str(role))
+            ):
+                return message, False
+        message = await self.create_chat_message(
+            agent_id=agent_id,
+            role=role,
+            content=content,
+            trace_id=trace_id,
+            batch_id=batch_id,
+            client_message_id=client_message_id,
+            meta=meta,
+        )
+        return message, True
 
     async def list_chat_messages(
         self, *, agent_id: int, after_id: int | None = None, limit: int = 50

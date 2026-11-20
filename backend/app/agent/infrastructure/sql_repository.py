@@ -5,7 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,8 +13,11 @@ from app.agent.domain.models import (
     AgendaItem,
     AgendaKind,
     AgendaStatus,
+    AgentConversation,
     ChatMessage,
     ChatRole,
+    ConversationEvent,
+    ConversationEventKind,
     Desk,
     Note,
     Plan,
@@ -24,6 +27,12 @@ from app.agent.domain.models import (
 )
 from app.agent.infrastructure.models import (
     AgendaItem as AgendaRow,
+)
+from app.agent.infrastructure.models import (
+    AgentConversation as ConversationRow,
+)
+from app.agent.infrastructure.models import (
+    AgentConversationEvent as EventRow,
 )
 from app.agent.infrastructure.models import (
     ChatMessage as ChatRow,
@@ -106,6 +115,8 @@ def _chat(row: ChatRow) -> ChatMessage:
         role=ChatRole(row.role),
         content=row.content,
         trace_id=row.trace_id,
+        batch_id=row.batch_id,
+        client_message_id=row.client_message_id,
         meta=dict(row.meta or {}),
         created_at=row.created_at,
     )
@@ -379,6 +390,8 @@ class SqlAgentRepository:
         role: ChatRole | str,
         content: str,
         trace_id: str | None = None,
+        batch_id: str | None = None,
+        client_message_id: str | None = None,
         meta: dict | None = None,
     ) -> ChatMessage:
         row = ChatRow(
@@ -386,11 +399,72 @@ class SqlAgentRepository:
             role=str(role),
             content=content,
             trace_id=trace_id,
+            batch_id=batch_id,
+            client_message_id=client_message_id,
             meta=meta or {},
         )
         self.session.add(row)
         await self.session.flush()
         return _chat(row)
+
+    async def ensure_chat_message(
+        self,
+        *,
+        agent_id: int,
+        role: ChatRole | str,
+        content: str,
+        batch_id: str | None = None,
+        client_message_id: str | None = None,
+        trace_id: str | None = None,
+        meta: dict | None = None,
+    ) -> tuple[ChatMessage, bool]:
+        """幂等落库：命中 `client_message_id`（用户侧）或 `(agent_id,batch_id)`（agent 侧）唯一索引就返回旧行。"""
+        values = {
+            "agent_id": agent_id,
+            "role": str(role),
+            "content": content,
+            "trace_id": trace_id,
+            "batch_id": batch_id,
+            "client_message_id": client_message_id,
+            "meta": meta or {},
+        }
+        if client_message_id is None and not (batch_id is not None and str(role) == "agent"):
+            return await self.create_chat_message(
+                agent_id=agent_id,
+                role=role,
+                content=content,
+                trace_id=trace_id,
+                batch_id=batch_id,
+                meta=meta,
+            ), True
+        stmt = pg_insert(ChatRow).values(**values)
+        if client_message_id is not None:
+            stmt = stmt.on_conflict_do_nothing(
+                index_elements=["agent_id", "client_message_id"],
+                index_where=text("client_message_id IS NOT NULL"),
+            )
+        else:
+            stmt = stmt.on_conflict_do_nothing(
+                index_elements=["agent_id", "batch_id"],
+                index_where=text("role = 'agent' AND batch_id IS NOT NULL"),
+            )
+        row = (await self.session.execute(stmt.returning(ChatRow))).scalar_one_or_none()
+        if row is not None:
+            return _chat(row), True
+        # 冲突：把已有行读回来（同一事务内可见）
+        cond = (
+            ChatRow.client_message_id == client_message_id
+            if client_message_id is not None
+            else (ChatRow.batch_id == batch_id) & (ChatRow.role == str(role))
+        )
+        existing = (
+            await self.session.execute(
+                select(ChatRow).where(ChatRow.agent_id == agent_id, cond).order_by(ChatRow.id.desc())
+            )
+        ).scalars().first()
+        if existing is None:  # 理论上不会发生；留给约束漂移时快速暴露
+            raise RuntimeError("ensure_chat_message: 冲突但读不到已有行")
+        return _chat(existing), False
 
     async def append_chat_chunk(self, message_id: int, delta: str) -> ChatMessage | None:
         """流式追加：把 delta 接到消息内容尾部，`meta.seq` 自增（幂等由调用方 dedupe）。"""
@@ -501,3 +575,137 @@ class SqlAgentRepository:
         if source is not None:
             stmt = stmt.where(WatchRow.source == str(source))
         return int((await self.session.execute(stmt)).scalar_one())
+
+# -- 对话 turn 事件 -------------------------------------------------------
+
+
+def _conversation(row: ConversationRow) -> AgentConversation:
+    return AgentConversation(
+        id=row.id,
+        agent_id=row.agent_id,
+        title=row.title or "",
+        last_sequence=row.last_sequence or 0,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _event(row: EventRow) -> ConversationEvent:
+    return ConversationEvent(
+        id=row.id,
+        conversation_id=row.conversation_id,
+        batch_id=row.batch_id,
+        sequence=row.sequence,
+        kind=ConversationEventKind(row.kind),
+        payload=dict(row.payload or {}),
+        source_event_id=row.source_event_id,
+        created_at=row.created_at,
+    )
+
+
+class SqlConversationRepository:
+    """`ConversationRepositoryPort` 的 PostgreSQL 实现。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def get_or_create_conversation(
+        self, *, agent_id: int, title: str = ""
+    ) -> AgentConversation:
+        stmt = (
+            pg_insert(ConversationRow)
+            .values(agent_id=agent_id, title=title)
+            .on_conflict_do_update(
+                index_elements=[ConversationRow.agent_id],
+                set_={"updated_at": func.now()},
+            )
+            .returning(ConversationRow)
+        )
+        row = (await self.session.execute(stmt)).scalar_one()
+        return _conversation(row)
+
+    async def append_events(
+        self,
+        *,
+        conversation_id: int,
+        batch_id: str,
+        events: list[tuple[ConversationEventKind | str, dict, str]],
+    ) -> list[ConversationEvent]:
+        if not events:
+            return []
+        n = len(events)
+        # 单条 UPDATE 原子占位：并发写入不会拿到同一段序号
+        end = (
+            await self.session.execute(
+                update(ConversationRow)
+                .where(ConversationRow.id == conversation_id)
+                .values(
+                    last_sequence=ConversationRow.last_sequence + n,
+                    updated_at=func.now(),
+                )
+                .returning(ConversationRow.last_sequence)
+            )
+        ).scalar_one()
+        start = end - n + 1
+        rows = [
+            {
+                "conversation_id": conversation_id,
+                "batch_id": batch_id,
+                "sequence": start + i,
+                "kind": str(kind),
+                "payload": payload or {},
+                "source_event_id": source_event_id,
+            }
+            for i, (kind, payload, source_event_id) in enumerate(events)
+        ]
+        stmt = (
+            pg_insert(EventRow)
+            .values(rows)
+            .on_conflict_do_nothing(index_elements=["source_event_id"])
+            .returning(EventRow)
+        )
+        inserted = list((await self.session.execute(stmt)).scalars())
+        return [_event(r) for r in sorted(inserted, key=lambda r: r.sequence)]
+
+    async def list_events(
+        self,
+        *,
+        conversation_id: int,
+        batch_id: str,
+        after_sequence: int | None = None,
+        limit: int = 500,
+    ) -> list[ConversationEvent]:
+        stmt = (
+            select(EventRow)
+            .where(EventRow.conversation_id == conversation_id, EventRow.batch_id == batch_id)
+            .order_by(EventRow.sequence.asc())
+            .limit(limit)
+        )
+        if after_sequence is not None:
+            stmt = stmt.where(EventRow.sequence > after_sequence)
+        rows = list((await self.session.execute(stmt)).scalars())
+        return [_event(r) for r in rows]
+
+    async def batch_text(self, *, conversation_id: int, batch_id: str) -> str:
+        events = await self.list_events(
+            conversation_id=conversation_id, batch_id=batch_id, limit=10000
+        )
+        buf = ""
+        for event in events:
+            if event.kind == ConversationEventKind.DELTA:
+                buf += str(event.payload.get("text") or "")
+            elif event.kind == ConversationEventKind.RESET:
+                buf = str(event.payload.get("text") or "")
+        return buf
+
+    async def has_terminal_event(self, *, conversation_id: int, batch_id: str) -> bool:
+        stmt = (
+            select(EventRow.id)
+            .where(
+                EventRow.conversation_id == conversation_id,
+                EventRow.batch_id == batch_id,
+                EventRow.kind.in_([ConversationEventKind.DONE.value, ConversationEventKind.ERROR.value]),
+            )
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).first() is not None

@@ -1,9 +1,9 @@
-"""编排领域持久化表（desk / agenda_item / note / plan / chat_message / watch_item）。"""
+"""编排领域持久化表（desk / agenda_item / note / plan / chat_message / conversation / watch_item）。"""
 from __future__ import annotations
 
 from datetime import date, datetime
 
-from sqlalchemy import Date, Index, UniqueConstraint, func, text
+from sqlalchemy import Date, ForeignKey, Index, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -109,16 +109,77 @@ class ChatMessage(Base):
     """对话记录（append-only）：前端「对话」栏 = Agent Bridge 的一个 UI 端点。"""
 
     __tablename__ = "chat_message"
-    __table_args__ = (Index("ix_chat_message_agent_id", "agent_id", "id"),)
+    __table_args__ = (
+        Index("ix_chat_message_agent_id", "agent_id", "id"),
+        # 一个 turn 的 agent 回复只能物化一次（listener 重发 done 不产生重复气泡）
+        Index(
+            "uq_chat_message_agent_batch",
+            "agent_id",
+            "batch_id",
+            unique=True,
+            postgresql_where=text("role = 'agent' AND batch_id IS NOT NULL"),
+        ),
+        # 前端重试同一条消息不产生重复 user 气泡
+        Index(
+            "uq_chat_message_client_id",
+            "agent_id",
+            "client_message_id",
+            unique=True,
+            postgresql_where=text("client_message_id IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     agent_id: Mapped[int] = mapped_column(ID, nullable=False)
     role: Mapped[str] = mapped_column(TEXT, nullable=False)  # user/agent/system
     content: Mapped[str] = mapped_column(TEXT, nullable=False)
     trace_id: Mapped[str | None] = mapped_column(TEXT)
+    batch_id: Mapped[str | None] = mapped_column(TEXT)
+    client_message_id: Mapped[str | None] = mapped_column(TEXT)
     meta: Mapped[dict] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class AgentConversation(Base):
+    """人机对话的容器：每个 agent 一行，持有 turn 事件的单调序号。"""
+
+    __tablename__ = "agent_conversation"
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[int] = mapped_column(ID, nullable=False, unique=True)
+    title: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    # 由 `UPDATE ... last_sequence = last_sequence + N RETURNING` 原子分配
+    last_sequence: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentConversationEvent(Base):
+    """turn 内的事件流（delta/progress/done/error/reset）：SSE 回放的唯一来源。"""
+
+    __tablename__ = "agent_conversation_events"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "sequence", name="uq_conversation_event_seq"),
+        UniqueConstraint("source_event_id", name="uq_conversation_event_source"),
+        Index("ix_conversation_event_batch", "conversation_id", "batch_id", "sequence"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("agent_conversation.id", ondelete="CASCADE"), nullable=False
+    )
+    batch_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    sequence: Mapped[int] = mapped_column(ID, nullable=False)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # delta/progress/done/error/reset
+    payload: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    # listener 侧生成的事件 id（重发幂等，重复即丢弃）
+    source_event_id: Mapped[str] = mapped_column(TEXT, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

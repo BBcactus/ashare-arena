@@ -148,7 +148,45 @@ class ChatMessage:
     role: ChatRole
     content: str
     trace_id: str | None = None
+    batch_id: str | None = None
+    client_message_id: str | None = None
     meta: dict = field(default_factory=dict)
+    created_at: datetime | None = None
+
+
+class ConversationEventKind(StrEnum):
+    """turn 事件流的四类载荷（+ reset）：SSE 只回放这些。"""
+
+    DELTA = "delta"  # 增量文本
+    PROGRESS = "progress"  # 过程提示（工具调用、等待）
+    DONE = "done"  # 本轮终态（服务端据此物化 agent 气泡）
+    ERROR = "error"  # 本轮失败
+    RESET = "reset"  # 覆盖已流式输出的内容（前端重绘全文）
+
+
+@dataclass(frozen=True, slots=True)
+class AgentConversation:
+    """一个 agent 的对话容器，持有事件序号水位。"""
+
+    id: int
+    agent_id: int
+    title: str = ""
+    last_sequence: int = 0
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationEvent:
+    """turn 事件：可回放、可去重（source_event_id）、按 sequence 单调。"""
+
+    id: int
+    conversation_id: int
+    batch_id: str
+    sequence: int
+    kind: ConversationEventKind
+    payload: dict = field(default_factory=dict)
+    source_event_id: str = ""
     created_at: datetime | None = None
 
 

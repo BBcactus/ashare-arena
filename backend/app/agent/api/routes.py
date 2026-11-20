@@ -7,14 +7,15 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.application.activity import GetActivity
 from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
+from app.agent.application.turns import AppendTurnEvents, ListTurnEvents
 from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
 from app.agent.application.watchlist import AddWatch, ListWatch, RemoveWatch
 from app.agent.application.workspace import (
@@ -30,7 +31,10 @@ from app.agent.application.workspace import (
     WriteNote,
 )
 from app.agent.domain.models import AgendaKind, AgendaStatus, ChatRole, PlanStatus, WatchSource
-from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.sql_repository import (
+    SqlAgentRepository,
+    SqlConversationRepository,
+)
 from app.identity.api.deps import AgentIdentityDep
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -649,3 +653,150 @@ async def remove_watchlist(
         )
         await session.commit()
     return ok(fact=fact, evidence="watch_item 已删除")
+
+
+# ---------------------------------------------------------------- turns
+#
+# 一次唤醒 = 一个 batch（`turn-{client_message_id}`）。
+# listener 把 CLI 输出映射成 delta/progress/done/error/reset 写库；
+# 前端 GET SSE 按 sequence 回放 + live tail，服务端不再拼消息。
+
+
+class TurnEventBody(BaseModel):
+    kind: Literal["delta", "progress", "done", "error", "reset"]
+    payload: dict = Field(default_factory=dict)
+    source_event_id: str = Field(min_length=1, max_length=200)
+
+
+class TurnEventsBody(BaseModel):
+    events: list[TurnEventBody] = Field(min_length=1, max_length=200)
+
+
+class MessageBody(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
+    client_message_id: str | None = Field(None, min_length=1, max_length=200)
+    trace_id: str | None = None
+
+
+@router.post("/messages")
+async def post_message(body: MessageBody, identity: AgentIdentityDep):
+    """用户发消息（幂等）：同一 `client_message_id` 重试不产生重复消息/重复唤醒。"""
+    async with session_scope() as session:
+        agent_id = identity.agent.id
+        fact = await SendDirective(
+            SqlAgentRepository(session), PublishEvent(SqlEventStore(session))
+        ).execute(
+            agent_id=agent_id,
+            content=body.content,
+            trace_id=body.trace_id,
+            client_message_id=body.client_message_id,
+        )
+        if not fact["deduped"]:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="human",
+                    actor_id=str(agent_id),
+                    action="chat.directive",
+                    subject_type="chat_message",
+                    subject_id=str(fact["message"]["id"]),
+                    result="success",
+                    detail={
+                        "event_id": fact["event_id"],
+                        "woken": fact["woken_agents"],
+                        "batch_id": fact["batch_id"],
+                    },
+                ),
+            )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_message 已落库 + human.directive 已投递")
+
+
+@router.post("/turns/{batch_id}/events")
+async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: AgentIdentityDep):
+    """listener 写事件：`source_event_id` 幂等；`done` 触发服务端物化 agent 气泡。"""
+    async with session_scope() as session:
+        agent_id = identity.agent.id
+        fact = await AppendTurnEvents(
+            SqlConversationRepository(session), SqlAgentRepository(session)
+        ).execute(
+            agent_id=agent_id,
+            batch_id=batch_id,
+            events=[(e.kind, e.payload, e.source_event_id) for e in body.events],
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(agent_id),
+                action="turn.events",
+                subject_type="agent_conversation",
+                subject_id=str(fact["conversation_id"]),
+                result="success",
+                detail={
+                    "batch_id": batch_id,
+                    "kinds": [e.kind for e in body.events],
+                    "stored": fact["count"],
+                },
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_conversation_events 已追加")
+
+
+@router.get("/turns/{batch_id}/events")
+async def stream_turn_events(
+    batch_id: str,
+    identity: AgentIdentityDep,
+    request: Request,
+    after_sequence: Annotated[int | None, Query(ge=0)] = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 500,
+):
+    """SSE：先按 sequence 回放（支持 `Last-Event-ID` 续传），再 live tail；done/error 后关流。"""
+    agent_id = identity.agent.id
+    last_event_id = request.headers.get("last-event-id")
+    cursor = after_sequence
+    if cursor is None and last_event_id:
+        try:
+            cursor = int(last_event_id)
+        except ValueError:
+            cursor = None
+
+    async def generator():
+        nonlocal cursor
+        idle = 0
+        while True:
+            async with session_scope() as session:
+                result = await ListTurnEvents(SqlConversationRepository(session)).execute(
+                    agent_id=agent_id,
+                    batch_id=batch_id,
+                    after_sequence=cursor,
+                    limit=limit,
+                )
+                finished = result["finished"]
+            emitted = False
+            for item in result["items"]:
+                cursor = item["sequence"]
+                emitted = True
+                data = json.dumps(item, ensure_ascii=False)
+                yield (
+                    f"id: {item['sequence']}{_SSE_NL}"
+                    f"event: {item['kind']}{_SSE_NL}"
+                    f"data: {data}{_SSE_NL}{_SSE_NL}"
+                )
+                if item["kind"] in ("done", "error"):
+                    yield f"event: end{_SSE_NL}data: {{}}{_SSE_NL}{_SSE_NL}"
+                    return
+            if emitted:
+                idle = 0
+            else:
+                # 断线重连且已收过 done：没有新事件也不会再有了，直接收尾
+                if finished and cursor is not None:
+                    yield f"event: end{_SSE_NL}data: {{}}{_SSE_NL}{_SSE_NL}"
+                    return
+                idle += 1
+                if idle % 15 == 0:
+                    yield f": ping{_SSE_NL}{_SSE_NL}"
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(generator(), media_type="text/event-stream")

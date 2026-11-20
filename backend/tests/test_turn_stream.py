@@ -1,0 +1,295 @@
+"""turn 事件流单测（不连库）。
+
+覆盖：`POST /agent/messages` 的 client_message_id 幂等、事件按 source_event_id 去重、
+done 只物化一条 agent 气泡、done 缺全文时按 delta 拼接、按 sequence 回放与终态判定。
+连库语义（部分唯一索引、原子序号）由迁移冒烟 + 真机联调覆盖。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from app.agent.application.chat import SendDirective, batch_id_for
+from app.agent.application.turns import AppendTurnEvents, ListTurnEvents
+from app.agent.domain.models import (
+    AgentConversation,
+    ChatMessage,
+    ChatRole,
+    ConversationEvent,
+    ConversationEventKind,
+)
+from app.shared.kernel.time import CN_TZ
+
+NOW = datetime(2026, 11, 21, 10, 0, 0, tzinfo=CN_TZ)
+
+
+class FakeChatRepo:
+    def __init__(self) -> None:
+        self.chat: list[ChatMessage] = []
+        self._next = 1
+
+    async def ensure_chat_message(
+        self,
+        *,
+        agent_id: int,
+        role: ChatRole | str,
+        content: str,
+        batch_id: str | None = None,
+        client_message_id: str | None = None,
+        trace_id: str | None = None,
+        meta: dict | None = None,
+    ) -> tuple[ChatMessage, bool]:
+        for message in self.chat:
+            if message.agent_id != agent_id:
+                continue
+            if client_message_id is not None and message.client_message_id == client_message_id:
+                return message, False
+            if (
+                client_message_id is None
+                and batch_id is not None
+                and message.batch_id == batch_id
+                and message.role == ChatRole(str(role))
+            ):
+                return message, False
+        message = ChatMessage(
+            id=self._next,
+            agent_id=agent_id,
+            role=ChatRole(str(role)),
+            content=content,
+            trace_id=trace_id,
+            batch_id=batch_id,
+            client_message_id=client_message_id,
+            meta=meta or {},
+            created_at=NOW,
+        )
+        self._next += 1
+        self.chat.append(message)
+        return message, True
+
+
+class FakeConversationRepo:
+    def __init__(self) -> None:
+        self.conversations: dict[int, AgentConversation] = {}
+        self.events: list[ConversationEvent] = []
+        self._next_conv = 1
+        self._next_event = 1
+
+    async def get_or_create_conversation(
+        self, *, agent_id: int, title: str = ""
+    ) -> AgentConversation:
+        for conversation in self.conversations.values():
+            if conversation.agent_id == agent_id:
+                return conversation
+        conversation = AgentConversation(
+            id=self._next_conv, agent_id=agent_id, title=title, last_sequence=0
+        )
+        self._next_conv += 1
+        self.conversations[conversation.id] = conversation
+        return conversation
+
+    async def append_events(
+        self,
+        *,
+        conversation_id: int,
+        batch_id: str,
+        events: list[tuple[ConversationEventKind | str, dict, str]],
+    ) -> list[ConversationEvent]:
+        conversation = self.conversations[conversation_id]
+        seen = {event.source_event_id for event in self.events}
+        stored: list[ConversationEvent] = []
+        for kind, payload, source_event_id in events:
+            conversation = AgentConversation(
+                id=conversation.id,
+                agent_id=conversation.agent_id,
+                title=conversation.title,
+                last_sequence=conversation.last_sequence + 1,
+            )
+            self.conversations[conversation_id] = conversation
+            if source_event_id in seen:
+                continue  # 序号留洞，与真实 ON CONFLICT DO NOTHING 一致
+            seen.add(source_event_id)
+            event = ConversationEvent(
+                id=self._next_event,
+                conversation_id=conversation_id,
+                batch_id=batch_id,
+                sequence=conversation.last_sequence,
+                kind=ConversationEventKind(str(kind)),
+                payload=dict(payload),
+                source_event_id=source_event_id,
+                created_at=NOW,
+            )
+            self._next_event += 1
+            self.events.append(event)
+            stored.append(event)
+        return stored
+
+    async def list_events(
+        self,
+        *,
+        conversation_id: int,
+        batch_id: str,
+        after_sequence: int | None = None,
+        limit: int = 500,
+    ) -> list[ConversationEvent]:
+        rows = [
+            e
+            for e in self.events
+            if e.conversation_id == conversation_id and e.batch_id == batch_id
+        ]
+        if after_sequence is not None:
+            rows = [e for e in rows if e.sequence > after_sequence]
+        return rows[:limit]
+
+    async def batch_text(self, *, conversation_id: int, batch_id: str) -> str:
+        buf = ""
+        for event in await self.list_events(
+            conversation_id=conversation_id, batch_id=batch_id, limit=10000
+        ):
+            if event.kind == ConversationEventKind.DELTA:
+                buf += str(event.payload.get("text") or "")
+            elif event.kind == ConversationEventKind.RESET:
+                buf = str(event.payload.get("text") or "")
+        return buf
+
+    async def has_terminal_event(self, *, conversation_id: int, batch_id: str) -> bool:
+        return any(
+            e.conversation_id == conversation_id
+            and e.batch_id == batch_id
+            and e.kind in (ConversationEventKind.DONE, ConversationEventKind.ERROR)
+            for e in self.events
+        )
+
+
+class FakeEventPublisher:
+    def __init__(self) -> None:
+        self.published = []
+
+    async def execute(self, event):
+        self.published.append(event)
+        return type(
+            "Receipt",
+            (),
+            {"event": type("E", (), {"id": len(self.published)})(), "woken_agents": [1]},
+        )()
+
+
+async def test_send_directive_is_idempotent_by_client_message_id() -> None:
+    repo = FakeChatRepo()
+    events = FakeEventPublisher()
+    use_case = SendDirective(repo, events)  # type: ignore[arg-type]
+
+    first = await use_case.execute(
+        agent_id=1, content="在吗", client_message_id="c-1"
+    )
+    second = await use_case.execute(
+        agent_id=1, content="在吗", client_message_id="c-1"
+    )
+
+    assert first["deduped"] is False
+    assert second["deduped"] is True
+    assert second["event_id"] is None
+    assert len(repo.chat) == 1
+    assert len(events.published) == 1
+    assert first["batch_id"] == batch_id_for("c-1")
+    assert events.published[0].payload["batch_id"] == "turn-c-1"
+
+
+async def test_done_materializes_agent_message_once() -> None:
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+    batch = "turn-c-1"
+
+    first = await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[
+            (ConversationEventKind.DELTA, {"text": "在线"}, "e-1"),
+            (ConversationEventKind.DONE, {"text": "在线探测"}, "e-2"),
+        ],
+    )
+    replay = await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[
+            (ConversationEventKind.DELTA, {"text": "在线"}, "e-1"),
+            (ConversationEventKind.DONE, {"text": "在线探测"}, "e-2"),
+        ],
+    )
+
+    assert first["count"] == 2
+    assert replay["count"] == 0  # source_event_id 重复，全部丢弃
+    assert len(chat.chat) == 1
+    assert chat.chat[0].role == ChatRole.AGENT
+    assert chat.chat[0].content == "在线探测"
+    assert chat.chat[0].batch_id == batch
+    assert replay["message"]["id"] == first["message"]["id"]
+
+
+async def test_done_without_text_uses_concatenated_deltas() -> None:
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+
+    fact = await use_case.execute(
+        agent_id=1,
+        batch_id="turn-c-2",
+        events=[
+            (ConversationEventKind.DELTA, {"text": "你好"}, "a"),
+            (ConversationEventKind.PROGRESS, {"text": "调工具中"}, "b"),
+            (ConversationEventKind.DELTA, {"text": "，我在"}, "c"),
+            (ConversationEventKind.DONE, {}, "d"),
+        ],
+    )
+
+    assert fact["message"]["content"] == "你好，我在"
+    assert chat.chat[0].content == "你好，我在"
+
+
+async def test_reset_replaces_streamed_text() -> None:
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+
+    fact = await use_case.execute(
+        agent_id=1,
+        batch_id="turn-c-3",
+        events=[
+            (ConversationEventKind.DELTA, {"text": "半截"}, "a"),
+            (ConversationEventKind.RESET, {"text": "完整回复"}, "b"),
+            (ConversationEventKind.DONE, {}, "c"),
+        ],
+    )
+
+    assert fact["message"]["content"] == "完整回复"
+
+
+async def test_list_events_replays_by_sequence_and_reports_terminal() -> None:
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    append = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+    await append.execute(
+        agent_id=1,
+        batch_id="turn-c-4",
+        events=[
+            (ConversationEventKind.DELTA, {"text": "a"}, "1"),
+            (ConversationEventKind.DELTA, {"text": "b"}, "2"),
+        ],
+    )
+
+    partial = await ListTurnEvents(conversations).execute(
+        agent_id=1, batch_id="turn-c-4", after_sequence=1
+    )
+    assert [item["sequence"] for item in partial["items"]] == [2]
+    assert partial["finished"] is False
+
+    await append.execute(
+        agent_id=1,
+        batch_id="turn-c-4",
+        events=[(ConversationEventKind.DONE, {"text": "ab"}, "3")],
+    )
+
+    tail = await ListTurnEvents(conversations).execute(
+        agent_id=1, batch_id="turn-c-4", after_sequence=99
+    )
+    assert tail["items"] == []
+    assert tail["finished"] is True  # 断线重连读到空切片也能收尾

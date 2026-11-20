@@ -341,6 +341,41 @@ status          text        -- draft/active/triggered/executed/closed
 
 ## 5. 交易（trading）
 
+### chat_message（对话气泡，append-only）
+```
+id                 bigint PK
+agent_id           bigint
+role               text        -- user/agent/system
+content            text
+trace_id           text NULL
+batch_id           text NULL   -- turn-{client_message_id}，一轮对话一个 batch
+client_message_id  text NULL   -- 前端幂等键；UNIQUE(agent_id, client_message_id)
+meta               jsonb
+created_at         timestamptz
+```
+部分唯一索引 `(agent_id, batch_id) WHERE role='agent'`：一轮只物化一条 agent 气泡。
+
+### agent_conversation（对话容器，每 agent 一行）
+```
+id             bigint PK
+agent_id       bigint UNIQUE
+title          text
+last_sequence  bigint  -- 事件序号水位，UPDATE ... RETURNING 原子分配
+created_at / updated_at  timestamptz
+```
+
+### agent_conversation_events（turn 事件流，SSE 回放源）
+```
+id               bigint PK
+conversation_id  bigint FK agent_conversation
+batch_id         text
+sequence         bigint   -- UNIQUE(conversation_id, sequence)
+kind             text     -- delta/progress/done/error/reset
+payload          jsonb    -- delta/reset 带 {text}
+source_event_id  text UNIQUE  -- listener 生成，重发幂等（跳过，序号留洞）
+created_at       timestamptz
+```
+
 ### capital_account（资金账户，个人/比赛分表）
 ```
 id              bigint PK

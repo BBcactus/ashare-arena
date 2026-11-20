@@ -1,0 +1,124 @@
+"""turn 事件流用例：listener 写、前端/agent 读，服务端不再拼消息。
+
+一次唤醒 = 一个 batch（`turn-{client_message_id}`）。listener 只把 CLI 输出映射成
+`delta/progress/done/error/reset` 五类事件写库；`done` 由服务端物化成一条
+`chat_message(agent)`，用 `(agent_id, batch_id)` 部分唯一索引保证只写一次。
+"""
+from __future__ import annotations
+
+from app.agent.domain.models import (
+    MAX_CHAT_CHARS,
+    ChatRole,
+    ConversationEventKind,
+)
+from app.agent.domain.ports import AgentRepositoryPort, ConversationRepositoryPort
+from app.shared.kernel.errors import InvalidArgument
+
+MAX_TURN_EVENTS = 200
+
+
+class AppendTurnEvents:
+    """listener → 平台：追加一批事件（按 source_event_id 幂等），done 时物化 agent 气泡。"""
+
+    def __init__(
+        self, conversations: ConversationRepositoryPort, chat: AgentRepositoryPort
+    ) -> None:
+        self.conversations = conversations
+        self.chat = chat
+
+    async def execute(
+        self,
+        *,
+        agent_id: int,
+        batch_id: str,
+        events: list[tuple[ConversationEventKind, dict, str]],
+    ) -> dict:
+        if not batch_id.strip():
+            raise InvalidArgument("batch_id 不能为空")
+        if not events:
+            raise InvalidArgument("events 不能为空")
+        if len(events) > MAX_TURN_EVENTS:
+            raise InvalidArgument(f"单批事件不能超过 {MAX_TURN_EVENTS} 条")
+
+        conversation = await self.conversations.get_or_create_conversation(agent_id=agent_id)
+        stored = await self.conversations.append_events(
+            conversation_id=conversation.id, batch_id=batch_id, events=events
+        )
+
+        message = None
+        done_payload = next(
+            (payload for kind, payload, _ in events if kind == ConversationEventKind.DONE),
+            None,
+        )
+        if done_payload is not None:
+            text = str(done_payload.get("text") or done_payload.get("content") or "")
+            if not text:
+                # done 没带全文：按 sequence 拼接已落库的 delta
+                text = await self.conversations.batch_text(
+                    conversation_id=conversation.id, batch_id=batch_id
+                )
+            text = text.strip()[:MAX_CHAT_CHARS]
+            row, _created = await self.chat.ensure_chat_message(
+                agent_id=agent_id,
+                role=ChatRole.AGENT,
+                content=text,
+                batch_id=batch_id,
+                meta={"batch_id": batch_id, "streaming": False, "done": True},
+            )
+            message = {
+                "id": row.id,
+                "batch_id": batch_id,
+                "content": row.content,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+
+        return {
+            "conversation_id": conversation.id,
+            "batch_id": batch_id,
+            "stored": [_event_payload(e) for e in stored],
+            "count": len(stored),
+            "message": message,
+        }
+
+
+class ListTurnEvents:
+    """按 sequence 回放一个 batch 的事件（SSE 与轮询共用）。"""
+
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(
+        self,
+        *,
+        agent_id: int,
+        batch_id: str,
+        after_sequence: int | None = None,
+        limit: int = 500,
+    ) -> dict:
+        conversation = await self.conversations.get_or_create_conversation(agent_id=agent_id)
+        events = await self.conversations.list_events(
+            conversation_id=conversation.id,
+            batch_id=batch_id,
+            after_sequence=after_sequence,
+            limit=limit,
+        )
+        return {
+            "conversation_id": conversation.id,
+            "batch_id": batch_id,
+            "items": [_event_payload(e) for e in events],
+            "count": len(events),
+            # 终态看整个 batch，不看本次切片：断线重连读到空切片也要能收尾
+            "finished": await self.conversations.has_terminal_event(
+                conversation_id=conversation.id, batch_id=batch_id
+            ),
+        }
+
+
+def _event_payload(event) -> dict:
+    return {
+        "sequence": event.sequence,
+        "kind": event.kind.value,
+        "payload": event.payload,
+        "source_event_id": event.source_event_id,
+        "created_at": event.created_at.isoformat() if event.created_at else None,
+    }

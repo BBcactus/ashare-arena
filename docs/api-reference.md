@@ -104,14 +104,17 @@
 ### 对话（chat，前端「对话」栏）
 
 对话只负责「留痕 + 触发」：用户指令落库后投 `human.directive`（P0、定向）唤醒该 agent；
-agent 的回复由本地 listener / CLI 回灌。前端 3s 轮询消息（无服务端推送管道），
-唤醒的实时推送走事件中枢 SSE（`/agent/events/stream`，给 listener 用）。
+agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `done` 时物化一条 agent 气泡。
+前端订阅 `GET /turns/{batch}/events`（SSE 按 sequence 回放 + live tail），不再靠轮询拼消息。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/chat/messages?after_id=&limit=` | 历史消息（id 升序，`after_id` 增量拉取，limit 1–200） |
-| POST | `/chat/messages` | 发指令 `{content, trace_id?}` → 落库 + 投 `human.directive` |
-| POST | `/chat/messages/agent` | agent 回灌 `{content, role?, meta?, trace_id?}`（`role=system` 发系统提示） |
+| POST | `/messages` | 发消息（幂等）`{content, client_message_id?, trace_id?}` → 落库 + 投 `human.directive`；同 id 重试返回 `deduped:true`、不再唤醒 |
+| POST | `/chat/messages` | 同上（旧路径，保留兼容；不支持 client_message_id） |
+| POST | `/chat/messages/agent` | agent 回灌 `{content, role?, meta?, trace_id?}`（旧链路；新链路走 turn 事件） |
+| POST | `/turns/{batch_id}/events` | listener 写事件 `{events:[{kind, payload, source_event_id}]}`，`source_event_id` 幂等；`done` 触发物化 |
+| GET | `/turns/{batch_id}/events` | SSE：先按 `after_sequence` / `Last-Event-ID` 回放，再 live tail；`done\|error` 后发 `event: end` 关流 |
 | GET | `/activity?limit=50` | agent 活动流：`{items:[{kind:wake\|note\|plan\|agenda, at, title, detail}]}`，倒序合并 run_record / note / plan / agenda_item（只读、无副作用） |
 
 ### 事件中枢（events，唤醒通道）

@@ -16,12 +16,19 @@ from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import InvalidArgument
 
 
+def batch_id_for(client_message_id: str) -> str:
+    """一条用户消息对应一个 turn：客户端 id 决定 batch，重试落在同一 batch。"""
+    return f"turn-{client_message_id}"
+
+
 def _message(message: ChatMessage) -> dict:
     return {
         "id": message.id,
         "role": message.role.value,
         "content": message.content,
         "trace_id": message.trace_id,
+        "batch_id": message.batch_id,
+        "client_message_id": message.client_message_id,
         "meta": message.meta,
         "created_at": message.created_at.isoformat() if message.created_at else None,
     }
@@ -52,21 +59,40 @@ class SendDirective:
         self.events = events
 
     async def execute(
-        self, *, agent_id: int, content: str, trace_id: str | None = None
+        self,
+        *,
+        agent_id: int,
+        content: str,
+        trace_id: str | None = None,
+        client_message_id: str | None = None,
     ) -> dict:
         text = (content or "").strip()
         if not text:
             raise InvalidArgument("指令不能为空")
         if len(text) > MAX_CHAT_CHARS:
             raise InvalidArgument(f"指令超过 {MAX_CHAT_CHARS} 字")
+        if client_message_id is not None and not client_message_id.strip():
+            raise InvalidArgument("client_message_id 不能为空字符串")
 
-        message = await self.repo.create_chat_message(
+        batch_id = batch_id_for(client_message_id) if client_message_id else None
+        message, created = await self.repo.ensure_chat_message(
             agent_id=agent_id,
             role=ChatRole.USER,
             content=text,
             trace_id=trace_id,
+            batch_id=batch_id,
+            client_message_id=client_message_id,
             meta={"origin": f"human:{agent_id}"},
         )
+        if not created:
+            # 同一 client_message_id 重发：不重复投事件、不重复唤醒
+            return {
+                "message": _message(message),
+                "event_id": None,
+                "woken_agents": [],
+                "batch_id": batch_id,
+                "deduped": True,
+            }
         receipt = await self.events.execute(
             NewEvent(
                 type="human.directive",
@@ -76,6 +102,8 @@ class SendDirective:
                     "target_agent_id": agent_id,
                     "message_id": message.id,
                     "content": text,
+                    "batch_id": batch_id,
+                    "client_message_id": client_message_id,
                 },
                 dedupe_key=f"directive:{message.id}",
                 origin=f"human:{agent_id}",
@@ -86,6 +114,8 @@ class SendDirective:
             "message": _message(message),
             "event_id": receipt.event.id,
             "woken_agents": receipt.woken_agents,
+            "batch_id": batch_id,
+            "deduped": False,
         }
 
 

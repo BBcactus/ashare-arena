@@ -8,8 +8,11 @@ from app.agent.domain.models import (
     AgendaItem,
     AgendaKind,
     AgendaStatus,
+    AgentConversation,
     ChatMessage,
     ChatRole,
+    ConversationEvent,
+    ConversationEventKind,
     Desk,
     Note,
     Plan,
@@ -127,8 +130,24 @@ class AgentRepositoryPort(Protocol):
         role: ChatRole | str,
         content: str,
         trace_id: str | None = None,
+        batch_id: str | None = None,
+        client_message_id: str | None = None,
         meta: dict | None = None,
     ) -> ChatMessage: ...
+
+    async def ensure_chat_message(
+        self,
+        *,
+        agent_id: int,
+        role: ChatRole | str,
+        content: str,
+        batch_id: str | None = None,
+        client_message_id: str | None = None,
+        trace_id: str | None = None,
+        meta: dict | None = None,
+    ) -> tuple[ChatMessage, bool]:
+        """幂等落库：同一 client_message_id / (agent_id, batch_id) 只产生一条；返回 (消息, 是否新建)。"""
+        ...
 
     async def list_chat_messages(
         self, *, agent_id: int, after_id: int | None = None, limit: int = 50
@@ -163,3 +182,38 @@ class AgentRepositoryPort(Protocol):
     ) -> int: ...
 
     async def commit(self) -> None: ...
+
+
+class ConversationRepositoryPort(Protocol):
+    """turn 事件流仓储：序号分配、幂等写入、按 batch 回放。"""
+
+    async def get_or_create_conversation(
+        self, *, agent_id: int, title: str = ""
+    ) -> AgentConversation: ...
+
+    async def append_events(
+        self,
+        *,
+        conversation_id: int,
+        batch_id: str,
+        events: list[tuple[ConversationEventKind | str, dict, str]],
+    ) -> list[ConversationEvent]:
+        """原子分配 sequence 后批量写入；`source_event_id` 重复的条目跳过（序号留洞）。"""
+        ...
+
+    async def list_events(
+        self,
+        *,
+        conversation_id: int,
+        batch_id: str,
+        after_sequence: int | None = None,
+        limit: int = 500,
+    ) -> list[ConversationEvent]: ...
+
+    async def batch_text(self, *, conversation_id: int, batch_id: str) -> str:
+        """按 sequence 拼接 delta（`reset` 覆盖已有内容），done 没带全文时兜底。"""
+        ...
+
+    async def has_terminal_event(self, *, conversation_id: int, batch_id: str) -> bool:
+        """该 batch 是否已出现终态事件（done/error）：决定 SSE 能否收尾。"""
+        ...

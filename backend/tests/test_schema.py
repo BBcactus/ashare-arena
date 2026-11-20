@@ -83,6 +83,8 @@ EXPECTED_TABLES = {
     "note",
     "plan",
     "chat_message",
+    "agent_conversation",
+    "agent_conversation_events",
     "watch_item",
     # competition（竞技）
     "contest",
@@ -122,6 +124,9 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "note",
     "plan",
     "chat_message",
+    # agent 对话事件表用 created_at（事件时间即写入时间），无 ingested_at
+    "agent_conversation",
+    "agent_conversation_events",
     "watch_item",
     # competition 表按赛期归档，无 ingested_at
     "contest",
