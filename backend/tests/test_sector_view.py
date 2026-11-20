@@ -1,0 +1,130 @@
+"""板块全景用例：板块榜 / 资金池 / 板块详情（假仓储，不连库）。"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import date
+from decimal import Decimal
+
+import pytest
+
+from app.marketdata.application.sector_view import (
+    GetSectorBoard,
+    GetSectorPool,
+    GetSectorProfile,
+)
+from app.shared.kernel.errors import InvalidArgument, NotFound
+
+
+class FakeRepo:
+    def __init__(self) -> None:
+        self.boards = [
+            {
+                "board_code": "BK1036",
+                "board_name": "半导体",
+                "kind": "industry",
+                "trade_date": date(2026, 11, 20),
+                "amount": Decimal(32100000000),
+                "share": 0.0546,
+                "crowd": 1.143,
+                "change_pct": Decimal("0.0212"),
+                "turnover_pct": Decimal("0.018"),
+                "up_count": 120,
+                "down_count": 30,
+                "main_net": Decimal(1500000000),
+                "zt_count": 4,
+                "rank": 2,
+                "rank_pct": 0.9,
+            },
+            {
+                "board_code": "BK0475",
+                "board_name": "银行",
+                "kind": "industry",
+                "trade_date": date(2026, 11, 20),
+                "amount": Decimal(9000000000),
+                "share": 0.0153,
+                "crowd": 0.88,
+                "change_pct": Decimal("-0.0041"),
+                "turnover_pct": Decimal("0.004"),
+                "up_count": 8,
+                "down_count": 30,
+                "main_net": Decimal(-200000000),
+                "zt_count": 0,
+                "rank": 40,
+                "rank_pct": 0.2,
+            },
+        ]
+        self.pool = {
+            "kind": "industry",
+            "trade_date": date(2026, 11, 20),
+            "inflow": [{"board_code": "BK1036", "main_net": Decimal(1500000000)}],
+            "outflow": [{"board_code": "BK0475", "main_net": Decimal(-200000000)}],
+        }
+
+    async def sector_board_rows(self, *, kind: str = "industry", days: int = 6) -> dict:
+        rows = [row for row in self.boards if row["kind"] == kind]
+        return {"kind": kind, "trade_date": "2026-11-20", "boards": rows}
+
+    async def sector_pool_rows(self, *, kind: str = "industry", limit: int = 10) -> dict:
+        return self.pool
+
+    async def sector_profile_rows(self, board_code: str, *, days: int = 60) -> dict | None:
+        if board_code != "BK1036":
+            return None
+        return {
+            "board": {"board_code": "BK1036", "board_name": "半导体", "kind": "industry"},
+            "history": [{"trade_date": "2026-11-20", "share": 0.0546}],
+            "share_window": {"avg": 0.051, "last": 0.0546},
+            "flow": [{"trade_date": "2026-11-20", "main_net": Decimal(1500000000)}],
+        }
+
+    async def sector_member_rows(self, board_code: str, *, limit: int = 200) -> list[dict]:
+        return [{"code": "688981", "name": "中芯国际", "board_name": "半导体"}]
+
+
+def scope_factory(repo: FakeRepo):
+    @asynccontextmanager
+    async def scope():
+        yield repo
+
+    return scope
+
+
+async def test_board_returns_ranked_rows_and_filters_by_pinyin() -> None:
+    repo = FakeRepo()
+    usecase = GetSectorBoard(scope_factory(repo))
+    result = await usecase.execute(kind="industry")
+    assert result.gap is None
+    assert result.fact["count"] == 2
+    assert result.fact["boards"][0]["board_name"] == "半导体"
+
+    hit = await usecase.execute(kind="industry", q="bdt")
+    assert [row["board_code"] for row in hit.fact["boards"]] == ["BK1036"]
+
+    miss = await usecase.execute(kind="industry", q="zzz")
+    assert miss.gap == "sector_board.empty"
+    assert miss.fact is None
+
+
+async def test_board_rejects_unknown_kind() -> None:
+    with pytest.raises(InvalidArgument):
+        await GetSectorBoard(scope_factory(FakeRepo())).execute(kind="sw1")
+
+
+async def test_pool_returns_both_sides() -> None:
+    result = await GetSectorPool(scope_factory(FakeRepo())).execute(kind="industry", limit=5)
+    assert result.gap is None
+    assert result.fact["inflow"][0]["board_code"] == "BK1036"
+    assert result.fact["outflow"][0]["board_code"] == "BK0475"
+
+
+async def test_profile_and_not_found() -> None:
+    usecase = GetSectorProfile(scope_factory(FakeRepo()))
+    result = await usecase.execute("BK1036", days=60)
+    assert result.gap is None
+    assert result.fact["board"]["board_name"] == "半导体"
+    assert result.fact["members"][0]["code"] == "688981"
+    assert result.fact["share_window"]["avg"] == 0.051
+
+    with pytest.raises(NotFound):
+        await usecase.execute("BK9999")

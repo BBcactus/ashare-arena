@@ -40,6 +40,9 @@
 | GET | `/market/lhb/seats?limit=50` | 活跃席位画像（`lhb_seat_stats`：评级/评分/次日与 3 日收益/胜率/连板命中） |
 | GET | `/market/lhb/profiles?limit=50&alias_type=` | 资金画像（`lhb_alias_profile`：游资别名/风格/净买入/收益） |
 | GET | `/market/sector-flow?kind=industry\|concept` | 板块资金流/水位（东财不可用时行业自动降级新浪，缺主力净流入） |
+| GET | `/market/sector-board?kind=&q=&sort=share\|change\|zt&page=&page_size=` | 板块榜（本地库）：成交额占比 + 水位 crowd + 占比分位，支持拼音搜索与分页 |
+| GET | `/market/sector-pool?kind=&limit=` | 板块资金池（本地库）：最新资金流日的主力净流入/净流出前 N |
+| GET | `/market/sector/{sector_code}/profile?days=` | 板块详情（本地库）：概况 + 近 N 日占比/资金曲线 + 成分股 |
 | GET | `/market/sector/{sector_code}/members` | 板块成分股（`BK0475` 这类板块代码） |
 | GET | `/market/sector/{sector_code}/flow-history?days=90` | 板块主力净流入历史（日线） |
 | GET | `/market/ranking?sort=&direction=&page=&page_size=` | 全市场个股排行（涨跌幅/成交额/换手率），**服务端分页**，`pagination.total` 为 A 股总数（约 5900）；`count=` 为兼容旧参数 |

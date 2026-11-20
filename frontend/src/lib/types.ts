@@ -702,3 +702,83 @@ export interface AuctionBoardFact {
   summary: AuctionSummary;
   rows: AuctionRow[];
 }
+
+/** 板块榜行（本地库；share 为同 kind 成交额占比 0..1，rank_pct 为占比分位）。 */
+export interface SectorBoardRow {
+  board_code: string;
+  board_name: string;
+  kind: string;
+  trade_date: string;
+  amount?: string | null;
+  share: number;
+  crowd?: number | null;
+  change_pct?: string | null;
+  up_count?: number | null;
+  down_count?: number | null;
+  main_net?: string | null;
+  zt_count?: number | null;
+  rank: number;
+  rank_pct: number;
+}
+
+export interface SectorBoardFact {
+  pagination?: PaginationMeta;
+  kind: string;
+  trade_date: string | null;
+  count: number;
+  boards: SectorBoardRow[];
+  notes?: string[];
+}
+
+export interface SectorPoolRow {
+  board_code: string;
+  board_name: string;
+  main_net?: string | null;
+  main_pct?: string | null;
+  change_pct?: string | null;
+  trade_date?: string | null;
+}
+
+export interface SectorPoolFact {
+  kind: string;
+  trade_date: string | null;
+  inflow: SectorPoolRow[];
+  outflow: SectorPoolRow[];
+}
+
+export interface SectorProfilePoint {
+  trade_date: string;
+  share?: string | null;
+  amount?: string | null;
+  change_pct?: string | null;
+  main_net?: string | null;
+}
+
+export interface SectorProfileMember {
+  code: string;
+  name: string;
+  board_name?: string | null;
+}
+
+export interface SectorProfileFact {
+  board: {
+    board_code: string;
+    board_name: string;
+    kind: string;
+    trade_date: string;
+    amount?: string | null;
+    share?: string | null;
+    change_pct?: string | null;
+    turnover_pct?: string | null;
+    up_count?: number | null;
+    down_count?: number | null;
+    main_net?: string | null;
+    zt_count?: number | null;
+  };
+  history: SectorProfilePoint[];
+  share_window: { avg?: number | null; last?: number | null };
+  flow: SectorProfilePoint[];
+  members: SectorProfileMember[];
+  member_count: number;
+  notes?: string[];
+}

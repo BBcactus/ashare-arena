@@ -1,36 +1,171 @@
-import { Link } from "react-router-dom";
-import { ArrowLeft } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { ArrowLeft, Search } from "lucide-react";
 
-import { SectorFlowBoard } from "@/components/market/sector-flow-board";
+import { PoolRows, SectorRankList, SortSwitch } from "@/components/market/sector-rank-list";
+import { SectorDetail } from "@/components/market/sector-detail";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useSectorBoard, useSectorPool, useSectorProfile } from "@/lib/queries";
+import type { SectorBoardRow } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
-/** 板块独立页：行业板块主力资金流。 */
+const KINDS = [
+  { key: "industry", label: "行业" },
+  { key: "concept", label: "概念" },
+] as const;
+
+/** 板块页：照龙头战法 Sector 页（资金池 + 板块榜 + 详情）。 */
 export function SectorsPage() {
+  const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
+  const kind = params.get("kind") === "concept" ? "concept" : "industry";
+  const sort = params.get("sort") ?? "share";
+  const page = Number(params.get("page") ?? "1") || 1;
+  const board = params.get("board");
+  const [keyword, setKeyword] = useState(params.get("q") ?? "");
+  const [draft, setDraft] = useState(keyword);
+
+  const patch = (next: Record<string, string | null>, replace = true) => {
+    const merged = new URLSearchParams(params);
+    for (const [key, value] of Object.entries(next)) {
+      if (value === null || value === "") merged.delete(key);
+      else merged.set(key, value);
+    }
+    setParams(merged, { replace });
+  };
+
+  const boardQuery = useSectorBoard(kind, page, 50, sort, keyword || undefined);
+  const poolQuery = useSectorPool(kind, 6);
+  const fact = boardQuery.data?.fact;
+  const rows = fact?.boards ?? [];
+  const selectedCode = board ?? rows[0]?.board_code ?? null;
+  const profileQuery = useSectorProfile(selectedCode);
+  const pool = poolQuery.data?.fact;
+
+  const selected = useMemo(
+    () => rows.find((row) => row.board_code === selectedCode) ?? null,
+    [rows, selectedCode],
+  );
+
+  const pick = (row: SectorBoardRow) => patch({ board: row.board_code });
+  const openStock = (code: string) => navigate(`/market/stock/${code}`);
+
+  const submitKeyword = () => {
+    const next = draft.trim();
+    setKeyword(next);
+    patch({ q: next || null, page: null });
+  };
+
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0">
-        <div>
-          <CardTitle>板块资金</CardTitle>
-          <CardDescription>
-            行业板块主力净流入；东财不可用时自动降级新浪（无净流入字段）
-          </CardDescription>
-        </div>
-        <Button variant="outline" size="sm" asChild>
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="ghost" size="sm" asChild>
           <Link to="/market">
             <ArrowLeft /> 返回行情
           </Link>
         </Button>
-      </CardHeader>
-      <CardContent>
-        <SectorFlowBoard />
-      </CardContent>
-    </Card>
+        <div className="flex items-center gap-1 rounded-md bg-muted p-0.5">
+          {KINDS.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => patch({ kind: item.key, board: null, page: null })}
+              className={cn(
+                "rounded px-2.5 py-1 text-xs text-muted-foreground",
+                kind === item.key && "bg-background text-foreground shadow-sm",
+              )}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <div className="relative ml-auto w-[260px]">
+          <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") submitKeyword();
+            }}
+            placeholder="板块名称 / 代码 / 拼音"
+            className="h-8 pl-7 text-xs"
+          />
+        </div>
+        <SortSwitch value={sort} onChange={(next) => patch({ sort: next, page: null })} />
+      </div>
+
+      <Card>
+        <CardHeader className="space-y-0 pb-2 pt-4">
+          <CardTitle className="flex items-center justify-between text-sm">
+            <span>{kind === "concept" ? "概念" : "行业"}资金池</span>
+            <span className="text-[10px] font-normal text-muted-foreground">
+              {pool?.trade_date ?? "—"} · 主力净流入
+            </span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="grid gap-x-6 gap-y-2 pb-3 sm:grid-cols-2">
+          <div>
+            <p className="mb-1 text-[10px] text-muted-foreground">净流入靠前</p>
+            {poolQuery.isLoading ? (
+              <Skeleton className="h-24 w-full" />
+            ) : (
+              <PoolRows rows={pool?.inflow ?? []} onSelect={(code) => patch({ board: code })} tone="in" />
+            )}
+          </div>
+          <div>
+            <p className="mb-1 text-[10px] text-muted-foreground">净流出靠前</p>
+            {poolQuery.isLoading ? (
+              <Skeleton className="h-24 w-full" />
+            ) : (
+              <PoolRows rows={pool?.outflow ?? []} onSelect={(code) => patch({ board: code })} tone="out" />
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      <div className="grid gap-3 lg:grid-cols-[360px_minmax(0,1fr)]">
+        <Card className="min-w-0">
+          <CardHeader className="space-y-0 pb-2 pt-4">
+            <CardTitle className="flex items-center justify-between text-sm">
+              <span>板块榜</span>
+              <span className="text-[10px] font-normal text-muted-foreground">
+                {fact?.trade_date ?? "—"} · 共 {fact?.count ?? 0} 个
+              </span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="min-w-0 px-2 pb-3 pt-1">
+            <SectorRankList
+              rows={rows}
+              selected={selectedCode}
+              onSelect={pick}
+              pagination={fact?.pagination}
+              onPageChange={(next) => patch({ page: String(next) })}
+              isLoading={boardQuery.isLoading}
+            />
+          </CardContent>
+        </Card>
+
+        <Card className="min-w-0">
+          <CardContent className="p-3">
+            {profileQuery.isLoading ? (
+              <div className="space-y-2">
+                <Skeleton className="h-6 w-40" />
+                <Skeleton className="h-24 w-full" />
+                <Skeleton className="h-40 w-full" />
+              </div>
+            ) : profileQuery.data?.fact ? (
+              <SectorDetail fact={profileQuery.data.fact} onOpenStock={openStock} />
+            ) : (
+              <div className="py-10 text-center text-xs text-muted-foreground">
+                {selected ? `板块「${selected.board_name}」暂无详情数据` : "点左侧板块查看详情"}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+    </div>
   );
 }

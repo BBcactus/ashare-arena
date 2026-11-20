@@ -211,6 +211,47 @@ async def get_sector_flow(
     return api_ok(fact)
 
 
+@router.get("/sector-board")
+async def sector_board(
+    request: Request,
+    kind: str = "industry",
+    q: str | None = None,
+    page: int = 1,
+    page_size: int = 50,
+    limit: int = 600,
+    sort: str = "share",
+) -> dict:
+    """板块榜（本地库）：成交额占比 + 水位 + 分位；sort=share/change/zt。"""
+    container = _container(request)
+    result = await container.get_sector_board.execute(
+        kind=kind, q=q, limit=limit, sort=sort
+    )
+    payload = result.to_dict()
+    if payload.get("fact"):
+        payload["fact"] = page_fact(
+            payload["fact"], key="boards", page=page, page_size=page_size
+        )
+    return api_ok(payload)
+
+
+@router.get("/sector-pool")
+async def sector_pool(request: Request, kind: str = "industry", limit: int = 10) -> dict:
+    """板块资金池（本地库）：最新资金流日的主力净流入/净流出榜。"""
+    container = _container(request)
+    result = await container.get_sector_pool.execute(kind=kind, limit=limit)
+    return api_ok(result.to_dict())
+
+
+@router.get("/sector/{sector_code}/profile")
+async def sector_profile(
+    request: Request, sector_code: str, days: int = 60
+) -> dict:
+    """板块详情（本地库）：概况 + 近 N 日占比/资金曲线 + 成分股。"""
+    container = _container(request)
+    result = await container.get_sector_profile.execute(sector_code, days=days)
+    return api_ok(result.to_dict())
+
+
 @router.get("/sector/{sector_code}/members")
 async def get_sector_members(sector_code: str, request: Request):
     result = await _container(request).get_sector_members.execute(sector_code)

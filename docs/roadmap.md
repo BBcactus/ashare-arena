@@ -202,6 +202,14 @@
 - 首页：`MarketPage` 改为 12 栏 Dashboard（情绪大卡 + 天气 6 格 + 情绪趋势 + 连板梯队 + 封单走势 + 板块水位 + 题材归因 + 资金面 + 领涨/炸板/跌停 + 四表 Tabs）。
 - 调度：`DataScheduler` 14 个盘后任务 + `GET /system/schedule`。
 
+### ✅ 已落地：首页天梯对齐详情页 + 板块页照搬龙头战法（2026-11-20）
+
+- 首页「连板梯队」改用详情页同款阶梯组件（52px 台阶 + 150px 卡片 + 封单/首封/原因），限 10 只并提示「查看涨停全景 ↗」，删除旧的卡片流 `limit-up-ladder.tsx`。
+- 后端新增板块全景用例 `app/marketdata/application/sector_view.py`：`GetSectorBoard`（share/crowd/rank_pct，sort=share/change/zt，拼音搜索，分页）、`GetSectorPool`（净流入/净流出榜）、`GetSectorProfile`（概况 + 60 日占比曲线 + 20 日资金曲线 + 成分股）；仓储 `SqlSyncRepository` 增 `sector_board_rows/sector_pool_rows/sector_profile_rows/sector_member_rows`（`sector_daily` 无 change_pct/turnover_pct，涨跌幅与主力净流入取最近的 `sector_flow_daily`）。
+- 路由：`GET /market/sector-board`、`/market/sector-pool`、`/market/sector/{code}/profile`；测试 `backend/tests/test_sector_view.py`（4 条）。
+- 前端 `SectorsPage` 重写为龙头战法式：行业/概念切换 + 拼音搜索 + 排序（占比/涨幅/涨停）+ 资金池双列（净流入/净流出）+ 左 360px 板块榜（占比/涨幅/涨停/水位，分页）+ 右详情（概况八项、占比走势 SVG、20 日资金柱、成分股表）；新增 `sparkline.tsx`、`sector-rank-list.tsx`、`sector-detail.tsx`。
+- 验证：`pytest` 142 passed、ruff 干净、`tsc -b`/`npm run build` 通过；1440px 截图核对首页天梯与板块页；行业 496 个、概念 554 个板块可从本地库秒开。
+
 ### ✅ 已落地：盘面紧凑化 + 涨停全景/龙虎榜照搬龙头战法（2026-11-20）
 
 - 首页（`MarketPage`）：个股区只保留全市场个股表（去掉涨停池/龙虎榜/板块三个 Tab，各有独立页），

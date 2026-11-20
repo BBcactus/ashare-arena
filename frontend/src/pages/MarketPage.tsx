@@ -13,7 +13,7 @@ import { EmotionTrend } from "@/components/market/emotion-trend";
 import { IndexBar } from "@/components/market/index-bar";
 import { LeadersCard } from "@/components/market/leaders-card";
 import { LhbCard } from "@/components/market/lhb-card";
-import { LimitUpLadder } from "@/components/market/limit-up-ladder";
+import { LimitUpBoard } from "@/components/market/limit-up-board";
 import { PoolMiniCard } from "@/components/market/pool-mini-card";
 import { SealTrendCard } from "@/components/market/seal-trend-card";
 import { SectorFlowBoard } from "@/components/market/sector-flow-board";
@@ -23,7 +23,12 @@ import { StockTable } from "@/components/market/stock-table";
 import { ThemeCard } from "@/components/market/theme-card";
 import { WeatherGrid } from "@/components/market/weather-grid";
 import { CardTitle } from "@/components/ui/card";
-import { useBrokenBoardPool, useEmotion, useLimitDownPool } from "@/lib/queries";
+import {
+  useBrokenBoardPool,
+  useEmotion,
+  useLimitDownPool,
+  useLimitUpLadder,
+} from "@/lib/queries";
 
 /**
  * 行情首页（盘面 Dashboard，参照龙头战法 Board 页）：
@@ -34,6 +39,7 @@ export function MarketPage() {
   const navigate = useNavigate();
   const openStock = (code: string) => navigate(`/market/stock/${code}`);
   const emotion = useEmotion();
+  const ladder = useLimitUpLadder();
   const fact = emotion.data?.fact ?? null;
   const brokenBoard = useBrokenBoardPool();
   const limitDown = useLimitDownPool();
@@ -56,7 +62,14 @@ export function MarketPage() {
               </Link>
             </DashboardCardHeader>
             <DashboardCardBody scroll={false} className="p-3">
-              <LimitUpLadder onSelect={openStock} />
+              <LimitUpBoard
+                selected={null}
+                onSelect={(stock) => openStock(stock.code)}
+                data={ladder.data?.fact ?? null}
+                isLoading={ladder.isLoading}
+                maxStocks={10}
+                compact
+              />
             </DashboardCardBody>
           </DashboardCard>
 

@@ -50,6 +50,7 @@ from app.marketdata.infrastructure.models import (
     SectorFlowDaily,
     SectorMember,
     SectorMeta,
+    Security,
     StockFlow,
     StockTheme,
     ThemeDaily,
@@ -1167,6 +1168,246 @@ class SqlSyncRepository:
                 for row in top
             ],
         }
+
+    # ---------------------------------------------------------------- 板块全景（只读）
+    async def sector_board_rows(self, *, kind: str = "industry", days: int = 6) -> dict:
+        """板块榜：最新一日 + 前 N 日均值算水位 crowd 与占比分位 rank_pct。"""
+        rows = (
+            (
+                await self._session.execute(
+                    select(SectorDaily)
+                    .where(SectorDaily.kind == kind)
+                    .order_by(SectorDaily.trade_date.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not rows:
+            return {"kind": kind, "trade_date": None, "boards": []}
+        flow_day = (
+            await self._session.execute(select(func.max(SectorFlowDaily.trade_date)))
+        ).scalar_one_or_none()
+        window = sorted({row.trade_date for row in rows}, reverse=True)[: max(days, 2)]
+        latest = window[0]
+        history: dict[str, list[float]] = {}
+        for row in rows:
+            if row.trade_date not in window[1:] or row.share is None:
+                continue
+            history.setdefault(row.board_code, []).append(float(row.share))
+        latest_boards = [row for row in rows if row.trade_date == latest]
+        flow_rows = (
+            (
+                await self._session.execute(
+                    select(SectorFlowDaily)
+                    .where(SectorFlowDaily.trade_date == flow_day)
+                    .where(SectorFlowDaily.board_code.in_([r.board_code for r in latest_boards]))
+                )
+            )
+            .scalars()
+            .all()
+        ) if latest_boards and flow_day else []
+        flows = {row.board_code: row for row in flow_rows}
+        boards = []
+        for row in rows:
+            if row.trade_date != latest:
+                continue
+            share = float(row.share or 0)
+            flow = flows.get(row.board_code)
+            past = history.get(row.board_code) or []
+            base = sum(past) / len(past) if past else None
+            boards.append(
+                {
+                    "board_code": row.board_code,
+                    "board_name": row.board_name,
+                    "kind": row.kind,
+                    "trade_date": latest,
+                    "amount": row.amount,
+                    "share": round(share, 4),
+                    "crowd": round(share / base, 3) if base else None,
+                    "change_pct": flow.change_pct if flow else None,
+                    "turnover_pct": None,
+                    "up_count": row.up_count,
+                    "down_count": row.down_count,
+                    "main_net": flow.main_net if flow else row.main_net,
+                    "zt_count": row.zt_count,
+                }
+            )
+        boards.sort(key=lambda item: item["share"], reverse=True)
+        total = len(boards)
+        for index, item in enumerate(boards):
+            item["rank"] = index + 1
+            item["rank_pct"] = round(1 - index / (total - 1), 4) if total > 1 else 1.0
+        return {"kind": kind, "trade_date": latest.isoformat(), "boards": boards}
+
+    async def sector_pool_rows(self, *, kind: str = "industry", limit: int = 10) -> dict:
+        """资金池：该 kind 的板块在最新资金流日的主力净流入/净流出前 N。"""
+        latest_flow = (
+            await self._session.execute(select(func.max(SectorFlowDaily.trade_date)))
+        ).scalar_one_or_none()
+        if latest_flow is None:
+            return {"kind": kind, "trade_date": None, "inflow": [], "outflow": []}
+        latest_daily = (
+            await self._session.execute(
+                select(func.max(SectorDaily.trade_date)).where(SectorDaily.kind == kind)
+            )
+        ).scalar_one_or_none()
+        codes = set(
+            (
+                await self._session.execute(
+                    select(SectorDaily.board_code).where(
+                        SectorDaily.kind == kind, SectorDaily.trade_date == latest_daily
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        rows = (
+            (
+                await self._session.execute(
+                    select(SectorFlowDaily)
+                    .where(SectorFlowDaily.trade_date == latest_flow)
+                    .order_by(SectorFlowDaily.main_net.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        names = dict(
+            (
+                await self._session.execute(
+                    select(SectorDaily.board_code, SectorDaily.board_name).where(
+                        SectorDaily.trade_date == latest_daily
+                    )
+                )
+            ).all()
+        )
+
+        def pack(row) -> dict:
+            return {
+                "board_code": row.board_code,
+                "board_name": names.get(row.board_code, row.board_code),
+                "main_net": row.main_net,
+                "main_pct": row.main_pct,
+                "change_pct": row.change_pct,
+                "trade_date": row.trade_date,
+            }
+
+        scoped = [row for row in rows if row.board_code in codes]
+        inflow = [pack(row) for row in scoped if (row.main_net or 0) > 0][:limit]
+        outflow = [pack(row) for row in reversed(scoped) if (row.main_net or 0) < 0][:limit]
+        return {
+            "kind": kind,
+            "trade_date": latest_flow.isoformat(),
+            "inflow": inflow,
+            "outflow": outflow,
+        }
+
+    async def sector_profile_rows(self, board_code: str, *, days: int = 60) -> dict | None:
+        board_code = board_code.upper()
+        latest = (
+            await self._session.execute(
+                select(SectorDaily)
+                .where(SectorDaily.board_code == board_code)
+                .order_by(SectorDaily.trade_date.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if latest is None:
+            return None
+        flow = (
+            (
+                await self._session.execute(
+                    select(SectorFlowDaily)
+                    .where(SectorFlowDaily.board_code == board_code)
+                    .order_by(SectorFlowDaily.trade_date.desc())
+                    .limit(20)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        flow_by_date = {row.trade_date: row for row in flow}
+        latest_flow = flow[0] if flow else None
+        history = (
+            (
+                await self._session.execute(
+                    select(SectorDaily)
+                    .where(SectorDaily.board_code == board_code)
+                    .order_by(SectorDaily.trade_date.desc())
+                    .limit(days)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        history = list(reversed(history))
+        shares = [float(row.share or 0) for row in history]
+        return {
+            "board": {
+                "board_code": latest.board_code,
+                "board_name": latest.board_name,
+                "kind": latest.kind,
+                "trade_date": latest.trade_date.isoformat(),
+                "amount": latest.amount,
+                "share": latest.share,
+                "change_pct": latest_flow.change_pct if latest_flow else None,
+                "turnover_pct": None,
+                "up_count": latest.up_count,
+                "down_count": latest.down_count,
+                "main_net": latest_flow.main_net if latest_flow else latest.main_net,
+                "zt_count": latest.zt_count,
+            },
+            "history": [
+                {
+                    "trade_date": row.trade_date.isoformat(),
+                    "share": row.share,
+                    "amount": row.amount,
+                    "change_pct": (
+                        flow_by_date[row.trade_date].change_pct
+                        if row.trade_date in flow_by_date
+                        else None
+                    ),
+                    "main_net": (
+                        flow_by_date[row.trade_date].main_net
+                        if row.trade_date in flow_by_date
+                        else row.main_net
+                    ),
+                }
+                for row in history
+            ],
+            "share_window": {
+                "avg": round(sum(shares) / len(shares), 4) if shares else None,
+                "last": round(shares[-1], 4) if shares else None,
+            },
+            "flow": [
+                {
+                    "trade_date": row.trade_date.isoformat(),
+                    "main_net": row.main_net,
+                    "main_pct": row.main_pct,
+                    "close": row.close,
+                    "change_pct": row.change_pct,
+                }
+                for row in reversed(flow)
+            ],
+        }
+
+    async def sector_member_rows(self, board_code: str, *, limit: int = 200) -> list[dict]:
+        board_code = board_code.upper()
+        rows = (
+            await self._session.execute(
+                select(SectorMember.code, SectorMember.board_name, Security.name)
+                .join(Security, Security.code == SectorMember.code, isouter=True)
+                .where(SectorMember.board_code == board_code)
+                .order_by(SectorMember.code)
+                .limit(limit)
+            )
+        ).all()
+        return [
+            {"code": code, "name": name or code, "board_name": board_name}
+            for code, board_name, name in rows
+        ]
 
     async def sector_water(self, *, kind: str = "industry", limit: int = 8) -> dict:
         """板块水位：成交额占比 share + 相对过去 5 日均值的水位 crowd。"""

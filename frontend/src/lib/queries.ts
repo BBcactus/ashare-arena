@@ -23,6 +23,9 @@ import type {
   AuctionBoardFact,
   PoolFact,
   SealFact,
+  SectorBoardFact,
+  SectorPoolFact,
+  SectorProfileFact,
   SectorWaterFact,
   Quote,
   RankingFact,
@@ -327,5 +330,49 @@ export function useEmotion() {
     queryFn: () => apiGet<ToolResult<EmotionFact>>("/market/emotion"),
     refetchInterval: 3000,
     staleTime: 3000,
+  });
+}
+
+/** 板块榜（本地库）：成交额占比 + 水位 + 分位，带分页。 */
+export function useSectorBoard(
+  kind: string,
+  page: number,
+  pageSize: number,
+  sort: string,
+  q?: string,
+) {
+  return useQuery({
+    queryKey: ["market", "sector-board", kind, page, pageSize, sort, q ?? ""],
+    queryFn: () =>
+      apiGet<ToolResult<SectorBoardFact>>("/market/sector-board", {
+        kind,
+        page,
+        page_size: pageSize,
+        sort,
+        ...(q ? { q } : {}),
+      }),
+    refetchInterval: 60000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** 板块资金池：最新资金流日的主力净流入/净流出榜。 */
+export function useSectorPool(kind = "industry", limit = 6) {
+  return useQuery({
+    queryKey: ["market", "sector-pool", kind, limit],
+    queryFn: () =>
+      apiGet<ToolResult<SectorPoolFact>>("/market/sector-pool", { kind, limit }),
+    refetchInterval: 60000,
+  });
+}
+
+/** 板块详情：概况 + 近 N 日占比曲线 + 资金曲线 + 成分股。 */
+export function useSectorProfile(code: string | null, days = 60) {
+  return useQuery({
+    queryKey: ["market", "sector-profile", code, days],
+    queryFn: () =>
+      apiGet<ToolResult<SectorProfileFact>>(`/market/sector/${code}/profile`, { days }),
+    enabled: Boolean(code),
+    refetchInterval: 60000,
   });
 }

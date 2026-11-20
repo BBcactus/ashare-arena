@@ -42,6 +42,11 @@ from app.marketdata.application.lhb_history import (
 )
 from app.marketdata.application.lhb_view import enrich_lhb_rows
 from app.marketdata.application.search import GetIndexSnapshot, SearchMarket
+from app.marketdata.application.sector_view import (
+    GetSectorBoard,
+    GetSectorPool,
+    GetSectorProfile,
+)
 from app.marketdata.infrastructure.db_snapshot import (
     DbKlineAdapter,
     DbQuoteAdapter,
@@ -209,6 +214,9 @@ class MarketDataContainer:
         self.get_board_history = GetBoardHistory(market_repo_scope)
         self.get_seal_day = GetSealDay(market_repo_scope)
         self.get_sector_water = GetSectorWater(market_repo_scope)
+        self.get_sector_board = GetSectorBoard(market_repo_scope)
+        self.get_sector_pool = GetSectorPool(market_repo_scope)
+        self.get_sector_profile = GetSectorProfile(market_repo_scope)
         self.get_news = GetNews(market_repo_scope)
         self.get_auction = GetAuction(market_repo_scope)
         self.get_auction_board = GetAuctionBoard(market_repo_scope)
