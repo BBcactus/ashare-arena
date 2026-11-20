@@ -31,6 +31,7 @@ from app.shared.events.domain.catalog import (
     severity_of,
 )
 from app.shared.events.domain.models import (
+    AccessLevel,
     EventRecord,
     NewEvent,
     RunRecord,
@@ -39,6 +40,7 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakePolicyRecord,
     WakeStatus,
+    access_for_origin,
 )
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
@@ -247,7 +249,14 @@ class FakeStore:
 
     # -- 运行账 ---------------------------------------------------------
 
-    async def open_run(self, *, agent_id: int, session_id: str) -> RunRecord:
+    async def open_run(
+        self,
+        *,
+        agent_id: int,
+        session_id: str,
+        origin: str = "",
+        access: str = "held",
+    ) -> RunRecord:
         run = RunRecord(
             id=self._next_run,
             agent_id=agent_id,
@@ -257,6 +266,8 @@ class FakeStore:
             token_used=0,
             started_at=self._now,
             ended_at=None,
+            origin=origin,
+            access=access,
         )
         self._next_run += 1
         self.runs[run.id] = run
@@ -499,6 +510,32 @@ async def test_claim_opens_run_and_marks_running() -> None:
     assert run.state == RunState.RUNNING.value
     assert store.wakes[0].status == WakeStatus.RUNNING.value
     assert store.wakes[0].attempts == 1
+
+
+async def test_claim_records_origin_and_access() -> None:
+    """owner 显式指令 → full；平台自动事件 → held（`agent-listener.md` §6）。"""
+    store = FakeStore()
+    store.subscribe(1, "*")
+    await PublishEvent(store).execute(
+        event("human.directive", origin="human:1", dedupe_key="d1"), now=NOW
+    )
+    await PublishEvent(store).execute(
+        event("market.limit_up", origin="scheduler", dedupe_key="d2"), now=NOW
+    )
+
+    claimed = await ClaimWakes(store).execute(now=NOW, limit=10)
+    by_origin = {run.origin: run.access for _, run in claimed}
+
+    assert by_origin["human:1"] == AccessLevel.FULL.value
+    assert by_origin["scheduler"] == AccessLevel.HELD.value
+
+
+def test_access_for_origin_defaults_to_held() -> None:
+    assert access_for_origin("human:7") is AccessLevel.FULL
+    assert access_for_origin("OWNER") is AccessLevel.FULL
+    assert access_for_origin("agent:3") is AccessLevel.HELD
+    assert access_for_origin("scheduler") is AccessLevel.HELD
+    assert access_for_origin("") is AccessLevel.HELD
 
 
 async def test_claim_respects_run_after() -> None:

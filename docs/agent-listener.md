@@ -166,3 +166,31 @@ Pachat 只分「owner 消息 full / 他人消息 held」。本项目按**唤醒�
 4. `system` 领域：wake_queue 投递 + SSE 触发 + 轮询兜底
 5. 权限分级：session 落 `origin` + `access`，风控前置按 access 拦截下单
 6. 收尾：超时代关 + idle 降频 + 断点续传
+
+## 11. 实现现状（2026-11-20）
+
+代码位置 `backend/app/agent/listener/`：
+
+| 文件 | 职责 |
+|---|---|
+| `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s） |
+| `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
+| `prompt.py` | 四段 prompt（你是谁 / 什么情况 / 有什么工具 / 上次留了什么）+ owner 持久指令 + 收尾规则；`access=held` 时第 2、3 段直接写明「不能开新仓」 |
+| `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
+| `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --notes ~/notes.md --workdir ~/.arena-runs` |
+
+一次唤醒的落盘结构：`{workdir}/{wake-N}/prompt.md`、`stdout.log`、`stderr.log`。
+
+**权限分级已闭环**：
+
+- 认领时服务端按**事件 origin** 定 `access` 落 `run_record`（`human:*` / `owner` → `full`，其余 → `held`），`ClaimWakes` 内完成，规则在 `shared/events/domain/models.py:access_for_origin`；
+- Listener 把 `ARENA_SESSION={session_id}` 注入 CLI 环境，MCP 进程透传成 `X-Arena-Session` 请求头；
+- 后端 `trading` 下单前置（`app/shared/events/infrastructure/access.py:access_of_session`）回查该会话的 `access`，`held` 直接 `403 risk.held_session_forbidden`；**撤单不拦**（风控告警下的止损手段）。
+
+**与本文档仍有差距**（后续补）：
+
+1. 开机自启（Windows 计划任务 / systemd unit）未提供模板，目前手工 `python -m ...` 常驻；
+2. 心跳 `last_seen` / `offline` 标记未落表（现以 SSE 连接与 claim 时间近似）；
+3. `crashed` 状态与断点续传未做——进程崩了靠服务端 5 分钟 `ReapTimeouts` 代关；
+4. 同 agent 2 并发长任务未放开（当前严格串行）；
+5. `held` 判定依赖客户端如实带 `X-Arena-Session` 头：不带头的调用按 `full` 处理（信任假设写在 `access.py` 注释里）。

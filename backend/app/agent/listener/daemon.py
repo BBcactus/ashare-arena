@@ -1,0 +1,287 @@
+"""Listener 主循环：长连接 + 轮询兜底 + 串行唤起（`docs/agent-listener.md` §3–§8）。
+
+进程模型：
+- **单实例**：锁文件独占（Windows `msvcrt.locking` / POSIX `fcntl.flock`），重复启动直接退出；
+- **串行**：同一 agent 同一时刻只跑一次唤醒（新唤醒留在队列里，由后端限流）；
+- **断线重连**：1s / 5s / 30s / 60s 指数退避，重连后靠轮询把漏掉的唤醒补上；
+- **收尾**：进程退出码 + 是否超时 → `wake.done(outcome)`，5 分钟没调由服务端代关 timeout。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from app.agent.listener.client import ArenaClient
+from app.agent.listener.prompt import WakeContext, build_prompt
+from app.agent.listener.runner import PRESETS, CliPreset, run_cli
+
+logger = logging.getLogger(__name__)
+
+#: 轮询兜底间隔（`agent-listener.md` §4：每 2 分钟 checkin）
+POLL_INTERVAL_SECONDS = 120.0
+#: SSE 断线重连退避（秒）
+RECONNECT_BACKOFF = (1.0, 5.0, 30.0, 60.0)
+#: 唤醒来源 → wake.done 的 outcome 归因（跑成功但没产出也算 acted，由 agent 自己报 noop）
+DEFAULT_OUTCOME = "acted"
+
+
+@dataclass(slots=True)
+class ListenerConfig:
+    base_url: str = "http://127.0.0.1:8700"
+    api_key: str = ""
+    agent_id: int = 0
+    agent_name: str = ""
+    cli: str = "claude"
+    workdir: Path = field(default_factory=lambda: Path.cwd() / ".arena-runs")
+    notes_path: Path | None = None
+    poll_interval: float = POLL_INTERVAL_SECONDS
+    run_timeout: float = 900.0
+    use_sse: bool = True
+    once: bool = False
+
+    @property
+    def preset(self) -> CliPreset:
+        if self.cli not in PRESETS:
+            raise ValueError(
+                f"未知 CLI {self.cli!r}，可选：{', '.join(sorted(PRESETS))}"
+            )
+        return PRESETS[self.cli]
+
+
+class FileLock:
+    """单实例锁：拿不到就是「已经有一个 listener 在跑」。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._handle: Any = None
+
+    def acquire(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # 句柄要跨 acquire/release 持有（锁跟着 fd 走），所以这里不能用 with
+        handle = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115
+        try:
+            if os.name == "nt":  # Windows
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:  # POSIX
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return False
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+        self._handle = handle
+        return True
+
+    def release(self) -> None:
+        if self._handle is None:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            if os.name == "nt":
+                import msvcrt
+
+                self._handle.seek(0)
+                msvcrt.locking(self._handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            self._handle.close()
+        self._handle = None
+
+
+@dataclass(slots=True)
+class SessionOutcome:
+    session_id: str
+    outcome: str
+    summary: str
+    duration_s: float
+
+
+class Listener:
+    def __init__(self, config: ListenerConfig) -> None:
+        self.config = config
+        self.client = ArenaClient(config.base_url, config.api_key)
+        self._wake_signal = asyncio.Event()
+        self._stop = asyncio.Event()
+        self._lock = FileLock(config.workdir / "listener.lock")
+
+    # -- 入口 -----------------------------------------------------------
+
+    async def run(self) -> int:
+        if not self._lock.acquire():
+            logger.error("已有 listener 在运行（锁 %s），本次退出", self._lock.path)
+            return 2
+        try:
+            await self._resolve_identity()
+            logger.info(
+                "listener 启动：agent=%s(%s) cli=%s base=%s",
+                self.config.agent_name,
+                self.config.agent_id,
+                self.config.cli,
+                self.config.base_url,
+            )
+            sse_task = (
+                asyncio.create_task(self._sse_loop(), name="listener-sse")
+                if self.config.use_sse
+                else None
+            )
+            try:
+                await self._main_loop()
+            finally:
+                if sse_task is not None:
+                    sse_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await sse_task
+        finally:
+            self._lock.release()
+        return 0
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake_signal.set()
+
+    # -- 身份 -----------------------------------------------------------
+
+    async def _resolve_identity(self) -> None:
+        if self.config.agent_id and self.config.agent_name:
+            return
+        me = await self.client.me()
+        self.config.agent_id = int(me.get("agent_id") or self.config.agent_id or 0)
+        self.config.agent_name = (
+            self.config.agent_name or str(me.get("name") or f"agent-{self.config.agent_id}")
+        )
+
+    # -- 主循环 ---------------------------------------------------------
+
+    async def _main_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                processed = await self._drain()
+            except Exception:
+                logger.exception("认领/执行唤醒失败")
+                processed = 0
+            logger.info("本轮处理 %d 条唤醒", processed)
+            if self.config.once:
+                return  # 单次模式：跑一遍就退（自测/手跑），没活也退
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    self._wake_signal.wait(), timeout=self.config.poll_interval
+                )
+            self._wake_signal.clear()
+
+    async def _drain(self) -> int:
+        """取走所有待处理唤醒并逐个跑（同 agent 串行）。"""
+        items = await self.client.claim(agent_id=self.config.agent_id or None, limit=5)
+        for item in items:
+            if self._stop.is_set():
+                break
+            await self._run_session(item)
+        return len(items)
+
+    async def _sse_loop(self) -> None:
+        """长连接保活；断线指数退避重连，重连后靠主循环的轮询补漏。"""
+        backoff_index = 0
+        while not self._stop.is_set():
+            try:
+                async for _signal in self.client.stream_wakes(agent_id=self.config.agent_id):
+                    backoff_index = 0
+                    self._wake_signal.set()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 断线不该杀进程
+                delay = RECONNECT_BACKOFF[min(backoff_index, len(RECONNECT_BACKOFF) - 1)]
+                backoff_index += 1
+                logger.warning("SSE 断开（%s），%.0fs 后重连", exc, delay)
+                await asyncio.sleep(delay)
+
+    # -- 一次唤醒 -------------------------------------------------------
+
+    async def _context(
+        self, item: dict[str, Any]
+    ) -> tuple[WakeContext, dict[str, Any], list[dict[str, Any]]]:
+        desk = await self.client.desk()
+        notes = await self.client.notes(limit=3)
+        me = await self.client.me()
+        return WakeContext(
+            agent_id=int(item.get("agent_id") or self.config.agent_id),
+            agent_name=str(me.get("name") or self.config.agent_name),
+            session_id=str(item.get("session_id") or ""),
+            origin=str(item.get("origin") or ""),
+            access=str(item.get("access") or "held"),
+            event_type=str(item.get("event_type") or ""),
+            event_payload=item.get("event_payload") or {},
+            mandate=me.get("mandate") or {},
+            now_text=time.strftime("%Y-%m-%d %H:%M:%S"),
+        ), desk, notes
+
+    async def _run_session(self, item: dict[str, Any]) -> SessionOutcome | None:
+        session_id = str(item.get("session_id") or "")
+        if not session_id:
+            logger.warning("唤醒项缺 session_id，跳过：%s", item)
+            return None
+
+        session_dir = self.config.workdir / session_id.replace(":", "-")
+        session_dir.mkdir(parents=True, exist_ok=True)
+
+        ctx, desk, notes = await self._context(item)
+        owner_notes = ""
+        if self.config.notes_path and self.config.notes_path.exists():
+            owner_notes = self.config.notes_path.read_text(encoding="utf-8")
+        prompt = build_prompt(ctx, desk=desk, notes=notes, owner_notes=owner_notes)
+        (session_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+
+        env = {
+            "ARENA_BASE_URL": self.config.base_url,
+            "ARENA_API_KEY": self.config.api_key,
+            "ARENA_SESSION": session_id,
+            "ARENA_ACCESS": ctx.access,
+        }
+        logger.info(
+            "唤起 %s：session=%s origin=%s access=%s",
+            self.config.cli,
+            session_id,
+            ctx.origin,
+            ctx.access,
+        )
+        result = await run_cli(
+            self.config.preset,
+            prompt,
+            cwd=session_dir,
+            env=env,
+            timeout=self.config.run_timeout,
+        )
+        (session_dir / "stdout.log").write_text(result.stdout, encoding="utf-8")
+        (session_dir / "stderr.log").write_text(result.stderr, encoding="utf-8")
+
+        outcome = DEFAULT_OUTCOME if result.ok else "blocked"
+        summary = result.summary()
+        try:
+            await self.client.done(
+                session_id=session_id, outcome=outcome, summary=summary
+            )
+        except Exception:
+            logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
+
+        logger.info(
+            "收尾 %s：outcome=%s 耗时 %.1fs", session_id, outcome, result.duration_s
+        )
+        return SessionOutcome(
+            session_id=session_id,
+            outcome=outcome,
+            summary=summary,
+            duration_s=result.duration_s,
+        )

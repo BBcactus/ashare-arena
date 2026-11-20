@@ -22,6 +22,8 @@ from mcp.server.mcpserver import MCPServer
 
 BASE_URL = os.environ.get("ARENA_BASE_URL", "http://127.0.0.1:8700").rstrip("/")
 API_KEY = os.environ.get("ARENA_API_KEY", "").strip()
+#: listener 唤起时注入的会话号；后端据此判当次授权（held 不能开新仓）
+SESSION_ID = os.environ.get("ARENA_SESSION", "").strip()
 HTTP_TIMEOUT = float(os.environ.get("ARENA_HTTP_TIMEOUT", "30"))
 
 server = MCPServer(
@@ -48,6 +50,8 @@ async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
     headers = {"accept": "application/json"}
     if API_KEY:
         headers["authorization"] = f"Bearer {API_KEY}"
+    if SESSION_ID:
+        headers["x-arena-session"] = SESSION_ID
     try:
         async with httpx.AsyncClient(base_url=BASE_URL, timeout=HTTP_TIMEOUT) as client:
             response = await client.request(method, path, headers=headers, **kwargs)

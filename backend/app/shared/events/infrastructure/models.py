@@ -107,5 +107,8 @@ class RunRecord(Base):
     )  # running/ok/failed/timeout
     outcome: Mapped[str | None] = mapped_column(TEXT)  # acted/noop/blocked
     token_used: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    # 唤醒来源（human:{id} / agent:{id} / scheduler…）与当次授权（full / held）
+    origin: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    access: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'held'"))
     started_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     ended_at: Mapped[datetime | None] = mapped_column(TZ)

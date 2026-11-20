@@ -74,7 +74,8 @@ async def publish_event(body: PublishEventBody):
                 payload=body.payload,
                 dedupe_key=body.dedupe_key or "",
                 origin=body.origin,
-                severity=body.severity if body.severity is not None else 2,
+                # 不传就按事件类型查目录定级（risk.* 是 P0），别把 P0 降成 P2
+                severity=body.severity,
                 trace_id=body.trace_id,
                 as_of=body.as_of,
             )
@@ -159,6 +160,8 @@ async def stream_events(
                     "priority": wake.priority,
                     "session_id": run.session_id,
                     "run_id": run.id,
+                    "origin": run.origin,
+                    "access": run.access,
                 }
                 yield f"event: wake\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                 last_beat = now_utc()
@@ -185,25 +188,29 @@ async def claim_wakes(
 ):
     """轮询兜底：长连接不可用时，listener 定时来这里取唤醒项。"""
     async with session_scope() as session:
-        claimed = await ClaimWakes(SqlEventStore(session)).execute(
-            limit=limit, agent_id=agent_id
+        store = SqlEventStore(session)
+        claimed = await ClaimWakes(store).execute(limit=limit, agent_id=agent_id)
+        # 唤醒项带上事件类型与载荷：listener 要用它写 prompt（它不懂业务，只负责转述）
+        events = {wake.event_id: await store.get_event(wake.event_id) for wake, _ in claimed}
+
+    items: list[dict[str, Any]] = []
+    for wake, run in claimed:
+        event = events.get(wake.event_id)
+        items.append(
+            {
+                "wake_id": wake.id,
+                "event_id": wake.event_id,
+                "agent_id": wake.agent_id,
+                "priority": wake.priority,
+                "session_id": run.session_id,
+                "run_id": run.id,
+                "origin": run.origin,
+                "access": run.access,
+                "event_type": event.type if event is not None else "",
+                "event_payload": event.payload if event is not None else {},
+            }
         )
-    return api_ok(
-        {
-            "items": [
-                {
-                    "wake_id": wake.id,
-                    "event_id": wake.event_id,
-                    "agent_id": wake.agent_id,
-                    "priority": wake.priority,
-                    "session_id": run.session_id,
-                    "run_id": run.id,
-                }
-                for wake, run in claimed
-            ],
-            "count": len(claimed),
-        }
-    )
+    return api_ok({"items": items, "count": len(items)})
 
 
 @router.get("/wakes")

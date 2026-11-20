@@ -8,7 +8,10 @@ from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
 from app.identity.api.deps import AgentIdentityDep
+from app.shared.events.domain.models import AccessLevel
+from app.shared.events.infrastructure.access import SESSION_HEADER, access_of_session
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.errors import Forbidden
 from app.trading.application import orders as order_uc
 from app.trading.application import portfolio as portfolio_uc
 from app.trading.application.matching import roll_t1
@@ -19,6 +22,25 @@ router = APIRouter(prefix="/api/v1", tags=["trading"])
 
 def _container(request: Request) -> TradingContainer:
     return request.app.state.trading
+
+
+async def _guard_session(request: Request) -> None:
+    """held 会话不得开新仓（`docs/agent-listener.md` §6 防自激硬约束）。
+
+    平台自动唤醒（event/schedule/agenda/风控告警）跑出来的 agent 只能「看 + 记 + 排」，
+    下单前置直接拒；owner 显式指令（full）放行，仍走风控 7 项检查。
+    """
+    session_id = request.headers.get(SESSION_HEADER, "").strip()
+    if not session_id:
+        return
+    access = await access_of_session(session_id)
+    if access is AccessLevel.HELD:
+        raise Forbidden(
+            "平台自动唤醒（access=held）不能自主开仓；持仓调整请等 owner 显式指令，"
+            "风控告警下只能撤单",
+            code="risk.held_session_forbidden",
+            detail={"session_id": session_id},
+        )
 
 
 class PlaceOrderBody(BaseModel):
@@ -123,6 +145,7 @@ async def get_order(request: Request, order_id: int):
 
 @router.post("/order")
 async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIdentityDep):
+    await _guard_session(request)
     container = _container(request)
     cmd = order_uc.PlaceOrderCommand(
         code=body.code,

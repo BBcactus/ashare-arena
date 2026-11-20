@@ -1,0 +1,142 @@
+"""Listener ↔ 平台的 HTTP 客户端（只走 REST，不直连数据库）。
+
+三条通道：
+- `stream_wakes`：SSE 长连接（`GET /agent/events/stream`），唤醒即时到达；
+- `claim`：轮询兜底（`POST /wakes/claim`），长连接断了不漏事件；
+- `done`：收尾（`POST /agent/wake/done`），幂等。
+"""
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+#: SSE 读超时要比服务端心跳间隔（15s）宽，否则会把正常静默当断线
+SSE_READ_TIMEOUT_SECONDS = 60.0
+
+
+class ArenaError(RuntimeError):
+    """平台返回非 0 code 或网络不可达。"""
+
+
+class ArenaClient:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str = "",
+        *,
+        timeout: float = 30.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key.strip()
+        self.timeout = timeout
+
+    @property
+    def _headers(self) -> dict[str, str]:
+        headers = {"accept": "application/json"}
+        if self.api_key:
+            headers["authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _url(self, path: str) -> str:
+        return f"{self.base_url}/api/v1{path}"
+
+    def _unwrap(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("code") != 0:
+            raise ArenaError(str(payload.get("message") or "平台返回错误"))
+        return payload.get("data") or {}
+
+    async def claim(self, *, agent_id: int | None = None, limit: int = 5) -> list[dict]:
+        """取走待投递的唤醒项（幂等：同一 wake 不会被两个 listener 同时拿到）。"""
+        params: dict[str, Any] = {"limit": limit}
+        if agent_id is not None:
+            params["agent_id"] = agent_id
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.post(
+                self._url("/wakes/claim"), params=params, headers=self._headers
+            )
+            response.raise_for_status()
+            data = self._unwrap(response.json())
+        return list(data.get("items") or [])
+
+    async def done(
+        self,
+        *,
+        session_id: str,
+        outcome: str,
+        summary: str = "",
+        next_at: str | None = None,
+        token_used: int = 0,
+    ) -> dict[str, Any]:
+        body = {
+            "session_id": session_id,
+            "outcome": outcome,
+            "summary": summary,
+            "next_at": next_at,
+            "token_used": token_used,
+        }
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.post(
+                self._url("/agent/wake/done"), json=body, headers=self._headers
+            )
+            response.raise_for_status()
+            return self._unwrap(response.json())
+
+    async def desk(self) -> dict[str, Any]:
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(self._url("/desk"), headers=self._headers)
+                response.raise_for_status()
+                return self._unwrap(response.json()).get("fact") or {}
+        except (httpx.HTTPError, ArenaError) as exc:  # 上下文包缺失不该挡住唤醒
+            logger.warning("读 desk 失败：%s", exc)
+            return {}
+
+    async def notes(self, limit: int = 3) -> list[dict[str, Any]]:
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    self._url("/notes"),
+                    params={"limit": limit},
+                    headers=self._headers,
+                )
+                response.raise_for_status()
+                fact = self._unwrap(response.json()).get("fact") or {}
+                return list(fact.get("items") or [])
+        except (httpx.HTTPError, ArenaError) as exc:
+            logger.warning("读 notes 失败：%s", exc)
+            return []
+
+    async def me(self) -> dict[str, Any]:
+        """`GET /agent/me` 的 data 是扁平的（agent_id/name/mandate/auto_level…）。"""
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.get(self._url("/agent/me"), headers=self._headers)
+            response.raise_for_status()
+            return self._unwrap(response.json())
+
+    async def stream_wakes(self, *, agent_id: int) -> AsyncIterator[dict[str, Any]]:
+        """SSE 长连接：服务端推一条唤醒就 yield 一次；断线由调用方退避重连。"""
+        timeout = httpx.Timeout(self.timeout, read=SSE_READ_TIMEOUT_SECONDS)
+        async with httpx.AsyncClient(timeout=timeout) as client, client.stream(
+            "GET",
+            self._url("/agent/events/stream"),
+            params={"agent_id": agent_id},
+            headers=self._headers,
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                text = line.strip()
+                if not text or text.startswith((":", "event:")):
+                    continue
+                if not text.startswith("data:"):
+                    continue
+                raw = text[len("data:") :].strip()
+                try:
+                    yield json.loads(raw)
+                except json.JSONDecodeError:
+                    logger.warning("SSE 载荷不是 JSON：%s", raw[:200])

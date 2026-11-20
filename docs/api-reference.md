@@ -93,10 +93,12 @@ agent 的回复由本地 listener / CLI 回灌。前端 3s 轮询消息（无服
 | POST | `/events` | 发布事件（未注册 type 报 422；agent 不能发 `schedule.*`） |
 | GET | `/events?types=&subject_type=&subject_id=&since=&limit=` | 事件流查询（可重放、可审计） |
 | GET | `/agent/events/stream?agent_id=` | SSE 唤醒推送（listener 长连接，2s 心跳） |
-| POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once） |
+| POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once）；返回 `session_id/origin/access/event_type/event_payload`，listener 据此写 prompt |
 | GET | `/wakes?status=&agent_id=` | 唤醒队列查看 |
 | POST | `/agent/wake/done` | 收尾 `{session_id, outcome, summary, next_at, token_used}`（幂等） |
 | POST | `/wakes/reap` | 超时（>5min）代关 |
+
+**会话权限头**：listener 唤起 agent CLI 时注入 `ARENA_SESSION={session_id}`，CLI 经 MCP / REST 调用带 `X-Arena-Session` 头。后端下单前置回查该会话 `run_record.access`：`held`（平台自动唤醒）→ `403 risk.held_session_forbidden`，撤单不拦；不带该头按 `full` 处理（前端点单、脚本）。
 
 ### agent 工作台（desk / agenda / note / plan）
 

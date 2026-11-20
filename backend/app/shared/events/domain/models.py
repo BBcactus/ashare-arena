@@ -50,6 +50,28 @@ class WakeOutcome(StrEnum):
     BLOCKED = "blocked"
 
 
+class AccessLevel(StrEnum):
+    """一次唤醒的授权级别（`docs/agent-listener.md` §6）。
+
+    来源是当次授权，`auto_level` 是常设授权，两者取交集；held 来源即使 L2 也不能开仓。
+    """
+
+    FULL = "full"
+    HELD = "held"
+
+
+#: owner 直连（人工对话、owner 通道）——当次即 full
+_FULL_ORIGIN_PREFIXES = ("human:", "owner", "chat:")
+
+
+def access_for_origin(origin: str) -> AccessLevel:
+    """唤醒来源决定当次权限：owner 显式指令 full，平台自动事件 held。"""
+    text = (origin or "").strip().lower()
+    if text.startswith(_FULL_ORIGIN_PREFIXES):
+        return AccessLevel.FULL
+    return AccessLevel.HELD
+
+
 @dataclass(frozen=True, slots=True)
 class NewEvent:
     """待发布事件。`as_of` 必须是事实时点，禁止拿 now() 冒充。"""
@@ -122,6 +144,8 @@ class RunRecord:
     token_used: int
     started_at: datetime
     ended_at: datetime | None
+    origin: str = ""
+    access: str = AccessLevel.HELD.value
 
 
 @dataclass(frozen=True, slots=True)

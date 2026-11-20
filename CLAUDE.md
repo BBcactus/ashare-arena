@@ -87,6 +87,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 - 后端：`cd backend && .venv/Scripts/activate && uvicorn app.main:app --reload --port 8700`
 - 前端：`cd frontend && npm run dev`（代理 `/api` → 8700）
 - 数据库：`cd docker && docker compose up -d`
+- Listener（本地唤醒执行端）：`cd backend && .venv/Scripts/activate && python -m app.agent.listener --cli claude --notes ~/notes.md`
 
 ## 6. 开发工作流
 

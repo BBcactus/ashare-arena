@@ -112,6 +112,19 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：唤醒执行端 Listener + held 权限拦截（切片 G，2026-11-20）
+
+> 补上「创建-订阅-唤醒」闭环的**执行端**：没有它，唤醒只能在队列里等手动调 API 消费。迁移 `9236b9ef24ec`。
+
+- **表**：`run_record` 加 `origin`（唤醒来源，审计可追）+ `access`（当次授权 full/held）。
+- **领域**：`shared/events/domain/models.py:AccessLevel` + `access_for_origin()`——`human:*` / `owner` / `chat:*` → full，其余（event/schedule/agenda/规则）→ held。
+- **用例**：`ClaimWakes` 认领时按事件 origin 定 access 落 `run_record`；`/wakes/claim` 与 SSE 的载荷都带 `origin/access/event_type/event_payload`，listener 用它写 prompt。
+- **权限拦截**：`shared/events/infrastructure/access.py:access_of_session()` 回查会话授权；`POST /order` 前置拦 `held`（`403 risk.held_session_forbidden`），撤单不拦；MCP `order_place` 透传 `X-Arena-Session`。
+- **Listener**（`backend/app/agent/listener/`）：`daemon.py`（单实例锁 + SSE 长连接 + 轮询兜底 + 串行唤起 + 收尾）、`client.py`、`prompt.py`（四段 prompt + owner 持久指令 + 收尾规则）、`runner.py`（`claude -p` / `codex exec` / `echo` 预设，prompt 走 stdin，超时 kill）、`__main__.py`（`python -m app.agent.listener`）。
+- **验证**：pytest **218 passed**（新增 `tests/test_listener.py` 8 例 + `test_event_hub.py` 3 例 access 断言）、ruff 全绿；真库冒烟——owner 指令唤醒 `access=full`（用 `wake:7` 会话下单成功）、风控告警唤醒 `access=held`（同端点带 `x-arena-session: wake:8` 下单 → `403`，撤单 → `200`）、`risk.stop_loss` 定级修正为 `severity=0`（此前 `/events` 把未填 severity 一律当 P2）、listener `--cli echo --once` 走通「认领 → prompt 落盘 → 收尾 acted」。
+- **顺手修的真 bug**：`POST /events` 未填 `severity` 时硬编码为 2，导致 P0 事件（risk.*）被降级投递。
+- **与规范的差距**：开机自启模板（systemd / 计划任务）、`last_seen` 心跳表、`crashed` 状态与断点续传、同 agent 2 并发长任务未做；`held` 判定依赖客户端如实带 `X-Arena-Session`（不带按 full）。
+
 ### ✅ 已落地：大赛 / 排行榜（切片 F，2026-11-20）
 
 > 最后一块「开发中」占位页接上：`competition` 领域落地（赛制参数化 + 报名 + 排行榜）。迁移 `bf4433d1b5a3`。

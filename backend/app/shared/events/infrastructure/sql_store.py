@@ -86,6 +86,8 @@ def _run(row: RunRecordRow) -> RunRecord:
         token_used=int(row.token_used),
         started_at=row.started_at,
         ended_at=row.ended_at,
+        origin=row.origin or "",
+        access=row.access or "held",
     )
 
 
@@ -303,8 +305,21 @@ class SqlEventStore:
 
     # ---------------------------------------------------------------- 运行账
 
-    async def open_run(self, *, agent_id: int, session_id: str) -> RunRecord:
-        row = RunRecordRow(agent_id=agent_id, session_id=session_id, state="running")
+    async def open_run(
+        self,
+        *,
+        agent_id: int,
+        session_id: str,
+        origin: str = "",
+        access: str = "held",
+    ) -> RunRecord:
+        row = RunRecordRow(
+            agent_id=agent_id,
+            session_id=session_id,
+            state="running",
+            origin=origin,
+            access=access,
+        )
         self.session.add(row)
         await self.session.flush()
         return _run(row)

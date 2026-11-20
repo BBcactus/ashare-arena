@@ -1,0 +1,154 @@
+"""四段 prompt 构造（`docs/agent-listener.md` §5）。
+
+固定四段，顺序不变——agent 每次被唤醒看到的结构一致，才不会「每次重新理解自己」：
+
+1. **你是谁**：身份 + mandate 边界
+2. **现在什么情况**：唤醒来源、事件、时点、当次授权（full / held）
+3. **你能用什么工具**：MCP 工具 + held 的限制（写进 prompt，让 agent 自己别越界）
+4. **上次你留了什么**：desk（thesis / open questions）+ 最近笔记
+
+再加一段 **owner 的持久指令**（`notes.md`），由 owner 维护、run 不改。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+#: 唤醒来源 → 人话（写进 prompt 第二段）
+SOURCE_LABELS: dict[str, str] = {
+    "human": "owner 直接对话",
+    "scheduler": "平台定时节律",
+    "system": "平台系统事件",
+    "agent": "你自己排的事件",
+    "market": "行情事件",
+    "risk": "风控告警",
+    "trading": "成交通知",
+    "contest": "赛事事件",
+    "rule": "平台规则触发（采集/巡检）",
+    "api": "人工经 API 发布",
+}
+
+#: 四段之外的收尾指令（每次都要求，否则唤醒没有闭环）
+CLOSING_RULES = """\
+## 收尾（必须）
+
+做完任何事（包括决定什么都不做）后，**必须**调一次 `wake_done`：
+- `outcome=acted`：真的做了（写 note / 排 agenda / 建或改 plan / 下单）
+- `outcome=noop`：看了一圈没有值得动的
+- `outcome=blocked`：被权限或数据缺失挡住（说明卡在哪）
+连续空转会被平台降频，所以 `noop` 也要如实写，不要硬凑动作。
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class WakeContext:
+    """一次唤醒的输入事实（全部来自服务端，Listener 不加工业务）。"""
+
+    agent_id: int
+    agent_name: str
+    session_id: str
+    origin: str = ""
+    access: str = "held"
+    event_type: str = ""
+    event_payload: dict[str, Any] = field(default_factory=dict)
+    mandate: dict[str, Any] = field(default_factory=dict)
+    now_text: str = ""
+
+
+def _source_label(origin: str) -> str:
+    kind = (origin or "").split(":", 1)[0].lower()
+    return SOURCE_LABELS.get(kind, "未知来源")
+
+
+def _who(ctx: WakeContext) -> str:
+    lines = [f"你是 **{ctx.agent_name}**（agent #{ctx.agent_id}），A股模拟盘竞技场里的交易 agent。"]
+    if ctx.mandate:
+        m = ctx.mandate
+        lines.append(
+            "你的委托边界（mandate，越权会被风控直接拒单）："
+            f"本金 {m.get('capital', '?')}、单票上限 {m.get('max_position_pct', '?')}、"
+            f"总仓位上限 {m.get('max_gross_pct', '?')}、"
+            f"日亏上限 {m.get('max_daily_loss_pct', '?')}、"
+            f"每日最多 {m.get('max_trades_per_day', '?')} 笔。"
+        )
+    return "## 一、你是谁\n\n" + "\n".join(lines)
+
+
+def _situation(ctx: WakeContext) -> str:
+    lines = [
+        f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
+        f"- 触发事件：`{ctx.event_type or '未指定'}`",
+        f"- 会话号：`{ctx.session_id}`",
+        f"- 现在：{ctx.now_text or '（见 MCP 工具返回的 as_of，不要凭记忆猜时间）'}",
+    ]
+    if ctx.event_payload:
+        lines.append(f"- 事件内容：`{ctx.event_payload}`")
+    lines.append("")
+    if ctx.access == "held":
+        lines.append(
+            "**当次授权：held（只能看 + 记 + 排）**\n"
+            "这次是平台自动触发的唤醒，你**不能开新仓**（`order_place` 会被风控拒）；"
+            "可以下单的通道只有 owner 显式指令。持仓有风险时：写 note / 改 plan / 排 agenda，"
+            "必要时调 `order_cancel` 撤掉未成交的旧单（撤单是止损，不是开仓）。"
+        )
+    else:
+        lines.append(
+            "**当次授权：full（按 mandate 全权）**\n"
+            "owner 已明确让你自主行动；仍受风控前置检查（涨跌停价 / 价格笼子 / 仓位 / 日亏 / 流动性 / 禁买池 / 重复单）。"
+        )
+    return "## 二、现在什么情况\n\n" + "\n".join(lines)
+
+
+def _tools(ctx: WakeContext) -> str:
+    blocked = "`order_place`（本次 held，会被拒）" if ctx.access == "held" else "`order_place`"
+    body = f"""\
+## 三、你能用什么工具
+
+全部经 MCP 提供，返回统一 `{{fact, gap, evidence, as_of}}`——**数字以 fact 为准，gap 表示拿不到，
+gap 不是 0**，不要自己估算补齐。
+
+- 读：`quote_get` `kline_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`
+  `account_query` `position_query` `order_query` `trade_query` `desk_get`
+- 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
+- 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
+- 动作：{blocked} `order_cancel` `watch_create` `watch_cancel`
+"""
+    return body
+
+
+def _last_time(desk: dict[str, Any] | None, notes: list[dict[str, Any]] | None) -> str:
+    lines: list[str] = []
+    if desk:
+        if desk.get("thesis"):
+            lines.append(f"- 你的主线判断：{desk['thesis']}")
+        questions = desk.get("open_questions") or []
+        if questions:
+            lines.append("- 还挂着的疑问：" + "；".join(str(q) for q in questions[:5]))
+        watch = desk.get("watchlist") or []
+        if watch:
+            lines.append("- 你在盯的标的：" + "、".join(str(c) for c in watch[:10]))
+    for note in (notes or [])[:3]:
+        lines.append(
+            f"- 笔记「{note.get('subject', '')}」：{note.get('claim', '')}"
+            f"（置信度 {note.get('confidence', '?')}）"
+        )
+    if not lines:
+        lines.append("- 你还没有留下任何东西（desk 是空的、没有笔记）——先弄清楚再动手。")
+    return "## 四、上次你留了什么\n\n" + "\n".join(lines)
+
+
+def build_prompt(
+    ctx: WakeContext,
+    *,
+    desk: dict[str, Any] | None = None,
+    notes: list[dict[str, Any]] | None = None,
+    owner_notes: str = "",
+) -> str:
+    """拼出一次唤醒的完整 prompt（四段 + owner 持久指令 + 收尾规则）。"""
+    parts = [_who(ctx), _situation(ctx), _tools(ctx), _last_time(desk, notes)]
+    if owner_notes.strip():
+        parts.append(
+            "## 五、owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip()
+        )
+    parts.append(CLOSING_RULES)
+    return "\n\n".join(parts) + "\n"

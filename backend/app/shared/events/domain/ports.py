@@ -97,7 +97,14 @@ class EventStorePort(Protocol):
 
     # -- 运行账 -----------------------------------------------------------
 
-    async def open_run(self, *, agent_id: int, session_id: str) -> RunRecord: ...
+    async def open_run(
+        self,
+        *,
+        agent_id: int,
+        session_id: str,
+        origin: str = "",
+        access: str = "held",
+    ) -> RunRecord: ...
 
     async def close_run(
         self,

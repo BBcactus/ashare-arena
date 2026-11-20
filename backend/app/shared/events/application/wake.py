@@ -16,6 +16,7 @@ from app.shared.events.domain.models import (
     RunState,
     WakeItem,
     WakeOutcome,
+    access_for_origin,
 )
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import InvalidArgument, NotFound
@@ -35,7 +36,11 @@ def session_of(wake: WakeItem) -> str:
 
 @dataclass(slots=True)
 class ClaimWakes:
-    """认领待投递的唤醒项，并开一条运行账。"""
+    """认领待投递的唤醒项，并开一条运行账。
+
+    认领时按**事件来源**定当次授权（`agent-listener.md` §6）：owner 显式指令 full，
+    平台自动事件 held —— 落进 `run_record.access`，下单前置用它拦截。
+    """
 
     store: EventStorePort
 
@@ -50,8 +55,13 @@ class ClaimWakes:
         claimed = await self.store.claim_wakes(limit=limit, now=now, agent_id=agent_id)
         result: list[tuple[WakeItem, RunRecord]] = []
         for wake in claimed:
+            event = await self.store.get_event(wake.event_id)
+            origin = event.origin if event is not None else ""
             run = await self.store.open_run(
-                agent_id=wake.agent_id, session_id=session_of(wake)
+                agent_id=wake.agent_id,
+                session_id=session_of(wake),
+                origin=origin,
+                access=access_for_origin(origin).value,
             )
             await self.store.update_wake(wake.id, status="running")
             result.append((wake, run))
