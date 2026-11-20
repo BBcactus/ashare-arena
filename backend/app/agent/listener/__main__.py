@@ -36,7 +36,12 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
     parser.add_argument(
         "--api-key",
         default=os.environ.get("ARENA_API_KEY", ""),
-        help="agent 的 apikey（默认取 ARENA_API_KEY）",
+        help="agent 的 apikey（默认取 ARENA_API_KEY）；多个用逗号分隔或重复传该参数",
+    )
+    parser.add_argument(
+        "--api-keys",
+        default="",
+        help="多个 agent 的 apikey，逗号分隔；一个进程内并行服务多个 agent",
     )
     parser.add_argument("--agent-id", type=int, default=0, help="agent id（不填则从 /agent/me 取）")
     parser.add_argument("--agent-name", default="", help="agent 名（仅日志用）")
@@ -63,6 +68,11 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
     parser.add_argument("--once", action="store_true", help="跑完一批就退出（自测/手跑）")
     args = parser.parse_args(argv)
 
+    keys = [k.strip() for k in (args.api_keys or "").split(",") if k.strip()]
+    if not keys:
+        keys = [args.api_key]
+    if len(keys) > 1:
+        return _multi_configs(args, keys)
     return ListenerConfig(
         base_url=args.base_url,
         api_key=args.api_key,
@@ -76,6 +86,40 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
         use_sse=not args.no_sse,
         once=args.once,
     )
+
+
+def _multi_configs(args: argparse.Namespace, keys: list[str]) -> list[ListenerConfig]:
+    """一个进程服务多个 agent：每个 apikey 一份配置，各自独立工作目录与单实例锁。"""
+    base = Path(args.workdir).expanduser()
+    return [
+        ListenerConfig(
+            base_url=args.base_url,
+            api_key=key,
+            agent_id=0,
+            agent_name="",
+            cli=args.cli,
+            workdir=base / f"agent-{i + 1}",
+            notes_path=Path(args.notes).expanduser() if args.notes else None,
+            poll_interval=args.poll_interval,
+            run_timeout=args.run_timeout,
+            use_sse=not args.no_sse,
+            once=args.once,
+        )
+        for i, key in enumerate(keys)
+    ]
+
+
+async def _amain_many(configs: list[ListenerConfig]) -> int:
+    """每个 agent 一个 Listener，共享进程与事件循环（并发上限由各自 claim limit 控制）。"""
+    listeners = [Listener(c) for c in configs]
+    loop = asyncio.get_running_loop()
+    for listener in listeners:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, listener.stop)
+            except (NotImplementedError, RuntimeError):
+                pass
+    return max(await asyncio.gather(*(listener.run() for listener in listeners)))
 
 
 async def _amain(config: ListenerConfig) -> int:
@@ -94,7 +138,12 @@ def main(argv: list[str] | None = None) -> int:
         level=os.environ.get("ARENA_LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    config = parse_args(argv)
+    parsed = parse_args(argv)
+    configs = parsed if isinstance(parsed, list) else [parsed]
+    if len(configs) > 1:
+        logging.getLogger(__name__).info("多 agent 模式：本进程服务 %d 个 agent", len(configs))
+        return asyncio.run(_amain_many(configs))
+    config = configs[0]
     if not config.api_key:
         # 服务端 `api_auth_required=false`（本地开发）时才走得通；生产会 401，这里不替它判断
         logging.getLogger(__name__).warning(
