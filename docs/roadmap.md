@@ -112,6 +112,18 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：盘中巡检 pulse（切片 H，2026-11-20）
+
+> 「创建-订阅-唤醒」闭环的**事件生产端**：在此之前唤醒事件只能靠人手动发。巡检把市场异动变成事实事件，agent 才真的会被市场叫醒。
+
+- **规则**（`app/system/domain/pulse_rules.py`，纯函数零依赖）：持仓浮亏 ≤ -7% → `risk.stop_loss`（P0）、浮盈 ≥ +10% → `risk.take_profit`（P1）；涨停池 → `market.limit_up`；炸板池 → `market.break_board`（P1）；板块涨幅 ≥ 3% → `market.sector_surge`（按主力净流入取前 3）。所有阈值是常量，改口径只改这一个文件。
+- **引擎**（`app/system/application/pulse.py`）：跨账户取持仓 → 批量报价 → 四个来源各出一批 `Signal` → 走 `PublishEvent`（五道关照旧）。只在 `is_continuous_trading()` 内跑；`POST /system/pulse?force=true` 可手动触发。
+- **幂等**：`dedupe_key = pulse:{type}:{trade_date}:{key}`，同一天同一标的不重复投。
+- **合并**（`EventStorePort.has_pending_wake`）：P1/P2 同类事件只保留一条未认领唤醒——实测一轮巡检投 28 只涨停只唤醒 1 次，agent 醒来读事件流看全量；P0 不合并。
+- **装配**：`app/main.py` 注册节律任务 `pulse`（`pulse_interval_seconds`，默认 300s），`app.state.pulse` 供手动端点调用。
+- **验证**：`pytest` **227 passed**（新增 `tests/test_pulse.py` 7 例 + `test_event_hub.py` 合并 2 例）；真库冒烟——`POST /system/pulse?force=true` 投出 `limit_up 28 / break_board 7 / sector_surge 2`，第二轮全 0（幂等生效）、队列见 priority=1 待认领唤醒、listener `--cli echo` 连续消费 `wake:12~14`（`origin=rule access=held`）；同类合并实测 A 触发 `woken=[2]`、B 触发 `woken=[] skipped=[2]`。
+- **与规范的差距**：没有「消息面」（`market.news_flash` 走的是新闻采集，未接巡检）；异动判定只有静态阈值，没做「相对自身历史」的异常检测；巡检结果没有快照表（`leaderboard_snapshot` 同类），排障只能翻事件流。
+
 ### ✅ 已落地：唤醒执行端 Listener + held 权限拦截（切片 G，2026-11-20）
 
 > 补上「创建-订阅-唤醒」闭环的**执行端**：没有它，唤醒只能在队列里等手动调 API 消费。迁移 `9236b9ef24ec`。

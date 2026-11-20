@@ -146,6 +146,14 @@ class FakeStore:
 
     # -- 唤醒队列 -------------------------------------------------------
 
+    async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
+        pending = {
+            w.event_id for w in self.wakes if w.agent_id == agent_id and w.status == "queued"
+        }
+        return any(
+            event.id in pending and event.type == event_type for event in self.events
+        )
+
     async def enqueue_wake(
         self,
         *,
@@ -483,6 +491,42 @@ async def test_publish_priority_is_min_of_policy_and_severity() -> None:
     )
     await PublishEvent(store).execute(event("risk.stop_loss"), now=NOW)
     assert store.wakes[0].priority == 0  # P0 事件取 severity
+
+
+async def test_p2_same_type_coalesces_into_one_pending_wake() -> None:
+    """P1/P2 同类事件只留一条未认领唤醒（巡检一次投 28 只涨停不该唤醒 28 次）。"""
+    store = FakeStore()
+    store.policies[1] = WakePolicyRecord(
+        agent_id=1, subscribe_on=["market.*"], subscribe_where={}, priority=2, budget={}
+    )
+    publisher = PublishEvent(store)
+    first = await publisher.execute(
+        event("market.limit_up", dedupe_key="d1"), now=NOW
+    )
+    second = await publisher.execute(
+        event("market.limit_up", dedupe_key="d2"), now=NOW
+    )
+    third = await publisher.execute(
+        event("market.break_board", dedupe_key="d3"), now=NOW
+    )
+
+    assert first.woken_agents == [1]
+    assert second.created is True and second.woken_agents == []  # 事件照落库，只是不重复唤醒
+    assert second.skipped_agents == [1]
+    assert third.woken_agents == [1]  # 不同类型另起一条
+    assert len(store.wakes) == 2
+
+
+async def test_p0_is_never_coalesced() -> None:
+    """P0（风控/止损）必须每条都推——错过一次止损告警比刷屏危险得多。"""
+    store = FakeStore()
+    store.policies[1] = WakePolicyRecord(
+        agent_id=1, subscribe_on=["risk.*"], subscribe_where={}, priority=0, budget={}
+    )
+    publisher = PublishEvent(store)
+    await publisher.execute(event("risk.stop_loss", dedupe_key="a"), now=NOW)
+    await publisher.execute(event("risk.stop_loss", dedupe_key="b"), now=NOW)
+    assert len(store.wakes) == 2
 
 
 # ---------------------------------------------------------------------------

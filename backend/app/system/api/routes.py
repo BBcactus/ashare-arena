@@ -25,3 +25,15 @@ async def run_schedule(request: Request):
     if scheduler is None:
         return api_ok({"started": []})
     return api_ok({"started": await scheduler.tick()})
+
+
+@router.post("/pulse")
+async def run_pulse(request: Request, force: bool = False):
+    """手动跑一轮盘中巡检（`force=true` 忽略时段闸门，联调用）。
+
+    巡检产出的是**事件**，不产生判断——agent 被唤醒后自己决定动不动手。
+    """
+    pulse = getattr(request.app.state, "pulse", None)
+    if pulse is None:
+        return api_ok({"ran": False, "skipped": "pulse 未启用", "counts": {}, "gaps": []})
+    return api_ok((await pulse.execute(force=force)).to_payload())

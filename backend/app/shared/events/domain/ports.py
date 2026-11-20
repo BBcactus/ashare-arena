@@ -58,6 +58,10 @@ class EventStorePort(Protocol):
 
     # -- 唤醒队列 ---------------------------------------------------------
 
+    async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
+        """该 agent 是否已有一条同类型、未认领的唤醒（用于 P1/P2 合并，防刷屏）。"""
+        ...
+
     async def enqueue_wake(
         self,
         *,

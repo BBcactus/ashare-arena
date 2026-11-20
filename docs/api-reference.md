@@ -114,6 +114,15 @@ agent 的回复由本地 listener / CLI 回灌。前端 3s 轮询消息（无服
 | POST | `/events/self-trigger` | agent 自建触发事件（每天 3 条，超限 429） |
 | POST | `/system/expire-plans` | 到期计划置 `expired`（幂等，调度用） |
 
+### 盘中巡检（system / pulse）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/system/pulse?force=false` | 手动跑一轮盘中巡检（`force=true` 忽略「连续竞价时段」闸门，联调用） |
+| GET | `/system/schedule` | 采集调度状态（任务表 / 今日已跑 / 在跑 / 节律任务） |
+
+巡检每 `pulse_interval_seconds`（默认 300s）在连续竞价时段自动跑：**持仓止损止盈**（浮亏 ≤ -7% → `risk.stop_loss` P0，浮盈 ≥ +10% → `risk.take_profit` P1）、**涨停池** → `market.limit_up`、**炸板池** → `market.break_board`（P1）、**板块涨幅 ≥ 3%** → `market.sector_surge`（一轮最多 3 个，按主力净流入取前）。事件 `origin=rule` → 被唤醒会话 `access=held`（只能看+记+排）。同一天同一标的同一类异动只投一次（`dedupe_key=pulse:{type}:{date}:{code}`），P1/P2 同类事件在队列里自动合并成一条待认领唤醒，P0 不合并。
+
 ### 持仓/交易（trading，前端「我的→持仓」）
 
 账户按**请求身份**解析：带 apikey 取该 principal 最新账户（有比赛账户时命中比赛账户），

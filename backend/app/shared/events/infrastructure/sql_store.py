@@ -212,6 +212,19 @@ class SqlEventStore:
 
     # ------------------------------------------------------------------ 队列
 
+    async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
+        stmt = (
+            select(WakeQueue.id)
+            .join(Event, Event.id == WakeQueue.event_id)
+            .where(
+                WakeQueue.agent_id == agent_id,
+                WakeQueue.status == "queued",
+                Event.type == event_type,
+            )
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).first() is not None
+
     async def enqueue_wake(
         self,
         *,

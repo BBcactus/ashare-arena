@@ -38,6 +38,7 @@ from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
 from app.shared.net import edge
 from app.system.api.routes import router as system_router
+from app.system.application.pulse import PulseEngine
 from app.system.application.scheduler import DataScheduler
 from app.trading.api.routes import router as trading_router
 from app.trading.infrastructure.container import TradingContainer
@@ -91,6 +92,16 @@ async def lifespan(app: FastAPI):
     await trading.start()
     app.state.trading = trading
     logger.info("trading container started")
+
+    # 盘中巡检：涨停/炸板/板块异动/持仓止损止盈 → 事件（只在连续竞价时段真的跑）
+    pulse = PulseEngine(marketdata, trading)
+    app.state.pulse = pulse
+
+    async def _pulse() -> dict:
+        return (await pulse.execute()).to_payload()
+
+    if settings.pulse_enabled:
+        scheduler.add_interval_job("pulse", settings.pulse_interval_seconds, _pulse)
     try:
         yield
     finally:

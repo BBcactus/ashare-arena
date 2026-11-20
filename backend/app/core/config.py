@@ -59,7 +59,10 @@ class Settings(BaseSettings):
     # 行情数据定时采集（system 域）
     scheduler_enabled: bool = True
     scheduler_interval_seconds: float = 20.0
-    scheduler_force_session: bool = False  # dev 演示：启动即跑所有采集任务（仍按交易日去重）
+    scheduler_force_session: bool = False
+    # 盘中巡检（pulse）：涨停/炸板/板块异动/持仓止损止盈 → 事件
+    pulse_enabled: bool = True
+    pulse_interval_seconds: float = 300.0
 
     # 身份接入（切片 D）
     api_auth_required: bool = False  # 默认关：本地开发免鉴权（dev_principal_id 兜底）

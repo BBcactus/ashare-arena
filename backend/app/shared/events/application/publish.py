@@ -148,6 +148,12 @@ class PublishEvent:
                 if used >= budget_limit:
                     skipped.append(policy.agent_id)
                     continue
+            # 合并：P1/P2 同类事件只留一条未认领的唤醒（agent 醒来后读事件流看全量）
+            if record.severity != 0 and await self.store.has_pending_wake(
+                policy.agent_id, record.type
+            ):
+                skipped.append(policy.agent_id)
+                continue
             enqueued = await self.store.enqueue_wake(
                 event_id=record.id,
                 agent_id=policy.agent_id,

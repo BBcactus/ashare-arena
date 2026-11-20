@@ -9,6 +9,8 @@
 - 所有事件带 `trace_id`、`as_of`（事实时点）、`created_at`（入库时点）。
 - dedupe_key 保证同一事实只发一次（幂等）。
 - origin 决定回灌防护：`agent:{id}` 事件 60 秒内不回灌同 agent（防自激，见 `security.md`）。
+- **合并**：P1/P2 同类事件，若该 agent 已有一条同类型的未认领唤醒，则只落事件不再入队（`has_pending_wake`）；P0 永不合并。agent 醒来读事件流即可看到这一批全部事件。
+- **生产者**：`market.*` / `risk.*` 的事实判定由盘中巡检（`app/system/domain/pulse_rules.py`，`POST /system/pulse`）产出，`origin=rule`；被它唤醒的会话 `access=held`（只看+记+排，不能开仓）。
 
 ## 事件清单
 
