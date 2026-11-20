@@ -38,6 +38,8 @@ def _row(code: str, price: str, prev: str | None, amount: str | None, name: str 
         "auction_amount": Decimal(amount) if amount else None,
         "match_ratio": None,
         "captured_at": None,
+        "name_pinyin": None,
+        "name_initials": None,
     }
 
 
@@ -77,3 +79,16 @@ def test_empty_day_is_gap():
     result = asyncio.run(GetAuctionBoard(_scope(_Repo([]))).execute())
     assert result.fact is None
     assert result.gap == "auction.empty"
+
+
+def test_keyword_matches_initials_and_pinyin():
+    repo = _Repo(
+        [
+            _row("002519", "11.00", "10.00", "1000", name="银河电子"),
+            _row("600000", "11.00", "10.00", "900", name="浦发银行"),
+        ]
+    )
+    by_initials = asyncio.run(GetAuctionBoard(_scope(repo)).execute(limit=100, q="yhdz"))
+    assert [row["code"] for row in by_initials.fact["rows"]] == ["002519"]
+    by_pinyin = asyncio.run(GetAuctionBoard(_scope(repo)).execute(limit=100, q="pufa"))
+    assert [row["code"] for row in by_pinyin.fact["rows"]] == ["600000"]

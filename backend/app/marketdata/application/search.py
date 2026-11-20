@@ -1,0 +1,255 @@
+"""搜索与指数快照：给顶栏、个股页、竞价页共用的两个轻接口。
+
+口径：
+- 搜索只查本地 `securities` / `sector_meta`（含拼音列），不走上游排行；
+- 指数快照以**库里最新一根**为准；盘中若最新一根不是今天，才对单个指数补一次实时（不全量打上游）；
+- 外盘按名字严格对齐 9 个，缺数据写 `unavailable`，绝不拿别的指数顶替。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+
+from app.marketdata.application.board_history import OVERSEAS_LABELS
+from app.marketdata.domain.ports import KlinePort, QuotePort
+from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.result import ToolResult, jsonable
+from app.shared.kernel.time import now_cn
+
+logger = logging.getLogger(__name__)
+
+RepoScope = Callable[[], AbstractAsyncContextManager[object]]
+
+INDEX_LABELS: dict[str, str] = {
+    "sh": "上证指数",
+    "sz": "深证成指",
+    "cyb": "创业板指",
+    "kc50": "科创50",
+    "bj50": "北证50",
+    "hs300": "沪深300",
+}
+
+class SearchMarket:
+    """个股 + 板块的模糊搜索（代码/名称/全拼/首字母）。"""
+
+    def __init__(self, repo_scope: RepoScope, quotes: QuotePort | None = None) -> None:
+        self._repo_scope = repo_scope
+        self._quotes = quotes
+
+    async def execute(
+        self, q: str, *, limit: int = 20, kind: str | None = None
+    ) -> ToolResult:
+        keyword = (q or "").strip()
+        if len(keyword) < 1:
+            raise InvalidArgument("q 不能为空")
+        if limit < 1 or limit > 50:
+            raise InvalidArgument("limit 必须在 1..50")
+        notes: list[str] = []
+        async with self._repo_scope() as repo:
+            stocks = await repo.search_securities(keyword, limit=limit)  # type: ignore[attr-defined]
+            sectors = await repo.search_sectors(keyword, kind=kind, limit=min(limit, 10))  # type: ignore[attr-defined]
+
+        quotes = await self._quotes_for([row["code"] for row in stocks], notes)
+        stock_items = []
+        for row in stocks:
+            quote = quotes.get(row["code"])
+            stock_items.append(
+                {
+                    "code": row["code"],
+                    "name": row["name"],
+                    "board": row.get("board"),
+                    "is_st": row.get("is_st"),
+                    "price": jsonable(getattr(quote, "price", None)) if quote else None,
+                    "change_pct": jsonable(getattr(quote, "change_pct", None)) if quote else None,
+                }
+            )
+
+        sector_items = []
+        seen_names: set[str] = set()
+        for row in sectors:
+            # 同一个名字可能来自东财行业/概念与申万，只留第一条（仓储已把有资金流的排前）
+            if row["board_name"] in seen_names:
+                continue
+            seen_names.add(row["board_name"])
+            sector_items.append(
+                {
+                    "sector_code": row["board_code"],
+                    "sector_name": row["board_name"],
+                    "kind": row.get("kind"),
+                    "change_pct": jsonable(row.get("change_pct")),
+                    "main_net": jsonable(row.get("main_net")),
+                    "trade_date": jsonable(row.get("trade_date")),
+                }
+            )
+
+        fact = {"q": keyword, "stocks": stock_items, "sectors": sector_items}
+        as_of = now_cn()
+        if not stock_items and not sector_items:
+            return ToolResult.missing(
+                "search.empty", evidence=f"没有匹配「{keyword}」的个股或板块", as_of=as_of
+            )
+        if self._quotes is not None and stocks and not quotes:
+            notes.append("行情源不可用，搜索结果不含现价")
+        return ToolResult.ok_result(
+            fact,
+            as_of=as_of,
+            evidence="securities/sector_meta 拼音索引 + 实时行情（价格缺失留空）",
+            notes=notes,
+        )
+
+    async def _quotes_for(self, codes: list[str], notes: list[str]) -> dict:
+        if self._quotes is None or not codes:
+            return {}
+        try:
+            quotes = await self._quotes.get_quotes(codes)
+        except Exception:  # pragma: no cover - 行情缺失不该让搜索失败
+            logger.exception("搜索补行情失败")
+            notes.append("行情源不可用，搜索结果不含现价")
+            return {}
+        if isinstance(quotes, dict):
+            return quotes
+        return {getattr(quote, "code", ""): quote for quote in quotes}
+
+
+class GetIndexSnapshot:
+    """6 个 A 股指数的最新点位 + 9 个外盘指数（供顶栏指数带与首页卡片）。"""
+
+    def __init__(self, kline: KlinePort | None, repo_scope: RepoScope) -> None:
+        self._kline = kline
+        self._repo_scope = repo_scope
+
+    async def execute(self) -> ToolResult:
+        moment = now_cn()
+        today = moment.date()
+        async with self._repo_scope() as repo:
+            bars = await repo.latest_index_bars(list(INDEX_LABELS))  # type: ignore[attr-defined]
+            overseas = await repo.latest_overseas()  # type: ignore[attr-defined]
+
+        notes: list[str] = []
+        live_needed = [
+            key
+            for key in INDEX_LABELS
+            if not bars.get(key) or bars[key][-1]["trade_date"] < today
+        ]
+        if live_needed and self._kline is not None and _in_session_window(moment):
+            fetched = await asyncio.gather(
+                *(self._live_index(key) for key in live_needed), return_exceptions=True
+            )
+            for key, result in zip(live_needed, fetched, strict=False):
+                if isinstance(result, Exception) or not result:
+                    continue
+                bars[key] = result
+
+        indexes = []
+        for key, name in INDEX_LABELS.items():
+            rows = bars.get(key) or []
+            if not rows:
+                indexes.append(
+                    {"key": key, "name": name, "price": None, "change": None,
+                     "change_pct": None, "as_of": None, "source": None}
+                )
+                continue
+            last = rows[-1]
+            previous = rows[-2] if len(rows) > 1 else None
+            price = float(last["close"]) if last.get("close") is not None else None
+            previous_close = (
+                float(previous["close"])
+                if previous and previous.get("close") is not None
+                else None
+            )
+            change = price - previous_close if price is not None and previous_close else None
+            change_pct = (
+                float(last["change_pct"]) * 100
+                if last.get("change_pct") is not None
+                else (change / previous_close * 100 if change and previous_close else None)
+            )
+            indexes.append(
+                {
+                    "key": key,
+                    "name": name,
+                    "price": round(price, 2) if price is not None else None,
+                    "change": round(change, 2) if change is not None else None,
+                    "change_pct": round(change_pct, 2) if change_pct is not None else None,
+                    "as_of": jsonable(last.get("trade_date")),
+                    "source": last.get("source") or "db",
+                }
+            )
+
+        by_secid = {row["secid"]: row for row in overseas}
+        overseas_items = []
+        for secid, name in OVERSEAS_LABELS.items():
+            row = by_secid.get(secid)
+            if row is None:
+                overseas_items.append(
+                    {"name": name, "price": None, "change_pct": None,
+                     "us_date": None, "source": None, "unavailable": True}
+                )
+                continue
+            overseas_items.append(
+                {
+                    "name": name,
+                    "price": float(row["close"]) if row.get("close") is not None else None,
+                    "change_pct": round(float(row["change_pct"]) * 100, 2)
+                    if row.get("change_pct") is not None
+                    else None,
+                    "us_date": jsonable(row.get("us_date")),
+                    "source": "db",
+                    "unavailable": False,
+                }
+            )
+
+        missing = [item["name"] for item in overseas_items if item["unavailable"]]
+        if missing:
+            notes.append(f"外盘缺数据：{'、'.join(missing)}")
+
+        minutes = moment.hour * 60 + moment.minute
+        if minutes < 9 * 60 + 15:
+            session = "closed"
+        elif minutes < 9 * 60 + 30:
+            session = "auction"
+        elif 11 * 60 + 30 <= minutes < 13 * 60:
+            session = "break"
+        elif minutes < 15 * 60:
+            session = "trading"
+        else:
+            session = "closed"
+        fact = {
+            "trade_date": jsonable(today),
+            "session": session,
+            "indexes": indexes,
+            "overseas": overseas_items,
+        }
+        return ToolResult.ok_result(
+            fact,
+            as_of=now_cn(),
+            evidence="index_kline 最新一根 + overseas_kline（盘中缺当日时按指数补实时）",
+            notes=notes,
+        )
+
+    async def _live_index(self, key: str) -> list[dict]:
+        assert self._kline is not None
+        bars = await self._kline.get_index_kline(key, count=2)
+        rows: list[dict] = []
+        for index, bar in enumerate(bars):
+            previous = bars[index - 1].close if index > 0 else None
+            close = bar.close
+            change_pct = None
+            if previous is not None and previous:
+                change_pct = float((close - previous) / previous)
+            trade_date = bar.as_of.date() if hasattr(bar.as_of, "date") else bar.as_of
+            rows.append(
+                {"code": key, "trade_date": trade_date, "close": close,
+                 "change_pct": change_pct, "source": "live"}
+            )
+        return rows
+
+
+def _in_session_window(moment) -> bool:
+    """9:15–15:30 之间都算「盘中窗口」：午休也要拿到上午收盘的最新点位。"""
+    minutes = moment.hour * 60 + moment.minute
+    return 9 * 60 + 15 <= minutes <= 15 * 60 + 30
+
+
+__all__ = ["INDEX_LABELS", "GetIndexSnapshot", "SearchMarket"]

@@ -107,6 +107,59 @@ export interface IndexKlineFact {
   bars: KlineBar[];
 }
 
+/** 指数快照（顶栏指数带与首页指数卡共用）。 */
+export interface IndexSnapshotItem {
+  key: string;
+  name: string;
+  price: number | null;
+  change: number | null;
+  change_pct: number | null;
+  as_of: string | null;
+  source: string | null;
+}
+
+/** 外盘指数（缺数据时 unavailable=true，绝不换标的）。 */
+export interface OverseasItem {
+  name: string;
+  price: number | null;
+  change_pct: number | null;
+  us_date: string | null;
+  source: string | null;
+  unavailable: boolean;
+}
+
+export interface IndexSnapshotFact {
+  trade_date: string;
+  session: "auction" | "trading" | "closed";
+  indexes: IndexSnapshotItem[];
+  overseas: OverseasItem[];
+}
+
+/** 个股 / 板块搜索结果（价格缺失为 null）。 */
+export interface MarketSearchStock {
+  code: string;
+  name: string;
+  board: string | null;
+  is_st: boolean | null;
+  price: string | number | null;
+  change_pct: string | number | null;
+}
+
+export interface MarketSearchSector {
+  sector_code: string;
+  sector_name: string;
+  kind: string | null;
+  change_pct: string | number | null;
+  main_net: string | number | null;
+  trade_date: string | null;
+}
+
+export interface MarketSearchFact {
+  q: string;
+  stocks: MarketSearchStock[];
+  sectors: MarketSearchSector[];
+}
+
 /** 涨停池个股（turnover_pct 是比例）。 */
 export interface ZtStock {
   code: string;

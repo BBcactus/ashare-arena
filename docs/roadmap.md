@@ -83,6 +83,12 @@
 5. **横切**：安全细则（H）/ 通知通道（I）/ 测试规范（K）
 6. **外围**：前端页面结构（F）/ 部署运维（J）
 
+### ✅ 已落地：搜索（拼音）+ 指数扩充 + 顶栏（2026-11-20）
+
+- 后端：`securities.name_pinyin/name_initials` + 新表 `sector_meta`（迁移 `e96689f307e0`，回填 5,927 只证券 / 1,205 个板块）；`GET /market/search`（代码/名称/全拼/首字母，精确代码优先，个股+板块）、`GET /market/index-snapshot`（6 指数 + 9 外盘，盘中缺当日按指数补实时，外盘缺失 `unavailable`）；竞价 `q` 同步支持拼音。
+- 前端：桌面顶栏（日期+时段 / 6 指数带 / 全局搜索 / 秒级时钟）；首页指数 6 个 + 外盘卡；个股页搜索（URL `?q=`，匹配度排序、清空回排行）；竞价页搜索写回 URL。
+- 验证：`pytest` 137 passed、ruff 干净、`tsc -b` + `npm run build` 通过；`q=yhdz` → 银河电子首位、`q=pufa` → 浦发银行、`q=银行` → 银行股、`q=bdt` → 半导体板块。
+
 ### ✅ 已落地：个股详情页按东财/同花顺排版（2026-11-19）
 
 - 后端：`marketdata/domain/models.py::StockExtras`、`ports.py::StockProfilePort`、`eastmoney.get_stock_extras()`（ulist `f8,f9,f10,f20,f21,f23,f62,f100`）、`application/get_profile.py::GetStockProfile`、`GET /api/v1/market/stock/{code}/profile`（行情走 quote 端口，盘后自动读库）。

@@ -41,6 +41,8 @@ class Security(Base):
     market: Mapped[str] = mapped_column(TEXT, nullable=False)  # 主板/创业板/科创板/北交所
     board: Mapped[str | None] = mapped_column(TEXT)  # 细分板块
     is_st: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    name_pinyin: Mapped[str | None] = mapped_column(TEXT)
+    name_initials: Mapped[str | None] = mapped_column(TEXT)
     listed_date: Mapped[date | None] = mapped_column(Date)
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
@@ -294,6 +296,19 @@ class SectorMember(Base):
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     board_name: Mapped[str | None] = mapped_column(TEXT)
     weight: Mapped[Decimal | None] = mapped_column(RATIO)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class SectorMeta(Base):
+    """板块名称与拼音索引（板块名散落在 sector_daily/sector_member，搜索需要一处唯一来源）。"""
+
+    __tablename__ = "sector_meta"
+
+    board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    board_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    kind: Mapped[str | None] = mapped_column(TEXT)  # industry / concept
+    name_pinyin: Mapped[str | None] = mapped_column(TEXT)
+    name_initials: Mapped[str | None] = mapped_column(TEXT)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

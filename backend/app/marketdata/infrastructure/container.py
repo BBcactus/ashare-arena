@@ -41,6 +41,7 @@ from app.marketdata.application.lhb_history import (
     GetLhbSeats,
 )
 from app.marketdata.application.lhb_view import enrich_lhb_rows
+from app.marketdata.application.search import GetIndexSnapshot, SearchMarket
 from app.marketdata.infrastructure.db_snapshot import (
     DbKlineAdapter,
     DbQuoteAdapter,
@@ -211,6 +212,8 @@ class MarketDataContainer:
         self.get_news = GetNews(market_repo_scope)
         self.get_auction = GetAuction(market_repo_scope)
         self.get_auction_board = GetAuctionBoard(market_repo_scope)
+        self.search_market = SearchMarket(market_repo_scope, self.quote_port)
+        self.get_index_snapshot = GetIndexSnapshot(self.kline_port, market_repo_scope)
         self.get_stock_profile = GetStockProfile(
             self.quote_port,
             self.eastmoney,

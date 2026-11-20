@@ -17,6 +17,7 @@ import { LimitUpLadder } from "@/components/market/limit-up-ladder";
 import { PoolMiniCard } from "@/components/market/pool-mini-card";
 import { SealTrendCard } from "@/components/market/seal-trend-card";
 import { SectorFlowBoard } from "@/components/market/sector-flow-board";
+import { OverseasCard } from "@/components/market/overseas-card";
 import { SectorWaterCard } from "@/components/market/sector-water-card";
 import { StockTable } from "@/components/market/stock-table";
 import { ThemeCard } from "@/components/market/theme-card";
@@ -111,6 +112,7 @@ export function MarketPage() {
         <SectorWaterCard />
         <ThemeCard />
         <CapitalCard />
+        <OverseasCard />
       </div>
 
       <DashboardCard size="auto">

@@ -1,41 +1,20 @@
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { changeClass, formatPrice, formatRatioPct, toNumber } from "@/lib/format";
-import { INDEX_ITEMS, useIndexKline, type IndexKey } from "@/lib/queries";
+import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
+import { useIndexSnapshot } from "@/lib/queries";
+import type { IndexSnapshotItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-function IndexCard({ index, label }: { index: IndexKey; label: string }) {
-  const query = useIndexKline(index);
-
-  if (query.isPending) {
-    return (
-      <Card>
-        <CardContent className="space-y-2 p-4">
-          <Skeleton className="h-3 w-20" />
-          <Skeleton className="h-7 w-28" />
-          <Skeleton className="h-3 w-24" />
-        </CardContent>
-      </Card>
-    );
-  }
-
-  const bars = query.data?.fact?.bars ?? [];
-  const latest = bars.length > 0 ? bars[bars.length - 1] : null;
-  const previous = bars.length > 1 ? bars[bars.length - 2] : null;
-  const close = latest ? toNumber(latest.close) : null;
-  const prevClose = previous ? toNumber(previous.close) : null;
-  const change =
-    close !== null && prevClose !== null ? close - prevClose : null;
+function IndexCard({ item, hint }: { item: IndexSnapshotItem; hint?: string }) {
+  const close = item.price;
+  const change = item.change;
   const changePct =
-    change !== null && prevClose ? change / prevClose : null;
-  const hint =
-    query.data?.gap ??
-    (query.isError ? "指数数据加载失败" : "暂无指数数据");
+    item.change_pct !== null ? item.change_pct / 100 : null;
 
   return (
     <Card>
       <CardContent className="p-4" title={close === null ? hint : undefined}>
-        <div className="text-xs text-muted-foreground">{label}</div>
+        <div className="text-xs text-muted-foreground">{item.name}</div>
         <div
           className={cn(
             "mt-1 text-xl font-semibold tabular-nums",
@@ -62,12 +41,35 @@ function IndexCard({ index, label }: { index: IndexKey; label: string }) {
   );
 }
 
-/** 指数条：上证 / 深成 / 创业板（3s 刷新）。 */
+/** 指数条：6 个 A 股指数（与顶栏共用一次请求，10s 刷新）。 */
 export function IndexBar() {
+  const query = useIndexSnapshot();
+  const indexes = query.data?.fact?.indexes;
+
+  if (!indexes) {
+    return (
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <Card key={i}>
+            <CardContent className="space-y-2 p-4">
+              <Skeleton className="h-3 w-16" />
+              <Skeleton className="h-7 w-24" />
+              <Skeleton className="h-3 w-20" />
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+    );
+  }
+
+  const hint =
+    query.data?.gap ??
+    (query.isError ? "指数数据加载失败" : "暂无指数数据");
+
   return (
-    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-      {INDEX_ITEMS.map((item) => (
-        <IndexCard key={item.key} index={item.key} label={item.label} />
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+      {indexes.map((item) => (
+        <IndexCard key={item.key} item={item} hint={hint} />
       ))}
     </div>
   );

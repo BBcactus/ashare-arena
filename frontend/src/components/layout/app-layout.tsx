@@ -18,6 +18,10 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { GlobalSearch } from "@/components/layout/global-search";
+import { IndexTicker } from "@/components/layout/index-ticker";
+import { MarketClock } from "@/components/layout/market-clock";
+import { MarketSession } from "@/components/layout/market-session";
 import { cn } from "@/lib/utils";
 
 export const NAV_ITEMS = [
@@ -127,6 +131,15 @@ export function AppLayout() {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
+        <header className="sticky top-0 z-30 hidden h-14 items-center gap-3 border-b bg-background/90 px-4 backdrop-blur min-[900px]:flex">
+          <MarketSession />
+          <IndexTicker />
+          <div className="ml-auto flex items-center gap-3">
+            <GlobalSearch />
+            <MarketClock />
+          </div>
+        </header>
+
         <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/95 px-4 backdrop-blur min-[900px]:hidden">
           <Button
             variant="ghost"

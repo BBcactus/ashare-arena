@@ -11,6 +11,8 @@ import type {
   DragonTigerFact,
   EmotionFact,
   IndexKlineFact,
+  IndexSnapshotFact,
+  MarketSearchFact,
   KlineFact,
   StockProfileFact,
   LadderFact,
@@ -30,11 +32,14 @@ import type {
   ZtPoolFact,
 } from "@/lib/types";
 
-/** 指数条：上证 / 深成 / 创业板（后端 _INDEX_ALIASES 支持）。 */
+/** 指数条：6 个 A 股指数（与后端 INDEX_LABELS 一致）。 */
 export const INDEX_ITEMS = [
   { key: "sh", label: "上证指数" },
   { key: "sz", label: "深证成指" },
   { key: "cyb", label: "创业板指" },
+  { key: "kc50", label: "科创50" },
+  { key: "bj50", label: "北证50" },
+  { key: "hs300", label: "沪深300" },
 ] as const;
 
 export type IndexKey = (typeof INDEX_ITEMS)[number]["key"];
@@ -51,6 +56,32 @@ export function useRanking(sort: RankingSort, page = 1, pageSize = 20) {
       }),
     refetchInterval: 3000,
     placeholderData: keepPreviousData,
+  });
+}
+
+/** 指数快照：6 个指数 + 9 个外盘（顶栏与首页共用，10s 刷新）。 */
+export function useIndexSnapshot() {
+  return useQuery({
+    queryKey: ["market", "index-snapshot"],
+    queryFn: () => apiGet<ToolResult<IndexSnapshotFact>>("/market/index-snapshot"),
+    refetchInterval: 10_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** 个股 + 板块搜索（代码/名称/全拼/首字母）。 */
+export function useMarketSearch(q: string, limit = 20) {
+  const keyword = q.trim();
+  return useQuery({
+    queryKey: ["market", "search", keyword, limit],
+    queryFn: () =>
+      apiGet<ToolResult<MarketSearchFact>>("/market/search", {
+        q: keyword,
+        limit,
+      }),
+    enabled: keyword.length > 0,
+    placeholderData: keepPreviousData,
+    staleTime: 5_000,
   });
 }
 

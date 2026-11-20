@@ -17,6 +17,7 @@ dependencies = [
     "httpx>=0.28",
     "pandas>=2.2",
     "mcp>=1.7",
+    "pypinyin>=0.53",
 ]
 
 [project.optional-dependencies]

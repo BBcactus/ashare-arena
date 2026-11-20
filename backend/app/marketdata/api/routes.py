@@ -259,6 +259,25 @@ async def get_board_history(request: Request, days: int = 30):
     return api_ok(result.to_dict())
 
 
+@router.get("/search")
+async def search_market(
+    request: Request,
+    q: str,
+    limit: int = 20,
+    kind: str | None = None,
+):
+    """个股 + 板块的模糊搜索（代码/名称/全拼/首字母，如 yhdz → 银河电子）。"""
+    result = await _container(request).search_market.execute(q, limit=limit, kind=kind)
+    return api_ok(result.to_dict())
+
+
+@router.get("/index-snapshot")
+async def get_index_snapshot(request: Request):
+    """6 个 A 股指数最新点位 + 9 个外盘指数（顶栏指数带与首页卡片共用）。"""
+    result = await _container(request).get_index_snapshot.execute()
+    return api_ok(result.to_dict())
+
+
 @router.get("/seal-snapshot")
 async def get_seal_snapshot(request: Request):
     """封单走势：当日各时点封单家数/总额/平均封单比（本地库）。"""

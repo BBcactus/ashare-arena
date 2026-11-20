@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { Link, useNavigate } from "react-router-dom"
+import { Link, useNavigate, useSearchParams } from "react-router-dom"
 import { ArrowLeft } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
@@ -43,12 +43,34 @@ type BucketKey = (typeof BUCKETS)[number]["key"]
 /** 集合竞价：强弱分布 + 竞价明细（服务端排序/筛选/搜索 + 统一分页）。 */
 export function AuctionPage() {
   const navigate = useNavigate()
-  const [order, setOrder] = useState<Order>("amount")
-  const [filter, setFilter] = useState<Filter>("all")
-  const [search, setSearch] = useState("")
-  const [keyword, setKeyword] = useState("")
+  const [params, setParams] = useSearchParams()
+  const initialOrder = params.get("order")
+  const initialFilter = params.get("filter")
+  const [order, setOrder] = useState<Order>(
+    initialOrder === "pct" || initialOrder === "desc" ? initialOrder : "amount"
+  )
+  const [filter, setFilter] = useState<Filter>(
+    initialFilter === "limit" || initialFilter === "up3" || initialFilter === "down3"
+      ? initialFilter
+      : "all"
+  )
+  const [search, setSearch] = useState(params.get("q") ?? "")
+  const [keyword, setKeyword] = useState(params.get("q") ?? "")
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(100)
+
+  // 排序/筛选/搜索写回 URL，刷新与分享不丢
+  useEffect(() => {
+    const merged = new URLSearchParams(params)
+    merged.set("order", order)
+    merged.set("filter", filter)
+    if (keyword) merged.set("q", keyword)
+    else merged.delete("q")
+    if (merged.toString() !== params.toString()) {
+      setParams(merged, { replace: true })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [order, filter, keyword])
 
   // 输入防抖：300ms 后才发请求，避免每敲一个字打一次库
   useEffect(() => {
@@ -144,7 +166,7 @@ export function AuctionPage() {
             <div className="flex flex-wrap items-center gap-2">
               <Input
                 className="h-8 w-40"
-                placeholder="搜索代码或名称"
+                placeholder="代码 / 名称 / 拼音首字母，如 yhdz"
                 value={search}
                 onChange={(event) => setSearch(event.currentTarget.value)}
               />

@@ -32,6 +32,7 @@ EXPECTED_TABLES = {
     "sector_daily",
     "sector_flow_daily",
     "sector_member",
+    "sector_meta",
     "news",
     "lhb_record",
     "lhb_seat",

@@ -49,6 +49,7 @@ from app.marketdata.infrastructure.models import (
     SectorDaily,
     SectorFlowDaily,
     SectorMember,
+    SectorMeta,
     StockFlow,
     StockTheme,
     ThemeDaily,
@@ -167,7 +168,41 @@ class SqlSyncRepository:
                 },
             )
             await self._session.execute(stmt)
+        await self._upsert_sector_meta(kind, sectors, ingested_at=ingested_at)
         return len(rows)
+
+    async def _upsert_sector_meta(
+        self, kind: str, sectors: Sequence[SectorFlow], *, ingested_at: datetime
+    ) -> None:
+        """板块名称索引：搜索靠它，采集时顺手刷新拼音。"""
+        from app.shared.kernel.pinyin import pinyin_of
+
+        rows = []
+        for sector in sectors:
+            full, initials = pinyin_of(sector.sector_name)
+            rows.append(
+                {
+                    "board_code": sector.sector_code,
+                    "board_name": sector.sector_name,
+                    "kind": kind,
+                    "name_pinyin": full,
+                    "name_initials": initials,
+                    "ingested_at": ingested_at,
+                }
+            )
+        for chunk in _chunks(rows):
+            stmt = insert(SectorMeta).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[SectorMeta.board_code],
+                set_={
+                    "board_name": stmt.excluded.board_name,
+                    "kind": stmt.excluded.kind,
+                    "name_pinyin": stmt.excluded.name_pinyin,
+                    "name_initials": stmt.excluded.name_initials,
+                    "ingested_at": stmt.excluded.ingested_at,
+                },
+            )
+            await self._session.execute(stmt)
 
     async def upsert_index_kline(
         self, index: str, bars: Sequence[Kline], *, ingested_at: datetime
@@ -1235,7 +1270,8 @@ class SqlSyncRepository:
             """
             select a.code, s.name, a.trade_date, a.auction_price, a.auction_volume,
                    a.auction_amount, a.match_ratio, coalesce(a.prev_close, k.close) as prev_close,
-                   a.limit_up, a.is_limit, a.captured_at
+                   a.limit_up, a.is_limit, a.captured_at,
+                   s.name_pinyin, s.name_initials
               from auction_daily a
               left join securities s on s.code = a.code
               left join lateral (
@@ -1252,6 +1288,111 @@ class SqlSyncRepository:
         )
         rows = (await self._session.execute(sql, {"day": day, "limit": limit})).mappings().all()
         return {"trade_date": day, "rows": [dict(row) for row in rows]}
+
+    # ------------------------------------------------------------------ 搜索与指数快照
+    async def search_securities(self, q: str, limit: int = 20) -> list[dict]:
+        """代码/名称/全拼/首字母模糊搜索，精确代码与首字母前缀优先。"""
+        kw = (q or "").strip().lower()
+        if not kw:
+            return []
+        sql = text(
+            """
+            select code, name, board, is_st, name_pinyin, name_initials,
+                   case
+                     when lower(code) = :kw then 0
+                     when lower(name) = :kw then 1
+                     when name_initials like :kw || '%' then 2
+                     when name_pinyin like :kw || '%' then 3
+                     when code like :kw || '%' then 4
+                     else 5
+                   end as rank
+              from securities
+             where lower(code) like '%' || :kw || '%'
+                or lower(name) like '%' || :kw || '%'
+                or name_pinyin like '%' || :kw || '%'
+                or name_initials like '%' || :kw || '%'
+             order by rank, length(name), code
+             limit :limit
+            """
+        )
+        rows = (await self._session.execute(sql, {"kw": kw, "limit": limit})).mappings().all()
+        return [dict(row) for row in rows]
+
+    async def search_sectors(
+        self, q: str, *, kind: str | None = None, limit: int = 10
+    ) -> list[dict]:
+        """板块名/拼音搜索，附带最新一根资金流（涨跌幅与主力净流入）。"""
+        kw = (q or "").strip().lower()
+        if not kw:
+            return []
+        sql = text(
+            """
+            select m.board_code, m.board_name, m.kind, m.name_initials,
+                   f.change_pct, f.main_net, f.trade_date
+              from sector_meta m
+              left join lateral (
+                    select f.change_pct, f.main_net, f.trade_date
+                      from sector_flow_daily f
+                     where f.board_code = m.board_code
+                     order by f.trade_date desc
+                     limit 1
+              ) f on true
+             where (cast(:kind as text) is null or m.kind = :kind)
+               and (lower(m.board_name) like '%' || :kw || '%'
+                    or m.name_pinyin like '%' || :kw || '%'
+                    or m.name_initials like '%' || :kw || '%'
+                    or lower(m.board_code) like '%' || :kw || '%')
+             order by
+                   (f.trade_date is null),
+                   case
+                     when m.board_name = :kw then 0
+                     when m.name_initials like :kw || '%' then 1
+                     when m.name_pinyin like :kw || '%' then 2
+                     else 3
+                   end,
+                   m.board_name
+             limit :limit
+            """
+        )
+        rows = (
+            await self._session.execute(sql, {"kw": kw, "kind": kind, "limit": limit})
+        ).mappings().all()
+        return [dict(row) for row in rows]
+
+    async def latest_index_bars(self, codes: Sequence[str]) -> dict[str, list[dict]]:
+        """每个指数最近两根日线（算涨跌额与涨跌幅）。"""
+        if not codes:
+            return {}
+        sql = text(
+            """
+            select code, trade_date, close, change_pct
+              from (
+                select code, trade_date, close, change_pct,
+                       row_number() over (partition by code order by trade_date desc) as rn
+                  from index_kline
+                 where code = any(:codes)
+              ) t
+             where rn <= 2
+             order by code, trade_date asc
+            """
+        )
+        rows = (await self._session.execute(sql, {"codes": list(codes)})).mappings().all()
+        grouped: dict[str, list[dict]] = {}
+        for row in rows:
+            grouped.setdefault(row["code"], []).append(dict(row))
+        return grouped
+
+    async def latest_overseas(self) -> list[dict]:
+        """每个外盘指数最近一根（按 us_date 取最新）。"""
+        sql = text(
+            """
+            select distinct on (secid) secid, us_date, close, change_pct
+              from overseas_kline
+             order by secid, us_date desc
+            """
+        )
+        rows = (await self._session.execute(sql)).mappings().all()
+        return [dict(row) for row in rows]
 
     async def commit(self) -> None:
         await self._session.commit()

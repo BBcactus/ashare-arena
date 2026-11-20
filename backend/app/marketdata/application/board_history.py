@@ -10,6 +10,7 @@ from contextlib import AbstractAsyncContextManager
 from decimal import Decimal
 
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.pinyin import pinyin_of
 from app.shared.kernel.result import ToolResult, jsonable
 from app.shared.kernel.time import now_utc
 from app.shared.kernel.trading_rules import limit_prices
@@ -27,6 +28,17 @@ OVERSEAS_LABELS = {
     "100.UDI": "美元指数",
     "101.GC00Y": "COMEX黄金",
 }
+
+
+def _matches_keyword(row: dict, keyword: str) -> bool:
+    """代码 / 名称 / 全拼 / 首字母，任一命中即可（与个股搜索同一口径）。"""
+    name = row.get("name") or ""
+    full = row.get("name_pinyin")
+    initials = row.get("name_initials")
+    if full is None or initials is None:
+        full, initials = pinyin_of(name)
+    haystack = (row["code"].lower(), name.lower(), full, initials)
+    return any(keyword in item for item in haystack if item)
 
 
 class GetBoardHistory:
@@ -242,6 +254,8 @@ class GetAuctionBoard:
                     "auction_amount": amount,
                     "match_ratio": row.get("match_ratio"),
                     "captured_at": row.get("captured_at"),
+                    "name_pinyin": row.get("name_pinyin"),
+                    "name_initials": row.get("name_initials"),
                 }
             )
         summary = {
@@ -259,7 +273,7 @@ class GetAuctionBoard:
         keyword = (q or "").strip().lower()
         picked = []
         for row in enriched:
-            if keyword and keyword not in row["code"].lower() and keyword not in (row["name"] or "").lower():
+            if keyword and not _matches_keyword(row, keyword):
                 continue
             pct = float(row["change_pct"]) if row["change_pct"] is not None else None
             if filter == "limit" and not row["is_limit"]:
