@@ -1,6 +1,6 @@
-"""群聊 REST（`docs/agent-lifecycle.md` §7.5）。
+"""群聊 REST（`docs/chat-ui.md` §5、`docs/agent-lifecycle.md` §7.5）。
 
-用户侧一律 JWT（`UserDep`），只能操作自己名下的房间；
+用户侧一律 JWT（`UserDep`），只能操作自己名下的房间（别人的房间回 404，防枚举）；
 agent 侧回灌走 apikey（`AgentIdentityDep`），与 turn 事件同一条鉴权链。
 """
 from __future__ import annotations
@@ -9,16 +9,26 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 
 from app.agent.application.rooms import (
+    AddRoomMembers,
     AppendRoomAgentReply,
     CreateRoom,
+    DissolveRoom,
+    GetRoom,
     ListRoomMessages,
     ListRooms,
+    MarkRoomRead,
+    RecallRoomMessage,
+    RemoveRoomMembers,
+    RenameRoom,
     SendRoomMessage,
 )
+from app.agent.infrastructure.models import ChatMessage as ChatMessageRow
 from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.identity.api.deps import AgentIdentityDep, UserDep
+from app.identity.domain.models import AgentStatus, AutoLevel
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -40,9 +50,24 @@ class RoomCreateBody(BaseModel):
     agent_ids: list[int] = Field(default_factory=list)
 
 
+class RoomRenameBody(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+
+
+class RoomMembersBody(BaseModel):
+    agent_ids: list[int] = Field(min_length=1)
+
+
 class RoomMessageBody(BaseModel):
     content: str = Field(min_length=1, max_length=2000)
     client_message_id: str | None = Field(default=None, max_length=80)
+    #: 引用回复：同房间任意消息 id
+    reply_to_id: int | None = Field(default=None, ge=1)
+
+
+class RoomReadBody(BaseModel):
+    #: 已读到的消息 id（只前进不后退）
+    last_read_id: int = Field(ge=0)
 
 
 class RoomReplyBody(BaseModel):
@@ -55,29 +80,164 @@ async def _owned_agents(session, owner_user_id: int) -> dict[int, str]:
     return {a.id: a.name for a in agents}
 
 
-@router.get("/rooms")
-async def list_rooms(user: UserDep):
-    """我的房间（含成员 agent 列表）。"""
+async def _owned_agent_details(session, owner_user_id: int) -> dict[int, dict]:
+    """成员详情：名字 / 引擎 / 在线 / 可达（群头与 @ 选择器用）。"""
+    agents = await SqlIdentityRepository(session).list_agents_by_owner(owner_user_id)
+    return {
+        a.id: {
+            "agent_id": a.id,
+            "name": a.name,
+            "engine": a.engine.value if a.engine else None,
+            "online": a.status is AgentStatus.ACTIVE,
+            "reach": "full" if a.auto_level is AutoLevel.L2 else "held",
+        }
+        for a in agents
+    }
+
+
+def _with_members(fact: dict, details: dict[int, dict]) -> dict:
+    fact["members"] = [details[a] for a in fact.get("agent_ids", []) if a in details]
+    return fact
+
+
+@router.get("/agent/inbox")
+async def agent_inbox(user: UserDep):
+    """DM 会话摘要：每个 agent 最后一条对话（`chat-ui.md` §2.2）。
+
+    未读数依赖 DM 侧已读游标（P3），这里先给 0，前端只用来排列表与显示摘要。
+    """
     async with session_scope() as session:
+        agents = await SqlIdentityRepository(session).list_agents_by_owner(user.user.id)
+        agent_ids = [a.id for a in agents]
+        rows: dict[int, object] = {}
+        if agent_ids:
+            result = await session.execute(
+                select(ChatMessageRow)
+                .where(ChatMessageRow.agent_id.in_(agent_ids))
+                .distinct(ChatMessageRow.agent_id)
+                .order_by(ChatMessageRow.agent_id, ChatMessageRow.id.desc())
+            )
+            rows = {int(row.agent_id): row for row in result.scalars()}
+    items = [
+        {
+            "agent_id": agent_id,
+            "last_message": (
+                {
+                    "id": int(row.id),
+                    "role": row.role,
+                    "content": (row.content or "")[:200],
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
+                if (row := rows.get(agent_id)) is not None
+                else None
+            ),
+            "unread": 0,
+        }
+        for agent_id in agent_ids
+    ]
+    return ok(
+        fact={"items": items, "count": len(items), "total_unread": 0},
+        evidence="chat_message 表（每个 agent 最后一条）",
+    )
+
+
+@router.get("/rooms")
+async def list_rooms(
+    user: UserDep,
+    with_: Annotated[str, Query(alias="with", description="preview=带未读与最后消息")] = "preview",
+):
+    """我的会话列表：未读数 + 最后一条摘要（`chat-ui.md` §2.4）。"""
+    async with session_scope() as session:
+        names = await _owned_agents(session, user.user.id)
         fact = await ListRooms(SqlRoomRepository(session)).execute(
-            owner_user_id=user.user.id
+            owner_user_id=user.user.id,
+            with_preview=with_ != "none",
+            agent_names=names,
         )
-    return ok(fact=fact, evidence="chat_room / chat_room_member")
+    return ok(fact=fact, evidence="chat_room / chat_room_member / chat_room_message")
 
 
 @router.post("/rooms")
 async def create_room(body: RoomCreateBody, user: UserDep):
     """建房间：成员只能是自己的 agent（他人的一律 404）。"""
     async with session_scope() as session:
-        owned = await _owned_agents(session, user.user.id)
+        details = await _owned_agent_details(session, user.user.id)
         fact = await CreateRoom(SqlRoomRepository(session)).execute(
             owner_user_id=user.user.id,
             name=body.name,
             agent_ids=body.agent_ids,
-            allowed_agent_ids=set(owned),
+            allowed_agent_ids=set(details),
+            agent_names={a: d["name"] for a, d in details.items()},
         )
         await session.commit()
-    return ok(fact=fact, evidence="chat_room 已建")
+    return ok(fact=_with_members(fact, details), evidence="chat_room 已建")
+
+
+@router.get("/rooms/{room_id}")
+async def get_room(room_id: int, user: UserDep):
+    """房间详情：房主 + 成员（名字 / 引擎 / 在线 / 可达）。"""
+    async with session_scope() as session:
+        details = await _owned_agent_details(session, user.user.id)
+        fact = await GetRoom(SqlRoomRepository(session)).execute(
+            room_id=room_id,
+            owner_user_id=user.user.id,
+            agent_names={a: d["name"] for a, d in details.items()},
+        )
+    return ok(fact=_with_members(fact, details), evidence="chat_room / chat_room_member")
+
+
+@router.patch("/rooms/{room_id}")
+async def rename_room(room_id: int, body: RoomRenameBody, user: UserDep):
+    """改名。"""
+    async with session_scope() as session:
+        names = await _owned_agents(session, user.user.id)
+        fact = await RenameRoom(SqlRoomRepository(session)).execute(
+            room_id=room_id, owner_user_id=user.user.id, name=body.name, agent_names=names
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_room.name 已更新")
+
+
+@router.delete("/rooms/{room_id}")
+async def dissolve_room(room_id: int, user: UserDep):
+    """解散房间（软删，历史消息保留）。"""
+    async with session_scope() as session:
+        fact = await DissolveRoom(SqlRoomRepository(session)).execute(
+            room_id=room_id, owner_user_id=user.user.id
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_room.archived_at 已置位")
+
+
+@router.post("/rooms/{room_id}/members")
+async def add_room_members(room_id: int, body: RoomMembersBody, user: UserDep):
+    """添加成员（上限 8，只能是自己的 agent）。"""
+    async with session_scope() as session:
+        names = await _owned_agents(session, user.user.id)
+        fact = await AddRoomMembers(SqlRoomRepository(session)).execute(
+            room_id=room_id,
+            owner_user_id=user.user.id,
+            agent_ids=body.agent_ids,
+            allowed_agent_ids=set(names),
+            agent_names=names,
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_room_member 已更新")
+
+
+@router.delete("/rooms/{room_id}/members/{agent_id}")
+async def remove_room_member(room_id: int, agent_id: int, user: UserDep):
+    """移除成员：只影响之后的唤醒，历史消息不变。"""
+    async with session_scope() as session:
+        names = await _owned_agents(session, user.user.id)
+        fact = await RemoveRoomMembers(SqlRoomRepository(session)).execute(
+            room_id=room_id,
+            owner_user_id=user.user.id,
+            agent_ids=[agent_id],
+            agent_names=names,
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_room_member 已更新")
 
 
 @router.get("/rooms/{room_id}/messages")
@@ -85,12 +245,19 @@ async def list_room_messages(
     room_id: int,
     user: UserDep,
     after_id: Annotated[int | None, Query(ge=1)] = None,
+    before_id: Annotated[int | None, Query(ge=1)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ):
-    """房间消息（升序）：`after_id` 做增量拉取。"""
+    """房间消息（升序）：首次取最近 N 条，`before_id` 向上翻页，`after_id` 增量。"""
     async with session_scope() as session:
+        names = await _owned_agents(session, user.user.id)
         fact = await ListRoomMessages(SqlRoomRepository(session)).execute(
-            room_id=room_id, owner_user_id=user.user.id, after_id=after_id, limit=limit
+            room_id=room_id,
+            owner_user_id=user.user.id,
+            after_id=after_id,
+            before_id=before_id,
+            limit=limit,
+            agent_names=names,
         )
     return ok(fact=fact, evidence="chat_room_message（append-only）")
 
@@ -109,9 +276,35 @@ async def send_room_message(room_id: int, body: RoomMessageBody, user: UserDep):
             content=body.content,
             client_message_id=body.client_message_id,
             agent_names=names,
+            reply_to_id=body.reply_to_id,
         )
         await session.commit()
     return ok(fact=fact, evidence="chat_room_message 已落库 + human.directive 已投递")
+
+
+@router.post("/rooms/{room_id}/read")
+async def mark_room_read(room_id: int, body: RoomReadBody, user: UserDep):
+    """推进已读游标（只前进，重复调用幂等）。"""
+    async with session_scope() as session:
+        fact = await MarkRoomRead(SqlRoomRepository(session)).execute(
+            room_id=room_id, owner_user_id=user.user.id, last_read_id=body.last_read_id
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_room.owner_last_read_seq 已更新")
+
+
+@router.post("/rooms/{room_id}/messages/{message_id}/recall")
+async def recall_room_message(room_id: int, message_id: int, user: UserDep):
+    """撤回：自己 2 分钟内发的消息。"""
+    async with session_scope() as session:
+        fact = await RecallRoomMessage(SqlRoomRepository(session)).execute(
+            room_id=room_id,
+            owner_user_id=user.user.id,
+            user_id=user.user.id,
+            message_id=message_id,
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_room_message.recalled_at 已置位")
 
 
 @router.post("/agent/rooms/{room_id}/messages")

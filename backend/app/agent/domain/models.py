@@ -224,6 +224,31 @@ class RoomSender(StrEnum):
 MAX_ROOM_MEMBERS = 8
 ROOM_CONTEXT_MESSAGES = 10
 MAX_ROOM_CHARS = 2000
+#: 会话列表里的摘要是单行，80 字足够（`chat-ui.md` §4.2）
+PREVIEW_CHARS = 80
+#: 引用块只带原文前 200 字，避免列表被长消息撑爆
+REPLY_SNAPSHOT_CHARS = 200
+#: 撤回窗口：自己发的消息 2 分钟内可撤（`chat-ui.md` §4.4）
+RECALL_WINDOW_SECONDS = 120
+#: 附件限制（P2）：单文件 10MB / 单条 8 个 / 单条合计 20MB
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_ATTACHMENTS_PER_MESSAGE = 8
+MAX_ATTACHMENTS_TOTAL_BYTES = 20 * 1024 * 1024
+ATTACHMENT_MIME_ALLOWLIST = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "text/csv",
+        "text/plain",
+        "text/markdown",
+        "application/json",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +261,15 @@ class ChatRoom:
     kind: str = "group"
     agent_ids: list[int] = field(default_factory=list)
     created_at: datetime | None = None
+    #: 最后一条消息时间 + 摘要（列表排序与「最近说了什么」，发消息时同事务更新）
+    last_message_at: datetime | None = None
+    last_message_preview: str | None = None
+    #: 用户已读游标（消息 id 单调递增，直接当游标用，不引入 seq）
+    owner_last_read_seq: int = 0
+    archived_at: datetime | None = None
+    #: 派生字段：未读条数（`chat-ui.md` §2.4）、最后一条消息摘要
+    unread: int = 0
+    last_message: dict | None = None
 
     def to_payload(self) -> dict:
         return {
@@ -245,6 +279,36 @@ class ChatRoom:
             "kind": self.kind,
             "agent_ids": list(self.agent_ids),
             "created_at": self.created_at.isoformat() if self.created_at else None,
+            "last_message_at": (
+                self.last_message_at.isoformat() if self.last_message_at else None
+            ),
+            "last_message_preview": self.last_message_preview,
+            "owner_last_read_seq": self.owner_last_read_seq,
+            "archived_at": self.archived_at.isoformat() if self.archived_at else None,
+            "unread": self.unread,
+            "last_message": dict(self.last_message) if self.last_message else None,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ReplySnapshot:
+    """引用回复的快照（一次 join 取回，前端直接渲染引用块）。"""
+
+    id: int
+    sender: RoomSender
+    sender_id: int
+    sender_name: str
+    content: str
+    recalled: bool = False
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "sender": self.sender.value,
+            "sender_id": self.sender_id,
+            "sender_name": self.sender_name,
+            "content": self.content,
+            "recalled": self.recalled,
         }
 
 
@@ -260,6 +324,13 @@ class RoomMessage:
     batch_id: str | None = None
     meta: dict = field(default_factory=dict)
     created_at: datetime | None = None
+    #: 引用回复的目标 id 与快照（快照由仓储一次 join 取回）
+    reply_to_id: int | None = None
+    reply_to: ReplySnapshot | None = None
+    #: 服务端解析出的被 @ 的 agent（便于回放与前端高亮）
+    mentions: list[int] = field(default_factory=list)
+    #: 撤回时间（内容保留做审计）
+    recalled_at: datetime | None = None
 
     def to_payload(self) -> dict:
         return {
@@ -271,4 +342,8 @@ class RoomMessage:
             "batch_id": self.batch_id,
             "meta": dict(self.meta or {}),
             "created_at": self.created_at.isoformat() if self.created_at else None,
+            "reply_to_id": self.reply_to_id,
+            "reply_to": self.reply_to.to_payload() if self.reply_to else None,
+            "mentions": list(self.mentions or []),
+            "recalled_at": self.recalled_at.isoformat() if self.recalled_at else None,
         }

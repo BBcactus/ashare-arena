@@ -1,75 +1,198 @@
 /**
- * 群聊的查询层（TanStack Query）：房间列表 / 房间消息 / 发消息。
+ * 群聊 / 会话列表的查询 hooks（`docs/chat-ui.md` §5）。
  *
- * 消息用轮询而不是 SSE：房间是「多 agent 各写各的」，轮询 3s 足够，
- * 也不会在多个 listener 同时回复时把连接数打爆（`docs/agent-lifecycle.md` §7.5）。
+ * 约定：后端房间接口返回 `{fact,gap,evidence,as_of}` 信封，这里统一剥成 `fact`；
+ * 服务端状态一律走 TanStack Query，不手写 fetch + useEffect。
  */
-import {
-  useMutation,
-  useQuery,
-  useQueryClient,
-  type UseQueryResult,
-} from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiGet, apiPost } from "@/lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
+import { useSession } from "@/lib/user-queries";
 import type {
   ChatRoom,
+  InboxResult,
   RoomListResult,
   RoomMessagesResult,
   SendRoomMessageResult,
 } from "@/lib/room-types";
 
-const ROOMS_KEY = ["rooms"] as const;
+const ROOM_KEY = ["rooms"] as const;
 
-export function useRooms(): UseQueryResult<RoomListResult> {
+/** 会话列表（未读数 + 最后一条摘要）；10s 刷新未读，页面切回来即时刷新。 */
+export function useRooms() {
+  const token = useSession();
   return useQuery({
-    queryKey: ROOMS_KEY,
-    // 后端信封里是 `{fact}`（`docs/architecture.md` 的 fact/gap/evidence）
-    queryFn: async () => (await apiGet<{ fact: RoomListResult }>("/rooms")).fact,
-    staleTime: 15_000,
+    queryKey: [...ROOM_KEY, "list"],
+    queryFn: async () => {
+      const data = await apiGet<{ fact: RoomListResult }>("/rooms?with=preview");
+      return data.fact;
+    },
+    enabled: Boolean(token),
+    staleTime: 5_000,
+    refetchInterval: 10_000,
+    refetchOnWindowFocus: true,
+  });
+}
+
+/** 房间详情：成员名字 / 引擎 / 在线 / 可达（群头与 @ 选择器）。 */
+export function useRoomDetail(roomId: number | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: [...ROOM_KEY, roomId, "detail"],
+    queryFn: async () => {
+      const data = await apiGet<{ fact: ChatRoom }>(`/rooms/${roomId}`);
+      return data.fact;
+    },
+    enabled: Boolean(token) && roomId != null,
+    staleTime: 10_000,
+  });
+}
+
+export function useRoomMessages(roomId: number | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: [...ROOM_KEY, roomId, "messages"],
+    queryFn: async () => {
+      const data = await apiGet<{ fact: RoomMessagesResult }>(
+        `/rooms/${roomId}/messages?limit=50`,
+      );
+      return data.fact;
+    },
+    enabled: Boolean(token) && roomId != null,
+    // agent 回复走 listener 回灌，没有 WS 推送，只能轻量轮询
+    refetchInterval: 3_000,
+    refetchOnWindowFocus: true,
+  });
+}
+
+/** DM 会话摘要（每个 agent 最后一条 + 未读数）。 */
+export function useInbox() {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["agent", "inbox"],
+    queryFn: async () => {
+      const data = await apiGet<{ fact: InboxResult }>("/agent/inbox");
+      return data.fact;
+    },
+    enabled: Boolean(token),
+    refetchInterval: 10_000,
+    staleTime: 5_000,
   });
 }
 
 export function useCreateRoom() {
   const qc = useQueryClient();
-  return useMutation<ChatRoom, Error, { name: string; agentIds: number[] }>({
-    mutationFn: ({ name, agentIds }) =>
-      apiPost<{ fact: ChatRoom }>("/rooms", { name, agent_ids: agentIds }).then(
-        (data) => data.fact
-      ),
+  return useMutation({
+    mutationFn: async (input: { name: string; agent_ids: number[] }) => {
+      const data = await apiPost<{ fact: ChatRoom }>("/rooms", input);
+      return data.fact;
+    },
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ROOMS_KEY });
+      void qc.invalidateQueries({ queryKey: ROOM_KEY });
     },
   });
 }
 
-export function useRoomMessages(roomId: number | null): UseQueryResult<RoomMessagesResult> {
-  return useQuery({
-    queryKey: ["rooms", roomId, "messages"],
-    queryFn: async () =>
-      (await apiGet<{ fact: RoomMessagesResult }>(`/rooms/${roomId}/messages`, { limit: 200 }))
-        .fact,
-    enabled: roomId !== null,
-    // agent 的回复由 listener 异步回灌，轮询比 SSE 简单且不会漏
-    refetchInterval: 3000,
-    staleTime: 0,
+export function useRenameRoom(roomId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (name: string) => {
+      const data = await apiPatch<{ fact: ChatRoom }>(`/rooms/${roomId}`, { name });
+      return data.fact;
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ROOM_KEY });
+    },
   });
+}
+
+export function useDissolveRoom() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (roomId: number) => apiDelete(`/rooms/${roomId}`),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ROOM_KEY });
+    },
+  });
+}
+
+export function useAddRoomMembers(roomId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (agentIds: number[]) => {
+      const data = await apiPost<{ fact: ChatRoom }>(`/rooms/${roomId}/members`, {
+        agent_ids: agentIds,
+      });
+      return data.fact;
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ROOM_KEY });
+    },
+  });
+}
+
+export function useRemoveRoomMember(roomId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (agentId: number) => apiDelete(`/rooms/${roomId}/members/${agentId}`),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ROOM_KEY });
+    },
+  });
+}
+
+export interface SendRoomMessageInput {
+  content: string;
+  client_message_id?: string;
+  reply_to_id?: number | null;
 }
 
 export function useSendRoomMessage(roomId: number | null) {
   const qc = useQueryClient();
-  return useMutation<
-    SendRoomMessageResult,
-    Error,
-    { content: string; clientMessageId: string }
-  >({
-    mutationFn: ({ content, clientMessageId }) =>
-      apiPost<{ fact: SendRoomMessageResult }>(`/rooms/${roomId}/messages`, {
-        content,
-        client_message_id: clientMessageId,
-      }).then((data) => data.fact),
+  return useMutation({
+    mutationFn: async (input: SendRoomMessageInput) => {
+      const data = await apiPost<{ fact: SendRoomMessageResult }>(
+        `/rooms/${roomId}/messages`,
+        {
+          content: input.content,
+          client_message_id: input.client_message_id,
+          reply_to_id: input.reply_to_id ?? undefined,
+        },
+      );
+      return data.fact;
+    },
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["rooms", roomId, "messages"] });
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
+      void qc.invalidateQueries({ queryKey: ROOM_KEY });
+    },
+  });
+}
+
+/** 进入房间 / 收到新消息后推进已读游标（只前进，后端幂等）。 */
+export function useMarkRoomRead() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ roomId, lastReadId }: { roomId: number; lastReadId: number }) => {
+      const data = await apiPost<{ fact: { room_id: number; owner_last_read_seq: number } }>(
+        `/rooms/${roomId}/read`,
+        { last_read_id: lastReadId },
+      );
+      return data.fact;
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ROOM_KEY });
+    },
+  });
+}
+
+export function useRecallRoomMessage(roomId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (messageId: number) =>
+      apiPost(`/rooms/${roomId}/messages/${messageId}/recall`, {}),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
+      void qc.invalidateQueries({ queryKey: ROOM_KEY });
     },
   });
 }

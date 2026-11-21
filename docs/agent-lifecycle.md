@@ -129,6 +129,8 @@ reset → (delta|progress)* → done | error | cancelled
 | 上下文 | 每个 agent 只拿最近 `ROOM_CONTEXT_MESSAGES=10` 条公共消息，`{who, you, content}` 三元组；listener 从 `event_payload` 直接读到，无需额外工具 |
 | 安装文档 | `GET /install.md?cli=claude\|codex\|qwen\|dsh\|opencode`（未知值退化为 claude），按引擎给不同的 MCP 配置形态与 `--cli` 启动命令 |
 
+> **会话层的结构与交互**（三栏布局、未读/引用/撤回/群管理/附件、以及三表的规划字段变更）见 **`chat-ui.md`**；本节只管「消息怎么被投递与回灌」。
+
 ## 8. 切片顺序
 
 | 切片 | 内容 | 依赖 |
@@ -182,3 +184,14 @@ reset → (delta|progress)* → done | error | cancelled
 - install 文档：`app/identity/api/install_docs.py` 的 `render_install_md(base, engine)`，claude/qwen 给 `mcpServers` JSON、codex 给 `codex mcp add` + TOML 参考、dsh/opencode 给通用 JSON 说明；四步流程含群聊说明。
 - 前端：`lib/room-types.ts` + `lib/room-queries.ts`（房间 3s 轮询、建房间、发消息）、`components/chat/room-panel.tsx`（房间切换 / 建房间对话框 / 消息流 / 「提醒谁」按钮插 `@名字` / `@all` / Ctrl+Enter 发送）；`ChatPage` 加「群聊」Tab（切到群聊时隐藏单聊输入栏）。
 - 未做：单聊/群聊消息互相迁移、房间内 agent 之间自动接话（目前必须被 `@`）、房间改名与踢人。
+
+### 对话页三栏会话模型（chat-ui P0）已完成
+
+依据 `docs/chat-ui.md`，把对话页从「单 agent 单卡片」改成三栏会话模型；P0 只做会话骨架、未读、引用与群头。
+
+- 迁移 `20261122_chatui01`（`down_revision=20261121_settle01`）：`chat_room` 加 `last_message_at / last_message_preview / owner_last_read_seq / archived_at` + `ix_chat_room_owner_last_message`；`chat_room_message` 加 `reply_to_id / mentions / recalled_at`；新表 `chat_room_attachment`（P2 用，先建好表）。
+- 领域/仓储：`ChatRoom.unread / last_message`、`ReplySnapshot`、`RoomMessage.reply_to`；`RoomRepositoryPort` 扩到 13 个方法（`list_messages` 支持 `before_id`、`set_read_cursor` 用 `GREATEST` 只前进、`touch_room` 写 80 字摘要、`recall_message` 打时间戳）。
+- 应用 `app/agent/application/rooms.py`：`ListRooms(with_preview=True)` 一次算未读与最后一条（`DISTINCT ON`）；`SendRoomMessage(reply_to_id)` 校验引用并把快照回填；`RecallRoomMessage` 2 分钟窗口；`MarkRoomRead` 幂等；`RenameRoom / DissolveRoom / AddRoomMembers / RemoveRoomMembers`。
+- 端点：见 `api-reference.md`「用户通道」全表（12 个用户/agent 端点 + `GET /agent/inbox`）。
+- 前端：`components/chat/` 新增 `identity-rail`（72px 身份栏）、`conversation-list`（288px，聊天|通讯录）、`room-view`（群头 + 管理）、`room-thread`（新消息分隔线、引用块、撤回、悬停操作条）、`room-composer`（引用条、`@` 选择器 Popover+Command、草稿）、`create-room-dialog`、`dm-view`（复用 turn 流与 blocks）；`ChatPage` 改为三栏 + 移动端两级，活动流收进右侧 Sheet。
+- 未做：附件、搜索、置顶、虚拟化（P1–P3）；DM 未读游标；移动端身份栏进底部 Sheet。

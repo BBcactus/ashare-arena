@@ -237,21 +237,48 @@ class ConversationRepositoryPort(Protocol):
 
 
 class RoomRepositoryPort(Protocol):
-    """群聊房间：房间 + 成员 + 消息（`docs/agent-lifecycle.md` §7.5）。"""
+    """群聊房间：房间 + 成员 + 消息（`docs/agent-lifecycle.md` §7.5、`docs/chat-ui.md` §5）。"""
 
     async def create_room(
         self, *, owner_user_id: int, name: str, agent_ids: list[int], kind: str = "group"
     ) -> ChatRoom: ...
 
-    async def list_rooms(self, *, owner_user_id: int) -> list[ChatRoom]: ...
+    async def list_rooms(
+        self, *, owner_user_id: int, with_preview: bool = False
+    ) -> list[ChatRoom]:
+        """我的房间（`archived_at IS NULL`）；`with_preview` 时带上未读数与最后一条摘要。"""
+        ...
 
     async def get_room(self, *, room_id: int) -> ChatRoom | None: ...
 
+    async def update_room(
+        self,
+        *,
+        room_id: int,
+        name: str | None = None,
+        archived_at: datetime | None = None,
+    ) -> None:
+        """改名 / 软删（解散）。"""
+        ...
+
     async def add_members(self, *, room_id: int, agent_ids: list[int]) -> None: ...
 
+    async def remove_members(self, *, room_id: int, agent_ids: list[int]) -> None: ...
+
     async def list_messages(
-        self, *, room_id: int, after_id: int | None = None, limit: int = 50
-    ) -> list[RoomMessage]: ...
+        self,
+        *,
+        room_id: int,
+        after_id: int | None = None,
+        before_id: int | None = None,
+        limit: int = 50,
+    ) -> list[RoomMessage]:
+        """消息（升序）。`after_id` 增量拉取；`before_id` 向上翻页（取 `before_id` 之前最近的 N 条）。"""
+        ...
+
+    async def get_message(self, *, room_id: int, message_id: int) -> RoomMessage | None:
+        """取单条消息（引用校验 / 撤回用）。"""
+        ...
 
     async def recent_messages(self, *, room_id: int, limit: int = 10) -> list[RoomMessage]:
         """最近的 N 条（旧→新），唤醒时作为群聊上下文塞进事件 payload。"""
@@ -267,8 +294,29 @@ class RoomRepositoryPort(Protocol):
         batch_id: str | None = None,
         meta: dict | None = None,
         dedupe_key: str | None = None,
+        reply_to_id: int | None = None,
+        mentions: list[int] | None = None,
     ) -> RoomMessage:
         """写一条房间消息；`dedupe_key` 命中已有消息时直接返回旧的那条（幂等）。"""
+        ...
+
+    async def touch_room(
+        self,
+        *,
+        room_id: int,
+        message_id: int,
+        preview: str,
+        at: datetime | None = None,
+    ) -> None:
+        """更新房间的「最后消息时间 / 摘要」（列表排序与摘要用）。"""
+        ...
+
+    async def set_read_cursor(self, *, room_id: int, seq: int) -> None:
+        """推进用户已读游标（只前进不后退）。"""
+        ...
+
+    async def recall_message(self, *, room_id: int, message_id: int, at: datetime) -> None:
+        """撤回一条消息（内容保留，只打 `recalled_at`）。"""
         ...
 
     async def find_message_by_dedupe(self, *, room_id: int, dedupe_key: str) -> RoomMessage | None:

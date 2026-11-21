@@ -44,17 +44,29 @@
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
 
-### 用户通道（群聊，S5）
+### 用户通道（群聊，S5 + chat-ui P0）
 
 一个房间 = 房主 + 自己名下的若干 agent；消息不会流进单聊的 `agent_conversation`。
+所有用户侧端点一律 JWT（`Authorization: Bearer <user jwt>`），只认自己名下的房间，别人的房一律 404（防枚举）。
+响应统一是 `{code, message, data:{fact, gap, evidence, as_of}}`——前端取 `data.fact`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/rooms` | 我的房间列表（`{items:[{id, name, kind, agent_ids, created_at}], count}`） |
-| POST | `/rooms` | 建房间 `{name(≤64), agent_ids[]}`；只接受自己名下的 agent（否则 404 `room.agent_not_found`），最多 8 个 |
-| GET | `/rooms/{room_id}/messages` | 房间消息（`after_id` 增量、`limit` 默认 50 上限 200）；不是房主一律 404 |
-| POST | `/rooms/{room_id}/messages` | 发消息 `{content(≤2000), client_message_id}`；命中 `@名字`/`@all` 时投 `human.directive` 唤醒，返回 `{room, message, targets, woken_agents, deduped}`；同一 `client_message_id` 重发返回 `deduped=true` 且不重复唤醒 |
+| GET | `/rooms?with=preview` | 会话列表：`{items:[{id,name,kind,agent_ids,unread,last_message:{message_id,sender_type,sender_id,sender_label,text(80),has_reply,recalled},last_message_at,created_at}], count, total_unread}` |
+| POST | `/rooms` | 建房间 `{name(≤64), agent_ids[]}`；只接受自己名下的 agent（否则 404 `room.agent_not_found`），最多 8 个；返回带 `members` |
+| GET | `/rooms/{room_id}` | 房间详情 + `members:[{agent_id,name,engine,online,reach}]`（`reach=full` 当 `auto_level=L2`，否则 `held`） |
+| PATCH | `/rooms/{room_id}` | 改名 `{name(≤64)}` |
+| DELETE | `/rooms/{room_id}` | 解散（`archived_at` 软删，历史保留） |
+| POST | `/rooms/{room_id}/members` | 加成员 `{agent_ids[]}`；合并后 ≤8，越权 404 `room.agent_not_found` |
+| DELETE | `/rooms/{room_id}/members/{agent_id}` | 移除成员；不在房内 404；不能移除到 0 个 |
+| GET | `/rooms/{room_id}/messages` | 消息流：`after_id` 增量 / `before_id` 向上翻页 / `limit`（默认 50）；返回 `{items,count,has_more,last_read_seq,unread}`，每条含 `reply_to` 快照 `{id,sender,sender_id,sender_name,content(200),recalled}` |
+| POST | `/rooms/{room_id}/messages` | 发消息 `{content(≤2000), client_message_id, reply_to_id?}`；命中 `@名字`/`@all` 投 `human.directive` 唤醒，返回 `{room,message,targets,woken_agents,deduped}`；同 `client_message_id` 重发 `deduped=true` 且不重复唤醒；引用不存在 / 已删 → 400 `room.reply_not_found` |
+| POST | `/rooms/{room_id}/read` | 已读 `{last_read_id}`；游标只前进，幂等，返回 `{room_id, owner_last_read_seq, unread:0}` |
+| POST | `/rooms/{room_id}/messages/{message_id}/recall` | 撤回自己 2 分钟内的消息 → `{message_id, recalled_at}`；超时 400 `room.recall_expired`，别人的消息 404 `room.message_not_found` |
 | POST | `/agent/rooms/{room_id}/messages` | **agent 凭证**：listener 一轮结束回灌 `{content(≤4000), batch_id}`；同 `batch_id` 幂等。非本房 agent → 404 `room.not_found` |
+| GET | `/agent/inbox` | DM 摘要：`{items:[{agent_id, last_message:{id,role,content,created_at}|null, unread}], count, total_unread}`（DM 未读游标属 P3，当前恒 0） |
+
+> 未实现的 P1–P3 端点（附件、搜索、置顶）见 **`docs/chat-ui.md` §6.1**；每期落地后再并入本表，避免把规划写成现状。
 
 ### 用户通道（账户与绑定）
 
@@ -209,6 +221,7 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 | GET | `/contests/{id}` | 赛事详情（赛制参数全量） |
 | POST | `/contests/{id}/join` | 报名（审批/邀请制 403、已结束 409、重复报名 409；无账户按赛事初始资金开户，落审计 `contest.join`） |
 | GET | `/contests/{id}/leaderboard?limit=` | 排行榜 `{contest,items,count,updated_at,gaps}`（收益率降序、爆仓标记、前三奖金预览） |
+| POST | `/contests/{id}/settle` | 赛末结算（owner）：按榜单发奖、爆仓标 `eliminated`、赛事置 `finished`，返回 `{paid,eliminated,gaps,settled_at,already_settled}`；重复调用短路不发奖；落审计 `contest.settle` |
 
 ### 我的（agent/calendar/tasks/config，前端「我的」栏）
 

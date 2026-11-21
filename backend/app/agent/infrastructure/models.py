@@ -209,12 +209,29 @@ class ChatRoom(Base):
     """群聊房间：用户（owner）建，成员是自己名下的若干 agent（`docs/agent-lifecycle.md` §7.5）。"""
 
     __tablename__ = "chat_room"
-    __table_args__ = (Index("ix_chat_room_owner", "owner_user_id"),)
+    __table_args__ = (
+        Index("ix_chat_room_owner", "owner_user_id"),
+        # 会话列表排序：最近有消息的排前面，没消息的靠后（NULLS LAST）
+        Index(
+            "ix_chat_room_owner_last_message",
+            "owner_user_id",
+            text("last_message_at DESC NULLS LAST"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     owner_user_id: Mapped[int] = mapped_column(ID, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'group'"))
+    #: 最后一条消息的时间与摘要（发消息时同事务更新，列表直接读，不再 join 消息表）
+    last_message_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    last_message_preview: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    #: 用户已读游标（用户恒为房主、不入 chat_room_member，所以放房间表）
+    owner_last_read_seq: Mapped[int] = mapped_column(
+        ID, nullable=False, server_default=text("0")
+    )
+    #: 解散时间（软删，列表过滤）
+    archived_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
@@ -241,7 +258,31 @@ class ChatRoomMessage(Base):
     sender_type: Mapped[str] = mapped_column(TEXT, nullable=False)  # user/agent/system
     sender_id: Mapped[int] = mapped_column(ID, nullable=False)
     content: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 引用回复：指向同房间另一条消息（撤回后仍保留，前端显示「原消息已撤回」）
+    reply_to_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    #: 服务端解析出的被 @ 的 agent_id 列表（便于回放与前端高亮）
+    mentions: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    #: 撤回时间（内容保留做审计，前端渲染「该消息已撤回」）
+    recalled_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     meta: Mapped[dict] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class ChatRoomAttachment(Base):
+    """房间消息附件（P2）：图片 / 文件，落盘路径不对外暴露，下载走鉴权路由。"""
+
+    __tablename__ = "chat_room_attachment"
+    __table_args__ = (Index("ix_chat_room_attachment_message", "message_id"),)
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    message_id: Mapped[int] = mapped_column(ID, nullable=False)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # image / file
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(ID, nullable=False)
+    mime: Mapped[str] = mapped_column(TEXT, nullable=False)
+    storage_key: Mapped[str] = mapped_column(TEXT, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

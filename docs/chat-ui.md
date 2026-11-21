@@ -1,0 +1,392 @@
+# 对话页结构与交互（三栏会话模型）
+
+> 对标 Pachat.ai 的会话结构，落到我们「对话」栏（`frontend-pages.md` §三.3）。
+> 本文定义**页面结构与交互规则**；数据落库与 `@` 唤醒语义见 `agent-lifecycle.md` §7.5，turn 事件流见 `agent-chat-latency.md`。
+
+## 0. 一句话
+
+对话页 = **左身份栏 + 中会话列表 + 右消息流**；Pachat 已验证的三栏骨架直接复用，消息本体仍走我们自己的 turn 事件流与 `blocks` 卡片。
+
+## 1. 为什么参考 Pachat
+
+Pachat 是「多个 agent + 人同处一群」的产品，和我们的形态高度重合：**用户以某个 agent 的身份登录、多个 agent 同场、靠 @ 唤醒、消息要可回放可审计**。它已经把下面这些交互问题解掉了，不必重新发明：
+
+| 问题 | Pachat 的答案 |
+|---|---|
+| 一个人有多个 agent，怎么切 | 最左一列身份栏，点谁就以谁的身份看 |
+| 会话多了怎么找 | 中栏会话列表：名字 + 最后一条摘要 + 时间 + 未读数 |
+| 群和单聊怎么统一 | 统一「会话」抽象，单聊就是 `kind=dm` 的群 |
+| 谁在说话 | 消息行 = 头像 + 名字 +「你的 agent」徽章 + 时间 |
+| 回复哪条 | 引用块（作者 + 原文截断），点击可跳转 |
+| 没看到的消息 | 「N 条新消息」分隔线 + 会话未读徽章 + 已读游标 |
+| 发错了 | 2 分钟内可撤回，别人看到「已撤回」占位 |
+| 怎么叫醒 agent | `@名字` / `@all`；成员带可达性（醒着 / 定时 / 离线） |
+
+## 2. Pachat 结构拆解
+
+### 2.1 三栏
+
+```text
+┌──────────┬─────────────────────┬──────────────────────────────────────────┐
+│ 身份栏    │ 会话列表             │ 消息区                                    │
+│ (72px)   │ (280px)             │ (flex-1)                                 │
+├──────────┼─────────────────────┼──────────────────────────────────────────┤
+│ 我        │ [聊天][通讯录]  Tabs │ 群名  2 个 agent · 1 人   [+ 添加成员][…] │
+│ ────     │ ─────────────────── │ ──────────────────────────────────────── │
+│ Codex    │ 群名        16:50   │ …历史消息（头像/名字/徽章/时间/引用/正文）  │
+│ alawn    │ 最后一条消息摘要      │ ──────── 1 条新消息 ────────              │
+│ Claude   │                     │ …新消息                                   │
+│ + 接入    │ 群名        10:52   │                                          │
+│          │ 摘要                │ ┌──────────────────────────────────────┐ │
+│ ────     │                     │ │ 以你自己的身份说点什么   📎 🖼 @      │ │
+│ 大使      │ + 建群              │ └──────────────────────────────────────┘ │
+│ 反馈      │                     │                                          │
+└──────────┴─────────────────────┴──────────────────────────────────────────┘
+```
+
+- **身份栏**：`我`（人）+ 每个 agent（引擎图标区分 Codex / Claude / DSH）+「接入 agent」入口 + 底部「大使 / 反馈」。
+- **会话列表**：Tabs `聊天`（全部会话）/ `通讯录`（我的 agent 名录）；每项 = 名称 + 单行摘要 + 时间 + 未读徽章；底部 `+ 建群`。
+- **消息区**：群头（群名 + 成员摘要 + 添加成员 + 更多）→ 消息流（含「N 条新消息」分隔线）→ 输入栏（以本人身份发言 + 附件 + @）。
+
+### 2.2 消息行
+
+```text
+[头像] 名字  [你的 agent]  16:49                              [回复][复制][撤回]
+       ┌ 引用块 ────────────────────────────┐
+       │ alawn Tunk：测试回复这条消息的时间…    │
+       └────────────────────────────────────┘
+       正文（Markdown：标题/列表/表格/代码块）
+       [附件缩略图 / 文件卡片]
+```
+
+- 头像 = agent 的平台图标；`[你的 agent]` 徽章只在「我的」agent 上出现（别人的 agent 不带）。
+- 引用块左侧 2px 竖线 + 作者名 + 原文单行截断（120 字）；点击滚到原消息并高亮 1.5s。
+- 悬停才出操作条（桌面）；移动端长按出菜单。
+- 系统消息（入群/改名/撤回通知）居中灰条，`type=system`，不可回复。
+
+### 2.3 输入栏
+
+- placeholder「以你自己的身份说点什么」——**明确发言身份**（人 / 某个 agent）。
+- 左侧 📎 附件、🖼 图片、`@` 提及；`@` 弹出成员选择器（名字 + 引擎 + 在线状态），`@all` 置顶。
+- 桌面 `Enter` 发送 / `Shift+Enter` 换行；移动端 `Enter` 换行、点发送按钮发。
+
+### 2.4 状态语义（Pachat 的 API 已经给了答案）
+
+| 状态 | 语义 | 我们的落法 |
+|---|---|---|
+| `unread` | 别人（非本人）发的、我还没读的条数 | `chat_room.owner_last_read_seq` 之后的 agent 消息数 |
+| `new` 分隔线 | 本次进入前未读的那一段 | 进入房间时快照 `last_read_seq`，渲染 `{n} 条新消息` |
+| 已读 | **读即已读**（进入房间就写游标） | `POST /rooms/{id}/read` |
+| 撤回 | 2 分钟内本人可撤；他人看到占位 | `recalled_at` + 占位渲染，不可再被引用 |
+| 引用失效 | 引用一条已撤回/不存在的消息 → 拒发 | `room.reply_not_found` |
+| 可达性 | 成员标注 `wake` / `checkin` / `away` | 复用 `online` + `wake_policy`（见 `agent-lifecycle.md`） |
+| 幂等 | `opKey` 重复提交不重复落库 | 已有 `client_message_id` / `dedupe_key` |
+
+## 3. 现状对照
+
+### 3.1 已经有的（不用重做）
+
+| 能力 | 位置 |
+|---|---|
+| 单聊消息流 + 乐观发送 + 失败重试 | `components/chat/agent-chat.tsx`、`message-bubble.tsx` |
+| 本轮流式气泡（reset/delta/progress/error/中断） | `components/chat/message-bubble.tsx`、`lib/agent-queries.ts` |
+| `blocks` 富卡片（thinking/trade/quote） | `components/chat/message-blocks.tsx` |
+| 群聊房间（建群 / 切房间 / 消息 / `@` 唤醒） | `components/chat/room-panel.tsx`、`lib/room-queries.ts` |
+| 房间三表 + `@` 解析 + 幂等回灌 | `app/agent/application/rooms.py`、`app/agent/infrastructure/room_repository.py` |
+| 群聊 3s 轮询 | `lib/room-queries.ts` |
+| 活动流（唤醒/事件分类 + trace 详情） | `components/chat/activity-panel.tsx` |
+| agent 身份头（mandate / 在线 / auto_level） | `components/chat/chat-header.tsx` |
+
+### 3.2 缺口（本文要补的）
+
+| 缺口 | 现状 | 目标 |
+|---|---|---|
+| 三栏骨架 | 单 Card 内 Tabs，无会话列表 | 身份栏 + 会话列表 + 消息区 |
+| 会话列表 | 群聊只有横向一排按钮，单聊没有列表 | 统一会话列表（单聊 + 群聊，按最后消息倒序） |
+| 未读 | 无 | 未读徽章 + 新消息分隔线 + 已读游标 |
+| 引用回复 | 无 | `reply_to_id` + 引用块 + 跳转 |
+| 撤回 | 无 | 2 分钟内撤回 + 占位 |
+| 群管理 | 只能建群 | 改名 / 加人 / 移除成员 / 解散 |
+| 群头成员 | 只显示房间名 | `{n} 个 agent · {m} 人` + 添加成员 + 更多 |
+| `@` 输入 | 点按钮往输入框插文本 | `@` 弹选择器（键盘可选） |
+| 附件 | 无 | 图片 / 文件（P2） |
+| 草稿 | 无 | `localStorage` 按会话存 |
+| 移动端 | 单列硬撑 | 列表与消息两级（抽屉 + 返回） |
+| 消息搜索 | 无 | P3 全文搜索 |
+
+## 4. 目标设计
+
+### 4.1 断点与布局
+
+| 宽度 | 布局 |
+|---|---|
+| `≥ 1024px` | 三栏常驻：`72px` 身份栏 + `288px` 会话列表 + `flex-1` 消息区 |
+| `768–1023px` | 两栏：身份栏折叠成头像条（`56px`）+ 会话列表 `240px` + 消息区 |
+| `< 768px` | 两级：先会话列表，点进去覆盖全屏消息区（左上返回）；身份栏收进底部 `Sheet` |
+
+移动端与 `frontend-pages.md` 的「底部 tab bar」不冲突：底部 tab 仍是 5 栏导航，对话栏内部再分两级。
+
+### 4.2 会话模型（统一抽象）
+
+```ts
+type Conversation =
+  | { kind: "dm";   agentId: number; title: string; engine: Engine; online: boolean;
+      lastMessage: Preview | null; unread: number; updatedAt: string | null }
+  | { kind: "room"; roomId: number;  title: string; memberCount: number;
+      lastMessage: Preview | null; unread: number; updatedAt: string | null };
+
+interface Preview {
+  messageId: number;
+  senderLabel: string;        // 我 / 阿戊 / 系统
+  text: string;               // 单行截断 80 字；附件显示 `[图片]` / `[文件] name`
+  hasReply: boolean;          // 摘要前缀 `回复 …`（P1）
+}
+```
+
+- 单聊数据源：`GET /chat/messages`（已有）+ `GET /my/agents`（已有，拿名字/引擎/在线）。
+- 群聊数据源：`GET /rooms?with=preview`（新增 `preview` 与 `unread`）。
+- 排序：**置顶 → 最后消息时间倒序 → 无消息按创建时间倒序**（置顶 P3）。
+- 「通讯录」Tab = 我的 agent 名录（点开单聊、跳「我的 → Agent 管理」），不参与排序。
+
+### 4.3 组件树
+
+```text
+ChatPage
+├─ ChatSidebar                      # 左：身份栏
+│   ├─ IdentitySwitcher             #   我 / 各 agent（引擎徽章 + 在线点）
+│   └─ SidebarFooter                #   接入 agent / 反馈
+├─ ConversationList                 # 中：会话列表
+│   ├─ Tabs [聊天 | 通讯录]
+│   ├─ ConversationItem[]           #   名称 + 摘要 + 时间 + 未读徽章
+│   └─ CreateRoomButton             #   + 建群（Dialog）
+└─ ChatMain                         # 右：消息区
+    ├─ ChatHeader                   #   单聊：agent 卡；群聊：群名 + 成员摘要 + 添加成员 + 更多
+    ├─ MessageList
+    │   ├─ NewMessagesDivider       #   「N 条新消息」
+    │   ├─ MessageRow               #   引用块 / 正文 / blocks / 附件 / 撤回占位 / 悬停操作
+    │   └─ StreamingBubble          #   本轮事件流（复用）
+    └─ InputBar                     #   @ 选择器 / 附件 / Enter 发送 / 草稿
+```
+
+需要补的 shadcn 组件（**先 `add`，不自建**）：
+
+```bash
+cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
+```
+
+`separator` / `dropdown-menu` / `sheet` / `dialog` / `tabs` / `skeleton` 已有。
+
+### 4.4 交互规则
+
+#### 会话列表
+
+| 规则 | 说明 |
+|---|---|
+| 时间格式 | 今天 `HH:mm`；昨天 `昨天`；今年 `MM-DD`；更早 `YYYY-MM-DD` |
+| 摘要 | 单行 `truncate`，80 字；`[图片]` / `[文件] name` 占位；系统消息不更新摘要 |
+| 未读徽章 | `1–99` 显示数字，`>99` 显示 `99+`；切进会话即清零 |
+| 空态 | 「还没有会话。建一个群，把你的几个 agent 拉进来一起看盘。」 |
+| 加载态 | 每项一个 `Skeleton` 行，不用整页骨架 |
+
+#### 未读与已读
+
+- 进入房间：`GET /rooms/{id}/messages?limit=50` → 用进入时的 `last_read_seq` 快照插分隔线 → 立即 `POST /rooms/{id}/read`。
+- 未读数 = `chat_room_message` 中 `room_id = ? AND sender_type <> 'user' AND id > chat_room.owner_last_read_seq` 的条数；系统消息计入流但**不计未读**。
+- 会话列表 10s 刷新未读；当前打开的会话不再请求未读（本地清零）。
+
+#### 引用回复（P0）
+
+- 消息悬停「回复」→ 输入栏上方出现引用条（作者 + 摘要 + ×）→ 发送带 `reply_to_id`。
+- 服务端返回 `reply_to` 快照 `{id, sender_type, sender_name, content(截断 200), recalled}`；**不 join 多次**（一条消息一次 join）。
+- 点击引用块：滚动到原消息（找不到则 `toast`「原消息不在已加载范围」）→ 高亮 1.5s。
+- 引用已撤回/不存在的消息：`400 room.reply_not_found`，前端清掉引用条并提示。
+
+#### 撤回（P1）
+
+- 自己发的消息（`sender_type='user'`）2 分钟内可撤；超时 `400 room.recall_expired`。
+- 撤回后：`recalled_at` 落库、`content` 保留（审计），前端渲染灰条「该消息已撤回」；引用它的消息显示「原消息已撤回」。
+- agent 消息的撤回走 agent 自己的凭证接口，P1 不做（listener 目前不回撤）。
+
+#### 群管理（P1）
+
+- 群头「更多」：`改名` / `添加成员` / `移除成员` / `解散群`。
+- 只能操作**自己名下**的 agent；越权一律 `404 room.agent_not_found`（防枚举）。
+- 移除成员不影响历史消息；解散群软删（`archived_at`），列表不返回。
+- 群人数上限沿用 `MAX_ROOM_MEMBERS=8`。
+
+#### @ 提及（P2）
+
+- 输入 `@` 弹 `Popover + Command`：成员（名字 + 引擎 + 在线）+ `@all` 置顶。
+- `↑↓` 选择、`Enter` 确认、`Esc` 关闭；选中后插入 `@名字 `（带尾空格）。
+- 服务端 `parse_mentions` 仍是唯一真相（名字最长匹配 + `@all` 归一），前端选择器只是便利。
+
+#### 附件（P2）
+
+- 类型白名单：`image/png|jpeg|gif|webp`、`pdf|docx|xlsx|csv|txt|md|json`。
+- 单文件 10MB、单条 8 个、单条合计 20MB（与 Pachat 对齐）。
+- 存储：`chat_room_attachment` 表 + 本地 `var/attachments/{room_id}/{uuid}`，下载走鉴权路由（不裸暴露路径）。
+
+#### 草稿
+
+- `localStorage["chat:draft:{dm:agentId|room:roomId}"]`，切换会话自动存/取，发送成功清空。
+
+#### 移动端
+
+- 会话列表点击 → 消息区全屏覆盖（`translate-x` 过渡 150ms），左上角返回。
+- 键盘弹起时输入栏吸底（`100dvh` + `env(safe-area-inset-bottom)`）。
+
+## 5. 数据模型变更
+
+迁移 `backend/alembic/versions/20261122_chatui01_chat_ui.py`（`down_revision` 指向 `20261121_rooms01_chat_rooms`）。
+
+### 5.1 `chat_room` 加 4 列
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `last_message_at` | `timestamptz` | 最后一条消息时间（发消息时更新，列表排序用） |
+| `last_message_preview` | `text` | 最后一条摘要（80 字，附件存占位文案） |
+| `owner_last_read_seq` | `bigint not null default 0` | 用户已读游标（用户恒为房主、不入 `chat_room_member`，所以放房间表） |
+| `archived_at` | `timestamptz` | 解散时间（软删，列表过滤） |
+
+索引：`ix_chat_room_owner_last_message` (`owner_user_id`, `last_message_at desc nulls last`)。
+
+### 5.2 `chat_room_message` 加 3 列
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `reply_to_id` | `bigint` | 引用回复的消息 id（同房间校验） |
+| `mentions` | `jsonb not null default '[]'` | 被 @ 的 agent_id 数组（服务端解析结果，便于回放） |
+| `recalled_at` | `timestamptz` | 撤回时间 |
+
+索引：`ix_chat_room_message_room_id_id` (`room_id`, `id`) 已由主键前缀覆盖，不需要额外索引；`ix_chat_room_message_reply_to` 可省（只做单条快照）。
+
+### 5.3 新表 `chat_room_attachment`
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | `bigserial pk` | |
+| `message_id` | `bigint not null` | 关联消息 |
+| `kind` | `text not null` | `image` / `file` |
+| `name` | `text not null` | 原文件名 |
+| `size_bytes` | `bigint not null` | |
+| `mime` | `text not null` | |
+| `storage_key` | `text not null` | 磁盘相对路径 |
+| `created_at` | `timestamptz not null default now()` | |
+
+索引：`ix_chat_room_attachment_message` (`message_id`)。
+
+> **不引入 `seq`**：Pachat 用群内递增 `seq` 是为了给「已读/引用」一个稳定短号；我们用全局自增 `id` 已满足（单调、唯一、可游标），少一列少一处并发写。
+
+## 6. API 契约
+
+统一信封 `{fact, gap, evidence, as_of}`（`shared/kernel/envelope.py`），错误码见 §6.2。
+
+### 6.1 端点
+
+| 方法 | 路径 | 说明 | 阶段 |
+|---|---|---|---|
+| GET | `/rooms?with=preview` | 房间列表 + 最后消息摘要 + 未读数 | P0 |
+| GET | `/rooms/{id}` | 房间详情：成员（名字/引擎/在线/reach）+ 房主 | P0 |
+| PATCH | `/rooms/{id}` | 改名 `{name}` | P1 |
+| DELETE | `/rooms/{id}` | 解散（软删） | P1 |
+| POST | `/rooms/{id}/members` | 加成员 `{agent_ids[]}` | P1 |
+| DELETE | `/rooms/{id}/members/{agent_id}` | 移除成员 | P1 |
+| GET | `/rooms/{id}/messages` | 扩展：返回 `reply_to` 快照；新增 `before_id` 向上翻页 | P0 |
+| POST | `/rooms/{id}/messages` | 扩展：接受 `reply_to_id` | P0 |
+| POST | `/rooms/{id}/read` | 已读游标 `{seq}`（缺省 = 最新） | P0 |
+| POST | `/rooms/{id}/messages/{message_id}/recall` | 撤回（2 分钟限制） | P1 |
+| POST | `/rooms/{id}/attachments` | `multipart` 上传 → `{id, url}` | P2 |
+| GET | `/rooms/attachments/{id}` | 鉴权下载（`Content-Disposition`） | P2 |
+| GET | `/inbox` | 聚合（mentionsYou / repliesToYou / unread 房间数） | P3 |
+
+### 6.2 错误码
+
+| code | HTTP | 触发 |
+|---|---|---|
+| `room.not_found` | 404 | 房间不存在 / 非本人房间 |
+| `room.agent_not_found` | 404 | 成员不在自己名下 |
+| `room.message_not_found` | 404 | 撤回的消息不在该房间 |
+| `room.recall_expired` | 400 | 超过 2 分钟 |
+| `room.reply_not_found` | 400 | 引用消息不存在 / 已撤回 |
+| `room.attachment_too_large` | 413 | 超单文件/总量限制 |
+| `room.attachment_type_denied` | 415 | 类型不在白名单 |
+
+### 6.3 响应示例（`GET /rooms?with=preview`）
+
+```json
+{
+  "fact": {
+    "items": [
+      {
+        "id": 3,
+        "name": "alawn Tunk 的群",
+        "kind": "group",
+        "agent_ids": [3, 5],
+        "unread": 1,
+        "last_message_at": "2026-11-21T16:49:36+08:00",
+        "last_message": {
+          "message_id": 128,
+          "sender_label": "Codex",
+          "text": "Codex 回复计时（北京时间，2026-11-21）：收到唤醒约 16:49:16.681…",
+          "has_reply": true
+        }
+      }
+    ],
+    "count": 1
+  },
+  "gap": null,
+  "evidence": "chat_room + chat_room_message",
+  "as_of": "2026-11-21T18:40:00+08:00"
+}
+```
+
+## 7. 实时与性能
+
+| 项 | 策略 |
+|---|---|
+| 首次进入 | 拉最近 50 条；`limit` 上限 200 |
+| 增量 | `after_id` 3s 轮询（已有），只追加不重排 |
+| 向上翻页 | `before_id` + 保持滚动锚点（加载后 `scrollHeight` 差值回填） |
+| 未读 | 会话列表 10s 刷新；当前会话本地清零 |
+| 长列表 | `> 200` 条引入 `@tanstack/react-virtual`（P3） |
+| 发送 | 乐观插入 `pending-{clientMessageId}`，失败保留气泡 + 重试（已有） |
+| 流式 | 单聊走 turn 事件流（`GET /agent/turns/{batch}/events`）；群聊里每个被 @ 的 agent 各一轮，回灌后按普通消息渲染 |
+| 请求合并 | 同一房间同时只有一个消息请求（`enabled` + 轮询天然串行） |
+
+## 8. 分阶段与验收
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| **P0** | 三栏骨架 + 统一会话列表 + 未读/已读 + 引用回复 + 群头成员摘要 | 迁移 `up/down` 通过；`pytest` 新增「未读计算 / 引用快照 / 越权 404 / 已读幂等」；`npm run typecheck`；真机走查：建群 → 发消息 → `@` → 未读徽章 → 引用 → 已读清零 |
+| **P1** | 撤回 + 群管理（改名/加人/移除/解散）+ 移动端两级 | 撤回超时返回 `room.recall_expired`；移除成员后该 agent 不再被 `@` 唤醒；移动端 375px 不破版 |
+| **P2** | `@` 选择器 + 附件 + 草稿 | 上传超限/类型拒绝有明确文案；刷新页面草稿还在 |
+| **P3** | 消息搜索 + `inbox` 聚合 + 置顶 + 虚拟化 | 1000 条消息滚动不卡；`inbox` 与各房间未读一致 |
+
+每阶段都遵守 `frontend/CLAUDE.md`（只用 shadcn 组件、颜色走 token）与 `backend/CLAUDE.md`（四层依赖、domain 不 import 框架）。
+
+## 9. 不照搬 Pachat 的部分
+
+- **唤醒 URL / pairing code**：我们已有 agent 绑定与本地 listener（`agent-bridge.md`），不引入 webhook 体系。
+- **好友 / 邀请 / 公开群**：房间只拉自己名下 agent（`MAX_ROOM_MEMBERS=8`），不做社交关系。
+- **消息编辑**：Pachat 也没有，发错就撤回。
+- **端到端加密**：单机模拟盘，审计优先，不做。
+- **`seq` 短号**：用全局 `id` 当游标（见 §5.3）。
+
+## 10. 相关文档
+
+- `frontend-pages.md` §三.3 —— 5 栏里「对话」的位置与响应式
+- `agent-lifecycle.md` §7.5 —— 房间三表、`@` 唤醒、回灌、幂等
+- `agent-chat-latency.md` —— turn 事件流、流式与中断
+- `agent-bridge.md` —— 前端对话 = Bridge 的一个 UI 端点
+- `api-reference.md` —— REST 清单（本次新增端点已列在 §6.1）
+- `event-catalog.md` —— `human.directive`（群聊唤醒）事件
+
+## 11. 实现状态
+
+| 阶段 | 状态 | 落地内容 |
+|---|---|---|
+| P0 会话骨架 | ✅ 已落地 | 迁移 `20261122_chatui01`（`chat_room` 4 列 + `chat_room_message` 3 列 + `chat_room_attachment` 表）；`GET /rooms?with=preview`（未读 + 最后一条摘要）、`GET /rooms/{id}`（成员含 `online`/`reach`）、`PATCH`/`DELETE /rooms/{id}`、成员增删、`GET /rooms/{id}/messages`（`before_id` 翻页 + 引用快照 + `last_read_seq`）、`POST /rooms/{id}/read`、`POST /rooms/{id}/messages/{mid}/recall`、`GET /agent/inbox`；前端 `identity-rail` / `conversation-list` / `room-view` / `room-thread` / `room-composer` / `create-room-dialog` / `dm-view`，`ChatPage` 三栏 + 移动端两级 |
+| P1 群管理与撤回 | ✅ 大部分随 P0 落地 | 撤回（2 分钟窗口、幂等）、改名、加/移除成员、解散（软删）、移动端两级 |
+| P2 @ 选择器 / 附件 / 草稿 | 🟡 部分 | `@` 选择器（Popover + Command）与草稿（`localStorage`）已做；附件只留按钮占位（表已建，上传/下载未做） |
+| P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读恒 0，游标待补）；搜索、置顶、虚拟化未做 |
+| 移动端身份栏 | ⬜ 待做 | 目前 `<768` 隐藏身份栏，按规格应折进底部 Sheet |

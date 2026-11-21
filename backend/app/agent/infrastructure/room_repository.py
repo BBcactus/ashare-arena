@@ -1,19 +1,36 @@
-"""`RoomRepositoryPort` 的 PostgreSQL 实现（群聊房间 + 成员 + 消息）。"""
+"""`RoomRepositoryPort` 的 PostgreSQL 实现（群聊房间 + 成员 + 消息 + 未读/已读）。
+
+`docs/chat-ui.md` §5 的四条口径：
+- 未读数 = `sender_type <> 'user'`（系统消息也算进来）且 `id > owner_last_read_seq` 且未撤回；
+- 已读游标只前进（`greatest`），重复调用幂等；
+- 最后消息摘要落在 `chat_room.last_message_*`，发消息同事务更新；
+- 引用快照随消息一次批量取回，不做 N+1。
+"""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.domain.models import ChatRoom, RoomMessage, RoomSender
+from app.agent.domain.models import ChatRoom, ReplySnapshot, RoomMessage, RoomSender
 from app.agent.infrastructure.models import ChatRoom as RoomRow
 from app.agent.infrastructure.models import ChatRoomMember as MemberRow
 from app.agent.infrastructure.models import ChatRoomMessage as MessageRow
 
 
-def _room(row: RoomRow, agent_ids: list[int]) -> ChatRoom:
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _room(
+    row: RoomRow,
+    agent_ids: list[int],
+    *,
+    unread: int = 0,
+    last_message: dict | None = None,
+) -> ChatRoom:
     return ChatRoom(
         id=row.id,
         owner_user_id=row.owner_user_id,
@@ -21,10 +38,16 @@ def _room(row: RoomRow, agent_ids: list[int]) -> ChatRoom:
         kind=row.kind or "group",
         agent_ids=list(agent_ids),
         created_at=row.created_at,
+        last_message_at=row.last_message_at,
+        last_message_preview=row.last_message_preview,
+        owner_last_read_seq=int(row.owner_last_read_seq or 0),
+        archived_at=row.archived_at,
+        unread=unread,
+        last_message=last_message,
     )
 
 
-def _message(row: MessageRow) -> RoomMessage:
+def _message(row: MessageRow, reply_to: ReplySnapshot | None = None) -> RoomMessage:
     meta = dict(row.meta or {})
     return RoomMessage(
         id=row.id,
@@ -35,6 +58,10 @@ def _message(row: MessageRow) -> RoomMessage:
         batch_id=meta.get("batch_id"),
         meta=meta,
         created_at=row.created_at,
+        reply_to_id=row.reply_to_id,
+        reply_to=reply_to,
+        mentions=[int(a) for a in (row.mentions or [])],
+        recalled_at=row.recalled_at,
     )
 
 
@@ -53,12 +80,15 @@ class SqlRoomRepository:
         await self.add_members(room_id=row.id, agent_ids=agent_ids)
         return _room(row, agent_ids)
 
-    async def list_rooms(self, *, owner_user_id: int) -> list[ChatRoom]:
+    async def list_rooms(
+        self, *, owner_user_id: int, with_preview: bool = False
+    ) -> list[ChatRoom]:
         rows = (
             (
                 await self.session.execute(
                     select(RoomRow)
                     .where(RoomRow.owner_user_id == owner_user_id)
+                    .where(RoomRow.archived_at.is_(None))
                     .order_by(RoomRow.id.asc())
                 )
             )
@@ -67,17 +97,76 @@ class SqlRoomRepository:
         )
         if not rows:
             return []
+        room_ids = [r.id for r in rows]
         member_rows = (
             await self.session.execute(
                 select(MemberRow.room_id, MemberRow.agent_id)
-                .where(MemberRow.room_id.in_([r.id for r in rows]))
+                .where(MemberRow.room_id.in_(room_ids))
                 .order_by(MemberRow.agent_id.asc())
             )
         ).all()
         grouped: dict[int, list[int]] = {}
         for room_id, agent_id in member_rows:
             grouped.setdefault(room_id, []).append(agent_id)
-        return [_room(row, grouped.get(row.id, [])) for row in rows]
+        if not with_preview:
+            return [_room(row, grouped.get(row.id, [])) for row in rows]
+        unread = await self._unread_counts(room_ids)
+        last = await self._last_messages(room_ids)
+        return [
+            _room(
+                row,
+                grouped.get(row.id, []),
+                unread=unread.get(row.id, 0),
+                last_message=last.get(row.id),
+            )
+            for row in rows
+        ]
+
+    async def _unread_counts(self, room_ids: list[int]) -> dict[int, int]:
+        """未读条数：非本人发的、未撤回、在已读游标之后。"""
+        if not room_ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(MessageRow.room_id, func.count())
+                .join(RoomRow, RoomRow.id == MessageRow.room_id)
+                .where(MessageRow.room_id.in_(room_ids))
+                .where(MessageRow.sender_type != RoomSender.USER.value)
+                .where(MessageRow.recalled_at.is_(None))
+                .where(MessageRow.id > RoomRow.owner_last_read_seq)
+                .group_by(MessageRow.room_id)
+            )
+        ).all()
+        return {int(room_id): int(count) for room_id, count in rows}
+
+    async def _last_messages(self, room_ids: list[int]) -> dict[int, dict]:
+        """每个房间最后一条消息（一条 `DISTINCT ON` 查询，不做 N+1）。"""
+        if not room_ids:
+            return {}
+        rows = (
+            (
+                await self.session.execute(
+                    select(MessageRow)
+                    .where(MessageRow.room_id.in_(room_ids))
+                    .distinct(MessageRow.room_id)
+                    .order_by(MessageRow.room_id.asc(), MessageRow.id.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        out: dict[int, dict] = {}
+        for row in rows:
+            out[row.room_id] = {
+                "message_id": row.id,
+                "sender_type": row.sender_type,
+                "sender_id": row.sender_id,
+                "sender_label": "",
+                "text": (row.content or "")[:80],
+                "has_reply": row.reply_to_id is not None,
+                "recalled": row.recalled_at is not None,
+            }
+        return out
 
     async def get_room(self, *, room_id: int) -> ChatRoom | None:
         row = await self.session.get(RoomRow, room_id)
@@ -96,6 +185,24 @@ class SqlRoomRepository:
         )
         return _room(row, list(agent_ids))
 
+    async def update_room(
+        self,
+        *,
+        room_id: int,
+        name: str | None = None,
+        archived_at: datetime | None = None,
+    ) -> None:
+        values: dict = {}
+        if name is not None:
+            values["name"] = name
+        if archived_at is not None:
+            values["archived_at"] = archived_at
+        if not values:
+            return
+        await self.session.execute(
+            update(RoomRow).where(RoomRow.id == room_id).values(**values)
+        )
+
     async def add_members(self, *, room_id: int, agent_ids: list[int]) -> None:
         if not agent_ids:
             return
@@ -105,20 +212,98 @@ class SqlRoomRepository:
             .on_conflict_do_nothing(index_elements=["room_id", "agent_id"])
         )
 
+    async def remove_members(self, *, room_id: int, agent_ids: list[int]) -> None:
+        if not agent_ids:
+            return
+        await self.session.execute(
+            delete(MemberRow)
+            .where(MemberRow.room_id == room_id)
+            .where(MemberRow.agent_id.in_(agent_ids))
+        )
+
     # -- 消息 -------------------------------------------------------------
 
     async def list_messages(
-        self, *, room_id: int, after_id: int | None = None, limit: int = 50
+        self,
+        *,
+        room_id: int,
+        after_id: int | None = None,
+        before_id: int | None = None,
+        limit: int = 50,
     ) -> list[RoomMessage]:
         stmt = select(MessageRow).where(MessageRow.room_id == room_id)
         if after_id is not None:
             stmt = stmt.where(MessageRow.id > after_id)
-        rows = (
-            (await self.session.execute(stmt.order_by(MessageRow.id.asc()).limit(limit)))
-            .scalars()
-            .all()
-        )
-        return [_message(row) for row in rows]
+            rows = (
+                (await self.session.execute(stmt.order_by(MessageRow.id.asc()).limit(limit)))
+                .scalars()
+                .all()
+            )
+        elif before_id is not None:
+            # 向上翻页：取 before_id 之前最近的 N 条，再翻回升序
+            rows = list(
+                (
+                    await self.session.execute(
+                        stmt.where(MessageRow.id < before_id)
+                        .order_by(MessageRow.id.desc())
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )[::-1]
+        else:
+            # 首次进入：要的是「最近 N 条」，不是最早的 N 条
+            rows = list(
+                (
+                    await self.session.execute(
+                        stmt.order_by(MessageRow.id.desc()).limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )[::-1]
+        return await self._with_replies(rows)
+
+    async def get_message(self, *, room_id: int, message_id: int) -> RoomMessage | None:
+        row = (
+            await self.session.execute(
+                select(MessageRow)
+                .where(MessageRow.id == message_id)
+                .where(MessageRow.room_id == room_id)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        return (await self._with_replies([row]))[0]
+
+    async def _with_replies(self, rows: list[MessageRow]) -> list[RoomMessage]:
+        """批量取引用目标，避免每条消息一次查询。"""
+        ids = {r.reply_to_id for r in rows if r.reply_to_id}
+        snapshots: dict[int, ReplySnapshot] = {}
+        if ids:
+            targets = (
+                (
+                    await self.session.execute(
+                        select(MessageRow).where(MessageRow.id.in_(ids))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for t in targets:
+                snapshots[t.id] = ReplySnapshot(
+                    id=t.id,
+                    sender=RoomSender(t.sender_type),
+                    sender_id=t.sender_id,
+                    sender_name="",
+                    content=(t.content or "")[:200],
+                    recalled=t.recalled_at is not None,
+                )
+        return [
+            _message(row, snapshots.get(row.reply_to_id) if row.reply_to_id else None)
+            for row in rows
+        ]
 
     async def recent_messages(self, *, room_id: int, limit: int = 10) -> list[RoomMessage]:
         rows = (
@@ -126,6 +311,7 @@ class SqlRoomRepository:
                 await self.session.execute(
                     select(MessageRow)
                     .where(MessageRow.room_id == room_id)
+                    .where(MessageRow.recalled_at.is_(None))
                     .order_by(MessageRow.id.desc())
                     .limit(limit)
                 )
@@ -147,7 +333,9 @@ class SqlRoomRepository:
                 .limit(1)
             )
         ).scalar_one_or_none()
-        return _message(row) if row is not None else None
+        if row is None:
+            return None
+        return (await self._with_replies([row]))[0]
 
     async def append_message(
         self,
@@ -159,6 +347,8 @@ class SqlRoomRepository:
         batch_id: str | None = None,
         meta: dict | None = None,
         dedupe_key: str | None = None,
+        reply_to_id: int | None = None,
+        mentions: list[int] | None = None,
     ) -> RoomMessage:
         payload = dict(meta or {})
         if batch_id:
@@ -173,14 +363,46 @@ class SqlRoomRepository:
             sender_type=RoomSender(sender).value,
             sender_id=sender_id,
             content=content,
+            reply_to_id=reply_to_id,
+            mentions=[int(a) for a in (mentions or [])],
             meta=payload,
         )
         self.session.add(row)
         await self.session.flush()
         return _message(row)
 
+    async def touch_room(
+        self,
+        *,
+        room_id: int,
+        message_id: int,
+        preview: str,
+        at: datetime | None = None,
+    ) -> None:
+        await self.session.execute(
+            update(RoomRow)
+            .where(RoomRow.id == room_id)
+            .values(
+                last_message_at=at or _now(),
+                last_message_preview=preview[:80],
+            )
+        )
 
-def _now() -> datetime:  # pragma: no cover - 便于测试注入
-    from datetime import UTC
+    async def set_read_cursor(self, *, room_id: int, seq: int) -> None:
+        await self.session.execute(
+            update(RoomRow)
+            .where(RoomRow.id == room_id)
+            .values(
+                owner_last_read_seq=func.greatest(
+                    RoomRow.owner_last_read_seq, int(seq)
+                )
+            )
+        )
 
-    return datetime.now(UTC)
+    async def recall_message(self, *, room_id: int, message_id: int, at: datetime) -> None:
+        await self.session.execute(
+            update(MessageRow)
+            .where(MessageRow.id == message_id)
+            .where(MessageRow.room_id == room_id)
+            .values(recalled_at=at)
+        )

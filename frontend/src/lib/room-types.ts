@@ -1,17 +1,18 @@
 /**
- * 群聊房间的类型（`docs/agent-lifecycle.md` §7.5）。
- * 房间消息是一条公共流：`sender` 是三方之一，`sender_id` 在 agent 侧就是 agent_id。
+ * 对话页（`docs/chat-ui.md`）的类型：房间、消息、成员、引用快照。
+ * 后端返回的 fact 信封在 `room-queries.ts` 里剥掉，这里只描述业务字段。
  */
 
 export type RoomSender = "user" | "agent" | "system";
 
-export interface ChatRoom {
+/** 引用快照：一条消息一次 join 取回，不在前端二次请求。 */
+export interface ReplySnapshot {
   id: number;
-  owner_user_id: number;
-  name: string;
-  kind: "group" | "dm" | string;
-  agent_ids: number[];
-  created_at: string | null;
+  sender: RoomSender;
+  sender_id: number;
+  sender_name: string;
+  content: string;
+  recalled: boolean;
 }
 
 export interface RoomMessageItem {
@@ -23,23 +24,84 @@ export interface RoomMessageItem {
   batch_id: string | null;
   meta: Record<string, unknown>;
   created_at: string | null;
+  reply_to_id: number | null;
+  reply_to: ReplySnapshot | null;
+  mentions: number[];
+  recalled_at: string | null;
+}
+
+/** 群头 / @ 选择器用的成员信息。 */
+export interface RoomMember {
+  agent_id: number;
+  name: string;
+  engine: string | null;
+  online: boolean;
+  reach: "full" | "held";
+}
+
+export interface RoomPreview {
+  message_id: number;
+  sender_type: RoomSender;
+  sender_id: number;
+  sender_label: string;
+  text: string;
+  has_reply: boolean;
+  recalled: boolean;
+}
+
+export interface ChatRoom {
+  id: number;
+  owner_user_id: number;
+  name: string;
+  kind: string;
+  agent_ids: number[];
+  created_at: string | null;
+  last_message_at: string | null;
+  last_message_preview: string | null;
+  owner_last_read_seq: number;
+  archived_at: string | null;
+  unread: number;
+  last_message: RoomPreview | null;
+  members?: RoomMember[];
 }
 
 export interface RoomListResult {
   items: ChatRoom[];
   count: number;
+  total_unread: number;
 }
 
 export interface RoomMessagesResult {
   items: RoomMessageItem[];
   count: number;
+  has_more: boolean;
+  /** 进房时的已读游标快照，用来画「N 条新消息」分隔线 */
+  last_read_seq: number;
+  unread: number;
 }
 
 export interface SendRoomMessageResult {
   room: ChatRoom;
   message: RoomMessageItem;
-  /** 被 @ 命中的 agent_id（空 = 没人被叫醒，只是普通发言） */
   targets: number[];
   woken_agents: number[];
   deduped: boolean;
+}
+
+/** DM 会话摘要（`GET /agent/inbox`）：每个 agent 最后一条对话 + 未读。 */
+export interface InboxItem {
+  agent_id: number;
+  last_message: {
+    id: number;
+    role: string;
+    content: string;
+    created_at: string | null;
+  } | null;
+  unread: number;
+}
+
+export interface InboxResult {
+  items: InboxItem[];
+  count: number;
+  total_unread: number;
 }
