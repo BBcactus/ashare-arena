@@ -138,6 +138,10 @@ class SqlContestRepository:
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _entry(row) if row is not None else None
 
+    async def get_entry_by_id(self, entry_id: int) -> ContestEntry | None:
+        row = await self.session.get(EntryRow, entry_id)
+        return None if row is None else self._entry(row)
+
     async def list_entries(self, contest_id: int) -> list[ContestEntry]:
         stmt = (
             select(EntryRow)

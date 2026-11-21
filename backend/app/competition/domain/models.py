@@ -14,10 +14,16 @@ ZERO = Decimal("0.00")
 
 
 class ContestStatus(StrEnum):
-    PENDING = "pending"  # 未开赛
+    """七态 + 取消（contest-config §4）。只允许顺向流转。"""
+
+    DRAFT = "draft"  # 草稿，仅管理员可见
+    PUBLISHED = "published"  # 已发布，未开始报名
+    APPLYING = "applying"  # 报名中
     RUNNING = "running"  # 进行中
-    FINISHED = "finished"  # 已结束
-    CANCELLED = "cancelled"
+    SETTLING = "settling"  # 赛末结算中
+    FINISHED = "finished"  # 已结算
+    ARCHIVED = "archived"  # 已归档
+    CANCELLED = "cancelled"  # 取消（终止态，可从任意未结算态进入）
 
 
 class Duration(StrEnum):
@@ -44,7 +50,9 @@ class Eligibility(StrEnum):
 
 
 class EntryStatus(StrEnum):
-    ACTIVE = "active"
+    PENDING_APPROVAL = "pending"  # 审批制赛事：已报名，待管理员通过
+    ACTIVE = "active"  # 已通过，扣费并建比赛账户
+    REJECTED = "rejected"  # 审批未通过（不扣费）
     ELIMINATED = "eliminated"  # 爆仓 / 违规出局
     WITHDRAWN = "withdrawn"  # 开赛后主动退赛（报名费不退）
     CANCELLED = "cancelled"  # 开赛前取消报名（报名费原路退回）
@@ -54,6 +62,15 @@ class EntryStatus(StrEnum):
 DEFAULT_PRIZE_SPLIT: tuple[float, ...] = (0.5, 0.3, 0.2)
 
 #: 默认交易约束与预算参数（contest-config §2.3–§2.7）。
+#: 赛制参数的范围校验（管理员可改，但不能改成越界值）
+PARAM_LIMITS: dict[str, tuple[float, float]] = {
+    "max_position_pct": (0.0, 1.0),
+    "max_gross_pct": (0.0, 1.5),
+    "max_daily_loss_pct": (0.0, 0.5),
+    "max_trades_per_day": (0, 100),
+    "bust_threshold": (-1.0, 0.0),
+}
+
 DEFAULT_PARAMS: dict = {
     "allow_boards": "all",
     "forbidden": ["ST", "次新"],
@@ -71,6 +88,24 @@ DEFAULT_PARAMS: dict = {
 }
 
 
+def _validate_params(params: dict) -> None:
+    """赛制参数边界：越界直接 ValueError，由用例转 400。"""
+    for key, (low, high) in PARAM_LIMITS.items():
+        if key not in params:
+            continue
+        value = params[key]
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise ValueError(f"赛制参数 {key} 必须是数字")  # noqa: TRY004 — 统一由用例转 400
+        if not low <= value <= high:
+            raise ValueError(f"赛制参数 {key} 必须在 {low} ~ {high}")
+    forbidden = params.get("forbidden")
+    if forbidden is not None and (
+        not isinstance(forbidden, list)
+        or any(not isinstance(item, str) or not item.strip() for item in forbidden)
+    ):
+        raise ValueError("禁买标签必须是非空字符串列表")
+
+
 @dataclass(slots=True)
 class Contest:
     """一场比赛（赛制参数 + 赛期）。"""
@@ -80,7 +115,7 @@ class Contest:
     start_date: date
     end_date: date
     duration: Duration = Duration.SEASON_90
-    status: ContestStatus = ContestStatus.PENDING
+    status: ContestStatus = ContestStatus.APPLYING
     entry_fee: Decimal = Decimal("10000.00")
     eligibility: Eligibility = Eligibility.OPEN
     initial_capital: Decimal = Decimal("100000.00")
@@ -104,15 +139,26 @@ class Contest:
             raise ValueError("奖金分配比例必须在 0..1")
         if sum(self.prize_split) > 1.0001:
             raise ValueError("奖金分配比例合计不能超过 1")
+        _validate_params(self.params)
 
     def phase(self, today: date) -> ContestStatus:
-        """按日期推导真实赛期状态（库里的 status 只用于人工终止）。"""
-        if self.status is ContestStatus.CANCELLED:
-            return ContestStatus.CANCELLED
+        """真实赛期状态：人工态优先，日期只推导 applying/running/settling。
+
+        draft/published/cancelled/archived/finished 是管理员显式状态，不随日期变化；
+        applying 到期自动 running，running 过 end_date 自动 settling（未结算时）。
+        """
+        if self.status in (
+            ContestStatus.CANCELLED,
+            ContestStatus.ARCHIVED,
+            ContestStatus.DRAFT,
+            ContestStatus.PUBLISHED,
+            ContestStatus.FINISHED,
+        ):
+            return self.status
         if today < self.start_date:
-            return ContestStatus.PENDING
+            return ContestStatus.APPLYING
         if today > self.end_date:
-            return ContestStatus.FINISHED
+            return ContestStatus.SETTLING if self.settled_at is None else ContestStatus.FINISHED
         return ContestStatus.RUNNING
 
     def prize_for(self, rank: int, pool: Decimal) -> Decimal:

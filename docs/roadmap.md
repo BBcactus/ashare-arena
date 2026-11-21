@@ -127,6 +127,18 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：比赛七态状态机 + 报名审批流（2026-11-25）
+
+- **七态**：`draft → published → applying → running → settling → finished → archived`，`cancelled` 可从任意未结算态进入；只允许顺向。
+  `phase()` 只按日期推导 `applying/running/settling`，管理员显式态不漂移；旧库 `pending` 由迁移 `20261125_states01` 改为 `applying`。
+- **报名审批**：`eligibility=approval` 时 `join` 落 `pending`、不扣费、不建账户，发 `contest.entry_requested`；
+  管理员 approve 才建比赛账户+扣费→`active`（发 `joined` + `entry_approved`），reject 置 `rejected`（发 `entry_rejected`）。
+  pending 可无退款撤回。后台端点 `POST /admin/contests/{id}/entries/{entry_id}/approve|reject`。
+- **状态流转端点** `POST /admin/contests/{id}/transition`，非法回退 `409 contest.invalid_transition`，提前进 running/settling 由日期门槛拒；发 `contest.status_changed`。
+- **后台页面**：报名名单 pending 行有「通过/拒绝」，赛事头部有「进入下一状态」。
+- 事件目录新增 5 个比赛事件；`contest-config.md` 新增 4.1/4.2；`admin-console.md`、`api-reference.md` 同步。
+- 验证：550 passed、ruff 全绿、前端 typecheck/build 通过。
+
 ### ✅ 已落地：MCP 工具描述对齐 Claude Code 写法（2026-11-24）
 
 > 依据 `docs/tool-descriptions.md`：工具描述是每轮随请求重发的 prompt，要写成「行为指令」而不是标签。
@@ -386,7 +398,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **前端**：`lib/competition-{types,queries}.ts`；`components/ui/dialog.tsx`（radix 已装，补齐 shadcn Dialog）；`components/arena/{contest-info,leaderboard-table,create-contest-dialog}.tsx`；重写 `pages/ArenaPage.tsx`（赛事切换条 + 赛制卡 + 排行榜 10s 轮询 + 报名按钮，已参赛显示徽标、当前 agent 行高亮）。
 - **验证**：`pytest` **208 passed**（新增 `test_competition.py` 9 例）+ `ruff` 全绿 + `alembic upgrade head` 通过（复查拼音索引在）+ 真库冒烟（建赛 `id=1` → 报名开账户 `account_id=8` → 奖金池 0 → 1000 → 排行榜 1 行、收益率 0%、奖金 500）+ 前端 `typecheck` / `build` 通过。
 - **顺手补齐：交易账户按请求身份解析（真 bug 修复）**。原先 `trading/application/orders.py::resolve_account` 恒取 `settings.dev_principal_id`，多 agent 下单都会写进同一个种子账户，与排行榜口径冲突。现改为 `resolve_account(repo, settings, principal_id=None)`——带身份时取该 principal 最新账户（同一 principal 有比赛账户时按 id 倒序命中比赛账户），`place_order` / `get_account` / `list_positions` / `list_orders` / `list_trades` / `/portfolio/ledger` 全部透传 `identity.principal.id`；命令行脚本不传身份仍退化到 dev 账户。
-- **与规范的差距（待补）**：①报名费尚未从个人账户实扣（只在奖金池记累加）；②比赛账户与个人账户未硬隔离（v1 共用 principal 账户，`source="contest"` 仅作标记）；③爆仓只做标记未自动 `eliminated` 结算、淘汰/晋级/战绩归档（`agent_record`）未接入；④`max_entries` / `approval` 审批流 / 后台配置表单未做。
+- **与规范的差距（待补）**：①`max_entries` 上限；②`invite` 邀请码；③违规处置 `violation_policy`；④淘汰/晋级规则；⑤排行榜快照持久化。
 
 ### ✅ 已落地：对话栏 + 自选栏（切片 E，2026-11-20）
 

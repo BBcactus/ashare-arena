@@ -69,7 +69,7 @@ class CreateContest:
                 start_date=start_date,
                 end_date=end,
                 duration=dur,
-                status=ContestStatus.PENDING,
+                status=ContestStatus.APPLYING,
                 entry_fee=entry_fee,
                 eligibility=Eligibility(eligibility),
                 initial_capital=initial_capital,
@@ -108,8 +108,16 @@ class UpdateContest:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         if contest.settled_at is not None:
             raise Conflict("已结算的赛事不可修改", code="contest.settled")
-        if contest.phase(trade_date_of(now_cn())) is not ContestStatus.PENDING:
-            raise Conflict("只有未开赛的赛事可以修改", code="contest.already_started")
+        # 名称/赛期/赛制参数赛前赛后都能改；费用与初始资金属于开赛前条款，开赛后锁死。
+        structural = any(
+            value is not None
+            for value in (start_date, entry_fee, eligibility, initial_capital, prize_split)
+        )
+        if structural and contest.phase(trade_date_of(now_cn())) is not ContestStatus.APPLYING:
+            raise Conflict(
+                "开赛后只能改名称/结束日期/赛制参数（费用与初始资金已锁定）",
+                code="contest.already_started",
+            )
 
         entries = await self.repo.count_entries(contest_id)
         if entries and (entry_fee is not None or initial_capital is not None):
@@ -119,36 +127,39 @@ class UpdateContest:
         if params:
             merged.update(params)
         try:
-            contest.name = (name or contest.name).strip()
-            contest.start_date = start_date or contest.start_date
-            contest.end_date = end_date or contest.end_date
-            if entry_fee is not None:
-                contest.entry_fee = entry_fee
-            if eligibility is not None:
-                contest.eligibility = Eligibility(eligibility)
-            if initial_capital is not None:
-                contest.initial_capital = initial_capital
-            if prize_split is not None:
-                contest.prize_split = list(prize_split)
-            contest.params = merged
-            # 重新跑一遍领域不变量（日期 / 奖金比例 / 初始资金）
-            Contest(
+            # 先构造候选对象跑领域不变量，校验通过才写回，避免校验失败留下半改状态
+            candidate = Contest(
                 id=contest.id,
-                name=contest.name,
-                start_date=contest.start_date,
-                end_date=contest.end_date,
+                name=(name or contest.name).strip(),
+                start_date=start_date or contest.start_date,
+                end_date=end_date or contest.end_date,
                 duration=contest.duration,
                 status=contest.status,
-                entry_fee=contest.entry_fee,
-                eligibility=contest.eligibility,
-                initial_capital=contest.initial_capital,
+                entry_fee=entry_fee if entry_fee is not None else contest.entry_fee,
+                eligibility=(
+                    Eligibility(eligibility) if eligibility is not None else contest.eligibility
+                ),
+                initial_capital=(
+                    initial_capital if initial_capital is not None else contest.initial_capital
+                ),
                 prize_pool=contest.prize_pool,
-                prize_split=contest.prize_split,
-                params=contest.params,
+                prize_split=(
+                    list(prize_split) if prize_split is not None else list(contest.prize_split)
+                ),
+                params=merged,
                 settled_at=contest.settled_at,
             )
         except ValueError as exc:
             raise InvalidArgument(str(exc)) from exc
+
+        contest.name = candidate.name
+        contest.start_date = candidate.start_date
+        contest.end_date = candidate.end_date
+        contest.entry_fee = candidate.entry_fee
+        contest.eligibility = candidate.eligibility
+        contest.initial_capital = candidate.initial_capital
+        contest.prize_split = candidate.prize_split
+        contest.params = candidate.params
         await self.repo.save_contest(contest)
         await self.repo.commit()
         return contest.to_payload(trade_date_of(now_cn()))
@@ -284,23 +295,48 @@ class JoinContest:
 
         phase = contest.phase(trade_date_of(now_cn()))
         if phase is ContestStatus.CANCELLED:
-            raise Conflict("赛事已取消")
-        if phase is ContestStatus.FINISHED:
-            raise Conflict("赛事已结束，无法报名")
-        if contest.eligibility is Eligibility.APPROVAL:
-            raise Forbidden("该赛事需审批，请联系管理员")
+            raise Conflict("赛事已取消", code="contest.cancelled")
+        if phase in (ContestStatus.FINISHED, ContestStatus.SETTLING, ContestStatus.ARCHIVED):
+            raise Conflict("赛事已结束，无法报名", code="contest.finished")
+        if phase is ContestStatus.DRAFT:
+            raise Conflict("赛事尚未发布", code="contest.not_published")
         if contest.eligibility is Eligibility.INVITE:
-            raise Forbidden("该赛事为邀请制")
+            raise Forbidden("该赛事为邀请制", code="contest.invite_only")
 
         existing = await self.repo.get_entry(contest_id, agent_id)
         if existing is not None:
-            raise Conflict("已报名该赛事")
+            raise Conflict("已报名该赛事", code="contest.entry_exists")
 
         agent = await self.directory.agent(agent_id)
         if agent is None:
             raise NotFound(f"agent {agent_id} 不存在", code="agent.not_found")
         if agent.status != "active":
             raise Forbidden(f"agent 当前状态为 {agent.status}，不能报名")
+
+        # 审批制：先落 pending，通过后才扣费、建比赛账户（contest-config §2.1）
+        if contest.eligibility is Eligibility.APPROVAL:
+            entry = await self.repo.create_entry(
+                ContestEntry(
+                    id=None,
+                    contest_id=contest_id,
+                    agent_id=agent_id,
+                    status=EntryStatus.PENDING_APPROVAL,
+                    reason="待管理员审批",
+                )
+            )
+            await self.repo.emit(
+                NewEvent(
+                    type="contest.entry_requested",
+                    subject_type="contest",
+                    subject_id=str(contest_id),
+                    payload={"contest_id": contest_id, "agent_id": agent_id},
+                    dedupe_key=f"entry_request:{contest_id}:{agent_id}",
+                    origin=f"agent:{agent_id}",
+                    as_of=now_cn(),
+                )
+            )
+            await self.repo.commit()
+            return entry.to_payload()
 
         account_id = await self.trading.ensure_account(
             agent.principal_id,
@@ -398,16 +434,17 @@ class CancelEntry:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
-        if contest.phase(trade_date_of(now_cn())) is not ContestStatus.PENDING:
+        if contest.phase(trade_date_of(now_cn())) is not ContestStatus.APPLYING:
             raise Conflict("开赛后不能取消报名，只能退赛", code="contest.already_started")
         entry = await self.repo.get_entry(contest_id, agent_id)
         if entry is None:
             raise NotFound("没有报名记录", code="contest.entry_not_found")
-        if entry.status is not EntryStatus.ACTIVE:
+        if entry.status not in (EntryStatus.ACTIVE, EntryStatus.PENDING_APPROVAL):
             raise Conflict("当前报名状态不可取消", code="contest.entry_not_active")
 
         fee = contest.entry_fee
-        if fee > 0 and entry.account_id is not None:
+        # pending 审批尚未扣费，取消不产生退款（contest-config §2.1）
+        if entry.status is EntryStatus.ACTIVE and fee > 0 and entry.account_id is not None:
             refunded = await self.trading.credit(
                 entry.account_id,
                 fee,
@@ -418,11 +455,13 @@ class CancelEntry:
             if not refunded:
                 raise Conflict("报名费退款失败，取消未生效", code="contest.refund_failed")
 
+        was_active = entry.status is EntryStatus.ACTIVE
         entry.status = EntryStatus.CANCELLED
-        entry.reason = "开赛前取消报名"
+        entry.reason = "开赛前取消报名" if was_active else "审批前撤回报名"
         await self.repo.save_entry(entry)
-        contest.prize_pool = max(ZERO, (contest.prize_pool - fee).quantize(Decimal("0.01")))
-        await self.repo.save_contest(contest)
+        if was_active:
+            contest.prize_pool = max(ZERO, (contest.prize_pool - fee).quantize(Decimal("0.01")))
+            await self.repo.save_contest(contest)
         await self.repo.emit(
             NewEvent(
                 type="contest.entry_cancelled",
@@ -480,6 +519,188 @@ class WithdrawContest:
         )
         await self.repo.commit()
         return entry.to_payload()
+
+
+class ApproveEntry:
+    """审批通过：扣报名费 → 建/绑比赛账户 → 置 active → 进奖金池（contest-config §2.1）。"""
+
+    def __init__(
+        self,
+        repo: ContestRepositoryPort,
+        directory: AgentDirectoryPort,
+        trading: TradingAccountPort,
+    ) -> None:
+        self.repo = repo
+        self.directory = directory
+        self.trading = trading
+
+    async def execute(self, *, contest_id: int, entry_id: int) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        entry = await self.repo.get_entry_by_id(entry_id)
+        if entry is None or entry.contest_id != contest_id:
+            raise NotFound(f"报名 {entry_id} 不存在", code="contest.entry_not_found")
+        if entry.status is not EntryStatus.PENDING_APPROVAL:
+            raise Conflict("该报名不在待审批状态", code="contest.entry_not_pending")
+        if contest.phase(trade_date_of(now_cn())) is not ContestStatus.APPLYING:
+            raise Conflict("赛事已开始，不能再审批报名", code="contest.already_started")
+
+        agent = await self.directory.agent(entry.agent_id)
+        if agent is None:
+            raise NotFound(f"agent {entry.agent_id} 不存在", code="agent.not_found")
+        account_id = await self.trading.ensure_account(
+            agent.principal_id,
+            contest.initial_capital,
+            agent_id=entry.agent_id,
+            contest_id=contest_id,
+        )
+        fee = contest.entry_fee
+        if fee > 0 and not await self.trading.charge(
+            account_id,
+            fee,
+            note=f"contest:{contest_id}:entry",
+            dedupe_key=f"contest:{contest_id}:entry:{entry.agent_id}",
+            ledger_type="contest_entry",
+        ):
+            raise Conflict(
+                f"账户可用资金不足 {fee}，不能通过审批",
+                code="contest.insufficient_funds",
+            )
+
+        entry.status = EntryStatus.ACTIVE
+        entry.account_id = account_id
+        entry.reason = "审批通过"
+        await self.repo.save_entry(entry)
+        contest.prize_pool = (contest.prize_pool + fee).quantize(Decimal("0.01"))
+        await self.repo.save_contest(contest)
+        await self.repo.emit(
+            NewEvent(
+                type="contest.joined",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                payload={
+                    "contest_id": contest_id,
+                    "agent_id": entry.agent_id,
+                    "account_id": account_id,
+                    "entry_fee": str(fee),
+                },
+                dedupe_key=f"entry:{contest_id}:{entry.agent_id}",
+                origin="rule",
+                as_of=now_cn(),
+            )
+        )
+        await self.repo.emit(
+            NewEvent(
+                type="contest.entry_approved",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                payload={
+                    "contest_id": contest_id,
+                    "agent_id": entry.agent_id,
+                    "entry_id": entry.id,
+                },
+                dedupe_key=f"entry_approve:{contest_id}:{entry.agent_id}",
+                origin="rule",
+                as_of=now_cn(),
+            )
+        )
+        await self.repo.commit()
+        return entry.to_payload()
+
+
+class RejectEntry:
+    """审批拒绝：不改账户、不扣费，只落状态与理由。"""
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int, entry_id: int, reason: str = "") -> dict:
+        entry = await self.repo.get_entry_by_id(entry_id)
+        if entry is None or entry.contest_id != contest_id:
+            raise NotFound(f"报名 {entry_id} 不存在", code="contest.entry_not_found")
+        if entry.status is not EntryStatus.PENDING_APPROVAL:
+            raise Conflict("该报名不在待审批状态", code="contest.entry_not_pending")
+        entry.status = EntryStatus.REJECTED
+        entry.reason = reason or "审批未通过"
+        await self.repo.save_entry(entry)
+        await self.repo.emit(
+            NewEvent(
+                type="contest.entry_rejected",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                payload={"contest_id": contest_id, "agent_id": entry.agent_id, "reason": entry.reason},
+                dedupe_key=f"entry_reject:{contest_id}:{entry.agent_id}",
+                origin="rule",
+                as_of=now_cn(),
+            )
+        )
+        await self.repo.commit()
+        return entry.to_payload()
+
+
+#: 七态只允许顺向；cancelled 可从任意未结算态进入（admin-console §3.1）。
+ALLOWED_TRANSITIONS: dict[ContestStatus, set[ContestStatus]] = {
+    ContestStatus.DRAFT: {ContestStatus.PUBLISHED},
+    ContestStatus.PUBLISHED: {ContestStatus.APPLYING},
+    ContestStatus.APPLYING: {ContestStatus.RUNNING},
+    ContestStatus.RUNNING: {ContestStatus.SETTLING},
+    ContestStatus.SETTLING: {ContestStatus.FINISHED},
+    ContestStatus.FINISHED: {ContestStatus.ARCHIVED},
+    ContestStatus.ARCHIVED: set(),
+    ContestStatus.CANCELLED: set(),
+}
+
+
+class TransitionContest:
+    """管理员状态流转：只允许顺向 + 取消；日期闸门挡住提前开赛/结算。"""
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(
+        self, *, contest_id: int, target: ContestStatus | str, reason: str = ""
+    ) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        to = ContestStatus(target)
+        current = contest.status
+        if to is ContestStatus.CANCELLED:
+            if current in (ContestStatus.FINISHED, ContestStatus.ARCHIVED, ContestStatus.CANCELLED):
+                raise Conflict("已结束/已归档/已取消的赛事不能取消", code="contest.invalid_transition")
+        elif to not in ALLOWED_TRANSITIONS.get(current, set()):
+            raise Conflict(
+                f"不允许从 {current.value} 流转到 {to.value}",
+                code="contest.invalid_transition",
+            )
+
+        today = trade_date_of(now_cn())
+        if to is ContestStatus.RUNNING and today < contest.start_date:
+            raise Conflict("未到开赛日，不能置为进行中", code="contest.not_started")
+        if to is ContestStatus.SETTLING and today <= contest.end_date:
+            raise Conflict("未到赛末，不能置为结算中", code="contest.not_ended")
+
+        contest.status = to
+        await self.repo.save_contest(contest)
+        await self.repo.emit(
+            NewEvent(
+                type="contest.status_changed",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                payload={
+                    "contest_id": contest_id,
+                    "from": current.value,
+                    "to": to.value,
+                    "reason": reason,
+                },
+                dedupe_key=f"contest:{contest_id}:status:{to.value}",
+                origin="admin",
+                as_of=now_cn(),
+            )
+        )
+        await self.repo.commit()
+        return {**contest.to_payload(today), "previous_status": current.value}
 
 
 def _bust_metrics(contest: Contest, snapshot) -> tuple[Decimal, bool]:
@@ -622,7 +843,10 @@ class SettleContest:
                 "as_of": at.isoformat(),
             }
         # 赛末才结算（contest-config §4）：提前结算会冻结奖金，且 settled_at 不可逆。
-        if stored.phase(trade_date_of(at)) is not ContestStatus.FINISHED:
+        if stored.phase(trade_date_of(at)) not in (
+            ContestStatus.SETTLING,
+            ContestStatus.FINISHED,
+        ):
             raise Conflict(
                 f"赛事未结束（{stored.start_date} ~ {stored.end_date}），不能结算",
                 code="contest.not_finished",

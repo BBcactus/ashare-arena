@@ -149,7 +149,17 @@ async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         message = payload.get("message") or response.text
         raise ArenaError(f"HTTP {response.status_code}: {message}", code=code)
     data = payload.get("data")
-    return data if isinstance(data, dict) else {"fact": data}
+    if not isinstance(data, dict):
+        return {"fact": data, "gap": None, "evidence": f"REST {method} {path}", "as_of": None}
+    if "fact" in data:
+        return data
+    # 多数 REST 用例直接返回业务对象（items/…），这里统一成 MCP 契约
+    return {
+        "fact": data,
+        "gap": None,
+        "evidence": f"REST {method} {path}",
+        "as_of": data.get("as_of"),
+    }
 
 
 def _gap(exc: Exception) -> dict[str, Any]:
@@ -314,21 +324,21 @@ async def quote_get(
 
 
 @server.tool(
-    description="K 线。period 合法值：1m/5m/15m/30m/60m/day/week/month，默认 day。"
-    "limit 默认 60，越大越慢。日线是不复权原价，前复权只作 adj_* 派生列。"
-    "返回：fact.items[]，每行 time/open/high/low/close/volume/amount。"
-    "失败：空 items 表示该周期无数据，换周期或减少 limit，不要改代码重试。"
+    description="K 线。period 只有 1d/1w/1m 三种（默认 1d），count 默认 100、上限 2000。"
+    "返回不复权原价，前复权只作 adj_* 派生列；返回 fact.items[]，"
+    "每行 time/open/high/low/close/volume/amount。空 items 表示该周期无数据，"
+    "换周期或减少 count，不要换代码硬试。"
 )
 async def kline_get(
     code: Annotated[str, Field(description="6 位股票代码，如 600000")],
     period: Annotated[
-        str, Field(description="1m/5m/15m/30m/60m/day/week/month，默认 day")
-    ] = "day",
-    limit: Annotated[int, Field(description="最多几根，默认 60", ge=1, le=500)] = 60,
+        str, Field(description="1d 日线 / 1w 周线 / 1m 月线，默认 1d")
+    ] = "1d",
+    count: Annotated[int, Field(description="最多几根，默认 100", ge=1, le=2000)] = 100,
 ) -> dict[str, Any]:
     try:
         return await _request(
-            "GET", f"/api/v1/market/kline/{code}", params={"period": period, "limit": limit}
+            "GET", f"/api/v1/market/kline/{code}", params={"period": period, "count": count}
         )
     except ArenaError as exc:
         return _gap(exc)
@@ -654,12 +664,13 @@ async def event_list(
         data = await _request("GET", "/api/v1/events", params=params)
     except ArenaError as exc:
         return _gap(exc)
-    events = data.get("events") or []
+    fact = data.get("fact") or {}
+    events = fact.get("events") or []
     return {
-        "fact": {"items": events, "count": data.get("count", len(events))},
+        "fact": {"items": events, "count": fact.get("count", len(events))},
         "gap": None if events else "该条件下没有事件｜下一步：放宽 types 或去掉 subject_id",
         "evidence": "事件中枢持久化事件流（倒序最新在前）",
-        "as_of": data.get("as_of"),
+        "as_of": fact.get("as_of"),
     }
 
 
@@ -717,9 +728,10 @@ async def contest_me(
 
 
 @server.tool(
-    description="报名参赛：报名费从你绑定的比赛账户扣，钱不够会拒。"
-    "何时用：确认赛期与费用后；开赛前可 contest_cancel 全额退，开赛后只能 withdraw（不退费）。"
-    "返回：fact.entry_id/status=active/account_id。"
+    description="报名参赛。开放赛：立即扣报名费、建比赛账户，返回 active；"
+    "审批制：返回 status=pending，不扣费不建账户，等管理员在后台通过（会收到 contest.entry_approved）。"
+    "何时用：确认赛期与费用后；报名期结束前。pending 或 active 都可 contest_cancel（active 全额退）。"
+    "返回：fact.entry_id/status/account_id（pending 时 account_id=null）。"
     "失败：contest.insufficient_funds 先 account_query；重复报名 409 不要重试。"
 )
 async def contest_join(

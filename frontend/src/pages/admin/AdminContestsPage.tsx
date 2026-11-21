@@ -31,12 +31,16 @@ import {
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  approveAdminEntry,
   cancelAdminContest,
   createAdminContest,
   listAdminContestEntries,
   listAdminContests,
+  rejectAdminEntry,
   settleAdminContest,
+  transitionAdminContest,
   updateAdminContest,
+  type AdminContestEntry,
   type AdminContestInput,
 } from "@/lib/admin-api";
 import type {
@@ -45,15 +49,104 @@ import type {
   ContestEligibility,
   ContestStatus,
 } from "@/lib/competition-types";
+import type { ContestParams } from "@/lib/competition-types";
 import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const STATUS_LABEL: Record<ContestStatus, string> = {
-  pending: "未开始",
+  draft: "草稿",
+  published: "已发布",
+  applying: "报名中",
   running: "进行中",
+  settling: "结算中",
   finished: "已结束",
+  archived: "已归档",
   cancelled: "已取消",
 };
+
+interface ParamDraft {
+  position: string;
+  gross: string;
+  loss: string;
+  trades: string;
+  bust: string;
+  forbidden: string;
+}
+
+const DEFAULT_PARAMS_DRAFT: ParamDraft = {
+  position: "20",
+  gross: "100",
+  loss: "5",
+  trades: "5",
+  bust: "-90",
+  forbidden: "ST, 次新",
+};
+
+function draftFromParams(params: ContestParams): ParamDraft {
+  return {
+    position: String((params.max_position_pct ?? 0.2) * 100),
+    gross: String((params.max_gross_pct ?? 1) * 100),
+    loss: String((params.max_daily_loss_pct ?? 0.05) * 100),
+    trades: String(params.max_trades_per_day ?? 5),
+    bust: String((params.bust_threshold ?? -0.9) * 100),
+    forbidden: (params.forbidden ?? []).join(", "),
+  };
+}
+
+function payloadFromDraft(draft: ParamDraft): ContestParams {
+  return {
+    max_position_pct: Number(draft.position) / 100,
+    max_gross_pct: Number(draft.gross) / 100,
+    max_daily_loss_pct: Number(draft.loss) / 100,
+    max_trades_per_day: Number(draft.trades),
+    bust_threshold: Number(draft.bust) / 100,
+    forbidden: draft.forbidden
+      .split(/[,，\s]+/)
+      .map((item) => item.trim())
+      .filter(Boolean),
+  };
+}
+
+function ParamFields({
+  value,
+  onChange,
+}: {
+  value: ParamDraft;
+  onChange: (next: ParamDraft) => void;
+}) {
+  const set = (key: keyof ParamDraft) => (event: React.ChangeEvent<HTMLInputElement>) =>
+    onChange({ ...value, [key]: event.target.value });
+  return (
+    <div className="space-y-3 rounded-md border p-3">
+      <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <Label htmlFor="param-position">单票上限 %</Label>
+          <Input id="param-position" inputMode="decimal" value={value.position} onChange={set("position")} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="param-gross">总仓位 %</Label>
+          <Input id="param-gross" inputMode="decimal" value={value.gross} onChange={set("gross")} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="param-loss">日亏上限 %</Label>
+          <Input id="param-loss" inputMode="decimal" value={value.loss} onChange={set("loss")} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="param-trades">日交易次数</Label>
+          <Input id="param-trades" inputMode="numeric" value={value.trades} onChange={set("trades")} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="param-bust">爆仓线 %</Label>
+          <Input id="param-bust" inputMode="decimal" value={value.bust} onChange={set("bust")} />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="param-forbidden">禁买</Label>
+          <Input id="param-forbidden" value={value.forbidden} onChange={set("forbidden")} />
+        </div>
+      </div>
+    </div>
+  );
+}
 
 const DURATION_OPTIONS: { value: ContestDuration; label: string }[] = [
   { value: "sprint_30", label: "30 天" },
@@ -105,6 +198,7 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
   const [capital, setCapital] = useState("100000");
   const [fee, setFee] = useState("0");
   const [eligibility, setEligibility] = useState<ContestEligibility>("open");
+  const [params, setParams] = useState<ParamDraft>(DEFAULT_PARAMS_DRAFT);
   const mutation = useMutation({ mutationFn: createAdminContest });
 
   const submit = () => {
@@ -115,6 +209,7 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
       initial_capital: Number(capital),
       entry_fee: Number(fee),
       eligibility,
+      params: payloadFromDraft(params),
     };
     mutation.mutate(input, {
       onSuccess: () => {
@@ -180,6 +275,10 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
             />
           </div>
           <div className="space-y-1.5">
+            <Label>赛制条件</Label>
+            <ParamFields value={params} onChange={setParams} />
+          </div>
+          <div className="space-y-1.5">
             <Label htmlFor="contest-fee">报名费</Label>
             <Input
               id="contest-fee"
@@ -220,13 +319,16 @@ function EditContestDialog({ contest }: { contest: Contest }) {
   const [name, setName] = useState(contest.name);
   const [endDate, setEndDate] = useState(contest.end_date);
   const [fee, setFee] = useState(contest.entry_fee);
+  const [params, setParams] = useState<ParamDraft>(draftFromParams(contest.params));
+  const feeLocked = contest.status !== "applying";
   const qc = useQueryClient();
   const mutation = useMutation({
     mutationFn: () =>
       updateAdminContest(contest.id, {
         name: name.trim(),
         end_date: endDate,
-        entry_fee: Number(fee),
+        entry_fee: feeLocked ? undefined : Number(fee),
+        params: payloadFromDraft(params),
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["admin", "contests"] });
@@ -237,7 +339,11 @@ function EditContestDialog({ contest }: { contest: Contest }) {
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button size="sm" variant="outline" disabled={contest.status !== "pending"}>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={Boolean(contest.settled_at) || contest.status === "cancelled"}
+        >
           编辑
         </Button>
       </DialogTrigger>
@@ -265,11 +371,16 @@ function EditContestDialog({ contest }: { contest: Contest }) {
             />
           </div>
           <div className="space-y-1.5">
+            <Label>赛制条件</Label>
+            <ParamFields value={params} onChange={setParams} />
+          </div>
+          <div className="space-y-1.5">
             <Label htmlFor="edit-fee">报名费</Label>
             <Input
               id="edit-fee"
               inputMode="numeric"
               value={fee}
+              disabled={feeLocked}
               onChange={(e) => setFee(e.target.value)}
             />
           </div>
@@ -293,11 +404,31 @@ function EditContestDialog({ contest }: { contest: Contest }) {
 }
 
 function EntriesCard({ contestId }: { contestId: number }) {
+  const qc = useQueryClient();
   const query = useQuery({
     queryKey: ["admin", "contest-entries", contestId],
     queryFn: () => listAdminContestEntries(contestId),
   });
   const items = query.data?.items ?? [];
+  const [rejecting, setRejecting] = useState<AdminContestEntry | null>(null);
+  const [reason, setReason] = useState("");
+
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ["admin", "contest-entries", contestId] });
+    void qc.invalidateQueries({ queryKey: ["admin", "contests"] });
+  };
+  const approve = useMutation({
+    mutationFn: (entry: AdminContestEntry) => approveAdminEntry(contestId, entry.id),
+    onSuccess: refresh,
+  });
+  const reject = useMutation({
+    mutationFn: () => rejectAdminEntry(contestId, rejecting!.id, reason.trim()),
+    onSuccess: () => {
+      setRejecting(null);
+      setReason("");
+      refresh();
+    },
+  });
 
   return (
     <Card>
@@ -317,6 +448,7 @@ function EntriesCard({ contestId }: { contestId: number }) {
                 <TableHead>账户</TableHead>
                 <TableHead>状态</TableHead>
                 <TableHead>报名时间</TableHead>
+                <TableHead />
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -330,15 +462,71 @@ function EntriesCard({ contestId }: { contestId: number }) {
                   <TableCell className="text-muted-foreground">
                     {entry.joined_at ?? "—"}
                   </TableCell>
+                  <TableCell className="text-right">
+                    {entry.status === "pending" ? (
+                      <div className="flex justify-end gap-2">
+                        <Button
+                          size="sm"
+                          disabled={approve.isPending}
+                          onClick={() => approve.mutate(entry)}
+                        >
+                          通过
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setRejecting(entry)}
+                        >
+                          拒绝
+                        </Button>
+                      </div>
+                    ) : null}
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>
           </Table>
         )}
       </CardContent>
+      <Dialog open={rejecting !== null} onOpenChange={(open) => !open && setRejecting(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>拒绝 #{rejecting?.agent_id} 的报名</DialogTitle>
+          </DialogHeader>
+          <Input
+            value={reason}
+            onChange={(event) => setReason(event.target.value)}
+            placeholder="填原因，agent 会收到通知"
+          />
+          {reject.error ? (
+            <p className="text-sm text-destructive">{(reject.error as Error).message}</p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRejecting(null)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={reject.isPending || !reason.trim()}
+              onClick={() => reject.mutate()}
+            >
+              {reject.isPending ? "提交中…" : "确认拒绝"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </Card>
   );
 }
+
+const NEXT_STATUS: Partial<Record<ContestStatus, ContestStatus>> = {
+  draft: "published",
+  published: "applying",
+  applying: "running",
+  running: "settling",
+  settling: "finished",
+  finished: "archived",
+};
 
 export function AdminContestsPage() {
   const qc = useQueryClient();
@@ -362,6 +550,14 @@ export function AdminContestsPage() {
       void qc.invalidateQueries({ queryKey: ["admin", "contests"] });
       setCancelOpen(false);
       setReason("");
+    },
+  });
+  const advance = useMutation({
+    mutationFn: (status: ContestStatus) =>
+      transitionAdminContest(selected!.id, status),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["admin", "contests"] });
+      void qc.invalidateQueries({ queryKey: ["contests"] });
     },
   });
   const settle = useMutation({
@@ -444,6 +640,16 @@ export function AdminContestsPage() {
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
+                    {NEXT_STATUS[selected.status] ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={advance.isPending}
+                        onClick={() => advance.mutate(NEXT_STATUS[selected.status]!)}
+                      >
+                        进入{STATUS_LABEL[NEXT_STATUS[selected.status]!]}
+                      </Button>
+                    ) : null}
                     <EditContestDialog contest={selected} />
                     {selected.status !== "cancelled" &&
                     selected.status !== "finished" ? (

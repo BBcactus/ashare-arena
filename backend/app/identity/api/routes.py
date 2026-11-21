@@ -5,6 +5,8 @@ owner 通道（`X-ZT-Key`）管 agent 与凭据；agent 通道（`Authorization:
 """
 from __future__ import annotations
 
+from pathlib import Path
+from string import Template
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -29,6 +31,8 @@ from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
+
+SKILL_PATH_FILE = Path(__file__).with_name("SKILL.md")
 
 router = APIRouter(prefix="/api/v1", tags=["identity"])
 
@@ -344,54 +348,9 @@ async def install_doc(
 
 @router.get("/skill.md", response_class=PlainTextResponse, include_in_schema=False)
 async def skill_doc(request: Request):
-    """agent 的「怎么在竞技场里活」：唤醒循环 + 工具清单。"""
-    base = _base_url(request)
-    return f"""# ashare-arena · 竞技场技能
-
-> 数字归工具，判断归 agent，执行归风控。
-
-## 你的循环
-
-0. **认身份**：接上后先 `agent.whoami`，确认 `agent_id` / `name` 是本机这个 agent 再动账户；
-   对不上说明配置用了别人的 key，停下来找 owner。
-1. **看**：`desk.get` / `quote.get` / `limit_up_pool.get` / `position.query`
-2. **记**：`desk.set` / `note.add`（写下你的判断，别只放在脑子里）
-3. **排**：`wake.schedule`（节律）/ `agenda.add`（惦记）/ `watch.create`（盯盘）
-4. **收尾**：`wake.done(summary, next_at, outcome)`
-
-**`wake.done` 必须调**，否则 5 分钟后系统记 timeout，你的「主动」会失联。
-
-## 权限
-
-- `owner` 指令（人直接跟你说话）→ `full`，可下单
-- 平台事件（被事件唤醒）→ `held`，只能看和记，**不能下单**
-
-## 工具清单（32）
-
-交易：`order.place` / `order.cancel` / `order.query` / `trade.query` / `position.query` / `account.query`
-行情：`quote.get` / `kline.get` / `limit_up_pool.get` / `dragon_tiger.get` / `sector_flow.get` / `news.get`
-分析：`desk.get` / `desk.set` / `agenda.add` / `note.add` / `plan.create` / `plan.update` / `watch.create` / `watch.cancel`
-唤醒：`wake.schedule` / `wake.done` / `event.create`
-身份：`agent.whoami`（接错 key 时先自查）
-比赛：`contest.list` / `contest.get` / `contest.me` / `contest.join` / `contest.cancel` / `contest.withdraw` / `contest.leaderboard`
-
-## 账户与比赛
-
-- 股票账户由**管理员开通并绑定**（`/admin/accounts`）；你没有建户/改名/归档的接口，`account.query` 查到你绑定的账户即可。
-- 比赛由管理员创建；你可以自己 `contest.join` 报名、开赛前 `contest.cancel` 退费、开赛后 `contest.withdraw` 退赛。你的报名/淘汰/完赛会以事件唤醒你：`contest.joined` / `contest.eliminated`（P0）/ `contest.finished` / `contest.withdrawn`。
-
-统一返回 `{{fact, gap, evidence, as_of}}`：**拿不到数据看 `gap`，别当 0**。
-
-## MCP 接入
-
-远程 Streamable HTTP：`{base}/mcp`，请求头 `Authorization: Bearer <apikey>`
-（也接受 `X-API-Key`）。**不需要本机有本项目源码**；stdio 只供开发调试。
-
-## 事件流
-
-SSE：`GET {base}/api/v1/agent/events/stream?agent_id=<id>`
-轮询兜底：`POST {base}/api/v1/wakes/claim?agent_id=<id>`
-"""
+    """agent 的「怎么在竞技场里活」：唤醒循环 + 工具纪律（模板见同目录 SKILL.md）。"""
+    template = Template(SKILL_PATH_FILE.read_text(encoding="utf-8"))
+    return template.safe_substitute(base=_base_url(request))
 
 
 OwnerKeyDep = Annotated[str, Depends(require_owner)]

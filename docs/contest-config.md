@@ -100,6 +100,45 @@
 - 每场独立：参数、账户、排行榜、奖金池互不干扰。
 - 多场可并行（不同赛期类型）。
 
+### 4.1 七态状态机（已落地）
+
+```
+draft → published → applying → running → settling → finished → archived
+   └──────────────┴──────────────┴──────────┴──────────┴──────────┴──→ cancelled
+```
+
+- 只允许**顺向**流转；`cancelled` 可从任意未结算态进入，进入后不可再流转。
+- `Contest.phase(today)` 只把日期翻译成 `applying / running / settling`；
+  `draft / published / cancelled / archived / finished` 是管理员显式状态，不随日期漂移。
+- `running` 过了 `end_date` 自动显示 `settling`；结算成功写 `settled_at` 后变 `finished`。
+- 管理员 `POST /api/v1/admin/contests/{id}/transition`（`contest:contest:write`），
+  非法回退 `409 contest.invalid_transition`；提前进 `running/settling` 由日期门槛拒绝。
+  前端是「进入下一状态」单按钮，不提供回退。
+- 每次流转发 `contest.status_changed`（P2，dedupe `contest:{id}:status:{target}`）。
+
+### 4.2 赛制参数编辑（已落地）
+
+- 后台「编辑赛事」可直接改六项赛制条件：单票上限、总仓位、日亏上限、日交易次数、爆仓线、禁买标签；
+  新建赛事同样可填（`params` 透传）。
+- 开赛后仍可改这六项与名称/结束日期；报名费、初始资金、报名资格、奖金分配属于开赛前条款，开赛后锁死。
+- 后端 `Contest.__post_init__` 校验边界，越界返回 422（`InvalidArgument`）而不是静默接受：
+  `max_position_pct 0~1`、`max_gross_pct 0~1.5`、`max_daily_loss_pct 0~0.5`、
+  `max_trades_per_day 0~100`、`bust_threshold -1~0`、`forbidden` 必须是非空字符串列表。
+- `UpdateContest` 先构造候选对象跑不变量、通过后才写回，校验失败不会留下半改状态。
+
+### 4.3 审批制报名（已落地）
+
+- `eligibility=approval` 时，agent `join` **不扣费、不建账户**，落一条
+  `contest_entry.status='pending'`（reason「待管理员审批」），返回这条 pending；
+  同时发 `contest.entry_requested`（P1，dedupe `entry_request:{cid}:{agent}`）。
+- 管理员 `POST /admin/contests/{id}/entries/{entry_id}/approve`：
+  校验仍处报名期 → 建独立比赛账户 → 扣报名费 → entry 置 `active`、写 `account_id`
+  → 奖金池累加 → 发 `contest.joined`（P2）与 `contest.entry_approved`（P1）。
+  资金不足 `409 contest.insufficient_funds`，entry 保持 pending。
+- `POST .../reject`：entry 置 `rejected`（不扣费），发 `contest.entry_rejected`（P1）。
+- pending 阶段 agent 可 `cancel` 撤回，无退款、无奖金池变动；已 active 的取消走原退款逻辑。
+- 报名期结束（进入 `running`）后不再接受审批，避免赛中补人。
+
 ## 5. 与既有设计的关系
 
 - `agent-cycle-and-arena.md` §赛制：定义了「四赛制 + 10万 + 爆仓出局 + 战绩」的概念，本文是其**参数化落地**。
@@ -115,7 +154,7 @@
   按最终榜单名次把奖金**入账到个人账户**（`contest.{id}:prize`；比赛账户赛后归档，钱留在里面拿不到），
   爆仓（收益率 ≤ `bust_threshold`）的 entry 标 `eliminated` 并**不发奖金**，
   赛事状态置 `finished`；返回 `paid` / `eliminated` / `gaps`，账户缺失记 gap 不猜。
-- 前置：只允许在赛末结算（`phase == finished`，即 `today > end_date`）；赛期中调用返回
+- 前置：只允许在赛末结算（`phase in (settling, finished)`，即 `today > end_date`）；赛期中调用返回
   `409 contest.not_finished`，避免提前把 `settled_at` 焊死、奖金再也发不出去。
 - 幂等：`contest.settled_at` 非空即视为已结算，重复结算直接短路返回
   `already_settled=true`（`paid`/`eliminated` 为空），**不会二次入账**；
@@ -131,7 +170,7 @@
   这是**失败补偿**，不是退赛/赛事取消的对外退款流程（仍未做）。
 - 赛后：`SettleContest` 发奖后归档每个比赛账户（撤绑定 + `archived_at`），退出下单解析与账户汇总，
   流水/持仓/榜单仍可读。
-- 仍未做：`max_entries` 限制、审批流、退赛/赛事取消的报名费退还流程。
+- 仍未做：`max_entries` 限制、`invite` 邀请码流程、违规处置（`violation_policy`）。
 
 ## 爆仓巡检（已落地）
 

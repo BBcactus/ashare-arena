@@ -36,6 +36,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["app*"]
 
+[tool.setuptools.package-data]
+"app.identity.api" = ["SKILL.md"]
+
 [tool.mypy]
 python_version = "3.12"
 explicit_package_bases = true

@@ -262,6 +262,7 @@ export function deleteAdminAccount(accountId: number) {
 
 export interface AdminContestInput {
   name: string;
+  params?: import("@/lib/competition-types").ContestParams;
   start_date: string;
   end_date?: string;
   duration: ContestDuration;
@@ -324,4 +325,31 @@ export function settleAdminContest(contestId: number) {
     settled_at: string;
     already_settled?: boolean;
   }>("POST", `/admin/contests/${contestId}/settle`);
+}
+
+export function approveAdminEntry(contestId: number, entryId: number) {
+  return adminRequest<AdminContestEntry>(
+    "POST",
+    `/admin/contests/${contestId}/entries/${entryId}/approve`
+  );
+}
+
+export function rejectAdminEntry(contestId: number, entryId: number, reason: string) {
+  return adminRequest<AdminContestEntry>(
+    "POST",
+    `/admin/contests/${contestId}/entries/${entryId}/reject`,
+    { reason }
+  );
+}
+
+export function transitionAdminContest(
+  contestId: number,
+  status: ContestStatus,
+  reason = ""
+) {
+  return adminRequest<Contest & { previous_status: string }>(
+    "POST",
+    `/admin/contests/${contestId}/transition`,
+    { status, reason }
+  );
 }

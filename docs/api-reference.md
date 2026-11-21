@@ -242,20 +242,23 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 | GET | `/contests?status=&limit=` | 赛事列表（含 `entries` 报名数，limit ≤200） |
 | GET | `/contests/{id}` | 赛事详情（赛制参数全量） |
 | GET | `/contests/{id}/me` | 当前 agent 的报名状态 `{contest_id,agent_id,status}`（未报名 `status=null`） |
-| POST | `/contests/{id}/join` | 报名（审批/邀请制 403、已结束 409、重复报名 409；按赛事初始资金开比赛专用账户，落审计 `contest.join`，发 `contest.joined`） |
+| POST | `/contests/{id}/join` | 报名。`open`：扣费+开比赛专用账户→`active`，发 `contest.joined`；`approval`：落 `pending`、不扣费，发 `contest.entry_requested` 等管理员审批；`invite` 403、已结束 409、重复报名 409 |
 | POST | `/contests/{id}/cancel` | 开赛前取消报名：报名费原路退回、奖金池扣回、状态 `cancelled`（开赛后 409 `contest.already_started`） |
 | POST | `/contests/{id}/withdraw` | 开赛后主动退赛：状态 `withdrawn`、报名费不退（仅 running） |
 | GET | `/contests/{id}/leaderboard?limit=` | 排行榜 `{contest,items,count,updated_at,gaps}`（收益率降序、爆仓标记、前三奖金预览） |
 
-**建赛/改赛/取消赛/结算/报名名单全部在管理后台**（Cookie 会话 + `contest:manage`）：
+**建赛/改赛/状态流转/报名审批/取消赛/结算/报名名单全部在管理后台**（Cookie 会话 + `contest:contest:read|write`、`contest:settle:write`）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/admin/contests?status=&limit=` | 赛事列表（同用户侧，供 `/admin/contests` 页） |
 | POST | `/admin/contests` | 建赛 `{name,start_date,duration,end_date?,entry_fee?,eligibility?,initial_capital?,prize_split?,params?}`（审计 `admin.contest.create`） |
 | GET | `/admin/contests/{id}` | 赛事详情 |
-| PATCH | `/admin/contests/{id}` | 改赛（仅未开赛；已有报名不可改报名费/初始资金；审计 `admin.contest.update`） |
-| GET | `/admin/contests/{id}/entries` | 报名名单 |
+| PATCH | `/admin/contests/{id}` | 改赛：名称/结束日期/`params` 六项赛制条件开赛后仍可改；报名费/初始资金/资格/奖金分配仅报名期可改（已有报名锁费用）；审计 `admin.contest.update` |
+| GET | `/admin/contests/{id}/entries` | 报名名单（含 `pending/active/rejected/...`） |
+| POST | `/admin/contests/{id}/transition` | 七态顺向流转 `{status,reason?}`（`draft→published→applying→running→settling→finished→archived`，取消可随时进；非法回退 409 `contest.invalid_transition`；发 `contest.status_changed`） |
+| POST | `/admin/contests/{id}/entries/{entry_id}/approve` | 审批通过：建账户、扣报名费、`pending→active`、发 `contest.joined`+`contest.entry_approved` |
+| POST | `/admin/contests/{id}/entries/{entry_id}/reject` | 审批拒绝 `{reason}`：`pending→rejected`，不扣费，发 `contest.entry_rejected` |
 | POST | `/admin/contests/{id}/cancel` | 取消赛事：所有 active 报名退费、奖金池清零、状态 `cancelled`、发 `contest.cancelled` |
 | POST | `/admin/contests/{id}/settle` | 赛末结算：按榜单发奖、爆仓标 `eliminated`、赛事置 `finished`，返回 `{paid,eliminated,gaps,settled_at,already_settled}`；重复调用短路不发奖 |
 

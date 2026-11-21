@@ -91,7 +91,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.1 比赛管理（competition）
 
-> **已落地（2026-11-21）**：`/admin/contests` 页面 + `/api/v1/admin/contests` 已提供列表、创建、编辑（仅未开赛）、报名名单、取消赛事（全员退费）、结算。读用 `contest:contest:read`，写用 `contest:contest:write`，结算用 `contest:settle:write`。当前状态机是 `pending / running / finished / cancelled`（按日期推导 phase），下表里的 draft/applying 等七态与报名审批流仍是规划。
+> **已落地（2026-11-25）**：`/admin/contests` 页面 + `/api/v1/admin/contests` 已提供列表、创建、编辑（仅报名期）、**七态顺向流转**（`draft→published→applying→running→settling→finished→archived`，取消随时可进）、**报名审批**（通过=建账户+扣费、拒绝=不扣费）、报名名单、取消赛事（全员退费）、结算。读用 `contest:contest:read`，写用 `contest:contest:write`，结算用 `contest:settle:write`。未做：`invite` 邀请码、`max_entries` 上限、违规处置。
 
 状态机：`draft → published → applying → running → settling → finished → archived`，**只允许顺向流转**，回退需 `super_admin` + reason。
 

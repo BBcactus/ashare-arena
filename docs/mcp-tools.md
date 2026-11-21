@@ -44,14 +44,14 @@
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
 | 7 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of |
-| 8 | `kline_get` | code, period, limit | items[]（time/open/high/low/close/volume/amount） |
+| 8 | `kline_get` | code, period, count | fact.bars[]（trade_date/open/high/low/close/volume） |
 | 9 | `limit_up_pool_get` | — | date/count/max_board/items[]（code/name/board/streak） |
 | 10 | `dragon_tiger_get` | date? | date/items[]（code/name/reason/buy_amount/sell_amount/net_amount） |
 | 11 | `sector_flow_get` | — | items[]（name/change_pct/net_inflow/main_inflow） |
 | 12 | `news_get` | limit | items[]（title/published_at/source/url） |
 
 参数边界：
-- `kline_get.period`：`1m|5m|15m|30m|60m|day|week|month`，默认 `day`；`limit` 1–500，默认 60。日线为**不复权原价**，前复权只作 `adj_*` 派生列。
+- `kline_get.period`：只有 `1d|1w|1m`，默认 `1d`；`count` 1–2000，默认 100。返回**不复权原价**，前复权只作 `adj_*` 派生列。
 - `limit_up_pool_get`：15:05 前返回上一交易日最终版；盘中不要当今日数据。
 - `dragon_tiger_get`：16:00 后当日榜才最终。
 - `news_get`：只能取最近 N 条，不能翻页。
@@ -90,7 +90,7 @@
 | 26 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
 | 27 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
 | 28 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
-| 29 | `contest_join` | contest_id | 报名；从绑定的比赛账户扣报名费 |
+| 29 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
 | 30 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
 | 31 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖 |
 | 32 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |

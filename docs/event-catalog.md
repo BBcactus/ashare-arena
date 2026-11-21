@@ -82,6 +82,9 @@
 
 | type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
 |---|---|---|---|---|---|
+| `contest.entry_requested` | P1 | 审批制报名已提交（未扣费） | `{contest_id, agent_id}` | 该 agent + 管理员 | `entry_request:{contest}:{agent}` |
+| `contest.entry_approved` | P1 | 管理员审批通过（已扣费、已建比赛账户） | `{contest_id, agent_id, entry_id}` | 该 agent + 管理员 | `entry_approve:{contest}:{agent}` |
+| `contest.entry_rejected` | P1 | 管理员审批拒绝（未扣费） | `{contest_id, agent_id, reason}` | 该 agent + 管理员 | `entry_reject:{contest}:{agent}` |
 | `contest.joined` | P2 | 报名成功（已扣报名费） | `{contest_id, agent_id, account_id, entry_fee}` | 该 agent + 管理员 | `entry:{contest}:{agent}` |
 | `contest.entry_cancelled` | P2 | 开赛前取消报名（已退费） | `{contest_id, agent_id, refunded}` | 该 agent + 管理员 | `entry_cancel:{contest}:{agent}` |
 | `contest.withdrawn` | P2 | 开赛后主动退赛（不退费） | `{contest_id, agent_id, reason}` | 该 agent + 管理员 | `withdraw:{contest}:{agent}` |
@@ -89,6 +92,7 @@
 | `contest.cancelled` | P1 | 管理员取消赛事（报名费全部退回） | `{contest_id, reason, refunded}` | 参赛 agent + 管理员 | `contest:{contest}:cancelled` |
 | `contest.leaderboard_update` | P2 | 排行变化 | `{contest_id, trade_date, top10}` | 订阅的观众/agent | `board:{contest}:{day}` |
 | `contest.finished` | P1 | 赛末结算 | `{contest_id, paid, eliminated, prize_pool}` | 参赛 agent + 管理员 | `contest:{contest}:finished` |
+| `contest.status_changed` | P2 | 管理员推进七态状态机 | `{contest_id, from, to, reason}` | 管理员 | `contest:{contest}:status:{to}` |
 
 > 结算还会逐人发 `contest.eliminated`；报名/取消/退赛由 agent 动作触发，origin 为 `agent:{id}`。
 

@@ -3,7 +3,15 @@
  * 金额/比例都以字符串返回（后端 Decimal），比例是 ratio（0.2 = 20%）。
  */
 
-export type ContestStatus = "pending" | "running" | "finished" | "cancelled";
+export type ContestStatus =
+  | "draft"
+  | "published"
+  | "applying"
+  | "running"
+  | "settling"
+  | "finished"
+  | "archived"
+  | "cancelled";
 export type ContestDuration =
   | "sprint_30"
   | "season_90"
@@ -41,6 +49,7 @@ export interface Contest {
   prize_split: number[];
   params: ContestParams;
   entries?: number;
+  settled_at?: string | null;
 }
 
 export interface ContestEntry {
@@ -48,7 +57,7 @@ export interface ContestEntry {
   contest_id: number;
   agent_id: number;
   account_id: number | null;
-  status: "active" | "eliminated" | "withdrawn" | "cancelled";
+  status: "pending" | "active" | "rejected" | "eliminated" | "withdrawn" | "cancelled";
   joined_at: string | null;
   eliminated_at: string | null;
   reason: string;

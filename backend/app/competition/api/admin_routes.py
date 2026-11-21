@@ -12,12 +12,15 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from app.competition.application.contests import (
+    ApproveEntry,
     CancelContest,
     CreateContest,
     GetContest,
     ListContests,
     ListEntries,
+    RejectEntry,
     SettleContest,
+    TransitionContest,
     UpdateContest,
 )
 from app.competition.domain.models import ContestStatus, Duration, Eligibility
@@ -63,6 +66,11 @@ class ContestPatch(BaseModel):
 
 
 class ReasonBody(BaseModel):
+    reason: str = ""
+
+
+class TransitionBody(BaseModel):
+    status: ContestStatus
     reason: str = ""
 
 
@@ -208,6 +216,83 @@ async def admin_settle_contest(contest_id: int, request: Request, admin: AdminSe
                 subject_id=str(contest_id),
                 result="ok",
                 detail={"paid": result["paid"], "eliminated": result["eliminated"]},
+            ),
+        )
+        await session.commit()
+    return api_ok(result)
+
+
+@router.post("/contests/{contest_id}/transition")
+async def admin_transition_contest(
+    contest_id: int, body: TransitionBody, request: Request, admin: AdminWriteDep
+):
+    async with session_scope() as session:
+        result = await TransitionContest(SqlContestRepository(session)).execute(
+            contest_id=contest_id, target=body.status, reason=body.reason
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.contest.transition",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                result="success",
+                detail={"to": body.status.value, "reason": body.reason},
+            ),
+        )
+        await session.commit()
+    return api_ok(result)
+
+
+@router.post("/contests/{contest_id}/entries/{entry_id}/approve")
+async def admin_approve_entry(
+    contest_id: int, entry_id: int, request: Request, admin: AdminWriteDep
+):
+    async with session_scope() as session:
+        result = await ApproveEntry(
+            SqlContestRepository(session), SqlAgentDirectory(), _trading(request)
+        ).execute(contest_id=contest_id, entry_id=entry_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.contest.entry_approve",
+                subject_type="contest_entry",
+                subject_id=str(entry_id),
+                result="success",
+                detail={"contest_id": contest_id, "agent_id": result.get("agent_id")},
+            ),
+        )
+        await session.commit()
+    return api_ok(result)
+
+
+@router.post("/contests/{contest_id}/entries/{entry_id}/reject")
+async def admin_reject_entry(
+    contest_id: int,
+    entry_id: int,
+    request: Request,
+    admin: AdminWriteDep,
+    body: ReasonBody | None = None,
+):
+    reason = body.reason if body else ""
+    async with session_scope() as session:
+        result = await RejectEntry(SqlContestRepository(session)).execute(
+            contest_id=contest_id, entry_id=entry_id, reason=reason
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.contest.entry_reject",
+                subject_type="contest_entry",
+                subject_id=str(entry_id),
+                result="success",
+                detail={"contest_id": contest_id, "reason": reason},
             ),
         )
         await session.commit()

@@ -102,6 +102,7 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
   const [woken, setWoken] = useState<number[]>([]);
   const [manageOpen, setManageOpen] = useState(false);
+  const [dissolveOpen, setDissolveOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const draftKey = `chat:draft:room:${roomId}`;
   const readSentFor = useRef<string>("");
@@ -292,9 +293,7 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 className="gap-2 text-xs text-destructive focus:text-destructive"
-                onSelect={() => {
-                  dissolve.mutate(roomId, { onSuccess: () => onDissolved?.() });
-                }}
+                onSelect={() => setDissolveOpen(true)}
               >
                 <XCircle className="size-3.5" />
                 解散群
@@ -451,6 +450,44 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
                 <Loader2 className="size-4 animate-spin" />
               ) : null}
               完成
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={dissolveOpen} onOpenChange={setDissolveOpen}>
+        <DialogContent className="sm:max-w-sm" aria-describedby={undefined}>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <XCircle className="size-4 text-destructive" />
+              解散「{room?.name ?? "群聊"}」
+            </DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            群会从所有人的列表里消失，历史消息保留但不再可见。
+          </p>
+          {dissolve.isError ? (
+            <p className="text-xs text-destructive">{(dissolve.error as Error).message}</p>
+          ) : null}
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => setDissolveOpen(false)}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={dissolve.isPending}
+              onClick={() =>
+                dissolve.mutate(roomId, {
+                  onSuccess: () => {
+                    setDissolveOpen(false);
+                    onDissolved?.();
+                  },
+                })
+              }
+            >
+              {dissolve.isPending ? <Loader2 className="size-4 animate-spin" /> : null}
+              解散
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from app.competition.application.contests import (
+    ApproveEntry,
     CancelContest,
     CancelEntry,
     CreateContest,
@@ -22,8 +23,10 @@ from app.competition.application.contests import (
     GetMyEntry,
     JoinContest,
     ListContests,
+    RejectEntry,
     ScanContestBusts,
     SettleContest,
+    TransitionContest,
     UpdateContest,
     WithdrawContest,
 )
@@ -85,6 +88,9 @@ class FakeContestRepo:
             if entry.contest_id == contest_id and entry.agent_id == agent_id:
                 return entry
         return None
+
+    async def get_entry_by_id(self, entry_id: int) -> ContestEntry | None:
+        return self.entries.get(entry_id)
 
     async def list_entries(self, contest_id: int) -> list[ContestEntry]:
         return [e for e in self.entries.values() if e.contest_id == contest_id]
@@ -256,9 +262,9 @@ async def test_contest_phase_and_prize_for() -> None:
         end_date=date(2027, 1, 1),
         prize_pool=Decimal("100000.00"),
     )
-    assert contest.phase(today) is ContestStatus.PENDING
+    assert contest.phase(today) is ContestStatus.APPLYING
     assert contest.phase(date(2026, 12, 5)) is ContestStatus.RUNNING
-    assert contest.phase(date(2027, 2, 1)) is ContestStatus.FINISHED
+    assert contest.phase(date(2027, 2, 1)) is ContestStatus.SETTLING
     assert contest.prize_for(1, Decimal("100000.00")) == Decimal("50000.00")
     assert contest.prize_for(3, Decimal("100000.00")) == Decimal("20000.00")
     assert contest.prize_for(4, Decimal("100000.00")) == Decimal("0.00")
@@ -309,8 +315,9 @@ async def test_join_rejects_when_eligibility_or_status_blocks() -> None:
     opened = await _make_contest(repo)
     join = JoinContest(repo, FakeDirectory(), trading)
 
-    with pytest.raises(Forbidden, match="审批"):
-        await join.execute(contest_id=approval["id"], agent_id=1)
+    pending = await join.execute(contest_id=approval["id"], agent_id=1)
+    assert pending["status"] == EntryStatus.PENDING_APPROVAL.value
+    assert trading.charged == []
     with pytest.raises(Forbidden, match="邀请制"):
         await join.execute(contest_id=invite["id"], agent_id=1)
     with pytest.raises(Forbidden, match="paused"):
@@ -625,7 +632,7 @@ async def test_settle_rejects_running_contest() -> None:
         await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
 
     assert repo.contests[cid].settled_at is None
-    assert repo.contests[cid].status is ContestStatus.PENDING
+    assert repo.contests[cid].status is ContestStatus.APPLYING
     assert trading.credited == []
 
 
@@ -734,8 +741,16 @@ async def test_update_contest_only_before_start() -> None:
     assert out["entry_fee"] == "500.00"
 
     running = await _make_contest(repo)
-    with pytest.raises(Conflict, match="只有未开赛的赛事可以修改"):
-        await UpdateContest(repo).execute(contest_id=running["id"], name="改不了")
+    # 开赛后：名称/结束日期/赛制参数可改，费用与初始资金锁死
+    renamed = await UpdateContest(repo).execute(
+        contest_id=running["id"], name="赛季中改名", params={"max_position_pct": 0.3}
+    )
+    assert renamed["name"] == "赛季中改名"
+    assert renamed["params"]["max_position_pct"] == 0.3
+    with pytest.raises(Conflict, match="开赛后只能改名称"):
+        await UpdateContest(repo).execute(
+            contest_id=running["id"], entry_fee=Decimal("100.00")
+        )
 
 
 async def test_cancel_contest_refunds_all_active_entries() -> None:
@@ -754,3 +769,86 @@ async def test_cancel_contest_refunds_all_active_entries() -> None:
     assert repo.contests[cid].prize_pool == Decimal(0)
     assert {e.status for e in repo.entries.values()} == {EntryStatus.CANCELLED}
     assert [e.type for e in repo.emitted].count("contest.cancelled") == 1
+
+
+async def test_approval_contest_join_is_pending_then_approve_charges() -> None:
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(
+        repo,
+        eligibility=Eligibility.APPROVAL,
+        start_date=date.today() + timedelta(days=1),
+        entry_fee=Decimal("1000.00"),
+    )
+    joined = await JoinContest(repo, FakeDirectory(), trading).execute(
+        contest_id=created["id"], agent_id=1
+    )
+    assert joined["status"] == EntryStatus.PENDING_APPROVAL.value
+    assert joined["account_id"] is None
+    assert trading.charged == []
+    assert repo.contests[created["id"]].prize_pool == Decimal(0)
+
+    approved = await ApproveEntry(repo, FakeDirectory(), trading).execute(
+        contest_id=created["id"], entry_id=joined["id"]
+    )
+    assert approved["status"] == EntryStatus.ACTIVE.value
+    assert approved["account_id"] == 111
+    assert trading.charged == [
+        (111, Decimal("1000.00"), f"contest:{created['id']}:entry")
+    ]
+    assert repo.contests[created["id"]].prize_pool == Decimal("1000.00")
+    assert any(e.type == "contest.joined" for e in repo.emitted)
+
+    with pytest.raises(Conflict, match="待审批"):
+        await ApproveEntry(repo, FakeDirectory(), trading).execute(
+            contest_id=created["id"], entry_id=joined["id"]
+        )
+
+
+async def test_reject_entry_leaves_money_untouched() -> None:
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, eligibility=Eligibility.APPROVAL)
+    joined = await JoinContest(repo, FakeDirectory(), trading).execute(
+        contest_id=created["id"], agent_id=1
+    )
+    rejected = await RejectEntry(repo).execute(
+        contest_id=created["id"], entry_id=joined["id"], reason="资金不足"
+    )
+    assert rejected["status"] == EntryStatus.REJECTED.value
+    assert trading.charged == []
+    assert any(e.type == "contest.entry_rejected" for e in repo.emitted)
+
+
+async def test_transition_only_forward_and_date_gated() -> None:
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)  # start=today → 展示 running，库存 applying
+    cid = created["id"]
+    transition = TransitionContest(repo)
+    out = await transition.execute(contest_id=cid, target=ContestStatus.RUNNING)
+    assert out["status"] == ContestStatus.RUNNING.value
+    assert out["previous_status"] == ContestStatus.APPLYING.value
+
+    with pytest.raises(Conflict, match="不允许"):
+        await transition.execute(contest_id=cid, target=ContestStatus.APPLYING)
+    with pytest.raises(Conflict, match="未到赛末"):
+        await transition.execute(contest_id=cid, target=ContestStatus.SETTLING)
+    cancelled = await transition.execute(
+        contest_id=cid, target=ContestStatus.CANCELLED, reason="人数不足"
+    )
+    assert cancelled["status"] == ContestStatus.CANCELLED.value
+    with pytest.raises(Conflict, match="不允许"):
+        await transition.execute(contest_id=cid, target=ContestStatus.RUNNING)
+
+
+async def test_update_params_rejects_out_of_range() -> None:
+    repo = FakeContestRepo()
+    created = await _make_contest(repo, start_date=date.today() + timedelta(days=1))
+    with pytest.raises(InvalidArgument, match="max_position_pct"):
+        await UpdateContest(repo).execute(
+            contest_id=created["id"], params={"max_position_pct": 1.5}
+        )
+    with pytest.raises(InvalidArgument, match="bust_threshold"):
+        await UpdateContest(repo).execute(
+            contest_id=created["id"], params={"bust_threshold": -1.2}
+        )
