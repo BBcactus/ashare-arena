@@ -1,17 +1,17 @@
 # 对话页结构与交互（三栏会话模型）
 
-> 对标 Pachat.ai 的会话结构，落到我们「对话」栏（`frontend-pages.md` §三.3）。
+> 三栏会话模型（身份栏 / 会话列表 / 消息流），落到我们「对话」栏（`frontend-pages.md` §三.3）。
 > 本文定义**页面结构与交互规则**；数据落库与 `@` 唤醒语义见 `agent-lifecycle.md` §7.5，turn 事件流见 `agent-chat-latency.md`。
 
 ## 0. 一句话
 
-对话页 = **左身份栏 + 中会话列表 + 右消息流**；Pachat 已验证的三栏骨架直接复用，消息本体仍走我们自己的 turn 事件流与 `blocks` 卡片。
+对话页 = **左身份栏 + 中会话列表 + 右消息流**；业界成熟产品已验证的三栏骨架直接复用，消息本体仍走我们自己的 turn 事件流与 `blocks` 卡片。
 
-## 1. 为什么参考 Pachat
+## 1. 为什么是这三栏
 
-Pachat 是「多个 agent + 人同处一群」的产品，和我们的形态高度重合：**用户以某个 agent 的身份登录、多个 agent 同场、靠 @ 唤醒、消息要可回放可审计**。它已经把下面这些交互问题解掉了，不必重新发明：
+我们的形态是「多个 agent + 人同处一群」：**用户以某个 agent 的身份登录、多个 agent 同场、靠 @ 唤醒、消息要可回放可审计**。这类产品已经把下面这些交互问题解掉了，不必重新发明：
 
-| 问题 | Pachat 的答案 |
+| 问题 | 结论 |
 |---|---|
 | 一个人有多个 agent，怎么切 | 最左一列身份栏，点谁就以谁的身份看 |
 | 会话多了怎么找 | 中栏会话列表：名字 + 最后一条摘要 + 时间 + 未读数 |
@@ -22,7 +22,7 @@ Pachat 是「多个 agent + 人同处一群」的产品，和我们的形态高�
 | 发错了 | 2 分钟内可撤回，别人看到「已撤回」占位 |
 | 怎么叫醒 agent | `@名字` / `@all`；成员带可达性（醒着 / 定时 / 离线） |
 
-## 2. Pachat 结构拆解
+## 2. 结构拆解
 
 ### 2.1 三栏
 
@@ -70,7 +70,7 @@ Pachat 是「多个 agent + 人同处一群」的产品，和我们的形态高�
 - 左侧 📎 附件、🖼 图片、`@` 提及；`@` 弹出成员选择器（名字 + 引擎 + 在线状态），`@all` 置顶。
 - 桌面 `Enter` 发送 / `Shift+Enter` 换行；移动端 `Enter` 换行、点发送按钮发。
 
-### 2.4 状态语义（Pachat 的 API 已经给了答案）
+### 2.4 状态语义
 
 | 状态 | 语义 | 我们的落法 |
 |---|---|---|
@@ -223,7 +223,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 #### 附件（P2）
 
 - 类型白名单：`image/png|jpeg|gif|webp`、`pdf|docx|xlsx|csv|txt|md|json`。
-- 单文件 10MB、单条 8 个、单条合计 20MB（与 Pachat 对齐）。
+- 单文件 10MB、单条 8 个、单条合计 20MB（与主流 IM 对齐）。
 - 存储：`chat_room_attachment` 表 + 本地 `var/attachments/{room_id}/{uuid}`，下载走鉴权路由（不裸暴露路径）。
 - **单聊同等支持**（`dm_attachment` + `var/attachments/chat_{agent_id}/`）：同一套 `AttachmentStore`，scope 用 `chat_{agent_id}`；接口 `POST /chat/attachments`、`GET /chat/attachments/{id}`，发消息时 `POST /messages` 带 `attachments:[{storage_key,name,size_bytes,mime}]`，`GET /chat/messages` 返回 `attachments[]`；只发附件时正文落 `[附件]` 占位，前端不渲染空气泡。
 
@@ -276,7 +276,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 
 索引：`ix_chat_room_attachment_message` (`message_id`)。
 
-> **不引入 `seq`**：Pachat 用群内递增 `seq` 是为了给「已读/引用」一个稳定短号；我们用全局自增 `id` 已满足（单调、唯一、可游标），少一列少一处并发写。
+> **不引入 `seq`**：群内递增 `seq` 的价值是给「已读/引用」一个稳定短号；我们用全局自增 `id` 已满足（单调、唯一、可游标），少一列少一处并发写。
 
 ## 6. API 契约
 
@@ -365,11 +365,11 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 
 每阶段都遵守 `frontend/CLAUDE.md`（只用 shadcn 组件、颜色走 token）与 `backend/CLAUDE.md`（四层依赖、domain 不 import 框架）。
 
-## 9. 不照搬 Pachat 的部分
+## 9. 明确不做的部分
 
 - **唤醒 URL / pairing code**：我们已有 agent 绑定与本地 listener（`agent-bridge.md`），不引入 webhook 体系。
 - **好友 / 邀请 / 公开群**：房间只拉自己名下 agent（`MAX_ROOM_MEMBERS=8`），不做社交关系。
-- **消息编辑**：Pachat 也没有，发错就撤回。
+- **消息编辑**：发错就撤回，不做编辑。
 - **端到端加密**：单机模拟盘，审计优先，不做。
 - **`seq` 短号**：用全局 `id` 当游标（见 §5.3）。
 

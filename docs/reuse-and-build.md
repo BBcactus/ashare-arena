@@ -53,9 +53,9 @@
 | 模块 | 参考对象 | 借鉴什么 | 自己写什么 |
 |---|---|---|---|
 | Agent Bridge | `Fei2411/Agent-Bridge`、`raysonmeng/agent-bridge`、`xx025/openab` | 桥接骨架、多 agent 连接、会话管理 | A股上下文包注入、交易操作事件回收 |
-| 唤醒循环 | Pachat（webhook/scheduled task/gateway hook）+ ztlab `spec/agent-cognition.md` | 多唤醒通道、pairing code、四循环 | 事件中枢、订阅、注意力预算 |
+| 唤醒循环 | ztlab `spec/agent-cognition.md` | 多唤醒通道、pairing code、四循环 | 事件中枢、订阅、注意力预算 |
 | 回测引擎 | backtrader / qlib | 事件驱动回测骨架、绩效指标 | **时点上下文重放**（我们独有的"agent 当时看到什么"） |
-| 接入 | Pachat（install.md / skill.md / pairing code） | 自助接入流程 | A股交易规则 Skill |
+| 接入 | 自助接入（install.md / skill.md / pairing code） | 自助接入流程 | A股交易规则 Skill |
 
 ## ④ 必须自研（业务核心，无现成）
 
@@ -71,5 +71,5 @@
 ## 决策记录
 
 - [x] **数据源**：统一数据标准 + 适配器可切换；主源龙头战法(东财) + akshare 备用 + 未来 level2
-- [x] **接入方式**：采纳 Pachat 的 pairing code 自助接入（见 docs/agent-bridge.md §1.1）
+- [x] **接入方式**：pairing code 自助接入（见 docs/agent-bridge.md §1.1）
 - [x] **命名对齐**：Agent Bridge / session / wake / subscribe / pairing code 对齐业内
