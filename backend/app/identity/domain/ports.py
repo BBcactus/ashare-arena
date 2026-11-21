@@ -7,6 +7,7 @@ from typing import Protocol
 from app.identity.domain.models import (
     Agent,
     ApiKey,
+    Mandate,
     PairingCode,
     Principal,
     PrincipalSession,
@@ -45,6 +46,27 @@ class IdentityRepositoryPort(Protocol):
     async def list_agents(self) -> list[Agent]: ...
 
     async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]: ...
+
+    async def update_agent_profile(
+        self,
+        agent_id: int,
+        *,
+        name: str | None = None,
+        role: str | None = None,
+        mandate: Mandate | None = None,
+    ) -> Agent | None:
+        """改展示信息 / mandate（`None` = 不动该项）。"""
+        ...
+
+    async def set_agent_engine(
+        self, agent_id: int, engine: str | None, bound_at: datetime | None
+    ) -> Agent | None:
+        """绑定 / 解绑执行端（`engine=None` = 解绑）。"""
+        ...
+
+    async def set_agent_status(self, agent_id: int, status: str) -> Agent | None:
+        """改状态（`disabled` = 软删）。"""
+        ...
 
     # -- 用户账号（前端登录） ----------------------------------------------
 
@@ -97,6 +119,7 @@ class IdentityRepositoryPort(Protocol):
         agent_id: int | None,
         code_hash: str,
         expires_at: datetime,
+        engine: str | None = None,
     ) -> PairingCode: ...
 
     async def get_pairing_by_hash(self, code_hash: str) -> PairingCode | None: ...

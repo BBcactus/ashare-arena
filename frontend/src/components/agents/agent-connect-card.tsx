@@ -44,7 +44,11 @@ function PairingTab({ agentId }: { agentId: number }) {
   return (
     <div className="space-y-3">
       <div className="flex items-center gap-2">
-        <Button size="sm" onClick={() => issue.mutate()} disabled={issue.isPending}>
+        <Button
+          size="sm"
+          onClick={() => issue.mutate(undefined)}
+          disabled={issue.isPending}
+        >
           <Link2 />
           {issue.isPending ? "生成中…" : "生成配对码"}
         </Button>

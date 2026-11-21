@@ -37,6 +37,9 @@ EVENT_SEVERITY: dict[str, int] = {
     "agent.note_created": int(Severity.P2),
     "agent.idle": int(Severity.P2),
     "agent.wake_done": int(Severity.P2),
+    # 生命周期：解绑（换引擎）/ 删除，定向给该 agent 的 listener 做本地清理
+    "agent.unbound": int(Severity.P1),
+    "agent.deleted": int(Severity.P0),
     # schedule（节律）
     "schedule.open": int(Severity.P1),
     "schedule.pre_plan": int(Severity.P1),

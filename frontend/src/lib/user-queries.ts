@@ -8,6 +8,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/lib/auth-storage";
 import {
   createMyAgent,
+  deleteMyAgent,
   fetchConnect,
   fetchMe,
   fetchMyAgents,
@@ -15,7 +16,11 @@ import {
   issueMyKey,
   issuePairingCode,
   revokeMyKey,
+  unbindMyAgent,
+  updateMyAgent,
+  type AgentEngine,
   type MyAgent,
+  type UpdateMyAgentInput,
 } from "@/lib/user-auth";
 
 export function useSession() {
@@ -87,9 +92,54 @@ export function useAgentConnect(agentId: number | null) {
   });
 }
 
-export function useIssuePairingCode(agentId: number | null) {
+function useInvalidateAgents() {
+  const qc = useQueryClient();
+  return () => {
+    void qc.invalidateQueries({ queryKey: ["user", "agents"] });
+    void qc.invalidateQueries({ queryKey: ["user", "me"] });
+    void qc.invalidateQueries({ queryKey: ["user", "apikeys"] });
+  };
+}
+
+/** 改名 / 改 mandate：只改传了的字段，记忆与历史不动。 */
+export function useUpdateMyAgent() {
+  const invalidate = useInvalidateAgents();
   return useMutation({
-    mutationFn: () => issuePairingCode(agentId as number),
+    mutationFn: ({
+      agentId,
+      input,
+    }: {
+      agentId: number;
+      input: UpdateMyAgentInput;
+    }) => updateMyAgent(agentId, input),
+    onSuccess: invalidate,
+  });
+}
+
+/** 解绑引擎：吊销旧凭据，之后要重新配对才能接回任何 listener。 */
+export function useUnbindMyAgent() {
+  const invalidate = useInvalidateAgents();
+  return useMutation({
+    mutationFn: (agentId: number) => unbindMyAgent(agentId),
+    onSuccess: invalidate,
+  });
+}
+
+/** 删除 agent（软删）：listener 收到 `agent.deleted` 会清本机目录并退出。 */
+export function useDeleteMyAgent() {
+  const invalidate = useInvalidateAgents();
+  return useMutation({
+    mutationFn: (agentId: number) => deleteMyAgent(agentId),
+    onSuccess: invalidate,
+  });
+}
+
+export function useIssuePairingCode(agentId: number | null) {
+  const invalidate = useInvalidateAgents();
+  return useMutation({
+    mutationFn: (engine?: AgentEngine) =>
+      issuePairingCode(agentId as number, 24, engine),
+    onSuccess: invalidate,
   });
 }
 

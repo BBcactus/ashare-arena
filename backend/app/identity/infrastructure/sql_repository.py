@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.identity.domain.models import (
     AccessLevel,
     Agent,
+    AgentEngine,
     AgentStatus,
     ApiKey,
     ApiKeyStatus,
@@ -68,6 +69,8 @@ def _agent(row: AgentRow) -> Agent:
         auto_level=AutoLevel(row.auto_level),
         autoexec_enabled=bool(row.autoexec_enabled),
         memory_namespace=row.memory_namespace,
+        engine=AgentEngine.parse(row.engine),
+        engine_bound_at=row.engine_bound_at,
         owner_user_id=row.owner_user_id,
         playbook_id=row.playbook_id,
         created_at=row.created_at,
@@ -108,6 +111,7 @@ def _pairing(row: PairingCodeRow) -> PairingCode:
         code_hash=row.code_hash,
         expires_at=row.expires_at,
         used_at=row.used_at,
+        engine=AgentEngine.parse(row.engine),
         created_at=row.created_at,
     )
 
@@ -266,6 +270,50 @@ class SqlIdentityRepository:
         ).scalars()
         return [_agent(r) for r in rows]
 
+    async def _update_agent_row(self, agent_id: int, values: dict[str, object]) -> Agent | None:
+        if values:
+            await self.session.execute(
+                update(AgentRow).where(AgentRow.id == agent_id).values(**values)
+            )
+            await self.session.flush()
+        row = (
+            await self.session.execute(select(AgentRow).where(AgentRow.id == agent_id))
+        ).scalars().first()
+        return _agent(row) if row is not None else None
+
+    async def update_agent_profile(
+        self,
+        agent_id: int,
+        *,
+        name: str | None = None,
+        role: str | None = None,
+        mandate: Mandate | None = None,
+    ) -> Agent | None:
+        values: dict[str, object] = {}
+        if name is not None:
+            values["name"] = name
+        if role is not None:
+            values["role"] = role
+        if mandate is not None:
+            values.update(
+                capital=float(mandate.capital),
+                max_position_pct=float(mandate.max_position_pct),
+                max_gross_pct=float(mandate.max_gross_pct),
+                max_daily_loss_pct=float(mandate.max_daily_loss_pct),
+                max_trades_per_day=mandate.max_trades_per_day,
+            )
+        return await self._update_agent_row(agent_id, values)
+
+    async def set_agent_engine(
+        self, agent_id: int, engine: str | None, bound_at: datetime | None
+    ) -> Agent | None:
+        return await self._update_agent_row(
+            agent_id, {"engine": engine, "engine_bound_at": bound_at}
+        )
+
+    async def set_agent_status(self, agent_id: int, status: str) -> Agent | None:
+        return await self._update_agent_row(agent_id, {"status": status})
+
     # -- 用户账号（前端登录） ----------------------------------------------
 
     async def create_user_account(
@@ -376,11 +424,13 @@ class SqlIdentityRepository:
         agent_id: int | None,
         code_hash: str,
         expires_at: datetime,
+        engine: str | None = None,
     ) -> PairingCode:
         row = PairingCodeRow(
             principal_id=principal_id,
             agent_id=agent_id,
             code_hash=code_hash,
+            engine=engine,
             expires_at=expires_at,
         )
         self.session.add(row)

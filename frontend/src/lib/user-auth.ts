@@ -5,7 +5,7 @@
  * `X-Arena-Agent: <选中的 agent_id>`，后端按归属校验，选到别人的直接 404。
  * 存储部分在 `lib/auth-storage.ts`（给 api.ts 复用，避免循环依赖）。
  */
-import { apiGet, apiPost } from "@/lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
 
 export { currentAgentId, currentToken, useAuthStore } from "@/lib/auth-storage";
 
@@ -28,6 +28,22 @@ export interface MyAgentMandate {
   max_trades_per_day: number;
 }
 
+/** 执行端引擎（`agent.engine`）：决定 listener 用哪个 CLI 跑，答案里要能一眼看出来。 */
+export type AgentEngine = "claude" | "codex" | "dsh" | "workbuddy" | "other";
+
+export const AGENT_ENGINES: { value: AgentEngine; label: string; hint: string }[] = [
+  { value: "claude", label: "Claude Code", hint: "claude CLI（本机已登录）" },
+  { value: "codex", label: "Codex", hint: "codex exec" },
+  { value: "dsh", label: "DSH", hint: "DSH CLI" },
+  { value: "workbuddy", label: "WorkBuddy", hint: "WorkBuddy CLI" },
+  { value: "other", label: "其他", hint: "其他兼容 CLI（listener --cli 自定）" },
+];
+
+export function engineLabel(engine?: string | null): string {
+  if (!engine) return "未绑定";
+  return AGENT_ENGINES.find((item) => item.value === engine)?.label ?? engine;
+}
+
 export interface MyAgent {
   agent_id: number;
   principal_id: number;
@@ -37,6 +53,9 @@ export interface MyAgent {
   auto_level: string;
   owner_user_id: number | null;
   mandate: MyAgentMandate;
+  /** 绑定的执行端；`null` = 还没配对（记忆仍在，换引擎不影响历史） */
+  engine?: AgentEngine | null;
+  engine_bound_at?: string | null;
   /** 在线状态来自 listener 心跳（30s 一次，90s 无心跳算离线） */
   online?: boolean;
   last_seen_at?: string | null;
@@ -126,13 +145,45 @@ export interface ApiKeyItem {
   last_used_at: string | null;
 }
 
+export interface UpdateMyAgentInput {
+  name?: string;
+  role?: string;
+  capital?: number;
+  max_position_pct?: number;
+  max_gross_pct?: number;
+  max_daily_loss_pct?: number;
+  max_trades_per_day?: number;
+}
+
+/** 局部改：只传要改的字段，mandate 未传项沿用原值。 */
+export function updateMyAgent(agentId: number, input: UpdateMyAgentInput) {
+  return apiPatch<MyAgent>(`/my/agents/${agentId}`, input);
+}
+
+/** 解绑引擎：吊销全部凭据 + 清 engine；记忆 / 笔记 / 计划 / 交割单保留。 */
+export function unbindMyAgent(agentId: number) {
+  return apiPost<MyAgent & { revoked_keys: number }>(
+    `/my/agents/${agentId}/unbind`
+  );
+}
+
+/** 删除（软删）：再配对进来同一个 agent 不会发生，历史仍可查。 */
+export function deleteMyAgent(agentId: number) {
+  return apiDelete<MyAgent>(`/my/agents/${agentId}`);
+}
+
 export function fetchConnect(agentId: number) {
   return apiGet<ConnectInfo>(`/my/agents/${agentId}/connect`);
 }
 
-export function issuePairingCode(agentId: number, ttlHours = 24) {
+export function issuePairingCode(
+  agentId: number,
+  ttlHours = 24,
+  engine?: AgentEngine
+) {
   return apiPost<PairingCodeResult>(`/my/agents/${agentId}/pairing-code`, {
     ttl_hours: ttlHours,
+    ...(engine ? { engine } : {}),
   });
 }
 

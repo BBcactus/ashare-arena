@@ -55,6 +55,7 @@ from app.identity.application.agents import (
 from app.identity.domain.models import (
     AccessLevel,
     Agent,
+    AgentEngine,
     AgentStatus,
     ApiKey,
     ApiKeyStatus,
@@ -222,6 +223,7 @@ class FakeIdentityRepo:
         agent_id: int | None,
         code_hash: str,
         expires_at: datetime,
+        engine: str | None = None,
     ) -> PairingCode:
         code = PairingCode(
             id=self._id(),
@@ -230,6 +232,7 @@ class FakeIdentityRepo:
             code_hash=code_hash,
             expires_at=expires_at,
             used_at=None,
+            engine=AgentEngine.parse(engine),
             created_at=NOW,
         )
         self.pairings[code.id] = code

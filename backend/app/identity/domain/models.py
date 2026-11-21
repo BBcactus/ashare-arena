@@ -48,6 +48,26 @@ class SessionKind(StrEnum):
     BRIDGE = "bridge"
 
 
+class AgentEngine(StrEnum):
+    """agent 绑定的执行端（`docs/agent-lifecycle.md` §2）。"""
+
+    CLAUDE = "claude"
+    CODEX = "codex"
+    DSH = "dsh"
+    WORKBUDDY = "workbuddy"
+    OTHER = "other"
+
+    @classmethod
+    def parse(cls, value: str | None) -> AgentEngine | None:
+        """兼容未知引擎名：识别不了按 other 处理，不抛错。"""
+        if not value:
+            return None
+        try:
+            return cls(value.strip().lower())
+        except ValueError:
+            return cls.OTHER
+
+
 class ApiKeyStatus(StrEnum):
     ACTIVE = "active"
     REVOKED = "revoked"
@@ -99,6 +119,8 @@ class Agent:
     auto_level: AutoLevel
     autoexec_enabled: bool
     memory_namespace: str
+    engine: AgentEngine | None = None  # 绑定的执行端；None=未绑定
+    engine_bound_at: datetime | None = None
     owner_user_id: int | None = None  # 归属用户（principal kind=user）；NULL=平台公共 agent
     playbook_id: int | None = None
     created_at: datetime | None = None
@@ -166,6 +188,7 @@ class PairingCode:
     code_hash: str
     expires_at: datetime
     used_at: datetime | None
+    engine: AgentEngine | None = None
     created_at: datetime | None = None
 
 

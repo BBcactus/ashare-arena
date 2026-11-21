@@ -15,9 +15,12 @@ from app.identity.application.agents import (
     APIKEY_TTL_DAYS,
     PAIRING_CODE_TTL_HOURS,
     CreateAgent,
+    DeleteAgent,
     IssueApiKey,
     IssuePairingCode,
     RevokeApiKey,
+    UnbindEngine,
+    UpdateAgentProfile,
 )
 from app.identity.application.onboarding import (
     EXCHANGE_PATH,
@@ -31,14 +34,14 @@ from app.identity.application.users import (
     LoginUser,
     RegisterUser,
 )
-from app.identity.domain.models import Agent
+from app.identity.domain.models import Agent, AgentEngine
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import InvalidArgument, NotFound
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
 
@@ -72,6 +75,10 @@ def _agent_payload(agent: Agent) -> dict[str, object]:
         "role": agent.role,
         "status": agent.status.value,
         "auto_level": agent.auto_level.value,
+        "engine": agent.engine.value if agent.engine is not None else None,
+        "engine_bound_at": (
+            agent.engine_bound_at.isoformat() if agent.engine_bound_at is not None else None
+        ),
         "owner_user_id": agent.owner_user_id,
         "mandate": {
             "capital": float(agent.mandate.capital),
@@ -207,6 +214,91 @@ async def get_my_agent(user: UserDep, agent_id: int):
     raise NotFound("agent 不存在", code="agent.not_owned")
 
 
+class UpdateMyAgentBody(BaseModel):
+    """局部更新：只改传了的字段；mandate 改了立即生效（agent 下次唤醒读到新边界）。"""
+
+    name: str | None = Field(None, min_length=1, max_length=64)
+    role: str | None = Field(None, max_length=64)
+    capital: float | None = Field(None, gt=0)
+    max_position_pct: float | None = Field(None, gt=0, le=1)
+    max_gross_pct: float | None = Field(None, gt=0, le=1)
+    max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
+    max_trades_per_day: int | None = Field(None, ge=0)
+
+
+@router.patch("/my/agents/{agent_id}")
+async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody):
+    """改名 / 改打法 / 改 mandate——身份不动，记忆与历史全保留。"""
+    changes = body.model_dump(exclude_unset=True)
+    async with session_scope() as session:
+        await _owned_agent(session, user, agent_id)
+        agent = await UpdateAgentProfile(SqlIdentityRepository(session)).execute(
+            agent_id=agent_id, **changes
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=user.username,
+                action="my.agent.update",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={"fields": sorted(changes)},
+            ),
+        )
+        await session.commit()
+    return api_ok(_agent_payload(agent))
+
+
+@router.post("/my/agents/{agent_id}/unbind")
+async def unbind_my_agent(user: UserDep, agent_id: int):
+    """解绑引擎：吊销全部凭据 + 清 engine。记忆 / 笔记 / 计划 / 交割单不动。"""
+    async with session_scope() as session:
+        await _owned_agent(session, user, agent_id)
+        agent, revoked = await UnbindEngine(
+            SqlIdentityRepository(session), SqlEventStore(session)
+        ).execute(agent_id=agent_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=user.username,
+                action="my.agent.unbind",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={"revoked_keys": revoked},
+            ),
+        )
+        await session.commit()
+    return api_ok({**_agent_payload(agent), "revoked_keys": revoked})
+
+
+@router.delete("/my/agents/{agent_id}")
+async def delete_my_agent(user: UserDep, agent_id: int):
+    """删除（软删）：吊销凭据 + 发 `agent.deleted`，本地 listener 收到后清目录。"""
+    async with session_scope() as session:
+        await _owned_agent(session, user, agent_id)
+        agent = await DeleteAgent(
+            SqlIdentityRepository(session), SqlEventStore(session)
+        ).execute(agent_id=agent_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=user.username,
+                action="my.agent.delete",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={"name": agent.name},
+            ),
+        )
+        await session.commit()
+    return api_ok(_agent_payload(agent))
+
+
 # -- 接入配置（切片 Q）：让用户在自己的页面里拿到配对码 / apikey / MCP 配置 ----------------
 
 
@@ -226,6 +318,8 @@ async def _owned_agent(session, user, agent_id: int) -> Agent:
 
 class IssuePairingBody(BaseModel):
     ttl_hours: int = Field(PAIRING_CODE_TTL_HOURS, ge=1, le=720)
+    # 这个码发给哪个 CLI；兑换成功时写回 agent.engine（换引擎 = 发一个新 engine 的码）
+    engine: str | None = Field(None, max_length=32)
 
 
 class IssueMyKeyBody(BaseModel):
@@ -259,6 +353,15 @@ async def my_pairing_code(
 ):
     """签发一次性配对码（24h），并把「交给 agent 的一段话」一起返回。"""
     ttl = body.ttl_hours if body is not None else PAIRING_CODE_TTL_HOURS
+    raw_engine = body.engine if body is not None else None
+    if raw_engine is not None and raw_engine.strip().lower() not in {
+        e.value for e in AgentEngine
+    }:
+        raise InvalidArgument(
+            "engine 只能是 claude / codex / dsh / workbuddy / other",
+            detail={"engine": raw_engine},
+        )
+    engine = AgentEngine.parse(raw_engine)
     base = _base_url(request)
     async with session_scope() as session:
         agent = await _owned_agent(session, user, agent_id)
@@ -275,7 +378,9 @@ async def my_pairing_code(
             ),
         )
         plain, code = await IssuePairingCode(SqlIdentityRepository(session)).execute(
-            agent_id=agent_id, ttl_hours=ttl
+            agent_id=agent_id,
+            ttl_hours=ttl,
+            engine=engine.value if engine is not None else None,
         )
     return api_ok(
         {

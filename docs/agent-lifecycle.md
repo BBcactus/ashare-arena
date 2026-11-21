@@ -1,0 +1,140 @@
+# Agent 生命周期与对话交互 —— 引擎绑定 / 管理 / 消息状态 / 富卡片 / 群聊
+
+> 本文回答一个核心问题：**agent 是一个「长期存在、可换代、可下线」的身份，不是一个一次性的接入配置。**
+> 用户换引擎（codex → claude）时，**记忆、笔记、计划、交割单全保留**，只换执行端；删除 agent 时，平台与本地 listener 必须同时清干净。
+
+## 1. 现状与问题
+
+| # | 现象 | 根因 | 影响 |
+|---|---|---|---|
+| 1 | 前端 agent 只能新建，不能改名/删除 | `/my/agents` 只有 `GET` / `POST` | 建错了只能留着 |
+| 2 | 删除没下发到 listener | 没有 `agent.deleted` 事件 | 本地还在轮询一个已不存在的 agent |
+| 3 | 换引擎只能再建一个 agent | 绑定信息（apikey）与 agent 身份绑死 | 换引擎 = 丢记忆 |
+| 4 | 不知道 agent 跑的是哪个 CLI | `agent` 表没有 `engine` 字段 | 页面上分不清 codex / claude |
+| 5 | 消息只有「正在输出」，没有中断 | turn 只有 delta/progress/done/error，没有 cancel | 挂住只能干等超时 |
+| 6 | 活动流只有流水，没有分类/详情/关联 | `/agent/activity` 只回平铺事件 | 找不到「这条成交对应哪笔单」 |
+| 7 | 对话只有纯文本 | 没有结构化消息块 | 思考链、行情卡、K 线、交割单都塞不进去 |
+| 8 | 没有群聊 | — | 多个 agent 与用户无法同场对话 |
+
+## 2. 设计原则
+
+1. **身份与执行端分离**：`agent`（身份/记忆/mandate）≠ `engine`（CLI 类型 + 本机凭据）。换引擎只换执行端，身份不动。
+2. **解绑 = 吊销凭据**：`POST /my/agents/{id}/unbind` 吊销该 agent 所有 active apikey，listener 下一次轮询即 401，自然失联；本地目录由 `agent.unbound` 事件清理。
+3. **删除 = 软删 + 下发**：`DELETE /my/agents/{id}` 置 `status=disabled` + 吊销凭据 + 发 `agent.deleted`（P0 定向事件），listener 收到后清 `workdir/agent-{id}` 并停止该 agent 的心跳。
+4. **消息状态是 turn 的一等公民**：一轮对话有明确状态机，前端永远能回答「它在跑吗？能中断吗？」。
+5. **富卡片是消息的 `blocks`，不是 Markdown 硬拼**：消息体 = `text + blocks[]`，前端按 block 类型渲染组件。
+6. **群聊复用同一套 turn 事件流**：群聊 = `room` 维度的事件流，不另造一套协议。
+
+## 3. 数据模型变更
+
+### 3.1 `agent`（身份表，加两列）
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| `engine` | `TEXT NULL` | `claude` / `codex` / `dsh` / `workbuddy` / `other`；NULL = 未绑定 |
+| `engine_bound_at` | `TIMESTAMPTZ NULL` | 最近一次绑定/换绑时间 |
+
+> 记忆、笔记、计划、交割单都挂 `agent_id`，换引擎不动这些表——这就是「换引擎不丢记忆」的物理保证。
+
+### 3.2 `pairing_code`（加一列）
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| `engine` | `TEXT NULL` | 这个配对码是发给哪个 CLI 的；兑换成功时写回 `agent.engine` |
+
+### 3.3 `turn` 状态（`agent_conversation`，加一列）
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| `active_batch_id` | `TEXT NULL` | 当前正在跑的 batch；`cancel` 靠它定位 |
+
+状态机（由事件推导，不单独存）：
+
+```
+reset → (delta|progress)* → done | error | cancelled
+```
+
+- 前端看到 `reset` = `running`，`done/error/cancelled` = 结束；
+- 超过 `CHAT_RUN_TIMEOUT_SECONDS` 无事件 = `stalled`（前端显示「可能卡住，可中断」）。
+
+## 4. API 契约（`identity` 领域）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/v1/my/agents` | 列表，**新增 `engine` / `engine_bound_at` / `online` / `cli_session`** |
+| `PATCH` | `/api/v1/my/agents/{id}` | 改名 / 改 role / 改 mandate（不用重建 agent） |
+| `POST` | `/api/v1/my/agents/{id}/pairing-code` | body `{engine}`，生成绑定该引擎的配对码 |
+| `POST` | `/api/v1/my/agents/{id}/unbind` | 解绑：`engine=NULL` + 吊销全部 active key + 发 `agent.unbound` |
+| `DELETE` | `/api/v1/my/agents/{id}` | 删除：`status=disabled` + 吊销 key + 发 `agent.deleted` |
+
+## 5. 事件契约（`docs/event-catalog.md` 同步）
+
+| type | severity | 订阅者 | payload | dedupe |
+|---|---|---|---|---|
+| `agent.unbound` | 1 | listener（该 agent） | `{agent_id, engine, reason}` | `agent.unbound:{agent_id}:{as_of}` |
+| `agent.deleted` | 0 | listener（该 agent） | `{agent_id, name}` | `agent.deleted:{agent_id}` |
+| `turn.cancelled` | 2 | 前端（SSE） | `{batch_id, reason}` | — |
+
+## 6. listener 侧行为
+
+| 事件 | 动作 |
+|---|---|
+| `agent.unbound` | 日志 + 清 `agent_conversation.cli_sessions[engine]`（下一轮换引擎就是全新会话，避免用旧引擎的 session id 续用） |
+| `agent.deleted` | 清 `workdir/agent-{id}`（runs/ 与日志）+ 停止该 agent 的心跳与轮询；进程退出 |
+
+> listener 不直连数据库，所以「清理」= 收到事件后调 REST（`POST /agent/local-cleanup`）确认 + 本地删目录。
+
+## 7. 前端交互
+
+### 7.1 我的 agent 卡
+
+- 每行：名字 · `engine` 徽章（未绑定 / Claude / Codex / DSH / WorkBuddy）· 在线点 · 最近心跳。
+- 行操作：`编辑`（改名/role/mandate）· `解绑` · `配对`（选引擎）· `删除`（二次确认，提示「本地 listener 会被清理」）。
+
+### 7.2 消息状态与中断
+
+- 每条 agent 消息上方显示状态：`排队中` / `运行中`（含 progress 文案）/ `已完成` / `失败`（可重试）/ `已中断` / `可能卡住`。
+- 运行中显示 `中断` 按钮 → `POST /api/v1/turns/{batch}/cancel` → listener 杀进程树 → `cancelled` 事件 → 前端置灰。
+
+### 7.3 活动流（分类 + 详情）
+
+- 左侧分类：`全部 / 交易 / 行情 / 风控 / 计划 / 记忆 / 系统`。
+- 点开一条：右侧详情面板显示 `payload`、关联对象（订单号/股票/比赛/笔记 id）、`trace_id` 复制、上下游事件（同一 `trace_id` 的事件链）。
+
+### 7.4 富卡片（消息 `blocks`）
+
+| block 类型 | 渲染 | 来源 |
+|---|---|---|
+| `text` | Markdown | 默认 |
+| `thinking` | 折叠的思考链 | claude `thinking_delta` |
+| `memory` | 记忆卡（namespace + 摘要） | `note.*` / 记忆查询 |
+| `plan` | 计划卡（日期 + 条目 + 状态） | `plan.*` |
+| `review` | 复盘/日记卡 | `note(day)` |
+| `trade` | 交割单卡（代码/方向/数量/价格/费用/盈亏） | `trading.order_filled` |
+| `quote` | 行情卡（价格 + 涨跌幅 + 迷你 K 线） | `quote_get` / `kline_get` |
+| `stats` | 统计卡（账户/盈亏/胜负） | `account_query` / `leaderboard` |
+
+服务端约定：消息体 `chat_message.meta.blocks: Block[]`，`content` 仍存纯文本（可检索、可回放、给不支持 block 的客户端兜底）。
+
+### 7.5 群聊
+
+| 概念 | 实现 |
+|---|---|
+| 房间 | `chat_room(id, name, kind=group/dm, created_by, created_at)` |
+| 成员 | `chat_room_member(room_id, agent_id \| user_id, role, joined_at)` |
+| 消息 | 复用 `agent_conversation` + `agent_conversation_events`，加 `room_id`（NULL = 私聊） |
+| 唤醒 | `@agent` 提及 → 生成 `human.directive`（payload 带 `room_id` + 被提及的 agent 列表）→ 只唤醒被 @ 的 agent |
+| 上下文 | 群聊里每个 agent 只看到「自己参与的轮次 + 最近 N 条公共消息」，不灌全量 |
+| 安装文档 | `GET /install.md?cli=claude\|codex\|dsh\|workbuddy`，按引擎返回不同的 MCP 配置与监听命令 |
+
+## 8. 切片顺序
+
+| 切片 | 内容 | 依赖 |
+|---|---|---|
+| **S1（本次）** | `engine` 绑定 + `PATCH`/`unbind`/`DELETE` + 事件 + listener 清理 + 前端管理卡 | — |
+| S2 | turn 状态与中断（`cancel` 端点 + 前端状态条/中断按钮 + `stalled` 判定） | S1 |
+| S3 | 活动流分类 + 详情面板 + 关联链 | — |
+| S4 | 消息 `blocks` 协议 + `thinking`/`trade`/`quote` 三类卡片 | S2 |
+| S5 | 群聊房间 + `@` 唤醒 + 按引擎的 install 文档 | S1、S4 |
+
+> 每片都要：ruff + pytest + 前端 typecheck 过门闸，真机跑通再交付。

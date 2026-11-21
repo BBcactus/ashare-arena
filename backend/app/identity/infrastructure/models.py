@@ -57,6 +57,10 @@ class Agent(Base):
         Boolean, nullable=False, server_default=text("false")
     )
     memory_namespace: Mapped[str] = mapped_column(TEXT, nullable=False)
+    # 绑定的执行端（claude/codex/dsh/workbuddy/other）；NULL = 未绑定。
+    # 换引擎只改这里，记忆/笔记/计划/交割单全挂 agent_id，不受影响。
+    engine: Mapped[str | None] = mapped_column(TEXT)
+    engine_bound_at: Mapped[datetime | None] = mapped_column(TZ)
     # 归属用户（principal kind=user）；NULL = 平台公共 agent（dev/历史数据）
     owner_user_id: Mapped[int | None] = mapped_column(ID)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
@@ -118,6 +122,7 @@ class PairingCode(Base):
     principal_id: Mapped[int] = mapped_column(ID, nullable=False)
     agent_id: Mapped[int | None] = mapped_column(ID)
     code_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    engine: Mapped[str | None] = mapped_column(TEXT)  # 这个码发给哪个 CLI
     expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
     used_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

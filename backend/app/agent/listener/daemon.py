@@ -12,11 +12,14 @@ import asyncio
 import contextlib
 import logging
 import os
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
@@ -224,12 +227,29 @@ class Listener:
 
     async def _drain(self) -> int:
         """取走所有待处理唤醒并逐个跑（同 agent 串行）。"""
-        items = await self.client.claim(agent_id=self.config.agent_id or None, limit=5)
+        try:
+            items = await self.client.claim(
+                agent_id=self.config.agent_id or None, limit=5
+            )
+        except httpx.HTTPStatusError as exc:
+            # 401/403 = 凭据被吊销（agent 被解绑或删除）：本机执行端应当下线，
+            # 而不是无限重试一个已经不存在的身份（docs/agent-lifecycle.md §6）。
+            if exc.response.status_code in (401, 403):
+                await self._retire("凭据已吊销（agent 被解绑或删除）")
+                return 0
+            raise
         for item in items:
             if self._stop.is_set():
                 break
             await self._run_session(item)
         return len(items)
+
+    async def _retire(self, reason: str) -> None:
+        """本机执行端退役：清工作目录（runs / cli 会话 / 日志）并停掉主循环。"""
+        logger.warning("listener 退役：%s", reason)
+        agent_dir = self.config.workdir / f"agent-{self.config.agent_id}"
+        shutil.rmtree(agent_dir, ignore_errors=True)
+        self.stop()
 
     async def _sse_loop(self) -> None:
         """长连接保活；断线指数退避重连，重连后靠主循环的轮询补漏。"""
@@ -273,6 +293,23 @@ class Listener:
         session_id = str(item.get("session_id") or "")
         if not session_id:
             logger.warning("唤醒项缺 session_id，跳过：%s", item)
+            return None
+
+        # 生命周期事件：删除 / 解绑不跑 CLI，只做本地清理（凭据通常已被吊销，
+        # 这里是「事件先于吊销」或「同一事务里事件被抢到」时的兜底）。
+        event_type = str(item.get("event_type") or "")
+        if event_type in ("agent.deleted", "agent.unbound"):
+            reason = (
+                "agent 已删除，本机目录已清理"
+                if event_type == "agent.deleted"
+                else "agent 已解绑引擎，CLI 会话已清除"
+            )
+            if event_type == "agent.unbound":
+                await self.client.set_cli_session(self.config.cli, "")
+            elif event_type == "agent.deleted":
+                await self._retire(reason)
+            await self.client.done(session_id, "skipped", reason)
+            logger.info("生命周期事件 %s：%s", event_type, reason)
             return None
 
         # CLI 的工作目录必须稳定（claude/codex 的会话按 cwd 归档，换目录就 resume 不上）；

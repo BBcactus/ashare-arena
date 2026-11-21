@@ -17,6 +17,7 @@ from app.identity.domain.models import (
     AccessLevel,
     Agent,
     AgentIdentity,
+    AgentStatus,
     ApiKey,
     ApiKeyStatus,
     AutoLevel,
@@ -26,7 +27,7 @@ from app.identity.domain.models import (
 )
 from app.identity.domain.ports import IdentityRepositoryPort
 from app.shared.events.domain.catalog import EVENT_SEVERITY
-from app.shared.events.domain.models import WakePolicyRecord
+from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc
@@ -132,7 +133,12 @@ class IssuePairingCode:
     repo: IdentityRepositoryPort
 
     async def execute(
-        self, *, agent_id: int, ttl_hours: int = PAIRING_CODE_TTL_HOURS, now: datetime | None = None
+        self,
+        *,
+        agent_id: int,
+        ttl_hours: int = PAIRING_CODE_TTL_HOURS,
+        engine: str | None = None,
+        now: datetime | None = None,
     ) -> tuple[str, PairingCode]:
         now = now or now_utc()
         agent = await self.repo.get_agent(agent_id)
@@ -144,6 +150,7 @@ class IssuePairingCode:
             agent_id=agent.id,
             code_hash=hash_secret(plain),
             expires_at=now + timedelta(hours=ttl_hours),
+            engine=engine,
         )
         await self.repo.commit()
         return plain, code
@@ -176,6 +183,13 @@ class ExchangePairingCode:
         agent = await self.repo.get_agent(pairing.agent_id)
         if agent is None:
             raise NotFound("agent 不存在")
+        # 换引擎：配对码指定了新引擎时，先吊销旧引擎的凭据再发新 key，
+        # 保证同一 agent 同时只有一个执行端在线（记忆/笔记不动）。
+        engine = pairing.engine
+        if engine is not None and agent.engine is not None and engine != agent.engine:
+            for key in await self.repo.list_api_keys(agent.principal_id):
+                if key.status == ApiKeyStatus.ACTIVE:
+                    await self.repo.revoke_api_key(key.id, now)
         plain = new_secret("zt_")
         api_key = await self.repo.create_api_key(
             principal_id=pairing.principal_id,
@@ -184,6 +198,9 @@ class ExchangePairingCode:
             expires_at=now + timedelta(days=ttl_days),
         )
         await self.repo.mark_pairing_used(pairing.id, now)
+        if engine is not None:
+            updated = await self.repo.set_agent_engine(agent.id, engine, now)
+            agent = updated or agent
         await self.repo.commit()
         return plain, api_key, agent
 
@@ -267,6 +284,140 @@ class Authenticate:
 
 
 @dataclass(slots=True)
+class UpdateAgentProfile:
+    """改 agent 的展示信息 / mandate（不用重建 agent，记忆与历史全保留）。"""
+
+    repo: IdentityRepositoryPort
+
+    async def execute(
+        self,
+        *,
+        agent_id: int,
+        name: str | None = None,
+        role: str | None = None,
+        capital: float | None = None,
+        max_position_pct: float | None = None,
+        max_gross_pct: float | None = None,
+        max_daily_loss_pct: float | None = None,
+        max_trades_per_day: int | None = None,
+    ) -> Agent:
+        agent = await self.repo.get_agent(agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        if name is not None and not name.strip():
+            raise InvalidArgument("agent name 必填")
+        mandate_fields = {
+            "capital": capital,
+            "max_position_pct": max_position_pct,
+            "max_gross_pct": max_gross_pct,
+            "max_daily_loss_pct": max_daily_loss_pct,
+            "max_trades_per_day": max_trades_per_day,
+        }
+        mandate: Mandate | None = None
+        if any(value is not None for value in mandate_fields.values()):
+            # 局部改：没传的字段沿用原值，避免「只想改日亏损上限，结果仓位被打回默认」
+            merged = {k: getattr(agent.mandate, k) for k in mandate_fields}
+            merged.update({k: v for k, v in mandate_fields.items() if v is not None})
+            mandate = Mandate(
+                capital=_to_decimal(merged["capital"]),
+                max_position_pct=_to_decimal(merged["max_position_pct"]),
+                max_gross_pct=_to_decimal(merged["max_gross_pct"]),
+                max_daily_loss_pct=_to_decimal(merged["max_daily_loss_pct"]),
+                max_trades_per_day=int(merged["max_trades_per_day"]),
+            )
+        if name is None and role is None and mandate is None:
+            return agent
+        updated = await self.repo.update_agent_profile(
+            agent_id,
+            name=name.strip() if name is not None else None,
+            role=role,
+            mandate=mandate,
+        )
+        await self.repo.commit()
+        return updated or agent
+
+
+@dataclass(slots=True)
+class UnbindEngine:
+    """解绑执行端：吊销全部凭据 + 清 engine，记忆/笔记/计划全保留。"""
+
+    repo: IdentityRepositoryPort
+    events: EventStorePort
+
+    async def execute(
+        self, *, agent_id: int, reason: str = "owner_unbind", now: datetime | None = None
+    ) -> tuple[Agent, int]:
+        now = now or now_utc()
+        agent = await self.repo.get_agent(agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        revoked = 0
+        for key in await self.repo.list_api_keys(agent.principal_id):
+            if key.status == ApiKeyStatus.ACTIVE:
+                await self.repo.revoke_api_key(key.id, now)
+                revoked += 1
+        previous_engine = agent.engine.value if agent.engine is not None else None
+        updated = await self.repo.set_agent_engine(agent_id, None, None)
+        await self.events.append(
+            NewEvent(
+                type="agent.unbound",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                payload={
+                    "agent_id": agent_id,
+                    "engine": previous_engine,
+                    "reason": reason,
+                    "target_agent_id": agent_id,
+                },
+                dedupe_key=f"agent.unbound:{agent_id}:{now.isoformat()}",
+                origin=f"agent:{agent_id}",
+                as_of=now,
+            )
+        )
+        await self.repo.commit()
+        return updated or agent, revoked
+
+
+@dataclass(slots=True)
+class DeleteAgent:
+    """删除 agent：软删 + 吊销凭据 + 发 `agent.deleted` 让本地 listener 清目录。"""
+
+    repo: IdentityRepositoryPort
+    events: EventStorePort
+
+    async def execute(self, *, agent_id: int, now: datetime | None = None) -> Agent:
+        now = now or now_utc()
+        agent = await self.repo.get_agent(agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        if agent.status == AgentStatus.DISABLED:
+            return agent
+        for key in await self.repo.list_api_keys(agent.principal_id):
+            if key.status == ApiKeyStatus.ACTIVE:
+                await self.repo.revoke_api_key(key.id, now)
+        await self.repo.set_agent_engine(agent_id, None, None)
+        updated = await self.repo.set_agent_status(agent_id, AgentStatus.DISABLED)
+        await self.events.append(
+            NewEvent(
+                type="agent.deleted",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                payload={
+                    "agent_id": agent_id,
+                    "name": agent.name,
+                    "engine": agent.engine.value if agent.engine is not None else None,
+                    "target_agent_id": agent_id,
+                },
+                dedupe_key=f"agent.deleted:{agent_id}",
+                origin=f"agent:{agent_id}",
+                as_of=now,
+            )
+        )
+        await self.repo.commit()
+        return updated or agent
+
+
+@dataclass(slots=True)
 class SessionAccess:
     """唤醒来源 → 权限（owner 指令 full，平台事件 held）。"""
 
@@ -282,11 +433,14 @@ def _to_decimal(value: float | str) -> Decimal:
 __all__ = [
     "Authenticate",
     "CreateAgent",
+    "DeleteAgent",
     "ExchangePairingCode",
     "IssueApiKey",
     "IssuePairingCode",
     "RevokeApiKey",
     "SessionAccess",
+    "UnbindEngine",
+    "UpdateAgentProfile",
     "hash_secret",
     "new_secret",
 ]
