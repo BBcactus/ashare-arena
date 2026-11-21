@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, File, Query, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from app.agent.application.attachments import AttachmentStore
 from app.agent.application.rooms import (
     AddRoomMembers,
     AppendRoomAgentReply,
@@ -26,6 +28,7 @@ from app.agent.application.rooms import (
     SendRoomMessage,
 )
 from app.agent.infrastructure.models import ChatMessage as ChatMessageRow
+from app.agent.infrastructure.models import ChatRoomMessage as ChatRoomMessageRow
 from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.identity.api.deps import AgentIdentityDep, UserDep
 from app.identity.domain.models import AgentStatus, AutoLevel
@@ -58,11 +61,23 @@ class RoomMembersBody(BaseModel):
     agent_ids: list[int] = Field(min_length=1)
 
 
+class AttachmentInput(BaseModel):
+    """上传接口回传的附件元数据（服务端会重新校验归属与白名单）。"""
+
+    storage_key: str = Field(max_length=80)
+    name: str = Field(default="附件", max_length=200)
+    size_bytes: int = Field(default=0, ge=0)
+    mime: str = Field(default="application/octet-stream", max_length=120)
+
+
 class RoomMessageBody(BaseModel):
-    content: str = Field(min_length=1, max_length=2000)
+    #: 只有附件时可为空（服务端落占位正文）
+    content: str = Field(default="", max_length=2000)
     client_message_id: str | None = Field(default=None, max_length=80)
     #: 引用回复：同房间任意消息 id
     reply_to_id: int | None = Field(default=None, ge=1)
+    #: 已上传的附件（两步式：先传后发）
+    attachments: list[AttachmentInput] = Field(default_factory=list)
 
 
 class RoomReadBody(BaseModel):
@@ -277,9 +292,68 @@ async def send_room_message(room_id: int, body: RoomMessageBody, user: UserDep):
             client_message_id=body.client_message_id,
             agent_names=names,
             reply_to_id=body.reply_to_id,
+            attachments=[item.model_dump() for item in body.attachments],
         )
         await session.commit()
     return ok(fact=fact, evidence="chat_room_message 已落库 + human.directive 已投递")
+
+
+@router.post("/rooms/{room_id}/attachments")
+async def upload_room_attachment(
+    room_id: int,
+    user: UserDep,
+    file: Annotated[UploadFile, File(description="单个附件（图片/文档）")],
+):
+    """上传一个附件到本地盘，返回 `storage_key`；发消息时再挂上去。
+
+    两步式的好处：图片能立刻预览，发送失败也不会留下半条消息。
+    """
+    async with session_scope() as session:
+        await GetRoom(SqlRoomRepository(session)).execute(
+            room_id=room_id, owner_user_id=user.user.id
+        )
+        store = AttachmentStore()
+        data = await file.read()
+        item = store.save(
+            room_id=room_id,
+            filename=file.filename or "附件",
+            mime=file.content_type or "application/octet-stream",
+            data=data,
+        )
+    return ok(
+        fact=item,
+        evidence=f"附件已落盘（{len(data)} 字节），发消息时带 storage_key 关联",
+    )
+
+
+@router.get("/rooms/attachments/{attachment_id}")
+async def download_room_attachment(attachment_id: int, user: UserDep):
+    """下载附件：先校验「附件 → 消息 → 房间 → 房主」，再流式返回本地文件。"""
+    async with session_scope() as session:
+        repo = SqlRoomRepository(session)
+        item = await repo.get_attachment(attachment_id=attachment_id)
+        if item is None:
+            raise NotFound("附件不存在", code="room.attachment_not_found")
+        message = (
+            await session.execute(
+                select(ChatRoomMessageRow).where(ChatRoomMessageRow.id == item.message_id)
+            )
+        ).scalar_one_or_none()
+        if message is None:
+            raise NotFound("附件不存在", code="room.attachment_not_found")
+        await GetRoom(repo).execute(
+            room_id=message.room_id, owner_user_id=user.user.id
+        )
+        store = AttachmentStore()
+        if not store.exists(item.storage_key):
+            raise NotFound("附件已清理", code="room.attachment_not_found")
+        path = store.path(item.storage_key)
+    return FileResponse(
+        path,
+        media_type=item.mime,
+        filename=item.name,
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 @router.post("/rooms/{room_id}/read")

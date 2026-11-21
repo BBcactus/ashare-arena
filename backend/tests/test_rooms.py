@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,6 +36,7 @@ class FakeRoomRepo:
         self.rooms: dict[int, ChatRoom] = {}
         self.members: dict[int, list[int]] = {}
         self.messages: list[RoomMessage] = []
+        self.attachments: dict[int, list] = {}
         self._seq = 0
 
     async def create_room(
@@ -152,6 +154,24 @@ class FakeRoomRepo:
         for message in self.messages:
             if message.room_id == room_id and message.meta.get("dedupe_key") == dedupe_key:
                 return message
+        return None
+
+    async def message_attachments(
+        self, *, message_ids: list[int]
+    ) -> dict[int, list]:
+        return {mid: self.attachments[mid] for mid in message_ids if mid in self.attachments}
+
+    async def add_attachments(self, *, message_id: int, items: list[dict]) -> list:
+        bucket = self.attachments.setdefault(message_id, [])
+        for idx, item in enumerate(items, start=1):
+            bucket.append(SimpleNamespace(id=len(bucket) + idx, message_id=message_id, **item))
+        return list(bucket)
+
+    async def get_attachment(self, *, attachment_id: int):
+        for bucket in self.attachments.values():
+            for item in bucket:
+                if item.id == attachment_id:
+                    return item
         return None
 
     def _snapshot(self, reply_to_id: int | None) -> tuple[int | None, ReplySnapshot | None]:

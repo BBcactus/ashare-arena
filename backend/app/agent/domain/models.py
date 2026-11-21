@@ -313,6 +313,32 @@ class ReplySnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class RoomAttachment:
+    """房间消息附件（`docs/chat-ui.md` §4.3）：图片内联，其余按文件卡片渲染。"""
+
+    id: int
+    message_id: int
+    kind: str  # image | file
+    name: str
+    size_bytes: int
+    mime: str
+    storage_key: str
+    created_at: datetime | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "message_id": self.message_id,
+            "kind": self.kind,
+            "name": self.name,
+            "size_bytes": self.size_bytes,
+            "mime": self.mime,
+            "url": f"/api/v1/rooms/attachments/{self.id}",
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class RoomMessage:
     """房间消息：user / agent / system 共用一条流，前端按 sender 渲染。"""
 
@@ -331,6 +357,8 @@ class RoomMessage:
     mentions: list[int] = field(default_factory=list)
     #: 撤回时间（内容保留做审计）
     recalled_at: datetime | None = None
+    #: 附件（仓储按 message_id 批量取回）
+    attachments: list[RoomAttachment] = field(default_factory=list)
 
     def to_payload(self) -> dict:
         return {
@@ -346,4 +374,5 @@ class RoomMessage:
             "reply_to": self.reply_to.to_payload() if self.reply_to else None,
             "mentions": list(self.mentions or []),
             "recalled_at": self.recalled_at.isoformat() if self.recalled_at else None,
+            "attachments": [item.to_payload() for item in self.attachments or []],
         }

@@ -14,8 +14,15 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.domain.models import ChatRoom, ReplySnapshot, RoomMessage, RoomSender
+from app.agent.domain.models import (
+    ChatRoom,
+    ReplySnapshot,
+    RoomAttachment,
+    RoomMessage,
+    RoomSender,
+)
 from app.agent.infrastructure.models import ChatRoom as RoomRow
+from app.agent.infrastructure.models import ChatRoomAttachment as AttachmentRow
 from app.agent.infrastructure.models import ChatRoomMember as MemberRow
 from app.agent.infrastructure.models import ChatRoomMessage as MessageRow
 
@@ -47,7 +54,24 @@ def _room(
     )
 
 
-def _message(row: MessageRow, reply_to: ReplySnapshot | None = None) -> RoomMessage:
+def _attachment(row: AttachmentRow) -> RoomAttachment:
+    return RoomAttachment(
+        id=row.id,
+        message_id=row.message_id,
+        kind=row.kind,
+        name=row.name,
+        size_bytes=row.size_bytes,
+        mime=row.mime,
+        storage_key=row.storage_key,
+        created_at=row.created_at,
+    )
+
+
+def _message(
+    row: MessageRow,
+    reply_to: ReplySnapshot | None = None,
+    attachments: list[RoomAttachment] | None = None,
+) -> RoomMessage:
     meta = dict(row.meta or {})
     return RoomMessage(
         id=row.id,
@@ -62,6 +86,7 @@ def _message(row: MessageRow, reply_to: ReplySnapshot | None = None) -> RoomMess
         reply_to=reply_to,
         mentions=[int(a) for a in (row.mentions or [])],
         recalled_at=row.recalled_at,
+        attachments=list(attachments or []),
     )
 
 
@@ -300,8 +325,27 @@ class SqlRoomRepository:
                     content=(t.content or "")[:200],
                     recalled=t.recalled_at is not None,
                 )
+        files: dict[int, list[RoomAttachment]] = {}
+        if rows:
+            found = (
+                (
+                    await self.session.execute(
+                        select(AttachmentRow)
+                        .where(AttachmentRow.message_id.in_([r.id for r in rows]))
+                        .order_by(AttachmentRow.id.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for item in found:
+                files.setdefault(item.message_id, []).append(_attachment(item))
         return [
-            _message(row, snapshots.get(row.reply_to_id) if row.reply_to_id else None)
+            _message(
+                row,
+                snapshots.get(row.reply_to_id) if row.reply_to_id else None,
+                files.get(row.id),
+            )
             for row in rows
         ]
 
@@ -320,6 +364,57 @@ class SqlRoomRepository:
             .all()
         )
         return [_message(row) for row in reversed(rows)]
+
+    # -- 附件 -------------------------------------------------------------
+
+    async def add_attachments(
+        self, *, message_id: int, items: list[dict]
+    ) -> list[RoomAttachment]:
+        rows = [
+            AttachmentRow(
+                message_id=message_id,
+                kind=str(item.get("kind") or "file"),
+                name=str(item.get("name") or "附件")[:200],
+                size_bytes=int(item.get("size_bytes") or 0),
+                mime=str(item.get("mime") or "application/octet-stream")[:120],
+                storage_key=str(item["storage_key"]),
+            )
+            for item in items
+        ]
+        if not rows:
+            return []
+        self.session.add_all(rows)
+        await self.session.flush()
+        return [_attachment(row) for row in rows]
+
+    async def message_attachments(
+        self, *, message_ids: list[int]
+    ) -> dict[int, list[RoomAttachment]]:
+        if not message_ids:
+            return {}
+        found = (
+            (
+                await self.session.execute(
+                    select(AttachmentRow)
+                    .where(AttachmentRow.message_id.in_(message_ids))
+                    .order_by(AttachmentRow.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        bucket: dict[int, list[RoomAttachment]] = {}
+        for row in found:
+            bucket.setdefault(row.message_id, []).append(_attachment(row))
+        return bucket
+
+    async def get_attachment(self, *, attachment_id: int) -> RoomAttachment | None:
+        row = (
+            await self.session.execute(
+                select(AttachmentRow).where(AttachmentRow.id == attachment_id)
+            )
+        ).scalar_one_or_none()
+        return _attachment(row) if row is not None else None
 
     async def find_message_by_dedupe(
         self, *, room_id: int, dedupe_key: str

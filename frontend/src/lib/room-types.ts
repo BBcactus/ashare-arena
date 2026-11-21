@@ -15,6 +15,27 @@ export interface ReplySnapshot {
   recalled: boolean;
 }
 
+/** 已发送的附件（服务端落库后回填，`url` 需带鉴权头下载）。 */
+export interface RoomAttachment {
+  id: number;
+  message_id: number;
+  kind: "image" | "file";
+  name: string;
+  size_bytes: number;
+  mime: string;
+  url: string;
+  created_at: string | null;
+}
+
+/** 上传接口回执（未入库，带 `storage_key` 等发送时回传）。 */
+export interface UploadedAttachment {
+  storage_key: string;
+  name: string;
+  size_bytes: number;
+  mime: string;
+  kind: "image" | "file";
+}
+
 export interface RoomMessageItem {
   id: number;
   room_id: number;
@@ -28,6 +49,7 @@ export interface RoomMessageItem {
   reply_to: ReplySnapshot | null;
   mentions: number[];
   recalled_at: string | null;
+  attachments?: RoomAttachment[];
 }
 
 /** 群头 / @ 选择器用的成员信息。 */

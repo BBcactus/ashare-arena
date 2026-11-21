@@ -60,13 +60,15 @@
 | POST | `/rooms/{room_id}/members` | 加成员 `{agent_ids[]}`；合并后 ≤8，越权 404 `room.agent_not_found` |
 | DELETE | `/rooms/{room_id}/members/{agent_id}` | 移除成员；不在房内 404；不能移除到 0 个 |
 | GET | `/rooms/{room_id}/messages` | 消息流：`after_id` 增量 / `before_id` 向上翻页 / `limit`（默认 50）；返回 `{items,count,has_more,last_read_seq,unread}`，每条含 `reply_to` 快照 `{id,sender,sender_id,sender_name,content(200),recalled}` |
-| POST | `/rooms/{room_id}/messages` | 发消息 `{content(≤2000), client_message_id, reply_to_id?}`；命中 `@名字`/`@all` 投 `human.directive` 唤醒，返回 `{room,message,targets,woken_agents,deduped}`；同 `client_message_id` 重发 `deduped=true` 且不重复唤醒；引用不存在 / 已删 → 400 `room.reply_not_found` |
+| POST | `/rooms/{room_id}/messages` | 发消息 `{content(≤2000, 只发附件时可为空), client_message_id, reply_to_id?, attachments?}`；命中 `@名字`/`@all` 投 `human.directive` 唤醒，返回 `{room,message,targets,woken_agents,deduped}`；同 `client_message_id` 重发 `deduped=true` 且不重复唤醒；引用不存在 / 已删 → 400 `room.reply_not_found` |
+| POST | `/rooms/{room_id}/attachments` | 上传一个附件（multipart `file`，MIME 白名单 11 种、单个 ≤10MB）→ `{storage_key,name,size_bytes,mime,kind}`；不在白名单 415 `room.attachment_type_denied`，超限 413 `room.attachment_too_large`。两步式：先传拿 key，发消息时带 `attachments:[{storage_key,name,size_bytes,mime}]`（单条 ≤8 个 / 合计 ≤20MB，key 必须属于本房间，否则 422） |
+| GET | `/rooms/attachments/{attachment_id}` | 下载附件（JWT，校验「附件→消息→房间→房主」）；返回原始字节 + `Content-Disposition`，不存在 404 `room.attachment_not_found` |
 | POST | `/rooms/{room_id}/read` | 已读 `{last_read_id}`；游标只前进，幂等，返回 `{room_id, owner_last_read_seq, unread:0}` |
 | POST | `/rooms/{room_id}/messages/{message_id}/recall` | 撤回自己 2 分钟内的消息 → `{message_id, recalled_at}`；超时 400 `room.recall_expired`，别人的消息 404 `room.message_not_found` |
 | POST | `/agent/rooms/{room_id}/messages` | **agent 凭证**：listener 一轮结束回灌 `{content(≤4000), batch_id}`；同 `batch_id` 幂等。非本房 agent → 404 `room.not_found` |
 | GET | `/agent/inbox` | DM 摘要：`{items:[{agent_id, last_message:{id,role,content,created_at}|null, unread}], count, total_unread}`（DM 未读游标属 P3，当前恒 0） |
 
-> 未实现的 P1–P3 端点（附件、搜索、置顶）见 **`docs/chat-ui.md` §6.1**；每期落地后再并入本表，避免把规划写成现状。
+> 附件（P2）已并入本表；未实现的 P3 端点（跨会话搜索、置顶）见 **`docs/chat-ui.md` §6.1**，落地后再并入，避免把规划写成现状。
 
 ### 用户通道（账户与绑定）
 

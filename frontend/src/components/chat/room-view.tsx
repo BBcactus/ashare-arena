@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 
 import { RoomComposer, type ReplyTarget } from "@/components/chat/room-composer";
+import { formatBytes } from "@/components/chat/attachments";
 import { RoomThread } from "@/components/chat/room-thread";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -42,7 +43,9 @@ import {
   useRoomDetail,
   useRoomMessages,
   useSendRoomMessage,
+  useUploadRoomAttachment,
 } from "@/lib/room-queries";
+import type { UploadedAttachment } from "@/lib/room-types";
 import type { MyAgent } from "@/lib/user-auth";
 import { engineLabel } from "@/lib/user-auth";
 
@@ -53,6 +56,23 @@ export interface RoomViewProps {
   onBack?: () => void;
   onDissolved?: () => void;
 }
+
+/** 前端预检：与后端 `ATTACHMENT_MIME_ALLOWLIST` / 大小上限保持一致，省一次往返。 */
+const ATTACHMENT_MIME_ALLOWLIST = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "application/pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "text/csv",
+  "text/plain",
+  "text/markdown",
+  "application/json",
+]);
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_MESSAGE = 8;
 
 function newClientMessageId(): string {
   return `room-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -69,8 +89,12 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
   const dissolve = useDissolveRoom();
   const addMembers = useAddRoomMembers(roomId);
   const removeMember = useRemoveRoomMember(roomId);
+  const upload = useUploadRoomAttachment(roomId);
 
   const [draft, setDraft] = useState("");
+  const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
+  const [uploading, setUploading] = useState(0);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
   const [woken, setWoken] = useState<number[]>([]);
   const [manageOpen, setManageOpen] = useState(false);
@@ -87,6 +111,8 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
     }
     setReplyTo(null);
     setWoken([]);
+    setPendingFiles([]);
+    setUploadError(null);
   }, [draftKey]);
 
   useEffect(() => {
@@ -121,20 +147,59 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
     markRead.mutate({ roomId, lastReadId: latest.id });
   }, [items, lastReadSeq, markRead, roomId]);
 
+  // 附件两步式第一步：逐个上传拿 storage_key（串行避免打爆；失败只提示不阻断）
+  const pickFiles = (files: FileList) => {
+    const incoming = Array.from(files);
+    setUploadError(null);
+    for (const file of incoming) {
+      if (pendingFiles.length + incoming.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+        setUploadError(`一条消息最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`);
+        return;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        setUploadError(`${file.name} 超过 ${formatBytes(MAX_ATTACHMENT_BYTES)}`);
+        return;
+      }
+      if (file.type && !ATTACHMENT_MIME_ALLOWLIST.has(file.type)) {
+        setUploadError(`${file.name} 的类型不支持`);
+        return;
+      }
+    }
+    setUploading((n) => n + incoming.length);
+    void incoming.reduce(
+      (chain, file) =>
+        chain.then(async () => {
+          try {
+            const item = await upload.mutateAsync(file);
+            setPendingFiles((list) =>
+              list.length >= MAX_ATTACHMENTS_PER_MESSAGE ? list : [...list, item],
+            );
+          } catch (err) {
+            setUploadError(err instanceof Error ? err.message : "上传失败");
+          } finally {
+            setUploading((n) => Math.max(0, n - 1));
+          }
+        }),
+      Promise.resolve(),
+    );
+  };
+
   const submit = () => {
     const text = draft.trim();
-    if (!text || send.isPending) return;
+    if ((!text && pendingFiles.length === 0) || send.isPending || uploading > 0) return;
     send.mutate(
       {
         content: text,
         client_message_id: newClientMessageId(),
         reply_to_id: replyTo?.id ?? null,
+        attachments: pendingFiles,
       },
       {
         onSuccess: (fact) => {
           setWoken(fact.woken_agents);
           setDraft("");
           setReplyTo(null);
+          setPendingFiles([]);
           window.setTimeout(() => setWoken([]), 8000);
         },
       },
@@ -262,7 +327,13 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
         onCancelReply={() => setReplyTo(null)}
         onSend={submit}
         sending={send.isPending}
-        error={send.isError ? (send.error as Error).message : null}
+        attachments={pendingFiles}
+        uploading={uploading > 0}
+        onPickFiles={pickFiles}
+        onRemoveAttachment={(key) =>
+          setPendingFiles((list) => list.filter((item) => item.storage_key !== key))
+        }
+        error={uploadError ?? (send.isError ? (send.error as Error).message : null)}
       />
 
       <Dialog open={manageOpen} onOpenChange={setManageOpen}>

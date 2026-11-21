@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     # 采集 / 缓存
     raw_store_dir: str = "data/raw"
     raw_store_enabled: bool = True
+    # 房间附件（本地盘；`{attachment_dir}/{room_id}/{uuid}{ext}`）
+    attachment_dir: str = "var/attachments"
     http_timeout: float = 10.0
     quote_ttl: float = 20.0
     kline_ttl: float = 20.0

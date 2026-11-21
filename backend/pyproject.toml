@@ -5,6 +5,7 @@ description = "AI A股竞技场：agent 主动接入操作 + 自主订阅分析�
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
+    "python-multipart>=0.0.20",
     "uvicorn[standard]>=0.32",
     "sqlalchemy[asyncio]>=2.0",
     "asyncpg>=0.30",

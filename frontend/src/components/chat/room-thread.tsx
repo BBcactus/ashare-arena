@@ -4,6 +4,7 @@ import { CornerUpLeft, Loader2, Trash2 } from "lucide-react";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { AttachmentList } from "@/components/chat/attachments";
 import { Markdown } from "@/components/ui/markdown";
 import { formatMessageTime } from "@/lib/conversation-types";
 import type { ReplySnapshot, RoomMessageItem } from "@/lib/room-types";
@@ -113,6 +114,10 @@ function MessageRow({
   const isUser = message.sender === "user";
   const isSystem = message.sender === "system";
   const recalled = Boolean(message.recalled_at);
+  // 只发附件时正文是占位符「[附件]」，不必再渲染一个空气泡
+  const showText = !(
+    message.content.trim() === "[附件]" && (message.attachments?.length ?? 0) > 0
+  );
   const author =
     message.sender === "user"
       ? "我"
@@ -181,23 +186,32 @@ function MessageRow({
           </div>
         ) : null}
 
-        <div
-          className={cn(
-            "mt-1 rounded-xl px-3 py-2 text-sm leading-relaxed",
-            isUser
-              ? "bg-primary text-primary-foreground"
-              : "bg-muted/70 text-foreground",
-            recalled && "italic text-muted-foreground",
-          )}
-        >
-          {recalled ? (
-            <span className="text-xs">该消息已撤回</span>
-          ) : isUser ? (
-            <MentionText text={message.content} names={names} />
-          ) : (
-            <Markdown className="markdown">{message.content}</Markdown>
-          )}
-        </div>
+        {recalled || showText ? (
+          <div
+            className={cn(
+              "mt-1 rounded-xl px-3 py-2 text-sm leading-relaxed",
+              isUser
+                ? "bg-primary text-primary-foreground"
+                : "bg-muted/70 text-foreground",
+              recalled && "italic text-muted-foreground",
+            )}
+          >
+            {recalled ? (
+              <span className="text-xs">该消息已撤回</span>
+            ) : isUser ? (
+              <MentionText text={message.content} names={names} />
+            ) : (
+              <Markdown className="markdown">{message.content}</Markdown>
+            )}
+          </div>
+        ) : null}
+
+        {!recalled ? (
+          <AttachmentList
+            items={message.attachments ?? []}
+            className={cn("mt-1", isUser && "justify-end")}
+          />
+        ) : null}
 
         {!recalled ? (
           <div

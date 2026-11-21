@@ -6,7 +6,7 @@
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost, apiUpload } from "@/lib/api";
 import { useSession } from "@/lib/user-queries";
 import type {
   ChatRoom,
@@ -14,6 +14,7 @@ import type {
   RoomListResult,
   RoomMessagesResult,
   SendRoomMessageResult,
+  UploadedAttachment,
 } from "@/lib/room-types";
 
 const ROOM_KEY = ["rooms"] as const;
@@ -145,6 +146,8 @@ export interface SendRoomMessageInput {
   content: string;
   client_message_id?: string;
   reply_to_id?: number | null;
+  /** 两步式附件的第二步：带上上传回执里的 `storage_key` */
+  attachments?: UploadedAttachment[];
 }
 
 export function useSendRoomMessage(roomId: number | null) {
@@ -157,6 +160,12 @@ export function useSendRoomMessage(roomId: number | null) {
           content: input.content,
           client_message_id: input.client_message_id,
           reply_to_id: input.reply_to_id ?? undefined,
+          attachments: input.attachments?.map((item) => ({
+            storage_key: item.storage_key,
+            name: item.name,
+            size_bytes: item.size_bytes,
+            mime: item.mime,
+          })),
         },
       );
       return data.fact;
@@ -193,6 +202,21 @@ export function useRecallRoomMessage(roomId: number | null) {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: [...ROOM_KEY, roomId, "messages"] });
       void qc.invalidateQueries({ queryKey: ROOM_KEY });
+    },
+  });
+}
+
+/** 上传一个附件（`POST /rooms/{id}/attachments`）：先落盘拿 `storage_key`，发送时再挂上去。 */
+export function useUploadRoomAttachment(roomId: number | null) {
+  return useMutation({
+    mutationFn: async (file: File) => {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      const data = await apiUpload<{ fact: UploadedAttachment }>(
+        `/rooms/${roomId}/attachments`,
+        form,
+      );
+      return data.fact;
     },
   });
 }

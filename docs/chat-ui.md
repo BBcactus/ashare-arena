@@ -295,8 +295,8 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | POST | `/rooms/{id}/messages` | 扩展：接受 `reply_to_id` | P0 |
 | POST | `/rooms/{id}/read` | 已读游标 `{seq}`（缺省 = 最新） | P0 |
 | POST | `/rooms/{id}/messages/{message_id}/recall` | 撤回（2 分钟限制） | P1 |
-| POST | `/rooms/{id}/attachments` | `multipart` 上传 → `{id, url}` | P2 |
-| GET | `/rooms/attachments/{id}` | 鉴权下载（`Content-Disposition`） | P2 |
+| POST | `/rooms/{id}/attachments` | `multipart` 上传 → `{storage_key,name,size_bytes,mime,kind}`（两步式先传后发） | ✅ |
+| GET | `/rooms/attachments/{id}` | 鉴权下载（`Content-Disposition`） | ✅ |
 | GET | `/inbox` | 聚合（mentionsYou / repliesToYou / unread 房间数） | P3 |
 
 ### 6.2 错误码
@@ -387,6 +387,6 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 |---|---|---|
 | P0 会话骨架 | ✅ 已落地 | 迁移 `20261122_chatui01`（`chat_room` 4 列 + `chat_room_message` 3 列 + `chat_room_attachment` 表）；`GET /rooms?with=preview`（未读 + 最后一条摘要）、`GET /rooms/{id}`（成员含 `online`/`reach`）、`PATCH`/`DELETE /rooms/{id}`、成员增删、`GET /rooms/{id}/messages`（`before_id` 翻页 + 引用快照 + `last_read_seq`）、`POST /rooms/{id}/read`、`POST /rooms/{id}/messages/{mid}/recall`、`GET /agent/inbox`；前端 `identity-rail` / `conversation-list` / `room-view` / `room-thread` / `room-composer` / `create-room-dialog` / `dm-view`，`ChatPage` 三栏 + 移动端两级 |
 | P1 群管理与撤回 | ✅ 大部分随 P0 落地 | 撤回（2 分钟窗口、幂等）、改名、加/移除成员、解散（软删）、移动端两级 |
-| P2 @ 选择器 / 附件 / 草稿 | 🟡 部分 | `@` 选择器（Popover + Command）与草稿（`localStorage`）已做；附件只留按钮占位（表已建，上传/下载未做） |
+| P2 @ 选择器 / 附件 / 草稿 | ✅ | `@` 选择器（Popover + Command）、草稿（`localStorage`）、附件（两步式上传 `POST /rooms/{id}/attachments` + 发消息挂 `storage_key`，本地盘 `var/attachments/{room_id}/`，图片 blob 预览 / 文件卡片下载，MIME 白名单 + 10MB 上限） |
 | P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读恒 0，游标待补）；搜索、置顶、虚拟化未做 |
 | 移动端身份栏 | ⬜ 待做 | 目前 `<768` 隐藏身份栏，按规格应折进底部 Sheet |

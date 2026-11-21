@@ -18,6 +18,7 @@ from app.agent.domain.models import (
     Note,
     Plan,
     PlanStatus,
+    RoomAttachment,
     RoomMessage,
     RoomSender,
     WatchItem,
@@ -321,4 +322,20 @@ class RoomRepositoryPort(Protocol):
 
     async def find_message_by_dedupe(self, *, room_id: int, dedupe_key: str) -> RoomMessage | None:
         """按 `meta.dedupe_key` 找已写过的消息（来回重放不重复落库）。"""
+        ...
+
+    async def add_attachments(
+        self, *, message_id: int, items: list[dict]
+    ) -> list[RoomAttachment]:
+        """给一条消息挂附件（`{kind,name,size_bytes,mime,storage_key}`）并返回落库结果。"""
+        ...
+
+    async def message_attachments(
+        self, *, message_ids: list[int]
+    ) -> dict[int, list[RoomAttachment]]:
+        """按 message_id 批量取附件（列表渲染一次查完，避免 N+1）。"""
+        ...
+
+    async def get_attachment(self, *, attachment_id: int) -> RoomAttachment | None:
+        """按 id 取附件（下载鉴权用）。"""
         ...

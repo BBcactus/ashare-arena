@@ -75,7 +75,37 @@ async function request<T>(
       body: body === undefined ? undefined : JSON.stringify(body),
     }
   );
+  return readEnvelope<T>(response);
+}
 
+/** multipart 上传：不手写 Content-Type，让浏览器补 boundary。 */
+export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  const response = await fetch(`${API_PREFIX}${normalized}`, {
+    method: "POST",
+    headers: { Accept: "application/json", ...authHeaders() },
+    body: form,
+  });
+  return readEnvelope<T>(response);
+}
+
+/** 二进制下载（附件要带鉴权头，`<a href>` 带不上 JWT）。 */
+export async function apiGetBlob(path: string): Promise<Blob> {
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  const url = normalized.startsWith(API_PREFIX)
+    ? normalized
+    : `${API_PREFIX}${normalized}`;
+  const response = await fetch(url, { headers: authHeaders() });
+  if (!response.ok) {
+    if (response.status === 401 && currentToken()) {
+      useAuthStore.getState().logout();
+    }
+    throw new Error(`下载失败：HTTP ${response.status}`);
+  }
+  return response.blob();
+}
+
+async function readEnvelope<T>(response: Response): Promise<T> {
   const payload = (await response.json().catch(() => null)) as
     | ApiEnvelope<T>
     | null;

@@ -17,7 +17,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import type { RoomMember } from "@/lib/room-types";
+import { PendingAttachmentList } from "@/components/chat/attachments";
+import type { RoomMember, UploadedAttachment } from "@/lib/room-types";
 import { engineLabel } from "@/lib/user-auth";
 import { cn } from "@/lib/utils";
 
@@ -36,6 +37,12 @@ export interface RoomComposerProps {
   onSend: () => void;
   sending?: boolean;
   disabled?: boolean;
+  /** 已上传待发送的附件 */
+  attachments?: UploadedAttachment[];
+  /** 正在上传（按钮转圈，发送暂不可用） */
+  uploading?: boolean;
+  onPickFiles?: (files: FileList) => void;
+  onRemoveAttachment?: (storageKey: string) => void;
   /** 发送失败时贴在输入栏上方的错误 */
   error?: string | null;
 }
@@ -53,8 +60,13 @@ export function RoomComposer({
   sending = false,
   disabled = false,
   error = null,
+  attachments = [],
+  uploading = false,
+  onPickFiles,
+  onRemoveAttachment,
 }: RoomComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState("");
 
@@ -143,6 +155,12 @@ export function RoomComposer({
         </div>
       ) : null}
 
+      <PendingAttachmentList
+        items={attachments}
+        uploading={uploading}
+        onRemove={(key) => onRemoveAttachment?.(key)}
+      />
+
       {error ? <p className="mb-1 text-xs text-destructive">{error}</p> : null}
 
       <Popover open={mentionOpen} onOpenChange={setMentionOpen}>
@@ -183,13 +201,25 @@ export function RoomComposer({
                   size="icon"
                   className="size-8 shrink-0"
                   aria-label="添加附件"
-                  disabled
+                  disabled={disabled || uploading}
+                  onClick={() => fileRef.current?.click()}
                 >
                   <Paperclip className="size-4" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>附件（即将开放）</TooltipContent>
+              <TooltipContent>附件（图片 / 文档，单个 ≤10MB）</TooltipContent>
             </Tooltip>
+
+            <input
+              ref={fileRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(event) => {
+                if (event.target.files?.length) onPickFiles?.(event.target.files);
+                event.target.value = "";
+              }}
+            />
 
             <Textarea
               ref={textareaRef}
@@ -210,7 +240,9 @@ export function RoomComposer({
               size="icon"
               className="size-8 shrink-0"
               aria-label="发送"
-              disabled={disabled || sending || value.trim() === ""}
+              disabled={
+                disabled || sending || uploading || (value.trim() === "" && attachments.length === 0)
+              }
               onClick={onSend}
             >
               {sending ? (

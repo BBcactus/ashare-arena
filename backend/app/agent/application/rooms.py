@@ -8,8 +8,10 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
+from app.agent.application.attachments import AttachmentStore, validate_uploads
 from app.agent.domain.models import (
     MAX_ROOM_CHARS,
     MAX_ROOM_MEMBERS,
@@ -355,9 +357,15 @@ class MarkRoomRead:
 class SendRoomMessage:
     """用户发言：落库 + 按 @ 唤醒命中的 agent（每个 agent 一个独立 turn）。"""
 
-    def __init__(self, repo: RoomRepositoryPort, events: PublishEvent) -> None:
+    def __init__(
+        self,
+        repo: RoomRepositoryPort,
+        events: PublishEvent,
+        store: AttachmentStore | None = None,
+    ) -> None:
         self.repo = repo
         self.events = events
+        self.store = store or AttachmentStore()
 
     async def execute(
         self,
@@ -369,10 +377,14 @@ class SendRoomMessage:
         client_message_id: str | None = None,
         agent_names: dict[int, str] | None = None,
         reply_to_id: int | None = None,
+        attachments: list[dict] | None = None,
     ) -> dict:
         text = (content or "").strip()
         if not text:
-            raise InvalidArgument("消息不能为空")
+            # 只发附件（图片 / 文件）是允许的，正文用占位符落库，方便列表摘要与上下文
+            if not attachments:
+                raise InvalidArgument("消息不能为空")
+            text = "[附件]"
         if len(text) > MAX_ROOM_CHARS:
             raise InvalidArgument(f"房间消息超过 {MAX_ROOM_CHARS} 字")
         room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
@@ -387,6 +399,7 @@ class SendRoomMessage:
                 room_id=room_id, dedupe_key=dedupe_key
             )
             if existing is not None:
+                existing = await self._with_attachments(existing)
                 return {
                     "room": _room_fact(room, names),
                     "message": _message_fact(existing, names),
@@ -420,6 +433,14 @@ class SendRoomMessage:
             message = (
                 await self.repo.get_message(room_id=room_id, message_id=message.id)
             ) or message
+        if attachments:
+            files = await self.repo.add_attachments(
+                message_id=message.id,
+                items=validate_uploads(
+                    room_id=room_id, uploads=list(attachments), store=self.store
+                ),
+            )
+            message = replace(message, attachments=files)
         recent = await self.repo.recent_messages(
             room_id=room_id, limit=ROOM_CONTEXT_MESSAGES
         )
@@ -461,6 +482,10 @@ class SendRoomMessage:
             "woken_agents": sorted(set(woken)),
             "deduped": False,
         }
+
+    async def _with_attachments(self, message: RoomMessage) -> RoomMessage:
+        files = await self.repo.message_attachments(message_ids=[message.id])
+        return replace(message, attachments=files.get(message.id, []))
 
 
 class RecallRoomMessage:
