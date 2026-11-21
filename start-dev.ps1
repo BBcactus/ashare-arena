@@ -50,13 +50,13 @@ function Get-PortOwners {
 }
 
 function Stop-PortOwner {
-    param([int]$port)
+    param([int]$port, [string]$name)
     # 坑：uvicorn --reload 在 Windows 上是「reloader(父) + multiprocessing worker(子)」两个进程。
     # 只杀父进程时 worker 变孤儿继续抱着监听 socket，而 netstat 里显示的仍是已死的父 PID，
     # 下次 taskkill 就只会报「找不到进程」——端口却还被占着，表现为「幽灵进程」。
     # 所以：① 先按上次记录的窗口 PID 杀整棵树；② 再按端口杀掉树；③ 仍有残留才扫孤儿 worker。
     $killed = 0
-    $pidFile = Join-Path $root ".dev-backend.pid"
+    $pidFile = Join-Path $root ".dev-$name.pid"
     if (Test-Path $pidFile) {
         $old = (Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
         if ($old -and (Get-Process -Id $old -ErrorAction SilentlyContinue)) {
@@ -90,7 +90,10 @@ function Stop-PortOwner {
         exit 1
     }
 }
-Stop-PortOwner -port 8700
+Stop-PortOwner -port 8700 -name backend
+# 前端 strictPort: true，5173 被上一个窗口占着就直接报「Port 5173 is already in use」退出，
+# 所以起之前同样要按 pid 文件 + 端口清干净。
+Stop-PortOwner -port 5173 -name frontend
 
 Write-Host "[2/3] 启动后端 http://localhost:8700 ..." -ForegroundColor Cyan
 $backendWin = Start-Process powershell -ArgumentList @(
