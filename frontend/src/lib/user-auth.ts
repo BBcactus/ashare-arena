@@ -59,6 +59,12 @@ export interface MyAgent {
   /** 在线状态来自 listener 心跳（30s 一次，90s 无心跳算离线） */
   online?: boolean;
   last_seen_at?: string | null;
+  /** listener 自报的版本与能力——用户据此判断要不要更新 */
+  listener_version?: string | null;
+  capabilities?: string[] | null;
+  latest_version?: string;
+  outdated?: boolean;
+  missing_capabilities?: string[];
 }
 
 export interface LoginResult {

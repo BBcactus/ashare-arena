@@ -21,29 +21,66 @@ def is_online(last_seen_at: datetime | None, *, now: datetime, ttl_seconds: int 
 
 
 async def heartbeat(
-    repo, *, agent_id: int, kind: str = DEFAULT_KIND, endpoint: str = "", now: datetime | None = None
+    repo,
+    *,
+    agent_id: int,
+    kind: str = DEFAULT_KIND,
+    endpoint: str = "",
+    version: str = "",
+    capabilities: list[str] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, object]:
     at = now or now_utc()
-    await repo.touch_channel(agent_id, kind=kind, endpoint=endpoint, now=at)
+    await repo.touch_channel(
+        agent_id,
+        kind=kind,
+        endpoint=endpoint,
+        now=at,
+        version=version,
+        capabilities=capabilities,
+    )
     await repo.commit()
+    from app.agent.listener import CAPABILITIES, __version__
+
     return {
         "agent_id": agent_id,
         "kind": kind,
         "last_seen_at": at.isoformat(),
         "online": True,
         "ttl_seconds": ONLINE_TTL_SECONDS,
+        # 顺带把「服务器这版是什么」告诉心跳方：listener 自己就能判断要不要更新
+        "latest_version": __version__,
+        "outdated": bool(version) and version != __version__,
+        "server_capabilities": list(CAPABILITIES),
     }
 
 
 async def presence_map(repo, agent_ids, *, now: datetime | None = None) -> dict[int, dict[str, object]]:
-    """批量取在线状态；没有通道记录的 agent 视为离线（不回 0 顶，显式 `online=false`）。"""
+    """批量取在线状态；没有通道记录的 agent 视为离线（不回 0 顶，显式 `online=false`）。
+
+    附带 listener 自报的版本与能力：前端据此显示「v0.2.0 · 可更新」这类提示。
+    """
+    from app.agent.listener import CAPABILITIES, __version__
+
     at = now or now_utc()
-    seen = await repo.list_channels(agent_ids, kind=DEFAULT_KIND)
+    rows = await repo.list_channels(agent_ids, kind=DEFAULT_KIND)
     out: dict[int, dict[str, object]] = {}
     for agent_id in agent_ids:
-        last = seen.get(agent_id)
+        row = rows.get(agent_id)
+        last = getattr(row, "last_seen_at", None)
+        version = getattr(row, "listener_version", None)
+        capabilities = getattr(row, "capabilities", None)
         out[agent_id] = {
             "online": is_online(last, now=at),
             "last_seen_at": last.isoformat() if last else None,
+            "listener_version": version,
+            "capabilities": list(capabilities) if capabilities else [],
+            "latest_version": __version__,
+            "outdated": bool(version) and version != __version__,
+            "missing_capabilities": [
+                item for item in CAPABILITIES if capabilities is not None and item not in capabilities
+            ]
+            if capabilities
+            else [],
         }
     return out

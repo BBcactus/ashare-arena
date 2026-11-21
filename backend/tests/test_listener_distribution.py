@@ -1,0 +1,68 @@
+"""分发面：版本、运行包、一键脚本。
+
+用户机器上没有本仓库，所以「装什么、装哪版」必须由服务端给。这几个用例守的就是这个契约：
+包结构不能让绝对导入断掉，脚本里必须内联正确的 base_url。
+"""
+
+from __future__ import annotations
+
+import io
+import zipfile
+
+from app.agent.listener import CAPABILITIES, __version__
+from app.agent.listener.bundle import build_zip, render_install_ps1, render_install_sh
+
+
+def _names(blob: bytes) -> set[str]:
+    return set(zipfile.ZipFile(io.BytesIO(blob)).namelist())
+
+
+def test_zip_keeps_package_layout_for_absolute_imports() -> None:
+    names = _names(build_zip("http://arena.local"))
+    # listener 源码用的是 `from app.agent.listener.xxx import ...`，扁平结构会 ImportError
+    assert "app/agent/listener/daemon.py" in names
+    assert "app/agent/listener/__main__.py" in names
+    assert "app/agent/__init__.py" in names
+    assert "run_listener.py" in names
+
+
+def test_zip_is_self_contained() -> None:
+    archive = zipfile.ZipFile(io.BytesIO(build_zip("http://arena.local")))
+    names = set(archive.namelist())
+    assert "requirements.txt" in names
+    assert archive.read("VERSION").decode() == __version__
+    assert "httpx" in archive.read("requirements.txt").decode()
+    # 开发用的安装器不该混进运行包
+    assert "app/agent/listener/installer.py" not in names
+
+
+def test_zip_bootstrap_points_at_packaged_entrypoint() -> None:
+    archive = zipfile.ZipFile(io.BytesIO(build_zip("http://arena.local")))
+    bootstrap = archive.read("run_listener.py").decode()
+    assert "from app.agent.listener.__main__ import main" in bootstrap
+
+
+def test_install_ps1_inlines_base_url_and_actions() -> None:
+    script = render_install_ps1("https://arena.example.com")
+    assert "https://arena.example.com/api/v1/listener/install.ps1" in script
+    # 运行时拼地址：默认值已内联，包与状态的路径由 $BaseUrl 拼接
+    assert 'Param' not in script
+    assert "$BaseUrl/api/v1/listener/package" in script
+    for action in ("install", "update", "status", "uninstall"):
+        assert action in script
+    # 自启与探活是这套脚本的核心承诺（用 ScheduledTasks 模块，避免 schtasks.exe 的引号坑）
+    assert "Register-ScheduledTask" in script
+    assert "/api/v1/listener/status" in script
+
+
+def test_install_sh_inlines_base_url_and_systemd() -> None:
+    script = render_install_sh("https://arena.example.com")
+    assert 'BASE_URL="https://arena.example.com"' in script
+    assert '$BASE_URL/api/v1/listener/package' in script
+    assert "systemctl --user enable --now arena-listener.service" in script
+    assert "wait_online" in script
+
+
+def test_capabilities_cover_listener_features() -> None:
+    # 能力清单是前端「你缺什么」的唯一依据，写死在这里防止悄悄少一项
+    assert set(CAPABILITIES) >= {"turn_stream", "blocks", "cancel", "room_chat", "attachments"}

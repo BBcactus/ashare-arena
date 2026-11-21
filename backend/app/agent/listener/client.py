@@ -150,9 +150,22 @@ class ArenaClient:
         return self._unwrap(response.json())
 
     async def heartbeat(self) -> dict | None:
-        """打一次在线心跳（失败静默：在线只是观测，不影响干活）。"""
+        """打一次在线心跳（失败静默：在线只是观测，不影响干活）。
+
+        顺带自报版本与能力：用户在「我的 agent」上就能看到跑的是哪一版、缺哪些功能，
+        不用登到机器上翻日志。
+        """
+        from app.agent.listener import CAPABILITIES, __version__
+
         try:
-            return await self._post("/agent/heartbeat", {"endpoint": self.base_url})
+            return await self._post(
+                "/agent/heartbeat",
+                {
+                    "endpoint": self.base_url,
+                    "version": __version__,
+                    "capabilities": list(CAPABILITIES),
+                },
+            )
         except Exception:  # noqa: BLE001 - 心跳失败不该打断唤醒循环
             return None
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.domain.models import (
@@ -137,7 +137,14 @@ class SqlIdentityRepository:
     # ------------------------------------------------------------- 在线通道
 
     async def touch_channel(
-        self, agent_id: int, *, kind: str, endpoint: str = "", now=None
+        self,
+        agent_id: int,
+        *,
+        kind: str,
+        endpoint: str = "",
+        now=None,
+        version: str = "",
+        capabilities=None,
     ) -> None:
         from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -150,6 +157,8 @@ class SqlIdentityRepository:
             endpoint=endpoint or None,
             status="connected",
             last_seen_at=at,
+            listener_version=version or None,
+            capabilities=list(capabilities) if capabilities else None,
         )
         # 一个 agent 一种 kind 只留一行；按 (agent_id, kind) 冲突时更新活跃时间
         existing = (
@@ -163,10 +172,22 @@ class SqlIdentityRepository:
         if existing is None:
             await self.session.execute(stmt)
         else:
+            # 顺手收敛并发留下的重复行，否则「最新一条」可能不是刚心跳的那条
+            await self.session.execute(
+                delete(BridgeChannel).where(
+                    BridgeChannel.agent_id == agent_id,
+                    BridgeChannel.kind == kind,
+                    BridgeChannel.id != existing.id,
+                )
+            )
             existing.last_seen_at = at
             existing.status = "connected"
             if endpoint:
                 existing.endpoint = endpoint
+            if version:
+                existing.listener_version = version
+            if capabilities is not None:
+                existing.capabilities = list(capabilities)
         await self.session.flush()
 
     async def get_channel(self, agent_id: int, *, kind: str):
@@ -190,12 +211,23 @@ class SqlIdentityRepository:
             return {}
         rows = (
             await self.session.execute(
-                select(BridgeChannel).where(
-                    BridgeChannel.agent_id.in_(ids), BridgeChannel.kind == kind
-                )
+                select(BridgeChannel)
+                .where(BridgeChannel.agent_id.in_(ids), BridgeChannel.kind == kind)
+                # 并发首次心跳会插出重复行；按 id 升序，后写的覆盖先写的，取到的就是最新那条
+                .order_by(BridgeChannel.id)
             )
         ).scalars().all()
-        return {r.agent_id: r.last_seen_at for r in rows}
+        # 返回轻量快照而不是 ORM 行：调用方常常在 session 关闭后才读这些字段
+        from types import SimpleNamespace
+
+        return {
+            r.agent_id: SimpleNamespace(
+                last_seen_at=r.last_seen_at,
+                listener_version=r.listener_version,
+                capabilities=r.capabilities,
+            )
+            for r in rows
+        }
 
     async def commit(self) -> None:
         await self.session.commit()

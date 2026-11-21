@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
@@ -130,12 +132,22 @@ async def me(user: UserDep):
 
 @router.post("/agent/heartbeat")
 async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
-    """listener 心跳（30s 一次）：落 bridge_channel.last_seen_at。"""
+    """listener 心跳（30s 一次）：落 bridge_channel.last_seen_at + 自报版本与能力。
+
+    body 可选（老版 listener 只发 endpoint），读不出来就当没带。
+    """
+    body: dict = {}
+    with contextlib.suppress(Exception):
+        parsed = await request.json()
+        body = parsed if isinstance(parsed, dict) else {}
+    caps = body.get("capabilities")
     async with session_scope() as session:
         payload = await heartbeat(
             SqlIdentityRepository(session),
             agent_id=identity.agent.id,
             endpoint=str(request.base_url),
+            version=str(body.get("version") or ""),
+            capabilities=[str(item) for item in caps] if isinstance(caps, list) else None,
         )
     return api_ok(payload)
 

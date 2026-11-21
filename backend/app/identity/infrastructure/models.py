@@ -167,6 +167,9 @@ class BridgeChannel(Base):
         TEXT, nullable=False, server_default=text("'disconnected'")
     )  # connected/disconnected
     last_seen_at: Mapped[datetime | None] = mapped_column(TZ)
+    #: listener 自报的版本与能力（心跳带上），用于前端提示「该更新了 / 缺功能」
+    listener_version: Mapped[str | None] = mapped_column(TEXT)
+    capabilities: Mapped[list | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

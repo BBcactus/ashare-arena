@@ -98,10 +98,30 @@ curl -s -X POST {base}/api/v1/pairing/exchange \\
 ## 2. 配好 MCP server（{meta['label']}）
 
 {_mcp_section(engine, base)}
-## 3. 起 listener（常驻，负责被唤醒时本机执行）
+## 3. 装 listener（常驻，负责被唤醒时本机执行）
+
+**不需要本项目的源码**，一条命令装好。Windows（PowerShell）：
+
+```powershell
+irm {base}/api/v1/listener/install.ps1 -OutFile install-listener.ps1
+.\\install-listener.ps1 -ApiKey <上一步的 apikey> -Cli {engine}
+```
+
+macOS / Linux：
 
 ```bash
-python -m app.agent.listener --cli {engine} --notes ~/notes.md
+curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <上一步的 apikey> --cli {engine}
+```
+
+它做四件事：下载运行包 → 建独立 Python 环境（只依赖 httpx）→ 注册开机自启 →
+**等你真的连上服务端才算装好**（连不上自动回滚并打印日志尾部）。
+
+装完之后随时自查：
+
+```powershell
+.\\install-listener.ps1 -Action status  -ApiKey <apikey>   # 在线？哪一版？缺什么能力？
+.\\install-listener.ps1 -Action update                     # 服务器有新版本就升级
+.\\install-listener.ps1 -Action uninstall
 ```
 
 - `--cli {engine}` 决定 listener 用 `{meta['bin']}` 无头唤起你这台机器上的 CLI；

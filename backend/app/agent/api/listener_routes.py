@@ -1,0 +1,115 @@
+"""Listener 分发面：版本、安装脚本、运行包、本机状态。
+
+为什么单独一层：**用户机器上没有本仓库**。他们只会拿到一条命令（安装脚本地址）或一个
+packages 链接，所以「装什么、装哪版、装没装上」必须由服务端说了算，而不是让用户 `git clone`
+再 `python -m app.agent.listener.installer`。
+
+四个端点都不需要 JWT：
+- `version` / `package` / `install.*` 是公开分发物（包里没有密钥）；
+- `status` 用 agent apikey 认证，回答「我这台机器现在到底连上没有、跑的哪一版、缺什么能力」。
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Request
+from fastapi.responses import PlainTextResponse, Response
+
+from app.agent.listener import CAPABILITIES, MIN_PYTHON, __version__
+from app.identity.api.deps import AgentIdentityDep
+from app.identity.application.presence import ONLINE_TTL_SECONDS, is_online
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.infra.db import session_scope
+from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.time import now_utc
+
+router = APIRouter(prefix="/api/v1/listener", tags=["listener"])
+
+
+def _base_url(request: Request) -> str:
+    return str(request.base_url).rstrip("/")
+
+
+@router.get("/version")
+async def listener_version() -> dict:
+    """当前发布版：安装脚本据此判断「要不要更新」，心跳据此判断「是不是旧版」。"""
+    return api_ok(
+        {
+            "version": __version__,
+            "capabilities": list(CAPABILITIES),
+            "min_python": ".".join(str(part) for part in MIN_PYTHON),
+        }
+    )
+
+
+@router.get("/package")
+async def listener_package(request: Request) -> Response:
+    """运行包（zip）：解压即用，`pip install httpx` 就够，不需要本仓库。"""
+    from app.agent.listener.bundle import build_zip
+
+    blob = build_zip(_base_url(request))
+    return Response(
+        content=blob,
+        media_type="application/zip",
+        headers={
+            "content-disposition": f'attachment; filename="arena-listener-{__version__}.zip"',
+            "x-listener-version": __version__,
+        },
+    )
+
+
+@router.get("/install.ps1", include_in_schema=False)
+async def listener_install_ps1(request: Request) -> Response:
+    """Windows 一键脚本：`irm <base>/api/v1/listener/install.ps1 -OutFile i.ps1; .\\i.ps1 -ApiKey ...`
+
+    **响应带 UTF-8 BOM**：Windows PowerShell 5.1 读无 BOM 文件会按 GBK 解，中文注释里的字节
+    会把引号吃掉，`irm ... -OutFile` 存下来直接跑会报 Unexpected token。加了 BOM 就只剩一种解。
+    """
+    from app.agent.listener.bundle import render_install_ps1
+
+    body = ("﻿" + render_install_ps1(_base_url(request))).encode("utf-8")
+    return Response(content=body, media_type="text/plain; charset=utf-8")
+
+
+@router.get("/install.sh", response_class=PlainTextResponse, include_in_schema=False)
+async def listener_install_sh(request: Request) -> str:
+    """macOS/Linux 一键脚本：`curl -fsSL <base>/api/v1/listener/install.sh | sh -s -- --api-key ...`"""
+    from app.agent.listener.bundle import render_install_sh
+
+    return render_install_sh(_base_url(request))
+
+
+@router.get("/status")
+async def listener_status(identity: AgentIdentityDep) -> dict:
+    """这台机器上 listener 的现状：连没连、哪一版、缺哪些能力。
+
+    这是「我不清楚我的 listener 什么样了」的答案：一条命令就能看到全部，不用登机器翻日志。
+    """
+    agent = identity.agent
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        rows = await repo.list_channels([agent.id], kind="listener")
+    row = rows.get(agent.id)
+    at = now_utc()
+    last_seen = getattr(row, "last_seen_at", None)
+    installed = getattr(row, "listener_version", None)
+    capabilities = list(getattr(row, "capabilities", None) or [])
+    online = is_online(last_seen, now=at)
+    return api_ok(
+        {
+            "agent_id": agent.id,
+            "agent_name": agent.name,
+            "online": online,
+            "last_seen_at": last_seen.isoformat() if last_seen else None,
+            "online_ttl_seconds": ONLINE_TTL_SECONDS,
+            "listener_version": installed,
+            "latest_version": __version__,
+            "outdated": bool(installed) and installed != __version__,
+            "capabilities": capabilities,
+            "missing_capabilities": [item for item in CAPABILITIES if item not in capabilities]
+            if capabilities
+            else [],
+            "server_capabilities": list(CAPABILITIES),
+            # 通道行里记的是 listener 连接时用的服务端地址，前端可据此给出「同地址安装」命令
+            "server": getattr(row, "endpoint", None),
+        }
+    )

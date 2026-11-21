@@ -285,3 +285,85 @@ Running；于是下一次 `schtasks /Run` 被系统当成"已在运行"直接跳
 | 日志里 `401 Unauthorized` | apikey 失效 | 重新签发 key 再 `install` |
 | `status` 显示 `running:false` 但任务在 | 孤儿被杀或任务被系统禁用 | `install` 会自动清理同名任务后重装 |
 | 前端 agent 一直"离线" | 心跳没打出去 | 检查 listener 是否真在跑（`running` 应为 true） |
+
+## 14. 从服务器安装（用户视角，无需仓库）
+
+用户机器上没有本仓库。§13 的 `python -m app.agent.listener.installer` 只服务于**开发者本地**，
+面向用户的分发是三个由服务端现渲染的地址：
+
+| 地址 | 内容 | 鉴权 |
+|---|---|---|
+| `GET /api/v1/listener/install.ps1` | Windows 安装脚本（带 BOM，base_url 已内联） | 公开 |
+| `GET /api/v1/listener/install.sh` | macOS/Linux 安装脚本（同上） | 公开 |
+| `GET /api/v1/listener/package` | listener 运行包 zip（含版本号响应头 `x-listener-version`） | 公开 |
+| `GET /api/v1/listener/version` | `{version, capabilities, min_python}` | 公开 |
+| `GET /api/v1/listener/status` | 本 agent 的在线/版本/缺失能力自查 | apikey |
+
+一条命令（Windows）：
+
+```powershell
+irm https://<平台>/api/v1/listener/install.ps1 -OutFile install-listener.ps1
+.\install-listener.ps1 -ApiKey <apikey> -Cli claude
+```
+
+macOS / Linux：
+
+```bash
+curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <apikey> --cli claude
+```
+
+脚本做的事（与 §13 的语义一致，只是不依赖仓库）：找 3.10+ 的 Python → 下载运行包到
+`~/.arena/listener/pkg/<version>/` → 建独立 venv 装 `httpx` → 写 `run.cmd`/`run.sh` 与
+`install.json` → 注册开机自启（Windows 计划任务 `ArenaAgentListener` / Linux systemd user unit
+`arena-listener.service`）→ **轮询 `/api/v1/listener/status` 直到 `online:true`**，60 秒连不上就
+停任务、卸注册并报错。apikey 用 `setx`/`export` 落到用户环境变量，不写进 `install.json`。
+
+运维三条命令（脚本自带 `-Action` / `--action`）：
+
+```powershell
+.\install-listener.ps1 -Action status      # 本机版本 vs 服务器版本、任务与进程、在线、缺失能力、日志尾
+.\install-listener.ps1 -Action update      # 只换 pkg 与 run 脚本，保留 venv/install.json；装完照样验证在线
+.\install-listener.ps1 -Action uninstall   # 停任务、删注册、杀残留进程；日志保留
+```
+
+`status` 的输出就是用户问的那三件事：**连上没有**（`在线=True` + 上次心跳时间）、**是哪一版**
+（安装版本 / 服务器版本）、**有没有新功能**（`缺 N 项能力：xxx`，无缺失则不打印）。
+
+## 15. 版本、能力与升级
+
+- 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
+  `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
+- 心跳（30s）带 `version` + `capabilities`，服务端落到 `bridge_channel.listener_version/capabilities`，
+  于是「我的 agent」页面能直接显示：
+  - `listener v0.2.0`（在跑）/「未安装 listener」（从没连上）/「可更新 v0.2.0 → v0.3.0」/「缺 2 项能力」；
+  - 判定逻辑在 `identity/application/presence.py`：`outdated = version != 服务端 __version__`，
+    `missing_capabilities = 服务端能力 - 上报能力`。
+- 升级只换运行包：`update` 重新下载 zip 到 `pkg/<new>/`、重写 `run.cmd` 里的 `cd` 目录、重启任务；
+  venv 与 `install.json` 不动。自更新**不**在 listener 进程内做（进程自杀式替换容易装出半死状态）。
+- 老 listener 兼容：心跳 body 可选，没带 version 的按「未知版本」处理，不会因此被判为可更新而误催。
+
+### 15.1 分发链路踩过的坑
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| `install.ps1` 报 `Unexpected token '}'` | 脚本无 BOM，PowerShell 5.1 按 GBK 解码中文注释 | 服务端返回 `"﻿" + script` 的 UTF-8 |
+| 首次安装就中断在 `schtasks` | `$ErrorActionPreference="Stop"` 把「查不到任务」的 stderr 当致命错 | 改 `Continue`，关键处显式 `throw` |
+| `Invalid syntax. Mandatory option 'sc' is missing.` | `schtasks /TR "cmd.exe /c \"...\""` 嵌套引号被 PowerShell 吃掉 | 改用 `New-ScheduledTaskAction -Argument "/c `"<run.cmd>`""` + `Register-ScheduledTask` |
+| `can't open file '...\listener\run_listener.py'` | 包解压在 `pkg/<ver>/`，`cd $Root` 后再跑找不到入口 | `run.cmd` 从 `current.txt` 读版本后 `cd pkg/<ver>` |
+| `No pyvenv.cfg file` | 只判 `Scripts\python.exe` 存在，把上次残留的半成品当好的 | 判 `pyvenv.cfg`，缺失则整目录删掉重建 |
+| 首装/重装时文件被占用 | 旧 listener 还活着，占着 venv 与日志 | `Invoke-Install` 一开始就 `Stop-Listener` |
+| `update` 报「缺少 apikey」 | `setx` 只对新进程生效，当前会话及子进程仍是旧环境 | 回读 `[Environment]::GetEnvironmentVariable("ARENA_API_KEY","User")` |
+| `status` 显示 `listener 进程: 0` 但确实在跑 | 命令行特征写成 `$Root\run_listener.py`，实际入口在 pkg 子目录 | 匹配 `run_listener.py` + 含 `$Root`；计数用 `@($procs).Count` |
+| 前端一直「离线」，`last_seen_at` 停在很久以前 | `list_channels` 返回的是 datetime 而非行快照，`presence` 取 `getattr(row,"listener_version")` 恒空；并发首次心跳插出重复行，读到了旧那行 | 返回 `SimpleNamespace(last_seen_at, listener_version, capabilities)`；查询 `order_by(id)`；`touch_channel` 收敛同 (agent_id,kind) 的重复行 |
+
+### 15.2 验收脚本（本机端到端）
+
+```powershell
+# 1) 拿一条新 apikey，跑安装
+.\install-listener.ps1 -ApiKey <key> -Cli echo
+# 2) 三条运维命令
+.\install-listener.ps1 -Action status      # 期望：在线=True、安装版本=服务器版本、进程≥1
+.\install-listener.ps1 -Action update      # 期望：验证阶段再次「已连上」
+.\install-listener.ps1 -Action uninstall   # 期望：任务消失、进程 0
+# 3) 收尾：删测试 agent、清 %USERPROFILE%\.arena、清 ARENA_API_KEY 用户变量
+```

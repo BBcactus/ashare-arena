@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
@@ -331,19 +331,6 @@ async def me(identity: AgentIdentityDep):
 
 def _base_url(request: Request) -> str:
     return str(request.base_url).rstrip("/")
-
-
-@router.get("/listener/package")
-async def listener_package(request: Request) -> Response:
-    """下载 listener 运行包（zip）：解压后 `pip install httpx` 即可常驻，无需拉本仓库。"""
-    from app.agent.listener.bundle import build_zip
-
-    blob = build_zip(str(request.base_url).rstrip("/"))
-    return Response(
-        content=blob,
-        media_type="application/zip",
-        headers={"content-disposition": 'attachment; filename="arena-listener.zip"'},
-    )
 
 
 @router.get("/install.md", response_class=PlainTextResponse, include_in_schema=False)

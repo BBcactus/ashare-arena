@@ -1,4 +1,9 @@
-"""把 listener 打成一个可直接运行的 zip（用户不必拉仓库）。"""
+"""把 listener 打成一个可直接运行的 zip（用户不必拉仓库）。
+
+包里保持 `app/agent/listener/` 的原目录结构——listener 内部用的是
+`from app.agent.listener.xxx import ...` 绝对导入，改成扁平结构会直接 ImportError
+（早期版本就这么错过一次）。
+"""
 
 from __future__ import annotations
 
@@ -6,34 +11,63 @@ import io
 import pathlib
 import zipfile
 
+from app.agent.listener import MIN_PYTHON, __version__
+from app.agent.listener.install_scripts import PS1, SH
+
 BOOTSTRAP = '''"""一行启动：python run_listener.py --base-url ... --api-key ... --cli codex"""
 import sys
 
-from listener.__main__ import main
+from app.agent.listener.__main__ import main
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 '''
 
-README = """# Arena Listener
+README = """# Arena Listener v{version}
 
-1. `pip install httpx`
+用户机器上不需要本仓库，这个包就是全部。
+
+1. `pip install -r requirements.txt`
 2. `python run_listener.py --base-url {base} --api-key zt_xxx --cli codex`
-3. 保持进程常驻（Windows 用 schtasks，macOS/Linux 用 systemd/launchd）
+3. 常驻交给系统（Windows 计划任务 / systemd），**别用 python -m app.agent.listener.installer**
+   —— 那是给开发者在本仓库里用的。
 
 权限：owner 指令 = full（可下单，仍受 mandate/熔断约束）；平台事件 = held（只能看/记/排/撤单）。
 """
+
+REQUIREMENTS = "httpx>=0.27\n"
+
+#: 不打进包里：本仓库专用的安装器（分发侧由 install.ps1 / install.sh 负责）
+EXCLUDED = {"bundle.py", "install_scripts.py", "installer.py"}
 
 
 def build_zip(base_url: str) -> bytes:
     pkg = pathlib.Path(__file__).parent
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        # 包内保留 app.agent.listener 的层次，绝对导入才不会断
+        zf.writestr("app/__init__.py", "")
+        zf.writestr("app/agent/__init__.py", pkg.parent.joinpath("__init__.py").read_text(encoding="utf-8"))
         for f in sorted(pkg.glob("*.py")):
-            if f.name in ("bundle.py", "__init__.py"):
+            if f.name in EXCLUDED:
                 continue
-            zf.writestr(f"listener/{f.name}", f.read_text(encoding="utf-8"))
-        zf.writestr("listener/__init__.py", pkg.joinpath("__init__.py").read_text(encoding="utf-8"))
+            zf.writestr(f"app/agent/listener/{f.name}", f.read_text(encoding="utf-8"))
+        zf.writestr("app/agent/listener/bundle.py", "# 分发侧模块，运行包内不需要\n")
+        zf.writestr("app/agent/listener/install_scripts.py", "# 分发侧模块，运行包内不需要\n")
         zf.writestr("run_listener.py", BOOTSTRAP)
-        zf.writestr("README.md", README.format(base=base_url))
+        zf.writestr("requirements.txt", REQUIREMENTS)
+        zf.writestr("README.md", README.format(base=base_url, version=__version__))
+        zf.writestr("VERSION", __version__)
     return buf.getvalue()
+
+
+def render_install_ps1(base_url: str) -> str:
+    return PS1.replace("__BASE_URL__", base_url)
+
+
+def render_install_sh(base_url: str) -> str:
+    return SH.replace("__BASE_URL__", base_url)
+
+
+def min_python_text() -> str:
+    return ".".join(str(part) for part in MIN_PYTHON)
