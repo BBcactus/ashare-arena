@@ -38,3 +38,6 @@ backend/dev.log
 frontend/dev.log
 .dev-backend.pid
 .dev-frontend.pid
+
+# 房间附件（本地盘，运行时生成）
+backend/var/
