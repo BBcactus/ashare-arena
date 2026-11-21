@@ -1,0 +1,166 @@
+---
+title: 文档总览（LLM Wiki 入口）
+aliases: [Docs Index, 文档索引, MOC]
+status: living
+updated: 2026-11-22
+tags: [doc/index, domain/shared]
+code_anchor: [docs, scripts/check_docs.py]
+---
+
+# ashare-arena · 文档总览
+
+> 项目与 agent 分离，靠事件流桥接。**数字归工具，判断归 agent，执行归风控。**
+> 本页是 `docs/` 的唯一索引（MOC）：按领域找规范，或按任务找最小阅读集。
+
+## 怎么读
+
+1. 第一次进项目：`CLAUDE.md`（根）→ 本页 → [architecture](architecture.md) → [glossary](glossary.md)。
+2. 动手前：先查 [glossary](glossary.md) 与 [architecture](architecture.md)，用统一术语、放对的领域。
+3. 交付前：跑 `pytest` / `ruff` / `typecheck`，再跑 `python scripts/check_docs.py`。
+
+## 任务路由（按要做的事找最小文档集）
+
+| 要做的事 | 先读 | 再读 |
+|---|---|---|
+| 改撮合 / 交易账务 | [trading-engine](trading-engine.md) | [trading-rules-reference](trading-rules-reference.md) → [account-ledger](account-ledger.md) → [risk-control](risk-control.md) → [data-model](data-model.md) 交易节 → [testing](testing.md) |
+| 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
+| 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
+| 写前端页面 | `frontend/CLAUDE.md` | [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
+| 排障 / 查审计 | [observability](observability.md) | [event-catalog](event-catalog.md) → [security](security.md) → [deployment](deployment.md) |
+| 定新术语 / 新领域 | [glossary](glossary.md) | [architecture](architecture.md) → [config-and-decoupling](config-and-decoupling.md) |
+| 看接下来做什么 | [roadmap](roadmap.md) | [next-slices](next-slices.md) → [changelog](changelog.md)（已完成） |
+
+## 领域索引
+
+### 全局与横切
+
+| 文档 | 内容 |
+|---|---|
+| [architecture](architecture.md) | 9 领域 × 四层 / 事件中枢 / 依赖方向 |
+| [glossary](glossary.md) | 术语唯一事实来源，禁止别名 |
+| [time-semantics](time-semantics.md) | 双时间戳 / 三对齐 / 交易日历 |
+| [config-and-decoupling](config-and-decoupling.md) | 高内聚低耦合 / 配置四分类 |
+| [observability](observability.md) | trace / log / metrics / audit |
+| [security](security.md) | 认证 / 授权 / 防自激 / apikey |
+| [testing](testing.md) | 测试金字塔 / 交易规则精确单测 / 对拍 |
+| [deployment](deployment.md) | 环境隔离 / CI/CD / 备份 / 监控 |
+| [reuse-and-build](reuse-and-build.md) | 复用四档清单 / 数据源决策 |
+| [prompt-protocol](prompt-protocol.md) | 提问协议与斜杠命令 |
+
+### 市场与行情
+
+| 文档 | 内容 |
+|---|---|
+| [data-source-port](data-source-port.md) | 适配器 Port 抽象 / 数据模型 / 硬约束 |
+| [data-source-inventory](data-source-inventory.md) | 240+ 端点 / schema / 9 条坑 |
+| [collection-schedule](collection-schedule.md) | 采集进程 / 时间轴 / 锁与租约 |
+
+### 交易、账务与风控
+
+| 文档 | 内容 |
+|---|---|
+| [trading-engine](trading-engine.md) | 订单状态机 / 五档吃单 / 账务规则 |
+| [trading-rules-reference](trading-rules-reference.md) | 撮合/账务/风控的唯一事实来源 |
+| [account-ledger](account-ledger.md) | 资金三态 / 四表 / T+1 / 对账不变量 |
+| [risk-control](risk-control.md) | 三层 / mandate / 熔断 / 四闸门 |
+| [backtest-engine](backtest-engine.md) | 同链路重放 / 防未来函数 |
+
+### Agent 与桥接
+
+| 文档 | 内容 |
+|---|---|
+| [agent-cycle-and-arena](agent-cycle-and-arena.md) | 创建-订阅-唤醒循环 / 四循环 / 赛制 |
+| [agent-bridge](agent-bridge.md) | 桥接接口 / 会话生命周期 / 容错契约 |
+| [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 |
+| [agent-lifecycle](agent-lifecycle.md) | agent 身份与状态迁移 |
+| [agent-onboarding](agent-onboarding.md) | 首次配置向导 / 边界五问 |
+| [agent-chat-latency](agent-chat-latency.md) | 对话时延基线 / 分层归因 |
+| [notification](notification.md) | 通知三方向 / Push 唤醒 |
+
+### 契约与数据
+
+| 文档 | 内容 |
+|---|---|
+| [data-model](data-model.md) | 7 领域表结构 / 字段 / 约束 |
+| [event-catalog](event-catalog.md) | 全部事件 type / severity / payload |
+| [api-reference](api-reference.md) | REST API 清单（前端调用） |
+| [mcp-tools](mcp-tools.md) | MCP 工具清单（agent 调用） |
+| [tool-descriptions](tool-descriptions.md) | 工具描述 = prompt / 七段模板 |
+
+### 竞技与后台
+
+| 文档 | 内容 |
+|---|---|
+| [contest-config](contest-config.md) | 赛制全字段参数化 |
+| [admin-console](admin-console.md) | /admin 路由 / RBAC / 9 模块 |
+
+### 前端
+
+| 文档 | 内容 |
+|---|---|
+| [frontend-pages](frontend-pages.md) | 5 栏结构 / 组件树 / 图表封装 |
+| [chat-ui](chat-ui.md) | 对话三栏 / 未读·引用·撤回 / API 契约 |
+
+### 路线图与过程记录
+
+| 文档 | 内容 |
+|---|---|
+| [roadmap](roadmap.md) | 当前缺口 / 待补强 / 切片计划 |
+| [next-slices](next-slices.md) | 「接下来做什么」的排队表 |
+| [changelog](changelog.md) | 已落地记录（append-only） |
+| [proposal-agent-record](proposal-agent-record.md) | 提案：agent_record 战绩归档 |
+| [proposal-bust-scan](proposal-bust-scan.md) | 提案：爆仓巡检 |
+| [proposal-contest-isolation](proposal-contest-isolation.md) | 提案：比赛账户硬隔离 |
+| [proposal-prize-payout](proposal-prize-payout.md) | 提案：奖金派发幂等落账 |
+
+## 文档元数据（frontmatter）
+
+每篇文档头部必须有：
+
+```yaml
+---
+title: 术语表                 # 人类可读标题
+aliases: [Glossary, 术语]     # Obsidian 别名，便于搜索与双链
+status: stable                # stable | living | implemented | draft | deprecated
+updated: 2026-11-22           # 最后实质修改日期
+tags: [doc/reference, domain/shared]   # Obsidian 标签，doc/* + domain/*
+code_anchor: []               # 关联代码路径，必须真实存在
+---
+```
+
+- `status: living` = 持续更新（roadmap、next-slices、changelog、本页）。
+- `status: implemented` = 提案已落地，保留作决策依据。
+- 新增文档必须在本页登记，否则 `check_docs.py` 会报「未被索引」时先补索引。
+
+## 防漂移门闸
+
+```bash
+python scripts/check_docs.py          # error 退出码 1；warning 只提示
+python scripts/check_docs.py --warn-only
+```
+
+校验范围：
+
+- frontmatter 必填字段、status 枚举、日期格式、`code_anchor` 路径存在；
+- 文档间 `docs/*.md` 引用与相对链接目标存在；
+- `data-model.md` 表名 ⊆ 代码 `__tablename__`（规划表见白名单）；
+- `event-catalog.md` 事件 ⊆ `backend/app/shared/events/domain/catalog.py`；
+- `mcp-tools.md` 工具名与总数 ⊆ `backend/app/agent/api/mcp_server.py`；
+- 反向覆盖率（代码有、文档无）输出 warning，进 [roadmap](roadmap.md) 缺口表。
+
+CI 在 `.github/workflows/ci.yml` 中把 `check_docs.py` 与 ruff / pytest 一起跑。
+
+## 用 Obsidian 管理与查看
+
+1. Obsidian →「打开文件夹作为仓库」→ 选 `docs/`。
+2. `tags` 直接进标签面板（`doc/reference`、`domain/trading` 等可折叠）。
+3. `aliases` 让中英文名都能被快速切换器搜到。
+4. 图谱视图自动按文档间链接生成；本页是图谱中心。
+5. 建议把 `docs/.obsidian/workspace.json` 加入 `.gitignore`（个人布局不入库）。
+
+## 维护规则
+
+- **一篇文档一个主题**：落地日志进 [changelog](changelog.md)，不往规范文档里塞流水账。
+- **唯一事实来源**：字段/事件/工具以代码 + 本页校验为准；文档先改、代码后改的领域（事件、工具）以文档驱动。
+- **新增术语**：先登记 [glossary](glossary.md) 再写代码。
+- **新增文档**：建文件 → 加 frontmatter → 在本页登记 → 跑 `check_docs.py`。

@@ -1,3 +1,12 @@
+---
+title: 提案：agent_record 战绩归档
+aliases: [Proposal Agent Record]
+status: implemented
+updated: 2026-11-21
+tags: [doc/proposal, domain/competition]
+code_anchor: [backend/app/competition]
+---
+
 # 提案：`agent_record` 战绩归档（单场一行，聚合查询期算）
 
 > 状态：**已实现（2026-11-24）**。`agent_record` 表（迁移 `20261124_record01`）、

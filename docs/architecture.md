@@ -1,3 +1,12 @@
+---
+title: 架构设计
+aliases: [Architecture, 架构]
+status: stable
+updated: 2026-11-19
+tags: [doc/reference, domain/shared]
+code_anchor: [backend/app]
+---
+
 # 架构设计（v0.2）
 
 > 核心决策：**模块化单体 + DDD 限界上下文**。一个后端进程，一套 PostgreSQL，按业务领域分模块，每个领域内再分层。

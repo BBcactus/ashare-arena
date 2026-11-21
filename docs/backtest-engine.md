@@ -1,3 +1,12 @@
+---
+title: 回测引擎
+aliases: [Backtest, 回测]
+status: stable
+updated: 2026-11-19
+tags: [doc/spec, domain/trading]
+code_anchor: []
+---
+
 # 回测引擎
 
 > 回测 = 用历史数据重放实盘链路，验证策略 / 打法。**与实盘共用同一套撮合 / 风控 / 账务代码**，只是数据源换成历史快照。这是防跑偏的根基：回测结果和实盘结果才可比。

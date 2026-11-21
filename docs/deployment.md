@@ -1,3 +1,12 @@
+---
+title: 部署运维
+aliases: [Deployment, 部署]
+status: stable
+updated: 2026-11-19
+tags: [doc/guide, domain/ops]
+code_anchor: []
+---
+
 # 部署 / 运维
 
 > 对齐真实量化系统的部署实践：**环境隔离 + 容器化 + CI/CD + 密钥管理 + 数据备份 + 监控告警**。实盘系统「挂了能不能快速发现、数据能不能恢复」和「功能对不对」同等重要。

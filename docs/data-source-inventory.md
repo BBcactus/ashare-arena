@@ -1,3 +1,12 @@
+---
+title: 数据源清单
+aliases: [Data Source Inventory, 数据源]
+status: stable
+updated: 2026-11-19
+tags: [doc/reference, domain/marketdata]
+code_anchor: [backend/app/marketdata]
+---
+
 # 数据对接清单（迁移自「龙头战法」）
 
 > 目标：把 `D:\龙头战法` 里已验证可用的数据对接能力，作为 `ashare-arena` 的数据层基座输入。

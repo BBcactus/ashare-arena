@@ -1,3 +1,12 @@
+---
+title: 安全细则
+aliases: [Security, 安全]
+status: stable
+updated: 2026-11-20
+tags: [doc/reference, domain/shared, domain/security]
+code_anchor: [backend/app/shared/security]
+---
+
 # 安全细则
 
 > 对齐真实券商 / 交易所的安全模型：**身份认证（谁在操作）→ 授权（能做什么）→ 风控（能做多大）→ 审计（做了什么）→ 隔离（账户隔离）**。任何一层缺失，agent 都可能越界操作。

@@ -1,3 +1,12 @@
+---
+title: 测试规范
+aliases: [Testing, 测试]
+status: stable
+updated: 2026-11-20
+tags: [doc/reference, domain/shared, domain/testing]
+code_anchor: [backend/tests]
+---
+
 # 测试规范
 
 > 测试是「实现按真实规则正确」的验证。**交易规则的计算函数必须有精确单测**（涨跌停 / 费用 / 五档吃单 / 申报单位 / T+1），因为这是「数字归工具」的根基——数字错了，agent 的判断就全错了。

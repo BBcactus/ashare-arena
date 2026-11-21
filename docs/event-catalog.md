@@ -1,3 +1,12 @@
+---
+title: 事件类型目录
+aliases: [Event Catalog, 事件目录]
+status: stable
+updated: 2026-11-22
+tags: [doc/spec, domain/shared, domain/events]
+code_anchor: [backend/app/shared/events/domain/catalog.py]
+---
+
 # 事件类型目录（Event Catalog）
 
 > 事件中枢（`shared/events`）的全部事件类型。开发时**事件 type 只从这里取，不临时发明**；新增事件类型先改本文档。每个事件定义 type、severity、payload、origin、典型订阅者、dedupe_key。
@@ -58,6 +67,9 @@
 | `agent.note_created` | P2 | agent 写了笔记 | `{note_id, subject}` | 该 agent（跨唤醒记忆） | `note:{note_id}` |
 | `agent.idle` | P2 | 连续 3 次 idle | `{agent_id, count}` | 该 agent（降频提醒） | `idle:{agent}:{day}` |
 | `agent.wake_done` | P2 | 一次唤醒收尾 | `{agent_id, outcome, next_at}` | 平台内部（审计） | `wakedone:{run_id}` |
+| `agent.unbound` | P1 | 解绑引擎（换 CLI 前先断开） | `{agent_id, engine, reason, target_agent_id}` | 该 agent 的 listener（本地清理） | `agent.unbound:{agent_id}:{as_of}` |
+| `agent.deleted` | P0 | agent 软删除 | `{agent_id, name, engine, target_agent_id}` | 该 agent 的 listener（清目录）+ owner | `agent.deleted:{agent_id}` |
+| `agent.self_trigger` | P2 | agent 自建触发事件（防自激，每天 ≤3 条） | `{...payload, reason}` | 该 agent | `agent.self_trigger:{agent_id}:{uuid}` |
 
 ### schedule（节律事件，origin=scheduler）
 

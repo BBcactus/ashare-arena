@@ -1,3 +1,12 @@
+---
+title: 提问协议
+aliases: [Prompt Protocol, 提问]
+status: stable
+updated: 2026-11-22
+tags: [doc/reference, domain/workflow]
+code_anchor: [.claude]
+---
+
 # 提问协议：10 句 prompt 的落地设计
 
 > 你给了 10 句「防 AI」的 prompt。这篇回答三件事：**它们该放在哪一层**、**能不能自动带出来**、**跟现有规范哪里会打架**。

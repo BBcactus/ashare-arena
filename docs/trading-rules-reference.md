@@ -1,3 +1,12 @@
+---
+title: A 股交易规则基准
+aliases: [Trading Rules, 交易规则]
+status: stable
+updated: 2026-11-20
+tags: [doc/reference, domain/trading]
+code_anchor: [backend/app/shared/kernel/trading_rules.py]
+---
+
 # 真实 A 股交易规则基准（trading-rules-reference）
 
 > 本文件是 ashare-arena 交易引擎的**唯一事实来源**。所有撮合、账务、风控、交收逻辑必须以本文件为准，**不得**以龙头战法旧实现（`D:\龙头战法`）的简化逻辑为标准。

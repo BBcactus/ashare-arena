@@ -1,3 +1,12 @@
+---
+title: 可观测性与审计
+aliases: [Observability, 审计]
+status: stable
+updated: 2026-11-19
+tags: [doc/reference, domain/shared]
+code_anchor: [backend/app/shared/observability, backend/app/shared/audit]
+---
+
 # 可观测性与审计（Observability & Audit）
 
 > 铁律：**全程可记录、可审计、可观测。** 每一条业务链路都能从头到尾追出来；agent 的每一个操作都留痕、不可篡改。

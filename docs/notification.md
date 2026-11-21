@@ -1,3 +1,12 @@
+---
+title: 通知通道
+aliases: [Notification, 通知]
+status: stable
+updated: 2026-11-21
+tags: [doc/spec, domain/system]
+code_anchor: []
+---
+
 # 通知通道
 
 > 平台与 agent、平台与人之间的消息推送。对齐真实世界的「券商委托回报推送 + 行情推送 + 风控预警」三件套：**该推的推，不该推的不推，推了要可靠**。

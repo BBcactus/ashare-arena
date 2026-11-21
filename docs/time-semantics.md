@@ -1,3 +1,12 @@
+---
+title: 时间语义
+aliases: [Time Semantics, 时间]
+status: stable
+updated: 2026-11-20
+tags: [doc/reference, domain/shared, domain/time]
+code_anchor: [backend/app/shared/kernel]
+---
+
 # 时间语义（Time Semantics）
 
 > A股数据最致命的 bug 来源是"时间对不上"。本项目强制**双时间戳 + 三对齐**，所有数据、prompt、判断都要遵守。

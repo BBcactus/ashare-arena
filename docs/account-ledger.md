@@ -1,3 +1,12 @@
+---
+title: 账户资金模型
+aliases: [Account Ledger, 资金账务]
+status: stable
+updated: 2026-11-21
+tags: [doc/reference, domain/trading, domain/account]
+code_anchor: [backend/app/trading]
+---
+
 # 账户与资金模型（Account & Ledger）
 
 > 真实世界 = 资金账户（可用/可取/冻结三态）+ 证券账户（持仓）。本文件定模拟盘的账户/资金/持仓/流水四表 + T+1 交收 + 对账不变量。

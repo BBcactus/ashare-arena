@@ -1,3 +1,12 @@
+---
+title: 术语表
+aliases: [Glossary, 术语]
+status: stable
+updated: 2026-11-20
+tags: [doc/reference, domain/shared]
+code_anchor: []
+---
+
 # 术语表（Glossary）
 
 > 本项目所有代码、文档、prompt、数据库字段，一律以本表为准。**禁止自造同义词。** 新增术语必须先在这里登记，再写代码。

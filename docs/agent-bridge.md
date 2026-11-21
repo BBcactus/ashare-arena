@@ -1,3 +1,12 @@
+---
+title: Agent Bridge 桥接层
+aliases: [Agent Bridge, 桥接层]
+status: stable
+updated: 2026-11-21
+tags: [doc/reference, domain/agent]
+code_anchor: [backend/app/agent, backend/app/identity]
+---
+
 # Agent Bridge —— 桥接层 + 会话事件 + 容错契约
 
 > 本文定义平台与外部 agent 之间的连接层。**项目与 agent 分离，靠事件流桥接。** 这是本项目的核心组件之一。

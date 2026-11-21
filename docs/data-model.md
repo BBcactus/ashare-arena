@@ -1,3 +1,12 @@
+---
+title: 数据字典
+aliases: [Data Model, 数据字典]
+status: stable
+updated: 2026-11-21
+tags: [doc/spec, domain/shared, domain/database]
+code_anchor: [backend/app, backend/alembic/versions]
+---
+
 # 数据模型（Data Model）
 
 > 全项目统一的数据字典。所有领域的表结构、字段、约束在此定义，开发以此为准，**不各自发明字段**。字段命名沿用已梳理文档（identity.py / sched.py / collector.py / trading-engine / account-ledger 等）的口径。

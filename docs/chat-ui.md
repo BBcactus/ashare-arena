@@ -1,3 +1,12 @@
+---
+title: 对话页结构
+aliases: [Chat UI, 对话页]
+status: stable
+updated: 2026-11-21
+tags: [doc/spec, domain/frontend]
+code_anchor: [frontend]
+---
+
 # 对话页结构与交互（三栏会话模型）
 
 > 三栏会话模型（身份栏 / 会话列表 / 消息流），落到我们「对话」栏（`frontend-pages.md` §三.3）。

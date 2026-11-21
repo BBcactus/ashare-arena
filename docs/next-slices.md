@@ -1,3 +1,12 @@
+---
+title: 后续切片计划
+aliases: [Next Slices, 排队表]
+status: living
+updated: 2026-11-21
+tags: [doc/log, domain/planning]
+code_anchor: []
+---
+
 # 后续切片计划（一次性排完，按此顺序自主推进）
 
 > 原则：一次一片、一片一提交；先读 `docs/` 再写码；不新增口径除非先写进文档。

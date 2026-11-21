@@ -1,3 +1,12 @@
+---
+title: 比赛赛制参数化
+aliases: [Contest Config, 赛制]
+status: stable
+updated: 2026-11-22
+tags: [doc/spec, domain/competition]
+code_anchor: [backend/app/competition]
+---
+
 # 比赛赛制配置（Contest Config）
 
 > 比赛规则**全部参数化**，由管理员在后台制定，不写死在代码里。创建一场比赛 = 填一张参数表。规则是数据不是代码（对齐 `config-and-decoupling.md`）。

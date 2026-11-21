@@ -1,0 +1,484 @@
+---
+title: 落地日志
+aliases: [Changelog, 变更日志]
+status: living
+updated: 2026-11-22
+tags: [doc/log, domain/planning]
+code_anchor: []
+---
+
+# 落地日志（Changelog）
+
+> 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+> 按写入顺序排列，非严格时间序。
+
+### ✅ 已落地：后台用户管理（2026-11-22）
+
+- 背景：用户侧没有「忘记密码」自助入口，测试账号 awu 失联时只能改库；后台此前也没有用户列表，看不到注册了多少人。
+- 后端：`identity/domain/ports.py` + `infrastructure/sql_repository.py` 补 `get_user_by_id / list_user_accounts / update_user_password / update_user_status / update_user_display_name`；新增用例 `identity/application/admin_users.py`（`ListUsers` / `CreateUser` / `ResetUserPassword` / `SetUserStatus` / `UpdateUserProfile`，临时口令 12 位、去掉易混字符，库中仍只存 pbkdf2 哈希）；新增 `identity/api/admin_user_routes.py`（`GET/POST /admin/users`、`POST /admin/users/{id}/password`、`PATCH /admin/users/{id}`，写操作落 `admin.user.*` 审计）；迁移 `20261125_userperm01` 给 operator 加 `identity:user:read|write`、analyst 加 `identity:user:read`。
+- 前端：`pages/admin/AdminUsersPage.tsx`（列表 + agent/账户计数 + 搜索 + 新建 + 重置口令弹明文 + 启停用）、`admin-nav.ts` 运营组加「用户管理」、`App.tsx` 加 `/admin/users`、`lib/admin-api.ts` 加四个函数。
+- 口径：**不做删除**——用户下面挂着 agent/账户/报名/审计，停用即终点；重置口令不会吊销已签发的用户 JWT（无服务端会话表），要立刻踢下线用「停用→启用」。
+- 验证：`pytest` 556 passed（新增 5 条：临时口令哈希与可用、显式口令长度、未知用户 404、停用后登录被拒、显示名空白）；`alembic upgrade head` 成功；真实链路（管理员登录 → 列表 13 人 → 重置 awu → awu 新口令登录 → 停用/恢复）全部 200；`tsc -b` 通过。
+
+### ✅ 已落地：搜索（拼音）+ 指数扩充 + 顶栏（2026-11-20）
+
+- 后端：`securities.name_pinyin/name_initials` + 新表 `sector_meta`（迁移 `e96689f307e0`，回填 5,927 只证券 / 1,205 个板块）；`GET /market/search`（代码/名称/全拼/首字母，精确代码优先，个股+板块）、`GET /market/index-snapshot`（6 指数 + 9 外盘，盘中缺当日按指数补实时，外盘缺失 `unavailable`）；竞价 `q` 同步支持拼音。
+- 前端：桌面顶栏（日期+时段 / 6 指数带 / 全局搜索 / 秒级时钟）；首页指数 6 个 + 外盘卡；个股页搜索（URL `?q=`，匹配度排序、清空回排行）；竞价页搜索写回 URL。
+- 验证：`pytest` 137 passed、ruff 干净、`tsc -b` + `npm run build` 通过；`q=yhdz` → 银河电子首位、`q=pufa` → 浦发银行、`q=银行` → 银行股、`q=bdt` → 半导体板块。
+
+### ✅ 已落地：个股详情页按东财/同花顺排版（2026-11-19）
+
+- 后端：`marketdata/domain/models.py::StockExtras`、`ports.py::StockProfilePort`、`eastmoney.get_stock_extras()`（ulist `f8,f9,f10,f20,f21,f23,f62,f100`）、`application/get_profile.py::GetStockProfile`、`GET /api/v1/market/stock/{code}/profile`（行情走 quote 端口，盘后自动读库）。
+- 前端：`components/market/stock-detail.tsx` 重写为东财式排版——价格区 + 15 项指标网格 + 日/周/月 K 切换 + 五档 + 资金/板块、涨停、龙虎榜三张身份卡；`useStockKline(code, period)` 支持周期，新增 `useStockProfile`。
+- 验证：`pytest` 107 passed、`ruff` 全绿、`npm run typecheck` / `npm run build` 通过；600000（银行Ⅱ、PE 6.59）与 002242（涨停 3日3板、龙虎榜席位）实测有值。
+
+### ✅ 已落地：涨停原因（同花顺涨停揭秘）2026-11-19
+
+- 后端：`domain/models.py::ZtReason`、`ports.py::ZtReasonPort`、`infrastructure/ths.py::ThsZtReasonAdapter`（分页 200/页、SSLEOF 重试）、`application/get_snapshot.py::GetZtReasons`、`application/sync.py::SyncZtReasons`、`GET /market/zt-reasons?date=`、采集 CLI `--what reasons`；表 `zt_reason`（PK trade_date+code，tags jsonb，带 ingested_at）。
+- 个股详情：`/market/stock/{code}/profile` 增加 `zt_reason`，前端新增「涨停原因」卡片（原因整串 + 标签 Badge + 换手板/几天几板 + 首封时间）。
+- 验证：`pytest` 108 passed、`ruff` 全绿、`npm run typecheck`/`build` 通过；2026-11-19 实测 23 只全部有原因并落库（九阳股份 = 厨房小家电+机器人投资+「羊」字辈）。
+
+## ✅ 已落地：照搬龙头战法行情数据域（2026-11-19）
+
+- **表结构**：`kline_daily` 增加 `hfq_*`；`auction_daily/sector_daily/lhb_*` 补列；新增 `emotion_daily / seal_snapshot / kline_minute / stock_theme / theme_daily / stock_flow / margin_north_daily / pool_flow / index_meta / overseas_kline / market_intraday / lhb_org / lhb_stock_stat / lhb_market_stat / lhb_seat_stats`（迁移 `20261119_e4764879e186`）。
+- **派生计算**（`marketdata/domain/sentiment.py` + `application/emotion.py`）：情绪五档、六指标、天气 6 格、连板梯队（首板/2板/…）、晋级率、昨日涨停溢价。
+- **采集**（`scripts/sync_marketdata.py`）：`--what emotion|flows|themes|minute|seal|reasons` 增量采集；龙虎榜派生 `lhb_stock_stat/lhb_market_stat/lhb_org`（一条 TRADE_ID 一条记录，金额不跨记录相加）。
+- **历史搬迁**（`scripts/import_from_longtou.py`）：从龙头战法 PG 库分批 COPY 到本项目，幂等；已搬 18,376,756 根日线（含 hfq 回填）、龙虎榜 5 年 92,482 条记录 / 923,774 条席位、板块 159,541 行 + 资金流 127,577 行 + 成分股 96,759 行、情绪 31 天、分钟线 65,760 根、封单 2,988 行、指数 29,572 根等。
+- **接口**：`GET /market/emotion`、`GET /market/board-history`（情绪趋势/资金面/题材/外盘/龙虎榜资金）。
+- **前端**：行情首页改为龙头战法式 Dashboard（指数条 → 情绪大卡 → 左 8 栏天梯+四表 → 右 4 栏天气/领涨/主线板块/题材归因/资金面），并新增 `EmotionTrend` 迷你趋势图。
+
+### ✅ 已落地：账户后台化（2026-11-21）
+
+- 新增 `/api/v1/admin/accounts`（GET/POST）、`/{id}`（PATCH 改名）、`/{id}/archive|unarchive`、DELETE 与 `/api/v1/admin/principals`；权限 `account:account:read` / `account:account:write`（迁移 `20261124_acctperm01` 给 `operator` 角色补齐）。
+- 前端新增 `/admin/accounts`（含绑定/解绑 agent）；`/me/accounts`、账户详情页、agent 详情页移除新建/改名/归档/删除/绑定/解绑，只保留浏览、下单与交易记录。
+- 审计：`admin.account.create|rename|archive|unarchive|delete|bind|unbind`。
+
+### ✅ 已落地：比赛后台化 + 取消报名/退赛 + 远程 MCP（2026-11-21）
+
+- **比赛域**：用户侧只剩看/报名/取消报名/退赛（`GET /contests/{id}/me`、`POST /contests/{id}/cancel`、`POST /contests/{id}/withdraw`）；建赛/改赛/取消赛事/结算/报名名单全部移到 `/api/v1/admin/contests`（读 `contest:contest:read` / 写 `contest:contest:write` / 结算 `contest:settle:write`）。
+- **事件**：`contest.joined`、`contest.entry_cancelled`、`contest.withdrawn`、`contest.cancelled`；`EntryStatus.CANCELLED`（开赛前取消并退报名费；开赛后只能退赛且不退费）。
+- **前端**：删除用户侧「新建账户」「新建赛事」入口；大赛页按报名状态切换 报名 / 取消报名 / 退赛；新增 `/admin/contests` 管理页（建赛、编辑、取消赛事、结算、报名名单）与 `/admin/accounts`（开通/改名/归档/删除），账户详情页只读。
+- **MCP**：改为远程 Streamable HTTP（`{base}/mcp`，`Authorization: Bearer <apikey>`），install.md / onboarding / listener 唤起全部改用 `type:http`；接入方不需要克隆仓库或本机装 `app` 包。stdio 仅保留本机调试。
+- **reload 卡死**：根因是 Windows 上 uvicorn reload 给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE/事件流长连接让 worker 不退出，新 worker 永不启动。改为 `backend/run.py` 用 watchfiles 监督：改动 → kill worker → 重新拉起（实测 1s 内完成）。`start-dev.ps1` 与 `CLAUDE.md` 同步。
+- 验证：`pytest` **538 passed**、`ruff` 全绿、`npm run typecheck` / `npm run build` 通过；`/mcp` 未带 key 返回 401。
+
+## 六、实现进度（代码）
+
+### ✅ 已落地：比赛七态状态机 + 报名审批流（2026-11-25）
+
+- **七态**：`draft → published → applying → running → settling → finished → archived`，`cancelled` 可从任意未结算态进入；只允许顺向。
+  `phase()` 只按日期推导 `applying/running/settling`，管理员显式态不漂移；旧库 `pending` 由迁移 `20261125_states01` 改为 `applying`。
+- **报名审批**：`eligibility=approval` 时 `join` 落 `pending`、不扣费、不建账户，发 `contest.entry_requested`；
+  管理员 approve 才建比赛账户+扣费→`active`（发 `joined` + `entry_approved`），reject 置 `rejected`（发 `entry_rejected`）。
+  pending 可无退款撤回。后台端点 `POST /admin/contests/{id}/entries/{entry_id}/approve|reject`。
+- **状态流转端点** `POST /admin/contests/{id}/transition`，非法回退 `409 contest.invalid_transition`，提前进 running/settling 由日期门槛拒；发 `contest.status_changed`。
+- **后台页面**：报名名单 pending 行有「通过/拒绝」，赛事头部有「进入下一状态」。
+- 事件目录新增 5 个比赛事件；`contest-config.md` 新增 4.1/4.2；`admin-console.md`、`api-reference.md` 同步。
+- 验证：550 passed、ruff 全绿、前端 typecheck/build 通过。
+
+### ✅ 已落地：MCP 工具描述对齐 Claude Code 写法（2026-11-24）
+
+> 依据 `docs/tool-descriptions.md`：工具描述是每轮随请求重发的 prompt，要写成「行为指令」而不是标签。
+
+- **描述重写**：32 个工具统一为「功能 → 何时用 → 参数边界 → 返回形状 → 失败后动作」；`order_place` 明确入队非成交、L1 需 confirmed、held 拒单。
+- **参数进 schema**：全部改 `Annotated[..., Field(description=..., ge/le/max_length)]`，上限/枚举由客户端可见。
+- **错误即 prompt**：`ArenaError` 带 `code`，`_request` 解析 `payload.data.code`；`CODE_HINT` 把 30 个领域错误码映射为下一步动作，`gap` 输出 `[code] message｜下一步：hint`。
+- **调用纪律**：`server.instructions` 写明 whoami 优先、看→记→排→收尾、下单序列、不重复读、held 权限、比赛流程。
+- **接入自查**：`install.md` / `onboarding_prompt` / `skill.md` 第一步都要求 `agent_whoami` 核对身份，防接错 key 操作别人账户。
+- **文档对账**：`docs/mcp-tools.md` 按代码重写（修正 order_type/idempotency_key、kline period、wake.schedule 的 at→due_at、plan.create 的 code→plan_id、watch.create 条件参数等错配）。
+- **验证**：`pytest` 全量 **547 passed**、`ruff` 全绿；远程 `/mcp` tools/list 32 个、`agent_whoami` 实调返回 agent 3。
+
+### ✅ 已落地：比赛账户硬隔离（2026-11-24）
+
+> 此前 `ensure_account` 复用个人账户，比赛资金与个人资金同池、可提现、多 agent 抢同一账户。按 `docs/proposal-contest-isolation.md` 落地。
+
+- **归属列**：`capital_account.contest_id` / `owner_agent_id`；`(contest_id, owner_agent_id) WHERE contest_id IS NOT NULL` 部分唯一（迁移 `20261124_isolation01`）。
+- **建户与绑定**：`ensure_account(..., agent_id, contest_id)` 每场每 agent 独立建 `source='contest'` 账户，`withdrawable_cash=0`，自动绑定并设为默认（清旧默认）；一个账户至多一个 active 绑定，故不能共用。
+- **个人口径**：`get_account_by_principal` 只取 `contest_id IS NULL` 的未归档账户，个人充值/汇总/默认下单不会误落比赛资金。
+- **可提现**：`Account.sync_withdrawable()` 统一写（比赛账户恒 0），替换 orders/matching 4 处手算。
+- **赛后**：`SettleContest` 发奖后归档比赛账户（撤绑定 + `archived_at`）；奖金改入**个人账户**（否则归档后拿不到）。
+- **历史**：旧 `contest_entry` 指向的共享/个人账户不回填（grandfather）。
+- **已知偏差**：报名费仍从比赛账户扣（文档口径是从个人扣），切换依赖资金通道，记录在提案 §4。
+- **验证**：`pytest` 全量 **528 passed**、`ruff` 全绿；新增 `tests/test_contest_account_isolation.py` 10 例。
+
+### ✅ 已落地：爆仓巡检（2026-11-24）
+
+> 此前爆仓只在榜单查询时临时覆盖展示、结算时才落库，赛中爆仓要等到赛末才淘汰。按 `docs/proposal-bust-scan.md` 落地「只标记不强平」。
+
+- **用例**：`ScanContestBusts`（`app/competition/application/contests.py`），扫描 `phase==running` 且 `settled_at is None` 的比赛。
+- **调度**：`scheduler.add_daily_job("contest-bust-scan", time(15, 35), _scan)`（`app/main.py`），交易日闸门由 `DataScheduler` 负责。
+- **口径**：与榜单共用 `_bust_metrics`：`return_pct <= bust_threshold`（默认 -0.90）；`base = snapshot.initial_capital or contest.initial_capital`。
+- **动作**：仅 `status=eliminated` + `reason=bust:{return_pct}` + `contest.eliminated`（P0，dedupe `elim:{contest}:{agent}`）；无快照记 gap 不淘汰。
+- **边界**：不强平、不禁单、不冻结账户（mandate 的职责）；只扫 ACTIVE 行，重复扫描幂等。
+- **修复**：`SettleContest` 的赛末判断从 `now_cn()` 改为传入的 `at`，测试可注入时点。
+- **验证**：`pytest` 全量 **518 passed**（新增：爆仓标记+事件一次、重复扫不重复、无快照 gap 不淘汰、已结算跳过）；`ruff` 全绿。
+
+### ✅ 已落地：`agent_record` 单场战绩（2026-11-24）
+
+> 此前结算只发奖不留战绩，账户归档/清理后历史成绩不可追。按 `docs/proposal-agent-record.md` 落地：单场一行、跨场聚合查询期算。
+
+- **表**：`agent_record`（迁移 `20261124_record01`），字段 `agent_id/contest_id/return_pct/rank/win_rate/bust_rate/created_at`，`UNIQUE(contest_id, agent_id)` + `ix_agent_record_agent`。
+- **口径**：`win_rate` = 单场 `return_pct > 0` ? 1 : 0；`bust_rate` = 该场爆仓 ? 1 : 0；跨场聚合 = `AVG`，排序 胜率降 → 爆仓率升 → 收益降。
+- **写入**：`SettleContest` 与 `settled_at`、事件同一事务；只在首次结算写；无快照/无账户不写行；`withdrawn` 不参与。
+- **幂等**：端口 `save_agent_records` 用 `INSERT ... ON CONFLICT (contest_id, agent_id) DO NOTHING`。
+- **验证**：`pytest` 全量 **516 passed**（新增：盈利/爆仓各写一行且字段正确、重复结算不重复、无快照跳过）；`ruff` 全绿；迁移已应用。
+- **未做**：跨场战绩聚合查询/接口（当前无调用方）、账户归档本身。
+
+### ✅ 已落地：比赛资金幂等落账（prize-payout 案 A，2026-11-24）
+
+> 结算「发奖」与「写 `settled_at`」分属两个事务，崩溃重放会二次发奖，且 `charge/credit` 从不写流水，事后无法对账。按 `docs/proposal-prize-payout.md` 的案 A 落地，不建 `prize_payout` 表。
+
+- **幂等键**：`oms_ledger` 新增 `dedupe_key text NULL` + 部分唯一索引 `uq_oms_ledger_dedupe ... WHERE dedupe_key IS NOT NULL`（迁移 `20261124_payout01`）。
+- **单事务落账**：`TradingAccountAdapter.charge/credit` 改为 `_move`：锁账户行（`get_account(for_update=True)`）→ 写流水 → 改现金 → 一次 commit；带 `dedupe_key` 时先查流水，已存在直接返回 `True`；并发撞唯一索引（`IntegrityError`）回滚后同样视为已处理。
+- **调用侧**：报名费 `contest:{id}:entry:{agent}`（type `contest_entry`）、奖金 `contest:{id}:prize:{agent}`（`contest_prize`）、退款 `contest:{id}:entry:refund:{agent}`（`contest_refund`）。
+- **口径**：奖金仍进报名绑定的比赛账户（延续现有代码，文档冲突待 owner 拍板）。
+- **验证**：`pytest` 全量 **514 passed**（新增 3 例：适配器同 dedupe_key 只入账一次且流水一条、余额不足不落流水、零金额不碰仓储；结算用例锁定 prize dedupe_key/type）；`ruff` 全绿；迁移已应用。
+
+### ✅ 提案：比赛域三处待定口径（2026-11-21 成文，2026-11-24 全部落地）
+
+> 用户要求先出最保守方案再动代码。三份提案均按「少引入配置面、不跨域原子事务、不做未定义动作」写，现已按默认口径实现：
+
+- `docs/proposal-prize-payout.md`：给 `oms_ledger` 加 `dedupe_key` 部分唯一索引，`credit/charge` 单事务幂等落账，替代 `prize_payout` 明细表——解决结算重放的二次发奖窗口。
+- `docs/proposal-agent-record.md`：`agent_record` 单场一行、`UNIQUE(contest_id, agent_id)`，`win_rate/bust_rate` 单场存 0/1、跨场 `AVG`；结算同事务写入，无快照不写 NULL 行。
+- `docs/proposal-bust-scan.md`：每交易日 15:35 扫 `RUNNING` 比赛，只标记 `ELIMINATED` + 发 `contest.eliminated`，不强平、不禁单（跨域 mandate 口径未定）。
+
+### ✅ 已落地：报名费失败补偿（比赛域切片，2026-11-21）
+
+> `JoinContest` 的 `charge` 与 `create_entry` 走两个独立事务：`charge` 已 commit 后 entry 落库失败（并发撞 `uq_contest_entry_agent` 等），会出现「没报上名却扣了报名费」。文档标着「报名费退还流程未做」，本次先补内部失败补偿，不动退赛/赛事取消的对外退款流程。
+
+- **补偿**：`charge` 成功后把 `create_entry + 奖金池累加 + commit` 包进 try/except；异常时按 `contest:{id}:entry:refund` 全额退回报名费再抛出原异常，奖金池保持原值。退款自身失败只记 `logger.exception`，不覆盖原始异常。
+- **边界**：仍不是跨域原子事务（交易账户与竞赛库各自 commit）。兜底覆盖的是「进程内写 entry 失败」；若进程在 charge 后瞬间崩溃，补偿不会执行——与结算残留窗口同类，彻底解决要统一工作单元或退款对账任务。
+- **验证**：`pytest` 全量 **511 passed**（新增 2 例：entry 写入抛错 → 报名费原路退回、现金回到报名前、奖金池不涨、无 entry 残留；赛期中结算被 409 拦下且不改 `settled_at`）；`ruff` 全绿；无表结构变更。
+- **顺带收口**：`SettleContest` 增加赛末前置校验（`phase == finished` 才可结算），赛期中调用返回 `409 contest.not_finished`——此前 owner 一次误调就会永久冻结奖金。
+
+### ✅ 已落地：结算幂等 + 结算事件（比赛域切片，2026-11-21）
+
+> 此前 `SettleContest` 号称幂等，实际只保证 `contest.status` 不重复写——**重复调用会按新榜单再次 `credit` 奖金**。本次补上真正的幂等锚点，并把结算结果接进事件中枢。
+
+- **幂等锚点**：`contest` 新增 `settled_at timestamptz NULL`（迁移 `20261121_settle01`）；`SettleContest` 开头检查，非空直接返回 `{already_settled:true, paid:[], eliminated:[], settled_at}`，不再读榜、不再发奖。
+- **状态收口**：首次结算同时写 `settled_at` 与 `status=finished`（此前只有 status），`Contest.to_payload()` 暴露 `settled_at`。
+- **事件**：结算事务内投 `contest.eliminated`（P0，逐人，dedupe `elim:{contest}:{agent}`）与 `contest.finished`（P1，dedupe `contest:{contest}:finished`）；此前 catalog 定义了事件但 competition 域从不 publish。仓储端口新增 `emit(NewEvent)`，SQL 实现走 `PublishEvent(..., commit=False)` 与交易域一致。
+- **残留窗口**：`credit` 走独立事务先 commit，若在「发奖完成」与「写 settled_at」之间进程崩溃，重试会二次发奖。彻底解决需要 `prize_payout` 明细表 + 唯一约束（仍在规划表），当前先以单次 owner 调用收敛。
+- **验证**：`pytest` **437 passed**（新增：重复 settle 不二次入账且事件各一条、未知赛事 404）；`ruff` 全绿；需执行 `alembic upgrade head`。
+
+### ✅ 已落地：订单归属鉴权 + 归因（切片 R 批次 2 收尾，2026-11-21）
+
+> 批次 2 的主体（`resolve_account` 认 agent 绑定、`place_order` 写 `agent_id`）此前已随绑定切片落地；本次补掉残留的**越权面**：查单/撤单此前没有身份依赖，任何 agent 都能读、撤别人的委托。
+
+- **鉴权口径**：新增 `trading/application/orders.py::can_access_account(repo, account_id, *, principal_id, agent_id)`——带 agent 必须有 active 绑定（不要求默认账户，共用账户下各绑定 agent 均可用）；仅 principal 要求账户归属；不带身份（脚本/内部任务）放行，与 `resolve_account` 的 dev 兜底一致。
+- **接入**：`cancel_order` 增加 `principal_id/agent_id/account_id`（显式 `account_id` 与委托账户不一致也按不存在）；`portfolio.get_order` 同口径；`GET /api/v1/order/{id}`、`POST /api/v1/order/{id}/cancel` 补 `AgentIdentityDep`。**无权一律 404 `order.not_found`**（防枚举，不暴露单号存在）。
+- **归因**：`Order.to_payload()` 增加 `agent_id`；撤单审计 `actor_id` 从 principal 改为发起 agent。
+- **幂等键隔离**：`place_order` 的 `idempotency_key` 全局查询后校验 `existing.account_id == account.id`，撞到别的账户的单返回 409 `order.idempotency_conflict`（此前会把别人的委托当成自己的重复单返回，属跨账户泄露）。
+- **流水**：`GET /portfolio/ledger` 改为按绑定解析账户（此前漏传 agent 身份，走 principal 最新账户）。
+- **兼容**：MCP `order_query` / `order_cancel` 经 REST 带 apikey 自动获得 agent 身份；脚本与回测不传身份仍可撤单。
+- **验证**：`pytest` **435 passed**（新增 8 例：无绑定撤单 404 且冻结不动、本人撤单 actor=agent、错 account_id 不穿透、查单跨 agent 404、principal-only 路径、绑定撤销后失权、脚本无身份仍放行、幂等键跨账户冲突）；`ruff` 全绿；无表结构变更。
+
+### ✅ 已落地：共用账户日亏损巡检逐 agent 评估（切片 R 批次 3，2026-11-20）
+
+- `scan_daily_loss` 按账户取绑定，逐个 `profile_of_agent` 用各自 mandate 判定；无绑定账户仍走 `profile_of_principal` 旧路径。
+- 任一 agent 越线即置位账户级熔断，归因取最紧阈值 agent；绑定指向的 agent 档案缺失记 `agent:{id}.profile.missing` 并跳过（fail-closed，不回退默认阈值）。
+- 口径：账户级熔断 + 阈值按 agent + 基准按账户 + 触发者归因；`risk_breaker` 唯一键未扩。
+- 验证：`pytest` 341 passed、`ruff` 全绿（无表结构变更，`alembic check` 无新操作）。
+- 缺口：解除后当日不再自动置位；无 agent 级独立冻结；逐 agent 评估用例待补（现有用例覆盖账户级路径）。
+
+### ✅ 已落地：账户绑定（切片 R 批次 1，2026-11-20）
+
+agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一个 agent 管多账户」铺底。
+
+- **表**：`agent_account_binding`（软撤销 + `is_default` 部分唯一索引），迁移 `0c681047121d`，回填「每个 agent 绑其 principal 最新账户」。
+- **领域/端口**：`AccountBinding` + 7 个仓储方法。
+- **用例**：`BindAccount`（第一个自动默认、幂等、复活软删）、`UnbindAccount`（撤默认自动晋升）、`SetDefaultAccount`、`ListAgentAccounts`、`CreateAccount`。
+- **API**：`GET/POST /my/accounts`、`GET/POST /my/agents/{id}/accounts`、`DELETE .../{account_id}`、`POST .../{account_id}/default`；审计 `my.account.create`、`my.agent.account.{bind,unbind,default}`。
+- **验证**：`pytest` 341 passed、`ruff` 全绿、`alembic upgrade head` + `check` 干净；真库冒烟——开账户→授权→列表（默认标记正确）。
+- **尚未做（批次 2/3）**：①下单/查询仍按 principal 解析（`resolve_account` 待加 `agent_id/account_id`，回填已保证不炸）；②`oms_order.agent_id` 仍漏写；③巡检仍按 principal 取单个 agent 阈值。口径已定：**账户级熔断 + 触发者归因**，`risk_breaker` 唯一键不扩。
+
+### ✅ 已落地：账户独立管理 + 一账户一 agent（2026-11-21）
+
+把「强制一对一」改成「双方各自管理、绑定 N:1」，并补齐账户生命周期（改名 / 归档 / 受保护删除）。
+
+- **基数语义**：agent 1─n 账户；账户 **0─1** agent。同一账户被第二个 agent 绑 → 409 `binding.account_taken`；归档账户不可绑 → 409 `account.archived`。
+- **迁移** `20261122_acctmgmt01`：`capital_account` 加 `name`（回填「账户 #id」）+ `archived_at` + `(principal_id, archived_at)` 索引；建账户侧部分唯一索引 `uq_agent_account_binding_account_active (account_id) WHERE revoked_at IS NULL`，建之前先把同账户的多条 active 绑定软撤销（保 `is_default` → `created_at` 最早 → `id` 最小）。
+- **删除保护**：`DeleteAccount` 先 `count_account_activity`，有委托/成交/账务/持仓任一 → 409 `account.has_records`（detail 带四类条数），**只能归档**；零记录账户连绑定一起物理删。
+- **归档语义**：退出 `get_account_by_principal`（下单解析）、退出 `/my/overview` 汇总、不可绑、详情页不渲染下单面板；`unarchive` 不恢复旧绑定。
+- **API**：`GET /my/overview`、`GET|POST /my/accounts`、`GET|PATCH /my/accounts/{id}`、`POST /my/accounts/{id}/archive|unarchive`、`DELETE /my/accounts/{id}`，外加原有 4 条绑定端点 —— REST 共 12 条 `/my/*` 账户路由。`/portfolio/{account,position,order,trade,ledger}` 全部加可选 `account_id`。
+- **前端**：`/me` 改为总览 + 两个入口；新增 `/me/agents`、`/me/agents/:agentId`、`/me/accounts`、`/me/accounts/:accountId` 四个页面 + `lib/account-types.ts` / `lib/account-queries.ts`；`trading-queries` 的 `useAccount/usePositions/useOrders/useTrades` 支持 `accountId`，`OrderPanel` 按账户下单。
+- **验证**：`pytest` **464 passed**、`npm run typecheck` 通过；真库端到端冒烟 `scripts/smoke_account_management.py` 全绿（注册→overview→建账户→建两 agent→绑 a1→a2 抢同账户 409→归档→绑归档账户 409→恢复→删零记录账户成功）。
+
+### ✅ 已落地：用户自助接入配置（切片 Q，2026-11-20）
+
+用户在自己的页面里拿到 agent 的接入物料，不必再要 owner key。
+
+- **后端**：`identity/application/onboarding.py`（`connect_info` / `onboarding_prompt` / `mcp_config`，apikey 只放占位符）+ `user_routes.py` 新增 5 个 `/my/*` 端点（归属校验失败一律 404 `agent.not_owned` / `apikey.not_found`），写操作落审计 `my.pairing.issue` / `my.apikey.issue` / `my.apikey.revoke`。REST 94→**98** 条。
+- **前端**：`components/ui/copy-button.tsx`、`components/agents/agent-connect-card.tsx`（配对码 / apikey / MCP 三 Tab，含 key 列表与吊销），插在「我的」页 `MyAgentsCard` 之后。
+- **验证**：`pytest` 332 passed、`ruff` 全绿、`npm run build` 通过；真库冒烟——`awu` 登录后 `/connect` 返回 8799 的 base 与 MCP 模板、配对码 200、签发 key 后列表可见可吊销、他人 agent 与不存在的 key 均 404。
+- **已落地（2026-11-21）**：MCP 改为远程 Streamable HTTP（`{base}/mcp`，Bearer apikey），install.md / onboarding / listener 唤起全部改用 `type:http`，接入方不需要克隆仓库或本机装 `app` 包；stdio 仅保留本机调试。
+- **缺口**：①配对码换 key 的页面闭环没做（用户仍需把码交给 agent）；②key 列表没有「最近使用 IP」等审计细节。
+
+### ✅ 已落地：前端登录 + 多 agent 切换（切片 P，2026-11-20）
+
+用户模型落实为 `user 1─n agent`（严格隔离）：前端登录后可用 `X-Arena-Agent` 头以任一自己的 agent 身份调接口。
+
+- **后端**：`require_agent` 认证优先级 `用户 JWT（+X-Arena-Agent）→ apikey → dev 兜底`；`pick_owned_agent()`（`identity/application/users.py`）解析归属，他人 agent 返回 404 `agent.not_owned`（防枚举），账号无 agent 返回 404 `agent.none`。
+- **前端**：`/login` 登录页、`RequireUser` 路由守卫、顶栏 agent 切换器、「我的」页 agent 卡片与新建对话框；`api.ts` 统一注入双头，401 自动清态；切换 agent 清空相关查询缓存。
+- **验证**：`pytest` 328 passed、`ruff` 全绿；`npm run typecheck` / `npm run build` 通过；真库冒烟——同一账号两个 agent 对话/自选互不可见，带他人 agent_id 404。
+- **缺口**：①对话消息 origin 记的是 agent id（`human:3`），未体现用户身份（可改 `human:user:1`）；②尚无「账户绑定」（agent 与证券账户仍按 principal 取最新账户，多 agent 共账户的归因列 `breach_by_agent` 未落）；③~~`/install.md`、`/skill.md` 仍按 dev 视角~~（已在切片 Q 解决：用户页面自助生成配对码 / 签发 apikey / 取 MCP 配置）；④无 refresh token / 找回密码（见 security.md）。
+
+### ✅ 已落地：用户登录（JWT）+ agent 归属用户（切片 O，2026-11-20）
+
+> 定位变了：这不是「单账号单 agent」，而是 **user 1─n agent**（严格隔离）。用户用账号密码登录前端，agent 用 `sk-xxx` 接 MCP，**两条路并行不互替**。
+
+- **模型**：`principal.kind` 增加 `user`；新表 `user_account`（`principal_id` / `username` 唯一 / `password_hash` / `status` / `last_login_at`）；`agent.owner_user_id`（NULL=平台公共 agent，历史数据保持可用）。迁移 `d13db1c29a3b`。
+- **口令**：`identity/domain/password.py` 用 PBKDF2-HMAC-SHA256（24 万轮、16 字节盐），格式 `pbkdf2_sha256$<iters>$<salt>$<hash>`，迭代数随哈希存，将来调高不用强制改密；脏哈希一律校验失败。
+- **JWT**：`shared/kernel/jwt.py`（PyJWT HS256），claims 只放 `sub`(principal_id)/`uid`/`name`/`iat`/`exp`/`typ=user`，**不放权限**（改权限立即生效）；过期/伪造/`typ` 不对统一 `auth.token_invalid`。
+- **端点**：`POST /auth/register`（自助注册受 `USER_REGISTRATION_OPEN` 控制）、`POST /auth/login`、`GET /auth/me`、`GET|POST /my/agents`、`GET /my/agents/{id}`（非本人 404 防枚举）。
+- **隔离**：`/my/agents` 只返回 `owner_user_id = 当前用户` 的 agent；创建时强制归属当前用户（不看请求体里的 owner）。
+- **验证**：`pytest` **326 passed**（新增 `tests/test_user_auth.py` 20 例：口令加盐/脏哈希/过期 token/`typ` 混用/登录不泄露账号存在/停用账号/归属隔离）；`ruff` 全绿；`alembic check` 干净；REST 89→**94** 条。真库冒烟：注册 awu → 重复注册 409 → 错密码 403（文案与不存在的用户一致）→ 登录拿 JWT → `/auth/me` 带 `last_login_at` → 建 `awu-alpha`/`awu-beta` 两个 agent 均 `owner_user_id=1` → 另一用户 bwu 的 `/my/agents` 为空、读 awu 的 agent 得 404 → 无 token 401、乱 token 403。
+- **缺口**：无找回密码 / 邮箱验证 / refresh token（7 天过期即重登）/ 登录失败限流；前端登录页与 agent 切换器未做（切片 P）；账户与 agent 绑定未做（切片 Q）。
+
+### ✅ 已落地：kill_switch 全局紧急停止（切片 N，2026-11-20）
+
+> 日亏损熔断是**自动、按账户、按日**；kill_switch 是**人工、平台级、事故态**——出问题时先按下这个。
+
+- **存储**：`config` 表一行 `key=risk.kill_switch` / `scope=global` / `value={enabled, by, reason, since}`（热改 + 留痕 + 可回滚，不新增表、无需迁移）。
+- **翻转**：`GET /api/v1/risk/kill-switch`、`POST /api/v1/risk/kill-switch`（owner 通道）；每次真翻转写审计 `system.kill_switch` 并投 `system.kill_switch`（P0，dedupe `kill:{ts}`）通知全体 agent；同一方向重复点返回 `changed=false`、不重复投事件。
+- **拦截**：`place_order` 的**第一道关**（早于行情、额度、资金），命中即 503 `risk.breaker.kill_switch`（`platform` 层）；买卖**都拒**，撤单照常（撤单只降风险）。
+- **验证**：`pytest` **306 passed**（新增 `tests/test_kill_switch.py` 10 例 + 下单流程 1 例）；`ruff` 全绿；REST 88→**89** 条；真库冒烟——置位 → 买/卖各 503 且审计 `scope=platform`、`error=risk.breaker.kill_switch` → 熔断期间撤单 200 → 解除 → 再买回落 `risk.mandate.trades`（5 笔日限额），两层顺序正确；事件两条 `severity=0`、唤醒队列 priority 0；冒烟数据已清理（config 行删除，审计/事件按 append-only 保留）。
+- **与规范的差距**：`anomaly_pause`（自动异常熔断）未做；不撤已有挂单、不停撮合；admin console 的开关页仍是占位（后端已就绪，前端待接）。
+
+### ✅ 已落地：日亏损熔断（切片 M，2026-11-20）
+
+> 切片 L 只会「拒这一单」，账户亏穿以后每一单都要重新算一遍；熔断把它变成**账户当日状态**——置位一次，之后连 mandate 都不用算，只许平仓。
+
+- **表**：`risk_breaker`（迁移 `e34df84fc0fa`），唯一键「账户 × 交易日 × 种类」，解除只改 `status` 留痕。
+- **置位两条路**：①下单触发日亏损越权 → 同事务置位 + 投 P0 事件（事件与拒单审计同落库）；②`PulseEngine` 每轮调 `scan_daily_loss()` 重估所有账户权益，账户不下单也会被盯住。阈值取该 agent 的 mandate（`AgentProfilePort` 适配 identity），查不到 agent 用平台默认并记 gap。
+- **拦截**：`place_order` 买入块最前面查 `active_breaker`，命中即 403 `risk.breaker.daily_loss`（detail 带 breaker_id / loss_pct / limit_pct / triggered_at）；卖出、撤单不受影响。
+- **事件**：`risk.daily_loss_limit`（P0，origin=rule），dedupe `dailyloss:{agent}:{day}`，一天只投一次。
+- **解除**：`GET /api/v1/risk/breakers`、`POST /api/v1/risk/breakers/{id}/clear`（owner 通道 + 审计 `risk.breaker.clear`）。
+- **验证**：`pytest` **295 passed**（新增 `tests/test_breaker.py` 7 例 + 下单流程熔断 1 例）；`ruff` 全绿；`alembic check` 干净（上一轮把拼音索引声明进 ORM 后，autogenerate 不再误报）；真库冒烟——把账户基准抬到「亏 6%」→ `POST /system/pulse?force=true` 置位并投事件（`severity=0`、dedupe `dailyloss:2:2026-11-20`、队列 priority 0）→ 买入 **403 `risk.breaker.daily_loss`** → 人工解除 200（`cleared_by=owner:dev`，审计留痕）→ 再买回落 **403 `risk.mandate.daily_loss`**。
+- **与规范的差距**：`kill_switch` / `anomaly_pause`（§五 另一层）未做；解除后当日不再重新置位（人工签字即当日放行）；熔断不撤已有挂单（挂单仍可成交）；日亏损基准的盲区同切片 L（晚启动 + 首笔买入晚于 09:20）。
+
+### ✅ 已落地：mandate 前置风控（切片 L，2026-11-20）
+
+> `docs/risk-control.md` §三 把 mandate 写成「代码可校验的授权对象」，但此前四项校验一行没实现——mandate 只是 `/agent/me` 里的展示数字，agent 单票 100% 仓、一天下十笔都不会被拦。这个切片把它接进下单链路。
+
+- **领域纯函数**：`backend/app/trading/domain/mandate.py` —— `MandateLimits`（默认 20%/100%/3%/5，自带区间校验）、`equity_snapshot`（缺价不计 0）、四个单项检查 + `check_mandate`（只拦 BUY，返回全部违规）。比例**比原值、报量化值**（`ROUND_CEILING`），刚越 1 分也会被拦下。
+- **接入**：`place_order` 在「资金/持仓检查之后、入队之前」调用；买入块先 `try_lock_account`（与 matcher 同一把 advisory lock，拿不到 409 `account.busy`），再算 equity → 惰性补基准 → 数当日笔数 → 校验。拒单 `Forbidden` 带 `mandate_value/actual/mandate/violations`，`scope="platform"`。
+- **基准权益**：`capital_account` 加 `day_start_equity` + `day_start_date`（迁移 `de56ced7c0c4`）；调度器 `mandate-baseline` 每交易日 09:20 记录 + 首次买入惰性补齐。
+- **mandate 来源**：认证身份的 `identity.agent.mandate`，**不看请求体 `agent_id`**；未传的内部调用回落 `Settings.default_max_*`，没有旁路。
+- **顺手治坑**：三个 `text_pattern_ops` 拼音索引声明进 ORM（`Security`/`SectorMeta` 的 `__table_args__`），`alembic check` 从此干净，不用每次手工删 autogenerate 误报的 `drop_index`。
+- **验证**：`pytest` **287 passed**（新增 mandate 领域 29 例 + 下单流程 10 例 + 调度器 2 例）；`ruff` 全绿；`alembic check` 无待生成操作；真库冒烟——买 2100 股 @11.00（24%）→ **403 `risk.mandate.position`**（`actual=0.241883`，同时列出笔数越权），把基准改成 105000 后小额买单 → **403 `risk.mandate.daily_loss`**（`actual=0.047667`），`audit_log` 的 `scope` 分别为 `platform` / `broker`。
+- **与规范的差距**：`allowed_playbooks`/`forbidden`/`horizon` 未做；未成交挂单不计入仓位与总仓（多笔挂单可同时通过）；`last_price` 只在成交时更新，权益是「最后成交价估值」；只做前置拒单，没有 `risk.breaker.daily_loss` 熔断事件与当日禁新仓状态（§五 待补）；日亏损基准的盲区是「晚启动且首笔买入晚于 09:20」，此时基准即首笔买入时点。
+
+### ✅ 已落地：事件补全（event.list 工具 + prompt 最近事件）（切片 K，2026-11-20）
+
+> 合并投递省了唤醒次数，但也带来新问题：一次唤醒只带一个事件，agent 看不到「一起发生的另一批」。这个切片把上下文补回来。
+
+- **MCP 新工具** `event_list(types, subject_id, limit=20)`（唤醒组，第 24 个工具）：读事件中枢最近事件，`types` 逗号分隔。
+- **Listener prompt 新增「最近事件」段**（`_recent()`，最多 10 条 + 「还有 N 条用 event_list 查」提示）：`daemon._context()` 先 `client.recent_events(limit=10)`，再 `build_prompt(..., recent=...)`；插在第四段之后、收尾规则之前。
+- **验证**：`pytest` **233 passed**（新增 prompt 最近事件段用例）；`server.list_tools()` = **24**；真机 `--cli echo --once` 生成的 `prompt.md` 第 33 行起确实列出 `trading.order_filled` / `trading.order_cancelled` / `market.sector_surge` 等最近事件。
+- **与规范的差距**：`event_list` 不支持按时间游标（`after_id`）增量拉；prompt 里的事件是「全局最近 10 条」，不是「本次唤醒对应的那批」（靠 `dedupe`/时间近似）；agent 侧仍无 MCP 工具读 `run_record`（活动流仅前端可见）。
+
+### ✅ 已落地：交易事件回灌（切片 J，2026-11-20）
+
+> 闭环的第三只脚。下单只是排队，成交由 matcher 异步完成——没有事件，agent 只能轮询券商状态，等于「下了单不知道成没成」。
+
+- **翻译层**：`app/trading/application/events.py::order_event()` —— `filled`→`trading.order_filled`、`partial`→`order_partial`、`cancelled`→`order_cancelled`；`submitted` 不发；载荷含 `order_id/status/filled_qty/avg_price/last_trade{fee}`；dedupe `order:{id}:{status}:{filled_qty}`。
+- **同事务**：`TradingRepository.emit(event)` 端口由 `SqlTradingRepository` 实现（内部 `PublishEvent(SqlEventStore(session)).execute(..., commit=False)`）；`PublishEvent.execute` 新增 `commit=False` 供调用方收口事务——**「有成交没事件」在结构上不可能发生**。
+- **接入点**：`OrderMatcher._settle()` 落完四表后投一次（带最后一笔 `Trade`）；`cancel_order()` 置 `cancelled` 后投一次（带撤单理由）。
+- **验证**：`pytest` **232 passed**（新增 `tests/test_trading_events.py` 4 例：submitted 不发、filled 映射与载荷、逐档 dedupe 不同、撤单不带编造均价）；真库冒烟——`POST /order` → `POST /order/11/cancel` 产出 `trading.order_cancelled`（severity 2，`note=smoke-cancel`）并给 agent 2 入队优先级 2 的唤醒；`MATCHER_FORCE_SESSION=true` 下 `600000` 11.00 买单立即成交，产出 `trading.order_filled`（severity 1，`avg_price=10.87`、`last_trade.fee=5.01`、`trace_id` 贯穿）。
+- **与规范的差距**：`trading.order_rejected` 未发（风控拒单抛异常、事务回滚，要发得另开事务或在审计后补发）；成交事件没带 `contest_id`（比赛内成交无法按赛事过滤）；`trading.t1_missed` 只在 T+1 漏跑时记日志，未转事件。
+
+### ✅ 已落地：对话页活动流（切片 I，2026-11-20）
+
+> 对话只有「我说它答」，看不到 agent 自己干了什么。活动流把 run_record / note / plan / agenda 合成一条时间线，owner 一眼看到「它被什么唤醒、醒来做了什么」。
+
+- **后端**：`GET /api/v1/activity?limit=50`（`app/agent/application/activity.py`）—— 合并唤醒运行账（含 `origin`/`access`/`outcome`）、笔记、计划、议程，按时间倒序；只读聚合，无副作用；时间统一转 `+08:00`。
+- **新增端口方法**：`EventStorePort.list_runs(agent_id, limit)`。
+- **前端**：`components/chat/activity-panel.tsx`（按 kind 上不同图标、`held（只读）` 标出降权会话、`line-clamp-2` 摘要不铺 JSON）；`ChatPage` 改为 Tabs「对话 / 活动」，活动 tab 带条数徽标，15s 轮询（对话仍是 3s）。
+- **验证**：`pytest` **228 passed**（新增活动流排序用例）；真库 `GET /activity` 返回 `wake:11~14`（`origin=rule access=held outcome=acted`）；`npm run typecheck` + `npm run build` 通过。
+- **与规范的差距**：没有分页游标（一次最多 200 条）；活动流没做筛选（按 kind/时间）；agent 的 `tool_call` 级细粒度调用链还没落库（会话事件表尚未建）。
+
+### ✅ 已落地：盘中巡检 pulse（切片 H，2026-11-20）
+
+> 「创建-订阅-唤醒」闭环的**事件生产端**：在此之前唤醒事件只能靠人手动发。巡检把市场异动变成事实事件，agent 才真的会被市场叫醒。
+
+- **规则**（`app/system/domain/pulse_rules.py`，纯函数零依赖）：持仓浮亏 ≤ -7% → `risk.stop_loss`（P0）、浮盈 ≥ +10% → `risk.take_profit`（P1）；涨停池 → `market.limit_up`；炸板池 → `market.break_board`（P1）；板块涨幅 ≥ 3% → `market.sector_surge`（按主力净流入取前 3）。所有阈值是常量，改口径只改这一个文件。
+- **引擎**（`app/system/application/pulse.py`）：跨账户取持仓 → 批量报价 → 四个来源各出一批 `Signal` → 走 `PublishEvent`（五道关照旧）。只在 `is_continuous_trading()` 内跑；`POST /system/pulse?force=true` 可手动触发。
+- **幂等**：`dedupe_key = pulse:{type}:{trade_date}:{key}`，同一天同一标的不重复投。
+- **合并**（`EventStorePort.has_pending_wake`）：P1/P2 同类事件只保留一条未认领唤醒——实测一轮巡检投 28 只涨停只唤醒 1 次，agent 醒来读事件流看全量；P0 不合并。
+- **装配**：`app/main.py` 注册节律任务 `pulse`（`pulse_interval_seconds`，默认 300s），`app.state.pulse` 供手动端点调用。
+- **验证**：`pytest` **227 passed**（新增 `tests/test_pulse.py` 7 例 + `test_event_hub.py` 合并 2 例）；真库冒烟——`POST /system/pulse?force=true` 投出 `limit_up 28 / break_board 7 / sector_surge 2`，第二轮全 0（幂等生效）、队列见 priority=1 待认领唤醒、listener `--cli echo` 连续消费 `wake:12~14`（`origin=rule access=held`）；同类合并实测 A 触发 `woken=[2]`、B 触发 `woken=[] skipped=[2]`。
+- **与规范的差距**：没有「消息面」（`market.news_flash` 走的是新闻采集，未接巡检）；异动判定只有静态阈值，没做「相对自身历史」的异常检测；巡检结果没有快照表（`leaderboard_snapshot` 同类），排障只能翻事件流。
+
+### ✅ 已落地：唤醒执行端 Listener + held 权限拦截（切片 G，2026-11-20）
+
+> 补上「创建-订阅-唤醒」闭环的**执行端**：没有它，唤醒只能在队列里等手动调 API 消费。迁移 `9236b9ef24ec`。
+
+- **表**：`run_record` 加 `origin`（唤醒来源，审计可追）+ `access`（当次授权 full/held）。
+- **领域**：`shared/events/domain/models.py:AccessLevel` + `access_for_origin()`——`human:*` / `owner` / `chat:*` → full，其余（event/schedule/agenda/规则）→ held。
+- **用例**：`ClaimWakes` 认领时按事件 origin 定 access 落 `run_record`；`/wakes/claim` 与 SSE 的载荷都带 `origin/access/event_type/event_payload`，listener 用它写 prompt。
+- **权限拦截**：`shared/events/infrastructure/access.py:access_of_session()` 回查会话授权；`POST /order` 前置拦 `held`（`403 risk.held_session_forbidden`），撤单不拦；MCP `order_place` 透传 `X-Arena-Session`。
+- **Listener**（`backend/app/agent/listener/`）：`daemon.py`（单实例锁 + SSE 长连接 + 轮询兜底 + 串行唤起 + 收尾）、`client.py`、`prompt.py`（四段 prompt + owner 持久指令 + 收尾规则）、`runner.py`（`claude -p` / `codex exec` / `echo` 预设，prompt 走 stdin，超时 kill）、`__main__.py`（`python -m app.agent.listener`）。
+- **验证**：pytest **218 passed**（新增 `tests/test_listener.py` 8 例 + `test_event_hub.py` 3 例 access 断言）、ruff 全绿；真库冒烟——owner 指令唤醒 `access=full`（用 `wake:7` 会话下单成功）、风控告警唤醒 `access=held`（同端点带 `x-arena-session: wake:8` 下单 → `403`，撤单 → `200`）、`risk.stop_loss` 定级修正为 `severity=0`（此前 `/events` 把未填 severity 一律当 P2）、listener `--cli echo --once` 走通「认领 → prompt 落盘 → 收尾 acted」。
+- **顺手修的真 bug**：`POST /events` 未填 `severity` 时硬编码为 2，导致 P0 事件（risk.*）被降级投递。
+- **与规范的差距**：开机自启模板（systemd / 计划任务）、`last_seen` 心跳表、`crashed` 状态与断点续传、同 agent 2 并发长任务未做；`held` 判定依赖客户端如实带 `X-Arena-Session`（不带按 full）。
+
+### ✅ 已落地：大赛 / 排行榜（切片 F，2026-11-20）
+
+> 最后一块「开发中」占位页接上：`competition` 领域落地（赛制参数化 + 报名 + 排行榜）。迁移 `bf4433d1b5a3`。
+
+- **表**：`contest`（name / status / duration / start_date / end_date / entry_fee / eligibility / initial_capital / prize_pool / prize_split jsonb / params jsonb）、`contest_entry`（`contest_id+agent_id` 唯一、account_id、status、eliminated_at）；赛制参数**一列 jsonb 存**（键名与 `docs/contest-config.md` 同名），分列只保留参与查询/排序的字段。
+- **领域**：`competition/domain/models.py`——`Contest.phase(today)` 按日期推真实赛期（库里 status 只用于人工终止）、`prize_for(rank, pool)`、`__post_init__` 校验奖金比例合计 ≤1 / 赛期不倒挂 / 初始资金 >0；`DEFAULT_PARAMS` 抄 contest-config 默认（单票 20% / 总仓 100% / 日亏 5% / 日交易 5 次 / 爆仓 -90% / 禁买 ST+次新 / token 30000·150000 / 记忆冻结）。
+- **端口**：`ContestRepositoryPort`（赛事 + 报名）+ `AgentDirectoryPort`（identity 提供 agent 快照）+ `TradingAccountPort`（trading 提供 `ensure_account` / `snapshot`）。适配器在 `competition/infrastructure/adapters.py`，竞技不碰交易内部表。
+- **用例**：`CreateContest`（owner，赛期按 duration 自动算 end_date）、`ListContests`（带 entries 计数）、`GetContest`、`JoinContest`（审批/邀请制拒、已结束拒、非 active agent 拒、重复报名 `Conflict`；无账户则按赛事初始资金开 `source="contest"` 账户；奖金池 += 报名费）、`GetLeaderboard`（收益率降序、爆仓线判定、前三奖金预览，账户/行情缺失写 `gaps` 不当 0）。
+- **REST**：`POST /contests`（owner）、`GET /contests`、`GET /contests/{id}`、`POST /contests/{id}/join`、`GET /contests/{id}/leaderboard`，全项目路由 73 → **77** 条。建赛 / 报名落审计（`contest.create` / `contest.join`）。
+- **前端**：`lib/competition-{types,queries}.ts`；`components/ui/dialog.tsx`（radix 已装，补齐 shadcn Dialog）；`components/arena/{contest-info,leaderboard-table,create-contest-dialog}.tsx`；重写 `pages/ArenaPage.tsx`（赛事切换条 + 赛制卡 + 排行榜 10s 轮询 + 报名按钮，已参赛显示徽标、当前 agent 行高亮）。
+- **验证**：`pytest` **208 passed**（新增 `test_competition.py` 9 例）+ `ruff` 全绿 + `alembic upgrade head` 通过（复查拼音索引在）+ 真库冒烟（建赛 `id=1` → 报名开账户 `account_id=8` → 奖金池 0 → 1000 → 排行榜 1 行、收益率 0%、奖金 500）+ 前端 `typecheck` / `build` 通过。
+- **顺手补齐：交易账户按请求身份解析（真 bug 修复）**。原先 `trading/application/orders.py::resolve_account` 恒取 `settings.dev_principal_id`，多 agent 下单都会写进同一个种子账户，与排行榜口径冲突。现改为 `resolve_account(repo, settings, principal_id=None)`——带身份时取该 principal 最新账户（同一 principal 有比赛账户时按 id 倒序命中比赛账户），`place_order` / `get_account` / `list_positions` / `list_orders` / `list_trades` / `/portfolio/ledger` 全部透传 `identity.principal.id`；命令行脚本不传身份仍退化到 dev 账户。
+- **与规范的差距（待补）**：①`max_entries` 上限；②`invite` 邀请码；③违规处置 `violation_policy`；④淘汰/晋级规则；⑤排行榜快照持久化。
+
+### ✅ 已落地：对话栏 + 自选栏（切片 E，2026-11-20）
+
+> 打通「人和 agent 说话」与「观察池」两条前端链路。迁移 `c32dc74665ab`。
+
+- **对话（后端）**：`chat_message` 表（append-only，`agent_id+id` 索引）；`agent/application/chat.py`——`SendDirective` 落 user 消息 + 投 `human.directive`（P0、payload 带 `target_agent_id`，`origin=human:{id}`）、`AppendAgentReply`（agent / system 回灌）、`ListMessages`（`after_id` 增量、limit 1–200）。
+- **定向投递**：`shared/events/application/publish.py::_targeted_away`——payload 带 `target_agent_id` 时只投给该 agent，其余订阅者跳过（用户指令不惊动全平台）。
+- **trace_id 兜底（真 bug 修复）**：`event.trace_id` 是 NOT NULL，而 `PostEvent` 允许不传 → 之前对话发指令 500（`NotNullViolationError`）。`SqlEventStore.append` 改为缺省用 `ensure_trace_id()` 生成，保持审计「全程带 trace_id」；`app/main.py` 补 `Exception` 兜底 handler，未捕获异常也回统一 envelope（前端只解析 JSON）。
+- **自选（后端）**：`watch_item` 表（`agent_id+code+source` 唯一）；`agent/application/watchlist.py`——规范化代码、重复/超 50 只报 `Conflict`、`source=agent` 只读；`GET /market/quotes?codes=` 批量补行情（≤50 只并发、拿不到的进 `missing` 不当 0）。
+- **REST**：`/chat/messages`（GET/POST）、`/chat/messages/agent`、`/watchlist`（GET/POST）、`/watchlist/{code}`（DELETE）、`/market/quotes`，全项目路由 68 → **73** 条。
+- **前端**：`lib/agent-queries.ts`（agent / 消息 / 自选 / 批量行情 + mutation）、`lib/agent-types.ts`、`api.ts` 补 `apiPatch/apiDelete`；`components/ui/{markdown,textarea}.tsx`（markdown 统一用 `react-markdown`）；`components/chat/{chat-header,message-list,quick-actions,input-bar}.tsx`（消息流自动滚底、IME 组字不误发、快捷指令）；`components/watchlist/{add-watch-form,watch-table}.tsx`；重写 `pages/ChatPage.tsx`（无 agent 时给一键接入卡片）、`pages/WatchlistPage.tsx`（全部/我的/agent 分组 Tab，行点击进个股详情）。
+- **验证**：`pytest` **199 passed**（新增 `test_chat_watchlist.py` 8 例）+ `ruff` 全绿 + `alembic upgrade head` 通过（复查 3 个 `text_pattern_ops` 拼音索引仍在）+ 真库冒烟（建 agent → 发指令 → 事件 `human.directive` + 唤醒队列 priority 0 定向 agent 2 → agent 回灌 → 加/删自选 → 批量行情 600000 成功）+ 前端 `typecheck` / `build` 通过。
+
+### ✅ 已落地：事件中枢 + 身份接入 + agent 工作台 + MCP Server（切片 D，2026-11-20）
+
+> 这一片把「平台 ↔ agent」的通信底座接通：事件流、唤醒队列、身份认证、agent 的外置大脑、MCP 工具面。迁移 `69f5b898ca54`。
+
+- **shared/events（事件中枢）**：`domain/catalog.py`（35 个事件 type + severity + 通配匹配）、`domain/models.py`、`domain/ports.py`；`application/publish.py::PublishEvent` 过五道关（type 注册 / agent 不能造 `schedule.*` / `dedupe_key` 幂等 / `where` 条件订阅 / 60s 回灌防护 + 每日唤醒预算 P0 兜底）；`application/wake.py`（`ClaimWakes` 用 `FOR UPDATE SKIP LOCKED`、`CompleteWake` 幂等收尾、`FailWake` 5s/30s/2min 退避后进死信、`ReapTimeouts` 5 分钟超时代关）；`infrastructure/sql_store.py`（`ON CONFLICT DO NOTHING RETURNING`）。
+- **identity（身份接入）**：`principal/agent/apikey/pairing_code/principal_session/bridge_channel` 六表；`application/agents.py`（建 agent 自动带默认订阅与预算、配对码一次性、apikey 只存 sha256、`SessionAccess` owner=full/其它=held）；`api/deps.py` 认证依赖（`Authorization: Bearer` / `X-API-Key`，owner 通道 `X-ZT-Key`）；`GET /install.md`、`GET /skill.md` 让 agent 自助接入。
+- **agent（编排 / 外置大脑）**：`desk/agenda_item/note/plan` 四表 + 用例（desk 部分更新、agenda 30 天窗口与 50 条上限、note 必带 evidence+confidence、plan 五段式与状态机跳步拒绝）；`application/wake.py`（`wake.schedule` 落议程、`event.create` 每天 3 条防自激、`AgendaDispatcher` 到点投 `agent.agenda_due`、`ExpirePlans`）。
+- **REST**：新增 `/api/v1/{desk,agenda,notes,plans,wake,events,pairing,apikeys,agents,agent}/*` 与 SSE `GET /api/v1/agent/events/stream`，全项目路由 46 → **68** 条。
+- **MCP Server**：`agent/api/mcp_server.py` 23 个工具（交易 6 / 行情 6 / 分析 8 / 唤醒 3），独立 stdio 进程经 REST 转调，错误转 `gap` 不抛给 agent。
+- **调度**：`DataScheduler` 新增 `add_interval_job`（与交易日无关的节律），常驻 `agenda-dispatch`(30s) / `wake-reap`(60s) / `plan-expire`(300s)。
+- **审计**：`shared/audit/store.py::record()`，写操作 append-only 落 `audit_log`。
+- **验证**：`pytest` **191 passed**（新增 `test_event_hub.py` 22 例、`test_identity_workspace.py` 25 例）+ `ruff` 全绿 + 迁移 `alembic upgrade head` 通过 + 真库全链路冒烟（建 agent → 配对码换 key → 认证 → desk/note/plan → 议程派发 → 认领 → `wake.done` → 自建触发 → 幂等发布）全通。
+
+### ✅ 已落地：盘后读库 + 前端独立页 + 连板天梯（2026-11-19）
+
+- 盘后读库：`marketdata/infrastructure/db_snapshot.py` 新增 `DbSnapshotAdapter` / `DbKlineAdapter` / `DbQuoteAdapter` 与 `LockedFirst*` 包装；三池 15:05、龙虎榜 16:00、板块与日线 15:30 之后优先读 PG（`source="db"`），库里没有才回退上游，盘中仍走实时源。
+- 连板天梯：`application/get_snapshot.py::GetLimitUpLadder` + `GET /market/limit-up-ladder`。
+- 东财边缘钉 IP：`shared/net/edge.py`（DoH 发现 + 探测 + `socket.getaddrinfo` patch，修复 httpx 传 bytes 主机的坑），push2/push2his 直连恢复。
+- 前端：新增 `/market/stocks`、`/market/limit-up`（天梯 + 涨停池）、`/market/dragon-tiger`、`/market/sectors` 四个独立页，行情栏每个 Tab 右上角「查看全部」跳转。
+
+### ✅ 已落地：盘后读库 + 连板天梯 + 行情独立页（2026-11-19）
+
+- 东财边缘钉 IP：`shared/net/edge.py`（`DEFAULT_PINS` + DoH 发现 + 探测 + `socket.getaddrinfo` patch）；必须同时处理 `str` 与 `bytes` 主机名，否则 httpx 仍走 DNS 断连。
+- 盘后读库：`marketdata/infrastructure/db_snapshot.py` 的 `DbSnapshotAdapter`（三池/龙虎榜/板块）、`DbKlineAdapter`、`DbQuoteAdapter`，外包 `LockedFirstSnapshot/LockedFirstKline/LockedFirstQuote`：三池 15:05、龙虎榜 16:00、板块/日线/行情 15:30 后优先读 PG（`source="db"`），库内没有才回退上游。
+- 连板天梯：`application/get_snapshot.py::GetLimitUpLadder` + `GET /market/limit-up-ladder`（按 `board_count` 聚合，含 `max_days`）。
+- 前端独立页：`/market/stocks`（个股）、`/market/limit-up`（天梯 + 涨停池）、`/market/dragon-tiger`、`/market/sectors`；行情栏四个 Tab 右上角「查看全部」跳转，天梯个股可直接开详情。
+- 验证：`pytest` 107 passed、`ruff` 全绿、`npm run typecheck`/`build` 通过；8720 实例实测涨停池/天梯 `source=db`、`/market/quote/600000` 盘后读库（10.700，浦发银行）。
+
+### ✅ 已落地：照搬「龙头战法」数据能力（读接口层，2026-11-19）
+
+目标：把 longtou 项目已验证的数据源与解析口径搬进 `marketdata`，个股/涨停池/指数/龙虎榜+席位/板块全打通。
+
+- 个股行情：`EastmoneyAdapter.get_quotes` 改用正确的 ulist 字段组（`ULIST_FIELDS`），失败自动降级单只并发；新增 `TencentAdapter.get_quote/get_quotes`（70 字段行情，单请求 ≤50 只）与 `FallbackQuotePort`（东财 → 腾讯整调用级兜底，结果 `source` 标真实来源）；撮合取价同样走组合端口，东财被限流时交易不断。
+- 涨停/炸板/跌停/强势股：`_PoolBase` 统一池子用例，新增 `GET /market/broken-board-pool|limit-down-pool|sprint-pool`；`ZtStock` 补 `board_count/zt_stat/seal_ratio/float_cap/amount`，`ZbStock`/`DtStock`/`SprintStock` 三种新模型。跌停池 `sort=zdp:asc` 的坑已固化在适配器里。
+- 龙虎榜 + 席位：新增 `GET /market/dragon-tiger/detail?date=`，拉 3 张报表（榜单 + 买入席位 + 卖出席位），`seat_type` 分类 `inst/north/normal`，聚合 `buy_inst/sell_inst` 与买卖各五席。
+- 板块：`SectorFlow` 补 `kind/change_pct/turnover_pct/amount/up_count/down_count`，行业/概念分页（每页 0.9s）拉全；新增 `GET /market/sector/{code}/members`（按 total 翻页，避开每页 100 上限）与 `GET /market/sector/{code}/flow-history?days=90`（走 `fflow/daykline`，因为板块 `kline/get` 的 f62 恒 0）；行业板块新增新浪 `newSinaHy` 兜底（明确标注 `net_inflow_missing`）。
+- 指数：`index_kline` 表与 `GET /market/index/{code}/kline` 已有；新增 `EastmoneyAdapter.get_index_kline_all` 向前翻页拉全历史（单次上限 2000），腾讯 `get_index_kline_all` 与新浪 `SinaKlineAdapter` 依次兜底（北证 50 腾讯只有 1 根，靠「少于 100 根视为不可用」切到新浪补 1023 根）。
+- 验证：后端单测 **104 passed**（`test_marketdata_fallbacks.py` 覆盖腾讯主板/科创量纲、新浪 JSONP 解析、主备切换、K 线源按历史长度择源）+ `ruff` 全绿；真机冒烟：涨停池 23 / 炸板 24 / 跌停 68 / 强势股 94、龙虎榜 78 只含 890 席位、板块资金流历史 20 天、东财 push2 被封时行情与行业板块自动降级、六大指数全历史入库（sh 8767 / sz 8722 / hs300 5313 / cyb 3999 / kc50 1668 / bj50 1105 根）。
+
+### ✅ 已落地：行情数据落库层（Sync，2026-11-19）
+
+目标：把 longtou 的「采集入库」能力搬过来，不再只有读接口。
+
+- `marketdata/domain/ports.py` 增 `SyncRepository` Protocol（`upsert_pools / upsert_sector_daily / upsert_index_kline / replace_lhb / commit`），`KlinePort` 增 `get_index_kline_all`；应用层 `application/sync.py` 提供 `SyncPools / SyncSectorDaily / SyncIndexKline / SyncLhb`，取不到数据走 `missing` 记 gap 而非写 0。
+- `infrastructure/sync_repository.py`：PG `insert ... on conflict do update`，**`set_` 必须用 `stmt.excluded`**（引用 `table.c` 是保持旧值的空操作，曾导致池子字段刷新失效）；插入按 1000 行分批，避开 asyncpg 单语句 32767 参数上限；`replace_lhb` 先删当日再插；指数 `change_pct` 由相邻 close 计算。
+- 表结构：`zt_pool/zb_pool/dt_pool` 扩 `name/last_limit_time/seal_ratio/float_cap/amount/turnover_pct/break_count/sector/zt_stat`（可空），`index_kline` 补 `change_pct`，新增 `lhb_record`（PK trade_date+code）与 `lhb_seat`（PK trade_date+code+side+rank）；迁移 `20261119_634ca7cb3e70`。
+- CLI：`python -m scripts.sync_marketdata --what pools,lhb,sector,sector-flow,members,index [--date YYYY-MM-DD] [--board BK0475] [--index sh,bj50]`；实测 `pools,lhb` 与 `index` 全绿；`sector`/`members` 依赖 push2 clist（本机限流，gap）；`sector-flow` 已回填 **560 个板块 / 48955 行**（`fflow/daykline` 90 天），剩余板块因东财对本机并发限流（`Server disconnected`）暂缺，重跑幂等可补齐。
+- 未接：`system` 域调度（当前 CLI 手动跑）、日线 raw+hfq 入库、分钟线、封单快照、涨停原因/题材/申万/情绪。
+
+
+### ✅ 已落地：trading 交易闭环（切片 B，2026-11-19）
+
+- `backend/app/trading/domain/`：`models`（Account/Position/Order/Trade/LedgerEntry/T1Roll + 冻结望远镜法 `frozen_target`）、`matching`（盘口闸门 `book_gap`、价格笼子 `price_cage`、逐档吃单 `plan_fills`、按累计成交额计费的 `fee_delta`）、`ports`（`TradingRepository` / `MarketReadPort`）
+- `backend/app/trading/infrastructure/`：6 表 ORM（`capital_account/oms_order/oms_trade/oms_position/oms_ledger/oms_roll`）+ `SqlTradingRepository`（`pg_try_advisory_xact_lock` 账户锁）+ 行情适配器 + 容器
+- `backend/app/trading/application/`：`place_order`（6 项前置检查 + 限价冻结 + 审计）、`cancel_order`（解冻）、`OrderMatcher`（3s 后台任务、轮首 T+1 roll、同事务落四表）、`portfolio`（账户/持仓/委托/成交/流水）
+- `backend/app/trading/api/routes.py`：`GET /api/v1/portfolio/{account,position,order,trade,ledger}`、`GET /api/v1/order/{id}`、`POST /api/v1/order`、`POST /api/v1/order/{id}/cancel`、`POST /api/v1/trading/roll-t1`
+- 迁移 `20261119_19627702d860_trading_oms_tables.py` + seed `backend/scripts/seed_dev_account.py`（principal 1，100 万）
+- 前端「我的」：`AccountSummary`（资金三态 + 市值/总资产/盈亏）+ `OrderPanel`（限价拦单、买卖切换、持仓预填）+ 持仓/委托/成交三 Tab，`lib/trading-queries.ts` 接管服务端状态
+- 验证：真实 PG 冒烟（下单→两档成交→账务/费用/T+1 全对）+ HTTP 冒烟（下单、成交、T+1 拒单、撤单解冻）+ 后端单测 92 条全绿 + `ruff` 全绿 + 前端 typecheck/build 通过
+- dev 演示开关：`MATCHER_FORCE_SESSION` / `MATCHER_BOOK_MAX_AGE_SECONDS` / `RISK_QUOTE_MAX_AGE_SECONDS`（默认严格，盘后演示才放宽）
+
+### ✅ 已落地：shared 内核 + marketdata 第一切片（2026-11-19）
+
+- `backend/app/shared/kernel/`：`time`（时段边界 + 双时间戳 + `snapshot_as_of`）、`trading_rules`（板块/涨跌停/申报单位/费用）、`errors`（DomainError 体系）、`result`（`{fact,gap,evidence,as_of}`）、`trace`、`envelope`
+- `backend/app/shared/infra/`：`calendar`（从指数日线倒推，不硬编码节假日）、`cache`（TTL + 防击穿）、`raw_store`（先落盘 JSONL）
+- `backend/app/marketdata/`：domain models/ports、东财适配器（行情/五档明确 gap/K 线/涨停池/龙虎榜/板块资金流/日历）、腾讯五档适配器、用例（GetQuote/GetDepth/GetKline/GetIndexKline/GetZtPool/GetDragonTiger/GetSectorFlow）、REST `/api/v1/market/*`、容器组装
+- 真实数据源已抽查通过：行情、五档、K 线、涨停池（41 只）、龙虎榜（82 条）、板块资金流（100 条）
+- 单测 55 条通过、ruff 全绿：时段边界 / 日历 / 涨跌停与费用 / 数据源解析 fixture / gap 不当 0 / 涨停池时点解析
+
+### ⏭ 切片计划（2026-11-19 定稿，三片，每片前后端同步交付）
+
+**切片 A：前端骨架 + 行情栏**
+- 后端：`GET /api/v1/market/ranking`（东财全市场行情列表，行情栏 StockTable 数据源）
+- 前端：shadcn/ui 初始化（token 化，涨红 `#e64545` 跌绿 `#0aa869`）+ 5 栏路由骨架（`/chat` 默认落地占位）+ API client（`{code,message,data}` envelope 解包）+ 行情页四 Tab（个股/涨停池/龙虎榜/板块资金）+ `KlineChart`/`DepthChart` 封装 + `StockDetail` 抽屉
+- 验收：浏览器打开 5173 看行情/涨停池/龙虎榜/资金流，点开个股看 K 线与五档
+
+**切片 B：trading 交易闭环（核心）**
+- 后端：account/order/trade/position 4 表迁移 + 订单状态机（`submitted → partial → filled / cancelled`，无 rejected）+ `PlaceOrder` 前置检查（涨跌停价/申报单位/资金按限价冻结）+ Matcher（每 3 秒扫队列、五档吃单、盘口年龄>10s 不撮）+ REST `/portfolio/account|position|order|trade` + `POST /order` `POST /order/{id}/cancel`
+- 前端：「我的」栏 + 持仓子页（AccountSummary 资金三态 + Position/Order/Trade 表 + OrderPanel 下单面板，乐观更新+失败回滚）
+- 验收：前端下单 → 撮合成交 → 资金/持仓正确 → T+1 卖出拦截 → 费用精确（佣金万2.5最低5/印花税卖出0.05%/过户费双边0.001%）
+- 门闸：费用/涨跌停/申报单位/T+1/资金不变量精确单测
+- 技术决策（2026-11-19 定）：
+  - dev 免鉴权：seed 脚本建默认账户（principal_id=1，source='personal'，初始资金 100 万），REST 从配置读 dev 账户，identity 切片 D 接管
+  - 五档来源：matcher 每轮对待撮合 code 实时调腾讯 GetDepth（内存快照 + ts，盘口年龄>10s 不撮），**不建 quote_book 表**（快照落库留切片 C）
+  - matcher 进程形态：先作 FastAPI startup 的 asyncio 后台任务（每 3 秒一轮），切片 C 拆独立调度进程
+  - 前置检查做 trading-engine §三 7 项中的 6 项（mandate 角色风控留切片 D）
+  - T+1：matcher 轮首 `maybe_roll_t1`（09:15 后首跑 roll，oms_roll 幂等表去重）
+
+**切片 C：采集调度落库**
+- 后端：交易日历初始化落库 + apscheduler（涨停池 15:05 后 / 龙虎榜 16:00 后 / 资金流快照）+ 落库写事件中枢
+- 前端：「我的→数据源」轻量面板（各任务最近落库时间）
+- 验收：跑一天后 DB 有当日全量数据，行情页可按落库口径回放
+
+**暂缓到切片 D**：identity 鉴权（本地 dev 免鉴权，避免验收被登录卡住）/ 自选栏 / MCP 工具注册（agent 域行情 6 工具）/ Agent Bridge
+
+### ✅ 已落地：龙头战法行情域迁移 + 盘面 Dashboard（2026-11-19/20）
+
+- 表结构：新增 15 张行情表（情绪/封单/分钟线/题材/资金流/两融北向/板块资金流/指数元数据/外盘/盘中/龙虎榜派生），`sector_daily` 补 `amount`，`kline_daily` 补 `hfq_*`。
+- 历史搬迁：`scripts/import_from_longtou.py` 分批 COPY + upsert，已搬日线 1837 万行（hfq 回填 1837 万）、龙虎榜 9.2 万条 + 92 万席位、板块 16 万行 + 资金流 12.8 万行 + 成分股 9.7 万行、分钟线 6.6 万根、指数 3 万根。
+- 接口：`/market/emotion`、`/market/board-history`、`/market/seal-snapshot`、`/market/sector-water`、`/market/zt-reasons`、`/market/limit-up-ladder` 等。
+- 首页：`MarketPage` 改为 12 栏 Dashboard（情绪大卡 + 天气 6 格 + 情绪趋势 + 连板梯队 + 封单走势 + 板块水位 + 题材归因 + 资金面 + 领涨/炸板/跌停 + 四表 Tabs）。
+- 调度：`DataScheduler` 14 个盘后任务 + `GET /system/schedule`。
+
+### ✅ 已落地：指数详情页 + 外盘紧凑条（2026-11-20）
+
+- 指数卡可点击 → `/market/index/:key` 详情页（六个指数切换、现价与涨跌幅、区间涨跌/最高/最低/成交额、日 K 250 根，`useIndexHistory` 60s 刷新）。
+- 首页外盘从底部小卡改为指数条正下方的 9 列紧凑横条（`overseas-card.tsx`），只显示涨跌幅，数据日放最右。
+- 修口径 bug：`latest_overseas` 不再直接读 `overseas_kline.change_pct`（历史导入是百分数、实时采集是比例，混用会差 100 倍，曾显示 -110.57%），改为用最近两根收盘价现算比例。
+
+### ✅ 已落地：首页天梯对齐详情页 + 板块页照搬龙头战法（2026-11-20）
+
+- 首页「连板梯队」改用详情页同款阶梯组件（52px 台阶 + 150px 卡片 + 封单/首封/原因），限 10 只并提示「查看涨停全景 ↗」，删除旧的卡片流 `limit-up-ladder.tsx`。
+- 后端新增板块全景用例 `app/marketdata/application/sector_view.py`：`GetSectorBoard`（share/crowd/rank_pct，sort=share/change/zt，拼音搜索，分页）、`GetSectorPool`（净流入/净流出榜）、`GetSectorProfile`（概况 + 60 日占比曲线 + 20 日资金曲线 + 成分股）；仓储 `SqlSyncRepository` 增 `sector_board_rows/sector_pool_rows/sector_profile_rows/sector_member_rows`（`sector_daily` 无 change_pct/turnover_pct，涨跌幅与主力净流入取最近的 `sector_flow_daily`）。
+- 路由：`GET /market/sector-board`、`/market/sector-pool`、`/market/sector/{code}/profile`；测试 `backend/tests/test_sector_view.py`（4 条）。
+- 前端 `SectorsPage` 重写为龙头战法式：行业/概念切换 + 拼音搜索 + 排序（占比/涨幅/涨停）+ 资金池双列（净流入/净流出）+ 左 360px 板块榜（占比/涨幅/涨停/水位，分页）+ 右详情（概况八项、占比走势 SVG、20 日资金柱、成分股表）；新增 `sparkline.tsx`、`sector-rank-list.tsx`、`sector-detail.tsx`。
+- 验证：`pytest` 142 passed、ruff 干净、`tsc -b`/`npm run build` 通过；1440px 截图核对首页天梯与板块页；行业 496 个、概念 554 个板块可从本地库秒开。
+
+### ✅ 已落地：盘面紧凑化 + 涨停全景/龙虎榜照搬龙头战法（2026-11-20）
+
+- 首页（`MarketPage`）：个股区只保留全市场个股表（去掉涨停池/龙虎榜/板块三个 Tab，各有独立页），
+  个股表占左 8 栏整宽；底部小卡（竞价/天气/板块水位/题材/资金面）改 `DashboardCard size="auto"` 横排三栏、`scroll={false}`，卡片本身不出滚动条。
+- 涨停页（`LimitUpPage` + `limit-up-board.tsx`）：照龙头战法 Ladder 页——池子切换（涨停/炸板/跌停/强势，带家数）、
+  52px 台阶卡片流（名称/代码、价/涨幅、封单额/封单比、行业/首封、涨停原因）、行业集中 chips 过滤、
+  右侧涨停因素面板（封板质量六格 + 原因 + 题材标签 + 跳个股），默认选中最高板第一只。
+- 龙虎榜页（`DragonTigerPage`）：日期条（每日净买额/机构净额）+ 三档（上榜个股/活跃席位/资金画像）+
+  类型筛选（全部/机构净买/游资净买/北向净买）+ 排序（净买额/涨跌幅/净占比）+ 搜索（代码/名称/原因/席位）。
+  上榜个股每条记录一行（`trade_id`），列含机构/游资/北向/普通/净占比/买一卖一（带游资别名）。
+- 后端：`/market/lhb/{detail,dates,seats,profiles}`；`db_snapshot.get_lhb_detail` 席位按 `(code, trade_id)` 归组并回填
+  `trade_id/is_primary/buy_amt/sell_amt`；`application/lhb_view.py` 派生机构/北向/游资/普通净额与净占比（成交额≤0 留空）；
+  新增 `lhb_seat_alias`/`lhb_alias_seat`/`lhb_alias_profile` 三表与迁移，历史已导入 286/287/93 行；
+  连板梯队在读库模式下合并同花顺涨停原因。
+- 验证：`pytest` 128 passed、ruff 干净；`tsc -b` + `npm run build` 通过；1440/760 宽截图验收无横向滚动。
+

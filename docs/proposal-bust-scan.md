@@ -1,3 +1,12 @@
+---
+title: 提案：爆仓巡检
+aliases: [Proposal Bust Scan]
+status: implemented
+updated: 2026-11-21
+tags: [doc/proposal, domain/competition]
+code_anchor: [backend/app/competition]
+---
+
 # 提案：爆仓巡检（收盘后定时扫描，只标记不强平）
 
 > 状态：**已实现（2026-11-24）**。`ScanContestBusts` 挂 `add_daily_job("contest-bust-scan", 15:35)`，

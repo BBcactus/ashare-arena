@@ -1,3 +1,12 @@
+---
+title: 数据源适配器接口
+aliases: [Data Source Port, 数据源接口]
+status: stable
+updated: 2026-11-19
+tags: [doc/spec, domain/marketdata]
+code_anchor: [backend/app/marketdata]
+---
+
 # 数据源适配器接口（Port 定义）
 
 > marketdata 领域的核心：「统一数据标准（Port）+ 数据源适配器（Adapter）可切换」。主源=龙头战法东财公开接口，akshare 备用，未来接 level2。**Port 定义不好，换数据源要改所有下游**——本文是防跑偏的接口锚点。

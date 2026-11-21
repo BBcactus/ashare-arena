@@ -1,3 +1,12 @@
+---
+title: 提案：比赛账户硬隔离
+aliases: [Proposal Contest Isolation]
+status: implemented
+updated: 2026-11-21
+tags: [doc/proposal, domain/competition, domain/trading]
+code_anchor: [backend/app/competition]
+---
+
 # 提案：比赛账户硬隔离（已实现）
 
 > 状态：**已实现（2026-11-24）**。

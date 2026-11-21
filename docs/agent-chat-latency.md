@@ -1,3 +1,12 @@
+---
+title: 对话时延优化
+aliases: [Chat Latency, 时延]
+status: stable
+updated: 2026-11-21
+tags: [doc/reference, domain/agent, domain/performance]
+code_anchor: [backend/app/agent]
+---
+
 # 对话时延优化（turn 链路）
 
 > 对象：前端 `ChatPage` → `POST /api/v1/messages` → 事件中枢 → listener 认领 → 本地 CLI → turn 事件回流。

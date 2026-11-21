@@ -1,3 +1,12 @@
+---
+title: REST API 清单
+aliases: [API Reference, 接口清单]
+status: stable
+updated: 2026-11-22
+tags: [doc/spec, domain/api]
+code_anchor: [backend/app]
+---
+
 # REST API 清单（前端调用）
 
 > 前端通过 REST 调后端；**MCP 是 agent 调的，REST 是前端调的**，两者并行。本文定义前端需要的全部端点，前后端对不上会返工，开发以此为准。

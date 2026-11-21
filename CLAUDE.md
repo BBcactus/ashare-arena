@@ -70,9 +70,15 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 
 ## 4. 规范文档（开发前必读）
 
+> 入口是 **`docs/README.md`**（MOC：按任务找文档 / 按领域找文档）。docs/ 是 LLM wiki 的工程化实现：
+> 每篇带 frontmatter（`title/aliases/status/updated/tags/code_anchor`），术语以 `docs/glossary.md` 为准，
+> 漂移由 `python scripts/check_docs.py` 校验（CI 跑，error 阻塞合并）。改代码动了契约时，**顺手改对应文档**。
+> `docs/changelog.md` 是 append-only 落地日志，新条目只往下追加，不写进 roadmap。
+
 | 文档 | 内容 |
 |---|---|
-| `docs/roadmap.md` | 路线图与梳理清单（已梳理 ✅ / 待补强 ⚠️ / 缺口 ❌） |
+| `docs/README.md` | **文档总览（MOC）**：任务路由表 / 领域索引 / frontmatter 规范 / 维护规则 |
+| `docs/roadmap.md` | 路线图与梳理清单（已梳理 ✅ / 待补强 ⚠️ / 缺口 ❌）；历史落地记录在 `docs/changelog.md` |
 | `docs/glossary.md` | 术语表（概念统一，开发一致性之根） |
 | `docs/architecture.md` | 架构设计（9 领域 + 四层 + 事件中枢） |
 | `docs/trading-engine.md` | 撮合引擎（订单状态机 + 五档吃单时序图 + 账务规则） |
@@ -80,8 +86,9 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `docs/risk-control.md` | 风控引擎（三层 / mandate / 熔断 / 四闸门） |
 | `docs/account-ledger.md` | 账户资金模型（资金三态 / 四表 / T+1） |
 | `docs/collection-schedule.md` | 采集调度表（进程 / 时间轴 / 锁与租约） |
-| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 31工具） |
-| `docs/tool-descriptions.md` | 工具描述规范（描述=prompt / 七段模板 / 31工具逐条诊断 / 文档从代码生成） |
+| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 32工具） |
+| `docs/tool-descriptions.md` | 工具描述规范（描述=prompt / 七段模板 / 逐条诊断 / 文档从代码生成） |
+| `docs/changelog.md` | 落地日志（append-only：每次交付一段，写清了什么、为什么、验证方式） |
 | `docs/prompt-protocol.md` | 提问协议（10 句防 AI prompt 的分层落地：常驻 5 条 / 8 个斜杠命令 / hooks 自动带出 / 与现有规则的冲突裁决） |
 | `docs/backtest-engine.md` | 回测引擎（同链路重放 / 防未来函数） |
 | `docs/security.md` | 安全细则（认证 / 授权 / 防自激 / apikey） |

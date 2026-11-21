@@ -1,3 +1,12 @@
+---
+title: 复用与自建决策
+aliases: [Reuse and Build, 复用]
+status: stable
+updated: 2026-11-21
+tags: [doc/reference, domain/shared]
+code_anchor: []
+---
+
 # 复用与自研边界（Reuse & Build）
 
 > 铁律：**能开源就开源，能迁移就迁移，绝不重复造轮子。** 全项目模块分四档，只有第 ④ 档必须自研。

@@ -1,3 +1,12 @@
+---
+title: 提案：奖金派发幂等落账
+aliases: [Proposal Prize Payout]
+status: implemented
+updated: 2026-11-21
+tags: [doc/proposal, domain/competition]
+code_anchor: [backend/app/competition]
+---
+
 # 提案：奖金派发的幂等落账（prize_payout 的最小替代）
 
 > 状态：**案 A 已实现（2026-11-24）**，案 B 不做。实现见 `TradingAccountAdapter._move`、

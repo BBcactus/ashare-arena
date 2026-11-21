@@ -1,3 +1,12 @@
+---
+title: 主动循环与赛制
+aliases: [Agent Cycle, Arena, 创建订阅唤醒]
+status: stable
+updated: 2026-11-19
+tags: [doc/reference, domain/agent, domain/competition]
+code_anchor: [backend/app/agent]
+---
+
 # 主动循环 + 竞技场赛制
 
 > 本文定义两件事：①agent 如何"主动"（创建-订阅-唤醒循环）②agent 如何"竞技"（赛制与战绩）。

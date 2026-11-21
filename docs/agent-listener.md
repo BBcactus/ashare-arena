@@ -1,3 +1,12 @@
+---
+title: Agent Listener 本地监听
+aliases: [Agent Listener, 监听进程]
+status: stable
+updated: 2026-11-21
+tags: [doc/reference, domain/agent]
+code_anchor: [backend/app/agent/listener]
+---
+
 # Agent Listener —— 本地常驻监听进程
 
 > 本文定义平台与 agent 之间的**本地执行端**：一个常驻在 agent 机器上的进程，保持到平台的长连接，收到唤醒事件后在本机唤起 agent CLI。这是「agent 自动化」落地的关键组件，参考业界成熟的多唤醒通道实现，并按本项目「交易系统」场景细化权限分级。

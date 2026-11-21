@@ -1,3 +1,12 @@
+---
+title: 采集调度表
+aliases: [Collection Schedule, 采集调度]
+status: stable
+updated: 2026-11-20
+tags: [doc/spec, domain/marketdata, domain/system]
+code_anchor: [backend/app/system, backend/app/marketdata]
+---
+
 # 采集任务调度表（Collection Schedule）
 
 > marketdata 的「眼」。列出所有常驻进程的周期/单实例锁/租约/静默时段 + 各数据源按交易日时间轴的采集时刻。

@@ -1,3 +1,12 @@
+---
+title: 撮合引擎
+aliases: [Trading Engine, 撮合]
+status: stable
+updated: 2026-11-20
+tags: [doc/reference, domain/trading]
+code_anchor: [backend/app/trading]
+---
+
 # 撮合引擎与委托单生命周期（Trading Engine）
 
 > 这是「执行归风控」的落地。迁移自龙头战法 `server/app/v2/matcher.py`、`oms.py`、`risk.py`、`ingest/depth.py`、`routers/orders.py`。

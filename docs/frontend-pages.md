@@ -1,3 +1,12 @@
+---
+title: 前端页面结构
+aliases: [Frontend Pages, 页面结构]
+status: stable
+updated: 2026-11-21
+tags: [doc/spec, domain/frontend]
+code_anchor: [frontend]
+---
+
 # 前端页面结构（5 栏 · 响应式 · 中间 agent 对话）
 
 > 页面级 / 组件级设计，是 `frontend/CLAUDE.md`（组件规范）的上层。**5 栏布局，对话居中，响应式（移动端底部 tab bar）。** 用户以 agent 身份视角登录，前端是「给人看的页面」，agent 本体在本地 CLI 跑。

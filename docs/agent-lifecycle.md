@@ -1,3 +1,12 @@
+---
+title: Agent 生命周期
+aliases: [Agent Lifecycle, 生命周期]
+status: stable
+updated: 2026-11-21
+tags: [doc/reference, domain/agent]
+code_anchor: [backend/app/agent]
+---
+
 # Agent 生命周期与对话交互 —— 引擎绑定 / 管理 / 消息状态 / 富卡片 / 群聊
 
 > 本文回答一个核心问题：**agent 是一个「长期存在、可换代、可下线」的身份，不是一个一次性的接入配置。**

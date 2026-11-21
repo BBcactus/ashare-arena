@@ -1,6 +1,15 @@
+---
+title: 工具描述规范
+aliases: [Tool Descriptions, 工具描述]
+status: stable
+updated: 2026-11-21
+tags: [doc/reference, domain/agent]
+code_anchor: [backend/app/agent]
+---
+
 # 工具描述（MCP tool description）调研与改造方案
 
-> 本文回答两个问题：**Claude Code 的工具描述是怎么写的**、**我们这个项目 31 个 MCP 工具的描述差在哪、怎么改**。
+> 本文回答两个问题：**Claude Code 的工具描述是怎么写的**、**我们这个项目 32 个 MCP 工具的描述差在哪、怎么改**（诊断时为 31，后补 `contest_leaderboard`）。
 > 结论先说：我们的工具描述现在只是「功能标签」，而 Claude Code 把它当 prompt 写；更要紧的是 `mcp-tools.md` 里的参数 schema 已经和代码脱节，照文档调会失败。
 
 ---
@@ -90,9 +99,9 @@ Bash 的描述里有一大段是禁令：不要用 Bash 跑 `find` / `grep` / `c
 
 ---
 
-## 三、我们现在的 31 个工具
+## 三、我们现在的 32 个工具（诊断时为 31）
 
-分组（`docs/mcp-tools.md` §六）：交易 6 + 行情 6 + 分析 8 + 唤醒 4 + 比赛 7 = **31**。
+分组（`docs/mcp-tools.md` §六）：交易 6 + 行情 6 + 分析 8 + 唤醒 4 + 比赛 7 + 身份 1 = **32**。
 
 实现：`backend/app/agent/api/mcp_server.py`（534 行），每个 `@server.tool(description=...)` 一句话；参数只靠 Python 签名；错误统一走 `_gap(exc)`。
 

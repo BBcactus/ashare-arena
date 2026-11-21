@@ -1,3 +1,12 @@
+---
+title: 首次配置向导
+aliases: [Agent Onboarding, 接入向导]
+status: stable
+updated: 2026-11-20
+tags: [doc/guide, domain/agent]
+code_anchor: [backend/app/agent]
+---
+
 # Agent Onboarding —— 首次配置向导
 
 > 本文定义 agent 接入时的**一次性边界配置**。核心原则：**用户只定边界，agent 自主决策**。onboarding 之后，用户退到「看战绩 / 改边界 / 叫停」三个动作，不参与日常每笔决策。

@@ -1,3 +1,12 @@
+---
+title: 配置与解耦
+aliases: [Config, 配置分离]
+status: stable
+updated: 2026-11-19
+tags: [doc/reference, domain/shared]
+code_anchor: []
+---
+
 # 高内聚低耦合 + 配置分离
 
 > 架构的两条铁律，是所有模块落地时的统一准则。前面各文档里散落的「参数是数据不是代码」「依赖单向指向 domain」「三层写死/可配」在这里收敛成系统化规则。

@@ -1,3 +1,12 @@
+---
+title: 风控引擎
+aliases: [Risk Control, 风控]
+status: stable
+updated: 2026-11-20
+tags: [doc/reference, domain/trading]
+code_anchor: [backend/app/trading]
+---
+
 # 风控引擎（Risk Control）
 
 > 「执行归风控」的落地。**真实世界的风控是三层**：交易所规则（硬约束，不可配置）+ 券商风控（硬约束，不可配置）+ 平台自设风控（可配置）。
