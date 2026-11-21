@@ -18,7 +18,6 @@ import { Badge } from "@/components/ui/badge";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -108,9 +107,6 @@ export function AdminDashboardPage() {
     <div className="space-y-4">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">运行总览</h1>
-        <p className="text-sm text-muted-foreground">
-          只读视图，数据来自后端实时接口；写操作将在后续切片逐个开放。
-        </p>
       </div>
 
       {health.isError && (
@@ -182,9 +178,6 @@ export function AdminDashboardPage() {
         <Card>
           <CardHeader>
             <CardTitle>权限点</CardTitle>
-            <CardDescription>
-              后端每个请求都会重新校验；前端仅做展示与隐藏。
-            </CardDescription>
           </CardHeader>
           <CardContent>
             <div className="flex flex-wrap gap-1.5">
@@ -203,7 +196,6 @@ export function AdminDashboardPage() {
         <Card>
           <CardHeader>
             <CardTitle>切片进度</CardTitle>
-            <CardDescription>按 docs/admin-console.md 的交付顺序推进。</CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
             {SLICES.map((slice) => (
@@ -229,7 +221,6 @@ export function AdminDashboardPage() {
       <Card>
         <CardHeader>
           <CardTitle>快捷入口</CardTitle>
-          <CardDescription>当前可用的后台模块。</CardDescription>
         </CardHeader>
         <CardContent>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -254,7 +245,6 @@ export function AdminDashboardPage() {
       <Card>
         <CardHeader>
           <CardTitle>最近比赛</CardTitle>
-          <CardDescription>按创建时间倒序，最多 5 场。</CardDescription>
         </CardHeader>
         <CardContent className="space-y-2">
           {contests.isLoading ? (

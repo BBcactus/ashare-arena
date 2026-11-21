@@ -342,7 +342,7 @@ export function DragonTigerPage() {
           <div>
             <CardTitle>龙虎榜</CardTitle>
             <CardDescription>
-              {activeDate ?? "-"} · 上榜 {fact?.count ?? "-"} 家 · 16:00 后公布（一条记录一行，金额不跨记录相加）
+              {activeDate ?? "-"} · 上榜 {fact?.count ?? "-"} 家 · 16:00 后公布
             </CardDescription>
           </div>
           <Button variant="outline" size="sm" asChild>

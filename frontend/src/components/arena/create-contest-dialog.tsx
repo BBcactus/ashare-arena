@@ -63,9 +63,7 @@ export function CreateContestDialog({ onCreated }: { onCreated?: () => void }) {
       <DialogContent>
         <DialogHeader>
           <DialogTitle>新建赛事</DialogTitle>
-          <DialogDescription>
-            赛制参数全部落库可配；未填的走默认（单票 20% / 总仓 100% / 爆仓 -90%）。
-          </DialogDescription>
+          <DialogDescription>未填走默认</DialogDescription>
         </DialogHeader>
 
         <div className="space-y-3">

@@ -99,7 +99,7 @@ export function AuctionPage() {
               </Badge>
             </CardTitle>
             <CardDescription>
-              {fact?.trade_date ?? "无数据"} · 09:25 撮合快照 · 「占昨额」= 竞价额 / 昨日成交额
+              {fact?.trade_date ?? "无数据"} · 09:25 撮合快照
             </CardDescription>
           </div>
           <Button variant="outline" size="sm" asChild>
@@ -116,9 +116,6 @@ export function AuctionPage() {
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm">竞价强弱</CardTitle>
-            <CardDescription>
-              全市场口径 · {summary?.is_snapshot ? "竞价额 = 09:25 撮合额" : "这天没快照，只有涨跌幅"}
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
@@ -217,7 +214,7 @@ export function AuctionPage() {
             <Skeleton className="h-64 w-full" />
           ) : rows.length === 0 ? (
             <div className="py-8 text-center text-xs text-muted-foreground">
-              没有符合条件的竞价数据（非交易日，或者 09:25 还没抓）
+              暂无竞价数据
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -229,7 +226,7 @@ export function AuctionPage() {
                     <TableHead className="text-right">竞价涨跌</TableHead>
                     <TableHead className="text-right">竞价价</TableHead>
                     <TableHead className="text-right">竞价额</TableHead>
-                    <TableHead className="text-right">占昨额</TableHead>
+                    <TableHead className="text-right">占昨额%</TableHead>
                     <TableHead className="text-right">涨停价</TableHead>
                   </TableRow>
                 </TableHeader>

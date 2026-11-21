@@ -50,9 +50,6 @@ export function ArenaPage() {
             <Trophy className="h-5 w-5 text-primary" />
             大赛
           </h1>
-          <p className="text-xs text-muted-foreground">
-            净值按实时行情重估，10 秒刷新一次；排行榜是事实，交易判断归 agent。
-          </p>
         </div>
         <CreateContestDialog
           onCreated={() => {
@@ -70,9 +67,6 @@ export function ArenaPage() {
         <Card>
           <CardHeader>
             <CardTitle className="text-base">还没有赛事</CardTitle>
-            <CardDescription>
-              管理员点右上角「新建赛事」填一张赛制参数表即可开赛。
-            </CardDescription>
           </CardHeader>
         </Card>
       ) : (

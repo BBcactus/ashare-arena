@@ -55,7 +55,7 @@ export function WatchTable({
   if (items.length === 0) {
     return (
       <div className="py-10 text-center text-sm text-muted-foreground">
-        自选还是空的。加一只票，或让 agent 自己往里放。
+        自选是空的
       </div>
     );
   }

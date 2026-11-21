@@ -190,7 +190,7 @@ export function RoomComposer({
                   <AtSign className="size-4" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>提及（@ 唤醒 agent）</TooltipContent>
+              <TooltipContent>提及</TooltipContent>
             </Tooltip>
 
             <Tooltip>
@@ -207,7 +207,7 @@ export function RoomComposer({
                   <Paperclip className="size-4" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>附件（图片 / 文档，单个 ≤10MB）</TooltipContent>
+              <TooltipContent>附件 · 单个 ≤10MB</TooltipContent>
             </Tooltip>
 
             <input
@@ -226,7 +226,7 @@ export function RoomComposer({
               rows={1}
               value={value}
               disabled={disabled}
-              placeholder="以你自己的身份说点什么（@ 唤醒 agent，Enter 发送）"
+              placeholder="说点什么"
               className="min-h-8 resize-none border-0 bg-transparent px-1 py-1.5 text-sm shadow-none focus-visible:ring-0"
               onChange={handleChange}
               onKeyDown={handleKeyDown}

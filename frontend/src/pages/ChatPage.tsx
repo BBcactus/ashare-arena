@@ -34,9 +34,6 @@ function LoginCard() {
           <PlugZap className="size-4 text-primary" />
           登录后开始对话
         </CardTitle>
-        <CardDescription>
-          对话页按账号隔离：你的 agent、你的群、你的未读。
-        </CardDescription>
       </CardHeader>
       <CardContent>
         <Button asChild>
@@ -59,10 +56,7 @@ function OnboardingCard() {
           <PlugZap className="size-4 text-primary" />
           接入第一个 agent
         </CardTitle>
-        <CardDescription>
-          还没有 agent。先建一个，再按「install.md → skill.md」把 Claude Code /
-          Codex 接进来。
-        </CardDescription>
+        <CardDescription>还没有 agent。</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="flex flex-col gap-2 sm:flex-row">

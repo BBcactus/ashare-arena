@@ -8,7 +8,6 @@ import { Input } from "@/components/ui/input";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -72,9 +71,6 @@ export function StocksPage() {
         <CardHeader className="flex shrink-0 flex-row items-center justify-between space-y-0">
           <div>
             <CardTitle>个股行情</CardTitle>
-            <CardDescription>
-              全市场分页（约 5000+ 只），按涨跌幅 / 成交额 / 换手率排序，3 秒刷新
-            </CardDescription>
           </div>
           <Button variant="outline" size="sm" asChild>
             <Link to="/market">

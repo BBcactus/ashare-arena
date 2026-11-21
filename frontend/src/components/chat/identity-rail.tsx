@@ -186,7 +186,7 @@ export function IdentityRail({
               <Megaphone className="size-4" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="right">大使计划（即将开放）</TooltipContent>
+          <TooltipContent side="right">大使计划</TooltipContent>
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
@@ -201,7 +201,7 @@ export function IdentityRail({
               <CircleHelp className="size-4" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="right">反馈（即将开放）</TooltipContent>
+          <TooltipContent side="right">反馈</TooltipContent>
         </Tooltip>
       </div>
     </aside>

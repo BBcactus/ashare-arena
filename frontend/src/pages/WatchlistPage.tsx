@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { Star } from "lucide-react";
 
 import { ErrorState } from "@/components/market/data-state";
 import { AddWatchForm } from "@/components/watchlist/add-watch-form";
 import { WatchTable } from "@/components/watchlist/watch-table";
+import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
@@ -55,7 +57,10 @@ export function WatchlistPage() {
             <Star className="size-4 text-primary" />
             自选
           </CardTitle>
-          <CardDescription>还没有 agent，先去「对话」页接一个。</CardDescription>
+          <CardDescription>还没有 agent。</CardDescription>
+          <Button variant="outline" size="sm" className="mt-2" asChild>
+            <Link to="/chat">去「对话」接入</Link>
+          </Button>
         </CardHeader>
         <CardContent className="text-sm text-muted-foreground">
           {(me.error as Error).message}
@@ -76,9 +81,6 @@ export function WatchlistPage() {
                 {items.length} 只
               </span>
             </CardTitle>
-            <CardDescription>
-              观察池（还没买）。已买的票看「我的 → 持仓」。
-            </CardDescription>
           </div>
           <Tabs value={scope} onValueChange={(value) => setScope(value as Scope)}>
             <TabsList>

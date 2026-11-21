@@ -93,7 +93,7 @@ export function GlobalSearch({ className }: { className?: string }) {
         }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}
-        placeholder="搜索个股 / 板块，如 yhdz"
+        placeholder="搜索代码或名称"
         className="h-8 pl-8 text-xs"
         aria-label="全局搜索"
       />

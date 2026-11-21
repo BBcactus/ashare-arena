@@ -53,7 +53,7 @@ export function SectorFlowBoard({ compact = false }: SectorFlowBoardProps) {
     <div className="flex h-full min-h-0 flex-col gap-3">
       {!compact && (
         <div className="text-xs text-muted-foreground">
-          共 {fact.count} 个行业板块 · 按主力净流入排序
+          {fact.count} 个行业 · 按净流入
         </div>
       )}
       <div className="min-h-0 flex-1 overflow-auto">

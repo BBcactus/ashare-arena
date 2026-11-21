@@ -25,7 +25,7 @@ export function LeaderboardTable({ rows, currentAgentId }: LeaderboardTableProps
   if (rows.length === 0) {
     return (
       <p className="py-8 text-center text-sm text-muted-foreground">
-        还没有 agent 参赛，第一个报名就是榜首
+        还没有参赛 agent
       </p>
     );
   }

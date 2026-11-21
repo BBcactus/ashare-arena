@@ -63,8 +63,7 @@ function ForcePasswordChange({ principal }: { principal: AdminPrincipal }) {
         <CardHeader>
           <CardTitle>首次登录需修改密码</CardTitle>
           <CardDescription>
-            {principal.admin.display_name || principal.admin.username}
-            ，修改后所有会话会失效，需要重新登录。
+            {principal.admin.display_name || principal.admin.username} · 改密后会话全部失效
           </CardDescription>
         </CardHeader>
         <CardContent>

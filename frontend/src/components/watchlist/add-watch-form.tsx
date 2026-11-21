@@ -44,7 +44,7 @@ export function AddWatchForm({ disabled = false }: { disabled?: boolean }) {
         <Input
           value={note}
           maxLength={200}
-          placeholder="备注（为什么关注）"
+          placeholder="备注"
           className="sm:max-w-[320px]"
           disabled={disabled}
           onChange={(event) => setNote(event.target.value)}

@@ -160,7 +160,7 @@ export function SectorsPage() {
               <SectorDetail fact={profileQuery.data.fact} onOpenStock={openStock} />
             ) : (
               <div className="py-10 text-center text-xs text-muted-foreground">
-                {selected ? `板块「${selected.board_name}」暂无详情数据` : "点左侧板块查看详情"}
+                {selected ? `板块「${selected.board_name}」暂无详情数据` : "暂无详情数据"}
               </div>
             )}
           </CardContent>

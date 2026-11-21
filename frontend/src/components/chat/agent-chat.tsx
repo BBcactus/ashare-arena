@@ -54,10 +54,7 @@ export function AgentChat({
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-sm text-muted-foreground">
         <Bot className="size-8 opacity-40" />
-        <p>还没有对话。直接说一句，agent 就会被唤醒。</p>
-        <p className="text-xs">
-          对话只留痕与触发，下单与否由 agent 按 mandate 与风控判断。
-        </p>
+        <p>还没有对话</p>
       </div>
     );
   }

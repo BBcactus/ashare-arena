@@ -18,7 +18,6 @@ import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -33,6 +32,11 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import {
   useAddRoomMembers,
   useDissolveRoom,
@@ -233,12 +237,16 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
             <span className="truncate text-sm font-semibold">
               {room?.name ?? "群聊"}
             </span>
-            <Badge variant="outline" className="shrink-0 text-[10px]">
-              {room ? `${room.agent_ids.length} 个 agent · ${memberCount} 人` : "…"}
-            </Badge>
-          </div>
-          <div className="truncate text-[11px] text-muted-foreground">
-            @ 到谁，才唤醒谁；没被 @ 的只看上下文不发言
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-flex shrink-0 cursor-help" tabIndex={0}>
+                  <Badge variant="outline" className="text-[10px]">
+                    {room ? `${room.agent_ids.length} 个 agent · ${memberCount} 人` : "…"}
+                  </Badge>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>仅 @ 到的 agent 会被唤醒</TooltipContent>
+            </Tooltip>
           </div>
         </div>
 
@@ -337,12 +345,9 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
       />
 
       <Dialog open={manageOpen} onOpenChange={setManageOpen}>
-        <DialogContent className="sm:max-w-md">
+        <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
           <DialogHeader>
             <DialogTitle>群管理</DialogTitle>
-            <DialogDescription>
-              只能操作自己名下的 agent；移除成员不影响历史消息。
-            </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-3">

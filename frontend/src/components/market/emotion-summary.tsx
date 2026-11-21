@@ -1,4 +1,10 @@
 import { Card, CardContent } from "@/components/ui/card";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { formatRatioPct } from "@/lib/format";
 import type { EmotionFact } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -12,13 +18,13 @@ const SENTIMENT_STYLE: Record<string, string> = {
   unknown: "bg-muted text-muted-foreground",
 };
 
-const METRIC_ITEMS: { key: string; label: string; hint: string }[] = [
-  { key: "zt_growth", label: "涨停环比", hint: "对比上一交易日" },
-  { key: "ladder_health", label: "连板率", hint: "2 板及以上占涨停" },
-  { key: "height", label: "空间高度", hint: "最高板 / 5" },
-  { key: "seal_strength", label: "封板强度", hint: "封单额 / 流通市值" },
-  { key: "break_heat", label: "炸板热度", hint: "炸板 / 涨停" },
-  { key: "loss_heat", label: "亏钱效应", hint: "跌停 / 涨停" },
+const METRIC_ITEMS: { key: string; label: string; hint?: string }[] = [
+  { key: "zt_growth", label: "涨停环比" },
+  { key: "ladder_health", label: "2板+占比", hint: "2 板及以上涨停占全部涨停" },
+  { key: "height", label: "最高板", hint: "最高板 / 5" },
+  { key: "seal_strength", label: "封单占比", hint: "封单额 / 流通市值" },
+  { key: "break_heat", label: "炸板率" },
+  { key: "loss_heat", label: "跌停/涨停" },
 ];
 
 function num(value: string | null | undefined): number | null {
@@ -97,17 +103,30 @@ export function EmotionSummary({ fact, gap }: { fact: EmotionFact | null; gap: s
           </div>
         </div>
 
-        <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
-          {metrics.map((item) => (
-            <div key={item.key} className="space-y-1" title={item.hint}>
-              <div className="flex items-baseline justify-between gap-1">
-                <span className="text-xs text-muted-foreground">{item.label}</span>
-                <span className="text-xs font-medium tabular-nums">{item.display}</span>
+        <TooltipProvider delayDuration={200}>
+          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+            {metrics.map((item) => (
+              <div key={item.key} className="space-y-1">
+                <div className="flex items-baseline justify-between gap-1">
+                  {item.hint ? (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span className="cursor-help text-xs text-muted-foreground">
+                          {item.label}
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent>{item.hint}</TooltipContent>
+                    </Tooltip>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">{item.label}</span>
+                  )}
+                  <span className="text-xs font-medium tabular-nums">{item.display}</span>
+                </div>
+                <Meter value={item.key === "zt_growth" ? null : item.value} />
               </div>
-              <Meter value={item.key === "zt_growth" ? null : item.value} />
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        </TooltipProvider>
 
         {fact.warnings.length > 0 && (
           <ul className="mt-3 space-y-0.5 text-xs text-muted-foreground">

@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { MousePointerClick } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -199,8 +200,8 @@ export function FactorPanel({ stock }: { stock: LadderStockItem | null }) {
   const navigate = useNavigate();
   if (!stock) {
     return (
-      <div className="flex h-full items-center justify-center rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
-        点左侧任意涨停股，查看涨停原因与封板质量
+      <div className="flex h-full items-center justify-center rounded-lg border border-dashed p-6">
+        <MousePointerClick className="size-5 text-muted-foreground" />
       </div>
     );
   }

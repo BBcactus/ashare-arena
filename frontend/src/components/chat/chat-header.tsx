@@ -1,6 +1,11 @@
 import { Bot, CircleDot } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import type { AgentMe } from "@/lib/agent-types";
 import { cn } from "@/lib/utils";
 
@@ -12,7 +17,7 @@ const STATUS_LABEL: Record<AgentMe["status"], string> = {
 
 const LEVEL_HINT: Record<AgentMe["auto_level"], string> = {
   L0: "只读",
-  L1: "半自动（下单需用户确认）",
+  L1: "半自动",
   L2: "全自动",
 };
 
@@ -53,8 +58,20 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
             <Badge variant="outline">{me.auto_level}</Badge>
           </div>
           <div className="text-xs text-muted-foreground">
-            {me.role} · {LEVEL_HINT[me.auto_level]} · 记忆空间{" "}
-            {me.memory_namespace}
+            {me.role} ·{" "}
+            {me.auto_level === "L1" ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="cursor-help underline decoration-dotted underline-offset-2">
+                    {LEVEL_HINT[me.auto_level]}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>下单需你确认</TooltipContent>
+              </Tooltip>
+            ) : (
+              LEVEL_HINT[me.auto_level]
+            )}{" "}
+            · 记忆空间 {me.memory_namespace}
           </div>
         </div>
       </div>

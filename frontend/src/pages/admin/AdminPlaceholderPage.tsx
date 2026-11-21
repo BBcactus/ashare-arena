@@ -5,7 +5,6 @@ import { Badge } from "@/components/ui/badge";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -28,9 +27,6 @@ export function AdminPlaceholderPage() {
       <Card>
         <CardHeader>
           <CardTitle>计划能力</CardTitle>
-          <CardDescription>
-            该模块排在切片 {item.slice}；接口与页面会同步交付，验收后再进入下一片。
-          </CardDescription>
         </CardHeader>
         <CardContent>
           <ul className="list-inside list-disc space-y-1 text-sm text-muted-foreground">

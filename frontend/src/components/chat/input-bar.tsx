@@ -1,9 +1,14 @@
 import { forwardRef, useRef, useState } from "react";
-import { Loader2, Paperclip, Send } from "lucide-react";
+import { Info, Loader2, Paperclip, Send } from "lucide-react";
 
 import { PendingAttachmentList } from "@/components/chat/attachments";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import type { UploadedAttachment } from "@/lib/room-types";
 
 const MAX_CHARS = 4000;
@@ -150,7 +155,7 @@ export const InputBar = forwardRef<
           value={text}
           rows={2}
           maxLength={MAX_CHARS}
-          placeholder="说点什么，Enter 发送 · Shift+Enter 换行"
+          placeholder="说点什么"
           className="max-h-40 min-h-[52px] resize-none"
           disabled={disabled}
           onChange={(event) => setText(event.target.value)}
@@ -180,7 +185,15 @@ export const InputBar = forwardRef<
         </Button>
       </div>
       <div className="mt-1 flex items-center justify-between text-[11px] text-muted-foreground">
-        <span>指令以 owner 权限唤醒 agent；平台事件唤醒的 session 不可下单。</span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="flex cursor-help items-center gap-1">
+              <Info className="size-3" />
+              下单权限
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>平台事件唤醒时不可下单</TooltipContent>
+        </Tooltip>
         <span>
           {text.length}/{MAX_CHARS}
         </span>

@@ -50,7 +50,7 @@ export function AdminLoginPage() {
             </span>
           </div>
           <CardTitle className="text-xl">管理后台</CardTitle>
-          <CardDescription>仅限管理员账号登录，所有操作留痕。</CardDescription>
+          <CardDescription>仅限管理员 · 操作留痕</CardDescription>
         </CardHeader>
         <CardContent>
           {state.changed && (

@@ -263,26 +263,21 @@ export function StockTable({
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2">
-        {!searching && (
-          <>
-            <span className="text-xs text-muted-foreground">排序</span>
-            {SORT_OPTIONS.map((option) => (
-              <Button
-                key={option.value}
-                size="sm"
-                variant={sort === option.value ? "default" : "outline"}
-                onClick={() => setSort(option.value)}
-              >
-                {option.label}
-              </Button>
-            ))}
-          </>
-        )}
-        <span className="ml-auto text-xs text-muted-foreground">
-          {searching ? "按匹配度排序 · 点击行查看详情" : "3 秒刷新 · 点击行查看详情"}
-        </span>
-      </div>
+      {!searching && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-muted-foreground">排序</span>
+          {SORT_OPTIONS.map((option) => (
+            <Button
+              key={option.value}
+              size="sm"
+              variant={sort === option.value ? "default" : "outline"}
+              onClick={() => setSort(option.value)}
+            >
+              {option.label}
+            </Button>
+          ))}
+        </div>
+      )}
       {content}
     </div>
   );

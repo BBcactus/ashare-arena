@@ -310,9 +310,6 @@ export function RoomThread({
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-1 px-6 text-center">
         <p className="text-sm font-medium">还没说过话</p>
-        <p className="text-xs text-muted-foreground">
-          @ 一个 agent 让它接手，@all 让全房一起上。
-        </p>
       </div>
     );
   }

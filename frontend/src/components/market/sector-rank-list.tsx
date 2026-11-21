@@ -1,5 +1,11 @@
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { changeClass, formatPercent, formatRatioPct, toNumber } from "@/lib/format";
 import type { PaginationMeta, SectorBoardRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -35,8 +41,9 @@ export function SectorRankList({
     return <p className="py-8 text-center text-xs text-muted-foreground">没有匹配的板块</p>;
   }
   return (
-    <div className="flex min-h-0 flex-col gap-2">
-      <div className="max-h-[62vh] min-h-0 flex-1 divide-y overflow-y-auto">
+    <TooltipProvider delayDuration={200}>
+      <div className="flex min-h-0 flex-col gap-2">
+        <div className="max-h-[62vh] min-h-0 flex-1 divide-y overflow-y-auto">
         {rows.map((row) => {
           const active = selected === row.board_code;
           return (
@@ -63,19 +70,24 @@ export function SectorRankList({
                 {row.zt_count ? `${row.zt_count}停` : "—"}
               </span>
               <span className="hidden w-9 shrink-0 text-right text-[10px] tabular-nums text-muted-foreground sm:block">
-                {row.crowd ? `${row.crowd.toFixed(2)}x` : "—"}
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="cursor-help">
+                      {row.crowd ? `${row.crowd.toFixed(2)}x` : "—"}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>水位 &gt;1 即放量</TooltipContent>
+                </Tooltip>
               </span>
             </button>
           );
         })}
+        </div>
+        {pagination ? (
+          <Pagination pagination={pagination} onChange={onPageChange} unit="个板块" className="pt-1" />
+        ) : null}
       </div>
-      {pagination ? (
-        <Pagination pagination={pagination} onChange={onPageChange} unit="个板块" className="pt-1" />
-      ) : null}
-      <p className="text-[10px] text-muted-foreground">
-        水位 = 当日占比 / 前 5 日均值；&gt;1 表示放量。排序见右上。
-      </p>
-    </div>
+    </TooltipProvider>
   );
 }
 

@@ -265,9 +265,7 @@ export function StreamingBubble({
                 {stream.error ?? "执行失败"}
               </p>
               {stream.cancelled ? (
-                <p className="text-[11px] text-muted-foreground">
-                  本轮已按你的要求中断，可重新发送这条指令。
-                </p>
+                <p className="text-[11px] text-muted-foreground">已中断</p>
               ) : null}
             </div>
           ) : (

@@ -35,12 +35,10 @@ export function AccountSummary({
     {
       label: "总资产",
       value: formatAmount(account?.equity),
-      hint: "现金 + 持仓市值",
     },
     {
       label: "可用资金",
       value: formatAmount(account?.available_cash),
-      hint: "可用于买入",
     },
     {
       label: "持仓市值",
@@ -49,17 +47,16 @@ export function AccountSummary({
     {
       label: "冻结资金",
       value: formatAmount(account?.frozen_cash),
-      hint: "挂单占用",
     },
     {
       label: "可取资金",
       value: formatAmount(account?.withdrawable_cash),
-      hint: "T+1 可取",
+      hint: "T+1",
     },
     {
       label: "累计盈亏",
       value: formatAmount(account?.total_pnl),
-      hint: "相对初始本金",
+      hint: "较本金",
       className: changeClass(account?.total_pnl),
     },
   ];
@@ -83,8 +80,7 @@ export function AccountSummary({
           ) : null}
         </CardTitle>
         <CardDescription>
-          初始本金 {formatAmount(account?.initial_capital)} · 资金为记账值，
-          市值按实时行情重估
+          初始本金 {formatAmount(account?.initial_capital)}
         </CardDescription>
       </CardHeader>
       <CardContent>

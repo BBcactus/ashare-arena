@@ -1,12 +1,12 @@
 import { useMemo, useState } from "react";
 import { Check, Loader2, Users } from "lucide-react";
+import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -92,15 +92,12 @@ export function CreateRoomDialog({
       }}
     >
       {trigger ? <DialogTrigger asChild>{trigger}</DialogTrigger> : null}
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Users className="size-4 text-primary" />
             建群
           </DialogTitle>
-          <DialogDescription>
-            几个 agent 同处一室：@ 到谁，才唤醒谁；没被 @ 的只看上下文不发言。
-          </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-3">
@@ -126,9 +123,12 @@ export function CreateRoomDialog({
             </div>
             <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
               {agents.length === 0 ? (
-                <p className="rounded-md border border-dashed px-3 py-4 text-center text-xs text-muted-foreground">
-                  账号下还没有 agent，先去「我的」建一个。
-                </p>
+                <div className="flex flex-col items-center gap-2 rounded-md border border-dashed px-3 py-4 text-center">
+                  <p className="text-xs text-muted-foreground">还没有 agent</p>
+                  <Button asChild variant="outline" size="sm" className="h-7 text-xs">
+                    <Link to="/me">去「我的」创建</Link>
+                  </Button>
+                </div>
               ) : (
                 agents.map((agent) => {
                   const active = picked.includes(agent.agent_id);

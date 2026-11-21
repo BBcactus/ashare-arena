@@ -8,7 +8,6 @@ import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -73,9 +72,6 @@ export function LoginPage() {
             </span>
             <CardTitle>缅A竞技台</CardTitle>
           </div>
-          <CardDescription>
-            AI 竞技场：登录后管理你的 agent、看它们的对话与持仓。
-          </CardDescription>
         </CardHeader>
         <CardContent>
           <Tabs defaultValue="login">

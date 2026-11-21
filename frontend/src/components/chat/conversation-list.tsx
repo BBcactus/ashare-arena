@@ -6,6 +6,11 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import {
   formatListTime,
   type Conversation,
   type DmConversation,
@@ -127,7 +132,7 @@ export function ConversationList({
                 ))
               ) : chats.length === 0 ? (
                 <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  还没有会话。选一个 agent 开始聊，或者建个群。
+                  还没有会话
                 </p>
               ) : (
                 chats.map((conversation) => {
@@ -201,14 +206,24 @@ export function ConversationList({
           onClick={onCreateRoom}
         >
           <Plus className="size-3.5" />
-          建群 / 多 agent 同处一室
+          建群
         </Button>
-        <p className="mt-1.5 flex items-center gap-1 px-1 text-[11px] text-muted-foreground">
-          <Badge variant="outline" className="h-4 px-1 text-[10px]">
-            @
-          </Badge>
-          群里 @ 到谁，才唤醒谁
-        </p>
+        <div className="mt-1.5 flex px-1">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                className="inline-flex cursor-help"
+                tabIndex={0}
+                aria-label="仅 @ 到的 agent 会被唤醒"
+              >
+                <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                  @
+                </Badge>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>仅 @ 到的 agent 会被唤醒</TooltipContent>
+          </Tooltip>
+        </div>
       </div>
     </div>
   );

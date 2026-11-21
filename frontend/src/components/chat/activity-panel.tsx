@@ -8,6 +8,7 @@
  */
 import { useState } from "react";
 import {
+  Activity,
   ArrowRight,
   BellRing,
   CalendarClock,
@@ -213,7 +214,7 @@ function ActivityDetail({ item }: { item: ActivityItem }) {
           {trace.isLoading ? (
             <Skeleton className="h-16 w-full" />
           ) : chain.length === 0 ? (
-            <p className="text-xs text-muted-foreground">这条事件没有上下游。</p>
+            <p className="text-xs text-muted-foreground">无关联</p>
           ) : (
             <ol className="flex flex-col gap-1.5">
               {chain.map((event) => (
@@ -261,7 +262,7 @@ export function ActivityPanelSkeleton() {
 
 export function ActivityPanel({
   items,
-  emptyHint = "还没有活动。发一条指令，或等盘中脉冲（涨停/炸板/止损）把它叫醒。",
+  emptyHint = "还没有活动",
 }: {
   items: ActivityItem[];
   emptyHint?: string;
@@ -309,7 +310,10 @@ export function ActivityPanel({
       </div>
 
       {visible.length === 0 ? (
-        <p className="p-6 text-center text-xs text-muted-foreground">{emptyHint}</p>
+        <div className="flex flex-col items-center gap-2 p-6 text-center text-xs text-muted-foreground">
+          <Activity className="size-6 opacity-40" />
+          <p>{emptyHint}</p>
+        </div>
       ) : (
         <ol className="space-y-1 p-3">
           {visible.map((item, index) => {
