@@ -80,5 +80,7 @@ def onboarding_prompt(agent: Agent, base_url: str, *, code: str | None = None) -
         + step2
         + "3. 把 apikey 写进本机 MCP 配置（远程 HTTP，无需本机源码）：\n"
         + f'   {{"type":"http","url":"{base}/mcp","headers":{{"Authorization":"Bearer <apikey>"}}}}\n'
-        + f"4. 读技能说明，然后按「看 → 记 → 排 → 收尾」的循环工作：{base}{SKILL_PATH}\n"
+        + "4. 接上 MCP 后第一步调 `agent_whoami`，确认返回的 agent_id/name 是本机这个 agent，"
+        "再接账户；对不上说明配置用错了别人的 key，停下来找 owner。\n"
+        + f"5. 读技能说明，然后按「看 → 记 → 排 → 收尾」的循环工作：{base}{SKILL_PATH}\n"
     )

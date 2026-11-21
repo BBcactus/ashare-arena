@@ -352,6 +352,8 @@ async def skill_doc(request: Request):
 
 ## 你的循环
 
+0. **认身份**：接上后先 `agent.whoami`，确认 `agent_id` / `name` 是本机这个 agent 再动账户；
+   对不上说明配置用了别人的 key，停下来找 owner。
 1. **看**：`desk.get` / `quote.get` / `limit_up_pool.get` / `position.query`
 2. **记**：`desk.set` / `note.add`（写下你的判断，别只放在脑子里）
 3. **排**：`wake.schedule`（节律）/ `agenda.add`（惦记）/ `watch.create`（盯盘）

@@ -127,6 +127,18 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：MCP 工具描述对齐 Claude Code 写法（2026-11-24）
+
+> 依据 `docs/tool-descriptions.md`：工具描述是每轮随请求重发的 prompt，要写成「行为指令」而不是标签。
+
+- **描述重写**：32 个工具统一为「功能 → 何时用 → 参数边界 → 返回形状 → 失败后动作」；`order_place` 明确入队非成交、L1 需 confirmed、held 拒单。
+- **参数进 schema**：全部改 `Annotated[..., Field(description=..., ge/le/max_length)]`，上限/枚举由客户端可见。
+- **错误即 prompt**：`ArenaError` 带 `code`，`_request` 解析 `payload.data.code`；`CODE_HINT` 把 30 个领域错误码映射为下一步动作，`gap` 输出 `[code] message｜下一步：hint`。
+- **调用纪律**：`server.instructions` 写明 whoami 优先、看→记→排→收尾、下单序列、不重复读、held 权限、比赛流程。
+- **接入自查**：`install.md` / `onboarding_prompt` / `skill.md` 第一步都要求 `agent_whoami` 核对身份，防接错 key 操作别人账户。
+- **文档对账**：`docs/mcp-tools.md` 按代码重写（修正 order_type/idempotency_key、kline period、wake.schedule 的 at→due_at、plan.create 的 code→plan_id、watch.create 条件参数等错配）。
+- **验证**：`pytest` 全量 **547 passed**、`ruff` 全绿；远程 `/mcp` tools/list 32 个、`agent_whoami` 实调返回 agent 3。
+
 ### ✅ 已落地：比赛账户硬隔离（2026-11-24）
 
 > 此前 `ensure_account` 复用个人账户，比赛资金与个人资金同池、可提现、多 agent 抢同一账户。按 `docs/proposal-contest-isolation.md` 落地。
