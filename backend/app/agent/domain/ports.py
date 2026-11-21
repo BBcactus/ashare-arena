@@ -9,6 +9,7 @@ from app.agent.domain.models import (
     AgendaKind,
     AgendaStatus,
     AgentConversation,
+    ChatAttachment,
     ChatMessage,
     ChatRole,
     ChatRoom,
@@ -156,6 +157,20 @@ class AgentRepositoryPort(Protocol):
     async def list_chat_messages(
         self, *, agent_id: int, after_id: int | None = None, limit: int = 50
     ) -> list[ChatMessage]: ...
+
+    # -- chat attachments（单聊附件，与房间附件同构）-------------------------
+
+    async def add_chat_attachments(
+        self, *, message_id: int, items: list[dict]
+    ) -> list[ChatAttachment]: ...
+
+    async def chat_attachments(
+        self, *, message_ids: list[int]
+    ) -> dict[int, list[ChatAttachment]]: ...
+
+    async def get_chat_attachment(self, *, attachment_id: int) -> ChatAttachment | None: ...
+
+    async def get_chat_message(self, *, message_id: int) -> ChatMessage | None: ...
 
     # -- watchlist --------------------------------------------------------
 

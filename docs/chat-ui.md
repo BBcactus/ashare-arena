@@ -225,6 +225,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 - 类型白名单：`image/png|jpeg|gif|webp`、`pdf|docx|xlsx|csv|txt|md|json`。
 - 单文件 10MB、单条 8 个、单条合计 20MB（与 Pachat 对齐）。
 - 存储：`chat_room_attachment` 表 + 本地 `var/attachments/{room_id}/{uuid}`，下载走鉴权路由（不裸暴露路径）。
+- **单聊同等支持**（`dm_attachment` + `var/attachments/chat_{agent_id}/`）：同一套 `AttachmentStore`，scope 用 `chat_{agent_id}`；接口 `POST /chat/attachments`、`GET /chat/attachments/{id}`，发消息时 `POST /messages` 带 `attachments:[{storage_key,name,size_bytes,mime}]`，`GET /chat/messages` 返回 `attachments[]`；只发附件时正文落 `[附件]` 占位，前端不渲染空气泡。
 
 #### 草稿
 
@@ -388,5 +389,6 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | P0 会话骨架 | ✅ 已落地 | 迁移 `20261122_chatui01`（`chat_room` 4 列 + `chat_room_message` 3 列 + `chat_room_attachment` 表）；`GET /rooms?with=preview`（未读 + 最后一条摘要）、`GET /rooms/{id}`（成员含 `online`/`reach`）、`PATCH`/`DELETE /rooms/{id}`、成员增删、`GET /rooms/{id}/messages`（`before_id` 翻页 + 引用快照 + `last_read_seq`）、`POST /rooms/{id}/read`、`POST /rooms/{id}/messages/{mid}/recall`、`GET /agent/inbox`；前端 `identity-rail` / `conversation-list` / `room-view` / `room-thread` / `room-composer` / `create-room-dialog` / `dm-view`，`ChatPage` 三栏 + 移动端两级 |
 | P1 群管理与撤回 | ✅ 大部分随 P0 落地 | 撤回（2 分钟窗口、幂等）、改名、加/移除成员、解散（软删）、移动端两级 |
 | P2 @ 选择器 / 附件 / 草稿 | ✅ | `@` 选择器（Popover + Command）、草稿（`localStorage`）、附件（两步式上传 `POST /rooms/{id}/attachments` + 发消息挂 `storage_key`，本地盘 `var/attachments/{room_id}/`，图片 blob 预览 / 文件卡片下载，MIME 白名单 + 10MB 上限） |
+| P2 单聊附件 | ✅ | `dm_attachment` 表 + `POST /chat/attachments` / `GET /chat/attachments/{id}`；`InputBar` 📎（前端预检 8 个 / 10MB / 白名单）、待发 chip、乐观气泡显示 `[附件] 文件名`、历史气泡渲染图片预览与文件卡片；跨 agent 取附件 404 |
 | P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读恒 0，游标待补）；搜索、置顶、虚拟化未做 |
 | 移动端身份栏 | ⬜ 待做 | 目前 `<768` 隐藏身份栏，按规格应折进底部 Sheet |

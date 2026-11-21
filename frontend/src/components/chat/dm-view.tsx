@@ -7,8 +7,15 @@ import { ChatHeader } from "@/components/chat/chat-header";
 import { InputBar } from "@/components/chat/input-bar";
 import { QuickActions } from "@/components/chat/quick-actions";
 import { Button } from "@/components/ui/button";
-import { useAgentChat, useAgentMe, useCancelTurn, useTurnStream } from "@/lib/agent-queries";
+import {
+  useAgentChat,
+  useAgentMe,
+  useCancelTurn,
+  useTurnStream,
+  useUploadChatAttachment,
+} from "@/lib/agent-queries";
 import { useAuthStore } from "@/lib/auth-storage";
+import type { UploadedAttachment } from "@/lib/room-types";
 
 export interface DmViewProps {
   agentId: number;
@@ -25,7 +32,10 @@ export function DmView({ agentId, onBack }: DmViewProps) {
   const chat = useAgentChat(200);
   const stream = useTurnStream(chat.activeBatchId);
   const cancelTurn = useCancelTurn();
+  const upload = useUploadChatAttachment();
   const [draft, setDraft] = useState("");
+  const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const draftKey = `chat:draft:dm:${agentId}`;
 
@@ -121,11 +131,32 @@ export function DmView({ agentId, onBack }: DmViewProps) {
         ref={textareaRef}
         value={draft}
         onValueChange={setDraft}
-        sending={chat.sending}
+        sending={chat.sending || upload.isPending}
         disabled={me.data?.status !== "active"}
-        onSend={(text) => {
-          chat.submit(text);
+        attachments={pendingFiles}
+        uploading={upload.isPending}
+        uploadError={uploadError}
+        onRemoveAttachment={(key) =>
+          setPendingFiles((prev) => prev.filter((item) => item.storage_key !== key))
+        }
+        onPickFiles={(files) => {
+          setUploadError(null);
+          void (async () => {
+            for (const file of files) {
+              try {
+                const item = await upload.mutateAsync(file);
+                setPendingFiles((prev) => [...prev, item]);
+              } catch (error) {
+                setUploadError((error as Error).message);
+                break;
+              }
+            }
+          })();
+        }}
+        onSend={(text, files) => {
+          chat.submit(text, files);
           setDraft("");
+          setPendingFiles([]);
         }}
       />
 

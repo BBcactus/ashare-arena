@@ -9,11 +9,12 @@ import json
 from datetime import date, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, File, Query, Request, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.application.activity import GetActivity
+from app.agent.application.attachments import AttachmentStore, chat_scope
 from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
 from app.agent.application.turns import (
     AppendTurnEvents,
@@ -125,9 +126,17 @@ class SelfTriggerBody(BaseModel):
     reason: str = Field("", max_length=200)
 
 
+class ChatAttachmentBody(BaseModel):
+    storage_key: str = Field(..., max_length=200)
+    name: str = Field("附件", max_length=200)
+    size_bytes: int = Field(0, ge=0)
+    mime: str = Field("application/octet-stream", max_length=120)
+
+
 class ChatBody(BaseModel):
-    content: str = Field(..., min_length=1, max_length=4000)
+    content: str = Field("", max_length=4000)  # 只发附件时可为空（服务端落 `[附件]`）
     trace_id: str | None = Field(None, max_length=64)
+    attachments: list[ChatAttachmentBody] = Field(default_factory=list)
 
 
 class ChatChunkBody(BaseModel):
@@ -497,7 +506,12 @@ async def send_directive(body: ChatBody, identity: AgentIdentityDep):
         agent_id = identity.agent.id
         fact = await SendDirective(
             SqlAgentRepository(session), PublishEvent(SqlEventStore(session))
-        ).execute(agent_id=agent_id, content=body.content, trace_id=body.trace_id)
+        ).execute(
+            agent_id=agent_id,
+            content=body.content,
+            trace_id=body.trace_id,
+            attachments=[item.model_dump() for item in body.attachments],
+        )
         await audit_record(
             session,
             AuditRecord(
@@ -512,6 +526,51 @@ async def send_directive(body: ChatBody, identity: AgentIdentityDep):
         )
         await session.commit()
     return ok(fact=fact, evidence="chat_message 已落库 + human.directive 已投递")
+
+
+@router.post("/chat/attachments")
+async def upload_chat_attachment(
+    identity: AgentIdentityDep,
+    file: Annotated[UploadFile, File(description="单聊附件")],
+):
+    """单聊附件（两步式）：先落盘拿 `storage_key`，发消息时带 `attachments` 关联。
+
+    与房间附件共用一套存储与校验（白名单 / 10MB 单文件 / 单条 ≤8 个），
+    只是落盘目录是 `chat_{agent_id}`、下载走 `/chat/attachments/{id}`。
+    """
+    data = await file.read()
+    item = AttachmentStore().save(
+        scope=chat_scope(identity.agent.id),
+        filename=file.filename or "附件",
+        mime=file.content_type or "application/octet-stream",
+        data=data,
+    )
+    return ok(
+        fact=item,
+        evidence=f"附件已落盘（{len(data)} 字节），发消息时带 storage_key 关联",
+    )
+
+
+@router.get("/chat/attachments/{attachment_id}")
+async def download_chat_attachment(attachment_id: int, identity: AgentIdentityDep):
+    """下载单聊附件：附件 → 消息 → 必须是当前身份这个 agent 的对话。"""
+    async with session_scope() as session:
+        repo = SqlAgentRepository(session)
+        item = await repo.get_chat_attachment(attachment_id=attachment_id)
+        if item is None:
+            raise NotFound("附件不存在", code="attachment.not_found")
+        message = await repo.get_chat_message(message_id=item.message_id)
+        if message is None or message.agent_id != identity.agent.id:
+            raise NotFound("附件不存在", code="attachment.not_found")
+    path = AttachmentStore().path(item.storage_key)
+    if not path.is_file():
+        raise NotFound("附件文件已丢失", code="attachment.not_found")
+    return FileResponse(
+        path,
+        media_type=item.mime,
+        filename=item.name,
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 @router.post("/chat/messages/{message_id}/chunk")
@@ -687,9 +746,10 @@ class TurnEventsBody(BaseModel):
 
 
 class MessageBody(BaseModel):
-    content: str = Field(min_length=1, max_length=4000)
+    content: str = Field("", max_length=4000)  # 只发附件时可为空（服务端落 `[附件]`）
     client_message_id: str | None = Field(None, min_length=1, max_length=200)
     trace_id: str | None = None
+    attachments: list[ChatAttachmentBody] = Field(default_factory=list)
 
 
 class CliSessionBody(BaseModel):
@@ -733,6 +793,7 @@ async def post_message(body: MessageBody, identity: AgentIdentityDep):
             content=body.content,
             trace_id=body.trace_id,
             client_message_id=body.client_message_id,
+            attachments=[item.model_dump() for item in body.attachments],
         )
         if not fact["deduped"]:
             await audit_record(

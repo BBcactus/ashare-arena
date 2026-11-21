@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from app.agent.application.attachments import AttachmentStore
+from app.agent.application.attachments import AttachmentStore, room_scope
 from app.agent.application.rooms import (
     AddRoomMembers,
     AppendRoomAgentReply,
@@ -315,7 +315,7 @@ async def upload_room_attachment(
         store = AttachmentStore()
         data = await file.read()
         item = store.save(
-            room_id=room_id,
+            scope=room_scope(room_id),
             filename=file.filename or "附件",
             mime=file.content_type or "application/octet-stream",
             data=data,

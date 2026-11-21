@@ -152,6 +152,22 @@ class ChatMessage:
     client_message_id: str | None = None
     meta: dict = field(default_factory=dict)
     created_at: datetime | None = None
+    #: 单聊附件（由仓储批量补齐，和房间附件同构）
+    attachments: list[ChatAttachment] = field(default_factory=list)
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "agent_id": self.agent_id,
+            "role": self.role.value,
+            "content": self.content,
+            "trace_id": self.trace_id,
+            "batch_id": self.batch_id,
+            "client_message_id": self.client_message_id,
+            "meta": dict(self.meta or {}),
+            "attachments": [item.to_payload() for item in self.attachments],
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
 
 
 class ConversationEventKind(StrEnum):
@@ -309,6 +325,32 @@ class ReplySnapshot:
             "sender_name": self.sender_name,
             "content": self.content,
             "recalled": self.recalled,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ChatAttachment:
+    """单聊消息附件（与房间附件同构，只是下载路由在 `/chat/attachments/{id}`）。"""
+
+    id: int
+    message_id: int
+    kind: str  # image | file
+    name: str
+    size_bytes: int
+    mime: str
+    storage_key: str
+    created_at: datetime | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "message_id": self.message_id,
+            "kind": self.kind,
+            "name": self.name,
+            "size_bytes": self.size_bytes,
+            "mime": self.mime,
+            "url": f"/api/v1/chat/attachments/{self.id}",
+            "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
 

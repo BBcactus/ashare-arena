@@ -1,6 +1,7 @@
 """`AgentRepositoryPort` 的 PostgreSQL 实现。"""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -14,6 +15,7 @@ from app.agent.domain.models import (
     AgendaKind,
     AgendaStatus,
     AgentConversation,
+    ChatAttachment,
     ChatMessage,
     ChatRole,
     ConversationEvent,
@@ -39,6 +41,9 @@ from app.agent.infrastructure.models import (
 )
 from app.agent.infrastructure.models import (
     Desk as DeskRow,
+)
+from app.agent.infrastructure.models import (
+    DmAttachment as DmAttachmentRow,
 )
 from app.agent.infrastructure.models import (
     Note as NoteRow,
@@ -118,6 +123,19 @@ def _chat(row: ChatRow) -> ChatMessage:
         batch_id=row.batch_id,
         client_message_id=row.client_message_id,
         meta=dict(row.meta or {}),
+        created_at=row.created_at,
+    )
+
+
+def _dm_attachment(row: DmAttachmentRow) -> ChatAttachment:
+    return ChatAttachment(
+        id=row.id,
+        message_id=row.message_id,
+        kind=row.kind,
+        name=row.name,
+        size_bytes=int(row.size_bytes),
+        mime=row.mime,
+        storage_key=row.storage_key,
         created_at=row.created_at,
     )
 
@@ -507,7 +525,71 @@ class SqlAgentRepository:
             stmt = stmt.where(ChatRow.id > after_id)
         stmt = stmt.limit(limit)
         rows = list((await self.session.execute(stmt)).scalars())
-        return [_chat(r) for r in reversed(rows)]
+        messages = [_chat(r) for r in reversed(rows)]
+        if not messages:
+            return []
+        by_message = await self.chat_attachments(message_ids=[m.id for m in messages])
+        return [
+            replace(m, attachments=by_message.get(m.id, [])) if m.id in by_message else m
+            for m in messages
+        ]
+
+    # -- chat attachments -------------------------------------------------
+
+    async def add_chat_attachments(
+        self, *, message_id: int, items: list[dict]
+    ) -> list[ChatAttachment]:
+        rows = [
+            DmAttachmentRow(
+                message_id=message_id,
+                kind=str(item.get("kind") or "file"),
+                name=str(item.get("name") or "附件")[:200],
+                size_bytes=int(item.get("size_bytes") or 0),
+                mime=str(item.get("mime") or "application/octet-stream")[:120],
+                storage_key=str(item.get("storage_key") or ""),
+            )
+            for item in items
+        ]
+        if not rows:
+            return []
+        self.session.add_all(rows)
+        await self.session.flush()
+        return [_dm_attachment(r) for r in rows]
+
+    async def chat_attachments(
+        self, *, message_ids: list[int]
+    ) -> dict[int, list[ChatAttachment]]:
+        if not message_ids:
+            return {}
+        rows = (
+            (
+                await self.session.execute(
+                    select(DmAttachmentRow)
+                    .where(DmAttachmentRow.message_id.in_(message_ids))
+                    .order_by(DmAttachmentRow.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        out: dict[int, list[ChatAttachment]] = {}
+        for row in rows:
+            out.setdefault(row.message_id, []).append(_dm_attachment(row))
+        return out
+
+    async def get_chat_attachment(self, *, attachment_id: int) -> ChatAttachment | None:
+        row = (
+            await self.session.execute(
+                select(DmAttachmentRow).where(DmAttachmentRow.id == attachment_id)
+            )
+        ).scalar_one_or_none()
+        return _dm_attachment(row) if row is not None else None
+
+    async def get_chat_message(self, *, message_id: int) -> ChatMessage | None:
+        row = (
+            await self.session.execute(select(ChatRow).where(ChatRow.id == message_id))
+        ).scalar_one_or_none()
+        return _chat(row) if row is not None else None
 
     # -- watchlist --------------------------------------------------------
 

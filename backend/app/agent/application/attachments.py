@@ -1,8 +1,9 @@
-"""房间附件（`docs/chat-ui.md` §4.3）：上传到本地盘，消息里挂 `storage_key`。
+"""消息附件（`docs/chat-ui.md` §4.3）：上传到本地盘，消息里挂 `storage_key`。
 
-两步式：先 `POST /rooms/{id}/attachments` 落盘拿 `storage_key`，发消息时把
-`attachments=[{storage_key,name,size_bytes,mime}]` 带上，服务端校验后落库关联。
-好处是「先传后发」——图片能立刻预览，失败也不产生半条消息。
+房间与单聊共用一套：`scope` 是落盘目录名——房间是 `room_{id}`、单聊是 `chat_{agent_id}`
+（历史房间 key 是纯数字 `{room_id}`，正则仍兼容）。两步式：先 `POST .../attachments`
+落盘拿 `storage_key`，发消息时把 `attachments=[{storage_key,name,size_bytes,mime}]`
+带上，服务端校验后落库关联。好处是「先传后发」——图片能立刻预览，失败也不产生半条消息。
 """
 from __future__ import annotations
 
@@ -20,9 +21,18 @@ from app.agent.domain.models import (
 from app.core.config import settings
 from app.shared.kernel.errors import DomainError, InvalidArgument
 
-#: `{room_id}/{32 位 hex}{后缀}`——只认自己生成的形状，避免把任意路径塞进库
-STORAGE_KEY_RE = re.compile(r"^(\d+)/([0-9a-f]{32})(\.[a-z0-9]{1,8})?$")
+#: `{scope}/{32 位 hex}{后缀}`——只认自己生成的形状，避免把任意路径塞进库。
+#: scope 允许 `123`（历史房间）、`room_123`、`chat_7`。
+STORAGE_KEY_RE = re.compile(r"^(\d+|room_\d+|chat_\d+)/([0-9a-f]{32})(\.[a-z0-9]{1,8})?$")
 _EXT_RE = re.compile(r"^[A-Za-z0-9]{1,8}$")
+
+
+def room_scope(room_id: int) -> str:
+    return str(room_id)  # 兼容已落库的历史 key
+
+
+def chat_scope(agent_id: int) -> str:
+    return f"chat_{agent_id}"
 
 
 class AttachmentTooLarge(DomainError):
@@ -31,7 +41,7 @@ class AttachmentTooLarge(DomainError):
     http_status = 413
 
     def __init__(self, message: str) -> None:
-        super().__init__(message, code="room.attachment_too_large")
+        super().__init__(message, code="attachment.too_large")
 
 
 class AttachmentTypeDenied(DomainError):
@@ -40,7 +50,7 @@ class AttachmentTypeDenied(DomainError):
     http_status = 415
 
     def __init__(self, message: str) -> None:
-        super().__init__(message, code="room.attachment_type_denied")
+        super().__init__(message, code="attachment.type_denied")
 
 
 def attachment_kind(mime: str) -> str:
@@ -74,7 +84,7 @@ class AttachmentStore:
             raise InvalidArgument("附件标识不合法")
         return target
 
-    def save(self, *, room_id: int, filename: str, mime: str, data: bytes) -> dict:
+    def save(self, *, scope: str, filename: str, mime: str, data: bytes) -> dict:
         mime = (mime or "").split(";")[0].strip() or "application/octet-stream"
         if mime not in ATTACHMENT_MIME_ALLOWLIST:
             raise AttachmentTypeDenied(f"不支持的文件类型：{mime}")
@@ -82,7 +92,7 @@ class AttachmentStore:
             raise AttachmentTooLarge(
                 f"单个文件不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB"
             )
-        key = f"{room_id}/{uuid.uuid4().hex}{safe_ext(filename)}"
+        key = f"{scope}/{uuid.uuid4().hex}{safe_ext(filename)}"
         target = self.path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
@@ -104,9 +114,7 @@ class AttachmentStore:
         return self.path(storage_key).read_bytes()
 
 
-def validate_uploads(
-    *, room_id: int, uploads: list[dict], store: AttachmentStore
-) -> list[dict]:
+def validate_uploads(*, scope: str, uploads: list[dict], store: AttachmentStore) -> list[dict]:
     """发消息时校验客户端回传的附件清单：数量、总大小、白名单、key 归属与落盘存在性。"""
     if not uploads:
         return []
@@ -117,8 +125,8 @@ def validate_uploads(
     for item in uploads:
         key = str(item.get("storage_key") or "")
         match = STORAGE_KEY_RE.match(key)
-        if match is None or int(match.group(1)) != int(room_id):
-            raise InvalidArgument("附件不属于这个房间")
+        if match is None or match.group(1) != str(scope):
+            raise InvalidArgument("附件不属于这条对话")
         mime = str(item.get("mime") or "application/octet-stream")
         if mime not in ATTACHMENT_MIME_ALLOWLIST:
             raise AttachmentTypeDenied(f"不支持的文件类型：{mime}")

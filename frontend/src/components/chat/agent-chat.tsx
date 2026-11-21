@@ -71,13 +71,17 @@ export function AgentChat({
           content={message.content}
           createdAt={message.created_at}
           blocks={parseMessageBlocks(message.meta?.blocks)}
+          attachments={message.attachments}
         />
       ))}
       {pending.map((turn) => (
         <MessageBubble
           key={`pending-${turn.clientMessageId}`}
           role="user"
-          content={turn.content}
+          content={
+            turn.content ||
+            `[附件] ${(turn.attachments ?? []).map((item) => item.name).join("、")}`
+          }
           failed={turn.status === "failed"}
           error={turn.error}
           retrying={retrying}

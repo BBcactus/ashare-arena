@@ -91,6 +91,7 @@ EXPECTED_TABLES = {
     "chat_room_member",
     "chat_room_message",
     "chat_room_attachment",
+    "dm_attachment",
     # competition（竞技）
     "contest",
     "contest_entry",
@@ -138,6 +139,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "chat_room_member",
     "chat_room_message",
     "chat_room_attachment",
+    "dm_attachment",
     # competition 表按赛期归档，无 ingested_at
     "contest",
     "contest_entry",

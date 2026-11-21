@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime
 
-from app.agent.application.attachments import AttachmentStore, validate_uploads
+from app.agent.application.attachments import AttachmentStore, room_scope, validate_uploads
 from app.agent.domain.models import (
     MAX_ROOM_CHARS,
     MAX_ROOM_MEMBERS,
@@ -437,7 +437,7 @@ class SendRoomMessage:
             files = await self.repo.add_attachments(
                 message_id=message.id,
                 items=validate_uploads(
-                    room_id=room_id, uploads=list(attachments), store=self.store
+                    scope=room_scope(room_id), uploads=list(attachments), store=self.store
                 ),
             )
             message = replace(message, attachments=files)

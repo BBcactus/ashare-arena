@@ -135,8 +135,10 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/chat/messages?after_id=&limit=` | 历史消息（id 升序，`after_id` 增量拉取，limit 1–200） |
-| POST | `/messages` | 发消息（幂等）`{content, client_message_id?, trace_id?}` → 落库 + 投 `human.directive`；同 id 重试返回 `deduped:true`、不再唤醒 |
+| GET | `/chat/messages?after_id=&limit=` | 历史消息（id 升序，`after_id` 增量拉取，limit 1–200）；每条含 `attachments[]`（`url=/api/v1/chat/attachments/{id}`，需带凭证取） |
+| POST | `/messages` | 发消息（幂等）`{content(≤4000, 只发附件时可为空), client_message_id?, trace_id?, attachments?}` → 落库 + 投 `human.directive`（payload 带附件摘要）；同 id 重试返回 `deduped:true`、不再唤醒、附件仍返回 |
+| POST | `/chat/attachments` | **单聊附件上传**（两步式第一步，multipart `file`）：落盘 `var/attachments/chat_{agent_id}/` → `{storage_key, name, size_bytes, mime, kind}`；MIME 白名单 / 10MB → 415 `attachment.type_denied`、413 `attachment.too_large` |
+| GET | `/chat/attachments/{attachment_id}` | **单聊附件下载**（需本 agent 凭证）：`FileResponse`；非本人消息的附件 → 404 `attachment.not_found` |
 | POST | `/chat/messages` | 同上（旧路径，保留兼容；不支持 client_message_id） |
 | POST | `/chat/messages/agent` | agent 回灌 `{content, role?, meta?, trace_id?}`（旧链路；新链路走 turn 事件） |
 | POST | `/turns/{batch_id}/events` | listener 写事件 `{events:[{kind, payload, source_event_id}]}`，`source_event_id` 幂等；`done` 触发物化 |

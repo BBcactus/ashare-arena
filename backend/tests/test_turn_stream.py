@@ -70,6 +70,12 @@ class FakeChatRepo:
         self.chat.append(message)
         return message, True
 
+    async def chat_attachments(self, *, message_ids: list[int]) -> dict:
+        return {}
+
+    async def add_chat_attachments(self, *, message_id: int, items: list[dict]) -> list:
+        return []
+
 
 class FakeConversationRepo:
     def __init__(self) -> None:

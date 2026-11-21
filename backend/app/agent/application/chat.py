@@ -9,6 +9,9 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
+from app.agent.application.attachments import AttachmentStore, chat_scope, validate_uploads
 from app.agent.domain.models import MAX_CHAT_CHARS, ChatMessage, ChatRole
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.application.publish import PublishEvent
@@ -30,8 +33,20 @@ def _message(message: ChatMessage) -> dict:
         "batch_id": message.batch_id,
         "client_message_id": message.client_message_id,
         "meta": message.meta,
+        "attachments": [item.to_payload() for item in message.attachments],
         "created_at": message.created_at.isoformat() if message.created_at else None,
     }
+
+
+ATTACHMENT_PLACEHOLDER = "[附件]"
+
+
+def _attachment_brief(items) -> list[dict]:
+    """给事件 payload 用的附件摘要：listener 会把它整段打进 prompt，agent 才知道用户传了什么。"""
+    return [
+        {"name": item.name, "kind": item.kind, "size_bytes": item.size_bytes, "mime": item.mime}
+        for item in items
+    ]
 
 
 class ListMessages:
@@ -54,9 +69,15 @@ class ListMessages:
 class SendDirective:
     """用户指令：落库 + 投 `human.directive` 定向事件（唤醒该 agent，权限 full）。"""
 
-    def __init__(self, repo: AgentRepositoryPort, events: PublishEvent) -> None:
+    def __init__(
+        self,
+        repo: AgentRepositoryPort,
+        events: PublishEvent,
+        store: AttachmentStore | None = None,
+    ) -> None:
         self.repo = repo
         self.events = events
+        self.store = store or AttachmentStore()
 
     async def execute(
         self,
@@ -65,14 +86,21 @@ class SendDirective:
         content: str,
         trace_id: str | None = None,
         client_message_id: str | None = None,
+        attachments: list[dict] | None = None,
     ) -> dict:
         text = (content or "").strip()
-        if not text:
+        if not text and not attachments:
             raise InvalidArgument("指令不能为空")
-        if len(text) > MAX_CHAT_CHARS:
-            raise InvalidArgument(f"指令超过 {MAX_CHAT_CHARS} 字")
         if client_message_id is not None and not client_message_id.strip():
             raise InvalidArgument("client_message_id 不能为空字符串")
+        # 先校验附件再落消息：校验失败不留半条消息
+        files = validate_uploads(
+            scope=chat_scope(agent_id), uploads=list(attachments or []), store=self.store
+        )
+        if not text:
+            text = ATTACHMENT_PLACEHOLDER
+        if len(text) > MAX_CHAT_CHARS:
+            raise InvalidArgument(f"指令超过 {MAX_CHAT_CHARS} 字")
 
         batch_id = batch_id_for(client_message_id) if client_message_id else None
         message, created = await self.repo.ensure_chat_message(
@@ -85,14 +113,18 @@ class SendDirective:
             meta={"origin": f"human:{agent_id}"},
         )
         if not created:
-            # 同一 client_message_id 重发：不重复投事件、不重复唤醒
+            # 同一 client_message_id 重发：不重复投事件、不重复唤醒（附件跟着已有消息走）
+            existing = await self.repo.chat_attachments(message_ids=[message.id])
             return {
-                "message": _message(message),
+                "message": _message(replace(message, attachments=existing.get(message.id, []))),
                 "event_id": None,
                 "woken_agents": [],
                 "batch_id": batch_id,
                 "deduped": True,
             }
+        if files:
+            stored = await self.repo.add_chat_attachments(message_id=message.id, items=files)
+            message = replace(message, attachments=stored)
         receipt = await self.events.execute(
             NewEvent(
                 type="human.directive",
@@ -104,6 +136,7 @@ class SendDirective:
                     "content": text,
                     "batch_id": batch_id,
                     "client_message_id": client_message_id,
+                    "attachments": _attachment_brief(message.attachments),
                 },
                 dedupe_key=f"directive:{message.id}",
                 origin=f"human:{agent_id}",

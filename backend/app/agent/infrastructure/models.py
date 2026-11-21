@@ -286,3 +286,19 @@ class ChatRoomAttachment(Base):
     mime: Mapped[str] = mapped_column(TEXT, nullable=False)
     storage_key: Mapped[str] = mapped_column(TEXT, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class DmAttachment(Base):
+    """单聊消息附件：和房间附件同构，挂在 `chat_message` 上（下载走 `/chat/attachments/{id}`）。"""
+
+    __tablename__ = "dm_attachment"
+    __table_args__ = (Index("ix_dm_attachment_message", "message_id"),)
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    message_id: Mapped[int] = mapped_column(ID, nullable=False)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # image / file
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(ID, nullable=False)
+    mime: Mapped[str] = mapped_column(TEXT, nullable=False)
+    storage_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

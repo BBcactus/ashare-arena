@@ -4,8 +4,9 @@ import { AlertTriangle, Bot, RotateCcw, Square, User } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
+import { AttachmentList } from "@/components/chat/attachments";
 import { BlockCards, splitBlocks, ThinkingBlock } from "@/components/chat/message-blocks";
-import type { MessageBlock, MessageRole } from "@/lib/agent-types";
+import type { ChatAttachment, MessageBlock, MessageRole } from "@/lib/agent-types";
 import type { TurnStreamState } from "@/lib/agent-queries";
 import { cn } from "@/lib/utils";
 
@@ -48,6 +49,8 @@ export interface MessageBubbleProps {
   createdAt?: string | null;
   /** 结构化块（`meta.blocks`）：思考在气泡上方，卡片在正文下方 */
   blocks?: MessageBlock[];
+  /** 单聊附件：正文下方按图片 / 文件卡片渲染 */
+  attachments?: ChatAttachment[];
   /** 乐观消息：失败可在原地重试 */
   failed?: boolean;
   error?: string;
@@ -61,6 +64,7 @@ export function MessageBubble({
   content,
   createdAt,
   blocks,
+  attachments,
   failed = false,
   error,
   retrying = false,
@@ -79,6 +83,9 @@ export function MessageBubble({
 
   const isUser = role === "user";
   const { thinking, cards } = splitBlocks(isUser ? [] : (blocks ?? []));
+  const files = attachments ?? [];
+  // 只发了附件：正文是占位符，不渲染空气泡
+  const showText = !(isUser && content.trim() === "[附件]" && files.length > 0);
   return (
     <div
       className={cn("flex gap-2", isUser ? "flex-row-reverse" : "flex-row")}
@@ -97,23 +104,30 @@ export function MessageBubble({
           <span>{formatTime(createdAt)}</span>
         </div>
         {thinking ? <ThinkingBlock text={thinking} /> : null}
-        <div
-          className={cn(
-            "rounded-lg border px-3 py-2",
-            isUser
-              ? "bg-primary text-primary-foreground [&_.markdown]:text-primary-foreground"
-              : "bg-card",
-            failed && "border-destructive/40"
-          )}
-        >
-          {isUser ? (
-            <div className="text-sm break-words whitespace-pre-wrap">
-              {content}
-            </div>
-          ) : (
-            <Markdown className="markdown">{content}</Markdown>
-          )}
-        </div>
+        {showText ? (
+          <div
+            className={cn(
+              "rounded-lg border px-3 py-2",
+              isUser
+                ? "bg-primary text-primary-foreground [&_.markdown]:text-primary-foreground"
+                : "bg-card",
+              failed && "border-destructive/40"
+            )}
+          >
+            {isUser ? (
+              <div className="text-sm break-words whitespace-pre-wrap">
+                {content}
+              </div>
+            ) : (
+              <Markdown className="markdown">{content}</Markdown>
+            )}
+          </div>
+        ) : null}
+        {files.length ? (
+          <div className={cn("w-full", isUser ? "flex justify-end" : "")}>
+            <AttachmentList items={files} className="max-w-full" />
+          </div>
+        ) : null}
         <BlockCards blocks={cards} />
         {failed && onRetry ? (
           <div className="flex items-center gap-2">

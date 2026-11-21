@@ -5,7 +5,8 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiDelete, apiGet, apiPost } from "@/lib/api";
+import { apiDelete, apiGet, apiPost, apiUpload } from "@/lib/api";
+import type { UploadedAttachment } from "@/lib/room-types";
 import type {
   ActivityCategory,
   ActivityFact,
@@ -73,8 +74,22 @@ export interface OptimisticTurn {
   clientMessageId: string;
   batchId: string;
   content: string;
+  /** 随消息一起发出的附件（乐观气泡直接展示文件名） */
+  attachments?: UploadedAttachment[];
   status: "sending" | "failed" | "sent";
   error?: string;
+}
+
+/** 单聊附件上传（两步式第一步）：落盘拿 `storage_key`，发消息时回传。 */
+export function useUploadChatAttachment() {
+  return useMutation({
+    mutationFn: async (file: File) => {
+      const form = new FormData();
+      form.append("file", file);
+      const data = await apiUpload<{ fact: UploadedAttachment }>("/chat/attachments", form);
+      return data.fact;
+    },
+  });
 }
 
 /** 前端幂等键（老浏览器 / 非 https 环境没有 randomUUID）。 */
@@ -98,10 +113,16 @@ export function useAgentChat(limit = 200) {
   const [turns, setTurns] = useState<OptimisticTurn[]>([]);
 
   const send = useMutation({
-    mutationFn: (input: { content: string; clientMessageId: string }) =>
+    mutationFn: (input: { content: string; clientMessageId: string; attachments?: UploadedAttachment[] }) =>
       apiPost<ToolResult<SendMessageResult>>("/messages", {
         content: input.content,
         client_message_id: input.clientMessageId,
+        attachments: (input.attachments ?? []).map((item) => ({
+          storage_key: item.storage_key,
+          name: item.name,
+          size_bytes: item.size_bytes,
+          mime: item.mime,
+        })),
       }),
     onSuccess: (data, input) => {
       const batchId =
@@ -126,9 +147,10 @@ export function useAgentChat(limit = 200) {
     },
   });
 
-  const submit = (content: string): string | null => {
+  const submit = (content: string, attachments?: UploadedAttachment[]): string | null => {
     const trimmed = content.trim();
-    if (!trimmed) return null;
+    const files = attachments ?? [];
+    if (!trimmed && files.length === 0) return null;
     const clientMessageId = newClientMessageId();
     setTurns((prev) => [
       ...prev,
@@ -136,10 +158,11 @@ export function useAgentChat(limit = 200) {
         clientMessageId,
         batchId: `turn-${clientMessageId}`,
         content: trimmed,
+        attachments: files,
         status: "sending",
       },
     ]);
-    send.mutate({ content: trimmed, clientMessageId });
+    send.mutate({ content: trimmed, clientMessageId, attachments: files });
     return clientMessageId;
   };
 
@@ -153,7 +176,11 @@ export function useAgentChat(limit = 200) {
           : item
       )
     );
-    send.mutate({ content: turn.content, clientMessageId });
+    send.mutate({
+      content: turn.content,
+      clientMessageId,
+      attachments: turn.attachments,
+    });
   };
 
   const items = messages.data?.fact?.items ?? [];

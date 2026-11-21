@@ -1,45 +1,150 @@
-import { forwardRef, useState } from "react";
-import { Loader2, Send } from "lucide-react";
+import { forwardRef, useRef, useState } from "react";
+import { Loader2, Paperclip, Send } from "lucide-react";
 
+import { PendingAttachmentList } from "@/components/chat/attachments";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import type { UploadedAttachment } from "@/lib/room-types";
 
 const MAX_CHARS = 4000;
+/** 与后端 `MAX_ATTACHMENTS_PER_MESSAGE` / `ATTACHMENT_MIME_ALLOWLIST` / `MAX_ATTACHMENT_BYTES` 对齐 */
+const MAX_ATTACHMENTS = 8;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const ALLOWED_MIME = [
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "application/pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "text/csv",
+  "text/plain",
+  "text/markdown",
+  "application/json",
+];
 
 /**
  * 输入栏：Enter 发送 / Shift+Enter 换行，中文输入法组字期间不误发。
+ * 只发附件时不要求正文（服务端落 `[附件]` 占位）。
  */
 export const InputBar = forwardRef<
   HTMLTextAreaElement,
   {
-    onSend: (text: string) => void;
+    onSend: (text: string, attachments: UploadedAttachment[]) => void;
     sending?: boolean;
     disabled?: boolean;
     value?: string;
     onValueChange?: (text: string) => void;
+    attachments?: UploadedAttachment[];
+    uploading?: boolean;
+    uploadError?: string | null;
+    onPickFiles?: (files: File[]) => void;
+    onRemoveAttachment?: (storageKey: string) => void;
   }
 >(function InputBar(
-  { onSend, sending = false, disabled = false, value, onValueChange },
+  {
+    onSend,
+    sending = false,
+    disabled = false,
+    value,
+    onValueChange,
+    attachments = [],
+    uploading = false,
+    uploadError = null,
+    onPickFiles,
+    onRemoveAttachment,
+  },
   ref
 ) {
   const [inner, setInner] = useState("");
   const [composing, setComposing] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
   const text = value === undefined ? inner : value;
   const setText = (next: string) => {
     if (value === undefined) setInner(next);
     onValueChange?.(next);
   };
+  const canSend = text.trim() !== "" || attachments.length > 0;
 
   const submit = () => {
     const trimmed = text.trim();
-    if (!trimmed || sending || disabled) return;
-    onSend(trimmed);
+    if ((!trimmed && attachments.length === 0) || sending || disabled) return;
+    onSend(trimmed, attachments);
     setText("");
+  };
+
+  const pick = (files: FileList | null) => {
+    if (!files?.length || !onPickFiles) return;
+    setLocalError(null);
+    const picked = Array.from(files);
+    if (attachments.length + picked.length > MAX_ATTACHMENTS) {
+      setLocalError(`一条消息最多 ${MAX_ATTACHMENTS} 个附件`);
+      return;
+    }
+    const oversized = picked.find((file) => file.size > MAX_ATTACHMENT_BYTES);
+    if (oversized) {
+      setLocalError(`${oversized.name} 超过 10MB`);
+      return;
+    }
+    const denied = picked.find(
+      (file) => file.type && !ALLOWED_MIME.includes(file.type)
+    );
+    if (denied) {
+      setLocalError(`不支持的文件类型：${denied.type}`);
+      return;
+    }
+    onPickFiles(picked);
   };
 
   return (
     <div className="border-t bg-card/40 p-3">
+      {attachments.length || uploading ? (
+        <div className="mb-2">
+          <PendingAttachmentList
+            items={attachments}
+            uploading={uploading}
+            onRemove={(key) => onRemoveAttachment?.(key)}
+          />
+        </div>
+      ) : null}
+      {localError || uploadError ? (
+        <p className="mb-1 px-1 text-[11px] text-destructive">
+          {localError ?? uploadError}
+        </p>
+      ) : null}
       <div className="flex items-end gap-2">
+        {onPickFiles ? (
+          <>
+            <input
+              ref={fileRef}
+              type="file"
+              multiple
+              className="hidden"
+              aria-label="选择附件"
+              onChange={(event) => {
+                pick(event.target.files);
+                event.target.value = "";
+              }}
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-[52px] shrink-0"
+              disabled={disabled || uploading}
+              aria-label="添加附件"
+              onClick={() => fileRef.current?.click()}
+            >
+              {uploading ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <Paperclip className="size-4" />
+              )}
+            </Button>
+          </>
+        ) : null}
         <Textarea
           ref={ref}
           value={text}
@@ -63,7 +168,7 @@ export const InputBar = forwardRef<
           type="button"
           size="icon"
           className="size-[52px] shrink-0"
-          disabled={sending || disabled || text.trim() === ""}
+          disabled={sending || disabled || !canSend}
           onClick={submit}
           aria-label="发送"
         >

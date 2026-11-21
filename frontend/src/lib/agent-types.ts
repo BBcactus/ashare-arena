@@ -5,6 +5,7 @@
  * 数据在 `fact` 里；`/agent/me` 是身份自述，直接返回对象。
  */
 
+import type { RoomAttachment, UploadedAttachment } from "@/lib/room-types";
 import type { Quote, ToolResult } from "@/lib/types";
 
 export type MessageRole = "user" | "agent" | "system";
@@ -20,8 +21,14 @@ export interface ChatMessage {
   /** 前端幂等键：乐观消息与后端消息按它对齐 */
   client_message_id?: string | null;
   meta: Record<string, unknown>;
+  /** 单聊附件（与房间附件同构，下载走 `/chat/attachments/{id}`） */
+  attachments?: ChatAttachment[];
   created_at: string | null;
 }
+
+/** 单聊附件：字段与房间附件一致，只是下载路由不同。 */
+export type ChatAttachment = RoomAttachment;
+export type ChatUpload = UploadedAttachment;
 
 /** 消息块：正文之外的结构化内容（`meta.blocks` / turn 事件流 `block`）。 */
 export type MessageBlock = ThinkingBlock | TradeBlock | QuoteBlock;
