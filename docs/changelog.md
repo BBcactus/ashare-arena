@@ -12,6 +12,24 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：资讯周期采集 + 集合竞价每日落库（2026-11-22）
+
+- 断链：`news_get`（MCP）→ `GET /market/news` 读本地 `news` 表，但表只有一次性脚本 `scripts/import_from_longtou.py` 写入，没跑导入就恒空；`auction_daily` 同样停在最后一次导入（`roadmap.md` §三 #5/#6）。
+- 资讯源选型：调研 ztlab 三源（财联社 / 东财快讯 / 同花顺 7×24）后选**同花顺 7×24** 作单一原生源——接口返回干净 JSON（title/digest/ctime/tags/stock），无需财联社那套「本地现算 sign、算法一换就报 10012」的脆弱签名，也不像东财快讯只给正文没有题材/个股。**不做三源聚合**（缺的不是源的数量，是持续性）。
+- 领域（`app/marketdata/domain/models.py`）：新增 `NewsItem`（id/source/title/content/topics/published_at）与 `AuctionTick`（code/auction_price/prev_close/change_pct/auction_volume/auction_amount/limit_up/is_limit/match_ratio，后 7 个带默认值，`match_ratio` 留空）。
+- 端口（`app/marketdata/domain/ports.py`）：新增 `NewsSourcePort` / `NewsRepositoryPort` / `AuctionSourcePort` / `AuctionRepositoryPort` 四个 Protocol。
+- 适配器：
+  - `app/marketdata/infrastructure/news_source.py` —— `ThsNewsAdapter.get_latest` 调 `news.10jqka.com.cn/tapp/news/push/stock/`（每 20 分钟一次），`parse_ths_news` 过滤市场标签（A股/港股/…）、6 位数字股票代码、空标题回退摘要，脏条跳过，全空抛 `DataUnavailable`。
+  - `app/marketdata/infrastructure/auction_source.py` —— `EastmoneyAuctionAdapter.fetch_auction` 滚东财全市场 `clist`（`f6` 成交额降序，`PAGE_SIZE=100`，`MAX_PAGES=80`），`parse_auction_row` 把 `f3` 百分数 `/100` 转比例、涨停价复用 `shared.kernel.trading_rules.limit_prices`（不抄 ztlab 的 float 实现）、6 位 code + 价格 > 0 才收；单页失败 `continue`。
+- 用例：
+  - `app/marketdata/application/collect_news.py` —— `CollectNews.execute(now=)` 24×7 采（资讯决策价值在盘前/隔夜/盘后，不只盘中），按 id 去重后 `upsert_news`，空页/源失败记 `news:fetch_failed:<异常名>` / `news:empty` 不崩。
+  - `app/marketdata/application/collect_auction.py` —— `CollectAuction.execute(now=, force=False)` 硬门：09:25–09:31 窗口 + 交易日（`force` 可绕过窗口，日历不可用按交易日处理并记 `auction:calendar_unavailable`），按 code 去重 + 价格 ≤ 0 过滤后 `upsert_auction`，`captured_at/ingested_at = 采集时刻`（不拿 `now()` 冒充行情时点）。
+- 仓储（`app/marketdata/infrastructure/sync_repository.py`）：`upsert_news` 用 `ON CONFLICT (id) DO NOTHING`（跨轮同一条新闻不重复写）；`upsert_auction` 用 `ON CONFLICT (code, trade_date) DO UPDATE ... WHERE auction_price/auction_amount IS DISTINCT FROM excluded`（补跑不重复插、值没变不写新版本）。
+- 调度（`app/main.py` + `app/core/config.py`）：`news-collect` 周期任务（`NEWS_ENABLED` / `NEWS_INTERVAL_SECONDS=1200` / `NEWS_PAGE_SIZE=50`）、`auction-snapshot` 每日任务（`AUCTION_ENABLED`，09:25:05）；容器 `start()` 装配 `news_source` / `auction_source`。
+- 测试：`backend/tests/test_collect_news.py`（14 条）与 `backend/tests/test_collect_auction.py`（11 条）——解析字段口径、脏条跳过、去重 / 不重插、空返回、源失败记 gap、窗口 / 交易日 / force、仓储编译 SQL 幂等断言。
+- 验证：`pytest` 684 passed、`ruff check app tests` 干净、`scripts/check_docs.py` 0 error / 0 warning、`python -c "import app.main"` 通过。**未新增迁移**（`news` / `auction_daily` 表已存在，列全复用）。**未做**：`match_ratio` 现算、多源聚合、保留期清理（均记 `roadmap.md` §三剩余项）。
+
+
 ### ✅ 已落地：审计读取（`GET /admin/audit` + 后台 `/admin/audit` 页）（2026-11-22）
 
 - 断链：`shared/audit` 一直有人写（下单、风控、后台写操作），但没人能读——没有查询端点，出事只能连库（`roadmap.md` §三 #4）。

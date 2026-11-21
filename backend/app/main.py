@@ -47,6 +47,8 @@ from app.identity.api.user_routes import router as user_router
 from app.identity.application.admin_auth import AdminAuthPolicy, ensure_bootstrap_admin
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.marketdata.api.routes import router as market_router
+from app.marketdata.application.collect_auction import CollectAuction
+from app.marketdata.application.collect_news import CollectNews
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.domain.snapshot import SCOPE_ACTIVE, SCOPE_POSITION, SCOPE_WATCH
 from app.marketdata.infrastructure.container import MarketDataContainer
@@ -54,6 +56,7 @@ from app.marketdata.infrastructure.quote_snapshot_repository import (
     SqlQuoteSnapshotRepository,
 )
 from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
+from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.events.api.routes import router as events_router
 from app.shared.events.application.wake import (
     WAKE_TIMEOUT_SECONDS,
@@ -232,6 +235,36 @@ async def lifespan(app: FastAPI):
         scheduler.add_interval_job(
             "quote-snapshot", settings.snapshot_interval_seconds, _collect_snapshot
         )
+
+    # 资讯周期采集：源站不翻页，24×7 每 20 分钟拉一次最新一页（去重靠 news 主键）
+    async def _collect_news() -> dict:
+        async with session_scope() as session:
+            return (
+                await CollectNews(
+                    marketdata.news_source,
+                    SqlSyncRepository(session),
+                    page_size=settings.news_page_size,
+                ).execute()
+            ).to_payload()
+
+    if settings.news_enabled:
+        scheduler.add_interval_job(
+            "news-collect", settings.news_interval_seconds, _collect_news
+        )
+
+    # 集合竞价每日快照：09:25 定开盘价后抓一次全市场（09:30 后混入连续竞价）
+    async def _collect_auction() -> dict:
+        async with session_scope() as session:
+            return (
+                await CollectAuction(
+                    marketdata.auction_source,
+                    SqlSyncRepository(session),
+                    calendar=marketdata.calendar,
+                ).execute()
+            ).to_payload()
+
+    if settings.auction_enabled:
+        scheduler.add_daily_job("auction-snapshot", time(9, 25, 5), _collect_auction)
 
     # mandate 单日亏损的基准权益：每交易日 09:20 记一次（首次买入还会惰性补齐）
     async def _record_mandate_baseline() -> dict:

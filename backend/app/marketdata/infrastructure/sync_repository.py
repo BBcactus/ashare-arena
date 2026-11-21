@@ -17,9 +17,11 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.marketdata.domain.models import (
+    AuctionTick,
     DtStock,
     Kline,
     LhbDetail,
+    NewsItem,
     SectorFlow,
     SectorFlowPoint,
     ZbStock,
@@ -1577,6 +1579,88 @@ class SqlSyncRepository:
         )
         rows = (await self._session.execute(sql, {"day": day, "limit": limit})).mappings().all()
         return {"trade_date": day, "rows": [dict(row) for row in rows]}
+
+    # ---------------------------------------------------------------- 资讯 / 竞价采集落库
+    async def upsert_news(self, items: Sequence[NewsItem], *, ingested_at: datetime) -> int:
+        """资讯幂等落库：按 `id` 去重，重复采集直接 `ON CONFLICT DO NOTHING`。
+
+        返回真正新写入的行数（已存在的 id 不计），方便用例判断「有没有新消息」。
+        """
+        if not items:
+            return 0
+        values = [
+            {
+                "id": item.id,
+                "source": item.source,
+                "title": item.title,
+                "content": item.content,
+                "topics": item.topics,
+                "published_at": item.published_at,
+                "ingested_at": ingested_at,
+            }
+            for item in items
+        ]
+        total = 0
+        for chunk in _chunks(values):
+            stmt = insert(News).values(chunk).on_conflict_do_nothing(index_elements=["id"])
+            total += (await self._session.execute(stmt)).rowcount or 0
+        return total
+
+    async def upsert_auction(
+        self,
+        rows: Sequence[AuctionTick],
+        *,
+        trade_date: date,
+        captured_at: datetime,
+        ingested_at: datetime,
+    ) -> int:
+        """竞价幂等落库：按 `(code, trade_date)` 去重，只在价格/量额变化时更新。
+
+        同一窗口重复跑（调度器重试、手工补采）不会把同样的数据反复刷 `captured_at`。
+        """
+        if not rows:
+            return 0
+        values = [
+            {
+                "code": row.code,
+                "trade_date": trade_date,
+                "auction_price": row.auction_price,
+                "prev_close": row.prev_close,
+                "change_pct": row.change_pct,
+                "limit_up": row.limit_up,
+                "is_limit": row.is_limit,
+                "auction_volume": row.auction_volume,
+                "auction_amount": row.auction_amount,
+                "match_ratio": row.match_ratio,
+                "captured_at": captured_at,
+                "ingested_at": ingested_at,
+            }
+            for row in rows
+        ]
+        total = 0
+        for chunk in _chunks(values):
+            stmt = insert(AuctionDaily).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[AuctionDaily.code, AuctionDaily.trade_date],
+                set_={
+                    "auction_price": stmt.excluded.auction_price,
+                    "prev_close": stmt.excluded.prev_close,
+                    "change_pct": stmt.excluded.change_pct,
+                    "limit_up": stmt.excluded.limit_up,
+                    "is_limit": stmt.excluded.is_limit,
+                    "auction_volume": stmt.excluded.auction_volume,
+                    "auction_amount": stmt.excluded.auction_amount,
+                    "match_ratio": stmt.excluded.match_ratio,
+                    "captured_at": stmt.excluded.captured_at,
+                    "ingested_at": stmt.excluded.ingested_at,
+                },
+                where=(
+                    AuctionDaily.auction_price.is_distinct_from(stmt.excluded.auction_price)
+                    | AuctionDaily.auction_amount.is_distinct_from(stmt.excluded.auction_amount)
+                ),
+            )
+            total += (await self._session.execute(stmt)).rowcount or 0
+        return total
 
     # ------------------------------------------------------------------ 搜索与指数快照
     async def search_securities(self, q: str, limit: int = 20) -> list[dict]:

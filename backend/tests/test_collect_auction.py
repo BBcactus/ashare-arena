@@ -1,0 +1,270 @@
+"""集合竞价每日采集单测（不连库不联网）。
+
+覆盖：09:25 窗口判定、非交易日跳过、force 绕过窗口、去重 / 非法价格过滤、
+单源失败降级 gap、涨跌幅百分数转比例、涨停价复用交易规则、仓储
+`ON CONFLICT (code, trade_date) DO UPDATE` 幂等 SQL。
+连库语义由仓储编译 SQL + 迁移冒烟覆盖。
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from decimal import Decimal
+
+from sqlalchemy.dialects import postgresql
+
+from app.marketdata.application.collect_auction import CollectAuction
+from app.marketdata.domain.models import AuctionTick
+from app.marketdata.infrastructure.auction_source import parse_auction_row
+from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.time import CN_TZ
+
+NOW = datetime(2026, 11, 20, 9, 26, 0, tzinfo=CN_TZ)  # 周五竞价窗口内
+TRADE_DATE = NOW.date()
+
+
+def _tick(code: str = "600000", *, price: str = "11.00") -> AuctionTick:
+    return AuctionTick(
+        code=code,
+        auction_price=Decimal(price),
+        prev_close=Decimal("10.00"),
+        change_pct=Decimal("0.10"),
+        auction_volume=1000,
+        auction_amount=Decimal(1100000),
+        limit_up=Decimal("11.00"),
+        is_limit=True,
+    )
+
+
+class FakeSource:
+    def __init__(self, rows: list[AuctionTick] | None = None, *, fail: bool = False) -> None:
+        self.rows = rows if rows is not None else [_tick()]
+        self.fail = fail
+        self.calls = 0
+
+    async def fetch_auction(self) -> list[AuctionTick]:
+        self.calls += 1
+        if self.fail:
+            raise DataUnavailable("东财挂了")
+        return self.rows
+
+
+class FakeRepo:
+    def __init__(self) -> None:
+        self.rows: list[AuctionTick] = []
+        self.trade_date = None
+        self.captured_at = None
+        self.ingested_at = None
+
+    async def upsert_auction(
+        self, rows, *, trade_date, captured_at, ingested_at
+    ) -> int:
+        self.rows.extend(rows)
+        self.trade_date = trade_date
+        self.captured_at = captured_at
+        self.ingested_at = ingested_at
+        return len(rows)
+
+
+class _Calendar:
+    def __init__(self, trading: bool) -> None:
+        self.trading = trading
+
+    def is_trading_day(self, _day) -> bool:
+        return self.trading
+
+
+class FakeCalendar:
+    def __init__(self, trading: bool = True) -> None:
+        self.trading = trading
+
+    async def get_calendar(self) -> _Calendar:
+        return _Calendar(self.trading)
+
+    async def refresh(self) -> _Calendar:
+        return _Calendar(self.trading)
+
+
+# ---------------------------------------------------------------- 解析
+
+
+def test_parse_auction_row_converts_percent_and_limit():
+    item = {
+        "f12": "600000",
+        "f14": "浦发银行",
+        "f18": "10.00",
+        "f2": "11.00",
+        "f3": "10.00",  # 百分数
+        "f5": "1200",
+        "f6": "1320000",
+    }
+
+    tick = parse_auction_row(item)
+
+    assert tick is not None
+    assert tick.code == "600000"
+    assert tick.auction_price == Decimal("11.00")
+    assert tick.prev_close == Decimal("10.00")
+    assert tick.change_pct == Decimal("0.1000")  # /100 转比例
+    assert tick.auction_volume == 1200
+    assert tick.auction_amount == Decimal(1320000)
+    assert tick.limit_up == Decimal("11.00")  # 主板 10%
+    assert tick.is_limit is True
+
+
+def test_parse_auction_row_skips_invalid_code_and_price():
+    assert parse_auction_row({"f12": "60000", "f2": "10"}) is None  # 非 6 位
+    assert parse_auction_row({"f12": "600000", "f2": "-"}) is None  # 无价格
+    assert parse_auction_row({"f12": "600000", "f2": "0"}) is None  # 价格 0
+
+
+# ---------------------------------------------------------------- 窗口 / 交易日
+
+
+def test_auction_skips_outside_window():
+    source = FakeSource()
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW.replace(hour=12)))
+
+    assert result.ran is False
+    assert result.skipped == "outside_auction_window"
+    assert source.calls == 0
+    assert repo.rows == []
+
+
+def test_auction_skips_non_trading_day():
+    source = FakeSource()
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(False))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is False
+    assert result.skipped == "non_trading_day"
+    assert source.calls == 0
+
+
+def test_auction_collects_in_window_on_trading_day():
+    source = FakeSource([_tick("600000"), _tick("000001")])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is True
+    assert result.trade_date == TRADE_DATE
+    assert result.fetched == 2
+    assert result.written == 2
+    assert repo.trade_date == TRADE_DATE
+    assert repo.captured_at == NOW  # 记录采集时刻，不糊弄
+    assert [row.code for row in repo.rows] == ["600000", "000001"]
+
+
+def test_auction_force_bypasses_window():
+    source = FakeSource([_tick()])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(False))
+
+    result = asyncio.run(use_case.execute(now=NOW.replace(hour=12), force=True))
+
+    assert result.ran is True
+    assert len(repo.rows) == 1
+
+
+# ---------------------------------------------------------------- 去重 / 降级
+
+
+def test_auction_dedupes_codes_and_drops_invalid_price():
+    source = FakeSource([_tick("600000"), _tick("600000"), _tick("000001", price="0")])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.written == 1
+    assert [row.code for row in repo.rows] == ["600000"]
+
+
+def test_auction_records_gap_on_source_failure():
+    source = FakeSource(fail=True)
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is False
+    assert result.skipped == "fetch_failed"
+    assert "auction:fetch_failed:DataUnavailable" in result.gaps
+    assert repo.rows == []
+
+
+def test_auction_skips_without_source():
+    result = asyncio.run(CollectAuction(None, FakeRepo()).execute(now=NOW, force=True))
+
+    assert result.ran is False
+    assert result.skipped == "source_unavailable"
+
+
+def test_auction_calendar_failure_falls_back_to_trading():
+    class _BrokenCalendar:
+        async def get_calendar(self):
+            raise RuntimeError("日历库挂了")
+
+    source = FakeSource([_tick()])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=_BrokenCalendar())
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is True  # 与调度器同口径：日历不可用按交易日处理
+    assert "auction:calendar_unavailable" in result.gaps
+
+
+# ---------------------------------------------------------------- 仓储幂等
+
+
+class _FakeExecuteResult:
+    rowcount = 1
+
+
+class _RecordingSession:
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+
+    async def execute(self, stmt):
+        self.statements.append(str(stmt.compile(dialect=postgresql.dialect())))
+        return _FakeExecuteResult()
+
+
+def test_repository_upsert_auction_conflicts_on_code_and_trade_date():
+    session = _RecordingSession()
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+
+    written = asyncio.run(
+        repo.upsert_auction(
+            [_tick()], trade_date=TRADE_DATE, captured_at=NOW, ingested_at=NOW
+        )
+    )
+
+    assert written == 1
+    statement = session.statements[0]
+    assert "ON CONFLICT (code, trade_date) DO UPDATE" in statement
+    assert "auction_price" in statement
+
+
+def test_repository_upsert_auction_empty_is_noop():
+    session = _RecordingSession()
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+
+    assert (
+        asyncio.run(
+            repo.upsert_auction(
+                [], trade_date=TRADE_DATE, captured_at=NOW, ingested_at=NOW
+            )
+        )
+        == 0
+    )
+    assert session.statements == []

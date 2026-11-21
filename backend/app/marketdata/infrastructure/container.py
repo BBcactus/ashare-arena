@@ -53,6 +53,7 @@ from app.marketdata.application.sector_view import (
     GetSectorPool,
     GetSectorProfile,
 )
+from app.marketdata.infrastructure.auction_source import EastmoneyAuctionAdapter
 from app.marketdata.infrastructure.db_snapshot import (
     DbKlineAdapter,
     DbQuoteAdapter,
@@ -63,6 +64,7 @@ from app.marketdata.infrastructure.db_snapshot import (
 )
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter, EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.news_source import ThsNewsAdapter
 from app.marketdata.infrastructure.sina import SinaKlineAdapter, SinaSectorAdapter
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.marketdata.infrastructure.tencent import TencentAdapter
@@ -107,6 +109,8 @@ class MarketDataContainer:
         self.kline_port: FallbackKlinePort | None = None
         self.sina: SinaSectorAdapter | None = None
         self.sina_kline: SinaKlineAdapter | None = None
+        self.news_source: ThsNewsAdapter | None = None
+        self.auction_source: EastmoneyAuctionAdapter | None = None
         self.get_quote: GetQuote | None = None
         self.get_quotes: GetQuotes | None = None
         self.get_depth: GetDepth | None = None
@@ -176,6 +180,8 @@ class MarketDataContainer:
             self._client, raw_store=self.raw_store, cache=self.cache, timeout=s.http_timeout
         )
         self.sina_kline = SinaKlineAdapter(self._client, timeout=s.http_timeout)
+        self.news_source = ThsNewsAdapter(self._client, timeout=s.http_timeout)
+        self.auction_source = EastmoneyAuctionAdapter(self._client, timeout=s.http_timeout)
         self.ths = ThsZtReasonAdapter(self._client, timeout=s.http_timeout)
         self.quote_port = FallbackQuotePort(self.eastmoney, self.tencent)
         # 盘后读库：池子/龙虎榜/板块在数据定格后直接读 PG，减少上游调用；K 线同理

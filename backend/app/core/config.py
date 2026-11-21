@@ -74,6 +74,12 @@ class Settings(BaseSettings):
     snapshot_max_symbols: int = 200
     snapshot_book_max_symbols: int = 50
     snapshot_symbols: str = ""  # 逗号分隔，额外强制采集的代码
+    # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
+    news_enabled: bool = True
+    news_interval_seconds: float = 1200.0  # 20 分钟
+    news_page_size: int = 50  # 上游单页上限 50
+    # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
+    auction_enabled: bool = True
 
     # 身份接入（切片 D）
     api_auth_required: bool = False  # 默认关：本地开发免鉴权（dev_principal_id 兜底）

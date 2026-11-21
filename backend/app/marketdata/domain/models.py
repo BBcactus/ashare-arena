@@ -592,6 +592,46 @@ class News:
             "published_at": self.published_at.isoformat(),
             "ingested_at": self.ingested_at.isoformat(),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class NewsItem:
+    """资讯采集的**写入模型**（源站原始事实，`ingested_at` 由落库时点补）。
+
+    与 `News`（读模型，带 `ingested_at`）分开：采集侧只关心源站给了什么，
+    入库存哪一刻是仓储的事，避免用例里伪造 `ingested_at`。
+
+    `topics` 统一存 `{"sectors": [...], "stocks": [...], "level": ...}`，
+    与 `scripts/import_from_longtou.py` 的历史口径一致（`news.topics` 是 JSONB 对象）。
+    """
+
+    id: str
+    source: str
+    title: str
+    content: str | None
+    topics: dict
+    published_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class AuctionTick:
+    """集合竞价撮合结果（09:25 定开盘价后的全市场快照一行）。
+
+    `change_pct` 是比例（0.05 = +5%），与 `Quote` 口径一致；
+    `match_ratio`（竞价额 / 昨日成交额）在查询时现算，这里留空（见 docs/collection-schedule.md）。
+    """
+
+    code: str
+    auction_price: PRICE
+    prev_close: PRICE | None = None
+    change_pct: RATIO | None = None
+    auction_volume: int | None = None
+    auction_amount: AMOUNT | None = None
+    limit_up: PRICE | None = None
+    is_limit: bool | None = None
+    match_ratio: RATIO | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class MinuteBar:
     """分钟 K 线；`bar_time` 是 K 线结束时刻，`klt=5` 表示 5 分钟。"""

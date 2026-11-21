@@ -51,14 +51,46 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 截断审计 | 因上限未采的标的记 `snapshot:dropped:N` | 「为什么没采某只」可追 |
 
 - 旧链路（`v2/collector.py`）的 3 秒全量采集与 `collector_lease` 单实例锁**没有**迁移过来：当前是单进程 `DataScheduler`，无多实例竞争；若将来多实例部署，需补 `pg_try_advisory_lock('quote-snapshot')`。
-- 旧约定「09:25–09:31:30 竞价静默让位」在本项目没有对应实现（也没有竞价采集任务）；snapshot 从 09:30 连续竞价起采。将来接入竞价采集时，需在此处加静默窗。
+- 旧约定「09:25–09:31:30 竞价静默让位」在本项目由竞价采集任务（见下节）承接：snapshot 从 09:30 连续竞价起采，竞价任务只在 09:25–09:31 的 5 分钟窗口内跑一次，两者不抢同一份上游（snapshot 走腾讯五档 + 东财快照，竞价走东财全市场 clist）。
 - 落库目前无保留期清理：`quote_tick` 按 200 只/30s 估算约 3500 万行/年，后续需要按日分区或定期删除（记 `roadmap.md` §三 #2 剩余项）。
+
+## 资讯周期采集（interval · news）
+
+任务名 `news-collect`，`DataScheduler.add_interval_job`，默认每 **20 分钟**一次（`NEWS_INTERVAL_SECONDS`，`NEWS_ENABLED` 可关）。源：**同花顺 7×24 快讯**（`app/marketdata/infrastructure/news_source.py` 的 `ThsNewsAdapter`）——选它作单一原生源，因为接口返回结构干净的 JSON（title/digest/ctime/tags/stock），无需财联社那套「本地现算 sign、算法一换就 10012」的脆弱签名，也不像东财快讯只给正文没有题材/个股。
+
+| 项 | 取值 | 理由 |
+|---|---|---|
+| 采集频率 | 20 分钟（`NEWS_INTERVAL_SECONDS=1200`） | 同花顺 7×24 不翻页、每页约 50 条 ≈ 覆盖约 2 小时；20 分钟一轮远小于窗口，既不会漏也不会堆 |
+| 是否只在交易时段 | **否，24×7 全天采** | 资讯的决策价值恰恰在盘前（隔夜公告/宏观）、午休、盘后（业绩/监管）；只采盘中会丢掉「开盘前发生了什么」。单请求成本极低，靠主键去重不重复堆 |
+| 单页上限 | `NEWS_PAGE_SIZE=50` | 与源站默认页大小一致，不做多页翻页（源站滚动即可，多翻易被限流） |
+| 时间戳 | `published_at = 源站 ctime`；`ingested_at = 采集时刻` | 双时间戳：`published_at` 是新闻事实时点，`ingested_at` 是落库时点，两者不可混用 |
+| 幂等 | `ON CONFLICT (id) DO NOTHING`（`id = ths-{源 id}`） | 同一轮重复 id 先去重，跨轮同一条新闻不会二次写 |
+| 缺数据 | 整页空/源失败记 `news:fetch_failed:<异常名>` 或 `news:empty`，不崩 | 采集是快照不是保证，缺了如实记 gap |
+
+- 落 `news` 表；`news_get`（MCP）→ `GET /api/v1/market/news` 读本地表，本任务保证「没手动跑导入脚本时也不空」。
+
+## 集合竞价每日采集（daily · auction_daily）
+
+任务名 `auction-snapshot`，`DataScheduler.add_daily_job`，**每交易日 09:25:05** 跑一次（`AUCTION_ENABLED` 可关）。源：东财全市场行情 `push2.eastmoney.com/api/qt/clist/get`（`app/marketdata/infrastructure/auction_source.py` 的 `EastmoneyAuctionAdapter`），按 `f6`（成交额）降序滚页取全市场。
+
+| 项 | 取值 | 理由 |
+|---|---|---|
+| 采集窗口 | **09:25–09:31 且交易日**（`CollectAuction` 内判 `AUCTION_WINDOW_START/END`） | 09:25 集合竞价撮合出开盘价；09:30 开盘后价格混入连续竞价，窗口只有 5 分钟，过了就采不到「真竞价」，故用窗口硬门 |
+| 是否只在交易日 | 是（`TradingCalendar.get_calendar().is_trading_day`） | 非交易日无竞价；日历不可用时记 `auction:calendar_unavailable` 并按交易日处理（与 snapshot 同口径） |
+| 落库列 | `auction_price` / `auction_volume` / `auction_amount` / `prev_close` / `change_pct` / `limit_up` / `is_limit` / `captured_at` | 复用现有 `auction_daily` 表；`change_pct` 存比例（f3 百分数 /100），涨停价复用 `shared.kernel.trading_rules.limit_prices` |
+| `match_ratio` | 落 `NULL` | 竞价额/昨日成交额需历史成交额，当日拿不到；按 ztlab 口径「查询时现算不落库」，本表不伪造 |
+| 时间戳 | `captured_at = 采集时刻`（不是 `now()` 冒充行情时点）；`ingested_at = 采集时刻` | 双时间戳，`captured_at` 明示这是哪一刻抓到的竞价结果 |
+| 幂等 | `ON CONFLICT (code, trade_date) DO UPDATE ... WHERE auction_price/auction_amount IS DISTINCT FROM excluded` | 补跑同一天不重复插；值真变了才更新，值没变不动（不写无意义新版本） |
+
+- 落 `auction_daily` 表；`GET /api/v1/market/auction-board` 读它。全市场 ~5400 只，单次滚页约 15–25 秒，单页失败 `continue` 不整轮失败。
 
 ## 一、常驻进程清单
 
 | 进程 | 周期 | 单实例锁 | 租约心跳 | 职责 |
 |---|---|---|---|---|
 | collector | 30 秒（默认，可配） | 无（单进程 interval 任务 `quote-snapshot`） | — | 采「持仓/观察池/配置/强势股」并集：≤200 只 tick + ≤50 只五档，落 `quote_tick` / `quote_book` |
+| news | 20 分钟（默认，可配） | 无（同一调度器 interval 任务 `news-collect`） | — | 同花顺 7×24 快讯，24×7 全天采，去重落 `news` |
+| auction | 每交易日 09:25:05 | 无（同一调度器 daily 任务 `auction-snapshot`） | — | 东财全市场竞价快照，09:25–09:31 窗口内跑一次，落 `auction_daily` |
 | matcher | 3 秒 | 无（扫 `oms_order` 表） | — | 撮合委托队列 |
 | sched | 30 秒 | `pg_try_advisory_lock('v2:sched')` 单实例 | — | agenda 到期→事件→唤醒 |
 | evaluator | 3–30 秒 | `collector_lease(name='watch')` | 同 collector | watch 条件评估（已落地：`main.py` 的 `watch-evaluate` 周期任务，默认 30s，只判 `source=agent` 观察池的涨跌停并投 `market.watch_hit`） |
@@ -69,9 +101,9 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 时刻 | 数据 | 采集器/方式 | 说明 |
 |---|---|---|---|
 | 09:15–09:25 | 集合竞价 | 竞价采集（旧链路） | 09:25 开盘价确定 |
-| 09:25:00–09:31:30 | **竞价静默** | collector 让位不采 | `--force` 也不绕过 |
+| 09:25:05 | 竞价快照 | `auction-snapshot`（daily，东财 clist 全市场） | 09:25–09:31 窗口内跑一次，落 `auction_daily`；09:30 后混入连续竞价就采不到真竞价 |
 | 09:30–11:30 / 13:00–15:00 | 五档盘口 + 现价 | collector（`quote-snapshot`，≤200 只 tick / ≤50 只五档） | 每 30 秒（旧链路为 3 秒，见上节边界） |
-| 盘中 | 财联社资讯 | 定时落库 | 不能翻页，必须定时抓 |
+| 24×7（每 20 分钟） | 资讯 | `news-collect`（同花顺 7×24） | 全天采，盘前/盘后公告同样影响决策；不翻页必须定时抓 |
 | 15:05 后 | 涨停池（最终版） | 东财 | 15:05 才给当日完整名单 |
 | 16:00 后 | 龙虎榜 | 东财/交易所 | 16:00 后公布 |
 | 每日 | 日线回补 | 东财 | 每日一次 |

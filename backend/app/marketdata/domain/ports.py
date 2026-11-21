@@ -5,16 +5,19 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Protocol, runtime_checkable
 
 from app.marketdata.domain.models import (
+    AuctionTick,
     Depth,
     DragonTiger,
     DtStock,
     Kline,
     LhbDetail,
     News,
+    NewsItem,
     Quote,
     RankingItem,
     RankingPage,
@@ -161,6 +164,43 @@ class NewsPort(Protocol):
     """资讯。since 为「只要这个时点之后的」。"""
 
     async def get_news(self, topic: str | None, since: datetime) -> list[News]: ...
+
+
+@runtime_checkable
+class NewsSourcePort(Protocol):
+    """资讯源：抓最新一页（源站不翻页，只能取最近 N 条）。"""
+
+    async def fetch_latest(self, *, limit: int = 50) -> list[NewsItem]: ...
+
+
+@runtime_checkable
+class NewsRepositoryPort(Protocol):
+    """资讯落库：按 `id` 幂等去重，返回真正新写入的行数。"""
+
+    async def upsert_news(
+        self, items: Sequence[NewsItem], *, ingested_at: datetime
+    ) -> int: ...
+
+
+@runtime_checkable
+class AuctionSourcePort(Protocol):
+    """集合竞价源：抓全市场竞价撮合结果（09:25 定开盘价后的最新价/量/额）。"""
+
+    async def fetch_auction(self) -> list[AuctionTick]: ...
+
+
+@runtime_checkable
+class AuctionRepositoryPort(Protocol):
+    """竞价落库：按 `(code, trade_date)` 幂等，返回真正插入或更新的行数。"""
+
+    async def upsert_auction(
+        self,
+        rows: Sequence[AuctionTick],
+        *,
+        trade_date: date,
+        captured_at: datetime,
+        ingested_at: datetime,
+    ) -> int: ...
 
 
 @runtime_checkable
