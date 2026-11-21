@@ -597,6 +597,7 @@ async def finish_chat_stream(message_id: int, identity: AgentIdentityDep):
 
 @router.get("/chat/stream")
 def stream_chat_messages(
+    request: Request,
     identity: AgentIdentityDep,
     after_id: Annotated[int | None, Query(ge=1)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
@@ -609,6 +610,9 @@ def stream_chat_messages(
         seen: dict[int, int] = {}
         idle = 0
         while True:
+            # 客户端断开（含 dev reload 关连接）就收流，否则 uvicorn 优雅退出会一直等
+            if await request.is_disconnected():
+                break
             async with session_scope() as session:
                 rows = await SqlAgentRepository(session).list_chat_messages(
                     agent_id, after_id=cursor or None, limit=limit
@@ -905,6 +909,8 @@ async def stream_turn_events(
         nonlocal cursor
         idle = 0
         while True:
+            if await request.is_disconnected():
+                return
             async with session_scope() as session:
                 result = await ListTurnEvents(SqlConversationRepository(session)).execute(
                     agent_id=agent_id,

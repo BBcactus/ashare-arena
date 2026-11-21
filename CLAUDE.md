@@ -97,7 +97,8 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 ## 5. 常用命令
 
 - **一键起前后端**：项目根目录 `.\start-dev.ps1`（会先清掉旧的 8700 进程树，再各开一个窗口；关窗口即停）
-- 后端：`cd backend && .venv/Scripts/activate && uvicorn app.main:app --reload --port 8700`
+- 后端：`cd backend && .venv/Scripts/activate && python run.py`
+  - `run.py` 不用 `uvicorn --reload`：它用 watchfiles 盯 `app/`，有改动就 kill 旧 worker 再拉起新的。Windows 上 uvicorn 的 reload 靠给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE/事件流长连接会让它永久卡在「Reloading...」，新 worker 永不启动。
   - ⚠️ 停后端**不要用 `Stop-Process -Id`**：`--reload` 在 Windows 上是 reloader + worker 两进程，只杀父会让 worker 变孤儿继续占着 8700，而 netstat 显示的是已死父 PID（「幽灵进程」）。用 `taskkill /F /T /PID <pid>` 或直接跑 `.\start-dev.ps1`
 - 前端：`cd frontend && npm run dev`（代理 `/api` → 8700）
 - 数据库：`cd docker && docker compose up -d`
