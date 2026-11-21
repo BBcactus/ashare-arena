@@ -41,3 +41,6 @@ frontend/dev.log
 
 # 房间附件（本地盘，运行时生成）
 backend/var/
+
+# Claude Code 本机配置（权限/输出样式等，因机而异）
+.claude/settings.local.json
