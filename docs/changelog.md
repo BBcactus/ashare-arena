@@ -12,7 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
-### ✅ 已落地：风控闸门操作面（后台 `/admin/risk`）+ `anomaly_pause`（2026-11-22）
+### ✅ 已落地：审计读取（`GET /admin/audit` + 后台 `/admin/audit` 页）（2026-11-22）
+
+- 断链：`shared/audit` 一直有人写（下单、风控、后台写操作），但没人能读——没有查询端点，出事只能连库（`roadmap.md` §三 #4）。
+- 存储层（`backend/app/shared/audit/store.py`）：抽 `audit_where()` 把查询维度拼成**一条** where，`list_audit()` 与新增 `list_audit_page()` 共用；`list_audit_page()` 返回 `{items, total, page, page_size, total_pages}`，先 `count(*)` 再按收敛后的页取 `OFFSET/LIMIT`——`total` 与数据页同一条件，首尾页永不空转。新增 `result` / `trace_id` / `until` 三维过滤。`AuditLog` 行到 dict 的映射抽成 `_row_dict()`，避免两处漂移。
+- 分页口径：`shared/kernel/pagination.py` 把私有 `_meta` 提为公开 `page_meta()`（`page` 越界收敛、`total_pages` 至少 1），仓储自己写 `OFFSET` 时也用它，别在别处重写一份 ceil。
+- 端点（`backend/app/system/api/admin_audit_routes.py`，`GET /api/v1/admin/audit`）：过滤 `action`（精确）/`actor_type`/`actor_id`/`subject_type`/`subject_id`/`trace_id`/`result`/`since`/`until`，分页 `page`/`page_size`（默认 50、上限 200）。`actor_type` 与 `result` 是**枚举**，非法值回 400 `audit.invalid_filter`（`DomainError` 默认 400，不是 `InvalidArgument` 的 422）——拼错一个字母就悄悄返回空列表是审计查询最坏的失败模式；`since`/`until` 收 ISO，无时区按上海墙上时间经 `to_utc` 归一。`detail` jsonb 原样返回。**只读**：路由只有一条 GET，`test_admin_audit_read.py` 盯着，加 PUT/DELETE 会红。
+- 权限：复用 `audit:log:read`（§1.3 已声明、迁移 `20261120_b7c1d2e3f4a5_admin_auth` 已授予 `analyst`/`operator`），**不新增权限点、不新增迁移**；理由与代价写进 `admin-console.md` §四（导出仍独立 `audit:log:export`）。
+- 前端：`pages/admin/AdminAuditPage.tsx` 替换占位——action 输入 + 起止时间 `datetime-local` + actor_type/result 按钮组 + 重置，表格（时间 / 来源 / 动作 / 对象 / 结果 / trace）行点击展开 `detail` JSON，底部统一 `Pagination`（含 20/50/100 每页切换）。`lib/admin-api.ts` 增 `listAdminAudit()` + `AdminAuditPage` 类型（`AdminAuditRow` 补 `subject_type`/`subject_id`），`App.tsx` 换路由；`admin-nav.ts` 里该项原本就在。
+- 测试：`backend/tests/test_admin_audit_read.py`（15 条）——count 与数据页同一 where（逐个谓词断言编译后的 SQL + 绑定参数）、无过滤时不带 where、`total_pages`/`OFFSET` 计算、越界页收敛、`detail` 原样、`since` 时区归一（`+08:00` 与 naive 两条）、四类非法过滤值 400、未登录 401、角色无权限 403、路由只读且挂对权限点。不连库（`FakeSession` 记录语句）。
+- 验证：`pytest` 661 passed、`ruff check app tests` 干净（alembic/scripts 的历史 I001 与本片无关）、`scripts/check_docs.py` 0 error / 0 warning、`tsc -b` + `npm run build` 通过。
+
+
 
 - 断链：kill-switch / breakers 只有 owner 通道 API、后台无操作页；`anomaly_pause` 在事件目录与文档里被反复引用，代码里没有实现（`roadmap.md` §三 #3）。
 - 领域：`app/trading/domain/anomaly.py` —— `AnomalyRule`（`order_notional` / `order_rate` / `daily_orders`）、`AnomalyThresholds`（20 万 / 20 笔每小时 / 100 笔每日，写死，后台只读）、`AnomalyTrip`（命中证据：规则 + 实际值 + 阈值）、`detect_anomaly`（固定优先级，笔数用「本单之前」存量）、拒单码 `risk.breaker.anomaly_pause`。`BreakerKind` 增加 `ANOMALY_PAUSE`（复用 `risk_breaker` 表，`kind` 是 TEXT 列，**不需要迁移**）。

@@ -1,0 +1,271 @@
+"""后台审计检索（`GET /api/v1/admin/audit`）：过滤、分页、时间窗、权限。
+
+审计是 append-only 的「发生过什么」，后台只给读。这里不连库：`FakeSession` 记录
+SQLAlchemy 语句，直接断言「拼出来的 where / limit / offset 是什么」——这层最容易
+出的错是 count 与数据页用了两套 where（`total` 与翻页对不上），所以两边都要看。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy.dialects import postgresql
+from starlette.requests import Request
+
+from app.core.config import settings
+from app.identity.api import admin_deps
+from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
+from app.shared.audit.store import list_audit_page
+from app.shared.kernel.errors import DomainError, Forbidden, Unauthorized
+from app.system.api import admin_audit_routes
+from app.system.api.admin_audit_routes import admin_list_audit
+
+SINCE = datetime(2026, 11, 1, 1, 30, tzinfo=UTC)
+
+
+class FakeResult:
+    def __init__(self, rows: list[SimpleNamespace]) -> None:
+        self._rows = rows
+
+    def scalars(self) -> list[SimpleNamespace]:
+        return self._rows
+
+
+class FakeSession:
+    """只够 `list_audit_page` 用：先 `scalar(count)` 再 `execute(rows)`。"""
+
+    def __init__(self, *, total: int = 0, rows: list[SimpleNamespace] | None = None) -> None:
+        self.total = total
+        self.rows = rows or []
+        self.statements: list = []
+
+    async def scalar(self, stmt):
+        self.statements.append(stmt)
+        return self.total
+
+    async def execute(self, stmt):
+        self.statements.append(stmt)
+        return FakeResult(self.rows)
+
+
+def _row(audit_id: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=audit_id,
+        actor_type="admin",
+        actor_id="admin-1",
+        action="admin.risk.kill_switch",
+        subject_type="system",
+        subject_id="kill_switch",
+        trace_id="trace-1",
+        result="success",
+        detail={"enabled": True, "reason": "事故演练"},
+        created_at=datetime(2026, 11, 20, 2, 0, tzinfo=UTC),
+    )
+
+
+def _sql(stmt) -> tuple[str, list]:
+    compiled = stmt.compile(dialect=postgresql.dialect())
+    return str(compiled), list(compiled.params.values())
+
+
+async def test_count_and_page_share_one_where():
+    """`total` 必须和数据页同一 where——两份 where 各自拼是分页对不上的经典来源。"""
+    session = FakeSession(total=3)
+
+    await list_audit_page(
+        session,
+        page=1,
+        page_size=10,
+        action="place_order",
+        actor_type="agent",
+        subject_type="order",
+        result="rejected",
+        since=SINCE,
+    )
+
+    count_stmt, rows_stmt = session.statements
+    for stmt in (count_stmt, rows_stmt):
+        sql, params = _sql(stmt)
+        for predicate in (
+            "audit_log.action =",
+            "audit_log.actor_type =",
+            "audit_log.subject_type =",
+            "audit_log.result =",
+            "audit_log.created_at >=",
+        ):
+            assert predicate in sql, f"{predicate} 没进 where：{sql}"
+        assert {"place_order", "agent", "order", "rejected", SINCE} <= set(params)
+
+
+async def test_no_filter_means_no_where():
+    session = FakeSession(total=0)
+
+    await list_audit_page(session)
+
+    for stmt in session.statements:
+        sql, _ = _sql(stmt)
+        assert "WHERE" not in sql
+
+
+async def test_pagination_total_pages_and_offset():
+    session = FakeSession(total=137, rows=[_row(3), _row(2)])
+
+    paged = await list_audit_page(session, page=3, page_size=20)
+
+    assert (paged["total"], paged["page"], paged["page_size"], paged["total_pages"]) == (
+        137,
+        3,
+        20,
+        7,
+    )
+    assert [item["id"] for item in paged["items"]] == [3, 2]
+    _, rows_stmt = session.statements
+    sql, params = _sql(rows_stmt)
+    assert "LIMIT" in sql and "OFFSET" in sql
+    assert {20, 40} <= set(params)  # limit=20、offset=(3-1)*20
+
+
+async def test_page_beyond_last_clamps_to_last_page():
+    """翻过头收敛到最后一页，别给前端一片空白。"""
+    session = FakeSession(total=137)
+
+    paged = await list_audit_page(session, page=99, page_size=20)
+
+    assert paged["page"] == 7
+    _, rows_stmt = session.statements
+    _, params = _sql(rows_stmt)
+    assert {20, 120} <= set(params)  # offset=(7-1)*20
+
+
+async def test_detail_is_returned_verbatim():
+    session = FakeSession(total=1, rows=[_row(9)])
+
+    paged = await list_audit_page(session)
+
+    assert paged["items"][0]["detail"] == {"enabled": True, "reason": "事故演练"}
+    assert paged["items"][0]["created_at"] == "2026-11-20T02:00:00+00:00"
+
+
+async def test_endpoint_returns_flat_paging_shape():
+    """契约是扁平 `{total, items, page, page_size, total_pages}`，不是嵌套 `pagination`。"""
+    body = await admin_list_audit(None, FakeSession(total=1, rows=[_row(1)]))
+
+    assert body["code"] == 0
+    assert set(body["data"]) == {"items", "total", "page", "page_size", "total_pages"}
+    assert body["data"]["total"] == 1
+
+
+async def test_since_window_is_utc():
+    """`+08:00` 与无时区（按上海墙上时间）都必须归一到同一 UTC 时刻。"""
+    session = FakeSession()
+
+    await admin_list_audit(None, session, since="2026-11-01T09:30:00+08:00")
+    _, params = _sql(session.statements[0])
+    assert SINCE in params
+
+
+async def test_naive_since_is_shanghai_time():
+    session = FakeSession()
+
+    await admin_list_audit(None, session, since="2026-11-01T09:30:00")
+
+    _, params = _sql(session.statements[0])
+    assert SINCE in params
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "field"),
+    [
+        ({"actor_type": "human"}, "actor_type"),
+        ({"result": "ok"}, "result"),
+        ({"since": "昨天"}, "since"),
+        ({"until": "2026-13-01T00:00:00"}, "until"),
+    ],
+)
+async def test_bad_filter_values_are_400(kwargs, field):
+    """过滤值是枚举：拼错不能静悄悄返回空列表。"""
+    with pytest.raises(DomainError) as exc:
+        await admin_list_audit(None, FakeSession(), **kwargs)
+
+    assert exc.value.http_status == 400
+    assert exc.value.code == "audit.invalid_filter"
+    assert field in exc.value.message
+
+
+def _request(*, csrf: bool = True, cookie: str | None = None) -> Request:
+    headers = []
+    if csrf:
+        headers.append((b"x-admin-request", b"1"))
+    if cookie is not None:
+        headers.append((b"cookie", f"{settings.admin_cookie_name}={cookie}".encode()))
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/v1/admin/audit",
+            "headers": headers,
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("test", 80),
+            "client": ("127.0.0.1", 1),
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_audit_read_requires_login():
+    with pytest.raises(Unauthorized):
+        await admin_deps.require_admin("audit:log:read")(_request())
+
+
+@pytest.mark.asyncio
+async def test_audit_read_denies_role_without_permission(monkeypatch: pytest.MonkeyPatch):
+    """登录了但角色没有 `audit:log:read` → 403，detail 里带上缺的权限点。"""
+
+    class FakeRepo:
+        def __init__(self, session) -> None:
+            self.session = session
+
+    class FakeAuth:
+        def __init__(self, repo) -> None:
+            self.repo = repo
+
+        async def execute(self, token, *, policy=None) -> AdminPrincipal:
+            user = AdminUser(
+                id="u-1",
+                username="analyst",
+                display_name=None,
+                role="analyst",
+                status=AdminStatus.ACTIVE,
+                failed_attempts=0,
+                locked_until=None,
+                must_change_password=False,
+                last_login_at=None,
+                password_hash="x",
+            )
+            role = AdminRole("analyst", "只读分析", ("market:data:read",))
+            return AdminPrincipal(
+                user=user, role=role, session_id="s-1", permissions=role.permissions
+            )
+
+    monkeypatch.setattr(admin_deps, "SqlAdminRepository", FakeRepo)
+    monkeypatch.setattr(admin_deps, "AuthenticateAdminSession", FakeAuth)
+
+    with pytest.raises(Forbidden) as exc:
+        await admin_deps.require_admin("audit:log:read")(_request(cookie="tok"))
+
+    assert exc.value.detail["permission"] == "audit:log:read"
+
+
+def test_audit_router_is_read_only_and_permission_guarded():
+    """审计端点只有 GET 一条，且挂着 `audit:log:read`——加 PUT/DELETE 就是破坏 append-only。"""
+    routes = admin_audit_routes.router.routes
+
+    assert [route.path for route in routes] == ["/api/v1/admin/audit"]
+    assert [sorted(route.methods) for route in routes] == [["GET"]]
+    permissions = {
+        getattr(dep.call, "permission", None) for dep in routes[0].dependant.dependencies
+    }
+    assert permissions - {None} == {"audit:log:read"}

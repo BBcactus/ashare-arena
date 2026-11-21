@@ -231,14 +231,18 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.7 审计日志（audit）
 
-| 功能 | 说明 |
-|---|---|
-| 检索 | actor_type / actor_id / action / subject / trace_id / 时间范围，服务端分页 |
-| 详情 | 完整 `detail` jsonb、请求上下文（IP / UA）、结果 |
-| trace 视图 | 按 `trace_id` 聚合一条业务链路上的全部事件与审计 |
-| 导出 | CSV / JSONL，异步导出任务（大结果集不阻塞请求） |
+> **已落地（2026-11-22，只读检索）**：`/admin/audit` 页面 + `GET /api/v1/admin/audit`（`backend/app/system/api/admin_audit_routes.py` + `frontend/src/pages/admin/AdminAuditPage.tsx`）。读 `audit:log:read`，**不新增权限点、不新增迁移**（理由见 §四）。服务端真分页：`total` 与数据页同一条 where，`page` 越界收敛到最后一页。下面标「下一片」的还没做。
 
-- **append-only**：后台**没有删除/修改入口**，只有查询与导出。
+| 功能 | 说明 | 现状 |
+|---|---|---|
+| 检索 | `action`（精确）/ `actor_type` / `actor_id` / `subject_type` / `subject_id` / `trace_id` / `result` / `since` / `until`，服务端分页（默认 50 条/页，上限 200） | ✅ |
+| 详情 | 行内展开 `detail` jsonb 原文 + 结果 + trace | ✅（**没有** IP/UA：`audit_log` 没这两列，要看得先加列并迁移） |
+| trace 视图 | 按 `trace_id` 聚合一条业务链路上的全部事件与审计 | ❌ 下一片（现在只能在检索框里按 `trace_id` 精确过滤） |
+| 导出 | CSV / JSONL，异步导出任务（大结果集不阻塞请求） | ❌ 下一片 |
+
+- **append-only**：后台**没有删除/修改入口**，只有查询与导出。检索端点只有一条 `GET`，`backend/tests/test_admin_audit_read.py` 会红着拦住新加的写方法。
+- **过滤值是枚举**：`actor_type` ∈ owner/agent/system/admin、`result` ∈ success/rejected/failed，非法值回 **400** `audit.invalid_filter`（不给 200 空列表——拼错一个字母就悄悄查空，是审计查询最坏的失败模式）；`since`/`until` 收 ISO 时间，不带时区按上海墙上时间换算成 UTC。
+- 前端改任一过滤条件自动回到第 1 页；行点击/再点收起详情面板。
 - 管理员的每个写操作必须落 `actor_type='admin'`、`actor_id=admin_user.id`。
 
 ### 3.8 任务管理（system）
@@ -378,10 +382,16 @@ POST /api/v1/admin/auth/login  {username, password}
 
 | 方法 | 路径 | 权限 |
 |---|---|---|
-| GET | `/admin/audit?actor=&action=&subject=&trace_id=&from=&to=` | `audit:log:read` |
+| GET | `/admin/audit?action=&actor_type=&actor_id=&subject_type=&subject_id=&trace_id=&result=&since=&until=&page=&page_size=` | `audit:log:read` |
 | POST | `/admin/audit/export` | `audit:log:export` |
 | GET | `/admin/admins` · POST · PUT · DELETE | `admin:user:*` |
 | GET | `/admin/overview` | 登录即可 |
+
+**审计读权限的口径（2026-11-22 定）**：`GET /admin/audit` 复用既有 `audit:log:read`，**不新增 `audit:*` 权限点**。
+
+- 理由一：`audit:log:read` 早已在 §1.3 声明、迁移 `20261120_b7c1d2e3f4a5_admin_auth` 授予 `analyst` / `operator`，语义就是「看审计」——新增一个同义点位等于把同一件事拆成两个词。
+- 理由二：新增权限点必须走迁移（角色授权表要插行），而这条端点**只读**，拿不到任何写能力；为一个纯读端点加迁移，收益是零、后续角色对齐的成本是持续的。参考同一切片里的 `/admin/risk/status`：risk 域没有 `*:read`，读也复用 `risk:param:write`，同一个取舍。
+- 代价：`audit:log:export` 与 `audit:log:read` 会分家（导出是另一片，且导出=把审计数据搬出系统，值得单独授权）。谁拿到 `audit:log:read` 就能看全部审计行（含 `detail` 里的下单金额、账户号），所以这个点只给「分析 + 运维」两类角色，不给仅看事件的 viewer。
 
 ## 五、数据模型（新增表）
 

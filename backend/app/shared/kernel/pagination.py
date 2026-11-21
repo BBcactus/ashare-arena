@@ -22,7 +22,11 @@ def clamp(page: int | None, page_size: int | None) -> tuple[int, int]:
     return safe_page, min(max(safe_size, 1), MAX_PAGE_SIZE)
 
 
-def _meta(page: int, page_size: int, total: int) -> dict[str, int]:
+def page_meta(page: int, page_size: int, total: int) -> dict[str, int]:
+    """分页元数据（唯一口径）：`page` 越界收敛到最后一页，`total_pages` 至少 1。
+
+    已经自己写了 `OFFSET` 的仓储也要用它算 `total_pages`，别在别处另写一份 ceil。
+    """
     total_pages = max(1, -(-total // page_size))  # ceil，至少 1 页
     return {
         "page": min(page, total_pages),
@@ -41,7 +45,7 @@ def paginate(
     """把完整列表切成当前页，返回 `{items, pagination}`（越界页收敛到最后一页）。"""
     safe_page, safe_size = clamp(page, page_size)
     total = len(items)
-    meta = _meta(safe_page, safe_size, total)
+    meta = page_meta(safe_page, safe_size, total)
     safe_page = meta["page"]
     start = (safe_page - 1) * safe_size
     return {"items": list(items[start : start + safe_size]), "pagination": meta}
@@ -61,7 +65,7 @@ def attach_pagination(
     """
     rows = fact.get(key) or []
     safe_page, safe_size = clamp(page, page_size)
-    meta = _meta(safe_page, safe_size, max(0, total if total is not None else len(rows)))
+    meta = page_meta(safe_page, safe_size, max(0, total if total is not None else len(rows)))
     merged = dict(fact)
     merged["pagination"] = meta
     return merged

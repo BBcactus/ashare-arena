@@ -546,6 +546,8 @@ export interface AdminAuditRow {
   actor_type: string;
   actor_id: string;
   action: string;
+  subject_type: string | null;
+  subject_id: string | null;
   result: string;
   trace_id: string | null;
   detail: Record<string, unknown>;
@@ -653,4 +655,40 @@ export function clearAdminRiskBreaker(breakerId: number, note: string) {
     `/admin/risk/breakers/${breakerId}/clear`,
     { note }
   );
+}
+
+/* ---------------- 审计日志（/admin/audit） ---------------- */
+
+export interface AdminAuditQuery {
+  /** action 精确匹配（如 place_order / admin.risk.kill_switch）。 */
+  action?: string;
+  actor_type?: string;
+  actor_id?: string;
+  subject_type?: string;
+  subject_id?: string;
+  trace_id?: string;
+  result?: string;
+  /** ISO 时间；后端按 UTC 比较，前端传 `toISOString()` 即可。 */
+  since?: string;
+  until?: string;
+  page?: number;
+  page_size?: number;
+}
+
+/** 审计检索页：扁平分页字段（不是 `pagination` 对象），见 admin-console.md §四。 */
+export interface AdminAuditPage {
+  total: number;
+  items: AdminAuditRow[];
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export function listAdminAudit(query: AdminAuditQuery = {}) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null || value === "") continue;
+    search.set(key, String(value));
+  }
+  return adminRequest<AdminAuditPage>("GET", `/admin/audit?${search.toString()}`);
 }

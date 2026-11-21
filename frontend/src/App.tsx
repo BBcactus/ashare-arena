@@ -5,6 +5,7 @@ import { RequireUser } from "@/components/auth/require-user";
 import { AppLayout } from "@/components/layout/app-layout";
 import { AdminAccountsPage } from "@/pages/admin/AdminAccountsPage";
 import { AdminAgentsPage } from "@/pages/admin/AdminAgentsPage";
+import { AdminAuditPage } from "@/pages/admin/AdminAuditPage";
 import { AdminContestsPage } from "@/pages/admin/AdminContestsPage";
 import { AdminUsersPage } from "@/pages/admin/AdminUsersPage";
 import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
@@ -46,7 +47,7 @@ export default function App() {
           <Route path="datasources" element={<AdminPlaceholderPage />} />
           <Route path="events" element={<AdminPlaceholderPage />} />
           <Route path="tasks" element={<AdminPlaceholderPage />} />
-          <Route path="audit" element={<AdminPlaceholderPage />} />
+          <Route path="audit" element={<AdminAuditPage />} />
           <Route path="admins" element={<AdminPlaceholderPage />} />
           <Route path="403" element={<AdminForbiddenPage />} />
           <Route path="*" element={<Navigate to="/admin" replace />} />

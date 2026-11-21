@@ -297,7 +297,19 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 | GET | `/config` | 配置列表（④类参数） |
 | PUT | `/config/{key}` | 改配置（owner，审计） |
 
+### 审计日志（shared/audit，只有管理后台能读）
+
+> **只读**：`audit_log` 是 append-only，没有 update / delete 端点（`shared/audit/store.py` 顶部 docstring）。页面与权限口径见 `admin-console.md` §3.7 / §四。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/audit` | 审计检索，`audit:log:read`。查询参数：`action`（精确）/ `actor_type`（`owner`\|`agent`\|`system`\|`admin`）/ `actor_id` / `subject_type` / `subject_id` / `trace_id` / `result`（`success`\|`rejected`\|`failed`）/ `since` / `until`（ISO 时间，缺时区按上海墙上时间换算 UTC）/ `page` / `page_size`（默认 50，上限 200）。枚举值非法 → 400 `audit.invalid_filter` |
+| GET | `/admin/agents/{id}/audit` | 单个 agent 的审计流水（`subject_type='agent'`），返回 `{items,count,pagination}` |
+
+`GET /admin/audit` 的 `data` 是**扁平分页**：`{total, items[], page, page_size, total_pages}`（不是 `pagination` 对象——这条端点是新契约，前端 `listAdminAudit` 直接消费）。`items[]` 每项 `{id, actor_type, actor_id, action, subject_type, subject_id, result, trace_id, detail, created_at}`：`detail` 是 jsonb 原样，`created_at` 是 ISO 字符串；`total` 与数据页同一条 where，`page` 越界收敛到最后一页。
+
 ## 与 MCP 工具的关系
+
 
 | 层 | 谁调 | 用途 | 文档 |
 |---|---|---|---|

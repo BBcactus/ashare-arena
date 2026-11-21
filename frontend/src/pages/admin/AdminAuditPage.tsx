@@ -1,0 +1,300 @@
+import { Fragment, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Pagination } from "@/components/ui/pagination";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  listAdminAudit,
+  type AdminAuditQuery,
+  type AdminAuditRow,
+} from "@/lib/admin-api";
+import { formatTime } from "@/lib/format";
+import { cn } from "@/lib/utils";
+
+const ACTOR_TYPES = [
+  { value: "", label: "全部" },
+  { value: "admin", label: "管理员" },
+  { value: "agent", label: "Agent" },
+  { value: "owner", label: "用户" },
+  { value: "system", label: "系统" },
+];
+
+const RESULTS = [
+  { value: "", label: "全部" },
+  { value: "success", label: "成功" },
+  { value: "rejected", label: "拒绝" },
+  { value: "failed", label: "失败" },
+];
+
+const RESULT_LABEL: Record<string, string> = {
+  success: "成功",
+  rejected: "拒绝",
+  failed: "失败",
+};
+
+interface Filters {
+  action: string;
+  actor_type: string;
+  result: string;
+  since: string;
+  until: string;
+}
+
+const EMPTY_FILTERS: Filters = {
+  action: "",
+  actor_type: "",
+  result: "",
+  since: "",
+  until: "",
+};
+
+/** `datetime-local` 给的是本地墙上时间，转成后端要的 UTC ISO。 */
+function toIso(value: string): string | undefined {
+  return value ? new Date(value).toISOString() : undefined;
+}
+
+export function AdminAuditPage() {
+  const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [expanded, setExpanded] = useState<number | null>(null);
+
+  const update = (patch: Partial<Filters>) => {
+    setFilters((prev) => ({ ...prev, ...patch }));
+    setPage(1);
+  };
+
+  const query: AdminAuditQuery = {
+    action: filters.action.trim() || undefined,
+    actor_type: filters.actor_type || undefined,
+    result: filters.result || undefined,
+    since: toIso(filters.since),
+    until: toIso(filters.until),
+    page,
+    page_size: pageSize,
+  };
+
+  const audit = useQuery({
+    queryKey: ["admin", "audit", query],
+    queryFn: () => listAdminAudit(query),
+    placeholderData: (prev) => prev,
+  });
+
+  const items = audit.data?.items ?? [];
+  const filtered =
+    filters.action !== "" ||
+    filters.actor_type !== "" ||
+    filters.result !== "" ||
+    filters.since !== "" ||
+    filters.until !== "";
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          className="h-8 w-44"
+          value={filters.action}
+          placeholder="action"
+          aria-label="action 精确匹配"
+          onChange={(event) => update({ action: event.target.value })}
+        />
+        <Input
+          className="h-8 w-44"
+          type="datetime-local"
+          value={filters.since}
+          aria-label="起始时间"
+          onChange={(event) => update({ since: event.target.value })}
+        />
+        <span className="text-xs text-muted-foreground">—</span>
+        <Input
+          className="h-8 w-44"
+          type="datetime-local"
+          value={filters.until}
+          aria-label="截止时间"
+          onChange={(event) => update({ until: event.target.value })}
+        />
+        <FilterGroup
+          options={ACTOR_TYPES}
+          value={filters.actor_type}
+          onSelect={(value) => update({ actor_type: value })}
+        />
+        <FilterGroup
+          options={RESULTS}
+          value={filters.result}
+          onSelect={(value) => update({ result: value })}
+        />
+        {filtered ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setFilters(EMPTY_FILTERS);
+              setPage(1);
+            }}
+          >
+            重置
+          </Button>
+        ) : null}
+      </div>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm">
+            审计流水
+            {audit.data ? (
+              <span className="ml-1.5 font-normal text-muted-foreground num">
+                {audit.data.total}
+              </span>
+            ) : null}
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="p-0">
+          {audit.isLoading ? (
+            <div className="p-4">
+              <Skeleton className="h-40 w-full" />
+            </div>
+          ) : audit.error ? (
+            <p className="p-4 text-sm text-destructive">
+              {(audit.error as Error).message}
+            </p>
+          ) : items.length === 0 ? (
+            <p className="p-4 text-sm text-muted-foreground">
+              {filtered ? "这组条件下没有记录" : "还没有审计记录"}
+            </p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>时间</TableHead>
+                  <TableHead>来源</TableHead>
+                  <TableHead>动作</TableHead>
+                  <TableHead>对象</TableHead>
+                  <TableHead>结果</TableHead>
+                  <TableHead>trace</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {items.map((row) => (
+                  <Fragment key={row.id}>
+                    <TableRow
+                      className="cursor-pointer"
+                      onClick={() =>
+                        setExpanded(expanded === row.id ? null : row.id)
+                      }
+                    >
+                      <TableCell className="whitespace-nowrap text-muted-foreground">
+                        {formatTime(row.created_at)}
+                      </TableCell>
+                      <TableCell className="text-sm">
+                        {row.actor_type}
+                        <span className="text-muted-foreground">
+                          {" "}
+                          · {row.actor_id}
+                        </span>
+                      </TableCell>
+                      <TableCell className="text-sm">{row.action}</TableCell>
+                      <TableCell className="text-sm text-muted-foreground">
+                        {subjectOf(row)}
+                      </TableCell>
+                      <TableCell>
+                        <ResultBadge result={row.result} />
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {row.trace_id?.slice(0, 12) ?? "—"}
+                      </TableCell>
+                    </TableRow>
+                    {expanded === row.id ? (
+                      <TableRow>
+                        <TableCell colSpan={6} className="bg-muted/40">
+                          <pre className="max-h-64 overflow-auto text-[11px] leading-relaxed">
+                            {JSON.stringify(row.detail, null, 2)}
+                          </pre>
+                        </TableCell>
+                      </TableRow>
+                    ) : null}
+                  </Fragment>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+          {audit.data ? (
+            <div className="px-4 pb-3 pt-1">
+              <Pagination
+                pagination={{
+                  page: audit.data.page,
+                  page_size: audit.data.page_size,
+                  total: audit.data.total,
+                  total_pages: audit.data.total_pages,
+                }}
+                onChange={setPage}
+                onPageSizeChange={(size) => {
+                  setPageSize(size);
+                  setPage(1);
+                }}
+              />
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+function subjectOf(row: AdminAuditRow): string {
+  if (!row.subject_type) return "—";
+  return row.subject_id ? `${row.subject_type} #${row.subject_id}` : row.subject_type;
+}
+
+function ResultBadge({ result }: { result: string }) {
+  const ok = result === "success";
+  return (
+    <Badge
+      variant={ok ? "secondary" : "outline"}
+      className={cn("text-[10px] font-normal", !ok && "text-destructive")}
+    >
+      {RESULT_LABEL[result] ?? result}
+    </Badge>
+  );
+}
+
+function FilterGroup({
+  options,
+  value,
+  onSelect,
+}: {
+  options: { value: string; label: string }[];
+  value: string;
+  onSelect: (value: string) => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      {options.map((option) => (
+        <Button
+          key={option.value || "all"}
+          size="sm"
+          variant={value === option.value ? "secondary" : "ghost"}
+          onClick={() => onSelect(option.value)}
+        >
+          {option.label}
+        </Button>
+      ))}
+    </div>
+  );
+}

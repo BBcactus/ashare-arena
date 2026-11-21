@@ -74,11 +74,11 @@ code_anchor: []
 | 1 | **watch 永不触发** | ✅ 已落地（2026-11-22）：`main.py` 新增 `watch-evaluate` 周期任务（默认 30s，`WATCH_EVAL_ENABLED` 可关），`app/agent/application/watch_evaluator.py` 评估 `source=agent` 观察池的涨跌停并投 `market.watch_hit`（P1，payload 带 `target_agent_id` 定向唤醒 owner，dedupe 每 agent/代码/方向/天一次）。**仍缺**：`watch_item` 没有 `conditions[] / on_trigger / expires_at` 字段（需迁移），评估器只判客观涨跌停，不判自定义阈值 | 完成（自定义条件待加列） |
 | 2 | **盘中快照无落库** | ✅ 已落地（2026-11-22）：新增 `quote-snapshot` 周期任务（默认 30s，`SNAPSHOT_ENABLED` 可关），`app/marketdata/application/collect_snapshot.py` 在连续竞价 + 交易日把「持仓 ∪ agent 观察池 ∪ 手工配置 ∪ 当日强势股」的快照写入 `quote_tick`（≤200 只）与 `quote_book`（≤50 只，腾讯批量五档），`ON CONFLICT (code, ts) DO NOTHING` 幂等；缺五档源只落 tick 并记 gap，不伪造五档。**边界**：不采全市场，范围与上限见 `collection-schedule.md` | 完成（保留期/分区待定） |
 | 3 | **风控闸门无操作面** | ✅ 已落地（2026-11-22）：后台 `/admin/risk`（`pages/admin/AdminRiskPage.tsx`）——紧急停止开关（二次确认 + 原因）、熔断列表（生效中/已解除/全部，可人工解除并留备注）、异常暂停三阈值只读展示；后端新增 `trading/api/admin_risk_routes.py`（`GET /admin/risk/status`、`POST /admin/risk/kill-switch`、`POST /admin/risk/breakers/{id}/clear`）。`anomaly_pause` 落地为「异常下单行为熔断」（`domain/anomaly.py` + `application/anomaly.py`，复用 `risk_breaker` 表 `kind=anomaly_pause`，不新增迁移），触发单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔，命中即拒本单 + 置位 + 投 `risk.anomaly_pause`(P0)，当日只拦买入，人工解除。**仍缺**：`anomaly_pause` 的「暂停事件唤醒」半边（需 events 中枢认 trading 的冻结状态，另一切片）；kill_switch 未做全局横幅与配置中心参数编辑 | 完成（唤醒半边待做） |
-| 4 | **审计只写不读** | `shared/audit/store.py` 只写，无 `/admin/audit`，前端占位 | 后台 `/admin/audit` 真页（读审计日志） |
+| 4 | **审计只写不读** | ✅ 已落地（2026-11-22）：`GET /api/v1/admin/audit`（`app/system/api/admin_audit_routes.py`）+ 后台 `/admin/audit` 页（`pages/admin/AdminAuditPage.tsx`）。`shared/audit/store.py` 增 `audit_where()`（`list_audit` 与新增 `list_audit_page` 共用同一条 where）与真分页 `list_audit_page`（`{total, items, page, page_size, total_pages}`，`page` 越界收敛，count 与数据页同条件）；过滤 `action`/`actor_type`/`actor_id`/`subject_type`/`subject_id`/`trace_id`/`result`/`since`/`until`，枚举值非法回 400 `audit.invalid_filter`；权限复用 `audit:log:read`（不新增权限点、不新增迁移）；前端表格 + 过滤（action / 起止时间 / actor_type / result）+ 分页 + 行内展开 `detail`。**仍缺**：trace 聚合视图、CSV/JSONL 导出、`audit_log` 无 IP/UA 列 | 完成（trace/导出下一片） |
 | 5 | **news_get 恒空** | `news` 表只有一次性脚本 `scripts/import_from_longtou.py` 写入，无采集任务 | 资讯采集任务化，接 `news_get` |
 | 6 | **竞价榜 / 资讯停在最后一次导入** | auction / news 依赖一次性导入，无持续采集 | 竞价 09:25 每日采集、资讯定时拉取 |
 
-**其它已识别（未排期）**：后台 `/admin/{config,datasources,events,tasks,audit,admins}` 仍占位（`agents` 已做只读）；`analysis` / `strategy` 两域只有空 `__init__.py`。
+**其它已识别（未排期）**：后台 `/admin/{config,datasources,events,tasks,admins}` 仍占位（`agents` 只读、`audit` 只读检索已做）；`analysis` / `strategy` 两域只有空 `__init__.py`。
 
 ## 四、尚未梳理（❌ 文档缺口）
 
