@@ -65,11 +65,26 @@ code_anchor: []
 | L | **高内聚低耦合 / 配置分离** | ✅ 已补 → `docs/config-and-decoupling.md`（耦合两条路/配置四分类/统一入口） | 完成 |
 | M | **Agent Listener（本地监听）** | ✅ 已补 → `docs/agent-listener.md`（长连接+兜底/本机唤起/权限分级/限流隔离） | 完成 |
 
-## 三、尚未梳理（❌ 缺口）
+## 三、实现缺口（❌ 代码已承诺、尚未落地）
+
+> 2026-11-22 盘点：对照 README/CLAUDE.md/docs 的承诺与 12 个 router / 23 页面 / 35 迁移 / 32 MCP 工具，agenda 腿通、watch 腿断、collector 从未实现、后台 9 模块只做 3 个。以下是「文档说能、代码里没有」的断链，按建议落地优先级排序（#1 优先）。
+
+| # | 缺口 | 现状（断在哪） | 落地点 |
+|---|---|---|---|
+| 1 | **watch 永不触发** | `watch_create` 只写 `watch_item` 表、没有评估器消费；`main.py` 周期任务只有 agenda-dispatch / wake-reap / plan-expire | 新增 watch 评估器 + 周期调度，命中条件发事件唤醒对应 agent |
+| 2 | **盘中快照无落库** | `quote_tick` / `quote_book`（`marketdata/infrastructure/models.py`）除模型外 0 引用，collector 从未实现 | 实现 collector，盘中把 tick / 五档快照落库 |
+| 3 | **风控闸门无操作面** | kill-switch / breakers 有 API（`trading/api/routes.py`）无 UI，`anomaly_pause` 无实现 | 后台加风控闸门页；补 `anomaly_pause` 落地 |
+| 4 | **审计只写不读** | `shared/audit/store.py` 只写，无 `/admin/audit`，前端占位 | 后台 `/admin/audit` 真页（读审计日志） |
+| 5 | **news_get 恒空** | `news` 表只有一次性脚本 `scripts/import_from_longtou.py` 写入，无采集任务 | 资讯采集任务化，接 `news_get` |
+| 6 | **竞价榜 / 资讯停在最后一次导入** | auction / news 依赖一次性导入，无持续采集 | 竞价 09:25 每日采集、资讯定时拉取 |
+
+**其它已识别（未排期）**：后台 `/admin/{config,risk,datasources,events,tasks,audit,admins}` 仍占位（`agents` 已做只读）；`analysis` / `strategy` 两域只有空 `__init__.py`。
+
+## 四、尚未梳理（❌ 文档缺口）
 
 （暂无 —— A~M 已全部梳理完成）
 
-## 四、前后端 rules 待补
+## 五、前后端 rules 待补
 
 **backend/CLAUDE.md**（已覆盖 DDD/命名/返回/时间/错误/风控/事件/可观测）待补：
 - 数据源适配器模板（新增一个数据源的完整步骤）
@@ -81,7 +96,7 @@ code_anchor: []
 - 数据获取细化 → 已落 `docs/frontend-pages.md` §三（queryKey/乐观更新/三态）
 - 图表统一 → 已落 `docs/frontend-pages.md` §四（KlineChart/IntradayChart/DepthChart/SectorHeatmap）
 
-## 五、梳理顺序建议
+## 六、梳理顺序建议
 
 按依赖优先级（上游先定，下游才能写）：
 
