@@ -320,6 +320,29 @@ class SqlAgentRepository:
         rows = (await self.session.execute(stmt)).scalars()
         return [_note(r) for r in rows]
 
+    async def page_notes(
+        self, agent_id: int, *, offset: int, limit: int
+    ) -> tuple[list[Note], int]:
+        total = await self.count_notes(agent_id)
+        rows = (
+            await self.session.execute(
+                select(NoteRow)
+                .where(NoteRow.agent_id == agent_id)
+                .order_by(NoteRow.created_at.desc(), NoteRow.id.desc())
+                .offset(offset)
+                .limit(limit)
+            )
+        ).scalars()
+        return [_note(row) for row in rows], total
+
+    async def count_notes(self, agent_id: int) -> int:
+        stmt = (
+            select(func.count())
+            .select_from(NoteRow)
+            .where(NoteRow.agent_id == agent_id)
+        )
+        return int((await self.session.execute(stmt)).scalar_one() or 0)
+
     # -- plan -------------------------------------------------------------
 
     async def create_plan(

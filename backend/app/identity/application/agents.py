@@ -338,6 +338,57 @@ class UpdateAgentProfile:
 
 
 @dataclass(slots=True)
+class SetAgentStatus:
+    """owner 启停用：只允许 `active ↔ paused`（`docs/my-agent.md` §7）。
+
+    - `disabled` 是删除（`DELETE /my/agents/{id}`）的终态，用户端不能经这里进入：
+      进入 disabled 会吊销凭据、清 engine，那是不可逆的「删」，不是「停」。
+    - `paused` 的语义是**不再被唤醒**：认领/推送两侧按 `agent.status` 过滤
+      （`shared/events/api/routes.py`），已进队列的事件不丢，恢复后照常补送。
+    - 账号、记忆、笔记、计划、历史、比赛报名都不动——暂停的是「醒来的权利」。
+    """
+
+    repo: IdentityRepositoryPort
+    events: EventStorePort
+
+    async def execute(
+        self, *, agent_id: int, status: AgentStatus | str, now: datetime | None = None
+    ) -> Agent:
+        target = status if isinstance(status, AgentStatus) else AgentStatus(str(status))
+        if target == AgentStatus.DISABLED:
+            raise InvalidArgument(
+                "停用不是删除：要彻底停用请走删除接口，这里只能暂停/恢复唤醒",
+                detail={"status": target.value},
+            )
+        now = now or now_utc()
+        agent = await self.repo.get_agent(agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        if agent.status == target:
+            return agent  # 幂等：重复点「暂停」不重复记账
+        previous = agent.status
+        updated = await self.repo.set_agent_status(agent_id, target.value)
+        await self.events.append(
+            NewEvent(
+                type="agent.status_changed",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                payload={
+                    "agent_id": agent_id,
+                    "from": previous.value,
+                    "to": target.value,
+                    "target_agent_id": agent_id,
+                },
+                dedupe_key=f"agent.status_changed:{agent_id}:{now.isoformat()}",
+                origin=f"agent:{agent_id}",
+                as_of=now,
+            )
+        )
+        await self.repo.commit()
+        return updated or agent
+
+
+@dataclass(slots=True)
 class UnbindEngine:
     """解绑执行端：吊销全部凭据 + 清 engine，记忆/笔记/计划全保留。"""
 

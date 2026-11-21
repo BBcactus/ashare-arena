@@ -11,8 +11,19 @@ import contextlib
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
+from app.agent.application.feed import (
+    GetAgentMemory,
+    ListAgentActions,
+    ListAgentEvents,
+    ListAgentNotes,
+)
 from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
+from app.agent.infrastructure.feed_repository import (
+    SqlAgentActionRepository,
+    SqlAgentEventRepository,
+)
 from app.agent.infrastructure.history_repository import SqlAgentHistoryRepository
+from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, UserDep, require_owner
 from app.identity.application.agents import (
@@ -39,6 +50,7 @@ from app.identity.application.users import (
     ListMyAgentsPage,
     LoginUser,
     RegisterUser,
+    SetMyAgentStatus,
     agent_payload,
 )
 from app.identity.domain.models import Agent, AgentEngine
@@ -241,6 +253,103 @@ async def my_agent_history(
             agent_id, page=page, page_size=page_size
         )
     return api_ok(result.fact)
+
+
+@router.get("/my/agents/{agent_id}/events")
+async def my_agent_events(
+    user: UserDep,
+    agent_id: int,
+    page: int = Query(1, ge=1, description="页码，从 1 起"),
+    page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
+    category: str | None = Query(
+        None, description="trade / market / risk / plan / memory / system，不传=全部"
+    ),
+):
+    """它的事件时间线（下单、风控拦截、比赛状态、owner 指令…），时间倒序分页。"""
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        await GetMyAgent(repo).execute(user.user.id, agent_id)  # 别人的 agent → 404
+        result = await ListAgentEvents(SqlAgentEventRepository(session)).execute(
+            agent_id, page=page, page_size=page_size, category=category
+        )
+    return api_ok(result.fact)
+
+
+@router.get("/my/agents/{agent_id}/actions")
+async def my_agent_actions(
+    user: UserDep,
+    agent_id: int,
+    page: int = Query(1, ge=1, description="页码，从 1 起"),
+    page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
+):
+    """它每一轮干了什么：唤醒源事件、耗时、结果、这一轮落下的笔记/计划/议程。"""
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        await GetMyAgent(repo).execute(user.user.id, agent_id)
+        result = await ListAgentActions(SqlAgentActionRepository(session)).execute(
+            agent_id, page=page, page_size=page_size
+        )
+    return api_ok(result.fact)
+
+
+@router.get("/my/agents/{agent_id}/notes")
+async def my_agent_notes(
+    user: UserDep,
+    agent_id: int,
+    page: int = Query(1, ge=1, description="页码，从 1 起"),
+    page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
+):
+    """日记（`note`）：它自己写下的判断，标题 + 论点 + 论据 + 置信度。"""
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        await GetMyAgent(repo).execute(user.user.id, agent_id)
+        result = await ListAgentNotes(SqlAgentRepository(session)).execute(
+            agent_id, page=page, page_size=page_size
+        )
+    return api_ok(result.fact)
+
+
+@router.get("/my/agents/{agent_id}/memory")
+async def my_agent_memory(user: UserDep, agent_id: int):
+    """记忆快照：当前立场 + 未收尾计划 + 待办议程 + 笔记条数（不是历史，是「现在记得什么」）。"""
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        await GetMyAgent(repo).execute(user.user.id, agent_id)
+        result = await GetAgentMemory(SqlAgentRepository(session)).execute(agent_id)
+    return api_ok(result.fact)
+
+
+class SetMyAgentStatusBody(BaseModel):
+    """启停用：只允许 active ↔ paused（彻底停用走删除接口）。"""
+
+    status: str = Field(..., pattern="^(active|paused)$")
+
+
+@router.post("/my/agents/{agent_id}/status")
+async def set_my_agent_status(user: UserDep, agent_id: int, body: SetMyAgentStatusBody):
+    """暂停 / 恢复唤醒。
+
+    暂停不是删除：凭据、记忆、笔记、计划、历史、比赛报名全保留，只是不再被唤醒；
+    已进队列的事件不丢，恢复后照常补送（`shared/events` 认领口按 status 过滤）。
+    """
+    async with session_scope() as session:
+        agent = await SetMyAgentStatus(
+            SqlIdentityRepository(session), SqlEventStore(session)
+        ).execute(user.user.id, agent_id, body.status)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="human",
+                actor_id=user.username,
+                action="my.agent.status",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={"status": agent.status.value},
+            ),
+        )
+        await session.commit()
+    return api_ok(agent_payload(agent))
 
 
 class UpdateMyAgentBody(BaseModel):

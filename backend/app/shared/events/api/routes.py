@@ -19,6 +19,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.identity.api.deps import AgentIdentityDep, extract_key
+from app.identity.domain.models import AgentStatus
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.wake import (
     ClaimWakes,
@@ -195,6 +196,15 @@ def _agent_scope(request: Request, identity, requested: int | None) -> int:
     return requested or identity.agent.id
 
 
+def _awake(identity) -> bool:
+    """用户端「暂停」= 不再被唤醒（`docs/my-agent.md` §7）。
+
+    状态属于 identity 领域，这里只在**投递口**做一道闸：暂停的 agent 既不收 SSE 通知
+    也不认领队列，但事件仍留在 `wake_queue` 里，恢复后照常补送（at-least-once 不破）。
+    """
+    return identity.agent.status is AgentStatus.ACTIVE
+
+
 @router.get("/agent/events/stream")
 async def stream_events(
     request: Request,
@@ -207,6 +217,7 @@ async def stream_events(
     listener 随后轮询就拿不到该项，唤醒会被饿死成 dead（wake 88 事故）。
     """
     agent_id = _agent_scope(request, identity, agent_id)
+    awake = _awake(identity)
 
     async def event_source():
         last_beat = now_utc()
@@ -215,10 +226,13 @@ async def stream_events(
             if await request.is_disconnected():
                 break
             try:
-                async with session_scope() as session:
-                    queued = await PeekWakes(SqlEventStore(session)).execute(
-                        limit=5, agent_id=agent_id
-                    )
+                if not awake:
+                    queued = []
+                else:
+                    async with session_scope() as session:
+                        queued = await PeekWakes(SqlEventStore(session)).execute(
+                            limit=5, agent_id=agent_id
+                        )
             except Exception:  # pragma: no cover - 数据库抖动不应断流
                 logger.exception("SSE 查看唤醒队列失败")
                 queued = []
@@ -260,8 +274,14 @@ async def claim_wakes(
     agent_id: Annotated[int | None, Query(ge=1)] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ):
-    """轮询兜底：长连接不可用时，listener 定时来这里取唤醒项。"""
+    """轮询兜底：长连接不可用时，listener 定时来这里取唤醒项。
+
+    agent 被用户暂停时返回空页（不认领），事件留在队列里等恢复；listener 看到
+    `paused=true` 只打一行日志，不当成错误重试。
+    """
     agent_id = _agent_scope(request, identity, agent_id)
+    if not _awake(identity):
+        return api_ok({"items": [], "count": 0, "paused": True})
     async with session_scope() as session:
         store = SqlEventStore(session)
         claimed = await ClaimWakes(store).execute(limit=limit, agent_id=agent_id)

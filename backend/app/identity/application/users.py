@@ -13,9 +13,11 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from app.identity.domain.models import Agent, PrincipalKind, UserAccount
+from app.identity.application.agents import SetAgentStatus
+from app.identity.domain.models import Agent, AgentStatus, PrincipalKind, UserAccount
 from app.identity.domain.password import hash_password, verify_password
 from app.identity.domain.ports import IdentityRepositoryPort
+from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.jwt import encode_token
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
@@ -147,6 +149,28 @@ class GetMyAgent:
         if agent is None:
             raise NotFound("agent 不存在", code="agent.not_owned")
         return agent
+
+
+@dataclass(slots=True)
+class SetMyAgentStatus:
+    """暂停 / 恢复唤醒：先把归属钉死（别人的 agent 一律 404），再交给状态用例。
+
+    归属校验和写操作放进同一个用例，是因为「路由里先查归属、再按 id 写」这种拆两步的写法
+    很容易被后来者改成只查不校验；这里没有能绕过 owner 的入口。
+    """
+
+    repo: IdentityRepositoryPort
+    events: EventStorePort
+
+    async def execute(
+        self, owner_user_id: int, agent_id: int, status: AgentStatus | str
+    ) -> Agent:
+        agent = await self.repo.get_agent_by_owner(owner_user_id, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_owned")
+        return await SetAgentStatus(self.repo, self.events).execute(
+            agent_id=agent.id, status=status
+        )
 
 
 def agent_payload(agent: Agent) -> dict[str, object]:

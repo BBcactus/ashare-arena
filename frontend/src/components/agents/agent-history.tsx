@@ -10,7 +10,7 @@ import { useAgentHistory } from "@/lib/user-queries";
 import type { AgentHistoryItem } from "@/lib/user-auth";
 import { cn } from "@/lib/utils";
 
-const CATEGORY_LABEL: Record<string, string> = {
+export const CATEGORY_LABEL: Record<string, string> = {
   trade: "交易",
   market: "行情",
   risk: "风控",
@@ -28,7 +28,16 @@ function durationText(ms: unknown): string | null {
   return `${Math.floor(seconds / 60)}m${Math.round(seconds % 60)}s`;
 }
 
-function HistoryRow({ item, last }: { item: AgentHistoryItem; last: boolean }) {
+/** 一条时间线（历史 / 事件 / 行动共用同一套形态，避免三处各写一份渲染）。 */
+export function TimelineRow({
+  item,
+  last,
+  extra,
+}: {
+  item: AgentHistoryItem;
+  last: boolean;
+  extra?: ReactNode;
+}) {
   const Icon: ReactNode =
     item.kind === "run" ? <Bot className="size-3" /> : <Zap className="size-3" />;
   const duration = durationText(item.detail.duration_ms);
@@ -71,6 +80,7 @@ function HistoryRow({ item, last }: { item: AgentHistoryItem; last: boolean }) {
             ))}
           </div>
         ) : null}
+        {extra}
       </div>
     </li>
   );
@@ -107,7 +117,7 @@ export function AgentHistory({ agentId }: { agentId: number }) {
         ) : (
           <ol>
             {items.map((item, index) => (
-              <HistoryRow
+              <TimelineRow
                 key={`${item.kind}-${item.event_id ?? index}-${item.at}`}
                 item={item}
                 last={index === items.length - 1}

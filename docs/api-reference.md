@@ -48,6 +48,12 @@ code_anchor: [backend/app]
 | POST | `/my/agents` | 在我的号下建 agent（归属当前用户；mandate 缺省取 `settings.default_*`） |
 | GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`）；不是自己的返回 **404**（防枚举） |
 | GET | `/my/agents/{agent_id}/history?page=&page_size=` | 历史时间线：`run_record` ∪ 相关 `event`（`UNION ALL` 在 SQL 里排序分页，时间倒序）；别人的 agent **404**。口径见 `my-agent.md` §3 |
+| PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / mandate 五项（局部更新，只改传了的字段）；别人的 agent **404** |
+| POST | `/my/agents/{agent_id}/status` | 启停用 `{status: active\|paused}`：**paused = 不再被唤醒**（唤醒事件留在队列，恢复后补送），不动持仓与凭据；传 `disabled` → 400（删除走 `DELETE`）。见 `my-agent.md` §7 |
+| GET | `/my/agents/{agent_id}/events?page=&page_size=&category=` | 事件时间线（关于它的 ∪ 投递给它的）；`category` ∈ `trade/market/risk/plan/memory/system`，非法值 400 |
+| GET | `/my/agents/{agent_id}/actions?page=&page_size=` | 每轮执行：唤醒源、耗时、结果、token + 该轮时间窗内落库的 `note/plan/agenda` 产出 |
+| GET | `/my/agents/{agent_id}/notes?page=&page_size=` | 日记（`note` 表时间倒序分页，字段同 `ListNotes` 工具） |
+| GET | `/my/agents/{agent_id}/memory` | 记忆快照：`desk` + 活着的 `plan` + 待办 `agenda_item` + `notes.count`（空 agent 返回空值，不编造） |
 | GET | `/my/agents/{agent_id}/connect` | 接入总览：`base_url`、`urls{install_md, skill_md, stream}`、`mcp_config`（apikey 占位）、`onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |

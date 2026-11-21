@@ -21,6 +21,15 @@ code_anchor: []
 - 回归：新增 `backend/tests/test_room_turn_routing.py` 6 例——batch_id 解析、群聊轮只进对应群且不写单聊、单聊轮不变、重复 `done` + listener 回灌不重复（同 message id、`deduped=true`）、agent 被移出房间退回单聊、房间已解散退回单聊。
 - 验证：`pytest` 584 passed、`ruff check app tests` 干净、`npm run build` 通过；`pytest tests/test_room_turn_routing.py -q` 6 passed。
 
+### ✅ 已落地：我的 Agent（管理 / 事件 / 行动 / 日记 / 记忆）（2026-11-22）
+
+- 背景：上一片只读骨架只有「历史」一个出口，owner 想看的是五件事——改它的边界、它被什么打扰、它每轮干了什么、它写下的判断、它现在记得什么。查清后落到现有表，不造新表（`docs/my-agent.md` §4 映射表）。
+- 后端读接口：`GET /my/agents/{id}/{events,actions,notes}`（分页，`fact.pagination` 的 `total` 走 SQL `count(*)`）与 `/memory`（快照）。事件沿用历史的 event 口径并可 `category` 过滤（`system` 作兜底走排除）；行动 = `run_record` + 唤醒源事件 + 该轮时间窗 `[started_at, ended_at]` 内落库的 `note/plan/agenda`；日记 = `note`；记忆 = `desk` + 活着的 `plan` + 未结 `agenda_item` + `notes.count`。新增 `agent/domain/feed.py`（Port）、`agent/application/feed.py`（用例）、`agent/infrastructure/feed_repository.py`（adapter），`AgentRepositoryPort` 补 `page_notes/count_notes`。
+- 启停用：`POST /my/agents/{id}/status` 只开 `active ↔ paused`，`disabled` 直接 400（那是 `DELETE` 的终态）。`paused` 的语义收敛到一处——唤醒投递口 `shared/events/api/routes.py` 的 `_awake`，`claim_wakes` 直接返回空、SSE 不推；事件留在 `wake_queue` 不丢，恢复后补送。持仓、凭据、记忆、比赛报名一概不动。每次变更发 `agent.status_changed`（P1）+ 审计 `my.agent.status`。
+- 前端：`AgentDetailPage` 拆成六个 Tab（概览 / 管理 / 事件 / 行动 / 日记 / 记忆），事件与行动复用历史同一条时间线渲染；列表卡加状态开关（乐观更新 + 失败回滚）。空态只说一句、不解释产品。
+- 验证：`pytest` 595 passed、`ruff check app tests` 干净、`tsc -b` + `npm run build` 通过、`python scripts/check_docs.py` 0 error 0 warning。新增 `backend/tests/test_my_agent_workspace.py`（17 条：越权写 404、未登录 401、暂停幂等、`disabled` 被拒、分页 total、category 过滤与非法值 400、记忆只取活着部分）。
+- 取舍：工具调用明细拿不到（`run_record` 无工具字段、`conversation_event` 未按 agent 归档），写进 `docs/my-agent.md` §5 而不是编一个字段；「行动」的产出归属用运行时间窗而不是外键，因为 chat 轮的 `batch_id` 在唤醒轮不存在。
+
 ### ✅ 已落地：后台 Agent 管理（只读）（2026-11-22）
 
 - 背景：后台占位页里「Agent 管理」是运营最缺的一页——没有它，agent 的 mandate、唤醒、记忆、审计只能翻库。本片只做读，写操作（冻结 / 改 mandate / revoke / 重签 key）留下一片。

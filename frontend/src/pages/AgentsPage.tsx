@@ -1,5 +1,14 @@
 import { useMemo, useState } from "react";
-import { Bot, ChevronLeft, ChevronRight, Clock, Plus, Wallet } from "lucide-react";
+import {
+  Bot,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Pause,
+  Play,
+  Plus,
+  Wallet,
+} from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
@@ -28,6 +37,7 @@ import {
   useCreateMyAgent,
   useMyAgents,
   useSelectedAgent,
+  useSetAgentStatus,
 } from "@/lib/user-queries";
 import { engineLabel, type MyAgent } from "@/lib/user-auth";
 
@@ -112,6 +122,33 @@ function CreateAgentDialog() {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** 列表页的状态开关：乐观切换，失败自动回滚（图标按钮，卡上不多一行字）。 */
+function StatusToggle({ agent }: { agent: MyAgent }) {
+  const mutation = useSetAgentStatus(agent.agent_id);
+  if (agent.status === "disabled") return null;
+  const paused = agent.status === "paused";
+  return (
+    <Button
+      size="icon"
+      variant="ghost"
+      className="size-8 shrink-0"
+      title={paused ? "恢复唤醒" : "暂停唤醒"}
+      aria-label={paused ? "恢复唤醒" : "暂停唤醒"}
+      disabled={mutation.isPending}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        mutation.mutate({
+          agentId: agent.agent_id,
+          status: paused ? "active" : "paused",
+        });
+      }}
+    >
+      {paused ? <Play className="size-4" /> : <Pause className="size-4" />}
+    </Button>
   );
 }
 
@@ -212,6 +249,7 @@ function AgentRow({
               切换
             </Button>
           ) : null}
+          <StatusToggle agent={agent} />
           <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
         </CardContent>
       </Card>

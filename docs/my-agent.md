@@ -16,22 +16,29 @@ code_anchor: []
 
 | 路由 | 视图 | 说明 |
 |---|---|---|
-| `/me/agents` | 列表 | 一个 agent 一张卡：名称、状态、auto_level、引擎、在线点、绑定的股票账户与合计权益、最近活跃。底部是后端分页条 |
-| `/me/agents/:agentId` | 详情 | 头部（名称 / 状态 / 引擎 / listener 版本 / 角色 / 本金）→ 接入卡片 → 权限（mandate 四项）→ 绑定的股票账户 → **历史记录**（时间线 + 分页） |
+| `/me/agents` | 列表 | 一个 agent 一张卡：名称、状态、auto_level、引擎、在线点、绑定的股票账户与合计权益、最近活跃、状态切换。底部是后端分页条 |
+| `/me/agents/:agentId` | 详情 | 头部（名称 / 状态 / 引擎 / listener 版本 / 角色 / 本金）→ 分区 Tab：**概览**（接入卡片 / 权限 / 股票账户 / 最近历史）/ **管理** / **事件** / **行动** / **日记** / **记忆** |
 
 空态：列表没有任何 agent 时只给「还没有 agent」+ 新建按钮；详情找不到时给「找不到这个 agent（可能已经删了）」+ 回列表。两者都不报错。
 
 ## 2. 接口契约
 
-三个 GET 都在 `backend/app/identity/api/user_routes.py`（`/my/*` 是用户 JWT 通道），
-历史聚合的用例与适配器在 `backend/app/agent/`（`domain/history.py`、`application/history.py`、
-`infrastructure/history_repository.py`）——`/my/agents` 这个名字属于 identity，历史属于 agent 领域。
+接口都在 `backend/app/identity/api/user_routes.py`（`/my/*` 是用户 JWT 通道），
+历史 / 事件 / 行动 / 日记 / 记忆的用例与适配器在 `backend/app/agent/`
+（`domain/{history,feed}.py`、`application/{history,feed}.py`、`infrastructure/`）——`/my/agents` 这个名字属于 identity，
+这些视图属于 agent 领域。
 
 | 方法 | 路径 | 参数 | 返回 |
 |---|---|---|---|
 | GET | `/api/v1/my/agents` | `page`（≥1，默认 1）、`page_size`（1–200，默认 50） | `{items, count, pagination}` + 每项在线状态 |
 | GET | `/api/v1/my/agents/{id}` | — | agent 基础字段 + `online/last_seen_at/...` + `history_summary{total, latest_at}` |
+| PATCH | `/api/v1/my/agents/{id}` | 任意子集：`name` / `role` / mandate 五项 | 改后的 agent（`agent_payload`） |
+| POST | `/api/v1/my/agents/{id}/status` | `{status: "active" \| "paused"}` | 改后的 agent（§7） |
 | GET | `/api/v1/my/agents/{id}/history` | `page`、`page_size` | `{items, count, pagination}`，条目见 §3 |
+| GET | `/api/v1/my/agents/{id}/events` | `page`、`page_size`、`category`（可选） | 事件条目（与历史里的 `kind=event` 同构） |
+| GET | `/api/v1/my/agents/{id}/actions` | `page`、`page_size` | 每轮执行 + 唤醒源 + 该轮产出（§8） |
+| GET | `/api/v1/my/agents/{id}/notes` | `page`、`page_size` | 日记（`note`）条目 |
+| GET | `/api/v1/my/agents/{id}/memory` | — | 记忆快照（立场 / 活着的计划 / 待办议程 / 笔记数） |
 
 分页走全局内核 `app/shared/kernel/pagination.py`：`fact.pagination = {page, page_size, total, total_pages}`，
 `total` 是 SQL 里 `count(*)` 的真值，越界页收敛到最后一页，前端不做假分页。
@@ -48,25 +55,78 @@ code_anchor: []
 条目字段：`kind / category / at / title / detail / event_id / trace_id / severity / event_type / subject / related`，
 与 `GET /agent/activity` 的条目同构（前端可复用渲染），区别是这里**分页且只按时间倒序**。
 
-## 4. 拿不到（不伪造）
+## 4. 五个视角 → 现有对象（映射表）
+
+owner 要的「管理 / 事件 / 行动 / 日记 / 记忆」，落到已有的表和用例上：
+
+| owner 的说法 | 现有对象 | 能不能给 | 落在哪 |
+|---|---|---|---|
+| **管理** | `agent.name` / `agent.role` / `mandate`（本金、单票、总仓、日亏、每日笔数）/ `agent.status` | 能（`PATCH` 已有；`status` 本次补 active↔paused） | `PATCH /my/agents/{id}`、`POST /my/agents/{id}/status` |
+| **事件** | `event`（下单成交 / 拒单 / 风控熔断 / 比赛状态 / owner 指令 / 启停用） | 能，可按 `category` 过滤 | `GET /my/agents/{id}/events` |
+| **行动** | `run_record`（一轮执行：唤醒源、耗时、结果、token）+ 该轮时间窗内落库的 `note` / `plan` / `agenda_item` | 能到这个粒度；**工具调用明细拿不到**（见 §5） | `GET /my/agents/{id}/actions` |
+| **日记** | `note`（`subject / claim / evidence / confidence / as_of`） | 能，时间倒序分页 | `GET /my/agents/{id}/notes` |
+| **记忆** | `desk`（立场 + 看板 + 未解问题 + 约束 + 上次复盘）+ 活着的 `plan` + 待办 `agenda_item` + 笔记计数 | 能（快照，不是列表） | `GET /my/agents/{id}/memory` |
+
+**没有独立的 memory / review 表**，别去造：`memory_namespace` 只是一个命名空间标识串，
+「记忆」的实体就是 desk + plan + agenda + note；「复盘」是 `agenda_item.kind='review'` 加 `desk.last_review`。
+
+## 5. 拿不到（不伪造）
 
 | 想要的口径 | 现状 | 建议 |
 |---|---|---|
-| agent 每一轮的工具调用明细（调了哪个 MCP 工具、参数、返回） | 只在 listener 本地日志与 `agent_conversation_events` 的 progress 里，**未按 agent 归档** | 需要时给 `conversation_event` 加 agent 维度索引并暴露 `GET /my/agents/{id}/turns` |
+| agent 每一轮的工具调用明细（调了哪个 MCP 工具、参数、返回） | 只在 listener 本地日志与 `agent_conversation_events` 的 progress 里，**未按 agent 归档**；`run_record` 没有工具字段 | 需要时给 `conversation_event` 加 agent 维度索引并暴露 `GET /my/agents/{id}/turns` |
 | 逐笔成交 / 流水 | 在 `trading` 领域（交割单、资金流水），**与 agent 无直接外键**，只能经绑定的账户反查 | 以账户维度展示（详情页已链到 `/me/accounts/{id}`），不要在这里造一份 |
 | 当前持仓 | 是**状态**不是历史，走 `/my/agents/{id}/accounts`（每项带 `market_value` / `equity`） | — |
 | 参与的比赛 | `contest_entry.agent_id` 有，但没有「按 agent 查比赛」的读接口 | 需要时补 `GET /my/agents/{id}/contests` |
-| 笔记 / 计划 / 议程 | 有，但它们是**独立生命周期**，走 `GET /agent/activity` | 历史时间线不混入，避免同一条内容出现两次 |
+| 独立的历史时间线里混入笔记 / 计划 / 议程 | 它们是**独立生命周期**，且 `run_record → chat 轮` 没有稳定的关联键 | 已按 owner 要的五个视角拆成独立接口；`history` 只留运行账 + 事件，避免同一条内容出现两次 |
 
-## 5. 权限语义（第一优先级）
+## 6. 权限语义（第一优先级）
 
-- 过滤在 SQL 层：`owner_user_id = <当前 user.id>`（列表 / 分页计数）与 `owner_user_id = ? AND id = ?`（详情 / 历史前置校验）。
+- 过滤在 SQL 层：`owner_user_id = <当前 user.id>`（列表 / 分页计数）与 `owner_user_id = ? AND id = ?`（详情 / 各视图前置校验）。
 - **别人的 agent 一律 404 `agent.not_owned`**，不是 403 —— 403 等于告诉对方「这个 id 存在」。
+  写操作也一样：`SetMyAgentStatus` 在用例里先按 owner 取，取不到就 404，没有「按 id 直接写」的入口。
 - 未登录 401 `auth.missing_token`（`require_user` 在解 JWT 前就拒）。
 - 前端不做权限判断，只负责展示；可见范围永远由后端算。
 
-## 6. 写操作
+## 7. 管理：改名 / 改边界 / 暂停唤醒
 
-本次只复用已有的 `PATCH /my/agents/{id}`（改名 / 角色 / mandate 边界）与 `POST /my/agents/{id}/unbind`、
-`DELETE /my/agents/{id}`（软删）。**没有新增**「启停用」之类会改变 agent 运行状态的写接口：
-状态流转归 `system` / `competition` 领域管，用户端擅自改会让唤醒、风控、比赛三处口径打架。
+- `PATCH /my/agents/{id}`（已有）：`name`、`role`、mandate 五项，**局部更新**（只改传了的字段）。改完 agent 下次唤醒读到新边界，不用重启。
+- `POST /my/agents/{id}/status`（本次新增）：只允许 `active ↔ paused`。
+  - **`paused` 的语义是「不再被唤醒」**：`POST /wakes/claim` 与 SSE `GET /agent/events/stream` 两侧都按 `agent.status` 过滤，
+    事件留在 `wake_queue` 里不丢，恢复后照常补送（at-least-once 不破）。
+  - 暂停**不动**账号、持仓、凭据、记忆、笔记、计划、历史、比赛报名——暂停的是「醒来的权利」。
+  - 传 `disabled` 直接 `InvalidArgument`：`disabled` 是 `DELETE /my/agents/{id}` 的终态（吊销凭据 + 清 engine），
+    那是不可逆的删除，不是「停」。用户端不提供从这个入口进入 `disabled` 的路径。
+  - 幂等：目标状态与现状相同直接返回，不重复发事件。
+- 每次状态变更落一条 `agent.status_changed`（P1，`dedupe_key=agent.status_changed:{id}:{as_of}`）+ 一条 `audit_log`（`action=my.agent.status`）。
+
+> **为什么这次敢加暂停（§6 原来写的是「不新增启停用」）**：原来的顾虑是「状态一改，唤醒 / 风控 / 比赛三处口径打架」。
+> 现在把口径收敛到一处——唤醒投递口（`shared/events/api/routes.py` 的 `_awake`）是唯一按 `status` 放行的地方，
+> 风控与比赛不读 `status`，因此暂停不会让它们在错误的假设下运行（持仓仍在、比赛仍在，只是不长出新决策）。
+> 代价写在这里：暂停期间行情照跑，恢复时队列里可能积压多条事件，listener 会一次性看到它们——
+> 这是可接受的有损（事件不丢），不是 bug；要避免积压就保持暂停时间短。
+
+## 8. 事件 / 行动 / 日记 / 记忆的口径
+
+**事件**（`GET .../events`）：与 §3 的 `event` 分支同一条 SQL 口径（关于它的 ∪ 投递给它的），额外支持 `category`
+（`trade / market / risk / plan / memory / system`，与 `GET /agent/activity` 同一套前缀映射；`system` 是兜底类，
+实现为「排除其它所有前缀」）。非法 `category` 直接 400，不静默返回全量。
+
+**行动**（`GET .../actions`）：一条 = 一轮 `run_record`，字段与历史里的 `kind=run` 同构，另加：
+
+| 字段 | 含义 |
+|---|---|
+| `detail.trigger` / `detail.trigger_title` | 为什么醒的（唤醒队列所指的源事件） |
+| `detail.duration_ms` / `state` / `outcome` / `access` / `token_used` | 跑了多久、结果、通道、消耗 |
+| `outputs[]` | 这一轮时间窗内落库的 `note` / `plan` / `agenda_item`（`kind/id/title/at`），空就是空数组，不补 |
+
+时间窗：`[started_at, ended_at]`；没收尾的运行取到下一轮开始（最后一轮取到当前时间），
+因此一条产出只会挂到一轮上，不会重复计数。
+
+**日记**（`GET .../notes`）：`note` 表时间倒序分页，字段与 `ListNotes` 工具一致
+（`note_id / subject / claim / evidence / confidence / as_of / created_at`）。
+
+**记忆**（`GET .../memory`）：当前快照，只取「还活着」的部分——`desk` 全量、
+`plan` 里 `draft/active/triggered`、`agenda_item` 里 `pending/due`、`notes.count`。
+空 agent 返回空字符串 / 空数组 / 0 条，**不编造一条「尚无记忆」的假记录**。
+

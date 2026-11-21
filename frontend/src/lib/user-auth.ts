@@ -157,6 +157,125 @@ export function fetchAgentHistory(agentId: number, page = 1, pageSize = 20) {
   });
 }
 
+// -- 事件 / 行动 / 日记 / 记忆（详情页后四个分区） ----------------------------
+// 事件条目与 `AgentHistoryItem` 同构（都是 `event_item` 的输出），行动条目是 run 条目 + 产出。
+
+export interface AgentEventFact {
+  items: AgentHistoryItem[];
+  count: number;
+  pagination: PaginationMeta;
+  category: string | null;
+}
+
+/** agent 分类（与后端 `activity.py` 的前缀映射一致；`system` 是兜底类）。 */
+export const AGENT_EVENT_CATEGORIES = [
+  { value: "trade", label: "交易" },
+  { value: "market", label: "行情" },
+  { value: "risk", label: "风控" },
+  { value: "plan", label: "计划" },
+  { value: "memory", label: "记忆" },
+  { value: "system", label: "系统" },
+] as const;
+
+export function fetchAgentEvents(
+  agentId: number,
+  page = 1,
+  pageSize = 20,
+  category?: string | null
+) {
+  return apiGet<AgentEventFact>(`/my/agents/${agentId}/events`, {
+    page,
+    page_size: pageSize,
+    ...(category ? { category } : {}),
+  });
+}
+
+/** 该轮落库的产出（笔记 / 计划 / 议程）——没有就是空数组，不补默认值。 */
+export interface AgentActionOutput {
+  kind: "note" | "plan" | "agenda";
+  id: number | string;
+  title: string;
+  at: string;
+}
+
+export interface AgentActionItem extends AgentHistoryItem {
+  outputs: AgentActionOutput[];
+  output_count: number;
+}
+
+export interface AgentActionFact {
+  items: AgentActionItem[];
+  count: number;
+  pagination: PaginationMeta;
+}
+
+export function fetchAgentActions(agentId: number, page = 1, pageSize = 20) {
+  return apiGet<AgentActionFact>(`/my/agents/${agentId}/actions`, {
+    page,
+    page_size: pageSize,
+  });
+}
+
+/** 一条日记 = 一条 `note`（判断留痕），字段与 `ListNotes` 工具同形。 */
+export interface AgentNoteItem {
+  note_id: number;
+  subject: string;
+  claim: string;
+  evidence: string;
+  confidence: number;
+  as_of: string;
+  created_at: string;
+}
+
+export interface AgentNoteFact {
+  items: AgentNoteItem[];
+  count: number;
+  pagination: PaginationMeta;
+}
+
+export function fetchAgentNotes(agentId: number, page = 1, pageSize = 20) {
+  return apiGet<AgentNoteFact>(`/my/agents/${agentId}/notes`, {
+    page,
+    page_size: pageSize,
+  });
+}
+
+/** 记忆快照：只含「还活着」的部分（立场 / 未收尾计划 / 未结议程 / 笔记数）。 */
+export interface AgentMemory {
+  desk: {
+    thesis: string;
+    watchlist: string[];
+    open_questions: string[];
+    constraints: Record<string, unknown>;
+    last_review: string | null;
+    updated_at: string | null;
+  };
+  plans: {
+    plan_id: string;
+    thesis: string;
+    status: string;
+    expiry: string | null;
+    triggers: unknown;
+  }[];
+  agenda: {
+    agenda_id: number;
+    kind: string;
+    question: string;
+    due_at: string | null;
+    status: string;
+  }[];
+  notes: { count: number };
+}
+
+export function fetchAgentMemory(agentId: number) {
+  return apiGet<AgentMemory>(`/my/agents/${agentId}/memory`);
+}
+
+/** 启停用：`paused` = 不再被唤醒（唤醒事件留在队列，恢复后补送），不动持仓与凭据。 */
+export function setMyAgentStatus(agentId: number, status: "active" | "paused") {
+  return apiPost<MyAgent>(`/my/agents/${agentId}/status`, { status });
+}
+
 export function createMyAgent(input: {
   name: string;
   role?: string;

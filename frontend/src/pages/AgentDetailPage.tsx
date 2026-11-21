@@ -3,9 +3,11 @@ import {
   AlertTriangle,
   ChevronLeft,
   Link2,
-  MoreHorizontal,
+  Pause,
   Pencil,
+  Play,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   Unlink,
@@ -14,6 +16,12 @@ import {
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { AgentConnectCard } from "@/components/agents/agent-connect-card";
+import {
+  AgentActions,
+  AgentEvents,
+  AgentMemory,
+  AgentNotes,
+} from "@/components/agents/agent-feed";
 import { AgentHistory } from "@/components/agents/agent-history";
 import {
   BindEngineDialog,
@@ -28,14 +36,8 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Tooltip,
   TooltipContent,
@@ -44,7 +46,7 @@ import {
 } from "@/components/ui/tooltip";
 import { useAgentAccounts } from "@/lib/account-queries";
 import { formatAmount } from "@/lib/format";
-import { useMyAgent } from "@/lib/user-queries";
+import { useMyAgent, useSetAgentStatus } from "@/lib/user-queries";
 import { engineLabel } from "@/lib/user-auth";
 
 const STATUS_LABEL: Record<string, string> = {
@@ -180,112 +182,199 @@ export function AgentDetailPage() {
             <Link2 className="mr-1 size-4" />
             {agent.engine ? "换引擎" : "绑定引擎"}
           </Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon" aria-label="更多 agent 操作">
-                <MoreHorizontal className="size-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={() => setDialog("unbind")}>
-                <Unlink className="mr-2 size-4" />
-                解绑引擎（保留记忆）
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                className="text-destructive focus:text-destructive"
-                onSelect={() => setDialog("delete")}
-              >
-                <Trash2 className="mr-2 size-4" />
-                删除 agent
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
         </div>
       </div>
 
-      <AgentConnectCard agentId={id} agentName={agent.name} />
+      <Tabs defaultValue="overview" className="space-y-3">
+        <TabsList className="h-auto w-full flex-wrap justify-start gap-1">
+          <TabsTrigger value="overview">概览</TabsTrigger>
+          <TabsTrigger value="manage">管理</TabsTrigger>
+          <TabsTrigger value="events">事件</TabsTrigger>
+          <TabsTrigger value="actions">行动</TabsTrigger>
+          <TabsTrigger value="notes">日记</TabsTrigger>
+          <TabsTrigger value="memory">记忆</TabsTrigger>
+        </TabsList>
 
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="flex items-center gap-1.5 text-sm">
-            <ShieldCheck className="size-4 text-muted-foreground" />
-            权限
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
-          <div>
-            <div className="text-[11px] text-muted-foreground">单票上限</div>
-            <div className="tabular-nums">
-              {(agent.mandate.max_position_pct * 100).toFixed(0)}%
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">总仓上限</div>
-            <div className="tabular-nums">
-              {(agent.mandate.max_gross_pct * 100).toFixed(0)}%
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">日亏熔断</div>
-            <div className="tabular-nums">
-              {(agent.mandate.max_daily_loss_pct * 100).toFixed(1)}%
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">每日交易笔数</div>
-            <div className="tabular-nums">{agent.mandate.max_trades_per_day}</div>
-          </div>
-        </CardContent>
-      </Card>
+        <TabsContent value="overview" className="space-y-4">
+          <AgentConnectCard agentId={id} agentName={agent.name} />
 
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm">绑定的股票账户</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-1.5">
-          {bindings.isLoading ? (
-            <Skeleton className="h-14 w-full" />
-          ) : rows.length === 0 ? (
-            <p className="py-3 text-sm text-muted-foreground">
-              还没绑账户，下不了单。
-            </p>
-          ) : (
-            rows.map((row) => (
-              <div
-                key={row.account_id}
-                className="flex flex-wrap items-center gap-2 rounded-md border p-2"
-              >
-                <Link
-                  to={`/me/accounts/${row.account_id}`}
-                  className="flex min-w-0 flex-1 items-center gap-2 text-sm hover:underline"
-                >
-                  <Wallet className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="truncate">{row.name}</span>
-                  {row.is_default ? (
-                    <Badge variant="secondary" className="text-[10px] font-normal">
-                      默认
-                    </Badge>
-                  ) : null}
-                </Link>
-                <span className="text-xs tabular-nums text-muted-foreground">
-                  ¥{formatAmount(row.equity ?? row.cash)}
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                <ShieldCheck className="size-4 text-muted-foreground" />
+                权限
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
+              <div>
+                <div className="text-[11px] text-muted-foreground">单票上限</div>
+                <div className="tabular-nums">
+                  {(agent.mandate.max_position_pct * 100).toFixed(0)}%
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-muted-foreground">总仓上限</div>
+                <div className="tabular-nums">
+                  {(agent.mandate.max_gross_pct * 100).toFixed(0)}%
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-muted-foreground">日亏熔断</div>
+                <div className="tabular-nums">
+                  {(agent.mandate.max_daily_loss_pct * 100).toFixed(1)}%
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-muted-foreground">每日交易笔数</div>
+                <div className="tabular-nums">{agent.mandate.max_trades_per_day}</div>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm">绑定的股票账户</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-1.5">
+              {bindings.isLoading ? (
+                <Skeleton className="h-14 w-full" />
+              ) : rows.length === 0 ? (
+                <p className="py-3 text-sm text-muted-foreground">
+                  还没绑账户，下不了单。
+                </p>
+              ) : (
+                rows.map((row) => (
+                  <div
+                    key={row.account_id}
+                    className="flex flex-wrap items-center gap-2 rounded-md border p-2"
+                  >
+                    <Link
+                      to={`/me/accounts/${row.account_id}`}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-sm hover:underline"
+                    >
+                      <Wallet className="size-4 shrink-0 text-muted-foreground" />
+                      <span className="truncate">{row.name}</span>
+                      {row.is_default ? (
+                        <Badge variant="secondary" className="text-[10px] font-normal">
+                          默认
+                        </Badge>
+                      ) : null}
+                    </Link>
+                    <span className="text-xs tabular-nums text-muted-foreground">
+                      ¥{formatAmount(row.equity ?? row.cash)}
+                    </span>
+                  </div>
+                ))
+              )}
+              {bindings.data && rows.length > 0 ? (
+                <div className="flex items-center justify-between border-t pt-2 text-[11px] text-muted-foreground">
+                  <span>合计</span>
+                  <span className="tabular-nums">
+                    ¥{formatAmount(rows.reduce((s, r) => s + (r.equity ?? 0), 0))}
+                  </span>
+                </div>
+              ) : null}
+            </CardContent>
+          </Card>
+
+          <AgentHistory agentId={id} />
+        </TabsContent>
+
+        <TabsContent value="manage" className="space-y-4">
+          <AgentStatusCard agentId={agent.agent_id} status={agent.status} />
+
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                <ShieldCheck className="size-4 text-muted-foreground" />
+                边界
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
+                <div>
+                  <div className="text-[11px] text-muted-foreground">本金（元）</div>
+                  <div className="tabular-nums">
+                    {formatAmount(agent.mandate.capital)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">单票上限</div>
+                  <div className="tabular-nums">
+                    {(agent.mandate.max_position_pct * 100).toFixed(0)}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">总仓上限</div>
+                  <div className="tabular-nums">
+                    {(agent.mandate.max_gross_pct * 100).toFixed(0)}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">日亏熔断</div>
+                  <div className="tabular-nums">
+                    {(agent.mandate.max_daily_loss_pct * 100).toFixed(1)}%
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-sm">
+                <span className="text-[11px] text-muted-foreground">每日交易笔数</span>
+                <span className="tabular-nums">
+                  {agent.mandate.max_trades_per_day}
                 </span>
               </div>
-            ))
-          )}
-          {bindings.data && rows.length > 0 ? (
-            <div className="flex items-center justify-between border-t pt-2 text-[11px] text-muted-foreground">
-              <span>合计</span>
-              <span className="tabular-nums">
-                ¥{formatAmount(rows.reduce((s, r) => s + (r.equity ?? 0), 0))}
-              </span>
-            </div>
-          ) : null}
-        </CardContent>
-      </Card>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setDialog("edit")}
+              >
+                <Pencil className="mr-1 size-4" />
+                改名字与边界
+              </Button>
+            </CardContent>
+          </Card>
 
-      <AgentHistory agentId={id} />
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                <ShieldAlert className="size-4 text-muted-foreground" />
+                危险操作
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setDialog("unbind")}
+              >
+                <Unlink className="mr-1 size-4" />
+                解绑引擎（保留记忆）
+              </Button>
+              <Button
+                size="sm"
+                variant="destructive"
+                onClick={() => setDialog("delete")}
+              >
+                <Trash2 className="mr-1 size-4" />
+                删除 agent
+              </Button>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="events">
+          <AgentEvents agentId={id} />
+        </TabsContent>
+        <TabsContent value="actions">
+          <AgentActions agentId={id} />
+        </TabsContent>
+        <TabsContent value="notes">
+          <AgentNotes agentId={id} />
+        </TabsContent>
+        <TabsContent value="memory">
+          <AgentMemory agentId={id} />
+        </TabsContent>
+      </Tabs>
 
       {dialog === "edit" ? (
         <EditAgentDialog
@@ -313,5 +402,67 @@ export function AgentDetailPage() {
         />
       ) : null}
     </div>
+  );
+}
+
+/** 暂停 = 不再被唤醒（唤醒事件留在队列，恢复后补送），持仓与比赛照旧。 */
+function AgentStatusCard({
+  agentId,
+  status,
+}: {
+  agentId: number;
+  status: string;
+}) {
+  const mutation = useSetAgentStatus(agentId);
+  const paused = status === "paused";
+  const disabled = status === "disabled";
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm">启停用</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge
+            variant={status === "active" ? "secondary" : "outline"}
+            className="text-[10px] font-normal"
+          >
+            {STATUS_LABEL[status] ?? status}
+          </Badge>
+          {paused ? (
+            <span className="text-[11px] text-muted-foreground">
+              不再被唤醒；唤醒事件留在队列，恢复后补送，持仓与比赛照旧。
+            </span>
+          ) : null}
+          <Button
+            size="sm"
+            variant={paused ? "default" : "outline"}
+            className="ml-auto"
+            disabled={disabled || mutation.isPending}
+            onClick={() =>
+              mutation.mutate({ agentId, status: paused ? "active" : "paused" })
+            }
+          >
+            {paused ? (
+              <Play className="mr-1 size-4" />
+            ) : (
+              <Pause className="mr-1 size-4" />
+            )}
+            {mutation.isPending ? "处理中…" : paused ? "恢复唤醒" : "暂停唤醒"}
+          </Button>
+        </div>
+        {disabled ? (
+          <p className="text-[11px] text-muted-foreground">
+            已停用（删除的终态），不可再恢复。
+          </p>
+        ) : null}
+        {mutation.error ? (
+          <p className="text-[11px] text-destructive">
+            {(mutation.error as Error).message}
+          </p>
+        ) : null}
+      </CardContent>
+    </Card>
   );
 }

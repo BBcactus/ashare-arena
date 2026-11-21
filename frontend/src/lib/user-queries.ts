@@ -9,7 +9,11 @@ import { useAuthStore } from "@/lib/auth-storage";
 import {
   createMyAgent,
   deleteMyAgent,
+  fetchAgentActions,
+  fetchAgentEvents,
   fetchAgentHistory,
+  fetchAgentMemory,
+  fetchAgentNotes,
   fetchConnect,
   fetchMe,
   fetchMyAgent,
@@ -18,9 +22,11 @@ import {
   issueMyKey,
   issuePairingCode,
   revokeMyKey,
+  setMyAgentStatus,
   unbindMyAgent,
   updateMyAgent,
   type AgentEngine,
+  type AgentListFact,
   type MyAgent,
   type UpdateMyAgentInput,
 } from "@/lib/user-auth";
@@ -74,6 +80,103 @@ export function useAgentHistory(agentId: number | null, page = 1, pageSize = 20)
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
+  });
+}
+
+/** 事件时间线：只留事件（下单成交、风控拦截、比赛状态…），可按 category 过滤。 */
+export function useAgentEvents(
+  agentId: number | null,
+  page = 1,
+  pageSize = 20,
+  category?: string | null,
+) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "events", page, pageSize, category ?? ""],
+    queryFn: () => fetchAgentEvents(agentId as number, page, pageSize, category),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
+/** 行动：每轮唤醒的原因、耗时、结果，以及这一轮落库的产出。 */
+export function useAgentActions(agentId: number | null, page = 1, pageSize = 20) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "actions", page, pageSize],
+    queryFn: () => fetchAgentActions(agentId as number, page, pageSize),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
+/** 日记：agent 写下的判断（`note`），时间倒序。 */
+export function useAgentNotes(agentId: number | null, page = 1, pageSize = 20) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "notes", page, pageSize],
+    queryFn: () => fetchAgentNotes(agentId as number, page, pageSize),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
+/** 记忆快照：立场 + 未收尾计划 + 未结议程 + 笔记数。 */
+export function useAgentMemory(agentId: number | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "memory"],
+    queryFn: () => fetchAgentMemory(agentId as number),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
+/**
+ * 启停用：乐观改所有已缓存页里的 `status`，失败整页回滚再抛给调用方。
+ * 暂停不是删除——持仓、凭据、记忆都不动，只是不再被唤醒。
+ */
+export function useSetAgentStatus(agentId?: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      agentId,
+      status,
+    }: {
+      agentId: number;
+      status: "active" | "paused";
+    }) => setMyAgentStatus(agentId, status),
+    onMutate: async ({ agentId, status }) => {
+      await qc.cancelQueries({ queryKey: ["user", "agents"] });
+      const previous = qc.getQueriesData<AgentListFact>({
+        queryKey: ["user", "agents"],
+      });
+      for (const [key, data] of previous) {
+        if (!data) continue;
+        qc.setQueryData<AgentListFact>(key, {
+          ...data,
+          items: data.items.map((item) =>
+            item.agent_id === agentId ? { ...item, status } : item,
+          ),
+        });
+      }
+      return { previous };
+    },
+    onError: (_error, _variables, context) => {
+      for (const [key, data] of context?.previous ?? []) {
+        qc.setQueryData(key, data);
+      }
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["user", "agents"] });
+      if (agentId != null) {
+        void qc.invalidateQueries({ queryKey: ["user", "agent", agentId] });
+      }
+    },
   });
 }
 

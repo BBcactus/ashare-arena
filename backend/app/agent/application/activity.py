@@ -18,6 +18,7 @@ from typing import Any
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.domain.models import EventRecord, RunRecord
 from app.shared.events.domain.ports import EventStorePort
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
 from app.shared.kernel.time import now_cn, to_cn
 
@@ -76,6 +77,7 @@ _TYPE_TITLE: dict[str, str] = {
     "agent.wake_done": "唤醒收尾",
     "agent.unbound": "解绑引擎",
     "agent.deleted": "agent 删除",
+    "agent.status_changed": "暂停 / 恢复",
     "human.directive": "owner 指令",
     "system.kill_switch": "熔断",
     "system.config_changed": "配置变更",
@@ -107,6 +109,33 @@ def category_of(event_type: str) -> ActivityCategory:
         if text.startswith(prefix):
             return _PREFIX_CATEGORY[prefix]
     return ActivityCategory.SYSTEM
+
+
+def category_prefixes(category: ActivityCategory | str) -> tuple[str, ...]:
+    """分类 → 事件类型前缀（与 `category_of` 同源，别另起一套映射）。"""
+    target = ActivityCategory(str(category))
+    return tuple(prefix for prefix, item in _PREFIX_CATEGORY.items() if item == target)
+
+
+def category_filter(
+    category: str | None,
+) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+    """`?category=` → (包含前缀, 排除前缀)，None = 不过滤。
+
+    `system` 是兜底分类（没登记前缀的事件都归它），所以它走排除而不是包含；
+    非法取值抛 `InvalidArgument`，避免前端拼错时静默返回全量。
+    """
+    if category is None or not str(category).strip():
+        return None, None
+    value = str(category).strip().lower()
+    if value not in {item.value for item in ActivityCategory}:
+        raise InvalidArgument(
+            "category 只能是 trade / market / risk / plan / memory / system",
+            detail={"category": category},
+        )
+    if value == ActivityCategory.SYSTEM.value:
+        return None, tuple(_PREFIX_CATEGORY)
+    return category_prefixes(value), None
 
 
 def related(payload: dict[str, Any]) -> list[dict[str, str]]:

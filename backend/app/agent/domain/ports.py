@@ -95,6 +95,14 @@ class AgentRepositoryPort(Protocol):
         self, *, agent_id: int, subject: str | None = None, limit: int = 50
     ) -> list[Note]: ...
 
+    async def page_notes(
+        self, agent_id: int, *, offset: int, limit: int
+    ) -> tuple[list[Note], int]:
+        """`(当前页, 全量条数)`——前端「日记」分页要真 total，不做窗口内自欺。"""
+        ...
+
+    async def count_notes(self, agent_id: int) -> int: ...
+
     # -- plan -------------------------------------------------------------
 
     async def create_plan(
