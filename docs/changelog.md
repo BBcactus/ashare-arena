@@ -12,6 +12,15 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：群聊 @agent 回复落点与 @mention 可读性（2026-11-22）
+
+- 背景（owner 报的两个 bug）：① 群聊里 `@agent` 的回复没进「@ 它的那个群」；② 前端 @mention 的字色和气泡底色同色，等于看不见。
+- 根因 ①：`done` 物化路径无视轮的性质——`AppendTurnEvents` 把所有轮都写成单聊 `chat_message`，而「回复进群」只靠 listener 侧尽力 `client.room_reply(...)`（`except Exception: return None` 静默失败，旧版 listener 更没有这段调用）。于是群聊轮的答复只在单聊出现，群里一直空着。
+- 改法 ①：把落点判定收回服务端。新增 `parse_room_batch_id(batch_id)`（`app/agent/application/rooms.py`）从 `room{room_id}-{cmid}-{agent_id}` 解析房间与 agent（cmid 自带 `-` 也不误判；单聊 `turn-{cmid}` 返回 `None`）；`AppendTurnEvents` 注入 `RoomRepositoryPort`，群聊轮走 `AppendRoomAgentReply` 写 `chat_room_message` 并**跳过**单聊物化，房间已解散 / agent 已被移出时退回单聊（回复不丢、不越权写别人的群）；`api/routes.py` 的 `append_turn_events` 接上 `SqlRoomRepository`。listener 回灌保留为兜底（同 `room-agent:{batch_id}` 幂等）。
+- 根因 ②：`room-thread.tsx` 的 `MentionText` chip 是 `bg-primary/10 text-primary`，而用户气泡本身是 `bg-primary text-primary-foreground`——同一 token，对比度为零。改为 `bg-primary-foreground/25 text-primary-foreground`（亮色 primary 近黑、暗色 primary 近白，两种主题都落在气泡前景色上）。
+- 回归：新增 `backend/tests/test_room_turn_routing.py` 6 例——batch_id 解析、群聊轮只进对应群且不写单聊、单聊轮不变、重复 `done` + listener 回灌不重复（同 message id、`deduped=true`）、agent 被移出房间退回单聊、房间已解散退回单聊。
+- 验证：`pytest` 584 passed、`ruff check app tests` 干净、`npm run build` 通过；`pytest tests/test_room_turn_routing.py -q` 6 passed。
+
 ### ✅ 已落地：后台 Agent 管理（只读）（2026-11-22）
 
 - 背景：后台占位页里「Agent 管理」是运营最缺的一页——没有它，agent 的 mandate、唤醒、记忆、审计只能翻库。本片只做读，写操作（冻结 / 改 mandate / revoke / 重签 key）留下一片。

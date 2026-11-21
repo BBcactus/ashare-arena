@@ -583,7 +583,8 @@ class Listener:
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
-                # 群聊轮（payload 带 room_id）：回复同时写回房间，同一条流里可见
+                # 群聊轮（payload 带 room_id）：服务端已按 batch_id 把回复物化进房间，
+                # 这里再回灌一次只是兜底（同 dedupe_key 幂等；服务端旧版本时也有用）
                 room_id = ctx.event_payload.get("room_id")
                 if room_id:
                     await self.client.room_reply(

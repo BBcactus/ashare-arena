@@ -39,6 +39,7 @@ from app.agent.application.workspace import (
     WriteNote,
 )
 from app.agent.domain.models import AgendaKind, AgendaStatus, ChatRole, PlanStatus, WatchSource
+from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.agent.infrastructure.sql_repository import (
     SqlAgentRepository,
     SqlConversationRepository,
@@ -826,7 +827,9 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
     async with session_scope() as session:
         agent_id = identity.agent.id
         fact = await AppendTurnEvents(
-            SqlConversationRepository(session), SqlAgentRepository(session)
+            SqlConversationRepository(session),
+            SqlAgentRepository(session),
+            SqlRoomRepository(session),
         ).execute(
             agent_id=agent_id,
             batch_id=batch_id,

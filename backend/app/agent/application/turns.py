@@ -1,17 +1,27 @@
 """turn 事件流用例：listener 写、前端/agent 读，服务端不再拼消息。
 
-一次唤醒 = 一个 batch（`turn-{client_message_id}`）。listener 只把 CLI 输出映射成
-`delta/progress/done/error/reset` 五类事件写库；`done` 由服务端物化成一条
-`chat_message(agent)`，用 `(agent_id, batch_id)` 部分唯一索引保证只写一次。
+一次唤醒 = 一个 batch（单聊 `turn-{client_message_id}`、群聊 `room{id}-{cmid}-{agent}`）。
+listener 只把 CLI 输出映射成 `delta/progress/done/error/reset/...` 事件写库；
+`done` 由**服务端按 batch_id 决定这条回复落哪**：
+- 单聊 batch → 物化成一条 `chat_message(agent)`（`(agent_id, batch_id)` 唯一）；
+- 群聊 batch → 物化成 `chat_room_message(agent)`，**不写单聊**（回复属于 @ 它的那个群）。
+
+路由放在服务端而不是 listener：房间号在 batch_id 里是确定的，listener 的回灌只是
+「额外尽力一次」（同 `dedupe_key` 幂等），旧版 listener 不回灌也不会把回复丢到单聊。
 """
 from __future__ import annotations
 
+from app.agent.application.rooms import AppendRoomAgentReply, parse_room_batch_id
 from app.agent.domain.models import (
     MAX_CHAT_CHARS,
     ChatRole,
     ConversationEventKind,
 )
-from app.agent.domain.ports import AgentRepositoryPort, ConversationRepositoryPort
+from app.agent.domain.ports import (
+    AgentRepositoryPort,
+    ConversationRepositoryPort,
+    RoomRepositoryPort,
+)
 from app.shared.kernel.errors import InvalidArgument
 
 MAX_TURN_EVENTS = 200
@@ -24,10 +34,15 @@ class AppendTurnEvents:
     """listener → 平台：追加一批事件（按 source_event_id 幂等），done 时物化 agent 气泡。"""
 
     def __init__(
-        self, conversations: ConversationRepositoryPort, chat: AgentRepositoryPort
+        self,
+        conversations: ConversationRepositoryPort,
+        chat: AgentRepositoryPort,
+        rooms: RoomRepositoryPort | None = None,
     ) -> None:
         self.conversations = conversations
         self.chat = chat
+        # 群聊轮要写回房间；不传时退化为「一律当单聊」（旧调用方 / 单测）
+        self.rooms = rooms
 
     async def execute(
         self,
@@ -61,28 +76,42 @@ class AppendTurnEvents:
                     conversation_id=conversation.id, batch_id=batch_id
                 )
             text = text.strip()[:MAX_CHAT_CHARS]
-            meta: dict = {"batch_id": batch_id, "streaming": False, "done": True}
-            blocks = _collect_blocks(
-                await self.conversations.list_events(
-                    conversation_id=conversation.id, batch_id=batch_id, limit=5000
+            room_message, room_id = await self._append_room_reply(
+                agent_id=agent_id, batch_id=batch_id, text=text
+            )
+            if room_message is not None:
+                # 群聊轮：回复只落房间，绝不写进单聊（否则用户在单聊里会看到群里的回答）
+                message = {
+                    "id": room_message["id"],
+                    "batch_id": batch_id,
+                    "room_id": room_id,
+                    "content": room_message["content"],
+                    "blocks": [],
+                    "created_at": room_message.get("created_at"),
+                }
+            else:
+                meta: dict = {"batch_id": batch_id, "streaming": False, "done": True}
+                blocks = _collect_blocks(
+                    await self.conversations.list_events(
+                        conversation_id=conversation.id, batch_id=batch_id, limit=5000
+                    )
                 )
-            )
-            if blocks:
-                meta["blocks"] = blocks
-            row, _created = await self.chat.ensure_chat_message(
-                agent_id=agent_id,
-                role=ChatRole.AGENT,
-                content=text,
-                batch_id=batch_id,
-                meta=meta,
-            )
-            message = {
-                "id": row.id,
-                "batch_id": batch_id,
-                "content": row.content,
-                "blocks": blocks,
-                "created_at": row.created_at.isoformat() if row.created_at else None,
-            }
+                if blocks:
+                    meta["blocks"] = blocks
+                row, _created = await self.chat.ensure_chat_message(
+                    agent_id=agent_id,
+                    role=ChatRole.AGENT,
+                    content=text,
+                    batch_id=batch_id,
+                    meta=meta,
+                )
+                message = {
+                    "id": row.id,
+                    "batch_id": batch_id,
+                    "content": row.content,
+                    "blocks": blocks,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
 
         return {
             "conversation_id": conversation.id,
@@ -91,6 +120,28 @@ class AppendTurnEvents:
             "count": len(stored),
             "message": message,
         }
+
+    async def _append_room_reply(
+        self, *, agent_id: int, batch_id: str, text: str
+    ) -> tuple[dict | None, int | None]:
+        """群聊轮：把回复写回 batch 指定的房间；不是群聊轮或房间已不可写则返回 `(None, None)`。
+
+        房间被解散 / agent 被移出成员时退回单聊物化——回复不能凭空丢掉。
+        """
+        parsed = parse_room_batch_id(batch_id)
+        if not text or parsed is None or self.rooms is None:
+            return None, None
+        room_id, _agent = parsed
+        room = await self.rooms.get_room(room_id=room_id)
+        if room is None or room.archived_at is not None or agent_id not in room.agent_ids:
+            return None, None
+        fact = await AppendRoomAgentReply(self.rooms).execute(
+            room_id=room_id,
+            agent_id=agent_id,
+            content=text,
+            batch_id=batch_id,
+        )
+        return fact["message"], room_id
 
 
 class ListTurnEvents:

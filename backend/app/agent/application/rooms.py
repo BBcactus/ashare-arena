@@ -51,6 +51,30 @@ def room_batch_id(room_id: int, agent_id: int, client_message_id: str) -> str:
     return f"room{room_id}-{client_message_id}-{agent_id}"
 
 
+#: 群聊轮 batch_id 的前缀（`room_batch_id` 生成），服务端据此把回复写回房间
+ROOM_BATCH_PREFIX = "room"
+
+
+def parse_room_batch_id(batch_id: str) -> tuple[int, int] | None:
+    """从 `room{room_id}-{client_message_id}-{agent_id}` 里解析 `(room_id, agent_id)`。
+
+    `client_message_id` 由前端生成，可能自带 `-`，所以房间号只取开头的数字、
+    agent_id 只取末尾一段，中间整段原样还给 client_message_id（不需要它）。
+    不是群聊轮（如单聊 `turn-{cmid}`）返回 `None`。
+    """
+    raw = (batch_id or "").strip()
+    if not raw.startswith(ROOM_BATCH_PREFIX):
+        return None
+    rest = raw[len(ROOM_BATCH_PREFIX) :]
+    head, sep, tail = rest.partition("-")
+    if not sep or not head.isdigit():
+        return None
+    _middle, sep2, agent_part = tail.rpartition("-")
+    if not sep2 or not agent_part.isdigit():
+        return None
+    return int(head), int(agent_part)
+
+
 def parse_mentions(text: str, agent_names: dict[int, str]) -> list[int]:
     """解析 @ 提及：`@all` 全房，否则按 agent 名最长匹配。
 

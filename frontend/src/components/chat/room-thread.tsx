@@ -53,7 +53,7 @@ function MentionText({ text, names }: { text: string; names: Map<number, string>
         part.startsWith("@") ? (
           <span
             key={index}
-            className="rounded bg-primary/10 px-1 py-0.5 text-primary"
+            className="rounded bg-primary-foreground/25 px-1 py-0.5 text-primary-foreground"
           >
             {part}
           </span>

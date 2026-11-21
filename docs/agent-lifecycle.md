@@ -2,7 +2,7 @@
 title: Agent 生命周期
 aliases: [Agent Lifecycle, 生命周期]
 status: stable
-updated: 2026-11-21
+updated: 2026-11-22
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent]
 ---
@@ -134,7 +134,7 @@ reset → (delta|progress)* → done | error | cancelled
 | 成员 | `chat_room_member(room_id, agent_id, role, joined_at)`，主键 `(room_id, agent_id)`；用户恒为房主，不入表 |
 | 消息 | 独立表 `chat_room_message(id, room_id, sender_type, sender_id, content, meta jsonb, created_at)`；`meta.dedupe_key` 做幂等（不回写 `agent_conversation`，避免和私聊轮次混流） |
 | 唤醒 | `@名字` / `@all` → 每个命中 agent 一条 `human.directive`（payload 带 `room_id / room_name / members / message_id / content / room_context / batch_id`，`origin="human:room"` → full 权限），`dedupe_key=room-directive:{message_id}:{agent_id}` |
-| 回灌 | listener 一轮结束 `client.room_reply(room_id, text, batch_id)` → `POST /agent/rooms/{id}/messages`，`dedupe_key=room-agent:{batch_id}`（同轮重试只留一条） |
+| 回灌 | 服务端在 `done` 时按 `batch_id` 前缀决定落点：`room{room_id}-{cmid}-{agent_id}`（`parse_room_batch_id`）→ 写 `chat_room_message` 且**不写**单聊 `chat_message`；`turn-{cmid}` → 写单聊。房间已解散或 agent 已被移出时退回单聊，回复不丢。`dedupe_key=room-agent:{batch_id}`（同轮重试只留一条）；listener 的 `client.room_reply(room_id, text, batch_id)` → `POST /agent/rooms/{id}/messages` 退为兜底（服务端旧版本 / 回灌失败时仍能进群） |
 | 上下文 | 每个 agent 只拿最近 `ROOM_CONTEXT_MESSAGES=10` 条公共消息，`{who, you, content}` 三元组；listener 从 `event_payload` 直接读到，无需额外工具 |
 | 安装文档 | `GET /install.md?cli=claude\|codex\|qwen\|dsh\|opencode`（未知值退化为 claude），按引擎给不同的 MCP 配置形态与 `--cli` 启动命令 |
 
@@ -189,7 +189,7 @@ reset → (delta|progress)* → done | error | cancelled
 - 领域：`RoomSender`、`ChatRoom`、`RoomMessage`、`RoomRepositoryPort`（`create_room / list_rooms / get_room / add_members / list_messages / recent_messages / append_message / find_message_by_dedupe`）；常量 `MAX_ROOM_MEMBERS=8`、`ROOM_CONTEXT_MESSAGES=10`、`MAX_ROOM_CHARS=2000`。
 - 应用 `app/agent/application/rooms.py`：`parse_mentions`（`@all` 归一 + 名字最长匹配，`@阿戊` 不会吃掉 `@阿戊2`）、`room_batch_id(room_id, agent_id, cmid)`；`CreateRoom`（只允许自己名下的 agent，越权 `room.agent_not_found`）、`ListRooms`、`ListRoomMessages`、`SendRoomMessage`（同 `client_message_id` 重发回 `deduped=true` 且不重复唤醒）、`AppendRoomAgentReply`（同 `batch_id` 幂等）。
 - 端点：`GET/POST /api/v1/rooms`、`GET/POST /api/v1/rooms/{id}/messages`（用户 JWT）、`POST /api/v1/agent/rooms/{id}/messages`（agent 凭证，必须是自己所在房间，否则 `room.not_found`）。
-- listener：`client.room_reply()`；daemon 在 `writer.done()` 之后按 `ctx.event_payload.room_id` 自动回灌（不需要 agent 额外调用工具）。
+- listener：`client.room_reply()`；daemon 在 `writer.done()` 之后按 `ctx.event_payload.room_id` 自动回灌（不需要 agent 额外调用工具）。主路径在服务端：`AppendTurnEvents` 用 `parse_room_batch_id` 认出群聊轮并直接写房间（listener 回灌只在服务端是旧版本时兜底，同 `dedupe_key` 幂等）。
 - install 文档：`app/identity/api/install_docs.py` 的 `render_install_md(base, engine)`，claude/qwen 给 `mcpServers` JSON、codex 给 `codex mcp add` + TOML 参考、dsh/opencode 给通用 JSON 说明；四步流程含群聊说明。
 - 前端：`lib/room-types.ts` + `lib/room-queries.ts`（房间 3s 轮询、建房间、发消息）、`components/chat/room-panel.tsx`（房间切换 / 建房间对话框 / 消息流 / 「提醒谁」按钮插 `@名字` / `@all` / Ctrl+Enter 发送）；`ChatPage` 加「群聊」Tab（切到群聊时隐藏单聊输入栏）。
 - 未做：单聊/群聊消息互相迁移、房间内 agent 之间自动接话（目前必须被 `@`）、房间改名与踢人。
