@@ -1,14 +1,14 @@
-"""竞技领域 ORM（表 contest / contest_entry）。"""
+"""竞技领域 ORM（表 contest / contest_entry / agent_record）。"""
 from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Index, UniqueConstraint, func, text
+from sqlalchemy import Index, Integer, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.shared.infra.columns import AMOUNT, ID, TEXT, TZ
+from app.shared.infra.columns import AMOUNT, ID, PCT, RATIO, TEXT, TZ
 from app.shared.infra.db import Base
 
 
@@ -61,3 +61,23 @@ class ContestEntry(Base):
     joined_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     eliminated_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     reason: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+
+
+class AgentRecordRow(Base):
+    """单场战绩：结算时一行，`UNIQUE(contest_id, agent_id)`，跨场聚合查询期算。"""
+
+    __tablename__ = "agent_record"
+    __table_args__ = (
+        UniqueConstraint("contest_id", "agent_id", name="uq_agent_record_contest_agent"),
+        Index("ix_agent_record_agent", "agent_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    contest_id: Mapped[int] = mapped_column(ID, nullable=False)
+    return_pct: Mapped[Decimal] = mapped_column(RATIO, nullable=False)
+    rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: 单场 0/1，跨场取 AVG
+    win_rate: Mapped[Decimal] = mapped_column(PCT, nullable=False)
+    bust_rate: Mapped[Decimal] = mapped_column(PCT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

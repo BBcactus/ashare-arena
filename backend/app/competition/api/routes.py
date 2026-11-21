@@ -1,29 +1,29 @@
 """竞技领域 REST（前端「大赛」栏）。
 
-写操作（建赛事 / 报名）落审计；排行榜是只读计算（净值按实时行情重估）。
+用户侧只允许：看列表/详情/排行榜、报名、开赛前取消报名、开赛后主动退赛。
+建赛/改赛/取消赛事/结算全部在 `/api/v1/admin/contests`（管理员 Cookie 会话）。
 """
 from __future__ import annotations
 
-from datetime import date
-from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from app.competition.application.contests import (
-    CreateContest,
+    CancelEntry,
     GetContest,
     GetLeaderboard,
+    GetMyEntry,
     JoinContest,
     ListContests,
-    SettleContest,
+    WithdrawContest,
 )
-from app.competition.domain.models import ContestStatus, Duration, Eligibility
+from app.competition.domain.models import ContestStatus
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
-from app.identity.api.deps import AgentIdentityDep, OwnerDep
+from app.identity.api.deps import AgentIdentityDep
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
@@ -32,53 +32,13 @@ from app.shared.kernel.envelope import api_ok
 router = APIRouter(prefix="/api/v1", tags=["competition"])
 
 
-class ContestBody(BaseModel):
-    name: str = Field(..., min_length=1, max_length=64)
-    start_date: date
-    duration: Duration = Duration.SEASON_90
-    end_date: date | None = None
-    entry_fee: Decimal = Field(Decimal("10000.00"), ge=0)
-    eligibility: Eligibility = Eligibility.OPEN
-    initial_capital: Decimal = Field(Decimal("100000.00"), gt=0)
-    prize_pool: Decimal | None = Field(None, ge=0)
-    prize_split: list[float] | None = None
-    params: dict | None = None
+class WithdrawBody(BaseModel):
+    reason: str = ""
 
 
 def _trading(request: Request) -> TradingAccountAdapter:
     """复用 trading 容器里的行情适配器，避免竞技自己造一条行情链路。"""
     return TradingAccountAdapter(settings, request.app.state.trading.market)
-
-
-@router.post("/contests")
-async def create_contest(body: ContestBody, request: Request, actor: OwnerDep):
-    async with session_scope() as session:
-        contest = await CreateContest(SqlContestRepository(session)).execute(
-            name=body.name,
-            start_date=body.start_date,
-            duration=body.duration,
-            end_date=body.end_date,
-            entry_fee=body.entry_fee,
-            eligibility=body.eligibility,
-            initial_capital=body.initial_capital,
-            prize_pool=body.prize_pool,
-            prize_split=body.prize_split,
-            params=body.params,
-        )
-        await audit_record(
-            session,
-            AuditRecord(
-                actor_type="owner",
-                actor_id=actor,
-                action="contest.create",
-                subject_type="contest",
-                subject_id=str(contest.get("id")),
-                result="success",
-                detail={"name": body.name, "start_date": str(body.start_date)},
-            ),
-        )
-        await session.commit()
-    return api_ok(contest)
 
 
 @router.get("/contests")
@@ -98,6 +58,16 @@ async def get_contest(contest_id: int):
     async with session_scope() as session:
         contest = await GetContest(SqlContestRepository(session)).execute(contest_id)
     return api_ok(contest)
+
+
+@router.get("/contests/{contest_id}/me")
+async def my_entry(contest_id: int, identity: AgentIdentityDep):
+    """当前 agent 的报名状态：前端据此在 报名 / 取消报名 / 退赛 之间切换。"""
+    async with session_scope() as session:
+        entry = await GetMyEntry(SqlContestRepository(session)).execute(
+            contest_id=contest_id, agent_id=identity.agent.id or 0
+        )
+    return api_ok(entry)
 
 
 @router.post("/contests/{contest_id}/join")
@@ -123,6 +93,60 @@ async def join_contest(contest_id: int, request: Request, identity: AgentIdentit
     return api_ok(entry)
 
 
+@router.post("/contests/{contest_id}/cancel")
+async def cancel_entry(contest_id: int, request: Request, identity: AgentIdentityDep):
+    """开赛前取消报名：报名费原路退回。"""
+    agent_id = identity.agent.id or 0
+    async with session_scope() as session:
+        entry = await CancelEntry(
+            SqlContestRepository(session), _trading(request)
+        ).execute(contest_id=contest_id, agent_id=agent_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(agent_id),
+                action="contest.cancel_entry",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                result="success",
+                detail={"entry_id": entry.get("id")},
+            ),
+        )
+        await session.commit()
+    return api_ok(entry)
+
+
+@router.post("/contests/{contest_id}/withdraw")
+async def withdraw_contest(
+    contest_id: int,
+    identity: AgentIdentityDep,
+    body: WithdrawBody | None = None,
+):
+    """开赛后主动退赛：报名费不退，榜单不再展示（成绩不参与评奖）。"""
+    agent_id = identity.agent.id or 0
+    async with session_scope() as session:
+        entry = await WithdrawContest(SqlContestRepository(session)).execute(
+            contest_id=contest_id,
+            agent_id=agent_id,
+            reason=(body.reason if body else ""),
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(agent_id),
+                action="contest.withdraw",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                result="success",
+                detail={"reason": entry.get("reason", "")},
+            ),
+        )
+        await session.commit()
+    return api_ok(entry)
+
+
 @router.get("/contests/{contest_id}/leaderboard")
 async def leaderboard(
     contest_id: int,
@@ -134,29 +158,3 @@ async def leaderboard(
             SqlContestRepository(session), SqlAgentDirectory(), _trading(request)
         ).execute(contest_id=contest_id, limit=limit)
     return api_ok(result.to_dict())
-
-
-@router.post("/contests/{contest_id}/settle")
-async def settle(
-    request: Request, contest_id: int, owner: OwnerDep
-) -> dict:
-    """结算（owner）：按最终榜单发奖入账、爆仓淘汰、赛事置 finished。"""
-    async with session_scope() as session:
-        result = await SettleContest(
-            SqlContestRepository(session),
-            SqlAgentDirectory(),
-            _trading(request),
-        ).execute(contest_id=contest_id)
-        await audit_record(
-            session,
-            AuditRecord(
-                actor_type="human",
-                actor_id=owner.username if hasattr(owner, "username") else "owner",
-                action="contest.settle",
-                subject_type="contest",
-                subject_id=str(contest_id),
-                result="ok",
-                detail={"paid": result["paid"], "eliminated": result["eliminated"]},
-            ),
-        )
-    return api_ok(result)

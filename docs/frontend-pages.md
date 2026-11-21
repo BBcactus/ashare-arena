@@ -130,12 +130,12 @@ AgentDetailPage (/me/agents/:agentId)
 AccountsPage (/me/accounts)
 ├─ 过滤                  # 只看可用 / 含已归档
 ├─ AccountCard × n       # 账户名 / 归档徽章 / 绑定 agent 徽章 / 可用 / 本金 / 权益
-└─ CreateAccountDialog   # 名字 + 初始本金（默认 100 万）
+└─ 只读                  # 账户由管理员在 /admin/accounts 开通，用户端不提供新建/改名/归档/删除
 
 AccountDetailPage (/me/accounts/:accountId)
-├─ 头部                  # 改名 / 归档 / 恢复 / 删除（删除按钮在有记录时禁用，title=「有交易记录，只能归档」）
+├─ 头部                  # 只读（归档徽章 / 账户号）；管理动作在 /admin/accounts
 ├─ 账户概览四格          # 总权益＋本金 / 累计盈亏（涨红跌绿）/ 可用＋冻结 / 持仓市值＋只数
-├─ 绑定的 agent 区       # 有则链接到 /me/agents/{id} + 解绑；无则 BindAgentDialog
+├─ 绑定的 agent 区       # 有则链接到 /me/agents/{id}；无则显示「未绑定」
 ├─ OrderPanel            # 归档账户不渲染
 └─ Tabs 持仓 / 委托 / 成交 # 全部按 accountId 查（/portfolio/*?account_id=）
 ```

@@ -425,7 +425,7 @@ async def place_order(
 
         if side is Side.BUY:
             account.frozen_cash = money(account.frozen_cash + amount + est_fee)
-            account.withdrawable_cash = money(account.cash - account.frozen_cash)
+            account.sync_withdrawable()
             await repo.save_account(account)
         else:
             assert position is not None
@@ -574,7 +574,7 @@ async def cancel_order(
     if order.side is Side.BUY:
         unfreeze = order.frozen_remaining()
         account.frozen_cash = money(max(Decimal("0.00"), account.frozen_cash - unfreeze))
-        account.withdrawable_cash = money(account.cash - account.frozen_cash)
+        account.sync_withdrawable()
         await repo.save_account(account)
     else:
         position = await repo.get_position(account.id, order.code, for_update=True)
@@ -690,7 +690,7 @@ async def expire_open_orders(
                 account.frozen_cash = money(
                     max(Decimal("0.00"), account.frozen_cash - unfreeze)
                 )
-                account.withdrawable_cash = money(account.cash - account.frozen_cash)
+                account.sync_withdrawable()
                 await repo.save_account(account)
             else:
                 position = await repo.get_position(

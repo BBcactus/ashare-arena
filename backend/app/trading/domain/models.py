@@ -46,6 +46,10 @@ class LedgerType(StrEnum):
     BUY = "buy"
     SELL = "sell"
     FEE = "fee"
+    # 比赛域资金通道：报名费 / 奖金 / 报名费退款（其他进出用 fee）
+    CONTEST_ENTRY = "contest_entry"
+    CONTEST_PRIZE = "contest_prize"
+    CONTEST_REFUND = "contest_refund"
 
 
 # --------------------------------------------------------------------------- 账户
@@ -70,6 +74,9 @@ class Account:
     name: str = ""
     # 归档时间：有交易记录的账户不能删，只能归档；归档后不再参与下单解析与汇总
     archived_at: datetime | None = None
+    # 比赛账户归属：contest_id 非空即比赛账户（与个人账户硬隔离，不复用）
+    contest_id: int | None = None
+    owner_agent_id: int | None = None
 
     @property
     def available_cash(self) -> Decimal:
@@ -78,6 +85,16 @@ class Account:
     @property
     def archived(self) -> bool:
         return self.archived_at is not None
+
+    @property
+    def is_contest(self) -> bool:
+        return self.contest_id is not None
+
+    def sync_withdrawable(self) -> None:
+        """比赛账户可提现恒为 0（资金只在赛内流转）；个人账户随可用现金走。"""
+        self.withdrawable_cash = (
+            ZERO if self.is_contest else money(self.cash - self.frozen_cash)
+        )
 
     def to_payload(self) -> dict:
         return {
@@ -95,6 +112,8 @@ class Account:
             "day_start_equity": self.day_start_equity,
             "day_start_date": self.day_start_date,
             "archived_at": self.archived_at,
+            "contest_id": self.contest_id,
+            "owner_agent_id": self.owner_agent_id,
         }
 
 
@@ -299,6 +318,8 @@ class LedgerEntry:
     balance_after: Decimal
     ref_id: int | None = None
     note: str = ""
+    # 幂等键：非空时同键只允许落一笔（比赛发奖/报名费重放不会二次入账）
+    dedupe_key: str | None = None
     id: int | None = None
 
     def to_payload(self) -> dict:
@@ -311,6 +332,7 @@ class LedgerEntry:
             "balance_after": self.balance_after,
             "ref_id": self.ref_id,
             "note": self.note,
+            "dedupe_key": self.dedupe_key,
         }
 
 

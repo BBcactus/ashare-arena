@@ -110,7 +110,85 @@
 - **接口**：`GET /market/emotion`、`GET /market/board-history`（情绪趋势/资金面/题材/外盘/龙虎榜资金）。
 - **前端**：行情首页改为龙头战法式 Dashboard（指数条 → 情绪大卡 → 左 8 栏天梯+四表 → 右 4 栏天气/领涨/主线板块/题材归因/资金面），并新增 `EmotionTrend` 迷你趋势图。
 
+### ✅ 已落地：账户后台化（2026-11-21）
+
+- 新增 `/api/v1/admin/accounts`（GET/POST）、`/{id}`（PATCH 改名）、`/{id}/archive|unarchive`、DELETE 与 `/api/v1/admin/principals`；权限 `account:account:read` / `account:account:write`（迁移 `20261124_acctperm01` 给 `operator` 角色补齐）。
+- 前端新增 `/admin/accounts`（含绑定/解绑 agent）；`/me/accounts`、账户详情页、agent 详情页移除新建/改名/归档/删除/绑定/解绑，只保留浏览、下单与交易记录。
+- 审计：`admin.account.create|rename|archive|unarchive|delete|bind|unbind`。
+
+### ✅ 已落地：比赛后台化 + 取消报名/退赛 + 远程 MCP（2026-11-21）
+
+- **比赛域**：用户侧只剩看/报名/取消报名/退赛（`GET /contests/{id}/me`、`POST /contests/{id}/cancel`、`POST /contests/{id}/withdraw`）；建赛/改赛/取消赛事/结算/报名名单全部移到 `/api/v1/admin/contests`（读 `contest:contest:read` / 写 `contest:contest:write` / 结算 `contest:settle:write`）。
+- **事件**：`contest.joined`、`contest.entry_cancelled`、`contest.withdrawn`、`contest.cancelled`；`EntryStatus.CANCELLED`（开赛前取消并退报名费；开赛后只能退赛且不退费）。
+- **前端**：删除用户侧「新建账户」「新建赛事」入口；大赛页按报名状态切换 报名 / 取消报名 / 退赛；新增 `/admin/contests` 管理页（建赛、编辑、取消赛事、结算、报名名单）与 `/admin/accounts`（开通/改名/归档/删除），账户详情页只读。
+- **MCP**：改为远程 Streamable HTTP（`{base}/mcp`，`Authorization: Bearer <apikey>`），install.md / onboarding / listener 唤起全部改用 `type:http`；接入方不需要克隆仓库或本机装 `app` 包。stdio 仅保留本机调试。
+- **reload 卡死**：根因是 Windows 上 uvicorn reload 给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE/事件流长连接让 worker 不退出，新 worker 永不启动。改为 `backend/run.py` 用 watchfiles 监督：改动 → kill worker → 重新拉起（实测 1s 内完成）。`start-dev.ps1` 与 `CLAUDE.md` 同步。
+- 验证：`pytest` **538 passed**、`ruff` 全绿、`npm run typecheck` / `npm run build` 通过；`/mcp` 未带 key 返回 401。
+
 ## 六、实现进度（代码）
+
+### ✅ 已落地：比赛账户硬隔离（2026-11-24）
+
+> 此前 `ensure_account` 复用个人账户，比赛资金与个人资金同池、可提现、多 agent 抢同一账户。按 `docs/proposal-contest-isolation.md` 落地。
+
+- **归属列**：`capital_account.contest_id` / `owner_agent_id`；`(contest_id, owner_agent_id) WHERE contest_id IS NOT NULL` 部分唯一（迁移 `20261124_isolation01`）。
+- **建户与绑定**：`ensure_account(..., agent_id, contest_id)` 每场每 agent 独立建 `source='contest'` 账户，`withdrawable_cash=0`，自动绑定并设为默认（清旧默认）；一个账户至多一个 active 绑定，故不能共用。
+- **个人口径**：`get_account_by_principal` 只取 `contest_id IS NULL` 的未归档账户，个人充值/汇总/默认下单不会误落比赛资金。
+- **可提现**：`Account.sync_withdrawable()` 统一写（比赛账户恒 0），替换 orders/matching 4 处手算。
+- **赛后**：`SettleContest` 发奖后归档比赛账户（撤绑定 + `archived_at`）；奖金改入**个人账户**（否则归档后拿不到）。
+- **历史**：旧 `contest_entry` 指向的共享/个人账户不回填（grandfather）。
+- **已知偏差**：报名费仍从比赛账户扣（文档口径是从个人扣），切换依赖资金通道，记录在提案 §4。
+- **验证**：`pytest` 全量 **528 passed**、`ruff` 全绿；新增 `tests/test_contest_account_isolation.py` 10 例。
+
+### ✅ 已落地：爆仓巡检（2026-11-24）
+
+> 此前爆仓只在榜单查询时临时覆盖展示、结算时才落库，赛中爆仓要等到赛末才淘汰。按 `docs/proposal-bust-scan.md` 落地「只标记不强平」。
+
+- **用例**：`ScanContestBusts`（`app/competition/application/contests.py`），扫描 `phase==running` 且 `settled_at is None` 的比赛。
+- **调度**：`scheduler.add_daily_job("contest-bust-scan", time(15, 35), _scan)`（`app/main.py`），交易日闸门由 `DataScheduler` 负责。
+- **口径**：与榜单共用 `_bust_metrics`：`return_pct <= bust_threshold`（默认 -0.90）；`base = snapshot.initial_capital or contest.initial_capital`。
+- **动作**：仅 `status=eliminated` + `reason=bust:{return_pct}` + `contest.eliminated`（P0，dedupe `elim:{contest}:{agent}`）；无快照记 gap 不淘汰。
+- **边界**：不强平、不禁单、不冻结账户（mandate 的职责）；只扫 ACTIVE 行，重复扫描幂等。
+- **修复**：`SettleContest` 的赛末判断从 `now_cn()` 改为传入的 `at`，测试可注入时点。
+- **验证**：`pytest` 全量 **518 passed**（新增：爆仓标记+事件一次、重复扫不重复、无快照 gap 不淘汰、已结算跳过）；`ruff` 全绿。
+
+### ✅ 已落地：`agent_record` 单场战绩（2026-11-24）
+
+> 此前结算只发奖不留战绩，账户归档/清理后历史成绩不可追。按 `docs/proposal-agent-record.md` 落地：单场一行、跨场聚合查询期算。
+
+- **表**：`agent_record`（迁移 `20261124_record01`），字段 `agent_id/contest_id/return_pct/rank/win_rate/bust_rate/created_at`，`UNIQUE(contest_id, agent_id)` + `ix_agent_record_agent`。
+- **口径**：`win_rate` = 单场 `return_pct > 0` ? 1 : 0；`bust_rate` = 该场爆仓 ? 1 : 0；跨场聚合 = `AVG`，排序 胜率降 → 爆仓率升 → 收益降。
+- **写入**：`SettleContest` 与 `settled_at`、事件同一事务；只在首次结算写；无快照/无账户不写行；`withdrawn` 不参与。
+- **幂等**：端口 `save_agent_records` 用 `INSERT ... ON CONFLICT (contest_id, agent_id) DO NOTHING`。
+- **验证**：`pytest` 全量 **516 passed**（新增：盈利/爆仓各写一行且字段正确、重复结算不重复、无快照跳过）；`ruff` 全绿；迁移已应用。
+- **未做**：跨场战绩聚合查询/接口（当前无调用方）、账户归档本身。
+
+### ✅ 已落地：比赛资金幂等落账（prize-payout 案 A，2026-11-24）
+
+> 结算「发奖」与「写 `settled_at`」分属两个事务，崩溃重放会二次发奖，且 `charge/credit` 从不写流水，事后无法对账。按 `docs/proposal-prize-payout.md` 的案 A 落地，不建 `prize_payout` 表。
+
+- **幂等键**：`oms_ledger` 新增 `dedupe_key text NULL` + 部分唯一索引 `uq_oms_ledger_dedupe ... WHERE dedupe_key IS NOT NULL`（迁移 `20261124_payout01`）。
+- **单事务落账**：`TradingAccountAdapter.charge/credit` 改为 `_move`：锁账户行（`get_account(for_update=True)`）→ 写流水 → 改现金 → 一次 commit；带 `dedupe_key` 时先查流水，已存在直接返回 `True`；并发撞唯一索引（`IntegrityError`）回滚后同样视为已处理。
+- **调用侧**：报名费 `contest:{id}:entry:{agent}`（type `contest_entry`）、奖金 `contest:{id}:prize:{agent}`（`contest_prize`）、退款 `contest:{id}:entry:refund:{agent}`（`contest_refund`）。
+- **口径**：奖金仍进报名绑定的比赛账户（延续现有代码，文档冲突待 owner 拍板）。
+- **验证**：`pytest` 全量 **514 passed**（新增 3 例：适配器同 dedupe_key 只入账一次且流水一条、余额不足不落流水、零金额不碰仓储；结算用例锁定 prize dedupe_key/type）；`ruff` 全绿；迁移已应用。
+
+### ✅ 提案：比赛域三处待定口径（2026-11-21 成文，2026-11-24 全部落地）
+
+> 用户要求先出最保守方案再动代码。三份提案均按「少引入配置面、不跨域原子事务、不做未定义动作」写，现已按默认口径实现：
+
+- `docs/proposal-prize-payout.md`：给 `oms_ledger` 加 `dedupe_key` 部分唯一索引，`credit/charge` 单事务幂等落账，替代 `prize_payout` 明细表——解决结算重放的二次发奖窗口。
+- `docs/proposal-agent-record.md`：`agent_record` 单场一行、`UNIQUE(contest_id, agent_id)`，`win_rate/bust_rate` 单场存 0/1、跨场 `AVG`；结算同事务写入，无快照不写 NULL 行。
+- `docs/proposal-bust-scan.md`：每交易日 15:35 扫 `RUNNING` 比赛，只标记 `ELIMINATED` + 发 `contest.eliminated`，不强平、不禁单（跨域 mandate 口径未定）。
+
+### ✅ 已落地：报名费失败补偿（比赛域切片，2026-11-21）
+
+> `JoinContest` 的 `charge` 与 `create_entry` 走两个独立事务：`charge` 已 commit 后 entry 落库失败（并发撞 `uq_contest_entry_agent` 等），会出现「没报上名却扣了报名费」。文档标着「报名费退还流程未做」，本次先补内部失败补偿，不动退赛/赛事取消的对外退款流程。
+
+- **补偿**：`charge` 成功后把 `create_entry + 奖金池累加 + commit` 包进 try/except；异常时按 `contest:{id}:entry:refund` 全额退回报名费再抛出原异常，奖金池保持原值。退款自身失败只记 `logger.exception`，不覆盖原始异常。
+- **边界**：仍不是跨域原子事务（交易账户与竞赛库各自 commit）。兜底覆盖的是「进程内写 entry 失败」；若进程在 charge 后瞬间崩溃，补偿不会执行——与结算残留窗口同类，彻底解决要统一工作单元或退款对账任务。
+- **验证**：`pytest` 全量 **511 passed**（新增 2 例：entry 写入抛错 → 报名费原路退回、现金回到报名前、奖金池不涨、无 entry 残留；赛期中结算被 409 拦下且不改 `settled_at`）；`ruff` 全绿；无表结构变更。
+- **顺带收口**：`SettleContest` 增加赛末前置校验（`phase == finished` 才可结算），赛期中调用返回 `409 contest.not_finished`——此前 owner 一次误调就会永久冻结奖金。
 
 ### ✅ 已落地：结算幂等 + 结算事件（比赛域切片，2026-11-21）
 
@@ -172,7 +250,8 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **后端**：`identity/application/onboarding.py`（`connect_info` / `onboarding_prompt` / `mcp_config`，apikey 只放占位符）+ `user_routes.py` 新增 5 个 `/my/*` 端点（归属校验失败一律 404 `agent.not_owned` / `apikey.not_found`），写操作落审计 `my.pairing.issue` / `my.apikey.issue` / `my.apikey.revoke`。REST 94→**98** 条。
 - **前端**：`components/ui/copy-button.tsx`、`components/agents/agent-connect-card.tsx`（配对码 / apikey / MCP 三 Tab，含 key 列表与吊销），插在「我的」页 `MyAgentsCard` 之后。
 - **验证**：`pytest` 332 passed、`ruff` 全绿、`npm run build` 通过；真库冒烟——`awu` 登录后 `/connect` 返回 8799 的 base 与 MCP 模板、配对码 200、签发 key 后列表可见可吊销、他人 agent 与不存在的 key 均 404。
-- **缺口**：①MCP 配置里的 `command` 假定后端可被本机 `python -m app.agent.api.mcp_server` 调用（远程部署需改成 http 传输）；②配对码换 key 的页面闭环没做（用户仍需把码交给 agent）；③key 列表没有「最近使用 IP」等审计细节。
+- **已落地（2026-11-21）**：MCP 改为远程 Streamable HTTP（`{base}/mcp`，Bearer apikey），install.md / onboarding / listener 唤起全部改用 `type:http`，接入方不需要克隆仓库或本机装 `app` 包；stdio 仅保留本机调试。
+- **缺口**：①配对码换 key 的页面闭环没做（用户仍需把码交给 agent）；②key 列表没有「最近使用 IP」等审计细节。
 
 ### ✅ 已落地：前端登录 + 多 agent 切换（切片 P，2026-11-20）
 

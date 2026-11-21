@@ -95,6 +95,7 @@ EXPECTED_TABLES = {
     # competition（竞技）
     "contest",
     "contest_entry",
+    "agent_record",
 }
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
@@ -143,6 +144,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     # competition 表按赛期归档，无 ingested_at
     "contest",
     "contest_entry",
+    "agent_record",
 }
 
 

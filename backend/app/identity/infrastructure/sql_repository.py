@@ -244,6 +244,13 @@ class SqlIdentityRepository:
         row = await self.session.get(PrincipalRow, principal_id)
         return _principal(row) if row is not None else None
 
+    async def list_principals(self, *, kind: str | None = None) -> list[Principal]:
+        stmt = select(PrincipalRow).order_by(PrincipalRow.id)
+        if kind is not None:
+            stmt = stmt.where(PrincipalRow.kind == kind)
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_principal(row) for row in rows]
+
     async def create_agent(
         self,
         *,

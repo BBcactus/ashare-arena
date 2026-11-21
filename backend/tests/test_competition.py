@@ -14,15 +14,22 @@ from typing import Any
 import pytest
 
 from app.competition.application.contests import (
+    CancelContest,
+    CancelEntry,
     CreateContest,
     GetContest,
     GetLeaderboard,
+    GetMyEntry,
     JoinContest,
     ListContests,
+    ScanContestBusts,
     SettleContest,
+    UpdateContest,
+    WithdrawContest,
 )
 from app.competition.domain.models import (
     DEFAULT_PARAMS,
+    AgentRecord,
     Contest,
     ContestEntry,
     ContestStatus,
@@ -33,6 +40,7 @@ from app.competition.domain.models import (
 from app.competition.domain.ports import AccountSnapshot, AgentBrief
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.time import now_cn
 
 
 class FakeContestRepo:
@@ -42,6 +50,7 @@ class FakeContestRepo:
         self._next = 1
         self.commits = 0
         self.emitted: list[NewEvent] = []
+        self.records: list[AgentRecord] = []
 
     async def create_contest(self, contest: Contest) -> Contest:
         contest.id = self._next
@@ -87,6 +96,12 @@ class FakeContestRepo:
         if entry.id is not None:
             self.entries[entry.id] = entry
 
+    async def save_agent_records(self, records: list[AgentRecord]) -> int:
+        existing = {(r.contest_id, r.agent_id) for r in self.records}
+        fresh = [r for r in records if (r.contest_id, r.agent_id) not in existing]
+        self.records.extend(fresh)
+        return len(fresh)
+
     async def emit(self, event: NewEvent) -> bool:
         self.emitted.append(event)
         return True
@@ -114,25 +129,63 @@ class FakeTrading:
         self.cash: dict[int, Decimal] = {}
         self.charged: list[tuple[int, Decimal, str]] = []
         self.credited: list[tuple[int, Decimal, str]] = []
+        self.moved: list[dict] = []
+        self.archived: list[int] = []
+        self._seen: set[str] = set()
         self._account_by_principal: dict[int, int] = {}
 
-    async def charge(self, account_id: int, amount, *, note: str = "") -> bool:
+    async def charge(
+        self,
+        account_id: int,
+        amount,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+        ledger_type: str = "fee",
+    ) -> bool:
+        if dedupe_key and dedupe_key in self._seen:
+            return True
         self.cash.setdefault(account_id, Decimal(100000000))
         if self.cash.get(account_id, Decimal(0)) < amount:
             return False
         self.cash[account_id] = self.cash.get(account_id, Decimal(0)) - amount
         self.charged.append((account_id, amount, note))
+        self.moved.append(
+            {"kind": "charge", "dedupe_key": dedupe_key, "type": ledger_type}
+        )
+        if dedupe_key:
+            self._seen.add(dedupe_key)
         return True
 
-    async def credit(self, account_id: int, amount, *, note: str = "") -> bool:
+    async def credit(
+        self,
+        account_id: int,
+        amount,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+        ledger_type: str = "fee",
+    ) -> bool:
+        if dedupe_key and dedupe_key in self._seen:
+            return True
         if account_id not in self.snapshots and account_id not in self.cash:
             self.cash.setdefault(account_id, Decimal(0))
         self.cash[account_id] = self.cash.get(account_id, Decimal(0)) + amount
         self.credited.append((account_id, amount, note))
+        self.moved.append(
+            {"kind": "credit", "dedupe_key": dedupe_key, "type": ledger_type}
+        )
+        if dedupe_key:
+            self._seen.add(dedupe_key)
         return True
 
     async def ensure_account(
-        self, principal_id: int, initial_capital: Decimal, *, agent_id: int | None = None
+        self,
+        principal_id: int,
+        initial_capital: Decimal,
+        *,
+        agent_id: int | None = None,
+        contest_id: int | None = None,
     ) -> int:
         if principal_id in self._account_by_principal:
             return self._account_by_principal[principal_id]
@@ -152,6 +205,12 @@ class FakeTrading:
             ),
         )
         return account_id
+
+    async def ensure_personal_account(self, principal_id: int) -> int:
+        return self._account_by_principal.setdefault(principal_id, 100 + principal_id)
+
+    async def archive_account(self, account_id: int) -> None:
+        self.archived.append(account_id)
 
     async def snapshot(self, account_id: int) -> AccountSnapshot | None:
         return self.snapshots.get(account_id)
@@ -362,6 +421,8 @@ async def test_settle_pays_prizes_eliminates_bust_and_finishes() -> None:
     cid = created["id"]
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
+    # 报名后再把赛期推成「已结束」：结算只允许发生在赛末。
+    repo.contests[cid].end_date = date.today() - timedelta(days=1)
     repo.contests[cid].prize_pool = Decimal("1000.00")
     # agent 1 赚钱、agent 2 爆仓
     trading.snapshots[111] = AccountSnapshot(
@@ -392,6 +453,8 @@ async def test_settle_is_idempotent_and_emits_events_once() -> None:
     cid = created["id"]
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
+    # 报名后再把赛期推成「已结束」：结算只允许发生在赛末。
+    repo.contests[cid].end_date = date.today() - timedelta(days=1)
     repo.contests[cid].prize_pool = Decimal("1000.00")
     trading.snapshots[111] = AccountSnapshot(
         account_id=111, initial_capital=Decimal("100000.00"), cash=Decimal("120000.00"),
@@ -407,6 +470,13 @@ async def test_settle_is_idempotent_and_emits_events_once() -> None:
     assert repo.contests[cid].settled_at is not None
     assert [p["agent_id"] for p in first["paid"]] == [1]
     assert len(trading.credited) == 1
+    assert trading.moved == [
+        {
+            "kind": "credit",
+            "dedupe_key": f"contest:{cid}:prize:1",
+            "type": "contest_prize",
+        }
+    ]
 
     second = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
 
@@ -416,16 +486,271 @@ async def test_settle_is_idempotent_and_emits_events_once() -> None:
     kinds = [event.type for event in repo.emitted]
     assert kinds.count("contest.finished") == 1
     assert kinds.count("contest.eliminated") == 1
-    assert {event.dedupe_key for event in repo.emitted} == {
+    settle_events = [
+        event for event in repo.emitted if event.type in {"contest.finished", "contest.eliminated"}
+    ]
+    assert {event.dedupe_key for event in settle_events} == {
         f"elim:{cid}:2",
         f"contest:{cid}:finished",
     }
 
 
-async def test_settle_rejects_unknown_contest() -> None:
-    from app.competition.application.contests import SettleContest
+async def test_settle_writes_agent_records_once() -> None:
+    """结算同事务写单场战绩：盈利=胜、爆仓=1；重复结算不重复写。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
+    repo.contests[cid].end_date = date.today() - timedelta(days=1)
+    trading.snapshots[111] = AccountSnapshot(
+        account_id=111, initial_capital=Decimal("100000.00"), cash=Decimal("120000.00"),
+        market_value=Decimal(0), equity=Decimal("120000.00"), positions=0, trades=1,
+    )
+    trading.snapshots[112] = AccountSnapshot(
+        account_id=112, initial_capital=Decimal("100000.00"), cash=Decimal("5000.00"),
+        market_value=Decimal(0), equity=Decimal("5000.00"), positions=0, trades=1,
+    )
 
+    await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+
+    assert len(repo.records) == 2
+    top, bust = sorted(repo.records, key=lambda r: r.rank)
+    assert (top.agent_id, top.rank) == (1, 1)
+    assert top.return_pct == Decimal("0.2000")
+    assert (top.win_rate, top.bust_rate) == (Decimal("1.0000"), Decimal("0.0000"))
+    assert (bust.agent_id, bust.rank) == (2, 2)
+    assert bust.return_pct == Decimal("-0.9500")
+    assert (bust.win_rate, bust.bust_rate) == (Decimal("0.0000"), Decimal("1.0000"))
+    assert trading.archived == [111, 112]  # 赛末归档各自比赛账户
+
+    await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    assert len(repo.records) == 2  # 短路，不重复写
+    assert trading.archived == [111, 112]  # 归档也不重复
+
+
+async def test_settle_skips_agent_without_snapshot() -> None:
+    """无快照 = 没数据，不写战绩行（不把缺失混进胜率分母）。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
+    repo.contests[cid].end_date = date.today() - timedelta(days=1)
+    trading.snapshots[111] = AccountSnapshot(
+        account_id=111, initial_capital=Decimal("100000.00"), cash=Decimal("110000.00"),
+        market_value=Decimal(0), equity=Decimal("110000.00"), positions=0, trades=1,
+    )
+    # agent 2 的账户快照缺失（账户被归档/未建）
+    entry2 = await repo.get_entry(cid, 2)
+    assert entry2 is not None
+    entry2.account_id = None
+
+    await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+
+    assert [r.agent_id for r in repo.records] == [1]
+    assert repo.records[0].rank == 1
+
+
+async def test_scan_marks_bust_and_emits_once() -> None:
+    """巡检只标出局 + 发事件：重复扫不会重复淘汰/重复发事件。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
+    trading.snapshots[111] = AccountSnapshot(
+        account_id=111, initial_capital=Decimal("100000.00"), cash=Decimal("110000.00"),
+        market_value=Decimal(0), equity=Decimal("110000.00"), positions=0, trades=1,
+    )
+    trading.snapshots[112] = AccountSnapshot(
+        account_id=112, initial_capital=Decimal("100000.00"), cash=Decimal("5000.00"),
+        market_value=Decimal(0), equity=Decimal("5000.00"), positions=0, trades=1,
+    )
+
+    repo.emitted.clear()  # 报名事件不参与本断言
+    out = await ScanContestBusts(repo, FakeDirectory(), trading).execute()
+
+    assert out["scanned_contests"] == 1
+    assert out["eliminated"] == [
+        {"contest_id": cid, "agent_id": 2, "return_pct": "-0.950000"}
+    ]
+    entry2 = await repo.get_entry(cid, 2)
+    assert entry2 is not None and entry2.status is EntryStatus.ELIMINATED
+    assert entry2.reason == "bust:-0.950000"
+    assert [e.type for e in repo.emitted] == ["contest.eliminated"]
+    assert repo.emitted[0].dedupe_key == f"elim:{cid}:2"
+
+    again = await ScanContestBusts(repo, FakeDirectory(), trading).execute()
+    assert again["eliminated"] == []
+    assert len(repo.emitted) == 1
+
+
+async def test_scan_skips_settled_and_missing_snapshot() -> None:
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    # 无快照 = 没数据 → 写 gap，不淘汰
+    trading.snapshots.pop(111)
+    out = await ScanContestBusts(repo, FakeDirectory(), trading).execute()
+    assert out["eliminated"] == []
+    assert out["gaps"] == ["agent:1.account.missing"]
+
+    repo.contests[cid].settled_at = now_cn()
+    out = await ScanContestBusts(repo, FakeDirectory(), trading).execute()
+    assert out["scanned_contests"] == 0
+
+
+async def test_settle_rejects_unknown_contest() -> None:
     with pytest.raises(NotFound):
         await SettleContest(FakeContestRepo(), FakeDirectory(), FakeTrading()).execute(
             contest_id=999
         )
+
+
+async def test_settle_rejects_running_contest() -> None:
+    """赛末才能结算：提前结算会把 settled_at 焊死，奖金再也发不出去。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+
+    with pytest.raises(Conflict, match="未结束"):
+        await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+
+    assert repo.contests[cid].settled_at is None
+    assert repo.contests[cid].status is ContestStatus.PENDING
+    assert trading.credited == []
+
+
+async def test_join_refunds_entry_fee_when_entry_write_fails() -> None:
+    """charge 与 entry 不同事务：entry 落库失败必须退回报名费，且奖金池不涨。"""
+
+    class BrokenEntryRepo(FakeContestRepo):
+        async def create_entry(self, entry: ContestEntry) -> ContestEntry:
+            raise RuntimeError("duplicate key")
+
+    repo = BrokenEntryRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("2000.00"))
+    cid = created["id"]
+    before = repo.contests[cid].prize_pool
+
+    with pytest.raises(RuntimeError):
+        await JoinContest(repo, FakeDirectory(), trading).execute(
+            contest_id=cid, agent_id=1
+        )
+
+    assert trading.charged == [(111, Decimal("2000.00"), f"contest:{cid}:entry")]
+    assert trading.credited == [
+        (111, Decimal("2000.00"), f"contest:{cid}:entry:refund")
+    ]
+    assert trading.cash[111] == Decimal(100000000)  # 钱回到报名前
+    assert repo.contests[cid].prize_pool == before
+    assert repo.entries == {}
+
+
+# ---------------------------------------------------------------- 取消报名 / 退赛
+
+
+async def test_cancel_entry_before_start_refunds_fee() -> None:
+    """开赛前取消：报名费原路退回、奖金池回零、状态置 cancelled、发事件。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(
+        repo, start_date=date.today() + timedelta(days=2), entry_fee=Decimal("1000.00")
+    )
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+
+    out = await CancelEntry(repo, trading).execute(contest_id=cid, agent_id=1)
+
+    assert out["status"] == EntryStatus.CANCELLED.value
+    assert repo.contests[cid].prize_pool == Decimal(0)
+    assert trading.credited == [(111, Decimal("1000.00"), f"contest:{cid}:entry:refund")]
+    assert [e.type for e in repo.emitted if e.type == "contest.entry_cancelled"] == [
+        "contest.entry_cancelled"
+    ]
+
+
+async def test_cancel_entry_rejected_after_start() -> None:
+    """开赛后只能退赛，不能取消报名（钱已进奖金池）。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("1000.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+
+    with pytest.raises(Conflict, match="开赛后不能取消报名"):
+        await CancelEntry(repo, trading).execute(contest_id=cid, agent_id=1)
+
+
+async def test_withdraw_running_contest_keeps_fee() -> None:
+    """开赛后主动退赛：状态 withdrawn、不退报名费、事件落一条。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("1000.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+
+    out = await WithdrawContest(repo).execute(
+        contest_id=cid, agent_id=1, reason="策略失效"
+    )
+
+    assert out["status"] == EntryStatus.WITHDRAWN.value
+    assert out["reason"] == "策略失效"
+    assert trading.credited == []  # 不退费
+    assert [e.type for e in repo.emitted].count("contest.withdrawn") == 1
+
+
+async def test_get_my_entry_returns_none_before_join() -> None:
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)
+
+    out = await GetMyEntry(repo).execute(contest_id=created["id"], agent_id=9)
+
+    assert out["status"] is None
+
+
+# ---------------------------------------------------------------- 管理员改赛 / 取消赛
+
+
+async def test_update_contest_only_before_start() -> None:
+    repo = FakeContestRepo()
+    created = await _make_contest(
+        repo, start_date=date.today() + timedelta(days=1), name="旧名"
+    )
+
+    out = await UpdateContest(repo).execute(
+        contest_id=created["id"], name="新名字", entry_fee=Decimal("500.00")
+    )
+    assert out["name"] == "新名字"
+    assert out["entry_fee"] == "500.00"
+
+    running = await _make_contest(repo)
+    with pytest.raises(Conflict, match="只有未开赛的赛事可以修改"):
+        await UpdateContest(repo).execute(contest_id=running["id"], name="改不了")
+
+
+async def test_cancel_contest_refunds_all_active_entries() -> None:
+    """管理员取消赛事：所有 active 报名退费、奖金池清零、状态 cancelled。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("1000.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
+
+    out = await CancelContest(repo, trading).execute(contest_id=cid, reason="人数不足")
+
+    assert out["status"] == ContestStatus.CANCELLED.value
+    assert out["refunded"] == 2
+    assert repo.contests[cid].prize_pool == Decimal(0)
+    assert {e.status for e in repo.entries.values()} == {EntryStatus.CANCELLED}
+    assert [e.type for e in repo.emitted].count("contest.cancelled") == 1

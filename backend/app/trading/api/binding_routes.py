@@ -23,13 +23,8 @@ from app.shared.audit.store import record as audit_record
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import NotFound
 from app.trading.application.binding import (
-    ArchiveAccount,
     BindAccount,
-    CreateAccount,
-    DeleteAccount,
     ListAgentAccounts,
-    RenameAccount,
-    RestoreAccount,
     SetDefaultAccount,
     UnbindAccount,
 )
@@ -230,153 +225,8 @@ async def my_accounts(
     return api_ok({"items": items, "count": len(items)})
 
 
-@router.post("/my/accounts")
-async def create_my_account(user: UserDep, request: Request, body: CreateAccountBody):
-    container = _container(request)
-    async with container.repo_scope() as repo:
-        account = await CreateAccount(repo).execute(
-            principal_id=user.principal_id,
-            initial_capital=Decimal(str(body.initial_capital)),
-            name=body.name,
-        )
-        await audit_record(
-            repo.session,
-            AuditRecord(
-                actor_type="human",
-                actor_id=user.username,
-                action="my.account.create",
-                subject_type="account",
-                subject_id=str(account.id),
-                result="success",
-                detail={
-                    "name": account.name,
-                    "initial_capital": str(account.initial_capital),
-                },
-            ),
-        )
-        await repo.commit()
-    return api_ok(_account_payload(account, bound_agent_ids=[]))
-
-
-@router.get("/my/accounts/{account_id}")
-async def get_my_account(user: UserDep, request: Request, account_id: int):
-    """账户详情：基础字段 + 市值/权益/盈亏 + 绑定的 agent + 记录条数。"""
-    container = _container(request)
-    async with container.repo_scope() as repo:
-        account = await _owned_account(repo, repo.session, user, account_id)
-        bindings = await repo.list_bindings_by_account(account.id)
-        positions = await repo.list_positions(account.id)
-        quotes, missing = await _quote_map(
-            container.market, sorted({p.code for p in positions})
-        )
-        market_value = Decimal("0.00")
-        for position in positions:
-            quote = quotes.get(position.code)
-            price = quote.price if quote is not None else position.last_price
-            market_value += (position.qty * price).quantize(_CENT)
-        counts = await repo.count_account_activity(account.id)
-        payload = _account_payload(
-            account,
-            bound_agent_ids=[b.agent_id for b in bindings],
-            market_value=market_value,
-        )
-        payload["activity"] = counts
-        payload["position_count"] = len(positions)
-        payload["gaps"] = [f"{code}:quote.missing" for code in missing]
-    return api_ok(payload)
-
-
-@router.patch("/my/accounts/{account_id}")
-async def rename_my_account(
-    user: UserDep, request: Request, account_id: int, body: RenameAccountBody
-):
-    container = _container(request)
-    async with container.repo_scope() as repo:
-        await _owned_account(repo, repo.session, user, account_id)
-        account = await RenameAccount(repo).execute(account_id=account_id, name=body.name)
-        await audit_record(
-            repo.session,
-            AuditRecord(
-                actor_type="human",
-                actor_id=user.username,
-                action="my.account.rename",
-                subject_type="account",
-                subject_id=str(account_id),
-                result="success",
-                detail={"name": account.name},
-            ),
-        )
-        await repo.commit()
-        bindings = await repo.list_bindings_by_account(account_id)
-    return api_ok(_account_payload(account, bound_agent_ids=[b.agent_id for b in bindings]))
-
-
-@router.post("/my/accounts/{account_id}/archive")
-async def archive_my_account(user: UserDep, request: Request, account_id: int):
-    """归档：撤掉所有绑定，账户退出下单与汇总，记录全留着。"""
-    container = _container(request)
-    async with container.repo_scope() as repo:
-        await _owned_account(repo, repo.session, user, account_id)
-        account = await ArchiveAccount(repo).execute(account_id=account_id)
-        await audit_record(
-            repo.session,
-            AuditRecord(
-                actor_type="human",
-                actor_id=user.username,
-                action="my.account.archive",
-                subject_type="account",
-                subject_id=str(account_id),
-                result="success",
-            ),
-        )
-        await repo.commit()
-    return api_ok(_account_payload(account, bound_agent_ids=[]))
-
-
-@router.post("/my/accounts/{account_id}/unarchive")
-async def unarchive_my_account(user: UserDep, request: Request, account_id: int):
-    """取消归档（误操作救回）；不自动恢复旧绑定，agent 要重新绑。"""
-    container = _container(request)
-    async with container.repo_scope() as repo:
-        await _owned_account(repo, repo.session, user, account_id)
-        account = await RestoreAccount(repo).execute(account_id=account_id)
-        await audit_record(
-            repo.session,
-            AuditRecord(
-                actor_type="human",
-                actor_id=user.username,
-                action="my.account.unarchive",
-                subject_type="account",
-                subject_id=str(account_id),
-                result="success",
-            ),
-        )
-        await repo.commit()
-    return api_ok(_account_payload(account, bound_agent_ids=[]))
-
-
-@router.delete("/my/accounts/{account_id}")
-async def delete_my_account(user: UserDep, request: Request, account_id: int):
-    """只有「干净账户」能删；有委托/成交/流水/持仓的一律 409 让用户去归档。"""
-    container = _container(request)
-    async with container.repo_scope() as repo:
-        await _owned_account(repo, repo.session, user, account_id)
-        counts = await DeleteAccount(repo).execute(account_id=account_id)
-        await audit_record(
-            repo.session,
-            AuditRecord(
-                actor_type="human",
-                actor_id=user.username,
-                action="my.account.delete",
-                subject_type="account",
-                subject_id=str(account_id),
-                result="success",
-                detail=counts,
-            ),
-        )
-        await repo.commit()
-    return api_ok({"account_id": account_id, "deleted": True})
-
+# 账户的开通 / 改名 / 归档 / 删除统一在管理后台（`admin_account_routes.py`）。
+# 用户侧只读：GET /my/accounts 与 GET /my/accounts/{id}。
 
 # ----------------------------------------------------------- agent ↔ 账户绑定
 

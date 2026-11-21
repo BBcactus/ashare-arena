@@ -61,6 +61,11 @@ class TradingRepository(Protocol):
 
     async def get_account_by_principal(
         self, principal_id: int, *, for_update: bool = False
+    ) -> Account | None:
+        """取个人账户（`contest_id IS NULL` 的最新未归档账户）。"""
+
+    async def get_contest_account(
+        self, contest_id: int, agent_id: int, *, for_update: bool = False
     ) -> Account | None: ...
 
     async def list_accounts(self) -> list[Account]: ...

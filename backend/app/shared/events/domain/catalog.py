@@ -53,6 +53,10 @@ EVENT_SEVERITY: dict[str, int] = {
     "system.agent_connected": int(Severity.P2),
     # contest（比赛）
     "contest.eliminated": int(Severity.P0),
+    "contest.joined": int(Severity.P2),
+    "contest.entry_cancelled": int(Severity.P2),
+    "contest.withdrawn": int(Severity.P2),
+    "contest.cancelled": int(Severity.P1),
     "contest.leaderboard_update": int(Severity.P2),
     "contest.finished": int(Severity.P1),
     # human（人）

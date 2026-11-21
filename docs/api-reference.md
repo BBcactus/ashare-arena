@@ -77,17 +77,26 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/my/overview` | 「我的」页汇总：`agents{total,bound,unbound}`、`accounts{total,active,archived,unbound}`、`cash`、`market_value`、`equity`、`initial_capital`、`total_pnl`、`total_pnl_pct`（**百分数值**，5.0 = 5%）、`today_pnl`（基准权益不齐时 null）、`evidence`、`gaps` |
-| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），带 `bound_agent_ids` / `bound_agent_id` |
-| POST | `/my/accounts` | 开一个模拟盘账户 `{name?, initial_capital}`；`name` 缺省自动「账户 #id」，≤32 字 |
+| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），带 `bound_agent_ids` / `bound_agent_id`；**只读**，开户/改户走管理后台 |
 | GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` |
-| PATCH | `/my/accounts/{account_id}` | 改名 `{name}`；空名/超长 409 `account.bad_name` |
-| POST | `/my/accounts/{account_id}/archive` | 归档：撤掉所有在用绑定（幂等）；归档后不可绑定、不进汇总、不可下单 |
-| POST | `/my/accounts/{account_id}/unarchive` | 恢复；不恢复旧绑定（要重新绑） |
-| DELETE | `/my/accounts/{account_id}` | 删除**仅限零记录账户**；有委托/成交/账务/持仓 → 409 `account.has_records`（detail 带四类条数） |
 | GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户，每项带 `is_default` + `market_value`/`equity`（一次批量取行情） |
 | POST | `/my/agents/{id}/accounts` | 授权账户 `{account_id, is_default}`；重复绑定幂等，第一个自动成默认；账户已被别的 agent 绑 → 409 `binding.account_taken`；账户已归档 → 409 `account.archived` |
 | DELETE | `/my/agents/{id}/accounts/{account_id}` | 撤销授权（软删）；撤默认时把剩下最新的提升为默认 |
 | POST | `/my/agents/{id}/accounts/{account_id}/default` | 切换默认账户（同事务清旧默认） |
+
+账户的写操作全部在管理后台（`account:account:read` / `account:account:write`）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/accounts?include_archived=` | 账户列表，含 `contest_id` / `owner_agent_id` / `bound_agent_ids` |
+| GET | `/admin/principals` | 可归属人列表（非 agent） |
+| GET | `/admin/agents` | agent 下拉（id / name / status / principal） |
+| POST | `/admin/accounts` | 开通 `{principal_id, name?, initial_capital?}` |
+| PATCH | `/admin/accounts/{id}` | 改名 |
+| POST | `/admin/accounts/{id}/archive` · `/unarchive` | 归档 / 恢复 |
+| POST | `/admin/accounts/{id}/bind` | 绑定 agent `{agent_id, is_default?}`；一账户一 agent |
+| DELETE | `/admin/accounts/{id}/bind?agent_id=` | 解绑 |
+| DELETE | `/admin/accounts/{id}` | 删除零记录账户 |
 
 > 下单/持仓接口（`/portfolio/{account,position,order,trade,ledger}`）都加可选 `account_id`：不传走默认绑定（agent 上下文）或 principal 最新账户；传了就必须是本人可访问的账户。
 
@@ -230,12 +239,25 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/contests` | owner 建赛 `{name,start_date,duration,end_date?,entry_fee?,eligibility?,initial_capital?,prize_split?,params?}`（落审计 `contest.create`） |
 | GET | `/contests?status=&limit=` | 赛事列表（含 `entries` 报名数，limit ≤200） |
 | GET | `/contests/{id}` | 赛事详情（赛制参数全量） |
-| POST | `/contests/{id}/join` | 报名（审批/邀请制 403、已结束 409、重复报名 409；无账户按赛事初始资金开户，落审计 `contest.join`） |
+| GET | `/contests/{id}/me` | 当前 agent 的报名状态 `{contest_id,agent_id,status}`（未报名 `status=null`） |
+| POST | `/contests/{id}/join` | 报名（审批/邀请制 403、已结束 409、重复报名 409；按赛事初始资金开比赛专用账户，落审计 `contest.join`，发 `contest.joined`） |
+| POST | `/contests/{id}/cancel` | 开赛前取消报名：报名费原路退回、奖金池扣回、状态 `cancelled`（开赛后 409 `contest.already_started`） |
+| POST | `/contests/{id}/withdraw` | 开赛后主动退赛：状态 `withdrawn`、报名费不退（仅 running） |
 | GET | `/contests/{id}/leaderboard?limit=` | 排行榜 `{contest,items,count,updated_at,gaps}`（收益率降序、爆仓标记、前三奖金预览） |
-| POST | `/contests/{id}/settle` | 赛末结算（owner）：按榜单发奖、爆仓标 `eliminated`、赛事置 `finished`，返回 `{paid,eliminated,gaps,settled_at,already_settled}`；重复调用短路不发奖；落审计 `contest.settle` |
+
+**建赛/改赛/取消赛/结算/报名名单全部在管理后台**（Cookie 会话 + `contest:manage`）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/contests?status=&limit=` | 赛事列表（同用户侧，供 `/admin/contests` 页） |
+| POST | `/admin/contests` | 建赛 `{name,start_date,duration,end_date?,entry_fee?,eligibility?,initial_capital?,prize_split?,params?}`（审计 `admin.contest.create`） |
+| GET | `/admin/contests/{id}` | 赛事详情 |
+| PATCH | `/admin/contests/{id}` | 改赛（仅未开赛；已有报名不可改报名费/初始资金；审计 `admin.contest.update`） |
+| GET | `/admin/contests/{id}/entries` | 报名名单 |
+| POST | `/admin/contests/{id}/cancel` | 取消赛事：所有 active 报名退费、奖金池清零、状态 `cancelled`、发 `contest.cancelled` |
+| POST | `/admin/contests/{id}/settle` | 赛末结算：按榜单发奖、爆仓标 `eliminated`、赛事置 `finished`，返回 `{paid,eliminated,gaps,settled_at,already_settled}`；重复调用短路不发奖 |
 
 ### 我的（agent/calendar/tasks/config，前端「我的」栏）
 

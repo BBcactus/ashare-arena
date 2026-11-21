@@ -5,12 +5,15 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from app.competition.domain.models import (
     DEFAULT_PARAMS,
     DURATION_DAYS,
+    ZERO,
+    AgentRecord,
     Contest,
     ContestEntry,
     ContestStatus,
@@ -30,6 +33,8 @@ from app.shared.kernel.time import now_cn, trade_date_of
 
 MAX_CONTESTS_PER_LIST = 200
 MAX_LEADERBOARD_ROWS = 200
+
+logger = logging.getLogger(__name__)
 
 
 class CreateContest:
@@ -77,6 +82,155 @@ class CreateContest:
         created = await self.repo.create_contest(contest)
         await self.repo.commit()
         return created.to_payload(trade_date_of(now_cn()))
+
+
+class UpdateContest:
+    """管理员改赛事（仅开赛前、且没人报名时改钱相关字段）。"""
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(
+        self,
+        *,
+        contest_id: int,
+        name: str | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        entry_fee: Decimal | None = None,
+        eligibility: Eligibility | str | None = None,
+        initial_capital: Decimal | None = None,
+        prize_split: list[float] | None = None,
+        params: dict | None = None,
+    ) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        if contest.settled_at is not None:
+            raise Conflict("已结算的赛事不可修改", code="contest.settled")
+        if contest.phase(trade_date_of(now_cn())) is not ContestStatus.PENDING:
+            raise Conflict("只有未开赛的赛事可以修改", code="contest.already_started")
+
+        entries = await self.repo.count_entries(contest_id)
+        if entries and (entry_fee is not None or initial_capital is not None):
+            raise Conflict("已有报名，不能再改报名费/初始资金", code="contest.has_entries")
+
+        merged = dict(contest.params)
+        if params:
+            merged.update(params)
+        try:
+            contest.name = (name or contest.name).strip()
+            contest.start_date = start_date or contest.start_date
+            contest.end_date = end_date or contest.end_date
+            if entry_fee is not None:
+                contest.entry_fee = entry_fee
+            if eligibility is not None:
+                contest.eligibility = Eligibility(eligibility)
+            if initial_capital is not None:
+                contest.initial_capital = initial_capital
+            if prize_split is not None:
+                contest.prize_split = list(prize_split)
+            contest.params = merged
+            # 重新跑一遍领域不变量（日期 / 奖金比例 / 初始资金）
+            Contest(
+                id=contest.id,
+                name=contest.name,
+                start_date=contest.start_date,
+                end_date=contest.end_date,
+                duration=contest.duration,
+                status=contest.status,
+                entry_fee=contest.entry_fee,
+                eligibility=contest.eligibility,
+                initial_capital=contest.initial_capital,
+                prize_pool=contest.prize_pool,
+                prize_split=contest.prize_split,
+                params=contest.params,
+                settled_at=contest.settled_at,
+            )
+        except ValueError as exc:
+            raise InvalidArgument(str(exc)) from exc
+        await self.repo.save_contest(contest)
+        await self.repo.commit()
+        return contest.to_payload(trade_date_of(now_cn()))
+
+
+class CancelContest:
+    """管理员取消赛事：未结算才能取消；已报名的一律退报名费并清空奖金池。"""
+
+    def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
+        self.repo = repo
+        self.trading = trading
+
+    async def execute(self, *, contest_id: int, reason: str = "") -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        if contest.settled_at is not None or contest.status is ContestStatus.FINISHED:
+            raise Conflict("已结算的赛事不可取消", code="contest.settled")
+        if contest.status is ContestStatus.CANCELLED:
+            return {**contest.to_payload(trade_date_of(now_cn())), "refunded": 0}
+
+        entries = await self.repo.list_entries(contest_id)
+        refunded = 0
+        for entry in entries:
+            if entry.status is not EntryStatus.ACTIVE or entry.account_id is None:
+                continue
+            if contest.entry_fee > 0:
+                paid = await self.trading.credit(
+                    entry.account_id,
+                    contest.entry_fee,
+                    note=f"contest:{contest_id}:entry:refund",
+                    dedupe_key=f"contest:{contest_id}:entry:refund:{entry.agent_id}",
+                    ledger_type="contest_refund",
+                )
+                if not paid:
+                    raise Conflict(
+                        f"agent {entry.agent_id} 的报名费退款失败，取消未生效",
+                        code="contest.refund_failed",
+                    )
+            entry.status = EntryStatus.CANCELLED
+            entry.reason = reason or "赛事取消"
+            await self.repo.save_entry(entry)
+            refunded += 1
+
+        contest.status = ContestStatus.CANCELLED
+        contest.prize_pool = ZERO
+        await self.repo.save_contest(contest)
+        await self.repo.emit(
+            NewEvent(
+                type="contest.cancelled",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                payload={
+                    "contest_id": contest_id,
+                    "reason": reason or "赛事取消",
+                    "refunded": refunded,
+                },
+                dedupe_key=f"contest:{contest_id}:cancelled",
+                origin="rule",
+                as_of=now_cn(),
+            )
+        )
+        await self.repo.commit()
+        return {**contest.to_payload(trade_date_of(now_cn())), "refunded": refunded}
+
+
+class ListEntries:
+    """管理员看报名名单。"""
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        entries = await self.repo.list_entries(contest_id)
+        return {
+            "contest_id": contest_id,
+            "items": [entry.to_payload() for entry in entries],
+            "count": len(entries),
+        }
 
 
 class ListContests:
@@ -149,31 +303,195 @@ class JoinContest:
             raise Forbidden(f"agent 当前状态为 {agent.status}，不能报名")
 
         account_id = await self.trading.ensure_account(
-            agent.principal_id, contest.initial_capital, agent_id=agent_id
+            agent.principal_id,
+            contest.initial_capital,
+            agent_id=agent_id,
+            contest_id=contest_id,
         )
         # 报名费实扣（contest-config §2.1）：钱不够就不报名，避免「进了场但没付钱」
-        if contest.entry_fee > 0 and not await self.trading.charge(
-            account_id, contest.entry_fee, note=f"contest:{contest_id}:entry"
+        fee = contest.entry_fee
+        if fee > 0 and not await self.trading.charge(
+            account_id,
+            fee,
+            note=f"contest:{contest_id}:entry",
+            dedupe_key=f"contest:{contest_id}:entry:{agent_id}",
+            ledger_type="contest_entry",
         ):
             raise Conflict(
-                f"账户可用资金不足 {contest.entry_fee}，无法支付报名费",
+                f"账户可用资金不足 {fee}，无法支付报名费",
                 code="contest.insufficient_funds",
             )
-        entry = await self.repo.create_entry(
-            ContestEntry(
-                id=None,
-                contest_id=contest_id,
-                agent_id=agent_id,
-                account_id=account_id,
+        try:
+            entry = await self.repo.create_entry(
+                ContestEntry(
+                    id=None,
+                    contest_id=contest_id,
+                    agent_id=agent_id,
+                    account_id=account_id,
+                )
+            )
+            # 奖金池 = Σ 报名费（见 contest-config §2.2）
+            contest.prize_pool = (contest.prize_pool + fee).quantize(Decimal("0.01"))
+            await self.repo.save_contest(contest)
+            await self.repo.commit()
+        except Exception:
+            # charge 与 entry 不在同一事务：entry 落库失败（并发撞唯一约束等）必须退钱，
+            # 否则「没报上名却扣了报名费」。退款失败也不能盖住原始异常。
+            if fee > 0:
+                try:
+                    await self.trading.credit(
+                        account_id,
+                        fee,
+                        note=f"contest:{contest_id}:entry:refund",
+                        dedupe_key=f"contest:{contest_id}:entry:refund:{agent_id}",
+                        ledger_type="contest_refund",
+                    )
+                except Exception:  # pragma: no cover - 退款是尽力而为，原异常优先
+                    logger.exception(
+                        "报名失败后报名费退款失败 contest=%s agent=%s account=%s",
+                        contest_id,
+                        agent_id,
+                        account_id,
+                    )
+            raise
+        await self.repo.emit(
+            NewEvent(
+                type="contest.joined",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                payload={
+                    "contest_id": contest_id,
+                    "agent_id": agent_id,
+                    "account_id": account_id,
+                    "entry_fee": str(fee),
+                },
+                dedupe_key=f"entry:{contest_id}:{agent_id}",
+                origin=f"agent:{agent_id}",
+                as_of=now_cn(),
             )
         )
-        # 奖金池 = Σ 报名费（见 contest-config §2.2）
-        contest.prize_pool = (contest.prize_pool + contest.entry_fee).quantize(
-            Decimal("0.01")
-        )
-        await self.repo.save_contest(contest)
         await self.repo.commit()
         return entry.to_payload()
+
+
+class GetMyEntry:
+    """当前 agent 在这场比赛的报名状态（前端按钮据此显示 报名/取消报名/退赛）。"""
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int, agent_id: int) -> dict:
+        entry = await self.repo.get_entry(contest_id, agent_id)
+        if entry is None:
+            return {"contest_id": contest_id, "agent_id": agent_id, "status": None}
+        return entry.to_payload()
+
+
+class CancelEntry:
+    """开赛前取消报名：报名费原路退回，奖金池同步扣回（contest-config §2.1）。"""
+
+    def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
+        self.repo = repo
+        self.trading = trading
+
+    async def execute(self, *, contest_id: int, agent_id: int) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        if contest.phase(trade_date_of(now_cn())) is not ContestStatus.PENDING:
+            raise Conflict("开赛后不能取消报名，只能退赛", code="contest.already_started")
+        entry = await self.repo.get_entry(contest_id, agent_id)
+        if entry is None:
+            raise NotFound("没有报名记录", code="contest.entry_not_found")
+        if entry.status is not EntryStatus.ACTIVE:
+            raise Conflict("当前报名状态不可取消", code="contest.entry_not_active")
+
+        fee = contest.entry_fee
+        if fee > 0 and entry.account_id is not None:
+            refunded = await self.trading.credit(
+                entry.account_id,
+                fee,
+                note=f"contest:{contest_id}:entry:refund",
+                dedupe_key=f"contest:{contest_id}:entry:refund:{agent_id}",
+                ledger_type="contest_refund",
+            )
+            if not refunded:
+                raise Conflict("报名费退款失败，取消未生效", code="contest.refund_failed")
+
+        entry.status = EntryStatus.CANCELLED
+        entry.reason = "开赛前取消报名"
+        await self.repo.save_entry(entry)
+        contest.prize_pool = max(ZERO, (contest.prize_pool - fee).quantize(Decimal("0.01")))
+        await self.repo.save_contest(contest)
+        await self.repo.emit(
+            NewEvent(
+                type="contest.entry_cancelled",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                payload={
+                    "contest_id": contest_id,
+                    "agent_id": agent_id,
+                    "refunded": str(fee),
+                },
+                dedupe_key=f"entry_cancel:{contest_id}:{agent_id}",
+                origin=f"agent:{agent_id}",
+                as_of=now_cn(),
+            )
+        )
+        await self.repo.commit()
+        return entry.to_payload()
+
+
+class WithdrawContest:
+    """开赛后主动退赛：成绩保留在榜单外，报名费不退（钱已进奖金池）。"""
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int, agent_id: int, reason: str = "") -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        if contest.phase(trade_date_of(now_cn())) is not ContestStatus.RUNNING:
+            raise Conflict("只有进行中的赛事可以退赛", code="contest.not_running")
+        entry = await self.repo.get_entry(contest_id, agent_id)
+        if entry is None:
+            raise NotFound("没有报名记录", code="contest.entry_not_found")
+        if entry.status is not EntryStatus.ACTIVE:
+            raise Conflict("当前报名状态不可退赛", code="contest.entry_not_active")
+
+        entry.status = EntryStatus.WITHDRAWN
+        entry.reason = reason or "主动退赛"
+        await self.repo.save_entry(entry)
+        await self.repo.emit(
+            NewEvent(
+                type="contest.withdrawn",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                payload={
+                    "contest_id": contest_id,
+                    "agent_id": agent_id,
+                    "reason": entry.reason,
+                },
+                dedupe_key=f"withdraw:{contest_id}:{agent_id}",
+                origin=f"agent:{agent_id}",
+                as_of=now_cn(),
+            )
+        )
+        await self.repo.commit()
+        return entry.to_payload()
+
+
+def _bust_metrics(contest: Contest, snapshot) -> tuple[Decimal, bool]:
+    """收益率与爆仓判定（榜单与巡检共用同一口径）。"""
+    base = snapshot.initial_capital or contest.initial_capital
+    return_pct = (
+        ((snapshot.equity - base) / base).quantize(Decimal("0.000001"))
+        if base > 0
+        else Decimal(0)
+    )
+    threshold = Decimal(str(contest.params.get("bust_threshold", -0.90)))
+    return return_pct, return_pct <= threshold
 
 
 class GetLeaderboard:
@@ -198,7 +516,6 @@ class GetLeaderboard:
 
         entries = await self.repo.list_entries(contest_id)
         today = trade_date_of(now_cn())
-        bust_threshold = Decimal(str(contest.params.get("bust_threshold", -0.90)))
         gaps: list[str] = []
         rows: list[dict] = []
 
@@ -229,12 +546,7 @@ class GetLeaderboard:
                 )
                 continue
             base = snapshot.initial_capital or contest.initial_capital
-            return_pct = (
-                ((snapshot.equity - base) / base).quantize(Decimal("0.000001"))
-                if base > 0
-                else Decimal(0)
-            )
-            bust = return_pct <= bust_threshold
+            return_pct, bust = _bust_metrics(contest, snapshot)
             rows.append(
                 {
                     "agent_id": entry.agent_id,
@@ -309,21 +621,30 @@ class SettleContest:
                 "already_settled": True,
                 "as_of": at.isoformat(),
             }
+        # 赛末才结算（contest-config §4）：提前结算会冻结奖金，且 settled_at 不可逆。
+        if stored.phase(trade_date_of(at)) is not ContestStatus.FINISHED:
+            raise Conflict(
+                f"赛事未结束（{stored.start_date} ~ {stored.end_date}），不能结算",
+                code="contest.not_finished",
+            )
 
         board = await GetLeaderboard(self.repo, self.directory, self.trading).execute(
-            contest_id=contest_id
+            contest_id=contest_id, limit=MAX_LEADERBOARD_ROWS
         )
         fact = board.fact or {}
         contest = fact["contest"]
         items = fact["items"]
         paid: list[dict] = []
         eliminated: list[dict] = []
+        account_ids: set[int] = set()
         gaps = list(fact.get("gaps") or [])
 
         for row in items:
             entry = await self.repo.get_entry(contest_id, row["agent_id"])
             if entry is None:
                 continue
+            if entry.account_id is not None:
+                account_ids.add(entry.account_id)
             if row.get("bust") and entry.status is EntryStatus.ACTIVE:
                 entry.status = EntryStatus.ELIMINATED
                 entry.eliminated_at = at
@@ -335,8 +656,18 @@ class SettleContest:
             prize = Decimal(str(row.get("prize") or 0))
             if prize <= 0 or entry.account_id is None:
                 continue
+            agent = await self.directory.agent(row["agent_id"])
+            if agent is None:
+                gaps.append(f"agent:{row['agent_id']}.missing")
+                continue
+            # 奖金进个人账户：比赛账户赛后归档，钱留在里面等于拿不到。
+            target_account = await self.trading.ensure_personal_account(agent.principal_id)
             if await self.trading.credit(
-                entry.account_id, prize, note=f"contest:{contest_id}:prize"
+                target_account,
+                prize,
+                note=f"contest:{contest_id}:prize",
+                dedupe_key=f"contest:{contest_id}:prize:{row['agent_id']}",
+                ledger_type="contest_prize",
             ):
                 paid.append({"agent_id": row["agent_id"], "prize": str(prize)})
             else:
@@ -345,6 +676,31 @@ class SettleContest:
         stored.settled_at = at
         stored.status = ContestStatus.FINISHED
         await self.repo.save_contest(stored)
+
+        # 单场战绩：与 settled_at 同一事务写入；无快照的 agent 不写（不把「没数据」混进胜率分母）。
+        scored = [row for row in items if row.get("return_pct") is not None]
+        records = [
+            AgentRecord(
+                agent_id=row["agent_id"],
+                contest_id=contest_id,
+                return_pct=Decimal(str(row["return_pct"])),
+                rank=index,
+                win_rate=(
+                    Decimal("1.0000")
+                    if Decimal(str(row["return_pct"])) > 0
+                    else Decimal("0.0000")
+                ),
+                bust_rate=(
+                    Decimal("1.0000") if row.get("bust") else Decimal("0.0000")
+                ),
+            )
+            for index, row in enumerate(scored, start=1)
+        ]
+        await self.repo.save_agent_records(records)
+
+        # 赛后归档比赛账户（硬隔离收口）：撤绑定、退出下单解析；流水/持仓/榜单仍可读。
+        for account_id in sorted(account_ids):
+            await self.trading.archive_account(account_id)
 
         # 结算事件落事件中枢：淘汰是 P0（要立刻叫醒 owner），结束是 P1。
         for item in eliminated:
@@ -388,5 +744,84 @@ class SettleContest:
             "gaps": gaps,
             "settled_at": at.isoformat(),
             "already_settled": False,
+            "as_of": at.isoformat(),
+        }
+
+
+class ScanContestBusts:
+    """爆仓巡检：只标出局 + 发事件，不强平、不禁单、不冻结（proposal-bust-scan 口径）。
+
+    幂等：只扫 ACTIVE 的报名行；已淘汰的下一轮自然跳过，事件 `contest.eliminated`
+    另有 dedupe_key 兜底。
+    """
+
+    def __init__(
+        self,
+        repo: ContestRepositoryPort,
+        directory: AgentDirectoryPort,
+        trading: TradingAccountPort,
+    ) -> None:
+        self.repo = repo
+        self.directory = directory
+        self.trading = trading
+
+    async def execute(self, *, now: datetime | None = None) -> dict:
+        at = now or now_cn()
+        today = trade_date_of(at)
+        eliminated: list[dict] = []
+        gaps: list[str] = []
+        scanned = 0
+
+        for contest in await self.repo.list_contests(limit=200):
+            if contest.settled_at is not None:
+                continue
+            if contest.phase(today) is not ContestStatus.RUNNING:
+                continue
+            scanned += 1
+            for entry in await self.repo.list_entries(contest.id):
+                if entry.status is not EntryStatus.ACTIVE or entry.account_id is None:
+                    continue
+                snapshot = await self.trading.snapshot(entry.account_id)
+                if snapshot is None:
+                    gaps.append(f"agent:{entry.agent_id}.account.missing")
+                    continue
+                return_pct, bust = _bust_metrics(contest, snapshot)
+                if not bust:
+                    continue
+                reason = f"bust:{return_pct}"
+                entry.status = EntryStatus.ELIMINATED
+                entry.eliminated_at = at
+                entry.reason = reason
+                await self.repo.save_entry(entry)
+                await self.repo.emit(
+                    NewEvent(
+                        type="contest.eliminated",
+                        subject_type="contest",
+                        subject_id=str(contest.id),
+                        payload={
+                            "contest_id": contest.id,
+                            "agent_id": entry.agent_id,
+                            "reason": reason,
+                            "equity": str(snapshot.equity),
+                        },
+                        dedupe_key=f"elim:{contest.id}:{entry.agent_id}",
+                        origin="rule",
+                        as_of=at,
+                    )
+                )
+                eliminated.append(
+                    {
+                        "contest_id": contest.id,
+                        "agent_id": entry.agent_id,
+                        "return_pct": str(return_pct),
+                    }
+                )
+
+        if eliminated:
+            await self.repo.commit()
+        return {
+            "scanned_contests": scanned,
+            "eliminated": eliminated,
+            "gaps": gaps,
             "as_of": at.isoformat(),
         }

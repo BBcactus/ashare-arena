@@ -389,7 +389,13 @@ source          text        -- contest | personal
 day_start_equity Decimal(18,2) NULL  -- 当日权益基准（mandate 日亏损校验用）
 day_start_date  date        NULL     -- 基准所属交易日
 archived_at     timestamptz NULL     -- 归档时间；NULL=可用
+contest_id      bigint NULL          -- 非空 = 比赛账户（硬隔离）
+owner_agent_id  bigint NULL          -- 比赛账户归属 agent
 ```
+
+> 比赛账户：一场比赛 × 一个 agent 一个账户（`UNIQUE(contest_id, owner_agent_id) WHERE contest_id IS NOT NULL`），
+> `source='contest'`、`withdrawable_cash` 恒 0、绑定即默认；个人账户查询只取 `contest_id IS NULL`。
+> 赛后结算归档比赛账户，奖金进个人账户。见 `docs/proposal-contest-isolation.md`。
 
 > `day_start_equity` / `day_start_date` 由调度器每交易日 09:20 记录（`mandate-baseline`），
 > 首次买入惰性补齐；只在「今天还没记过」时写，历史行不回填。
@@ -497,10 +503,13 @@ UNIQUE(account_id, code)
 id              bigint PK
 account_id      bigint
 trade_date      date
-type            text        -- buy/sell/fee/roll/deposit/withdraw/prize
+type            text        -- buy/sell/fee/roll/deposit/withdraw/contest_entry/contest_prize/contest_refund
 delta_cash      Decimal(18,2) -- 有正负
+delta_qty       int
 balance_after   Decimal(18,2)
 ref_id          bigint      -- 关联 order/trade/roll
+note            text
+dedupe_key      text NULL   -- 业务幂等键；UNIQUE WHERE dedupe_key IS NOT NULL
 created_at      timestamptz
 ```
 
@@ -518,7 +527,7 @@ UNIQUE(account_id, trade_date)
 
 > 已落地（迁移 `bf4433d1b5a3`）：`contest` + `contest_entry` 两张表。**赛制参数收敛进 `contest.params` 一列 jsonb**（键名同 contest-config.md），
 > 只有参与查询/排序的字段单独成列——加一种赛制不再加列。`contest_application` / `leaderboard_snapshot` /
-> `violation` / `agent_record` / `prize_payout` 仍是规划表，做审批流与战绩归档时再建。
+> `violation` / `prize_payout` 仍是规划表，做审批流与报表时再建；`agent_record` 已落地。
 
 ### contest（比赛，参数是数据不是代码）
 ```
@@ -586,16 +595,20 @@ detail          jsonb
 created_at      timestamptz
 ```
 
-### agent_record（战绩档案，跨赛制聚合）
+### agent_record（单场战绩，结算时写入）
 ```
 id              bigint PK
 agent_id        bigint
 contest_id      bigint
-win_rate        Decimal(5,4)
-bust_rate       Decimal(5,4)
-return_pct      Decimal(7,4)
-rank            int NULL
+return_pct      Decimal(7,4)  -- 结算时收益率
+rank            int           -- 终榜名次（无快照的 agent 不写此行）
+win_rate        Decimal(5,4)  -- 单场 0/1：return_pct > 0
+bust_rate       Decimal(5,4)  -- 单场 0/1：该场爆仓
+created_at      timestamptz
+UNIQUE(contest_id, agent_id)
 ```
+> 一行 = 一场比赛一个 agent 的终态；跨场胜率/爆仓率 = `AVG(win_rate)` / `AVG(bust_rate)`，
+> 不存聚合行。见 `docs/proposal-agent-record.md`。
 
 ### prize_payout（奖金发放）
 ```

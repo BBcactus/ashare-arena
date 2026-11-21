@@ -31,6 +31,15 @@ from app.shared.infra.db import Base
 class CapitalAccount(Base):
     __tablename__ = "capital_account"
     __table_args__ = (
+        Index(
+            "uq_capital_account_contest_agent",
+            "contest_id",
+            "owner_agent_id",
+            unique=True,
+            postgresql_where=text("contest_id IS NOT NULL"),
+            sqlite_where=text("contest_id IS NOT NULL"),
+        ),
+        Index("ix_capital_account_contest", "contest_id"),
         Index("ix_capital_account_principal", "principal_id"),
         Index("ix_capital_account_principal_archived", "principal_id", "archived_at"),
     )
@@ -56,6 +65,9 @@ class CapitalAccount(Base):
     day_start_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     # 归档：有交易记录的账户不删只归档，归档后不参与下单解析与汇总
     archived_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    # 比赛账户归属：contest_id 非空 = 比赛专用账户（与个人账户硬隔离）
+    contest_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    owner_agent_id: Mapped[int | None] = mapped_column(ID, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
@@ -159,6 +171,14 @@ class OmsLedger(Base):
     __table_args__ = (
         Index("ix_oms_ledger_account_date", "account_id", "trade_date"),
         Index("ix_oms_ledger_ref", "ref_id"),
+        # 幂等键：同一笔业务只落一条流水（NULL 不参与唯一）
+        Index(
+            "uq_oms_ledger_dedupe",
+            "dedupe_key",
+            unique=True,
+            postgresql_where=text("dedupe_key IS NOT NULL"),
+            sqlite_where=text("dedupe_key IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -172,6 +192,7 @@ class OmsLedger(Base):
     balance_after: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
     ref_id: Mapped[int | None] = mapped_column(ID)
     note: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    dedupe_key: Mapped[str | None] = mapped_column(TEXT, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

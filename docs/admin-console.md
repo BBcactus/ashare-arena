@@ -72,6 +72,7 @@ POST /api/v1/admin/auth/login  {username, password}
 ├─ /admin/contests              比赛管理
 │   ├─ /admin/contests/new      创建比赛（7 组参数表单）
 │   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
+├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除）
 ├─ /admin/agents                Agent 管理
 │   └─ /admin/agents/:id        详情（mandate / 记忆 / 会话 / 审计）
 ├─ /admin/config                配置中心
@@ -90,6 +91,8 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.1 比赛管理（competition）
 
+> **已落地（2026-11-21）**：`/admin/contests` 页面 + `/api/v1/admin/contests` 已提供列表、创建、编辑（仅未开赛）、报名名单、取消赛事（全员退费）、结算。读用 `contest:contest:read`，写用 `contest:contest:write`，结算用 `contest:settle:write`。当前状态机是 `pending / running / finished / cancelled`（按日期推导 phase），下表里的 draft/applying 等七态与报名审批流仍是规划。
+
 状态机：`draft → published → applying → running → settling → finished → archived`，**只允许顺向流转**，回退需 `super_admin` + reason。
 
 | 功能 | 说明 |
@@ -105,6 +108,21 @@ POST /api/v1/admin/auth/login  {username, password}
 
 - 参数全部落 `config` 表 `contest.<id>.<field>`，**规则是数据不是代码**（`contest-config.md` §3）。
 - 高风险操作（发布 / 开赛 / 结算 / 撤销出局）**二次确认 + reason 必填**。
+
+### 3.1a 账户管理（trading）
+
+> **已落地（2026-11-21）**：`/admin/accounts` 页面 + `/api/v1/admin/accounts`。资本账户的开通、改名、归档/恢复、删除统一走这里；用户前端只读（`/me/accounts` 不再提供新建与写操作）。读用 `account:account:read`，写用 `account:account:write`（`operator` 角色默认拥有，见迁移 `20261124_acctperm01`）。
+
+| 功能 | 说明 |
+|---|---|
+| 列表 | 按归属人过滤；区分个人账户 / 比赛账户（`contest_id`），显示初始本金、现金、可用与绑定 agent；默认含已归档 |
+| 开通 | 指定归属人 `principal_id` + 账户名 + 初始本金；比赛账户由报名自动创建，不在这里开 |
+| 改名 | 内联弹窗，审计 `admin.account.rename` |
+| 归档 / 恢复 | 有交易记录的账户只能归档；恢复后可继续使用 |
+| 绑定 / 解绑 agent | 一个账户同时只能绑一个 agent，第一个绑定自动成为默认；技能端不再提供绑定入口 |
+| 删除 | 仅无任何交易/持仓记录的空账户；有记录请归档 |
+
+**归属人**：`GET /api/v1/admin/principals` 只列非 agent 的人类主体。账户归属在 `capital_account.principal_id`，绑定关系回答「谁在用」（`account-ledger.md`）。
 
 ### 3.2 Agent 管理（agent + identity）
 

@@ -339,7 +339,7 @@ class OrderMatcher:
                     position.cost_price = Decimal("0.0000")
                 delta_qty = -fill.qty
 
-            account.withdrawable_cash = money(account.cash - account.frozen_cash)
+            account.sync_withdrawable()
             order.filled_qty += fill.qty
             order.filled_amount = money(prior_amount + amount)
             prior_amount = order.filled_amount

@@ -1,0 +1,214 @@
+"""比赛管理后台 REST（`/api/v1/admin/contests`，管理员 Cookie 会话 + RBAC）。
+
+前端 `/admin/contests` 用；用户侧 `/api/v1/contests` 只保留报名/取消/退赛。
+"""
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, Field
+
+from app.competition.application.contests import (
+    CancelContest,
+    CreateContest,
+    GetContest,
+    ListContests,
+    ListEntries,
+    SettleContest,
+    UpdateContest,
+)
+from app.competition.domain.models import ContestStatus, Duration, Eligibility
+from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
+from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.core.config import settings
+from app.identity.api.admin_deps import require_admin
+from app.identity.domain.admin import AdminPrincipal
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
+from app.shared.infra.db import session_scope
+from app.shared.kernel.envelope import api_ok
+
+router = APIRouter(prefix="/api/v1/admin", tags=["admin-contest"])
+
+AdminDep = Annotated[AdminPrincipal, Depends(require_admin("contest:contest:read"))]
+AdminWriteDep = Annotated[AdminPrincipal, Depends(require_admin("contest:contest:write"))]
+AdminSettleDep = Annotated[AdminPrincipal, Depends(require_admin("contest:settle:write"))]
+
+
+class ContestBody(BaseModel):
+    name: str = Field(..., min_length=1, max_length=64)
+    start_date: date
+    duration: Duration = Duration.SEASON_90
+    end_date: date | None = None
+    entry_fee: Decimal = Field(Decimal("10000.00"), ge=0)
+    eligibility: Eligibility = Eligibility.OPEN
+    initial_capital: Decimal = Field(Decimal("100000.00"), gt=0)
+    prize_pool: Decimal | None = Field(None, ge=0)
+    prize_split: list[float] | None = None
+    params: dict | None = None
+
+
+class ContestPatch(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=64)
+    start_date: date | None = None
+    end_date: date | None = None
+    entry_fee: Decimal | None = Field(None, ge=0)
+    eligibility: Eligibility | None = None
+    initial_capital: Decimal | None = Field(None, gt=0)
+    prize_split: list[float] | None = None
+    params: dict | None = None
+
+
+class ReasonBody(BaseModel):
+    reason: str = ""
+
+
+def _trading(request: Request) -> TradingAccountAdapter:
+    return TradingAccountAdapter(settings, request.app.state.trading.market)
+
+
+@router.get("/contests")
+async def admin_list_contests(
+    admin: AdminDep,
+    status: Annotated[ContestStatus | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    async with session_scope() as session:
+        items = await ListContests(SqlContestRepository(session)).execute(
+            status=status, limit=limit
+        )
+    return api_ok({"items": items, "count": len(items)})
+
+
+@router.post("/contests")
+async def admin_create_contest(body: ContestBody, request: Request, admin: AdminWriteDep):
+    async with session_scope() as session:
+        contest = await CreateContest(SqlContestRepository(session)).execute(
+            name=body.name,
+            start_date=body.start_date,
+            duration=body.duration,
+            end_date=body.end_date,
+            entry_fee=body.entry_fee,
+            eligibility=body.eligibility,
+            initial_capital=body.initial_capital,
+            prize_pool=body.prize_pool,
+            prize_split=body.prize_split,
+            params=body.params,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.contest.create",
+                subject_type="contest",
+                subject_id=str(contest.get("id")),
+                result="success",
+                detail={"name": body.name, "start_date": str(body.start_date)},
+            ),
+        )
+        await session.commit()
+    return api_ok(contest)
+
+
+@router.get("/contests/{contest_id}")
+async def admin_get_contest(contest_id: int, admin: AdminDep):
+    async with session_scope() as session:
+        contest = await GetContest(SqlContestRepository(session)).execute(contest_id)
+    return api_ok(contest)
+
+
+@router.patch("/contests/{contest_id}")
+async def admin_update_contest(
+    contest_id: int, body: ContestPatch, request: Request, admin: AdminWriteDep
+):
+    async with session_scope() as session:
+        contest = await UpdateContest(SqlContestRepository(session)).execute(
+            contest_id=contest_id,
+            name=body.name,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            entry_fee=body.entry_fee,
+            eligibility=body.eligibility,
+            initial_capital=body.initial_capital,
+            prize_split=body.prize_split,
+            params=body.params,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.contest.update",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                result="success",
+                detail={"fields": sorted(body.model_dump(exclude_none=True))},
+            ),
+        )
+        await session.commit()
+    return api_ok(contest)
+
+
+@router.get("/contests/{contest_id}/entries")
+async def admin_list_entries(contest_id: int, admin: AdminDep):
+    async with session_scope() as session:
+        result = await ListEntries(SqlContestRepository(session)).execute(
+            contest_id=contest_id
+        )
+    return api_ok(result)
+
+
+@router.post("/contests/{contest_id}/cancel")
+async def admin_cancel_contest(
+    contest_id: int,
+    request: Request,
+    admin: AdminDep,
+    body: ReasonBody | None = None,
+):
+    reason = body.reason if body else ""
+    async with session_scope() as session:
+        result = await CancelContest(
+            SqlContestRepository(session), _trading(request)
+        ).execute(contest_id=contest_id, reason=reason)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.contest.cancel",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                result="success",
+                detail={"reason": reason, "refunded": result.get("refunded")},
+            ),
+        )
+        await session.commit()
+    return api_ok(result)
+
+
+@router.post("/contests/{contest_id}/settle")
+async def admin_settle_contest(contest_id: int, request: Request, admin: AdminSettleDep):
+    async with session_scope() as session:
+        result = await SettleContest(
+            SqlContestRepository(session),
+            SqlAgentDirectory(),
+            _trading(request),
+        ).execute(contest_id=contest_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.contest.settle",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                result="ok",
+                detail={"paid": result["paid"], "eliminated": result["eliminated"]},
+            ),
+        )
+        await session.commit()
+    return api_ok(result)

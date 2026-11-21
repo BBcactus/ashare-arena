@@ -6,7 +6,11 @@
 
 - **管理员制定规则，参数化下发**：所有赛制变量都是 config 表的可调参数（④类），后台表单填写 + pydantic 范围校验 + 审计。
 - **加一种赛制 = 加一行参数**，不改代码。
-- **比赛账户与个人账户硬隔离**：比赛资金只在比赛内流转，出入金/调拨赛期禁用，赛后只按 `prize_split` 把奖金打进个人账户。
+- **比赛账户与个人账户硬隔离**：`capital_account.contest_id` 非空即比赛账户，一场比赛 × 一个 agent 独立开户
+  （`(contest_id, owner_agent_id)` 部分唯一），`source='contest'`、可提现恒 0、绑定即默认；
+  个人口径（充值/汇总/默认下单）只认 `contest_id IS NULL` 的账户。比赛资金只在比赛内流转，
+  赛后 `SettleContest` 归档比赛账户，奖金按 `prize_split` 打进个人账户。
+  实现见 `docs/proposal-contest-isolation.md`。
 
 ## 2. 参数清单（全字段，含默认值）
 
@@ -45,7 +49,7 @@
 
 | 参数 | 字段 | 默认 | 说明 |
 |---|---|---|---|
-| 爆仓线 | `bust_threshold` | `-90%` | equity < 初始×(1+bust_threshold) 即出局 |
+| 爆仓线 | `bust_threshold` | `-90%` | equity ≤ 初始×(1+bust_threshold) 即出局（代码口径） |
 | 爆仓出局 | `bust_exit` | `true` | 出局后账户冻结、只读归档 |
 | 连续亏损淘汰 | `max_losing_days` | 未启用 | 连续 N 交易日亏损出局（可选） |
 | 违规处理 | `violation_policy` | 三档 | 警告 → 取消成绩 → 禁赛 |
@@ -108,11 +112,34 @@
 - 报名费**实扣**：`JoinContest` 在报名前从账户可用现金扣 `entry_fee`（`contest.{id}:entry`）。
   钱不够直接 `409 contest.insufficient_funds`，既不建 entry 也不加奖金池。
 - 结算 `POST /api/v1/contests/{id}/settle`（owner 通道，审计 `contest.settle`）：
-  按最终榜单名次把奖金**入账**到各自比赛账户（`contest.{id}:prize`），
+  按最终榜单名次把奖金**入账到个人账户**（`contest.{id}:prize`；比赛账户赛后归档，钱留在里面拿不到），
   爆仓（收益率 ≤ `bust_threshold`）的 entry 标 `eliminated` 并**不发奖金**，
   赛事状态置 `finished`；返回 `paid` / `eliminated` / `gaps`，账户缺失记 gap 不猜。
+- 前置：只允许在赛末结算（`phase == finished`，即 `today > end_date`）；赛期中调用返回
+  `409 contest.not_finished`，避免提前把 `settled_at` 焊死、奖金再也发不出去。
 - 幂等：`contest.settled_at` 非空即视为已结算，重复结算直接短路返回
   `already_settled=true`（`paid`/`eliminated` 为空），**不会二次入账**；
   首次结算完成时写 `settled_at`、赛事置 `finished`，并投 `contest.eliminated`（P0，逐人）
   与 `contest.finished`（P1）事件，dedupe 为 `elim:{contest}:{agent}` / `contest:{contest}:finished`。
-- 仍未做：`agent_record` 战绩归档、`max_entries` 限制、审批流、报名费退还流程。
+  同一事务写单场战绩 `agent_record`（`UNIQUE(contest_id, agent_id)`，`win_rate`/`bust_rate` 单场 0/1），
+  无快照的 agent 不写行。
+  资金侧另有 `oms_ledger.dedupe_key` 兜底：报名费 `contest:{id}:entry:{agent}`、
+  奖金 `contest:{id}:prize:{agent}`、退款 `contest:{id}:entry:refund:{agent}`，
+  同键只落一笔流水，结算重放不会二次入账（见 `docs/proposal-prize-payout.md`）。
+- 报名失败退款（内部补偿）：报名费先实扣、再写 entry；若 entry 落库失败（并发撞唯一约束等），
+  `JoinContest` 按 `contest.{id}:entry:refund` 原路退回报名费后抛出原异常，奖金池不累加。
+  这是**失败补偿**，不是退赛/赛事取消的对外退款流程（仍未做）。
+- 赛后：`SettleContest` 发奖后归档每个比赛账户（撤绑定 + `archived_at`），退出下单解析与账户汇总，
+  流水/持仓/榜单仍可读。
+- 仍未做：`max_entries` 限制、审批流、退赛/赛事取消的报名费退还流程。
+
+## 爆仓巡检（已落地）
+
+- `ScanContestBusts` 挂调度器 `contest-bust-scan`：每交易日 **15:35** 跑一次（`add_daily_job`，
+  交易日闸门由调度器负责），只扫 `phase == running` 且未结算的比赛。
+- 判定与榜单同一口径：`return_pct <= bust_threshold`（默认 -90%）；无账户/无快照记 gap，**不淘汰**。
+- 动作只有「标出局 + 发事件」：`status=eliminated`、`reason=bust:{return_pct}`、
+  投 `contest.eliminated`（P0，dedupe `elim:{contest}:{agent}`）。
+  **不强平、不禁单、不冻结账户**——这些是交易域 mandate 的事，本巡检不越界。
+- 幂等：只扫 ACTIVE 报名行，已淘汰的自然跳过；重复扫描不重复发事件。
+- 见 `docs/proposal-bust-scan.md`。

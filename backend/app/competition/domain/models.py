@@ -46,7 +46,8 @@ class Eligibility(StrEnum):
 class EntryStatus(StrEnum):
     ACTIVE = "active"
     ELIMINATED = "eliminated"  # 爆仓 / 违规出局
-    WITHDRAWN = "withdrawn"
+    WITHDRAWN = "withdrawn"  # 开赛后主动退赛（报名费不退）
+    CANCELLED = "cancelled"  # 开赛前取消报名（报名费原路退回）
 
 
 #: 默认奖金分配（前三名 50/30/20），创建时可改。
@@ -163,4 +164,29 @@ class ContestEntry:
                 self.eliminated_at.isoformat() if self.eliminated_at else None
             ),
             "reason": self.reason,
+        }
+
+
+@dataclass(slots=True)
+class AgentRecord:
+    """单场战绩（一场比赛一个 agent 一条终态记录，见 proposal-agent-record.md）。
+
+    `win_rate` / `bust_rate` 在单场行里只取 0 或 1，跨场聚合 = AVG。
+    """
+
+    agent_id: int
+    contest_id: int
+    return_pct: Decimal
+    rank: int
+    win_rate: Decimal
+    bust_rate: Decimal
+
+    def to_payload(self) -> dict:
+        return {
+            "agent_id": self.agent_id,
+            "contest_id": self.contest_id,
+            "return_pct": str(self.return_pct),
+            "rank": self.rank,
+            "win_rate": str(self.win_rate),
+            "bust_rate": str(self.bust_rate),
         }

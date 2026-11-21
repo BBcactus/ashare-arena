@@ -92,6 +92,8 @@ def _account(row: CapitalAccount) -> Account:
         day_start_date=row.day_start_date,
         name=row.name or "",
         archived_at=row.archived_at,
+        contest_id=row.contest_id,
+        owner_agent_id=row.owner_agent_id,
     )
 
 
@@ -182,14 +184,30 @@ class SqlTradingRepository:
     async def get_account_by_principal(
         self, principal_id: int, *, for_update: bool = False
     ) -> Account | None:
+        """个人账户口径：比赛账户不算，避免个人充值/汇总/默认下单误落比赛资金池。"""
         stmt = (
             select(CapitalAccount)
             .where(
                 CapitalAccount.principal_id == principal_id,
                 CapitalAccount.archived_at.is_(None),
+                CapitalAccount.contest_id.is_(None),
             )
             .order_by(CapitalAccount.id.desc())
             .limit(1)
+        )
+        if for_update:
+            stmt = stmt.with_for_update()
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _account(row) if row else None
+
+    async def get_contest_account(
+        self, contest_id: int, agent_id: int, *, for_update: bool = False
+    ) -> Account | None:
+        """比赛专用账户：一场比赛一个 agent 一个，不复用个人账户。"""
+        stmt = select(CapitalAccount).where(
+            CapitalAccount.contest_id == contest_id,
+            CapitalAccount.owner_agent_id == agent_id,
+            CapitalAccount.archived_at.is_(None),
         )
         if for_update:
             stmt = stmt.with_for_update()
@@ -344,6 +362,8 @@ class SqlTradingRepository:
             source=account.source,
             day_start_equity=account.day_start_equity,
             day_start_date=account.day_start_date,
+            contest_id=account.contest_id,
+            owner_agent_id=account.owner_agent_id,
         )
         self.session.add(row)
         await self.session.flush()
@@ -543,7 +563,29 @@ class SqlTradingRepository:
                 balance_after=entry.balance_after,
                 ref_id=entry.ref_id,
                 note=entry.note,
+                dedupe_key=entry.dedupe_key,
             )
+        )
+
+    async def get_ledger_by_dedupe(self, dedupe_key: str) -> LedgerEntry | None:
+        row = (
+            await self.session.execute(
+                select(OmsLedger).where(OmsLedger.dedupe_key == dedupe_key)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        return LedgerEntry(
+            id=row.id,
+            account_id=row.account_id,
+            trade_date=row.trade_date,
+            type=LedgerType(row.type),
+            delta_cash=row.delta_cash,
+            delta_qty=row.delta_qty,
+            balance_after=row.balance_after,
+            ref_id=row.ref_id,
+            note=row.note,
+            dedupe_key=row.dedupe_key,
         )
 
     async def list_ledger(self, account_id: int, limit: int = 100) -> list[LedgerEntry]:
@@ -566,6 +608,7 @@ class SqlTradingRepository:
                 balance_after=row.balance_after,
                 ref_id=row.ref_id,
                 note=row.note,
+                dedupe_key=row.dedupe_key,
             )
             for row in rows
         ]

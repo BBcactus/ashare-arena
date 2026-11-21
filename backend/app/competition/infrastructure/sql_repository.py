@@ -4,9 +4,11 @@ from __future__ import annotations
 from decimal import Decimal
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.competition.domain.models import (
+    AgentRecord,
     Contest,
     ContestEntry,
     ContestStatus,
@@ -14,6 +16,7 @@ from app.competition.domain.models import (
     Eligibility,
     EntryStatus,
 )
+from app.competition.infrastructure.models import AgentRecordRow
 from app.competition.infrastructure.models import Contest as ContestRow
 from app.competition.infrastructure.models import ContestEntry as EntryRow
 from app.shared.events.application.publish import PublishEvent
@@ -100,8 +103,14 @@ class SqlContestRepository:
         if row is None:
             return
         row.status = contest.status.value
+        row.name = contest.name
+        row.start_date = contest.start_date
         row.end_date = contest.end_date
+        row.entry_fee = contest.entry_fee
+        row.eligibility = contest.eligibility.value
+        row.initial_capital = contest.initial_capital
         row.prize_pool = contest.prize_pool
+        row.prize_split = list(contest.prize_split)
         row.params = dict(contest.params)
         row.settled_at = contest.settled_at
         await self.session.flush()
@@ -155,6 +164,31 @@ class SqlContestRepository:
         row.eliminated_at = entry.eliminated_at
         row.reason = entry.reason
         await self.session.flush()
+
+    async def save_agent_records(self, records: list[AgentRecord]) -> int:
+        """批量写战绩；同 (contest_id, agent_id) 已存在则跳过，返回新插入行数。"""
+        if not records:
+            return 0
+        stmt = (
+            insert(AgentRecordRow)
+            .values(
+                [
+                    {
+                        "agent_id": record.agent_id,
+                        "contest_id": record.contest_id,
+                        "return_pct": record.return_pct,
+                        "rank": record.rank,
+                        "win_rate": record.win_rate,
+                        "bust_rate": record.bust_rate,
+                    }
+                    for record in records
+                ]
+            )
+            .on_conflict_do_nothing(index_elements=["contest_id", "agent_id"])
+        )
+        result = await self.session.execute(stmt)
+        await self.session.flush()
+        return int(result.rowcount or 0)
 
     async def commit(self) -> None:
         await self.session.commit()

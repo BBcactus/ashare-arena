@@ -28,6 +28,12 @@
 | cash | numeric | 现金余额 |
 | frozen_cash | numeric | 冻结资金（挂单买入）★ 新增 |
 | withdrawable_cash | numeric | 可取资金 ★ 新增（比赛账户恒 0） |
+| contest_id | bigint NULL | 非空 = 比赛账户（一场比赛一个 agent 一个账户，部分唯一 `(contest_id, owner_agent_id)`） |
+| owner_agent_id | bigint NULL | 比赛账户归属 agent |
+
+> **个人账户口径**：`get_account_by_principal` 只取 `contest_id IS NULL` 的未归档账户，
+> 个人充值/汇总/默认下单不会误落比赛资金。比赛账户赛后归档（`archived_at`），流水历史保留。
+> 详见 `docs/proposal-contest-isolation.md`。
 
 ### 2. oms_position（持仓）
 
@@ -44,12 +50,16 @@
 | 列 | 说明 |
 |---|---|
 | account_id | |
-| kind | `init` / `buy` / `sell` / `fee` / `deposit` / `withdraw` |
+| type | `init` / `buy` / `sell` / `fee` / `deposit` / `withdraw` / `contest_entry`（报名费）/ `contest_prize`（奖金）/ `contest_refund`（报名费退款） |
 | delta_cash | 现金变动（正负） |
 | delta_qty | 数量变动（仅 buy/sell） |
 | ref | 关联 trade_id / order_id |
 | note | 说明 |
+| dedupe_key | 业务幂等键，非空时同键只允许一条流水（比赛报名/发奖重放不会二次入账） |
 | trade_date | 交易日 |
+
+> 比赛域的资金进出（报名费、奖金、退款）必须落流水：账户加减钱与流水写入在**同一事务**，
+> 且带 `dedupe_key`（如 `contest:1:prize:2`）。重放时先按键查流水，存在即视为已处理。
 
 ### 4. oms_trade（成交回报）
 
