@@ -350,6 +350,16 @@ class SqlEventStore:
         ).scalars()
         return [_run(row) for row in rows]
 
+    async def list_runs_by_ids(self, ids: Sequence[int]) -> list[RunRecord]:
+        if not ids:
+            return []
+        rows = (
+            await self.session.execute(
+                select(RunRecordRow).where(RunRecordRow.id.in_(list(ids)))
+            )
+        ).scalars()
+        return [_run(row) for row in rows]
+
     async def open_run(
         self,
         *,

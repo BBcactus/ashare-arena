@@ -47,6 +47,16 @@ class IdentityRepositoryPort(Protocol):
 
     async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]: ...
 
+    async def list_agents_by_owner_page(
+        self, owner_user_id: int, *, offset: int, limit: int
+    ) -> tuple[list[Agent], int]:
+        """「我的 agent」分页：过滤条件在 SQL 里，返回 (本页, 总数)。"""
+        ...
+
+    async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
+        """按「归属人 + id」取单个 agent；别人的 id 查不到（调用方转 404）。"""
+        ...
+
     async def update_agent_profile(
         self,
         agent_id: int,

@@ -44,9 +44,10 @@ code_anchor: [backend/app]
 | POST | `/auth/register` | 注册（`USER_REGISTRATION_OPEN=true` 时可自助；关掉后仅 owner 可开户）。用户名 3-32 位 `[a-z0-9_.-]`，口令 ≥8 位 |
 | POST | `/auth/login` | 账号密码换 JWT（`{access_token, token_type, expires_at, user}`）；失败统一「用户名或口令不对」，不泄露账号是否存在 |
 | GET | `/auth/me` | 当前用户 + `agent_count`（需 Bearer JWT） |
-| GET | `/my/agents` | 我的 agent 列表（严格 1:n；**他人的 agent 不在列表里**） |
+| GET | `/my/agents?page=&page_size=` | 我的 agent 列表（**后端分页**：`fact.pagination` 的 `total` 来自 `count(*)`；严格 `owner_user_id` 过滤，他人的 agent 不在任何一页） |
 | POST | `/my/agents` | 在我的号下建 agent（归属当前用户；mandate 缺省取 `settings.default_*`） |
-| GET | `/my/agents/{agent_id}` | 我的 agent 详情；不是自己的返回 **404**（防枚举） |
+| GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`）；不是自己的返回 **404**（防枚举） |
+| GET | `/my/agents/{agent_id}/history?page=&page_size=` | 历史时间线：`run_record` ∪ 相关 `event`（`UNION ALL` 在 SQL 里排序分页，时间倒序）；别人的 agent **404**。口径见 `my-agent.md` §3 |
 | GET | `/my/agents/{agent_id}/connect` | 接入总览：`base_url`、`urls{install_md, skill_md, stream}`、`mcp_config`（apikey 占位）、`onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |

@@ -109,7 +109,7 @@ def category_of(event_type: str) -> ActivityCategory:
     return ActivityCategory.SYSTEM
 
 
-def _related(payload: dict[str, Any]) -> list[dict[str, str]]:
+def related(payload: dict[str, Any]) -> list[dict[str, str]]:
     """从 payload 抽出可点开的关联对象（去重、不递归）。"""
     items: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -125,7 +125,7 @@ def _related(payload: dict[str, Any]) -> list[dict[str, str]]:
     return items
 
 
-def _event_item(event: EventRecord) -> dict[str, Any]:
+def event_item(event: EventRecord) -> dict[str, Any]:
     title = _TYPE_TITLE.get(event.type, event.type)
     return {
         "kind": "event",
@@ -145,7 +145,7 @@ def _event_item(event: EventRecord) -> dict[str, Any]:
         "severity": event.severity,
         "event_type": event.type,
         "subject": {"type": event.subject_type, "id": event.subject_id},
-        "related": _related(event.payload),
+        "related": related(event.payload),
     }
 
 
@@ -187,7 +187,7 @@ def _wake_item(wake, run: RunRecord | None, event: EventRecord | None) -> dict[s
             if event is not None
             else None
         ),
-        "related": _related(payload),
+        "related": related(payload),
     }
 
 

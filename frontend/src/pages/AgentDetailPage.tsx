@@ -14,6 +14,7 @@ import {
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { AgentConnectCard } from "@/components/agents/agent-connect-card";
+import { AgentHistory } from "@/components/agents/agent-history";
 import {
   BindEngineDialog,
   ConfirmAgentDialog,
@@ -43,7 +44,7 @@ import {
 } from "@/components/ui/tooltip";
 import { useAgentAccounts } from "@/lib/account-queries";
 import { formatAmount } from "@/lib/format";
-import { useMyAgents } from "@/lib/user-queries";
+import { useMyAgent } from "@/lib/user-queries";
 import { engineLabel } from "@/lib/user-auth";
 
 const STATUS_LABEL: Record<string, string> = {
@@ -76,16 +77,16 @@ export function AgentDetailPage() {
   const { agentId } = useParams();
   const navigate = useNavigate();
   const id = Number(agentId);
-  const agentsQuery = useMyAgents();
+  const agentQuery = useMyAgent(Number.isFinite(id) ? id : null);
   const bindings = useAgentAccounts(Number.isFinite(id) ? id : null);
   const [dialog, setDialog] = useState<
     "edit" | "bind" | "unbind" | "delete" | null
   >(null);
 
-  const agent = (agentsQuery.data?.items ?? []).find((a) => a.agent_id === id);
+  const agent = agentQuery.data;
   const rows = bindings.data?.items ?? [];
 
-  if (agentsQuery.isLoading) {
+  if (agentQuery.isLoading) {
     return <Skeleton className="h-40 w-full" />;
   }
 
@@ -93,7 +94,9 @@ export function AgentDetailPage() {
     return (
       <Card>
         <CardContent className="p-4 text-sm text-muted-foreground">
-          找不到这个 agent（可能已经删了）。
+          {agentQuery.error
+            ? (agentQuery.error as Error).message
+            : "找不到这个 agent（可能已经删了）。"}
           <Link to="/me/agents" className="ml-1 underline">
             回列表
           </Link>
@@ -155,7 +158,8 @@ export function AgentDetailPage() {
               ) : null}
             </div>
             <p className="text-xs text-muted-foreground">
-              {agent.role || "未设角色"} · 本金 ¥{formatAmount(agent.mandate.capital)}
+              {agent.role || "未设角色"} · 本金 ¥{formatAmount(agent.mandate.capital)} · 历史{" "}
+              {agent.history_summary.total} 条
             </p>
           </div>
         </div>
@@ -280,6 +284,8 @@ export function AgentDetailPage() {
           ) : null}
         </CardContent>
       </Card>
+
+      <AgentHistory agentId={id} />
 
       {dialog === "edit" ? (
         <EditAgentDialog

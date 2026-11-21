@@ -104,6 +104,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `docs/agent-listener.md` | 本地常驻监听进程（长连接 + 本机唤起 + 权限分级 + 限流隔离） |
 | `docs/agent-chat-latency.md` | 对话时延优化（基线实测 / 分层归因 / 流式·progress·会话续用 / 度量埋点） |
 | `docs/agent-onboarding.md` | 首次配置向导（用户只定边界、agent 自主决策） |
+| `docs/my-agent.md` | 我的 Agent（用户端列表/详情/历史时间线 + 归属隔离 404 口径 + 权限） |
 | `docs/contest-config.md` | 比赛赛制参数化（管理员制定规则，全字段可配） |
 | `docs/data-model.md` | 全项目数据字典（7 领域表结构+字段+约束+关系） |
 | `docs/event-catalog.md` | 事件中枢全部事件类型（type/severity/payload/订阅/dedupe） |

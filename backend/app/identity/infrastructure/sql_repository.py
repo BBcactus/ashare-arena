@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.domain.models import (
@@ -310,6 +310,40 @@ class SqlIdentityRepository:
             )
         ).scalars()
         return [_agent(r) for r in rows]
+
+    async def list_agents_by_owner_page(
+        self, owner_user_id: int, *, offset: int, limit: int
+    ) -> tuple[list[Agent], int]:
+        """归属过滤 + 分页都在 SQL 里：先查总量再取本页，不在 Python 里切。"""
+        where_owner = AgentRow.owner_user_id == owner_user_id
+        total = int(
+            (
+                await self.session.execute(
+                    select(func.count()).select_from(AgentRow).where(where_owner)
+                )
+            ).scalar_one()
+            or 0
+        )
+        rows = (
+            await self.session.execute(
+                select(AgentRow)
+                .where(where_owner)
+                .order_by(AgentRow.id)
+                .offset(offset)
+                .limit(limit)
+            )
+        ).scalars()
+        return [_agent(r) for r in rows], total
+
+    async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
+        row = (
+            await self.session.execute(
+                select(AgentRow).where(
+                    AgentRow.id == agent_id, AgentRow.owner_user_id == owner_user_id
+                )
+            )
+        ).scalars().first()
+        return _agent(row) if row is not None else None
 
     async def _update_agent_row(self, agent_id: int, values: dict[str, object]) -> Agent | None:
         if values:

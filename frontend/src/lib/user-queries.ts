@@ -9,8 +9,10 @@ import { useAuthStore } from "@/lib/auth-storage";
 import {
   createMyAgent,
   deleteMyAgent,
+  fetchAgentHistory,
   fetchConnect,
   fetchMe,
+  fetchMyAgent,
   fetchMyAgents,
   fetchMyKeys,
   issueMyKey,
@@ -38,15 +40,40 @@ export function useUserMe() {
   });
 }
 
-export function useMyAgents() {
+/** 我的 agent（后端分页）：`page` 从 1 起，切页要重新请求，不做前端假分页。 */
+export function useMyAgents(page = 1, pageSize = 20) {
   const token = useSession();
   return useQuery({
-    queryKey: ["user", "agents"],
-    queryFn: fetchMyAgents,
+    queryKey: ["user", "agents", page, pageSize],
+    queryFn: () => fetchMyAgents(page, pageSize),
     enabled: Boolean(token),
     retry: false,
     staleTime: 15_000,
     refetchInterval: 30_000,
+  });
+}
+
+/** 单个 agent 的详情（含历史条数/最近时间）；别人的 id 后端返 404。 */
+export function useMyAgent(agentId: number | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId],
+    queryFn: () => fetchMyAgent(agentId as number),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
+/** 历史时间线（运行账 + 事件，后端分页、时间倒序）。 */
+export function useAgentHistory(agentId: number | null, page = 1, pageSize = 20) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "history", page, pageSize],
+    queryFn: () => fetchAgentHistory(agentId as number, page, pageSize),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
   });
 }
 

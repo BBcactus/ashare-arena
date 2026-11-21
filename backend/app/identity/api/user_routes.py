@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import contextlib
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
+from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
+from app.agent.infrastructure.history_repository import SqlAgentHistoryRepository
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, UserDep, require_owner
 from app.identity.application.agents import (
@@ -32,9 +34,12 @@ from app.identity.application.onboarding import (
 )
 from app.identity.application.presence import heartbeat, presence_map
 from app.identity.application.users import (
+    GetMyAgent,
     ListMyAgents,
+    ListMyAgentsPage,
     LoginUser,
     RegisterUser,
+    agent_payload,
 )
 from app.identity.domain.models import Agent, AgentEngine
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -44,6 +49,7 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
 
@@ -67,29 +73,6 @@ class MyAgentBody(BaseModel):
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
     max_trades_per_day: int | None = Field(None, ge=0)
-
-
-def _agent_payload(agent: Agent) -> dict[str, object]:
-    return {
-        "agent_id": agent.id,
-        "principal_id": agent.principal_id,
-        "name": agent.name,
-        "role": agent.role,
-        "status": agent.status.value,
-        "auto_level": agent.auto_level.value,
-        "engine": agent.engine.value if agent.engine is not None else None,
-        "engine_bound_at": (
-            agent.engine_bound_at.isoformat() if agent.engine_bound_at is not None else None
-        ),
-        "owner_user_id": agent.owner_user_id,
-        "mandate": {
-            "capital": float(agent.mandate.capital),
-            "max_position_pct": float(agent.mandate.max_position_pct),
-            "max_gross_pct": float(agent.mandate.max_gross_pct),
-            "max_daily_loss_pct": float(agent.mandate.max_daily_loss_pct),
-            "max_trades_per_day": agent.mandate.max_trades_per_day,
-        },
-    }
 
 
 @router.post("/auth/register")
@@ -153,17 +136,22 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
 
 
 @router.get("/my/agents")
-async def my_agents(user: UserDep):
+async def my_agents(
+    user: UserDep,
+    page: int = Query(1, ge=1, description="页码，从 1 起"),
+    page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
+):
+    """我的 agent（分页）：归属过滤在 SQL 里，别人的 agent 不会出现在任何一页。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        agents = await ListMyAgents(repo).execute(user.user.id)
-        presence = await presence_map(repo, [a.id for a in agents])
-    items = []
-    for agent in agents:
-        payload = _agent_payload(agent)
-        payload.update(presence.get(agent.id, {"online": False, "last_seen_at": None}))
-        items.append(payload)
-    return api_ok({"items": items, "count": len(items)})
+        result = await ListMyAgentsPage(repo).execute(
+            user.user.id, page=page, page_size=page_size
+        )
+        items = list(result.fact["items"])
+        presence = await presence_map(repo, [item["agent_id"] for item in items])
+    for item in items:
+        item.update(presence.get(item["agent_id"], {"online": False, "last_seen_at": None}))
+    return api_ok(result.fact)
 
 
 @router.post("/my/agents")
@@ -212,18 +200,47 @@ async def create_my_agent(user: UserDep, body: MyAgentBody):
             ),
         )
         await session.commit()
-    return api_ok(_agent_payload(agent))
+    return api_ok(agent_payload(agent))
 
 
 @router.get("/my/agents/{agent_id}")
 async def get_my_agent(user: UserDep, agent_id: int):
+    """详情：基础信息 + 在线状态 + 历史数据摘要（完整时间线走 `/history`）。"""
     async with session_scope() as session:
-        agents = await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
-    for agent in agents:
-        if agent.id == agent_id:
-            return api_ok(_agent_payload(agent))
-    # 用 404 而不是 403：不回显「这个 agent 存在但不是你的」，避免枚举他人 id
-    raise NotFound("agent 不存在", code="agent.not_owned")
+        repo = SqlIdentityRepository(session)
+        # 归属校验在 SQL 里：不是自己的 id 直接 404，不泄露存在性
+        agent = await GetMyAgent(repo).execute(user.user.id, agent_id)
+        presence = await presence_map(repo, [agent.id])
+        summary = await GetAgentHistorySummary(
+            SqlAgentHistoryRepository(session)
+        ).execute(agent.id)
+    payload = agent_payload(agent)
+    payload.update(presence.get(agent.id, {"online": False, "last_seen_at": None}))
+    payload["history_summary"] = {
+        "total": summary.total,
+        "latest_at": summary.latest_at.isoformat() if summary.latest_at is not None else None,
+    }
+    return api_ok(payload)
+
+
+@router.get("/my/agents/{agent_id}/history")
+async def my_agent_history(
+    user: UserDep,
+    agent_id: int,
+    page: int = Query(1, ge=1, description="页码，从 1 起"),
+    page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
+):
+    """历史时间线（运行账 + 相关事件，时间倒序，后端分页）。
+
+    数据只来自已持久化的 `run_record` / `event`；没有记录时返回空列表，不补 0、不伪造。
+    """
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        await GetMyAgent(repo).execute(user.user.id, agent_id)  # 别人的 agent → 404
+        result = await ListAgentHistory(SqlAgentHistoryRepository(session)).execute(
+            agent_id, page=page, page_size=page_size
+        )
+    return api_ok(result.fact)
 
 
 class UpdateMyAgentBody(BaseModel):
@@ -260,7 +277,7 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
             ),
         )
         await session.commit()
-    return api_ok(_agent_payload(agent))
+    return api_ok(agent_payload(agent))
 
 
 @router.post("/my/agents/{agent_id}/unbind")
@@ -284,7 +301,7 @@ async def unbind_my_agent(user: UserDep, agent_id: int):
             ),
         )
         await session.commit()
-    return api_ok({**_agent_payload(agent), "revoked_keys": revoked})
+    return api_ok({**agent_payload(agent), "revoked_keys": revoked})
 
 
 @router.delete("/my/agents/{agent_id}")
@@ -308,7 +325,7 @@ async def delete_my_agent(user: UserDep, agent_id: int):
             ),
         )
         await session.commit()
-    return api_ok(_agent_payload(agent))
+    return api_ok(agent_payload(agent))
 
 
 # -- 接入配置（切片 Q）：让用户在自己的页面里拿到配对码 / apikey / MCP 配置 ----------------

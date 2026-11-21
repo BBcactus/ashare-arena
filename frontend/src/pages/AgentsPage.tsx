@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Bot, ChevronLeft, ChevronRight, Plus, Wallet } from "lucide-react";
+import { Bot, ChevronLeft, ChevronRight, Clock, Plus, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
@@ -18,9 +18,11 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useMyAccounts } from "@/lib/account-queries";
 import { useAuthStore } from "@/lib/auth-storage";
+import { formatDate, formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import {
   useCreateMyAgent,
@@ -180,6 +182,12 @@ function AgentRow({
                   {accounts.map((a) => a.name).join("、")}
                 </span>
               )}
+              <span className="flex items-center gap-1" title="最近一次心跳">
+                <Clock className="size-3" />
+                {agent.last_seen_at
+                  ? `${formatDate(agent.last_seen_at)} ${formatTime(agent.last_seen_at)}`
+                  : "从未活跃"}
+              </span>
             </div>
           </div>
           <div
@@ -212,11 +220,14 @@ function AgentRow({
 }
 
 export function AgentsPage() {
-  const agentsQuery = useMyAgents();
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const agentsQuery = useMyAgents(page, pageSize);
   const accountsQuery = useMyAccounts();
   const { agent: current } = useSelectedAgent();
   const setAgentId = useAuthStore((state) => state.setAgentId);
   const agents = agentsQuery.data?.items ?? [];
+  const pagination = agentsQuery.data?.pagination;
   const accounts = accountsQuery.data?.items ?? [];
 
   const byAgent = useMemo(() => {
@@ -276,6 +287,17 @@ export function AgentsPage() {
               onSetCurrent={() => setAgentId(agent.agent_id)}
             />
           ))}
+          {pagination && pagination.total > 0 ? (
+            <Pagination
+              pagination={pagination}
+              onChange={setPage}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setPage(1);
+              }}
+              unit="个"
+            />
+          ) : null}
         </div>
       )}
     </div>

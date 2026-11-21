@@ -18,6 +18,8 @@ from app.identity.domain.password import hash_password, verify_password
 from app.identity.domain.ports import IdentityRepositoryPort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.jwt import encode_token
+from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
+from app.shared.kernel.result import ToolResult, ok
 from app.shared.kernel.time import now_utc
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
@@ -106,6 +108,70 @@ class ListMyAgents:
 
     async def execute(self, principal_id: int) -> list[Agent]:
         return await self.repo.list_agents_by_owner(principal_id)
+
+
+@dataclass(slots=True)
+class ListMyAgentsPage:
+    """「我的 agent」列表：归属过滤下推到 SQL，分页走全局内核（`fact.pagination`）。
+
+    与 `ListMyAgents` 的区别只在这里——需要翻页 / 要总量时用它，别再在 Python 里切。
+    """
+
+    repo: IdentityRepositoryPort
+
+    async def execute(
+        self, owner_user_id: int, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
+    ) -> ToolResult:
+        safe_page, safe_size = clamp(page, page_size)
+        agents, total = await self.repo.list_agents_by_owner_page(
+            owner_user_id, offset=(safe_page - 1) * safe_size, limit=safe_size
+        )
+        fact = attach_pagination(
+            {"items": [agent_payload(agent) for agent in agents], "count": total},
+            key="items",
+            page=safe_page,
+            page_size=safe_size,
+            total=total,
+        )
+        return ok(fact, evidence="identity.agent (owner_user_id 过滤)", as_of=now_utc())
+
+
+@dataclass(slots=True)
+class GetMyAgent:
+    """取「我的」某个 agent；不是自己的 id 一律 404（不泄露存在性）。"""
+
+    repo: IdentityRepositoryPort
+
+    async def execute(self, owner_user_id: int, agent_id: int) -> Agent:
+        agent = await self.repo.get_agent_by_owner(owner_user_id, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_owned")
+        return agent
+
+
+def agent_payload(agent: Agent) -> dict[str, object]:
+    """「我的 agent」读接口的统一序列化（列表 / 详情共用，字段只此一份）。"""
+    return {
+        "agent_id": agent.id,
+        "principal_id": agent.principal_id,
+        "name": agent.name,
+        "role": agent.role,
+        "status": agent.status.value,
+        "auto_level": agent.auto_level.value,
+        "engine": agent.engine.value if agent.engine is not None else None,
+        "engine_bound_at": (
+            agent.engine_bound_at.isoformat() if agent.engine_bound_at is not None else None
+        ),
+        "owner_user_id": agent.owner_user_id,
+        "created_at": agent.created_at.isoformat() if agent.created_at is not None else None,
+        "mandate": {
+            "capital": float(agent.mandate.capital),
+            "max_position_pct": float(agent.mandate.max_position_pct),
+            "max_gross_pct": float(agent.mandate.max_gross_pct),
+            "max_daily_loss_pct": float(agent.mandate.max_daily_loss_pct),
+            "max_trades_per_day": agent.mandate.max_trades_per_day,
+        },
+    }
 
 
 def pick_owned_agent(agents: list[Agent], wanted: int | str | None) -> Agent:

@@ -1,0 +1,131 @@
+import { useState, type ReactNode } from "react";
+import { Bot, History, Zap } from "lucide-react";
+
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Pagination } from "@/components/ui/pagination";
+import { Skeleton } from "@/components/ui/skeleton";
+import { formatDate, formatTime } from "@/lib/format";
+import { useAgentHistory } from "@/lib/user-queries";
+import type { AgentHistoryItem } from "@/lib/user-auth";
+import { cn } from "@/lib/utils";
+
+const CATEGORY_LABEL: Record<string, string> = {
+  trade: "交易",
+  market: "行情",
+  risk: "风控",
+  plan: "计划",
+  memory: "记忆",
+  system: "系统",
+};
+
+/** 耗时：毫秒 → 人读得懂的一小段；跑不完的运行没有 `ended_at`，显示为空。 */
+function durationText(ms: unknown): string | null {
+  if (typeof ms !== "number" || ms < 0) return null;
+  if (ms < 1000) return `${ms}ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  return `${Math.floor(seconds / 60)}m${Math.round(seconds % 60)}s`;
+}
+
+function HistoryRow({ item, last }: { item: AgentHistoryItem; last: boolean }) {
+  const Icon: ReactNode =
+    item.kind === "run" ? <Bot className="size-3" /> : <Zap className="size-3" />;
+  const duration = durationText(item.detail.duration_ms);
+  return (
+    <li className="flex gap-3">
+      <div className="flex flex-col items-center">
+        <span
+          className={cn(
+            "mt-0.5 rounded-full p-1",
+            item.kind === "run"
+              ? "bg-secondary text-secondary-foreground"
+              : "bg-muted text-muted-foreground",
+          )}
+        >
+          {Icon}
+        </span>
+        {last ? null : <span className="w-px flex-1 bg-border" />}
+      </div>
+      <div className="min-w-0 flex-1 pb-3">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <span className="text-sm">{item.title}</span>
+          <Badge variant="outline" className="text-[10px] font-normal">
+            {CATEGORY_LABEL[item.category] ?? item.category}
+          </Badge>
+          {duration ? (
+            <span className="text-[11px] tabular-nums text-muted-foreground">
+              {duration}
+            </span>
+          ) : null}
+          <span className="ml-auto text-[11px] tabular-nums text-muted-foreground">
+            {formatDate(item.at)} {formatTime(item.at)}
+          </span>
+        </div>
+        {item.related.length > 0 ? (
+          <div className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+            {item.related.map((related) => (
+              <span key={`${related.type}-${related.value}`}>
+                {related.label} {related.value}
+              </span>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </li>
+  );
+}
+
+/** 历史时间线：运行账 + 相关事件，后端分页、时间倒序。 */
+export function AgentHistory({ agentId }: { agentId: number }) {
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const query = useAgentHistory(agentId, page, pageSize);
+  const items = query.data?.items ?? [];
+  const pagination = query.data?.pagination;
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center gap-1.5 text-sm">
+          <History className="size-4 text-muted-foreground" />
+          历史记录
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {query.isLoading ? (
+          <div className="space-y-2">
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-10 w-full" />
+          </div>
+        ) : query.error ? (
+          <p className="py-3 text-sm text-destructive">
+            {(query.error as Error).message}
+          </p>
+        ) : items.length === 0 ? (
+          <p className="py-3 text-sm text-muted-foreground">还没有记录。</p>
+        ) : (
+          <ol>
+            {items.map((item, index) => (
+              <HistoryRow
+                key={`${item.kind}-${item.event_id ?? index}-${item.at}`}
+                item={item}
+                last={index === items.length - 1}
+              />
+            ))}
+          </ol>
+        )}
+        {pagination && pagination.total > 0 ? (
+          <Pagination
+            pagination={pagination}
+            onChange={setPage}
+            onPageSizeChange={(size) => {
+              setPageSize(size);
+              setPage(1);
+            }}
+          />
+        ) : null}
+      </CardContent>
+    </Card>
+  );
+}

@@ -6,6 +6,7 @@
  * 存储部分在 `lib/auth-storage.ts`（给 api.ts 复用，避免循环依赖）。
  */
 import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
+import type { PaginationMeta } from "@/lib/types";
 
 export { currentAgentId, currentToken, useAuthStore } from "@/lib/auth-storage";
 
@@ -94,8 +95,66 @@ export function fetchMe() {
   return apiGet<UserMe>("/auth/me");
 }
 
-export function fetchMyAgents() {
-  return apiGet<{ items: MyAgent[]; count: number }>("/my/agents");
+export interface AgentListFact {
+  items: MyAgent[];
+  count: number;
+  /** 后端真实总数（`shared/kernel/pagination`），前端不自己数 */
+  pagination: PaginationMeta;
+}
+
+export function fetchMyAgents(page = 1, pageSize = 20) {
+  return apiGet<AgentListFact>("/my/agents", { page, page_size: pageSize });
+}
+
+/** 详情：基础信息 + 在线状态 + 历史摘要（完整时间线走 `fetchAgentHistory`）。 */
+export type MyAgentDetail = MyAgent & { history_summary: AgentHistorySummary };
+
+export function fetchMyAgent(agentId: number) {
+  return apiGet<MyAgentDetail>(`/my/agents/${agentId}`);
+}
+
+// -- 历史数据（`/my/agents/{id}/history`） ----------------------------------
+
+/** `run` = 一轮唤醒/执行；`event` = 关于它的事件（下单、风控、比赛状态…）。 */
+export type AgentHistoryKind = "run" | "event";
+
+/** payload 里能点开的关联对象（股票 / 订单 / 比赛…）。 */
+export interface AgentHistoryRelated {
+  type: string;
+  label: string;
+  value: string;
+}
+
+export interface AgentHistoryItem {
+  kind: AgentHistoryKind;
+  category: string;
+  at: string;
+  title: string;
+  detail: Record<string, unknown>;
+  event_id: number | null;
+  trace_id: string | null;
+  severity: number | null;
+  event_type: string | null;
+  subject: { type: string; id: string };
+  related: AgentHistoryRelated[];
+}
+
+export interface AgentHistoryFact {
+  items: AgentHistoryItem[];
+  count: number;
+  pagination: PaginationMeta;
+}
+
+export interface AgentHistorySummary {
+  total: number;
+  latest_at: string | null;
+}
+
+export function fetchAgentHistory(agentId: number, page = 1, pageSize = 20) {
+  return apiGet<AgentHistoryFact>(`/my/agents/${agentId}/history`, {
+    page,
+    page_size: pageSize,
+  });
 }
 
 export function createMyAgent(input: {
