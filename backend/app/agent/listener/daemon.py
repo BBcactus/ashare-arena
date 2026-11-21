@@ -22,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from app.agent.listener import updater
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
 from app.agent.listener.runner import (
@@ -43,6 +44,8 @@ HEARTBEAT_SECONDS = 30.0
 RECONNECT_BACKOFF = (1.0, 5.0, 30.0, 60.0)
 #: 唤醒来源 → wake.done 的 outcome 归因（跑成功但没产出也算 acted，由 agent 自己报 noop）
 DEFAULT_OUTCOME = "acted"
+#: 自更新失败后的冷却（秒）：别让一次坏包把心跳变成下载风暴
+UPDATE_RETRY_SECONDS = 600.0
 
 
 @dataclass(slots=True)
@@ -58,6 +61,9 @@ class ListenerConfig:
     run_timeout: float = 900.0
     use_sse: bool = True
     once: bool = False
+    #: 自动更新开关：环境变量 `ARENA_NO_AUTO_UPDATE=1` 或 `--no-auto-update` 关掉。
+    #: 关掉后只在 `/listener/status` 里提示"可更新"，由用户手动 `-Action update`。
+    auto_update: bool = True
 
     @property
     def preset(self) -> CliPreset:
@@ -146,6 +152,11 @@ class Listener:
         self._wake_signal = asyncio.Event()
         self._stop = asyncio.Event()
         self._lock = FileLock(config.lock_path)
+        #: 正在跑一次唤醒：此时绝不换代码（同一轮前后半段逻辑不一致最难查）
+        self._busy = False
+        self._last_update_try = 0.0
+        #: 退出码：自更新后返回 75，让计划任务 / systemd 把新版本拉起来
+        self._exit_code = 0
 
     # -- 入口 -----------------------------------------------------------
 
@@ -183,7 +194,7 @@ class Listener:
         finally:
             await self.client.aclose()
             self._lock.release()
-        return 0
+        return self._exit_code
 
     def stop(self) -> None:
         self._stop.set()
@@ -216,13 +227,56 @@ class Listener:
         marker.write_text("1", encoding="utf-8")
 
     async def _heartbeat_loop(self) -> None:
-        """每 30s 报一次在线（服务端 90s 内没心跳算离线）。"""
+        """每 30s 报一次在线（服务端 90s 内没心跳算离线）。
+
+        顺便看一眼服务端版本：心跳响应里带着 `latest_version`，比单独开一个"查更新"
+        的轮询省一个连接，也让"平台说该更新了"和"平台说我在线"永远同一个时刻。
+        """
         while not self._stop.is_set():
             try:
-                await self.client.heartbeat()
+                payload = await self.client.heartbeat()
+                await self._maybe_auto_update(payload)
             except Exception:  # noqa: BLE001
                 logger.debug("心跳失败，下轮重试")
             await asyncio.sleep(HEARTBEAT_SECONDS)
+
+    async def _maybe_auto_update(self, payload: dict | None) -> None:
+        """空闲时把运行包换成服务端最新版，然后退出等待重启（见 updater 模块头）。"""
+        if not payload or not self.config.auto_update or self._busy:
+            return
+        latest = str(payload.get("latest_version") or "")
+        from app.agent.listener import __version__
+
+        if not latest or latest == __version__:
+            return
+        now = time.monotonic()
+        if now - self._last_update_try < UPDATE_RETRY_SECONDS:
+            return
+        self._last_update_try = now
+
+        target = updater.locate()
+        if target is None:
+            logger.warning(
+                "服务端有新版本 v%s（当前 v%s），但当前目录不像安装布局，跳过自动更新",
+                latest,
+                __version__,
+            )
+            return
+
+        logger.info("发现新版本 v%s（当前 v%s），开始自更新", latest, __version__)
+        data = await self.client.download_package()
+        if not data:
+            logger.warning("下载运行包失败，%d 秒后重试", int(UPDATE_RETRY_SECONDS))
+            return
+        try:
+            new_dir = updater.apply_and_switch(data, version=latest, target=target)
+        except updater.UpdateError as exc:
+            logger.error("自动更新失败：%s（继续跑 v%s）", exc, __version__)
+            return
+
+        logger.info("已切换到 v%s（%s），退出等待重启", latest, new_dir)
+        self._exit_code = updater.EXIT_FOR_RESTART
+        self.stop()
 
     async def _main_loop(self) -> None:
         while not self._stop.is_set():
@@ -256,7 +310,12 @@ class Listener:
         for item in items:
             if self._stop.is_set():
                 break
-            await self._run_session(item)
+            # 跑唤醒期间禁止自更新：codex/claude 正在改文件、下单，代码不能在脚下换
+            self._busy = True
+            try:
+                await self._run_session(item)
+            finally:
+                self._busy = False
         return len(items)
 
     async def _retire(self, reason: str) -> None:
@@ -264,6 +323,8 @@ class Listener:
         logger.warning("listener 退役：%s", reason)
         agent_dir = self.config.workdir / f"agent-{self.config.agent_id}"
         shutil.rmtree(agent_dir, ignore_errors=True)
+        # 77 = 身份没了，重启也没用：启动脚本看到这个退出码就不再拉起来
+        self._exit_code = 77
         self.stop()
 
     async def _sse_loop(self) -> None:

@@ -85,16 +85,28 @@ function Find-Python {
     throw "没找到 Python 3.10+。装一个再来：https://www.python.org/downloads/"
 }
 
+function Get-ListenerProcs([string]$Work) {
+    # venv 的 python.exe 只是 launcher，真正跑起来的进程命令行里带的是 --workdir <Work>，
+    # 不含安装根目录，所以要两个特征都认（同机可能装着别的 agent 的 listener）。
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.CommandLine -like "*run_listener.py*" -and
+            ($_.CommandLine -like "*$Root*" -or ($Work -and $_.CommandLine -like "*$Work*"))
+        }
+}
+
 function Stop-Listener {
     # 用 ScheduledTasks 模块而不是 schtasks.exe：后者传 /TR 时要手工拼嵌套引号，
     # 在 PowerShell 里极易把 /SC 吞进参数值（实测报 "Mandatory option 'sc' is missing"）。
     Stop-ScheduledTask   -TaskName $TaskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     # 只停任务不够：python 可能是残留孤儿，且任务会被系统当成「仍在运行」而跳过下次启动。
-    # 命令行特征 = run_listener.py + 我们自己的根目录（不同目录可能装着别的 agent）
-    Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like "*run_listener.py*" -and $_.CommandLine -like "*$Root*" } |
+    # 先杀守护循环的 cmd.exe（它不在 python 列表里，漏了就一直在旧目录里反复拉起进程），
+    # 再杀 python；顺序反了会被循环立刻补一个回来。
+    Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like "*$Root*run.cmd*" } |
         ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
+    Get-ListenerProcs -Work $WorkDir | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
 }
 
 function Install-Package([string]$Version) {
@@ -126,16 +138,29 @@ function Ensure-Venv([string]$Python) {
 }
 
 function Write-RunScript {
-    # 运行包解压在 pkg\<version>\ 下，current.txt 记着用哪一版（更新只改这一行）
-    $version = (Get-Content (Join-Path $Root "current.txt") -Raw).Trim()
-    $pkgDir  = Join-Path $PkgRoot $version
+    # 运行包解压在 pkg\<version>\ 下，current.txt 记着用哪一版。
+    # 版本和目录都必须在「循环里」读：自更新只改 current.txt，而循环是同一进程反复拉起
+    # python，cd 放在循环外就会一直跑安装时那一版（实测：更新写成功、进程始终是旧版）。
     $body = @(
         "@echo off",
         "chcp 65001 >nul",
         "set PYTHONUTF8=1",
         "set PYTHONIOENCODING=utf-8",
-        "cd /d `"$pkgDir`" || exit /b 1",
-        "`"$VenvPy`" run_listener.py --base-url $BaseUrl --cli $Cli --workdir `"$WorkDir`" >> `"$LogFile`" 2>&1"
+        # 守护循环：自更新（75）和崩溃（非 0）都要拉起来，计划任务的 RestartCount 对普通进程
+        # 退出不生效，把重试放在这里才跨机器一致。0 正常停、2 已有实例、77 凭据被吊销 才真停。
+        ":loop",
+        "set /p ARENA_VER=<`"$Root\current.txt`"",
+        "cd /d `"$PkgRoot\%ARENA_VER%`" || (timeout /t 5 /nobreak >nul & goto loop)",
+        # 每次拉起记一行版本与目录：出了「更新完还在跑旧版」这类问题，日志能直接定位
+        "echo [%DATE% %TIME%] listener version %ARENA_VER% dir %CD% >> `"$LogFile`"",
+        "`"$VenvPy`" run_listener.py --base-url $BaseUrl --cli $Cli --workdir `"$WorkDir`" >> `"$LogFile`" 2>&1",
+        "set RC=%ERRORLEVEL%",
+        "if `"%RC%`"==`"0`" goto :done",
+        "if `"%RC%`"==`"2`" goto :done",
+        "if `"%RC%`"==`"77`" goto :done",
+        "timeout /t 5 /nobreak >nul",
+        "goto loop",
+        ":done"
     ) -join "`r`n"
     if ($Notes) {
         $body = $body.Replace(" --workdir", " --notes `"$Notes`" --workdir")
@@ -143,11 +168,13 @@ function Write-RunScript {
     Set-Content -Path $RunScript -Value $body -Encoding ascii
 }
 
-function Wait-Online([int]$Seconds = 60) {
+function Wait-Online([int]$Seconds = 60, [string]$Expect = "") {
+    # 必须同时满足版本：上一个实例的在线状态有 90 秒 TTL，只看 online 会把旧实例当成新的连上了
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         $status = Get-AgentStatus
-        if ($status -and $status.data -and $status.data.online) { return $status.data }
+        if ($status -and $status.data -and $status.data.online -and
+            (-not $Expect -or $status.data.listener_version -eq $Expect)) { return $status.data }
         Start-Sleep -Seconds 3
     }
     return $null
@@ -180,12 +207,17 @@ function Invoke-Install([bool]$IsUpdate) {
     setx ARENA_API_KEY $ApiKey | Out-Null
     $action  = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$RunScript`""
     $trigger = New-ScheduledTaskTrigger -AtLogOn
+    # 自更新后 listener 以 75 退出，靠这里的重启策略把新版本拉起来；时限设为 0（不限）
+    # 否则默认 72 小时会把常驻进程砍掉。
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries -RestartCount 3 `
+        -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
-        -RunLevel Limited -Force -ErrorAction Stop | Out-Null
+        -Settings $settings -RunLevel Limited -Force -ErrorAction Stop | Out-Null
     Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
 
     Section "验证"
-    $status = Wait-Online 60
+    $status = Wait-Online 60 $remote.data.version
     if (-not $status) {
         Stop-Listener
         Say "没连上服务端。日志：$LogFile" "Red"
@@ -224,8 +256,8 @@ function Show-Status {
     Section "进程"
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($task) { Say "计划任务: 已注册（$($task.State)）" "Green" } else { Say "计划任务: 未注册" "Yellow" }
-    $procs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like "*run_listener.py*" -and $_.CommandLine -like "*$Root*" }
+    $work = if ($local) { $local.workdir } else { $WorkDir }
+    $procs = Get-ListenerProcs -Work $work
     # 只有一条时 $procs 是标量、.Count 为空，必须 @() 包一层
     Say "listener 进程: $(@($procs).Count)"
 
@@ -394,7 +426,8 @@ After=network-online.target
 Type=simple
 WorkingDirectory=$ROOT
 ExecStart=$RUN_SCRIPT
-Restart=on-failure
+# 自更新以 75 退出、崩溃退出，都要拉起来；systemctl stop 不受影响
+Restart=always
 RestartSec=10
 
 [Install]

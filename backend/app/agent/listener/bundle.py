@@ -17,6 +17,14 @@ from app.agent.listener.install_scripts import PS1, SH
 BOOTSTRAP = '''"""一行启动：python run_listener.py --base-url ... --api-key ... --cli codex"""
 import sys
 
+# 计划任务里没有控制台，Windows 会把 stdout 落到 ANSI 代码页，日志就成了乱码。
+# 显式钉成 UTF-8，运维照着日志排障时能直接读中文。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 from app.agent.listener.__main__ import main
 
 if __name__ == "__main__":

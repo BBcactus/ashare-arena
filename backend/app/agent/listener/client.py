@@ -169,6 +169,17 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 心跳失败不该打断唤醒循环
             return None
 
+    async def download_package(self) -> bytes | None:
+        """下载运行包（自更新用）。失败返回 None，不抛异常。"""
+        try:
+            response = await self._shared().get(
+                self._url("/listener/package"), headers=self._headers
+            )
+            response.raise_for_status()
+            return response.content
+        except Exception:  # noqa: BLE001 - 更新失败只是这次不更，下次心跳再试
+            return None
+
     async def say(self, content: str) -> dict | None:
         """往会话里发一条 agent 消息（listener 上线/下线都该让用户看得见）。"""
         try:

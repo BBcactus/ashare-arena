@@ -338,8 +338,18 @@ curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <api
   - `listener v0.2.0`（在跑）/「未安装 listener」（从没连上）/「可更新 v0.2.0 → v0.3.0」/「缺 2 项能力」；
   - 判定逻辑在 `identity/application/presence.py`：`outdated = version != 服务端 __version__`，
     `missing_capabilities = 服务端能力 - 上报能力`。
-- 升级只换运行包：`update` 重新下载 zip 到 `pkg/<new>/`、重写 `run.cmd` 里的 `cd` 目录、重启任务；
-  venv 与 `install.json` 不动。自更新**不**在 listener 进程内做（进程自杀式替换容易装出半死状态）。
+- 升级只换运行包：`update` 重新下载 zip 到 `pkg/<new>/`、改 `current.txt` 指针、重启任务；
+  venv 与 `install.json` 不动。
+- **自动更新（默认开）**：心跳响应里带 `latest_version`，与本进程 `__version__` 不一致时
+  `updater.apply_and_switch()` 把新包解到 `pkg/<new>/`（先解到 `.staging-*` 再 `os.replace`，
+  不许半成品目录）并改写 `current.txt`，然后以**退出码 75** 退出——由启动器把新版本拉起来。
+  进程内不做自我替换：先让旧进程干净退出，新进程从新目录启动，失败也能靠旧目录回滚（只改回指针）。
+  - 只在**空闲**时切：处理唤醒中（`_busy`）或正在收尾时不动，下一轮心跳再试；失败冷却 10 分钟。
+  - 关掉：`--no-auto-update` 或 `ARENA_NO_AUTO_UPDATE=1`。
+  - 退出码约定：`0` 正常停止、`2` 已有实例（锁被占）、`75` 自更新重启、`77` 凭据被吊销（永久停）。
+- **谁来拉起新进程**：Windows 用 `run.cmd` 里的守护循环（计划任务的 `RestartCount` 对普通进程退出
+  不生效）；macOS/Linux 用 systemd `Restart=always`。循环**每一轮都重读 `current.txt`**，这是自更新能
+  真正生效的关键（`cd` 写在循环外，同一个 cmd 进程会一直跑安装时那一版——实测踩过）。
 - 老 listener 兼容：心跳 body 可选，没带 version 的按「未知版本」处理，不会因此被判为可更新而误催。
 
 ### 15.1 分发链路踩过的坑
@@ -355,6 +365,10 @@ curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <api
 | `update` 报「缺少 apikey」 | `setx` 只对新进程生效，当前会话及子进程仍是旧环境 | 回读 `[Environment]::GetEnvironmentVariable("ARENA_API_KEY","User")` |
 | `status` 显示 `listener 进程: 0` 但确实在跑 | 命令行特征写成 `$Root\run_listener.py`，实际入口在 pkg 子目录 | 匹配 `run_listener.py` + 含 `$Root`；计数用 `@($procs).Count` |
 | 前端一直「离线」，`last_seen_at` 停在很久以前 | `list_channels` 返回的是 datetime 而非行快照，`presence` 取 `getattr(row,"listener_version")` 恒空；并发首次心跳插出重复行，读到了旧那行 | 返回 `SimpleNamespace(last_seen_at, listener_version, capabilities)`；查询 `order_by(id)`；`touch_channel` 收敛同 (agent_id,kind) 的重复行 |
+| 自更新写成功，但进程版本一直没变 | `run.cmd` 的 `cd pkg/<ver>` 在守护循环**外面**，同一 cmd 进程反复拉起 python 时 cwd 早已固定 | 版本读取与 `cd` 都挪进循环，每轮重读 `current.txt` |
+| 重装后新旧两个 listener 同时跑、互相抢锁 | `Stop-Listener` 只按 `python.exe` 匹配，守护循环的 `cmd.exe` 没被杀，继续在旧目录里拉进程 | 先按 `cmd.exe` + `run.cmd` 特征杀循环，再杀 python |
+| 安装脚本说「已连上 vX」，但那个版本号是上一次的 | 在线状态有 90 秒 TTL，`Wait-Online` 只看 `online` 就读到了旧实例的心跳 | `Wait-Online` 增加 `$Expect`，要求 `listener_version` 与服务端发布版本一致 |
+| 计划任务里日志全是乱码 | 无控制台时 Windows 按 ANSI 代码页编码 stdout | `run.cmd` 里 `chcp 65001` + `PYTHONUTF8/PYTHONIOENCODING`，bootstrap 里再 `reconfigure(encoding="utf-8")` |
 
 ### 15.2 验收脚本（本机端到端）
 

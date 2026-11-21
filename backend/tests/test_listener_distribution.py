@@ -66,3 +66,19 @@ def test_install_sh_inlines_base_url_and_systemd() -> None:
 def test_capabilities_cover_listener_features() -> None:
     # 能力清单是前端「你缺什么」的唯一依据，写死在这里防止悄悄少一项
     assert set(CAPABILITIES) >= {"turn_stream", "blocks", "cancel", "room_chat", "attachments"}
+
+
+def test_run_script_rereads_version_inside_the_loop() -> None:
+    # 自更新只改 current.txt；如果 cd 写在循环外，同一个 cmd 进程会一直跑安装时那一版
+    # （实测踩过：更新写成功、进程始终是旧版本）。顺序断言比字符串存在更贴近这个约束。
+    script = render_install_ps1("https://arena.example.com")
+    loop_at = script.index(":loop")
+    read_at = script.index("set /p ARENA_VER=<")
+    assert loop_at < read_at
+    # 每次拉起都留一行版本与目录，排障时能看出跑的是哪个包
+    assert "listener version %ARENA_VER% dir %CD%" in script
+    # 版本目录暂缺时重试而不是退出，避免 pkg 还没解压完就放弃
+    assert "goto loop)" in script
+    # 守护循环只对 0/2/77 收手，75（自更新）要走重试（模板里引号是反引号转义的，按片段断言）
+    # 三处：0 正常停、2 已有实例、77 凭据吊销；75（自更新）不在此列，落到 timeout 重试
+    assert script.count("goto :done") == 3

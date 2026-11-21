@@ -23,6 +23,13 @@ from app.agent.listener.daemon import Listener, ListenerConfig
 from app.agent.listener.runner import PRESETS
 
 
+def _auto_update_enabled(args: argparse.Namespace) -> bool:
+    """`--no-auto-update` 或 `ARENA_NO_AUTO_UPDATE=1` 都能关；两处任一说关就关。"""
+    if getattr(args, "no_auto_update", False):
+        return False
+    return os.environ.get("ARENA_NO_AUTO_UPDATE", "").strip().lower() not in ("1", "true", "yes")
+
+
 def parse_args(argv: list[str] | None = None) -> ListenerConfig:
     parser = argparse.ArgumentParser(
         prog="app.agent.listener",
@@ -66,6 +73,11 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
     parser.add_argument("--run-timeout", type=float, default=900.0, help="单次 CLI 超时秒数")
     parser.add_argument("--no-sse", action="store_true", help="只用轮询，不开长连接")
     parser.add_argument("--once", action="store_true", help="跑完一批就退出（自测/手跑）")
+    parser.add_argument(
+        "--no-auto-update",
+        action="store_true",
+        help="关掉自动更新（默认空闲时会自己换成服务端最新版并退出等重启）",
+    )
     args = parser.parse_args(argv)
 
     keys = [k.strip() for k in (args.api_keys or "").split(",") if k.strip()]
@@ -85,6 +97,7 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
         run_timeout=args.run_timeout,
         use_sse=not args.no_sse,
         once=args.once,
+        auto_update=_auto_update_enabled(args),
     )
 
 
@@ -104,6 +117,7 @@ def _multi_configs(args: argparse.Namespace, keys: list[str]) -> list[ListenerCo
             run_timeout=args.run_timeout,
             use_sse=not args.no_sse,
             once=args.once,
+            auto_update=_auto_update_enabled(args),
         )
         for i, key in enumerate(keys)
     ]
