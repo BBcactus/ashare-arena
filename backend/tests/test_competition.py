@@ -31,6 +31,7 @@ from app.competition.domain.models import (
     EntryStatus,
 )
 from app.competition.domain.ports import AccountSnapshot, AgentBrief
+from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 
 
@@ -40,6 +41,7 @@ class FakeContestRepo:
         self.entries: dict[int, ContestEntry] = {}
         self._next = 1
         self.commits = 0
+        self.emitted: list[NewEvent] = []
 
     async def create_contest(self, contest: Contest) -> Contest:
         contest.id = self._next
@@ -84,6 +86,10 @@ class FakeContestRepo:
     async def save_entry(self, entry: ContestEntry) -> None:
         if entry.id is not None:
             self.entries[entry.id] = entry
+
+    async def emit(self, event: NewEvent) -> bool:
+        self.emitted.append(event)
+        return True
 
     async def commit(self) -> None:
         self.commits += 1
@@ -376,3 +382,50 @@ async def test_settle_pays_prizes_eliminates_bust_and_finishes() -> None:
     busted = next(e for e in repo.entries.values() if e.agent_id == 2)
     assert busted.status.value == "eliminated"
     assert repo.contests[cid].status.value == "finished"
+
+
+async def test_settle_is_idempotent_and_emits_events_once() -> None:
+    """重复 settle 不得二次发奖；淘汰/结束事件各发一次（dedupe_key 可审计）。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("0.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
+    repo.contests[cid].prize_pool = Decimal("1000.00")
+    trading.snapshots[111] = AccountSnapshot(
+        account_id=111, initial_capital=Decimal("100000.00"), cash=Decimal("120000.00"),
+        market_value=Decimal(0), equity=Decimal("120000.00"), positions=0, trades=1,
+    )
+    trading.snapshots[112] = AccountSnapshot(
+        account_id=112, initial_capital=Decimal("100000.00"), cash=Decimal("5000.00"),
+        market_value=Decimal(0), equity=Decimal("5000.00"), positions=0, trades=1,
+    )
+
+    first = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+    assert first["already_settled"] is False
+    assert repo.contests[cid].settled_at is not None
+    assert [p["agent_id"] for p in first["paid"]] == [1]
+    assert len(trading.credited) == 1
+
+    second = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
+
+    assert second["already_settled"] is True
+    assert second["paid"] == [] and second["eliminated"] == []
+    assert len(trading.credited) == 1  # 没有第二次入账
+    kinds = [event.type for event in repo.emitted]
+    assert kinds.count("contest.finished") == 1
+    assert kinds.count("contest.eliminated") == 1
+    assert {event.dedupe_key for event in repo.emitted} == {
+        f"elim:{cid}:2",
+        f"contest:{cid}:finished",
+    }
+
+
+async def test_settle_rejects_unknown_contest() -> None:
+    from app.competition.application.contests import SettleContest
+
+    with pytest.raises(NotFound):
+        await SettleContest(FakeContestRepo(), FakeDirectory(), FakeTrading()).execute(
+            contest_id=999
+        )

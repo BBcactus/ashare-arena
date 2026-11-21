@@ -47,6 +47,18 @@ class BindAccount:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
+        if account.archived:
+            raise Conflict("账户已归档，不能绑定", code="account.archived")
+
+        # 一个账户同时只能绑一个 agent：被别人占着就明确报出来（并发下还有唯一索引兜底）
+        holders = await self.repo.list_bindings_by_account(account_id)
+        taken_by = [b.agent_id for b in holders if b.agent_id != agent_id]
+        if taken_by:
+            raise Conflict(
+                "该账户已绑定其他 agent，请先解绑",
+                code="binding.account_taken",
+                detail={"account_id": account_id, "agent_id": taken_by[0]},
+            )
 
         active = await self.repo.get_binding(agent_id, account_id)
         if active is not None:
@@ -184,11 +196,23 @@ class SetDefaultAccount:
 class CreateAccount:
     repo: TradingRepository
 
+    MAX_NAME = 32
+
     async def execute(
-        self, *, principal_id: int, initial_capital: Decimal, source: str = "personal"
+        self,
+        *,
+        principal_id: int,
+        initial_capital: Decimal,
+        source: str = "personal",
+        name: str = "",
     ) -> Account:
         if initial_capital <= 0:
             raise Conflict("初始资金必须大于 0", code="account.bad_capital")
+        clean_name = (name or "").strip()
+        if len(clean_name) > self.MAX_NAME:
+            raise Conflict(
+                f"账户名不能超过 {self.MAX_NAME} 个字", code="account.bad_name"
+            )
         account = Account(
             id=None,
             principal_id=principal_id,
@@ -196,7 +220,105 @@ class CreateAccount:
             cash=initial_capital,
             withdrawable_cash=initial_capital,
             source=source,
+            name=clean_name,
         )
         account = await self.repo.add_account(account)
         await self.repo.commit()
         return account
+
+
+@dataclass(slots=True)
+class RenameAccount:
+    repo: TradingRepository
+
+    MAX_NAME = 32
+
+    async def execute(self, *, account_id: int, name: str) -> Account:
+        account = await self.repo.get_account(account_id)
+        if account is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise Conflict("账户名不能为空", code="account.bad_name")
+        if len(clean_name) > self.MAX_NAME:
+            raise Conflict(
+                f"账户名不能超过 {self.MAX_NAME} 个字", code="account.bad_name"
+            )
+        account.name = clean_name
+        # save_account 只在 name 非空时写，这里已保证非空
+        await self.repo.save_account(account)
+        await self.repo.commit()
+        return account
+
+
+@dataclass(slots=True)
+class ArchiveAccount:
+    """归档账户：撤掉所有在用绑定，账户退出下单解析与汇总，历史记录全保留。"""
+
+    repo: TradingRepository
+
+    async def execute(self, *, account_id: int) -> Account:
+        account = await self.repo.get_account(account_id)
+        if account is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        if account.archived:
+            return account
+        for binding in await self.repo.list_bindings_by_account(account_id):
+            await self.repo.save_binding(
+                AccountBinding(
+                    id=binding.id,
+                    agent_id=binding.agent_id,
+                    account_id=binding.account_id,
+                    owner_user_id=binding.owner_user_id,
+                    is_default=False,
+                    source=binding.source,
+                    created_by=binding.created_by,
+                    created_at=binding.created_at,
+                    revoked_at=now_utc(),
+                )
+            )
+        account.archived_at = now_utc()
+        await self.repo.save_account(account)
+        await self.repo.commit()
+        return account
+
+
+@dataclass(slots=True)
+class RestoreAccount:
+    """取消归档（误操作的救回路径）：不自动恢复旧绑定，agent 要重新绑。"""
+
+    repo: TradingRepository
+
+    async def execute(self, *, account_id: int) -> Account:
+        account = await self.repo.get_account(account_id)
+        if account is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        if not account.archived:
+            return account
+        account.archived_at = None
+        await self.repo.save_account(account)
+        await self.repo.commit()
+        return account
+
+
+@dataclass(slots=True)
+class DeleteAccount:
+    """物理删除账户。有交易/委托/流水/持仓记录的一律拒删，只能用归档（用户定）。"""
+
+    repo: TradingRepository
+
+    async def execute(self, *, account_id: int) -> dict[str, int]:
+        account = await self.repo.get_account(account_id)
+        if account is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        counts = await self.repo.count_account_activity(account_id)
+        if counts.get("total", 0) > 0:
+            raise Conflict(
+                "账户有交易记录，只能归档不能删除",
+                code="account.has_records",
+                detail=counts,
+            )
+        await self.repo.delete_bindings_by_account(account_id)
+        await self.repo.delete_account(account_id)
+        await self.repo.commit()
+        return counts

@@ -30,10 +30,15 @@ from app.shared.infra.db import Base
 
 class CapitalAccount(Base):
     __tablename__ = "capital_account"
-    __table_args__ = (Index("ix_capital_account_principal", "principal_id"),)
+    __table_args__ = (
+        Index("ix_capital_account_principal", "principal_id"),
+        Index("ix_capital_account_principal_archived", "principal_id", "archived_at"),
+    )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    # 账户显示名：列表与详情页要靠它认账户（历史行由迁移回填「账户 #id」）
+    name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     currency: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'CNY'"))
     initial_capital: Mapped[Decimal] = mapped_column(
         AMOUNT, nullable=False, server_default=text("1000000.00")
@@ -49,6 +54,8 @@ class CapitalAccount(Base):
     # 当日基准权益（mandate 单日亏损口径，`docs/risk-control.md` §三）；历史行可为 NULL
     day_start_equity: Mapped[Decimal | None] = mapped_column(AMOUNT, nullable=True)
     day_start_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # 归档：有交易记录的账户不删只归档，归档后不参与下单解析与汇总
+    archived_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
@@ -187,6 +194,8 @@ class AgentAccountBinding(Base):
 
     账户归属人仍是 `capital_account.principal_id`；这里回答「谁在用这个账户」。
     `revoked_at` 为软撤销：保留授权历史，重绑同一对时清空即可。
+    一个 agent 可绑多个账户；**一个账户同时只能绑一个 agent**
+    （`uq_agent_account_binding_account_active` 兜底）。
     """
 
     __tablename__ = "agent_account_binding"
@@ -200,6 +209,13 @@ class AgentAccountBinding(Base):
             "agent_id",
             unique=True,
             postgresql_where=text("is_default AND revoked_at IS NULL"),
+        ),
+        # 一账户最多一个在用中的 agent（并发下由 DB 挡住，应用层先给友好错误）
+        Index(
+            "uq_agent_account_binding_account_active",
+            "account_id",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
         ),
     )
 

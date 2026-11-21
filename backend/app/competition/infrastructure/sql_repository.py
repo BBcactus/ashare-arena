@@ -16,6 +16,9 @@ from app.competition.domain.models import (
 )
 from app.competition.infrastructure.models import Contest as ContestRow
 from app.competition.infrastructure.models import ContestEntry as EntryRow
+from app.shared.events.application.publish import PublishEvent
+from app.shared.events.domain.models import NewEvent
+from app.shared.events.infrastructure.sql_store import SqlEventStore
 
 
 def _contest(row: ContestRow) -> Contest:
@@ -33,6 +36,7 @@ def _contest(row: ContestRow) -> Contest:
         prize_split=[float(x) for x in (row.prize_split or [])],
         params=dict(row.params or {}),
         created_at=row.created_at,
+        settled_at=row.settled_at,
     )
 
 
@@ -99,6 +103,7 @@ class SqlContestRepository:
         row.end_date = contest.end_date
         row.prize_pool = contest.prize_pool
         row.params = dict(contest.params)
+        row.settled_at = contest.settled_at
         await self.session.flush()
 
     # ------------------------------------------------------------------ 报名
@@ -153,3 +158,10 @@ class SqlContestRepository:
 
     async def commit(self) -> None:
         await self.session.commit()
+
+    async def emit(self, event: NewEvent) -> bool:
+        """在结算事务里投事件（不 commit，由调用方收口）。"""
+        receipt = await PublishEvent(SqlEventStore(self.session)).execute(
+            event, commit=False
+        )
+        return receipt.created

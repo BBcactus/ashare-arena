@@ -1,0 +1,90 @@
+/**
+ * agent ↔ 股票账户分离管理的类型（`docs` 口径：agent 可绑 0..n 个账户，
+ * 一个账户最多绑 1 个 agent，有交易记录的账户只能归档不能删）。
+ */
+import type { ToolResult } from "@/lib/types";
+
+/** `/my/accounts` 与 `/my/accounts/{id}` 的公共字段。 */
+export interface MyAccount {
+  account_id: number;
+  name: string;
+  principal_id: number;
+  source: string;
+  currency: string;
+  initial_capital: number;
+  cash: number;
+  available_cash: number;
+  archived: boolean;
+  archived_at: string | null;
+  bound_agent_ids: number[];
+  /** 「一账户一 agent」后是 0 或 1 个，列表/详情直接用它 */
+  bound_agent_id: number | null;
+  market_value?: number;
+  equity?: number;
+  total_pnl?: number;
+}
+
+/** 账户详情：多出记录条数与持仓数（决定能否删除）。 */
+export interface AccountDetail extends MyAccount {
+  activity: {
+    orders: number;
+    trades: number;
+    ledger: number;
+    positions: number;
+    total: number;
+  };
+  position_count: number;
+  gaps: string[];
+}
+
+/** 「我的」页汇总。 */
+export interface MyOverview {
+  agents: { total: number; bound: number; unbound: number };
+  accounts: { total: number; active: number; archived: number; unbound: number };
+  cash: number;
+  market_value: number;
+  equity: number;
+  initial_capital: number;
+  total_pnl: number;
+  total_pnl_pct: number | null;
+  today_pnl: number | null;
+  evidence: string;
+  gaps: string[];
+}
+
+export interface AccountList {
+  items: MyAccount[];
+  count: number;
+}
+
+/** agent 视角的绑定行（binding + account 合并）。 */
+export interface AgentAccountBinding extends MyAccount {
+  binding_id: number;
+  agent_id: number;
+  owner_user_id: number | null;
+  is_default: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface AgentBindingList {
+  items: AgentAccountBinding[];
+  count: number;
+}
+
+export interface BindAccountResult {
+  binding_id: number;
+  agent_id: number;
+  account_id: number;
+  is_default: boolean;
+  created: boolean;
+  warnings: string[];
+}
+
+export interface CreateAccountInput {
+  name?: string;
+  initial_capital?: number;
+}
+
+export type { ToolResult };

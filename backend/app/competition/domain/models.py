@@ -87,6 +87,8 @@ class Contest:
     prize_split: list[float] = field(default_factory=lambda: list(DEFAULT_PRIZE_SPLIT))
     params: dict = field(default_factory=lambda: dict(DEFAULT_PARAMS))
     created_at: datetime | None = None
+    #: 结算完成时点。非空即「已结算」，重复 settle 不再发奖（幂等锚点）。
+    settled_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -132,6 +134,7 @@ class Contest:
             "prize_pool": str(self.prize_pool),
             "prize_split": list(self.prize_split),
             "params": dict(self.params),
+            "settled_at": self.settled_at.isoformat() if self.settled_at else None,
         }
 
 

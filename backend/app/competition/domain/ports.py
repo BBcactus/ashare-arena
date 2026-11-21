@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import Protocol
 
 from app.competition.domain.models import Contest, ContestEntry, ContestStatus
+from app.shared.events.domain.models import NewEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +48,7 @@ class ContestRepositoryPort(Protocol):
     async def count_entries(self, contest_id: int) -> int: ...
     async def save_entry(self, entry: ContestEntry) -> None: ...
 
+    async def emit(self, event: NewEvent) -> bool: ...
     async def commit(self) -> None: ...
 
 

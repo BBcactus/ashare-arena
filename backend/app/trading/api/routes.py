@@ -89,7 +89,11 @@ async def get_account(request: Request, identity: AgentIdentityDep):
 
 
 @router.get("/portfolio/position")
-async def list_positions(request: Request, identity: AgentIdentityDep):
+async def list_positions(
+    request: Request,
+    identity: AgentIdentityDep,
+    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认绑定")] = None,
+):
     container = _container(request)
     async with container.repo_scope() as repo:
         result = await portfolio_uc.list_positions(
@@ -98,6 +102,7 @@ async def list_positions(request: Request, identity: AgentIdentityDep):
             container.settings,
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
+            account_id=account_id,
         )
     return api_ok(_as_items(result))
 
@@ -110,6 +115,7 @@ async def list_orders(
         list[str] | None, Query(description="submitted/partial/filled/cancelled/expired")
     ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认绑定")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -120,6 +126,7 @@ async def list_orders(
             limit=limit,
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
+            account_id=account_id,
         )
     return api_ok(_as_items(result))
 
@@ -129,6 +136,7 @@ async def list_trades(
     request: Request,
     identity: AgentIdentityDep,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认绑定")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -138,6 +146,7 @@ async def list_trades(
             limit=limit,
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
+            account_id=account_id,
         )
     return api_ok(_as_items(result))
 
@@ -147,21 +156,32 @@ async def list_ledger(
     request: Request,
     identity: AgentIdentityDep,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认绑定")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
         account = await order_uc.resolve_account(
-            repo, container.settings, identity.principal.id
+            repo,
+            container.settings,
+            identity.principal.id,
+            agent_id=identity.agent.id,
+            account_id=account_id,
         )
         entries = await repo.list_ledger(account.id, limit=limit)
     return api_ok({"entries": [e.to_payload() for e in entries], "account_id": account.id})
 
 
 @router.get("/order/{order_id}")
-async def get_order(request: Request, order_id: int):
+async def get_order(request: Request, order_id: int, identity: AgentIdentityDep):
     container = _container(request)
     async with container.repo_scope() as repo:
-        result = await portfolio_uc.get_order(repo, container.settings, order_id)
+        result = await portfolio_uc.get_order(
+            repo,
+            container.settings,
+            order_id,
+            principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
+        )
     return api_ok(_as_items(result))
 
 
@@ -205,11 +225,21 @@ def _mandate_of(identity: AgentIdentity) -> MandateLimits:
 
 
 @router.post("/order/{order_id}/cancel")
-async def cancel_order(request: Request, order_id: int, body: CancelOrderBody | None = None):
+async def cancel_order(
+    request: Request,
+    order_id: int,
+    identity: AgentIdentityDep,
+    body: CancelOrderBody | None = None,
+):
     container = _container(request)
     async with container.repo_scope() as repo:
         result = await order_uc.cancel_order(
-            repo, container.settings, order_id, reason=(body.reason if body else "")
+            repo,
+            container.settings,
+            order_id,
+            reason=(body.reason if body else ""),
+            principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
         )
     return api_ok(result.to_dict())
 

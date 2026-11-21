@@ -12,7 +12,7 @@ from app.core.config import Settings
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, ok
 from app.shared.kernel.time import now_cn
-from app.trading.application.orders import resolve_account
+from app.trading.application.orders import can_access_account, resolve_account
 from app.trading.domain.models import Account, Order, Position, QuoteView
 from app.trading.domain.ports import MarketReadPort, TradingRepository
 
@@ -155,10 +155,16 @@ async def get_order(
     repo: TradingRepository,
     settings: Settings,
     order_id: int,
+    *,
+    principal_id: int | None = None,
+    agent_id: int | None = None,
 ) -> ToolResult:
     from app.shared.kernel.errors import NotFound
 
     order = await repo.get_order(order_id)
-    if order is None:
+    # 别人的单一律「不存在」：不暴露「单号存在但你没权限」（防枚举）
+    if order is None or not await can_access_account(
+        repo, order.account_id, principal_id=principal_id, agent_id=agent_id
+    ):
         raise NotFound(f"委托不存在: {order_id}", code="order.not_found")
     return ok(_order_payload(order), evidence="委托状态", as_of=order.submitted_at)

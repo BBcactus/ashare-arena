@@ -1,14 +1,20 @@
 import { useEffect, useMemo, useState } from "react";
+import { Info } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { useAccount, usePlaceOrder } from "@/lib/trading-queries";
 import type { OrderSide } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -16,26 +22,33 @@ import { cn } from "@/lib/utils";
 interface OrderPanelProps {
   /** 从持仓表点「卖出」时带入的预填值。 */
   preset: { code: string; price: string; qty: number } | null;
+  /** 指定账户（账户详情页传入）；不传走默认绑定。 */
+  accountId?: number | null;
 }
 
-const LOT_HINT: Record<string, string> = {
-  "6": "主板 100 股起",
-  "0": "深市 100 股起",
-  "3": "创业板 100 股起",
-  "688": "科创板 200 股起（之后 1 股递增）",
-};
-
-function hintFor(code: string): string {
-  if (code.startsWith("688")) return LOT_HINT["688"];
-  if (code.startsWith("8") || code.startsWith("4") || code.startsWith("920")) {
-    return "北交所 100 股起（之后 1 股递增）";
-  }
-  return LOT_HINT["3"];
+/** 数量输入旁的说明图标。 */
+function HintIcon({ label, content }: { label: string; content: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label={label}
+          className="size-4 shrink-0 text-muted-foreground hover:bg-transparent"
+        >
+          <Info className="size-3" />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{content}</TooltipContent>
+    </Tooltip>
+  );
 }
 
 /** 下单面板：限价单（限价是拦截线，不是成交价）。 */
-export function OrderPanel({ preset }: OrderPanelProps) {
-  const account = useAccount();
+export function OrderPanel({ preset, accountId }: OrderPanelProps) {
+  const account = useAccount(accountId);
   const place = usePlaceOrder();
   const [side, setSide] = useState<OrderSide>("buy");
   const [code, setCode] = useState("");
@@ -77,6 +90,7 @@ export function OrderPanel({ preset }: OrderPanelProps) {
         side,
         price: Number(price).toFixed(2),
         qty: Number(qty),
+        account_id: accountId ?? undefined,
       },
       {
         onSuccess: (result) => {
@@ -96,94 +110,101 @@ export function OrderPanel({ preset }: OrderPanelProps) {
   };
 
   return (
-    <Card>
-      <CardHeader className="pb-3">
-        <CardTitle>下单</CardTitle>
-        <CardDescription>
-          限价是拦截线，成交价取盘口逐档加权；买入资金按限价冻结
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        <div className="grid grid-cols-2 gap-2">
-          <Button
-            variant={side === "buy" ? "default" : "outline"}
-            onClick={() => setSide("buy")}
-          >
-            买入
-          </Button>
-          <Button
-            variant={side === "sell" ? "destructive" : "outline"}
-            onClick={() => setSide("sell")}
-          >
-            卖出
-          </Button>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-          <div className="space-y-1">
-            <p className="text-xs text-muted-foreground">代码</p>
-            <Input
-              value={code}
-              inputMode="numeric"
-              maxLength={6}
-              placeholder="600000"
-              onChange={(event) => setCode(event.target.value)}
-            />
+    <TooltipProvider delayDuration={200}>
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle>下单</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid grid-cols-2 gap-2">
+            <Button
+              variant={side === "buy" ? "default" : "outline"}
+              onClick={() => setSide("buy")}
+            >
+              买入
+            </Button>
+            <Button
+              variant={side === "sell" ? "destructive" : "outline"}
+              onClick={() => setSide("sell")}
+            >
+              卖出
+            </Button>
           </div>
-          <div className="space-y-1">
-            <p className="text-xs text-muted-foreground">限价</p>
-            <Input
-              value={price}
-              inputMode="decimal"
-              placeholder="10.00"
-              onChange={(event) => setPrice(event.target.value)}
-            />
+
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <div className="space-y-1">
+              <p className="text-xs text-muted-foreground">代码</p>
+              <Input
+                value={code}
+                inputMode="numeric"
+                maxLength={6}
+                placeholder="600000"
+                onChange={(event) => setCode(event.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <p className="flex items-center gap-0.5 text-xs text-muted-foreground">
+                限价
+                <HintIcon label="限价说明" content="限价拦截，按盘口成交" />
+              </p>
+              <Input
+                value={price}
+                inputMode="decimal"
+                placeholder="10.00"
+                onChange={(event) => setPrice(event.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <p className="flex items-center gap-0.5 text-xs text-muted-foreground">
+                数量（股）
+                <HintIcon label="数量说明" content="100 股起，科创 200" />
+              </p>
+              <Input
+                value={qty}
+                inputMode="numeric"
+                placeholder="100"
+                onChange={(event) => setQty(event.target.value)}
+              />
+            </div>
           </div>
-          <div className="space-y-1">
-            <p className="text-xs text-muted-foreground">数量（股）</p>
-            <Input
-              value={qty}
-              inputMode="numeric"
-              placeholder="100"
-              onChange={(event) => setQty(event.target.value)}
-            />
-          </div>
-        </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span>{hintFor(code.trim())}</span>
-          {side === "buy" ? (
-            <span>
-              可用 {availableCash ?? "-"} 元
-              {estimated
-                ? ` · 预计金额 ${estimated.amount.toFixed(2)}（费用约 ${estimated.fee.toFixed(2)}）`
-                : ""}
-            </span>
-          ) : (
-            <span>卖出仅可卖数量（T+1：当日买入次日可卖）</span>
-          )}
-        </div>
-
-        <Button className="w-full" disabled={!canSubmit} onClick={submit}>
-          {place.isPending ? "提交中…" : side === "buy" ? "买入" : "卖出"}
-        </Button>
-
-        {message ? (
-          <p
-            className={cn(
-              "text-xs",
-              place.isError ? "text-destructive" : "text-muted-foreground"
+          <div className="flex flex-wrap items-center justify-end gap-2 text-xs text-muted-foreground">
+            {side === "buy" ? (
+              <span>
+                可用 {availableCash ?? "-"} 元
+                {estimated
+                  ? ` · 预计金额 ${estimated.amount.toFixed(2)}（费用约 ${estimated.fee.toFixed(2)}）`
+                  : ""}
+              </span>
+            ) : (
+              <span className="flex items-center gap-0.5">
+                可卖
+                <HintIcon label="可卖说明" content="T+1，今日买入明日可卖" />
+              </span>
             )}
-          >
-            {message}
-          </p>
-        ) : null}
-        {place.data?.gap ? (
-          <p className="text-xs text-muted-foreground">
-            数据缺口：{place.data.gap}
-          </p>
-        ) : null}
-      </CardContent>
-    </Card>
+          </div>
+
+          <Button className="w-full" disabled={!canSubmit} onClick={submit}>
+            {place.isPending ? "提交中…" : side === "buy" ? "买入" : "卖出"}
+          </Button>
+
+          {message ? (
+            <p
+              className={cn(
+                "text-xs",
+                place.isError ? "text-destructive" : "text-muted-foreground"
+              )}
+            >
+              {message}
+            </p>
+          ) : null}
+          {place.data?.gap ? (
+            <p className="text-xs text-muted-foreground">
+              数据缺口：{place.data.gap}
+            </p>
+          ) : null}
+        </CardContent>
+      </Card>
+    </TooltipProvider>
   );
 }

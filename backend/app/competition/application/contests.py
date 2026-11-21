@@ -23,6 +23,7 @@ from app.competition.domain.ports import (
     ContestRepositoryPort,
     TradingAccountPort,
 )
+from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.result import ok
 from app.shared.kernel.time import now_cn, trade_date_of
@@ -293,6 +294,22 @@ class SettleContest:
 
     async def execute(self, *, contest_id: int, now: datetime | None = None) -> dict:
         at = now or now_cn()
+        stored = await self.repo.get_contest(contest_id)
+        if stored is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        # 幂等锚点：settled_at 非空即已发过奖，直接返回上次结果，绝不二次 credit。
+        if stored.settled_at is not None:
+            return {
+                "contest_id": contest_id,
+                "status": ContestStatus.FINISHED.value,
+                "paid": [],
+                "eliminated": [],
+                "gaps": [],
+                "settled_at": stored.settled_at.isoformat(),
+                "already_settled": True,
+                "as_of": at.isoformat(),
+            }
+
         board = await GetLeaderboard(self.repo, self.directory, self.trading).execute(
             contest_id=contest_id
         )
@@ -325,11 +342,43 @@ class SettleContest:
             else:
                 gaps.append(f"agent:{row['agent_id']}.account.missing")
 
-        if contest["status"] != ContestStatus.FINISHED.value:
-            stored = await self.repo.get_contest(contest_id)
-            if stored is not None:
-                stored.status = ContestStatus.FINISHED
-                await self.repo.save_contest(stored)
+        stored.settled_at = at
+        stored.status = ContestStatus.FINISHED
+        await self.repo.save_contest(stored)
+
+        # 结算事件落事件中枢：淘汰是 P0（要立刻叫醒 owner），结束是 P1。
+        for item in eliminated:
+            await self.repo.emit(
+                NewEvent(
+                    type="contest.eliminated",
+                    subject_type="contest",
+                    subject_id=str(contest_id),
+                    payload={
+                        "contest_id": contest_id,
+                        "agent_id": item["agent_id"],
+                        "reason": item["reason"],
+                    },
+                    dedupe_key=f"elim:{contest_id}:{item['agent_id']}",
+                    origin="rule",
+                    as_of=at,
+                )
+            )
+        await self.repo.emit(
+            NewEvent(
+                type="contest.finished",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                payload={
+                    "contest_id": contest_id,
+                    "paid": len(paid),
+                    "eliminated": len(eliminated),
+                    "prize_pool": contest.get("prize_pool"),
+                },
+                dedupe_key=f"contest:{contest_id}:finished",
+                origin="rule",
+                as_of=at,
+            )
+        )
         await self.repo.commit()
         return {
             "contest_id": contest_id,
@@ -337,5 +386,7 @@ class SettleContest:
             "paid": paid,
             "eliminated": eliminated,
             "gaps": gaps,
+            "settled_at": at.isoformat(),
+            "already_settled": False,
             "as_of": at.isoformat(),
         }

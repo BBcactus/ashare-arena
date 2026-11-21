@@ -112,6 +112,28 @@
 
 ## 六、实现进度（代码）
 
+### ✅ 已落地：结算幂等 + 结算事件（比赛域切片，2026-11-21）
+
+> 此前 `SettleContest` 号称幂等，实际只保证 `contest.status` 不重复写——**重复调用会按新榜单再次 `credit` 奖金**。本次补上真正的幂等锚点，并把结算结果接进事件中枢。
+
+- **幂等锚点**：`contest` 新增 `settled_at timestamptz NULL`（迁移 `20261121_settle01`）；`SettleContest` 开头检查，非空直接返回 `{already_settled:true, paid:[], eliminated:[], settled_at}`，不再读榜、不再发奖。
+- **状态收口**：首次结算同时写 `settled_at` 与 `status=finished`（此前只有 status），`Contest.to_payload()` 暴露 `settled_at`。
+- **事件**：结算事务内投 `contest.eliminated`（P0，逐人，dedupe `elim:{contest}:{agent}`）与 `contest.finished`（P1，dedupe `contest:{contest}:finished`）；此前 catalog 定义了事件但 competition 域从不 publish。仓储端口新增 `emit(NewEvent)`，SQL 实现走 `PublishEvent(..., commit=False)` 与交易域一致。
+- **残留窗口**：`credit` 走独立事务先 commit，若在「发奖完成」与「写 settled_at」之间进程崩溃，重试会二次发奖。彻底解决需要 `prize_payout` 明细表 + 唯一约束（仍在规划表），当前先以单次 owner 调用收敛。
+- **验证**：`pytest` **437 passed**（新增：重复 settle 不二次入账且事件各一条、未知赛事 404）；`ruff` 全绿；需执行 `alembic upgrade head`。
+
+### ✅ 已落地：订单归属鉴权 + 归因（切片 R 批次 2 收尾，2026-11-21）
+
+> 批次 2 的主体（`resolve_account` 认 agent 绑定、`place_order` 写 `agent_id`）此前已随绑定切片落地；本次补掉残留的**越权面**：查单/撤单此前没有身份依赖，任何 agent 都能读、撤别人的委托。
+
+- **鉴权口径**：新增 `trading/application/orders.py::can_access_account(repo, account_id, *, principal_id, agent_id)`——带 agent 必须有 active 绑定（不要求默认账户，共用账户下各绑定 agent 均可用）；仅 principal 要求账户归属；不带身份（脚本/内部任务）放行，与 `resolve_account` 的 dev 兜底一致。
+- **接入**：`cancel_order` 增加 `principal_id/agent_id/account_id`（显式 `account_id` 与委托账户不一致也按不存在）；`portfolio.get_order` 同口径；`GET /api/v1/order/{id}`、`POST /api/v1/order/{id}/cancel` 补 `AgentIdentityDep`。**无权一律 404 `order.not_found`**（防枚举，不暴露单号存在）。
+- **归因**：`Order.to_payload()` 增加 `agent_id`；撤单审计 `actor_id` 从 principal 改为发起 agent。
+- **幂等键隔离**：`place_order` 的 `idempotency_key` 全局查询后校验 `existing.account_id == account.id`，撞到别的账户的单返回 409 `order.idempotency_conflict`（此前会把别人的委托当成自己的重复单返回，属跨账户泄露）。
+- **流水**：`GET /portfolio/ledger` 改为按绑定解析账户（此前漏传 agent 身份，走 principal 最新账户）。
+- **兼容**：MCP `order_query` / `order_cancel` 经 REST 带 apikey 自动获得 agent 身份；脚本与回测不传身份仍可撤单。
+- **验证**：`pytest` **435 passed**（新增 8 例：无绑定撤单 404 且冻结不动、本人撤单 actor=agent、错 account_id 不穿透、查单跨 agent 404、principal-only 路径、绑定撤销后失权、脚本无身份仍放行、幂等键跨账户冲突）；`ruff` 全绿；无表结构变更。
+
 ### ✅ 已落地：共用账户日亏损巡检逐 agent 评估（切片 R 批次 3，2026-11-20）
 
 - `scan_daily_loss` 按账户取绑定，逐个 `profile_of_agent` 用各自 mandate 判定；无绑定账户仍走 `profile_of_principal` 旧路径。
@@ -130,6 +152,18 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **API**：`GET/POST /my/accounts`、`GET/POST /my/agents/{id}/accounts`、`DELETE .../{account_id}`、`POST .../{account_id}/default`；审计 `my.account.create`、`my.agent.account.{bind,unbind,default}`。
 - **验证**：`pytest` 341 passed、`ruff` 全绿、`alembic upgrade head` + `check` 干净；真库冒烟——开账户→授权→列表（默认标记正确）。
 - **尚未做（批次 2/3）**：①下单/查询仍按 principal 解析（`resolve_account` 待加 `agent_id/account_id`，回填已保证不炸）；②`oms_order.agent_id` 仍漏写；③巡检仍按 principal 取单个 agent 阈值。口径已定：**账户级熔断 + 触发者归因**，`risk_breaker` 唯一键不扩。
+
+### ✅ 已落地：账户独立管理 + 一账户一 agent（2026-11-21）
+
+把「强制一对一」改成「双方各自管理、绑定 N:1」，并补齐账户生命周期（改名 / 归档 / 受保护删除）。
+
+- **基数语义**：agent 1─n 账户；账户 **0─1** agent。同一账户被第二个 agent 绑 → 409 `binding.account_taken`；归档账户不可绑 → 409 `account.archived`。
+- **迁移** `20261122_acctmgmt01`：`capital_account` 加 `name`（回填「账户 #id」）+ `archived_at` + `(principal_id, archived_at)` 索引；建账户侧部分唯一索引 `uq_agent_account_binding_account_active (account_id) WHERE revoked_at IS NULL`，建之前先把同账户的多条 active 绑定软撤销（保 `is_default` → `created_at` 最早 → `id` 最小）。
+- **删除保护**：`DeleteAccount` 先 `count_account_activity`，有委托/成交/账务/持仓任一 → 409 `account.has_records`（detail 带四类条数），**只能归档**；零记录账户连绑定一起物理删。
+- **归档语义**：退出 `get_account_by_principal`（下单解析）、退出 `/my/overview` 汇总、不可绑、详情页不渲染下单面板；`unarchive` 不恢复旧绑定。
+- **API**：`GET /my/overview`、`GET|POST /my/accounts`、`GET|PATCH /my/accounts/{id}`、`POST /my/accounts/{id}/archive|unarchive`、`DELETE /my/accounts/{id}`，外加原有 4 条绑定端点 —— REST 共 12 条 `/my/*` 账户路由。`/portfolio/{account,position,order,trade,ledger}` 全部加可选 `account_id`。
+- **前端**：`/me` 改为总览 + 两个入口；新增 `/me/agents`、`/me/agents/:agentId`、`/me/accounts`、`/me/accounts/:accountId` 四个页面 + `lib/account-types.ts` / `lib/account-queries.ts`；`trading-queries` 的 `useAccount/usePositions/useOrders/useTrades` 支持 `accountId`，`OrderPanel` 按账户下单。
+- **验证**：`pytest` **464 passed**、`npm run typecheck` 通过；真库端到端冒烟 `scripts/smoke_account_management.py` 全绿（注册→overview→建账户→建两 agent→绑 a1→a2 抢同账户 409→归档→绑归档账户 409→恢复→删零记录账户成功）。
 
 ### ✅ 已落地：用户自助接入配置（切片 Q，2026-11-20）
 

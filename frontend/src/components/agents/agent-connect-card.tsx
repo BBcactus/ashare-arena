@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { KeyRound, Link2, ShieldAlert, Terminal } from "lucide-react";
+import { Info, KeyRound, Link2, ShieldAlert, Terminal } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -7,13 +7,18 @@ import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import {
   useAgentConnect,
   useIssueMyKey,
@@ -23,12 +28,39 @@ import {
   useSelectedAgent,
 } from "@/lib/user-queries";
 
+/** 一枚小图标 + 一句话说明，替代常驻的辅助文案。 */
+function Hint({ children }: { children: string }) {
+  return (
+    <TooltipProvider delayDuration={200}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span className="inline-flex text-muted-foreground" tabIndex={0}>
+            <Info className="size-3.5" />
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>{children}</TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
+
 /** 代码块 + 一键复制（配对码 / apikey / MCP 配置都用它）。 */
-function CodeBlock({ text, label }: { text: string; label: string }) {
+function CodeBlock({
+  text,
+  label,
+  hint,
+}: {
+  text: string;
+  label: string;
+  hint?: string;
+}) {
   return (
     <div className="rounded-md border bg-muted/40">
       <div className="flex items-center justify-between border-b px-3 py-2">
-        <span className="text-xs font-medium text-muted-foreground">{label}</span>
+        <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+          {label}
+          {hint ? <Hint>{hint}</Hint> : null}
+        </span>
         <CopyButton value={text} />
       </div>
       <pre className="max-h-64 overflow-auto px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap break-all">
@@ -52,9 +84,7 @@ function PairingTab({ agentId }: { agentId: number }) {
           <Link2 />
           {issue.isPending ? "生成中…" : "生成配对码"}
         </Button>
-        <span className="text-xs text-muted-foreground">
-          24 小时内有效，换到 apikey 即失效
-        </span>
+        <Hint>24h 内有效</Hint>
       </div>
       {issue.isError && (
         <Alert variant="destructive">
@@ -65,8 +95,12 @@ function PairingTab({ agentId }: { agentId: number }) {
       )}
       {issue.data && (
         <div className="space-y-3">
-          <CodeBlock label="配对码（只显示这一次）" text={issue.data.code} />
-          <CodeBlock label="把这段话交给你的 agent" text={issue.data.onboarding_prompt} />
+          <CodeBlock
+            label="配对码"
+            hint="只显示一次"
+            text={issue.data.code}
+          />
+          <CodeBlock label="提示语" text={issue.data.onboarding_prompt} />
         </div>
       )}
     </div>
@@ -85,10 +119,13 @@ function ApiKeyTab({ agentId }: { agentId: number }) {
           <KeyRound />
           {issue.isPending ? "签发中…" : "签发 apikey"}
         </Button>
-        <span className="text-xs text-muted-foreground">明文只显示一次，库里只存哈希</span>
       </div>
       {issue.data && (
-        <CodeBlock label="新 apikey（只显示这一次）" text={issue.data.apikey} />
+        <CodeBlock
+          label="新 apikey"
+          hint="明文只显示一次"
+          text={issue.data.apikey}
+        />
       )}
       {issue.isError && (
         <Alert variant="destructive">
@@ -136,15 +173,25 @@ function ApiKeyTab({ agentId }: { agentId: number }) {
   );
 }
 
-/** 「我的」页里的接入卡：配对码 / apikey / MCP 配置三页。 */
-export function AgentConnectCard() {
-  const { agent, isPending } = useSelectedAgent();
-  const [tab, setTab] = useState("pairing");
-  const agentId = agent?.agent_id ?? null;
-  const connect = useAgentConnect(agentId);
+/** 「我的」页里的接入卡：配对码 / apikey / MCP 配置三页。
 
-  if (isPending) return <Skeleton className="h-48 w-full" />;
-  if (!agent || agentId == null) return null;
+传 `agentId` 就用它（agent 详情页在用它）；不传则跟随全局选中的 agent。
+*/
+export function AgentConnectCard({
+  agentId,
+  agentName,
+}: {
+  agentId?: number;
+  agentName?: string;
+} = {}) {
+  const { agent: selected, isPending } = useSelectedAgent();
+  const [tab, setTab] = useState("pairing");
+  const resolvedId = agentId ?? selected?.agent_id ?? null;
+  const resolvedName = agentName ?? selected?.name ?? "agent";
+  const connect = useAgentConnect(resolvedId);
+
+  if (agentId == null && isPending) return <Skeleton className="h-48 w-full" />;
+  if (resolvedId == null) return null;
 
   const mcpText = connect.data
     ? JSON.stringify(connect.data.mcp_config, null, 2)
@@ -155,11 +202,8 @@ export function AgentConnectCard() {
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <Terminal className="size-4" />
-          接入「{agent.name}」
+          接入「{resolvedName}」
         </CardTitle>
-        <CardDescription>
-          三种方式按顺手程度选：让 agent 自己用配对码换 key，或你直接签发 key 填进 MCP 配置。
-        </CardDescription>
       </CardHeader>
       <CardContent>
         <Tabs value={tab} onValueChange={setTab}>
@@ -169,17 +213,17 @@ export function AgentConnectCard() {
             <TabsTrigger value="mcp">MCP 配置</TabsTrigger>
           </TabsList>
           <TabsContent value="pairing" className="pt-3">
-            <PairingTab agentId={agentId} />
+            <PairingTab agentId={resolvedId} />
           </TabsContent>
           <TabsContent value="apikey" className="pt-3">
-            <ApiKeyTab agentId={agentId} />
+            <ApiKeyTab agentId={resolvedId} />
           </TabsContent>
           <TabsContent value="mcp" className="space-y-3 pt-3">
             {connect.isPending ? (
               <Skeleton className="h-24 w-full" />
             ) : connect.data ? (
               <>
-                <CodeBlock label="MCP 配置（把 <apikey> 换成你的）" text={mcpText} />
+                <CodeBlock label="MCP 配置" text={mcpText} />
                 <div className="flex flex-wrap gap-2 text-xs">
                   <a className="underline" href={connect.data.urls.install_md} target="_blank" rel="noreferrer">
                     接入说明 install.md
@@ -189,7 +233,7 @@ export function AgentConnectCard() {
                   </a>
                   <span className="text-muted-foreground">base：{connect.data.base_url}</span>
                 </div>
-                <CodeBlock label="给 agent 的接入提示语" text={connect.data.onboarding_prompt} />
+                <CodeBlock label="提示语" text={connect.data.onboarding_prompt} />
               </>
             ) : (
               <Alert variant="destructive">

@@ -1,6 +1,9 @@
 /**
  * trading 查询/变更定义（TanStack Query）。
  * queryKey 约定：['portfolio', resource, ...params]。
+ *
+ * `accountId` 传了就精确到某个账户（账户详情页用）；不传走后端默认绑定
+ * （老「我的」页与 agent 侧的默认账户语义保持不变）。
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -20,13 +23,18 @@ export interface PlaceOrderInput {
   price: string;
   qty: number;
   reason?: string;
+  /** 指定账户；不传由后端按默认绑定解析。 */
+  account_id?: number;
 }
 
 /** 账户概览（资金三态 + 持仓市值）：3s 刷新。 */
-export function useAccount() {
+export function useAccount(accountId?: number | null) {
   return useQuery({
-    queryKey: ["portfolio", "account"],
-    queryFn: () => apiGet<ToolResult<AccountFact>>("/portfolio/account"),
+    queryKey: ["portfolio", "account", accountId ?? null],
+    queryFn: () =>
+      apiGet<ToolResult<AccountFact>>("/portfolio/account", {
+        account_id: accountId ?? undefined,
+      }),
     refetchInterval: 3000,
   });
 }
@@ -37,13 +45,14 @@ function itemsOf<T>(r: ToolResult<{ items: T[]; count: number }>): ToolResult<T[
 }
 
 /** 持仓：3s 刷新。 */
-export function usePositions() {
+export function usePositions(accountId?: number | null) {
   return useQuery({
-    queryKey: ["portfolio", "positions"],
+    queryKey: ["portfolio", "positions", accountId ?? null],
     queryFn: async () =>
       itemsOf<PositionItem>(
         await apiGet<ToolResult<{ items: PositionItem[]; count: number }>>(
           "/portfolio/position",
+          { account_id: accountId ?? undefined },
         ),
       ),
     refetchInterval: 3000,
@@ -51,14 +60,14 @@ export function usePositions() {
 }
 
 /** 委托：2s 刷新（撮合每 3s 一轮，订单状态变化要跟手）。 */
-export function useOrders(limit = 50) {
+export function useOrders(limit = 50, accountId?: number | null) {
   return useQuery({
-    queryKey: ["portfolio", "orders", limit],
+    queryKey: ["portfolio", "orders", limit, accountId ?? null],
     queryFn: async () =>
       itemsOf<OrderItem>(
         await apiGet<ToolResult<{ items: OrderItem[]; count: number }>>(
           "/portfolio/order",
-          { limit },
+          { limit, account_id: accountId ?? undefined },
         ),
       ),
     refetchInterval: 2000,
@@ -66,14 +75,14 @@ export function useOrders(limit = 50) {
 }
 
 /** 成交：5s 刷新。 */
-export function useTrades(limit = 50) {
+export function useTrades(limit = 50, accountId?: number | null) {
   return useQuery({
-    queryKey: ["portfolio", "trades", limit],
+    queryKey: ["portfolio", "trades", limit, accountId ?? null],
     queryFn: async () =>
       itemsOf<TradeItem>(
         await apiGet<ToolResult<{ items: TradeItem[]; count: number }>>(
           "/portfolio/trade",
-          { limit },
+          { limit, account_id: accountId ?? undefined },
         ),
       ),
     refetchInterval: 5000,

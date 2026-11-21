@@ -72,14 +72,24 @@
 
 ### 用户通道（账户与绑定）
 
+> **关系语义（2026-11-21 改）**：agent 与账户**各自独立管理**，绑定是 N:1 —— 一个 agent 可绑 0–n 个账户；一个账户**同一时刻只能绑一个 agent**（部分唯一索引 `uq_agent_account_binding_account_active`，迁移 `20261122_acctmgmt01`）。不绑也不影响 agent 收指令，只是下不了单。有交易记录的账户**只能归档不能删除**，账户字段加 `name` / `archived_at`。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/my/accounts` | 我的账户（含名下 agent 的账户），带 `bound_agent_ids` |
-| POST | `/my/accounts` | 在本人 principal 下开一个模拟盘账户（`{initial_capital}`） |
-| GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户（含绑定字段） |
-| POST | `/my/agents/{id}/accounts` | 授权账户 `{account_id, is_default}`；重复绑定幂等，第一个自动成默认 |
+| GET | `/my/overview` | 「我的」页汇总：`agents{total,bound,unbound}`、`accounts{total,active,archived,unbound}`、`cash`、`market_value`、`equity`、`initial_capital`、`total_pnl`、`total_pnl_pct`（**百分数值**，5.0 = 5%）、`today_pnl`（基准权益不齐时 null）、`evidence`、`gaps` |
+| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），带 `bound_agent_ids` / `bound_agent_id` |
+| POST | `/my/accounts` | 开一个模拟盘账户 `{name?, initial_capital}`；`name` 缺省自动「账户 #id」，≤32 字 |
+| GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` |
+| PATCH | `/my/accounts/{account_id}` | 改名 `{name}`；空名/超长 409 `account.bad_name` |
+| POST | `/my/accounts/{account_id}/archive` | 归档：撤掉所有在用绑定（幂等）；归档后不可绑定、不进汇总、不可下单 |
+| POST | `/my/accounts/{account_id}/unarchive` | 恢复；不恢复旧绑定（要重新绑） |
+| DELETE | `/my/accounts/{account_id}` | 删除**仅限零记录账户**；有委托/成交/账务/持仓 → 409 `account.has_records`（detail 带四类条数） |
+| GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户，每项带 `is_default` + `market_value`/`equity`（一次批量取行情） |
+| POST | `/my/agents/{id}/accounts` | 授权账户 `{account_id, is_default}`；重复绑定幂等，第一个自动成默认；账户已被别的 agent 绑 → 409 `binding.account_taken`；账户已归档 → 409 `account.archived` |
 | DELETE | `/my/agents/{id}/accounts/{account_id}` | 撤销授权（软删）；撤默认时把剩下最新的提升为默认 |
 | POST | `/my/agents/{id}/accounts/{account_id}/default` | 切换默认账户（同事务清旧默认） |
+
+> 下单/持仓接口（`/portfolio/{account,position,order,trade,ledger}`）都加可选 `account_id`：不传走默认绑定（agent 上下文）或 principal 最新账户；传了就必须是本人可访问的账户。
 
 ### 行情（marketdata，前端「行情」栏）
 

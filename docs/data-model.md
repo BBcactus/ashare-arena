@@ -380,6 +380,7 @@ created_at       timestamptz
 ```
 id              bigint PK
 principal_id    bigint
+name            text        -- 账户名（迁移 20261122_acctmgmt01 回填「账户 #id」，≤32 字）
 currency        text        -- CNY
 initial_capital Decimal(18,2)
 cash            Decimal(18,2)  -- 现金
@@ -387,15 +388,21 @@ frozen_cash     Decimal(18,2)  -- 冻结（在挂买单）
 source          text        -- contest | personal
 day_start_equity Decimal(18,2) NULL  -- 当日权益基准（mandate 日亏损校验用）
 day_start_date  date        NULL     -- 基准所属交易日
+archived_at     timestamptz NULL     -- 归档时间；NULL=可用
 ```
 
 > `day_start_equity` / `day_start_date` 由调度器每交易日 09:20 记录（`mandate-baseline`），
 > 首次买入惰性补齐；只在「今天还没记过」时写，历史行不回填。
 > 日亏损 = `(day_start_equity − equity) / day_start_equity`，见 `docs/risk-control.md` §三。
+>
+> **归档语义**：`archived_at` 非空的账户不进 `/my/overview` 汇总、不能被绑定、不能下单，但数据与交易记录全留。
+> 删除只允许**零记录账户**（无委托/成交/账务/持仓），否则 API 返回 `account.has_records` —— 有交易记录的账户只能归档。
 
-### agent_account_binding（agent ↔ 证券账户授权，切片 R 批次 1）
+### agent_account_binding（agent ↔ 证券账户授权）
 
 `capital_account.principal_id` 仍是**归属人**；绑定回答「谁在用这个账户」。
+
+**基数：agent 1─n account，account 0─1 agent。** 一个 agent 可以绑多个账户（分散风格），一个账户同一时刻只能被一个 agent 用（避免两个 agent 抢同一笔钱下单）。
 
 | 字段 | 类型 | 约束 | 说明 |
 |---|---|---|---|
@@ -410,8 +417,10 @@ day_start_date  date        NULL     -- 基准所属交易日
 | revoked_at | timestamptz | null | 软撤销；NULL=active |
 
 约束/索引：`UNIQUE (agent_id, account_id)`；`(agent_id, revoked_at)`、`(account_id, revoked_at)`、`(owner_user_id)`；
-部分唯一索引 `(agent_id) WHERE is_default AND revoked_at IS NULL`。
-迁移 `0c681047121d` 回填「每个 agent 绑其 principal 名下 id 最大的账户（默认）」，复刻旧的 `get_account_by_principal` 行为。
+部分唯一索引 `(agent_id) WHERE is_default AND revoked_at IS NULL`；
+**部分唯一索引 `(account_id) WHERE revoked_at IS NULL`（`uq_agent_account_binding_account_active`，迁移 `20261122_acctmgmt01`）——一账户同时只能绑一个 agent**。
+迁移 `0c681047121d` 回填「每个 agent 绑其 principal 名下 id 最大的账户（默认）」，复刻旧的 `get_account_by_principal` 行为；
+迁移 `20261122_acctmgmt01` 建上述账户侧唯一索引前，先把「同一账户被多 agent 绑」的历史行软撤销，只留 `is_default` 优先、`created_at` 最早、`id` 最小的一条。
 
 ### risk_breaker（熔断记录，事故态留痕）
 ```

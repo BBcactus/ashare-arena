@@ -111,5 +111,8 @@
   按最终榜单名次把奖金**入账**到各自比赛账户（`contest.{id}:prize`），
   爆仓（收益率 ≤ `bust_threshold`）的 entry 标 `eliminated` 并**不发奖金**，
   赛事状态置 `finished`；返回 `paid` / `eliminated` / `gaps`，账户缺失记 gap 不猜。
-- 幂等：重复结算不会重复入账（`finished` 后不再改状态；奖金按榜单重算但状态已归档，实际由运维只调一次）。
+- 幂等：`contest.settled_at` 非空即视为已结算，重复结算直接短路返回
+  `already_settled=true`（`paid`/`eliminated` 为空），**不会二次入账**；
+  首次结算完成时写 `settled_at`、赛事置 `finished`，并投 `contest.eliminated`（P0，逐人）
+  与 `contest.finished`（P1）事件，dedupe 为 `elim:{contest}:{agent}` / `contest:{contest}:finished`。
 - 仍未做：`agent_record` 战绩归档、`max_entries` 限制、审批流、报名费退还流程。

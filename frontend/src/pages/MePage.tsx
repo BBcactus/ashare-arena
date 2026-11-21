@@ -1,81 +1,204 @@
-import { useState } from "react";
+import { Bot, ChevronRight, Wallet } from "lucide-react";
+import { Link } from "react-router-dom";
 
-import { AgentConnectCard } from "@/components/agents/agent-connect-card";
-import { MyAgentsCard } from "@/components/agents/my-agents-card";
-import { AccountSummary } from "@/components/portfolio/account-summary";
-import { OrderPanel } from "@/components/portfolio/order-panel";
-import { OrdersTable } from "@/components/portfolio/orders-table";
-import { PositionsTable } from "@/components/portfolio/positions-table";
-import { TradesTable } from "@/components/portfolio/trades-table";
-import { Card, CardContent } from "@/components/ui/card";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { formatPrice } from "@/lib/format";
+import { Badge } from "@/components/ui/badge";
 import {
-  useAccount,
-  useOrders,
-  usePositions,
-  useTrades,
-} from "@/lib/trading-queries";
-import type { PositionItem } from "@/lib/types";
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useOverview } from "@/lib/account-queries";
+import {
+  formatAmount,
+  formatSignedAmount,
+} from "@/lib/format";
+import { cn } from "@/lib/utils";
+
+/** 一个数：标签 + 主值 + 副说明。 */
+function Stat({
+  label,
+  value,
+  hint,
+  tone,
+}: {
+  label: string;
+  value: string;
+  hint?: string;
+  tone?: "up" | "down" | null;
+}) {
+  return (
+    <div className="space-y-1">
+      <div className="text-xs text-muted-foreground">{label}</div>
+      <div
+        className={cn(
+          "text-lg font-semibold tabular-nums",
+          tone === "up" && "text-[#e64545]",
+          tone === "down" && "text-[#0aa869]",
+        )}
+      >
+        {value}
+      </div>
+      {hint ? (
+        <div className="text-[11px] text-muted-foreground">{hint}</div>
+      ) : null}
+    </div>
+  );
+}
+
+/** 入口卡：标题 + 一行统计 + 右侧箭头（不做文字说明，统计自己说话）。 */
+function EntryCard({
+  to,
+  icon,
+  title,
+  badge,
+  stats,
+}: {
+  to: string;
+  icon: React.ReactNode;
+  title: string;
+  badge?: string;
+  stats: { label: string; value: string }[];
+}) {
+  return (
+    <Link to={to} className="group block">
+      <Card className="h-full transition-colors hover:bg-accent/40">
+        <CardHeader className="pb-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="rounded-md bg-muted p-1.5 text-muted-foreground">
+                {icon}
+              </span>
+              <CardTitle className="text-base">{title}</CardTitle>
+              {badge ? (
+                <Badge variant="secondary" className="text-[10px] font-normal">
+                  {badge}
+                </Badge>
+              ) : null}
+            </div>
+            <ChevronRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
+          </div>
+        </CardHeader>
+        <CardContent className="grid grid-cols-3 gap-2 pt-0">
+          {stats.map((s) => (
+            <div key={s.label}>
+              <div className="text-[11px] text-muted-foreground">{s.label}</div>
+              <div className="text-sm font-medium tabular-nums">{s.value}</div>
+            </div>
+          ))}
+        </CardContent>
+      </Card>
+    </Link>
+  );
+}
 
 export function MePage() {
-  const account = useAccount();
-  const positions = usePositions();
-  const orders = useOrders();
-  const trades = useTrades();
-  const [preset, setPreset] = useState<{
-    code: string;
-    price: string;
-    qty: number;
-  } | null>(null);
+  const overview = useOverview();
+  const data = overview.data;
 
-  const handleSell = (position: PositionItem) => {
-    setPreset({
-      code: position.code,
-      price: formatPrice(position.last_price),
-      qty: position.sellable_qty,
-    });
-  };
+  if (overview.isLoading) {
+    return (
+      <div className="space-y-4">
+        <Skeleton className="h-40 w-full" />
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Skeleton className="h-32 w-full" />
+          <Skeleton className="h-32 w-full" />
+        </div>
+      </div>
+    );
+  }
+
+  const pnlTone =
+    data && data.total_pnl > 0 ? "up" : data && data.total_pnl < 0 ? "down" : null;
 
   return (
     <div className="space-y-4">
-      <MyAgentsCard />
-
-      <AgentConnectCard />
-
-      <AccountSummary
-        account={account.data?.fact}
-        loading={account.isLoading}
-        error={account.error ? (account.error as Error).message : null}
-        gap={account.data?.gap ?? null}
-      />
-
-      <OrderPanel preset={preset} />
-
       <Card>
-        <CardContent className="p-3 sm:p-4">
-          <Tabs defaultValue="positions">
-            <TabsList className="grid w-full grid-cols-3">
-              <TabsTrigger value="positions">持仓</TabsTrigger>
-              <TabsTrigger value="orders">委托</TabsTrigger>
-              <TabsTrigger value="trades">成交</TabsTrigger>
-            </TabsList>
-
-            <TabsContent value="positions" className="mt-4">
-              <PositionsTable
-                positions={positions.data?.fact ?? []}
-                onSell={handleSell}
+        <CardHeader className="pb-3">
+          <div className="flex items-center justify-between">
+            <CardTitle className="text-base">资产总览</CardTitle>
+            {data ? (
+              <span className="text-[11px] text-muted-foreground">
+                {data.evidence}
+              </span>
+            ) : null}
+          </div>
+        </CardHeader>
+        <CardContent>
+          {overview.error ? (
+            <div className="text-sm text-destructive">
+              {(overview.error as Error).message}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <Stat
+                label="总权益"
+                value={`¥${formatAmount(data?.equity ?? 0)}`}
+                hint={`本金 ¥${formatAmount(data?.initial_capital ?? 0)}`}
               />
-            </TabsContent>
-            <TabsContent value="orders" className="mt-4">
-              <OrdersTable orders={orders.data?.fact ?? []} />
-            </TabsContent>
-            <TabsContent value="trades" className="mt-4">
-              <TradesTable trades={trades.data?.fact ?? []} />
-            </TabsContent>
-          </Tabs>
+              <Stat
+                label="累计盈亏"
+                value={formatSignedAmount(data?.total_pnl ?? 0)}
+                hint={
+                  data?.total_pnl_pct != null
+                    ? `${data.total_pnl_pct.toFixed(2)}%`
+                    : "—"
+                }
+                tone={pnlTone}
+              />
+              <Stat
+                label="今日盈亏"
+                value={
+                  data?.today_pnl != null
+                    ? formatSignedAmount(data.today_pnl)
+                    : "—"
+                }
+                tone={
+                  data?.today_pnl != null && data.today_pnl !== 0
+                    ? data.today_pnl > 0
+                      ? "up"
+                      : "down"
+                    : null
+                }
+              />
+              <Stat
+                label="可用资金 / 市值"
+                value={`¥${formatAmount(data?.cash ?? 0)}`}
+                hint={`持仓市值 ¥${formatAmount(data?.market_value ?? 0)}`}
+              />
+            </div>
+          )}
+          {data && data.gaps.length > 0 ? (
+            <p className="mt-3 text-[11px] text-muted-foreground">
+              数据缺口：{data.gaps.join("；")}
+            </p>
+          ) : null}
         </CardContent>
       </Card>
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        <EntryCard
+          to="/me/agents"
+          icon={<Bot className="size-4" />}
+          title="Agent 管理"
+          stats={[
+            { label: "总数", value: String(data?.agents.total ?? 0) },
+            { label: "已绑账户", value: String(data?.agents.bound ?? 0) },
+            { label: "未绑", value: String(data?.agents.unbound ?? 0) },
+          ]}
+        />
+        <EntryCard
+          to="/me/accounts"
+          icon={<Wallet className="size-4" />}
+          title="股票账户"
+          stats={[
+            { label: "可用", value: String(data?.accounts.active ?? 0) },
+            { label: "已归档", value: String(data?.accounts.archived ?? 0) },
+            { label: "未绑定", value: String(data?.accounts.unbound ?? 0) },
+          ]}
+        />
+      </div>
     </div>
   );
 }

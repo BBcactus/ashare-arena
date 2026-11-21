@@ -53,7 +53,7 @@ class LedgerType(StrEnum):
 
 @dataclass(slots=True)
 class Account:
-    """资金账户（一个 principal 一个模拟盘账户）。"""
+    """资金账户（一个 principal 下可以有多个，各自独立核算）。"""
 
     id: int | None
     principal_id: int
@@ -66,15 +66,25 @@ class Account:
     # 当日基准权益：09:20 调度记录 / 首次买入惰性补齐，mandate 单日亏损用它算
     day_start_equity: Decimal | None = None
     day_start_date: date | None = None
+    # 账户显示名：列表/详情页要认得出（迁移里给历史账户补「账户 #id」）
+    name: str = ""
+    # 归档时间：有交易记录的账户不能删，只能归档；归档后不再参与下单解析与汇总
+    archived_at: datetime | None = None
 
     @property
     def available_cash(self) -> Decimal:
         return money(self.cash - self.frozen_cash)
 
+    @property
+    def archived(self) -> bool:
+        return self.archived_at is not None
+
     def to_payload(self) -> dict:
         return {
             "id": self.id,
+            "account_id": self.id,
             "principal_id": self.principal_id,
+            "name": self.name,
             "currency": self.currency,
             "initial_capital": self.initial_capital,
             "cash": self.cash,
@@ -84,6 +94,7 @@ class Account:
             "source": self.source,
             "day_start_equity": self.day_start_equity,
             "day_start_date": self.day_start_date,
+            "archived_at": self.archived_at,
         }
 
 
@@ -95,7 +106,8 @@ class AccountBinding:
     """agent ↔ 证券账户的授权关系（`docs/data-model.md` §5）。
 
     账户归属人仍是 `capital_account.principal_id`；绑定回答的是「谁在用这个账户」。
-    一个账户可以绑多个 agent（共账户），一个 agent 也可以绑多个账户（下单时指定）。
+    一个 agent 可以绑多个账户（下单时指定），但**一个账户同时只能绑一个 agent**
+    （`uq_agent_account_binding_account_active` 部分唯一索引兜底）。
     `revoked_at` 为软撤销：保留授权历史，重绑同一对时清空即可。
     """
 
@@ -227,6 +239,7 @@ class Order:
         return {
             "id": self.id,
             "account_id": self.account_id,
+            "agent_id": self.agent_id,
             "code": self.code,
             "side": str(self.side),
             "price": self.price,

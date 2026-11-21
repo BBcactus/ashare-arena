@@ -41,6 +41,8 @@ class Contest(Base):
     )
     params: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    #: 结算完成时点；非空表示已发奖，重复 settle 必须短路。
+    settled_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
 
 
 class ContestEntry(Base):

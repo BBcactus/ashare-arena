@@ -8,16 +8,18 @@ from decimal import Decimal
 import pytest
 
 from app.core.config import Settings
-from app.shared.kernel.errors import Conflict, Forbidden, Frozen, InvalidArgument
+from app.shared.kernel.errors import Conflict, Forbidden, Frozen, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ, combine_cn
 from app.shared.kernel.trading_rules import Side, calc_fee
 from app.trading.application.matching import roll_t1
 from app.trading.application.orders import (
     PlaceOrderCommand,
+    can_access_account,
     cancel_order,
     expire_open_orders,
     place_order,
 )
+from app.trading.application.portfolio import get_order as get_order_uc
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER, BreakerStatus
 from app.trading.domain.kill_switch import CODE_KILL_SWITCH, KillSwitch
 from app.trading.domain.mandate import (
@@ -30,6 +32,7 @@ from app.trading.domain.mandate import (
 )
 from app.trading.domain.models import (
     Account,
+    AccountBinding,
     BookLevel,
     BookView,
     Order,
@@ -56,6 +59,7 @@ class FakeRepo:
         self.ledger: list = []
         self.audits: list = []
         self.rolls: dict[tuple[int, date], T1Roll] = {}
+        self.bindings: dict[tuple[int, int], AccountBinding] = {}
         self.securities = {"600000": Security("600000", "浦发银行", "SH", "main", False, "listed")}
         self._next_order_id = 1
         self.commits = 0
@@ -76,6 +80,20 @@ class FakeRepo:
 
     async def save_account(self, account: Account) -> None:
         self.accounts[account.id] = account
+
+    async def list_bindings_by_agent(self, agent_id: int, *, active_only: bool = True):
+        rows = [
+            b
+            for (aid, _), b in self.bindings.items()
+            if aid == agent_id and (b.revoked_at is None or not active_only)
+        ]
+        return sorted(rows, key=lambda b: (not b.is_default, -(b.id or 0)))
+
+    async def get_binding(self, agent_id: int, account_id: int, *, active_only: bool = True):
+        binding = self.bindings.get((agent_id, account_id))
+        if binding is None or (active_only and binding.revoked_at is not None):
+            return None
+        return binding
 
     async def security(self, code: str):
         return self.securities.get(code)
@@ -824,3 +842,215 @@ async def test_expire_is_idempotent():
     assert first.fact["expired"] == 1
     assert second.fact["expired"] == 0
     assert repo.accounts[1].withdrawable_cash == cash_after_first
+
+
+# ------------------------------------------------- 订单归属鉴权（切片 R 批次 2 收尾）
+#
+# 原则：订单只对「该账户的绑定 agent」可见/可撤；无权限一律 404 `order.not_found`
+# （不暴露「单号存在」），命令行脚本不带身份仍走旧路径。
+
+
+def _bind(
+    repo: FakeRepo, agent_id: int, account_id: int = 1, *, default: bool = True
+) -> None:
+    repo.bindings[(agent_id, account_id)] = AccountBinding(
+        id=len(repo.bindings) + 1,
+        agent_id=agent_id,
+        account_id=account_id,
+        is_default=default,
+    )
+
+
+async def _buy_as(repo: FakeRepo, market: FakeMarket, agent_id: int) -> Order:
+    result = await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(
+            code="600000",
+            side="buy",
+            price=Decimal("10.00"),
+            qty=100,
+            agent_id=agent_id,
+        ),
+        principal_id=1,
+        now=NOW,
+    )
+    return repo.orders[result.fact["id"]]
+
+
+@pytest.mark.asyncio
+async def test_cancel_rejects_without_binding_and_keeps_frozen_cash():
+    repo, market = _setup()
+    _bind(repo, 2)
+    order = await _buy_as(repo, market, 2)
+    frozen = repo.accounts[1].frozen_cash
+
+    with pytest.raises(NotFound) as exc:
+        await cancel_order(
+            repo, _settings(), order.id, principal_id=1, agent_id=3, now=NOW
+        )
+
+    assert exc.value.code == "order.not_found"
+    assert repo.orders[order.id].status is OrderStatus.SUBMITTED
+    assert repo.accounts[1].frozen_cash == frozen
+
+
+@pytest.mark.asyncio
+async def test_cancel_own_order_records_agent_actor():
+    repo, market = _setup()
+    _bind(repo, 2)
+    order = await _buy_as(repo, market, 2)
+
+    await cancel_order(repo, _settings(), order.id, principal_id=1, agent_id=2, now=NOW)
+
+    assert repo.orders[order.id].status is OrderStatus.CANCELLED
+    assert repo.audits[-1].action == "cancel_order"
+    assert repo.audits[-1].actor_id == "2"
+
+
+@pytest.mark.asyncio
+async def test_cancel_with_other_bound_account_is_still_not_found():
+    """共享账户下 agent 有多个绑定，但用错 account_id 撤单也不能穿透。"""
+    repo, market = _setup()
+    _bind(repo, 2, 1)
+    _bind(repo, 2, 9, default=False)
+    order = await _buy_as(repo, market, 2)
+
+    with pytest.raises(NotFound) as exc:
+        await cancel_order(
+            repo,
+            _settings(),
+            order.id,
+            principal_id=1,
+            agent_id=2,
+            account_id=9,
+            now=NOW,
+        )
+
+    assert exc.value.code == "order.not_found"
+    assert repo.orders[order.id].status is OrderStatus.SUBMITTED
+
+
+@pytest.mark.asyncio
+async def test_get_order_hides_other_agents_order_but_returns_agent_id():
+    repo, market = _setup()
+    _bind(repo, 2)
+    order = await _buy_as(repo, market, 2)
+
+    with pytest.raises(NotFound) as exc:
+        await get_order_uc(
+            repo, _settings(), order.id, principal_id=1, agent_id=3
+        )
+    assert exc.value.code == "order.not_found"
+
+    result = await get_order_uc(repo, _settings(), order.id, principal_id=1, agent_id=2)
+    assert result.fact["id"] == order.id
+    assert result.fact["agent_id"] == 2
+
+
+@pytest.mark.asyncio
+async def test_get_order_principal_only_path_enforced():
+    repo, market = _setup()
+    _bind(repo, 2)
+    order = await _buy_as(repo, market, 2)
+
+    own = await get_order_uc(repo, _settings(), order.id, principal_id=1)
+    assert own.fact["id"] == order.id
+
+    with pytest.raises(NotFound):
+        await get_order_uc(repo, _settings(), order.id, principal_id=99)
+
+
+@pytest.mark.asyncio
+async def test_revoked_binding_loses_order_access():
+    repo, market = _setup()
+    _bind(repo, 2)
+    order = await _buy_as(repo, market, 2)
+    repo.bindings[(2, 1)] = replace(repo.bindings[(2, 1)], revoked_at=NOW)
+
+    with pytest.raises(NotFound):
+        await cancel_order(
+            repo, _settings(), order.id, principal_id=1, agent_id=2, now=NOW
+        )
+    assert repo.orders[order.id].status is OrderStatus.SUBMITTED
+
+
+@pytest.mark.asyncio
+async def test_idempotency_key_cannot_cross_accounts():
+    """幂等键全局唯一：撞到别的账户的单必须拒，不能当成自己的重复单返回。"""
+    repo, market = _setup()
+    repo.add_account(
+        Account(
+            id=None,
+            principal_id=1,
+            initial_capital=Decimal("100000.00"),
+            cash=Decimal("100000.00"),
+            withdrawable_cash=Decimal("100000.00"),
+        )
+    )
+    _bind(repo, 2, 1)
+    _bind(repo, 3, 2)
+    key = "shared-key"
+
+    first = await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(
+            code="600000",
+            side="buy",
+            price=Decimal("10.00"),
+            qty=100,
+            agent_id=2,
+            idempotency_key=key,
+        ),
+        principal_id=1,
+        now=NOW,
+    )
+    with pytest.raises(Conflict) as exc:
+        await place_order(
+            repo,
+            market,
+            _settings(),
+            PlaceOrderCommand(
+                code="600000",
+                side="buy",
+                price=Decimal("10.00"),
+                qty=100,
+                agent_id=3,
+                idempotency_key=key,
+            ),
+            principal_id=1,
+            now=NOW,
+        )
+    assert exc.value.code == "order.idempotency_conflict"
+
+    repeated = await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(
+            code="600000",
+            side="buy",
+            price=Decimal("10.00"),
+            qty=100,
+            agent_id=2,
+            idempotency_key=key,
+        ),
+        principal_id=1,
+        now=NOW,
+    )
+    assert repeated.fact["id"] == first.fact["id"]
+
+
+@pytest.mark.asyncio
+async def test_script_without_identity_keeps_access():
+    """内部任务/脚本不带身份：与 resolve_account 的 dev 兜底一致，不额外收紧。"""
+    repo, market = _setup()
+    _bind(repo, 2)
+    order = await _buy_as(repo, market, 2)
+
+    assert await can_access_account(repo, 1) is True
+    await cancel_order(repo, _settings(), order.id, now=NOW)
+    assert repo.orders[order.id].status is OrderStatus.CANCELLED

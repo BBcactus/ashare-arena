@@ -51,6 +51,14 @@ class FakeRepo:
         ]
         return sorted(rows, key=lambda b: (not b.is_default, -(b.id or 0)))
 
+    async def list_bindings_by_account(self, account_id: int, *, active_only: bool = True):
+        rows = [
+            b
+            for b in self.bindings.values()
+            if b.account_id == account_id and (b.revoked_at is None or not active_only)
+        ]
+        return sorted(rows, key=lambda b: b.id or 0)
+
     async def get_binding(self, agent_id: int, account_id: int, *, active_only: bool = True):
         for b in self.bindings.values():
             if b.agent_id == agent_id and b.account_id == account_id:

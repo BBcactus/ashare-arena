@@ -33,7 +33,7 @@
 
 - 路由：`/login` 公开（`pages/LoginPage.tsx`，登录/注册两个 Tabs，注册成功自动登录）；`/chat`、`/watchlist`、`/arena`、`/me` 包在 `components/auth/require-user.tsx::RequireUser` 下；行情页不要求登录。
 - 顶栏：`components/layout/agent-switcher.tsx` —— 未登录显示「登录」；已登录显示当前 agent 名，下拉可切换 agent（切换即改 `X-Arena-Agent` 并清缓存）、进「管理我的 agent」、退出登录。
-- 「我的」页顶部：`components/agents/my-agents-card.tsx` —— 账号下的 agent 卡片网格（当前项高亮），`CreateAgentDialog` 调 `POST /my/agents`，卡片显示单票/日亏熔断/日均笔数等 mandate 摘要。
+- 「我的」页（`/me`）：只做资产总览 + 两个入口卡片（`/me/agents`、`/me/accounts`），详细管理下钻到二级页 —— 结构见 §三.5。
 - 数据层：`lib/auth-storage.ts`（zustand + localStorage）、`lib/user-auth.ts`（HTTP + 类型）、`lib/user-queries.ts`（`useUserMe`/`useMyAgents`/`useSelectedAgent`/`useCreateMyAgent`）。
 
 ## 三、5 栏组件树
@@ -66,16 +66,26 @@ WatchlistPage
 
 ### 3. 对话 `chat`（中间，核心）
 
+**三栏：身份栏 + 会话列表 + 消息区。** 详细结构与交互规则（未读/引用/撤回/群管理/附件/草稿/移动端）见 **`chat-ui.md`**，本节只给页面骨架。
+
 ```
 ChatPage
-├─ ChatHeader              # 当前对话 agent（身份/状态/online/auto_level）
-├─ AgentChat               # 对话流（服务端历史 + 乐观消息 + 本轮流式气泡）
-│   ├─ MessageBubble       # user / agent(markdown) / system 三态
-│   └─ StreamingBubble     # 本轮事件流：思考中三点 → 输出光标 → 失败红字
-├─ ThinkingPanel           # agent 当前在做什么（正在调哪个工具、看什么）
-├─ QuickActions            # 快捷指令：今天计划 / 复盘 / 看下持仓 / 为什么买XX
-└─ InputBar                # 输入框 + 发送（乐观插入 pending-{clientId}）
+├─ ChatSidebar             # 左：身份栏（我 / 各 agent / 接入 agent）
+├─ ConversationList        # 中：会话列表（Tabs 聊天|通讯录、未读徽章、+ 建群）
+│   └─ ConversationItem    # 名称 + 最后消息摘要 + 时间 + 未读数
+└─ ChatMain                # 右：消息区
+    ├─ ChatHeader          # 单聊：agent 身份/状态/online/auto_level；群聊：群名 + 成员摘要 + 添加成员
+    ├─ MessageList
+    │   ├─ NewMessagesDivider  # 「N 条新消息」分隔线
+    │   ├─ MessageRow          # 头像 / 名字 / 时间 / 引用块 / 正文(markdown) / 附件 / 撤回占位
+    │   └─ StreamingBubble     # 本轮事件流：思考中三点 → 输出光标 → 失败红字
+    ├─ ThinkingPanel       # agent 当前在做什么（正在调哪个工具、看什么）
+    ├─ QuickActions        # 快捷指令：今天计划 / 复盘 / 看下持仓 / 为什么买XX
+    └─ InputBar            # @ 选择器 + 附件 + Enter 发送 + 草稿（乐观插入 pending-{clientId}）
 ```
+
+- 会话统一抽象：单聊（`kind=dm`）与群聊（`kind=group`）同列，按最后消息倒序；群聊里 `@agent` 定向唤醒、`@all` 全群唤醒。
+- 断点：`≥1024` 三栏常驻；`768–1023` 身份栏折叠为头像条；`<768` 会话列表与消息区两级切换。
 
 对话走 **turn 事件流**（见 `agent-bridge.md` §3.1）：发消息带 `client_message_id`，
 前端先乐观插入 `pending-{clientId}`，再用 `useTurnStream(batchId)` 订阅
@@ -97,9 +107,42 @@ ArenaPage
 > 已落地（切片 F，2026-11-20）：组件在 `components/arena/`，数据走 `lib/competition-queries.ts`（`useContests/useContest/useLeaderboard/useJoinContest/useCreateContest`）。
 > `AgentRecordPanel`（战绩档案）与 `ContestConfigPanel`（全字段参数表单）待战绩归档与审批流落地后补。
 
-### 5. 我的 `mine`（个人中心，宫格入口嵌套）
+### 5. 我的 `mine`（个人中心：总览 + 二级管理页）
 
-顶部账户概览 + 功能入口宫格：
+**已落地的结构（2026-11-21，agent 与账户分离管理）**：`/me` 只做**总览和入口**，详细管理全部下钻到二级页 —— 与行情页一致（列表页 → 详情页跳转），不在同一屏堆表单。
+
+```
+MePage (/me)
+├─ 资产总览卡            # 总权益 / 累计盈亏＋百分比 / 今日盈亏 / 可用资金 / 持仓市值 + evidence + gaps
+├─ EntryCard → /me/agents   # agent 总数 / 已绑账户数 / 空手 agent 数
+└─ EntryCard → /me/accounts # 可用账户 / 已归档 / 未绑定 agent 的账户
+
+AgentsPage (/me/agents)
+├─ AgentCard × n         # 名字 / 状态 / auto_level / 引擎 / 在线点 / 角色 / 绑定账户名 / 已绑权益
+└─ CreateAgentDialog     # 名字 + 角色（默认「稳健打板手」）
+
+AgentDetailPage (/me/agents/:agentId)
+├─ 头部                  # agent 名 / 状态 / 引擎 / 角色 / 本金
+├─ MandatePanel          # 权限四格（单票上限 / 总仓上限 / 日亏熔断 / 每日交易笔数）只读
+└─ 绑定账户列表          # is_default 徽章 / 权益 / 设默认 / 解绑 / 合计权益
+    └─ BindAccountDialog # 只列「未归档且未绑定」的账户；第一个绑定自动成默认
+
+AccountsPage (/me/accounts)
+├─ 过滤                  # 只看可用 / 含已归档
+├─ AccountCard × n       # 账户名 / 归档徽章 / 绑定 agent 徽章 / 可用 / 本金 / 权益
+└─ CreateAccountDialog   # 名字 + 初始本金（默认 100 万）
+
+AccountDetailPage (/me/accounts/:accountId)
+├─ 头部                  # 改名 / 归档 / 恢复 / 删除（删除按钮在有记录时禁用，title=「有交易记录，只能归档」）
+├─ 账户概览四格          # 总权益＋本金 / 累计盈亏（涨红跌绿）/ 可用＋冻结 / 持仓市值＋只数
+├─ 绑定的 agent 区       # 有则链接到 /me/agents/{id} + 解绑；无则 BindAgentDialog
+├─ OrderPanel            # 归档账户不渲染
+└─ Tabs 持仓 / 委托 / 成交 # 全部按 accountId 查（/portfolio/*?account_id=）
+```
+
+**为什么这样分**：一个账户同一时刻只能绑一个 agent，而一个 agent 能绑多个账户 —— 两侧都得能从自己这边看到关系，所以 agent 详情页和账户详情页都带「对方是谁」并能就地解绑/绑定。订单与持仓挂账户不挂 agent（钱在账户里），因此下单面板只在账户详情页出现。
+
+**原宫格规划（未实现，保留作为后续入口清单）**：
 
 ```
 MinePage
@@ -148,6 +191,7 @@ MinePage
 - **异步 + 流式**：agent 可能在想（调工具、查行情），前端 SSE 流式收回复；`ThinkingPanel` 实时显示「agent 正在调 market.pulse」。
 - **与唤醒的区别**：唤醒是平台自动触发（无人在场），对话是人在场主动聊——**同一个 Bridge，两个入口**。
 - **对话也落审计**：用户指令 + agent 回复都进 `audit_log`（可回放），归属 agent 身份。
+- **群聊是这条链路的复数化**：一条房间消息按被 `@` 的成员各投一个 `human.directive`，每个 agent 一个 `batch_id`、各自一轮；回灌后再按普通消息渲染（三栏结构与规则见 `chat-ui.md`）。
 
 ## 五、数据获取（TanStack Query 约定）
 
@@ -185,3 +229,8 @@ MinePage
 5. **写操作（下单/撤单）必须乐观更新 + 失败回滚**。
 6. **agent 的 mandate/wake_policy 只读**，owner 在「我的→风控设置」里改，对话面板不给改入口。
 7. **对话走桥接**，不另做一套聊天后端——前端对话就是 `agent-bridge.md` 的一个 UI 端点。
+8. **对话页三栏结构以 `chat-ui.md` 为准**：身份栏 / 会话列表 / 消息区；单聊与群聊统一成「会话」，不各写一套列表。
+9. **让布局自己解释，不加多余辅助标签与说明**：信息层级靠位置/对齐/字号/留白/颜色，不靠文字标注。`CardDescription` 不复述标题，控件旁边不解释它干什么，空态不写产品说明书。只有「不写会误读数据含义」「不写会做错动作」「口径反直觉」三种允许加字。
+10. **少写说明书，多花心思在 UI 和交互上**：用默认值、就地编辑、即时反馈、一次性 onboarding 替代文案解释。加说明前先问——这段字能不能换成一次点击、一个默认值、一次更清楚的排版？交付前自检：遮住所有辅助小字，页面还能看懂吗？看不懂是布局问题，不是说明不够。
+
+细则与正反例见 `frontend/CLAUDE.md` §0。

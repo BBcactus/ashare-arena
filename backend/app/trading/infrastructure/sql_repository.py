@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -90,6 +90,8 @@ def _account(row: CapitalAccount) -> Account:
         source=row.source,
         day_start_equity=row.day_start_equity,
         day_start_date=row.day_start_date,
+        name=row.name or "",
+        archived_at=row.archived_at,
     )
 
 
@@ -182,7 +184,10 @@ class SqlTradingRepository:
     ) -> Account | None:
         stmt = (
             select(CapitalAccount)
-            .where(CapitalAccount.principal_id == principal_id)
+            .where(
+                CapitalAccount.principal_id == principal_id,
+                CapitalAccount.archived_at.is_(None),
+            )
             .order_by(CapitalAccount.id.desc())
             .limit(1)
         )
@@ -195,14 +200,42 @@ class SqlTradingRepository:
         rows = (await self.session.execute(select(CapitalAccount))).scalars().all()
         return [_account(row) for row in rows]
 
-    async def list_accounts_by_principal(self, principal_id: int) -> list[Account]:
-        stmt = (
-            select(CapitalAccount)
-            .where(CapitalAccount.principal_id == principal_id)
-            .order_by(CapitalAccount.id)
-        )
+    async def list_accounts_by_principal(
+        self, principal_id: int, *, include_archived: bool = False
+    ) -> list[Account]:
+        stmt = select(CapitalAccount).where(CapitalAccount.principal_id == principal_id)
+        if not include_archived:
+            stmt = stmt.where(CapitalAccount.archived_at.is_(None))
+        stmt = stmt.order_by(CapitalAccount.id)
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_account(r) for r in rows]
+
+    async def count_account_activity(self, account_id: int) -> dict[str, int]:
+        """数账户名下的业务记录：有记录就只能归档不能删（用户定）。"""
+        counts: dict[str, int] = {}
+        for key, model in (
+            ("orders", OmsOrder),
+            ("trades", OmsTrade),
+            ("ledger", OmsLedger),
+            ("positions", OmsPosition),
+        ):
+            stmt = select(func.count()).select_from(model).where(model.account_id == account_id)
+            counts[key] = int((await self.session.execute(stmt)).scalar_one() or 0)
+        counts["total"] = sum(counts.values())
+        return counts
+
+    async def delete_account(self, account_id: int) -> None:
+        row = await self.session.get(CapitalAccount, account_id)
+        if row is not None:
+            await self.session.delete(row)
+            await self.session.flush()
+
+    async def delete_bindings_by_account(self, account_id: int) -> None:
+        """物理删账户前清掉全部绑定行（含已软撤销的历史，FK 是 RESTRICT）。"""
+        await self.session.execute(
+            delete(AgentAccountBinding).where(AgentAccountBinding.account_id == account_id)
+        )
+        await self.session.flush()
 
     # -------------------------------------------------------------- 账户绑定
 
@@ -289,6 +322,10 @@ class SqlTradingRepository:
         row.currency = account.currency
         row.source = account.source
         row.initial_capital = account.initial_capital
+        if account.name:
+            row.name = account.name
+        # 归档时间以对象为准（None = 未归档，用于恢复）；误传未读库的对象会清空，调用方保证读全
+        row.archived_at = account.archived_at
         # 基准权益「非 None 才写」：没从库里读过这两个字段的 Account 被保存时不得把基准清空
         if account.day_start_equity is not None:
             row.day_start_equity = account.day_start_equity
@@ -298,6 +335,7 @@ class SqlTradingRepository:
     async def add_account(self, account: Account) -> Account:
         row = CapitalAccount(
             principal_id=account.principal_id,
+            name=account.name or "",
             currency=account.currency,
             initial_capital=account.initial_capital,
             cash=account.cash,
@@ -309,7 +347,12 @@ class SqlTradingRepository:
         )
         self.session.add(row)
         await self.session.flush()
+        # 没起名字就给个能认的默认名（id 要 flush 后才有）
+        if not row.name:
+            row.name = f"账户 #{row.id}"
+            await self.session.flush()
         account.id = row.id
+        account.name = row.name
         return account
 
     # ------------------------------------------------------------------ 证券

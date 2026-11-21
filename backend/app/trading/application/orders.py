@@ -128,6 +128,28 @@ async def resolve_account(
     return account
 
 
+async def can_access_account(
+    repo: TradingRepository,
+    account_id: int,
+    *,
+    principal_id: int | None = None,
+    agent_id: int | None = None,
+) -> bool:
+    """请求身份是否有权操作该账户（委托查询/撤单的归属校验）。
+
+    - 带 agent 身份：必须有 active 绑定——不要求是默认账户，共用账户下每个绑定
+      agent 都算有权限（账户级熔断/账务本来就是按账户算的）；
+    - 仅带 principal：账户必须归属该 principal；
+    - 都不带（命令行脚本 / 内部任务）：放行，与 `resolve_account` 的 dev 兜底一致。
+    """
+    if agent_id is not None:
+        return await repo.get_binding(agent_id, account_id) is not None
+    if principal_id is not None:
+        account = await repo.get_account(account_id)
+        return account is not None and account.principal_id == principal_id
+    return True
+
+
 async def _audit(
     repo: TradingRepository,
     *,
@@ -187,6 +209,13 @@ async def place_order(
     if cmd.idempotency_key:
         existing = await repo.find_order_by_idempotency(cmd.idempotency_key)
         if existing is not None:
+            # 幂等键全局唯一，但绝不能跨账户复用：撞到别人的单要拒，不能把
+            # 别人的委托当成自己的「重复单」返回
+            if existing.account_id != account.id:
+                raise Conflict(
+                    "idempotency_key 已被其他账户使用",
+                    code="order.idempotency_conflict",
+                )
             return ok(
                 _order_fact(existing, account),
                 evidence="idempotency_key 命中，返回原委托（未重复冻结）",
@@ -495,16 +524,27 @@ async def cancel_order(
     order_id: int,
     *,
     reason: str = "",
+    principal_id: int | None = None,
+    agent_id: int | None = None,
+    account_id: int | None = None,
     now: datetime | None = None,
 ) -> ToolResult:
     now = now or now_cn()
     existing = await repo.get_order(order_id)
     if existing is None:
         raise NotFound(f"委托不存在: {order_id}", code="order.not_found")
+    # 归属校验：显式 account_id 与委托账户不一致、或身份没有该账户的绑定，
+    # 一律按「不存在」处理（防枚举），避免 agent 撤别人的单
+    if account_id is not None and existing.account_id != account_id:
+        raise NotFound(f"委托不存在: {order_id}", code="order.not_found")
+    if not await can_access_account(
+        repo, existing.account_id, principal_id=principal_id, agent_id=agent_id
+    ):
+        raise NotFound(f"委托不存在: {order_id}", code="order.not_found")
     account = await repo.get_account(existing.account_id)
     if account is None:
         raise NotFound("账户不存在", code="account.not_found")
-    actor_id = str(account.principal_id)
+    actor_id = str(agent_id) if agent_id is not None else str(account.principal_id)
 
     if existing.status is OrderStatus.FILLED:
         raise Conflict("委托已全部成交，无法撤单", code="order.already_filled")

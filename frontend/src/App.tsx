@@ -19,6 +19,10 @@ import { IndexDetailPage } from "@/pages/IndexDetailPage";
 import { StockDetailPage } from "@/pages/StockDetailPage";
 import { StocksPage } from "@/pages/StocksPage";
 import { MePage } from "@/pages/MePage";
+import { AgentsPage } from "@/pages/AgentsPage";
+import { AgentDetailPage } from "@/pages/AgentDetailPage";
+import { AccountsPage } from "@/pages/AccountsPage";
+import { AccountDetailPage } from "@/pages/AccountDetailPage";
 import { WatchlistPage } from "@/pages/WatchlistPage";
 
 export default function App() {
@@ -57,6 +61,10 @@ export default function App() {
           <Route path="/watchlist" element={<WatchlistPage />} />
           <Route path="/arena" element={<ArenaPage />} />
           <Route path="/me" element={<MePage />} />
+          <Route path="/me/agents" element={<AgentsPage />} />
+          <Route path="/me/agents/:agentId" element={<AgentDetailPage />} />
+          <Route path="/me/accounts" element={<AccountsPage />} />
+          <Route path="/me/accounts/:accountId" element={<AccountDetailPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/chat" replace />} />
       </Route>
