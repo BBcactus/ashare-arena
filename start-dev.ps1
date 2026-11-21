@@ -95,7 +95,7 @@ Stop-PortOwner -port 8700
 Write-Host "[2/3] 启动后端 http://localhost:8700 ..." -ForegroundColor Cyan
 $backendWin = Start-Process powershell -ArgumentList @(
     "-NoExit", "-Command",
-    "cd '$root\backend'; .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8700"
+    "cd '$root\backend'; .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --reload-dir app --port 8700"
 ) -PassThru
 $backendWin.Id | Set-Content -Path (Join-Path $root ".dev-backend.pid") -Encoding ascii
 
