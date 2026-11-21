@@ -25,6 +25,7 @@ from app.agent.domain.models import (
     Plan,
     PlanStatus,
     WatchItem,
+    WatchOnTrigger,
     WatchSource,
 )
 from app.agent.infrastructure.models import (
@@ -149,6 +150,9 @@ def _watch(row: WatchRow) -> WatchItem:
         source=WatchSource(row.source),
         note=row.note or "",
         created_at=row.created_at,
+        conditions=list(row.conditions or []),
+        on_trigger=WatchOnTrigger(row.on_trigger),
+        expires_at=row.expires_at,
     )
 
 
@@ -624,6 +628,9 @@ class SqlAgentRepository:
         name: str = "",
         source: WatchSource | str = WatchSource.USER,
         note: str = "",
+        conditions: list[dict] | None = None,
+        on_trigger: WatchOnTrigger | str = WatchOnTrigger.EVERY,
+        expires_at: datetime | None = None,
     ) -> WatchItem:
         row = WatchRow(
             agent_id=agent_id,
@@ -631,6 +638,9 @@ class SqlAgentRepository:
             name=name,
             source=str(source),
             note=note,
+            conditions=list(conditions or []),
+            on_trigger=str(on_trigger),
+            expires_at=expires_at,
         )
         self.session.add(row)
         await self.session.flush()
@@ -695,6 +705,16 @@ class SqlAgentRepository:
         if source is not None:
             stmt = stmt.where(WatchRow.source == str(source))
         return int((await self.session.execute(stmt)).scalar_one())
+
+    async def mark_watch_fired(self, watch_item_id: int, at: datetime) -> None:
+        """`on_trigger="once"` 命中后把 expires_at 置为 `at`（命中即自过期）。
+
+        只 flush 不 commit：与命中事件的写入同处一个事务，避免「事件发了但没标过」
+        导致下一轮重复唤醒。
+        """
+        await self.session.execute(
+            update(WatchRow).where(WatchRow.id == watch_item_id).values(expires_at=at)
+        )
 
 # -- 对话 turn 事件 -------------------------------------------------------
 

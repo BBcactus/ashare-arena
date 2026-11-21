@@ -670,11 +670,20 @@ code            text
 name            text default ''
 source          text default 'user'   -- user 用户自己加 / agent desk 镜像（用户只读）
 note            text default ''
+conditions      jsonb default '[]'    -- 自定义阈值 [{"metric","op","value"}]，多条 AND
+on_trigger      text default 'every'  -- every 每交易日再发 / once 只发一次（CHECK）
+expires_at      timestamptz NULL      -- 过期后不再评估；once 命中后置为命中时刻
 created_at      timestamptz
 UNIQUE(agent_id, code, source)
 索引 ix_watch_item_agent_source(agent_id, source)
 ```
 > 两种来源分列存：agent 的 desk 自选是它自己的观察池、用户不能改；用户加的不影响 agent 判断。
+>
+> `conditions` 的 `metric` ∈ `price`/`change_pct`/`limit_up`/`limit_down`，`op` ∈ `>=`/`<=`/`>`/`<`，
+> `value` 存**字符串**（jsonb 里保精度，比较前转 `Decimal`；`change_pct` 用比例，`0.05`=5%）。
+> `[]` 表示不启用自定义条件，退回客观涨跌停判定（`limit_up`/`limit_down` trigger）。
+> `on_trigger=once` 不新增状态列：评估器首次命中后把 `expires_at` 置为当次评估时刻（命中即自过期），
+> 与命中事件同事务提交。`conditions` 非空的 watch **只**判自定义条件，`trigger` 记 `custom`。
 
 ## 5. 交易（trading）
 

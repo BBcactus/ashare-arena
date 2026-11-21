@@ -156,6 +156,14 @@ class WatchBody(BaseModel):
     name: str = Field("", max_length=32)
     source: WatchSource = WatchSource.USER
     note: str = Field("", max_length=200)
+    #: 自定义条件 `[{"metric","op","value"}]`，AND 语义；`[]` 表示只判客观涨跌停
+    conditions: list[dict] | None = Field(
+        None, description="阈值列表，如 [{'metric':'change_pct','op':'>=','value':0.05}]"
+    )
+    on_trigger: str = Field("every", description="every 每交易日再发 / once 只发一次")
+    expires_at: str | None = Field(
+        None, description="ISO 时间，过期后不再评估（如 2026-11-30T15:00:00+08:00）"
+    )
 
 
 # --------------------------------------------------------------------- desk
@@ -690,6 +698,9 @@ async def add_watchlist(body: WatchBody, identity: AgentIdentityDep):
             name=body.name,
             source=body.source,
             note=body.note,
+            conditions=body.conditions,
+            on_trigger=body.on_trigger,
+            expires_at=body.expires_at,
         )
         await audit_record(
             session,
@@ -700,7 +711,12 @@ async def add_watchlist(body: WatchBody, identity: AgentIdentityDep):
                 subject_type="watch_item",
                 subject_id=fact["code"],
                 result="success",
-                detail={"source": fact["source"]},
+                detail={
+                    "source": fact["source"],
+                    "conditions": fact["conditions"],
+                    "on_trigger": fact["on_trigger"],
+                    "expires_at": fact["expires_at"],
+                },
             ),
         )
         await session.commit()

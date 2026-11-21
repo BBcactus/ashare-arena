@@ -134,6 +134,13 @@ class WatchSource(StrEnum):
     USER = "user"
 
 
+class WatchOnTrigger(StrEnum):
+    """命中频率：每个交易日条件仍成立就再发一次 / 只发一次（命中即自过期）。"""
+
+    EVERY = "every"
+    ONCE = "once"
+
+
 # 对话与自选的上限：防一条消息撑爆上下文、防自选无限增长
 MAX_CHAT_CHARS = 4000
 MAX_WATCH_ITEMS = 50
@@ -217,7 +224,12 @@ class ConversationEvent:
 
 @dataclass(frozen=True, slots=True)
 class WatchItem:
-    """自选（观察池）：关注的票，还没买。"""
+    """自选（观察池）：关注的票，还没买。
+
+    `conditions` 是自定义阈值（`{"metric","op","value"}`，AND 语义，`[]` 表示只判
+    客观涨跌停）；`on_trigger` 决定命中后是否再发；`expires_at` 过后不再评估
+    （`once` 命中后由评估器置为当前时间，等于「命中即自过期」）。
+    """
 
     id: int
     agent_id: int
@@ -226,6 +238,9 @@ class WatchItem:
     source: WatchSource
     note: str = ""
     created_at: datetime | None = None
+    conditions: list[dict] = field(default_factory=list)
+    on_trigger: WatchOnTrigger = WatchOnTrigger.EVERY
+    expires_at: datetime | None = None
 
 
 class RoomSender(StrEnum):

@@ -23,6 +23,7 @@ from app.agent.domain.models import (
     RoomMessage,
     RoomSender,
     WatchItem,
+    WatchOnTrigger,
     WatchSource,
 )
 from app.agent.domain.watch import WatchQuote
@@ -191,6 +192,9 @@ class AgentRepositoryPort(Protocol):
         name: str = "",
         source: WatchSource | str = WatchSource.USER,
         note: str = "",
+        conditions: list[dict] | None = None,
+        on_trigger: WatchOnTrigger | str = WatchOnTrigger.EVERY,
+        expires_at: datetime | None = None,
     ) -> WatchItem: ...
 
     async def list_watch_items(
@@ -217,6 +221,10 @@ class AgentRepositoryPort(Protocol):
     async def count_watch_items(
         self, *, agent_id: int, source: WatchSource | str | None = None
     ) -> int: ...
+
+    async def mark_watch_fired(self, watch_item_id: int, at: datetime) -> None:
+        """把 watch 的 `expires_at` 置为 `at`：`on_trigger="once"` 命中后自过期。"""
+        ...
 
     async def commit(self) -> None: ...
 

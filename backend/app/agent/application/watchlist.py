@@ -4,14 +4,34 @@
 - `source=agent`：agent 的关注清单（`desk.watchlist` 的展开形式），用户只读；
 - `source=user`：用户自己加的，可增删。
 
+创建时可带**自定义条件**（阈值 + 命中频率 + 到期时间），由 watch 评估器判定并唤醒
+（`docs/roadmap.md` §三 #1）。入参校验在这里一次做完：API 与 MCP 都走这条用例，
+非法条件返回 400 而不是静默丢弃——悄悄忽略条件会变成「永不触发」的静默 bug。
+
 页面把两者合并成一个列表展示（分组 Tab），行情通过 `GET /market/quotes` 批量补。
 """
 from __future__ import annotations
 
-from app.agent.domain.models import MAX_WATCH_ITEMS, WatchItem, WatchSource
+from datetime import datetime
+
+from app.agent.domain.models import (
+    MAX_WATCH_ITEMS,
+    WatchItem,
+    WatchOnTrigger,
+    WatchSource,
+)
 from app.agent.domain.ports import AgentRepositoryPort
-from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
+from app.agent.domain.watch import InvalidWatchCondition, normalize_conditions
+from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
+from app.shared.kernel.time import to_utc
 from app.shared.kernel.trading_rules import normalize_code
+
+
+class WatchBadRequest(DomainError):
+    """watch 入参非法 → 400（条件/到期时间格式错误比资源不存在更该是 400）。"""
+
+    code = "watch.bad_request"
+    http_status = 400
 
 
 def _item(item: WatchItem) -> dict:
@@ -21,8 +41,42 @@ def _item(item: WatchItem) -> dict:
         "name": item.name,
         "source": item.source.value,
         "note": item.note,
+        "conditions": list(item.conditions),
+        "on_trigger": item.on_trigger.value,
+        "expires_at": item.expires_at.isoformat() if item.expires_at else None,
         "created_at": item.created_at.isoformat() if item.created_at else None,
     }
+
+
+def _on_trigger(value: WatchOnTrigger | str) -> WatchOnTrigger:
+    try:
+        return WatchOnTrigger(str(value).strip())
+    except ValueError as exc:
+        raise WatchBadRequest("on_trigger 只能是 every 或 once") from exc
+
+
+def _expires_at(value: datetime | str | None) -> datetime | None:
+    """ISO 时间（可带 `Z`/`+08:00`）；不带时区按上海墙上时间，落库前统一 UTC。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return to_utc(value)
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return to_utc(datetime.fromisoformat(raw))
+    except ValueError as exc:
+        raise WatchBadRequest(
+            f"expires_at 需要 ISO 时间（如 2026-11-30T15:00:00+08:00），收到 {raw}"
+        ) from exc
+
+
+def _conditions(value: list[dict] | None) -> list[dict]:
+    try:
+        return normalize_conditions(value)
+    except InvalidWatchCondition as exc:
+        raise WatchBadRequest(str(exc)) from exc
 
 
 class ListWatch:
@@ -48,12 +102,18 @@ class AddWatch:
         name: str = "",
         source: WatchSource | str = WatchSource.USER,
         note: str = "",
+        conditions: list[dict] | None = None,
+        on_trigger: WatchOnTrigger | str = WatchOnTrigger.EVERY,
+        expires_at: datetime | str | None = None,
     ) -> dict:
         c = normalize_code(code)
         if not c:
             raise InvalidArgument("code 必填")
         if len(note) > 200:
             raise InvalidArgument("备注最多 200 字")
+        triggers = _on_trigger(on_trigger)
+        rules = _conditions(conditions)
+        deadline = _expires_at(expires_at)
 
         existing = await self.repo.get_watch_item(agent_id=agent_id, code=c, source=source)
         if existing is not None:
@@ -64,7 +124,14 @@ class AddWatch:
             raise Conflict(f"自选已满 {MAX_WATCH_ITEMS} 只，先删一些")
 
         item = await self.repo.create_watch_item(
-            agent_id=agent_id, code=c, name=name.strip(), source=source, note=note.strip()
+            agent_id=agent_id,
+            code=c,
+            name=name.strip(),
+            source=source,
+            note=note.strip(),
+            conditions=rules,
+            on_trigger=triggers,
+            expires_at=deadline,
         )
         return _item(item)
 

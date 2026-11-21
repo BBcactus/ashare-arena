@@ -12,6 +12,20 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：watch 自定义条件（thresholds / on_trigger / expires_at）（2026-11-22）
+
+- 断链：`watch_create` 契约里写着 `conditions[] / on_trigger / expires_at`，`watch_item` 表一列都没有，评估器只能判客观涨跌停 → 「涨 5% 提醒我」这类阈值无处存、永不触发（`roadmap.md` §三 #1 剩余项）。
+- 迁移 `backend/alembic/versions/20261126_watch01_custom_conditions.py`（`down_revision="20261125_userperm01"`）：`watch_item` 加 `conditions jsonb NOT NULL DEFAULT '[]'::jsonb`、`on_trigger text NOT NULL DEFAULT 'every'` + `CHECK on_trigger in ('every','once')`、`expires_at timestamptz NULL`。三列都有默认值 → 历史行自动落「客观涨跌停 + every + 不过期」，无需回填；downgrade 先 drop CHECK 再逆序 drop 三列，可逆。
+- 领域（`app/agent/domain/watch.py`）：新增 `WatchTrigger.CUSTOM="custom"`、`normalize_conditions()`（metric/op 白名单、value 转 `Decimal` 后存字符串，非法抛 `InvalidWatchCondition`）、`is_expired()`；**判定优先级写进 docstring**——`conditions` 非空只判自定义阈值（AND，全部满足），trigger 恒 `custom`（覆盖客观判定，避免同一事实唤两次）；为空退回 `price>=limit_up` / `price<=limit_down`。条件值比较全程 `Decimal`（jsonb 存字符串就是为了不丢精度），条件取不到对应指标 → 未满足（宁可漏报不凭空报警）。`price<=0` / 缺行情 / `expires_at<=评估时刻` 均不判。
+- 领域模型（`app/agent/domain/models.py`）：`WatchItem` 增 `conditions/on_trigger/expires_at`（默认 `[]` / `every` / `None`），新增 `WatchOnTrigger` StrEnum。
+- 用例：
+  - `app/agent/application/watchlist.py` —— `AddWatch.execute` 收 `conditions/on_trigger/expires_at` 并校验（非法抛 `WatchBadRequest(DomainError, http_status=400)`，不静默丢条件）；`_expires_at` 用 `datetime.fromisoformat` + `to_utc`（naive 按上海墙上时间）；`_item()` 返回三字段，前端/agent 能看到自己设了什么。
+  - `app/agent/application/watch_evaluator.py` —— 评估前过滤 `is_expired`（`WatchEvaluationResult` 新增 `expired` 计数，`evaluated` 只算未过期的）；`evaluate_watches(..., at=as_of)`；`on_trigger=once` 命中后调 `repo.mark_watch_fired(id, as_of)`（`expires_at=命中时刻`），与命中事件同一事务提交，不会「事件发了没标记」。
+- 仓储：`AgentRepositoryPort.create_watch_item` 扩三参 + 新增 `mark_watch_fired`；`SqlAgentRepository` 对应实现（`_watch` 映射新列，`mark_watch_fired` 只 flush 不 commit，交给 `events.commit()`）。
+- API / MCP：`WatchBody` 加 `conditions/ on_trigger / expires_at`；`POST /watchlist` 透传并把三者写进审计 `detail`；`watch_create` MCP 工具加三参数、描述同步（metric/op 取值、比例口径、AND 语义、失败回 400）。
+- 测试：新增 `backend/tests/test_watch_conditions.py`（21 条）——归一化与精度、非法条件/op/metric/value/形状、AND 语义、自定义覆盖涨跌停、缺指标不命中、过期跳过、`custom` 事件与 dedupe key、`once` 自过期（`mark_watch_fired` 调用 + 下一轮 `expired`）、`every` 不标记、过期不取行情、`AddWatch` 三参数落库/默认值/400 校验。既有 `test_watch_evaluator.py`（fake 补 `mark_watch_fired`）与 `test_chat_watchlist.py`（fake 补新 kwarg）判定语义未改。
+- 验证：`pytest` 713 passed（基线 684 + 29）、`ruff check app tests` 干净、`scripts/check_docs.py` 0 error / 0 warning。**未做**：`source=user` 自选的条件评估（另一切片）、前端自选表单暴露三参数（本切片只通 API / MCP）、per-agent 阈值配置。
+
 ### ✅ 已落地：资讯周期采集 + 集合竞价每日落库（2026-11-22）
 
 - 断链：`news_get`（MCP）→ `GET /market/news` 读本地 `news` 表，但表只有一次性脚本 `scripts/import_from_longtou.py` 写入，没跑导入就恒空；`auction_daily` 同样停在最后一次导入（`roadmap.md` §三 #5/#6）。

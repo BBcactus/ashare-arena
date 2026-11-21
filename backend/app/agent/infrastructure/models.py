@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from sqlalchemy import Date, ForeignKey, Index, UniqueConstraint, func, text
+from sqlalchemy import CheckConstraint, Date, ForeignKey, Index, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -194,6 +194,7 @@ class WatchItem(Base):
     __table_args__ = (
         UniqueConstraint("agent_id", "code", "source", name="uq_watch_item_owner"),
         Index("ix_watch_item_agent_source", "agent_id", "source"),
+        CheckConstraint("on_trigger in ('every','once')", name="on_trigger"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -202,6 +203,11 @@ class WatchItem(Base):
     name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'user'"))
     note: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    conditions: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    on_trigger: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'every'"))
+    expires_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

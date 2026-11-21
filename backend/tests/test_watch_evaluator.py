@@ -13,7 +13,7 @@ from decimal import Decimal
 import pytest
 
 from app.agent.application.watch_evaluator import EvaluateWatches, WatchEvaluationResult
-from app.agent.domain.models import WatchItem, WatchSource
+from app.agent.domain.models import WatchItem, WatchOnTrigger, WatchSource
 from app.agent.domain.watch import WatchQuote, WatchTrigger, evaluate_watch
 from app.shared.events.domain.models import EventRecord, NewEvent, WakePolicyRecord
 from app.shared.kernel.errors import DataUnavailable
@@ -29,6 +29,9 @@ def _item(
     code: str = "600000",
     name: str = "浦发银行",
     source: WatchSource = WatchSource.AGENT,
+    conditions: list[dict] | None = None,
+    on_trigger: WatchOnTrigger = WatchOnTrigger.EVERY,
+    expires_at: datetime | None = None,
 ) -> WatchItem:
     return WatchItem(
         id=item_id,
@@ -38,6 +41,9 @@ def _item(
         source=source,
         note="",
         created_at=NOW,
+        conditions=list(conditions or []),
+        on_trigger=on_trigger,
+        expires_at=expires_at,
     )
 
 
@@ -64,6 +70,8 @@ def _quote(
 class FakeWatchRepo:
     def __init__(self, items: list[WatchItem] | None = None) -> None:
         self.items = list(items or [])
+        #: 记录「命中即自过期」的调用（watch_item_id, at）
+        self.fired: list[tuple[int, datetime]] = []
 
     async def list_all_watch_items(
         self, *, source: WatchSource | str | None = None, limit: int | None = None
@@ -72,6 +80,9 @@ class FakeWatchRepo:
         if source is not None:
             rows = [item for item in rows if item.source == WatchSource(str(source))]
         return list(rows[:limit] if limit is not None else rows)
+
+    async def mark_watch_fired(self, watch_item_id: int, at: datetime) -> None:
+        self.fired.append((watch_item_id, at))
 
 
 class FakeQuotes:

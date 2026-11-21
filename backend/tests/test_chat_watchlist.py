@@ -22,6 +22,7 @@ from app.agent.domain.models import (
     ChatRole,
     Note,
     WatchItem,
+    WatchOnTrigger,
     WatchSource,
 )
 from app.shared.events.application.publish import PublishEvent
@@ -123,6 +124,9 @@ class FakeAgentRepo:
         name: str = "",
         source: WatchSource | str = WatchSource.USER,
         note: str = "",
+        conditions: list[dict] | None = None,
+        on_trigger: WatchOnTrigger | str = WatchOnTrigger.EVERY,
+        expires_at: datetime | None = None,
     ) -> WatchItem:
         item = WatchItem(
             id=self._next_watch,
@@ -132,6 +136,9 @@ class FakeAgentRepo:
             source=WatchSource(str(source)),
             note=note,
             created_at=NOW,
+            conditions=list(conditions or []),
+            on_trigger=WatchOnTrigger(str(on_trigger)),
+            expires_at=expires_at,
         )
         self._next_watch += 1
         self.watch.append(item)

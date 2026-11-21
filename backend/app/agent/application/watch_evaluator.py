@@ -1,10 +1,13 @@
 """watch 评估用例：读观察池 → 对当前行情判定 → 命中投事件唤醒 owner。
 
 分工（`docs/agent-cycle-and-arena.md` §三、`docs/event-catalog.md`）：
-- **数字归工具，判断归 agent**：这里只判客观涨跌停事实，不替 agent 决定该不该动手；
+- **数字归工具，判断归 agent**：判定规则在 `domain/watch.py`（自定义阈值优先，
+  空条件退回客观涨跌停），这里负责取数、投事件、写自过期；
 - **事件定向**：payload 带 `target_agent_id`，只唤醒 watch 的 owner，不惊动其他 agent；
 - **防自激**：同一 agent + 同一代码 + 同一方向每天只投一次（`dedupe_key`），
-  过期行情（as_of 超过 `MAX_QUOTE_AGE_SECONDS`）不当事实使用，只记 gap。
+  过期行情（as_of 超过 `MAX_QUOTE_AGE_SECONDS`）不当事实使用，只记 gap；
+- **只发一次**：`on_trigger="once"` 的 watch 首次命中后把 `expires_at` 置为本次评估
+  时刻（命中即自过期），下一轮直接跳过——与 `dedupe_key` 同处一个事务，不会「发了没标」。
 
 只评估 `source=agent` 的观察池：`source=user` 是用户自己的自选展示，不对 agent 构成判断承诺
 （`docs/data-model.md` 的 watch_item 口径）。
@@ -15,9 +18,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from app.agent.domain.models import WatchSource
+from app.agent.domain.models import WatchOnTrigger, WatchSource
 from app.agent.domain.ports import AgentRepositoryPort, WatchQuotePort
-from app.agent.domain.watch import WatchQuote, evaluate_watches
+from app.agent.domain.watch import WatchQuote, evaluate_watches, is_expired
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.models import NewEvent
@@ -44,6 +47,7 @@ class WatchEvaluationResult:
 
     ran: bool = False
     skipped: str = ""
+    expired: int = 0
     evaluated: int = 0
     hits: int = 0
     published: int = 0
@@ -54,6 +58,7 @@ class WatchEvaluationResult:
         return {
             "ran": self.ran,
             "skipped": self.skipped or None,
+            "expired": self.expired,
             "evaluated": self.evaluated,
             "hits": self.hits,
             "published": self.published,
@@ -83,17 +88,21 @@ class EvaluateWatches:
 
         result.ran = True
         items = await self.repo.list_all_watch_items(source=self.source)
-        result.evaluated = len(items)
-        if not items:
+        # 已过期的 watch（含 `once` 命中后自过期的）不再评估，也不占行情批次
+        active = [item for item in items if not is_expired(item, as_of)]
+        result.expired = len(items) - len(active)
+        result.evaluated = len(active)
+        if not active:
             return result
 
-        codes = sorted({item.code for item in items})
+        codes = sorted({item.code for item in active})
         quote_map = await self._quotes(codes, as_of, result.gaps)
-        hits = evaluate_watches(items, quote_map)
+        hits = evaluate_watches(active, quote_map, at=as_of)
         result.hits = len(hits)
         if not hits:
             return result
 
+        by_id = {item.id: item for item in active}
         day = trade_date_of(as_of).isoformat()
         publisher = PublishEvent(self.events)
         for hit in hits:
@@ -125,6 +134,10 @@ class EvaluateWatches:
             )
             if receipt.created:
                 result.published += 1
+            fired = by_id.get(hit.watch_item_id)
+            if fired is not None and fired.on_trigger is WatchOnTrigger.ONCE:
+                # 命中即自过期；写与事件同一事务（`events.commit()`）落库
+                await self.repo.mark_watch_fired(hit.watch_item_id, as_of)
         await self.events.commit()
         return result
 
