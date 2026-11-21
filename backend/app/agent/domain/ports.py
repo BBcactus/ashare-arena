@@ -25,6 +25,7 @@ from app.agent.domain.models import (
     WatchItem,
     WatchSource,
 )
+from app.agent.domain.watch import WatchQuote
 
 
 class AgentRepositoryPort(Protocol):
@@ -196,6 +197,15 @@ class AgentRepositoryPort(Protocol):
         self, *, agent_id: int, source: WatchSource | str | None = None
     ) -> list[WatchItem]: ...
 
+    async def list_all_watch_items(
+        self,
+        *,
+        source: WatchSource | str | None = None,
+        limit: int | None = None,
+    ) -> list[WatchItem]:
+        """跨 agent 取观察池（watch 评估器用；不按 agent 分组，命中后再按 agent 定向）。"""
+        ...
+
     async def get_watch_item(
         self, *, agent_id: int, code: str, source: WatchSource | str
     ) -> WatchItem | None: ...
@@ -362,3 +372,9 @@ class RoomRepositoryPort(Protocol):
     async def get_attachment(self, *, attachment_id: int) -> RoomAttachment | None:
         """按 id 取附件（下载鉴权用）。"""
         ...
+
+
+class WatchQuotePort(Protocol):
+    """watch 评估所需的行情端口：只取当前快照，不落库、不写行情。"""
+
+    async def get_quotes(self, codes: list[str]) -> dict[str, WatchQuote]: ...

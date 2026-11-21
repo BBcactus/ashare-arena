@@ -30,7 +30,9 @@ from app.agent.api.mcp_http import lifespan as mcp_lifespan
 from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
+from app.agent.application.watch_evaluator import EvaluateWatches
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
 from app.competition.api.admin_routes import router as admin_contest_router
 from app.competition.api.routes import router as competition_router
 from app.competition.application.contests import ScanContestBusts
@@ -131,9 +133,24 @@ async def lifespan(app: FastAPI):
         async with session_scope() as session:
             return await ExpirePlans(SqlAgentRepository(session)).execute()
 
+    # watch 评估：观察池命中涨跌停 → market.watch_hit 定向唤醒 owner（只在连续竞价时段跑）
+    async def _evaluate_watches() -> dict:
+        async with session_scope() as session:
+            return (
+                await EvaluateWatches(
+                    SqlAgentRepository(session),
+                    MarketWatchQuoteAdapter(marketdata.quote_port),
+                    SqlEventStore(session),
+                ).execute()
+            ).to_payload()
+
     scheduler.add_interval_job("agenda-dispatch", 30.0, _dispatch_agenda)
     scheduler.add_interval_job("wake-reap", 60.0, _reap_wakes)
     scheduler.add_interval_job("plan-expire", 300.0, _expire_plans)
+    if settings.watch_eval_enabled:
+        scheduler.add_interval_job(
+            "watch-evaluate", settings.watch_eval_interval_seconds, _evaluate_watches
+        )
 
     await scheduler.start()
     app.state.scheduler = scheduler

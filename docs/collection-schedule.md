@@ -41,7 +41,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | collector | 3 秒 | `collector` advisory lock | `collector_lease` 心跳 <90s 视为失联 | 采 50 只五档 + 现价 |
 | matcher | 3 秒 | 无（扫 `oms_order` 表） | — | 撮合委托队列 |
 | sched | 30 秒 | `pg_try_advisory_lock('v2:sched')` 单实例 | — | agenda 到期→事件→唤醒 |
-| evaluator | 3–30 秒 | `collector_lease(name='watch')` | 同 collector | watch 条件评估 |
+| evaluator | 3–30 秒 | `collector_lease(name='watch')` | 同 collector | watch 条件评估（已落地：`main.py` 的 `watch-evaluate` 周期任务，默认 30s，只判 `source=agent` 观察池的涨跌停并投 `market.watch_hit`） |
 | watchdog | 30 秒 | — | — | 风控监控（当日亏损/止损止盈） |
 
 ## 二、交易日采集调度表（按时间轴）

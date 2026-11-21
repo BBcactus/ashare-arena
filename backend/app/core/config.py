@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     # 盘中巡检（pulse）：涨停/炸板/板块异动/持仓止损止盈 → 事件
     pulse_enabled: bool = True
     pulse_interval_seconds: float = 300.0
+    # watch 评估（agent 观察池命中涨跌停 → market.watch_hit 定向唤醒 owner）
+    watch_eval_enabled: bool = True
+    watch_eval_interval_seconds: float = 30.0
 
     # 身份接入（切片 D）
     api_auth_required: bool = False  # 默认关：本地开发免鉴权（dev_principal_id 兜底）

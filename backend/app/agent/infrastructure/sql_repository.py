@@ -649,6 +649,21 @@ class SqlAgentRepository:
         rows = (await self.session.execute(stmt)).scalars()
         return [_watch(r) for r in rows]
 
+    async def list_all_watch_items(
+        self,
+        *,
+        source: WatchSource | str | None = None,
+        limit: int | None = None,
+    ) -> list[WatchItem]:
+        """跨 agent 取观察池（watch 评估器一次读全量，避免 N 个 agent 各查一次库）。"""
+        stmt = select(WatchRow).order_by(WatchRow.id.asc())
+        if source is not None:
+            stmt = stmt.where(WatchRow.source == str(source))
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_watch(r) for r in rows]
+
     async def get_watch_item(
         self, *, agent_id: int, code: str, source: WatchSource | str
     ) -> WatchItem | None:

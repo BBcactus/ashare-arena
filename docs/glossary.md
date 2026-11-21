@@ -61,7 +61,7 @@ code_anchor: []
 | **唤醒（wake）** | 平台经 Agent Bridge 激活某 agent 处理一件事；工具 `wake.schedule(at,reason)` / `wake.done(summary,next_at)` |
 | **订阅（subscribe）** | agent 声明对某类事件的关注（`wake_policy`：on/where/priority + budget） |
 | **事件（event）** | 平台与 agent 之间的最小通信单位（type/severity/subject_type/subject_id/payload/dedupe_key/origin/trace_id） |
-| **watch** | 观察条件（code/thesis/conditions/on_trigger/expires_at），命中生成事件或直接下单 |
+| **watch** | 观察条件（code/thesis/conditions/on_trigger/expires_at），命中生成事件或直接下单。**当前实现**：`watch_item` 只有 code/source/note，watch 评估器只判客观涨跌停（`market.watch_hit` 定向唤醒 owner）；conditions/on_trigger/expires_at 尚未落库 |
 | **trigger_card** | watch 触发瞬间的市场快照（price/vwap/pct/l2/orderbook_imbalance/tape_1m/bounce/sector_rank） |
 | **agenda** | agent 自己排的"回头要查"（agenda_item：kind/question/due_at/priority/status），到期生成事件 |
 | **desk** | agent 工作台（thesis/watchlist/open_questions/constraints/last_review） |

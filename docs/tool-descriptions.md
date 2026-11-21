@@ -123,7 +123,7 @@ Bash 的描述里有一大段是禁令：不要用 Bash 跑 `find` / `grep` / `c
 | `wake.schedule` | `at`, reason | `due_at`, reason, `kind` | `at` 是错的字段名 |
 | `event.create` | `type`, subject_type, subject_id, payload, `severity` | subject_type, subject_id, payload, `reason` | `type`/`severity` 不存在 |
 | `plan.create` | `code`, thesis, triggers… | `plan_id`, thesis, triggers… | `code` 应为 `plan_id` |
-| `watch.create` | code, `conditions[]`, `on_trigger`, `expires_at` | code, `note`, `source` | 条件观察的核心参数根本不存在 |
+| `watch.create` | code, `conditions[]`, `on_trigger`, `expires_at` | code, `note`, `source` | 条件观察的核心参数根本不存在（2026-11-22 已补 watch 评估器：只判涨跌停并发 `market.watch_hit`；自定义条件仍需加列，见 `roadmap.md` §三 #1） |
 
 这不是笔误，是两份东西各自演进、没人对账。**文档是给 agent 读的接口契约，写错等于契约失效。**
 

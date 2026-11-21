@@ -20,6 +20,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 - origin 决定回灌防护：`agent:{id}` 事件 60 秒内不回灌同 agent（防自激，见 `security.md`）。
 - **合并**：P1/P2 同类事件，若该 agent 已有一条同类型的未认领唤醒，则只落事件不再入队（`has_pending_wake`）；P0 永不合并。agent 醒来读事件流即可看到这一批全部事件。
 - **生产者**：`market.*` / `risk.*` 的事实判定由盘中巡检（`app/system/domain/pulse_rules.py`，`POST /system/pulse`）产出，`origin=rule`；被它唤醒的会话 `access=held`（只看+记+排，不能开仓）。
+- **watch 事件**：`market.watch_hit` 由 watch 评估器（`app/agent/application/watch_evaluator.py`，`main.py` 的 `watch-evaluate` 周期任务，默认 30s）产出，`origin=rule`。只评估 `source=agent` 的观察池（`source=user` 是用户自己的自选，不构成 agent 的判断承诺），判定条件是客观的 `price >= limit_up` / `price <= limit_down`——`watch_item` 目前没有 `conditions[]/on_trigger/expires_at` 字段，评估器不发明阈值（缺口见 `roadmap.md` §三 #1）。payload 带 `target_agent_id`，只唤醒该 watch 的 owner；同一 agent + 同一代码 + 同一方向每天只投一次；只在连续竞价时段评估，行情 `as_of` 超过 300 秒视为过期（记 `gap`，不判定）。
 - **紧急停止**：`system.kill_switch` 由人工翻转开关时投出（置位与解除各一条，`origin=human:{actor}`，dedupe `kill:{ts}` 保证同一时刻只投一次），载荷 `{enabled, by, reason, hint}`。重复点同一个方向不投（`changed=false`）。
 - **交易事件**：`trading.order_filled / order_partial / order_cancelled / order_expired` 由撮合、撤单与日终废单在**同一个事务里**投出（`TradingRepository.emit` → `PublishEvent(commit=False)`），`origin=trading`，dedupe `order:{id}:{status}:{filled_qty}`（逐档成交各一条）。`submitted` 不发（只是排队）；`trading.order_rejected` 在 `place_order` 的拒单路径投出（拒单不入队、**没有 order_id**，故 dedupe 用 `reject:{account}:{as_of}:{code}`，payload 带 `reason_code/scope`，P1）。
 
@@ -32,6 +33,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `market.limit_up` | P1 | 涨停池新增 | `{code, first_limit_time, limit_days, seal_amount}` | 打板/接力打法 | `limit_up:{code}:{day}` |
 | `market.break_board` | P0 | 封板后炸开 | `{code, break_time, open_times, seal_amount}` | 持有该股/关注的 agent | `break_board:{code}:{day}:{open_times}` |
 | `market.limit_down` | P1 | 跌停池新增 | `{code, limit_down_time}` | 持有该股的 agent | `limit_down:{code}:{day}` |
+| `market.watch_hit` | P1 | 观察池标的触及涨跌停 | `{watch_item_id, agent_id, target_agent_id, code, name, trigger, price, change_pct, as_of}` | 该 watch 的 owner（定向） | `watch_hit:{agent}:{code}:{day}:{trigger}` |
 | `market.sector_surge` | P1 | 板块水位异动 | `{board_code, kind, rank_pct, share_delta}` | 板块轮动打法 | `sector_surge:{board}:{day}` |
 | `market.lhb_publish` | P2 | 16:00 龙虎榜公布 | `{trade_date}` | 研究循环（reflect/research） | `lhb:{day}` |
 | `market.zt_pool_final` | P2 | 15:05 涨停池最终版 | `{trade_date}` | 研究循环 | `zt_final:{day}` |

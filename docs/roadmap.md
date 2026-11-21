@@ -67,11 +67,11 @@ code_anchor: []
 
 ## 三、实现缺口（❌ 代码已承诺、尚未落地）
 
-> 2026-11-22 盘点：对照 README/CLAUDE.md/docs 的承诺与 12 个 router / 23 页面 / 35 迁移 / 32 MCP 工具，agenda 腿通、watch 腿断、collector 从未实现、后台 9 模块只做 3 个。以下是「文档说能、代码里没有」的断链，按建议落地优先级排序（#1 优先）。
+> 2026-11-22 盘点：对照 README/CLAUDE.md/docs 的承诺与 12 个 router / 23 页面 / 35 迁移 / 32 MCP 工具，agenda 腿通、watch 腿已接通（只判客观涨跌停，`conditions[]` 仍无字段）、collector 从未实现、后台 9 模块只做 3 个。以下是「文档说能、代码里没有」的断链，按建议落地优先级排序（#1 优先）。
 
 | # | 缺口 | 现状（断在哪） | 落地点 |
 |---|---|---|---|
-| 1 | **watch 永不触发** | `watch_create` 只写 `watch_item` 表、没有评估器消费；`main.py` 周期任务只有 agenda-dispatch / wake-reap / plan-expire | 新增 watch 评估器 + 周期调度，命中条件发事件唤醒对应 agent |
+| 1 | **watch 永不触发** | ✅ 已落地（2026-11-22）：`main.py` 新增 `watch-evaluate` 周期任务（默认 30s，`WATCH_EVAL_ENABLED` 可关），`app/agent/application/watch_evaluator.py` 评估 `source=agent` 观察池的涨跌停并投 `market.watch_hit`（P1，payload 带 `target_agent_id` 定向唤醒 owner，dedupe 每 agent/代码/方向/天一次）。**仍缺**：`watch_item` 没有 `conditions[] / on_trigger / expires_at` 字段（需迁移），评估器只判客观涨跌停，不判自定义阈值 | 完成（自定义条件待加列） |
 | 2 | **盘中快照无落库** | `quote_tick` / `quote_book`（`marketdata/infrastructure/models.py`）除模型外 0 引用，collector 从未实现 | 实现 collector，盘中把 tick / 五档快照落库 |
 | 3 | **风控闸门无操作面** | kill-switch / breakers 有 API（`trading/api/routes.py`）无 UI，`anomaly_pause` 无实现 | 后台加风控闸门页；补 `anomaly_pause` 落地 |
 | 4 | **审计只写不读** | `shared/audit/store.py` 只写，无 `/admin/audit`，前端占位 | 后台 `/admin/audit` 真页（读审计日志） |

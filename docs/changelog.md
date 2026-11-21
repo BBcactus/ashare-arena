@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：watch 评估器（观察池命中 → 定向唤醒 agent）（2026-11-22）
+
+- 断链：`watch_create` 只写 `watch_item` 表，`main.py` 周期任务只有 agenda-dispatch / wake-reap / plan-expire，watch 永不触发（`roadmap.md` §三 #1）。
+- 领域：新增 `app/agent/domain/watch.py` —— `WatchTrigger`（limit_up/limit_down）、`WatchQuote`、`WatchHit`、`evaluate_watch(es)`；只判客观事实 `price >= limit_up` / `price <= limit_down`，`price <= 0` 或行情缺失不判定。
+- 用例：新增 `app/agent/application/watch_evaluator.py` —— 读 `source=agent` 的观察池（用户自选不构成 agent 的判断承诺）→ 分批（50/批）取实时行情 → 命中投 `market.watch_hit`（P1，payload 带 `target_agent_id` 定向唤醒 owner，dedupe `watch_hit:{agent}:{code}:{day}:{trigger}` 同日同向只投一次）；非连续竞价时段跳过（`force=True` 可手工补跑）；行情 `as_of` 超 300 秒记 `gap` 不判定。
+- 基础设施：`SqlAgentRepository.list_all_watch_items`（跨 agent 一次读全量）、`MarketWatchQuoteAdapter`（`marketdata.QuotePort` → agent 域 `WatchQuote`，跨领域转换只此一层）；`catalog.py` 登记 `market.watch_hit`（P1），复用现有 agent 的 `market.*` 订阅，无需改 `wake_policy`。
+- 调度：`main.py` 注册 `watch-evaluate` 周期任务（`WATCH_EVAL_ENABLED` 默认开、`WATCH_EVAL_INTERVAL_SECONDS` 默认 30s）。
+- 口径（写进文档）：`watch_item` 目前只有 code/source/note，**没有** `conditions[]/on_trigger/expires_at`；评估器不发明阈值，自定义条件需加列（已记 `roadmap.md` §三 #1 剩余项）。
+- 文档：`event-catalog.md` 新增 `market.watch_hit` 行与 watch 生产者段；`roadmap.md` §三 #1 改已落地；`collection-schedule.md` evaluator 行、`glossary.md` watch 行、`tool-descriptions.md` §3.1 同步。
+- 验证：`backend/tests/test_watch_evaluator.py` 18 条（命中/未命中/无 watch/双 agent 定向/同日去重/非交易时段/缺行情/过期行情/分批/用户自选不评估）；pytest、ruff、`scripts/check_docs.py` 全绿。
+
 ### ✅ 已落地：群聊 @agent 回复落点与 @mention 可读性（2026-11-22）
 
 - 背景（owner 报的两个 bug）：① 群聊里 `@agent` 的回复没进「@ 它的那个群」；② 前端 @mention 的字色和气泡底色同色，等于看不见。

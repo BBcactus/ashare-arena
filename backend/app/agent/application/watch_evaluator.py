@@ -1,0 +1,159 @@
+"""watch 评估用例：读观察池 → 对当前行情判定 → 命中投事件唤醒 owner。
+
+分工（`docs/agent-cycle-and-arena.md` §三、`docs/event-catalog.md`）：
+- **数字归工具，判断归 agent**：这里只判客观涨跌停事实，不替 agent 决定该不该动手；
+- **事件定向**：payload 带 `target_agent_id`，只唤醒 watch 的 owner，不惊动其他 agent；
+- **防自激**：同一 agent + 同一代码 + 同一方向每天只投一次（`dedupe_key`），
+  过期行情（as_of 超过 `MAX_QUOTE_AGE_SECONDS`）不当事实使用，只记 gap。
+
+只评估 `source=agent` 的观察池：`source=user` 是用户自己的自选展示，不对 agent 构成判断承诺
+（`docs/data-model.md` 的 watch_item 口径）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from app.agent.domain.models import WatchSource
+from app.agent.domain.ports import AgentRepositoryPort, WatchQuotePort
+from app.agent.domain.watch import WatchQuote, evaluate_watches
+from app.shared.events.application.publish import PublishEvent
+from app.shared.events.domain.catalog import severity_of
+from app.shared.events.domain.models import NewEvent
+from app.shared.events.domain.ports import EventStorePort
+from app.shared.kernel.errors import DomainError
+from app.shared.kernel.time import (
+    is_continuous_trading,
+    now_cn,
+    to_cn,
+    trade_date_of,
+)
+
+#: 命中事件（`docs/event-catalog.md` market 段）
+WATCH_HIT_EVENT = "market.watch_hit"
+#: 单批行情上限（与 `GetQuotes` 的批量上限一致，避免一次打爆数据源）
+MAX_QUOTE_BATCH = 50
+#: 行情年龄上限：超过说明不是「当前」事实，不能拿它判定涨跌停
+MAX_QUOTE_AGE_SECONDS = 300.0
+
+
+@dataclass(slots=True)
+class WatchEvaluationResult:
+    """一轮评估的账：评估了多少、命中多少、哪些行情拿不到。"""
+
+    ran: bool = False
+    skipped: str = ""
+    evaluated: int = 0
+    hits: int = 0
+    published: int = 0
+    gaps: list[str] = field(default_factory=list)
+    as_of: datetime | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "ran": self.ran,
+            "skipped": self.skipped or None,
+            "evaluated": self.evaluated,
+            "hits": self.hits,
+            "published": self.published,
+            "gaps": list(self.gaps),
+            "as_of": self.as_of.isoformat() if self.as_of else None,
+        }
+
+
+@dataclass(slots=True)
+class EvaluateWatches:
+    """一轮 watch 评估：只在连续竞价时段跑，命中发 `market.watch_hit`。"""
+
+    repo: AgentRepositoryPort
+    quotes: WatchQuotePort
+    events: EventStorePort
+    #: 只评估 agent 自己的观察池；用户自选不构成 agent 的判断承诺
+    source: WatchSource | None = WatchSource.AGENT
+
+    async def execute(
+        self, *, now: datetime | None = None, force: bool = False
+    ) -> WatchEvaluationResult:
+        as_of = now or now_cn()
+        result = WatchEvaluationResult(as_of=as_of)
+        if not force and not is_continuous_trading(as_of):
+            result.skipped = "非连续竞价时段，watch 不评估"
+            return result
+
+        result.ran = True
+        items = await self.repo.list_all_watch_items(source=self.source)
+        result.evaluated = len(items)
+        if not items:
+            return result
+
+        codes = sorted({item.code for item in items})
+        quote_map = await self._quotes(codes, as_of, result.gaps)
+        hits = evaluate_watches(items, quote_map)
+        result.hits = len(hits)
+        if not hits:
+            return result
+
+        day = trade_date_of(as_of).isoformat()
+        publisher = PublishEvent(self.events)
+        for hit in hits:
+            receipt = await publisher.execute(
+                NewEvent(
+                    type=WATCH_HIT_EVENT,
+                    subject_type="watch_item",
+                    subject_id=str(hit.watch_item_id),
+                    payload={
+                        "watch_item_id": hit.watch_item_id,
+                        "agent_id": hit.agent_id,
+                        # 定向：只唤醒 watch 的 owner（security.md 防越权/防刷屏）
+                        "target_agent_id": hit.agent_id,
+                        "code": hit.code,
+                        "name": hit.name,
+                        "trigger": hit.trigger.value,
+                        "price": str(hit.price),
+                        "change_pct": str(hit.change_pct),
+                        "as_of": hit.as_of.isoformat(),
+                    },
+                    dedupe_key=(
+                        f"watch_hit:{hit.agent_id}:{hit.code}:{day}:{hit.trigger.value}"
+                    ),
+                    origin="rule",
+                    severity=severity_of(WATCH_HIT_EVENT),
+                    as_of=hit.as_of,
+                ),
+                commit=False,
+            )
+            if receipt.created:
+                result.published += 1
+        await self.events.commit()
+        return result
+
+    # -- 行情 -----------------------------------------------------------
+
+    async def _quotes(
+        self, codes: list[str], as_of: datetime, gaps: list[str]
+    ) -> dict[str, WatchQuote]:
+        """分批取行情；缺数据/过期都记 gap，绝不拿 0 或旧价当事实。"""
+        out: dict[str, WatchQuote] = {}
+        unusable: set[str] = set()
+        for start in range(0, len(codes), MAX_QUOTE_BATCH):
+            batch = codes[start : start + MAX_QUOTE_BATCH]
+            try:
+                quotes = await self.quotes.get_quotes(batch)
+            except DomainError as exc:
+                gaps.append(f"watch.quote:{exc.code}")
+                unusable.update(batch)
+                continue
+            for code, quote in quotes.items():
+                age = (to_cn(as_of) - to_cn(quote.as_of)).total_seconds()
+                if age > MAX_QUOTE_AGE_SECONDS:
+                    gaps.append(f"watch.quote:{code}:stale")
+                    unusable.add(code)
+                    continue
+                if quote.price <= 0:
+                    gaps.append(f"watch.quote:{code}:no_price")
+                    unusable.add(code)
+                    continue
+                out[code] = quote
+        gaps.extend(f"watch.quote:{code}:missing" for code in codes if code not in out and code not in unusable)
+        return out

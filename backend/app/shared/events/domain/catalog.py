@@ -14,6 +14,8 @@ EVENT_SEVERITY: dict[str, int] = {
     "market.limit_up": int(Severity.P1),
     "market.break_board": int(Severity.P0),
     "market.limit_down": int(Severity.P1),
+    # 观察池标的触及涨跌停：定向给 watch 的 owner（watch 评估器产出）
+    "market.watch_hit": int(Severity.P1),
     "market.sector_surge": int(Severity.P1),
     "market.lhb_publish": int(Severity.P2),
     "market.zt_pool_final": int(Severity.P2),
