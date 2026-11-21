@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-11-21
+updated: 2026-11-22
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -176,6 +176,265 @@ match_ratio     Decimal(7,4)  -- 竞价额/昨日成交额
 UNIQUE(code, trade_date)
 ```
 
+### index_meta（指数元数据）
+```
+code            text PK      -- sh000001 / sz399001 / hs300 …
+name            text
+secid           text         -- 东财 secid（1.000001 / 0.399001）
+kind            text         -- 综合/成指/创业板/科创50/北证50/沪深300
+ingested_at     timestamptz
+```
+
+### overseas_kline（海外指数日线：道指/纳指/恒生等）
+```
+secid           text PK
+us_date         date PK      -- 按上市地本地交易日，不换算成 A 股交易日
+open / high / low / close  Decimal(10,3)
+change_pct      Decimal(7,4) -- 存小数
+volume          bigint
+amount          Decimal(18,2)
+ingested_at     timestamptz
+```
+
+### kline_minute（5 分钟线，只采重点股）
+```
+code            text PK
+bar_time        timestamptz PK
+klt             int PK       -- 周期（分钟），默认 5
+trade_date      date
+open / high / low / close  Decimal(10,3)
+volume          bigint
+amount          Decimal(18,2)
+source          text
+ingested_at     timestamptz
+```
+> 范围只覆盖涨停/炸板/跌停/持仓/自选（≤800 只、60 交易日）。全市场分钟线不在本项目容量内，**要更多先扩容量再改采集**。
+
+### market_intraday（日内情绪快照）
+```
+trade_date      date PK
+captured_at     timestamptz PK   -- 每 3 分钟一行
+zt_count / zb_count / dt_count   int
+zb_rate         Decimal(7,4)
+max_board       int
+payload         jsonb         -- 其余日内指标（首板数/连板梯队…）
+ingested_at     timestamptz
+```
+> 首页情绪曲线的数据源。盘中实时算、不落日线，收盘后由 `emotion_daily` 定稿。
+
+### seal_snapshot（封单快照，4 个时点）
+```
+trade_date      date PK
+slot            text PK      -- 10:00 / 11:00 / 14:30 / 15:00
+code            text PK
+name            text
+price           Decimal(10,3)
+seal_amount     Decimal(18,2)   -- 封单金额
+float_cap       Decimal(18,2)   -- 流通市值
+seal_ratio      Decimal(7,4)    -- 封单额/流通市值
+break_count     int             -- 开板次数
+first_limit_time timestamptz
+board_count     int             -- 连板数
+ts              timestamptz     -- 数据源时点
+late            bool            -- 补采标记（时点已过才抓到）
+source          text
+ingested_at     timestamptz
+```
+
+### emotion_daily（每日情绪指标）
+```
+trade_date      date PK
+zt_count / zb_count / dt_count   int
+zb_rate         Decimal(7,4)     -- 炸板率
+max_board       int              -- 最高连板
+ladder          jsonb            -- {"1": 12, "2": 5} 连板梯队分布
+promote_rate    Decimal(7,4)     -- 晋级率
+premium_avg     Decimal(7,4)     -- 昨日涨停股今日平均涨幅（取前 300 只，打板赚钱效应代理）
+sentiment       text             -- 情绪档位标签
+metrics         jsonb            -- 其余派生指标
+computed_at     timestamptz
+ingested_at     timestamptz
+```
+
+### stock_theme（个股题材标签）
+```
+code            text PK
+trade_date      date PK
+name            text
+industry        text         -- 东财 f100
+region          text         -- f127
+themes          jsonb        -- 概念标签数组（f129），一个股多个
+source          text
+ingested_at     timestamptz
+```
+> 按交易日快照：题材归属会变，**不做覆盖写**，按 `trade_date` 保留历史。
+
+### theme_daily（每日题材榜）
+```
+trade_date      date PK
+theme           text PK
+zt_count        int          -- 该题材涨停家数
+max_board       int          -- 最高连板
+board_sum       int          -- 连板数合计
+codes           jsonb        -- 相关个股数组
+ingested_at     timestamptz
+```
+
+### pool_flow（板块资金流，涨停池口径）
+```
+trade_date      date PK
+kind            text PK      -- 池类型：zt 涨停池 / zb 炸板池 / dt 跌停池
+board_code      text PK
+main_net        Decimal(18,2)
+zt_main_net     Decimal(18,2)
+share_pct       Decimal(7,4)
+ingested_at     timestamptz
+```
+> 口径对齐龙头战法 `pool_flow`（涨停池内的板块资金），不是全市场板块资金流；全市场口径见 `sector_flow_daily`。
+
+### stock_flow（个股资金流）
+```
+code            text PK
+trade_date      date PK
+main_net   / main_pct    Decimal(18,2) / Decimal(7,4)
+super_net  / super_pct
+big_net    / big_pct
+small_net  / small_pct
+ingested_at     timestamptz
+```
+> 东财 ulist `f62/f66/f72/f84` 口径；数据源给百分数，入库前 ÷100 存小数。
+
+### sector_meta（板块元数据 + 拼音检索）
+```
+board_code      text PK      -- 板块代码
+board_name      text
+kind            text         -- 行业/概念/申万
+name_pinyin     text
+name_initials   text         -- 首字母，text_pattern_ops 索引支撑前缀检索
+ingested_at     timestamptz
+```
+> `sector_daily` / `sector_member` 只存 `board_code`，**板块名称与拼音的唯一来源是这张表**——不要在别处再抄一份名称映射。
+
+### margin_north_daily（两融 + 北向日频）
+```
+trade_date          date PK
+margin_balance      Decimal(18,2)  -- 两融余额
+margin_finance      Decimal(18,2)  -- 融资余额
+margin_securities   Decimal(18,2)  -- 融券余额
+margin_stock_count  int
+north_deal_amount   Decimal(18,2)  -- 北向成交额
+north_quota_balance Decimal(18,2)
+ingested_at         timestamptz
+```
+> 北向逐股数据 2024-08 起停止披露，只能拿到总量；两融是 T+1 盘后口径。
+
+### lhb_record / lhb_seat / lhb_org（龙虎榜原始三表）
+
+```
+lhb_record        -- 每日龙虎榜：一股可能多条上榜记录
+trade_date      date PK         -- 16:00 后才有当日数据
+trade_id        text PK         -- 交易所记录号
+code            text
+name            text
+trade_market    text            -- 沪深/北交
+is_primary      bool            -- 是否主记录
+buy_amt / sell_amt / net_buy        Decimal(18,2)
+close_price     Decimal(10,3)
+change_pct / turnover_rate          Decimal(7,4)
+accum_amount    Decimal(18,2)
+buy_inst / sell_inst                Decimal(18,2)
+reason          text            -- 上榜原因
+ingested_at     timestamptz
+```
+> 主键是 `(trade_date, trade_id)`，**不能按 code 去重**——同一 TRADE_ID 会带多条上榜记录、同一只股票也可能同时因多个原因上榜，按 code 去重会丢记录。
+
+```
+lhb_seat          -- 营业部席位明细：每股每方向前 5 席位
+trade_date      date PK
+trade_id        text PK
+side            text PK         -- buy / sell
+rank            int PK          -- 1–5
+code            text
+seat_name / seat_code           text
+seat_type       text            -- inst 机构专用 / north 沪深股通 / normal 普通营业部
+buy / sell / net                Decimal(18,2)
+total_buy_rio   Decimal(7,4)    -- 东财 TOTAL_BUYRIO（买入占比），字段名沿用数据源
+rise_prob_3d    Decimal(7,4)    -- 数据源给的 3 日上涨概率
+ingested_at     timestamptz
+```
+> 席位当天身份是时点事实，按日快照存，**不按席位名归一后覆盖历史**——营业部会改名、会换席位号，覆盖会毁掉可回溯性。
+
+```
+lhb_org           -- 机构专用席位的按原因汇总
+trade_date      date PK
+code            text PK
+explanation     text PK         -- 上榜原因
+buy_amt / sell_amt / net_amt    Decimal(18,2)
+ratio           Decimal(7,4)
+buy_times / sell_times          int
+is_primary      bool
+ingested_at     timestamptz
+```
+
+### lhb_stock_stat / lhb_market_stat / lhb_seat_stats / lhb_seat_alias / lhb_alias_seat / lhb_alias_profile（龙虎榜派生六表）
+
+```
+lhb_stock_stat    -- 个股维度派生（PK: trade_date, code）
+primary_trade_id    text
+inst_net_amt / inst_gap / seat_inst_net_amt / north_net_amt
+active_net_amt / normal_net_amt               Decimal(18,2)
+top_buy_seat        text
+concentration       Decimal(7,4)  -- 前 5 买入席位集中度
+seat_check          text          -- 席位数据一致性校验结论
+ingested_at         timestamptz
+
+lhb_market_stat   -- 全市场维度派生（PK: trade_date）
+lhb_count / record_count        int
+net_amt / inst_net_amt / active_net_amt   Decimal(18,2)
+capital_score       Decimal(7,4)  -- 资金温度分
+capital_state       text          -- 温度档位
+top_net             jsonb         -- 净买入前列个股
+metrics             jsonb
+ingested_at         timestamptz
+
+lhb_seat_stats    -- 席位画像（PK: seat_code, as_of_date）
+seat_name           text
+window_days         int default 90
+n_buy / n_sell      int
+net_sum             Decimal(18,2)
+ret1_mean / ret3_mean / win1 / lianban_hit / inst_cooccur / hhi   Decimal(7,4)
+score / grade       Decimal(7,4) / text
+tags                jsonb
+ingested_at         timestamptz
+
+lhb_seat_alias    -- 席位展示别名（PK: seat_code，一个席位一个别名）
+alias / style       text
+confidence          Decimal(7,4)
+source              text
+valid_from / valid_to   date
+note                text
+created_at / ingested_at   timestamptz
+
+lhb_alias_seat    -- 别名 ↔ 席位多对多（PK: alias, seat_code）
+seat_name / source / note       text
+confidence          Decimal(7,4)
+created_at / ingested_at        timestamptz
+
+lhb_alias_profile -- 游资/机构画像，别名维度聚合（PK: alias）
+alias_type          text default 'youzi'
+style / description text
+seat_count / window_days / n_buy / n_sell / n_days / n_codes / activity_rank   int
+buy_sum / sell_sum / net_sum / avg_net / max_net        Decimal(18,2)
+ret1_mean / ret3_mean / gap1_mean / win1 / lianban_hit / inst_cooccur   Decimal(7,4)
+max_net_code / max_net_date     text / date
+score / grade       Decimal(7,4) / text
+tags / top_seats / top_codes    jsonb
+last_active         date
+source / confidence text / Decimal(7,4)
+updated_at / ingested_at        timestamptz
+```
+> 派生表都能从原始三表重算：**原始表不可改，派生表可重建**。派生逻辑改了就重跑，不改原始记录。
+
 ## 2. 事件中枢（shared/events）
 
 ### event（事件，持久化，非瞬时）
@@ -298,6 +557,57 @@ endpoint        text
 status          text        -- connected/disconnected
 ```
 
+### pairing_code（一次性配对码）
+```
+id              bigint PK
+principal_id    bigint
+agent_id        bigint        -- 可空：先发码后绑 agent
+code_hash       text UNIQUE   -- 明文只在生成时返回一次
+engine          text          -- claude / codex / opencode / dsh
+expires_at      timestamptz   -- 24h 过期
+used_at         timestamptz   -- 换到 apikey 即失效
+created_at      timestamptz
+索引 ix_pairing_code_agent(agent_id, used_at)
+```
+
+### admin_role（后台角色 → 权限点）
+```
+name            text PK       -- super_admin / operator / auditor …
+description     text
+permissions     jsonb         -- 权限点数组，如 ["contest:contest:read"]
+```
+> 权限点字符串是唯一授权依据，**不按角色名写死判断**（见 `docs/admin-console.md` RBAC）。
+
+### admin_user（管理员账号）
+```
+id              uuid PK
+username        text UNIQUE
+password_hash   text          -- 只存 scrypt hash
+display_name    text
+role            text → admin_role.name  (ON DELETE RESTRICT)
+status          text default 'active'
+failed_attempts int default 0
+locked_until    timestamptz   -- 连续失败锁定
+must_change_password bool default false
+last_login_at   timestamptz
+created_at / updated_at   timestamptz
+索引 ix_admin_user_role(role) / ix_admin_user_status(status)
+```
+
+### admin_session（后台会话）
+```
+id              uuid PK
+admin_user_id   uuid → admin_user.id  (ON DELETE CASCADE)
+token_hash      text UNIQUE   -- 库里只存 sha256，明文 Cookie 只出现一次
+ip              text
+user_agent      text
+expires_at      timestamptz   -- 绝对过期
+idle_expires_at timestamptz   -- 空闲过期
+revoked_at      timestamptz
+created_at      timestamptz
+索引 ix_admin_session_user(admin_user_id, created_at) / ix_admin_session_expiry(expires_at)
+```
+
 ## 4. Agent 状态（agent，持久化记忆）
 
 ### desk（工作台）
@@ -348,6 +658,20 @@ expiry          timestamptz
 status          text        -- draft/active/triggered/executed/closed
 ```
 
+### watch_item（自选 / 观察池）
+```
+id              bigint PK
+agent_id        bigint
+code            text
+name            text default ''
+source          text default 'user'   -- user 用户自己加 / agent desk 镜像（用户只读）
+note            text default ''
+created_at      timestamptz
+UNIQUE(agent_id, code, source)
+索引 ix_watch_item_agent_source(agent_id, source)
+```
+> 两种来源分列存：agent 的 desk 自选是它自己的观察池、用户不能改；用户加的不影响 agent 判断。
+
 ## 5. 交易（trading）
 
 ### chat_message（对话气泡，append-only）
@@ -363,6 +687,61 @@ meta               jsonb
 created_at         timestamptz
 ```
 部分唯一索引 `(agent_id, batch_id) WHERE role='agent'`：一轮只物化一条 agent 气泡。
+
+### chat_room / chat_room_member / chat_room_message（群聊：用户 + 名下多个 agent）
+```
+chat_room            -- 房间，owner（用户）建
+id                  bigint PK
+owner_user_id       bigint
+name                text
+kind                text default 'group'
+last_message_at     timestamptz     -- 列表排序用（NULLS LAST）
+last_message_preview text
+owner_last_read_seq bigint default 0  -- 未读数水位
+archived_at         timestamptz
+created_at          timestamptz
+索引 ix_chat_room_owner(owner_user_id) / ix_chat_room_owner_last_message(owner_user_id, last_message_at DESC NULLS LAST)
+
+chat_room_member     -- 成员只有 agent；用户是 owner，不入表
+room_id             bigint PK
+agent_id            bigint PK
+role                text default 'agent'
+joined_at           timestamptz
+索引 ix_chat_room_member_agent(agent_id)
+
+chat_room_message    -- 消息流 append-only：user / agent / system 三方共用
+id                  bigint PK
+room_id             bigint
+sender_type         text        -- user / agent / system
+sender_id           bigint
+content             text
+reply_to_id         bigint      -- 引用回复
+mentions            jsonb       -- @ 的 agent/用户 id 数组
+recalled_at         timestamptz -- 撤回是打标，不删行
+meta                jsonb
+created_at          timestamptz
+索引 ix_chat_room_message_room(room_id, id)
+```
+> 群聊与单聊是两套存储：单聊走 `chat_message`（每 agent 一条流），群聊走 `chat_room_message`。撤回都是打标不删行，历史可审计。
+
+### chat_room_attachment / dm_attachment（附件）
+```
+chat_room_attachment -- 群聊消息附件（P2）
+id              bigint PK
+message_id      bigint      -- → chat_room_message.id
+kind            text        -- image / file
+name            text
+size_bytes      bigint
+mime            text
+storage_key     text        -- 落盘路径，不对外暴露；下载走鉴权路由
+created_at      timestamptz
+索引 ix_chat_room_attachment_message(message_id)
+
+dm_attachment        -- 单聊消息附件，同构，挂 chat_message.id
+id / message_id / kind / name / size_bytes / mime / storage_key / created_at
+索引 ix_dm_attachment_message(message_id)
+```
+> `storage_key` 是内部路径，**任何 API 都不直接返回**；下载统一走 `/chat/attachments/{id}`（单聊）/ 房间附件路由（群聊）做鉴权。
 
 ### agent_conversation（对话容器，每 agent 一行）
 ```

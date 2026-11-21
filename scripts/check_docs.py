@@ -12,6 +12,7 @@
 - data-model 的「规划表」在标题或正文显式说明，登记在 PLANNED_TABLES。
 - `schedule.tick` 是文档中说明「agent 禁止自建」的伪事件，不是注册事件，登记在 PSEUDO_EVENTS。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -123,14 +124,18 @@ def check_links(report: Report) -> None:
 def code_tables() -> set[str]:
     found: set[str] = set()
     for py in (ROOT / "backend" / "app").rglob("*.py"):
-        found |= set(re.findall(r'__tablename__\s*=\s*"([^"]+)"', py.read_text(encoding="utf-8", errors="ignore")))
+        found |= set(
+            re.findall(
+                r'__tablename__\s*=\s*"([^"]+)"', py.read_text(encoding="utf-8", errors="ignore")
+            )
+        )
     return found
 
 
 def doc_tables() -> set[str]:
     text = (DOCS / "data-model.md").read_text(encoding="utf-8")
     names: set[str] = set()
-    for heading in re.findall(r"^###\s+([^（(]+)[（(]", text, re.M):
+    for heading in re.findall(r"^###\s+([^（(]+)[（(]", text, re.MULTILINE):
         for part in heading.split("/"):
             name = part.strip()
             if re.fullmatch(r"[a-z][a-z0-9_]*", name):
@@ -191,7 +196,9 @@ def check_contracts(report: Report) -> None:
     text = (DOCS / "mcp-tools.md").read_text(encoding="utf-8")
     claimed = re.search(r"=\s*\*\*(\d+)\s*个\*\*", text)
     if claimed and int(claimed.group(1)) != len(code_t):
-        report.error(f"docs/mcp-tools.md: 声称 {claimed.group(1)} 个工具，代码实际 {len(code_t)} 个")
+        report.error(
+            f"docs/mcp-tools.md: 声称 {claimed.group(1)} 个工具，代码实际 {len(code_t)} 个"
+        )
 
 
 def main() -> int:

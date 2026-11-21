@@ -2,7 +2,7 @@
 title: 工具描述规范
 aliases: [Tool Descriptions, 工具描述]
 status: stable
-updated: 2026-11-21
+updated: 2026-11-22
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent]
 ---
