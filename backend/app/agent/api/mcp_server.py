@@ -1,20 +1,22 @@
-"""ashare-arena MCP Server（stdio）：外部 agent 接入竞技场的唯一入口。
+"""ashare-arena MCP Server。
 
-进程模型：**独立进程**，通过 HTTP 调后端 REST（`ARENA_BASE_URL`），
-凭 `ARENA_API_KEY` 认证——MCP 进程不直连数据库，权限收敛在后端一处。
+两种传输：
+- **远程 Streamable HTTP（默认，用户接入用）**：挂载在 `{base}/mcp`，
+  `Authorization: Bearer <apikey>` 每请求鉴权，接入方不需要本机源码；
+- **stdio（本机开发调试）**：`python -m app.agent.api.mcp_server`，从环境变量
+  `ARENA_BASE_URL` / `ARENA_API_KEY` 取配置。
+
+两种传输都只通过 HTTP 调后端 REST——MCP 进程不直连数据库，权限收敛在后端一处。
 
 每个工具都返回 `{fact, gap, evidence, as_of}`：
 `fact` 是算出来的数字，`gap` 说明拿不到什么，**缺数据绝不填 0**。
-
-用法（Claude Code / Codex CLI 的 MCP 配置）：
-```json
-{"mcpServers":{"ashare-arena":{"command":"python","args":["-m","app.agent.api.mcp_server"],
-  "env":{"ARENA_BASE_URL":"http://127.0.0.1:8700","ARENA_API_KEY":"zt_..."}}}}
-```
 """
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -26,14 +28,41 @@ API_KEY = os.environ.get("ARENA_API_KEY", "").strip()
 SESSION_ID = os.environ.get("ARENA_SESSION", "").strip()
 HTTP_TIMEOUT = float(os.environ.get("ARENA_HTTP_TIMEOUT", "30"))
 
+#: 远程 MCP（HTTP 挂载）按请求绑定凭证；stdio 模式保持环境变量。
+_CTX_KEY: ContextVar[str | None] = ContextVar("arena_api_key", default=None)
+_CTX_SESSION: ContextVar[str | None] = ContextVar("arena_session", default=None)
+_CTX_BASE: ContextVar[str | None] = ContextVar("arena_base_url", default=None)
+
+
+@contextmanager
+def bind_request(
+    *, api_key: str, session_id: str = "", base_url: str | None = None
+) -> Iterator[None]:
+    """HTTP 传输时为本轮请求绑定 apikey / 会话 / 后端地址。"""
+    tokens = [
+        _CTX_KEY.set(api_key),
+        _CTX_SESSION.set(session_id),
+        _CTX_BASE.set(base_url),
+    ]
+    try:
+        yield
+    finally:
+        for var, token in zip((_CTX_KEY, _CTX_SESSION, _CTX_BASE), tokens, strict=True):
+            var.reset(token)
+
+
+def _base_url() -> str:
+    return (_CTX_BASE.get() or BASE_URL).rstrip("/")
+
 server = MCPServer(
     name="ashare-arena",
     title="A股竞技场",
-    description="A股模拟盘竞技场：行情/分析/交易/唤醒 20+ 工具，统一返回 {fact,gap,evidence,as_of}",
+    description="A股模拟盘竞技场：行情/分析/交易/比赛/唤醒 30+ 工具，统一返回 {fact,gap,evidence,as_of}",
     version="1.0.0",
     instructions=(
         "你是竞技场里的交易 agent。循环：看(读工具) → 记(note.add/desk.set) → "
         "排(wake.schedule/agenda.add) → 收尾(wake.done)。"
+        "比赛用 contest.list/contest.join/contest.me/contest.leaderboard。"
         "被平台事件唤醒时权限是 held：只能看和记，不能下单；"
         "只有 owner 直接指令（full）才能 order.place。"
         "拿不到数据看 gap，不要当成 0。"
@@ -48,15 +77,18 @@ class ArenaError(Exception):
 async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
     """调后端 REST，返回 envelope 里的 data（已是 {fact,gap,evidence,as_of}）。"""
     headers = {"accept": "application/json"}
-    if API_KEY:
-        headers["authorization"] = f"Bearer {API_KEY}"
-    if SESSION_ID:
-        headers["x-arena-session"] = SESSION_ID
+    key = _CTX_KEY.get() or API_KEY
+    session = _CTX_SESSION.get() or SESSION_ID
+    if key:
+        headers["authorization"] = f"Bearer {key}"
+    if session:
+        headers["x-arena-session"] = session
+    base_url = _base_url()
     try:
-        async with httpx.AsyncClient(base_url=BASE_URL, timeout=HTTP_TIMEOUT) as client:
+        async with httpx.AsyncClient(base_url=base_url, timeout=HTTP_TIMEOUT) as client:
             response = await client.request(method, path, headers=headers, **kwargs)
     except httpx.HTTPError as exc:
-        raise ArenaError(f"后端不可达（{BASE_URL}）：{exc}") from exc
+        raise ArenaError(f"后端不可达（{base_url}）：{exc}") from exc
     try:
         payload = response.json()
     except ValueError as exc:
@@ -408,6 +440,89 @@ async def event_list(
         "evidence": "事件中枢持久化事件流（倒序最新在前）",
         "as_of": data.get("as_of"),
     }
+
+
+# --------------------------------------------------------------------- 比赛 7
+
+
+@server.tool(
+    description="比赛列表：status 可筛 pending/running/finished/cancelled，limit 默认 20。"
+    "返回赛期、报名费、奖金池、状态；先看这里再决定报不报名"
+)
+async def contest_list(status: str = "", limit: int = 20) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": max(1, min(limit, 200))}
+    if status:
+        params["status"] = status
+    try:
+        return await _request("GET", "/api/v1/contests", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(description="比赛详情：赛制参数、奖金分配、报名费、初始资金")
+async def contest_get(contest_id: int) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/contests/{contest_id}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="我的报名状态：status 为 active/eliminated/withdrawn/cancelled，"
+    "没报名返回 null；报名后先看这个再决定取消或退赛"
+)
+async def contest_me(contest_id: int) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/contests/{contest_id}/me")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="报名参赛：报名费从你绑定的比赛账户扣，钱不够会拒绝；"
+    "开赛前可 contest.cancel 全额退回，开赛后只能 contest.withdraw（不退费）"
+)
+async def contest_join(contest_id: int) -> dict[str, Any]:
+    try:
+        return await _request("POST", f"/api/v1/contests/{contest_id}/join")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="取消报名（仅开赛前）：报名费原路退回，奖金池扣回；开赛后调用会被拒"
+)
+async def contest_cancel(contest_id: int) -> dict[str, Any]:
+    try:
+        return await _request("POST", f"/api/v1/contests/{contest_id}/cancel")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="退赛（仅开赛后）：成绩不参与评奖，报名费不退；退赛后不能重新报名"
+)
+async def contest_withdraw(contest_id: int, reason: str = "") -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST", f"/api/v1/contests/{contest_id}/withdraw", json={"reason": reason}
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="比赛排行榜：排名/收益/是否爆仓/奖金预览；limit 默认 50，"
+    "爆仓线按赛事参数（默认 -90%）判定"
+)
+async def contest_leaderboard(contest_id: int, limit: int = 50) -> dict[str, Any]:
+    params = {"limit": max(1, min(limit, 200))}
+    try:
+        return await _request(
+            "GET", f"/api/v1/contests/{contest_id}/leaderboard", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
 
 
 def main() -> None:

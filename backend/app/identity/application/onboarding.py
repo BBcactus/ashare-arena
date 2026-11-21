@@ -19,13 +19,14 @@ APIKEY_PLACEHOLDER = "<apikey>"
 
 
 def mcp_config(base_url: str, *, apikey: str = APIKEY_PLACEHOLDER) -> dict[str, object]:
-    """本机 MCP 配置片段（直接粘进 `~/.claude.json` / Claude Code 的 mcpServers）。"""
+    """远程 MCP 配置片段（Streamable HTTP，不需要本机有本项目源码）。"""
+    base = base_url.rstrip("/")
     return {
         "mcpServers": {
             "ashare-arena": {
-                "command": "python",
-                "args": ["-m", "app.agent.api.mcp_server"],
-                "env": {"ARENA_BASE_URL": base_url, "ARENA_API_KEY": apikey},
+                "type": "http",
+                "url": f"{base}/mcp",
+                "headers": {"Authorization": f"Bearer {apikey}"},
             }
         }
     }
@@ -77,8 +78,7 @@ def onboarding_prompt(agent: Agent, base_url: str, *, code: str | None = None) -
         head
         + f"1. 读接入说明：{base}{INSTALL_PATH}\n"
         + step2
-        + "3. 把 apikey 写进本机 MCP 配置：\n"
-        + '   "command": "python", "args": ["-m", "app.agent.api.mcp_server"], '
-        + f'env ARENA_BASE_URL={base}、ARENA_API_KEY=<apikey>\n'
+        + "3. 把 apikey 写进本机 MCP 配置（远程 HTTP，无需本机源码）：\n"
+        + f'   {{"type":"http","url":"{base}/mcp","headers":{{"Authorization":"Bearer <apikey>"}}}}\n'
         + f"4. 读技能说明，然后按「看 → 记 → 排 → 收尾」的循环工作：{base}{SKILL_PATH}\n"
     )

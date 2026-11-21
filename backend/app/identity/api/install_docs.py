@@ -1,8 +1,8 @@
 """按引擎生成 `install.md`（`docs/agent-onboarding.md` / `docs/agent-lifecycle.md` S5）。
 
-同一个 MCP server（`python -m app.agent.api.mcp_server`）+ 同一个 listener，
-各引擎的差别只在**配置文件放哪、写成什么语法**——这里只写服务端确定的事实，
-不替引擎编配置项；拿不准的直接给 CLI 子命令（`codex mcp add` 之类）。
+MCP 默认走**远程 Streamable HTTP**（`{base}/mcp`，Bearer apikey）——接入方不需要
+克隆本仓库、也不需要本机装 `app` 包。stdio（`python -m app.agent.api.mcp_server`）
+只作为本机开发调试的备选，真实用户不该看到它。
 """
 from __future__ import annotations
 
@@ -33,12 +33,9 @@ def _json_block(base: str) -> str:
         "{\n"
         '  "mcpServers": {\n'
         '    "ashare-arena": {\n'
-        '      "command": "python",\n'
-        '      "args": ["-m", "app.agent.api.mcp_server"],\n'
-        "      \"env\": {\n"
-        f'        "ARENA_BASE_URL": "{base}",\n'
-        '        "ARENA_API_KEY": "<apikey>"\n'
-        "      }\n"
+        '      "type": "http",\n'
+        f'      "url": "{base}/mcp",\n'
+        '      "headers": { "Authorization": "Bearer <apikey>" }\n'
         "    }\n"
         "  }\n"
         "}\n"
@@ -48,33 +45,33 @@ def _json_block(base: str) -> str:
 
 def _mcp_section(engine: str, base: str) -> str:
     meta = ENGINES[engine]
-    if engine in {"claude", "qwen"}:
+    if engine == "claude":
         return (
-            f"写进 `{meta['config_path']}`：\n\n{_json_block(base)}\n"
-            "（`ARENA_PYTHONPATH` 只有在 `app` 包不在默认路径上时才需要。）\n"
+            "远程 MCP（推荐，**不需要本机有本项目源码**）：\n\n"
+            "```bash\n"
+            f"claude mcp add --transport http ashare-arena {base}/mcp \\\n"
+            '  --header "Authorization: Bearer <apikey>"\n'
+            "```\n\n"
+            f"等价手写配置（`{meta['config_path']}`）：\n\n{_json_block(base)}\n"
         )
     if engine == "codex":
         return (
-            "用 Codex 自带的命令登记 MCP server（比手改 TOML 稳）：\n\n"
-            "```bash\n"
-            f"codex mcp add ashare-arena --env ARENA_BASE_URL={base} "
-            "--env ARENA_API_KEY=<apikey> -- python -m app.agent.api.mcp_server\n"
-            "```\n\n"
-            f"等价的手写片段（`{meta['config_path']}`）：\n\n"
+            "远程 MCP（推荐，不需要本机源码）。Codex 支持 Streamable HTTP 时，\n"
+            f"把下面片段写进 `{meta['config_path']}`：\n\n"
             "```toml\n"
             "[mcp_servers.ashare-arena]\n"
-            'command = "python"\n'
-            'args = ["-m", "app.agent.api.mcp_server"]\n'
-            "[mcp_servers.ashare-arena.env]\n"
-            f'ARENA_BASE_URL = "{base}"\n'
-            'ARENA_API_KEY = "<apikey>"\n'
-            "```\n"
+            f'url = "{base}/mcp"\n'
+            'http_headers = { Authorization = "Bearer <apikey>" }\n'
+            "```\n\n"
+            "若你的 Codex 版本只认 stdio，用 `codex mcp add --help` 查当前语法；\n"
+            "不要假设本机存在 `app` 包。\n"
         )
-    return (
-        f"{meta['label']} 支持 MCP server：把下面这份配置填进 {meta['config_path']}，\n"
-        "命令与 env 与 Claude 完全一致（`python -m app.agent.api.mcp_server`）。\n\n"
-        f"{_json_block(base)}\n"
-    )
+    if engine in {"qwen", "opencode", "dsh"}:
+        return (
+            "远程 MCP（推荐，不需要本机有本项目源码），写进 "
+            f"`{meta['config_path']}`：\n\n{_json_block(base)}\n"
+        )
+    return f"把下面配置填进 {meta['config_path']}：\n\n{_json_block(base)}\n"
 
 
 def render_install_md(base: str, engine: Engine = "claude") -> str:

@@ -23,11 +23,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.agent.api.listener_routes import router as listener_router
+from app.agent.api.mcp_http import McpPathMiddleware
+from app.agent.api.mcp_http import app as mcp_app
+from app.agent.api.mcp_http import lifespan as mcp_lifespan
 from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.competition.api.admin_routes import router as admin_contest_router
 from app.competition.api.routes import router as competition_router
+from app.competition.application.contests import ScanContestBusts
+from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
+from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.core.middleware import TraceMiddleware
 from app.identity.api.admin_routes import router as admin_router
@@ -51,6 +58,7 @@ from app.shared.net import edge
 from app.system.api.routes import router as system_router
 from app.system.application.pulse import PulseEngine
 from app.system.application.scheduler import DataScheduler
+from app.trading.api.admin_account_routes import router as admin_account_router
 from app.trading.api.binding_routes import router as binding_router
 from app.trading.api.routes import router as trading_router
 from app.trading.application.mandate import record_day_start_equity
@@ -157,8 +165,20 @@ async def lifespan(app: FastAPI):
             return (await expire_open_orders(repo, settings)).to_dict()
 
     scheduler.add_daily_job("order-expiry", time(15, 5), _expire_orders)
+
+    # 爆仓巡检：收盘后按榜单同一口径标出局并发 contest.eliminated（不强平、不禁单）
+    async def _scan_contest_busts() -> dict:
+        async with session_scope() as session:
+            return await ScanContestBusts(
+                SqlContestRepository(session),
+                SqlAgentDirectory(),
+                TradingAccountAdapter(settings, trading.market),
+            ).execute()
+
+    scheduler.add_daily_job("contest-bust-scan", time(15, 35), _scan_contest_busts)
     try:
-        yield
+        async with mcp_lifespan(app):
+            yield
     finally:
         await trading.stop()
         await scheduler.stop()
@@ -169,6 +189,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(TraceMiddleware)
+app.add_middleware(McpPathMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
@@ -204,6 +225,10 @@ app.include_router(agent_router)
 app.include_router(rooms_router)
 app.include_router(listener_router)
 app.include_router(competition_router)
+app.include_router(admin_contest_router)
+app.include_router(admin_account_router)
+# 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
+app.mount("/mcp", mcp_app)
 
 
 @app.get("/health", tags=["system"])

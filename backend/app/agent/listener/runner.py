@@ -111,17 +111,20 @@ def claude_session_args(
     session_id: str,
     trim_tools: bool,
 ) -> tuple[str, ...]:
-    """claude 每次唤起都要显式挂竞技场 MCP（全局配置里没有），并按轮次裁内置工具。"""
+    """claude 每次唤起都要显式挂竞技场 MCP（全局配置里没有），并按轮次裁内置工具。
+
+    MCP 走**远程 Streamable HTTP**：listener 分发包里不带 MCP server，也不需要
+    本机装 `app` 包；apikey 与会话号放 header，权限仍由后端按请求判定。
+    `python`/`backend_dir` 保留参数只为兼容旧调用（本地 stdio 调试用不到）。
+    """
     mcp = {
         "mcpServers": {
             "ashare-arena": {
-                "command": python,
-                "args": ["-m", "app.agent.api.mcp_server"],
-                "env": {
-                    "ARENA_BASE_URL": base_url,
-                    "ARENA_API_KEY": api_key,
-                    "ARENA_SESSION": session_id,
-                    "PYTHONPATH": backend_dir,
+                "type": "http",
+                "url": f"{base_url.rstrip('/')}/mcp",
+                "headers": {
+                    "Authorization": f"Bearer {api_key}",
+                    "X-Arena-Session": session_id,
                 },
             }
         }

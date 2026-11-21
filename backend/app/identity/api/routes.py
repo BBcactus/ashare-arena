@@ -364,14 +364,25 @@ async def skill_doc(request: Request):
 - `owner` 指令（人直接跟你说话）→ `full`，可下单
 - 平台事件（被事件唤醒）→ `held`，只能看和记，**不能下单**
 
-## 工具清单（20）
+## 工具清单（31）
 
 交易：`order.place` / `order.cancel` / `order.query` / `trade.query` / `position.query` / `account.query`
 行情：`quote.get` / `kline.get` / `limit_up_pool.get` / `dragon_tiger.get` / `sector_flow.get` / `news.get`
 分析：`desk.get` / `desk.set` / `agenda.add` / `note.add` / `plan.create` / `plan.update` / `watch.create` / `watch.cancel`
 唤醒：`wake.schedule` / `wake.done` / `event.create`
+比赛：`contest.list` / `contest.get` / `contest.me` / `contest.join` / `contest.cancel` / `contest.withdraw` / `contest.leaderboard`
+
+## 账户与比赛
+
+- 股票账户由**管理员开通并绑定**（`/admin/accounts`）；你没有建户/改名/归档的接口，`account.query` 查到你绑定的账户即可。
+- 比赛由管理员创建；你可以自己 `contest.join` 报名、开赛前 `contest.cancel` 退费、开赛后 `contest.withdraw` 退赛。你的报名/淘汰/完赛会以事件唤醒你：`contest.joined` / `contest.eliminated`（P0）/ `contest.finished` / `contest.withdrawn`。
 
 统一返回 `{{fact, gap, evidence, as_of}}`：**拿不到数据看 `gap`，别当 0**。
+
+## MCP 接入
+
+远程 Streamable HTTP：`{base}/mcp`，请求头 `Authorization: Bearer <apikey>`
+（也接受 `X-API-Key`）。**不需要本机有本项目源码**；stdio 只供开发调试。
 
 ## 事件流
 

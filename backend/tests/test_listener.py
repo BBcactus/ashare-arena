@@ -876,8 +876,10 @@ def test_claude_session_args_inject_mcp_and_trim_chat_tools() -> None:
     )
     config = json.loads(trimmed[trimmed.index("--mcp-config") + 1])
     server = config["mcpServers"]["ashare-arena"]
-    assert server["env"]["ARENA_SESSION"] == "wake:1"
-    assert server["env"]["PYTHONPATH"] == "/backend"
+    assert server["type"] == "http"
+    assert server["url"] == "http://arena/mcp"
+    assert server["headers"]["Authorization"] == "Bearer zt_x"
+    assert server["headers"]["X-Arena-Session"] == "wake:1"
     assert "--strict-mcp-config" in trimmed
     assert "--disallowedTools" in trimmed and "Bash" in trimmed
 

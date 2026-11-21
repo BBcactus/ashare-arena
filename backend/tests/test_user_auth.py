@@ -300,10 +300,11 @@ def test_connect_info_points_at_the_documented_endpoints() -> None:
     assert urls["skill_md"] == "http://127.0.0.1:8700/api/v1/skill.md"
     assert urls["stream"].endswith("/agent/events/stream?agent_id=3")
 
-    env = info["mcp_config"]["mcpServers"]["ashare-arena"]["env"]  # type: ignore[index]
-    assert env["ARENA_BASE_URL"] == "http://127.0.0.1:8700"
+    server = info["mcp_config"]["mcpServers"]["ashare-arena"]  # type: ignore[index]
+    assert server["type"] == "http"
+    assert server["url"] == "http://127.0.0.1:8700/mcp"
     # 明文 apikey 只会出现在签发响应里，模板里永远是占位符
-    assert env["ARENA_API_KEY"] == APIKEY_PLACEHOLDER
+    assert server["headers"]["Authorization"] == f"Bearer {APIKEY_PLACEHOLDER}"
 
 
 def test_onboarding_prompt_with_code_carries_the_exchange_command() -> None:
@@ -325,4 +326,5 @@ def test_onboarding_prompt_without_code_mentions_manual_key() -> None:
 
 def test_mcp_config_accepts_a_real_key_for_the_paste_ready_case() -> None:
     cfg = mcp_config("http://h", apikey="zt_live")
-    assert cfg["mcpServers"]["ashare-arena"]["env"]["ARENA_API_KEY"] == "zt_live"  # type: ignore[index]
+    server = cfg["mcpServers"]["ashare-arena"]  # type: ignore[index]
+    assert server["headers"]["Authorization"] == "Bearer zt_live"
