@@ -155,13 +155,18 @@ class ChatMessage:
 
 
 class ConversationEventKind(StrEnum):
-    """turn 事件流的四类载荷（+ reset）：SSE 只回放这些。"""
+    """turn 事件流的载荷：SSE 只回放这些。
+
+    `cancel` 是**用户侧**请求（服务端写），listener 轮询到它就去杀 CLI；
+    它不是终态——终态仍是 listener 回的 `error`（用户中断）。
+    """
 
     DELTA = "delta"  # 增量文本
     PROGRESS = "progress"  # 过程提示（工具调用、等待）
     DONE = "done"  # 本轮终态（服务端据此物化 agent 气泡）
     ERROR = "error"  # 本轮失败
     RESET = "reset"  # 覆盖已流式输出的内容（前端重绘全文）
+    CANCEL = "cancel"  # 用户请求中断（等 listener 确认）
 
 
 @dataclass(frozen=True, slots=True)

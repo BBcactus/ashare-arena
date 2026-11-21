@@ -22,6 +22,7 @@ import {
   useAgentActivity,
   useAgentChat,
   useAgentMe,
+  useCancelTurn,
   useTurnStream,
 } from "@/lib/agent-queries";
 import { ErrorState } from "@/components/market/data-state";
@@ -100,6 +101,7 @@ export function ChatPage() {
   );
   const chat = useAgentChat(200);
   const stream = useTurnStream(chat.activeBatchId);
+  const cancelTurn = useCancelTurn();
   const activity = useAgentActivity(50);
   const [draft, setDraft] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -168,6 +170,10 @@ export function ChatPage() {
               activeBatchId={chat.activeBatchId}
               onRetry={chat.retry}
               retrying={chat.sending}
+              cancelling={cancelTurn.isPending}
+              onCancel={() => {
+                if (chat.activeBatchId) cancelTurn.mutate(chat.activeBatchId);
+              }}
             />
           )}
         </TabsContent>

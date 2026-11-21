@@ -17,6 +17,9 @@ export interface AgentChatProps {
   activeBatchId: string | null;
   onRetry: (clientMessageId: string) => void;
   retrying?: boolean;
+  /** 用户中断当前轮 */
+  onCancel?: () => void;
+  cancelling?: boolean;
 }
 
 /** 对话列表：服务端历史 + 乐观消息 + 本轮实时事件流（自动滚底）。 */
@@ -27,6 +30,8 @@ export function AgentChat({
   activeBatchId,
   onRetry,
   retrying = false,
+  onCancel,
+  cancelling = false,
 }: AgentChatProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -78,7 +83,13 @@ export function AgentChat({
           onRetry={() => onRetry(turn.clientMessageId)}
         />
       ))}
-      {showStream ? <StreamingBubble stream={stream} /> : null}
+      {showStream ? (
+        <StreamingBubble
+          stream={stream}
+          onCancel={onCancel}
+          cancelling={cancelling}
+        />
+      ) : null}
       <div ref={bottomRef} />
     </div>
   );

@@ -114,6 +114,54 @@ class ListTurnEvents:
         }
 
 
+class RequestTurnCancel:
+    """用户点「中断」：往该 batch 写一条 `cancel` 事件（幂等），listener 轮询到就杀 CLI。
+
+    写事件而不是直接杀进程，是因为平台不知道 CLI 在本机哪个进程里；
+    事件流是唯一双向通道（`docs/agent-lifecycle.md` §S2）。
+    """
+
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(self, *, agent_id: int, batch_id: str) -> dict:
+        if not batch_id.strip():
+            raise InvalidArgument("batch_id 不能为空")
+        conversation = await self.conversations.get_or_create_conversation(agent_id=agent_id)
+        if await self.conversations.has_terminal_event(
+            conversation_id=conversation.id, batch_id=batch_id
+        ):
+            # 已经结束的轮次没有可中断的东西——幂等返回，前端刷新状态即可
+            return {"batch_id": batch_id, "cancelled": False, "reason": "finished"}
+        stored = await self.conversations.append_events(
+            conversation_id=conversation.id,
+            batch_id=batch_id,
+            events=[(ConversationEventKind.CANCEL, {"message": "用户请求中断"}, f"{batch_id}:cancel")],
+        )
+        return {
+            "batch_id": batch_id,
+            "cancelled": bool(stored),
+            # 重复点：事件已存在（source_event_id 幂等），listener 仍会看到
+            "reason": "already_requested" if not stored else "requested",
+        }
+
+
+class GetTurnCancel:
+    """listener 轮询：本轮是否被用户要求中断（每次开跑/流式中定时问）。"""
+
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(self, *, agent_id: int, batch_id: str) -> dict:
+        conversation = await self.conversations.get_or_create_conversation(agent_id=agent_id)
+        cancelled = await self.conversations.has_event_kind(
+            conversation_id=conversation.id,
+            batch_id=batch_id,
+            kind=ConversationEventKind.CANCEL,
+        )
+        return {"batch_id": batch_id, "cancelled": cancelled}
+
+
 class GetCliSession:
     """读该 agent 在某个 CLI 上的会话号（listener 每轮开跑前问一次）。"""
 

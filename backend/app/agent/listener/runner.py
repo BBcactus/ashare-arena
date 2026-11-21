@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import sys
@@ -19,12 +20,16 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
+
 #: 一次 run 的默认上限（15 分钟；超过由平台 5 分钟无心跳代关，见 agent-bridge §5）
 DEFAULT_RUN_TIMEOUT_SECONDS = 900
 #: asyncio 子进程流的单行上限：claude 会把整段工具结果塞进一行 JSON，
 #: 默认 64 KiB 会抛 `ValueError: Separator is found, but chunk is longer than limit`，
 #: 进程没人 kill 就永久挂住（wake 113/123/124/134/135/136 的根因）。
 STREAM_LIMIT_BYTES = 32 * 1024 * 1024
+#: 中断轮询间隔：1s 够快（用户感知），又不会把平台打满
+CANCEL_POLL_SECONDS = 1.0
 #: 对话轮（human 指令）等不起 15 分钟：CLI 挂住要尽快失败并让前端可重试
 CHAT_RUN_TIMEOUT_SECONDS = float(os.environ.get("ARENA_CHAT_RUN_TIMEOUT", "240"))
 
@@ -146,6 +151,8 @@ class RunResult:
     stderr: str
     duration_s: float
     timed_out: bool = False
+    #: 用户点了「中断」而主动杀掉（与超时区分：这是预期内的收尾，不是故障）
+    cancelled: bool = False
     #: 首条可显示增量距进程启动的秒数（None = 全程没吐字）
     first_output_s: float | None = None
     #: CLI 报出的会话号（claude session_id / codex thread id），供下轮续用
@@ -155,7 +162,7 @@ class RunResult:
 
     @property
     def ok(self) -> bool:
-        return self.exit_code == 0 and not self.timed_out
+        return self.exit_code == 0 and not self.timed_out and not self.cancelled
 
     def summary(self, limit: int = 400) -> str:
         """给 wake.done 的一句话产出摘要（stdout 尾巴优先）。"""
@@ -167,19 +174,36 @@ class RunResult:
 
 
 async def _kill_tree(process: asyncio.subprocess.Process) -> None:
-    """杀整个进程树：Windows 上 `claude.exe` 只是垫片，只 kill 它会留下 MCP 子进程。"""
+    """杀整个进程树：Windows 上 `claude` 是 `.cmd` 垫片 + `claude.exe` + MCP 子进程。
+
+    **必须 await taskkill**：只 spawn 不等，任务可能在事件循环收尾时还没跑完，
+    留下孤儿 `claude.exe` 继续往继承的管道里写——`pump_stdout` 读不到 EOF，
+    这一轮就永远挂住（wake 142 的中断无效就是这个）。
+    """
     if os.name == "nt" and process.pid:
         try:
-            await asyncio.create_subprocess_exec(
-                "taskkill", "/PID", str(process.pid), "/T", "/F",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/PID",
+                str(process.pid),
+                "/T",
+                "/F",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
-        except OSError:
-            pass
+            out, err = await killer.communicate()
+            logger.debug(
+                "taskkill pid=%s rc=%s %s%s",
+                process.pid,
+                killer.returncode,
+                out.decode("gbk", "replace").strip(),
+                err.decode("gbk", "replace").strip(),
+            )
+        except OSError as exc:
+            logger.warning("taskkill 失败（pid=%s）：%s", process.pid, exc)
     try:
         process.kill()
-    except ProcessLookupError:
+    except (ProcessLookupError, OSError):
         pass
 
 
@@ -242,6 +266,7 @@ async def run_cli_streaming(
     on_line: Callable[[str], Awaitable[None]] | None = None,
     on_progress: Callable[[str], Awaitable[None]] | None = None,
     on_session: Callable[[str], Awaitable[None]] | None = None,
+    cancel_check: Callable[[], Awaitable[bool]] | None = None,
 ) -> RunResult:
     """同 `run_cli`，但逐行把 stdout 解析成增量/进度交给回调。
 
@@ -249,6 +274,7 @@ async def run_cli_streaming(
     - `on_line`：可显示文本增量；
     - `on_progress`：过程提示（工具调用 / 状态）；
     - `on_session`：CLI 报出的会话号（落库供下一轮 resume）；
+    - `cancel_check`：每秒问一次「用户是否要求中断」，是就杀进程树；
     - stderr 边跑边排空（否则 verbose 输出会把管道写满卡死进程），逐行转进度。
     """
     started = time.monotonic()
@@ -257,6 +283,7 @@ async def run_cli_streaming(
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
     first_output_s: float | None = None
+    cancelled = False
     parser = StreamParser(preset.parser)
 
     try:
@@ -305,6 +332,28 @@ async def run_cli_streaming(
             if hint and on_progress is not None:
                 await on_progress(hint)
 
+    async def watch_cancel() -> None:
+        nonlocal cancelled
+        while True:
+            await asyncio.sleep(CANCEL_POLL_SECONDS)
+            try:
+                requested = cancel_check is not None and await cancel_check()
+            except Exception as exc:  # noqa: BLE001 - 查询失败不该杀进程，下一拍再试
+                logger.debug("中断轮询失败：%s", exc)
+                requested = False
+            if not requested:
+                continue
+            cancelled = True
+            await _kill_tree(process)
+            # 给管道一点收尾时间；还没退出说明有孤儿进程继承了管道，再补一刀
+            try:
+                await asyncio.wait_for(asyncio.shield(process.wait()), timeout=5)
+            except TimeoutError:
+                logger.error("中断后进程仍未退出（pid=%s），再杀一次", process.pid)
+                await _kill_tree(process)
+            return
+
+    watcher = asyncio.create_task(watch_cancel()) if cancel_check is not None else None
     try:
         assert process.stdin is not None
         process.stdin.write(prompt.encode("utf-8"))
@@ -319,8 +368,12 @@ async def run_cli_streaming(
         timed_out = True
         # 管道要排空，否则 kill 后 read 会挂住
         await asyncio.gather(pump_stdout(), pump_stderr(), return_exceptions=True)
+    finally:
+        if watcher is not None:
+            watcher.cancel()
     return RunResult(
         exit_code=process.returncode or 0,
+        cancelled=cancelled,
         stdout="".join(stdout_chunks),
         stderr="".join(stderr_chunks),
         duration_s=time.monotonic() - started,

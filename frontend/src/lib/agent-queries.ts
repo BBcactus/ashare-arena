@@ -188,8 +188,16 @@ export function useAgentChat(limit = 200) {
 export interface TurnStreamState {
   text: string;
   progress: string | null;
-  status: "idle" | "streaming" | "done" | "error";
+  status: "idle" | "streaming" | "cancelling" | "done" | "error";
   error: string | null;
+  /** 用户已点中断、等 listener 收尾（UI 别让人重复点） */
+  cancelRequested: boolean;
+  /** 本轮开跑时间戳（ms）：状态条显示已等待多久 */
+  startedAt: number | null;
+  /** 最近一次收到事件的时刻（ms）：判定「卡住」用 */
+  lastEventAt: number | null;
+  /** listener 确认是用户中断（不是故障），重试用「已中断」措辞 */
+  cancelled: boolean;
 }
 
 const IDLE_TURN: TurnStreamState = {
@@ -197,6 +205,10 @@ const IDLE_TURN: TurnStreamState = {
   progress: null,
   status: "idle",
   error: null,
+  cancelRequested: false,
+  startedAt: null,
+  lastEventAt: null,
+  cancelled: false,
 };
 
 /** 订阅一轮对话的 turn 事件（reset/delta/progress/done/error）。 */
@@ -210,31 +222,60 @@ export function useTurnStream(batchId: string | null): TurnStreamState {
       return;
     }
     const controller = new AbortController();
-    setState({ text: "", progress: null, status: "streaming", error: null });
+    const startedAt = Date.now();
+    setState({
+      ...IDLE_TURN,
+      status: "streaming",
+      startedAt,
+      lastEventAt: startedAt,
+    });
 
     void streamTurnEvents(batchId, {
       signal: controller.signal,
       onEvent: (event) => {
         setState((prev) => {
+          const at = Date.now();
           switch (event.kind) {
             case "reset":
-              return { ...prev, text: "", progress: null, status: "streaming" };
+              return {
+                ...prev,
+                text: "",
+                progress: null,
+                status: prev.cancelRequested ? "cancelling" : "streaming",
+                lastEventAt: at,
+              };
             case "delta":
               return {
                 ...prev,
                 text: prev.text + String(event.payload.text ?? ""),
+                lastEventAt: at,
               };
             case "progress":
               return {
                 ...prev,
                 progress: String(event.payload.message ?? ""),
+                lastEventAt: at,
+              };
+            case "cancel":
+              return {
+                ...prev,
+                progress: "正在中断…",
+                status: "cancelling",
+                cancelRequested: true,
+                lastEventAt: at,
               };
             case "done": {
               const final =
                 typeof event.payload.text === "string" && event.payload.text
                   ? event.payload.text
                   : prev.text;
-              return { ...prev, text: final, progress: null, status: "done" };
+              return {
+                ...prev,
+                text: final,
+                progress: null,
+                status: "done",
+                lastEventAt: at,
+              };
             }
             case "error":
               return {
@@ -242,6 +283,8 @@ export function useTurnStream(batchId: string | null): TurnStreamState {
                 progress: null,
                 status: "error",
                 error: String(event.payload.message ?? "执行失败"),
+                cancelled: Boolean(event.payload.cancelled),
+                lastEventAt: at,
               };
             default:
               return prev;
@@ -264,6 +307,22 @@ export function useTurnStream(batchId: string | null): TurnStreamState {
   }, [batchId, qc]);
 
   return state;
+}
+
+/** 用户中断当前轮：写一条 cancel 事件，listener 轮询到后杀 CLI 并落终态。 */
+export function useCancelTurn() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (batchId: string) =>
+      apiPost<ToolResult<{ batch_id: string; cancelled: boolean; reason: string }>>(
+        `/turns/${encodeURIComponent(batchId)}/cancel`,
+        {}
+      ),
+    onSuccess: () => {
+      // 事件流会把 cancel 推回来；顺手刷新一轮确保状态同步
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+    },
+  });
 }
 
 /** 自选清单（source 省略 = 用户 + agent 全部）。 */

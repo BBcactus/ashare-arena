@@ -9,7 +9,12 @@ from __future__ import annotations
 from datetime import datetime
 
 from app.agent.application.chat import SendDirective, batch_id_for
-from app.agent.application.turns import AppendTurnEvents, ListTurnEvents
+from app.agent.application.turns import (
+    AppendTurnEvents,
+    GetTurnCancel,
+    ListTurnEvents,
+    RequestTurnCancel,
+)
 from app.agent.domain.models import (
     AgentConversation,
     ChatMessage,
@@ -161,6 +166,16 @@ class FakeConversationRepo:
             self.cli_sessions[key] = session_id
         else:
             self.cli_sessions.pop(key, None)
+
+    async def has_event_kind(
+        self, *, conversation_id: int, batch_id: str, kind: ConversationEventKind | str
+    ) -> bool:
+        return any(
+            e.conversation_id == conversation_id
+            and e.batch_id == batch_id
+            and e.kind == ConversationEventKind(str(kind))
+            for e in self.events
+        )
 
     async def has_terminal_event(self, *, conversation_id: int, batch_id: str) -> bool:
         return any(
@@ -323,3 +338,44 @@ async def test_cli_session_roundtrip_per_agent_and_cli() -> None:
     await setter.execute(agent_id=1, cli="claude", session_id="")
     assert (await getter.execute(agent_id=1, cli="claude"))["session_id"] == ""
     assert (await getter.execute(agent_id=1, cli="codex"))["session_id"] == "sid-b"
+
+
+async def test_cancel_writes_single_cancel_event_and_is_idempotent() -> None:
+    repo = FakeConversationRepo()
+    use_case = RequestTurnCancel(repo)  # type: ignore[arg-type]
+
+    first = await use_case.execute(agent_id=1, batch_id="turn-c1")
+    second = await use_case.execute(agent_id=1, batch_id="turn-c1")
+
+    assert first == {"batch_id": "turn-c1", "cancelled": True, "reason": "requested"}
+    # 重复点：source_event_id 幂等，不会写第二条
+    assert second["cancelled"] is False
+    assert second["reason"] == "already_requested"
+    assert [e.kind for e in repo.events] == [ConversationEventKind.CANCEL]
+
+
+async def test_cancel_after_done_is_noop() -> None:
+    repo = FakeConversationRepo()
+    await AppendTurnEvents(repo, FakeChatRepo()).execute(  # type: ignore[arg-type]
+        agent_id=1,
+        batch_id="turn-c2",
+        events=[(ConversationEventKind.DONE, {"text": "答完了"}, "run:done1")],
+    )
+
+    fact = await RequestTurnCancel(repo).execute(agent_id=1, batch_id="turn-c2")  # type: ignore[arg-type]
+
+    assert fact["cancelled"] is False
+    assert fact["reason"] == "finished"
+    assert ConversationEventKind.CANCEL not in [e.kind for e in repo.events]
+
+
+async def test_get_turn_cancel_reflects_request() -> None:
+    repo = FakeConversationRepo()
+    check = GetTurnCancel(repo)  # type: ignore[arg-type]
+    assert (await check.execute(agent_id=1, batch_id="turn-c3"))["cancelled"] is False
+
+    await RequestTurnCancel(repo).execute(agent_id=1, batch_id="turn-c3")  # type: ignore[arg-type]
+
+    assert (await check.execute(agent_id=1, batch_id="turn-c3"))["cancelled"] is True
+    # 别的 batch 不受影响
+    assert (await check.execute(agent_id=1, batch_id="turn-c4"))["cancelled"] is False

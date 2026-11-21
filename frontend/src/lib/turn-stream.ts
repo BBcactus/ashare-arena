@@ -13,6 +13,8 @@ export type TurnEventKind =
   | "progress"
   | "done"
   | "error"
+  /** 用户请求中断（服务端写）：UI 立刻变「正在中断」，等 listener 落 error 终态 */
+  | "cancel"
   | "end";
 
 export interface TurnStreamEvent {
@@ -50,7 +52,17 @@ function parseChunk(chunk: string): TurnStreamEvent | null {
   let payload: Record<string, unknown> = {};
   if (data.length > 0) {
     try {
-      payload = JSON.parse(data.join("\n")) as Record<string, unknown>;
+      const body = JSON.parse(data.join("\n")) as Record<string, unknown>;
+      // 服务端 data 是信封 {sequence, kind, payload, source_event_id, created_at}，
+      // 业务字段在 body.payload 里；信封缺 payload（如 `end` 的 `{}`）时退化成空对象。
+      const inner = body.payload;
+      payload =
+        inner && typeof inner === "object"
+          ? (inner as Record<string, unknown>)
+          : body;
+      if (sequence === null && typeof body.sequence === "number") {
+        sequence = body.sequence;
+      }
     } catch {
       payload = {};
     }

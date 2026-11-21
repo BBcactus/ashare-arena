@@ -699,6 +699,20 @@ class SqlConversationRepository:
                 buf = str(event.payload.get("text") or "")
         return buf
 
+    async def has_event_kind(
+        self, *, conversation_id: int, batch_id: str, kind: ConversationEventKind | str
+    ) -> bool:
+        stmt = (
+            select(EventRow.id)
+            .where(
+                EventRow.conversation_id == conversation_id,
+                EventRow.batch_id == batch_id,
+                EventRow.kind == str(kind),
+            )
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).first() is not None
+
     async def has_terminal_event(self, *, conversation_id: int, batch_id: str) -> bool:
         stmt = (
             select(EventRow.id)

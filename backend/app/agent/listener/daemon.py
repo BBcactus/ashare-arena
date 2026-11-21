@@ -380,6 +380,10 @@ class Listener:
             if writer is not None:
                 await writer.progress(message)
 
+        async def cancel_requested() -> bool:
+            # 用户点「中断」→ 平台写 cancel 事件 → 这里轮询到就杀进程树
+            return bool(batch_id) and await self.client.turn_cancel_requested(batch_id)
+
         # 续用上一轮 CLI 会话（优化项 C）：只补增量 prompt，不重灌四段上下文
         resume_id = await self.client.cli_session(cli) if preset.resume else ""
         attempt = 0
@@ -414,9 +418,15 @@ class Listener:
                 command=command,
                 on_line=on_line,
                 on_progress=on_progress,
+                cancel_check=cancel_requested if writer is not None else None,
             )
-            if resumed_command and attempt == 0 and (
-                not result.ok or not result.stdout.strip()
+            # 用户中断/超时不是「会话过期」，别重跑（重跑会立刻又被杀，白烧一次）
+            if (
+                resumed_command
+                and attempt == 0
+                and not result.cancelled
+                and not result.timed_out
+                and (not result.ok or not result.stdout.strip())
             ):
                 # 会话过期/换机：清掉会话号，退回全量 prompt 再跑一次
                 logger.warning(
@@ -433,7 +443,8 @@ class Listener:
                 continue
             break
 
-        if result.session_id:
+        if result.session_id and not result.cancelled:
+            # 中断的会话号不值得续用（下次还是新的一轮）
             await self.client.set_cli_session(cli, result.session_id)
         (run_dir / ("stdout.log" if attempt == 0 else f"stdout.retry{attempt}.log")).write_text(
             result.stdout, encoding="utf-8"
@@ -458,7 +469,16 @@ class Listener:
 
         if writer is not None:
             text = "".join(streamed).strip() or result.stdout.strip()
-            if result.timed_out:
+            if result.cancelled:
+                # 用户主动中断：已流出的半截内容保留（前端标「已中断」可重试）
+                await writer.error(
+                    "已中断（用户取消）",
+                    cancelled=True,
+                    exit_code=result.exit_code,
+                    duration_s=round(result.duration_s, 1),
+                    timing=timing,
+                )
+            elif result.timed_out:
                 # 挂住的轮次不能当正常产出：落 error，前端显示可重试
                 await writer.error(
                     f"CLI 超时（{run_timeout:.0f}s 无输出），已中止本轮",

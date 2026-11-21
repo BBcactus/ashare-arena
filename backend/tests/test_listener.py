@@ -259,7 +259,7 @@ async def test_run_session_uses_turn_events_when_batch_present(
 
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
-        on_progress=None, on_session=None,
+        on_progress=None, on_session=None, cancel_check=None,
     ):
         if on_line is not None:
             await on_line("PO")
@@ -308,7 +308,7 @@ async def test_run_session_falls_back_to_legacy_without_batch(
 
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
-        on_progress=None, on_session=None,
+        on_progress=None, on_session=None, cancel_check=None,
     ):
         return RunResult(exit_code=0, stdout="旧路径", stderr="", duration_s=0.1, timed_out=False)
 
@@ -435,7 +435,7 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
 
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
-        on_progress=None, on_session=None,
+        on_progress=None, on_session=None, cancel_check=None,
     ):
         seen["command"] = command
         seen["prompt"] = prompt
@@ -488,7 +488,7 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
 
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
-        on_progress=None, on_session=None,
+        on_progress=None, on_session=None, cancel_check=None,
     ):
         prompts.append(prompt)
         commands.append(command)
@@ -528,6 +528,53 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     assert client.session_writes == ["", "sid-2"]
     assert client.kinds().count("reset") == 2  # 重跑前 reset，覆盖半截内容
     assert client.batches[-1][1]["payload"]["text"] == "重跑成功"
+
+
+async def test_run_session_cancel_writes_error_without_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """用户中断：不重跑全量 prompt（重跑会立刻又被杀），只落 error 终态。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    commands: list[object] = []
+
+    async def fake_run(
+        preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
+        on_progress=None, on_session=None, cancel_check=None,
+    ):
+        assert cancel_check is not None  # 有 batch 就必须能中断
+        commands.append(command)
+        return RunResult(
+            exit_code=1, stdout="半截回答", stderr="killed",
+            duration_s=3.0, timed_out=False, cancelled=True,
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    client.session_id = "sid-alive"
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-c3"}), {}, [], [])
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    await listener._run_session(
+        {"session_id": "wake:94", "agent_id": 7, "event_payload": {"batch_id": "turn-c3"}}
+    )
+
+    assert len(commands) == 1  # 没有重跑
+    assert client.kinds()[-1] == "error"
+    payload = client.batches[-1][1]["payload"]
+    assert payload["cancelled"] is True
+    assert "中断" in payload["message"]
+    # 中断的会话号不写回（下一轮重开）
+    assert client.session_writes == []
 
 
 def test_resolve_command_keeps_absolute_and_unknown_paths() -> None:

@@ -1,4 +1,5 @@
-import { AlertTriangle, Bot, RotateCcw, User } from "lucide-react";
+import { useEffect, useState } from "react";
+import { AlertTriangle, Bot, RotateCcw, Square, User } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Markdown } from "@/components/ui/markdown";
@@ -130,21 +131,97 @@ export function MessageBubble({
   );
 }
 
+/** 静默多久算「卡住」：先提示，再建议中断（避免无限等待） */
+const STALL_WARN_SECONDS = 30;
+const STALL_ALERT_SECONDS = 90;
+
+function formatElapsed(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const min = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest ? `${min}m${rest}s` : `${min}m`;
+}
+
+export interface StreamingBubbleProps {
+  stream: TurnStreamState;
+  /** 用户中断：写 cancel 事件，listener 会杀 CLI */
+  onCancel?: () => void;
+  cancelling?: boolean;
+}
+
 /** 正在输出中的 agent 气泡（事件流 delta 拼接，还没有服务端消息 id）。 */
-export function StreamingBubble({ stream }: { stream: TurnStreamState }) {
+export function StreamingBubble({
+  stream,
+  onCancel,
+  cancelling = false,
+}: StreamingBubbleProps) {
   const hasText = stream.text.trim().length > 0;
   const failed = stream.status === "error";
+  const running =
+    stream.status === "streaming" || stream.status === "cancelling";
+
+  // 每秒重绘：等待时长 / 静默提醒都得靠时间流逝触发
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
+  const elapsed = stream.startedAt
+    ? Math.max(0, Math.round((now - stream.startedAt) / 1000))
+    : 0;
+  const idle = stream.lastEventAt
+    ? Math.max(0, Math.round((now - stream.lastEventAt) / 1000))
+    : 0;
+  const stalled = running && idle >= STALL_WARN_SECONDS;
+  const phase =
+    stream.status === "cancelling"
+      ? "正在中断…"
+      : hasText
+        ? "正在输出"
+        : (stream.progress ?? "思考中…");
 
   return (
     <div className="flex gap-2">
       <Avatar role="agent" />
       <div className="flex max-w-[85%] flex-col gap-1 sm:max-w-[75%]">
-        <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <span>{ROLE_LABEL.agent}</span>
-          {stream.status === "streaming" ? (
-            <span className="text-emerald-600">正在输出</span>
+          {running ? (
+            <span
+              className={cn(
+                stream.status === "cancelling"
+                  ? "text-amber-600"
+                  : "text-emerald-600"
+              )}
+            >
+              {phase}
+            </span>
           ) : null}
-          {failed ? <span className="text-destructive">失败</span> : null}
+          {running && elapsed > 0 ? (
+            <span className="tabular-nums">已等待 {formatElapsed(elapsed)}</span>
+          ) : null}
+          {stalled ? (
+            <span
+              className={cn(
+                "flex items-center gap-1",
+                idle >= STALL_ALERT_SECONDS
+                  ? "text-destructive"
+                  : "text-amber-600"
+              )}
+            >
+              <AlertTriangle className="size-3" />
+              {idle >= STALL_ALERT_SECONDS
+                ? `${formatElapsed(idle)} 无新输出，可能卡住`
+                : `${formatElapsed(idle)} 无新输出`}
+            </span>
+          ) : null}
+          {failed ? (
+            <span className="text-destructive">
+              {stream.cancelled ? "已中断" : "失败"}
+            </span>
+          ) : null}
         </div>
         <div
           className={cn(
@@ -160,20 +237,40 @@ export function StreamingBubble({ stream }: { stream: TurnStreamState }) {
               ) : null}
             </>
           ) : failed ? (
-            <p className="text-sm text-destructive">
-              {stream.error ?? "执行失败"}
-            </p>
+            <div className="flex flex-col gap-1.5">
+              <p className="text-sm text-destructive">
+                {stream.error ?? "执行失败"}
+              </p>
+              {stream.cancelled ? (
+                <p className="text-[11px] text-muted-foreground">
+                  本轮已按你的要求中断，可重新发送这条指令。
+                </p>
+              ) : null}
+            </div>
           ) : (
             <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
               <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
               <span className="size-1.5 animate-pulse rounded-full bg-emerald-500 [animation-delay:150ms]" />
               <span className="size-1.5 animate-pulse rounded-full bg-emerald-500 [animation-delay:300ms]" />
-              <span className="ml-1">
-                {stream.progress ?? "思考中…"}
-              </span>
+              <span className="ml-1">{stream.progress ?? "思考中…"}</span>
             </div>
           )}
         </div>
+        {running && onCancel ? (
+          <div className="flex items-center justify-end">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-6 gap-1 px-2 text-[11px]"
+              disabled={stream.cancelRequested || cancelling}
+              onClick={onCancel}
+            >
+              <Square className="size-3 fill-current" />
+              {stream.cancelRequested ? "正在中断" : "中断"}
+            </Button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

@@ -42,11 +42,12 @@
 |---|---|---|
 | `engine` | `TEXT NULL` | 这个配对码是发给哪个 CLI 的；兑换成功时写回 `agent.engine` |
 
-### 3.3 `turn` 状态（`agent_conversation`，加一列）
+### 3.3 `turn` 状态（事件推导，不加列）
 
-| 列 | 类型 | 说明 |
-|---|---|---|
-| `active_batch_id` | `TEXT NULL` | 当前正在跑的 batch；`cancel` 靠它定位 |
+中断**不新增列**：点「中断」时往 `agent_conversation_events` 写一条 `kind='cancel'`
+（`source_event_id = "{batch_id}:cancel"`，天然幂等），listener 轮询 `GET /turns/{batch}/cancel`
+看到就杀进程树，再落 `error` 终态。理由：平台不知道 CLI 跑在本机哪个进程里，
+事件流是唯一的双向通道；加一列 `active_batch_id` 反而要和事件流对时。
 
 状态机（由事件推导，不单独存）：
 
@@ -73,7 +74,7 @@ reset → (delta|progress)* → done | error | cancelled
 |---|---|---|---|---|
 | `agent.unbound` | 1 | listener（该 agent） | `{agent_id, engine, reason}` | `agent.unbound:{agent_id}:{as_of}` |
 | `agent.deleted` | 0 | listener（该 agent） | `{agent_id, name}` | `agent.deleted:{agent_id}` |
-| `turn.cancelled` | 2 | 前端（SSE） | `{batch_id, reason}` | — |
+| `turn.cancelled` | — | 前端（SSE） | 不是事件中枢的 event，而是 turn 事件流的第 6 类 `kind='cancel'`（见 §3.3） | — |
 
 ## 6. listener 侧行为
 
@@ -132,9 +133,25 @@ reset → (delta|progress)* → done | error | cancelled
 | 切片 | 内容 | 依赖 |
 |---|---|---|
 | **S1（本次）** | `engine` 绑定 + `PATCH`/`unbind`/`DELETE` + 事件 + listener 清理 + 前端管理卡 | — |
-| S2 | turn 状态与中断（`cancel` 端点 + 前端状态条/中断按钮 + `stalled` 判定） | S1 |
+| **S2（本次）** | turn 状态与中断（`cancel` 端点 + 前端状态条/中断按钮 + `stalled` 判定） | S1 |
 | S3 | 活动流分类 + 详情面板 + 关联链 | — |
 | S4 | 消息 `blocks` 协议 + `thinking`/`trade`/`quote` 三类卡片 | S2 |
 | S5 | 群聊房间 + `@` 唤醒 + 按引擎的 install 文档 | S1、S4 |
 
 > 每片都要：ruff + pytest + 前端 typecheck 过门闸，真机跑通再交付。
+
+## 9. 落地状态
+
+### S1 已完成
+
+- 迁移 `20261121_engine01`：`agent.engine` / `agent.engine_bound_at` / `pairing_code.engine`。
+- 应用层：`UpdateAgentProfile`（mandate 局部合并）/ `UnbindEngine` / `DeleteAgent`；`ExchangePairingCode` 换引擎先吊销旧 key。
+- 事件：`agent.unbound`(P1) / `agent.deleted`(P0)，listener 收到后清目录 + 停轮询。
+- 前端：`MyAgentsCard` 管理菜单（编辑 / 换引擎 / 解绑 / 删除）+ 引擎徽章 + `EditAgentDialog` / `BindEngineDialog` / `ConfirmAgentDialog`。
+
+### S2 已完成
+
+- 事件流第 6 类 `kind='cancel'`（`ConversationEventKind.CANCEL`），`has_event_kind` 仓储方法。
+- 端点：`POST /api/v1/turns/{batch_id}/cancel`（写事件 + 审计 `turn.cancel`，已结束的轮次幂等返回 `reason=finished`）、`GET /api/v1/turns/{batch_id}/cancel`（listener 只读轮询）。
+- listener：`run_cli_streaming(..., cancel_check=)` 每 1s（`CANCEL_POLL_SECONDS`）问平台，命中即 `_kill_tree`；`RunResult.cancelled=True` → `writer.error("已中断（用户取消）", cancelled=True)`，保留已流出的半截内容。
+- 前端：`TurnStreamState` 增 `cancelRequested / startedAt / lastEventAt / cancelled`，状态 `cancelling`；`StreamingBubble` 显示「已等待 12s」+ 静默 30s 提示 / 90s「可能卡住」+ `中断` 按钮（点了置灰「正在中断」）；`useCancelTurn(batchId)`。

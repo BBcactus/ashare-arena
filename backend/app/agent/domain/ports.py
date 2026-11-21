@@ -214,6 +214,12 @@ class ConversationRepositoryPort(Protocol):
         """按 sequence 拼接 delta（`reset` 覆盖已有内容），done 没带全文时兜底。"""
         ...
 
+    async def has_event_kind(
+        self, *, conversation_id: int, batch_id: str, kind: ConversationEventKind | str
+    ) -> bool:
+        """该 batch 里是否已有某一类事件（`cancel` 幂等 / 中断确认都靠它）。"""
+        ...
+
     async def has_terminal_event(self, *, conversation_id: int, batch_id: str) -> bool:
         """该 batch 是否已出现终态事件（done/error）：决定 SSE 能否收尾。"""
         ...

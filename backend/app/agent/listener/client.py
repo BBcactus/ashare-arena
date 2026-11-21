@@ -103,6 +103,19 @@ class ArenaClient:
             f"/turns/{quote(str(batch_id), safe='')}/events", {"events": events}
         )
 
+    async def turn_cancel_requested(self, batch_id: str) -> bool:
+        """本轮是否被用户要求中断（listener 流式中每秒问一次）。"""
+        try:
+            response = await self._shared().get(
+                self._url(f"/turns/{quote(str(batch_id), safe='')}/cancel"),
+                headers=self._headers,
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            return bool(fact.get("cancelled"))
+        except Exception:  # noqa: BLE001 - 查询失败当成「没要求中断」，下一拍再试
+            return False
+
     async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         response = await self._shared().post(
             self._url(path), json=body, headers=self._headers

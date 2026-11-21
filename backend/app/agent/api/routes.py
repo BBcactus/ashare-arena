@@ -18,7 +18,9 @@ from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirec
 from app.agent.application.turns import (
     AppendTurnEvents,
     GetCliSession,
+    GetTurnCancel,
     ListTurnEvents,
+    RequestTurnCancel,
     SetCliSession,
 )
 from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
@@ -776,6 +778,41 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
         )
         await session.commit()
     return ok(fact=fact, evidence="agent_conversation_events 已追加")
+
+
+@router.post("/turns/{batch_id}/cancel")
+async def cancel_turn(batch_id: str, identity: AgentIdentityDep):
+    """用户中断当前轮：写 `cancel` 事件，listener 轮询到后杀 CLI 并落 error 终态。"""
+    async with session_scope() as session:
+        agent_id = identity.agent.id
+        fact = await RequestTurnCancel(SqlConversationRepository(session)).execute(
+            agent_id=agent_id, batch_id=batch_id
+        )
+        if fact["cancelled"]:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="human",
+                    actor_id=str(agent_id),
+                    action="turn.cancel",
+                    subject_type="agent_conversation",
+                    subject_id=batch_id,
+                    result="success",
+                    detail={"batch_id": batch_id},
+                ),
+            )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_conversation_events 已写入 cancel")
+
+
+@router.get("/turns/{batch_id}/cancel")
+async def get_turn_cancel(batch_id: str, identity: AgentIdentityDep):
+    """listener 轮询：本轮是否被要求中断（只读，不产生事件）。"""
+    async with session_scope() as session:
+        fact = await GetTurnCancel(SqlConversationRepository(session)).execute(
+            agent_id=identity.agent.id, batch_id=batch_id
+        )
+    return ok(fact=fact, evidence="agent_conversation_events")
 
 
 @router.get("/turns/{batch_id}/events")
