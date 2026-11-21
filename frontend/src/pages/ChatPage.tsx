@@ -150,6 +150,7 @@ export function ChatPage() {
 
         <TabsContent
           value="chat"
+          data-chat-scroller
           className="mt-0 min-h-0 flex-1 overflow-y-auto data-[state=inactive]:hidden"
         >
           {chat.messages.isPending ? (

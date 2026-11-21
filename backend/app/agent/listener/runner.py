@@ -21,6 +21,12 @@ from pathlib import Path
 
 #: 一次 run 的默认上限（15 分钟；超过由平台 5 分钟无心跳代关，见 agent-bridge §5）
 DEFAULT_RUN_TIMEOUT_SECONDS = 900
+#: asyncio 子进程流的单行上限：claude 会把整段工具结果塞进一行 JSON，
+#: 默认 64 KiB 会抛 `ValueError: Separator is found, but chunk is longer than limit`，
+#: 进程没人 kill 就永久挂住（wake 113/123/124/134/135/136 的根因）。
+STREAM_LIMIT_BYTES = 32 * 1024 * 1024
+#: 对话轮（human 指令）等不起 15 分钟：CLI 挂住要尽快失败并让前端可重试
+CHAT_RUN_TIMEOUT_SECONDS = float(os.environ.get("ARENA_CHAT_RUN_TIMEOUT", "240"))
 
 #: 解析器类型：raw = 原样透传（逐行文本），claude = stream-json（含 partial messages）
 PARSER_RAW = "raw"
@@ -160,6 +166,23 @@ class RunResult:
         return text if len(text) <= limit else "…" + tail
 
 
+async def _kill_tree(process: asyncio.subprocess.Process) -> None:
+    """杀整个进程树：Windows 上 `claude.exe` 只是垫片，只 kill 它会留下 MCP 子进程。"""
+    if os.name == "nt" and process.pid:
+        try:
+            await asyncio.create_subprocess_exec(
+                "taskkill", "/PID", str(process.pid), "/T", "/F",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+
+
 async def run_cli(
     preset: CliPreset,
     prompt: str,
@@ -179,6 +202,7 @@ async def run_cli(
             stderr=asyncio.subprocess.PIPE,
             cwd=str(cwd),
             env=merged_env,
+            limit=STREAM_LIMIT_BYTES,
         )
     except FileNotFoundError as exc:
         return RunResult(
@@ -194,7 +218,7 @@ async def run_cli(
         )
         timed_out = False
     except TimeoutError:
-        process.kill()
+        await _kill_tree(process)
         stdout_b, stderr_b = await process.communicate()
         timed_out = True
 
@@ -243,6 +267,7 @@ async def run_cli_streaming(
             stderr=asyncio.subprocess.PIPE,
             cwd=str(cwd),
             env=merged_env,
+            limit=STREAM_LIMIT_BYTES,
         )
     except FileNotFoundError:
         return RunResult(exit_code=127, stdout="", stderr=f"命令不存在：{argv[0]}", duration_s=0.0)
@@ -290,7 +315,7 @@ async def run_cli_streaming(
         )
         timed_out = False
     except TimeoutError:
-        process.kill()
+        await _kill_tree(process)
         timed_out = True
         # 管道要排空，否则 kill 后 read 会挂住
         await asyncio.gather(pump_stdout(), pump_stderr(), return_exceptions=True)

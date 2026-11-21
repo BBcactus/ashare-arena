@@ -6,7 +6,7 @@ from pathlib import Path
 
 from app.agent.listener.daemon import FileLock
 from app.agent.listener.prompt import WakeContext, build_prompt
-from app.agent.listener.runner import PRESETS, CliPreset, run_cli
+from app.agent.listener.runner import PRESETS, CliPreset, run_cli, run_cli_streaming
 
 
 def _ctx(**kwargs) -> WakeContext:
@@ -82,6 +82,29 @@ async def test_run_cli_feeds_prompt_through_stdin(tmp_path: Path) -> None:
     assert result.ok
     assert "HELLO WAKE" in result.stdout
     assert result.summary().strip() == "HELLO WAKE"
+
+
+async def test_run_cli_streaming_handles_line_longer_than_64kib(tmp_path: Path) -> None:
+    """claude 把整段工具结果塞进一行 JSON；默认 64 KiB 行上限会抛 ValueError 并把进程挂死。"""
+    preset = CliPreset(
+        name="py",
+        command=(sys.executable, "-c", "print('x' * 200_000)"),
+    )
+    deltas: list[str] = []
+
+    result = await run_cli_streaming(
+        preset, "hi", cwd=tmp_path, timeout=30, on_line=_collect(deltas)
+    )
+
+    assert result.ok, result.stderr
+    assert len("".join(deltas)) >= 200_000  # 200k 个 x（行尾换行随平台）
+
+
+def _collect(sink: list[str]):
+    async def on_line(value: str) -> None:
+        sink.append(value)
+
+    return on_line
 
 
 async def test_run_cli_missing_command_is_not_fatal(tmp_path: Path) -> None:

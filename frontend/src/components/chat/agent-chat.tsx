@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { Bot } from "lucide-react";
 
 import {
@@ -39,8 +39,10 @@ export function AgentChat({
 
   const tailKey = `${items.length}:${pending.length}:${stream.text.length}:${stream.status}`;
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: "end" });
+  // 滚动的是外层 TabsContent（列表自己不再开第二个滚动容器，否则滚不到底）
+  useLayoutEffect(() => {
+    const scroller = bottomRef.current?.closest<HTMLElement>("[data-chat-scroller]");
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
   }, [tailKey]);
 
   if (items.length === 0 && pending.length === 0 && !showStream) {
@@ -56,7 +58,7 @@ export function AgentChat({
   }
 
   return (
-    <div className="flex flex-col gap-4 overflow-y-auto p-4">
+    <div className="flex flex-col gap-4 p-4">
       {items.map((message) => (
         <MessageBubble
           key={message.id}

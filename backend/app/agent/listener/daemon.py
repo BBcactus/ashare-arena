@@ -21,6 +21,7 @@ from typing import Any
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
 from app.agent.listener.runner import (
+    CHAT_RUN_TIMEOUT_SECONDS,
     PRESETS,
     CliPreset,
     claude_session_args,
@@ -361,12 +362,18 @@ class Listener:
             if writer is not None:
                 await writer.progress("续用上一轮会话" if command else "加载上下文")
             spawn_at = time.monotonic()
+            # 对话轮等不起 15 分钟：超时即失败，前端给重试
+            run_timeout = (
+                CHAT_RUN_TIMEOUT_SECONDS
+                if ctx.origin.startswith("human")
+                else self.config.run_timeout
+            )
             result = await run_cli_streaming(
                 preset,
                 prompt,
                 cwd=agent_dir,
                 env=env,
-                timeout=self.config.run_timeout,
+                timeout=run_timeout,
                 command=command,
                 on_line=on_line,
                 on_progress=on_progress,
@@ -414,7 +421,16 @@ class Listener:
 
         if writer is not None:
             text = "".join(streamed).strip() or result.stdout.strip()
-            if text:
+            if result.timed_out:
+                # 挂住的轮次不能当正常产出：落 error，前端显示可重试
+                await writer.error(
+                    f"CLI 超时（{run_timeout:.0f}s 无输出），已中止本轮",
+                    exit_code=result.exit_code,
+                    timed_out=True,
+                    duration_s=round(result.duration_s, 1),
+                    timing=timing,
+                )
+            elif text:
                 await writer.done(
                     text,
                     exit_code=result.exit_code,
