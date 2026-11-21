@@ -1,0 +1,546 @@
+"""管理后台：Agent 管理（只读，`docs/admin-console.md` §3.2）。
+
+这一片只做「看得见」：列表 + 详情（mandate / 唤醒策略 / 记忆 / 运行账 / 审计）。
+冻结、revoke、重签 apikey 等写操作留给下一片——它们跨 agent / trading / identity 三域且不可逆。
+
+数据来源跨四个领域：agent 身份在 `identity`，账户与持仓在 `trading`，唤醒账在 `shared.events`，
+记忆在 `agent`。后台是唯一的跨域只读组合点，所以聚合放在 api 层，不往领域里塞仓储方法。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import func, select
+
+from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
+from app.competition.infrastructure.models import Contest, ContestEntry
+from app.identity.api.admin_deps import require_admin
+from app.identity.domain.admin import AdminPrincipal
+from app.identity.infrastructure.models import Agent as AgentRow
+from app.identity.infrastructure.models import UserAccount as UserAccountRow
+from app.shared.events.infrastructure.models import RunRecord, WakePolicy, WakeQueue
+from app.shared.infra.db import session_scope
+from app.shared.infra.models import AuditLog
+from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.errors import NotFound
+from app.shared.kernel.pagination import attach_pagination, page_fact
+from app.shared.kernel.time import now_utc
+from app.trading.infrastructure.models import (
+    AgentAccountBinding,
+    CapitalAccount,
+    OmsPosition,
+)
+
+router = APIRouter(prefix="/api/v1/admin", tags=["admin-agent"])
+_AdminDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:read"))]
+_AuditDep = Annotated[AdminPrincipal, Depends(require_admin("audit:log:read"))]
+
+# 存活判定没有心跳字段，按最近一次唤醒时间推（口径写进 docs/admin-console.md）
+ONLINE_WINDOW = timedelta(minutes=2)
+IDLE_WINDOW = timedelta(minutes=10)
+PENDING_STATUSES = ("queued", "claimed", "running")
+LIVE_CONTEST_STATUSES = ("applying", "running", "settling")
+_CENT = Decimal("0.01")
+
+
+def _money(value: Decimal) -> float:
+    return float(Decimal(value).quantize(_CENT, rounding=ROUND_HALF_UP))
+
+
+def _liveness(last_started: datetime | None, *, running: bool, now: datetime) -> str:
+    if running:
+        return "online"
+    if last_started is None:
+        return "offline"
+    age = now - last_started
+    if age <= ONLINE_WINDOW:
+        return "online"
+    if age <= IDLE_WINDOW:
+        return "idle"
+    return "offline"
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, Any]]:
+    """一次批量取齐：归属人 / 最近唤醒 / 待处理唤醒 / 默认账户与权益 / 在赛比赛。
+
+    返回 `{agent_id: 增量字段}`，调用方与基础字段合并。
+    """
+    ids = [a.id for a in agents]
+    if not ids:
+        return {}
+    now = now_utc()
+    core: dict[int, dict[str, Any]] = {i: {} for i in ids}
+
+    owners = {
+        user_id: username
+        for user_id, username in (
+            await session.execute(
+                select(UserAccountRow.id, UserAccountRow.username).where(
+                    UserAccountRow.id.in_([a.owner_user_id for a in agents if a.owner_user_id])
+                )
+            )
+        ).all()
+    }
+    for agent in agents:
+        core[agent.id]["owner_username"] = owners.get(agent.owner_user_id)
+
+    last_runs = dict(
+        (
+            await session.execute(
+                select(RunRecord.agent_id, func.max(RunRecord.started_at))
+                .where(RunRecord.agent_id.in_(ids))
+                .group_by(RunRecord.agent_id)
+            )
+        ).all()
+    )
+    running = {
+        row[0]
+        for row in (
+            await session.execute(
+                select(RunRecord.agent_id)
+                .where(RunRecord.agent_id.in_(ids), RunRecord.state == "running")
+                .distinct()
+            )
+        ).all()
+    }
+    pending = dict(
+        (
+            await session.execute(
+                select(WakeQueue.agent_id, func.count())
+                .where(WakeQueue.agent_id.in_(ids), WakeQueue.status.in_(PENDING_STATUSES))
+                .group_by(WakeQueue.agent_id)
+            )
+        ).all()
+    )
+    dead = dict(
+        (
+            await session.execute(
+                select(WakeQueue.agent_id, func.count())
+                .where(WakeQueue.agent_id.in_(ids), WakeQueue.status == "dead")
+                .group_by(WakeQueue.agent_id)
+            )
+        ).all()
+    )
+
+    # 绑定：一个 agent 可能绑多个账户，列表按「默认 > 最早绑定」取一个做门面
+    bindings: dict[int, tuple[int, bool]] = {}
+    for agent_id, account_id, is_default in (
+        await session.execute(
+            select(
+                AgentAccountBinding.agent_id,
+                AgentAccountBinding.account_id,
+                AgentAccountBinding.is_default,
+            )
+            .where(
+                AgentAccountBinding.agent_id.in_(ids),
+                AgentAccountBinding.revoked_at.is_(None),
+            )
+            .order_by(AgentAccountBinding.is_default.desc(), AgentAccountBinding.id)
+        )
+    ).all():
+        bindings.setdefault(agent_id, (account_id, is_default))
+
+    accounts = {
+        account.id: account
+        for account in (
+            await session.execute(
+                select(CapitalAccount).where(
+                    CapitalAccount.id.in_([aid for aid, _ in bindings.values()])
+                )
+            )
+        ).scalars()
+    }
+    market_values = dict(
+        (
+            await session.execute(
+                select(
+                    OmsPosition.account_id,
+                    func.coalesce(func.sum(OmsPosition.qty_total * OmsPosition.last_price), 0),
+                )
+                .where(
+                    OmsPosition.account_id.in_(list(accounts)),
+                    OmsPosition.qty_total > 0,
+                    OmsPosition.last_price > 0,
+                )
+                .group_by(OmsPosition.account_id)
+            )
+        ).all()
+    )
+    unpriced = dict(
+        (
+            await session.execute(
+                select(OmsPosition.account_id, func.count())
+                .where(
+                    OmsPosition.account_id.in_(list(accounts)),
+                    OmsPosition.qty_total > 0,
+                    OmsPosition.last_price <= 0,
+                )
+                .group_by(OmsPosition.account_id)
+            )
+        ).all()
+    )
+
+    contests = {
+        agent_id: {"contest_id": contest_id, "name": name, "status": status}
+        for agent_id, contest_id, name, status in (
+            await session.execute(
+                select(ContestEntry.agent_id, Contest.id, Contest.name, Contest.status)
+                .join(Contest, Contest.id == ContestEntry.contest_id)
+                .where(
+                    ContestEntry.agent_id.in_(ids),
+                    ContestEntry.status.not_in(("withdrawn", "rejected")),
+                    Contest.status.in_(LIVE_CONTEST_STATUSES),
+                )
+            )
+        ).all()
+    }
+
+    for agent in agents:
+        account_id, is_default = bindings.get(agent.id, (None, False))
+        core[agent.id].update(
+            {
+                "liveness": _liveness(
+                    last_runs.get(agent.id), running=agent.id in running, now=now
+                ),
+                "last_wake_at": _iso(last_runs.get(agent.id)),
+                "pending_events": int(pending.get(agent.id, 0)),
+                "dead_events": int(dead.get(agent.id, 0)),
+                "contest": contests.get(agent.id),
+            }
+        )
+        account = accounts.get(account_id)
+        if account is None:
+            core[agent.id]["account"] = None
+            continue
+        cash = Decimal(account.cash)
+        market_value = Decimal(market_values.get(account.id, 0))
+        equity = cash + market_value
+        day_start = account.day_start_equity
+        core[agent.id]["account"] = {
+            "account_id": account.id,
+            "name": account.name,
+            "is_default": is_default,
+            "cash": _money(cash),
+            "market_value": _money(market_value),
+            "equity": _money(equity),
+            "day_pnl": _money(equity - day_start) if day_start is not None else None,
+            "day_start_date": account.day_start_date.isoformat()
+            if account.day_start_date
+            else None,
+            "unpriced": int(unpriced.get(account.id, 0)),
+        }
+    return core
+
+
+def _agent_payload(agent: AgentRow, core: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": agent.id,
+        # 绑定账户的弹窗按 agent_id 取值，保持旧口径不破坏调用方
+        "agent_id": agent.id,
+        "principal_id": agent.principal_id,
+        "name": agent.name,
+        "role": agent.role,
+        "status": agent.status,
+        "liveness": core.get("liveness", "offline"),
+        "auto_level": agent.auto_level,
+        "autoexec_enabled": agent.autoexec_enabled,
+        "engine": agent.engine,
+        "engine_bound_at": _iso(agent.engine_bound_at),
+        "owner_user_id": agent.owner_user_id,
+        "owner_username": core.get("owner_username"),
+        "capital": _money(Decimal(agent.capital)),
+        "account": core.get("account"),
+        "contest": core.get("contest"),
+        "last_wake_at": core.get("last_wake_at"),
+        "pending_events": core.get("pending_events", 0),
+        "dead_events": core.get("dead_events", 0),
+        "created_at": _iso(agent.created_at),
+    }
+
+
+@router.get("/agents")
+async def admin_agents(
+    admin: _AdminDep,
+    q: str = Query("", max_length=64),
+    status: str = Query("", max_length=16),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+):
+    """Agent 列表：状态 / 权益 / 今日盈亏 / 最近唤醒 / 待处理唤醒。"""
+    keyword = q.strip().lower()
+    wanted = status.strip().lower()
+    async with session_scope() as session:
+        rows = list(
+            (
+                await session.execute(select(AgentRow).order_by(AgentRow.id))
+            ).scalars()
+        )
+        if keyword:
+            rows = [
+                a
+                for a in rows
+                if keyword in a.name.lower()
+                or keyword in (a.role or "").lower()
+            ]
+        core = await _agent_core(session, rows)
+
+    fact = {"items": [_agent_payload(a, core[a.id]) for a in rows]}
+    if wanted:
+        fact["items"] = [
+            item
+            for item in fact["items"]
+            if item["liveness"] == wanted or item["status"] == wanted
+        ]
+    fact["count"] = len(fact["items"])
+    return api_ok(page_fact(fact, key="items", page=page, page_size=page_size))
+
+
+@router.get("/agents/{agent_id}")
+async def admin_agent_detail(admin: _AdminDep, agent_id: int):
+    """详情：mandate + 唤醒策略 + 记忆规模；写操作（冻结/改授权）不在这一片。"""
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        core = (await _agent_core(session, [agent]))[agent.id]
+        policy = await session.get(WakePolicy, agent_id)
+        notes = await session.scalar(
+            select(func.count()).where(Note.agent_id == agent_id)
+        )
+        open_agenda = await session.scalar(
+            select(func.count()).where(
+                AgendaItem.agent_id == agent_id,
+                AgendaItem.status.in_(("pending", "due")),
+            )
+        )
+        open_plans = await session.scalar(
+            select(func.count()).where(
+                Plan.agent_id == agent_id, Plan.status.not_in(("done", "dropped"))
+            )
+        )
+        desk = await session.get(Desk, agent_id)
+
+    payload = _agent_payload(agent, core)
+    payload.update(
+        {
+            "principal_id": agent.principal_id,
+            "memory_namespace": agent.memory_namespace,
+            "mandate": {
+                "max_position_pct": float(agent.max_position_pct),
+                "max_gross_pct": float(agent.max_gross_pct),
+                "max_daily_loss_pct": float(agent.max_daily_loss_pct),
+                "max_trades_per_day": int(agent.max_trades_per_day),
+            },
+            "wake_policy": {
+                "on": list(policy.subscribe_on) if policy else [],
+                "where": dict(policy.subscribe_where) if policy else {},
+                "priority": int(policy.priority) if policy else None,
+                "budget": dict(policy.budget) if policy else {},
+            },
+            "memory": {
+                "notes": int(notes or 0),
+                "open_agenda": int(open_agenda or 0),
+                "open_plans": int(open_plans or 0),
+                "thesis": desk.thesis if desk else "",
+                "last_review": desk.last_review.isoformat()
+                if desk and desk.last_review
+                else None,
+            },
+        }
+    )
+    return api_ok(payload)
+
+
+@router.get("/agents/{agent_id}/runs")
+async def admin_agent_runs(
+    admin: _AdminDep,
+    agent_id: int,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+):
+    """唤醒运行账：每轮的状态/结果/来源/授权/耗词。"""
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        total = await session.scalar(
+            select(func.count()).where(RunRecord.agent_id == agent_id)
+        )
+        rows = list(
+            (
+                await session.execute(
+                    select(RunRecord)
+                    .where(RunRecord.agent_id == agent_id)
+                    .order_by(RunRecord.started_at.desc(), RunRecord.id.desc())
+                    .offset((page - 1) * page_size)
+                    .limit(page_size)
+                )
+            ).scalars()
+        )
+    items = [
+        {
+            "id": r.id,
+            "session_id": r.session_id,
+            "state": r.state,
+            "outcome": r.outcome,
+            "origin": r.origin,
+            "access": r.access,
+            "token_used": int(r.token_used),
+            "started_at": _iso(r.started_at),
+            "ended_at": _iso(r.ended_at),
+        }
+        for r in rows
+    ]
+    fact = {"items": items, "count": len(items)}
+    return api_ok(
+        attach_pagination(fact, key="items", page=page, page_size=page_size, total=total or 0)
+    )
+
+
+@router.get("/agents/{agent_id}/memory")
+async def admin_agent_memory(
+    admin: _AdminDep,
+    agent_id: int,
+    limit: int = Query(20, ge=1, le=100),
+):
+    """记忆只读：立场 desk + 未完成议程 + 最近笔记 + 未结束计划。"""
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        desk = await session.get(Desk, agent_id)
+        agenda = list(
+            (
+                await session.execute(
+                    select(AgendaItem)
+                    .where(
+                        AgendaItem.agent_id == agent_id,
+                        AgendaItem.status.in_(("pending", "due")),
+                    )
+                    .order_by(AgendaItem.due_at)
+                    .limit(limit)
+                )
+            ).scalars()
+        )
+        notes = list(
+            (
+                await session.execute(
+                    select(Note)
+                    .where(Note.agent_id == agent_id)
+                    .order_by(Note.created_at.desc(), Note.id.desc())
+                    .limit(limit)
+                )
+            ).scalars()
+        )
+        plans = list(
+            (
+                await session.execute(
+                    select(Plan)
+                    .where(Plan.agent_id == agent_id, Plan.status.not_in(("done", "dropped")))
+                    .order_by(Plan.created_at.desc())
+                    .limit(limit)
+                )
+            ).scalars()
+        )
+    return api_ok(
+        {
+            "desk": {
+                "thesis": desk.thesis if desk else "",
+                "watchlist": list(desk.watchlist) if desk else [],
+                "open_questions": list(desk.open_questions) if desk else [],
+                "constraints": dict(desk.constraints) if desk else {},
+                "last_review": desk.last_review.isoformat() if desk and desk.last_review else None,
+                "updated_at": _iso(desk.updated_at) if desk else None,
+            },
+            "agenda": [
+                {
+                    "id": a.id,
+                    "kind": a.kind,
+                    "question": a.question,
+                    "due_at": _iso(a.due_at),
+                    "priority": int(a.priority),
+                    "status": a.status,
+                }
+                for a in agenda
+            ],
+            "notes": [
+                {
+                    "id": n.id,
+                    "subject": n.subject,
+                    "claim": n.claim,
+                    "evidence": n.evidence,
+                    "confidence": float(n.confidence),
+                    "as_of": _iso(n.as_of),
+                    "created_at": _iso(n.created_at),
+                }
+                for n in notes
+            ],
+            "plans": [
+                {
+                    "plan_id": p.plan_id,
+                    "thesis": p.thesis,
+                    "evidence": p.evidence,
+                    "triggers": dict(p.triggers),
+                    "sizing": dict(p.sizing),
+                    "stop": dict(p.stop),
+                    "invalidations": list(p.invalidations),
+                    "expiry": _iso(p.expiry),
+                    "status": p.status,
+                    "created_at": _iso(p.created_at),
+                }
+                for p in plans
+            ],
+        }
+    )
+
+
+@router.get("/agents/{agent_id}/audit")
+async def admin_agent_audit(
+    admin: _AuditDep,
+    agent_id: int,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+):
+    """该 agent 的审计流水（append-only）：下单、拒绝、唤醒收尾等。"""
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        where = (AuditLog.subject_type == "agent") & (AuditLog.subject_id == str(agent_id))
+        total = await session.scalar(select(func.count()).select_from(AuditLog).where(where))
+        rows = list(
+            (
+                await session.execute(
+                    select(AuditLog)
+                    .where(where)
+                    .order_by(AuditLog.id.desc())
+                    .offset((page - 1) * page_size)
+                    .limit(page_size)
+                )
+            ).scalars()
+        )
+    items = [
+        {
+            "id": r.id,
+            "actor_type": r.actor_type,
+            "actor_id": r.actor_id,
+            "action": r.action,
+            "result": r.result,
+            "trace_id": r.trace_id,
+            "detail": dict(r.detail or {}),
+            "created_at": _iso(r.created_at),
+        }
+        for r in rows
+    ]
+    fact = {"items": items, "count": len(items)}
+    return api_ok(
+        attach_pagination(fact, key="items", page=page, page_size=page_size, total=total or 0)
+    )
+
+
+__all__ = ["router"]

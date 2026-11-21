@@ -12,12 +12,50 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：后台 Agent 管理（只读）（2026-11-22）
+
+- 背景：后台占位页里「Agent 管理」是运营最缺的一页——没有它，agent 的 mandate、唤醒、记忆、审计只能翻库。本片只做读，写操作（冻结 / 改 mandate / revoke / 重签 key）留下一片。
+- 后端：新增 `backend/app/agent/api/admin_agent_routes.py`——`GET /api/v1/admin/agents`（搜索 + 存活筛选 + 统一分页）、`/agents/{id}`（mandate / wake_policy / 账户 / 在赛）、`/agents/{id}/runs`（`run_record`）、`/agents/{id}/memory`（desk / agenda / note / plan）、`/agents/{id}/audit`（`audit_log`）。权限 `agent:agent:read`、审计子页另要 `audit:log:read`。跨 identity / trading / shared.events / agent 四域的只读聚合写在 api 层，不往领域里塞只为后台服务的仓储方法。
+- 口径：存活 `online/idle/offline` 由 `run_record` 最近活动时间（2min / 10min）推导，不新增心跳列；总资产 = 现金 + 持仓市值（缺价写 `unpriced`、不当 0）；今日盈亏 = 现值 − 当日开盘快照，快照缺失返回 `null`，前端显示「—」。
+- 去重：原 `trading/api/admin_account_routes.py` 里给绑定弹窗用的最小 `GET /admin/agents` 并入新路由，返回里保留 `agent_id` / `principal_id` 别名，前端零改动。
+- 前端：`pages/admin/AdminAgentsPage.tsx`——列表（存活徽章、总资产、今日盈亏、最后唤醒、待处理、在赛）+ 行点击开右侧 Sheet（概览 / 运行账 / 记忆 / 审计，后两个分页）；`admin-nav.ts` 描述改为「只读，写操作下一片」。
+- 验证：`pytest` 567 passed、ruff 干净、`tsc -b` + `npm run build` 通过；冒烟 4 个 agent 全端点 200、未知 id 404。
+
+### ✅ 已落地：后台用户删除（真删 + 账务保护）（2026-11-22）
+
+- 背景：用户要清掉自己造的一堆测试账号，但停用不能减少列表噪声。做了真删，同时守住「排行与对账必须能追到人」。
+- 边界：有成交、持仓、资金流水或比赛报名 → 409 `user.has_history`，只能停用；其余连同名下 agent、账户、绑定、会话、笔记、自选一起清。`event` / `audit_log` 是 append-only，保留。
+- 关键实现：`DeleteUser`（`identity/application/admin_users.py`）+ `SqlUserPurge`（`identity/infrastructure/user_purge.py`，identity 基础设施不反向依赖 agent/trading，走裸 SQL；表名清单由测试对着 ORM metadata 校验）；足迹按「用户 principal ∪ 名下 agent principal」合并计算（比赛账户挂在 agent principal 上）。
+- 踩坑：`oms_roll` 外键 RESTRICT——它只是 T+1 结算幂等标记、不算资金记录，跟账户一起删但必须先删；已加语句与顺序回归测试。
+- 确认方式：前端弹窗要求原样敲用户名，后端再比一次（`user.confirm_mismatch`）；审计 `admin.user.delete`。
+- 验证：`pytest` 566 passed、ruff 干净、`tsc -b` + `npm run build` 通过；冒烟链路（造账 → 列表可删 → 删 → 六表零残留 → awu 409 → 审计留痕）全通。顺带清掉早期冒烟残留的 8 个 principal + 7 个 apikey。
+
+### ✅ 已落地：docs 工程化为 LLM wiki（2026-11-22）
+
+- 背景：docs/ 有 LLM wiki 的骨架（索引表 / 术语表 / 单一事实来源声明），但没有工程化约束——入口是 547 行 roadmap、文档无元数据、契约文档靠手抄、漂移无人发现。目标是把「文档靠人维护」变成「文档能被机器校验」。
+- 元数据层：40 篇文档补 frontmatter（`title/aliases/status/updated/tags/code_anchor`），由 `scripts/backfill_doc_frontmatter.py` 一次性回填（`updated` 取 git log 最后提交日），幂等。`status` 枚举 `stable/living/implemented/draft/deprecated`，`tags` 用 Obsidian 层级标签 `doc/*` + `domain/*`（配合图谱与标签面板）。
+- 入口与路由：新增 `docs/README.md`（MOC）——按任务路由（改撮合 / 采集 / 接 agent / 写前端 / 排障 / 定术语 / 看下一步）、按领域索引；根 `CLAUDE.md` §4 改为指向 MOC 并写明元数据规范。
+- roadmap 拆分：`docs/roadmap.md` 只留路线图本体（§一已梳理 / §二待补强 / §三缺口 / §四 rules 待补），历史 ✅ 落地记录整体迁到本文（`docs/changelog.md`），后续只往下追加。
+- 防漂移门闸：`scripts/check_docs.py` 校验四类——frontmatter 完整合法、文档间引用与 `code_anchor` 路径存在、契约对齐（data-model 表名 ⊆ 代码 `__tablename__`、event-catalog 事件 ⊆ `catalog.py`、mcp-tools 工具名 ⊆ `mcp_server.py`）、反向覆盖率（代码有文档无 → warning）。规划表 / 伪事件登记白名单（`PLANNED_TABLES` / `PSEUDO_EVENTS`）。
+- CI：`.github/workflows/docs.yml` 在 docs / models / catalog / mcp_server / CLAUDE.md 变更时跑校验，纯标准库，无依赖。
+- 补齐契约文档：`data-model.md` 补 31 张漏记表的字段与约束（marketdata 21 张：指数/海外线/5 分钟线/日内情绪/封单快照/情绪指标/题材/资金流/两融/龙虎榜九表；agent 6 张：自选 + 群聊四表 + 单聊附件；identity 4 张：配对码 + 后台三角色表）；`event-catalog.md` 补 `agent.unbound/deleted/self_trigger`；`tool-descriptions.md` 工具计数 31 → 32。
+- 验证：`python scripts/check_docs.py` → **0 error, 0 warning**（补齐前为 0 error / 31 warning，warning 即 data-model 覆盖率缺口）。
+- 口径：warning 只报不改契约，**error 才阻塞合并**；缺口进 roadmap，不靠临时白名单掩盖。
+
+### ✅ 已落地：后台用户删除（真删，2026-11-22）
+
+- 背景：测试账号攒了十几个，停用只是藏起来，列表里还在；用户要求「不想要了」。
+- 规则：有成交 / 持仓 / 资金流水 / 比赛报名 → 409 `user.has_history`，只能停用（排行与对账必须追得到人）；其余真删，连同名下 agent、账户、绑定、会话、笔记、记忆一起清。`oms_roll` 不算账务记录，跟着账户删，但排在外键之前。
+- 后端：`identity/application/admin_users.py` 新增 `UserFootprint` / `UserPurgePort` / `DeleteUser`（确认用户名 → 查足迹 → 清库，同一事务）；新增 `identity/infrastructure/user_purge.py`（裸 SQL 清库，identity 不反向依赖 agent/trading；`event` 与 `audit_log` append-only 不删）；`admin_user_routes.py` 加 `DELETE /admin/users/{id}?confirm=<username>` 与列表里的 `trades/positions/ledger/entries/deletable`，写操作落 `admin.user.delete` 审计。足迹与清库都按「用户 principal ∪ 名下 agent principal」算 —— 比赛账户挂在 agent 自己的 principal 上，只看用户 principal 会漏掉成交并留下孤儿账户。
+- 前端：`AdminUsersPage.tsx` 行操作加「删除」（不可删的人禁用并用 title 说明原因），弹窗写清会清掉多少 agent/账户，要求手敲用户名确认；`lib/admin-api.ts` 加 `deletePlatformUser` 与足迹字段。
+- 验证：`pytest` 567 passed（新增 11 条：无历史可删、四类拦截、用户名校验、未知用户 404、清库 SQL 表名 ⊆ ORM metadata、子表先于账户删除、足迹判定、agent principal 覆盖）；`ruff check app tests` 通过；`tsc -b` + `npm run build` 通过；`python scripts/check_docs.py` 0 error。真实库事务内校验：账户挂在 agent principal 上 → 足迹看到 `accounts=1 / ledger=1`、不可删；清掉流水后 `purge` 把 user/agent/账户/两个 principal 全部清零（跑完 rollback，未留数据）。
+
 ### ✅ 已落地：后台用户管理（2026-11-22）
 
 - 背景：用户侧没有「忘记密码」自助入口，测试账号 awu 失联时只能改库；后台此前也没有用户列表，看不到注册了多少人。
 - 后端：`identity/domain/ports.py` + `infrastructure/sql_repository.py` 补 `get_user_by_id / list_user_accounts / update_user_password / update_user_status / update_user_display_name`；新增用例 `identity/application/admin_users.py`（`ListUsers` / `CreateUser` / `ResetUserPassword` / `SetUserStatus` / `UpdateUserProfile`，临时口令 12 位、去掉易混字符，库中仍只存 pbkdf2 哈希）；新增 `identity/api/admin_user_routes.py`（`GET/POST /admin/users`、`POST /admin/users/{id}/password`、`PATCH /admin/users/{id}`，写操作落 `admin.user.*` 审计）；迁移 `20261125_userperm01` 给 operator 加 `identity:user:read|write`、analyst 加 `identity:user:read`。
 - 前端：`pages/admin/AdminUsersPage.tsx`（列表 + agent/账户计数 + 搜索 + 新建 + 重置口令弹明文 + 启停用）、`admin-nav.ts` 运营组加「用户管理」、`App.tsx` 加 `/admin/users`、`lib/admin-api.ts` 加四个函数。
-- 口径：**不做删除**——用户下面挂着 agent/账户/报名/审计，停用即终点；重置口令不会吊销已签发的用户 JWT（无服务端会话表），要立刻踢下线用「停用→启用」。
+- 口径：本轮**只做停用不做删除**（后被同日「用户删除」切片补上，见上）；重置口令不会吊销已签发的用户 JWT（无服务端会话表），要立刻踢下线用「停用→启用」。
 - 验证：`pytest` 556 passed（新增 5 条：临时口令哈希与可用、显式口令长度、未知用户 404、停用后登录被拒、显示名空白）；`alembic upgrade head` 成功；真实链路（管理员登录 → 列表 13 人 → 重置 awu → awu 新口令登录 → 停用/恢复）全部 200；`tsc -b` 通过。
 
 ### ✅ 已落地：搜索（拼音）+ 指数扩充 + 顶栏（2026-11-20）

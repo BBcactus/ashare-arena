@@ -22,6 +22,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.agent.api.admin_agent_routes import router as admin_agent_router
 from app.agent.api.listener_routes import router as listener_router
 from app.agent.api.mcp_http import McpPathMiddleware
 from app.agent.api.mcp_http import app as mcp_app
@@ -223,6 +224,7 @@ app.include_router(identity_router)
 app.include_router(user_router)
 app.include_router(admin_router)
 app.include_router(admin_user_router)
+app.include_router(admin_agent_router)
 app.include_router(agent_router)
 app.include_router(rooms_router)
 app.include_router(listener_router)

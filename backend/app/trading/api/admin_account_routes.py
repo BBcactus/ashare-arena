@@ -273,25 +273,3 @@ async def admin_unbind_account(
         )
         await repo.commit()
     return api_ok({"account_id": account_id, "agent_id": agent_id, "unbound": True})
-
-
-@router.get("/agents")
-async def admin_agents(admin: _AgentReadDep):
-    """绑定账户时选 agent：只返回身份，不带 mandate/记忆。"""
-    async with session_scope() as session:
-        agents = await SqlIdentityRepository(session).list_agents()
-    return api_ok(
-        {
-            "items": [
-                {
-                    "agent_id": agent.id,
-                    "name": agent.name,
-                    "status": agent.status.value
-                    if hasattr(agent.status, "value")
-                    else str(agent.status),
-                    "principal_id": agent.principal_id,
-                }
-                for agent in agents
-            ]
-        }
-    )

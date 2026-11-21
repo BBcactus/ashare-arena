@@ -1,0 +1,129 @@
+"""跨域清库：把一个用户连同他的 agent / 账户 / 会话从库里真正抹掉。
+
+**为什么用裸 SQL**：这些表分属 identity / agent / trading 三个领域，identity 的
+基础设施不能 import 它们的 ORM 模型（依赖方向会反过来）。代价是表名清单硬编码，
+`backend/tests/test_admin_user_delete.py` 会拿真实 schema 对一遍，漏表就红。
+
+**删什么、不删什么**：
+- 删：`principal` 及其 `apikey / pairing_code / principal_session`、名下 `agent` 及其
+  desk / note / agenda / plan / wake / 会话 / 桥接通道 / 记忆、`capital_account` 及其
+  空订单与绑定、用户自己的 `chat_room` 与附件、`user_account`。
+- 不删：`event`（事件中枢是 append-only 的流水，删了会断审计链）、`audit_log`
+  （同样 append-only，留着才能回答「谁在什么时候删了这个号」）。
+- 成交 / 持仓 / 资金流水 / 比赛报名**不允许出现在这里**：`DeleteUser` 会先拦下，
+  这类用户只能停用。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.identity.application.admin_users import UserFootprint
+
+# 账户挂在 principal 上，而 principal 有两种：用户本人，以及每个 agent 自己的 principal
+# （比赛/个人账户走 `ensure_personal_account(agent.principal_id)`）。只按用户 principal
+# 查会漏掉 agent 名下的账户，删号时就留下孤儿账户和看不见的成交。
+_PRINCIPALS = (
+    "(select principal_id from agent where owner_user_id = :uid union select :pid)"
+)
+
+_FOOTPRINT_SQL = f"""
+select
+  (select count(*) from agent
+     where owner_user_id = :uid) as agents,
+  (select count(*) from capital_account
+     where principal_id in {_PRINCIPALS} and archived_at is null) as accounts,
+  (select count(*) from oms_order
+     where agent_id in (select id from agent where owner_user_id = :uid)) as orders,
+  (select count(*) from oms_trade
+     where account_id in (select id from capital_account where principal_id in {_PRINCIPALS})) as trades,
+  (select count(*) from oms_position
+     where account_id in (select id from capital_account where principal_id in {_PRINCIPALS})) as positions,
+  (select count(*) from oms_ledger
+     where account_id in (select id from capital_account where principal_id in {_PRINCIPALS})) as ledger,
+  (select count(*) from contest_entry
+     where agent_id in (select id from agent where owner_user_id = :uid)) as entries
+"""
+
+_AGENTS = "select id from agent where owner_user_id = :uid"
+_ACCOUNTS = f"select id from capital_account where principal_id in {_PRINCIPALS}"
+_ROOMS = "select id from chat_room where owner_user_id = :uid"
+_MESSAGES = "select id from chat_message where agent_id in (select id from agent where owner_user_id = :uid)"
+_ROOM_MESSAGES = (
+    "select id from chat_room_message where room_id in "
+    "(select id from chat_room where owner_user_id = :uid)"
+)
+_CONVERSATIONS = "select id from agent_conversation where agent_id in (select id from agent where owner_user_id = :uid)"
+
+
+def _by_agent(table: str) -> str:
+    return f"delete from {table} where agent_id in ({_AGENTS})"
+
+
+# 顺序有约束：子表在前（附件→消息、事件→会话、绑定→账户），主体最后。
+_PURGE_SQL: tuple[str, ...] = (
+    f"delete from dm_attachment where message_id in ({_MESSAGES})",
+    f"delete from chat_message where agent_id in ({_AGENTS})",
+    f"delete from chat_room_attachment where message_id in ({_ROOM_MESSAGES})",
+    f"delete from chat_room_message where room_id in ({_ROOMS})",
+    f"delete from chat_room_member where room_id in ({_ROOMS}) or agent_id in ({_AGENTS})",
+    "delete from chat_room where owner_user_id = :uid",
+    f"delete from agent_conversation_events where conversation_id in ({_CONVERSATIONS})",
+    f"delete from agent_conversation where agent_id in ({_AGENTS})",
+    _by_agent("run_record"),
+    _by_agent("agent_record"),
+    _by_agent("wake_queue"),
+    _by_agent("wake_policy"),
+    _by_agent("desk"),
+    _by_agent("note"),
+    _by_agent("agenda_item"),
+    _by_agent("plan"),
+    _by_agent("watch_item"),
+    _by_agent("bridge_channel"),
+    f"delete from pairing_code where agent_id in ({_AGENTS}) or principal_id in {_PRINCIPALS}",
+    f"delete from principal_session where agent_id in ({_AGENTS}) or principal_id in {_PRINCIPALS}",
+    f"delete from risk_breaker where agent_id in ({_AGENTS}) or account_id in ({_ACCOUNTS}) or principal_id in {_PRINCIPALS}",
+    f"delete from oms_order where agent_id in ({_AGENTS}) or account_id in ({_ACCOUNTS})",
+    f"delete from oms_roll where account_id in ({_ACCOUNTS})",
+    f"delete from agent_account_binding where agent_id in ({_AGENTS}) or account_id in ({_ACCOUNTS}) or owner_user_id = :uid",
+    f"delete from apikey where principal_id in {_PRINCIPALS}",
+    f"delete from capital_account where principal_id in {_PRINCIPALS}",
+    "delete from principal where id in (select principal_id from agent where owner_user_id = :uid)",
+    "delete from agent where owner_user_id = :uid",
+    "delete from user_account where id = :uid",
+    "delete from principal where id = :pid",
+)
+
+
+@dataclass(slots=True)
+class SqlUserPurge:
+    """`UserPurgePort` 的 SQL 实现，与 `DeleteUser` 同处一个会话（同一事务）。"""
+
+    session: AsyncSession
+
+    async def footprint(self, user_id: int, principal_id: int) -> UserFootprint:
+        row = (
+            await self.session.execute(
+                text(_FOOTPRINT_SQL), {"uid": user_id, "pid": principal_id}
+            )
+        ).mappings().one()
+        return UserFootprint(
+            agents=row["agents"],
+            accounts=row["accounts"],
+            orders=row["orders"],
+            trades=row["trades"],
+            positions=row["positions"],
+            ledger=row["ledger"],
+            entries=row["entries"],
+        )
+
+    async def purge(self, user_id: int, principal_id: int) -> None:
+        params = {"uid": user_id, "pid": principal_id}
+        for statement in _PURGE_SQL:
+            await self.session.execute(text(statement), params)
+
+
+__all__ = ["SqlUserPurge"]

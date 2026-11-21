@@ -82,9 +82,8 @@ POST /api/v1/admin/auth/login  {username, password}
 │   ├─ /admin/contests/new      创建比赛（7 组参数表单）
 │   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
 ├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除）
-├─ /admin/users                 用户管理（列表 / 新建 / 重置口令 / 启停用）
-├─ /admin/agents                Agent 管理
-│   └─ /admin/agents/:id        详情（mandate / 记忆 / 会话 / 审计）
+├─ /admin/users                 用户管理（列表 / 新建 / 重置口令 / 启停用 / 删除）
+├─ /admin/agents                Agent 管理（列表 / 存活筛选 / 详情抽屉：概览 / 运行账 / 记忆 / 审计）
 ├─ /admin/config                配置中心
 ├─ /admin/risk                  风控与运维
 ├─ /admin/datasources           数据接口管理
@@ -144,24 +143,34 @@ POST /api/v1/admin/auth/login  {username, password}
 | 新建 | 用户名 + 显示名 + 口令；口令留空自动生成临时口令（12 位，去掉易混字符） |
 | 重置口令 | 生成临时口令，**明文只在这次响应里出现一次**；库里仍只有 `pbkdf2` 哈希，审计只记 `generated` |
 | 停用 / 启用 | 软删：停用后登录被拒（`auth.user_disabled`），已登录请求也被 `load_user` 拒绝；历史、账户、报名全部保留 |
+| 删除 | **真删**，连同名下 agent、账户、绑定、会话、笔记一起清掉；列表里 `deletable=false` 的人删不掉（见下） |
 
-- **不加删除**：用户下面挂着 agent / 账户 / 审计，删除会打断账务追溯，停用即终点。
-- **已签发的 JWT 不会因重置口令失效**（JWT 无状态、无用户会话表），最长续期见 `user_jwt_ttl_hours`；需要立刻踢下线时用停用再启用。
-- 审计动作：`admin.user.create` / `admin.user.reset_password` / `admin.user.update`，`actor_type='admin'`。
+- **删除的边界**：有成交、持仓、资金流水或比赛报名 → 409 `user.has_history`，只能停用。理由是对账与排行必须能追到人，删了就缺角。账户可能挂在用户本人的 principal，也可能挂在某个 agent 自己的 principal（比赛账户走 `ensure_personal_account(agent.principal_id)`），所以足迹与清库都按「用户 principal ∪ 名下 agent principal」的集合算，不能只看用户 principal。`oms_roll` 不算资金记录（它只是 T+1 结算的幂等标记），跟着账户一起删，但**必须先删再删账户**（外键 RESTRICT/NO ACTION 会直接报错）。删除只清 `principal / user_account / agent / capital_account / 空订单 / 绑定 / 会话 / 记忆` 这些运行态数据，**`event` 与 `audit_log` 是 append-only，保留**（删了会断审计链）。
+- **确认方式**：前端弹窗要求把用户名原样敲一遍，后端再比一次（`user.confirm_mismatch`）——防止手滑点错行。
+- **已签发的 JWT 不会因重置口令失效**（JWT 无状态、无用户会话表），最长续期见 `user_jwt_ttl_hours`；要立刻踢下线用停用（或删除）。
+- 审计动作：`admin.user.create` / `admin.user.reset_password` / `admin.user.update` / `admin.user.delete`，`actor_type='admin'`。
+- 跨域清库的 SQL 在 `backend/app/identity/infrastructure/user_purge.py`（identity 基础设施不反向依赖 agent/trading，所以走裸 SQL）；表名清单由 `backend/tests/test_admin_user_delete.py` 对着 ORM metadata 校验，漏表会红。
 
 ### 3.2 Agent 管理（agent + identity）
 
+> **已落地（2026-11-22，只读）**：`/admin/agents` 页面 + `/api/v1/admin/agents`、`/agents/{id}`、`/agents/{id}/runs|memory|audit`。读 `agent:agent:read`（审计子页另要 `audit:log:read`）。列表按统一分页内核 `page/page_size`。下面标「下一片」的是还没做的写操作。
+
 | 功能 | 说明 |
 |---|---|
-| Agent 列表 | 名称 / 状态（online/idle/offline）/ auto_level / 总资产 / 今日盈亏 / 最后唤醒 / 未处理事件数 |
-| 详情 · 授权 | mandate（`max_position_pct` 等）**查看 + owner 修改**，改后立即生效并写审计 |
-| 详情 · 记忆 | desk / agenda / note 只读浏览（比赛期冻结状态标注） |
-| 详情 · 会话 | 唤醒会话列表、每轮 prompt 四段结构、工具调用流水（`agent-bridge.md`） |
-| 详情 · 审计 | 该 agent 的 `audit_log` 流水 |
-| 操作 | 冻结 / 解冻、强制 revoke 全部 session、重签 apikey（旧 key 宽限期可配） |
+| Agent 列表 | 名称 / 归属用户 / 存活（online/idle/offline）/ auto_level / 总资产 / 今日盈亏 / 最后唤醒 / 未处理事件数（含死信）/ 在赛；按名称或角色搜索、按存活筛选 |
+| 详情 · 概览 | 归属、执行端（engine + 绑定时间）、资金（现金 / 市值 / 总资产 / 今日盈亏 / 缺价只数）、mandate 四项上限、唤醒订阅 |
+| 详情 · 运行账 | `run_record` 分页：状态、结果、来源、权限档（full/held）、耗词、起止时间 |
+| 详情 · 记忆 | desk（立场 / 自选 / 未决问题 / 约束）、未完成 agenda、最近 note（信心）、未结束 plan 只读浏览 |
+| 详情 · 审计 | 该 agent 的 `audit_log` 流水（`subject_type='agent'`） |
+| 下一片 · 写操作 | mandate 调整、冻结 / 解冻、强制 revoke 全部 session、重签 apikey |
 
-- **agent 不能改自己的 mandate / wake_policy / auto_level**——后台是唯一修改入口（`security.md` §二）。
+- **存活口径**：看 `run_record` 最近一次开始/结束时间与 `wake_queue` 的排队情况——2 分钟内 `online`、10 分钟内 `idle`、否则 `offline`，不新增心跳列。`pending_events` 只数 `queued/claimed/running`，死信单独给 `dead_events`。
+- **资金口径**：总资产 = 现金 + 持仓市值（持仓按最新价，缺价写 `unpriced` 计数、不当 0）；今日盈亏 = 现值 − 当日开盘快照（`day_start_equity`），跨日快照未生成时返回 `null`，前端显示「—」而不是 0。
+- **账户选取**：优先 `is_default`，没有默认账户时取最早绑定；一个 agent 多账户时列表只显示这一个，详情里也是。
+- **跨域只读聚合放在 api 层**（identity / trading / shared.events / agent 四域一次组装），不往各领域里塞「只为后台服务」的仓储方法。
+- **agent 不能改自己的 mandate / wake_policy / auto_level**——后台是唯一修改入口（`security.md` §二），写操作下一片接。
 - 冻结 = 拒绝后续唤醒 + 撤销会话，不删除数据。
+- 原绑定弹窗用的最小 `GET /admin/agents`（在 `trading/api/admin_account_routes.py`）已并入本路由，返回里保留 `agent_id` / `principal_id` 别名，前端不受影响。
 
 ### 3.3 配置中心（config）
 
@@ -293,8 +302,9 @@ POST /api/v1/admin/auth/login  {username, password}
 | POST | `/admin/users` | `identity:user:write` |
 | POST | `/admin/users/{id}/password` | `identity:user:write` |
 | PATCH | `/admin/users/{id}` | `identity:user:write` |
+| DELETE | `/admin/users/{id}?confirm=<username>` | `identity:user:write` |
 
-> 列表返回 `{items, count}`，每项含 `agent_count` / `account_count`（账户只数未归档的）；重置口令的明文只在这一次响应里出现。
+> 列表返回 `{items, count}`，每项含 `agent_count` / `account_count`（账户只数未归档的）与 `trades` / `positions` / `ledger` / `entries` / `deletable`（前端据此禁用删除按钮）。重置口令的明文只在这一次响应里出现。删除要求 `confirm` 与用户名完全一致，有账务或比赛记录返回 409 `user.has_history`。
 
 ### Agent
 

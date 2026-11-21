@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass
+from typing import Protocol
 
 from app.identity.application.users import MIN_PASSWORD_LEN, RegisterUser
 from app.identity.domain.models import UserAccount
 from app.identity.domain.password import hash_password
 from app.identity.domain.ports import IdentityRepositoryPort
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 
 USER_STATUSES = ("active", "disabled")
 
@@ -113,13 +114,98 @@ class UpdateUserProfile:
         return user
 
 
+@dataclass(frozen=True, slots=True)
+class UserFootprint:
+    """删号前必须看清的账：有成交 / 持仓 / 资金流水 / 比赛报名的用户不许真删。
+
+    `oms_roll` 不算：它只是 T+1 结算的幂等标记，不是资金记录，跟着账户一起删。
+    """
+
+    agents: int = 0
+    accounts: int = 0
+    orders: int = 0
+    trades: int = 0
+    positions: int = 0
+    ledger: int = 0
+    entries: int = 0
+
+    @property
+    def deletable(self) -> bool:
+        return (
+            self.trades == 0
+            and self.positions == 0
+            and self.ledger == 0
+            and self.entries == 0
+        )
+
+    def blockers(self) -> list[str]:
+        reasons = []
+        if self.trades:
+            reasons.append(f"{self.trades} 笔成交")
+        if self.positions:
+            reasons.append(f"{self.positions} 个持仓")
+        if self.ledger:
+            reasons.append(f"{self.ledger} 条资金流水")
+        if self.entries:
+            reasons.append(f"{self.entries} 条比赛报名")
+        return reasons
+
+
+class UserPurgePort(Protocol):
+    """跨域清库：identity 不反向依赖 agent / trading，由基础设施侧实现。"""
+
+    async def footprint(self, user_id: int, principal_id: int) -> UserFootprint: ...
+
+    async def purge(self, user_id: int, principal_id: int) -> None: ...
+
+
+@dataclass(slots=True)
+class DeleteUser:
+    """真删一个用户及其名下 agent / 账户 / 会话。
+
+    有账务或比赛记录就拒绝（`Conflict`）——那些用户只能停用，否则排行、对账、
+    审计都对不上。确认方式：调用方必须把用户名原样回传，防止手滑点错行。
+    """
+
+    repo: IdentityRepositoryPort
+    purge: UserPurgePort
+
+    async def execute(self, user_id: int, *, confirm_username: str) -> UserAccount:
+        user = await self.repo.get_user_by_id(user_id)
+        if user is None:
+            raise NotFound("用户不存在", code="user.not_found")
+        if confirm_username.strip() != user.username:
+            raise InvalidArgument(
+                "确认用户名不匹配", code="user.confirm_mismatch", detail={"username": user.username}
+            )
+        footprint = await self.purge.footprint(user.id, user.principal_id)
+        if not footprint.deletable:
+            raise Conflict(
+                "该用户有账务或比赛记录，只能停用",
+                code="user.has_history",
+                detail={
+                    "blockers": footprint.blockers(),
+                    "trades": footprint.trades,
+                    "positions": footprint.positions,
+                    "ledger": footprint.ledger,
+                    "entries": footprint.entries,
+                },
+            )
+        await self.purge.purge(user.id, user.principal_id)
+        await self.repo.commit()
+        return user
+
+
 __all__ = [
     "USER_STATUSES",
     "CreateUser",
+    "DeleteUser",
     "ListUsers",
     "PasswordReset",
     "ResetUserPassword",
     "SetUserStatus",
     "UpdateUserProfile",
+    "UserFootprint",
+    "UserPurgePort",
     "generate_temporary_password",
 ]

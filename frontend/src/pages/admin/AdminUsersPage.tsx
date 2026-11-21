@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/table";
 import {
   createPlatformUser,
+  deletePlatformUser,
   listPlatformUsers,
   resetPlatformUserPassword,
   updatePlatformUser,
@@ -54,6 +55,8 @@ export function AdminUsersPage() {
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [credential, setCredential] = useState<Credential | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<PlatformUser | null>(null);
+  const [confirmName, setConfirmName] = useState("");
 
   const users = useQuery({
     queryKey: ["admin", "users"],
@@ -105,6 +108,24 @@ export function AdminUsersPage() {
       }),
     onSuccess: () => void refresh(),
   });
+
+  const remove = useMutation({
+    mutationFn: (user: PlatformUser) => deletePlatformUser(user.id, confirmName.trim()),
+    onSuccess: () => {
+      setDeleteTarget(null);
+      setConfirmName("");
+      void refresh();
+    },
+  });
+
+  const blocker = (user: PlatformUser) => {
+    const parts: string[] = [];
+    if (user.trades) parts.push(`${user.trades} 笔成交`);
+    if (user.positions) parts.push(`${user.positions} 个持仓`);
+    if (user.ledger) parts.push(`${user.ledger} 条资金流水`);
+    if (user.entries) parts.push(`${user.entries} 条比赛报名`);
+    return parts.join("、");
+  };
 
   const items = (users.data?.items ?? []).filter((user) => {
     const key = keyword.trim().toLowerCase();
@@ -211,6 +232,22 @@ export function AdminUsersPage() {
                         >
                           {user.status === "active" ? "停用" : "启用"}
                         </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-destructive"
+                          disabled={!user.deletable || remove.isPending}
+                          title={
+                            user.deletable ? undefined : `有${blocker(user)}，只能停用`
+                          }
+                          onClick={() => {
+                            remove.reset();
+                            setConfirmName("");
+                            setDeleteTarget(user);
+                          }}
+                        >
+                          删除
+                        </Button>
                       </div>
                     </TableCell>
                   </TableRow>
@@ -218,10 +255,13 @@ export function AdminUsersPage() {
               </TableBody>
             </Table>
           )}
-          {(create.isError || reset.isError || toggleStatus.isError) && (
+          {(create.isError || reset.isError || toggleStatus.isError || remove.isError) && (
             <p className="pt-2 text-sm text-destructive">
               {(
-                (create.error || reset.error || toggleStatus.error) as Error
+                (create.error ||
+                  reset.error ||
+                  toggleStatus.error ||
+                  remove.error) as Error
               ).message}
             </p>
           )}
@@ -302,6 +342,55 @@ export function AdminUsersPage() {
               复制
             </Button>
           </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>删除 {deleteTarget?.username}</DialogTitle>
+            <DialogDescription>
+              不可恢复：名下 {deleteTarget?.agent_count ?? 0} 个 agent、
+              {deleteTarget?.account_count ?? 0} 个账户，连同会话、笔记、绑定一起清掉。
+              有成交、持仓、资金流水或比赛报名的账号不能删，只能停用。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <Label htmlFor="delete-confirm">输入用户名确认</Label>
+            <Input
+              id="delete-confirm"
+              value={confirmName}
+              autoComplete="off"
+              placeholder={deleteTarget?.username}
+              onChange={(event) => setConfirmName(event.target.value)}
+            />
+          </div>
+          {remove.isError && (
+            <p className="text-sm text-destructive">
+              {(remove.error as Error).message}
+            </p>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleteTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={
+                remove.isPending ||
+                confirmName.trim() !== (deleteTarget?.username ?? "")
+              }
+              onClick={() => {
+                if (deleteTarget) remove.mutate(deleteTarget);
+              }}
+            >
+              删除
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

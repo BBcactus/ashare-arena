@@ -6,6 +6,7 @@ import type {
   ContestEligibility,
   ContestStatus,
 } from "@/lib/competition-types";
+import type { PaginationMeta } from "@/lib/types";
 
 export class AdminApiError extends Error {
   status: number;
@@ -271,6 +272,12 @@ export interface PlatformUser {
   created_at: string | null;
   agent_count: number;
   account_count: number;
+  /** 有成交/持仓/资金流水/比赛报名时 deletable=false，只能停用 */
+  trades: number;
+  positions: number;
+  ledger: number;
+  entries: number;
+  deletable: boolean;
 }
 
 export function listPlatformUsers() {
@@ -306,6 +313,14 @@ export function updatePlatformUser(
   input: { display_name?: string; status?: string }
 ) {
   return adminRequest<PlatformUser>("PATCH", `/admin/users/${userId}`, input);
+}
+
+/** 真删：连同名下 agent / 空账户 / 会话一起清掉，confirm 必须回传用户名。 */
+export function deletePlatformUser(userId: number, confirm: string) {
+  return adminRequest<{ id: number; username: string; deleted: boolean }>(
+    "DELETE",
+    `/admin/users/${userId}?confirm=${encodeURIComponent(confirm)}`
+  );
 }
 
 /* ---------------- 比赛管理（/admin/contests） ---------------- */
@@ -402,4 +417,178 @@ export function transitionAdminContest(
     `/admin/contests/${contestId}/transition`,
     { status, reason }
   );
+}
+
+// ---------------------------------------------------------------- Agent 管理（只读）
+
+export interface AdminAgentAccount {
+  account_id: number;
+  name: string;
+  is_default: boolean;
+  cash: number;
+  market_value: number;
+  equity: number;
+  /** 权益 − 日初权益；日初未落库时为 null（不当 0）。 */
+  day_pnl: number | null;
+  day_start_date: string | null;
+  /** 有持仓但 last_price<=0 的只数，>0 时权益不全。 */
+  unpriced: number;
+}
+
+export interface AdminAgentContestRef {
+  contest_id: number;
+  name: string;
+  status: string;
+}
+
+export interface AdminAgentRow {
+  id: number;
+  agent_id: number;
+  principal_id: number;
+  name: string;
+  role: string;
+  /** 生命周期：active / paused / disabled。 */
+  status: string;
+  /** 存活推导：online / idle / offline。 */
+  liveness: string;
+  auto_level: string;
+  autoexec_enabled: boolean;
+  engine: string | null;
+  engine_bound_at: string | null;
+  owner_user_id: number | null;
+  owner_username: string | null;
+  capital: number;
+  account: AdminAgentAccount | null;
+  contest: AdminAgentContestRef | null;
+  last_wake_at: string | null;
+  pending_events: number;
+  dead_events: number;
+  created_at: string | null;
+}
+
+export interface AdminAgentDetail extends AdminAgentRow {
+  memory_namespace: string;
+  mandate: {
+    max_position_pct: number;
+    max_gross_pct: number;
+    max_daily_loss_pct: number;
+    max_trades_per_day: number;
+  };
+  wake_policy: {
+    on: string[];
+    where: Record<string, unknown>;
+    priority: number | null;
+    budget: Record<string, unknown>;
+  };
+  memory: {
+    notes: number;
+    open_agenda: number;
+    open_plans: number;
+    thesis: string;
+    last_review: string | null;
+  };
+}
+
+export interface AdminAgentRun {
+  id: number;
+  session_id: string;
+  state: string;
+  outcome: string | null;
+  origin: string;
+  access: string;
+  token_used: number;
+  started_at: string | null;
+  ended_at: string | null;
+}
+
+export interface AdminAgentMemory {
+  desk: {
+    thesis: string;
+    watchlist: unknown[];
+    open_questions: unknown[];
+    constraints: Record<string, unknown>;
+    last_review: string | null;
+    updated_at: string | null;
+  };
+  agenda: {
+    id: number;
+    kind: string;
+    question: string;
+    due_at: string | null;
+    priority: number;
+    status: string;
+  }[];
+  notes: {
+    id: number;
+    subject: string;
+    claim: string;
+    evidence: string;
+    confidence: number;
+    as_of: string | null;
+    created_at: string | null;
+  }[];
+  plans: {
+    plan_id: string;
+    thesis: string;
+    evidence: string;
+    triggers: Record<string, unknown>;
+    sizing: Record<string, unknown>;
+    stop: Record<string, unknown>;
+    invalidations: unknown[];
+    expiry: string | null;
+    status: string;
+    created_at: string | null;
+  }[];
+}
+
+export interface AdminAuditRow {
+  id: number;
+  actor_type: string;
+  actor_id: string;
+  action: string;
+  result: string;
+  trace_id: string | null;
+  detail: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export function listAdminAgentPage(params: {
+  q?: string;
+  status?: string;
+  page?: number;
+  page_size?: number;
+}) {
+  const search = new URLSearchParams();
+  if (params.q) search.set("q", params.q);
+  if (params.status) search.set("status", params.status);
+  search.set("page", String(params.page ?? 1));
+  search.set("page_size", String(params.page_size ?? 20));
+  return adminRequest<{ items: AdminAgentRow[]; count: number; pagination: PaginationMeta }>(
+    "GET",
+    `/admin/agents?${search.toString()}`
+  );
+}
+
+export function getAdminAgent(agentId: number) {
+  return adminRequest<AdminAgentDetail>("GET", `/admin/agents/${agentId}`);
+}
+
+export function listAdminAgentRuns(agentId: number, page = 1, pageSize = 20) {
+  return adminRequest<{
+    items: AdminAgentRun[];
+    count: number;
+    pagination: PaginationMeta;
+  }>("GET", `/admin/agents/${agentId}/runs?page=${page}&page_size=${pageSize}`);
+}
+
+export function getAdminAgentMemory(agentId: number) {
+  return adminRequest<AdminAgentMemory>("GET", `/admin/agents/${agentId}/memory`);
+}
+
+export function listAdminAgentAudit(agentId: number, page = 1, pageSize = 20) {
+  return adminRequest<{
+    items: AdminAuditRow[];
+    count: number;
+    pagination: PaginationMeta;
+  }>("GET", `/admin/agents/${agentId}/audit?page=${page}&page_size=${pageSize}`);
 }
