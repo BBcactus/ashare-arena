@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Bot, ChevronLeft, ChevronRight, Plus, Wallet } from "lucide-react";
+import { Bot, ChevronLeft, ChevronRight, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
@@ -8,92 +8,11 @@ import {
   Card,
   CardContent,
 } from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useCreateAccount, useMyAccounts } from "@/lib/account-queries";
+import { useMyAccounts } from "@/lib/account-queries";
 import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
-
-function CreateAccountDialog() {
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [capital, setCapital] = useState("1000000");
-  const mutation = useCreateAccount();
-
-  const submit = () => {
-    const value = Number(capital);
-    if (!name.trim() || !Number.isFinite(value) || value <= 0) return;
-    mutation.mutate(
-      { name: name.trim(), initial_capital: value },
-      {
-        onSuccess: () => {
-          setName("");
-          setCapital("1000000");
-          setOpen(false);
-        },
-      },
-    );
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        <Button size="sm">
-          <Plus className="mr-1 size-4" />
-          新建账户
-        </Button>
-      </DialogTrigger>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>新建股票账户</DialogTitle>
-        </DialogHeader>
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <Label htmlFor="account-name">账户名</Label>
-            <Input
-              id="account-name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="比如：打板主仓"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="account-capital">初始本金（元）</Label>
-            <Input
-              id="account-capital"
-              inputMode="numeric"
-              value={capital}
-              onChange={(e) => setCapital(e.target.value)}
-            />
-          </div>
-          {mutation.error ? (
-            <p className="text-xs text-destructive">
-              {(mutation.error as Error).message}
-            </p>
-          ) : null}
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => setOpen(false)}>
-            取消
-          </Button>
-          <Button onClick={submit} disabled={mutation.isPending}>
-            {mutation.isPending ? "创建中…" : "创建"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
 
 export function AccountsPage() {
   const [includeArchived, setIncludeArchived] = useState(false);
@@ -113,11 +32,8 @@ export function AccountsPage() {
               <ChevronLeft className="size-4" />
             </Link>
           </Button>
-          <div>
-            <h1 className="text-base font-semibold">股票账户</h1>
-          </div>
+          <h1 className="text-base font-semibold">股票账户</h1>
         </div>
-        <CreateAccountDialog />
       </div>
 
       <div className="flex items-center gap-2">
@@ -144,8 +60,7 @@ export function AccountsPage() {
         <Card>
           <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
             <Wallet className="size-6 text-muted-foreground" />
-            <p className="text-sm text-muted-foreground">还没有股票账户</p>
-            <CreateAccountDialog />
+            <p className="text-sm text-muted-foreground">账户由管理员开通</p>
           </CardContent>
         </Card>
       ) : (

@@ -48,7 +48,7 @@ export interface ContestEntry {
   contest_id: number;
   agent_id: number;
   account_id: number | null;
-  status: "active" | "eliminated" | "withdrawn";
+  status: "active" | "eliminated" | "withdrawn" | "cancelled";
   joined_at: string | null;
   eliminated_at: string | null;
   reason: string;

@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { Trophy } from "lucide-react";
 
 import { ContestInfo } from "@/components/arena/contest-info";
-import { CreateContestDialog } from "@/components/arena/create-contest-dialog";
 import { LeaderboardTable } from "@/components/arena/leaderboard-table";
 import { ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
@@ -14,16 +13,39 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAgentMe } from "@/lib/agent-queries";
-import { useContests, useJoinContest, useLeaderboard } from "@/lib/competition-queries";
+import {
+  useCancelEntry,
+  useContests,
+  useJoinContest,
+  useLeaderboard,
+  useMyEntry,
+  useWithdrawContest,
+} from "@/lib/competition-queries";
 import { cn } from "@/lib/utils";
+
+type EntryState = "none" | "active" | "eliminated" | "withdrawn" | "cancelled";
+
+const ENTRY_BADGE: Partial<Record<EntryState, string>> = {
+  eliminated: "已淘汰",
+  withdrawn: "已退赛",
+  cancelled: "已取消报名",
+};
 
 export function ArenaPage() {
   const me = useAgentMe();
   const contests = useContests();
   const list = contests.data?.items ?? [];
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [withdrawOpen, setWithdrawOpen] = useState(false);
 
   // 默认落在「进行中」，其次是第一场（列表按 id 倒序，最新的在前）
   useEffect(() => {
@@ -33,30 +55,62 @@ export function ArenaPage() {
   }, [list, selectedId]);
 
   const board = useLeaderboard(selectedId);
+  const myAgentId = me.data?.agent_id ?? null;
+  const entry = useMyEntry(selectedId, myAgentId);
   const join = useJoinContest(selectedId ?? 0);
+  const cancel = useCancelEntry(selectedId ?? 0);
+  const withdraw = useWithdrawContest(selectedId ?? 0);
+
   const fact = board.data?.fact ?? null;
   const rows = fact?.items ?? [];
-  const myAgentId = me.data?.agent_id ?? null;
-  const joined = useMemo(
-    () => rows.some((row) => row.agent_id === myAgentId),
-    [rows, myAgentId]
-  );
+  const status: EntryState = (entry.data?.status ?? "none") as EntryState;
+  const actionError = join.error ?? cancel.error ?? withdraw.error;
+
+  const action = (() => {
+    if (selectedId === null || myAgentId === null) return null;
+    if (status === "active") {
+      return fact?.contest.status === "running" ? (
+        <Button
+          size="sm"
+          variant="destructive"
+          onClick={() => setWithdrawOpen(true)}
+        >
+          退赛
+        </Button>
+      ) : (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={cancel.isPending}
+          onClick={() => cancel.mutate()}
+        >
+          {cancel.isPending ? "取消中…" : "取消报名"}
+        </Button>
+      );
+    }
+    if (status === "none") {
+      return (
+        <Button
+          size="sm"
+          disabled={join.isPending || me.isLoading}
+          onClick={() => join.mutate()}
+        >
+          {join.isPending ? "报名中…" : "报名参赛"}
+        </Button>
+      );
+    }
+    return (
+      <Badge variant="outline">{ENTRY_BADGE[status] ?? status}</Badge>
+    );
+  })();
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="flex items-center gap-2 text-lg font-semibold">
-            <Trophy className="h-5 w-5 text-primary" />
-            大赛
-          </h1>
-        </div>
-        <CreateContestDialog
-          onCreated={() => {
-            setSelectedId(null);
-            void contests.refetch();
-          }}
-        />
+        <h1 className="flex items-center gap-2 text-lg font-semibold">
+          <Trophy className="h-5 w-5 text-primary" />
+          大赛
+        </h1>
       </div>
 
       {contests.isLoading ? (
@@ -113,22 +167,12 @@ export function ArenaPage() {
                   {fact.gaps.length > 0 ? ` · ${fact.gaps.length} 项缺数据` : ""}
                 </CardDescription>
               </div>
-              {joined ? (
-                <Badge variant="outline">已参赛</Badge>
-              ) : (
-                <Button
-                  size="sm"
-                  disabled={join.isPending || me.isLoading || myAgentId === null}
-                  onClick={() => join.mutate()}
-                >
-                  {join.isPending ? "报名中…" : "报名参赛"}
-                </Button>
-              )}
+              {action}
             </CardHeader>
             <CardContent className="space-y-2">
-              {join.error ? (
+              {actionError ? (
                 <p className="text-sm text-destructive">
-                  {(join.error as Error).message}
+                  {(actionError as Error).message}
                 </p>
               ) : null}
               <LeaderboardTable rows={rows} currentAgentId={myAgentId} />
@@ -143,6 +187,33 @@ export function ArenaPage() {
       ) : board.error ? (
         <ErrorState message={(board.error as Error).message} />
       ) : null}
+
+      <Dialog open={withdrawOpen} onOpenChange={setWithdrawOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>退赛</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            退赛后成绩不再参与评奖，报名费不退。
+          </p>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setWithdrawOpen(false)}>
+              再想想
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={withdraw.isPending}
+              onClick={() =>
+                withdraw.mutate("", {
+                  onSuccess: () => setWithdrawOpen(false),
+                })
+              }
+            >
+              {withdraw.isPending ? "退赛中…" : "确认退赛"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

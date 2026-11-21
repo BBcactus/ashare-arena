@@ -7,8 +7,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet, apiPost } from "@/lib/api";
 import type {
   Contest,
-  ContestDuration,
-  ContestEligibility,
   ContestEntry,
   ContestStatus,
   LeaderboardFact,
@@ -58,23 +56,41 @@ export function useJoinContest(contestId: number) {
   });
 }
 
-export interface CreateContestInput {
-  name: string;
-  start_date: string;
-  duration: ContestDuration;
-  end_date?: string;
-  entry_fee?: number;
-  eligibility?: ContestEligibility;
-  initial_capital?: number;
+export interface MyEntry {
+  contest_id: number;
+  agent_id: number;
+  status: ContestEntry["status"] | null;
 }
 
-export function useCreateContest() {
+/** 当前 agent 在本场的报名状态（未报名时 status 为 null）。 */
+export function useMyEntry(contestId: number | null, agentId: number | null) {
+  return useQuery({
+    queryKey: ["contest", "me", contestId, agentId],
+    queryFn: () => apiGet<MyEntry>(`/contests/${contestId}/me`),
+    enabled: contestId !== null && agentId !== null,
+  });
+}
+
+export function useCancelEntry(contestId: number) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (input: CreateContestInput) =>
-      apiPost<Contest>("/contests", input),
+    mutationFn: () => apiPost<ContestEntry>(`/contests/${contestId}/cancel`, {}),
     onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["contest", "me", contestId] });
+      void qc.invalidateQueries({ queryKey: ["contest", "leaderboard", contestId] });
       void qc.invalidateQueries({ queryKey: ["contest", "list"] });
+    },
+  });
+}
+
+export function useWithdrawContest(contestId: number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (reason: string) =>
+      apiPost<ContestEntry>(`/contests/${contestId}/withdraw`, { reason }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["contest", "me", contestId] });
+      void qc.invalidateQueries({ queryKey: ["contest", "leaderboard", contestId] });
     },
   });
 }

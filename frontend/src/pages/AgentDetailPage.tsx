@@ -7,7 +7,6 @@ import {
   Pencil,
   RefreshCw,
   ShieldCheck,
-  Star,
   Trash2,
   Unlink,
   Wallet,
@@ -29,22 +28,12 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Tooltip,
@@ -52,13 +41,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import {
-  useAgentAccounts,
-  useBindAccount,
-  useMyAccounts,
-  useSetDefaultAccount,
-  useUnbindAccount,
-} from "@/lib/account-queries";
+import { useAgentAccounts } from "@/lib/account-queries";
 import { formatAmount } from "@/lib/format";
 import { useMyAgents } from "@/lib/user-queries";
 import { engineLabel } from "@/lib/user-auth";
@@ -89,123 +72,12 @@ function Hint({
   );
 }
 
-/** 绑账户对话框：只列「当前没绑 agent」的账户，避免撞到「一账户一 agent」。 */
-function BindAccountDialog({
-  agentId,
-  boundCount,
-}: {
-  agentId: number;
-  boundCount: number;
-}) {
-  const [open, setOpen] = useState(false);
-  const [selected, setSelected] = useState<number | null>(null);
-  const [asDefault, setAsDefault] = useState(false);
-  const accountsQuery = useMyAccounts();
-  const bind = useBindAccount(agentId);
-
-  const candidates = (accountsQuery.data?.items ?? []).filter(
-    (a) => !a.archived && a.bound_agent_id == null,
-  );
-
-  const submit = () => {
-    if (selected == null) return;
-    bind.mutate(
-      { account_id: selected, is_default: asDefault || boundCount === 0 },
-      {
-        onSuccess: () => {
-          setSelected(null);
-          setAsDefault(false);
-          setOpen(false);
-        },
-      },
-    );
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        <Button size="sm" variant="outline">
-          <Link2 className="mr-1 size-4" />
-          绑定账户
-        </Button>
-      </DialogTrigger>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>绑定股票账户</DialogTitle>
-          <DialogDescription>
-            已绑在其他 agent 的账户不在这里显示。
-          </DialogDescription>
-        </DialogHeader>
-        {candidates.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            没有可绑的空闲账户，先去「股票账户」建一个。
-          </p>
-        ) : (
-          <div className="max-h-64 space-y-1 overflow-auto">
-            {candidates.map((account) => (
-              <button
-                key={account.account_id}
-                type="button"
-                onClick={() => setSelected(account.account_id)}
-                className={`flex w-full items-center justify-between rounded-md border p-2 text-left text-sm transition-colors ${
-                  selected === account.account_id
-                    ? "border-primary bg-accent"
-                    : "hover:bg-accent/50"
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <Wallet className="size-4 text-muted-foreground" />
-                  {account.name}
-                </span>
-                <span className="text-xs tabular-nums text-muted-foreground">
-                  ¥{formatAmount(account.cash)}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-        <div className="flex items-center gap-2">
-          <input
-            id="as-default"
-            type="checkbox"
-            className="size-4 accent-primary"
-            checked={asDefault || boundCount === 0}
-            disabled={boundCount === 0}
-            onChange={(e) => setAsDefault(e.target.checked)}
-          />
-          <Label htmlFor="as-default" className="text-xs text-muted-foreground">
-            设为默认
-          </Label>
-        </div>
-        {bind.error ? (
-          <p className="text-xs text-destructive">
-            {(bind.error as Error).message}
-          </p>
-        ) : null}
-        <DialogFooter>
-          <Button variant="outline" onClick={() => setOpen(false)}>
-            取消
-          </Button>
-          <Button
-            onClick={submit}
-            disabled={selected == null || bind.isPending}
-          >
-            {bind.isPending ? "绑定中…" : "绑定"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 export function AgentDetailPage() {
   const { agentId } = useParams();
   const navigate = useNavigate();
   const id = Number(agentId);
   const agentsQuery = useMyAgents();
   const bindings = useAgentAccounts(Number.isFinite(id) ? id : null);
-  const unbind = useUnbindAccount(id);
-  const setDefault = useSetDefaultAccount(id);
   const [dialog, setDialog] = useState<
     "edit" | "bind" | "unbind" | "delete" | null
   >(null);
@@ -288,7 +160,6 @@ export function AgentDetailPage() {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <BindAccountDialog agentId={id} boundCount={rows.length} />
           <Button
             size="sm"
             variant="outline"
@@ -396,35 +267,9 @@ export function AgentDetailPage() {
                 <span className="text-xs tabular-nums text-muted-foreground">
                   ¥{formatAmount(row.equity ?? row.cash)}
                 </span>
-                {!row.is_default ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setDefault.mutate(row.account_id)}
-                    disabled={setDefault.isPending}
-                  >
-                    <Star className="mr-1 size-3.5" />
-                    设默认
-                  </Button>
-                ) : null}
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="text-muted-foreground"
-                  onClick={() => unbind.mutate(row.account_id)}
-                  disabled={unbind.isPending}
-                >
-                  <Unlink className="mr-1 size-3.5" />
-                  解绑
-                </Button>
               </div>
             ))
           )}
-          {unbind.error ? (
-            <p className="text-xs text-destructive">
-              {(unbind.error as Error).message}
-            </p>
-          ) : null}
           {bindings.data && rows.length > 0 ? (
             <div className="flex items-center justify-between border-t pt-2 text-[11px] text-muted-foreground">
               <span>合计</span>

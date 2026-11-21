@@ -9,6 +9,7 @@ import {
   SlidersHorizontal,
   Trophy,
   UserCog,
+  Wallet,
   type LucideIcon,
 } from "lucide-react";
 
@@ -47,12 +48,20 @@ export const ADMIN_NAV: AdminNavGroup[] = [
     group: "运营",
     items: [
       {
+        to: "/admin/accounts",
+        label: "账户管理",
+        icon: Wallet,
+        slice: "D",
+        description: "统一开通、改名、归档与删除资本账户；用户侧只读。",
+        plans: [],
+      },
+      {
         to: "/admin/contests",
         label: "比赛管理",
         icon: Trophy,
         slice: "D",
         description: "赛事全生命周期：草稿、发布、报名审核、结算与归档。",
-        plans: ["赛事列表与七态流转", "报名审核", "结算触发与奖金分配", "排行榜快照"],
+        plans: [],
       },
       {
         to: "/admin/agents",

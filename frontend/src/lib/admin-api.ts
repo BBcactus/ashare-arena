@@ -1,5 +1,11 @@
 /** 管理后台 REST 客户端：Cookie 会话 + CSRF 头，与面向 agent 的 `lib/api.ts` 分开。 */
 import { API_PREFIX } from "@/lib/api";
+import type {
+  Contest,
+  ContestDuration,
+  ContestEligibility,
+  ContestStatus,
+} from "@/lib/competition-types";
 
 export class AdminApiError extends Error {
   status: number;
@@ -61,7 +67,7 @@ const CSRF_HEADERS = {
 } as const;
 
 async function adminRequest<T>(
-  method: "GET" | "POST" | "DELETE",
+  method: "GET" | "POST" | "PATCH" | "DELETE",
   path: string,
   body?: unknown
 ): Promise<T> {
@@ -151,3 +157,171 @@ export const adminMeQueryOptions = {
   retry: false,
   staleTime: 30_000,
 };
+
+/* ---------------- 账户管理（/admin/accounts） ---------------- */
+
+export interface AdminAccount {
+  account_id: number;
+  name: string;
+  principal_id: number;
+  source: string;
+  currency: string;
+  initial_capital: number;
+  cash: number;
+  available_cash: number;
+  archived: boolean;
+  archived_at: string | null;
+  bound_agent_ids: number[];
+  contest_id: number | null;
+  owner_agent_id: number | null;
+}
+
+export interface AdminPrincipalOption {
+  principal_id: number;
+  kind: string;
+  display_name: string;
+}
+
+export function listAdminAccounts(includeArchived = true) {
+  return adminRequest<{ items: AdminAccount[]; count: number }>(
+    "GET",
+    `/admin/accounts?include_archived=${includeArchived}`
+  );
+}
+
+export function listAdminPrincipals() {
+  return adminRequest<{ items: AdminPrincipalOption[] }>(
+    "GET",
+    "/admin/principals"
+  );
+}
+
+export function createAdminAccount(input: {
+  principal_id: number;
+  name?: string;
+  initial_capital?: number;
+}) {
+  return adminRequest<AdminAccount>("POST", "/admin/accounts", input);
+}
+
+export function renameAdminAccount(accountId: number, name: string) {
+  return adminRequest<AdminAccount>("PATCH", `/admin/accounts/${accountId}`, {
+    name,
+  });
+}
+
+export function archiveAdminAccount(accountId: number) {
+  return adminRequest<AdminAccount>(
+    "POST",
+    `/admin/accounts/${accountId}/archive`
+  );
+}
+
+export function unarchiveAdminAccount(accountId: number) {
+  return adminRequest<AdminAccount>(
+    "POST",
+    `/admin/accounts/${accountId}/unarchive`
+  );
+}
+
+export interface AdminAgentOption {
+  agent_id: number;
+  name: string;
+  status: string;
+  principal_id: number;
+}
+
+export function listAdminAgents() {
+  return adminRequest<{ items: AdminAgentOption[] }>("GET", "/admin/agents");
+}
+
+export function bindAdminAccount(accountId: number, agentId: number) {
+  return adminRequest<{
+    account_id: number;
+    agent_id: number;
+    is_default: boolean;
+    created: boolean;
+  }>("POST", `/admin/accounts/${accountId}/bind`, { agent_id: agentId });
+}
+
+export function unbindAdminAccount(accountId: number, agentId: number) {
+  return adminRequest<{ account_id: number; agent_id: number; unbound: boolean }>(
+    "DELETE",
+    `/admin/accounts/${accountId}/bind?agent_id=${agentId}`
+  );
+}
+
+export function deleteAdminAccount(accountId: number) {
+  return adminRequest<{ account_id: number; deleted: boolean }>(
+    "DELETE",
+    `/admin/accounts/${accountId}`
+  );
+}
+
+/* ---------------- 比赛管理（/admin/contests） ---------------- */
+
+export interface AdminContestInput {
+  name: string;
+  start_date: string;
+  end_date?: string;
+  duration: ContestDuration;
+  entry_fee?: number;
+  eligibility?: ContestEligibility;
+  initial_capital?: number;
+  prize_split?: number[];
+}
+
+export interface AdminContestEntry {
+  id: number;
+  agent_id: number;
+  account_id: number | null;
+  status: string;
+  joined_at: string | null;
+  eliminated_at: string | null;
+  reason: string;
+}
+
+export function listAdminContests(status?: ContestStatus) {
+  return adminRequest<{ items: Contest[]; count: number }>(
+    "GET",
+    `/admin/contests?limit=100${status ? `&status=${status}` : ""}`
+  );
+}
+
+export function createAdminContest(input: AdminContestInput) {
+  return adminRequest<Contest>("POST", "/admin/contests", input);
+}
+
+export function updateAdminContest(
+  contestId: number,
+  input: Partial<AdminContestInput>
+) {
+  return adminRequest<Contest>("PATCH", `/admin/contests/${contestId}`, input);
+}
+
+export function listAdminContestEntries(contestId: number) {
+  return adminRequest<{ contest_id: number; items: AdminContestEntry[]; count: number }>(
+    "GET",
+    `/admin/contests/${contestId}/entries`
+  );
+}
+
+export function cancelAdminContest(contestId: number, reason: string) {
+  return adminRequest<Contest & { refunded: number }>(
+    "POST",
+    `/admin/contests/${contestId}/cancel`,
+    { reason }
+  );
+}
+
+export function settleAdminContest(contestId: number) {
+  return adminRequest<{
+    contest_id: number;
+    status: string;
+    paid: unknown[];
+    eliminated: unknown[];
+    gaps: string[];
+    settled_at: string;
+    already_settled?: boolean;
+  }>("POST", `/admin/contests/${contestId}/settle`);
+}
