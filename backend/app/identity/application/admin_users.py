@@ -1,0 +1,125 @@
+"""管理后台的用户管理用例（`docs/admin-console.md` §3 用户侧账号）。
+
+与 `users.py` 的分工：那边是用户自己注册/登录，这边是管理员代管
+（列表、创建、重置口令、启停用）。判断标准只有一条：
+**管理员能看到口令的唯一时刻是重置的那一次响应**，之后库里只有哈希。
+
+停用（`status=disabled`）是软删：登录、已登录请求、agent 唤醒都会被拒，
+但历史、账户、比赛报名都保留。
+"""
+
+from __future__ import annotations
+
+import secrets
+from dataclasses import dataclass
+
+from app.identity.application.users import MIN_PASSWORD_LEN, RegisterUser
+from app.identity.domain.models import UserAccount
+from app.identity.domain.password import hash_password
+from app.identity.domain.ports import IdentityRepositoryPort
+from app.shared.kernel.errors import InvalidArgument, NotFound
+
+USER_STATUSES = ("active", "disabled")
+
+# 去掉容易看错的 0/o/1/l/i，临时口令是要人手动抄的
+_TEMP_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+_TEMP_LENGTH = 12
+
+
+def generate_temporary_password(length: int = _TEMP_LENGTH) -> str:
+    return "".join(secrets.choice(_TEMP_ALPHABET) for _ in range(length))
+
+
+@dataclass(frozen=True, slots=True)
+class PasswordReset:
+    user: UserAccount
+    password: str
+    generated: bool
+
+
+@dataclass(slots=True)
+class ListUsers:
+    repo: IdentityRepositoryPort
+
+    async def execute(self) -> list[UserAccount]:
+        return await self.repo.list_user_accounts()
+
+
+@dataclass(slots=True)
+class CreateUser:
+    """管理员代开账号：校验规则与用户自助注册完全一致，不另立一套。"""
+
+    repo: IdentityRepositoryPort
+
+    async def execute(
+        self, *, username: str, password: str, display_name: str = ""
+    ) -> UserAccount:
+        return await RegisterUser(self.repo).execute(
+            username=username, password=password, display_name=display_name
+        )
+
+
+@dataclass(slots=True)
+class ResetUserPassword:
+    repo: IdentityRepositoryPort
+
+    async def execute(self, user_id: int, *, password: str | None = None) -> PasswordReset:
+        user = await self.repo.get_user_by_id(user_id)
+        if user is None:
+            raise NotFound("用户不存在", code="user.not_found")
+        generated = password is None or password == ""
+        plain = generate_temporary_password() if generated else password
+        assert plain is not None
+        if len(plain) < MIN_PASSWORD_LEN:
+            raise InvalidArgument(
+                f"口令至少 {MIN_PASSWORD_LEN} 位", code="user.weak_password"
+            )
+        await self.repo.update_user_password(user.id, password_hash=hash_password(plain))
+        await self.repo.commit()
+        return PasswordReset(user=user, password=plain, generated=generated)
+
+
+@dataclass(slots=True)
+class SetUserStatus:
+    repo: IdentityRepositoryPort
+
+    async def execute(self, user_id: int, *, status: str) -> UserAccount:
+        status = status.strip().lower()
+        if status not in USER_STATUSES:
+            raise InvalidArgument(
+                f"状态只能是 {'/'.join(USER_STATUSES)}", code="user.bad_status"
+            )
+        user = await self.repo.update_user_status(user_id, status=status)
+        if user is None:
+            raise NotFound("用户不存在", code="user.not_found")
+        await self.repo.commit()
+        return user
+
+
+@dataclass(slots=True)
+class UpdateUserProfile:
+    repo: IdentityRepositoryPort
+
+    async def execute(self, user_id: int, *, display_name: str) -> UserAccount:
+        name = display_name.strip()
+        if not name:
+            raise InvalidArgument("显示名不能为空", code="user.bad_display_name")
+        if len(name) > 32:
+            raise InvalidArgument("显示名最长 32 字", code="user.bad_display_name")
+        user = await self.repo.update_user_display_name(user_id, display_name=name)
+        if user is None:
+            raise NotFound("用户不存在", code="user.not_found")
+        await self.repo.commit()
+        return user
+
+
+__all__ = [
+    "USER_STATUSES",
+    "CreateUser",
+    "ListUsers",
+    "PasswordReset",
+    "ResetUserPassword",
+    "SetUserStatus",
+    "UpdateUserProfile",
+    "generate_temporary_password",
+]

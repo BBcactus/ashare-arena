@@ -391,6 +391,54 @@ class SqlIdentityRepository:
         ).scalar_one_or_none()
         return _user_account(row) if row is not None else None
 
+    async def get_user_by_id(self, user_account_id: int) -> UserAccount | None:
+        row = (
+            await self.session.execute(
+                select(UserAccountRow).where(UserAccountRow.id == user_account_id)
+            )
+        ).scalar_one_or_none()
+        return _user_account(row) if row is not None else None
+
+    async def list_user_accounts(self) -> list[UserAccount]:
+        rows = (
+            (await self.session.execute(select(UserAccountRow).order_by(UserAccountRow.id)))
+            .scalars()
+            .all()
+        )
+        return [_user_account(row) for row in rows]
+
+    async def update_user_password(
+        self, user_account_id: int, *, password_hash: str
+    ) -> None:
+        await self.session.execute(
+            update(UserAccountRow)
+            .where(UserAccountRow.id == user_account_id)
+            .values(password_hash=password_hash)
+        )
+        await self.session.flush()
+
+    async def update_user_status(
+        self, user_account_id: int, *, status: str
+    ) -> UserAccount | None:
+        return await self._update_user_row(user_account_id, {"status": status})
+
+    async def update_user_display_name(
+        self, user_account_id: int, *, display_name: str
+    ) -> UserAccount | None:
+        return await self._update_user_row(user_account_id, {"display_name": display_name})
+
+    async def _update_user_row(
+        self, user_account_id: int, values: dict[str, object]
+    ) -> UserAccount | None:
+        if values:
+            await self.session.execute(
+                update(UserAccountRow)
+                .where(UserAccountRow.id == user_account_id)
+                .values(**values)
+            )
+            await self.session.flush()
+        return await self.get_user_by_id(user_account_id)
+
     async def get_password_hash(self, user_account_id: int) -> str | None:
         return (
             await self.session.execute(

@@ -1,3 +1,12 @@
+---
+title: 管理后台
+aliases: [Admin Console, 后台管理]
+status: stable
+updated: 2026-11-22
+tags: [doc/spec, domain/system, domain/frontend]
+code_anchor: []
+---
+
 # 管理后台（Admin Console）
 
 > 给管理员/运营用的后台：**frontend 内 `/admin` 路由 + 路由守卫**，**多管理员账号 + RBAC 角色**，**写操作全审计**。与 C 端 5 栏物理隔离（独立 layout、独立鉴权栈、独立 `/api/v1/admin/*` 路由分组），但共用同一套 shadcn 组件、TanStack Query 约定和后端应用服务。
@@ -73,6 +82,7 @@ POST /api/v1/admin/auth/login  {username, password}
 │   ├─ /admin/contests/new      创建比赛（7 组参数表单）
 │   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
 ├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除）
+├─ /admin/users                 用户管理（列表 / 新建 / 重置口令 / 启停用）
 ├─ /admin/agents                Agent 管理
 │   └─ /admin/agents/:id        详情（mandate / 记忆 / 会话 / 审计）
 ├─ /admin/config                配置中心
@@ -123,6 +133,21 @@ POST /api/v1/admin/auth/login  {username, password}
 | 删除 | 仅无任何交易/持仓记录的空账户；有记录请归档 |
 
 **归属人**：`GET /api/v1/admin/principals` 只列非 agent 的人类主体。账户归属在 `capital_account.principal_id`，绑定关系回答「谁在用」（`account-ledger.md`）。
+
+### 3.1b 用户账号（identity）
+
+> **已落地（2026-11-22）**：`/admin/users` 页面 + `/api/v1/admin/users`。用户侧**没有**「忘记密码」自助入口，唯一出口是管理员重置；读 `identity:user:read`，写 `identity:user:write`（`operator` 读写、`analyst` 只读，见迁移 `20261125_userperm01`）。
+
+| 功能 | 说明 |
+|---|---|
+| 列表 | 用户名 / 显示名 / 状态 / agent 数 / 账户数 / 最近登录 / 注册时间；按用户名或显示名过滤 |
+| 新建 | 用户名 + 显示名 + 口令；口令留空自动生成临时口令（12 位，去掉易混字符） |
+| 重置口令 | 生成临时口令，**明文只在这次响应里出现一次**；库里仍只有 `pbkdf2` 哈希，审计只记 `generated` |
+| 停用 / 启用 | 软删：停用后登录被拒（`auth.user_disabled`），已登录请求也被 `load_user` 拒绝；历史、账户、报名全部保留 |
+
+- **不加删除**：用户下面挂着 agent / 账户 / 审计，删除会打断账务追溯，停用即终点。
+- **已签发的 JWT 不会因重置口令失效**（JWT 无状态、无用户会话表），最长续期见 `user_jwt_ttl_hours`；需要立刻踢下线时用停用再启用。
+- 审计动作：`admin.user.create` / `admin.user.reset_password` / `admin.user.update`，`actor_type='admin'`。
 
 ### 3.2 Agent 管理（agent + identity）
 
@@ -259,6 +284,17 @@ POST /api/v1/admin/auth/login  {username, password}
 | POST | `/admin/contests/{id}/recalculate` | `contest:settle:write` |
 | POST | `/admin/contests/{id}/settle` | `contest:settle:write` |
 | POST | `/admin/contests/{id}/eliminations/{agent_id}/revoke` | `contest:settle:write` |
+
+### 用户
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/users?q=&status=` | `identity:user:read` |
+| POST | `/admin/users` | `identity:user:write` |
+| POST | `/admin/users/{id}/password` | `identity:user:write` |
+| PATCH | `/admin/users/{id}` | `identity:user:write` |
+
+> 列表返回 `{items, count}`，每项含 `agent_count` / `account_count`（账户只数未归档的）；重置口令的明文只在这一次响应里出现。
 
 ### Agent
 

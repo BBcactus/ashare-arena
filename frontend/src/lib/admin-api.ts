@@ -258,6 +258,56 @@ export function deleteAdminAccount(accountId: number) {
   );
 }
 
+/* ---------------- 用户管理（/admin/users） ---------------- */
+
+/** 平台用户（注册/登录者），与后台管理员 `AdminUser` 不是一回事。 */
+export interface PlatformUser {
+  id: number;
+  principal_id: number;
+  username: string;
+  display_name: string;
+  status: string;
+  last_login_at: string | null;
+  created_at: string | null;
+  agent_count: number;
+  account_count: number;
+}
+
+export function listPlatformUsers() {
+  return adminRequest<{ items: PlatformUser[]; count: number }>(
+    "GET",
+    "/admin/users"
+  );
+}
+
+export function createPlatformUser(input: {
+  username: string;
+  password?: string;
+  display_name?: string;
+}) {
+  return adminRequest<{ user: PlatformUser; temporary_password: string | null }>(
+    "POST",
+    "/admin/users",
+    input
+  );
+}
+
+/** 不传 password 时后端生成临时口令，明文只在这次响应里出现。 */
+export function resetPlatformUserPassword(userId: number, password?: string) {
+  return adminRequest<{
+    user: PlatformUser;
+    password: string;
+    generated: boolean;
+  }>("POST", `/admin/users/${userId}/password`, { password: password || null });
+}
+
+export function updatePlatformUser(
+  userId: number,
+  input: { display_name?: string; status?: string }
+) {
+  return adminRequest<PlatformUser>("PATCH", `/admin/users/${userId}`, input);
+}
+
 /* ---------------- 比赛管理（/admin/contests） ---------------- */
 
 export interface AdminContestInput {

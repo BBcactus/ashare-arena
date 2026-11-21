@@ -9,6 +9,7 @@ import {
   SlidersHorizontal,
   Trophy,
   UserCog,
+  Users,
   Wallet,
   type LucideIcon,
 } from "lucide-react";
@@ -62,6 +63,14 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         slice: "D",
         description: "赛事全生命周期：草稿、发布、报名审核、结算与归档。",
         plans: [],
+      },
+      {
+        to: "/admin/users",
+        label: "用户管理",
+        icon: Users,
+        slice: "B",
+        description: "注册用户的列表、代开、重置口令与启停用。",
+        plans: ["用户列表", "重置口令", "启用 / 停用"],
       },
       {
         to: "/admin/agents",

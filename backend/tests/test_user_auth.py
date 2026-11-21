@@ -84,6 +84,35 @@ class FakeRepo:
     async def get_password_hash(self, user_account_id: int) -> str | None:
         return self.hashes.get(user_account_id)
 
+    async def get_user_by_id(self, user_account_id: int) -> UserAccount | None:
+        return self.users.get(user_account_id)
+
+    async def list_user_accounts(self) -> list[UserAccount]:
+        return list(self.users.values())
+
+    async def update_user_password(
+        self, user_account_id: int, *, password_hash: str
+    ) -> None:
+        self.hashes[user_account_id] = password_hash
+
+    async def update_user_status(
+        self, user_account_id: int, *, status: str
+    ) -> UserAccount | None:
+        user = self.users.get(user_account_id)
+        if user is None:
+            return None
+        self.users[user_account_id] = replace(user, status=status)
+        return self.users[user_account_id]
+
+    async def update_user_display_name(
+        self, user_account_id: int, *, display_name: str
+    ) -> UserAccount | None:
+        user = self.users.get(user_account_id)
+        if user is None:
+            return None
+        self.users[user_account_id] = replace(user, display_name=display_name)
+        return self.users[user_account_id]
+
     async def touch_user_login(self, user_account_id: int, *, at: datetime) -> None:
         self.logins.append((user_account_id, at))
 
@@ -328,3 +357,76 @@ def test_mcp_config_accepts_a_real_key_for_the_paste_ready_case() -> None:
     cfg = mcp_config("http://h", apikey="zt_live")
     server = cfg["mcpServers"]["ashare-arena"]  # type: ignore[index]
     assert server["headers"]["Authorization"] == "Bearer zt_live"
+
+
+# --------------------------------------------------------- 管理员代管用户
+
+
+async def _registered() -> tuple[FakeRepo, UserAccount]:
+    repo = FakeRepo()
+    user = await RegisterUser(repo).execute(username="awu", password="original-pass")
+    return repo, user
+
+
+async def test_admin_reset_generates_hashed_temporary_password():
+    from app.identity.application.admin_users import ResetUserPassword
+
+    repo, user = await _registered()
+    result = await ResetUserPassword(repo).execute(user.id)
+
+    assert result.generated is True
+    assert result.password != "original-pass"
+    # 库里只留哈希，而且新口令能校验通过
+    assert repo.hashes[user.id] != result.password
+    assert verify_password(result.password, repo.hashes[user.id])
+    assert not verify_password("original-pass", repo.hashes[user.id])
+
+
+async def test_admin_reset_accepts_explicit_password_and_checks_length():
+    from app.identity.application.admin_users import ResetUserPassword
+
+    repo, user = await _registered()
+    result = await ResetUserPassword(repo).execute(user.id, password="brand-new-pass")
+    assert result.generated is False
+    assert verify_password("brand-new-pass", repo.hashes[user.id])
+
+    with pytest.raises(InvalidArgument) as exc:
+        await ResetUserPassword(repo).execute(user.id, password="short")
+    assert exc.value.code == "user.weak_password"
+
+
+async def test_admin_reset_unknown_user_is_404_not_silent():
+    from app.identity.application.admin_users import ResetUserPassword
+
+    repo, _ = await _registered()
+    with pytest.raises(NotFound) as exc:
+        await ResetUserPassword(repo).execute(999)
+    assert exc.value.code == "user.not_found"
+
+
+async def test_admin_disable_then_login_is_refused():
+    from app.identity.application.admin_users import SetUserStatus
+
+    repo, user = await _registered()
+    await SetUserStatus(repo).execute(user.id, status="disabled")
+
+    login = LoginUser(repo, jwt_secret=SECRET, ttl_hours=1)
+    with pytest.raises(Forbidden) as exc:
+        await login.execute(username="awu", password="original-pass")
+    assert exc.value.code == "auth.user_disabled"
+
+    with pytest.raises(InvalidArgument) as exc:
+        await SetUserStatus(repo).execute(user.id, status="deleted")
+    assert exc.value.code == "user.bad_status"
+
+
+async def test_admin_rename_rejects_blank_display_name():
+    from app.identity.application.admin_users import UpdateUserProfile
+
+    repo, user = await _registered()
+    updated = await UpdateUserProfile(repo).execute(user.id, display_name="  阿武  ")
+    assert updated.display_name == "阿武"
+
+    with pytest.raises(InvalidArgument) as exc:
+        await UpdateUserProfile(repo).execute(user.id, display_name="   ")
+    assert exc.value.code == "user.bad_display_name"
