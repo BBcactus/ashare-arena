@@ -23,6 +23,10 @@ MAX_TEXT_CHARS = 4000
 #: 进度提示节流：同一句 2s 内只发一次，整轮最多 30 条（前端只显示最后一条）
 PROGRESS_MIN_INTERVAL_SECONDS = 2.0
 MAX_PROGRESS_EVENTS = 30
+#: 思考块：发**累计全文快照**（前端整体替换），节流避免每帧 POST
+THINKING_MIN_INTERVAL_SECONDS = 1.0
+THINKING_FLUSH_CHARS = 600
+MAX_THINKING_CHARS = 8000
 
 
 class TurnWriter:
@@ -38,6 +42,10 @@ class TurnWriter:
         self._last_progress = ""
         self._last_progress_at = 0.0
         self._progress_count = 0
+        #: 思考块累计全文 + 距上次发送的增量（CLI 只吐增量，这里攒成快照）
+        self._thinking = ""
+        self._thinking_pending = 0
+        self._thinking_last_flush = 0.0
         self.timing: dict[str, Any] = {}
 
     # -- 内部 -----------------------------------------------------------
@@ -69,7 +77,35 @@ class TurnWriter:
 
     async def start(self) -> None:
         """标记本轮开始：重跑（认领回收后）时清掉上次残留的增量。"""
+        self._thinking = ""
+        self._thinking_pending = 0
         await self._send("reset", {"reason": "turn start"})
+
+    async def thinking(self, text: str) -> None:
+        """思考增量 → 累计快照（节流后整段发送，前端替换而非追加）。"""
+        if not text or len(self._thinking) >= MAX_THINKING_CHARS:
+            return
+        self._thinking = (self._thinking + text)[:MAX_THINKING_CHARS]
+        self._thinking_pending += len(text)
+        now = time.monotonic()
+        if (
+            self._thinking_pending >= THINKING_FLUSH_CHARS
+            or now - self._thinking_last_flush >= THINKING_MIN_INTERVAL_SECONDS
+        ):
+            await self.flush_thinking()
+
+    async def flush_thinking(self) -> None:
+        if self._thinking_pending <= 0 or not self._thinking:
+            return
+        self._thinking_pending = 0
+        self._thinking_last_flush = time.monotonic()
+        await self._send("block", {"block": {"type": "thinking", "text": self._thinking}})
+
+    async def block(self, block: dict) -> None:
+        """结构化消息块（trade / quote）：CLI 的 MCP 工具结果映射而来。"""
+        if not block or not block.get("type"):
+            return
+        await self._send("block", {"block": block})
 
     async def delta(self, text: str) -> None:
         if not text:
@@ -106,6 +142,7 @@ class TurnWriter:
 
     async def done(self, text: str, **extra: Any) -> None:
         await self.flush()
+        await self.flush_thinking()
         payload = {"text": text[:MAX_TEXT_CHARS], **extra}
         if self.timing:
             payload["timing"] = self.timing
@@ -113,6 +150,7 @@ class TurnWriter:
 
     async def error(self, message: str, **extra: Any) -> None:
         await self.flush()
+        await self.flush_thinking()
         payload = {"message": message[:1000], **extra}
         if self.timing:
             payload["timing"] = self.timing

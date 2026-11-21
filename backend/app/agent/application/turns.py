@@ -15,6 +15,9 @@ from app.agent.domain.ports import AgentRepositoryPort, ConversationRepositoryPo
 from app.shared.kernel.errors import InvalidArgument
 
 MAX_TURN_EVENTS = 200
+#: 物化进 `meta.blocks` 的上限：卡片条数与思考全文长度（避免一条消息撑爆）
+MAX_BLOCKS = 20
+MAX_THINKING_CHARS = 8000
 
 
 class AppendTurnEvents:
@@ -58,17 +61,26 @@ class AppendTurnEvents:
                     conversation_id=conversation.id, batch_id=batch_id
                 )
             text = text.strip()[:MAX_CHAT_CHARS]
+            meta: dict = {"batch_id": batch_id, "streaming": False, "done": True}
+            blocks = _collect_blocks(
+                await self.conversations.list_events(
+                    conversation_id=conversation.id, batch_id=batch_id, limit=5000
+                )
+            )
+            if blocks:
+                meta["blocks"] = blocks
             row, _created = await self.chat.ensure_chat_message(
                 agent_id=agent_id,
                 role=ChatRole.AGENT,
                 content=text,
                 batch_id=batch_id,
-                meta={"batch_id": batch_id, "streaming": False, "done": True},
+                meta=meta,
             )
             message = {
                 "id": row.id,
                 "batch_id": batch_id,
                 "content": row.content,
+                "blocks": blocks,
                 "created_at": row.created_at.isoformat() if row.created_at else None,
             }
 
@@ -186,6 +198,58 @@ class SetCliSession:
             agent_id=agent_id, cli=cli, session_id=session_id
         )
         return {"cli": cli, "session_id": session_id}
+
+
+def _collect_blocks(events) -> list[dict]:
+    """把一个 batch 的 block 事件汇总成 `meta.blocks`。
+
+    - 只认最后一次 `reset` 之后的事件：续用会话失败重跑时，前半截卡片不算数；
+    - `thinking` 只保留最后一份快照（listener 发的是累计全文）；
+    - `trade` / `quote` 按 `tool_use_id` 去重（缺 id 时退化为业务键）。
+    """
+    reset_sequence = -1
+    for event in events:
+        if _kind(event) == ConversationEventKind.RESET.value:
+            reset_sequence = event.sequence
+
+    thinking = ""
+    cards: list[dict] = []
+    seen: set[str] = set()
+    for event in events:
+        if event.sequence <= reset_sequence or _kind(event) != ConversationEventKind.BLOCK.value:
+            continue
+        block = event.payload.get("block")
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "thinking":
+            value = str(block.get("text") or "")
+            if value:
+                thinking = value[:MAX_THINKING_CHARS]
+            continue
+        if btype not in ("trade", "quote"):
+            continue
+        key = str(block.get("tool_use_id") or "")
+        if not key:
+            key = ":".join(
+                str(block.get(field) or "")
+                for field in ("type", "order_id", "code", "as_of")
+            )
+        if key in seen:
+            continue
+        seen.add(key)
+        cards.append(block)
+
+    out: list[dict] = []
+    if thinking:
+        out.append({"type": "thinking", "text": thinking})
+    out.extend(cards[:MAX_BLOCKS])
+    return out
+
+
+def _kind(event) -> str:
+    kind = event.kind
+    return getattr(kind, "value", str(kind))
 
 
 def _event_payload(event) -> dict:

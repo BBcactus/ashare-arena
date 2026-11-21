@@ -7,7 +7,7 @@ import {
   StreamingBubble,
 } from "@/components/chat/message-bubble";
 import type { OptimisticTurn, TurnStreamState } from "@/lib/agent-queries";
-import type { ChatMessage } from "@/lib/agent-types";
+import { parseMessageBlocks, type ChatMessage } from "@/lib/agent-types";
 
 export interface AgentChatProps {
   items: ChatMessage[];
@@ -70,6 +70,7 @@ export function AgentChat({
           role={message.role}
           content={message.content}
           createdAt={message.created_at}
+          blocks={parseMessageBlocks(message.meta?.blocks)}
         />
       ))}
       {pending.map((turn) => (

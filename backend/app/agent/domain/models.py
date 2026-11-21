@@ -167,6 +167,8 @@ class ConversationEventKind(StrEnum):
     ERROR = "error"  # 本轮失败
     RESET = "reset"  # 覆盖已流式输出的内容（前端重绘全文）
     CANCEL = "cancel"  # 用户请求中断（等 listener 确认）
+    # 结构化消息块（thinking / trade / quote），服务端 done 时汇总进 meta.blocks
+    BLOCK = "block"
 
 
 @dataclass(frozen=True, slots=True)

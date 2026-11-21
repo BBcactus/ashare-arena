@@ -252,6 +252,66 @@ async def test_done_materializes_agent_message_once() -> None:
     assert replay["message"]["id"] == first["message"]["id"]
 
 
+async def test_done_materializes_blocks_into_message_meta() -> None:
+    """S4：block 事件汇总成 `meta.blocks`——思考取最后一份快照，卡片去重保序。"""
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+    batch = "turn-b-1"
+
+    fact = await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[
+            (ConversationEventKind.BLOCK, {"block": {"type": "thinking", "text": "看"}}, "b1"),
+            (ConversationEventKind.BLOCK, {"block": {"type": "thinking", "text": "看盘口"}}, "b2"),
+            (
+                ConversationEventKind.BLOCK,
+                {"block": {"type": "quote", "tool_use_id": "u1", "code": "600000"}},
+                "b3",
+            ),
+            (
+                ConversationEventKind.BLOCK,
+                {"block": {"type": "trade", "tool_use_id": "u2", "order_id": 9}},
+                "b4",
+            ),
+            # 同一 tool_use 的重复块（重放）只留一份
+            (
+                ConversationEventKind.BLOCK,
+                {"block": {"type": "trade", "tool_use_id": "u2", "order_id": 9}},
+                "b5",
+            ),
+            (ConversationEventKind.DELTA, {"text": "已下单"}, "b6"),
+            (ConversationEventKind.DONE, {"text": "已下单"}, "b7"),
+        ],
+    )
+
+    blocks = fact["message"]["blocks"]
+    assert [block["type"] for block in blocks] == ["thinking", "quote", "trade"]
+    assert blocks[0]["text"] == "看盘口"
+    assert chat.chat[0].meta["blocks"] == blocks
+
+
+async def test_blocks_before_last_reset_are_dropped() -> None:
+    """续用会话失败重跑：reset 之前的思考与卡片不算数。"""
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+
+    fact = await use_case.execute(
+        agent_id=1,
+        batch_id="turn-b-2",
+        events=[
+            (ConversationEventKind.BLOCK, {"block": {"type": "thinking", "text": "旧的"}}, "r1"),
+            (ConversationEventKind.RESET, {"reason": "retry"}, "r2"),
+            (ConversationEventKind.BLOCK, {"block": {"type": "thinking", "text": "新的"}}, "r3"),
+            (ConversationEventKind.DONE, {"text": "好了"}, "r4"),
+        ],
+    )
+
+    assert [block["text"] for block in fact["message"]["blocks"]] == ["新的"]
+
+
 async def test_done_without_text_uses_concatenated_deltas() -> None:
     chat = FakeChatRepo()
     conversations = FakeConversationRepo()

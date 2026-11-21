@@ -4,7 +4,8 @@ import { AlertTriangle, Bot, RotateCcw, Square, User } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { MessageRole } from "@/lib/agent-types";
+import { BlockCards, splitBlocks, ThinkingBlock } from "@/components/chat/message-blocks";
+import type { MessageBlock, MessageRole } from "@/lib/agent-types";
 import type { TurnStreamState } from "@/lib/agent-queries";
 import { cn } from "@/lib/utils";
 
@@ -45,6 +46,8 @@ export interface MessageBubbleProps {
   role: MessageRole;
   content: string;
   createdAt?: string | null;
+  /** 结构化块（`meta.blocks`）：思考在气泡上方，卡片在正文下方 */
+  blocks?: MessageBlock[];
   /** 乐观消息：失败可在原地重试 */
   failed?: boolean;
   error?: string;
@@ -57,6 +60,7 @@ export function MessageBubble({
   role,
   content,
   createdAt,
+  blocks,
   failed = false,
   error,
   retrying = false,
@@ -74,6 +78,7 @@ export function MessageBubble({
   }
 
   const isUser = role === "user";
+  const { thinking, cards } = splitBlocks(isUser ? [] : (blocks ?? []));
   return (
     <div
       className={cn("flex gap-2", isUser ? "flex-row-reverse" : "flex-row")}
@@ -91,6 +96,7 @@ export function MessageBubble({
           {failed ? <span className="text-destructive">发送失败</span> : null}
           <span>{formatTime(createdAt)}</span>
         </div>
+        {thinking ? <ThinkingBlock text={thinking} /> : null}
         <div
           className={cn(
             "rounded-lg border px-3 py-2",
@@ -108,6 +114,7 @@ export function MessageBubble({
             <Markdown className="markdown">{content}</Markdown>
           )}
         </div>
+        <BlockCards blocks={cards} />
         {failed && onRetry ? (
           <div className="flex items-center gap-2">
             {error ? (
@@ -156,6 +163,7 @@ export function StreamingBubble({
   cancelling = false,
 }: StreamingBubbleProps) {
   const hasText = stream.text.trim().length > 0;
+  const { thinking, cards } = splitBlocks(stream.blocks);
   const failed = stream.status === "error";
   const running =
     stream.status === "streaming" || stream.status === "cancelling";
@@ -223,6 +231,7 @@ export function StreamingBubble({
             </span>
           ) : null}
         </div>
+        {thinking ? <ThinkingBlock text={thinking} streaming={running} /> : null}
         <div
           className={cn(
             "rounded-lg border bg-card px-3 py-2",
@@ -256,6 +265,7 @@ export function StreamingBubble({
             </div>
           )}
         </div>
+        <BlockCards blocks={cards} />
         {running && onCancel ? (
           <div className="flex items-center justify-end">
             <Button

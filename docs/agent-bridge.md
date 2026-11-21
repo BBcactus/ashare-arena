@@ -80,6 +80,8 @@ listener 认领后**不再自己拼消息**（不调 start_message/chunk/finish�
 | `reset` | 本轮开始（重跑时清掉上次残留增量） |
 | `delta` | 增量文本 `{text}`（listener 攒 0.4s / 400 字发一次） |
 | `progress` | 过程提示 `{message}`（可选） |
+| `block` | 结构化消息块 `{block}`：`thinking`（累计全文快照，前端替换）/ `trade`（单笔委托，来自 `order_place`、`order_cancel`）/ `quote`（单只行情，来自 `quote_get`）；`done` 时按序汇总进 `chat_message.meta.blocks` |
+| `cancel` | 用户请求中断（服务端写，listener 轮询到即杀进程树） |
 | `done` | 收尾 `{text, exit_code, timed_out, duration_s}` → 服务端物化一条 agent 气泡 |
 | `error` | 失败 `{message}`，不物化（增量仍可回放） |
 

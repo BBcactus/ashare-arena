@@ -135,7 +135,7 @@ reset → (delta|progress)* → done | error | cancelled
 | **S1（本次）** | `engine` 绑定 + `PATCH`/`unbind`/`DELETE` + 事件 + listener 清理 + 前端管理卡 | — |
 | **S2（本次）** | turn 状态与中断（`cancel` 端点 + 前端状态条/中断按钮 + `stalled` 判定） | S1 |
 | **S3（本次）** | 活动流分类 + 详情面板 + 关联链 | — |
-| S4 | 消息 `blocks` 协议 + `thinking`/`trade`/`quote` 三类卡片 | S2 |
+| **S4（本次）** | 消息 `blocks` 协议 + `thinking`/`trade`/`quote` 三类卡片 | S2 |
 | S5 | 群聊房间 + `@` 唤醒 + 按引擎的 install 文档 | S1、S4 |
 
 > 每片都要：ruff + pytest + 前端 typecheck 过门闸，真机跑通再交付。
@@ -161,3 +161,12 @@ reset → (delta|progress)* → done | error | cancelled
 - 后端 `app/agent/application/activity.py`：以 `wake_queue` 为主线（`RunRecord` 没有 event_id，只有 `session_id="wake:{id}"`），批量 `list_events_by_ids` 拿事件；`ActivityCategory`（`trade/market/risk/plan/memory/system`）+ `category_of()` 前缀最长匹配 + `_RELATED_KEYS` 关联对象 + `_TYPE_TITLE` 短标题。
 - `EventStorePort` 增 `list_events_by_ids` / `list_events_by_trace`；`GET /api/v1/events/{event_id}?trace_limit=` 返回 `{event, chain, agent_id}`；`GET /api/v1/activity?category=` 透传分类（非法值退化为全量）。
 - 前端 `ActivityPanel`：分类 chip（带计数）+ 列表项点击开右侧 `Sheet` 详情（严重级 / 类型 / 主体 / 来源 / trace 复制 / 关联对象 chip / payload JSON / 同链路事件高亮当前条）；`useEventTrace(eventId)` 懒加载链路。
+
+### S4 已完成
+
+- 事件流第 7 类 `kind='block'`（`ConversationEventKind.BLOCK`），payload 即块本身 `{"block": {"type": ...}}`。
+- listener（`app/agent/listener/runner.py`）：`StreamParser` 增 `thinking_delta` → `("thinking", 增量)`、`tool_use`（记 id→name/input，含 MCP 前缀 `mcp__ashare-arena__x` 归一）、`tool_result` → `block_from_tool_result()`；只给 `quote_get` 出 `quote` 卡、`order_place`/`order_cancel` 出 `trade` 卡（无 `fact` 的拒单/缺数据不出卡），同一 `tool_use_id` 只出一次。`run_cli_streaming` 增 `on_thinking` / `on_block` 回调。
+- `TurnWriter`：`thinking(text)` 攒累计全文 + 节流（1s / 600 字，上限 8000 字）后整段发快照；`block(block)` 直接转发；`done`/`error` 前补发未落的思考。`start()`（重跑）清空思考。
+- 服务端 `AppendTurnEvents`：done 时按 sequence 汇总本批 `block` 事件 → `meta.blocks`（只认最后一次 `reset` 之后；thinking 取最后一份快照；trade/quote 按 `tool_use_id` 去重、最多 20 张），`content` 仍为纯文本。
+- 前端：`TurnEventKind` 增 `block`；`TurnStreamState.blocks`（thinking 替换、卡片去重追加、reset 清空）；`MessageBubble` / `StreamingBubble` 渲染 blocks；新增 `components/chat/message-blocks.tsx`（`ThinkingBlock` 折叠、`TradeBlock`、`QuoteBlock`，涨跌只走 `text-up`/`text-down`）；`AgentChat` 从 `meta.blocks` 解析。
+- 未做（留给后续）：`memory` / `plan` / `review` / `stats` 卡与迷你 K 线；`kline_get`、`trade_query` 暂不出卡（口径待定）。

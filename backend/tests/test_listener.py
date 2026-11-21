@@ -259,7 +259,8 @@ async def test_run_session_uses_turn_events_when_batch_present(
 
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
-        on_progress=None, on_session=None, cancel_check=None,
+        on_progress=None, on_session=None, on_thinking=None, on_block=None,
+        cancel_check=None,
     ):
         if on_line is not None:
             await on_line("PO")
@@ -308,7 +309,8 @@ async def test_run_session_falls_back_to_legacy_without_batch(
 
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
-        on_progress=None, on_session=None, cancel_check=None,
+        on_progress=None, on_session=None, on_thinking=None, on_block=None,
+        cancel_check=None,
     ):
         return RunResult(exit_code=0, stdout="旧路径", stderr="", duration_s=0.1, timed_out=False)
 
@@ -393,6 +395,239 @@ def test_stream_parser_claude_uses_assistant_without_partials() -> None:
     assert parser.feed(json.dumps({"type": "system", "subtype": "hook_started"})) == []
 
 
+def test_stream_parser_claude_emits_thinking_and_quote_block() -> None:
+    """S4：thinking_delta 走思考块；MCP quote_get 结果变成 quote 卡（只出一次）。"""
+    import json
+
+    from app.agent.listener.runner import PARSER_CLAUDE, StreamParser
+
+    parser = StreamParser(PARSER_CLAUDE)
+
+    thought = parser.feed(
+        json.dumps(
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "thinking_delta", "thinking": "先看盘口"},
+                },
+            }
+        )
+    )
+    assert thought == [("thinking", "先看盘口")]
+
+    # content_block_start 只有空 input，整段 assistant 里才是完整入参
+    parser.feed(
+        json.dumps(
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start",
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "tu-q",
+                        "name": "mcp__ashare-arena__quote_get",
+                        "input": {},
+                    },
+                },
+            }
+        )
+    )
+    assert parser.feed(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu-q",
+                            "name": "mcp__ashare-arena__quote_get",
+                            "input": {"code": "600000"},
+                        }
+                    ]
+                },
+            }
+        )
+    ) == []
+
+    envelope = json.dumps(
+        {
+            "fact": {
+                "code": "600000",
+                "name": "浦发银行",
+                "price": 10.5,
+                "change_pct": 1.23,
+                "prev_close": 10.37,
+                "limit_up": 11.41,
+                "limit_down": 9.33,
+                "as_of": "2026-11-21T10:00:00+08:00",
+                "source": "tencent",
+            },
+            "gap": None,
+            "evidence": {},
+            "as_of": "2026-11-21T10:00:00+08:00",
+        }
+    )
+    result = {
+        "type": "user",
+        "message": {
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "tu-q",
+                    "content": [{"type": "text", "text": envelope}],
+                }
+            ]
+        },
+    }
+    events = parser.feed(json.dumps(result))
+    assert [kind for kind, _ in events] == ["block"]
+    block = events[0][1]
+    assert block["type"] == "quote"
+    assert block["code"] == "600000"
+    assert block["price"] == 10.5
+    assert block["tool_use_id"] == "tu-q"
+
+    # 同一 tool_use 的结果重复到达不再出卡
+    assert parser.feed(json.dumps(result)) == []
+
+
+def test_stream_parser_claude_maps_order_result_to_trade_block() -> None:
+    import json
+
+    from app.agent.listener.runner import PARSER_CLAUDE, StreamParser
+
+    parser = StreamParser(PARSER_CLAUDE)
+    parser.feed(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu-o",
+                            "name": "order_place",
+                            "input": {"code": "600000", "side": "buy"},
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    fact = {
+        "id": 42,
+        "code": "600000",
+        "side": "buy",
+        "price": 10.4,
+        "qty": 100,
+        "filled_qty": 0,
+        "avg_fill_price": None,
+        "status": "submitted",
+        "reason": "盘中突破",
+        "submitted_at": "2026-11-21T10:01:00+08:00",
+    }
+    block = parser.feed(
+        json.dumps(
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu-o",
+                            "content": json.dumps({"fact": fact, "gap": None}),
+                        }
+                    ]
+                },
+            }
+        )
+    )[0][1]
+    assert block["type"] == "trade"
+    assert block["order_id"] == 42
+    assert block["status"] == "submitted"
+    assert block["qty"] == 100
+    assert block["as_of"] == "2026-11-21T10:01:00+08:00"
+
+
+def test_stream_parser_skips_blocks_for_other_tools_and_missing_fact() -> None:
+    import json
+
+    from app.agent.listener.runner import PARSER_CLAUDE, StreamParser
+
+    parser = StreamParser(PARSER_CLAUDE)
+    for tool_id, name in (("tu-n", "note_add"), ("tu-q2", "quote_get")):
+        parser.feed(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "id": tool_id, "name": name, "input": {}}
+                        ]
+                    },
+                }
+            )
+        )
+    # 非出卡工具 / 没有 fact（拒单、缺数据）都不生成块
+    for tool_id in ("tu-n", "tu-q2"):
+        payload = json.dumps({"fact": None, "gap": "limit_up"})
+        assert (
+            parser.feed(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": tool_id,
+                                    "content": payload,
+                                }
+                            ]
+                        },
+                    }
+                )
+            )
+            == []
+        )
+
+
+async def test_turn_writer_sends_thinking_snapshot() -> None:
+    """S4：thinking 发累计全文快照（前端整体替换），并可随 done 一起收尾。"""
+    from app.agent.listener.turn import TurnWriter
+
+    client = FakeTurnClient()
+    writer = TurnWriter(client, batch_id="turn-t1", run_id="run-t")
+
+    await writer.thinking("先看")
+    await writer.flush_thinking()
+    await writer.thinking("盘口")
+    await writer.done("结论")
+
+    blocks = [event for _, event in client.batches if event["kind"] == "block"]
+    assert [event["payload"]["block"]["text"] for event in blocks] == [
+        "先看",
+        "先看盘口",
+    ]
+    assert client.kinds()[-1] == "done"
+
+
+async def test_turn_writer_sends_trade_block() -> None:
+    from app.agent.listener.turn import TurnWriter
+
+    client = FakeTurnClient()
+    writer = TurnWriter(client, batch_id="turn-b1", run_id="run-b")
+
+    await writer.block({"type": "trade", "order_id": 7, "code": "600000"})
+    await writer.start()  # 重跑：清掉思考，但不影响已发卡片
+
+    first = client.batches[0][1]
+    assert first["kind"] == "block"
+    assert first["payload"]["block"]["order_id"] == 7
+
+
 def test_resume_command_per_preset() -> None:
     from app.agent.listener.runner import PRESETS, resume_command
 
@@ -435,7 +670,8 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
 
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
-        on_progress=None, on_session=None, cancel_check=None,
+        on_progress=None, on_session=None, on_thinking=None, on_block=None,
+        cancel_check=None,
     ):
         seen["command"] = command
         seen["prompt"] = prompt
@@ -488,7 +724,8 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
 
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
-        on_progress=None, on_session=None, cancel_check=None,
+        on_progress=None, on_session=None, on_thinking=None, on_block=None,
+        cancel_check=None,
     ):
         prompts.append(prompt)
         commands.append(command)
@@ -541,7 +778,8 @@ async def test_run_session_cancel_writes_error_without_retry(
 
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
-        on_progress=None, on_session=None, cancel_check=None,
+        on_progress=None, on_session=None, on_thinking=None, on_block=None,
+        cancel_check=None,
     ):
         assert cancel_check is not None  # 有 batch 就必须能中断
         commands.append(command)

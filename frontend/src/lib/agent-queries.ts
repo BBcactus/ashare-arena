@@ -12,6 +12,7 @@ import type {
   AgentMe,
   ChatMessagesResult,
   EventDetailFact,
+  MessageBlock,
   QuotesResult,
   SendDirectiveResult,
   SendMessageResult,
@@ -19,6 +20,8 @@ import type {
   WatchSource,
   WatchlistResult,
 } from "@/lib/agent-types";
+import { parseMessageBlocks } from "@/lib/agent-types";
+
 import { streamTurnEvents } from "@/lib/turn-stream";
 import type { ToolResult } from "@/lib/types";
 
@@ -190,6 +193,8 @@ export function useAgentChat(limit = 200) {
 export interface TurnStreamState {
   text: string;
   progress: string | null;
+  /** 本轮的结构化消息块：thinking 整段替换，trade/quote 顺次追加 */
+  blocks: MessageBlock[];
   status: "idle" | "streaming" | "cancelling" | "done" | "error";
   error: string | null;
   /** 用户已点中断、等 listener 收尾（UI 别让人重复点） */
@@ -205,6 +210,7 @@ export interface TurnStreamState {
 const IDLE_TURN: TurnStreamState = {
   text: "",
   progress: null,
+  blocks: [],
   status: "idle",
   error: null,
   cancelRequested: false,
@@ -212,6 +218,30 @@ const IDLE_TURN: TurnStreamState = {
   lastEventAt: null,
   cancelled: false,
 };
+
+/** 往流式状态里并一块：thinking 覆盖前一份快照，卡片按 tool_use_id（或业务键）去重。 */
+function mergeBlock(blocks: MessageBlock[], block: MessageBlock): MessageBlock[] {
+  if (block.type === "thinking") {
+    const rest = blocks.filter((item) => item.type !== "thinking");
+    const text = String(block.text ?? "").trim();
+    return text ? [{ type: "thinking", text: String(block.text) }, ...rest] : rest;
+  }
+  const key =
+    block.tool_use_id ||
+    `${block.type}:${"order_id" in block ? block.order_id ?? "" : ""}:${block.code}:${
+      block.as_of ?? ""
+    }`;
+  const exists = blocks.some((item) => {
+    if (item.type !== block.type) return false;
+    const itemKey =
+      item.tool_use_id ||
+      `${item.type}:${"order_id" in item ? item.order_id ?? "" : ""}:${item.code}:${
+        item.as_of ?? ""
+      }`;
+    return itemKey === key;
+  });
+  return exists ? blocks : [...blocks, block];
+}
 
 /** 订阅一轮对话的 turn 事件（reset/delta/progress/done/error）。 */
 export function useTurnStream(batchId: string | null): TurnStreamState {
@@ -243,6 +273,7 @@ export function useTurnStream(batchId: string | null): TurnStreamState {
                 ...prev,
                 text: "",
                 progress: null,
+                blocks: [],
                 status: prev.cancelRequested ? "cancelling" : "streaming",
                 lastEventAt: at,
               };
@@ -258,6 +289,15 @@ export function useTurnStream(batchId: string | null): TurnStreamState {
                 progress: String(event.payload.message ?? ""),
                 lastEventAt: at,
               };
+            case "block": {
+              const [block] = parseMessageBlocks(event.payload.block);
+              if (!block) return prev;
+              return {
+                ...prev,
+                blocks: mergeBlock(prev.blocks, block),
+                lastEventAt: at,
+              };
+            }
             case "cancel":
               return {
                 ...prev,

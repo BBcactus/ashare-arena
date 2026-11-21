@@ -11,6 +11,8 @@ export type TurnEventKind =
   | "reset"
   | "delta"
   | "progress"
+  /** 结构化消息块：`payload.block`（thinking 是累计全文快照，trade/quote 是卡片） */
+  | "block"
   | "done"
   | "error"
   /** 用户请求中断（服务端写）：UI 立刻变「正在中断」，等 listener 落 error 终态 */

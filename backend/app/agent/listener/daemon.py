@@ -380,6 +380,16 @@ class Listener:
             if writer is not None:
                 await writer.progress(message)
 
+        async def on_thinking(text: str) -> None:
+            # 思考增量只在对话轮落消息块；唤醒轮（无 writer）不展示
+            if writer is not None:
+                await writer.thinking(text)
+
+        async def on_block(block: dict) -> None:
+            # MCP 工具结果映射的结构化卡片（trade / quote）
+            if writer is not None:
+                await writer.block(block)
+
         async def cancel_requested() -> bool:
             # 用户点「中断」→ 平台写 cancel 事件 → 这里轮询到就杀进程树
             return bool(batch_id) and await self.client.turn_cancel_requested(batch_id)
@@ -418,6 +428,8 @@ class Listener:
                 command=command,
                 on_line=on_line,
                 on_progress=on_progress,
+                on_thinking=on_thinking,
+                on_block=on_block,
                 cancel_check=cancel_requested if writer is not None else None,
             )
             # 用户中断/超时不是「会话过期」，别重跑（重跑会立刻又被杀，白烧一次）

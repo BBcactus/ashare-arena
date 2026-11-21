@@ -23,6 +23,59 @@ export interface ChatMessage {
   created_at: string | null;
 }
 
+/** 消息块：正文之外的结构化内容（`meta.blocks` / turn 事件流 `block`）。 */
+export type MessageBlock = ThinkingBlock | TradeBlock | QuoteBlock;
+
+export interface ThinkingBlock {
+  type: "thinking";
+  text: string;
+}
+
+/** 单笔委托/成交（MCP `order_place` / `order_cancel` 的结果）。 */
+export interface TradeBlock {
+  type: "trade";
+  tool_use_id?: string;
+  order_id?: number | null;
+  code: string;
+  name?: string;
+  side: string;
+  price: number | string | null;
+  qty: number | null;
+  filled_qty?: number | null;
+  avg_fill_price?: number | string | null;
+  status: string;
+  reason?: string;
+  as_of?: string | null;
+}
+
+/** 单只行情（MCP `quote_get` 的结果）。 */
+export interface QuoteBlock {
+  type: "quote";
+  tool_use_id?: string;
+  code: string;
+  name?: string;
+  price: number | string | null;
+  change_pct?: number | string | null;
+  prev_close?: number | string | null;
+  limit_up?: number | string | null;
+  limit_down?: number | string | null;
+  as_of?: string | null;
+  source?: string;
+}
+
+const BLOCK_TYPES = new Set(["thinking", "trade", "quote"]);
+
+/** 把 `meta.blocks`（后端落库的 JSON）收窄成已知块；脏数据直接丢弃。 */
+export function parseMessageBlocks(raw: unknown): MessageBlock[] {
+  const list = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? [raw] : [];
+  return list.filter(
+    (item): item is MessageBlock =>
+      typeof item === "object" &&
+      item !== null &&
+      BLOCK_TYPES.has(String((item as { type?: unknown }).type))
+  );
+}
+
 export interface ChatFact {
   items: ChatMessage[];
   count: number;

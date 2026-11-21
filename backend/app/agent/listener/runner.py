@@ -266,6 +266,8 @@ async def run_cli_streaming(
     on_line: Callable[[str], Awaitable[None]] | None = None,
     on_progress: Callable[[str], Awaitable[None]] | None = None,
     on_session: Callable[[str], Awaitable[None]] | None = None,
+    on_thinking: Callable[[str], Awaitable[None]] | None = None,
+    on_block: Callable[[dict], Awaitable[None]] | None = None,
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
 ) -> RunResult:
     """同 `run_cli`，但逐行把 stdout 解析成增量/进度交给回调。
@@ -274,6 +276,8 @@ async def run_cli_streaming(
     - `on_line`：可显示文本增量；
     - `on_progress`：过程提示（工具调用 / 状态）；
     - `on_session`：CLI 报出的会话号（落库供下一轮 resume）；
+    - `on_thinking`：思考增量（上游自行累计/节流）；
+    - `on_block`：结构化消息块（trade / quote，由 MCP 工具结果映射而来）；
     - `cancel_check`：每秒问一次「用户是否要求中断」，是就杀进程树；
     - stderr 边跑边排空（否则 verbose 输出会把管道写满卡死进程），逐行转进度。
     """
@@ -310,15 +314,22 @@ async def run_cli_streaming(
             stdout_chunks.append(line)
             for kind, value in parser.feed(line):
                 if kind == "delta":
-                    if first_output_s is None and value.strip():
+                    text = str(value)
+                    if first_output_s is None and text.strip():
                         first_output_s = time.monotonic() - started
                     if on_line is not None:
-                        await on_line(value)
+                        await on_line(text)
+                elif kind == "thinking":
+                    if on_thinking is not None:
+                        await on_thinking(str(value))
+                elif kind == "block":
+                    if on_block is not None and isinstance(value, dict):
+                        await on_block(value)
                 elif kind == "progress":
                     if on_progress is not None:
-                        await on_progress(value)
+                        await on_progress(str(value))
                 elif kind == "session" and on_session is not None:
-                    await on_session(value)
+                    await on_session(str(value))
 
     async def pump_stderr() -> None:
         assert process.stderr is not None
@@ -385,7 +396,11 @@ async def run_cli_streaming(
 
 
 class StreamParser:
-    """把 CLI 的一行输出解析成 `(kind, value)` 序列（`delta` / `progress` / `session`）。"""
+    """把 CLI 的一行输出解析成 `(kind, value)` 序列。
+
+    kind ∈ `delta`（可显示正文）/ `thinking`（思考增量）/ `progress`（过程提示）/
+    `session`（会话号）/ `block`（结构化消息块：trade / quote）。
+    """
 
     def __init__(self, parser: str = PARSER_RAW) -> None:
         self.parser = parser
@@ -394,8 +409,12 @@ class StreamParser:
         self.usage: dict[str, float] = {}
         #: claude 没开 partial 时只有整段 `assistant`，用它兜底；已流式则忽略避免重复
         self._partial_seen = False
+        #: tool_use id → {name, input}：tool_result 回来时按 id 找回工具名
+        self._tool_calls: dict[str, dict] = {}
+        #: 已经产出过消息块的 tool_use id（同一结果只出一张卡）
+        self._blocked_tools: set[str] = set()
 
-    def feed(self, line: str) -> list[tuple[str, str]]:
+    def feed(self, line: str) -> list[tuple[str, object]]:
         if not line.strip():
             return []
         if self.parser == PARSER_CLAUDE:
@@ -405,7 +424,7 @@ class StreamParser:
 
     # -- claude stream-json --------------------------------------------
 
-    def _feed_claude(self, line: str) -> list[tuple[str, str]]:
+    def _feed_claude(self, line: str) -> list[tuple[str, object]]:
         text = line.strip()
         if not text.startswith("{"):
             return [("delta", line)]
@@ -421,7 +440,7 @@ class StreamParser:
             subtype = obj.get("subtype")
             if subtype == "init":
                 sid = str(obj.get("session_id") or "")
-                events = [("progress", "已启动")]
+                events: list[tuple[str, object]] = [("progress", "已启动")]
                 if sid:
                     self.session_id = sid
                     events.insert(0, ("session", sid))
@@ -430,10 +449,9 @@ class StreamParser:
         if kind == "stream_event":
             return self._feed_stream_event(obj.get("event") or {})
         if kind == "assistant":
-            # 已经逐块流过就不再重复整段（partial 与 assistant 是同一份内容）
-            if self._partial_seen:
-                return []
-            return self._text_blocks((obj.get("message") or {}).get("content"))
+            return self._feed_assistant(obj.get("message") or {})
+        if kind == "user":
+            return self._feed_user(obj.get("message") or {})
         if kind == "result":
             sid = str(obj.get("session_id") or "")
             if sid:
@@ -460,35 +478,172 @@ class StreamParser:
         if isinstance(cost, (int, float)):
             self.usage["total_cost_usd"] = float(cost)
 
-    def _feed_stream_event(self, event: dict) -> list[tuple[str, str]]:
+    def _feed_stream_event(self, event: dict) -> list[tuple[str, object]]:
         etype = event.get("type")
         if etype == "content_block_delta":
             delta = event.get("delta") or {}
-            if delta.get("type") == "text_delta":
+            dtype = delta.get("type")
+            if dtype == "text_delta":
                 piece = str(delta.get("text") or "")
                 if not piece:
                     return []
                 self._partial_seen = True
                 return [("delta", piece)]
+            if dtype == "thinking_delta":
+                piece = str(delta.get("thinking") or "")
+                return [("thinking", piece)] if piece else []
             return []
         if etype == "content_block_start":
             block = event.get("content_block") or {}
             if block.get("type") == "tool_use":
+                self._remember_tool_use(block)
                 return [("progress", f"调用 {block.get('name') or '工具'}")]
             return []
         return []
 
-    @staticmethod
-    def _text_blocks(content) -> list[tuple[str, str]]:
-        if not isinstance(content, list):
-            return []
-        out: list[tuple[str, str]] = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
+    def _feed_assistant(self, message: dict) -> list[tuple[str, object]]:
+        """整段 assistant 消息：补全 tool_use 入参；无 partial 时兜底正文。"""
+        out: list[tuple[str, object]] = []
+        for block in message.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                # partial 模式下 content_block_start 只有空 input，这里补全
+                self._remember_tool_use(block)
+            elif block.get("type") == "text" and not self._partial_seen:
                 value = block.get("text")
                 if isinstance(value, str) and value:
                     out.append(("delta", value))
         return out
+
+    def _feed_user(self, message: dict) -> list[tuple[str, object]]:
+        """工具结果：把 MCP 的 `{fact,gap,evidence,as_of}` 映射成消息块。"""
+        out: list[tuple[str, object]] = []
+        for block in message.get("content") or []:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            tool_id = str(block.get("tool_use_id") or "")
+            call = self._tool_calls.get(tool_id)
+            if call is None or tool_id in self._blocked_tools:
+                continue
+            card = block_from_tool_result(
+                str(call.get("name") or ""),
+                _tool_result_text(block.get("content")),
+                tool_use_id=tool_id,
+            )
+            if card is not None:
+                self._blocked_tools.add(tool_id)
+                out.append(("block", card))
+        return out
+
+    def _remember_tool_use(self, block: dict) -> None:
+        tool_id = str(block.get("id") or "")
+        if not tool_id:
+            return
+        call = self._tool_calls.setdefault(tool_id, {})
+        if block.get("name"):
+            call["name"] = str(block["name"])
+        if isinstance(block.get("input"), dict) and block["input"]:
+            call["input"] = block["input"]
+
+
+#: 工具名可能带 MCP 前缀（`mcp__ashare-arena__quote_get`）或点号（`quote.get`）
+def normalize_tool_name(name: str) -> str:
+    tail = name.rsplit("__", 1)[-1].strip()
+    return tail.replace(".", "_")
+
+
+def _tool_result_text(content: object) -> str:
+    """tool_result.content 可能是字符串或 `[{type:text,text}]` 列表。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            str(item.get("text") or "")
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        ]
+        return "\n".join(part for part in parts if part)
+    return ""
+
+
+#: 出卡工具：行情 / 委托（其余工具调用只显示进度，不生成块）
+QUOTE_TOOLS = frozenset({"quote_get"})
+TRADE_TOOLS = frozenset({"order_place", "order_cancel"})
+
+
+def block_from_tool_result(
+    tool_name: str, text: str, *, tool_use_id: str = ""
+) -> dict | None:
+    """MCP 工具结果 → 消息块（`trade` / `quote`）；不是这两类或数据不全返回 None。
+
+    统一信封是 `{fact, gap, evidence, as_of}`，取 `fact`；`kline_get` / `trade_query`
+    这类列表结果暂不出卡（口径不统一，先不做），只保留单条行情与单笔委托。
+    """
+    tool = normalize_tool_name(tool_name)
+    if tool not in QUOTE_TOOLS and tool not in TRADE_TOOLS:
+        return None
+    payload = _parse_envelope(text)
+    if payload is None:
+        return None
+    if tool in QUOTE_TOOLS:
+        code = str(payload.get("code") or "")
+        if not code:
+            return None
+        return {
+            "type": "quote",
+            "tool_use_id": tool_use_id,
+            "code": code,
+            "name": payload.get("name") or "",
+            "price": payload.get("price"),
+            "change_pct": payload.get("change_pct"),
+            "prev_close": payload.get("prev_close"),
+            "limit_up": payload.get("limit_up"),
+            "limit_down": payload.get("limit_down"),
+            "as_of": _iso(payload.get("as_of")),
+            "source": payload.get("source") or "",
+        }
+    order_id = payload.get("id")
+    if order_id is None:
+        return None
+    return {
+        "type": "trade",
+        "tool_use_id": tool_use_id,
+        "order_id": order_id,
+        "code": payload.get("code") or "",
+        "name": payload.get("name") or "",
+        "side": payload.get("side") or "",
+        "price": payload.get("price"),
+        "qty": payload.get("qty"),
+        "filled_qty": payload.get("filled_qty"),
+        "avg_fill_price": payload.get("avg_fill_price"),
+        "status": payload.get("status") or "",
+        "reason": payload.get("reason") or "",
+        "as_of": _iso(payload.get("filled_at") or payload.get("submitted_at")),
+    }
+
+
+def _parse_envelope(text: str) -> dict | None:
+    """从 MCP 返回文本里取 `fact`（拒单/缺数据没有 fact 就不出卡）。"""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    fact = obj.get("fact") if "fact" in obj else obj
+    if fact is None:
+        return None
+    if isinstance(fact, list):
+        fact = fact[0] if fact else None
+    return fact if isinstance(fact, dict) else None
+
+
+def _iso(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 #: CLI stderr 里的工具/hook 行 → 人话进度（不同 CLI 前缀不同，认不出就丢）
