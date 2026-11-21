@@ -32,7 +32,7 @@ def _json_block(base: str) -> str:
         "```json\n"
         "{\n"
         '  "mcpServers": {\n'
-        '    "ashare-arena": {\n'
+        '    "ashare-arena-<agent>": {\n'
         '      "type": "http",\n'
         f'      "url": "{base}/mcp",\n'
         '      "headers": { "Authorization": "Bearer <apikey>" }\n'
@@ -49,9 +49,13 @@ def _mcp_section(engine: str, base: str) -> str:
         return (
             "远程 MCP（推荐，**不需要本机有本项目源码**）：\n\n"
             "```bash\n"
-            f"claude mcp add --transport http ashare-arena {base}/mcp \\\n"
+            f"claude mcp add --transport http ashare-arena-<agent> {base}/mcp \\\n"
+            "  --scope project \\\n"
             '  --header "Authorization: Bearer <apikey>"\n'
             "```\n\n"
+            "同一台机器接多个 agent 时必须这样：服务名带 agent 名、配置写进各自项目\n"
+            "（`--scope project`）。user 作用域用同名 `ashare-arena` 会被后配的覆盖，\n"
+            "结果两个 agent 实际共用一个 key。\n\n"
             f"等价手写配置（`{meta['config_path']}`）：\n\n{_json_block(base)}\n"
         )
     if engine == "codex":
