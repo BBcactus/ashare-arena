@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from app.agent.application.activity import GetActivity
+from app.agent.application.activity import GetActivity, category_of
 from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
 from app.agent.application.watchlist import AddWatch, ListWatch, RemoveWatch
 from app.agent.domain.models import (
@@ -29,6 +29,7 @@ from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
     RunRecord,
+    WakeItem,
     WakePolicyRecord,
 )
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
@@ -376,11 +377,38 @@ class FakeActivityRepo:
 
 
 class FakeRunStore:
-    def __init__(self, runs) -> None:
+    def __init__(self, runs, wakes=(), events=()) -> None:
         self._runs = list(runs)
+        self._wakes = list(wakes)
+        self._events = list(events)
 
     async def list_runs(self, agent_id: int, limit: int = 50):
         return self._runs[:limit]
+
+    async def list_wakes(self, *, agent_id=None, status=None, limit=50):
+        return self._wakes[:limit]
+
+    async def list_events_by_ids(self, ids):
+        wanted = set(ids)
+        return [event for event in self._events if event.id in wanted]
+
+
+def _event_record(**overrides) -> EventRecord:
+    base = {
+        "id": 5,
+        "type": "market.limit_up",
+        "severity": 1,
+        "subject_type": "stock",
+        "subject_id": "600000",
+        "payload": {"code": "600000", "name": "浦发银行"},
+        "dedupe_key": "limit_up:600000",
+        "origin": "rule",
+        "trace_id": "trace-abc",
+        "as_of": datetime(2026, 11, 20, 2, 0, tzinfo=UTC),
+        "created_at": datetime(2026, 11, 20, 2, 0, tzinfo=UTC),
+    }
+    base.update(overrides)
+    return EventRecord(**base)
 
 
 def test_activity_merges_and_sorts_newest_first() -> None:
@@ -396,6 +424,17 @@ def test_activity_merges_and_sorts_newest_first() -> None:
         origin="rule",
         access="held",
     )
+    wake = WakeItem(
+        id=9,
+        agent_id=1,
+        event_id=5,
+        priority=1,
+        status="done",
+        attempts=1,
+        run_after=None,
+        claimed_at=None,
+        created_at=datetime(2026, 11, 20, 2, 0, tzinfo=UTC),
+    )
     note = Note(
         id=1,
         agent_id=1,
@@ -406,10 +445,72 @@ def test_activity_merges_and_sorts_newest_first() -> None:
         as_of=datetime(2026, 11, 20, 3, 0, tzinfo=UTC),
         created_at=datetime(2026, 11, 20, 3, 0, tzinfo=UTC),  # 11:00
     )
-    activity = GetActivity(FakeActivityRepo(notes=[note]), FakeRunStore([run]))
+    activity = GetActivity(
+        FakeActivityRepo(notes=[note]),
+        FakeRunStore([run], wakes=[wake], events=[_event_record()]),
+    )
 
     fact = (asyncio.run(activity.execute(1, limit=10))).fact
 
     assert [item["kind"] for item in fact["items"]] == ["note", "wake"]
-    assert fact["items"][1]["detail"]["access"] == "held"
-    assert fact["items"][1]["at"].startswith("2026-11-20T10:00")
+    wake_item = fact["items"][1]
+    # 唤醒项带着源事件：分类来自事件类型，标题是人话，关联对象可点开
+    assert wake_item["category"] == "market"
+    assert wake_item["title"] == "被唤醒 · 涨停"
+    assert wake_item["event_type"] == "market.limit_up"
+    assert wake_item["trace_id"] == "trace-abc"
+    assert wake_item["detail"]["access"] == "held"
+    assert wake_item["detail"]["status"] == "done"
+    assert wake_item["related"] == [
+        {"type": "code", "label": "股票", "value": "600000"}
+    ]
+    assert wake_item["at"].startswith("2026-11-20T10:00")
+    # note 归「记忆」
+    assert fact["items"][0]["category"] == "memory"
+
+
+def test_activity_filters_by_category() -> None:
+    wake = WakeItem(
+        id=9,
+        agent_id=1,
+        event_id=5,
+        priority=1,
+        status="done",
+        attempts=1,
+        run_after=None,
+        claimed_at=None,
+        created_at=datetime(2026, 11, 20, 2, 0, tzinfo=UTC),
+    )
+    note = Note(
+        id=1,
+        agent_id=1,
+        subject="600000",
+        claim="封单很强",
+        evidence="盘口",
+        confidence=0.7,
+        as_of=datetime(2026, 11, 20, 3, 0, tzinfo=UTC),
+        created_at=datetime(2026, 11, 20, 3, 0, tzinfo=UTC),
+    )
+    activity = GetActivity(
+        FakeActivityRepo(notes=[note]),
+        FakeRunStore([], wakes=[wake], events=[_event_record()]),
+    )
+
+    market = (asyncio.run(activity.execute(1, limit=10, category="market"))).fact
+    assert [item["kind"] for item in market["items"]] == ["wake"]
+    assert market["category"] == "market"
+
+    # 非法分类退化成「不过滤」，不能 500
+    everything = (asyncio.run(activity.execute(1, limit=10, category="nope"))).fact
+    assert {item["kind"] for item in everything["items"]} == {"wake", "note"}
+    assert everything["category"] is None
+
+
+def test_category_of_maps_event_prefixes() -> None:
+    assert str(category_of("trading.order_filled")) == "trade"
+    assert str(category_of("market.limit_up")) == "market"
+    assert str(category_of("risk.stop_loss")) == "risk"
+    assert str(category_of("agent.plan_invalidated")) == "plan"
+    assert str(category_of("agent.note_created")) == "memory"
+    assert str(category_of("human.directive")) == "system"
+    assert str(category_of("")) == "system"

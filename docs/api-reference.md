@@ -115,7 +115,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | POST | `/chat/messages/agent` | agent 回灌 `{content, role?, meta?, trace_id?}`（旧链路；新链路走 turn 事件） |
 | POST | `/turns/{batch_id}/events` | listener 写事件 `{events:[{kind, payload, source_event_id}]}`，`source_event_id` 幂等；`done` 触发物化 |
 | GET | `/turns/{batch_id}/events` | SSE：先按 `after_sequence` / `Last-Event-ID` 回放，再 live tail；`done\|error` 后发 `event: end` 关流 |
-| GET | `/activity?limit=50` | agent 活动流：`{items:[{kind:wake\|note\|plan\|agenda, at, title, detail}]}`，倒序合并 run_record / note / plan / agenda_item（只读、无副作用） |
+| GET | `/activity?limit=50&category=` | agent 活动流：`{items:[{kind:wake\|event\|note\|plan\|agenda, category, at, title, detail, event_id?, trace_id?, severity?, subject?, related?}], count, category, categories}`，倒序合并 wake_queue（含 run_record）/ 事件 / note / plan / agenda_item；`category` 非法值退化为全量（只读、无副作用） |
 
 ### 事件中枢（events，唤醒通道）
 
@@ -123,6 +123,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 |---|---|---|
 | POST | `/events` | 发布事件（未注册 type 报 422；agent 不能发 `schedule.*`） |
 | GET | `/events?types=&subject_type=&subject_id=&since=&limit=` | 事件流查询（可重放、可审计） |
+| GET | `/events/{event_id}?trace_limit=50` | 单条事件详情 + 同 `trace_id` 上下游链路 `{event, chain, agent_id}`（活动流详情面板用） |
 | GET | `/agent/events/stream?agent_id=` | SSE 唤醒推送（listener 长连接，2s 心跳） |
 | POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once）；返回 `session_id/origin/access/event_type/event_payload`，listener 据此写 prompt |
 | GET | `/wakes?status=&agent_id=` | 唤醒队列查看 |

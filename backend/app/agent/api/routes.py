@@ -460,12 +460,19 @@ async def expire_plans():
 async def get_activity(
     identity: AgentIdentityDep,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    category: Annotated[
+        str | None,
+        Query(description="trade / market / risk / plan / memory / system"),
+    ] = None,
 ):
-    """agent 活动流：唤醒 / 笔记 / 计划 / 议程合成一条倒序时间线（只读）。"""
+    """agent 活动流：唤醒 / 笔记 / 计划 / 议程合成一条倒序时间线（只读）。
+
+    `category` 只做服务端筛选（前端 Tab 也本地过滤，这里是给「更多」翻页用的）。
+    """
     async with session_scope() as session:
         result = await GetActivity(
             SqlAgentRepository(session), SqlEventStore(session)
-        ).execute(identity.agent.id, limit=limit)
+        ).execute(identity.agent.id, limit=limit, category=category)
     return api_ok(result.to_dict())  # 已是四段结构，别再包一层
 
 

@@ -160,6 +160,27 @@ class SqlEventStore:
         rows = (await self.session.execute(stmt.limit(limit).offset(offset))).scalars()
         return [_event(r) for r in rows]
 
+    async def list_events_by_ids(self, ids: Sequence[int]) -> list[EventRecord]:
+        if not ids:
+            return []
+        stmt = select(Event).where(Event.id.in_(list(ids))).order_by(Event.id.desc())
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_event(r) for r in rows]
+
+    async def list_events_by_trace(
+        self, trace_id: str, limit: int = 100
+    ) -> list[EventRecord]:
+        if not trace_id:
+            return []
+        stmt = (
+            select(Event)
+            .where(Event.trace_id == trace_id)
+            .order_by(Event.id.asc())
+            .limit(limit)
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_event(r) for r in rows]
+
     async def count_events(
         self,
         *,

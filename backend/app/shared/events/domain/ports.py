@@ -39,6 +39,14 @@ class EventStorePort(Protocol):
         offset: int = 0,
     ) -> list[EventRecord]: ...
 
+    async def list_events_by_ids(self, ids: Sequence[int]) -> list[EventRecord]:
+        """按 id 批量取事件（活动流把唤醒队列和事件拼起来用，避免 N+1）。"""
+
+    async def list_events_by_trace(
+        self, trace_id: str, limit: int = 100
+    ) -> list[EventRecord]:
+        """同一条业务链路上的事件（`trace_id` 相同），详情面板画上下游用。"""
+
     async def count_events(
         self,
         *,

@@ -134,7 +134,7 @@ reset → (delta|progress)* → done | error | cancelled
 |---|---|---|
 | **S1（本次）** | `engine` 绑定 + `PATCH`/`unbind`/`DELETE` + 事件 + listener 清理 + 前端管理卡 | — |
 | **S2（本次）** | turn 状态与中断（`cancel` 端点 + 前端状态条/中断按钮 + `stalled` 判定） | S1 |
-| S3 | 活动流分类 + 详情面板 + 关联链 | — |
+| **S3（本次）** | 活动流分类 + 详情面板 + 关联链 | — |
 | S4 | 消息 `blocks` 协议 + `thinking`/`trade`/`quote` 三类卡片 | S2 |
 | S5 | 群聊房间 + `@` 唤醒 + 按引擎的 install 文档 | S1、S4 |
 
@@ -155,3 +155,9 @@ reset → (delta|progress)* → done | error | cancelled
 - 端点：`POST /api/v1/turns/{batch_id}/cancel`（写事件 + 审计 `turn.cancel`，已结束的轮次幂等返回 `reason=finished`）、`GET /api/v1/turns/{batch_id}/cancel`（listener 只读轮询）。
 - listener：`run_cli_streaming(..., cancel_check=)` 每 1s（`CANCEL_POLL_SECONDS`）问平台，命中即 `_kill_tree`；`RunResult.cancelled=True` → `writer.error("已中断（用户取消）", cancelled=True)`，保留已流出的半截内容。
 - 前端：`TurnStreamState` 增 `cancelRequested / startedAt / lastEventAt / cancelled`，状态 `cancelling`；`StreamingBubble` 显示「已等待 12s」+ 静默 30s 提示 / 90s「可能卡住」+ `中断` 按钮（点了置灰「正在中断」）；`useCancelTurn(batchId)`。
+
+### S3 已完成
+
+- 后端 `app/agent/application/activity.py`：以 `wake_queue` 为主线（`RunRecord` 没有 event_id，只有 `session_id="wake:{id}"`），批量 `list_events_by_ids` 拿事件；`ActivityCategory`（`trade/market/risk/plan/memory/system`）+ `category_of()` 前缀最长匹配 + `_RELATED_KEYS` 关联对象 + `_TYPE_TITLE` 短标题。
+- `EventStorePort` 增 `list_events_by_ids` / `list_events_by_trace`；`GET /api/v1/events/{event_id}?trace_limit=` 返回 `{event, chain, agent_id}`；`GET /api/v1/activity?category=` 透传分类（非法值退化为全量）。
+- 前端 `ActivityPanel`：分类 chip（带计数）+ 列表项点击开右侧 `Sheet` 详情（严重级 / 类型 / 主体 / 来源 / trace 复制 / 关联对象 chip / payload JSON / 同链路事件高亮当前条）；`useEventTrace(eventId)` 懒加载链路。

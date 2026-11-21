@@ -32,7 +32,7 @@ from app.shared.events.domain.ports import EventStorePort
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Forbidden
+from app.shared.kernel.errors import Forbidden, NotFound
 from app.shared.kernel.result import jsonable
 from app.shared.kernel.time import now_utc
 
@@ -139,6 +139,50 @@ async def list_events(
         }
     )
 
+
+
+@router.get("/events/{event_id}")
+async def get_event_detail(
+    event_id: int,
+    identity: AgentIdentityDep,
+    trace_limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    """单条事件详情 + 同 `trace_id` 的上下游链路（活动流详情面板用）。
+
+    只读：事件是 append-only 事实，详情面板不允许改任何东西。
+    """
+
+    def _payload(record) -> dict[str, Any]:
+        return {
+            "id": record.id,
+            "type": record.type,
+            "severity": record.severity,
+            "subject_type": record.subject_type,
+            "subject_id": record.subject_id,
+            "payload": record.payload,
+            "origin": record.origin,
+            "trace_id": record.trace_id,
+            "as_of": jsonable(record.as_of),
+            "created_at": jsonable(record.created_at),
+        }
+
+    async with session_scope() as session:
+        store = SqlEventStore(session)
+        event = await store.get_event(event_id)
+        if event is None:
+            raise NotFound(f"事件 {event_id} 不存在")
+        chain = (
+            await store.list_events_by_trace(event.trace_id, limit=trace_limit)
+            if event.trace_id
+            else [event]
+        )
+    return api_ok(
+        {
+            "event": _payload(event),
+            "chain": [_payload(item) for item in chain],
+            "agent_id": identity.agent.id,
+        }
+    )
 
 
 def _agent_scope(request: Request, identity, requested: int | None) -> int:

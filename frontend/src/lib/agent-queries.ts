@@ -7,9 +7,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiDelete, apiGet, apiPost } from "@/lib/api";
 import type {
+  ActivityCategory,
   ActivityFact,
   AgentMe,
   ChatMessagesResult,
+  EventDetailFact,
   QuotesResult,
   SendDirectiveResult,
   SendMessageResult,
@@ -378,11 +380,25 @@ export function useRemoveWatch() {
 }
 
 /** agent 活动流：唤醒 / 笔记 / 计划 / 议程（15s 轮询，比对话松一档）。 */
-export function useAgentActivity(limit = 50) {
+export function useAgentActivity(limit = 50, category?: ActivityCategory | null) {
   return useQuery({
-    queryKey: ["agent", "activity", limit],
-    queryFn: () => apiGet<ToolResult<ActivityFact>>("/activity", { limit }),
+    queryKey: ["agent", "activity", limit, category ?? "all"],
+    queryFn: () =>
+      apiGet<ToolResult<ActivityFact>>("/activity", {
+        limit,
+        category: category ?? undefined,
+      }),
     refetchInterval: 15_000,
+  });
+}
+
+/** 单条事件详情 + 同 trace 的上下游链路（详情面板打开时才拉）。 */
+export function useEventTrace(eventId: number | null) {
+  return useQuery({
+    queryKey: ["agent", "event", eventId],
+    queryFn: () => apiGet<EventDetailFact>(`/events/${eventId}`),
+    enabled: eventId !== null,
+    staleTime: 60_000,
   });
 }
 

@@ -91,17 +91,64 @@ export interface SendMessageResult {
   deduped: boolean;
 }
 
-export type ActivityKind = "wake" | "note" | "plan" | "agenda";
+export type ActivityKind = "wake" | "note" | "plan" | "agenda" | "event";
+
+/** 活动分类（后端 `ActivityCategory` 同一套取值） */
+export type ActivityCategory =
+  | "trade"
+  | "market"
+  | "risk"
+  | "plan"
+  | "memory"
+  | "system";
+
+/** payload 里能点开的关联对象（股票 / 订单 / 比赛 / 笔记…） */
+export interface ActivityRelated {
+  type: string;
+  label: string;
+  value: string;
+}
 
 export interface ActivityItem {
   kind: ActivityKind;
+  category: ActivityCategory;
   /** ISO 时间（后端已转 +08:00） */
   at: string;
   title: string;
   detail: Record<string, unknown>;
+  /** 源事件（唤醒items 也有），详情面板用它拉同 trace 链路 */
+  event_id?: number | null;
+  trace_id?: string | null;
+  severity?: number | null;
+  event_type?: string | null;
+  subject?: { type: string; id: string } | null;
+  related?: ActivityRelated[];
 }
 
 export interface ActivityFact {
   items: ActivityItem[];
   count: number;
+  category: ActivityCategory | null;
+  categories: ActivityCategory[];
 }
+
+export interface EventRecord {
+  id: number;
+  type: string;
+  severity: number;
+  subject_type: string;
+  subject_id: string;
+  payload: Record<string, unknown>;
+  origin: string;
+  trace_id: string;
+  as_of: string;
+  created_at: string;
+}
+
+export interface EventDetailFact {
+  event: EventRecord;
+  /** 同 trace 的上下游事件（按 id 升序） */
+  chain: EventRecord[];
+  agent_id: number;
+}
+
