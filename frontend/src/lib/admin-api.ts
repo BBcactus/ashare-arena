@@ -592,3 +592,65 @@ export function listAdminAgentAudit(agentId: number, page = 1, pageSize = 20) {
     pagination: PaginationMeta;
   }>("GET", `/admin/agents/${agentId}/audit?page=${page}&page_size=${pageSize}`);
 }
+
+/* ---------------- 风控闸门（/admin/risk） ---------------- */
+
+export type RiskBreakerKind = "daily_loss" | "anomaly_pause";
+
+export interface AdminKillSwitch {
+  enabled: boolean;
+  by: string;
+  reason: string;
+  since: string | null;
+}
+
+export interface AdminRiskBreaker {
+  id: number;
+  kind: RiskBreakerKind;
+  status: "active" | "cleared";
+  active: boolean;
+  day: string;
+  account_id: number;
+  principal_id: number | null;
+  agent_id: number | null;
+  loss_pct: string;
+  limit_pct: string;
+  triggered_at: string | null;
+  cleared_at: string | null;
+  cleared_by: string | null;
+  note: string;
+}
+
+export interface AdminRiskThresholds {
+  order_notional: string;
+  orders_per_hour: number;
+  orders_per_day: number;
+}
+
+export interface AdminRiskStatus {
+  as_of: string;
+  today: string;
+  kill_switch: AdminKillSwitch;
+  breakers: AdminRiskBreaker[];
+  anomaly_thresholds: AdminRiskThresholds;
+}
+
+export function getAdminRiskStatus(status: "active" | "cleared" | "all" = "all") {
+  return adminRequest<AdminRiskStatus>("GET", `/admin/risk/status?status=${status}`);
+}
+
+export function setAdminKillSwitch(enabled: boolean, reason: string) {
+  return adminRequest<AdminKillSwitch & { changed: boolean }>(
+    "POST",
+    "/admin/risk/kill-switch",
+    { enabled, reason }
+  );
+}
+
+export function clearAdminRiskBreaker(breakerId: number, note: string) {
+  return adminRequest<AdminRiskBreaker>(
+    "POST",
+    `/admin/risk/breakers/${breakerId}/clear`,
+    { note }
+  );
+}

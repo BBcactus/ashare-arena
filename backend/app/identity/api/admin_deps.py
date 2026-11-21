@@ -58,6 +58,8 @@ def require_admin(
             )
         return principal
 
+    # 给测试与文档生成用：路由依赖上挂着的权限点（不参与运行时判定）
+    dependency.permission = permission  # type: ignore[attr-defined]
     return dependency
 
 

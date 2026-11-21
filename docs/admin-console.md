@@ -191,13 +191,14 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.4 风控与运维（risk + system）
 
-| 功能 | 说明 |
-|---|---|
-| 全局 kill_switch | 一键熔断全部交易（二次确认 + reason），状态置顶横幅展示 |
-| anomaly_pause | 异常暂停列表（触发原因 / 时间 / 恢复操作） |
-| 风控参数 | 限额 / 闸门 / 冷却时间编辑（走配置中心同一套校验） |
-| 自检 | 数据库 / 事件流 / 采集链路健康检查，手动触发 |
-| 通知测试 | 各通道发送测试消息 |
+| 功能 | 说明 | 现状 |
+|---|---|---|
+| 全局 kill_switch | 一键熔断全部交易（二次确认 + reason），状态置顶展示 | ✅ 已落地：卡片顶部状态徽章 + 置位/解除对话框 |
+| 熔断列表 | `daily_loss` / `anomaly_pause` 生效与历史（触发原因 / 时间 / 解除人） | ✅ 已落地：生效中 / 已解除 / 全部三档筛选 + 人工解除 |
+| anomaly_pause 规则 | 异常下单三阈值只读展示 | ✅ 已落地（阈值不开放后台改，改口径=改事故定义） |
+| 风控参数 | 限额 / 闸门 / 冷却时间编辑（走配置中心同一套校验） | ❌ 待做 |
+| 自检 | 数据库 / 事件流 / 采集链路健康检查，手动触发 | ❌ 待做 |
+| 通知测试 | 各通道发送测试消息 | ❌ 待做 |
 
 ### 3.5 数据接口管理（datasource）
 
@@ -329,12 +330,18 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 风控
 
-| 方法 | 路径 | 权限 |
-|---|---|---|
-| GET | `/admin/risk/status` | `risk:param:write` 只读部分 |
-| POST | `/admin/risk/kill-switch` | `risk:killswitch:write` |
-| POST | `/admin/risk/anomaly-pause/{id}/resume` | `risk:killswitch:write` |
-| GET | `/admin/risk/checks` | `risk:param:write` |
+| 方法 | 路径 | 权限 | 返回 |
+|---|---|---|---|
+| GET | `/admin/risk/status?status=active\|cleared\|all` | `risk:param:write`（只读） | `{as_of,today,kill_switch,breakers[],anomaly_thresholds}` |
+| POST | `/admin/risk/kill-switch` | `risk:killswitch:write` | `{enabled,by,reason,since,changed}` |
+| POST | `/admin/risk/breakers/{id}/clear` | `risk:killswitch:write` | 被解除的熔断记录 |
+| GET | `/admin/risk/checks` | `risk:param:write` | ❌ 待做（自检未实现） |
+
+- **原计划的 `/admin/risk/anomaly-pause/{id}/resume` 并入 `breakers/{id}/clear`**：异常暂停就是一条
+  `kind=anomaly_pause` 的熔断记录，「解除」在所有熔断种类上是同一个动作（人工签字 + 留痕），
+  单独一个 resume 路由会让「解除」出现两套口径。
+- 读用 `risk:param:write` 是沿用既有权限点的妥协（risk 域没有独立 `*:read`），**新增读权限点等于新增迁移**，
+  本切片不做；写一律要求 `risk:killswitch:write`。
 
 ### 数据接口
 

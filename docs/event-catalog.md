@@ -46,7 +46,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `risk.mandate_violation` | P0 | 越权下单被拒 | `{agent_id, field, attempted, limit}` | 该 agent + owner | `violation:{agent}:{field}:{day}` |
 | `risk.stop_loss` | P0 | 触发止损线 | `{agent_id, code, loss_pct, current_price}` | 持有该股的 agent（提醒+唤醒，不自动砍仓） | `stoploss:{agent}:{code}:{day}` |
 | `risk.take_profit` | P1 | 触发止盈线 | `{agent_id, code, profit_pct}` | 持有该股的 agent | `takeprofit:{agent}:{code}:{day}` |
-| `risk.anomaly_pause` | P0 | 异常熔断置位 | `{agent_id, rule, count, threshold}` | 该 agent + owner | `anomaly:{agent}:{rule}:{day}` |
+| `risk.anomaly_pause` | P0 | 异常熔断置位（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔） | `{agent_id, principal_id, account_id, day, rule, count, threshold, hint}` | 该 agent + owner | `anomaly:{agent}:{rule}:{day}` |
 | `risk.daily_loss_limit` | P0 | 日亏损上限触发 | `{agent_id, loss_pct}` | 该 agent（停新仓，只许平仓） | `dailyloss:{agent}:{day}` |
 
 ### trading（交易事件，origin=rule）

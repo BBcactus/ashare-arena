@@ -229,7 +229,7 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 | GET | `/portfolio/position` | 持仓列表 |
 | GET | `/portfolio/order?status=&date=` | 当日委托 |
 | GET | `/portfolio/trade?date=` | 当日成交 |
-| POST | `/order` | 下单（走风控前置，返回已入队） |
+| POST | `/order` | 下单（走风控前置：kill_switch → auto_level → 行情/资金 → 异常暂停 → 仓位/日亏损熔断 → mandate，返回已入队） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
@@ -244,6 +244,7 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 | `risk.insufficient_cash` / `risk.insufficient_position` | broker | 券商层资金/持仓不足 |
 | `risk.mandate.position` / `.gross` / `.daily_loss` / `.trades` | platform | 超出 agent 的 mandate |
 | `risk.breaker.daily_loss` | platform | 当日已熔断，只许平仓（`POST /risk/breakers/{id}/clear` 人工解除） |
+| `risk.breaker.anomaly_pause` | platform | 当日已异常暂停（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔），只许平仓，人工解除同一入口 |
 | `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）不得开仓 |
 | `risk.breaker.kill_switch` | platform | 全局紧急停止中，一切新委托暂停（503，撤单不受影响） |
 

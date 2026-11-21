@@ -2,7 +2,7 @@
 title: 风控引擎
 aliases: [Risk Control, 风控]
 status: stable
-updated: 2026-11-20
+updated: 2026-11-22
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -159,13 +159,14 @@ mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agen
 | 熔断 | 触发 | 效果 | 解除 |
 |---|---|---|---|
 | `kill_switch` 紧急停止 | 人工置 true | **立即停止一切自动下单**，事故态 | 人工 |
-| `anomaly_pause` 异常熔断 | 自动：单次下单 > 200k、单规则 > 20 次/h、单日 > 100 次 | 暂停事件唤醒（防自激），暂停自动下单 | 人工 |
+| `anomaly_pause` 异常熔断 | 自动：单笔下单 > 20 万、单小时 ≥ 20 笔、单日 ≥ 100 笔 | 暂停自动下单（只拦买入，防自激）；命中本单也拒 | 人工 |
 
 > 迁移自 `signals.py:940`：异常熔断**只防自激，不做「日预算硬停」**——预算超了只告警，关不关由人决定。这条语义别改。
 
-### 实现现状（2026-11-20，切片 M / N）
+### 实现现状（2026-11-22）
 
-两层里已落地 `daily_loss`（切片 M）与 `kill_switch`（切片 N），`anomaly_pause` 仍待补。
+两层熔断里 `daily_loss`（切片 M）、`kill_switch`（切片 N）、`anomaly_pause`（切片 O）均已落地，
+后台操作面在 `/admin/risk`（见 `docs/admin-console.md` §3.4）。
 
 #### N. `kill_switch` 全局紧急停止
 
@@ -176,7 +177,8 @@ mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agen
 | 效果 | `place_order` 第一道关（早于行情与额度）直接 503 `risk.breaker.kill_switch`（`platform` 层）；**买卖都拒**，撤单不经过该链路、照常放行；matcher 已有挂单仍可成交 |
 | 读取 | `GET /api/v1/risk/kill-switch`（只读，前端顶部横幅用） |
 | 解除 | 同一个 POST 传 `enabled=false`，同样留痕 + 投「已解除」事件 |
-| 缺口 | 未接前端后台开关（admin console 的「事件/任务/风控」页仍是占位）；`anomaly_pause` 未实现；仅新委托拦截，不撤单、不停撮合 |
+| 后台 | ✅ `GET/POST /api/v1/admin/risk/*`（`risk:killswitch:write` + 审计 `admin.risk.kill_switch`），页面 `/admin/risk` |
+| 缺口 | 全局横幅未做；仅新委托拦截，不撤单、不停撮合 |
 
 #### M. `daily_loss` 日亏损熔断
 
@@ -190,6 +192,20 @@ mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agen
 | 生效期 | 当日有效（`Breaker.is_active(day)`），跨日自动失效，不写库 |
 | 解除 | 只能人工：`POST /api/v1/risk/breakers/{id}/clear`（owner 通道 + 审计 `risk.breaker.clear`），置 `status=cleared` 留痕不删行 |
 | 缺口 | 解除后**当日不再重新置位**（人工签字即当日放行，次日重新记基准）；熔断不影响 matcher 已有挂单（挂单仍可成交） |
+
+#### O. `anomaly_pause` 异常熔断
+
+| 项 | 现状 |
+|---|---|
+| 种类 | `BreakerKind.ANOMALY_PAUSE`，与 `daily_loss` **同一张表** `risk_breaker`（唯一键「账户 × 交易日 × 种类」，`kind` 是 TEXT 列，扩值不需要迁移） |
+| 规则 | `domain/anomaly.py` 三条，按固定优先级判定：①本笔金额 > 20 万；②近 1 小时已下 ≥ 20 笔；③当日已下 ≥ 100 笔（笔数取「本单之前」的存量，报出的是「本单是第几笔」） |
+| 触发 | 只在买入链路判（`place_order` 锁账户后、持仓快照之前——只看下单行为，不需要估值，所以账户被暂停时不会先报「持仓估值缺失」）；命中即**拒本单**并置位，置位与拒单审计同一事务落库 |
+| 效果 | **只拦买入**（与 `daily_loss` 同原则：平仓是风险释放方向）；拒单码 `risk.breaker.anomaly_pause`（`platform` 层） |
+| 事件 | `risk.anomaly_pause`（P0，origin=`rule`），dedupe `anomaly:{agent_key}:{rule}:{day}`——一天一规则只吵一次；载荷带 `rule/count/threshold/account_id/agent_id` |
+| 生效期 | 当日有效（`Breaker.is_active(day)`），跨日自动失效，不写库 |
+| 解除 | 人工：`POST /api/v1/admin/risk/breakers/{id}/clear`（或 owner 通道 `POST /api/v1/risk/breakers/{id}/clear`），留 `cleared_by/cleared_at` 不删行 |
+| 阈值 | 写死在 `domain/anomaly.py`，后台只读展示——改阈值等于改事故口径，不按 agent 配置 |
+| 缺口 | 文档原写的「暂停事件唤醒」半边未做：唤醒由 events 中枢的订阅匹配决定，那里不认识 trading，需要给 events 一个「该 agent 是否被风控冻结」的查询端口（另一切片）。当前落地的是「暂停自动下单」这一半 |
 
 ---
 
@@ -236,7 +252,7 @@ flowchart TD
     E -->|否| Y[跳单记 gap]
     E -->|是| F[成交]
     F --> G[3. 盘中监控 watchdog 30s<br/>当日亏损/止损止盈/熔断触发]
-    G --> H[4. 熔断置位<br/>kill_switch / anomaly_pause<br/>全局冻结]
+    G --> H[4. 熔断置位<br/>kill_switch 全局 /<br/>daily_loss·anomaly_pause 按账户]
 ```
 
 | 关 | 时机 | 查什么 | 拒了去哪 |
@@ -244,7 +260,7 @@ flowchart TD
 | 1 下单前置 | 下单时 | 7 项 + mandate | 不入队，返拒单码 |
 | 2 撮合复检 | 每 3 秒撮合前 | 锁后复检现金/可卖/盘口新鲜 | 跳单记 gap |
 | 3 盘中监控 | 每 30 秒 | 当日亏损、止损止盈、熔断条件 | 生成风控事件唤醒 agent |
-| 4 熔断置位 | 触发条件命中 | 全局冻结开关 | 冻结所有自动下单 |
+| 4 熔断置位 | 触发条件命中 | `kill_switch` 全局开关 / 账户熔断记录 | 全局停新单，或该账户当日只许平仓 |
 
 > 为什么要有第 2 关「撮合复检」：下单前置检查通过后、订单真正撮合前，资金/持仓可能被**同一账户的其他订单**占用。所以撮合时**锁后必须复检**（`trading-engine.md` §四 已有此步）。
 

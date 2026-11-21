@@ -178,7 +178,11 @@ class FakeRepo:
 
     async def get_breaker(self, account_id: int, day, kind=None):
         for breaker in self.breakers.values():
-            if breaker.account_id == account_id and breaker.day == day:
+            if (
+                breaker.account_id == account_id
+                and breaker.day == day
+                and (kind is None or breaker.kind == kind)
+            ):
                 return breaker
         return None
 
@@ -187,9 +191,15 @@ class FakeRepo:
 
     async def clear_breaker(self, breaker_id: int, *, by: str, now, note: str = ""):
         breaker = self.breakers[breaker_id]
-        return replace(
-            breaker, status=BreakerStatus.CLEARED, cleared_at=now, cleared_by=by
+        cleared = replace(
+            breaker,
+            status=BreakerStatus.CLEARED,
+            cleared_at=now,
+            cleared_by=by,
+            note=(f"{breaker.note} | {note}" if note else breaker.note),
         )
+        self.breakers[breaker_id] = cleared  # 假仓储也要真的落库，否则「解除后可再买」测不出来
+        return cleared
 
     async def count_trades(self, account_id: int, trade_date: date, *, side=None) -> int:
         return sum(

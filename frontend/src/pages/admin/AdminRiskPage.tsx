@@ -1,0 +1,337 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  clearAdminRiskBreaker,
+  getAdminRiskStatus,
+  setAdminKillSwitch,
+  type AdminRiskBreaker,
+  type AdminRiskStatus,
+} from "@/lib/admin-api";
+import { formatAmount, formatRatioPct, formatTime } from "@/lib/format";
+
+type Filter = "active" | "cleared" | "all";
+
+const FILTERS: { value: Filter; label: string }[] = [
+  { value: "active", label: "生效中" },
+  { value: "cleared", label: "已解除" },
+  { value: "all", label: "全部" },
+];
+
+const KIND_LABEL: Record<string, string> = {
+  daily_loss: "日亏损熔断",
+  anomaly_pause: "异常暂停",
+};
+
+function breakerClock(breaker: AdminRiskBreaker) {
+  return breaker.cleared_at ?? breaker.triggered_at;
+}
+
+export function AdminRiskPage() {
+  const queryClient = useQueryClient();
+  const [filter, setFilter] = useState<Filter>("active");
+  const [switchOpen, setSwitchOpen] = useState(false);
+  const [clearing, setClearing] = useState<AdminRiskBreaker | null>(null);
+  const [reason, setReason] = useState("");
+
+  const status = useQuery({
+    queryKey: ["admin", "risk", filter],
+    queryFn: () => getAdminRiskStatus(filter),
+  });
+  const refresh = () =>
+    queryClient.invalidateQueries({ queryKey: ["admin", "risk"] });
+
+  const toggle = useMutation({
+    mutationFn: (enabled: boolean) => setAdminKillSwitch(enabled, reason.trim()),
+    onSuccess: () => {
+      setSwitchOpen(false);
+      setReason("");
+      void refresh();
+    },
+  });
+  const clear = useMutation({
+    mutationFn: ({ id, note }: { id: number; note: string }) =>
+      clearAdminRiskBreaker(id, note),
+    onSuccess: () => {
+      setClearing(null);
+      setReason("");
+      void refresh();
+    },
+  });
+
+  const data: AdminRiskStatus | undefined = status.data;
+  const killSwitch = data?.kill_switch;
+  const enabled = killSwitch?.enabled ?? false;
+  const breakers = data?.breakers ?? [];
+  const activeCount = breakers.filter((item) => item.active).length;
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="text-sm">紧急停止</CardTitle>
+          <Badge
+            variant={enabled ? "destructive" : "outline"}
+            className="text-[10px] font-normal"
+          >
+            {status.isLoading ? "…" : enabled ? "已置位" : "未置位"}
+          </Badge>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs text-muted-foreground">
+            {enabled
+              ? [killSwitch?.by, formatTime(killSwitch?.since), killSwitch?.reason]
+                  .filter(Boolean)
+                  .join(" · ")
+              : "命中后所有新委托被拒，撤单照常"}
+          </div>
+          <Button
+            size="sm"
+            variant={enabled ? "outline" : "destructive"}
+            disabled={status.isLoading}
+            onClick={() => {
+              setReason("");
+              setSwitchOpen(true);
+            }}
+          >
+            {enabled ? "解除" : "置位"}
+          </Button>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2">
+          <CardTitle className="text-sm">
+            熔断
+            {activeCount ? (
+              <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                生效 {activeCount}
+              </span>
+            ) : null}
+          </CardTitle>
+          <div className="flex items-center gap-1">
+            {FILTERS.map((item) => (
+              <Button
+                key={item.value}
+                size="sm"
+                variant={filter === item.value ? "secondary" : "ghost"}
+                onClick={() => setFilter(item.value)}
+              >
+                {item.label}
+              </Button>
+            ))}
+          </div>
+        </CardHeader>
+        <CardContent className="p-0">
+          {status.isLoading ? (
+            <div className="p-4">
+              <Skeleton className="h-24 w-full" />
+            </div>
+          ) : status.isError ? (
+            <p className="p-4 text-sm text-destructive">
+              {(status.error as Error).message}
+            </p>
+          ) : breakers.length === 0 ? (
+            <p className="p-4 text-sm text-muted-foreground">没有熔断记录</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>账户</TableHead>
+                  <TableHead>种类</TableHead>
+                  <TableHead>原因</TableHead>
+                  <TableHead>时间</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {breakers.map((breaker) => (
+                  <TableRow key={breaker.id}>
+                    <TableCell>
+                      <div className="text-sm tabular-nums">#{breaker.account_id}</div>
+                      <div className="text-[11px] text-muted-foreground tabular-nums">
+                        {breaker.agent_id
+                          ? `agent ${breaker.agent_id}`
+                          : `principal ${breaker.principal_id ?? "-"}`}
+                        {" · "}
+                        {breaker.day.slice(5)}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-sm">
+                          {KIND_LABEL[breaker.kind] ?? breaker.kind}
+                        </span>
+                        <Badge
+                          variant={breaker.active ? "destructive" : "outline"}
+                          className="text-[10px] font-normal"
+                        >
+                          {breaker.active ? "生效" : breaker.status === "cleared" ? "已解除" : "过期"}
+                        </Badge>
+                      </div>
+                      {breaker.kind === "daily_loss" ? (
+                        <div className="text-[11px] text-muted-foreground tabular-nums">
+                          亏损 {formatRatioPct(breaker.loss_pct, 2, false)} / 上限{" "}
+                          {formatRatioPct(breaker.limit_pct, 2, false)}
+                        </div>
+                      ) : null}
+                    </TableCell>
+                    <TableCell className="max-w-[280px] text-xs text-muted-foreground">
+                      {breaker.note || "-"}
+                      {breaker.cleared_by ? ` · 解除：${breaker.cleared_by}` : ""}
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums text-muted-foreground">
+                      {formatTime(breakerClock(breaker))}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      {breaker.active ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setReason("");
+                            setClearing(breaker);
+                          }}
+                        >
+                          解除
+                        </Button>
+                      ) : null}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm">异常暂停规则</CardTitle>
+        </CardHeader>
+        <CardContent className="grid gap-2 text-sm sm:grid-cols-3">
+          <Rule
+            label="单笔金额"
+            value={`¥${formatAmount(data?.anomaly_thresholds.order_notional)}`}
+          />
+          <Rule
+            label="每小时笔数"
+            value={`${data?.anomaly_thresholds.orders_per_hour ?? "-"} 笔`}
+          />
+          <Rule
+            label="当日笔数"
+            value={`${data?.anomaly_thresholds.orders_per_day ?? "-"} 笔`}
+          />
+        </CardContent>
+      </Card>
+
+      <Dialog open={switchOpen} onOpenChange={setSwitchOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{enabled ? "解除紧急停止" : "置位紧急停止"}</DialogTitle>
+            <DialogDescription>
+              {enabled
+                ? "解除后新委托立即恢复，已有委托不受影响。"
+                : "置位后所有新委托被拒（撤单照常），解除前不会自动恢复。"}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <Label htmlFor="kill-switch-reason">原因</Label>
+            <Input
+              id="kill-switch-reason"
+              value={reason}
+              maxLength={200}
+              placeholder={enabled ? "解除依据" : "事故说明"}
+              onChange={(event) => setReason(event.target.value)}
+            />
+          </div>
+          {toggle.isError ? (
+            <p className="text-xs text-destructive">
+              {(toggle.error as Error).message}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button
+              size="sm"
+              variant={enabled ? "default" : "destructive"}
+              disabled={toggle.isPending}
+              onClick={() => toggle.mutate(!enabled)}
+            >
+              {enabled ? "解除" : "置位"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={clearing !== null} onOpenChange={(open) => !open && setClearing(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>解除熔断</DialogTitle>
+            <DialogDescription>
+              {clearing
+                ? `#${clearing.account_id} ${KIND_LABEL[clearing.kind] ?? clearing.kind}（${clearing.day}）解除后当日可再买入；卖出一直未被拦。`
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <Label htmlFor="breaker-note">备注</Label>
+            <Input
+              id="breaker-note"
+              value={reason}
+              maxLength={200}
+              placeholder="核查结论"
+              onChange={(event) => setReason(event.target.value)}
+            />
+          </div>
+          {clear.isError ? (
+            <p className="text-xs text-destructive">
+              {(clear.error as Error).message}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button
+              size="sm"
+              disabled={clear.isPending}
+              onClick={() =>
+                clearing && clear.mutate({ id: clearing.id, note: reason.trim() })
+              }
+            >
+              解除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+function Rule({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-baseline justify-between gap-2 border-b border-dashed pb-1 last:border-0 sm:border-0 sm:pb-0">
+      <span className="text-xs text-muted-foreground">{label}</span>
+      <span className="tabular-nums">{value}</span>
+    </div>
+  );
+}

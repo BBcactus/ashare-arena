@@ -69,6 +69,7 @@ from app.system.api.routes import router as system_router
 from app.system.application.pulse import PulseEngine
 from app.system.application.scheduler import DataScheduler
 from app.trading.api.admin_account_routes import router as admin_account_router
+from app.trading.api.admin_risk_routes import router as admin_risk_router
 from app.trading.api.binding_routes import router as binding_router
 from app.trading.api.routes import router as trading_router
 from app.trading.application.mandate import record_day_start_equity
@@ -308,6 +309,8 @@ app.include_router(listener_router)
 app.include_router(competition_router)
 app.include_router(admin_contest_router)
 app.include_router(admin_account_router)
+# 后台风控闸门（kill_switch / breakers / anomaly_pause），见 docs/admin-console.md §3.7
+app.include_router(admin_risk_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
 app.mount("/mcp", mcp_app)
 

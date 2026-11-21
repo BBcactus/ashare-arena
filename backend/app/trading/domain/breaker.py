@@ -18,9 +18,14 @@ from enum import StrEnum
 
 
 class BreakerKind(StrEnum):
-    """熔断种类。目前只有「单日亏损」，`anomaly_pause` / `kill_switch`（§五 另一层）待补。"""
+    """熔断种类。`kill_switch` 不在这里：它是平台级事故开关，存 `config` 表。
+
+    - `daily_loss`：单日亏损触及 mandate 上限（§三），只拦买入；
+    - `anomaly_pause`：异常下单行为（§五），同样按账户 × 交易日置位，只拦买入。
+    """
 
     DAILY_LOSS = "daily_loss"
+    ANOMALY_PAUSE = "anomaly_pause"
 
 
 class BreakerStatus(StrEnum):

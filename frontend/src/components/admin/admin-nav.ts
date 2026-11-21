@@ -98,8 +98,8 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         label: "风控与运维",
         icon: ShieldAlert,
         slice: "E",
-        description: "kill_switch、异常暂停与全局风控参数。",
-        plans: ["kill_switch 开关", "异常暂停", "风控参数与二次确认"],
+        description: "kill_switch 紧急停止、账户熔断与异常暂停的人工解除。",
+        plans: ["kill_switch 开关", "熔断列表与解除", "异常暂停阈值"],
       },
       {
         to: "/admin/datasources",

@@ -33,10 +33,16 @@ from app.shared.kernel.trading_rules import (
     validate_buy_qty,
     validate_sell_qty,
 )
+from app.trading.application.anomaly import (
+    active_anomaly,
+    detect_order_anomaly,
+    trip_anomaly,
+)
 from app.trading.application.breaker import active_breaker, trip_daily_loss
 from app.trading.application.events import order_event, rejected_event
 from app.trading.application.kill_switch import ensure_not_killed
 from app.trading.application.mandate import ensure_day_start_equity, limits_from_settings
+from app.trading.domain.anomaly import CODE_ANOMALY_PAUSE
 from app.trading.domain.auto_level import check_auto_level
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER
 from app.trading.domain.mandate import (
@@ -331,6 +337,44 @@ async def place_order(
                     "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
                 )
             limits = mandate or limits_from_settings(settings)
+            today = trade_date_of(now)
+            # 异常暂停（§五）：只看下单行为（金额/笔数），不依赖持仓估值，
+            # 所以放在快照之前——账户被暂停时不该报「持仓估值缺失」这种误导性理由
+            paused = await active_anomaly(repo, account.id, today)
+            if paused is not None:
+                raise Forbidden(
+                    f"当日已异常暂停（{paused.note or '异常下单'}），只能平仓不能开新仓；"
+                    "需人工解除",
+                    code=CODE_ANOMALY_PAUSE,
+                    detail={
+                        **paused.to_payload(),
+                        "resume": "POST /api/v1/admin/risk/breakers/{id}/clear",
+                    },
+                )
+            trip = await detect_order_anomaly(
+                repo, account=account, notional=amount, today=today, now=now
+            )
+            if trip is not None:
+                # 命中即置位并拒本单：异常已经发生，不允许这一单再落地
+                # （置位与拒单审计在 except DomainError 里同一事务提交）
+                saved = await trip_anomaly(
+                    repo,
+                    account=account,
+                    trip=trip,
+                    today=today,
+                    now=now,
+                    agent_id=cmd.agent_id,
+                )
+                raise Forbidden(
+                    f"本单命中异常规则 {trip.rule}（{trip.count} / 阈值 {trip.threshold}），"
+                    "当日买入已暂停，需人工解除",
+                    code=CODE_ANOMALY_PAUSE,
+                    detail={
+                        **trip.to_payload(),
+                        "breaker_id": saved.id,
+                        "resume": "POST /api/v1/admin/risk/breakers/{id}/clear",
+                    },
+                )
             positions = await repo.list_positions(account.id)
             snapshot = equity_snapshot(account.cash, positions)
             if snapshot.unpriced:
@@ -346,7 +390,6 @@ async def place_order(
                     code=CODE_EQUITY_INVALID,
                     detail={"equity": str(snapshot.equity)},
                 )
-            today = trade_date_of(now)
             # 熔断（事故态）：当日已置位就只许平仓，连 mandate 都不用再算
             breaker = await active_breaker(repo, account.id, today)
             if breaker is not None:

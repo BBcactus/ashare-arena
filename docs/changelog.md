@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：风控闸门操作面（后台 `/admin/risk`）+ `anomaly_pause`（2026-11-22）
+
+- 断链：kill-switch / breakers 只有 owner 通道 API、后台无操作页；`anomaly_pause` 在事件目录与文档里被反复引用，代码里没有实现（`roadmap.md` §三 #3）。
+- 领域：`app/trading/domain/anomaly.py` —— `AnomalyRule`（`order_notional` / `order_rate` / `daily_orders`）、`AnomalyThresholds`（20 万 / 20 笔每小时 / 100 笔每日，写死，后台只读）、`AnomalyTrip`（命中证据：规则 + 实际值 + 阈值）、`detect_anomaly`（固定优先级，笔数用「本单之前」存量）、拒单码 `risk.breaker.anomaly_pause`。`BreakerKind` 增加 `ANOMALY_PAUSE`（复用 `risk_breaker` 表，`kind` 是 TEXT 列，**不需要迁移**）。
+- 应用：`app/trading/application/anomaly.py` —— `active_anomaly`（当日有效、跨日失效、解除后不再返回）、`trip_anomaly`（置位 + 投 P0，已置位返回既有记录不重复投）、`anomaly_event`（dedupe `anomaly:{agent_key}:{rule}:{day}`）、`detect_order_anomaly`（读 `count_orders_since` 判三条规则）。
+- 下单链路：`place_order` 买入分支在锁账户后、持仓快照**之前**先判「已暂停」与「本单是否异常」；命中即拒本单（`detail` 带 `breaker_id` 与解除路径），置位与拒单审计由既有 `except DomainError` 分支同事务提交。放在快照之前是因为异常判定只看下单行为，账户被暂停时不该报「持仓估值缺失」这种误导性理由。卖出与撤单不受影响。
+- 后台 API：`app/trading/api/admin_risk_routes.py` —— `GET /api/v1/admin/risk/status?status=active|cleared|all`、`POST /api/v1/admin/risk/kill-switch`、`POST /api/v1/admin/risk/breakers/{id}/clear`；读 `risk:param:write`（沿用既有权限点，不新增读权限点=不新增迁移），写 `risk:killswitch:write`；写操作落审计 `admin.risk.kill_switch` / `admin.risk.breaker.clear`。原计划的 `anomaly-pause/{id}/resume` 并入 `breakers/{id}/clear`——解除在所有熔断种类上是同一个动作。
+- 前端：`pages/admin/AdminRiskPage.tsx`（替换 `/admin/risk` 占位）——紧急停止卡片（状态徽章 + 置位/解除对话框，写明「置位后所有新委托被拒、撤单照常」）、熔断表（生效中/已解除/全部、种类/亏损比/原因/解除人、行内解除）、异常暂停三阈值只读；API 封装在 `lib/admin-api.ts` 的「风控闸门」段。
+- 测试：`backend/tests/test_anomaly_pause.py` 11 条——规则边界（> 阈值而非 ≥、笔数报第几笔、优先级）、置位/事件 P0/dedupe/幂等、跨日失效与解除、下单链路（超限单被拒+置位、之后小单买不进、卖出放行、解除后可再买、拒单审计 `scope=platform`）、后台依赖（缺 `X-Admin-Request` 403 / 无会话 401 / 三路由权限点断言 / analyst 无 risk 权限）。顺带修了 `tests/test_trading_order_flow.py` 假仓储两处失真（`get_breaker` 忽略 `kind`、`clear_breaker` 不写回），并给 `require_admin` 的依赖函数挂上 `.permission` 供测试断言。
+- 验证：`pytest -q` 646 passed；`ruff check app tests` 通过；`scripts/check_docs.py` 通过；`npm run build` 通过。
+
 ### ✅ 已落地：盘中行情快照落库（`quote_tick` / `quote_book`）（2026-11-22）
 
 - 断链：两张表只有模型，全项目 0 引用，没有 collector 消费行情端口（`roadmap.md` §三 #2）。
