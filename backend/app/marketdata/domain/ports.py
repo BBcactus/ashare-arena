@@ -79,6 +79,13 @@ class DepthPort(Protocol):
 
 
 @runtime_checkable
+class DepthBatchPort(Protocol):
+    """批量五档（盘中快照采集用）：一次拿多只，减少上游请求数。"""
+
+    async def get_depths(self, codes: list[str]) -> dict[str, Depth]: ...
+
+
+@runtime_checkable
 class KlinePort(Protocol):
     """个股 / 指数 K 线。"""
 

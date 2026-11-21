@@ -68,6 +68,12 @@ class Settings(BaseSettings):
     # watch 评估（agent 观察池命中涨跌停 → market.watch_hit 定向唤醒 owner）
     watch_eval_enabled: bool = True
     watch_eval_interval_seconds: float = 30.0
+    # 盘中行情快照（quote_tick / quote_book）：只采有持仓/观察/配置的标的，不采全市场
+    snapshot_enabled: bool = True
+    snapshot_interval_seconds: float = 30.0
+    snapshot_max_symbols: int = 200
+    snapshot_book_max_symbols: int = 50
+    snapshot_symbols: str = ""  # 逗号分隔，额外强制采集的代码
 
     # 身份接入（切片 D）
     api_auth_required: bool = False  # 默认关：本地开发免鉴权（dev_principal_id 兜底）

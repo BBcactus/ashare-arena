@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：盘中行情快照落库（`quote_tick` / `quote_book`）（2026-11-22）
+
+- 断链：两张表只有模型，全项目 0 引用，没有 collector 消费行情端口（`roadmap.md` §三 #2）。
+- 领域：新增 `app/marketdata/domain/snapshot.py` —— 采集范围/计划（`plan_symbols`，合并来源、归一化、去重保序、按「持仓→观察→配置→强势股」优先、上限截断与 `invalid`/`dropped` 计数）、`SnapshotScopePort` / `QuoteSnapshotRepositoryPort`、`TickRow` / `BookRow`。新增 `DepthBatchPort`（`domain/ports.py`）。
+- 应用：新增 `app/marketdata/application/collect_snapshot.py` —— `CollectQuoteSnapshot.execute(now, force)`：非连续竞价 / 非交易日跳过（与 pulse、watch 评估器同口径）→ 读范围 → 分批取行情（50/批，`quote_missing` / `quote_stale` / `quote_batch_failed` 记 gap）→ 前 N 只取五档（`depth_source_unavailable` / `depth_batch_failed` 降级只落 tick）→ 落库。tick 的 `ts` 取 `quote.as_of`，book 的 `ts` 取 `depth.ts`，都不拿采集时刻冒充。
+- 基础设施：`TencentAdapter.get_depths(codes)` 批量五档（复用 `qt.gtimg.cn` 同一份响应，50 只/请求；`_fetch_text` 抽出共用请求逻辑）；`SqlQuoteSnapshotRepository` 两表 `ON CONFLICT (code, ts) DO NOTHING` 只插不改；`CompositeSnapshotScope` 组合持仓/观察池/强势股三个来源，单来源失败记 gap 不影响其它来源。
+- 调度：`main.py` 注册 `quote-snapshot` interval 任务（默认 30s）；配置 `SNAPSHOT_ENABLED / SNAPSHOT_INTERVAL_SECONDS / SNAPSHOT_MAX_SYMBOLS=200 / SNAPSHOT_BOOK_MAX_SYMBOLS=50 / SNAPSHOT_SYMBOLS`。
+- 范围取舍（写进 `collection-schedule.md`）：不采全市场——5000+ 只 ×30s ≈ 240 万 tick/天、60 万 book/天，且上游单请求只吃 ~50 只；只采「有敞口或有判断」的标的，tick 上限 200 / 五档上限 50。
+- 口径：缺五档不伪造五档；腾讯 0.00/0 占位档从第一档起截断、其余列写 NULL；无 Alembic 迁移（两表字段够用）。
+- 验证：`backend/tests/test_collect_snapshot.py` 16 条（范围优先级/去重/截断、tick 字段与 `ts`、占位档截断、时段/交易日跳过、force、缺行情/旧行情/缺五档降级、book 上限、单来源失败隔离、腾讯批量五档解析与坏行跳过、仓储 SQL 的 `ON CONFLICT DO NOTHING`）；`pytest` 635 passed、`ruff check app tests` 干净、`scripts/check_docs.py` 通过。
+
 ### ✅ 已落地：watch 评估器（观察池命中 → 定向唤醒 agent）（2026-11-22）
 
 - 断链：`watch_create` 只写 `watch_item` 表，`main.py` 周期任务只有 agenda-dispatch / wake-reap / plan-expire，watch 永不触发（`roadmap.md` §三 #1）。

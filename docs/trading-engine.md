@@ -246,7 +246,7 @@ mid = (买一价 + 卖一价) / 2
 
 ## 七、盘口五档数据源
 
-五档盘口来自 `quote_book` 表（`bids`/`asks` 两个 jsonb 数组，每档 `{price, qty}`，qty 单位已换算成**股**）。
+五档盘口来自 `quote_book` 表：`ask1_price..ask5_price / ask1_vol..ask5_vol / bid1_price..bid5_price / bid1_vol..bid5_vol` 共 20 个扁平列（不是 jsonb），每档 `{price, qty}` 一一对应，qty 单位已换算成**股**；缺档为 NULL。
 
 | 来源 | 说明 | 单位 |
 |---|---|---|

@@ -47,7 +47,13 @@ from app.identity.api.user_routes import router as user_router
 from app.identity.application.admin_auth import AdminAuthPolicy, ensure_bootstrap_admin
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.marketdata.api.routes import router as market_router
+from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
+from app.marketdata.domain.snapshot import SCOPE_ACTIVE, SCOPE_POSITION, SCOPE_WATCH
 from app.marketdata.infrastructure.container import MarketDataContainer
+from app.marketdata.infrastructure.quote_snapshot_repository import (
+    SqlQuoteSnapshotRepository,
+)
+from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
 from app.shared.events.api.routes import router as events_router
 from app.shared.events.application.wake import (
     WAKE_TIMEOUT_SECONDS,
@@ -170,6 +176,60 @@ async def lifespan(app: FastAPI):
 
     if settings.pulse_enabled:
         scheduler.add_interval_job("pulse", settings.pulse_interval_seconds, _pulse)
+
+    # 盘中行情快照：持仓 ∪ agent 观察池 ∪ 当日强势股 ∪ 手工配置 → quote_tick / quote_book。
+    # 范围与上限是硬约束（全市场 5000+ 只每 30 秒会打爆库与上游），理由见
+    # docs/collection-schedule.md「行情快照采集」。
+    async def _position_codes() -> list[str]:
+        codes: set[str] = set()
+        async with trading.repo_scope() as repo:
+            for account in await repo.list_accounts():
+                for position in await repo.list_positions(account.id):
+                    if position.qty_total > 0:
+                        codes.add(position.code)
+        return sorted(codes)
+
+    async def _watch_codes() -> list[str]:
+        async with session_scope() as session:
+            items = await SqlAgentRepository(session).list_all_watch_items()
+        return sorted({item.code for item in items})
+
+    async def _active_codes() -> list[str]:
+        eastmoney = marketdata.eastmoney
+        if eastmoney is None:
+            return []
+        return [stock.code for stock in await eastmoney.get_sprint_pool()]
+
+    snapshot_scope = CompositeSnapshotScope(
+        [
+            (SCOPE_POSITION, _position_codes),
+            (SCOPE_WATCH, _watch_codes),
+            (SCOPE_ACTIVE, _active_codes),
+        ]
+    )
+    extra_snapshot_codes = [
+        code.strip() for code in settings.snapshot_symbols.split(",") if code.strip()
+    ]
+
+    async def _collect_snapshot() -> dict:
+        async with session_scope() as session:
+            return (
+                await CollectQuoteSnapshot(
+                    marketdata.quote_port,
+                    SqlQuoteSnapshotRepository(session),
+                    scope=snapshot_scope,
+                    depths=marketdata.tencent,
+                    calendar=marketdata.calendar,
+                    extra_codes=extra_snapshot_codes,
+                    max_symbols=settings.snapshot_max_symbols,
+                    book_max_symbols=settings.snapshot_book_max_symbols,
+                ).execute()
+            ).to_payload()
+
+    if settings.snapshot_enabled:
+        scheduler.add_interval_job(
+            "quote-snapshot", settings.snapshot_interval_seconds, _collect_snapshot
+        )
 
     # mandate 单日亏损的基准权益：每交易日 09:20 记一次（首次买入还会惰性补齐）
     async def _record_mandate_baseline() -> dict:

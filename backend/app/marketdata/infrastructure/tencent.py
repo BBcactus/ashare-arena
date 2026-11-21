@@ -15,7 +15,7 @@ import httpx
 from app.marketdata.domain.models import Depth, DepthLevel, Kline, Quote
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.time import CN_TZ, combine_cn, now_utc
 from app.shared.kernel.trading_rules import normalize_code
 
@@ -80,19 +80,54 @@ class TencentAdapter:
 
     async def _fetch_depth(self, code: str) -> Depth:
         symbol = tencent_symbol(code)
+        text = await self._fetch_text(symbol, what="盘口")
+        await self._save_raw(symbol, text)
+        return self.parse_depth(text, code=code)
+
+    async def get_depths(self, codes: list[str]) -> dict[str, Depth]:
+        """批量五档：与批量行情共用同一份 `qt.gtimg.cn` 响应，单请求最多 ~50 只。
+
+        盘中快照采集用：一次 HTTP 拿多只盘口，避免 N 只 N 次请求打爆上游
+        （与批量行情走同一个 `qt.gtimg.cn` 端点，响应里本就带五档）。盘口不进缓存
+        （撮合输入要新鲜），每次调用即重新拉取。
+        """
+        normalized = list(dict.fromkeys(normalize_code(c) for c in codes))
+        if not normalized:
+            return {}
+        result: dict[str, Depth] = {}
+        for start in range(0, len(normalized), 50):
+            chunk = normalized[start : start + 50]
+            result.update(await self._fetch_depths_chunk(chunk))
+        return result
+
+    async def _fetch_depths_chunk(self, codes: list[str]) -> dict[str, Depth]:
+        symbols = ",".join(tencent_symbol(c) for c in codes)
+        text = await self._fetch_text(symbols, what="批量盘口")
+        await self._save_raw(symbols, text)
+        result: dict[str, Depth] = {}
+        for line in text.split(";"):
+            if '="' not in line:
+                continue
+            try:
+                depth = self.parse_depth(line, code="")
+            except (DataUnavailable, InvalidArgument):
+                # 单只回落空/代码缺失不拖垮整批
+                continue
+            result[depth.code] = depth
+        return result
+
+    async def _fetch_text(self, symbols: str, *, what: str) -> str:
+        """腾讯行情接口共用的取文逻辑（GBK 解码）。"""
         try:
             resp = await self._client.get(
-                f"{TENCENT_BASE}{symbol}",
+                f"{TENCENT_BASE}{symbols}",
                 headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
                 timeout=self._timeout,
             )
             resp.raise_for_status()
         except httpx.HTTPError as exc:
-            raise DataUnavailable(f"腾讯盘口请求失败: {symbol}（{exc}）") from exc
-
-        text = resp.content.decode("gbk", errors="replace")
-        await self._save_raw(symbol, text)
-        return self.parse_depth(text, code=code)
+            raise DataUnavailable(f"腾讯{what}请求失败: {symbols}（{exc}）") from exc
+        return resp.content.decode("gbk", errors="replace")
 
     # ---------------------------------------------------------------- 指数日线
     async def get_index_kline(
@@ -214,16 +249,7 @@ class TencentAdapter:
 
     async def _fetch_quotes_chunk(self, codes: list[str]) -> dict[str, Quote]:
         symbols = ",".join(tencent_symbol(c) for c in codes)
-        try:
-            resp = await self._client.get(
-                f"{TENCENT_BASE}{symbols}",
-                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
-                timeout=self._timeout,
-            )
-            resp.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise DataUnavailable(f"腾讯批量行情请求失败: {symbols}（{exc}）") from exc
-        text = resp.content.decode("gbk", errors="replace")
+        text = await self._fetch_text(symbols, what="批量行情")
         await self._save_raw(symbols, text)
         ingested = now_utc()
         result: dict[str, Quote] = {}

@@ -72,7 +72,7 @@ code_anchor: []
 | # | 缺口 | 现状（断在哪） | 落地点 |
 |---|---|---|---|
 | 1 | **watch 永不触发** | ✅ 已落地（2026-11-22）：`main.py` 新增 `watch-evaluate` 周期任务（默认 30s，`WATCH_EVAL_ENABLED` 可关），`app/agent/application/watch_evaluator.py` 评估 `source=agent` 观察池的涨跌停并投 `market.watch_hit`（P1，payload 带 `target_agent_id` 定向唤醒 owner，dedupe 每 agent/代码/方向/天一次）。**仍缺**：`watch_item` 没有 `conditions[] / on_trigger / expires_at` 字段（需迁移），评估器只判客观涨跌停，不判自定义阈值 | 完成（自定义条件待加列） |
-| 2 | **盘中快照无落库** | `quote_tick` / `quote_book`（`marketdata/infrastructure/models.py`）除模型外 0 引用，collector 从未实现 | 实现 collector，盘中把 tick / 五档快照落库 |
+| 2 | **盘中快照无落库** | ✅ 已落地（2026-11-22）：新增 `quote-snapshot` 周期任务（默认 30s，`SNAPSHOT_ENABLED` 可关），`app/marketdata/application/collect_snapshot.py` 在连续竞价 + 交易日把「持仓 ∪ agent 观察池 ∪ 手工配置 ∪ 当日强势股」的快照写入 `quote_tick`（≤200 只）与 `quote_book`（≤50 只，腾讯批量五档），`ON CONFLICT (code, ts) DO NOTHING` 幂等；缺五档源只落 tick 并记 gap，不伪造五档。**边界**：不采全市场，范围与上限见 `collection-schedule.md` | 完成（保留期/分区待定） |
 | 3 | **风控闸门无操作面** | kill-switch / breakers 有 API（`trading/api/routes.py`）无 UI，`anomaly_pause` 无实现 | 后台加风控闸门页；补 `anomaly_pause` 落地 |
 | 4 | **审计只写不读** | `shared/audit/store.py` 只写，无 `/admin/audit`，前端占位 | 后台 `/admin/audit` 真页（读审计日志） |
 | 5 | **news_get 恒空** | `news` 表只有一次性脚本 `scripts/import_from_longtou.py` 写入，无采集任务 | 资讯采集任务化，接 `news_get` |

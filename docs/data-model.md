@@ -62,27 +62,31 @@ volume/amount
 UNIQUE(code, trade_date)
 ```
 
-### quote_tick（3秒快照，collector 落）
+### quote_tick（行情快照，collector 落）
 ```
 code            text
-ts              timestamptz  -- as_of
+ts              timestamptz  -- as_of（行情事实时点，非采集时刻）
 price           Decimal(10,3)
 change_pct      Decimal(7,4)
 volume/amount
 etl_error       text NULL    -- 采集异常标记（缺数据不当0）
 UNIQUE(code, ts)
 ```
+写入方：`app/marketdata/application/collect_snapshot.py` 的 `quote-snapshot` 周期任务；只插不改
+（`ON CONFLICT DO NOTHING`）。`ingested_at` 由数据库 `now()` 列默认值写，采集侧不显式赋值。
 
 ### quote_book（五档盘口）
 ```
 code            text
-ts              timestamptz  -- 盘口快照时点
+ts              timestamptz  -- 盘口快照时点（depth.ts）
 ask1..ask5_price  Decimal(10,3)
 ask1..ask5_vol    int        -- 股
 bid1..bid5_price  Decimal(10,3)
 bid1..bid5_vol    int
 UNIQUE(code, ts)
 ```
+写入方：同 `quote_tick` 的 `quote-snapshot` 任务，仅排序后的前 `SNAPSHOT_BOOK_MAX_SYMBOLS` 只（默认 50）。
+缺档写 **NULL**（腾讯用 0.00/0 占位，采集时截断），不写 0 冒充「该档价格为零」。
 
 ### zt_pool / zb_pool / dt_pool（涨停/炸板/跌停池，15 日回溯）
 ```
