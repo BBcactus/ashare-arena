@@ -291,7 +291,9 @@ class SqlIdentityRepository:
         return _agent(row) if row is not None else None
 
     async def get_agent_by_principal(self, principal_id: int) -> Agent | None:
-        stmt = select(AgentRow).where(AgentRow.principal_id == principal_id)
+        stmt = (
+            select(AgentRow).where(AgentRow.principal_id == principal_id).order_by(AgentRow.id)
+        )
         row = (await self.session.execute(stmt)).scalars().first()
         return _agent(row) if row is not None else None
 

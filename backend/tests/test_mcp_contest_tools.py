@@ -75,3 +75,9 @@ async def test_contest_leaderboard_clamps_limit(captured: dict[str, Any]) -> Non
     assert captured["method"] == "GET"
     assert captured["path"] == "/api/v1/contests/7/leaderboard"
     assert captured["params"] == {"limit": 1}
+
+
+async def test_agent_whoami_hits_identity_endpoint(captured: dict[str, Any]) -> None:
+    await mcp_server.agent_whoami()
+    assert captured["method"] == "GET"
+    assert captured["path"] == "/api/v1/agent/me"

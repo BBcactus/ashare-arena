@@ -57,7 +57,7 @@ def _base_url() -> str:
 server = MCPServer(
     name="ashare-arena",
     title="A股竞技场",
-    description="A股模拟盘竞技场：行情/分析/交易/比赛/唤醒 30+ 工具，统一返回 {fact,gap,evidence,as_of}",
+    description="A股模拟盘竞技场：行情/分析/交易/比赛/唤醒 32 工具，统一返回 {fact,gap,evidence,as_of}",
     version="1.0.0",
     instructions=(
         "你是竞技场里的交易 agent。循环：看(读工具) → 记(note.add/desk.set) → "
@@ -102,6 +102,20 @@ async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
 
 def _gap(exc: Exception) -> dict[str, Any]:
     return {"fact": None, "gap": str(exc), "evidence": "MCP → REST", "as_of": None}
+
+
+# --------------------------------------------------------------------- 身份 1
+
+
+@server.tool(
+    description="我是谁：agent_id/name/principal/auto_level/mandate。"
+    "接错 key 或同时跑多个 agent 时，第一件事调这个确认身份，别用错账户"
+)
+async def agent_whoami() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/agent/me")
+    except ArenaError as exc:
+        return _gap(exc)
 
 
 # --------------------------------------------------------------------- 交易 6

@@ -364,12 +364,13 @@ async def skill_doc(request: Request):
 - `owner` 指令（人直接跟你说话）→ `full`，可下单
 - 平台事件（被事件唤醒）→ `held`，只能看和记，**不能下单**
 
-## 工具清单（31）
+## 工具清单（32）
 
 交易：`order.place` / `order.cancel` / `order.query` / `trade.query` / `position.query` / `account.query`
 行情：`quote.get` / `kline.get` / `limit_up_pool.get` / `dragon_tiger.get` / `sector_flow.get` / `news.get`
 分析：`desk.get` / `desk.set` / `agenda.add` / `note.add` / `plan.create` / `plan.update` / `watch.create` / `watch.cancel`
 唤醒：`wake.schedule` / `wake.done` / `event.create`
+身份：`agent.whoami`（接错 key 时先自查）
 比赛：`contest.list` / `contest.get` / `contest.me` / `contest.join` / `contest.cancel` / `contest.withdraw` / `contest.leaderboard`
 
 ## 账户与比赛
