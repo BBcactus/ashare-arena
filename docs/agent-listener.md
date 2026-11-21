@@ -173,7 +173,7 @@ Pachat 只分「owner 消息 full / 他人消息 held」。本项目按**唤醒�
 
 | 文件 | 职责 |
 |---|---|
-| `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s） |
+| `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{apikey 哈希}.lock`，与启动目录无关**（锁跟着 `--workdir` 走的话，换个目录启动的两个 listener 不互斥，同一 agent 会被双跑） |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
 | `prompt.py` | 四段 prompt（你是谁 / 什么情况 / 有什么工具 / 上次留了什么）+ owner 持久指令 + 收尾规则；`access=held` 时第 2、3 段直接写明「不能开新仓」 |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |

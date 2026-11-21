@@ -83,6 +83,8 @@ pip install -e ".[dev]"
 copy .env.example .env    # 把 CHANGE_ME 换成本机真实密码（PG / Redis 各一套）
 alembic upgrade head      # 建表（迁移集中在 backend/alembic，URL 取自 .env）
 uvicorn app.main:app --reload --port 8700
+# 提示：停服务用 taskkill /F /T /PID <pid>，或直接跑根目录 .\start-dev.ps1
+# （--reload 是父子两进程，只杀父进程会留下孤儿 worker 继续占着 8700）
 
 # 2. 前端
 cd frontend

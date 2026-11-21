@@ -36,3 +36,5 @@ backend/u*.log
 backend/listener.log
 backend/dev.log
 frontend/dev.log
+.dev-backend.pid
+.dev-frontend.pid

@@ -1,8 +1,10 @@
-# 一键启动 A股竞技场 开发环境（后端 8700 + 前端 5173）
+﻿# 一键启动 A股竞技场 开发环境（后端 8700 + 前端 5173）
 # 用法：项目根目录下执行  .\start-dev.ps1
 # 中间件（PG16 / Redis7）默认已在 WSL 里跑，本脚本只检查端口可达性，不启动 docker。
 
 $ErrorActionPreference = "Stop"
+# 控制台按 UTF-8 显示（本文件须保存为 UTF-8 with BOM，否则 PowerShell 5.1 会把中文当 GBK 读成乱码）
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 function Test-Port {
@@ -36,35 +38,74 @@ Write-Host "      中间件 OK" -ForegroundColor Green
 
 # 2. 后端
 
-function Stop-StaleListener {
+function Get-PortOwners {
     param([int]$port)
-    # 旧实例占着端口会很坑：新进程起不来、请求打到旧代码。启动前先按端口清理。
-    $pids = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
-        Select-Object -ExpandProperty OwningProcess -Unique
-    foreach ($p in $pids) {
-        try {
-            Stop-Process -Id $p -Force -ErrorAction Stop
-            Write-Host "[clean] 已停止占用 $port 的旧进程 PID $p" -ForegroundColor Yellow
-        } catch {
-            Write-Host "[clean] 占用 $port 的 PID $p 停不掉（可能是 WSL/其它会话）：在 WSL 里执行 wsl -e pkill -f uvicorn" -ForegroundColor Red
+    $owners = @()
+    $owners += @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty OwningProcess)
+    foreach ($line in (netstat -ano | Select-String -Pattern ":$port\s+\S+\s+LISTENING\s+(\d+)")) {
+        $owners += [int]$line.Matches[0].Groups[1].Value
+    }
+    return @($owners | Where-Object { $_ -gt 0 } | Sort-Object -Unique)
+}
+
+function Stop-PortOwner {
+    param([int]$port)
+    # 坑：uvicorn --reload 在 Windows 上是「reloader(父) + multiprocessing worker(子)」两个进程。
+    # 只杀父进程时 worker 变孤儿继续抱着监听 socket，而 netstat 里显示的仍是已死的父 PID，
+    # 下次 taskkill 就只会报「找不到进程」——端口却还被占着，表现为「幽灵进程」。
+    # 所以：① 先按上次记录的窗口 PID 杀整棵树；② 再按端口杀掉树；③ 仍有残留才扫孤儿 worker。
+    $killed = 0
+    $pidFile = Join-Path $root ".dev-backend.pid"
+    if (Test-Path $pidFile) {
+        $old = (Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($old -and (Get-Process -Id $old -ErrorAction SilentlyContinue)) {
+            & taskkill /F /T /PID $old 2>&1 | Out-Null
+            $killed++
+        }
+        Remove-Item $pidFile -ErrorAction SilentlyContinue
+    }
+    foreach ($p in (Get-PortOwners -port $port)) {
+        & taskkill /F /T /PID $p 2>&1 | Out-Null
+        $killed++
+    }
+    if ((Get-PortOwners -port $port).Count -gt 0) {
+        # 端口仍被占 = owner 是已死父 PID 留下的孤儿 worker，只能按 spawn 特征清理
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue)
+        $aliveIds = @($procs | Select-Object -ExpandProperty ProcessId)
+        foreach ($o in ($procs | Where-Object {
+                    $_.CommandLine -like '*multiprocessing.spawn*' -and ($aliveIds -notcontains $_.ParentProcessId) })) {
+            & taskkill /F /T /PID $o.ProcessId 2>&1 | Out-Null
+            Write-Host "[clean] 清理孤儿 worker PID $($o.ProcessId)（父进程已退出）" -ForegroundColor Yellow
+            $killed++
         }
     }
-    if ($pids) { Start-Sleep -Seconds 2 }
+    if ($killed -gt 0) {
+        Start-Sleep -Seconds 2
+        Write-Host "[clean] 已清理 $killed 个占用 $port 的旧进程" -ForegroundColor Yellow
+    }
+    if ((Get-PortOwners -port $port).Count -gt 0) {
+        $left = (Get-PortOwners -port $port) -join ","
+        Write-Warning "端口 $port 仍被 PID $left 占用，先手动结束：taskkill /F /T /PID $left"
+        exit 1
+    }
 }
-Stop-StaleListener -port 8700
+Stop-PortOwner -port 8700
 
 Write-Host "[2/3] 启动后端 http://localhost:8700 ..." -ForegroundColor Cyan
-Start-Process powershell -ArgumentList @(
+$backendWin = Start-Process powershell -ArgumentList @(
     "-NoExit", "-Command",
     "cd '$root\backend'; .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8700"
-)
+) -PassThru
+$backendWin.Id | Set-Content -Path (Join-Path $root ".dev-backend.pid") -Encoding ascii
 
 # 3. 前端
 Write-Host "[3/3] 启动前端 http://localhost:5173 ..." -ForegroundColor Cyan
-Start-Process powershell -ArgumentList @(
+$frontendWin = Start-Process powershell -ArgumentList @(
     "-NoExit", "-Command",
     "cd '$root\frontend'; npm run dev"
-)
+) -PassThru
+$frontendWin.Id | Set-Content -Path (Join-Path $root ".dev-frontend.pid") -Encoding ascii
 
 Write-Host ""
 Write-Host "已启动（各开一个窗口，关窗口即停对应服务）" -ForegroundColor Green

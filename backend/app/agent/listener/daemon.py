@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import os
 import shutil
@@ -65,6 +66,20 @@ class ListenerConfig:
                 f"未知 CLI {self.cli!r}，可选：{', '.join(sorted(PRESETS))}"
             )
         return PRESETS[self.cli]
+
+    @property
+    def lock_path(self) -> Path:
+        """单实例锁固定放在 ~/.arena-runs，按 apikey 区分。
+
+        坑：锁原来跟着 `workdir`（默认 `Path.cwd()/.arena-runs`）走，于是在两个不同目录
+        启动的两个 listener 不互斥——同一个 agent 会被两个进程重复 claim、重复唤起 CLI。
+        锁位置必须与启动目录无关；按 apikey 哈希分文件，才不会挡住同机器多 agent 并行。
+        """
+        if self.api_key:
+            key = hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:12]
+        else:
+            key = f"agent-{self.agent_id}"
+        return Path.home() / ".arena-runs" / f"listener-{key}.lock"
 
 
 class FileLock:
@@ -130,7 +145,7 @@ class Listener:
         self.client = ArenaClient(config.base_url, config.api_key)
         self._wake_signal = asyncio.Event()
         self._stop = asyncio.Event()
-        self._lock = FileLock(config.workdir / "listener.lock")
+        self._lock = FileLock(config.lock_path)
 
     # -- 入口 -----------------------------------------------------------
 

@@ -134,6 +134,20 @@ def test_file_lock_is_single_instance(tmp_path: Path) -> None:
     second.release()
 
 
+def test_listener_lock_is_independent_of_cwd(tmp_path: Path) -> None:
+    """锁必须与启动目录无关：换个 cwd 启动也要撞上同一把锁（否则同 agent 双跑）。"""
+    from app.agent.listener.daemon import ListenerConfig
+
+    first = ListenerConfig(api_key="k-abc", workdir=tmp_path / "a")
+    second = ListenerConfig(api_key="k-abc", workdir=tmp_path / "b")
+
+    assert first.lock_path == second.lock_path
+    assert first.lock_path.parent == Path.home() / ".arena-runs"
+    # 不同 apikey（不同 agent）才各用各的锁
+    other = ListenerConfig(api_key="k-xyz", workdir=tmp_path / "a")
+    assert other.lock_path != first.lock_path
+
+
 def test_prompt_lists_recent_events_when_coalesced() -> None:
     """一次唤醒可能代表一批事件（合并投递），prompt 必须把这一批列出来。"""
     ctx = WakeContext(
