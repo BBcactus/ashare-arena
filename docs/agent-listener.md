@@ -214,3 +214,74 @@ payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`）
 - 前端读的是**观测值**：`GET /api/v1/my/agents` 每项带 `online` 与 `last_seen_at`，
   判定 TTL = **90 秒**（心跳 30s × 3）；离线不是故障，只是没人来领唤醒。
 - 心跳失败静默重试，不打断唤醒主循环；`--once` 模式也会打一次，便于本地自检。
+
+## 13. 安装器（`python -m app.agent.listener.installer`）
+
+常驻进程不该靠"记一条 uvicorn 命令"来跑。安装器把「装成开机自启 + 证明它活着 + 失败回滚」做成一件事。
+
+### 13.1 四种用法
+
+```bash
+# 体检：平台 / 凭据 / CLI / 后端目录，四项全绿才允许安装
+python -m app.agent.listener.installer check --cli claude --api-key zt_xxx
+
+# 安装（默认从环境变量读 key，见 13.3）
+python -m app.agent.listener.installer install --cli claude --api-key zt_xxx --notes ~/notes.md
+
+# 运维
+python -m app.agent.listener.installer status      # 回读 install.json，不用重复传参
+python -m app.agent.listener.installer uninstall
+```
+
+`--json` 输出机器可读结果（`{ok,message,checks[],task_registered,started}`），供前端「接入 agent 向导」调用。
+
+### 13.2 自检四项（任一项失败即不安装）
+
+| 检查 | 内容 | 失败含义 |
+|---|---|---|
+| `platform` | `GET /health` | 后端没起，或 `--base-url` 写错 |
+| `credentials` | `GET /api/v1/agent/me` | apikey 无效/过期；`--agent-id` 与 key 绑定的 agent 不一致 |
+| `cli` | `shutil.which(preset.command[0])` | 引擎 CLI 没装或不在 PATH（`echo` 预设自带，用于自测） |
+| `backend` | 后端目录存在 | 安装到别的机器/路径时 `--backend` 指错 |
+
+### 13.3 凭据不落地
+
+- **默认**：安装器 `setx ARENA_API_KEY <key>` 写进当前用户环境变量，启动脚本里只有 `%ARENA_API_KEY%`（POSIX 用 `EnvironmentFile` + `chmod 600`）。
+- **显式** `--plain-key` 才把明文写进脚本——用于容器/CI 等没有用户环境变量概念的场合。
+- **反面教材**：早期版本用 `icacls <home> /inheritance:r` 收紧目录 ACL，把 `SYSTEM`/`Administrators` 的继承权限一并剥掉，结果脚本变得不可执行、日志也写不进去，任务启动静默失败（日志 0 字节），排查了半天。Windows 上不再动 ACL。
+
+### 13.4 产物位置
+
+| 平台 | 启动器 | 目录 |
+|---|---|---|
+| Windows | 计划任务 `ArenaAgentListener`（登录时触发、无窗口、不需管理员） | `~/.arena-runs/listener/{run.cmd,install.json,listener.log,state.json}` |
+| Linux/macOS | `systemd --user` 单元 `arena-listener.service`（`Restart=on-failure`） | 同上 + `~/.config/systemd/user/` |
+| 临时/调试 | `--cli echo` 前台跑，不注册任何东西 | 同上 |
+
+`run.cmd` 里固定 `PYTHONUTF8=1` + `PYTHONIOENCODING=utf-8`——计划任务没有控制台，不设这两项日志里的中文会变成问号。
+
+### 13.5 装完必须证明它活着
+
+写入启动器 → 触发一次 → 每 2s 探一次 `lock_path`（`~/.arena-runs/listener-<sha256(key)[:12]>.lock`）：
+锁真的被持有才算成功。**探锁比按进程名/任务状态判断可靠**——同名任务被覆盖后旧实例可能还留在
+Running 状态，而锁是谁在持有一目了然。超时（默认 60s）则**回滚**：停任务、删启动脚本、回读状态。
+
+### 13.6 停不干净会滚雪球（踩过的坑）
+
+`schtasks /End` 只结束外层 `cmd.exe`，`.cmd` 里拉起来的 `python` 会变成孤儿继续跑、任务状态却仍算
+Running；于是下一次 `schtasks /Run` 被系统当成"已在运行"直接跳过，install 永远等不到锁。
+
+所以卸载/重装都会在 `/End` 之后按 **`--workdir`** 精确清理进程（`Get-CimInstance` 筛
+`python.exe` + `CommandLine -like '*app.agent.listener*' + '*<workdir>*'` → `taskkill /F /T`；POSIX 用
+`pgrep -f`）。按 workdir 匹配是因为安装器必然带 `--agent-id`、workdir 里带 agent id，天生不会误伤
+同一台机器上别的 agent 的 listener。`install` 发现同名任务残留时也会先做一次这套清理。
+
+### 13.7 排障对照表
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `install` 报「40s/60s 内未连上」 | 自检过了但进程没起来 | 看 `~/.arena-runs/listener/listener.log` 尾部；`status` 会给 `log_tail` |
+| 日志 0 字节 | 启动脚本不可执行/不可写（ACL、`cd` 失败） | 手工执行 `run.cmd` 复现 |
+| 日志里 `401 Unauthorized` | apikey 失效 | 重新签发 key 再 `install` |
+| `status` 显示 `running:false` 但任务在 | 孤儿被杀或任务被系统禁用 | `install` 会自动清理同名任务后重装 |
+| 前端 agent 一直"离线" | 心跳没打出去 | 检查 listener 是否真在跑（`running` 应为 true） |
