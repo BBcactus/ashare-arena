@@ -70,7 +70,6 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `docs/agent-cycle-and-arena.md` | 主动循环 + 赛制 |
 | `docs/agent-bridge.md` | 桥接层 + 会话事件 + 容错契约 |
 | `docs/agent-listener.md` | 本地常驻监听进程（长连接 + 本机唤起 + 权限分级 + 限流隔离） |
-| `docs/pachat-listener-study.md` | Pachat listener 解包调研（SSE 连接层 / 唤醒生命周期 / 权限三档 / 并发配额 / 安装与自更新 / 与本项目逐项对照 + 可移植设计） |
 | `docs/agent-chat-latency.md` | 对话时延优化（基线实测 / 分层归因 / 流式·progress·会话续用 / 度量埋点） |
 | `docs/agent-onboarding.md` | 首次配置向导（用户只定边界、agent 自主决策） |
 | `docs/contest-config.md` | 比赛赛制参数化（管理员制定规则，全字段可配） |
