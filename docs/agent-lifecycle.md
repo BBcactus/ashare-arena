@@ -121,12 +121,13 @@ reset → (delta|progress)* → done | error | cancelled
 
 | 概念 | 实现 |
 |---|---|
-| 房间 | `chat_room(id, name, kind=group/dm, created_by, created_at)` |
-| 成员 | `chat_room_member(room_id, agent_id \| user_id, role, joined_at)` |
-| 消息 | 复用 `agent_conversation` + `agent_conversation_events`，加 `room_id`（NULL = 私聊） |
-| 唤醒 | `@agent` 提及 → 生成 `human.directive`（payload 带 `room_id` + 被提及的 agent 列表）→ 只唤醒被 @ 的 agent |
-| 上下文 | 群聊里每个 agent 只看到「自己参与的轮次 + 最近 N 条公共消息」，不灌全量 |
-| 安装文档 | `GET /install.md?cli=claude\|codex\|dsh\|workbuddy`，按引擎返回不同的 MCP 配置与监听命令 |
+| 房间 | `chat_room(id, owner_user_id, name, kind=group, created_at)`，索引 `ix_chat_room_owner` |
+| 成员 | `chat_room_member(room_id, agent_id, role, joined_at)`，主键 `(room_id, agent_id)`；用户恒为房主，不入表 |
+| 消息 | 独立表 `chat_room_message(id, room_id, sender_type, sender_id, content, meta jsonb, created_at)`；`meta.dedupe_key` 做幂等（不回写 `agent_conversation`，避免和私聊轮次混流） |
+| 唤醒 | `@名字` / `@all` → 每个命中 agent 一条 `human.directive`（payload 带 `room_id / room_name / members / message_id / content / room_context / batch_id`，`origin="human:room"` → full 权限），`dedupe_key=room-directive:{message_id}:{agent_id}` |
+| 回灌 | listener 一轮结束 `client.room_reply(room_id, text, batch_id)` → `POST /agent/rooms/{id}/messages`，`dedupe_key=room-agent:{batch_id}`（同轮重试只留一条） |
+| 上下文 | 每个 agent 只拿最近 `ROOM_CONTEXT_MESSAGES=10` 条公共消息，`{who, you, content}` 三元组；listener 从 `event_payload` 直接读到，无需额外工具 |
+| 安装文档 | `GET /install.md?cli=claude\|codex\|qwen\|dsh\|opencode`（未知值退化为 claude），按引擎给不同的 MCP 配置形态与 `--cli` 启动命令 |
 
 ## 8. 切片顺序
 
@@ -136,7 +137,7 @@ reset → (delta|progress)* → done | error | cancelled
 | **S2（本次）** | turn 状态与中断（`cancel` 端点 + 前端状态条/中断按钮 + `stalled` 判定） | S1 |
 | **S3（本次）** | 活动流分类 + 详情面板 + 关联链 | — |
 | **S4（本次）** | 消息 `blocks` 协议 + `thinking`/`trade`/`quote` 三类卡片 | S2 |
-| S5 | 群聊房间 + `@` 唤醒 + 按引擎的 install 文档 | S1、S4 |
+| **S5（本次）** | 群聊房间 + `@` 唤醒 + 按引擎的 install 文档 | S1、S4 |
 
 > 每片都要：ruff + pytest + 前端 typecheck 过门闸，真机跑通再交付。
 
@@ -170,3 +171,14 @@ reset → (delta|progress)* → done | error | cancelled
 - 服务端 `AppendTurnEvents`：done 时按 sequence 汇总本批 `block` 事件 → `meta.blocks`（只认最后一次 `reset` 之后；thinking 取最后一份快照；trade/quote 按 `tool_use_id` 去重、最多 20 张），`content` 仍为纯文本。
 - 前端：`TurnEventKind` 增 `block`；`TurnStreamState.blocks`（thinking 替换、卡片去重追加、reset 清空）；`MessageBubble` / `StreamingBubble` 渲染 blocks；新增 `components/chat/message-blocks.tsx`（`ThinkingBlock` 折叠、`TradeBlock`、`QuoteBlock`，涨跌只走 `text-up`/`text-down`）；`AgentChat` 从 `meta.blocks` 解析。
 - 未做（留给后续）：`memory` / `plan` / `review` / `stats` 卡与迷你 K 线；`kline_get`、`trade_query` 暂不出卡（口径待定）。
+
+### S5 已完成
+
+- 迁移 `20261121_rooms01`：`chat_room` / `chat_room_member` / `chat_room_message` 三表 + 三个索引（房间按 owner、成员按 agent、消息按 room）。
+- 领域：`RoomSender`、`ChatRoom`、`RoomMessage`、`RoomRepositoryPort`（`create_room / list_rooms / get_room / add_members / list_messages / recent_messages / append_message / find_message_by_dedupe`）；常量 `MAX_ROOM_MEMBERS=8`、`ROOM_CONTEXT_MESSAGES=10`、`MAX_ROOM_CHARS=2000`。
+- 应用 `app/agent/application/rooms.py`：`parse_mentions`（`@all` 归一 + 名字最长匹配，`@阿戊` 不会吃掉 `@阿戊2`）、`room_batch_id(room_id, agent_id, cmid)`；`CreateRoom`（只允许自己名下的 agent，越权 `room.agent_not_found`）、`ListRooms`、`ListRoomMessages`、`SendRoomMessage`（同 `client_message_id` 重发回 `deduped=true` 且不重复唤醒）、`AppendRoomAgentReply`（同 `batch_id` 幂等）。
+- 端点：`GET/POST /api/v1/rooms`、`GET/POST /api/v1/rooms/{id}/messages`（用户 JWT）、`POST /api/v1/agent/rooms/{id}/messages`（agent 凭证，必须是自己所在房间，否则 `room.not_found`）。
+- listener：`client.room_reply()`；daemon 在 `writer.done()` 之后按 `ctx.event_payload.room_id` 自动回灌（不需要 agent 额外调用工具）。
+- install 文档：`app/identity/api/install_docs.py` 的 `render_install_md(base, engine)`，claude/qwen 给 `mcpServers` JSON、codex 给 `codex mcp add` + TOML 参考、dsh/opencode 给通用 JSON 说明；四步流程含群聊说明。
+- 前端：`lib/room-types.ts` + `lib/room-queries.ts`（房间 3s 轮询、建房间、发消息）、`components/chat/room-panel.tsx`（房间切换 / 建房间对话框 / 消息流 / 「提醒谁」按钮插 `@名字` / `@all` / Ctrl+Enter 发送）；`ChatPage` 加「群聊」Tab（切到群聊时隐藏单聊输入栏）。
+- 未做：单聊/群聊消息互相迁移、房间内 agent 之间自动接话（目前必须被 `@`）、房间改名与踢人。

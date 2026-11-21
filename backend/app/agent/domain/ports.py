@@ -11,12 +11,15 @@ from app.agent.domain.models import (
     AgentConversation,
     ChatMessage,
     ChatRole,
+    ChatRoom,
     ConversationEvent,
     ConversationEventKind,
     Desk,
     Note,
     Plan,
     PlanStatus,
+    RoomMessage,
+    RoomSender,
     WatchItem,
     WatchSource,
 )
@@ -230,4 +233,44 @@ class ConversationRepositoryPort(Protocol):
 
     async def set_cli_session(self, *, agent_id: int, cli: str, session_id: str) -> None:
         """记录 CLI 会话号；`session_id` 为空 = 清掉（续用失败时降级）。"""
+        ...
+
+
+class RoomRepositoryPort(Protocol):
+    """群聊房间：房间 + 成员 + 消息（`docs/agent-lifecycle.md` §7.5）。"""
+
+    async def create_room(
+        self, *, owner_user_id: int, name: str, agent_ids: list[int], kind: str = "group"
+    ) -> ChatRoom: ...
+
+    async def list_rooms(self, *, owner_user_id: int) -> list[ChatRoom]: ...
+
+    async def get_room(self, *, room_id: int) -> ChatRoom | None: ...
+
+    async def add_members(self, *, room_id: int, agent_ids: list[int]) -> None: ...
+
+    async def list_messages(
+        self, *, room_id: int, after_id: int | None = None, limit: int = 50
+    ) -> list[RoomMessage]: ...
+
+    async def recent_messages(self, *, room_id: int, limit: int = 10) -> list[RoomMessage]:
+        """最近的 N 条（旧→新），唤醒时作为群聊上下文塞进事件 payload。"""
+        ...
+
+    async def append_message(
+        self,
+        *,
+        room_id: int,
+        sender: RoomSender | str,
+        sender_id: int,
+        content: str,
+        batch_id: str | None = None,
+        meta: dict | None = None,
+        dedupe_key: str | None = None,
+    ) -> RoomMessage:
+        """写一条房间消息；`dedupe_key` 命中已有消息时直接返回旧的那条（幂等）。"""
+        ...
+
+    async def find_message_by_dedupe(self, *, room_id: int, dedupe_key: str) -> RoomMessage | None:
+        """按 `meta.dedupe_key` 找已写过的消息（来回重放不重复落库）。"""
         ...

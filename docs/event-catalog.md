@@ -90,7 +90,7 @@
 
 | type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
 |---|---|---|---|---|---|
-| `human.directive` | P0 | 人在前端对话发指令 | `{message, chat_session_id}` | 目标 agent（走桥接 push） | `human:{session}:{seq}` |
+| `human.directive` | P0 | 人在前端对话发指令；或群聊里 `@名字` / `@all` | 单聊：`{message, chat_session_id}`；群聊：`{target_agent_id, room_id, room_name, members, message_id, content, room_context[], batch_id, client_message_id}`（`origin=human:room`，`room_context` 是最近 10 条 `{who, you, content}`） | 目标 agent（走桥接 push） | 单聊 `human:{session}:{seq}`；群聊 `room-directive:{message_id}:{agent_id}` |
 
 ## 订阅关系速查
 

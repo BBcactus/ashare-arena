@@ -163,6 +163,18 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 报话失败不影响干活
             return None
 
+    async def room_reply(
+        self, room_id: int, content: str, *, batch_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """把群聊一轮的回复写回房间（同一 batch 重发不重复落库）。"""
+        try:
+            return await self._post(
+                f"/agent/rooms/{int(room_id)}/messages",
+                {"content": content[:4000], "batch_id": batch_id},
+            )
+        except Exception:  # noqa: BLE001 - 群聊回灌失败不该拖垮整轮
+            return None
+
     async def claim(self, *, agent_id: int | None = None, limit: int = 5) -> list[dict]:
         """取走待投递的唤醒项（幂等：同一 wake 不会被两个 listener 同时拿到）。"""
         params: dict[str, Any] = {"limit": limit}

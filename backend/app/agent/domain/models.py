@@ -210,3 +210,65 @@ class WatchItem:
     source: WatchSource
     note: str = ""
     created_at: datetime | None = None
+
+
+class RoomSender(StrEnum):
+    """房间消息的发出方：用户、agent、系统（@ 未命中 / 成员离线等提示）。"""
+
+    USER = "user"
+    AGENT = "agent"
+    SYSTEM = "system"
+
+
+# 房间约束：一条消息最多唤醒几个 agent、上下文带多少条、单条消息长度上限
+MAX_ROOM_MEMBERS = 8
+ROOM_CONTEXT_MESSAGES = 10
+MAX_ROOM_CHARS = 2000
+
+
+@dataclass(frozen=True, slots=True)
+class ChatRoom:
+    """群聊房间（`docs/agent-lifecycle.md` §7.5）：owner 建，成员只放自己的 agent。"""
+
+    id: int
+    owner_user_id: int
+    name: str
+    kind: str = "group"
+    agent_ids: list[int] = field(default_factory=list)
+    created_at: datetime | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "owner_user_id": self.owner_user_id,
+            "name": self.name,
+            "kind": self.kind,
+            "agent_ids": list(self.agent_ids),
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RoomMessage:
+    """房间消息：user / agent / system 共用一条流，前端按 sender 渲染。"""
+
+    id: int
+    room_id: int
+    sender: RoomSender
+    sender_id: int
+    content: str
+    batch_id: str | None = None
+    meta: dict = field(default_factory=dict)
+    created_at: datetime | None = None
+
+    def to_payload(self) -> dict:
+        return {
+            "id": self.id,
+            "room_id": self.room_id,
+            "sender": self.sender.value,
+            "sender_id": self.sender_id,
+            "content": self.content,
+            "batch_id": self.batch_id,
+            "meta": dict(self.meta or {}),
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }

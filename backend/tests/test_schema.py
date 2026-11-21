@@ -86,6 +86,10 @@ EXPECTED_TABLES = {
     "agent_conversation",
     "agent_conversation_events",
     "watch_item",
+    # 群聊房间：房间/成员/消息，消息时间即 created_at（无 ingested_at）
+    "chat_room",
+    "chat_room_member",
+    "chat_room_message",
     # competition（竞技）
     "contest",
     "contest_entry",
@@ -128,6 +132,10 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "agent_conversation",
     "agent_conversation_events",
     "watch_item",
+    # 群聊房间同属 agent 领域，消息用 created_at
+    "chat_room",
+    "chat_room_member",
+    "chat_room_message",
     # competition 表按赛期归档，无 ingested_at
     "contest",
     "contest_entry",

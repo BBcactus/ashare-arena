@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { Activity, Loader2, MessageSquare, PlugZap } from "lucide-react";
+import { Activity, Loader2, MessageSquare, PlugZap, Users } from "lucide-react";
 
 import {
   ActivityPanel,
@@ -9,6 +9,7 @@ import { ChatHeader } from "@/components/chat/chat-header";
 import { InputBar } from "@/components/chat/input-bar";
 import { AgentChat, AgentChatSkeleton } from "@/components/chat/agent-chat";
 import { QuickActions } from "@/components/chat/quick-actions";
+import { RoomPanel } from "@/components/chat/room-panel";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -104,6 +105,7 @@ export function ChatPage() {
   const cancelTurn = useCancelTurn();
   const activity = useAgentActivity(50);
   const [draft, setDraft] = useState("");
+  const [tab, setTab] = useState("chat");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   if (me.isPending) {
@@ -128,12 +130,20 @@ export function ChatPage() {
     <Card className="flex h-[calc(100dvh-7.5rem)] min-h-[480px] flex-col overflow-hidden">
       <ChatHeader me={me.data} online={online} />
 
-      <Tabs defaultValue="chat" className="flex min-h-0 flex-1 flex-col">
+      <Tabs
+        value={tab}
+        onValueChange={setTab}
+        className="flex min-h-0 flex-1 flex-col"
+      >
         <div className="flex items-center gap-2 border-b px-3 py-2">
           <TabsList className="h-8">
             <TabsTrigger value="chat" className="gap-1.5 text-xs">
               <MessageSquare className="size-3.5" />
               对话
+            </TabsTrigger>
+            <TabsTrigger value="rooms" className="gap-1.5 text-xs">
+              <Users className="size-3.5" />
+              群聊
             </TabsTrigger>
             <TabsTrigger value="activity" className="gap-1.5 text-xs">
               <Activity className="size-3.5" />
@@ -145,8 +155,12 @@ export function ChatPage() {
               ) : null}
             </TabsTrigger>
           </TabsList>
-          <span className="ml-auto text-[11px] text-muted-foreground">
-            活动 = 它被什么唤醒、记了什么、计划怎么变
+          <span className="ml-auto hidden text-[11px] text-muted-foreground sm:inline">
+            {tab === "rooms"
+              ? "群聊 = 几个 agent 同处一室，@名字 才唤醒"
+              : tab === "activity"
+                ? "活动 = 它被什么唤醒、记了什么、计划怎么变"
+                : "对话 = 一单一答，你的指令直接下单"}
           </span>
         </div>
 
@@ -179,6 +193,13 @@ export function ChatPage() {
         </TabsContent>
 
         <TabsContent
+          value="rooms"
+          className="mt-0 min-h-0 flex-1 overflow-hidden data-[state=inactive]:hidden"
+        >
+          <RoomPanel />
+        </TabsContent>
+
+        <TabsContent
           value="activity"
           className="mt-0 min-h-0 flex-1 overflow-y-auto data-[state=inactive]:hidden"
         >
@@ -195,24 +216,28 @@ export function ChatPage() {
         </TabsContent>
       </Tabs>
 
-      <div className="space-y-2 border-t px-3 pt-3">
-        <QuickActions
-          disabled={chat.sending}
-          onPick={(text) => {
-            setDraft(text);
-            textareaRef.current?.focus();
-          }}
-        />
-      </div>
+      {tab === "chat" ? (
+        <>
+          <div className="space-y-2 border-t px-3 pt-3">
+            <QuickActions
+              disabled={chat.sending}
+              onPick={(text) => {
+                setDraft(text);
+                textareaRef.current?.focus();
+              }}
+            />
+          </div>
 
-      <InputBar
-        ref={textareaRef}
-        value={draft}
-        onValueChange={setDraft}
-        sending={chat.sending}
-        disabled={me.data.status !== "active"}
-        onSend={(text) => chat.submit(text)}
-      />
+          <InputBar
+            ref={textareaRef}
+            value={draft}
+            onValueChange={setDraft}
+            sending={chat.sending}
+            disabled={me.data.status !== "active"}
+            onSend={(text) => chat.submit(text)}
+          />
+        </>
+      ) : null}
     </Card>
   );
 }

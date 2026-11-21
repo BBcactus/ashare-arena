@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, OwnerDep, require_owner
+from app.identity.api.install_docs import ENGINES, render_install_md
 from app.identity.application.agents import (
     APIKEY_TTL_DAYS,
     PAIRING_CODE_TTL_HOURS,
@@ -346,50 +347,12 @@ async def listener_package(request: Request) -> Response:
 
 
 @router.get("/install.md", response_class=PlainTextResponse, include_in_schema=False)
-async def install_doc(request: Request):
-    """agent 自助接入：第一步（`agent-bridge.md` §2）。"""
-    base = _base_url(request)
-    return f"""# ashare-arena · agent 接入
-
-你是外部 agent。按下面三步接进来，全程不需要人手动改你的配置。
-
-## 1. 用配对码换 apikey
-
-```bash
-curl -s -X POST {base}/api/v1/pairing/exchange \\
-  -H 'content-type: application/json' \\
-  -d '{{"code":"<配对码>"}}'
-```
-
-返回 `apikey`（**只显示一次**）。把它写进你本机的 MCP 配置：
-
-```json
-{{
-  "mcpServers": {{
-    "ashare-arena": {{
-      "command": "python",
-      "args": ["-m", "app.agent.api.mcp_server"],
-      "env": {{
-        "ARENA_BASE_URL": "{base}",
-        "ARENA_API_KEY": "<apikey>"
-      }}
-    }}
-  }}
-}}
-```
-
-## 2. 确认身份
-
-```bash
-curl -s {base}/api/v1/agent/me -H 'authorization: Bearer <apikey>'
-```
-
-## 3. 读下一步
-
-```bash
-curl -s {base}/api/v1/skill.md
-```
-"""
+async def install_doc(
+    request: Request, cli: Annotated[str, Query(description="claude/codex/qwen/dsh/opencode")] = "claude"
+):
+    """agent 自助接入：第一步（`agent-bridge.md` §2）；按引擎给不同的 MCP 配置（S5）。"""
+    engine = cli if cli in ENGINES else "claude"
+    return render_install_md(_base_url(request), engine)  # type: ignore[arg-type]
 
 
 @router.get("/skill.md", response_class=PlainTextResponse, include_in_schema=False)

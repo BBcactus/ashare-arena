@@ -507,6 +507,12 @@ class Listener:
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
+                # 群聊轮（payload 带 room_id）：回复同时写回房间，同一条流里可见
+                room_id = ctx.event_payload.get("room_id")
+                if room_id:
+                    await self.client.room_reply(
+                        int(room_id), text, batch_id=batch_id or None
+                    )
             else:
                 reason = (
                     result.stderr.strip()[-800:] or f"CLI 退出码 {result.exit_code}"

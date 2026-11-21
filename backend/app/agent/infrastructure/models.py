@@ -203,3 +203,45 @@ class WatchItem(Base):
     source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'user'"))
     note: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class ChatRoom(Base):
+    """群聊房间：用户（owner）建，成员是自己名下的若干 agent（`docs/agent-lifecycle.md` §7.5）。"""
+
+    __tablename__ = "chat_room"
+    __table_args__ = (Index("ix_chat_room_owner", "owner_user_id"),)
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[int] = mapped_column(ID, nullable=False)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'group'"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class ChatRoomMember(Base):
+    """房间成员（目前只有 agent；用户是 owner，不入表）。"""
+
+    __tablename__ = "chat_room_member"
+    __table_args__ = (Index("ix_chat_room_member_agent", "agent_id"),)
+
+    room_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    role: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'agent'"))
+    joined_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class ChatRoomMessage(Base):
+    """房间消息（append-only）：user / agent / system 三方共用一个流。"""
+
+    __tablename__ = "chat_room_message"
+    __table_args__ = (Index("ix_chat_room_message_room", "room_id", "id"),)
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    room_id: Mapped[int] = mapped_column(ID, nullable=False)
+    sender_type: Mapped[str] = mapped_column(TEXT, nullable=False)  # user/agent/system
+    sender_id: Mapped[int] = mapped_column(ID, nullable=False)
+    content: Mapped[str] = mapped_column(TEXT, nullable=False)
+    meta: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

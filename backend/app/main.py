@@ -22,6 +22,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
@@ -199,6 +200,7 @@ app.include_router(identity_router)
 app.include_router(user_router)
 app.include_router(admin_router)
 app.include_router(agent_router)
+app.include_router(rooms_router)
 app.include_router(competition_router)
 
 

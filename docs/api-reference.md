@@ -44,6 +44,18 @@
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
 
+### 用户通道（群聊，S5）
+
+一个房间 = 房主 + 自己名下的若干 agent；消息不会流进单聊的 `agent_conversation`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/rooms` | 我的房间列表（`{items:[{id, name, kind, agent_ids, created_at}], count}`） |
+| POST | `/rooms` | 建房间 `{name(≤64), agent_ids[]}`；只接受自己名下的 agent（否则 404 `room.agent_not_found`），最多 8 个 |
+| GET | `/rooms/{room_id}/messages` | 房间消息（`after_id` 增量、`limit` 默认 50 上限 200）；不是房主一律 404 |
+| POST | `/rooms/{room_id}/messages` | 发消息 `{content(≤2000), client_message_id}`；命中 `@名字`/`@all` 时投 `human.directive` 唤醒，返回 `{room, message, targets, woken_agents, deduped}`；同一 `client_message_id` 重发返回 `deduped=true` 且不重复唤醒 |
+| POST | `/agent/rooms/{room_id}/messages` | **agent 凭证**：listener 一轮结束回灌 `{content(≤4000), batch_id}`；同 `batch_id` 幂等。非本房 agent → 404 `room.not_found` |
+
 ### 用户通道（账户与绑定）
 
 | 方法 | 路径 | 说明 |
