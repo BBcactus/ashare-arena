@@ -59,9 +59,10 @@ class SqlRoleCatalog:
         if row is None:
             return None
         value = row.allowed_playbooks
-        # None = 不限制；[] = 什么都不允许（列是 NOT NULL，None 只会出现在
-        # 未来放宽约束 / 老数据里，不要用 `or []` 把两者折成同一个值）。
-        return None if value is None else [str(item) for item in value]
+        # 口径见 `docs/mcp-tools.md` 与 `mcp_server.py` 的 role_create：**空数组 = 不限**。
+        # 列是 NOT NULL，`None` 只会在老数据里出现，两个都归一成「不限制」。
+        # 想全禁请用 `mandate.forbidden`——一个什么都不能做的角色没有意义。
+        return [str(item) for item in value] if value else None
 
 
 __all__ = ["SqlRoleCatalog"]

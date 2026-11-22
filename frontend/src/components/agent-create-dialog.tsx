@@ -145,7 +145,6 @@ export function CreateAgentDialog({ trigger }: { trigger?: ReactNode }) {
   const roles = rolesQuery.data?.fact.items ?? [];
   const playbooks = playbooksQuery.data?.fact.items ?? [];
   const selectedRole = roles.find((item) => item.name === role);
-  const noPlaybookAllowed = selectedRole?.allowed_playbooks?.length === 0;
 
   const roleOptions = useMemo<CatalogOption[]>(
     () =>
@@ -181,10 +180,12 @@ export function CreateAgentDialog({ trigger }: { trigger?: ReactNode }) {
   );
 
   const playbookOptions = useMemo<CatalogOption[]>(() => {
-    if (!selectedRole || noPlaybookAllowed) return [];
+    if (!selectedRole) return [];
     const allowed = selectedRole.allowed_playbooks;
+    // 口径见 `docs/mcp-tools.md` 与 `mcp_server.py` 的 role_create：**空数组 = 不限**。
+    // 列是 NOT NULL，`null` 只会在老数据里出现，两个都当「不限」。
     const visible =
-      allowed === null
+      allowed === null || allowed.length === 0
         ? playbooks
         : playbooks.filter((item) => allowed.includes(item.key));
     return [
@@ -214,7 +215,7 @@ export function CreateAgentDialog({ trigger }: { trigger?: ReactNode }) {
             ]
       ),
     ];
-  }, [selectedRole, noPlaybookAllowed, playbooks]);
+  }, [selectedRole, playbooks]);
 
   const reset = () => {
     setName("");
@@ -359,16 +360,11 @@ export function CreateAgentDialog({ trigger }: { trigger?: ReactNode }) {
               searchPlaceholder="搜打法"
               emptyText="没有匹配的打法"
               options={playbookOptions}
-              disabled={!selectedRole || noPlaybookAllowed}
+              disabled={!selectedRole}
               onSelect={(next) =>
                 setPlaybookId(next === NO_PLAYBOOK ? "" : next)
               }
             />
-            {noPlaybookAllowed ? (
-              <p className="text-xs text-muted-foreground">
-                该角色不允许任何打法
-              </p>
-            ) : null}
           </div>
           {error ? (
             <p className="text-xs text-destructive">{(error as Error).message}</p>
