@@ -1,0 +1,110 @@
+"""事件流探针：`event` 还在进、`wake_queue` 没有积压成山、死信没有堆起来。
+
+只读三句 SQL；不清理死信、不重放（那是另一个切片的事）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.shared.infra.db import session_scope
+from app.shared.kernel.time import now_cn
+from app.trading.domain.selfcheck import CheckResult, CheckStatus
+
+# 单机模拟盘的唤醒队列正常秒级清空：积压过百说明消费侧（listener / 唤醒循环）卡住了。
+EVENT_BACKLOG_WARN = 100
+# 死信是个位数时可以人工看；10 条以上通常意味着同一批 agent 连续失败，需要先停手排查。
+EVENT_DEAD_LETTER_WARN = 10
+EVENT_QUERY_TIMEOUT_SECONDS = 5.0
+
+
+def evaluate_event_stream(*, backlog: int, dead: int) -> tuple[CheckStatus, str]:
+    """按积压 / 死信条数给结论。阈值单独抽出来，边界值才好测。"""
+    over_backlog = backlog > EVENT_BACKLOG_WARN
+    over_dead = dead > EVENT_DEAD_LETTER_WARN
+    if over_backlog or over_dead:
+        parts = [f"积压 {backlog} 条"]
+        if over_backlog:
+            parts[0] += f"（>{EVENT_BACKLOG_WARN}）"
+        dead_text = f"死信 {dead} 条"
+        if over_dead:
+            dead_text += f"（>{EVENT_DEAD_LETTER_WARN}）"
+        return "warn", "，".join([*parts, dead_text])
+    return "ok", f"积压 {backlog} 条，死信 {dead} 条"
+
+
+class EventStreamSelfCheck:
+    """event / wake_queue 查询抛异常 → fail；积压或死信超阈值 → warn。"""
+
+    name = "event_stream"
+    label = "事件流"
+
+    def __init__(
+        self,
+        *,
+        session_factory: Callable[
+            [], AbstractAsyncContextManager[AsyncSession]
+        ] = session_scope,
+        timeout_seconds: float = EVENT_QUERY_TIMEOUT_SECONDS,
+    ) -> None:
+        self._session_factory = session_factory
+        self._timeout = timeout_seconds
+
+    async def run(self) -> CheckResult:
+        try:
+            async with asyncio.timeout(self._timeout):
+                async with self._session_factory() as session:
+                    latest = (
+                        await session.execute(text("SELECT max(created_at) FROM event"))
+                    ).scalar_one_or_none()
+                    backlog = int(
+                        (
+                            await session.execute(
+                                text(
+                                    "SELECT count(*) FROM wake_queue "
+                                    "WHERE status IN ('queued', 'claimed', 'running')"
+                                )
+                            )
+                        ).scalar_one()
+                    )
+                    dead = int(
+                        (
+                            await session.execute(
+                                text("SELECT count(*) FROM wake_queue WHERE status = 'dead'")
+                            )
+                        ).scalar_one()
+                    )
+        except Exception as exc:  # noqa: BLE001 - 查询失败归到「事件流不可用」，只留类型名
+            return CheckResult(
+                name=self.name,
+                label=self.label,
+                status="fail",
+                detail=f"事件流查询失败（{type(exc).__name__}）",
+            )
+
+        status, detail = evaluate_event_stream(backlog=backlog, dead=dead)
+        metrics: dict[str, Any] = {"backlog": backlog, "dead": dead}
+        if latest is not None:
+            metrics["latest_event_at"] = latest.isoformat()
+            metrics["idle_minutes"] = max(
+                0, round((now_cn() - _aware(latest)).total_seconds() / 60)
+            )
+        return CheckResult(
+            name=self.name,
+            label=self.label,
+            status=status,
+            detail=detail,
+            metrics=metrics,
+        )
+
+
+def _aware(value: datetime) -> datetime:
+    """库里取出的 `created_at` 正常带时区；万一是 naive，按东八区解释再比。"""
+    return value if value.tzinfo is not None else value.replace(tzinfo=now_cn().tzinfo)

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { AlertTriangle, CheckCircle2, Loader2, XCircle } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,14 +28,19 @@ import {
   clearAdminRiskBreaker,
   getAdminRiskStatus,
   listAdminConfig,
+  runAdminRiskChecks,
   setAdminKillSwitch,
   updateAdminConfig,
   type AdminConfigEntry,
   type AdminRiskBreaker,
+  type AdminRiskCheck,
+  type AdminRiskChecksReport,
   type AdminRiskStatus,
+  type AdminSelfCheckStatus,
 } from "@/lib/admin-api";
 import { formatAmount, formatRatioPct } from "@/lib/format";
 import { formatBeijingTime } from "@/lib/time";
+import { cn } from "@/lib/utils";
 
 type Filter = "active" | "cleared" | "all";
 
@@ -47,6 +53,19 @@ const FILTERS: { value: Filter; label: string }[] = [
 const KIND_LABEL: Record<string, string> = {
   daily_loss: "日亏损熔断",
   anomaly_pause: "异常暂停",
+};
+
+/** 与页内既有状态徽章同一套 token：正常用跌绿、告警用黄、失败用 destructive。 */
+const CHECK_COLOR: Record<AdminSelfCheckStatus, string> = {
+  ok: "text-down",
+  warn: "text-amber-600",
+  fail: "text-destructive",
+};
+
+const CHECK_ICON: Record<AdminSelfCheckStatus, typeof CheckCircle2> = {
+  ok: CheckCircle2,
+  warn: AlertTriangle,
+  fail: XCircle,
 };
 
 /**
@@ -135,6 +154,7 @@ export function AdminRiskPage() {
       void refresh();
     },
   });
+  const selfCheck = useMutation({ mutationFn: runAdminRiskChecks });
 
   const entries = config.data?.items ?? [];
   const dirtyQuota = QUOTA_FIELDS.filter((field) => quota[field.key] !== undefined);
@@ -379,6 +399,48 @@ export function AdminRiskPage() {
 
       <Card>
         <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="text-sm">自检</CardTitle>
+          <Button
+            size="sm"
+            variant="outline"
+            className="gap-1.5"
+            disabled={selfCheck.isPending}
+            onClick={() => selfCheck.mutate()}
+          >
+            {selfCheck.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            运行自检
+          </Button>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          {selfCheck.isError ? (
+            <p className="text-sm text-destructive">
+              {(selfCheck.error as Error).message}
+            </p>
+          ) : null}
+          {selfCheck.data ? (
+            <>
+              <p className={cn("text-xs", CHECK_COLOR[selfCheck.data.status])}>
+                {checkSummary(selfCheck.data)}
+                <span className="ml-2 text-muted-foreground">
+                  {formatBeijingTime(selfCheck.data.checked_at)}
+                </span>
+              </p>
+              <div className="divide-y rounded-md border">
+                {selfCheck.data.checks.map((check) => (
+                  <CheckRow key={check.name} check={check} />
+                ))}
+              </div>
+            </>
+          ) : !selfCheck.isPending && !selfCheck.isError ? (
+            <p className="text-sm text-muted-foreground">
+              点「运行自检」检查数据库 / 事件流 / 采集链路 / 撮合 / 调度器
+            </p>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
           <CardTitle className="text-sm">异常暂停规则</CardTitle>
           <Badge variant="outline" className="text-[10px] font-normal">
             只读
@@ -487,4 +549,54 @@ function Rule({ label, value }: { label: string; value: string }) {
       <span className="tabular-nums">{value}</span>
     </div>
   );
+}
+
+function checkSummary(report: AdminRiskChecksReport): string {
+  if (report.status === "ok") return "全部正常";
+  const count = report.checks.filter((check) => check.status === report.status).length;
+  return `${count} 项${report.status === "warn" ? "告警" : "失败"}`;
+}
+
+function CheckRow({ check }: { check: AdminRiskCheck }) {
+  const Icon = CHECK_ICON[check.status];
+  const metrics = Object.entries(check.metrics ?? {});
+  return (
+    <div className="flex items-start justify-between gap-3 px-3 py-2">
+      <div className="flex min-w-0 items-start gap-2">
+        <Icon className={cn("mt-0.5 size-4 shrink-0", CHECK_COLOR[check.status])} />
+        <div className="min-w-0">
+          <div className="text-sm">{check.label}</div>
+          <div className="text-xs text-muted-foreground">{check.detail}</div>
+          {metrics.length > 0 ? (
+            <details className="mt-1">
+              <summary className="w-fit cursor-pointer text-[11px] text-muted-foreground">
+                明细
+              </summary>
+              <dl className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
+                {metrics.map(([key, value]) => (
+                  <div key={key} className="flex gap-2">
+                    <dt className="shrink-0">{key}</dt>
+                    <dd className="min-w-0 break-all tabular-nums">
+                      {formatMetric(value)}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+          ) : null}
+        </div>
+      </div>
+      {check.latency_ms !== null ? (
+        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+          {check.latency_ms} ms
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function formatMetric(value: unknown): string {
+  if (value === null || value === undefined) return "-";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
 }

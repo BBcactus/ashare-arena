@@ -742,6 +742,30 @@ export function clearAdminRiskBreaker(breakerId: number, note: string) {
   );
 }
 
+/** 运维自检（不是风控）：数据库 / 事件流 / 采集链路 / 撮合 / 调度器。 */
+export type AdminSelfCheckStatus = "ok" | "warn" | "fail";
+
+export interface AdminRiskCheck {
+  /** 稳定英文标识，前端按它排图标。 */
+  name: string;
+  label: string;
+  status: AdminSelfCheckStatus;
+  detail: string;
+  metrics: Record<string, unknown>;
+  latency_ms: number | null;
+}
+
+export interface AdminRiskChecksReport {
+  /** 全部检查项的最高严重度：fail > warn > ok。 */
+  status: AdminSelfCheckStatus;
+  checked_at: string;
+  checks: AdminRiskCheck[];
+}
+
+export function runAdminRiskChecks() {
+  return adminRequest<AdminRiskChecksReport>("GET", "/admin/risk/checks");
+}
+
 /* ---------------- 审计日志（/admin/audit） ---------------- */
 
 export interface AdminAuditQuery {

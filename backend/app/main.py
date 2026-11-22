@@ -100,7 +100,9 @@ from app.trading.api.capital_routes import router as capital_router
 from app.trading.api.routes import router as trading_router
 from app.trading.application.mandate import record_day_start_equity
 from app.trading.application.orders import expire_open_orders
+from app.trading.application.selfcheck import RunSelfCheck
 from app.trading.infrastructure.container import TradingContainer
+from app.trading.infrastructure.selfcheck import build_selfcheck_probes
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +247,10 @@ async def lifespan(app: FastAPI):
     )
     await trading.start()
     app.state.trading = trading
+    # 后台「自检」：只读探针在装配期建好，路由只触发不自己 new。
+    app.state.selfcheck = RunSelfCheck(
+        build_selfcheck_probes(scheduler=scheduler, matcher=trading.matcher)
+    )
     logger.info("trading container started")
 
     # 盘中巡检：涨停/炸板/板块异动/持仓止损止盈 → 事件（只在连续竞价时段真的跑）

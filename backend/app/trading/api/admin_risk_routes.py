@@ -7,6 +7,8 @@
 - `breakers`：账户 × 交易日 × 种类的事故记录。`daily_loss` 由风控自动置位，
   `anomaly_pause` 由异常下单行为自动置位；解除都走同一个「人工签字」入口
   （`clear_breaker` 留 `cleared_by/cleared_at`，不删行）。
+- `checks`：运维自检（数据库 / 事件流 / 采集链路 / 撮合 / 调度器），只读，
+  只是沿用本页路径与 `risk:param:write` 权限，**不是风控功能**。
 
 权限沿用 `docs/admin-console.md` §四 契约：读 `risk:param:write`、写 `risk:killswitch:write`。
 risk 域没有独立 `*:read` 权限点，这里**不新增权限点**——新增就等于新增迁移。
@@ -28,6 +30,7 @@ from app.shared.kernel.time import now_cn, trade_date_of
 from app.trading.api.binding_routes import _container
 from app.trading.application import breaker as breaker_uc
 from app.trading.application import kill_switch as kill_switch_uc
+from app.trading.application.selfcheck import RunSelfCheck
 from app.trading.domain.anomaly import DEFAULT_THRESHOLDS
 from app.trading.domain.breaker import BreakerStatus
 
@@ -75,6 +78,18 @@ async def admin_risk_status(
             "anomaly_thresholds": DEFAULT_THRESHOLDS.to_payload(),
         }
     )
+
+
+@router.get("/checks")
+async def admin_risk_checks(request: Request, _admin: _RiskReadDep):
+    """运维自检：数据库 / 事件流 / 采集链路 / 撮合 / 调度器一次跑完。
+
+    挂在 `/admin/risk` 下只是历史命名，**不是风控**：平台不做实时限额风控
+    （`docs/risk-control.md` §四）。探针只读，不写审计、不动死信。
+    """
+    runner: RunSelfCheck = request.app.state.selfcheck
+    report = await runner.execute()
+    return api_ok(report.to_payload())
 
 
 @router.post("/kill-switch")

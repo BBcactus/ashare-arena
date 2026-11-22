@@ -253,6 +253,7 @@ def test_admin_risk_routes_are_guarded_by_risk_permissions():
         seen[route.path] = permissions
     assert seen == {
         "/api/v1/admin/risk/status": {"risk:param:write"},
+        "/api/v1/admin/risk/checks": {"risk:param:write"},
         "/api/v1/admin/risk/kill-switch": {"risk:killswitch:write"},
         "/api/v1/admin/risk/breakers/{breaker_id}/clear": {"risk:killswitch:write"},
     }

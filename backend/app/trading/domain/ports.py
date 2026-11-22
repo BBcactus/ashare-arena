@@ -33,6 +33,19 @@ from app.trading.domain.models import (
     T1Roll,
     Trade,
 )
+from app.trading.domain.selfcheck import CheckResult
+
+
+class SelfCheckPort(Protocol):
+    """运维自检探针：一个探针回答一个问题，只读。
+
+    `name` 是稳定标识（报告与前端都用它对齐）；`run()` 自己决定 ok/warn/fail，
+    但**不记耗时**——`latency_ms` 由用例统一计时，避免每个探针各写一套。
+    """
+
+    name: str
+
+    async def run(self) -> CheckResult: ...
 
 
 class MarketReadPort(Protocol):

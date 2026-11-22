@@ -208,7 +208,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | anomaly_pause 规则 | 异常下单三阈值只读展示 | ✅ 已落地（阈值不开放后台改，改口径=改事故定义） |
 | 初始配额 | 新建角色时 mandate 的默认值（`risk.default.*` 四键，走配置中心写接口） | ✅ 已落地：风控页数值输入 + 保存 |
 | 风控参数 | 限额 / 闸门 / 冷却时间编辑 | ❌ 不做（决策见 `docs/risk-control.md` §四） |
-| 自检 | 数据库 / 事件流 / 采集链路健康检查，手动触发 | ❌ 待做 |
+| 自检 | 数据库 / 事件流 / 采集链路 / 撮合 / 调度器健康检查，手动触发 | ✅ 已落地：`GET /admin/risk/checks`，五个只读探针聚合，前端风控页「运行自检」 |
 | 通知测试 | 各通道发送测试消息 | ❌ 待做 |
 
 ### 3.5 数据接口管理（datasource）
@@ -379,7 +379,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/risk/status?status=active\|cleared\|all` | `risk:param:write`（只读） | `{as_of,today,kill_switch,breakers[],anomaly_thresholds}` |
 | POST | `/admin/risk/kill-switch` | `risk:killswitch:write` | `{enabled,by,reason,since,changed}` |
 | POST | `/admin/risk/breakers/{id}/clear` | `risk:killswitch:write` | 被解除的熔断记录 |
-| GET | `/admin/risk/checks` | `risk:param:write` | ❌ 待做（自检未实现） |
+| GET | `/admin/risk/checks` | `risk:param:write` | `{status,checked_at,checks[{name,label,status,detail,metrics,latency_ms}]}`；`status` 取最高严重度（fail > warn > ok），只读、不落审计 |
 
 - **原计划的 `/admin/risk/anomaly-pause/{id}/resume` 并入 `breakers/{id}/clear`**：异常暂停就是一条
   `kind=anomaly_pause` 的熔断记录，「解除」在所有熔断种类上是同一个动作（人工签字 + 留痕），
