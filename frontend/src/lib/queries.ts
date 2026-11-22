@@ -14,6 +14,7 @@ import type {
   IndexSnapshotFact,
   MarketSearchFact,
   NewsFact,
+  NewsStatsFact,
   KlineFact,
   StockProfileFact,
   LadderFact,
@@ -395,14 +396,66 @@ export function useSectorProfile(code: string | null, days = 60) {
   });
 }
 
-/** 资讯流：三源同题去重后按发布时间倒序（后端上限 100 条），60s 刷新。 */
-export function useNews(source = "", limit = 100) {
+/** 资讯流查询参数（url query 同名，`date` 给了就忽略 `days`）。 */
+export interface NewsQuery {
+  q?: string;
+  source?: string;
+  days?: number;
+  date?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+/**
+ * 资讯流：三源同题去重后按发布时间倒序，60s 刷新。
+ * 搜索/日期/来源走后端，分页在去重结果上做（`total`/`total_pages` 跨页不重不漏）。
+ */
+export function useNewsList(params: NewsQuery = {}) {
+  const {
+    q = "",
+    source = "",
+    days = 0,
+    date = "",
+    page = 1,
+    pageSize = 20,
+  } = params;
+  const keyword = q.trim();
   return useQuery({
-    queryKey: ["market", "news", source, limit],
+    queryKey: ["market", "news", source, keyword, days, date, page, pageSize],
     queryFn: () =>
       apiGet<ToolResult<NewsFact>>("/market/news", {
-        limit,
         source: source || undefined,
+        q: keyword || undefined,
+        days,
+        date: date || undefined,
+        page,
+        page_size: pageSize,
+      }),
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** 兼容旧调用（行情页资讯小卡）：最近 N 条。 */
+export function useNews(source = "", limit = 100) {
+  return useNewsList({ source, pageSize: limit });
+}
+
+/** 资讯全量统计（原始口径，不去重）：总数 / 分源 / 分天，60s 刷新。 */
+export function useNewsStats(
+  params: Omit<NewsQuery, "page" | "pageSize"> = {}
+) {
+  const { q = "", source = "", days = 0, date = "" } = params;
+  const keyword = q.trim();
+  return useQuery({
+    queryKey: ["market", "news-stats", source, keyword, days, date],
+    queryFn: () =>
+      apiGet<ToolResult<NewsStatsFact>>("/market/news/stats", {
+        source: source || undefined,
+        q: keyword || undefined,
+        days,
+        date: date || undefined,
       }),
     refetchInterval: 60_000,
     staleTime: 30_000,
