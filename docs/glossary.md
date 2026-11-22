@@ -64,6 +64,7 @@ code_anchor: []
 | **Playbook** | 声明式打法模板（**打法是数据不是代码**）：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate |
 | **Plan** | 一等公民交易计划（plan_id/thesis/evidence/triggers/sizing/stop/invalidations/expiry/status），状态机 `draft→active→triggered→executed→closed`，否决触发 `plan.invalidated` |
 | **mandate** | Role 里的授权字段（仓位上限 / 日亏熔断 / 每日笔数 / 允许打法 / 禁止项 / 时间视野），比例基数一律是账户权益；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
+| **初始配额** | 新建角色时 mandate 的默认值（配置中心 `risk.default.max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`，scope `global`）；**只是默认值不是平台限额**——平台不做实时限额风控，风控口径由每个 agent 的 mandate 决定（`risk-control.md` §四） |
 | **唤醒（wake）** | 平台经 Agent Bridge 激活某 agent 处理一件事；工具 `wake.schedule(at,reason)` / `wake.done(summary,next_at)` |
 | **订阅（subscribe）** | agent 声明对某类事件的关注（`wake_policy`：on/where/priority + budget） |
 | **事件（event）** | 平台与 agent 之间的最小通信单位（type/severity/subject_type/subject_id/payload/dedupe_key/origin/trace_id） |

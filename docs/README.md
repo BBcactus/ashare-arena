@@ -62,7 +62,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [trading-engine](trading-engine.md) | 订单状态机 / 五档吃单 / 账务规则 |
 | [trading-rules-reference](trading-rules-reference.md) | 撮合/账务/风控的唯一事实来源 |
 | [account-ledger](account-ledger.md) | 资金三态 / 四表 / T+1 / 对账不变量 |
-| [risk-control](risk-control.md) | 三层 / mandate / 熔断 / 四闸门 |
+| [risk-control](risk-control.md) | 三层 / mandate / 熔断 / 初始配额（限额与四闸门不建设） |
 | [backtest-engine](backtest-engine.md) | 同链路重放 / 防未来函数 |
 
 ### Agent 与桥接

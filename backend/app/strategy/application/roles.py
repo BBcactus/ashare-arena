@@ -2,6 +2,10 @@
 
 mandate 的区间校验在 domain 复用 identity 的 `Mandate`，这里不再重复实现一遍；
 `allowed_playbooks` 只做软校验（见 `check_allowed_playbooks`），warning 随结果返回。
+
+**新建 vs 更新**：只有 `CreateRole` 套「初始配额」（配置中心 `risk.default.*`，
+见 `docs/risk-control.md` §四）；`UpdateRole` 不套默认——更新是「改成什么就什么」，
+缺字段仍然是错误。
 """
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ from app.strategy.domain.models import (
     Role,
     build_role,
     is_visible,
+    resolve_mandate_defaults,
     validate_source,
     validate_status,
 )
@@ -43,6 +48,12 @@ class RoleRepositoryPort(Protocol):
     async def update(self, current_name: str, **fields: Any) -> Role: ...
 
     async def delete(self, name: str) -> None: ...
+
+
+class MandateDefaultsPort(Protocol):
+    """「初始配额」来源：配置中心 `risk.default.*` 的原始值（键 → 值）。"""
+
+    async def get_mandate_defaults(self) -> dict[str, Any]: ...
 
 
 class ListRoles:
@@ -95,14 +106,19 @@ class GetRole:
 
 
 class CreateRole:
-    def __init__(self, repository: RoleRepositoryPort) -> None:
+    def __init__(
+        self,
+        repository: RoleRepositoryPort,
+        mandate_defaults: MandateDefaultsPort | None = None,
+    ) -> None:
         self._repository = repository
+        self._mandate_defaults = mandate_defaults
 
     async def execute(
         self,
         *,
         name: Any,
-        mandate: Any,
+        mandate: Any = None,
         allowed_playbooks: Any = None,
         forbidden: Any = None,
         style: Any = None,
@@ -113,6 +129,13 @@ class CreateRole:
         agent_id: int | None = None,
         status: Any = "active",
     ) -> ToolResult:
+        # 新建走「初始配额」：mandate 整体不传 / 只给部分字段，都用配置中心默认值补齐；
+        # 更新（UpdateRole）不传 defaults，缺字段仍然报错。
+        overrides = (
+            await self._mandate_defaults.get_mandate_defaults()
+            if self._mandate_defaults is not None
+            else None
+        )
         role, warnings = build_role(
             name=name,
             mandate=mandate,
@@ -125,6 +148,7 @@ class CreateRole:
             source=source,
             agent_id=agent_id,
             status=status,
+            mandate_defaults=resolve_mandate_defaults(overrides),
         )
         if await self._repository.get(role.name) is not None:
             raise RoleNameConflict(f"角色 {role.name} 已存在", detail={"name": role.name})
@@ -244,6 +268,7 @@ __all__ = [
     "DeleteRole",
     "GetRole",
     "ListRoles",
+    "MandateDefaultsPort",
     "RoleRepositoryPort",
     "UpdateRole",
 ]
