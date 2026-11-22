@@ -122,6 +122,9 @@ class Agent:
     playbook_id: int | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # 软删水位：有历史的 agent 删除时只置这个 + status=disabled，行留着供历史追溯。
+    # None = 活着；列表默认按它过滤（`include_deleted=true` 才返回已删的）。
+    deleted_at: datetime | None = None
 
     @property
     def tradable(self) -> bool:

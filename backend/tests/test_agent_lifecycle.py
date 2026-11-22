@@ -141,6 +141,14 @@ class FakeIdentityRepo:
         self.agents[agent_id] = agent
         return agent
 
+    async def mark_agent_deleted(self, agent_id: int, at: datetime) -> Agent | None:
+        agent = self.agents.get(agent_id)
+        if agent is None:
+            return None
+        agent = replace(agent, status=AgentStatus.DISABLED, deleted_at=at)
+        self.agents[agent_id] = agent
+        return agent
+
     async def list_api_keys(self, principal_id: int) -> list[ApiKey]:
         return [k for k in self.keys.values() if k.principal_id == principal_id]
 
@@ -194,6 +202,35 @@ class FakeIdentityRepo:
 
     async def commit(self) -> None:
         self.commits += 1
+
+
+class FakePurge:
+    """`AgentPurgePort` 的桩：`has_history` 决定删除走哪条路。"""
+
+    def __init__(
+        self, *, has_history: bool = True, counts: dict[str, int] | None = None
+    ) -> None:
+        self.has_history = has_history
+        self.counts = counts if counts is not None else ({"note": 1} if has_history else {})
+        self.runtime_purged: list[int] = []
+        self.owned_purged: list[int] = []
+        self.hard_deleted: list[int] = []
+
+    async def inspect(self, agent_id: int):
+        from app.shared.agent_purge.domain import AgentPurgeReport
+
+        return AgentPurgeReport(has_history=self.has_history, counts=self.counts)
+
+    async def purge_runtime(self, agent_id: int) -> int:
+        self.runtime_purged.append(agent_id)
+        return 0
+
+    async def purge_owned(self, agent_id: int) -> int:
+        self.owned_purged.append(agent_id)
+        return 0
+
+    async def hard_delete(self, agent_id: int) -> None:
+        self.hard_deleted.append(agent_id)
 
 
 class FakeEvents:
@@ -265,24 +302,32 @@ async def test_unbind_revokes_keys_and_clears_engine():
 
 
 @pytest.mark.asyncio
-async def test_delete_soft_deletes_and_emits_p0_event():
+async def test_delete_with_history_soft_deletes_and_emits_p0_event():
     repo = FakeIdentityRepo()
     events = FakeEvents()
+    purge = FakePurge(has_history=True)
     agent = repo.seed(engine=AgentEngine.CODEX)
     key = repo.seed_key(agent)
 
-    deleted = await DeleteAgent(repo, events).execute(agent_id=1, now=NOW)
+    result = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
 
-    assert deleted.status is AgentStatus.DISABLED
+    assert result.mode == "soft"
+    assert result.agent.status is AgentStatus.DISABLED
+    assert repo.agents[1].deleted_at == NOW
     assert repo.keys[key.id].status is ApiKeyStatus.REVOKED
+    assert purge.hard_deleted == []
     (event,) = events.events
     assert event.type == "agent.deleted"
     assert severity_of("agent.deleted") == 0
     assert event.payload["target_agent_id"] == 1
     assert event.payload["engine"] == "codex"
-    # 幂等：再删一次不再发事件
-    await DeleteAgent(repo, events).execute(agent_id=1, now=NOW)
+    assert event.payload["mode"] == "soft"
+    # 幂等：再删一次不再发事件、不再清行
+    purge.runtime_purged.clear()
+    again = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    assert again.mode == "soft"
     assert len(events.events) == 1
+    assert purge.runtime_purged == []
 
 
 @pytest.mark.asyncio

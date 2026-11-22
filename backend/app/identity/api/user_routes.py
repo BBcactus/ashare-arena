@@ -54,7 +54,9 @@ from app.identity.application.users import (
     agent_payload,
 )
 from app.identity.domain.models import Agent, AgentEngine
+from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.agent_purge.sql_store import SqlAgentPurge
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
@@ -81,7 +83,8 @@ class LoginBody(BaseModel):
 
 class MyAgentBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
-    role: str = Field("稳健打板手", max_length=64)
+    role: str = Field(..., min_length=1, max_length=64)
+    playbook_id: int | None = None
     max_position_pct: float | None = Field(None, gt=0, le=1)
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
@@ -176,12 +179,17 @@ async def my_agents(
     user: UserDep,
     page: int = Query(1, ge=1, description="页码，从 1 起"),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
+    include_deleted: bool = Query(False, description="是否连软删的一起列（默认只看活着的）"),
 ):
-    """我的 agent（分页）：归属过滤在 SQL 里，别人的 agent 不会出现在任何一页。"""
+    """我的 agent（分页）：归属过滤在 SQL 里，别人的 agent 不会出现在任何一页。
+
+    软删的 agent 默认不出现；带 `include_deleted=true` 时一并返回，前端据此显示
+    「已删除」徽章并允许进详情页看历史。
+    """
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         result = await ListMyAgentsPage(repo).execute(
-            user.user.id, page=page, page_size=page_size
+            user.user.id, page=page, page_size=page_size, include_deleted=include_deleted
         )
         items = list(result.fact["items"])
         presence = await presence_map(repo, [item["agent_id"] for item in items])
@@ -195,30 +203,17 @@ async def create_my_agent(user: UserDep, body: MyAgentBody):
     """用户在自己的号下建 agent（归属当前用户，别的用户看不见）。"""
     async with session_scope() as session:
         agent = await CreateAgent(
-            SqlIdentityRepository(session), SqlEventStore(session)
+            SqlIdentityRepository(session),
+            SqlEventStore(session),
+            SqlRoleCatalog(session),
         ).execute(
             name=body.name,
             role=body.role,
-            max_position_pct=(
-                body.max_position_pct
-                if body.max_position_pct is not None
-                else settings.default_max_position_pct
-            ),
-            max_gross_pct=(
-                body.max_gross_pct
-                if body.max_gross_pct is not None
-                else settings.default_max_gross_pct
-            ),
-            max_daily_loss_pct=(
-                body.max_daily_loss_pct
-                if body.max_daily_loss_pct is not None
-                else settings.default_max_daily_loss_pct
-            ),
-            max_trades_per_day=(
-                body.max_trades_per_day
-                if body.max_trades_per_day is not None
-                else settings.default_max_trades_per_day
-            ),
+            playbook_id=body.playbook_id,
+            max_position_pct=body.max_position_pct,
+            max_gross_pct=body.max_gross_pct,
+            max_daily_loss_pct=body.max_daily_loss_pct,
+            max_trades_per_day=body.max_trades_per_day,
             owner_user_id=user.user.id,
         )
         await audit_record(
@@ -230,7 +225,11 @@ async def create_my_agent(user: UserDep, body: MyAgentBody):
                 subject_type="agent",
                 subject_id=str(agent.id),
                 result="success",
-                detail={"name": agent.name, "role": agent.role},
+                detail={
+                    "name": agent.name,
+                    "role": agent.role,
+                    "playbook_id": agent.playbook_id,
+                },
             ),
         )
         await session.commit()
@@ -434,13 +433,26 @@ async def unbind_my_agent(user: UserDep, agent_id: int):
     return api_ok({**agent_payload(agent), "revoked_keys": revoked})
 
 
-@router.delete("/my/agents/{agent_id}")
-async def delete_my_agent(user: UserDep, agent_id: int):
-    """删除（软删）：吊销凭据 + 发 `agent.deleted`，本地 listener 收到后清目录。"""
+@router.get("/my/agents/{agent_id}/delete-preview")
+async def my_agent_delete_preview(user: UserDep, agent_id: int):
+    """删除前预检：有没有历史决定这次是硬删还是软删，前端据此写清对话框里的后果。"""
     async with session_scope() as session:
         await _owned_agent(session, user, agent_id)
-        agent = await DeleteAgent(
-            SqlIdentityRepository(session), SqlEventStore(session)
+        report = await SqlAgentPurge(session).inspect(agent_id)
+    return api_ok(report.to_payload())
+
+
+@router.delete("/my/agents/{agent_id}")
+async def delete_my_agent(user: UserDep, agent_id: int):
+    """删除：**没有历史就硬删**（名字可再用），**有历史就软删**（`deleted_at` + 停用）。
+
+    两条路都吊销凭据、清运行时行、发 `agent.deleted`（本地 listener 收到后清目录）；
+    软删保留行为记录与审计，硬删不碰 `audit_log` / `event`。
+    """
+    async with session_scope() as session:
+        await _owned_agent(session, user, agent_id)
+        result = await DeleteAgent(
+            SqlIdentityRepository(session), SqlEventStore(session), SqlAgentPurge(session)
         ).execute(agent_id=agent_id)
         await audit_record(
             session,
@@ -451,11 +463,11 @@ async def delete_my_agent(user: UserDep, agent_id: int):
                 subject_type="agent",
                 subject_id=str(agent_id),
                 result="success",
-                detail={"name": agent.name},
+                detail={"name": result.agent.name, "mode": result.mode},
             ),
         )
         await session.commit()
-    return api_ok(agent_payload(agent))
+    return api_ok({**agent_payload(result.agent), "mode": result.mode})
 
 
 # -- 接入配置（切片 Q）：让用户在自己的页面里拿到配对码 / apikey / MCP 配置 ----------------

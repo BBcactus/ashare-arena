@@ -2,7 +2,7 @@
 title: 前端页面结构
 aliases: [Frontend Pages, 页面结构]
 status: stable
-updated: 2026-11-22
+updated: 2026-12-06
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -135,7 +135,7 @@ CapitalPage (/capital)      # 用户本金池：真钱只在这里，账户的�
 
 AgentsPage (/me/agents)
 ├─ AgentCard × n         # 名字 / 状态 / auto_level / 引擎 / 在线点 / 角色 / 绑定账户名 / 已绑权益
-└─ CreateAgentDialog     # 名字 + 角色（默认「稳健打板手」）
+└─ CreateAgentDialog     # 名字 + 角色（必选，Popover 目录）+ 打法（按角色 allowed_playbooks 过滤，可不绑）+ 四个比例（选角色后按 mandate 带出百分数）
 
 AgentDetailPage (/me/agents/:agentId)
 ├─ 头部                  # agent 名 / 状态 / 引擎 / 角色 / 本金

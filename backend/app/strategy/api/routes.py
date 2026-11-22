@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.identity.api.admin_deps import admin_auth_policy, require_csrf
-from app.identity.api.deps import require_agent
+from app.identity.api.deps import require_agent, require_user
 from app.identity.application.admin_auth import AuthenticateAdminSession
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
@@ -27,7 +27,7 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import get_session, session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.trace import get_trace_id
 from app.strategy.application.playbooks import (
     CreatePlaybook,
@@ -98,6 +98,26 @@ async def current_actor(request: Request) -> Actor:
 
 
 _ActorDep = Annotated[Actor, Depends(current_actor)]
+
+
+async def current_viewer(request: Request) -> Actor:
+    """GET 专用：**还没建 agent 的登录用户**也能读公开目录。
+
+    用户侧「新建 agent」的第一步就是选角色——这时账号下没有任何 agent，
+    `require_agent` 会以 `agent.none` 拒绝，角色下拉框就永远拉不到数据。
+    读接口只做可见性过滤（`viewer_agent_id=None` → 只看公开条目），不涉及写，
+    因此这里放行「已登录但无 agent」的查看者；写接口仍走 `current_actor`。
+    """
+    try:
+        return await current_actor(request)
+    except NotFound as exc:
+        if exc.code != "agent.none":
+            raise
+        user = await require_user(request)
+        return Actor(actor_type="owner", actor_id=f"user:{user.user.username}")
+
+
+_ViewerDep = Annotated[Actor, Depends(current_viewer)]
 
 
 # ------------------------------------------------------------------ 请求体
@@ -199,7 +219,7 @@ async def _audit(
 @router.get("/playbooks")
 async def list_playbooks(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _ViewerDep,
     status: _StatusQuery = None,
     source: _SourceQuery = None,
 ):
@@ -214,7 +234,7 @@ async def list_playbooks(
 
 
 @router.get("/playbooks/{key}")
-async def get_playbook(session: _SessionDep, actor: _ActorDep, key: _KeyPath):
+async def get_playbook(session: _SessionDep, actor: _ViewerDep, key: _KeyPath):
     """单个打法详情：template 全量（agent 据此执行，不用猜参数）。他人的私有打法 404。"""
     result = await GetPlaybook(SqlPlaybookRepository(session)).execute(
         key, viewer_agent_id=actor.agent_id, viewer_is_admin=actor.is_admin
@@ -309,7 +329,7 @@ async def delete_playbook(session: _SessionDep, actor: _ActorDep, key: _KeyPath)
 @router.get("/roles")
 async def list_roles(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _ViewerDep,
     status: _StatusQuery = None,
     source: _SourceQuery = None,
 ):
@@ -324,7 +344,7 @@ async def list_roles(
 
 
 @router.get("/roles/{name}")
-async def get_role(session: _SessionDep, actor: _ActorDep, name: _NamePath):
+async def get_role(session: _SessionDep, actor: _ViewerDep, name: _NamePath):
     """单个角色详情。他人的私有角色 404（不泄露是否存在）。"""
     result = await GetRole(SqlRoleRepository(session)).execute(
         name, viewer_agent_id=actor.agent_id, viewer_is_admin=actor.is_admin

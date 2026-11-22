@@ -447,7 +447,7 @@ function AgentStatusCard({
         </div>
         {disabled ? (
           <p className="text-[11px] text-muted-foreground">
-            已停用（删除的终态），不可再恢复。
+            已停用：不再被唤醒；删除 agent 后历史仍会保留。
           </p>
         ) : null}
         {mutation.error ? (

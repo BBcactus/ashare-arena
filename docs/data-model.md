@@ -527,7 +527,15 @@ max_daily_loss_pct Decimal(5,4) -- 默认 0.03
 max_trades_per_day int           -- 默认 5
 playbook_id     bigint NULL
 status          text        -- active 活跃 / paused 暂停 / disabled 停用
+deleted_at      timestamptz NULL -- 软删水位：NULL=活着（含管理员手动停用）
 ```
+
+> **删除分两条路**（`backend/app/shared/agent_purge`）：有历史（`HISTORY_TABLES` 任一行）→ 软删，
+> `deleted_at` + `status=disabled`，历史原样留着、列表默认不列（`include_deleted=true` 可见）；
+> 没历史 → 硬删，行消失、私有 `role`/`playbook`（`agent_id` 非空）一起清、运行时行清空。
+> 两条路都不碰 `audit_log` / `event`（append-only 是审计底线）。
+> 唯一约束从 `uq_agent_name` 换成部分唯一索引 `uq_agent_name_active (name) WHERE deleted_at IS NULL`：
+> 活着的名字仍唯一，软删后可以再用同一个名字。
 
 ### principal_session（每次唤醒/对话一个 session，token 只存 hash）
 ```

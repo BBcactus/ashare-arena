@@ -20,6 +20,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
+  useAgentDeletePreview,
   useDeleteMyAgent,
   useIssuePairingCode,
   useUnbindMyAgent,
@@ -249,6 +250,41 @@ export function BindEngineDialog({
   );
 }
 
+/** 历史表现：表名 → 人话。没登记的表直接显示表名，不猜。 */
+const HISTORY_LABEL: Record<string, string> = {
+  agent_record: "复盘",
+  run_record: "运行",
+  oms_order: "委托",
+  contest_entry: "比赛",
+  note: "笔记",
+  plan: "计划",
+  watch_item: "自选",
+  agenda_item: "议程",
+  desk: "工作台",
+  chat_message: "消息",
+  chat_room_member: "群成员",
+  agent_conversation: "对话",
+  risk_breaker: "风控记录",
+};
+
+/** 删除后果按预检结果写：有历史 → 说清保留哪些、还能查；没历史 → 说清彻底移除。 */
+function DeleteConsequence({
+  preview,
+}: {
+  preview: { has_history: boolean; counts: Record<string, number> } | undefined;
+}) {
+  if (preview === undefined) {
+    return "删除后该 agent 不可再配对，本地 listener 收到通知会清掉自己的目录并退出。";
+  }
+  if (!preview.has_history) {
+    return "删除后该 agent 不可再配对，本地 listener 收到通知会清掉自己的目录并退出。它还没有任何历史记录，这次会彻底移除，名字可以再用。";
+  }
+  const parts = Object.entries(preview.counts)
+    .map(([table, count]) => `${HISTORY_LABEL[table] ?? table} ${count}`)
+    .join(" · ");
+  return `删除后该 agent 不可再配对，本地 listener 收到通知会清掉自己的目录并退出。历史会保留、仍可查看：${parts}。`;
+}
+
 /** 解绑 / 删除确认：两个动作都不可点错，文案要说清「保留什么、失去什么」。 */
 export function ConfirmAgentDialog({
   agent,
@@ -268,6 +304,7 @@ export function ConfirmAgentDialog({
   const remove = useDeleteMyAgent();
   const pending = unbind.isPending || remove.isPending;
   const isDelete = mode === "delete";
+  const preview = useAgentDeletePreview(agent.agent_id, isDelete);
 
   const run = () => {
     const mutation = isDelete ? remove : unbind;
@@ -293,9 +330,11 @@ export function ConfirmAgentDialog({
             {isDelete ? `删除 ${agent.name}` : `解绑 ${agent.name} 的引擎`}
           </DialogTitle>
           <DialogDescription>
-            {isDelete
-              ? "删除后该 agent 不可再配对，本地 listener 收到通知会清掉自己的目录并退出。历史消息与交割单仍可查。"
-              : "解绑会吊销本机全部凭据，listener 下一次心跳就会退出。记忆、笔记、计划、对话历史全部保留，换引擎重配对即可。"}
+            {isDelete ? (
+              <DeleteConsequence preview={preview.data} />
+            ) : (
+              "解绑会吊销本机全部凭据，listener 下一次心跳就会退出。记忆、笔记、计划、对话历史全部保留，换引擎重配对即可。"
+            )}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-2">

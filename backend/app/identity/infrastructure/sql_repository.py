@@ -74,6 +74,7 @@ def _agent(row: AgentRow) -> Agent:
         playbook_id=row.playbook_id,
         created_at=row.created_at,
         updated_at=row.updated_at,
+        deleted_at=row.deleted_at,
     )
 
 
@@ -321,10 +322,21 @@ class SqlIdentityRepository:
         return [_agent(r) for r in rows]
 
     async def list_agents_by_owner_page(
-        self, owner_user_id: int, *, offset: int, limit: int
+        self,
+        owner_user_id: int,
+        *,
+        offset: int,
+        limit: int,
+        include_deleted: bool = False,
     ) -> tuple[list[Agent], int]:
-        """归属过滤 + 分页都在 SQL 里：先查总量再取本页，不在 Python 里切。"""
+        """归属过滤 + 分页都在 SQL 里：先查总量再取本页，不在 Python 里切。
+
+        默认只列活着的（`deleted_at IS NULL`）——软删的 agent 留在库里供历史追溯，
+        不该混进「我的 agent」列表；带 `include_deleted=true` 才一并返回。
+        """
         where_owner = AgentRow.owner_user_id == owner_user_id
+        if not include_deleted:
+            where_owner = where_owner & AgentRow.deleted_at.is_(None)
         total = int(
             (
                 await self.session.execute(
@@ -396,6 +408,11 @@ class SqlIdentityRepository:
 
     async def set_agent_status(self, agent_id: int, status: str) -> Agent | None:
         return await self._update_agent_row(agent_id, {"status": status})
+
+    async def mark_agent_deleted(self, agent_id: int, at: datetime) -> Agent | None:
+        return await self._update_agent_row(
+            agent_id, {"status": AgentStatus.DISABLED.value, "deleted_at": at}
+        )
 
     # -- 用户账号（前端登录） ----------------------------------------------
 

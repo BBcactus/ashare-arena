@@ -130,6 +130,9 @@ export const AGENT_STATUS_LABEL: Record<AgentStatus, string> = {
   disabled: "停用",
 };
 
+/** 软删的 agent 行还在（历史可查），显示要压过 status，别让人误以为是「停用」。 */
+export const AGENT_DELETED_LABEL = "已删除";
+
 export const WAKE_STATUS_LABEL: Record<WakeStatus, string> = {
   queued: "排队中",
   claimed: "已认领",

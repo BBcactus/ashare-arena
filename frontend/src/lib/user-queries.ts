@@ -10,6 +10,7 @@ import {
   createMyAgent,
   deleteMyAgent,
   fetchAgentActions,
+  fetchAgentDeletePreview,
   fetchAgentEvents,
   fetchAgentHistory,
   fetchAgentMemory,
@@ -47,15 +48,27 @@ export function useUserMe() {
 }
 
 /** 我的 agent（后端分页）：`page` 从 1 起，切页要重新请求，不做前端假分页。 */
-export function useMyAgents(page = 1, pageSize = 20) {
+export function useMyAgents(page = 1, pageSize = 20, includeDeleted = false) {
   const token = useSession();
   return useQuery({
-    queryKey: ["user", "agents", page, pageSize],
-    queryFn: () => fetchMyAgents(page, pageSize),
+    queryKey: ["user", "agents", page, pageSize, includeDeleted],
+    queryFn: () => fetchMyAgents(page, pageSize, includeDeleted),
     enabled: Boolean(token),
     retry: false,
     staleTime: 15_000,
     refetchInterval: 30_000,
+  });
+}
+
+/** 删除预检：弹窗打开时才查，决定文案写「彻底移除」还是「保留历史」。 */
+export function useAgentDeletePreview(agentId: number | null, enabled = true) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "delete-preview"],
+    queryFn: () => fetchAgentDeletePreview(agentId as number),
+    enabled: Boolean(token) && agentId != null && enabled,
+    retry: false,
+    staleTime: 0,
   });
 }
 
