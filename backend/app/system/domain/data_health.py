@@ -116,6 +116,205 @@ INGESTED_AT_TABLES: tuple[TableSpec, ...] = tuple(
 TABLE_SPECS: tuple[TableSpec, ...] = TRADE_DATE_TABLES + INGESTED_AT_TABLES
 
 
+# ---------------------------------------------------------------- 可修性判定
+# 看板不只诊断，还要回答「这张表怎么补、补不了为什么」（图 71 的闭环）。
+# `REPAIR_BY_TABLE` 与 `UNREPAIRABLE_REASON` **覆盖 `TABLE_SPECS` 全部表且互斥**：
+# 能修的表不在后者里，不能修的表必须在前者里缺席并给出人话原因。
+# 新增表时两条映射必须同步补，否则 `tests/test_data_health_repair.py` 会挂。
+
+RepairKind = Literal["sync", "longtou", "recompute", "manual", "none"]
+
+#: `MAX_REPAIR_DAYS` 之外更早的缺口只提示「需人工处理」，不自动跑。
+MAX_REPAIR_DAYS = 10
+
+
+@dataclass(frozen=True, slots=True)
+class RepairSpec:
+    """一张表的自动修复方式。
+
+    - `kind="sync"`：走 `app.marketdata.application.sync_runner.run_sync`，`what` 是其 `--what` 名；
+    - `kind="longtou"`：走 `scripts/import_from_longtou.py`，`what` 是其 `--what` 名（需本机有龙头战法库）；
+    - `kind="recompute"`：不是采集，按 `emotion_daily` 重算派生表；
+    - `kind="manual"` / `kind="none"`：不可自动修，原因写在 `UNREPAIRABLE_REASON`。
+    """
+
+    kind: RepairKind
+    #: 传导给采集入口的 `--what`；recompute / manual / none 为空串。
+    what: str
+    #: 该 what 是否支持指定日期（不支持就只能整体重刷）。
+    supports_date: bool
+    #: 面向管理员的一句话说明（中文，说清「点了会发生什么」）。
+    description: str
+
+
+#: 能自动修的表 → 修复方式。覆盖率由单测钉住。
+REPAIR_BY_TABLE: Mapping[str, RepairSpec] = {
+    # A. sync 可回补：支持指定交易日
+    "zt_pool": RepairSpec(
+        kind="sync",
+        what="pools",
+        supports_date=True,
+        description="从东方财富重新采集涨停池（可指定交易日）。",
+    ),
+    "zb_pool": RepairSpec(
+        kind="sync",
+        what="pools",
+        supports_date=True,
+        description="从东方财富重新采集炸板池（可指定交易日）。",
+    ),
+    "dt_pool": RepairSpec(
+        kind="sync",
+        what="pools",
+        supports_date=True,
+        description="从东方财富重新采集跌停池（可指定交易日）。",
+    ),
+    "zt_reason": RepairSpec(
+        kind="sync",
+        what="reasons",
+        supports_date=True,
+        description="从同花顺重新采集涨停原因（可指定交易日）。",
+    ),
+    "lhb_record": RepairSpec(
+        kind="sync",
+        what="lhb",
+        supports_date=True,
+        description="从东方财富重新采集龙虎榜明细（可指定交易日，16:00 后数据才完整）。",
+    ),
+    "lhb_stock_stat": RepairSpec(
+        kind="sync",
+        what="lhb",
+        supports_date=True,
+        description="从东方财富重新采集龙虎榜个股统计（可指定交易日）。",
+    ),
+    "emotion_daily": RepairSpec(
+        kind="sync",
+        what="emotion",
+        supports_date=True,
+        description="从东方财富重新计算盘面情绪日表（可指定交易日）。",
+    ),
+    "sector_daily": RepairSpec(
+        kind="sync",
+        what="sector",
+        supports_date=True,
+        description="从东方财富重新采集板块资金流日表（可指定交易日）。",
+    ),
+    "sector_meta": RepairSpec(
+        kind="sync",
+        what="sector",
+        supports_date=True,
+        description="随板块日表采集刷新板块名称与拼音索引（可指定交易日）。",
+    ),
+    "stock_flow": RepairSpec(
+        kind="sync",
+        what="flows",
+        supports_date=True,
+        description="从东方财富重新采集个股资金流（按当日涨停池并集逐只取，可指定交易日）。",
+    ),
+    "theme_daily": RepairSpec(
+        kind="sync",
+        what="themes",
+        supports_date=True,
+        description="从东方财富重新采集题材标签与题材榜（按当日涨停池并集逐只取，可指定交易日）。",
+    ),
+    "seal_snapshot": RepairSpec(
+        kind="sync",
+        what="seal",
+        supports_date=True,
+        description="从腾讯/新浪重新采集封单快照（可指定交易日）。",
+    ),
+    # B. sync 只能整体重刷
+    "index_kline": RepairSpec(
+        kind="sync",
+        what="index",
+        supports_date=False,
+        description="按指数全历史重取日线（一次性重刷，不支持只补某一天）。",
+    ),
+    "sector_flow_daily": RepairSpec(
+        kind="sync",
+        what="sector-flow",
+        supports_date=False,
+        description="按板块全历史重刷板块资金流（一次性重刷，不支持只补某一天）。",
+    ),
+    "pool_flow": RepairSpec(
+        kind="sync",
+        what="sector-flow",
+        supports_date=False,
+        description="按板块全历史重刷池内资金流（与 sector_flow_daily 共用 sector-flow 采集，只跑一次）。",
+    ),
+    "sector_member": RepairSpec(
+        kind="sync",
+        what="members",
+        supports_date=False,
+        description="刷新板块成分股当前快照（成分是当前状态，补不了历史）。",
+    ),
+    # C. 只能从龙头战法库搬（需本机有库；未配置时前端灰掉）
+    "kline_daily": RepairSpec(
+        kind="longtou",
+        what="kline",
+        supports_date=False,
+        description=(
+            "从龙头战法库按代码清单搬运个股日线（需要 --codes 代码清单，"
+            "且本机需有龙头战法库：LONGTOU_DATABASE_URL 或 D:/龙头战法/server/.env）。"
+        ),
+    ),
+    "auction_daily": RepairSpec(
+        kind="longtou",
+        what="auction",
+        supports_date=False,
+        description=(
+            "从龙头战法库搬运集合竞价快照（竞价只有 9:25 那一瞬，"
+            "本机需有龙头战法库：LONGTOU_DATABASE_URL 或 D:/龙头战法/server/.env）。"
+        ),
+    ),
+    "margin_north_daily": RepairSpec(
+        kind="longtou",
+        what="margin",
+        supports_date=False,
+        description=(
+            "从龙头战法库搬运融资融券/北向资金日表"
+            "（本机需有龙头战法库：LONGTOU_DATABASE_URL 或 D:/龙头战法/server/.env）。"
+        ),
+    ),
+    "market_intraday": RepairSpec(
+        kind="longtou",
+        what="intraday",
+        supports_date=False,
+        description=(
+            "从龙头战法库搬运盘中情绪脉冲（上游只在当时提供，"
+            "本机需有龙头战法库：LONGTOU_DATABASE_URL 或 D:/龙头战法/server/.env）。"
+        ),
+    ),
+    "news": RepairSpec(
+        kind="longtou",
+        what="news",
+        supports_date=False,
+        description=(
+            "从龙头战法库搬运资讯（上游只提供最新一页，"
+            "本机需有龙头战法库：LONGTOU_DATABASE_URL 或 D:/龙头战法/server/.env）。"
+        ),
+    ),
+    # E. 重算
+    "candidates": RepairSpec(
+        kind="recompute",
+        what="",
+        supports_date=True,
+        description="按当日 emotion_daily 重新计算龙头候选池（重算，不是采集）。",
+    ),
+}
+
+
+#: 不能自动修的表 → 中文原因（给人看，说清为什么补不了）。
+#:
+#: `auction_daily` / `market_intraday` / `news` 在上面的 `REPAIR_BY_TABLE` 里走 longtou：
+#: 本机有龙头战法库时能从库里搬，没配置时 `RepairDataHealth` 会返回「未配置」而不是伪造修复。
+UNREPAIRABLE_REASON: Mapping[str, str] = {
+    "securities": (
+        "证券主数据没有采集入口（现有 --what 都不写 securities），"
+        "需要人工导入或初始化，无法自动回补。"
+    ),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class TableStat:
     """仓储一次 UNION ALL 查回来的原始统计。"""
@@ -145,6 +344,7 @@ class TableFreshness:
     status: DataHealthStatus
 
     def to_payload(self) -> dict[str, Any]:
+        repair = REPAIR_BY_TABLE.get(self.table)
         return {
             "table": self.table,
             "date_column": self.date_column,
@@ -153,6 +353,20 @@ class TableFreshness:
             "expected": _iso(self.expected),
             "lag_days": self.lag_days,
             "status": self.status,
+            # 能修给修复方式，不能修给原因；两者互斥且必有一个非空（单测钉住）。
+            "repair": (
+                None
+                if repair is None
+                else {
+                    "kind": repair.kind,
+                    "what": repair.what,
+                    "supports_date": repair.supports_date,
+                    "description": repair.description,
+                }
+            ),
+            "unrepairable_reason": (
+                None if repair is not None else UNREPAIRABLE_REASON.get(self.table)
+            ),
         }
 
 
@@ -174,6 +388,9 @@ class DataHealthReport:
     tables: tuple[TableFreshness, ...]
     orphans: dict[str, int]
     anomalies: tuple[Anomaly, ...]
+    #: 本机是否配置了龙头战法库。`kind="longtou"` 的表要靠它才修得了，
+    #: 前端据此把修复按钮灰掉（而不是让管理员点了才看到失败）。
+    longtou_available: bool = False
 
     @property
     def summary(self) -> dict[str, int]:
@@ -191,6 +408,7 @@ class DataHealthReport:
             "tables": [table.to_payload() for table in self.tables],
             "orphans": dict(self.orphans),
             "anomalies": [anomaly.to_payload() for anomaly in self.anomalies],
+            "longtou_available": self.longtou_available,
         }
 
 
@@ -359,20 +577,25 @@ __all__ = [
     "BASELINE_WINDOW",
     "INCOMPLETE_THRESHOLD",
     "INGESTED_AT_TABLES",
+    "MAX_REPAIR_DAYS",
     "MEDIAN_BASELINE_TABLES",
     "ORPHAN_CHECKS",
     "ORPHAN_DETAIL_LIMIT",
     "ORPHAN_SEVERITY",
     "READ_PERMISSION",
     "REFERENCE_BASELINE_TABLES",
+    "REPAIR_BY_TABLE",
     "STATUS_SEVERITY",
     "TABLE_SPECS",
     "TRADE_DATE_TABLES",
+    "UNREPAIRABLE_REASON",
     "Anomaly",
     "DataHealthReport",
     "DataHealthStatus",
     "HealthSeverity",
     "OrphanAccountRef",
+    "RepairKind",
+    "RepairSpec",
     "TableFreshness",
     "TableSpec",
     "TableStat",

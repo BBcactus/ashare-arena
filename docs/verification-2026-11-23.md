@@ -1,3 +1,12 @@
+---
+title: 全链路验证清单 · 2026-11-23
+aliases: [Verification 2026-11-23, 全链路验证]
+status: living
+updated: 2026-11-23
+tags: [doc/checklist, domain/planning]
+code_anchor: []
+---
+
 # 全链路验证清单 · 2026-11-23（周一）
 
 > 目标：从「新建账户」到「盯盘」整条链路在真实交易时段跑通，逐项留证据，问题当场记录。

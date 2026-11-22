@@ -1926,6 +1926,19 @@ export function sendAdminTestNotification(input: AdminTestNotificationInput = {}
 export type AdminDataHealthStatus = "ok" | "stale" | "empty" | "dirty" | "incomplete";
 export type AdminDataHealthSeverity = "ok" | "warn" | "fail";
 
+/** `system/domain/data_health.py` 的 `RepairKind`。 */
+export type AdminRepairKind = "sync" | "longtou" | "recompute" | "manual" | "none";
+
+/** 一张表的可修性判定：能修时给出 `kind/what/description`，不能修时为 null。 */
+export interface AdminRepairSpec {
+  kind: AdminRepairKind;
+  /** 传给采集/搬运的 `--what`；`recompute` / `manual` / `none` 为空串。 */
+  what: string;
+  /** 该 what 是否支持指定交易日（不支持只能整体重刷）。 */
+  supports_date: boolean;
+  description: string;
+}
+
 export interface AdminDataHealthTable {
   table: string;
   date_column: string;
@@ -1938,6 +1951,10 @@ export interface AdminDataHealthTable {
   /** 落后几个交易日（不是自然日）。 */
   lag_days: number | null;
   status: AdminDataHealthStatus;
+  /** 能自动修时的计划；与 `unrepairable_reason` 互斥且必有一个非空。 */
+  repair: AdminRepairSpec | null;
+  /** 不能修时的中文原因（竞价快照这类过了时点就没了）。 */
+  unrepairable_reason: string | null;
 }
 
 export interface AdminDataHealthAnomaly {
@@ -1955,6 +1972,24 @@ export interface AdminDataHealthReport {
   orphans: Record<string, number>;
   /** 人话异常，后端已按 fail > warn 排好序。 */
   anomalies: AdminDataHealthAnomaly[];
+  /** 本机是否配置了龙头战法库；`kind="longtou"` 的表要靠它才修得了。 */
+  longtou_available: boolean;
+}
+
+/** 一张表的修复结果（`system/application/data_repair.py` 的 `RepairOutcome`）。 */
+export interface AdminRepairOutcome {
+  table: string;
+  kind: AdminRepairKind;
+  ok: boolean;
+  /** 中文：成功说补了多少，失败说卡在哪。 */
+  detail: string;
+  /** 补了哪些交易日（整体重刷或不可修时为空）。 */
+  missing_dates: string[];
+}
+
+export interface AdminRepairResult {
+  outcomes: AdminRepairOutcome[];
+  mode: "dry_run" | "apply";
 }
 
 export function getAdminDataHealth() {
@@ -1964,4 +1999,15 @@ export function getAdminDataHealth() {
 /** 只要表数组（目前前端用整份报告，保留给只刷表格的场景）。 */
 export function getAdminDataHealthTables() {
   return adminRequest<AdminDataHealthTable[]>("GET", "/admin/data-health/tables");
+}
+
+/** 补采 / 重算一批表。`dry_run` 只算计划不动数据，`apply` 才真正跑。 */
+export function repairDataHealth(
+  tables: string[],
+  mode: "dry_run" | "apply" = "dry_run"
+) {
+  return adminRequest<AdminRepairResult>("POST", "/admin/data-health/repair", {
+    tables,
+    mode,
+  });
 }
