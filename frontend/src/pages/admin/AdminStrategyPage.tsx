@@ -132,6 +132,8 @@ interface RoleForm {
   max_trades_per_day: string;
   allowed_playbooks: string[];
   forbidden: string;
+  /** 分类标签（游资 / 基金经理 / 短线…），逗号分隔，展示用，不参与风控。 */
+  tags: string;
   style: string;
   horizon: string;
   brief: BriefForm;
@@ -148,6 +150,7 @@ const EMPTY_ROLE_FORM: RoleForm = {
   max_trades_per_day: "5",
   allowed_playbooks: [],
   forbidden: "",
+  tags: "",
   style: "",
   horizon: "",
   brief: { ...EMPTY_BRIEF },
@@ -430,6 +433,7 @@ export function AdminStrategyPage() {
       max_trades_per_day: String(role.mandate.max_trades_per_day),
       allowed_playbooks: [...role.allowed_playbooks],
       forbidden: role.forbidden.join(", "),
+      tags: role.tags.join(", "),
       style: role.style ?? "",
       horizon: role.horizon ?? "",
       brief: briefToForm(role.brief),
@@ -456,6 +460,7 @@ export function AdminStrategyPage() {
       mandate,
       allowed_playbooks: roleForm.allowed_playbooks,
       forbidden: splitList(roleForm.forbidden),
+      tags: splitList(roleForm.tags),
       style: roleForm.style.trim() || null,
       horizon: roleForm.horizon.trim() || null,
       brief: buildBrief(roleForm.brief),
@@ -477,6 +482,7 @@ export function AdminStrategyPage() {
       mandate: StrategyMandate;
       allowed_playbooks: string[];
       forbidden: string[];
+      tags: string[];
       style: string | null;
       horizon: string | null;
       brief: StrategyBrief | null;
@@ -485,6 +491,7 @@ export function AdminStrategyPage() {
       mandate: payload.mandate,
       allowed_playbooks: payload.allowed_playbooks,
       forbidden: payload.forbidden,
+      tags: payload.tags,
       style: payload.style,
       horizon: payload.horizon,
       brief: payload.brief,
@@ -770,6 +777,18 @@ export function AdminStrategyPage() {
           }
         />
       </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="role-tags">标签（逗号分隔）</Label>
+        <Input
+          id="role-tags"
+          value={roleForm.tags}
+          autoComplete="off"
+          placeholder="游资, 打板, 短线"
+          onChange={(event) =>
+            setRoleForm((form) => ({ ...form, tags: event.target.value }))
+          }
+        />
+      </div>
       <BriefFields
         idPrefix="role"
         value={roleForm.brief}
@@ -923,7 +942,18 @@ export function AdminStrategyPage() {
                     {roleItems.map((role) => (
                       <TableRow key={role.name}>
                         <TableCell className="text-sm font-medium">
-                          {role.name}
+                          <div className="space-y-1">
+                            <div>{role.name}</div>
+                            {role.tags.length ? (
+                              <div className="flex flex-wrap gap-1">
+                                {role.tags.map((tag) => (
+                                  <Badge key={tag} variant="outline">
+                                    {tag}
+                                  </Badge>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
                         </TableCell>
                         <TableCell className="max-w-[280px] text-xs text-muted-foreground">
                           {mandateSummary(role.mandate)}

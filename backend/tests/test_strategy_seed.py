@@ -1,4 +1,4 @@
-"""strategy 预设种子单测：9 打法 + 4 角色的口径，以及 `ON CONFLICT DO NOTHING` 幂等。"""
+"""strategy 预设种子单测：9 打法 + 20 角色的口径，以及 `ON CONFLICT DO NOTHING` 幂等。"""
 from __future__ import annotations
 
 import importlib.util
@@ -12,12 +12,14 @@ from app.strategy.domain.models import (
     PRESET_PLAYBOOK_KEYS,
     normalize_mandate,
     validate_brief,
+    validate_tags,
     validate_template,
 )
 from app.strategy.infrastructure.seed import PRESET_PLAYBOOKS, PRESET_ROLES, seed_presets
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 BRIEF_FIX_MIGRATION = BACKEND_ROOT / "alembic/versions/20261130_brief_fix.py"
+PRESET_ROLES_16_MIGRATION = BACKEND_ROOT / "alembic/versions/20261130_preset_roles_16.py"
 
 EXPECTED_NAMES = {
     "daban": "打板",
@@ -31,11 +33,35 @@ EXPECTED_NAMES = {
     "sector_rotate": "板块轮动",
 }
 
+#: 4 个基础角色（迁移 `20261130_preset_roles_16` 回填 tags 的那批）。
+BASE_ROLE_TAGS = {
+    "稳健打板手": ["游资", "打板", "龙头", "短线"],
+    "接力选手": ["游资", "接力", "短线"],
+    "低吸潜伏": ["游资", "低吸", "波段", "中线"],
+    "趋势跟随": ["趋势", "波段", "中线"],
+}
+
 EXPECTED_ROLES = {
     "稳健打板手": ["daban", "shouban"],
     "接力选手": ["jieli", "erjin3"],
     "低吸潜伏": ["shouyin", "low_absorb", "ma5_pullback"],
     "趋势跟随": ["trend_follow", "sector_rotate"],
+    "章盟主": ["daban", "jieli", "shouban"],
+    "陈小群": ["daban", "jieli", "shouban"],
+    "作手新一": ["daban", "low_absorb", "shouyin"],
+    "赵老哥": ["shouban", "daban", "jieli"],
+    "炒股养家": ["shouban", "daban"],
+    "佛山无影脚": ["shouban", "daban"],
+    "欢乐海岸": ["jieli", "daban"],
+    "拉萨天团": ["jieli"],
+    "成都帮": ["daban", "shouban"],
+    "宁波桑田路": ["daban", "jieli"],
+    "独股一箭": ["low_absorb", "ma5_pullback", "shouyin"],
+    "张坤": ["trend_follow", "sector_rotate"],
+    "葛兰": ["trend_follow", "sector_rotate"],
+    "刘格菘": ["trend_follow", "sector_rotate"],
+    "朱少醒": ["trend_follow", "sector_rotate"],
+    "谢治宇": ["trend_follow", "sector_rotate"],
 }
 
 
@@ -79,7 +105,7 @@ def test_preset_roles_have_valid_mandate_and_allowed_playbooks() -> None:
 
 
 def test_preset_roles_have_full_brief() -> None:
-    """4 个默认角色都带 5 区块长文本说明（brief 只属于角色，键固定）。"""
+    """20 个角色都带 5 区块长文本说明（brief 只属于角色，键固定）。"""
     for item in PRESET_ROLES:
         brief = validate_brief(item.get("brief"))
         assert brief is not None, f"{item['name']} 缺 brief"
@@ -87,15 +113,67 @@ def test_preset_roles_have_full_brief() -> None:
         assert all(text.strip() for text in brief.values())
 
 
+def test_preset_roles_have_tags() -> None:
+    """20 个预设角色都带标签，且已是清洗后的形态（不改写）。
+
+    tags 是展示用分类（游资 / 基金经理 / 短线…），前端据此分组，不参与风控判定。
+    """
+    tags = {item["name"]: item["tags"] for item in PRESET_ROLES}
+    assert len(tags) == 20
+    for name, value in tags.items():
+        cleaned, warnings = validate_tags(value)
+        assert cleaned, f"{name} 缺 tags"
+        assert cleaned == value, f"{name} 的 tags 需要清洗：{warnings}"
+    assert {name: tags[name] for name in BASE_ROLE_TAGS} == BASE_ROLE_TAGS
+    # 两类角色的数量口径：14 个游资风格（3 个基础 + 11 个新增）+ 5 个基金经理风格 + 1 个纯趋势
+    assert sum("游资" in value for value in tags.values()) == 14
+    assert sum("基金经理" in value for value in tags.values()) == 5
+    # 基金经理只允许中线打法，短线打法全禁用（风格近似，不是真实持仓复刻）
+    for item in PRESET_ROLES:
+        if "基金经理" in item["tags"]:
+            assert set(item["allowed_playbooks"]) == {"trend_follow", "sector_rotate"}
+            assert item["horizon"] == "60d"
+
+
 def test_brief_fix_migration_backfills_same_brief_as_seed() -> None:
-    """迁移回填值与 seed.py 同源：两处漂移会让新库/老库角色说明不一致。"""
-    spec = importlib.util.spec_from_file_location("brief_fix", BRIEF_FIX_MIGRATION)
+    """迁移回填值与 seed.py 同源：两处漂移会让新库/老库角色说明不一致。
+
+    只比对迁移覆盖的 4 个基础角色——后加的 16 个角色的 brief 由
+    `20261130_preset_roles_16` 插入，不经过这次回填。
+    """
+    module = _load_migration(BRIEF_FIX_MIGRATION, "brief_fix")
+
+    seeded = {item["name"]: validate_brief(item.get("brief")) for item in PRESET_ROLES}
+    assert module.PRESET_ROLE_BRIEFS == {
+        name: seeded[name] for name in module.PRESET_ROLE_BRIEFS
+    }
+
+
+def test_preset_roles_16_migration_matches_seed() -> None:
+    """16 个新角色 + 4 个基础角色 tags 的迁移数据与 seed.py 逐字一致。
+
+    守卫的是「同一份数据两个落地路径」：新库走迁移、老库走启动期 seed，任一侧改了
+    另一边不跟着改，新库和老库的角色就会不一致。
+    """
+    module = _load_migration(PRESET_ROLES_16_MIGRATION, "preset_roles_16")
+    seeded = {item["name"]: item for item in PRESET_ROLES}
+
+    assert module.PRESET_ROLE_TAGS == BASE_ROLE_TAGS
+    assert len(module.PRESET_NEW_ROLES) == 16
+    for role in module.PRESET_NEW_ROLES:
+        assert role == seeded[role["name"]], f"{role['name']} 迁移与 seed 不一致"
+    # name -> tags 全集两侧必须相等：多一个、少一个、标签改一个字都算漂移
+    migration_tags = {**module.PRESET_ROLE_TAGS}
+    migration_tags.update({role["name"]: role["tags"] for role in module.PRESET_NEW_ROLES})
+    assert migration_tags == {name: item["tags"] for name, item in seeded.items()}
+
+
+def _load_migration(path: Path, name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-
-    seeded = {item["name"]: validate_brief(item.get("brief")) for item in PRESET_ROLES}
-    assert module.PRESET_ROLE_BRIEFS == seeded
+    return module
 
 
 async def test_seed_presets_is_idempotent() -> None:

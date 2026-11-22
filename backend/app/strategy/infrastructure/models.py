@@ -64,6 +64,9 @@ class RoleRow(Base):
     style: Mapped[str | None] = mapped_column(TEXT)
     horizon: Mapped[str | None] = mapped_column(TEXT)  # 5d / 20d
     brief: Mapped[dict[str, Any] | None] = mapped_column(JSONB)  # 5 区块长文本说明（只属于角色）
+    tags: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )  # 展示用分类标签：游资 / 基金经理 / 短线…（不参与风控判定）
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
     agent_id: Mapped[int | None] = mapped_column(ID)  # source=agent 时记创建者（私有归属）
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))

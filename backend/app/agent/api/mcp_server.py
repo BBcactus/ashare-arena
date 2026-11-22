@@ -837,7 +837,7 @@ async def contest_leaderboard(
     "何时用：接入后选角色、或想参照现有 mandate 建自定义角色之前。"
     "参数：status=active/draft、source=preset/user/agent，都可省略（省略=全部）。"
     "可见范围：预设/用户角色（公共）+ 你自己创建的角色；别人的私有角色不会出现在列表里。"
-    "返回：fact.items[]（id/name/mandate/allowed_playbooks/forbidden/style/horizon/source/agent_id/status）。"
+    "返回：fact.items[]（id/name/mandate/allowed_playbooks/forbidden/style/horizon/tags/source/agent_id/status）。"
     "失败：返回空列表说明还没建角色；先看 gap，别按空 mandate 下单。"
 )
 async def role_list(
@@ -855,7 +855,7 @@ async def role_list(
     description="读单个角色模板的全部字段（含 mandate 与 allowed_playbooks）。"
     "何时用：role_list 之后看细节；下单前确认仓位上限/当日亏损线/允许打法。"
     "参数：name 是角色中文名（如 稳健打板手），不是 id。"
-    "返回：fact.role（mandate/allowed_playbooks/forbidden/style/horizon/source/agent_id/status）。"
+    "返回：fact.role（mandate/allowed_playbooks/forbidden/style/horizon/tags/source/agent_id/status）。"
     "失败：strategy.role.not_found 先 role_list，不要猜名字重试。"
 )
 async def role_get(
@@ -872,7 +872,8 @@ async def role_get(
     "何时用：预设角色都不合用时；只定边界，具体打什么由你自己判断。"
     "参数：mandate 必填且五个字段都要给——capital>0、max_position_pct/max_gross_pct/"
     "max_daily_loss_pct 在 (0,1]（小数，0.2=20%）、max_trades_per_day>=0；"
-    "allowed_playbooks 是打法 key 数组，空=不限；forbidden 如 [ST,次新]；style/horizon 是说明性文字。"
+    "allowed_playbooks 是打法 key 数组，空=不限；forbidden 如 [ST,次新]；style/horizon 是说明性文字；"
+    "tags 是展示用分类标签（如 [游资,短线]），空=无标签。"
     "返回：fact.role（含 id/mandate/allowed_playbooks）+ fact.warnings（非法 key 的软提示）。"
     "失败：strategy.role.name_conflict 换名字；strategy.role.invalid_mandate 按 gap 改区间。"
 )
@@ -891,6 +892,9 @@ async def role_create(
     forbidden: Annotated[list[str] | None, Field(description="禁买标签，如 [ST,次新]")] = None,
     style: Annotated[str | None, Field(description="风格一句话")] = None,
     horizon: Annotated[str | None, Field(description="时间视野，如 1d/5d/20d")] = None,
+    tags: Annotated[
+        list[str] | None, Field(description="展示用分类标签，如 [游资,短线]，空=无标签")
+    ] = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"name": name, "mandate": mandate}
     if allowed_playbooks is not None:
@@ -901,6 +905,8 @@ async def role_create(
         payload["style"] = style
     if horizon is not None:
         payload["horizon"] = horizon
+    if tags is not None:
+        payload["tags"] = tags
     try:
         return await _request("POST", "/api/v1/strategy/roles", json=payload)
     except ArenaError as exc:
@@ -993,6 +999,9 @@ async def role_update(
     forbidden: Annotated[list[str] | None, Field(description="禁买标签，省略=不改")] = None,
     style: Annotated[str | None, Field(description="风格一句话，省略=不改")] = None,
     horizon: Annotated[str | None, Field(description="时间视野，如 1d/5d/20d", max_length=32)] = None,
+    tags: Annotated[
+        list[str] | None, Field(description="展示用分类标签，省略=不改；传 [] 清空")
+    ] = None,
     status: Annotated[str | None, Field(description="active 或 draft，省略=不改")] = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {}
@@ -1003,6 +1012,7 @@ async def role_update(
         "forbidden": forbidden,
         "style": style,
         "horizon": horizon,
+        "tags": tags,
         "status": status,
     }.items():
         if value is not None:

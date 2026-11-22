@@ -783,3 +783,12 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
   连板梯队在读库模式下合并同花顺涨停原因。
 - 验证：`pytest` 128 passed、ruff 干净；`tsc -b` + `npm run build` 通过；1440/760 宽截图验收无横向滚动。
 
+### ✅ 已落地：角色加 tags + 预设角色扩到 20 个（游资/基金经理风格）（2026-11-22）
+
+- 需求：owner 要把章盟主、陈小群、作手新一等游资与部分基金经理的公开交易风格做成预设角色，每个角色带标签（tags），预设角色凑够 20 个（原有 4 个 + 新增 16 个）。
+- **两类角色的映射口径（判断依据，别丢）**：9 个 playbook 全是 A 股短线游资打法（打板/接力/二进三/首阴/首板/5 日线/趋势/低吸/板块轮动），**游资角色直接对应现有打法，语义一致**；**基金经理（张坤/葛兰/刘格菘/朱少醒/谢治宇）本质是长线价值/成长投资，与短线打法不同源**，这里**近似映射**到 `trend_follow` + `sector_rotate` 两个最接近的中线打法，horizon 设 60d、mandate 走低频高容错（单票 10–15%、总仓 90–95%、日亏 8% 熔断、日交易 1–2 笔），`tags` 用「基金经理」区分类型供前端分组。**这是风格近似，不是真实持仓/业绩复刻。**
+- 后端：`role.tags`（JSONB，`NOT NULL DEFAULT '[]'`）；domain 新增 `validate_tags()`——结构坏（非字符串数组）报 `strategy.role.invalid_tags`，元素去空格、丢空串、超 32 字符丢弃并给软 warning、去重保序，与 `forbidden`/`allowed_playbooks` 同款软校验口径；`Role.to_payload()` / `build_role()` / `CreateRole` / `UpdateRole` / REST body 全链路透传（`tags=None` 表示不改、`[]` 表示清空）；MCP `role_create` / `role_update` 加 tags 参数，`role_list` / `role_get` 描述补该字段。
+- 预设：`seed.py` 的 `PRESET_ROLES` 4 → 20（11 游资 + 5 基金经理风格），4 个基础角色补 tags；迁移 `20261130_preset_roles_16`（down_revision `20261130_brief_fix`）做三件事——加列、按 name 回填 4 个基础角色 tags（只填空数组行，不覆盖 owner 改过的）、`ON CONFLICT (name) DO NOTHING` 插入 16 个新角色；downgrade 只 drop 列、**不删**新插入的角色（老库上可能已被复用）。迁移与 `seed.py` 是同一份数据，守卫测试逐字比对。
+- 前端：`AdminStrategyPage` 角色列表在角色名下用 `Badge` 展示标签、编辑弹窗加「标签（逗号分隔）」输入（复用 `splitList`），`admin-api.ts` 的 `StrategyRole` / `StrategyRoleCreateInput` 补 `tags`。
+- 验证：`pytest tests -q` 1087 passed（新增 tags 回传/清洗/非法结构、20 个预设、基金经理口径、迁移与 seed 逐字一致）；`ruff check app tests` 干净；`alembic heads` 单头 `20261130_preset_roles_16`；`alembic upgrade 20261130_brief_fix:head --sql` 渲染出 1 条 ADD COLUMN + 4 条 tags 回填 + 16 条 INSERT；`tsc -b` + `npm run build` 通过；`check_docs.py` 0 error 0 warning。worktree 无 `.env`，真库 `alembic upgrade head` 由主仓后续验证。
+

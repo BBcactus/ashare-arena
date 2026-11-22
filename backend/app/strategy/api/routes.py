@@ -128,6 +128,9 @@ class RoleCreateBody(BaseModel):
     brief: dict[str, Any] | None = Field(
         None, description="5 区块长文本说明：persona/buy_logic/sell_logic/risk_discipline/notes"
     )
+    tags: list[str] | None = Field(
+        None, description="展示用分类标签，如 [游资, 打板, 短线]；空=无标签"
+    )
     source: str | None = Field(None, description="preset / user / agent（agent 调用时强制 agent）")
     agent_id: int | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
     status: str | None = Field(None, description="active / draft")
@@ -142,6 +145,9 @@ class RoleUpdateBody(BaseModel):
     horizon: str | None = Field(None, max_length=32)
     brief: dict[str, Any] | None = Field(
         None, description="整段替换；传 null/{} 清空。不传则保留原值"
+    )
+    tags: list[str] | None = Field(
+        None, description="整组替换；传 [] 清空。不传则保留原值"
     )
     status: str | None = Field(None, description="active / draft")
 
@@ -323,6 +329,7 @@ async def create_role(
         style=body.style,
         horizon=body.horizon,
         brief=body.brief,
+        tags=body.tags,
         source=source,
         agent_id=role_agent_id,
         status=body.status or "active",
@@ -355,6 +362,7 @@ async def update_role(
         style=body.style,
         horizon=body.horizon,
         **({"brief": body.brief} if _provided(body, "brief") else {}),
+        tags=body.tags,
         status=body.status,
         new_name=body.name,
         actor_is_admin=actor.is_admin,

@@ -183,6 +183,44 @@ async def test_update_role_brief_can_be_cleared() -> None:
     assert result.fact["role"]["brief"] is None
 
 
+async def test_create_role_tags_round_trip_and_normalized() -> None:
+    """tags 去空格/去空串/去重保序；超长元素丢弃并给 warning（软校验）。"""
+    result = await CreateRole(FakeRoleRepository()).execute(
+        name="自定义",
+        mandate=MANDATE,
+        tags=[" 游资 ", "", "打板", "游资", "x" * 33],
+    )
+    role = result.fact["role"]
+    assert role["tags"] == ["游资", "打板"]
+    assert len(result.fact["warnings"]) == 1
+    assert "32" in result.fact["warnings"][0]
+
+
+@pytest.mark.parametrize("tags", [{"游资": 1}, "游资,打板", [1, 2], [None]])
+async def test_create_role_rejects_malformed_tags(tags: Any) -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await CreateRole(FakeRoleRepository()).execute(
+            name="自定义", mandate=MANDATE, tags=tags
+        )
+    assert exc.value.code == "strategy.role.invalid_tags"
+
+
+async def test_update_role_tags_omitted_keeps_existing_and_empty_clears() -> None:
+    repo = FakeRoleRepository([_preset_role(tags=["游资", "打板"])])
+    kept = await UpdateRole(repo).execute("稳健打板手", style="新风格", actor_is_admin=True)
+    assert kept.fact["role"]["tags"] == ["游资", "打板"]
+    replaced = await UpdateRole(repo).execute("稳健打板手", tags=["趋势"], actor_is_admin=True)
+    assert replaced.fact["role"]["tags"] == ["趋势"]
+    cleared = await UpdateRole(repo).execute("稳健打板手", tags=[], actor_is_admin=True)
+    assert cleared.fact["role"]["tags"] == []
+
+
+async def test_list_role_payload_includes_tags() -> None:
+    repo = FakeRoleRepository([_preset_role(tags=["游资", "打板"])])
+    item = (await ListRoles(repo).execute()).fact["items"][0]
+    assert item["tags"] == ["游资", "打板"]
+
+
 async def test_create_soft_warns_on_unknown_playbook_key() -> None:
     result = await CreateRole(FakeRoleRepository()).execute(
         name="自定义", mandate=MANDATE, allowed_playbooks=["daban", "不是 key"]

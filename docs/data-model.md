@@ -1132,10 +1132,11 @@ INDEX ix_playbook_status_source (status, source)
 ### role（授权对象模板，供用户选 / 自定义）
 ```
 id                bigserial PK
-name              text NOT NULL   -- 稳健打板手/接力选手/低吸潜伏/趋势跟随（预设 4 个）
+name              text NOT NULL   -- 预设 20 个（4 基础 + 11 游资 + 5 基金经理风格），name 唯一
 mandate           jsonb NOT NULL  -- capital/max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day
 allowed_playbooks jsonb NOT NULL  -- playbook key 数组，空数组=不限；未知 key 只 warning 不拒
 forbidden         jsonb NOT NULL DEFAULT '[]'  -- ["ST","次新"] 之类
+tags              jsonb NOT NULL DEFAULT '[]'  -- 展示用分类标签（游资/基金经理/短线…），不参与风控判定
 style             text            -- 风格一句话
 horizon           text            -- 时间视野（1d/5d/20d）
 brief             jsonb NULL      -- 5 区块长文本说明：persona/buy_logic/sell_logic/risk_discipline/notes（只属于角色）

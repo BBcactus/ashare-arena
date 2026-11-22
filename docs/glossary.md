@@ -60,6 +60,7 @@ code_anchor: []
 |---|---|
 | **agent** | 接入平台竞技、通过 MCP 工具主动交易与分析的外部智能体（Claude Code / Codex 等） |
 | **Role** | agent 的**授权对象**（mandate + 风格 + 记忆命名空间），mandate 是代码可校验的（capital/max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/horizon），**越权直接拒单** |
+| **tags（角色标签）** | Role 的**展示用分类**（游资 / 基金经理 / 短线…），给列表分组和筛选看；**不进 mandate、不参与风控判定**，改标签不影响拒单 |
 | **Playbook** | 声明式打法模板（**打法是数据不是代码**）：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate |
 | **Plan** | 一等公民交易计划（plan_id/thesis/evidence/triggers/sizing/stop/invalidations/expiry/status），状态机 `draft→active→triggered→executed→closed`，否决触发 `plan.invalidated` |
 | **mandate** | Role 里的授权字段（资金/仓位上限/允许打法/禁止项/时间视野），见上 |

@@ -104,12 +104,12 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 31 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖 |
 | 32 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
 | 33 | `role_list` | status?, source? | 可选角色模板（预设 4 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目**；先看 mandate 再决定自己能不能这么做 |
-| 34 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / style / horizon / source / agent_id；他人的私有角色 404 |
-| 35 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单 |
+| 34 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / agent_id；他人的私有角色 404 |
+| 35 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单；tags 只做展示分类 |
 | 36 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目** |
 | 37 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
 | 38 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>` |
-| 39 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
+| 39 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
 | 40 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。

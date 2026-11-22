@@ -1371,6 +1371,8 @@ export interface StrategyRole {
   mandate: StrategyMandate;
   allowed_playbooks: string[];
   forbidden: string[];
+  /** 展示用分类标签（游资 / 基金经理 / 短线…），不参与风控判定。 */
+  tags: string[];
   style: string | null;
   horizon: string | null;
   brief: StrategyBrief | null;
@@ -1404,6 +1406,7 @@ export interface StrategyRoleCreateInput {
   mandate: StrategyMandate;
   allowed_playbooks?: string[];
   forbidden?: string[];
+  tags?: string[];
   style?: string | null;
   horizon?: string | null;
   brief?: StrategyBrief | null;

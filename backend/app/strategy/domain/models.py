@@ -71,6 +71,9 @@ BRIEF_SECTIONS: tuple[str, ...] = (
 #: 单段软上限（字符）。brief 是软指导，超长只拦保存，不参与风控判定。
 BRIEF_SECTION_MAX_LENGTH = 2000
 
+#: 角色标签（tags）单个元素上限（字符）。tags 只用于展示/分组，不参与风控判定。
+TAG_MAX_LENGTH = 32
+
 _brief_logger = logging.getLogger(__name__)
 
 
@@ -234,6 +237,30 @@ def validate_forbidden(values: Any) -> list[str]:
     return _string_list(values, code="strategy.role.invalid_forbidden", label="forbidden")
 
 
+def validate_tags(values: Any) -> tuple[list[str], list[str]]:
+    """角色标签软校验：`游资` / `基金经理` / `短线` 这类展示用分类，不参与风控判定。
+
+    结构坏（非字符串数组）才拦保存；空串直接剔除、超长元素丢弃并给 warning，
+    与 `allowed_playbooks` 的软校验口径一致。去重保序。
+    """
+    code = "strategy.role.invalid_tags"
+    if values is None:
+        return [], []
+    if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
+        raise InvalidArgument("tags 必须是字符串数组", code=code)
+    warnings: list[str] = []
+    cleaned: list[str] = []
+    for item in values:
+        text = item.strip()
+        if not text:
+            continue
+        if len(text) > TAG_MAX_LENGTH:
+            warnings.append(f"tags 里的 {text[:8]!r}… 超过 {TAG_MAX_LENGTH} 字符，已丢弃")
+            continue
+        cleaned.append(text)
+    return list(dict.fromkeys(cleaned)), warnings
+
+
 def validate_brief(value: Any) -> dict[str, str] | None:
     """校验 brief（固定 5 区块的长文本说明）。
 
@@ -358,6 +385,7 @@ class Role:
     style: str | None = None
     horizon: str | None = None
     brief: dict[str, str] | None = None
+    tags: list[str] = field(default_factory=list)  # 展示用分类标签：游资/基金经理/短线…
     source: str = "user"
     agent_id: int | None = None  # source=agent 时记创建者，决定是否私有
     status: str = "active"
@@ -375,6 +403,7 @@ class Role:
             "style": self.style,
             "horizon": self.horizon,
             "brief": self.brief,
+            "tags": self.tags,
             "source": self.source,
             "agent_id": self.agent_id,
             "status": self.status,
@@ -392,6 +421,7 @@ def build_role(
     style: Any = None,
     horizon: Any = None,
     brief: Any = None,
+    tags: Any = None,
     source: Any = "user",
     agent_id: int | None = None,
     status: Any = "active",
@@ -403,6 +433,7 @@ def build_role(
     checked_source = validate_source(source, ROLE_SOURCES, code="strategy.role.invalid_source")
     checked_status = validate_status(status, code="strategy.role.invalid_status")
     playbooks, warnings = check_allowed_playbooks(allowed_playbooks)
+    checked_tags, tag_warnings = validate_tags(tags)
     return (
         Role(
             name=checked_name,
@@ -412,12 +443,13 @@ def build_role(
             style=_optional_text(style, label="style"),
             horizon=_optional_text(horizon, label="horizon", max_length=32),
             brief=validate_brief(brief),
+            tags=checked_tags,
             source=checked_source,
             agent_id=agent_id if checked_source == "agent" else None,
             status=checked_status,
             id=role_id,
         ),
-        warnings,
+        warnings + tag_warnings,
     )
 
 
@@ -430,6 +462,7 @@ __all__ = [
     "PRESET_PLAYBOOK_KEYS",
     "ROLE_SOURCES",
     "STATUSES",
+    "TAG_MAX_LENGTH",
     "TEMPLATE_REQUIRED_KEYS",
     "Playbook",
     "Role",
@@ -443,5 +476,6 @@ __all__ = [
     "validate_playbook_key",
     "validate_source",
     "validate_status",
+    "validate_tags",
     "validate_template",
 ]
