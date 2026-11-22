@@ -7,6 +7,8 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { apiGet } from "@/lib/api";
 import type {
   BoardHistoryFact,
+  Candidate,
+  CandidatesFact,
   Depth,
   DragonTigerFact,
   EmotionFact,
@@ -504,6 +506,41 @@ export function useNewsStats(
         date: date || undefined,
       }),
     refetchInterval: 60_000,
+    staleTime: 30_000,
+  });
+}
+
+/* ---------------- 龙头识别打分卡（analysis/candidates） ---------------- */
+
+/**
+ * 候选池：默认取最近交易日。
+ *
+ * 盘后 15:05 才打分，未生成时后端返回 `fact=null` + `gap` 说明（不是错误），
+ * 页面照常渲染空态即可。
+ */
+export function useCandidates(tradeDate?: string, role?: string) {
+  return useQuery({
+    queryKey: ["analysis", "candidates", tradeDate ?? "latest", role ?? "all"],
+    queryFn: () =>
+      apiGet<ToolResult<CandidatesFact>>("/analysis/candidates", {
+        trade_date: tradeDate || undefined,
+        role: role || undefined,
+      }),
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** 单只候选的完整打分（列表已带 dims/reasons，切交易日时用它兜底）。 */
+export function useCandidateDetail(code: string | null, tradeDate?: string) {
+  return useQuery({
+    queryKey: ["analysis", "candidate", code, tradeDate ?? "latest"],
+    queryFn: () =>
+      apiGet<ToolResult<Candidate>>(`/analysis/candidates/${code}`, {
+        trade_date: tradeDate || undefined,
+      }),
+    enabled: Boolean(code),
     staleTime: 30_000,
   });
 }

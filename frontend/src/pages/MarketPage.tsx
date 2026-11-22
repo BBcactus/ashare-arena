@@ -56,12 +56,20 @@ export function MarketPage() {
           <DashboardCard size="auto">
             <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
               <CardTitle className="text-sm">连板梯队</CardTitle>
-              <Link
-                to="/market/limit-up"
-                className="text-[11px] text-muted-foreground hover:text-foreground"
-              >
-                涨停全景 ↗
-              </Link>
+              <div className="flex items-center gap-3">
+                <Link
+                  to="/market/candidates"
+                  className="text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  候选池 ↗
+                </Link>
+                <Link
+                  to="/market/limit-up"
+                  className="text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  涨停全景 ↗
+                </Link>
+              </div>
             </DashboardCardHeader>
             <DashboardCardBody scroll={false} className="p-3">
               <LimitUpBoard

@@ -16,9 +16,11 @@ import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
 import { AdminForbiddenPage } from "@/pages/admin/AdminForbiddenPage";
 import { AdminLoginPage } from "@/pages/admin/AdminLoginPage";
 import { AdminRiskPage } from "@/pages/admin/AdminRiskPage";
+import { AdminStrategyPage } from "@/pages/admin/AdminStrategyPage";
 import { AdminTasksPage } from "@/pages/admin/AdminTasksPage";
 import { AuctionPage } from "@/pages/AuctionPage"
 import { ArenaPage } from "@/pages/ArenaPage";
+import { CandidatesPage } from "@/pages/CandidatesPage";
 import { ChatPage } from "@/pages/ChatPage";
 import { DragonTigerPage } from "@/pages/DragonTigerPage";
 import { LimitUpPage } from "@/pages/LimitUpPage";
@@ -50,6 +52,7 @@ export default function App() {
           <Route path="config" element={<AdminConfigPage />} />
           <Route path="risk" element={<AdminRiskPage />} />
           <Route path="datasources" element={<AdminDatasourcesPage />} />
+          <Route path="strategy" element={<AdminStrategyPage />} />
           <Route path="events" element={<AdminEventsPage />} />
           <Route path="tasks" element={<AdminTasksPage />} />
           <Route path="audit" element={<AdminAuditPage />} />
@@ -66,6 +69,7 @@ export default function App() {
         <Route path="/market/stock/:code" element={<StockDetailPage />} />
         <Route path="/market/index/:key" element={<IndexDetailPage />} />
         <Route path="/market/limit-up" element={<LimitUpPage />} />
+        <Route path="/market/candidates" element={<CandidatesPage />} />
         <Route path="/market/dragon-tiger" element={<DragonTigerPage />} />
         <Route path="/market/sectors" element={<SectorsPage />} />
         <Route path="/market/auction" element={<AuctionPage />} />

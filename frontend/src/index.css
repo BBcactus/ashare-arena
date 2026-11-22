@@ -81,4 +81,12 @@
   .text-down {
     color: #0aa869;
   }
+
+  .bg-up {
+    background-color: #e64545;
+  }
+
+  .bg-down {
+    background-color: #0aa869;
+  }
 }

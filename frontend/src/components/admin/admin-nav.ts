@@ -7,6 +7,7 @@ import {
   ScrollText,
   ShieldAlert,
   SlidersHorizontal,
+  Target,
   Trophy,
   UserCog,
   Users,
@@ -100,6 +101,14 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         slice: "E",
         description: "kill_switch 紧急停止、账户熔断与异常暂停的人工解除。",
         plans: ["kill_switch 开关", "熔断列表与解除", "异常暂停阈值"],
+      },
+      {
+        to: "/admin/strategy",
+        label: "策略管理",
+        icon: Target,
+        slice: "F",
+        description: "角色 mandate 与打法模板的增删改，含来源归属（预设 / 用户 / 智能体）。",
+        plans: ["角色列表与 CRUD", "打法模板编辑（JSON）", "来源与 agent 归属"],
       },
       {
         to: "/admin/datasources",

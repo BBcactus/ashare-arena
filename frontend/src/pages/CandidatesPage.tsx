@@ -1,0 +1,373 @@
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { useCandidates } from "@/lib/queries";
+import { formatAmount, formatPercent } from "@/lib/format";
+import { cn } from "@/lib/utils";
+import type { Candidate, CandidateDims, CandidateRole } from "@/lib/types";
+
+/** 角色过滤项，顺序与打分卡的强弱一致（真龙最强）。 */
+const ROLE_FILTERS: (CandidateRole | "")[] = [
+  "",
+  "真龙",
+  "空间板",
+  "卡位",
+  "跟风",
+  "补涨",
+  "伪龙头",
+  "观察",
+];
+
+/** 角色配色：越强越红，跟风/观察走中性，伪龙头走绿（形态好看但不该重仓）。 */
+const ROLE_VARIANT: Record<CandidateRole, "default" | "secondary" | "outline"> = {
+  真龙: "default",
+  空间板: "default",
+  卡位: "secondary",
+  跟风: "secondary",
+  补涨: "outline",
+  伪龙头: "outline",
+  观察: "outline",
+};
+
+/** 各维度满分，与 `backend/app/analysis/domain/scoring.py` 的 DIM_MAX 对齐（只用于画条）。 */
+const DIM_MAX: Record<keyof CandidateDims, number> = {
+  sector: 22,
+  seal: 22,
+  time: 15,
+  height: 15,
+  break: 12,
+  turnover: 8,
+  cap: 8,
+  flow: 6,
+  lhb: 0,
+};
+
+const DIM_ORDER: (keyof CandidateDims)[] = [
+  "sector",
+  "seal",
+  "time",
+  "height",
+  "break",
+  "turnover",
+  "cap",
+  "flow",
+];
+
+const DIM_LABEL: Record<keyof CandidateDims, string> = {
+  sector: "题材",
+  seal: "封单",
+  time: "封板时间",
+  height: "连板高度",
+  break: "炸板",
+  turnover: "换手",
+  cap: "市值",
+  flow: "资金流",
+  lhb: "龙虎榜",
+};
+
+function scoreText(value: number | null | undefined) {
+  if (value === null || value === undefined) return "—";
+  return value.toFixed(2);
+}
+
+function ScoreBar({ label, value, max }: { label: string; value: number; max: number }) {
+  const pct = max > 0 ? Math.min(100, Math.max(0, (value / max) * 100)) : 0;
+  return (
+    <div className="space-y-1">
+      <div className="flex items-baseline justify-between text-xs">
+        <span className="text-muted-foreground">{label}</span>
+        <span className="num tabular-nums">
+          {value.toFixed(1)}
+          <span className="text-muted-foreground"> / {max}</span>
+        </span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+        <div className="h-full rounded-full bg-up" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function CandidateDetail({ item }: { item: Candidate | null }) {
+  if (!item) {
+    return (
+      <Card className="h-full">
+        <CardContent className="flex h-full items-center justify-center py-10 text-xs text-muted-foreground">
+          选一只候选看打分
+        </CardContent>
+      </Card>
+    );
+  }
+
+  const dims = item.dims ?? {};
+  return (
+    <Card className="flex h-full min-h-0 flex-col">
+      <CardHeader className="space-y-2">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <CardTitle className="flex items-baseline gap-2">
+              {item.name}
+              <span className="num text-xs font-normal text-muted-foreground">
+                {item.code}
+              </span>
+            </CardTitle>
+            <CardDescription>
+              {item.trade_date}
+              {item.sector ? ` · ${item.sector}` : ""}
+            </CardDescription>
+          </div>
+          <div className="text-right">
+            <div className="num text-xl font-semibold tabular-nums text-up">
+              {scoreText(item.score)}
+            </div>
+            <Badge variant={ROLE_VARIANT[item.role] ?? "outline"}>{item.role}</Badge>
+          </div>
+        </div>
+        <div className="grid grid-cols-3 gap-x-2 gap-y-1 text-xs">
+          <div>
+            <span className="text-muted-foreground">连板 </span>
+            <span className="num tabular-nums">{item.board_count ?? "—"}</span>
+          </div>
+          <div>
+            <span className="text-muted-foreground">封单比 </span>
+            <span className="num tabular-nums">{formatPercent(item.seal_pct)}</span>
+          </div>
+          <div>
+            <span className="text-muted-foreground">封单 </span>
+            <span className="num tabular-nums">{formatAmount(item.seal_amount)}</span>
+          </div>
+          <div>
+            <span className="text-muted-foreground">炸板 </span>
+            <span className="num tabular-nums">{item.break_count ?? "—"}</span>
+          </div>
+          <div>
+            <span className="text-muted-foreground">换手 </span>
+            <span className="num tabular-nums">{formatPercent(item.turnover)}</span>
+          </div>
+          <div>
+            <span className="text-muted-foreground">首封 </span>
+            <span className="num tabular-nums">{item.first_seal ?? "—"}</span>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="min-h-0 flex-1 space-y-4 overflow-auto">
+        <div className="space-y-2.5">
+          {DIM_ORDER.map((key) => (
+            <ScoreBar
+              key={key}
+              label={DIM_LABEL[key]}
+              value={Number(dims[key] ?? 0)}
+              max={DIM_MAX[key]}
+            />
+          ))}
+        </div>
+        {item.reasons && item.reasons.length > 0 ? (
+          <div className="space-y-1.5 border-t pt-3">
+            <div className="text-xs font-medium text-muted-foreground">打分理由</div>
+            <ul className="space-y-1 text-xs leading-relaxed">
+              {item.reasons.map((reason) => (
+                <li key={reason} className="flex gap-1.5">
+                  <span className="text-muted-foreground">·</span>
+                  <span>{reason}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {item.engine_version ? (
+          <div className="num text-[11px] text-muted-foreground">
+            引擎 {item.engine_version}
+          </div>
+        ) : null}
+      </CardContent>
+    </Card>
+  );
+}
+
+/**
+ * 龙头识别打分卡（只读）。
+ *
+ * 盘后 15:05 打分，未生成时后端返回 `fact=null` + `gap`，这里当空态渲染，不报错。
+ * 日期走 URL `?date=`（空 = 最近交易日），角色过滤走 `?role=`。
+ */
+export function CandidatesPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [selectedCode, setSelectedCode] = useState<string | null>(null);
+
+  const dateParam = searchParams.get("date") ?? "";
+  const roleParam = (searchParams.get("role") ?? "") as CandidateRole | "";
+
+  function patchParams(next: { date?: string; role?: string }) {
+    const params = new URLSearchParams(searchParams);
+    for (const [key, value] of Object.entries(next)) {
+      if (value) params.set(key, value);
+      else params.delete(key);
+    }
+    setSearchParams(params, { replace: true });
+  }
+
+  const candidates = useCandidates(dateParam || undefined, roleParam || undefined);
+  const fact = candidates.data?.fact ?? null;
+  const gap = candidates.data?.gap ?? null;
+  const items = fact?.items ?? [];
+
+  // 切日期/角色时清空选中，默认落到分数最高的一只
+  useEffect(() => {
+    setSelectedCode(null);
+  }, [dateParam, roleParam]);
+
+  useEffect(() => {
+    if (items.length === 0) return;
+    setSelectedCode((current) =>
+      current && items.some((item) => item.code === current)
+        ? current
+        : (items[0]?.code ?? null)
+    );
+  }, [items]);
+
+  const selected = items.find((item) => item.code === selectedCode) ?? null;
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+          <div className="min-w-0 space-y-1">
+            <CardTitle>候选池</CardTitle>
+            <CardDescription>
+              {fact
+                ? `${fact.trade_date} · ${fact.count} 只${roleParam ? ` · ${roleParam}` : ""}`
+                : "盘后 15:05 打分"}
+            </CardDescription>
+          </div>
+          <div className="flex flex-wrap items-center gap-1">
+            <Input
+              type="date"
+              className="h-7 w-36 text-xs"
+              aria-label="交易日"
+              value={dateParam}
+              onChange={(event) => patchParams({ date: event.target.value })}
+            />
+            {dateParam ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={() => patchParams({ date: "" })}
+              >
+                最新
+              </Button>
+            ) : null}
+          </div>
+        </CardHeader>
+        <CardContent>
+          <div className="flex flex-wrap gap-1">
+            {ROLE_FILTERS.map((role) => (
+              <Button
+                key={role || "all"}
+                type="button"
+                size="sm"
+                variant={roleParam === role ? "default" : "outline"}
+                className="h-7 px-2 text-xs"
+                onClick={() => patchParams({ role })}
+              >
+                {role || "全部"}
+              </Button>
+            ))}
+          </div>
+        </CardContent>
+      </Card>
+
+      <div className="grid min-h-[520px] gap-3 lg:grid-cols-[minmax(0,1fr)_380px]">
+        <Card className="min-w-0">
+          <CardContent className="p-0">
+            {candidates.isPending ? (
+              <div className="p-4">
+                <TableSkeleton rows={8} />
+              </div>
+            ) : candidates.isError ? (
+              <ErrorState
+                message={(candidates.error as Error).message}
+                onRetry={() => void candidates.refetch()}
+              />
+            ) : items.length === 0 ? (
+              <EmptyState
+                message={gap ?? "暂无候选，等待盘后打分"}
+              />
+            ) : (
+              <div className="max-h-[calc(100vh-260px)] overflow-auto">
+                <Table className="min-w-[640px]">
+                  <TableHeader className="sticky top-0 z-10 bg-card">
+                    <TableRow>
+                      <TableHead className="w-16">代码</TableHead>
+                      <TableHead>名称</TableHead>
+                      <TableHead className="text-right">总分</TableHead>
+                      <TableHead>角色</TableHead>
+                      <TableHead className="text-right">连板</TableHead>
+                      <TableHead>题材</TableHead>
+                      <TableHead className="text-right">封单比</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {items.map((item) => (
+                      <TableRow
+                        key={item.code}
+                        className={cn(
+                          "cursor-pointer",
+                          item.code === selectedCode && "bg-muted/60"
+                        )}
+                        onClick={() => setSelectedCode(item.code)}
+                      >
+                        <TableCell className="num text-xs text-muted-foreground">
+                          {item.code}
+                        </TableCell>
+                        <TableCell className="text-xs font-medium">{item.name}</TableCell>
+                        <TableCell className="num text-right text-xs font-semibold tabular-nums">
+                          {scoreText(item.score)}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={ROLE_VARIANT[item.role] ?? "outline"}>
+                            {item.role}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="num text-right text-xs tabular-nums">
+                          {item.board_count ?? "—"}
+                        </TableCell>
+                        <TableCell className="max-w-[140px] truncate text-xs text-muted-foreground">
+                          {item.sector ?? "—"}
+                        </TableCell>
+                        <TableCell className="num text-right text-xs tabular-nums">
+                          {formatPercent(item.seal_pct)}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        <CandidateDetail item={selected} />
+      </div>
+    </div>
+  );
+}

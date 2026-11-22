@@ -1322,3 +1322,160 @@ export function forceLogoutManagedAdmin(adminId: string) {
     `/admin/admins/${adminId}/logout`
   );
 }
+
+/* ---------------- 策略（Role / Playbook，/strategy/*，普通 admin 可写） ---------------- */
+
+export type StrategySource = "preset" | "user" | "agent";
+export type StrategyStatus = "active" | "draft";
+
+/** 角色 mandate：资金与风险硬约束，由交易风控执行，本页只做编辑入口。 */
+export interface StrategyMandate {
+  capital: number;
+  /** 单票上限，0–1 比例（0.2 = 20%）。 */
+  max_position_pct: number;
+  /** 总仓位上限，0–1 比例。 */
+  max_gross_pct: number;
+  /** 日内止损线，0–1 比例。 */
+  max_daily_loss_pct: number;
+  max_trades_per_day: number;
+}
+
+export interface StrategyRole {
+  id: number | null;
+  name: string;
+  mandate: StrategyMandate;
+  allowed_playbooks: string[];
+  forbidden: string[];
+  style: string | null;
+  horizon: string | null;
+  source: StrategySource;
+  agent_id: number | null;
+  status: StrategyStatus;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+/** 列表行：不含 template，模板走 `/strategy/playbooks/{key}` 详情。 */
+export interface StrategyPlaybookSummary {
+  id: number | null;
+  key: string;
+  name: string;
+  version: number;
+  description: string | null;
+  source: StrategySource;
+  status: StrategyStatus;
+}
+
+export interface StrategyPlaybook extends StrategyPlaybookSummary {
+  template: Record<string, unknown>;
+  agent_id: number | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface StrategyRoleCreateInput {
+  name: string;
+  mandate: StrategyMandate;
+  allowed_playbooks?: string[];
+  forbidden?: string[];
+  style?: string | null;
+  horizon?: string | null;
+  source?: StrategySource;
+  status?: StrategyStatus;
+}
+
+export type StrategyRoleUpdateInput = Partial<
+  Omit<StrategyRoleCreateInput, "source">
+>;
+
+export interface StrategyPlaybookCreateInput {
+  key: string;
+  name: string;
+  template: Record<string, unknown>;
+  description?: string | null;
+  source?: StrategySource;
+  status?: StrategyStatus;
+}
+
+export interface StrategyPlaybookUpdateInput {
+  template?: Record<string, unknown>;
+  description?: string | null;
+  name?: string;
+  status?: StrategyStatus;
+}
+
+/** strategy 路由同样走 `{fact,gap,evidence,as_of}` 四段（缺数据是 gap 不是错误）。 */
+interface StrategyEnvelope<T> {
+  fact: T | null;
+  gap: string | null;
+  evidence: string | null;
+  as_of: string | null;
+}
+
+interface StrategyListFact<T> {
+  items: T[];
+  count: number;
+  as_of: string | null;
+}
+
+export function listAdminRoles() {
+  return adminRequest<StrategyEnvelope<StrategyListFact<StrategyRole>>>(
+    "GET",
+    "/strategy/roles"
+  );
+}
+
+export function createAdminRole(input: StrategyRoleCreateInput) {
+  return adminRequest<
+    StrategyEnvelope<{ role: StrategyRole; warnings: string[] }>
+  >("POST", "/strategy/roles", input);
+}
+
+export function updateAdminRole(
+  name: string,
+  input: StrategyRoleUpdateInput
+) {
+  return adminRequest<
+    StrategyEnvelope<{ role: StrategyRole; warnings: string[] }>
+  >("PUT", `/strategy/roles/${encodeURIComponent(name)}`, input);
+}
+
+export function deleteAdminRole(name: string) {
+  return adminRequest<StrategyEnvelope<{ deleted: string }>>(
+    "DELETE",
+    `/strategy/roles/${encodeURIComponent(name)}`
+  );
+}
+
+export function listAdminPlaybooks() {
+  return adminRequest<
+    StrategyEnvelope<StrategyListFact<StrategyPlaybookSummary>>
+  >("GET", "/strategy/playbooks");
+}
+
+/** 编辑 template 前取全量；列表接口不带 template。 */
+export function getAdminPlaybook(key: string) {
+  return adminRequest<StrategyEnvelope<{ playbook: StrategyPlaybook }>>(
+    "GET",
+    `/strategy/playbooks/${encodeURIComponent(key)}`
+  );
+}
+
+export function createAdminPlaybook(input: StrategyPlaybookCreateInput) {
+  return adminRequest<StrategyEnvelope<{ playbook: StrategyPlaybook }>>(
+    "POST",
+    "/strategy/playbooks",
+    input
+  );
+}
+
+export function updateAdminPlaybook(
+  key: string,
+  input: StrategyPlaybookUpdateInput
+) {
+  return adminRequest<StrategyEnvelope<{ playbook: StrategyPlaybook }>>(
+    "PUT",
+    `/strategy/playbooks/${encodeURIComponent(key)}`,
+    input
+  );
+}

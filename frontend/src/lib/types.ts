@@ -852,3 +852,59 @@ export interface NewsStatsFact {
   /** 题材榜：按 q + 日期范围 + `source` 统计，切媒体时题材分布跟着变。 */
   by_topic: NewsTopicCount[];
 }
+
+/* ---------------- 龙头识别打分卡（analysis/candidates） ---------------- */
+
+/** 角色判定，与后端 `analysis/domain/scoring.py` 的 ROLES 一一对应。 */
+export type CandidateRole =
+  | "真龙"
+  | "空间板"
+  | "卡位"
+  | "跟风"
+  | "补涨"
+  | "伪龙头"
+  | "观察";
+
+/** 各维度得分；`flow` 是资金流附加分，`lhb` 为龙虎榜附加（当前关闭恒为 0）。 */
+export interface CandidateDims {
+  sector?: number;
+  seal?: number;
+  time?: number;
+  height?: number;
+  break?: number;
+  turnover?: number;
+  cap?: number;
+  flow?: number;
+  lhb?: number;
+}
+
+export interface Candidate {
+  trade_date: string;
+  code: string;
+  name: string;
+  role: CandidateRole;
+  score: number;
+  board_count: number | null;
+  sector: string | null;
+  sector_zt: number | null;
+  /** 封单比，百分数（5.0 = 5%）。 */
+  seal_pct: number | null;
+  seal_amount: number | null;
+  break_count: number | null;
+  /** 换手率，百分数。 */
+  turnover: number | null;
+  float_cap: number | null;
+  /** 首次封板时间，后端已格式化成 "HH:MM:SS"。 */
+  first_seal: string | null;
+  uniboard: boolean | null;
+  dims: CandidateDims | null;
+  reasons: string[] | null;
+  engine_version: string | null;
+}
+
+export interface CandidatesFact {
+  trade_date: string;
+  role: CandidateRole | null;
+  count: number;
+  items: Candidate[];
+}
