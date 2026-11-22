@@ -51,6 +51,17 @@ export function deleteRole(name: string): Promise<ToolResult<{ deleted: string }
   );
 }
 
+/** 分享 / 撤回自己的角色（预设角色后端回 422 `strategy.share.not_private`）。 */
+export function setRoleShared(
+  name: string,
+  shared: boolean
+): Promise<ToolResult<{ role: StrategyRole; changed: boolean }>> {
+  return apiPut<ToolResult<{ role: StrategyRole; changed: boolean }>>(
+    `/strategy/roles/${encodeURIComponent(name)}/share`,
+    { shared }
+  );
+}
+
 export function listPlaybooks(params?: {
   status?: string;
   source?: string;
@@ -75,6 +86,16 @@ export function updatePlaybook(
   return apiPut<PlaybookFact>(
     `/strategy/playbooks/${encodeURIComponent(key)}`,
     body
+  );
+}
+
+export function setPlaybookShared(
+  key: string,
+  shared: boolean
+): Promise<ToolResult<{ playbook: StrategyPlaybook; changed: boolean }>> {
+  return apiPut<ToolResult<{ playbook: StrategyPlaybook; changed: boolean }>>(
+    `/strategy/playbooks/${encodeURIComponent(key)}/share`,
+    { shared }
   );
 }
 

@@ -12,7 +12,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from app.shared.kernel.errors import Forbidden
+from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
 from app.strategy.domain.errors import RoleNameConflict, RoleNotFound
 from app.strategy.domain.models import (
@@ -48,6 +48,8 @@ class RoleRepositoryPort(Protocol):
     async def update(self, current_name: str, **fields: Any) -> Role: ...
 
     async def delete(self, name: str) -> None: ...
+
+    async def set_shared(self, name: str, shared: bool) -> Role: ...
 
 
 class MandateDefaultsPort(Protocol):
@@ -100,6 +102,7 @@ class GetRole:
             owner_agent_id=role.agent_id,
             viewer_agent_id=viewer_agent_id,
             viewer_is_admin=viewer_is_admin,
+            shared=role.shared,
         ):
             raise RoleNotFound(f"角色 {name} 不存在", detail={"name": name})
         return ok({"role": role.to_payload()}, evidence=EVIDENCE, as_of=datetime.now(UTC))
@@ -246,6 +249,7 @@ class DeleteRole:
             owner_agent_id=existing.agent_id,
             viewer_agent_id=actor_agent_id,
             viewer_is_admin=actor_is_admin,
+            shared=existing.shared,
         ):
             raise RoleNotFound(f"角色 {name} 不存在", detail={"name": name})
         if not actor_is_admin and not (
@@ -263,6 +267,54 @@ class DeleteRole:
         )
 
 
+class SetRoleShared:
+    """分享/撤回自己的角色：只放宽「可见」，不放宽「可改」。
+
+    预设/用户角色本来就公共，分享对它们没有意义，统一按 422 `strategy.share.not_private`
+    （而不是静默成功），免得前端以为开关生效了。
+    """
+
+    def __init__(self, repository: RoleRepositoryPort) -> None:
+        self._repository = repository
+
+    async def execute(
+        self,
+        name: str,
+        *,
+        shared: bool,
+        actor_agent_id: int | None = None,
+        actor_is_admin: bool = False,
+    ) -> ToolResult:
+        existing = await self._repository.get(name)
+        # 他人的私有角色按「不存在」处理，跟 GetRole/DeleteRole 一个口径。
+        if existing is None or not is_visible(
+            source=existing.source,
+            owner_agent_id=existing.agent_id,
+            viewer_agent_id=actor_agent_id,
+            viewer_is_admin=actor_is_admin,
+            shared=existing.shared,
+        ):
+            raise RoleNotFound(f"角色 {name} 不存在", detail={"name": name})
+        if existing.source != "agent":
+            raise InvalidArgument(
+                f"角色 {existing.name} 是 {existing.source} 来源，本来就对所有人可见，无需分享",
+                code="strategy.share.not_private",
+                detail={"name": existing.name, "source": existing.source},
+            )
+        if not actor_is_admin and existing.agent_id != actor_agent_id:
+            raise Forbidden(
+                "只能分享自己创建的角色（别人分享出来的角色你只能看）",
+                detail={"name": existing.name, "source": existing.source},
+            )
+        changed = existing.shared != shared
+        role = await self._repository.set_shared(existing.name, shared) if changed else existing
+        return ok(
+            {"role": role.to_payload(), "changed": changed},
+            evidence=EVIDENCE,
+            as_of=datetime.now(UTC),
+        )
+
+
 __all__ = [
     "CreateRole",
     "DeleteRole",
@@ -270,5 +322,6 @@ __all__ = [
     "ListRoles",
     "MandateDefaultsPort",
     "RoleRepositoryPort",
+    "SetRoleShared",
     "UpdateRole",
 ]

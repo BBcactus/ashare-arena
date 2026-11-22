@@ -1152,7 +1152,9 @@ INDEX ix_candidates_date_role  (trade_date, role)
 
 > Role 与 Playbook 是**模板/授权对象**，不是运行态：agent 选中后被复制进自己的 mandate / plan（接线在后续切片，`agent.role` / `agent.playbook_id` 暂未改）。语义见 `docs/agent-cycle-and-arena.md` §二。
 >
-> **可见性/所有权**：`source=preset/user` 是公共条目，所有人可读；`source=agent` 是创建者私有的——列表只返回公开条目 + 调用者自己的私有条目，读/改/删他人的私有条目一律 404（不泄露存在性，`admin` 例外）。归属 `agent_id` 一律由 apikey 解析，不接受请求体自报。
+> **可见性/所有权**：`source=preset/user` 是公共条目，所有人可读；`source=agent` 是创建者私有的——列表只返回公开条目 + 调用者自己的私有条目 + 别人 `shared=true` 分享出来的条目，读/改/删他人的私有条目一律 404（不泄露存在性，`admin` 例外）。归属 `agent_id` 一律由 apikey 解析，不接受请求体自报。
+>
+> **`shared` 只放宽可见，不放宽可改**：作者把自己的条目分享出去后，别人能看能选用，改/删仍然只有作者（或 admin）能做。「只查看不修改用户私有的角色和打法」是 owner 的硬要求，分享不破这条。
 
 ### playbook（打法模板，数据非代码）
 ```
@@ -1165,6 +1167,7 @@ description     text              -- 一句话说明
 source          text NOT NULL     -- preset / user / agent
 agent_id        bigint NULL       -- source=agent 时记生成者（无 FK，身份域不反向依赖）
 status          text NOT NULL DEFAULT 'active'  -- active 启用 / draft 草稿
+shared          boolean NOT NULL DEFAULT false   -- 作者主动分享：别人可见可选用，但仍只有作者能改
 created_at      timestamptz NOT NULL DEFAULT now()
 updated_at      timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_playbook_key (key)
@@ -1185,6 +1188,7 @@ brief             jsonb NULL      -- 5 区块长文本说明：persona/buy_logic
 source            text NOT NULL   -- preset / user / agent（agent=创建者私有）
 agent_id          bigint NULL     -- source=agent 时记创建者（无 FK）；私有归属与改删权限都看它
 status            text NOT NULL DEFAULT 'active'  -- active 启用 / draft 草稿
+shared            boolean NOT NULL DEFAULT false  -- 作者主动分享：别人可见可选用，但仍只有作者能改
 created_at / updated_at timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_role_name (name)
 INDEX ix_role_status_source (status, source)

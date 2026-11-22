@@ -55,6 +55,8 @@ class PlaybookRepositoryPort(Protocol):
 
     async def delete(self, key: str) -> None: ...
 
+    async def set_shared(self, key: str, shared: bool) -> Playbook: ...
+
 
 class ListPlaybooks:
     def __init__(self, repository: PlaybookRepositoryPort) -> None:
@@ -100,6 +102,7 @@ class GetPlaybook:
             owner_agent_id=playbook.agent_id,
             viewer_agent_id=viewer_agent_id,
             viewer_is_admin=viewer_is_admin,
+            shared=playbook.shared,
         ):
             raise PlaybookNotFound(f"打法 {key} 不存在", detail={"key": key})
         return ok(
@@ -246,6 +249,55 @@ class DeletePlaybook:
         )
 
 
+class SetPlaybookShared:
+    """分享/撤回自己的打法：只放宽「可见」，不放宽「可改」。
+
+    预设/用户打法本来就公共，分享对它们没有意义，统一 422 `strategy.share.not_private`。
+    """
+
+    def __init__(self, repository: PlaybookRepositoryPort) -> None:
+        self._repository = repository
+
+    async def execute(
+        self,
+        key: str,
+        *,
+        shared: bool,
+        actor_agent_id: int | None = None,
+        actor_is_admin: bool = False,
+    ) -> ToolResult:
+        checked_key = validate_playbook_key(key)
+        existing = await self._repository.get(checked_key)
+        if existing is None or not is_visible(
+            source=existing.source,
+            owner_agent_id=existing.agent_id,
+            viewer_agent_id=actor_agent_id,
+            viewer_is_admin=actor_is_admin,
+            shared=existing.shared,
+        ):
+            raise PlaybookNotFound(f"打法 {key} 不存在", detail={"key": checked_key})
+        if existing.source != "agent":
+            raise InvalidArgument(
+                f"打法 {existing.key} 是 {existing.source} 来源，本来就对所有人可见，无需分享",
+                code="strategy.share.not_private",
+                detail={"key": existing.key, "source": existing.source},
+            )
+        if not actor_is_admin and existing.agent_id != actor_agent_id:
+            raise Forbidden(
+                "只能分享自己生成的打法（别人分享出来的打法你只能看）",
+                detail={"key": existing.key, "source": existing.source},
+            )
+        changed = existing.shared != shared
+        playbook = (
+            await self._repository.set_shared(existing.key, shared) if changed else existing
+        )
+        return ok(
+            {"playbook": playbook.to_payload(), "changed": changed},
+            evidence=EVIDENCE,
+            as_of=datetime.now(UTC),
+        )
+
+
 def _clean_description(value: Any) -> str | None:
     if value is None:
         return None
@@ -260,5 +312,6 @@ __all__ = [
     "GetPlaybook",
     "ListPlaybooks",
     "PlaybookRepositoryPort",
+    "SetPlaybookShared",
     "UpdatePlaybook",
 ]

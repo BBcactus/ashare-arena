@@ -297,8 +297,19 @@ export const ENTRY_STATUS_LABEL: Record<EntryState, string> = {
 export const STRATEGY_SOURCE_LABEL: Record<StrategySource, string> = {
   preset: "预设",
   user: "公共",
-  agent: "我的",
+  agent: "Agent",
 };
+
+/**
+ * `source=agent` 的行可能是别人的（作者分享了）：来源列光看 source 分不出来，
+ * 得拿 `agent_id` 跟当前 agent 比。
+ */
+export const STRATEGY_AGENT_MINE_LABEL = "我的";
+export const STRATEGY_AGENT_OTHERS_LABEL = "他人";
+
+/** 共享状态：分享放宽「可见」，不放宽「可改」，所以别人的分享条目是只读的。 */
+export const SHARED_BADGE = "已共享";
+export const PRIVATE_BADGE = "私有";
 
 export const STRATEGY_STATUS_LABEL: Record<StrategyStatus, string> = {
   active: "启用",

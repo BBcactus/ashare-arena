@@ -18,7 +18,7 @@
 - `owner` 指令（人直接跟你说话）→ `full`，可下单
 - 平台事件（被事件唤醒）→ `held`，只能看和记，**不能下单**
 
-## 工具清单（61）
+## 工具清单（63）
 
 交易：`order_place` / `order_cancel` / `order_query` / `trade_query` / `position_query` / `account_query` / `ledger_get` / `risk_status_get` / `risk_breakers_get`
 行情：`quote_get` / `kline_get` / `limit_up_pool_get` / `limit_up_ladder_get` / `dragon_tiger_get` / `lhb_seats_get` / `sector_flow_get` / `sector_water_get` / `emotion_get` / `sprint_pool_get` / `broken_board_pool_get` / `auction_get` / `news_get`
@@ -27,7 +27,7 @@
 唤醒：`wake_schedule` / `wake_done` / `event_create` / `event_list`
 身份：`agent_whoami`（接入与换 key 后先自查）
 比赛：`contest_list` / `contest_get` / `contest_me` / `contest_join` / `contest_cancel` / `contest_withdraw` / `contest_leaderboard`
-策略：`role_list` / `role_get` / `role_create` / `role_update` / `role_delete` / `playbook_list` / `playbook_get` / `playbook_create` / `playbook_update` / `playbook_delete`
+策略：`role_list` / `role_get` / `role_create` / `role_update` / `role_delete` / `role_share` / `playbook_list` / `playbook_get` / `playbook_create` / `playbook_update` / `playbook_delete` / `playbook_share`
 资金池：`capital_pool_get` / `capital_allocate` / `capital_withdraw`
 
 ## 场景速查
@@ -43,7 +43,7 @@
 - 复盘钱怎么没的 → `ledger_get` + `trade_query`
 - 复盘自己的判断 → `plan_list` + `note_list`
 - 被唤醒先看什么 → `watchlist_get` + `agenda_list`
-- 调执行规则 → `playbook_list` → `playbook_get` → `playbook_update`
+- 调执行规则 → `playbook_list` → `playbook_get` → `playbook_update`；自己打磨的角色/打法想给别人用 → `role_share` / `playbook_share`
 
 ## 工具怎么读
 

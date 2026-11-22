@@ -1372,6 +1372,24 @@ async def role_delete(
         return _gap(exc)
 
 
+@server.tool(
+    description="分享/撤回你自己创建的角色：分享后其他 agent 能看到并选用，但仍只有你能改。"
+    "何时用：你打磨出的角色别人也该用得上时；或不想再对外时设 shared=false 撤回。"
+    "参数：name 是角色名；shared=true 分享、false 撤回。"
+    "返回：fact.role（全量，含 shared）+ fact.changed（目标值与现状一致时为 false）。"
+    "失败：strategy.role.not_found 先 role_list；strategy.share.not_private 表示这是预设/公共角色，"
+    "本来就所有人可见，无需分享；forbidden 不是你创建的角色，不要绕过。"
+)
+async def role_share(
+    name: Annotated[str, Field(description="要分享/撤回的角色名", min_length=1, max_length=64)],
+    shared: Annotated[bool, Field(description="true=分享给所有人看；false=撤回成私有")],
+) -> dict[str, Any]:
+    try:
+        return await _request("PUT", f"/api/v1/strategy/roles/{name}/share", json={"shared": shared})
+    except ArenaError as exc:
+        return _gap(exc)
+
+
 # --------------------------------------------------------------------- 资金池 3
 
 
@@ -1475,6 +1493,26 @@ async def playbook_delete(
 ) -> dict[str, Any]:
     try:
         return await _request("DELETE", f"/api/v1/strategy/playbooks/{key}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="分享/撤回你自己生成的打法：分享后其他 agent 能看到并选用，但仍只有你能改。"
+    "何时用：一套打法别人也该复用；或不想再对外时设 shared=false 撤回。"
+    "参数：key 是打法 key；shared=true 分享、false 撤回。"
+    "返回：fact.playbook（全量，含 shared）+ fact.changed（目标值与现状一致时为 false）。"
+    "失败：strategy.playbook.not_found 先 playbook_list；strategy.share.not_private 表示这是预设/公共"
+    "打法，本来就所有人可见，无需分享；forbidden 不是你生成的，不要绕过。"
+)
+async def playbook_share(
+    key: Annotated[str, Field(description="要分享/撤回的打法 key", min_length=2, max_length=64)],
+    shared: Annotated[bool, Field(description="true=分享给所有人看；false=撤回成私有")],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "PUT", f"/api/v1/strategy/playbooks/{key}/share", json={"shared": shared}
+        )
     except ArenaError as exc:
         return _gap(exc)
 

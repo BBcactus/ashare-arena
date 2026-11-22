@@ -32,6 +32,7 @@ def _to_playbook(row: PlaybookRow) -> Playbook:
         source=row.source,
         agent_id=row.agent_id,
         status=row.status,
+        shared=bool(row.shared),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -51,6 +52,7 @@ def _to_role(row: RoleRow) -> Role:
         source=row.source,
         agent_id=row.agent_id,
         status=row.status,
+        shared=bool(row.shared),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -74,10 +76,12 @@ class SqlPlaybookRepository:
         if source is not None:
             stmt = stmt.where(PlaybookRow.source == source)
         if not include_private:
-            # 公开条目 + 调用者自己生成的私有条目；未识别调用者时只剩公开条目。
+            # 公开条目 + 作者主动分享的条目 + 调用者自己生成的私有条目；
+            # 未识别调用者时只剩公开与已分享的条目。
             stmt = stmt.where(
                 or_(
                     PlaybookRow.source != "agent",
+                    PlaybookRow.shared.is_(True),
                     PlaybookRow.agent_id == visible_to_agent_id,
                 )
             )
@@ -98,6 +102,7 @@ class SqlPlaybookRepository:
             source=playbook.source,
             agent_id=playbook.agent_id,
             status=playbook.status,
+            shared=playbook.shared,
         )
         self._session.add(row)
         try:
@@ -147,6 +152,18 @@ class SqlPlaybookRepository:
         await self._session.delete(row)
         await self._session.commit()
 
+    async def set_shared(self, key: str, shared: bool) -> Playbook:
+        """只改 `shared`，不碰 version：分享开关不是模板演进。"""
+        row = await self._session.scalar(
+            select(PlaybookRow).where(PlaybookRow.key == key).with_for_update()
+        )
+        if row is None:
+            raise PlaybookNotFound(f"打法 {key} 已不存在", detail={"key": key})
+        row.shared = shared
+        await self._session.commit()
+        await self._session.refresh(row)
+        return _to_playbook(row)
+
 
 class SqlRoleRepository:
     def __init__(self, session: AsyncSession) -> None:
@@ -167,7 +184,11 @@ class SqlRoleRepository:
             stmt = stmt.where(RoleRow.source == source)
         if not include_private:
             stmt = stmt.where(
-                or_(RoleRow.source != "agent", RoleRow.agent_id == visible_to_agent_id)
+                or_(
+                    RoleRow.source != "agent",
+                    RoleRow.shared.is_(True),
+                    RoleRow.agent_id == visible_to_agent_id,
+                )
             )
         rows = (await self._session.execute(stmt)).scalars().all()
         return [_to_role(row) for row in rows]
@@ -189,6 +210,7 @@ class SqlRoleRepository:
             source=role.source,
             agent_id=role.agent_id,
             status=role.status,
+            shared=role.shared,
         )
         self._session.add(row)
         try:
@@ -230,6 +252,18 @@ class SqlRoleRepository:
             raise RoleNotFound(f"角色 {name} 已不存在", detail={"name": name})
         await self._session.delete(row)
         await self._session.commit()
+
+    async def set_shared(self, name: str, shared: bool) -> Role:
+        """只改 `shared`：分享/撤回不影响角色本身的 mandate 与内容。"""
+        row = await self._session.scalar(
+            select(RoleRow).where(RoleRow.name == name).with_for_update()
+        )
+        if row is None:
+            raise RoleNotFound(f"角色 {name} 已不存在", detail={"name": name})
+        row.shared = shared
+        await self._session.commit()
+        await self._session.refresh(row)
+        return _to_role(row)
 
 
 __all__ = ["SqlPlaybookRepository", "SqlRoleRepository"]

@@ -379,14 +379,19 @@ def is_visible(
     owner_agent_id: int | None,
     viewer_agent_id: int | None,
     viewer_is_admin: bool = False,
+    shared: bool = False,
 ) -> bool:
-    """`source=agent` 的 Role/Playbook 是**私有**的：只有创建者和管理员看得到。
+    """`source=agent` 的 Role/Playbook 默认**私有**，作者可主动 `shared` 给所有人看。
 
     `preset` / `user` 是公共基线（owner 制定、所有人可选），不因调用者变化。
+    **分享只放宽「可见」，不放宽「可改」**：改动/删除仍只认作者本人或管理员，
+    所以「别人分享出来的条目」是只读的（见 `UpdateRole` / `DeleteRole`）。
     """
     if viewer_is_admin:
         return True
     if source != "agent":
+        return True
+    if shared:
         return True
     return owner_agent_id is not None and owner_agent_id == viewer_agent_id
 
@@ -406,6 +411,8 @@ class Playbook:
     version: int = 1
     agent_id: int | None = None
     status: str = "active"
+    #: 作者主动分享：`source=agent` 的条目对所有人可见（但只有作者能改）。
+    shared: bool = False
     id: int | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -418,7 +425,10 @@ class Playbook:
             "version": self.version,
             "description": self.description,
             "source": self.source,
+            "shared": self.shared,
             "status": self.status,
+            # 列表也要能判断「是不是我自己建的」：分享出去的行 source 仍是 agent。
+            "agent_id": self.agent_id,
         }
 
     def to_payload(self) -> dict[str, Any]:
@@ -426,7 +436,6 @@ class Playbook:
         payload.update(
             {
                 "template": self.template,
-                "agent_id": self.agent_id,
                 "created_at": self.created_at,
                 "updated_at": self.updated_at,
             }
@@ -449,6 +458,8 @@ class Role:
     source: str = "user"
     agent_id: int | None = None  # source=agent 时记创建者，决定是否私有
     status: str = "active"
+    #: 作者主动分享：`source=agent` 的条目对所有人可见（但只有作者能改）。
+    shared: bool = False
     id: int | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -467,6 +478,7 @@ class Role:
             "source": self.source,
             "agent_id": self.agent_id,
             "status": self.status,
+            "shared": self.shared,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }

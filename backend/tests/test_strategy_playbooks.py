@@ -52,6 +52,7 @@ class FakePlaybookRepository:
             and (
                 include_private
                 or item.source != "agent"
+                or item.shared
                 or item.agent_id == visible_to_agent_id
             )
         ]
@@ -90,6 +91,12 @@ class FakePlaybookRepository:
         if index is None:
             raise PlaybookNotFound(f"打法 {key} 已不存在", detail={"key": key})
         self.items.pop(index)
+
+    async def set_shared(self, key: str, shared: bool) -> Playbook:
+        index = next(i for i, item in enumerate(self.items) if item.key == key)
+        updated = replace(self.items[index], shared=shared)
+        self.items[index] = updated
+        return updated
 
 
 def _preset_playbook(**overrides: Any) -> Playbook:

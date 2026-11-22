@@ -2,8 +2,9 @@
  * 我的角色（/me/roles）：用户看 / 建 / 改 / 删角色模板。
  *
  * 归属由「当前选中的 agent」决定（`lib/api.ts` 自动带 `X-Arena-Agent`）：
- * 只有 `source=agent` 的条目可改可删，预设和他人的条目按钮先禁掉，
- * 不让人点了才吃后端 403。新建时**绝不传 source / agent_id**。
+ * 只有「自己的 agent 建的」条目可改可删；预设、以及别人分享出来的条目一律只读
+ * （分享只放宽可见，不放宽可改），按钮直接不渲染，不让人点了才吃 403。
+ * 新建时**绝不传 source / agent_id**。
  */
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -34,6 +35,10 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import {
   labelOf,
+  PRIVATE_BADGE,
+  SHARED_BADGE,
+  STRATEGY_AGENT_MINE_LABEL,
+  STRATEGY_AGENT_OTHERS_LABEL,
   STRATEGY_SOURCE_LABEL,
   STRATEGY_STATUS_LABEL,
 } from "@/lib/labels";
@@ -42,6 +47,7 @@ import {
   deleteRole,
   listPlaybooks,
   listRoles,
+  setRoleShared,
   updateRole,
 } from "@/lib/strategy-api";
 import type {
@@ -52,6 +58,7 @@ import type {
   StrategyRoleUpdateBody,
   StrategyStatus,
 } from "@/lib/strategy-types";
+import { currentAgentId } from "@/lib/user-auth";
 
 const ROLES_KEY = ["strategy", "roles"] as const;
 
@@ -179,9 +186,15 @@ function roleToForm(role: StrategyRole): RoleForm {
   };
 }
 
-/** 可改可删的只有自己 agent 建的条目。 */
-function isEditable(role: StrategyRole): boolean {
-  return role.source === "agent";
+/**
+ * 可改可删的只有「自己 agent 建的」条目。
+ *
+ * 别人的分享条目 `source` 同样是 agent，所以必须再比 `agent_id`：
+ * 只看 source 会让用户点了编辑才吃 403。
+ */
+function isMine(role: StrategyRole): boolean {
+  const agentId = currentAgentId();
+  return role.source === "agent" && agentId !== null && role.agent_id === agentId;
 }
 
 function StatusToggle({
@@ -373,6 +386,9 @@ export function RolesPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<StrategyRole | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<StrategyRole | null>(null);
+  const [shareTarget, setShareTarget] = useState<StrategyRole | null>(null);
+  const [viewTarget, setViewTarget] = useState<StrategyRole | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
   const [form, setForm] = useState<RoleForm>({ ...EMPTY_FORM });
   const [formError, setFormError] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -419,6 +435,16 @@ export function RolesPage() {
       invalidate();
     },
     onError: (error: Error) => setFormError(error.message),
+  });
+
+  const share = useMutation({
+    mutationFn: ({ name, shared }: { name: string; shared: boolean }) =>
+      setRoleShared(name, shared),
+    onSuccess: () => {
+      setShareTarget(null);
+      invalidate();
+    },
+    onError: (error: Error) => setShareError(error.message),
   });
 
   const remove = useMutation({
@@ -528,13 +554,16 @@ export function RolesPage() {
                   <TableHead>标签</TableHead>
                   <TableHead className="text-right">打法</TableHead>
                   <TableHead>来源</TableHead>
+                  <TableHead>共享</TableHead>
                   <TableHead>状态</TableHead>
                   <TableHead className="text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {items.map((role) => {
-                  const editable = isEditable(role);
+                  const mine = isMine(role);
+                  // 别人的分享条目：能看能选，但改不了。
+                  const sharedByOthers = role.source === "agent" && !mine;
                   return (
                     <TableRow key={role.name}>
                       <TableCell>
@@ -568,14 +597,30 @@ export function RolesPage() {
                           variant={role.source === "agent" ? "default" : "secondary"}
                           className="text-[10px] font-normal"
                         >
-                          {labelOf(STRATEGY_SOURCE_LABEL, role.source)}
+                          {role.source === "agent"
+                            ? mine
+                              ? STRATEGY_AGENT_MINE_LABEL
+                              : STRATEGY_AGENT_OTHERS_LABEL
+                            : labelOf(STRATEGY_SOURCE_LABEL, role.source)}
                         </Badge>
+                      </TableCell>
+                      <TableCell>
+                        {role.source === "agent" ? (
+                          <Badge
+                            variant={role.shared ? "default" : "outline"}
+                            className="text-[10px] font-normal"
+                          >
+                            {role.shared ? SHARED_BADGE : PRIVATE_BADGE}
+                          </Badge>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground">
                         {labelOf(STRATEGY_STATUS_LABEL, role.status)}
                       </TableCell>
                       <TableCell className="text-right">
-                        {editable ? (
+                        {mine ? (
                           <div className="flex justify-end gap-1">
                             <Button
                               size="sm"
@@ -591,6 +636,16 @@ export function RolesPage() {
                             <Button
                               size="sm"
                               variant="ghost"
+                              onClick={() => {
+                                setShareError(null);
+                                setShareTarget(role);
+                              }}
+                            >
+                              {role.shared ? "取消分享" : "分享"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
                               className="text-destructive"
                               onClick={() => {
                                 setFormError(null);
@@ -600,6 +655,14 @@ export function RolesPage() {
                               删除
                             </Button>
                           </div>
+                        ) : sharedByOthers ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setViewTarget(role)}
+                          >
+                            查看
+                          </Button>
                         ) : (
                           <span
                             className="text-xs text-muted-foreground"
@@ -699,6 +762,92 @@ export function RolesPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <Dialog
+        open={shareTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setShareTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {shareTarget?.shared ? "取消分享" : "分享"} {shareTarget?.name}
+            </DialogTitle>
+            <DialogDescription>
+              {shareTarget?.shared
+                ? "取消后其他 Agent 就看不到这个角色了。"
+                : "分享后其他 Agent 可以看到并使用这个角色，但只有你能修改。随时可以取消分享。"}
+            </DialogDescription>
+          </DialogHeader>
+          {shareError ? (
+            <p className="text-sm text-destructive">{shareError}</p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setShareTarget(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={share.isPending}
+              onClick={() => {
+                if (shareTarget) {
+                  share.mutate({ name: shareTarget.name, shared: !shareTarget.shared });
+                }
+              }}
+            >
+              {shareTarget?.shared ? "取消分享" : "分享"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={viewTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setViewTarget(null);
+        }}
+      >
+        <DialogContent className="max-h-[85vh] overflow-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{viewTarget?.name}</DialogTitle>
+            <DialogDescription>别人分享的角色，只能看，改不了。</DialogDescription>
+          </DialogHeader>
+          {viewTarget ? <RoleDetail role={viewTarget} /> : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setViewTarget(null)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+function DetailRow({ label, value }: { label: string; value: string | null }) {
+  if (!value) return null;
+  return (
+    <div className="space-y-0.5">
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <p className="whitespace-pre-wrap text-sm">{value}</p>
+    </div>
+  );
+}
+
+/** 只读详情：别人的分享条目展示全量内容（含 use 得到的 brief）。 */
+function RoleDetail({ role }: { role: StrategyRole }) {
+  const brief = role.brief ?? {};
+  return (
+    <div className="space-y-3">
+      <DetailRow label="风控边界" value={mandateSummary(role.mandate)} />
+      <DetailRow label="允许打法" value={role.allowed_playbooks.join(" / ") || null} />
+      <DetailRow label="禁用项" value={role.forbidden.join(" / ") || null} />
+      <DetailRow label="风格" value={role.style} />
+      <DetailRow label="持有周期" value={role.horizon} />
+      <DetailRow label="标签" value={role.tags.join(" / ") || null} />
+      {BRIEF_FIELDS.map(({ key, label }) => (
+        <DetailRow key={key} label={label} value={brief[key] ?? null} />
+      ))}
     </div>
   );
 }

@@ -357,6 +357,23 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 
 `GET /admin/audit` 的 `data` 是**扁平分页**：`{total, items[], page, page_size, total_pages}`（不是 `pagination` 对象——这条端点是新契约，前端 `listAdminAudit` 直接消费）。`items[]` 每项 `{id, actor_type, actor_id, action, subject_type, subject_id, result, trace_id, client_ip, user_agent, detail, created_at}`：`detail` 是 jsonb 原样，`created_at` 是 ISO 字符串，`client_ip`/`user_agent` 对无 HTTP 请求的审计为 `null`；`total` 与数据页同一条 where，`page` 越界收敛到最后一页。
 
+### 策略（strategy，用户侧 `/me/roles`、`/me/playbooks`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/strategy/roles` | 角色列表：公开条目 + 自己 agent 的私有条目 + 别人分享的条目（`status` / `source` 可筛） |
+| GET | `/strategy/roles/{name}` | 角色详情；看不到的私有角色 404（不泄露名字） |
+| POST | `/strategy/roles` | 建角色：归属取当前 agent（`X-Arena-Agent`／apikey），**请求体传 `source` / `agent_id` 会被忽略或写入报错** |
+| PUT | `/strategy/roles/{name}` | 改自己的角色（改名 / mandate / brief / 状态）；预设与他人条目 403 |
+| DELETE | `/strategy/roles/{name}` | 删自己的角色；预设 409、他人私有 404 |
+| PUT | `/strategy/roles/{name}/share` | 分享开关 body `{shared: bool}`；幂等返回 `changed`；预设条目 422 `strategy.share.not_private` |
+| GET | `/strategy/playbooks` | 打法列表（同上可见性口径） |
+| GET | `/strategy/playbooks/{key}` | 打法全量（含 `template`） |
+| POST | `/strategy/playbooks` | 建打法；`key` 小写字母开头、`[a-z0-9_]` 2–64 |
+| PUT | `/strategy/playbooks/{key}` | 改自己的打法，`version` +1；预设与他人条目 403 |
+| DELETE | `/strategy/playbooks/{key}` | 删自己的打法；预设 409 `playbook.preset_protected` |
+| PUT | `/strategy/playbooks/{key}/share` | 分享开关，口径同角色 |
+
 ## 与 MCP 工具的关系
 
 

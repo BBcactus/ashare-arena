@@ -2,7 +2,8 @@
  * 我的打法（/me/playbooks）：用户看 / 建 / 改 / 删打法模板。
  *
  * 模板是声明式 JSON，按最小结构校验（mode / sizing_pct / stop_loss_pct）。
- * 只有 `source=agent` 的条目可改可删；预设只读。新建时不传 source / agent_id。
+ * 只有「自己 agent 建的」条目可改可删可分享；预设、以及别人分享出来的条目只读
+ * （分享只放宽可见，不放宽可改）。新建时不传 source / agent_id。
  */
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -33,6 +34,10 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import {
   labelOf,
+  PRIVATE_BADGE,
+  SHARED_BADGE,
+  STRATEGY_AGENT_MINE_LABEL,
+  STRATEGY_AGENT_OTHERS_LABEL,
   STRATEGY_SOURCE_LABEL,
   STRATEGY_STATUS_LABEL,
 } from "@/lib/labels";
@@ -41,6 +46,7 @@ import {
   deletePlaybook,
   getPlaybook,
   listPlaybooks,
+  setPlaybookShared,
   updatePlaybook,
 } from "@/lib/strategy-api";
 import type {
@@ -50,6 +56,7 @@ import type {
   StrategyPlaybookUpdateBody,
   StrategyStatus,
 } from "@/lib/strategy-types";
+import { currentAgentId } from "@/lib/user-auth";
 
 const PLAYBOOKS_KEY = ["strategy", "playbooks"] as const;
 
@@ -73,6 +80,19 @@ const EMPTY_FORM: PlaybookForm = {
   status: "active",
   template: '{\n  "mode": "daban",\n  "sizing_pct": 20,\n  "stop_loss_pct": -5\n}',
 };
+
+/**
+ * 可改可删可分享的只有「自己 agent 建的」条目。
+ *
+ * 别人的分享条目 `source` 同样是 agent，所以必须再比 `agent_id`。
+ */
+function isMine(playbook: {
+  source: string;
+  agent_id: number | null;
+}): boolean {
+  const agentId = currentAgentId();
+  return playbook.source === "agent" && agentId !== null && agentId === playbook.agent_id;
+}
 
 /** JSON 文本 → 模板对象；不合法返回错误文案（不做可视化编辑器）。 */
 function parseTemplate(text: string): Record<string, unknown> | string {
@@ -210,6 +230,10 @@ export function PlaybooksPage() {
   const [editTarget, setEditTarget] = useState<StrategyPlaybook | null>(null);
   const [deleteTarget, setDeleteTarget] =
     useState<StrategyPlaybookSummary | null>(null);
+  const [shareTarget, setShareTarget] =
+    useState<StrategyPlaybookSummary | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
+  const [viewTarget, setViewTarget] = useState<StrategyPlaybook | null>(null);
   const [form, setForm] = useState<PlaybookForm>({ ...EMPTY_FORM });
   const [formError, setFormError] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -251,6 +275,16 @@ export function PlaybooksPage() {
     onError: (error: Error) => setFormError(error.message),
   });
 
+  const share = useMutation({
+    mutationFn: ({ key, shared }: { key: string; shared: boolean }) =>
+      setPlaybookShared(key, shared),
+    onSuccess: () => {
+      setShareTarget(null);
+      invalidate();
+    },
+    onError: (error: Error) => setShareError(error.message),
+  });
+
   const remove = useMutation({
     mutationFn: (key: string) => deletePlaybook(key),
     onSuccess: () => {
@@ -269,6 +303,22 @@ export function PlaybooksPage() {
       if (!full) throw new Error("打法不存在");
       setForm(playbookToForm(full));
       setEditTarget(full);
+    } catch (error) {
+      setFormError((error as Error).message);
+    } finally {
+      setLoadingDetail(false);
+    }
+  }
+
+  /** 只读详情：别人的分享条目，全量 template 要单独取。 */
+  async function openView(playbook: StrategyPlaybookSummary) {
+    setFormError(null);
+    setLoadingDetail(true);
+    try {
+      const result = await getPlaybook(playbook.key);
+      const full = result.fact?.playbook;
+      if (!full) throw new Error("打法不存在");
+      setViewTarget(full);
     } catch (error) {
       setFormError((error as Error).message);
     } finally {
@@ -378,13 +428,15 @@ export function PlaybooksPage() {
                   <TableHead>名称</TableHead>
                   <TableHead className="text-right">版本</TableHead>
                   <TableHead>来源</TableHead>
+                  <TableHead>共享</TableHead>
                   <TableHead>状态</TableHead>
                   <TableHead className="text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {items.map((playbook) => {
-                  const editable = playbook.source === "agent";
+                  const mine = isMine(playbook);
+                  const sharedByOthers = playbook.source === "agent" && !mine;
                   return (
                     <TableRow key={playbook.key}>
                       <TableCell className="font-mono text-xs">
@@ -403,17 +455,33 @@ export function PlaybooksPage() {
                       </TableCell>
                       <TableCell>
                         <Badge
-                          variant={editable ? "default" : "secondary"}
+                          variant={mine ? "default" : "secondary"}
                           className="text-[10px] font-normal"
                         >
-                          {labelOf(STRATEGY_SOURCE_LABEL, playbook.source)}
+                          {playbook.source === "agent"
+                            ? mine
+                              ? STRATEGY_AGENT_MINE_LABEL
+                              : STRATEGY_AGENT_OTHERS_LABEL
+                            : labelOf(STRATEGY_SOURCE_LABEL, playbook.source)}
                         </Badge>
+                      </TableCell>
+                      <TableCell>
+                        {playbook.source === "agent" ? (
+                          <Badge
+                            variant={playbook.shared ? "default" : "outline"}
+                            className="text-[10px] font-normal"
+                          >
+                            {playbook.shared ? SHARED_BADGE : PRIVATE_BADGE}
+                          </Badge>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground">
                         {labelOf(STRATEGY_STATUS_LABEL, playbook.status)}
                       </TableCell>
                       <TableCell className="text-right">
-                        {editable ? (
+                        {mine ? (
                           <div className="flex justify-end gap-1">
                             <Button
                               size="sm"
@@ -422,6 +490,16 @@ export function PlaybooksPage() {
                               onClick={() => void openEdit(playbook)}
                             >
                               编辑
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => {
+                                setShareError(null);
+                                setShareTarget(playbook);
+                              }}
+                            >
+                              {playbook.shared ? "取消分享" : "分享"}
                             </Button>
                             <Button
                               size="sm"
@@ -435,6 +513,15 @@ export function PlaybooksPage() {
                               删除
                             </Button>
                           </div>
+                        ) : sharedByOthers ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={loadingDetail}
+                            onClick={() => void openView(playbook)}
+                          >
+                            查看
+                          </Button>
                         ) : (
                           <span
                             className="text-xs text-muted-foreground"
@@ -532,6 +619,82 @@ export function PlaybooksPage() {
               }}
             >
               删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={shareTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setShareTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {shareTarget?.shared ? "取消分享" : "分享"} {shareTarget?.name}
+            </DialogTitle>
+            <DialogDescription>
+              {shareTarget?.shared
+                ? "取消后其他 Agent 就看不到这个打法了。"
+                : "分享后其他 Agent 可以看到并使用这个打法，但只有你能修改。随时可以取消分享。"}
+            </DialogDescription>
+          </DialogHeader>
+          {shareError ? (
+            <p className="text-sm text-destructive">{shareError}</p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setShareTarget(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={share.isPending}
+              onClick={() => {
+                if (shareTarget) {
+                  share.mutate({
+                    key: shareTarget.key,
+                    shared: !shareTarget.shared,
+                  });
+                }
+              }}
+            >
+              {shareTarget?.shared ? "取消分享" : "分享"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={viewTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setViewTarget(null);
+        }}
+      >
+        <DialogContent className="max-h-[85vh] overflow-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{viewTarget?.name}</DialogTitle>
+            <DialogDescription>别人分享的打法，只能看，改不了。</DialogDescription>
+          </DialogHeader>
+          {viewTarget ? (
+            <div className="space-y-3">
+              <div className="space-y-0.5">
+                <p className="text-xs text-muted-foreground">描述</p>
+                <p className="whitespace-pre-wrap text-sm">
+                  {viewTarget.description ?? "—"}
+                </p>
+              </div>
+              <div className="space-y-0.5">
+                <p className="text-xs text-muted-foreground">模板</p>
+                <pre className="overflow-auto rounded-md bg-muted p-3 text-xs">
+                  {JSON.stringify(viewTarget.template, null, 2)}
+                </pre>
+              </div>
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setViewTarget(null)}>
+              关闭
             </Button>
           </DialogFooter>
         </DialogContent>

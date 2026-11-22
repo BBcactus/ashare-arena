@@ -120,9 +120,11 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "strategy.role.create": "新建角色",
     "strategy.role.update": "修改角色",
     "strategy.role.delete": "删除角色",
+    "strategy.role.share": "分享/撤回角色",
     "strategy.playbook.create": "新建打法",
     "strategy.playbook.update": "修改打法",
     "strategy.playbook.delete": "删除打法",
+    "strategy.playbook.share": "分享/撤回打法",
     # ---- 系统 ----
     "system.kill_switch": "人工拨动熔断开关",
 }

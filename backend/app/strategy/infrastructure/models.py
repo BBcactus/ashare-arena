@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Index, Integer, UniqueConstraint, func, text
+from sqlalchemy import Boolean, Index, Integer, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -36,6 +36,8 @@ class PlaybookRow(Base):
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
     agent_id: Mapped[int | None] = mapped_column(ID)
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    #: 作者主动分享：source=agent 的行对所有人可见（仍只有作者能改）。预设/用户行恒为 false。
+    shared: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
@@ -70,6 +72,8 @@ class RoleRow(Base):
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
     agent_id: Mapped[int | None] = mapped_column(ID)  # source=agent 时记创建者（私有归属）
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    #: 作者主动分享：source=agent 的行对所有人可见（仍只有作者能改）。预设/用户行恒为 false。
+    shared: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()

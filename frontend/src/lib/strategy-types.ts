@@ -37,6 +37,8 @@ export interface StrategyRole {
   brief: StrategyBrief | null;
   source: StrategySource;
   agent_id: number | null;
+  /** 作者主动分享：别人也能看到并选用，但仍只有作者能改。 */
+  shared: boolean;
   status: StrategyStatus;
   created_at: string | null;
   updated_at: string | null;
@@ -50,12 +52,13 @@ export interface StrategyPlaybookSummary {
   version: number;
   description: string | null;
   source: StrategySource;
+  agent_id: number | null;
+  shared: boolean;
   status: StrategyStatus;
 }
 
 export interface StrategyPlaybook extends StrategyPlaybookSummary {
   template: Record<string, unknown>;
-  agent_id: number | null;
   created_at: string | null;
   updated_at: string | null;
 }

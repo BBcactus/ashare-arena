@@ -49,6 +49,7 @@ class FakeRoleRepository:
             and (
                 include_private
                 or item.source != "agent"
+                or item.shared
                 or item.agent_id == visible_to_agent_id
             )
         ]
@@ -68,6 +69,12 @@ class FakeRoleRepository:
 
     async def delete(self, name: str) -> None:
         self.items = [item for item in self.items if item.name != name]
+
+    async def set_shared(self, name: str, shared: bool) -> Role:
+        index = next(i for i, item in enumerate(self.items) if item.name == name)
+        updated = replace(self.items[index], shared=shared)
+        self.items[index] = updated
+        return updated
 
 
 def _preset_role(**overrides: Any) -> Role:

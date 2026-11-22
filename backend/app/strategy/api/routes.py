@@ -34,6 +34,7 @@ from app.strategy.application.playbooks import (
     DeletePlaybook,
     GetPlaybook,
     ListPlaybooks,
+    SetPlaybookShared,
     UpdatePlaybook,
 )
 from app.strategy.application.roles import (
@@ -41,6 +42,7 @@ from app.strategy.application.roles import (
     DeleteRole,
     GetRole,
     ListRoles,
+    SetRoleShared,
     UpdateRole,
 )
 from app.strategy.infrastructure.mandate_defaults import SqlMandateDefaults
@@ -178,6 +180,12 @@ class RoleUpdateBody(BaseModel):
         None, description="整组替换；传 [] 清空。不传则保留原值"
     )
     status: str | None = Field(None, description="active / draft")
+
+
+class ShareBody(BaseModel):
+    """分享开关：`source=agent` 的条目才可分享；预设/用户条目本来就公共（422）。"""
+
+    shared: bool
 
 
 def _provided(body: BaseModel, field: str) -> bool:
@@ -323,6 +331,35 @@ async def delete_playbook(session: _SessionDep, actor: _ActorDep, key: _KeyPath)
     return api_ok(result.to_dict())
 
 
+@router.put("/playbooks/{key}/share")
+async def share_playbook(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: ShareBody,
+    key: _KeyPath,
+):
+    """分享/撤回自己的打法。分享后别人能看到并选用，但仍只有作者能改。
+
+    幂等：目标值与现状一致时返回 `changed=false`，不重复写审计动作之外的状态。
+    """
+    result = await SetPlaybookShared(SqlPlaybookRepository(session)).execute(
+        key,
+        shared=body.shared,
+        actor_agent_id=actor.agent_id,
+        actor_is_admin=actor.is_admin,
+    )
+    await _audit(
+        session,
+        actor,
+        action="strategy.playbook.share",
+        subject_type="playbook",
+        subject_id=key,
+        detail={"shared": body.shared, "changed": bool((result.fact or {}).get("changed"))},
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
 # ------------------------------------------------------------------ Role
 
 
@@ -445,6 +482,32 @@ async def delete_role(session: _SessionDep, actor: _ActorDep, name: _NamePath):
         subject_type="role",
         subject_id=name,
         detail={},
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.put("/roles/{name}/share")
+async def share_role(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: ShareBody,
+    name: _NamePath,
+):
+    """分享/撤回自己的角色。分享后别人能看到并选用，但仍只有作者能改。"""
+    result = await SetRoleShared(SqlRoleRepository(session)).execute(
+        name,
+        shared=body.shared,
+        actor_agent_id=actor.agent_id,
+        actor_is_admin=actor.is_admin,
+    )
+    await _audit(
+        session,
+        actor,
+        action="strategy.role.share",
+        subject_type="role",
+        subject_id=name,
+        detail={"shared": body.shared, "changed": bool((result.fact or {}).get("changed"))},
     )
     await session.commit()
     return api_ok(result.to_dict())
