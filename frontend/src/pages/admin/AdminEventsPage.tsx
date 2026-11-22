@@ -36,6 +36,13 @@ import {
 } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import {
   Table,
   TableBody,
   TableCell,
@@ -48,7 +55,9 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   discardAdminDeadLetter,
   getAdminEvent,
+  getAdminEventSubscription,
   listAdminDeadLetters,
+  listAdminEventSubscriptions,
   listAdminEvents,
   publishAdminEvent,
   replayAdminEvent,
@@ -56,6 +65,7 @@ import {
   type AdminDeadLetterRow,
   type AdminEventDelivery,
   type AdminEventQuery,
+  type AdminEventSubscriptionQuery,
   type AdminPublishEventInput,
   type AdminWake,
 } from "@/lib/admin-api";
@@ -102,20 +112,27 @@ function toIso(value: string): string | undefined {
   return value ? new Date(value).toISOString() : undefined;
 }
 
+type EventsTabKey = "events" | "dlq" | "subscriptions";
+
 export function AdminEventsPage() {
-  const [tab, setTab] = useState<"events" | "dlq">("events");
+  const [tab, setTab] = useState<EventsTabKey>("events");
   const [publishing, setPublishing] = useState(false);
+  // 从事件详情跳过来时带上的类型过滤（「谁订阅了 market.limit_up」）
+  const [subscriptionType, setSubscriptionType] = useState<string | null>(null);
+
+  const inspectSubscribers = (eventType: string) => {
+    setSubscriptionType(eventType);
+    setTab("subscriptions");
+  };
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Tabs
-          value={tab}
-          onValueChange={(value) => setTab(value as "events" | "dlq")}
-        >
+        <Tabs value={tab} onValueChange={(value) => setTab(value as EventsTabKey)}>
           <TabsList>
             <TabsTrigger value="events">事件</TabsTrigger>
             <TabsTrigger value="dlq">死信</TabsTrigger>
+            <TabsTrigger value="subscriptions">订阅</TabsTrigger>
           </TabsList>
         </Tabs>
         <Button size="sm" onClick={() => setPublishing(true)}>
@@ -124,7 +141,16 @@ export function AdminEventsPage() {
         </Button>
       </div>
 
-      {tab === "events" ? <EventsTab /> : <DeadLettersTab />}
+      {tab === "events" ? (
+        <EventsTab onInspectSubscribers={inspectSubscribers} />
+      ) : tab === "dlq" ? (
+        <DeadLettersTab />
+      ) : (
+        <SubscriptionsTab
+          eventType={subscriptionType}
+          onEventTypeChange={setSubscriptionType}
+        />
+      )}
       <PublishDialog open={publishing} onOpenChange={setPublishing} />
     </div>
   );
@@ -132,7 +158,11 @@ export function AdminEventsPage() {
 
 /* ---------------------------------- 事件检索 --------------------------------- */
 
-function EventsTab() {
+function EventsTab({
+  onInspectSubscribers,
+}: {
+  onInspectSubscribers: (eventType: string) => void;
+}) {
   const [filters, setFilters] = useState<EventFilters>(EMPTY_FILTERS);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
@@ -308,7 +338,10 @@ function EventsTab() {
                     {expanded === row.id ? (
                       <TableRow>
                         <TableCell colSpan={7} className="bg-muted/40">
-                          <EventDetail eventId={row.id} />
+                          <EventDetail
+                            eventId={row.id}
+                            onInspectSubscribers={onInspectSubscribers}
+                          />
                         </TableCell>
                       </TableRow>
                     ) : null}
@@ -340,7 +373,13 @@ function EventsTab() {
   );
 }
 
-function EventDetail({ eventId }: { eventId: number }) {
+function EventDetail({
+  eventId,
+  onInspectSubscribers,
+}: {
+  eventId: number;
+  onInspectSubscribers: (eventType: string) => void;
+}) {
   const queryClient = useQueryClient();
   const [confirming, setConfirming] = useState(false);
   const detail = useQuery({
@@ -381,8 +420,15 @@ function EventDetail({ eventId }: { eventId: number }) {
         </span>
         <Button
           size="sm"
-          variant="outline"
+          variant="ghost"
           className="ml-auto"
+          onClick={() => onInspectSubscribers(event.type)}
+        >
+          查看订阅者
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
           onClick={() => setConfirming(true)}
         >
           <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
@@ -641,6 +687,379 @@ function DeadLettersTab() {
         </DialogContent>
       </Dialog>
     </Card>
+  );
+}
+
+/* ---------------------------------- 订阅 ---------------------------------- */
+
+const AGENT_STATUS_LABEL: Record<string, string> = {
+  active: "活跃",
+  paused: "暂停",
+  disabled: "停用",
+};
+
+/** `budget` / `where` 是自由 JSON：压成一串 `k=v`，空对象给 `—`。 */
+function formatConditions(value: Record<string, unknown>): string {
+  const entries = Object.entries(value ?? {});
+  if (entries.length === 0) return "—";
+  return entries
+    .map(([key, item]) =>
+      `${key}=${typeof item === "object" ? JSON.stringify(item) : String(item)}`
+    )
+    .join(" · ");
+}
+
+/** 通配（`market.*`）用实心 badge 区分，精确类型用描边。 */
+function SubscriptionBadge({ pattern }: { pattern: string }) {
+  return (
+    <Badge
+      variant={pattern.includes("*") ? "secondary" : "outline"}
+      className="text-[10px] font-normal"
+    >
+      {pattern}
+    </Badge>
+  );
+}
+
+function AgentStatusBadge({ status }: { status: string | null }) {
+  if (!status) return <span className="text-xs text-muted-foreground">—</span>;
+  return (
+    <Badge
+      variant={status === "active" ? "outline" : "secondary"}
+      className={cn(
+        "text-[10px] font-normal",
+        status !== "active" && "text-muted-foreground"
+      )}
+    >
+      {AGENT_STATUS_LABEL[status] ?? status}
+    </Badge>
+  );
+}
+
+function SubscriptionsTab({
+  eventType,
+  onEventTypeChange,
+}: {
+  eventType: string | null;
+  onEventTypeChange: (value: string | null) => void;
+}) {
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [hasBudget, setHasBudget] = useState(false);
+  const [selected, setSelected] = useState<number | null>(null);
+
+  const query: AdminEventSubscriptionQuery = {
+    event_type: eventType ?? undefined,
+    has_budget: hasBudget ? true : undefined,
+    page,
+    page_size: pageSize,
+  };
+
+  const subscriptions = useQuery({
+    queryKey: ["admin", "event-subscriptions", query],
+    queryFn: () => listAdminEventSubscriptions(query),
+    placeholderData: (prev) => prev,
+  });
+
+  const items = subscriptions.data?.items ?? [];
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <EventTypeSelect
+          value={eventType}
+          onChange={(value) => {
+            onEventTypeChange(value);
+            setPage(1);
+          }}
+        />
+        <Button
+          size="sm"
+          variant={hasBudget ? "secondary" : "ghost"}
+          onClick={() => {
+            setHasBudget((prev) => !prev);
+            setPage(1);
+          }}
+        >
+          有预算
+        </Button>
+      </div>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm">
+            订阅
+            {subscriptions.data ? (
+              <span className="ml-1.5 font-normal text-muted-foreground num">
+                {subscriptions.data.total}
+              </span>
+            ) : null}
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="p-0">
+          {subscriptions.isLoading ? (
+            <div className="p-4">
+              <Skeleton className="h-40 w-full" />
+            </div>
+          ) : subscriptions.error ? (
+            <p className="p-4 text-sm text-destructive">
+              {(subscriptions.error as Error).message}
+            </p>
+          ) : items.length === 0 ? (
+            <p className="p-4 text-sm text-muted-foreground">
+              {eventType || hasBudget
+                ? "没有 agent 订阅这组条件"
+                : "还没有任何 agent 配置订阅"}
+            </p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Agent</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>订阅</TableHead>
+                  <TableHead>优先级</TableHead>
+                  <TableHead>预算</TableHead>
+                  <TableHead>条件</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {items.map((row) => (
+                  <TableRow
+                    key={row.agent_id}
+                    className="cursor-pointer"
+                    onClick={() => setSelected(row.agent_id)}
+                  >
+                    <TableCell className="text-sm">
+                      {row.agent_name ?? (
+                        <span className="text-muted-foreground">
+                          #{row.agent_id}
+                        </span>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <AgentStatusBadge status={row.agent_status} />
+                    </TableCell>
+                    <TableCell>
+                      <span className="flex flex-wrap gap-1">
+                        {row.on.map((pattern) => (
+                          <SubscriptionBadge key={pattern} pattern={pattern} />
+                        ))}
+                      </span>
+                    </TableCell>
+                    <TableCell className="text-sm">
+                      {eventSeverityLabel(row.priority)}
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {formatConditions(row.budget)}
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {formatConditions(row.where)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+          {subscriptions.data ? (
+            <div className="px-4 pb-3 pt-1">
+              <Pagination
+                pagination={{
+                  page: subscriptions.data.page,
+                  page_size: subscriptions.data.page_size,
+                  total: subscriptions.data.total,
+                  total_pages: subscriptions.data.total_pages,
+                }}
+                onChange={setPage}
+                onPageSizeChange={(size) => {
+                  setPageSize(size);
+                  setPage(1);
+                }}
+              />
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      <Sheet
+        open={selected !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelected(null);
+        }}
+      >
+        <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
+          {selected !== null ? <SubscriptionDetail agentId={selected} /> : null}
+        </SheetContent>
+      </Sheet>
+    </div>
+  );
+}
+
+function SubscriptionDetail({ agentId }: { agentId: number }) {
+  const detail = useQuery({
+    queryKey: ["admin", "event-subscription", agentId],
+    queryFn: () => getAdminEventSubscription(agentId),
+  });
+
+  if (detail.isLoading) {
+    return <Skeleton className="h-40 w-full" />;
+  }
+  if (detail.error) {
+    return (
+      <p className="text-sm text-destructive">{(detail.error as Error).message}</p>
+    );
+  }
+  if (!detail.data) return null;
+
+  const subscription = detail.data;
+
+  return (
+    <div className="space-y-4">
+      <SheetHeader>
+        <SheetTitle className="flex items-center gap-2">
+          {subscription.agent_name ?? `#${subscription.agent_id}`}
+          <AgentStatusBadge status={subscription.agent_status} />
+          <span className="text-xs font-normal text-muted-foreground">
+            {eventSeverityLabel(subscription.priority)}
+          </span>
+        </SheetTitle>
+        <SheetDescription className="sr-only">
+          该 agent 的订阅与最近唤醒
+        </SheetDescription>
+      </SheetHeader>
+
+      <div className="space-y-2">
+        <p className="text-xs text-muted-foreground">覆盖 {subscription.matched_event_types.length} 个事件类型</p>
+        <div className="flex flex-wrap gap-1">
+          {subscription.matched_event_types.map((eventType) => (
+            <Badge key={eventType} variant="outline" className="text-[10px] font-normal">
+              {eventType}
+            </Badge>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 text-xs">
+        <div className="space-y-1">
+          <p className="text-muted-foreground">预算</p>
+          <p className="font-mono">{formatConditions(subscription.budget)}</p>
+        </div>
+        <div className="space-y-1">
+          <p className="text-muted-foreground">条件</p>
+          <p className="font-mono">{formatConditions(subscription.where)}</p>
+        </div>
+      </div>
+
+      {subscription.recent_wakes.length === 0 ? (
+        <p className="text-xs text-muted-foreground">还没有唤醒记录</p>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>唤醒</TableHead>
+              <TableHead>事件</TableHead>
+              <TableHead>状态</TableHead>
+              <TableHead>重试</TableHead>
+              <TableHead>入队</TableHead>
+              <TableHead>计划唤醒</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {subscription.recent_wakes.map((wake) => (
+              <TableRow key={wake.id}>
+                <TableCell className="text-sm num">#{wake.id}</TableCell>
+                <TableCell className="text-sm num">#{wake.event_id}</TableCell>
+                <TableCell>
+                  <StatusBadge status={wake.status} />
+                </TableCell>
+                <TableCell className="text-sm num">{wake.attempts}</TableCell>
+                <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                  {formatBeijingTime(wake.created_at)}
+                </TableCell>
+                <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                  {wake.run_after ? formatBeijingTime(wake.run_after) : "—"}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </div>
+  );
+}
+
+/** 事件类型单选：选项来自 `event-catalog`，前端不硬编类型全集。 */
+function EventTypeSelect({
+  value,
+  onChange,
+}: {
+  value: string | null;
+  onChange: (value: string | null) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const groups = useMemo(() => {
+    const map = new Map<string, typeof EVENT_TYPES>();
+    for (const item of EVENT_TYPES) {
+      const bucket = map.get(item.group) ?? [];
+      bucket.push(item);
+      map.set(item.group, bucket);
+    }
+    return [...map.entries()];
+  }, []);
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button size="sm" variant="outline">
+          {value ?? "全部事件类型"}
+          <ChevronDown className="ml-1 h-3.5 w-3.5" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent className="w-64 p-0" align="start">
+        <Command>
+          <CommandInput placeholder="按事件类型反查订阅者" />
+          <CommandList>
+            <CommandEmpty>没有匹配的类型</CommandEmpty>
+            {groups.map(([group, options]) => (
+              <CommandGroup key={group} heading={group}>
+                {options.map((option) => (
+                  <CommandItem
+                    key={option.type}
+                    value={option.type}
+                    onSelect={() => {
+                      onChange(option.type);
+                      setOpen(false);
+                    }}
+                  >
+                    <Check
+                      className={cn(
+                        "mr-2 h-3.5 w-3.5",
+                        value === option.type ? "opacity-100" : "opacity-0"
+                      )}
+                    />
+                    <span className="flex-1 text-xs">{option.type}</span>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            ))}
+          </CommandList>
+        </Command>
+        {value ? (
+          <div className="border-t p-2">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                onChange(null);
+                setOpen(false);
+              }}
+            >
+              全部
+            </Button>
+          </div>
+        ) : null}
+      </PopoverContent>
+    </Popover>
   );
 }
 

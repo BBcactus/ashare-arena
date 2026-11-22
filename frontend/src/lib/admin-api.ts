@@ -1346,6 +1346,71 @@ export function publishAdminEvent(input: AdminPublishEventInput) {
   );
 }
 
+// ---- 订阅查看（跨 agent 反查「谁订阅了 X」） ----
+
+/** 一条 `wake_policy`（一个 agent 一行）在后台的展示形态。 */
+export interface AdminEventSubscriptionRow {
+  agent_id: number;
+  /** `agent` 行已不存在（软删残留）时为 null——不拿 id 冒充名字。 */
+  agent_name: string | null;
+  agent_status: string | null;
+  /** 订阅的事件类型，可能含 `market.*` 这样的通配。 */
+  on: string[];
+  priority: number;
+  budget: Record<string, unknown>;
+  where: Record<string, unknown>;
+  /** 三态：`true` 已按事件类型过滤、`null` 没传类型。不给 `false`。 */
+  subscribed_to_event_type: boolean | null;
+}
+
+export interface AdminEventSubscriptionPage {
+  total: number;
+  items: AdminEventSubscriptionRow[];
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface AdminEventSubscriptionQuery {
+  /** 只返回会命中该类型的订阅（通配 `market.*` 同样命中）。 */
+  event_type?: string;
+  /** 只看配了注意力预算的订阅。 */
+  has_budget?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
+export interface AdminEventSubscriptionDetail
+  extends Omit<AdminEventSubscriptionRow, "subscribed_to_event_type"> {
+  /** `on` 里的通配展开成注册表里真实存在的类型。 */
+  matched_event_types: string[];
+  /** 该 agent 最近 10 条唤醒项，按 id 倒序。 */
+  recent_wakes: AdminWake[];
+}
+
+export function listAdminEventSubscriptions(
+  query: AdminEventSubscriptionQuery = {}
+) {
+  const search = new URLSearchParams();
+  if (query.event_type) search.set("event_type", query.event_type);
+  if (query.has_budget !== undefined) {
+    search.set("has_budget", String(query.has_budget));
+  }
+  if (query.page) search.set("page", String(query.page));
+  if (query.page_size) search.set("page_size", String(query.page_size));
+  return adminRequest<AdminEventSubscriptionPage>(
+    "GET",
+    `/admin/events/subscriptions?${search.toString()}`
+  );
+}
+
+export function getAdminEventSubscription(agentId: number) {
+  return adminRequest<AdminEventSubscriptionDetail>(
+    "GET",
+    `/admin/events/subscriptions/${agentId}`
+  );
+}
+
 // ---- 任务管理（docs/admin-console.md §3.8 前半） ----
 
 export type AdminTaskKind = "daily" | "interval" | "matcher";

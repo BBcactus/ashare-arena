@@ -333,6 +333,15 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 | GET | `/config` | 配置列表（④类参数） |
 | PUT | `/config/{key}` | 改配置（owner，审计） |
 
+### 管理端事件（/admin/events，只有管理后台能读）
+
+> 页面 `/admin/events`（`frontend/src/pages/admin/AdminEventsPage.tsx`），口径见 `admin-console.md` §3.6。读走 `event:stream:read`、重放走 `event:stream:replay`、死信处置走 `event:dlq:write`；**订阅只读，没有写端点**（改 `on`/`where`/`priority`/`budget` 跳 Agent 详情）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/events/subscriptions?event_type=&has_budget=&page=&page_size=` | 跨 agent 的订阅清单（`wake_policy` 只读），`event:stream:read`。返回扁平分页 `{items[], total, page, page_size, total_pages}`，`items[]` 每项 `{agent_id, agent_name, agent_status, on[], priority, budget, where, subscribed_to_event_type}`。**传 `event_type` 只返回确实会命中它的订阅**（走 `domain/matching.py` 的 `match_subscription`，通配 `market.*` 同样命中）；`subscribed_to_event_type` 传类型时是 `true`、没传是 `null`（三态，不给 `false`）。`has_budget=true` 只看配了注意力预算的。**没有 `wake_policy` 行的 agent 不出现**（这是订阅清单不是 agent 清单）；`agent` 行已不存在的给 `agent_name: null`。未注册的类型 → 400 `event.invalid_filter` |
+| GET | `/admin/events/subscriptions/{agent_id}` | 单个 agent 的订阅详情，`event:stream:read`。返回 `{agent_id, agent_name, agent_status, on[], priority, budget, where, matched_event_types[], recent_wakes[]}`：`matched_event_types` 把 `on` 里的通配展开成 `domain/catalog.py` 注册表里真实存在的类型；`recent_wakes` 是该 agent 最近 10 条 `wake_queue`（`id` 倒序）。没有 `wake_policy` 行 → 404 `subscription.not_found`（`detail: {agent_id}`） |
+
 ### 审计日志（shared/audit，只有管理后台能读）
 
 > **只读**：`audit_log` 是 append-only，没有 update / delete 端点（`shared/audit/store.py` 顶部 docstring）。页面与权限口径见 `admin-console.md` §3.7 / §四。

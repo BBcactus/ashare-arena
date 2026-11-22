@@ -252,7 +252,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 重放 | `POST /admin/events/{id}/replay` → 重新入队，**沿用原 dedupe_key 幂等**，写审计 |
 | 死信队列 | DLQ 列表 / 重投 / 标记丢弃（丢弃必须 reason） |
 | 手动发事件 | 仅 P0/P1，schema 校验 + 二次确认；`origin=admin:<id>`，60s 内不回灌给同 agent（防自激） |
-| 订阅查看 | 各 agent 的 wake_policy 只读，修改跳转 Agent 详情 ❌ 下一片 |
+| 订阅查看 | 各 agent 的 `wake_policy` 只读（跨 agent 反查「谁订阅了 X」），修改跳转 Agent 详情 ✅ |
 
 - **事件 payload 只当数据不当指令**（`security.md` §六），后台渲染一律转义。
 
@@ -263,7 +263,18 @@ POST /api/v1/admin/auth/login  {username, password}
 > - **DLQ 丢弃端点不在 §四原表里**：原表只列了列表与重投，§3.6 却要求「标记丢弃且必须 reason」。丢弃必须落审计（`event.dlq_discard`，reason 进 detail），否则「这条为什么没投」无从回答；权限复用 `event:dlq:write`（丢弃与重投同属「对死信做决定」）。
 > - **agent 过滤走 `wake_queue` 而不是事件 subject**：`agent` 问的是「投给谁了」，用 `event.id IN (SELECT event_id FROM wake_queue WHERE agent_id=?)` 子查询实现，不对 `event` 做 join（join 会让一条事件按唤醒项数重复出现）。
 > - **手动发事件只放行 P0/P1**：P2 是「合并后再唤醒」的噪音级事件，人工制造它没有意义；`body.origin` 被忽略并强制 `admin:{admin_user.id}`，否则后台事件能冒充 `rule` / `agent:{id}`，回灌防护与审计口径同时失真。发布后仍走 `PublishEvent` 的类型注册 / 预算 / 合并 / 回灌全流程。
-> - **未做**：订阅查看（`wake_policy` 只读列表，跳 Agent 详情）留到下一片。
+> - **未做**：订阅的**写**入口（改 `on` / `where` / `priority` / `budget` 仍跳 Agent 详情，本片只做只读）。
+
+> **已落地（2026-11-22，订阅查看 / 跨 agent 反查）**：`/admin/events` 的「订阅」tab + `GET /api/v1/admin/events/subscriptions`、`GET /api/v1/admin/events/subscriptions/{agent_id}`（`backend/app/shared/events/application/admin.py` 的 `ListSubscriptions` / `GetSubscription`、`domain/matching.py` 的 `subscription_covers` / `expand_patterns`、`infrastructure/directory.py` 的 `SqlAgentDirectory`、`frontend/src/pages/admin/AdminEventsPage.tsx` 的 `SubscriptionsTab`）。**不加权限点（复用 `event:stream:read`）、不加迁移**。
+>
+> - **`event_type` 过滤必须走 `match_subscription`，不能落成 SQL 精确匹配**：`wake_policy.on` 支持 `market.*` 通配，`on @> '["market.limit_up"]'` 会把通配订阅漏掉——排查「这条事件为什么没唤醒任何人」时给出「没人订阅」是最坏的错误答案。`subscription_covers(policy, event_type)` 构造一条只含类型的探针事件交给同一份算法，通配规则只有 `domain/matching.py` 一处。
+> - **探针刻意抹掉 `where`**：`where` 的条件要落在**具体事件的 payload** 上（`change_pct >= 9.5` 之类），清单页只有「类型」没有「那条事件」。抹掉 `where` 意味着带条件的订阅照样出现在清单里、条件原样随行返回，由管理员自己判断；**不抹掉就会让这类订阅静默消失**，比多显示一行危险得多。定向 / 回灌防护靠探针的空 payload 与 `admin:subscription-probe` origin 恒为 False。
+> - **这是订阅清单，不是 agent 清单**：没有 `wake_policy` 行的 agent 不出现——「没配过订阅」和「配了空列表」是两件事，混在一起会让管理员去追一个根本不存在的 agent。详情端点则对没有 `wake_policy` 行的 agent 回 **404 `subscription.not_found`**，因为「这个 agent 没配订阅」和「没这个 agent」必须分得开。
+> - **`subscribed_to_event_type` 是三态**：传了 `event_type` 是 `true`、没传是 `null`。**不编 `false`**——那会把「没筛选」显示成「不订阅」。
+> - **`agent_name` 可以为 `null`**：`agent` 行已不存在（软删残留）时不给 id 冒充名字，也不逐行 `session.get`（一页一次 `IN (...)` 批量查，避免每页 50 行放大成 51 次往返）。
+> - **`matched_event_types` 在后端展开**：`market.*` 覆盖哪些类型只有 `domain/catalog.py` 的 `EVENT_SEVERITY` 知道，展开后前端不用硬编 46 个类型；前端的事件类型下拉直接复用 `lib/event-catalog.ts` 的 `EVENT_TYPES` 镜像。
+> - **事件详情里的「查看订阅者」**：切到订阅 tab 并带上该事件类型做过滤，把「这条事件投给了谁」和「谁订阅了这类事件」连成一条路径。
+> - 真库只读实测（2026-11-22，`ListSubscriptions` / `GetSubscription` 直连真库跑一遍）：`wake_policy` **48 行**，`agent` 表只有 **4 行**（`awu` / `awu-alpha` / `awu-beta` / `smoke-tmp-25431-renamed`），所以 **44 行的 `agent_name` 为 `null`**（显示成 `#<id>`）——软删残留的极端样本，正好验证了「不拿 id 冒充名字」这条口径。`on` 里普遍含 `schedule.*` / `market.*` / `risk.*` 三条通配，传 `event_type=market.limit_up` → **48 条全命中**；若落成 SQL 精确匹配会是 **0 条**，这就是「必须走 `match_subscription`」的实证。`GetSubscription(agent_id=2)` 展开出 **28** 个类型、`recent_wakes` 10 条且 id 倒序（64…45）。
 
 ### 3.7 审计日志（audit）
 

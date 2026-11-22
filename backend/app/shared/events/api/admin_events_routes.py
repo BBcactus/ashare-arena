@@ -23,14 +23,17 @@ from app.shared.events.api.routes import PublishEventBody
 from app.shared.events.application.admin import (
     DiscardDeadLetter,
     GetAdminEvent,
+    GetSubscription,
     ListAdminEvents,
     ListDeadLetters,
+    ListSubscriptions,
     PublishAdminEvent,
     ReplayEvent,
     RequeueDeadLetter,
 )
 from app.shared.events.domain.catalog import is_registered
 from app.shared.events.domain.models import Severity
+from app.shared.events.infrastructure.directory import SqlAgentDirectory
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
@@ -219,6 +222,53 @@ async def admin_list_events(
         page_size=page_size,
     )
     return api_ok(paged)
+
+
+@router.get("/subscriptions")
+async def admin_list_event_subscriptions(
+    _admin: _EventReadDep,
+    session: _SessionDep,
+    event_type: str | None = None,
+    has_budget: Annotated[bool | None, Query()] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
+):
+    """跨 agent 的订阅清单（`wake_policy` 只读），按事件类型反查订阅者。
+
+    回答的是「**谁**订阅了 `market.limit_up`」——单个 agent 的订阅在 Agent 详情里，
+    这里补的是反过来那一半。
+
+    - `event_type` 命中判定走 `domain/matching.py`（通配 `market.*` 同样命中），
+      **不在 SQL 里做 `on @> '["x"]'` 精确匹配**——那样会把通配订阅漏掉；
+      传了就是 `subscribed_to_event_type: true`，没传是 `null`（不编 `false`）。
+    - `has_budget`：只看配了注意力预算（`budget` 非空）的订阅。
+    - **没有 `wake_policy` 行的 agent 不出现**：这是订阅清单，不是 agent 清单。
+    - `agent` 行已不存在的（软删残留）给 `agent_name: null`，不拿 id 冒充名字。
+    """
+    raw = _text(event_type)
+    if raw is not None and not is_registered(raw):
+        # 拼错一个字母就「悄悄查出空列表」是排查最坏的失败模式
+        raise _bad_filter(f"未注册的事件类型：{raw}", types=[raw])
+    paged = await ListSubscriptions(_store(session), SqlAgentDirectory(session)).execute(
+        event_type=raw, has_budget=has_budget, page=page, page_size=page_size
+    )
+    return api_ok(paged)
+
+
+@router.get("/subscriptions/{agent_id}")
+async def admin_get_event_subscription(
+    agent_id: int, _admin: _EventReadDep, session: _SessionDep
+):
+    """单个 agent 的订阅详情：`on` 里的通配展开 + 最近 10 条唤醒。
+
+    `matched_event_types` 由后端展开（`market.*` 覆盖哪些类型只有注册表知道），
+    前端不硬编事件类型全集。没有 `wake_policy` 行 → 404 `subscription.not_found`：
+    「这个 agent 没配订阅」要和「没这个 agent」分得开。
+    """
+    result = await GetSubscription(_store(session), SqlAgentDirectory(session)).execute(
+        agent_id=agent_id
+    )
+    return api_ok(result)
 
 
 @router.get("/{event_id}")

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
@@ -16,6 +17,28 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakePolicyRecord,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class AgentSummary:
+    """订阅清单要展示的 agent 身份（只读快照，不碰 identity 的领域模型）。"""
+
+    agent_id: int
+    name: str
+    status: str
+
+
+class AgentDirectoryPort(Protocol):
+    """按 agent_id 批量取身份（identity 领域提供，事件域只读）。
+
+    只给后台「跨 agent 看订阅」用：`wake_policy.agent_id` 是裸 id（跨域不加 FK），
+    展示必须回到 `agent` 表取名字。**批量**是硬要求——订阅清单按页渲染，
+    逐行查库就是 N+1。
+    """
+
+    async def get_many(self, agent_ids: list[int]) -> dict[int, AgentSummary]:
+        """返回 `{agent_id: 快照}`；`agent` 行已不存在的 id 不出现在结果里。"""
+        ...
 
 
 class EventStorePort(Protocol):

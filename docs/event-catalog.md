@@ -122,3 +122,12 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 - **P0 全订**：`risk.mandate_violation`、`risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.plan_invalidated`、`system.kill_switch`、`contest.eliminated`——这些默认推给对应 agent（不受预算裁剪，超预算也投）。
 - **预算裁剪**：P1/P2 事件超每日预算时，只投 P0（见 `agent-cycle-and-arena.md` 注意力预算）。
 - **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent；agent 不能自建 `schedule.tick`、不能改自己 `wake_policy`（见 `security.md`）。
+
+### 跨 agent 查看（管理端只读）
+
+单个 agent 的订阅在 Agent 详情里看；**反过来的问题——「谁订阅了 `market.limit_up`」——走管理端订阅清单**（`GET /api/v1/admin/events/subscriptions?event_type=…`，页面 `/admin/events` 的「订阅」tab）。
+
+- **命中判定只有一份**：`domain/matching.py` 的 `subscription_covers(policy, event_type)` 构造一条只含类型的探针事件交给 `match_subscription`，**不在 SQL 里 `on @> '["x"]'`**——`wake_policy.on` 支持 `market.*` 通配，精确匹配会把通配订阅漏掉，而「这类事件没人订阅」恰恰是排查唤醒失败时最容易被信以为真的错误答案。
+- **探针抹掉 `where`**：`where` 的条件落在**具体事件的 payload** 上（`change_pct >= 9.5` 之类），清单页只有类型没有那条事件。抹掉 `where` 让带条件的订阅照样出现、条件原样返回给人判断；不抹掉就会让它们静默消失。
+- **通配展开**：详情端点的 `matched_event_types` 用 `expand_patterns` 把 `on` 里的通配展开成 `catalog.py` 的 `EVENT_SEVERITY` 键集（`market.*` 覆盖哪些类型以本文件为准），前端不硬编类型全集。
+- **清单口径**：没有 `wake_policy` 行的 agent 不出现（订阅清单 ≠ agent 清单）；`agent` 行已不存在时 `agent_name: null`。修改订阅仍跳 Agent 详情，本端点只读。

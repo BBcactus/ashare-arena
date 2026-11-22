@@ -8,15 +8,21 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
+from dataclasses import replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from app.shared.events.domain.catalog import match_type
+from app.shared.events.domain.catalog import EVENT_SEVERITY, match_type
 from app.shared.events.domain.models import EventRecord, WakePolicyRecord
 
 # 回灌防护窗口（`security.md` §四：agent 自激）
 REFLOW_GUARD_SECONDS = 60
+
+# 订阅清单的探针事件来源：既不是 `rule` 也不是 `agent:{id}`，
+# 回灌防护（`is_reflow`）因此不会误伤任何一条订阅。
+PROBE_ORIGIN = "admin:subscription-probe"
 
 
 class MatchOutcome(StrEnum):
@@ -86,3 +92,50 @@ def match_subscription(
     if is_reflow(policy, event, now):
         return MatchOutcome.REFLOW
     return MatchOutcome.MATCH
+
+
+def subscription_covers(
+    policy: WakePolicyRecord, event_type: str, *, now: datetime
+) -> bool:
+    """该订阅的 `on` 是否覆盖 `event_type`（后台「谁订阅了 X」的唯一判定）。
+
+    复用 `match_subscription`，不另写一份通配规则——`market.*` 展开成什么类型
+    只有一处能回答。两个维度刻意对不齐：
+
+    - `where` 是「这类事件里只投符合条件的那部分」，条件要落在**具体事件的 payload**
+      上；清单页只有类型、没有那条事件，所以探针把 `where` 抹掉，条件本身随订阅
+      原样返回给管理员自己判断（否则带 `where` 的订阅会被静默藏起来）。
+    - 定向 / 回灌防护同样依赖 payload 与 origin，探针的 `{}` + `PROBE_ORIGIN`
+      让它们恒为 False。
+    """
+    probe = EventRecord(
+        id=0,
+        type=event_type,
+        severity=EVENT_SEVERITY.get(event_type, 2),
+        subject_type="probe",
+        subject_id="",
+        payload={},
+        dedupe_key="",
+        origin=PROBE_ORIGIN,
+        trace_id="",
+        as_of=now,
+        created_at=now,
+    )
+    return (
+        match_subscription(replace(policy, subscribe_where={}), probe, now=now)
+        is MatchOutcome.MATCH
+    )
+
+
+def expand_patterns(patterns: Iterable[str]) -> list[str]:
+    """把订阅里的通配展开成注册表里真实存在的事件类型（保持 `catalog` 顺序）。
+
+    `market.*` 到底覆盖哪些类型只能由 `EVENT_SEVERITY` 回答，后端展开给前端看，
+    前端不硬编类型全集。
+    """
+    wanted = list(patterns)
+    return [
+        event_type
+        for event_type in EVENT_SEVERITY
+        if any(match_type(pattern, event_type) for pattern in wanted)
+    ]

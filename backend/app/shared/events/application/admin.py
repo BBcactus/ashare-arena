@@ -33,17 +33,26 @@ from app.shared.events.domain.admin import (
     ensure_manual_severity,
 )
 from app.shared.events.domain.catalog import is_registered
-from app.shared.events.domain.matching import MatchOutcome, match_subscription
+from app.shared.events.domain.matching import (
+    MatchOutcome,
+    expand_patterns,
+    match_subscription,
+    subscription_covers,
+)
 from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
     WakeItem,
+    WakePolicyRecord,
     WakeStatus,
 )
-from app.shared.events.domain.ports import EventStorePort
+from app.shared.events.domain.ports import AgentDirectoryPort, EventStorePort
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, clamp, page_meta
 from app.shared.kernel.time import now_utc
+
+# 详情页「最近唤醒」的条数：够回答「上次唤醒是什么时候、成没成」，不撑爆面板。
+RECENT_WAKE_LIMIT = 10
 
 
 class AdminEventStorePort(EventStorePort, Protocol):
@@ -459,4 +468,130 @@ class PublishAdminEvent:
             "created": receipt.created,
             "woken_agents": receipt.woken_agents,
             "skipped_agents": receipt.skipped_agents,
+        }
+
+
+# ----------------------------------------------------------------- 订阅（只读）
+
+
+def _subscription_dict(
+    policy: WakePolicyRecord,
+    *,
+    agent_name: str | None,
+    agent_status: str | None,
+    subscribed_to_event_type: bool | None = None,
+) -> dict[str, Any]:
+    """订阅行的展示形态。`subscribed_to_event_type` 三态：`True` 已按类型过滤 /
+    `None` 没传类型——**不给 `false`**，那会让「没筛选」看起来像「不订阅」。"""
+    return {
+        "agent_id": policy.agent_id,
+        "agent_name": agent_name,
+        "agent_status": agent_status,
+        "on": list(policy.subscribe_on),
+        "priority": policy.priority,
+        "budget": policy.budget,
+        "where": policy.subscribe_where,
+        "subscribed_to_event_type": subscribed_to_event_type,
+    }
+
+
+@dataclass(slots=True)
+class ListSubscriptions:
+    """跨 agent 的订阅清单；传 `event_type` 时只返回会命中它的订阅。
+
+    这是**订阅清单**，不是 agent 清单：`wake_policy` 没有行的 agent（从没配过订阅）
+    不出现——「没配」和「配了空列表」在后台是两件不同的事，混在一起会让管理员
+    去追一个根本不存在的 agent。
+
+    过滤、排序、分页都在内存里做（`wake_policy` 一个 agent 一行，量级是几十），
+    因为「是否命中某事件类型」含通配展开，SQL 表达不出来——规则只在
+    `domain/matching.py` 里有一份。
+    """
+
+    store: AdminEventStorePort
+    directory: AgentDirectoryPort
+
+    async def execute(
+        self,
+        *,
+        event_type: str | None = None,
+        has_budget: bool | None = None,
+        page: int = 1,
+        page_size: int = DEFAULT_PAGE_SIZE,
+    ) -> dict[str, Any]:
+        now = now_utc()
+        policies = await self.store.list_policies()
+        if event_type is not None:
+            policies = [
+                policy
+                for policy in policies
+                if subscription_covers(policy, event_type, now=now)
+            ]
+        if has_budget is not None:
+            policies = [policy for policy in policies if bool(policy.budget) is has_budget]
+        # 稳定顺序：`list_policies` 没保证顺序，翻页会漂
+        policies.sort(key=lambda policy: policy.agent_id)
+
+        safe_page, safe_size = clamp(page, page_size)
+        meta = page_meta(safe_page, safe_size, len(policies))
+        start = (meta["page"] - 1) * safe_size
+        paged = policies[start : start + safe_size]
+
+        # 一页一次批量查，别逐行（N+1）
+        agents = await self.directory.get_many([policy.agent_id for policy in paged])
+        items = [
+            _subscription_dict(
+                policy,
+                agent_name=agents[policy.agent_id].name
+                if policy.agent_id in agents
+                else None,
+                agent_status=agents[policy.agent_id].status
+                if policy.agent_id in agents
+                else None,
+                subscribed_to_event_type=True if event_type is not None else None,
+            )
+            for policy in paged
+        ]
+        return {"items": items, **meta}
+
+
+@dataclass(slots=True)
+class GetSubscription:
+    """单个 agent 的订阅详情 + 通配展开 + 最近唤醒。
+
+    - `matched_event_types`：`on` 里的通配展开成注册表里真实存在的类型，回答
+      「`market.*` 到底覆盖了哪些」；
+    - `recent_wakes`：该 agent 最近 `RECENT_WAKE_LIMIT` 条唤醒项（id 倒序），
+      回答「上次唤醒是什么时候、成没成」；
+    - 没有 `wake_policy` 行 → 404 `subscription.not_found`：返回空对象会把
+      「这个 agent 没配订阅」和「这个 agent 不存在」压成同一个答案。
+    """
+
+    store: AdminEventStorePort
+    directory: AgentDirectoryPort
+
+    async def execute(self, *, agent_id: int) -> dict[str, Any]:
+        policies = await self.store.list_policies(agent_ids=[agent_id])
+        policy = policies[0] if policies else None
+        if policy is None:
+            raise NotFound(
+                "该 agent 没有配置订阅",
+                code="subscription.not_found",
+                detail={"agent_id": agent_id},
+            )
+        agents = await self.directory.get_many([agent_id])
+        summary = agents.get(agent_id)
+        wakes = await self.store.list_wakes(
+            agent_id=agent_id, limit=RECENT_WAKE_LIMIT
+        )
+        return {
+            "agent_id": policy.agent_id,
+            "agent_name": summary.name if summary is not None else None,
+            "agent_status": summary.status if summary is not None else None,
+            "on": list(policy.subscribe_on),
+            "priority": policy.priority,
+            "budget": policy.budget,
+            "where": policy.subscribe_where,
+            "matched_event_types": expand_patterns(policy.subscribe_on),
+            "recent_wakes": [_wake_dict(wake) for wake in wakes],
         }
