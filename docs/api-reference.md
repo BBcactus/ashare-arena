@@ -202,7 +202,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once）；返回 `session_id/origin/access/event_type/event_payload`，listener 据此写 prompt |
 | GET | `/wakes?status=&agent_id=` | 唤醒队列查看 |
 | POST | `/agent/wake/done` | 收尾 `{session_id, outcome, summary, next_at, token_used}`（幂等） |
-| POST | `/wakes/reap` | 超时（>5min）代关 |
+| POST | `/wakes/reap` | 超时代关（`timeout_seconds`，默认 300s）+ 超租约（120s）回队 + 孤儿唤醒清理；响应 `{reaped, requeued, orphans, runs, wakes}`，`orphans` = agent 行已不存在（不是软删）的唤醒条数 |
 
 **会话权限头**：listener 唤起 agent CLI 时注入 `ARENA_SESSION={session_id}`，CLI 经 MCP / REST 调用带 `X-Arena-Session` 头。后端下单前置回查该会话 `run_record.access`：`held`（平台自动唤醒）→ `403 risk.held_session_forbidden`，撤单不拦；不带该头按 `full` 处理（前端点单、脚本）。
 

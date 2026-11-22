@@ -11,6 +11,7 @@ from typing import Protocol
 from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
+    OrphanWakes,
     RunRecord,
     WakeItem,
     WakePolicyRecord,
@@ -137,6 +138,18 @@ class EventStorePort(Protocol):
         self, *, limit: int = 50, offset: int = 0
     ) -> tuple[int, list[tuple[WakeItem, EventRecord]]]:
         """死信视图：`(总数, [(唤醒项, 事件)])`，按 attempts 降序（死得越多越靠前）。"""
+
+    async def purge_agent_wakes(self, agent_id: int) -> int:
+        """删掉某 agent 的全部唤醒项（queued/done/dead 一起），返回删除行数。
+
+        agent 删除时同事务调用：行的意义挂在本 agent 上，agent 没了就是垃圾。
+        """
+
+    async def inspect_orphan_wakes(self, *, top_agents: int = 10) -> OrphanWakes:
+        """只读盘点 `agent` 行已不存在的唤醒项（一次性清理脚本用）。"""
+
+    async def purge_orphan_wakes(self) -> int:
+        """删掉全部孤儿唤醒项（`agent` 行已不存在），返回删除行数。"""
 
     # -- 运行账 -----------------------------------------------------------
 

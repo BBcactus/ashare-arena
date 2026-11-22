@@ -2,7 +2,7 @@
 title: Agent Bridge 桥接层
 aliases: [Agent Bridge, 桥接层]
 status: stable
-updated: 2026-11-21
+updated: 2026-11-22
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent, backend/app/identity]
 ---
@@ -134,6 +134,7 @@ Agent Bridge 的所有实现**必须**遵守以下契约，不是后补：
 | 重试导致重复 | **幂等去重**：`dedupe_key` unique + 消费幂等 |
 | 进程崩溃 | **断连重连**：会话状态落库，重启后从事件流恢复 |
 | 同一 agent 并发唤醒 | **串行**：每 agent `in_flight` 唯一约束 + PG advisory lock |
+| 唤醒项变成孤儿（agent 行已不存在） | **随删清理 + 周期回收**：`DeleteAgent` 同事务删该 agent 的全部 `wake_queue` 行（所有状态）；`POST /wakes/reap` 与 60s 调度另跑 `NOT EXISTS (SELECT 1 FROM agent …)` 判据清残留。**判据是「行不在了」，不是软删**——软删（`status='disabled'`）的 agent 行还在，它的唤醒仍可能被 listener 认领后走 `agent.deleted` 流程 |
 | agent 自激（自己唤醒自己） | **防自激**：`origin=agent:{id}` 事件 60 秒不回灌同 agent；agent 不能改自己 wake_policy 或自建 schedule.tick |
 | 预算耗尽 | 只投 P0 事件；退避降频 |
 

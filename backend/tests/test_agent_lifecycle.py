@@ -199,10 +199,15 @@ class FakeIdentityRepo:
 class FakeEvents:
     def __init__(self) -> None:
         self.events: list[NewEvent] = []
+        self.purged: list[int] = []
 
     async def append(self, event: NewEvent):
         self.events.append(event)
         return object(), True
+
+    async def purge_agent_wakes(self, agent_id: int) -> int:
+        self.purged.append(agent_id)
+        return 0
 
 
 @pytest.mark.asyncio

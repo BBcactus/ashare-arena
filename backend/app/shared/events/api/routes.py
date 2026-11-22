@@ -25,6 +25,7 @@ from app.shared.events.application.wake import (
     ClaimWakes,
     CompleteWake,
     PeekWakes,
+    ReapOrphanWakes,
     ReapStaleClaims,
     ReapTimeouts,
 )
@@ -371,15 +372,18 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
 async def reap_timeouts(
     timeout_seconds: Annotated[int, Query(ge=1)] = 300,
 ):
-    """超时代关 + 超租约认领回收：供调度器/运维手动触发（同一个用例，幂等）。"""
+    """超时代关 + 超租约认领回收 + 孤儿唤醒清理：供调度器/运维手动触发（幂等）。"""
     async with session_scope() as session:
         store = SqlEventStore(session)
         reaped = await ReapTimeouts(store, timeout_seconds=timeout_seconds).execute()
         requeued = await ReapStaleClaims(store).execute()
+        # agent 行已不存在的唤醒项：数据残留，不是消费侧卡住（`reaped`/`requeued` 语义不变）
+        orphans = await ReapOrphanWakes(store).execute()
     return api_ok(
         {
             "reaped": len(reaped),
             "requeued": len(requeued),
+            "orphans": orphans,
             "runs": [{"id": r.id, "agent_id": r.agent_id, "session_id": r.session_id} for r in reaped],
             "wakes": [{"id": w.id, "agent_id": w.agent_id, "attempts": w.attempts} for w in requeued],
         }

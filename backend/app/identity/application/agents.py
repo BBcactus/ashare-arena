@@ -425,7 +425,11 @@ class UnbindEngine:
 
 @dataclass(slots=True)
 class DeleteAgent:
-    """删除 agent：软删 + 吊销凭据 + 发 `agent.deleted` 让本地 listener 清目录。"""
+    """删除 agent：软删 + 吊销凭据 + 发 `agent.deleted` 让本地 listener 清目录。
+
+    同一事务里清掉该 agent 的全部 `wake_queue` 行（所有状态）：唤醒项的意义挂在
+    agent 上，agent 没了就没人会消费它——留着只会把自检的积压指标拖成噪声。
+    """
 
     repo: IdentityRepositoryPort
     events: EventStorePort
@@ -436,6 +440,9 @@ class DeleteAgent:
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         if agent.status == AgentStatus.DISABLED:
+            # 幂等：重复删除不再发事件/吊销，但历史残留的唤醒顺手清掉
+            await self.events.purge_agent_wakes(agent_id)
+            await self.repo.commit()
             return agent
         for key in await self.repo.list_api_keys(agent.principal_id):
             if key.status == ApiKeyStatus.ACTIVE:
@@ -458,6 +465,8 @@ class DeleteAgent:
                 as_of=now,
             )
         )
+        # 与软删同一个事务：失败一起回滚，不留「agent 已删但队列还在」的中间态
+        await self.events.purge_agent_wakes(agent_id)
         await self.repo.commit()
         return updated or agent
 

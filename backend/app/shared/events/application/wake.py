@@ -220,6 +220,23 @@ class ReapStaleClaims:
         return requeued
 
 
+@dataclass(slots=True)
+class ReapOrphanWakes:
+    """清掉 agent 行已不存在的唤醒项（agent 硬删 / 库还原 / 测试清理的残留）。
+
+    agent 表在 identity 域，判据用 `NOT EXISTS` 子查询（同一数据库，不开跨域调用）：
+    只有 `agent` 表真的没有这一行才算孤儿。**软删的 agent 行还在，它的唤醒不删**——
+    那批唤醒要留给 listener 认领后自己发现「agent 已删」再走 `agent.deleted` 流程。
+    """
+
+    store: EventStorePort
+
+    async def execute(self) -> int:
+        purged = await self.store.purge_orphan_wakes()
+        await self.store.commit()
+        return purged
+
+
 def _wake_id(session_id: str) -> int | None:
     """`wake:{id}` → id；非唤醒会话（chat/bridge）返回 None。"""
     if not session_id.startswith("wake:"):

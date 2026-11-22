@@ -25,19 +25,37 @@ EVENT_DEAD_LETTER_WARN = 10
 EVENT_QUERY_TIMEOUT_SECONDS = 5.0
 
 
-def evaluate_event_stream(*, backlog: int, dead: int) -> tuple[CheckStatus, str]:
-    """按积压 / 死信条数给结论。阈值单独抽出来，边界值才好测。"""
-    over_backlog = backlog > EVENT_BACKLOG_WARN
+def evaluate_event_stream(
+    *, backlog: int, dead: int, orphan_wakes: int = 0
+) -> tuple[CheckStatus, str]:
+    """按积压 / 死信条数给结论。阈值单独抽出来，边界值才好测。
+
+    积压判据**排除孤儿**（`agent` 行已不存在的残留唤醒）：孤儿不是「系统处理不过来」，
+    而是数据残留，拉响 warn 只会把真积压淹在噪声里。死信判据不受影响。
+    """
+    effective_backlog = max(backlog - orphan_wakes, 0)
+    over_backlog = effective_backlog > EVENT_BACKLOG_WARN
     over_dead = dead > EVENT_DEAD_LETTER_WARN
+    orphan_note = (
+        f"其中 {orphan_wakes} 条是孤儿（agent 已删），可跑 POST /wakes/reap 清理"
+        if orphan_wakes > 0
+        else ""
+    )
     if over_backlog or over_dead:
-        parts = [f"积压 {backlog} 条"]
+        parts = [f"积压 {effective_backlog} 条"]
         if over_backlog:
             parts[0] += f"（>{EVENT_BACKLOG_WARN}）"
         dead_text = f"死信 {dead} 条"
         if over_dead:
             dead_text += f"（>{EVENT_DEAD_LETTER_WARN}）"
-        return "warn", "，".join([*parts, dead_text])
-    return "ok", f"积压 {backlog} 条，死信 {dead} 条"
+        parts.append(dead_text)
+        if orphan_note:
+            parts.append(orphan_note)
+        return "warn", "，".join(parts)
+    detail = f"积压 {effective_backlog} 条，死信 {dead} 条"
+    if orphan_note:
+        detail = f"{detail}；{orphan_note}"
+    return "ok", detail
 
 
 class EventStreamSelfCheck:
@@ -81,6 +99,18 @@ class EventStreamSelfCheck:
                             )
                         ).scalar_one()
                     )
+                    # 孤儿：`agent` 行已经不存在（跨域没加 FK，硬删/库还原会留下残行）。
+                    # 判据与 `SqlEventStore._orphan_wake_where()` 同口径：不看软删。
+                    orphans = int(
+                        (
+                            await session.execute(
+                                text(
+                                    "SELECT count(*) FROM wake_queue w "
+                                    "WHERE NOT EXISTS (SELECT 1 FROM agent a WHERE a.id = w.agent_id)"
+                                )
+                            )
+                        ).scalar_one()
+                    )
         except Exception as exc:  # noqa: BLE001 - 查询失败归到「事件流不可用」，只留类型名
             return CheckResult(
                 name=self.name,
@@ -89,8 +119,16 @@ class EventStreamSelfCheck:
                 detail=f"事件流查询失败（{type(exc).__name__}）",
             )
 
-        status, detail = evaluate_event_stream(backlog=backlog, dead=dead)
-        metrics: dict[str, Any] = {"backlog": backlog, "dead": dead}
+        status, detail = evaluate_event_stream(
+            backlog=backlog, dead=dead, orphan_wakes=orphans
+        )
+        metrics: dict[str, Any] = {
+            "backlog": backlog,
+            # 扣掉孤儿后的「真积压」：结论按它判，明细也按它显示
+            "backlog_effective": max(backlog - orphans, 0),
+            "orphan_wakes": orphans,
+            "dead": dead,
+        }
         if latest is not None:
             metrics["latest_event_at"] = latest.isoformat()
             metrics["idle_minutes"] = max(

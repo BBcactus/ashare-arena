@@ -68,6 +68,7 @@ from app.shared.events.api.admin_events_routes import router as admin_events_rou
 from app.shared.events.api.routes import router as events_router
 from app.shared.events.application.wake import (
     WAKE_TIMEOUT_SECONDS,
+    ReapOrphanWakes,
     ReapStaleClaims,
     ReapTimeouts,
 )
@@ -210,7 +211,9 @@ async def lifespan(app: FastAPI):
             ).execute()
             # 认领后进程崩了：超租约未开跑的回队列，避免一次崩溃就 dead
             requeued = await ReapStaleClaims(store).execute()
-            return len(reaped) + len(requeued)
+            # agent 行已不存在的唤醒项（硬删 / 库还原 / 测试清理的残留）
+            orphans = await ReapOrphanWakes(store).execute()
+            return len(reaped) + len(requeued) + orphans
 
     async def _expire_plans() -> int:
         async with session_scope() as session:

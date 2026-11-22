@@ -11,7 +11,18 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import ColumnElement, and_, func, select, text, update
+from sqlalchemy import (
+    ColumnElement,
+    and_,
+    column,
+    delete,
+    exists,
+    func,
+    select,
+    table,
+    text,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +32,7 @@ from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
+    OrphanWakes,
     RunRecord,
     WakeItem,
     WakePolicyRecord,
@@ -91,6 +103,33 @@ def _run(row: RunRecordRow) -> RunRecord:
         origin=row.origin or "",
         access=row.access or "held",
     )
+
+
+# `agent` 表归 identity 域：跨域刻意不加 FK，也不 import 对方的 ORM，
+# 只按表名引用 id 列——孤儿判据的 SQL 留在事件中枢这一处。
+_AGENT_IDS = table("agent", column("id"))
+
+
+def _orphan_wake_where() -> ColumnElement[bool]:
+    """`NOT EXISTS (SELECT 1 FROM agent WHERE agent.id = wake_queue.agent_id)`。
+
+    **不能只看软删**（`status='disabled'` 或未来的 `deleted_at`）：软删的 agent 行还在，
+    它的唤醒仍可能被 listener 认领后自己发现「agent 已删」再走 `agent.deleted` 流程；
+    只有行真的没了才是孤儿。
+    """
+    return ~exists(
+        select(_AGENT_IDS.c.id).where(_AGENT_IDS.c.id == WakeQueue.agent_id)
+    )
+
+
+def _purge_agent_wakes_stmt(agent_id: int):
+    """删该 agent 的全部唤醒项（所有状态：queued/claimed/running/done/dead）。"""
+    return delete(WakeQueue).where(WakeQueue.agent_id == agent_id)
+
+
+def _purge_orphan_wakes_stmt():
+    """删孤儿唤醒行；判据抽成语句，测试可以直接对着 sqlite 跑一遍。"""
+    return delete(WakeQueue).where(_orphan_wake_where())
 
 
 def _admin_event_where(
@@ -453,6 +492,47 @@ class SqlEventStore:
         )
         rows = (await self.session.execute(stmt)).all()
         return total, [(_wake(wake), _event(event)) for wake, event in rows]
+
+    async def purge_agent_wakes(self, agent_id: int) -> int:
+        """删该 agent 的全部唤醒项；与 `DeleteAgent` 同一个事务，失败一起回滚。"""
+        result = await self.session.execute(_purge_agent_wakes_stmt(agent_id))
+        return int(result.rowcount or 0)
+
+    async def inspect_orphan_wakes(self, *, top_agents: int = 10) -> OrphanWakes:
+        where = _orphan_wake_where()
+        total = int(
+            (
+                await self.session.execute(
+                    select(func.count()).select_from(WakeQueue).where(where)
+                )
+            ).scalar_one()
+        )
+        status_rows = (
+            await self.session.execute(
+                select(WakeQueue.status, func.count())
+                .where(where)
+                .group_by(WakeQueue.status)
+                .order_by(WakeQueue.status)
+            )
+        ).all()
+        agent_rows = (
+            await self.session.execute(
+                select(WakeQueue.agent_id, func.count())
+                .where(where)
+                .group_by(WakeQueue.agent_id)
+                .order_by(func.count().desc(), WakeQueue.agent_id)
+                .limit(top_agents)
+            )
+        ).all()
+        return OrphanWakes(
+            total=total,
+            by_status={str(status): int(count) for status, count in status_rows},
+            agent_ids=[int(agent_id) for agent_id, _ in agent_rows],
+        )
+
+    async def purge_orphan_wakes(self) -> int:
+        result = await self.session.execute(_purge_orphan_wakes_stmt())
+        return int(result.rowcount or 0)
 
     # ------------------------------------------------------------------ 审计
 
