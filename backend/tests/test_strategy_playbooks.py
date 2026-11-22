@@ -16,6 +16,8 @@ from app.strategy.application.playbooks import (
 from app.strategy.domain.errors import PlaybookKeyConflict
 from app.strategy.domain.models import Playbook
 
+_UNSET: Any = object()
+
 TEMPLATE: dict[str, Any] = {
     "mode": "daban",
     "entry": "首封 <= 10:00 且封单比 >= 3%",
@@ -66,6 +68,7 @@ class FakePlaybookRepository:
         description: str | None = None,
         name: str | None = None,
         status: str | None = None,
+        brief: Any = _UNSET,
     ) -> Playbook:
         index = next(i for i, item in enumerate(self.items) if item.key == key)
         current = self.items[index]
@@ -76,6 +79,7 @@ class FakePlaybookRepository:
             description=description if description is not None else current.description,
             name=name if name is not None else current.name,
             status=status if status is not None else current.status,
+            brief=brief if brief is not _UNSET else current.brief,
         )
         self.items[index] = updated
         return updated
@@ -131,6 +135,62 @@ async def test_get_missing_raises_not_found() -> None:
         await GetPlaybook(FakePlaybookRepository()).execute("daban")
     assert exc.value.code == "strategy.playbook.not_found"
     assert exc.value.http_status == 404
+
+
+BRIEF = {
+    "persona": "只做主线首封",
+    "buy_logic": "封单比 >= 5%",
+    "sell_logic": "炸板走",
+    "risk_discipline": "单票 20% 上限",
+    "notes": "不碰冷门题材",
+}
+
+
+async def test_create_playbook_brief_round_trip() -> None:
+    result = await CreatePlaybook(FakePlaybookRepository()).execute(
+        key="custom_brief", name="带说明的打法", template=TEMPLATE, brief=dict(BRIEF)
+    )
+    assert result.fact["playbook"]["brief"] == BRIEF
+
+
+async def test_list_playbook_summary_includes_brief() -> None:
+    repo = FakePlaybookRepository([_preset_playbook(brief=dict(BRIEF))])
+    item = (await ListPlaybooks(repo).execute()).fact["items"][0]
+    assert item["brief"] == BRIEF
+
+
+async def test_create_playbook_rejects_malformed_brief() -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await CreatePlaybook(FakePlaybookRepository()).execute(
+            key="custom_bad", name="坏说明", template=TEMPLATE, brief={"persona": 1}
+        )
+    assert exc.value.code == "strategy.brief.invalid"
+
+
+async def test_update_playbook_brief_only() -> None:
+    repo = FakePlaybookRepository([_preset_playbook()])
+    result = await UpdatePlaybook(repo).execute(
+        "daban", brief={"buy_logic": "新逻辑"}, actor_is_admin=True
+    )
+    assert result.fact["playbook"]["brief"] == {"buy_logic": "新逻辑"}
+    assert result.fact["playbook"]["template"] == TEMPLATE
+    assert result.fact["playbook"]["version"] == 2
+
+
+async def test_update_playbook_brief_omitted_keeps_existing() -> None:
+    repo = FakePlaybookRepository([_preset_playbook(brief=dict(BRIEF))])
+    result = await UpdatePlaybook(repo).execute(
+        "daban", template={**TEMPLATE, "sizing_pct": 10}, actor_is_admin=True
+    )
+    assert result.fact["playbook"]["brief"] == BRIEF
+
+
+async def test_update_playbook_brief_can_be_cleared() -> None:
+    repo = FakePlaybookRepository([_preset_playbook(brief=dict(BRIEF))])
+    result = await UpdatePlaybook(repo).execute(
+        "daban", brief=None, actor_is_admin=True
+    )
+    assert result.fact["playbook"]["brief"] is None
 
 
 async def test_create_agent_playbook_records_agent_id() -> None:

@@ -15,6 +15,7 @@ from app.strategy.domain.models import (
     PLAYBOOK_SOURCES,
     Playbook,
     is_visible,
+    validate_brief,
     validate_name,
     validate_playbook_key,
     validate_source,
@@ -23,6 +24,9 @@ from app.strategy.domain.models import (
 )
 
 EVIDENCE = "strategy.playbook（docs/agent-cycle-and-arena.md §二）"
+
+#: update 的「没传这个字段」哨兵：与显式传 None（清空 brief）区分开。
+_UNSET: Any = object()
 
 
 class PlaybookRepositoryPort(Protocol):
@@ -47,6 +51,7 @@ class PlaybookRepositoryPort(Protocol):
         description: str | None = None,
         name: str | None = None,
         status: str | None = None,
+        brief: Any = ...,
     ) -> Playbook: ...
 
 
@@ -112,6 +117,7 @@ class CreatePlaybook:
         name: Any,
         template: Any,
         description: Any = None,
+        brief: Any = None,
         source: Any = "user",
         agent_id: int | None = None,
         status: Any = "active",
@@ -136,6 +142,7 @@ class CreatePlaybook:
                 name=checked_name,
                 template=validate_template(template),
                 description=_clean_description(description),
+                brief=validate_brief(brief),
                 source=checked_source,
                 version=1,
                 agent_id=agent_id if checked_source == "agent" else None,
@@ -161,6 +168,7 @@ class UpdatePlaybook:
         description: Any = None,
         name: Any = None,
         status: Any = None,
+        brief: Any = _UNSET,
         actor_is_admin: bool = False,
         actor_agent_id: int | None = None,
     ) -> ToolResult:
@@ -188,13 +196,15 @@ class UpdatePlaybook:
             if status is not None
             else None
         )
-        playbook = await self._repository.update(
-            checked_key,
-            template=checked_template,
-            description=_clean_description(description) if description is not None else None,
-            name=checked_name,
-            status=checked_status,
-        )
+        update_fields: dict[str, Any] = {
+            "template": checked_template,
+            "description": _clean_description(description) if description is not None else None,
+            "name": checked_name,
+            "status": checked_status,
+        }
+        if brief is not _UNSET:
+            update_fields["brief"] = validate_brief(brief)
+        playbook = await self._repository.update(checked_key, **update_fields)
         return ok(
             {"playbook": playbook.to_payload()},
             evidence=EVIDENCE,

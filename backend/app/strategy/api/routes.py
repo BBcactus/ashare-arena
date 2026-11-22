@@ -106,6 +106,9 @@ class PlaybookCreateBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=64, description="中文名，如 打板")
     template: dict[str, Any] = Field(..., description="声明式模板，至少含 mode/sizing_pct/stop_loss_pct")
     description: str | None = Field(None, max_length=2000)
+    brief: dict[str, Any] | None = Field(
+        None, description="5 区块长文本说明：persona/buy_logic/sell_logic/risk_discipline/notes"
+    )
     source: str | None = Field(None, description="preset / user / agent（agent 凭证调用时强制 agent）")
     agent_id: int | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
     status: str | None = Field(None, description="active / draft，默认 active")
@@ -114,6 +117,9 @@ class PlaybookCreateBody(BaseModel):
 class PlaybookUpdateBody(BaseModel):
     template: dict[str, Any] | None = None
     description: str | None = Field(None, max_length=2000)
+    brief: dict[str, Any] | None = Field(
+        None, description="整段替换；传 null/{} 清空。不传则保留原值"
+    )
     name: str | None = Field(None, min_length=1, max_length=64)
     status: str | None = Field(None, description="active / draft")
 
@@ -125,6 +131,9 @@ class RoleCreateBody(BaseModel):
     forbidden: list[str] | None = None
     style: str | None = Field(None, max_length=200)
     horizon: str | None = Field(None, max_length=32)
+    brief: dict[str, Any] | None = Field(
+        None, description="5 区块长文本说明：persona/buy_logic/sell_logic/risk_discipline/notes"
+    )
     source: str | None = Field(None, description="preset / user / agent（agent 调用时强制 agent）")
     agent_id: int | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
     status: str | None = Field(None, description="active / draft")
@@ -137,7 +146,15 @@ class RoleUpdateBody(BaseModel):
     forbidden: list[str] | None = None
     style: str | None = Field(None, max_length=200)
     horizon: str | None = Field(None, max_length=32)
+    brief: dict[str, Any] | None = Field(
+        None, description="整段替换；传 null/{} 清空。不传则保留原值"
+    )
     status: str | None = Field(None, description="active / draft")
+
+
+def _provided(body: BaseModel, field: str) -> bool:
+    """Pydantic v2：只有显式出现在请求体里的字段才算「要改」（区别于缺省）。"""
+    return field in body.model_fields_set
 
 
 # ------------------------------------------------------------------ 审计
@@ -211,6 +228,7 @@ async def create_playbook(
         name=body.name,
         template=body.template,
         description=body.description,
+        brief=body.brief,
         source=source,
         agent_id=agent_id,
         status=body.status or "active",
@@ -242,6 +260,7 @@ async def update_playbook(
         description=body.description,
         name=body.name,
         status=body.status,
+        **({"brief": body.brief} if _provided(body, "brief") else {}),
         actor_is_admin=actor.is_admin,
         actor_agent_id=actor.agent_id,
     )
@@ -311,6 +330,7 @@ async def create_role(
         forbidden=body.forbidden,
         style=body.style,
         horizon=body.horizon,
+        brief=body.brief,
         source=source,
         agent_id=role_agent_id,
         status=body.status or "active",
@@ -342,6 +362,7 @@ async def update_role(
         forbidden=body.forbidden,
         style=body.style,
         horizon=body.horizon,
+        **({"brief": body.brief} if _provided(body, "brief") else {}),
         status=body.status,
         new_name=body.name,
         actor_is_admin=actor.is_admin,

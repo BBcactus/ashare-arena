@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -55,6 +56,21 @@ RATIO_FIELDS: tuple[str, ...] = (
 
 #: playbook.template 里必须有值的键（其余键（entry/entry_window/exit…）自由扩展）。
 TEMPLATE_REQUIRED_KEYS: tuple[str, ...] = ("mode", "sizing_pct", "stop_loss_pct")
+
+#: 长文本说明（brief）的固定 5 区块，顺序即前端展示顺序。
+#: 键名固定，禁止自造同义词（`docs/glossary.md`）；值为可选字符串。
+BRIEF_SECTIONS: tuple[str, ...] = (
+    "persona",  # 人设：agent.md 式角色设定、说话/决策风格
+    "buy_logic",  # 买入逻辑：什么条件下买
+    "sell_logic",  # 卖出逻辑：止盈/止损/离场
+    "risk_discipline",  # 风控纪律：不可逾越的红线
+    "notes",  # 注意事项：其他补充
+)
+
+#: 单段软上限（字符）。brief 是软指导，超长只拦保存，不参与风控判定。
+BRIEF_SECTION_MAX_LENGTH = 2000
+
+_brief_logger = logging.getLogger(__name__)
 
 
 # ------------------------------------------------------------------ 校验
@@ -217,6 +233,47 @@ def validate_forbidden(values: Any) -> list[str]:
     return _string_list(values, code="strategy.role.invalid_forbidden", label="forbidden")
 
 
+def validate_brief(value: Any) -> dict[str, str] | None:
+    """校验 brief（固定 5 区块的长文本说明）。
+
+    只拦「结构坏」：非 dict、值非 str、单段超长；未知键**丢弃并记 warning**（不拦保存）。
+    空串/纯空白视为未填、直接剔除；全空返回 None，方便数据库存 NULL。
+    内容本身不做任何审查——brief 是软指导，硬约束仍在 mandate。
+    """
+    code = "strategy.brief.invalid"
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise InvalidArgument("brief 必须是对象", code=code)
+
+    unknown = [key for key in value if key not in BRIEF_SECTIONS]
+    if unknown:
+        _brief_logger.warning(
+            "strategy.brief.unknown_sections_dropped",
+            extra={"sections": unknown, "allowed": list(BRIEF_SECTIONS)},
+        )
+
+    normalized: dict[str, str] = {}
+    for section in BRIEF_SECTIONS:
+        if section not in value:
+            continue
+        text = value[section]
+        if not isinstance(text, str):
+            raise InvalidArgument(
+                f"brief.{section} 必须是字符串", code=code, detail={"section": section}
+            )
+        stripped = text.strip()
+        if len(stripped) > BRIEF_SECTION_MAX_LENGTH:
+            raise InvalidArgument(
+                f"brief.{section} 最长 {BRIEF_SECTION_MAX_LENGTH} 字符",
+                code=code,
+                detail={"section": section},
+            )
+        if stripped:
+            normalized[section] = stripped
+    return normalized or None
+
+
 def _optional_text(value: Any, *, label: str, max_length: int = 200) -> str | None:
     if value is None:
         return None
@@ -261,6 +318,7 @@ class Playbook:
     version: int = 1
     agent_id: int | None = None
     status: str = "active"
+    brief: dict[str, str] | None = None
     id: int | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -274,6 +332,7 @@ class Playbook:
             "description": self.description,
             "source": self.source,
             "status": self.status,
+            "brief": self.brief,
         }
 
     def to_payload(self) -> dict[str, Any]:
@@ -299,6 +358,7 @@ class Role:
     forbidden: list[str] = field(default_factory=list)
     style: str | None = None
     horizon: str | None = None
+    brief: dict[str, str] | None = None
     source: str = "user"
     agent_id: int | None = None  # source=agent 时记创建者，决定是否私有
     status: str = "active"
@@ -315,6 +375,7 @@ class Role:
             "forbidden": self.forbidden,
             "style": self.style,
             "horizon": self.horizon,
+            "brief": self.brief,
             "source": self.source,
             "agent_id": self.agent_id,
             "status": self.status,
@@ -331,6 +392,7 @@ def build_role(
     forbidden: Any = None,
     style: Any = None,
     horizon: Any = None,
+    brief: Any = None,
     source: Any = "user",
     agent_id: int | None = None,
     status: Any = "active",
@@ -350,6 +412,7 @@ def build_role(
             forbidden=validate_forbidden(forbidden),
             style=_optional_text(style, label="style"),
             horizon=_optional_text(horizon, label="horizon", max_length=32),
+            brief=validate_brief(brief),
             source=checked_source,
             agent_id=agent_id if checked_source == "agent" else None,
             status=checked_status,
@@ -360,6 +423,8 @@ def build_role(
 
 
 __all__ = [
+    "BRIEF_SECTIONS",
+    "BRIEF_SECTION_MAX_LENGTH",
     "MANDATE_FIELDS",
     "PLAYBOOK_KEY_RE",
     "PLAYBOOK_SOURCES",
@@ -373,6 +438,7 @@ __all__ = [
     "check_allowed_playbooks",
     "is_visible",
     "normalize_mandate",
+    "validate_brief",
     "validate_forbidden",
     "validate_name",
     "validate_playbook_key",

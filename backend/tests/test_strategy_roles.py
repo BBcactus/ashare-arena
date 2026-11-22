@@ -109,6 +109,80 @@ async def test_create_custom_role_normalizes_mandate() -> None:
     assert result.fact["warnings"] == []
 
 
+BRIEF = {
+    "persona": "谨慎的老手，先看风险再谈收益",
+    "buy_logic": "主线题材首封、封单比 >= 3% 才打",
+    "sell_logic": "炸板两次走；次日不连板走",
+    "risk_discipline": "单票不超过 20%，日亏 3% 停手",
+    "notes": "不碰 ST 与次新",
+}
+
+
+async def test_create_role_brief_round_trip() -> None:
+    result = await CreateRole(FakeRoleRepository()).execute(
+        name="自定义", mandate=MANDATE, brief=dict(BRIEF)
+    )
+    assert result.fact["role"]["brief"] == BRIEF
+
+
+async def test_create_role_brief_drops_unknown_keys_and_empty_sections() -> None:
+    result = await CreateRole(FakeRoleRepository()).execute(
+        name="自定义",
+        mandate=MANDATE,
+        brief={"persona": "  老手  ", "buy_logic": "   ", "not_a_section": "丢弃"},
+    )
+    assert result.fact["role"]["brief"] == {"persona": "老手"}
+
+
+async def test_create_role_brief_all_empty_is_null() -> None:
+    result = await CreateRole(FakeRoleRepository()).execute(
+        name="自定义", mandate=MANDATE, brief={}
+    )
+    assert result.fact["role"]["brief"] is None
+
+
+@pytest.mark.parametrize(
+    "brief",
+    [
+        {"persona": 123},
+        {"sell_logic": ["不是字符串"]},
+        {"notes": "x" * 2001},
+        "不是对象",
+    ],
+)
+async def test_create_role_rejects_malformed_brief(brief: Any) -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await CreateRole(FakeRoleRepository()).execute(
+            name="自定义", mandate=MANDATE, brief=brief
+        )
+    assert exc.value.code == "strategy.brief.invalid"
+
+
+async def test_update_role_brief_only_keeps_other_fields() -> None:
+    repo = FakeRoleRepository([_preset_role()])
+    result = await UpdateRole(repo).execute(
+        "稳健打板手", brief={"notes": "只改说明"}, actor_is_admin=True
+    )
+    role = result.fact["role"]
+    assert role["brief"] == {"notes": "只改说明"}
+    assert role["style"] == "只在主线题材上打板"
+    assert role["mandate"] == MANDATE
+
+
+async def test_update_role_omitted_brief_keeps_existing() -> None:
+    repo = FakeRoleRepository([_preset_role(brief=dict(BRIEF))])
+    result = await UpdateRole(repo).execute(
+        "稳健打板手", style="新风格", actor_is_admin=True
+    )
+    assert result.fact["role"]["brief"] == BRIEF
+
+
+async def test_update_role_brief_can_be_cleared() -> None:
+    repo = FakeRoleRepository([_preset_role(brief=dict(BRIEF))])
+    result = await UpdateRole(repo).execute("稳健打板手", brief=None, actor_is_admin=True)
+    assert result.fact["role"]["brief"] is None
+
+
 async def test_create_soft_warns_on_unknown_playbook_key() -> None:
     result = await CreateRole(FakeRoleRepository()).execute(
         name="自定义", mandate=MANDATE, allowed_playbooks=["daban", "不是 key"]

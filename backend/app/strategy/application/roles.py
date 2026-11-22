@@ -22,6 +22,9 @@ from app.strategy.domain.models import (
 
 EVIDENCE = "strategy.role（docs/agent-cycle-and-arena.md §二 / docs/risk-control.md §二）"
 
+#: update 的「没传这个字段」哨兵：与显式传 None（清空 brief）区分开。
+_UNSET: Any = object()
+
 
 class RoleRepositoryPort(Protocol):
     async def list(
@@ -104,6 +107,7 @@ class CreateRole:
         forbidden: Any = None,
         style: Any = None,
         horizon: Any = None,
+        brief: Any = None,
         source: Any = "user",
         agent_id: int | None = None,
         status: Any = "active",
@@ -115,6 +119,7 @@ class CreateRole:
             forbidden=forbidden,
             style=style,
             horizon=horizon,
+            brief=brief,
             source=source,
             agent_id=agent_id,
             status=status,
@@ -142,6 +147,7 @@ class UpdateRole:
         forbidden: Any = None,
         style: Any = None,
         horizon: Any = None,
+        brief: Any = _UNSET,
         status: Any = None,
         new_name: Any = None,
         actor_is_admin: bool = False,
@@ -169,6 +175,7 @@ class UpdateRole:
             forbidden=forbidden if forbidden is not None else existing.forbidden,
             style=style if style is not None else existing.style,
             horizon=horizon if horizon is not None else existing.horizon,
+            brief=brief if brief is not _UNSET else existing.brief,
             source=existing.source,
             agent_id=existing.agent_id,
             status=status if status is not None else existing.status,
@@ -184,6 +191,7 @@ class UpdateRole:
             forbidden=role.forbidden,
             style=role.style,
             horizon=role.horizon,
+            brief=role.brief,
             status=role.status,
         )
         return ok(

@@ -39,6 +39,7 @@ import {
   listAdminRoles,
   updateAdminPlaybook,
   updateAdminRole,
+  type StrategyBrief,
   type StrategyMandate,
   type StrategyPlaybook,
   type StrategyPlaybookSummary,
@@ -59,6 +60,66 @@ const STATUS_LABEL: Record<StrategyStatus, string> = {
   draft: "草稿",
 };
 
+/* ---------------- 长文本说明（5 固定区块） ---------------- */
+
+type BriefForm = Required<StrategyBrief>;
+
+const EMPTY_BRIEF: BriefForm = {
+  persona: "",
+  buy_logic: "",
+  sell_logic: "",
+  risk_discipline: "",
+  notes: "",
+};
+
+const BRIEF_FIELDS: { key: keyof BriefForm; label: string; placeholder: string }[] = [
+  { key: "persona", label: "人设", placeholder: "角色设定、说话与决策风格" },
+  { key: "buy_logic", label: "买入逻辑", placeholder: "什么条件下买" },
+  { key: "sell_logic", label: "卖出逻辑", placeholder: "止盈 / 止损 / 离场" },
+  { key: "risk_discipline", label: "风控纪律", placeholder: "不可逾越的红线" },
+  { key: "notes", label: "注意事项", placeholder: "其他补充" },
+];
+
+/** 表单 → brief：空串剔除；全空返回 null（后端存 NULL）。 */
+function buildBrief(brief: BriefForm): StrategyBrief | null {
+  const entries = Object.entries(brief)
+    .map(([key, value]) => [key, value.trim()] as const)
+    .filter(([, value]) => value.length > 0);
+  return entries.length ? Object.fromEntries(entries) : null;
+}
+
+function briefToForm(brief: StrategyBrief | null | undefined): BriefForm {
+  return { ...EMPTY_BRIEF, ...(brief ?? {}) };
+}
+
+function BriefFields({
+  idPrefix,
+  value,
+  onChange,
+}: {
+  idPrefix: string;
+  value: BriefForm;
+  onChange: (brief: BriefForm) => void;
+}) {
+  return (
+    <div className="space-y-3 border-t pt-3">
+      <p className="text-sm font-medium">长文本说明</p>
+      {BRIEF_FIELDS.map(({ key, label, placeholder }) => (
+        <div key={key} className="space-y-1.5">
+          <Label htmlFor={`${idPrefix}-brief-${key}`}>{label}</Label>
+          <Textarea
+            id={`${idPrefix}-brief-${key}`}
+            className="min-h-20"
+            value={value[key]}
+            placeholder={placeholder}
+            onChange={(event) => onChange({ ...value, [key]: event.target.value })}
+          />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /* ---------------- 角色表单 ---------------- */
 
 interface RoleForm {
@@ -73,6 +134,7 @@ interface RoleForm {
   forbidden: string;
   style: string;
   horizon: string;
+  brief: BriefForm;
   source: StrategySource;
   status: StrategyStatus;
 }
@@ -88,6 +150,7 @@ const EMPTY_ROLE_FORM: RoleForm = {
   forbidden: "",
   style: "",
   horizon: "",
+  brief: { ...EMPTY_BRIEF },
   source: "user",
   status: "active",
 };
@@ -154,6 +217,7 @@ interface PlaybookForm {
   key: string;
   name: string;
   description: string;
+  brief: BriefForm;
   status: StrategyStatus;
   source: StrategySource;
   template: string;
@@ -163,6 +227,7 @@ const EMPTY_PLAYBOOK_FORM: PlaybookForm = {
   key: "",
   name: "",
   description: "",
+  brief: { ...EMPTY_BRIEF },
   status: "active",
   source: "user",
   template:
@@ -253,6 +318,7 @@ export function AdminStrategyPage() {
       key: editPlaybook.key,
       name: editPlaybook.name,
       description: editPlaybook.description ?? "",
+      brief: briefToForm(editPlaybook.brief),
       status: editPlaybook.status,
       source: editPlaybook.source,
       template: JSON.stringify(editPlaybook.template ?? {}, null, 2),
@@ -270,6 +336,7 @@ export function AdminStrategyPage() {
       forbidden: string[];
       style: string | null;
       horizon: string | null;
+      brief: StrategyBrief | null;
       source: StrategySource;
       status: StrategyStatus;
     }) => createAdminRole(input),
@@ -292,6 +359,7 @@ export function AdminStrategyPage() {
         forbidden: string[];
         style: string | null;
         horizon: string | null;
+        brief: StrategyBrief | null;
         status: StrategyStatus;
       };
     }) => updateAdminRole(input.original, input.body),
@@ -317,6 +385,7 @@ export function AdminStrategyPage() {
       name: string;
       template: Record<string, unknown>;
       description: string | null;
+      brief: StrategyBrief | null;
       source: StrategySource;
       status: StrategyStatus;
     }) => createAdminPlaybook(input),
@@ -335,6 +404,7 @@ export function AdminStrategyPage() {
         template: Record<string, unknown>;
         name: string;
         description: string | null;
+        brief: StrategyBrief | null;
         status: StrategyStatus;
       };
     }) => updateAdminPlaybook(input.key, input.body),
@@ -367,6 +437,7 @@ export function AdminStrategyPage() {
       forbidden: role.forbidden.join(", "),
       style: role.style ?? "",
       horizon: role.horizon ?? "",
+      brief: briefToForm(role.brief),
       source: role.source,
       status: role.status,
     });
@@ -392,6 +463,7 @@ export function AdminStrategyPage() {
       forbidden: splitList(roleForm.forbidden),
       style: roleForm.style.trim() || null,
       horizon: roleForm.horizon.trim() || null,
+      brief: buildBrief(roleForm.brief),
       status: roleForm.status,
     };
   }
@@ -412,6 +484,7 @@ export function AdminStrategyPage() {
       forbidden: string[];
       style: string | null;
       horizon: string | null;
+      brief: StrategyBrief | null;
       status: StrategyStatus;
     } = {
       mandate: payload.mandate,
@@ -419,6 +492,7 @@ export function AdminStrategyPage() {
       forbidden: payload.forbidden,
       style: payload.style,
       horizon: payload.horizon,
+      brief: payload.brief,
       status: payload.status,
     };
     if (payload.name !== roleEditTarget.name) body.name = payload.name;
@@ -474,6 +548,7 @@ export function AdminStrategyPage() {
       name,
       template,
       description: playbookForm.description.trim() || null,
+      brief: buildBrief(playbookForm.brief),
       source: playbookForm.source,
       status: playbookForm.status,
     });
@@ -494,6 +569,7 @@ export function AdminStrategyPage() {
         template,
         name,
         description: playbookForm.description.trim() || null,
+        brief: buildBrief(playbookForm.brief),
         status: playbookForm.status,
       },
     });
@@ -701,6 +777,11 @@ export function AdminStrategyPage() {
           }
         />
       </div>
+      <BriefFields
+        idPrefix="role"
+        value={roleForm.brief}
+        onChange={(brief) => setRoleForm((form) => ({ ...form, brief }))}
+      />
       <div className="space-y-1.5">
         <Label>状态</Label>
         {statusToggle(roleForm.status, (status) =>
@@ -776,6 +857,11 @@ export function AdminStrategyPage() {
           }
         />
       </div>
+      <BriefFields
+        idPrefix="playbook"
+        value={playbookForm.brief}
+        onChange={(brief) => setPlaybookForm((form) => ({ ...form, brief }))}
+      />
       <div className="space-y-1.5">
         <Label>状态</Label>
         {statusToggle(playbookForm.status, (status) =>

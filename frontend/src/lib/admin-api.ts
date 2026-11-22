@@ -1328,6 +1328,20 @@ export function forceLogoutManagedAdmin(adminId: string) {
 export type StrategySource = "preset" | "user" | "agent";
 export type StrategyStatus = "active" | "draft";
 
+/** 长文本说明的固定 5 区块（后端 `BRIEF_SECTIONS`）；缺省或空串表示未填。 */
+export interface StrategyBrief {
+  /** 人设：角色设定、说话/决策风格。 */
+  persona?: string;
+  /** 买入逻辑。 */
+  buy_logic?: string;
+  /** 卖出逻辑（止盈/止损/离场）。 */
+  sell_logic?: string;
+  /** 风控纪律：不可逾越的红线。 */
+  risk_discipline?: string;
+  /** 注意事项。 */
+  notes?: string;
+}
+
 /** 角色 mandate：资金与风险硬约束，由交易风控执行，本页只做编辑入口。 */
 export interface StrategyMandate {
   capital: number;
@@ -1348,6 +1362,7 @@ export interface StrategyRole {
   forbidden: string[];
   style: string | null;
   horizon: string | null;
+  brief: StrategyBrief | null;
   source: StrategySource;
   agent_id: number | null;
   status: StrategyStatus;
@@ -1362,6 +1377,7 @@ export interface StrategyPlaybookSummary {
   name: string;
   version: number;
   description: string | null;
+  brief: StrategyBrief | null;
   source: StrategySource;
   status: StrategyStatus;
 }
@@ -1380,6 +1396,7 @@ export interface StrategyRoleCreateInput {
   forbidden?: string[];
   style?: string | null;
   horizon?: string | null;
+  brief?: StrategyBrief | null;
   source?: StrategySource;
   status?: StrategyStatus;
 }
@@ -1393,6 +1410,7 @@ export interface StrategyPlaybookCreateInput {
   name: string;
   template: Record<string, unknown>;
   description?: string | null;
+  brief?: StrategyBrief | null;
   source?: StrategySource;
   status?: StrategyStatus;
 }
@@ -1400,6 +1418,7 @@ export interface StrategyPlaybookCreateInput {
 export interface StrategyPlaybookUpdateInput {
   template?: Record<string, unknown>;
   description?: string | null;
+  brief?: StrategyBrief | null;
   name?: string;
   status?: StrategyStatus;
 }
