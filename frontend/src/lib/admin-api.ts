@@ -1366,6 +1366,8 @@ export interface AdminEventSubscriptionRow {
 export interface AdminEventSubscriptionPage {
   total: number;
   items: AdminEventSubscriptionRow[];
+  /** 被默认排除的孤儿订阅条数（`agent` 行已不存在）；隐藏但告知。 */
+  orphan_count: number;
   page: number;
   page_size: number;
   total_pages: number;
@@ -1376,6 +1378,8 @@ export interface AdminEventSubscriptionQuery {
   event_type?: string;
   /** 只看配了注意力预算的订阅。 */
   has_budget?: boolean;
+  /** 连 `agent` 行已不存在的订阅一起返回（排查残留用）；默认排除。 */
+  include_orphans?: boolean;
   page?: number;
   page_size?: number;
 }
@@ -1395,6 +1399,9 @@ export function listAdminEventSubscriptions(
   if (query.event_type) search.set("event_type", query.event_type);
   if (query.has_budget !== undefined) {
     search.set("has_budget", String(query.has_budget));
+  }
+  if (query.include_orphans) {
+    search.set("include_orphans", "true");
   }
   if (query.page) search.set("page", String(query.page));
   if (query.page_size) search.set("page_size", String(query.page_size));

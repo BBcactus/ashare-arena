@@ -12,7 +12,6 @@ from typing import Protocol
 from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
-    OrphanWakes,
     RunRecord,
     WakeItem,
     WakePolicyRecord,
@@ -168,11 +167,24 @@ class EventStorePort(Protocol):
         agent 删除时同事务调用：行的意义挂在本 agent 上，agent 没了就是垃圾。
         """
 
-    async def inspect_orphan_wakes(self, *, top_agents: int = 10) -> OrphanWakes:
-        """只读盘点 `agent` 行已不存在的唤醒项（一次性清理脚本用）。"""
+    async def purge_agent_policy(self, agent_id: int) -> int:
+        """删该 agent 的 `wake_policy` 行（订阅声明）。返回删除行数。
 
-    async def purge_orphan_wakes(self) -> int:
-        """删掉全部孤儿唤醒项（`agent` 行已不存在），返回删除行数。"""
+        `DeleteAgent` 最后一步调用：订阅是唤醒的来源，源不断，清了队列还会再进。
+        """
+
+    async def purge_agent_runs(self, agent_id: int) -> int:
+        """删该 agent 的 `run_record` 行（唤醒运行记录）。返回删除行数。"""
+
+    async def inspect_orphan_wakes(self) -> dict[str, int]:
+        """只读盘点 `agent` 行已不存在的行，按表分组。
+
+        返回 ``{"wake_queue": n, "wake_policy": n, "run_record": n, "total": n}``。
+        `total` 由实现给出：自检和路由读总数，不该各自再求和一遍。
+        """
+
+    async def purge_orphan_wakes(self) -> dict[str, int]:
+        """删掉三张表里 `agent` 行已不存在的行，按表返回删除计数（含 `total`）。"""
 
     # -- 运行账 -----------------------------------------------------------
 

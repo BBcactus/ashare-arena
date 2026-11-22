@@ -427,8 +427,15 @@ class UnbindEngine:
 class DeleteAgent:
     """删除 agent：软删 + 吊销凭据 + 发 `agent.deleted` 让本地 listener 清目录。
 
-    同一事务里清掉该 agent 的全部 `wake_queue` 行（所有状态）：唤醒项的意义挂在
-    agent 上，agent 没了就没人会消费它——留着只会把自检的积压指标拖成噪声。
+    同一事务里清掉该 agent 在三张表上的挂账，顺序是 **先断源、再清积**：
+
+    1. `run_record`（运行账，已经结束的历史）
+    2. `wake_queue`（已被事件唤醒、还没跑或跑完的项）
+    3. `wake_policy`（订阅声明）**最后清**
+
+    为什么 policy 最后清：先清 queue 再清 policy 的话，中间若有并发发布事件命中残留
+    policy，会再入队一条新 wake——同事务回滚能兜住，但顺序反过来从源头就少一次
+    「清完又长出来」的窗口。三张表都跟 `deleted_at` / `status` 无关，agent 行没了就是垃圾。
     """
 
     repo: IdentityRepositoryPort
@@ -440,8 +447,8 @@ class DeleteAgent:
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         if agent.status == AgentStatus.DISABLED:
-            # 幂等：重复删除不再发事件/吊销，但历史残留的唤醒顺手清掉
-            await self.events.purge_agent_wakes(agent_id)
+            # 幂等：重复删除不再发事件/吊销，但历史残留的三张表顺手清掉
+            await self._purge_agent_rows(agent_id)
             await self.repo.commit()
             return agent
         for key in await self.repo.list_api_keys(agent.principal_id):
@@ -465,10 +472,16 @@ class DeleteAgent:
                 as_of=now,
             )
         )
-        # 与软删同一个事务：失败一起回滚，不留「agent 已删但队列还在」的中间态
-        await self.events.purge_agent_wakes(agent_id)
+        # 与软删同一个事务：失败一起回滚，不留「agent 已删但订阅还在」的中间态
+        await self._purge_agent_rows(agent_id)
         await self.repo.commit()
         return updated or agent
+
+    async def _purge_agent_rows(self, agent_id: int) -> None:
+        """按「先断源、再清积」的顺序清三张表；顺序理由见类 docstring。"""
+        await self.events.purge_agent_runs(agent_id)
+        await self.events.purge_agent_wakes(agent_id)
+        await self.events.purge_agent_policy(agent_id)
 
 
 @dataclass(slots=True)

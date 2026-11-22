@@ -221,9 +221,9 @@ async def lifespan(app: FastAPI):
             ).execute()
             # 认领后进程崩了：超租约未开跑的回队列，避免一次崩溃就 dead
             requeued = await ReapStaleClaims(store).execute()
-            # agent 行已不存在的唤醒项（硬删 / 库还原 / 测试清理的残留）
+            # agent 行已不存在的残留行（三张表）
             orphans = await ReapOrphanWakes(store).execute()
-            return len(reaped) + len(requeued) + orphans
+            return len(reaped) + len(requeued) + orphans["total"]
 
     async def _expire_plans() -> int:
         async with session_scope() as session:

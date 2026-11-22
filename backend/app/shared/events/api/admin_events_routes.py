@@ -230,6 +230,7 @@ async def admin_list_event_subscriptions(
     session: _SessionDep,
     event_type: str | None = None,
     has_budget: Annotated[bool | None, Query()] = None,
+    include_orphans: Annotated[bool, Query()] = False,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
 ):
@@ -243,14 +244,19 @@ async def admin_list_event_subscriptions(
       传了就是 `subscribed_to_event_type: true`，没传是 `null`（不编 `false`）。
     - `has_budget`：只看配了注意力预算（`budget` 非空）的订阅。
     - **没有 `wake_policy` 行的 agent 不出现**：这是订阅清单，不是 agent 清单。
-    - `agent` 行已不存在的（软删残留）给 `agent_name: null`，不拿 id 冒充名字。
+    - **`agent` 行已不存在的订阅默认不出现**，条数由 `orphan_count` 告知；
+      `include_orphans=true` 才返回（`agent_name: null`），供排查残留。
     """
     raw = _text(event_type)
     if raw is not None and not is_registered(raw):
         # 拼错一个字母就「悄悄查出空列表」是排查最坏的失败模式
         raise _bad_filter(f"未注册的事件类型：{raw}", types=[raw])
     paged = await ListSubscriptions(_store(session), SqlAgentDirectory(session)).execute(
-        event_type=raw, has_budget=has_budget, page=page, page_size=page_size
+        event_type=raw,
+        has_budget=has_budget,
+        include_orphans=include_orphans,
+        page=page,
+        page_size=page_size,
     )
     return api_ok(paged)
 

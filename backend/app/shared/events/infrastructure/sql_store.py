@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     ColumnElement,
@@ -32,7 +33,6 @@ from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
-    OrphanWakes,
     RunRecord,
     WakeItem,
     WakePolicyRecord,
@@ -110,16 +110,26 @@ def _run(row: RunRecordRow) -> RunRecord:
 _AGENT_IDS = table("agent", column("id"))
 
 
-def _orphan_wake_where() -> ColumnElement[bool]:
-    """`NOT EXISTS (SELECT 1 FROM agent WHERE agent.id = wake_queue.agent_id)`。
+def _orphan_where(model: Any, agent_column: Any) -> ColumnElement[bool]:
+    """`NOT EXISTS (SELECT 1 FROM agent WHERE agent.id = <table>.agent_id)`。
 
     **不能只看软删**（`status='disabled'` 或未来的 `deleted_at`）：软删的 agent 行还在，
     它的唤醒仍可能被 listener 认领后自己发现「agent 已删」再走 `agent.deleted` 流程；
     只有行真的没了才是孤儿。
+
+    `wake_queue` / `wake_policy` / `run_record` 共用这一份判据（见 `_ORPHAN_TABLES`）：
+    三张表都挂在 agent 上，判据分叉就会出现「队列清了、订阅还在」的半清状态。
+    `model` 只用于让调用点对齐「判据属于哪张表」，子查询本身只引用 `agent_column`。
     """
-    return ~exists(
-        select(_AGENT_IDS.c.id).where(_AGENT_IDS.c.id == WakeQueue.agent_id)
-    )
+    return ~exists(select(_AGENT_IDS.c.id).where(_AGENT_IDS.c.id == agent_column))
+
+
+# 挂在 agent 上、agent 行没了就该清的三张表。key 是脚本与自检里的表名口径。
+_ORPHAN_TABLES: tuple[tuple[str, Any, Any], ...] = (
+    ("wake_queue", WakeQueue, WakeQueue.agent_id),
+    ("wake_policy", WakePolicy, WakePolicy.agent_id),
+    ("run_record", RunRecordRow, RunRecordRow.agent_id),
+)
 
 
 def _purge_agent_wakes_stmt(agent_id: int):
@@ -127,9 +137,26 @@ def _purge_agent_wakes_stmt(agent_id: int):
     return delete(WakeQueue).where(WakeQueue.agent_id == agent_id)
 
 
-def _purge_orphan_wakes_stmt():
-    """删孤儿唤醒行；判据抽成语句，测试可以直接对着 sqlite 跑一遍。"""
-    return delete(WakeQueue).where(_orphan_wake_where())
+def _purge_agent_policy_stmt(agent_id: int):
+    """删该 agent 的订阅声明（`wake_policy` 一个 agent 一行）。"""
+    return delete(WakePolicy).where(WakePolicy.agent_id == agent_id)
+
+
+def _purge_agent_runs_stmt(agent_id: int):
+    """删该 agent 的唤醒运行账。"""
+    return delete(RunRecordRow).where(RunRecordRow.agent_id == agent_id)
+
+
+def _count_orphan_stmt(model: Any, agent_column: Any):
+    """数一张表的孤儿行；判据与 `_purge_orphan_stmt` 同一个函数，测试可直接对 sqlite 跑。"""
+    return select(func.count()).select_from(model).where(
+        _orphan_where(model, agent_column)
+    )
+
+
+def _purge_orphan_stmt(model: Any, agent_column: Any):
+    """删一张表的孤儿行。"""
+    return delete(model).where(_orphan_where(model, agent_column))
 
 
 def _admin_event_where(
@@ -498,41 +525,31 @@ class SqlEventStore:
         result = await self.session.execute(_purge_agent_wakes_stmt(agent_id))
         return int(result.rowcount or 0)
 
-    async def inspect_orphan_wakes(self, *, top_agents: int = 10) -> OrphanWakes:
-        where = _orphan_wake_where()
-        total = int(
-            (
-                await self.session.execute(
-                    select(func.count()).select_from(WakeQueue).where(where)
-                )
-            ).scalar_one()
-        )
-        status_rows = (
-            await self.session.execute(
-                select(WakeQueue.status, func.count())
-                .where(where)
-                .group_by(WakeQueue.status)
-                .order_by(WakeQueue.status)
-            )
-        ).all()
-        agent_rows = (
-            await self.session.execute(
-                select(WakeQueue.agent_id, func.count())
-                .where(where)
-                .group_by(WakeQueue.agent_id)
-                .order_by(func.count().desc(), WakeQueue.agent_id)
-                .limit(top_agents)
-            )
-        ).all()
-        return OrphanWakes(
-            total=total,
-            by_status={str(status): int(count) for status, count in status_rows},
-            agent_ids=[int(agent_id) for agent_id, _ in agent_rows],
-        )
-
-    async def purge_orphan_wakes(self) -> int:
-        result = await self.session.execute(_purge_orphan_wakes_stmt())
+    async def purge_agent_policy(self, agent_id: int) -> int:
+        """删该 agent 的订阅声明；与 `DeleteAgent` 同一个事务。"""
+        result = await self.session.execute(_purge_agent_policy_stmt(agent_id))
         return int(result.rowcount or 0)
+
+    async def purge_agent_runs(self, agent_id: int) -> int:
+        """删该 agent 的运行账；与 `DeleteAgent` 同一个事务。"""
+        result = await self.session.execute(_purge_agent_runs_stmt(agent_id))
+        return int(result.rowcount or 0)
+
+    async def inspect_orphan_wakes(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for name, model, agent_column in _ORPHAN_TABLES:
+            stmt = _count_orphan_stmt(model, agent_column)
+            counts[name] = int((await self.session.execute(stmt)).scalar_one())
+        counts["total"] = sum(counts.values())
+        return counts
+
+    async def purge_orphan_wakes(self) -> dict[str, int]:
+        purged: dict[str, int] = {}
+        for name, model, agent_column in _ORPHAN_TABLES:
+            result = await self.session.execute(_purge_orphan_stmt(model, agent_column))
+            purged[name] = int(result.rowcount or 0)
+        purged["total"] = sum(purged.values())
+        return purged
 
     # ------------------------------------------------------------------ 审计
 

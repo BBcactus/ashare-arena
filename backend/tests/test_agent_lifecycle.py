@@ -209,6 +209,14 @@ class FakeEvents:
         self.purged.append(agent_id)
         return 0
 
+    async def purge_agent_policy(self, agent_id: int) -> int:
+        self.purged.append(agent_id)
+        return 0
+
+    async def purge_agent_runs(self, agent_id: int) -> int:
+        self.purged.append(agent_id)
+        return 0
+
 
 @pytest.mark.asyncio
 async def test_update_profile_merges_mandate_and_keeps_memory():

@@ -503,6 +503,12 @@ class ListSubscriptions:
     不出现——「没配」和「配了空列表」在后台是两件不同的事，混在一起会让管理员
     去追一个根本不存在的 agent。
 
+    **`agent` 行已不存在的订阅默认不返回**（`include_orphans=False`）：agent 行没了，
+    这条订阅不可能再唤醒任何人，出现在「谁订阅了 X」里只是噪声。隐藏但告知——
+    响应带 `orphan_count`，管理员知道有多少条被挡掉了，不会以为数据丢了。
+    `include_orphans=True` 时照样返回（`agent_name`/`agent_status` 为 `null`），
+    供排查残留。
+
     过滤、排序、分页都在内存里做（`wake_policy` 一个 agent 一行，量级是几十），
     因为「是否命中某事件类型」含通配展开，SQL 表达不出来——规则只在
     `domain/matching.py` 里有一份。
@@ -516,6 +522,7 @@ class ListSubscriptions:
         *,
         event_type: str | None = None,
         has_budget: bool | None = None,
+        include_orphans: bool = False,
         page: int = 1,
         page_size: int = DEFAULT_PAGE_SIZE,
     ) -> dict[str, Any]:
@@ -532,13 +539,21 @@ class ListSubscriptions:
         # 稳定顺序：`list_policies` 没保证顺序，翻页会漂
         policies.sort(key=lambda policy: policy.agent_id)
 
-        safe_page, safe_size = clamp(page, page_size)
-        meta = page_meta(safe_page, safe_size, len(policies))
-        start = (meta["page"] - 1) * safe_size
-        paged = policies[start : start + safe_size]
+        # 一次批量取身份：既是展示名字，也是孤儿判据（`agent` 行不存在 → 没名字）。
+        # 必须查完整个筛选集再分页，否则 `orphan_count` / `total` 只会反映当前页。
+        agents = await self.directory.get_many(
+            [policy.agent_id for policy in policies]
+        )
+        orphans = [policy for policy in policies if policy.agent_id not in agents]
+        visible = policies if include_orphans else [
+            policy for policy in policies if policy.agent_id in agents
+        ]
 
-        # 一页一次批量查，别逐行（N+1）
-        agents = await self.directory.get_many([policy.agent_id for policy in paged])
+        safe_page, safe_size = clamp(page, page_size)
+        meta = page_meta(safe_page, safe_size, len(visible))
+        start = (meta["page"] - 1) * safe_size
+        paged = visible[start : start + safe_size]
+
         items = [
             _subscription_dict(
                 policy,
@@ -552,7 +567,7 @@ class ListSubscriptions:
             )
             for policy in paged
         ]
-        return {"items": items, **meta}
+        return {"items": items, "orphan_count": len(orphans), **meta}
 
 
 @dataclass(slots=True)

@@ -138,20 +138,6 @@ class WakeItem:
 
 
 @dataclass(frozen=True, slots=True)
-class OrphanWakes:
-    """孤儿唤醒项的只读盘点：agent 行已经不存在的 `wake_queue` 行。
-
-    「不存在」以 `agent` 表有没有这行为准，**不看 `status='disabled'`**——软删的
-    agent 行还在，它的唤醒仍可能被 listener 认领后自己发现「agent 已删」再走
-    `agent.deleted` 流程；只有行真的没了才是孤儿。
-    """
-
-    total: int
-    by_status: dict[str, int]
-    agent_ids: list[int]
-
-
-@dataclass(frozen=True, slots=True)
 class RunRecord:
     """一次唤醒的运行账（`run_record` 行）。"""
 

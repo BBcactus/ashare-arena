@@ -8,7 +8,8 @@
    `on @> '["market.limit_up"]'` 时通配订阅会被静默漏掉，管理员会以为没人订阅。
 2. 不带 `where` 的探针口径：带 `where` 的订阅照样出现在清单里（条件随行返回，
    由人判断），但会被 `where` 排除的具体事件仍命中——`where` 依赖 payload。
-3. 没配 `wake_policy` 的 agent 不出现；`agent` 行已不存在时 `agent_name: null`，
+3. 没配 `wake_policy` 的 agent 不出现；`agent` 行已不存在的订阅**默认不出现**，
+   `orphan_count` 告知被挡掉几条；`include_orphans=true` 才返回且 `agent_name: null`，
    不拿 id 冒充名字。
 4. 详情把 `on` 里的通配展开成注册表里真实存在的类型，`recent_wakes` 按 id 倒序
    取 10 条；没有 `wake_policy` 行 → 404 `subscription.not_found`。
@@ -263,16 +264,53 @@ async def test_directory_is_queried_once_for_the_whole_page():
     assert sorted(directory.calls[0]) == list(range(1, 13))
 
 
-async def test_missing_agent_row_yields_null_name():
-    """软删残留：`agent` 行不存在时给 null，不拿 id 冒充名字。"""
+async def test_missing_agent_row_is_hidden_by_default():
+    """孤儿订阅默认被挡掉：agent 行没了，它不可能再唤醒任何人。"""
     store = FakeAdminStore(policies=[_policy(7, on=["market.limit_up"])])
     directory = FakeDirectory([])  # 没有这个 agent 行
 
     result = await ListSubscriptions(store, directory).execute(page=1, page_size=50)
 
+    assert result["items"] == []
+    assert result["total"] == 0
+    # 隐藏但告知：管理员要知道有多少条被挡掉了
+    assert result["orphan_count"] == 1
+
+
+async def test_include_orphans_returns_null_agent_name():
+    """`include_orphans=true` 才返回孤儿行，且不拿 id 冒充名字。"""
+    store = FakeAdminStore(policies=[_policy(7, on=["market.limit_up"])])
+    directory = FakeDirectory([])
+
+    result = await ListSubscriptions(store, directory).execute(
+        include_orphans=True, page=1, page_size=50
+    )
+
     assert result["items"][0]["agent_id"] == 7
     assert result["items"][0]["agent_name"] is None
     assert result["items"][0]["agent_status"] is None
+    assert result["total"] == 1
+    assert result["orphan_count"] == 1
+
+
+async def test_orphan_count_counts_hidden_rows_only():
+    """一个真 agent + 两个孤儿：默认只返回 1 条，orphan_count 报 2。"""
+    store = FakeAdminStore(
+        policies=[_policy(1), _policy(8), _policy(9, on=["risk.stop_loss"])]
+    )
+    directory = FakeDirectory([_agent(1, name="real-bot")])
+
+    default = await ListSubscriptions(store, directory).execute(page=1, page_size=50)
+    included = await ListSubscriptions(store, directory).execute(
+        include_orphans=True, page=1, page_size=50
+    )
+
+    assert [item["agent_id"] for item in default["items"]] == [1]
+    assert default["total"] == 1
+    assert default["orphan_count"] == 2
+    assert [item["agent_id"] for item in included["items"]] == [1, 8, 9]
+    assert included["total"] == 3
+    assert included["orphan_count"] == 2
 
 
 async def test_has_budget_filter():
@@ -413,6 +451,20 @@ async def test_route_lists_subscriptions_with_filter(fakes: _Session):
     assert response["code"] == 0
     assert [item["agent_id"] for item in response["data"]["items"]] == [1, 2]
     assert response["data"]["items"][0]["subscribed_to_event_type"] is True
+
+
+async def test_route_excludes_orphans_unless_asked(fakes: _Session):
+    fakes.directory.agents.pop(2)  # agent 2 的行没了 = 孤儿
+
+    default = await routes.admin_list_event_subscriptions(None, fakes)
+    included = await routes.admin_list_event_subscriptions(
+        None, fakes, include_orphans=True
+    )
+
+    assert [item["agent_id"] for item in default["data"]["items"]] == [1]
+    assert default["data"]["orphan_count"] == 1
+    assert [item["agent_id"] for item in included["data"]["items"]] == [1, 2]
+    assert included["data"]["items"][1]["agent_name"] is None
 
 
 async def test_route_rejects_unregistered_event_type(fakes: _Session):

@@ -1,6 +1,6 @@
 """事件流探针：`event` 还在进、`wake_queue` 没有积压成山、死信没有堆起来。
 
-只读三句 SQL；不清理死信、不重放（那是另一个切片的事）。
+只读几句 SQL；不清理死信、不重放（那是另一个切片的事）。
 """
 
 from __future__ import annotations
@@ -25,21 +25,44 @@ EVENT_DEAD_LETTER_WARN = 10
 EVENT_QUERY_TIMEOUT_SECONDS = 5.0
 
 
+def _orphan_note(
+    *, orphan_wakes: int, orphan_policy: int, orphan_runs: int
+) -> str:
+    """三类孤儿里任意一类 > 0 就给一句可执行的清理提示。"""
+    segments = []
+    if orphan_wakes:
+        segments.append(f"{orphan_wakes} 条唤醒")
+    if orphan_policy:
+        segments.append(f"{orphan_policy} 条订阅")
+    if orphan_runs:
+        segments.append(f"{orphan_runs} 条运行账")
+    if not segments:
+        return ""
+    return f"其中 {'、'.join(segments)} 是孤儿（agent 已删），可跑 POST /wakes/reap 清理"
+
+
 def evaluate_event_stream(
-    *, backlog: int, dead: int, orphan_wakes: int = 0
+    *,
+    backlog: int,
+    dead: int,
+    orphan_wakes: int = 0,
+    orphan_policy: int = 0,
+    orphan_runs: int = 0,
 ) -> tuple[CheckStatus, str]:
     """按积压 / 死信条数给结论。阈值单独抽出来，边界值才好测。
 
-    积压判据**排除孤儿**（`agent` 行已不存在的残留唤醒）：孤儿不是「系统处理不过来」，
-    而是数据残留，拉响 warn 只会把真积压淹在噪声里。死信判据不受影响。
+    积压判据**只排除 `wake_queue` 孤儿**（`agent` 行已不存在的残留唤醒）：孤儿不是
+    「系统处理不过来」，而是数据残留，拉响 warn 只会把真积压淹在噪声里。订阅
+    （`wake_policy`）和运行账（`run_record`）的孤儿不占队列，不影响积压判据。
+    死信判据不受影响。
     """
     effective_backlog = max(backlog - orphan_wakes, 0)
     over_backlog = effective_backlog > EVENT_BACKLOG_WARN
     over_dead = dead > EVENT_DEAD_LETTER_WARN
-    orphan_note = (
-        f"其中 {orphan_wakes} 条是孤儿（agent 已删），可跑 POST /wakes/reap 清理"
-        if orphan_wakes > 0
-        else ""
+    note = _orphan_note(
+        orphan_wakes=orphan_wakes,
+        orphan_policy=orphan_policy,
+        orphan_runs=orphan_runs,
     )
     if over_backlog or over_dead:
         parts = [f"积压 {effective_backlog} 条"]
@@ -49,12 +72,12 @@ def evaluate_event_stream(
         if over_dead:
             dead_text += f"（>{EVENT_DEAD_LETTER_WARN}）"
         parts.append(dead_text)
-        if orphan_note:
-            parts.append(orphan_note)
+        if note:
+            parts.append(note)
         return "warn", "，".join(parts)
     detail = f"积压 {effective_backlog} 条，死信 {dead} 条"
-    if orphan_note:
-        detail = f"{detail}；{orphan_note}"
+    if note:
+        detail = f"{detail}；{note}"
     return "ok", detail
 
 
@@ -100,13 +123,34 @@ class EventStreamSelfCheck:
                         ).scalar_one()
                     )
                     # 孤儿：`agent` 行已经不存在（跨域没加 FK，硬删/库还原会留下残行）。
-                    # 判据与 `SqlEventStore._orphan_wake_where()` 同口径：不看软删。
+                    # 判据与 `SqlEventStore._orphan_where()` 同口径：不看软删。
                     orphans = int(
                         (
                             await session.execute(
                                 text(
                                     "SELECT count(*) FROM wake_queue w "
                                     "WHERE NOT EXISTS (SELECT 1 FROM agent a WHERE a.id = w.agent_id)"
+                                )
+                            )
+                        ).scalar_one()
+                    )
+                    # 订阅与运行账的孤儿：不占队列，但会让「谁订阅了 X」后台数出幽灵行
+                    orphan_policy = int(
+                        (
+                            await session.execute(
+                                text(
+                                    "SELECT count(*) FROM wake_policy p "
+                                    "WHERE NOT EXISTS (SELECT 1 FROM agent a WHERE a.id = p.agent_id)"
+                                )
+                            )
+                        ).scalar_one()
+                    )
+                    orphan_runs = int(
+                        (
+                            await session.execute(
+                                text(
+                                    "SELECT count(*) FROM run_record r "
+                                    "WHERE NOT EXISTS (SELECT 1 FROM agent a WHERE a.id = r.agent_id)"
                                 )
                             )
                         ).scalar_one()
@@ -120,13 +164,19 @@ class EventStreamSelfCheck:
             )
 
         status, detail = evaluate_event_stream(
-            backlog=backlog, dead=dead, orphan_wakes=orphans
+            backlog=backlog,
+            dead=dead,
+            orphan_wakes=orphans,
+            orphan_policy=orphan_policy,
+            orphan_runs=orphan_runs,
         )
         metrics: dict[str, Any] = {
             "backlog": backlog,
             # 扣掉孤儿后的「真积压」：结论按它判，明细也按它显示
             "backlog_effective": max(backlog - orphans, 0),
             "orphan_wakes": orphans,
+            "orphan_policy": orphan_policy,
+            "orphan_runs": orphan_runs,
             "dead": dead,
         }
         if latest is not None:

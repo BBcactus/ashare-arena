@@ -372,12 +372,13 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
 async def reap_timeouts(
     timeout_seconds: Annotated[int, Query(ge=1)] = 300,
 ):
-    """超时代关 + 超租约认领回收 + 孤儿唤醒清理：供调度器/运维手动触发（幂等）。"""
+    """超时代关 + 超租约认领回收 + 孤儿行清理：供调度器/运维手动触发（幂等）。"""
     async with session_scope() as session:
         store = SqlEventStore(session)
         reaped = await ReapTimeouts(store, timeout_seconds=timeout_seconds).execute()
         requeued = await ReapStaleClaims(store).execute()
-        # agent 行已不存在的唤醒项：数据残留，不是消费侧卡住（`reaped`/`requeued` 语义不变）
+        # agent 行已不存在的残留（wake_queue / wake_policy / run_record）：
+        # 数据残留，不是消费侧卡住（`reaped`/`requeued` 语义不变）
         orphans = await ReapOrphanWakes(store).execute()
     return api_ok(
         {

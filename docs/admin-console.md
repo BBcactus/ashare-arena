@@ -252,7 +252,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 重放 | `POST /admin/events/{id}/replay` → 重新入队，**沿用原 dedupe_key 幂等**，写审计 |
 | 死信队列 | DLQ 列表 / 重投 / 标记丢弃（丢弃必须 reason） |
 | 手动发事件 | 仅 P0/P1，schema 校验 + 二次确认；`origin=admin:<id>`，60s 内不回灌给同 agent（防自激） |
-| 订阅查看 | 各 agent 的 `wake_policy` 只读（跨 agent 反查「谁订阅了 X」），修改跳转 Agent 详情 ✅ |
+| 订阅查看 | 各 agent 的 `wake_policy` 只读（跨 agent 反查「谁订阅了 X」），默认排除 agent 行已删除的孤儿订阅，修改跳转 Agent 详情 ✅ |
 
 - **事件 payload 只当数据不当指令**（`security.md` §六），后台渲染一律转义。
 
@@ -272,6 +272,7 @@ POST /api/v1/admin/auth/login  {username, password}
 > - **这是订阅清单，不是 agent 清单**：没有 `wake_policy` 行的 agent 不出现——「没配过订阅」和「配了空列表」是两件事，混在一起会让管理员去追一个根本不存在的 agent。详情端点则对没有 `wake_policy` 行的 agent 回 **404 `subscription.not_found`**，因为「这个 agent 没配订阅」和「没这个 agent」必须分得开。
 > - **`subscribed_to_event_type` 是三态**：传了 `event_type` 是 `true`、没传是 `null`。**不编 `false`**——那会把「没筛选」显示成「不订阅」。
 > - **`agent_name` 可以为 `null`**：`agent` 行已不存在（软删残留）时不给 id 冒充名字，也不逐行 `session.get`（一页一次 `IN (...)` 批量查，避免每页 50 行放大成 51 次往返）。
+> - **孤儿订阅默认排除、隐藏但告知**：`agent` 行已不存在的 `wake_policy` 行不可能再唤醒任何人，默认不返回（真库 48 行里有 44 行是孤儿，不排除就等于把页面做成噪声）；响应带 `orphan_count` 告诉管理员被挡掉几条，`include_orphans=true` 才返回，前端整行置灰并标「agent 已删除」。详情端点按 id 直接取，孤儿本就不该有详情（404 `subscription.not_found`）。
 > - **`matched_event_types` 在后端展开**：`market.*` 覆盖哪些类型只有 `domain/catalog.py` 的 `EVENT_SEVERITY` 知道，展开后前端不用硬编 46 个类型；前端的事件类型下拉直接复用 `lib/event-catalog.ts` 的 `EVENT_TYPES` 镜像。
 > - **事件详情里的「查看订阅者」**：切到订阅 tab 并带上该事件类型做过滤，把「这条事件投给了谁」和「谁订阅了这类事件」连成一条路径。
 > - 真库只读实测（2026-11-22，`ListSubscriptions` / `GetSubscription` 直连真库跑一遍）：`wake_policy` **48 行**，`agent` 表只有 **4 行**（`awu` / `awu-alpha` / `awu-beta` / `smoke-tmp-25431-renamed`），所以 **44 行的 `agent_name` 为 `null`**（显示成 `#<id>`）——软删残留的极端样本，正好验证了「不拿 id 冒充名字」这条口径。`on` 里普遍含 `schedule.*` / `market.*` / `risk.*` 三条通配，传 `event_type=market.limit_up` → **48 条全命中**；若落成 SQL 精确匹配会是 **0 条**，这就是「必须走 `match_subscription`」的实证。`GetSubscription(agent_id=2)` 展开出 **28** 个类型、`recent_wakes` 10 条且 id 倒序（64…45）。

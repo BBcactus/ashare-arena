@@ -746,11 +746,13 @@ function SubscriptionsTab({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [hasBudget, setHasBudget] = useState(false);
+  const [includeOrphans, setIncludeOrphans] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
 
   const query: AdminEventSubscriptionQuery = {
     event_type: eventType ?? undefined,
     has_budget: hasBudget ? true : undefined,
+    include_orphans: includeOrphans || undefined,
     page,
     page_size: pageSize,
   };
@@ -783,6 +785,16 @@ function SubscriptionsTab({
         >
           有预算
         </Button>
+        <Button
+          size="sm"
+          variant={includeOrphans ? "secondary" : "ghost"}
+          onClick={() => {
+            setIncludeOrphans((prev) => !prev);
+            setPage(1);
+          }}
+        >
+          含已删除 agent
+        </Button>
       </div>
 
       <Card>
@@ -792,6 +804,11 @@ function SubscriptionsTab({
             {subscriptions.data ? (
               <span className="ml-1.5 font-normal text-muted-foreground num">
                 {subscriptions.data.total}
+              </span>
+            ) : null}
+            {!includeOrphans && (subscriptions.data?.orphan_count ?? 0) > 0 ? (
+              <span className="ml-1.5 font-normal text-muted-foreground num">
+                +{subscriptions.data?.orphan_count} 条已删除 agent
               </span>
             ) : null}
           </CardTitle>
@@ -824,40 +841,51 @@ function SubscriptionsTab({
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {items.map((row) => (
-                  <TableRow
-                    key={row.agent_id}
-                    className="cursor-pointer"
-                    onClick={() => setSelected(row.agent_id)}
-                  >
-                    <TableCell className="text-sm">
-                      {row.agent_name ?? (
-                        <span className="text-muted-foreground">
-                          #{row.agent_id}
+                {items.map((row) => {
+                  // `agent` 行已不存在：整行置灰并明说，别让管理员以为这是个真 agent
+                  const orphan = row.agent_name === null;
+                  return (
+                    <TableRow
+                      key={row.agent_id}
+                      className={cn("cursor-pointer", orphan && "opacity-60")}
+                      onClick={() => setSelected(row.agent_id)}
+                    >
+                      <TableCell className="text-sm">
+                        <span className="flex items-center gap-1.5">
+                          {row.agent_name ?? (
+                            <span className="text-muted-foreground">
+                              #{row.agent_id}
+                            </span>
+                          )}
+                          {orphan ? (
+                            <Badge variant="outline" className="text-xs">
+                              agent 已删除
+                            </Badge>
+                          ) : null}
                         </span>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      <AgentStatusBadge status={row.agent_status} />
-                    </TableCell>
-                    <TableCell>
-                      <span className="flex flex-wrap gap-1">
-                        {row.on.map((pattern) => (
-                          <SubscriptionBadge key={pattern} pattern={pattern} />
-                        ))}
-                      </span>
-                    </TableCell>
-                    <TableCell className="text-sm">
-                      {eventSeverityLabel(row.priority)}
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      {formatConditions(row.budget)}
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      {formatConditions(row.where)}
-                    </TableCell>
-                  </TableRow>
-                ))}
+                      </TableCell>
+                      <TableCell>
+                        <AgentStatusBadge status={row.agent_status} />
+                      </TableCell>
+                      <TableCell>
+                        <span className="flex flex-wrap gap-1">
+                          {row.on.map((pattern) => (
+                            <SubscriptionBadge key={pattern} pattern={pattern} />
+                          ))}
+                        </span>
+                      </TableCell>
+                      <TableCell className="text-sm">
+                        {eventSeverityLabel(row.priority)}
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {formatConditions(row.budget)}
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {formatConditions(row.where)}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           )}
