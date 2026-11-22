@@ -849,6 +849,6 @@ export interface NewsStatsFact {
   total: number;
   by_source: Record<string, number>;
   by_day: NewsDayCount[];
-  /** 题材榜：按 q/日期范围统计，不随 `source` 收窄（切来源时不清零）。 */
+  /** 题材榜：按 q + 日期范围 + `source` 统计，切媒体时题材分布跟着变。 */
   by_topic: NewsTopicCount[];
 }

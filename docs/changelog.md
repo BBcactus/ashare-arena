@@ -12,6 +12,14 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：资讯页题材榜随来源统计 + 默认定位当天（2026-11-22）
+
+- 断链：`news/stats` 的 `by_topic` 用 `source=None`，切媒体题材榜不动；前端 `useNewsStats` 又把 `source` 从类型里 Omit 掉，参数永远传不下去。资讯页入口处 `days`/`date` 都缺省为空，进来是「全部」而不是当天。
+- 后端（`infrastructure/sync_repository.py` `news_stats`）：两个口径拆开——`total` / `by_source` / `by_day` 用 `source=None` 的全量 filters（统计条切来源不归零，保留 m01513 修好的行为）；`by_topic` 改用带 `source` 的 filters，题材榜随所选媒体变化。路由与用例 docstring 同步。
+- 前端：`useNewsStats` 重新接收并透传 `source`（queryKey 加 source 段），仍不接受 `topic`（题材榜本身是聚合，选题材不该把它自己筛掉）；`NewsPage` 改为 `useNewsStats({ q, source, days, date })`。
+- 默认当天：`NewsPage` 用 `params.has("days")` 区分「入口默认」与「显式全部」——两者都为空时 `date` 缺省 `todayCN()`（不写回 URL）；`selectDays` 总是显式写 `days`（「全部」也写 `days=0`），`selectDate("")` 清空日期时同时写 `days=0`，避免退回入口默认；日期范围 chip 的禁用条件改用显式 `dateParam`，入口默认下仍可点范围。
+- 验证：`pytest` 760 passed（新增 `test_stats_by_topic_switches_with_source`，改 `test_stats_by_topic_follows_source_while_summary_stays_global`）、ruff 干净、`tsc -b` + `npm run build` 通过、`check_docs.py` 0 error 0 warning。
+
 ### ✅ 已落地：涨停页按天查看历史（2026-11-22）
 
 - 断链：四个池子接口早就吃 `trade_date`，但前端永远不传，涨停页只能看最新一天；日期选择器还缺一份「哪些交易日有完整数据」的清单。

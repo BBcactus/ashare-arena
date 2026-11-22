@@ -485,18 +485,20 @@ export function useNews(source = "", limit = 100) {
 /**
  * 资讯全量统计（原始口径，不去重）：总数 / 分源 / 分天 / 题材榜，60s 刷新。
  *
- * 刻意不接受 `source` / `topic`：统计条与题材榜要始终是全范围口径，
- * 选了来源或题材时三源计数、题材计数都不能跟着归零。
+ * `source` 透传给后端，只收窄题材榜（切媒体时题材分布跟着变）；
+ * 总数 / 分源 / 分天始终是全量口径，不因 `source` 归零。
+ * 刻意不接受 `topic`：题材榜是聚合结果，选了题材不应把它自己筛掉。
  */
 export function useNewsStats(
-  params: Omit<NewsQuery, "page" | "pageSize" | "source" | "topic"> = {}
+  params: Omit<NewsQuery, "page" | "pageSize" | "topic"> = {}
 ) {
-  const { q = "", days = 0, date = "" } = params;
+  const { q = "", source = "", days = 0, date = "" } = params;
   const keyword = q.trim();
   return useQuery({
-    queryKey: ["market", "news-stats", keyword, days, date],
+    queryKey: ["market", "news-stats", source, keyword, days, date],
     queryFn: () =>
       apiGet<ToolResult<NewsStatsFact>>("/market/news/stats", {
+        source: source || undefined,
         q: keyword || undefined,
         days,
         date: date || undefined,

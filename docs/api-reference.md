@@ -147,7 +147,7 @@ code_anchor: [backend/app]
 | GET | `/market/search?q=&limit=&kind=` | 个股 + 板块模糊搜索（代码/名称/全拼/首字母，精确代码优先；limit 1–50） |
 | GET | `/market/index-snapshot` | 6 个 A 股指数最新点位 + 9 个外盘（盘中缺当日时按指数补实时；外盘缺失 `unavailable=true`，不换标的） |
 | GET | `/market/news?q=&source=&topic=&days=&date=&page=&page_size=` | 资讯（本地 `news` 表；`news-collect` 每 20 分钟并发采财联社 / 华尔街见闻 / 同花顺三源；`limit` 1–100；不传 `source` 时按标题同题去重（主源 `cls > wscn > ths`），传 `source` 时只回该源且不归并；`topic` 按 `topics.sectors[].name` 过滤，与其它条件 AND） |
-| GET | `/market/news/stats?q=&days=&date=` | 资讯原始统计（不去重）：`total` / `by_source` / `by_day` / `by_topic`（题材计数 Top15，**不随 `source` 收窄**，与统计条同口径） |
+| GET | `/market/news/stats?q=&source=&days=&date=` | 资讯原始统计（不去重）：`total` / `by_source` / `by_day` / `by_topic`（题材计数 Top15）。`source` 只收窄题材榜（切媒体时题材分布跟着变）；`total` / `by_source` / `by_day` 始终全量口径，不因 `source` 归零 |
 | GET | `/market/quotes?codes=600000,000001` | 批量行情（自选表补价用，≤50 只；拿不到的进 `missing`，不当 0） |
 
 > 日期参数统一用 `?date=YYYY-MM-DD`（内部别名 `date`，写 `trade_date` 会被忽略）。

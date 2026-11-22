@@ -1612,15 +1612,20 @@ class SqlSyncRepository:
     ) -> dict:
         """原始条数统计（**不去重**）：总数 / 分源 / 分天（上海时区，最多近 90 天）/ 题材。
 
-        `by_topic` 的题材计数按 `q` + 时间窗统计、**不按 `source` 收窄**：切到某来源时
-        其它源的题材计数不能清零，否则题材榜会随来源切换整体变形（与统计条同口径）。
+        两个口径刻意不同：
+        - `total` / `by_source` / `by_day` 按全量统计，**忽略 `source`**：统计条切来源时
+          三源计数不能归零，否则用户看不出其它源还有多少条。
+        - `by_topic` **跟随 `source` 收窄**：题材榜要反映当前所选媒体的题材分布，
+          切媒体时题材榜随之变化。
         展开用 SQL 的 `jsonb_array_elements`，不把全量资讯拉回 Python 数。
         """
-        filters = self._news_filters(q=q, source=source, since=since, until=until)
+        overall_filters = self._news_filters(
+            q=q, source=None, since=since, until=until
+        )
         source_rows = (
             await self._session.execute(
                 select(News.source, func.count().label("count"))
-                .where(*filters)
+                .where(*overall_filters)
                 .group_by(News.source)
             )
         ).all()
@@ -1629,7 +1634,7 @@ class SqlSyncRepository:
         day_rows = (
             await self._session.execute(
                 select(day_expr.label("day"), func.count().label("count"))
-                .where(*filters)
+                .where(*overall_filters)
                 .group_by(day_expr)
                 .order_by(day_expr.desc())
                 .limit(NEWS_STATS_DAYS)
@@ -1647,7 +1652,9 @@ class SqlSyncRepository:
                 .select_from(News)
                 .join(sector, true())
                 .where(
-                    *self._news_filters(q=q, source=None, since=since, until=until),
+                    *self._news_filters(
+                        q=q, source=source, since=since, until=until
+                    ),
                     topic_expr.is_not(None),
                     topic_expr != "",
                 )

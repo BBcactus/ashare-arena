@@ -281,7 +281,10 @@ class GetNews:
 
 
 class GetNewsStats:
-    """资讯原始统计（**不去重**，统计库里真实条数）：总数 / 分源 / 分天。"""
+    """资讯原始统计（**不去重**，统计库里真实条数）：总数 / 分源 / 分天 / 题材。
+
+    `source` 只收窄题材榜（`by_topic`），总数与分源分天仍是全量口径，见仓储实现。
+    """
 
     def __init__(self, repo_scope: RepoScope) -> None:
         self._repo_scope = repo_scope

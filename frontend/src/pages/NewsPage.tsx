@@ -205,11 +205,13 @@ function SectorChip({
  * 资讯页（电报流）：左侧「天 + 小时」分段的资讯流，右侧题材榜 + 按天入口。
  *
  * 搜索 / 来源 / 题材 / 日期范围 / 指定某天 / 分页都走后端（`q`、`source`、`topic`、
- * `days`、`date`、`page`），`page` 在筛选变化时回 1；统计条与题材榜取全量口径
- * （`useNewsStats` 不传 source / topic），切来源或题材时计数不归零。
+ * `days`、`date`、`page`），`page` 在筛选变化时回 1。URL 上没有 `days` / `date`
+ * 时默认看当天；点过范围或日期后以 URL 为准（「全部」写 `days=0`，不靠删参数）。
+ * 统计条的 total / by_source 是全量口径，题材榜随 `source` 变化。
  */
 export function NewsPage() {
   const [params, setParams] = useSearchParams();
+  const today = todayCN();
 
   const rawSource = (params.get("source") ?? "").trim();
   const source = SOURCES.some((item) => item.value === rawSource)
@@ -217,10 +219,14 @@ export function NewsPage() {
     : "";
   const q = (params.get("q") ?? "").trim();
   const topic = (params.get("topic") ?? "").trim();
+  // URL 上既没有 `days` 也没有 `date` 是「入口默认」：定位到当天。
+  // 点过范围/日期后 URL 一定带显式参数，不再套这个默认（否则「全部」会和入口撞在一起）。
+  const hasDays = params.has("days");
   const rawDays = Number(params.get("days") ?? 0);
   const days = DAY_RANGES.some((item) => item.value === rawDays) ? rawDays : 0;
   const rawDate = (params.get("date") ?? "").trim();
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : "";
+  const dateParam = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : "";
+  const date = dateParam || (hasDays ? "" : today);
   const rawPage = Number(params.get("page") ?? 1);
   const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
 
@@ -267,8 +273,8 @@ export function NewsPage() {
     page,
     pageSize: PAGE_SIZE,
   });
-  // 统计条 / 题材榜是全范围口径：不传 source / topic，否则切来源或题材后计数会整片归零
-  const stats = useNewsStats({ q, days, date });
+  // 统计条的 total / by_source 由后端保持全量口径；`source` 只收窄题材榜
+  const stats = useNewsStats({ q, source, days, date });
 
   const fact = news.data?.fact ?? null;
   const statsFact = stats.data?.fact ?? null;
@@ -293,10 +299,12 @@ export function NewsPage() {
     updateParams({ topic: next || null });
   };
   const selectDays = (next: number) => {
-    updateParams({ days: next ? String(next) : null, date: null });
+    // 总是显式写 days：「全部」也写 days=0，才能和「入口默认当天」区分开
+    updateParams({ days: String(next), date: null });
   };
   const selectDate = (next: string) => {
-    updateParams({ date: next || null });
+    // 清空日期时落到显式的「全部」，否则会退回入口默认的今天
+    updateParams({ date: next || null, days: next ? null : "0" });
   };
   const goPage = (next: number) => {
     updateParams(
@@ -309,7 +317,6 @@ export function NewsPage() {
     SOURCES.find((item) => item.value === source)?.label ?? "全部";
   const asOf = news.data?.as_of;
   const totalCount = statsFact?.total ?? fact?.total ?? items.length;
-  const today = todayCN();
   const dateBase = date || today;
   const emptyMessage = q
     ? `没有匹配「${q}」的资讯`
@@ -393,7 +400,7 @@ export function NewsPage() {
                     !date && days === item.value ? "default" : "outline"
                   }
                   className="h-7 px-3 text-xs"
-                  disabled={Boolean(date)}
+                  disabled={Boolean(dateParam)}
                   onClick={() => selectDays(item.value)}
                 >
                   {item.label}

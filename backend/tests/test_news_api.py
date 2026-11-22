@@ -109,16 +109,16 @@ class FakeNewsRepo:
 
     async def news_stats(self, *, q=None, source=None, since=None, until=None) -> dict:
         self.stats_calls.append({"q": q, "source": source, "since": since, "until": until})
-        rows = self._filtered(q, source, since, until)
+        # 总数 / 分源 / 分天是全量口径（忽略 source）；题材榜跟随 source
+        rows = self._filtered(q, None, since, until)
         by_source: dict[str, int] = {}
         by_day: dict[str, int] = {}
         for row in rows:
             by_source[row["source"]] = by_source.get(row["source"], 0) + 1
             day = row["published_at"].astimezone(CN_TZ).date().isoformat()
             by_day[day] = by_day.get(day, 0) + 1
-        # 题材榜不按 source 收窄（切来源时题材计数不清零）
         topic_counts: dict[str, int] = {}
-        for row in self._filtered(q, None, since, until):
+        for row in self._filtered(q, source, since, until):
             for sector in (row.get("topics") or {}).get("sectors") or []:
                 name = (sector.get("name") or "").strip()
                 if name:
@@ -373,7 +373,7 @@ def test_stats_empty_returns_zero_shapes():
     assert result.fact == {"total": 0, "by_source": {}, "by_day": [], "by_topic": []}
 
 
-def test_stats_by_topic_ignores_source_narrowing():
+def test_stats_by_topic_follows_source_while_summary_stays_global():
     rows = [
         _row("c1", source="cls", title="一", sectors=["新能源汽车", "锂电"]),
         _row("w1", source="wscn", title="二", sectors=["新能源汽车"]),
@@ -382,12 +382,32 @@ def test_stats_by_topic_ignores_source_narrowing():
 
     fact = _run_stats(FakeNewsRepo(rows), source="cls").fact
 
-    # 总数/分源仍按 source 收窄，题材榜是全范围口径（切来源时不清零）
-    assert fact["total"] == 1
-    assert fact["by_source"] == {"cls": 1}
+    # 题材榜随 source 收窄；总数 / 分源仍是全量口径（切来源不归零）
+    assert fact["total"] == 3
+    assert fact["by_source"] == {"cls": 1, "wscn": 1, "ths": 1}
     assert fact["by_topic"] == [
-        {"name": "新能源汽车", "count": 2},
+        {"name": "新能源汽车", "count": 1},
         {"name": "锂电", "count": 1},
+    ]
+
+
+def test_stats_by_topic_switches_with_source():
+    rows = [
+        _row("c1", source="cls", title="一", sectors=["半导体"]),
+        _row("w1", source="wscn", title="二", sectors=["新能源汽车"]),
+    ]
+    repo = FakeNewsRepo(rows)
+
+    assert _run_stats(repo, source="cls").fact["by_topic"] == [
+        {"name": "半导体", "count": 1}
+    ]
+    assert _run_stats(repo, source="wscn").fact["by_topic"] == [
+        {"name": "新能源汽车", "count": 1}
+    ]
+    # 不传 source 时是全部题材
+    assert _run_stats(repo).fact["by_topic"] == [
+        {"name": "半导体", "count": 1},
+        {"name": "新能源汽车", "count": 1},
     ]
 
 

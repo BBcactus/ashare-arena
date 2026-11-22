@@ -387,7 +387,8 @@ async def get_news_stats(
 ):
     """资讯原始统计（不去重，库中真实条数）：总数 / 分源 / 分天 / 题材榜。
 
-    `by_topic` 不随 `source` 收窄（题材榜是全局口径）；前端统计条也不再传 `source`。
+    `source` 只收窄题材榜（切媒体时题材分布跟着变）；总数 / 分源 / 分天始终全量口径，
+    不因 `source` 归零。
     """
     result = await _container(request).get_news_stats.execute(
         q=q, source=source, days=days, date=date
