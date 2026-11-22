@@ -110,7 +110,46 @@ $frontendWin = Start-Process powershell -ArgumentList @(
 ) -PassThru
 $frontendWin.Id | Set-Content -Path (Join-Path $root ".dev-frontend.pid") -Encoding ascii
 
+# 4. 访问地址
+# 前后端都绑 0.0.0.0，局域网设备用本机 IPv4 访问。取「有默认网关 + DHCP」的物理网卡，
+# 并排除 WSL / Tailscale / Meta(Quest Link) / Hyper-V 等虚拟网卡——它们也有默认网关，
+# 但局域网里的手机连不上（本机实测：Meta 网卡 198.18.0.1 会盖过 WLAN 的 192.168.x.x）。
+$virtualAlias = 'WSL|vEthernet|Loopback|Tailscale|Meta|Virtual|VMware|VirtualBox|Hyper-V|Bluetooth'
+$lanIp = $null
+try {
+    $lanIp = (@(Get-NetIPConfiguration -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPv4Address -and $_.InterfaceAlias -notmatch $virtualAlias } |
+        ForEach-Object {
+            foreach ($a in $_.IPv4Address) {
+                [pscustomobject]@{
+                    IP         = $a.IPAddress
+                    HasGateway = [bool]$_.IPv4DefaultGateway
+                    IsDhcp     = ($a.PrefixOrigin -eq 'Dhcp')
+                }
+            }
+        } |
+        Where-Object { $_.IP -notlike '127.*' -and $_.IP -notlike '169.254.*' } |
+        Sort-Object -Property @{ Expression = 'HasGateway'; Descending = $true }, @{ Expression = 'IsDhcp'; Descending = $true }) |
+        Select-Object -First 1).IP
+} catch {}
+if (-not $lanIp) {
+    $lanIp = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.IPAddress -notlike '127.*' -and
+            $_.IPAddress -notlike '169.254.*' -and
+            $_.InterfaceAlias -notmatch $virtualAlias
+        } | Select-Object -First 1 -ExpandProperty IPAddress) | Select-Object -First 1
+}
+
 Write-Host ""
 Write-Host "已启动（各开一个窗口，关窗口即停对应服务）" -ForegroundColor Green
 Write-Host "   前端 http://localhost:5173" -ForegroundColor Green
 Write-Host "   后端 http://localhost:8700/docs" -ForegroundColor Green
+if ($lanIp) {
+    Write-Host "   局域网其他设备：" -ForegroundColor Green
+    Write-Host "     前端 http://${lanIp}:5173" -ForegroundColor Green
+    Write-Host "     后端 http://${lanIp}:8700/docs" -ForegroundColor Green
+    Write-Host "   连不上时检查 Windows 防火墙是否放行 5173/8700 入站" -ForegroundColor DarkGray
+} else {
+    Write-Warning "未找到局域网 IPv4 地址，其他设备访问请用本机实际 IPv4"
+}

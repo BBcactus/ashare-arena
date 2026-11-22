@@ -25,7 +25,8 @@ CMD = [
     "uvicorn",
     "app.main:app",
     "--host",
-    "127.0.0.1",
+    # 0.0.0.0 = 监听所有网卡，局域网内其他设备可达 http://<本机IPv4>:8700/docs
+    "0.0.0.0",
     "--port",
     "8700",
     "--timeout-graceful-shutdown",
