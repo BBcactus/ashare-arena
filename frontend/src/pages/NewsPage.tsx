@@ -41,7 +41,6 @@ const DAY_RANGES = [
   { value: 30, label: "近30天" },
 ] as const;
 
-const TOPIC_LIMIT = 15;
 const PAGE_SIZE = 20;
 
 interface NewsGroup {
@@ -78,22 +77,6 @@ function contentSummary(item: NewsItem): string {
   return stripped === item.title ? "" : stripped;
 }
 
-/** 前端聚合当前结果里的题材出现次数（后端没有 topics 聚合接口）。 */
-function aggregateTopics(items: NewsItem[]): { name: string; count: number }[] {
-  const counts = new Map<string, number>();
-  for (const item of items) {
-    for (const sector of item.topics?.sectors ?? []) {
-      const name = sector.name?.trim();
-      if (!name) continue;
-      counts.set(name, (counts.get(name) ?? 0) + 1);
-    }
-  }
-  return [...counts.entries()]
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh"))
-    .slice(0, TOPIC_LIMIT)
-    .map(([name, count]) => ({ name, count }));
-}
-
 /** A/S 是财联社的重要度口径；wscn 的 score、ths 的颜色不套用这套语义。 */
 function isImportant(item: NewsItem): boolean {
   return (
@@ -124,7 +107,7 @@ function NewsRow({
   onSelectTopic,
 }: {
   item: NewsItem;
-  topic: string | null;
+  topic: string;
   onSelectTopic: (name: string) => void;
 }) {
   const meta = SOURCE_META[item.source] ?? {
@@ -221,18 +204,19 @@ function SectorChip({
 /**
  * 资讯页（电报流）：左侧「天 + 小时」分段的资讯流，右侧题材榜 + 按天入口。
  *
- * 搜索 / 日期范围 / 指定某天 / 分页都走后端（`q`、`days`、`date`、`page`），
- * `page` 在筛选变化时回 1；题材榜仍是当前页内的客户端过滤（「当前页再看某题材」）。
+ * 搜索 / 来源 / 题材 / 日期范围 / 指定某天 / 分页都走后端（`q`、`source`、`topic`、
+ * `days`、`date`、`page`），`page` 在筛选变化时回 1；统计条与题材榜取全量口径
+ * （`useNewsStats` 不传 source / topic），切来源或题材时计数不归零。
  */
 export function NewsPage() {
   const [params, setParams] = useSearchParams();
-  const [topic, setTopic] = useState<string | null>(null);
 
   const rawSource = (params.get("source") ?? "").trim();
   const source = SOURCES.some((item) => item.value === rawSource)
     ? rawSource
     : "";
   const q = (params.get("q") ?? "").trim();
+  const topic = (params.get("topic") ?? "").trim();
   const rawDays = Number(params.get("days") ?? 0);
   const days = DAY_RANGES.some((item) => item.value === rawDays) ? rawDays : 0;
   const rawDate = (params.get("date") ?? "").trim();
@@ -274,25 +258,23 @@ export function NewsPage() {
     setSearch((prev) => (prev.trim() === q ? prev : q));
   }, [q]);
 
-  const news = useNewsList({ q, source, days, date, page, pageSize: PAGE_SIZE });
-  const stats = useNewsStats({ q, source, days, date });
+  const news = useNewsList({
+    q,
+    source,
+    topic,
+    days,
+    date,
+    page,
+    pageSize: PAGE_SIZE,
+  });
+  // 统计条 / 题材榜是全范围口径：不传 source / topic，否则切来源或题材后计数会整片归零
+  const stats = useNewsStats({ q, days, date });
 
   const fact = news.data?.fact ?? null;
   const statsFact = stats.data?.fact ?? null;
   const items = fact?.news ?? [];
-  const topics = useMemo(() => aggregateTopics(items), [items]);
-  const filtered = useMemo(
-    () =>
-      topic
-        ? items.filter((item) =>
-            (item.topics?.sectors ?? []).some(
-              (sector) => sector.name === topic
-            )
-          )
-        : items,
-    [items, topic]
-  );
-  const visibleGroups = useMemo(() => groupByHour(filtered), [filtered]);
+  const topics = statsFact?.by_topic ?? [];
+  const visibleGroups = useMemo(() => groupByHour(items), [items]);
   const byDay = statsFact?.by_day ?? [];
 
   const pagination = fact
@@ -306,7 +288,9 @@ export function NewsPage() {
 
   const selectSource = (next: string) => {
     updateParams({ source: next || null });
-    setTopic(null);
+  };
+  const selectTopic = (next: string) => {
+    updateParams({ topic: next || null });
   };
   const selectDays = (next: number) => {
     updateParams({ days: next ? String(next) : null, date: null });
@@ -520,7 +504,7 @@ export function NewsPage() {
                   size="sm"
                   className="h-auto p-0 text-xs"
                   onClick={() => {
-                    setTopic(null);
+                    selectTopic("");
                     if (q) setSearch("");
                     if (date) selectDate("");
                   }}
@@ -550,9 +534,7 @@ export function NewsPage() {
                       item={item}
                       topic={topic}
                       onSelectTopic={(name) =>
-                        setTopic((current) =>
-                          current === name ? null : name
-                        )
+                        selectTopic(topic === name ? "" : name)
                       }
                     />
                   ))}
@@ -579,7 +561,7 @@ export function NewsPage() {
                   variant="ghost"
                   size="sm"
                   className="h-6 px-2 text-[11px]"
-                  onClick={() => setTopic(null)}
+                  onClick={() => selectTopic("")}
                 >
                   清除
                 </Button>
@@ -598,9 +580,7 @@ export function NewsPage() {
                       variant="ghost"
                       size="sm"
                       onClick={() =>
-                        setTopic((current) =>
-                          current === item.name ? null : item.name
-                        )
+                        selectTopic(topic === item.name ? "" : item.name)
                       }
                       className={cn(
                         "h-7 justify-between gap-2 px-2 text-xs font-normal",

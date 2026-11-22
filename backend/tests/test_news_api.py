@@ -21,7 +21,11 @@ from app.marketdata.application.board_history import (
     news_window,
 )
 from app.marketdata.infrastructure.models import News
-from app.marketdata.infrastructure.sync_repository import SqlSyncRepository, _escape_like
+from app.marketdata.infrastructure.sync_repository import (
+    NEWS_TOPIC_LIMIT,
+    SqlSyncRepository,
+    _escape_like,
+)
 from app.shared.kernel.time import CN_TZ, combine_cn, now_utc
 
 BASE = combine_cn(date(2026, 11, 20), time(10, 0))
@@ -35,13 +39,18 @@ def _row(
     content: str = "正文",
     at: datetime | None = None,
     minutes: int = 0,
+    sectors: list[str] | None = None,
 ) -> dict:
     return {
         "id": f"{source}-{news_id}",
         "source": source,
         "title": title,
         "content": content,
-        "topics": {"sectors": [], "stocks": [], "level": ""},
+        "topics": {
+            "sectors": [{"name": name} for name in sectors or []],
+            "stocks": [],
+            "level": "",
+        },
         "published_at": (at or BASE) - timedelta(minutes=minutes),
     }
 
@@ -54,10 +63,15 @@ class FakeNewsRepo:
         self.search_calls: list[dict] = []
         self.stats_calls: list[dict] = []
 
-    def _filtered(self, q, source, since, until) -> list[dict]:
+    def _filtered(self, q, source, since, until, topic=None) -> list[dict]:
         out = []
         for row in self.rows:
             if source and row["source"] != source:
+                continue
+            if topic and not any(
+                (sector.get("name") or "") == topic
+                for sector in (row.get("topics") or {}).get("sectors") or []
+            ):
                 continue
             if q:
                 haystack = f'{row.get("title") or ""} {row.get("content") or ""}'.lower()
@@ -78,12 +92,20 @@ class FakeNewsRepo:
         source: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        topic: str | None = None,
         limit: int = NEWS_SEARCH_MAX,
     ) -> list[dict]:
         self.search_calls.append(
-            {"q": q, "source": source, "since": since, "until": until, "limit": limit}
+            {
+                "q": q,
+                "source": source,
+                "since": since,
+                "until": until,
+                "topic": topic,
+                "limit": limit,
+            }
         )
-        return self._filtered(q, source, since, until)[:limit]
+        return self._filtered(q, source, since, until, topic)[:limit]
 
     async def news_stats(self, *, q=None, source=None, since=None, until=None) -> dict:
         self.stats_calls.append({"q": q, "source": source, "since": since, "until": until})
@@ -94,12 +116,25 @@ class FakeNewsRepo:
             by_source[row["source"]] = by_source.get(row["source"], 0) + 1
             day = row["published_at"].astimezone(CN_TZ).date().isoformat()
             by_day[day] = by_day.get(day, 0) + 1
+        # 题材榜不按 source 收窄（切来源时题材计数不清零）
+        topic_counts: dict[str, int] = {}
+        for row in self._filtered(q, None, since, until):
+            for sector in (row.get("topics") or {}).get("sectors") or []:
+                name = (sector.get("name") or "").strip()
+                if name:
+                    topic_counts[name] = topic_counts.get(name, 0) + 1
         return {
             "total": len(rows),
             "by_source": by_source,
             "by_day": [
                 {"date": day, "count": count}
                 for day, count in sorted(by_day.items(), reverse=True)
+            ],
+            "by_topic": [
+                {"name": name, "count": count}
+                for name, count in sorted(
+                    topic_counts.items(), key=lambda pair: (-pair[1], pair[0])
+                )[:NEWS_TOPIC_LIMIT]
             ],
         }
 
@@ -335,4 +370,74 @@ def test_stats_empty_returns_zero_shapes():
     result = _run_stats(FakeNewsRepo([]))
 
     assert result.gap is None
-    assert result.fact == {"total": 0, "by_source": {}, "by_day": []}
+    assert result.fact == {"total": 0, "by_source": {}, "by_day": [], "by_topic": []}
+
+
+def test_stats_by_topic_ignores_source_narrowing():
+    rows = [
+        _row("c1", source="cls", title="一", sectors=["新能源汽车", "锂电"]),
+        _row("w1", source="wscn", title="二", sectors=["新能源汽车"]),
+        _row("t1", source="ths", title="三"),
+    ]
+
+    fact = _run_stats(FakeNewsRepo(rows), source="cls").fact
+
+    # 总数/分源仍按 source 收窄，题材榜是全范围口径（切来源时不清零）
+    assert fact["total"] == 1
+    assert fact["by_source"] == {"cls": 1}
+    assert fact["by_topic"] == [
+        {"name": "新能源汽车", "count": 2},
+        {"name": "锂电", "count": 1},
+    ]
+
+
+def test_stats_by_topic_sorts_by_count_then_name_and_limits():
+    # 16 个题材各 1 条 + 「热门」3 条：热门排第一，其余按名字升序，截到 NEWS_TOPIC_LIMIT
+    rows = [_row(f"hot{index}", title=f"热门 {index}", sectors=["热门"]) for index in range(3)]
+    rows += [
+        _row(f"t{index}", title=f"题材 {index}", sectors=[f"题材{index:02d}"])
+        for index in range(NEWS_TOPIC_LIMIT + 1)
+    ]
+
+    by_topic = _run_stats(FakeNewsRepo(rows)).fact["by_topic"]
+
+    assert len(by_topic) == NEWS_TOPIC_LIMIT
+    assert by_topic[0] == {"name": "热门", "count": 3}
+    rest = [item["name"] for item in by_topic[1:]]
+    assert rest == sorted(rest)
+
+
+# ---------------------------------------------------------------- 题材过滤
+
+
+def test_topic_filter_matches_sector_name():
+    rows = [
+        _row("c1", title="新能源车销量创新高", sectors=["新能源汽车"]),
+        _row("c2", title="半导体扩产", sectors=["半导体"]),
+        _row("c3", title="新能源车再报", sectors=["新能源汽车"]),
+    ]
+    repo = FakeNewsRepo(rows)
+
+    result = _run_news(repo, topic="新能源汽车")
+
+    assert [row["id"] for row in result.fact["news"]] == ["cls-c1", "cls-c3"]
+    assert result.fact["total"] == 2
+    assert repo.search_calls[0]["topic"] == "新能源汽车"
+
+
+def test_topic_ands_with_source_and_query():
+    rows = [
+        _row("c1", source="cls", title="降准落地", sectors=["银行"]),
+        _row("w1", source="wscn", title="降准落地", sectors=["银行"]),
+        _row("c2", source="cls", title="降准预期", sectors=["证券"]),
+    ]
+
+    result = _run_news(FakeNewsRepo(rows), topic="银行", source="cls", q="降准")
+
+    assert [row["id"] for row in result.fact["news"]] == ["cls-c1"]
+
+
+def test_topic_filter_empty_result_returns_gap():
+    result = _run_news(FakeNewsRepo([_row("c1", sectors=["半导体"])]), topic="银行")
+
+    assert result.gap == "news.empty"

@@ -117,9 +117,19 @@ class _NewsRepo:
         source: str | None = None,
         since=None,
         until=None,
+        topic: str | None = None,
         limit: int = NEWS_SEARCH_MAX,
     ) -> list[dict]:
-        self.calls.append({"q": q, "source": source, "since": since, "until": until, "limit": limit})
+        self.calls.append(
+            {
+                "q": q,
+                "source": source,
+                "since": since,
+                "until": until,
+                "topic": topic,
+                "limit": limit,
+            }
+        )
         rows = [row for row in self.rows if source is None or row["source"] == source]
         return rows[:limit]
 
@@ -145,7 +155,14 @@ def test_get_news_fetches_all_then_merges_before_paging():
     result = asyncio.run(GetNews(_scope(repo)).execute(limit=2))
 
     assert repo.calls == [
-        {"q": None, "source": None, "since": None, "until": None, "limit": NEWS_SEARCH_MAX}
+        {
+            "q": None,
+            "source": None,
+            "since": None,
+            "until": None,
+            "topic": None,
+            "limit": NEWS_SEARCH_MAX,
+        }
     ]
     assert result.fact["count"] == 2
     assert result.fact["total"] == 2  # 去重后 2 条（三源重复算 1 条）

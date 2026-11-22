@@ -832,9 +832,17 @@ export interface NewsDayCount {
   count: number;
 }
 
+/** 题材榜一项：全范围原始资讯（不去重）里该题材出现的条数。 */
+export interface NewsTopicCount {
+  name: string;
+  count: number;
+}
+
 /** 资讯原始统计（**不去重**，库里真实条数）。 */
 export interface NewsStatsFact {
   total: number;
   by_source: Record<string, number>;
   by_day: NewsDayCount[];
+  /** 题材榜：按 q/日期范围统计，不随 `source` 收窄（切来源时不清零）。 */
+  by_topic: NewsTopicCount[];
 }

@@ -211,8 +211,9 @@ def news_window(
 class GetNews:
     """资讯流：按发布时间倒序读本地库（财联社 / 华尔街见闻 / 同花顺三源）。
 
-    先按 q/source/days/date 过滤 → **全量**拉取并同题去重 → 再在去重结果上分页，
+    先按 q/source/topic/days/date 过滤 → **全量**拉取并同题去重 → 再在去重结果上分页，
     这样 `total` 与页边界才是去重后的口径（先 SQL limit 再去重会两边都错）。
+    `topic` 命中 `topics.sectors[].name`，与其它条件是 AND。
     """
 
     def __init__(self, repo_scope: RepoScope) -> None:
@@ -224,6 +225,7 @@ class GetNews:
         limit: int = 30,
         source: str | None = None,
         q: str | None = None,
+        topic: str | None = None,
         days: int = 0,
         date: date_type | None = None,
         page: int = 1,
@@ -235,7 +237,7 @@ class GetNews:
         since, until = news_window(days, date)
         async with self._repo_scope() as repo:
             rows = await repo.search_news(  # type: ignore[attr-defined]
-                q=q, source=source, since=since, until=until, limit=NEWS_SEARCH_MAX
+                q=q, source=source, since=since, until=until, topic=topic, limit=NEWS_SEARCH_MAX
             )
         if not rows:
             return ToolResult.missing("news.empty", as_of=now_utc())

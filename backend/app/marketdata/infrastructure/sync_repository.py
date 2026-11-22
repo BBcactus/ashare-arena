@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import delete, func, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -71,6 +71,8 @@ _POOL_TABLES = {"zt": ZtPool, "zb": ZbPool, "dt": DtPool}
 NEWS_SEARCH_MAX_ROWS = 20000
 # 分天统计最多返回的最近天数
 NEWS_STATS_DAYS = 90
+# 题材榜返回的题材数（按出现条数降序）
+NEWS_TOPIC_LIMIT = 15
 
 
 def _escape_like(value: str) -> str:
@@ -1540,11 +1542,18 @@ class SqlSyncRepository:
         source: str | None,
         since: datetime | None,
         until: datetime | None,
+        topic: str | None = None,
     ) -> list:
-        """资讯过滤条件（搜索/统计共用）：标题或正文模糊匹配 + 来源 + 半开时间窗。"""
+        """资讯过滤条件（搜索/统计共用）：标题或正文模糊匹配 + 来源 + 题材 + 半开时间窗。
+
+        `topic` 命中 `topics.sectors[].name`：用 jsonb 包含判断（`topics @> {"sectors":[{"name":…}]}`），
+        只要求右值里的键存在，sectors 元素上的其它字段（板块代码等）不影响匹配；走 `ix_news_topics_gin`。
+        """
         filters = []
         if source:
             filters.append(News.source == source)
+        if topic:
+            filters.append(News.topics.contains({"sectors": [{"name": topic}]}))
         if q:
             pattern = f"%{_escape_like(q)}%"
             filters.append(
@@ -1566,12 +1575,17 @@ class SqlSyncRepository:
         source: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        topic: str | None = None,
         limit: int = NEWS_SEARCH_MAX_ROWS,
     ) -> list[dict]:
         """全量匹配（按发布时间倒序，不在这里分页）：去重与分页由用例在内存里做。"""
         stmt = (
             select(News)
-            .where(*self._news_filters(q=q, source=source, since=since, until=until))
+            .where(
+                *self._news_filters(
+                    q=q, source=source, since=since, until=until, topic=topic
+                )
+            )
             .order_by(News.published_at.desc())
             .limit(limit)
         )
@@ -1596,7 +1610,12 @@ class SqlSyncRepository:
         since: datetime | None = None,
         until: datetime | None = None,
     ) -> dict:
-        """原始条数统计（**不去重**）：总数 / 分源 / 分天（上海时区，最多近 90 天）。"""
+        """原始条数统计（**不去重**）：总数 / 分源 / 分天（上海时区，最多近 90 天）/ 题材。
+
+        `by_topic` 的题材计数按 `q` + 时间窗统计、**不按 `source` 收窄**：切到某来源时
+        其它源的题材计数不能清零，否则题材榜会随来源切换整体变形（与统计条同口径）。
+        展开用 SQL 的 `jsonb_array_elements`，不把全量资讯拉回 Python 数。
+        """
         filters = self._news_filters(q=q, source=source, since=since, until=until)
         source_rows = (
             await self._session.execute(
@@ -1616,10 +1635,32 @@ class SqlSyncRepository:
                 .limit(NEWS_STATS_DAYS)
             )
         ).all()
+        # 一条资讯可挂多个题材：展开后每行一个题材，再按题材名分组计数。
+        # 用显式 LATERAL 关联 news（不写 LATERAL 时 PG 按隐式 lateral 处理，但 SQLAlchemy 会报笛卡尔积告警）
+        sector = (
+            func.jsonb_array_elements(News.topics["sectors"]).table_valued("value").lateral()
+        )
+        topic_expr = sector.c.value.op("->>")("name")
+        topic_rows = (
+            await self._session.execute(
+                select(topic_expr.label("name"), func.count().label("count"))
+                .select_from(News)
+                .join(sector, true())
+                .where(
+                    *self._news_filters(q=q, source=None, since=since, until=until),
+                    topic_expr.is_not(None),
+                    topic_expr != "",
+                )
+                .group_by(topic_expr)
+                .order_by(func.count().desc(), topic_expr.asc())
+                .limit(NEWS_TOPIC_LIMIT)
+            )
+        ).all()
         return {
             "total": sum(by_source.values()),
             "by_source": by_source,
             "by_day": [{"date": row.day.isoformat(), "count": int(row.count)} for row in day_rows],
+            "by_topic": [{"name": row.name, "count": int(row.count)} for row in topic_rows],
         }
 
     async def auction_top(self, *, trade_date: date | None, limit: int = 50) -> dict:

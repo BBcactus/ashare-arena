@@ -345,13 +345,14 @@ async def get_news(
     request: Request,
     q: str | None = None,
     source: str | None = None,
+    topic: str | None = None,
     days: int = 0,
     date: DateQuery = None,
     limit: int = 30,
     page: PageQuery = 1,
     page_size: int | None = None,
 ):
-    """资讯流（本地库）：模糊搜索 + 日期范围 + 去重后分页。
+    """资讯流（本地库）：模糊搜索 + 来源 + 题材 + 日期范围 + 去重后分页。
 
     `page_size` 省略时沿用 `limit` 当页大小，保持旧调用 `?limit=30` 的结果不变。
     """
@@ -359,6 +360,7 @@ async def get_news(
         limit=limit,
         source=source,
         q=q,
+        topic=topic,
         days=days,
         date=date,
         page=page,
@@ -375,7 +377,10 @@ async def get_news_stats(
     days: int = 0,
     date: DateQuery = None,
 ):
-    """资讯原始统计（不去重，库中真实条数）：总数 / 分源 / 分天。"""
+    """资讯原始统计（不去重，库中真实条数）：总数 / 分源 / 分天 / 题材榜。
+
+    `by_topic` 不随 `source` 收窄（题材榜是全局口径）；前端统计条也不再传 `source`。
+    """
     result = await _container(request).get_news_stats.execute(
         q=q, source=source, days=days, date=date
     )

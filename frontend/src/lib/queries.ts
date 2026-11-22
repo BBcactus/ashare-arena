@@ -400,6 +400,8 @@ export function useSectorProfile(code: string | null, days = 60) {
 export interface NewsQuery {
   q?: string;
   source?: string;
+  /** 题材名（`topics.sectors[].name`），与 source / q 是 AND。 */
+  topic?: string;
   days?: number;
   date?: string;
   page?: number;
@@ -408,23 +410,36 @@ export interface NewsQuery {
 
 /**
  * 资讯流：三源同题去重后按发布时间倒序，60s 刷新。
- * 搜索/日期/来源走后端，分页在去重结果上做（`total`/`total_pages` 跨页不重不漏）。
+ * 搜索/日期/来源/题材走后端，分页在去重结果上做（`total`/`total_pages` 跨页不重不漏）。
  */
 export function useNewsList(params: NewsQuery = {}) {
   const {
     q = "",
     source = "",
+    topic = "",
     days = 0,
     date = "",
     page = 1,
     pageSize = 20,
   } = params;
   const keyword = q.trim();
+  const sector = topic.trim();
   return useQuery({
-    queryKey: ["market", "news", source, keyword, days, date, page, pageSize],
+    queryKey: [
+      "market",
+      "news",
+      source,
+      sector,
+      keyword,
+      days,
+      date,
+      page,
+      pageSize,
+    ],
     queryFn: () =>
       apiGet<ToolResult<NewsFact>>("/market/news", {
         source: source || undefined,
+        topic: sector || undefined,
         q: keyword || undefined,
         days,
         date: date || undefined,
@@ -442,17 +457,21 @@ export function useNews(source = "", limit = 100) {
   return useNewsList({ source, pageSize: limit });
 }
 
-/** 资讯全量统计（原始口径，不去重）：总数 / 分源 / 分天，60s 刷新。 */
+/**
+ * 资讯全量统计（原始口径，不去重）：总数 / 分源 / 分天 / 题材榜，60s 刷新。
+ *
+ * 刻意不接受 `source` / `topic`：统计条与题材榜要始终是全范围口径，
+ * 选了来源或题材时三源计数、题材计数都不能跟着归零。
+ */
 export function useNewsStats(
-  params: Omit<NewsQuery, "page" | "pageSize"> = {}
+  params: Omit<NewsQuery, "page" | "pageSize" | "source" | "topic"> = {}
 ) {
-  const { q = "", source = "", days = 0, date = "" } = params;
+  const { q = "", days = 0, date = "" } = params;
   const keyword = q.trim();
   return useQuery({
-    queryKey: ["market", "news-stats", source, keyword, days, date],
+    queryKey: ["market", "news-stats", keyword, days, date],
     queryFn: () =>
       apiGet<ToolResult<NewsStatsFact>>("/market/news/stats", {
-        source: source || undefined,
         q: keyword || undefined,
         days,
         date: date || undefined,
