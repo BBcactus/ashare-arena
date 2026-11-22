@@ -64,6 +64,7 @@ from app.marketdata.infrastructure.quote_snapshot_repository import (
 )
 from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+from app.notification.api.admin_routes import router as admin_notification_router
 from app.notification.api.routes import router as notification_router
 
 # 通知分发钩子在模块 import 时注册到事件中枢（见 notification/application/dispatch.py）
@@ -486,6 +487,8 @@ app.include_router(admin_tasks_router)
 # 人侧通知（站内信）：铃铛 / 通知中心，见 docs/notification.md §五。
 # import 本模块即把「事件 → 站内信」的钩子挂到事件中枢上（dispatch.py 末尾注册）。
 app.include_router(notification_router)
+# 后台通知通道（全站检索/统计/发测试消息/通道状态），见 docs/admin-console.md §3.4
+app.include_router(admin_notification_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
 app.mount("/mcp", mcp_app)
 

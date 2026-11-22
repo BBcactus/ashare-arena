@@ -209,7 +209,14 @@ POST /api/v1/admin/auth/login  {username, password}
 | 初始配额 | 新建角色时 mandate 的默认值（`risk.default.*` 四键，走配置中心写接口） | ✅ 已落地：风控页数值输入 + 保存 |
 | 风控参数 | 限额 / 闸门 / 冷却时间编辑 | ❌ 不做（决策见 `docs/risk-control.md` §四） |
 | 自检 | 数据库 / 事件流 / 采集链路 / 撮合 / 调度器健康检查，手动触发 | ✅ 已落地：`GET /admin/risk/checks`，五个只读探针聚合，前端风控页「运行自检」 |
-| 通知测试 | 各通道发送测试消息 | ❌ 待做 |
+| 通知测试 | 各通道发送测试消息 | ✅ 已落地：`GET /admin/notifications*` 三读 + `POST /admin/notifications/test`，写一条 `kind=test` 的站内信自证链路 |
+
+> **已落地（2026-11-22，管理端）**：`/admin/notifications` 页面 + `GET /api/v1/admin/notifications`、`GET /api/v1/admin/notifications/stats`、`GET /api/v1/admin/notifications/channels`、`POST /api/v1/admin/notifications/test`（`backend/app/notification/api/admin_routes.py`、`application/admin.py`、`domain/ports.py` 的 `AdminNotificationPort`、`infrastructure/repository.py` 的只读投影、`frontend/src/pages/admin/AdminNotificationsPage.tsx`）。
+>
+> - **权限点是新的**：读 `notification:notification:read`（operator / analyst / super_admin），写 `notification:notification:write`（operator / super_admin）。`viewer` 不给——只读角色不需要看全站通知。种子迁移 `20261205_notification_admin` 逐条 `NOT permissions @> ...` 判断后 `||`，重复跑不重复追加。
+> - **`test` 是一个 kind，不是事件**：它不进 `NOTIFY_EVENT_TYPES`，只能由管理端手动写；否则任何同名事件都能伪造「通知链路自检」消息。测试正文带发送人与北京时间，收到即证明表可写、用户侧可读。
+> - **`channels` 不粉饰**：现在只有 `inbox` 的 `enabled` 为 true，`webhook` / `email` / `sms` 一律 false（`configured` 读 `Settings` 里对应键，键不存在就是 false）。接了通道要同时改页面断言与 `CHANNEL_SPECS`。
+> - **收件人用户名由 id 投影**：`admin_user` 与 `user_account` 之间没有外键，列表按 `user_account.id` 批量投影用户名，查不到留 null（不拿 id 冒充用户名）。
 
 ### 3.5 数据接口管理（datasource）
 

@@ -94,7 +94,7 @@ const SLICES = [
   {
     key: "G",
     title: "通知通道",
-    detail: "站内信 ✅ / 邮件短信待做",
+    detail: "通知通道（站内信 ✅ 投递+管理端 / 邮件短信待做）",
     done: true,
   },
   {

@@ -30,12 +30,18 @@ SEVERITY_LABELS: dict[int, str] = {
 
 
 class NotificationKind(StrEnum):
-    """模板类型（`docs/notification.md` §6.2 四类，不多不少）。"""
+    """模板类型（`docs/notification.md` §6.2 四类 + 管理端手动的 `test`）。
+
+    `test` 只由管理后台的「发送测试通知」写入，**不进事件白名单**
+    （`infrastructure/templates.py` 的 `NOTIFY_EVENT_TYPES`）：它不是事件触发的，
+    混进白名单等于允许任何同名事件伪造一条「测试消息」。
+    """
 
     RISK_ALERT = "risk_alert"
     BUST = "bust"
     CONTEST = "contest"
     ANOMALY = "anomaly"
+    TEST = "test"
 
 
 class Channel(StrEnum):

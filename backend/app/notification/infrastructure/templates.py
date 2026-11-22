@@ -153,11 +153,31 @@ def _anomaly(payload: dict[str, Any]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def _test(payload: dict[str, Any]) -> tuple[str, str]:
+    """管理端手动的链路自检。
+
+    正文第一句就写死「这是测试」：收件人可能是真用户，措辞不能长得像风控告警。
+    时间由调用方转成北京时间后塞进 payload（domain/infrastructure 不各自取 now）。
+    """
+    title = "[测试] 通知链路自检"
+    body = "\n".join(
+        [
+            "这是一条测试通知，用于验证站内信链路是否通畅。",
+            f"发送人：{_text(payload.get('sent_by'))}",
+            f"发送时间：{_text(payload.get('sent_at'))}",
+            "",
+            "收到这条说明：notification 表可写、用户侧 /my/notifications 可读。",
+        ]
+    )
+    return title, body
+
+
 _RENDERERS: dict[str, Callable[[dict[str, Any]], tuple[str, str]]] = {
     NotificationKind.RISK_ALERT.value: _risk_alert,
     NotificationKind.BUST.value: _bust,
     NotificationKind.CONTEST.value: _contest,
     NotificationKind.ANOMALY.value: _anomaly,
+    NotificationKind.TEST.value: _test,
 }
 
 

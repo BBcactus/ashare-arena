@@ -12,6 +12,20 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：通知通道 — 管理端（2026-11-22）
+
+- 断链：item 55 只做了投递侧（`notification` 表 + 事件→站内信 + 用户侧四端点 + 铃铛），管理端一个页面都没有。管理员看不到全站发了多少通知、发给了谁、卡在哪个通道，也没法在没事件时自证「通知链路是通的」——只能等真事件触发。
+- 四个端点（`backend/app/notification/api/admin_routes.py`，`prefix=/api/v1/admin/notifications`）：`GET ""`（收件人 / kind / severity / 已读 / 通道 / 时间范围 + 分页）、`GET /stats`（total / unread + 按 kind / severity / channel 分组）、`POST /test`（写一条 `kind=test` 的站内信）、`GET /channels`（四通道状态）。端口径复用 `shared/kernel/pagination.py` 的 `clamp` / `page_meta`，与用户侧一样越界收敛到最后一页。
+- **管理员用户 id 的来源**：`AdminPrincipal` 只有 `admin_user`（id 是字符串主键），**没有**指向 `user_account` 的列，全库也没有外键。所以 `POST /test` 不传收件人时，按 `admin.user.username` 反查 `user_account.username`（同名即同一人）；查不到直接 422 `notification.recipient_unresolved`，**不猜、不硬编、不静默发给 1 号用户**。显式传 `recipient_user_id` 则原样使用。
+- **`test` 是 kind 不是事件**：`NotificationKind.TEST` 与模板 `[测试] 通知链路自检` 只服务管理端手动发送，**不进 `NOTIFY_EVENT_TYPES`**——否则任何同名事件都能伪造「自检消息」。测试正文写明这是测试消息、不是真实事件，带发送人与北京时间；收到即证明表可写、用户侧可读。发送落审计 `action=notification.test.send`。
+- **`channels` 不粉饰**：只有 `inbox` 的 `enabled` 为 true；`webhook` / `email` / `sms` 一律 false，`configured` 读 `Settings` 里对应键（`webhook_url`/`agent_webhook_url`、`smtp_host`/`smtp_user`/`smtp_from`、`sms_provider`/`sms_access_key`/`sms_sign`，**这些键现在都不存在**，所以一律 false；不新增配置）。这条写成防回归测试：接了通道要同时改 `CHANNEL_SPECS` 与断言。
+- 权限与迁移：读 `notification:notification:read`（operator / analyst / super_admin），写 `notification:notification:write`（operator / super_admin）；`viewer` 不给（只读角色不需要看全站通知）。迁移 `20261205_notification_admin`（`down_revision=20261204_notification`）逐条判断后追加，**幂等**：
+  `UPDATE admin_role SET permissions = permissions || CAST(:grant AS jsonb) WHERE name = :role_name AND NOT permissions @> CAST(:grant AS jsonb)`；downgrade `permissions - CAST(:permission AS text) WHERE name = :role_name AND permissions @> CAST(:single AS jsonb)`。
+- 前端：`/admin/notifications`（`AdminNotificationsPage.tsx`，观测组「通知通道」）——统计卡、通道状态、检索表格（收件人显示 `user_account.username`，查不到才回落 `#id`）、行点击 Sheet 看完整 body + `<pre>` JSON（React 转义，无 `dangerouslySetInnerHTML`）、发送测试通知弹窗（收件人可选，默认自己，级别默认 P2）。时间统一 `formatBeijingTime`。
+- 取舍：① 不新增表、不新增列、不改用户侧端点——管理端只读写同一张 `notification`；② 列表的用户名是批量投影（`usernames()` 一次查 `user_account`），不是 N+1 也不是 JOIN 到分页 SQL 里，跨域引用保持无 FK 的既有约定；③ `severity` 校验在应用层做（`{0,1,2}`），因为该列是 smallint 不是枚举，DB 拦不住。
+- 验证：`pytest tests -q` **1318 passed**（新增 `test_admin_notifications.py` 27 条：四过滤 / 分页 total / 越界收敛 / stats 计数 / 发给自己与指定用户 / 反查不到 422 / `"test" not in NOTIFY_EVENT_TYPES` / channels 只有 inbox / 四端点权限点 + viewer 403 + analyst 写 403）；`ruff check app tests` 全过；`alembic heads` 单头 `20261205_notification_admin`；`check_docs.py` 0 error 0 warning；`npm run build` 通过。真库只读：`notification` 0 行（`alembic_version=20261204_notification`，本片迁移未在开发库执行）。
+- 遗留：邮件 / 短信 / webhook 三个通道仍未接（`enabled=false` 是事实，不是占位）；管理端暂不能重发 / 删除单条通知（append-only，暂不需要）。
+
 ### ✅ 已落地：brief 只保留在角色（打法移除 + 4 默认角色补长文本，2026-11-22）
 
 - 断链：owner 在 `/admin/strategy` 的「打板」编辑弹窗里又看到「人设/买入逻辑/卖出逻辑/风控纪律/注意事项」5 区块——上一片（item 37）把 brief 同时挂给了 role 和 playbook，口径重复：打法的买入/卖出条件本来就写在 `template` 里，再存一份 5 区块必然与之漂移。brief 只该属于角色。

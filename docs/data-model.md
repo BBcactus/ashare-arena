@@ -1212,7 +1212,7 @@ user_account 1─n notification
 ```sql
 id                bigint PK AUTOINCREMENT
 recipient_user_id bigint NOT NULL        -- user_account.id（不是 principal.id）
-kind              text NOT NULL          -- 模板类型：risk_alert / bust / contest / anomaly
+kind              text NOT NULL          -- 模板类型：risk_alert / bust / contest / anomaly / test（test 只由管理端手动发，不在事件白名单）
 severity          smallint NOT NULL      -- 0=P0 / 1=P1 / 2=P2（与 shared.events.Severity 同源）
 channel           text NOT NULL DEFAULT 'inbox'  -- inbox / email / sms（邮件短信待做）
 title / body      text NOT NULL          -- 渲染好的标题与正文，前端不再拼装
@@ -1231,3 +1231,5 @@ UNIQUE INDEX ix_notification_dedupe (recipient_user_id, dedupe_key) WHERE dedupe
 > `dedupe_key` 是**部分唯一索引**：NULL 不参与唯一性，人工补发可以有多条。
 > 模板与分发口径见 `notification.md` §五；入库与查询两端都用
 > `backend/app/notification/infrastructure/repository.py` 的同一份仓储。
+> 管理端（全站检索 / 统计 / 通道状态 / 发测试消息）见 `notification.md` §5.1，
+> 只读同一张表，不新增表与列。

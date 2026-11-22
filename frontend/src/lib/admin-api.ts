@@ -1705,3 +1705,130 @@ export function updateAdminPlaybook(
     input
   );
 }
+
+/* ---------------- 通知通道（/admin/notifications，见 docs/admin-console.md §3.4） ---------------- */
+
+export type AdminNotificationKind =
+  | "risk_alert"
+  | "bust"
+  | "contest"
+  | "anomaly"
+  | "test";
+
+/** 全站一条通知；`recipient_username` 后端按 `user_account.id` 投影，查不到为 null。 */
+export interface AdminNotification {
+  id: number;
+  recipient_user_id: number;
+  recipient_username: string | null;
+  kind: AdminNotificationKind;
+  severity: number;
+  severity_label: string;
+  channel: string;
+  title: string;
+  body: string;
+  payload: Record<string, unknown>;
+  event_id: number | null;
+  read_at: string | null;
+  created_at: string | null;
+}
+
+export interface AdminNotificationQuery {
+  recipient_user_id?: number;
+  kind?: string;
+  severity?: number;
+  read?: boolean;
+  channel?: string;
+  /** ISO / datetime-local；裸时间后端按北京时间理解。 */
+  since?: string;
+  until?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export interface AdminNotificationPage {
+  items: AdminNotification[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface AdminNotificationStats {
+  total: number;
+  unread: number;
+  by_kind: Record<string, number>;
+  by_severity: Record<string, number>;
+  by_channel: Record<string, number>;
+}
+
+export interface AdminNotificationChannel {
+  name: string;
+  enabled: boolean;
+  description: string;
+  configured: boolean;
+}
+
+function notificationQueryString(query: AdminNotificationQuery): string {
+  const search = new URLSearchParams();
+  if (query.recipient_user_id !== undefined) {
+    search.set("recipient_user_id", String(query.recipient_user_id));
+  }
+  if (query.kind) search.set("kind", query.kind);
+  if (query.severity !== undefined) search.set("severity", String(query.severity));
+  if (query.read !== undefined) search.set("read", String(query.read));
+  if (query.channel) search.set("channel", query.channel);
+  if (query.since) search.set("since", query.since);
+  if (query.until) search.set("until", query.until);
+  if (query.page !== undefined) search.set("page", String(query.page));
+  if (query.page_size !== undefined) search.set("page_size", String(query.page_size));
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+export function listAdminNotifications(query: AdminNotificationQuery = {}) {
+  return adminRequest<AdminNotificationPage>(
+    "GET",
+    `/admin/notifications${notificationQueryString(query)}`
+  );
+}
+
+export function fetchAdminNotificationStats(query: { since?: string; until?: string } = {}) {
+  const search = new URLSearchParams();
+  if (query.since) search.set("since", query.since);
+  if (query.until) search.set("until", query.until);
+  const text = search.toString();
+  return adminRequest<AdminNotificationStats>(
+    "GET",
+    `/admin/notifications/stats${text ? `?${text}` : ""}`
+  );
+}
+
+export function fetchAdminNotificationChannels() {
+  return adminRequest<{ channels: AdminNotificationChannel[] }>(
+    "GET",
+    "/admin/notifications/channels"
+  );
+}
+
+export interface AdminTestNotificationInput {
+  /** 不传 = 发给当前管理员（后端按 admin_user.username 匹配 user_account）。 */
+  recipient_user_id?: number;
+  severity?: number;
+}
+
+export interface AdminTestNotificationResult {
+  id: number;
+  recipient_user_id: number;
+  kind: AdminNotificationKind;
+  severity: number;
+  channel: string;
+  title: string;
+}
+
+export function sendAdminTestNotification(input: AdminTestNotificationInput = {}) {
+  return adminRequest<AdminTestNotificationResult>(
+    "POST",
+    "/admin/notifications/test",
+    { kind: "test", ...input }
+  );
+}

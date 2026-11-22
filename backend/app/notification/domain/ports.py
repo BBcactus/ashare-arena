@@ -5,8 +5,9 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.notification.domain.models import AgentContact, Notification
 
@@ -54,3 +55,40 @@ class NotificationPort(Protocol):
         先看 `capital_account.owner_agent_id`（比赛账户 / 显式归属），
         再看 `agent_account_binding` 里未撤销的绑定。
         """
+
+
+class AdminNotificationPort(NotificationPort, Protocol):
+    """管理端只读检索 + 测试消息写入（`docs/admin-console.md` §3.4）。
+
+    管理端跨收件人看，所以不复用 `list_for_user`：后者的第一个 where 就钉死了
+    `recipient_user_id`，把它放开会让用户侧用例有机会忘传归属条件。
+    """
+
+    async def list_admin(
+        self,
+        *,
+        recipient_user_id: int | None = None,
+        kind: str | None = None,
+        severity: int | None = None,
+        read: bool | None = None,
+        channel: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[Notification], int]:
+        """全站通知某页 + 总数（条件同上，`read=True` 只要已读）。"""
+
+    async def admin_stats(
+        self,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> dict[str, Any]:
+        """`{total, unread, by_kind, by_severity, by_channel}`；键统一为字符串。"""
+
+    async def usernames(self, user_ids: Sequence[int]) -> dict[int, str]:
+        """`user_account.id → username` 投影；查不到的不补假名。"""
+
+    async def user_id_for_username(self, username: str) -> int | None:
+        """按 `user_account.username` 反查 id（管理端「发给自己」兜底用）。"""

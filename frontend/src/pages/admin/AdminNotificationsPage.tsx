@@ -1,0 +1,612 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { RefreshCw, Send } from "lucide-react";
+
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Pagination } from "@/components/ui/pagination";
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  adminMeQueryOptions,
+  fetchAdminNotificationChannels,
+  fetchAdminNotificationStats,
+  listAdminNotifications,
+  sendAdminTestNotification,
+  type AdminNotification,
+  type AdminNotificationChannel,
+} from "@/lib/admin-api";
+import { formatBeijingTime } from "@/lib/time";
+
+const KIND_LABEL: Record<string, string> = {
+  risk_alert: "风控预警",
+  bust: "爆仓",
+  contest: "赛况",
+  anomaly: "异常",
+  test: "测试",
+};
+
+const SEVERITY_LABEL = ["P0", "P1", "P2"];
+
+const KIND_OPTIONS = ["risk_alert", "bust", "contest", "anomaly", "test"];
+
+interface Filters {
+  recipient: string;
+  kind: string;
+  severity: number | null;
+  read: boolean | null;
+  since: string;
+  until: string;
+}
+
+const EMPTY_FILTERS: Filters = {
+  recipient: "",
+  kind: "",
+  severity: null,
+  read: null,
+  since: "",
+  until: "",
+};
+
+const READ_OPTIONS: { value: boolean | null; label: string }[] = [
+  { value: null, label: "全部" },
+  { value: false, label: "未读" },
+  { value: true, label: "已读" },
+];
+
+function severityVariant(severity: number) {
+  if (severity === 0) return "destructive" as const;
+  if (severity === 1) return "secondary" as const;
+  return "outline" as const;
+}
+
+function parseRecipient(value: string): number | undefined {
+  const text = value.trim();
+  if (!text) return undefined;
+  const parsed = Number(text);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function ChannelRow({ channel }: { channel: AdminNotificationChannel }) {
+  return (
+    <div className="flex items-center justify-between gap-3 py-2">
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-xs">{channel.name}</span>
+        <Badge
+          variant={channel.enabled ? "secondary" : "outline"}
+          className={
+            channel.enabled
+              ? "text-[10px] font-normal"
+              : "text-[10px] font-normal text-muted-foreground opacity-60"
+          }
+        >
+          {channel.enabled ? "启用" : "未启用"}
+        </Badge>
+        {channel.enabled && !channel.configured ? (
+          <Badge variant="outline" className="text-[10px] font-normal">
+            未配置
+          </Badge>
+        ) : null}
+      </div>
+      <span className="truncate text-xs text-muted-foreground">{channel.description}</span>
+    </div>
+  );
+}
+
+export function AdminNotificationsPage() {
+  const queryClient = useQueryClient();
+  const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [selected, setSelected] = useState<AdminNotification | null>(null);
+  const [testOpen, setTestOpen] = useState(false);
+  const [testRecipient, setTestRecipient] = useState("");
+  const [testSeverity, setTestSeverity] = useState(2);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+
+  const me = useQuery(adminMeQueryOptions);
+  const canWrite = Boolean(
+    me.data &&
+      (me.data.permissions.includes("*") ||
+        me.data.permissions.includes("notification:notification:write"))
+  );
+
+  const filtered = JSON.stringify(filters) !== JSON.stringify(EMPTY_FILTERS);
+
+  const update = (patch: Partial<Filters>) => {
+    setFilters((current) => ({ ...current, ...patch }));
+    setPage(1);
+  };
+
+  const list = useQuery({
+    queryKey: ["admin", "notifications", filters, page, pageSize],
+    queryFn: () =>
+      listAdminNotifications({
+        recipient_user_id: parseRecipient(filters.recipient),
+        kind: filters.kind || undefined,
+        severity: filters.severity ?? undefined,
+        read: filters.read ?? undefined,
+        since: filters.since || undefined,
+        until: filters.until || undefined,
+        page,
+        page_size: pageSize,
+      }),
+    placeholderData: (prev) => prev,
+  });
+
+  const stats = useQuery({
+    queryKey: ["admin", "notifications", "stats", filters.since, filters.until],
+    queryFn: () =>
+      fetchAdminNotificationStats({
+        since: filters.since || undefined,
+        until: filters.until || undefined,
+      }),
+    placeholderData: (prev) => prev,
+  });
+
+  const channels = useQuery({
+    queryKey: ["admin", "notifications", "channels"],
+    queryFn: fetchAdminNotificationChannels,
+    staleTime: 60_000,
+  });
+
+  const send = useMutation({
+    mutationFn: () =>
+      sendAdminTestNotification({
+        recipient_user_id: parseRecipient(testRecipient),
+        severity: testSeverity,
+      }),
+    onSuccess: (data) => {
+      setTestOpen(false);
+      setTestRecipient("");
+      setTestSeverity(2);
+      setTestError(null);
+      setNotice(`已发送 #${data.id} · 收件人 ${data.recipient_user_id}`);
+      void queryClient.invalidateQueries({ queryKey: ["admin", "notifications"] });
+    },
+    onError: (error) => setTestError((error as Error).message),
+  });
+
+  const rows = list.data?.items ?? [];
+  const fact = stats.data;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          className="h-8 w-28"
+          inputMode="numeric"
+          value={filters.recipient}
+          placeholder="收件人 ID"
+          aria-label="收件人 ID"
+          onChange={(event) => update({ recipient: event.target.value })}
+        />
+        <div className="flex items-center gap-1">
+          <Button
+            size="sm"
+            variant={filters.kind === "" ? "secondary" : "ghost"}
+            onClick={() => update({ kind: "" })}
+          >
+            全部类型
+          </Button>
+          {KIND_OPTIONS.map((kind) => (
+            <Button
+              key={kind}
+              size="sm"
+              variant={filters.kind === kind ? "secondary" : "ghost"}
+              onClick={() => update({ kind })}
+            >
+              {KIND_LABEL[kind]}
+            </Button>
+          ))}
+        </div>
+        <div className="flex items-center gap-1">
+          {SEVERITY_LABEL.map((label, index) => (
+            <Button
+              key={label}
+              size="sm"
+              variant={filters.severity === index ? "secondary" : "ghost"}
+              onClick={() =>
+                update({ severity: filters.severity === index ? null : index })
+              }
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
+        <div className="flex items-center gap-1">
+          {READ_OPTIONS.map((option) => (
+            <Button
+              key={option.label}
+              size="sm"
+              variant={filters.read === option.value ? "secondary" : "ghost"}
+              onClick={() => update({ read: option.value })}
+            >
+              {option.label}
+            </Button>
+          ))}
+        </div>
+        <Input
+          className="h-8 w-44"
+          type="datetime-local"
+          value={filters.since}
+          aria-label="起始时间"
+          onChange={(event) => update({ since: event.target.value })}
+        />
+        <span className="text-xs text-muted-foreground">—</span>
+        <Input
+          className="h-8 w-44"
+          type="datetime-local"
+          value={filters.until}
+          aria-label="截止时间"
+          onChange={(event) => update({ until: event.target.value })}
+        />
+        {filtered ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setFilters(EMPTY_FILTERS);
+              setPage(1);
+            }}
+          >
+            重置
+          </Button>
+        ) : null}
+      </div>
+
+      <div className="grid gap-3 md:grid-cols-3">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm">通知</CardTitle>
+          </CardHeader>
+          <CardContent className="flex items-end gap-6">
+            <div>
+              <div className="text-2xl font-semibold tabular-nums">
+                {fact ? fact.total : "—"}
+              </div>
+              <div className="text-[11px] text-muted-foreground">总数</div>
+            </div>
+            <div>
+              <div className="text-2xl font-semibold tabular-nums">
+                {fact ? fact.unread : "—"}
+              </div>
+              <div className="text-[11px] text-muted-foreground">未读</div>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm">按类型</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-1">
+            {fact && Object.keys(fact.by_kind).length > 0 ? (
+              Object.entries(fact.by_kind).map(([kind, count]) => (
+                <div key={kind} className="flex items-center justify-between text-xs">
+                  <span className="text-muted-foreground">{KIND_LABEL[kind] ?? kind}</span>
+                  <span className="tabular-nums">{count}</span>
+                </div>
+              ))
+            ) : (
+              <span className="text-xs text-muted-foreground">—</span>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm">按级别</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-1">
+            {fact && Object.keys(fact.by_severity).length > 0 ? (
+              Object.entries(fact.by_severity).map(([severity, count]) => (
+                <div key={severity} className="flex items-center justify-between text-xs">
+                  <span className="text-muted-foreground">
+                    {SEVERITY_LABEL[Number(severity)] ?? severity}
+                  </span>
+                  <span className="tabular-nums">{count}</span>
+                </div>
+              ))
+            ) : (
+              <span className="text-xs text-muted-foreground">—</span>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="text-sm">
+            通道
+            {channels.data ? (
+              <span className="ml-1.5 font-normal text-muted-foreground num">
+                {channels.data.channels.filter((channel) => channel.enabled).length}/
+                {channels.data.channels.length}
+              </span>
+            ) : null}
+          </CardTitle>
+          {notice ? (
+            <span className="text-xs text-muted-foreground">{notice}</span>
+          ) : null}
+        </CardHeader>
+        <CardContent className="divide-y">
+          {channels.isLoading ? (
+            <TableSkeleton rows={4} />
+          ) : channels.error ? (
+            <ErrorState
+              message={(channels.error as Error).message}
+              onRetry={() => void channels.refetch()}
+            />
+          ) : (
+            channels.data?.channels.map((channel) => (
+              <ChannelRow key={channel.name} channel={channel} />
+            ))
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="text-sm">
+            通知
+            {list.data ? (
+              <span className="ml-1.5 font-normal text-muted-foreground num">
+                {list.data.total}
+              </span>
+            ) : null}
+          </CardTitle>
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={list.isFetching}
+              onClick={() => {
+                void list.refetch();
+                void stats.refetch();
+              }}
+            >
+              <RefreshCw className="mr-1 h-3.5 w-3.5" />
+              刷新
+            </Button>
+            <Button
+              size="sm"
+              disabled={!canWrite}
+              onClick={() => {
+                setTestError(null);
+                setTestOpen(true);
+              }}
+            >
+              <Send className="mr-1 h-3.5 w-3.5" />
+              发送测试通知
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="p-0">
+          {list.isLoading ? (
+            <div className="p-4">
+              <TableSkeleton rows={8} />
+            </div>
+          ) : list.error ? (
+            <ErrorState
+              message={(list.error as Error).message}
+              onRetry={() => void list.refetch()}
+            />
+          ) : rows.length === 0 ? (
+            <EmptyState message={filtered ? "这组条件下没有通知" : "还没有通知"} />
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-16">ID</TableHead>
+                  <TableHead>收件人</TableHead>
+                  <TableHead>类型</TableHead>
+                  <TableHead>级别</TableHead>
+                  <TableHead>通道</TableHead>
+                  <TableHead>标题</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>时间</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((row) => (
+                  <TableRow
+                    key={row.id}
+                    className="cursor-pointer"
+                    onClick={() => setSelected(row)}
+                  >
+                    <TableCell className="font-mono text-xs text-muted-foreground">
+                      {row.id}
+                    </TableCell>
+                    <TableCell className="text-xs" title={`user #${row.recipient_user_id}`}>
+                      {row.recipient_username ?? `#${row.recipient_user_id}`}
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      {KIND_LABEL[row.kind] ?? row.kind}
+                    </TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={severityVariant(row.severity)}
+                        className="text-[10px] font-normal"
+                      >
+                        {SEVERITY_LABEL[row.severity] ?? row.severity}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {row.channel}
+                    </TableCell>
+                    <TableCell className="max-w-[320px] truncate text-xs">
+                      {row.title}
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      {row.read_at ? (
+                        <span className="text-muted-foreground">已读</span>
+                      ) : (
+                        <span className="font-medium">未读</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+                      {formatBeijingTime(row.created_at)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+          <Pagination
+            pagination={
+              list.data
+                ? {
+                    page: list.data.page,
+                    page_size: list.data.page_size,
+                    total: list.data.total,
+                    total_pages: list.data.total_pages,
+                  }
+                : undefined
+            }
+            onChange={setPage}
+            onPageSizeChange={(size) => {
+              setPageSize(size);
+              setPage(1);
+            }}
+            pageSizeOptions={[20, 50, 100]}
+          />
+        </CardContent>
+      </Card>
+
+      <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
+        <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
+          {selected ? (
+            <>
+              <SheetHeader>
+                <SheetTitle className="pr-6 text-base">{selected.title}</SheetTitle>
+              </SheetHeader>
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                <Badge variant="outline" className="text-[10px] font-normal">
+                  {KIND_LABEL[selected.kind] ?? selected.kind}
+                </Badge>
+                <Badge
+                  variant={severityVariant(selected.severity)}
+                  className="text-[10px] font-normal"
+                >
+                  {SEVERITY_LABEL[selected.severity] ?? selected.severity}
+                </Badge>
+                <Badge variant="outline" className="text-[10px] font-normal">
+                  {selected.channel}
+                </Badge>
+                <span className="text-[11px] text-muted-foreground">
+                  {formatBeijingTime(selected.created_at)}
+                </span>
+              </div>
+
+              <div className="mt-4 whitespace-pre-wrap text-sm leading-relaxed">
+                {selected.body}
+              </div>
+
+              <div className="mt-6 space-y-1 text-[11px] text-muted-foreground">
+                <div className="flex justify-between">
+                  <span>通知 ID</span>
+                  <span className="tabular-nums">{selected.id}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>收件人</span>
+                  <span className="tabular-nums">
+                    {selected.recipient_username ?? "—"} (#{selected.recipient_user_id})
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span>来源事件</span>
+                  <span className="tabular-nums">{selected.event_id ?? "—"}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>已读时间</span>
+                  <span className="tabular-nums">{formatBeijingTime(selected.read_at)}</span>
+                </div>
+              </div>
+
+              <div className="mt-4">
+                <pre className="max-h-64 overflow-auto rounded-md bg-background/60 p-2 text-[11px]">
+                  {JSON.stringify(selected.payload ?? {}, null, 2)}
+                </pre>
+              </div>
+            </>
+          ) : null}
+        </SheetContent>
+      </Sheet>
+
+      <Dialog
+        open={testOpen}
+        onOpenChange={(open) => {
+          setTestOpen(open);
+          if (!open) {
+            setTestError(null);
+            send.reset();
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>发送测试通知</DialogTitle>
+            <DialogDescription>
+              写入一条 kind=test 的站内信；不填收件人则发给自己（按管理员用户名匹配用户账号）。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <Input
+              inputMode="numeric"
+              value={testRecipient}
+              placeholder="收件人 ID（默认自己）"
+              aria-label="收件人 ID"
+              onChange={(event) => setTestRecipient(event.target.value)}
+            />
+            <div className="flex items-center gap-1">
+              {SEVERITY_LABEL.map((label, index) => (
+                <Button
+                  key={label}
+                  size="sm"
+                  variant={testSeverity === index ? "secondary" : "ghost"}
+                  onClick={() => setTestSeverity(index)}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+          </div>
+          {testError ? <p className="text-sm text-destructive">{testError}</p> : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setTestOpen(false)}>
+              取消
+            </Button>
+            <Button disabled={send.isPending} onClick={() => send.mutate()}>
+              {send.isPending ? "发送中…" : "发送"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

@@ -72,6 +72,19 @@ code_anchor: [backend/app]
 | POST | `/my/notifications/{id}/read` | 单条已读，返回 `{id, read_at}`。**幂等**：已读再点返回原 `read_at`，不报错 |
 | POST | `/my/notifications/read-all` | 全部已读，返回 `{updated}`；只影响自己的行 |
 
+### 管理端通知（/admin/notifications）
+
+> 全站视角（`notification.md` §5.1）：管理后台检索、统计、通道状态与链路自检。
+> 权限点 `notification:notification:read`（GET 三个）/ `notification:notification:write`（POST /test）。
+> 页面 `/admin/notifications`（`frontend/src/pages/admin/AdminNotificationsPage.tsx`）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/notifications?recipient_user_id=&kind=&severity=&read=&channel=&since=&until=&page=&page_size=` | 全站检索，`id` 倒序扁平分页 `{items[], total, page, page_size, total_pages}`；`read` 是布尔（`true` 已读 / `false` 未读）；`items[]` 在用户侧字段上多 `recipient_user_id` + `recipient_username`（按 `user_account.id` 投影，查不到为 null） |
+| GET | `/admin/notifications/stats?since=&until=` | `{total, unread, by_kind: {...}, by_severity: {"0":…}, by_channel: {...}}`，同一套时间范围 |
+| POST | `/admin/notifications/test` | body `{recipient_user_id?, severity?}`；不传收件人 = 按管理员用户名反查 `user_account` 发给自己（查不到 422 `notification.recipient_unresolved`），`severity` 默认 2。写一条 `kind=test` 的站内信，返回 `{id, recipient_user_id, kind, severity, channel, title}`；落审计 `action=notification.test.send` |
+| GET | `/admin/notifications/channels` | `{channels:[{name, enabled, description, configured}]}`；现在只有 `inbox` 的 `enabled`/`configured` 为 true，`webhook`/`email`/`sms` 为 false（配置项不存在即 false） |
+
 ### 用户通道（群聊，S5 + chat-ui P0）
 
 一个房间 = 房主 + 自己名下的若干 agent；消息不会流进单聊的 `agent_conversation`。

@@ -1,4 +1,5 @@
 import {
+  Bell,
   Bot,
   CalendarClock,
   Database,
@@ -130,6 +131,14 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         slice: "E",
         description: "事件检索、重放、死信处理与手动发送 P0–P1。",
         plans: ["事件检索", "重放", "死信队列", "手动发事件"],
+      },
+      {
+        to: "/admin/notifications",
+        label: "通知通道",
+        icon: Bell,
+        slice: "G",
+        description: "全站通知检索、通道状态与站内信链路自检。",
+        plans: ["通知检索与统计", "通道状态", "发送测试通知"],
       },
       {
         to: "/admin/tasks",

@@ -6,8 +6,10 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import column, func, select, table, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -28,6 +30,8 @@ _BINDING = table(
     column("is_default"),
     column("revoked_at"),
 )
+# 管理端列表要把 `recipient_user_id` 翻成用户名：只读投影，不 import identity 的 ORM
+_USER = table("user_account", column("id"), column("username"))
 
 
 def _notification(row: NotificationRow) -> Notification:
@@ -223,3 +227,140 @@ class SqlNotificationRepository:
             )
         ).scalar_one_or_none()
         return int(bound) if bound is not None else None
+
+    # -- 管理端 -----------------------------------------------------------
+
+    @staticmethod
+    def _admin_clauses(
+        *,
+        recipient_user_id: int | None,
+        kind: str | None,
+        severity: int | None,
+        read: bool | None,
+        channel: str | None,
+        since: datetime | None,
+        until: datetime | None,
+    ) -> list:
+        """管理端过滤条件：列表与统计共用一份，避免 count 与数据页条件漂移。"""
+        clauses = []
+        if recipient_user_id is not None:
+            clauses.append(NotificationRow.recipient_user_id == recipient_user_id)
+        if kind:
+            clauses.append(NotificationRow.kind == kind)
+        if severity is not None:
+            clauses.append(NotificationRow.severity == severity)
+        if read is True:
+            clauses.append(NotificationRow.read_at.is_not(None))
+        elif read is False:
+            clauses.append(NotificationRow.read_at.is_(None))
+        if channel:
+            clauses.append(NotificationRow.channel == channel)
+        if since is not None:
+            clauses.append(NotificationRow.created_at >= since)
+        if until is not None:
+            clauses.append(NotificationRow.created_at <= until)
+        return clauses
+
+    async def list_admin(
+        self,
+        *,
+        recipient_user_id: int | None = None,
+        kind: str | None = None,
+        severity: int | None = None,
+        read: bool | None = None,
+        channel: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[Notification], int]:
+        clauses = self._admin_clauses(
+            recipient_user_id=recipient_user_id,
+            kind=kind,
+            severity=severity,
+            read=read,
+            channel=channel,
+            since=since,
+            until=until,
+        )
+        total = (
+            await self.session.execute(
+                select(func.count()).select_from(NotificationRow).where(*clauses)
+            )
+        ).scalar_one()
+        rows = (
+            await self.session.execute(
+                select(NotificationRow)
+                .where(*clauses)
+                .order_by(NotificationRow.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars()
+        return [_notification(row) for row in rows], int(total)
+
+    async def admin_stats(
+        self,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> dict[str, Any]:
+        clauses = self._admin_clauses(
+            recipient_user_id=None,
+            kind=None,
+            severity=None,
+            read=None,
+            channel=None,
+            since=since,
+            until=until,
+        )
+        total = int(
+            (
+                await self.session.execute(
+                    select(func.count()).select_from(NotificationRow).where(*clauses)
+                )
+            ).scalar_one()
+        )
+        unread = int(
+            (
+                await self.session.execute(
+                    select(func.count())
+                    .select_from(NotificationRow)
+                    .where(*clauses, NotificationRow.read_at.is_(None))
+                )
+            ).scalar_one()
+        )
+
+        async def grouped(column: Any) -> dict[str, int]:
+            rows = await self.session.execute(
+                select(column, func.count())
+                .where(*clauses)
+                .group_by(column)
+                .order_by(column)
+            )
+            return {str(key): int(count) for key, count in rows.all()}
+
+        return {
+            "total": total,
+            "unread": unread,
+            "by_kind": await grouped(NotificationRow.kind),
+            "by_severity": await grouped(NotificationRow.severity),
+            "by_channel": await grouped(NotificationRow.channel),
+        }
+
+    async def usernames(self, user_ids: Sequence[int]) -> dict[int, str]:
+        ids = {int(user_id) for user_id in user_ids}
+        if not ids:
+            return {}
+        rows = await self.session.execute(
+            select(_USER.c.id, _USER.c.username).where(_USER.c.id.in_(ids))
+        )
+        return {int(row.id): str(row.username) for row in rows.all()}
+
+    async def user_id_for_username(self, username: str) -> int | None:
+        found = (
+            await self.session.execute(
+                select(_USER.c.id).where(_USER.c.username == username).limit(1)
+            )
+        ).scalar_one_or_none()
+        return int(found) if found is not None else None

@@ -15,6 +15,7 @@ import { AdminUsersPage } from "@/pages/admin/AdminUsersPage";
 import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
 import { AdminForbiddenPage } from "@/pages/admin/AdminForbiddenPage";
 import { AdminLoginPage } from "@/pages/admin/AdminLoginPage";
+import { AdminNotificationsPage } from "@/pages/admin/AdminNotificationsPage";
 import { AdminRiskPage } from "@/pages/admin/AdminRiskPage";
 import { AdminStrategyPage } from "@/pages/admin/AdminStrategyPage";
 import { AdminTasksPage } from "@/pages/admin/AdminTasksPage";
@@ -57,6 +58,7 @@ export default function App() {
           <Route path="datasources" element={<AdminDatasourcesPage />} />
           <Route path="strategy" element={<AdminStrategyPage />} />
           <Route path="events" element={<AdminEventsPage />} />
+          <Route path="notifications" element={<AdminNotificationsPage />} />
           <Route path="tasks" element={<AdminTasksPage />} />
           <Route path="audit" element={<AdminAuditPage />} />
           <Route path="admins" element={<AdminAdminsPage />} />

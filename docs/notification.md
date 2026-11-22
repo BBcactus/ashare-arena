@@ -77,6 +77,29 @@ agent 有多种「在场方式」，通道要按 agent 的能力选（多唤醒�
 持仓级风控事件（`subject_type="position"`）按 `account_id` 反查归属 agent 后再投，
 反查不到就不投——**宁可少发一条，也不发给错的人**。
 
+### 5.1 管理端（2026-11-22）
+
+投递侧只能自证「事件来了会写表」，看不到全站发了多少、卡在哪个通道，也没法在没事件时
+验证链路。管理端补四个端点（`backend/app/notification/api/admin_routes.py`，
+页面 `/admin/notifications`）：
+
+| 端点 | 作用 |
+|---|---|
+| `GET /api/v1/admin/notifications` | 全站检索：收件人 / `kind` / `severity` / 已读 / 通道 / 时间范围 + 分页；收件人**用户名由 `user_account.id` 投影**，查不到为 null |
+| `GET /api/v1/admin/notifications/stats` | `total` / `unread` + 按 `kind` / `severity` / `channel` 分组计数（同一套时间范围） |
+| `POST /api/v1/admin/notifications/test` | 写一条 `kind=test` 的站内信；不传收件人则按管理员用户名反查 `user_account` 发给自己，查不到 422（不猜收件人） |
+| `GET /api/v1/admin/notifications/channels` | 四通道状态：`inbox` enabled + configured，其余三项 false（未配 SMTP / 短信 / webhook 就照实说） |
+
+权限点：读 `notification:notification:read`（operator / analyst / super_admin），
+写 `notification:notification:write`（operator / super_admin）；`viewer` 不给。
+种子迁移 `20261205_notification_admin` 幂等补权限。
+
+`test` 是一个 **kind，不是事件**：它不进 `NOTIFY_EVENT_TYPES`——否则任何同名事件都能
+伪造「通知链路自检」消息。测试正文写清「这是测试消息、不是真实事件」并带发送人 +
+北京时间；收到即证明 `notification` 表可写、用户侧 `/my/notifications` 可读。
+发送动作落审计（`action=notification.test.send`）。
+
+
 ## 六、通知模板（统一格式，防手写漂移）
 
 > 通知内容用固定模板渲染，不让每次手写，避免「同样的风控预警每次措辞不一样」。
