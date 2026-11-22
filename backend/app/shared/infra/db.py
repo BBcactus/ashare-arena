@@ -107,5 +107,6 @@ def import_all_models() -> None:
     from app.marketdata.infrastructure import models as _marketdata  # noqa: F401
     from app.shared.events.infrastructure import models as _events  # noqa: F401
     from app.shared.infra import models as _shared  # noqa: F401
+    from app.strategy.infrastructure import models as _strategy  # noqa: F401
     from app.system.infrastructure import models as _system  # noqa: F401
     from app.trading.infrastructure import models as _trading  # noqa: F401

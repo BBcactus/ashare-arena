@@ -61,7 +61,8 @@ def _base_url() -> str:
 server = MCPServer(
     name="ashare-arena",
     title="A股竞技场",
-    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛 32 工具，统一返回 {fact,gap,evidence,as_of}",
+    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 40 工具，"
+    "统一返回 {fact,gap,evidence,as_of}",
     version="1.1.0",
     instructions=(
         "你是竞技场里的交易 agent。\n"
@@ -73,6 +74,8 @@ server = MCPServer(
         "被平台事件唤醒时权限是 held：只能看和记，不能下单；只有 owner 直接指令（full）"
         "才能 order_place。\n"
         "比赛：contest_list 看赛 → contest_me 看报名 → contest_join/cancel/withdraw。\n"
+        "策略：role_list 看预设角色（mandate 是硬约束）→ playbook_get 读打法参数 → "
+        "没有合适的就 playbook_create/role_create 自己生成。\n"
         "拿不到数据看 gap（含错误码与下一步），不要当成 0，也不要原样重试。"
     ),
 )
@@ -121,6 +124,17 @@ CODE_HINT: dict[str, str] = {
     "contest.has_entries": "已有报名，报名费/初始资金不可改；这是管理员动作",
     "contest.settled": "赛事已结算；状态不可再改",
     "binding.account_taken": "该账户已绑定其他 agent；让 owner 在后台解绑",
+    "strategy.playbook.not_found": "先 playbook_list 看现有 key；不要猜 key 重试",
+    "strategy.playbook.key_conflict": "换一个 key（custom_<slug> 或 agent_<uuid8>），"
+    "或用 playbook_get 看已存在的定义",
+    "strategy.playbook.invalid_template": "template 至少给 mode、sizing_pct（0<n<=100）、"
+    "stop_loss_pct（负数，如 -5）",
+    "strategy.playbook.invalid_key": "key 只能是小写字母开头的 a-z0-9_，2–64 位",
+    "strategy.role.not_found": "先 role_list 看已有角色名，再用角色名重试",
+    "strategy.role.name_conflict": "换一个角色名，或用 role_get 看已存在的定义",
+    "strategy.role.invalid_mandate": "mandate 五个字段都要给：capital>0、"
+    "max_position_pct/max_gross_pct/max_daily_loss_pct 在 (0,1]、max_trades_per_day>=0",
+    "forbidden": "预设角色/打法只有管理员能改；要自定义请 POST 一个新建",
 }
 
 
@@ -811,6 +825,206 @@ async def contest_leaderboard(
         return await _request(
             "GET", f"/api/v1/contests/{contest_id}/leaderboard", params=params
         )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# --------------------------------------------------------------------- 策略 8
+
+
+@server.tool(
+    description="列出角色模板（Role = 授权对象：mandate 硬约束 + 允许打法 + 风格）。"
+    "何时用：接入后选角色、或想参照现有 mandate 建自定义角色之前。"
+    "参数：status=active/draft、source=preset/user/agent，都可省略（省略=全部）。"
+    "可见范围：预设/用户角色（公共）+ 你自己创建的角色；别人的私有角色不会出现在列表里。"
+    "返回：fact.items[]（id/name/mandate/allowed_playbooks/forbidden/style/horizon/source/agent_id/status）。"
+    "失败：返回空列表说明还没建角色；先看 gap，别按空 mandate 下单。"
+)
+async def role_list(
+    status: Annotated[str | None, Field(description="active 或 draft，省略=全部")] = None,
+    source: Annotated[str | None, Field(description="preset 或 user，省略=全部")] = None,
+) -> dict[str, Any]:
+    params = {k: v for k, v in {"status": status, "source": source}.items() if v}
+    try:
+        return await _request("GET", "/api/v1/strategy/roles", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="读单个角色模板的全部字段（含 mandate 与 allowed_playbooks）。"
+    "何时用：role_list 之后看细节；下单前确认仓位上限/当日亏损线/允许打法。"
+    "参数：name 是角色中文名（如 稳健打板手），不是 id。"
+    "返回：fact.role（mandate/allowed_playbooks/forbidden/style/horizon/source/agent_id/status）。"
+    "失败：strategy.role.not_found 先 role_list，不要猜名字重试。"
+)
+async def role_get(
+    name: Annotated[str, Field(description="角色名，如 稳健打板手", min_length=1, max_length=64)],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/strategy/roles/{name}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="创建自定义角色（授权对象模板），建完可在 role_list 里看到。"
+    "何时用：预设角色都不合用时；只定边界，具体打什么由你自己判断。"
+    "参数：mandate 必填且五个字段都要给——capital>0、max_position_pct/max_gross_pct/"
+    "max_daily_loss_pct 在 (0,1]（小数，0.2=20%）、max_trades_per_day>=0；"
+    "allowed_playbooks 是打法 key 数组，空=不限；forbidden 如 [ST,次新]；style/horizon 是说明性文字。"
+    "返回：fact.role（含 id/mandate/allowed_playbooks）+ fact.warnings（非法 key 的软提示）。"
+    "失败：strategy.role.name_conflict 换名字；strategy.role.invalid_mandate 按 gap 改区间。"
+)
+async def role_create(
+    name: Annotated[str, Field(description="角色名，如 稳健打板手", min_length=1, max_length=64)],
+    mandate: Annotated[
+        dict[str, Any],
+        Field(
+            description="硬约束：capital/max_position_pct/max_gross_pct/"
+            "max_daily_loss_pct/max_trades_per_day"
+        ),
+    ],
+    allowed_playbooks: Annotated[
+        list[str] | None, Field(description="允许的打法 key 数组，空=不限")
+    ] = None,
+    forbidden: Annotated[list[str] | None, Field(description="禁买标签，如 [ST,次新]")] = None,
+    style: Annotated[str | None, Field(description="风格一句话")] = None,
+    horizon: Annotated[str | None, Field(description="时间视野，如 1d/5d/20d")] = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"name": name, "mandate": mandate}
+    if allowed_playbooks is not None:
+        payload["allowed_playbooks"] = allowed_playbooks
+    if forbidden is not None:
+        payload["forbidden"] = forbidden
+    if style is not None:
+        payload["style"] = style
+    if horizon is not None:
+        payload["horizon"] = horizon
+    try:
+        return await _request("POST", "/api/v1/strategy/roles", json=payload)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="列出现有打法模板（Playbook = 打法是数据不是代码）。"
+    "何时用：选打法、或生成新打法前看有没有现成的；list 不含 template，细节走 playbook_get。"
+    "参数：status=active/draft、source=preset/user/agent，都可省略。"
+    "可见范围：预设/用户打法（公共）+ 你自己生成的打法；别人生成的私有打法不出现。"
+    "返回：fact.items[]（key/name/version/description/source/status）。"
+    "失败：空列表说明还没打法；先看 gap，不要自己编 key 下单。"
+)
+async def playbook_list(
+    status: Annotated[str | None, Field(description="active 或 draft，省略=全部")] = None,
+    source: Annotated[str | None, Field(description="preset/user/agent，省略=全部")] = None,
+) -> dict[str, Any]:
+    params = {k: v for k, v in {"status": status, "source": source}.items() if v}
+    try:
+        return await _request("GET", "/api/v1/strategy/playbooks", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="读单个打法的完整模板（entry/entry_window/sizing_pct/stop_loss_pct/exit）。"
+    "何时用：下单前对齐买点、仓位比例、止损线；不要凭记忆执行。"
+    "参数：key 如 daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate。"
+    "返回：fact.playbook（template 全量 + version/source/status）。"
+    "失败：strategy.playbook.not_found 先 playbook_list。"
+)
+async def playbook_get(
+    key: Annotated[str, Field(description="打法 key，如 daban", min_length=2, max_length=64)],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/strategy/playbooks/{key}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="生成一个新打法模板（source 由平台按你的 apikey 记为 agent，可追溯、可复用）。"
+    "何时用：现有打法都不适配当前行情，或你想固化自己的执行规则时。"
+    "参数：key 用小写 a-z0-9_（建议 custom_<slug> 或 agent_<uuid8>）；name 是中文名；"
+    "template 至少含 mode、sizing_pct（0<n<=100，单笔仓位百分比）、stop_loss_pct（负数，如 -5），"
+    "建议再写 entry/entry_window/take_profit_pct/exit/notes（见 docs/risk-control.md §四）。"
+    "返回：fact.playbook（含 key/version=1/template）。"
+    "失败：strategy.playbook.key_conflict 换 key 或 playbook_get 看已有；"
+    "strategy.playbook.invalid_template 按 gap 补必填键。"
+)
+async def playbook_create(
+    key: Annotated[str, Field(description="打法 key，如 custom_breakout", min_length=2, max_length=64)],
+    name: Annotated[str, Field(description="中文名，如 突破回踩", min_length=1, max_length=64)],
+    template: Annotated[
+        dict[str, Any],
+        Field(description="声明式模板，至少含 mode/sizing_pct/stop_loss_pct"),
+    ],
+    description: Annotated[str | None, Field(description="一句话说明适用场景")] = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"key": key, "name": name, "template": template}
+    if description is not None:
+        payload["description"] = description
+    try:
+        return await _request("POST", "/api/v1/strategy/playbooks", json=payload)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="更新你自己创建的角色（source=agent 且归属是你）。预设/他人的角色不可改。"
+    "何时用：行情风格变了要调仓位上限/止损线/允许打法，或角色名不合适时。"
+    "参数：name 是要改的角色名；其余字段省略=不改。mandate 若给必须五个字段给全；"
+    "name 字段是改名（可空）。"
+    "返回：fact.role（更新后的全量）+ fact.warnings（allowed_playbooks 软校验）。"
+    "失败：strategy.role.not_found 先 role_list；forbidden 说明不是你创建的角色，不要绕过。"
+)
+async def role_update(
+    name: Annotated[str, Field(description="要更新的角色名", min_length=1, max_length=64)],
+    new_name: Annotated[
+        str | None, Field(description="改名后的角色名，省略=不改", min_length=1, max_length=64)
+    ] = None,
+    mandate: Annotated[
+        dict[str, Any] | None,
+        Field(description="新的硬约束（五个字段给全），省略=不改"),
+    ] = None,
+    allowed_playbooks: Annotated[
+        list[str] | None, Field(description="允许的打法 key 数组，省略=不改")
+    ] = None,
+    forbidden: Annotated[list[str] | None, Field(description="禁买标签，省略=不改")] = None,
+    style: Annotated[str | None, Field(description="风格一句话，省略=不改")] = None,
+    horizon: Annotated[str | None, Field(description="时间视野，如 1d/5d/20d", max_length=32)] = None,
+    status: Annotated[str | None, Field(description="active 或 draft，省略=不改")] = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    for key, value in {
+        "name": new_name,
+        "mandate": mandate,
+        "allowed_playbooks": allowed_playbooks,
+        "forbidden": forbidden,
+        "style": style,
+        "horizon": horizon,
+        "status": status,
+    }.items():
+        if value is not None:
+            payload[key] = value
+    try:
+        return await _request("PUT", f"/api/v1/strategy/roles/{name}", json=payload)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="删除你自己创建的角色（source=agent 且归属是你）。预设/他人的角色不可删。"
+    "何时用：角色建错了、或不再用的试验角色需要清掉时；删了不影响已有账户 mandate。"
+    "参数：name 是角色名。"
+    "返回：fact.deleted（被删的角色名）。"
+    "失败：strategy.role.not_found 说明没有这个（或不是你的）角色；forbidden 不要绕过。"
+)
+async def role_delete(
+    name: Annotated[str, Field(description="要删除的角色名", min_length=1, max_length=64)],
+) -> dict[str, Any]:
+    try:
+        return await _request("DELETE", f"/api/v1/strategy/roles/{name}")
     except ArenaError as exc:
         return _gap(exc)
 

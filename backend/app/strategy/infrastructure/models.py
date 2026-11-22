@@ -1,0 +1,72 @@
+"""strategy 域持久化模型：`playbook`（打法模板）与 `role`（授权对象模板）。
+
+口径见 `docs/data-model.md` §10。两张表都**不挂业务外键**：
+- `playbook.agent_id` / `role.agent_id` 只记生成者（`source=agent` 的行是创建者的私有条目），
+  agent 被删后这两行仍作为模板存在；
+- `role` 与 `identity.agent` 的接线留到后续切片（本片只建表）。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import Index, Integer, UniqueConstraint, func, text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.shared.infra.columns import ID, TEXT, TZ
+from app.shared.infra.db import Base
+
+
+class PlaybookRow(Base):
+    """一套打法模板：`template` 是声明式 JSON，执行逻辑不在代码里写死。"""
+
+    __tablename__ = "playbook"
+    __table_args__ = (
+        UniqueConstraint("key"),
+        Index("ix_playbook_status_source", "status", "source"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    key: Mapped[str] = mapped_column(TEXT, nullable=False)  # daban / custom_xxx / agent_xxx
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)  # 中文名：打板 / 接力
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    template: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    description: Mapped[str | None] = mapped_column(TEXT)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
+    agent_id: Mapped[int | None] = mapped_column(ID)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class RoleRow(Base):
+    """授权对象模板：mandate 是代码可校验的硬约束（`docs/risk-control.md` §二）。"""
+
+    __tablename__ = "role"
+    __table_args__ = (
+        UniqueConstraint("name"),
+        Index("ix_role_status_source", "status", "source"),
+        Index("ix_role_agent", "agent_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)  # 稳健打板手 / 趋势跟随
+    mandate: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    allowed_playbooks: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    forbidden: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    style: Mapped[str | None] = mapped_column(TEXT)
+    horizon: Mapped[str | None] = mapped_column(TEXT)  # 5d / 20d
+    source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
+    agent_id: Mapped[int | None] = mapped_column(ID)  # source=agent 时记创建者（私有归属）
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )

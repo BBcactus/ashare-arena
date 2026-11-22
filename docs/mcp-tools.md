@@ -91,7 +91,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。
 - `wake_done.outcome`：`acted`（做了事）/`noop`（没动）/`blocked`（被拒）。
 
-## 六、身份与比赛
+## 六、身份、比赛与策略
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
@@ -103,12 +103,22 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 30 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
 | 31 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖 |
 | 32 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
+| 33 | `role_list` | status?, source? | 可选角色模板（预设 4 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目**；先看 mandate 再决定自己能不能这么做 |
+| 34 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / style / horizon / source / agent_id；他人的私有角色 404 |
+| 35 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单 |
+| 36 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目** |
+| 37 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
+| 38 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>` |
+| 39 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
+| 40 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 
+策略说明：预设 Role/Playbook 是**模板**，创建自定义角色/打法后仍需 owner 把它挂到 agent 上（接线见 `docs/agent-cycle-and-arena.md` §二）。`source=agent` 的角色/打法是**创建者私有**的：列表只给公开条目 + 自己的条目，读写删都只限自己（admin 除外）；归属一律来自 apikey，不接受请求体传 `agent_id`。`playbook_create.template` 必填 `mode` / `sizing_pct` / `stop_loss_pct`，其余键按 `docs/risk-control.md` 的模板字段填。
+
 ## 七、工具总数与分组
 
-- **交易 6** + **行情 6** + **分析 8** + **唤醒 4** + **比赛 7** + **身份 1** = **32 个**。
+- **交易 6** + **行情 6** + **分析 8** + **唤醒 4** + **比赛 7** + **身份 1** + **策略 8** = **40 个**。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。
@@ -184,3 +194,4 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 5. **行情工具结合 time-semantics**：涨停池/龙虎榜的「当日」有严格时点口径。
 6. **`agenda_add` 必带未来 `due_at`，`wake_done` 必带 `outcome` / `session_id`**，否则主动循环失联。
 7. **接入先 `agent_whoami`**：接错 key 会操作别人的账户，对不上立即停手找 owner。
+8. **Role/Playbook 是模板，不是授权**：`role_create`/`playbook_create` 只是把自己的选择与打法存下来，agent 不能借它改自己的 mandate；越权仍由风控拒单。

@@ -77,6 +77,8 @@ from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
 from app.shared.kernel.time import now_cn
 from app.shared.net import edge
+from app.strategy.api.routes import router as strategy_router
+from app.strategy.infrastructure.seed import seed_presets
 from app.system.api.admin_audit_routes import router as admin_audit_router
 from app.system.api.admin_config_routes import router as admin_config_router
 from app.system.api.admin_datasource_routes import router as admin_datasource_router
@@ -162,6 +164,12 @@ async def lifespan(app: FastAPI):
                 )
         except Exception:  # 数据库未起时不要让后台启动失败
             logger.exception("初始管理员创建失败（检查数据库与 ADMIN_BOOTSTRAP_* 配置）")
+    # strategy 预设角色/打法：给没跑过迁移的老库补齐，ON CONFLICT DO NOTHING 幂等
+    try:
+        async with session_scope() as session:
+            await seed_presets(session)
+    except Exception:  # 迁移还没跑时表不存在，不能让整个后台起不来
+        logger.exception("strategy 预设种子写入失败（检查是否已跑 alembic upgrade head）")
     marketdata = MarketDataContainer(settings)
     await marketdata.start()
     app.state.marketdata = marketdata
@@ -404,6 +412,8 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
 app.include_router(market_router)
 # 龙头候选池（涨停池 7 维打分结果，只读），见 docs/data-model.md §8
 app.include_router(analysis_router)
+# 策略：Role（授权对象模板）/ Playbook（打法模板），见 docs/agent-cycle-and-arena.md §二
+app.include_router(strategy_router)
 app.include_router(system_router)
 app.include_router(trading_router)
 app.include_router(binding_router)

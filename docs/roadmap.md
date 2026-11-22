@@ -78,7 +78,7 @@ code_anchor: []
 | 5 | **news_get 恒空** | ✅ 已落地（2026-11-22）：新增 `news-collect` 周期任务（默认 20 分钟，`NEWS_ENABLED` 可关），`app/marketdata/application/collect_news.py` 去重后 `ON CONFLICT (id) DO NOTHING` 落 `news`，`news_get` 不再恒空。✅ **三源聚合**（2026-11-22）：`app/marketdata/infrastructure/news_source.py` 增 `ClsNewsAdapter`（财联社电报，题材 `subjects` 过滤栏目名）与 `WscnNewsAdapter`（华尔街见闻全球，sectors 常空是预期），与 `ThsNewsAdapter` 三源 `asyncio.gather` 并发拉取、单源失败记 `news:fetch_failed:<source>:<异常名>` 不拖垮其余；读路径 `GetNews.merge_same_title` 按 `re.sub(r"\s+","",title)[:40]` 同题归并（主源 cls>wscn>ths），先取 `limit×10` 候选再归并再截断，库内原始记录保留。**边界**：仍只取各源首页 ≤50 条、不做情感分析；`news` 表无保留期清理 | 完成（情感分析/保留期清理待做） |
 | 6 | **竞价榜 / 资讯停在最后一次导入** | ✅ 已落地（2026-11-22）：`auction-snapshot` 每日任务（09:25:05，`AUCTION_ENABLED` 可关）在 09:25–09:31 窗口 + 交易日内跑一次，`app/marketdata/infrastructure/auction_source.py` 的 `EastmoneyAuctionAdapter` 滚东财全市场 clist，`collect_auction.py` 去重后 `ON CONFLICT (code, trade_date) DO UPDATE` 落 `auction_daily`；资讯侧见 #5（三源并发采集，任一源失败不影响其余）。**边界**：`match_ratio`（竞价额/昨日成交额）留空（历史额拿不到，查询时现算）；上游不稳定时整轮记 gap 不崩 | 完成（上游稳定性待观察） |
 
-**其它已识别（未排期）**：后台 `/admin/{datasources,events,tasks,admins}` 仍占位（`config` 配置中心、`agents` 只读、`audit` 只读检索已做）；`analysis` 已落龙头候选池（切片 1，见 `changelog.md`），尚缺盘后定时打分与前端候选池页；`strategy` 域仍只有空 `__init__.py`。
+**其它已识别（未排期）**：后台 `/admin/{datasources,events,tasks,admins}` 仍占位（`config` 配置中心、`agents` 只读、`audit` 只读检索已做）；`analysis` 已落龙头候选池（切片 1，见 `changelog.md`），尚缺盘后定时打分与前端候选池页；`strategy` 已落 Role/Playbook 两张表 + 6 个 MCP 工具（切片 2，见 `changelog.md`），尚缺挂到 agent 的接线、风控按 `allowed_playbooks` 拒单、前端选择页与 Plan 状态机。
 
 ## 四、尚未梳理（❌ 文档缺口）
 

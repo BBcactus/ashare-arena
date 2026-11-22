@@ -1,0 +1,382 @@
+"""strategy 域值对象：Playbook（打法模板）/ Role（授权对象）。
+
+口径来源：
+- `docs/agent-cycle-and-arena.md` §二（Role / Playbook 语义）；
+- `docs/glossary.md:63`（9 个预设打法 key 固定，不得自造同义词）；
+- `docs/risk-control.md`（playbook 模板字段、`allowed_playbooks` 是 mandate 字段）。
+
+**打法是数据不是代码**：agent 可以生成新打法、owner 可以调参，因此校验只拦
+「结构坏到无法执行」的输入（缺 mode、仓位越界、止损为正），不替用户做风格取舍。
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from app.identity.domain.models import Mandate
+from app.shared.kernel.errors import InvalidArgument
+
+#: 预设打法 key（`docs/glossary.md:63`）。agent 生成的自定义打法用 `custom_*` / `agent_*`。
+PRESET_PLAYBOOK_KEYS: tuple[str, ...] = (
+    "daban",
+    "jieli",
+    "erjin3",
+    "shouyin",
+    "shouban",
+    "ma5_pullback",
+    "trend_follow",
+    "low_absorb",
+    "sector_rotate",
+)
+
+#: playbook key：小写字母开头，允许字母数字下划线，2–64 字符（`custom_xxx` 也满足）。
+PLAYBOOK_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+
+PLAYBOOK_SOURCES = frozenset({"preset", "user", "agent"})
+ROLE_SOURCES = frozenset({"preset", "user", "agent"})
+STATUSES = frozenset({"active", "draft"})
+
+#: mandate 字段口径与 `app.identity.domain.models.Mandate` 一致，不写第二套区间。
+MANDATE_FIELDS: tuple[str, ...] = (
+    "capital",
+    "max_position_pct",
+    "max_gross_pct",
+    "max_daily_loss_pct",
+    "max_trades_per_day",
+)
+RATIO_FIELDS: tuple[str, ...] = (
+    "max_position_pct",
+    "max_gross_pct",
+    "max_daily_loss_pct",
+)
+
+#: playbook.template 里必须有值的键（其余键（entry/entry_window/exit…）自由扩展）。
+TEMPLATE_REQUIRED_KEYS: tuple[str, ...] = ("mode", "sizing_pct", "stop_loss_pct")
+
+
+# ------------------------------------------------------------------ 校验
+
+
+def validate_playbook_key(key: Any) -> str:
+    """playbook key 必须是稳定的机器标识，不能是中文名或带空格的展示名。"""
+    if not isinstance(key, str) or not PLAYBOOK_KEY_RE.match(key):
+        raise InvalidArgument(
+            "playbook key 只能是小写字母开头的字母/数字/下划线，2–64 字符（如 daban、custom_my_daban）",
+            code="strategy.playbook.invalid_key",
+            detail={"key": key},
+        )
+    return key
+
+
+def validate_name(name: Any, *, code: str, label: str, max_length: int = 64) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise InvalidArgument(f"{label}不能为空", code=code)
+    value = name.strip()
+    if len(value) > max_length:
+        raise InvalidArgument(f"{label}最长 {max_length} 字符", code=code)
+    return value
+
+
+def validate_source(source: Any, allowed: frozenset[str], *, code: str) -> str:
+    if source not in allowed:
+        raise InvalidArgument(
+            f"source 只能是 {'/'.join(sorted(allowed))}",
+            code=code,
+            detail={"source": source},
+        )
+    return str(source)
+
+
+def validate_status(status: Any, *, code: str) -> str:
+    if status not in STATUSES:
+        raise InvalidArgument(
+            f"status 只能是 {'/'.join(sorted(STATUSES))}",
+            code=code,
+            detail={"status": status},
+        )
+    return str(status)
+
+
+def _as_decimal(value: Any, *, field_name: str, code: str) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise InvalidArgument(f"{field_name} 必须是数字", code=code, detail={"field": field_name})
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise InvalidArgument(
+            f"{field_name} 必须是数字", code=code, detail={"field": field_name}
+        ) from exc
+
+
+def _as_number(value: Decimal) -> int | float:
+    """JSON 里整数就存整数（capital 100000 而不是 100000.0）。"""
+    return int(value) if value == value.to_integral_value() else float(value)
+
+
+def validate_template(template: Any) -> dict[str, Any]:
+    """声明式模板校验：只要求可执行所需的最小结构（见 `docs/risk-control.md` §四）。"""
+    code = "strategy.playbook.invalid_template"
+    if not isinstance(template, dict) or not template:
+        raise InvalidArgument("template 必须是非空对象", code=code)
+    missing = [key for key in TEMPLATE_REQUIRED_KEYS if template.get(key) is None]
+    if missing:
+        raise InvalidArgument(
+            f"template 缺必填键：{', '.join(missing)}", code=code, detail={"missing": missing}
+        )
+    mode = template["mode"]
+    if not isinstance(mode, str) or not mode.strip():
+        raise InvalidArgument("template.mode 必须是非空字符串", code=code)
+
+    sizing = _as_decimal(template["sizing_pct"], field_name="template.sizing_pct", code=code)
+    if not Decimal(0) < sizing <= Decimal(100):
+        raise InvalidArgument(
+            "template.sizing_pct 必须在 (0, 100] 区间（百分数，20 = 两成仓）",
+            code=code,
+            detail={"sizing_pct": str(sizing)},
+        )
+
+    stop = _as_decimal(template["stop_loss_pct"], field_name="template.stop_loss_pct", code=code)
+    if stop >= 0:
+        raise InvalidArgument(
+            "template.stop_loss_pct 必须是负数（-5 表示亏 5% 走）",
+            code=code,
+            detail={"stop_loss_pct": str(stop)},
+        )
+
+    take_profit = template.get("take_profit_pct")
+    if take_profit is not None:
+        _as_decimal(take_profit, field_name="template.take_profit_pct", code=code)
+    return dict(template)
+
+
+def normalize_mandate(payload: Any) -> dict[str, Any]:
+    """mandate 校验复用 identity 的 `Mandate`（(0,1] 比例、capital>0、trades>=0）。"""
+    code = "strategy.role.invalid_mandate"
+    if not isinstance(payload, dict):
+        raise InvalidArgument("mandate 必须是对象", code=code)
+    missing = [name for name in MANDATE_FIELDS if payload.get(name) is None]
+    if missing:
+        raise InvalidArgument(
+            f"mandate 缺字段：{', '.join(missing)}", code=code, detail={"missing": missing}
+        )
+
+    raw = {
+        name: _as_decimal(payload[name], field_name=f"mandate.{name}", code=code)
+        for name in MANDATE_FIELDS
+    }
+    trades = raw["max_trades_per_day"]
+    if trades != trades.to_integral_value():
+        raise InvalidArgument("mandate.max_trades_per_day 必须是整数", code=code)
+    try:
+        Mandate(
+            capital=raw["capital"],
+            max_position_pct=raw["max_position_pct"],
+            max_gross_pct=raw["max_gross_pct"],
+            max_daily_loss_pct=raw["max_daily_loss_pct"],
+            max_trades_per_day=int(trades),
+        )
+    except ValueError as exc:
+        raise InvalidArgument(f"mandate 不合法：{exc}", code=code) from exc
+
+    normalized: dict[str, Any] = {
+        name: _as_number(raw[name]) for name in MANDATE_FIELDS if name not in RATIO_FIELDS
+    }
+    normalized.update({name: float(raw[name]) for name in RATIO_FIELDS})
+    normalized["max_trades_per_day"] = int(trades)
+    return {name: normalized[name] for name in MANDATE_FIELDS}
+
+
+def _string_list(values: Any, *, code: str, label: str) -> list[str]:
+    if values is None:
+        return []
+    if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
+        raise InvalidArgument(f"{label} 必须是字符串数组", code=code)
+    return [item.strip() for item in values if item.strip()]
+
+
+def check_allowed_playbooks(values: Any) -> tuple[list[str], list[str]]:
+    """`allowed_playbooks` 做**软校验**：格式不对只给 warning，不拦保存。
+
+    为什么软：自定义打法（`custom_*`）本来就不在预设表里，硬拦会让「先建角色、
+    后建打法」的正常顺序失败；真正的越权拒单在交易风控做（`risk.mandate.playbook`）。
+    """
+    code = "strategy.role.invalid_playbooks"
+    items = _string_list(values, code=code, label="allowed_playbooks")
+    warnings = [
+        f"allowed_playbooks 里的 {item!r} 不是合法 playbook key，已按原样保存"
+        for item in items
+        if not PLAYBOOK_KEY_RE.match(item)
+    ]
+    return list(dict.fromkeys(items)), warnings
+
+
+def validate_forbidden(values: Any) -> list[str]:
+    return _string_list(values, code="strategy.role.invalid_forbidden", label="forbidden")
+
+
+def _optional_text(value: Any, *, label: str, max_length: int = 200) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidArgument(f"{label} 必须是字符串", code="strategy.invalid_argument")
+    text = value.strip()
+    if len(text) > max_length:
+        raise InvalidArgument(f"{label}最长 {max_length} 字符", code="strategy.invalid_argument")
+    return text or None
+
+
+def is_visible(
+    *,
+    source: str,
+    owner_agent_id: int | None,
+    viewer_agent_id: int | None,
+    viewer_is_admin: bool = False,
+) -> bool:
+    """`source=agent` 的 Role/Playbook 是**私有**的：只有创建者和管理员看得到。
+
+    `preset` / `user` 是公共基线（owner 制定、所有人可选），不因调用者变化。
+    """
+    if viewer_is_admin:
+        return True
+    if source != "agent":
+        return True
+    return owner_agent_id is not None and owner_agent_id == viewer_agent_id
+
+
+# ------------------------------------------------------------------ 实体
+
+
+@dataclass(frozen=True, slots=True)
+class Playbook:
+    """一套打法模板。`source=agent` 时 `agent_id` 记生成者。"""
+
+    key: str
+    name: str
+    template: dict[str, Any]
+    source: str = "user"
+    description: str | None = None
+    version: int = 1
+    agent_id: int | None = None
+    status: str = "active"
+    id: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def to_summary(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "key": self.key,
+            "name": self.name,
+            "version": self.version,
+            "description": self.description,
+            "source": self.source,
+            "status": self.status,
+        }
+
+    def to_payload(self) -> dict[str, Any]:
+        payload = self.to_summary()
+        payload.update(
+            {
+                "template": self.template,
+                "agent_id": self.agent_id,
+                "created_at": self.created_at,
+                "updated_at": self.updated_at,
+            }
+        )
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class Role:
+    """授权对象模板：mandate（硬约束）+ 允许打法 + 风格。"""
+
+    name: str
+    mandate: dict[str, Any]
+    allowed_playbooks: list[str] = field(default_factory=list)
+    forbidden: list[str] = field(default_factory=list)
+    style: str | None = None
+    horizon: str | None = None
+    source: str = "user"
+    agent_id: int | None = None  # source=agent 时记创建者，决定是否私有
+    status: str = "active"
+    id: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "mandate": self.mandate,
+            "allowed_playbooks": self.allowed_playbooks,
+            "forbidden": self.forbidden,
+            "style": self.style,
+            "horizon": self.horizon,
+            "source": self.source,
+            "agent_id": self.agent_id,
+            "status": self.status,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+def build_role(
+    *,
+    name: Any,
+    mandate: Any,
+    allowed_playbooks: Any = None,
+    forbidden: Any = None,
+    style: Any = None,
+    horizon: Any = None,
+    source: Any = "user",
+    agent_id: int | None = None,
+    status: Any = "active",
+    role_id: int | None = None,
+) -> tuple[Role, list[str]]:
+    """校验并组装 Role；返回（实体, 软校验 warning）。"""
+    code = "strategy.role.invalid_name"
+    checked_name = validate_name(name, code=code, label="role name")
+    checked_source = validate_source(source, ROLE_SOURCES, code="strategy.role.invalid_source")
+    checked_status = validate_status(status, code="strategy.role.invalid_status")
+    playbooks, warnings = check_allowed_playbooks(allowed_playbooks)
+    return (
+        Role(
+            name=checked_name,
+            mandate=normalize_mandate(mandate),
+            allowed_playbooks=playbooks,
+            forbidden=validate_forbidden(forbidden),
+            style=_optional_text(style, label="style"),
+            horizon=_optional_text(horizon, label="horizon", max_length=32),
+            source=checked_source,
+            agent_id=agent_id if checked_source == "agent" else None,
+            status=checked_status,
+            id=role_id,
+        ),
+        warnings,
+    )
+
+
+__all__ = [
+    "MANDATE_FIELDS",
+    "PLAYBOOK_KEY_RE",
+    "PLAYBOOK_SOURCES",
+    "PRESET_PLAYBOOK_KEYS",
+    "ROLE_SOURCES",
+    "STATUSES",
+    "TEMPLATE_REQUIRED_KEYS",
+    "Playbook",
+    "Role",
+    "build_role",
+    "check_allowed_playbooks",
+    "is_visible",
+    "normalize_mandate",
+    "validate_forbidden",
+    "validate_name",
+    "validate_playbook_key",
+    "validate_source",
+    "validate_status",
+    "validate_template",
+]

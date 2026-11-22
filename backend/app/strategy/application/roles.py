@@ -1,0 +1,236 @@
+"""strategy 用例：Role 的增查改（用户选预设或自定义，mandate 即硬约束）。
+
+mandate 的区间校验在 domain 复用 identity 的 `Mandate`，这里不再重复实现一遍；
+`allowed_playbooks` 只做软校验（见 `check_allowed_playbooks`），warning 随结果返回。
+"""
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any, Protocol
+
+from app.shared.kernel.errors import Forbidden
+from app.shared.kernel.result import ToolResult, ok
+from app.strategy.domain.errors import RoleNameConflict, RoleNotFound
+from app.strategy.domain.models import (
+    ROLE_SOURCES,
+    Role,
+    build_role,
+    is_visible,
+    validate_source,
+    validate_status,
+)
+
+EVIDENCE = "strategy.role（docs/agent-cycle-and-arena.md §二 / docs/risk-control.md §二）"
+
+
+class RoleRepositoryPort(Protocol):
+    async def list(
+        self,
+        *,
+        status: str | None = None,
+        source: str | None = None,
+        visible_to_agent_id: int | None = None,
+        include_private: bool = False,
+    ) -> list[Role]: ...
+
+    async def get(self, name: str) -> Role | None: ...
+
+    async def create(self, role: Role) -> Role: ...
+
+    async def update(self, current_name: str, **fields: Any) -> Role: ...
+
+    async def delete(self, name: str) -> None: ...
+
+
+class ListRoles:
+    def __init__(self, repository: RoleRepositoryPort) -> None:
+        self._repository = repository
+
+    async def execute(
+        self,
+        *,
+        status: str | None = None,
+        source: str | None = None,
+        viewer_agent_id: int | None = None,
+        viewer_is_admin: bool = False,
+    ) -> ToolResult:
+        if status is not None:
+            status = validate_status(status, code="strategy.role.invalid_status")
+        if source is not None:
+            source = validate_source(source, ROLE_SOURCES, code="strategy.role.invalid_source")
+        items = await self._repository.list(
+            status=status,
+            source=source,
+            visible_to_agent_id=viewer_agent_id,
+            include_private=viewer_is_admin,
+        )
+        fact = {
+            "items": [item.to_payload() for item in items],
+            "count": len(items),
+            "as_of": datetime.now(UTC),
+        }
+        return ok(fact, evidence=EVIDENCE, as_of=datetime.now(UTC))
+
+
+class GetRole:
+    def __init__(self, repository: RoleRepositoryPort) -> None:
+        self._repository = repository
+
+    async def execute(
+        self, name: str, *, viewer_agent_id: int | None = None, viewer_is_admin: bool = False
+    ) -> ToolResult:
+        role = await self._repository.get(name)
+        # 他人的私有角色按「不存在」处理，不泄露名字是否存在。
+        if role is None or not is_visible(
+            source=role.source,
+            owner_agent_id=role.agent_id,
+            viewer_agent_id=viewer_agent_id,
+            viewer_is_admin=viewer_is_admin,
+        ):
+            raise RoleNotFound(f"角色 {name} 不存在", detail={"name": name})
+        return ok({"role": role.to_payload()}, evidence=EVIDENCE, as_of=datetime.now(UTC))
+
+
+class CreateRole:
+    def __init__(self, repository: RoleRepositoryPort) -> None:
+        self._repository = repository
+
+    async def execute(
+        self,
+        *,
+        name: Any,
+        mandate: Any,
+        allowed_playbooks: Any = None,
+        forbidden: Any = None,
+        style: Any = None,
+        horizon: Any = None,
+        source: Any = "user",
+        agent_id: int | None = None,
+        status: Any = "active",
+    ) -> ToolResult:
+        role, warnings = build_role(
+            name=name,
+            mandate=mandate,
+            allowed_playbooks=allowed_playbooks,
+            forbidden=forbidden,
+            style=style,
+            horizon=horizon,
+            source=source,
+            agent_id=agent_id,
+            status=status,
+        )
+        if await self._repository.get(role.name) is not None:
+            raise RoleNameConflict(f"角色 {role.name} 已存在", detail={"name": role.name})
+        created = await self._repository.create(role)
+        return ok(
+            {"role": created.to_payload(), "warnings": warnings},
+            evidence=EVIDENCE,
+            as_of=datetime.now(UTC),
+        )
+
+
+class UpdateRole:
+    def __init__(self, repository: RoleRepositoryPort) -> None:
+        self._repository = repository
+
+    async def execute(
+        self,
+        name: str,
+        *,
+        mandate: Any = None,
+        allowed_playbooks: Any = None,
+        forbidden: Any = None,
+        style: Any = None,
+        horizon: Any = None,
+        status: Any = None,
+        new_name: Any = None,
+        actor_is_admin: bool = False,
+        actor_agent_id: int | None = None,
+    ) -> ToolResult:
+        existing = await self._repository.get(name)
+        if existing is None:
+            raise RoleNotFound(f"角色 {name} 不存在", detail={"name": name})
+        # 预设/用户角色是公共基线，只有管理员能改；agent 只能改自己创建的私有角色。
+        if not actor_is_admin and not (
+            existing.source == "agent" and existing.agent_id == actor_agent_id
+        ):
+            raise Forbidden(
+                "只能修改自己创建的角色（预设/他人的角色只有管理员能改）",
+                detail={"name": existing.name, "source": existing.source},
+            )
+
+        # 只校验「这次真要改的字段」：没传的字段沿用原值，不做二次校验。
+        role, warnings = build_role(
+            name=new_name if new_name is not None else existing.name,
+            mandate=mandate if mandate is not None else existing.mandate,
+            allowed_playbooks=(
+                allowed_playbooks if allowed_playbooks is not None else existing.allowed_playbooks
+            ),
+            forbidden=forbidden if forbidden is not None else existing.forbidden,
+            style=style if style is not None else existing.style,
+            horizon=horizon if horizon is not None else existing.horizon,
+            source=existing.source,
+            agent_id=existing.agent_id,
+            status=status if status is not None else existing.status,
+        )
+        if role.name != existing.name and await self._repository.get(role.name) is not None:
+            raise RoleNameConflict(f"角色 {role.name} 已存在", detail={"name": role.name})
+
+        updated = await self._repository.update(
+            existing.name,
+            name=role.name,
+            mandate=role.mandate,
+            allowed_playbooks=role.allowed_playbooks,
+            forbidden=role.forbidden,
+            style=role.style,
+            horizon=role.horizon,
+            status=role.status,
+        )
+        return ok(
+            {"role": updated.to_payload(), "warnings": warnings},
+            evidence=EVIDENCE,
+            as_of=datetime.now(UTC),
+        )
+
+
+
+class DeleteRole:
+    """删角色：只允许删自己创建的（admin 可删任意），预设/他人角色不可删。"""
+
+    def __init__(self, repository: RoleRepositoryPort) -> None:
+        self._repository = repository
+
+    async def execute(
+        self, name: str, *, actor_agent_id: int | None = None, actor_is_admin: bool = False
+    ) -> ToolResult:
+        existing = await self._repository.get(name)
+        if existing is None or not is_visible(
+            source=existing.source,
+            owner_agent_id=existing.agent_id,
+            viewer_agent_id=actor_agent_id,
+            viewer_is_admin=actor_is_admin,
+        ):
+            raise RoleNotFound(f"角色 {name} 不存在", detail={"name": name})
+        if not actor_is_admin and not (
+            existing.source == "agent" and existing.agent_id == actor_agent_id
+        ):
+            raise Forbidden(
+                "只能删除自己创建的角色（预设/他人的角色只有管理员能删）",
+                detail={"name": existing.name, "source": existing.source},
+            )
+        await self._repository.delete(existing.name)
+        return ok(
+            {"deleted": existing.name},
+            evidence=EVIDENCE,
+            as_of=datetime.now(UTC),
+        )
+
+
+__all__ = [
+    "CreateRole",
+    "DeleteRole",
+    "GetRole",
+    "ListRoles",
+    "RoleRepositoryPort",
+    "UpdateRole",
+]

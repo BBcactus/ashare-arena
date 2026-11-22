@@ -1,0 +1,220 @@
+"""strategy 域仓储实现：`playbook` / `role` 两张表的读写。
+
+唯一约束冲突在这里转成领域异常（`PlaybookKeyConflict` / `RoleNameConflict`），
+API 层只管把它们映射成 409；并发下的竞态也由数据库约束兜住，不靠「先查再插」。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.strategy.domain.errors import (
+    PlaybookKeyConflict,
+    PlaybookNotFound,
+    RoleNameConflict,
+    RoleNotFound,
+)
+from app.strategy.domain.models import Playbook, Role
+from app.strategy.infrastructure.models import PlaybookRow, RoleRow
+
+
+def _to_playbook(row: PlaybookRow) -> Playbook:
+    return Playbook(
+        id=row.id,
+        key=row.key,
+        name=row.name,
+        version=row.version,
+        template=dict(row.template or {}),
+        description=row.description,
+        source=row.source,
+        agent_id=row.agent_id,
+        status=row.status,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _to_role(row: RoleRow) -> Role:
+    return Role(
+        id=row.id,
+        name=row.name,
+        mandate=dict(row.mandate or {}),
+        allowed_playbooks=list(row.allowed_playbooks or []),
+        forbidden=list(row.forbidden or []),
+        style=row.style,
+        horizon=row.horizon,
+        source=row.source,
+        agent_id=row.agent_id,
+        status=row.status,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+class SqlPlaybookRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def list(
+        self,
+        *,
+        status: str | None = None,
+        source: str | None = None,
+        visible_to_agent_id: int | None = None,
+        include_private: bool = False,
+    ) -> list[Playbook]:
+        stmt = select(PlaybookRow).order_by(PlaybookRow.id)
+        if status is not None:
+            stmt = stmt.where(PlaybookRow.status == status)
+        if source is not None:
+            stmt = stmt.where(PlaybookRow.source == source)
+        if not include_private:
+            # 公开条目 + 调用者自己生成的私有条目；未识别调用者时只剩公开条目。
+            stmt = stmt.where(
+                or_(
+                    PlaybookRow.source != "agent",
+                    PlaybookRow.agent_id == visible_to_agent_id,
+                )
+            )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [_to_playbook(row) for row in rows]
+
+    async def get(self, key: str) -> Playbook | None:
+        row = await self._session.scalar(select(PlaybookRow).where(PlaybookRow.key == key))
+        return _to_playbook(row) if row is not None else None
+
+    async def create(self, playbook: Playbook) -> Playbook:
+        row = PlaybookRow(
+            key=playbook.key,
+            name=playbook.name,
+            version=playbook.version,
+            template=playbook.template,
+            description=playbook.description,
+            source=playbook.source,
+            agent_id=playbook.agent_id,
+            status=playbook.status,
+        )
+        self._session.add(row)
+        try:
+            await self._session.flush()
+        except IntegrityError as exc:
+            await self._session.rollback()
+            raise PlaybookKeyConflict(
+                f"打法 key {playbook.key} 已存在", detail={"key": playbook.key}
+            ) from exc
+        await self._session.commit()
+        await self._session.refresh(row)
+        return _to_playbook(row)
+
+    async def update(
+        self,
+        key: str,
+        *,
+        template: dict[str, Any] | None = None,
+        description: str | None = None,
+        name: str | None = None,
+        status: str | None = None,
+    ) -> Playbook:
+        row = await self._session.scalar(
+            select(PlaybookRow).where(PlaybookRow.key == key).with_for_update()
+        )
+        if row is None:
+            raise PlaybookNotFound(f"打法 {key} 已不存在", detail={"key": key})
+        if template is not None:
+            row.template = template
+        if description is not None:
+            row.description = description
+        if name is not None:
+            row.name = name
+        if status is not None:
+            row.status = status
+        row.version += 1
+        await self._session.commit()
+        await self._session.refresh(row)
+        return _to_playbook(row)
+
+
+class SqlRoleRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def list(
+        self,
+        *,
+        status: str | None = None,
+        source: str | None = None,
+        visible_to_agent_id: int | None = None,
+        include_private: bool = False,
+    ) -> list[Role]:
+        stmt = select(RoleRow).order_by(RoleRow.id)
+        if status is not None:
+            stmt = stmt.where(RoleRow.status == status)
+        if source is not None:
+            stmt = stmt.where(RoleRow.source == source)
+        if not include_private:
+            stmt = stmt.where(
+                or_(RoleRow.source != "agent", RoleRow.agent_id == visible_to_agent_id)
+            )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [_to_role(row) for row in rows]
+
+    async def get(self, name: str) -> Role | None:
+        row = await self._session.scalar(select(RoleRow).where(RoleRow.name == name))
+        return _to_role(row) if row is not None else None
+
+    async def create(self, role: Role) -> Role:
+        row = RoleRow(
+            name=role.name,
+            mandate=role.mandate,
+            allowed_playbooks=role.allowed_playbooks,
+            forbidden=role.forbidden,
+            style=role.style,
+            horizon=role.horizon,
+            source=role.source,
+            agent_id=role.agent_id,
+            status=role.status,
+        )
+        self._session.add(row)
+        try:
+            await self._session.flush()
+        except IntegrityError as exc:
+            await self._session.rollback()
+            raise RoleNameConflict(f"角色 {role.name} 已存在", detail={"name": role.name}) from exc
+        await self._session.commit()
+        await self._session.refresh(row)
+        return _to_role(row)
+
+    async def update(self, current_name: str, **fields: Any) -> Role:
+        row = await self._session.scalar(
+            select(RoleRow).where(RoleRow.name == current_name).with_for_update()
+        )
+        if row is None:
+            raise RoleNotFound(f"角色 {current_name} 已不存在", detail={"name": current_name})
+        for key, value in fields.items():
+            if value is not None and hasattr(row, key):
+                setattr(row, key, value)
+        try:
+            await self._session.commit()
+        except IntegrityError as exc:
+            await self._session.rollback()
+            raise RoleNameConflict(
+                f"角色 {fields.get('name', current_name)} 已存在",
+                detail={"name": fields.get("name")},
+            ) from exc
+        await self._session.refresh(row)
+        return _to_role(row)
+
+    async def delete(self, name: str) -> None:
+        row = await self._session.scalar(
+            select(RoleRow).where(RoleRow.name == name).with_for_update()
+        )
+        if row is None:
+            raise RoleNotFound(f"角色 {name} 已不存在", detail={"name": name})
+        await self._session.delete(row)
+        await self._session.commit()
+
+
+__all__ = ["SqlPlaybookRepository", "SqlRoleRepository"]

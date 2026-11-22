@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：strategy 域 Role / Playbook + 6 个 MCP 工具（切片 2，2026-11-22）
+
+- 断链：`docs/agent-cycle-and-arena.md` §二 把 Role（授权对象）与 Playbook（打法模板）定义成一等概念，代码里 `backend/app/strategy/` 只有空 `__init__.py`——用户没法「选预设角色 / 自定义角色」，agent 也没法自己生成打法，`identity.agent.playbook_id` 一直是个裸 id。
+- 数据（新迁移 `20261128_role_playbook01`，单头）：`playbook`（key/name/version/template jsonb/description/source/agent_id/status，`uq_playbook_key`）与 `role`（name/mandate/allowed_playbooks/forbidden/style/horizon/source/status，`uq_role_name`）。打法**是数据不是代码**：agent 生成的新打法走 `source=agent` + `custom_*` / `agent_*` key，改模板 `version+1`。
+- 种子：`app/strategy/infrastructure/seed.py` 单一数据源，9 个预设打法（key/中文名与 `docs/glossary.md:63` 逐字对齐）+ 4 个预设角色；迁移与启动期 `seed_presets()` 都用 `INSERT ... ON CONFLICT DO NOTHING`，重复跑不重复插、不覆盖 owner 改过的行。迁移里的种子改成 `text + CAST(:x AS jsonb)`：JSONB 在 `--sql` 离线模式没有 literal renderer，这是为了 `alembic upgrade --sql` 能渲染（已实测）。
+- domain：`models.py` 纯 dataclass + 校验（key 格式、模板必填 `mode`/`sizing_pct`/`stop_loss_pct`、比例 (0,1]）；mandate 直接复用 `identity.domain.models.Mandate`，不建第二套区间。`allowed_playbooks` 里未知 key 是**软校验**——保留原值并返回 `warnings`，不硬拦（预设之外的打法可能还没入库）。
+- application / infrastructure / api：8 个用例（List/Get/Create/Update × Playbook/Role）、`SqlPlaybookRepository` / `SqlRoleRepository`、REST `/api/v1/strategy/{playbooks,roles}`（前缀跟全仓 `/api/v1/<domain>` 一致，不是 spec 字面的 `/strategy`）。权限沿用现有依赖：admin cookie（写操作校验 `X-Admin-Request`）或 agent apikey；agent 创建时 source 由后端强制为 `agent`/`user`，不自报。预设行只有 admin 能改，agent 只能改自己生成的打法。
+- **所有权与可见性（owner 追加要求）**：`role` 也加 `agent_id`（可空，无 FK），`source=agent` 的 role/playbook 是**创建者私有**——列表只返回 preset/user 公开条目 + 自己的私有条目，读他人私有条目 404（不泄露存在性），改/删只限自己（admin 例外）；归属一律从 apikey 解析，请求体里的 `agent_id` 只有 admin 能用。agent 调用 `role_create` 时 source 固定 `agent`（不再落成公共 `user` 角色）。
+- MCP：新增 `role_list` / `role_get` / `role_create` / `role_update` / `role_delete` / `playbook_list` / `playbook_get` / `playbook_create` 共 8 个（薄封装转 REST，返回 `{fact,gap,evidence,as_of}`，失败走 `_gap` 带「下一步」），`CODE_HINT` 补 `strategy.*` 错误码；`server.description` 与 `docs/mcp-tools.md`（§六、§七）、`docs/tool-descriptions.md`、根 `CLAUDE.md` 的工具数统一改成 **40**。
+- 验证：`pytest tests -q` 全绿（新增 `test_strategy_playbooks.py` / `test_strategy_roles.py` / `test_strategy_seed.py` / `test_mcp_strategy_tools.py`，覆盖 CRUD、mandate 非法值拒、key/name 冲突 409、预设保护、**私有可见性/改删权限**、种子幂等、MCP 转发路径）；`ruff check app tests` 干净；`alembic heads` 单头；`alembic upgrade 20261128_candidates01:head --sql` 渲染出两表 + 三索引 + 13 条种子；`check_docs.py` 0 error 0 warning。本地 PG 未启动，迁移**未在真实库执行**。
+- **未做（后续切片）**：`agent.role` / `agent.playbook_id` 接线与「挂到 agent 上」；风控按 `allowed_playbooks` / `forbidden` 拒单（`risk.mandate.playbook` 码仍只是预留）；前端角色/打法选择页。
+
 ### ✅ 已落地：analysis 域龙头候选池（切片 1，2026-11-22）
 
 - 断链：`analysis` 域一直是空壳，龙头战法的「龙头识别打分卡」只能留在 `D:/龙头战法/server/app/scoring.py`，ashare-arena 的涨停池数据无法转成 agent 可研判的候选池。

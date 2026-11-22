@@ -60,6 +60,9 @@ EXPECTED_TABLES = {
     "market_intraday",
     # analysis（龙头候选池：涨停池打分派生表，覆盖式写入）
     "candidates",
+    # strategy（Role 授权对象 + Playbook 打法模板）
+    "playbook",
+    "role",
     # trading
     "capital_account",
     "oms_order",
@@ -150,6 +153,9 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "contest",
     "contest_entry",
     "agent_record",
+    # strategy 模板表用 created_at/updated_at（配置类数据，不是行情）
+    "playbook",
+    "role",
 }
 
 

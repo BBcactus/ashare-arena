@@ -1,0 +1,254 @@
+"""strategy Role 用例单测：mandate 区间、软校验 warning、冲突与预设保护（不连库）。"""
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
+from app.strategy.application.roles import CreateRole, DeleteRole, GetRole, ListRoles, UpdateRole
+from app.strategy.domain.errors import RoleNameConflict
+from app.strategy.domain.models import Role
+
+MANDATE: dict[str, Any] = {
+    "capital": 100000,
+    "max_position_pct": 0.20,
+    "max_gross_pct": 0.60,
+    "max_daily_loss_pct": 0.03,
+    "max_trades_per_day": 8,
+}
+
+
+class FakeRoleRepository:
+    def __init__(self, items: list[Role] | None = None) -> None:
+        self.items = list(items or [])
+
+    async def list(
+        self,
+        *,
+        status: str | None = None,
+        source: str | None = None,
+        visible_to_agent_id: int | None = None,
+        include_private: bool = False,
+    ) -> list[Role]:
+        return [
+            item
+            for item in self.items
+            if (status is None or item.status == status)
+            and (source is None or item.source == source)
+            and (
+                include_private
+                or item.source != "agent"
+                or item.agent_id == visible_to_agent_id
+            )
+        ]
+
+    async def get(self, name: str) -> Role | None:
+        return next((item for item in self.items if item.name == name), None)
+
+    async def create(self, role: Role) -> Role:
+        self.items.append(role)
+        return role
+
+    async def update(self, current_name: str, **fields: Any) -> Role:
+        index = next(i for i, item in enumerate(self.items) if item.name == current_name)
+        updated = replace(self.items[index], **fields)
+        self.items[index] = updated
+        return updated
+
+    async def delete(self, name: str) -> None:
+        self.items = [item for item in self.items if item.name != name]
+
+
+def _preset_role(**overrides: Any) -> Role:
+    base = Role(
+        name="稳健打板手",
+        mandate=dict(MANDATE),
+        allowed_playbooks=["daban", "shouban"],
+        style="只在主线题材上打板",
+        horizon="1d",
+        source="preset",
+    )
+    return replace(base, **overrides)
+
+
+async def test_list_returns_selectable_roles() -> None:
+    repo = FakeRoleRepository([_preset_role()])
+    result = await ListRoles(repo).execute(status="active")
+    assert result.fact["count"] == 1
+    item = result.fact["items"][0]
+    assert item["name"] == "稳健打板手"
+    assert item["mandate"] == MANDATE
+    assert item["allowed_playbooks"] == ["daban", "shouban"]
+
+
+async def test_get_missing_role_404() -> None:
+    with pytest.raises(NotFound) as exc:
+        await GetRole(FakeRoleRepository()).execute("不存在")
+    assert exc.value.code == "strategy.role.not_found"
+
+
+async def test_create_custom_role_normalizes_mandate() -> None:
+    repo = FakeRoleRepository()
+    result = await CreateRole(repo).execute(
+        name="自定义低吸",
+        mandate={**MANDATE, "max_position_pct": "0.15", "capital": 200000.0},
+        allowed_playbooks=["low_absorb", "low_absorb"],
+        forbidden=["ST", "次新"],
+        style=" 左侧试探 ",
+        horizon="5d",
+    )
+    role = result.fact["role"]
+    assert role["source"] == "user"
+    assert role["mandate"]["capital"] == 200000
+    assert role["mandate"]["max_position_pct"] == 0.15
+    assert role["allowed_playbooks"] == ["low_absorb"]
+    assert role["forbidden"] == ["ST", "次新"]
+    assert role["style"] == "左侧试探"
+    assert result.fact["warnings"] == []
+
+
+async def test_create_soft_warns_on_unknown_playbook_key() -> None:
+    result = await CreateRole(FakeRoleRepository()).execute(
+        name="自定义", mandate=MANDATE, allowed_playbooks=["daban", "不是 key"]
+    )
+    assert result.fact["role"]["allowed_playbooks"] == ["daban", "不是 key"]
+    assert len(result.fact["warnings"]) == 1
+    assert "不是 key" in result.fact["warnings"][0]
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"capital": 0},
+        {"capital": -1},
+        {"max_position_pct": 0},
+        {"max_position_pct": 1.2},
+        {"max_gross_pct": -0.1},
+        {"max_daily_loss_pct": 2},
+        {"max_trades_per_day": -1},
+        {"max_trades_per_day": 1.5},
+        {"capital": "很多钱"},
+        {"capital": None},
+    ],
+)
+async def test_create_rejects_invalid_mandate(patch: dict[str, Any]) -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await CreateRole(FakeRoleRepository()).execute(
+            name="自定义", mandate={**MANDATE, **patch}
+        )
+    assert exc.value.code == "strategy.role.invalid_mandate"
+
+
+async def test_create_rejects_missing_mandate_field() -> None:
+    mandate = dict(MANDATE)
+    mandate.pop("max_gross_pct")
+    with pytest.raises(InvalidArgument) as exc:
+        await CreateRole(FakeRoleRepository()).execute(name="自定义", mandate=mandate)
+    assert exc.value.code == "strategy.role.invalid_mandate"
+    assert "max_gross_pct" in str(exc.value)
+
+
+async def test_create_duplicate_name_conflicts_409() -> None:
+    repo = FakeRoleRepository([_preset_role()])
+    with pytest.raises(RoleNameConflict) as exc:
+        await CreateRole(repo).execute(name="稳健打板手", mandate=MANDATE)
+    assert exc.value.http_status == 409
+    assert exc.value.code == "strategy.role.name_conflict"
+
+
+async def test_update_preset_requires_admin() -> None:
+    repo = FakeRoleRepository([_preset_role()])
+    with pytest.raises(Forbidden) as exc:
+        await UpdateRole(repo).execute("稳健打板手", style="改风格")
+    assert exc.value.http_status == 403
+
+
+async def test_update_own_agent_role_and_rename() -> None:
+    repo = FakeRoleRepository([_preset_role(name="我的打法", source="agent", agent_id=7)])
+    result = await UpdateRole(repo).execute(
+        "我的打法",
+        mandate={**MANDATE, "max_gross_pct": 0.5},
+        new_name="我的打法2",
+        actor_agent_id=7,
+    )
+    role = result.fact["role"]
+    assert role["name"] == "我的打法2"
+    assert role["mandate"]["max_gross_pct"] == 0.5
+    assert role["allowed_playbooks"] == ["daban", "shouban"]
+    assert repo.items[0].name == "我的打法2"
+
+
+async def test_update_rename_conflict_409() -> None:
+    repo = FakeRoleRepository(
+        [_preset_role(name="稳健打板手"), _preset_role(name="自定义", source="user")]
+    )
+    with pytest.raises(RoleNameConflict):
+        await UpdateRole(repo).execute("自定义", new_name="稳健打板手", actor_is_admin=True)
+
+
+async def test_update_missing_role_404() -> None:
+    with pytest.raises(NotFound):
+        await UpdateRole(FakeRoleRepository()).execute("不存在", style="x")
+
+
+async def test_create_agent_role_is_private_to_creator() -> None:
+    repo = FakeRoleRepository()
+    result = await CreateRole(repo).execute(
+        name="我的角色", mandate=MANDATE, source="agent", agent_id=7
+    )
+    role = result.fact["role"]
+    assert role["source"] == "agent"
+    assert role["agent_id"] == 7
+
+    # 别的 agent 看不到；自己和管理员能看到。
+    other = await ListRoles(repo).execute(viewer_agent_id=8)
+    mine = await ListRoles(repo).execute(viewer_agent_id=7)
+    admin = await ListRoles(repo).execute(viewer_is_admin=True)
+    assert other.fact["count"] == 0
+    assert mine.fact["count"] == 1
+    assert admin.fact["count"] == 1
+
+
+async def test_get_private_role_hidden_from_others() -> None:
+    repo = FakeRoleRepository([_preset_role(name="私有", source="agent", agent_id=7)])
+    with pytest.raises(NotFound):
+        await GetRole(repo).execute("私有", viewer_agent_id=8)
+    result = await GetRole(repo).execute("私有", viewer_agent_id=7)
+    assert result.fact["role"]["agent_id"] == 7
+    admin = await GetRole(repo).execute("私有", viewer_is_admin=True)
+    assert admin.fact["role"]["name"] == "私有"
+
+
+async def test_update_others_private_role_forbidden() -> None:
+    repo = FakeRoleRepository([_preset_role(name="私有", source="agent", agent_id=7)])
+    with pytest.raises(Forbidden) as exc:
+        await UpdateRole(repo).execute("私有", style="x", actor_agent_id=8)
+    assert exc.value.code == "forbidden"
+
+
+async def test_update_user_role_requires_admin() -> None:
+    repo = FakeRoleRepository([_preset_role(name="公用", source="user")])
+    with pytest.raises(Forbidden):
+        await UpdateRole(repo).execute("公用", style="x", actor_agent_id=7)
+    result = await UpdateRole(repo).execute("公用", style="x", actor_is_admin=True)
+    assert result.fact["role"]["style"] == "x"
+
+
+async def test_delete_own_role_only() -> None:
+    repo = FakeRoleRepository(
+        [
+            _preset_role(name="私有", source="agent", agent_id=7),
+            _preset_role(name="预设"),
+        ]
+    )
+    # 他人的私有角色按「不存在」处理（404 不泄露存在性）；预设角色存在但不可删（403）。
+    with pytest.raises(NotFound):
+        await DeleteRole(repo).execute("私有", actor_agent_id=8)
+    with pytest.raises(Forbidden):
+        await DeleteRole(repo).execute("预设", actor_agent_id=7)
+    result = await DeleteRole(repo).execute("私有", actor_agent_id=7)
+    assert result.fact["deleted"] == "私有"
+    assert [item.name for item in repo.items] == ["预设"]
+    assert (await DeleteRole(repo).execute("预设", actor_is_admin=True)).fact["deleted"] == "预设"

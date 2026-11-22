@@ -1106,7 +1106,50 @@ INDEX ix_candidates_date_role  (trade_date, role)
 
 > **派生 + 覆盖式**：每个交易日由 `zt_pool` + `emotion_daily` + `stock_flow` + `stock_theme` + `lhb_stock_stat` 计算一次，写入前先 `delete where trade_date`，可反复重算、不累积脏数据。**计算时点**：`zt_pool` 15:05 后才完整（`ZT_POOL_READY`），盘中重算得到的是半日榜；`emotion_daily` 未就绪时用例返回 gap，不写库。`seal_pct`/`turnover` 存百分数，与 marketdata 的小数 ratio 不同——换算只在打分入口做一次，避免二次换算差 100 倍。
 
-## 9. 关系总览（关键外键方向）
+## 9. 策略（strategy，Role 授权对象 / Playbook 打法模板）
+
+> Role 与 Playbook 是**模板/授权对象**，不是运行态：agent 选中后被复制进自己的 mandate / plan（接线在后续切片，`agent.role` / `agent.playbook_id` 暂未改）。语义见 `docs/agent-cycle-and-arena.md` §二。
+>
+> **可见性/所有权**：`source=preset/user` 是公共条目，所有人可读；`source=agent` 是创建者私有的——列表只返回公开条目 + 调用者自己的私有条目，读/改/删他人的私有条目一律 404（不泄露存在性，`admin` 例外）。归属 `agent_id` 一律由 apikey 解析，不接受请求体自报。
+
+### playbook（打法模板，数据非代码）
+```
+id              bigserial PK
+key             text NOT NULL     -- daban/jieli/… 预设 9 个；agent 生成用 custom_<slug>/agent_<8位>
+name            text NOT NULL     -- 中文名（打板/接力/…），术语见 docs/glossary.md
+version         int NOT NULL DEFAULT 1   -- 改 template 即 +1
+template        jsonb NOT NULL    -- mode/entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit/notes
+description     text              -- 一句话说明
+source          text NOT NULL     -- preset / user / agent
+agent_id        bigint NULL       -- source=agent 时记生成者（无 FK，身份域不反向依赖）
+status          text NOT NULL DEFAULT 'active'  -- active / draft
+created_at      timestamptz NOT NULL DEFAULT now()
+updated_at      timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_playbook_key (key)
+INDEX ix_playbook_status_source (status, source)
+```
+
+### role（授权对象模板，供用户选 / 自定义）
+```
+id                bigserial PK
+name              text NOT NULL   -- 稳健打板手/接力选手/低吸潜伏/趋势跟随（预设 4 个）
+mandate           jsonb NOT NULL  -- capital/max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day
+allowed_playbooks jsonb NOT NULL  -- playbook key 数组，空数组=不限；未知 key 只 warning 不拒
+forbidden         jsonb NOT NULL DEFAULT '[]'  -- ["ST","次新"] 之类
+style             text            -- 风格一句话
+horizon           text            -- 时间视野（1d/5d/20d）
+source            text NOT NULL   -- preset / user / agent（agent=创建者私有）
+agent_id          bigint NULL     -- source=agent 时记创建者（无 FK）；私有归属与改删权限都看它
+status            text NOT NULL DEFAULT 'active'  -- active / draft
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_role_name (name)
+INDEX ix_role_status_source (status, source)
+INDEX ix_role_agent (agent_id)
+```
+
+> `mandate` 校验复用 `identity.domain.models.Mandate`（比例 (0,1]、capital>0、trades≥0），错误码 `strategy.role.invalid_mandate`；不建第二套区间。预设种子在 `backend/app/strategy/infrastructure/seed.py`，迁移与启动都用 `ON CONFLICT DO NOTHING` 幂等写入。
+
+## 10. 关系总览（关键外键方向）
 
 ```
 principal 1─n agent
