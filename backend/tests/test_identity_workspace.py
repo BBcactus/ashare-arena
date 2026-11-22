@@ -566,6 +566,19 @@ class FakeAgentRepo:
 # ---------------------------------------------------------------------------
 
 
+class FakeRoleCatalog:
+    """本文件只测建 agent 的旁路逻辑：任何角色都存在、mandate 为空（走 settings 兜底）。"""
+
+    async def role_mandate(self, name: str) -> dict:
+        return {}
+
+    async def playbook_exists(self, playbook_id: int) -> bool:
+        return True
+
+    async def allowed_playbooks(self, name: str) -> list[str] | None:
+        return None
+
+
 def test_mandate_rejects_out_of_range() -> None:
     with pytest.raises(ValueError, match="max_position_pct"):
         Mandate(
@@ -585,7 +598,7 @@ def test_mandate_rejects_out_of_range() -> None:
 
 async def test_create_agent_bootstraps_wake_policy() -> None:
     repo, events = FakeIdentityRepo(), FakeEventStore()
-    agent = await CreateAgent(repo, events).execute(name="龙头猎手", role="trader")
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="龙头猎手", role="trader")
 
     assert agent.mandate.max_position_pct == Decimal("0.2")
     assert agent.auto_level == AutoLevel.L2
@@ -600,14 +613,14 @@ async def test_create_agent_bootstraps_wake_policy() -> None:
 
 async def test_create_agent_requires_name() -> None:
     with pytest.raises(InvalidArgument, match="name"):
-        await CreateAgent(FakeIdentityRepo(), FakeEventStore()).execute(
+        await CreateAgent(FakeIdentityRepo(), FakeEventStore(), FakeRoleCatalog()).execute(
             name="  ", role="trader"
         )
 
 
 async def test_pairing_code_flow_issues_key_once() -> None:
     repo, events = FakeIdentityRepo(), FakeEventStore()
-    agent = await CreateAgent(repo, events).execute(name="a", role="trader")
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
     plain, _ = await IssuePairingCode(repo).execute(agent_id=agent.id, now=NOW)
 
     key_plain, api_key, bound = await ExchangePairingCode(repo).execute(code=plain, now=NOW)
@@ -622,7 +635,7 @@ async def test_pairing_code_flow_issues_key_once() -> None:
 
 async def test_pairing_code_expiry() -> None:
     repo, events = FakeIdentityRepo(), FakeEventStore()
-    agent = await CreateAgent(repo, events).execute(name="a", role="trader")
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
     plain, _ = await IssuePairingCode(repo).execute(agent_id=agent.id, ttl_hours=1, now=NOW)
 
     with pytest.raises(Forbidden, match="过期"):
@@ -633,7 +646,7 @@ async def test_pairing_code_expiry() -> None:
 
 async def test_authenticate_resolves_identity_and_touches_key() -> None:
     repo, events = FakeIdentityRepo(), FakeEventStore()
-    agent = await CreateAgent(repo, events).execute(name="a", role="trader")
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
     plain, api_key = await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
     repo.seen_codes = getattr(repo, "seen_codes", {})
     repo._hashes = {hash_secret(plain): repo.api_keys[api_key.id]}
@@ -647,7 +660,7 @@ async def test_authenticate_resolves_identity_and_touches_key() -> None:
 
 async def test_authenticate_rejects_bad_revoked_and_expired() -> None:
     repo, events = FakeIdentityRepo(), FakeEventStore()
-    agent = await CreateAgent(repo, events).execute(name="a", role="trader")
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
     plain, api_key = await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
     repo._hashes = {hash_secret(plain): repo.api_keys[api_key.id]}
 
@@ -660,7 +673,7 @@ async def test_authenticate_rejects_bad_revoked_and_expired() -> None:
 
     # 过期
     repo2, events2 = FakeIdentityRepo(), FakeEventStore()
-    agent2 = await CreateAgent(repo2, events2).execute(name="b", role="trader")
+    agent2 = await CreateAgent(repo2, events2, FakeRoleCatalog()).execute(name="b", role="trader")
     plain2, key2 = await IssueApiKey(repo2).execute(agent_id=agent2.id, ttl_days=1, now=NOW)
     repo2._hashes = {hash_secret(plain2): repo2.api_keys[key2.id]}
     assert (

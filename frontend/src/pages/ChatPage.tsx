@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { PartyPopper, PlugZap } from "lucide-react";
 import { Link } from "react-router-dom";
 
+import { CreateAgentDialog } from "@/components/agent-create-dialog";
 import { ActivityPanel, ActivityPanelSkeleton } from "@/components/chat/activity-panel";
 import { ConversationList } from "@/components/chat/conversation-list";
 import { CreateRoomDialog } from "@/components/chat/create-room-dialog";
@@ -17,13 +18,12 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAgentActivity } from "@/lib/agent-queries";
 import { buildConversations, type Conversation } from "@/lib/conversation-types";
 import { useInbox, useRooms } from "@/lib/room-queries";
-import { useCreateMyAgent, useMyAgents, useSelectedAgent, useSession, useUserMe } from "@/lib/user-queries";
+import { useMyAgents, useSelectedAgent, useSession, useUserMe } from "@/lib/user-queries";
 
 /** 未登录：对话页需要登录态（群聊 / DM 都按 owner 隔离）。 */
 function LoginCard() {
@@ -46,9 +46,6 @@ function LoginCard() {
 
 /** 首次接入：账号下还没有 agent 时引导创建（建在「我的」名下，别的账号看不到）。 */
 function OnboardingCard() {
-  const [name, setName] = useState("阿戊");
-  const create = useCreateMyAgent();
-
   return (
     <Card>
       <CardHeader>
@@ -59,27 +56,10 @@ function OnboardingCard() {
         <CardDescription>还没有 agent。</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <Input
-            value={name}
-            maxLength={64}
-            placeholder="agent 名称"
-            onChange={(event) => setName(event.target.value)}
-          />
-          <Button
-            type="button"
-            disabled={create.isPending || name.trim() === ""}
-            onClick={() => create.mutate({ name: name.trim() })}
-          >
-            创建并开始
-          </Button>
-        </div>
-        {create.isError ? (
-          <p className="text-xs text-destructive">{(create.error as Error).message}</p>
-        ) : null}
+        <CreateAgentDialog trigger={<Button type="button">创建并开始</Button>} />
         <pre className="overflow-x-auto rounded-md bg-muted p-3 text-[11px] leading-relaxed">
           {`# 手动方式（登录态）
-curl -X POST /api/v1/my/agents -H "Authorization: Bearer <token>" -d '{"name":"阿戊"}'
+curl -X POST /api/v1/my/agents -H "Authorization: Bearer <token>" -d '{"name":"阿戊","role":"稳健打板手"}'
 GET /api/v1/install.md   # 接入指引
 GET /api/v1/skill.md     # 工具清单与调用约定`}
         </pre>

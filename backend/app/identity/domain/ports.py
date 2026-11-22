@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.identity.domain.models import (
     Agent,
@@ -171,3 +171,25 @@ class IdentityRepositoryPort(Protocol):
     async def revoke_sessions_for_agent(self, agent_id: int, at: datetime) -> int: ...
 
     async def commit(self) -> None: ...
+
+
+class RoleCatalogPort(Protocol):
+    """读 strategy 域的角色与打法目录，只读。
+
+    identity 只认「角色名 + 打法 id」，不关心角色的具体字段怎么用；跨域走端口，
+    不 import 对方的 ORM（同 `shared/events` 的目录 adapter 口径）。
+    """
+
+    async def role_mandate(self, name: str) -> dict[str, Any] | None:
+        """角色不存在返回 `None`；存在则返回它的 mandate 原始 dict（可能缺字段）。"""
+        ...
+
+    async def playbook_exists(self, playbook_id: int) -> bool: ...
+
+    async def allowed_playbooks(self, name: str) -> list[str] | None:
+        """角色允许的打法 key 列表。
+
+        `None` = 不限制；`[]` = **什么都不允许**。两者不是一回事，调用方不要用
+        `or []` 把 `None` 折成空列表。
+        """
+        ...

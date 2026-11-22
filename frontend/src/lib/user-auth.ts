@@ -277,7 +277,12 @@ export function setMyAgentStatus(agentId: number, status: "active" | "paused") {
 
 export function createMyAgent(input: {
   name: string;
-  role?: string;
+  role: string;
+  playbook_id?: number | null;
+  max_position_pct?: number;
+  max_gross_pct?: number;
+  max_daily_loss_pct?: number;
+  max_trades_per_day?: number;
 }) {
   return apiPost<MyAgent>("/my/agents", input);
 }

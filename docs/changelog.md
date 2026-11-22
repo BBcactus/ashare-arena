@@ -12,6 +12,19 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：用户建 agent 时选角色 + 打法（2026-11-23）
+
+- 断链：创建弹窗的「角色」原来是自由文本框（placeholder 写「稳健打板手」），打法根本没有入口；`CreateAgent` 也不校验角色是否存在、不收 `playbook_id`。手打一个不存在的角色照样建成功，20 个预设角色与 9 套打法在用户侧等于不存在。后台 `PATCH /admin/agents/{id}` 早就能绑角色与打法，本片把用户侧创建补齐到同一口径。
+- `MyAgentBody.role` 改成**必填**（不给默认角色，让用户明确选）；`POST /my/agents` 新增 `playbook_id`。角色不存在 → 409 `agent.role_not_found`，打法不存在 → 409 `agent.playbook_not_found`。
+- **先校验、后写**：`CreateAgent.execute` 在建 principal 之前完成角色/打法校验，失败时一条记录都不留（建 principal 是写操作，校验后置会留下半条链）。
+- 跨域只读端口 `RoleCatalogPort`（`role_mandate` / `playbook_exists` / `allowed_playbooks`），实现 `identity/infrastructure/role_catalog.py` 用 `table()` 投影 `role` / `playbook`，**不 import strategy 的 ORM**——否则 identity 建 agent 这条链路就把两个域焊死。`allowed_playbooks` 的 `None`（不限制）与 `[]`（什么都不允许）分开返回，adapter 不做 `or []` 折叠。
+- 四个比例的解析顺序收敛到用例层：**显式值 → 角色 `mandate` → `settings.default_*`**，写成 `explicit if explicit is not None else mandate.get(field) or settings.default_x`。`or` 是刻意的：角色 mandate 里写 0 等于没写（风控不接受 0 上限），`dict.get(field, default)` 在「键存在但值是 None」时不会兜底。`CreateAgent` 签名上的硬编码默认值（settings 的复制品）删掉，默认值 single source 回到 settings；`DEFAULT_MANDATE`（新建**角色**的兜底）是另一件事，没有动。
+- `GET /strategy/roles` / `/playbooks` 新增 `current_viewer`：`require_agent` 对「账号下还没有 agent」的用户会以 `agent.none` 拒绝，而新建 agent 的第一步就是选角色——不放行的话角色下拉永远是空的。只放行 GET（可见性过滤仍是 `viewer_agent_id=None` → 只看公开条目），写接口继续走 `current_actor`。
+- 前端：创建弹窗抽成 `components/agent-create-dialog.tsx`（AgentsPage 与对话页首次接入复用）。角色用 Popover + Command 选，每项显示名字、风格与标签；选中后四个比例按角色 mandate 带出**百分数**（20 = 20%），提交时 /100，用户改了以用户为准；打法按 `allowed_playbooks` 过滤（`null` 全列、`[]` 空并提示「该角色不允许任何打法」），可不绑定。角色未选时创建按钮禁用。
+- **存量不动**：真库现有 5 个 agent 中有 `role=smoke`（`role` 表里不存在）。本片只校验**新创建**的，历史行不迁移、不改写；它们继续按原 mandate 运行。
+- 测试：新增 `backend/tests/test_my_agent_create.py` 六条（角色不存在 409 且未建 principal / 打法不存在 409 / 比例取角色 mandate / mandate 缺字段或为 0 回落 settings / 显式覆盖 / playbook_id 落库）。既有 `test_identity_workspace.py` 的 `CreateAgent` 调用补 fake catalog。
+- 验证：`pytest tests -q` **1386 passed, 3 skipped**（跳过的 3 条需要真库，worktree 无 `.env`）；`ruff check app tests` All checks passed；`alembic heads` 仍是单头 `20261206_run_heartbeat`（本片不加迁移）；`check_docs.py` 0 error 0 warning；`tsc -b --noEmit` 与 `npm run build` 通过。
+
 ### ✅ 已落地：唤醒存活判定 — 用 listener 心跳代替盲定时器（2026-12-06）
 
 - 断链：原来「agent 卡死」的判据是**纯时间**的——`run_record.started_at` 超过 30 分钟没人调 `wake.done` 就由 `ReapTimeouts` 代关。平台分不清「还在跑」和「已经死了」，只能用时间赌：真跑 40 分钟的长任务被误杀；真死的要等 30 分钟才发现；`POST /wakes/reap` 的手动 `timeout_seconds` 默认 **300**（5 分钟）而调度侧 1800，差 6 倍——管理员点一下就会把只跑了 5 分钟的活 agent 判超时并**重新投递**，等于让它收重复唤醒。

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from app.core.config import settings
 from app.identity.domain.models import (
     AccessLevel,
     Agent,
@@ -25,11 +26,11 @@ from app.identity.domain.models import (
     PairingCode,
     PrincipalKind,
 )
-from app.identity.domain.ports import IdentityRepositoryPort
+from app.identity.domain.ports import IdentityRepositoryPort, RoleCatalogPort
 from app.shared.events.domain.catalog import EVENT_SEVERITY
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
-from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc
 
 # 默认订阅：P0 全订 + 节律 + 行情/风控/成交 + owner 指令
@@ -69,31 +70,72 @@ def new_secret(prefix: str = "") -> str:
 
 @dataclass(slots=True)
 class CreateAgent:
-    """建一个 agent：principal(agent) + agent + 默认 wake_policy（一个事务）。"""
+    """建一个 agent：principal(agent) + agent + 默认 wake_policy（一个事务）。
+
+    角色 / 打法目录走 `RoleCatalogPort` 只读：**先校验、后建 principal**——建 principal
+    是写操作，角色名写错时不该留下半条记录。
+    """
 
     repo: IdentityRepositoryPort
     events: EventStorePort
+    catalog: RoleCatalogPort
 
     async def execute(
         self,
         *,
         name: str,
         role: str,
-        max_position_pct: float = 0.20,
-        max_gross_pct: float = 1.00,
-        max_daily_loss_pct: float = 0.03,
-        max_trades_per_day: int = 5,
+        playbook_id: int | None = None,
+        max_position_pct: float | None = None,
+        max_gross_pct: float | None = None,
+        max_daily_loss_pct: float | None = None,
+        max_trades_per_day: int | None = None,
         auto_level: str = AutoLevel.L2.value,
         memory_namespace: str | None = None,
         owner_user_id: int | None = None,
     ) -> Agent:
         if not name.strip():
             raise InvalidArgument("agent name 必填")
+        mandate_template = await self.catalog.role_mandate(role)
+        if mandate_template is None:
+            raise Conflict(
+                f"角色 {role} 不存在",
+                code="agent.role_not_found",
+                detail={"role": role},
+            )
+        if playbook_id is not None and not await self.catalog.playbook_exists(playbook_id):
+            raise Conflict(
+                f"打法 {playbook_id} 不存在",
+                code="agent.playbook_not_found",
+                detail={"playbook_id": playbook_id},
+            )
+        # 显式值 > 角色 mandate > settings 兜底。角色 mandate 里写 0 等于没写
+        # （风控不接受 0 上限），所以用 `or` 而不是 `is not None`。
+        max_position_pct = (
+            max_position_pct
+            if max_position_pct is not None
+            else mandate_template.get("max_position_pct") or settings.default_max_position_pct
+        )
+        max_gross_pct = (
+            max_gross_pct
+            if max_gross_pct is not None
+            else mandate_template.get("max_gross_pct") or settings.default_max_gross_pct
+        )
+        max_daily_loss_pct = (
+            max_daily_loss_pct
+            if max_daily_loss_pct is not None
+            else mandate_template.get("max_daily_loss_pct") or settings.default_max_daily_loss_pct
+        )
+        max_trades_per_day = (
+            max_trades_per_day
+            if max_trades_per_day is not None
+            else mandate_template.get("max_trades_per_day") or settings.default_max_trades_per_day
+        )
         mandate = Mandate(
             max_position_pct=_to_decimal(max_position_pct),
             max_gross_pct=_to_decimal(max_gross_pct),
             max_daily_loss_pct=_to_decimal(max_daily_loss_pct),
-            max_trades_per_day=max_trades_per_day,
+            max_trades_per_day=int(max_trades_per_day),
         )
         principal = await self.repo.create_principal(
             kind=PrincipalKind.AGENT.value, display_name=name
@@ -108,6 +150,7 @@ class CreateAgent:
             max_trades_per_day=mandate.max_trades_per_day,
             auto_level=auto_level,
             memory_namespace=memory_namespace or f"agent.{name}",
+            playbook_id=playbook_id,
             owner_user_id=owner_user_id,
         )
         await self.events.upsert_policy(

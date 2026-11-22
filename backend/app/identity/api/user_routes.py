@@ -54,6 +54,7 @@ from app.identity.application.users import (
     agent_payload,
 )
 from app.identity.domain.models import Agent, AgentEngine
+from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -81,7 +82,8 @@ class LoginBody(BaseModel):
 
 class MyAgentBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
-    role: str = Field("稳健打板手", max_length=64)
+    role: str = Field(..., min_length=1, max_length=64)
+    playbook_id: int | None = None
     max_position_pct: float | None = Field(None, gt=0, le=1)
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
@@ -195,30 +197,17 @@ async def create_my_agent(user: UserDep, body: MyAgentBody):
     """用户在自己的号下建 agent（归属当前用户，别的用户看不见）。"""
     async with session_scope() as session:
         agent = await CreateAgent(
-            SqlIdentityRepository(session), SqlEventStore(session)
+            SqlIdentityRepository(session),
+            SqlEventStore(session),
+            SqlRoleCatalog(session),
         ).execute(
             name=body.name,
             role=body.role,
-            max_position_pct=(
-                body.max_position_pct
-                if body.max_position_pct is not None
-                else settings.default_max_position_pct
-            ),
-            max_gross_pct=(
-                body.max_gross_pct
-                if body.max_gross_pct is not None
-                else settings.default_max_gross_pct
-            ),
-            max_daily_loss_pct=(
-                body.max_daily_loss_pct
-                if body.max_daily_loss_pct is not None
-                else settings.default_max_daily_loss_pct
-            ),
-            max_trades_per_day=(
-                body.max_trades_per_day
-                if body.max_trades_per_day is not None
-                else settings.default_max_trades_per_day
-            ),
+            playbook_id=body.playbook_id,
+            max_position_pct=body.max_position_pct,
+            max_gross_pct=body.max_gross_pct,
+            max_daily_loss_pct=body.max_daily_loss_pct,
+            max_trades_per_day=body.max_trades_per_day,
             owner_user_id=user.user.id,
         )
         await audit_record(
@@ -230,7 +219,11 @@ async def create_my_agent(user: UserDep, body: MyAgentBody):
                 subject_type="agent",
                 subject_id=str(agent.id),
                 result="success",
-                detail={"name": agent.name, "role": agent.role},
+                detail={
+                    "name": agent.name,
+                    "role": agent.role,
+                    "playbook_id": agent.playbook_id,
+                },
             ),
         )
         await session.commit()

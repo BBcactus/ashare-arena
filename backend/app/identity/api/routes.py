@@ -25,6 +25,7 @@ from app.identity.application.agents import (
     IssuePairingCode,
     RevokeApiKey,
 )
+from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -62,7 +63,11 @@ class IssueKeyBody(BaseModel):
 async def create_agent(body: CreateAgentBody, actor: OwnerDep):
     """owner 建 agent：principal + agent + 默认 wake_policy 一个事务落库。"""
     async with session_scope() as session:
-        agent = await CreateAgent(SqlIdentityRepository(session), SqlEventStore(session)).execute(
+        agent = await CreateAgent(
+            SqlIdentityRepository(session),
+            SqlEventStore(session),
+            SqlRoleCatalog(session),
+        ).execute(
             name=body.name,
             role=body.role,
             max_position_pct=(
