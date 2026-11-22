@@ -12,6 +12,25 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：开源前 CI 门禁 + 协作模板（2026-11-23）
+
+- 断链：仓库要公开，但 `pytest` / `ruff` / `alembic` / 前端 `tsc` + `build` 全靠人在本地跑，外部 PR 无从校验。`.github/workflows/` 原先只有 `docs.yml`（只跑 `check_docs.py`，且按 `paths` 过滤，改代码不改文档时不触发）。
+- `.github/workflows/ci.yml`（新）：push / PR 到 `develop` / `main` + `workflow_dispatch`；`permissions: contents: read`；同分支新推取消旧跑（`concurrency.group: ci-${{ github.ref }}`）。`backend` job 起 PostgreSQL 16 service container（库 `ashare_test`，健康检查 `pg_isready`），顺序 `ruff check app tests` → `alembic upgrade head` → `alembic heads` 断言单头 → `pytest tests -q` → `python ../scripts/check_docs.py`；env 固定 `MATCHER_FORCE_SESSION=false`（主仓 `.env` 设 `true` 曾让 `test_admin_tasks` 恒失败）与 `APP_ENV=test`。`frontend` job 并行跑 `npm ci` → `npx tsc -b --noEmit` → `npm run build`。`alembic heads` 单头断言进 CI 的理由：本地撞双头已发生三次，靠人记不住。
+- **不建 `migrations-offline` job**：`alembic upgrade head --sql` 在本仓库必炸，`20261120_e96689f307e0` 的 `_backfill_pinyin()` 在 offline 下 bind 为 `None`，`result.all()` 抛 `AttributeError`。不为加离线 job 去改历史迁移，CI 只跑连真库的 `alembic upgrade head`。
+- 协作模板（全新）：`.github/pull_request_template.md`（四问 + 六项自检）、`.github/ISSUE_TEMPLATE/{bug_report,feature_request}.yml`（issue forms，不收集联系方式）+ `config.yml`（允许空白 issue）、`.github/CODEOWNERS`（三行，只 @ owner）、`CONTRIBUTING.md`（从零到跑通 + 五条门禁 + 分支/commit 规范 + 三条硬规矩 + 文档同步表）、`SECURITY.md`（公开 issue 不报安全问题，走 Private vulnerability reporting）、`docs/branch-protection.md`（分支保护是仓库设置，写成「该怎么点」的清单）。`README.md` 只加 CI 徽章与「贡献」链接。
+- **`LICENSE` 故意不建**：许可证是法律决定，MIT / Apache-2.0 / AGPL-3.0 对商业使用与闭源分发的影响不同，等 owner 选，选完再加、再写进 README。
+- 验证（本地按 `ci.yml` 顺序真跑）：actionlint 对 `ci.yml` / `docs.yml` 均 exit 0；PyYAML 解析全部 YAML 通过；`ruff check app tests` All checks passed；`pytest tests -q` **1422 passed**；`check_docs.py` 0 error 0 warning；`npx tsc -b --noEmit` 与 `npm run build` 通过。**未验证**：service container 健康检查、分支保护设置本身、GitHub 上的真实 runner 行为——这三项只能在 GitHub 上验证。
+- 已知限制（写进 `CONTRIBUTING.md` 门禁一节）：`alembic upgrade head --sql` 离线渲染不可用，同上；将来若要修，得先让历史迁移自足。
+
+### ❌ 已修复缺陷：迁移链从未在全新空库上验证过（2026-11-23）
+
+- 发现：按 `ci.yml` 在**全新空库**跑 `alembic upgrade head`，第 20 个迁移 `20261128_role_playbook01_role_playbook.py` 直接崩：`sqlalchemy.exc.ArgumentError: This text() construct doesn't define a bound parameter named 'brief'`。**任何人拿这个仓库部署新环境都会在这里挂掉**——开发库早已越过这一版，所以一直没暴露。
+- 根因：该迁移 `from app.strategy.infrastructure.seed import PRESET_PLAYBOOKS, PRESET_ROLES`，再 `SEED_SQL.bindparams(**item)` 插种子。`seed.py` 后来给角色加了 `brief` / `tags`，`bindparams()` 遇到 SQL 未声明的参数就抛错。历史迁移依赖了**活的**运行时代码。
+- 修法：迁移内**冻结字面量快照**（9 打法 + 4 角色），删掉 `seed.py` 的 import。数据取自生产库实际值，不取现在的 `seed.py`——已跑过迁移的库不能漂移；`role.mandate` 按后续迁移 `20261202_drop_capital` 已去掉 `capital` 键，快照按库里的形态写。此前 `20261130_brief_fix` / `20261130_preset_roles_16` 已用同一手法（迁移内联种子），本片把这条链补齐。
+- 验证：全新空库 `alembic upgrade head` 从零一次跑通到 `20261208_shared_flag`；`playbook` 9 行 + `role` 20 行与生产库逐字段 diff **完全一致**（含后续迁移写入的 `brief` / `tags`）；开发库（已有数据、已在 head）再跑 `alembic upgrade head` 无 `Running upgrade`，两张表行 md5 前后相同（no-op）；`alembic heads` 单头；`pytest tests -q` 1422 passed。
+- 遗留风险（**未改，仅记录**）：`20261120_e96689f307e0_security_pinyin_and_sector_meta.py:60` 仍 `from app.shared.kernel.pinyin import pinyin_of`。这是纯函数、无副作用，风险低一个数量级；但将来若改 `pinyin_of` 的算法，历史回填的排序会随之变化——届时必须把该函数快照进这条迁移。
+- 教训：**历史迁移不许 import 应用代码**。CI 起服务容器跑真 `alembic upgrade head` 是唯一能长期挡住这类问题的闸门。
+
 ### ✅ 已落地：中文标签（二）— 收尾剩余裸枚举 + CSV 中文化（2026-11-23）
 
 - 断链（接着第一片）：`labels.ts` 建好之后，仍有页面**各自定义本地映射**（`AdminAgentsPage` 的 `lifecycle()` / `LIVENESS`、`AdminTasksPage` 的 `STATE_LABEL` / `TRIGGER_LABEL` / `KIND_LABEL`）或**直接渲染英文 code**（`{agent.status}`、`{run.state}`、`{row.origin}`、`ENTRY_BADGE[status] ?? status`）——同一个概念维护两份，改一处漏一处；审计/事件导出给 Excel 的表头还是 `actor_type` / `result`。

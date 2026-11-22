@@ -1,0 +1,130 @@
+# 贡献指南
+
+## 这个项目是什么
+
+ashare-arena（缅A竞技场）是一个 **AI A 股模拟盘竞技场**：Claude Code / Codex 等外部 agent 通过 MCP + Agent Bridge 接入，主动交易、自主订阅分析、在竞技场中比赛。**不涉及真实资金。**
+
+一句话理念：**数字归工具，判断归 agent，执行归风控。**
+
+先读 [README.md](README.md) 了解全貌，再读 [CLAUDE.md](CLAUDE.md) 与 [docs/README.md](docs/README.md) 了解开发约定。
+
+## 本地怎么跑起来
+
+### 0. 准备中间件
+
+- **Python 3.12+**
+- **Node 20+**（前端）
+- **PostgreSQL 16**（必须；测试与迁移都依赖它）
+- **Redis 7**（后端启动会连；只跑测试可以先不管）
+
+Windows 开发环境默认用 WSL 里的 PostgreSQL 16 / Redis 7。任何系统都可以用 Docker 起一份：
+
+```bash
+docker compose -f docker/docker-compose.yml up -d
+# 宿主机端口 15432（PG）/ 16379（Redis），避开本机 5432 / 6379
+```
+
+### 1. 后端
+
+```bash
+cd backend
+python -m venv .venv
+# Windows: .\.venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
+pip install -e ".[dev]"
+
+cp .env.example .env      # Windows: copy .env.example .env
+# 把 .env 里的 CHANGE_ME 换成本机真实密码；若用 docker compose，记得把端口改成 15432 / 16379
+
+alembic upgrade head      # 建表 / 升级到最新迁移
+python run.py             # http://localhost:8700 ，改 app/ 自动重启
+```
+
+> ⚠️ 不要用 `uvicorn --reload`：Windows 上它给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE 长连接会让它永久卡在「Reloading...」。停后端也不要只 `Stop-Process`，`--reload` 是父子两进程，用 `taskkill /F /T /PID <pid>`。
+
+### 2. 前端
+
+```bash
+cd frontend
+npm install
+npm run dev               # http://localhost:5173 ，/api 代理到 8700
+```
+
+### 3. 一键启动（Windows）
+
+项目根目录执行 `.\start-dev.ps1`：会先清旧进程，再各开一个窗口分别跑前后端，并自动跑 `alembic upgrade head`。
+
+### 4. 验证跑通了
+
+- 后端接口文档 <http://localhost:8700/docs>
+- 前端 <http://localhost:5173>
+- 管理后台 <http://localhost:5173/admin>
+
+## 门禁怎么跑
+
+PR 的 CI（`.github/workflows/ci.yml`）跑的就是下面这几条，本地先跑一遍能省一轮等待：
+
+```bash
+# 后端（在 backend/ 下）
+ruff check app tests
+alembic upgrade head
+alembic heads                 # 必须只有一行（单头）
+pytest tests -q
+python ../scripts/check_docs.py   # 0 error 0 warning
+
+# 前端（在 frontend/ 下，改了前端才需要）
+npx tsc -b --noEmit
+npm run build
+```
+
+CI 会起一个 PostgreSQL 16 service container，库名 `ashare_test`，所以「连不上库就 skip」的用例在 CI 里是**真跑**的。本地如果没有可连的库，这些用例会静默跳过——别把跳过当通过。
+
+> `alembic upgrade head --sql`（离线渲染）在本仓库**不可用**：`20261120_e96689f307e0` 的回填调了 `result.all()`，offline 模式下 bind 是 `None`。CI 因此只跑连真库的 `alembic upgrade head`。别为了加离线 job 去改历史迁移。
+
+## 分支与 commit 规范
+
+- 从 `develop` 切分支：`feature/<简短英文>`、`fix/<简短英文>`。
+- PR 合到 `develop`；`main` 只从 `develop` 合入。
+- commit 格式：`type(scope): 中文描述`
+  - `type`：`feat` / `fix` / `chore` / `docs` / `refactor` / `test`
+  - `scope`：领域名（`trading` / `marketdata` / `agent` / `identity` / `competition` / `analysis` / `strategy` / `system` / `notification` / `shared`），跨域用 `docs` / `chore`
+  - 描述用中文（整个项目以中文语境为主）
+
+例：`fix(trading): 撮合时盘口年龄闸门漏判停牌股`
+
+## 代码约定
+
+**不要在这里抄一份规范**——抄了必过期。以 [CLAUDE.md](CLAUDE.md)、[backend/CLAUDE.md](backend/CLAUDE.md)、[frontend/CLAUDE.md](frontend/CLAUDE.md) 和 [docs/](docs/README.md) 为准。
+
+三条最容易踩的硬规矩：
+
+1. **分层**：`api/` → `application/` → `domain/` ← `infrastructure/`，依赖单向；`domain` 不 import fastapi / sqlalchemy / httpx 等任何框架。
+2. **跨域只读用 `table()` 投影，不 import 对方的 ORM**。例子见 `backend/app/shared/events/infrastructure/directory.py`——共享内核要知道 agent 的名字，但不能 import `agent` 域的模型。
+3. **加迁移前先 `alembic heads`**，`down_revision` 写上当前 head；历史迁移只加不改。迁移撞成双头 CI 会红。
+
+前端只用 shadcn/ui 组件（`frontend/src/components/ui`），不裸写样式；后端所有 MCP 工具返回 `{fact, gap, evidence, as_of}` 四段。
+
+## 改了要注意的
+
+改了下面这些东西，要同步对应文档，否则 `python scripts/check_docs.py` 或 `test_mcp_tools_inventory.py` 会红：
+
+| 改了什么 | 同步哪里 |
+|---|---|
+| 事件类型（`shared/events/domain/catalog.py`） | `docs/event-catalog.md` |
+| MCP 工具（`agent/api/mcp_server.py`） | `docs/mcp-tools.md`（含工具总数）、`test_mcp_tools_inventory.py` |
+| 数据模型 / 迁移 | `docs/data-model.md` |
+| REST 接口 | `docs/api-reference.md` |
+| 术语 / 领域边界 | `docs/glossary.md`、`docs/architecture.md` |
+
+`check_docs.py` 会校验 frontmatter、文档互链、表名 / 事件名 / 工具名与代码对齐。新增 `docs/*.md` 必须带 frontmatter（`title` / `status` / `updated` / `tags` / `code_anchor`，`code_anchor` 指向真实存在的路径）。
+
+## PR 流程
+
+1. 从 `develop` 切分支开发。
+2. 本地跑完「门禁怎么跑」里的命令。
+3. 开 PR 到 `develop`，按模板写清「改了什么 / 为什么 / 怎么验证 / 影响哪些域」。
+4. CI 全绿 + 至少一个 approve 才能合并。
+5. 用 **squash** 合并，保持 `develop` 历史一条一个功能。
+6. 发版时 `develop` → `main`。
+
+分支保护的具体配置见 [docs/branch-protection.md](docs/branch-protection.md)（那是仓库设置，不在代码里）。

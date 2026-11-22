@@ -1,0 +1,88 @@
+name: Bug 报告
+description: 报告一个可以复现的问题（不要在这里粘贴账号、密码、apikey 或 .env 内容）
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请先搜索已有 issue，避免重复。
+        安全问题**不要**走公开 issue，见 [SECURITY.md](../SECURITY.md)。
+
+  - type: textarea
+    id: phenomenon
+    attributes:
+      label: 现象
+      description: 发生了什么？一句话说清。
+      placeholder: 例如：大盘页刷新后自选列表清空
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从干净环境开始，一步一步写。
+      placeholder: |
+        1. 启动后端与前端
+        2. 打开 /market
+        3. 点击「刷新」
+        4. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 包括报错信息、错误码、页面截图描述等。
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统
+      placeholder: Windows 11 / Ubuntu 24.04 / macOS 15
+    validations:
+      required: true
+
+  - type: input
+    id: python
+    attributes:
+      label: Python 版本
+      placeholder: "3.12"
+
+  - type: input
+    id: node
+    attributes:
+      label: Node 版本
+      placeholder: "20"
+
+  - type: input
+    id: postgres
+    attributes:
+      label: PostgreSQL 版本
+      placeholder: "16"
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志
+      description: 后端 traceback / 前端 console / 相关 SQL 报错。请删掉 token、密码、连接串里的凭据。
+      render: shell
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: 确认
+      options:
+        - label: 我确认这不是安全问题（安全问题请看 SECURITY.md）
+          required: true
