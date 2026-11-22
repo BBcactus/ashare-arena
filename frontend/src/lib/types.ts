@@ -788,3 +788,35 @@ export interface SectorProfileFact {
   member_count: number;
   notes?: string[];
 }
+
+/* -------------------- 资讯（marketdata /news，三源同题去重后） -------------------- */
+
+export interface NewsStockTag {
+  code: string;
+  name?: string | null;
+}
+
+export interface NewsSectorTag {
+  name: string;
+}
+
+/** 来源原始标记：cls 是 C/B/A/S 重要度、wscn 是 score、ths 是颜色，口径不统一，前端不强行解释。 */
+export interface NewsTopics {
+  level?: string | number | null;
+  stocks?: NewsStockTag[] | null;
+  sectors?: NewsSectorTag[] | null;
+}
+
+export interface NewsItem {
+  id: string;
+  source: string;
+  title: string;
+  content?: string | null;
+  topics?: NewsTopics | null;
+  published_at: string;
+}
+
+export interface NewsFact {
+  count: number;
+  news: NewsItem[];
+}

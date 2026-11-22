@@ -13,6 +13,7 @@ import type {
   IndexKlineFact,
   IndexSnapshotFact,
   MarketSearchFact,
+  NewsFact,
   KlineFact,
   StockProfileFact,
   LadderFact,
@@ -391,5 +392,19 @@ export function useSectorProfile(code: string | null, days = 60) {
       apiGet<ToolResult<SectorProfileFact>>(`/market/sector/${code}/profile`, { days }),
     enabled: Boolean(code),
     refetchInterval: 60000,
+  });
+}
+
+/** 资讯流：三源同题去重后按发布时间倒序（后端上限 100 条），60s 刷新。 */
+export function useNews(source = "", limit = 100) {
+  return useQuery({
+    queryKey: ["market", "news", source, limit],
+    queryFn: () =>
+      apiGet<ToolResult<NewsFact>>("/market/news", {
+        limit,
+        source: source || undefined,
+      }),
+    refetchInterval: 60_000,
+    staleTime: 30_000,
   });
 }

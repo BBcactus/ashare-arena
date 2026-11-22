@@ -12,6 +12,7 @@ import { EmotionTrend } from "@/components/market/emotion-trend";
 import { IndexBar } from "@/components/market/index-bar";
 import { LeadersCard } from "@/components/market/leaders-card";
 import { CapitalLhbCard } from "@/components/market/capital-lhb-card";
+import { NewsMiniCard } from "@/components/market/news-mini-card";
 import { LimitUpBoard } from "@/components/market/limit-up-board";
 import { PoolMiniCard } from "@/components/market/pool-mini-card";
 import { SealTrendCard } from "@/components/market/seal-trend-card";
@@ -102,6 +103,7 @@ export function MarketPage() {
 
         <div className="space-y-4 lg:col-span-4">
           <LeadersCard onSelect={openStock} />
+          <NewsMiniCard />
           <DashboardCard size="auto">
             <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
               <CardTitle className="text-sm">主线板块</CardTitle>
