@@ -49,6 +49,10 @@ export async function apiPatch<T>(path: string, body?: unknown): Promise<T> {
   return request<T>("PATCH", path, body);
 }
 
+export async function apiPut<T>(path: string, body?: unknown): Promise<T> {
+  return request<T>("PUT", path, body);
+}
+
 export async function apiDelete<T>(
   path: string,
   params?: QueryParams
@@ -57,7 +61,7 @@ export async function apiDelete<T>(
 }
 
 async function request<T>(
-  method: "GET" | "POST" | "PATCH" | "DELETE",
+  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
   path: string,
   body?: unknown,
   params?: QueryParams

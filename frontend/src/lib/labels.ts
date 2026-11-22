@@ -11,6 +11,7 @@
  */
 import type { AdminTaskKind } from "./admin-api";
 import type { ContestStatus } from "./competition-types";
+import type { StrategySource, StrategyStatus } from "./strategy-types";
 
 /** `agent.status`（后端 `identity`/`agent` 的 lifecycle，停用是终态）。 */
 export type AgentStatus = "active" | "paused" | "disabled";
@@ -282,6 +283,23 @@ export const ENTRY_STATUS_LABEL: Record<EntryState, string> = {
   eliminated: "已淘汰",
   withdrawn: "已退赛",
   cancelled: "已取消报名",
+};
+
+/**
+ * 角色的来源（`role.source` / `playbook.source`）。
+ *
+ * 用户端只看得到 `preset`（平台预设）和自己的 `agent` 私有条目；
+ * `user` 是管理员建的公共基线，一般不出现，给了中文名免得露原始 code。
+ */
+export const STRATEGY_SOURCE_LABEL: Record<StrategySource, string> = {
+  preset: "预设",
+  user: "公共",
+  agent: "我的",
+};
+
+export const STRATEGY_STATUS_LABEL: Record<StrategyStatus, string> = {
+  active: "启用",
+  draft: "草稿",
 };
 
 /**

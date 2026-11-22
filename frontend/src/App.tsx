@@ -35,6 +35,8 @@ import { IndexDetailPage } from "@/pages/IndexDetailPage";
 import { StockDetailPage } from "@/pages/StockDetailPage";
 import { StocksPage } from "@/pages/StocksPage";
 import { MePage } from "@/pages/MePage";
+import { RolesPage } from "@/pages/RolesPage";
+import { PlaybooksPage } from "@/pages/PlaybooksPage";
 import { AgentsPage } from "@/pages/AgentsPage";
 import { AgentDetailPage } from "@/pages/AgentDetailPage";
 import { AccountsPage } from "@/pages/AccountsPage";
@@ -87,6 +89,8 @@ export default function App() {
           <Route path="/me" element={<MePage />} />
           <Route path="/notifications" element={<NotificationsPage />} />
           <Route path="/me/agents" element={<AgentsPage />} />
+          <Route path="/me/roles" element={<RolesPage />} />
+          <Route path="/me/playbooks" element={<PlaybooksPage />} />
           <Route path="/me/agents/:agentId" element={<AgentDetailPage />} />
           <Route path="/me/accounts" element={<AccountsPage />} />
           <Route path="/capital" element={<CapitalPage />} />

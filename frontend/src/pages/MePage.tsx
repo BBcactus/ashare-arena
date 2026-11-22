@@ -1,5 +1,6 @@
-import { Bot, ChevronRight, Coins, Wallet } from "lucide-react";
+import { BookOpen, Bot, ChevronRight, Coins, Users, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 
 import { Badge } from "@/components/ui/badge";
 import {
@@ -11,6 +12,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useOverview } from "@/lib/account-queries";
 import { useCapitalPool } from "@/lib/capital-queries";
+import { listPlaybooks, listRoles } from "@/lib/strategy-api";
 import {
   formatAmount,
   formatSignedAmount,
@@ -97,6 +99,18 @@ function EntryCard({
 export function MePage() {
   const overview = useOverview();
   const capital = useCapitalPool();
+  const roles = useQuery({
+    queryKey: ["strategy", "roles"],
+    queryFn: () => listRoles(),
+    staleTime: 60_000,
+  });
+  const playbooks = useQuery({
+    queryKey: ["strategy", "playbooks"],
+    queryFn: () => listPlaybooks(),
+    staleTime: 60_000,
+  });
+  const roleItems = roles.data?.fact?.items ?? [];
+  const playbookItems = playbooks.data?.fact?.items ?? [];
   const data = overview.data;
 
   if (overview.isLoading) {
@@ -213,6 +227,46 @@ export function MePage() {
             {
               label: "已分配",
               value: formatAmount(capital.data?.allocated_capital ?? 0),
+            },
+          ]}
+        />
+        <EntryCard
+          to="/me/roles"
+          icon={<Users className="size-4" />}
+          title="我的角色"
+          stats={[
+            { label: "可选", value: String(roleItems.length) },
+            {
+              label: "预设",
+              value: String(
+                roleItems.filter((role) => role.source === "preset").length,
+              ),
+            },
+            {
+              label: "我建的",
+              value: String(
+                roleItems.filter((role) => role.source === "agent").length,
+              ),
+            },
+          ]}
+        />
+        <EntryCard
+          to="/me/playbooks"
+          icon={<BookOpen className="size-4" />}
+          title="我的打法"
+          stats={[
+            { label: "可选", value: String(playbookItems.length) },
+            {
+              label: "预设",
+              value: String(
+                playbookItems.filter((item) => item.source === "preset").length,
+              ),
+            },
+            {
+              label: "我建的",
+              value: String(
+                playbookItems.filter((item) => item.source === "agent").length,
+              ),
             },
           ]}
         />

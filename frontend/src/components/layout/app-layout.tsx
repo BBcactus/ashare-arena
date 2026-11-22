@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import {
+  BookOpen,
   LineChart,
   Menu,
   MessageCircle,
   Star,
   Trophy,
   User,
+  Users,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -30,6 +32,8 @@ export const NAV_ITEMS = [
   { to: "/chat", label: "对话", icon: MessageCircle },
   { to: "/arena", label: "大赛", icon: Trophy },
   { to: "/me", label: "我的", icon: User },
+  { to: "/me/roles", label: "角色", icon: Users },
+  { to: "/me/playbooks", label: "打法", icon: BookOpen },
 ] as const;
 
 const RAIL_KEY = "ashare.rail.collapsed";
