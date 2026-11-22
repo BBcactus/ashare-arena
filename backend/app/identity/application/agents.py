@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -27,6 +27,7 @@ from app.identity.domain.models import (
     PrincipalKind,
 )
 from app.identity.domain.ports import IdentityRepositoryPort, RoleCatalogPort
+from app.shared.agent_purge.domain import AgentPurgePort
 from app.shared.events.domain.catalog import EVENT_SEVERITY
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
@@ -466,39 +467,66 @@ class UnbindEngine:
         return updated or agent, revoked
 
 
+@dataclass(frozen=True, slots=True)
+class DeleteAgentResult:
+    """删除结果：`mode` 告诉调用方走的是硬删还是软删，`purged` 记清掉多少行。"""
+
+    agent: Agent
+    mode: str  # "hard" | "soft"
+    purged: dict[str, int]
+
+
 @dataclass(slots=True)
 class DeleteAgent:
-    """删除 agent：软删 + 吊销凭据 + 发 `agent.deleted` 让本地 listener 清目录。
+    """删除 agent，按「有没有历史」分两条路。
 
-    同一事务里清掉该 agent 在三张表上的挂账，顺序是 **先断源、再清积**：
+    - **无历史**（`AgentPurgePort.inspect` 全零）→ **硬删**：清私有 role/playbook、
+      清运行时行、物理删 `agent` 行，名字立刻可再用；
+    - **有历史** → **软删**：`deleted_at` 置位、`status=disabled`，行为记录原样保留，
+      名字由部分唯一索引 `uq_agent_name_active` 放出来，也能重建同名 agent。
 
-    1. `run_record`（运行账，已经结束的历史）
-    2. `wake_queue`（已被事件唤醒、还没跑或跑完的项）
-    3. `wake_policy`（订阅声明）**最后清**
+    两条路都：吊销 apikey、解绑引擎、清运行时行（凭据/绑定/唤醒队列/会话）、
+    发 `agent.deleted`（listener 收到后清本机目录）。
 
-    为什么 policy 最后清：先清 queue 再清 policy 的话，中间若有并发发布事件命中残留
-    policy，会再入队一条新 wake——同事务回滚能兜住，但顺序反过来从源头就少一次
-    「清完又长出来」的窗口。三张表都跟 `deleted_at` / `status` 无关，agent 行没了就是垃圾。
+    顺序：先吊销与解绑（写操作），再 inspect（此时不会新增历史行），最后按分流删除。
+    分流的判定必须在**写之前**：inspect 之后如果先改 `status`，旧实现会把「有没有历史」
+    和「是不是删过」混在一个字段里，分不清。
+
+    `audit_log` / `event` 一律不动——删除之后仍要能追溯谁在什么时候做了什么。
+
+    幂等靠 `deleted_at`：已经软删的再删直接返回，不再吊销/发事件/清行。
+    管理员手动停用（`status=disabled` 但 `deleted_at IS NULL`）不算删过，仍可删除。
     """
 
     repo: IdentityRepositoryPort
     events: EventStorePort
+    purge: AgentPurgePort
 
-    async def execute(self, *, agent_id: int, now: datetime | None = None) -> Agent:
+    async def execute(self, *, agent_id: int, now: datetime | None = None) -> DeleteAgentResult:
         now = now or now_utc()
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
-        if agent.status == AgentStatus.DISABLED:
-            # 幂等：重复删除不再发事件/吊销，但历史残留的三张表顺手清掉
-            await self._purge_agent_rows(agent_id)
-            await self.repo.commit()
-            return agent
+        if agent.deleted_at is not None:
+            # 幂等：软删过就不再动任何东西（历史行也得原样留着）
+            return DeleteAgentResult(agent=agent, mode="soft", purged={})
         for key in await self.repo.list_api_keys(agent.principal_id):
             if key.status == ApiKeyStatus.ACTIVE:
                 await self.repo.revoke_api_key(key.id, now)
         await self.repo.set_agent_engine(agent_id, None, None)
-        updated = await self.repo.set_agent_status(agent_id, AgentStatus.DISABLED)
+
+        report = await self.purge.inspect(agent_id)
+        if report.has_history:
+            mode = "soft"
+            updated = await self.repo.mark_agent_deleted(agent_id, now)
+        else:
+            mode = "hard"
+            await self.purge.purge_owned(agent_id)
+            await self.purge.hard_delete(agent_id)
+            # agent 行已物理删除，返回的内存对象要反映终态（响应里不显示「活跃」）
+            updated = replace(agent, status=AgentStatus.DISABLED, deleted_at=now)
+
+        purged = {"runtime": await self.purge.purge_runtime(agent_id)}
         await self.events.append(
             NewEvent(
                 type="agent.deleted",
@@ -509,22 +537,16 @@ class DeleteAgent:
                     "name": agent.name,
                     "engine": agent.engine.value if agent.engine is not None else None,
                     "target_agent_id": agent_id,
+                    "mode": mode,
                 },
                 dedupe_key=f"agent.deleted:{agent_id}",
                 origin=f"agent:{agent_id}",
                 as_of=now,
             )
         )
-        # 与软删同一个事务：失败一起回滚，不留「agent 已删但订阅还在」的中间态
-        await self._purge_agent_rows(agent_id)
+        # 与删除同一个事务：失败一起回滚，不留「agent 已删但订阅还在」的中间态
         await self.repo.commit()
-        return updated or agent
-
-    async def _purge_agent_rows(self, agent_id: int) -> None:
-        """按「先断源、再清积」的顺序清三张表；顺序理由见类 docstring。"""
-        await self.events.purge_agent_runs(agent_id)
-        await self.events.purge_agent_wakes(agent_id)
-        await self.events.purge_agent_policy(agent_id)
+        return DeleteAgentResult(agent=updated or agent, mode=mode, purged=purged)
 
 
 @dataclass(slots=True)
@@ -544,6 +566,7 @@ __all__ = [
     "Authenticate",
     "CreateAgent",
     "DeleteAgent",
+    "DeleteAgentResult",
     "ExchangePairingCode",
     "IssueApiKey",
     "IssuePairingCode",

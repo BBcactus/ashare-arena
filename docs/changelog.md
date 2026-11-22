@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-22
+updated: 2026-11-23
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
+
+### ✅ 已落地：删除 agent 按「有没有历史」分流（2026-11-23）
+
+- 断链：`DeleteAgent` 原来只做一件事——`status=disabled` + 清运行时行，**任何** agent 删完都留一条 disabled 行；`UniqueConstraint(name)` 让删掉的 agent 名字永久占位，用户想用同名重建只能改名。反过来，真没有历史的一次性 agent 也留着空行，删不干净。
+- 口径：**有没有历史**决定怎么删。有历史（`HISTORY_TABLES` 13 张：复盘/运行/委托/笔记/计划/自选/比赛/议程/工作台/消息/群成员/对话/风控记录）→ 软删：`deleted_at` + `disabled`，历史原样保留，列表默认不列、`include_deleted=true` 可查；没历史 → 硬删：行消失、私有 `role`/`playbook`（`agent_id` 非空）与运行时行一起清，名字释放。
+- **两条路都不碰 `audit_log` / `event`**：审计与事件流是 append-only，`shared/agent_purge/domain.py` 的三张清单里不含它们，`test_runtime_cleanup_never_touches_audit_or_event` 从 SQL 层钉住。
+- 幂等键是 `deleted_at` 而不是 `status`：管理员手动停用的 agent（`status=disabled`、`deleted_at` NULL）没被删过，仍可硬删、名字仍可再用——否则「停用」会把删除这条路堵死。
+- 跨域清理下沉到 `shared/agent_purge`（`AgentPurgePort` + `SqlAgentPurge`）：identity 不得逐张表 delete 别人的 domain 表，清单集中一处，加表只改清单。`inspect` 用一条 `UNION ALL` 出各表计数，`purge_*`/`hard_delete` 用清单生成的 statement，SQL 层测试（sqlite）与真库同一批语句。
+- 名字唯一改成部分唯一索引：迁移 `20261207_agent_deleted_at` 加 `deleted_at`、`DROP CONSTRAINT uq_agent_name`、建 `uq_agent_name_active (name) WHERE deleted_at IS NULL`。**不回填** status=disabled 行的 `deleted_at`——停用不是删除，回填等于把管理员的手动停用当成已删。
+- 前端：列表页右上角眼睛按钮切换「显示已删除」，软删行显示「已删除」徽章（划掉、压过 status）；删除确认框按 `GET /my/agents/{id}/delete-preview` 写后果——有历史列出保留了什么（「笔记 3 · 委托 12」），没历史写「彻底移除，名字可以再用」。详情页「已停用（删除的终态）」那句改掉，停用不再是删除的终态。
+- 真库核验：`alembic upgrade head` 实跑，`alembic_version=20261207_agent_deleted_at`；`pg_indexes` 里 `uq_agent_name_active ... WHERE (deleted_at IS NULL)`，`pg_constraint` 只剩 `pk_agent` / `uq_agent_principal_id`。`SqlAgentPurge.inspect(71)` 返回 `{has_history: false, counts: {}}`（该 agent 确实没有历史，会走硬删）。
+- 测试：新增 `backend/tests/test_agent_delete.py` 10 条（硬删/软删/二次删除幂等/手动停用仍可删/列表默认不列软删/sqlite 层名字复用与私有配置清理与审计不动与预检计数）；`test_agent_lifecycle.py` 与 `test_wake_orphans.py` 的旧删除断言按新语义改写。
+- 验证：`pytest tests -q` **1396 passed, 3 skipped**（worktree 无 `.env`，跳过的 3 条是要真库的审计枚举用例；临时补 `.env` 跑全量是 **1399 passed**，迁移已在真库实跑）；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261207_agent_deleted_at`；`check_docs.py` 0 error 0 warning；`tsc -b --noEmit` 与 `npm run build` 通过。
 
 ### ✅ 已落地：用户建 agent 时选角色 + 打法（2026-11-23）
 

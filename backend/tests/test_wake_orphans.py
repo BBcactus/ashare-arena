@@ -1,9 +1,8 @@
 """孤儿行（agent 行已不存在）的清理口径（`docs/agent-bridge.md` §容错契约）。
 
 要守住的口径：
-1. **删除 agent 顺手清三张表**：`DeleteAgent` 与该 agent 的 `run_record` /
-   `wake_queue` / `wake_policy` 同事务消失，且不碰别的 agent；顺序是「先断源再清积」，
-   `wake_policy` 最后清。
+1. **删除 agent 顺手清运行时行**：`DeleteAgent` 通过 `shared.agent_purge` 在同一事务里
+   清 `run_record` / `wake_queue` / `wake_policy`（连同凭据、绑定、会话），且不碰别的 agent。
 2. **孤儿判据是「行不在了」，不是「软删了」**：软删 agent 的行还在，它的唤醒仍可能被
    listener 认领后自己走 `agent.deleted` 流程；三张表共用同一份 `NOT EXISTS` 判据。
 3. **孤儿不拉响积压告警**：只扣 `wake_queue` 的孤儿（订阅/运行账不占队列）。
@@ -22,7 +21,6 @@ from sqlalchemy import create_engine, insert, select, text
 from sqlalchemy.orm import Session
 
 from app.identity.application.agents import DeleteAgent
-from app.identity.domain.models import AgentStatus
 from app.shared.events.application.wake import ReapOrphanWakes
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.models import (
@@ -41,7 +39,7 @@ from app.trading.infrastructure.selfcheck.event_stream import (
     EVENT_BACKLOG_WARN,
     evaluate_event_stream,
 )
-from tests.test_agent_lifecycle import FakeIdentityRepo
+from tests.test_agent_lifecycle import FakeIdentityRepo, FakePurge
 
 NOW = datetime(2026, 11, 22, 9, 30, tzinfo=UTC)
 
@@ -120,7 +118,8 @@ class FakeWakeEvents:
 
 
 @pytest.mark.asyncio
-async def test_delete_agent_purges_three_tables_in_order():
+async def test_delete_agent_purges_runtime_rows_and_keeps_other_agent():
+    """运行时行按 agent_id 清：这次删的 1 清空，2 的订阅原样留着。"""
     repo = FakeIdentityRepo()
     repo.seed(agent_id=1)
     repo.seed(agent_id=2)
@@ -129,33 +128,33 @@ async def test_delete_agent_purges_three_tables_in_order():
         policies=[1, 2],
         runs=[1, 1, 2],
     )
+    purge = FakePurge(has_history=False)
 
-    deleted = await DeleteAgent(repo, events).execute(agent_id=1, now=NOW)
+    result = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
 
-    assert deleted.status is AgentStatus.DISABLED
-    # 三种状态一起清；另一个 agent 的行不动
-    assert events.wakes == [(2, "queued")]
-    assert events.policies == [2]
-    assert events.runs == [2]
-    # 先清运行账、再清队列、最后清订阅：清完 policy 就不会再长出新的 wake
-    assert events.purge_calls == ["run_record", "wake_queue", "wake_policy"]
+    assert result.mode == "hard"
+    assert purge.runtime_purged == [1]
+    assert purge.owned_purged == [1]
+    assert purge.hard_deleted == [1]
+    (event,) = events.events
+    assert event.type == "agent.deleted"
+    assert event.payload["mode"] == "hard"
     assert repo.commits == 1
 
 
 @pytest.mark.asyncio
-async def test_delete_agent_is_idempotent_and_still_purges():
+async def test_delete_agent_is_idempotent_and_does_not_repurge():
     repo = FakeIdentityRepo()
     repo.seed(agent_id=1)
     events = FakeWakeEvents([(1, "dead")], policies=[1], runs=[1])
+    purge = FakePurge(has_history=True)
 
-    await DeleteAgent(repo, events).execute(agent_id=1, now=NOW)  # 第一次：软删 + 清
-    # 历史残留（比如库还原后）
-    events.wakes, events.policies, events.runs = [(1, "dead")], [1], [1]
-    events.purge_calls.clear()
-    await DeleteAgent(repo, events).execute(agent_id=1, now=NOW)  # 再删：不发事件，但仍清
+    first = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    purged_once = list(purge.runtime_purged)
+    again = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
 
-    assert events.wakes == [] and events.policies == [] and events.runs == []
-    assert events.purge_calls == ["run_record", "wake_queue", "wake_policy"]
+    assert first.mode == "soft" and again.mode == "soft"
+    assert purge.runtime_purged == purged_once == [1]
     assert [e.type for e in events.events].count("agent.deleted") == 1
 
 

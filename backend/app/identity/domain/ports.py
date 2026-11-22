@@ -47,9 +47,17 @@ class IdentityRepositoryPort(Protocol):
     async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]: ...
 
     async def list_agents_by_owner_page(
-        self, owner_user_id: int, *, offset: int, limit: int
+        self,
+        owner_user_id: int,
+        *,
+        offset: int,
+        limit: int,
+        include_deleted: bool = False,
     ) -> tuple[list[Agent], int]:
-        """「我的 agent」分页：过滤条件在 SQL 里，返回 (本页, 总数)。"""
+        """「我的 agent」分页：过滤条件在 SQL 里，返回 (本页, 总数)。
+
+        默认只列活着的；`include_deleted=True` 时连软删的一起返回。
+        """
         ...
 
     async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
@@ -74,7 +82,11 @@ class IdentityRepositoryPort(Protocol):
         ...
 
     async def set_agent_status(self, agent_id: int, status: str) -> Agent | None:
-        """改状态（`disabled` = 软删）。"""
+        """改状态（`disabled` = 停用）。"""
+        ...
+
+    async def mark_agent_deleted(self, agent_id: int, at: datetime) -> Agent | None:
+        """软删：置 `deleted_at` 并把状态落到 `disabled`（有历史的 agent 用）。"""
         ...
 
     # -- 用户账号（前端登录） ----------------------------------------------

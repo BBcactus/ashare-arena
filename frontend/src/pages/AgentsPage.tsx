@@ -4,6 +4,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Eye,
+  EyeOff,
   Pause,
   Play,
   Wallet,
@@ -19,6 +21,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useMyAccounts } from "@/lib/account-queries";
 import { useAuthStore } from "@/lib/auth-storage";
 import { formatDate, formatTime } from "@/lib/format";
+import { AGENT_DELETED_LABEL } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 import {
   useMyAgents,
@@ -42,7 +45,7 @@ const AUTO_LEVEL_LABEL: Record<string, string> = {
 /** 列表页的状态开关：乐观切换，失败自动回滚（图标按钮，卡上不多一行字）。 */
 function StatusToggle({ agent }: { agent: MyAgent }) {
   const mutation = useSetAgentStatus(agent.agent_id);
-  if (agent.status === "disabled") return null;
+  if (agent.status === "disabled" || agent.deleted_at) return null;
   const paused = agent.status === "paused";
   return (
     <Button
@@ -95,10 +98,21 @@ function AgentRow({
                 </Badge>
               ) : null}
               <Badge
-                variant={agent.status === "active" ? "secondary" : "outline"}
-                className="text-[10px] font-normal"
+                variant={
+                  agent.deleted_at
+                    ? "outline"
+                    : agent.status === "active"
+                      ? "secondary"
+                      : "outline"
+                }
+                className={cn(
+                  "text-[10px] font-normal",
+                  agent.deleted_at && "text-muted-foreground line-through"
+                )}
               >
-                {STATUS_LABEL[agent.status] ?? agent.status}
+                {agent.deleted_at
+                  ? AGENT_DELETED_LABEL
+                  : (STATUS_LABEL[agent.status] ?? agent.status)}
               </Badge>
               <Badge variant="outline" className="text-[10px] font-normal">
                 {AUTO_LEVEL_LABEL[agent.auto_level] ?? agent.auto_level}
@@ -174,7 +188,8 @@ function AgentRow({
 export function AgentsPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const agentsQuery = useMyAgents(page, pageSize);
+  const [showDeleted, setShowDeleted] = useState(false);
+  const agentsQuery = useMyAgents(page, pageSize, showDeleted);
   const accountsQuery = useMyAccounts();
   const { agent: current } = useSelectedAgent();
   const setAgentId = useAuthStore((state) => state.setAgentId);
@@ -206,7 +221,23 @@ export function AgentsPage() {
             <h1 className="text-base font-semibold">Agent 管理</h1>
           </div>
         </div>
-        <CreateAgentDialog />
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-8"
+            title={showDeleted ? "只看在用" : "显示已删除"}
+            aria-label={showDeleted ? "只看在用" : "显示已删除"}
+            aria-pressed={showDeleted}
+            onClick={() => {
+              setShowDeleted((value) => !value);
+              setPage(1);
+            }}
+          >
+            {showDeleted ? <Eye className="size-4" /> : <EyeOff className="size-4" />}
+          </Button>
+          <CreateAgentDialog />
+        </div>
       </div>
 
       {agentsQuery.isLoading ? (
