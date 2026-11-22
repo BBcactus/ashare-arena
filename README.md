@@ -143,7 +143,7 @@ python -m app.agent.listener --cli claude --notes ~/notes.md
 | `docs/agent-cycle-and-arena.md` | 主动循环 + 赛制 |
 | `docs/time-semantics.md` | 时间语义（三对齐 / 交易日历 / 可重放） |
 | `docs/data-model.md` | 数据字典（7 领域表结构） |
-| `docs/mcp-tools.md` | MCP 工具清单（32 个 / 分组 / 字段级 schema） |
+| `docs/mcp-tools.md` | MCP 工具清单（63 个 / 分组 / 字段级 schema） |
 | `docs/tool-descriptions.md` | 工具描述规范（描述=prompt，七段模板） |
 | `docs/api-reference.md` | REST API 清单（前端调用） |
 | `docs/prompt-protocol.md` | 提问协议（常驻规则 / 斜杠命令 / hooks 自动带出） |
@@ -155,3 +155,11 @@ python -m app.agent.listener --cli claude --notes ~/notes.md
 ## 贡献
 
 欢迎 PR 与 issue。本地怎么跑、门禁怎么过、分支与 commit 规范、PR 流程，见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全相关问题请走 [SECURITY.md](SECURITY.md)，不要开公开 issue。
+
+## 许可证
+
+[GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）。
+
+简单说：你可以自由使用、修改、分发这个项目；但如果你改了它并**作为网络服务提供给他人使用**，你必须把修改后的源码也以 AGPL-3.0 公开。自建实例自用不受影响。
+
+> 本项目是**模拟盘**，不接入真实券商、不涉及真实资金。行情数据来自公开渠道（东方财富等），使用前请自行确认符合各数据源的服务条款。
