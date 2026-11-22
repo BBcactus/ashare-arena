@@ -56,11 +56,23 @@ from app.shared.kernel.time import (
     snapshot_as_of,
 )
 from app.shared.kernel.trading_rules import limit_prices, normalize_code
+from app.shared.net import edge
 
 logger = logging.getLogger(__name__)
 
 PUSH2_UT = "fa5fd1943c7b386f172d6893dbfba10b"
 ZT_POOL_UT = "7eea3edcaed734bea9cbfc24409ed989"
+
+# 东财专属浏览器指纹：以前放在容器里，所有源共用；现在只跟着东财适配器走。
+# 东财对裸 python 客户端会直接断连（龙头战法实测），带上更稳。
+_EM_HEADERS: dict[str, str] = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+    ),
+    "Referer": "https://quote.eastmoney.com/",
+    "Accept": "application/json, text/plain, */*",
+}
 
 _POOL_TOPICS = {
     "zt": "getTopicZTPool",
@@ -179,7 +191,14 @@ def secid_for_index(index: str) -> str:
 
 
 class EastmoneyAdapter:
-    """行情 / 日线 / 涨停池 / 龙虎榜 / 板块资金流 的东财实现。"""
+    """行情 / 日线 / 涨停池 / 龙虎榜 / 板块资金流 的东财实现。
+
+    `DEFAULT_HEADERS` 由注册表在装配时交给共享 client（见 registry.default_headers）；
+    边缘钉 IP 是进程级 monkey-patch，只在东财适配器实例化且 `install_edge=True` 时安装，
+    别的数据源不会继承这套东财专属行为。
+    """
+
+    DEFAULT_HEADERS = _EM_HEADERS
 
     def __init__(
         self,
@@ -196,6 +215,9 @@ class EastmoneyAdapter:
         snapshot_ttl: float = 60.0,
         timeout: float = 10.0,
         retries: int = 3,
+        install_edge: bool = True,
+        edge_pins: str | dict | None = None,
+        edge_probe_ttl: float = 600.0,
     ) -> None:
         self._client = client
         self._base = base_url.rstrip("/")
@@ -209,6 +231,9 @@ class EastmoneyAdapter:
         self._snapshot_ttl = snapshot_ttl
         self._timeout = timeout
         self._retries = max(1, retries)
+        if install_edge:
+            edge.configure(enabled=True, pins=edge_pins, probe_ttl=edge_probe_ttl)
+            edge.install()
 
     # ------------------------------------------------------------------ 行情
     async def get_quote(self, code: str) -> Quote:
@@ -1132,14 +1157,7 @@ class EastmoneyAdapter:
     async def _get_json(
         self, url: str, params: dict[str, str], *, endpoint: str
     ) -> dict[str, Any]:
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-            ),
-            "Referer": "https://quote.eastmoney.com/",
-            "Accept": "application/json, text/plain, */*",
-        }
+        headers = _EM_HEADERS
         last_error: Exception | None = None
         for attempt in range(self._retries):
             try:

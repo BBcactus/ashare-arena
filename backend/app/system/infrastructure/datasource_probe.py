@@ -32,6 +32,9 @@ class MarketProbeTarget(Protocol):
     eastmoney: Any
     tencent: Any
     ths: Any
+    sina: Any
+    sina_kline: Any
+    wscn_news: Any
     auction_source: Any
     news_sources: list[Any]
 
@@ -152,6 +155,21 @@ class MarketDatasourceProber:
     async def _probe_kline(self, market: MarketProbeTarget, today: date) -> str:
         rows = await market.eastmoney.get_kline_daily("600519", count=5)
         return f"600519 日线 {_count(rows)} 根"
+
+    async def _probe_sina_kline(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.sina_kline.get_index_kline("sh", count=5)
+        return f"新浪上证指数日线 {_count(rows)} 根（兜底源）"
+
+    async def _probe_sina_sector(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.sina.get_sector_flow("industry")
+        return f"新浪行业板块 {_count(rows)} 个（无主力净流入）"
+
+    async def _probe_wscn(self, market: MarketProbeTarget, today: date) -> str:
+        source = market.wscn_news
+        if source is None:
+            return "未配置 wscn 资讯源（MARKETDATA_NEWS_SOURCES 不含 wscn）"
+        rows = await source.fetch_latest(limit=NEWS_PROBE_LIMIT)
+        return f"华尔街见闻资讯 {_count(rows)} 条"
 
     async def _probe_lhb(self, market: MarketProbeTarget, today: date) -> str:
         rows = await market.eastmoney.get_dragon_tiger(today)

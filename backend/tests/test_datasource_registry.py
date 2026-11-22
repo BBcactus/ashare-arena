@@ -1,0 +1,217 @@
+"""数据源注册表 / 模板 / 默认装配的契约测试（不联网）。
+
+守三条线：
+- 注册表里的每个内置 spec 都能解析成类；未知源报错要列出可用源；
+- `ENDPOINTS` 的 source 与 degradation_options 都是注册表里真实存在的源；
+- 默认配置装配出来的适配器类型与改造前一致（换源没改行为）。
+"""
+from __future__ import annotations
+
+import inspect
+from datetime import date
+
+import pytest
+
+from app.core.config import Settings
+from app.marketdata.infrastructure import registry
+from app.marketdata.infrastructure.container import MarketDataContainer
+from app.marketdata.infrastructure.db_snapshot import LockedFirstKline, LockedFirstQuote
+from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter
+from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.news_source import (
+    ClsNewsAdapter,
+    ThsNewsAdapter,
+    WscnNewsAdapter,
+)
+from app.marketdata.infrastructure.sina import SinaKlineAdapter
+from app.marketdata.infrastructure.template import PROTOCOLS, TemplateAdapter
+from app.marketdata.infrastructure.tencent import TencentAdapter
+from app.system.domain.datasource import ENDPOINTS
+
+
+def _protocol_methods(proto: type) -> list[str]:
+    """Protocol 里声明的公开方法（方法体是 `...`，不看实现）。"""
+    return sorted(
+        name
+        for name, value in vars(proto).items()
+        if not name.startswith("_") and inspect.isfunction(value)
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "spec"), sorted(registry.SOURCE_FACTORIES.items()), ids=lambda v: str(v)
+)
+def test_resolve_builtin_source(name: str, spec: str) -> None:
+    cls = registry.resolve(spec)
+    assert isinstance(cls, type), f"{name} 的 spec 没解析成类：{spec}"
+
+
+@pytest.mark.parametrize(
+    ("capability", "spec"),
+    sorted(registry.CAPABILITY_FACTORIES.items()),
+    ids=lambda v: str(v),
+)
+def test_resolve_capability_source(capability: tuple[str, str], spec: str) -> None:
+    assert isinstance(registry.resolve(spec), type), capability
+
+
+def test_unknown_source_lists_available_sources() -> None:
+    with pytest.raises(ValueError) as excinfo:
+        registry.adapter_class("no_such_source")
+    message = str(excinfo.value)
+    assert "未知数据源" in message
+    assert "eastmoney" in message
+    assert "sina" in message
+
+
+def test_plugin_can_override_or_add_source() -> None:
+    spec = "app.marketdata.infrastructure.template:TemplateAdapter"
+    plugins = f"mysource={spec}"
+    assert registry.adapter_class("mysource", plugins=plugins) is TemplateAdapter
+    # 插件覆盖同名内置源时以插件为准
+    assert (
+        registry.adapter_class("eastmoney", plugins=f"eastmoney={spec}")
+        is TemplateAdapter
+    )
+
+
+def test_bad_plugin_entry_reports_the_entry() -> None:
+    with pytest.raises(ValueError, match="name=module:Class"):
+        registry.available_sources("broken-without-equals")
+
+
+def test_every_endpoint_source_is_registered() -> None:
+    available = set(registry.available_sources())
+    missing = sorted({spec.source for spec in ENDPOINTS} - available)
+    assert not missing, f"ENDPOINTS 用了未登记的源：{missing}"
+
+
+def test_endpoint_degradation_options_are_registered() -> None:
+    available = set(registry.available_sources())
+    for spec in ENDPOINTS:
+        unknown = sorted(set(spec.degradation_options) - available)
+        assert not unknown, f"{spec.id} 的降级源未登记：{unknown}"
+
+
+def test_template_covers_every_port_method() -> None:
+    template = TemplateAdapter()
+    missing: dict[str, list[str]] = {}
+    for proto in PROTOCOLS:
+        absent = [
+            method
+            for method in _protocol_methods(proto)
+            if not callable(getattr(template, method, None))
+        ]
+        if absent:
+            missing[proto.__name__] = absent
+    assert not missing, f"template.py 缺少 Port 方法：{missing}"
+
+
+def test_template_satisfies_runtime_protocols() -> None:
+    template = TemplateAdapter()
+    for proto in PROTOCOLS:
+        assert isinstance(template, proto), f"TemplateAdapter 不是 {proto.__name__}"
+
+
+@pytest.mark.asyncio
+async def test_template_methods_raise_not_implemented() -> None:
+    """没实现的方法必须抛 NotImplementedError，不能返回 None 冒充空数据。"""
+    template = TemplateAdapter()
+    with pytest.raises(NotImplementedError):
+        await template.get_quote("600000")
+    with pytest.raises(NotImplementedError):
+        await template.get_zt_pool(date(2026, 11, 20))
+    with pytest.raises(NotImplementedError):
+        await template.fetch_latest()
+    with pytest.raises(NotImplementedError):
+        await template.get_calendar()
+
+
+def test_start_reports_unknown_configured_source() -> None:
+    import asyncio
+
+    async def run() -> None:
+        container = MarketDataContainer(Settings(marketdata_source="no_such_source"))
+        with pytest.raises(ValueError, match="未知数据源"):
+            await container.start()
+        assert container.quote_port is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_default_wiring_matches_previous_types() -> None:
+    settings = Settings(em_edge_enabled=False)  # 测试进程不装全局 DNS 补丁
+    container = MarketDataContainer(settings)
+    await container.start()
+    try:
+        # 主源 / 五档源
+        assert isinstance(container.eastmoney, EastmoneyAdapter)
+        assert isinstance(container.tencent, TencentAdapter)
+        # 行情链：LockedFirstQuote(db, FallbackQuotePort(东财, 腾讯))
+        assert isinstance(container.quote_port, LockedFirstQuote)
+        quote_chain = container.quote_port._live
+        assert isinstance(quote_chain, FallbackQuotePort)
+        assert isinstance(quote_chain._primary, EastmoneyAdapter)
+        assert isinstance(quote_chain._secondary, TencentAdapter)
+        # K 线链：LockedFirstKline(db, FallbackKlinePort(东财, 腾讯, 新浪))
+        assert isinstance(container.kline_port, LockedFirstKline)
+        kline_chain = container.kline_port._live
+        assert isinstance(kline_chain, FallbackKlinePort)
+        assert [type(port) for port in kline_chain._ports] == [
+            EastmoneyAdapter,
+            TencentAdapter,
+            SinaKlineAdapter,
+        ]
+        # 资讯：顺序即归并优先级
+        assert [type(source) for source in container.news_sources] == [
+            ClsNewsAdapter,
+            WscnNewsAdapter,
+            ThsNewsAdapter,
+        ]
+        assert container.snapshot_port is not None
+        assert container.get_zt_pool is not None
+        assert container.get_stock_profile is not None
+    finally:
+        await container.stop()
+
+
+@pytest.mark.asyncio
+async def test_primary_source_must_cover_the_read_surface() -> None:
+    """主源要能撑起行情/快照/排行/个股详情；能力不够时启动就说清缺什么。"""
+    container = MarketDataContainer(
+        Settings(marketdata_source="tencent", em_edge_enabled=False)
+    )
+    with pytest.raises(ValueError) as excinfo:
+        await container.start()
+    message = str(excinfo.value)
+    assert "tencent" in message
+    assert "get_zt_pool" in message
+    assert "template.py" in message
+
+
+@pytest.mark.asyncio
+async def test_primary_source_is_configurable_via_plugin() -> None:
+    """外部源登记为 `name=module:Class` 后，主源与降级链都按配置装配。"""
+    spec = "app.marketdata.infrastructure.eastmoney:EastmoneyAdapter"
+    settings = Settings(
+        marketdata_source="em_alt",
+        marketdata_fallback_sources="sina",
+        marketdata_source_plugins=f"em_alt={spec}",
+        em_edge_enabled=False,
+    )
+    container = MarketDataContainer(settings)
+    await container.start()
+    try:
+        assert isinstance(container.primary, EastmoneyAdapter)
+        # 新浪没有 get_quote → 行情链只剩主源本身
+        assert isinstance(container.quote_port, LockedFirstQuote)
+        assert isinstance(container.quote_port._live, EastmoneyAdapter)
+        # 新浪按 capability 换成 SinaKlineAdapter 参与 K 线降级
+        kline_chain = container.kline_port._live
+        assert [type(port) for port in kline_chain._ports] == [
+            EastmoneyAdapter,
+            SinaKlineAdapter,
+        ]
+    finally:
+        await container.stop()

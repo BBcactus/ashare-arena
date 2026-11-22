@@ -1,0 +1,476 @@
+"""适配器模板：从零接入一个数据源，复制本文件开始改。
+
+六步接入（详细说明见 `docs/data-source-adapter.md`）：
+
+1. **复制**本文件到 `app/marketdata/infrastructure/my_source.py`（或你自己的包里），
+   把类名改成 `MySourceAdapter`。
+2. **填方法**：只实现你支持的 Port 方法，其余保持 `raise NotImplementedError`。
+   方法体里的 docstring 写明了返回值、单位和口径；照着东财/腾讯适配器对照实现。
+3. **声明请求头**（可选）：如果接口需要特定 UA/Referer，在类上写
+   `DEFAULT_HEADERS = {...}`，容器建 httpx client 时会用它。
+4. **注册**：内置源写进 `registry.py` 的 `SOURCE_FACTORIES`；第三方源不用改代码，
+   在 `.env` 里配
+   `MARKETDATA_SOURCE_PLUGINS="my_source=my_pkg.my_source:MySourceAdapter"`，
+   再把 `MARKETDATA_SOURCE=my_source`。
+5. **跑测试**：`pytest tests/test_datasource_registry.py tests/test_adapter_conformance.py -q`；
+   模板默认全抛 `NotImplementedError`，所以 conformance 测试会跳过未实现的方法。
+6. **起服务验证**：`python run.py`，请求 `/api/v1/market/quote/600000`、
+   `/api/v1/market/kline/600000`、`/api/v1/market/zt-pool`，看 `fact/gap/evidence/as_of`
+   四段是否合理，拿不到的数据必须落 `gap` 而不是 0。
+
+约定（写方法前先读一遍）：
+
+- **单位**：`*_pct` 一律是 ratio（0.0123 表示 +1.23%），不是 percent；金额单位是元；
+  成交量单位是股/手（见方法 docstring 与 `docs/glossary.md`）。
+- **时间**：入参/出参统一北京时间（`Asia/Shanghai`）；K 线 `time` 是收盘时刻。
+- **代码**：统一 6 位纯数字（`600000`），不带 `sh`/`sz` 前缀。
+- **失败**：抛 `app.marketdata.domain.models.DataUnavailable`，由上层转 `gap`；
+  **空结果返回 `[]`，绝不返回 `None`**，也绝不把拿不到的数据填 0。
+- **时点**：采集类接口必须如实回填 `as_of`（数据自身的截止时间），不要用 `now()` 冒充。
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import date, datetime
+from typing import ClassVar
+
+from app.marketdata.domain.models import (
+    AuctionTick,
+    Depth,
+    DragonTiger,
+    DtStock,
+    Kline,
+    LhbDetail,
+    News,
+    NewsItem,
+    Quote,
+    RankingItem,
+    RankingPage,
+    SectorFlow,
+    SectorFlowPoint,
+    SectorMember,
+    SprintStock,
+    StockExtras,
+    ZbStock,
+    ZtReason,
+    ZtStock,
+)
+from app.marketdata.domain.ports import (
+    AuctionRepositoryPort,
+    AuctionSourcePort,
+    DepthBatchPort,
+    DepthPort,
+    KlinePort,
+    MarketSnapshotPort,
+    NewsPort,
+    NewsRepositoryPort,
+    NewsSourcePort,
+    QuotePort,
+    RankingPort,
+    StockProfilePort,
+    SyncRepository,
+    TradingCalendarPort,
+    ZtReasonPort,
+)
+from app.shared.infra.calendar import TradingCalendar
+
+#: 全部 Port，conformance 测试按这张表逐个核对方法是否实现。
+PROTOCOLS = (
+    QuotePort,
+    ZtReasonPort,
+    StockProfilePort,
+    RankingPort,
+    DepthPort,
+    DepthBatchPort,
+    KlinePort,
+    MarketSnapshotPort,
+    SyncRepository,
+    NewsPort,
+    NewsSourcePort,
+    NewsRepositoryPort,
+    AuctionSourcePort,
+    AuctionRepositoryPort,
+    TradingCalendarPort,
+)
+
+
+def _todo(method: str) -> NotImplementedError:
+    return NotImplementedError(
+        f"TemplateAdapter.{method} 未实现：删掉这一行，按 docstring 写实现；"
+        "不实现时上层会按 gap 处理（见方法说明）"
+    )
+
+
+class TemplateAdapter:
+    """一个新数据源的骨架：只实现你有的能力，其余保持未实现。"""
+
+    #: 接口需要的请求头。容器建 client 时读取；不需要就留空。
+    DEFAULT_HEADERS: ClassVar[dict[str, str]] = {}
+
+    # ---- QuotePort：实时行情 -------------------------------------------------
+
+    async def get_quote(self, code: str) -> Quote:
+        """单只实时行情。
+
+        返回：`Quote`（代码/名称/现价/涨跌额/`change_pct`/量/额/五档之外的快照字段）。
+        口径：`change_pct` 是 **ratio**（0.0123 = +1.23%），不是 percent；价格单位元。
+        不实现：`/api/v1/market/quote/{code}` 返回 gap。
+        """
+        raise _todo("get_quote")
+
+    async def get_quotes(self, codes: list[str]) -> dict[str, Quote]:
+        """批量实时行情，key 是 6 位代码。
+
+        返回：`dict[str, Quote]`，缺价的代码可以不出现，但不要塞 `None`。
+        口径：同上；一次批量请求失败时抛 `DataUnavailable`，不要逐只编 0。
+        不实现：自选/排行榜/组合快照转 gap。
+        """
+        raise _todo("get_quotes")
+
+    # ---- ZtReasonPort：涨停原因 ----------------------------------------------
+
+    async def get_zt_reasons(self, trade_date: date) -> list[ZtReason]:
+        """某交易日的涨停原因（涨停揭秘/题材归因）。
+
+        返回：`list[ZtReason]`，`source` 填你的源名；无数据返回 `[]`。
+        口径：`trade_date` 是交易日（北京时间），不是自然日。
+        不实现：涨停池仍可用，但 `reason` 字段为空（上层不报错）。
+        """
+        raise _todo("get_zt_reasons")
+
+    # ---- StockProfilePort：个股扩展信息 --------------------------------------
+
+    async def get_stock_extras(self, code: str) -> StockExtras:
+        """个股扩展信息（行业/概念/上市日期等）。
+
+        返回：`StockExtras`；拿不到的字段留 `None`，不要用空串糊过去。
+        口径：行业/概念用我们 glossary 的板块名，不要自造同义词。
+        不实现：个股详情页缺扩展字段。
+        """
+        raise _todo("get_stock_extras")
+
+    # ---- RankingPort：排行榜 -------------------------------------------------
+
+    async def get_ranking_page(
+        self,
+        *,
+        sort: str = "change_pct",
+        direction: str = "desc",
+        page: int = 1,
+        page_size: int = 100,
+    ) -> RankingPage:
+        """分页排行榜。
+
+        返回：`RankingPage`（items + total/page/page_size）。
+        口径：`change_pct` 是 ratio；`sort` 只支持上层传入的字段名，未知字段抛 `ValueError`。
+        不实现：`/api/v1/market/ranking` 返回 gap。
+        """
+        raise _todo("get_ranking_page")
+
+    async def get_ranking(
+        self,
+        *,
+        sort: str = "change_pct",
+        direction: str = "desc",
+        count: int = 100,
+    ) -> list[RankingItem]:
+        """不分页取前 `count` 名。
+
+        返回：`list[RankingItem]`，按 `sort/direction` 排好序；无数据 `[]`。
+        口径：同上（`change_pct` 是 ratio）。
+        不实现：情绪/领涨股等聚合指标缺一块。
+        """
+        raise _todo("get_ranking")
+
+    # ---- DepthPort / DepthBatchPort：五档盘口 --------------------------------
+
+    async def get_depth(self, code: str) -> Depth:
+        """单只五档盘口。
+
+        返回：`Depth`，买一~买五/卖一~卖五的价与量（量单位：股）。
+        口径：盘口带 `as_of`；超过 10 秒的盘口撮合引擎不会用，别回填旧价。
+        不实现：`/api/v1/market/depth/{code}` 返回 gap，撮合会因盘口缺失拒单。
+        """
+        raise _todo("get_depth")
+
+    async def get_depths(self, codes: list[str]) -> dict[str, Depth]:
+        """批量五档盘口。
+
+        返回：`dict[str, Depth]`；拿不到的代码不出现。
+        口径：同 `get_depth`。
+        不实现：批量撮合场景降级为逐只调用或 gap。
+        """
+        raise _todo("get_depths")
+
+    # ---- KlinePort：K 线 -----------------------------------------------------
+
+    async def get_kline_daily(
+        self,
+        code: str,
+        count: int = 120,
+        adjust: str = "qfq",
+        *,
+        period: str = "1d",
+    ) -> list[Kline]:
+        """个股 K 线。
+
+        返回：`list[Kline]`，按时间升序；`time` 是收盘时刻（北京时间）。
+        口径：`adjust` 支持 `qfq`（前复权）/`none`（不复权）/`hfq`；
+        日线主存用不复权原价，前复权只作派生列（见 docs/trading-rules-reference.md）。
+        `period` 支持 `1d`/`1w`/`1M` 等，不支持的周期抛 `ValueError`。
+        不实现：`/api/v1/market/kline/{code}` 返回 gap，回测无法重放。
+        """
+        raise _todo("get_kline_daily")
+
+    async def get_index_kline(
+        self,
+        index: str,
+        count: int = 120,
+        adjust: str = "none",
+        *,
+        period: str = "1d",
+    ) -> list[Kline]:
+        """指数 K 线（指数没有复权，`adjust` 通常为 `none`）。
+
+        返回：`list[Kline]`，升序。
+        口径：`index` 用 6 位代码（`000001` 是上证指数，个股平安银行由调用方区分）。
+        不实现：指数快照/大盘温度计转 gap。
+        """
+        raise _todo("get_index_kline")
+
+    async def get_index_kline_all(
+        self, index: str, *, adjust: str = "none"
+    ) -> list[Kline]:
+        """指数全量历史 K 线（首日至今）。
+
+        返回：`list[Kline]`；数据量大，别在请求路径上频繁调用。
+        口径：同 `get_index_kline`。
+        不实现：指数历史回补缺失，只有滚动窗口。
+        """
+        raise _todo("get_index_kline_all")
+
+    # ---- MarketSnapshotPort：涨跌停/龙虎榜/板块 ------------------------------
+
+    async def get_zt_pool(self, trade_date: date) -> list[ZtStock]:
+        """涨停池。
+
+        返回：`list[ZtStock]`；无数据 `[]`（非交易日就是空）。
+        口径：15:05 后才定格，盘中调用拿到的是实时快照；`trade_date` 走交易日历。
+        不实现：涨停池、连板梯队、情绪指标全部转 gap。
+        """
+        raise _todo("get_zt_pool")
+
+    async def get_zb_pool(self, trade_date: date) -> list[ZbStock]:
+        """炸板池。
+
+        返回：`list[ZbStock]`。
+        口径：同涨停池的采集时点。
+        不实现：炸板率转 gap。
+        """
+        raise _todo("get_zb_pool")
+
+    async def get_dt_pool(self, trade_date: date) -> list[DtStock]:
+        """跌停池。
+
+        返回：`list[DtStock]`。
+        口径：同涨停池的采集时点。
+        不实现：跌停统计转 gap。
+        """
+        raise _todo("get_dt_pool")
+
+    async def get_sprint_pool(self) -> list[SprintStock]:
+        """盘中冲高池（无交易日参数，取当前时点）。
+
+        返回：`list[SprintStock]`。
+        口径：盘中实时；收盘后接口通常返回最后一帧，回填 `as_of`。
+        不实现：调度任务跳过该采集，`/api/v1/market/sprint` 返回 gap。
+        """
+        raise _todo("get_sprint_pool")
+
+    async def get_dragon_tiger(self, trade_date: date) -> list[DragonTiger]:
+        """龙虎榜。
+
+        返回：`list[DragonTiger]`。
+        口径：16:00 后才完整；`trade_date` 是上榜交易日。
+        不实现：龙虎榜页面转 gap。
+        """
+        raise _todo("get_dragon_tiger")
+
+    async def get_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
+        """龙虎榜明细（含买卖席位）。
+
+        返回：`list[LhbDetail]`，席位金额单位元。
+        口径：16:00 后；金额是成交额不是净额，净额由上层算。
+        不实现：龙虎榜明细转 gap。
+        """
+        raise _todo("get_lhb_detail")
+
+    async def get_sector_flow(self, kind: str = "industry") -> list[SectorFlow]:
+        """板块资金流（行业/概念）。
+
+        返回：`list[SectorFlow]`，金额单位元。
+        口径：`kind` 只接受 `industry`/`concept`，未知值抛 `ValueError`；
+        主力净额可能是负值，别取绝对值。
+        不实现：板块资金流转 gap（可配 fallback 源）。
+        """
+        raise _todo("get_sector_flow")
+
+    async def get_sector_members(self, sector_code: str) -> list[SectorMember]:
+        """板块成分股。
+
+        返回：`list[SectorMember]`，`code` 为 6 位代码。
+        口径：`sector_code` 用数据源自己的板块代码（上层原样透传）。
+        不实现：板块详情页成分缺失。
+        """
+        raise _todo("get_sector_members")
+
+    async def get_sector_flow_history(
+        self, sector_code: str, days: int = 90
+    ) -> list[SectorFlowPoint]:
+        """板块资金流历史。
+
+        返回：`list[SectorFlowPoint]`，按日期升序。
+        口径：`days` 是自然日窗口，非交易日没有点位是正常的。
+        不实现：`/sector/flow/history` 返回 gap（上层不报错）。
+        """
+        raise _todo("get_sector_flow_history")
+
+    # ---- SyncRepository：落库（读库的源不需要实现） --------------------------
+
+    async def upsert_pools(
+        self, kind: str, trade_date: date, stocks: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """写池子快照。
+
+        返回：写入行数（int）。
+        口径：`ingested_at` 是采集时刻，不能省；按 (kind, trade_date, code) 幂等 upsert。
+        不实现：只读源不参与写库，采集任务会改用配置的库源。
+        """
+        raise _todo("upsert_pools")
+
+    async def upsert_sector_daily(
+        self, trade_date: date, kind: str, sectors: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """写板块日快照。返回写入行数；口径同 `upsert_pools`。"""
+        raise _todo("upsert_sector_daily")
+
+    async def upsert_index_kline(
+        self, index: str, bars: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """写指数 K 线。返回写入行数；按 (index, time) 幂等 upsert。"""
+        raise _todo("upsert_index_kline")
+
+    async def upsert_sector_flow(
+        self, board_code: str, points: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """写板块资金流历史。返回写入行数；按 (board_code, trade_date) 幂等。"""
+        raise _todo("upsert_sector_flow")
+
+    async def replace_sector_members(
+        self,
+        board_code: str,
+        board_name: str,
+        codes: Sequence[str],
+        *,
+        ingested_at: datetime,
+    ) -> int:
+        """整体替换板块成分。返回写入行数；先删后插，保留最新成分。"""
+        raise _todo("replace_sector_members")
+
+    async def list_sector_codes(self, kind: str | None = None) -> list[str]:
+        """列出已入库的板块代码；`kind` 为空表示全部。无数据返回 `[]`。"""
+        raise _todo("list_sector_codes")
+
+    async def list_sector_flow_latest(self) -> dict[str, date]:
+        """每个板块最近一次资金流日期。返回 `{board_code: trade_date}`。"""
+        raise _todo("list_sector_flow_latest")
+
+    async def replace_lhb(
+        self, trade_date: date, details: Sequence, *, ingested_at: datetime
+    ) -> tuple[int, int]:
+        """整体替换某日龙虎榜。返回 (明细数, 席位数)。"""
+        raise _todo("replace_lhb")
+
+    async def upsert_zt_reasons(
+        self, rows: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """写涨停原因。返回写入行数；按 (trade_date, code) 幂等。"""
+        raise _todo("upsert_zt_reasons")
+
+    async def rebuild_theme_daily(
+        self, trade_date: date, *, ingested_at: datetime
+    ) -> int:
+        """重算当日题材聚合。返回写入行数。"""
+        raise _todo("rebuild_theme_daily")
+
+    async def commit(self) -> None:
+        """提交当前事务。仓储实现里必须真正提交，不要依赖调用方。"""
+        raise _todo("commit")
+
+    # ---- NewsPort / NewsSourcePort / NewsRepositoryPort：资讯 -----------------
+
+    async def get_news(self, topic: str | None, since: datetime) -> list[News]:
+        """读已入库资讯。
+
+        返回：`list[News]`，按发布时间倒序；`since` 是含边界的时间下界。
+        口径：时间北京时间；`topic` 为空表示全部主题。
+        不实现：资讯列表/统计转 gap。
+        """
+        raise _todo("get_news")
+
+    async def fetch_latest(self, *, limit: int = 50) -> list[NewsItem]:
+        """抓取最新资讯（写库前）。
+
+        返回：`list[NewsItem]`；无新资讯返回 `[]`（不是 None）。
+        口径：`published_at` 必须是源站时间，不要用抓取时刻；`source` 填源名。
+        不实现：该资讯源不被装上，聚合时少一路。
+        """
+        raise _todo("fetch_latest")
+
+    async def upsert_news(
+        self, items: Sequence[NewsItem], *, ingested_at: datetime
+    ) -> int:
+        """写资讯。返回写入行数；按 (source, external_id) 幂等去重。"""
+        raise _todo("upsert_news")
+
+    # ---- 集合竞价 ------------------------------------------------------------
+
+    async def fetch_auction(self) -> list[AuctionTick]:
+        """抓取 09:15–09:25 集合竞价逐笔。
+
+        返回：`list[AuctionTick]`；没有竞价数据（非交易日/未开盘）返回 `[]`。
+        口径：`at` 是交易所时间（北京时间）；`at_min`/`at_max` 是硬边界。
+        不实现：竞价回放/竞价强度转 gap。
+        """
+        raise _todo("fetch_auction")
+
+    async def upsert_auction(
+        self,
+        rows: Sequence[AuctionTick],
+        *,
+        trade_date: date,
+        captured_at: datetime,
+        ingested_at: datetime,
+    ) -> int:
+        """写竞价逐笔。返回写入行数；`captured_at` 是抓取时刻。"""
+        raise _todo("upsert_auction")
+
+    # ---- 交易日历 ------------------------------------------------------------
+
+    async def get_calendar(self) -> TradingCalendar:
+        """交易日历（哪几天开市、每天 09:25/15:00 等时点）。
+
+        返回：`TradingCalendar`；缓存由调用方负责。
+        口径：只给「开市日」；周末/节假日不要臆造成交易日。
+        不实现：所有依赖「昨日/下一交易日」的用例失败，启动时就会报错。
+        """
+        raise _todo("get_calendar")
+
+    async def refresh(self) -> TradingCalendar:
+        """强制刷新交易日历（年度切换/补数据时调用）。
+
+        返回：刷新后的 `TradingCalendar`。
+        口径：同 `get_calendar`。
+        不实现：日历不会自动跨年更新。
+        """
+        raise _todo("refresh")

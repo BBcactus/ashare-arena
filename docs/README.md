@@ -23,7 +23,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 要做的事 | 先读 | 再读 |
 |---|---|---|
 | 改撮合 / 交易账务 | [trading-engine](trading-engine.md) | [trading-rules-reference](trading-rules-reference.md) → [account-ledger](account-ledger.md) → [risk-control](risk-control.md) → [data-model](data-model.md) 交易节 → [testing](testing.md) |
-| 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
+| 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
 | 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
 | 写前端页面 | `frontend/CLAUDE.md` | [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
 | 排障 / 查审计 | [observability](observability.md) | [event-catalog](event-catalog.md) → [security](security.md) → [deployment](deployment.md) |
@@ -52,6 +52,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 文档 | 内容 |
 |---|---|
 | [data-source-port](data-source-port.md) | 适配器 Port 抽象 / 数据模型 / 硬约束 |
+| [data-source-adapter](data-source-adapter.md) | 接入自己的数据源：六步 / 字段契约 / 降级链 / 验证 |
 | [data-source-inventory](data-source-inventory.md) | 240+ 端点 / schema / 9 条坑 |
 | [collection-schedule](collection-schedule.md) | 采集进程 / 时间轴 / 锁与租约 |
 

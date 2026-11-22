@@ -2,7 +2,7 @@
 title: 数据源适配器接口
 aliases: [Data Source Port, 数据源接口]
 status: stable
-updated: 2026-11-19
+updated: 2026-11-23
 tags: [doc/spec, domain/marketdata]
 code_anchor: [backend/app/marketdata]
 ---
@@ -10,61 +10,67 @@ code_anchor: [backend/app/marketdata]
 # 数据源适配器接口（Port 定义）
 
 > marketdata 领域的核心：「统一数据标准（Port）+ 数据源适配器（Adapter）可切换」。主源=龙头战法东财公开接口，akshare 备用，未来接 level2。**Port 定义不好，换数据源要改所有下游**——本文是防跑偏的接口锚点。
+>
+> **想接自己的源**：看接入指南 `data-source-adapter.md`（六步、字段契约、降级链、验证方式）。本文只讲接口设计与硬约束。
 
 ## 一、Port 设计原则（五条）
 
 1. **domain 定义 Port（抽象接口），infrastructure 实现 Adapter**。业务层只依赖 Port，不知道数据来自东财还是 akshare。
 2. 所有返回统一 `{fact, gap, evidence, as_of}`；**缺数据写 gap，不当 0、不放行**（对齐 `risk-control.md`「拒单而不是事后解释」）。
 3. 时间戳双戳：`as_of`（事实时点）+ `ingested_at`（入库时点），见 `time-semantics.md`。
-4. 类型统一：价格 `Decimal(10,3)`、数量 `int`（股）、比例 `Decimal(5,4)`、时间戳带时区 UTC。
+4. 类型统一：价格 `Decimal(10,3)`、数量 `int`（股）、比例 `Decimal(5,4)` 且按 **ratio**（0.0123=+1.23%）、时间戳带时区。
 5. **可重放**：原始响应先落盘（raw jsonl），再从 raw 解析入库，给定「2026-11-12 10:30」能从 raw 重建当时数据。
 
 ## 二、Port 接口定义（domain 层抽象）
 
-```python
-# marketdata/domain/ports.py（示意，非最终代码）
+`marketdata/domain/ports.py` 现有 **15 个** `@runtime_checkable Protocol`。用例只依赖这些接口，装配由注册表 + 容器完成（`infrastructure/registry.py` / `container.py`）。
 
-class QuotePort(Protocol):
-    async def get_quote(self, code: str) -> Quote: ...
-    async def get_depth(self, code: str) -> Depth: ...       # 五档盘口
-
-class KlinePort(Protocol):
-    async def get_kline_daily(self, code: str, count: int) -> list[Kline]: ...
-    async def get_index_kline(self, index: str, count: int) -> list[Kline]: ...
-
-class MarketSnapshotPort(Protocol):
-    async def get_zt_pool(self, date: str) -> list[ZtStock]: ...       # 涨停池
-    async def get_dragon_tiger(self, date: str) -> list[DragonTiger]: ...  # 龙虎榜
-    async def get_sector_flow(self) -> list[SectorFlow]: ...           # 板块资金流
-
-class NewsPort(Protocol):
-    async def get_news(self, topic: str | None, since: str) -> list[News]: ...
-```
+| Port | 方法 | 职责 |
+|---|---|---|
+| `QuotePort` | `get_quote` / `get_quotes` | 实时行情 |
+| `ZtReasonPort` | `get_zt_reasons` | 涨停原因（同花顺涨停揭秘） |
+| `StockProfilePort` | `get_stock_extras` | 个股详情（行业/概念/市值等） |
+| `RankingPort` | `get_ranking_page` / `get_ranking` | 全市场排行 |
+| `DepthPort` / `DepthBatchPort` | `get_depth` / `get_depths` | 五档盘口 |
+| `KlinePort` | `get_kline_daily` / `get_index_kline` / `get_index_kline_all` | 个股/指数 K 线 |
+| `MarketSnapshotPort` | 三池 / 强势股 / 龙虎榜 / 板块资金流 / 成分 / 历史 | 盘面快照 |
+| `SyncRepository` | `upsert_*` / `replace_*` / `list_*` / `commit` | 采集落库 |
+| `NewsPort` | `get_news` | 资讯读模型 |
+| `NewsSourcePort` | `fetch_latest` | 资讯采集（写模型） |
+| `NewsRepositoryPort` | `upsert_news` | 资讯落库 |
+| `AuctionSourcePort` / `AuctionRepositoryPort` | `fetch_auction` / `upsert_auction` | 集合竞价 |
+| `TradingCalendarPort` | `get_calendar` / `refresh` | 交易日历 |
 
 > 每个 Port 一个职责、一个数据源类型；行情/日线/快照/资讯分开，不搞「一个大而全的 DataProvider」。
+> 完整签名与每个方法的单位/口径见 `data-source-adapter.md` §三 与 `ports.py`。
 
 ## 三、返回数据模型（字段定义）
 
 ### Quote（实时行情）
 ```
-code          str           6 位代码
+code          str           6 位纯数字代码
 name          str           证券名
-price         Decimal(10,3) 现价
-change_pct    Decimal(5,4)  涨跌幅
+price         Decimal(10,3) 现价（元）
+change_pct    Decimal(5,4)  涨跌幅，ratio（0.0123 = +1.23%）
 prev_close    Decimal(10,3) 昨收（涨跌停价依据）
-limit_up      Decimal(10,3) 涨停价
-limit_down    Decimal(10,3) 跌停价
+limit_up      Decimal(10,3) 涨停价，可为 None
+limit_down    Decimal(10,3) 跌停价，可为 None
 volume        int           成交量（股）
 amount        Decimal(18,2) 成交额（元）
-as_of         datetime      行情时点
+open/high/low Decimal(10,3) 可选
+as_of         datetime      行情时点（带时区）
+ingested_at   datetime      采集时点
+source        str           真实来源（eastmoney/tencent/…）
 ```
 
 ### Depth（五档盘口）
 ```
 code          str
-bids          list[{price, qty}]  买一→买五，qty 单位已换算为「股」
-asks          list[{price, qty}]  卖一→卖五
+bids          tuple[{price, qty}]  买一→买五，qty 单位「股」
+asks          tuple[{price, qty}]  卖一→卖五
 ts            datetime            盘口快照时间（撮合用它算年龄）
+ingested_at   datetime
+source        str
 ```
 > 来源：腾讯 `qt.gtimg.cn`（手×100 转股）首选，新浪 `hq.sinajs.cn`（股）兜底。**东财 `push2 stock/get` 不返回五档，不接东财**。
 
@@ -74,8 +80,11 @@ code          str
 trade_date    date          交易日（YYYY-MM-DD）
 open/high/low/close  Decimal(10,3)
 volume        int           成交量（股）
-amount        Decimal(18,2)
+amount        Decimal(18,2) 可为 None
+as_of / ingested_at / source
+hfq_open/high/low/close     后复权派生列（可空）
 ```
+> `adjust` 参数：`qfq` 前复权 / `none` 不复权。日线主存不复权原价，见 `trading-rules-reference.md`。
 
 ### ZtStock（涨停池）
 ```
@@ -123,14 +132,22 @@ published_at  datetime      源站发布时间（不是采集时刻）
 
 | Adapter | 数据源 | 角色 | 状态 |
 |---|---|---|---|
-| `EastmoneyAdapter` | 东财公开接口（迁移自龙头战法 240+ 端点） | 主源 | 迁移中 |
+| `EastmoneyAdapter` | 东财公开接口（迁移自龙头战法 240+ 端点） | 默认主源（行情/K 线/三池/龙虎榜/板块/排行/个股详情） | 已接入 |
+| `EastmoneyCalendarAdapter` | 由主源指数日线倒推 | 交易日历 | 已接入 |
+| `TencentAdapter` | 腾讯 `qt.gtimg.cn` | 五档盘口（固定）+ 行情/K 线降级 | 已接入 |
+| `SinaSectorAdapter` | 新浪行业板块 | 板块资金流降级 | 已接入 |
+| `SinaKlineAdapter` | 新浪指数日线 | 指数 K 线降级（补北证 50 等） | 已接入 |
+| `ThsZtReasonAdapter` | 同花顺涨停揭秘 | 涨停原因 | 已接入 |
 | `ClsNewsAdapter` | 财联社电报 `roll/get_roll_list`（本地 sign，errno 异常不重试） | 资讯主源（题材最全） | 已接入 |
 | `WscnNewsAdapter` | 华尔街见闻全球 `content/lives` | 资讯补充（海外/宏观） | 已接入 |
 | `ThsNewsAdapter` | 同花顺 7×24 `tapp/news/push/stock` | 资讯补充（国内公司） | 已接入 |
+| `EastmoneyAuctionAdapter` | 东财集合竞价 | 竞价快照 | 已接入 |
+| `FallbackQuotePort` / `FallbackKlinePort` | 组合器 | 整调用级降级（不拼字段） | 已接入 |
+| `TemplateAdapter` | — | 接入模板（全 Port 桩） | 已提供 |
 | `AkshareAdapter` | akshare | 备用（交叉验证） | 待接入 |
 | `Level2Adapter` | level2 行情 | 未来（高频/逐笔） | 规划 |
 
-- 切换 = 换 Adapter 实现 + 改配置，**业务层零改动**。
+- **切换 = 改 settings 里的源名**（`MARKETDATA_SOURCE` / `MARKETDATA_FALLBACK_SOURCES` / `MARKETDATA_NEWS_SOURCES`），业务层零改动；源名 → 类由 `infrastructure/registry.py` 解析，外部源用 `MARKETDATA_SOURCE_PLUGINS=name=module:Class` 登记。
 - 同一 Port 可同时跑主源 + 备用做**对拍**（数据一致性校验，见 `testing.md`）。
 
 ## 五、数据源硬约束（防跑偏，逐条记住）
@@ -150,6 +167,7 @@ published_at  datetime      源站发布时间（不是采集时刻）
 
 | 主题 | 文档 |
 |---|---|
+| **接入自己的数据源（六步 / 字段契约 / 降级链 / 验证）** | `data-source-adapter.md` |
 | 各数据源 240+ 端点领域分组、表结构、算法、坑 | `data-source-inventory.md` |
 | 采集调度（collector 3s / 竞价静默 / 租约） | `collection-schedule.md` |
 | 时间语义（as_of / ingested_at / 三对齐） | `time-semantics.md` |

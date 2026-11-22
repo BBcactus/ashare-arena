@@ -29,6 +29,14 @@ class Settings(BaseSettings):
     eastmoney_his_base: str = "https://push2his.eastmoney.com"
     eastmoney_ex_base: str = "https://push2ex.eastmoney.com"
 
+    # 数据源装配（注册表见 app/marketdata/infrastructure/registry.py，接入指南见
+    # docs/data-source-adapter.md）：值都是注册表里的源名，不是类路径。
+    marketdata_source: str = "eastmoney"  # 主源：行情/快照/排行/个股详情
+    marketdata_news_sources: str = "cls,wscn,ths"  # 顺序即同题归并优先级
+    marketdata_fallback_sources: str = "tencent,sina"  # 行情/K 线降级链
+    # 追加或覆盖内置源：`name=module:Class` 用 `;` 分隔，或一个 JSON 对象
+    marketdata_source_plugins: str = ""
+
     # 采集 / 缓存
     raw_store_dir: str = "data/raw"
     raw_store_enabled: bool = True

@@ -1,11 +1,14 @@
-"""marketdata 依赖组装：一次创建 client / adapters / 用例。
+"""marketdata 依赖组装：按 settings 解析数据源，一次创建 client / adapters / 用例。
 
-- client 与 raw_store 由容器持有，lifespan 里 start / stop；
-- 用例只依赖 Port，换数据源只改这里。
+- 源名 → 适配器类由 `registry.py` 负责；这里只做「解析 + 组装 + 生命周期」；
+- 换源不改代码：改 `marketdata_source` / `marketdata_news_sources` /
+  `marketdata_fallback_sources`（接入指南见 docs/data-source-adapter.md）；
+- 东财专属的边缘钉 IP 与浏览器指纹跟着 `EastmoneyAdapter` 走，不再污染别的源。
 """
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx
 
@@ -56,6 +59,7 @@ from app.marketdata.application.sector_view import (
     GetSectorProfile,
 )
 from app.marketdata.domain.ports import NewsSourcePort
+from app.marketdata.infrastructure import registry
 from app.marketdata.infrastructure.auction_source import EastmoneyAuctionAdapter
 from app.marketdata.infrastructure.db_snapshot import (
     DbKlineAdapter,
@@ -65,21 +69,13 @@ from app.marketdata.infrastructure.db_snapshot import (
     LockedFirstQuote,
     LockedFirstSnapshot,
 )
-from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter, EastmoneyCalendarAdapter
+from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
-from app.marketdata.infrastructure.news_source import (
-    ClsNewsAdapter,
-    ThsNewsAdapter,
-    WscnNewsAdapter,
-)
-from app.marketdata.infrastructure.sina import SinaKlineAdapter, SinaSectorAdapter
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
-from app.marketdata.infrastructure.tencent import TencentAdapter
-from app.marketdata.infrastructure.ths import ThsZtReasonAdapter
+from app.marketdata.infrastructure.transport import build_client
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.db import session_scope
 from app.shared.infra.raw_store import RawStore
-from app.shared.net import edge
 
 
 @asynccontextmanager
@@ -99,29 +95,50 @@ async def _load_zt_codes(trade_date):
         return await repo.list_zt_codes(trade_date)
 
 
+def _source_names(raw: str) -> list[str]:
+    """逗号分隔的源名，去空、去重、保序。"""
+    return list(dict.fromkeys(p.strip() for p in (raw or "").split(",") if p.strip()))
+
+
+def _fold_quote(ports: list[Any]) -> Any:
+    """行情降级链：1 个源直接返回，多个源按顺序套 FallbackQuotePort。"""
+    if len(ports) == 1:
+        return ports[0]
+    node = ports[-1]
+    for port in reversed(ports[:-1]):
+        node = FallbackQuotePort(port, node)
+    return node
+
+
 class MarketDataContainer:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client: httpx.AsyncClient | None = None
+        self._ctx: registry.SourceContext | None = None
+        self._sources: dict[tuple[str, str | None], Any] = {}
 
         self.cache = TTLCache()
         self.raw_store = RawStore(
             settings.raw_store_dir, enabled=settings.raw_store_enabled
         )
-        self.eastmoney: EastmoneyAdapter | None = None
-        self.tencent: TencentAdapter | None = None
+        # 主源：行情/快照/排行/个股详情都走它（默认为东财）
+        self.primary: Any | None = None
+        # 兼容老装配点（调度/探活按属性名取适配器）；主源不是东财时为 None
+        self.eastmoney: Any | None = None
+        self.tencent: Any | None = None
         self.calendar: EastmoneyCalendarAdapter | None = None
 
-        self.quote_port: FallbackQuotePort | None = None
-        self.kline_port: FallbackKlinePort | None = None
-        self.sina: SinaSectorAdapter | None = None
-        self.sina_kline: SinaKlineAdapter | None = None
-        # 三源资讯：财联社（A 股最快、带题材）/ 华尔街见闻（海外宏观）/ 同花顺（国内公司新闻）
-        self.cls_news: ClsNewsAdapter | None = None
-        self.wscn_news: WscnNewsAdapter | None = None
-        self.news_source: ThsNewsAdapter | None = None
-        # 采集用例按顺序并发拉这些源；顺序只影响日志与 gap 顺序，不影响落库
+        self.quote_port: Any | None = None
+        self.kline_port: Any | None = None
+        self.snapshot_port: Any | None = None
+        self.sina: Any | None = None
+        self.sina_kline: Any | None = None
+        # 资讯源按 settings 顺序装配；同题归并时第一个是主源
+        self.cls_news: Any | None = None
+        self.wscn_news: Any | None = None
+        self.news_source: Any | None = None
         self.news_sources: list[NewsSourcePort] = []
+        self._news_by_name: dict[str, Any] = {}
         self.auction_source: EastmoneyAuctionAdapter | None = None
         self.get_quote: GetQuote | None = None
         self.get_quotes: GetQuotes | None = None
@@ -139,77 +156,105 @@ class MarketDataContainer:
         self.get_lhb_detail: GetLhbDetail | None = None
         self.get_ranking: GetRanking | None = None
 
+    def _source(self, name: str, plugins: str, *, capability: str | None = None) -> Any:
+        """按 (源名, 用途) 记忆化实例化：同一个源不会重复建连接池/适配器。"""
+        key = (name, capability)
+        if key not in self._sources:
+            obj = registry.build(
+                name, self._require_ctx(), capability=capability, plugins=plugins
+            )
+            self._sources[key] = obj
+            if name == "eastmoney":
+                self.eastmoney = obj
+        return self._sources[key]
+
+    def _require_ctx(self) -> registry.SourceContext:
+        if self._ctx is None:
+            raise RuntimeError("MarketDataContainer.start() 尚未执行")
+        return self._ctx
+
     async def start(self) -> None:
         if self._client is not None:
             return
-        # 东财边缘钉 IP：脚本/服务都从同一条路装，避免 sync CLI 走正常 DNS 被断连
-        edge.configure(
-            enabled=self._settings.em_edge_enabled,
-            pins=self._settings.em_edge_pins,
-            probe_ttl=self._settings.em_edge_probe_ttl,
-        )
-        edge.install()
         s = self._settings
-        limits = httpx.Limits(
-            max_connections=20,
-            max_keepalive_connections=10,
-            keepalive_expiry=30.0,
-        )
-        transport = httpx.AsyncHTTPTransport(retries=1, limits=limits)
-        self._client = httpx.AsyncClient(
-            transport=transport,
-            headers={
-                # 东财对裸 python 客户端会直接断连（龙头战法实测），带上浏览器指纹更稳
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
-                ),
-                "Referer": "https://quote.eastmoney.com/",
-                "Accept": "*/*",
-            },
-        )
-        self.eastmoney = EastmoneyAdapter(
-            self._client,
-            base_url=s.eastmoney_base,
-            his_base_url=s.eastmoney_his_base,
-            ex_base_url=s.eastmoney_ex_base,
-            raw_store=self.raw_store,
-            cache=self.cache,
-            quote_ttl=s.quote_ttl,
-            kline_ttl=s.kline_ttl,
-            snapshot_ttl=s.snapshot_ttl,
-            timeout=s.http_timeout,
-        )
-        self.tencent = TencentAdapter(
-            self._client,
-            raw_store=self.raw_store,
-            cache=self.cache,
-            timeout=s.http_timeout,
-        )
-        self.calendar = EastmoneyCalendarAdapter(self.eastmoney, cache=self.cache)
+        plugins = s.marketdata_source_plugins
+        primary_name = s.marketdata_source.strip()
+        if not primary_name:
+            raise ValueError("marketdata_source 不能为空；请填注册表里的源名")
 
-        self.sina = SinaSectorAdapter(
-            self._client, raw_store=self.raw_store, cache=self.cache, timeout=s.http_timeout
+        # 先解析主源类：源名写错时在建 client / 装 edge 之前就报清楚
+        primary_cls = registry.adapter_class(primary_name, plugins=plugins)
+        self._client = build_client(
+            headers=registry.default_headers(primary_cls),
+            timeout=s.http_timeout,
         )
-        self.sina_kline = SinaKlineAdapter(self._client, timeout=s.http_timeout)
-        cls_news = ClsNewsAdapter(self._client, timeout=s.http_timeout)
-        wscn_news = WscnNewsAdapter(self._client, timeout=s.http_timeout)
-        ths_news = ThsNewsAdapter(self._client, timeout=s.http_timeout)
-        self.cls_news = cls_news
-        self.wscn_news = wscn_news
-        self.news_source = ths_news
-        # 财联社在前：同题归并时 cls 是主源（见 GetNews.merge_same_title）
-        self.news_sources = [cls_news, wscn_news, ths_news]
+        self._ctx = registry.SourceContext(
+            client=self._client,
+            settings=s,
+            raw_store=self.raw_store,
+            cache=self.cache,
+        )
+
+        self.primary = registry.build(primary_name, self._ctx, plugins=plugins)
+        registry.require_methods(
+            self.primary, registry.PRIMARY_METHODS, name=primary_name
+        )
+        if primary_name == "eastmoney":
+            self.eastmoney = self.primary
+
+        # 五档盘口固定走腾讯（东财不返回五档）；管理端探活也按这个属性取。
+        self.tencent = self._source("tencent", plugins)
+        registry.require_methods(self.tencent, ("get_depth",), name="tencent")
+
+        self.calendar = EastmoneyCalendarAdapter(self.primary, cache=self.cache)
+
+        # 板块资金流备源 / 指数 K 线备源
+        self.sina = self._source("sina", plugins)
+        self.sina_kline = self._source("sina", plugins, capability="kline")
+
+        # 涨停原因（同花顺涨停揭秘）：与资讯源 ths 是两个适配器，按 capability 区分
+        self.ths = self._source("ths", plugins)
+        registry.require_methods(self.ths, ("get_zt_reasons",), name="ths")
+
+        self._news_by_name = {}
+        self.news_sources = []
+        for name in _source_names(s.marketdata_news_sources):
+            news = self._source(name, plugins, capability="news")
+            registry.require_methods(
+                news, registry.NEWS_METHODS, name=name, capability="news"
+            )
+            self._news_by_name[name] = news
+            self.news_sources.append(news)
+        self.cls_news = self._news_by_name.get("cls")
+        self.wscn_news = self._news_by_name.get("wscn")
+        # 老属性名沿用：未配置 ths 资讯源时为 None
+        self.news_source = self._news_by_name.get("ths")
+
         self.auction_source = EastmoneyAuctionAdapter(self._client, timeout=s.http_timeout)
-        self.ths = ThsZtReasonAdapter(self._client, timeout=s.http_timeout)
-        self.quote_port = FallbackQuotePort(self.eastmoney, self.tencent)
+
+        # 降级链：源名与主源相同就跳过；不支持该能力的源（例如新浪没有 get_quote）
+        # 自动不参与，而不是启动失败。
+        quote_ports: list[Any] = [self.primary]
+        kline_ports: list[Any] = [self.primary]
+        for name in _source_names(s.marketdata_fallback_sources):
+            if name == primary_name:
+                continue
+            source = self._source(name, plugins)
+            if registry.supports(source, "get_quote"):
+                quote_ports.append(source)
+            if not registry.supports(source, "get_index_kline"):
+                source = self._source(name, plugins, capability="kline")
+            if registry.supports(source, "get_index_kline"):
+                kline_ports.append(source)
+
+        self.quote_port = _fold_quote(quote_ports)
         # 盘后读库：池子/龙虎榜/板块在数据定格后直接读 PG，减少上游调用；K 线同理
         self.db_snapshot = DbSnapshotAdapter(session_scope)
-        self.snapshot_port = LockedFirstSnapshot(self.db_snapshot, self.eastmoney)
+        self.snapshot_port = LockedFirstSnapshot(self.db_snapshot, self.primary)
         self.quote_port = LockedFirstQuote(DbQuoteAdapter(session_scope), self.quote_port)
         self.kline_port = LockedFirstKline(
             DbKlineAdapter(session_scope),
-            FallbackKlinePort(self.eastmoney, self.tencent, self.sina_kline),
+            FallbackKlinePort(*kline_ports),
         )
         self.get_quote = GetQuote(self.quote_port)
         self.get_quotes = GetQuotes(self.quote_port)
@@ -223,18 +268,18 @@ class MarketDataContainer:
         )
         self.get_zb_pool = GetZbPool(self.snapshot_port, self.calendar)
         self.get_dt_pool = GetDtPool(self.snapshot_port, self.calendar)
-        self.get_sprint_pool = GetSprintPool(self.eastmoney)
+        self.get_sprint_pool = GetSprintPool(self.primary)
         self.get_dragon_tiger = GetDragonTiger(self.snapshot_port, self.calendar)
         self.get_sector_flow = GetSectorFlow(self.snapshot_port, fallback=self.sina)
-        self.get_sector_members = GetSectorMembers(self.eastmoney)
-        self.get_sector_flow_history = GetSectorFlowHistory(self.eastmoney)
+        self.get_sector_members = GetSectorMembers(self.primary)
+        self.get_sector_flow_history = GetSectorFlowHistory(self.primary)
         self.get_lhb_detail = GetLhbDetail(
             self.snapshot_port, self.calendar, decorator=self._decorate_lhb
         )
         self.get_lhb_dates = GetLhbDates(market_repo_scope)
         self.get_lhb_seats = GetLhbSeats(market_repo_scope)
         self.get_lhb_profiles = GetLhbProfiles(market_repo_scope)
-        self.get_ranking = GetRanking(self.eastmoney)
+        self.get_ranking = GetRanking(self.primary)
         self.get_emotion = GetEmotion(
             zt_pool=self.get_zt_pool,
             zb_pool=self.get_zb_pool,
@@ -259,7 +304,7 @@ class MarketDataContainer:
         self.get_index_snapshot = GetIndexSnapshot(self.kline_port, market_repo_scope)
         self.get_stock_profile = GetStockProfile(
             self.quote_port,
-            self.eastmoney,
+            self.primary,
             self.get_zt_pool,
             self.get_lhb_detail,
             self.get_zt_reasons,
