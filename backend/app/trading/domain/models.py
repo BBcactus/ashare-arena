@@ -50,6 +50,9 @@ class LedgerType(StrEnum):
     CONTEST_ENTRY = "contest_entry"
     CONTEST_PRIZE = "contest_prize"
     CONTEST_REFUND = "contest_refund"
+    # 用户本金池 ↔ 账户的资金通道（分配 / 转出 / 归档回流）
+    CAPITAL_IN = "capital_in"
+    CAPITAL_OUT = "capital_out"
 
 
 # --------------------------------------------------------------------------- 账户

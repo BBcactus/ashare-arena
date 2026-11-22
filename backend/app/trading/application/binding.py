@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from app.shared.kernel.errors import Conflict, NotFound
 from app.shared.kernel.time import now_utc
+from app.trading.application.capital import refund_archived_account
 from app.trading.domain.models import Account, AccountBinding
 from app.trading.domain.ports import TradingRepository
 
@@ -279,6 +280,8 @@ class ArchiveAccount:
             )
         account.archived_at = now_utc()
         await self.repo.save_account(account)
+        # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）
+        await refund_archived_account(self.repo, account)
         await self.repo.commit()
         return account
 

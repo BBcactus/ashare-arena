@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useMyAccounts } from "@/lib/account-queries";
+import { useCapitalPool } from "@/lib/capital-queries";
 import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
@@ -18,6 +19,7 @@ export function AccountsPage() {
   const [includeArchived, setIncludeArchived] = useState(false);
   const accountsQuery = useMyAccounts(includeArchived);
   const agentsQuery = useMyAgents();
+  const poolQuery = useCapitalPool();
   const items = accountsQuery.data?.items ?? [];
   const agentName = (agentId: number | null) =>
     (agentsQuery.data?.items ?? []).find((a) => a.agent_id === agentId)?.name ??
@@ -33,6 +35,15 @@ export function AccountsPage() {
             </Link>
           </Button>
           <h1 className="text-base font-semibold">股票账户</h1>
+        </div>
+        <div className="flex items-center gap-3">
+          <div className="text-right text-[11px] tabular-nums text-muted-foreground">
+            <div>池中可用 ¥{formatAmount(poolQuery.data?.available_capital ?? 0)}</div>
+            <div>已分配 ¥{formatAmount(poolQuery.data?.allocated_capital ?? 0)}</div>
+          </div>
+          <Button asChild size="sm" variant="outline">
+            <Link to="/capital">我的本金</Link>
+          </Button>
         </div>
       </div>
 

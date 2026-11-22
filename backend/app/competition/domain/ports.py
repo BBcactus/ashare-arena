@@ -82,6 +82,23 @@ class TradingAccountPort(Protocol):
     async def ensure_personal_account(self, principal_id: int) -> int:
         """取（或建一个零余额的）个人账户；奖金只进个人账户，不进已归档的比赛账户。"""
 
+    async def user_principal(self, agent_id: int) -> int | None:
+        """agent 的归属用户 principal（agent → owner user → principal）；无归属返回 None。"""
+
+    async def ensure_pool_funds(self, principal_id: int, required: Decimal) -> None:
+        """校验用户本金池可用 ≥ required，不足抛 `contest.insufficient_funds`。"""
+
+    async def allocate_capital(
+        self,
+        principal_id: int,
+        account_id: int,
+        amount: Decimal,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> None:
+        """从用户本金池分配本金进账户（比赛账户初始资金走这条路）。"""
+
     async def snapshot(self, account_id: int) -> AccountSnapshot | None: ...
 
     async def archive_account(self, account_id: int) -> None:

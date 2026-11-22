@@ -6,12 +6,18 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Protocol
 
 from app.shared.audit.records import AuditRecord
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.breaker import Breaker, BreakerKind, BreakerStatus
+from app.trading.domain.capital import (
+    CapitalPoolRow,
+    CapitalTransferRecord,
+    UserCapitalPool,
+)
 from app.trading.domain.kill_switch import KillSwitch
 from app.trading.domain.mandate import AgentProfile
 from app.trading.domain.models import (
@@ -187,6 +193,49 @@ class TradingRepository(Protocol):
 
     # 审计（append-only）
     async def add_audit(self, record: AuditRecord) -> None: ...
+
+    # 用户本金池
+    async def ensure_user_capital(
+        self, principal_id: int, *, total: Decimal, available: Decimal
+    ) -> None:
+        """无行则建（ON CONFLICT DO NOTHING）；已有行不动。"""
+        ...
+
+    async def get_user_capital(
+        self, principal_id: int, *, for_update: bool = False
+    ) -> UserCapitalPool | None: ...
+
+    async def save_user_capital(self, pool: UserCapitalPool) -> None: ...
+
+    async def add_capital_transfer(
+        self, record: CapitalTransferRecord
+    ) -> CapitalTransferRecord:
+        """落一条流水并回填 id / created_at（flush 后由库生成）。"""
+        ...
+
+    async def get_capital_transfer_by_dedupe(
+        self, dedupe_key: str
+    ) -> CapitalTransferRecord | None: ...
+
+    async def list_capital_transfers(
+        self, principal_id: int, *, limit: int = 50
+    ) -> list[CapitalTransferRecord]: ...
+
+    async def resolve_user_principal(self, principal_id: int) -> int | None:
+        """principal → 用户本金 principal。
+
+        kind=user 原样返回；agent principal 走 owner_user_id → user_account.principal_id；
+        无归属（平台 agent / owner）返回 None。
+        """
+        ...
+
+    async def count_active_personal_accounts(self, principal_id: int) -> int:
+        """用户本人 + 名下 agent principal 名下的活跃个人账户数。"""
+        ...
+
+    async def list_user_capitals(self, search: str = "") -> list[CapitalPoolRow]:
+        """管理端：全部用户池 + 显示名 + 活跃个人账户数。"""
+        ...
 
     # 事务
     async def emit(self, event: NewEvent) -> bool:

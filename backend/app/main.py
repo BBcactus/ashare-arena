@@ -96,6 +96,7 @@ from app.system.infrastructure.task_run_repository import SqlTaskRunRecorder
 from app.trading.api.admin_account_routes import router as admin_account_router
 from app.trading.api.admin_risk_routes import router as admin_risk_router
 from app.trading.api.binding_routes import router as binding_router
+from app.trading.api.capital_routes import router as capital_router
 from app.trading.api.routes import router as trading_router
 from app.trading.application.mandate import record_day_start_equity
 from app.trading.application.orders import expire_open_orders
@@ -418,6 +419,8 @@ app.include_router(strategy_router)
 app.include_router(system_router)
 app.include_router(trading_router)
 app.include_router(binding_router)
+# 用户本金池（池 → 账户分配 / 转出 / 归档回流 / 管理员充值），见 docs/account-ledger.md
+app.include_router(capital_router)
 app.include_router(events_router)
 app.include_router(identity_router)
 app.include_router(user_router)

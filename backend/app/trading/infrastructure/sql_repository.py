@@ -14,6 +14,8 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.identity.infrastructure.models import Agent as AgentRow
+from app.identity.infrastructure.models import Principal, UserAccount
 from app.shared.audit.records import AuditRecord
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
@@ -24,6 +26,12 @@ from app.shared.kernel.errors import NotFound
 from app.shared.kernel.time import combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.breaker import Breaker, BreakerKind, BreakerStatus
+from app.trading.domain.capital import (
+    CapitalPoolRow,
+    CapitalTransferKind,
+    CapitalTransferRecord,
+    UserCapitalPool,
+)
 from app.trading.domain.kill_switch import (
     KEY_KILL_SWITCH,
     SCOPE_GLOBAL,
@@ -52,6 +60,12 @@ from app.trading.infrastructure.models import (
     OmsRoll,
     OmsTrade,
     RiskBreaker,
+)
+from app.trading.infrastructure.models import (
+    CapitalTransfer as CapitalTransferRow,
+)
+from app.trading.infrastructure.models import (
+    UserCapital as UserCapitalRow,
 )
 
 # 咨询锁命名空间，避免和别的模块的 advisory lock 撞 key
@@ -106,6 +120,33 @@ def _position(row: OmsPosition) -> Position:
         frozen_qty=row.frozen_qty,
         cost_price=row.cost_price,
         last_price=row.last_price,
+    )
+
+
+def _user_capital(row: UserCapitalRow) -> UserCapitalPool:
+    return UserCapitalPool(
+        id=row.id,
+        principal_id=row.principal_id,
+        total_capital=row.total_capital,
+        available_capital=row.available_capital,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _capital_transfer(row: CapitalTransferRow) -> CapitalTransferRecord:
+    return CapitalTransferRecord(
+        id=row.id,
+        principal_id=row.principal_id,
+        account_id=row.account_id,
+        kind=CapitalTransferKind(row.kind),
+        amount=row.amount,
+        pool_balance_after=row.pool_balance_after,
+        account_balance_after=row.account_balance_after,
+        note=row.note,
+        operator=row.operator,
+        dedupe_key=row.dedupe_key,
+        created_at=row.created_at,
     )
 
 
@@ -804,6 +845,199 @@ class SqlTradingRepository:
                 detail=record.detail,
             )
         )
+
+    # ------------------------------------------------------------- 用户本金池
+
+    async def ensure_user_capital(
+        self, principal_id: int, *, total, available
+    ) -> None:
+        # 并发首访：唯一索引 + ON CONFLICT DO NOTHING，只有一个事务会真正插入
+        stmt = (
+            pg_insert(UserCapitalRow)
+            .values(
+                principal_id=principal_id,
+                total_capital=total,
+                available_capital=available,
+            )
+            .on_conflict_do_nothing(index_elements=["principal_id"])
+        )
+        await self.session.execute(stmt)
+
+    async def get_user_capital(
+        self, principal_id: int, *, for_update: bool = False
+    ) -> UserCapitalPool | None:
+        stmt = select(UserCapitalRow).where(UserCapitalRow.principal_id == principal_id)
+        if for_update:
+            stmt = stmt.with_for_update()
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _user_capital(row) if row else None
+
+    async def save_user_capital(self, pool: UserCapitalPool) -> None:
+        row = await self.session.get(UserCapitalRow, pool.id)
+        if row is None:
+            raise LookupError(f"用户本金池不存在: {pool.principal_id}")
+        row.total_capital = pool.total_capital
+        row.available_capital = pool.available_capital
+
+    async def add_capital_transfer(
+        self, record: CapitalTransferRecord
+    ) -> CapitalTransferRecord:
+        row = CapitalTransferRow(
+            principal_id=record.principal_id,
+            account_id=record.account_id,
+            kind=str(record.kind),
+            amount=record.amount,
+            pool_balance_after=record.pool_balance_after,
+            account_balance_after=record.account_balance_after,
+            note=record.note,
+            operator=record.operator,
+            dedupe_key=record.dedupe_key,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        await self.session.refresh(row)
+        return _capital_transfer(row)
+
+    async def get_capital_transfer_by_dedupe(
+        self, dedupe_key: str
+    ) -> CapitalTransferRecord | None:
+        row = (
+            await self.session.execute(
+                select(CapitalTransferRow).where(
+                    CapitalTransferRow.dedupe_key == dedupe_key
+                )
+            )
+        ).scalar_one_or_none()
+        return _capital_transfer(row) if row else None
+
+    async def list_capital_transfers(
+        self, principal_id: int, *, limit: int = 50
+    ) -> list[CapitalTransferRecord]:
+        rows = (
+            await self.session.execute(
+                select(CapitalTransferRow)
+                .where(CapitalTransferRow.principal_id == principal_id)
+                .order_by(CapitalTransferRow.id.desc())
+                .limit(limit)
+            )
+        ).scalars().all()
+        return [_capital_transfer(row) for row in rows]
+
+    async def resolve_user_principal(self, principal_id: int) -> int | None:
+        principal = await self.session.get(Principal, principal_id)
+        if principal is None:
+            return None
+        if principal.kind == "user":
+            return principal_id
+        if principal.kind != "agent":
+            return None
+        # agent.owner_user_id 指向 user_account.id（不是 principal_id），再转一次
+        return (
+            await self.session.execute(
+                select(UserAccount.principal_id)
+                .join(AgentRow, AgentRow.owner_user_id == UserAccount.id)
+                .where(AgentRow.principal_id == principal_id)
+            )
+        ).scalar_one_or_none()
+
+    async def _owned_principals(self, principal_id: int) -> set[int]:
+        """用户本金 principal + 其名下 agent 的 principal。"""
+        principals = {principal_id}
+        user_ids = (
+            await self.session.execute(
+                select(UserAccount.id).where(UserAccount.principal_id == principal_id)
+            )
+        ).scalars().all()
+        if user_ids:
+            agent_principals = (
+                await self.session.execute(
+                    select(AgentRow.principal_id).where(
+                        AgentRow.owner_user_id.in_(user_ids)
+                    )
+                )
+            ).scalars().all()
+            principals.update(agent_principals)
+        return principals
+
+    async def count_active_personal_accounts(self, principal_id: int) -> int:
+        principals = await self._owned_principals(principal_id)
+        return (
+            await self.session.execute(
+                select(func.count())
+                .select_from(CapitalAccount)
+                .where(
+                    CapitalAccount.principal_id.in_(principals),
+                    CapitalAccount.archived_at.is_(None),
+                    CapitalAccount.source == "personal",
+                )
+            )
+        ).scalar_one()
+
+    async def list_user_capitals(self, search: str = "") -> list[CapitalPoolRow]:
+        stmt = (
+            select(UserCapitalRow, Principal.display_name)
+            .join(Principal, Principal.id == UserCapitalRow.principal_id)
+            .order_by(UserCapitalRow.id)
+        )
+        keyword = search.strip()
+        if keyword:
+            stmt = stmt.where(Principal.display_name.ilike(f"%{keyword}%"))
+        rows = (await self.session.execute(stmt)).all()
+        if not rows:
+            return []
+
+        # 归属：用户 principal 本人 + owner_user_id 指向该用户的 agent principal
+        principal_ids = [row.UserCapital.principal_id for row in rows]
+        user_rows = (
+            await self.session.execute(
+                select(UserAccount.id, UserAccount.principal_id).where(
+                    UserAccount.principal_id.in_(principal_ids)
+                )
+            )
+        ).all()
+        user_id_to_principal = {uid: pid for uid, pid in user_rows}
+        agents_of: dict[int, list[int]] = {pid: [] for pid in principal_ids}
+        if user_id_to_principal:
+            agent_rows = (
+                await self.session.execute(
+                    select(AgentRow.owner_user_id, AgentRow.principal_id).where(
+                        AgentRow.owner_user_id.in_(user_id_to_principal)
+                    )
+                )
+            ).all()
+            for owner_user_id, agent_principal in agent_rows:
+                owner_principal = user_id_to_principal.get(owner_user_id)
+                if owner_principal is not None:
+                    agents_of[owner_principal].append(agent_principal)
+
+        owned = set(principal_ids)
+        for agent_principals in agents_of.values():
+            owned.update(agent_principals)
+        counts = dict(
+            (
+                await self.session.execute(
+                    select(CapitalAccount.principal_id, func.count())
+                    .where(
+                        CapitalAccount.principal_id.in_(owned),
+                        CapitalAccount.archived_at.is_(None),
+                        CapitalAccount.source == "personal",
+                    )
+                    .group_by(CapitalAccount.principal_id)
+                )
+            ).all()
+        )
+
+        return [
+            CapitalPoolRow(
+                principal_id=pool.principal_id,
+                display_name=display_name,
+                total_capital=pool.total_capital,
+                available_capital=pool.available_capital,
+                active_accounts=counts.get(pool.principal_id, 0)
+                + sum(counts.get(pid, 0) for pid in agents_of[pool.principal_id]),
+            )
+            for pool, display_name in rows
+        ]
 
     # ------------------------------------------------------------------ 事务
 

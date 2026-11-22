@@ -1,0 +1,140 @@
+"""用户本金池接口：查看池、流水、新建账户并分配、追加/转出本金。
+
+口径：真钱只在用户本金池，账户是下游。所有金额 Decimal，账户归属校验在 use case 里再做一次
+（api 层先按「我的账户」过滤，保证别人的账户一律 404）。
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from fastapi import APIRouter, Query, Request
+from pydantic import BaseModel, Field
+
+from app.identity.api.deps import UserDep
+from app.shared.kernel.envelope import api_ok
+from app.trading.api.binding_routes import (
+    _account_payload,
+    _container,
+    _owned_account,
+)
+from app.trading.application.capital import (
+    AllocateCapital,
+    EnsureUserCapital,
+    OpenPersonalAccount,
+    WithdrawCapital,
+)
+from app.trading.domain.capital import MAX_ACCOUNT_CASH, MAX_ACTIVE_ACCOUNTS
+
+router = APIRouter(prefix="/api/v1", tags=["capital"])
+
+
+class OpenAccountBody(BaseModel):
+    name: str = Field("", max_length=32, description="账户显示名，留空自动取「账户 #id」")
+    amount: Decimal = Field(..., gt=0, description="从本金池分配给该账户的金额")
+
+
+class AmountBody(BaseModel):
+    amount: Decimal = Field(..., gt=0)
+
+
+def _pool_payload(pool, active_accounts: int) -> dict[str, object]:
+    return {
+        "principal_id": pool.principal_id,
+        "total_capital": float(pool.total_capital),
+        "available_capital": float(pool.available_capital),
+        "allocated_capital": float(pool.allocated_capital),
+        "accounts": {"active": active_accounts, "limit": MAX_ACTIVE_ACCOUNTS},
+        "max_account_cash": float(MAX_ACCOUNT_CASH),
+    }
+
+
+def _transfer_payload(record) -> dict[str, object]:
+    return {
+        "transfer_id": record.id,
+        "principal_id": record.principal_id,
+        "account_id": record.account_id,
+        "kind": str(record.kind),
+        "amount": float(record.amount),
+        "pool_balance_after": float(record.pool_balance_after),
+        "account_balance_after": (
+            float(record.account_balance_after)
+            if record.account_balance_after is not None
+            else None
+        ),
+        "note": record.note,
+        "operator": record.operator,
+        "created_at": record.created_at,
+    }
+
+
+@router.get("/my/capital")
+async def my_capital(user: UserDep, request: Request):
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        pool = await EnsureUserCapital(repo).execute(user.principal_id)
+        active = await repo.count_active_personal_accounts(user.principal_id)
+        await repo.commit()
+    return api_ok(_pool_payload(pool, active))
+
+
+@router.get("/my/capital/transfers")
+async def my_capital_transfers(
+    user: UserDep,
+    request: Request,
+    limit: int = Query(50, ge=1, le=200),
+):
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        items = await repo.list_capital_transfers(user.principal_id, limit=limit)
+    return api_ok(
+        {"items": [_transfer_payload(item) for item in items], "count": len(items)}
+    )
+
+
+@router.post("/my/accounts")
+async def my_open_account(user: UserDep, request: Request, body: OpenAccountBody):
+    """新建个人账户并从本金池分配初始资金。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account, _ = await OpenPersonalAccount(repo).execute(
+            principal_id=user.principal_id,
+            name=body.name,
+            amount=body.amount,
+        )
+    return api_ok(_account_payload(account, bound_agent_ids=[]))
+
+
+@router.post("/my/accounts/{account_id}/allocate")
+async def my_allocate_capital(
+    user: UserDep, request: Request, account_id: int, body: AmountBody
+):
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        await _owned_account(repo, repo.session, user, account_id)
+        _, account = await AllocateCapital(repo).execute(
+            principal_id=user.principal_id,
+            account_id=account_id,
+            amount=body.amount,
+        )
+        bindings = await repo.list_bindings_by_account(account_id)
+    return api_ok(
+        _account_payload(account, bound_agent_ids=[b.agent_id for b in bindings])
+    )
+
+
+@router.post("/my/accounts/{account_id}/withdraw")
+async def my_withdraw_capital(
+    user: UserDep, request: Request, account_id: int, body: AmountBody
+):
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        await _owned_account(repo, repo.session, user, account_id)
+        _, account = await WithdrawCapital(repo).execute(
+            principal_id=user.principal_id,
+            account_id=account_id,
+            amount=body.amount,
+        )
+        bindings = await repo.list_bindings_by_account(account_id)
+    return api_ok(
+        _account_payload(account, bound_agent_ids=[b.agent_id for b in bindings])
+    )

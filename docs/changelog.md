@@ -803,3 +803,14 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 前端 Agent 管理（`AdminAgentsPage`）：列表加「角色」「打法」两列（打法名由 `GET /strategy/playbooks` 建 id→name map，一次查询，不按行发请求），行尾「绑定」按钮开弹窗：角色按 `tags` 分组、打法 `key — name`，均带搜索；详情抽屉概览补「角色」「打法」。`admin-api.ts` 加 `updateAdminAgent` + `AdminAgentBindingInput/Result`，`AdminAgentRow` 补 `playbook_id`。
 - **与任务书的两处偏离（判断后取的替代）**：①「下拉用 `components/ui/select`」——该组件不存在且装 `@radix-ui/react-select` 属新增依赖（被禁止），改用已有的 `Popover + Command`（cmdk 已在依赖里）实现分组下拉 + 搜索，交互等价；②「`toast.success("已保存")`」——全仓没有 toast 组件也没有 sonner，加依赖被禁止，改为保存成功即关弹窗 + `invalidateQueries` 让新值立刻出现在列表里，失败在弹窗内 inline 报错。
 - 验证：`pytest tests -q` 1095 passed（新增 `backend/tests/test_admin_agent_binding.py` 8 条：改角色 / 角色不存在 409 / 改打法 / 打法不存在 409 / 清空打法 / 不传不改 / agent 404 / 空角色 422）；`ruff check .` 41 errors 全为既有基线（40 条 alembic/versions 的 I001 + 1 条 `scripts/smoke_account_management.py` 的 BLE001），本次 5 个文件干净；`alembic heads` 单头 `20261201_agentperm01`；`check_docs.py` 0 error 0 warning；`tsc -b` + `npm run build` 通过。worktree 无 `.env` 与 `node_modules`（node_modules 用 junction 指到主仓做门禁），真库 `alembic upgrade head` 由主仓后续验证。
+
+### ✅ 已落地：用户本金池（capital pool）（2026-11-22）
+
+- 需求：真钱收敛到一个用户级本金池，默认 100 万；账户只能从池里分配，单账户上限 100 万、最多 5 个活跃个人账户；销户/归档退回池子；管理员可充值；比赛账户的初始资金也先来自池子。「账户能无限开、初始资金随便填」的报名门槛漏洞由此关闭。
+- 表：`user_capital`（principal 唯一，total/available）+ `capital_transfer`（append-only 流水，kind=allocate/withdraw/refund/admin_grant，`dedupe_key` 部分唯一），迁移 `20261201_capital_pool`（down_revision `20261130_preset_roles_16`）。**不回填历史账户**：历史资金留在账户里，池从 100 万起算。
+- 领域/用例：`domain/capital.py` 三个常量（默认 100 万 / 单账户 100 万 / 5 账户）；`EnsureUserCapital` / `AllocateCapital` / `WithdrawCapital` / `OpenPersonalAccount` / `AdminGrantCapital` / `ListUserCapitals`。池行与账户行都 `FOR UPDATE`，固定「先池后账户」的加锁顺序；分配/转出同时落 `oms_ledger`（新增 `capital_in` / `capital_out`）和 `capital_transfer`。转出只减本金，收益留在账户，不自动转出。
+- 归档回流：`ArchiveAccount` 归档后把账户可用现金全额退回归属用户池（`refund`），找不到归属用户则跳过。比赛账户中途不能转出（`capital.contest_locked`），只能赛后归档回池。
+- 比赛：`JoinContest` / `ApproveEntry` 先校验池 `available >= initial_capital + entry_fee`（不足 `contest.insufficient_funds`），建比赛账户时初始资金传 0，再从池分配 `contest.initial_capital`，最后扣报名费。用户 principal 由 `agent.owner_user_id`（UserAccount.id）反查，而不是直接当 principal_id 用。
+- 接口：用户侧 `GET /my/capital`、`GET /my/capital/transfers`、`POST /my/accounts`、`POST /my/accounts/{id}/allocate|withdraw`；管理员侧 `GET /admin/capital?q=`、`POST /admin/capital/{principal_id}/grant`（note 必填并落审计）；MCP 新增 `capital_pool_get` / `capital_allocate` / `capital_withdraw`（工具总数 40 → 43）。
+- 前端：新页 `/capital`（`CapitalPage`）——池子四项、账户表（追加/转出/详情）、新建账户弹窗（上限 `min(池可用, 100万)`）、资金流水表；`AccountsPage` 顶部显示池中可用/已分配并跳 `/capital`；`MePage` 增加「我的本金」入口卡。金额展示沿用 `formatAmount`，时间列走 `formatBeijingTime`。
+- 验证：`pytest tests -q` 1104 passed；`ruff check app tests` 干净；`alembic heads` 单头 `20261201_capital_pool`；`check_docs.py` 0 error 0 warning；`tsc -b` + `npm run build` 通过。新增 `tests/test_capital_pool.py` 覆盖分配扣池、超额、单账户上限、5 账户上限、转出、比赛账户禁转、归档回流、管理员充值、dedupe 幂等；`test_competition.py` 覆盖池不足拒报名。

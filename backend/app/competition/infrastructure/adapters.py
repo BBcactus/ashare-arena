@@ -13,8 +13,10 @@ from app.competition.domain.ports import AccountSnapshot, AgentBrief
 from app.core.config import Settings
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import Conflict
 from app.shared.kernel.time import now_cn, trade_date_of
 from app.trading.application.binding import ArchiveAccount
+from app.trading.application.capital import AllocateCapital, EnsureUserCapital
 from app.trading.domain.models import (
     ZERO,
     Account,
@@ -114,6 +116,47 @@ class TradingAccountAdapter:
         if account.id is None:  # pragma: no cover - add_account 必回填主键
             raise RuntimeError("账户创建失败")
         return account.id
+
+    async def user_principal(self, agent_id: int) -> int | None:
+        """agent → 归属用户 principal（owner_user_id 存的是 user_account.id）。"""
+        async with trading_repo_scope() as repo:
+            agent = await SqlIdentityRepository(repo.session).get_agent(agent_id)
+            if agent is None:
+                return None
+            return await repo.resolve_user_principal(agent.principal_id)
+
+    async def ensure_pool_funds(self, principal_id: int, required: Decimal) -> None:
+        async with trading_repo_scope() as repo:
+            pool = await EnsureUserCapital(repo).execute(principal_id)
+            if pool.available_capital < required:
+                raise Conflict(
+                    f"本金池可用 {pool.available_capital}，不足以覆盖报名所需 "
+                    f"{required}（初始资金 + 报名费）",
+                    code="contest.insufficient_funds",
+                    detail={
+                        "available_capital": str(pool.available_capital),
+                        "required": str(required),
+                    },
+                )
+            await repo.commit()
+
+    async def allocate_capital(
+        self,
+        principal_id: int,
+        account_id: int,
+        amount: Decimal,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> None:
+        async with trading_repo_scope() as repo:
+            await AllocateCapital(repo).execute(
+                principal_id=principal_id,
+                account_id=account_id,
+                amount=amount,
+                note=note,
+                dedupe_key=dedupe_key,
+            )
 
     @staticmethod
     async def _ensure_binding(
