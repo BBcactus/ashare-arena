@@ -139,6 +139,40 @@ class FakeTrading:
         self.archived: list[int] = []
         self._seen: set[str] = set()
         self._account_by_principal: dict[int, int] = {}
+        # 用户本金池：默认 100 万，按用户 principal 记
+        self.pools: dict[int, Decimal] = {}
+        self.allocated: list[tuple[int, int, Decimal]] = []
+
+    async def user_principal(self, agent_id: int) -> int | None:
+        return 10 + agent_id
+
+    async def ensure_pool_funds(self, principal_id: int, required) -> None:
+        available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
+        if available < required:
+            raise Conflict(
+                f"本金池可用 {available}，不足以覆盖报名所需 {required}（初始资金 + 报名费）",
+                code="contest.insufficient_funds",
+            )
+
+    async def allocate_capital(
+        self,
+        principal_id: int,
+        account_id: int,
+        amount,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> None:
+        if dedupe_key and dedupe_key in self._seen:
+            return
+        available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
+        if available < amount:
+            raise Conflict("本金池不足", code="contest.insufficient_funds")
+        self.pools[principal_id] = available - amount
+        self.cash[account_id] = self.cash.get(account_id, Decimal("0.00")) + amount
+        self.allocated.append((principal_id, account_id, amount))
+        if dedupe_key:
+            self._seen.add(dedupe_key)
 
     async def charge(
         self,
@@ -300,7 +334,10 @@ async def test_join_opens_account_and_bumps_prize_pool() -> None:
     entry = await join.execute(contest_id=created["id"], agent_id=1)
     assert entry["agent_id"] == 1
     assert entry["account_id"] == 111
-    assert trading.created == [(11, Decimal("100000.00"))]
+    assert trading.created == [(11, Decimal("0.00"))]
+    # 初始资金从用户本金池分配进来
+    assert trading.allocated == [(11, 111, Decimal("100000.00"))]
+    assert trading.pools[11] == Decimal("1000000.00") - Decimal("100000.00")
     assert repo.contests[created["id"]].prize_pool == Decimal("2000.00")
 
     with pytest.raises(Conflict, match="已报名"):
@@ -413,11 +450,13 @@ async def test_join_charges_entry_fee_and_rejects_when_short() -> None:
     assert trading.charged == [(111, Decimal("2000.00"), f"contest:{created['id']}:entry")]
 
     broke = FakeTrading()
-    broke.cash[112] = Decimal("10.00")
+    # 池子钱不够覆盖「初始资金 + 报名费」→ 在开账户之前拒绝
+    broke.pools[12] = Decimal("10.00")
     with pytest.raises(Conflict, match="报名费"):
         await JoinContest(repo, FakeDirectory(), broke).execute(
             contest_id=created["id"], agent_id=2
         )
+    assert broke.created == []
     assert repo.contests[created["id"]].prize_pool == Decimal("2000.00")  # 失败不动奖金池
 
 
@@ -658,7 +697,7 @@ async def test_join_refunds_entry_fee_when_entry_write_fails() -> None:
     assert trading.credited == [
         (111, Decimal("2000.00"), f"contest:{cid}:entry:refund")
     ]
-    assert trading.cash[111] == Decimal(100000000)  # 钱回到报名前
+    assert trading.cash[111] == Decimal("100000.00")  # 钱回到报名前（池分配的初始资金）
     assert repo.contests[cid].prize_pool == before
     assert repo.entries == {}
 

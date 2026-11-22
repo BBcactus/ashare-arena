@@ -1,4 +1,4 @@
-import { Bot, ChevronRight, Wallet } from "lucide-react";
+import { Bot, ChevronRight, Coins, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useOverview } from "@/lib/account-queries";
+import { useCapitalPool } from "@/lib/capital-queries";
 import {
   formatAmount,
   formatSignedAmount,
@@ -95,6 +96,7 @@ function EntryCard({
 
 export function MePage() {
   const overview = useOverview();
+  const capital = useCapitalPool();
   const data = overview.data;
 
   if (overview.isLoading) {
@@ -177,7 +179,7 @@ export function MePage() {
         </CardContent>
       </Card>
 
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid gap-4 sm:grid-cols-3">
         <EntryCard
           to="/me/agents"
           icon={<Bot className="size-4" />}
@@ -196,6 +198,22 @@ export function MePage() {
             { label: "可用", value: String(data?.accounts.active ?? 0) },
             { label: "已归档", value: String(data?.accounts.archived ?? 0) },
             { label: "未绑定", value: String(data?.accounts.unbound ?? 0) },
+          ]}
+        />
+        <EntryCard
+          to="/capital"
+          icon={<Coins className="size-4" />}
+          title="我的本金"
+          stats={[
+            { label: "总本金", value: formatAmount(capital.data?.total_capital ?? 0) },
+            {
+              label: "池中可用",
+              value: formatAmount(capital.data?.available_capital ?? 0),
+            },
+            {
+              label: "已分配",
+              value: formatAmount(capital.data?.allocated_capital ?? 0),
+            },
           ]}
         />
       </div>

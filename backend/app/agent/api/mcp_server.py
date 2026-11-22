@@ -1039,6 +1039,58 @@ async def role_delete(
         return _gap(exc)
 
 
+# --------------------------------------------------------------------- 资金池 3
+
+
+@server.tool(
+    description="我的本金池。何时用：分配/转出资金前先看池里还有多少可用；复盘看已分配多少。"
+    "返回：fact.total_capital/available_capital/allocated_capital/accounts{active,limit}/"
+    "max_account_cash。失败：capital.* 按返回码处理。"
+)
+async def capital_pool_get() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/my/capital")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="从本金池分配资金到账户。何时用：给新账户本金、或追加本金。"
+    "失败：capital.insufficient 池里不够；capital.account_limit 单账户超 100w；"
+    "capital.too_many_accounts 已开满 5 个。"
+)
+async def capital_allocate(
+    account_id: Annotated[int, Field(description="账户 id，来自 capital_pool_get 或 account_query")],
+    amount: Annotated[float, Field(gt=0, description="分配金额（元），正数")],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/my/accounts/{account_id}/allocate",
+            json={"amount": str(amount)},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="把账户里的本金转回本金池。何时用：账户不做了、或想削减某账户本金。"
+    "返回转出后池与账户余额。失败：capital.insufficient_cash 账户可用现金不足。"
+)
+async def capital_withdraw(
+    account_id: Annotated[int, Field(description="账户 id，来自 capital_pool_get 或 account_query")],
+    amount: Annotated[float, Field(gt=0, description="转出金额（元），正数")],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/my/accounts/{account_id}/withdraw",
+            json={"amount": str(amount)},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
 def main() -> None:
     """stdio 启动（Claude Code / Codex CLI 会以子进程方式拉起）。"""
     server.run(transport="stdio")

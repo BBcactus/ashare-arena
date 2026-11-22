@@ -22,6 +22,7 @@ from app.competition.domain.models import (
     EntryStatus,
 )
 from app.competition.domain.ports import (
+    AgentBrief,
     AgentDirectoryPort,
     ContestRepositoryPort,
     TradingAccountPort,
@@ -275,8 +276,40 @@ class GetContest:
         return payload
 
 
+async def _fund_contest_account(
+    trading: TradingAccountPort, *, agent: AgentBrief, contest: Contest
+) -> int:
+    """比赛账户的钱只能来自用户本金池：先校验池够（初始资金 + 报名费），再建账户并分配。
+
+    账户先以 0 资金创建，随后 `AllocateCapital` 分配；dedupe_key 保证重试不双扣。
+    """
+    principal_id = await trading.user_principal(agent.agent_id)
+    fee = contest.entry_fee
+    required = contest.initial_capital + (fee if fee > 0 else Decimal("0.00"))
+    if principal_id is None:
+        raise Conflict(
+            "该 agent 没有归属用户本金池，无法报名",
+            code="contest.insufficient_funds",
+        )
+    await trading.ensure_pool_funds(principal_id, required)
+    account_id = await trading.ensure_account(
+        agent.principal_id,
+        Decimal("0.00"),
+        agent_id=agent.agent_id,
+        contest_id=contest.id,
+    )
+    await trading.allocate_capital(
+        principal_id,
+        account_id,
+        contest.initial_capital,
+        note=f"contest:{contest.id}:capital",
+        dedupe_key=f"contest:{contest.id}:capital:{agent.agent_id}",
+    )
+    return account_id
+
+
 class JoinContest:
-    """报名：每场每 agent 一个 entry；无账户则按赛事初始资金开一个。"""
+    """报名：每场每 agent 一个 entry；比赛资金从用户本金池分配。"""
 
     def __init__(
         self,
@@ -338,11 +371,8 @@ class JoinContest:
             await self.repo.commit()
             return entry.to_payload()
 
-        account_id = await self.trading.ensure_account(
-            agent.principal_id,
-            contest.initial_capital,
-            agent_id=agent_id,
-            contest_id=contest_id,
+        account_id = await _fund_contest_account(
+            self.trading, agent=agent, contest=contest
         )
         # 报名费实扣（contest-config §2.1）：钱不够就不报名，避免「进了场但没付钱」
         fee = contest.entry_fee
@@ -549,11 +579,8 @@ class ApproveEntry:
         agent = await self.directory.agent(entry.agent_id)
         if agent is None:
             raise NotFound(f"agent {entry.agent_id} 不存在", code="agent.not_found")
-        account_id = await self.trading.ensure_account(
-            agent.principal_id,
-            contest.initial_capital,
-            agent_id=entry.agent_id,
-            contest_id=contest_id,
+        account_id = await _fund_contest_account(
+            self.trading, agent=agent, contest=contest
         )
         fee = contest.entry_fee
         if fee > 0 and not await self.trading.charge(

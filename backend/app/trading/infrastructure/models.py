@@ -286,3 +286,57 @@ class RiskBreaker(Base):
     triggered_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     cleared_at: Mapped[datetime | None] = mapped_column(TZ)
     cleared_by: Mapped[str | None] = mapped_column(TEXT)
+
+
+class UserCapital(Base):
+    """用户级本金池：真钱先归这里，再分配到账户（一个 user principal 一行）。"""
+
+    __tablename__ = "user_capital"
+    __table_args__ = (UniqueConstraint("principal_id", name="uq_user_capital_principal"),)
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    # 累计获得的本金：管理员充值累加，只增不减
+    total_capital: Mapped[Decimal] = mapped_column(
+        AMOUNT, nullable=False, server_default=text("1000000.00")
+    )
+    # 池中可用：分配扣、转出/归档回流加
+    available_capital: Mapped[Decimal] = mapped_column(
+        AMOUNT, nullable=False, server_default=text("1000000.00")
+    )
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class CapitalTransfer(Base):
+    """本金流水（append-only）：分配 / 转出 / 归档回流 / 管理员充值。"""
+
+    __tablename__ = "capital_transfer"
+    __table_args__ = (
+        Index(
+            "ix_capital_transfer_principal_created",
+            "principal_id",
+            "created_at",
+        ),
+        Index("ix_capital_transfer_account", "account_id"),
+        Index(
+            "uq_capital_transfer_dedupe",
+            "dedupe_key",
+            unique=True,
+            postgresql_where=text("dedupe_key IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    account_id: Mapped[int | None] = mapped_column(ID)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    amount: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    pool_balance_after: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    account_balance_after: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    note: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    operator: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    dedupe_key: Mapped[str | None] = mapped_column(TEXT)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

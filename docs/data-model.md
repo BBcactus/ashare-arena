@@ -777,6 +777,35 @@ source_event_id  text UNIQUE  -- listener 生成，重发幂等（跳过，序�
 created_at       timestamptz
 ```
 
+### user_capital（用户本金池，一人一行）
+```
+id                bigint PK
+principal_id      bigint UNIQUE        -- kind=user 的 principal
+total_capital     Decimal(18,2)        -- 累计获得本金（管理员充值累加，只增不减）
+available_capital Decimal(18,2)        -- 池中可用（分配扣、转出/归档回流加）
+created_at / updated_at timestamptz
+```
+
+> 默认 100 万（`DEFAULT_USER_CAPITAL`）。账户的钱只能从池里分配，销户/归档退回池子；
+> 单账户上限 100 万（`MAX_ACCOUNT_CASH`）、最多 5 个活跃个人账户（`MAX_ACTIVE_ACCOUNTS`）。
+> 首访 `/my/capital` 自动建池，历史账户不回填（历史资金留在账户里）。
+
+### capital_transfer（本金池流水，append-only）
+```
+id                    bigint PK
+principal_id          bigint
+account_id            bigint NULL      -- 管理员充值入池时为 NULL
+kind                  text             -- allocate / withdraw / refund / admin_grant
+amount                Decimal(18,2)    -- 正数
+pool_balance_after    Decimal(18,2)
+account_balance_after Decimal(18,2) NULL
+note                  text
+operator              text             -- user:<principal_id> / admin:<admin_id>
+dedupe_key            text NULL        -- UNIQUE WHERE dedupe_key IS NOT NULL（幂等）
+created_at            timestamptz
+INDEX (principal_id, created_at DESC) / (account_id)
+```
+
 ### capital_account（资金账户，个人/比赛分表）
 ```
 id              bigint PK
@@ -904,7 +933,7 @@ UNIQUE(account_id, code)
 id              bigint PK
 account_id      bigint
 trade_date      date
-type            text        -- buy/sell/fee/roll/deposit/withdraw/contest_entry/contest_prize/contest_refund
+type            text        -- buy/sell/fee/roll/deposit/withdraw/contest_entry/contest_prize/contest_refund/capital_in/capital_out
 delta_cash      Decimal(18,2) -- 有正负
 delta_qty       int
 balance_after   Decimal(18,2)
@@ -1160,7 +1189,9 @@ principal 1─n agent
 agent     1─1 desk / 1─n agenda_item / note / plan
 agent     1─n wake_policy / wake_queue / run_record
 agent     1─n capital_account（个人/比赛）
-capital_account 1─n oms_order / oms_position / oms_ledger
+principal(user) 1─1 user_capital
+user_capital 1─n capital_transfer
+capital_account 1─n capital_transfer / oms_order / oms_position / oms_ledger
 oms_order 1─n oms_trade
 contest   1─n contest_entry / leaderboard_snapshot / violation / prize_payout
 contest_entry 1─1 capital_account(source='contest')

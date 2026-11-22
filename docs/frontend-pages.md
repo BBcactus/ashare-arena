@@ -2,7 +2,7 @@
 title: 前端页面结构
 aliases: [Frontend Pages, 页面结构]
 status: stable
-updated: 2026-11-21
+updated: 2026-11-22
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -124,7 +124,14 @@ ArenaPage
 MePage (/me)
 ├─ 资产总览卡            # 总权益 / 累计盈亏＋百分比 / 今日盈亏 / 可用资金 / 持仓市值 + evidence + gaps
 ├─ EntryCard → /me/agents   # agent 总数 / 已绑账户数 / 空手 agent 数
-└─ EntryCard → /me/accounts # 可用账户 / 已归档 / 未绑定 agent 的账户
+├─ EntryCard → /me/accounts # 可用账户 / 已归档 / 未绑定 agent 的账户
+└─ EntryCard → /capital     # 总本金 / 池中可用 / 已分配
+
+CapitalPage (/capital)      # 用户本金池：真钱只在这里，账户的钱从池里分配
+├─ 池子四格              # 总本金 / 池中可用 / 已分配 / 活跃账户 n/5
+├─ 账户表                # 名称 / 现金 / 可用 / 本金 / 追加本金 · 转出 · 详情
+├─ CreateAccountDialog   # 名字 + 分配金额（上限 min(池可用, 100 万)）
+└─ 流水表                # 时间 / 类型 / 金额 / 池余额 / 账户 / 备注
 
 AgentsPage (/me/agents)
 ├─ AgentCard × n         # 名字 / 状态 / auto_level / 引擎 / 在线点 / 角色 / 绑定账户名 / 已绑权益
@@ -137,9 +144,10 @@ AgentDetailPage (/me/agents/:agentId)
     └─ BindAccountDialog # 只列「未归档且未绑定」的账户；第一个绑定自动成默认
 
 AccountsPage (/me/accounts)
+├─ 池子提示              # 池中可用 / 已分配 + 跳 /capital
 ├─ 过滤                  # 只看可用 / 含已归档
 ├─ AccountCard × n       # 账户名 / 归档徽章 / 绑定 agent 徽章 / 可用 / 本金 / 权益
-└─ 只读                  # 账户由管理员在 /admin/accounts 开通，用户端不提供新建/改名/归档/删除
+└─ 说明                  # 新建账户走 /capital（从本金池分配），管理动作在 /admin/accounts
 
 AccountDetailPage (/me/accounts/:accountId)
 ├─ 头部                  # 只读（归档徽章 / 账户号）；管理动作在 /admin/accounts

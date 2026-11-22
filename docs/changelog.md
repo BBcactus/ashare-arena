@@ -792,3 +792,14 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 前端：`AdminStrategyPage` 角色列表在角色名下用 `Badge` 展示标签、编辑弹窗加「标签（逗号分隔）」输入（复用 `splitList`），`admin-api.ts` 的 `StrategyRole` / `StrategyRoleCreateInput` 补 `tags`。
 - 验证：`pytest tests -q` 1087 passed（新增 tags 回传/清洗/非法结构、20 个预设、基金经理口径、迁移与 seed 逐字一致）；`ruff check app tests` 干净；`alembic heads` 单头 `20261130_preset_roles_16`；`alembic upgrade 20261130_brief_fix:head --sql` 渲染出 1 条 ADD COLUMN + 4 条 tags 回填 + 16 条 INSERT；`tsc -b` + `npm run build` 通过；`check_docs.py` 0 error 0 warning。worktree 无 `.env`，真库 `alembic upgrade head` 由主仓后续验证。
 
+
+### ✅ 已落地：用户本金池（capital pool）（2026-11-22）
+
+- 需求：真钱收敛到一个用户级本金池，默认 100 万；账户只能从池里分配，单账户上限 100 万、最多 5 个活跃个人账户；销户/归档退回池子；管理员可充值；比赛账户的初始资金也先来自池子。「账户能无限开、初始资金随便填」的报名门槛漏洞由此关闭。
+- 表：`user_capital`（principal 唯一，total/available）+ `capital_transfer`（append-only 流水，kind=allocate/withdraw/refund/admin_grant，`dedupe_key` 部分唯一），迁移 `20261201_capital_pool`（down_revision `20261130_preset_roles_16`）。**不回填历史账户**：历史资金留在账户里，池从 100 万起算。
+- 领域/用例：`domain/capital.py` 三个常量（默认 100 万 / 单账户 100 万 / 5 账户）；`EnsureUserCapital` / `AllocateCapital` / `WithdrawCapital` / `OpenPersonalAccount` / `AdminGrantCapital` / `ListUserCapitals`。池行与账户行都 `FOR UPDATE`，固定「先池后账户」的加锁顺序；分配/转出同时落 `oms_ledger`（新增 `capital_in` / `capital_out`）和 `capital_transfer`。转出只减本金，收益留在账户，不自动转出。
+- 归档回流：`ArchiveAccount` 归档后把账户可用现金全额退回归属用户池（`refund`），找不到归属用户则跳过。比赛账户中途不能转出（`capital.contest_locked`），只能赛后归档回池。
+- 比赛：`JoinContest` / `ApproveEntry` 先校验池 `available >= initial_capital + entry_fee`（不足 `contest.insufficient_funds`），建比赛账户时初始资金传 0，再从池分配 `contest.initial_capital`，最后扣报名费。用户 principal 由 `agent.owner_user_id`（UserAccount.id）反查，而不是直接当 principal_id 用。
+- 接口：用户侧 `GET /my/capital`、`GET /my/capital/transfers`、`POST /my/accounts`、`POST /my/accounts/{id}/allocate|withdraw`；管理员侧 `GET /admin/capital?q=`、`POST /admin/capital/{principal_id}/grant`（note 必填并落审计）；MCP 新增 `capital_pool_get` / `capital_allocate` / `capital_withdraw`（工具总数 40 → 43）。
+- 前端：新页 `/capital`（`CapitalPage`）——池子四项、账户表（追加/转出/详情）、新建账户弹窗（上限 `min(池可用, 100万)`）、资金流水表；`AccountsPage` 顶部显示池中可用/已分配并跳 `/capital`；`MePage` 增加「我的本金」入口卡。金额展示沿用 `formatAmount`，时间列走 `formatBeijingTime`。
+- 验证：`pytest tests -q` 1104 passed；`ruff check app tests` 干净；`alembic heads` 单头 `20261201_capital_pool`；`check_docs.py` 0 error 0 warning；`tsc -b` + `npm run build` 通过。新增 `tests/test_capital_pool.py` 覆盖分配扣池、超额、单账户上限、5 账户上限、转出、比赛账户禁转、归档回流、管理员充值、dedupe 幂等；`test_competition.py` 覆盖池不足拒报名。

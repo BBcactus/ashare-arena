@@ -29,6 +29,7 @@ from app.trading.application.binding import (
     RestoreAccount,
     UnbindAccount,
 )
+from app.trading.application.capital import AdminGrantCapital, ListUserCapitals
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin-account"])
 _AdminDep = Annotated[AdminPrincipal, Depends(require_admin("account:account:read"))]
@@ -273,3 +274,78 @@ async def admin_unbind_account(
         )
         await repo.commit()
     return api_ok({"account_id": account_id, "agent_id": agent_id, "unbound": True})
+
+
+# ------------------------------------------------------------------ 用户本金池
+
+
+class AdminGrantCapitalBody(BaseModel):
+    amount: Decimal = Field(..., gt=0)
+    note: str = Field(..., min_length=1, max_length=200)
+
+
+@router.get("/capital")
+async def admin_list_capital(
+    request: Request,
+    admin: _AdminDep,
+    q: str = Query("", description="按用户名筛选"),
+):
+    """全部用户本金池：总本金 / 池中可用 / 活跃个人账户数。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        rows = await ListUserCapitals(repo).execute(q)
+    items = [
+        {
+            "principal_id": row.principal_id,
+            "display_name": row.display_name,
+            "total_capital": float(row.total_capital),
+            "available_capital": float(row.available_capital),
+            "allocated_capital": float(row.total_capital - row.available_capital),
+            "active_accounts": row.active_accounts,
+        }
+        for row in rows
+    ]
+    return api_ok({"items": items, "count": len(items)})
+
+
+@router.post("/capital/{principal_id}/grant")
+async def admin_grant_capital(
+    request: Request,
+    principal_id: int,
+    body: AdminGrantCapitalBody,
+    admin: _AdminWriteDep,
+):
+    """给用户本金池充值（后续也用于「用户没本金找管理员申请」）。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        pool, transfer = await AdminGrantCapital(repo).execute(
+            principal_id=principal_id,
+            amount=body.amount,
+            admin_id=admin.user.id,
+            note=body.note,
+        )
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.capital.grant",
+                subject_type="principal",
+                subject_id=str(principal_id),
+                result="success",
+                detail={
+                    "amount": str(transfer.amount),
+                    "note": body.note,
+                    "available_capital": str(pool.available_capital),
+                },
+            ),
+        )
+        await repo.commit()
+    return api_ok(
+        {
+            "principal_id": principal_id,
+            "total_capital": float(pool.total_capital),
+            "available_capital": float(pool.available_capital),
+            "transfer_id": transfer.id,
+        }
+    )

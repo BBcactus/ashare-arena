@@ -111,6 +111,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 38 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>` |
 | 39 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
 | 40 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
+| 41 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；分配/转出前先看 |
+| 42 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；池不够或单账户超 100w 拒绝 |
+| 43 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出） |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 
@@ -118,7 +121,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 七、工具总数与分组
 
-- **交易 6** + **行情 6** + **分析 8** + **唤醒 4** + **比赛 7** + **身份 1** + **策略 8** = **40 个**。
+- **交易 6** + **行情 6** + **分析 8** + **唤醒 4** + **比赛 7** + **身份 1** + **策略 8** + **资金池 3** = **43 个**。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。
