@@ -548,6 +548,9 @@ export interface AdminAuditRow {
   trace_id: string | null;
   detail: Record<string, unknown>;
   created_at: string | null;
+  /** HTTP 请求来源；定时任务/事件重放/历史行为为 null。 */
+  client_ip: string | null;
+  user_agent: string | null;
 }
 
 export function listAdminAgentPage(params: {
@@ -800,6 +803,91 @@ export function listAdminAudit(query: AdminAuditQuery = {}) {
     search.set(key, String(value));
   }
   return adminRequest<AdminAuditPage>("GET", `/admin/audit?${search.toString()}`);
+}
+
+/** trace 视图里的事件行：只保留复盘要看的字段（无 dedupe_key 这类内部键）。 */
+export interface AdminAuditTraceEvent {
+  id: number;
+  type: string;
+  severity: number;
+  subject_type: string | null;
+  subject_id: string | null;
+  origin: string | null;
+  payload: Record<string, unknown>;
+  as_of: string | null;
+  created_at: string | null;
+}
+
+export interface AdminAuditTraceSummary {
+  audit_count: number;
+  event_count: number;
+  /** 按首次出现顺序去重，读起来就是这条链路的动作编排。 */
+  actions: string[];
+  first_at: string | null;
+  last_at: string | null;
+  duration_ms: number;
+  /** 审计超 500 / 事件超 200 时为 true（只保留最早的一段）。 */
+  truncated: boolean;
+}
+
+export interface AdminAuditTrace {
+  trace_id: string;
+  audit: AdminAuditRow[];
+  events: AdminAuditTraceEvent[];
+  summary: AdminAuditTraceSummary;
+}
+
+/** 一条业务链路：审计 + 事件都按 id 升序（业务先后）。审计为空才 404。 */
+export function getAdminAuditTrace(traceId: string) {
+  return adminRequest<AdminAuditTrace>(
+    "GET",
+    `/admin/audit/trace/${encodeURIComponent(traceId)}`
+  );
+}
+
+export type AdminAuditExportFormat = "csv" | "jsonl";
+
+/**
+ * 按当前检索条件导出（流式下载，不经 JSON envelope）。
+ *
+ * 走 `fetch` 而不是 `window.open`：400（超 5 万行 / 参数不合法）也要能把后端的
+ * 人话错误显示出来，直接开新窗口只会得到一页 JSON。
+ */
+export async function downloadAdminAudit(
+  query: AdminAuditQuery,
+  format: AdminAuditExportFormat
+): Promise<{ blob: Blob; filename: string }> {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (key === "page" || key === "page_size") continue;
+    if (value === undefined || value === null || value === "") continue;
+    search.set(key, String(value));
+  }
+  search.set("format", format);
+
+  const response = await fetch(
+    `${API_PREFIX}/admin/audit/export?${search.toString()}`,
+    {
+      method: "GET",
+      credentials: "include",
+      headers: CSRF_HEADERS,
+    }
+  );
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as
+      | Envelope<unknown>
+      | null;
+    throw new AdminApiError(
+      payload?.message || `导出失败：HTTP ${response.status}`,
+      response.status
+    );
+  }
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const filename = /filename="?([^";]+)"?/.exec(disposition)?.[1];
+  return {
+    blob: await response.blob(),
+    filename: filename ?? `audit.${format}`,
+  };
 }
 
 /* ---------------- 配置中心（/admin/config） ---------------- */

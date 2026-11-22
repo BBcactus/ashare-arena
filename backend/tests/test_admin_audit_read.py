@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -18,9 +19,10 @@ from app.core.config import settings
 from app.identity.api import admin_deps
 from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
 from app.shared.audit.store import list_audit_page
+from app.shared.events.domain.models import EventRecord
 from app.shared.kernel.errors import DomainError, Forbidden, Unauthorized
 from app.system.api import admin_audit_routes
-from app.system.api.admin_audit_routes import admin_list_audit
+from app.system.api.admin_audit_routes import admin_audit_trace, admin_list_audit
 
 SINCE = datetime(2026, 11, 1, 1, 30, tzinfo=UTC)
 
@@ -62,6 +64,8 @@ def _row(audit_id: int) -> SimpleNamespace:
         result="success",
         detail={"enabled": True, "reason": "事故演练"},
         created_at=datetime(2026, 11, 20, 2, 0, tzinfo=UTC),
+        client_ip="10.0.0.9",
+        user_agent="Mozilla/5.0",
     )
 
 
@@ -260,12 +264,123 @@ async def test_audit_read_denies_role_without_permission(monkeypatch: pytest.Mon
 
 
 def test_audit_router_is_read_only_and_permission_guarded():
-    """审计端点只有 GET 一条，且挂着 `audit:log:read`——加 PUT/DELETE 就是破坏 append-only。"""
+    """审计端点只有三条 GET 且各自挂着权限点——加 PUT/DELETE 就是破坏 append-only。"""
     routes = admin_audit_routes.router.routes
 
-    assert [route.path for route in routes] == ["/api/v1/admin/audit"]
-    assert [sorted(route.methods) for route in routes] == [["GET"]]
+    assert [route.path for route in routes] == [
+        "/api/v1/admin/audit",
+        "/api/v1/admin/audit/trace/{trace_id}",
+        "/api/v1/admin/audit/export",
+    ]
+    assert [sorted(route.methods) for route in routes] == [["GET"]] * 3
     permissions = {
-        getattr(dep.call, "permission", None) for dep in routes[0].dependant.dependencies
+        getattr(dep.call, "permission", None)
+        for route in routes
+        for dep in route.dependant.dependencies
     }
-    assert permissions - {None} == {"audit:log:read"}
+    # 检索与 trace 视图同权（都是「看」），导出单独授权（把数据搬出系统）
+    assert permissions - {None} == {"audit:log:read", "audit:log:export"}
+    assert [
+        getattr(dep.call, "permission", None)
+        for route in routes
+        for dep in route.dependant.dependencies
+        if getattr(dep.call, "permission", None)
+    ] == ["audit:log:read", "audit:log:read", "audit:log:export"]
+
+
+# ---- trace 视图（`GET /admin/audit/trace/{trace_id}`）---------------------
+
+
+class FakeEventStore:
+    """`SqlEventStore.list_events_by_trace` 的替身：trace 视图只用到这一个方法。"""
+
+    events: ClassVar[list] = []
+
+    def __init__(self, session) -> None:
+        self.session = session
+
+    async def list_events_by_trace(self, trace_id: str, limit: int = 100) -> list:
+        return list(FakeEventStore.events[:limit])
+
+
+def _event(event_id: int, minute: int, second: int) -> EventRecord:
+    return EventRecord(
+        id=event_id,
+        type="order.placed",
+        severity=2,
+        subject_type="order",
+        subject_id="o-1",
+        payload={"code": "600519"},
+        dedupe_key=f"k-{event_id}",
+        origin="agent:1",
+        trace_id="trace-1",
+        as_of=datetime(2026, 11, 20, 2, minute, second, tzinfo=UTC),
+        created_at=datetime(2026, 11, 20, 2, minute, second, tzinfo=UTC),
+    )
+
+
+def _audit_row(audit_id: int, action: str, second: int) -> SimpleNamespace:
+    row = _row(audit_id)
+    row.action = action
+    row.created_at = datetime(2026, 11, 20, 2, 0, second, tzinfo=UTC)
+    return row
+
+
+async def test_trace_view_is_ascending_with_summary(monkeypatch: pytest.MonkeyPatch):
+    """一条链路按 id 升序（业务先后），summary 的计数/动作/时长对得上。"""
+    rows = [
+        _audit_row(1, "order.place", 0),
+        _audit_row(2, "risk.check", 10),
+        _audit_row(3, "match.fill", 40),
+    ]
+    FakeEventStore.events = [_event(7, 0, 20), _event(8, 0, 30)]
+    monkeypatch.setattr(admin_audit_routes, "SqlEventStore", FakeEventStore)
+
+    body = await admin_audit_trace(None, FakeSession(rows=rows), "trace-1")
+
+    data = body["data"]
+    assert [item["id"] for item in data["audit"]] == [1, 2, 3]
+    assert [item["id"] for item in data["events"]] == [7, 8]
+    assert data["summary"] == {
+        "audit_count": 3,
+        "event_count": 2,
+        "actions": ["order.place", "risk.check", "match.fill"],
+        "first_at": "2026-11-20T02:00:00+00:00",
+        "last_at": "2026-11-20T02:00:40+00:00",
+        "duration_ms": 40_000,
+        "truncated": False,
+    }
+
+
+async def test_trace_view_without_audit_is_404(monkeypatch: pytest.MonkeyPatch):
+    FakeEventStore.events = []
+    monkeypatch.setattr(admin_audit_routes, "SqlEventStore", FakeEventStore)
+
+    with pytest.raises(DomainError) as exc:
+        await admin_audit_trace(None, FakeSession(rows=[]), "trace-x")
+
+    assert exc.value.code == "audit.trace_not_found"
+    assert exc.value.http_status == 404
+
+
+async def test_trace_view_without_events_is_200(monkeypatch: pytest.MonkeyPatch):
+    """没有对应事件是常态（不是每条审计都发事件），不能报 404。"""
+    FakeEventStore.events = []
+    monkeypatch.setattr(admin_audit_routes, "SqlEventStore", FakeEventStore)
+
+    body = await admin_audit_trace(None, FakeSession(rows=[_row(1)]), "trace-1")
+
+    assert body["data"]["events"] == []
+    assert body["data"]["summary"]["event_count"] == 0
+
+
+async def test_trace_view_marks_truncation(monkeypatch: pytest.MonkeyPatch):
+    rows = [_audit_row(i, "order.place", i) for i in range(1, 4)]
+    FakeEventStore.events = []
+    monkeypatch.setattr(admin_audit_routes, "SqlEventStore", FakeEventStore)
+    monkeypatch.setattr(admin_audit_routes, "TRACE_AUDIT_LIMIT", 2)
+
+    body = await admin_audit_trace(None, FakeSession(rows=rows), "trace-1")
+
+    assert body["data"]["summary"]["audit_count"] == 2
+    assert body["data"]["summary"]["truncated"] is True

@@ -260,18 +260,22 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.7 审计日志（audit）
 
-> **已落地（2026-11-22，只读检索）**：`/admin/audit` 页面 + `GET /api/v1/admin/audit`（`backend/app/system/api/admin_audit_routes.py` + `frontend/src/pages/admin/AdminAuditPage.tsx`）。读 `audit:log:read`，**不新增权限点、不新增迁移**（理由见 §四）。服务端真分页：`total` 与数据页同一条 where，`page` 越界收敛到最后一页。下面标「下一片」的还没做。
+> **已落地（2026-11-22，只读检索 + trace 视图 + 导出 + 来源 IP）**：`/admin/audit` 页面 + `GET /api/v1/admin/audit`、`GET /api/v1/admin/audit/trace/{trace_id}`、`GET /api/v1/admin/audit/export`（`backend/app/system/api/admin_audit_routes.py` + `frontend/src/pages/admin/AdminAuditPage.tsx` / `AdminAuditTraceSheet.tsx`）。检索与 trace 读 `audit:log:read`；导出读 `audit:log:export`（本片唯一新增权限点，由迁移 `20261203_audit_client` 授予 `operator` / `super_admin`）。服务端真分页：`total` 与数据页同一条 where，`page` 越界收敛到最后一页。
 
 | 功能 | 说明 | 现状 |
 |---|---|---|
 | 检索 | `action`（精确）/ `actor_type` / `actor_id` / `subject_type` / `subject_id` / `trace_id` / `result` / `since` / `until`，服务端分页（默认 50 条/页，上限 200） | ✅ |
-| 详情 | 行内展开 `detail` jsonb 原文 + 结果 + trace | ✅（**没有** IP/UA：`audit_log` 没这两列，要看得先加列并迁移） |
-| trace 视图 | 按 `trace_id` 聚合一条业务链路上的全部事件与审计 | ❌ 下一片（现在只能在检索框里按 `trace_id` 精确过滤） |
-| 导出 | CSV / JSONL，异步导出任务（大结果集不阻塞请求） | ❌ 下一片 |
+| 详情 | 行内展开 `detail` jsonb 原文 + 结果 + trace + **来源（`client_ip` · `user_agent`）** | ✅ |
+| trace 视图 | `GET /admin/audit/trace/{trace_id}`：按 `trace_id` 聚合一条业务链路上的全部审计与事件（各按 id 升序），`summary` 给 `audit_count` / `event_count` / `actions` / `first_at` / `last_at` / `duration_ms` / `truncated` | ✅ 行内 trace 可点开抽屉看时间线 |
+| 导出 | `GET /admin/audit/export?format=csv\|jsonl`，同步流式（`StreamingResponse`），硬上限 **50 000 行**，超出回 400 `audit.export_too_large`（`detail: {matched, limit}`，先缩时间范围） | ✅ |
 
-- **append-only**：后台**没有删除/修改入口**，只有查询与导出。检索端点只有一条 `GET`，`backend/tests/test_admin_audit_read.py` 会红着拦住新加的写方法。
+- **append-only**：后台**没有删除/修改入口**，只有查询与导出。检索端点只有 `GET`，`backend/tests/test_admin_audit_read.py` 会红着拦住新加的写方法。
+- **trace 视图的上限与 404 口径**：审计最多 500 条、事件最多 200 条，超了 `summary.truncated=true` 而不是静默截断；`audit` 为空才 404 `audit.trace_not_found`，`events` 为空是正常情况（不是每条审计都有对应事件），回 200 且 `event_count=0`。事件查询走 `event.trace_id`（本片给该列补了 `ix_event_trace_id`）。
+- **导出为什么是同步流式而不是异步任务**：异步导出要引入「任务表 + worker + 结果存储 + 下载链接」，是另一个子系统；审计表在本项目规模下（落地时真库 850 行）同步流式足够，50 000 行硬上限把内存与耗时都框住了。
+- **CSV 注入防护**：单元格以 `=` `+` `-` `@` 开头时前面加 `'`（OWASP 建议）——`actor_id` 与 `detail` 里有用户可控字段，导出的 CSV 被 Excel 打开会执行公式。CSV 带 UTF-8 BOM、`detail` 用 `json.dumps(ensure_ascii=False)` 塞一格（`csv` 模块负责引号转义）；`created_at` 一律北京时间 ISO（`Asia/Shanghai`）。
+- **来源 IP/UA 的信任边界**：`X-Forwarded-For` 只在 `TRUST_PROXY_HEADERS=true` 时才取最左一项，默认 `false`（否则任何客户端都能自报 IP 冒充别人）。没有请求上下文的审计（定时任务、事件重放、测试）两列为 `NULL`——`record()` 从 contextvar 兜底取，取不到不报错。
 - **过滤值是枚举**：`actor_type` ∈ owner/agent/system/admin、`result` ∈ success/rejected/failed，非法值回 **400** `audit.invalid_filter`（不给 200 空列表——拼错一个字母就悄悄查空，是审计查询最坏的失败模式）；`since`/`until` 收 ISO 时间，不带时区按上海墙上时间换算成 UTC。
-- 前端改任一过滤条件自动回到第 1 页；行点击/再点收起详情面板。
+- 前端改任一过滤条件自动回到第 1 页；行点击/再点收起详情面板；trace_id 点开抽屉（不新开路由），导出按钮按当前检索条件下载，无 `audit:log:export` 的角色不显示该按钮。
 - 管理员的每个写操作必须落 `actor_type='admin'`、`actor_id=admin_user.id`。
 
 ### 3.8 任务管理（system）
@@ -432,7 +436,8 @@ POST /api/v1/admin/auth/login  {username, password}
 | 方法 | 路径 | 权限 |
 |---|---|---|
 | GET | `/admin/audit?action=&actor_type=&actor_id=&subject_type=&subject_id=&trace_id=&result=&since=&until=&page=&page_size=` | `audit:log:read` |
-| POST | `/admin/audit/export` | `audit:log:export` |
+| GET | `/admin/audit/trace/{trace_id}` | `audit:log:read` |
+| GET | `/admin/audit/export?format=csv\|jsonl&<同上过滤参数>` | `audit:log:export` |
 | GET | `/admin/admins` | 列表 + 角色清单（`super_admin`） |
 | POST | `/admin/admins` | 新建（密码可空自动生成，`super_admin`） |
 | PUT | `/admin/admins/{id}` | 改显示名 / 角色 / 启停用（`super_admin`） |
@@ -447,7 +452,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 - 理由一：`audit:log:read` 早已在 §1.3 声明、迁移 `20261120_b7c1d2e3f4a5_admin_auth` 授予 `analyst` / `operator`，语义就是「看审计」——新增一个同义点位等于把同一件事拆成两个词。
 - 理由二：新增权限点必须走迁移（角色授权表要插行），而这条端点**只读**，拿不到任何写能力；为一个纯读端点加迁移，收益是零、后续角色对齐的成本是持续的。参考同一切片里的 `/admin/risk/status`：risk 域没有 `*:read`，读也复用 `risk:param:write`，同一个取舍。
-- 代价：`audit:log:export` 与 `audit:log:read` 会分家（导出是另一片，且导出=把审计数据搬出系统，值得单独授权）。谁拿到 `audit:log:read` 就能看全部审计行（含 `detail` 里的下单金额、账户号），所以这个点只给「分析 + 运维」两类角色，不给仅看事件的 viewer。
+- 代价：`audit:log:export` 与 `audit:log:read` 会分家——导出=把审计数据搬出系统，值得单独授权。2026-11-22 落地导出时该点仍没有种子（迁移 `20261120_b7c1d2e3f4a5_admin_auth` 只种了 `audit:log:read`），故新增迁移 `20261203_audit_client` 把 `audit:log:export` 授予 `operator` / `super_admin`（`super_admin` 本有 `*`，显式插入是为了角色清单可读、且不依赖通配口径）；`analyst` / `viewer` 仍只有 `read`。谁拿到 `audit:log:read` 就能看全部审计行（含 `detail` 里的下单金额、账户号），所以这个点只给「分析 + 运维」两类角色，不给仅看事件的 viewer。
 
 ## 五、数据模型（新增表）
 
@@ -512,7 +517,7 @@ admin_session(
 | F | 管理员账号管理、导出、trace 视图 | A、B |
 
 > 每个切片完成后跑 typecheck + 迁移 + 审计落库验证；D 切片必须补交易规则对拍（`testing.md`）。
-> 切片 F 进度（2026-11-22）：管理员账号管理已落地（§3.9）；审计导出与 trace 视图未做。
+> 切片 F 进度（2026-11-22）：管理员账号管理已落地（§3.9）；审计 trace 视图、导出与来源 IP/UA 已落地（§3.7）。
 
 ## 九、与既有文档的关系
 

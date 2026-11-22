@@ -64,6 +64,11 @@ from app.marketdata.infrastructure.quote_snapshot_repository import (
 )
 from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+from app.shared.audit.context import (
+    client_meta_from_request,
+    reset_client_meta,
+    set_client_meta,
+)
 from app.shared.events.api.admin_events_routes import router as admin_events_router
 from app.shared.events.api.routes import router as events_router
 from app.shared.events.application.wake import (
@@ -404,6 +409,24 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _audit_client_middleware(request: Request, call_next):
+    """把客户端 IP/UA 灌进 contextvar，供 `shared.audit.record()` 兜底写入。
+
+    最后注册 = 最外层：异常路径也会走到 `finally`，不会把上一次请求的 IP 泄漏给
+    同一 worker 上的下一个请求。`reset(token)` 而不是 `set(ClientMeta())`——
+    token 精确恢复上一层上下文（子任务里也有正确的「之前的值」）。
+    """
+    meta = client_meta_from_request(
+        request, trust_proxy_headers=settings.trust_proxy_headers
+    )
+    token = set_client_meta(ip=meta.ip, user_agent=meta.user_agent)
+    try:
+        return await call_next(request)
+    finally:
+        reset_client_meta(token)
 
 
 @app.exception_handler(DomainError)

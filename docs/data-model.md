@@ -451,7 +451,7 @@ subject_id      text
 payload         jsonb
 dedupe_key      text UNIQUE -- 幂等去重
 origin          text        -- rule | agent:{id} | human | scheduler
-trace_id        text
+trace_id        text        -- 索引 ix_event_trace_id（后台 trace 视图按它聚合，20261203 补）
 as_of           timestamptz -- 事实时点
 created_at      timestamptz
 ```
@@ -1063,6 +1063,8 @@ subject_id      text
 trace_id        text
 result          text        -- success/rejected/failed（与 backend/CLAUDE.md §10 统一；rejected=风控拒单，failed=执行出错）
 detail          jsonb
+client_ip       text NULL   -- HTTP 请求来源 IP（TRUST_PROXY_HEADERS 时才信 XFF）；定时任务/事件重放为 NULL
+user_agent      text NULL   -- User-Agent，截断 512 字符
 created_at      timestamptz
 ```
 

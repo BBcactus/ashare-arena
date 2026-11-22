@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     api_token: str = ""
     cors_origins: str = "http://localhost:5173"
     rate_limit_per_min: int = 120
+    # 审计 client_ip 是否信 `X-Forwarded-For`：默认**不信**——这个头谁都能自带，
+    # 信了等于允许伪造 IP；只有确实跑在 nginx/SLB 后面（由它覆写该头）才置 True
+    trust_proxy_headers: bool = False
 
     # 数据源网络（东财边缘钉 IP，见 app/shared/net/edge.py）
     em_edge_enabled: bool = True

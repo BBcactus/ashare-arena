@@ -8,19 +8,26 @@ ORM 定义在 `app.shared.infra.models.AuditLog`（横切表，与 `config` 同�
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy import ColumnElement, and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.shared.audit.context import current_client_meta
 from app.shared.audit.records import AuditRecord
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, clamp, page_meta
 
 
 async def record(session: AsyncSession, entry: AuditRecord) -> AuditLog:
-    """落一条审计（不 commit，随调用方事务一起提交）。"""
+    """落一条审计（不 commit，随调用方事务一起提交）。
+
+    调用方（几十处）都不带 `Request`，所以客户端 IP/UA 从请求上下文兜底：
+    显式传了的优先，没传的取中间件灌进来的值，都没有就落 NULL。
+    """
+    meta = current_client_meta()
     row = AuditLog(
         actor_type=entry.actor_type,
         actor_id=entry.actor_id,
@@ -30,6 +37,8 @@ async def record(session: AsyncSession, entry: AuditRecord) -> AuditLog:
         trace_id=entry.trace_id,
         result=entry.result,
         detail=dict(entry.detail),
+        client_ip=entry.client_ip or meta.ip,
+        user_agent=entry.user_agent or meta.user_agent,
     )
     session.add(row)
     await session.flush()
@@ -50,8 +59,9 @@ def audit_where(
 ) -> ColumnElement[bool] | None:
     """把查询维度拼成一条 where；一个维度都没给就返回 `None`（全表）。
 
-    `list_audit` 与 `list_audit_page` 共用它，count 与数据页因此必然同一条件
-    （两份 where 各自拼一次是分页 `total` 与实际行数对不上的经典来源）。
+    `list_audit` / `list_audit_page` / `count_audit` / `iter_audit_rows` 共用它，
+    count 与数据页因此必然同一条件（两份 where 各自拼一次是分页 `total` 与实际行数
+    对不上的经典来源，也是导出「命中数」与实际下发不一致的来源）。
     """
     conditions: list[ColumnElement[bool]] = []
     if action:
@@ -75,7 +85,8 @@ def audit_where(
     return and_(*conditions) if conditions else None
 
 
-def _row_dict(row: AuditLog) -> dict[str, Any]:
+def audit_row_dict(row: AuditLog) -> dict[str, Any]:
+    """一条审计的对外形状（检索页 / trace 视图 / 导出共用，别各自复制一份）。"""
     return {
         "id": row.id,
         "actor_type": row.actor_type,
@@ -87,6 +98,9 @@ def _row_dict(row: AuditLog) -> dict[str, Any]:
         "result": row.result,
         "detail": row.detail,
         "created_at": row.created_at.isoformat() if row.created_at else None,
+        # 历史行没有这两列的值 → None（不是空串：前端要能区分「不知道」和「空」）
+        "client_ip": row.client_ip,
+        "user_agent": row.user_agent,
     }
 
 
@@ -118,7 +132,7 @@ async def list_audit(
     if where is not None:
         stmt = stmt.where(where)
     rows = (await session.execute(stmt.limit(limit))).scalars()
-    return [_row_dict(r) for r in rows]
+    return [audit_row_dict(r) for r in rows]
 
 
 async def list_audit_page(
@@ -162,5 +176,99 @@ async def list_audit_page(
     meta = page_meta(safe_page, safe_size, total)
     offset = (meta["page"] - 1) * safe_size
     rows = (await session.execute(rows_stmt.offset(offset).limit(safe_size))).scalars()
-    return {"items": [_row_dict(r) for r in rows], **meta}
+    return {"items": [audit_row_dict(r) for r in rows], **meta}
+
+
+async def count_audit(
+    session: AsyncSession,
+    *,
+    action: str | None = None,
+    actor_type: str | None = None,
+    actor_id: str | None = None,
+    subject_type: str | None = None,
+    subject_id: str | None = None,
+    trace_id: str | None = None,
+    result: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> int:
+    """同一套维度的命中条数（导出前判上限用，`audit_where` 保证口径与列表一致）。"""
+    where = audit_where(
+        action=action,
+        actor_type=actor_type,
+        actor_id=actor_id,
+        subject_type=subject_type,
+        subject_id=subject_id,
+        trace_id=trace_id,
+        result=result,
+        since=since,
+        until=until,
+    )
+    stmt = select(func.count()).select_from(AuditLog)
+    if where is not None:
+        stmt = stmt.where(where)
+    return int(await session.scalar(stmt) or 0)
+
+
+async def list_audit_by_trace(
+    session: AsyncSession, trace_id: str, *, limit: int = 500
+) -> tuple[list[dict[str, Any]], bool]:
+    """一条链路上的全部审计，**按 id 升序**（时间正序＝业务先后）。
+
+    多取一条判截断：调用方不用再跑一次 count，`truncated` 也不会因为并发插入而不准。
+    """
+    stmt = (
+        select(AuditLog)
+        .where(AuditLog.trace_id == trace_id)
+        .order_by(AuditLog.id.asc())
+        .limit(limit + 1)
+    )
+    rows = list((await session.execute(stmt)).scalars())
+    truncated = len(rows) > limit
+    return [audit_row_dict(r) for r in rows[:limit]], truncated
+
+
+async def iter_audit_rows(
+    session: AsyncSession,
+    *,
+    batch_size: int = 1000,
+    action: str | None = None,
+    actor_type: str | None = None,
+    actor_id: str | None = None,
+    subject_type: str | None = None,
+    subject_id: str | None = None,
+    trace_id: str | None = None,
+    result: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """导出用流式读：按主键 keyset 分批（`id > last_id`），内存只压一个批次。
+
+    不用 OFFSET：导出可能跨几万行，深分页每批都要重扫前面所有行。
+    """
+    where = audit_where(
+        action=action,
+        actor_type=actor_type,
+        actor_id=actor_id,
+        subject_type=subject_type,
+        subject_id=subject_id,
+        trace_id=trace_id,
+        result=result,
+        since=since,
+        until=until,
+    )
+    last_id = 0
+    while True:
+        stmt = select(AuditLog).where(AuditLog.id > last_id)
+        if where is not None:
+            stmt = stmt.where(where)
+        stmt = stmt.order_by(AuditLog.id.asc()).limit(batch_size)
+        rows = list((await session.execute(stmt)).scalars())
+        if not rows:
+            return
+        for row in rows:
+            yield audit_row_dict(row)
+        if len(rows) < batch_size:
+            return
+        last_id = rows[-1].id
 

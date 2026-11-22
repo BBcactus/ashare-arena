@@ -39,6 +39,10 @@ class AuditLog(Base):
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    # 客户端指纹：只有 HTTP 请求产生的审计才有；定时任务/事件重放为 NULL（历史行也为 NULL）。
+    # 不建索引——不按 IP 检索，真要查走 `detail` 或时间窗。
+    client_ip: Mapped[str | None] = mapped_column(TEXT)
+    user_agent: Mapped[str | None] = mapped_column(TEXT)
 
 
 class ConfigEntry(Base):

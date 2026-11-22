@@ -15,3 +15,6 @@ class AuditRecord:
     subject_id: str | None = None
     trace_id: str | None = None
     detail: dict[str, Any] = field(default_factory=dict)
+    # 调用方没传就从请求上下文兜底（`shared.audit.context`），内部任务则为 None
+    client_ip: str | None = None
+    user_agent: str | None = None

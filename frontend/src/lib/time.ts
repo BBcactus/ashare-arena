@@ -20,6 +20,14 @@ const DATE_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
   hourCycle: "h23",
 });
 
+const CLOCK_MS_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: BEIJING_TIME_ZONE,
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
 interface BeijingParts {
   year: string;
   month: string;
@@ -77,4 +85,26 @@ export function formatBeijingDate(
   const parts = beijingParts(iso);
   if (!parts) return fallback;
   return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+/**
+ * ISO 时间 → 北京时间 `HH:mm:ss.SSS`（trace 时间线用：同一秒内的先后靠毫秒区分）。
+ *
+ * 单独一个 formatter，而不是在 `formatBeijingTime` 里加选项：没有毫秒需求的地方
+ * 不该被这个更长的格式污染。
+ */
+export function formatBeijingClockMs(
+  iso: string | null | undefined,
+  fallback = "-"
+): string {
+  if (!iso) return fallback;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return fallback;
+  const parts: Record<string, string> = {};
+  for (const part of CLOCK_MS_FORMATTER.formatToParts(date)) {
+    if (part.type !== "literal") parts[part.type] = part.value;
+  }
+  // 毫秒与时区无关，直接取 Date 的分量；时分秒才需要 Intl 换算
+  const millis = String(date.getMilliseconds()).padStart(3, "0");
+  return `${parts.hour}:${parts.minute}:${parts.second}.${millis}`;
 }

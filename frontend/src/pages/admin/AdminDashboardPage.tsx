@@ -87,14 +87,14 @@ const SLICES = [
   {
     key: "F",
     title: "账号与策略",
-    detail: "管理员账号 / 龙头识别打分卡（候选池）/ Role·Playbook 管理",
+    detail:
+      "管理员账号 / 审计 trace·导出·来源 IP / 龙头识别打分卡（候选池）/ Role·Playbook 管理",
     done: true,
   },
   {
     key: "—",
     title: "待建设",
-    detail:
-      "审计 trace/导出/IP+UA · watch 自选 · listener 运维化 · 行情遗留与 CI · 优化项",
+    detail: "watch 自选 · listener 运维化 · 行情遗留与 CI · 优化项",
     done: false,
   },
 ];

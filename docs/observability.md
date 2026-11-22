@@ -68,10 +68,13 @@ code_anchor: [backend/app/shared/observability, backend/app/shared/audit]
 | trace_id | uuid | 关联链路 |
 | result | enum | `success` / `rejected` / `failed` |
 | detail | jsonb | 参数、before/after、风控命中项 |
+| client_ip | text **NULL** | 发起请求的客户端 IP（`X-Forwarded-For` 最左项，仅 `TRUST_PROXY_HEADERS=true` 时采信；否则 `request.client.host`）。无 HTTP 请求的审计（定时任务 / 事件重放 / 测试）为 `NULL` |
+| user_agent | text **NULL** | `User-Agent` 头，截断 512 字符（UA 可以很长，别让审计表被塞爆） |
 | source | text | 接入来源（MCP / REST / 系统） |
 
 - **写入点**：所有「改变状态」的操作——下单、撤单、改计划、订阅/退订、创建事件、报名/退赛、apikey 签发、配对。**纯读操作不记审计**（但记日志 + metrics）。
 - **写入方式**：`shared/audit` 提供 `record()`，交易/身份等领域的关键操作点显式调用；MCP 工具入口统一拦截写操作兜底。
+- **client_ip / user_agent 的来路**：`record()` 被几十处调用且都没有 `Request`，所以由 `main.py` 最外层的 HTTP 中间件把 `ClientMeta` 灌进 contextvar（`shared/audit/context.py`），`record()` 在调用方没显式传值时兜底读取——**签名不变，取不到就写 `NULL`、不报错**。两列不建索引（不按 IP 检索；真要查走 `detail`）。
 - **不可篡改**：表无 update/delete 权限；比赛期间全保留，赛后归档。
 - **用途**：交易大赛违规判定、agent 行为分析、事故回溯、合规审计。
 

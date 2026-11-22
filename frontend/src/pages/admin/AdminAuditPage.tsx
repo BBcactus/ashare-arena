@@ -1,5 +1,6 @@
 import { Fragment, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Download, Globe } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -9,6 +10,12 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -21,12 +28,18 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import {
+  adminMeQueryOptions,
+  downloadAdminAudit,
   listAdminAudit,
+  type AdminAuditExportFormat,
   type AdminAuditQuery,
   type AdminAuditRow,
 } from "@/lib/admin-api";
+import { saveBlob } from "@/lib/download";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
+
+import { AdminAuditTraceSheet } from "./AdminAuditTraceSheet";
 
 const ACTOR_TYPES = [
   { value: "", label: "全部" },
@@ -75,6 +88,16 @@ export function AdminAuditPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const [traceId, setTraceId] = useState<string | null>(null);
+  const [exporting, setExporting] = useState<AdminAuditExportFormat | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const me = useQuery(adminMeQueryOptions);
+  const canExport = Boolean(
+    me.data &&
+      (me.data.permissions.includes("*") ||
+        me.data.permissions.includes("audit:log:export"))
+  );
 
   const update = (patch: Partial<Filters>) => {
     setFilters((prev) => ({ ...prev, ...patch }));
@@ -96,6 +119,19 @@ export function AdminAuditPage() {
     queryFn: () => listAdminAudit(query),
     placeholderData: (prev) => prev,
   });
+
+  const exportAudit = async (format: AdminAuditExportFormat) => {
+    setExporting(format);
+    setExportError(null);
+    try {
+      const { blob, filename } = await downloadAdminAudit(query, format);
+      saveBlob(blob, filename);
+    } catch (error) {
+      setExportError((error as Error).message);
+    } finally {
+      setExporting(null);
+    }
+  };
 
   const items = audit.data?.items ?? [];
   const filtered =
@@ -152,7 +188,29 @@ export function AdminAuditPage() {
             重置
           </Button>
         ) : null}
+        {canExport ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button size="sm" variant="outline" className="ml-auto" disabled={exporting !== null}>
+                <Download className="size-3.5" />
+                {exporting ? "导出中" : "导出"}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => void exportAudit("csv")}>
+                CSV（Excel）
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => void exportAudit("jsonl")}>
+                JSONL
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
       </div>
+
+      {exportError ? (
+        <p className="text-xs text-destructive">{exportError}</p>
+      ) : null}
 
       <Card>
         <CardHeader className="pb-2">
@@ -220,13 +278,41 @@ export function AdminAuditPage() {
                         <ResultBadge result={row.result} />
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground">
-                        {row.trace_id?.slice(0, 12) ?? "—"}
+                        {row.trace_id ? (
+                          <Button
+                            variant="link"
+                            size="sm"
+                            className="h-auto p-0 font-mono text-xs"
+                            title={row.trace_id}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setTraceId(row.trace_id);
+                            }}
+                          >
+                            {row.trace_id.slice(0, 12)}
+                          </Button>
+                        ) : (
+                          "—"
+                        )}
                       </TableCell>
                     </TableRow>
                     {expanded === row.id ? (
                       <TableRow>
                         <TableCell colSpan={6} className="bg-muted/40">
-                          <pre className="max-h-64 overflow-auto text-[11px] leading-relaxed">
+                          <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                            <Globe className="size-3" />
+                            <span className="font-mono">
+                              {row.client_ip ?? "—"}
+                            </span>
+                            <span>·</span>
+                            <span
+                              className="max-w-[32rem] truncate"
+                              title={row.user_agent ?? undefined}
+                            >
+                              {row.user_agent ?? "—"}
+                            </span>
+                          </div>
+                          <pre className="mt-1 max-h-64 overflow-auto text-[11px] leading-relaxed">
                             {JSON.stringify(row.detail, null, 2)}
                           </pre>
                         </TableCell>
@@ -256,6 +342,11 @@ export function AdminAuditPage() {
           ) : null}
         </CardContent>
       </Card>
+
+      <AdminAuditTraceSheet
+        traceId={traceId}
+        onClose={() => setTraceId(null)}
+      />
     </div>
   );
 }
