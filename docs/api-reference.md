@@ -125,6 +125,7 @@ code_anchor: [backend/app]
 | GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ 涨停身份 + 龙虎榜身份 |
 | GET | `/market/limit-up-pool?date=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值 |
 | GET | `/market/limit-up-ladder?date=` | 连板天梯（按 board_count 聚合，含 max_days） |
+| GET | `/market/limit-up/dates?limit=90` | 可用交易日（倒序，最新在前；取 `emotion_daily.trade_date`，给涨停页日期切换器） |
 | GET | `/market/broken-board-pool?date=` | 炸板池（炸板次数/首次封板时间） |
 | GET | `/market/limit-down-pool?date=` | 跌停池（含连续跌停天数） |
 | GET | `/market/sprint-pool` | 强势股池（涨幅 ≥7%，**不可回查历史**） |

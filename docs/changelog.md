@@ -12,6 +12,13 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：涨停页按天查看历史（2026-11-22）
+
+- 断链：四个池子接口早就吃 `trade_date`，但前端永远不传，涨停页只能看最新一天；日期选择器还缺一份「哪些交易日有完整数据」的清单。
+- 后端：`application/board_history.py` 新增 `GetLimitUpDates(repo_scope)`，走 `list_emotion(days)` 的 `trade_date`（`emotion_daily` 与三池同节奏落库），反转为倒序、`limit` 夹在 1–365；空库返回空列表 + `notes=["emotion_daily.empty"]`，不拿自然日兜底。容器挂 `get_limit_up_dates`，路由 `GET /market/limit-up/dates?limit=90`。
+- 前端：`useLimitUpLadder/useEmotion/useBrokenBoardPool/useLimitDownPool` 加可选 `tradeDate`，queryKey 用 `tradeDate ?? "latest"` 分段（`useLimitUpLadder()` 无参调用方不受影响，仍与行情页共享最新日缓存）；新增 `useLimitUpDates(limit)`。`LimitUpPage` 日期走 URL `?date=`（空 = 最新），原生 date 输入 + 前后交易日 + 「最新」，上下限取接口首尾；历史日三池全带 `trade_date`，`useSprintPool` 仍取当日并标注「强势股仅展示当日实时，无历史」且不显示家数（不与历史口径混排）；历史日一律显示「已定格」（后端 `resolve_trade_date` 对历史日已返回 `is_final=True`，前端再兜一层），空态给「该日无数据」不清页。
+- 验证：`pytest` 759 passed、ruff 干净、`tsc -b` + `npm run build` 通过、`check_docs.py` 0 error 0 warning。
+
 ### ✅ 已落地：`start-dev.ps1` 启动前自动执行数据库迁移（2026-11-22）
 
 - 断链：开发库 `alembic_version` 落后代码时启动照常成功，新字段缺列要等到请求才炸（`GET /api/v1/watchlist` 因 `watch_item.conditions` 不存在 500）。

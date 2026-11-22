@@ -202,6 +202,12 @@ export interface LadderFact {
   notes: string[];
 }
 
+/** 可用交易日（倒序，最新在前）：涨停页日期切换器用。 */
+export interface LimitUpDatesFact {
+  dates: string[];
+  count: number;
+}
+
 export interface ZtPoolFact {
   pagination?: PaginationMeta;
   trade_date: string;

@@ -113,6 +113,35 @@ class GetBoardHistory:
         )
 
 
+# 日期选择器的回看上限：emotion_daily 与三池同节奏落库，取它的 trade_date 即
+# 「有完整数据的交易日」，不另造交易日表；上限只防一次拉太多行。
+LIMIT_UP_DATES_DEFAULT = 90
+LIMIT_UP_DATES_MAX = 365
+
+
+class GetLimitUpDates:
+    """可用交易日（倒序，最新在前）：给涨停页的日期切换器用。
+
+    `list_emotion` 是升序（旧→新），这里倒过来给前端；空库返回空列表 + gap note，
+    不拿自然日兜底（没有数据的日期不能让用户以为能看）。
+    """
+
+    def __init__(self, repo_scope: RepoScope) -> None:
+        self._repo_scope = repo_scope
+
+    async def execute(self, *, limit: int = LIMIT_UP_DATES_DEFAULT) -> ToolResult:
+        size = min(max(limit, 1), LIMIT_UP_DATES_MAX)
+        async with self._repo_scope() as repo:
+            rows = await repo.list_emotion(days=size)  # type: ignore[attr-defined]
+        dates = [str(row["trade_date"]) for row in reversed(rows)]
+        return ToolResult.ok_result(
+            {"dates": dates, "count": len(dates)},
+            as_of=now_utc(),
+            evidence="emotion_daily.trade_date",
+            notes=[] if dates else ["emotion_daily.empty"],
+        )
+
+
 class GetSealDay:
     """封单走势：当日 4 个时点的封单家数/总额/平均封单比 + 最新时点前 5 名。"""
 

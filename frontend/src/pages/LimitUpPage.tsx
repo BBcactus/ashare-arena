@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { ArrowLeft } from "lucide-react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { ArrowLeft, ChevronLeft, ChevronRight } from "lucide-react";
 
 import { FactorPanel, LimitUpBoard } from "@/components/market/limit-up-board";
 import { Badge } from "@/components/ui/badge";
@@ -12,6 +12,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -22,7 +23,14 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import type { LadderStockItem, PoolFact } from "@/lib/types";
-import { useBrokenBoardPool, useEmotion, useLimitDownPool, useLimitUpLadder, useSprintPool } from "@/lib/queries";
+import {
+  useBrokenBoardPool,
+  useEmotion,
+  useLimitDownPool,
+  useLimitUpDates,
+  useLimitUpLadder,
+  useSprintPool,
+} from "@/lib/queries";
 import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -34,6 +42,22 @@ const POOL_TABS: { key: PoolKey; label: string }[] = [
   { key: "dt", label: "跌停池" },
   { key: "sprint", label: "强势股" },
 ];
+
+/** 上海时区的今天（YYYY-MM-DD），避免用浏览器本地时区跨天错位。 */
+function todayCN(): string {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });
+}
+
+/** 在本地正午做日期加减，避开时区/夏令时导致的前后一天错位。 */
+function shiftDay(iso: string, delta: number): string {
+  const [year, month, day] = iso.split("-").map(Number);
+  const base = new Date(year, month - 1, day, 12, 0, 0);
+  base.setDate(base.getDate() + delta);
+  const yyyy = base.getFullYear();
+  const mm = String(base.getMonth() + 1).padStart(2, "0");
+  const dd = String(base.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
 
 function PoolList({
   data,
@@ -94,19 +118,53 @@ function PoolList({
 
 /**
  * 涨停独立页（照龙头战法 Ladder 页）：
- * 头部情绪 pill → 池子切换 → 左「连板天梯卡片流」+ 右「涨停因素面板」；其他池子走紧凑列表。
+ * 头部情绪 pill + 日期切换 → 池子切换 → 左「连板天梯卡片流」+ 右「涨停因素面板」；其他池子走紧凑列表。
+ * 日期走 URL `?date=`（空 = 最新交易日），可选区间由 `/market/limit-up/dates` 给出。
  */
 export function LimitUpPage() {
   const [pool, setPool] = useState<PoolKey>("zt");
   const [selected, setSelected] = useState<LadderStockItem | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const ladder = useLimitUpLadder();
-  const emotion = useEmotion();
-  const broken = useBrokenBoardPool();
-  const limitDown = useLimitDownPool();
+  const dateParam = searchParams.get("date") ?? "";
+
+  function selectDate(next: string) {
+    const params = new URLSearchParams(searchParams);
+    if (next) params.set("date", next);
+    else params.delete("date");
+    setSearchParams(params, { replace: true });
+  }
+
+  const ladder = useLimitUpLadder(dateParam || undefined);
+  const emotion = useEmotion(dateParam || undefined);
+  const broken = useBrokenBoardPool(dateParam || undefined);
+  const limitDown = useLimitDownPool(dateParam || undefined);
   const sprint = useSprintPool();
 
   const fact = ladder.data?.fact ?? null;
+  const emotionFact = emotion.data?.fact ?? null;
+
+  const datesQuery = useLimitUpDates();
+  // 倒序：dates[0] 最新、末位最早。当日 emotion_daily 可能还没落库（盘中），
+  // 所以切换器的当前值优先取接口返回的 trade_date，别让控件和页面上的日期对不上。
+  const dates = datesQuery.data?.fact?.dates ?? [];
+  const storedLatest = dates[0] ?? "";
+  const earliest = dates[dates.length - 1] ?? "";
+  const activeDate = dateParam || fact?.trade_date || storedLatest || todayCN();
+  const upperDate =
+    fact?.trade_date && fact.trade_date > storedLatest ? fact.trade_date : storedLatest;
+  const dateIndex = dates.indexOf(activeDate);
+  const prevDate =
+    dateIndex >= 0 ? (dates[dateIndex + 1] ?? "") : shiftDay(activeDate, -1);
+  const nextDate =
+    dateIndex >= 0 ? (dates[dateIndex - 1] ?? "") : shiftDay(activeDate, 1);
+  const canPrev = Boolean(prevDate) && (!earliest || prevDate >= earliest);
+  const canNext = Boolean(nextDate) && (!upperDate || nextDate <= upperDate);
+
+  // 切日期时清空选中，交给下面的 effect 重新挑新一天的最高板
+  useEffect(() => {
+    setSelected(null);
+  }, [dateParam]);
 
   // 默认选中梯队最高板的第一只，右侧因素面板不留空白
   useEffect(() => {
@@ -114,28 +172,74 @@ export function LimitUpPage() {
     const first = fact?.ladder?.[0]?.stocks?.[0];
     if (first?.code) setSelected(first as unknown as LadderStockItem);
   }, [fact?.ladder, selected]);
-  const emotionFact = emotion.data?.fact ?? null;
   const counts: Record<PoolKey, number | null> = {
     zt: emotionFact?.zt_count ?? fact?.count ?? null,
     zb: emotionFact?.zb_count ?? null,
     dt: emotionFact?.dt_count ?? null,
-    sprint: sprint.data?.fact?.count ?? null,
+    // 强势股是盘中实时，看历史日时不给数字，免得和历史口径混在一起
+    sprint: dateParam ? null : (sprint.data?.fact?.count ?? null),
   };
+  // 历史日一律定格（收盘后即最终）；最新日仍以后端口径为准
+  const isFinal =
+    Boolean(fact?.is_final) ||
+    Boolean(dateParam && upperDate && dateParam < upperDate);
+  const noData = Boolean(dateParam) && !ladder.isLoading && !fact;
 
   return (
     <div className="space-y-4">
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
-          <div>
+          <div className="min-w-0 space-y-2">
             <CardTitle className="flex items-center gap-2">
               涨停全景
-              {fact?.is_final ? <Badge variant="secondary">已定格</Badge> : null}
+              {isFinal ? <Badge variant="secondary">已定格</Badge> : null}
             </CardTitle>
             <CardDescription>
               {fact?.trade_date ?? "-"} · 涨停 {counts.zt ?? "-"} 家 · 炸板{" "}
               {counts.zb ?? "-"} · 跌停 {counts.dt ?? "-"} · 最高 {fact?.max_days ?? "-"} 板
               {emotionFact ? ` · 情绪 ${emotionFact.sentiment}` : ""}
             </CardDescription>
+            <div className="flex flex-wrap items-center gap-1">
+              <Button
+                variant="outline"
+                size="icon"
+                className="size-7"
+                aria-label="前一交易日"
+                disabled={!canPrev}
+                onClick={() => selectDate(prevDate)}
+              >
+                <ChevronLeft className="size-4" />
+              </Button>
+              <Input
+                type="date"
+                className="h-7 w-36 text-xs"
+                aria-label="交易日"
+                value={activeDate}
+                min={earliest || undefined}
+                max={upperDate || undefined}
+                onChange={(event) => selectDate(event.target.value)}
+              />
+              <Button
+                variant="outline"
+                size="icon"
+                className="size-7"
+                aria-label="后一交易日"
+                disabled={!canNext}
+                onClick={() => selectDate(nextDate)}
+              >
+                <ChevronRight className="size-4" />
+              </Button>
+              {dateParam ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => selectDate("")}
+                >
+                  最新
+                </Button>
+              ) : null}
+            </div>
           </div>
           <Button variant="outline" size="sm" asChild>
             <Link to="/market">
@@ -161,6 +265,12 @@ export function LimitUpPage() {
             ))}
           </div>
 
+          {noData ? (
+            <p className="rounded-md border border-dashed px-3 py-2 text-xs text-muted-foreground">
+              {dateParam} 无数据（非交易日或未采集），可换其它交易日
+            </p>
+          ) : null}
+
           {pool === "zt" ? (
             <div className="grid min-h-[520px] gap-3 lg:grid-cols-[minmax(0,1fr)_360px]">
               <LimitUpBoard
@@ -176,7 +286,7 @@ export function LimitUpPage() {
             <PoolList
               data={broken.data?.fact ?? null}
               isLoading={broken.isLoading}
-              empty="今日暂无炸板"
+              empty={dateParam ? "该日无炸板" : "今日暂无炸板"}
               extraLabel="炸板次数"
               extraValue={(row) => `${row.open_times ?? row.break_count ?? 0} 次`}
             />
@@ -185,19 +295,24 @@ export function LimitUpPage() {
             <PoolList
               data={limitDown.data?.fact ?? null}
               isLoading={limitDown.isLoading}
-              empty="今日暂无跌停"
+              empty={dateParam ? "该日无跌停" : "今日暂无跌停"}
               extraLabel="连续跌停"
               extraValue={(row) => `${row.days ?? row.limit_days ?? 1} 天`}
             />
           ) : null}
           {pool === "sprint" ? (
-            <PoolList
-              data={sprint.data?.fact ?? null}
-              isLoading={sprint.isLoading}
-              empty="今日暂无强势股"
-              extraLabel="换手率"
-              extraValue={(row) => formatRatioPct(row.turnover_pct, 2)}
-            />
+            <div className="space-y-2">
+              {dateParam ? (
+                <p className="text-xs text-muted-foreground">强势股仅展示当日实时，无历史</p>
+              ) : null}
+              <PoolList
+                data={sprint.data?.fact ?? null}
+                isLoading={sprint.isLoading}
+                empty="今日暂无强势股"
+                extraLabel="换手率"
+                extraValue={(row) => formatRatioPct(row.turnover_pct, 2)}
+              />
+            </div>
           ) : null}
         </CardContent>
       </Card>

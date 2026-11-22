@@ -14,6 +14,7 @@ from app.marketdata.application.board_history import (
     GetAuction,
     GetAuctionBoard,
     GetBoardHistory,
+    GetLimitUpDates,
     GetNews,
     GetNewsStats,
     GetSealDay,
@@ -244,6 +245,7 @@ class MarketDataContainer:
             calendar=self.calendar,
         )
         self.get_board_history = GetBoardHistory(market_repo_scope)
+        self.get_limit_up_dates = GetLimitUpDates(market_repo_scope)
         self.get_seal_day = GetSealDay(market_repo_scope)
         self.get_sector_water = GetSectorWater(market_repo_scope)
         self.get_sector_board = GetSectorBoard(market_repo_scope)

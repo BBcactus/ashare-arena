@@ -18,6 +18,7 @@ import type {
   KlineFact,
   StockProfileFact,
   LadderFact,
+  LimitUpDatesFact,
   LhbDatesFact,
   LhbDetailRow,
   LhbProfilesFact,
@@ -126,21 +127,28 @@ export function useLimitUpPool(page = 1, pageSize = 50) {
   });
 }
 
-/** 炸板池：10s 刷新。 */
-export function useBrokenBoardPool() {
+/** 炸板池：10s 刷新。`tradeDate` 省略=最新交易日。 */
+export function useBrokenBoardPool(tradeDate?: string) {
   return useQuery({
-    queryKey: ["market", "broken-board-pool"],
+    queryKey: ["market", "broken-board-pool", tradeDate ?? "latest"],
     queryFn: () =>
-      apiGet<ToolResult<PoolFact>>("/market/broken-board-pool", { page_size: 200 }),
+      apiGet<ToolResult<PoolFact>>(
+        "/market/broken-board-pool",
+        { page_size: 200, trade_date: tradeDate || undefined }
+      ),
     refetchInterval: 10000,
   });
 }
 
-/** 跌停池：10s 刷新。 */
-export function useLimitDownPool() {
+/** 跌停池：10s 刷新。`tradeDate` 省略=最新交易日。 */
+export function useLimitDownPool(tradeDate?: string) {
   return useQuery({
-    queryKey: ["market", "limit-down-pool"],
-    queryFn: () => apiGet<ToolResult<PoolFact>>("/market/limit-down-pool", { page_size: 200 }),
+    queryKey: ["market", "limit-down-pool", tradeDate ?? "latest"],
+    queryFn: () =>
+      apiGet<ToolResult<PoolFact>>(
+        "/market/limit-down-pool",
+        { page_size: 200, trade_date: tradeDate || undefined }
+      ),
     refetchInterval: 10000,
   });
 }
@@ -186,13 +194,26 @@ export function useAuctionBoard(
   });
 }
 
-/** 连板天梯：10s 刷新。 */
-export function useLimitUpLadder() {
+/** 连板天梯：10s 刷新。`tradeDate` 省略=最新交易日。 */
+export function useLimitUpLadder(tradeDate?: string) {
   return useQuery({
-    queryKey: ["market", "limit-up-ladder"],
+    queryKey: ["market", "limit-up-ladder", tradeDate ?? "latest"],
     queryFn: () =>
-      apiGet<ToolResult<LadderFact>>("/market/limit-up-ladder", undefined),
+      apiGet<ToolResult<LadderFact>>(
+        "/market/limit-up-ladder",
+        tradeDate ? { trade_date: tradeDate } : undefined
+      ),
     refetchInterval: 10000,
+  });
+}
+
+/** 可用交易日（倒序，最新在前）：涨停页日期切换器的上下限。 */
+export function useLimitUpDates(limit = 90) {
+  return useQuery({
+    queryKey: ["market", "limit-up-dates", limit],
+    queryFn: () =>
+      apiGet<ToolResult<LimitUpDatesFact>>("/market/limit-up/dates", { limit }),
+    staleTime: 60_000,
   });
 }
 
@@ -343,10 +364,14 @@ export function useBoardHistory(days = 30) {
   });
 }
 
-export function useEmotion() {
+export function useEmotion(tradeDate?: string) {
   return useQuery({
-    queryKey: ["market", "emotion"],
-    queryFn: () => apiGet<ToolResult<EmotionFact>>("/market/emotion"),
+    queryKey: ["market", "emotion", tradeDate ?? "latest"],
+    queryFn: () =>
+      apiGet<ToolResult<EmotionFact>>(
+        "/market/emotion",
+        tradeDate ? { trade_date: tradeDate } : undefined
+      ),
     refetchInterval: 3000,
     staleTime: 3000,
   });

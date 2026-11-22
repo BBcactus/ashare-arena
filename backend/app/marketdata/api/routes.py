@@ -27,6 +27,7 @@ RankingCountQuery = Annotated[int, Query(ge=1, le=500)]
 PageQuery = Annotated[int, Query(ge=1)]
 PageSizeQuery = Annotated[int, Query(ge=1, le=200)]
 RankingDirectionQuery = Annotated[str, Query(pattern="^(asc|desc)$")]
+LimitUpDatesQuery = Annotated[int, Query(ge=1, le=365)]
 
 
 def _container(request: Request) -> MarketDataContainer:
@@ -105,6 +106,13 @@ async def get_limit_up_pool(
 @router.get("/limit-up-ladder")
 async def get_limit_up_ladder(request: Request, trade_date: DateQuery = None):
     result = await _container(request).get_limit_up_ladder.execute(trade_date)
+    return api_ok(result.to_dict())
+
+
+@router.get("/limit-up/dates")
+async def get_limit_up_dates(request: Request, limit: LimitUpDatesQuery = 90):
+    """可用交易日（倒序，最新在前）：涨停页日期切换器用，默认回看 90 天。"""
+    result = await _container(request).get_limit_up_dates.execute(limit=limit)
     return api_ok(result.to_dict())
 
 
