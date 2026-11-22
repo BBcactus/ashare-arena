@@ -1,0 +1,170 @@
+"""通知模板：`render(kind, payload) -> (title, body)`。
+
+模板是**后端的事**：怎么措辞、放哪些字段，都在这里定死，前端只负责排版。
+`docs/notification.md` §6.2 是文案基准——改这里之前先改文档。
+
+两条约定：
+
+1. **未知 kind 不崩**：兜底成 `title=kind` + `body=json.dumps(payload)`，并在 payload 里
+   打 `_unrendered: true`。新模板还没上、事件先到了的时候，至少人能看见原始载荷。
+2. **缺字段写「暂无」不补 0**（`docs/notification.md` §七）。事件载荷本来就不全
+   （比如 `contest.eliminated` 只有 `reason`，没有最终权益），模板不替上游编数字。
+
+P2 合并窗口未实现：同一类 P2 通知目前一条事件一条站内信，只靠 `dedupe_key`
+唯一索引挡住重复事件；按时间窗合并成「N 条类似消息」需要额外状态机，留给后续切片。
+"""
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from decimal import Decimal
+from typing import Any
+
+from app.notification.domain.models import NotificationKind
+
+# 事件类型 → 通知模板。**白名单写死，不用前缀通配**：
+# `risk.*` 会把行情资讯之类的 P2 事件也捞进来，收件箱会被淹。
+NOTIFY_EVENT_TYPES: dict[str, str] = {
+    "risk.stop_loss": NotificationKind.RISK_ALERT,
+    "risk.take_profit": NotificationKind.RISK_ALERT,
+    "risk.daily_loss_limit": NotificationKind.RISK_ALERT,
+    "risk.anomaly_pause": NotificationKind.ANOMALY,
+    "contest.eliminated": NotificationKind.BUST,
+    "contest.finished": NotificationKind.CONTEST,
+}
+
+# 风控事件的规则名（payload.rule 优先，异常暂停自带的规则名更具体）
+_RISK_RULES: dict[str, str] = {
+    "risk.stop_loss": "止损线",
+    "risk.take_profit": "止盈线",
+    "risk.daily_loss_limit": "日亏损熔断",
+    "risk.anomaly_pause": "异常下单暂停",
+}
+
+_MISSING = "暂无"
+
+
+def _text(value: Any) -> str:
+    """载荷里的数字可能是 str（`Decimal` 转出来的），统一压成紧凑文本。"""
+    if value is None or value == "":
+        return _MISSING
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, Decimal):
+        return format(value.normalize(), "f")
+    return str(value)
+
+
+def _pct(value: Any) -> str:
+    """`0.0321` / `"0.0321"` → `+3.21%`；非数字原样返回，绝不猜。"""
+    try:
+        pct = Decimal(str(value)) * 100
+    except (ArithmeticError, TypeError, ValueError):
+        return _text(value)
+    sign = "+" if pct >= 0 else ""
+    return f"{sign}{pct:.2f}%"
+
+
+def _agent_name(payload: dict[str, Any]) -> str:
+    name = payload.get("agent_name")
+    if name:
+        return str(name)
+    agent_id = payload.get("agent_id")
+    return f"agent#{agent_id}" if agent_id is not None else "agent"
+
+
+def _event_code(payload: dict[str, Any]) -> str:
+    """标题括号里的稳定代码 = 事件类型（`risk.stop_loss` / `contest.eliminated`）。
+
+    不用载荷里的 `code`：`risk.stop_loss` 的 `code` 是**股票代码**，名字撞车但语义不同。
+    """
+    return str(payload.get("event_type") or "notification")
+
+
+def _risk_alert(payload: dict[str, Any]) -> tuple[str, str]:
+    event_type = str(payload.get("event_type") or "")
+    rule = str(payload.get("rule") or _RISK_RULES.get(event_type, "风控规则"))
+    title = f"[风控] {_agent_name(payload)} 触发 {rule}（{_event_code(payload)}）"
+
+    lines: list[str] = []
+    if payload.get("loss_pct") is not None:
+        lines.append(
+            f"触发值：当日亏损 {_pct(payload['loss_pct'])}，阈值 {_pct(payload.get('limit_pct'))}"
+        )
+    elif payload.get("count") is not None:
+        lines.append(
+            f"触发值：{_text(payload['count'])} / 阈值 {_text(payload.get('threshold'))}"
+        )
+    elif payload.get("return_pct") is not None:
+        lines.append(
+            f"触发值：{_text(payload.get('code'))} 收益率 {_pct(payload['return_pct'])}"
+            f"（成本 {_text(payload.get('cost_price'))} → 现价 {_text(payload.get('price'))}）"
+        )
+    if payload.get("equity") is not None:
+        lines.append(
+            f"影响：账户权益 {_text(payload.get('equity'))}"
+            f"（日初 {_text(payload.get('day_start_equity'))}）"
+        )
+    lines.append(f"处置：{payload.get('hint') or '按 mandate 处理；止损止盈是提醒，不会自动砍仓'}")
+    return title, "\n".join(lines)
+
+
+def _bust(payload: dict[str, Any]) -> tuple[str, str]:
+    title = f"[爆仓] {_agent_name(payload)} 比赛账户出局"
+    lines = [
+        f"最终权益：{_text(payload.get('equity'))}",
+        f"最大回撤：{_text(payload.get('max_drawdown'))}",
+        f"出局原因：{_text(payload.get('reason'))}",
+        f"赛制：{_text(payload.get('contest_name') or payload.get('contest_id'))}",
+    ]
+    return title, "\n".join(lines)
+
+
+def _contest(payload: dict[str, Any]) -> tuple[str, str]:
+    label = payload.get("contest_name") or (
+        f"比赛 #{payload['contest_id']}" if payload.get("contest_id") is not None else "比赛"
+    )
+    # 结算事件报的是结果，不是榜单；文案跟着载荷走，不硬套「排行榜更新」
+    settled = payload.get("rank_change") is None and payload.get("paid") is not None
+    title = f"[赛况] {label} {'已结算' if settled else '排行榜更新'}"
+    lines = [
+        f"排名变化：{_text(payload.get('rank_change'))}",
+        f"昨日收益：{_pct(payload['day_return_pct']) if payload.get('day_return_pct') is not None else _MISSING}",
+        f"累计收益：{_pct(payload['return_pct']) if payload.get('return_pct') is not None else _MISSING}",
+    ]
+    if settled:
+        lines.append(
+            f"参赛 / 淘汰：{_text(payload.get('paid'))} / {_text(payload.get('eliminated'))}"
+            f"，奖池 {_text(payload.get('prize_pool'))}"
+        )
+    return title, "\n".join(lines)
+
+
+def _anomaly(payload: dict[str, Any]) -> tuple[str, str]:
+    component = str(payload.get("component") or "风控")
+    severity = payload.get("severity_label") or payload.get("event_severity")
+    title = f"[异常] {component} {severity if severity is not None else _MISSING}"
+    lines = [
+        f"现象：{_text(payload.get('phenomenon') or payload.get('rule'))}",
+        f"影响面：{_text(payload.get('impact') or payload.get('account_id'))}",
+        f"已自动处置：{payload.get('auto_action') or '当日买入暂停，卖出与撤单照常'}",
+        f"需人工：{payload.get('hint') or '确认后解除，否则次日自动失效'}",
+    ]
+    return title, "\n".join(lines)
+
+
+_RENDERERS: dict[str, Callable[[dict[str, Any]], tuple[str, str]]] = {
+    NotificationKind.RISK_ALERT.value: _risk_alert,
+    NotificationKind.BUST.value: _bust,
+    NotificationKind.CONTEST.value: _contest,
+    NotificationKind.ANOMALY.value: _anomaly,
+}
+
+
+def render(kind: str, payload: dict[str, Any]) -> tuple[str, str]:
+    """渲染 `(title, body)`；未知 kind 兜底并把 `_unrendered` 写回 payload。"""
+    renderer = _RENDERERS.get(kind)
+    if renderer is None:
+        payload["_unrendered"] = True
+        return kind, json.dumps(payload, ensure_ascii=False, default=str)
+    return renderer(payload)

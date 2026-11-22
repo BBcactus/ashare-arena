@@ -64,6 +64,10 @@ from app.marketdata.infrastructure.quote_snapshot_repository import (
 )
 from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+from app.notification.api.routes import router as notification_router
+
+# 通知分发钩子在模块 import 时注册到事件中枢（见 notification/application/dispatch.py）
+from app.notification.application import dispatch as _notification_dispatch  # noqa: F401
 from app.shared.audit.context import (
     client_meta_from_request,
     reset_client_meta,
@@ -479,6 +483,9 @@ app.include_router(admin_datasource_router)
 app.include_router(admin_events_router)
 # 后台任务管理（任务列表 + 立即执行/暂停恢复 + 执行历史），见 docs/admin-console.md §3.8
 app.include_router(admin_tasks_router)
+# 人侧通知（站内信）：铃铛 / 通知中心，见 docs/notification.md §五。
+# import 本模块即把「事件 → 站内信」的钩子挂到事件中枢上（dispatch.py 末尾注册）。
+app.include_router(notification_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
 app.mount("/mcp", mcp_app)
 

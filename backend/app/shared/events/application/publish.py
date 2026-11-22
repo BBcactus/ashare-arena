@@ -6,10 +6,15 @@
 3. **订阅匹配**：`wake_policy.on` 精确 / `market.*` 通配 + `where` 条件过滤；
 4. **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent（防自激）；
 5. **注意力预算**：超每日唤醒配额只投 P0，P1/P2 丢弃（防刷屏）。
+
+另外给「事件落库后」留了一个旁路钩子（`register_event_hook`）：站内信这类辅助链路
+在**同事务、独立 SAVEPOINT** 里跑，失败只回滚它自己，不影响事件提交。
+钩子由各域自己注册（`app/notification/application/dispatch.py`），事件中枢只认协议。
 """
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 
@@ -24,6 +29,7 @@ from app.shared.events.domain.matching import (
     match_subscription,
 )
 from app.shared.events.domain.models import (
+    EventRecord,
     NewEvent,
     PublishReceipt,
 )
@@ -32,10 +38,27 @@ from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.time import CN_TZ, now_utc
 
 # 回灌防护窗口在 `domain/matching.py`（重放共用同一口径），这里保留可导入的名字。
-__all__ = ["DEFAULT_MAX_WAKES_PER_DAY", "REFLOW_GUARD_SECONDS", "PublishEvent"]
+__all__ = ["DEFAULT_MAX_WAKES_PER_DAY", "REFLOW_GUARD_SECONDS", "PublishEvent", "register_event_hook"]
 
 # 默认每日唤醒预算（`agent-cycle-and-arena.md` §5 注意力预算）
 DEFAULT_MAX_WAKES_PER_DAY = 100
+
+# 事件落库后的旁路钩子（(store, event) -> None）。辅助链路必须自己兜异常：
+# 事件中枢是核心链路，一个通知失败不能让整条业务链回滚。
+EventHook = Callable[[EventStorePort, EventRecord], Awaitable[None]]
+
+_event_hooks: list[EventHook] = []
+
+
+def register_event_hook(hook: EventHook) -> None:
+    """注册旁路钩子；重复注册同一函数是空操作（import 多次也安全）。"""
+    if hook not in _event_hooks:
+        _event_hooks.append(hook)
+
+
+async def _run_hooks(store: EventStorePort, event: EventRecord) -> None:
+    for hook in tuple(_event_hooks):
+        await hook(store, event)
 
 
 def _day_start(moment: datetime) -> datetime:
@@ -88,6 +111,9 @@ class PublishEvent:
             if commit:
                 await self.store.commit()
             return PublishReceipt(event=record, created=False, woken_agents=[], skipped_agents=[])
+
+        # 旁路（站内信等）：在提交之前、独立 savepoint 里跑，失败只回滚它自己
+        await _run_hooks(self.store, record)
 
         policies = await self.store.list_policies()
         woken: list[int] = []

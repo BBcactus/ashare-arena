@@ -60,6 +60,18 @@ code_anchor: [backend/app]
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
 
+### 用户通道（通知 / 站内信）
+
+> 人侧通知（`notification.md` §五）：平台写给 owner 的消息。走用户会话，不加权限点；
+> 别人的通知 id 与不存在的 id 表现一致（**404 `notification.not_found`**），不泄露存在性。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/my/notifications?unread_only=&kind=&page=&page_size=` | 我的站内信，`id` 倒序扁平分页：`{items[], total, page, page_size, total_pages}`（`page` 越界收敛到最后一页）。`unread_only=true` 只看未读；`kind` ∈ `risk_alert`/`bust`/`contest`/`anomaly`。`items[]` 每项 `{id, kind, severity, severity_label, channel, title, body, payload, event_id, read_at, created_at}`，`read_at=null` 即未读 |
+| GET | `/my/notifications/unread-count` | `{total, by_severity: {"0": 2, "1": 8, "2": 0}}`——三个严重度都给，0 表示确实没有；前端铃铛有 P0 未读时红点用 `destructive` |
+| POST | `/my/notifications/{id}/read` | 单条已读，返回 `{id, read_at}`。**幂等**：已读再点返回原 `read_at`，不报错 |
+| POST | `/my/notifications/read-all` | 全部已读，返回 `{updated}`；只影响自己的行 |
+
 ### 用户通道（群聊，S5 + chat-ui P0）
 
 一个房间 = 房主 + 自己名下的若干 agent；消息不会流进单聊的 `agent_conversation`。

@@ -92,6 +92,12 @@ const SLICES = [
     done: true,
   },
   {
+    key: "G",
+    title: "通知通道",
+    detail: "站内信 ✅ / 邮件短信待做",
+    done: true,
+  },
+  {
     key: "—",
     title: "待建设",
     detail: "watch 自选 · listener 运维化 · 行情遗留与 CI · 优化项",

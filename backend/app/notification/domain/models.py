@@ -1,0 +1,96 @@
+"""通知（人侧站内信）领域模型。
+
+一条 `Notification` = 平台发给某个 owner 的一条消息；已经渲染好标题与正文，
+前端不再二次拼装（模板变更属于后端的事，见 `infrastructure/templates.py`）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+from app.shared.events.domain.models import Severity
+
+# severity 与事件中枢同源：0=P0 / 1=P1 / 2=P2，不新造第二套口径
+__all__ = [
+    "SEVERITY_LABELS",
+    "AgentContact",
+    "Channel",
+    "Notification",
+    "NotificationKind",
+    "Severity",
+]
+
+SEVERITY_LABELS: dict[int, str] = {
+    int(Severity.P0): "P0",
+    int(Severity.P1): "P1",
+    int(Severity.P2): "P2",
+}
+
+
+class NotificationKind(StrEnum):
+    """模板类型（`docs/notification.md` §6.2 四类，不多不少）。"""
+
+    RISK_ALERT = "risk_alert"
+    BUST = "bust"
+    CONTEST = "contest"
+    ANOMALY = "anomaly"
+
+
+class Channel(StrEnum):
+    """投递通道。邮件 / 短信是后续切片，表结构已经留好位置。"""
+
+    INBOX = "inbox"
+    EMAIL = "email"
+    SMS = "sms"
+
+
+@dataclass(frozen=True, slots=True)
+class AgentContact:
+    """分发时需要的 agent 归属信息（只读投影，不是 agent 领域的实体）。
+
+    `owner_user_id` 为空 = 这个 agent 没有主人（真库里有），分发时跳过、不报错。
+    """
+
+    agent_id: int
+    name: str
+    owner_user_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class Notification:
+    """一条站内信。`id` 为 `None` 表示还没落库。"""
+
+    recipient_user_id: int
+    kind: str
+    severity: int
+    title: str
+    body: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    channel: str = Channel.INBOX
+    event_id: int | None = None
+    dedupe_key: str | None = None
+    read_at: datetime | None = None
+    created_at: datetime | None = None
+    id: int | None = None
+
+    @property
+    def is_read(self) -> bool:
+        return self.read_at is not None
+
+    def to_fact(self) -> dict[str, Any]:
+        """对外形态（REST / 前端）：时间统一 ISO，未读就是 `read_at=null`。"""
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "severity": int(self.severity),
+            "severity_label": SEVERITY_LABELS.get(int(self.severity), "P2"),
+            "channel": self.channel,
+            "title": self.title,
+            "body": self.body,
+            "payload": self.payload,
+            "event_id": self.event_id,
+            "read_at": self.read_at.isoformat() if self.read_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }

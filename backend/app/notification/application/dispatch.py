@@ -1,0 +1,130 @@
+"""事件 → 站内信分发（`docs/notification.md` §五）。
+
+挂在事件中枢的发布路径上：事件落库之后、提交之前，**同事务**插一条站内信。
+
+三条铁律：
+
+1. **辅助链路不能拖垮核心链路**：整个分发包在 `session.begin_nested()`（SAVEPOINT）里，
+   失败只回滚这一个 savepoint，事件照常提交。日志必须带 `exc_info=True`，否则线上查不到原因。
+2. **白名单**：只有 `templates.NOTIFY_EVENT_TYPES` 里的事件才通知，不做前缀通配。
+3. **收件人是 owner**：`agent.owner_user_id`（→ `user_account.id`）；没有 owner 的 agent
+   （真库里有）直接跳过，不报错。
+
+关于「谁的事件」：白名单里的风控事件有两种主体——
+`risk.daily_loss_limit` / `risk.anomaly_pause` 的 `subject_type="agent"`；
+`risk.stop_loss` / `risk.take_profit` 是 `subject_type="position"`（按持仓逐条报），
+`contest.eliminated` 是 `subject_type="contest"`。所以不能只认 `subject_type=="agent"`：
+先取载荷里的 `agent_id`，再退回主体 id，最后按 `account_id` 反查账户归属的 agent。
+反查不到（无主账户）就跳过——宁可少发一条，也不发给错的人。
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.notification.domain.models import SEVERITY_LABELS, Notification
+from app.notification.domain.ports import NotificationPort
+from app.notification.infrastructure.repository import SqlNotificationRepository
+from app.notification.infrastructure.templates import NOTIFY_EVENT_TYPES, render
+from app.shared.events.application.publish import register_event_hook
+from app.shared.events.domain.models import EventRecord
+
+logger = logging.getLogger(__name__)
+
+
+def _positive_int(value: Any) -> int | None:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+async def _agent_id_for(
+    repo: NotificationPort, event: EventRecord
+) -> int | None:
+    """事件 → 涉及的 agent id；判定不出来返回 `None`。"""
+    payload = event.payload or {}
+    # 1) 载荷里的 agent_id 是权威值（`subject_id` 在主体不是 agent 时不是 agent id）
+    agent_id = _positive_int(payload.get("agent_id"))
+    if agent_id is not None:
+        return agent_id
+    # 2) 主体就是 agent
+    if event.subject_type == "agent":
+        agent_id = _positive_int(event.subject_id)
+        if agent_id is not None:
+            return agent_id
+    # 3) 按账户反查（持仓级风控事件只带 account_id）
+    account_id = _positive_int(payload.get("account_id"))
+    if account_id is not None:
+        return await repo.agent_id_for_account(account_id)
+    return None
+
+
+async def notify_owner(
+    session: AsyncSession,
+    event: EventRecord,
+    *,
+    repo: NotificationPort | None = None,
+) -> Notification | None:
+    """把一条事件渲染成站内信插库；不需要通知时返回 `None`（不抛错）。
+
+    `repo` 只为测试注入；生产走 `SqlNotificationRepository(session)`。
+    """
+    kind = NOTIFY_EVENT_TYPES.get(event.type)
+    if kind is None:
+        return None
+    repo = repo or SqlNotificationRepository(session)
+
+    agent_id = await _agent_id_for(repo, event)
+    if agent_id is None:
+        return None
+    contact = await repo.agent_contact(agent_id)
+    if contact is None or contact.owner_user_id is None:
+        # 没主人（`agent=2 awu` 这种）：跳过，不报错
+        return None
+
+    payload = dict(event.payload or {})
+    payload["agent_id"] = agent_id
+    payload["agent_name"] = contact.name
+    payload["event_type"] = event.type
+    payload["event_id"] = event.id
+    payload["event_severity"] = int(event.severity)
+    payload["severity_label"] = SEVERITY_LABELS.get(int(event.severity), "P2")
+    title, body = render(kind, payload)
+
+    return await repo.add(
+        Notification(
+            recipient_user_id=contact.owner_user_id,
+            kind=kind,
+            severity=int(event.severity),
+            title=title,
+            body=body,
+            payload=payload,
+            event_id=event.id,
+            dedupe_key=event.dedupe_key,
+        )
+    )
+
+
+async def dispatch_on_event(store: Any, event: EventRecord) -> None:
+    """事件中枢的旁路钩子：savepoint 隔离，失败只记日志。"""
+    session = getattr(store, "session", None)
+    if session is None or not hasattr(session, "begin_nested"):
+        return
+    try:
+        async with session.begin_nested():
+            await notify_owner(session, event)
+    except Exception:
+        logger.warning(
+            "notification dispatch failed for event %s", event.id, exc_info=True
+        )
+
+
+# 事件中枢不依赖本域（shared 是最底层），注册方向反过来：由本域把钩子挂上去。
+# 任何 import 到本模块的进程（main.py 的 router 注册即会 import）都自动生效。
+register_event_hook(dispatch_on_event)
+
+__all__ = ["dispatch_on_event", "notify_owner", "register_event_hook"]

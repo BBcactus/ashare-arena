@@ -27,6 +27,7 @@ import { LimitUpPage } from "@/pages/LimitUpPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { MarketPage } from "@/pages/MarketPage";
 import { NewsPage } from "@/pages/NewsPage";
+import { NotificationsPage } from "@/pages/NotificationsPage";
 import { RecordsPage } from "@/pages/RecordsPage";
 import { SectorsPage } from "@/pages/SectorsPage";
 import { IndexDetailPage } from "@/pages/IndexDetailPage";
@@ -82,6 +83,7 @@ export default function App() {
           <Route path="/arena" element={<ArenaPage />} />
           <Route path="/records" element={<RecordsPage />} />
           <Route path="/me" element={<MePage />} />
+          <Route path="/notifications" element={<NotificationsPage />} />
           <Route path="/me/agents" element={<AgentsPage />} />
           <Route path="/me/agents/:agentId" element={<AgentDetailPage />} />
           <Route path="/me/accounts" element={<AccountsPage />} />

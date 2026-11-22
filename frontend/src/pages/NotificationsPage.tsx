@@ -1,0 +1,125 @@
+import { useState } from "react";
+
+import {
+  EmptyState,
+  ErrorState,
+  TableSkeleton,
+} from "@/components/market/data-state";
+import { NotificationRow } from "@/components/notification/notification-row";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Pagination } from "@/components/ui/pagination";
+import {
+  NOTIFICATION_KINDS,
+  type NotificationItem,
+} from "@/lib/notification-types";
+import {
+  useMarkAllNotificationsRead,
+  useMarkNotificationRead,
+  useNotifications,
+  useUnreadCount,
+} from "@/lib/notification-queries";
+import { cn } from "@/lib/utils";
+
+const PAGE_SIZE = 20;
+
+/** 筛选项：全部 + 四类模板（`docs/notification.md` §6.2）。 */
+const KIND_FILTERS = [{ value: null, label: "全部" }, ...NOTIFICATION_KINDS];
+
+export function NotificationsPage() {
+  const [page, setPage] = useState(1);
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [kind, setKind] = useState<string | null>(null);
+
+  const list = useNotifications({ unreadOnly, kind, page, pageSize: PAGE_SIZE });
+  const unread = useUnreadCount();
+  const markRead = useMarkNotificationRead();
+  const markAll = useMarkAllNotificationsRead();
+
+  const items: NotificationItem[] = list.data?.items ?? [];
+  // 「全部已读」看的是全量未读数，不是本页——本页全已读不代表别的页没有
+  const totalUnread = unread.data?.total ?? 0;
+
+  const reset = (apply: () => void) => {
+    apply();
+    setPage(1);
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <h1 className="text-lg font-semibold">
+          通知
+          {list.data ? (
+            <span className="ml-2 text-xs font-normal text-muted-foreground">
+              {list.data.total} 条
+            </span>
+          ) : null}
+        </h1>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={markAll.isPending || totalUnread === 0}
+          onClick={() => markAll.mutate()}
+        >
+          全部已读
+        </Button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1">
+        <Button
+          size="sm"
+          variant={unreadOnly ? "secondary" : "ghost"}
+          onClick={() => reset(() => setUnreadOnly(!unreadOnly))}
+        >
+          未读
+        </Button>
+        <span className="mx-1 h-4 w-px bg-border" />
+        {KIND_FILTERS.map((filter) => (
+          <Button
+            key={filter.value ?? "all"}
+            size="sm"
+            variant={kind === filter.value ? "secondary" : "ghost"}
+            className={cn(kind === filter.value && "font-medium")}
+            onClick={() => reset(() => setKind(filter.value))}
+          >
+            {filter.label}
+          </Button>
+        ))}
+      </div>
+
+      <Card>
+        <CardContent className="p-0">
+          {list.isLoading ? (
+            <div className="p-3">
+              <TableSkeleton rows={6} />
+            </div>
+          ) : list.isError ? (
+            <ErrorState
+              message="通知加载失败"
+              onRetry={() => void list.refetch()}
+            />
+          ) : items.length === 0 ? (
+            <EmptyState message={unreadOnly ? "没有未读通知" : "还没有通知"} />
+          ) : (
+            items.map((item) => (
+              <NotificationRow
+                key={item.id}
+                item={item}
+                onRead={(id) => markRead.mutate(id)}
+              />
+            ))
+          )}
+        </CardContent>
+      </Card>
+
+      {list.data && list.data.total > PAGE_SIZE ? (
+        <Pagination
+          pagination={list.data}
+          onChange={setPage}
+          unit="条"
+        />
+      ) : null}
+    </div>
+  );
+}

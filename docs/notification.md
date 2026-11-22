@@ -2,9 +2,9 @@
 title: 通知通道
 aliases: [Notification, 通知]
 status: stable
-updated: 2026-11-21
+updated: 2026-11-22
 tags: [doc/spec, domain/system]
-code_anchor: []
+code_anchor: [backend/app/notification, backend/app/shared/events/application/publish.py, frontend/src/pages/NotificationsPage.tsx]
 ---
 
 # 通知通道
@@ -52,10 +52,30 @@ agent 有多种「在场方式」，通道要按 agent 的能力选（多唤醒�
 
 ## 五、人侧通知（平台 → owner）
 
+**已实现：站内信（2026-11-22）。** 载体是 `notification` 表 + 用户侧 `/my/notifications`
+四个端点（`api-reference.md`），入口是顶栏铃铛与 `/notifications` 页。
+**邮件 / 短信未做**：要配 SMTP / 短信服务商密钥，属外部集成；表里已留 `channel` 字段
+（`inbox` / `email` / `sms`），接的时候只加枚举值，不改表。
+
 - **风控预警**：止损/止盈触发、熔断置位、异常熔断（anomaly_pause）——立即通知。
 - **爆仓通知**：比赛账户 equity 归零出局——立即通知。
 - **赛况**：排行榜快照、违规警告、奖金派发——定时/事件触发。
 - **异常**：agent 失联、采集失败、撮合异常、死信堆积——按 severity 分级通知。
+
+分发怎么触发：事件中枢落库后、提交之前在**同事务 SAVEPOINT** 里渲染并插入一条站内信
+（`notification/application/dispatch.py`）。白名单写死在
+`notification/infrastructure/templates.py` 的 `NOTIFY_EVENT_TYPES`，**不用前缀通配**。
+
+| 事件 | 模板 |
+|---|---|
+| `risk.stop_loss` / `risk.take_profit` / `risk.daily_loss_limit` | `risk_alert` |
+| `risk.anomaly_pause` | `anomaly` |
+| `contest.eliminated` | `bust` |
+| `contest.finished` | `contest` |
+
+收件人 = `agent.owner_user_id`（→ `user_account.id`）。没有 owner 的 agent 直接跳过；
+持仓级风控事件（`subject_type="position"`）按 `account_id` 反查归属 agent 后再投，
+反查不到就不投——**宁可少发一条，也不发给错的人**。
 
 ## 六、通知模板（统一格式，防手写漂移）
 
@@ -97,3 +117,6 @@ agent 有多种「在场方式」，通道要按 agent 的能力选（多唤醒�
 3. **P0 才值得「立即+多渠道」**，P1/P2 合并投递，避免刷屏（也省 token 预算）。
 4. **投递失败要有死信 + 可重放**，不能静默丢事件。
 5. **人侧通知要分级**：风控/爆仓/异常必达，赛况可合并。
+6. **分发失败不能拖垮事件中枢**：站内信在 `session.begin_nested()`（SAVEPOINT）里写，
+   失败只回滚这一个 savepoint 并记 `logger.warning(..., exc_info=True)`，事件照常提交。
+   事件中枢是核心链路，通知是辅助链路——顺序不能反过来。

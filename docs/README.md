@@ -75,7 +75,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [agent-lifecycle](agent-lifecycle.md) | agent 身份与状态迁移 |
 | [agent-onboarding](agent-onboarding.md) | 首次配置向导 / 边界五问 |
 | [agent-chat-latency](agent-chat-latency.md) | 对话时延基线 / 分层归因 |
-| [notification](notification.md) | 通知三方向 / Push 唤醒 |
+| [notification](notification.md) | 通知三方向 / Push 唤醒 / 人侧站内信（✅ 已实现） |
 
 ### 契约与数据
 

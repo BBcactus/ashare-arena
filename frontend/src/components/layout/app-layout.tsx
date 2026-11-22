@@ -21,6 +21,7 @@ import { GlobalSearch } from "@/components/layout/global-search";
 import { IndexTicker } from "@/components/layout/index-ticker";
 import { MarketClock } from "@/components/layout/market-clock";
 import { MarketSession } from "@/components/layout/market-session";
+import { NotificationBell } from "@/components/layout/notification-bell";
 import { cn } from "@/lib/utils";
 
 export const NAV_ITEMS = [
@@ -135,6 +136,7 @@ export function AppLayout() {
           <IndexTicker />
           <div className="ml-auto flex items-center gap-3">
             <GlobalSearch />
+            <NotificationBell />
             <AgentSwitcher />
             <MarketClock />
           </div>
@@ -151,6 +153,7 @@ export function AppLayout() {
           </Button>
           <span className="hidden shrink-0 text-sm font-semibold sm:inline">缅A竞技台</span>
           <GlobalSearch className="min-w-0 w-auto flex-1" />
+          <NotificationBell />
           <AgentSwitcher collapsed />
           <MarketClock />
         </header>

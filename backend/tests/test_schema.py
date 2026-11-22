@@ -105,6 +105,8 @@ EXPECTED_TABLES = {
     "contest",
     "contest_entry",
     "agent_record",
+    # notification（人侧站内信）
+    "notification",
 }
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
@@ -160,6 +162,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     # strategy 模板表用 created_at/updated_at（配置类数据，不是行情）
     "playbook",
     "role",
+    # notification 是站内信，用 created_at（写入即发生），无 ingested_at
+    "notification",
 }
 
 

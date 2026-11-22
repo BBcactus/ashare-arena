@@ -1200,6 +1200,34 @@ capital_account 1─n capital_transfer / oms_order / oms_position / oms_ledger
 oms_order 1─n oms_trade
 contest   1─n contest_entry / leaderboard_snapshot / violation / prize_payout
 contest_entry 1─1 capital_account(source='contest')
+user_account 1─n notification
 ```
 
 > 对账不变量：`capital_account.cash = initial_capital + Σ(oms_ledger.delta_cash)`；`equity = cash + Σ(qty_total × last_price)`。
+
+## 11. 通知（notification，人侧站内信）
+
+### notification（发给 owner 的一条消息）
+
+```sql
+id                bigint PK AUTOINCREMENT
+recipient_user_id bigint NOT NULL        -- user_account.id（不是 principal.id）
+kind              text NOT NULL          -- 模板类型：risk_alert / bust / contest / anomaly
+severity          smallint NOT NULL      -- 0=P0 / 1=P1 / 2=P2（与 shared.events.Severity 同源）
+channel           text NOT NULL DEFAULT 'inbox'  -- inbox / email / sms（邮件短信待做）
+title / body      text NOT NULL          -- 渲染好的标题与正文，前端不再拼装
+payload           jsonb NOT NULL DEFAULT '{}'::jsonb  -- 渲染载荷（含 agent_name / event_type）
+event_id          bigint NULL            -- 来源事件，人工补发时为空
+dedupe_key        text NULL              -- 幂等键，直接复用事件的 dedupe_key
+read_at           timestamptz NULL       -- NULL = 未读
+created_at        timestamptz NOT NULL DEFAULT now()
+INDEX ix_notification_recipient_read (recipient_user_id, read_at, id)
+INDEX ix_notification_created (created_at)
+UNIQUE INDEX ix_notification_dedupe (recipient_user_id, dedupe_key) WHERE dedupe_key IS NOT NULL
+```
+
+> 跨域引用（`recipient_user_id` / `event_id`）**不加 FK**，与 `wake_queue.agent_id` 一致：
+> 拆域、迁数据不用先解约束，清理靠应用层。
+> `dedupe_key` 是**部分唯一索引**：NULL 不参与唯一性，人工补发可以有多条。
+> 模板与分发口径见 `notification.md` §五；入库与查询两端都用
+> `backend/app/notification/infrastructure/repository.py` 的同一份仓储。
