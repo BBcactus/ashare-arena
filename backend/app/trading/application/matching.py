@@ -22,7 +22,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from app.core.config import Settings
-from app.shared.infra.calendar import TradingCalendar
+from app.marketdata.domain.ports import TradingCalendarPort
 from app.shared.kernel.errors import Conflict, DataUnavailable, DomainError
 from app.shared.kernel.task_run import (
     MATCHER_TASK_NAME,
@@ -95,7 +95,7 @@ class OrderMatcher:
         market: MarketReadPort,
         settings: Settings,
         *,
-        calendar: TradingCalendar | None = None,
+        calendar: TradingCalendarPort | None = None,
         interval_seconds: float | None = None,
         history: TaskRunWriterPort | None = None,
         task_enabled: bool = True,
@@ -175,7 +175,7 @@ class OrderMatcher:
         while not self._stop.is_set():
             try:
                 # 暂停 / 非交易时段不跑，也就不写 task_run（否则一天两万条空转记录）
-                if self.enabled() and not self._running and self._in_session(now_cn()):
+                if self.enabled() and not self._running and await self._in_session(now_cn()):
                     await self.run_once()
             except asyncio.CancelledError:
                 raise
@@ -269,7 +269,7 @@ class OrderMatcher:
     async def _run_once(self, now: datetime | None = None) -> MatchSummary:
         now = now or now_cn()
         summary = MatchSummary()
-        if not self._in_session(now):
+        if not await self._in_session(now):
             return summary
 
         await self._roll_t1(now)
@@ -314,13 +314,13 @@ class OrderMatcher:
             )
         return summary
 
-    def _in_session(self, now: datetime) -> bool:
+    async def _in_session(self, now: datetime) -> bool:
         if self._settings.matcher_force_session:
             return True
-        if self._calendar is not None and not self._calendar.is_trading_day(
-            trade_date_of(now)
-        ):
-            return False
+        if self._calendar is not None:
+            calendar = await self._calendar.get_calendar()
+            if not calendar.is_trading_day(trade_date_of(now)):
+                return False
         return is_continuous_trading(now) or is_open_auction(now)
 
     async def _fetch_quote(self, code: str) -> QuoteView | None:
@@ -552,7 +552,7 @@ class OrderMatcher:
 
 async def roll_t1(
     repo: TradingRepository,
-    calendar: TradingCalendar | None,
+    calendar: TradingCalendarPort | None,
     *,
     now: datetime | None = None,
     force_session: bool = False,
@@ -566,8 +566,10 @@ async def roll_t1(
     if not force_session and (now.hour, now.minute) < (9, 15):
         return []
     today = trade_date_of(now)
-    if not force_session and calendar is not None and not calendar.is_trading_day(today):
-        return []
+    if not force_session and calendar is not None:
+        cal = await calendar.get_calendar()
+        if not cal.is_trading_day(today):
+            return []
 
     results: list[dict] = []
     for account in await repo.list_accounts():
