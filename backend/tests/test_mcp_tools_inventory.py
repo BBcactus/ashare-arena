@@ -1,0 +1,280 @@
+"""MCP 工具清单一致性：代码 ↔ 文档 ↔ SKILL.md 三方对齐（漂了就挂测试）。
+
+工具「能拿到 200」在本仓库没有 DB 集成测试环境（tests 全是不碰库的单测），所以分两层守：
+1. 每个新工具封装的 `(method, path)` 必须在 app 的 OpenAPI 里注册——写错路径/漏挂路由会 404，这里先挂；
+2. 用 stub 的 `_request` 把工具调一遍，断言参数被正确透传、返回仍是 `{fact,gap,evidence,as_of}`。
+真正的「200 + 真实数据」由门禁里的端到端链路兜底，不在单测里假装。
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.agent.api import mcp_server
+
+BACKEND = Path(__file__).resolve().parents[1]
+SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
+
+EXPECTED_TOOL_COUNT = 58
+
+#: 本片新增的 18 个工具 → 它们封装的 REST 端点（method, path）。
+NEW_TOOLS: dict[str, tuple[str, str]] = {
+    "ledger_get": ("GET", "/api/v1/portfolio/ledger"),
+    "risk_status_get": ("GET", "/api/v1/risk/kill-switch"),
+    "risk_breakers_get": ("GET", "/api/v1/risk/breakers"),
+    "emotion_get": ("GET", "/api/v1/market/emotion"),
+    "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
+    "sprint_pool_get": ("GET", "/api/v1/market/sprint-pool"),
+    "broken_board_pool_get": ("GET", "/api/v1/market/broken-board-pool"),
+    "auction_get": ("GET", "/api/v1/market/auction"),
+    # 个股席位买卖明细在 /lhb/detail；/lhb/seats 是活跃席位画像（不同口径）
+    "lhb_seats_get": ("GET", "/api/v1/market/lhb/detail"),
+    "sector_water_get": ("GET", "/api/v1/market/sector-water"),
+    "candidate_list": ("GET", "/api/v1/analysis/candidates"),
+    "candidate_get": ("GET", "/api/v1/analysis/candidates/{code}"),
+    "watchlist_get": ("GET", "/api/v1/watchlist"),
+    "plan_list": ("GET", "/api/v1/plans"),
+    "note_list": ("GET", "/api/v1/notes"),
+    "agenda_list": ("GET", "/api/v1/agenda"),
+    "playbook_update": ("PUT", "/api/v1/strategy/playbooks/{key}"),
+    "playbook_delete": ("DELETE", "/api/v1/strategy/playbooks/{key}"),
+}
+
+#: 必填参数（调用时补上，其它工具全用默认值）。
+REQUIRED_ARGS: dict[str, dict[str, Any]] = {
+    "candidate_get": {"code": "600519"},
+    "playbook_update": {"key": "daban"},
+    "playbook_delete": {"key": "daban"},
+}
+
+
+class _Recorder:
+    """替身 `_request`：记下 (method, path, params/json)，返回固定 envelope。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.response: dict[str, Any] = {
+            "fact": {"ok": True},
+            "gap": None,
+            "evidence": "stub",
+            "as_of": "2026-11-21T15:05:00+08:00",
+        }
+
+    async def __call__(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append({"method": method, "path": path, **kwargs})
+        return self.response
+
+
+@pytest.fixture
+def calls(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
+    recorder = _Recorder()
+    monkeypatch.setattr(mcp_server, "_request", recorder)
+    return recorder
+
+
+async def _tool_names() -> list[str]:
+    return [tool.name for tool in await mcp_server.server.list_tools()]
+
+
+# ---------------------------------------------------------------- 工具总数
+
+
+async def test_tool_count_matches_source() -> None:
+    names = await _tool_names()
+    assert len(names) == EXPECTED_TOOL_COUNT
+    assert len(set(names)) == len(names), "工具名重复"
+    source = (BACKEND / "app/agent/api/mcp_server.py").read_text(encoding="utf-8")
+    assert source.count("@server.tool(") == EXPECTED_TOOL_COUNT
+
+
+async def test_all_new_tools_registered() -> None:
+    names = set(await _tool_names())
+    assert set(NEW_TOOLS) <= names
+
+
+# ---------------------------------------------------------------- REST 端点
+
+
+@pytest.mark.parametrize("tool_name", sorted(NEW_TOOLS))
+async def test_new_tool_rest_endpoint_registered(tool_name: str) -> None:
+    """封装的 REST 路由必须真的挂了（写错前缀/漏 include_router 在这里就红，不用等 404）。"""
+    from app.main import app
+
+    method, path = NEW_TOOLS[tool_name]
+    assert method.lower() in app.openapi()["paths"].get(path, {}), f"{method} {path} 未注册"
+
+
+@pytest.mark.parametrize("tool_name", sorted(NEW_TOOLS))
+async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder) -> None:
+    """stub `_request`，断言工具透传到正确的 method/path，且返回仍是四段 envelope。"""
+    tool = getattr(mcp_server, tool_name)
+    result = await tool(**REQUIRED_ARGS.get(tool_name, {}))
+    method, path = NEW_TOOLS[tool_name]
+    if "{code}" in path:
+        path = path.format(code=REQUIRED_ARGS[tool_name]["code"])
+    if "{key}" in path:
+        path = path.format(key=REQUIRED_ARGS[tool_name]["key"])
+    assert calls.calls[-1]["method"] == method
+    assert calls.calls[-1]["path"] == path
+    assert result["fact"] is not None and result["gap"] is None
+    assert set(result) == {"fact", "gap", "evidence", "as_of"}
+
+
+# ---------------------------------------------------------------- 参数边界
+
+
+async def test_default_params(calls: _Recorder) -> None:
+    await mcp_server.ledger_get()
+    assert calls.calls[-1]["params"] == {"limit": 100}
+    await mcp_server.risk_breakers_get()
+    assert calls.calls[-1]["params"] == {"status": "active", "limit": 50}
+    await mcp_server.broken_board_pool_get()
+    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 50}
+    await mcp_server.auction_get()
+    assert calls.calls[-1]["params"] == {"limit": 50}
+    await mcp_server.sector_water_get()
+    assert calls.calls[-1]["params"] == {"kind": "industry", "limit": 8}
+    await mcp_server.sprint_pool_get()
+    assert "params" not in calls.calls[-1]
+    await mcp_server.plan_list()
+    assert calls.calls[-1]["params"] == {"limit": 50}
+    await mcp_server.note_list()
+    assert calls.calls[-1]["params"] == {"limit": 50}
+    await mcp_server.watchlist_get()
+    assert calls.calls[-1]["params"] == {}
+
+
+async def test_trade_date_uses_market_alias(calls: _Recorder) -> None:
+    """行情路由的 Query 别名是 `date`；`trade_date` 传 `trade_date` 会被静默忽略。"""
+    from datetime import date
+
+    await mcp_server.emotion_get(trade_date=date(2026, 11, 21))
+    assert calls.calls[-1]["params"] == {"date": "2026-11-21"}
+    await mcp_server.candidate_list(trade_date=date(2026, 11, 21), role="真龙")
+    assert calls.calls[-1]["params"] == {"trade_date": "2026-11-21", "role": "真龙"}
+    await mcp_server.candidate_get(code="600519")
+    assert calls.calls[-1]["path"] == "/api/v1/analysis/candidates/600519"
+
+
+async def test_playbook_update_sends_only_given_fields(calls: _Recorder) -> None:
+    await mcp_server.playbook_update(key="custom_x", status="draft")
+    call = calls.calls[-1]
+    assert call["method"] == "PUT"
+    assert call["path"] == "/api/v1/strategy/playbooks/custom_x"
+    assert call["json"] == {"status": "draft"}
+
+
+async def test_playbook_delete_uses_delete_verb(calls: _Recorder) -> None:
+    result = await mcp_server.playbook_delete(key="custom_x")
+    assert calls.calls[-1]["method"] == "DELETE"
+    assert calls.calls[-1]["path"] == "/api/v1/strategy/playbooks/custom_x"
+    assert result["fact"] == {"ok": True}
+
+
+# ------------------------------------------------------- 席位明细的 code 过滤
+
+
+async def test_lhb_seats_filters_by_code(calls: _Recorder) -> None:
+    calls.response = {
+        "fact": {
+            "trade_date": "2026-11-21",
+            "count": 2,
+            "stocks": [
+                {"code": "600519", "name": "贵州茅台", "net_buy": "100"},
+                {"code": "000001", "name": "平安银行", "net_buy": "-20"},
+            ],
+        },
+        "gap": None,
+        "evidence": "龙虎榜明细",
+        "as_of": "2026-11-21T16:30:00+08:00",
+    }
+    result = await mcp_server.lhb_seats_get(code="600519")
+    assert [item["code"] for item in result["fact"]["stocks"]] == ["600519"]
+    assert result["fact"]["count"] == 1
+    assert calls.calls[-1]["path"] == "/api/v1/market/lhb/detail"
+
+
+async def test_lhb_seats_code_not_on_board_returns_gap(calls: _Recorder) -> None:
+    calls.response = {
+        "fact": {"trade_date": "2026-11-21", "count": 1, "stocks": [{"code": "000001"}]},
+        "gap": None,
+        "evidence": "龙虎榜明细",
+        "as_of": "2026-11-21T16:30:00+08:00",
+    }
+    result = await mcp_server.lhb_seats_get(code="600519")
+    assert result["fact"] is None
+    assert "龙虎榜没有 600519" in result["gap"]
+
+
+# ------------------------------------------------------------ 议程的读法
+
+
+async def test_agenda_list_hides_closed_by_default(calls: _Recorder) -> None:
+    calls.response = {
+        "fact": {
+            "count": 3,
+            "items": [
+                {"agenda_id": 1, "status": "pending"},
+                {"agenda_id": 2, "status": "done"},
+                {"agenda_id": 3, "status": "dropped"},
+            ],
+        },
+        "gap": None,
+        "evidence": "stub",
+        "as_of": None,
+    }
+    # 默认只看还要做的：done/dropped 被过滤掉
+    result = await mcp_server.agenda_list()
+    assert [item["agenda_id"] for item in result["fact"]["items"]] == [1]
+    assert result["fact"]["count"] == 1
+    assert calls.calls[-1]["params"] == {"limit": 200}
+    # include_closed=True 时全给
+    result = await mcp_server.agenda_list(include_closed=True)
+    assert result["fact"]["count"] == 3
+
+
+async def test_agenda_list_status_passthrough(calls: _Recorder) -> None:
+    calls.response = {"fact": {"items": [], "count": 0}, "gap": None, "evidence": "stub", "as_of": None}
+    await mcp_server.agenda_list(status="due")
+    assert calls.calls[-1]["params"] == {"status": "due", "limit": 50}
+
+
+# --------------------------------------------------- SKILL.md（agent 接入读本）
+
+
+def _skill_text() -> str:
+    return SKILL_PATH.read_text(encoding="utf-8")
+
+
+def _skill_tool_section() -> str:
+    text = _skill_text()
+    start = text.index("## 工具清单")
+    end = text.index("\n## ", start + 1)
+    return text[start:end]
+
+
+async def test_skill_lists_exactly_the_registered_tools() -> None:
+    """清单里写的每个名字都必须真的注册了，且注册的每个都有写进清单（防再次漂成 32）。"""
+    names = set(await _tool_names())
+    listed = set(re.findall(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`", _skill_tool_section()))
+    assert listed - names == set(), f"清单里有不存在的工具：{sorted(listed - names)}"
+    assert names - listed == set(), f"注册了但清单没写：{sorted(names - listed)}"
+    assert len(listed) == len(names)
+
+
+async def test_skill_header_count_matches_registry() -> None:
+    match = re.search(r"## 工具清单（(\d+)）", _skill_text())
+    assert match is not None
+    assert int(match.group(1)) == len(await _tool_names())
+
+
+def test_skill_has_scenario_cheatsheet() -> None:
+    text = _skill_text()
+    assert "## 场景速查" in text
+    section = text[text.index("## 场景速查") : text.index("## 工具怎么读")]
+    bullets = [line for line in section.splitlines() if line.startswith("- ")]
+    assert 8 <= len(bullets) <= 12

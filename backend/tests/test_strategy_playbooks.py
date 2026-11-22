@@ -9,11 +9,16 @@ import pytest
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.strategy.application.playbooks import (
     CreatePlaybook,
+    DeletePlaybook,
     GetPlaybook,
     ListPlaybooks,
     UpdatePlaybook,
 )
-from app.strategy.domain.errors import PlaybookKeyConflict
+from app.strategy.domain.errors import (
+    PlaybookKeyConflict,
+    PlaybookNotFound,
+    PresetPlaybookProtected,
+)
 from app.strategy.domain.models import Playbook
 
 TEMPLATE: dict[str, Any] = {
@@ -79,6 +84,12 @@ class FakePlaybookRepository:
         )
         self.items[index] = updated
         return updated
+
+    async def delete(self, key: str) -> None:
+        index = next((i for i, item in enumerate(self.items) if item.key == key), None)
+        if index is None:
+            raise PlaybookNotFound(f"打法 {key} 已不存在", detail={"key": key})
+        self.items.pop(index)
 
 
 def _preset_playbook(**overrides: Any) -> Playbook:
@@ -273,3 +284,48 @@ async def test_update_user_playbook_requires_admin() -> None:
         await UpdatePlaybook(repo).execute("custom_x", status="draft", actor_agent_id=7)
     result = await UpdatePlaybook(repo).execute("custom_x", status="draft", actor_is_admin=True)
     assert result.fact["playbook"]["status"] == "draft"
+
+
+# ------------------------------------------------------------------ 删除打法
+
+
+async def test_delete_preset_is_protected_even_for_admin() -> None:
+    """预设打法是公共基线：管理员也不能删（409 playbook.preset_protected），只能改/停用。"""
+    repo = FakePlaybookRepository([_preset_playbook()])
+    with pytest.raises(PresetPlaybookProtected) as exc:
+        await DeletePlaybook(repo).execute("daban", actor_is_admin=True)
+    assert exc.value.code == "playbook.preset_protected"
+    assert exc.value.http_status == 409
+    assert [item.key for item in repo.items] == ["daban"]
+
+
+async def test_delete_own_agent_playbook() -> None:
+    repo = FakePlaybookRepository(
+        [_preset_playbook(key="agent_mine", name="我的", source="agent", agent_id=7)]
+    )
+    result = await DeletePlaybook(repo).execute("agent_mine", actor_agent_id=7)
+    assert result.fact["deleted"] == "agent_mine"
+    assert repo.items == []
+
+
+async def test_delete_others_agent_playbook_forbidden() -> None:
+    repo = FakePlaybookRepository(
+        [_preset_playbook(key="agent_theirs", source="agent", agent_id=7)]
+    )
+    with pytest.raises(Forbidden):
+        await DeletePlaybook(repo).execute("agent_theirs", actor_agent_id=8)
+    assert [item.key for item in repo.items] == ["agent_theirs"]
+
+
+async def test_delete_user_playbook_only_by_admin() -> None:
+    repo = FakePlaybookRepository([_preset_playbook(key="custom_x", source="user")])
+    with pytest.raises(Forbidden):
+        await DeletePlaybook(repo).execute("custom_x", actor_agent_id=7)
+    result = await DeletePlaybook(repo).execute("custom_x", actor_is_admin=True)
+    assert result.fact["deleted"] == "custom_x"
+
+
+async def test_delete_missing_playbook_not_found() -> None:
+    with pytest.raises(NotFound) as exc:
+        await DeletePlaybook(FakePlaybookRepository()).execute("daban")
+    assert exc.value.code == "strategy.playbook.not_found"

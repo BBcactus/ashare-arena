@@ -138,6 +138,15 @@ class SqlPlaybookRepository:
         await self._session.refresh(row)
         return _to_playbook(row)
 
+    async def delete(self, key: str) -> None:
+        row = await self._session.scalar(
+            select(PlaybookRow).where(PlaybookRow.key == key).with_for_update()
+        )
+        if row is None:
+            raise PlaybookNotFound(f"打法 {key} 已不存在", detail={"key": key})
+        await self._session.delete(row)
+        await self._session.commit()
+
 
 class SqlRoleRepository:
     def __init__(self, session: AsyncSession) -> None:

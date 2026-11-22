@@ -37,8 +37,11 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 4 | `trade_query` | TradeQuery | — | items[]（code/side/price/qty/fee/traded_at） |
 | 5 | `position_query` | PositionQuery | — | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl） |
 | 6 | `account_query` | CapitalQuery | — | cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl |
+| 7 | `ledger_get` | CapitalFlow | limit=100 | entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note） |
+| 8 | `risk_status_get` | — | — | enabled/by/reason/since（全局 kill_switch） |
+| 9 | `risk_breakers_get` | — | status=active, limit=50 | items[]（kind/status/day/loss_pct/limit_pct/equity/triggered_at） |
 
-> 这 6 个是 agent 操作的**最小闭环**：下单→撤单→查委托→查成交→查持仓→查资金。
+> 这 6 个（`order_place` / `order_cancel` / `order_query` / `trade_query` / `position_query` / `account_query`）是 agent 操作的**最小闭环**：下单→撤单→查委托→查成交→查持仓→查资金；`ledger_get` 看钱怎么动，`risk_status_get` / `risk_breakers_get` 解释「为什么被拒」。
 
 ### 交易类硬约束（防跑偏）
 
@@ -47,88 +50,128 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `order_place` 的 `confirmed=true` 只对 L1 半自动档买入强制；卖出不需要（保证能止损离场）；L0 档一律拒。
 - `order_cancel` 是异步受理，最终状态用 `order_query` 确认；已成交不可撤。
 - 幂等键属于 REST 层（`Idempotency-Key` 请求头），MCP 不暴露该参数。
+- `ledger_get.limit` 1–500，默认 100；返回按时间倒序（最新在前），`type` 区分买入/卖出/费用/比赛发奖等现金变动。
+- `risk_status_get` 的 `enabled=true` 表示**一切新委托被拒、只能平仓**；解除是人工动作，不要反复重试下单。
+- `risk_breakers_get.status`：`active`（默认，生效中）/ `cleared`（已解除）/ `all`；`limit` 1–200，默认 50。熔断当日只许平仓。
 
 ## 三、行情类（看）
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
-| 7 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of |
-| 8 | `kline_get` | code, period, count | fact.bars[]（trade_date/open/high/low/close/volume） |
-| 9 | `limit_up_pool_get` | — | date/count/max_board/items[]（code/name/board/streak） |
-| 10 | `dragon_tiger_get` | date? | date/items[]（code/name/reason/buy_amount/sell_amount/net_amount） |
-| 11 | `sector_flow_get` | — | items[]（name/change_pct/net_inflow/main_inflow） |
-| 12 | `news_get` | limit | items[]（title/published_at/source/url） |
+| 10 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of |
+| 11 | `kline_get` | code, period, count | fact.bars[]（trade_date/open/high/low/close/volume） |
+| 12 | `limit_up_pool_get` | — | date/count/max_board/items[]（code/name/board/streak） |
+| 13 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
+| 14 | `dragon_tiger_get` | date? | date/items[]（code/name/reason/buy_amount/sell_amount/net_amount） |
+| 15 | `lhb_seats_get` | trade_date?, code? | stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]） |
+| 16 | `sector_flow_get` | — | items[]（name/change_pct/net_inflow/main_inflow） |
+| 17 | `sector_water_get` | kind=industry, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
+| 18 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
+| 19 | `sprint_pool_get` | — | trade_date/count/stocks[]（强势股，仅当日） |
+| 20 | `broken_board_pool_get` | trade_date?, page=1, page_size=50 | trade_date/count/stocks[]（炸板池）+ 分页 |
+| 21 | `auction_get` | trade_date?, limit=50 | rows[]（竞价额前 N，09:25 定盘） |
+| 22 | `news_get` | limit | items[]（title/published_at/source/url） |
 
 参数边界：
 - `kline_get.period`：只有 `1d|1w|1m`，默认 `1d`；`count` 1–2000，默认 100。返回**不复权原价**，前复权只作 `adj_*` 派生列。
 - `limit_up_pool_get`：15:05 前返回上一交易日最终版；盘中不要当今日数据。
-- `dragon_tiger_get`：16:00 后当日榜才最终。
+- `limit_up_ladder_get`：与 `limit_up_pool_get` 分工——那个是平铺池（含封单/换手），这个按连板数分层；`is_final=false` 是盘中快照。`trade_date` 省略=最近交易日。
+- `dragon_tiger_get` / `lhb_seats_get`：16:00 后当日榜才最终。`lhb_seats_get` 给 `code`（6 位）只看这一只，该股当日没上榜时返回 gap（不是空 fact）。
+- `sector_water_get`：`kind` 只能是 `industry`（默认）/`concept`；`limit` 1–60，默认 8。读法：`rank_pct`≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。数据来自本地板块日表，历史不够时返回 gap。
+- `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。
+- `sprint_pool_get`：**只支持当日**，上游不认历史日期，所以没有 `trade_date` 参数；历史日拿不到是上游限制，不是 bug。
+- `broken_board_pool_get`：`page` ≥1；`page_size` 1–200，默认 50；15:05 前是盘中快照，收盘后才最终。
+- `auction_get`：`limit` 1–200，默认 50（竞价额前 N）。**只在 09:25–09:31 窗口内有效**，时点外返回空/薄是上游设计（不伪造）。
 - `news_get`：只能取最近 N 条，不能翻页。
 
-## 四、分析类（记）
+## 四、分析类（打分 + 记）
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 13 | `desk_get` | — | 工作台：thesis/watchlist/open_questions/constraints |
-| 14 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
-| 15 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |
-| 16 | `note_add` | subject, claim, evidence, confidence | append-only，写错只能再写一条更正 |
-| 17 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
-| 18 | `plan_update` | plan_id, status | draft→active→triggered→executed，或置 invalidated/expired |
-| 19 | `watch_create` | code, note, source=agent | 盯盘：条件满足时被唤醒，与 wake_schedule 分工 |
-| 20 | `watch_cancel` | code, source=agent | 按代码取消，幂等 |
+| 23 | `candidate_list` | trade_date?, role? | 龙头候选池（按 score 降序）。`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察；`trade_date` 缺省=最近一个已打分的交易日。返回 trade_date/role/count/items[]（code/name/score/role/dims/reasons） |
+| 24 | `candidate_get` | code, trade_date? | 单只候选的完整打分（七维明细 + 理由）。404 表示**该日没进候选池**（不是股票不存在） |
+| 25 | `desk_get` | — | 工作台：thesis/watchlist/open_questions/constraints |
+| 26 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
+| 27 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |
+| 28 | `note_add` | subject, claim, evidence, confidence | append-only，写错只能再写一条更正 |
+| 29 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
+| 30 | `plan_update` | plan_id, status | draft→active→triggered→executed，或置 invalidated/expired |
+| 31 | `watch_create` | code, note, source=agent | 盯盘：条件满足时被唤醒，与 wake_schedule 分工 |
+| 32 | `watch_cancel` | code, source=agent | 按代码取消，幂等 |
 
-## 五、唤醒类（排）
+参数边界：
+- `candidate_list.trade_date` 省略取最近一个**已打分**交易日（打分盘后跑）；空 items 表示该日还没打分，不是没股票。
+- `candidate_get.code` 必须是 6 位数字；路径参数校验失败是 422，不是 404。
+- `candidate_list` 是 agent 选股的**第一入口**；`role` 传七档之外的值会被拒（422），不要自己造档位名。
+
+## 五、自省类（读自己做过的决定）
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 21 | `wake_schedule` | due_at, reason, kind=plan | 同 agent+reason+due_at 幂等 |
-| 22 | `wake_done` | session_id, outcome, summary, next_at? | 每轮必须调；不调 5 分钟后记 timeout |
-| 23 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
-| 24 | `event_list` | types?, subject_id?, limit=20 | 读最近事件（倒序，上限 100） |
+| 33 | `watchlist_get` | source? | 我的自选池（source=agent 自己建 / user owner 建）；配套 watch_create/watch_cancel |
+| 34 | `plan_list` | status?, limit=50 | 我的计划列表；status 省略=全部，limit 1–200 |
+| 35 | `note_list` | subject?, limit=50 | 我的笔记（append-only，时间倒序）；limit 1–200 |
+| 36 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不返回 done/dropped，给 status 时精确筛（忽略 include_closed） |
+
+参数边界：
+- 四个工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
+- `watchlist_get.source`：`agent` / `user`，省略=全部。
+- `agenda_list.include_closed=false` 时先取满 200 条再过滤已关闭项、裁到 `limit`；`status` 只能是 `pending|due|done|dropped`。
+- 写操作仍走 `agenda_add` / `note_add` / `plan_create` / `plan_update` / `watch_create` / `watch_cancel`；读接口用来接上一天没做完的事，别重复创建。
+
+## 六、唤醒类（排）
+
+| # | MCP 工具 | 参数 | 说明 |
+|---|---|---|---|
+| 37 | `wake_schedule` | due_at, reason, kind=plan | 同 agent+reason+due_at 幂等 |
+| 38 | `wake_done` | session_id, outcome, summary, next_at? | 每轮必须调；不调 5 分钟后记 timeout |
+| 39 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
+| 40 | `event_list` | types?, subject_id?, limit=20 | 读最近事件（倒序，上限 100） |
 
 参数边界：
 - `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。
 - `wake_done.outcome`：`acted`（做了事）/`noop`（没动）/`blocked`（被拒）。
 
-## 六、身份、比赛与策略
+## 七、身份、比赛与策略
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 25 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate） |
-| 26 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
-| 27 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
-| 28 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
-| 29 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
-| 30 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
-| 31 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖 |
-| 32 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
-| 33 | `role_list` | status?, source? | 可选角色模板（预设 4 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目**；先看 mandate 再决定自己能不能这么做 |
-| 34 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / agent_id；他人的私有角色 404 |
-| 35 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单；tags 只做展示分类 |
-| 36 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目** |
-| 37 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
-| 38 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>` |
-| 39 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
-| 40 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
-| 41 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；分配/转出前先看 |
-| 42 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；池不够或单账户超 100w 拒绝 |
-| 43 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出） |
+| 41 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate） |
+| 42 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
+| 43 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
+| 44 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
+| 45 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
+| 46 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
+| 47 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖 |
+| 48 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
+| 49 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目**；先看 mandate 再决定自己能不能这么做 |
+| 50 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / agent_id；他人的私有角色 404 |
+| 51 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单；tags 只做展示分类 |
+| 52 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目** |
+| 53 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
+| 54 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>` |
+| 55 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
+| 56 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
+| 57 | `playbook_update` | key, template?, description?, name?, status? | 更新**自己生成**的打法，version 自增；`template` 给了就整段替换（至少 mode/sizing_pct/stop_loss_pct）；预设/他人打法只有管理员能改（403） |
+| 58 | `playbook_delete` | key | 删除**自己生成**的打法；**预设打法删不掉**（409 `playbook.preset_protected`，只能改或把 status 置 draft） |
+| 59 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；分配/转出前先看 |
+| 60 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；池不够或单账户超 100w 拒绝 |
+| 61 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出） |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 
 策略说明：预设 Role/Playbook 是**模板**，创建自定义角色/打法后仍需 owner 把它挂到 agent 上（接线见 `docs/agent-cycle-and-arena.md` §二）。`source=agent` 的角色/打法是**创建者私有**的：列表只给公开条目 + 自己的条目，读写删都只限自己（admin 除外）；归属一律来自 apikey，不接受请求体传 `agent_id`。`playbook_create.template` 必填 `mode` / `sizing_pct` / `stop_loss_pct`，其余键按 `docs/risk-control.md` 的模板字段填。
 
-## 七、工具总数与分组
+## 八、工具总数与分组
 
-- **交易 6** + **行情 6** + **分析 8** + **唤醒 4** + **比赛 7** + **身份 1** + **策略 8** + **资金池 3** = **43 个**。
+- 交易 **9** + 行情 **13** + 分析 **10** + 自省 **4** + 唤醒 **4** + 身份 **1** + 比赛 **7** + 策略 **10** + 资金池 **3** = **61 个**。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。
 
-## 八、字段级契约（关键工具）
+## 九、字段级契约（关键工具）
 
-### 8.1 交易
+### 9.1 交易
 
 ```json
 // order_place 请求
@@ -151,7 +194,14 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
   "sellable_qty": 0, "cost_price": "10.87", "last_price": "10.90", "pnl": "3.00" }
 ```
 
-### 8.2 唤醒
+```json
+// ledger_get 返回 fact.entries[]（按时间倒序）
+{ "id": 812, "trade_date": "2026-11-21", "type": "buy",
+  "delta_cash": "-1087.00", "delta_qty": 100, "balance_after": "8913.00",
+  "ref_id": 456, "note": "", "dedupe_key": null }
+```
+
+### 9.2 唤醒
 
 ```json
 // wake_schedule 请求
@@ -173,7 +223,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 { "event_id": 2110, "type": "..." }
 ```
 
-### 8.3 分析
+### 9.3 分析
 
 ```json
 // plan_create 请求
@@ -188,13 +238,21 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
   "constraints": {"forbidden": ["300xxx"]} }
 ```
 
-## 九、防跑偏铁律
+```json
+// candidate_list 返回 fact
+{ "trade_date": "2026-11-21", "role": null, "count": 12,
+  "items": [{ "code": "600519", "name": "贵州茅台", "score": "82.5",
+              "role": "真龙", "dims": {...}, "reasons": ["..."] }] }
+```
 
-1. **交易 6 工具对齐真实券商柜台接口**，命名和语义照柜台来，不要自造。
+## 十、防跑偏铁律
+
+1. **交易工具对齐真实券商柜台接口**，命名和语义照柜台来，不要自造。
 2. **下单返回「已入队」不是「已成交」**，成交要查 `trade_query`。
 3. **数字归工具，判断归 agent**：只返回事实 + 缺口，不给买卖建议。
 4. **写操作必带 reason + 落审计**，读操作带 `as_of`。
-5. **行情工具结合 time-semantics**：涨停池/龙虎榜的「当日」有严格时点口径。
+5. **行情工具结合 time-semantics**：涨停池/龙虎榜/竞价/炸板的「当日」有严格时点口径。
 6. **`agenda_add` 必带未来 `due_at`，`wake_done` 必带 `outcome` / `session_id`**，否则主动循环失联。
 7. **接入先 `agent_whoami`**：接错 key 会操作别人的账户，对不上立即停手找 owner。
 8. **Role/Playbook 是模板，不是授权**：`role_create`/`playbook_create` 只是把自己的选择与打法存下来，agent 不能借它改自己的 mandate；越权仍由风控拒单。
+9. **预设是公共基线**：预设角色/打法 agent 改不了、打法更删不掉；要自定义就新建，不要试图绕过 403/409。

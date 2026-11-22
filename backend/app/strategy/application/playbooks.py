@@ -10,7 +10,11 @@ from typing import Any, Protocol
 
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
-from app.strategy.domain.errors import PlaybookKeyConflict, PlaybookNotFound
+from app.strategy.domain.errors import (
+    PlaybookKeyConflict,
+    PlaybookNotFound,
+    PresetPlaybookProtected,
+)
 from app.strategy.domain.models import (
     PLAYBOOK_SOURCES,
     Playbook,
@@ -48,6 +52,8 @@ class PlaybookRepositoryPort(Protocol):
         name: str | None = None,
         status: str | None = None,
     ) -> Playbook: ...
+
+    async def delete(self, key: str) -> None: ...
 
 
 class ListPlaybooks:
@@ -202,6 +208,44 @@ class UpdatePlaybook:
         )
 
 
+class DeletePlaybook:
+    """删打法：预设不可删（409，只能改）；用户打法只有管理员能删，agent 打法只有生成者本人能删。"""
+
+    def __init__(self, repository: PlaybookRepositoryPort) -> None:
+        self._repository = repository
+
+    async def execute(
+        self,
+        key: str,
+        *,
+        actor_is_admin: bool = False,
+        actor_agent_id: int | None = None,
+    ) -> ToolResult:
+        checked_key = validate_playbook_key(key)
+        existing = await self._repository.get(checked_key)
+        if existing is None:
+            raise PlaybookNotFound(f"打法 {key} 不存在", detail={"key": checked_key})
+        # 预设是公共基线：即使管理员也不允许删，避免引用它的角色/账户失去执行规则。
+        if existing.source == "preset":
+            raise PresetPlaybookProtected(
+                f"预设打法 {checked_key} 不允许删除；不用了就把 status 改成 draft",
+                detail={"key": existing.key, "source": existing.source},
+            )
+        if not actor_is_admin and not (
+            existing.source == "agent" and existing.agent_id == actor_agent_id
+        ):
+            raise Forbidden(
+                "只能删除自己生成的打法（预设/他人的打法只有管理员能删）",
+                detail={"key": existing.key, "source": existing.source},
+            )
+        await self._repository.delete(checked_key)
+        return ok(
+            {"deleted": checked_key},
+            evidence=EVIDENCE,
+            as_of=datetime.now(UTC),
+        )
+
+
 def _clean_description(value: Any) -> str | None:
     if value is None:
         return None
@@ -212,6 +256,7 @@ def _clean_description(value: Any) -> str | None:
 
 __all__ = [
     "CreatePlaybook",
+    "DeletePlaybook",
     "GetPlaybook",
     "ListPlaybooks",
     "PlaybookRepositoryPort",
