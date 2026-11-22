@@ -1,0 +1,68 @@
+"""`RoleCatalogPort` 的 SQLAlchemy 实现：只读 strategy 域的 `role` / `playbook` 表。
+
+跨域刻意不 import 对方的 ORM 模型，也不建 FK，只按表名 + 列名做投影（与
+`shared/events/infrastructure/directory.py` 同口径）。两条口径固定下来：
+
+- **只读**：identity 建 agent 时需要「角色存在吗 / 打法存在吗 / mandate 长什么样」，
+  不写角色表——角色的增删改仍归 strategy 域；
+- **不做兜底**：角色不存在就返回 `None`，缺字段就让它缺，默认值由用例层按
+  「角色 mandate → settings」的顺序解析。adapter 层替调用方补默认，会让
+  「角色故意没写这个字段」和「写了 0」在两处出现不同解释。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import column, select, table
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.asyncio import AsyncSession
+
+_ROLES = table(
+    "role",
+    column("name"),
+    column("mandate", JSONB),
+    column("allowed_playbooks", JSONB),
+)
+_PLAYBOOKS = table("playbook", column("id"))
+
+
+class SqlRoleCatalog:
+    """`RoleCatalogPort` 的 PostgreSQL 实现（只读投影）。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def role_mandate(self, name: str) -> dict[str, Any] | None:
+        row = (
+            await self.session.execute(
+                select(_ROLES.c.mandate).where(_ROLES.c.name == name)
+            )
+        ).first()
+        if row is None:
+            return None
+        mandate = row.mandate
+        return dict(mandate) if isinstance(mandate, dict) else {}
+
+    async def playbook_exists(self, playbook_id: int) -> bool:
+        found = await self.session.scalar(
+            select(_PLAYBOOKS.c.id).where(_PLAYBOOKS.c.id == playbook_id)
+        )
+        return found is not None
+
+    async def allowed_playbooks(self, name: str) -> list[str] | None:
+        row = (
+            await self.session.execute(
+                select(_ROLES.c.allowed_playbooks).where(_ROLES.c.name == name)
+            )
+        ).first()
+        if row is None:
+            return None
+        value = row.allowed_playbooks
+        # 口径见 `docs/mcp-tools.md` 与 `mcp_server.py` 的 role_create：**空数组 = 不限**。
+        # 列是 NOT NULL，`None` 只会在老数据里出现，两个都归一成「不限制」。
+        # 想全禁请用 `mandate.forbidden`——一个什么都不能做的角色没有意义。
+        return [str(item) for item in value] if value else None
+
+
+__all__ = ["SqlRoleCatalog"]

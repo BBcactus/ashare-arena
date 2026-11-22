@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-11-22
+updated: 2026-12-06
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -44,11 +44,13 @@ code_anchor: [backend/app]
 | POST | `/auth/register` | 注册（`USER_REGISTRATION_OPEN=true` 时可自助；关掉后仅 owner 可开户）。用户名 3-32 位 `[a-z0-9_.-]`，口令 ≥8 位 |
 | POST | `/auth/login` | 账号密码换 JWT（`{access_token, token_type, expires_at, user}`）；失败统一「用户名或口令不对」，不泄露账号是否存在 |
 | GET | `/auth/me` | 当前用户 + `agent_count`（需 Bearer JWT） |
-| GET | `/my/agents?page=&page_size=` | 我的 agent 列表（**后端分页**：`fact.pagination` 的 `total` 来自 `count(*)`；严格 `owner_user_id` 过滤，他人的 agent 不在任何一页） |
-| POST | `/my/agents` | 在我的号下建 agent（归属当前用户；mandate 缺省取 `settings.default_*`） |
+| GET | `/my/agents?page=&page_size=&include_deleted=` | 我的 agent 列表（**后端分页**：`fact.pagination` 的 `total` 来自 `count(*)`；严格 `owner_user_id` 过滤，他人的 agent 不在任何一页）。默认只列没删的（`deleted_at IS NULL`）；`include_deleted=true` 连软删的一起列，每项带 `deleted_at` |
+| POST | `/my/agents` | 在我的号下建 agent（归属当前用户）。body: `name` / `role`（**必填，必须是 `role` 表里存在的角色**，否则 409 `agent.role_not_found`）/ `playbook_id`（可选，不存在 409 `agent.playbook_not_found`）/ 四个比例（可选）。比例解析顺序：**显式值 → 角色的 `mandate` → `settings.default_*`**（角色 mandate 里写 0 视同没写） |
 | GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`）；不是自己的返回 **404**（防枚举） |
 | GET | `/my/agents/{agent_id}/history?page=&page_size=` | 历史时间线：`run_record` ∪ 相关 `event`（`UNION ALL` 在 SQL 里排序分页，时间倒序）；别人的 agent **404**。口径见 `my-agent.md` §3 |
 | PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / mandate 五项（局部更新，只改传了的字段）；别人的 agent **404** |
+| GET | `/my/agents/{agent_id}/delete-preview` | 删除前预检：`{has_history, counts}`（`counts` 只列非 0 的历史表）。`has_history=true` → 删除走软删（行留 `deleted_at`、历史可查）；`false` → 硬删（行消失、私有 role/playbook 一起清、名字可再用） |
+| DELETE | `/my/agents/{agent_id}` | 删除：按预检结果分流，返回 `{...agent, mode: "hard"\|"soft"}`。两条路都吊销 apikey、解绑引擎、清运行时行（配对码/通道/唤醒队列/会话）、发 `agent.deleted`；**不动 `audit_log` / `event`**。已删的再删幂等返回 `mode=soft` |
 | POST | `/my/agents/{agent_id}/status` | 启停用 `{status: active\|paused}`：**paused = 不再被唤醒**（唤醒事件留在队列，恢复后补送），不动持仓与凭据；传 `disabled` → 400（删除走 `DELETE`）。见 `my-agent.md` §7 |
 | GET | `/my/agents/{agent_id}/events?page=&page_size=&category=` | 事件时间线（关于它的 ∪ 投递给它的）；`category` ∈ `trade/market/risk/plan/memory/system`，非法值 400 |
 | GET | `/my/agents/{agent_id}/actions?page=&page_size=` | 每轮执行：唤醒源、耗时、结果、token + 该轮时间窗内落库的 `note/plan/agenda` 产出 |

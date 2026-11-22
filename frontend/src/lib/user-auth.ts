@@ -65,6 +65,8 @@ export interface MyAgent {
   latest_version?: string;
   outdated?: boolean;
   missing_capabilities?: string[];
+  /** 软删水位：有历史的 agent 删除后行还在，列表里显示「已删除」并可看历史。 */
+  deleted_at?: string | null;
 }
 
 export interface LoginResult {
@@ -101,8 +103,26 @@ export interface AgentListFact {
   pagination: PaginationMeta;
 }
 
-export function fetchMyAgents(page = 1, pageSize = 20) {
-  return apiGet<AgentListFact>("/my/agents", { page, page_size: pageSize });
+export function fetchMyAgents(
+  page = 1,
+  pageSize = 20,
+  includeDeleted = false
+) {
+  return apiGet<AgentListFact>("/my/agents", {
+    page,
+    page_size: pageSize,
+    ...(includeDeleted ? { include_deleted: true } : {}),
+  });
+}
+
+/** 删除前预检：有没有历史决定这次是硬删还是软删（`mode` 由后端算）。 */
+export interface AgentDeletePreview {
+  has_history: boolean;
+  counts: Record<string, number>;
+}
+
+export function fetchAgentDeletePreview(agentId: number) {
+  return apiGet<AgentDeletePreview>(`/my/agents/${agentId}/delete-preview`);
 }
 
 /** 详情：基础信息 + 在线状态 + 历史摘要（完整时间线走 `fetchAgentHistory`）。 */
@@ -277,7 +297,12 @@ export function setMyAgentStatus(agentId: number, status: "active" | "paused") {
 
 export function createMyAgent(input: {
   name: string;
-  role?: string;
+  role: string;
+  playbook_id?: number | null;
+  max_position_pct?: number;
+  max_gross_pct?: number;
+  max_daily_loss_pct?: number;
+  max_trades_per_day?: number;
 }) {
   return apiPost<MyAgent>("/my/agents", input);
 }
@@ -348,9 +373,9 @@ export function unbindMyAgent(agentId: number) {
   );
 }
 
-/** 删除（软删）：再配对进来同一个 agent 不会发生，历史仍可查。 */
+/** 删除：没有历史走后端硬删（名字可再用），有历史走软删（历史仍可查）。 */
 export function deleteMyAgent(agentId: number) {
-  return apiDelete<MyAgent>(`/my/agents/${agentId}`);
+  return apiDelete<MyAgent & { mode: "hard" | "soft" }>(`/my/agents/${agentId}`);
 }
 
 export function fetchConnect(agentId: number) {

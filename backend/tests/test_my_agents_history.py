@@ -56,9 +56,19 @@ class FakeAgentRepo:
         self.agents = agents
 
     async def list_agents_by_owner_page(
-        self, owner_user_id: int, *, offset: int, limit: int
+        self,
+        owner_user_id: int,
+        *,
+        offset: int,
+        limit: int,
+        include_deleted: bool = False,
     ) -> tuple[list[Agent], int]:
-        owned = [a for a in self.agents if a.owner_user_id == owner_user_id]
+        owned = [
+            a
+            for a in self.agents
+            if a.owner_user_id == owner_user_id
+            and (include_deleted or a.deleted_at is None)
+        ]
         return owned[offset : offset + limit], len(owned)
 
     async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:

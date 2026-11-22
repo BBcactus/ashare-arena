@@ -122,11 +122,19 @@ class ListMyAgentsPage:
     repo: IdentityRepositoryPort
 
     async def execute(
-        self, owner_user_id: int, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
+        self,
+        owner_user_id: int,
+        *,
+        page: int = 1,
+        page_size: int = DEFAULT_PAGE_SIZE,
+        include_deleted: bool = False,
     ) -> ToolResult:
         safe_page, safe_size = clamp(page, page_size)
         agents, total = await self.repo.list_agents_by_owner_page(
-            owner_user_id, offset=(safe_page - 1) * safe_size, limit=safe_size
+            owner_user_id,
+            offset=(safe_page - 1) * safe_size,
+            limit=safe_size,
+            include_deleted=include_deleted,
         )
         fact = attach_pagination(
             {"items": [agent_payload(agent) for agent in agents], "count": total},
@@ -188,6 +196,7 @@ def agent_payload(agent: Agent) -> dict[str, object]:
         ),
         "owner_user_id": agent.owner_user_id,
         "created_at": agent.created_at.isoformat() if agent.created_at is not None else None,
+        "deleted_at": agent.deleted_at.isoformat() if agent.deleted_at is not None else None,
         "mandate": {
             "max_position_pct": float(agent.mandate.max_position_pct),
             "max_gross_pct": float(agent.mandate.max_gross_pct),

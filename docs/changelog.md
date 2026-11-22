@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-22
+updated: 2026-11-23
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -23,6 +23,31 @@ code_anchor: []
 - 测试：`test_labels_inventory.py` 从 7 条扩到 12 条——真库 `select distinct subject_type from event` 的每个值都要有中文名（连不上库 `pytest.skip`，本次带真库 URL 跑过）；`EntryState` 与 `ENTRY_STATUS_LABEL` 键集相等（防 `Partial` 复发）；`formatOrigin()` 四种形态**真的跑前端实现**（`node --input-type=module` 直接 import `labels.ts`，不抄逻辑；没装 node 或跑不动就 skip）；CSV 表头无英文列名；`actor_type` / `result` 闭集映射覆盖全集且名字非空。
 - 取舍：① 不引 i18n 库；② `labels.ts` 里封闭枚举一律 `Record<Union, string>`，只有 `ORIGIN_KIND_LABEL` 是 `Record<string, string>`（开放值域的唯一例外，由 `formatOrigin()` 兜底）；③ 两个 subject_type 域分开维护，重复几行值不如耦合错。
 - 验证：`pytest tests -q` **1384 passed, 4 skipped**；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261206_run_heartbeat`（无新迁移）；`check_docs.py` 0 error 0 warning；`npm run build` 通过；`npx tsc -b --noEmit` 干净。
+### ✅ 已落地：删除 agent 按「有没有历史」分流（2026-11-23）
+
+- 断链：`DeleteAgent` 原来只做一件事——`status=disabled` + 清运行时行，**任何** agent 删完都留一条 disabled 行；`UniqueConstraint(name)` 让删掉的 agent 名字永久占位，用户想用同名重建只能改名。反过来，真没有历史的一次性 agent 也留着空行，删不干净。
+- 口径：**有没有历史**决定怎么删。有历史（`HISTORY_TABLES` 13 张：复盘/运行/委托/笔记/计划/自选/比赛/议程/工作台/消息/群成员/对话/风控记录）→ 软删：`deleted_at` + `disabled`，历史原样保留，列表默认不列、`include_deleted=true` 可查；没历史 → 硬删：行消失、私有 `role`/`playbook`（`agent_id` 非空）与运行时行一起清，名字释放。
+- **两条路都不碰 `audit_log` / `event`**：审计与事件流是 append-only，`shared/agent_purge/domain.py` 的三张清单里不含它们，`test_runtime_cleanup_never_touches_audit_or_event` 从 SQL 层钉住。
+- 幂等键是 `deleted_at` 而不是 `status`：管理员手动停用的 agent（`status=disabled`、`deleted_at` NULL）没被删过，仍可硬删、名字仍可再用——否则「停用」会把删除这条路堵死。
+- 跨域清理下沉到 `shared/agent_purge`（`AgentPurgePort` + `SqlAgentPurge`）：identity 不得逐张表 delete 别人的 domain 表，清单集中一处，加表只改清单。`inspect` 用一条 `UNION ALL` 出各表计数，`purge_*`/`hard_delete` 用清单生成的 statement，SQL 层测试（sqlite）与真库同一批语句。
+- 名字唯一改成部分唯一索引：迁移 `20261207_agent_deleted_at` 加 `deleted_at`、`DROP CONSTRAINT uq_agent_name`、建 `uq_agent_name_active (name) WHERE deleted_at IS NULL`。**不回填** status=disabled 行的 `deleted_at`——停用不是删除，回填等于把管理员的手动停用当成已删。
+- 前端：列表页右上角眼睛按钮切换「显示已删除」，软删行显示「已删除」徽章（划掉、压过 status）；删除确认框按 `GET /my/agents/{id}/delete-preview` 写后果——有历史列出保留了什么（「笔记 3 · 委托 12」），没历史写「彻底移除，名字可以再用」。详情页「已停用（删除的终态）」那句改掉，停用不再是删除的终态。
+- 真库核验：`alembic upgrade head` 实跑，`alembic_version=20261207_agent_deleted_at`；`pg_indexes` 里 `uq_agent_name_active ... WHERE (deleted_at IS NULL)`，`pg_constraint` 只剩 `pk_agent` / `uq_agent_principal_id`。`SqlAgentPurge.inspect(71)` 返回 `{has_history: false, counts: {}}`（该 agent 确实没有历史，会走硬删）。
+- 测试：新增 `backend/tests/test_agent_delete.py` 10 条（硬删/软删/二次删除幂等/手动停用仍可删/列表默认不列软删/sqlite 层名字复用与私有配置清理与审计不动与预检计数）；`test_agent_lifecycle.py` 与 `test_wake_orphans.py` 的旧删除断言按新语义改写。
+- 验证：`pytest tests -q` **1396 passed, 3 skipped**（worktree 无 `.env`，跳过的 3 条是要真库的审计枚举用例；临时补 `.env` 跑全量是 **1399 passed**，迁移已在真库实跑）；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261207_agent_deleted_at`；`check_docs.py` 0 error 0 warning；`tsc -b --noEmit` 与 `npm run build` 通过。
+
+### ✅ 已落地：用户建 agent 时选角色 + 打法（2026-11-23）
+
+- 断链：创建弹窗的「角色」原来是自由文本框（placeholder 写「稳健打板手」），打法根本没有入口；`CreateAgent` 也不校验角色是否存在、不收 `playbook_id`。手打一个不存在的角色照样建成功，20 个预设角色与 9 套打法在用户侧等于不存在。后台 `PATCH /admin/agents/{id}` 早就能绑角色与打法，本片把用户侧创建补齐到同一口径。
+- `MyAgentBody.role` 改成**必填**（不给默认角色，让用户明确选）；`POST /my/agents` 新增 `playbook_id`。角色不存在 → 409 `agent.role_not_found`，打法不存在 → 409 `agent.playbook_not_found`。
+- **先校验、后写**：`CreateAgent.execute` 在建 principal 之前完成角色/打法校验，失败时一条记录都不留（建 principal 是写操作，校验后置会留下半条链）。
+- 跨域只读端口 `RoleCatalogPort`（`role_mandate` / `playbook_exists` / `allowed_playbooks`），实现 `identity/infrastructure/role_catalog.py` 用 `table()` 投影 `role` / `playbook`，**不 import strategy 的 ORM**——否则 identity 建 agent 这条链路就把两个域焊死。`allowed_playbooks` 的 `[]` 与 `None` 都归一成「不限制」，口径与 `mcp_server.py` 的 `role_create` 描述一致（**空=不限**）；列是 `NOT NULL DEFAULT '[]'`，按「`[]` = 什么都不允许」实现的话，新建一个不指定打法的角色就再也绑不上任何打法，而「不限」反而无法表达。想全禁请用 `mandate.forbidden`。
+- 四个比例的解析顺序收敛到用例层：**显式值 → 角色 `mandate` → `settings.default_*`**，写成 `explicit if explicit is not None else mandate.get(field) or settings.default_x`。`or` 是刻意的：角色 mandate 里写 0 等于没写（风控不接受 0 上限），`dict.get(field, default)` 在「键存在但值是 None」时不会兜底。`CreateAgent` 签名上的硬编码默认值（settings 的复制品）删掉，默认值 single source 回到 settings；`DEFAULT_MANDATE`（新建**角色**的兜底）是另一件事，没有动。
+- `GET /strategy/roles` / `/playbooks` 新增 `current_viewer`：`require_agent` 对「账号下还没有 agent」的用户会以 `agent.none` 拒绝，而新建 agent 的第一步就是选角色——不放行的话角色下拉永远是空的。只放行 GET（可见性过滤仍是 `viewer_agent_id=None` → 只看公开条目），写接口继续走 `current_actor`。
+- 前端：创建弹窗抽成 `components/agent-create-dialog.tsx`（AgentsPage 与对话页首次接入复用）。角色用 Popover + Command 选，每项显示名字、风格与标签；选中后四个比例按角色 mandate 带出**百分数**（20 = 20%），提交时 /100，用户改了以用户为准；打法按 `allowed_playbooks` 过滤（`null` / `[]` 都全列、非空只列允许的），可不绑定。角色未选时创建按钮禁用。
+- **存量不动**：真库现有 5 个 agent 中有 `role=smoke`（`role` 表里不存在）。本片只校验**新创建**的，历史行不迁移、不改写；它们继续按原 mandate 运行。
+- 测试：新增 `backend/tests/test_my_agent_create.py` 六条（角色不存在 409 且未建 principal / 打法不存在 409 / 比例取角色 mandate / mandate 缺字段或为 0 回落 settings / 显式覆盖 / playbook_id 落库）。既有 `test_identity_workspace.py` 的 `CreateAgent` 调用补 fake catalog。
+- 验证：`pytest tests -q` **1386 passed, 3 skipped**（跳过的 3 条需要真库，worktree 无 `.env`）；`ruff check app tests` All checks passed；`alembic heads` 仍是单头 `20261206_run_heartbeat`（本片不加迁移）；`check_docs.py` 0 error 0 warning；`tsc -b --noEmit` 与 `npm run build` 通过。
 
 ### ✅ 已落地：唤醒存活判定 — 用 listener 心跳代替盲定时器（2026-12-06）
 

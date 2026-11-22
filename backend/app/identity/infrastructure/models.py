@@ -34,7 +34,14 @@ class Agent(Base):
     __tablename__ = "agent"
     __table_args__ = (
         UniqueConstraint("principal_id"),
-        UniqueConstraint("name"),
+        # 名字只在「活着的 agent」之间唯一：软删的行留着追溯历史，不能继续占名字，
+        # 否则删掉的 agent 会让同名重建永远 409。部分唯一索引替代原来的全表 UNIQUE。
+        Index(
+            "uq_agent_name_active",
+            "name",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
         Index("ix_agent_status", "status"),
         Index("ix_agent_owner", "owner_user_id"),
     )
@@ -66,6 +73,8 @@ class Agent(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
     )
+    # 软删水位（有历史的 agent 才走到这里）；NULL = 活着。
+    deleted_at: Mapped[datetime | None] = mapped_column(TZ)
 
 
 class UserAccount(Base):

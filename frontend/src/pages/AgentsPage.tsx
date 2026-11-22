@@ -4,37 +4,26 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Eye,
+  EyeOff,
   Pause,
   Play,
-  Plus,
   Wallet,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 
+import { CreateAgentDialog } from "@/components/agent-create-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-} from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { Card, CardContent } from "@/components/ui/card";
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useMyAccounts } from "@/lib/account-queries";
 import { useAuthStore } from "@/lib/auth-storage";
 import { formatDate, formatTime } from "@/lib/format";
+import { AGENT_DELETED_LABEL } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 import {
-  useCreateMyAgent,
   useMyAgents,
   useSelectedAgent,
   useSetAgentStatus,
@@ -53,82 +42,10 @@ const AUTO_LEVEL_LABEL: Record<string, string> = {
   L2: "L2 全自动",
 };
 
-function CreateAgentDialog() {
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [role, setRole] = useState("稳健打板手");
-  const mutation = useCreateMyAgent();
-
-  const submit = () => {
-    if (!name.trim()) return;
-    mutation.mutate(
-      { name: name.trim(), role: role.trim() || "稳健打板手" },
-      {
-        onSuccess: () => {
-          setName("");
-          setOpen(false);
-        },
-      },
-    );
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        <Button size="sm">
-          <Plus className="mr-1 size-4" />
-          新建 agent
-        </Button>
-      </DialogTrigger>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>新建 agent</DialogTitle>
-        </DialogHeader>
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <Label htmlFor="agent-name">名字</Label>
-            <Input
-              id="agent-name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="比如：小打板"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="agent-role">角色</Label>
-            <Input
-              id="agent-role"
-              value={role}
-              onChange={(e) => setRole(e.target.value)}
-              placeholder="稳健打板手"
-            />
-          </div>
-          {mutation.error ? (
-            <p className="text-xs text-destructive">
-              {(mutation.error as Error).message}
-            </p>
-          ) : null}
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => setOpen(false)}>
-            取消
-          </Button>
-          <Button
-            onClick={submit}
-            disabled={mutation.isPending || !name.trim()}
-          >
-            {mutation.isPending ? "创建中…" : "创建"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 /** 列表页的状态开关：乐观切换，失败自动回滚（图标按钮，卡上不多一行字）。 */
 function StatusToggle({ agent }: { agent: MyAgent }) {
   const mutation = useSetAgentStatus(agent.agent_id);
-  if (agent.status === "disabled") return null;
+  if (agent.status === "disabled" || agent.deleted_at) return null;
   const paused = agent.status === "paused";
   return (
     <Button
@@ -181,10 +98,21 @@ function AgentRow({
                 </Badge>
               ) : null}
               <Badge
-                variant={agent.status === "active" ? "secondary" : "outline"}
-                className="text-[10px] font-normal"
+                variant={
+                  agent.deleted_at
+                    ? "outline"
+                    : agent.status === "active"
+                      ? "secondary"
+                      : "outline"
+                }
+                className={cn(
+                  "text-[10px] font-normal",
+                  agent.deleted_at && "text-muted-foreground line-through"
+                )}
               >
-                {STATUS_LABEL[agent.status] ?? agent.status}
+                {agent.deleted_at
+                  ? AGENT_DELETED_LABEL
+                  : (STATUS_LABEL[agent.status] ?? agent.status)}
               </Badge>
               <Badge variant="outline" className="text-[10px] font-normal">
                 {AUTO_LEVEL_LABEL[agent.auto_level] ?? agent.auto_level}
@@ -260,7 +188,8 @@ function AgentRow({
 export function AgentsPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const agentsQuery = useMyAgents(page, pageSize);
+  const [showDeleted, setShowDeleted] = useState(false);
+  const agentsQuery = useMyAgents(page, pageSize, showDeleted);
   const accountsQuery = useMyAccounts();
   const { agent: current } = useSelectedAgent();
   const setAgentId = useAuthStore((state) => state.setAgentId);
@@ -292,7 +221,23 @@ export function AgentsPage() {
             <h1 className="text-base font-semibold">Agent 管理</h1>
           </div>
         </div>
-        <CreateAgentDialog />
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-8"
+            title={showDeleted ? "只看在用" : "显示已删除"}
+            aria-label={showDeleted ? "只看在用" : "显示已删除"}
+            aria-pressed={showDeleted}
+            onClick={() => {
+              setShowDeleted((value) => !value);
+              setPage(1);
+            }}
+          >
+            {showDeleted ? <Eye className="size-4" /> : <EyeOff className="size-4" />}
+          </Button>
+          <CreateAgentDialog />
+        </div>
       </div>
 
       {agentsQuery.isLoading ? (
