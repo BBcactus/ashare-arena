@@ -28,12 +28,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.api.admin_deps import require_admin
 from app.identity.domain.admin import AdminPrincipal
+from app.shared.audit.actions import action_label
 from app.shared.audit.store import (
     count_audit,
     iter_audit_rows,
     list_audit_by_trace,
     list_audit_page,
 )
+from app.shared.events.domain.catalog import EVENT_LABELS
 from app.shared.events.domain.models import EventRecord
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import get_session
@@ -184,7 +186,9 @@ async def admin_list_audit(
             until=until,
         ),
     )
-    return api_ok(paged)
+    return api_ok(
+        {**paged, "items": [_with_action_label(row) for row in paged["items"]]}
+    )
 
 
 @router.get("/trace/{trace_id}")
@@ -230,7 +234,7 @@ async def admin_audit_trace(
     return api_ok(
         {
             "trace_id": key,
-            "audit": audit,
+            "audit": [_with_action_label(row) for row in audit],
             "events": [_event_dict(event) for event in events],
             "summary": {
                 "audit_count": len(audit),
@@ -307,9 +311,12 @@ async def admin_export_audit(
 
 def _event_dict(event: EventRecord) -> dict[str, Any]:
     """trace 视图里的事件行：够看清「发生了什么」，不含 dedupe_key 这类内部键。"""
+    label = EVENT_LABELS.get(event.type)
     return {
         "id": event.id,
         "type": event.type,
+        # 时间线里显示中文名，原始 type 留给 payload / 排查用
+        "type_label": label.name if label is not None else event.type,
         "severity": event.severity,
         "subject_type": event.subject_type,
         "subject_id": event.subject_id,
@@ -340,13 +347,22 @@ def _csv_line(values: Sequence[Any]) -> str:
     return buffer.getvalue()
 
 
+def _with_action_label(row: dict[str, Any]) -> dict[str, Any]:
+    """行投影加中文动作名：`action` 保留原样，`action_label` 是给人看的。
+
+    原始 code 不删——排查时要拿它 grep 日志和代码。
+    """
+    return {**row, "action_label": action_label(row["action"])}
+
+
 def _export_values(row: dict[str, Any]) -> list[Any]:
     return [
         row["id"],
         _beijing_iso(row["created_at"]),
         row["actor_type"],
         row["actor_id"],
-        row["action"],
+        # CSV 是给人用 Excel 看的，动作列出中文；JSONL 保持原始 code（机器读）
+        action_label(row["action"]),
         row["subject_type"],
         row["subject_id"],
         row["trace_id"],

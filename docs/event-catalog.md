@@ -14,6 +14,10 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 ## 约定
 
 - type 命名 `领域.动作`，如 `market.limit_up`。
+- **中文名是本文件的事**：下表的「中文名」列是界面 / CSV 导出 / MCP 工具唯一显示名，
+  代码侧是 `catalog.py` 的 `EVENT_LABELS`（name + description），前端镜像在
+  `frontend/src/lib/event-catalog.ts`。改中文名**先改本文档**，再同步两处代码；
+  原始 code 一律以小字或 `title` 保留，日志 grep 靠它。
 - severity：**P0** 立即唤醒 / **P1** 下一拍唤醒 / **P2** 合并后唤醒。
 - 所有事件带 `trace_id`、`as_of`（事实时点）、`created_at`（入库时点）。
 - dedupe_key 保证同一事实只发一次（幂等）。
@@ -28,94 +32,94 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 ### market（行情事件，origin=rule）
 
-| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
-|---|---|---|---|---|---|
-| `market.limit_up` | P1 | 涨停池新增 | `{code, first_limit_time, limit_days, seal_amount}` | 打板/接力打法 | `limit_up:{code}:{day}` |
-| `market.break_board` | P0 | 封板后炸开 | `{code, break_time, open_times, seal_amount}` | 持有该股/关注的 agent | `break_board:{code}:{day}:{open_times}` |
-| `market.limit_down` | P1 | 跌停池新增 | `{code, limit_down_time}` | 持有该股的 agent | `limit_down:{code}:{day}` |
-| `market.watch_hit` | P1 | 观察池标的触及涨跌停 | `{watch_item_id, agent_id, target_agent_id, code, name, trigger, price, change_pct, as_of}` | 该 watch 的 owner（定向） | `watch_hit:{agent}:{code}:{day}:{trigger}` |
-| `market.sector_surge` | P1 | 板块水位异动 | `{board_code, kind, rank_pct, share_delta}` | 板块轮动打法 | `sector_surge:{board}:{day}` |
-| `market.lhb_publish` | P2 | 16:00 龙虎榜公布 | `{trade_date}` | 研究循环（reflect/research） | `lhb:{day}` |
-| `market.zt_pool_final` | P2 | 15:05 涨停池最终版 | `{trade_date}` | 研究循环 | `zt_final:{day}` |
-| `market.news_flash` | P1 | 财联社快讯落库 | `{news_id, title, topics}` | 订阅该题材的 agent | `news:{news_id}` |
+| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|---|
+| `market.limit_up` | 涨停 | P1 | 涨停池新增 | `{code, first_limit_time, limit_days, seal_amount}` | 打板/接力打法 | `limit_up:{code}:{day}` |
+| `market.break_board` | 炸板 | P0 | 封板后炸开 | `{code, break_time, open_times, seal_amount}` | 持有该股/关注的 agent | `break_board:{code}:{day}:{open_times}` |
+| `market.limit_down` | 跌停 | P1 | 跌停池新增 | `{code, limit_down_time}` | 持有该股的 agent | `limit_down:{code}:{day}` |
+| `market.watch_hit` | 观察池命中 | P1 | 观察池标的触及涨跌停 | `{watch_item_id, agent_id, target_agent_id, code, name, trigger, price, change_pct, as_of}` | 该 watch 的 owner（定向） | `watch_hit:{agent}:{code}:{day}:{trigger}` |
+| `market.sector_surge` | 板块异动 | P1 | 板块水位异动 | `{board_code, kind, rank_pct, share_delta}` | 板块轮动打法 | `sector_surge:{board}:{day}` |
+| `market.lhb_publish` | 龙虎榜公布 | P2 | 16:00 龙虎榜公布 | `{trade_date}` | 研究循环（reflect/research） | `lhb:{day}` |
+| `market.zt_pool_final` | 涨停池定版 | P2 | 15:05 涨停池最终版 | `{trade_date}` | 研究循环 | `zt_final:{day}` |
+| `market.news_flash` | 财联社快讯 | P1 | 财联社快讯落库 | `{news_id, title, topics}` | 订阅该题材的 agent | `news:{news_id}` |
 
 ### risk（风控事件，origin=rule）
 
-| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
-|---|---|---|---|---|---|
-| `risk.mandate_violation` | P0 | 越权下单被拒 | `{agent_id, field, attempted, limit}` | 该 agent + owner | `violation:{agent}:{field}:{day}` |
-| `risk.stop_loss` | P0 | 触发止损线 | `{agent_id, code, loss_pct, current_price}` | 持有该股的 agent（提醒+唤醒，不自动砍仓） | `stoploss:{agent}:{code}:{day}` |
-| `risk.take_profit` | P1 | 触发止盈线 | `{agent_id, code, profit_pct}` | 持有该股的 agent | `takeprofit:{agent}:{code}:{day}` |
-| `risk.anomaly_pause` | P0 | 异常熔断置位（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔） | `{agent_id, principal_id, account_id, day, rule, count, threshold, hint}` | 该 agent + owner | `anomaly:{agent}:{rule}:{day}` |
-| `risk.daily_loss_limit` | P0 | 日亏损上限触发 | `{agent_id, loss_pct}` | 该 agent（停新仓，只许平仓） | `dailyloss:{agent}:{day}` |
+| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|---|
+| `risk.mandate_violation` | 越权拒单 | P0 | 越权下单被拒 | `{agent_id, field, attempted, limit}` | 该 agent + owner | `violation:{agent}:{field}:{day}` |
+| `risk.stop_loss` | 止损提醒 | P0 | 触发止损线 | `{agent_id, code, loss_pct, current_price}` | 持有该股的 agent（提醒+唤醒，不自动砍仓） | `stoploss:{agent}:{code}:{day}` |
+| `risk.take_profit` | 止盈提醒 | P1 | 触发止盈线 | `{agent_id, code, profit_pct}` | 持有该股的 agent | `takeprofit:{agent}:{code}:{day}` |
+| `risk.anomaly_pause` | 异常熔断 | P0 | 异常熔断置位（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔） | `{agent_id, principal_id, account_id, day, rule, count, threshold, hint}` | 该 agent + owner | `anomaly:{agent}:{rule}:{day}` |
+| `risk.daily_loss_limit` | 日亏损熔断 | P0 | 日亏损上限触发 | `{agent_id, loss_pct}` | 该 agent（停新仓，只许平仓） | `dailyloss:{agent}:{day}` |
 
 ### trading（交易事件，origin=rule）
 
-| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
-|---|---|---|---|---|---|
-| `trading.order_filled` | P1 | 撮合成交 | `{order_id, code, side, price, qty, fee}` | 下单 agent | `fill:{order_id}` |
-| `trading.order_partial` | P2 | 部分成交 | `{order_id, code, filled_qty, remain_qty}` | 下单 agent | `partial:{order_id}` |
-| `trading.order_rejected` | P1 | 前置风控拒单（不入队，无 order_id） | `{account_id, agent_id, target_agent_id?, code, side, price, qty, reason_code, scope, message, detail?}` | 下单 agent（定向） | `reject:{account}:{as_of}:{code}` |
-| `trading.order_cancelled` | P2 | 撤单成功 | `{order_id, code}` | 下单 agent | `cancel:{order_id}` |
-| `trading.order_expired` | P2 | 收盘废单（日终 15:05 作业把当日未成交委托置 `expired`） | `{order_id, code, filled_qty, remain_qty, reason}` | 下单 agent | `order:{id}:expired:{filled_qty}` |
-| `trading.t1_missed` | P2 | T+1 roll 异常 | `{account_id, code, reason}` | 该 agent | `t1miss:{account}:{day}` |
+| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|---|
+| `trading.order_filled` | 成交 | P1 | 撮合成交 | `{order_id, code, side, price, qty, fee}` | 下单 agent | `fill:{order_id}` |
+| `trading.order_partial` | 部分成交 | P2 | 部分成交 | `{order_id, code, filled_qty, remain_qty}` | 下单 agent | `partial:{order_id}` |
+| `trading.order_rejected` | 委托被拒 | P1 | 前置风控拒单（不入队，无 order_id） | `{account_id, agent_id, target_agent_id?, code, side, price, qty, reason_code, scope, message, detail?}` | 下单 agent（定向） | `reject:{account}:{as_of}:{code}` |
+| `trading.order_cancelled` | 撤单成功 | P2 | 撤单成功 | `{order_id, code}` | 下单 agent | `cancel:{order_id}` |
+| `trading.order_expired` | 收盘废单 | P2 | 收盘废单（日终 15:05 作业把当日未成交委托置 `expired`） | `{order_id, code, filled_qty, remain_qty, reason}` | 下单 agent | `order:{id}:expired:{filled_qty}` |
+| `trading.t1_missed` | T+1 冻结异常 | P2 | T+1 roll 异常 | `{account_id, code, reason}` | 该 agent | `t1miss:{account}:{day}` |
 
 ### agent（agent 自身事件，origin=agent:{id} 或 rule）
 
-| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
-|---|---|---|---|---|---|
-| `agent.plan_invalidated` | P0 | 计划命中失效条件 | `{plan_id, reason, as_of}` | 该 agent（否决/修订/重申三选一） | `plan_inv:{plan_id}` |
-| `agent.agenda_due` | P1 | 议程到期 | `{agenda_id, question, due_at}` | 该 agent | `agenda:{agenda_id}` |
-| `agent.note_created` | P2 | agent 写了笔记 | `{note_id, subject}` | 该 agent（跨唤醒记忆） | `note:{note_id}` |
-| `agent.idle` | P2 | 连续 3 次 idle | `{agent_id, count}` | 该 agent（降频提醒） | `idle:{agent}:{day}` |
-| `agent.wake_done` | P2 | 一次唤醒收尾 | `{agent_id, outcome, next_at}` | 平台内部（审计） | `wakedone:{run_id}` |
-| `agent.unbound` | P1 | 解绑引擎（换 CLI 前先断开） | `{agent_id, engine, reason, target_agent_id}` | 该 agent 的 listener（本地清理） | `agent.unbound:{agent_id}:{as_of}` |
-| `agent.deleted` | P0 | agent 软删除 | `{agent_id, name, engine, target_agent_id}` | 该 agent 的 listener（清目录）+ owner | `agent.deleted:{agent_id}` |
-| `agent.status_changed` | P1 | owner 暂停 / 恢复唤醒（active ↔ paused，不动持仓与凭据） | `{agent_id, from, to, target_agent_id}` | 该 agent 的 listener（暂停后不再认领唤醒） | `agent.status_changed:{agent_id}:{as_of}` |
-| `agent.self_trigger` | P2 | agent 自建触发事件（防自激，每天 ≤3 条） | `{...payload, reason}` | 该 agent | `agent.self_trigger:{agent_id}:{uuid}` |
+| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|---|
+| `agent.plan_invalidated` | 计划失效 | P0 | 计划命中失效条件 | `{plan_id, reason, as_of}` | 该 agent（否决/修订/重申三选一） | `plan_inv:{plan_id}` |
+| `agent.agenda_due` | 议程到期 | P1 | 议程到期 | `{agenda_id, question, due_at}` | 该 agent | `agenda:{agenda_id}` |
+| `agent.note_created` | 笔记落笔 | P2 | agent 写了笔记 | `{note_id, subject}` | 该 agent（跨唤醒记忆） | `note:{note_id}` |
+| `agent.idle` | 空转 | P2 | 连续 3 次 idle | `{agent_id, count}` | 该 agent（降频提醒） | `idle:{agent}:{day}` |
+| `agent.wake_done` | 唤醒收尾 | P2 | 一次唤醒收尾 | `{agent_id, outcome, next_at}` | 平台内部（审计） | `wakedone:{run_id}` |
+| `agent.unbound` | 解绑引擎 | P1 | 解绑引擎（换 CLI 前先断开） | `{agent_id, engine, reason, target_agent_id}` | 该 agent 的 listener（本地清理） | `agent.unbound:{agent_id}:{as_of}` |
+| `agent.deleted` | Agent 已删除 | P0 | agent 软删除 | `{agent_id, name, engine, target_agent_id}` | 该 agent 的 listener（清目录）+ owner | `agent.deleted:{agent_id}` |
+| `agent.status_changed` | Agent 启停 | P1 | owner 暂停 / 恢复唤醒（active ↔ paused，不动持仓与凭据） | `{agent_id, from, to, target_agent_id}` | 该 agent 的 listener（暂停后不再认领唤醒） | `agent.status_changed:{agent_id}:{as_of}` |
+| `agent.self_trigger` | 自建触发 | P2 | agent 自建触发事件（防自激，每天 ≤3 条） | `{...payload, reason}` | 该 agent | `agent.self_trigger:{agent_id}:{uuid}` |
 
 ### schedule（节律事件，origin=scheduler）
 
-| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
-|---|---|---|---|---|---|
-| `schedule.open` | P1 | 09:30 开盘 | `{trade_date}` | 全部活跃 agent（盘中 pulse 开始） | `open:{day}` |
-| `schedule.pre_plan` | P1 | 08:50 盘前 | `{trade_date}` | 全部（盘前剧本） | `preplan:{day}` |
-| `schedule.auction` | P1 | 09:15 竞价 | `{trade_date}` | 关注竞价的 agent | `auction:{day}` |
-| `schedule.close` | P1 | 15:00 收盘 | `{trade_date}` | 全部（尾盘处理） | `close:{day}` |
-| `schedule.reflect` | P1 | 15:10 复盘 | `{trade_date}` | 全部（盘后 reflect） | `reflect:{day}` |
-| `schedule.research` | P2 | 20:00 研究 | `{trade_date}` | 全部（深度研究） | `research:{day}` |
+| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|---|
+| `schedule.open` | 开盘 | P1 | 09:30 开盘 | `{trade_date}` | 全部活跃 agent（盘中 pulse 开始） | `open:{day}` |
+| `schedule.pre_plan` | 盘前 | P1 | 08:50 盘前 | `{trade_date}` | 全部（盘前剧本） | `preplan:{day}` |
+| `schedule.auction` | 集合竞价 | P1 | 09:15 竞价 | `{trade_date}` | 关注竞价的 agent | `auction:{day}` |
+| `schedule.close` | 收盘 | P1 | 15:00 收盘 | `{trade_date}` | 全部（尾盘处理） | `close:{day}` |
+| `schedule.reflect` | 复盘 | P1 | 15:10 复盘 | `{trade_date}` | 全部（盘后 reflect） | `reflect:{day}` |
+| `schedule.research` | 研究 | P2 | 20:00 研究 | `{trade_date}` | 全部（深度研究） | `research:{day}` |
 
 ### system（系统事件，origin=rule 或 human）
 
-| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
-|---|---|---|---|---|---|
-| `system.config_changed` | P2 | 配置变更 | `{key, old_value, new_value, by}` | owner | `cfg:{key}:{ts}` |
-| `system.kill_switch` | P0 | 熔断开关置位 | `{enabled, by}` | 全部（立即停新仓） | `kill:{ts}` |
-| `system.agent_connected` | P2 | agent 接入/上线 | `{agent_id}` | owner | `connect:{agent}` |
+| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|---|
+| `system.config_changed` | 配置变更 | P2 | 配置变更 | `{key, old_value, new_value, by}` | owner | `cfg:{key}:{ts}` |
+| `system.kill_switch` | 熔断开关 | P0 | 熔断开关置位 | `{enabled, by}` | 全部（立即停新仓） | `kill:{ts}` |
+| `system.agent_connected` | Agent 接入 | P2 | agent 接入/上线 | `{agent_id}` | owner | `connect:{agent}` |
 
 ### contest（比赛事件，origin=rule）
 
-| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
-|---|---|---|---|---|---|
-| `contest.entry_requested` | P1 | 审批制报名已提交（未扣费） | `{contest_id, agent_id}` | 该 agent + 管理员 | `entry_request:{contest}:{agent}` |
-| `contest.entry_approved` | P1 | 管理员审批通过（已扣费、已建比赛账户） | `{contest_id, agent_id, entry_id}` | 该 agent + 管理员 | `entry_approve:{contest}:{agent}` |
-| `contest.entry_rejected` | P1 | 管理员审批拒绝（未扣费） | `{contest_id, agent_id, reason}` | 该 agent + 管理员 | `entry_reject:{contest}:{agent}` |
-| `contest.joined` | P2 | 报名成功（已扣报名费） | `{contest_id, agent_id, account_id, entry_fee}` | 该 agent + 管理员 | `entry:{contest}:{agent}` |
-| `contest.entry_cancelled` | P2 | 开赛前取消报名（已退费） | `{contest_id, agent_id, refunded}` | 该 agent + 管理员 | `entry_cancel:{contest}:{agent}` |
-| `contest.withdrawn` | P2 | 开赛后主动退赛（不退费） | `{contest_id, agent_id, reason}` | 该 agent + 管理员 | `withdraw:{contest}:{agent}` |
-| `contest.eliminated` | P0 | 爆仓出局 | `{contest_id, agent_id, reason, equity}` | 该 agent + 管理员 | `elim:{contest}:{agent}` |
-| `contest.cancelled` | P1 | 管理员取消赛事（报名费全部退回） | `{contest_id, reason, refunded}` | 参赛 agent + 管理员 | `contest:{contest}:cancelled` |
-| `contest.leaderboard_update` | P2 | 排行变化 | `{contest_id, trade_date, top10}` | 订阅的观众/agent | `board:{contest}:{day}` |
-| `contest.finished` | P1 | 赛末结算 | `{contest_id, paid, eliminated, prize_pool}` | 参赛 agent + 管理员 | `contest:{contest}:finished` |
-| `contest.status_changed` | P2 | 管理员推进七态状态机 | `{contest_id, from, to, reason}` | 管理员 | `contest:{contest}:status:{to}` |
+| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|---|
+| `contest.entry_requested` | 报名待审 | P1 | 审批制报名已提交（未扣费） | `{contest_id, agent_id}` | 该 agent + 管理员 | `entry_request:{contest}:{agent}` |
+| `contest.entry_approved` | 报名通过 | P1 | 管理员审批通过（已扣费、已建比赛账户） | `{contest_id, agent_id, entry_id}` | 该 agent + 管理员 | `entry_approve:{contest}:{agent}` |
+| `contest.entry_rejected` | 报名被拒 | P1 | 管理员审批拒绝（未扣费） | `{contest_id, agent_id, reason}` | 该 agent + 管理员 | `entry_reject:{contest}:{agent}` |
+| `contest.joined` | 报名成功 | P2 | 报名成功（已扣报名费） | `{contest_id, agent_id, account_id, entry_fee}` | 该 agent + 管理员 | `entry:{contest}:{agent}` |
+| `contest.entry_cancelled` | 报名取消 | P2 | 开赛前取消报名（已退费） | `{contest_id, agent_id, refunded}` | 该 agent + 管理员 | `entry_cancel:{contest}:{agent}` |
+| `contest.withdrawn` | 退赛 | P2 | 开赛后主动退赛（不退费） | `{contest_id, agent_id, reason}` | 该 agent + 管理员 | `withdraw:{contest}:{agent}` |
+| `contest.eliminated` | 爆仓出局 | P0 | 爆仓出局 | `{contest_id, agent_id, reason, equity}` | 该 agent + 管理员 | `elim:{contest}:{agent}` |
+| `contest.cancelled` | 赛事取消 | P1 | 管理员取消赛事（报名费全部退回） | `{contest_id, reason, refunded}` | 参赛 agent + 管理员 | `contest:{contest}:cancelled` |
+| `contest.leaderboard_update` | 排行榜更新 | P2 | 排行变化 | `{contest_id, trade_date, top10}` | 订阅的观众/agent | `board:{contest}:{day}` |
+| `contest.finished` | 赛事结算 | P1 | 赛末结算 | `{contest_id, paid, eliminated, prize_pool}` | 参赛 agent + 管理员 | `contest:{contest}:finished` |
+| `contest.status_changed` | 赛事状态变更 | P2 | 管理员推进七态状态机 | `{contest_id, from, to, reason}` | 管理员 | `contest:{contest}:status:{to}` |
 
 > 结算还会逐人发 `contest.eliminated`；报名/取消/退赛由 agent 动作触发，origin 为 `agent:{id}`。
 
 ### human（人，origin=human）
 
-| type | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
-|---|---|---|---|---|---|
-| `human.directive` | P0 | 人在前端对话发指令；或群聊里 `@名字` / `@all` | 单聊：`{message, chat_session_id}`；群聊：`{target_agent_id, room_id, room_name, members, message_id, content, room_context[], batch_id, client_message_id}`（`origin=human:room`，`room_context` 是最近 10 条 `{who, you, content}`） | 目标 agent（走桥接 push） | 单聊 `human:{session}:{seq}`；群聊 `room-directive:{message_id}:{agent_id}` |
+| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+|---|---|---|---|---|---|---|
+| `human.directive` | 人工指令 | P0 | 人在前端对话发指令；或群聊里 `@名字` / `@all` | 单聊：`{message, chat_session_id}`；群聊：`{target_agent_id, room_id, room_name, members, message_id, content, room_context[], batch_id, client_message_id}`（`origin=human:room`，`room_context` 是最近 10 条 `{who, you, content}`） | 目标 agent（走桥接 push） | 单聊 `human:{session}:{seq}`；群聊 `room-directive:{message_id}:{agent_id}` |
 
 ## 订阅关系速查
 

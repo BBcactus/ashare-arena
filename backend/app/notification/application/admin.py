@@ -21,6 +21,7 @@ from typing import Any
 
 from app.core.config import Settings, settings
 from app.notification.domain.models import (
+    NOTIFICATION_KIND_LABELS,
     SEVERITY_LABELS,
     Channel,
     Notification,
@@ -122,6 +123,11 @@ class NotificationStats:
             "by_kind": _counts(raw.get("by_kind")),
             "by_severity": _counts(raw.get("by_severity")),
             "by_channel": _counts(raw.get("by_channel")),
+            # 全部 kind 的中文名（不只是有数据的那些）：前端拿它渲染筛选按钮，
+            # 不用在页面里再抄一份 kind 清单
+            "kind_labels": {
+                kind.value: label for kind, label in NOTIFICATION_KIND_LABELS.items()
+            },
         }
 
 

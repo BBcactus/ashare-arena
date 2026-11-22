@@ -16,6 +16,7 @@ from enum import StrEnum
 from typing import Any
 
 from app.agent.domain.ports import AgentRepositoryPort
+from app.shared.events.domain.catalog import EVENT_LABELS
 from app.shared.events.domain.models import EventRecord, RunRecord
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import InvalidArgument
@@ -52,39 +53,10 @@ _PREFIX_CATEGORY: dict[str, ActivityCategory] = {
     "agent.note": ActivityCategory.MEMORY,
 }
 
-#: 事件类型的短标题（详情面板和列表共用，避免前端再维护一份映射）。
+#: 事件类型的短标题：从 `shared/events/domain/catalog.EVENT_LABELS` 派生，
+#: 这里**不维护第二份中文名**——同一类型在两处叫法不同就是 bug（CLAUDE.md 铁律 3）。
 _TYPE_TITLE: dict[str, str] = {
-    "market.limit_up": "涨停",
-    "market.break_board": "炸板",
-    "market.limit_down": "跌停",
-    "market.sector_surge": "板块异动",
-    "market.news_flash": "快讯",
-    "risk.mandate_violation": "越权拒单",
-    "risk.stop_loss": "止损提醒",
-    "risk.take_profit": "止盈提醒",
-    "risk.anomaly_pause": "异常暂停",
-    "risk.daily_loss_limit": "日亏损熔断",
-    "trading.order_filled": "成交",
-    "trading.order_partial": "部分成交",
-    "trading.order_rejected": "拒单",
-    "trading.order_cancelled": "撤单",
-    "trading.order_expired": "订单过期",
-    "trading.t1_missed": "T+1 错过",
-    "agent.plan_invalidated": "计划失效",
-    "agent.agenda_due": "议程到期",
-    "agent.note_created": "记笔记",
-    "agent.idle": "空转",
-    "agent.wake_done": "唤醒收尾",
-    "agent.unbound": "解绑引擎",
-    "agent.deleted": "agent 删除",
-    "agent.status_changed": "暂停 / 恢复",
-    "human.directive": "owner 指令",
-    "system.kill_switch": "熔断",
-    "system.config_changed": "配置变更",
-    "system.agent_connected": "agent 接入",
-    "contest.eliminated": "比赛淘汰",
-    "contest.finished": "比赛结束",
-    "contest.leaderboard_update": "排行榜更新",
+    event_type: label.name for event_type, label in EVENT_LABELS.items()
 }
 
 #: payload 里能直接点开的关联对象（key → 中文名）。顺序即展示顺序。

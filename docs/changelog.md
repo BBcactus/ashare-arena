@@ -12,6 +12,20 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：中文标签 — 后端唯一事实来源 + 三个 code 泄漏页（2026-11-22）
+
+- 断链：界面上到处是英文 code，而且同一概念在不同页面写法不同、有的页面干脆漏英文——事件类型直接显示 `market.limit_up`、审计动作直接显示 `admin.agent.update`（筛选框 `placeholder="action"`）、唤醒状态徽章 `{status}`、`AdminTasksPage` 的 `STATE_LABEL[row.status] ?? row.status` 兜底回英文。owner 的原话是「全部将功能与事件等增加中文描述，不然看不懂是什么作用，整个项目以中文语境为主」。根因不是缺文案，是**没有唯一事实来源**：四份 ad-hoc 映射散在各页，加一个 code 谁也不会想起去补。
+- 收敛口径：**后端定义的 code 由后端给中文**（`*_label` 随 API 返回，CSV 导出直接用中文、JSONL 保持原样给机器读），**纯前端枚举进 `frontend/src/lib/labels.ts`**，且一律 `Record<Union, string>`——漏一个状态 `tsc` 就红，比写测试更早发现问题。
+- 后端新增：`catalog.py` 的 `EventLabel` / `EVENT_LABELS` / `label_of`（49 条，覆盖 `EVENT_SEVERITY` 全集）、`shared/audit/actions.py` 的 `AUDIT_ACTION_LABELS` / `action_label`（80 个 action 字面量 + 10 个常量形式的动作码）、`notification/domain/models.py` 的 `NOTIFICATION_KIND_LABELS`、`identity/domain/permissions.py` 的 `PERMISSION_LABELS`（30 个权限点）/ `permission_label`。
+- 后端契约只加不改：审计列表与 trace 响应加 `action_label`，事件列表 / 详情 / 死信摘要加 `type_label` + `type_description`，通知 `to_fact()` 加 `kind_label`、`/stats` 加 `kind_labels`（全量，前端拿它渲染筛选按钮，删掉页面里的 `KIND_OPTIONS`），管理员响应加 `role_permission_labels` / 角色加 `permission_labels`。老字段一个没动。
+- `activity.py` 的 32 条手写 `_TYPE_TITLE` 改为从 `EVENT_LABELS` 派生——同一类型两处中文名就是 bug（铁律 3）。副作用：聊天气泡「被唤醒 · X」的短标题跟着统一（快讯→财联社快讯、拒单→委托被拒、T+1 错过→T+1 冻结异常、比赛淘汰→爆仓出局 等），`test_chat_watchlist.py` 断言不变。
+- 前端：`event-catalog.ts` 的 `EventTypeOption` 加 `label` / `description`（49 条与后端一字不差，有测试兜着）+ `eventTypeLabel()` / `eventTypeDescription()`；`labels.ts` 集中 `AGENT_STATUS_LABEL` / `WAKE_STATUS_LABEL` / `RUN_STATE_LABEL` / `TASK_KIND_LABEL` / `TASK_TRIGGER_LABEL` / `SEVERITY_LABEL` / `AUDIT_ACTOR_LABEL` / `AUDIT_RESULT_LABEL` / `LIVENESS_LABEL` / `APIKEY_STATUS_LABEL` / `PLAN_STATUS_LABEL` / `CONTEST_STATUS_LABEL` 与 `labelOf()`（未知值原样返回，不显示「未知」——新 code 一眼可见）。
+- 三个 code 泄漏页接通：`AdminEventsPage`（事件表 type 列中文 + 原始 code 小字、类型单选/多选显示中文名但仍按 code 搜索、订阅 `matched_event_types` 徽章中文、死信与丢弃确认中文、唤醒状态走 `WAKE_STATUS_LABEL`、手动发事件 datalist 显示中文名）、`AdminAuditPage` + `AdminAuditTraceSheet`（动作列 `action_label` + code 小字、筛选框占位改成「动作（如 agent.status_changed）」、trace 事件类型中文、actor/result 走 labels.ts）、`AdminNotificationsPage`（后端 `kind_label` / `kind_labels` 替掉页面内的映射）。
+- 防漏测试：`backend/tests/test_labels_inventory.py` 7 条——事件标签全集相等、名字/说明非空且不重名、前端 `event-catalog.ts` 与后端逐条一致、扫 `app/**/*.py` 的 `action="..."` 与 `"域:资源:动作"` 字面量断言都有中文名（`app/` 之外不扫，测试里的假 action 不该逼产品登记）、通知 kind 全集相等。以后新加 code 忘了写中文名，CI 直接红。
+- 文档：`event-catalog.md` 8 张表全部加「中文名」列并声明它是界面/CSV/MCP 的唯一显示名（顺带补了漏掉的 `trading.t1_missed` 行）；`data-model.md` 所有状态枚举补中文（并把 plan 的取值改成与 `PlanStatus` 一致的 `invalidated` / `expired`）；`admin-console.md` §六加一条「界面上出现的每个 code 都要有中文名，原始 code 以小字或 `title` 保留」。
+- 取舍：① 不引 i18n 库——单语言项目，一个常量字典就够，引库是负债；② 原始 code 一律保留（小字或 `title`），排查时要 `grep` 日志；③ 事件类型实际 49 个（本片任务书写的 46 是旧数字），以 `EVENT_SEVERITY` 为准。
+- 验证：`pytest tests -q` **1363 passed**；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261205_notification_admin`（无新迁移）；`check_docs.py` 0 error 0 warning；`npm run build` 通过（`tsc -b` + vite）。
+
 ### ✅ 已落地：唤醒超时走重试退避，不再直接进死信（2026-11-22）
 
 - 断链：`ReapTimeouts`（`backend/app/shared/events/application/wake.py`）超时代关 run 后直接把 `wake_queue` 写成 `status="dead"`，绕过了 `FailWake` 那套 5s/30s/2min 的重试退避。后果：agent 因重启 / 部署 / OOM 挂一次 30 分钟，唤醒就永久进死信；可恢复故障和逻辑死循环被同等对待。真库 23 条死信的 `attempts` 全是 1（从没被重试过），是最直接的证据。`docs/agent-bridge.md` 的租约条款也只说「记 `timeout`」，没说进死信——代码把两件事绑死了。

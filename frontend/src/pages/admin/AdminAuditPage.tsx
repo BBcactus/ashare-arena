@@ -36,31 +36,22 @@ import {
   type AdminAuditRow,
 } from "@/lib/admin-api";
 import { saveBlob } from "@/lib/download";
+import { AUDIT_ACTOR_LABEL, AUDIT_RESULT_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 import { AdminAuditTraceSheet } from "./AdminAuditTraceSheet";
 
+// 选项从 labels.ts 的 Record 派生：漏一个枚举值编译就红，不在这里手抄
 const ACTOR_TYPES = [
   { value: "", label: "全部" },
-  { value: "admin", label: "管理员" },
-  { value: "agent", label: "Agent" },
-  { value: "owner", label: "用户" },
-  { value: "system", label: "系统" },
+  ...Object.entries(AUDIT_ACTOR_LABEL).map(([value, label]) => ({ value, label })),
 ];
 
 const RESULTS = [
   { value: "", label: "全部" },
-  { value: "success", label: "成功" },
-  { value: "rejected", label: "拒绝" },
-  { value: "failed", label: "失败" },
+  ...Object.entries(AUDIT_RESULT_LABEL).map(([value, label]) => ({ value, label })),
 ];
-
-const RESULT_LABEL: Record<string, string> = {
-  success: "成功",
-  rejected: "拒绝",
-  failed: "失败",
-};
 
 interface Filters {
   action: string;
@@ -147,8 +138,8 @@ export function AdminAuditPage() {
         <Input
           className="h-8 w-44"
           value={filters.action}
-          placeholder="action"
-          aria-label="action 精确匹配"
+          placeholder="动作（如 agent.status_changed）"
+          aria-label="动作精确匹配（如 agent.status_changed）"
           onChange={(event) => update({ action: event.target.value })}
         />
         <Input
@@ -263,14 +254,21 @@ export function AdminAuditPage() {
                           seconds: true,
                         })}
                       </TableCell>
-                      <TableCell className="text-sm">
-                        {row.actor_type}
+                      <TableCell className="text-sm" title={row.actor_type}>
+                        {labelOf(AUDIT_ACTOR_LABEL, row.actor_type)}
                         <span className="text-muted-foreground">
                           {" "}
                           · {row.actor_id}
                         </span>
                       </TableCell>
-                      <TableCell className="text-sm">{row.action}</TableCell>
+                      <TableCell className="text-sm">
+                        {row.action_label ?? row.action}
+                        {row.action_label ? (
+                          <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
+                            {row.action}
+                          </span>
+                        ) : null}
+                      </TableCell>
                       <TableCell className="text-sm text-muted-foreground">
                         {subjectOf(row)}
                       </TableCell>
@@ -363,7 +361,7 @@ function ResultBadge({ result }: { result: string }) {
       variant={ok ? "secondary" : "outline"}
       className={cn("text-[10px] font-normal", !ok && "text-destructive")}
     >
-      {RESULT_LABEL[result] ?? result}
+      {labelOf(AUDIT_RESULT_LABEL, result)}
     </Badge>
   );
 }

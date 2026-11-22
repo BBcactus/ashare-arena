@@ -14,6 +14,7 @@ from app.shared.events.domain.models import Severity
 
 # severity 与事件中枢同源：0=P0 / 1=P1 / 2=P2，不新造第二套口径
 __all__ = [
+    "NOTIFICATION_KIND_LABELS",
     "SEVERITY_LABELS",
     "AgentContact",
     "Channel",
@@ -50,6 +51,17 @@ class Channel(StrEnum):
     INBOX = "inbox"
     EMAIL = "email"
     SMS = "sms"
+
+
+# kind 的中文名：界面（管理端通知页 / 用户通知中心）只显示这个，原始 code 以小字保留。
+# 每个 kind 都必须有一行——`backend/tests/test_labels_inventory.py` 断言全集相等。
+NOTIFICATION_KIND_LABELS: dict[NotificationKind, str] = {
+    NotificationKind.RISK_ALERT: "风控预警",
+    NotificationKind.BUST: "爆仓",
+    NotificationKind.CONTEST: "赛况",
+    NotificationKind.ANOMALY: "异常",
+    NotificationKind.TEST: "测试消息",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +102,8 @@ class Notification:
         return {
             "id": self.id,
             "kind": self.kind,
+            # 未知 kind 原样返回：后台看得见脏数据，比抛错或显示成空好排查
+            "kind_label": NOTIFICATION_KIND_LABELS.get(self.kind, self.kind),
             "severity": int(self.severity),
             "severity_label": SEVERITY_LABELS.get(int(self.severity), "P2"),
             "channel": self.channel,

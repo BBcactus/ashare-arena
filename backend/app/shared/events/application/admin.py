@@ -32,7 +32,7 @@ from app.shared.events.domain.admin import (
     delivery_summary,
     ensure_manual_severity,
 )
-from app.shared.events.domain.catalog import is_registered
+from app.shared.events.domain.catalog import EVENT_LABELS, is_registered
 from app.shared.events.domain.matching import (
     MatchOutcome,
     expand_patterns,
@@ -65,10 +65,20 @@ def _iso(moment: datetime | None) -> str | None:
     return moment.isoformat() if moment is not None else None
 
 
+def _type_label(event_type: str) -> dict[str, str]:
+    """`type_label` / `type_description`：界面显示中文，`type` 原样保留给排查。"""
+    label = EVENT_LABELS.get(event_type)
+    return {
+        "type_label": label.name if label is not None else event_type,
+        "type_description": label.description if label is not None else "",
+    }
+
+
 def _event_dict(record: EventRecord, *, payload: bool = False) -> dict[str, Any]:
     data: dict[str, Any] = {
         "id": record.id,
         "type": record.type,
+        **_type_label(record.type),
         "severity": record.severity,
         "subject_type": record.subject_type,
         "subject_id": record.subject_id,
@@ -87,6 +97,7 @@ def _event_dict(record: EventRecord, *, payload: bool = False) -> dict[str, Any]
 def _event_summary(record: EventRecord) -> dict[str, Any]:
     return {
         "type": record.type,
+        **_type_label(record.type),
         "subject_type": record.subject_type,
         "subject_id": record.subject_id,
         "severity": record.severity,

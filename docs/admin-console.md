@@ -512,6 +512,7 @@ admin_session(
 | 危险操作 | `AlertDialog` 二次确认 + reason 输入，按钮文案带后果（「确认结算，不可逆」） |
 | 主题 | 中性色（zinc/slate），**不套用涨红跌绿** |
 | 三态 | 加载骨架 / 空态 / 错误态，与 C 端一致 |
+| 中文名 | **界面上出现的每个 code 都要有中文名**（事件类型 / 审计动作 / 通知 kind / 权限点 / 各种 status），原始 code 以小字或 `title` 保留——排查要 `grep` 日志，只看中文对不上。中文名的唯一事实来源：后端定义的 code 落在后端（`catalog.py` 的 `EVENT_LABELS`、`shared/audit/actions.py` 的 `AUDIT_ACTION_LABELS`、`notification/domain/models.py` 的 `NOTIFICATION_KIND_LABELS`、`identity/domain/permissions.py` 的 `PERMISSION_LABELS`），由 API 以 `*_label` 字段带出；纯前端枚举落 `frontend/src/lib/labels.ts`，一律 `Record<Union, string>`（漏一个状态编译就红）。不引 i18n 库——单语言项目，一个常量字典就够 |
 
 ## 七、安全与审计铁律
 

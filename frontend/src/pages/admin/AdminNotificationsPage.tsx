@@ -39,19 +39,8 @@ import {
   type AdminNotification,
   type AdminNotificationChannel,
 } from "@/lib/admin-api";
+import { SEVERITY_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
-
-const KIND_LABEL: Record<string, string> = {
-  risk_alert: "风控预警",
-  bust: "爆仓",
-  contest: "赛况",
-  anomaly: "异常",
-  test: "测试",
-};
-
-const SEVERITY_LABEL = ["P0", "P1", "P2"];
-
-const KIND_OPTIONS = ["risk_alert", "bust", "contest", "anomaly", "test"];
 
 interface Filters {
   recipient: string;
@@ -193,6 +182,8 @@ export function AdminNotificationsPage() {
 
   const rows = list.data?.items ?? [];
   const fact = stats.data;
+  // kind 中文名只认后端（`stats.kind_labels`），前端不抄第二份清单
+  const kindLabels = fact?.kind_labels ?? {};
 
   return (
     <div className="space-y-3">
@@ -213,30 +204,34 @@ export function AdminNotificationsPage() {
           >
             全部类型
           </Button>
-          {KIND_OPTIONS.map((kind) => (
+          {Object.entries(kindLabels).map(([kind, label]) => (
             <Button
               key={kind}
               size="sm"
+              title={kind}
               variant={filters.kind === kind ? "secondary" : "ghost"}
               onClick={() => update({ kind })}
-            >
-              {KIND_LABEL[kind]}
-            </Button>
-          ))}
-        </div>
-        <div className="flex items-center gap-1">
-          {SEVERITY_LABEL.map((label, index) => (
-            <Button
-              key={label}
-              size="sm"
-              variant={filters.severity === index ? "secondary" : "ghost"}
-              onClick={() =>
-                update({ severity: filters.severity === index ? null : index })
-              }
             >
               {label}
             </Button>
           ))}
+        </div>
+        <div className="flex items-center gap-1">
+          {Object.entries(SEVERITY_LABEL).map(([key, label]) => {
+            const severity = Number(key);
+            return (
+              <Button
+                key={key}
+                size="sm"
+                variant={filters.severity === severity ? "secondary" : "ghost"}
+                onClick={() =>
+                  update({ severity: filters.severity === severity ? null : severity })
+                }
+              >
+                {label}
+              </Button>
+            );
+          })}
         </div>
         <div className="flex items-center gap-1">
           {READ_OPTIONS.map((option) => (
@@ -308,7 +303,9 @@ export function AdminNotificationsPage() {
             {fact && Object.keys(fact.by_kind).length > 0 ? (
               Object.entries(fact.by_kind).map(([kind, count]) => (
                 <div key={kind} className="flex items-center justify-between text-xs">
-                  <span className="text-muted-foreground">{KIND_LABEL[kind] ?? kind}</span>
+                  <span className="text-muted-foreground" title={kind}>
+                    {kindLabels[kind] ?? kind}
+                  </span>
                   <span className="tabular-nums">{count}</span>
                 </div>
               ))
@@ -327,7 +324,7 @@ export function AdminNotificationsPage() {
               Object.entries(fact.by_severity).map(([severity, count]) => (
                 <div key={severity} className="flex items-center justify-between text-xs">
                   <span className="text-muted-foreground">
-                    {SEVERITY_LABEL[Number(severity)] ?? severity}
+                    {labelOf(SEVERITY_LABEL, severity)}
                   </span>
                   <span className="tabular-nums">{count}</span>
                 </div>
@@ -445,15 +442,15 @@ export function AdminNotificationsPage() {
                     <TableCell className="text-xs" title={`user #${row.recipient_user_id}`}>
                       {row.recipient_username ?? `#${row.recipient_user_id}`}
                     </TableCell>
-                    <TableCell className="text-xs">
-                      {KIND_LABEL[row.kind] ?? row.kind}
+                    <TableCell className="text-xs" title={row.kind}>
+                      {row.kind_label}
                     </TableCell>
                     <TableCell>
                       <Badge
                         variant={severityVariant(row.severity)}
                         className="text-[10px] font-normal"
                       >
-                        {SEVERITY_LABEL[row.severity] ?? row.severity}
+                        {labelOf(SEVERITY_LABEL, String(row.severity))}
                       </Badge>
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground">
@@ -506,14 +503,18 @@ export function AdminNotificationsPage() {
                 <SheetTitle className="pr-6 text-base">{selected.title}</SheetTitle>
               </SheetHeader>
               <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                <Badge variant="outline" className="text-[10px] font-normal">
-                  {KIND_LABEL[selected.kind] ?? selected.kind}
+                <Badge
+                  variant="outline"
+                  className="text-[10px] font-normal"
+                  title={selected.kind}
+                >
+                  {selected.kind_label}
                 </Badge>
                 <Badge
                   variant={severityVariant(selected.severity)}
                   className="text-[10px] font-normal"
                 >
-                  {SEVERITY_LABEL[selected.severity] ?? selected.severity}
+                  {labelOf(SEVERITY_LABEL, String(selected.severity))}
                 </Badge>
                 <Badge variant="outline" className="text-[10px] font-normal">
                   {selected.channel}
@@ -584,12 +585,12 @@ export function AdminNotificationsPage() {
               onChange={(event) => setTestRecipient(event.target.value)}
             />
             <div className="flex items-center gap-1">
-              {SEVERITY_LABEL.map((label, index) => (
+              {Object.entries(SEVERITY_LABEL).map(([key, label]) => (
                 <Button
-                  key={label}
+                  key={key}
                   size="sm"
-                  variant={testSeverity === index ? "secondary" : "ghost"}
-                  onClick={() => setTestSeverity(index)}
+                  variant={testSeverity === Number(key) ? "secondary" : "ghost"}
+                  onClick={() => setTestSeverity(Number(key))}
                 >
                   {label}
                 </Button>

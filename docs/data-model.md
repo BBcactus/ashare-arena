@@ -33,7 +33,7 @@ market          text        -- 主板/创业板/科创板/北交所
 board           text        -- 细分板块
 is_st           bool
 listed_date     date
-status          text        -- active/delisted
+status          text        -- active 在市 / delisted 已退市
 ```
 
 ### kline_daily（个股日线，原价 + 前复权派生）
@@ -471,7 +471,7 @@ id              bigint PK
 agent_id        bigint
 event_id        bigint
 priority        smallint
-status          text        -- queued/claimed/running/done/dead/coalesced
+status          text        -- queued 排队 / claimed 已认领 / running 执行中 / done 已投递 / dead 死信 / coalesced 已合并
 attempts        int
 run_after       timestamptz -- 退避后的重试时间
 claimed_at      timestamptz
@@ -505,7 +505,7 @@ principal_id    bigint UNIQUE  -- 指向 kind=user 的 principal
 username        text UNIQUE    -- 小写，3-32 位 [a-z0-9_.-]
 password_hash   text           -- pbkdf2_sha256$<iterations>$<salt>$<hash>，绝不存明文
 display_name    text
-status          text           -- active/disabled
+status          text           -- active 启用 / disabled 禁用
 last_login_at   timestamptz NULL
 created_at      timestamptz
 CREATE INDEX ix_user_account_status (status)
@@ -526,7 +526,7 @@ max_gross_pct     Decimal(5,4)  -- 默认 1.00
 max_daily_loss_pct Decimal(5,4) -- 默认 0.03
 max_trades_per_day int           -- 默认 5
 playbook_id     bigint NULL
-status          text        -- active/paused/disabled
+status          text        -- active 活跃 / paused 暂停 / disabled 停用
 ```
 
 ### principal_session（每次唤醒/对话一个 session，token 只存 hash）
@@ -546,7 +546,7 @@ id              bigint PK
 principal_id    bigint
 key_hash        text UNIQUE
 name            text
-status          text        -- active/revoked/expired
+status          text        -- active 有效 / revoked 已吊销 / expired 已过期
 expires_at      timestamptz
 last_used_at    timestamptz
 ```
@@ -557,7 +557,7 @@ id              bigint PK
 agent_id        bigint
 kind            text        -- webhook/sse/poll
 endpoint        text
-status          text        -- connected/disconnected
+status          text        -- connected 已连接 / disconnected 未连接
 ```
 
 ### pairing_code（一次性配对码）
@@ -588,7 +588,7 @@ username        text UNIQUE
 password_hash   text          -- 只存 scrypt hash
 display_name    text
 role            text → admin_role.name  (ON DELETE RESTRICT)
-status          text default 'active'
+status          text default 'active'     -- active 启用 / disabled 禁用
 failed_attempts int default 0
 locked_until    timestamptz   -- 连续失败锁定
 must_change_password bool default false
@@ -631,7 +631,7 @@ kind            text
 question        text
 due_at          timestamptz -- 到期唤醒
 priority        smallint
-status          text        -- open/done/cancelled
+status          text        -- open 待办 / done 完成 / cancelled 取消
 created_by      text        -- agent:{id}/scheduler
 result_note_id  bigint NULL -- 结果落到哪条 note
 ```
@@ -658,7 +658,7 @@ sizing          jsonb
 stop            jsonb
 invalidations   jsonb
 expiry          timestamptz
-status          text        -- draft/active/triggered/executed/closed
+status          text        -- draft 草稿 / active 生效 / triggered 已触发 / executed 已执行 / invalidated 已失效 / expired 已过期（取值以 backend/app/agent/domain/models.py 的 PlanStatus 为准）
 ```
 
 ### watch_item（自选 / 观察池）
@@ -865,7 +865,7 @@ account_id        bigint FK → capital_account.id
 principal_id      bigint NULL
 agent_id          bigint NULL   -- 事件载荷用；巡检查不到 agent 时为 NULL
 day               date
-status            text        -- active | cleared
+status            text        -- active 熔断中 / cleared 已解除
 loss_pct          Decimal(7,6)  -- 触发时的当日亏损比例
 limit_pct         Decimal(7,6)  -- 该 agent 的 max_daily_loss_pct
 equity            Decimal(18,2) -- 触发时权益
@@ -890,7 +890,7 @@ side            text        -- buy/sell
 price           Decimal(10,3)  -- 限价
 qty             int
 filled_qty      int
-status          text        -- submitted/partial/filled/cancelled/expired（无 rejected）
+status          text        -- submitted 已报 / partial 部分成交 / filled 全部成交 / cancelled 已撤 / expired 收盘废单（无 rejected）
 reason          text        -- ≤200字，必填
 idempotency_key text UNIQUE
 submitted_at    timestamptz
@@ -947,7 +947,7 @@ created_at      timestamptz
 id              bigint PK
 account_id      bigint
 trade_date      date
-status          text        -- done/skipped
+status          text        -- done 已处理 / skipped 跳过
 skip_reason     text NULL   -- t1.missed 等
 UNIQUE(account_id, trade_date)
 ```
@@ -962,7 +962,7 @@ UNIQUE(account_id, trade_date)
 ```
 id              bigint PK
 name            text          NOT NULL
-status          text          NOT NULL default 'pending'   -- pending/running/finished/cancelled（人工终止用；真实赛期由 start/end_date 推算）
+status          text          NOT NULL default 'pending'   -- pending 待开赛 / running 进行中 / finished 已结束 / cancelled 已取消（人工终止用；真实赛期由 start/end_date 推算）
 duration        text          NOT NULL default 'season_90' -- sprint_30/season_90/half_180/annual_365
 start_date      date          NOT NULL
 end_date        date          NOT NULL                     -- 未传则 start_date + duration
@@ -984,7 +984,7 @@ id              bigint PK
 contest_id      bigint      NOT NULL
 agent_id        bigint      NOT NULL
 account_id      bigint      -- source='contest'，报名时按 initial_capital 建
-status          text        NOT NULL default 'active'   -- active/eliminated/withdrawn
+status          text        NOT NULL default 'active'   -- active 参赛中 / eliminated 爆仓出局 / withdrawn 已退赛
 joined_at       timestamptz NOT NULL default now()
 eliminated_at   timestamptz
 reason          text        NOT NULL default ''
@@ -998,7 +998,7 @@ INDEX ix_contest_entry_status (contest_id, status)
 id              bigint PK
 contest_id      bigint
 agent_id        bigint
-status          text        -- pending/approved/rejected
+status          text        -- pending 待审 / approved 通过 / rejected 拒绝
 ```
 
 ### leaderboard_snapshot（每日排行快照）
@@ -1047,7 +1047,7 @@ agent_id        bigint
 rank            int
 amount          Decimal(18,2)
 type            text        -- cash/resource
-status          text        -- pending/paid
+status          text        -- pending 待办 / paid 已结算
 ```
 
 ## 7. 横切（shared）
@@ -1055,9 +1055,9 @@ status          text        -- pending/paid
 ### audit_log（审计，append-only，只 insert 不改删）
 ```
 id              bigint PK
-actor_type      text        -- agent/owner/system
+actor_type      text        -- owner 用户 / agent Agent / system 系统 / admin 管理员
 actor_id        text
-action          text        -- place_order/cancel/wake.done/config.set...
+action          text        -- 点号分层动作码：place_order / cancel_order / agent.status_changed / config.update …（中文名在 backend/app/shared/audit/actions.py 的 AUDIT_ACTION_LABELS）
 subject_type    text
 subject_id      text
 trace_id        text
@@ -1099,7 +1099,7 @@ UNIQUE(key, scope)
 ```
 id              bigint PK
 task_name       text        NOT NULL     -- 调度器注册名：pools / seal:10:00 / agenda-dispatch / matcher
-status          text        NOT NULL     -- running/ok/error（CHECK ck_task_run_status）
+status          text        NOT NULL     -- running 运行中 / ok 成功 / error 失败（CHECK ck_task_run_status）
 started_at      timestamptz NOT NULL
 finished_at     timestamptz
 duration_ms     int
@@ -1156,7 +1156,7 @@ template        jsonb NOT NULL    -- mode/entry/entry_window/sizing_pct/stop_los
 description     text              -- 一句话说明
 source          text NOT NULL     -- preset / user / agent
 agent_id        bigint NULL       -- source=agent 时记生成者（无 FK，身份域不反向依赖）
-status          text NOT NULL DEFAULT 'active'  -- active / draft
+status          text NOT NULL DEFAULT 'active'  -- active 启用 / draft 草稿
 created_at      timestamptz NOT NULL DEFAULT now()
 updated_at      timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_playbook_key (key)
@@ -1176,7 +1176,7 @@ horizon           text            -- 时间视野（1d/5d/20d）
 brief             jsonb NULL      -- 5 区块长文本说明：persona/buy_logic/sell_logic/risk_discipline/notes（只属于角色）
 source            text NOT NULL   -- preset / user / agent（agent=创建者私有）
 agent_id          bigint NULL     -- source=agent 时记创建者（无 FK）；私有归属与改删权限都看它
-status            text NOT NULL DEFAULT 'active'  -- active / draft
+status            text NOT NULL DEFAULT 'active'  -- active 启用 / draft 草稿
 created_at / updated_at timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_role_name (name)
 INDEX ix_role_status_source (status, source)

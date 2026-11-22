@@ -72,20 +72,16 @@ import {
 import {
   EVENT_TYPES,
   MANUAL_PUBLISH_SEVERITIES,
-  eventSeverityLabel,
+  eventTypeLabel,
 } from "@/lib/event-catalog";
+import {
+  AGENT_STATUS_LABEL,
+  SEVERITY_LABEL,
+  WAKE_STATUS_LABEL,
+  labelOf,
+} from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
-
-const STATUS_LABEL: Record<string, string> = {
-  queued: "排队",
-  claimed: "已认领",
-  running: "执行中",
-  done: "已投递",
-  coalesced: "已合并",
-  dead: "死信",
-  discarded: "已丢弃",
-};
 
 interface EventFilters {
   types: string[];
@@ -313,7 +309,15 @@ function EventsTab({
                       <TableCell className="whitespace-nowrap text-muted-foreground">
                         {formatBeijingTime(row.created_at)}
                       </TableCell>
-                      <TableCell className="text-sm">{row.type}</TableCell>
+                      <TableCell className="text-sm">
+                        {row.type_label ?? eventTypeLabel(row.type)}
+                        <span
+                          className="ml-1.5 font-mono text-[11px] text-muted-foreground"
+                          title={row.type_description ?? undefined}
+                        >
+                          {row.type}
+                        </span>
+                      </TableCell>
                       <TableCell>
                         <SeverityBadge severity={row.severity} />
                       </TableCell>
@@ -454,7 +458,7 @@ function EventDetail({
               <TableRow key={wake.id}>
                 <TableCell className="text-sm">#{wake.agent_id}</TableCell>
                 <TableCell className="text-sm">
-                  {eventSeverityLabel(wake.priority)}
+                  {labelOf(SEVERITY_LABEL, String(wake.priority))}
                 </TableCell>
                 <TableCell>
                   <StatusBadge status={wake.status} />
@@ -585,7 +589,10 @@ function DeadLettersTab() {
                   <TableCell className="text-sm num">{row.attempts}</TableCell>
                   <TableCell className="text-sm">#{row.agent_id}</TableCell>
                   <TableCell className="text-sm">
-                    {row.event.type}
+                    {row.event.type_label ?? eventTypeLabel(row.event.type)}
+                    <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
+                      {row.event.type}
+                    </span>
                     <span className="text-muted-foreground">
                       {" "}
                       · {row.event.subject_type} #{row.event.subject_id}
@@ -654,7 +661,11 @@ function DeadLettersTab() {
           <DialogHeader>
             <DialogTitle>丢弃死信 #{discarding?.id}</DialogTitle>
             <DialogDescription>
-              agent #{discarding?.agent_id} 不会再收到 {discarding?.event.type}。
+              agent #{discarding?.agent_id} 不会再收到{" "}
+              {discarding
+                ? discarding.event.type_label ?? eventTypeLabel(discarding.event.type)
+                : ""}
+              （{discarding?.event.type}）。
               事件本身保留在事件流里，只是这条投递记录不再重投。
             </DialogDescription>
           </DialogHeader>
@@ -692,12 +703,6 @@ function DeadLettersTab() {
 
 /* ---------------------------------- 订阅 ---------------------------------- */
 
-const AGENT_STATUS_LABEL: Record<string, string> = {
-  active: "活跃",
-  paused: "暂停",
-  disabled: "停用",
-};
-
 /** `budget` / `where` 是自由 JSON：压成一串 `k=v`，空对象给 `—`。 */
 function formatConditions(value: Record<string, unknown>): string {
   const entries = Object.entries(value ?? {});
@@ -731,7 +736,7 @@ function AgentStatusBadge({ status }: { status: string | null }) {
         status !== "active" && "text-muted-foreground"
       )}
     >
-      {AGENT_STATUS_LABEL[status] ?? status}
+      {labelOf(AGENT_STATUS_LABEL, status)}
     </Badge>
   );
 }
@@ -875,7 +880,7 @@ function SubscriptionsTab({
                         </span>
                       </TableCell>
                       <TableCell className="text-sm">
-                        {eventSeverityLabel(row.priority)}
+                        {labelOf(SEVERITY_LABEL, String(row.priority))}
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground">
                         {formatConditions(row.budget)}
@@ -948,7 +953,7 @@ function SubscriptionDetail({ agentId }: { agentId: number }) {
           {subscription.agent_name ?? `#${subscription.agent_id}`}
           <AgentStatusBadge status={subscription.agent_status} />
           <span className="text-xs font-normal text-muted-foreground">
-            {eventSeverityLabel(subscription.priority)}
+            {labelOf(SEVERITY_LABEL, String(subscription.priority))}
           </span>
         </SheetTitle>
         <SheetDescription className="sr-only">
@@ -960,8 +965,13 @@ function SubscriptionDetail({ agentId }: { agentId: number }) {
         <p className="text-xs text-muted-foreground">覆盖 {subscription.matched_event_types.length} 个事件类型</p>
         <div className="flex flex-wrap gap-1">
           {subscription.matched_event_types.map((eventType) => (
-            <Badge key={eventType} variant="outline" className="text-[10px] font-normal">
-              {eventType}
+            <Badge
+              key={eventType}
+              variant="outline"
+              className="text-[10px] font-normal"
+              title={eventType}
+            >
+              {eventTypeLabel(eventType)}
             </Badge>
           ))}
         </div>
@@ -1038,8 +1048,8 @@ function EventTypeSelect({
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button size="sm" variant="outline">
-          {value ?? "全部事件类型"}
+        <Button size="sm" variant="outline" title={value ?? undefined}>
+          {value ? eventTypeLabel(value) : "全部事件类型"}
           <ChevronDown className="ml-1 h-3.5 w-3.5" />
         </Button>
       </PopoverTrigger>
@@ -1065,7 +1075,10 @@ function EventTypeSelect({
                         value === option.type ? "opacity-100" : "opacity-0"
                       )}
                     />
-                    <span className="flex-1 text-xs">{option.type}</span>
+                    <span className="flex-1 text-xs">{option.label}</span>
+                    <span className="text-[10px] text-muted-foreground">
+                      {option.type}
+                    </span>
                   </CommandItem>
                 ))}
               </CommandGroup>
@@ -1165,7 +1178,7 @@ function PublishDialog({
               />
               <datalist id="publish-event-types">
                 {EVENT_TYPES.map((item) => (
-                  <option key={item.type} value={item.type} />
+                  <option key={item.type} value={item.type} label={item.label} />
                 ))}
               </datalist>
             </div>
@@ -1179,7 +1192,7 @@ function PublishDialog({
                     variant={severity === value ? "secondary" : "ghost"}
                     onClick={() => setSeverity(value)}
                   >
-                    {eventSeverityLabel(value)}
+                    {labelOf(SEVERITY_LABEL, String(value))}
                   </Button>
                 ))}
               </div>
@@ -1243,7 +1256,11 @@ function PublishDialog({
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>
-              以 {eventSeverityLabel(severity)} 发布 {type}
+              以 {labelOf(SEVERITY_LABEL, String(severity))} 发布{" "}
+              {eventTypeLabel(type)}
+              <span className="ml-1.5 font-mono text-xs font-normal text-muted-foreground">
+                {type}
+              </span>
             </DialogTitle>
             <DialogDescription>
               会立刻唤醒订阅该类型的 agent（P0 不受预算裁剪）。
@@ -1286,7 +1303,7 @@ function SeverityBadge({ severity }: { severity: number }) {
     severity === 0 ? "destructive" : severity === 1 ? "secondary" : "outline";
   return (
     <Badge variant={variant} className="text-[10px] font-normal">
-      {eventSeverityLabel(severity)}
+      {labelOf(SEVERITY_LABEL, String(severity))}
     </Badge>
   );
 }
@@ -1298,7 +1315,7 @@ function StatusBadge({ status }: { status: string }) {
       variant={status === "dead" ? "destructive" : "outline"}
       className={cn("text-[10px] font-normal", !ok && "text-muted-foreground")}
     >
-      {STATUS_LABEL[status] ?? status}
+      {labelOf(WAKE_STATUS_LABEL, status)}
     </Badge>
   );
 }
@@ -1397,9 +1414,9 @@ function TypeFilter({
                         value.includes(option.type) ? "opacity-100" : "opacity-0"
                       )}
                     />
-                    <span className="flex-1 text-xs">{option.type}</span>
+                    <span className="flex-1 text-xs">{option.label}</span>
                     <span className="text-[10px] text-muted-foreground">
-                      {eventSeverityLabel(option.severity)}
+                      {labelOf(SEVERITY_LABEL, String(option.severity))}
                     </span>
                   </CommandItem>
                 ))}
@@ -1442,7 +1459,7 @@ function SeverityFilter({
           variant={value.includes(severity) ? "secondary" : "ghost"}
           onClick={() => toggle(severity)}
         >
-          {eventSeverityLabel(severity)}
+          {labelOf(SEVERITY_LABEL, String(severity))}
         </Button>
       ))}
     </div>

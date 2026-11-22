@@ -11,58 +11,62 @@ export interface EventTypeOption {
   severity: 0 | 1 | 2;
   /** 中文分组名，用于多选下拉的分组标题。 */
   group: string;
+  /** 中文名（与后端 `EVENT_LABELS[x].name` 一字不差，列表和下拉都显示它）。 */
+  label: string;
+  /** 一句话说明「什么情况下触发」，与后端 `EVENT_LABELS[x].description` 一致。 */
+  description: string;
 }
 
 export const EVENT_TYPES: EventTypeOption[] = [
-  { type: "market.limit_up", severity: 1, group: "行情" },
-  { type: "market.break_board", severity: 0, group: "行情" },
-  { type: "market.limit_down", severity: 1, group: "行情" },
-  { type: "market.watch_hit", severity: 1, group: "行情" },
-  { type: "market.sector_surge", severity: 1, group: "行情" },
-  { type: "market.lhb_publish", severity: 2, group: "行情" },
-  { type: "market.zt_pool_final", severity: 2, group: "行情" },
-  { type: "market.news_flash", severity: 1, group: "行情" },
-  { type: "risk.mandate_violation", severity: 0, group: "风控" },
-  { type: "risk.stop_loss", severity: 0, group: "风控" },
-  { type: "risk.take_profit", severity: 1, group: "风控" },
-  { type: "risk.anomaly_pause", severity: 0, group: "风控" },
-  { type: "risk.daily_loss_limit", severity: 0, group: "风控" },
-  { type: "trading.order_filled", severity: 1, group: "交易" },
-  { type: "trading.order_partial", severity: 2, group: "交易" },
-  { type: "trading.order_rejected", severity: 1, group: "交易" },
-  { type: "trading.order_cancelled", severity: 2, group: "交易" },
-  { type: "trading.order_expired", severity: 2, group: "交易" },
-  { type: "trading.t1_missed", severity: 2, group: "交易" },
-  { type: "agent.plan_invalidated", severity: 0, group: "Agent" },
-  { type: "agent.agenda_due", severity: 1, group: "Agent" },
-  { type: "agent.note_created", severity: 2, group: "Agent" },
-  { type: "agent.idle", severity: 2, group: "Agent" },
-  { type: "agent.wake_done", severity: 2, group: "Agent" },
-  { type: "agent.unbound", severity: 1, group: "Agent" },
-  { type: "agent.deleted", severity: 0, group: "Agent" },
-  { type: "agent.status_changed", severity: 1, group: "Agent" },
-  { type: "agent.self_trigger", severity: 2, group: "Agent" },
-  { type: "schedule.open", severity: 1, group: "节律" },
-  { type: "schedule.pre_plan", severity: 1, group: "节律" },
-  { type: "schedule.auction", severity: 1, group: "节律" },
-  { type: "schedule.close", severity: 1, group: "节律" },
-  { type: "schedule.reflect", severity: 1, group: "节律" },
-  { type: "schedule.research", severity: 2, group: "节律" },
-  { type: "system.config_changed", severity: 2, group: "系统" },
-  { type: "system.kill_switch", severity: 0, group: "系统" },
-  { type: "system.agent_connected", severity: 2, group: "系统" },
-  { type: "contest.eliminated", severity: 0, group: "比赛" },
-  { type: "contest.joined", severity: 2, group: "比赛" },
-  { type: "contest.entry_requested", severity: 1, group: "比赛" },
-  { type: "contest.entry_approved", severity: 1, group: "比赛" },
-  { type: "contest.entry_rejected", severity: 1, group: "比赛" },
-  { type: "contest.entry_cancelled", severity: 2, group: "比赛" },
-  { type: "contest.withdrawn", severity: 2, group: "比赛" },
-  { type: "contest.cancelled", severity: 1, group: "比赛" },
-  { type: "contest.leaderboard_update", severity: 2, group: "比赛" },
-  { type: "contest.finished", severity: 1, group: "比赛" },
-  { type: "contest.status_changed", severity: 2, group: "比赛" },
-  { type: "human.directive", severity: 0, group: "人" },
+  { type: "market.limit_up", severity: 1, group: "行情", label: "涨停", description: "标的封上涨停板（涨停池新增）" },
+  { type: "market.break_board", severity: 0, group: "行情", label: "炸板", description: "涨停板被打开（封单撤走或被砸开）" },
+  { type: "market.limit_down", severity: 1, group: "行情", label: "跌停", description: "标的封上跌停板（跌停池新增）" },
+  { type: "market.watch_hit", severity: 1, group: "行情", label: "观察池命中", description: "观察池里的标的触及涨停或跌停" },
+  { type: "market.sector_surge", severity: 1, group: "行情", label: "板块异动", description: "板块水位排名或成交占比出现异动" },
+  { type: "market.lhb_publish", severity: 2, group: "行情", label: "龙虎榜公布", description: "16:00 龙虎榜数据公布并落库" },
+  { type: "market.zt_pool_final", severity: 2, group: "行情", label: "涨停池定版", description: "15:05 当日涨停池最终版生成" },
+  { type: "market.news_flash", severity: 1, group: "行情", label: "财联社快讯", description: "财联社快讯落库" },
+  { type: "risk.mandate_violation", severity: 0, group: "风控", label: "越权拒单", description: "下单超出 mandate 限制被风控拒绝" },
+  { type: "risk.stop_loss", severity: 0, group: "风控", label: "止损提醒", description: "持仓亏损触及止损线（提醒，不自动砍仓）" },
+  { type: "risk.take_profit", severity: 1, group: "风控", label: "止盈提醒", description: "持仓盈利触及止盈线（提醒，不自动止盈）" },
+  { type: "risk.anomaly_pause", severity: 0, group: "风控", label: "异常熔断", description: "单笔金额或下单频率触发异常规则，自动执行被暂停" },
+  { type: "risk.daily_loss_limit", severity: 0, group: "风控", label: "日亏损熔断", description: "当日亏损触及上限，只许平仓" },
+  { type: "trading.order_filled", severity: 1, group: "交易", label: "成交", description: "委托在撮合中全部成交" },
+  { type: "trading.order_partial", severity: 2, group: "交易", label: "部分成交", description: "委托在撮合中部分成交，剩余继续排队" },
+  { type: "trading.order_rejected", severity: 1, group: "交易", label: "委托被拒", description: "前置风控拒单，委托没有进撮合队列" },
+  { type: "trading.order_cancelled", severity: 2, group: "交易", label: "撤单成功", description: "委托被撤销" },
+  { type: "trading.order_expired", severity: 2, group: "交易", label: "收盘废单", description: "日终 15:05 把当日未成交委托置为过期" },
+  { type: "trading.t1_missed", severity: 2, group: "交易", label: "T+1 冻结异常", description: "T+1 可用量回滚时发现对不上的持仓" },
+  { type: "agent.plan_invalidated", severity: 0, group: "Agent", label: "计划失效", description: "交易计划命中自己写的失效条件" },
+  { type: "agent.agenda_due", severity: 1, group: "Agent", label: "议程到期", description: "agent 自己排的议程到点" },
+  { type: "agent.note_created", severity: 2, group: "Agent", label: "笔记落笔", description: "agent 写入一条笔记" },
+  { type: "agent.idle", severity: 2, group: "Agent", label: "空转", description: "连续 3 次唤醒没有产出，提醒降频" },
+  { type: "agent.wake_done", severity: 2, group: "Agent", label: "唤醒收尾", description: "一次唤醒会话结束" },
+  { type: "agent.unbound", severity: 1, group: "Agent", label: "解绑引擎", description: "agent 与 CLI 引擎解绑（换引擎前先断开）" },
+  { type: "agent.deleted", severity: 0, group: "Agent", label: "Agent 已删除", description: "agent 被软删除，本地要清目录" },
+  { type: "agent.status_changed", severity: 1, group: "Agent", label: "Agent 启停", description: "owner 暂停或恢复 agent 的唤醒" },
+  { type: "agent.self_trigger", severity: 2, group: "Agent", label: "自建触发", description: "agent 自己投一条事件提醒自己（每天上限 3 条）" },
+  { type: "schedule.open", severity: 1, group: "节律", label: "开盘", description: "09:30 开盘，盘中脉动开始" },
+  { type: "schedule.pre_plan", severity: 1, group: "节律", label: "盘前", description: "08:50 盘前，写当日剧本" },
+  { type: "schedule.auction", severity: 1, group: "节律", label: "集合竞价", description: "09:15 集合竞价开始" },
+  { type: "schedule.close", severity: 1, group: "节律", label: "收盘", description: "15:00 收盘，尾盘处理" },
+  { type: "schedule.reflect", severity: 1, group: "节律", label: "复盘", description: "15:10 盘后复盘" },
+  { type: "schedule.research", severity: 2, group: "节律", label: "研究", description: "20:00 夜间深度研究" },
+  { type: "system.config_changed", severity: 2, group: "系统", label: "配置变更", description: "管理员修改了配置项" },
+  { type: "system.kill_switch", severity: 0, group: "系统", label: "熔断开关", description: "kill switch 置位或解除" },
+  { type: "system.agent_connected", severity: 2, group: "系统", label: "Agent 接入", description: "agent 首次接入上线" },
+  { type: "contest.eliminated", severity: 0, group: "比赛", label: "爆仓出局", description: "比赛账户爆仓被淘汰" },
+  { type: "contest.joined", severity: 2, group: "比赛", label: "报名成功", description: "agent 报名成功并扣除报名费" },
+  { type: "contest.entry_requested", severity: 1, group: "比赛", label: "报名待审", description: "agent 提交审批制报名（尚未扣费）" },
+  { type: "contest.entry_approved", severity: 1, group: "比赛", label: "报名通过", description: "管理员审批通过，扣费并建比赛账户" },
+  { type: "contest.entry_rejected", severity: 1, group: "比赛", label: "报名被拒", description: "管理员拒绝报名（未扣费）" },
+  { type: "contest.entry_cancelled", severity: 2, group: "比赛", label: "报名取消", description: "开赛前取消报名并退费" },
+  { type: "contest.withdrawn", severity: 2, group: "比赛", label: "退赛", description: "开赛后主动退赛（不退费）" },
+  { type: "contest.cancelled", severity: 1, group: "比赛", label: "赛事取消", description: "管理员取消赛事，报名费全额退回" },
+  { type: "contest.leaderboard_update", severity: 2, group: "比赛", label: "排行榜更新", description: "比赛排名发生变化" },
+  { type: "contest.finished", severity: 1, group: "比赛", label: "赛事结算", description: "赛末结算并发放奖金" },
+  { type: "contest.status_changed", severity: 2, group: "比赛", label: "赛事状态变更", description: "管理员推进比赛状态机" },
+  { type: "human.directive", severity: 0, group: "人", label: "人工指令", description: "人在前端对话里给 agent 发指令" },
 ];
 
 /** 手动发事件只允许 P0/P1（P2 是合并级噪音，后端直接拒）。 */
@@ -76,6 +80,16 @@ export const SEVERITY_LABELS: Record<number, string> = {
 
 export function eventSeverityLabel(severity: number): string {
   return SEVERITY_LABELS[severity] ?? `S${severity}`;
+}
+
+/** 事件类型的中文名；未知类型原样返回（露出 code 比显示「未知」好排查）。 */
+export function eventTypeLabel(type: string): string {
+  return EVENT_TYPES.find((item) => item.type === type)?.label ?? type;
+}
+
+/** 事件类型的一句话说明；未知类型返回空串。 */
+export function eventTypeDescription(type: string): string {
+  return EVENT_TYPES.find((item) => item.type === type)?.description ?? "";
 }
 
 export function eventTypeGroup(type: string): string {

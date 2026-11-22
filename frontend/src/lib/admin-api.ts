@@ -542,6 +542,8 @@ export interface AdminAuditRow {
   actor_type: string;
   actor_id: string;
   action: string;
+  /** 动作中文名（后端 `AUDIT_ACTION_LABELS` 给）；未登记的 action 回落原始 code。 */
+  action_label?: string;
   subject_type: string | null;
   subject_id: string | null;
   result: string;
@@ -809,6 +811,8 @@ export function listAdminAudit(query: AdminAuditQuery = {}) {
 export interface AdminAuditTraceEvent {
   id: number;
   type: string;
+  /** 事件类型中文名（后端 `EVENT_LABELS`）。 */
+  type_label?: string;
   severity: number;
   subject_type: string | null;
   subject_id: string | null;
@@ -1183,6 +1187,10 @@ export interface AdminEventDelivery {
 export interface AdminEventRow {
   id: number;
   type: string;
+  /** 事件类型中文名（后端 `EVENT_LABELS`）；原始 `type` 保留给小字 / title。 */
+  type_label?: string;
+  /** 一句话说明「什么情况下触发」。 */
+  type_description?: string;
   severity: number;
   subject_type: string;
   subject_id: string;
@@ -1277,6 +1285,9 @@ export function replayAdminEvent(id: number) {
 export interface AdminDeadLetterRow extends AdminWake {
   event: {
     type: string;
+    /** 事件类型中文名与一句话说明（后端 `_event_summary` 带出）。 */
+    type_label?: string;
+    type_description?: string;
     subject_type: string;
     subject_id: string;
     severity: number;
@@ -1793,6 +1804,8 @@ export interface AdminNotification {
   recipient_user_id: number;
   recipient_username: string | null;
   kind: AdminNotificationKind;
+  /** kind 中文名（后端 `NOTIFICATION_KIND_LABELS`）。 */
+  kind_label: string;
   severity: number;
   severity_label: string;
   channel: string;
@@ -1831,6 +1844,8 @@ export interface AdminNotificationStats {
   by_kind: Record<string, number>;
   by_severity: Record<string, number>;
   by_channel: Record<string, number>;
+  /** 全部 kind 的中文名，页面拿它渲染筛选项（不在前端抄第二份 kind 清单）。 */
+  kind_labels: Record<string, string>;
 }
 
 export interface AdminNotificationChannel {

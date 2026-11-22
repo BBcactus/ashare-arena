@@ -18,6 +18,12 @@ import {
   type AdminAuditTraceEvent,
   type AdminAuditTraceSummary,
 } from "@/lib/admin-api";
+import {
+  AUDIT_ACTOR_LABEL,
+  AUDIT_RESULT_LABEL,
+  SEVERITY_LABEL,
+  labelOf,
+} from "@/lib/labels";
 import { formatBeijingClockMs } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -143,21 +149,25 @@ function TimelineRow({ entry }: { entry: TimelineEntry }) {
         {entry.kind === "audit" ? (
           <>
             <Activity className="size-3 self-center text-muted-foreground" />
-            <span className="text-sm font-medium">{entry.row.action}</span>
-            <span className="text-xs text-muted-foreground">
-              {entry.row.actor_type} · {entry.row.actor_id}
+            <span className="text-sm font-medium" title={entry.row.action}>
+              {entry.row.action_label ?? entry.row.action}
+            </span>
+            <span className="text-xs text-muted-foreground" title={entry.row.actor_type}>
+              {labelOf(AUDIT_ACTOR_LABEL, entry.row.actor_type)} · {entry.row.actor_id}
             </span>
             <ResultBadge result={entry.row.result} />
           </>
         ) : (
           <>
             <Zap className="size-3 self-center text-primary" />
-            <span className="text-sm font-medium">{entry.event.type}</span>
+            <span className="text-sm font-medium" title={entry.event.type}>
+              {entry.event.type_label ?? entry.event.type}
+            </span>
             <span className="text-xs text-muted-foreground">
               {subjectOf(entry.event.subject_type, entry.event.subject_id)}
             </span>
             <Badge variant="outline" className="text-[10px]">
-              P{entry.event.severity}
+              {labelOf(SEVERITY_LABEL, String(entry.event.severity))}
             </Badge>
           </>
         )}
@@ -195,7 +205,7 @@ function ResultBadge({ result }: { result: string }) {
         result !== "success" && "text-destructive"
       )}
     >
-      {result}
+      {labelOf(AUDIT_RESULT_LABEL, result)}
     </Badge>
   );
 }

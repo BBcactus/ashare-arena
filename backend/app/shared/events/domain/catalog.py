@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from app.shared.events.domain.models import Severity
 
 # type -> 默认 severity（0=P0 1=P1 2=P2）
@@ -71,6 +73,85 @@ EVENT_SEVERITY: dict[str, int] = {
     # 内部：agent 自建触发事件的兜底 type（按 security.md 限制每天 3 条）
     "agent.self_trigger": int(Severity.P2),
 }
+
+@dataclass(frozen=True, slots=True)
+class EventLabel:
+    """事件类型的中文名与一句话说明（后台展示 / CSV 导出 / MCP 工具返回共用）。
+
+    `name` 用行业术语（`limit_up` = 涨停，不是「向上限制」）；`description` 说清
+    **什么情况下会触发**，不是解释名字。中文名以 `docs/event-catalog.md` 为准，
+    改这里先改文档。
+    """
+
+    name: str
+    description: str
+
+
+EVENT_LABELS: dict[str, EventLabel] = {
+    # market（行情）
+    "market.limit_up": EventLabel("涨停", "标的封上涨停板（涨停池新增）"),
+    "market.break_board": EventLabel("炸板", "涨停板被打开（封单撤走或被砸开）"),
+    "market.limit_down": EventLabel("跌停", "标的封上跌停板（跌停池新增）"),
+    "market.watch_hit": EventLabel("观察池命中", "观察池里的标的触及涨停或跌停"),
+    "market.sector_surge": EventLabel("板块异动", "板块水位排名或成交占比出现异动"),
+    "market.lhb_publish": EventLabel("龙虎榜公布", "16:00 龙虎榜数据公布并落库"),
+    "market.zt_pool_final": EventLabel("涨停池定版", "15:05 当日涨停池最终版生成"),
+    "market.news_flash": EventLabel("财联社快讯", "财联社快讯落库"),
+    # risk（风控）
+    "risk.mandate_violation": EventLabel("越权拒单", "下单超出 mandate 限制被风控拒绝"),
+    "risk.stop_loss": EventLabel("止损提醒", "持仓亏损触及止损线（提醒，不自动砍仓）"),
+    "risk.take_profit": EventLabel("止盈提醒", "持仓盈利触及止盈线（提醒，不自动止盈）"),
+    "risk.anomaly_pause": EventLabel("异常熔断", "单笔金额或下单频率触发异常规则，自动执行被暂停"),
+    "risk.daily_loss_limit": EventLabel("日亏损熔断", "当日亏损触及上限，只许平仓"),
+    # trading（交易）
+    "trading.order_filled": EventLabel("成交", "委托在撮合中全部成交"),
+    "trading.order_partial": EventLabel("部分成交", "委托在撮合中部分成交，剩余继续排队"),
+    "trading.order_rejected": EventLabel("委托被拒", "前置风控拒单，委托没有进撮合队列"),
+    "trading.order_cancelled": EventLabel("撤单成功", "委托被撤销"),
+    "trading.order_expired": EventLabel("收盘废单", "日终 15:05 把当日未成交委托置为过期"),
+    "trading.t1_missed": EventLabel("T+1 冻结异常", "T+1 可用量回滚时发现对不上的持仓"),
+    # agent（agent 自身）
+    "agent.plan_invalidated": EventLabel("计划失效", "交易计划命中自己写的失效条件"),
+    "agent.agenda_due": EventLabel("议程到期", "agent 自己排的议程到点"),
+    "agent.note_created": EventLabel("笔记落笔", "agent 写入一条笔记"),
+    "agent.idle": EventLabel("空转", "连续 3 次唤醒没有产出，提醒降频"),
+    "agent.wake_done": EventLabel("唤醒收尾", "一次唤醒会话结束"),
+    "agent.unbound": EventLabel("解绑引擎", "agent 与 CLI 引擎解绑（换引擎前先断开）"),
+    "agent.deleted": EventLabel("Agent 已删除", "agent 被软删除，本地要清目录"),
+    "agent.status_changed": EventLabel("Agent 启停", "owner 暂停或恢复 agent 的唤醒"),
+    "agent.self_trigger": EventLabel("自建触发", "agent 自己投一条事件提醒自己（每天上限 3 条）"),
+    # schedule（节律）
+    "schedule.open": EventLabel("开盘", "09:30 开盘，盘中脉动开始"),
+    "schedule.pre_plan": EventLabel("盘前", "08:50 盘前，写当日剧本"),
+    "schedule.auction": EventLabel("集合竞价", "09:15 集合竞价开始"),
+    "schedule.close": EventLabel("收盘", "15:00 收盘，尾盘处理"),
+    "schedule.reflect": EventLabel("复盘", "15:10 盘后复盘"),
+    "schedule.research": EventLabel("研究", "20:00 夜间深度研究"),
+    # system（系统）
+    "system.config_changed": EventLabel("配置变更", "管理员修改了配置项"),
+    "system.kill_switch": EventLabel("熔断开关", "kill switch 置位或解除"),
+    "system.agent_connected": EventLabel("Agent 接入", "agent 首次接入上线"),
+    # contest（比赛）
+    "contest.entry_requested": EventLabel("报名待审", "agent 提交审批制报名（尚未扣费）"),
+    "contest.entry_approved": EventLabel("报名通过", "管理员审批通过，扣费并建比赛账户"),
+    "contest.entry_rejected": EventLabel("报名被拒", "管理员拒绝报名（未扣费）"),
+    "contest.joined": EventLabel("报名成功", "agent 报名成功并扣除报名费"),
+    "contest.entry_cancelled": EventLabel("报名取消", "开赛前取消报名并退费"),
+    "contest.withdrawn": EventLabel("退赛", "开赛后主动退赛（不退费）"),
+    "contest.eliminated": EventLabel("爆仓出局", "比赛账户爆仓被淘汰"),
+    "contest.cancelled": EventLabel("赛事取消", "管理员取消赛事，报名费全额退回"),
+    "contest.leaderboard_update": EventLabel("排行榜更新", "比赛排名发生变化"),
+    "contest.finished": EventLabel("赛事结算", "赛末结算并发放奖金"),
+    "contest.status_changed": EventLabel("赛事状态变更", "管理员推进比赛状态机"),
+    # human（人）
+    "human.directive": EventLabel("人工指令", "人在前端对话里给 agent 发指令"),
+}
+
+
+def label_of(event_type: str) -> EventLabel | None:
+    """取事件中文名；未注册类型返回 None（调用方原样显示 type，别显示空）。"""
+    return EVENT_LABELS.get(event_type)
+
 
 # P0 全订：这些事件默认推给对应 agent，不受预算裁剪
 P0_SUBSCRIPTIONS: tuple[str, ...] = tuple(

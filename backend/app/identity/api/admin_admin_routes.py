@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +27,7 @@ from app.identity.application.admin_accounts import (
 from app.identity.application.admin_auth import CreateAdmin
 from app.identity.application.admin_users import generate_temporary_password
 from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminUser
+from app.identity.domain.permissions import permission_label
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -60,6 +63,9 @@ def admin_payload(user: AdminUser, roles: dict[str, AdminRole]) -> dict[str, obj
         "role": user.role,
         "role_description": role.description if role is not None else None,
         "role_permissions": list(role.permissions) if role is not None else [],
+        "role_permission_labels": _permission_labels(
+            role.permissions if role is not None else []
+        ),
         "status": user.status.value,
         "must_change_password": user.must_change_password,
         "locked_until": user.locked_until.isoformat() if user.locked_until else None,
@@ -69,11 +75,17 @@ def admin_payload(user: AdminUser, roles: dict[str, AdminRole]) -> dict[str, obj
     }
 
 
+def _permission_labels(permissions: Sequence[str]) -> dict[str, str]:
+    """权限码 -> 中文名；前端渲染角色权限时中文名在上，原始码以小字保留。"""
+    return {code: permission_label(code) for code in permissions}
+
+
 def _role_payload(role: AdminRole) -> dict[str, object]:
     return {
         "name": role.name,
         "description": role.description,
         "permissions": list(role.permissions),
+        "permission_labels": _permission_labels(role.permissions),
     }
 
 
