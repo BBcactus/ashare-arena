@@ -26,7 +26,10 @@ import {
 import {
   clearAdminRiskBreaker,
   getAdminRiskStatus,
+  listAdminConfig,
   setAdminKillSwitch,
+  updateAdminConfig,
+  type AdminConfigEntry,
   type AdminRiskBreaker,
   type AdminRiskStatus,
 } from "@/lib/admin-api";
@@ -46,6 +49,52 @@ const KIND_LABEL: Record<string, string> = {
   anomaly_pause: "异常暂停",
 };
 
+/**
+ * 新建角色的「初始配额」（配置中心 `risk.default.*`，scope global）。
+ * 平台不做实时限额风控，这四个数只决定新建角色没填 mandate 时拿到什么。
+ * 兜底值必须与 `backend/app/strategy/domain/models.py` 的 DEFAULT_MANDATE 一致。
+ */
+const QUOTA_FIELDS = [
+  {
+    key: "risk.default.max_position_pct",
+    label: "单票上限",
+    ratio: true,
+    fallback: 20,
+    hint: "占总资产 %",
+  },
+  {
+    key: "risk.default.max_gross_pct",
+    label: "总仓上限",
+    ratio: true,
+    fallback: 60,
+    hint: "占总资产 %",
+  },
+  {
+    key: "risk.default.max_daily_loss_pct",
+    label: "日亏上限",
+    ratio: true,
+    fallback: 3,
+    hint: "当日亏损 %",
+  },
+  {
+    key: "risk.default.max_trades_per_day",
+    label: "每日笔数",
+    ratio: false,
+    fallback: 8,
+    hint: "笔/日",
+  },
+] as const;
+
+function entryValue(entries: AdminConfigEntry[], key: string): unknown {
+  return entries.find((item) => item.key === key)?.value;
+}
+
+/** 0.2 → "20"（比例在页面上按百分数显示）。 */
+function ratioToPercent(value: unknown): string {
+  const number = Number(value);
+  return Number.isFinite(number) ? String(+(number * 100).toFixed(2)) : "";
+}
+
 function breakerClock(breaker: AdminRiskBreaker) {
   return breaker.cleared_at ?? breaker.triggered_at;
 }
@@ -56,10 +105,15 @@ export function AdminRiskPage() {
   const [switchOpen, setSwitchOpen] = useState(false);
   const [clearing, setClearing] = useState<AdminRiskBreaker | null>(null);
   const [reason, setReason] = useState("");
+  const [quota, setQuota] = useState<Record<string, string>>({});
 
   const status = useQuery({
     queryKey: ["admin", "risk", filter],
     queryFn: () => getAdminRiskStatus(filter),
+  });
+  const config = useQuery({
+    queryKey: ["admin", "config", "risk"],
+    queryFn: () => listAdminConfig("risk"),
   });
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: ["admin", "risk"] });
@@ -79,6 +133,32 @@ export function AdminRiskPage() {
       setClearing(null);
       setReason("");
       void refresh();
+    },
+  });
+
+  const entries = config.data?.items ?? [];
+  const dirtyQuota = QUOTA_FIELDS.filter((field) => quota[field.key] !== undefined);
+
+  const saveQuota = useMutation({
+    mutationFn: async () => {
+      for (const field of dirtyQuota) {
+        const raw = quota[field.key]?.trim() ?? "";
+        const number = Number(raw);
+        if (raw === "" || !Number.isFinite(number)) {
+          throw new Error(`${field.label} 不是合法数字`);
+        }
+        const entry = entries.find((item) => item.key === field.key);
+        await updateAdminConfig(field.key, {
+          value: field.ratio ? number / 100 : number,
+          value_type: field.ratio ? "float" : "int",
+          old_value: entry ? entry.value : null,
+          scope: "global",
+        });
+      }
+    },
+    onSuccess: () => {
+      setQuota({});
+      void queryClient.invalidateQueries({ queryKey: ["admin", "config"] });
     },
   });
 
@@ -229,8 +309,80 @@ export function AdminRiskPage() {
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="text-sm">初始配额</CardTitle>
+          <Button
+            size="sm"
+            disabled={dirtyQuota.length === 0 || saveQuota.isPending}
+            onClick={() => saveQuota.mutate()}
+          >
+            保存
+          </Button>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {config.isLoading ? (
+            <Skeleton className="h-16 w-full" />
+          ) : config.isError ? (
+            <p className="text-sm text-destructive">
+              {(config.error as Error).message}
+            </p>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-4">
+              {QUOTA_FIELDS.map((field) => {
+                const stored = entryValue(entries, field.key);
+                const value =
+                  quota[field.key] ??
+                  (stored === undefined
+                    ? ""
+                    : field.ratio
+                      ? ratioToPercent(stored)
+                      : String(stored));
+                return (
+                  <div key={field.key} className="space-y-1.5">
+                    <Label htmlFor={field.key} className="text-xs text-muted-foreground">
+                      {field.label}
+                    </Label>
+                    <Input
+                      id={field.key}
+                      type="number"
+                      inputMode="decimal"
+                      min={field.ratio ? 1 : 0}
+                      max={field.ratio ? 100 : 999}
+                      step={1}
+                      placeholder={`默认 ${field.fallback}`}
+                      value={value}
+                      onChange={(event) =>
+                        setQuota((current) => ({
+                          ...current,
+                          [field.key]: event.target.value,
+                        }))
+                      }
+                    />
+                    <p className="text-[11px] text-muted-foreground">{field.hint}</p>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+            <p className="text-xs text-muted-foreground">
+              平台不做实时限额风控，风控口径由每个 agent 的 mandate 决定；这里只配新建角色时的默认值。
+            </p>
+            {saveQuota.isError ? (
+              <p className="text-xs text-destructive">
+                {(saveQuota.error as Error).message}
+              </p>
+            ) : null}
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
           <CardTitle className="text-sm">异常暂停规则</CardTitle>
+          <Badge variant="outline" className="text-[10px] font-normal">
+            只读
+          </Badge>
         </CardHeader>
         <CardContent className="grid gap-2 text-sm sm:grid-cols-3">
           <Rule

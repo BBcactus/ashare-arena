@@ -1084,6 +1084,10 @@ UNIQUE(key, scope)
 | key | scope | value | 用途 |
 |---|---|---|---|
 | `risk.kill_switch` | `global` | `{enabled, by, reason, since}` | 全局紧急停止（`risk-control.md` §五）；置位时一切新委托被拒，人工解除 |
+| `risk.default.max_position_pct` | `global` | `float` 0.20 | 新建角色单票上限默认（`risk-control.md` §四）；`POST /strategy/roles` 不传 mandate 时用 |
+| `risk.default.max_gross_pct` | `global` | `float` 0.60 | 新建角色总仓上限默认 |
+| `risk.default.max_daily_loss_pct` | `global` | `float` 0.03 | 新建角色日亏上限默认 |
+| `risk.default.max_trades_per_day` | `global` | `int` 8 | 新建角色每日笔数默认 |
 
 > 版本历史**不另建表**：配置中心每次变更写 `audit_log`（`action=config.update`、`subject_type=config`、`detail={key,scope,old,new,value_type,description,reason}`），历史 / 回滚都读这条 append-only 链，版本号 = 审计行 id。`scope` 是分层维度（`global` / `role` / `env` / agent id），唯一约束 `(key, scope)`。
 

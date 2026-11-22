@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -52,6 +53,25 @@ RATIO_FIELDS: tuple[str, ...] = (
     "max_gross_pct",
     "max_daily_loss_pct",
 )
+
+#: 新建角色时的「初始配额」：管理端在配置中心（group `risk`，scope `global`）配的默认值。
+#: 平台不做实时限额风控（2026-11-22 owner 决策，见 `docs/risk-control.md` §四），
+#: 风控口径由每个 agent 的 mandate 决定；这里只决定「新建角色没填 mandate 时拿什么」。
+MANDATE_CONFIG_KEYS: dict[str, str] = {
+    "max_position_pct": "risk.default.max_position_pct",
+    "max_gross_pct": "risk.default.max_gross_pct",
+    "max_daily_loss_pct": "risk.default.max_daily_loss_pct",
+    "max_trades_per_day": "risk.default.max_trades_per_day",
+}
+
+#: 配置中心没有对应行时（空表 / 新增部署）的兜底常量。
+#: 取值 = `seed.py` 里 20 个预设角色中最常见的那组（稳健打板手）。
+DEFAULT_MANDATE: dict[str, Any] = {
+    "max_position_pct": 0.20,
+    "max_gross_pct": 0.60,
+    "max_daily_loss_pct": 0.03,
+    "max_trades_per_day": 8,
+}
 
 #: playbook.template 里必须有值的键（其余键（entry/entry_window/exit…）自由扩展）。
 TEMPLATE_REQUIRED_KEYS: tuple[str, ...] = ("mode", "sizing_pct", "stop_loss_pct")
@@ -171,16 +191,49 @@ def validate_template(template: Any) -> dict[str, Any]:
     return dict(template)
 
 
-def normalize_mandate(payload: Any) -> dict[str, Any]:
-    """mandate 校验复用 identity 的 `Mandate`（(0,1] 比例、trades>=0）。"""
+def resolve_mandate_defaults(overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """把配置中心读到的 `risk.default.*` 合到兜底常量上（配置优先，缺行用兜底）。
+
+    `overrides` 的键是**配置键**（`risk.default.max_position_pct`），值原样保留——
+    类型/区间校验统一由 `normalize_mandate` 做，这里不做第二套。
+    """
+    resolved = dict(DEFAULT_MANDATE)
+    for field_name, key in MANDATE_CONFIG_KEYS.items():
+        value = (overrides or {}).get(key)
+        if value is not None:
+            resolved[field_name] = value
+    return resolved
+
+
+def normalize_mandate(
+    payload: Any, *, defaults: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """mandate 校验复用 identity 的 `Mandate`（(0,1] 比例、trades>=0）。
+
+    `defaults` 只在**新建角色**时传：缺字段（或显式传 None）用它补齐，不报错——
+    管理员配角色时只想改一个数，不该被迫把四个都写一遍。更新角色不传 defaults，
+    缺字段仍然是错误（「改成什么就什么」）。补齐后照旧逐项校验。
+    """
     code = "strategy.role.invalid_mandate"
+    if payload is None and defaults is not None:
+        payload = {}
     if not isinstance(payload, dict):
         raise InvalidArgument("mandate 必须是对象", code=code)
     missing = [name for name in MANDATE_FIELDS if payload.get(name) is None]
     if missing:
-        raise InvalidArgument(
-            f"mandate 缺字段：{', '.join(missing)}", code=code, detail={"missing": missing}
-        )
+        if defaults is None:
+            raise InvalidArgument(
+                f"mandate 缺字段：{', '.join(missing)}", code=code, detail={"missing": missing}
+            )
+        payload = {
+            **defaults,
+            **{name: value for name, value in payload.items() if value is not None},
+        }
+        missing = [name for name in MANDATE_FIELDS if payload.get(name) is None]
+        if missing:
+            raise InvalidArgument(
+                f"mandate 缺字段：{', '.join(missing)}", code=code, detail={"missing": missing}
+            )
 
     raw = {
         name: _as_decimal(payload[name], field_name=f"mandate.{name}", code=code)
@@ -198,6 +251,15 @@ def normalize_mandate(payload: Any) -> dict[str, Any]:
         )
     except ValueError as exc:
         raise InvalidArgument(f"mandate 不合法：{exc}", code=code) from exc
+    if raw["max_position_pct"] > raw["max_gross_pct"]:
+        raise InvalidArgument(
+            "max_position_pct 不能大于 max_gross_pct（单票上限超过总仓上限没有意义）",
+            code=code,
+            detail={
+                "max_position_pct": str(raw["max_position_pct"]),
+                "max_gross_pct": str(raw["max_gross_pct"]),
+            },
+        )
 
     normalized: dict[str, Any] = {
         name: _as_number(raw[name]) for name in MANDATE_FIELDS if name not in RATIO_FIELDS
@@ -424,8 +486,12 @@ def build_role(
     agent_id: int | None = None,
     status: Any = "active",
     role_id: int | None = None,
+    mandate_defaults: Mapping[str, Any] | None = None,
 ) -> tuple[Role, list[str]]:
-    """校验并组装 Role；返回（实体, 软校验 warning）。"""
+    """校验并组装 Role；返回（实体, 软校验 warning）。
+
+    `mandate_defaults` 只有新建角色时传（初始配额），更新时留 None 走严格校验。
+    """
     code = "strategy.role.invalid_name"
     checked_name = validate_name(name, code=code, label="role name")
     checked_source = validate_source(source, ROLE_SOURCES, code="strategy.role.invalid_source")
@@ -435,7 +501,7 @@ def build_role(
     return (
         Role(
             name=checked_name,
-            mandate=normalize_mandate(mandate),
+            mandate=normalize_mandate(mandate, defaults=mandate_defaults),
             allowed_playbooks=playbooks,
             forbidden=validate_forbidden(forbidden),
             style=_optional_text(style, label="style"),
@@ -454,6 +520,8 @@ def build_role(
 __all__ = [
     "BRIEF_SECTIONS",
     "BRIEF_SECTION_MAX_LENGTH",
+    "DEFAULT_MANDATE",
+    "MANDATE_CONFIG_KEYS",
     "MANDATE_FIELDS",
     "PLAYBOOK_KEY_RE",
     "PLAYBOOK_SOURCES",
@@ -468,6 +536,7 @@ __all__ = [
     "check_allowed_playbooks",
     "is_visible",
     "normalize_mandate",
+    "resolve_mandate_defaults",
     "validate_brief",
     "validate_forbidden",
     "validate_name",

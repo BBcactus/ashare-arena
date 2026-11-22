@@ -9,7 +9,7 @@ import pytest
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.strategy.application.roles import CreateRole, DeleteRole, GetRole, ListRoles, UpdateRole
 from app.strategy.domain.errors import RoleNameConflict
-from app.strategy.domain.models import Role
+from app.strategy.domain.models import DEFAULT_MANDATE, Role
 
 MANDATE: dict[str, Any] = {
     "max_position_pct": 0.20,
@@ -17,6 +17,16 @@ MANDATE: dict[str, Any] = {
     "max_daily_loss_pct": 0.03,
     "max_trades_per_day": 8,
 }
+
+
+class FakeMandateDefaults:
+    """假的「初始配额」来源：模拟配置中心 risk.default.* 的行（空 dict = 空表）。"""
+
+    def __init__(self, overrides: dict[str, Any] | None = None) -> None:
+        self.overrides = dict(overrides or {})
+
+    async def get_mandate_defaults(self) -> dict[str, Any]:
+        return dict(self.overrides)
 
 
 class FakeRoleRepository:
@@ -239,7 +249,6 @@ async def test_create_soft_warns_on_unknown_playbook_key() -> None:
         {"max_trades_per_day": -1},
         {"max_trades_per_day": 1.5},
         {"max_position_pct": "很多钱"},
-        {"max_gross_pct": None},
     ],
 )
 async def test_create_rejects_invalid_mandate(patch: dict[str, Any]) -> None:
@@ -250,13 +259,67 @@ async def test_create_rejects_invalid_mandate(patch: dict[str, Any]) -> None:
     assert exc.value.code == "strategy.role.invalid_mandate"
 
 
-async def test_create_rejects_missing_mandate_field() -> None:
-    mandate = dict(MANDATE)
-    mandate.pop("max_gross_pct")
+async def test_update_rejects_missing_mandate_field() -> None:
+    """更新不套初始配额：只给一个字段仍是错误（「改成什么就什么」）。"""
+    repo = FakeRoleRepository([_preset_role()])
     with pytest.raises(InvalidArgument) as exc:
-        await CreateRole(FakeRoleRepository()).execute(name="自定义", mandate=mandate)
+        await UpdateRole(repo).execute(
+            "稳健打板手", mandate={"max_gross_pct": 0.5}, actor_is_admin=True
+        )
     assert exc.value.code == "strategy.role.invalid_mandate"
-    assert "max_gross_pct" in str(exc.value)
+    assert "max_position_pct" in str(exc.value)
+
+
+async def test_create_without_mandate_uses_default_quota() -> None:
+    result = await CreateRole(FakeRoleRepository(), FakeMandateDefaults()).execute(
+        name="自定义"
+    )
+    assert result.fact["role"]["mandate"] == DEFAULT_MANDATE
+
+
+async def test_create_with_empty_config_table_falls_back_to_constants() -> None:
+    """配置项不存在（空表）→ 走代码兜底常量，不报错。"""
+    result = await CreateRole(FakeRoleRepository(), FakeMandateDefaults({})).execute(
+        name="自定义"
+    )
+    assert result.fact["role"]["mandate"] == DEFAULT_MANDATE
+
+
+async def test_create_uses_configured_default() -> None:
+    defaults = FakeMandateDefaults({"risk.default.max_position_pct": 0.15})
+    result = await CreateRole(FakeRoleRepository(), defaults).execute(name="自定义")
+    mandate = result.fact["role"]["mandate"]
+    assert mandate["max_position_pct"] == 0.15
+    assert mandate["max_gross_pct"] == DEFAULT_MANDATE["max_gross_pct"]
+
+
+async def test_create_partial_mandate_fills_remaining_from_defaults() -> None:
+    result = await CreateRole(FakeRoleRepository(), FakeMandateDefaults()).execute(
+        name="自定义", mandate={"max_position_pct": 0.1}
+    )
+    assert result.fact["role"]["mandate"] == {
+        "max_position_pct": 0.1,
+        "max_gross_pct": DEFAULT_MANDATE["max_gross_pct"],
+        "max_daily_loss_pct": DEFAULT_MANDATE["max_daily_loss_pct"],
+        "max_trades_per_day": DEFAULT_MANDATE["max_trades_per_day"],
+    }
+
+
+async def test_create_rejects_out_of_range_value_even_with_defaults() -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await CreateRole(FakeRoleRepository(), FakeMandateDefaults()).execute(
+            name="自定义", mandate={"max_position_pct": 2}
+        )
+    assert exc.value.code == "strategy.role.invalid_mandate"
+    assert "max_position_pct" in str(exc.value)
+
+
+async def test_create_rejects_position_above_gross() -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await CreateRole(FakeRoleRepository(), FakeMandateDefaults()).execute(
+            name="自定义", mandate={"max_position_pct": 0.8, "max_gross_pct": 0.5}
+        )
+    assert exc.value.code == "strategy.role.invalid_mandate"
 
 
 async def test_create_duplicate_name_conflicts_409() -> None:

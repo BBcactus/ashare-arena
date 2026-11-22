@@ -43,6 +43,7 @@ from app.strategy.application.roles import (
     ListRoles,
     UpdateRole,
 )
+from app.strategy.infrastructure.mandate_defaults import SqlMandateDefaults
 from app.strategy.infrastructure.repository import SqlPlaybookRepository, SqlRoleRepository
 
 router = APIRouter(prefix="/api/v1/strategy", tags=["strategy"])
@@ -121,7 +122,13 @@ class PlaybookUpdateBody(BaseModel):
 
 class RoleCreateBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
-    mandate: dict[str, Any]
+    mandate: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "不传 / 只传部分字段 → 用配置中心 risk.default.*（初始配额）补齐；"
+            "传了的值照常校验，越界 422"
+        ),
+    )
     allowed_playbooks: list[str] | None = None
     forbidden: list[str] | None = None
     style: str | None = Field(None, max_length=200)
@@ -334,6 +341,8 @@ async def create_role(
     """新建自定义角色：agent 调用时 source 固定 agent、agent_id 取自 apikey（私有）。
 
     预设只由迁移/管理员建；agent 不能在参数里传别人的 agent_id 冒充归属。
+    `mandate` 可整体省略——用配置中心的「初始配额」（`risk.default.*`），只给部分
+    字段时缺的用默认补齐；更新角色（PATCH/PUT）不套默认。
     """
     source = body.source if actor.is_admin and body.source else "agent"
     role_agent_id = body.agent_id if actor.is_admin else actor.agent_id
@@ -342,7 +351,9 @@ async def create_role(
             "source=agent 时无法解析到调用者的 agent_id",
             code="strategy.role.agent_required",
         )
-    result = await CreateRole(SqlRoleRepository(session)).execute(
+    result = await CreateRole(
+        SqlRoleRepository(session), SqlMandateDefaults(session)
+    ).execute(
         name=body.name,
         mandate=body.mandate,
         allowed_playbooks=body.allowed_playbooks,

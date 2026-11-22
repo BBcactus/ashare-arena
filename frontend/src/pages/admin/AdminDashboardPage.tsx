@@ -94,7 +94,7 @@ const SLICES = [
     key: "—",
     title: "待建设",
     detail:
-      "风控参数编辑与自检 · 审计 trace/导出/IP+UA · watch 自选 · listener 运维化 · 行情遗留与 CI · 优化项",
+      "自检 · 审计 trace/导出/IP+UA · watch 自选 · listener 运维化 · 行情遗留与 CI · 优化项",
     done: false,
   },
 ];
