@@ -19,7 +19,8 @@ from app.agent.api import mcp_server
 BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 
-EXPECTED_TOOL_COUNT = 58
+#: 全量工具数：本片 58 + 资金池 3（capital_pool_get / capital_allocate / capital_withdraw）。
+EXPECTED_TOOL_COUNT = 61
 
 #: 本片新增的 18 个工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {

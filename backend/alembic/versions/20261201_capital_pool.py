@@ -13,7 +13,7 @@ owner 口径：默认给每个用户 100 万本金，自由分配给 agent 账�
 有意的取舍（迁移不改历史账务），如需「历史账户占用池额度」由 owner 单独决策后补迁移。
 
 Revision ID: 20261201_capital_pool
-Revises: 20261130_preset_roles_16
+Revises: 20261201_agentperm01
 Create Date: 2026-11-22 20:00:00.000000
 
 """
@@ -27,7 +27,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "20261201_capital_pool"
-down_revision: str | None = "20261130_preset_roles_16"
+down_revision: str | None = "20261201_agentperm01"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
