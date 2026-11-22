@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：涨停全景历史（龙头战法三池 + 情绪迁移，历史日期读库，2026-11-22）
+
+- 断链：`/market/limit-up` 日期切到 15 天前，天梯/三池看着「没变化」。两层原因：① 东财 push2ex 只回溯约 15 个交易日，更早的日期上游直接空；② 更隐蔽的一层——本地 `zt_pool/zb_pool/dt_pool` 里 10-16..11-18 共 1402/684/524 行是旧 shell 脚本（`scripts/import_longtou.sh`）搬的，只 COPY 了 `code/trade_date/first_limit_time/limit_days/seal_amount/status/ingested_at` 7 列，`name/price/change_pct/turnover_pct/sector/float_cap/seal_ratio` 全 NULL，接口回落 `name=code`。读路径其实早已是「历史读库」，坏在库里的数据。
+- 迁移（`backend/scripts/import_from_longtou.py`，增强不新建）：① 新增 `--dry-run`，只报源/目标行数、日期范围、`(trade_date, code)` 键重叠、目标残缺行数、按日差异，不写入；② 三池 + 情绪的 `Mapping` 加 `update_cols`，冲突时 DO UPDATE 补齐字段（其余表仍 DO NOTHING，不覆盖本项目实时采集）；③ **补上单位换算**——源库 `change_pct/turnover` 是百分数（10.004），本项目 RATIO 存小数（0.1000），SELECT 里统一 `÷100`；④ `zb_pool` 的 `break_count` 同时写 `open_times`。
+- dry-run 结论（迁移前）：`zt_pool` 源 1453 行/26 交易日 10-16..11-20，目标 1481/27 天，键重叠 1453、新增 0、残缺 1402；`zb_pool` 715→722，残缺 684；`dt_pool` 646→710，残缺 524；`emotion_daily` 32→33，无残缺。按日差异只有最新日（源库停在 11-20，11-21 是本项目实时采集）。
+- 实跑结果：三池残缺行清零（`name/price/change_pct` 无非空行），行数不变（幂等：连跑两次 1481/722/710/33 不变），历史行 `source=db` 且 `name/price/sector/涨跌幅` 完整。
+- 读路径：`LockedFirstSnapshot`（`infrastructure/db_snapshot.py`）三池加**软优先**——历史日期先读库，库内缺该日（`DataUnavailable`）才回退上游；上游也拿不到（超过 15 日）由用例转 gap。不在这里假装「没有数据」。
+- 日期选择器：`GetLimitUpDates` 改调新仓储方法 `SqlSyncRepository.list_limit_up_dates(limit)`（`emotion_daily` × `zt_pool` 都有数据的交易日，DESC 取最近 N 个再翻升序），用例再倒成最新在前。目的：不再给出 10-08..10-15 这种有情绪、没三池的日期（选出来是半个空页）。真实库返回 27 个日期，最早 10-16。
+- 验证：`pytest tests -q` 1058 passed（新增 `test_historical_pool_read.py`：历史日读库不回退、库缺回退上游、历史天梯按连板分桶且字段完整；`test_limit_up_dates.py` 改假仓储并补 limit 夹取）；`ruff check app tests scripts/import_from_longtou.py` 干净；runbook `--dry-run` 输出与 `--what pools,zb,dt,emotion` 两次实跑幂等；8700 实测 `limit-up-ladder / limit-up-pool / broken-board-pool / limit-down-pool?date=2026-10-20|11-02|11-10` 均从库出数，天梯 54/125/93 只各不相同。
+- 遗留：① 龙头战法库三池最早只到 2026-10-16，`emotion_daily` 的 10-08..10-15 没有三池可迁（日期选择器已过滤掉）；② 源库 `dt_pool` 缺 11-10/11-11 等 4 个交易日，这些日期跌停池为空是上游缺口，不是迁移漏行；③ `import_longtou.sh` 仍保留旧逻辑，手工跑它会把字段再打回残缺——下次清理时删除或改成调用本脚本。
+
 ### ✅ 已落地：后台三页 UI 反馈修复（accounts / users / datasources，2026-11-22）
 
 - accounts 归属列：`AdminAccount` 只回 `principal_id`，页面加 `listPlatformUsers()` + `listAdminAgents()` 做客户端 join——个人主体显示 `username`，agent 主体显示 `agent <编号> · <名字>`，join 不到回落 `#<principal_id>`。没改后端；代价是账号页额外依赖 `identity:user:read` / `agent:agent:read`，缺权限时回落旧展示。

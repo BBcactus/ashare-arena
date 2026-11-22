@@ -1,16 +1,21 @@
 """把「龙头战法」库（PG）里的行情数据搬到本项目（PG）。
 
 用法（在 `backend/` 下）：
-    .venv/Scripts/python.exe -m scripts.import_from_longtou --what pools,emotion,lhb
+    .venv/Scripts/python.exe -m scripts.import_from_longtou --what pools,zb,dt,emotion --dry-run
+    .venv/Scripts/python.exe -m scripts.import_from_longtou --what pools,zb,dt,emotion
     .venv/Scripts/python.exe -m scripts.import_from_longtou --what kline --codes 600519
     .venv/Scripts/python.exe -m scripts.import_from_longtou --list
 
 设计：
 - 源库连接串从 `LONGTOU_DATABASE_URL` 环境变量读，默认读 `D:/龙头战法/server/.env` 的
   `DATABASE_URL`；目标库读本项目 `.env` 的 `DATABASE_URL`；
-- 每张表用「源库 SELECT → 目标库临时表 COPY → INSERT ... ON CONFLICT DO NOTHING」，
-  分批 20000 行，可反复执行（幂等），不会覆盖本项目已有的当日数据；
-- 列映射显式写死在 `TABLES` 里，缺列留 NULL，**不做单位换算以外的臆造**。
+- 每张表用「源库 SELECT → 目标库临时表 COPY → INSERT ... ON CONFLICT」，
+  分批 20000 行，可反复执行（幂等）。三池/情绪用 DO UPDATE 补齐历史残缺行，
+  其余表默认 DO NOTHING，不覆盖本项目已有的当日数据；
+- 列映射显式写死在 `TABLES` 里，缺列留 NULL；**唯一的换算是百分数 ÷100**（源库
+  `change_pct`/`turnover` 是 10.004 这类百分数，本项目 RATIO 存 0.1000 这类小数）；
+- `--dry-run` 只报数：源/目标行数、日期范围、键重叠、能修复的残缺行、按日差异，
+  确认后再去掉它真正写入。
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ import argparse
 import asyncio
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,6 +66,7 @@ class Mapping:
     order: str = ""
     batch: int = 20000
     update_cols: tuple[str, ...] = ()  # 非空则 upsert 这些列，否则冲突跳过
+    quality: str = ""  # dry-run 用：目标行「数据缺失」判据（统计本次能修复多少行）
 
 
 TABLES: dict[str, Mapping] = {
@@ -69,43 +76,60 @@ TABLES: dict[str, Mapping] = {
         columns=(
             "code", "trade_date", "name", "price", "change_pct", "limit_days",
             "first_limit_time", "last_limit_time", "seal_amount", "float_cap", "seal_ratio",
-            "break_count", "turnover_pct", "amount", "sector", "zt_stat", "status", "ingested_at",
+            "break_count", "turnover_pct", "amount", "sector", "zt_stat", "ingested_at",
         ),
+        # 源库 change_pct / turnover 是百分数（10.004 = +10.004%），本项目 RATIO 存小数，
+        # 必须 ÷100；旧 shell 脚本漏了这一步，且只搬了 code/连板数/封单额，本次一并修复。
         select=(
-            "select code, trade_date, name, price, change_pct, board_count,"
+            "select code, trade_date, name, price, change_pct / 100.0, board_count,"
             " (trade_date + first_seal) at time zone 'Asia/Shanghai',"
             " (trade_date + last_seal) at time zone 'Asia/Shanghai',"
-            " seal_amount, float_cap, seal_ratio, break_count, turnover, amount, sector, zt_stat,"
-            " 'final', now() from zt_pool"
+            " seal_amount, float_cap, seal_ratio, break_count, turnover / 100.0, amount, sector,"
+            " zt_stat, now() from zt_pool"
         ),
         order="order by trade_date, code",
+        update_cols=(
+            "name", "price", "change_pct", "limit_days", "first_limit_time", "last_limit_time",
+            "seal_amount", "float_cap", "seal_ratio", "break_count", "turnover_pct", "amount",
+            "sector", "zt_stat", "ingested_at",
+        ),
+        quality="name is null or name = '' or price is null",
     ),
     "zb": Mapping(
         source="zb_pool",
         target="zb_pool",
         columns=(
             "code", "trade_date", "name", "price", "change_pct", "first_limit_time",
-            "open_times", "turnover_pct", "amount", "sector", "status", "ingested_at",
+            "break_count", "open_times", "turnover_pct", "amount", "sector", "ingested_at",
         ),
         select=(
-            "select code, trade_date, name, price, change_pct,"
+            "select code, trade_date, name, price, change_pct / 100.0,"
             " (trade_date + first_seal) at time zone 'Asia/Shanghai',"
-            " break_count, turnover, amount, sector, 'final', now() from zb_pool"
+            " break_count, break_count, turnover / 100.0, amount, sector, now() from zb_pool"
         ),
         order="order by trade_date, code",
+        update_cols=(
+            "name", "price", "change_pct", "first_limit_time", "break_count", "open_times",
+            "turnover_pct", "amount", "sector", "ingested_at",
+        ),
+        quality="name is null or name = '' or price is null",
     ),
     "dt": Mapping(
         source="dt_pool",
         target="dt_pool",
         columns=(
             "code", "trade_date", "name", "price", "change_pct", "limit_days",
-            "turnover_pct", "sector", "status", "ingested_at",
+            "turnover_pct", "sector", "ingested_at",
         ),
         select=(
-            "select code, trade_date, name, price, change_pct, days, turnover, sector,"
-            " 'final', now() from dt_pool"
+            "select code, trade_date, name, price, change_pct / 100.0, days,"
+            " turnover / 100.0, sector, now() from dt_pool"
         ),
         order="order by trade_date, code",
+        update_cols=(
+            "name", "price", "change_pct", "limit_days", "turnover_pct", "sector", "ingested_at",
+        ),
+        quality="name is null or name = '' or price is null",
     ),
     "emotion": Mapping(
         source="emotion_daily",
@@ -120,6 +144,10 @@ TABLES: dict[str, Mapping] = {
             " from emotion_daily"
         ),
         order="order by trade_date",
+        update_cols=(
+            "zt_count", "zb_count", "dt_count", "zb_rate", "max_board", "ladder",
+            "promote_rate", "premium_avg", "sentiment", "metrics", "computed_at", "ingested_at",
+        ),
     ),
     "index": Mapping(
         source="index_kline",
@@ -523,6 +551,101 @@ async def _batches(conn: asyncpg.Connection, sql: str, size: int):
         yield buffer
 
 
+# dry-run 逐键比对的上限：超过这个量级只报日期级差异，避免把大表拉进内存
+DRY_RUN_KEY_LIMIT = 200_000
+DRY_RUN_DATE_DIFF_LIMIT = 20
+
+
+def _key_columns(mapping: Mapping) -> list[str]:
+    return [col.strip() for col in CONFLICT_KEYS[mapping.target].strip("()").split(",")]
+
+
+async def _table_stats(conn: asyncpg.Connection, table: str, *, where: str, has_date: bool) -> dict:
+    sql = f"select count(*) from {table}"
+    if where:
+        sql += f" where {where}"
+    stats: dict = {"rows": int(await conn.fetchval(sql) or 0)}
+    if has_date:
+        date_sql = f"select min(trade_date), max(trade_date), count(distinct trade_date) from {table}"
+        if where:
+            date_sql += f" where {where}"
+        first, last, days = await conn.fetchrow(date_sql)
+        stats.update(first=first, last=last, days=int(days or 0))
+    return stats
+
+
+async def _per_date(conn: asyncpg.Connection, table: str, *, where: str) -> dict:
+    sql = f"select trade_date, count(*) as n from {table}"
+    if where:
+        sql += f" where {where}"
+    sql += " group by 1"
+    return {row["trade_date"]: int(row["n"]) for row in await conn.fetch(sql)}
+
+
+async def _keys(conn: asyncpg.Connection, table: str, keys: list[str], *, where: str) -> set[tuple]:
+    sql = f"select {', '.join(keys)} from {table}"
+    if where:
+        sql += f" where {where}"
+    return {tuple(row) for row in await conn.fetch(sql)}
+
+
+def _fmt_stats(stats: dict) -> str:
+    text = f"{stats['rows']} 行"
+    if "first" in stats:
+        text += f" / {stats['days']} 个交易日 / {stats['first']}..{stats['last']}"
+    return text
+
+
+async def dry_run(
+    src: asyncpg.Connection,
+    dst: asyncpg.Connection,
+    names: list[str],
+    *,
+    where_for: Callable[[str], str],
+) -> None:
+    """报数不写入：源/目标行数、日期范围、键重叠、可修复的残缺行、按日差异。"""
+    for name in names:
+        mapping = TABLES[name]
+        keys = _key_columns(mapping)
+        has_date = "trade_date" in keys
+        where = where_for(name)
+        source = await _table_stats(src, mapping.source, where=where, has_date=has_date)
+        target = await _table_stats(dst, mapping.target, where="", has_date=has_date)
+        print(f"== {name}: {mapping.source} → {mapping.target}")
+        print(f"   源   {_fmt_stats(source)}")
+        print(f"   目标 {_fmt_stats(target)}")
+        if source["rows"] <= DRY_RUN_KEY_LIMIT and target["rows"] <= DRY_RUN_KEY_LIMIT:
+            source_keys = await _keys(src, mapping.source, keys, where=where)
+            target_keys = await _keys(dst, mapping.target, keys, where="")
+            overlap = len(source_keys & target_keys)
+            new = len(source_keys - target_keys)
+            action = "更新（update_cols 生效）" if mapping.update_cols else "冲突跳过"
+            print(f"   键 {'+'.join(keys)}：重叠 {overlap} / 新增 {new} / {action}")
+        else:
+            print(f"   超过 {DRY_RUN_KEY_LIMIT} 行，跳过逐键比对")
+        if mapping.quality:
+            broken = int(
+                await dst.fetchval(
+                    f"select count(*) from {mapping.target} where {mapping.quality}"
+                )
+                or 0
+            )
+            print(f"   目标残缺行（{mapping.quality}）：{broken} 行")
+        if has_date:
+            source_days = await _per_date(src, mapping.source, where=where)
+            target_days = await _per_date(dst, mapping.target, where="")
+            diffs = [
+                (day, source_days.get(day, 0), target_days.get(day, 0))
+                for day in sorted(set(source_days) | set(target_days))
+                if source_days.get(day, 0) != target_days.get(day, 0)
+            ]
+            if diffs:
+                shown = " ".join(f"{day}:{left}/{right}" for day, left, right in diffs[:DRY_RUN_DATE_DIFF_LIMIT])
+                more = f" …共 {len(diffs)} 天" if len(diffs) > DRY_RUN_DATE_DIFF_LIMIT else ""
+                print(f"   按日差异（源/目标）：{shown}{more}")
+    print("dry-run：未写入任何数据")
+
+
 async def _run(args: argparse.Namespace) -> int:
     what = args.what
     if what == "all":
@@ -533,17 +656,23 @@ async def _run(args: argparse.Namespace) -> int:
         print(f"未知 --what: {unknown}（可选 {sorted(TABLES)}）", file=sys.stderr)
         return 2
 
+    def where_for(name: str) -> str:
+        # 只有 kline 支持 --codes 收窄；其余表整表搬
+        if name == "kline" and args.codes:
+            codes = ", ".join(f"'{code.strip()}'" for code in args.codes.split(","))
+            return f"code in ({codes})"
+        return ""
+
     src = await asyncpg.connect(_source_url(), timeout=30)
     dst = await asyncpg.connect(_target_url(), timeout=30)
     try:
+        if args.dry_run:
+            await dry_run(src, dst, names, where_for=where_for)
+            return 0
         for name in names:
             mapping = TABLES[name]
-            where = ""
-            if name == "kline" and args.codes:
-                codes = ", ".join(f"'{code.strip()}'" for code in args.codes.split(","))
-                where = f"code in ({codes})"
             try:
-                count = await copy_table(src, dst, mapping, where=where)
+                count = await copy_table(src, dst, mapping, where=where_for(name))
             except Exception as exc:  # noqa: BLE001 - 单表失败不影响其它表
                 print(f"== {name}: 失败 {type(exc).__name__}: {exc}")
                 continue
@@ -558,6 +687,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="从龙头战法库导入行情数据")
     parser.add_argument("--what", default="all", help=f"逗号分隔：{','.join(TABLES)} 或 all")
     parser.add_argument("--codes", default=None, help="只搬这些股票代码（kline 用，逗号分隔）")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只报数不写入：源/目标行数、日期范围、键重叠、可修复的残缺行、按日差异",
+    )
     parser.add_argument("--list", action="store_true", help="列出可搬运的表")
     args = parser.parse_args(argv)
     if args.list:

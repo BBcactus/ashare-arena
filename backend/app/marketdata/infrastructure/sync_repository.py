@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import delete, func, or_, select, text, true
+from sqlalchemy import delete, exists, func, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -979,6 +979,21 @@ class SqlSyncRepository:
                 }
             )
         return out
+
+    async def list_limit_up_dates(self, *, limit: int = 90) -> list[str]:
+        """同时有 emotion_daily 与涨停池的交易日（升序），供涨停页日期选择器。
+
+        两边都有的日期才算「有完整数据」：天梯要 zt_pool 的连板数，情绪条要
+        emotion_daily 的 zt_count/zb_rate，缺一边选出来就是半个空页。取最近 limit 个再翻回升序。
+        """
+        stmt = (
+            select(EmotionDaily.trade_date)
+            .where(exists().where(ZtPool.trade_date == EmotionDaily.trade_date))
+            .order_by(EmotionDaily.trade_date.desc())
+            .limit(limit)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [row.isoformat() for row in reversed(rows)]
 
     async def latest_margin(self) -> dict | None:
         stmt = select(MarginNorthDaily).order_by(MarginNorthDaily.trade_date.desc()).limit(1)

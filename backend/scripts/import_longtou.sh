@@ -12,6 +12,15 @@
 # - 口径转换写在源侧 SELECT 里：单位、复权、时间戳、jsonb 合成，见各段注释。
 set -euo pipefail
 
+# 已停用（2026-11-22）：本脚本会 TRUNCATE 目标表并只搬三池的 7 列（name/price/涨跌幅/换手/行业
+# 全丢），曾导致涨停页历史日期只能显示代码。改用 Python 版（带 --dry-run、字段补齐、幂等 upsert）：
+#     cd backend && .venv/Scripts/python.exe -m scripts.import_from_longtou --what pools,zb,dt,emotion --dry-run
+cat >&2 <<'EOF'
+import_longtou.sh 已停用：会 TRUNCATE 目标表且字段不全。
+请用: python -m scripts.import_from_longtou --what pools,zb,dt,emotion [--dry-run]
+EOF
+exit 1
+
 SRC_DB="${SRC_DB:-longtou}"
 DST_DB="${DST_DB:-ashare_arena}"
 PSQL=(runuser -u postgres -- psql -v ON_ERROR_STOP=1 -X -q)

@@ -364,7 +364,12 @@ class DbKlineAdapter:
 
 
 class LockedFirstSnapshot:
-    """先看库、库里没有再打上游；盘后时段只读库（避免无谓请求被限流）。"""
+    """先看库、库里没有再打上游；盘后时段优先读库（避免无谓请求被限流）。
+
+    三池的「锁定」是软优先：本地库没有该日数据（早于三池落库起点、或当天同步失败）时
+    回退上游——东财最多回溯 15 个交易日，更早的日期上游也会抛 `DataUnavailable`，
+    由用例层转成 gap，而不是在这里假装没有数据。
+    """
 
     def __init__(self, db: DbSnapshotAdapter, live) -> None:
         self._db = db
@@ -375,17 +380,26 @@ class LockedFirstSnapshot:
 
     async def get_zt_pool(self, trade_date: date | None = None) -> list[ZtStock]:
         if await self._locked(trade_date, ZT_POOL_READY):
-            return await self._db.get_zt_pool(trade_date)
+            try:
+                return await self._db.get_zt_pool(trade_date)
+            except DataUnavailable:
+                logger.info("%s 涨停池库内为空，回退实时源", trade_date)
         return await self._live.get_zt_pool(trade_date)
 
     async def get_zb_pool(self, trade_date: date | None = None) -> list[ZbStock]:
         if await self._locked(trade_date, ZT_POOL_READY):
-            return await self._db.get_zb_pool(trade_date)
+            try:
+                return await self._db.get_zb_pool(trade_date)
+            except DataUnavailable:
+                logger.info("%s 炸板池库内为空，回退实时源", trade_date)
         return await self._live.get_zb_pool(trade_date)
 
     async def get_dt_pool(self, trade_date: date | None = None) -> list[DtStock]:
         if await self._locked(trade_date, ZT_POOL_READY):
-            return await self._db.get_dt_pool(trade_date)
+            try:
+                return await self._db.get_dt_pool(trade_date)
+            except DataUnavailable:
+                logger.info("%s 跌停池库内为空，回退实时源", trade_date)
         return await self._live.get_dt_pool(trade_date)
 
     async def get_sprint_pool(self):
