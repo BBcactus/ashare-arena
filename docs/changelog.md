@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：analysis 域龙头候选池（切片 1，2026-11-22）
+
+- 断链：`analysis` 域一直是空壳，龙头战法的「龙头识别打分卡」只能留在 `D:/龙头战法/server/app/scoring.py`，ashare-arena 的涨停池数据无法转成 agent 可研判的候选池。
+- domain：`backend/app/analysis/domain/scoring.py` 纯函数打分器（`score_sector/seal/time/height/break/turnover/cap/flow`、`judge_role`、`score_rows`），阈值/权重照搬参考实现；7 维满分 100 + 资金流附加分 ≤6，伪龙头总分 ×0.8。**两处工程适配**：① 缺封单比/换手/流通市值时该维度记 0 并写理由，不拿 0 去命中低分档（backend/CLAUDE.md §3「缺数据不当 0」）；② `seal_ratio`/`turnover_pct`/`main_pct` 采集侧已是小数，统一 ×100，不做「<1.5 才当小数」的启发式。只收主板 60/00、过滤 ST；09:25:45 前首封且未炸板标 `uniboard`（只标注不剔除）。
+- 编排：`application/scoring.py` 的 `RefreshCandidates` 读 `zt_pool`+`emotion_daily.max_board`+`stock_flow`+`stock_theme`+`lhb_stock_stat` 一次装配 → 打分 → 当日覆盖写；`emotion_daily` 未就绪（盘中/未采集）返回 gap 且不写库。`GetCandidates`/`GetCandidateDetail` 为只读用例。
+- 持久化：新表 `candidates`（迁移 `20261128_candidates01`，head 单头），`dims`/`reasons` JSONB、`engine_version` 可追溯；索引 `(trade_date, score DESC)`、`(trade_date, role)`。
+- API：`GET /api/v1/analysis/candidates?trade_date=&role=`、`GET /api/v1/analysis/candidates/{code}?trade_date=`；日期缺省取最近一个已打分交易日，非法 role 回 422，单只不存在回 404。
+- 调度：`main.py` 注册每日任务 `candidate-score`（15:35，等 15:20 资金流 / 15:21 题材就绪后跑），走既有 `DataScheduler`，可在 `/admin/tasks` 暂停/立即执行；`emotion_daily` 缺失时任务结果为 gap，不写脏数据。
+- **已知缺口**：龙虎榜修正默认关（`lhb_stock_stat` 缺参考实现所需的 `net_amt`/`amount`，`score_lhb` 里写明）；未做前端候选池页（留切片 2）。
+- 验证：`pytest tests -q` 987 passed；`ruff check app tests` 干净；`alembic heads` 单头 `20261128_candidates01`；`alembic upgrade 20261127_taskrun01:head --sql` 渲染出建表+两索引。本地 PG 未启动，迁移**未在真实库执行**，真实链路（打分落库）待有库环境补验。
+
 ### ✅ 已落地：后台管理员账号管理 `/admin/admins`（切片 F 前半，2026-11-22）
 
 - 断链：`docs/admin-console.md` §3.9 的增删改查 / 角色分配 / 启停用 / 重置密码 / 强制登出一直没有落地面——`/admin/admins` 是 `AdminPlaceholderPage`，加一个运营只能改库或复用 bootstrap 账号，停用离职管理员、找回密码都没有出口。

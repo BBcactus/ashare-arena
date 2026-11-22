@@ -154,6 +154,15 @@ code_anchor: [backend/app]
 >
 > 盘后读库：15:05 后三池、16:00 后龙虎榜、15:30 后板块与日线行情/K 线自动从本地 PG 读取（`source="db"`），库里没有才回退上游；盘中仍走实时源。日线行情在当日日线入库前会回退实时源。
 
+### 龙头候选池（analysis，只读）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/analysis/candidates?trade_date=&role=` | 候选池，按 `score` 降序。`trade_date` 缺省取最近一个已打分的交易日；`role` ∈ 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（其它值 422）。返回 `{trade_date,role,count,items}`，每条含 `dims`/`reasons` |
+| GET | `/analysis/candidates/{code}?trade_date=` | 单只候选详情（同上字段）；当日无此代码 → 404 |
+
+> 数据来自 `candidates` 派生表，由 `RefreshCandidates` 用例在盘后（`zt_pool` 15:05 完整后）覆盖式重算；未生成时 `gap` 明说，不返回空数组冒充「没有龙头」。注意本域日期参数名是 `trade_date`（与 `/market/*` 的 `date` 不同）。
+
 ### 自选（watchlist，前端「自选」栏）
 
 自选 = **观察池**（还没买），区别于「我的 → 持仓」（已买）。行情由前端按代码批量补 `/market/quotes`。

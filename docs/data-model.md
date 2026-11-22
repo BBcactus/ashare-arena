@@ -1077,7 +1077,36 @@ INDEX ix_task_run_name_started (task_name, started_at DESC)
 
 > 一行 = 一次执行，先插 `running` 再原地改成 `ok`/`error`（**只有这一种状态迁移**，不删不改历史）；`GET /admin/tasks/history` 按 `task_name` + `started_at desc` 分页。`result/error` 是快照性质，不是业务事实来源——要数值以各领域表为准。写失败只记日志，不拖垮任务本轮执行。
 
-## 8. 关系总览（关键外键方向）
+## 8. 分析（analysis）
+
+### candidates（龙头候选池，派生表）
+```
+trade_date      date PK          -- 交易日
+code            text PK          -- 6 位代码（只收主板 60/00、非 ST）
+name            text
+role            text NOT NULL    -- 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（CHECK ck_candidates_role）
+score           numeric(6,2)     -- 7 维总分 0~100 + 资金流附加分，伪龙头已 ×0.8
+board_count     int              -- 连板数（取自 zt_pool.limit_days）
+sector          text             -- 行业（zt_pool.sector，缺失时用 stock_theme.industry 兜底）
+sector_zt       int              -- 同板块当日涨停家数（全市场口径，含非主板/ST）
+seal_pct        numeric(9,2)     -- 封单比百分数（5.00 = 5%），由 zt_pool.seal_ratio ×100
+seal_amount     numeric(18,2)    -- 封单额（元）
+break_count     int              -- 炸板次数
+turnover        numeric(9,2)     -- 换手百分数，由 zt_pool.turnover_pct ×100
+float_cap       numeric(18,2)    -- 流通市值（元）
+first_seal      time             -- 首封时间（北京时间，仅时分秒）
+uniboard        bool             -- 一字板：09:25:45 前首封且未炸板（只标注不剔除）
+dims            jsonb            -- 各维度分 {sector,seal,time,height,break,turnover,cap,flow,lhb}
+reasons         jsonb            -- 每个维度的可读打分理由 list[str]
+engine_version  text             -- 打分引擎版本（算法口径单点，改口径必须升版）
+ingested_at     timestamptz NOT NULL DEFAULT now()
+INDEX ix_candidates_date_score (trade_date, score DESC)
+INDEX ix_candidates_date_role  (trade_date, role)
+```
+
+> **派生 + 覆盖式**：每个交易日由 `zt_pool` + `emotion_daily` + `stock_flow` + `stock_theme` + `lhb_stock_stat` 计算一次，写入前先 `delete where trade_date`，可反复重算、不累积脏数据。**计算时点**：`zt_pool` 15:05 后才完整（`ZT_POOL_READY`），盘中重算得到的是半日榜；`emotion_daily` 未就绪时用例返回 gap，不写库。`seal_pct`/`turnover` 存百分数，与 marketdata 的小数 ratio 不同——换算只在打分入口做一次，避免二次换算差 100 倍。
+
+## 9. 关系总览（关键外键方向）
 
 ```
 principal 1─n agent

@@ -58,6 +58,8 @@ EXPECTED_TABLES = {
     "index_meta",
     "overseas_kline",
     "market_intraday",
+    # analysis（龙头候选池：涨停池打分派生表，覆盖式写入）
+    "candidates",
     # trading
     "capital_account",
     "oms_order",

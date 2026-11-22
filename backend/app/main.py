@@ -33,6 +33,12 @@ from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
+from app.analysis.api.routes import router as analysis_router
+from app.analysis.application.scoring import RefreshCandidates
+from app.analysis.infrastructure.repository import (
+    SqlCandidateRepository,
+    SqlCandidateSource,
+)
 from app.competition.api.admin_routes import router as admin_contest_router
 from app.competition.api.routes import router as competition_router
 from app.competition.application.contests import ScanContestBusts
@@ -69,6 +75,7 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
+from app.shared.kernel.time import now_cn
 from app.shared.net import edge
 from app.system.api.admin_audit_routes import router as admin_audit_router
 from app.system.api.admin_config_routes import router as admin_config_router
@@ -348,6 +355,15 @@ async def lifespan(app: FastAPI):
             ).execute()
 
     scheduler.add_daily_job("contest-bust-scan", time(15, 35), _scan_contest_busts)
+
+    # 龙头候选池：涨停池 15:05、情绪 15:07、资金流 15:20、题材 15:21 就绪后打分（覆盖式，可重算）
+    async def _refresh_candidates() -> dict:
+        async with session_scope() as session:
+            return await RefreshCandidates(
+                SqlCandidateSource(session), SqlCandidateRepository(session)
+            ).execute(now_cn().date())
+
+    scheduler.add_daily_job("candidate-score", time(15, 35), _refresh_candidates)
     try:
         async with mcp_lifespan(app):
             yield
@@ -386,6 +402,8 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
 
 
 app.include_router(market_router)
+# 龙头候选池（涨停池 7 维打分结果，只读），见 docs/data-model.md §8
+app.include_router(analysis_router)
 app.include_router(system_router)
 app.include_router(trading_router)
 app.include_router(binding_router)
