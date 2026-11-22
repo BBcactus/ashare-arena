@@ -194,7 +194,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "稳健打板手",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.20,
             "max_gross_pct": 0.60,
             "max_daily_loss_pct": 0.03,
@@ -218,7 +217,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "接力选手",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.15,
             "max_gross_pct": 0.50,
             "max_daily_loss_pct": 0.03,
@@ -242,7 +240,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "低吸潜伏",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.20,
             "max_gross_pct": 0.80,
             "max_daily_loss_pct": 0.04,
@@ -266,7 +263,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "趋势跟随",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.25,
             "max_gross_pct": 1.00,
             "max_daily_loss_pct": 0.05,
@@ -291,7 +287,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "章盟主",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.30,
             "max_gross_pct": 1.00,
             "max_daily_loss_pct": 0.05,
@@ -315,7 +310,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "陈小群",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.20,
             "max_gross_pct": 0.80,
             "max_daily_loss_pct": 0.04,
@@ -339,7 +333,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "作手新一",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.20,
             "max_gross_pct": 0.80,
             "max_daily_loss_pct": 0.04,
@@ -363,7 +356,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "赵老哥",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.25,
             "max_gross_pct": 1.00,
             "max_daily_loss_pct": 0.05,
@@ -387,7 +379,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "炒股养家",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.20,
             "max_gross_pct": 0.80,
             "max_daily_loss_pct": 0.04,
@@ -411,7 +402,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "佛山无影脚",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.25,
             "max_gross_pct": 0.90,
             "max_daily_loss_pct": 0.05,
@@ -435,7 +425,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "欢乐海岸",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.20,
             "max_gross_pct": 0.70,
             "max_daily_loss_pct": 0.04,
@@ -459,7 +448,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "拉萨天团",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.15,
             "max_gross_pct": 0.60,
             "max_daily_loss_pct": 0.03,
@@ -483,7 +471,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "成都帮",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.20,
             "max_gross_pct": 0.80,
             "max_daily_loss_pct": 0.04,
@@ -507,7 +494,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "宁波桑田路",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.20,
             "max_gross_pct": 0.80,
             "max_daily_loss_pct": 0.04,
@@ -531,7 +517,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "独股一箭",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.20,
             "max_gross_pct": 0.80,
             "max_daily_loss_pct": 0.04,
@@ -556,7 +541,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "张坤",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.15,
             "max_gross_pct": 0.95,
             "max_daily_loss_pct": 0.08,
@@ -580,7 +564,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "葛兰",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.12,
             "max_gross_pct": 0.95,
             "max_daily_loss_pct": 0.08,
@@ -604,7 +587,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "刘格菘",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.12,
             "max_gross_pct": 0.95,
             "max_daily_loss_pct": 0.08,
@@ -628,7 +610,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "朱少醒",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.10,
             "max_gross_pct": 0.90,
             "max_daily_loss_pct": 0.08,
@@ -652,7 +633,6 @@ PRESET_ROLES: list[dict[str, Any]] = [
     {
         "name": "谢治宇",
         "mandate": {
-            "capital": 100000,
             "max_position_pct": 0.10,
             "max_gross_pct": 0.90,
             "max_daily_loss_pct": 0.08,

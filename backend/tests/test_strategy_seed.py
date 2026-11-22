@@ -9,6 +9,7 @@ from sqlalchemy.dialects import postgresql
 
 from app.strategy.domain.models import (
     BRIEF_SECTIONS,
+    MANDATE_FIELDS,
     PRESET_PLAYBOOK_KEYS,
     normalize_mandate,
     validate_brief,
@@ -99,7 +100,8 @@ def test_preset_roles_have_valid_mandate_and_allowed_playbooks() -> None:
     assert {item["name"]: item["allowed_playbooks"] for item in PRESET_ROLES} == EXPECTED_ROLES
     for item in PRESET_ROLES:
         mandate = normalize_mandate(item["mandate"])
-        assert mandate["capital"] == 100000
+        assert "capital" not in mandate
+        assert set(mandate) == set(MANDATE_FIELDS)
         assert set(item["allowed_playbooks"]) <= set(PRESET_PLAYBOOK_KEYS)
         assert item["source"] == "preset"
 
@@ -161,7 +163,10 @@ def test_preset_roles_16_migration_matches_seed() -> None:
     assert module.PRESET_ROLE_TAGS == BASE_ROLE_TAGS
     assert len(module.PRESET_NEW_ROLES) == 16
     for role in module.PRESET_NEW_ROLES:
-        assert role == seeded[role["name"]], f"{role['name']} 迁移与 seed 不一致"
+        # 迁移写的是历史数据（含已废弃的 mandate.capital），
+        # `20261202_drop_capital` 会在写入后把该键剥掉，所以比对时先剔除。
+        legacy = {**role, "mandate": {k: v for k, v in role["mandate"].items() if k != "capital"}}
+        assert legacy == seeded[role["name"]], f"{role['name']} 迁移与 seed 不一致"
     # name -> tags 全集两侧必须相等：多一个、少一个、标签改一个字都算漂移
     migration_tags = {**module.PRESET_ROLE_TAGS}
     migration_tags.update({role["name"]: role["tags"] for role in module.PRESET_NEW_ROLES})

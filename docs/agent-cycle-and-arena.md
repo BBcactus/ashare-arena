@@ -97,8 +97,7 @@ as_of: 2026-11-12 15:10
 ```yaml
 role: 稳健打板手
 mandate:
-  capital: 100000
-  max_position_pct: 20      # 单票仓位上限
+  max_position_pct: 20      # 单票仓位上限（占账户权益）
   max_gross_pct: 60         # 总仓位上限
   max_daily_loss_pct: 3     # 当日亏损上限
   max_trades_per_day: 8

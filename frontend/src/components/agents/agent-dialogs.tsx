@@ -54,7 +54,6 @@ export function EditAgentDialog({
 }) {
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState(agent.role);
-  const [capital, setCapital] = useState(String(agent.mandate.capital));
   const [maxPosition, setMaxPosition] = useState(
     String(agent.mandate.max_position_pct),
   );
@@ -77,7 +76,6 @@ export function EditAgentDialog({
         input: {
           name: name.trim() || undefined,
           role,
-          capital: num(capital),
           max_position_pct: num(maxPosition),
           max_daily_loss_pct: num(maxDailyLoss),
           max_trades_per_day: num(maxTrades),
@@ -111,15 +109,6 @@ export function EditAgentDialog({
             />
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-2">
-              <Label htmlFor="edit-capital">本金（元）</Label>
-              <Input
-                id="edit-capital"
-                value={capital}
-                onChange={(event) => setCapital(event.target.value)}
-                inputMode="decimal"
-              />
-            </div>
             <div className="space-y-2">
               <Label htmlFor="edit-position">单票上限（0–1）</Label>
               <Input
@@ -156,7 +145,6 @@ export function EditAgentDialog({
             onClick={() => {
               setName(agent.name);
               setRole(agent.role);
-              setCapital(String(agent.mandate.capital));
               setMaxPosition(String(agent.mandate.max_position_pct));
               setMaxDailyLoss(String(agent.mandate.max_daily_loss_pct));
               setMaxTrades(String(agent.mandate.max_trades_per_day));

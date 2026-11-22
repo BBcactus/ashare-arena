@@ -59,7 +59,6 @@ def _agent(row: AgentRow) -> Agent:
         name=row.name,
         role=row.role,
         mandate=Mandate(
-            capital=Decimal(str(row.capital)),
             max_position_pct=Decimal(str(row.max_position_pct)),
             max_gross_pct=Decimal(str(row.max_gross_pct)),
             max_daily_loss_pct=Decimal(str(row.max_daily_loss_pct)),
@@ -257,7 +256,6 @@ class SqlIdentityRepository:
         principal_id: int,
         name: str,
         role: str,
-        capital: float,
         max_position_pct: float,
         max_gross_pct: float,
         max_daily_loss_pct: float,
@@ -271,7 +269,6 @@ class SqlIdentityRepository:
             principal_id=principal_id,
             name=name,
             role=role,
-            capital=capital,
             max_position_pct=max_position_pct,
             max_gross_pct=max_gross_pct,
             max_daily_loss_pct=max_daily_loss_pct,
@@ -371,7 +368,6 @@ class SqlIdentityRepository:
             values["role"] = role
         if mandate is not None:
             values.update(
-                capital=float(mandate.capital),
                 max_position_pct=float(mandate.max_position_pct),
                 max_gross_pct=float(mandate.max_gross_pct),
                 max_daily_loss_pct=float(mandate.max_daily_loss_pct),

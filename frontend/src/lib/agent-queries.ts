@@ -40,7 +40,7 @@ export function useAgentMe() {
 export function useCreateAgent() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (input: { name: string; role?: string; capital?: number }) =>
+    mutationFn: (input: { name: string; role?: string }) =>
       apiPost<{ agent_id: number; name: string }>("/agents", input),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["agent", "me"] });

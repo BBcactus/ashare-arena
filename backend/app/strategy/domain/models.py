@@ -42,7 +42,6 @@ STATUSES = frozenset({"active", "draft"})
 
 #: mandate 字段口径与 `app.identity.domain.models.Mandate` 一致，不写第二套区间。
 MANDATE_FIELDS: tuple[str, ...] = (
-    "capital",
     "max_position_pct",
     "max_gross_pct",
     "max_daily_loss_pct",
@@ -132,7 +131,7 @@ def _as_decimal(value: Any, *, field_name: str, code: str) -> Decimal:
 
 
 def _as_number(value: Decimal) -> int | float:
-    """JSON 里整数就存整数（capital 100000 而不是 100000.0）。"""
+    """JSON 里整数就存整数（max_trades_per_day 5 而不是 5.0）。"""
     return int(value) if value == value.to_integral_value() else float(value)
 
 
@@ -173,7 +172,7 @@ def validate_template(template: Any) -> dict[str, Any]:
 
 
 def normalize_mandate(payload: Any) -> dict[str, Any]:
-    """mandate 校验复用 identity 的 `Mandate`（(0,1] 比例、capital>0、trades>=0）。"""
+    """mandate 校验复用 identity 的 `Mandate`（(0,1] 比例、trades>=0）。"""
     code = "strategy.role.invalid_mandate"
     if not isinstance(payload, dict):
         raise InvalidArgument("mandate 必须是对象", code=code)
@@ -192,7 +191,6 @@ def normalize_mandate(payload: Any) -> dict[str, Any]:
         raise InvalidArgument("mandate.max_trades_per_day 必须是整数", code=code)
     try:
         Mandate(
-            capital=raw["capital"],
             max_position_pct=raw["max_position_pct"],
             max_gross_pct=raw["max_gross_pct"],
             max_daily_loss_pct=raw["max_daily_loss_pct"],

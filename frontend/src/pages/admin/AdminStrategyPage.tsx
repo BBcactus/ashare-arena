@@ -125,7 +125,6 @@ function BriefFields({
 interface RoleForm {
   name: string;
   /** 以下三个是百分数输入（20 表示 20%），提交时除以 100。 */
-  capital: string;
   max_position_pct: string;
   max_gross_pct: string;
   max_daily_loss_pct: string;
@@ -143,7 +142,6 @@ interface RoleForm {
 
 const EMPTY_ROLE_FORM: RoleForm = {
   name: "",
-  capital: "500000",
   max_position_pct: "20",
   max_gross_pct: "80",
   max_daily_loss_pct: "3",
@@ -173,22 +171,19 @@ function pctText(ratio: number | null | undefined): string {
 
 /** 表单 → mandate；任一字段非法时返回错误文案（不静默兜 0）。 */
 function buildMandate(form: RoleForm): StrategyMandate | string {
-  const capital = toNumberOrNull(form.capital);
   const position = toNumberOrNull(form.max_position_pct);
   const gross = toNumberOrNull(form.max_gross_pct);
   const daily = toNumberOrNull(form.max_daily_loss_pct);
   const trades = toNumberOrNull(form.max_trades_per_day);
   if (
-    capital === null ||
     position === null ||
     gross === null ||
     daily === null ||
     trades === null
   ) {
-    return "mandate 五个字段都要填数字";
+    return "mandate 四个字段都要填数字";
   }
   return {
-    capital,
     max_position_pct: position / 100,
     max_gross_pct: gross / 100,
     max_daily_loss_pct: daily / 100,
@@ -206,7 +201,6 @@ function splitList(value: string): string[] {
 function mandateSummary(mandate: StrategyMandate | null | undefined) {
   if (!mandate) return "—";
   return [
-    `资金 ${mandate.capital}`,
     `单票 ${pctText(mandate.max_position_pct)}`,
     `总仓 ${pctText(mandate.max_gross_pct)}`,
     `日止损 ${pctText(mandate.max_daily_loss_pct)}`,
@@ -426,7 +420,6 @@ export function AdminStrategyPage() {
     setRoleError("");
     setRoleForm({
       name: role.name,
-      capital: String(role.mandate.capital),
       max_position_pct: String(role.mandate.max_position_pct * 100),
       max_gross_pct: String(role.mandate.max_gross_pct * 100),
       max_daily_loss_pct: String(role.mandate.max_daily_loss_pct * 100),
@@ -646,18 +639,6 @@ export function AdminStrategyPage() {
         />
       </div>
       <div className="grid grid-cols-2 gap-3">
-        <div className="space-y-1.5">
-          <Label htmlFor="role-capital">资金（元）</Label>
-          <Input
-            id="role-capital"
-            type="number"
-            inputMode="decimal"
-            value={roleForm.capital}
-            onChange={(event) =>
-              setRoleForm((form) => ({ ...form, capital: event.target.value }))
-            }
-          />
-        </div>
         <div className="space-y-1.5">
           <Label htmlFor="role-trades">日交易上限（笔）</Label>
           <Input

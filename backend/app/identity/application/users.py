@@ -189,7 +189,6 @@ def agent_payload(agent: Agent) -> dict[str, object]:
         "owner_user_id": agent.owner_user_id,
         "created_at": agent.created_at.isoformat() if agent.created_at is not None else None,
         "mandate": {
-            "capital": float(agent.mandate.capital),
             "max_position_pct": float(agent.mandate.max_position_pct),
             "max_gross_pct": float(agent.mandate.max_gross_pct),
             "max_daily_loss_pct": float(agent.mandate.max_daily_loss_pct),

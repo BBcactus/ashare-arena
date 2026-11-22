@@ -28,7 +28,6 @@ class IdentityRepositoryPort(Protocol):
         principal_id: int,
         name: str,
         role: str,
-        capital: float,
         max_position_pct: float,
         max_gross_pct: float,
         max_daily_loss_pct: float,

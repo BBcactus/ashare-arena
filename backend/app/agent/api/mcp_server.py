@@ -139,7 +139,7 @@ CODE_HINT: dict[str, str] = {
     "strategy.playbook.invalid_key": "key 只能是小写字母开头的 a-z0-9_，2–64 位",
     "strategy.role.not_found": "先 role_list 看已有角色名，再用角色名重试",
     "strategy.role.name_conflict": "换一个角色名，或用 role_get 看已存在的定义",
-    "strategy.role.invalid_mandate": "mandate 五个字段都要给：capital>0、"
+    "strategy.role.invalid_mandate": "mandate 四个字段都要给："
     "max_position_pct/max_gross_pct/max_daily_loss_pct 在 (0,1]、max_trades_per_day>=0",
     "forbidden": "预设角色/打法只有管理员能改；要自定义请 POST 一个新建",
     "playbook.preset_protected": "预设打法是公共基线，删不了；"
@@ -1203,7 +1203,7 @@ async def role_get(
 @server.tool(
     description="创建自定义角色（授权对象模板），建完可在 role_list 里看到。"
     "何时用：预设角色都不合用时；只定边界，具体打什么由你自己判断。"
-    "参数：mandate 必填且五个字段都要给——capital>0、max_position_pct/max_gross_pct/"
+    "参数：mandate 必填且四个字段都要给——max_position_pct/max_gross_pct/"
     "max_daily_loss_pct 在 (0,1]（小数，0.2=20%）、max_trades_per_day>=0；"
     "allowed_playbooks 是打法 key 数组，空=不限；forbidden 如 [ST,次新]；style/horizon 是说明性文字；"
     "tags 是展示用分类标签（如 [游资,短线]），空=无标签。"
@@ -1215,7 +1215,7 @@ async def role_create(
     mandate: Annotated[
         dict[str, Any],
         Field(
-            description="硬约束：capital/max_position_pct/max_gross_pct/"
+            description="硬约束：max_position_pct/max_gross_pct/"
             "max_daily_loss_pct/max_trades_per_day"
         ),
     ],
@@ -1312,7 +1312,7 @@ async def playbook_create(
 @server.tool(
     description="更新你自己创建的角色（source=agent 且归属是你）。预设/他人的角色不可改。"
     "何时用：行情风格变了要调仓位上限/止损线/允许打法，或角色名不合适时。"
-    "参数：name 是要改的角色名；其余字段省略=不改。mandate 若给必须五个字段给全；"
+    "参数：name 是要改的角色名；其余字段省略=不改。mandate 若给必须四个字段给全；"
     "name 字段是改名（可空）。"
     "返回：fact.role（更新后的全量）+ fact.warnings（allowed_playbooks 软校验）。"
     "失败：strategy.role.not_found 先 role_list；forbidden 说明不是你创建的角色，不要绕过。"
@@ -1324,7 +1324,7 @@ async def role_update(
     ] = None,
     mandate: Annotated[
         dict[str, Any] | None,
-        Field(description="新的硬约束（五个字段给全），省略=不改"),
+        Field(description="新的硬约束（四个字段给全），省略=不改"),
     ] = None,
     allowed_playbooks: Annotated[
         list[str] | None, Field(description="允许的打法 key 数组，省略=不改")

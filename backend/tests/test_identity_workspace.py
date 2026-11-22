@@ -118,7 +118,6 @@ class FakeIdentityRepo:
         principal_id: int,
         name: str,
         role: str,
-        capital: float,
         max_position_pct: float,
         max_gross_pct: float,
         max_daily_loss_pct: float,
@@ -135,7 +134,6 @@ class FakeIdentityRepo:
             role=role,
             owner_user_id=owner_user_id,
             mandate=Mandate(
-                capital=Decimal(str(capital)),
                 max_position_pct=Decimal(str(max_position_pct)),
                 max_gross_pct=Decimal(str(max_gross_pct)),
                 max_daily_loss_pct=Decimal(str(max_daily_loss_pct)),
@@ -571,27 +569,25 @@ class FakeAgentRepo:
 def test_mandate_rejects_out_of_range() -> None:
     with pytest.raises(ValueError, match="max_position_pct"):
         Mandate(
-            capital=Decimal(1000000),
             max_position_pct=Decimal(0),
             max_gross_pct=Decimal(1),
             max_daily_loss_pct=Decimal("0.03"),
             max_trades_per_day=5,
         )
-    with pytest.raises(ValueError, match="capital"):
+    with pytest.raises(ValueError, match="max_trades_per_day"):
         Mandate(
-            capital=Decimal(0),
             max_position_pct=Decimal("0.2"),
             max_gross_pct=Decimal(1),
             max_daily_loss_pct=Decimal("0.03"),
-            max_trades_per_day=5,
+            max_trades_per_day=-1,
         )
 
 
 async def test_create_agent_bootstraps_wake_policy() -> None:
     repo, events = FakeIdentityRepo(), FakeEventStore()
-    agent = await CreateAgent(repo, events).execute(name="龙头猎手", role="trader", capital=1e6)
+    agent = await CreateAgent(repo, events).execute(name="龙头猎手", role="trader")
 
-    assert agent.mandate.capital == Decimal("1000000.0")
+    assert agent.mandate.max_position_pct == Decimal("0.2")
     assert agent.auto_level == AutoLevel.L2
     assert agent.tradable and agent.can_write
     policy = events.policies[agent.id]
@@ -605,13 +601,13 @@ async def test_create_agent_bootstraps_wake_policy() -> None:
 async def test_create_agent_requires_name() -> None:
     with pytest.raises(InvalidArgument, match="name"):
         await CreateAgent(FakeIdentityRepo(), FakeEventStore()).execute(
-            name="  ", role="trader", capital=1e6
+            name="  ", role="trader"
         )
 
 
 async def test_pairing_code_flow_issues_key_once() -> None:
     repo, events = FakeIdentityRepo(), FakeEventStore()
-    agent = await CreateAgent(repo, events).execute(name="a", role="trader", capital=1e6)
+    agent = await CreateAgent(repo, events).execute(name="a", role="trader")
     plain, _ = await IssuePairingCode(repo).execute(agent_id=agent.id, now=NOW)
 
     key_plain, api_key, bound = await ExchangePairingCode(repo).execute(code=plain, now=NOW)
@@ -626,7 +622,7 @@ async def test_pairing_code_flow_issues_key_once() -> None:
 
 async def test_pairing_code_expiry() -> None:
     repo, events = FakeIdentityRepo(), FakeEventStore()
-    agent = await CreateAgent(repo, events).execute(name="a", role="trader", capital=1e6)
+    agent = await CreateAgent(repo, events).execute(name="a", role="trader")
     plain, _ = await IssuePairingCode(repo).execute(agent_id=agent.id, ttl_hours=1, now=NOW)
 
     with pytest.raises(Forbidden, match="过期"):
@@ -637,7 +633,7 @@ async def test_pairing_code_expiry() -> None:
 
 async def test_authenticate_resolves_identity_and_touches_key() -> None:
     repo, events = FakeIdentityRepo(), FakeEventStore()
-    agent = await CreateAgent(repo, events).execute(name="a", role="trader", capital=1e6)
+    agent = await CreateAgent(repo, events).execute(name="a", role="trader")
     plain, api_key = await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
     repo.seen_codes = getattr(repo, "seen_codes", {})
     repo._hashes = {hash_secret(plain): repo.api_keys[api_key.id]}
@@ -651,7 +647,7 @@ async def test_authenticate_resolves_identity_and_touches_key() -> None:
 
 async def test_authenticate_rejects_bad_revoked_and_expired() -> None:
     repo, events = FakeIdentityRepo(), FakeEventStore()
-    agent = await CreateAgent(repo, events).execute(name="a", role="trader", capital=1e6)
+    agent = await CreateAgent(repo, events).execute(name="a", role="trader")
     plain, api_key = await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
     repo._hashes = {hash_secret(plain): repo.api_keys[api_key.id]}
 
@@ -664,7 +660,7 @@ async def test_authenticate_rejects_bad_revoked_and_expired() -> None:
 
     # 过期
     repo2, events2 = FakeIdentityRepo(), FakeEventStore()
-    agent2 = await CreateAgent(repo2, events2).execute(name="b", role="trader", capital=1e6)
+    agent2 = await CreateAgent(repo2, events2).execute(name="b", role="trader")
     plain2, key2 = await IssueApiKey(repo2).execute(agent_id=agent2.id, ttl_days=1, now=NOW)
     repo2._hashes = {hash_secret(plain2): repo2.api_keys[key2.id]}
     assert (

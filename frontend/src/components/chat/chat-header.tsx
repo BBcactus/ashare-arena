@@ -21,13 +21,6 @@ const LEVEL_HINT: Record<AgentMe["auto_level"], string> = {
   L2: "全自动",
 };
 
-function fmtCapital(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return "-";
-  if (value >= 1e8) return `${(value / 1e8).toFixed(2)} 亿`;
-  if (value >= 1e4) return `${(value / 1e4).toFixed(0)} 万`;
-  return String(value);
-}
-
 /** 对话页头：agent 身份 + 授权边界（mandate 由用户定，agent 无权改）。 */
 export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
   const active = me.status === "active";
@@ -77,9 +70,6 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
       </div>
 
       <div className="ml-auto flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-        <span>
-          本金 <span className="text-foreground">{fmtCapital(me.mandate.capital)}</span>
-        </span>
         <span>
           单票上限{" "}
           <span className="text-foreground">

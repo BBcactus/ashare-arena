@@ -12,7 +12,7 @@ from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.shared.infra.columns import AMOUNT, ID, PCT, TEXT, TZ
+from app.shared.infra.columns import ID, PCT, TEXT, TZ
 from app.shared.infra.db import Base
 
 
@@ -43,7 +43,6 @@ class Agent(Base):
     principal_id: Mapped[int] = mapped_column(ID, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False)
     role: Mapped[str] = mapped_column(TEXT, nullable=False)  # 稳健打板手 / 趋势跟随…
-    capital: Mapped[float] = mapped_column(AMOUNT, nullable=False)
     max_position_pct: Mapped[float] = mapped_column(PCT, nullable=False, server_default=text("0.20"))
     max_gross_pct: Mapped[float] = mapped_column(PCT, nullable=False, server_default=text("1.00"))
     max_daily_loss_pct: Mapped[float] = mapped_column(

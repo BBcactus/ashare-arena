@@ -41,7 +41,6 @@ async def test_role_get_path(captured: dict[str, Any]) -> None:
 
 async def test_role_create_posts_mandate(captured: dict[str, Any]) -> None:
     mandate = {
-        "capital": 100000,
         "max_position_pct": 0.2,
         "max_gross_pct": 0.6,
         "max_daily_loss_pct": 0.03,
@@ -99,7 +98,7 @@ async def test_role_update_put_path_and_partial_body(captured: dict[str, Any]) -
 
 
 async def test_role_update_never_passes_agent_id(captured: dict[str, Any]) -> None:
-    await mcp_server.role_update("我的角色", mandate={"capital": 100000})
+    await mcp_server.role_update("我的角色", mandate={"max_position_pct": 0.2})
     assert "agent_id" not in captured["json"]
 
 

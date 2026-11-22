@@ -40,7 +40,6 @@ router = APIRouter(prefix="/api/v1", tags=["identity"])
 class CreateAgentBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=64, description="agent 名称，全局唯一")
     role: str = Field("稳健打板手", max_length=64, description="Role（打法定位）")
-    capital: float | None = Field(None, gt=0, description="授权资金，缺省取 settings.default_capital")
     max_position_pct: float | None = Field(None, gt=0, le=1)
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
@@ -66,7 +65,6 @@ async def create_agent(body: CreateAgentBody, actor: OwnerDep):
         agent = await CreateAgent(SqlIdentityRepository(session), SqlEventStore(session)).execute(
             name=body.name,
             role=body.role,
-            capital=body.capital if body.capital is not None else settings.default_capital,
             max_position_pct=(
                 body.max_position_pct
                 if body.max_position_pct is not None
@@ -113,7 +111,6 @@ async def create_agent(body: CreateAgentBody, actor: OwnerDep):
             "auto_level": agent.auto_level.value,
             "memory_namespace": agent.memory_namespace,
             "mandate": {
-                "capital": float(agent.mandate.capital),
                 "max_position_pct": float(agent.mandate.max_position_pct),
                 "max_gross_pct": float(agent.mandate.max_gross_pct),
                 "max_daily_loss_pct": float(agent.mandate.max_daily_loss_pct),
@@ -136,7 +133,6 @@ async def list_agents():
                     "role": a.role,
                     "status": a.status.value,
                     "auto_level": a.auto_level.value,
-                    "capital": float(a.mandate.capital),
                 }
                 for a in agents
             ],
@@ -167,7 +163,6 @@ async def get_agent(agent_id: int):
             "playbook_id": agent.playbook_id,
             "memory_namespace": agent.memory_namespace,
             "mandate": {
-                "capital": float(agent.mandate.capital),
                 "max_position_pct": float(agent.mandate.max_position_pct),
                 "max_gross_pct": float(agent.mandate.max_gross_pct),
                 "max_daily_loss_pct": float(agent.mandate.max_daily_loss_pct),
@@ -319,7 +314,6 @@ async def me(identity: AgentIdentityDep):
             "autoexec_enabled": agent.autoexec_enabled,
             "memory_namespace": agent.memory_namespace,
             "mandate": {
-                "capital": float(agent.mandate.capital),
                 "max_position_pct": float(agent.mandate.max_position_pct),
                 "max_gross_pct": float(agent.mandate.max_gross_pct),
                 "max_daily_loss_pct": float(agent.mandate.max_daily_loss_pct),

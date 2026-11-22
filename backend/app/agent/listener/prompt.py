@@ -82,7 +82,7 @@ def _who(ctx: WakeContext) -> str:
         m = ctx.mandate
         lines.append(
             "你的委托边界（mandate，越权会被风控直接拒单）："
-            f"本金 {m.get('capital', '?')}、单票上限 {m.get('max_position_pct', '?')}、"
+            f"单票上限 {m.get('max_position_pct', '?')}、"
             f"总仓位上限 {m.get('max_gross_pct', '?')}、"
             f"日亏上限 {m.get('max_daily_loss_pct', '?')}、"
             f"每日最多 {m.get('max_trades_per_day', '?')} 笔。"

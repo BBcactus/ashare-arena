@@ -78,7 +78,6 @@ class ApiKeyStatus(StrEnum):
 class Mandate:
     """授权对象（`agent-cycle-and-arena.md` §二 Role）。"""
 
-    capital: Decimal
     max_position_pct: Decimal
     max_gross_pct: Decimal
     max_daily_loss_pct: Decimal
@@ -92,8 +91,6 @@ class Mandate:
         ):
             if not (Decimal(0) < value <= Decimal(1)):
                 raise ValueError(f"{name} 必须在 (0, 1] 区间，当前 {value}")
-        if self.capital <= 0:
-            raise ValueError("capital 必须为正")
         if self.max_trades_per_day < 0:
             raise ValueError("max_trades_per_day 不能为负")
 

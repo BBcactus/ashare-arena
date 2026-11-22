@@ -64,7 +64,6 @@ class FakeIdentityRepo:
             name=f"a{agent_id}",
             role="稳健打板手",
             mandate=Mandate(
-                capital=100_000,
                 max_position_pct=0.2,
                 max_gross_pct=1.0,
                 max_daily_loss_pct=0.03,
@@ -216,7 +215,7 @@ async def test_update_profile_merges_mandate_and_keeps_memory():
     assert updated.name == "新名字"
     # 只改传了的那一项，其余 mandate 保持原值
     assert float(updated.mandate.max_position_pct) == pytest.approx(0.05)
-    assert float(updated.mandate.capital) == pytest.approx(100_000)
+    assert updated.mandate.max_gross_pct == pytest.approx(1.0)
     assert updated.memory_namespace == "agent.a1"
 
 

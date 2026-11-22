@@ -18,7 +18,7 @@ def _ctx(**kwargs) -> WakeContext:
         "access": "held",
         "event_type": "market.limit_up",
         "event_payload": {"code": "600000"},
-        "mandate": {"capital": "1000000", "max_position_pct": "0.2"},
+        "mandate": {"max_position_pct": "0.2"},
         "now_text": "2026-11-20 10:30:00",
     }
     base.update(kwargs)
@@ -158,7 +158,7 @@ def test_prompt_lists_recent_events_when_coalesced() -> None:
         access="held",
         event_type="market.limit_up",
         event_payload={"code": "600001", "name": "甲"},
-        mandate={"capital": 100000},
+        mandate={"max_position_pct": 0.2},
         now_text="2026-11-20 10:30:00",
     )
     recent = [

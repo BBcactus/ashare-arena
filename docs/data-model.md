@@ -521,7 +521,6 @@ principal_id    bigint FK
 owner_user_id   bigint NULL     -- 归属用户（user_account.id）；NULL=平台公共 agent
                                 -- 严格 1:n：一个用户多个 agent，agent 不跨用户共享
 role            text        -- 角色
-capital         Decimal(18,2)
 max_position_pct  Decimal(5,4)  -- 默认 0.20
 max_gross_pct     Decimal(5,4)  -- 默认 1.00
 max_daily_loss_pct Decimal(5,4) -- 默认 0.03
@@ -1162,7 +1161,7 @@ INDEX ix_playbook_status_source (status, source)
 ```
 id                bigserial PK
 name              text NOT NULL   -- 预设 20 个（4 基础 + 11 游资 + 5 基金经理风格），name 唯一
-mandate           jsonb NOT NULL  -- capital/max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day
+mandate           jsonb NOT NULL  -- max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day
 allowed_playbooks jsonb NOT NULL  -- playbook key 数组，空数组=不限；未知 key 只 warning 不拒
 forbidden         jsonb NOT NULL DEFAULT '[]'  -- ["ST","次新"] 之类
 tags              jsonb NOT NULL DEFAULT '[]'  -- 展示用分类标签（游资/基金经理/短线…），不参与风控判定
@@ -1178,7 +1177,7 @@ INDEX ix_role_status_source (status, source)
 INDEX ix_role_agent (agent_id)
 ```
 
-> `mandate` 校验复用 `identity.domain.models.Mandate`（比例 (0,1]、capital>0、trades≥0），错误码 `strategy.role.invalid_mandate`；不建第二套区间。预设种子在 `backend/app/strategy/infrastructure/seed.py`，迁移与启动都用 `ON CONFLICT DO NOTHING` 幂等写入。
+> `mandate` 校验复用 `identity.domain.models.Mandate`（比例 (0,1]、trades≥0），错误码 `strategy.role.invalid_mandate`；不建第二套区间。预设种子在 `backend/app/strategy/infrastructure/seed.py`，迁移与启动都用 `ON CONFLICT DO NOTHING` 幂等写入。
 >
 > **brief 只属于角色**：5 区块长文本（人设/买入逻辑/卖出逻辑/风控纪律/注意事项）是给 agent 读的软说明，硬约束仍在 `mandate`。打法没有 brief——打法用 `template` 表达什么时候买、什么时候走，两套说明并存只会互相漂移（2026-11-22 owner 拍板，`playbook.brief` 由迁移 `20261130_brief_fix` drop）。
 

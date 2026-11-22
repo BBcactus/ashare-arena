@@ -22,7 +22,6 @@ export interface UserMe {
 }
 
 export interface MyAgentMandate {
-  capital: number;
   max_position_pct: number;
   max_gross_pct: number;
   max_daily_loss_pct: number;
@@ -279,7 +278,6 @@ export function setMyAgentStatus(agentId: number, status: "active" | "paused") {
 export function createMyAgent(input: {
   name: string;
   role?: string;
-  capital?: number;
 }) {
   return apiPost<MyAgent>("/my/agents", input);
 }
@@ -332,7 +330,6 @@ export interface ApiKeyItem {
 export interface UpdateMyAgentInput {
   name?: string;
   role?: string;
-  capital?: number;
   max_position_pct?: number;
   max_gross_pct?: number;
   max_daily_loss_pct?: number;

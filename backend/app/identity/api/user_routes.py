@@ -80,7 +80,6 @@ class LoginBody(BaseModel):
 class MyAgentBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     role: str = Field("稳健打板手", max_length=64)
-    capital: float | None = Field(None, gt=0)
     max_position_pct: float | None = Field(None, gt=0, le=1)
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
@@ -169,14 +168,12 @@ async def my_agents(
 @router.post("/my/agents")
 async def create_my_agent(user: UserDep, body: MyAgentBody):
     """用户在自己的号下建 agent（归属当前用户，别的用户看不见）。"""
-    cap = body.capital if body.capital is not None else settings.default_capital
     async with session_scope() as session:
         agent = await CreateAgent(
             SqlIdentityRepository(session), SqlEventStore(session)
         ).execute(
             name=body.name,
             role=body.role,
-            capital=cap,
             max_position_pct=(
                 body.max_position_pct
                 if body.max_position_pct is not None
@@ -357,7 +354,6 @@ class UpdateMyAgentBody(BaseModel):
 
     name: str | None = Field(None, min_length=1, max_length=64)
     role: str | None = Field(None, max_length=64)
-    capital: float | None = Field(None, gt=0)
     max_position_pct: float | None = Field(None, gt=0, le=1)
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)

@@ -62,7 +62,6 @@ code_anchor: [backend/app/trading]
 | 字段 | 默认 | 含义 | 越权处理 |
 |---|---|---|---|
 | `role` | 值班研究员 | 角色名（展示用） | — |
-| `capital` | 100000 | 该 agent 名下资金池 | — |
 | `max_position_pct` | 20 | 单票仓位上限（占权益 %） | 拒单 `risk.mandate.position` |
 | `max_gross_pct` | 100 | 总仓位上限（占权益 %） | 拒单 `risk.mandate.gross` |
 | `max_daily_loss_pct` | 3 | 单日最大亏损（占权益 %），触及即熔断当日禁新仓 | 拒单 + 熔断 |
@@ -77,6 +76,10 @@ code_anchor: [backend/app/trading]
 
 已落地的四项（`max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`），
 `allowed_playbooks` / `forbidden` / `horizon` 仍是待补（`playbook` / `forbidden` 码已在映射表里预留）。
+
+> **没有「授权额度」这个基数**（2026-11-22 砍掉 `agent.capital`）：比例一律按账户权益
+> `equity = cash + Σ(qty_total × last_price)` 算，真钱只有 `user_capital` 池与账户资金；
+> 角色只定义打法 + 比例。
 
 **落点**：`backend/app/trading/domain/mandate.py` 纯函数（`MandateLimits` / `equity_snapshot` /
 `check_mandate` + 四个单项函数）；`place_order` 在「资金/持仓检查之后、入队之前」调用，

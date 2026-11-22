@@ -12,7 +12,6 @@ from app.strategy.domain.errors import RoleNameConflict
 from app.strategy.domain.models import Role
 
 MANDATE: dict[str, Any] = {
-    "capital": 100000,
     "max_position_pct": 0.20,
     "max_gross_pct": 0.60,
     "max_daily_loss_pct": 0.03,
@@ -93,7 +92,7 @@ async def test_create_custom_role_normalizes_mandate() -> None:
     repo = FakeRoleRepository()
     result = await CreateRole(repo).execute(
         name="自定义低吸",
-        mandate={**MANDATE, "max_position_pct": "0.15", "capital": 200000.0},
+        mandate={**MANDATE, "max_position_pct": "0.15"},
         allowed_playbooks=["low_absorb", "low_absorb"],
         forbidden=["ST", "次新"],
         style=" 左侧试探 ",
@@ -101,7 +100,7 @@ async def test_create_custom_role_normalizes_mandate() -> None:
     )
     role = result.fact["role"]
     assert role["source"] == "user"
-    assert role["mandate"]["capital"] == 200000
+    assert "capital" not in role["mandate"]
     assert role["mandate"]["max_position_pct"] == 0.15
     assert role["allowed_playbooks"] == ["low_absorb"]
     assert role["forbidden"] == ["ST", "次新"]
@@ -233,16 +232,14 @@ async def test_create_soft_warns_on_unknown_playbook_key() -> None:
 @pytest.mark.parametrize(
     "patch",
     [
-        {"capital": 0},
-        {"capital": -1},
         {"max_position_pct": 0},
         {"max_position_pct": 1.2},
         {"max_gross_pct": -0.1},
         {"max_daily_loss_pct": 2},
         {"max_trades_per_day": -1},
         {"max_trades_per_day": 1.5},
-        {"capital": "很多钱"},
-        {"capital": None},
+        {"max_position_pct": "很多钱"},
+        {"max_gross_pct": None},
     ],
 )
 async def test_create_rejects_invalid_mandate(patch: dict[str, Any]) -> None:

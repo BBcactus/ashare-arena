@@ -459,7 +459,6 @@ export interface AdminAgentRow {
   engine_bound_at: string | null;
   owner_user_id: number | null;
   owner_username: string | null;
-  capital: number;
   account: AdminAgentAccount | null;
   contest: AdminAgentContestRef | null;
   last_wake_at: string | null;
@@ -1378,9 +1377,8 @@ export interface StrategyBrief {
   notes?: string;
 }
 
-/** 角色 mandate：资金与风险硬约束，由交易风控执行，本页只做编辑入口。 */
+/** 角色 mandate：风险硬约束（比例基数按账户权益算），由交易风控执行，本页只做编辑入口。 */
 export interface StrategyMandate {
-  capital: number;
   /** 单票上限，0–1 比例（0.2 = 20%）。 */
   max_position_pct: number;
   /** 总仓位上限，0–1 比例。 */

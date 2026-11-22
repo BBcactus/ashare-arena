@@ -265,7 +265,6 @@ def _agent_payload(agent: AgentRow, core: dict[str, Any]) -> dict[str, Any]:
         "engine_bound_at": _iso(agent.engine_bound_at),
         "owner_user_id": agent.owner_user_id,
         "owner_username": core.get("owner_username"),
-        "capital": _money(Decimal(agent.capital)),
         "account": core.get("account"),
         "contest": core.get("contest"),
         "last_wake_at": core.get("last_wake_at"),

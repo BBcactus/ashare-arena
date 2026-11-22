@@ -110,7 +110,6 @@ export interface QuotesFact {
 }
 
 export interface Mandate {
-  capital: number;
   max_position_pct: number;
   max_gross_pct: number;
   max_daily_loss_pct: number;

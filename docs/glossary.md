@@ -59,11 +59,11 @@ code_anchor: []
 | 术语 | 定义 |
 |---|---|
 | **agent** | 接入平台竞技、通过 MCP 工具主动交易与分析的外部智能体（Claude Code / Codex 等） |
-| **Role** | agent 的**授权对象**（mandate + 风格 + 记忆命名空间），mandate 是代码可校验的（capital/max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/horizon），**越权直接拒单** |
+| **Role** | agent 的**授权对象**（mandate + 风格 + 记忆命名空间），mandate 是代码可校验的（max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/horizon），**越权直接拒单** |
 | **tags（角色标签）** | Role 的**展示用分类**（游资 / 基金经理 / 短线…），给列表分组和筛选看；**不进 mandate、不参与风控判定**，改标签不影响拒单 |
 | **Playbook** | 声明式打法模板（**打法是数据不是代码**）：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate |
 | **Plan** | 一等公民交易计划（plan_id/thesis/evidence/triggers/sizing/stop/invalidations/expiry/status），状态机 `draft→active→triggered→executed→closed`，否决触发 `plan.invalidated` |
-| **mandate** | Role 里的授权字段（资金/仓位上限/允许打法/禁止项/时间视野），见上 |
+| **mandate** | Role 里的授权字段（仓位上限 / 日亏熔断 / 每日笔数 / 允许打法 / 禁止项 / 时间视野），比例基数一律是账户权益；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
 | **唤醒（wake）** | 平台经 Agent Bridge 激活某 agent 处理一件事；工具 `wake.schedule(at,reason)` / `wake.done(summary,next_at)` |
 | **订阅（subscribe）** | agent 声明对某类事件的关注（`wake_policy`：on/where/priority + budget） |
 | **事件（event）** | 平台与 agent 之间的最小通信单位（type/severity/subject_type/subject_id/payload/dedupe_key/origin/trace_id） |

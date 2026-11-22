@@ -130,7 +130,6 @@ def _agent(agent_id: int, owner: int | None) -> Agent:
         name=f"a{agent_id}",
         role="稳健打板手",
         mandate=Mandate(
-            capital=1_000_000,  # type: ignore[arg-type]
             max_position_pct=0.2,  # type: ignore[arg-type]
             max_gross_pct=1.0,  # type: ignore[arg-type]
             max_daily_loss_pct=0.03,  # type: ignore[arg-type]

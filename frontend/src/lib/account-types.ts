@@ -79,7 +79,6 @@ export interface BindAccountResult {
   account_id: number;
   is_default: boolean;
   created: boolean;
-  warnings: string[];
 }
 
 export interface CreateAccountInput {

@@ -79,7 +79,6 @@ class CreateAgent:
         *,
         name: str,
         role: str,
-        capital: float,
         max_position_pct: float = 0.20,
         max_gross_pct: float = 1.00,
         max_daily_loss_pct: float = 0.03,
@@ -91,7 +90,6 @@ class CreateAgent:
         if not name.strip():
             raise InvalidArgument("agent name 必填")
         mandate = Mandate(
-            capital=_to_decimal(capital),
             max_position_pct=_to_decimal(max_position_pct),
             max_gross_pct=_to_decimal(max_gross_pct),
             max_daily_loss_pct=_to_decimal(max_daily_loss_pct),
@@ -104,7 +102,6 @@ class CreateAgent:
             principal_id=principal.id,
             name=name,
             role=role,
-            capital=float(mandate.capital),
             max_position_pct=float(mandate.max_position_pct),
             max_gross_pct=float(mandate.max_gross_pct),
             max_daily_loss_pct=float(mandate.max_daily_loss_pct),
@@ -295,7 +292,6 @@ class UpdateAgentProfile:
         agent_id: int,
         name: str | None = None,
         role: str | None = None,
-        capital: float | None = None,
         max_position_pct: float | None = None,
         max_gross_pct: float | None = None,
         max_daily_loss_pct: float | None = None,
@@ -307,7 +303,6 @@ class UpdateAgentProfile:
         if name is not None and not name.strip():
             raise InvalidArgument("agent name 必填")
         mandate_fields = {
-            "capital": capital,
             "max_position_pct": max_position_pct,
             "max_gross_pct": max_gross_pct,
             "max_daily_loss_pct": max_daily_loss_pct,
@@ -319,7 +314,6 @@ class UpdateAgentProfile:
             merged = {k: getattr(agent.mandate, k) for k in mandate_fields}
             merged.update({k: v for k, v in mandate_fields.items() if v is not None})
             mandate = Mandate(
-                capital=_to_decimal(merged["capital"]),
                 max_position_pct=_to_decimal(merged["max_position_pct"]),
                 max_gross_pct=_to_decimal(merged["max_gross_pct"]),
                 max_daily_loss_pct=_to_decimal(merged["max_daily_loss_pct"]),
