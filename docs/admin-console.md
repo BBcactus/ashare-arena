@@ -153,22 +153,26 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.2 Agent 管理（agent + identity）
 
-> **已落地（2026-11-22，只读）**：`/admin/agents` 页面 + `/api/v1/admin/agents`、`/agents/{id}`、`/agents/{id}/runs|memory|audit`。读 `agent:agent:read`（审计子页另要 `audit:log:read`）。列表按统一分页内核 `page/page_size`。下面标「下一片」的是还没做的写操作。
+> **已落地（2026-11-22）**：`/admin/agents` 页面 + `/api/v1/admin/agents`、`/agents/{id}`、`/agents/{id}/runs|memory|audit` 只读；写侧先落了 `PATCH /agents/{id}`（角色 + 打法绑定）。读 `agent:agent:read`（审计子页另要 `audit:log:read`），写 `agent:agent:write`（`operator` 角色默认拥有，见迁移 `20261201_agentperm01`）。列表按统一分页内核 `page/page_size`。下面标「下一片」的是还没做的写操作。
 
 | 功能 | 说明 |
 |---|---|
-| Agent 列表 | 名称 / 归属用户 / 存活（online/idle/offline）/ auto_level / 总资产 / 今日盈亏 / 最后唤醒 / 未处理事件数（含死信）/ 在赛；按名称或角色搜索、按存活筛选 |
-| 详情 · 概览 | 归属、执行端（engine + 绑定时间）、资金（现金 / 市值 / 总资产 / 今日盈亏 / 缺价只数）、mandate 四项上限、唤醒订阅 |
+| Agent 列表 | 名称 / 角色 / 打法 / 归属用户 / 存活（online/idle/offline）/ auto_level / 总资产 / 今日盈亏 / 最后唤醒 / 未处理事件数（含死信）/ 在赛；按名称或角色搜索、按存活筛选 |
+| 详情 · 概览 | 归属、角色、打法、执行端（engine + 绑定时间）、资金（现金 / 市值 / 总资产 / 今日盈亏 / 缺价只数）、mandate 四项上限、唤醒订阅 |
 | 详情 · 运行账 | `run_record` 分页：状态、结果、来源、权限档（full/held）、耗词、起止时间 |
 | 详情 · 记忆 | desk（立场 / 自选 / 未决问题 / 约束）、未完成 agenda、最近 note（信心）、未结束 plan 只读浏览 |
 | 详情 · 审计 | 该 agent 的 `audit_log` 流水（`subject_type='agent'`） |
+| 绑定角色 / 打法 | 行内「绑定」按钮开弹窗：角色按 tags 分组下拉（数据来自 `GET /strategy/roles`），打法下拉（`GET /strategy/playbooks`，按 id 映射成名字），选角色时显示该角色 `brief.persona` 前 80 字 |
 | 下一片 · 写操作 | mandate 调整、冻结 / 解冻、强制 revoke 全部 session、重签 apikey |
 
+- **绑定口径**：`agent.role` 存角色**名**（`strategy.role.name`）、`agent.playbook_id` 存打法 **id**，两列都没有外键——所以写入时必须回查存在性：角色名查不到 409 `agent.role_not_found`、打法 id 查不到 409 `agent.playbook_not_found`。`role` 是 NOT NULL，**不能清空**（只改不删）；`playbook_id: null` 表示解绑，允许。字段不传 = 不动，看的是 pydantic `model_fields_set`，不是 `is None`。
+- **为什么在 agent 域而不是 strategy 域**：绑定是 agent 的属性，strategy 只管角色/打法自身；用例 `UpdateAgentBinding` 走 `AgentBindingPort`，infrastructure 里 `SqlAgentBindingRepository` 直接读 role/playbook 表做存在性校验（窄读，不引 strategy 的应用服务，避免 agent → strategy 应用层的横向依赖）。
+- **审计**：每次绑定落 `admin.agent.update`，`detail` 带 `before` / `after` 的 role + playbook_id 与实际改动的字段名。
 - **存活口径**：看 `run_record` 最近一次开始/结束时间与 `wake_queue` 的排队情况——2 分钟内 `online`、10 分钟内 `idle`、否则 `offline`，不新增心跳列。`pending_events` 只数 `queued/claimed/running`，死信单独给 `dead_events`。
 - **资金口径**：总资产 = 现金 + 持仓市值（持仓按最新价，缺价写 `unpriced` 计数、不当 0）；今日盈亏 = 现值 − 当日开盘快照（`day_start_equity`），跨日快照未生成时返回 `null`，前端显示「—」而不是 0。
 - **账户选取**：优先 `is_default`，没有默认账户时取最早绑定；一个 agent 多账户时列表只显示这一个，详情里也是。
 - **跨域只读聚合放在 api 层**（identity / trading / shared.events / agent 四域一次组装），不往各领域里塞「只为后台服务」的仓储方法。
-- **agent 不能改自己的 mandate / wake_policy / auto_level**——后台是唯一修改入口（`security.md` §二），写操作下一片接。
+- **agent 不能改自己的 mandate / wake_policy / auto_level**——后台是唯一修改入口（`security.md` §二），这几项写操作下一片接。
 - 冻结 = 拒绝后续唤醒 + 撤销会话，不删除数据。
 - 原绑定弹窗用的最小 `GET /admin/agents`（在 `trading/api/admin_account_routes.py`）已并入本路由，返回里保留 `agent_id` / `principal_id` 别名，前端不受影响。
 
@@ -344,6 +348,7 @@ POST /api/v1/admin/auth/login  {username, password}
 |---|---|---|
 | GET | `/admin/agents` | `agent:agent:read` |
 | GET | `/admin/agents/{id}` | `agent:agent:read` |
+| PATCH | `/admin/agents/{id}` | `agent:agent:write`（body `{role?, playbook_id?}`，`role` 只改不删、`playbook_id: null` 解绑） |
 | PUT | `/admin/agents/{id}/mandate` | `risk:mandate:write` |
 | POST | `/admin/agents/{id}/freeze` / `unfreeze` | `agent:agent:freeze` |
 | POST | `/admin/agents/{id}/sessions/revoke` | `agent:credential:rotate` |

@@ -1,10 +1,26 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { Bot, RefreshCw, Search } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Bot, Check, ChevronsUpDown, Link2, RefreshCw, Search } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@/components/ui/command";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
 import { Pagination } from "@/components/ui/pagination";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -36,6 +52,10 @@ import {
   listAdminAgentAudit,
   listAdminAgentPage,
   listAdminAgentRuns,
+  listAdminPlaybooks,
+  listAdminRoles,
+  updateAdminAgent,
+  type AdminAgentBindingInput,
   type AdminAgentDetail,
   type AdminAgentRow,
 } from "@/lib/admin-api";
@@ -78,18 +98,246 @@ function Field({ label, value }: { label: string; value: React.ReactNode }) {
   );
 }
 
-function AgentTable({
-  items,
+/** 角色 / 打法选项：列表页与详情抽屉都用同一份缓存，不按行发请求。 */
+function useStrategyOptions() {
+  const roles = useQuery({
+    queryKey: ["strategy", "roles"],
+    queryFn: listAdminRoles,
+    staleTime: 60_000,
+  });
+  const playbooks = useQuery({
+    queryKey: ["strategy", "playbooks"],
+    queryFn: listAdminPlaybooks,
+    staleTime: 60_000,
+  });
+  const roleItems = roles.data?.fact?.items ?? [];
+  const playbookItems = playbooks.data?.fact?.items ?? [];
+  return {
+    roleItems,
+    playbookItems,
+    roleByName: new Map(roleItems.map((role) => [role.name, role])),
+    playbookName: new Map(
+      playbookItems
+        .filter((playbook): playbook is typeof playbook & { id: number } => playbook.id !== null)
+        .map((playbook) => [playbook.id, playbook.name])
+    ),
+  };
+}
+
+interface PickerOption {
+  value: string;
+  label: string;
+  /** 分组名（角色按 tags 分）；空串归到「其他」。 */
+  group: string;
+}
+
+function OptionPicker({
+  value,
+  placeholder,
+  searchPlaceholder,
+  options,
   onSelect,
 }: {
+  value: string;
+  placeholder: string;
+  searchPlaceholder: string;
+  options: PickerOption[];
+  onSelect: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const groups = new Map<string, PickerOption[]>();
+  for (const option of options) {
+    const key = option.group || "其他";
+    groups.set(key, [...(groups.get(key) ?? []), option]);
+  }
+  const selected = options.find((option) => option.value === value);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          variant="outline"
+          role="combobox"
+          aria-expanded={open}
+          className="w-full justify-between font-normal"
+        >
+          <span className="truncate">{selected?.label ?? placeholder}</span>
+          <ChevronsUpDown className="ml-2 size-4 shrink-0 opacity-50" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        className="w-[--radix-popover-trigger-width] p-0"
+        align="start"
+      >
+        <Command>
+          <CommandInput placeholder={searchPlaceholder} />
+          <CommandList>
+            <CommandEmpty>没有匹配项</CommandEmpty>
+            {Array.from(groups).map(([group, items]) => (
+              <CommandGroup key={group} heading={group}>
+                {items.map((option) => (
+                  <CommandItem
+                    key={option.value}
+                    value={`${option.label} ${option.value}`}
+                    onSelect={() => {
+                      onSelect(option.value);
+                      setOpen(false);
+                    }}
+                  >
+                    <Check
+                      className={`mr-2 size-4 ${
+                        option.value === value ? "opacity-100" : "opacity-0"
+                      }`}
+                    />
+                    <span className="truncate">{option.label}</span>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            ))}
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+const PERSONA_LIMIT = 80;
+
+function BindingDialog({
+  agent,
+  onClose,
+}: {
+  agent: AdminAgentRow | null;
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const { roleItems, playbookItems, roleByName } = useStrategyOptions();
+  const [role, setRole] = useState(agent?.role ?? "");
+  const [playbookId, setPlaybookId] = useState(
+    agent?.playbook_id != null ? String(agent.playbook_id) : ""
+  );
+
+  const save = useMutation({
+    mutationFn: (input: AdminAgentBindingInput) =>
+      updateAdminAgent(agent?.id as number, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["admin", "agents"] });
+      void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
+      onClose();
+    },
+  });
+
+  const roleOptions: PickerOption[] = roleItems.map((item) => ({
+    value: item.name,
+    label: item.name,
+    group: item.tags[0] ?? "",
+  }));
+  const playbookOptions: PickerOption[] = playbookItems
+    .filter((item): item is typeof item & { id: number } => item.id !== null)
+    .map((item) => ({
+      value: String(item.id),
+      label: `${item.key} — ${item.name}`,
+      group: "",
+    }));
+
+  const persona = roleByName.get(role)?.brief?.persona?.trim() ?? "";
+
+  const submit = () => {
+    const input: AdminAgentBindingInput = {};
+    if (role && role !== agent?.role) input.role = role;
+    const current = agent?.playbook_id != null ? String(agent.playbook_id) : "";
+    if (playbookId !== current) {
+      input.playbook_id = playbookId ? Number(playbookId) : null;
+    }
+    if (!Object.keys(input).length) {
+      onClose();
+      return;
+    }
+    save.mutate(input);
+  };
+
+  return (
+    <Dialog
+      open={agent !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>绑定 · {agent?.name}</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <div className="text-sm text-muted-foreground">角色</div>
+            <OptionPicker
+              value={role}
+              placeholder="选择角色"
+              searchPlaceholder="搜索角色"
+              options={roleOptions}
+              onSelect={setRole}
+            />
+            {persona ? (
+              <p className="line-clamp-2 text-xs text-muted-foreground">
+                {persona.slice(0, PERSONA_LIMIT)}
+                {persona.length > PERSONA_LIMIT ? "…" : ""}
+              </p>
+            ) : null}
+          </div>
+          <div className="space-y-1.5">
+            <div className="text-sm text-muted-foreground">打法</div>
+            <OptionPicker
+              value={playbookId}
+              placeholder="不绑定"
+              searchPlaceholder="搜索打法"
+              options={playbookOptions}
+              onSelect={setPlaybookId}
+            />
+            {playbookId ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={() => setPlaybookId("")}
+              >
+                不绑定
+              </Button>
+            ) : null}
+          </div>
+        </div>
+        {save.isError ? (
+          <p className="text-sm text-destructive">{(save.error as Error).message}</p>
+        ) : null}
+        <DialogFooter>
+          <Button variant="ghost" onClick={onClose}>
+            取消
+          </Button>
+          <Button onClick={submit} disabled={save.isPending}>
+            保存
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function AgentTable({
+  items,
+  playbookName,
+  onSelect,
+  onBind,
+}: {
   items: AdminAgentRow[];
+  playbookName: Map<number, string>;
   onSelect: (agentId: number) => void;
+  onBind: (agent: AdminAgentRow) => void;
 }) {
   return (
     <Table>
       <TableHeader>
         <TableRow>
           <TableHead>Agent</TableHead>
+          <TableHead>角色</TableHead>
+          <TableHead>打法</TableHead>
           <TableHead>归属</TableHead>
           <TableHead>存活</TableHead>
           <TableHead>自动档</TableHead>
@@ -98,6 +346,7 @@ function AgentTable({
           <TableHead>最后唤醒</TableHead>
           <TableHead className="text-right">待处理</TableHead>
           <TableHead>在赛</TableHead>
+          <TableHead className="text-right">操作</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -113,7 +362,14 @@ function AgentTable({
                 <span className="font-medium">{agent.name}</span>
                 <span className="text-xs text-muted-foreground">#{agent.id}</span>
               </div>
-              <div className="text-xs text-muted-foreground">{agent.role}</div>
+            </TableCell>
+            <TableCell className="whitespace-nowrap text-sm">
+              {agent.role || "—"}
+            </TableCell>
+            <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
+              {agent.playbook_id != null
+                ? playbookName.get(agent.playbook_id) ?? `#${agent.playbook_id}`
+                : "—"}
             </TableCell>
             <TableCell className="text-muted-foreground">
               {agent.owner_username ?? "平台"}
@@ -156,6 +412,20 @@ function AgentTable({
             <TableCell className="text-muted-foreground">
               {agent.contest ? agent.contest.name : "—"}
             </TableCell>
+            <TableCell className="text-right">
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="绑定角色与打法"
+                title="绑定角色与打法"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onBind(agent);
+                }}
+              >
+                <Link2 className="size-4" />
+              </Button>
+            </TableCell>
           </TableRow>
         ))}
       </TableBody>
@@ -163,12 +433,27 @@ function AgentTable({
   );
 }
 
-function OverviewTab({ detail }: { detail: AdminAgentDetail }) {
+function OverviewTab({
+  detail,
+  playbookName,
+}: {
+  detail: AdminAgentDetail;
+  playbookName: Map<number, string>;
+}) {
   return (
     <div className="space-y-4 text-sm">
       <div className="grid grid-cols-2 gap-x-6">
         <div>
           <Field label="归属" value={detail.owner_username ?? "平台"} />
+          <Field label="角色" value={detail.role || "—"} />
+          <Field
+            label="打法"
+            value={
+              detail.playbook_id != null
+                ? playbookName.get(detail.playbook_id) ?? `#${detail.playbook_id}`
+                : "—"
+            }
+          />
           <Field label="执行端" value={detail.engine ?? "未绑定"} />
           <Field label="自动档" value={detail.auto_level} />
           <Field label="生命周期" value={LIFECYCLE[detail.status] ?? detail.status} />
@@ -417,6 +702,7 @@ function AgentSheet({
     queryFn: () => getAdminAgent(agentId as number),
     enabled: agentId !== null,
   });
+  const { playbookName } = useStrategyOptions();
   return (
     <Sheet open={agentId !== null} onOpenChange={(open) => !open && onClose()}>
       <SheetContent side="right" className="w-full sm:max-w-2xl">
@@ -444,7 +730,7 @@ function AgentSheet({
                 <TabsTrigger value="audit">审计</TabsTrigger>
               </TabsList>
               <TabsContent value="overview" className="mt-3">
-                <OverviewTab detail={detail.data} />
+                <OverviewTab detail={detail.data} playbookName={playbookName} />
               </TabsContent>
               <TabsContent value="runs" className="mt-3">
                 <RunsTab agentId={detail.data.id} />
@@ -468,6 +754,8 @@ export function AdminAgentsPage() {
   const [status, setStatus] = useState("");
   const [page, setPage] = useState(1);
   const [openId, setOpenId] = useState<number | null>(null);
+  const [binding, setBinding] = useState<AdminAgentRow | null>(null);
+  const { playbookName } = useStrategyOptions();
 
   const agents = useQuery({
     queryKey: ["admin", "agents", keyword, status, page],
@@ -528,7 +816,12 @@ export function AdminAgentsPage() {
         {agents.isLoading ? (
           <Skeleton className="h-48 w-full" />
         ) : items.length ? (
-          <AgentTable items={items} onSelect={setOpenId} />
+          <AgentTable
+            items={items}
+            playbookName={playbookName}
+            onSelect={setOpenId}
+            onBind={setBinding}
+          />
         ) : (
           <p className="py-10 text-center text-sm text-muted-foreground">
             没有匹配的 Agent。
@@ -537,6 +830,11 @@ export function AdminAgentsPage() {
         <Pagination pagination={agents.data?.pagination} onChange={setPage} unit="个" />
       </CardContent>
       <AgentSheet agentId={openId} onClose={() => setOpenId(null)} />
+      <BindingDialog
+        key={binding?.id ?? "closed"}
+        agent={binding}
+        onClose={() => setBinding(null)}
+      />
     </Card>
   );
 }

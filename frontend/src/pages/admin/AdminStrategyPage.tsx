@@ -928,7 +928,8 @@ export function AdminStrategyPage() {
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead>角色</TableHead>
+                      <TableHead>名称</TableHead>
+                      <TableHead>标签</TableHead>
                       <TableHead>mandate</TableHead>
                       <TableHead>允许打法</TableHead>
                       <TableHead>禁用项</TableHead>
@@ -941,19 +942,25 @@ export function AdminStrategyPage() {
                   <TableBody>
                     {roleItems.map((role) => (
                       <TableRow key={role.name}>
-                        <TableCell className="text-sm font-medium">
-                          <div className="space-y-1">
-                            <div>{role.name}</div>
-                            {role.tags.length ? (
-                              <div className="flex flex-wrap gap-1">
-                                {role.tags.map((tag) => (
-                                  <Badge key={tag} variant="outline">
-                                    {tag}
-                                  </Badge>
-                                ))}
-                              </div>
-                            ) : null}
-                          </div>
+                        <TableCell className="whitespace-nowrap text-sm font-medium">
+                          {role.name}
+                        </TableCell>
+                        <TableCell className="max-w-[200px]">
+                          {role.tags.length ? (
+                            <div className="flex flex-wrap gap-1">
+                              {role.tags.map((tag) => (
+                                <Badge
+                                  key={tag}
+                                  variant="outline"
+                                  className="whitespace-nowrap"
+                                >
+                                  {tag}
+                                </Badge>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
                         </TableCell>
                         <TableCell className="max-w-[280px] text-xs text-muted-foreground">
                           {mandateSummary(role.mandate)}

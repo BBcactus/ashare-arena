@@ -1,10 +1,12 @@
-"""管理后台：Agent 管理（只读，`docs/admin-console.md` §3.2）。
+"""管理后台：Agent 管理（`docs/admin-console.md` §3.2）。
 
-这一片只做「看得见」：列表 + 详情（mandate / 唤醒策略 / 记忆 / 运行账 / 审计）。
-冻结、revoke、重签 apikey 等写操作留给下一片——它们跨 agent / trading / identity 三域且不可逆。
+读侧：列表 + 详情（mandate / 唤醒策略 / 记忆 / 运行账 / 审计）。
+写侧目前只有一条 **绑定角色 + 打法**（`PATCH /agents/{id}`）；冻结、revoke、
+重签 apikey 等不可逆操作留给下一片——它们跨 agent / trading / identity 三域。
 
 数据来源跨四个领域：agent 身份在 `identity`，账户与持仓在 `trading`，唤醒账在 `shared.events`，
-记忆在 `agent`。后台是唯一的跨域只读组合点，所以聚合放在 api 层，不往领域里塞仓储方法。
+记忆在 `agent`。后台是唯一的跨域只读组合点，所以聚合放在 api 层，不往领域里塞仓储方法；
+写操作走 `agent.application.admin_binding` 的用例，存在性校验不进 api。
 """
 
 from __future__ import annotations
@@ -14,19 +16,24 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
+from app.agent.application.admin_binding import KEEP, UpdateAgentBinding
+from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
 from app.competition.infrastructure.models import Contest, ContestEntry
 from app.identity.api.admin_deps import require_admin
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.models import UserAccount as UserAccountRow
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.models import RunRecord, WakePolicy, WakeQueue
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import attach_pagination, page_fact
 from app.shared.kernel.time import now_utc
 from app.trading.infrastructure.models import (
@@ -37,6 +44,7 @@ from app.trading.infrastructure.models import (
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin-agent"])
 _AdminDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:read"))]
+_AdminWriteDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:write"))]
 _AuditDep = Annotated[AdminPrincipal, Depends(require_admin("audit:log:read"))]
 
 # 存活判定没有心跳字段，按最近一次唤醒时间推（口径写进 docs/admin-console.md）
@@ -248,6 +256,7 @@ def _agent_payload(agent: AgentRow, core: dict[str, Any]) -> dict[str, Any]:
         "principal_id": agent.principal_id,
         "name": agent.name,
         "role": agent.role,
+        "playbook_id": agent.playbook_id,
         "status": agent.status,
         "liveness": core.get("liveness", "offline"),
         "auto_level": agent.auto_level,
@@ -357,6 +366,59 @@ async def admin_agent_detail(admin: _AdminDep, agent_id: int):
         }
     )
     return api_ok(payload)
+
+
+class AdminAgentBindingBody(BaseModel):
+    """只改传了的字段。
+
+    `role` 不传=不动（角色列 NOT NULL，不能置空）；`playbook_id` 不传=不动、传 `null`=清空。
+    """
+
+    role: str | None = Field(None, max_length=64)
+    playbook_id: int | None = Field(None, ge=1)
+
+
+@router.patch("/agents/{agent_id}")
+async def admin_update_agent_binding(
+    agent_id: int, body: AdminAgentBindingBody, admin: _AdminWriteDep
+):
+    """绑定 agent 的角色与打法；两列都没有外键，所以存在性每次写入时查一次。"""
+    fields = body.model_fields_set
+    if "role" in fields and body.role is None:
+        raise InvalidArgument(
+            "role 不能为 null；只改打法就别传 role", code="agent.role_required"
+        )
+    async with session_scope() as session:
+        before, after = await UpdateAgentBinding(
+            SqlAgentBindingRepository(session)
+        ).execute(
+            agent_id,
+            role=body.role,
+            playbook_id=body.playbook_id if "playbook_id" in fields else KEEP,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.agent.update",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={
+                    "before": {"role": before.role, "playbook_id": before.playbook_id},
+                    "after": {"role": after.role, "playbook_id": after.playbook_id},
+                    "fields": sorted(fields),
+                },
+            ),
+        )
+    return api_ok(
+        {
+            "agent_id": after.agent_id,
+            "role": after.role,
+            "playbook_id": after.playbook_id,
+        }
+    )
 
 
 @router.get("/agents/{agent_id}/runs")

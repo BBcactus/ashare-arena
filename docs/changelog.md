@@ -792,3 +792,14 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 前端：`AdminStrategyPage` 角色列表在角色名下用 `Badge` 展示标签、编辑弹窗加「标签（逗号分隔）」输入（复用 `splitList`），`admin-api.ts` 的 `StrategyRole` / `StrategyRoleCreateInput` 补 `tags`。
 - 验证：`pytest tests -q` 1087 passed（新增 tags 回传/清洗/非法结构、20 个预设、基金经理口径、迁移与 seed 逐字一致）；`ruff check app tests` 干净；`alembic heads` 单头 `20261130_preset_roles_16`；`alembic upgrade 20261130_brief_fix:head --sql` 渲染出 1 条 ADD COLUMN + 4 条 tags 回填 + 16 条 INSERT；`tsc -b` + `npm run build` 通过；`check_docs.py` 0 error 0 warning。worktree 无 `.env`，真库 `alembic upgrade head` 由主仓后续验证。
 
+
+### ✅ 已落地：角色标签拆列 + Agent 绑定角色/打法（2026-11-22）
+
+- 需求（owner）：后台角色列表里「标签」要跟名称拆成两列；用户页面的 agent 管理缺「角色 + 打法」的绑定入口。
+- 前端角色列表（`AdminStrategyPage`）：表头「角色」改「名称」，紧跟新增「标签」列，徽章 `flex-wrap` + `whitespace-nowrap`、空值 `—`；表格外壳本就有 `overflow-auto`，窄屏横向滚动不再挤成一格。
+- 后端绑定写端点：`PATCH /api/v1/admin/agents/{id}`，body `{role?, playbook_id?}`（`role` 只改不删——`agent.role` NOT NULL；`playbook_id: null` = 解绑）。分层按 DDD 落：`agent/application/admin_binding.py`（`UpdateAgentBinding` + `AgentBindingPort`，`KEEP` 哨兵区分「没传」与「传 null」）/ `agent/infrastructure/admin_binding_repository.py`（`SqlAgentBindingRepository` 用 SQLAlchemy 表达式回查 role.name 与 playbook.id）/ `agent/api/admin_agent_routes.py`（薄壳 + `AuditRecord(action="admin.agent.update")` 记 before/after）。错误码：`agent.not_found` 404、`agent.role_not_found` / `agent.playbook_not_found` 409、空角色 `agent.role_required` 422。
+- **判断依据**：role / playbook_id 都无外键，存在性只能在写入时回查；查存在性走 agent 域自己的窄 adapter 而不是调 strategy 的应用服务，避免 agent → strategy 应用层的横向依赖。`role` 不能清空，所以前端角色选择器**不放假选项**（点了没效果的控件比没有更糟），打法选择器保留「不绑定」。
+- 权限：新增 `agent:agent:write`，迁移 `20261201_agentperm01` 授予 `operator`（沿用 `20261124_acctperm01` / `20261125_userperm01` 的口径；任务书说「不需要迁移」指的是表结构，权限点必须有，否则 operator 打不开这个端点）。
+- 前端 Agent 管理（`AdminAgentsPage`）：列表加「角色」「打法」两列（打法名由 `GET /strategy/playbooks` 建 id→name map，一次查询，不按行发请求），行尾「绑定」按钮开弹窗：角色按 `tags` 分组、打法 `key — name`，均带搜索；详情抽屉概览补「角色」「打法」。`admin-api.ts` 加 `updateAdminAgent` + `AdminAgentBindingInput/Result`，`AdminAgentRow` 补 `playbook_id`。
+- **与任务书的两处偏离（判断后取的替代）**：①「下拉用 `components/ui/select`」——该组件不存在且装 `@radix-ui/react-select` 属新增依赖（被禁止），改用已有的 `Popover + Command`（cmdk 已在依赖里）实现分组下拉 + 搜索，交互等价；②「`toast.success("已保存")`」——全仓没有 toast 组件也没有 sonner，加依赖被禁止，改为保存成功即关弹窗 + `invalidateQueries` 让新值立刻出现在列表里，失败在弹窗内 inline 报错。
+- 验证：`pytest tests -q` 1095 passed（新增 `backend/tests/test_admin_agent_binding.py` 8 条：改角色 / 角色不存在 409 / 改打法 / 打法不存在 409 / 清空打法 / 不传不改 / agent 404 / 空角色 422）；`ruff check .` 41 errors 全为既有基线（40 条 alembic/versions 的 I001 + 1 条 `scripts/smoke_account_management.py` 的 BLE001），本次 5 个文件干净；`alembic heads` 单头 `20261201_agentperm01`；`check_docs.py` 0 error 0 warning；`tsc -b` + `npm run build` 通过。worktree 无 `.env` 与 `node_modules`（node_modules 用 junction 指到主仓做门禁），真库 `alembic upgrade head` 由主仓后续验证。

@@ -447,6 +447,8 @@ export interface AdminAgentRow {
   principal_id: number;
   name: string;
   role: string;
+  /** 绑定的打法 id（`strategy.playbook.id`）；null 表示没绑。 */
+  playbook_id: number | null;
   /** 生命周期：active / paused / disabled。 */
   status: string;
   /** 存活推导：online / idle / offline。 */
@@ -593,6 +595,29 @@ export function listAdminAgentAudit(agentId: number, page = 1, pageSize = 20) {
     count: number;
     pagination: PaginationMeta;
   }>("GET", `/admin/agents/${agentId}/audit?page=${page}&page_size=${pageSize}`);
+}
+
+/**
+ * agent 的「角色 + 打法」绑定，字段都可选，只改传了的：
+ * `role` 不传=不动（角色不能置空）；`playbook_id` 不传=不动，传 `null`=清空。
+ */
+export interface AdminAgentBindingInput {
+  role?: string;
+  playbook_id?: number | null;
+}
+
+export interface AdminAgentBindingResult {
+  agent_id: number;
+  role: string;
+  playbook_id: number | null;
+}
+
+export function updateAdminAgent(agentId: number, input: AdminAgentBindingInput) {
+  return adminRequest<AdminAgentBindingResult>(
+    "PATCH",
+    `/admin/agents/${agentId}`,
+    input
+  );
 }
 
 /* ---------------- 风控闸门（/admin/risk） ---------------- */
