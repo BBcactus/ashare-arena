@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：唤醒超时走重试退避，不再直接进死信（2026-11-22）
+
+- 断链：`ReapTimeouts`（`backend/app/shared/events/application/wake.py`）超时代关 run 后直接把 `wake_queue` 写成 `status="dead"`，绕过了 `FailWake` 那套 5s/30s/2min 的重试退避。后果：agent 因重启 / 部署 / OOM 挂一次 30 分钟，唤醒就永久进死信；可恢复故障和逻辑死循环被同等对待。真库 23 条死信的 `attempts` 全是 1（从没被重试过），是最直接的证据。`docs/agent-bridge.md` 的租约条款也只说「记 `timeout`」，没说进死信——代码把两件事绑死了。
+- 抽出 `_retry_or_dead(store, *, wake_id, attempts, now)`：`attempts >= MAX_ATTEMPTS` → `dead`，否则按 `RETRY_BACKOFF_SECONDS[min(attempts-1, len-1)]` 回 `queued` 并写 `run_after`。`FailWake` 与 `ReapTimeouts` 共用这一份收尾口径——agent 主动报错会重试、系统判卡死必须同口径，否则排查时会被不对称骗。
+- `ReapTimeouts.execute`：run 仍关成 `RunState.TIMEOUT`（**不是** `FAILED`，超时率统计不能失真），再用 `get_wake(wake_id)` 取当前 `attempts` 交给 `_retry_or_dead`；返回值仍是 `list[RunRecord]`（`POST /wakes/reap` 的 `reaped` 语义＝「代关了哪几个 run」，与唤醒最终去哪无关）。
+- 注释纠偏：`wake.py` 模块 docstring / 常量注释 / 类 docstring 的「超时 5 分钟」全部改成 30 分钟（`WAKE_TIMEOUT_SECONDS = 1800` 本来就是 30 分钟，只有注释是旧的）；顺带全局清了 `mcp_server.py` 的 `wake_done` 工具描述、`listener/daemon.py`、`listener/runner.py`、`identity/api/SKILL.md`、`events/api/routes.py` 与 `glossary.md` / `mcp-tools.md` / `notification.md` / `tool-descriptions.md` 的同款旧口径。`docs/changelog.md` 里的历史条目按 append-only 不改。
+- 文档：`agent-bridge.md` §3 与 §5 租约行补「超时的唤醒不直接进死信，走跟 `wake.failure` 相同的重试退避（5s/30s/2min，4 次尝试后死信）」；投递失败行同步改成「4 次尝试（首次 + 3 次重试）」。
+- 测试：新增 `backend/tests/test_wake_timeout_retry.py` 9 条——`attempts=1/2/3` 分别回队 `now+5s/30s/120s`、`attempts=4(MAX)` 进 dead、run state 始终 `timeout`、返回值是超时 run 的 `list[RunRecord]` 且不碰未超时的 run（含非 `wake:` 会话只代关不动唤醒）、自定义 `timeout_seconds` 平移 deadline、`FailWake` 仍返回 `failed` 且同退避。既有 `test_event_hub.py::test_reap_timeouts_closes_stale_runs` 断言的「超时 → dead」是行为变更点，改名 `..._and_requeues` 并改断言为 `queued` + `run_after`；同文件 `FakeStore` 补 `get_wake`。
+- 取舍：统一 4 次重试后，真挂死的 agent 会让同一条唤醒反复触发 4 次、每次 30 分钟超时，**烧 4 倍 token**。这是有意的：可恢复故障（部署 / 重启 / OOM）能自己好，比一条 P0 唤醒被静默丢弃强。若 token 成本不可接受，收敛方向是按 severity 分档（P0 重试 4 次、P2 只重试 1 次），不是回到「超时即死信」。
+- 已知不一致（本片未改，避免扩大行为面）：`POST /wakes/reap` 的手动 `timeout_seconds` 默认值仍是 `300`，与调度侧 `WAKE_TIMEOUT_SECONDS=1800` 不一致；手动触发时会把还在跑的 5 分钟以上 run 也代关并回队。后续要么改成默认 `WAKE_TIMEOUT_SECONDS`，要么在文档里写明它只给运维应急用。
+- 验证：`pytest tests -q` **1356 passed**；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261205_notification_admin`（无新迁移、无新权限点）；`check_docs.py` 0 error 0 warning；前端未改，`npm run build` 通过。
+
 ### ✅ 已落地：通知通道 — 管理端（2026-11-22）
 
 - 断链：item 55 只做了投递侧（`notification` 表 + 事件→站内信 + 用户侧四端点 + 铃铛），管理端一个页面都没有。管理员看不到全站发了多少通知、发给了谁、卡在哪个通道，也没法在没事件时自证「通知链路是通的」——只能等真事件触发。

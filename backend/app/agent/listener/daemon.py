@@ -4,7 +4,7 @@
 - **单实例**：锁文件独占（Windows `msvcrt.locking` / POSIX `fcntl.flock`），重复启动直接退出；
 - **串行**：同一 agent 同一时刻只跑一次唤醒（新唤醒留在队列里，由后端限流）；
 - **断线重连**：1s / 5s / 30s / 60s 指数退避，重连后靠轮询把漏掉的唤醒补上；
-- **收尾**：进程退出码 + 是否超时 → `wake.done(outcome)`，5 分钟没调由服务端代关 timeout。
+- **收尾**：进程退出码 + 是否超时 → `wake.done(outcome)`，30 分钟没调由服务端代关 timeout。
 """
 from __future__ import annotations
 

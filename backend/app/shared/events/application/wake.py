@@ -4,7 +4,7 @@
     wake_queue 行  ──(认领)──►  run_record(session_id="wake:{id}", state=running)
                                   │
                        wake.done ─┴─► state=ok/failed + outcome
-                       超时 5 分钟 ──► state=timeout（系统代关）
+                       超时 30 分钟 ──► state=timeout（系统代关，唤醒回队重试）
 """
 from __future__ import annotations
 
@@ -22,9 +22,9 @@ from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc
 
-# `wake.done` 超时 5 分钟系统代关（agent-bridge §5）
+# `wake.done` 超时 30 分钟系统代关（agent-bridge §5：agent 长任务不少，5 分钟太紧）
 WAKE_TIMEOUT_SECONDS = 1800
-# 失败重试退避：5s / 30s / 2min，3 次后进死信（agent-bridge §5）
+# 失败重试退避：5s / 30s / 2min，4 次尝试后进死信（agent-bridge §5）
 RETRY_BACKOFF_SECONDS = (5, 30, 120)
 MAX_ATTEMPTS = len(RETRY_BACKOFF_SECONDS) + 1
 # 认领租约：claimed 后这么久还没开跑，判定进程崩了，回队列重投
@@ -145,7 +145,7 @@ class CompleteWake:
 
 @dataclass(slots=True)
 class FailWake:
-    """一次唤醒失败：按退避重试，超过 3 次进死信（状态 dead）。"""
+    """一次唤醒失败（agent 主动报错）：按退避重试，用完额度进死信（状态 dead）。"""
 
     store: EventStorePort
 
@@ -155,23 +155,22 @@ class FailWake:
         now = now or now_utc()
         wakes = [w for w in await self.store.list_wakes(limit=1_000) if w.id == wake_id]
         attempts = wakes[0].attempts if wakes else MAX_ATTEMPTS
-        if attempts >= MAX_ATTEMPTS:
-            await self.store.update_wake(wake_id, status="dead")
-            state = RunState.FAILED.value
-        else:
-            delay = RETRY_BACKOFF_SECONDS[min(attempts - 1, len(RETRY_BACKOFF_SECONDS) - 1)]
-            await self.store.update_wake(
-                wake_id, status="queued", run_after=now + timedelta(seconds=delay)
-            )
-            state = RunState.FAILED.value
-        await self.store.close_run(run_id, state=state, outcome=None, ended_at=now)
+        await _retry_or_dead(self.store, wake_id=wake_id, attempts=attempts, now=now)
+        await self.store.close_run(
+            run_id, state=RunState.FAILED.value, outcome=None, ended_at=now
+        )
         await self.store.commit()
-        return state
+        return RunState.FAILED.value
 
 
 @dataclass(slots=True)
 class ReapTimeouts:
-    """超时代关：`wake.done` 超过 5 分钟没调 → 系统代关记 timeout。"""
+    """超时代关：`wake.done` 超过 30 分钟没调 → 系统代关记 timeout，唤醒按退避回队。
+
+    超时**不直接进死信**：可恢复故障（重启 / 部署 / OOM）和逻辑死循环要能区分开，
+    所以跟 `FailWake` 走同一套重试收尾（`_retry_or_dead`）。run 记录的 state 仍记
+    `timeout` 而不是 `failed`——超时率统计不能跟主动报错混在一起。
+    """
 
     store: EventStorePort
     timeout_seconds: int = WAKE_TIMEOUT_SECONDS
@@ -186,7 +185,11 @@ class ReapTimeouts:
             )
             wake_id = _wake_id(run.session_id)
             if wake_id is not None:
-                await self.store.update_wake(wake_id, status="dead")
+                wake = await self.store.get_wake(wake_id)
+                if wake is not None:
+                    await _retry_or_dead(
+                        self.store, wake_id=wake_id, attempts=wake.attempts, now=now
+                    )
         await self.store.commit()
         return stale
 
@@ -248,3 +251,20 @@ def _wake_id(session_id: str) -> int | None:
         return int(session_id.split(":", 1)[1])
     except ValueError:
         return None
+
+
+async def _retry_or_dead(
+    store: EventStorePort, *, wake_id: int, attempts: int, now: datetime
+) -> None:
+    """失败/超时的统一收尾：还没用完重试额度就按退避回队列，用完了进死信。
+
+    `FailWake`（agent 主动报错）和 `ReapTimeouts`（系统判超时）是同一件事的两种触发源，
+    收尾口径必须一致——否则「agent 报错会重试、卡死不会」这种不对称会在排查时骗人。
+    """
+    if attempts >= MAX_ATTEMPTS:
+        await store.update_wake(wake_id, status="dead")
+        return
+    delay = RETRY_BACKOFF_SECONDS[min(attempts - 1, len(RETRY_BACKOFF_SECONDS) - 1)]
+    await store.update_wake(
+        wake_id, status="queued", run_after=now + timedelta(seconds=delay)
+    )

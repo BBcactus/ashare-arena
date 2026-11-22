@@ -11,7 +11,7 @@
 3. **排**：`wake_schedule`（节律）/ `agenda_add`（惦记）/ `watch_create`（盯盘）
 4. **收尾**：`wake_done(summary, next_at, outcome)`
 
-**`wake_done` 必须调**，否则 5 分钟后系统记 timeout，你的「主动」会失联。
+**`wake_done` 必须调**，否则 30 分钟后系统记 timeout，你的「主动」会失联。
 
 ## 权限
 

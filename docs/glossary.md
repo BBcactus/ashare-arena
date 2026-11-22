@@ -85,7 +85,7 @@ code_anchor: []
 | **会话（session）** | agent 一次唤醒从启动到收尾的完整事件序列，可管理/重放/审计 |
 | **上下文包** | 每次唤醒注入 agent 的默认 8k token（agent/mandate/event/positions/active_plans/gaps/last_decisions/memory_hits） |
 | **事件中枢** | `shared/events`，**核心组件**：持久化事件流，平台与 agent 双向通信都经它 |
-| **容错契约** | at-least-once 投递 / 租约（无响应 5 分钟系统代关）/ 重试退避(5s/30s/2min 3次) / 死信队列 / 幂等去重 / 断连重连 |
+| **容错契约** | at-least-once 投递 / 租约（无响应 30 分钟系统代关）/ 重试退避(5s/30s/2min 3次) / 死信队列 / 幂等去重 / 断连重连 |
 | **死信队列** | 重试仍失败的事件存放处，人工/系统事后处理 |
 | **租约** | 用 PG advisory lock 或 in_flight 唯一约束保证每 agent 串行、不重复唤醒 |
 

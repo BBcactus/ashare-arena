@@ -874,7 +874,7 @@ async def wake_schedule(
 @server.tool(
     description="收尾（每轮必须调）：session_id + outcome(acted 做了事|noop 没动|blocked 被拒)，"
     "summary 写下轮需要的上下文，next_at 可排下一次。"
-    "不调则 5 分钟后记 timeout，你的主动循环会失联。"
+    "不调则 30 分钟后记 timeout，你的主动循环会失联。"
     "返回：fact.session_id/status。失败：session 已关也返回成功（幂等）。"
 )
 async def wake_done(

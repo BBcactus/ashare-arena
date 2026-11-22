@@ -37,7 +37,7 @@ agent 有多种「在场方式」，通道要按 agent 的能力选（多唤醒�
 - **at-least-once**：投递至少一次，agent 侧靠 `dedupe_key` 幂等去重。
 - **重试退避**：5s / 30s / 2min × 3，失败进死信（死信可人工重放）。
 - **签名**：webhook 带 HMAC 签名，agent 校验防伪造。
-- **超时代关**：唤醒 5 分钟无 `wake.done`，系统代关记 `timeout`。
+- **超时代关**：唤醒 30 分钟无 `wake.done`，系统代关记 `timeout`。
 - **租约**：单实例调度（pg advisory lock），同一 agent 串行（in_flight 唯一约束）。
 
 ## 四、优先级映射

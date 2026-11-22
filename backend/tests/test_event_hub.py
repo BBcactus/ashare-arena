@@ -255,6 +255,9 @@ class FakeStore:
             rows = [w for w in rows if w.status == status]
         return rows[:limit]
 
+    async def get_wake(self, wake_id: int) -> WakeItem | None:
+        return next((w for w in self.wakes if w.id == wake_id), None)
+
     # -- 运行账 ---------------------------------------------------------
 
     async def open_run(
@@ -656,14 +659,17 @@ async def test_fail_wake_backs_off_then_goes_dead() -> None:
     assert store.wakes[0].attempts >= MAX_ATTEMPTS
 
 
-async def test_reap_timeouts_closes_stale_runs() -> None:
+async def test_reap_timeouts_closes_stale_runs_and_requeues() -> None:
+    """超时只代关 run；唤醒按退避回队（不走 dead）——见 test_wake_timeout_retry.py。"""
     store = FakeStore()
     wake = await _queued(store)
     (_, run) = (await ClaimWakes(store).execute(now=NOW))[0]
 
     assert await ReapTimeouts(store).execute(now=NOW + timedelta(seconds=1799)) == []
-    reaped = await ReapTimeouts(store).execute(now=NOW + timedelta(seconds=1801))
+    moment = NOW + timedelta(seconds=1801)
+    reaped = await ReapTimeouts(store).execute(now=moment)
     assert [r.id for r in reaped] == [run.id]
     assert store.runs[run.id].state == RunState.TIMEOUT.value
-    assert store.wakes[0].status == WakeStatus.DEAD.value
+    assert store.wakes[0].status == WakeStatus.QUEUED.value
+    assert store.wakes[0].run_after == moment + timedelta(seconds=RETRY_BACKOFF_SECONDS[0])
     assert wake.id

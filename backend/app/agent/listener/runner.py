@@ -22,7 +22,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-#: 一次 run 的默认上限（15 分钟；超过由平台 5 分钟无心跳代关，见 agent-bridge §5）
+#: 一次 run 的默认上限（15 分钟；超过由平台 30 分钟无心跳代关，见 agent-bridge §5）
 DEFAULT_RUN_TIMEOUT_SECONDS = 900
 #: asyncio 子进程流的单行上限：claude 会把整段工具结果塞进一行 JSON，
 #: 默认 64 KiB 会抛 `ValueError: Separator is found, but chunk is longer than limit`，

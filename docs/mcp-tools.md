@@ -124,7 +124,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
 | 37 | `wake_schedule` | due_at, reason, kind=plan | 同 agent+reason+due_at 幂等 |
-| 38 | `wake_done` | session_id, outcome, summary, next_at? | 每轮必须调；不调 5 分钟后记 timeout |
+| 38 | `wake_done` | session_id, outcome, summary, next_at? | 每轮必须调；不调 30 分钟后记 timeout |
 | 39 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
 | 40 | `event_list` | types?, subject_id?, limit=20 | 读最近事件（倒序，上限 100） |
 

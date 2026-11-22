@@ -1,0 +1,243 @@
+"""唤醒超时收尾：按退避回队重试，而不是直接进死信（`docs/agent-bridge.md` §5）。
+
+超时（系统判卡死）和 `wake.failure`（agent 主动报错）是同一件事的两种触发源，
+收尾口径必须一致：`attempts` 没用完就按 5s/30s/2min 回队列，用完才进死信。
+run 记录的 state 仍记 `timeout`（不是 `failed`），否则「超时率」统计会失真。
+
+不连库：`FakeStore` 只复现 `wake_queue` + `run_record` 两张表的语义。
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+import pytest
+
+from app.shared.events.application.wake import (
+    MAX_ATTEMPTS,
+    RETRY_BACKOFF_SECONDS,
+    WAKE_TIMEOUT_SECONDS,
+    FailWake,
+    ReapTimeouts,
+)
+from app.shared.events.domain.models import (
+    RunRecord,
+    RunState,
+    WakeItem,
+    WakeStatus,
+)
+from app.shared.kernel.time import CN_TZ
+
+NOW = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
+
+
+class FakeStore:
+    """`wake_queue` + `run_record` 的内存实现：只写超时收尾用得上的方法。"""
+
+    def __init__(self) -> None:
+        self.wakes: list[WakeItem] = []
+        self.runs: dict[int, RunRecord] = {}
+        self.commits = 0
+        self._next_wake = 1
+        self._next_run = 1
+
+    # -- 测试布置 ------------------------------------------------------
+
+    def seed(
+        self,
+        *,
+        attempts: int = 1,
+        session_id: str | None = None,
+        started_at: datetime | None = None,
+    ) -> tuple[WakeItem, RunRecord]:
+        """造一条已认领的唤醒 + 一条 running 运行账（默认已超时）。"""
+        wake = WakeItem(
+            id=self._next_wake,
+            agent_id=1,
+            event_id=100 + self._next_wake,
+            priority=2,
+            status=WakeStatus.RUNNING.value,
+            attempts=attempts,
+            run_after=None,
+            claimed_at=NOW - timedelta(hours=2),
+            created_at=NOW - timedelta(hours=2),
+        )
+        run = RunRecord(
+            id=self._next_run,
+            agent_id=1,
+            session_id=session_id or f"wake:{wake.id}",
+            state=RunState.RUNNING.value,
+            outcome=None,
+            token_used=0,
+            started_at=started_at or NOW - timedelta(seconds=WAKE_TIMEOUT_SECONDS + 1),
+            ended_at=None,
+        )
+        self._next_wake += 1
+        self._next_run += 1
+        self.wakes.append(wake)
+        self.runs[run.id] = run
+        return wake, run
+
+    # -- 端口 ----------------------------------------------------------
+
+    async def get_wake(self, wake_id: int) -> WakeItem | None:
+        return next((w for w in self.wakes if w.id == wake_id), None)
+
+    async def list_wakes(
+        self,
+        *,
+        agent_id: int | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[WakeItem]:
+        rows = self.wakes
+        if agent_id is not None:
+            rows = [w for w in rows if w.agent_id == agent_id]
+        if status is not None:
+            rows = [w for w in rows if w.status == status]
+        return rows[:limit]
+
+    async def update_wake(
+        self,
+        wake_id: int,
+        *,
+        status: str,
+        attempts: int | None = None,
+        run_after: datetime | None = None,
+    ) -> None:
+        current = next(w for w in self.wakes if w.id == wake_id)
+        self.wakes[self.wakes.index(current)] = WakeItem(
+            id=current.id,
+            agent_id=current.agent_id,
+            event_id=current.event_id,
+            priority=current.priority,
+            status=status,
+            attempts=current.attempts if attempts is None else attempts,
+            run_after=current.run_after if run_after is None else run_after,
+            claimed_at=current.claimed_at,
+            created_at=current.created_at,
+        )
+
+    async def close_run(
+        self,
+        run_id: int,
+        *,
+        state: str,
+        outcome: str | None = None,
+        token_used: int = 0,
+        ended_at: datetime | None = None,
+    ) -> None:
+        run = self.runs[run_id]
+        self.runs[run_id] = RunRecord(
+            id=run.id,
+            agent_id=run.agent_id,
+            session_id=run.session_id,
+            state=state,
+            outcome=outcome,
+            token_used=token_used,
+            started_at=run.started_at,
+            ended_at=ended_at or NOW,
+            origin=run.origin,
+            access=run.access,
+        )
+
+    async def list_running_runs(self, *, older_than: datetime) -> list[RunRecord]:
+        return [
+            r
+            for r in self.runs.values()
+            if r.state == RunState.RUNNING.value and r.started_at <= older_than
+        ]
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+# ---------------------------------------------------------------------------
+# 超时 → 按退避回队
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("attempts", "delay"),
+    [
+        (1, RETRY_BACKOFF_SECONDS[0]),
+        (2, RETRY_BACKOFF_SECONDS[1]),
+        (3, RETRY_BACKOFF_SECONDS[2]),
+    ],
+)
+async def test_timeout_requeues_with_backoff(attempts: int, delay: int) -> None:
+    store = FakeStore()
+    wake, run = store.seed(attempts=attempts)
+
+    reaped = await ReapTimeouts(store).execute(now=NOW)
+
+    assert [r.id for r in reaped] == [run.id]
+    assert store.wakes[0].status == WakeStatus.QUEUED.value
+    assert store.wakes[0].run_after == NOW + timedelta(seconds=delay)
+    assert wake.id  # 未被替换成别的行
+    assert store.commits == 1
+
+
+async def test_timeout_goes_dead_only_after_max_attempts() -> None:
+    store = FakeStore()
+    _, run = store.seed(attempts=MAX_ATTEMPTS)
+
+    await ReapTimeouts(store).execute(now=NOW)
+
+    assert store.wakes[0].status == WakeStatus.DEAD.value
+    assert store.wakes[0].run_after is None
+    assert store.runs[run.id].state == RunState.TIMEOUT.value
+
+
+async def test_run_state_stays_timeout_not_failed() -> None:
+    """回归：超时和 agent 报错在运行账里必须分得开，否则超时率统计会失真。"""
+    for attempts in (1, MAX_ATTEMPTS):
+        store = FakeStore()
+        wake, run = store.seed(attempts=attempts)
+
+        await ReapTimeouts(store).execute(now=NOW)
+
+        assert store.runs[run.id].state == RunState.TIMEOUT.value
+        assert wake.id
+
+
+async def test_reap_returns_every_timed_out_run_and_skips_fresh_ones() -> None:
+    """返回值语义不变：`reaped` = 这次代关了哪几个 run，跟唤醒最终去哪无关。"""
+    store = FakeStore()
+    stale_a, run_a = store.seed(attempts=1)
+    stale_b, run_b = store.seed(attempts=1, session_id="chat:1")  # 非唤醒会话也照样代关
+    _, run_fresh = store.seed(started_at=NOW)
+
+    reaped = await ReapTimeouts(store).execute(now=NOW)
+
+    assert isinstance(reaped, list)
+    assert all(isinstance(r, RunRecord) for r in reaped)
+    assert {r.id for r in reaped} == {run_a.id, run_b.id}
+    assert store.runs[run_fresh.id].state == RunState.RUNNING.value
+    assert stale_a.id != stale_b.id
+
+
+async def test_custom_timeout_seconds_shifts_deadline() -> None:
+    store = FakeStore()
+    store.seed(attempts=1, started_at=NOW - timedelta(seconds=301))
+
+    assert await ReapTimeouts(store, timeout_seconds=300).execute(now=NOW) != []
+    store2 = FakeStore()
+    store2.seed(attempts=1, started_at=NOW - timedelta(seconds=301))
+    assert await ReapTimeouts(store2).execute(now=NOW) == []
+
+
+# ---------------------------------------------------------------------------
+# 口径对称：FailWake 行为不变
+# ---------------------------------------------------------------------------
+
+
+async def test_fail_wake_keeps_same_backoff_and_failed_state() -> None:
+    store = FakeStore()
+    wake, run = store.seed(attempts=1)
+
+    state = await FailWake(store).execute(wake_id=wake.id, run_id=run.id, now=NOW)
+
+    assert state == RunState.FAILED.value
+    assert store.runs[run.id].state == RunState.FAILED.value
+    assert store.wakes[0].status == WakeStatus.QUEUED.value
+    assert store.wakes[0].run_after == NOW + timedelta(seconds=RETRY_BACKOFF_SECONDS[0])
