@@ -155,8 +155,8 @@ TABLES: dict[str, Mapping] = {
         columns=("code", "trade_date", "open", "high", "low", "close", "volume", "amount",
                  "change_pct", "ingested_at"),
         select=(
-            "select code, trade_date, open, high, low, close, volume, amount, change_pct, now()"
-            " from index_kline"
+            "select code, trade_date, open, high, low, close, volume, amount,"
+            " change_pct / 100.0, now() from index_kline"
         ),
         order="order by code, trade_date",
     ),
@@ -423,7 +423,7 @@ TABLES: dict[str, Mapping] = {
         select=(
             "select code, trade_date, coalesce(raw_open, open), coalesce(raw_high, high),"
             " coalesce(raw_low, low), coalesce(raw_close, close), volume, amount,"
-            " coalesce(raw_change_pct, change_pct), hfq_open, hfq_high, hfq_low, hfq_close, now()"
+            " coalesce(raw_change_pct, change_pct) / 100.0, hfq_open, hfq_high, hfq_low, hfq_close, now()"
             " from kline_daily"
             " where abs(coalesce(raw_change_pct, change_pct, 0)) < 1000"
         ),
@@ -450,7 +450,7 @@ TABLES: dict[str, Mapping] = {
                  "match_ratio", "prev_close", "change_pct", "limit_up", "is_limit",
                  "captured_at", "ingested_at"),
         select=(
-            "select code, trade_date, price, volume, amount, turnover, prev_close, change_pct,"
+            "select code, trade_date, price, volume, amount, turnover, prev_close, change_pct / 100.0,"
             " limit_up, is_limit, captured_at, now() from auction_daily"
         ),
         order="order by trade_date, code",
