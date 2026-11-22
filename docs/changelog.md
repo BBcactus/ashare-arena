@@ -12,6 +12,20 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：后台事件管理 `/admin/events`（切片 D，2026-11-22）
+
+- 断链：`docs/admin-console.md` §3.6 要求的事件检索 / 详情 / 重放 / 死信队列 / 手动发事件一直没有落地面——后台 `/admin/events` 是 `AdminPlaceholderPage`，事件中枢出问题（某 agent 没被唤醒、事件发错了想再投一次、死信堆着没人管）只能连库查 `event` / `wake_queue` 表。
+- 后端（`shared/events` 域四层，**无新表、无新迁移、无新权限点、无新事件类型**）：
+  - `domain/matching.py`（新）：把发布侧原本私有的匹配算法抽出来共用——`match_type` + `where`（等值 / `in` / `gte,lte,gt,lt`）+ 定向 `payload.target_agent_id` + 60s 回灌防护（`origin=agent:{id}`），返回 `MatchOutcome(match/unsubscribed/targeted_away/reflow)`。`application/publish.py` 改为调它，行为不变（既有 `test_event_hub.py` 全绿）。
+  - `domain/admin.py`（新）：投递三档唯一判定（`pending=queued/claimed/running`、`delivered=done/coalesced`、`failed=dead`，另加 `discarded`，未知状态落 `unknown`）、手动发事件 `severity ∈ {0,1}` 校验、丢弃 reason 必填与长度校验、审计动作常量（`event.replay` / `event.dlq_requeue` / `event.dlq_discard` / `event.publish`）。
+  - `application/admin.py`（新）：`ListAdminEvents / GetAdminEvent / ReplayEvent / ListDeadLetters / RequeueDeadLetter / DiscardDeadLetter / PublishAdminEvent` 七个用例。重放**不调 `PublishEvent`**（它在 dedupe 命中时提前返回），而是用同一份匹配规则复位既有唤醒项或新建；不套每日预算与合并（人的显式决定不该被预算裁掉），保留回灌防护。手动发事件走 `PublishEvent` 全流程但强制 `origin=admin:{id}`。
+  - `domain/ports.py` + `infrastructure/sql_store.py`：`EventStorePort` 加 `find_events`（一次 where 同时算 count 与数据页）/ `get_wake` / `list_wakes_for_event` / `list_wakes_for_events`（列表页批量算投递徽标，避免 N+1）/ `list_dead_letters`；`SqlEventStore.add_audit` 委托 `shared/audit/store.record`，随调用方事务提交。agent 过滤走 `event.id IN (SELECT event_id FROM wake_queue WHERE agent_id=?)` 子查询，不对 `event` join。
+  - `api/admin_events_routes.py`（新）：`GET /api/v1/admin/events`、`GET /{id}`、`POST /{id}/replay`、`GET /dead-letters`、`POST /dead-letters/{id}/requeue`、`POST /dead-letters/{id}/discard`、`POST /publish`；权限复用已种子的 `event:stream:read` / `event:stream:replay` / `event:dlq:write`。过滤值是枚举（`severity` 仅 0/1/2、`type` 必须在 `event-catalog.md` 注册），非法值 **400**（`event.invalid_filter`）而不是 200 空列表。
+  - `main.py` 注册 `admin_events_router`。
+- 前端：`AdminEventsPage` 替换占位页——检索条（类型多选 / severity / agent / trace_id / dedupe_key / 时间范围）、事件表（severity 徽标 / 投递三档徽标）、行展开详情（payload 只读 `<pre>` + 订阅命中列表 + 三档计数）、重放二次确认、死信标签页（列表 / 重投 / 丢弃带 reason 弹窗）、手动发事件弹窗（仅 P0/P1 + 二次确认）；`frontend/src/lib/admin-api.ts` 增 8 个方法。
+- 验证：`pytest` 844 passed（新增 `test_admin_events.py` 27 条：多过滤检索 + 分页越界收敛、agent 过滤走 `wake_queue`、投递三档聚合含未知状态、重放不新建事件且复位/新建唤醒 + 重复重放幂等、回灌防护跳过、DLQ 排序与重投/丢弃（reason 必填）、手动发事件 P2 拒绝 / 未注册类型拒绝 / `origin=admin:<id>` / 审计落库、路由过滤值 400）、`ruff check` 干净、`scripts/check_docs.py` 0 error 0 warning、`alembic heads` 单头 `20261126_watch01`、`tsc -b` + `vite build` 通过。
+- **未做 / 风险**：§3.6「订阅查看」（`wake_policy` 只读列表，修改跳 Agent 详情）留到下一片；事件检索按 `created_at` 排序、无 `order` 参数（回溯场景总要看最近的）；DLQ 丢弃是 `status='discarded'`（TEXT 列，无迁移），`ReapTimeouts` / `ClaimWakes` 只认 `queued` / `claimed`，不会把 `discarded` 捡回来。
+
 ### ✅ 已落地：后台数据接口管理 `/admin/datasources`（切片 C 后半，2026-11-22）
 
 - 断链：`docs/admin-console.md` §3.5 要求的「东财/腾讯抓取频率、降级链、手动探活」一直没有落地面；页面是 `AdminPlaceholderPage`，采集参数只能在 env var 里改、改完要重启，`DataScheduler` 也没有任何「最近一次采集结果」的记录——出问题只能翻日志。

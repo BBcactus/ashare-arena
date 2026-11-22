@@ -8,6 +8,7 @@ import { AdminAgentsPage } from "@/pages/admin/AdminAgentsPage";
 import { AdminAuditPage } from "@/pages/admin/AdminAuditPage";
 import { AdminConfigPage } from "@/pages/admin/AdminConfigPage";
 import { AdminDatasourcesPage } from "@/pages/admin/AdminDatasourcesPage";
+import { AdminEventsPage } from "@/pages/admin/AdminEventsPage";
 import { AdminContestsPage } from "@/pages/admin/AdminContestsPage";
 import { AdminUsersPage } from "@/pages/admin/AdminUsersPage";
 import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
@@ -48,7 +49,7 @@ export default function App() {
           <Route path="config" element={<AdminConfigPage />} />
           <Route path="risk" element={<AdminRiskPage />} />
           <Route path="datasources" element={<AdminDatasourcesPage />} />
-          <Route path="events" element={<AdminPlaceholderPage />} />
+          <Route path="events" element={<AdminEventsPage />} />
           <Route path="tasks" element={<AdminPlaceholderPage />} />
           <Route path="audit" element={<AdminAuditPage />} />
           <Route path="admins" element={<AdminPlaceholderPage />} />

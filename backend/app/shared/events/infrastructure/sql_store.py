@@ -11,10 +11,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import ColumnElement, and_, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.models import (
     EventRecord,
@@ -89,6 +91,43 @@ def _run(row: RunRecordRow) -> RunRecord:
         origin=row.origin or "",
         access=row.access or "held",
     )
+
+
+def _admin_event_where(
+    *,
+    types: Sequence[str] | None = None,
+    severities: Sequence[int] | None = None,
+    agent_id: int | None = None,
+    trace_id: str | None = None,
+    dedupe_key: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> ColumnElement[bool] | None:
+    """后台检索的 where（一个维度都没给就是 `None` = 全表）。
+
+    `find_events` 的 count 与数据页共用它；`agent_id` 走 `wake_queue` 子查询
+    （「投递给该 agent 的事件」），不对 `event` 表做 join，避免一条事件多行。
+    """
+    conditions: list[ColumnElement[bool]] = []
+    if types:
+        conditions.append(Event.type.in_(list(types)))
+    if severities:
+        conditions.append(Event.severity.in_(list(severities)))
+    if agent_id is not None:
+        conditions.append(
+            Event.id.in_(select(WakeQueue.event_id).where(WakeQueue.agent_id == agent_id))
+        )
+    if trace_id:
+        conditions.append(Event.trace_id == trace_id)
+    if dedupe_key:
+        conditions.append(Event.dedupe_key == dedupe_key)
+    if since:
+        conditions.append(Event.created_at >= since)
+    if until:
+        conditions.append(Event.created_at <= until)
+    if not conditions:
+        return None
+    return and_(*conditions)
 
 
 class SqlEventStore:
@@ -196,6 +235,41 @@ class SqlEventStore:
         if since:
             stmt = stmt.where(Event.created_at >= since)
         return int((await self.session.execute(stmt)).scalar_one())
+
+    async def find_events(
+        self,
+        *,
+        types: Sequence[str] | None = None,
+        severities: Sequence[int] | None = None,
+        agent_id: int | None = None,
+        trace_id: str | None = None,
+        dedupe_key: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[int, list[EventRecord]]:
+        # 一条 where 同时用于 count 与数据页：两份各自拼是 total 与翻页对不上的经典来源
+        where = _admin_event_where(
+            types=types,
+            severities=severities,
+            agent_id=agent_id,
+            trace_id=trace_id,
+            dedupe_key=dedupe_key,
+            since=since,
+            until=until,
+        )
+        count_stmt = select(func.count()).select_from(Event)
+        if where is not None:
+            count_stmt = count_stmt.where(where)
+        total = int((await self.session.execute(count_stmt)).scalar_one())
+
+        stmt = select(Event)
+        if where is not None:
+            stmt = stmt.where(where)
+        stmt = stmt.order_by(Event.created_at.desc(), Event.id.desc()).limit(limit).offset(offset)
+        rows = (await self.session.execute(stmt)).scalars()
+        return total, [_event(r) for r in rows]
 
     # ------------------------------------------------------------------ 订阅
     async def list_policies(
@@ -336,6 +410,55 @@ class SqlEventStore:
             stmt = stmt.where(WakeQueue.status == status)
         rows = (await self.session.execute(stmt.limit(limit))).scalars()
         return [_wake(r) for r in rows]
+
+    async def get_wake(self, wake_id: int) -> WakeItem | None:
+        row = await self.session.get(WakeQueue, wake_id)
+        return _wake(row) if row is not None else None
+
+    async def list_wakes_for_event(self, event_id: int) -> list[WakeItem]:
+        stmt = (
+            select(WakeQueue)
+            .where(WakeQueue.event_id == event_id)
+            .order_by(WakeQueue.priority, WakeQueue.id)
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_wake(r) for r in rows]
+
+    async def list_wakes_for_events(self, event_ids: Sequence[int]) -> list[WakeItem]:
+        if not event_ids:
+            return []
+        stmt = select(WakeQueue).where(WakeQueue.event_id.in_(list(event_ids)))
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_wake(r) for r in rows]
+
+    async def list_dead_letters(
+        self, *, limit: int = 50, offset: int = 0
+    ) -> tuple[int, list[tuple[WakeItem, EventRecord]]]:
+        dead = WakeQueue.status == "dead"
+        total = int(
+            (
+                await self.session.execute(
+                    select(func.count()).select_from(WakeQueue).where(dead)
+                )
+            ).scalar_one()
+        )
+        stmt = (
+            select(WakeQueue, Event)
+            .join(Event, Event.id == WakeQueue.event_id)
+            .where(dead)
+            # 死得越多越靠前：attempts 是同一条死信的唯一「严重程度」信号
+            .order_by(WakeQueue.attempts.desc(), WakeQueue.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return total, [(_wake(wake), _event(event)) for wake, event in rows]
+
+    # ------------------------------------------------------------------ 审计
+
+    async def add_audit(self, record: AuditRecord) -> None:
+        """后台写操作（重放 / 死信 / 手动发事件）的审计落库，随调用方事务提交。"""
+        await audit_record(self.session, record)
 
     # ---------------------------------------------------------------- 运行账
 

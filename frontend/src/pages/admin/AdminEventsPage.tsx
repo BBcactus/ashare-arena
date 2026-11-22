@@ -1,0 +1,1008 @@
+import { Fragment, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Check, ChevronDown, RotateCcw, Send, Trash2 } from "lucide-react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@/components/ui/command";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Pagination } from "@/components/ui/pagination";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  discardAdminDeadLetter,
+  getAdminEvent,
+  listAdminDeadLetters,
+  listAdminEvents,
+  publishAdminEvent,
+  replayAdminEvent,
+  requeueAdminDeadLetter,
+  type AdminDeadLetterRow,
+  type AdminEventDelivery,
+  type AdminEventQuery,
+  type AdminPublishEventInput,
+  type AdminWake,
+} from "@/lib/admin-api";
+import {
+  EVENT_TYPES,
+  MANUAL_PUBLISH_SEVERITIES,
+  eventSeverityLabel,
+} from "@/lib/event-catalog";
+import { formatTime } from "@/lib/format";
+import { cn } from "@/lib/utils";
+
+const STATUS_LABEL: Record<string, string> = {
+  queued: "排队",
+  claimed: "已认领",
+  running: "执行中",
+  done: "已投递",
+  coalesced: "已合并",
+  dead: "死信",
+  discarded: "已丢弃",
+};
+
+interface EventFilters {
+  types: string[];
+  severities: number[];
+  agent: string;
+  trace_id: string;
+  dedupe_key: string;
+  from: string;
+  to: string;
+}
+
+const EMPTY_FILTERS: EventFilters = {
+  types: [],
+  severities: [],
+  agent: "",
+  trace_id: "",
+  dedupe_key: "",
+  from: "",
+  to: "",
+};
+
+/** `datetime-local` 给的是本地墙上时间，转成后端要的 UTC ISO。 */
+function toIso(value: string): string | undefined {
+  return value ? new Date(value).toISOString() : undefined;
+}
+
+export function AdminEventsPage() {
+  const [tab, setTab] = useState<"events" | "dlq">("events");
+  const [publishing, setPublishing] = useState(false);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Tabs
+          value={tab}
+          onValueChange={(value) => setTab(value as "events" | "dlq")}
+        >
+          <TabsList>
+            <TabsTrigger value="events">事件</TabsTrigger>
+            <TabsTrigger value="dlq">死信</TabsTrigger>
+          </TabsList>
+        </Tabs>
+        <Button size="sm" onClick={() => setPublishing(true)}>
+          <Send className="mr-1.5 h-3.5 w-3.5" />
+          手动发事件
+        </Button>
+      </div>
+
+      {tab === "events" ? <EventsTab /> : <DeadLettersTab />}
+      <PublishDialog open={publishing} onOpenChange={setPublishing} />
+    </div>
+  );
+}
+
+/* ---------------------------------- 事件检索 --------------------------------- */
+
+function EventsTab() {
+  const [filters, setFilters] = useState<EventFilters>(EMPTY_FILTERS);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [expanded, setExpanded] = useState<number | null>(null);
+
+  const update = (patch: Partial<EventFilters>) => {
+    setFilters((prev) => ({ ...prev, ...patch }));
+    setPage(1);
+  };
+
+  const query: AdminEventQuery = {
+    types: filters.types.length > 0 ? filters.types : undefined,
+    severities: filters.severities.length > 0 ? filters.severities : undefined,
+    agent: filters.agent.trim() ? Number(filters.agent.trim()) : undefined,
+    trace_id: filters.trace_id.trim() || undefined,
+    dedupe_key: filters.dedupe_key.trim() || undefined,
+    from: toIso(filters.from),
+    to: toIso(filters.to),
+    page,
+    page_size: pageSize,
+  };
+
+  const events = useQuery({
+    queryKey: ["admin", "events", query],
+    queryFn: () => listAdminEvents(query),
+    placeholderData: (prev) => prev,
+  });
+
+  const filtered =
+    filters.types.length > 0 ||
+    filters.severities.length > 0 ||
+    filters.agent !== "" ||
+    filters.trace_id !== "" ||
+    filters.dedupe_key !== "" ||
+    filters.from !== "" ||
+    filters.to !== "";
+
+  const items = events.data?.items ?? [];
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <TypeFilter
+          value={filters.types}
+          onChange={(types) => update({ types })}
+        />
+        <SeverityFilter
+          value={filters.severities}
+          onChange={(severities) => update({ severities })}
+        />
+        <Input
+          className="h-8 w-24"
+          inputMode="numeric"
+          value={filters.agent}
+          placeholder="agent id"
+          aria-label="agent id"
+          onChange={(event) => update({ agent: event.target.value })}
+        />
+        <Input
+          className="h-8 w-44"
+          value={filters.trace_id}
+          placeholder="trace_id"
+          aria-label="trace_id"
+          onChange={(event) => update({ trace_id: event.target.value })}
+        />
+        <Input
+          className="h-8 w-44"
+          value={filters.dedupe_key}
+          placeholder="dedupe_key"
+          aria-label="dedupe_key"
+          onChange={(event) => update({ dedupe_key: event.target.value })}
+        />
+        <Input
+          className="h-8 w-44"
+          type="datetime-local"
+          value={filters.from}
+          aria-label="起始时间"
+          onChange={(event) => update({ from: event.target.value })}
+        />
+        <span className="text-xs text-muted-foreground">—</span>
+        <Input
+          className="h-8 w-44"
+          type="datetime-local"
+          value={filters.to}
+          aria-label="截止时间"
+          onChange={(event) => update({ to: event.target.value })}
+        />
+        {filtered ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setFilters(EMPTY_FILTERS);
+              setPage(1);
+            }}
+          >
+            重置
+          </Button>
+        ) : null}
+      </div>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm">
+            事件
+            {events.data ? (
+              <span className="ml-1.5 font-normal text-muted-foreground num">
+                {events.data.total}
+              </span>
+            ) : null}
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="p-0">
+          {events.isLoading ? (
+            <div className="p-4">
+              <Skeleton className="h-40 w-full" />
+            </div>
+          ) : events.error ? (
+            <p className="p-4 text-sm text-destructive">
+              {(events.error as Error).message}
+            </p>
+          ) : items.length === 0 ? (
+            <p className="p-4 text-sm text-muted-foreground">
+              {filtered ? "这组条件下没有事件" : "事件流还是空的"}
+            </p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>时间</TableHead>
+                  <TableHead>类型</TableHead>
+                  <TableHead>级别</TableHead>
+                  <TableHead>对象</TableHead>
+                  <TableHead>来源</TableHead>
+                  <TableHead>投递</TableHead>
+                  <TableHead className="w-8" />
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {items.map((row) => (
+                  <Fragment key={row.id}>
+                    <TableRow
+                      className="cursor-pointer"
+                      onClick={() =>
+                        setExpanded(expanded === row.id ? null : row.id)
+                      }
+                    >
+                      <TableCell className="whitespace-nowrap text-muted-foreground">
+                        {formatTime(row.created_at)}
+                      </TableCell>
+                      <TableCell className="text-sm">{row.type}</TableCell>
+                      <TableCell>
+                        <SeverityBadge severity={row.severity} />
+                      </TableCell>
+                      <TableCell className="text-sm text-muted-foreground">
+                        {row.subject_type} #{row.subject_id}
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {row.origin}
+                      </TableCell>
+                      <TableCell>
+                        <DeliveryBadges delivery={row.delivery} />
+                      </TableCell>
+                      <TableCell className="text-muted-foreground">
+                        <ChevronDown
+                          className={cn(
+                            "h-4 w-4 transition-transform",
+                            expanded === row.id && "rotate-180"
+                          )}
+                        />
+                      </TableCell>
+                    </TableRow>
+                    {expanded === row.id ? (
+                      <TableRow>
+                        <TableCell colSpan={7} className="bg-muted/40">
+                          <EventDetail eventId={row.id} />
+                        </TableCell>
+                      </TableRow>
+                    ) : null}
+                  </Fragment>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+          {events.data ? (
+            <div className="px-4 pb-3 pt-1">
+              <Pagination
+                pagination={{
+                  page: events.data.page,
+                  page_size: events.data.page_size,
+                  total: events.data.total,
+                  total_pages: events.data.total_pages,
+                }}
+                onChange={setPage}
+                onPageSizeChange={(size) => {
+                  setPageSize(size);
+                  setPage(1);
+                }}
+              />
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+function EventDetail({ eventId }: { eventId: number }) {
+  const queryClient = useQueryClient();
+  const [confirming, setConfirming] = useState(false);
+  const detail = useQuery({
+    queryKey: ["admin", "event", eventId],
+    queryFn: () => getAdminEvent(eventId),
+  });
+  const replay = useMutation({
+    mutationFn: () => replayAdminEvent(eventId),
+    onSuccess: () => {
+      setConfirming(false);
+      void queryClient.invalidateQueries({ queryKey: ["admin", "event", eventId] });
+      void queryClient.invalidateQueries({ queryKey: ["admin", "events"] });
+      void queryClient.invalidateQueries({ queryKey: ["admin", "dead-letters"] });
+    },
+  });
+
+  if (detail.isLoading) {
+    return <Skeleton className="h-24 w-full" />;
+  }
+  if (detail.error) {
+    return (
+      <p className="text-sm text-destructive">{(detail.error as Error).message}</p>
+    );
+  }
+  if (!detail.data) return null;
+
+  const { event, wakes, delivery } = detail.data;
+
+  return (
+    <div className="space-y-3 p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <DeliveryBadges delivery={delivery} showEmpty />
+        <span className="text-xs text-muted-foreground">
+          dedupe_key {event.dedupe_key}
+        </span>
+        <span className="text-xs text-muted-foreground">
+          trace {event.trace_id || "—"}
+        </span>
+        <Button
+          size="sm"
+          variant="outline"
+          className="ml-auto"
+          onClick={() => setConfirming(true)}
+        >
+          <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+          重放
+        </Button>
+      </div>
+
+      {wakes.length === 0 ? (
+        <p className="text-xs text-muted-foreground">没有 agent 订阅这条事件</p>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>agent</TableHead>
+              <TableHead>优先级</TableHead>
+              <TableHead>状态</TableHead>
+              <TableHead>重试</TableHead>
+              <TableHead>入队</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {wakes.map((wake) => (
+              <TableRow key={wake.id}>
+                <TableCell className="text-sm">#{wake.agent_id}</TableCell>
+                <TableCell className="text-sm">
+                  {eventSeverityLabel(wake.priority)}
+                </TableCell>
+                <TableCell>
+                  <StatusBadge status={wake.status} />
+                </TableCell>
+                <TableCell className="text-sm num">{wake.attempts}</TableCell>
+                <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                  {formatTime(wake.created_at)}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+
+      <pre className="max-h-64 overflow-auto rounded-md bg-background/60 p-2 text-[11px] leading-relaxed">
+        {JSON.stringify(event.payload ?? {}, null, 2)}
+      </pre>
+
+      <Dialog open={confirming} onOpenChange={setConfirming}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>重放事件 #{eventId}</DialogTitle>
+            <DialogDescription>
+              按当前订阅重新投递：已有唤醒项复位为排队（含已完成、死信），没有的新建。
+              不会新建事件，也不会改 payload。
+            </DialogDescription>
+          </DialogHeader>
+          {replay.error ? (
+            <p className="text-sm text-destructive">
+              {(replay.error as Error).message}
+            </p>
+          ) : replay.data ? (
+            <p className="text-sm text-muted-foreground">
+              新建 {replay.data.enqueued.length} · 复位{" "}
+              {replay.data.reset.length} · 跳过 {replay.data.skipped.length}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setConfirming(false)}>
+              取消
+            </Button>
+            <Button
+              disabled={replay.isPending}
+              onClick={() => replay.mutate()}
+            >
+              重放
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+/* ---------------------------------- 死信 ---------------------------------- */
+
+function DeadLettersTab() {
+  const queryClient = useQueryClient();
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [discarding, setDiscarding] = useState<AdminDeadLetterRow | null>(null);
+  const [reason, setReason] = useState("");
+
+  const deadLetters = useQuery({
+    queryKey: ["admin", "dead-letters", page, pageSize],
+    queryFn: () => listAdminDeadLetters(page, pageSize),
+    placeholderData: (prev) => prev,
+  });
+
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["admin", "dead-letters"] });
+    void queryClient.invalidateQueries({ queryKey: ["admin", "events"] });
+  };
+
+  const requeue = useMutation({
+    mutationFn: (wakeId: number) => requeueAdminDeadLetter(wakeId),
+    onSuccess: refresh,
+  });
+  const discard = useMutation({
+    mutationFn: (wakeId: number) => discardAdminDeadLetter(wakeId, reason.trim()),
+    onSuccess: () => {
+      setDiscarding(null);
+      setReason("");
+      refresh();
+    },
+  });
+
+  const items = deadLetters.data?.items ?? [];
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm">
+          死信
+          {deadLetters.data ? (
+            <span className="ml-1.5 font-normal text-muted-foreground num">
+              {deadLetters.data.total}
+            </span>
+          ) : null}
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="p-0">
+        {deadLetters.isLoading ? (
+          <div className="p-4">
+            <Skeleton className="h-40 w-full" />
+          </div>
+        ) : deadLetters.error ? (
+          <p className="p-4 text-sm text-destructive">
+            {(deadLetters.error as Error).message}
+          </p>
+        ) : items.length === 0 ? (
+          <p className="p-4 text-sm text-muted-foreground">没有死信</p>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>重试</TableHead>
+                <TableHead>agent</TableHead>
+                <TableHead>事件</TableHead>
+                <TableHead>级别</TableHead>
+                <TableHead>入队</TableHead>
+                <TableHead className="w-40" />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {items.map((row) => (
+                <TableRow key={row.id}>
+                  <TableCell className="text-sm num">{row.attempts}</TableCell>
+                  <TableCell className="text-sm">#{row.agent_id}</TableCell>
+                  <TableCell className="text-sm">
+                    {row.event.type}
+                    <span className="text-muted-foreground">
+                      {" "}
+                      · {row.event.subject_type} #{row.event.subject_id}
+                    </span>
+                  </TableCell>
+                  <TableCell>
+                    <SeverityBadge severity={row.event.severity} />
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                    {formatTime(row.created_at)}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={requeue.isPending}
+                      onClick={() => requeue.mutate(row.id)}
+                    >
+                      <RotateCcw className="mr-1 h-3.5 w-3.5" />
+                      重投
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-destructive"
+                      onClick={() => {
+                        setDiscarding(row);
+                        setReason("");
+                      }}
+                    >
+                      <Trash2 className="mr-1 h-3.5 w-3.5" />
+                      丢弃
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+        {deadLetters.data ? (
+          <div className="px-4 pb-3 pt-1">
+            <Pagination
+              pagination={{
+                page: deadLetters.data.page,
+                page_size: deadLetters.data.page_size,
+                total: deadLetters.data.total,
+                total_pages: deadLetters.data.total_pages,
+              }}
+              onChange={setPage}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setPage(1);
+              }}
+            />
+          </div>
+        ) : null}
+      </CardContent>
+
+      <Dialog
+        open={discarding !== null}
+        onOpenChange={(open) => {
+          if (!open) setDiscarding(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>丢弃死信 #{discarding?.id}</DialogTitle>
+            <DialogDescription>
+              agent #{discarding?.agent_id} 不会再收到 {discarding?.event.type}。
+              事件本身保留在事件流里，只是这条投递记录不再重投。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <Label htmlFor="discard-reason">原因</Label>
+            <Textarea
+              id="discard-reason"
+              rows={3}
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+            />
+          </div>
+          {discard.error ? (
+            <p className="text-sm text-destructive">
+              {(discard.error as Error).message}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setDiscarding(null)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={discard.isPending || reason.trim() === ""}
+              onClick={() => discarding && discard.mutate(discarding.id)}
+            >
+              丢弃
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </Card>
+  );
+}
+
+/* -------------------------------- 手动发事件 -------------------------------- */
+
+function PublishDialog({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const queryClient = useQueryClient();
+  const [type, setType] = useState("human.directive");
+  const [severity, setSeverity] = useState(0);
+  const [subjectType, setSubjectType] = useState("agent");
+  const [subjectId, setSubjectId] = useState("");
+  const [payload, setPayload] = useState("{}");
+  const [dedupeKey, setDedupeKey] = useState("");
+  const [confirming, setConfirming] = useState(false);
+
+  const payloadError = useMemo(() => {
+    try {
+      const parsed = JSON.parse(payload || "{}");
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return "payload 必须是 JSON 对象";
+      }
+      return null;
+    } catch {
+      return "payload 不是合法 JSON";
+    }
+  }, [payload]);
+
+  const publish = useMutation({
+    mutationFn: (input: AdminPublishEventInput) => publishAdminEvent(input),
+    onSuccess: () => {
+      setConfirming(false);
+      onOpenChange(false);
+      setSubjectId("");
+      setPayload("{}");
+      setDedupeKey("");
+      void queryClient.invalidateQueries({ queryKey: ["admin", "events"] });
+      void queryClient.invalidateQueries({ queryKey: ["admin", "dead-letters"] });
+    },
+  });
+
+  const input: AdminPublishEventInput = {
+    type,
+    severity,
+    subject_type: subjectType.trim(),
+    subject_id: subjectId.trim(),
+    payload: payloadError ? {} : JSON.parse(payload || "{}"),
+    dedupe_key: dedupeKey.trim() || undefined,
+  };
+  const ready = !payloadError && input.subject_type !== "" && input.subject_id !== "";
+
+  return (
+    <>
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>手动发事件</DialogTitle>
+            <DialogDescription>
+              以 admin 身份发布，来源记为 admin:&lt;你的 id&gt;；订阅命中与预算照常生效。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="col-span-2 space-y-1.5">
+              <Label htmlFor="publish-type">类型</Label>
+              <Input
+                id="publish-type"
+                value={type}
+                list="publish-event-types"
+                onChange={(event) => setType(event.target.value.trim())}
+              />
+              <datalist id="publish-event-types">
+                {EVENT_TYPES.map((item) => (
+                  <option key={item.type} value={item.type} />
+                ))}
+              </datalist>
+            </div>
+            <div className="space-y-1.5">
+              <Label>级别</Label>
+              <div className="flex items-center gap-1">
+                {MANUAL_PUBLISH_SEVERITIES.map((value) => (
+                  <Button
+                    key={value}
+                    size="sm"
+                    variant={severity === value ? "secondary" : "ghost"}
+                    onClick={() => setSeverity(value)}
+                  >
+                    {eventSeverityLabel(value)}
+                  </Button>
+                ))}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="publish-dedupe">dedupe_key</Label>
+              <Input
+                id="publish-dedupe"
+                value={dedupeKey}
+                placeholder="留空自动生成"
+                onChange={(event) => setDedupeKey(event.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="publish-subject-type">subject_type</Label>
+              <Input
+                id="publish-subject-type"
+                value={subjectType}
+                onChange={(event) => setSubjectType(event.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="publish-subject-id">subject_id</Label>
+              <Input
+                id="publish-subject-id"
+                value={subjectId}
+                onChange={(event) => setSubjectId(event.target.value)}
+              />
+            </div>
+            <div className="col-span-2 space-y-1.5">
+              <Label htmlFor="publish-payload">payload</Label>
+              <Textarea
+                id="publish-payload"
+                rows={5}
+                className="font-mono text-xs"
+                value={payload}
+                onChange={(event) => setPayload(event.target.value)}
+              />
+              {payloadError ? (
+                <p className="text-xs text-destructive">{payloadError}</p>
+              ) : null}
+            </div>
+          </div>
+          {publish.error ? (
+            <p className="text-sm text-destructive">
+              {(publish.error as Error).message}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button disabled={!ready} onClick={() => setConfirming(true)}>
+              发布
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={confirming} onOpenChange={setConfirming}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              以 {eventSeverityLabel(severity)} 发布 {type}
+            </DialogTitle>
+            <DialogDescription>
+              会立刻唤醒订阅该类型的 agent（P0 不受预算裁剪）。
+            </DialogDescription>
+          </DialogHeader>
+          <pre className="max-h-48 overflow-auto rounded-md bg-muted/60 p-2 text-[11px] leading-relaxed">
+            {JSON.stringify(
+              {
+                type,
+                severity,
+                subject: `${input.subject_type} #${input.subject_id}`,
+                dedupe_key: input.dedupe_key ?? null,
+                payload: input.payload,
+              },
+              null,
+              2
+            )}
+          </pre>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setConfirming(false)}>
+              返回
+            </Button>
+            <Button
+              disabled={publish.isPending}
+              onClick={() => publish.mutate(input)}
+            >
+              确认发布
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
+
+/* ---------------------------------- 小组件 ---------------------------------- */
+
+function SeverityBadge({ severity }: { severity: number }) {
+  const variant =
+    severity === 0 ? "destructive" : severity === 1 ? "secondary" : "outline";
+  return (
+    <Badge variant={variant} className="text-[10px] font-normal">
+      {eventSeverityLabel(severity)}
+    </Badge>
+  );
+}
+
+function StatusBadge({ status }: { status: string }) {
+  const ok = status === "done" || status === "queued" || status === "running";
+  return (
+    <Badge
+      variant={status === "dead" ? "destructive" : "outline"}
+      className={cn("text-[10px] font-normal", !ok && "text-muted-foreground")}
+    >
+      {STATUS_LABEL[status] ?? status}
+    </Badge>
+  );
+}
+
+function DeliveryBadges({
+  delivery,
+  showEmpty = false,
+}: {
+  delivery: AdminEventDelivery;
+  showEmpty?: boolean;
+}) {
+  if (delivery.total === 0) {
+    return (
+      <span className="text-xs text-muted-foreground">{showEmpty ? "未订阅" : "—"}</span>
+    );
+  }
+  return (
+    <span className="flex flex-wrap items-center gap-1">
+      {delivery.pending > 0 ? (
+        <Badge variant="secondary" className="text-[10px] font-normal num">
+          待 {delivery.pending}
+        </Badge>
+      ) : null}
+      {delivery.delivered > 0 ? (
+        <Badge variant="outline" className="text-[10px] font-normal num">
+          投 {delivery.delivered}
+        </Badge>
+      ) : null}
+      {delivery.failed > 0 ? (
+        <Badge variant="destructive" className="text-[10px] font-normal num">
+          死 {delivery.failed}
+        </Badge>
+      ) : null}
+      {delivery.discarded > 0 ? (
+        <Badge variant="outline" className="text-[10px] font-normal num text-muted-foreground">
+          弃 {delivery.discarded}
+        </Badge>
+      ) : null}
+      {delivery.unknown > 0 ? (
+        <Badge variant="outline" className="text-[10px] font-normal num text-destructive">
+          ? {delivery.unknown}
+        </Badge>
+      ) : null}
+    </span>
+  );
+}
+
+function TypeFilter({
+  value,
+  onChange,
+}: {
+  value: string[];
+  onChange: (types: string[]) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const groups = useMemo(() => {
+    const map = new Map<string, typeof EVENT_TYPES>();
+    for (const item of EVENT_TYPES) {
+      const bucket = map.get(item.group) ?? [];
+      bucket.push(item);
+      map.set(item.group, bucket);
+    }
+    return [...map.entries()];
+  }, []);
+
+  const toggle = (type: string) => {
+    onChange(
+      value.includes(type) ? value.filter((item) => item !== type) : [...value, type]
+    );
+  };
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button size="sm" variant="outline">
+          {value.length === 0 ? "全部类型" : `类型 · ${value.length}`}
+          <ChevronDown className="ml-1 h-3.5 w-3.5" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent className="w-64 p-0" align="start">
+        <Command>
+          <CommandInput placeholder="搜索事件类型" />
+          <CommandList>
+            <CommandEmpty>没有匹配的类型</CommandEmpty>
+            {groups.map(([group, options]) => (
+              <CommandGroup key={group} heading={group}>
+                {options.map((option) => (
+                  <CommandItem
+                    key={option.type}
+                    value={option.type}
+                    onSelect={() => toggle(option.type)}
+                  >
+                    <Check
+                      className={cn(
+                        "mr-2 h-3.5 w-3.5",
+                        value.includes(option.type) ? "opacity-100" : "opacity-0"
+                      )}
+                    />
+                    <span className="flex-1 text-xs">{option.type}</span>
+                    <span className="text-[10px] text-muted-foreground">
+                      {eventSeverityLabel(option.severity)}
+                    </span>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            ))}
+          </CommandList>
+        </Command>
+        {value.length > 0 ? (
+          <div className="border-t p-2">
+            <Button size="sm" variant="ghost" onClick={() => onChange([])}>
+              清空
+            </Button>
+          </div>
+        ) : null}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function SeverityFilter({
+  value,
+  onChange,
+}: {
+  value: number[];
+  onChange: (severities: number[]) => void;
+}) {
+  const toggle = (severity: number) => {
+    onChange(
+      value.includes(severity)
+        ? value.filter((item) => item !== severity)
+        : [...value, severity]
+    );
+  };
+  return (
+    <div className="flex items-center gap-1">
+      {[0, 1, 2].map((severity) => (
+        <Button
+          key={severity}
+          size="sm"
+          variant={value.includes(severity) ? "secondary" : "ghost"}
+          onClick={() => toggle(severity)}
+        >
+          {eventSeverityLabel(severity)}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+/** 唤醒项状态直接显示中文；死信页复用它。 */
+export function WakeStatusLabel({ wake }: { wake: AdminWake }) {
+  return <StatusBadge status={wake.status} />;
+}

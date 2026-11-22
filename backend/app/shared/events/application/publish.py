@@ -12,25 +12,28 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
-from typing import Any
 
 from app.shared.events.domain.catalog import (
     SCHEDULE_TYPES,
     is_registered,
-    match_type,
     severity_of,
+)
+from app.shared.events.domain.matching import (
+    REFLOW_GUARD_SECONDS,
+    MatchOutcome,
+    match_subscription,
 )
 from app.shared.events.domain.models import (
     NewEvent,
     PublishReceipt,
-    WakePolicyRecord,
 )
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.time import CN_TZ, now_utc
 
-# 回灌防护窗口（`security.md` §四：agent 自激）
-REFLOW_GUARD_SECONDS = 60
+# 回灌防护窗口在 `domain/matching.py`（重放共用同一口径），这里保留可导入的名字。
+__all__ = ["DEFAULT_MAX_WAKES_PER_DAY", "REFLOW_GUARD_SECONDS", "PublishEvent"]
+
 # 默认每日唤醒预算（`agent-cycle-and-arena.md` §5 注意力预算）
 DEFAULT_MAX_WAKES_PER_DAY = 100
 
@@ -39,51 +42,6 @@ def _day_start(moment: datetime) -> datetime:
     """当日 00:00（上海），用于统计每日预算。"""
     local = moment.astimezone(CN_TZ)
     return datetime.combine(local.date(), time.min, tzinfo=CN_TZ)
-
-
-def _where_matches(payload: dict[str, Any], where: dict[str, Any]) -> bool:
-    """`where` 过滤：支持等值、`{"in": [...]}`、`{"gte"/"lte"/"gt"/"lt": 值}`。"""
-    for key, expected in where.items():
-        actual = payload.get(key)
-        if isinstance(expected, dict):
-            if "in" in expected and actual not in expected["in"]:
-                return False
-            for op, bound in expected.items():
-                if op == "in":
-                    continue
-                try:
-                    if op == "gte" and not actual >= bound:  # type: ignore[operator]
-                        return False
-                    if op == "lte" and not actual <= bound:  # type: ignore[operator]
-                        return False
-                    if op == "gt" and not actual > bound:  # type: ignore[operator]
-                        return False
-                    if op == "lt" and not actual < bound:  # type: ignore[operator]
-                        return False
-                except TypeError:
-                    return False
-            continue
-        if actual != expected:
-            return False
-    return True
-
-
-def _targeted_away(payload: dict[str, Any], agent_id: int) -> bool:
-    """payload 带 `target_agent_id` 时是定向事件，只投给指定 agent。"""
-    target = payload.get("target_agent_id")
-    if target is None:
-        return False
-    try:
-        return int(target) != int(agent_id)
-    except (TypeError, ValueError):
-        return False
-
-
-def _is_reflow(policy: WakePolicyRecord, event, now: datetime) -> bool:
-    """agent 自己发的事件 60 秒内不回灌给同一 agent。"""
-    if event.origin != f"agent:{policy.agent_id}":
-        return False
-    return (now - event.created_at).total_seconds() < REFLOW_GUARD_SECONDS
 
 
 @dataclass(slots=True)
@@ -135,14 +93,11 @@ class PublishEvent:
         woken: list[int] = []
         skipped: list[int] = []
         for policy in policies:
-            if not any(match_type(pattern, record.type) for pattern in policy.subscribe_on):
+            outcome = match_subscription(policy, record, now=now)
+            if outcome is MatchOutcome.UNSUBSCRIBED or outcome is MatchOutcome.TARGETED_AWAY:
                 continue
-            if policy.subscribe_where and not _where_matches(record.payload, policy.subscribe_where):
-                continue
-            # 定向投递：payload.target_agent_id 存在时只唤醒该 agent（如 human.directive）
-            if _targeted_away(record.payload, policy.agent_id):
-                continue
-            if _is_reflow(policy, record, now):
+            # 回灌防护：agent 自己刚发的事件不回灌给它自己
+            if outcome is MatchOutcome.REFLOW:
                 skipped.append(policy.agent_id)
                 continue
             # 预算裁剪：P0 永远投递，P1/P2 超预算丢弃

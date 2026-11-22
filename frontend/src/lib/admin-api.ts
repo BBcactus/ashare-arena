@@ -957,3 +957,183 @@ export function runAdminDatasource(id: string) {
     `/admin/datasources/${encodeURIComponent(id)}/run`
   );
 }
+
+/* ---------------- 事件管理（/admin/events，admin-console.md §3.6） ---------------- */
+
+/** 投递三档：pending=queued/claimed/running、delivered=done/coalesced、failed=dead。 */
+export interface AdminEventDelivery {
+  pending: number;
+  delivered: number;
+  failed: number;
+  /** 被人工丢弃的死信（dead → discarded），不计入 failed。 */
+  discarded: number;
+  /** 后端没见过的状态——出现非 0 说明状态机加了新态而前端还没跟上。 */
+  unknown: number;
+  total: number;
+}
+
+export interface AdminEventRow {
+  id: number;
+  type: string;
+  severity: number;
+  subject_type: string;
+  subject_id: string;
+  dedupe_key: string;
+  origin: string;
+  trace_id: string;
+  as_of: string;
+  created_at: string;
+  delivery: AdminEventDelivery;
+  /** 仅详情端点返回；列表不返回，避免整页 payload。 */
+  payload?: Record<string, unknown>;
+}
+
+/** 一条事件的唤醒项（`wake_queue` 行）。 */
+export interface AdminWake {
+  id: number;
+  agent_id: number;
+  event_id: number;
+  priority: number;
+  status: string;
+  attempts: number;
+  run_after: string | null;
+  claimed_at: string | null;
+  created_at: string;
+}
+
+export interface AdminEventDetail {
+  event: AdminEventRow;
+  wakes: AdminWake[];
+  delivery: AdminEventDelivery;
+}
+
+export interface AdminEventPage {
+  total: number;
+  items: AdminEventRow[];
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface AdminEventQuery {
+  types?: string[];
+  severities?: number[];
+  agent?: number;
+  trace_id?: string;
+  dedupe_key?: string;
+  /** ISO 时间；不带时区按上海墙上时间解析（后端 `to_utc` 口径）。 */
+  from?: string;
+  to?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export function listAdminEvents(query: AdminEventQuery = {}) {
+  const search = new URLSearchParams();
+  // type / severity 是可多选维度：URLSearchParams.set 会覆盖，必须 append
+  for (const type of query.types ?? []) search.append("type", type);
+  for (const severity of query.severities ?? []) {
+    search.append("severity", String(severity));
+  }
+  if (query.agent) search.set("agent", String(query.agent));
+  if (query.trace_id) search.set("trace_id", query.trace_id);
+  if (query.dedupe_key) search.set("dedupe_key", query.dedupe_key);
+  if (query.from) search.set("from", query.from);
+  if (query.to) search.set("to", query.to);
+  if (query.page) search.set("page", String(query.page));
+  if (query.page_size) search.set("page_size", String(query.page_size));
+  return adminRequest<AdminEventPage>("GET", `/admin/events?${search.toString()}`);
+}
+
+export function getAdminEvent(id: number) {
+  return adminRequest<AdminEventDetail>("GET", `/admin/events/${id}`);
+}
+
+export interface AdminReplayResult {
+  event_id: number;
+  /** 本次新建唤醒项的 agent。 */
+  enqueued: number[];
+  /** 既有唤醒项被复位为 queued 的 agent（含此前 done / dead / discarded）。 */
+  reset: number[];
+  skipped: { agent_id: number; reason: string }[];
+}
+
+export function replayAdminEvent(id: number) {
+  return adminRequest<AdminReplayResult>(
+    "POST",
+    `/admin/events/${id}/replay`
+  );
+}
+
+/** 死信行：唤醒项 + 关联事件摘要（列表只看摘要，点开走事件详情）。 */
+export interface AdminDeadLetterRow extends AdminWake {
+  event: {
+    type: string;
+    subject_type: string;
+    subject_id: string;
+    severity: number;
+    origin: string;
+    trace_id: string;
+    created_at: string;
+  };
+}
+
+export interface AdminDeadLetterPage {
+  total: number;
+  items: AdminDeadLetterRow[];
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export function listAdminDeadLetters(page = 1, pageSize = 50) {
+  const search = new URLSearchParams({
+    page: String(page),
+    page_size: String(pageSize),
+  });
+  return adminRequest<AdminDeadLetterPage>(
+    "GET",
+    `/admin/events/dead-letters?${search.toString()}`
+  );
+}
+
+export function requeueAdminDeadLetter(wakeId: number) {
+  return adminRequest<AdminWake>(
+    "POST",
+    `/admin/events/dead-letters/${wakeId}/requeue`
+  );
+}
+
+export function discardAdminDeadLetter(wakeId: number, reason: string) {
+  return adminRequest<AdminWake & { reason: string }>(
+    "POST",
+    `/admin/events/dead-letters/${wakeId}/discard`,
+    { reason }
+  );
+}
+
+export interface AdminPublishEventInput {
+  type: string;
+  subject_type: string;
+  subject_id: string;
+  payload?: Record<string, unknown>;
+  dedupe_key?: string;
+  /** 只接受 0（P0）/ 1（P1）：P2 是合并级噪音，后端直接拒。 */
+  severity: number;
+  trace_id?: string;
+}
+
+export interface AdminPublishEventResult {
+  event: AdminEventRow;
+  created: boolean;
+  woken_agents: number[];
+  skipped_agents: number[];
+}
+
+export function publishAdminEvent(input: AdminPublishEventInput) {
+  return adminRequest<AdminPublishEventResult>(
+    "POST",
+    "/admin/events/publish",
+    input
+  );
+}

@@ -234,9 +234,18 @@ POST /api/v1/admin/auth/login  {username, password}
 | 重放 | `POST /admin/events/{id}/replay` → 重新入队，**沿用原 dedupe_key 幂等**，写审计 |
 | 死信队列 | DLQ 列表 / 重投 / 标记丢弃（丢弃必须 reason） |
 | 手动发事件 | 仅 P0/P1，schema 校验 + 二次确认；`origin=admin:<id>`，60s 内不回灌给同 agent（防自激） |
-| 订阅查看 | 各 agent 的 wake_policy 只读，修改跳转 Agent 详情 |
+| 订阅查看 | 各 agent 的 wake_policy 只读，修改跳转 Agent 详情 ❌ 下一片 |
 
 - **事件 payload 只当数据不当指令**（`security.md` §六），后台渲染一律转义。
+
+> **已落地（2026-11-22，基础版）**：`/admin/events` 页面 + `GET/POST /api/v1/admin/events*`（`backend/app/shared/events/domain/admin.py` 口径、`domain/matching.py` 匹配规则、`application/admin.py` 六个用例、`api/admin_events_routes.py`、`frontend/src/pages/admin/AdminEventsPage.tsx`）。**不新增权限点、不新增迁移、不新增事件类型**。
+>
+> - **重放不走 `PublishEvent`，但复用它的匹配规则**：`PublishEvent` 在 `dedupe_key` 命中时会提前返回（幂等语义），而重放恰恰要绕开那条路——对既有事件重新匹配、复位/新建唤醒项。所以把 `match_type` + `where` + 定向 `target_agent_id` + 回灌防护抽到 `domain/matching.py`，发布与重放共用一份算法；重放**不套每日预算与合并**（人的显式决定不该被预算裁掉，也不该被同类事件合并掉），但保留 60s 回灌防护——它是安全边界，不是礼貌。
+> - **投递三档的判定在 domain**：`pending = queued/claimed/running`、`delivered = done/coalesced`、`failed = dead`，另加 `discarded`；**没见过的状态落 `unknown` 而不是硬塞进三档**——把未知状态算成 pending，会让后台在真出事时看起来一切正常。丢弃是**状态迁移**（dead → `discarded`，`wake_queue.status` 是 TEXT，无迁移），事件与唤醒项都不删行。
+> - **DLQ 丢弃端点不在 §四原表里**：原表只列了列表与重投，§3.6 却要求「标记丢弃且必须 reason」。丢弃必须落审计（`event.dlq_discard`，reason 进 detail），否则「这条为什么没投」无从回答；权限复用 `event:dlq:write`（丢弃与重投同属「对死信做决定」）。
+> - **agent 过滤走 `wake_queue` 而不是事件 subject**：`agent` 问的是「投给谁了」，用 `event.id IN (SELECT event_id FROM wake_queue WHERE agent_id=?)` 子查询实现，不对 `event` 做 join（join 会让一条事件按唤醒项数重复出现）。
+> - **手动发事件只放行 P0/P1**：P2 是「合并后再唤醒」的噪音级事件，人工制造它没有意义；`body.origin` 被忽略并强制 `admin:{admin_user.id}`，否则后台事件能冒充 `rule` / `agent:{id}`，回灌防护与审计口径同时失真。发布后仍走 `PublishEvent` 的类型注册 / 预算 / 合并 / 回灌全流程。
+> - **未做**：订阅查看（`wake_policy` 只读列表，跳 Agent 详情）留到下一片。
 
 ### 3.7 审计日志（audit）
 
@@ -370,12 +379,19 @@ POST /api/v1/admin/auth/login  {username, password}
 
 | 方法 | 路径 | 权限 |
 |---|---|---|
-| GET | `/admin/events?type=&severity=&agent=&trace_id=&from=&to=` | `event:stream:read` |
+| GET | `/admin/events?type=&severity=&agent=&trace_id=&dedupe_key=&from=&to=&page=&page_size=` | `event:stream:read` |
 | GET | `/admin/events/{id}` | `event:stream:read` |
 | POST | `/admin/events/{id}/replay` | `event:stream:replay` |
-| GET | `/admin/events/dead-letters` | `event:stream:read` |
+| GET | `/admin/events/dead-letters?page=&page_size=` | `event:stream:read` |
 | POST | `/admin/events/dead-letters/{id}/requeue` | `event:dlq:write` |
+| POST | `/admin/events/dead-letters/{id}/discard` | `event:dlq:write` |
 | POST | `/admin/events/publish` | `event:stream:replay` |
+
+**事件权限的口径（2026-11-22 定）**：三个点位 `event:stream:read` / `event:stream:replay` / `event:dlq:write` 全部复用迁移 `20261120_b7c1d2e3f4a5_admin_auth` 已种子的授权，**不新增权限点、不新增迁移**。
+
+- 手动发事件用 `event:stream:replay`：它和重放是同一件事——「以人的身份让某个事件再发生一次」，只是来源从既有事件换成人工填的表单。给它单独开 `event:stream:write` 会把「重放」与「手工发」拆成两个词，而它们的风险面完全一样（都会唤醒 agent、都会落审计）。
+- 丢弃死信用 `event:dlq:write`：重投与丢弃都是「对死信做决定」，拆成两个点位没有语义价值。
+- 过滤值是**枚举**：`severity` 只收 0/1/2、`type` 只收 `event-catalog.md` 已注册的类型，非法值返回 **400**（`event.invalid_filter`）而不是 200 空列表——拼错一个字母就悄悄查出空，是事件检索最坏的失败模式。`from`/`to` 收 ISO；不带时区的按上海墙上时间换算 UTC（`time-semantics.md`）。
 
 ### 任务
 

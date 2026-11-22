@@ -57,6 +57,7 @@ from app.marketdata.infrastructure.quote_snapshot_repository import (
 )
 from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+from app.shared.events.api.admin_events_routes import router as admin_events_router
 from app.shared.events.api.routes import router as events_router
 from app.shared.events.application.wake import (
     WAKE_TIMEOUT_SECONDS,
@@ -379,6 +380,8 @@ app.include_router(admin_audit_router)
 app.include_router(admin_config_router)
 # 后台数据接口（端点清单 + 采集开关/间隔 + 探活/手动触发 + 健康看板），见 docs/admin-console.md §3.5
 app.include_router(admin_datasource_router)
+# 后台事件管理（检索/详情/重放/死信/手动发 P0P1），见 docs/admin-console.md §3.6
+app.include_router(admin_events_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
 app.mount("/mcp", mcp_app)
 
