@@ -91,6 +91,7 @@ from app.strategy.api.routes import router as strategy_router
 from app.strategy.infrastructure.seed import seed_presets
 from app.system.api.admin_audit_routes import router as admin_audit_router
 from app.system.api.admin_config_routes import router as admin_config_router
+from app.system.api.admin_data_health_routes import router as admin_data_health_router
 from app.system.api.admin_datasource_routes import router as admin_datasource_router
 from app.system.api.admin_tasks_routes import router as admin_tasks_router
 from app.system.api.routes import router as system_router
@@ -471,6 +472,8 @@ app.include_router(admin_audit_router)
 app.include_router(admin_config_router)
 # 后台数据接口（端点清单 + 采集开关/间隔 + 探活/手动触发 + 健康看板），见 docs/admin-console.md §3.5
 app.include_router(admin_datasource_router)
+# 后台数据健康看板（表新鲜度/完整性/孤儿，只读），见 docs/admin-console.md 数据健康
+app.include_router(admin_data_health_router)
 # 后台事件管理（检索/详情/重放/死信/手动发 P0P1），见 docs/admin-console.md §3.6
 app.include_router(admin_events_router)
 # 后台任务管理（任务列表 + 立即执行/暂停恢复 + 执行历史），见 docs/admin-console.md §3.8

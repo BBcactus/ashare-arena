@@ -1919,3 +1919,49 @@ export function sendAdminTestNotification(input: AdminTestNotificationInput = {}
     { kind: "test", ...input }
   );
 }
+
+/* ---------------- 数据健康看板（/admin/data-health） ---------------- */
+
+/** `system/domain/data_health.py` 的 `DataHealthStatus`。 */
+export type AdminDataHealthStatus = "ok" | "stale" | "empty" | "dirty" | "incomplete";
+export type AdminDataHealthSeverity = "ok" | "warn" | "fail";
+
+export interface AdminDataHealthTable {
+  table: string;
+  date_column: string;
+  /** 该表总行数（不是最新一天的行数）。 */
+  rows: number;
+  /** 业务日期列的 MAX；ISO `YYYY-MM-DD`，空表为 null。 */
+  latest: string | null;
+  /** 最近交易日，ISO `YYYY-MM-DD`。 */
+  expected: string | null;
+  /** 落后几个交易日（不是自然日）。 */
+  lag_days: number | null;
+  status: AdminDataHealthStatus;
+}
+
+export interface AdminDataHealthAnomaly {
+  severity: AdminDataHealthSeverity;
+  message: string;
+}
+
+export interface AdminDataHealthReport {
+  as_of: string;
+  latest_trade_date: string;
+  /** 按表统计：23 张表里多少张正常 / 告警 / 异常。 */
+  summary: Record<AdminDataHealthSeverity, number>;
+  tables: AdminDataHealthTable[];
+  /** 五条孤儿检查的计数。 */
+  orphans: Record<string, number>;
+  /** 人话异常，后端已按 fail > warn 排好序。 */
+  anomalies: AdminDataHealthAnomaly[];
+}
+
+export function getAdminDataHealth() {
+  return adminRequest<AdminDataHealthReport>("GET", "/admin/data-health");
+}
+
+/** 只要表数组（目前前端用整份报告，保留给只刷表格的场景）。 */
+export function getAdminDataHealthTables() {
+  return adminRequest<AdminDataHealthTable[]>("GET", "/admin/data-health/tables");
+}

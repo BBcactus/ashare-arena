@@ -1,0 +1,310 @@
+"""`DataHealthStorePort` 的 SQL 实现：只按表名/列名拼查询。
+
+刻意不 import 各域 ORM：23 张表分属 marketdata / analysis / identity / shared，
+把它们的模型焊进来会让迁移顺序变成 import 顺序的隐式依赖。这里只声明需要读的
+列与类型，SQL 在真正查询时才失败。
+
+`table_stats_statement` 是纯函数（`UNION ALL` 一把查完 23 张表，避免 23 次往返），
+测试可以拿同一批 statement 在 SQLite 上跑。
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+from decimal import Decimal
+
+from sqlalchemy import (
+    Date,
+    DateTime,
+    Select,
+    String,
+    column,
+    exists,
+    func,
+    literal,
+    select,
+    table,
+    type_coerce,
+    union_all,
+)
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.selectable import TableClause
+
+from app.shared.kernel.time import CN_TZ
+from app.system.domain.data_health import (
+    TABLE_SPECS,
+    OrphanAccountRef,
+    TableSpec,
+    TableStat,
+)
+
+#: 表名 -> 日期列类型。日期列必须带类型，SQLite / PostgreSQL 才会把参数和结果
+#: 都当日期处理（`column()` 默认 NullType 会把 date 直接丢给驱动）。
+_DATE_COLUMNS = {
+    spec.table: spec.date_column for spec in TABLE_SPECS if spec.date_column == "trade_date"
+}
+
+
+def health_table(name: str, *columns: str) -> TableClause:
+    """按已知日期列类型拼一张轻量 `Table`（不映射 ORM）。"""
+    date_column = _DATE_COLUMNS.get(name)
+    mapped = []
+    for column_name in columns:
+        if column_name == date_column:
+            mapped.append(column(column_name, Date()))
+        elif column_name == "ingested_at":
+            mapped.append(column(column_name, DateTime(timezone=True)))
+        else:
+            mapped.append(column(column_name))
+    return table(name, *mapped)
+
+
+def table_stats_statement(specs: Sequence[TableSpec] = TABLE_SPECS) -> Select:
+    """每张表一行：`table_name / rows / latest`，`UNION ALL` 一次往返。"""
+    parts = []
+    for spec in specs:
+        target = health_table(spec.table, spec.date_column)
+        parts.append(
+            select(
+                literal(spec.table).label("table_name"),
+                func.count().label("rows"),
+                type_coerce(func.max(target.c[spec.date_column]), String).label(
+                    "latest"
+                ),
+            ).select_from(target)
+        )
+    return union_all(*parts)
+
+
+def count_on_statement(spec: TableSpec, day: date) -> Select:
+    target = health_table(spec.table, spec.date_column)
+    column_ = target.c[spec.date_column]
+    return select(func.count()).select_from(target).where(column_ == day)
+
+
+def recent_counts_statement(
+    table_name: str, date_column: str, days: Sequence[date]
+) -> Select:
+    target = health_table(table_name, date_column)
+    column_ = target.c[date_column]
+    return (
+        select(column_.label("day"), func.count().label("rows"))
+        .select_from(target)
+        .where(column_.in_(tuple(days)))
+        .group_by(column_)
+    )
+
+
+def count_rows_statement(table_name: str, key_column: str) -> Select:
+    target = health_table(table_name, key_column)
+    return select(func.count()).select_from(target)
+
+
+# ---------------------------------------------------------------------------
+# 孤儿：全部 NOT EXISTS。`LEFT JOIN ... IS NULL` 在子表有重复行时会重复计数。
+# ---------------------------------------------------------------------------
+
+_PRINCIPAL = health_table("principal", "id")
+_USER_ACCOUNT = health_table("user_account", "principal_id")
+_AGENT = health_table("agent", "id", "principal_id")
+_CAPITAL_ACCOUNT = health_table("capital_account", "id", "principal_id", "cash")
+_USER_CAPITAL = health_table("user_capital", "id", "principal_id")
+_WAKE_POLICY = health_table("wake_policy", "agent_id")
+_OMS_POSITION = health_table("oms_position", "code")
+_SECURITIES = health_table("securities", "code")
+
+_PRINCIPAL_REFERENCED = (
+    exists(
+        select(literal(1))
+        .select_from(_USER_ACCOUNT)
+        .where(_USER_ACCOUNT.c.principal_id == _PRINCIPAL.c.id)
+    )
+    | exists(
+        select(literal(1))
+        .select_from(_AGENT)
+        .where(_AGENT.c.principal_id == _PRINCIPAL.c.id)
+    )
+)
+_CAPITAL_ACCOUNT_MISSING_PRINCIPAL = ~exists(
+    select(literal(1))
+    .select_from(_PRINCIPAL)
+    .where(_PRINCIPAL.c.id == _CAPITAL_ACCOUNT.c.principal_id)
+)
+_USER_CAPITAL_MISSING_PRINCIPAL = ~exists(
+    select(literal(1))
+    .select_from(_PRINCIPAL)
+    .where(_PRINCIPAL.c.id == _USER_CAPITAL.c.principal_id)
+)
+_WAKE_POLICY_MISSING_AGENT = ~exists(
+    select(literal(1))
+    .select_from(_AGENT)
+    .where(_AGENT.c.id == _WAKE_POLICY.c.agent_id)
+)
+_OMS_POSITION_MISSING_SECURITY = ~exists(
+    select(literal(1))
+    .select_from(_SECURITIES)
+    .where(_SECURITIES.c.code == _OMS_POSITION.c.code)
+)
+
+
+def principal_orphan_statement() -> Select:
+    return (
+        select(func.count())
+        .select_from(_PRINCIPAL)
+        .where(~_PRINCIPAL_REFERENCED)
+    )
+
+
+def principal_total_statement() -> Select:
+    return select(func.count()).select_from(_PRINCIPAL)
+
+
+def capital_account_orphan_statement() -> Select:
+    return (
+        select(func.count())
+        .select_from(_CAPITAL_ACCOUNT)
+        .where(_CAPITAL_ACCOUNT_MISSING_PRINCIPAL)
+    )
+
+
+def capital_account_orphan_rows_statement(limit: int) -> Select:
+    return (
+        select(
+            _CAPITAL_ACCOUNT.c.id,
+            _CAPITAL_ACCOUNT.c.principal_id,
+            _CAPITAL_ACCOUNT.c.cash,
+        )
+        .select_from(_CAPITAL_ACCOUNT)
+        .where(_CAPITAL_ACCOUNT_MISSING_PRINCIPAL)
+        .order_by(_CAPITAL_ACCOUNT.c.id)
+        .limit(limit)
+    )
+
+
+def user_capital_orphan_statement() -> Select:
+    return (
+        select(func.count())
+        .select_from(_USER_CAPITAL)
+        .where(_USER_CAPITAL_MISSING_PRINCIPAL)
+    )
+
+
+def wake_policy_orphan_statement() -> Select:
+    return (
+        select(func.count())
+        .select_from(_WAKE_POLICY)
+        .where(_WAKE_POLICY_MISSING_AGENT)
+    )
+
+
+def oms_position_orphan_statement() -> Select:
+    return (
+        select(func.count())
+        .select_from(_OMS_POSITION)
+        .where(_OMS_POSITION_MISSING_SECURITY)
+    )
+
+
+_ORPHAN_STATEMENTS = {
+    "principal": principal_orphan_statement,
+    "capital_account": capital_account_orphan_statement,
+    "user_capital": user_capital_orphan_statement,
+    "wake_policy": wake_policy_orphan_statement,
+    "oms_position": oms_position_orphan_statement,
+}
+
+
+class SqlDataHealthRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def table_stats(self) -> tuple[TableStat, ...]:
+        rows = (await self.session.execute(table_stats_statement())).all()
+        return tuple(
+            TableStat(
+                table=str(row.table_name),
+                rows=int(row.rows or 0),
+                latest=_as_date(row.latest),
+            )
+            for row in rows
+        )
+
+    async def count_rows(self, table_name: str, key_column: str) -> int:
+        value = await self.session.scalar(count_rows_statement(table_name, key_column))
+        return int(value or 0)
+
+    async def count_on(self, spec: TableSpec, day: date) -> int:
+        value = await self.session.scalar(count_on_statement(spec, day))
+        return int(value or 0)
+
+    async def recent_counts(
+        self, table_name: str, date_column: str, days: Sequence[date]
+    ) -> Mapping[date, int]:
+        rows = (
+            await self.session.execute(
+                recent_counts_statement(table_name, date_column, days)
+            )
+        ).all()
+        counts: dict[date, int] = {}
+        for row in rows:
+            day = _as_date(row.day)
+            if day is not None:
+                counts[day] = int(row.rows or 0)
+        return counts
+
+    async def orphan_count(self, check: str) -> int:
+        statement = _ORPHAN_STATEMENTS[check]
+        value = await self.session.scalar(statement())
+        return int(value or 0)
+
+    async def principal_total(self) -> int:
+        value = await self.session.scalar(principal_total_statement())
+        return int(value or 0)
+
+    async def orphan_accounts(self, limit: int) -> tuple[OrphanAccountRef, ...]:
+        rows = (
+            await self.session.execute(capital_account_orphan_rows_statement(limit))
+        ).all()
+        return tuple(
+            OrphanAccountRef(
+                id=int(row.id),
+                principal_id=int(row.principal_id)
+                if row.principal_id is not None
+                else None,
+                cash=Decimal(str(row.cash)) if row.cash is not None else None,
+            )
+            for row in rows
+        )
+
+
+def _as_date(value: object) -> date | None:
+    """把驱动返回的 date / datetime / 字符串统一成 `date`（入库时间按北京时间取日）。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.date()
+        return value.astimezone(CN_TZ).date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    return date.fromisoformat(text[:10])
+
+
+__all__ = [
+    "SqlDataHealthRepository",
+    "capital_account_orphan_rows_statement",
+    "capital_account_orphan_statement",
+    "count_on_statement",
+    "count_rows_statement",
+    "health_table",
+    "oms_position_orphan_statement",
+    "principal_orphan_statement",
+    "principal_total_statement",
+    "recent_counts_statement",
+    "table_stats_statement",
+    "user_capital_orphan_statement",
+    "wake_policy_orphan_statement",
+]

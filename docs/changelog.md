@@ -12,6 +12,15 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：数据健康看板（2026-11-23）
+
+- 断链：`datasource` 页只管采集开关与频率，**数据本身是否新鲜/完整/有没有脏数据完全看不见**。owner 2026-11-23 开盘前实测发现 `kline_daily` / `index_kline` / `auction_daily` 全停在 11-19、`sector_daily` 11-20 只有 996/1205 行、`zt_pool` 等 5 张表写了周六（11-21）数据、`principal` 67 行里 60 行没被引用、`capital_account #1` 挂着无主现金——这些以前只能靠人手工 SQL 查。
+- 后端（`system` 领域）：`domain/data_health.py` 定义 23 张表清单（19 张 `trade_date` + 4 张 `ingested_at`）与判定函数（`trading_lag` / `median_baseline` / `classify_status` / `build_anomalies`）；`infrastructure/data_health_repository.py` 用**一条 `UNION ALL`** 取全部 `MAX(date)+COUNT(*)`，孤儿统一 `NOT EXISTS`；`application/data_health.py` 的 `GetDataHealth` 走 `TradingCalendarPort` 取最近交易日（不按周末硬算）；`api/admin_data_health_routes.py` 暴露 `GET /api/v1/admin/data-health` 与 `/tables`，权限 `config:param:read`（复用已种子权限，**不加迁移**）。
+- 判定：`empty`（无数据）> `dirty`（最后一天非交易日）> `incomplete`（最新日行数 < 近 5 交易日中位数 × 85%）> `stale`（落后 N 个交易日）；完整性只对 `kline_daily`（基线 `securities` 行数）、`index_kline`（基线 `index_meta`）、`sector_daily`（前 5 日中位数）生效，且只在最新日是交易日时判。`ingested_at` 组只判新鲜度不判脏（周末入库正常）。
+- 前端：`/admin/data-health`（导航「数据健康」放「数据源」后）：汇总卡 ok/warn/fail + `as_of`、异常清单（fail 红 / warn 黄 Badge）、23 行表新鲜度表（非 ok 行置灰、状态中文标签、按严重度→落后天数排序）、右上「重新检查」`invalidateQueries`。
+- 验证：`pytest tests -q` **1433 passed**（新增 `tests/test_admin_data_health.py` 11 条：空库全 empty、非交易日 dirty、落后 2 日 lag_days==2、986 行 vs 基线 100 判 incomplete、五条孤儿计数、只读前后 COUNT 不变、权限 401/403）；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261208_shared_flag`；`check_docs.py` 0 error 0 warning；`tsc -b --noEmit` + `npm run build` 通过。
+- 真库实测（2026-11-23 01:28，`GET /api/v1/admin/data-health` → 200）：`summary {ok:9, warn:8, fail:6}`，五类问题全部复现——`kline_daily` 18,376,756 行停在 11-19、`sector_daily` 11-20 仅 996 行（基线 1205）、`zt_pool` 28 / `stock_flow` 144 / `emotion_daily` 1 行写在 11-21、`principal` 60 孤儿、`capital_account #1` 挂 997,849.98 元。看板只读，清理另行处理。
+
 ### ✅ 已落地：开源前 CI 门禁 + 协作模板（2026-11-23）
 
 - 断链：仓库要公开，但 `pytest` / `ruff` / `alembic` / 前端 `tsc` + `build` 全靠人在本地跑，外部 PR 无从校验。`.github/workflows/` 原先只有 `docs.yml`（只跑 `check_docs.py`，且按 `paths` 过滤，改代码不改文档时不触发）。

@@ -2,7 +2,7 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-23
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
@@ -87,6 +87,7 @@ POST /api/v1/admin/auth/login  {username, password}
 ├─ /admin/config                配置中心
 ├─ /admin/risk                  风控与运维
 ├─ /admin/datasources           数据接口管理
+├─ /admin/data-health           数据健康（表新鲜度 / 完整性 / 孤儿）
 ├─ /admin/events                事件管理
 ├─ /admin/tasks                 任务管理
 ├─ /admin/audit                 审计日志
@@ -242,6 +243,27 @@ POST /api/v1/admin/auth/login  {username, password}
 > - **健康看板是基础版**：只记「最近一次」result / error / 耗时 / 最近成功（`DataScheduler.health()`，内存级、进程重启归零）。成功率、P95、限流命中率需要全链路打点 + 时序存储，属优化阶段，本轮明确不做。
 > - **探活不写库**：`POST /{id}/probe` 只调一次上游适配器校验连通与格式，返回延迟与样例，落审计（`action=datasource.probe`）但不落业务表、不推进游标；手动触发（`action=datasource.run`）复用调度器同名任务，未到时点直接 409 说明原因。
 > - **页面交互（2026-11-22 反馈修复）**：一行一端点，单元格 nowrap + 溢出省略（`title` 悬浮看全）；点行（或 Enter / Space）开「端点详情」弹窗，展示功能模块 / 数据源 / 时点 / 任务 / 降级链 / 参数三态（生效 · 覆盖 · 默认）/ 最近一次 / 配置键。「功能模块」列取注册表 `kind`（中文端点功能名）；**上游接口 url 注册表没提供**，要展示需在 `EndpointSpec` 补 `url` 字段后由 `build_item` 带出。
+
+### 3.5a 数据健康（system）
+
+> 「数据源」管**怎么采**（端点开关 / 频率 / 时点），这页管**采得对不对**：哪张表停在旧交易日、哪张表行数掉到基线以下、哪张表写进了非交易日、哪些跨表引用断了。两个页面分开，因为一个问题在采集侧、一个在数据侧。
+
+| 功能 | 说明 |
+|---|---|
+| 新鲜度 | 23 张有业务日期的表：行数 / 最后数据日 / 最近交易日 / **落后交易日数**（用 `TradingCalendarPort`，不是自然日） |
+| 状态 | `ok` 正常 / `stale` 落后 / `empty` 无数据 / `dirty` 脏数据（最后一天不是交易日）/ `incomplete` 不完整 |
+| 完整性 | `kline_daily`≈`securities` 行数、`index_kline`=`index_meta` 行数、`sector_daily` 取近 5 个交易日中位数为基线；**低于基线 85%** 判 `incomplete` |
+| 孤儿 | `principal`（无 user_account/agent 引用）、`capital_account` / `user_capital` 的 `principal_id`、`wake_policy.agent_id`、`oms_position.code`——全部 `NOT EXISTS` |
+| 异常清单 | 把三类结果翻成中文单句，`fail` 在前、`warn` 次之；页面用 Badge 标红/黄 |
+
+**口径**：
+
+- `ingested_at` 组（`news` / `sector_member` / `sector_meta` / `securities`）只判新鲜度不判脏——周末入库是正常的；`trade_date` 组才判「写在非交易日」。
+- 落后天数按交易日历数，`latest` 早于最近交易日才算落后；`latest` 晚于最近交易日（如周六写的数据）直接是 `dirty`。
+- 只读：看板不清理任何东西（`wake_queue` / `run_record` 的清理归调度任务）。
+- 权限复用 `config:param:read`（analyst / operator 都有），不加新权限点、不加迁移。
+
+> **已落地（2026-11-23）**：`backend/app/system/domain/data_health.py`（表清单 + 判定 + 文案）、`infrastructure/data_health_repository.py`（一条 `UNION ALL` 查 23 张表）、`application/data_health.py`（`GetDataHealth`）、`api/admin_data_health_routes.py`、`frontend/src/pages/admin/AdminDataHealthPage.tsx`。真库实测一次抓出五类问题：`kline_daily` 等停在 11-19（落后 1 个交易日）、`sector_daily` 11-20 只有 996/1205 行、`zt_pool` 等 5 张表 11-21（周六）有数据、`principal` 67 行中 60 行无引用、`capital_account #1` 的 principal 不存在却挂 997,849.98 元。
 
 ### 3.6 事件管理（shared/events）
 
@@ -420,6 +442,15 @@ POST /api/v1/admin/auth/login  {username, password}
 | POST | `/admin/datasources/{id}/probe` | `datasource:task:run` |
 | POST | `/admin/datasources/{id}/run` | `datasource:task:run` |
 | GET | `/admin/datasources/health` | `datasource:endpoint:read` |
+
+### 数据健康
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/data-health` | `config:param:read` |
+| GET | `/admin/data-health/tables` | `config:param:read` |
+
+响应 `data`：`{as_of, latest_trade_date, summary:{ok,warn,fail}, tables[], orphans{}, anomalies[]}`；日期一律 `YYYY-MM-DD`，`as_of` 为带时区 ISO。
 
 ### 事件
 

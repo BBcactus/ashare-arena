@@ -9,7 +9,7 @@
  *
  * 原始 code 不要丢：界面显示中文名，`title` 或小字保留原值，排查时拿它 grep 日志。
  */
-import type { AdminTaskKind } from "./admin-api";
+import type { AdminDataHealthStatus, AdminTaskKind } from "./admin-api";
 import type { ContestStatus } from "./competition-types";
 import type { StrategySource, StrategyStatus } from "./strategy-types";
 
@@ -314,6 +314,20 @@ export const PRIVATE_BADGE = "私有";
 export const STRATEGY_STATUS_LABEL: Record<StrategyStatus, string> = {
   active: "启用",
   draft: "草稿",
+};
+
+/**
+ * 数据健康看板的表状态（`system/domain/data_health.py` 的 `DataHealthStatus`）。
+ *
+ * `empty`（一行都没有）和 `dirty`（最新数据写在非交易日）比 `stale` 严重：
+ * 前者说明采集挂了，后者说明数据写错日期，都不能靠"等一天"自愈。
+ */
+export const DATA_HEALTH_LABEL: Record<AdminDataHealthStatus, string> = {
+  ok: "正常",
+  stale: "落后",
+  empty: "无数据",
+  dirty: "脏数据",
+  incomplete: "不完整",
 };
 
 /**
