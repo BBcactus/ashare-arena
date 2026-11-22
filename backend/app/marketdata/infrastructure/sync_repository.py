@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,6 +66,17 @@ from app.marketdata.infrastructure.models import (
 from app.shared.kernel.trading_rules import normalize_code
 
 _POOL_TABLES = {"zt": ZtPool, "zb": ZbPool, "dt": DtPool}
+
+# 资讯全量检索上限（库里 ~1.8 万行，去重后才能算准 total；见 GetNews）
+NEWS_SEARCH_MAX_ROWS = 20000
+# 分天统计最多返回的最近天数
+NEWS_STATS_DAYS = 90
+
+
+def _escape_like(value: str) -> str:
+    """转义 ILIKE 通配符：先转 `\\` 再转 `%` / `_`，否则用户搜 `_` 会匹配任意单字符。"""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
 
 # asyncpg 单条语句最多 32767 个参数（index_kline 10 列 → 3000 行就爆），按 1000 行分批
 _CHUNK = 1000
@@ -1521,6 +1532,95 @@ class SqlSyncRepository:
             }
             for row in rows
         ]
+
+    @staticmethod
+    def _news_filters(
+        *,
+        q: str | None,
+        source: str | None,
+        since: datetime | None,
+        until: datetime | None,
+    ) -> list:
+        """资讯过滤条件（搜索/统计共用）：标题或正文模糊匹配 + 来源 + 半开时间窗。"""
+        filters = []
+        if source:
+            filters.append(News.source == source)
+        if q:
+            pattern = f"%{_escape_like(q)}%"
+            filters.append(
+                or_(
+                    News.title.ilike(pattern, escape="\\"),
+                    News.content.ilike(pattern, escape="\\"),
+                )
+            )
+        if since is not None:
+            filters.append(News.published_at >= since)
+        if until is not None:
+            filters.append(News.published_at < until)
+        return filters
+
+    async def search_news(
+        self,
+        *,
+        q: str | None = None,
+        source: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = NEWS_SEARCH_MAX_ROWS,
+    ) -> list[dict]:
+        """全量匹配（按发布时间倒序，不在这里分页）：去重与分页由用例在内存里做。"""
+        stmt = (
+            select(News)
+            .where(*self._news_filters(q=q, source=source, since=since, until=until))
+            .order_by(News.published_at.desc())
+            .limit(limit)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [
+            {
+                "id": row.id,
+                "source": row.source,
+                "title": row.title,
+                "content": row.content,
+                "topics": row.topics or [],
+                "published_at": row.published_at,
+            }
+            for row in rows
+        ]
+
+    async def news_stats(
+        self,
+        *,
+        q: str | None = None,
+        source: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> dict:
+        """原始条数统计（**不去重**）：总数 / 分源 / 分天（上海时区，最多近 90 天）。"""
+        filters = self._news_filters(q=q, source=source, since=since, until=until)
+        source_rows = (
+            await self._session.execute(
+                select(News.source, func.count().label("count"))
+                .where(*filters)
+                .group_by(News.source)
+            )
+        ).all()
+        by_source = {row.source: int(row.count) for row in source_rows}
+        day_expr = func.date(func.timezone("Asia/Shanghai", News.published_at))
+        day_rows = (
+            await self._session.execute(
+                select(day_expr.label("day"), func.count().label("count"))
+                .where(*filters)
+                .group_by(day_expr)
+                .order_by(day_expr.desc())
+                .limit(NEWS_STATS_DAYS)
+            )
+        ).all()
+        return {
+            "total": sum(by_source.values()),
+            "by_source": by_source,
+            "by_day": [{"date": row.day.isoformat(), "count": int(row.count)} for row in day_rows],
+        }
 
     async def auction_top(self, *, trade_date: date | None, limit: int = 50) -> dict:
         day = trade_date or await self._session.scalar(select(func.max(AuctionDaily.trade_date)))

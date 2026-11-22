@@ -15,6 +15,7 @@ from app.marketdata.application.board_history import (
     GetAuctionBoard,
     GetBoardHistory,
     GetNews,
+    GetNewsStats,
     GetSealDay,
     GetSectorWater,
 )
@@ -249,6 +250,7 @@ class MarketDataContainer:
         self.get_sector_pool = GetSectorPool(market_repo_scope)
         self.get_sector_profile = GetSectorProfile(market_repo_scope)
         self.get_news = GetNews(market_repo_scope)
+        self.get_news_stats = GetNewsStats(market_repo_scope)
         self.get_auction = GetAuction(market_repo_scope)
         self.get_auction_board = GetAuctionBoard(market_repo_scope)
         self.search_market = SearchMarket(market_repo_scope, self.quote_port)

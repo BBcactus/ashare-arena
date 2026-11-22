@@ -8,12 +8,15 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
+from datetime import date as date_type
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.pagination import page_meta
 from app.shared.kernel.pinyin import pinyin_of
 from app.shared.kernel.result import ToolResult, jsonable
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import combine_cn, now_utc
 from app.shared.kernel.trading_rules import limit_prices
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
@@ -140,9 +143,6 @@ class GetSectorWater:
 
 # 同题去重的主源顺序：财联社题材最全 > 华尔街见闻 > 同花顺
 NEWS_SOURCE_PRIORITY = {"cls": 0, "wscn": 1, "ths": 2}
-# 多取候选再归并：只按 limit 取会因为最新一天被多源重复占满，把前几天的好资讯挤掉
-NEWS_CANDIDATE_FACTOR = 10
-NEWS_CANDIDATE_MAX = 1000
 
 
 def _news_title_key(row: dict) -> str:
@@ -184,24 +184,91 @@ def merge_same_title(rows: list[dict], limit: int) -> list[dict]:
     return picked[:limit]
 
 
+# 资讯全量拉取的安全上限：库里 ~1.8 万行，先全量去重再分页才对得上 total；
+# 上限只防未来暴涨把内存打满，正常量级不会触发。
+NEWS_SEARCH_MAX = 20000
+# 单页上限：比通用分页（200）更小，资讯页一次看不了那么多
+NEWS_PAGE_SIZE_MAX = 100
+
+
+def news_window(
+    days: int = 0, day: date_type | None = None, *, now: datetime | None = None
+) -> tuple[datetime | None, datetime | None]:
+    """资讯时间窗 `[since, until)`：给了 `date` 就忽略 `days`。
+
+    - date → 上海时区当日 00:00 ~ 次日 00:00（半开区间，避免 23:59:59 的边界误差）；
+    - days>0 → 最近 N 天（以 UTC now 为基准，timestamptz 直接比较）；
+    - 都没有 → 不限时间。
+    """
+    if day is not None:
+        start = combine_cn(day, time(0, 0))
+        return start, start + timedelta(days=1)
+    if days and days > 0:
+        return (now or now_utc()) - timedelta(days=days), None
+    return None, None
+
+
 class GetNews:
-    """资讯流：按发布时间倒序读本地库（财联社 / 华尔街见闻 / 同花顺三源）。"""
+    """资讯流：按发布时间倒序读本地库（财联社 / 华尔街见闻 / 同花顺三源）。
+
+    先按 q/source/days/date 过滤 → **全量**拉取并同题去重 → 再在去重结果上分页，
+    这样 `total` 与页边界才是去重后的口径（先 SQL limit 再去重会两边都错）。
+    """
 
     def __init__(self, repo_scope: RepoScope) -> None:
         self._repo_scope = repo_scope
 
-    async def execute(self, *, limit: int = 30, source: str | None = None) -> ToolResult:
-        want = max(1, min(limit, 100))
-        # 归并在截断之前：候选取 want 的 10 倍（封顶 1000），否则跨源重复会把一页占满
-        candidates = want if source else min(NEWS_CANDIDATE_MAX, want * NEWS_CANDIDATE_FACTOR)
+    async def execute(
+        self,
+        *,
+        limit: int = 30,
+        source: str | None = None,
+        q: str | None = None,
+        days: int = 0,
+        date: date_type | None = None,
+        page: int = 1,
+        page_size: int | None = None,
+    ) -> ToolResult:
+        # 不传 page_size 时沿用旧的 limit 当页大小，`?limit=30` 的调用结果不变
+        size = page_size if page_size is not None else min(max(limit, 1), NEWS_PAGE_SIZE_MAX)
+        safe_size = min(max(size, 1), NEWS_PAGE_SIZE_MAX)
+        since, until = news_window(days, date)
         async with self._repo_scope() as repo:
-            rows = await repo.recent_news(limit=candidates, source=source)
+            rows = await repo.search_news(  # type: ignore[attr-defined]
+                q=q, source=source, since=since, until=until, limit=NEWS_SEARCH_MAX
+            )
         if not rows:
             return ToolResult.missing("news.empty", as_of=now_utc())
         # 指定 source 时是「只看某源」，不能再按主源归并，否则会把别的源的重复项算进来
         if not source:
-            rows = merge_same_title(rows, want)
-        return ToolResult.ok_result({"count": len(rows), "news": rows}, as_of=now_utc())
+            rows = merge_same_title(rows, len(rows))
+        meta = page_meta(max(1, page), safe_size, len(rows))
+        start = (meta["page"] - 1) * meta["page_size"]
+        page_rows = rows[start : start + meta["page_size"]]
+        fact = {"count": len(page_rows), **meta, "news": page_rows}
+        return ToolResult.ok_result(fact, as_of=now_utc())
+
+
+class GetNewsStats:
+    """资讯原始统计（**不去重**，统计库里真实条数）：总数 / 分源 / 分天。"""
+
+    def __init__(self, repo_scope: RepoScope) -> None:
+        self._repo_scope = repo_scope
+
+    async def execute(
+        self,
+        *,
+        q: str | None = None,
+        source: str | None = None,
+        days: int = 0,
+        date: date_type | None = None,
+    ) -> ToolResult:
+        since, until = news_window(days, date)
+        async with self._repo_scope() as repo:
+            fact = await repo.news_stats(  # type: ignore[attr-defined]
+                q=q, source=source, since=since, until=until
+            )
+        return ToolResult.ok_result(fact, as_of=now_utc())
 
 
 class GetAuction:

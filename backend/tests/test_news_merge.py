@@ -10,7 +10,11 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
-from app.marketdata.application.board_history import GetNews, merge_same_title
+from app.marketdata.application.board_history import (
+    NEWS_SEARCH_MAX,
+    GetNews,
+    merge_same_title,
+)
 from app.shared.kernel.time import CN_TZ
 
 BASE = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
@@ -104,11 +108,20 @@ def test_empty_title_falls_back_to_id_and_does_not_merge_all():
 class _NewsRepo:
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
-        self.calls: list[tuple[int, str | None]] = []
+        self.calls: list[dict] = []
 
-    async def recent_news(self, *, limit: int, source: str | None = None) -> list[dict]:
-        self.calls.append((limit, source))
-        return [row for row in self.rows if source is None or row["source"] == source][:limit]
+    async def search_news(
+        self,
+        *,
+        q: str | None = None,
+        source: str | None = None,
+        since=None,
+        until=None,
+        limit: int = NEWS_SEARCH_MAX,
+    ) -> list[dict]:
+        self.calls.append({"q": q, "source": source, "since": since, "until": until, "limit": limit})
+        rows = [row for row in self.rows if source is None or row["source"] == source]
+        return rows[:limit]
 
 
 def _scope(repo: _NewsRepo):
@@ -119,7 +132,7 @@ def _scope(repo: _NewsRepo):
     return scope
 
 
-def test_get_news_over_fetches_candidates_before_merging():
+def test_get_news_fetches_all_then_merges_before_paging():
     rows = [
         _row("c1", source="cls", title="重复标题", minutes=0),
         _row("w1", source="wscn", title="重复标题", minutes=1),
@@ -128,11 +141,15 @@ def test_get_news_over_fetches_candidates_before_merging():
     ]
     repo = _NewsRepo(rows)
 
+    # 旧调用方式：不给 page_size 时 limit 就是页大小
     result = asyncio.run(GetNews(_scope(repo)).execute(limit=2))
 
-    # 先按 limit 的 10 倍取候选，再归并截断
-    assert repo.calls == [(20, None)]
+    assert repo.calls == [
+        {"q": None, "source": None, "since": None, "until": None, "limit": NEWS_SEARCH_MAX}
+    ]
     assert result.fact["count"] == 2
+    assert result.fact["total"] == 2  # 去重后 2 条（三源重复算 1 条）
+    assert result.fact["page_size"] == 2
     assert [row["id"] for row in result.fact["news"]] == ["cls-c1", "cls-c2"]
 
 
@@ -146,7 +163,7 @@ def test_get_news_with_source_filter_does_not_merge_other_sources():
     result = asyncio.run(GetNews(_scope(repo)).execute(limit=10, source="wscn"))
 
     # 「只看某源」就是那个源的全部资讯，不按主源归并
-    assert repo.calls == [(10, "wscn")]
+    assert repo.calls[0]["source"] == "wscn"
     assert [row["id"] for row in result.fact["news"]] == ["wscn-w1"]
 
 

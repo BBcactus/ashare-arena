@@ -341,9 +341,44 @@ async def get_sector_water(request: Request, kind: str = "industry", limit: int 
 
 
 @router.get("/news")
-async def get_news(request: Request, limit: int = 30, source: str | None = None):
-    """资讯流（本地库，按发布时间倒序）。"""
-    result = await _container(request).get_news.execute(limit=limit, source=source)
+async def get_news(
+    request: Request,
+    q: str | None = None,
+    source: str | None = None,
+    days: int = 0,
+    date: DateQuery = None,
+    limit: int = 30,
+    page: PageQuery = 1,
+    page_size: int | None = None,
+):
+    """资讯流（本地库）：模糊搜索 + 日期范围 + 去重后分页。
+
+    `page_size` 省略时沿用 `limit` 当页大小，保持旧调用 `?limit=30` 的结果不变。
+    """
+    result = await _container(request).get_news.execute(
+        limit=limit,
+        source=source,
+        q=q,
+        days=days,
+        date=date,
+        page=page,
+        page_size=page_size,
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/news/stats")
+async def get_news_stats(
+    request: Request,
+    q: str | None = None,
+    source: str | None = None,
+    days: int = 0,
+    date: DateQuery = None,
+):
+    """资讯原始统计（不去重，库中真实条数）：总数 / 分源 / 分天。"""
+    result = await _container(request).get_news_stats.execute(
+        q=q, source=source, days=days, date=date
+    )
     return api_ok(result.to_dict())
 
 

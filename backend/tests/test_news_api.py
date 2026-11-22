@@ -1,0 +1,338 @@
+"""资讯接口增强：模糊搜索 / 日期窗 / 去重后分页 / 原始统计（不连库不联网）。
+
+口径：
+- `GetNews` 先过滤 → 全量拉取并同题去重 → 再分页，`total` 是去重后的总数；
+- 指定 `source` 时只看该源，不做跨源归并；
+- `date` 优先于 `days`，按 Asia/Shanghai 的当日 `[00:00, 次日 00:00)`；
+- `stats` 统计的是库中原始条数（不去重）。
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import date, datetime, time, timedelta
+
+from sqlalchemy import select
+
+from app.marketdata.application.board_history import (
+    NEWS_SEARCH_MAX,
+    GetNews,
+    GetNewsStats,
+    news_window,
+)
+from app.marketdata.infrastructure.models import News
+from app.marketdata.infrastructure.sync_repository import SqlSyncRepository, _escape_like
+from app.shared.kernel.time import CN_TZ, combine_cn, now_utc
+
+BASE = combine_cn(date(2026, 11, 20), time(10, 0))
+
+
+def _row(
+    news_id: str,
+    *,
+    source: str = "cls",
+    title: str = "标题",
+    content: str = "正文",
+    at: datetime | None = None,
+    minutes: int = 0,
+) -> dict:
+    return {
+        "id": f"{source}-{news_id}",
+        "source": source,
+        "title": title,
+        "content": content,
+        "topics": {"sectors": [], "stocks": [], "level": ""},
+        "published_at": (at or BASE) - timedelta(minutes=minutes),
+    }
+
+
+class FakeNewsRepo:
+    """内存仓储：按 search_news / news_stats 的契约过滤、排序、分组。"""
+
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+        self.search_calls: list[dict] = []
+        self.stats_calls: list[dict] = []
+
+    def _filtered(self, q, source, since, until) -> list[dict]:
+        out = []
+        for row in self.rows:
+            if source and row["source"] != source:
+                continue
+            if q:
+                haystack = f'{row.get("title") or ""} {row.get("content") or ""}'.lower()
+                if q.lower() not in haystack:
+                    continue
+            if since is not None and row["published_at"] < since:
+                continue
+            if until is not None and row["published_at"] >= until:
+                continue
+            out.append(row)
+        out.sort(key=lambda row: row["published_at"], reverse=True)
+        return out
+
+    async def search_news(
+        self,
+        *,
+        q: str | None = None,
+        source: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = NEWS_SEARCH_MAX,
+    ) -> list[dict]:
+        self.search_calls.append(
+            {"q": q, "source": source, "since": since, "until": until, "limit": limit}
+        )
+        return self._filtered(q, source, since, until)[:limit]
+
+    async def news_stats(self, *, q=None, source=None, since=None, until=None) -> dict:
+        self.stats_calls.append({"q": q, "source": source, "since": since, "until": until})
+        rows = self._filtered(q, source, since, until)
+        by_source: dict[str, int] = {}
+        by_day: dict[str, int] = {}
+        for row in rows:
+            by_source[row["source"]] = by_source.get(row["source"], 0) + 1
+            day = row["published_at"].astimezone(CN_TZ).date().isoformat()
+            by_day[day] = by_day.get(day, 0) + 1
+        return {
+            "total": len(rows),
+            "by_source": by_source,
+            "by_day": [
+                {"date": day, "count": count}
+                for day, count in sorted(by_day.items(), reverse=True)
+            ],
+        }
+
+
+def _scope(repo: FakeNewsRepo):
+    @asynccontextmanager
+    async def scope():
+        yield repo
+
+    return scope
+
+
+def _run_news(repo: FakeNewsRepo, **kwargs):
+    return asyncio.run(GetNews(_scope(repo)).execute(**kwargs))
+
+
+def _run_stats(repo: FakeNewsRepo, **kwargs):
+    return asyncio.run(GetNewsStats(_scope(repo)).execute(**kwargs))
+
+
+# ---------------------------------------------------------------- 模糊搜索
+
+
+def test_fuzzy_search_matches_title_and_content():
+    rows = [
+        _row("c1", title="央行降准 0.5 个百分点", content="释放流动性", minutes=0),
+        _row("c2", title="证监会发布新规", content="降准预期升温", minutes=1),
+        _row("c3", title="某公司中标", content="订单落地", minutes=2),
+    ]
+
+    by_title = _run_news(FakeNewsRepo(rows), q="降准")
+    assert sorted(row["id"] for row in by_title.fact["news"]) == ["cls-c1", "cls-c2"]
+    assert by_title.fact["total"] == 2
+
+    by_content = _run_news(FakeNewsRepo(rows), q="新规")
+    assert [row["id"] for row in by_content.fact["news"]] == ["cls-c2"]
+
+
+def test_search_forwards_filters_and_uses_full_fetch_limit():
+    repo = FakeNewsRepo([_row("c1")])
+
+    _run_news(repo, q="降准", source="cls", days=3)
+
+    call = repo.search_calls[0]
+    assert call["q"] == "降准"
+    assert call["source"] == "cls"
+    assert call["since"] is not None and call["until"] is None
+    assert call["limit"] == NEWS_SEARCH_MAX  # 全量拉取，不能先 limit 再去重
+
+
+def test_like_wildcards_are_escaped():
+    assert _escape_like("100%_a\\b") == "100\\%\\_a\\\\b"
+
+    filters = SqlSyncRepository._news_filters(
+        q="50%_off", source=None, since=None, until=None
+    )
+    compiled = select(News).where(*filters).compile()
+    patterns = [value for value in compiled.params.values() if isinstance(value, str)]
+    assert "%50\\%\\_off%" in patterns
+    assert "ESCAPE" in str(select(News).where(*filters))
+
+
+# ---------------------------------------------------------------- 日期窗
+
+
+def test_news_window_plain_days():
+    now = datetime(2026, 11, 22, 12, 0, tzinfo=CN_TZ)
+    assert news_window(0) == (None, None)
+
+    since, until = news_window(3, now=now)
+    assert since == now - timedelta(days=3)
+    assert until is None
+
+
+def test_news_window_date_is_shanghai_day_and_overrides_days():
+    day = date(2026, 11, 20)
+
+    since, until = news_window(999, day)
+
+    assert since == datetime(2026, 11, 20, 0, 0, tzinfo=CN_TZ)
+    assert until == datetime(2026, 11, 21, 0, 0, tzinfo=CN_TZ)
+
+
+def test_date_filter_keeps_only_that_shanghai_day():
+    rows = [
+        _row("c1", title="凌晨消息", at=datetime(2026, 11, 20, 0, 30, tzinfo=CN_TZ)),
+        _row("c2", title="深夜消息", at=datetime(2026, 11, 20, 23, 30, tzinfo=CN_TZ)),
+        _row("c3", title="次日消息", at=datetime(2026, 11, 21, 0, 30, tzinfo=CN_TZ)),
+    ]
+    repo = FakeNewsRepo(rows)
+
+    result = _run_news(repo, date=date(2026, 11, 20), days=999)
+
+    assert sorted(row["id"] for row in result.fact["news"]) == ["cls-c1", "cls-c2"]
+    assert repo.search_calls[0]["since"] == datetime(2026, 11, 20, 0, 0, tzinfo=CN_TZ)
+    assert repo.search_calls[0]["until"] == datetime(2026, 11, 21, 0, 0, tzinfo=CN_TZ)
+
+
+def test_days_filter_uses_now_minus_n_days():
+    now = now_utc()
+    rows = [
+        _row("recent", at=now - timedelta(hours=1)),
+        _row("old", at=now - timedelta(days=5)),
+    ]
+    repo = FakeNewsRepo(rows)
+
+    result = _run_news(repo, days=2)
+
+    assert [row["id"] for row in result.fact["news"]] == ["cls-recent"]
+
+
+# ---------------------------------------------------------------- 分页
+
+
+def test_pagination_total_and_pages_do_not_duplicate_or_skip():
+    rows = [_row(f"c{index}", title=f"消息 {index}", minutes=index) for index in range(5)]
+    repo = FakeNewsRepo(rows)
+
+    seen: list[str] = []
+    counts: list[int] = []
+    for page in (1, 2, 3):
+        fact = _run_news(repo, page=page, page_size=2).fact
+        assert fact["total"] == 5
+        assert fact["total_pages"] == 3
+        counts.append(fact["count"])
+        seen.extend(row["id"] for row in fact["news"])
+
+    assert counts == [2, 2, 1]
+    assert sorted(seen) == sorted(row["id"] for row in rows)
+    assert len(set(seen)) == 5
+
+
+def test_dedup_happens_before_pagination():
+    rows = [
+        _row("c1", source="cls", title="同一快讯", minutes=0),
+        _row("w1", source="wscn", title="同一快讯 ", minutes=1),
+        _row("t1", source="ths", title=" 同一快讯", minutes=2),
+        _row("c2", source="cls", title="独立消息二", minutes=3),
+        _row("c3", source="cls", title="独立消息三", minutes=4),
+    ]
+
+    result = _run_news(FakeNewsRepo(rows), page=1, page_size=2)
+
+    assert result.fact["total"] == 3  # 三源同题只算 1 条
+    assert [row["id"] for row in result.fact["news"]] == ["cls-c1", "cls-c2"]
+    assert result.fact["total_pages"] == 2
+
+
+def test_source_filter_does_not_dedup():
+    rows = [
+        _row("w1", source="wscn", title="同一快讯", minutes=0),
+        _row("w2", source="wscn", title="同一快讯", minutes=1),
+        _row("c1", source="cls", title="同一快讯", minutes=2),
+    ]
+
+    result = _run_news(FakeNewsRepo(rows), source="wscn", page_size=10)
+
+    assert result.fact["total"] == 2
+    assert [row["id"] for row in result.fact["news"]] == ["wscn-w1", "wscn-w2"]
+
+
+def test_page_beyond_last_clamps_to_last_page():
+    rows = [_row(f"c{index}", title=f"消息 {index}", minutes=index) for index in range(3)]
+
+    fact = _run_news(FakeNewsRepo(rows), page=99, page_size=2).fact
+
+    assert fact["page"] == 2
+    assert fact["total_pages"] == 2
+    assert [row["id"] for row in fact["news"]] == ["cls-c2"]
+
+
+def test_page_size_is_clamped_to_100():
+    rows = [_row(f"c{index}", title=f"消息 {index}", minutes=index) for index in range(3)]
+
+    fact = _run_news(FakeNewsRepo(rows), page_size=9999).fact
+
+    assert fact["page_size"] == 100
+
+
+def test_limit_still_works_as_page_size_for_old_callers():
+    rows = [_row(f"c{index}", title=f"消息 {index}", minutes=index) for index in range(5)]
+
+    fact = _run_news(FakeNewsRepo(rows), limit=2).fact
+
+    assert fact["page_size"] == 2
+    assert fact["total"] == 5
+    assert fact["count"] == 2
+
+
+def test_empty_search_returns_gap():
+    result = _run_news(FakeNewsRepo([_row("c1", title="央行降准")]), q="不存在的关键词")
+
+    assert result.gap == "news.empty"
+
+
+# ---------------------------------------------------------------- 原始统计
+
+
+def test_stats_counts_raw_rows_by_source_and_day():
+    rows = [
+        _row("c1", source="cls", title="同一快讯", at=datetime(2026, 11, 20, 9, 0, tzinfo=CN_TZ)),
+        _row("w1", source="wscn", title="同一快讯", at=datetime(2026, 11, 20, 10, 0, tzinfo=CN_TZ)),
+        _row("c2", source="cls", title="另一条", at=datetime(2026, 11, 19, 23, 50, tzinfo=CN_TZ)),
+    ]
+
+    result = _run_stats(FakeNewsRepo(rows))
+
+    assert result.gap is None
+    assert result.fact["total"] == 3  # 不去重，库里几条就是几条
+    assert result.fact["by_source"] == {"cls": 2, "wscn": 1}
+    assert result.fact["by_day"] == [
+        {"date": "2026-11-20", "count": 2},
+        {"date": "2026-11-19", "count": 1},
+    ]
+
+
+def test_stats_forwards_filters():
+    repo = FakeNewsRepo([_row("c1", source="cls", title="央行降准", at=BASE)])
+
+    _run_stats(repo, q="降准", source="cls", date=date(2026, 11, 20))
+
+    assert repo.stats_calls == [
+        {
+            "q": "降准",
+            "source": "cls",
+            "since": datetime(2026, 11, 20, 0, 0, tzinfo=CN_TZ),
+            "until": datetime(2026, 11, 21, 0, 0, tzinfo=CN_TZ),
+        }
+    ]
+
+
+def test_stats_empty_returns_zero_shapes():
+    result = _run_stats(FakeNewsRepo([]))
+
+    assert result.gap is None
+    assert result.fact == {"total": 0, "by_source": {}, "by_day": []}
