@@ -31,6 +31,7 @@ from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.trace import get_trace_id
 from app.strategy.application.playbooks import (
     CreatePlaybook,
+    DeletePlaybook,
     GetPlaybook,
     ListPlaybooks,
     UpdatePlaybook,
@@ -270,6 +271,26 @@ async def update_playbook(
         subject_type="playbook",
         subject_id=key,
         detail={"version": playbook.get("version"), "fields": _changed(body)},
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.delete("/playbooks/{key}")
+async def delete_playbook(session: _SessionDep, actor: _ActorDep, key: _KeyPath):
+    """删除打法：预设不可删（409 `playbook.preset_protected`）；其余仅生成者本人或管理员。"""
+    result = await DeletePlaybook(SqlPlaybookRepository(session)).execute(
+        key,
+        actor_is_admin=actor.is_admin,
+        actor_agent_id=actor.agent_id,
+    )
+    await _audit(
+        session,
+        actor,
+        action="strategy.playbook.delete",
+        subject_type="playbook",
+        subject_id=key,
+        detail={},
     )
     await session.commit()
     return api_ok(result.to_dict())

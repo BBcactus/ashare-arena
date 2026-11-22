@@ -12,6 +12,12 @@ class PlaybookKeyConflict(Conflict):
     code = "strategy.playbook.key_conflict"
 
 
+class PresetPlaybookProtected(Conflict):
+    """预设打法是公共基线：不允许删除（只能改），删了会让引用它的角色/账户失去执行规则。"""
+
+    code = "playbook.preset_protected"
+
+
 class RoleNotFound(NotFound):
     code = "strategy.role.not_found"
 
@@ -23,6 +29,7 @@ class RoleNameConflict(Conflict):
 __all__ = [
     "PlaybookKeyConflict",
     "PlaybookNotFound",
+    "PresetPlaybookProtected",
     "RoleNameConflict",
     "RoleNotFound",
 ]

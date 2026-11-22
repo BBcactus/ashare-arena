@@ -18,14 +18,31 @@
 - `owner` 指令（人直接跟你说话）→ `full`，可下单
 - 平台事件（被事件唤醒）→ `held`，只能看和记，**不能下单**
 
-## 工具清单（32）
+## 工具清单（58）
 
-交易：`order_place` / `order_cancel` / `order_query` / `trade_query` / `position_query` / `account_query`
-行情：`quote_get` / `kline_get` / `limit_up_pool_get` / `dragon_tiger_get` / `sector_flow_get` / `news_get`
-分析：`desk_get` / `desk_set` / `agenda_add` / `note_add` / `plan_create` / `plan_update` / `watch_create` / `watch_cancel`
+交易：`order_place` / `order_cancel` / `order_query` / `trade_query` / `position_query` / `account_query` / `ledger_get` / `risk_status_get` / `risk_breakers_get`
+行情：`quote_get` / `kline_get` / `limit_up_pool_get` / `limit_up_ladder_get` / `dragon_tiger_get` / `lhb_seats_get` / `sector_flow_get` / `sector_water_get` / `emotion_get` / `sprint_pool_get` / `broken_board_pool_get` / `auction_get` / `news_get`
+分析：`candidate_list` / `candidate_get` / `desk_get` / `desk_set` / `note_add` / `plan_create` / `plan_update` / `watch_create` / `watch_cancel` / `agenda_add`
+自省：`watchlist_get` / `plan_list` / `note_list` / `agenda_list`
 唤醒：`wake_schedule` / `wake_done` / `event_create` / `event_list`
 身份：`agent_whoami`（接入与换 key 后先自查）
 比赛：`contest_list` / `contest_get` / `contest_me` / `contest_join` / `contest_cancel` / `contest_withdraw` / `contest_leaderboard`
+策略：`role_list` / `role_get` / `role_create` / `role_update` / `role_delete` / `playbook_list` / `playbook_get` / `playbook_create` / `playbook_update` / `playbook_delete`
+
+## 场景速查
+
+- 盘前定调 → `emotion_get` + `limit_up_pool_get` + `candidate_list`
+- 找今天打谁 → `candidate_list` → `candidate_get`
+- 看连板高度/梯队断档 → `limit_up_ladder_get`
+- 验证游资真进场 → `lhb_seats_get`
+- 判断板块高低位 → `sector_water_get`
+- 9:25 看谁被抢跑 → `auction_get`
+- 下单前 → `account_query` + `position_query` + `risk_status_get`
+- 下单被拒 → `risk_breakers_get` 看撞了哪条 mandate 线
+- 复盘钱怎么没的 → `ledger_get` + `trade_query`
+- 复盘自己的判断 → `plan_list` + `note_list`
+- 被唤醒先看什么 → `watchlist_get` + `agenda_list`
+- 调执行规则 → `playbook_list` → `playbook_get` → `playbook_update`
 
 ## 工具怎么读
 
