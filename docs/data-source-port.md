@@ -149,6 +149,7 @@ published_at  datetime      源站发布时间（不是采集时刻）
 
 - **切换 = 改 settings 里的源名**（`MARKETDATA_SOURCE` / `MARKETDATA_FALLBACK_SOURCES` / `MARKETDATA_NEWS_SOURCES`），业务层零改动；源名 → 类由 `infrastructure/registry.py` 解析，外部源用 `MARKETDATA_SOURCE_PLUGINS=name=module:Class` 登记。
 - 同一 Port 可同时跑主源 + 备用做**对拍**（数据一致性校验，见 `testing.md`）。
+- **`sync_runner` 在 app 层（2026-11-23）**：`run_sync()` / `_universe()` 原来只在 `backend/scripts/sync_marketdata.py` 里，API 不能 import `scripts`，所以搬到了 `backend/app/marketdata/application/sync_runner.py`，**脚本与 API 共用同一份采集编排**（脚本从 app 层 import，只剩参数解析）。搬家用的是原样复制，行为逐字节不变——`python -m scripts.sync_marketdata --help` 与搬家前一致。后台「数据健康 → 修复」就是调它（`system/application/data_repair.py`），不要为修数据再写第二套编排。
 
 ## 五、数据源硬约束（防跑偏，逐条记住）
 

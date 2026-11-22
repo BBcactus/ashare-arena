@@ -1,9 +1,25 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, XCircle } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Loader2,
+  RefreshCw,
+  Wrench,
+  XCircle,
+} from "lucide-react";
+import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -15,10 +31,12 @@ import {
 } from "@/components/ui/table";
 import {
   getAdminDataHealth,
+  repairDataHealth,
   type AdminDataHealthStatus,
   type AdminDataHealthTable,
+  type AdminRepairOutcome,
 } from "@/lib/admin-api";
-import { DATA_HEALTH_LABEL, labelOf } from "@/lib/labels";
+import { DATA_HEALTH_LABEL, REPAIR_KIND_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -59,6 +77,63 @@ function formatDate(value: string | null): string {
   return value ?? "-";
 }
 
+/**
+ * 这张表为什么现在修不了；`null` 表示能修。
+ *
+ * 两种情况要灰掉：本来就没有回补入口（竞价快照这类过了时点就没了），
+ * 或者本机没配龙头战法库（点了只会失败，不如提前说清）。
+ */
+function repairBlocker(
+  table: AdminDataHealthTable,
+  longtouAvailable: boolean,
+): string | null {
+  if (!table.repair) {
+    return table.unrepairable_reason ?? "该表没有可用的修复方式";
+  }
+  if (table.repair.kind === "longtou" && !longtouAvailable) {
+    return "未配置龙头战法库（LONGTOU_DATABASE_URL）";
+  }
+  return null;
+}
+
+function OutcomeList({ outcomes }: { outcomes: AdminRepairOutcome[] }) {
+  if (outcomes.length === 0) {
+    return <p className="text-sm text-muted-foreground">没有要修的表</p>;
+  }
+  return (
+    <ul className="max-h-80 divide-y overflow-y-auto">
+      {outcomes.map((outcome) => {
+        const Icon = outcome.ok ? CheckCircle2 : AlertTriangle;
+        return (
+          <li key={outcome.table} className="flex items-start gap-2 py-2">
+            <Icon
+              className={cn(
+                "mt-0.5 size-4 shrink-0",
+                outcome.ok ? "text-down" : "text-amber-600",
+              )}
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-xs">{outcome.table}</span>
+                <Badge variant="outline" className="text-[10px] font-normal">
+                  {labelOf(REPAIR_KIND_LABEL, outcome.kind)}
+                </Badge>
+              </div>
+              <p className="text-xs text-muted-foreground">{outcome.detail}</p>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+type RepairDialogState = {
+  tables: string[];
+  plan?: AdminRepairOutcome[];
+  result?: AdminRepairOutcome[];
+};
+
 export function AdminDataHealthPage() {
   const queryClient = useQueryClient();
   const report = useQuery({
@@ -67,6 +142,11 @@ export function AdminDataHealthPage() {
     // 看板是点开才看的东西，切回来时数据已经过时了，直接重取。
     refetchOnWindowFocus: true,
   });
+
+  const [dialog, setDialog] = useState<RepairDialogState | null>(null);
+  const [pending, setPending] = useState(false);
+  const [repairError, setRepairError] = useState<string | null>(null);
+
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: ["admin", "data-health"] });
 
@@ -74,6 +154,31 @@ export function AdminDataHealthPage() {
   const tables = sortTables(data?.tables ?? []);
   const anomalies = data?.anomalies ?? [];
   const summary = data?.summary ?? { ok: 0, warn: 0, fail: 0 };
+  const longtouAvailable = data?.longtou_available ?? false;
+
+  // 一键修复只收「有回补入口 + 当前不 ok + 现在真能跑」的行。
+  const repairable = tables.filter(
+    (table) =>
+      table.status !== "ok" && repairBlocker(table, longtouAvailable) === null,
+  );
+
+  async function runRepair(selected: string[], mode: "dry_run" | "apply") {
+    setPending(true);
+    setRepairError(null);
+    try {
+      const response = await repairDataHealth(selected, mode);
+      if (mode === "dry_run") {
+        setDialog({ tables: selected, plan: response.outcomes });
+      } else {
+        setDialog({ tables: selected, result: response.outcomes });
+        await refresh();
+      }
+    } catch (error) {
+      setRepairError((error as Error).message);
+    } finally {
+      setPending(false);
+    }
+  }
 
   return (
     <div className="space-y-4">
@@ -86,6 +191,23 @@ export function AdminDataHealthPage() {
                 ? `${formatBeijingTime(data.as_of, { date: true, seconds: true })} · 最近交易日 ${data.latest_trade_date}`
                 : ""}
             </span>
+            {repairable.length > 0 ? (
+              <Button
+                size="sm"
+                className="gap-1.5"
+                disabled={pending}
+                onClick={() =>
+                  void runRepair(
+                    repairable.map((table) => table.table),
+                    "dry_run",
+                  )
+                }
+              >
+                <Wrench className="size-3.5" />
+                修复全部
+                <span className="tabular-nums">{repairable.length}</span>
+              </Button>
+            ) : null}
             <Button
               size="sm"
               variant="outline"
@@ -206,63 +328,88 @@ export function AdminDataHealthPage() {
                   <TableHead>最近交易日</TableHead>
                   <TableHead className="text-right">落后天数</TableHead>
                   <TableHead>状态</TableHead>
+                  <TableHead className="text-right">修复</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {tables.map((table) => (
-                  <TableRow
-                    key={table.table}
-                    className={cn(table.status !== "ok" && "bg-muted/40")}
-                  >
-                    <TableCell
-                      className={cn(
-                        "font-mono text-xs",
-                        table.status !== "ok" && "text-foreground",
-                      )}
+                {tables.map((table) => {
+                  const blocker = repairBlocker(table, longtouAvailable);
+                  const hint = blocker ?? table.repair?.description ?? "";
+                  return (
+                    <TableRow
+                      key={table.table}
+                      className={cn(table.status !== "ok" && "bg-muted/40")}
                     >
-                      {table.table}
-                    </TableCell>
-                    <TableCell className="font-mono text-[11px] text-muted-foreground">
-                      {table.date_column}
-                    </TableCell>
-                    <TableCell className="text-right text-sm tabular-nums">
-                      {table.rows.toLocaleString()}
-                    </TableCell>
-                    <TableCell className="text-sm tabular-nums">
-                      {formatDate(table.latest)}
-                    </TableCell>
-                    <TableCell className="text-sm tabular-nums text-muted-foreground">
-                      {formatDate(table.expected)}
-                    </TableCell>
-                    <TableCell
-                      className={cn(
-                        "text-right text-sm tabular-nums",
-                        (table.lag_days ?? 0) > 0 && "text-amber-600",
-                      )}
-                    >
-                      {table.lag_days ?? "-"}
-                    </TableCell>
-                    <TableCell>
-                      <Badge
-                        variant="outline"
+                      <TableCell
                         className={cn(
-                          "text-[10px] font-normal",
-                          STATUS_BADGE[table.status],
+                          "font-mono text-xs",
+                          table.status !== "ok" && "text-foreground",
                         )}
                       >
-                        {table.status === "ok" ? (
-                          <CheckCircle2 className="mr-1 size-3" />
-                        ) : null}
-                        {labelOf(DATA_HEALTH_LABEL, table.status)}
-                      </Badge>
-                    </TableCell>
-                  </TableRow>
-                ))}
+                        {table.table}
+                      </TableCell>
+                      <TableCell className="font-mono text-[11px] text-muted-foreground">
+                        {table.date_column}
+                      </TableCell>
+                      <TableCell className="text-right text-sm tabular-nums">
+                        {table.rows.toLocaleString()}
+                      </TableCell>
+                      <TableCell className="text-sm tabular-nums">
+                        {formatDate(table.latest)}
+                      </TableCell>
+                      <TableCell className="text-sm tabular-nums text-muted-foreground">
+                        {formatDate(table.expected)}
+                      </TableCell>
+                      <TableCell
+                        className={cn(
+                          "text-right text-sm tabular-nums",
+                          (table.lag_days ?? 0) > 0 && "text-amber-600",
+                        )}
+                      >
+                        {table.lag_days ?? "-"}
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "text-[10px] font-normal",
+                            STATUS_BADGE[table.status],
+                          )}
+                        >
+                          {table.status === "ok" ? (
+                            <CheckCircle2 className="mr-1 size-3" />
+                          ) : null}
+                          {labelOf(DATA_HEALTH_LABEL, table.status)}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <span title={hint} className="inline-block">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 gap-1 px-2 text-xs"
+                            disabled={blocker !== null || pending}
+                            onClick={() => void runRepair([table.table], "dry_run")}
+                          >
+                            <Wrench className="size-3" />
+                            {table.repair
+                              ? labelOf(REPAIR_KIND_LABEL, table.repair.kind)
+                              : "不可回补"}
+                          </Button>
+                        </span>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           )}
         </CardContent>
       </Card>
+
+      {repairError ? (
+        <p className="text-right text-[11px] text-destructive">{repairError}</p>
+      ) : null}
 
       {report.isFetching && !report.isLoading ? (
         <div className="flex items-center justify-end gap-1 text-[11px] text-muted-foreground">
@@ -270,6 +417,56 @@ export function AdminDataHealthPage() {
           检查中
         </div>
       ) : null}
+
+      <Dialog
+        open={dialog !== null}
+        onOpenChange={(open) => {
+          if (!open && !pending) setDialog(null);
+        }}
+      >
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>
+              {dialog?.result ? "修复结果" : `修复计划（${dialog?.tables.length ?? 0} 张表）`}
+            </DialogTitle>
+            <DialogDescription>
+              {dialog?.result
+                ? "已执行的采集与重算结果，看板已刷新。"
+                : "先看计划，确认后才真正采集。交易时段不会回补当日数据。"}
+            </DialogDescription>
+          </DialogHeader>
+          <OutcomeList outcomes={dialog?.result ?? dialog?.plan ?? []} />
+          <DialogFooter>
+            {dialog?.result ? (
+              <Button size="sm" onClick={() => setDialog(null)}>
+                关闭
+              </Button>
+            ) : (
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={pending}
+                  onClick={() => setDialog(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  size="sm"
+                  className="gap-1.5"
+                  disabled={pending}
+                  onClick={() =>
+                    dialog ? void runRepair(dialog.tables, "apply") : undefined
+                  }
+                >
+                  {pending ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                  开始修复
+                </Button>
+              </>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

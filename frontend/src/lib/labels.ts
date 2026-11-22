@@ -9,7 +9,11 @@
  *
  * 原始 code 不要丢：界面显示中文名，`title` 或小字保留原值，排查时拿它 grep 日志。
  */
-import type { AdminDataHealthStatus, AdminTaskKind } from "./admin-api";
+import type {
+  AdminDataHealthStatus,
+  AdminRepairKind,
+  AdminTaskKind,
+} from "./admin-api";
 import type { ContestStatus } from "./competition-types";
 import type { StrategySource, StrategyStatus } from "./strategy-types";
 
@@ -328,6 +332,15 @@ export const DATA_HEALTH_LABEL: Record<AdminDataHealthStatus, string> = {
   empty: "无数据",
   dirty: "脏数据",
   incomplete: "不完整",
+};
+
+/** 修复方式（`system/domain/data_health.py` 的 `RepairKind`）。 */
+export const REPAIR_KIND_LABEL: Record<AdminRepairKind, string> = {
+  sync: "重新采集",
+  longtou: "从龙头战法库搬",
+  recompute: "重新计算",
+  manual: "需人工处理",
+  none: "不可回补",
 };
 
 /**
