@@ -31,14 +31,11 @@ import {
   updatePlatformUser,
   type PlatformUser,
 } from "@/lib/admin-api";
+import { formatBeijingTime } from "@/lib/time";
 
-/** 后端时间戳是 UTC ISO，按上海时区显示，别直接切字符串。 */
+/** 后端时间戳是 UTC ISO，按北京时间显示。 */
 function formatLocal(iso: string | null) {
-  if (!iso) return "-";
-  return new Date(iso)
-    .toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })
-    .replace(/\//g, "-")
-    .slice(0, 16);
+  return formatBeijingTime(iso, { date: true });
 }
 
 interface Credential {

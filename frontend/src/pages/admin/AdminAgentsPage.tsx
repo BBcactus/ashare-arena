@@ -44,8 +44,8 @@ import {
   formatAmount,
   formatPercent,
   formatSignedAmount,
-  formatTime,
 } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
 
 const LIVENESS: Record<string, { label: string; variant: "default" | "secondary" | "outline" }> =
   {
@@ -145,7 +145,7 @@ function AgentTable({
                 : "—"}
             </TableCell>
             <TableCell className="text-muted-foreground">
-              {agent.last_wake_at ? formatTime(agent.last_wake_at) : "从未"}
+              {agent.last_wake_at ? formatBeijingTime(agent.last_wake_at) : "从未"}
             </TableCell>
             <TableCell className="text-right tabular-nums">
               {agent.pending_events}
@@ -262,7 +262,7 @@ function RunsTab({ agentId }: { agentId: number }) {
           {items.map((run) => (
             <TableRow key={run.id}>
               <TableCell className="text-muted-foreground">
-                {formatTime(run.started_at)}
+                {formatBeijingTime(run.started_at)}
               </TableCell>
               <TableCell>{run.state}</TableCell>
               <TableCell>{run.outcome ?? "—"}</TableCell>
@@ -309,7 +309,7 @@ function MemoryTab({ agentId }: { agentId: number }) {
               <li key={item.id} className="flex items-baseline justify-between gap-3">
                 <span>{item.question}</span>
                 <span className="shrink-0 text-xs text-muted-foreground">
-                  {formatTime(item.due_at)}
+                  {formatBeijingTime(item.due_at)}
                 </span>
               </li>
             ))}
@@ -332,7 +332,7 @@ function MemoryTab({ agentId }: { agentId: number }) {
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">{note.evidence}</p>
                 <div className="mt-1 text-xs text-muted-foreground">
-                  {formatTime(note.created_at)}
+                  {formatBeijingTime(note.created_at)}
                 </div>
               </li>
             ))}
@@ -354,7 +354,7 @@ function MemoryTab({ agentId }: { agentId: number }) {
                   </Badge>
                 </div>
                 <div className="mt-1 text-xs text-muted-foreground">
-                  {plan.plan_id} · 到期 {formatTime(plan.expiry)}
+                  {plan.plan_id} · 到期 {formatBeijingTime(plan.expiry)}
                 </div>
               </li>
             ))}
@@ -389,7 +389,7 @@ function AuditTab({ agentId }: { agentId: number }) {
           {items.map((row) => (
             <TableRow key={row.id}>
               <TableCell className="text-muted-foreground">
-                {formatTime(row.created_at)}
+                {formatBeijingTime(row.created_at)}
               </TableCell>
               <TableCell>{row.action}</TableCell>
               <TableCell>{row.result}</TableCell>

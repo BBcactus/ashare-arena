@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Pause, Play, RefreshCw, Wifi } from "lucide-react";
+import { Pause, Pencil, Play, RefreshCw, Wifi, Zap } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -34,7 +34,7 @@ import {
   type AdminDatasourceItem,
   type DatasourceParam,
 } from "@/lib/admin-api";
-import { formatTime } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
 
 const SOURCE_TONE: Record<string, string> = {
   eastmoney: "东财",
@@ -89,10 +89,9 @@ function formatCount(value: unknown): string {
   return Number.isFinite(count) ? String(count) : "—";
 }
 
-/** ISO 时间戳 → `YYYY-MM-DD HH:MM:SS`，供端点详情展示完整时点。 */
+/** ISO 时间戳 → 北京时间 `YYYY-MM-DD HH:MM:SS`，供端点详情展示完整时点。 */
 function formatStamp(iso: string | null | undefined): string {
-  if (!iso || iso.length < 19) return iso ?? "—";
-  return iso.slice(0, 19).replace("T", " ");
+  return formatBeijingTime(iso, { date: true, seconds: true });
 }
 
 /** 端点参数值展示：布尔/间隔/超时/降级链各自可读，缺值不冒充 0。 */
@@ -434,7 +433,9 @@ export function AdminDatasourcesPage() {
                   <TableHead className="text-right">超时/重试</TableHead>
                   <TableHead>降级链</TableHead>
                   <TableHead>最近一次</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="sticky right-0 border-l bg-card text-right">
+                    操作
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -444,7 +445,7 @@ export function AdminDatasourcesPage() {
                   return (
                     <TableRow
                       key={item.id}
-                      className={`cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring ${
+                      className={`group cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring ${
                         enabled ? "" : "opacity-60"
                       }`}
                       tabIndex={0}
@@ -536,7 +537,10 @@ export function AdminDatasourcesPage() {
                           </div>
                           <div className="truncate text-[11px] text-muted-foreground">
                             {health.last_success_at
-                              ? `成功于 ${formatTime(health.last_success_at)}`
+                              ? `成功于 ${formatBeijingTime(
+                                  health.last_success_at,
+                                  { date: true }
+                                )}`
                               : "还没有成功记录"}
                           </div>
                           {health.error ? (
@@ -550,31 +554,34 @@ export function AdminDatasourcesPage() {
                         </div>
                       </TableCell>
                       <TableCell
-                        className="text-right align-top"
+                        className="sticky right-0 border-l bg-card text-right align-top group-hover:bg-muted/50"
                         onClick={(event) => event.stopPropagation()}
                       >
-                        <div className="flex flex-wrap justify-end gap-1">
+                        <div className="flex items-center justify-end gap-1">
                           {canRun ? (
                             <>
                               <Button
-                                size="sm"
+                                size="icon"
                                 variant="ghost"
+                                className="h-7 w-7"
                                 disabled={probe.isPending}
                                 title="探活：调一次上游，不写库"
+                                aria-label="探活"
                                 onClick={() => probe.mutate(item)}
                               >
-                                <Wifi className="mr-1 h-3.5 w-3.5" />
-                                探活
+                                <Wifi className="h-4 w-4" />
                               </Button>
                               {item.job_names.length > 0 ? (
                                 <Button
-                                  size="sm"
+                                  size="icon"
                                   variant="ghost"
+                                  className="h-7 w-7"
                                   disabled={run.isPending}
+                                  title="触发一次采集"
+                                  aria-label="触发采集"
                                   onClick={() => run.mutate(item)}
                                 >
-                                  <Play className="mr-1 h-3.5 w-3.5" />
-                                  触发
+                                  <Zap className="h-4 w-4" />
                                 </Button>
                               ) : null}
                             </>
@@ -582,24 +589,29 @@ export function AdminDatasourcesPage() {
                           {canWrite ? (
                             <>
                               <Button
-                                size="sm"
+                                size="icon"
                                 variant="ghost"
+                                className="h-7 w-7"
                                 disabled={toggleEnabled.isPending}
+                                title={enabled ? "暂停端点" : "恢复端点"}
+                                aria-label={enabled ? "暂停" : "恢复"}
                                 onClick={() => toggleEnabled.mutate(item)}
                               >
                                 {enabled ? (
-                                  <Pause className="mr-1 h-3.5 w-3.5" />
+                                  <Pause className="h-4 w-4" />
                                 ) : (
-                                  <Play className="mr-1 h-3.5 w-3.5" />
+                                  <Play className="h-4 w-4" />
                                 )}
-                                {enabled ? "暂停" : "恢复"}
                               </Button>
                               <Button
-                                size="sm"
-                                variant="outline"
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7"
+                                title="编辑参数"
+                                aria-label="编辑"
                                 onClick={() => openEdit(item)}
                               >
-                                编辑
+                                <Pencil className="h-4 w-4" />
                               </Button>
                             </>
                           ) : null}

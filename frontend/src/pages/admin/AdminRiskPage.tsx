@@ -30,7 +30,8 @@ import {
   type AdminRiskBreaker,
   type AdminRiskStatus,
 } from "@/lib/admin-api";
-import { formatAmount, formatRatioPct, formatTime } from "@/lib/format";
+import { formatAmount, formatRatioPct } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
 
 type Filter = "active" | "cleared" | "all";
 
@@ -102,7 +103,7 @@ export function AdminRiskPage() {
         <CardContent className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs text-muted-foreground">
             {enabled
-              ? [killSwitch?.by, formatTime(killSwitch?.since), killSwitch?.reason]
+              ? [killSwitch?.by, formatBeijingTime(killSwitch?.since), killSwitch?.reason]
                   .filter(Boolean)
                   .join(" · ")
               : "命中后所有新委托被拒，撤单照常"}
@@ -203,7 +204,7 @@ export function AdminRiskPage() {
                       {breaker.cleared_by ? ` · 解除：${breaker.cleared_by}` : ""}
                     </TableCell>
                     <TableCell className="text-xs tabular-nums text-muted-foreground">
-                      {formatTime(breakerClock(breaker))}
+                      {formatBeijingTime(breakerClock(breaker))}
                     </TableCell>
                     <TableCell className="text-right">
                       {breaker.active ? (

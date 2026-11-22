@@ -33,6 +33,7 @@ import {
   updateManagedAdmin,
   type ManagedAdmin,
 } from "@/lib/admin-api";
+import { formatBeijingTime } from "@/lib/time";
 
 const ROLE_LABEL: Record<string, string> = {
   super_admin: "超管",
@@ -45,13 +46,9 @@ function roleLabel(role: string) {
   return ROLE_LABEL[role] ?? role;
 }
 
-/** 后端时间戳是 UTC ISO，按上海时区显示，别直接切字符串。 */
+/** 后端时间戳是 UTC ISO，按北京时间显示。 */
 function formatLocal(iso: string | null) {
-  if (!iso) return "-";
-  return new Date(iso)
-    .toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })
-    .replace(/\//g, "-")
-    .slice(0, 16);
+  return formatBeijingTime(iso, { date: true });
 }
 
 interface Credential {

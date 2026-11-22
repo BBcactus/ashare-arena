@@ -40,7 +40,7 @@ import {
   type AdminConfigVersion,
   type ConfigValueType,
 } from "@/lib/admin-api";
-import { formatTime } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
 
 const VALUE_TYPES: ConfigValueType[] = [
   "int",
@@ -291,7 +291,7 @@ export function AdminConfigPage() {
                     <TableCell className="align-top text-xs text-muted-foreground">
                       <div>{entry.updated_by ?? "—"}</div>
                       <div className="tabular-nums">
-                        {entry.updated_at ? formatTime(entry.updated_at) : ""}
+                        {entry.updated_at ? formatBeijingTime(entry.updated_at) : ""}
                       </div>
                     </TableCell>
                     <TableCell className="text-right align-top">
@@ -481,7 +481,7 @@ export function AdminConfigPage() {
                         v{version.version}
                       </Badge>
                       <span className="tabular-nums">
-                        {formatTime(version.created_at)}
+                        {formatBeijingTime(version.created_at)}
                       </span>
                       <span>
                         · {version.actor_type} {version.actor_id}

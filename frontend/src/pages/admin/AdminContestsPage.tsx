@@ -51,6 +51,7 @@ import type {
 } from "@/lib/competition-types";
 import type { ContestParams } from "@/lib/competition-types";
 import { formatAmount } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 const STATUS_LABEL: Record<ContestStatus, string> = {
@@ -460,7 +461,7 @@ function EntriesCard({ contestId }: { contestId: number }) {
                     <Badge variant="outline">{entry.status}</Badge>
                   </TableCell>
                   <TableCell className="text-muted-foreground">
-                    {entry.joined_at ?? "—"}
+                    {formatBeijingTime(entry.joined_at, { date: true })}
                   </TableCell>
                   <TableCell className="text-right">
                     {entry.status === "pending" ? (

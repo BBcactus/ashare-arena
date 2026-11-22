@@ -64,7 +64,7 @@ import {
   MANUAL_PUBLISH_SEVERITIES,
   eventSeverityLabel,
 } from "@/lib/event-catalog";
-import { formatTime } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 const STATUS_LABEL: Record<string, string> = {
@@ -281,7 +281,7 @@ function EventsTab() {
                       }
                     >
                       <TableCell className="whitespace-nowrap text-muted-foreground">
-                        {formatTime(row.created_at)}
+                        {formatBeijingTime(row.created_at)}
                       </TableCell>
                       <TableCell className="text-sm">{row.type}</TableCell>
                       <TableCell>
@@ -415,7 +415,7 @@ function EventDetail({ eventId }: { eventId: number }) {
                 </TableCell>
                 <TableCell className="text-sm num">{wake.attempts}</TableCell>
                 <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                  {formatTime(wake.created_at)}
+                  {formatBeijingTime(wake.created_at)}
                 </TableCell>
               </TableRow>
             ))}
@@ -549,7 +549,7 @@ function DeadLettersTab() {
                     <SeverityBadge severity={row.event.severity} />
                   </TableCell>
                   <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                    {formatTime(row.created_at)}
+                    {formatBeijingTime(row.created_at)}
                   </TableCell>
                   <TableCell className="text-right">
                     <Button

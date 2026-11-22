@@ -49,13 +49,54 @@ const CONTEST_STATUS_LABEL: Record<string, string> = {
   cancelled: "已取消",
 };
 
+/**
+ * 切片进度：与 `admin-nav.ts` 的 slice 编号一一对应。
+ * 状态以实际交付为准——已交付的别再挂「待建设」，未做的收敛到最后一条。
+ */
 const SLICES = [
-  { key: "A", title: "认证底座", detail: "登录 / 会话 / 改密 / 路由守卫", done: true },
-  { key: "B", title: "只读运营台", detail: "Dashboard / Agent / 审计", done: false },
-  { key: "C", title: "配置与数据接口", detail: "热更新 / 回滚 / 五档分档", done: false },
-  { key: "D", title: "比赛全流程", detail: "七态流转 / 审核 / 结算", done: false },
-  { key: "E", title: "事件 / 任务 / 风控", detail: "重放 / 死信 / kill_switch", done: false },
-  { key: "F", title: "账号与导出", detail: "管理员 / trace / 导出", done: false },
+  {
+    key: "A",
+    title: "认证底座",
+    detail: "登录 / 会话 / 改密 / 路由守卫",
+    done: true,
+  },
+  {
+    key: "B",
+    title: "只读运营台",
+    detail: "Dashboard / Agent 只读 / 审计只读检索",
+    done: true,
+  },
+  {
+    key: "C",
+    title: "配置与数据接口",
+    detail: "配置中心 / 数据接口",
+    done: true,
+  },
+  {
+    key: "D",
+    title: "比赛与账户",
+    detail: "比赛全流程 / 账户管理",
+    done: true,
+  },
+  {
+    key: "E",
+    title: "事件 / 任务 / 风控",
+    detail: "事件管理 / 任务管理 / kill_switch 与熔断解除",
+    done: true,
+  },
+  {
+    key: "F",
+    title: "账号与策略",
+    detail: "管理员账号 / 龙头识别打分卡（候选池）/ Role·Playbook 管理",
+    done: true,
+  },
+  {
+    key: "—",
+    title: "待建设",
+    detail:
+      "Agent 写操作（mandate 编辑/冻结/撤销/apikey）· 风控参数编辑与自检 · 审计 trace/导出/IP+UA · watch 自选 · 大赛 agent_record 归档 · listener 运维化 · 行情遗留与 CI · 优化项",
+    done: false,
+  },
 ];
 
 function StatCard({

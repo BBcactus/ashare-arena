@@ -25,7 +25,7 @@ import {
   type AdminAuditQuery,
   type AdminAuditRow,
 } from "@/lib/admin-api";
-import { formatTime } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 const ACTOR_TYPES = [
@@ -199,8 +199,11 @@ export function AdminAuditPage() {
                         setExpanded(expanded === row.id ? null : row.id)
                       }
                     >
-                      <TableCell className="whitespace-nowrap text-muted-foreground">
-                        {formatTime(row.created_at)}
+                      <TableCell className="whitespace-nowrap tabular-nums text-muted-foreground">
+                        {formatBeijingTime(row.created_at, {
+                          date: true,
+                          seconds: true,
+                        })}
                       </TableCell>
                       <TableCell className="text-sm">
                         {row.actor_type}

@@ -37,7 +37,7 @@ import {
   type AdminTaskLastRun,
   type AdminTaskRunRow,
 } from "@/lib/admin-api";
-import { formatDate, formatTime } from "@/lib/format";
+import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
 
 const KIND_LABEL: Record<AdminTaskKind, string> = {
   daily: "每日",
@@ -67,8 +67,8 @@ function stateVariant(state: string) {
 
 function formatWhen(iso: string | null | undefined): string {
   if (!iso) return "—";
-  const day = formatDate(iso);
-  return day === "-" ? formatTime(iso) : `${day} ${formatTime(iso)}`;
+  const day = formatBeijingDate(iso);
+  return day === "-" ? formatBeijingTime(iso) : `${day} ${formatBeijingTime(iso)}`;
 }
 
 function formatDuration(ms: number | null | undefined): string {
@@ -109,7 +109,7 @@ function lastRunCell(last: AdminTaskLastRun | null) {
           {formatDuration(last.duration_ms)}
         </span>
         <span className="text-[11px] text-muted-foreground">
-          {formatTime(last.finished_at ?? last.started_at)}
+          {formatBeijingTime(last.finished_at ?? last.started_at)}
         </span>
       </div>
       {detail ? (
