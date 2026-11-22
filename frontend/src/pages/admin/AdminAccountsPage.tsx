@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Badge } from "@/components/ui/badge";
@@ -36,6 +36,7 @@ import {
   listAdminAccounts,
   listAdminAgents,
   listAdminPrincipals,
+  listPlatformUsers,
   renameAdminAccount,
   unarchiveAdminAccount,
   unbindAdminAccount,
@@ -77,6 +78,23 @@ export function AdminAccountsPage() {
     queryKey: ["admin", "agents"],
     queryFn: () => listAdminAgents(),
   });
+  const users = useQuery({
+    queryKey: ["admin", "users"],
+    queryFn: listPlatformUsers,
+  });
+
+  // principal_id → 归属人展示名：个人主体用用户名，agent 主体用「agent 编号 · 名字」。
+  // 账户接口只回 principal_id，这里用两份已有列表做客户端 join，不新增后端字段。
+  const owners = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const user of users.data?.items ?? []) {
+      map.set(user.principal_id, user.username);
+    }
+    for (const agent of agents.data?.items ?? []) {
+      map.set(agent.principal_id, `agent ${agent.agent_id} · ${agent.name}`);
+    }
+    return map;
+  }, [users.data, agents.data]);
 
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
@@ -205,11 +223,17 @@ export function AdminAccountsPage() {
                       </div>
                     </TableCell>
                     <TableCell className="text-sm">
-                      {accountKind(account)}
-                      <span className="text-muted-foreground">
-                        {" "}
-                        · {account.principal_id}
-                      </span>
+                      <div className="flex items-center gap-1">
+                        <span>{accountKind(account)}</span>
+                        <span className="text-muted-foreground">·</span>
+                        <span
+                          className="max-w-[180px] truncate"
+                          title={owners.get(account.principal_id)}
+                        >
+                          {owners.get(account.principal_id) ??
+                            `#${account.principal_id}`}
+                        </span>
+                      </div>
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
                       ¥{formatAmount(account.initial_capital)}

@@ -47,6 +47,9 @@ interface Credential {
   generated: boolean;
 }
 
+/** 与后端 `app/identity/application/users.py` 的 MIN_PASSWORD_LEN 对齐。 */
+const MIN_PASSWORD_LEN = 8;
+
 export function AdminUsersPage() {
   const queryClient = useQueryClient();
   const [keyword, setKeyword] = useState("");
@@ -55,6 +58,9 @@ export function AdminUsersPage() {
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [credential, setCredential] = useState<Credential | null>(null);
+  const [passwordTarget, setPasswordTarget] = useState<PlatformUser | null>(null);
+  const [passwordMode, setPasswordMode] = useState<"auto" | "custom">("auto");
+  const [customPassword, setCustomPassword] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<PlatformUser | null>(null);
   const [confirmName, setConfirmName] = useState("");
 
@@ -90,8 +96,12 @@ export function AdminUsersPage() {
   });
 
   const reset = useMutation({
-    mutationFn: (user: PlatformUser) => resetPlatformUserPassword(user.id),
+    mutationFn: (input: { user: PlatformUser; password?: string }) =>
+      resetPlatformUserPassword(input.user.id, input.password),
     onSuccess: (data) => {
+      setPasswordTarget(null);
+      setPasswordMode("auto");
+      setCustomPassword("");
       setCredential({
         username: data.user.username,
         password: data.password,
@@ -217,9 +227,14 @@ export function AdminUsersPage() {
                           size="sm"
                           variant="ghost"
                           disabled={reset.isPending}
-                          onClick={() => reset.mutate(user)}
+                          onClick={() => {
+                            reset.reset();
+                            setCustomPassword("");
+                            setPasswordMode("auto");
+                            setPasswordTarget(user);
+                          }}
                         >
-                          重置口令
+                          修改密码
                         </Button>
                         <Button
                           size="sm"
@@ -255,11 +270,10 @@ export function AdminUsersPage() {
               </TableBody>
             </Table>
           )}
-          {(create.isError || reset.isError || toggleStatus.isError || remove.isError) && (
+          {(create.isError || toggleStatus.isError || remove.isError) && (
             <p className="pt-2 text-sm text-destructive">
               {(
                 (create.error ||
-                  reset.error ||
                   toggleStatus.error ||
                   remove.error) as Error
               ).message}
@@ -272,7 +286,7 @@ export function AdminUsersPage() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>新建用户</DialogTitle>
-            <DialogDescription>口令留空自动生成，只显示一次。</DialogDescription>
+            <DialogDescription>密码留空自动生成，只显示一次。</DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             <div className="space-y-1.5">
@@ -296,7 +310,7 @@ export function AdminUsersPage() {
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="user-password">口令</Label>
+              <Label htmlFor="user-password">密码</Label>
               <Input
                 id="user-password"
                 value={password}
@@ -319,6 +333,83 @@ export function AdminUsersPage() {
       </Dialog>
 
       <Dialog
+        open={passwordTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setPasswordTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>修改密码</DialogTitle>
+            <DialogDescription>{passwordTarget?.username}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="flex items-center gap-1">
+              <Button
+                size="sm"
+                variant={passwordMode === "auto" ? "secondary" : "ghost"}
+                onClick={() => setPasswordMode("auto")}
+              >
+                自动生成
+              </Button>
+              <Button
+                size="sm"
+                variant={passwordMode === "custom" ? "secondary" : "ghost"}
+                onClick={() => setPasswordMode("custom")}
+              >
+                自定义
+              </Button>
+            </div>
+            {passwordMode === "auto" ? (
+              <p className="text-sm text-muted-foreground">
+                提交后生成随机密码，只显示一次。
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                <Label htmlFor="user-new-password">新密码</Label>
+                <Input
+                  id="user-new-password"
+                  type="password"
+                  value={customPassword}
+                  maxLength={128}
+                  autoComplete="new-password"
+                  placeholder={`至少 ${MIN_PASSWORD_LEN} 位`}
+                  onChange={(event) => setCustomPassword(event.target.value)}
+                />
+              </div>
+            )}
+            {reset.isError && (
+              <p className="text-sm text-destructive">
+                {(reset.error as Error).message}
+              </p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPasswordTarget(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={
+                reset.isPending ||
+                (passwordMode === "custom" &&
+                  customPassword.length < MIN_PASSWORD_LEN)
+              }
+              onClick={() => {
+                if (!passwordTarget) return;
+                reset.mutate({
+                  user: passwordTarget,
+                  password:
+                    passwordMode === "custom" ? customPassword : undefined,
+                });
+              }}
+            >
+              确认
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
         open={credential !== null}
         onOpenChange={(open) => {
           if (!open) setCredential(null);
@@ -326,9 +417,9 @@ export function AdminUsersPage() {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{credential?.generated ? "临时口令" : "口令已更新"}</DialogTitle>
+            <DialogTitle>{credential?.generated ? "临时密码" : "密码已更新"}</DialogTitle>
             <DialogDescription>
-              {credential?.username} 的新口令，关闭后不再显示。
+              {credential?.username} 的新密码，关闭后不再显示。
             </DialogDescription>
           </DialogHeader>
           <div className="flex items-center gap-2">

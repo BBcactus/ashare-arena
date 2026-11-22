@@ -12,6 +12,14 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：后台三页 UI 反馈修复（accounts / users / datasources，2026-11-22）
+
+- accounts 归属列：`AdminAccount` 只回 `principal_id`，页面加 `listPlatformUsers()` + `listAdminAgents()` 做客户端 join——个人主体显示 `username`，agent 主体显示 `agent <编号> · <名字>`，join 不到回落 `#<principal_id>`。没改后端；代价是账号页额外依赖 `identity:user:read` / `agent:agent:read`，缺权限时回落旧展示。
+- users：「重置口令」→「修改密码」，弹窗两模式（自动生成 / 自定义 ≥ 8 位，与后端 `MIN_PASSWORD_LEN` 对齐），`resetPlatformUserPassword(userId, password?)` 原本就支持空密码自动生成，前端只是把 `password` 透传；页面文案「口令 → 密码」统一。
+- datasources：点行（含 Enter / Space）开端点详情弹窗（全字段 + 参数 生效/覆盖/默认 + 最近一次 + 配置键）；列加「功能模块」= 注册表 `kind`；单元格 nowrap + truncate + `title`，操作列 `stopPropagation` 不误触发详情；`NaNms` 根因是 `duration_ms !== null` 对 `undefined` 也成立（`Math.round(undefined)` → NaN），统一改走 `formatMilliseconds` / `formatCount`，非数一律「—」。
+- 缺口（需后端补字段，本轮未动后端）：① 注册表 `EndpointSpec` 没有上游 url，`GET /admin/datasources` 不返回接口地址，需求里的「接口 url」要后端补 `url` 后才好展示；② 「所属模块」目前用 `kind`（中文端点功能名）承担，若要更粗的行情/涨停/资讯分类同样需后端字段；③ 后端报错文案仍是「口令至少 8 位」，与前端口径不一致。
+- 验证：`cd frontend && npm run build` ✓（`tsc -b` + `vite build` 13.8s）；环境里 `frontend/node_modules` 缺失时先 `npm install`（本片遇到）。
+
 ### ✅ 已落地：strategy 域 Role / Playbook + 6 个 MCP 工具（切片 2，2026-11-22）
 
 - 断链：`docs/agent-cycle-and-arena.md` §二 把 Role（授权对象）与 Playbook（打法模板）定义成一等概念，代码里 `backend/app/strategy/` 只有空 `__init__.py`——用户没法「选预设角色 / 自定义角色」，agent 也没法自己生成打法，`identity.agent.playbook_id` 一直是个裸 id。

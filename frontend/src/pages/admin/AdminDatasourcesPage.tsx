@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pause, Play, RefreshCw, Wifi } from "lucide-react";
 
@@ -76,6 +76,47 @@ function formatSeconds(value: unknown): string {
   return `${Number((seconds / 3600).toFixed(1))}h`;
 }
 
+/** 毫秒展示：null / undefined / 非数一律「—」，别把 undefined 算成 NaNms。 */
+function formatMilliseconds(value: unknown): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return `${Math.round(value)}ms`;
+}
+
+/** 计数值展示：非数一律「—」，与毫秒列同一口径。 */
+function formatCount(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "—";
+  const count = Number(value);
+  return Number.isFinite(count) ? String(count) : "—";
+}
+
+/** ISO 时间戳 → `YYYY-MM-DD HH:MM:SS`，供端点详情展示完整时点。 */
+function formatStamp(iso: string | null | undefined): string {
+  if (!iso || iso.length < 19) return iso ?? "—";
+  return iso.slice(0, 19).replace("T", " ");
+}
+
+/** 端点参数值展示：布尔/间隔/超时/降级链各自可读，缺值不冒充 0。 */
+function formatParamValue(param: string, value: unknown): string {
+  if (value === null || value === undefined) return "—";
+  if (param === "degradation") {
+    const chain = Array.isArray(value) ? value : [];
+    return chain.length === 0
+      ? "—"
+      : chain.map((code) => sourceName(String(code))).join("→");
+  }
+  if (typeof value === "boolean") return value ? "开" : "关";
+  if (param === "interval_seconds") return formatSeconds(value);
+  if (param === "timeout_ms") return formatMilliseconds(value);
+  return String(value);
+}
+
+/** 端点参数全集：生效值 / 默认值任一出现的键都列出来。 */
+function paramKeys(item: AdminDatasourceItem): string[] {
+  return Array.from(
+    new Set([...Object.keys(item.defaults), ...Object.keys(item.effective)])
+  );
+}
+
 function sourceName(code: string): string {
   return SOURCE_TONE[code] ?? code;
 }
@@ -122,11 +163,23 @@ function draftOf(item: AdminDatasourceItem): Draft {
   };
 }
 
+/** 详情弹窗的一行「字段 / 值」。 */
+function Field({ label, value }: { label: string; value: ReactNode }) {
+  return (
+    <div className="grid grid-cols-[6rem_1fr] items-start gap-2">
+      <span className="text-xs text-muted-foreground">{label}</span>
+      <div className="min-w-0 break-all text-sm">{value}</div>
+    </div>
+  );
+}
+
 export function AdminDatasourcesPage() {
   const queryClient = useQueryClient();
   const [source, setSource] = useState("");
 
   const [editing, setEditing] = useState<AdminDatasourceItem | null>(null);
+  // 详情只存 id，内容从最新列表里取，30s 轮询后弹窗里的健康数据跟着刷新
+  const [detailId, setDetailId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [draftReason, setDraftReason] = useState("");
   const [confirming, setConfirming] = useState(false);
@@ -250,6 +303,7 @@ export function AdminDatasourcesPage() {
 
   const items = endpoints.data?.items ?? [];
   const visible = source ? items.filter((item) => item.source === source) : items;
+  const detail = items.find((item) => item.id === detailId) ?? null;
   const sources = endpoints.data?.sources ?? [];
   const running = scheduler.data?.scheduler?.running ?? [];
   const baseline = endpoints.data?.health_baseline ?? "";
@@ -374,6 +428,7 @@ export function AdminDatasourcesPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>端点</TableHead>
+                  <TableHead>功能模块</TableHead>
                   <TableHead>时点</TableHead>
                   <TableHead className="text-right">间隔</TableHead>
                   <TableHead className="text-right">超时/重试</TableHead>
@@ -387,10 +442,33 @@ export function AdminDatasourcesPage() {
                   const enabled = Boolean(item.effective.enabled);
                   const health = item.health;
                   return (
-                    <TableRow key={item.id} className={enabled ? "" : "opacity-60"}>
+                    <TableRow
+                      key={item.id}
+                      className={`cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring ${
+                        enabled ? "" : "opacity-60"
+                      }`}
+                      tabIndex={0}
+                      onClick={() => setDetailId(item.id)}
+                      onKeyDown={(event) => {
+                        if (event.key !== "Enter" && event.key !== " ") return;
+                        event.preventDefault();
+                        setDetailId(item.id);
+                      }}
+                    >
                       <TableCell className="align-top">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-sm">{item.description}</span>
+                        <div
+                          className="max-w-[280px] truncate text-sm"
+                          title={item.description}
+                        >
+                          {item.description}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5">
+                          <span
+                            className="max-w-[160px] truncate font-mono text-[11px] text-muted-foreground"
+                            title={item.id}
+                          >
+                            {item.id}
+                          </span>
                           <Badge
                             variant="outline"
                             className="text-[10px] font-normal"
@@ -406,59 +484,75 @@ export function AdminDatasourcesPage() {
                             </Badge>
                           )}
                         </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-                          {item.id}
+                      </TableCell>
+                      <TableCell className="align-top text-sm text-muted-foreground">
+                        <div
+                          className="max-w-[160px] truncate"
+                          title={item.kind}
+                        >
+                          {item.kind}
                         </div>
                       </TableCell>
                       <TableCell className="align-top text-xs text-muted-foreground">
-                        <div className="tabular-nums">
+                        <div className="whitespace-nowrap tabular-nums">
                           {item.at ?? item.schedule_label}
                         </div>
-                        <div className="font-mono text-[11px]">
+                        <div
+                          className="max-w-[180px] truncate font-mono text-[11px]"
+                          title={item.job_names.join(" · ")}
+                        >
                           {item.job_names.join(" · ") || "—"}
                         </div>
                       </TableCell>
-                      <TableCell className="text-right align-top text-xs tabular-nums">
+                      <TableCell className="whitespace-nowrap text-right align-top text-xs tabular-nums">
                         {item.schedule === "interval"
                           ? formatSeconds(item.effective.interval_seconds)
                           : "—"}
                       </TableCell>
-                      <TableCell className="text-right align-top text-xs tabular-nums text-muted-foreground">
-                        {Number(item.effective.timeout_ms)}ms /{" "}
-                        {Number(item.effective.max_retries)}
+                      <TableCell className="whitespace-nowrap text-right align-top text-xs tabular-nums text-muted-foreground">
+                        {formatMilliseconds(item.effective.timeout_ms)} /{" "}
+                        {formatCount(item.effective.max_retries)}
                       </TableCell>
                       <TableCell className="align-top text-xs text-muted-foreground">
-                        {chainText(item)}
+                        <div
+                          className="max-w-[140px] truncate"
+                          title={chainText(item)}
+                        >
+                          {chainText(item)}
+                        </div>
                       </TableCell>
-                      <TableCell className="max-w-[260px] align-top text-xs">
-                        <div className="flex items-center gap-1.5">
-                          <Badge
-                            variant={healthVariant(health.state)}
-                            className="text-[10px] font-normal"
-                          >
-                            {HEALTH_LABEL[health.state] ?? health.state}
-                          </Badge>
-                          {health.duration_ms !== null ? (
-                            <span className="tabular-nums text-muted-foreground">
-                              {Math.round(health.duration_ms)}ms
+                      <TableCell className="align-top text-xs">
+                        <div className="max-w-[240px] space-y-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <Badge
+                              variant={healthVariant(health.state)}
+                              className="text-[10px] font-normal"
+                            >
+                              {HEALTH_LABEL[health.state] ?? health.state}
+                            </Badge>
+                            <span className="whitespace-nowrap tabular-nums text-muted-foreground">
+                              {formatMilliseconds(health.duration_ms)}
                             </span>
+                          </div>
+                          <div className="truncate text-[11px] text-muted-foreground">
+                            {health.last_success_at
+                              ? `成功于 ${formatTime(health.last_success_at)}`
+                              : "还没有成功记录"}
+                          </div>
+                          {health.error ? (
+                            <div
+                              className="mt-0.5 truncate text-[11px] text-destructive"
+                              title={health.error}
+                            >
+                              {health.error}
+                            </div>
                           ) : null}
                         </div>
-                        <div className="mt-0.5 text-[11px] text-muted-foreground">
-                          {health.last_success_at
-                            ? `成功于 ${formatTime(health.last_success_at)}`
-                            : "还没有成功记录"}
-                        </div>
-                        {health.error ? (
-                          <div
-                            className="mt-0.5 truncate text-[11px] text-destructive"
-                            title={health.error}
-                          >
-                            {health.error}
-                          </div>
-                        ) : null}
                       </TableCell>
-                      <TableCell className="text-right align-top">
+                      <TableCell
+                        className="text-right align-top"
+                        onClick={(event) => event.stopPropagation()}
+                      >
                         <div className="flex flex-wrap justify-end gap-1">
                           {canRun ? (
                             <>
@@ -525,6 +619,158 @@ export function AdminDatasourcesPage() {
           {(toggleEnabled.error as Error).message}
         </p>
       ) : null}
+
+      <Dialog
+        open={detail !== null}
+        onOpenChange={(open) => {
+          if (!open) setDetailId(null);
+        }}
+      >
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{detail?.description}</DialogTitle>
+            <DialogDescription className="font-mono text-xs">
+              {detail?.id}
+            </DialogDescription>
+          </DialogHeader>
+          {detail ? (
+            <div className="max-h-[65vh] space-y-4 overflow-y-auto pr-1">
+              <div className="space-y-1.5">
+                <Field label="功能模块" value={detail.kind} />
+                <Field label="数据源" value={detail.source_label} />
+                <Field
+                  label="时点"
+                  value={`${detail.at ?? "—"} · ${detail.schedule_label}`}
+                />
+                <Field
+                  label="采集任务"
+                  value={detail.job_names.join(" · ") || "—"}
+                />
+                <Field label="降级链" value={chainText(detail)} />
+                <Field
+                  label="状态"
+                  value={
+                    detail.effective.enabled === false ? "已暂停" : "运行中"
+                  }
+                />
+                {detail.note ? <Field label="备注" value={detail.note} /> : null}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs text-muted-foreground">参数</div>
+                <div className="grid grid-cols-[4.5rem_repeat(3,minmax(0,1fr))] gap-x-2 gap-y-1 text-xs">
+                  <span className="text-muted-foreground">参数</span>
+                  <span className="text-muted-foreground">生效</span>
+                  <span className="text-muted-foreground">覆盖</span>
+                  <span className="text-muted-foreground">默认</span>
+                  {paramKeys(detail).map((param) => (
+                    <div key={param} className="contents">
+                      <span>
+                        {PARAM_LABELS[param as DatasourceParam] ?? param}
+                      </span>
+                      <span className="truncate font-mono tabular-nums">
+                        {formatParamValue(param, detail.effective[param])}
+                      </span>
+                      <span className="truncate font-mono tabular-nums text-muted-foreground">
+                        {formatParamValue(param, detail.stored[param])}
+                      </span>
+                      <span className="truncate font-mono tabular-nums text-muted-foreground">
+                        {formatParamValue(param, detail.defaults[param])}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                {detail.limits.interval_seconds?.min !== undefined ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    间隔下限{" "}
+                    {formatSeconds(detail.limits.interval_seconds.min)}
+                    {detail.limits.interval_seconds.reason
+                      ? ` · ${detail.limits.interval_seconds.reason}`
+                      : ""}
+                  </p>
+                ) : null}
+                {detail.limits.timeout_ms?.min !== undefined ||
+                detail.limits.timeout_ms?.max !== undefined ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    超时区间 {formatMilliseconds(detail.limits.timeout_ms?.min)}
+                    {" – "}
+                    {formatMilliseconds(detail.limits.timeout_ms?.max)}
+                  </p>
+                ) : null}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs text-muted-foreground">最近一次</div>
+                <Field
+                  label="状态"
+                  value={
+                    <span className="flex items-center gap-1.5">
+                      <Badge
+                        variant={healthVariant(detail.health.state)}
+                        className="text-[10px] font-normal"
+                      >
+                        {HEALTH_LABEL[detail.health.state] ??
+                          detail.health.state}
+                      </Badge>
+                      <span className="tabular-nums text-muted-foreground">
+                        {formatMilliseconds(detail.health.duration_ms)}
+                      </span>
+                    </span>
+                  }
+                />
+                <Field
+                  label="任务"
+                  value={
+                    detail.health.job ??
+                    (detail.health.jobs.join(" · ") || "—")
+                  }
+                />
+                <Field label="开始" value={formatStamp(detail.health.started_at)} />
+                <Field
+                  label="结束"
+                  value={formatStamp(detail.health.finished_at)}
+                />
+                <Field
+                  label="最近成功"
+                  value={formatStamp(detail.health.last_success_at)}
+                />
+                {detail.health.error ? (
+                  <Field
+                    label="错误"
+                    value={
+                      <span className="text-destructive">
+                        {detail.health.error}
+                      </span>
+                    }
+                  />
+                ) : null}
+                {detail.health.result !== null &&
+                detail.health.result !== undefined ? (
+                  <Field
+                    label="结果"
+                    value={
+                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-md bg-muted/50 p-2 font-mono text-[11px]">
+                        {formatResult(detail.health.result)}
+                      </pre>
+                    }
+                  />
+                ) : null}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs text-muted-foreground">配置键</div>
+                {Object.entries(detail.config_keys).map(([param, key]) => (
+                  <Field
+                    key={param}
+                    label={PARAM_LABELS[param as DatasourceParam] ?? param}
+                    value={<span className="font-mono text-xs">{key}</span>}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
 
       <Dialog
         open={editing !== null}
@@ -754,9 +1000,9 @@ export function AdminDatasourcesPage() {
               >
                 {result?.ok ? "连通" : "失败"}
               </Badge>
-              {result?.latency !== null && result?.latency !== undefined ? (
+              {result && Number.isFinite(result.latency) ? (
                 <span className="tabular-nums">
-                  {result.elapsedLabel} {Math.round(result.latency)}ms
+                  {result.elapsedLabel} {formatMilliseconds(result.latency)}
                 </span>
               ) : null}
             </DialogDescription>

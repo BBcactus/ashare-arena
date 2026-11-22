@@ -224,6 +224,7 @@ POST /api/v1/admin/auth/login  {username, password}
 > - **暂停 = 跳过**：`DataScheduler` 看 `collection.<端点>.enabled`（启动时灌一次，改配置后立即生效）；env var 仍是总闸，env 关掉的任务不会注册，页面显示「未注册」而不是伪造成可跑。
 > - **健康看板是基础版**：只记「最近一次」result / error / 耗时 / 最近成功（`DataScheduler.health()`，内存级、进程重启归零）。成功率、P95、限流命中率需要全链路打点 + 时序存储，属优化阶段，本轮明确不做。
 > - **探活不写库**：`POST /{id}/probe` 只调一次上游适配器校验连通与格式，返回延迟与样例，落审计（`action=datasource.probe`）但不落业务表、不推进游标；手动触发（`action=datasource.run`）复用调度器同名任务，未到时点直接 409 说明原因。
+> - **页面交互（2026-11-22 反馈修复）**：一行一端点，单元格 nowrap + 溢出省略（`title` 悬浮看全）；点行（或 Enter / Space）开「端点详情」弹窗，展示功能模块 / 数据源 / 时点 / 任务 / 降级链 / 参数三态（生效 · 覆盖 · 默认）/ 最近一次 / 配置键。「功能模块」列取注册表 `kind`（中文端点功能名）；**上游接口 url 注册表没提供**，要展示需在 `EndpointSpec` 补 `url` 字段后由 `build_item` 带出。
 
 ### 3.6 事件管理（shared/events）
 
