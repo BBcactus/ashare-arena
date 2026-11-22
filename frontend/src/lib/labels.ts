@@ -33,6 +33,44 @@ export type Severity = 0 | 1 | 2;
 export type AuditActorType = "owner" | "agent" | "system" | "admin";
 /** 审计结论（同上文件 RESULTS）。 */
 export type AuditResult = "success" | "rejected" | "failed";
+/**
+ * 审计的作用对象类型（`audit_log.subject_type`）。
+ *
+ * 真库当前 20 个值；后 8 个是代码里还能写、但真库暂时没有的（`event` / `wake_queue` /
+ * `task` / `contest_entry` / `playbook` / `principal` / `role` / `user_account`），
+ * 一起给中文名，免得以后哪条落库又在表里露出原始 code。
+ * `subject_type` 还能由 MCP 工具自由传（`agent/api/routes.py` 的 `body.subject_type`），
+ * 无法穷举——`labelOf` 会回落原值。
+ */
+export type AuditSubjectType =
+  | "account"
+  | "admin_session"
+  | "admin_user"
+  | "agenda"
+  | "agent"
+  | "agent_conversation"
+  | "apikey"
+  | "binding"
+  | "breaker"
+  | "chat_message"
+  | "config"
+  | "contest"
+  | "datasource_endpoint"
+  | "note"
+  | "order"
+  | "plan"
+  | "stock"
+  | "system"
+  | "user"
+  | "watch_item"
+  | "contest_entry"
+  | "event"
+  | "playbook"
+  | "principal"
+  | "role"
+  | "task"
+  | "user_account"
+  | "wake_queue";
 /** Agent 的在线度（管理端列表，由最近一次心跳合成）。 */
 export type Liveness = "online" | "idle" | "offline";
 /** API Key / 配对码状态（`identity/domain/models.py`）。 */
@@ -97,6 +135,37 @@ export const AUDIT_RESULT_LABEL: Record<AuditResult, string> = {
   success: "成功",
   rejected: "被拒",
   failed: "失败",
+};
+
+export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
+  account: "账户",
+  admin_session: "管理员会话",
+  admin_user: "管理员账号",
+  agenda: "议程",
+  agent: "Agent",
+  agent_conversation: "Agent 对话",
+  apikey: "API Key",
+  binding: "账户绑定",
+  breaker: "熔断器",
+  chat_message: "聊天消息",
+  config: "配置",
+  contest: "比赛",
+  datasource_endpoint: "数据源端点",
+  note: "笔记",
+  order: "订单",
+  plan: "交易计划",
+  stock: "股票",
+  system: "系统",
+  user: "用户",
+  watch_item: "自选",
+  contest_entry: "报名记录",
+  event: "事件",
+  playbook: "打法",
+  principal: "资金主体",
+  role: "角色",
+  task: "定时任务",
+  user_account: "用户账号",
+  wake_queue: "唤醒队列",
 };
 
 export const LIVENESS_LABEL: Record<Liveness, string> = {

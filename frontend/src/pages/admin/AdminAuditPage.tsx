@@ -36,7 +36,12 @@ import {
   type AdminAuditRow,
 } from "@/lib/admin-api";
 import { saveBlob } from "@/lib/download";
-import { AUDIT_ACTOR_LABEL, AUDIT_RESULT_LABEL, labelOf } from "@/lib/labels";
+import {
+  AUDIT_ACTOR_LABEL,
+  AUDIT_RESULT_LABEL,
+  AUDIT_SUBJECT_LABEL,
+  labelOf,
+} from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -269,7 +274,10 @@ export function AdminAuditPage() {
                           </span>
                         ) : null}
                       </TableCell>
-                      <TableCell className="text-sm text-muted-foreground">
+                      <TableCell
+                        className="text-sm text-muted-foreground"
+                        title={row.subject_type ?? undefined}
+                      >
                         {subjectOf(row)}
                       </TableCell>
                       <TableCell>
@@ -351,7 +359,8 @@ export function AdminAuditPage() {
 
 function subjectOf(row: AdminAuditRow): string {
   if (!row.subject_type) return "—";
-  return row.subject_id ? `${row.subject_type} #${row.subject_id}` : row.subject_type;
+  const name = labelOf(AUDIT_SUBJECT_LABEL, row.subject_type);
+  return row.subject_id ? `${name} #${row.subject_id}` : name;
 }
 
 function ResultBadge({ result }: { result: string }) {

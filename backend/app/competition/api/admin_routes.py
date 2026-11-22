@@ -214,7 +214,7 @@ async def admin_settle_contest(contest_id: int, request: Request, admin: AdminSe
                 action="admin.contest.settle",
                 subject_type="contest",
                 subject_id=str(contest_id),
-                result="ok",
+                result="success",
                 detail={"paid": result["paid"], "eliminated": result["eliminated"]},
             ),
         )

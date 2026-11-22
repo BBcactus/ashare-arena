@@ -28,13 +28,15 @@ class AuditLog(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    actor_type: Mapped[str] = mapped_column(TEXT, nullable=False)  # agent/owner/system
+    #: owner / agent / system / admin —— 四个值由 `ck_audit_log_actor_type` 约束。
+    actor_type: Mapped[str] = mapped_column(TEXT, nullable=False)
     actor_id: Mapped[str] = mapped_column(TEXT, nullable=False)
     action: Mapped[str] = mapped_column(TEXT, nullable=False)  # place_order/cancel/wake.done...
     subject_type: Mapped[str | None] = mapped_column(TEXT)
     subject_id: Mapped[str | None] = mapped_column(TEXT)
     trace_id: Mapped[str | None] = mapped_column(TEXT)
-    result: Mapped[str] = mapped_column(TEXT, nullable=False)  # ok/denied/error
+    #: success / rejected / failed —— 三个值由 `ck_audit_log_result` 约束。
+    result: Mapped[str] = mapped_column(TEXT, nullable=False)
     detail: Mapped[dict] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )

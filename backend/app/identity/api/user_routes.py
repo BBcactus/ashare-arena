@@ -224,7 +224,7 @@ async def create_my_agent(user: UserDep, body: MyAgentBody):
         await audit_record(
             session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.agent.create",
                 subject_type="agent",
@@ -361,7 +361,7 @@ async def set_my_agent_status(user: UserDep, agent_id: int, body: SetMyAgentStat
         await audit_record(
             session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.agent.status",
                 subject_type="agent",
@@ -397,7 +397,7 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
         await audit_record(
             session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.agent.update",
                 subject_type="agent",
@@ -421,7 +421,7 @@ async def unbind_my_agent(user: UserDep, agent_id: int):
         await audit_record(
             session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.agent.unbind",
                 subject_type="agent",
@@ -445,7 +445,7 @@ async def delete_my_agent(user: UserDep, agent_id: int):
         await audit_record(
             session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.agent.delete",
                 subject_type="agent",
@@ -527,7 +527,7 @@ async def my_pairing_code(
         await audit_record(
             session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.pairing.issue",
                 subject_type="agent",
@@ -564,7 +564,7 @@ async def my_issue_key(user: UserDep, agent_id: int, body: IssueMyKeyBody | None
         await audit_record(
             session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.apikey.issue",
                 subject_type="agent",
@@ -608,7 +608,7 @@ async def my_revoke_key(user: UserDep, key_id: int):
         await audit_record(
             session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.apikey.revoke",
                 subject_type="apikey",
