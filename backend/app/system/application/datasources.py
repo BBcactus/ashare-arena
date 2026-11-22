@@ -27,6 +27,7 @@ from app.system.domain.datasource import (
     AUDIT_SUBJECT_TYPE,
     CONFIG_GROUP,
     ENDPOINTS,
+    PARAM_AT,
     PARAM_DEGRADATION,
     PARAM_ENABLED,
     PARAM_INTERVAL,
@@ -43,6 +44,7 @@ from app.system.domain.datasource import (
     endpoint_for_job,
     merge_params,
     overrides_from_entries,
+    parse_at,
     validate_param,
 )
 
@@ -53,6 +55,7 @@ RESULT_SAMPLE_LIMIT = 400
 _PARAM_DESCRIPTIONS = {
     PARAM_ENABLED: "采集开关（关掉后调度器跳过该端点）",
     PARAM_INTERVAL: "采集间隔（秒）",
+    PARAM_AT: "每日采集时点（只能在铁律窗口内往后调）",
     PARAM_TIMEOUT: "单次请求超时（毫秒）",
     PARAM_RETRIES: "失败重试次数",
     PARAM_DEGRADATION: "降级链（主源失败时的备用源顺序）",
@@ -90,8 +93,8 @@ class CollectionSwitch:
 
     启动时 `from_entries` 灌一次 `config` 表；后台 PUT 成功后 `apply` 立刻生效，
     不需要重启。`enabled` 关掉 → 调度器跳过该端点的所有任务；`interval_seconds`
-    改小/改大 → 周期任务下一轮就按新间隔算冷却。时点（`at`）不在开关范围内：
-    竞价窗口、涨停池 15:05、龙虎榜 16:00 是铁律，不可配。
+    改小/改大 → 周期任务下一轮就按新间隔算冷却。`at` 只对 daily 端点生效，
+    且写入前已经过注册表铁律窗口校验（`at_min` / `at_max`），这里只做读取。
     """
 
     def __init__(self) -> None:
@@ -122,6 +125,12 @@ class CollectionSwitch:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
         return default
+
+    def job_at(self, job_name: str, default: time) -> time:
+        """daily 任务生效时点：`collection.<id>.at` 覆盖 > 注册表默认。"""
+        spec = endpoint_for_job(job_name)
+        value = self._params.get(spec.id, {}).get(PARAM_AT) if spec else None
+        return parse_at(value) or default
 
 
 def _at_label(at: time | None) -> str | None:
@@ -177,9 +186,11 @@ def build_item(
         "source_label": SOURCE_LABELS.get(spec.source, spec.source),
         "kind": spec.kind,
         "description": spec.description,
+        "url": spec.url,
         "schedule": spec.schedule,
         "schedule_label": SCHEDULE_LABELS.get(spec.schedule, spec.schedule),
-        "at": _at_label(spec.at),
+        # 展示「生效时点」而不是注册表默认：后台改了就立刻在这里看到
+        "at": effective.get(PARAM_AT) or _at_label(spec.at),
         "job_names": list(spec.job_names),
         # stored=config 表里的覆盖值（None=未覆盖），前端做 old_value 乐观锁与「已改」标记
         "stored": {param: overrides.get(param) for param in spec.editable_params},
@@ -418,10 +429,10 @@ class RunDatasource:
                 code="datasource.no_task",
                 detail={"id": spec.id},
             )
-        registered = {job["name"] for job in self._scheduler.status().get("jobs", [])}
-        registered |= {
-            job["name"] for job in self._scheduler.status().get("interval_jobs", [])
-        }
+        status = self._scheduler.status()
+        daily_jobs = status.get("jobs", [])
+        registered = {job["name"] for job in daily_jobs}
+        registered |= {job["name"] for job in status.get("interval_jobs", [])}
         job_name = next((name for name in spec.job_names if name in registered), None)
         if job_name is None:
             raise Conflict(
@@ -431,11 +442,22 @@ class RunDatasource:
             )
         if spec.schedule == SCHEDULE_DAILY and not self._scheduler.force_session:
             now = now_cn()
-            if spec.at is not None and now.time() < spec.at:
+            # 时点可配：以调度器当前生效时点为准（status 已应用 config 覆盖），
+            # 没有对应任务时退回注册表默认。status 只到分钟，未覆盖时保留注册表精度（竞价带 5 秒）
+            effective_at = spec.at
+            row = next((job for job in daily_jobs if job["name"] in spec.job_names), None)
+            row_at = parse_at(row.get("at")) if row is not None else None
+            if row_at is not None and _at_label(row_at) != _at_label(spec.at):
+                effective_at = row_at
+            if effective_at is not None and now.time() < effective_at:
                 raise Conflict(
-                    f"{spec.kind} 定时在 {_at_label(spec.at)}，当前 {now:%H:%M} 未到时点",
+                    f"{spec.kind} 定时在 {_at_label(effective_at)}，当前 {now:%H:%M} 未到时点",
                     code="datasource.not_due",
-                    detail={"id": spec.id, "at": _at_label(spec.at), "now": now.isoformat()},
+                    detail={
+                        "id": spec.id,
+                        "at": _at_label(effective_at),
+                        "now": now.isoformat(),
+                    },
                 )
 
         outcome = await self._scheduler.run_now(job_name)

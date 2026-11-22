@@ -3,7 +3,7 @@
 **端点清单是代码事实，不落表**：数据源 × 端点（行情 / 五档 / K 线 / 涨停池 / 龙虎榜 …）
 由各适配器与 `DataScheduler` 的任务表决定，写进库里只会两边漂移，还要一份迁移。
 后台只把**可调参数**（`enabled` / `interval_seconds` / `timeout_ms` / `max_retries` /
-`degradation`）读写到 `config` 表的 `collection.<端点id>.*`，走切片 C 同一套配置服务
+`degradation` / daily 端点的 `at`）读写到 `config` 表的 `collection.<端点id>.*`，走切片 C 同一套配置服务
 （乐观锁 + `audit_log`），不另写一套配置读写。
 
 为什么放 `system` 域而不是 `marketdata`：
@@ -15,7 +15,9 @@
 
 口径约束（不可被本页参数破坏，见 `docs/collection-schedule.md` §五）：
 - 竞价只在 09:25–09:31 窗口内有效，涨停池 15:05 前不是最终版，龙虎榜 16:00 后才公布，
-  财联社不翻页必须定时落库——所以**时点不可配**，本页只能配「采不采 / 间隔 / 超时 / 重试 / 降级」；
+  财联社不翻页必须定时落库——所以**时点只能在铁律窗口内往后调**：每个 daily 端点带
+  `at_min` / `at_max` 硬边界（校验不过直接 422），`seal` 因为一天三个时点、单个 `at`
+  表达不了而整体不开放时点编辑；
 - 降级链只允许写入**真实存在的适配器**（如五档只有腾讯：东财明确拒绝返回五档，
   新浪目前只有指数 K 线适配器），不凭空造源。
 """
@@ -45,6 +47,7 @@ PARAM_INTERVAL = "interval_seconds"
 PARAM_TIMEOUT = "timeout_ms"
 PARAM_RETRIES = "max_retries"
 PARAM_DEGRADATION = "degradation"
+PARAM_AT = "at"
 
 # 数据源 id → 展示名。顺序即后台分组顺序。
 SOURCE_LABELS: dict[str, str] = {
@@ -72,8 +75,15 @@ RETRIES_MIN = 0
 RETRIES_MAX = 5
 
 _COMMON_PARAMS = (PARAM_TIMEOUT, PARAM_RETRIES, PARAM_DEGRADATION)
-_DAILY_PARAMS = (PARAM_ENABLED, *_COMMON_PARAMS)
+_DAILY_PARAMS = (PARAM_ENABLED, PARAM_AT, *_COMMON_PARAMS)
+# seal 一天三个时点，单个 at 表达不了 → 不开放时点，其余参数照旧
+_DAILY_PARAMS_LOCKED_AT = (PARAM_ENABLED, *_COMMON_PARAMS)
 _INTERVAL_PARAMS = (PARAM_ENABLED, PARAM_INTERVAL, *_COMMON_PARAMS)
+
+
+def _at_text(moment: time | None) -> str | None:
+    """时点的对外口径：统一 `HH:MM`（config 里存字符串，前端 `type=time` 直接可用）。"""
+    return moment.strftime("%H:%M") if moment is not None else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +94,10 @@ class EndpointSpec:
     读路径端点没有调度任务，`job_names` 为空。
     `degradation_options` 是**真实存在**的备用源，顺序可调，不能新增不存在的适配器。
     `probe` 是 infrastructure 侧探活例程的键（见 `datasource_probe.py`）。
+    `url` 是该端点**主请求**的上游地址（host+path），只作后台展示；派生端点没有独立
+    上游时为 None（不编造）。
+    `at_min` / `at_max` 是时点编辑的硬边界（铁律窗口，None=该侧不设界）；
+    `at_editable=False` 表示一个 `at` 表达不了它的多个时点（如 seal 一天三次）。
     """
 
     id: str
@@ -93,6 +107,10 @@ class EndpointSpec:
     schedule: str
     probe: str
     at: time | None = None
+    at_min: time | None = None
+    at_max: time | None = None
+    at_editable: bool = True
+    url: str | None = None
     interval_seconds: float | None = None
     timeout_ms: int = 15_000
     max_retries: int = 2
@@ -112,7 +130,7 @@ class EndpointSpec:
         if self.schedule == SCHEDULE_INTERVAL:
             return _INTERVAL_PARAMS
         if self.schedule == SCHEDULE_DAILY:
-            return _DAILY_PARAMS
+            return _DAILY_PARAMS if self.at_editable else _DAILY_PARAMS_LOCKED_AT
         return _COMMON_PARAMS
 
     def config_key(self, param: str) -> str:
@@ -128,6 +146,8 @@ class EndpointSpec:
             values[PARAM_ENABLED] = True
         if self.schedule == SCHEDULE_INTERVAL:
             values[PARAM_INTERVAL] = self.interval_seconds
+        if self.schedule == SCHEDULE_DAILY and self.at_editable and self.at is not None:
+            values[PARAM_AT] = _at_text(self.at)
         return values
 
     def limits(self) -> dict[str, dict[str, Any]]:
@@ -146,6 +166,14 @@ class EndpointSpec:
                 # 下限不是审美：是上游限流下限，低于它会被封 IP，必须拒绝保存
                 "reason": "低于数据源限流下限会触发限流/断连",
             }
+        if self.schedule == SCHEDULE_DAILY and self.at_editable:
+            # 只给真正存在的边界：None 的一侧前端不渲染 min/max，后端也不校验
+            at_limits: dict[str, Any] = {}
+            if self.at_min is not None:
+                at_limits["min"] = _at_text(self.at_min)
+            if self.at_max is not None:
+                at_limits["max"] = _at_text(self.at_max)
+            limits[PARAM_AT] = at_limits
         return limits
 
 
@@ -157,6 +185,10 @@ def _daily(
     probe: str,
     *,
     description: str,
+    url: str | None = None,
+    at_min: time | None = None,
+    at_max: time | None = None,
+    at_editable: bool = True,
     job_names: tuple[str, ...] = (),
     degradation_options: tuple[str, ...] = (),
     note: str | None = None,
@@ -169,6 +201,10 @@ def _daily(
         schedule=SCHEDULE_DAILY,
         probe=probe,
         at=at,
+        at_min=at_min,
+        at_max=at_max,
+        at_editable=at_editable,
+        url=url,
         degradation=degradation_options,
         degradation_options=degradation_options,
         job_names=job_names,
@@ -185,6 +221,9 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(9, 25, 5),
         "auction",
         description="东财 clist 全市场，落 auction_daily",
+        url="https://push2.eastmoney.com/api/qt/clist/get",
+        at_min=time(9, 25),
+        at_max=time(9, 31),
         job_names=("auction-snapshot",),
         note="只在 09:25–09:31 窗口内有效，时点外触发用例自己跳过（不伪造）",
     ),
@@ -195,8 +234,10 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(10, 0),
         "quotes",
         description="池子并集封单额，落 seal_snapshot",
+        url="https://push2ex.eastmoney.com/getTopicZTPool",
+        at_editable=False,
         job_names=("seal:10:00", "seal:11:00", "seal:14:30"),
-        note="一天三个时点（10:00 / 11:00 / 14:30），暂停/恢复对整个端点生效",
+        note="一天三个时点（10:00 / 11:00 / 14:30），暂停/恢复对整个端点生效；单个时点表达不了，故不开放时点编辑",
     ),
     _daily(
         "pools",
@@ -205,6 +246,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(15, 5),
         "pool",
         description="落 zt_pool / zb_pool / dt_pool",
+        url="https://push2ex.eastmoney.com/getTopicZTPool",
+        at_min=time(15, 5),
         job_names=("pools",),
         note="15:05 前不是最终版（铁律 2）",
     ),
@@ -215,6 +258,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(15, 6),
         "reasons",
         description="同花顺涨停原因，落 zt_reason",
+        url="https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool",
+        at_min=time(15, 6),
         job_names=("reasons",),
     ),
     _daily(
@@ -224,8 +269,9 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(15, 7),
         "pool",
         description="池子 + 行情算情绪指标，落 emotion_daily",
+        at_min=time(15, 7),
         job_names=("emotion",),
-        note="探活走池子端点（情绪指标由池子与行情派生，没有独立上游）",
+        note="探活走池子端点（情绪指标由池子与行情派生，没有独立上游 URL）",
     ),
     _daily(
         "minute",
@@ -234,6 +280,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(15, 10),
         "minute",
         description="池子并集的 5 分钟线，落 kline_minute",
+        url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
+        at_min=time(15, 10),
         job_names=("minute",),
     ),
     _daily(
@@ -243,6 +291,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(15, 20),
         "flows",
         description="池子并集的主子净额，落 stock_flow",
+        url="https://push2.eastmoney.com/api/qt/ulist.np/get",
+        at_min=time(15, 20),
         job_names=("flows",),
     ),
     _daily(
@@ -252,6 +302,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(15, 21),
         "themes",
         description="个股题材 + 题材榜，落 stock_theme / theme_daily",
+        url="https://push2.eastmoney.com/api/qt/stock/get",
+        at_min=time(15, 21),
         job_names=("themes",),
     ),
     _daily(
@@ -261,6 +313,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(15, 25),
         "sector_list",
         description="行业/概念板块当日榜，落 sector_daily",
+        url="https://push2.eastmoney.com/api/qt/clist/get",
+        at_min=time(15, 25),
         job_names=("sector",),
     ),
     _daily(
@@ -270,6 +324,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(15, 30),
         "index_kline",
         description="6 条指数增量 upsert，落 index_kline",
+        url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
+        at_min=time(15, 30),
         job_names=("index",),
         degradation_options=("tencent", "sina"),
     ),
@@ -280,6 +336,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(15, 40),
         "sector_flow_history",
         description="逐板块回填资金流日线，落 sector_flow_daily",
+        url="https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
+        at_min=time(15, 40),
         job_names=("sector-flow",),
     ),
     _daily(
@@ -289,6 +347,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(16, 0),
         "members",
         description="逐板块成分，落 sector_member",
+        url="https://push2.eastmoney.com/api/qt/clist/get",
+        at_min=time(16, 0),
         job_names=("members",),
     ),
     _daily(
@@ -298,6 +358,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(18, 0),
         "lhb",
         description="龙虎榜 + 席位 + 派生统计，落 lhb_record / lhb_seat / lhb_*_stat",
+        url="https://datacenter-web.eastmoney.com/api/data/v1/get",
+        at_min=time(16, 0),
         job_names=("lhb",),
         note="16:00 后才公布（铁律 3）",
     ),
@@ -308,6 +370,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="≤200 只 tick + ≤50 只五档，落 quote_tick / quote_book",
         schedule=SCHEDULE_INTERVAL,
         probe="snapshot",
+        url="https://push2.eastmoney.com/api/qt/ulist.np/get",
         interval_seconds=30.0,
         min_interval_seconds=10.0,
         max_interval_seconds=3_600.0,
@@ -323,6 +386,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="三源并发拉最新一页，落 news",
         schedule=SCHEDULE_INTERVAL,
         probe="news",
+        url="https://www.cls.cn/v1/roll/get_roll_list",
         interval_seconds=1_200.0,
         min_interval_seconds=300.0,
         max_interval_seconds=86_400.0,
@@ -338,6 +402,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径：盘后优先读库，盘中 东财 → 腾讯",
         schedule=SCHEDULE_ON_DEMAND,
         probe="quotes",
+        url="https://push2.eastmoney.com/api/qt/ulist.np/get",
         degradation=("tencent",),
         degradation_options=("tencent",),
         note="读路径不进调度，enabled 不适用（参数只记录，改超时/重试需重启进程生效）",
@@ -349,6 +414,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径：腾讯批量盘口（东财不返回五档）",
         schedule=SCHEDULE_ON_DEMAND,
         probe="depth",
+        url="https://qt.gtimg.cn/q=",
         note="暂无备用源：新浪适配器只覆盖指数 K 线，五档降级链只有腾讯（缺口记 roadmap）",
     ),
     EndpointSpec(
@@ -358,6 +424,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径：盘后读库，盘中 东财 → 腾讯 → 新浪",
         schedule=SCHEDULE_ON_DEMAND,
         probe="kline",
+        url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
         degradation=("tencent", "sina"),
         degradation_options=("tencent", "sina"),
         note="读路径不进调度，enabled 不适用",
@@ -405,7 +472,7 @@ def validate_param(spec: EndpointSpec, param: str, value: Any) -> Any:
     """单参数校验 + 归一化（前端可能传字符串/浮点，这里统一成后端口径）。"""
     if param not in spec.editable_params:
         raise InvalidArgument(
-            f"{spec.id} 不支持修改 {param}（端点身份与时点不可配）",
+            f"{spec.id} 不支持修改 {param}（端点身份不可改；时点仅 daily 端点可配，且受铁律窗口约束）",
             code="datasource.param_not_editable",
             detail={"id": spec.id, "param": param, "editable": list(spec.editable_params)},
         )
@@ -449,11 +516,66 @@ def validate_param(spec: EndpointSpec, param: str, value: Any) -> Any:
                 detail={"id": spec.id, "param": param, "value": value},
             )
         return validate_interval(spec, float(value))
+    if param == PARAM_AT:
+        return validate_at(spec, value)
     if param == PARAM_DEGRADATION:
         return validate_degradation(spec, value)
     raise InvalidArgument(  # 防御：新增参数忘了接分支
         f"未知参数：{param}", code="datasource.invalid_param", detail={"id": spec.id}
     )
+
+
+def validate_at(spec: EndpointSpec, value: Any) -> str:
+    """时点校验：只允许在铁律窗口内调整（`at_min` / `at_max` 是硬门禁）。
+
+    接受 `"HH:MM"` 字符串或 `datetime.time`，归一化成 `"HH:MM"` 落 config。
+    提前 = 数据还没最终版（涨停池 15:05 / 龙虎榜 16:00 / 竞价 09:25）；
+    推后不设上限的端点也不能跨日，前端只让选当天时点。
+    """
+    if isinstance(value, time):
+        moment = value
+    elif isinstance(value, str):
+        try:
+            moment = time.fromisoformat(value.strip())
+        except ValueError:
+            raise InvalidArgument(
+                f"{spec.kind} 的时点应为 HH:MM，收到 {value!r}",
+                code="datasource.invalid_param",
+                detail={"id": spec.id, "param": PARAM_AT, "value": value},
+            ) from None
+    else:
+        raise InvalidArgument(
+            f"{spec.kind} 的时点应为 HH:MM 字符串或 time",
+            code="datasource.invalid_param",
+            detail={"id": spec.id, "param": PARAM_AT, "value": value},
+        )
+    moment = moment.replace(tzinfo=None)
+    if spec.at_min is not None and moment < spec.at_min:
+        raise InvalidArgument(
+            f"{spec.kind} 时点不能早于 {_at_text(spec.at_min)}"
+            "（铁律：该时点前数据不是最终版或尚未公布）",
+            code="datasource.at_below_floor",
+            detail={"id": spec.id, "min": _at_text(spec.at_min), "value": _at_text(moment)},
+        )
+    if spec.at_max is not None and moment > spec.at_max:
+        raise InvalidArgument(
+            f"{spec.kind} 时点不能晚于 {_at_text(spec.at_max)}",
+            code="datasource.at_above_ceiling",
+            detail={"id": spec.id, "max": _at_text(spec.at_max), "value": _at_text(moment)},
+        )
+    return _at_text(moment) or ""
+
+
+def parse_at(value: Any) -> time | None:
+    """config 里的时点值 → `time`；缺失或脏值返回 None（调度器回退注册表默认时点）。"""
+    if isinstance(value, time):
+        return value.replace(tzinfo=None)
+    if isinstance(value, str):
+        try:
+            return time.fromisoformat(value.strip()).replace(tzinfo=None)
+        except ValueError:
+            return None
+    return None
 
 
 def validate_interval(spec: EndpointSpec, seconds: float) -> float:

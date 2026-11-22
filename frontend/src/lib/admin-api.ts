@@ -824,6 +824,7 @@ export interface AdminDatasourceHealth {
 export type DatasourceParam =
   | "enabled"
   | "interval_seconds"
+  | "at"
   | "timeout_ms"
   | "max_retries"
   | "degradation";
@@ -835,12 +836,20 @@ export interface DatasourceParamLimit {
   reason?: string;
 }
 
+/** 时点边界与数值参数不同，用 `HH:MM` 字符串（直接喂 `input[type=time]`）。 */
+export interface DatasourceAtLimit {
+  min?: string;
+  max?: string;
+}
+
 export interface AdminDatasourceItem {
   id: string;
   source: string;
   source_label: string;
   kind: string;
   description: string;
+  /** 上游主请求地址，只读展示；派生端点（如 emotion）没有独立上游时为 null。 */
+  url: string | null;
   /** `daily` / `interval` / `on_demand`。 */
   schedule: string;
   schedule_label: string;
@@ -851,7 +860,9 @@ export interface AdminDatasourceItem {
   effective: Record<string, unknown>;
   defaults: Record<string, unknown>;
   editable: DatasourceParam[];
-  limits: Partial<Record<DatasourceParam, DatasourceParamLimit>>;
+  limits: Partial<Record<Exclude<DatasourceParam, "at">, DatasourceParamLimit>> & {
+    at?: DatasourceAtLimit;
+  };
   config_keys: Record<string, string>;
   note: string | null;
   health: AdminDatasourceHealth;

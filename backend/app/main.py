@@ -188,6 +188,7 @@ async def lifespan(app: FastAPI):
             datasource_switch.job_enabled(name) and task_switch.enabled(name)
         ),
         interval_of=datasource_switch.job_interval,
+        at_of=datasource_switch.job_at,
         history=task_run_history,
     )
 
