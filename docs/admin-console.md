@@ -188,6 +188,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - 编辑即热更新（配置服务统一下发），**展示旧值 / 新值 diff**，支持按版本回滚。
 - 写死类（交易所规则 / 券商风控 / 费用）**不出现**在配置中心——只读说明页。
 - 每次变更写 `audit_log`：`action=config.update`，`detail={key, old, new}`。
+- **已落地（切片 C）**：`system` 域 `ConfigRepositoryPort`（domain）+ `ListConfig / SetConfig / ConfigHistory / RollbackConfig`（application）+ `SqlConfigRepository`（infrastructure）+ `GET/PUT /api/v1/admin/config*`（api）；历史不另建表，直接读 `audit_log` 的 `config.update` 链（版本号 = 审计行 id），回滚本身也写一条新审计；`old_value` 乐观锁冲突回 409；`risk.kill_switch` 等保留键只读（由风控页维护，直接改原始 JSON 会破坏其状态机与审计链）。
 
 ### 3.4 风控与运维（risk + system）
 

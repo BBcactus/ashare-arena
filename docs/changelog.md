@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：后台配置中心 `/admin/config`（切片 C，2026-11-22）
+
+- 断链：`config-and-decoupling.md` §六要求的「配置服务统一入口」一直没落地，代码里只有 `trading/infrastructure/sql_repository.py` 直查 `config` 表（kill_switch 一行）；后台 `/admin/config` 只是 `AdminPlaceholderPage`。
+- 后端（`system` 域四层）：
+  - `domain/config.py`：配置实体 + 值类型（`int/float/bool/str/list/dict/json`）校验 + 保留键（`risk.kill_switch` 由风控页维护，配置中心只读）+ ②③类写死配置只读说明。`None` 不当合法值（配置没有「空值」语义）。
+  - `application/config.py`：`ConfigRepositoryPort` + `ListConfig / SetConfig / ConfigHistory / RollbackConfig`。写路径统一 `old_value` 乐观锁（不一致 409）、保留键 403、每次变更落 `audit_log`（`action=config.update`、`detail={key,scope,old,new,value_type,description,reason}`）；回滚额外带 `rollback_from`，且本身也写一条新审计。
+  - `infrastructure/config_repository.py`：`SqlConfigRepository`（`config` 表 `(key,scope)` upsert；历史直接读 `audit_log` 的 `config.update` 链，版本号 = 审计行 id，**不另建历史表**）。
+  - `api/admin_config_routes.py`：`GET /api/v1/admin/config?group=`、`PUT /api/v1/admin/config/{key}`、`GET .../{key}/history`、`POST .../{key}/rollback`；权限点复用迁移 `20261120_b7c1d2e3f4a5` 已种子的 `config:param:{read,write,rollback}`，无新迁移。
+- 前端：`AdminConfigPage` 替换占位页——分组筛选、值 / 类型 / 说明 / 更新人表格、编辑弹窗（旧值 vs 新值 JSON diff + 类型选择）、版本历史与回滚二次确认（原因必填）；三态（骨架 / 空 / 错误）；按权限点隐藏编辑 / 回滚。
+- 验证：`pytest` 797 passed（新增 `test_admin_config.py` 37 条）、`ruff check backend/app backend/tests` 干净、`scripts/check_docs.py` 0 error 0 warning、`alembic heads` 单头 `20261126_watch01`、`tsc -b` + `vite build` 通过。
+- **未做 / 风险**：除 `risk.kill_switch` 外暂无模块写入 `config` 表，页面当前以空态 + 只读说明呈现；各模块（trading / risk / collection / notification）把硬编码策略迁到配置服务后，条目才会出现——本次只交付管理面，不改各域读口径。
+
 ### ✅ 已落地：资讯页题材榜随来源统计 + 默认定位当天（2026-11-22）
 
 - 断链：`news/stats` 的 `by_topic` 用 `source=None`，切媒体题材榜不动；前端 `useNewsStats` 又把 `source` 从类型里 Omit 掉，参数永远传不下去。资讯页入口处 `days`/`date` 都缺省为空，进来是「全部」而不是当天。

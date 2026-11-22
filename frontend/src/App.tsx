@@ -6,6 +6,7 @@ import { AppLayout } from "@/components/layout/app-layout";
 import { AdminAccountsPage } from "@/pages/admin/AdminAccountsPage";
 import { AdminAgentsPage } from "@/pages/admin/AdminAgentsPage";
 import { AdminAuditPage } from "@/pages/admin/AdminAuditPage";
+import { AdminConfigPage } from "@/pages/admin/AdminConfigPage";
 import { AdminContestsPage } from "@/pages/admin/AdminContestsPage";
 import { AdminUsersPage } from "@/pages/admin/AdminUsersPage";
 import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
@@ -43,7 +44,7 @@ export default function App() {
           <Route path="contests" element={<AdminContestsPage />} />
           <Route path="users" element={<AdminUsersPage />} />
           <Route path="agents" element={<AdminAgentsPage />} />
-          <Route path="config" element={<AdminPlaceholderPage />} />
+          <Route path="config" element={<AdminConfigPage />} />
           <Route path="risk" element={<AdminRiskPage />} />
           <Route path="datasources" element={<AdminPlaceholderPage />} />
           <Route path="events" element={<AdminPlaceholderPage />} />

@@ -69,6 +69,7 @@ from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
 from app.shared.net import edge
 from app.system.api.admin_audit_routes import router as admin_audit_router
+from app.system.api.admin_config_routes import router as admin_config_router
 from app.system.api.routes import router as system_router
 from app.system.application.pulse import PulseEngine
 from app.system.application.scheduler import DataScheduler
@@ -347,6 +348,8 @@ app.include_router(admin_account_router)
 app.include_router(admin_risk_router)
 # 后台审计检索（只读，append-only），见 docs/admin-console.md §3.7
 app.include_router(admin_audit_router)
+# 后台配置中心（④类可调参数 + 历史回滚），见 docs/admin-console.md §3.3
+app.include_router(admin_config_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
 app.mount("/mcp", mcp_app)
 

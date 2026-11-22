@@ -68,7 +68,7 @@ const CSRF_HEADERS = {
 } as const;
 
 async function adminRequest<T>(
-  method: "GET" | "POST" | "PATCH" | "DELETE",
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
   body?: unknown
 ): Promise<T> {
@@ -691,4 +691,114 @@ export function listAdminAudit(query: AdminAuditQuery = {}) {
     search.set(key, String(value));
   }
   return adminRequest<AdminAuditPage>("GET", `/admin/audit?${search.toString()}`);
+}
+
+/* ---------------- 配置中心（/admin/config） ---------------- */
+
+/** 值的类型标签：后端按它校验，避免「数值写成字符串」这类静默错配。 */
+export type ConfigValueType =
+  | "int"
+  | "float"
+  | "bool"
+  | "str"
+  | "list"
+  | "dict"
+  | "json";
+
+export interface AdminConfigEntry {
+  key: string;
+  scope: string;
+  value: unknown;
+  value_type: string;
+  description: string | null;
+  group: string;
+  /** 保留键（如 `risk.kill_switch`）为 false，只读。 */
+  editable: boolean;
+  readonly_reason: string | null;
+  updated_by: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminConfigVersion {
+  version: number;
+  key: string;
+  scope: string;
+  old_value: unknown;
+  new_value: unknown;
+  value_type: string | null;
+  description: string | null;
+  reason: string | null;
+  actor_id: string;
+  actor_type: string;
+  created_at: string | null;
+  rollback_from: number | null;
+}
+
+/** ②③类写死配置的只读说明（后台不提供编辑入口）。 */
+export interface AdminHardcodedClass {
+  category: string;
+  examples: string[];
+  note: string;
+}
+
+export interface AdminConfigList {
+  items: AdminConfigEntry[];
+  groups: string[];
+  hardcoded: AdminHardcodedClass[];
+  as_of: string;
+}
+
+export function listAdminConfig(group?: string) {
+  const query = group ? `?group=${encodeURIComponent(group)}` : "";
+  return adminRequest<AdminConfigList>("GET", `/admin/config${query}`);
+}
+
+export interface AdminConfigUpdateInput {
+  value: unknown;
+  value_type: string;
+  /** 编辑者看到的旧值（`null` = 当时不存在），后端做乐观锁，冲突回 409。 */
+  old_value: unknown;
+  scope?: string;
+  description?: string;
+  reason?: string;
+}
+
+export function updateAdminConfig(key: string, input: AdminConfigUpdateInput) {
+  return adminRequest<AdminConfigEntry>(
+    "PUT",
+    `/admin/config/${encodeURIComponent(key)}`,
+    input
+  );
+}
+
+export function listAdminConfigHistory(
+  key: string,
+  scope = "global",
+  limit = 50
+) {
+  const query = new URLSearchParams({ scope, limit: String(limit) });
+  return adminRequest<{
+    key: string;
+    scope: string;
+    items: AdminConfigVersion[];
+  }>("GET", `/admin/config/${encodeURIComponent(key)}/history?${query}`);
+}
+
+export interface AdminConfigRollbackInput {
+  version: number;
+  old_value: unknown;
+  scope?: string;
+  /** 危险操作必填，留痕。 */
+  reason: string;
+}
+
+export function rollbackAdminConfig(
+  key: string,
+  input: AdminConfigRollbackInput
+) {
+  return adminRequest<AdminConfigEntry>(
+    "POST",
+    `/admin/config/${encodeURIComponent(key)}/rollback`,
+    input
+  );
 }
