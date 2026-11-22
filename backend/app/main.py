@@ -236,12 +236,12 @@ async def lifespan(app: FastAPI):
             "quote-snapshot", settings.snapshot_interval_seconds, _collect_snapshot
         )
 
-    # 资讯周期采集：源站不翻页，24×7 每 20 分钟拉一次最新一页（去重靠 news 主键）
+    # 资讯周期采集：三源并发拉最新一页，24×7 每 20 分钟一次（去重靠 news 主键）
     async def _collect_news() -> dict:
         async with session_scope() as session:
             return (
                 await CollectNews(
-                    marketdata.news_source,
+                    marketdata.news_sources,
                     SqlSyncRepository(session),
                     page_size=settings.news_page_size,
                 ).execute()

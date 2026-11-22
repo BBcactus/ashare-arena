@@ -56,18 +56,27 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 ## 资讯周期采集（interval · news）
 
-任务名 `news-collect`，`DataScheduler.add_interval_job`，默认每 **20 分钟**一次（`NEWS_INTERVAL_SECONDS`，`NEWS_ENABLED` 可关）。源：**同花顺 7×24 快讯**（`app/marketdata/infrastructure/news_source.py` 的 `ThsNewsAdapter`）——选它作单一原生源，因为接口返回结构干净的 JSON（title/digest/ctime/tags/stock），无需财联社那套「本地现算 sign、算法一换就 10012」的脆弱签名，也不像东财快讯只给正文没有题材/个股。
+任务名 `news-collect`，`DataScheduler.add_interval_job`，默认每 **20 分钟**一次（`NEWS_INTERVAL_SECONDS`，`NEWS_ENABLED` 可关）。源：**财联社电报 + 华尔街见闻全球 + 同花顺 7×24，三源并发**（`app/marketdata/infrastructure/news_source.py` 的 `ClsNewsAdapter` / `WscnNewsAdapter` / `ThsNewsAdapter`）。
+
+为什么从单源改成三源：单一源都有盲区——同花顺 7×24 是国内公司新闻但缺快讯级的 A 股题材；财联社 A 股最快、`subjects` 带题材标签，但只有网页端签名接口（`md5(sha1(...))`，算法一换就 `errno=10012`）；华尔街见闻补隔夜外盘与全球宏观，但没有 A 股题材（`sectors` 常为空是预期，不伪造）。三者的失败模式也不同（签名换算法 / 限流 / 改 JSON 字段），**并发拉取 + 单源隔离**后，任一源挂掉都不影响另外两源落库。
 
 | 项 | 取值 | 理由 |
 |---|---|---|
-| 采集频率 | 20 分钟（`NEWS_INTERVAL_SECONDS=1200`） | 同花顺 7×24 不翻页、每页约 50 条 ≈ 覆盖约 2 小时；20 分钟一轮远小于窗口，既不会漏也不会堆 |
-| 是否只在交易时段 | **否，24×7 全天采** | 资讯的决策价值恰恰在盘前（隔夜公告/宏观）、午休、盘后（业绩/监管）；只采盘中会丢掉「开盘前发生了什么」。单请求成本极低，靠主键去重不重复堆 |
-| 单页上限 | `NEWS_PAGE_SIZE=50` | 与源站默认页大小一致，不做多页翻页（源站滚动即可，多翻易被限流） |
-| 时间戳 | `published_at = 源站 ctime`；`ingested_at = 采集时刻` | 双时间戳：`published_at` 是新闻事实时点，`ingested_at` 是落库时点，两者不可混用 |
-| 幂等 | `ON CONFLICT (id) DO NOTHING`（`id = ths-{源 id}`） | 同一轮重复 id 先去重，跨轮同一条新闻不会二次写 |
-| 缺数据 | 整页空/源失败记 `news:fetch_failed:<异常名>` 或 `news:empty`，不崩 | 采集是快照不是保证，缺了如实记 gap |
+| 采集频率 | 20 分钟（`NEWS_INTERVAL_SECONDS=1200`） | 三源都不翻页、每页约 50 条 ≈ 覆盖约 2 小时；20 分钟一轮远小于窗口，既不会漏也不会堆 |
+| 并发方式 | `CollectNews` 用 `asyncio.gather` 同时拉三源 | 串行只会把最慢一源的延迟叠加三倍；三源互不依赖，没有先后顺序 |
+| 是否只在交易时段 | **否，24×7 全天采** | 资讯的决策价值恰恰在盘前（隔夜公告/宏观）、午休、盘后（业绩/监管）；只采盘中会丢掉「开盘前发生了什么」。三请求成本仍极低，靠主键去重不重复堆 |
+| 各源职责 | `cls`：A 股电报 + 题材（`subjects`，过滤栏目名）与个股（`stock_list`）；`wscn`：海外/宏观/大宗（`related_themes`/`tags`，常空）；`ths`：国内公司新闻（`tags`/`stock`） | 互补而不是互为备份：同一事件谁先报谁落库，展示层再按主源归并 |
+| 单页上限 | `NEWS_PAGE_SIZE=50` | 与源站默认页大小一致（财联社 `rn` 上限就是 50）；不做多页翻页，多翻易被限流 |
+| 时间戳 | `published_at = 源站时间戳`（cls `ctime` / wscn `display_time` / ths `ctime`）；`ingested_at = 采集时刻` | 双时间戳：`published_at` 是新闻事实时点，`ingested_at` 是落库时点，两者不可混用 |
+| 幂等 | `ON CONFLICT (id) DO NOTHING`（`id = {cls|wscn|ths}-{源 id}`） | 源前缀让三源共存不冲突；同一轮重复 id 先去重，跨轮同一条新闻不会二次写 |
+| 失败隔离 | 单源异常记 `news:fetch_failed:<source>:<异常名>`，其余源照常落库（`ran=True`） | 三源全失败才 `skipped=fetch_failed`；只有部分成功不算整轮失败，缺的源下一轮自动补 |
+| 脏数据 | 单条缺 id / 缺时间戳 / 字段类型不对 → 跳过该条，不弃整页 | 上游偶发半条脏数据不应让整页白白丢掉（沿用 `ThsNewsAdapter` 口径） |
+| 财联社签名 | `sign = md5(sha1(按 key 升序拼的 query).encode()).hexdigest()`；`errno` 非 `"0"/"None"` 直接抛 `DataUnavailable`，**不重试** | 签名是网页端公开算法不是密钥，可本地现算；但算法换了重试也没用，直接放弃该源当 gap |
+| 同题去重 | **读路径**做：`re.sub(r"\s+","",title)[:40]` 归并，主源 `cls > wscn > ths`，同 key 只留主源那条 | 同一事件三家都报时不刷屏；库里保留各源原始记录（去重是展示口径，原始数据留着方便调） |
+| 归并与分页 | `GetNews` 先取 `limit × 10`（封顶 1000）候选再归并再截断；指定 `source` 时不归并 | 先截断再归并会让最新一天被跨源重复占满，看不到前几天的资讯 |
 
 - 落 `news` 表；`news_get`（MCP）→ `GET /api/v1/market/news` 读本地表，本任务保证「没手动跑导入脚本时也不空」。
+- 同题去重只做在展示层（`GetNews.merge_same_title`），不改表结构、不加 `alsoFrom` 字段：多源重复本身就是「这条重要」的信号，落库保留，将来要换口径（比如按重要度/来源数加权）不用回填数据。
 
 ## 集合竞价每日采集（daily · auction_daily）
 

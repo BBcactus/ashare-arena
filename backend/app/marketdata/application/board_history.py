@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from decimal import Decimal
@@ -137,17 +138,69 @@ class GetSectorWater:
         return ToolResult.ok_result(fact, as_of=now_utc(), evidence=f"sector_daily {fact['kind']}")
 
 
+# 同题去重的主源顺序：财联社题材最全 > 华尔街见闻 > 同花顺
+NEWS_SOURCE_PRIORITY = {"cls": 0, "wscn": 1, "ths": 2}
+# 多取候选再归并：只按 limit 取会因为最新一天被多源重复占满，把前几天的好资讯挤掉
+NEWS_CANDIDATE_FACTOR = 10
+NEWS_CANDIDATE_MAX = 1000
+
+
+def _news_title_key(row: dict) -> str:
+    """同题 key：去空白 + 截 40 字（跨源标题常有「【】」「空格」「后缀」差异）。"""
+    title = re.sub(r"\s+", "", row.get("title") or "")
+    return title[:40] or str(row.get("id") or "")
+
+
+def _news_sort_key(row: dict) -> str:
+    """按发布时间倒序排（datetime 与字符串都归一成 ISO 文本，避免混合类型比较）。"""
+    published_at = row.get("published_at")
+    if hasattr(published_at, "isoformat"):
+        return published_at.isoformat()
+    return str(published_at or "")
+
+
+def merge_same_title(rows: list[dict], limit: int) -> list[dict]:
+    """同题去重（**只影响展示**，库里原始记录不删）。
+
+    同一 key 只保留主源那条（`cls` > `wscn` > `ths`），其余丢弃——`News` 表没有
+    `alsoFrom` 字段，也不为了来源可追溯去改契约；原始数据仍在库里，随时可回溯。
+    """
+    groups: dict[str, list[dict]] = {}
+    order: list[str] = []
+    for row in rows:
+        key = _news_title_key(row)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(row)
+
+    picked: list[dict] = []
+    for key in order:
+        group = sorted(
+            groups[key], key=lambda row: NEWS_SOURCE_PRIORITY.get(row.get("source") or "", 9)
+        )
+        picked.append(group[0])
+    picked.sort(key=_news_sort_key, reverse=True)
+    return picked[:limit]
+
+
 class GetNews:
-    """资讯流：按发布时间倒序读本地库（财联社电报等）。"""
+    """资讯流：按发布时间倒序读本地库（财联社 / 华尔街见闻 / 同花顺三源）。"""
 
     def __init__(self, repo_scope: RepoScope) -> None:
         self._repo_scope = repo_scope
 
     async def execute(self, *, limit: int = 30, source: str | None = None) -> ToolResult:
+        want = max(1, min(limit, 100))
+        # 归并在截断之前：候选取 want 的 10 倍（封顶 1000），否则跨源重复会把一页占满
+        candidates = want if source else min(NEWS_CANDIDATE_MAX, want * NEWS_CANDIDATE_FACTOR)
         async with self._repo_scope() as repo:
-            rows = await repo.recent_news(limit=min(limit, 100), source=source)
+            rows = await repo.recent_news(limit=candidates, source=source)
         if not rows:
             return ToolResult.missing("news.empty", as_of=now_utc())
+        # 指定 source 时是「只看某源」，不能再按主源归并，否则会把别的源的重复项算进来
+        if not source:
+            rows = merge_same_title(rows, want)
         return ToolResult.ok_result({"count": len(rows), "news": rows}, as_of=now_utc())
 
 

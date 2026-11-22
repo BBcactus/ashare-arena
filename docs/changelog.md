@@ -12,6 +12,19 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：资讯三源采集 + 同题去重（2026-11-22）
+
+- 断链：`news-collect` 只有同花顺 7×24 单源，缺财联社的 A 股题材标签与华尔街见闻的隔夜海外宏观；同一事件多源都报时前端会刷屏（`roadmap.md` §三 #5 遗留项）。
+- 适配器（`backend/app/marketdata/infrastructure/news_source.py`）：
+  - 新增 `ClsNewsAdapter`：`https://www.cls.cn/v1/roll/get_roll_list`，`params={app,os,sv,rn}`，`cls_sign()` 本地现算 `md5(sha1(按 key 升序拼的 query))`；`errno` 非 `"0"/"None"`（如 10012 换算法）直接抛 `DataUnavailable`、**不重试**；`parse_cls_news` 把 `subjects.subject_name` 映射为 `sectors`（过滤 `情报|速递|动态|观察|直播|雷达|聚焦|点评|异动|周报|日报|早报|午评|收评|前瞻|公告速递|盘面` 及 11 个固定栏目名）、`stock_list.StockID` 取 6 位码；标题缺失时回退正文 `【标题】`；`published_at=ctime`。不支持翻页，`rn` 上限 50。
+  - 新增 `WscnNewsAdapter`：`https://api-one.wallstcn.com/apiv1/content/lives`，`params={channel:global-channel,client:pc,limit}`；`content_text/title/highlight_title` 取正文与标题、`related_themes+tags` 去重后进 `sectors`（海外宏观常为空，属预期）、`symbols.code` 取 6 位码、`score` 进 `level`；`published_at=display_time`。
+  - `ThsNewsAdapter` 行为不变，抽公共 `_get_json()`（重试 + 超时 + JSON 解析失败重试）；三者都带 `source_name`，单条缺 id/时间戳只跳过该条不弃整页。
+- 用例（`backend/app/marketdata/application/collect_news.py`）：`CollectNews(sources: Sequence[NewsSourcePort | None], repository, *, page_size)`，`asyncio.gather` **并发**拉三源；单源异常隔离为 `news:fetch_failed:<source>:<异常名>` gap（`ran=True` 继续落库），三源全失败才 `skipped=fetch_failed`；`None` 源视为缺席，一个都没有时 `source_unavailable`；汇总后按 id 去重一次 upsert（`id=cls-/wscn-/ths-<源 id>`，三源共存不冲突）。
+- 读路径同题去重（`backend/app/marketdata/application/board_history.py`）：新增 `merge_same_title(rows, limit)`，key=`re.sub(r"\s+","",title)[:40]`，同 key 只留主源（`cls>wscn>ths`）那条、按 `published_at` 倒序截断；`GetNews` 无 `source` 时先取 `limit×10`（封顶 1000）候选再归并再截断，指定 `source` 时不归并。**不动表结构、不加 `alsoFrom`**，库内原始记录保留（去重是展示口径）。
+- 调度（`backend/app/marketdata/infrastructure/container.py` + `backend/app/main.py`）：容器新增 `cls_news` / `wscn_news` / `news_sources`，`_collect_news` 传三源；任务频率/配置不变。
+- 测试：改写 `backend/tests/test_collect_news.py`（32 条：三源 parse/字段映射/栏目名过滤/6 位码/sign/errno 不重试/脏条跳过/空返回/多源并发/部分失败/全失败/None 源/id 去重）+ 新增 `backend/tests/test_news_merge.py`（9 条：主源优先、不同标题不合并、归并后再截断、空标题回退 id、`GetNews` 先取候选不提前截断、指定 source 不归并）。
+- 验证：`pytest` 735 passed、`ruff check app tests` 干净。**未新增迁移**（`news` 表与 `topics` 形状不变）。**未做**：情感分析、`news` 保留期清理。
+
 ### ✅ 已落地：watch 自定义条件（thresholds / on_trigger / expires_at）（2026-11-22）
 
 - 断链：`watch_create` 契约里写着 `conditions[] / on_trigger / expires_at`，`watch_item` 表一列都没有，评估器只能判客观涨跌停 → 「涨 5% 提醒我」这类阈值无处存、永不触发（`roadmap.md` §三 #1 剩余项）。

@@ -111,11 +111,12 @@ level         str           板块水位（share/rankPct/crowd/shareDelta 分位
 
 ### News（资讯）
 ```
-id            str           去重 id（财联社 id / url hash）
-source        str           来源（cls 财联社 / cls-telegraph 电报）
+id            str           去重 id（<源>-<源 id>，如 cls-8888 / wscn-4321 / ths-1）
+source        str           来源（cls 财联社电报 / wscn 华尔街见闻全球 / ths 同花顺 7×24）
 title         str
 content       str
-published_at  datetime      发布时间
+topics        dict          {"sectors":[{"name"}], "stocks":[{"code","name"}], "level"}（三源同形状）
+published_at  datetime      源站发布时间（不是采集时刻）
 ```
 
 ## 四、Adapter 实现清单
@@ -123,6 +124,9 @@ published_at  datetime      发布时间
 | Adapter | 数据源 | 角色 | 状态 |
 |---|---|---|---|
 | `EastmoneyAdapter` | 东财公开接口（迁移自龙头战法 240+ 端点） | 主源 | 迁移中 |
+| `ClsNewsAdapter` | 财联社电报 `roll/get_roll_list`（本地 sign，errno 异常不重试） | 资讯主源（题材最全） | 已接入 |
+| `WscnNewsAdapter` | 华尔街见闻全球 `content/lives` | 资讯补充（海外/宏观） | 已接入 |
+| `ThsNewsAdapter` | 同花顺 7×24 `tapp/news/push/stock` | 资讯补充（国内公司） | 已接入 |
 | `AkshareAdapter` | akshare | 备用（交叉验证） | 待接入 |
 | `Level2Adapter` | level2 行情 | 未来（高频/逐笔） | 规划 |
 

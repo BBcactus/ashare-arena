@@ -44,9 +44,9 @@ code_anchor: [backend/app/marketdata]
 
 | 源 | 接口 | 状态 | 作用 |
 |---|---|---|---|
-| 财联社电报 | `cls.cn/v1/roll/get_roll_list` | 主源 | A 股最快，**唯一带题材标签**，`sign=md5(sha1(...))` 公开算法 |
-| 华尔街见闻全球 | `api-one.wallstcn.com/apiv1/content/lives` | 可用 | 海外/宏观，`score>=2` 标重要 |
-| 同花顺 7×24 | `news.10jqka.com.cn/tapp/news/push/stock` | 可用 | 国内公司新闻，`tags` 当题材、`stock` 当股票 |
+| 财联社电报 | `cls.cn/v1/roll/get_roll_list` | 已接入（主源） | A 股最快，**唯一带题材标签**（`subjects`，栏目名需过滤），`sign=md5(sha1(...))` 公开算法，`rn` 上限 50 不翻页 |
+| 华尔街见闻全球 | `api-one.wallstcn.com/apiv1/content/lives` | 已接入 | 海外/宏观，`score>=2` 标重要；无 A 股题材（sectors 常空） |
+| 同花顺 7×24 | `news.10jqka.com.cn/tapp/news/push/stock` | 已接入 | 国内公司新闻，`tags` 当题材、`stock` 当股票 |
 | 东财快讯 102/103 | `newsapi.eastmoney.com/kuaixun/v1/getlist_102_ajaxResult_50_{page}_.html` | 兜底 | 无题材/级别字段，响应前缀 `var ajaxResult=` |
 | 金十 | `flash-api.jin10.com/get_flash_list` | **502 不可用** | 别接 |
 

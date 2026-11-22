@@ -390,8 +390,10 @@ async def sector_flow_get() -> dict[str, Any]:
 
 @server.tool(
     description="快讯：最近落库的新闻，按发布先后。"
+    "来源：财联社（A股+题材）/ 华尔街见闻（海外宏观）/ 同花顺（国内公司）三源并发采集，"
+    "同一条被多源报到时只展示一条（主源 cls>wscn>ths，库里原始记录仍保留）。"
     "参数：limit 默认 20；不能翻页，只能取最近 N 条。"
-    "返回：fact.items[]（title/published_at/source/url）。"
+    "返回：fact.news[]（title/published_at/source，count 为条数）。"
     "失败：空列表表示采集还没写入，不是没有新闻；稍后再取。"
 )
 async def news_get(

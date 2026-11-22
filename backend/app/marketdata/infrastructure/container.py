@@ -53,6 +53,7 @@ from app.marketdata.application.sector_view import (
     GetSectorPool,
     GetSectorProfile,
 )
+from app.marketdata.domain.ports import NewsSourcePort
 from app.marketdata.infrastructure.auction_source import EastmoneyAuctionAdapter
 from app.marketdata.infrastructure.db_snapshot import (
     DbKlineAdapter,
@@ -64,7 +65,11 @@ from app.marketdata.infrastructure.db_snapshot import (
 )
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter, EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
-from app.marketdata.infrastructure.news_source import ThsNewsAdapter
+from app.marketdata.infrastructure.news_source import (
+    ClsNewsAdapter,
+    ThsNewsAdapter,
+    WscnNewsAdapter,
+)
 from app.marketdata.infrastructure.sina import SinaKlineAdapter, SinaSectorAdapter
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.marketdata.infrastructure.tencent import TencentAdapter
@@ -109,7 +114,12 @@ class MarketDataContainer:
         self.kline_port: FallbackKlinePort | None = None
         self.sina: SinaSectorAdapter | None = None
         self.sina_kline: SinaKlineAdapter | None = None
+        # 三源资讯：财联社（A 股最快、带题材）/ 华尔街见闻（海外宏观）/ 同花顺（国内公司新闻）
+        self.cls_news: ClsNewsAdapter | None = None
+        self.wscn_news: WscnNewsAdapter | None = None
         self.news_source: ThsNewsAdapter | None = None
+        # 采集用例按顺序并发拉这些源；顺序只影响日志与 gap 顺序，不影响落库
+        self.news_sources: list[NewsSourcePort] = []
         self.auction_source: EastmoneyAuctionAdapter | None = None
         self.get_quote: GetQuote | None = None
         self.get_quotes: GetQuotes | None = None
@@ -180,7 +190,14 @@ class MarketDataContainer:
             self._client, raw_store=self.raw_store, cache=self.cache, timeout=s.http_timeout
         )
         self.sina_kline = SinaKlineAdapter(self._client, timeout=s.http_timeout)
-        self.news_source = ThsNewsAdapter(self._client, timeout=s.http_timeout)
+        cls_news = ClsNewsAdapter(self._client, timeout=s.http_timeout)
+        wscn_news = WscnNewsAdapter(self._client, timeout=s.http_timeout)
+        ths_news = ThsNewsAdapter(self._client, timeout=s.http_timeout)
+        self.cls_news = cls_news
+        self.wscn_news = wscn_news
+        self.news_source = ths_news
+        # 财联社在前：同题归并时 cls 是主源（见 GetNews.merge_same_title）
+        self.news_sources = [cls_news, wscn_news, ths_news]
         self.auction_source = EastmoneyAuctionAdapter(self._client, timeout=s.http_timeout)
         self.ths = ThsZtReasonAdapter(self._client, timeout=s.http_timeout)
         self.quote_port = FallbackQuotePort(self.eastmoney, self.tencent)
