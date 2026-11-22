@@ -16,6 +16,7 @@ import { AdminForbiddenPage } from "@/pages/admin/AdminForbiddenPage";
 import { AdminLoginPage } from "@/pages/admin/AdminLoginPage";
 import { AdminPlaceholderPage } from "@/pages/admin/AdminPlaceholderPage";
 import { AdminRiskPage } from "@/pages/admin/AdminRiskPage";
+import { AdminTasksPage } from "@/pages/admin/AdminTasksPage";
 import { AuctionPage } from "@/pages/AuctionPage"
 import { ArenaPage } from "@/pages/ArenaPage";
 import { ChatPage } from "@/pages/ChatPage";
@@ -50,7 +51,7 @@ export default function App() {
           <Route path="risk" element={<AdminRiskPage />} />
           <Route path="datasources" element={<AdminDatasourcesPage />} />
           <Route path="events" element={<AdminEventsPage />} />
-          <Route path="tasks" element={<AdminPlaceholderPage />} />
+          <Route path="tasks" element={<AdminTasksPage />} />
           <Route path="audit" element={<AdminAuditPage />} />
           <Route path="admins" element={<AdminPlaceholderPage />} />
           <Route path="403" element={<AdminForbiddenPage />} />

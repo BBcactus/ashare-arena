@@ -27,6 +27,11 @@ from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, NotFound
 from app.shared.kernel.time import now_cn, now_utc
+from app.system.domain.task import (
+    TRIGGER_MANUAL,
+    TRIGGER_SCHEDULE,
+    TaskRunWriterPort,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +73,7 @@ class DataScheduler:
         interval_seconds: float = 20.0,
         is_enabled: Callable[[str], bool] | None = None,
         interval_of: Callable[[str, float], float] | None = None,
+        history: TaskRunWriterPort | None = None,
     ) -> None:
         self._settings = settings
         self._market = market
@@ -86,6 +92,10 @@ class DataScheduler:
         self._interval_of = interval_of
         self._health: dict[str, dict[str, Any]] = {}
         self._health_started: dict[str, float] = {}
+        # 执行历史（task_run）：None = 只记内存健康（单测/未接库场景）
+        self._history = history
+        self._run_ids: dict[str, int | None] = {}
+        self._trigger: dict[str, str] = {}
 
     @property
     def force_session(self) -> bool:
@@ -155,45 +165,74 @@ class DataScheduler:
             return job.seconds
         return float(self._interval_of(job.name, job.seconds))
 
+    def resume_interval(self, name: str) -> None:
+        """恢复暂停的节律任务后从此刻重新计时。
+
+        暂停期间 `_last_run` 停在旧值，直接恢复会让冷却早就「到点」、下一 tick 立刻补跑一轮；
+        这里把它推到当前时刻，恢复后先等一个完整间隔。
+        """
+        if any(job.name == name for job in self._interval_jobs):
+            self._last_run[name] = asyncio.get_running_loop().time()
+
     # -- 健康记录（只记最近一次，进程内） ---------------------------------
 
-    def _record_start(self, name: str) -> None:
+    async def _record_start(self, name: str, *, trigger: str = TRIGGER_SCHEDULE) -> None:
+        started_at = now_cn()
         self._health_started[name] = time_module.monotonic()
         entry = self._health.setdefault(name, {"name": name, "last_success_at": None})
         entry.update(
             {
                 "name": name,
                 "state": "running",
-                "started_at": now_cn().isoformat(),
+                "trigger": trigger,
+                "started_at": started_at.isoformat(),
                 "finished_at": None,
                 "duration_ms": None,
                 "result": None,
                 "error": None,
             }
         )
+        # 历史落库失败不拖垮任务：recorder 自己吞异常并记日志
+        self._run_ids[name] = (
+            await self._history.started(name, trigger=trigger, started_at=started_at)
+            if self._history is not None
+            else None
+        )
 
-    def _record_end(
+    async def _record_end(
         self, name: str, *, ok: bool, result: Any = None, error: str | None = None
     ) -> dict[str, Any]:
         started = self._health_started.pop(name, None)
         entry = self._health.setdefault(name, {"name": name, "last_success_at": None})
-        finished = now_cn().isoformat()
+        finished_at = now_cn()
+        finished = finished_at.isoformat()
+        duration_ms = (
+            round((time_module.monotonic() - started) * 1000, 1)
+            if started is not None
+            else None
+        )
         entry.update(
             {
                 "name": name,
                 "state": "ok" if ok else "error",
                 "finished_at": finished,
-                "duration_ms": (
-                    round((time_module.monotonic() - started) * 1000, 1)
-                    if started is not None
-                    else None
-                ),
+                "duration_ms": duration_ms,
                 "result": result if ok else None,
                 "error": error,
             }
         )
         if ok:
             entry["last_success_at"] = finished
+        run_id = self._run_ids.pop(name, None)
+        if self._history is not None:
+            await self._history.finished(
+                run_id,
+                ok=ok,
+                finished_at=finished_at,
+                duration_ms=duration_ms,
+                result=result,
+                error=error,
+            )
         return {
             "name": name,
             "ok": ok,
@@ -252,29 +291,33 @@ class DataScheduler:
             started.append(job.name)
         return started
 
-    async def _run_interval(self, job: IntervalJob) -> dict[str, Any]:
-        self._record_start(job.name)
+    async def _run_interval(
+        self, job: IntervalJob, *, trigger: str = TRIGGER_SCHEDULE
+    ) -> dict[str, Any]:
+        await self._record_start(job.name, trigger=trigger)
         try:
             result = await job.run()
             logger.debug("节律任务完成 %s：%s", job.name, result)
-            return self._record_end(job.name, ok=True, result=result)
+            return await self._record_end(job.name, ok=True, result=result)
         except Exception as exc:
             logger.exception("节律任务失败 %s", job.name)
-            return self._record_end(job.name, ok=False, error=_error_text(exc))
+            return await self._record_end(job.name, ok=False, error=_error_text(exc))
         finally:
             self._running.discard(job.name)
 
-    async def _run(self, job: Job, day: date) -> dict[str, Any]:
-        self._record_start(job.name)
+    async def _run(
+        self, job: Job, day: date, *, trigger: str = TRIGGER_SCHEDULE
+    ) -> dict[str, Any]:
+        await self._record_start(job.name, trigger=trigger)
         try:
             async with self._gate:
                 fact = await job.run()
             self._done[job.name] = day
             logger.info("采集完成 %s：%s", job.name, fact)
-            return self._record_end(job.name, ok=True, result=fact)
+            return await self._record_end(job.name, ok=True, result=fact)
         except Exception as exc:
             logger.exception("采集失败 %s", job.name)
-            return self._record_end(job.name, ok=False, error=_error_text(exc))
+            return await self._record_end(job.name, ok=False, error=_error_text(exc))
         finally:
             self._running.discard(job.name)
 
@@ -298,10 +341,10 @@ class DataScheduler:
         self._running.add(name)
         try:
             if job is not None:
-                return await self._run(job, now_cn().date())
+                return await self._run(job, now_cn().date(), trigger=TRIGGER_MANUAL)
             assert interval_job is not None
             self._last_run[name] = asyncio.get_running_loop().time()
-            return await self._run_interval(interval_job)
+            return await self._run_interval(interval_job, trigger=TRIGGER_MANUAL)
         finally:
             self._running.discard(name)
 

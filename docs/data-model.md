@@ -1059,6 +1059,24 @@ UNIQUE(key, scope)
 
 > 版本历史**不另建表**：配置中心每次变更写 `audit_log`（`action=config.update`、`subject_type=config`、`detail={key,scope,old,new,value_type,description,reason}`），历史 / 回滚都读这条 append-only 链，版本号 = 审计行 id。`scope` 是分层维度（`global` / `role` / `env` / agent id），唯一约束 `(key, scope)`。
 
+任务开关也走这张表：`task.<slug>.enabled`（`bool`，`scope=global`，`slug` 由任务名归一，`seal:10:00` → `seal_10_00`），读写走 `SetConfig`（乐观锁 + `config.update` 审计）。
+
+### task_run（任务执行历史，append-only）
+```
+id              bigint PK
+task_name       text        NOT NULL     -- 调度器注册名：pools / seal:10:00 / agenda-dispatch / matcher
+status          text        NOT NULL     -- running/ok/error（CHECK ck_task_run_status）
+started_at      timestamptz NOT NULL
+finished_at     timestamptz
+duration_ms     int
+result          jsonb                    -- 任务返回值的可 JSON 化快照
+error           text                     -- 失败摘要（截断 1000 字）
+trigger         text        NOT NULL     -- schedule/manual（CHECK ck_task_run_trigger）
+INDEX ix_task_run_name_started (task_name, started_at DESC)
+```
+
+> 一行 = 一次执行，先插 `running` 再原地改成 `ok`/`error`（**只有这一种状态迁移**，不删不改历史）；`GET /admin/tasks/history` 按 `task_name` + `started_at desc` 分页。`result/error` 是快照性质，不是业务事实来源——要数值以各领域表为准。写失败只记日志，不拖垮任务本轮执行。
+
 ## 8. 关系总览（关键外键方向）
 
 ```

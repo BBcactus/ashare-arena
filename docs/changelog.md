@@ -12,6 +12,21 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：后台任务管理 `/admin/tasks`（切片 E 前半，2026-11-22）
+
+- 断链：`docs/admin-console.md` §3.8 的任务列表 / 立即执行 / 暂停恢复 / 执行历史一直是占位页；内存 `scheduler.health()` 重启即丢，任务跑没跑、跑多久、为什么失败只存在于进程里，运维只能翻日志。
+- 后端（`system` 域四层 + `trading` 最小扩展，**无新权限点**）：
+  - `domain/task.py`（新）：任务三类的视图口径（`schedule_label` / `next_run_at`）、暂停语义（`config_key` = `task.<slug>.enabled`，任务名里的 `:`/`-` 归一成 `_`，因为配置键正则不允许）、审计常量。
+  - `application/tasks.py`（新）：`ListTasks` / `RunTask` / `PauseTask` / `ResumeTask` / `ListTaskHistory`。暂停复用切片 C 的 `SetConfig`（乐观锁 + `config.update` 审计），再落 `task.pause`/`task.resume`；`RunTask` 对未注册任务 404、在跑 409，错误都不写审计（没发生的事不记账）。
+  - `infrastructure/models.py` + `task_run_repository.py`（新）：`task_run` 表一次执行一行，先插 `running` 再原地改 `ok`/`error`；`SqlTaskRunRecorder` 自吞写库异常，历史写失败不拖垮任务。
+  - `scheduler.py`：`_record_start`/`_record_end` 改 async 并同步写 `task_run`，health 增 `trigger`；`enabled()` 的判定在 `main.py` 组合成「采集开关 ∧ 任务开关」。
+  - `matching.py`：`OrderMatcher` 补 `enabled/set_enabled/status/health/trigger`，`run_once` 加防重入（409）与历史记录；3s 循环只在交易时段且未被暂停时跑（否则非时段每 3 秒写一行空账）。
+  - `api/admin_tasks_routes.py`（新）：`GET /admin/tasks`、`POST /{name}/run`、`POST /{name}/pause|resume`、`GET /admin/tasks/history`。
+  - 迁移 `20261127_taskrun01_task_run.py`：新表 `task_run` + `ix_task_run_name_started (task_name, started_at DESC)` + 两个 CHECK。
+- 前端：`AdminTasksPage`（Tabs：任务表 / 执行历史；行内执行/暂停/恢复走二次确认，失败行高亮 + 重跑），`App.tsx` 去掉 `tasks` 占位路由，`admin-api.ts` 加 5 个方法。
+- **未做（下一片）**：`POST /admin/tasks/locks/{name}/release`。§3.8 的「锁持有者与租约」是 `collection-schedule.md` §三 的多实例调度锁，当前单进程部署且代码里没有 `collection_lease` / `pg_try_advisory_lock`，先不建一套不会生效的强杀入口。
+- 验证：`pytest backend/tests` 861 passed（新增 `test_admin_tasks.py` 17 条）、`ruff check` 干净、`check_docs.py` 通过、`npm run build` 通过。
+
 ### ✅ 已落地：后台事件管理 `/admin/events`（切片 D，2026-11-22）
 
 - 断链：`docs/admin-console.md` §3.6 要求的事件检索 / 详情 / 重放 / 死信队列 / 手动发事件一直没有落地面——后台 `/admin/events` 是 `AdminPlaceholderPage`，事件中枢出问题（某 agent 没被唤醒、事件发错了想再投一次、死信堆着没人管）只能连库查 `event` / `wake_queue` 表。

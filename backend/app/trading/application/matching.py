@@ -14,14 +14,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time as time_module
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
+from dataclasses import asdict
 from datetime import datetime
 from decimal import Decimal
 
 from app.core.config import Settings
 from app.shared.infra.calendar import TradingCalendar
-from app.shared.kernel.errors import DataUnavailable, DomainError
+from app.shared.kernel.errors import Conflict, DataUnavailable, DomainError
+from app.shared.kernel.task_run import (
+    MATCHER_TASK_NAME,
+    TRIGGER_MANUAL,
+    TRIGGER_SCHEDULE,
+    TaskRunWriterPort,
+)
 from app.shared.kernel.time import (
     is_continuous_trading,
     is_open_auction,
@@ -50,6 +58,13 @@ from app.trading.domain.ports import MarketReadPort, TradingRepository
 logger = logging.getLogger(__name__)
 
 RepoScope = Callable[[], AbstractAsyncContextManager[TradingRepository]]
+
+ERROR_TEXT_LIMIT = 500
+
+
+def _error_text(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    return text if len(text) <= ERROR_TEXT_LIMIT else f"{text[:ERROR_TEXT_LIMIT]}…"
 
 
 def split_stale_orders(
@@ -82,6 +97,8 @@ class OrderMatcher:
         *,
         calendar: TradingCalendar | None = None,
         interval_seconds: float | None = None,
+        history: TaskRunWriterPort | None = None,
+        task_enabled: bool = True,
     ) -> None:
         self._repo_scope = repo_scope
         self._market = market
@@ -90,6 +107,44 @@ class OrderMatcher:
         self._interval = interval_seconds or settings.matcher_interval_seconds
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
+        # 后台「任务管理」页的暂停开关（运行时可变；与 settings.matcher_enabled 是「与」关系）
+        self._task_enabled = bool(task_enabled)
+        self._running = False
+        self._history = history
+        self._health: dict[str, object] = {"name": MATCHER_TASK_NAME, "state": "never"}
+
+    # ---------------- 任务管理视图（后台 /admin/tasks） ----------------
+    def enabled(self) -> bool:
+        """运行开关：env 总闸 + 后台暂停开关都为真才撮合。"""
+        return bool(self._settings.matcher_enabled) and self._task_enabled
+
+    def set_enabled(self, enabled: bool) -> None:
+        """后台暂停/恢复即时生效：只停后续轮次，正在跑的一轮跑完。"""
+        self._task_enabled = bool(enabled)
+
+    def status(self) -> dict:
+        return {
+            "name": MATCHER_TASK_NAME,
+            "enabled": self.enabled(),
+            "interval_seconds": self._interval,
+            "running": self._running,
+            "started": self._task is not None,
+        }
+
+    def health(self) -> dict:
+        return dict(self._health)
+
+    async def trigger(self) -> dict:
+        """后台「立即执行」：与定时轮走同一条 run_once（同样落 task_run），在跑则 Conflict。"""
+        await self.run_once(trigger=TRIGGER_MANUAL)
+        latest = self._health
+        return {
+            "name": MATCHER_TASK_NAME,
+            "ok": latest.get("state") == "ok",
+            "duration_ms": latest.get("duration_ms"),
+            "result": latest.get("result"),
+            "error": latest.get("error"),
+        }
 
     # ---------------- 生命周期 ----------------
     async def start(self) -> None:
@@ -119,7 +174,9 @@ class OrderMatcher:
     async def _loop(self) -> None:
         while not self._stop.is_set():
             try:
-                await self.run_once()
+                # 暂停 / 非交易时段不跑，也就不写 task_run（否则一天两万条空转记录）
+                if self.enabled() and not self._running and self._in_session(now_cn()):
+                    await self.run_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -130,7 +187,86 @@ class OrderMatcher:
                 continue
 
     # ---------------- 一轮撮合 ----------------
-    async def run_once(self, *, now: datetime | None = None) -> MatchSummary:
+    async def run_once(
+        self, *, now: datetime | None = None, trigger: str = TRIGGER_SCHEDULE
+    ) -> MatchSummary:
+        """跑一轮撮合，并把这一轮写进 `task_run`（running → ok/error）。"""
+        if self._running:
+            raise Conflict(
+                "撮合正在运行中，请稍后", detail={"name": MATCHER_TASK_NAME}
+            )
+        self._running = True
+        started_at = now_cn()
+        started = time_module.monotonic()
+        self._health.update(
+            {
+                "name": MATCHER_TASK_NAME,
+                "state": "running",
+                "trigger": trigger,
+                "started_at": started_at.isoformat(),
+                "finished_at": None,
+                "duration_ms": None,
+                "result": None,
+                "error": None,
+            }
+        )
+        run_id = (
+            await self._history.started(
+                MATCHER_TASK_NAME, trigger=trigger, started_at=started_at
+            )
+            if self._history is not None
+            else None
+        )
+        try:
+            summary = await self._run_once(now)
+        except Exception as exc:
+            self._finish_health(ok=False, error=_error_text(exc), started=started)
+            if self._history is not None:
+                await self._history.finished(
+                    run_id,
+                    ok=False,
+                    finished_at=now_cn(),
+                    duration_ms=self._health.get("duration_ms"),
+                    error=_error_text(exc),
+                )
+            raise
+        else:
+            payload = asdict(summary)
+            self._finish_health(ok=True, result=payload, started=started)
+            if self._history is not None:
+                await self._history.finished(
+                    run_id,
+                    ok=True,
+                    finished_at=now_cn(),
+                    duration_ms=self._health.get("duration_ms"),
+                    result=payload,
+                )
+            return summary
+        finally:
+            self._running = False
+
+    def _finish_health(
+        self,
+        *,
+        ok: bool,
+        started: float,
+        result: dict | None = None,
+        error: str | None = None,
+    ) -> None:
+        finished = now_cn().isoformat()
+        self._health.update(
+            {
+                "state": "ok" if ok else "error",
+                "finished_at": finished,
+                "duration_ms": round((time_module.monotonic() - started) * 1000, 1),
+                "result": result,
+                "error": error,
+            }
+        )
+        if ok:
+            self._health["last_success_at"] = finished
+
+    async def _run_once(self, now: datetime | None = None) -> MatchSummary:
         now = now or now_cn()
         summary = MatchSummary()
         if not self._in_session(now):

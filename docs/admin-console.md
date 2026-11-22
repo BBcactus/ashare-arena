@@ -265,12 +265,18 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.8 任务管理（system）
 
-| 功能 | 说明 |
-|---|---|
-| 任务列表 | 采集任务 / 撮合 matcher（3s）/ 快照 / 结算 / 自检，展示 cron、上次结果、下次执行、耗时 |
-| 运行状态 | 锁持有者与租约到期时间（`collection-schedule.md`），卡死可强制释放（reason 必填） |
-| 手动操作 | 立即执行 / 暂停 / 恢复 / 重跑失败任务 |
-| 历史 | 执行历史（成功/失败/耗时/错误摘要），支持按任务筛选 |
+| 功能 | 说明 | 状态 |
+|---|---|---|
+| 任务列表 | `scheduler.status()` 的 daily/interval 任务 + `app.state.trading.matcher`，展示计划、下次执行、最近结果、耗时 | ✅ |
+| 手动操作 | 立即执行（`run_now` / matcher `run_once`）/ 暂停 / 恢复 | ✅ |
+| 历史 | `task_run` 表（append-only，running→ok/error 同一行），按任务筛选 + 服务端分页 | ✅ |
+| 锁与租约 | 锁持有者与租约到期时间（`collection-schedule.md` §三），卡死可强制释放（reason 必填） | ❌ 下一片：当前单进程部署，代码里没有 `collector_lease`/`pg_try_advisory_lock` 调度锁 |
+
+- **暂停落配置**：`task.<slug>.enabled`（`task` 分组，复用配置中心的乐观锁 + `config.update` 审计）；`DataScheduler.enabled()` 同时认 `collection.<endpoint>.enabled` 与 `task.<name>.enabled`，任一为 false 即停。任务名里的 `:` 与 `-` 在配置键里归一成 `_`（`config.py` 的键名规则不允许这两个字符）。
+- **下次执行**：daily 走交易日历（`index_kline` 倒推）跳过周末/节假日，读不到日历就退回按日历日估算；interval/matcher 按「上次开始 + 间隔」，从未跑过则留空——不编造时间。
+- **暂停不打断在跑的一轮**：只停后续触发；task_run 历史不删不改。恢复后节律任务从此刻重新冷却一个完整间隔（不补跑暂停期间欠下的轮次），daily 任务回到时点触发。
+- **历史写失败不拖垮任务**：`SqlTaskRunRecorder` 自吞异常只记日志，调度循环照跑。
+- **matcher 只在交易时段跑**：非时段不写 task_run（否则每 3 秒一行空账）；手动「立即执行」随时可触发，在跑返回 **409**。
 
 ### 3.9 管理员账号（仅 super_admin）
 
@@ -400,8 +406,10 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/tasks` | `task:job:read` |
 | POST | `/admin/tasks/{name}/run` | `task:job:run` |
 | POST | `/admin/tasks/{name}/pause` / `resume` | `task:job:pause` |
-| POST | `/admin/tasks/locks/{name}/release` | `task:job:run` |
+| POST | `/admin/tasks/locks/{name}/release` | `task:job:run`（下一片：当前无调度锁） |
 | GET | `/admin/tasks/history?name=` | `task:job:read` |
+
+任务端点的 `name` 是调度器注册名（如 `pools` / `seal:10:00` / `matcher`），不是配置键；配置键由后端归一成 `task.<slug>.enabled`。
 
 ### 审计 / 管理员 / 总览
 

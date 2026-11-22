@@ -1137,3 +1137,113 @@ export function publishAdminEvent(input: AdminPublishEventInput) {
     input
   );
 }
+
+// ---- 任务管理（docs/admin-console.md §3.8 前半） ----
+
+export type AdminTaskKind = "daily" | "interval" | "matcher";
+
+/** 最近一次执行（来自调度器/撮合的进程内存 health，重启归零）。 */
+export interface AdminTaskLastRun {
+  state: "running" | "ok" | "error" | "never";
+  trigger?: "schedule" | "manual" | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+  result?: unknown;
+  error?: string | null;
+  last_success_at?: string | null;
+}
+
+export interface AdminTask {
+  name: string;
+  kind: AdminTaskKind;
+  /** daily=HH:MM；interval/matcher=every Ns */
+  schedule: string;
+  enabled: boolean;
+  running: boolean;
+  next_run: string | null;
+  last: AdminTaskLastRun | null;
+}
+
+export interface AdminTaskList {
+  items: AdminTask[];
+  server_time: string;
+}
+
+export interface AdminTaskRunResult {
+  name: string;
+  kind: AdminTaskKind;
+  ok: boolean;
+  duration_ms: number | null;
+  result: unknown;
+  error: string | null;
+}
+
+export interface AdminTaskToggleResult {
+  name: string;
+  kind: AdminTaskKind;
+  enabled: boolean;
+  config_key: string;
+}
+
+/** 一行 task_run（append-only 执行历史）。 */
+export interface AdminTaskRunRow {
+  id: number;
+  task_name: string;
+  status: "running" | "ok" | "error";
+  trigger: "schedule" | "manual";
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+  result: unknown;
+  error: string | null;
+}
+
+export interface AdminTaskHistoryPage {
+  name: string | null;
+  items: AdminTaskRunRow[];
+  pagination: PaginationMeta;
+}
+
+export function listAdminTasks() {
+  return adminRequest<AdminTaskList>("GET", "/admin/tasks");
+}
+
+export function runAdminTask(name: string) {
+  return adminRequest<AdminTaskRunResult>(
+    "POST",
+    `/admin/tasks/${encodeURIComponent(name)}/run`
+  );
+}
+
+export function pauseAdminTask(name: string, reason?: string) {
+  return adminRequest<AdminTaskToggleResult>(
+    "POST",
+    `/admin/tasks/${encodeURIComponent(name)}/pause`,
+    { reason }
+  );
+}
+
+export function resumeAdminTask(name: string, reason?: string) {
+  return adminRequest<AdminTaskToggleResult>(
+    "POST",
+    `/admin/tasks/${encodeURIComponent(name)}/resume`,
+    { reason }
+  );
+}
+
+export function listAdminTaskHistory(params: {
+  name?: string;
+  page?: number;
+  pageSize?: number;
+} = {}) {
+  const search = new URLSearchParams({
+    page: String(params.page ?? 1),
+    page_size: String(params.pageSize ?? 50),
+  });
+  if (params.name) search.set("name", params.name);
+  return adminRequest<AdminTaskHistoryPage>(
+    "GET",
+    `/admin/tasks/history?${search.toString()}`
+  );
+}

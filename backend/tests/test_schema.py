@@ -14,6 +14,8 @@ EXPECTED_TABLES = {
     # 横切
     "audit_log",
     "config",
+    # 系统调度：任务执行历史（见 docs/admin-console.md §3.8）
+    "task_run",
     # 事件中枢
     "event",
     "wake_policy",
@@ -102,6 +104,7 @@ EXPECTED_TABLES = {
 MARKETDATA_TABLES = EXPECTED_TABLES - {
     "audit_log",
     "config",
+    "task_run",
     "event",
     "wake_policy",
     "wake_queue",

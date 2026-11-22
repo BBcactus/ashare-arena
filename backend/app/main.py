@@ -72,12 +72,17 @@ from app.shared.net import edge
 from app.system.api.admin_audit_routes import router as admin_audit_router
 from app.system.api.admin_config_routes import router as admin_config_router
 from app.system.api.admin_datasource_routes import router as admin_datasource_router
+from app.system.api.admin_tasks_routes import router as admin_tasks_router
 from app.system.api.routes import router as system_router
 from app.system.application.datasources import CollectionSwitch
 from app.system.application.pulse import PulseEngine
 from app.system.application.scheduler import DataScheduler
+from app.system.application.tasks import TaskSwitch
 from app.system.domain.datasource import CONFIG_GROUP
+from app.system.domain.task import CONFIG_GROUP as TASK_CONFIG_GROUP
+from app.system.domain.task import MATCHER_TASK_NAME
 from app.system.infrastructure.config_repository import SqlConfigRepository
+from app.system.infrastructure.task_run_repository import SqlTaskRunRecorder
 from app.trading.api.admin_account_routes import router as admin_account_router
 from app.trading.api.admin_risk_routes import router as admin_risk_router
 from app.trading.api.binding_routes import router as binding_router
@@ -109,6 +114,17 @@ async def _load_datasource_switch() -> CollectionSwitch:
         logger.warning("读取采集开关失败，按默认值运行", exc_info=True)
         return CollectionSwitch()
     return CollectionSwitch.from_entries(entries)
+
+
+async def _load_task_switch() -> TaskSwitch:
+    """启动时从 `config` 表灌一次任务开关（`task.<slug>.enabled`）；读失败按默认全开。"""
+    try:
+        async with session_scope() as session:
+            entries = await SqlConfigRepository(session).list_entries(TASK_CONFIG_GROUP)
+    except Exception:  # 启动期降级：按注册表默认值跑
+        logger.warning("读取任务开关失败，按默认值运行", exc_info=True)
+        return TaskSwitch()
+    return TaskSwitch.from_entries(entries)
 
 
 @asynccontextmanager
@@ -144,12 +160,19 @@ async def lifespan(app: FastAPI):
     # 后台「数据接口」页的开关与间隔：启动时从 config 表灌一次，改配置后由 PUT 立即生效
     datasource_switch = await _load_datasource_switch()
     app.state.datasource_switch = datasource_switch
+    # 后台「任务管理」页的暂停开关（task.<slug>.enabled），与采集端点开关是「与」关系
+    task_switch = await _load_task_switch()
+    app.state.task_switch = task_switch
+    task_run_history = SqlTaskRunRecorder()
     scheduler = DataScheduler(
         settings,
         marketdata,
         interval_seconds=settings.scheduler_interval_seconds,
-        is_enabled=datasource_switch.job_enabled,
+        is_enabled=lambda name: (
+            datasource_switch.job_enabled(name) and task_switch.enabled(name)
+        ),
         interval_of=datasource_switch.job_interval,
+        history=task_run_history,
     )
 
     # 常驻节律：议程到点派发 / 唤醒超时代关 / 计划过期（与交易日无关）
@@ -196,7 +219,12 @@ async def lifespan(app: FastAPI):
     app.state.scheduler = scheduler
     logger.info("marketdata container started")
 
-    trading = TradingContainer.build(settings, marketdata)
+    trading = TradingContainer.build(
+        settings,
+        marketdata,
+        matcher_task_enabled=task_switch.enabled(MATCHER_TASK_NAME),
+        task_run_history=task_run_history,
+    )
     await trading.start()
     app.state.trading = trading
     logger.info("trading container started")
@@ -382,6 +410,8 @@ app.include_router(admin_config_router)
 app.include_router(admin_datasource_router)
 # 后台事件管理（检索/详情/重放/死信/手动发 P0P1），见 docs/admin-console.md §3.6
 app.include_router(admin_events_router)
+# 后台任务管理（任务列表 + 立即执行/暂停恢复 + 执行历史），见 docs/admin-console.md §3.8
+app.include_router(admin_tasks_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
 app.mount("/mcp", mcp_app)
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from app.core.config import Settings
 from app.marketdata.infrastructure.container import MarketDataContainer
+from app.shared.kernel.task_run import TaskRunWriterPort
 from app.trading.application.matching import OrderMatcher
 from app.trading.infrastructure.identity_adapter import SqlAgentProfileAdapter
 from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
@@ -26,7 +27,12 @@ class TradingContainer:
 
     @classmethod
     def build(
-        cls, settings: Settings, marketdata: MarketDataContainer
+        cls,
+        settings: Settings,
+        marketdata: MarketDataContainer,
+        *,
+        matcher_task_enabled: bool = True,
+        task_run_history: TaskRunWriterPort | None = None,
     ) -> TradingContainer:
         market = MarketDataMarketAdapter(marketdata)
         matcher = OrderMatcher(
@@ -34,6 +40,8 @@ class TradingContainer:
             market=market,
             settings=settings,
             calendar=marketdata.calendar,
+            history=task_run_history,
+            task_enabled=matcher_task_enabled,
         )
         return cls(
             settings=settings,
