@@ -1388,7 +1388,6 @@ export interface StrategyPlaybookSummary {
   name: string;
   version: number;
   description: string | null;
-  brief: StrategyBrief | null;
   source: StrategySource;
   status: StrategyStatus;
 }
@@ -1421,7 +1420,6 @@ export interface StrategyPlaybookCreateInput {
   name: string;
   template: Record<string, unknown>;
   description?: string | null;
-  brief?: StrategyBrief | null;
   source?: StrategySource;
   status?: StrategyStatus;
 }
@@ -1429,7 +1427,6 @@ export interface StrategyPlaybookCreateInput {
 export interface StrategyPlaybookUpdateInput {
   template?: Record<string, unknown>;
   description?: string | null;
-  brief?: StrategyBrief | null;
   name?: string;
   status?: StrategyStatus;
 }

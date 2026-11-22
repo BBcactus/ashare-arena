@@ -12,6 +12,15 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：brief 只保留在角色（打法移除 + 4 默认角色补长文本，2026-11-22）
+
+- 断链：owner 在 `/admin/strategy` 的「打板」编辑弹窗里又看到「人设/买入逻辑/卖出逻辑/风控纪律/注意事项」5 区块——上一片（item 37）把 brief 同时挂给了 role 和 playbook，口径重复：打法的买入/卖出条件本来就写在 `template` 里，再存一份 5 区块必然与之漂移。brief 只该属于角色。
+- 移除打法侧：`playbook.brief` 从 domain（`Playbook` / `PlaybookRow` / `_to_playbook` / `create` / `update`）、application（`CreatePlaybook` / `UpdatePlaybook` 及只服务它的 `_UNSET` 哨兵）、API（`PlaybookCreateBody` / `PlaybookUpdateBody` 与两处传参）、前端（`PlaybookForm.brief`、mutation 输入类型、打法弹窗里的 `BriefFields`）整条删掉。`BRIEF_SECTIONS` / `validate_brief` / `BRIEF_SECTION_MAX_LENGTH` 保留，只服务角色；role 侧 brief 一行未动。
+- 补内容：4 个预设角色（稳健打板手 / 接力选手 / 低吸潜伏 / 趋势跟随）在 `seed.py PRESET_ROLES` 里带上 5 区块原文。设计取舍：`seed_presets()` 是 `ON CONFLICT DO NOTHING`，补不了老库里的空值行，所以回填放进迁移 `20261130_brief_fix`（down_revision=`20261129_brief01`）：先 `drop_column("playbook","brief")`，再按 `name` 执行 `UPDATE "role" SET brief = CAST(:brief AS jsonb) WHERE name = :name AND brief IS NULL`——只填空值行，不覆盖 owner 写过的内容；downgrade 只清「等于回填值」的行再补回 playbook 列。
+- 口径守卫（防两处漂移）：`test_playbook_payload_has_no_brief`（列表摘要 / 详情 / 创建结果都不含 brief）、`test_preset_roles_have_full_brief`（4 角色 5 键齐全且非空）、`test_brief_fix_migration_backfills_same_brief_as_seed`（用 importlib 载入迁移模块，断言 `PRESET_ROLE_BRIEFS` 与 seed 的 brief 逐字相同）。
+- 文档：`docs/data-model.md` §9 role 表补 `brief` 列与「brief 只属于角色」的判据（打法用 template 表达买卖条件）。
+- 验证：`pytest tests -q` 1078 passed；`ruff check app tests` 全过；`alembic heads` 单头 `20261130_brief_fix`；`check_docs.py` 0 error 0 warning；`npm run build` 通过。迁移 SQL 另用 `literal_binds` 渲染核对过（本 worktree 连不上开发库，未在库上实跑 upgrade）。
+
 ### ✅ 已落地：涨停全景历史（龙头战法三池 + 情绪迁移，历史日期读库，2026-11-22）
 
 - 断链：`/market/limit-up` 日期切到 15 天前，天梯/三池看着「没变化」。两层原因：① 东财 push2ex 只回溯约 15 个交易日，更早的日期上游直接空；② 更隐蔽的一层——本地 `zt_pool/zb_pool/dt_pool` 里 10-16..11-18 共 1402/684/524 行是旧 shell 脚本（`scripts/import_longtou.sh`）搬的，只 COPY 了 `code/trade_date/first_limit_time/limit_days/seal_amount/status/ingested_at` 7 列，`name/price/change_pct/turnover_pct/sector/float_cap/seal_ratio` 全 NULL，接口回落 `name=code`。读路径其实早已是「历史读库」，坏在库里的数据。

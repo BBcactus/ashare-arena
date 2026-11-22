@@ -1138,6 +1138,7 @@ allowed_playbooks jsonb NOT NULL  -- playbook key 数组，空数组=不限；�
 forbidden         jsonb NOT NULL DEFAULT '[]'  -- ["ST","次新"] 之类
 style             text            -- 风格一句话
 horizon           text            -- 时间视野（1d/5d/20d）
+brief             jsonb NULL      -- 5 区块长文本说明：persona/buy_logic/sell_logic/risk_discipline/notes（只属于角色）
 source            text NOT NULL   -- preset / user / agent（agent=创建者私有）
 agent_id          bigint NULL     -- source=agent 时记创建者（无 FK）；私有归属与改删权限都看它
 status            text NOT NULL DEFAULT 'active'  -- active / draft
@@ -1148,6 +1149,8 @@ INDEX ix_role_agent (agent_id)
 ```
 
 > `mandate` 校验复用 `identity.domain.models.Mandate`（比例 (0,1]、capital>0、trades≥0），错误码 `strategy.role.invalid_mandate`；不建第二套区间。预设种子在 `backend/app/strategy/infrastructure/seed.py`，迁移与启动都用 `ON CONFLICT DO NOTHING` 幂等写入。
+>
+> **brief 只属于角色**：5 区块长文本（人设/买入逻辑/卖出逻辑/风控纪律/注意事项）是给 agent 读的软说明，硬约束仍在 `mandate`。打法没有 brief——打法用 `template` 表达什么时候买、什么时候走，两套说明并存只会互相漂移（2026-11-22 owner 拍板，`playbook.brief` 由迁移 `20261130_brief_fix` drop）。
 
 ## 10. 关系总览（关键外键方向）
 

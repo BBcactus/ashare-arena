@@ -217,7 +217,6 @@ interface PlaybookForm {
   key: string;
   name: string;
   description: string;
-  brief: BriefForm;
   status: StrategyStatus;
   source: StrategySource;
   template: string;
@@ -227,7 +226,6 @@ const EMPTY_PLAYBOOK_FORM: PlaybookForm = {
   key: "",
   name: "",
   description: "",
-  brief: { ...EMPTY_BRIEF },
   status: "active",
   source: "user",
   template:
@@ -318,7 +316,6 @@ export function AdminStrategyPage() {
       key: editPlaybook.key,
       name: editPlaybook.name,
       description: editPlaybook.description ?? "",
-      brief: briefToForm(editPlaybook.brief),
       status: editPlaybook.status,
       source: editPlaybook.source,
       template: JSON.stringify(editPlaybook.template ?? {}, null, 2),
@@ -385,7 +382,6 @@ export function AdminStrategyPage() {
       name: string;
       template: Record<string, unknown>;
       description: string | null;
-      brief: StrategyBrief | null;
       source: StrategySource;
       status: StrategyStatus;
     }) => createAdminPlaybook(input),
@@ -404,7 +400,6 @@ export function AdminStrategyPage() {
         template: Record<string, unknown>;
         name: string;
         description: string | null;
-        brief: StrategyBrief | null;
         status: StrategyStatus;
       };
     }) => updateAdminPlaybook(input.key, input.body),
@@ -548,7 +543,6 @@ export function AdminStrategyPage() {
       name,
       template,
       description: playbookForm.description.trim() || null,
-      brief: buildBrief(playbookForm.brief),
       source: playbookForm.source,
       status: playbookForm.status,
     });
@@ -569,7 +563,6 @@ export function AdminStrategyPage() {
         template,
         name,
         description: playbookForm.description.trim() || null,
-        brief: buildBrief(playbookForm.brief),
         status: playbookForm.status,
       },
     });
@@ -857,11 +850,6 @@ export function AdminStrategyPage() {
           }
         />
       </div>
-      <BriefFields
-        idPrefix="playbook"
-        value={playbookForm.brief}
-        onChange={(brief) => setPlaybookForm((form) => ({ ...form, brief }))}
-      />
       <div className="space-y-1.5">
         <Label>状态</Label>
         {statusToggle(playbookForm.status, (status) =>

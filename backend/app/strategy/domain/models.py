@@ -57,8 +57,9 @@ RATIO_FIELDS: tuple[str, ...] = (
 #: playbook.template 里必须有值的键（其余键（entry/entry_window/exit…）自由扩展）。
 TEMPLATE_REQUIRED_KEYS: tuple[str, ...] = ("mode", "sizing_pct", "stop_loss_pct")
 
-#: 长文本说明（brief）的固定 5 区块，顺序即前端展示顺序。
+#: 角色长文本说明（role.brief）的固定 5 区块，顺序即前端展示顺序。
 #: 键名固定，禁止自造同义词（`docs/glossary.md`）；值为可选字符串。
+#: 只属于角色：打法（playbook）不需要人设/买卖逻辑，模板足够表达（2026-11-22 owner 拍板）。
 BRIEF_SECTIONS: tuple[str, ...] = (
     "persona",  # 人设：agent.md 式角色设定、说话/决策风格
     "buy_logic",  # 买入逻辑：什么条件下买
@@ -318,7 +319,6 @@ class Playbook:
     version: int = 1
     agent_id: int | None = None
     status: str = "active"
-    brief: dict[str, str] | None = None
     id: int | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -332,7 +332,6 @@ class Playbook:
             "description": self.description,
             "source": self.source,
             "status": self.status,
-            "brief": self.brief,
         }
 
     def to_payload(self) -> dict[str, Any]:

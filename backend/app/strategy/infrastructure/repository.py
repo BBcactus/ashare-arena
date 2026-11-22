@@ -20,9 +20,6 @@ from app.strategy.domain.errors import (
 from app.strategy.domain.models import Playbook, Role
 from app.strategy.infrastructure.models import PlaybookRow, RoleRow
 
-#: update 的「没传这个字段」哨兵：与显式传 None（清空 brief / description）区分开。
-_UNSET: Any = object()
-
 
 def _to_playbook(row: PlaybookRow) -> Playbook:
     return Playbook(
@@ -32,7 +29,6 @@ def _to_playbook(row: PlaybookRow) -> Playbook:
         version=row.version,
         template=dict(row.template or {}),
         description=row.description,
-        brief=dict(row.brief) if row.brief else None,
         source=row.source,
         agent_id=row.agent_id,
         status=row.status,
@@ -98,7 +94,6 @@ class SqlPlaybookRepository:
             version=playbook.version,
             template=playbook.template,
             description=playbook.description,
-            brief=playbook.brief,
             source=playbook.source,
             agent_id=playbook.agent_id,
             status=playbook.status,
@@ -123,7 +118,6 @@ class SqlPlaybookRepository:
         description: str | None = None,
         name: str | None = None,
         status: str | None = None,
-        brief: Any = _UNSET,
     ) -> Playbook:
         row = await self._session.scalar(
             select(PlaybookRow).where(PlaybookRow.key == key).with_for_update()
@@ -138,8 +132,6 @@ class SqlPlaybookRepository:
             row.name = name
         if status is not None:
             row.status = status
-        if brief is not _UNSET:
-            row.brief = brief  # 允许显式 None 清空
         row.version += 1
         await self._session.commit()
         await self._session.refresh(row)

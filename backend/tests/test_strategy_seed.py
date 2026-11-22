@@ -1,16 +1,23 @@
 """strategy 预设种子单测：9 打法 + 4 角色的口径，以及 `ON CONFLICT DO NOTHING` 幂等。"""
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy.dialects import postgresql
 
 from app.strategy.domain.models import (
+    BRIEF_SECTIONS,
     PRESET_PLAYBOOK_KEYS,
     normalize_mandate,
+    validate_brief,
     validate_template,
 )
 from app.strategy.infrastructure.seed import PRESET_PLAYBOOKS, PRESET_ROLES, seed_presets
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+BRIEF_FIX_MIGRATION = BACKEND_ROOT / "alembic/versions/20261130_brief_fix.py"
 
 EXPECTED_NAMES = {
     "daban": "打板",
@@ -69,6 +76,26 @@ def test_preset_roles_have_valid_mandate_and_allowed_playbooks() -> None:
         assert mandate["capital"] == 100000
         assert set(item["allowed_playbooks"]) <= set(PRESET_PLAYBOOK_KEYS)
         assert item["source"] == "preset"
+
+
+def test_preset_roles_have_full_brief() -> None:
+    """4 个默认角色都带 5 区块长文本说明（brief 只属于角色，键固定）。"""
+    for item in PRESET_ROLES:
+        brief = validate_brief(item.get("brief"))
+        assert brief is not None, f"{item['name']} 缺 brief"
+        assert tuple(brief) == BRIEF_SECTIONS
+        assert all(text.strip() for text in brief.values())
+
+
+def test_brief_fix_migration_backfills_same_brief_as_seed() -> None:
+    """迁移回填值与 seed.py 同源：两处漂移会让新库/老库角色说明不一致。"""
+    spec = importlib.util.spec_from_file_location("brief_fix", BRIEF_FIX_MIGRATION)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    seeded = {item["name"]: validate_brief(item.get("brief")) for item in PRESET_ROLES}
+    assert module.PRESET_ROLE_BRIEFS == seeded
 
 
 async def test_seed_presets_is_idempotent() -> None:
