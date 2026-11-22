@@ -40,6 +40,7 @@ from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAc
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.core.middleware import TraceMiddleware
+from app.identity.api.admin_admin_routes import router as admin_admin_router
 from app.identity.api.admin_routes import router as admin_router
 from app.identity.api.admin_user_routes import router as admin_user_router
 from app.identity.api.routes import router as identity_router
@@ -393,6 +394,8 @@ app.include_router(identity_router)
 app.include_router(user_router)
 app.include_router(admin_router)
 app.include_router(admin_user_router)
+# 后台管理员账号管理（仅 super_admin：增删改查 / 角色 / 启停用 / 重置密码 / 强制登出），见 docs/admin-console.md §3.9
+app.include_router(admin_admin_router)
 app.include_router(admin_agent_router)
 app.include_router(agent_router)
 app.include_router(rooms_router)

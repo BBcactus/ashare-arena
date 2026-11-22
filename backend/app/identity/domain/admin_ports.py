@@ -34,6 +34,19 @@ class AdminRepositoryPort(Protocol):
 
     async def count_users(self) -> int: ...
 
+    async def count_active_super_admins(self) -> int: ...
+
+    async def update_user(
+        self,
+        user_id: str,
+        *,
+        display_name: str | None = None,
+        role: str | None = None,
+        status: str | None = None,
+    ) -> AdminUser | None: ...
+
+    async def delete_user(self, user_id: str) -> bool: ...
+
     async def mark_login_failure(
         self,
         user_id: str,

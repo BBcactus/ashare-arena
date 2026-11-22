@@ -12,6 +12,21 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：后台管理员账号管理 `/admin/admins`（切片 F 前半，2026-11-22）
+
+- 断链：`docs/admin-console.md` §3.9 的增删改查 / 角色分配 / 启停用 / 重置密码 / 强制登出一直没有落地面——`/admin/admins` 是 `AdminPlaceholderPage`，加一个运营只能改库或复用 bootstrap 账号，停用离职管理员、找回密码都没有出口。
+- 后端（identity 域，**无新表、无新迁移、无新权限点**）：
+  - `application/admin_accounts.py`（新）：`ListAdmins` / `ListAdminRoles` / `UpdateAdmin` / `DeleteAdmin` / `ResetAdminPassword` / `ForceLogoutAdmin`。两条硬约束在用例内判定并返回 409：`target.id == actor_id` → `admin.cannot_delete_self`；目标是最后一个 `role=super_admin 且 status=active` 的账号时，删除 / 降级 / 禁用一律 `admin.last_super_admin`（`disabled` 的超管不算备份）。改角色前用 `list_roles()` 校验角色名存在。
+  - `domain/admin_ports.py` + `infrastructure/admin_repository.py`：补 `update_user`（None 表示不改）/ `delete_user` / `count_active_super_admins`，没有把「数超管」的逻辑复制到用例侧。
+  - 重置密码复用 `generate_temporary_password` / `hash_password` / `update_password` / `revoke_user_sessions`：生成 ≥12 位一次性口令，置 `must_change_password=True` 并撤销该管理员全部未撤销会话；明文只在那一次响应出现，库里仍只有 scrypt 哈希。
+  - `api/admin_admin_routes.py`（新）：`GET/POST /api/v1/admin/admins`、`PUT/DELETE /{id}`、`POST /{id}/password`、`POST /{id}/logout`，全部 `SuperAdminDep`（= `require_admin("*")`）。响应 `admin_payload` 绝不含 `password_hash`；角色描述与权限点随列表一起返回。审计动作 `admin.admin.create/update/delete/password.reset/sessions.revoke`，**约束触发的拒绝也落 `result="failure"`**（先回滚半截写入再单独提交这条审计）。
+  - `main.py` 注册 `admin_admin_router`（tag `admin-admin`）。
+- 前端：`AdminAdminsPage` 替换占位路由——管理员表（角色中文映射 + 描述、状态徽标、锁定时间、最近登录、创建时间）、新建（角色 Button 选择、密码留空自动生成）、编辑（最后超管时锁死降级/停用）、重置密码一次性明文可复制、强制登出回显撤销会话数、删除输入用户名二次确认；「自己」与「最后一个启用中的超管」先禁用删除按钮，但以后端 409 为准。
+- 权限口径：§四原写 `admin:user:*`，该权限点从未种进 `admin_role`；本片不新增权限点，用 `super_admin` 的 `*` 通配覆盖（比新授权点更窄）。
+- 验证：`pytest backend/tests`（新增 `test_admin_admins.py` 13 条：删自己、删/降级/禁用最后超管、disabled 超管不算备份、有备份放行、未知角色、重置口令强制改密与撤销会话、强制登出计数）、`ruff check` 干净、`check_docs.py` 通过、`alembic heads` 仍单头、`npm run build` 通过。
+- **未做**：切片 F 的审计导出与 trace 视图；管理员账号列表未做服务端分页（账号量级是十位，前端过滤足够）。
+
+
 ### ✅ 已落地：后台任务管理 `/admin/tasks`（切片 E 前半，2026-11-22）
 
 - 断链：`docs/admin-console.md` §3.8 的任务列表 / 立即执行 / 暂停恢复 / 执行历史一直是占位页；内存 `scheduler.health()` 重启即丢，任务跑没跑、跑多久、为什么失败只存在于进程里，运维只能翻日志。

@@ -284,6 +284,8 @@ POST /api/v1/admin/auth/login  {username, password}
 - 不能删除自己、不能降级最后一个 `super_admin`。
 - 所有账号操作写审计。
 
+> **已落地（2026-11-22）**：`/admin/admins` 页面 + `GET/POST/PUT/DELETE /api/v1/admin/admins*`（`backend/app/identity/application/admin_accounts.py` 六个用例、`infrastructure/admin_repository.py` 补 `update_user` / `delete_user` / `count_active_super_admins`、`api/admin_admin_routes.py`、`frontend/src/pages/admin/AdminAdminsPage.tsx`）。**不新增权限点、不新增迁移**：端点全部走 `SuperAdminDep`（`require_admin("*")`），`admin:user:*` 由 `super_admin` 的 `*` 通配覆盖。两条硬约束在域用例内判定（`admin.cannot_delete_self` / `admin.last_super_admin`），约束触发的拒绝也落 `result="failure"` 审计；重置密码强制 `must_change_password` 并撤销该管理员全部会话，临时明文只出现一次。前端对「自己」与「最后一个启用中的超管」先禁用按钮，后端校验才是准绳。角色清单随列表响应返回，前端不再单独拉一次。
+
 ### 3.10 Dashboard 总览
 
 - 系统健康（DB / 事件流 / 采集）、当日事件量与失败数、活跃 agent 数、进行中比赛、风控告警、待审批报名、任务失败 Top。
@@ -417,8 +419,15 @@ POST /api/v1/admin/auth/login  {username, password}
 |---|---|---|
 | GET | `/admin/audit?action=&actor_type=&actor_id=&subject_type=&subject_id=&trace_id=&result=&since=&until=&page=&page_size=` | `audit:log:read` |
 | POST | `/admin/audit/export` | `audit:log:export` |
-| GET | `/admin/admins` · POST · PUT · DELETE | `admin:user:*` |
+| GET | `/admin/admins` | 列表 + 角色清单（`super_admin`） |
+| POST | `/admin/admins` | 新建（密码可空自动生成，`super_admin`） |
+| PUT | `/admin/admins/{id}` | 改显示名 / 角色 / 启停用（`super_admin`） |
+| DELETE | `/admin/admins/{id}` | 删除（`super_admin`） |
+| POST | `/admin/admins/{id}/password` | 重置为一次性临时密码（`super_admin`） |
+| POST | `/admin/admins/{id}/logout` | 强制登出，撤销全部会话（`super_admin`） |
 | GET | `/admin/overview` | 登录即可 |
+
+**管理员账号权限的口径（2026-11-22 定）**：§1.3 / 本节曾写 `admin:user:*`，但这组权限点从未种进 `admin_role`；**不新增权限点、不新增迁移**，六个端点统一用 `SuperAdminDep`（= `require_admin("*")`），只有 `super_admin` 能进。这比自定义权限点更窄，不会把账号管理能力误授给 `operator`。
 
 **审计读权限的口径（2026-11-22 定）**：`GET /admin/audit` 复用既有 `audit:log:read`，**不新增 `audit:*` 权限点**。
 
@@ -489,6 +498,7 @@ admin_session(
 | F | 管理员账号管理、导出、trace 视图 | A、B |
 
 > 每个切片完成后跑 typecheck + 迁移 + 审计落库验证；D 切片必须补交易规则对拍（`testing.md`）。
+> 切片 F 进度（2026-11-22）：管理员账号管理已落地（§3.9）；审计导出与 trace 视图未做。
 
 ## 九、与既有文档的关系
 

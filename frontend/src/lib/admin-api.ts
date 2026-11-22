@@ -1247,3 +1247,78 @@ export function listAdminTaskHistory(params: {
     `/admin/tasks/history?${search.toString()}`
   );
 }
+
+/* ---------------- 管理员账号（/admin/admins，仅 super_admin） ---------------- */
+
+/** 后台管理员账号（能登录 /admin 的人），与平台用户 `PlatformUser` 不是一回事。 */
+export interface ManagedAdmin {
+  id: string;
+  username: string;
+  display_name: string | null;
+  role: string;
+  role_description: string | null;
+  role_permissions: string[];
+  status: string;
+  must_change_password: boolean;
+  locked_until: string | null;
+  last_login_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminRoleOption {
+  name: string;
+  description: string | null;
+  permissions: string[];
+}
+
+export interface AdminListResult {
+  items: ManagedAdmin[];
+  count: number;
+  roles: AdminRoleOption[];
+}
+
+export function listManagedAdmins() {
+  return adminRequest<AdminListResult>("GET", "/admin/admins");
+}
+
+export function createManagedAdmin(input: {
+  username: string;
+  password?: string;
+  display_name?: string;
+  role: string;
+}) {
+  return adminRequest<{
+    admin: ManagedAdmin;
+    temporary_password: string | null;
+  }>("POST", "/admin/admins", input);
+}
+
+export function updateManagedAdmin(
+  adminId: string,
+  input: { display_name?: string; role?: string; status?: string }
+) {
+  return adminRequest<ManagedAdmin>("PUT", `/admin/admins/${adminId}`, input);
+}
+
+export function deleteManagedAdmin(adminId: string) {
+  return adminRequest<{ id: string; username: string; deleted: boolean }>(
+    "DELETE",
+    `/admin/admins/${adminId}`
+  );
+}
+
+/** 重置成一次性临时口令：明文只在这一响应里出现，旧会话同时失效。 */
+export function resetManagedAdminPassword(adminId: string) {
+  return adminRequest<{
+    admin: ManagedAdmin;
+    temporary_password: string;
+  }>("POST", `/admin/admins/${adminId}/password`);
+}
+
+export function forceLogoutManagedAdmin(adminId: string) {
+  return adminRequest<{ id: string; revoked_sessions: number }>(
+    "POST",
+    `/admin/admins/${adminId}/logout`
+  );
+}

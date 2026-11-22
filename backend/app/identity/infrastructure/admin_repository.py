@@ -7,7 +7,13 @@ from datetime import datetime
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.identity.domain.admin import AdminRole, AdminSession, AdminStatus, AdminUser
+from app.identity.domain.admin import (
+    SUPER_ADMIN_ROLE,
+    AdminRole,
+    AdminSession,
+    AdminStatus,
+    AdminUser,
+)
 from app.identity.infrastructure.models import (
     AdminRole as AdminRoleRow,
 )
@@ -131,6 +137,56 @@ class SqlAdminRepository:
             (await self.session.execute(select(func.count()).select_from(AdminUserRow))).scalar()
             or 0
         )
+
+    async def count_active_super_admins(self) -> int:
+        """启用中的超管数量：删除 / 降级 / 禁用前用它判断「是不是最后一个」。"""
+        stmt = (
+            select(func.count())
+            .select_from(AdminUserRow)
+            .where(
+                AdminUserRow.role == SUPER_ADMIN_ROLE,
+                AdminUserRow.status == AdminStatus.ACTIVE.value,
+            )
+        )
+        return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def update_user(
+        self,
+        user_id: str,
+        *,
+        display_name: str | None = None,
+        role: str | None = None,
+        status: str | None = None,
+    ) -> AdminUser | None:
+        """None 表示该字段不改；返回更新后的账号，账号不存在返回 None。"""
+        uid = _as_uuid(user_id)
+        if uid is None:
+            return None
+        row = await self.session.get(AdminUserRow, uid)
+        if row is None:
+            return None
+        if display_name is not None:
+            row.display_name = display_name
+        if role is not None:
+            row.role = role
+        if status is not None:
+            row.status = status
+        await self.session.flush()
+        # onupdate=now() 由数据库写回，刷新一次让 updated_at 与库一致
+        await self.session.refresh(row)
+        return _user(row)
+
+    async def delete_user(self, user_id: str) -> bool:
+        """真删（admin_session 由外键 ON DELETE CASCADE 一起清），不存在返回 False。"""
+        uid = _as_uuid(user_id)
+        if uid is None:
+            return False
+        row = await self.session.get(AdminUserRow, uid)
+        if row is None:
+            return False
+        await self.session.delete(row)
+        await self.session.flush()
+        return True
 
     async def mark_login_failure(
         self,

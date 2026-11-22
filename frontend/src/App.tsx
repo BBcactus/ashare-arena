@@ -10,11 +10,11 @@ import { AdminConfigPage } from "@/pages/admin/AdminConfigPage";
 import { AdminDatasourcesPage } from "@/pages/admin/AdminDatasourcesPage";
 import { AdminEventsPage } from "@/pages/admin/AdminEventsPage";
 import { AdminContestsPage } from "@/pages/admin/AdminContestsPage";
+import { AdminAdminsPage } from "@/pages/admin/AdminAdminsPage";
 import { AdminUsersPage } from "@/pages/admin/AdminUsersPage";
 import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
 import { AdminForbiddenPage } from "@/pages/admin/AdminForbiddenPage";
 import { AdminLoginPage } from "@/pages/admin/AdminLoginPage";
-import { AdminPlaceholderPage } from "@/pages/admin/AdminPlaceholderPage";
 import { AdminRiskPage } from "@/pages/admin/AdminRiskPage";
 import { AdminTasksPage } from "@/pages/admin/AdminTasksPage";
 import { AuctionPage } from "@/pages/AuctionPage"
@@ -53,7 +53,7 @@ export default function App() {
           <Route path="events" element={<AdminEventsPage />} />
           <Route path="tasks" element={<AdminTasksPage />} />
           <Route path="audit" element={<AdminAuditPage />} />
-          <Route path="admins" element={<AdminPlaceholderPage />} />
+          <Route path="admins" element={<AdminAdminsPage />} />
           <Route path="403" element={<AdminForbiddenPage />} />
           <Route path="*" element={<Navigate to="/admin" replace />} />
         </Route>
