@@ -469,12 +469,7 @@ export interface AdminAgentRow {
 
 export interface AdminAgentDetail extends AdminAgentRow {
   memory_namespace: string;
-  mandate: {
-    max_position_pct: number;
-    max_gross_pct: number;
-    max_daily_loss_pct: number;
-    max_trades_per_day: number;
-  };
+  mandate: AdminAgentMandate;
   wake_policy: {
     on: string[];
     where: Record<string, unknown>;
@@ -616,6 +611,72 @@ export function updateAdminAgent(agentId: number, input: AdminAgentBindingInput)
     "PATCH",
     `/admin/agents/${agentId}`,
     input
+  );
+}
+
+/* ---------------- Agent 写操作（冻结 / mandate / apikey） ---------------- */
+
+export type AdminAgentStatus = "active" | "paused" | "disabled";
+
+export interface AdminAgentStatusResult {
+  agent_id: number;
+  status: AdminAgentStatus;
+  changed: boolean;
+}
+
+/** 暂停 / 恢复 / 停用。停用是不可逆终态，后端再改会 409 `agent.status_terminal`。 */
+export function updateAdminAgentStatus(agentId: number, status: AdminAgentStatus) {
+  return adminRequest<AdminAgentStatusResult>(
+    "PATCH",
+    `/admin/agents/${agentId}/status`,
+    { status }
+  );
+}
+
+/** 风控硬约束，比例口径 0~1（0.2 = 20%）：表单里乘 100 显示，提交时除回去。 */
+export interface AdminAgentMandate {
+  max_position_pct: number;
+  max_gross_pct: number;
+  max_daily_loss_pct: number;
+  max_trades_per_day: number;
+}
+
+/** 4 个字段都可选，只改传了的。 */
+export type AdminAgentMandateInput = Partial<AdminAgentMandate>;
+
+export function updateAdminAgentMandate(
+  agentId: number,
+  input: AdminAgentMandateInput
+) {
+  return adminRequest<AdminAgentMandate>(
+    "PATCH",
+    `/admin/agents/${agentId}/mandate`,
+    input
+  );
+}
+
+/** 凭据只给脱敏字段：库里是 sha256，没有明文可看。 */
+export interface AdminAgentApiKey {
+  id: number;
+  name: string;
+  status: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string | null;
+  revoked_at: string | null;
+}
+
+export function listAdminAgentApiKeys(agentId: number) {
+  return adminRequest<{ items: AdminAgentApiKey[]; count: number }>(
+    "GET",
+    `/admin/agents/${agentId}/apikeys`
+  );
+}
+
+export function revokeAdminAgentApiKey(agentId: number, keyId: number) {
+  return adminRequest<{ key_id: number; status: string; changed: boolean }>(
+    "POST",
+    `/admin/agents/${agentId}/apikeys/${keyId}/revoke`
   );
 }
 

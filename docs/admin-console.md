@@ -83,7 +83,7 @@ POST /api/v1/admin/auth/login  {username, password}
 │   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
 ├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除）
 ├─ /admin/users                 用户管理（列表 / 新建 / 重置口令 / 启停用 / 删除）
-├─ /admin/agents                Agent 管理（列表 / 存活筛选 / 详情抽屉：概览 / 运行账 / 记忆 / 审计）
+├─ /admin/agents                Agent 管理（列表 / 存活筛选 / 暂停·恢复·停用 / 详情抽屉：概览 / 风控 / 凭据 / 运行账 / 记忆 / 审计）
 ├─ /admin/config                配置中心
 ├─ /admin/risk                  风控与运维
 ├─ /admin/datasources           数据接口管理
@@ -153,26 +153,31 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.2 Agent 管理（agent + identity）
 
-> **已落地（2026-11-22）**：`/admin/agents` 页面 + `/api/v1/admin/agents`、`/agents/{id}`、`/agents/{id}/runs|memory|audit` 只读；写侧先落了 `PATCH /agents/{id}`（角色 + 打法绑定）。读 `agent:agent:read`（审计子页另要 `audit:log:read`），写 `agent:agent:write`（`operator` 角色默认拥有，见迁移 `20261201_agentperm01`）。列表按统一分页内核 `page/page_size`。下面标「下一片」的是还没做的写操作。
+> **已落地（2026-11-22）**：`/admin/agents` 页面 + `/api/v1/admin/agents`、`/agents/{id}`、`/agents/{id}/runs|memory|audit` 只读；写侧落了 `PATCH /agents/{id}`（角色 + 打法绑定）、`PATCH /agents/{id}/status`（暂停/恢复/停用）、`PATCH /agents/{id}/mandate`（风控四项）、`GET /agents/{id}/apikeys` 与 `POST /agents/{id}/apikeys/{key_id}/revoke`（凭据）。读 `agent:agent:read`（审计子页另要 `audit:log:read`），绑定 `agent:agent:write`，状态 `agent:agent:freeze`，mandate `risk:mandate:write`，凭据 `agent:credential:rotate`（`operator` 角色默认全有，见迁移 `20261120_b7c1d2e3f4a5` / `20261201_agentperm01`）。列表按统一分页内核 `page/page_size`。**强制撤销全部 session / 重签 apikey 仍未建设**。
 
 | 功能 | 说明 |
 |---|---|
 | Agent 列表 | 名称 / 角色 / 打法 / 归属用户 / 存活（online/idle/offline）/ auto_level / 总资产 / 今日盈亏 / 最后唤醒 / 未处理事件数（含死信）/ 在赛；按名称或角色搜索、按存活筛选 |
 | 详情 · 概览 | 归属、角色、打法、执行端（engine + 绑定时间）、资金（现金 / 市值 / 总资产 / 今日盈亏 / 缺价只数）、mandate 四项上限、唤醒订阅 |
+| 详情 · 风控 | mandate 四项编辑：比例按百分数输入（`0.2` 显示 `20`），`max_position_pct <= max_gross_pct` 交叉校验，保存后重取详情 |
+| 详情 · 凭据 | 该 agent principal 名下 apikey：名称 / 状态 / 最后使用 / 创建时间 + 逐把吊销（已吊销置灰）；库里只有 sha256，**无明文可查看** |
 | 详情 · 运行账 | `run_record` 分页：状态、结果、来源、权限档（full/held）、耗词、起止时间 |
 | 详情 · 记忆 | desk（立场 / 自选 / 未决问题 / 约束）、未完成 agenda、最近 note（信心）、未结束 plan 只读浏览 |
 | 详情 · 审计 | 该 agent 的 `audit_log` 流水（`subject_type='agent'`） |
 | 绑定角色 / 打法 | 行内「绑定」按钮开弹窗：角色按 tags 分组下拉（数据来自 `GET /strategy/roles`），打法下拉（`GET /strategy/playbooks`，按 id 映射成名字），选角色时显示该角色 `brief.persona` 前 80 字 |
-| 下一片 · 写操作 | mandate 调整、冻结 / 解冻、强制 revoke 全部 session、重签 apikey |
+| 暂停 / 恢复 / 停用 | 行内状态菜单（`DropdownMenu`）：`active ↔ paused` 可逆，`→ disabled` 需二次确认且不可逆；`disabled` 行的菜单置灰。列表中非 `active` 的行显示状态徽章（绿 / 黄 / 红） |
 
 - **绑定口径**：`agent.role` 存角色**名**（`strategy.role.name`）、`agent.playbook_id` 存打法 **id**，两列都没有外键——所以写入时必须回查存在性：角色名查不到 409 `agent.role_not_found`、打法 id 查不到 409 `agent.playbook_not_found`。`role` 是 NOT NULL，**不能清空**（只改不删）；`playbook_id: null` 表示解绑，允许。字段不传 = 不动，看的是 pydantic `model_fields_set`，不是 `is None`。
 - **为什么在 agent 域而不是 strategy 域**：绑定是 agent 的属性，strategy 只管角色/打法自身；用例 `UpdateAgentBinding` 走 `AgentBindingPort`，infrastructure 里 `SqlAgentBindingRepository` 直接读 role/playbook 表做存在性校验（窄读，不引 strategy 的应用服务，避免 agent → strategy 应用层的横向依赖）。
 - **审计**：每次绑定落 `admin.agent.update`，`detail` 带 `before` / `after` 的 role + playbook_id 与实际改动的字段名。
+- **状态机**（`PATCH /agents/{id}/status`，审计 `agent.status_changed`）：只允许 `active→paused`、`paused→active`、`active|paused→disabled`。`disabled` 是终态——连「再停一次」也返回 409 `agent.status_terminal`，因为重复点不该得到成功回执；要恢复只能走吊销凭据 + 重新接入。目标等于当前是幂等成功（`changed=false`，不写库、不发事件）。库里若存了枚举外的值，返回 409 `agent.status_invalid` 而不是替他猜一个目标态。
+- **mandate**（`PATCH /agents/{id}/mandate`，审计 `risk.mandate.updated`）：四个字段都可选，只改传了的；比例先按列精度 `0.0001` 量化再校验 `(0, 1]`（否则 `0.00001` 会以 0 落库），越界 422 `agent.mandate_invalid`。交叉校验 `max_position_pct <= max_gross_pct` 用的是**合并后的值**——只改 gross 时旧 position 也参与判断，否则单票上限能大于总仓上限；不合法 422 `agent.mandate_inconsistent`。
+- **apikey**：列表只回 `id/name/status/expires_at/last_used_at/created_at/revoked_at`，**永不返回 `key_hash`**，也不提供明文查看（签发时才有一次）。吊销只置 `status='revoked'` + `revoked_at`，不删行（审计要留痕）；已吊销再吊销返回成功（`changed=false`）。跨 agent 的 `key_id` 与不存在的 `key_id` 同一个 404 `apikey.not_found`，不泄露别的 agent 有没有这把 key。审计 `admin.apikey.revoke`。
 - **存活口径**：看 `run_record` 最近一次开始/结束时间与 `wake_queue` 的排队情况——2 分钟内 `online`、10 分钟内 `idle`、否则 `offline`，不新增心跳列。`pending_events` 只数 `queued/claimed/running`，死信单独给 `dead_events`。
 - **资金口径**：总资产 = 现金 + 持仓市值（持仓按最新价，缺价写 `unpriced` 计数、不当 0）；今日盈亏 = 现值 − 当日开盘快照（`day_start_equity`），跨日快照未生成时返回 `null`，前端显示「—」而不是 0。
 - **账户选取**：优先 `is_default`，没有默认账户时取最早绑定；一个 agent 多账户时列表只显示这一个，详情里也是。
 - **跨域只读聚合放在 api 层**（identity / trading / shared.events / agent 四域一次组装），不往各领域里塞「只为后台服务」的仓储方法。
-- **agent 不能改自己的 mandate / wake_policy / auto_level**——后台是唯一修改入口（`security.md` §二），这几项写操作下一片接。
+- **agent 不能改自己的 mandate / wake_policy / auto_level**——后台是唯一修改入口（`security.md` §二）；mandate 编辑已接，wake_policy / auto_level 仍未建设。
 - 冻结 = 拒绝后续唤醒 + 撤销会话，不删除数据。
 - 原绑定弹窗用的最小 `GET /admin/agents`（在 `trading/api/admin_account_routes.py`）已并入本路由，返回里保留 `agent_id` / `principal_id` 别名，前端不受影响。
 
@@ -349,11 +354,13 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/agents` | `agent:agent:read` |
 | GET | `/admin/agents/{id}` | `agent:agent:read` |
 | PATCH | `/admin/agents/{id}` | `agent:agent:write`（body `{role?, playbook_id?}`，`role` 只改不删、`playbook_id: null` 解绑） |
-| PUT | `/admin/agents/{id}/mandate` | `risk:mandate:write` |
-| POST | `/admin/agents/{id}/freeze` / `unfreeze` | `agent:agent:freeze` |
-| POST | `/admin/agents/{id}/sessions/revoke` | `agent:credential:rotate` |
-| POST | `/admin/agents/{id}/apikey/rotate` | `agent:credential:rotate` |
+| PATCH | `/admin/agents/{id}/status` | `agent:agent:freeze`（body `{status: active\|paused\|disabled}`；`disabled` 终态，再改 409 `agent.status_terminal`） |
+| PATCH | `/admin/agents/{id}/mandate` | `risk:mandate:write`（4 字段可选；越界 422 `agent.mandate_invalid`，单票>总仓 422 `agent.mandate_inconsistent`） |
+| GET | `/admin/agents/{id}/apikeys` | `agent:agent:read`（脱敏，无 `key_hash`） |
+| POST | `/admin/agents/{id}/apikeys/{key_id}/revoke` | `agent:credential:rotate`（置 revoked 不删行；跨 agent 404 `apikey.not_found`） |
 | GET | `/admin/agents/{id}/audit` | `audit:log:read` |
+
+> 强制撤销全部 session（`/sessions/revoke`）与重签 apikey（`/apikey/rotate`）尚未建设。
 
 ### 配置
 

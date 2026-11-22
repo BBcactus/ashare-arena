@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, Check, ChevronsUpDown, Link2, RefreshCw, Search } from "lucide-react";
+import { Bot, Check, ChevronsUpDown, Link2, Power, RefreshCw, Search } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,8 +20,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Pagination } from "@/components/ui/pagination";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
@@ -49,15 +56,21 @@ import {
 import {
   getAdminAgent,
   getAdminAgentMemory,
+  listAdminAgentApiKeys,
   listAdminAgentAudit,
   listAdminAgentPage,
   listAdminAgentRuns,
   listAdminPlaybooks,
   listAdminRoles,
+  revokeAdminAgentApiKey,
   updateAdminAgent,
+  updateAdminAgentMandate,
+  updateAdminAgentStatus,
   type AdminAgentBindingInput,
   type AdminAgentDetail,
+  type AdminAgentMandateInput,
   type AdminAgentRow,
+  type AdminAgentStatus,
 } from "@/lib/admin-api";
 import {
   changeClass,
@@ -74,11 +87,24 @@ const LIVENESS: Record<string, { label: string; variant: "default" | "secondary"
     offline: { label: "离线", variant: "outline" },
   };
 
-const LIFECYCLE: Record<string, string> = {
-  active: "正常",
-  paused: "暂停",
-  disabled: "禁用",
+const LIFECYCLE: Record<string, { label: string; className: string }> = {
+  active: { label: "正常", className: "text-down" },
+  paused: { label: "暂停", className: "text-amber-600" },
+  disabled: { label: "停用", className: "text-destructive" },
 };
+
+function lifecycle(status: string) {
+  return LIFECYCLE[status] ?? { label: status, className: "" };
+}
+
+function StatusBadge({ value }: { value: string }) {
+  const meta = lifecycle(value);
+  return (
+    <Badge variant="outline" className={`font-normal ${meta.className}`}>
+      {meta.label}
+    </Badge>
+  );
+}
 
 function LivenessBadge({ value }: { value: string }) {
   const meta = LIVENESS[value] ?? LIVENESS.offline;
@@ -320,16 +346,68 @@ function BindingDialog({
   );
 }
 
+function StatusMenu({
+  agent,
+  onStatus,
+  onDisable,
+}: {
+  agent: AdminAgentRow;
+  onStatus: (agent: AdminAgentRow, status: AdminAgentStatus) => void;
+  onDisable: (agent: AdminAgentRow) => void;
+}) {
+  const terminal = agent.status === "disabled";
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="状态"
+          title={terminal ? "已停用（终态）" : "暂停 / 恢复 / 停用"}
+          disabled={terminal}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <Power className="size-4" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        {agent.status === "paused" ? (
+          <DropdownMenuItem onSelect={() => onStatus(agent, "active")}>
+            恢复
+          </DropdownMenuItem>
+        ) : (
+          <DropdownMenuItem
+            disabled={agent.status !== "active"}
+            onSelect={() => onStatus(agent, "paused")}
+          >
+            暂停
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuItem
+          className="text-destructive"
+          onSelect={() => onDisable(agent)}
+        >
+          停用
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
 function AgentTable({
   items,
   playbookName,
   onSelect,
   onBind,
+  onStatus,
+  onDisable,
 }: {
   items: AdminAgentRow[];
   playbookName: Map<number, string>;
   onSelect: (agentId: number) => void;
   onBind: (agent: AdminAgentRow) => void;
+  onStatus: (agent: AdminAgentRow, status: AdminAgentStatus) => void;
+  onDisable: (agent: AdminAgentRow) => void;
 }) {
   return (
     <Table>
@@ -375,12 +453,12 @@ function AgentTable({
               {agent.owner_username ?? "平台"}
             </TableCell>
             <TableCell>
-              <LivenessBadge value={agent.liveness} />
-              {agent.status !== "active" ? (
-                <span className="ml-1 text-xs text-muted-foreground">
-                  {LIFECYCLE[agent.status] ?? agent.status}
-                </span>
-              ) : null}
+              <div className="flex items-center gap-1">
+                <LivenessBadge value={agent.liveness} />
+                {agent.status !== "active" ? (
+                  <StatusBadge value={agent.status} />
+                ) : null}
+              </div>
             </TableCell>
             <TableCell className="text-muted-foreground">{agent.auto_level}</TableCell>
             <TableCell className="text-right tabular-nums">
@@ -413,18 +491,21 @@ function AgentTable({
               {agent.contest ? agent.contest.name : "—"}
             </TableCell>
             <TableCell className="text-right">
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label="绑定角色与打法"
-                title="绑定角色与打法"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onBind(agent);
-                }}
-              >
-                <Link2 className="size-4" />
-              </Button>
+              <div className="flex items-center justify-end">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label="绑定角色与打法"
+                  title="绑定角色与打法"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onBind(agent);
+                  }}
+                >
+                  <Link2 className="size-4" />
+                </Button>
+                <StatusMenu agent={agent} onStatus={onStatus} onDisable={onDisable} />
+              </div>
             </TableCell>
           </TableRow>
         ))}
@@ -456,7 +537,7 @@ function OverviewTab({
           />
           <Field label="执行端" value={detail.engine ?? "未绑定"} />
           <Field label="自动档" value={detail.auto_level} />
-          <Field label="生命周期" value={LIFECYCLE[detail.status] ?? detail.status} />
+          <Field label="生命周期" value={<StatusBadge value={detail.status} />} />
           <Field label="在赛" value={detail.contest?.name ?? "—"} />
         </div>
         <div>
@@ -690,6 +771,239 @@ function AuditTab({ agentId }: { agentId: number }) {
   );
 }
 
+/** 比例（0.2）→ 百分数输入值（"20"），提交时再除回去。 */
+function ratioToPercent(ratio: number) {
+  return String(Number((ratio * 100).toFixed(2)));
+}
+
+function PercentField({
+  id,
+  label,
+  value,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={id}>{label}</Label>
+      <div className="relative">
+        <Input
+          id={id}
+          type="number"
+          min={0}
+          max={100}
+          step="0.01"
+          required
+          className="pr-8 tabular-nums"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">
+          %
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function MandateTab({ detail }: { detail: AdminAgentDetail }) {
+  const queryClient = useQueryClient();
+  const [position, setPosition] = useState(
+    ratioToPercent(detail.mandate.max_position_pct)
+  );
+  const [gross, setGross] = useState(ratioToPercent(detail.mandate.max_gross_pct));
+  const [dailyLoss, setDailyLoss] = useState(
+    ratioToPercent(detail.mandate.max_daily_loss_pct)
+  );
+  const [trades, setTrades] = useState(String(detail.mandate.max_trades_per_day));
+
+  const save = useMutation({
+    mutationFn: () => {
+      const input: AdminAgentMandateInput = {
+        max_position_pct: Number(position) / 100,
+        max_gross_pct: Number(gross) / 100,
+        max_daily_loss_pct: Number(dailyLoss) / 100,
+        max_trades_per_day: Number(trades),
+      };
+      return updateAdminAgentMandate(detail.id, input);
+    },
+    onSuccess: (data) => {
+      setPosition(ratioToPercent(data.max_position_pct));
+      setGross(ratioToPercent(data.max_gross_pct));
+      setDailyLoss(ratioToPercent(data.max_daily_loss_pct));
+      setTrades(String(data.max_trades_per_day));
+      void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
+    },
+  });
+
+  return (
+    <form
+      className="space-y-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        save.mutate();
+      }}
+    >
+      <div className="grid grid-cols-2 gap-3">
+        <PercentField
+          id="mandate-position"
+          label="单票上限"
+          value={position}
+          onChange={setPosition}
+        />
+        <PercentField
+          id="mandate-gross"
+          label="总仓上限"
+          value={gross}
+          onChange={setGross}
+        />
+        <PercentField
+          id="mandate-daily-loss"
+          label="单日亏损线"
+          value={dailyLoss}
+          onChange={setDailyLoss}
+        />
+        <div className="space-y-1.5">
+          <Label htmlFor="mandate-trades">单日笔数</Label>
+          <Input
+            id="mandate-trades"
+            type="number"
+            min={0}
+            step={1}
+            required
+            className="tabular-nums"
+            value={trades}
+            onChange={(event) => setTrades(event.target.value)}
+          />
+        </div>
+      </div>
+      {save.isError ? (
+        <p className="text-sm text-destructive">{(save.error as Error).message}</p>
+      ) : null}
+      <Button type="submit" size="sm" disabled={save.isPending}>
+        保存
+      </Button>
+    </form>
+  );
+}
+
+function ApiKeysTab({ agentId }: { agentId: number }) {
+  const queryClient = useQueryClient();
+  const keys = useQuery({
+    queryKey: ["admin", "agent", agentId, "apikeys"],
+    queryFn: () => listAdminAgentApiKeys(agentId),
+  });
+  const revoke = useMutation({
+    mutationFn: (keyId: number) => revokeAdminAgentApiKey(agentId, keyId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["admin", "agent", agentId] });
+    },
+  });
+
+  if (keys.isLoading) return <Skeleton className="h-40 w-full" />;
+  const items = keys.data?.items ?? [];
+  if (!items.length) {
+    return <p className="text-sm text-muted-foreground">还没有 API key。</p>;
+  }
+  return (
+    <div className="space-y-2">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>名称</TableHead>
+            <TableHead>状态</TableHead>
+            <TableHead>最后使用</TableHead>
+            <TableHead>创建</TableHead>
+            <TableHead className="text-right">操作</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {items.map((key) => {
+            const revoked = key.status === "revoked";
+            return (
+              <TableRow key={key.id}>
+                <TableCell className="font-medium">{key.name}</TableCell>
+                <TableCell>
+                  <Badge
+                    variant={revoked ? "outline" : "secondary"}
+                    className="font-normal"
+                  >
+                    {revoked ? "已吊销" : "有效"}
+                  </Badge>
+                </TableCell>
+                <TableCell className="text-muted-foreground">
+                  {key.last_used_at ? formatBeijingTime(key.last_used_at) : "从未"}
+                </TableCell>
+                <TableCell className="text-muted-foreground">
+                  {key.created_at ? formatBeijingTime(key.created_at) : "—"}
+                </TableCell>
+                <TableCell className="text-right">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={revoked || revoke.isPending}
+                    onClick={() => revoke.mutate(key.id)}
+                  >
+                    吊销
+                  </Button>
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
+      {revoke.isError ? (
+        <p className="text-sm text-destructive">{(revoke.error as Error).message}</p>
+      ) : null}
+    </div>
+  );
+}
+
+function DisableDialog({
+  agent,
+  pending,
+  error,
+  onConfirm,
+  onClose,
+}: {
+  agent: AdminAgentRow | null;
+  pending: boolean;
+  error: string | null;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <Dialog
+      open={agent !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent className="max-w-sm">
+        <DialogHeader>
+          <DialogTitle>停用 · {agent?.name}</DialogTitle>
+        </DialogHeader>
+        <p className="text-sm text-muted-foreground">
+          停用后不再唤醒，且不能改回。账户、持仓与记忆保留。
+        </p>
+        {error ? <p className="text-sm text-destructive">{error}</p> : null}
+        <DialogFooter>
+          <Button variant="ghost" onClick={onClose}>
+            取消
+          </Button>
+          <Button variant="destructive" onClick={onConfirm} disabled={pending}>
+            停用
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function AgentSheet({
   agentId,
   onClose,
@@ -725,12 +1039,20 @@ function AgentSheet({
             <Tabs defaultValue="overview">
               <TabsList>
                 <TabsTrigger value="overview">概览</TabsTrigger>
+                <TabsTrigger value="mandate">风控</TabsTrigger>
+                <TabsTrigger value="apikeys">凭据</TabsTrigger>
                 <TabsTrigger value="runs">运行账</TabsTrigger>
                 <TabsTrigger value="memory">记忆</TabsTrigger>
                 <TabsTrigger value="audit">审计</TabsTrigger>
               </TabsList>
               <TabsContent value="overview" className="mt-3">
                 <OverviewTab detail={detail.data} playbookName={playbookName} />
+              </TabsContent>
+              <TabsContent value="mandate" className="mt-3">
+                <MandateTab key={detail.data.id} detail={detail.data} />
+              </TabsContent>
+              <TabsContent value="apikeys" className="mt-3">
+                <ApiKeysTab agentId={detail.data.id} />
               </TabsContent>
               <TabsContent value="runs" className="mt-3">
                 <RunsTab agentId={detail.data.id} />
@@ -750,12 +1072,40 @@ function AgentSheet({
 }
 
 export function AdminAgentsPage() {
+  const queryClient = useQueryClient();
   const [keyword, setKeyword] = useState("");
   const [status, setStatus] = useState("");
   const [page, setPage] = useState(1);
   const [openId, setOpenId] = useState<number | null>(null);
   const [binding, setBinding] = useState<AdminAgentRow | null>(null);
+  const [disabling, setDisabling] = useState<AdminAgentRow | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const { playbookName } = useStrategyOptions();
+
+  const changeStatus = useMutation({
+    mutationFn: ({
+      agent,
+      next,
+    }: {
+      agent: AdminAgentRow;
+      next: AdminAgentStatus;
+    }) => updateAdminAgentStatus(agent.id, next),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["admin", "agents"] });
+      void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
+      setDisabling(null);
+    },
+    onError: (error) => setStatusError((error as Error).message),
+  });
+
+  const requestStatus = (agent: AdminAgentRow, next: AdminAgentStatus) => {
+    setStatusError(null);
+    if (next === "disabled") {
+      setDisabling(agent);
+      return;
+    }
+    changeStatus.mutate({ agent, next });
+  };
 
   const agents = useQuery({
     queryKey: ["admin", "agents", keyword, status, page],
@@ -813,6 +1163,9 @@ export function AdminAgentsPage() {
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
+        {statusError && !disabling ? (
+          <p className="text-sm text-destructive">{statusError}</p>
+        ) : null}
         {agents.isLoading ? (
           <Skeleton className="h-48 w-full" />
         ) : items.length ? (
@@ -821,6 +1174,8 @@ export function AdminAgentsPage() {
             playbookName={playbookName}
             onSelect={setOpenId}
             onBind={setBinding}
+            onStatus={requestStatus}
+            onDisable={(agent) => requestStatus(agent, "disabled")}
           />
         ) : (
           <p className="py-10 text-center text-sm text-muted-foreground">
@@ -834,6 +1189,18 @@ export function AdminAgentsPage() {
         key={binding?.id ?? "closed"}
         agent={binding}
         onClose={() => setBinding(null)}
+      />
+      <DisableDialog
+        agent={disabling}
+        pending={changeStatus.isPending}
+        error={disabling ? statusError : null}
+        onConfirm={() => {
+          if (disabling) changeStatus.mutate({ agent: disabling, next: "disabled" });
+        }}
+        onClose={() => {
+          setDisabling(null);
+          setStatusError(null);
+        }}
       />
     </Card>
   );

@@ -1,8 +1,9 @@
 """管理后台：Agent 管理（`docs/admin-console.md` §3.2）。
 
-读侧：列表 + 详情（mandate / 唤醒策略 / 记忆 / 运行账 / 审计）。
-写侧目前只有一条 **绑定角色 + 打法**（`PATCH /agents/{id}`）；冻结、revoke、
-重签 apikey 等不可逆操作留给下一片——它们跨 agent / trading / identity 三域。
+读侧：列表 + 详情（mandate / 唤醒策略 / 记忆 / 运行账 / 审计 / apikey）。
+写侧：**绑定角色 + 打法**（`PATCH /agents/{id}`）、**暂停/恢复/停用**（`PATCH /agents/{id}/status`）、
+**改 mandate**（`PATCH /agents/{id}/mandate`）、**吊销 apikey**（`POST /agents/{id}/apikeys/{key_id}/revoke`）。
+apikey 只展示脱敏字段、不提供明文——库里存的是 sha256，明文只在签发时出现一次。
 
 数据来源跨四个领域：agent 身份在 `identity`，账户与持仓在 `trading`，唤醒账在 `shared.events`，
 记忆在 `agent`。后台是唯一的跨域只读组合点，所以聚合放在 api 层，不往领域里塞仓储方法；
@@ -13,18 +14,25 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
+from app.agent.application.admin_agent_ops import (
+    RevokeAgentApiKey,
+    UpdateAgentMandate,
+    UpdateAgentStatus,
+)
 from app.agent.application.admin_binding import KEEP, UpdateAgentBinding
+from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
 from app.competition.infrastructure.models import Contest, ContestEntry
 from app.identity.api.admin_deps import require_admin
 from app.identity.domain.admin import AdminPrincipal
+from app.identity.domain.models import ApiKey, Mandate
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.models import UserAccount as UserAccountRow
 from app.shared.audit.records import AuditRecord
@@ -45,6 +53,9 @@ from app.trading.infrastructure.models import (
 router = APIRouter(prefix="/api/v1/admin", tags=["admin-agent"])
 _AdminDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:read"))]
 _AdminWriteDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:write"))]
+_FreezeDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:freeze"))]
+_MandateDep = Annotated[AdminPrincipal, Depends(require_admin("risk:mandate:write"))]
+_CredentialDep = Annotated[AdminPrincipal, Depends(require_admin("agent:credential:rotate"))]
 _AuditDep = Annotated[AdminPrincipal, Depends(require_admin("audit:log:read"))]
 
 # 存活判定没有心跳字段，按最近一次唤醒时间推（口径写进 docs/admin-console.md）
@@ -417,6 +428,146 @@ async def admin_update_agent_binding(
             "role": after.role,
             "playbook_id": after.playbook_id,
         }
+    )
+
+
+class AdminAgentStatusBody(BaseModel):
+    """只认三个值；别的值 pydantic 直接 422，不落到状态机里。"""
+
+    status: Literal["active", "paused", "disabled"]
+
+
+@router.patch("/agents/{agent_id}/status")
+async def admin_agent_status(
+    agent_id: int, body: AdminAgentStatusBody, admin: _FreezeDep
+):
+    """暂停 / 恢复 / 停用。停用是不可逆终态，再改一律 409 `agent.status_terminal`。"""
+    async with session_scope() as session:
+        change = await UpdateAgentStatus(
+            SqlAdminAgentRepository(session)
+        ).execute(agent_id, body.status)
+        if change.changed:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="admin",
+                    actor_id=admin.user.id,
+                    # 与 agent 侧共用同一个 action key（`agent/application/activity.py`）
+                    action="agent.status_changed",
+                    subject_type="agent",
+                    subject_id=str(agent_id),
+                    result="success",
+                    detail={"before": change.before, "after": change.after},
+                ),
+            )
+    return api_ok(
+        {"agent_id": change.agent_id, "status": change.after, "changed": change.changed}
+    )
+
+
+class AdminAgentMandateBody(BaseModel):
+    """4 个字段都可选，只改传了的；比例按 0~1 传（0.2 = 20%），不是百分数。"""
+
+    max_position_pct: Decimal | None = None
+    max_gross_pct: Decimal | None = None
+    max_daily_loss_pct: Decimal | None = None
+    max_trades_per_day: int | None = None
+
+
+def _mandate_payload(mandate: Mandate) -> dict[str, float | int]:
+    return {
+        "max_position_pct": float(mandate.max_position_pct),
+        "max_gross_pct": float(mandate.max_gross_pct),
+        "max_daily_loss_pct": float(mandate.max_daily_loss_pct),
+        "max_trades_per_day": int(mandate.max_trades_per_day),
+    }
+
+
+@router.patch("/agents/{agent_id}/mandate")
+async def admin_agent_mandate(
+    agent_id: int, body: AdminAgentMandateBody, admin: _MandateDep
+):
+    """改 mandate（风控硬约束）：越界 422 `agent.mandate_invalid`，单票>总仓 422 `agent.mandate_inconsistent`。"""
+    async with session_scope() as session:
+        change = await UpdateAgentMandate(SqlAdminAgentRepository(session)).execute(
+            agent_id,
+            max_position_pct=body.max_position_pct,
+            max_gross_pct=body.max_gross_pct,
+            max_daily_loss_pct=body.max_daily_loss_pct,
+            max_trades_per_day=body.max_trades_per_day,
+        )
+        if change.changed:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="admin",
+                    actor_id=admin.user.id,
+                    action="risk.mandate.updated",
+                    subject_type="agent",
+                    subject_id=str(agent_id),
+                    result="success",
+                    detail={
+                        "before": _mandate_payload(change.before),
+                        "after": _mandate_payload(change.after),
+                    },
+                ),
+            )
+    return api_ok(_mandate_payload(change.after))
+
+
+def _apikey_payload(key: ApiKey) -> dict[str, Any]:
+    """脱敏列表项：库里只有 sha256，这里没有明文可给，也不返回 `key_hash`。"""
+    return {
+        "id": key.id,
+        "name": key.name,
+        "status": key.status.value,
+        "expires_at": _iso(key.expires_at),
+        "last_used_at": _iso(key.last_used_at),
+        "created_at": _iso(key.created_at),
+        "revoked_at": _iso(key.revoked_at),
+    }
+
+
+@router.get("/agents/{agent_id}/apikeys")
+async def admin_agent_apikeys(admin: _AdminDep, agent_id: int):
+    """该 agent principal 名下的全部 key（含已吊销/已过期），给后台看凭据状态。"""
+    async with session_scope() as session:
+        repo = SqlAdminAgentRepository(session)
+        state = await repo.get_state(agent_id)
+        if state is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        keys = await repo.list_api_keys(state.principal_id)
+    return api_ok({"items": [_apikey_payload(k) for k in keys], "count": len(keys)})
+
+
+@router.post("/agents/{agent_id}/apikeys/{key_id}/revoke")
+async def admin_revoke_agent_apikey(
+    agent_id: int, key_id: int, admin: _CredentialDep
+):
+    """吊销 apikey：只置 revoked + revoked_at，不删行（审计要留痕）；重复吊销幂等。"""
+    async with session_scope() as session:
+        change = await RevokeAgentApiKey(SqlAdminAgentRepository(session)).execute(
+            agent_id=agent_id, key_id=key_id, now=now_utc()
+        )
+        if change.changed:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="admin",
+                    actor_id=admin.user.id,
+                    action="admin.apikey.revoke",
+                    subject_type="agent",
+                    subject_id=str(agent_id),
+                    result="success",
+                    detail={
+                        "agent_id": agent_id,
+                        "key_id": change.key_id,
+                        "name": change.name,
+                    },
+                ),
+            )
+    return api_ok(
+        {"key_id": change.key_id, "status": change.status, "changed": change.changed}
     )
 
 
