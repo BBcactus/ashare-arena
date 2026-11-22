@@ -7,7 +7,7 @@ from typing import Any
 
 @dataclass(frozen=True, slots=True)
 class AuditRecord:
-    actor_type: str                    # owner / agent / system
+    actor_type: str                    # owner / agent / system / admin
     actor_id: str
     action: str                        # place_order / cancel_order / match.fill
     result: str                        # success / rejected / failed

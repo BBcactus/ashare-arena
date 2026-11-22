@@ -1055,13 +1055,13 @@ status          text        -- pending 待办 / paid 已结算
 ### audit_log（审计，append-only，只 insert 不改删）
 ```
 id              bigint PK
-actor_type      text        -- owner 用户 / agent Agent / system 系统 / admin 管理员
+actor_type      text        -- owner 用户 / agent Agent / system 系统 / admin 管理员（CHECK ck_audit_log_actor_type）
 actor_id        text
 action          text        -- 点号分层动作码：place_order / cancel_order / agent.status_changed / config.update …（中文名在 backend/app/shared/audit/actions.py 的 AUDIT_ACTION_LABELS）
 subject_type    text
 subject_id      text
 trace_id        text
-result          text        -- success/rejected/failed（与 backend/CLAUDE.md §10 统一；rejected=风控拒单，failed=执行出错）
+result          text        -- success/rejected/failed（CHECK ck_audit_log_result；rejected=风控拒单，failed=执行出错）
 detail          jsonb
 client_ip       text NULL   -- HTTP 请求来源 IP（TRUST_PROXY_HEADERS 时才信 XFF）；定时任务/事件重放为 NULL
 user_agent      text NULL   -- User-Agent，截断 512 字符

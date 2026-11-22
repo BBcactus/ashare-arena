@@ -289,7 +289,7 @@ async def set_kill_switch(request: Request, body: KillSwitchBody, actor: OwnerDe
         await audit_record(
             repo.session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=actor,
                 action="system.kill_switch",
                 subject_type="system",
@@ -329,7 +329,7 @@ async def clear_breaker(
         await audit_record(
             repo.session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=actor,
                 action="risk.breaker.clear",
                 subject_type="breaker",

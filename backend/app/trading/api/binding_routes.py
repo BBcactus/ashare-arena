@@ -282,7 +282,7 @@ async def bind_my_account(
         await audit_record(
             repo.session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.agent.account.bind",
                 subject_type="binding",
@@ -313,7 +313,7 @@ async def unbind_my_account(
         await audit_record(
             repo.session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.agent.account.unbind",
                 subject_type="binding",
@@ -348,7 +348,7 @@ async def set_default_my_account(
         await audit_record(
             repo.session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=user.username,
                 action="my.agent.account.default",
                 subject_type="binding",

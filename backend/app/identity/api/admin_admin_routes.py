@@ -4,7 +4,7 @@
 全部走 `SuperAdminDep`（= `require_admin("*")`）——§四规划的 `admin:user:*` 权限点并不存在，
 由 `super_admin` 的 `*` 通配覆盖，本片不新增权限点。
 
-约束失败（删自己 / 动最后一个超管）也落 `result="failure"` 审计：拒绝本身是要被追责的动作。
+约束失败（删自己 / 动最后一个超管）也落 `result="rejected"` 审计：拒绝本身是要被追责的动作。
 `password_hash` 永远不进 payload；新建自动生成与重置产生的一次性明文只出现在那一次响应里。
 """
 from __future__ import annotations
@@ -111,7 +111,7 @@ async def _audit_failure(
             action=action,
             subject_type=SUBJECT_TYPE,
             subject_id=subject_id,
-            result="failure",
+            result="rejected",
             detail=payload,
         ),
     )

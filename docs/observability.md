@@ -60,13 +60,13 @@ code_anchor: [backend/app/shared/observability, backend/app/shared/audit]
 |---|---|---|
 | id | uuid | 主键 |
 | ts | timestamptz | 事实时点 |
-| actor_type | enum | `agent` / `human` / `system` |
+| actor_type | enum | `owner` / `agent` / `system` / `admin`（CHECK 约束 `ck_audit_log_actor_type`） |
 | actor_id | text | agent_id / user_id / `'system'` |
 | action | text | login / place_order / cancel_order / create_plan / subscribe / create_event / enter_contest / … |
 | subject_type | text | order / plan / event / watch / contest / … |
 | subject_id | text | 作用对象 id |
 | trace_id | uuid | 关联链路 |
-| result | enum | `success` / `rejected` / `failed` |
+| result | enum | `success` / `rejected` / `failed`（CHECK 约束 `ck_audit_log_result`） |
 | detail | jsonb | 参数、before/after、风控命中项 |
 | client_ip | text **NULL** | 发起请求的客户端 IP（`X-Forwarded-For` 最左项，仅 `TRUST_PROXY_HEADERS=true` 时采信；否则 `request.client.host`）。无 HTTP 请求的审计（定时任务 / 事件重放 / 测试）为 `NULL` |
 | user_agent | text **NULL** | `User-Agent` 头，截断 512 字符（UA 可以很长，别让审计表被塞爆） |

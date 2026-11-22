@@ -524,7 +524,7 @@ async def send_directive(body: ChatBody, identity: AgentIdentityDep):
         await audit_record(
             session,
             AuditRecord(
-                actor_type="human",
+                actor_type="owner",
                 actor_id=str(agent_id),
                 action="chat.directive",
                 subject_type="chat_message",
@@ -820,7 +820,7 @@ async def post_message(body: MessageBody, identity: AgentIdentityDep):
             await audit_record(
                 session,
                 AuditRecord(
-                    actor_type="human",
+                    actor_type="owner",
                     actor_id=str(agent_id),
                     action="chat.directive",
                     subject_type="chat_message",
@@ -883,7 +883,7 @@ async def cancel_turn(batch_id: str, identity: AgentIdentityDep):
             await audit_record(
                 session,
                 AuditRecord(
-                    actor_type="human",
+                    actor_type="owner",
                     actor_id=str(agent_id),
                     action="turn.cancel",
                     subject_type="agent_conversation",
