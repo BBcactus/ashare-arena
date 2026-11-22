@@ -20,7 +20,9 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "20261206_run_heartbeat"
-down_revision: str | None = "20261205_notification_admin"
+# 与 `20261206_audit_actor_type` 同批开发，两条迁移都从 `20261205_notification_admin`
+# 分叉的话合并后是双头。接在审计归并之后。
+down_revision: str | None = "20261206_audit_actor_type"
 branch_labels = None
 depends_on = None
 
