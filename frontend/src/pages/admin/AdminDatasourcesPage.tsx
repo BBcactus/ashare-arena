@@ -48,6 +48,7 @@ const SOURCE_TONE: Record<string, string> = {
 const PARAM_LABELS: Record<DatasourceParam, string> = {
   enabled: "启用",
   interval_seconds: "间隔（秒）",
+  at: "时点",
   timeout_ms: "超时（毫秒）",
   max_retries: "重试次数",
   degradation: "降级链",
@@ -147,6 +148,7 @@ type ProbeResult = {
 type Draft = {
   enabled: boolean;
   interval_seconds: number;
+  at: string;
   timeout_ms: number;
   max_retries: number;
   degradation: string[];
@@ -156,6 +158,7 @@ function draftOf(item: AdminDatasourceItem): Draft {
   return {
     enabled: Boolean(item.effective.enabled),
     interval_seconds: Number(item.effective.interval_seconds ?? 0),
+    at: String(item.effective.at ?? ""),
     timeout_ms: Number(item.effective.timeout_ms ?? 0),
     max_retries: Number(item.effective.max_retries ?? 0),
     degradation: [...((item.effective.degradation ?? []) as string[])],
@@ -332,6 +335,13 @@ export function AdminDatasourcesPage() {
     draft !== null &&
     ((timeoutLimit?.min !== undefined && draft.timeout_ms < timeoutLimit.min) ||
       (timeoutLimit?.max !== undefined && draft.timeout_ms > timeoutLimit.max));
+  const atLimit = editing?.limits.at;
+  const atInvalid =
+    draft !== null &&
+    editing?.editable.includes("at") === true &&
+    (!draft.at ||
+      (atLimit?.min !== undefined && draft.at < atLimit.min) ||
+      (atLimit?.max !== undefined && draft.at > atLimit.max));
 
   const openEdit = (item: AdminDatasourceItem) => {
     setEditing(item);
@@ -650,9 +660,32 @@ export function AdminDatasourcesPage() {
               <div className="space-y-1.5">
                 <Field label="功能模块" value={detail.kind} />
                 <Field label="数据源" value={detail.source_label} />
+                {detail.url ? (
+                  <Field
+                    label="接口 url"
+                    value={
+                      <a
+                        href={detail.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-mono text-xs underline-offset-2 hover:underline"
+                      >
+                        {detail.url}
+                      </a>
+                    }
+                  />
+                ) : null}
                 <Field
                   label="时点"
-                  value={`${detail.at ?? "—"} · ${detail.schedule_label}`}
+                  value={`${detail.at ?? "—"} · ${detail.schedule_label}${
+                    detail.limits.at?.min
+                      ? `（不早于 ${detail.limits.at.min}${
+                          detail.limits.at.max
+                            ? `，不晚于 ${detail.limits.at.max}`
+                            : "，可往后调"
+                        }）`
+                      : ""
+                  }`}
                 />
                 <Field
                   label="采集任务"
@@ -846,6 +879,31 @@ export function AdminDatasourcesPage() {
                 </p>
               ) : null}
 
+              {editing.editable.includes("at") ? (
+                <div className="space-y-1.5">
+                  <Label htmlFor="ds-at">时点</Label>
+                  <Input
+                    id="ds-at"
+                    type="time"
+                    min={atLimit?.min}
+                    max={atLimit?.max}
+                    value={draft.at}
+                    onChange={(event) =>
+                      setDraft({ ...draft, at: event.target.value })
+                    }
+                  />
+                  {atInvalid ? (
+                    <p className="text-xs text-destructive">
+                      {draft.at
+                        ? `时点需在 ${atLimit?.min ?? "—"}–${
+                            atLimit?.max ?? "当日收盘后"
+                          } 之间`
+                        : "请选择时点"}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label htmlFor="ds-timeout">超时（毫秒）</Label>
@@ -948,6 +1006,7 @@ export function AdminDatasourcesPage() {
                 changes.length === 0 ||
                 intervalInvalid ||
                 timeoutInvalid ||
+                atInvalid ||
                 save.isPending
               }
               onClick={() => setConfirming(true)}

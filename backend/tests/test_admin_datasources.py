@@ -28,6 +28,7 @@ from app.system.application.datasources import (
     ProbeDatasource,
     RunDatasource,
     UpdateDatasource,
+    build_item,
 )
 from app.system.application.scheduler import DataScheduler, Job
 from app.system.domain.config import SCOPE_GLOBAL, ConfigEntry, infer_value_type
@@ -39,6 +40,7 @@ from app.system.domain.datasource import (
     ProbeOutcome,
     endpoint,
     endpoint_for_job,
+    validate_param,
 )
 
 ACTOR_ID = "admin-user-1"
@@ -270,19 +272,93 @@ def test_update_rejects_interval_below_floor() -> None:
 
 
 def test_update_rejects_identity_fields() -> None:
-    """端点身份（数据源 / 时点 / 说明）不是可调参数，改它就报错而不是静默忽略。"""
+    """端点身份（数据源 / 说明 / 任务名）不是可调参数，改它就报错而不是静默忽略。"""
     repo = FakeRepo()
     with pytest.raises(InvalidArgument):
         asyncio.run(
             UpdateDatasource(repo).execute(
                 "pools",
-                params={"at": "09:00"},
+                params={"source": "tencent"},
                 old={},
                 reason=None,
                 actor_id=ACTOR_ID,
                 actor_name=ACTOR_NAME,
             )
         )
+
+
+# -- 时点（at）与铁律窗口 ------------------------------------------------------
+
+
+def test_validate_at_enforces_iron_law_floor() -> None:
+    """涨停池 15:05 前不是最终版：提前一分钟也拒绝，往后随你。"""
+    spec = endpoint("pools")
+    with pytest.raises(InvalidArgument) as excinfo:
+        validate_param(spec, "at", "15:04")
+    assert excinfo.value.code == "datasource.at_below_floor"
+    assert validate_param(spec, "at", "15:30") == "15:30"
+    assert validate_param(spec, "at", time(16, 0)) == "16:00"  # 容忍 time 对象
+
+
+def test_validate_at_auction_window_is_two_sided() -> None:
+    """竞价只有 09:25–09:31 窗口：早于/晚于都拒绝。"""
+    spec = endpoint("auction")
+    assert validate_param(spec, "at", "09:28") == "09:28"
+    with pytest.raises(InvalidArgument) as low:
+        validate_param(spec, "at", "09:20")
+    assert low.value.code == "datasource.at_below_floor"
+    with pytest.raises(InvalidArgument) as high:
+        validate_param(spec, "at", "09:35")
+    assert high.value.code == "datasource.at_above_ceiling"
+
+
+def test_validate_at_rejects_garbage() -> None:
+    with pytest.raises(InvalidArgument) as excinfo:
+        validate_param(endpoint("pools"), "at", "25:99")
+    assert excinfo.value.code == "datasource.invalid_param"
+
+
+def test_seal_has_no_at_param() -> None:
+    """seal 一天三个时点，单个 at 表达不了 → 整体不开放时点编辑。"""
+    spec = endpoint("seal")
+    assert "at" not in spec.editable_params
+    assert "at" not in spec.limits()
+    assert "at" not in spec.defaults()
+    with pytest.raises(InvalidArgument) as excinfo:
+        validate_param(spec, "at", "10:30")
+    assert excinfo.value.code == "datasource.param_not_editable"
+
+
+def test_registry_exposes_upstream_url() -> None:
+    """url 是主请求地址（后台只读展示）；派生端点没有独立上游时给 None，不编造。"""
+    item = build_item(
+        endpoint("quote"), overrides={}, health={}, scheduler_up=False
+    )
+    assert item["url"] == "https://push2.eastmoney.com/api/qt/ulist.np/get"
+    assert item["kind"] and item["source"] and item["description"]
+    assert endpoint("emotion").url is None
+
+
+def test_update_at_writes_config_and_applies_to_switch() -> None:
+    repo = FakeRepo()
+    switch = CollectionSwitch()
+    data = asyncio.run(
+        UpdateDatasource(repo, switch=switch).execute(
+            "pools",
+            params={"at": "15:30"},
+            old={"at": None},
+            reason="等财联社补齐",
+            actor_id=ACTOR_ID,
+            actor_name=ACTOR_NAME,
+        )
+    )
+    assert repo.entries[("collection.pools.at", SCOPE_GLOBAL)].value == "15:30"
+    assert data["changed"] == ["collection.pools.at"]
+    assert data["effective"]["at"] == "15:30"
+    assert data["at"] == "15:30"
+    # 生效时点立刻进开关，调度器下一个 tick 就按它判到点
+    assert switch.job_at("pools", time(15, 5)) == time(15, 30)
+    assert switch.job_at("reasons", time(15, 6)) == time(15, 6)  # 未覆盖走默认
 
 
 def test_update_writes_config_audit_and_switch() -> None:
@@ -517,6 +593,28 @@ def test_scheduler_uses_configured_interval() -> None:
 
     asyncio.run(_scenario())
     assert calls == ["tick"]
+
+
+def test_scheduler_uses_effective_at() -> None:
+    """后台改时点后，调度器按生效时点判到点，status 也回显生效值。"""
+    calls: list[str] = []
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        at_of=lambda name, default: time(16, 0) if name == "pools" else default,
+    )
+    scheduler._jobs = [Job("pools", time(15, 5), _run_once(calls))]
+
+    async def _scenario() -> None:
+        assert await scheduler.tick(now=_at(15, 30)) == []
+        await asyncio.sleep(0.01)
+        assert calls == []
+        assert await scheduler.tick(now=_at(16, 0)) == ["pools"]
+        await asyncio.sleep(0.01)
+
+    asyncio.run(_scenario())
+    assert calls == ["pools"]
+    assert scheduler.status()["jobs"][0]["at"] == "16:00"
 
 
 def test_scheduler_records_health() -> None:

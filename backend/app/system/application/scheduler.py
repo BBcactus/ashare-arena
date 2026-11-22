@@ -5,7 +5,8 @@
 - 每个任务独立 session + 独立 commit，任务之间的失败互不影响；
 - 采集结果幂等（上游 upsert / 先删后插），所以补跑安全；
 - 交易日判断走 `EastmoneyCalendarAdapter.get_calendar()`（由指数日线倒推，不硬编码节假日）；
-- 后台「数据接口」页的开关与间隔通过 `is_enabled` / `interval_of` 注入，调度器不自己读配置表
+- 后台「数据接口」页的开关 / 间隔 / daily 时点通过 `is_enabled` / `interval_of` /
+  `at_of` 注入，调度器不自己读配置表
   （配置读写只在 system/application/config.py 一处，见 docs/config-and-decoupling.md §六）；
 - 每个任务记一份「最近一次」健康记录（result / error / 耗时 / last_success），
   成功率与 P95 的时间序列聚合属优化阶段，本轮不做。
@@ -73,6 +74,7 @@ class DataScheduler:
         interval_seconds: float = 20.0,
         is_enabled: Callable[[str], bool] | None = None,
         interval_of: Callable[[str, float], float] | None = None,
+        at_of: Callable[[str, time], time] | None = None,
         history: TaskRunWriterPort | None = None,
     ) -> None:
         self._settings = settings
@@ -90,6 +92,7 @@ class DataScheduler:
         # 后台数据接口页注入的开关（None = 全部按 env 默认跑）
         self._is_enabled = is_enabled
         self._interval_of = interval_of
+        self._at_of = at_of
         self._health: dict[str, dict[str, Any]] = {}
         self._health_started: dict[str, float] = {}
         # 执行历史（task_run）：None = 只记内存健康（单测/未接库场景）
@@ -139,7 +142,10 @@ class DataScheduler:
             "enabled": self._settings.scheduler_enabled,
             "force_session": self._settings.scheduler_force_session,
             "interval_seconds": self._interval,
-            "jobs": [{"name": job.name, "at": job.at.strftime("%H:%M")} for job in self._jobs],
+            "jobs": [
+                {"name": job.name, "at": self._effective_at(job).strftime("%H:%M")}
+                for job in self._jobs
+            ],
             "interval_jobs": [
                 {
                     "name": job.name,
@@ -164,6 +170,16 @@ class DataScheduler:
         if self._interval_of is None:
             return job.seconds
         return float(self._interval_of(job.name, job.seconds))
+
+    def _effective_at(self, job: Job) -> time:
+        """daily 任务生效时点：后台 `collection.<id>.at` 覆盖 > 注册时点。
+
+        `scheduler_force_session` 是本地/测试的「忽略时点立即跑」，此时不再接受覆盖，
+        否则 dev 环境会被库里残留的时点卡住。
+        """
+        if self._at_of is None or self.force_session:
+            return job.at
+        return self._at_of(job.name, job.at)
 
     def resume_interval(self, name: str) -> None:
         """恢复暂停的节律任务后从此刻重新计时。
@@ -264,7 +280,7 @@ class DataScheduler:
                 continue
             if not self.enabled(job.name):
                 continue
-            if moment.timetz().replace(tzinfo=None) < job.at:
+            if moment.timetz().replace(tzinfo=None) < self._effective_at(job):
                 continue
             self._running.add(job.name)
             asyncio.create_task(self._run(job, day), name=f"market-job:{job.name}")
