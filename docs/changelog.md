@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：`start-dev.ps1` 启动前自动执行数据库迁移（2026-11-22）
+
+- 断链：开发库 `alembic_version` 落后代码时启动照常成功，新字段缺列要等到请求才炸（`GET /api/v1/watchlist` 因 `watch_item.conditions` 不存在 500）。
+- 改动（仅 `start-dev.ps1`）：中间件检查之后、启动后端之前加一步 `backend\.venv\Scripts\python.exe -m alembic -c alembic.ini upgrade head`；步骤编号改为 `[n/4]`。
+  - 用项目 venv 的 python（系统 Python312 没装依赖）；venv 不存在直接报错退出。
+  - 迁移失败（非 0 退出码）打印退出码并 `exit 1`，不启动后端/前端。
+  - 必须在 `backend/` 目录下执行：`alembic.ini` 的 `script_location = alembic` 按当前目录解析，从仓库根用 `-c backend\alembic.ini` 会报 `Path doesn't exist: alembic`；`env.py` 也从 cwd 下的 `.env` 读连接串。
+  - 放在清理旧进程之前：迁移失败时不先把还在正常服务的旧后端杀掉。
+- 验证：开发库（已在 head `20261126_watch01`）连跑两次 `upgrade head` 均无 `Running upgrade`、退出码 0；`start-dev.ps1` 连跑两次均退出码 0，第二次清理旧进程后重新拉起，后端 `:8700/docs` 200、`GET /api/v1/watchlist` 200、前端 `:5173` 200；把 `DATABASE_URL` 指向错误口令模拟失败，脚本在迁移步打印 traceback + `数据库迁移失败（alembic 退出码 1）` 并 `exit 1`，未启动任何服务。
+- **未做**：`run.py` 不加迁移（单一入口仍由启动脚本负责）；「落后库自动补迁移」只做了离线 `--sql` 生成（前 11 个迁移）与开发库幂等验证，全新建库实测被开发角色 `ashare_arena_app` 无 `CREATEDB` 权限挡住。
+
 ### ✅ 已落地：资讯三源采集 + 同题去重（2026-11-22）
 
 - 断链：`news-collect` 只有同花顺 7×24 单源，缺财联社的 A 股题材标签与华尔街见闻的隔夜海外宏观；同一事件多源都报时前端会刷屏（`roadmap.md` §三 #5 遗留项）。

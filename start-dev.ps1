@@ -25,7 +25,7 @@ function Test-Port {
 Write-Host "== A股竞技场 开发环境 ==" -ForegroundColor Cyan
 
 # 1. 中间件检查
-Write-Host "[1/3] 检查中间件 (WSL: PG 5432 / Redis 6379)..." -ForegroundColor Cyan
+Write-Host "[1/4] 检查中间件 (WSL: PG 5432 / Redis 6379)..." -ForegroundColor Cyan
 if (-not (Test-Port 5432)) {
     Write-Warning "PostgreSQL 5432 不可达 —— 请先在 WSL 里启动 PostgreSQL"
     exit 1
@@ -36,7 +36,31 @@ if (-not (Test-Port 6379)) {
 }
 Write-Host "      中间件 OK" -ForegroundColor Green
 
-# 2. 后端
+# 2. 数据库迁移（开发库 alembic_version 落后于代码会让新字段缺列，接口 500）
+# 幂等：库已是最新时 alembic 直接通过、不产生变更，所以每次启动跑一遍没副作用。
+# 迁移失败必须停止启动——带病起来的服务只会在请求时才炸，比直接失败更难查。
+# 放在清理旧进程之前：迁移失败时不会先杀掉还在正常服务的旧后端，脚本直接退出即可。
+Write-Host "[2/4] 执行数据库迁移 (alembic upgrade head)..." -ForegroundColor Cyan
+$py = Join-Path $root "backend\.venv\Scripts\python.exe"
+if (-not (Test-Path $py)) {
+    Write-Warning "找不到 $py —— 请先在 backend 下创建 venv 并安装依赖"
+    exit 1
+}
+# 必须在 backend 目录下执行：alembic.ini 的 script_location = alembic 是按「当前目录」解析的，
+# env.py 也从 cwd 下的 .env 读数据库连接串，从仓库根用 -c backend\alembic.ini 会报 Path doesn't exist。
+Push-Location (Join-Path $root "backend")
+try {
+    & $py -m alembic -c alembic.ini upgrade head
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "数据库迁移失败（alembic 退出码 $LASTEXITCODE），已停止启动。修好迁移或连接串再重试。"
+        exit 1
+    }
+} finally {
+    Pop-Location
+}
+Write-Host "      迁移 OK（已是最新或已升级到 head）" -ForegroundColor Green
+
+# 3. 后端
 
 function Get-PortOwners {
     param([int]$port)
@@ -95,15 +119,15 @@ Stop-PortOwner -port 8700 -name backend
 # 所以起之前同样要按 pid 文件 + 端口清干净。
 Stop-PortOwner -port 5173 -name frontend
 
-Write-Host "[2/3] 启动后端 http://localhost:8700 ..." -ForegroundColor Cyan
+Write-Host "[3/4] 启动后端 http://localhost:8700 ..." -ForegroundColor Cyan
 $backendWin = Start-Process powershell -ArgumentList @(
     "-NoExit", "-Command",
     "cd '$root\backend'; .\.venv\Scripts\python.exe run.py"
 ) -PassThru
 $backendWin.Id | Set-Content -Path (Join-Path $root ".dev-backend.pid") -Encoding ascii
 
-# 3. 前端
-Write-Host "[3/3] 启动前端 http://localhost:5173 ..." -ForegroundColor Cyan
+# 4. 前端
+Write-Host "[4/4] 启动前端 http://localhost:5173 ..." -ForegroundColor Cyan
 $frontendWin = Start-Process powershell -ArgumentList @(
     "-NoExit", "-Command",
     "cd '$root\frontend'; npm run dev"
