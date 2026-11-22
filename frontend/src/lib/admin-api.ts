@@ -802,3 +802,158 @@ export function rollbackAdminConfig(
     input
   );
 }
+
+/* ---------------- 数据接口（/admin/datasources） ---------------- */
+
+/** 端点的健康快照：只有最近一次，不含成功率/P95（那是后续切片的事）。 */
+export interface AdminDatasourceHealth {
+  /** `ok` / `error` / `running` / `never` / `on_demand` / `unavailable`。 */
+  state: string;
+  job: string | null;
+  jobs: string[];
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number | null;
+  /** 采集结果的 JSON 预览（可能被后端截断成字符串）。 */
+  result: unknown;
+  error: string | null;
+  last_success_at: string | null;
+}
+
+/** 可调参数名，与服务端 `collection.<id>.<param>` 的末段一一对应。 */
+export type DatasourceParam =
+  | "enabled"
+  | "interval_seconds"
+  | "timeout_ms"
+  | "max_retries"
+  | "degradation";
+
+export interface DatasourceParamLimit {
+  min?: number;
+  max?: number;
+  options?: string[];
+  reason?: string;
+}
+
+export interface AdminDatasourceItem {
+  id: string;
+  source: string;
+  source_label: string;
+  kind: string;
+  description: string;
+  /** `daily` / `interval` / `on_demand`。 */
+  schedule: string;
+  schedule_label: string;
+  at: string | null;
+  job_names: string[];
+  /** 配置表里的覆盖值，未覆盖为 null。 */
+  stored: Record<string, unknown>;
+  effective: Record<string, unknown>;
+  defaults: Record<string, unknown>;
+  editable: DatasourceParam[];
+  limits: Partial<Record<DatasourceParam, DatasourceParamLimit>>;
+  config_keys: Record<string, string>;
+  note: string | null;
+  health: AdminDatasourceHealth;
+}
+
+export interface AdminDatasourceList {
+  items: AdminDatasourceItem[];
+  sources: { id: string; label: string }[];
+  schedules: { id: string; label: string }[];
+  health_baseline: string;
+  as_of: string;
+}
+
+export interface AdminDatasourceUpdateInput {
+  params: Record<string, unknown>;
+  /** 页面看到的覆盖值（未覆盖为 null），逐参数做乐观锁。 */
+  old?: Record<string, unknown>;
+  reason?: string;
+}
+
+export interface AdminDatasourceProbeResult {
+  id: string;
+  kind: string;
+  source: string;
+  source_label: string;
+  ok: boolean;
+  latency_ms: number;
+  timeout_ms: number;
+  sample: string | null;
+  error: string | null;
+  /** 恒为 false：探活不写库。 */
+  persisted: boolean;
+  as_of: string;
+}
+
+export interface AdminDatasourceRunResult {
+  id: string;
+  kind: string;
+  job: string;
+  ok: boolean;
+  duration_ms: number | null;
+  result: unknown;
+  error: string | null;
+  health: AdminDatasourceHealth;
+  as_of: string;
+}
+
+export interface AdminDatasourceHealthBoard {
+  items: {
+    id: string;
+    kind: string;
+    source: string;
+    source_label: string;
+    schedule: string;
+    at: string | null;
+    interval_seconds: number | null;
+    health: AdminDatasourceHealth;
+  }[];
+  scheduler: {
+    enabled: boolean;
+    force_session: boolean;
+    interval_seconds: number;
+    running: string[];
+    done: Record<string, string>;
+    server_time: string;
+  } | null;
+  health_baseline: string;
+  as_of: string;
+}
+
+export function listAdminDatasources() {
+  return adminRequest<AdminDatasourceList>("GET", "/admin/datasources");
+}
+
+export function updateAdminDatasource(
+  id: string,
+  input: AdminDatasourceUpdateInput
+) {
+  return adminRequest<AdminDatasourceItem & { changed: string[] }>(
+    "PUT",
+    `/admin/datasources/${encodeURIComponent(id)}`,
+    input
+  );
+}
+
+export function getAdminDatasourceHealth() {
+  return adminRequest<AdminDatasourceHealthBoard>(
+    "GET",
+    "/admin/datasources/health"
+  );
+}
+
+export function probeAdminDatasource(id: string) {
+  return adminRequest<AdminDatasourceProbeResult>(
+    "POST",
+    `/admin/datasources/${encodeURIComponent(id)}/probe`
+  );
+}
+
+export function runAdminDatasource(id: string) {
+  return adminRequest<AdminDatasourceRunResult>(
+    "POST",
+    `/admin/datasources/${encodeURIComponent(id)}/run`
+  );
+}

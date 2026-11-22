@@ -1,0 +1,195 @@
+"""数据接口探活（`docs/admin-console.md` §3.5「手动操作·探活」）。
+
+只做**连通 + 返回格式**校验：每端点打一次上游真实请求，返回延迟与样例。
+**不写库、不推进游标、不改任何状态**——探活失败也要能安全重试。
+
+边界取舍：
+- 不 import `app.marketdata.infrastructure.container`：system 域的 infrastructure 只依赖
+  `shared` + 自己的 domain，跨上下文的具体适配器由 `main.py` 在启动时注入（鸭子类型 + Protocol）；
+- 用「同一适配器的一次轻量请求」代表端点，而不是重放整个采集用例：探活是运维按钮，
+  不该跑出 20 秒的全市场翻页；`auction` 例外（源站只有整市场一次拉取，见 note）；
+- 超时取端点当前生效的 `timeout_ms`（后台可调），比它更松的 httpx 客户端超时不会被等到；
+- 空结果不算错误：非交易日/盘中早于公布时点时上游本来就没有数据，如实打印「0 条」。
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import date
+from typing import Any, Protocol
+
+from app.shared.kernel.errors import DomainError
+from app.shared.kernel.time import now_cn
+from app.system.domain.datasource import EndpointSpec, ProbeOutcome
+
+PROBE_CODES = ("600519", "000001", "300750")
+NEWS_PROBE_LIMIT = 5
+
+
+class MarketProbeTarget(Protocol):
+    """`MarketDataContainer` 里探活用得到的部分（属性名即事实，不 import 实现）。"""
+
+    eastmoney: Any
+    tencent: Any
+    ths: Any
+    auction_source: Any
+    news_sources: list[Any]
+
+
+def _count(rows: Any) -> int:
+    if rows is None:
+        return 0
+    try:
+        return len(rows)
+    except TypeError:
+        return 1
+
+
+class MarketDatasourceProber:
+    def __init__(self, market: MarketProbeTarget) -> None:
+        self._market = market
+
+    async def probe(self, spec: EndpointSpec, *, timeout_ms: int) -> ProbeOutcome:
+        started = time.monotonic()
+
+        def _latency() -> float:
+            return (time.monotonic() - started) * 1000
+
+        try:
+            sample = await asyncio.wait_for(
+                self._call(spec), timeout=max(1.0, timeout_ms / 1000)
+            )
+        except TimeoutError:
+            return ProbeOutcome(
+                ok=False,
+                latency_ms=_latency(),
+                error=f"超时（>{timeout_ms} ms 未返回）",
+            )
+        except DomainError as exc:
+            return ProbeOutcome(
+                ok=False, latency_ms=_latency(), error=f"{exc.code}: {exc.message}"
+            )
+        except Exception as exc:  # noqa: BLE001 - 探活要把任何失败都变成可读结果
+            return ProbeOutcome(
+                ok=False,
+                latency_ms=_latency(),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        return ProbeOutcome(ok=True, latency_ms=_latency(), sample=sample)
+
+    async def _call(self, spec: EndpointSpec) -> str:
+        market = self._market
+        today: date = now_cn().date()
+        handler = getattr(self, f"_probe_{spec.probe}", None)
+        if handler is None:  # 防御：注册表写了未实现的探活键
+            raise RuntimeError(f"端点 {spec.id} 没有探活实现（{spec.probe}）")
+        return await handler(market, today)
+
+    # -- 各端点探活 -------------------------------------------------------
+
+    async def _probe_auction(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.auction_source.fetch_auction()
+        return f"竞价快照 {_count(rows)} 条（源站整市场一次拉取）"
+
+    async def _probe_quotes(self, market: MarketProbeTarget, today: date) -> str:
+        quotes = await market.eastmoney.get_quotes(list(PROBE_CODES))
+        first = next(iter(quotes.values()), None) if isinstance(quotes, dict) else None
+        price = getattr(first, "price", None) or getattr(first, "last", None)
+        return f"东财行情 {_count(quotes)} 只（样例 600519 价 {price}）"
+
+    async def _probe_depth(self, market: MarketProbeTarget, today: date) -> str:
+        depth = await market.tencent.get_depth("600519")
+        bids = getattr(depth, "bids", None) or []
+        asks = getattr(depth, "asks", None) or []
+        return f"腾讯五档 600519：买 {_count(bids)} 档 / 卖 {_count(asks)} 档"
+
+    async def _probe_pool(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.eastmoney.get_zt_pool(today)
+        return f"{today} 涨停池 {_count(rows)} 只（15:05 前不是最终版）"
+
+    async def _probe_reasons(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.ths.get_zt_reasons(today)
+        return f"{today} 涨停原因 {_count(rows)} 条"
+
+    async def _probe_minute(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.eastmoney.get_minute_bars("600519", count=5)
+        return f"600519 5 分钟线 {_count(rows)} 根"
+
+    async def _probe_flows(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.eastmoney.get_stock_flows(list(PROBE_CODES))
+        return f"个股资金流 {_count(rows)} 只"
+
+    async def _probe_themes(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.eastmoney.get_stock_themes(list(PROBE_CODES))
+        return f"题材标签 {_count(rows)} 只"
+
+    async def _probe_sector_list(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.eastmoney.get_sector_flow("industry")
+        return f"行业板块资金流 {_count(rows)} 个"
+
+    async def _probe_sector_flow_history(
+        self, market: MarketProbeTarget, today: date
+    ) -> str:
+        boards = await market.eastmoney.get_sector_flow("industry")
+        code = _first_sector_code(boards)
+        if code is None:
+            return "板块清单为空，无法验证资金流历史接口"
+        points = await market.eastmoney.get_sector_flow_history(code, days=5)
+        return f"{code} 资金流历史 {_count(points)} 天"
+
+    async def _probe_members(self, market: MarketProbeTarget, today: date) -> str:
+        boards = await market.eastmoney.get_sector_flow("industry")
+        code = _first_sector_code(boards)
+        if code is None:
+            return "板块清单为空，无法验证成分股接口"
+        rows = await market.eastmoney.get_sector_members(code)
+        return f"{code} 成分股 {_count(rows)} 只"
+
+    async def _probe_index_kline(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.eastmoney.get_index_kline("sh", count=5)
+        return f"上证指数日线 {_count(rows)} 根"
+
+    async def _probe_kline(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.eastmoney.get_kline_daily("600519", count=5)
+        return f"600519 日线 {_count(rows)} 根"
+
+    async def _probe_lhb(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.eastmoney.get_dragon_tiger(today)
+        return f"{today} 龙虎榜 {_count(rows)} 条（16:00 后才公布）"
+
+    async def _probe_snapshot(self, market: MarketProbeTarget, today: date) -> str:
+        """行情快照 = tick（东财）+ 五档（腾讯），两边都要通。"""
+        quotes = await market.eastmoney.get_quotes(list(PROBE_CODES))
+        depth = await market.tencent.get_depth("600519")
+        bids = getattr(depth, "bids", None) or []
+        return f"东财 tick {_count(quotes)} 只 + 腾讯五档 600519 买 {_count(bids)} 档"
+
+    async def _probe_news(self, market: MarketProbeTarget, today: date) -> str:
+        """三源并发探活：任一源可用即连通（单源失败隔离是既有契约）。"""
+        results = await asyncio.gather(
+            *(
+                source.fetch_latest(limit=NEWS_PROBE_LIMIT)
+                for source in market.news_sources
+            ),
+            return_exceptions=True,
+        )
+        parts: list[str] = []
+        ok = 0
+        for source, result in zip(market.news_sources, results, strict=False):
+            name = getattr(source, "source_name", type(source).__name__)
+            if isinstance(result, BaseException):
+                parts.append(f"{name} 失败（{type(result).__name__}）")
+                continue
+            ok += 1
+            parts.append(f"{name} {_count(result)} 条")
+        if not ok:
+            raise RuntimeError("三个资讯源全部失败：" + "；".join(parts))
+        return " / ".join(parts)
+
+
+def _first_sector_code(boards: Any) -> str | None:
+    for row in boards or []:
+        code = getattr(row, "sector_code", None)
+        if code:
+            return str(code)
+    return None

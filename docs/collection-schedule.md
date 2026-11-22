@@ -31,6 +31,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 18:00 | `lhb` 龙虎榜 + 席位 + 派生统计 | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（dev 演示：启动即跑全部任务，仍按交易日每天一次）。
+- **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。
 - 状态：`GET /api/v1/system/schedule`（任务表、今日已跑、在跑）；手动补跑 `POST /api/v1/system/schedule/run`。
 - 手动 CLI 仍保留：`python -m scripts.sync_marketdata --what pools,lhb,...`（同一套用例，见 `run_sync`）。
 

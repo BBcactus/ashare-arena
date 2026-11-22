@@ -217,6 +217,14 @@ POST /api/v1/admin/auth/login  {username, password}
 - 采集任务与 `collection-schedule.md` 的进程 / 时间轴 / 锁租约一一对应。
 - 频率下调保护：低于数据源限流下限时禁止保存（`config` 范围校验）。
 
+> **已落地（2026-11-22，基础版）**：`/admin/datasources` 页面 + `GET/PUT /api/v1/admin/datasources*`（`backend/app/system/domain/datasource.py` 注册表、`application/datasources.py` 五个用例、`api/admin_datasource_routes.py`、`frontend/src/pages/admin/AdminDatasourcesPage.tsx`）。
+>
+> - **端点清单是代码注册表**（17 项：13 个盘后 daily + 2 个周期 + 3 个按需），不建表、不加迁移：它描述的是「采集架构里真实存在的端点」，不是运营数据。可调参数（`enabled/interval_seconds/timeout_ms/max_retries/degradation`）才落 `config` 表 `collection.*`，复用配置中心的乐观锁 / 审计 / 回滚。
+> - **时点不可改**：盘后任务时点是交易所规则（涨停池 15:05、龙虎榜 16:00）与 `collection-schedule.md` 铁律，改动它属于改文档而不是改参数，所以注册表里只暴露为非可调字段。
+> - **暂停 = 跳过**：`DataScheduler` 看 `collection.<端点>.enabled`（启动时灌一次，改配置后立即生效）；env var 仍是总闸，env 关掉的任务不会注册，页面显示「未注册」而不是伪造成可跑。
+> - **健康看板是基础版**：只记「最近一次」result / error / 耗时 / 最近成功（`DataScheduler.health()`，内存级、进程重启归零）。成功率、P95、限流命中率需要全链路打点 + 时序存储，属优化阶段，本轮明确不做。
+> - **探活不写库**：`POST /{id}/probe` 只调一次上游适配器校验连通与格式，返回延迟与样例，落审计（`action=datasource.probe`）但不落业务表、不推进游标；手动触发（`action=datasource.run`）复用调度器同名任务，未到时点直接 409 说明原因。
+
 ### 3.6 事件管理（shared/events）
 
 | 功能 | 说明 |

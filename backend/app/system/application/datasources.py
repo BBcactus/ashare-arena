@@ -1,0 +1,528 @@
+"""数据接口管理用例（`docs/admin-console.md` §3.5）。
+
+四个用例 + 一个进程内开关：
+
+- `ListDatasources`  端点注册表 + 生效参数（config 覆盖默认）+ 健康快照
+- `UpdateDatasource` 改可调参数 → 走 `SetConfig`（自带乐观锁 + `audit_log`）
+- `ProbeDatasource`  单端点探活（只读，不落库），成功失败都落审计
+- `RunDatasource`    手动触发一次调度任务（复用 `DataScheduler` 里已注册的任务）
+- `CollectionSwitch` 把 `collection.*.enabled / interval_seconds` 变成调度器每 tick 读得到的开关
+
+边界：本层不碰 SQLAlchemy（端口由 infrastructure 实现）、不 import 适配器
+（探活走 `DatasourceProberPort`）、不重复实现配置读写（复用 `SetConfig`）。
+"""
+from __future__ import annotations
+
+from datetime import time
+from typing import Any, Protocol
+
+from app.shared.audit.records import AuditRecord
+from app.shared.kernel.errors import Conflict, InvalidArgument
+from app.shared.kernel.time import now_cn
+from app.system.application.config import ConfigRepositoryPort, SetConfig
+from app.system.domain.config import SCOPE_GLOBAL, infer_value_type, values_equal
+from app.system.domain.datasource import (
+    AUDIT_PROBE_ACTION,
+    AUDIT_RUN_ACTION,
+    AUDIT_SUBJECT_TYPE,
+    CONFIG_GROUP,
+    ENDPOINTS,
+    PARAM_DEGRADATION,
+    PARAM_ENABLED,
+    PARAM_INTERVAL,
+    PARAM_RETRIES,
+    PARAM_TIMEOUT,
+    SCHEDULE_DAILY,
+    SCHEDULE_INTERVAL,
+    SCHEDULE_LABELS,
+    SCHEDULE_ON_DEMAND,
+    SOURCE_LABELS,
+    EndpointSpec,
+    ProbeOutcome,
+    endpoint,
+    endpoint_for_job,
+    merge_params,
+    overrides_from_entries,
+    validate_param,
+)
+
+# 健康看板本轮只到「最近一次」级别（成功率/P95/限流命中需全链路打点，属优化阶段）
+HEALTH_BASELINE_NOTE = "基础版：只记最近一次结果 / 耗时 / 最近成功，不做成功率与 P95 聚合"
+RESULT_SAMPLE_LIMIT = 400
+
+_PARAM_DESCRIPTIONS = {
+    PARAM_ENABLED: "采集开关（关掉后调度器跳过该端点）",
+    PARAM_INTERVAL: "采集间隔（秒）",
+    PARAM_TIMEOUT: "单次请求超时（毫秒）",
+    PARAM_RETRIES: "失败重试次数",
+    PARAM_DEGRADATION: "降级链（主源失败时的备用源顺序）",
+}
+
+
+class DatasourceProberPort(Protocol):
+    """单端点探活（infrastructure 实现：直连适配器、不写库）。"""
+
+    async def probe(self, spec: EndpointSpec, *, timeout_ms: int) -> ProbeOutcome: ...
+
+
+class SchedulerPort(Protocol):
+    """`DataScheduler` 里本层需要的部分（健康记录 / 手动触发 / 只读状态）。"""
+
+    @property
+    def force_session(self) -> bool: ...
+
+    def status(self) -> dict[str, Any]: ...
+
+    def health(self) -> dict[str, dict[str, Any]]: ...
+
+    async def run_now(self, name: str) -> dict[str, Any]: ...
+
+
+def _short(value: Any, limit: int = RESULT_SAMPLE_LIMIT) -> str | None:
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else repr(value)
+    return text if len(text) <= limit else f"{text[:limit]}…"
+
+
+class CollectionSwitch:
+    """进程内生效的参数覆盖（默认值来自注册表）。
+
+    启动时 `from_entries` 灌一次 `config` 表；后台 PUT 成功后 `apply` 立刻生效，
+    不需要重启。`enabled` 关掉 → 调度器跳过该端点的所有任务；`interval_seconds`
+    改小/改大 → 周期任务下一轮就按新间隔算冷却。时点（`at`）不在开关范围内：
+    竞价窗口、涨停池 15:05、龙虎榜 16:00 是铁律，不可配。
+    """
+
+    def __init__(self) -> None:
+        self._params: dict[str, dict[str, Any]] = {}
+
+    @classmethod
+    def from_entries(cls, entries: list[Any]) -> CollectionSwitch:
+        switch = cls()
+        for endpoint_id, params in overrides_from_entries(entries).items():
+            switch._params[endpoint_id] = params
+        return switch
+
+    def apply(self, endpoint_id: str, params: dict[str, Any]) -> None:
+        self._params[endpoint_id] = dict(params)
+
+    def params_of(self, endpoint_id: str) -> dict[str, Any]:
+        return dict(self._params.get(endpoint_id, {}))
+
+    def job_enabled(self, job_name: str) -> bool:
+        spec = endpoint_for_job(job_name)
+        if spec is None:
+            return True
+        return bool(self._params.get(spec.id, {}).get(PARAM_ENABLED, True))
+
+    def job_interval(self, job_name: str, default: float) -> float:
+        spec = endpoint_for_job(job_name)
+        value = self._params.get(spec.id, {}).get(PARAM_INTERVAL) if spec else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        return default
+
+
+def _at_label(at: time | None) -> str | None:
+    return at.strftime("%H:%M") if at else None
+
+
+def _latest_health(
+    spec: EndpointSpec, health: dict[str, dict[str, Any]], *, scheduler_up: bool
+) -> dict[str, Any]:
+    if spec.schedule == SCHEDULE_ON_DEMAND:
+        return {
+            "state": "on_demand",
+            "job": None,
+            "jobs": [],
+            "detail": "读路径端点：被读请求触发，不进调度队列",
+        }
+    if not scheduler_up:
+        return {"state": "unavailable", "job": None, "jobs": [], "detail": "调度器未启动"}
+    jobs = [health[name] for name in spec.job_names if name in health]
+    if not jobs:
+        return {
+            "state": "never",
+            "job": None,
+            "jobs": [],
+            "detail": "本轮进程还没跑过该端点",
+        }
+    jobs.sort(key=lambda item: item.get("finished_at") or item.get("started_at") or "")
+    latest = jobs[-1]
+    return {
+        "state": latest.get("state") or "never",
+        "job": latest.get("name"),
+        "jobs": jobs,
+        "started_at": latest.get("started_at"),
+        "finished_at": latest.get("finished_at"),
+        "duration_ms": latest.get("duration_ms"),
+        "result": _short(latest.get("result")),
+        "error": latest.get("error"),
+        "last_success_at": latest.get("last_success_at"),
+    }
+
+
+def build_item(
+    spec: EndpointSpec,
+    *,
+    overrides: dict[str, Any],
+    health: dict[str, dict[str, Any]],
+    scheduler_up: bool,
+) -> dict[str, Any]:
+    effective = merge_params(spec, overrides)
+    return {
+        "id": spec.id,
+        "source": spec.source,
+        "source_label": SOURCE_LABELS.get(spec.source, spec.source),
+        "kind": spec.kind,
+        "description": spec.description,
+        "schedule": spec.schedule,
+        "schedule_label": SCHEDULE_LABELS.get(spec.schedule, spec.schedule),
+        "at": _at_label(spec.at),
+        "job_names": list(spec.job_names),
+        # stored=config 表里的覆盖值（None=未覆盖），前端做 old_value 乐观锁与「已改」标记
+        "stored": {param: overrides.get(param) for param in spec.editable_params},
+        "effective": effective,
+        "defaults": spec.defaults(),
+        "editable": list(spec.editable_params),
+        "limits": spec.limits(),
+        "config_keys": {param: spec.config_key(param) for param in spec.editable_params},
+        "note": spec.note,
+        "health": _latest_health(spec, health, scheduler_up=scheduler_up),
+    }
+
+
+class ListDatasources:
+    def __init__(
+        self,
+        repo: ConfigRepositoryPort,
+        *,
+        scheduler: SchedulerPort | None = None,
+    ) -> None:
+        self._repo = repo
+        self._scheduler = scheduler
+
+    async def execute(self) -> dict[str, Any]:
+        entries = await self._repo.list_entries(CONFIG_GROUP)
+        overrides = overrides_from_entries(entries)
+        health = self._scheduler.health() if self._scheduler is not None else {}
+        items = [
+            build_item(
+                spec,
+                overrides=overrides.get(spec.id, {}),
+                health=health,
+                scheduler_up=self._scheduler is not None,
+            )
+            for spec in ENDPOINTS
+        ]
+        return {
+            "items": items,
+            "sources": [
+                {"id": source, "label": label} for source, label in SOURCE_LABELS.items()
+            ],
+            "schedules": [
+                {"id": key, "label": label} for key, label in SCHEDULE_LABELS.items()
+            ],
+            "health_baseline": HEALTH_BASELINE_NOTE,
+            "as_of": now_cn().isoformat(),
+        }
+
+
+class UpdateDatasource:
+    """只允许改可调参数；端点身份（source/kind/时点/任务名）是代码事实。
+
+    乐观锁口径与配置中心一致：`old` 是前端看到的 `stored`（未覆盖为 None）。
+    先整体校验（含频率下限），再逐键 `SetConfig`：每个键各写一条 `config.update`
+    审计；中途被他人抢先改写 → `SetConfig` 抛 409，已写键保留（可读、可追）。
+    """
+
+    def __init__(
+        self,
+        repo: ConfigRepositoryPort,
+        *,
+        switch: CollectionSwitch | None = None,
+        scheduler: SchedulerPort | None = None,
+    ) -> None:
+        self._repo = repo
+        self._switch = switch
+        self._scheduler = scheduler
+
+    async def execute(
+        self,
+        endpoint_id: str,
+        *,
+        params: dict[str, Any],
+        old: dict[str, Any] | None,
+        reason: str | None,
+        actor_id: str,
+        actor_name: str,
+    ) -> dict[str, Any]:
+        spec = endpoint(endpoint_id)
+        if not params:
+            raise InvalidArgument("没有要修改的参数", code="datasource.params_required")
+
+        normalized: dict[str, Any] = {}
+        for param, value in params.items():
+            normalized[param] = validate_param(spec, param, value)
+
+        # 当前值（config 覆盖或 None=未覆盖），用于乐观锁比对
+        current: dict[str, Any] = {}
+        for param in spec.editable_params:
+            entry = await self._repo.get_entry(spec.config_key(param), SCOPE_GLOBAL)
+            current[param] = entry.value if entry is not None else None
+
+        changed: list[str] = []
+        for param, value in normalized.items():
+            if values_equal(value, current[param]):
+                continue
+            expected = (old or {}).get(param)
+            if not values_equal(expected, current[param]):
+                raise Conflict(
+                    f"{spec.kind} 的 {param} 已被他人修改，请刷新后重试",
+                    detail={
+                        "id": spec.id,
+                        "param": param,
+                        "expected_old": expected,
+                        "current": current[param],
+                    },
+                )
+            changed.append(param)
+
+        if not changed:
+            item = await self._reload(spec)
+            item["changed"] = []
+            return item
+
+        set_config = SetConfig(self._repo)
+        for param in changed:
+            await set_config.execute(
+                spec.config_key(param),
+                scope=SCOPE_GLOBAL,
+                value=normalized[param],
+                value_type=infer_value_type(normalized[param]),
+                description=_PARAM_DESCRIPTIONS.get(param),
+                old_value=current[param],
+                reason=reason,
+                actor_id=actor_id,
+                actor_name=actor_name,
+            )
+
+        item = await self._reload(spec)
+        if self._switch is not None:
+            # 立即生效：调度器下一个 tick / 下一轮周期就用新开关与间隔
+            self._switch.apply(spec.id, merge_params(spec, self._overrides_of(item)))
+        item["changed"] = [spec.config_key(param) for param in changed]
+        return item
+
+    @staticmethod
+    def _overrides_of(item: dict[str, Any]) -> dict[str, Any]:
+        return {
+            param: value
+            for param, value in (item.get("stored") or {}).items()
+            if value is not None
+        }
+
+    async def _reload(self, spec: EndpointSpec) -> dict[str, Any]:
+        """重读 config 表（`stored` 必须是库里的真相，不能用内存推断）。"""
+        entries = await self._repo.list_entries(CONFIG_GROUP)
+        overrides = overrides_from_entries(entries).get(spec.id, {})
+        health = self._scheduler.health() if self._scheduler is not None else {}
+        return build_item(
+            spec,
+            overrides=overrides,
+            health=health,
+            scheduler_up=self._scheduler is not None,
+        )
+
+
+class ProbeDatasource:
+    """探活：调一次对应适配器，返回延迟 + ok/错误样例。不落库、不推进任何游标。"""
+
+    def __init__(self, repo: ConfigRepositoryPort, prober: DatasourceProberPort) -> None:
+        self._repo = repo
+        self._prober = prober
+
+    async def execute(
+        self,
+        endpoint_id: str,
+        *,
+        actor_id: str,
+        actor_name: str,
+    ) -> dict[str, Any]:
+        spec = endpoint(endpoint_id)
+        entry = await self._repo.get_entry(spec.config_key(PARAM_TIMEOUT), SCOPE_GLOBAL)
+        timeout_ms = spec.timeout_ms
+        if entry is not None and isinstance(entry.value, (int, float)):
+            timeout_ms = int(entry.value)
+
+        outcome = await self._prober.probe(spec, timeout_ms=timeout_ms)
+        await self._repo.add_audit(
+            AuditRecord(
+                actor_type="admin",
+                actor_id=actor_id,
+                action=AUDIT_PROBE_ACTION,
+                subject_type=AUDIT_SUBJECT_TYPE,
+                subject_id=spec.id,
+                result="success" if outcome.ok else "failed",
+                detail={
+                    "id": spec.id,
+                    "source": spec.source,
+                    "timeout_ms": timeout_ms,
+                    "latency_ms": round(outcome.latency_ms, 1),
+                    "ok": outcome.ok,
+                    "sample": _short(outcome.sample),
+                    "error": _short(outcome.error),
+                    "by": actor_name,
+                },
+            )
+        )
+        await self._repo.commit()
+        return {
+            "id": spec.id,
+            "kind": spec.kind,
+            "source": spec.source,
+            "source_label": SOURCE_LABELS.get(spec.source, spec.source),
+            "ok": outcome.ok,
+            "latency_ms": round(outcome.latency_ms, 1),
+            "timeout_ms": timeout_ms,
+            "sample": outcome.sample,
+            "error": outcome.error,
+            "persisted": False,
+            "as_of": now_cn().isoformat(),
+        }
+
+
+class RunDatasource:
+    """手动触发一次采集：复用调度器里同名任务，不另写采集逻辑。"""
+
+    def __init__(
+        self,
+        repo: ConfigRepositoryPort,
+        scheduler: SchedulerPort,
+    ) -> None:
+        self._repo = repo
+        self._scheduler = scheduler
+
+    async def execute(
+        self,
+        endpoint_id: str,
+        *,
+        actor_id: str,
+        actor_name: str,
+    ) -> dict[str, Any]:
+        spec = endpoint(endpoint_id)
+        if spec.schedule == SCHEDULE_ON_DEMAND:
+            raise Conflict(
+                f"{spec.kind} 是读路径端点，没有可手动触发的采集任务",
+                code="datasource.no_task",
+                detail={"id": spec.id},
+            )
+        registered = {job["name"] for job in self._scheduler.status().get("jobs", [])}
+        registered |= {
+            job["name"] for job in self._scheduler.status().get("interval_jobs", [])
+        }
+        job_name = next((name for name in spec.job_names if name in registered), None)
+        if job_name is None:
+            raise Conflict(
+                f"{spec.kind} 没有注册的调度任务（可能被环境变量关闭），请先确认调度配置",
+                code="datasource.not_registered",
+                detail={"id": spec.id, "job_names": list(spec.job_names)},
+            )
+        if spec.schedule == SCHEDULE_DAILY and not self._scheduler.force_session:
+            now = now_cn()
+            if spec.at is not None and now.time() < spec.at:
+                raise Conflict(
+                    f"{spec.kind} 定时在 {_at_label(spec.at)}，当前 {now:%H:%M} 未到时点",
+                    code="datasource.not_due",
+                    detail={"id": spec.id, "at": _at_label(spec.at), "now": now.isoformat()},
+                )
+
+        outcome = await self._scheduler.run_now(job_name)
+        await self._repo.add_audit(
+            AuditRecord(
+                actor_type="admin",
+                actor_id=actor_id,
+                action=AUDIT_RUN_ACTION,
+                subject_type=AUDIT_SUBJECT_TYPE,
+                subject_id=spec.id,
+                result="success" if outcome.get("ok") else "failed",
+                detail={
+                    "id": spec.id,
+                    "job": job_name,
+                    "duration_ms": outcome.get("duration_ms"),
+                    "ok": outcome.get("ok"),
+                    "error": _short(outcome.get("error")),
+                    "result": _short(outcome.get("result")),
+                    "by": actor_name,
+                },
+            )
+        )
+        await self._repo.commit()
+        return {
+            "id": spec.id,
+            "kind": spec.kind,
+            "job": job_name,
+            "ok": bool(outcome.get("ok")),
+            "duration_ms": outcome.get("duration_ms"),
+            "result": outcome.get("result"),
+            "error": outcome.get("error"),
+            "health": _latest_health(
+                spec, self._scheduler.health(), scheduler_up=True
+            ),
+            "as_of": now_cn().isoformat(),
+        }
+
+
+class GetDatasourceHealth:
+    """健康看板：每端点最近结果 / 错误 / 耗时 / 最近成功 + 调度器 running/done。"""
+
+    def __init__(self, scheduler: SchedulerPort | None) -> None:
+        self._scheduler = scheduler
+
+    async def execute(self) -> dict[str, Any]:
+        if self._scheduler is None:
+            return {
+                "items": [],
+                "scheduler": None,
+                "health_baseline": HEALTH_BASELINE_NOTE,
+                "as_of": now_cn().isoformat(),
+            }
+        status = self._scheduler.status()
+        health = self._scheduler.health()
+        items = [
+            {
+                "id": spec.id,
+                "kind": spec.kind,
+                "source": spec.source,
+                "source_label": SOURCE_LABELS.get(spec.source, spec.source),
+                "schedule": spec.schedule,
+                "at": _at_label(spec.at),
+                "interval_seconds": status_interval(spec, status),
+                "health": _latest_health(spec, health, scheduler_up=True),
+            }
+            for spec in ENDPOINTS
+        ]
+        return {
+            "items": items,
+            "scheduler": {
+                "enabled": status.get("enabled"),
+                "force_session": status.get("force_session"),
+                "interval_seconds": status.get("interval_seconds"),
+                "running": status.get("running"),
+                "done": status.get("done"),
+                "server_time": status.get("server_time"),
+            },
+            "health_baseline": HEALTH_BASELINE_NOTE,
+            "as_of": now_cn().isoformat(),
+        }
+
+
+def status_interval(spec: EndpointSpec, status: dict[str, Any]) -> float | None:
+    """周期端点当前生效间隔：取调度器注册值（后台改间隔后下一轮即可见）。"""
+    if spec.schedule != SCHEDULE_INTERVAL:
+        return None
+    for job in status.get("interval_jobs", []):
+        if job.get("name") in spec.job_names:
+            return job.get("seconds")
+    return spec.interval_seconds

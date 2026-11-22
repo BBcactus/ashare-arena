@@ -4,7 +4,11 @@
 - 只在连续竞价结束后的固定时点跑（盘后数据才最终），进程重启当天会补跑错过的时点；
 - 每个任务独立 session + 独立 commit，任务之间的失败互不影响；
 - 采集结果幂等（上游 upsert / 先删后插），所以补跑安全；
-- 交易日判断走 `EastmoneyCalendarAdapter.get_calendar()`（由指数日线倒推，不硬编码节假日）。
+- 交易日判断走 `EastmoneyCalendarAdapter.get_calendar()`（由指数日线倒推，不硬编码节假日）；
+- 后台「数据接口」页的开关与间隔通过 `is_enabled` / `interval_of` 注入，调度器不自己读配置表
+  （配置读写只在 system/application/config.py 一处，见 docs/config-and-decoupling.md §六）；
+- 每个任务记一份「最近一次」健康记录（result / error / 耗时 / last_success），
+  成功率与 P95 的时间序列聚合属优化阶段，本轮不做。
 """
 
 from __future__ import annotations
@@ -12,18 +16,27 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time as time_module
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, time
+from typing import Any
 
 from app.core.config import Settings
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import Conflict, NotFound
 from app.shared.kernel.time import now_cn, now_utc
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_INDEXES = ("sh", "sz", "cyb", "kc50", "bj50", "hs300")
+ERROR_TEXT_LIMIT = 500
+
+
+def _error_text(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    return text if len(text) <= ERROR_TEXT_LIMIT else f"{text[:ERROR_TEXT_LIMIT]}…"
 
 
 @dataclass(frozen=True)
@@ -53,6 +66,8 @@ class DataScheduler:
         market: MarketDataContainer,
         *,
         interval_seconds: float = 20.0,
+        is_enabled: Callable[[str], bool] | None = None,
+        interval_of: Callable[[str, float], float] | None = None,
     ) -> None:
         self._settings = settings
         self._market = market
@@ -66,6 +81,15 @@ class DataScheduler:
         self._jobs = self._build_jobs()
         self._interval_jobs: list[IntervalJob] = []
         self._last_run: dict[str, float] = {}
+        # 后台数据接口页注入的开关（None = 全部按 env 默认跑）
+        self._is_enabled = is_enabled
+        self._interval_of = interval_of
+        self._health: dict[str, dict[str, Any]] = {}
+        self._health_started: dict[str, float] = {}
+
+    @property
+    def force_session(self) -> bool:
+        return bool(self._settings.scheduler_force_session)
 
     def add_interval_job(
         self, name: str, seconds: float, run: Callable[[], Awaitable[object]]
@@ -107,11 +131,75 @@ class DataScheduler:
             "interval_seconds": self._interval,
             "jobs": [{"name": job.name, "at": job.at.strftime("%H:%M")} for job in self._jobs],
             "interval_jobs": [
-                {"name": job.name, "seconds": job.seconds} for job in self._interval_jobs
+                {
+                    "name": job.name,
+                    "seconds": self._effective_interval(job),
+                }
+                for job in self._interval_jobs
             ],
             "done": {name: day.isoformat() for name, day in self._done.items()},
             "running": sorted(self._running),
             "server_time": now_cn().isoformat(),
+        }
+
+    def health(self) -> dict[str, dict]:
+        """每个任务最近一次结果（`docs/admin-console.md` §3.5 健康看板·基础版）。"""
+        return {name: dict(entry) for name, entry in self._health.items()}
+
+    def enabled(self, name: str) -> bool:
+        """后台「数据接口」页的开关；未注入 = 沿用 env 默认（全部开）。"""
+        return True if self._is_enabled is None else bool(self._is_enabled(name))
+
+    def _effective_interval(self, job: IntervalJob) -> float:
+        if self._interval_of is None:
+            return job.seconds
+        return float(self._interval_of(job.name, job.seconds))
+
+    # -- 健康记录（只记最近一次，进程内） ---------------------------------
+
+    def _record_start(self, name: str) -> None:
+        self._health_started[name] = time_module.monotonic()
+        entry = self._health.setdefault(name, {"name": name, "last_success_at": None})
+        entry.update(
+            {
+                "name": name,
+                "state": "running",
+                "started_at": now_cn().isoformat(),
+                "finished_at": None,
+                "duration_ms": None,
+                "result": None,
+                "error": None,
+            }
+        )
+
+    def _record_end(
+        self, name: str, *, ok: bool, result: Any = None, error: str | None = None
+    ) -> dict[str, Any]:
+        started = self._health_started.pop(name, None)
+        entry = self._health.setdefault(name, {"name": name, "last_success_at": None})
+        finished = now_cn().isoformat()
+        entry.update(
+            {
+                "name": name,
+                "state": "ok" if ok else "error",
+                "finished_at": finished,
+                "duration_ms": (
+                    round((time_module.monotonic() - started) * 1000, 1)
+                    if started is not None
+                    else None
+                ),
+                "result": result if ok else None,
+                "error": error,
+            }
+        )
+        if ok:
+            entry["last_success_at"] = finished
+        return {
+            "name": name,
+            "ok": ok,
+            "duration_ms": entry["duration_ms"],
+            "result": entry["result"],
+            "error": entry["error"],
         }
 
     # -- 主循环 -----------------------------------------------------------
@@ -135,6 +223,8 @@ class DataScheduler:
         for job in self._jobs:
             if job.name in self._running or self._done.get(job.name) == day:
                 continue
+            if not self.enabled(job.name):
+                continue
             if moment.timetz().replace(tzinfo=None) < job.at:
                 continue
             self._running.add(job.name)
@@ -151,8 +241,10 @@ class DataScheduler:
         for job in self._interval_jobs:
             if job.name in self._running:
                 continue
+            if not self.enabled(job.name):
+                continue
             last = self._last_run.get(job.name)
-            if last is not None and loop_now - last < job.seconds:
+            if last is not None and loop_now - last < self._effective_interval(job):
                 continue
             self._last_run[job.name] = loop_now
             self._running.add(job.name)
@@ -160,25 +252,58 @@ class DataScheduler:
             started.append(job.name)
         return started
 
-    async def _run_interval(self, job: IntervalJob) -> None:
+    async def _run_interval(self, job: IntervalJob) -> dict[str, Any]:
+        self._record_start(job.name)
         try:
             result = await job.run()
             logger.debug("节律任务完成 %s：%s", job.name, result)
-        except Exception:
+            return self._record_end(job.name, ok=True, result=result)
+        except Exception as exc:
             logger.exception("节律任务失败 %s", job.name)
+            return self._record_end(job.name, ok=False, error=_error_text(exc))
         finally:
             self._running.discard(job.name)
 
-    async def _run(self, job: Job, day: date) -> None:
+    async def _run(self, job: Job, day: date) -> dict[str, Any]:
+        self._record_start(job.name)
         try:
             async with self._gate:
                 fact = await job.run()
             self._done[job.name] = day
             logger.info("采集完成 %s：%s", job.name, fact)
-        except Exception:
+            return self._record_end(job.name, ok=True, result=fact)
+        except Exception as exc:
             logger.exception("采集失败 %s", job.name)
+            return self._record_end(job.name, ok=False, error=_error_text(exc))
         finally:
             self._running.discard(job.name)
+
+    async def run_now(self, name: str) -> dict[str, Any]:
+        """手动触发一次已注册任务（后台「数据接口」页的「立即采集」）。
+
+        与定时触发走同一条 `_run` / `_run_interval`：同样的并发闸门、同样的幂等采集用例、
+        同样记健康。日任务跑完记入 `_done`，当天不会再被定时器重复触发。
+        """
+        job = next((item for item in self._jobs if item.name == name), None)
+        interval_job = next((item for item in self._interval_jobs if item.name == name), None)
+        if job is None and interval_job is None:
+            raise NotFound(
+                f"未注册的调度任务：{name}",
+                detail={"name": name, "jobs": [item.name for item in self._jobs]},
+            )
+        if name in self._running:
+            raise Conflict(
+                f"任务 {name} 正在运行中，请稍后", detail={"name": name}
+            )
+        self._running.add(name)
+        try:
+            if job is not None:
+                return await self._run(job, now_cn().date())
+            assert interval_job is not None
+            self._last_run[name] = asyncio.get_running_loop().time()
+            return await self._run_interval(interval_job)
+        finally:
+            self._running.discard(name)
 
     async def _is_trading_day(self, day: date) -> bool:
         if self._calendar_day and self._calendar_day[0] == day:

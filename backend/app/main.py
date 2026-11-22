@@ -70,9 +70,13 @@ from app.shared.kernel.errors import DomainError
 from app.shared.net import edge
 from app.system.api.admin_audit_routes import router as admin_audit_router
 from app.system.api.admin_config_routes import router as admin_config_router
+from app.system.api.admin_datasource_routes import router as admin_datasource_router
 from app.system.api.routes import router as system_router
+from app.system.application.datasources import CollectionSwitch
 from app.system.application.pulse import PulseEngine
 from app.system.application.scheduler import DataScheduler
+from app.system.domain.datasource import CONFIG_GROUP
+from app.system.infrastructure.config_repository import SqlConfigRepository
 from app.trading.api.admin_account_routes import router as admin_account_router
 from app.trading.api.admin_risk_routes import router as admin_risk_router
 from app.trading.api.binding_routes import router as binding_router
@@ -90,6 +94,20 @@ edge.configure(
     probe_ttl=settings.em_edge_probe_ttl,
 )
 edge.install()
+
+
+async def _load_datasource_switch() -> CollectionSwitch:
+    """启动时从 `config` 表灌一次采集开关；数据库未起则全部按默认（开）。
+
+    读失败不该拖垮后台启动：开关的真相仍在配置表里，页面读取时会再取一次。
+    """
+    try:
+        async with session_scope() as session:
+            entries = await SqlConfigRepository(session).list_entries(CONFIG_GROUP)
+    except Exception:  # 启动期降级：按注册表默认值跑
+        logger.warning("读取采集开关失败，按默认值运行", exc_info=True)
+        return CollectionSwitch()
+    return CollectionSwitch.from_entries(entries)
 
 
 @asynccontextmanager
@@ -122,7 +140,16 @@ async def lifespan(app: FastAPI):
     marketdata = MarketDataContainer(settings)
     await marketdata.start()
     app.state.marketdata = marketdata
-    scheduler = DataScheduler(settings, marketdata, interval_seconds=settings.scheduler_interval_seconds)
+    # 后台「数据接口」页的开关与间隔：启动时从 config 表灌一次，改配置后由 PUT 立即生效
+    datasource_switch = await _load_datasource_switch()
+    app.state.datasource_switch = datasource_switch
+    scheduler = DataScheduler(
+        settings,
+        marketdata,
+        interval_seconds=settings.scheduler_interval_seconds,
+        is_enabled=datasource_switch.job_enabled,
+        interval_of=datasource_switch.job_interval,
+    )
 
     # 常驻节律：议程到点派发 / 唤醒超时代关 / 计划过期（与交易日无关）
     async def _dispatch_agenda() -> int:
@@ -350,6 +377,8 @@ app.include_router(admin_risk_router)
 app.include_router(admin_audit_router)
 # 后台配置中心（④类可调参数 + 历史回滚），见 docs/admin-console.md §3.3
 app.include_router(admin_config_router)
+# 后台数据接口（端点清单 + 采集开关/间隔 + 探活/手动触发 + 健康看板），见 docs/admin-console.md §3.5
+app.include_router(admin_datasource_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
 app.mount("/mcp", mcp_app)
 

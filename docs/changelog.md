@@ -12,6 +12,19 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：后台数据接口管理 `/admin/datasources`（切片 C 后半，2026-11-22）
+
+- 断链：`docs/admin-console.md` §3.5 要求的「东财/腾讯抓取频率、降级链、手动探活」一直没有落地面；页面是 `AdminPlaceholderPage`，采集参数只能在 env var 里改、改完要重启，`DataScheduler` 也没有任何「最近一次采集结果」的记录——出问题只能翻日志。
+- 后端（`system` 域四层，**无新表、无新迁移、无新权限点**）：
+  - `domain/datasource.py`：**端点注册表**，17 项（13 盘后 daily：竞价/封单/涨停池/原因/情绪/分钟线/资金流/题材/板块/指数/板块资金流历史/成分股/龙虎榜 + 2 周期：行情快照/资讯 + 3 按需：行情/五档/K 线），每项含来源、类型、时点、默认参数、降级链、限流下限；`validate_interval` 是「频率下调保护」的唯一实现（低于下限抛 `datasource.interval_below_floor`，高于上限抛 `..._above_ceiling`），端点身份（时点/来源/任务名）不在可调参数里，改它直接报错而不是静默忽略。
+  - `application/datasources.py`：`ListDatasources / UpdateDatasource / ProbeDatasource / RunDatasource / GetDatasourceHealth` 五个用例 + `CollectionSwitch`（进程内开关缓存，启动时从 `config` 表灌一次，PUT 后立即生效）。改参数逐键走切片 C 的 `SetConfig`（自带 `old_value` 乐观锁、`action=config.update` 审计、回滚），未变更的键不发写、不产生空审计。
+  - `infrastructure/datasource_probe.py`：探活按端点调一次真实适配器（东财 tick / 腾讯五档 / 同花顺原因 / 三源资讯并发…），超时取该端点当前 `timeout_ms`；**不写库、不推进游标**，跨上下文的具体适配器由 `main.py` 注入（system 域不 import marketdata）。
+  - `application/scheduler.py`：加 `health()`（每任务最近一次 result/error/耗时/最近成功，内存级）+ `run_now(name)`（手动触发，未注册 404、在跑 409）+ 注入式 `is_enabled` / `interval_of`；周期任务冷却按配置的新间隔算，`status()` 也按新值回显。`tick()` / `_tick_intervals()` 对 `enabled=false` 的任务直接跳过——**暂停是真的停手，不是页面上画个开关**。
+  - `api/admin_datasource_routes.py`：`GET /api/v1/admin/datasources`、`PUT /{id}`、`GET /health`、`POST /{id}/probe`、`POST /{id}/run`（权限点复用已种子的 `datasource:endpoint:{read,write}` / `datasource:task:run`）。
+- 前端：`AdminDatasourcesPage`（按数据源分组的端点表：时点/间隔/超时·重试/降级链/最近一次健康/探活·触发·暂停恢复·编辑），编辑弹窗是旧值 vs 新值 diff + 二次确认，频率低于下限就地报错并禁存；健康列标注「基础版」。
+- 验证：`pytest` 817 passed（新增 `test_admin_datasources.py` 20 条：注册表覆盖全部调度任务、config 覆盖默认、频率下限拒绝后配置与审计都不动、端点身份不可改、乐观锁冲突、探活不落库只落审计、`enabled=false` 调度器不跑、间隔覆盖生效、手动触发未到时点 409）、`ruff check` 干净、`scripts/check_docs.py` 0 error 0 warning、`alembic heads` 单头 `20261126_watch01`、`tsc -b` + `vite build` 通过。
+- **未做 / 风险**：健康只到「最近一次」，没有成功率 / P95 / 限流命中率的时间序列（需全链路打点 + 存储，属优化阶段）；注册表里三个按需端点（行情/五档/K 线）只提供探活、没有可触发的调度任务；`CollectionSwitch` 是进程内缓存，多 worker 部署时各 worker 各自持有（单实例运行前提，与调度器一致）；`seal` 的 15:00 时点仍只在文档里、代码未注册（与本次无关，另记于 roadmap）。
+
 ### ✅ 已落地：后台配置中心 `/admin/config`（切片 C，2026-11-22）
 
 - 断链：`config-and-decoupling.md` §六要求的「配置服务统一入口」一直没落地，代码里只有 `trading/infrastructure/sql_repository.py` 直查 `config` 表（kill_switch 一行）；后台 `/admin/config` 只是 `AdminPlaceholderPage`。

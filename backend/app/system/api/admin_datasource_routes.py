@@ -1,0 +1,141 @@
+"""管理后台：数据接口管理（`docs/admin-console.md` §3.5 / §四 数据接口 API）。
+
+端点清单是**代码注册表**（`app.system.domain.datasource`），这里只做：
+列表 + 改可调参数（走配置中心 `SetConfig`，自带乐观锁与 `audit_log`）
++ 健康快照 + 单端点探活 + 手动触发一次采集。
+写请求强制 `X-Admin-Request` 头（`require_admin` 负责）；探活/触发也落审计。
+"""
+from __future__ import annotations
+
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.identity.api.admin_deps import require_admin
+from app.identity.domain.admin import AdminPrincipal
+from app.shared.infra.db import get_session
+from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.errors import Conflict, DataUnavailable
+from app.system.application.datasources import (
+    CollectionSwitch,
+    GetDatasourceHealth,
+    ListDatasources,
+    ProbeDatasource,
+    RunDatasource,
+    SchedulerPort,
+    UpdateDatasource,
+)
+from app.system.domain.config import MAX_REASON_LENGTH
+from app.system.domain.datasource import (
+    READ_PERMISSION,
+    RUN_PERMISSION,
+    WRITE_PERMISSION,
+)
+from app.system.infrastructure.config_repository import SqlConfigRepository
+from app.system.infrastructure.datasource_probe import MarketDatasourceProber
+
+router = APIRouter(prefix="/api/v1/admin/datasources", tags=["admin-datasources"])
+
+_ReadDep = Annotated[AdminPrincipal, Depends(require_admin(READ_PERMISSION))]
+_WriteDep = Annotated[AdminPrincipal, Depends(require_admin(WRITE_PERMISSION))]
+_RunDep = Annotated[AdminPrincipal, Depends(require_admin(RUN_PERMISSION))]
+_SessionDep = Annotated[AsyncSession, Depends(get_session)]
+
+
+class DatasourceUpdateBody(BaseModel):
+    """改可调参数。`old` 是前端看到的 `stored`（未覆盖为 null），逐参数做乐观锁。"""
+
+    params: dict[str, Any]
+    old: dict[str, Any] | None = None
+    reason: str | None = Field(default=None, max_length=MAX_REASON_LENGTH)
+
+
+def _repo(session: AsyncSession) -> SqlConfigRepository:
+    return SqlConfigRepository(session)
+
+
+def _actor_name(admin: AdminPrincipal) -> str:
+    return f"admin:{admin.user.username}"
+
+
+def _scheduler(request: Request) -> SchedulerPort | None:
+    return getattr(request.app.state, "scheduler", None)
+
+
+def _switch(request: Request) -> CollectionSwitch | None:
+    return getattr(request.app.state, "datasource_switch", None)
+
+
+@router.get("")
+async def admin_list_datasources(_admin: _ReadDep, session: _SessionDep, request: Request):
+    """端点清单 + 生效参数（config 覆盖默认）+ 健康快照。"""
+    data = await ListDatasources(_repo(session), scheduler=_scheduler(request)).execute()
+    return api_ok(data)
+
+
+@router.get("/health")
+async def admin_datasource_health(_admin: _ReadDep, request: Request):
+    """健康看板（基础版）：最近结果 / 错误 / 耗时 / 最近成功 + 调度器 running/done。"""
+    data = await GetDatasourceHealth(_scheduler(request)).execute()
+    return api_ok(data)
+
+
+@router.put("/{endpoint_id}")
+async def admin_update_datasource(
+    endpoint_id: str,
+    body: DatasourceUpdateBody,
+    admin: _WriteDep,
+    session: _SessionDep,
+    request: Request,
+):
+    """改可调参数（enabled / interval / timeout / retries / degradation）。
+
+    频率低于源限流下限 → 422 并给可读原因；端点身份与时点不可改；`old` 不一致 → 409。
+    """
+    data = await UpdateDatasource(
+        _repo(session), switch=_switch(request), scheduler=_scheduler(request)
+    ).execute(
+        endpoint_id,
+        params=body.params,
+        old=body.old,
+        reason=body.reason,
+        actor_id=admin.user.id,
+        actor_name=_actor_name(admin),
+    )
+    return api_ok(data)
+
+
+@router.post("/{endpoint_id}/probe")
+async def admin_probe_datasource(
+    endpoint_id: str,
+    admin: _RunDep,
+    session: _SessionDep,
+    request: Request,
+):
+    """单端点探活：调一次适配器，返回延迟 + ok/错误样例。**不落库**。"""
+    market = getattr(request.app.state, "marketdata", None)
+    if market is None:
+        raise DataUnavailable("行情容器未启动，无法探活")
+    data = await ProbeDatasource(
+        _repo(session), MarketDatasourceProber(market)
+    ).execute(endpoint_id, actor_id=admin.user.id, actor_name=_actor_name(admin))
+    return api_ok(data)
+
+
+@router.post("/{endpoint_id}/run")
+async def admin_run_datasource(
+    endpoint_id: str,
+    admin: _RunDep,
+    session: _SessionDep,
+    request: Request,
+):
+    """手动触发一次该端点采集（复用调度器同名任务）。未到时点 → 409 可读提示。"""
+    scheduler = _scheduler(request)
+    if scheduler is None:
+        raise Conflict("调度器未启动，无法手动触发", code="datasource.scheduler_down")
+    data = await RunDatasource(_repo(session), scheduler).execute(
+        endpoint_id, actor_id=admin.user.id, actor_name=_actor_name(admin)
+    )
+    return api_ok(data)
