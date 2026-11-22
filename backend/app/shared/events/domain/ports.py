@@ -56,6 +56,24 @@ class EventStorePort(Protocol):
     ) -> int:
         """按类型/来源/时间窗计数（自激防护配额用）。"""
 
+    async def find_events(
+        self,
+        *,
+        types: Sequence[str] | None = None,
+        severities: Sequence[int] | None = None,
+        agent_id: int | None = None,
+        trace_id: str | None = None,
+        dedupe_key: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[int, list[EventRecord]]:
+        """后台检索：返回 `(命中总数, 当前页)`，总数与本页是同一条 where。
+
+        `agent_id` 走 `wake_queue`（投递给该 agent 的事件），不是事件的 subject。
+        """
+
     # -- 订阅 -------------------------------------------------------------
 
     async def list_policies(
@@ -106,6 +124,19 @@ class EventStorePort(Protocol):
         status: str | None = None,
         limit: int = 50,
     ) -> list[WakeItem]: ...
+
+    async def get_wake(self, wake_id: int) -> WakeItem | None: ...
+
+    async def list_wakes_for_event(self, event_id: int) -> list[WakeItem]:
+        """一条事件的订阅命中列表（后台详情：投给了谁、各自什么状态）。"""
+
+    async def list_wakes_for_events(self, event_ids: Sequence[int]) -> list[WakeItem]:
+        """批量取多条事件的唤醒项（列表页算投递徽标，避免 N+1）。"""
+
+    async def list_dead_letters(
+        self, *, limit: int = 50, offset: int = 0
+    ) -> tuple[int, list[tuple[WakeItem, EventRecord]]]:
+        """死信视图：`(总数, [(唤醒项, 事件)])`，按 attempts 降序（死得越多越靠前）。"""
 
     # -- 运行账 -----------------------------------------------------------
 

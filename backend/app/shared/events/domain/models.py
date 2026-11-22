@@ -23,7 +23,11 @@ class Severity(IntEnum):
 
 
 class WakeStatus(StrEnum):
-    """唤醒队列状态机：queued → claimed → running → done / dead / coalesced。"""
+    """唤醒队列状态机：queued → claimed → running → done / dead / coalesced。
+
+    `discarded` 是后台人工丢弃死信后的终态（`docs/admin-console.md` §3.6）：它不是
+    agent 的失败，而是「看过、决定不再投」的人工结论，所以与 `dead` 分开而不是复用。
+    """
 
     QUEUED = "queued"
     CLAIMED = "claimed"
@@ -31,6 +35,7 @@ class WakeStatus(StrEnum):
     DONE = "done"
     DEAD = "dead"
     COALESCED = "coalesced"
+    DISCARDED = "discarded"
 
 
 class RunState(StrEnum):
