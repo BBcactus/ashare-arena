@@ -18,6 +18,7 @@ import type {
   NewsFact,
   NewsStatsFact,
   KlineFact,
+  MinuteFact,
   StockProfileFact,
   LadderFact,
   LimitUpDatesFact,
@@ -339,6 +340,26 @@ export function useStockKline(
     },
     enabled: Boolean(code),
     refetchInterval: false,
+  });
+}
+
+/**
+ * 个股分时：不传 `tradeDate` = 当日（走实时 1 分钟线，盘中 30 秒一轮）；
+ * 传历史日 = 读库（`kline_minute` 基本不变，不轮询）。
+ */
+export function useStockMinute(code: string | null, tradeDate?: string | null) {
+  return useQuery({
+    queryKey: ["market", "minute", code, tradeDate ?? "today"],
+    queryFn: () => {
+      if (!code) throw new Error("缺少股票代码");
+      return apiGet<ToolResult<MinuteFact>>(`/market/minute/${code}`, {
+        date: tradeDate ?? undefined,
+      });
+    },
+    enabled: Boolean(code),
+    refetchInterval: tradeDate ? false : 30_000,
+    refetchIntervalInBackground: false,
+    placeholderData: keepPreviousData,
   });
 }
 

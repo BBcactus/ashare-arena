@@ -415,6 +415,28 @@ async def kline_get(
 
 
 @server.tool(
+    description="个股分时（1 分钟 K 线）：当日实时，历史交易日读本地库（klt=5）。"
+    "何时用：看单只股票当天走势强弱（价格线 + 均价线 + 成交量）；多日 K 线用 kline_get，别混用。"
+    "返回：fact.code/trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）"
+    "/prev_close/source。"
+    "prev_close 为 null 表示取不到昨收（停牌 / 库内无日线），不要当 0 画基准线。"
+    "横轴固定 9:30–11:30 + 13:00–15:00 共 241 个 1 分钟槽，没有 bar 的分钟是空档不是 0。"
+    "失败：gap 说明该交易日无分时数据（非交易日 / 该股未采集），换日期或换工具，不要原样重试。"
+)
+async def minute_get(
+    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+    trade_date: Annotated[
+        str | None, Field(description="交易日 YYYY-MM-DD；省略取今日")
+    ] = None,
+) -> dict[str, Any]:
+    try:
+        params = {"date": trade_date} if trade_date else {}
+        return await _request("GET", f"/api/v1/market/minute/{code}", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="涨停池：当日涨停家数/最高板/连板梯队。"
     "时点最关键：15:05 前返回的是上一交易日的最终版，盘中别当今日数据用。"
     "返回：fact.date/count/max_board/items[]（code/name/board/streak）。"

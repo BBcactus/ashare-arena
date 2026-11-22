@@ -1,13 +1,15 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { RefreshCw } from "lucide-react";
+import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 
 import { DepthChart } from "@/components/charts/DepthChart";
 import { KlineChart } from "@/components/charts/KlineChart";
+import { MinuteChart } from "@/components/charts/MinuteChart";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   changeClass,
@@ -22,7 +24,9 @@ import {
 } from "@/lib/format";
 import {
   useDepth,
+  useLimitUpDates,
   useStockKline,
+  useStockMinute,
   useStockProfile,
 } from "@/lib/queries";
 import type {
@@ -44,12 +48,21 @@ const BOARD_LABEL: Record<string, string> = {
 };
 
 const PERIODS = [
+  { value: "min", label: "分时" },
   { value: "1d", label: "日K" },
   { value: "1w", label: "周K" },
   { value: "1m", label: "月K" },
 ] as const;
 
 type Period = (typeof PERIODS)[number]["value"];
+
+/** 分时回看窗口：最近 20 个交易日（与选择器范围一致）。 */
+const MINUTE_DAYS = 20;
+
+/** 上海时区的今天（YYYY-MM-DD），避免浏览器时区跨天错位。 */
+function todayCN(): string {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });
+}
 
 function Field({
   label,
@@ -349,21 +362,40 @@ function MoneyCard({
 export function StockDetailContent({ code }: { code: string }) {
   const queryClient = useQueryClient();
   const [period, setPeriod] = useState<Period>("1d");
+  // 分时回看的交易日：null = 今日（走实时 1 分钟线），有值 = 读库。
+  const [minuteDate, setMinuteDate] = useState<string | null>(null);
 
+  const isMinute = period === "min";
   const profileQuery = useStockProfile(code);
   const depthQuery = useDepth(code);
-  const klineQuery = useStockKline(code, period, 120);
+  // `min` 不传给 K 线接口（那个只认 1d/1w/1m），分时走 useStockMinute。
+  const klineQuery = useStockKline(code, isMinute ? "1d" : period, 120);
+  const minuteQuery = useStockMinute(isMinute ? code : null, minuteDate);
+  // 分时回看的可选项复用现成的交易日列表（emotion_daily 里最近 20 个交易日）。
+  const minuteDatesQuery = useLimitUpDates(MINUTE_DAYS);
 
   const fact = profileQuery.data?.fact ?? null;
   const quote = fact?.quote ?? null;
   const extras = fact?.extras ?? null;
   const depth = depthQuery.data?.fact ?? null;
   const bars = klineQuery.data?.fact?.bars ?? [];
+  const minuteBars = minuteQuery.data?.fact?.bars ?? [];
+
+  const today = todayCN();
+  const tradingDays = minuteDatesQuery.data?.fact?.dates ?? [];
+  const earliest = tradingDays[tradingDays.length - 1] ?? "";
+  const activeDate = minuteDate ?? today;
+  const activeIndex = tradingDays.indexOf(activeDate);
+  const prevDate =
+    activeIndex >= 0 ? (tradingDays[activeIndex + 1] ?? "") : (tradingDays[0] ?? "");
+  const nextDate = activeIndex > 0 ? tradingDays[activeIndex - 1] : "";
+  const selectDate = (value: string) => setMinuteDate(value === today ? null : value);
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["market", "profile", code] });
     void queryClient.invalidateQueries({ queryKey: ["market", "depth", code] });
     void queryClient.invalidateQueries({ queryKey: ["market", "kline", code] });
+    void queryClient.invalidateQueries({ queryKey: ["market", "minute", code] });
   };
 
   return (
@@ -399,23 +431,87 @@ export function StockDetailContent({ code }: { code: string }) {
 
       <div className="grid gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-base">K 线（前复权）</CardTitle>
-            <div className="flex gap-1">
-              {PERIODS.map((item) => (
-                <Button
-                  key={item.value}
-                  size="sm"
-                  variant={period === item.value ? "default" : "outline"}
-                  onClick={() => setPeriod(item.value)}
-                >
-                  {item.label}
-                </Button>
-              ))}
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2">
+            <CardTitle className="text-base">
+              {isMinute ? "分时" : "K 线（前复权）"}
+            </CardTitle>
+            <div className="flex flex-wrap items-center gap-1">
+              {isMinute ? (
+                <>
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    className="size-7"
+                    aria-label="前一交易日"
+                    disabled={!prevDate}
+                    onClick={() => selectDate(prevDate)}
+                  >
+                    <ChevronLeft className="size-4" />
+                  </Button>
+                  <Input
+                    type="date"
+                    className="h-7 w-32 text-xs"
+                    aria-label="交易日"
+                    value={activeDate}
+                    min={earliest || undefined}
+                    max={today}
+                    onChange={(event) => {
+                      if (event.target.value) selectDate(event.target.value);
+                    }}
+                  />
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    className="size-7"
+                    aria-label="后一交易日"
+                    disabled={!nextDate}
+                    onClick={() => selectDate(nextDate)}
+                  >
+                    <ChevronRight className="size-4" />
+                  </Button>
+                  {minuteDate ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setMinuteDate(null)}
+                    >
+                      今日
+                    </Button>
+                  ) : null}
+                </>
+              ) : null}
+              <div className="flex gap-1">
+                {PERIODS.map((item) => (
+                  <Button
+                    key={item.value}
+                    size="sm"
+                    variant={period === item.value ? "default" : "outline"}
+                    onClick={() => setPeriod(item.value)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+              </div>
             </div>
           </CardHeader>
           <CardContent>
-            {klineQuery.isPending ? (
+            {isMinute ? (
+              minuteQuery.isPending ? (
+                <Skeleton className="h-[320px] w-full sm:h-[360px]" />
+              ) : minuteQuery.isError ? (
+                <ErrorState
+                  message={minuteQuery.error.message}
+                  onRetry={() => void minuteQuery.refetch()}
+                />
+              ) : minuteBars.length === 0 ? (
+                <EmptyState message={minuteQuery.data?.gap ?? "暂无分时数据"} />
+              ) : (
+                <MinuteChart
+                  bars={minuteBars}
+                  prevClose={minuteQuery.data?.fact?.prev_close ?? null}
+                />
+              )
+            ) : klineQuery.isPending ? (
               <Skeleton className="h-[320px] w-full sm:h-[360px]" />
             ) : klineQuery.isError ? (
               <ErrorState

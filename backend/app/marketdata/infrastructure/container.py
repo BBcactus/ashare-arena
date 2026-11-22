@@ -24,6 +24,7 @@ from app.marketdata.application.board_history import (
     GetSectorWater,
 )
 from app.marketdata.application.emotion import GetEmotion
+from app.marketdata.application.get_minute import GetMinuteBars
 from app.marketdata.application.get_profile import GetStockProfile
 from app.marketdata.application.get_quote import (
     GetDepth,
@@ -155,6 +156,7 @@ class MarketDataContainer:
         self.get_sector_flow_history: GetSectorFlowHistory | None = None
         self.get_lhb_detail: GetLhbDetail | None = None
         self.get_ranking: GetRanking | None = None
+        self.get_minute: GetMinuteBars | None = None
 
     def _source(self, name: str, plugins: str, *, capability: str | None = None) -> Any:
         """按 (源名, 用途) 记忆化实例化：同一个源不会重复建连接池/适配器。"""
@@ -308,6 +310,10 @@ class MarketDataContainer:
             self.get_zt_pool,
             self.get_lhb_detail,
             self.get_zt_reasons,
+        )
+        # 分时图：当日走实时（klt=1），历史读 kline_minute（klt=5）
+        self.get_minute = GetMinuteBars(
+            self.primary, self.kline_port, market_repo_scope, self.calendar
         )
 
     async def _decorate_lhb(self, rows: list[dict]) -> list[dict]:

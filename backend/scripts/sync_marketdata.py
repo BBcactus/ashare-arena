@@ -25,6 +25,8 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from sqlalchemy import column, select, table
+
 from app.core.config import settings
 from app.marketdata.application.sync import (
     SyncIndexKline,
@@ -54,6 +56,11 @@ EXTRA_WHAT = ("flows", "themes", "minute", "seal")
 DEFAULT_INDEXES = ("sh", "sz", "cyb", "kc50", "bj50", "hs300")
 
 
+#: 自选 / 持仓的只读投影（跨域不 import 对方 ORM 模型，见 _holder_codes）
+_WATCH_ITEM = table("watch_item", column("code"))
+_POSITION = table("oms_position", column("code"), column("qty_total"))
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="marketdata 采集落库")
     parser.add_argument(
@@ -74,8 +81,27 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-async def _universe(container: MarketDataContainer, trade_date: date | None) -> list[str]:
-    """池子并集：涨停 ∪ 炸板 ∪ 跌停 ∪ 强势股（采集 flows/themes/minute 的默认股票池）。"""
+async def _holder_codes(session) -> list[str]:
+    """自选 + 持仓（`qty_total > 0`）的代码：只读投影。
+
+    `watch_item` 归 agent 域、`oms_position` 归 trading 域，跨域刻意不 import 对方的
+    ORM 模型，只按表名取列（与 `shared/events/infrastructure/directory.py` 同口径）。
+    用户点开个股详情看的往往是这两类票，池子并集覆盖不到它们，历史分时就会缺。
+    """
+    watched = (await session.execute(select(_WATCH_ITEM.c.code))).scalars().all()
+    held = (
+        await session.execute(select(_POSITION.c.code).where(_POSITION.c.qty_total > 0))
+    ).scalars().all()
+    return [str(code).strip() for code in (*watched, *held) if code]
+
+
+async def _universe(
+    container: MarketDataContainer,
+    trade_date: date | None,
+    *,
+    extra: list[str] | tuple[str, ...] = (),
+) -> list[str]:
+    """池子并集：涨停 ∪ 炸板 ∪ 跌停 ∪ 强势股 ∪ 自选持仓（flows/themes/minute 的默认股票池）。"""
     from app.shared.kernel.time import now_cn as _now
 
     target = trade_date or _now().date()
@@ -97,6 +123,7 @@ async def _universe(container: MarketDataContainer, trade_date: date | None) -> 
         buckets.get("zb"),
         buckets.get("dt"),
         sprint_rows,
+        extra=extra,
     )
 
 
@@ -116,7 +143,9 @@ async def run_sync(
         repo = SqlSyncRepository(session)
         tasks: list[tuple[str, ToolResult]] = []
         if universe is None and any(kind in what for kind in EXTRA_WHAT):
-            universe = await _universe(container, trade_date)
+            universe = await _universe(
+                container, trade_date, extra=await _holder_codes(session)
+            )
         universe = universe or []
         if "emotion" in what:
             tasks.append(("emotion", await SyncEmotion(container.get_emotion, repo).execute(trade_date=trade_date)))

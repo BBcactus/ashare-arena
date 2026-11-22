@@ -564,6 +564,31 @@ class SqlSyncRepository:
             await self._session.execute(insert(KlineMinute).values(chunk))
         return len(rows)
 
+    async def list_minute_bars(self, code: str, trade_date) -> list[dict]:
+        """某只股票某个交易日的分钟线（按 `bar_time` 升序，klt 原样返回）。"""
+        result = await self._session.execute(
+            select(KlineMinute)
+            .where(
+                KlineMinute.code == normalize_code(code),
+                KlineMinute.trade_date == trade_date,
+            )
+            .order_by(KlineMinute.bar_time)
+        )
+        return [
+            {
+                "bar_time": row.bar_time,
+                "klt": row.klt,
+                "open": row.open,
+                "high": row.high,
+                "low": row.low,
+                "close": row.close,
+                "volume": row.volume,
+                "amount": row.amount,
+                "source": row.source,
+            }
+            for row in result.scalars().all()
+        ]
+
     # -------------------------------------------------------------- 资金流
     async def upsert_stock_flows(self, trade_date, rows, *, ingested_at: datetime) -> int:
         if not rows:

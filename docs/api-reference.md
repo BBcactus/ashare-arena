@@ -149,6 +149,7 @@ code_anchor: [backend/app]
 |---|---|---|
 | GET | `/market/quote/{code}` | 现价/涨跌/昨收/涨跌停价（盘后读库，`source=db`） |
 | GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m；盘后读库） |
+| GET | `/market/minute/{code}?date=` | 个股分时（`date` 省略=当日走实时 1 分钟线；历史日读 `kline_minute`，库空实时补取；返回 `bars[]` + `prev_close` 昨收基准） |
 | GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ 涨停身份 + 龙虎榜身份 |
 | GET | `/market/limit-up-pool?date=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值 |
 | GET | `/market/limit-up-ladder?date=` | 连板天梯（按 board_count 聚合，含 max_days） |

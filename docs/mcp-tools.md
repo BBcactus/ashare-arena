@@ -60,20 +60,22 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 |---|---|---|---|
 | 10 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of |
 | 11 | `kline_get` | code, period, count | fact.bars[]（trade_date/open/high/low/close/volume） |
-| 12 | `limit_up_pool_get` | — | date/count/max_board/items[]（code/name/board/streak） |
-| 13 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
-| 14 | `dragon_tiger_get` | date? | date/items[]（code/name/reason/buy_amount/sell_amount/net_amount） |
-| 15 | `lhb_seats_get` | trade_date?, code? | stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]） |
-| 16 | `sector_flow_get` | — | items[]（name/change_pct/net_inflow/main_inflow） |
-| 17 | `sector_water_get` | kind=industry, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
-| 18 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
-| 19 | `sprint_pool_get` | — | trade_date/count/stocks[]（强势股，仅当日） |
-| 20 | `broken_board_pool_get` | trade_date?, page=1, page_size=50 | trade_date/count/stocks[]（炸板池）+ 分页 |
-| 21 | `auction_get` | trade_date?, limit=50 | rows[]（竞价额前 N，09:25 定盘） |
-| 22 | `news_get` | limit | items[]（title/published_at/source/url） |
+| 12 | `minute_get` | code, date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close |
+| 13 | `limit_up_pool_get` | — | date/count/max_board/items[]（code/name/board/streak） |
+| 14 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
+| 15 | `dragon_tiger_get` | date? | date/items[]（code/name/reason/buy_amount/sell_amount/net_amount） |
+| 16 | `lhb_seats_get` | trade_date?, code? | stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]） |
+| 17 | `sector_flow_get` | — | items[]（name/change_pct/net_inflow/main_inflow） |
+| 18 | `sector_water_get` | kind=industry, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
+| 19 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
+| 20 | `sprint_pool_get` | — | trade_date/count/stocks[]（强势股，仅当日） |
+| 21 | `broken_board_pool_get` | trade_date?, page=1, page_size=50 | trade_date/count/stocks[]（炸板池）+ 分页 |
+| 22 | `auction_get` | trade_date?, limit=50 | rows[]（竞价额前 N，09:25 定盘） |
+| 23 | `news_get` | limit | items[]（title/published_at/source/url） |
 
 参数边界：
 - `kline_get.period`：只有 `1d|1w|1m`，默认 `1d`；`count` 1–2000，默认 100。返回**不复权原价**，前复权只作 `adj_*` 派生列。
+- `minute_get`：`date` 省略=当日走实时（1 分钟线，241 根覆盖 9:30–11:30 + 13:00–15:00）；`date` 是历史日则读 `kline_minute` 本地库（`fact.klt=5` 就是库里只有 5 分钟线，不是 bug），库里没有该日会实时补取一次并在 `evidence` 写明。`prev_close`（昨收）取不到是 `null`，不是 0——分时图的基准线不能编。
 - `limit_up_pool_get`：15:05 前返回上一交易日最终版；盘中不要当今日数据。
 - `limit_up_ladder_get`：与 `limit_up_pool_get` 分工——那个是平铺池（含封单/换手），这个按连板数分层；`is_final=false` 是盘中快照。`trade_date` 省略=最近交易日。
 - `dragon_tiger_get` / `lhb_seats_get`：16:00 后当日榜才最终。`lhb_seats_get` 给 `code`（6 位）只看这一只，该股当日没上榜时返回 gap（不是空 fact）。
@@ -166,7 +168,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **13** + 分析 **10** + 自省 **4** + 唤醒 **4** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **63 个**。
+- 交易 **9** + 行情 **14** + 分析 **10** + 自省 **4** + 唤醒 **4** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **64 个**。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。

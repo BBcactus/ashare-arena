@@ -225,11 +225,12 @@ MinePage
 | 图 | 封装组件 | 关键 option |
 |---|---|---|
 | K线 | `<KlineChart>` | candlestick + MA5/10/20，涨红跌绿 |
-| 分时 | `<IntradayChart>` | line + 均价线，红涨绿跌 |
+| 分时 | `<MinuteChart>` | 纯 SVG（不引图表库）：价格线 + 均价线 + 昨收虚线 + 成交量柱；横轴固定 241 槽（9:30–11:30 + 13:00–15:00），午休留空不连线 |
 | 五档 | `<DepthChart>` | 双向 bar，买红卖绿 |
 | 水位 | `<SectorHeatmap>` | 板块热力，水位分位色阶 |
 
 > 图表统一封装在 `src/components/charts/`，页面只调封装组件，不直接写 option。
+> `MinuteChart` 为什么手写 SVG：分时图的形态是「固定 241 槽 + 缺口留白 + 一条基准虚线」，用 ECharts 反而要绕 `xAxis` 的类目轴去伪造空点；纯 SVG 一次算好坐标就行，也不给包体积加码。改它之前先看 `stock-detail.tsx` 的「分时」切换（周期选择器里的 `min` 走 `useStockMinute`，不传 `useStockKline`）。
 
 ## 七、与 frontend/CLAUDE.md 的关系
 
