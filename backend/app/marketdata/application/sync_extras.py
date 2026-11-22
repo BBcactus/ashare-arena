@@ -14,7 +14,6 @@ from typing import Protocol
 from app.marketdata.application.emotion import GetEmotion
 from app.marketdata.domain.models import (
     DtStock,
-    MinuteBar,
     SealRow,
     SprintStock,
     StockFlowRow,
@@ -24,6 +23,7 @@ from app.marketdata.domain.models import (
 )
 from app.marketdata.domain.ports import (
     MarketSnapshotPort,
+    MinutePort,
     SyncRepository,
 )
 from app.shared.kernel.errors import DataUnavailable
@@ -48,12 +48,6 @@ class ThemePort(Protocol):
     async def get_stock_themes(
         self, codes: Sequence[str], *, concurrency: int = ...
     ) -> dict[str, StockThemeRow]: ...
-
-
-class MinutePort(Protocol):
-    async def get_minute_bars(
-        self, code: str, *, klt: int = ..., count: int = ...
-    ) -> list[MinuteBar]: ...
 
 
 def pool_universe(

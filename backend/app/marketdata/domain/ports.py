@@ -16,6 +16,7 @@ from app.marketdata.domain.models import (
     DtStock,
     Kline,
     LhbDetail,
+    MinuteBar,
     News,
     NewsItem,
     Quote,
@@ -103,6 +104,15 @@ class KlinePort(Protocol):
     async def get_index_kline_all(
         self, index: str, *, adjust: str = "none"
     ) -> list[Kline]: ...
+
+
+@runtime_checkable
+class MinutePort(Protocol):
+    """个股分钟 K 线。分时图用 klt=1，落库用 klt=5。"""
+
+    async def get_minute_bars(
+        self, code: str, *, klt: int = 5, count: int = 240
+    ) -> list[MinuteBar]: ...
 
 
 @runtime_checkable

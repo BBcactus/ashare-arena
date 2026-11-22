@@ -100,6 +100,28 @@ export interface KlineFact {
   bars: KlineBar[];
 }
 
+/** 分时一根 bar：`bar_time` 是结束时刻（09:31 这根覆盖 09:30–09:31）。 */
+export interface MinuteBarItem {
+  bar_time: string;
+  open: string;
+  high: string;
+  low: string;
+  close: string;
+  volume: number;
+  amount: string | null;
+}
+
+/** 个股分时：历史日读库时 `klt` 可能是 5（库里只存 5 分钟线），如实透出。 */
+export interface MinuteFact {
+  code: string;
+  trade_date: string;
+  klt: number;
+  bars: MinuteBarItem[];
+  /** 昨收（分时图基准线）；取不到是 null，不是 0。 */
+  prev_close: string | null;
+  source: string;
+}
+
 export interface IndexKlineFact {
   index: string;
   period: string;

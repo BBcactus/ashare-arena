@@ -19,10 +19,10 @@ from app.agent.api import mcp_server
 BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 
-#: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）。
-EXPECTED_TOOL_COUNT = 63
+#: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）。
+EXPECTED_TOOL_COUNT = 64
 
-#: 本片新增的 18 个工具 → 它们封装的 REST 端点（method, path）。
+#: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
     "ledger_get": ("GET", "/api/v1/portfolio/ledger"),
     "risk_status_get": ("GET", "/api/v1/risk/kill-switch"),
@@ -45,11 +45,13 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "playbook_delete": ("DELETE", "/api/v1/strategy/playbooks/{key}"),
     "role_share": ("PUT", "/api/v1/strategy/roles/{name}/share"),
     "playbook_share": ("PUT", "/api/v1/strategy/playbooks/{key}/share"),
+    "minute_get": ("GET", "/api/v1/market/minute/{code}"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
 REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "candidate_get": {"code": "600519"},
+    "minute_get": {"code": "600519"},
     "playbook_update": {"key": "daban"},
     "playbook_delete": {"key": "daban"},
     "role_share": {"name": "自定义低吸", "shared": True},

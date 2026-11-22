@@ -23,7 +23,9 @@ code_anchor: [backend/app/marketdata]
 
 ## 二、Port 接口定义（domain 层抽象）
 
-`marketdata/domain/ports.py` 现有 **15 个** `@runtime_checkable Protocol`。用例只依赖这些接口，装配由注册表 + 容器完成（`infrastructure/registry.py` / `container.py`）。
+`marketdata/domain/ports.py` 现有 **16 个** `@runtime_checkable Protocol`。用例只依赖这些接口，装配由注册表 + 容器完成（`infrastructure/registry.py` / `container.py`）。
+
+> `MinutePort` 原先定义在 `application/sync_extras.py` 里（只有采集用例用它），2026-11-23 加个股分时图时上移到 `domain/ports.py`：`api` 层的路由也要经用例读它，按分层「端口住 domain」归位。签名一字未改（`get_minute_bars(code, *, klt=5, count=240) -> list[MinuteBar]`），`EastmoneyAdapter` 仍自动满足协议。
 
 | Port | 方法 | 职责 |
 |---|---|---|
@@ -33,6 +35,7 @@ code_anchor: [backend/app/marketdata]
 | `RankingPort` | `get_ranking_page` / `get_ranking` | 全市场排行 |
 | `DepthPort` / `DepthBatchPort` | `get_depth` / `get_depths` | 五档盘口 |
 | `KlinePort` | `get_kline_daily` / `get_index_kline` / `get_index_kline_all` | 个股/指数 K 线 |
+| `MinutePort` | `get_minute_bars` | 个股分钟 K 线（分时图用 `klt=1`，落库 `klt=5`） |
 | `MarketSnapshotPort` | 三池 / 强势股 / 龙虎榜 / 板块资金流 / 成分 / 历史 | 盘面快照 |
 | `SyncRepository` | `upsert_*` / `replace_*` / `list_*` / `commit` | 采集落库 |
 | `NewsPort` | `get_news` | 资讯读模型 |
@@ -85,6 +88,18 @@ as_of / ingested_at / source
 hfq_open/high/low/close     后复权派生列（可空）
 ```
 > `adjust` 参数：`qfq` 前复权 / `none` 不复权。日线主存不复权原价，见 `trading-rules-reference.md`。
+
+### MinuteBar（分时）
+```
+bar_time      datetime      带 +08:00 的 K 线结束时刻（09:31 这根覆盖 09:30:00–09:31:00）
+open/high/low/close  Decimal(10,3)
+volume        int           成交量（股，东财原始单位是手，解析时 ×100）
+amount        Decimal(18,2) 可为 None
+klt           int           1=分时 5=5 分钟（落库口径）
+source / ingested_at
+```
+> 分时接口的 `klt=1` 是**上游固定**回 1 分钟线；`kline_minute` 表主存 `klt=5`，所以历史日读库返回的 `fact.klt` 是 5——如实透出，不硬改成 1 骗下游。
+> 东财分钟线接口没有 `end` 参数，只能拿「最近 count 根」，历史日补取只能覆盖近几个交易日（见 `get_minute.py` 的回退逻辑）。
 
 ### ZtStock（涨停池）
 ```

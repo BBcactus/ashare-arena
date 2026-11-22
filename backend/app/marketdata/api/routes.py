@@ -76,6 +76,13 @@ async def get_kline(
     return api_ok(result.to_dict())
 
 
+@router.get("/minute/{code}")
+async def get_minute(code: str, request: Request, trade_date: DateQuery = None):
+    """个股分时：当日实时（1 分钟线），历史读 `kline_minute`（5 分钟线）。"""
+    result = await _container(request).get_minute.execute(code, trade_date=trade_date)
+    return api_ok(result.to_dict())
+
+
 @router.get("/index/{index}/kline")
 async def get_index_kline(
     index: str,
