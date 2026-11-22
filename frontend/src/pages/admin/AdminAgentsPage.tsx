@@ -79,38 +79,52 @@ import {
   formatSignedAmount,
 } from "@/lib/format";
 import { formatBeijingTime } from "@/lib/time";
+import {
+  ACCESS_LEVEL_LABEL,
+  AGENT_STATUS_LABEL,
+  LIVENESS_LABEL,
+  PLAN_STATUS_LABEL,
+  RUN_STATE_LABEL,
+  WAKE_OUTCOME_LABEL,
+  formatOrigin,
+  labelOf,
+  type AgentStatus,
+  type Liveness,
+} from "@/lib/labels";
 
-const LIVENESS: Record<string, { label: string; variant: "default" | "secondary" | "outline" }> =
-  {
-    online: { label: "在线", variant: "default" },
-    idle: { label: "空闲", variant: "secondary" },
-    offline: { label: "离线", variant: "outline" },
-  };
-
-const LIFECYCLE: Record<string, { label: string; className: string }> = {
-  active: { label: "正常", className: "text-down" },
-  paused: { label: "暂停", className: "text-amber-600" },
-  disabled: { label: "停用", className: "text-destructive" },
+// 颜色/形态是展示细节，留在页面；中文名统一在 @/lib/labels。
+const LIVENESS_VARIANT: Record<Liveness, "default" | "secondary" | "outline"> = {
+  online: "default",
+  idle: "secondary",
+  offline: "outline",
 };
 
-function lifecycle(status: string) {
-  return LIFECYCLE[status] ?? { label: status, className: "" };
-}
+const LIFECYCLE_CLASS: Record<AgentStatus, string> = {
+  active: "text-down",
+  paused: "text-amber-600",
+  disabled: "text-destructive",
+};
 
 function StatusBadge({ value }: { value: string }) {
-  const meta = lifecycle(value);
   return (
-    <Badge variant="outline" className={`font-normal ${meta.className}`}>
-      {meta.label}
+    <Badge
+      variant="outline"
+      className={`font-normal ${LIFECYCLE_CLASS[value as AgentStatus] ?? ""}`}
+      title={value}
+    >
+      {labelOf(AGENT_STATUS_LABEL, value)}
     </Badge>
   );
 }
 
 function LivenessBadge({ value }: { value: string }) {
-  const meta = LIVENESS[value] ?? LIVENESS.offline;
   return (
-    <Badge variant={meta.variant} className="font-normal">
-      {meta.label}
+    <Badge
+      variant={LIVENESS_VARIANT[value as Liveness] ?? "outline"}
+      className="font-normal"
+      title={value}
+    >
+      {labelOf(LIVENESS_LABEL, value)}
     </Badge>
   );
 }
@@ -630,15 +644,20 @@ function RunsTab({ agentId }: { agentId: number }) {
               <TableCell className="text-muted-foreground">
                 {formatBeijingTime(run.started_at)}
               </TableCell>
-              <TableCell>{run.state}</TableCell>
-              <TableCell>{run.outcome ?? "—"}</TableCell>
-              <TableCell className="text-muted-foreground">{run.origin || "—"}</TableCell>
+              <TableCell title={run.state}>{labelOf(RUN_STATE_LABEL, run.state)}</TableCell>
+              <TableCell title={run.outcome ?? undefined}>
+                {run.outcome ? labelOf(WAKE_OUTCOME_LABEL, run.outcome) : "—"}
+              </TableCell>
+              <TableCell className="text-muted-foreground" title={run.origin}>
+                {formatOrigin(run.origin)}
+              </TableCell>
               <TableCell>
                 <Badge
                   variant={run.access === "full" ? "default" : "secondary"}
                   className="font-normal"
+                  title={run.access}
                 >
-                  {run.access}
+                  {labelOf(ACCESS_LEVEL_LABEL, run.access)}
                 </Badge>
               </TableCell>
               <TableCell className="text-right tabular-nums">{run.token_used}</TableCell>
@@ -715,8 +734,8 @@ function MemoryTab({ agentId }: { agentId: number }) {
               <li key={plan.plan_id} className="rounded-md border p-2">
                 <div className="flex items-baseline justify-between gap-2">
                   <span>{plan.thesis}</span>
-                  <Badge variant="outline" className="font-normal">
-                    {plan.status}
+                  <Badge variant="outline" className="font-normal" title={plan.status}>
+                    {labelOf(PLAN_STATUS_LABEL, plan.status)}
                   </Badge>
                 </div>
                 <div className="mt-1 text-xs text-muted-foreground">

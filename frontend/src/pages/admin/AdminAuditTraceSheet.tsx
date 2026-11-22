@@ -21,6 +21,8 @@ import {
 import {
   AUDIT_ACTOR_LABEL,
   AUDIT_RESULT_LABEL,
+  AUDIT_SUBJECT_LABEL,
+  EVENT_SUBJECT_LABEL,
   SEVERITY_LABEL,
   labelOf,
 } from "@/lib/labels";
@@ -163,8 +165,11 @@ function TimelineRow({ entry }: { entry: TimelineEntry }) {
             <span className="text-sm font-medium" title={entry.event.type}>
               {entry.event.type_label ?? entry.event.type}
             </span>
-            <span className="text-xs text-muted-foreground">
-              {subjectOf(entry.event.subject_type, entry.event.subject_id)}
+            <span
+              className="text-xs text-muted-foreground"
+              title={`${entry.event.subject_type} #${entry.event.subject_id}`}
+            >
+              {eventSubjectOf(entry.event.subject_type, entry.event.subject_id)}
             </span>
             <Badge variant="outline" className="text-[10px]">
               {labelOf(SEVERITY_LABEL, String(entry.event.severity))}
@@ -174,7 +179,9 @@ function TimelineRow({ entry }: { entry: TimelineEntry }) {
       </div>
       {entry.kind === "audit" ? (
         <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-[11px] text-muted-foreground">
-          <span>{subjectOf(entry.row.subject_type, entry.row.subject_id)}</span>
+          <span title={`${entry.row.subject_type} #${entry.row.subject_id}`}>
+            {auditSubjectOf(entry.row.subject_type, entry.row.subject_id)}
+          </span>
           {entry.row.client_ip || entry.row.user_agent ? (
             <span
               className="max-w-full truncate"
@@ -210,9 +217,20 @@ function ResultBadge({ result }: { result: string }) {
   );
 }
 
-function subjectOf(type: string | null, id: string | null): string {
+/**
+ * 审计与事件的对象类型是**两套值域**（`audit_log.subject_type` vs `event.subject_type`），
+ * 各查各的表，别合成一个函数——事件侧的「个股/板块/大盘」在审计抄本里不存在。
+ */
+function auditSubjectOf(type: string | null, id: string | null): string {
   if (!type) return "—";
-  return id ? `${type} #${id}` : type;
+  const label = labelOf(AUDIT_SUBJECT_LABEL, type);
+  return id ? `${label} #${id}` : label;
+}
+
+function eventSubjectOf(type: string | null, id: string | null): string {
+  if (!type) return "—";
+  const label = labelOf(EVENT_SUBJECT_LABEL, type);
+  return id ? `${label} #${id}` : label;
 }
 
 function timeOf(iso: string | null): number {

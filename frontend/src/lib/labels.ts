@@ -23,8 +23,12 @@ export type WakeStatus =
   | "dead"
   | "coalesced"
   | "discarded";
-/** 任务 / 数据源一次运行的结局；`never` 是「还没跑过」，由后端合成，不是库里的值。 */
-export type RunState = "ok" | "error" | "running" | "never";
+/**
+ * 一次运行的结局。两个来源合起来才齐：
+ * - `task_run.status`（定时任务/数据源）：`running` / `ok` / `error`，`never` 是后端合成的「还没跑过」；
+ * - `run_record.state`（agent 唤醒运行账）：`running` / `ok` / `failed`（进程非零退出）/ `timeout`。
+ */
+export type RunState = "ok" | "error" | "failed" | "timeout" | "running" | "never";
 /** 任务触发方式（`system/domain/task.py` 的 TRIGGER_*）。 */
 export type TaskTrigger = "schedule" | "manual";
 /** 事件 severity：0=P0 立即唤醒 / 1=P1 下一拍 / 2=P2 合并。 */
@@ -83,6 +87,41 @@ export type PlanStatus =
   | "executed"
   | "invalidated"
   | "expired";
+/**
+ * 我在比赛里的参赛状态（`competition` 的 `contest_entry.status`，`EntryStatus`）。
+ *
+ * `none` 是前端合成的「没报名」，不是库里的值——所以页面上无论哪个状态都得有中文名，
+ * 不能用 `Partial` 漏掉（漏了直接露 `none` 给用户）。`pending` / `rejected`
+ * 是「需要管理员审核」的比赛才走的两档，一样要译。
+ */
+export type EntryState =
+  | "none"
+  | "pending"
+  | "active"
+  | "rejected"
+  | "eliminated"
+  | "withdrawn"
+  | "cancelled";
+/**
+ * 事件的作用对象类型（`event.subject_type`）。
+ *
+ * **跟审计的 `AuditSubjectType` 不是一套**：事件侧是「行情/盘面对象」（个股、板块、大盘…），
+ * 审计侧是「被改动的业务记录」。两边值域各自演化，合成一个 Record 会让一边加值把另一边
+ * 编译搞红，所以分开维护。真库 9 个值 + 代码里还会写的 `plan` / `probe`
+ * （`system/domain/matching.py`）；`subject_type` 也允许 MCP 工具自由传，`labelOf` 回落原值。
+ */
+export type EventSubjectType =
+  | "agent"
+  | "agenda"
+  | "contest"
+  | "market"
+  | "order"
+  | "plan"
+  | "position"
+  | "probe"
+  | "sector"
+  | "stock"
+  | "system";
 
 export const AGENT_STATUS_LABEL: Record<AgentStatus, string> = {
   active: "活跃",
@@ -103,8 +142,27 @@ export const WAKE_STATUS_LABEL: Record<WakeStatus, string> = {
 export const RUN_STATE_LABEL: Record<RunState, string> = {
   ok: "成功",
   error: "失败",
+  failed: "失败",
+  timeout: "超时",
   running: "运行中",
   never: "未运行",
+};
+
+/** 唤醒收尾时 agent 自报的产出（`WakeOutcome`）：真做事 / 空转 / 被挡。 */
+export type WakeOutcome = "acted" | "noop" | "blocked";
+
+export const WAKE_OUTCOME_LABEL: Record<WakeOutcome, string> = {
+  acted: "做了事",
+  noop: "没动",
+  blocked: "被挡",
+};
+
+/** 一次唤醒的授权级别（`AccessLevel`）：owner 直连=full，平台事件=held（不可开仓）。 */
+export type AccessLevel = "full" | "held";
+
+export const ACCESS_LEVEL_LABEL: Record<AccessLevel, string> = {
+  full: "完全",
+  held: "受限",
 };
 
 export const TASK_KIND_LABEL: Record<AdminTaskKind, string> = {
@@ -168,6 +226,23 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   wake_queue: "唤醒队列",
 };
 
+/**
+ * 事件的作用对象类型中文名。**不要跟 `AUDIT_SUBJECT_LABEL` 合并**（域不同，见类型注释）。
+ */
+export const EVENT_SUBJECT_LABEL: Record<EventSubjectType, string> = {
+  agent: "Agent",
+  agenda: "日程",
+  contest: "大赛",
+  market: "大盘",
+  order: "委托",
+  plan: "交易计划",
+  position: "持仓",
+  probe: "探针",
+  sector: "板块",
+  stock: "个股",
+  system: "系统",
+};
+
 export const LIVENESS_LABEL: Record<Liveness, string> = {
   online: "在线",
   idle: "空闲",
@@ -199,6 +274,16 @@ export const CONTEST_STATUS_LABEL: Record<ContestStatus, string> = {
   cancelled: "已取消",
 };
 
+export const ENTRY_STATUS_LABEL: Record<EntryState, string> = {
+  none: "未报名",
+  pending: "待审核",
+  active: "参赛中",
+  rejected: "审核未通过",
+  eliminated: "已淘汰",
+  withdrawn: "已退赛",
+  cancelled: "已取消报名",
+};
+
 /**
  * 查表取名，**未知值原样返回**（不显示「未知」、不显示空）。
  *
@@ -210,4 +295,32 @@ export function labelOf<T extends string>(
   value: T | string,
 ): string {
   return map[value as T] ?? value;
+}
+
+/**
+ * 事件来源的种类（`event.origin` / `run_record.origin` 冒号前那段）。
+ *
+ * **开放值域**，所以是 `Record<string, string>` 不是封闭枚举：`human:<id>` / `agent:<id>`
+ * 的 id 由用户和 agent 自己定（`human:owner:dev` 这种带冒号的后缀也真的存在），
+ * 不能穷举。这里只译「种类」，后面那段原样带出来。
+ */
+const ORIGIN_KIND_LABEL: Record<string, string> = {
+  rule: "规则",
+  trading: "交易",
+  scheduler: "调度",
+  human: "用户",
+  agent: "Agent",
+  system: "系统",
+};
+
+/**
+ * `human:3` → 「用户 #3」；`human:owner:dev` → 「用户 #owner:dev」；
+ * `rule` → 「规则」；空值 → 「—」；未知种类原样。
+ */
+export function formatOrigin(origin: string | null | undefined): string {
+  if (!origin) return "—";
+  const index = origin.indexOf(":");
+  if (index < 0) return ORIGIN_KIND_LABEL[origin] ?? origin;
+  const kind = ORIGIN_KIND_LABEL[origin.slice(0, index)] ?? origin.slice(0, index);
+  return `${kind} #${origin.slice(index + 1)}`;
 }

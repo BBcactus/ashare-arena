@@ -32,14 +32,7 @@ import {
   useWithdrawContest,
 } from "@/lib/competition-queries";
 import { cn } from "@/lib/utils";
-
-type EntryState = "none" | "active" | "eliminated" | "withdrawn" | "cancelled";
-
-const ENTRY_BADGE: Partial<Record<EntryState, string>> = {
-  eliminated: "已淘汰",
-  withdrawn: "已退赛",
-  cancelled: "已取消报名",
-};
+import { ENTRY_STATUS_LABEL, labelOf, type EntryState } from "@/lib/labels";
 
 export function ArenaPage() {
   const me = useAgentMe();
@@ -101,7 +94,9 @@ export function ArenaPage() {
       );
     }
     return (
-      <Badge variant="outline">{ENTRY_BADGE[status] ?? status}</Badge>
+      <Badge variant="outline" title={status}>
+        {labelOf(ENTRY_STATUS_LABEL, status)}
+      </Badge>
     );
   })();
 

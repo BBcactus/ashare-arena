@@ -43,6 +43,7 @@ import {
   type AdminAccount,
 } from "@/lib/admin-api";
 import { formatAmount } from "@/lib/format";
+import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 
 type Filter = "all" | "personal" | "contest" | "archived";
@@ -496,7 +497,7 @@ function BindButton({
             >
               {agent.name}
               <span className="ml-1 text-[11px] text-muted-foreground">
-                #{agent.agent_id} · {agent.status}
+                #{agent.agent_id} · {labelOf(AGENT_STATUS_LABEL, agent.status)}
               </span>
             </Button>
           ))}

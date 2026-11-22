@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：中文标签（二）— 收尾剩余裸枚举 + CSV 中文化（2026-11-23）
+
+- 断链（接着第一片）：`labels.ts` 建好之后，仍有页面**各自定义本地映射**（`AdminAgentsPage` 的 `lifecycle()` / `LIVENESS`、`AdminTasksPage` 的 `STATE_LABEL` / `TRIGGER_LABEL` / `KIND_LABEL`）或**直接渲染英文 code**（`{agent.status}`、`{run.state}`、`{row.origin}`、`ENTRY_BADGE[status] ?? status`）——同一个概念维护两份，改一处漏一处；审计/事件导出给 Excel 的表头还是 `actor_type` / `result`。
+- 删重复：`AdminAgentsPage` 的 `lifecycle()` 与 `LIVENESS` 两个本地常量删掉，中文名走 `AGENT_STATUS_LABEL` / `LIVENESS_LABEL` + `labelOf()`，**颜色/形态映射留在页面**（`LIFECYCLE_CLASS` / `LIVENESS_VARIANT`，展示细节不进 `labels.ts`）；`AdminTasksPage` 的 `KIND_LABEL` / `STATE_LABEL` / `TRIGGER_LABEL` 删掉，走 `TASK_KIND_LABEL` / `RUN_STATE_LABEL` / `TASK_TRIGGER_LABEL`。顺带发现本地 `LIFE_CYCLE.active` 叫「正常」而 `AGENT_STATUS_LABEL.active` 叫「活跃」——统一成「活跃」。
+- 接裸渲染：`AdminAccountsPage` 绑定列表的 agent 状态、`AdminAgentsPage` 运行账的 `state` / `outcome` / `access` / `origin` 与计划状态、`AdminEventsPage` 的 `subject_type` / `origin`、`AdminContestsPage` 的报名状态、`ArenaPage` 的参赛状态全部走 `labels.ts`，原始 code 一律落到 `title`。
+- 两个新值域：① `formatOrigin()` 解析 `origin`——冒号前是种类（`rule`/`trading`/`scheduler`/`human`/`agent`/`system`）译中文，冒号后原样带出，`human:3` → 「用户 #3」、`human:owner:dev` → 「用户 #owner:dev」、空值 → 「—」；**开放值域所以是函数不是 `Record`**。② `EVENT_SUBJECT_LABEL` + `EventSubjectType`：`event.subject_type`（个股/板块/持仓/委托/大盘/大赛/日程/系统/Agent + 代码里还会写的 `plan` / `probe`）**单独建表**，不与 `AUDIT_SUBJECT_LABEL` 合并——两域值域不同，合并会让一边加值时另一边编译红（错的耦合）。`AdminAuditTraceSheet` 的 `subjectOf()` 因此拆成 `auditSubjectOf()` / `eventSubjectOf()`。
+- 补全两个值域：`EntryState` 原来漏了 `pending` / `rejected`（后端 `EntryStatus` 有 6 个值，页面 `Partial<Record>` 只写了 3 个，`none` / `active` 直接露英文），`ENTRY_STATUS_LABEL` 建成完整 `Record<EntryState, string>`；`RunState` 原来只有 `ok|error|running|never`（任务侧），补 `failed` / `timeout`（`run_record.state` 侧的取值），另建 `WAKE_OUTCOME_LABEL`（acted/noop/blocked）与 `ACCESS_LEVEL_LABEL`（full/held）。
+- 后端 CSV 中文化（`system/api/admin_audit_routes.py`）：`CSV_HEADER` 全中文（编号/时间/操作者类型/操作者/动作/对象类型/对象/链路/结果/来源 IP/客户端/详情），`_export_values` 的 `actor_type` / `subject_type` / `result` 三列走 `shared/audit/actions.py` 新增的 `actor_type_label()` / `subject_type_label()` / `result_label()`（口径同 `action_label()`）；**JSONL 分支一个字没动**（机器读的格式不翻译）。列序不变，`test_admin_audit_export.py` 按位置的断言继续绿（它引用 `CSV_HEADER` 常量，没有硬编码英文表头）。
+- 测试：`test_labels_inventory.py` 从 7 条扩到 12 条——真库 `select distinct subject_type from event` 的每个值都要有中文名（连不上库 `pytest.skip`，本次带真库 URL 跑过）；`EntryState` 与 `ENTRY_STATUS_LABEL` 键集相等（防 `Partial` 复发）；`formatOrigin()` 四种形态**真的跑前端实现**（`node --input-type=module` 直接 import `labels.ts`，不抄逻辑；没装 node 或跑不动就 skip）；CSV 表头无英文列名；`actor_type` / `result` 闭集映射覆盖全集且名字非空。
+- 取舍：① 不引 i18n 库；② `labels.ts` 里封闭枚举一律 `Record<Union, string>`，只有 `ORIGIN_KIND_LABEL` 是 `Record<string, string>`（开放值域的唯一例外，由 `formatOrigin()` 兜底）；③ 两个 subject_type 域分开维护，重复几行值不如耦合错。
+- 验证：`pytest tests -q` **1384 passed, 4 skipped**；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261206_run_heartbeat`（无新迁移）；`check_docs.py` 0 error 0 warning；`npm run build` 通过；`npx tsc -b --noEmit` 干净。
+
 ### ✅ 已落地：唤醒存活判定 — 用 listener 心跳代替盲定时器（2026-12-06）
 
 - 断链：原来「agent 卡死」的判据是**纯时间**的——`run_record.started_at` 超过 30 分钟没人调 `wake.done` 就由 `ReapTimeouts` 代关。平台分不清「还在跑」和「已经死了」，只能用时间赌：真跑 40 分钟的长任务被误杀；真死的要等 30 分钟才发现；`POST /wakes/reap` 的手动 `timeout_seconds` 默认 **300**（5 分钟）而调度侧 1800，差 6 倍——管理员点一下就会把只跑了 5 分钟的活 agent 判超时并**重新投递**，等于让它收重复唤醒。

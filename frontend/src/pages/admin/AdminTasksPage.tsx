@@ -33,29 +33,16 @@ import {
   resumeAdminTask,
   runAdminTask,
   type AdminTask,
-  type AdminTaskKind,
   type AdminTaskLastRun,
   type AdminTaskRunRow,
 } from "@/lib/admin-api";
 import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
-
-const KIND_LABEL: Record<AdminTaskKind, string> = {
-  daily: "每日",
-  interval: "节律",
-  matcher: "撮合",
-};
-
-const STATE_LABEL: Record<string, string> = {
-  ok: "成功",
-  error: "失败",
-  running: "运行中",
-  never: "未运行",
-};
-
-const TRIGGER_LABEL: Record<string, string> = {
-  schedule: "定时",
-  manual: "手动",
-};
+import {
+  RUN_STATE_LABEL,
+  TASK_KIND_LABEL,
+  TASK_TRIGGER_LABEL,
+  labelOf,
+} from "@/lib/labels";
 
 type Pending = { action: "run" | "pause" | "resume"; task: AdminTask };
 
@@ -102,8 +89,12 @@ function lastRunCell(last: AdminTaskLastRun | null) {
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center gap-1.5">
-        <Badge variant={stateVariant(state)} className="text-[10px] font-normal">
-          {STATE_LABEL[state] ?? state}
+        <Badge
+          variant={stateVariant(state)}
+          className="text-[10px] font-normal"
+          title={state}
+        >
+          {labelOf(RUN_STATE_LABEL, state)}
         </Badge>
         <span className="text-[11px] tabular-nums text-muted-foreground">
           {formatDuration(last.duration_ms)}
@@ -277,8 +268,9 @@ export function AdminTasksPage() {
                           <Badge
                             variant="outline"
                             className="text-[10px] font-normal"
+                            title={task.kind}
                           >
-                            {KIND_LABEL[task.kind]}
+                            {labelOf(TASK_KIND_LABEL, task.kind)}
                           </Badge>
                           {task.enabled ? null : (
                             <Badge
@@ -421,15 +413,19 @@ export function AdminTasksPage() {
                         <TableCell className="font-mono text-xs">
                           {row.task_name}
                         </TableCell>
-                        <TableCell className="text-xs text-muted-foreground">
-                          {TRIGGER_LABEL[row.trigger] ?? row.trigger}
+                        <TableCell
+                          className="text-xs text-muted-foreground"
+                          title={row.trigger}
+                        >
+                          {labelOf(TASK_TRIGGER_LABEL, row.trigger)}
                         </TableCell>
                         <TableCell>
                           <Badge
                             variant={stateVariant(row.status)}
                             className="text-[10px] font-normal"
+                            title={row.status}
                           >
-                            {STATE_LABEL[row.status] ?? row.status}
+                            {labelOf(RUN_STATE_LABEL, row.status)}
                           </Badge>
                         </TableCell>
                         <TableCell className="text-xs tabular-nums text-muted-foreground">

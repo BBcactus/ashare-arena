@@ -1,10 +1,12 @@
-"""审计动作的中文名（唯一事实来源）。
+"""审计列的给人看的名字（唯一事实来源）。
 
 `audit_log.action` 是机器码（`admin.agent.update`），界面和 CSV 导出必须给人话。
 这里是**唯一**一份 code → 中文的映射：
 
 - 后台审计页 / trace 时间线的「动作」列；
 - CSV 导出（`admin_audit_routes._export_values`）——JSONL 保持原样，那是给机器读的。
+  同口径也管 `actor_type`（操作者类型）/ `result`（结果）/ `subject_type`（对象类型）三列，
+  见文件末尾的 `actor_type_label()` / `result_label()` / `subject_type_label()`。
 
 两类来源都要覆盖，靠 `backend/tests/test_labels_inventory.py` 兜着：
 
@@ -129,3 +131,66 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
 def action_label(action: str) -> str:
     """取动作中文名；没登记的 code 原样返回（看得见新动作，比显示成空好排查）。"""
     return AUDIT_ACTION_LABELS.get(action, action)
+
+
+# 审计其余三列的中文名。口径同 `action`：CSV 给人看的列译中文，JSONL 保持机器码。
+# 取值与前端 `frontend/src/lib/labels.ts` 的 AUDIT_ACTOR_LABEL / AUDIT_RESULT_LABEL /
+# AUDIT_SUBJECT_LABEL 一一对应，改一处记得改另一处（两边都有测试兜着键集）。
+AUDIT_ACTOR_TYPE_LABELS: dict[str, str] = {
+    "owner": "用户",
+    "agent": "Agent",
+    "system": "系统",
+    "admin": "管理员",
+}
+
+AUDIT_RESULT_LABELS: dict[str, str] = {
+    "success": "成功",
+    "rejected": "被拒",
+    "failed": "失败",
+}
+
+AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
+    "account": "账户",
+    "admin_session": "管理员会话",
+    "admin_user": "管理员账号",
+    "agenda": "议程",
+    "agent": "Agent",
+    "agent_conversation": "Agent 对话",
+    "apikey": "API Key",
+    "binding": "账户绑定",
+    "breaker": "熔断器",
+    "chat_message": "聊天消息",
+    "config": "配置",
+    "contest": "比赛",
+    "contest_entry": "报名记录",
+    "datasource_endpoint": "数据源端点",
+    "event": "事件",
+    "note": "笔记",
+    "order": "订单",
+    "plan": "交易计划",
+    "playbook": "打法",
+    "principal": "资金主体",
+    "role": "角色",
+    "stock": "股票",
+    "system": "系统",
+    "task": "定时任务",
+    "user": "用户",
+    "user_account": "用户账号",
+    "wake_queue": "唤醒队列",
+    "watch_item": "自选",
+}
+
+
+def actor_type_label(actor_type: str) -> str:
+    """`owner` → 「用户」。`actor_type` 是闭集（`ACTOR_TYPES`），留兜底防历史脏数据。"""
+    return AUDIT_ACTOR_TYPE_LABELS.get(actor_type, actor_type)
+
+
+def result_label(result: str) -> str:
+    """`success` → 「成功」。同上，闭集 + 兜底。"""
+    return AUDIT_RESULT_LABELS.get(result, result)
+
+
+def subject_type_label(subject_type: str) -> str:
+    """`order` → 「订单」。`subject_type` 允许 MCP 工具自由传，没登记的原样返回。"""
+    return AUDIT_SUBJECT_TYPE_LABELS.get(subject_type, subject_type)

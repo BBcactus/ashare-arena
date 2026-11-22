@@ -76,8 +76,10 @@ import {
 } from "@/lib/event-catalog";
 import {
   AGENT_STATUS_LABEL,
+  EVENT_SUBJECT_LABEL,
   SEVERITY_LABEL,
   WAKE_STATUS_LABEL,
+  formatOrigin,
   labelOf,
 } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
@@ -321,11 +323,14 @@ function EventsTab({
                       <TableCell>
                         <SeverityBadge severity={row.severity} />
                       </TableCell>
-                      <TableCell className="text-sm text-muted-foreground">
-                        {row.subject_type} #{row.subject_id}
+                      <TableCell
+                        className="text-sm text-muted-foreground"
+                        title={`${row.subject_type} #${row.subject_id}`}
+                      >
+                        {labelOf(EVENT_SUBJECT_LABEL, row.subject_type)} #{row.subject_id}
                       </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {row.origin}
+                      <TableCell className="text-xs text-muted-foreground" title={row.origin}>
+                        {formatOrigin(row.origin)}
                       </TableCell>
                       <TableCell>
                         <DeliveryBadges delivery={row.delivery} />
@@ -593,9 +598,13 @@ function DeadLettersTab() {
                     <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
                       {row.event.type}
                     </span>
-                    <span className="text-muted-foreground">
+                    <span
+                      className="text-muted-foreground"
+                      title={`${row.event.subject_type} #${row.event.subject_id}`}
+                    >
                       {" "}
-                      · {row.event.subject_type} #{row.event.subject_id}
+                      · {labelOf(EVENT_SUBJECT_LABEL, row.event.subject_type)} #
+                      {row.event.subject_id}
                     </span>
                   </TableCell>
                   <TableCell>

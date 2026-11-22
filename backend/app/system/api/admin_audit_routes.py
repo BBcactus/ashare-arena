@@ -28,7 +28,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.api.admin_deps import require_admin
 from app.identity.domain.admin import AdminPrincipal
-from app.shared.audit.actions import action_label
+from app.shared.audit.actions import (
+    action_label,
+    actor_type_label,
+    result_label,
+    subject_type_label,
+)
 from app.shared.audit.store import (
     count_audit,
     iter_audit_rows,
@@ -66,19 +71,21 @@ TRACE_EVENT_LIMIT = 200
 
 EXPORT_FORMATS = frozenset({"csv", "jsonl"})
 EXPORT_ROW_LIMIT = 50_000
+# CSV 是给 Excel 看的，表头和内容都中文；JSONL 保持机器码（同 `action` 列的口径）。
+# 列序不能动：`tests/test_admin_audit_export.py` 按位置断言（时间在 [1]、动作在 [4]…）。
 CSV_HEADER: tuple[str, ...] = (
-    "id",
-    "created_at",
-    "actor_type",
-    "actor_id",
-    "action",
-    "subject_type",
-    "subject_id",
-    "trace_id",
-    "result",
-    "client_ip",
-    "user_agent",
-    "detail",
+    "编号",
+    "时间",
+    "操作者类型",
+    "操作者",
+    "动作",
+    "对象类型",
+    "对象",
+    "链路",
+    "结果",
+    "来源 IP",
+    "客户端",
+    "详情",
 )
 
 # OWASP：`= + - @` 开头的单元格会被 Excel/Sheets 当公式执行。审计里有大量用户可控字段
@@ -359,14 +366,14 @@ def _export_values(row: dict[str, Any]) -> list[Any]:
     return [
         row["id"],
         _beijing_iso(row["created_at"]),
-        row["actor_type"],
+        actor_type_label(row["actor_type"]),
         row["actor_id"],
-        # CSV 是给人用 Excel 看的，动作列出中文；JSONL 保持原始 code（机器读）
+        # CSV 是给人用 Excel 看的，枚举列出中文；JSONL 保持原始 code（机器读）
         action_label(row["action"]),
-        row["subject_type"],
+        subject_type_label(row["subject_type"]),
         row["subject_id"],
         row["trace_id"],
-        row["result"],
+        result_label(row["result"]),
         row["client_ip"],
         row["user_agent"],
         json.dumps(row["detail"], ensure_ascii=False),

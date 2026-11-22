@@ -51,6 +51,7 @@ import type {
 } from "@/lib/competition-types";
 import type { ContestParams } from "@/lib/competition-types";
 import { formatAmount } from "@/lib/format";
+import { ENTRY_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -458,7 +459,9 @@ function EntriesCard({ contestId }: { contestId: number }) {
                   <TableCell>#{entry.agent_id}</TableCell>
                   <TableCell>{entry.account_id ?? "—"}</TableCell>
                   <TableCell>
-                    <Badge variant="outline">{entry.status}</Badge>
+                    <Badge variant="outline" title={entry.status}>
+                      {labelOf(ENTRY_STATUS_LABEL, entry.status)}
+                    </Badge>
                   </TableCell>
                   <TableCell className="text-muted-foreground">
                     {formatBeijingTime(entry.joined_at, { date: true })}

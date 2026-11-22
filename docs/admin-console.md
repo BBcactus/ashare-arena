@@ -292,6 +292,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - **trace 视图的上限与 404 口径**：审计最多 500 条、事件最多 200 条，超了 `summary.truncated=true` 而不是静默截断；`audit` 为空才 404 `audit.trace_not_found`，`events` 为空是正常情况（不是每条审计都有对应事件），回 200 且 `event_count=0`。事件查询走 `event.trace_id`（本片给该列补了 `ix_event_trace_id`）。
 - **导出为什么是同步流式而不是异步任务**：异步导出要引入「任务表 + worker + 结果存储 + 下载链接」，是另一个子系统；审计表在本项目规模下（落地时真库 850 行）同步流式足够，50 000 行硬上限把内存与耗时都框住了。
 - **CSV 注入防护**：单元格以 `=` `+` `-` `@` 开头时前面加 `'`（OWASP 建议）——`actor_id` 与 `detail` 里有用户可控字段，导出的 CSV 被 Excel 打开会执行公式。CSV 带 UTF-8 BOM、`detail` 用 `json.dumps(ensure_ascii=False)` 塞一格（`csv` 模块负责引号转义）；`created_at` 一律北京时间 ISO（`Asia/Shanghai`）。
+- **CSV 中文、JSONL 原样**：CSV 是给人用 Excel 看的，表头（编号/时间/操作者类型/操作者/动作/对象类型/对象/链路/结果/来源 IP/客户端/详情）与 `actor_type`/`action`/`subject_type`/`result` 四列都译成中文，映射在 `shared/audit/actions.py`（`action_label()` / `actor_type_label()` / `result_label()` / `subject_type_label()`）；JSONL 是给机器读的，一个 code 都不译，两者靠 `test_labels_inventory.py` + `test_admin_audit_export.py` 兜着。
 - **来源 IP/UA 的信任边界**：`X-Forwarded-For` 只在 `TRUST_PROXY_HEADERS=true` 时才取最左一项，默认 `false`（否则任何客户端都能自报 IP 冒充别人）。没有请求上下文的审计（定时任务、事件重放、测试）两列为 `NULL`——`record()` 从 contextvar 兜底取，取不到不报错。
 - **过滤值是枚举**：`actor_type` ∈ owner/agent/system/admin、`result` ∈ success/rejected/failed，非法值回 **400** `audit.invalid_filter`（不给 200 空列表——拼错一个字母就悄悄查空，是审计查询最坏的失败模式）；`since`/`until` 收 ISO 时间，不带时区按上海墙上时间换算成 UTC。
 - 前端改任一过滤条件自动回到第 1 页；行点击/再点收起详情面板；trace_id 点开抽屉（不新开路由），导出按钮按当前检索条件下载，无 `audit:log:export` 的角色不显示该按钮。
@@ -512,7 +513,7 @@ admin_session(
 | 危险操作 | `AlertDialog` 二次确认 + reason 输入，按钮文案带后果（「确认结算，不可逆」） |
 | 主题 | 中性色（zinc/slate），**不套用涨红跌绿** |
 | 三态 | 加载骨架 / 空态 / 错误态，与 C 端一致 |
-| 中文名 | **界面上出现的每个 code 都要有中文名**（事件类型 / 审计动作 / 通知 kind / 权限点 / 各种 status），原始 code 以小字或 `title` 保留——排查要 `grep` 日志，只看中文对不上。中文名的唯一事实来源：后端定义的 code 落在后端（`catalog.py` 的 `EVENT_LABELS`、`shared/audit/actions.py` 的 `AUDIT_ACTION_LABELS`、`notification/domain/models.py` 的 `NOTIFICATION_KIND_LABELS`、`identity/domain/permissions.py` 的 `PERMISSION_LABELS`），由 API 以 `*_label` 字段带出；纯前端枚举落 `frontend/src/lib/labels.ts`，一律 `Record<Union, string>`（漏一个状态编译就红）。不引 i18n 库——单语言项目，一个常量字典就够 |
+| 中文名 | **界面上出现的每个 code 都要有中文名**（事件类型 / 审计动作 / 通知 kind / 权限点 / 各种 status），原始 code 以小字或 `title` 保留——排查要 `grep` 日志，只看中文对不上。中文名的唯一事实来源：后端定义的 code 落在后端（`catalog.py` 的 `EVENT_LABELS`、`shared/audit/actions.py` 的 `AUDIT_ACTION_LABELS`、`notification/domain/models.py` 的 `NOTIFICATION_KIND_LABELS`、`identity/domain/permissions.py` 的 `PERMISSION_LABELS`），由 API 以 `*_label` 字段带出；纯前端枚举落 `frontend/src/lib/labels.ts`，一律 `Record<Union, string>`（漏一个状态编译就红）。**开放值域**（如 `origin` 的 `rule` / `human:3` / `human:owner:dev`）用解析函数 `formatOrigin()` 而不是枚举表——id 由用户和 agent 自己定，穷举不了。**不同域的同名字段分开建表**：`event.subject_type`（个股/板块/大盘…）与 `audit_log.subject_type`（账户/订单/报名记录…）值域不同，合成一张表会让一边加值时另一边编译红。不引 i18n 库——单语言项目，一个常量字典就够 |
 
 ## 七、安全与审计铁律
 
