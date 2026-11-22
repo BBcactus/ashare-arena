@@ -30,6 +30,7 @@ from app.shared.events.domain.catalog import (
     match_type,
     severity_of,
 )
+from app.shared.events.domain.liveness import RUN_HARD_CAP_SECONDS
 from app.shared.events.domain.models import (
     AccessLevel,
     EventRecord,
@@ -305,11 +306,18 @@ class FakeStore:
             ended_at=ended_at or self._now,
         )
 
-    async def list_running_runs(self, *, older_than: datetime) -> list[RunRecord]:
+    async def list_reapable_runs(
+        self,
+        *,
+        now: datetime,
+        grace_before: datetime,
+        hard_cap_before: datetime,
+    ) -> list[RunRecord]:
+        """与 `SqlEventStore` 同判据；本假存储没有 listener channel = 老 listener。"""
         return [
             r
             for r in self.runs.values()
-            if r.state == RunState.RUNNING.value and r.started_at <= older_than
+            if r.state == RunState.RUNNING.value and r.started_at < hard_cap_before
         ]
 
     async def get_run_by_session(self, session_id: str) -> RunRecord | None:
@@ -660,13 +668,21 @@ async def test_fail_wake_backs_off_then_goes_dead() -> None:
 
 
 async def test_reap_timeouts_closes_stale_runs_and_requeues() -> None:
-    """超时只代关 run；唤醒按退避回队（不走 dead）——见 test_wake_timeout_retry.py。"""
+    """超时只代关 run；唤醒按退避回队（不走 dead）——见 test_wake_timeout_retry.py。
+
+    这个假存储没有 listener channel，按老 listener 走 6 小时硬上限。
+    """
     store = FakeStore()
     wake = await _queued(store)
     (_, run) = (await ClaimWakes(store).execute(now=NOW))[0]
 
-    assert await ReapTimeouts(store).execute(now=NOW + timedelta(seconds=1799)) == []
-    moment = NOW + timedelta(seconds=1801)
+    assert (
+        await ReapTimeouts(store).execute(
+            now=NOW + timedelta(seconds=RUN_HARD_CAP_SECONDS - 1)
+        )
+        == []
+    )
+    moment = NOW + timedelta(seconds=RUN_HARD_CAP_SECONDS + 1)
     reaped = await ReapTimeouts(store).execute(now=moment)
     assert [r.id for r in reaped] == [run.id]
     assert store.runs[run.id].state == RunState.TIMEOUT.value

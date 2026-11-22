@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 from urllib.parse import quote
 
@@ -149,11 +149,12 @@ class ArenaClient:
         response.raise_for_status()
         return self._unwrap(response.json())
 
-    async def heartbeat(self) -> dict | None:
+    async def heartbeat(self, active_runs: Sequence[int] = ()) -> dict | None:
         """打一次在线心跳（失败静默：在线只是观测，不影响干活）。
 
         顺带自报版本与能力：用户在「我的 agent」上就能看到跑的是哪一版、缺哪些功能，
-        不用登到机器上翻日志。
+        不用登到机器上翻日志。`active_runs` 是本机正在跑的 `run_id`，服务端据此
+        给 run 打存活时间戳——不传（`--once` 自检）就当没有在跑的。
         """
         from app.agent.listener import CAPABILITIES, __version__
 
@@ -164,6 +165,7 @@ class ArenaClient:
                     "endpoint": self.base_url,
                     "version": __version__,
                     "capabilities": list(CAPABILITIES),
+                    "active_runs": sorted(active_runs),
                 },
             )
         except Exception:  # noqa: BLE001 - 心跳失败不该打断唤醒循环

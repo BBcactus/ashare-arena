@@ -12,6 +12,20 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：唤醒存活判定 — 用 listener 心跳代替盲定时器（2026-12-06）
+
+- 断链：原来「agent 卡死」的判据是**纯时间**的——`run_record.started_at` 超过 30 分钟没人调 `wake.done` 就由 `ReapTimeouts` 代关。平台分不清「还在跑」和「已经死了」，只能用时间赌：真跑 40 分钟的长任务被误杀；真死的要等 30 分钟才发现；`POST /wakes/reap` 的手动 `timeout_seconds` 默认 **300**（5 分钟）而调度侧 1800，差 6 倍——管理员点一下就会把只跑了 5 分钟的活 agent 判超时并**重新投递**，等于让它收重复唤醒。
+- 一条判据取代一个定时器：listener 每 30 秒都在心跳，**信息就在它手里，只是没告诉平台「我在跑哪个 run」**。心跳 body 加 `active_runs`，服务端给这些 run 打 `run_record.last_heartbeat_at`，reaper 收「`last_heartbeat_at` 早于 90 秒」的 run。**一条判据覆盖三种情况**：①run 真的在跑 → 心跳持续报这个 `run_id` → 跑多久都不收；②listener 死了 → 心跳停了 → 自然过期 → 90 秒后收；③CLI 退了但回调丢了 → 心跳在、只是不报这个 `run_id` → 同样过期 → 90 秒后收。不需要单独判 `bridge_channel.last_seen_at`——listener 死了心跳自然停，少一个条件就少一处能写错的地方。
+- 30 分钟定时器**降级为 6 小时硬上限**（`RUN_HARD_CAP_SECONDS`），只防「listener 活着但一直不报这个 run」的极端情况；不能删，删了就少一层保险。老 listener 兼容靠能力标记 `capabilities @> '["run_liveness"]'` 分流：没这条的通道只走硬上限，行为与改造前一致，**升级服务端不会把老 listener 的 run 90 秒杀掉**。
+- 迁移 `20261206_run_heartbeat`：`run_record.last_heartbeat_at timestamptz`；存量 running 行补成 `started_at`（否则升级瞬间全部落进硬上限）；部分索引 `ix_run_record_running_heartbeat ON run_record (last_heartbeat_at) WHERE state = 'running'`（reaper 只查 running 行，全表索引是浪费）。
+- 收尸口径一个字没改：仍走 `_retry_or_dead`（5s/30s/2min 退避），run 仍记 `TIMEOUT` 不记 `FAILED`。本片只换「谁该被收」，不换「收了之后怎么办」。
+- 服务端：`EventStorePort.list_running_runs` → `list_reapable_runs(*, now, grace_before, hard_cap_before)`；新增 `RunHeartbeatPort` + `SqlRunHeartbeat`（`agent_id` 防越权 / `state == "running"` 防给已收尾行打时间戳 / `id.in_()` 本体，三个条件一个都不能少）；`POST /agent/heartbeat` 与 `touch_runs` 在**同一个事务**里（拆开会有一半成功一半失败的窗口），响应加 `touched_runs`。
+- **LATERAL 而不是普通 JOIN**：`bridge_channel` 的 `(agent_id, kind)` 没有唯一约束（`agent-listener.md` §15.1 记过并发首次心跳插出重复行），普通 JOIN 会让一个 run 变成多行、reaper 重复处理同一个 run；取 `ORDER BY id DESC LIMIT 1` 才是对的。心跳判据写成 `coalesce(last_heartbeat_at, started_at) < grace_before`：认领后还没打上第一次心跳就死掉的 listener 列是 NULL，直接比较会让这个 run 一直等到 6 小时硬上限。
+- `POST /wakes/reap` 的 `timeout_seconds` 默认从 `300` 改成 `None`：不传 = 按真实存活判断（**这是默认，也是正确行为**），传了 = 强制按时间收（运维手段）。这就是上一条遗留的修法。
+- 自检：`event_stream` 探针加 `stale_runs`（当前判据下该收的 run 数）与 warn 条件——**不能再按 30 分钟**，否则一个正常跑 40 分钟的 run 会一直报 warn。判据常量下沉到 `shared/events/domain/liveness.py`，让 `ReapTimeouts` 与自检探针共用一份，避免两处魔数漂移（infrastructure 不能反向依赖 application）。
+- 测试：新增 `backend/tests/test_run_liveness.py`——活着不杀 / listener 死了收 / 回调丢了收 / 没打上第一次心跳的按 `started_at` 算 / 老 listener 走硬上限 / 硬上限永远赢 / 越权返回 0 / 已收尾行不被打时间戳 / 空列表 no-op，另加两条 SQL 形状断言（LATERAL、能力标记、`coalesce`、`started_at <` 不能被顺手删掉还全绿）。既有 `test_wake_timeout_retry.py` 9 条与 `test_event_hub.py` 全部继续绿（两个 `FakeStore` 补 `list_reapable_runs`，默认 `capabilities` 为空 = 老 listener，阈值改到 6 小时）。
+- 验证：`pytest tests -q` **1376 passed**；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261206_run_heartbeat`；`check_docs.py` 0 error 0 warning；`npm run build` 通过。
+
 ### ✅ 已落地：中文标签 — 后端唯一事实来源 + 三个 code 泄漏页（2026-11-22）
 
 - 断链：界面上到处是英文 code，而且同一概念在不同页面写法不同、有的页面干脆漏英文——事件类型直接显示 `market.limit_up`、审计动作直接显示 `admin.agent.update`（筛选框 `placeholder="action"`）、唤醒状态徽章 `{status}`、`AdminTasksPage` 的 `STATE_LABEL[row.status] ?? row.status` 兜底回英文。owner 的原话是「全部将功能与事件等增加中文描述，不然看不懂是什么作用，整个项目以中文语境为主」。根因不是缺文案，是**没有唯一事实来源**：四份 ad-hoc 映射散在各页，加一个 code 谁也不会想起去补。

@@ -8,14 +8,19 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.shared.events.domain.liveness import (
+    RUN_HARD_CAP_SECONDS,
+    RUN_HEARTBEAT_GRACE_SECONDS,
+)
+from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import now_cn, now_utc
 from app.trading.domain.selfcheck import CheckResult, CheckStatus
 
 # 单机模拟盘的唤醒队列正常秒级清空：积压过百说明消费侧（listener / 唤醒循环）卡住了。
@@ -45,6 +50,7 @@ def evaluate_event_stream(
     *,
     backlog: int,
     dead: int,
+    stale_runs: int = 0,
     orphan_wakes: int = 0,
     orphan_policy: int = 0,
     orphan_runs: int = 0,
@@ -55,16 +61,21 @@ def evaluate_event_stream(
     「系统处理不过来」，而是数据残留，拉响 warn 只会把真积压淹在噪声里。订阅
     （`wake_policy`）和运行账（`run_record`）的孤儿不占队列，不影响积压判据。
     死信判据不受影响。
+
+    `stale_runs` 是**当前存活判据下该被代关的 run 数**（心跳过期 / 超硬上限）。正常
+    跑 40 分钟的长任务心跳新鲜，不算 stale——判据按心跳而不是按运行时长，否则会一直
+    报 warn。> 0 说明 reaper 没在跑或 listener 集体没了。
     """
     effective_backlog = max(backlog - orphan_wakes, 0)
     over_backlog = effective_backlog > EVENT_BACKLOG_WARN
     over_dead = dead > EVENT_DEAD_LETTER_WARN
+    over_stale = stale_runs > 0
     note = _orphan_note(
         orphan_wakes=orphan_wakes,
         orphan_policy=orphan_policy,
         orphan_runs=orphan_runs,
     )
-    if over_backlog or over_dead:
+    if over_backlog or over_dead or over_stale:
         parts = [f"积压 {effective_backlog} 条"]
         if over_backlog:
             parts[0] += f"（>{EVENT_BACKLOG_WARN}）"
@@ -72,6 +83,8 @@ def evaluate_event_stream(
         if over_dead:
             dead_text += f"（>{EVENT_DEAD_LETTER_WARN}）"
         parts.append(dead_text)
+        if over_stale:
+            parts.append(f"待回收运行 {stale_runs} 条（心跳已过期）")
         if note:
             parts.append(note)
         return "warn", "，".join(parts)
@@ -155,6 +168,18 @@ class EventStreamSelfCheck:
                             )
                         ).scalar_one()
                     )
+                    # 当前存活判据下该被代关的 run：与 ReapTimeouts 共用同一条判据
+                    # （同一个 store 方法），不另写一份会漂的 SQL。
+                    now = now_utc()
+                    stale_runs = len(
+                        await SqlEventStore(session).list_reapable_runs(
+                            now=now,
+                            grace_before=now
+                            - timedelta(seconds=RUN_HEARTBEAT_GRACE_SECONDS),
+                            hard_cap_before=now
+                            - timedelta(seconds=RUN_HARD_CAP_SECONDS),
+                        )
+                    )
         except Exception as exc:  # noqa: BLE001 - 查询失败归到「事件流不可用」，只留类型名
             return CheckResult(
                 name=self.name,
@@ -166,6 +191,7 @@ class EventStreamSelfCheck:
         status, detail = evaluate_event_stream(
             backlog=backlog,
             dead=dead,
+            stale_runs=stale_runs,
             orphan_wakes=orphans,
             orphan_policy=orphan_policy,
             orphan_runs=orphan_runs,
@@ -178,6 +204,8 @@ class EventStreamSelfCheck:
             "orphan_policy": orphan_policy,
             "orphan_runs": orphan_runs,
             "dead": dead,
+            # 心跳判据下该收的 run 数：> 0 说明 reaper 没在跑或 listener 集体失联
+            "stale_runs": stale_runs,
         }
         if latest is not None:
             metrics["latest_event_at"] = latest.isoformat()

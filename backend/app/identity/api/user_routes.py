@@ -57,11 +57,13 @@ from app.identity.domain.models import Agent, AgentEngine
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
+from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from app.shared.kernel.time import now_utc
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
 
@@ -126,16 +128,24 @@ async def me(user: UserDep):
 
 @router.post("/agent/heartbeat")
 async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
-    """listener 心跳（30s 一次）：落 bridge_channel.last_seen_at + 自报版本与能力。
+    """listener 心跳（30s 一次）：落 bridge_channel.last_seen_at + 自报在跑的 run。
 
     body 可选（老版 listener 只发 endpoint），读不出来就当没带。
+    `active_runs` 是本机正在跑的 `run_record.id` 列表：平台据此给这些 run 打
+    `last_heartbeat_at`，reaper 用「心跳是否过期」判活（`docs/agent-bridge.md` §5）。
     """
     body: dict = {}
     with contextlib.suppress(Exception):
         parsed = await request.json()
         body = parsed if isinstance(parsed, dict) else {}
     caps = body.get("capabilities")
+    run_ids = _run_ids(body.get("active_runs"))
+    now = now_utc()
+    # 心跳与 run 存活写入必须同一事务：拆开会有一半成功一半失败的窗口。
     async with session_scope() as session:
+        touched = await SqlRunHeartbeat(session).touch_runs(
+            agent_id=identity.agent.id, run_ids=run_ids, now=now
+        )
         payload = await heartbeat(
             SqlIdentityRepository(session),
             agent_id=identity.agent.id,
@@ -143,7 +153,22 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
             version=str(body.get("version") or ""),
             capabilities=[str(item) for item in caps] if isinstance(caps, list) else None,
         )
-    return api_ok(payload)
+    return api_ok({**payload, "touched_runs": touched})
+
+
+def _run_ids(value: object) -> list[int]:
+    """防御式解析 `active_runs`：不是 list 就当没传，脏值跳过而不是让整条心跳挂掉。"""
+    if not isinstance(value, list):
+        return []
+    run_ids: list[int] = []
+    for item in value:
+        if isinstance(item, bool):
+            continue
+        try:
+            run_ids.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return run_ids
 
 
 @router.get("/my/agents")

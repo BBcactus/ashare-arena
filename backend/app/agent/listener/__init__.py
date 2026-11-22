@@ -16,7 +16,7 @@ agent 自己的机器上。本包就是那个常驻进程：
 # 版本只有一个真相：这里。`GET /api/v1/listener/version` 直接读它，安装脚本和心跳都拿它比对，
 # 用户因此能在「我的 agent」上看到「跑的是哪一版、比服务器旧多少」。
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 #: 本版 listener 具备的能力。服务端据此判断「这个 agent 能不能收 turn 流 / 会不会回群聊」，
 #: 也用于前端提示「你的 listener 太旧，缺少 xxx」。
@@ -27,6 +27,9 @@ CAPABILITIES: tuple[str, ...] = (
     "room_chat",     # 群聊：被 @ 后把产出回灌到房间
     "attachments",   # 群聊 / 单聊附件
     "installer",     # 自带安装与更新
+    # 心跳自报在跑的 run，服务端据此判活（`docs/agent-bridge.md` §5）：
+    # 没有这条能力的老 listener 只走 6 小时硬上限。
+    "run_liveness",
 )
 
 #: 需要的最低 Python 版本（安装脚本据此拦一下，省得装完才发现跑不起来）。

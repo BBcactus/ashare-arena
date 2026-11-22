@@ -19,6 +19,7 @@ from sqlalchemy import (
     delete,
     exists,
     func,
+    or_,
     select,
     table,
     text,
@@ -30,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.domain.catalog import severity_of
+from app.shared.events.domain.liveness import RUN_LIVENESS_CAPABILITY
 from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
@@ -102,12 +104,45 @@ def _run(row: RunRecordRow) -> RunRecord:
         ended_at=row.ended_at,
         origin=row.origin or "",
         access=row.access or "held",
+        last_heartbeat_at=row.last_heartbeat_at,
     )
 
 
 # `agent` 表归 identity 域：跨域刻意不加 FK，也不 import 对方的 ORM，
 # 只按表名引用 id 列——孤儿判据的 SQL 留在事件中枢这一处。
 _AGENT_IDS = table("agent", column("id"))
+
+# `bridge_channel` 同样归 identity 域：不 import 对方 ORM，只按表名引用。
+# `(agent_id, kind)` **没有唯一约束**（`docs/agent-listener.md` §15.1 记过并发首次心跳
+# 插出重复行），所以「最新一条 listener 通道」必须用 LATERAL + `ORDER BY id DESC LIMIT 1`
+# 取；普通 JOIN 会让一个 run 变成多行，reaper 重复处理同一个 run。
+_BRIDGE_CHANNEL = table(
+    "bridge_channel",
+    column("id"),
+    column("agent_id"),
+    column("kind"),
+    column("capabilities"),
+)
+
+#: listener 自报「我会报活在跑的 run」的能力标记。老 listener 没这条，走硬上限。
+_RUN_LIVENESS_CAPABILITY = text(f"""'["{RUN_LIVENESS_CAPABILITY}"]'::jsonb""")
+
+
+def _latest_listener_channel() -> Any:
+    """该 run 所属 agent 的最新 listener 通道（LATERAL 子查询，每个 run 算一行）。"""
+    return (
+        select(
+            _BRIDGE_CHANNEL.c.agent_id,
+            _BRIDGE_CHANNEL.c.capabilities,
+        )
+        .where(
+            _BRIDGE_CHANNEL.c.agent_id == RunRecordRow.agent_id,
+            _BRIDGE_CHANNEL.c.kind == "listener",
+        )
+        .order_by(_BRIDGE_CHANNEL.c.id.desc())
+        .limit(1)
+        .lateral("latest_listener_channel")
+    )
 
 
 def _orphan_where(model: Any, agent_column: Any) -> ColumnElement[bool]:
@@ -194,6 +229,38 @@ def _admin_event_where(
     if not conditions:
         return None
     return and_(*conditions)
+
+
+def _reapable_runs_stmt(*, grace_before: datetime, hard_cap_before: datetime) -> Any:
+    """存活判定的唯一判据。
+
+    新 listener（channel 带 `run_liveness`）：`last_heartbeat_at` 早于 `grace_before`
+    才收；老 listener 没有能力标记，`or_` 的第一个分支不成立，只走 `hard_cap_before`。
+    心跳分支必须同时满足「能力标记」和「心跳过期」——只按时间会把正常长任务误杀，
+    只看心跳会把老 listener 的 run 90 秒杀掉。
+
+    `coalesce(last_heartbeat_at, started_at)`：认领后还没打上第一次心跳就死掉的
+    listener，列是 NULL——直接比较会让这个 run 等到 6 小时硬上限才被收。缺失的心跳
+    按 `started_at` 算，宽限期从开跑算起。
+    """
+    latest = _latest_listener_channel()
+    return (
+        select(RunRecordRow)
+        .outerjoin(latest, latest.c.agent_id == RunRecordRow.agent_id)
+        .where(
+            RunRecordRow.state == "running",
+            or_(
+                and_(
+                    latest.c.capabilities.op("@>")(_RUN_LIVENESS_CAPABILITY),
+                    func.coalesce(
+                        RunRecordRow.last_heartbeat_at, RunRecordRow.started_at
+                    )
+                    < grace_before,
+                ),
+                RunRecordRow.started_at < hard_cap_before,
+            ),
+        )
+    )
 
 
 class SqlEventStore:
@@ -619,9 +686,16 @@ class SqlEventStore:
             )
         )
 
-    async def list_running_runs(self, *, older_than: datetime) -> list[RunRecord]:
-        stmt = select(RunRecordRow).where(
-            RunRecordRow.state == "running", RunRecordRow.started_at <= older_than
+    async def list_reapable_runs(
+        self,
+        *,
+        now: datetime,
+        grace_before: datetime,
+        hard_cap_before: datetime,
+    ) -> list[RunRecord]:
+        """该被代关的 running run（存活判定，见 `_reapable_runs_stmt`）。"""
+        stmt = _reapable_runs_stmt(
+            grace_before=grace_before, hard_cap_before=hard_cap_before
         )
         rows = (await self.session.execute(stmt)).scalars()
         return [_run(r) for r in rows]

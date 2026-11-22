@@ -370,9 +370,13 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
 
 @router.post("/wakes/reap")
 async def reap_timeouts(
-    timeout_seconds: Annotated[int, Query(ge=1)] = 300,
+    timeout_seconds: Annotated[int | None, Query(ge=1)] = None,
 ):
-    """超时代关 + 超租约认领回收 + 孤儿行清理：供调度器/运维手动触发（幂等）。"""
+    """存活判定代关 + 超租约认领回收 + 孤儿行清理：供调度器/运维手动触发（幂等）。
+
+    `timeout_seconds` 不传 = 按 listener 心跳活性收（活着不杀、心跳停了 90 秒后收、
+    6 小时硬上限兜底）；传了 = 强制按「started_at 距今超过 N 秒」收，只作为运维手段。
+    """
     async with session_scope() as session:
         store = SqlEventStore(session)
         reaped = await ReapTimeouts(store, timeout_seconds=timeout_seconds).execute()

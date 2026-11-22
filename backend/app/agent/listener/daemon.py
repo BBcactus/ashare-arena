@@ -154,6 +154,9 @@ class Listener:
         self._lock = FileLock(config.lock_path)
         #: 正在跑一次唤醒：此时绝不换代码（同一轮前后半段逻辑不一致最难查）
         self._busy = False
+        #: 本机正在跑的 run（run_id → 开始的 monotonic 秒）。心跳带上它，服务端据此
+        #: 判活（`docs/agent-bridge.md` §5）：还在跑就一直新鲜，listener 死了自然过期。
+        self._active_runs: dict[int, float] = {}
         self._last_update_try = 0.0
         #: 退出码：自更新后返回 75，让计划任务 / systemd 把新版本拉起来
         self._exit_code = 0
@@ -234,7 +237,7 @@ class Listener:
         """
         while not self._stop.is_set():
             try:
-                payload = await self.client.heartbeat()
+                payload = await self.client.heartbeat(list(self._active_runs))
                 await self._maybe_auto_update(payload)
             except Exception:  # noqa: BLE001
                 logger.debug("心跳失败，下轮重试")
@@ -312,11 +315,30 @@ class Listener:
                 break
             # 跑唤醒期间禁止自更新：codex/claude 正在改文件、下单，代码不能在脚下换
             self._busy = True
+            run_id = self._tracked_run_id(item)
+            if run_id is not None:
+                self._active_runs[run_id] = time.monotonic()
             try:
                 await self._run_session(item)
             finally:
+                # wake.done 成功或抛异常都要摘掉：留在表里等于这个 run 永远被报活、
+                # 永远不被回收（比不改造更糟）。放在这里而不是 done 的 try 里——
+                # 会话体任何一处抛异常都要能兜住。
+                if run_id is not None:
+                    self._active_runs.pop(run_id, None)
                 self._busy = False
         return len(items)
+
+    @staticmethod
+    def _tracked_run_id(item: dict) -> int | None:
+        """唤醒对应的 run 主键；转不了 int 就返回 None（脏值不能让整条心跳挂掉）。"""
+        raw = item.get("run_id")
+        if raw is None:
+            raw = item.get("session_id")
+        try:
+            return int(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
 
     async def _retire(self, reason: str) -> None:
         """本机执行端退役：清工作目录（runs / cli 会话 / 日志）并停掉主循环。"""

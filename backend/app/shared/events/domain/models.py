@@ -151,6 +151,8 @@ class RunRecord:
     ended_at: datetime | None
     origin: str = ""
     access: str = AccessLevel.HELD.value
+    #: listener 最近一次自报「这个 run 还在跑」的时间（存活判定，见 `ReapTimeouts`）
+    last_heartbeat_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

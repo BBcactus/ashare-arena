@@ -50,6 +50,11 @@ code_anchor: [backend/app/shared/observability, backend/app/shared/audit]
 - **业务**：下单/成交/撤单数、事件产生数、订阅命中数、agent 唤醒数、agent 活跃度、风控拒绝数、比赛账户净值。
 - **关键 SLO**：事件投递延迟、唤醒延迟、风控检查延迟。
 
+**自检探针 `event_stream` 的指标**（`GET /api/v1/admin/selfcheck`，`app/trading/infrastructure/selfcheck/event_stream.py`）：
+`backlog` / `backlog_effective`（扣掉 `wake_queue` 孤儿）/ `dead` / `orphan_wakes` / `orphan_policy` / `orphan_runs` /
+**`stale_runs`**（当前存活判据下该被代关的 run 数：心跳过期或超 6 小时硬上限）。`stale_runs > 0` 说明 reaper 没在跑
+或 listener 集体失联，探针报 warn——**判据按心跳而不是按运行时长**，否则一个正常跑 40 分钟的长任务会一直报 warn。
+
 ## 5. Audit：agent 操作审计（append-only）
 
 **独立于技术日志**，记「谁在何时做了什么、结果如何」，**只 insert，不 update/delete**，防篡改。

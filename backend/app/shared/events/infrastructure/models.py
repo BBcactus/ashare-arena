@@ -97,6 +97,12 @@ class RunRecord(Base):
         Index("ix_run_record_agent_started", "agent_id", "started_at"),
         # Bridge 按会话号回查该会话的运行账
         Index("ix_run_record_session", "session_id"),
+        # 存活判定只扫 running 行，部分索引省掉历史行的维护成本
+        Index(
+            "ix_run_record_running_heartbeat",
+            "last_heartbeat_at",
+            postgresql_where=text("state = 'running'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -111,4 +117,6 @@ class RunRecord(Base):
     origin: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     access: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'held'"))
     started_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    #: listener 最近一次自报「这个 run 还在跑」的时间。NULL = 从没被报活过（老 listener）。
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(TZ)
     ended_at: Mapped[datetime | None] = mapped_column(TZ)

@@ -215,8 +215,39 @@ class EventStorePort(Protocol):
         ended_at: datetime | None = None,
     ) -> None: ...
 
-    async def list_running_runs(self, *, older_than: datetime) -> list[RunRecord]: ...
+    async def list_reapable_runs(
+        self,
+        *,
+        now: datetime,
+        grace_before: datetime,
+        hard_cap_before: datetime,
+    ) -> list[RunRecord]:
+        """该被代关的 running run（存活判定，见 `docs/agent-bridge.md` §5）。
+
+        三种情况一条判据兜住：
+        - run 真的在跑：listener 心跳持续刷新 `last_heartbeat_at`，不满足 `grace_before`；
+        - listener 死了：心跳停，`last_heartbeat_at` 过期 → 收；
+        - CLI 退了但回调丢了：心跳还在，但 `active_runs` 里没有这个 run → `last_heartbeat_at`
+          过期 → 收。
+        老 listener（channel 不带 `run_liveness` 能力）没有心跳可报，只走 `hard_cap_before`
+        硬上限，行为与改造前一致。
+        """
+        ...
 
     async def get_run_by_session(self, session_id: str) -> RunRecord | None: ...
 
     async def commit(self) -> None: ...
+
+
+class RunHeartbeatPort(Protocol):
+    """把 listener 报活的 run 打上时间戳。"""
+
+    async def touch_runs(
+        self, *, agent_id: int, run_ids: Sequence[int], now: datetime
+    ) -> int:
+        """返回**实际更新到的行数**。
+
+        与 `run_ids` 不等说明 listener 报了个不存在的 run（或已收尾），
+        属于客户端状态漂移，值得在自检里提一句。
+        """
+        ...

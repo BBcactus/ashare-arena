@@ -15,9 +15,12 @@ import pytest
 from app.shared.events.application.wake import (
     MAX_ATTEMPTS,
     RETRY_BACKOFF_SECONDS,
-    WAKE_TIMEOUT_SECONDS,
     FailWake,
     ReapTimeouts,
+)
+from app.shared.events.domain.liveness import (
+    RUN_HARD_CAP_SECONDS,
+    RUN_LIVENESS_CAPABILITY,
 )
 from app.shared.events.domain.models import (
     RunRecord,
@@ -31,12 +34,16 @@ NOW = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
 
 
 class FakeStore:
-    """`wake_queue` + `run_record` 的内存实现：只写超时收尾用得上的方法。"""
+    """`wake_queue` + `run_record` 的内存实现：只写超时收尾用得上的方法。
+
+    默认 `capabilities` 为空 = 老 listener（不上报 active_runs），只走 6 小时硬上限。
+    """
 
     def __init__(self) -> None:
         self.wakes: list[WakeItem] = []
         self.runs: dict[int, RunRecord] = {}
         self.commits = 0
+        self.capabilities: list[str] = []
         self._next_wake = 1
         self._next_run = 1
 
@@ -48,8 +55,9 @@ class FakeStore:
         attempts: int = 1,
         session_id: str | None = None,
         started_at: datetime | None = None,
+        last_heartbeat_at: datetime | None = None,
     ) -> tuple[WakeItem, RunRecord]:
-        """造一条已认领的唤醒 + 一条 running 运行账（默认已超时）。"""
+        """造一条已认领的唤醒 + 一条 running 运行账（默认已超硬上限）。"""
         wake = WakeItem(
             id=self._next_wake,
             agent_id=1,
@@ -58,9 +66,10 @@ class FakeStore:
             status=WakeStatus.RUNNING.value,
             attempts=attempts,
             run_after=None,
-            claimed_at=NOW - timedelta(hours=2),
-            created_at=NOW - timedelta(hours=2),
+            claimed_at=NOW - timedelta(hours=8),
+            created_at=NOW - timedelta(hours=8),
         )
+        started = started_at or NOW - timedelta(seconds=RUN_HARD_CAP_SECONDS + 1)
         run = RunRecord(
             id=self._next_run,
             agent_id=1,
@@ -68,8 +77,10 @@ class FakeStore:
             state=RunState.RUNNING.value,
             outcome=None,
             token_used=0,
-            started_at=started_at or NOW - timedelta(seconds=WAKE_TIMEOUT_SECONDS + 1),
+            started_at=started,
             ended_at=None,
+            # 迁移把存量 running 行的 last_heartbeat_at 补成 started_at，假存储同口径
+            last_heartbeat_at=started if last_heartbeat_at is None else last_heartbeat_at,
         )
         self._next_wake += 1
         self._next_run += 1
@@ -138,13 +149,30 @@ class FakeStore:
             ended_at=ended_at or NOW,
             origin=run.origin,
             access=run.access,
+            last_heartbeat_at=run.last_heartbeat_at,
         )
 
-    async def list_running_runs(self, *, older_than: datetime) -> list[RunRecord]:
+    async def list_reapable_runs(
+        self,
+        *,
+        now: datetime,
+        grace_before: datetime,
+        hard_cap_before: datetime,
+    ) -> list[RunRecord]:
+        """与 `SqlEventStore.list_reapable_runs` 同判据：心跳过期分支 + 硬上限分支。"""
+        liveness = RUN_LIVENESS_CAPABILITY in self.capabilities
         return [
             r
             for r in self.runs.values()
-            if r.state == RunState.RUNNING.value and r.started_at <= older_than
+            if r.state == RunState.RUNNING.value
+            and (
+                (
+                    liveness
+                    and r.last_heartbeat_at is not None
+                    and r.last_heartbeat_at < grace_before
+                )
+                or r.started_at < hard_cap_before
+            )
         ]
 
     async def commit(self) -> None:

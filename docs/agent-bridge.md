@@ -128,7 +128,7 @@ Agent Bridge 的所有实现**必须**遵守以下契约，不是后补：
 |---|---|
 | 事件可能丢失 | **at-least-once** 投递（`FOR UPDATE SKIP LOCKED` 消费，失败不丢） |
 | 通知与认领 | **分离**：SSE 只推 `wake_id`（peek，不改状态），认领只由 listener 的 `POST /wakes/claim` 做。SSE 代认领会把载荷丢掉，唤醒被饿死成 dead |
-| agent 无响应 / 卡死 | **租约**：`wake.done` 超时 30 分钟系统代关，记 `timeout`。超时的唤醒**不直接进死信**，走跟 `wake.failure` 相同的重试退避（5s/30s/2min，4 次后死信）——可恢复故障（重启/部署）和逻辑死循环要能区分开 |
+| agent 无响应 / 卡死 | **存活判定**（不是盲定时器）：判据只有一条——「这个 run 最近有没有被 listener 报活」。listener 每 30s 心跳时自报本机在跑的 `run_id`（`POST /agent/heartbeat` 的 `active_runs`），平台给这些 run 打 `run_record.last_heartbeat_at`；reaper 收「`last_heartbeat_at` 早于 90 秒」的 run（30s 心跳 × 3 次没报活＝死）。**一条判据覆盖三种情况**：①run 真的在跑 → 心跳持续报这个 run_id → 跑多久都不收（改造前 40 分钟的长任务会被 30 分钟定时器误杀）；②listener 死了 → 心跳停了 → `last_heartbeat_at` 自然过期 → 90 秒后收（不用单独判 `bridge_channel.last_seen_at`，少一个条件就少一处能写错的地方）；③CLI 退了但 `wake.done` 丢了 → 心跳还在、只是不报这个 run_id → 同样过期 → 90 秒后收。**30 分钟定时器降级为 6 小时硬上限**（`started_at` 超过 6 小时一律收），只防「listener 活着但一直不报这个 run」的极端情况，不能删——删了就少一层保险。老 listener 没有 `run_liveness` 能力标记，只走硬上限，行为与改造前一致（升级服务端不会把老 listener 的 run 90 秒杀掉）。超时的唤醒**不直接进死信**，走跟 `wake.failure` 相同的重试退避（5s/30s/2min，4 次后死信）——可恢复故障（重启/部署）和逻辑死循环要能区分开；`run_record.state` 仍记 `timeout` 不记 `failed`，否则超时率统计失真 |
 | 认领后进程崩溃 | **超租约回收**：`claimed` 超过 120s 且无 running run → 回 `queued`，`attempts` 回退不重复计次 |
 | 投递失败 / 超时 | **重试退避**：5s / 30s / 2min，4 次尝试（首次 + 3 次重试）后进死信队列 |
 | 重试导致重复 | **幂等去重**：`dedupe_key` unique + 消费幂等 |

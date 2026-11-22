@@ -4,13 +4,17 @@
     wake_queue 行  ──(认领)──►  run_record(session_id="wake:{id}", state=running)
                                   │
                        wake.done ─┴─► state=ok/failed + outcome
-                       超时 30 分钟 ──► state=timeout（系统代关，唤醒回队重试）
+                       心跳过期（90s）/ 硬上限（6h）──► state=timeout（系统代关，唤醒回队重试）
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from app.shared.events.domain.liveness import (
+    RUN_HARD_CAP_SECONDS,
+    RUN_HEARTBEAT_GRACE_SECONDS,
+)
 from app.shared.events.domain.models import (
     RunRecord,
     RunState,
@@ -22,7 +26,8 @@ from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc
 
-# `wake.done` 超时 30 分钟系统代关（agent-bridge §5：agent 长任务不少，5 分钟太紧）
+# 老 listener 的硬上限（它们不上报 active_runs，只走 started_at 判据）。
+# 语义变化：从「主判据」降级为「老 listener 兼容 + 兜底」，值保持 1800 不动。
 WAKE_TIMEOUT_SECONDS = 1800
 # 失败重试退避：5s / 30s / 2min，4 次尝试后进死信（agent-bridge §5）
 RETRY_BACKOFF_SECONDS = (5, 30, 120)
@@ -165,7 +170,18 @@ class FailWake:
 
 @dataclass(slots=True)
 class ReapTimeouts:
-    """超时代关：`wake.done` 超过 30 分钟没调 → 系统代关记 timeout，唤醒按退避回队。
+    """存活判定代关：run 最近没有被 listener 报活 → 系统代关记 timeout，唤醒按退避回队。
+
+    **判据只有一条**：「这个 run 最近有没有被报活」。listener 的心跳带着本机在跑的
+    `run_id`，平台据此给 run 打 `last_heartbeat_at`，于是三种情况自然区分开：
+
+    - run 真的在跑 → 心跳持续报这个 run_id → 不收，跑多久都不收；
+    - listener 死了 → 心跳停了 → `last_heartbeat_at` 过期 → 90 秒后收；
+    - CLI 退了但回调丢了 → 心跳在，但 `active_runs` 里没这个 run_id → 同样过期 → 90 秒后收。
+
+    30 分钟定时器**降级为 6 小时硬上限**（`RUN_HARD_CAP_SECONDS`），只防「listener
+    活着但在撒谎」这种极端情况；不能直接删，删了就少一层保险。老 listener 不上报
+    `run_liveness` 能力，只走硬上限，行为与改造前一致。
 
     超时**不直接进死信**：可恢复故障（重启 / 部署 / OOM）和逻辑死循环要能区分开，
     所以跟 `FailWake` 走同一套重试收尾（`_retry_or_dead`）。run 记录的 state 仍记
@@ -173,12 +189,24 @@ class ReapTimeouts:
     """
 
     store: EventStorePort
-    timeout_seconds: int = WAKE_TIMEOUT_SECONDS
+    #: 显式覆盖：传了就按时间收（运维手段），不传走活性判据。
+    timeout_seconds: int | None = None
 
     async def execute(self, *, now: datetime | None = None) -> list[RunRecord]:
         now = now or now_utc()
-        deadline = now - timedelta(seconds=self.timeout_seconds)
-        stale = await self.store.list_running_runs(older_than=deadline)
+        if self.timeout_seconds is not None:
+            # 运维手段：按「started_at 距今超过 N 秒」强制收，两个分支都收敛到同一阈值
+            stale = await self.store.list_reapable_runs(
+                now=now,
+                grace_before=now - timedelta(seconds=self.timeout_seconds),
+                hard_cap_before=now - timedelta(seconds=self.timeout_seconds),
+            )
+        else:
+            stale = await self.store.list_reapable_runs(
+                now=now,
+                grace_before=now - timedelta(seconds=RUN_HEARTBEAT_GRACE_SECONDS),
+                hard_cap_before=now - timedelta(seconds=RUN_HARD_CAP_SECONDS),
+            )
         for run in stale:
             await self.store.close_run(
                 run.id, state=RunState.TIMEOUT.value, outcome=None, ended_at=now

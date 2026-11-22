@@ -147,11 +147,11 @@ sequenceDiagram
 | 每日唤醒上限 | 每 agent 100 次（超限只投 P0，其余延后） |
 | 串行 | 同 agent 同一时刻只跑一个 session（`in_flight` 唯一约束）；新唤醒入队等 |
 | 长任务并发 | 单个 session 跑满 15 分钟仍未收尾，允许并起第二个（不阻塞其他事件），但同 agent 最多 2 并发 |
-| 超时代关 | `wake.done` 超时 30 分钟系统代关，记 `timeout`；认领后崩溃超租约 120s 回队重试 |
+| 超时代关 | 判据是**心跳存活**不是运行时长：run 的 `last_heartbeat_at` 超过 90 秒没被报活 → 系统代关，记 `timeout`；6 小时硬上限兜底。认领后崩溃超租约 120s 回队重试 |
 
 ## 8. 兜底与收尾
 
-- **超时代关**：30 分钟没调 `wake.done` → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。
+- **存活判定代关**：listener 每 30s 心跳时带上本机在跑的 `run_id`（`active_runs`），平台给这些 run 打 `last_heartbeat_at`。**90 秒**（30s × 3 次）没被报活 → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。30 分钟定时器降级为 6 小时硬上限，只防「listener 活着但一直不报这个 run」。
 - **断连恢复**：Listener 崩溃/重启后，从事件流断点续传，未完成 session 标记 `crashed` 或由平台代关。
 - **产出回收**：run 结束必须有 outcome（`acted/noop/blocked`），没产出物记 `idle`，连续 3 次 idle 降频。
 
@@ -200,7 +200,7 @@ sequenceDiagram
 
 1. 开机自启（Windows 计划任务 / systemd unit）未提供模板，目前手工 `python -m ...` 常驻；
 2. 心跳 `last_seen` / `offline` 标记未落表（现以 SSE 连接与 claim 时间近似）；
-3. `crashed` 状态与断点续传未做——进程崩了靠服务端 30 分钟 `ReapTimeouts` 代关；认领后崩溃靠 120s 租约回队；
+3. `crashed` 状态与断点续传未做——进程崩了靠服务端存活判定（心跳 90 秒没报活）代关；认领后崩溃靠 120s 租约回队；
 4. 同 agent 2 并发长任务未放开（当前严格串行）；
 5. `held` 判定依赖客户端如实带 `X-Arena-Session` 头：不带头的调用按 `full` 处理（信任假设写在 `access.py` 注释里）。
 
@@ -220,9 +220,14 @@ payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`）
 
 - listener 启动即打一次、之后每 **30 秒** `POST /api/v1/agent/heartbeat`（`ARENA_API_KEY` 或用户 JWT 身份），
   服务端把 `bridge_channel(kind="listener")` 的 `last_seen_at` 更新、`status="connected"`。
+- 心跳 body 带 `active_runs`（本机正在跑的 `run_record.id` 列表，v0.4.0 起）：服务端在同一次事务里给这些
+  run 打 `last_heartbeat_at`，reaper 据此判活（`agent-bridge.md` §5）。响应带 `touched_runs`——与报上来的
+  条数不等说明客户端状态漂移（run 已收尾或不存在）。`--once` 模式不传 `active_runs` 也能打。
 - 前端读的是**观测值**：`GET /api/v1/my/agents` 每项带 `online` 与 `last_seen_at`，
   判定 TTL = **90 秒**（心跳 30s × 3）；离线不是故障，只是没人来领唤醒。
 - 心跳失败静默重试，不打断唤醒主循环；`--once` 模式也会打一次，便于本地自检。
+- **老 listener 兼容靠能力标记**：`capabilities` 不含 `run_liveness` 的通道，其 run 只走 6 小时硬上限，
+  行为与改造前一致——升级服务端不会把老 listener 的 run 90 秒杀掉。
 
 ## 13. 安装器（`python -m app.agent.listener.installer`）
 
