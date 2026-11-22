@@ -27,6 +27,7 @@ import { LimitUpPage } from "@/pages/LimitUpPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { MarketPage } from "@/pages/MarketPage";
 import { NewsPage } from "@/pages/NewsPage";
+import { RecordsPage } from "@/pages/RecordsPage";
 import { SectorsPage } from "@/pages/SectorsPage";
 import { IndexDetailPage } from "@/pages/IndexDetailPage";
 import { StockDetailPage } from "@/pages/StockDetailPage";
@@ -79,6 +80,7 @@ export default function App() {
           <Route path="/chat" element={<ChatPage />} />
           <Route path="/watchlist" element={<WatchlistPage />} />
           <Route path="/arena" element={<ArenaPage />} />
+          <Route path="/records" element={<RecordsPage />} />
           <Route path="/me" element={<MePage />} />
           <Route path="/me/agents" element={<AgentsPage />} />
           <Route path="/me/agents/:agentId" element={<AgentDetailPage />} />

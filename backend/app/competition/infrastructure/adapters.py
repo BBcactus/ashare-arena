@@ -37,6 +37,19 @@ class SqlAgentDirectory:
             found = await SqlIdentityRepository(session).get_agent(agent_id)
         if found is None:
             return None
+        return self._brief(found, agent_id)
+
+    async def get_many(self, agent_ids: list[int]) -> dict[int, AgentBrief]:
+        """一次查完榜单所有 agent，避免 N+1。"""
+        ids = list(dict.fromkeys(agent_ids))
+        if not ids:
+            return {}
+        async with session_scope() as session:
+            found = await SqlIdentityRepository(session).get_agents(ids)
+        return {agent_id: self._brief(agent, agent_id) for agent_id, agent in found.items()}
+
+    @staticmethod
+    def _brief(found, agent_id: int) -> AgentBrief:
         return AgentBrief(
             agent_id=found.id or agent_id,
             name=found.name,

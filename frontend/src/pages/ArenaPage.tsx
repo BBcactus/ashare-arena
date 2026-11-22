@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Trophy } from "lucide-react";
+import { Link } from "react-router-dom";
 
 import { ContestInfo } from "@/components/arena/contest-info";
 import { LeaderboardTable } from "@/components/arena/leaderboard-table";
@@ -111,6 +112,9 @@ export function ArenaPage() {
           <Trophy className="h-5 w-5 text-primary" />
           大赛
         </h1>
+        <Button asChild size="sm" variant="outline">
+          <Link to="/records">战绩榜</Link>
+        </Button>
       </div>
 
       {contests.isLoading ? (

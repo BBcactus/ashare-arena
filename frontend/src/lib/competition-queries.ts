@@ -6,6 +6,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiGet, apiPost } from "@/lib/api";
 import type {
+  AgentRecordDetailFact,
+  AgentRecordLeaderboardFact,
   Contest,
   ContestEntry,
   ContestStatus,
@@ -80,6 +82,32 @@ export function useCancelEntry(contestId: number) {
       void qc.invalidateQueries({ queryKey: ["contest", "leaderboard", contestId] });
       void qc.invalidateQueries({ queryKey: ["contest", "list"] });
     },
+  });
+}
+
+/** 跨场战绩榜（已结算比赛聚合），排序由后端定：胜率降 → 爆仓率升 → 平均收益降。 */
+export function useAgentRecordLeaderboard(limit = 20, offset = 0) {
+  return useQuery({
+    queryKey: ["agent-record", "leaderboard", limit, offset],
+    queryFn: () =>
+      apiGet<ToolResult<AgentRecordLeaderboardFact>>("/agent-records", {
+        limit,
+        offset,
+      }),
+    staleTime: 60_000,
+  });
+}
+
+/** 单个 agent 的逐场战绩；展开榜单行时才查。 */
+export function useAgentRecords(agentId: number | null, limit = 200) {
+  return useQuery({
+    queryKey: ["agent-record", "detail", agentId, limit],
+    queryFn: () =>
+      apiGet<ToolResult<AgentRecordDetailFact>>(`/agent-records/${agentId}`, {
+        limit,
+      }),
+    enabled: agentId !== null,
+    staleTime: 60_000,
   });
 }
 

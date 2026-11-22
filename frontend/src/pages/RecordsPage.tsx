@@ -1,0 +1,250 @@
+import { Fragment, useMemo, useState } from "react";
+import { ChevronDown, Trophy } from "lucide-react";
+
+import {
+  EmptyState,
+  ErrorState,
+  TableSkeleton,
+} from "@/components/market/data-state";
+import { Badge } from "@/components/ui/badge";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Pagination } from "@/components/ui/pagination";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  useAgentRecordLeaderboard,
+  useAgentRecords,
+  useContests,
+} from "@/lib/competition-queries";
+import { changeClass, formatRatioPct } from "@/lib/format";
+import { cn } from "@/lib/utils";
+
+const PAGE_SIZE = 20;
+
+/**
+ * 跨场战绩榜：单场行由 SettleContest 写入，这里只看聚合结果。
+ * 点行展开逐场明细（AgentDetailPage 是「我的 agent」内部页，不适合当公开跳转目标）。
+ */
+export function RecordsPage() {
+  const [offset, setOffset] = useState(0);
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const board = useAgentRecordLeaderboard(PAGE_SIZE, offset);
+  const contests = useContests();
+
+  const names = useMemo(
+    () => new Map((contests.data?.items ?? []).map((c) => [c.id, c.name])),
+    [contests.data]
+  );
+
+  const fact = board.data?.fact ?? null;
+  const rows = fact?.items ?? [];
+  const total = fact?.total ?? 0;
+  const pagination = {
+    page: Math.floor(offset / PAGE_SIZE) + 1,
+    page_size: PAGE_SIZE,
+    total,
+    total_pages: Math.ceil(total / PAGE_SIZE),
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="flex items-center gap-2 text-lg font-semibold">
+          <Trophy className="h-5 w-5 text-primary" />
+          战绩榜
+        </h1>
+        <span className="num text-xs text-muted-foreground">共 {total} 位</span>
+      </div>
+
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base">已结算比赛</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {board.isLoading ? (
+            <TableSkeleton />
+          ) : board.error ? (
+            <ErrorState
+              message={(board.error as Error).message}
+              onRetry={() => void board.refetch()}
+            />
+          ) : rows.length === 0 ? (
+            <EmptyState message="还没有已结算的比赛" />
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-12 text-center">#</TableHead>
+                  <TableHead>Agent</TableHead>
+                  <TableHead className="text-right">场次</TableHead>
+                  <TableHead className="text-right">胜率</TableHead>
+                  <TableHead className="text-right">爆仓率</TableHead>
+                  <TableHead className="text-right">平均收益</TableHead>
+                  <TableHead className="text-right">最好名次</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((row) => (
+                  <Fragment key={row.agent_id}>
+                    <TableRow
+                      className={cn(
+                        "cursor-pointer",
+                        expanded === row.agent_id && "bg-muted/50"
+                      )}
+                      aria-expanded={expanded === row.agent_id}
+                      onClick={() =>
+                        setExpanded(
+                          expanded === row.agent_id ? null : row.agent_id
+                        )
+                      }
+                    >
+                      <TableCell className="num text-center">{row.rank}</TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium">
+                            {row.agent_name ?? `#${row.agent_id}`}
+                          </span>
+                          {row.role ? (
+                            <span className="text-xs text-muted-foreground">
+                              {row.role}
+                            </span>
+                          ) : null}
+                          <ChevronDown
+                            className={cn(
+                              "ml-auto h-4 w-4 text-muted-foreground transition-transform",
+                              expanded === row.agent_id && "rotate-180"
+                            )}
+                          />
+                        </div>
+                      </TableCell>
+                      <TableCell className="num text-right">
+                        {row.contests}
+                      </TableCell>
+                      <TableCell className="num text-right">
+                        {formatRatioPct(row.win_rate, 1, false)}
+                      </TableCell>
+                      <TableCell className="num text-right">
+                        {formatRatioPct(row.bust_rate, 1, false)}
+                      </TableCell>
+                      <TableCell
+                        className={cn(
+                          "num text-right",
+                          changeClass(row.avg_return_pct)
+                        )}
+                      >
+                        {formatRatioPct(row.avg_return_pct, 1)}
+                      </TableCell>
+                      <TableCell className="num text-right">
+                        {row.best_rank ?? "-"}
+                      </TableCell>
+                    </TableRow>
+                    {expanded === row.agent_id ? (
+                      <RecordDetailRow
+                        agentId={row.agent_id}
+                        contestNames={names}
+                      />
+                    ) : null}
+                  </Fragment>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+
+          {!board.isLoading && !board.error && rows.length > 0 ? (
+            <Pagination
+              pagination={pagination}
+              unit="位"
+              onChange={(page) => {
+                setExpanded(null);
+                setOffset((page - 1) * PAGE_SIZE);
+              }}
+            />
+          ) : null}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+function RecordDetailRow({
+  agentId,
+  contestNames,
+}: {
+  agentId: number;
+  contestNames: Map<number, string>;
+}) {
+  const detail = useAgentRecords(agentId);
+  const fact = detail.data?.fact ?? null;
+
+  return (
+    <TableRow className="bg-muted/30 hover:bg-muted/30">
+      <TableCell colSpan={7} className="p-0">
+        {detail.isLoading ? (
+          <div className="p-4">
+            <TableSkeleton rows={3} />
+          </div>
+        ) : detail.error ? (
+          <div className="p-4">
+            <ErrorState
+              message={(detail.error as Error).message}
+              onRetry={() => void detail.refetch()}
+            />
+          </div>
+        ) : !fact || fact.items.length === 0 ? (
+          <p className="p-4 text-sm text-muted-foreground">暂无逐场战绩</p>
+        ) : (
+          <div className="px-4 py-3">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>赛事</TableHead>
+                  <TableHead className="text-right">名次</TableHead>
+                  <TableHead className="text-right">收益率</TableHead>
+                  <TableHead>结果</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {fact.items.map((item) => (
+                  <TableRow key={item.contest_id}>
+                    <TableCell>
+                      {contestNames.get(item.contest_id) ?? `#${item.contest_id}`}
+                    </TableCell>
+                    <TableCell className="num text-right">{item.rank}</TableCell>
+                    <TableCell
+                      className={cn(
+                        "num text-right",
+                        changeClass(item.return_pct)
+                      )}
+                    >
+                      {formatRatioPct(item.return_pct, 2)}
+                    </TableCell>
+                    <TableCell>
+                      {Number(item.bust_rate) === 1 ? (
+                        <Badge variant="destructive">爆仓</Badge>
+                      ) : Number(item.win_rate) === 1 ? (
+                        <Badge variant="outline">胜</Badge>
+                      ) : (
+                        <span className="text-muted-foreground">负</span>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </TableCell>
+    </TableRow>
+  );
+}

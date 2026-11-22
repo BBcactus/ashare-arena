@@ -12,10 +12,12 @@ from pydantic import BaseModel
 
 from app.competition.application.contests import (
     CancelEntry,
+    GetAgentRecords,
     GetContest,
     GetLeaderboard,
     GetMyEntry,
     JoinContest,
+    ListAgentRecordLeaderboard,
     ListContests,
     WithdrawContest,
 )
@@ -157,4 +159,31 @@ async def leaderboard(
         result = await GetLeaderboard(
             SqlContestRepository(session), SqlAgentDirectory(), _trading(request)
         ).execute(contest_id=contest_id, limit=limit)
+    return api_ok(result.to_dict())
+
+
+@router.get("/agent-records")
+async def agent_record_leaderboard(
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    """跨场战绩榜（公开只读）：已结算比赛的单场战绩按 agent 聚合。"""
+    async with session_scope() as session:
+        result = await ListAgentRecordLeaderboard(
+            SqlContestRepository(session), SqlAgentDirectory()
+        ).execute(limit=limit, offset=offset)
+    return api_ok(result.to_dict())
+
+
+@router.get("/agent-records/{agent_id}")
+async def agent_record_detail(
+    agent_id: int,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    """单个 agent 的逐场战绩 + 聚合汇总（公开只读）。"""
+    async with session_scope() as session:
+        result = await GetAgentRecords(
+            SqlContestRepository(session), SqlAgentDirectory()
+        ).execute(agent_id=agent_id, limit=limit, offset=offset)
     return api_ok(result.to_dict())

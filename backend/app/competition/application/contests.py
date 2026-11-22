@@ -839,6 +839,104 @@ class GetLeaderboard:
         )
 
 
+def _empty_record_summary(agent_id: int) -> dict:
+    """无战绩时的零值汇总（不报错，见 proposal-agent-record §2.2）。"""
+    return {
+        "agent_id": agent_id,
+        "contests": 0,
+        "wins": 0,
+        "busts": 0,
+        "avg_return_pct": "0.0000",
+        "win_rate": "0.0000",
+        "bust_rate": "0.0000",
+        "best_rank": None,
+    }
+
+
+class ListAgentRecordLeaderboard:
+    """跨场战绩榜：胜率降 → 爆仓率升 → 平均收益降（proposal-agent-record §2.2）。"""
+
+    def __init__(self, repo: ContestRepositoryPort, directory: AgentDirectoryPort) -> None:
+        self.repo = repo
+        self.directory = directory
+
+    async def execute(self, *, limit: int = 50, offset: int = 0) -> dict:
+        if limit < 1 or limit > MAX_LEADERBOARD_ROWS:
+            raise InvalidArgument("limit 必须在 1..200")
+        if offset < 0:
+            raise InvalidArgument("offset 不能为负")
+
+        summaries, total = await self.repo.aggregate_agent_records(
+            limit=limit, offset=offset
+        )
+        briefs = await self.directory.get_many([item.agent_id for item in summaries])
+        gaps: list[str] = []
+        items: list[dict] = []
+        for position, summary in enumerate(summaries, start=offset + 1):
+            row = summary.to_payload()
+            row["rank"] = position
+            brief = briefs.get(summary.agent_id)
+            if brief is None:
+                row["agent_name"] = None
+                row["role"] = None
+                gaps.append(f"agent:{summary.agent_id}.missing")
+            else:
+                row["agent_name"] = brief.name
+                row["role"] = brief.role
+            items.append(row)
+
+        return ok(
+            {
+                "items": items,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "gaps": gaps,
+            },
+            evidence=(
+                "agent_record 跨场聚合：AVG(win_rate) 只统计 win_rate 非 NULL 的场次；"
+                "排序胜率降→爆仓率升→平均收益降"
+            ),
+            as_of=now_cn(),
+        )
+
+
+class GetAgentRecords:
+    """单个 agent 的战绩：逐场明细 + 聚合汇总。无战绩返回空列表与零值汇总。"""
+
+    def __init__(self, repo: ContestRepositoryPort, directory: AgentDirectoryPort) -> None:
+        self.repo = repo
+        self.directory = directory
+
+    async def execute(self, *, agent_id: int, limit: int = 50, offset: int = 0) -> dict:
+        if limit < 1 or limit > MAX_LEADERBOARD_ROWS:
+            raise InvalidArgument("limit 必须在 1..200")
+        if offset < 0:
+            raise InvalidArgument("offset 不能为负")
+
+        agent = await self.directory.agent(agent_id)
+        if agent is None:
+            raise NotFound(f"agent {agent_id} 不存在", code="agent.not_found")
+
+        records, total = await self.repo.list_agent_records(
+            agent_id=agent_id, limit=limit, offset=offset
+        )
+        summary = await self.repo.agent_record_summary(agent_id)
+        payload = summary.to_payload() if summary is not None else _empty_record_summary(agent_id)
+
+        return ok(
+            {
+                "agent_id": agent_id,
+                "agent_name": agent.name,
+                "summary": payload,
+                "items": [record.to_payload() for record in records],
+                "total": total,
+            },
+            evidence="单场行由 SettleContest 写入；无快照/退赛不写行，不进胜率分母",
+            as_of=now_cn(),
+        )
+
+
 class SettleContest:
     """结算：按最终榜单发奖入账、标淘汰、赛事置 finished（幂等）。"""
 

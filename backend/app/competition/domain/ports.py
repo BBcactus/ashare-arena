@@ -7,6 +7,7 @@ from typing import Protocol
 
 from app.competition.domain.models import (
     AgentRecord,
+    AgentRecordSummary,
     Contest,
     ContestEntry,
     ContestStatus,
@@ -54,6 +55,21 @@ class ContestRepositoryPort(Protocol):
     async def count_entries(self, contest_id: int) -> int: ...
     async def save_entry(self, entry: ContestEntry) -> None: ...
     async def save_agent_records(self, records: list[AgentRecord]) -> int: ...
+    async def aggregate_agent_records(
+        self, *, limit: int, offset: int
+    ) -> tuple[list[AgentRecordSummary], int]:
+        """跨场聚合，按「胜率降 → 爆仓率升 → 平均收益降」排序，返回 (当页, 总数)。"""
+        ...
+
+    async def agent_record_summary(self, agent_id: int) -> AgentRecordSummary | None:
+        """单个 agent 的跨场聚合；没有任何可用战绩时返回 None。"""
+        ...
+
+    async def list_agent_records(
+        self, *, agent_id: int, limit: int, offset: int
+    ) -> tuple[list[AgentRecord], int]:
+        """单个 agent 的逐场明细，按 contest_id 倒序（新的在前），返回 (当页, 总数)。"""
+        ...
 
     async def emit(self, event: NewEvent) -> bool: ...
     async def commit(self) -> None: ...
@@ -63,6 +79,10 @@ class AgentDirectoryPort(Protocol):
     """按 agent_id 取身份信息（identity 领域提供）。"""
 
     async def agent(self, agent_id: int) -> AgentBrief | None: ...
+
+    async def get_many(self, agent_ids: list[int]) -> dict[int, AgentBrief]:
+        """批量取 agent 身份，避免榜单逐行查库（N+1）。"""
+        ...
 
 
 class TradingAccountPort(Protocol):

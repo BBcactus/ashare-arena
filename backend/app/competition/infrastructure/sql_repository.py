@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.competition.domain.models import (
     AgentRecord,
+    AgentRecordSummary,
     Contest,
     ContestEntry,
     ContestStatus,
@@ -22,6 +23,59 @@ from app.competition.infrastructure.models import ContestEntry as EntryRow
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
+
+
+def _record(row: AgentRecordRow) -> AgentRecord:
+    return AgentRecord(
+        agent_id=row.agent_id,
+        contest_id=row.contest_id,
+        return_pct=Decimal(str(row.return_pct)),
+        rank=row.rank,
+        win_rate=Decimal(str(row.win_rate)),
+        bust_rate=Decimal(str(row.bust_rate)),
+    )
+
+
+def _summary(row) -> AgentRecordSummary:
+    """把 `GROUP BY agent_id` 的聚合行搬成领域值对象；AVG 已在 SQL 里算完。"""
+
+    def dec(value: object, default: Decimal = Decimal(0)) -> Decimal:
+        return Decimal(str(value)) if value is not None else default
+
+    return AgentRecordSummary(
+        agent_id=int(row.agent_id),
+        contests=int(row.contests),
+        wins=int(row.wins),
+        busts=int(row.busts),
+        avg_return_pct=dec(row.avg_return_pct),
+        win_rate=dec(row.win_rate),
+        bust_rate=dec(row.bust_rate),
+        best_rank=int(row.best_rank) if row.best_rank is not None else None,
+    )
+
+
+def _aggregate_columns() -> tuple:
+    """跨场聚合列：计数用 FILTER，平均值交给 PostgreSQL（不在 Python 里算）。"""
+    return (
+        AgentRecordRow.agent_id.label("agent_id"),
+        func.count().label("contests"),
+        func.count().filter(AgentRecordRow.win_rate == 1).label("wins"),
+        func.count().filter(AgentRecordRow.bust_rate == 1).label("busts"),
+        func.avg(AgentRecordRow.return_pct).label("avg_return_pct"),
+        func.avg(AgentRecordRow.win_rate).label("win_rate"),
+        func.avg(AgentRecordRow.bust_rate).label("bust_rate"),
+        func.min(AgentRecordRow.rank).label("best_rank"),
+    )
+
+
+def _summary_order() -> tuple:
+    """§2.2 排序：胜率降 → 爆仓率升 → 平均收益降；agent_id 兜底保证翻页稳定。"""
+    return (
+        func.avg(AgentRecordRow.win_rate).desc(),
+        func.avg(AgentRecordRow.bust_rate).asc(),
+        func.avg(AgentRecordRow.return_pct).desc(),
+        AgentRecordRow.agent_id.asc(),
+    )
 
 
 def _contest(row: ContestRow) -> Contest:
@@ -193,6 +247,63 @@ class SqlContestRepository:
         result = await self.session.execute(stmt)
         await self.session.flush()
         return int(result.rowcount or 0)
+
+    async def aggregate_agent_records(
+        self, *, limit: int, offset: int
+    ) -> tuple[list[AgentRecordSummary], int]:
+        """跨场聚合：只统计 `win_rate IS NOT NULL` 的场次（退赛/无账户不进胜率分母）。"""
+        scored = AgentRecordRow.win_rate.is_not(None)
+        rows = (
+            await self.session.execute(
+                select(*_aggregate_columns())
+                .where(scored)
+                .group_by(AgentRecordRow.agent_id)
+                .order_by(*_summary_order())
+                .limit(limit)
+                .offset(offset)
+            )
+        ).all()
+        total = await self.session.scalar(
+            select(func.count(func.distinct(AgentRecordRow.agent_id))).where(scored)
+        )
+        return [_summary(row) for row in rows], int(total or 0)
+
+    async def agent_record_summary(self, agent_id: int) -> AgentRecordSummary | None:
+        row = (
+            await self.session.execute(
+                select(*_aggregate_columns())
+                .where(
+                    AgentRecordRow.agent_id == agent_id,
+                    AgentRecordRow.win_rate.is_not(None),
+                )
+                .group_by(AgentRecordRow.agent_id)
+            )
+        ).first()
+        return _summary(row) if row is not None else None
+
+    async def list_agent_records(
+        self, *, agent_id: int, limit: int, offset: int
+    ) -> tuple[list[AgentRecord], int]:
+        where = AgentRecordRow.agent_id == agent_id
+        rows = (
+            (
+                await self.session.execute(
+                    select(AgentRecordRow)
+                    .where(where)
+                    .order_by(
+                        AgentRecordRow.contest_id.desc(), AgentRecordRow.id.desc()
+                    )
+                    .limit(limit)
+                    .offset(offset)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        total = await self.session.scalar(
+            select(func.count()).select_from(AgentRecordRow).where(where)
+        )
+        return [_record(row) for row in rows], int(total or 0)
 
     async def commit(self) -> None:
         await self.session.commit()

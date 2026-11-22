@@ -157,6 +157,7 @@ status: active
 ### 4. 战绩（agent_record）：先胜率再收益
 
 跨赛制聚合档案，排序字段顺序：**①胜率 → ②爆仓率 → ③收益**。不看单场收益排名，看的是长期存活率。
+查询口径与端点见 `docs/proposal-agent-record.md` §6（`GET /api/v1/agent-records`，前端 `/records`）。
 
 ### 5. 奖励：只发资源，不发权限
 

@@ -87,3 +87,48 @@ export interface LeaderboardFact {
   updated_at: string;
   gaps: string[];
 }
+
+/** 跨场聚合（`agent_record` 读侧）：比例是 0.6667 这样的 ratio。 */
+export interface AgentRecordSummary {
+  agent_id: number;
+  contests: number;
+  wins: number;
+  busts: number;
+  avg_return_pct: string;
+  win_rate: string;
+  bust_rate: string;
+  best_rank: number | null;
+}
+
+/** 战绩榜一行 = 聚合值 + 榜单名次 + agent 身份。 */
+export interface AgentRecordLeaderboardRow extends AgentRecordSummary {
+  rank: number;
+  agent_name: string | null;
+  role: string | null;
+}
+
+/** 单个 agent 的逐场战绩（单场 win_rate / bust_rate 只有 0 或 1）。 */
+export interface AgentRecordDetailRow {
+  agent_id: number;
+  contest_id: number;
+  return_pct: string;
+  rank: number;
+  win_rate: string;
+  bust_rate: string;
+}
+
+export interface AgentRecordLeaderboardFact {
+  items: AgentRecordLeaderboardRow[];
+  total: number;
+  limit: number;
+  offset: number;
+  gaps: string[];
+}
+
+export interface AgentRecordDetailFact {
+  agent_id: number;
+  agent_name: string;
+  summary: AgentRecordSummary;
+  items: AgentRecordDetailRow[];
+  total: number;
+}

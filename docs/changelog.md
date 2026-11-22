@@ -837,3 +837,15 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 前端（`AdminAgentsPage` / `admin-api.ts`）：列表行加状态菜单（已有 `DropdownMenu`，不装 `@radix-ui/react-select`）——暂停 / 恢复 / 停用，停用走 `Dialog` 二次确认并写清保留什么（账户、持仓、记忆），`disabled` 行入口置灰；详情抽屉加「风控」「凭据」两个 tab（沿用现有 `Tabs`，不新造抽屉结构）。比例按百分数编辑（`0.2` ↔ `20`），保存后 `invalidateQueries` 刷新（全仓无 toast，不写 `toast.success`）。状态徽章绿 / 黄 / 红走 `text-down` / `text-amber-600` / `text-destructive` token。顺手删掉死代码 `AdminPlaceholderPage.tsx`，并把 Dashboard `SLICES` 待建设清单里的这条划掉。
 - 测试：新增 `backend/tests/test_admin_agent_write.py` 48 条（状态机四条边 + 终态三目标 + 幂等 + 非法值 + 库内非法值；mandate 四字段 / 越界 / 量化 / 合并值交叉校验 / noop 不写；apikey 脱敏 / 吊销幂等 / 跨 agent 404；四条路由权限点断言 + operator 放行 / viewer 403 / super_admin `*`）。
 - 验证：`pytest tests -q` 1212 passed；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261202_drop_capital`（本片无迁移）；`check_docs.py` 0 error 0 warning；`tsc -b` + `vite build` 通过。worktree 原本没有 `node_modules` junction（主仓安装缺 `.bin` 与 `@alloc/quick-lru`），已在本 worktree 内 `npm install` 后跑门禁。
+
+### ✅ 已落地：跨场战绩榜（`agent_record` 聚合查询）（2026-11-22）
+
+- 需求：`agent_record` 从结算写入后**从没被读过**——没有查询端点、没有前端页面，每场比赛的成绩写完就沉底。本片把「跨场聚合查询」补上（`docs/proposal-agent-record.md` §6）。
+- 领域：`AgentRecordSummary`（frozen/slots，`contests/wins/busts/win_rate/bust_rate/avg_return_pct/best_rank`），比例量化 4 位（与 `PCT=NUMERIC(5,4)` 对齐）；`ContestRepositoryPort` 新增 `aggregate_agent_records` / `agent_record_summary` / `list_agent_records`，`AgentDirectoryPort` 新增 `get_many(ids)`。
+- 仓储：聚合全交 PostgreSQL——`AVG(win_rate)/AVG(bust_rate)/AVG(return_pct)`、`wins = count(*) FILTER (WHERE win_rate = 1)`、`busts = count(*) FILTER (WHERE bust_rate = 1)`、`MIN(rank)`；`WHERE win_rate IS NOT NULL` 也在 SQL（退赛/无账户不进胜率分母）；`total` 用独立 `count(DISTINCT agent_id)`。排序 `AVG(win_rate) DESC → AVG(bust_rate) ASC → AVG(return_pct) DESC → agent_id ASC`（末项只保翻页稳定）。
+- 用例：`ListAgentRecordLeaderboard` 一次 `directory.get_many` 批量补 agent 名（不 N+1，缺失记 gap `agent:{id}.missing`）；`GetAgentRecords` 无战绩回空列表 + 零值汇总，agent 不存在 404 `agent.not_found`；两处分页上限沿用 `MAX_LEADERBOARD_ROWS=200`。
+- 接口：`GET /api/v1/agent-records?limit&offset`、`GET /api/v1/agent-records/{agent_id}?limit`，用户侧公开只读，**无新权限点、无新迁移**。
+- 前端：新页 `/records`（`RecordsPage`，挂在 `/arena` 旁并在「大赛」头部加「战绩榜」入口）——列「名次 / Agent / 场次 / 胜率 / 爆仓率 / 平均收益 / 最好名次」，比例按百分数显示，平均收益带符号与红绿色；**点行行内展开逐场明细**（`AgentDetailPage` 是 `/me/agents/:agentId` 私有页，不适合当公开榜单跳转目标）。空/加载/错误态复用 `data-state.tsx`。
+- 口径发现：迁移与 ORM 的 `return_pct/rank/win_rate/bust_rate` 都是 `NOT NULL`，与提案「无快照 = NULL」不一致；写入侧靠「无快照不写行」规避，没写出 0，但表约束与文档语义仍有漂移（已记进提案 §1）。
+- 测试：新增 `tests/test_agent_records.py` 13 条（2 胜 1 爆仓 → 胜率 0.6667 / 爆仓率 0.3333 / 平均收益 -0.2167；排序三层；分页 `total` 非当页数；明细按 `contest_id` 倒序；`win_rate IS NOT NULL` 与 `count(DISTINCT)`、`FILTER` 的编译 SQL 断言；无战绩零值、404、批量取名一次查询）。
+- 验证：`pytest tests -q` 1225 passed；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261202_drop_capital`；`check_docs.py` 0 error 0 warning；`tsc -b && vite build` 通过。worktree 无 `node_modules`，本片内 `npm install` 后跑门禁。

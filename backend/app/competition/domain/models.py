@@ -236,3 +236,34 @@ class AgentRecord:
             "win_rate": str(self.win_rate),
             "bust_rate": str(self.bust_rate),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRecordSummary:
+    """跨场聚合：一个 agent 在已结算比赛里的总战绩。
+
+    平均、计数全部由 PostgreSQL 聚合（`AVG` / `COUNT FILTER`），Python 只做量化格式化：
+    `PCT` 列是 `NUMERIC(5,4)`、`RATIO` 列是 `NUMERIC(7,4)`，所以统一量化到 4 位。
+    """
+
+    agent_id: int
+    contests: int  # 参与聚合的场次（win_rate 非 NULL 的）
+    wins: int  # win_rate == 1 的场次
+    busts: int  # bust_rate == 1 的场次
+    avg_return_pct: Decimal
+    win_rate: Decimal  # AVG(win_rate)
+    bust_rate: Decimal  # AVG(bust_rate)
+    best_rank: int | None  # MIN(rank)，全是 NULL 时 None
+
+    def to_payload(self) -> dict:
+        step = Decimal("0.0001")
+        return {
+            "agent_id": self.agent_id,
+            "contests": self.contests,
+            "wins": self.wins,
+            "busts": self.busts,
+            "avg_return_pct": str(self.avg_return_pct.quantize(step)),
+            "win_rate": str(self.win_rate.quantize(step)),
+            "bust_rate": str(self.bust_rate.quantize(step)),
+            "best_rank": self.best_rank,
+        }

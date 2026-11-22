@@ -287,6 +287,18 @@ class SqlIdentityRepository:
         row = await self.session.get(AgentRow, agent_id)
         return _agent(row) if row is not None else None
 
+    async def get_agents(self, agent_ids: list[int]) -> dict[int, Agent]:
+        """批量取 agent（榜单一次查完，避免逐行 N+1）。"""
+        ids = list(dict.fromkeys(agent_ids))
+        if not ids:
+            return {}
+        rows = (
+            (await self.session.execute(select(AgentRow).where(AgentRow.id.in_(ids))))
+            .scalars()
+            .all()
+        )
+        return {row.id: _agent(row) for row in rows}
+
     async def get_agent_by_principal(self, principal_id: int) -> Agent | None:
         stmt = (
             select(AgentRow).where(AgentRow.principal_id == principal_id).order_by(AgentRow.id)
