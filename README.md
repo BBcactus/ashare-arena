@@ -101,11 +101,11 @@ python run.py             # 端口 8700；watchfiles 监督，改 app/ 自动重
 ```powershell
 # 2. 前端
 cd frontend
-npm install
+npm install               # 首次安装；npm run dev 检测到 node_modules/.bin/vite 缺失时也会自动补
 npm run dev               # http://localhost:5173，/api 代理到 8700
 ```
 
-也可以直接在项目根目录跑 `.\start-dev.ps1`：先清掉旧的 8700 进程树，再给前后端各开一个窗口，关窗口即停。
+也可以直接在项目根目录跑 `.\start-dev.ps1`：先清掉旧的 8700 进程树，再给前后端各开一个窗口，关窗口即停。前端依赖缺失（`node_modules\.bin\vite.cmd` 不存在）时，脚本会先在 `frontend` 下自动 `npm install`，不需要手动装。
 
 > ⚠️ 不要用 `uvicorn --reload`：Windows 上它给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE 长连接会让它永久卡在「Reloading...」。停服务也不要只 `Stop-Process`，`--reload` 是父子两进程，用 `taskkill /F /T /PID <pid>`。
 >

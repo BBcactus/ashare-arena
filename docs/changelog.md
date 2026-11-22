@@ -24,7 +24,17 @@ code_anchor: []
 - 前端：`AdminDatasourcesPage`（按数据源分组的端点表：时点/间隔/超时·重试/降级链/最近一次健康/探活·触发·暂停恢复·编辑），编辑弹窗是旧值 vs 新值 diff + 二次确认，频率低于下限就地报错并禁存；健康列标注「基础版」。
 - 验证：`pytest` 817 passed（新增 `test_admin_datasources.py` 20 条：注册表覆盖全部调度任务、config 覆盖默认、频率下限拒绝后配置与审计都不动、端点身份不可改、乐观锁冲突、探活不落库只落审计、`enabled=false` 调度器不跑、间隔覆盖生效、手动触发未到时点 409）、`ruff check` 干净、`scripts/check_docs.py` 0 error 0 warning、`alembic heads` 单头 `20261126_watch01`、`tsc -b` + `vite build` 通过。
 - **未做 / 风险**：健康只到「最近一次」，没有成功率 / P95 / 限流命中率的时间序列（需全链路打点 + 存储，属优化阶段）；注册表里三个按需端点（行情/五档/K 线）只提供探活、没有可触发的调度任务；`CollectionSwitch` 是进程内缓存，多 worker 部署时各 worker 各自持有（单实例运行前提，与调度器一致）；`seal` 的 15:00 时点仍只在文档里、代码未注册（与本次无关，另记于 roadmap）。
+### ✅ 已落地：修复前端 dev 启动找不到 vite（2026-11-22）
 
+- 现象：在 `frontend` 执行 `npm run dev` 报 `'vite' 不是内部或外部命令`，但 `node_modules/vite` 目录在、`npm ls --depth=0` 也正常。
+- 根因：`npm run dev` 不会自己装依赖——它只是把 `frontend/node_modules/.bin` 临时加进 PATH 再执行 `vite`。本机 `node_modules` 残缺（只有包目录，缺 `.bin` 命令垫片，`.package-lock.json` 也不在）时 npm 找不到 `vite.cmd`；`start-dev.ps1` 与 README 都假设依赖已装好，没有任何环节兜底。
+- 改动：
+  - 新增 `frontend/scripts/ensure-deps.mjs`：以 `node_modules/.bin/vite(.cmd)` 是否存在判定依赖完整，缺了就在 `frontend` 下执行 `npm install --no-audit --no-fund`；不做全局安装。Windows 用单条固定命令串走 shell 调 `npm.cmd`（避免 Node DEP0190），POSIX 直接 spawn `npm`。
+  - `frontend/package.json` 加 `predev`，`cd frontend && npm run dev` 也会先补依赖。
+  - `start-dev.ps1` 加 `[3/5] 检查前端依赖`（复用同一脚本，失败即 `exit 1`），后端/前端步骤编号改为 `[4/5]`/`[5/5]`。
+  - README / CLAUDE.md 同步说明自动补依赖。
+- 验证：干净 worktree（无 `node_modules`）复现 `'vite' is not recognized`；修复后删除 `.bin` 模拟「有包无链接」，`npm run dev` 的 `predev` 自动 `npm install`，Vite 5.4.21 起在 5173、HTTP 200；同样残缺状态下执行 `start-dev.ps1` 的 `[3/5]` 段同样恢复 `.bin`；`npm run typecheck`、`npm run build` 通过。
+- **未做**：不处理安全软件/同步工具反复删 `.bin` 这类外部损坏；`npm run build` / `typecheck` 前未加同样的自动补依赖，仍按文档先 `npm install`。
 ### ✅ 已落地：后台配置中心 `/admin/config`（切片 C，2026-11-22）
 
 - 断链：`config-and-decoupling.md` §六要求的「配置服务统一入口」一直没落地，代码里只有 `trading/infrastructure/sql_repository.py` 直查 `config` 表（kill_switch 一行）；后台 `/admin/config` 只是 `AdminPlaceholderPage`。

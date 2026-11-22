@@ -25,7 +25,7 @@ function Test-Port {
 Write-Host "== A股竞技场 开发环境 ==" -ForegroundColor Cyan
 
 # 1. 中间件检查
-Write-Host "[1/4] 检查中间件 (WSL: PG 5432 / Redis 6379)..." -ForegroundColor Cyan
+Write-Host "[1/5] 检查中间件 (WSL: PG 5432 / Redis 6379)..." -ForegroundColor Cyan
 if (-not (Test-Port 5432)) {
     Write-Warning "PostgreSQL 5432 不可达 —— 请先在 WSL 里启动 PostgreSQL"
     exit 1
@@ -40,7 +40,7 @@ Write-Host "      中间件 OK" -ForegroundColor Green
 # 幂等：库已是最新时 alembic 直接通过、不产生变更，所以每次启动跑一遍没副作用。
 # 迁移失败必须停止启动——带病起来的服务只会在请求时才炸，比直接失败更难查。
 # 放在清理旧进程之前：迁移失败时不会先杀掉还在正常服务的旧后端，脚本直接退出即可。
-Write-Host "[2/4] 执行数据库迁移 (alembic upgrade head)..." -ForegroundColor Cyan
+Write-Host "[2/5] 执行数据库迁移 (alembic upgrade head)..." -ForegroundColor Cyan
 $py = Join-Path $root "backend\.venv\Scripts\python.exe"
 if (-not (Test-Path $py)) {
     Write-Warning "找不到 $py —— 请先在 backend 下创建 venv 并安装依赖"
@@ -60,7 +60,23 @@ try {
 }
 Write-Host "      迁移 OK（已是最新或已升级到 head）" -ForegroundColor Green
 
-# 3. 后端
+# 3. 前端依赖
+# 与 `npm run dev` 的 predev 共用同一份检查（frontend\scripts\ensure-deps.mjs）：
+# 依赖没装或 node_modules 残缺（有包目录、缺 .bin 链接）时，npm run dev 报的是
+# 「'vite' 不是内部或外部命令」。这里先补依赖再启动，失败就不往下走。
+Write-Host "[3/5] 检查前端依赖..." -ForegroundColor Cyan
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    Write-Warning "找不到 node —— 请先安装 Node.js LTS（https://nodejs.org/），再重试"
+    exit 1
+}
+& node (Join-Path $root "frontend\scripts\ensure-deps.mjs")
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "前端依赖检查失败（退出码 $LASTEXITCODE），已停止启动。"
+    exit 1
+}
+Write-Host "      前端依赖 OK" -ForegroundColor Green
+
+# 4. 后端
 
 function Get-PortOwners {
     param([int]$port)
@@ -119,22 +135,22 @@ Stop-PortOwner -port 8700 -name backend
 # 所以起之前同样要按 pid 文件 + 端口清干净。
 Stop-PortOwner -port 5173 -name frontend
 
-Write-Host "[3/4] 启动后端 http://localhost:8700 ..." -ForegroundColor Cyan
+Write-Host "[4/5] 启动后端 http://localhost:8700 ..." -ForegroundColor Cyan
 $backendWin = Start-Process powershell -ArgumentList @(
     "-NoExit", "-Command",
     "cd '$root\backend'; .\.venv\Scripts\python.exe run.py"
 ) -PassThru
 $backendWin.Id | Set-Content -Path (Join-Path $root ".dev-backend.pid") -Encoding ascii
 
-# 4. 前端
-Write-Host "[4/4] 启动前端 http://localhost:5173 ..." -ForegroundColor Cyan
+# 5. 前端
+Write-Host "[5/5] 启动前端 http://localhost:5173 ..." -ForegroundColor Cyan
 $frontendWin = Start-Process powershell -ArgumentList @(
     "-NoExit", "-Command",
     "cd '$root\frontend'; npm run dev"
 ) -PassThru
 $frontendWin.Id | Set-Content -Path (Join-Path $root ".dev-frontend.pid") -Encoding ascii
 
-# 4. 访问地址
+# 6. 访问地址
 # 前后端都绑 0.0.0.0，局域网设备用本机 IPv4 访问。取「有默认网关 + DHCP」的物理网卡，
 # 并排除 WSL / Tailscale / Meta(Quest Link) / Hyper-V 等虚拟网卡——它们也有默认网关，
 # 但局域网里的手机连不上（本机实测：Meta 网卡 198.18.0.1 会盖过 WLAN 的 192.168.x.x）。
