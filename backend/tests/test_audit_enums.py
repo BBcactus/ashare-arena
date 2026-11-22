@@ -118,27 +118,6 @@ async def _check_constraints(conn: asyncpg.Connection) -> dict[str, str]:
     return {row["conname"]: row["definition"] for row in rows}
 
 
-async def _ensure_constraints(conn: asyncpg.Connection) -> bool:
-    """确保两条 CHECK 在（迁移没应用就在当前事务里补上）。返回是否补过。"""
-    checks = await _check_constraints(conn)
-    applied = False
-    if "ck_audit_log_actor_type" not in checks:
-        # 归并必须先于加约束，否则历史 human 行会让 ADD CONSTRAINT 失败
-        await conn.execute("UPDATE audit_log SET actor_type = 'owner' WHERE actor_type = 'human'")
-        await conn.execute(
-            "ALTER TABLE audit_log ADD CONSTRAINT ck_audit_log_actor_type "
-            "CHECK (actor_type IN ('owner', 'agent', 'system', 'admin'))"
-        )
-        applied = True
-    if "ck_audit_log_result" not in checks:
-        await conn.execute(
-            "ALTER TABLE audit_log ADD CONSTRAINT ck_audit_log_result "
-            "CHECK (result IN ('success', 'rejected', 'failed'))"
-        )
-        applied = True
-    return applied
-
-
 # --------------------------------------------------------------------------- 代码侧
 
 
@@ -179,30 +158,29 @@ def test_audit_subject_labels_cover_code_write_sites() -> None:
 
 
 async def test_check_constraints_present() -> None:
-    """两条 CHECK 真的在，且归并后不留 `human`。"""
+    """两条 CHECK 真的在，且归并后不留 `human`。
+
+    这里**只断言、不补建**：测试自己建约束就永远测不出「迁移没跑」，
+    那正是本条要防的事。
+    """
     conn = await _connect()
     try:
-        transaction = conn.transaction()
-        await transaction.start()
-        try:
-            applied = await _ensure_constraints(conn)
-            checks = await _check_constraints(conn)
+        checks = await _check_constraints(conn)
 
-            assert "ck_audit_log_actor_type" in checks
-            assert "ck_audit_log_result" in checks
-            assert "actor_type" in checks["ck_audit_log_actor_type"]
-            assert "result" in checks["ck_audit_log_result"]
+        assert "ck_audit_log_actor_type" in checks, (
+            f"audit_log 上没有 ck_audit_log_actor_type，迁移没应用？现有：{sorted(checks)}"
+        )
+        assert "ck_audit_log_result" in checks, (
+            f"audit_log 上没有 ck_audit_log_result，迁移没应用？现有：{sorted(checks)}"
+        )
+        assert "actor_type" in checks["ck_audit_log_actor_type"]
+        assert "result" in checks["ck_audit_log_result"]
 
-            if applied:
-                # 事务内验证归并：human 全部变 owner，owner 行数 = 55 + 193
-                assert (
-                    await conn.fetchval(
-                        "select count(*) from audit_log where actor_type = 'human'"
-                    )
-                    == 0
-                )
-        finally:
-            await transaction.rollback()
+        # 归并真的生效了：human 全部变 owner
+        assert (
+            await conn.fetchval("select count(*) from audit_log where actor_type = 'human'")
+            == 0
+        )
     finally:
         await conn.close()
 
@@ -211,10 +189,12 @@ async def test_illegal_audit_values_rejected() -> None:
     """写非法 `actor_type` / `result` 直接报错，而不是静默落一行筛不出来的数据。"""
     conn = await _connect()
     try:
+        if "ck_audit_log_actor_type" not in await _check_constraints(conn):
+            pytest.skip("迁移 20261206_audit_actor_type 没应用，CHECK 用例跳过")
+
         transaction = conn.transaction()
         await transaction.start()
         try:
-            await _ensure_constraints(conn)
 
             illegal = [
                 (

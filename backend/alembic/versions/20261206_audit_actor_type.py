@@ -33,15 +33,17 @@ depends_on = None
 def upgrade() -> None:
     # 归并：human 与 owner 是同一个概念，保留 owner（文档口径）
     op.execute("UPDATE audit_log SET actor_type = 'owner' WHERE actor_type = 'human'")
-    # 结构防线：以后写错值直接报错，而不是静默长出一批筛不出来的行
+    # 结构防线：以后写错值直接报错，而不是静默长出一批筛不出来的行。
+    # 名字传裸的——`NAMING_CONVENTION["ck"]` 是 `ck_%(table_name)s_%(constraint_name)s`，
+    # 传 `ck_audit_log_actor_type` 会得到 `ck_audit_log_ck_audit_log_actor_type`（双前缀）。
     op.create_check_constraint(
-        "ck_audit_log_actor_type",
+        "actor_type",
         "audit_log",
         "actor_type IN ('owner', 'agent', 'system', 'admin')",
     )
     # 同一类漂移：result 的注释写的是 ok/denied/error，真库是 success/rejected/failed
     op.create_check_constraint(
-        "ck_audit_log_result",
+        "result",
         "audit_log",
         "result IN ('success', 'rejected', 'failed')",
     )
