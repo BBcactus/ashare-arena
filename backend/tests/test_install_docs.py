@@ -142,7 +142,8 @@ def test_step_five_asks_owner_for_init_config() -> None:
     assert "只落库、还不参与投递判定" in text
     assert "少给的键会被丢掉" in text
     assert "单票不能大于总仓" in text
-    assert "不返回 `playbook_id`" in text
+    assert "`playbook_id`（主用打法）" in text
+    assert "`additional_playbook_ids`（附加参考）" in text
     assert f"{BASE}/me/agents/<agent_id>?tab=manage" in text
     assert f"{BASE}/admin/accounts" in text
     assert "用户端 `/me/accounts` 只能看" in text

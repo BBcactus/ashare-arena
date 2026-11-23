@@ -125,7 +125,11 @@ class Agent:
     engine: AgentEngine | None = None  # 绑定的执行端；None=未绑定
     engine_bound_at: datetime | None = None
     owner_user_id: int | None = None  # 归属用户（principal kind=user）；NULL=平台公共 agent
+    #: **主打法**：prompt 拼装 / 预设订阅 / 风控读的就是这一个（`agent.playbook_id`）。
     playbook_id: int | None = None
+    #: 附加打法（`agent_playbook_link`）：只作参考清单，不参与 prompt 与风控判定。
+    #: 主打法永远不会出现在这里（服务层归一，见 `UpdateAgentProfile`）。
+    additional_playbook_ids: tuple[int, ...] = ()
     created_at: datetime | None = None
     updated_at: datetime | None = None
     # 软删水位：有历史的 agent 删除时只置这个 + status=disabled，行留着供历史追溯。

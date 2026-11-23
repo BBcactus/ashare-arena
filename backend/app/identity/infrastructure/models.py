@@ -82,6 +82,29 @@ class Agent(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(TZ)
 
 
+class AgentPlaybookLink(Base):
+    """agent 的**附加打法**（item 122）：主打法仍在 `agent.playbook_id`。
+
+    为什么要单独一张表：一个 agent 可以同时参考多套打法，但 prompt 拼装、预设订阅、
+    风控只认**一个**主（`agent.playbook_id`），所以主不是一个外键数组，附加才用关联表。
+    `(agent_id, playbook_id)` 直接做复合主键——关联行没有自身属性，不需要代理 id。
+
+    两个 FK 都 `ondelete=CASCADE`：删 agent 或删打法时关联行跟着走，不留孤儿。
+    这也是 identity 唯一一处指向 strategy 的外键：主绑定刻意保持「只存 id、不建 FK」
+    的旧口径（跨域解耦），附加表只承载展示/参考，建 FK 换来的是删除一致性。
+    """
+
+    __tablename__ = "agent_playbook_link"
+
+    agent_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("agent.id", ondelete="CASCADE"), primary_key=True
+    )
+    playbook_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("playbook.id", ondelete="CASCADE"), primary_key=True
+    )
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
 class UserAccount(Base):
     """用户登录凭证：账号密码 → JWT（agent 侧仍用 sk-xxx apikey，两条路互不影响）。"""
 

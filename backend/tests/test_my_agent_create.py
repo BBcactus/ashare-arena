@@ -19,7 +19,8 @@ import pytest
 from app.core.config import settings
 from app.identity.application.agents import CreateAgent
 from app.identity.domain.models import Agent, AgentStatus, AutoLevel, Mandate, Principal
-from app.shared.kernel.errors import Conflict
+from app.identity.domain.ports import PlaybookRef
+from app.shared.kernel.errors import Conflict, Forbidden
 
 
 class RecordingRepo:
@@ -81,9 +82,15 @@ class FakeCatalog:
         *,
         roles: dict[str, dict[str, Any]] | None = None,
         playbooks: set[int] | None = None,
+        visible: set[int] | None = None,
+        allowed: list[str] | None = None,
     ) -> None:
         self.roles = roles if roles is not None else {"稳健打板手": RICH_MANDATE}
         self.playbooks = playbooks if playbooks is not None else {3, 9}
+        # `visible=None` = 已存在的都可见；给了集合就只认集合里的（模拟他人私有打法）。
+        self.visible = visible
+        # `allowed=None` = 角色不限制 allowed_playbooks（[] 在真实适配器里同样是 None）。
+        self.allowed = allowed
 
     async def role_mandate(self, name: str) -> dict[str, Any] | None:
         return self.roles.get(name)
@@ -92,7 +99,21 @@ class FakeCatalog:
         return playbook_id in self.playbooks
 
     async def allowed_playbooks(self, name: str) -> list[str] | None:
-        return None
+        return self.allowed
+
+    async def visible_playbooks(
+        self,
+        playbook_ids: list[int],
+        *,
+        viewer_user_id: int | None,
+        viewer_is_admin: bool = False,
+    ) -> dict[int, PlaybookRef]:
+        visible = self.visible if self.visible is not None else self.playbooks
+        return {
+            playbook_id: PlaybookRef(playbook_id=playbook_id, key=f"custom_{playbook_id}")
+            for playbook_id in playbook_ids
+            if playbook_id in visible
+        }
 
 
 def _use_case(catalog: FakeCatalog | None = None) -> tuple[CreateAgent, RecordingRepo, RecordingEvents]:
@@ -265,3 +286,84 @@ async def test_update_agent_can_toggle_autoexec():
 
     assert repo.calls[0]["autoexec_enabled"] is True
     assert repo.committed is True
+
+
+# ---------------------------------------------------------------------------
+# 多打法（item 122）：主打法只有一个，附加是整组替换的参考清单
+# ---------------------------------------------------------------------------
+
+
+class LinkRepo(ProfileRepo):
+    """在 ProfileRepo 上补附加关联表：记录最后一次整组替换的结果。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.additional_calls: list[list[int]] = []
+
+    async def replace_additional_playbooks(
+        self, agent_id: int, playbook_ids: Any
+    ) -> None:
+        self.additional_calls.append(list(playbook_ids))
+
+
+def _link_use_case(catalog: FakeCatalog | None = None) -> tuple[Any, LinkRepo]:
+    from app.identity.application.agents import UpdateAgentProfile
+
+    repo = LinkRepo()
+    return UpdateAgentProfile(repo, catalog or FakeCatalog()), repo
+
+
+async def test_additional_excludes_main_and_dedupes():
+    use_case, repo = _link_use_case(FakeCatalog(playbooks={3, 9, 11}))
+
+    result = await use_case.execute(agent_id=1, additional_playbook_ids=[3, 9, 9, 11])
+
+    # 主 3 被剔除；9 重复只留一份
+    assert repo.additional_calls == [[9, 11]]
+    assert any("主打法 3" in warning for warning in result.warnings)
+    assert repo.committed is True
+
+
+async def test_additional_only_update_does_not_touch_main():
+    use_case, repo = _link_use_case()
+
+    await use_case.execute(agent_id=1, additional_playbook_ids=[9])
+
+    assert repo.additional_calls == [[9]]
+    # 只改附加：不能顺手把主写回去/清掉
+    assert "playbook_id" not in repo.calls[0]
+    assert "clear_playbook" not in repo.calls[0]
+
+
+async def test_additional_hidden_raises_403_before_write():
+    catalog = FakeCatalog(playbooks={3, 9, 11}, visible={9})
+    use_case, repo = _link_use_case(catalog)
+
+    with pytest.raises(Forbidden) as excinfo:
+        await use_case.execute(agent_id=1, additional_playbook_ids=[9, 11])
+
+    assert excinfo.value.code == "strategy.playbook_not_visible"
+    assert excinfo.value.detail == {"playbook_ids": [11]}
+    assert repo.calls == []
+    assert repo.additional_calls == []
+    assert repo.committed is False
+
+
+async def test_additional_empty_list_clears_links():
+    use_case, repo = _link_use_case()
+
+    result = await use_case.execute(agent_id=1, additional_playbook_ids=[])
+
+    assert repo.additional_calls == [[]]
+    assert result.warnings == ()
+    assert repo.committed is True
+
+
+async def test_additional_outside_allowed_playbooks_only_warns():
+    catalog = FakeCatalog(playbooks={3, 9}, allowed=["preset_breakout"])
+    use_case, repo = _link_use_case(catalog)
+
+    result = await use_case.execute(agent_id=1, additional_playbook_ids=[9])
+
+    assert repo.additional_calls == [[9]]
+    assert any("allowed_playbooks" in warning for warning in result.warnings)

@@ -1,9 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ChevronLeft,
   RefreshCw,
   Settings,
+  Star,
 } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
@@ -39,6 +41,7 @@ import {
   type DynamicView,
 } from "@/lib/agent-tabs";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
+import { listPlaybooks } from "@/lib/strategy-api";
 import { useMyAgent } from "@/lib/user-queries";
 import { engineLabel } from "@/lib/user-auth";
 
@@ -83,6 +86,12 @@ export function AgentDetailPage() {
   );
   const agentQuery = useMyAgent(Number.isFinite(id) ? id : null);
   const bindings = useAgentAccounts(Number.isFinite(id) ? id : null);
+  // 只为了把 id 翻成名字；可见性 / 状态都交给后端，前端不自己筛。
+  const playbooks = useQuery({
+    queryKey: ["strategy", "playbooks"],
+    queryFn: () => listPlaybooks(),
+    staleTime: 60_000,
+  });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dialog, setDialog] = useState<
     "edit" | "bind" | "unbind" | "delete" | null
@@ -142,6 +151,11 @@ export function AgentDetailPage() {
   };
 
   const agent = agentQuery.data;
+  const playbookNames = new Map(
+    (playbooks.data?.fact?.items ?? []).flatMap((item) =>
+      item.id == null ? [] : [[item.id, item.name] as const],
+    ),
+  );
 
   if (agentQuery.isLoading) {
     return <Skeleton className="h-40 w-full" />;
@@ -223,9 +237,34 @@ export function AgentDetailPage() {
                 </Hint>
               ) : null}
             </div>
-            <p className="text-xs text-muted-foreground">
-              {agent.role || "未设角色"} · 历史 {agent.history_summary.total} 条
-            </p>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              <span>
+                {agent.role || "未设角色"} · 历史 {agent.history_summary.total} 条
+              </span>
+              {agent.playbook_id != null &&
+              playbookNames.has(agent.playbook_id) ? (
+                <Badge
+                  variant="secondary"
+                  className="gap-1 text-[10px] font-normal"
+                >
+                  <Star className="size-3 fill-current" />
+                  {playbookNames.get(agent.playbook_id)}
+                </Badge>
+              ) : null}
+              {(agent.additional_playbook_ids ?? [])
+                .filter((playbookId) => playbookId !== agent.playbook_id)
+                .map((playbookId) =>
+                  playbookNames.has(playbookId) ? (
+                    <Badge
+                      key={playbookId}
+                      variant="outline"
+                      className="text-[10px] font-normal"
+                    >
+                      {playbookNames.get(playbookId)}
+                    </Badge>
+                  ) : null
+                )}
+            </div>
           </div>
         </div>
         <Button

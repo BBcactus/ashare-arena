@@ -179,6 +179,7 @@ async def get_agent(agent_id: int):
             "auto_level": agent.auto_level.value,
             "autoexec_enabled": agent.autoexec_enabled,
             "playbook_id": agent.playbook_id,
+            "additional_playbook_ids": list(agent.additional_playbook_ids),
             "memory_namespace": agent.memory_namespace,
             "max_held_orders_per_day": agent.max_held_orders_per_day,
             "mandate": {
@@ -331,6 +332,10 @@ async def me(identity: AgentIdentityDep):
             "auto_level": agent.auto_level.value,
             "can_write": agent.can_write,
             "autoexec_enabled": agent.autoexec_enabled,
+            # 主打法 + 附加打法（item 122）：主只有一个，附加是参考清单。
+            # 老版本 agent 读不到这两个键也不影响（没用它们做权限判定）。
+            "playbook_id": agent.playbook_id,
+            "additional_playbook_ids": list(agent.additional_playbook_ids),
             "memory_namespace": agent.memory_namespace,
             "max_held_orders_per_day": agent.max_held_orders_per_day,
             "mandate": {

@@ -6,11 +6,12 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.application.admin_binding import AgentBinding
 from app.identity.infrastructure.models import Agent as AgentRow
+from app.identity.infrastructure.models import AgentPlaybookLink as AgentPlaybookLinkRow
 from app.shared.kernel.errors import NotFound
 from app.strategy.infrastructure.models import PlaybookRow, RoleRow
 
@@ -43,5 +44,13 @@ class SqlAgentBindingRepository:
             raise NotFound(f"agent {agent_id} 不存在", code="agent.not_found")
         row.role = role
         row.playbook_id = playbook_id
+        if playbook_id is not None:
+            # 后台把某个附加打法提成主绑定：附加表里同 id 的行删掉，主不能同时是附加。
+            await self._session.execute(
+                delete(AgentPlaybookLinkRow).where(
+                    AgentPlaybookLinkRow.agent_id == agent_id,
+                    AgentPlaybookLinkRow.playbook_id == playbook_id,
+                )
+            )
         await self._session.flush()
         return AgentBinding(agent_id=row.id, role=row.role, playbook_id=row.playbook_id)

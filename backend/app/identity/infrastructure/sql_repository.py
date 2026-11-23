@@ -1,6 +1,8 @@
 """`IdentityRepositoryPort` 的 PostgreSQL 实现。"""
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 
@@ -25,6 +27,9 @@ from app.identity.domain.models import (
 )
 from app.identity.infrastructure.models import (
     Agent as AgentRow,
+)
+from app.identity.infrastructure.models import (
+    AgentPlaybookLink as AgentPlaybookLinkRow,
 )
 from app.identity.infrastructure.models import (
     ApiKey as ApiKeyRow,
@@ -233,6 +238,57 @@ class SqlIdentityRepository:
     async def commit(self) -> None:
         await self.session.commit()
 
+    # -- 附加打法（agent_playbook_link，item 122） -------------------------
+
+    async def _additional_links(
+        self, agent_ids: Sequence[int]
+    ) -> dict[int, tuple[int, ...]]:
+        """一次查完一批 agent 的附加打法，避免列表页 N+1。"""
+        ids = list(dict.fromkeys(agent_ids))
+        if not ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(
+                    AgentPlaybookLinkRow.agent_id,
+                    AgentPlaybookLinkRow.playbook_id,
+                )
+                .where(AgentPlaybookLinkRow.agent_id.in_(ids))
+                .order_by(
+                    AgentPlaybookLinkRow.agent_id,
+                    AgentPlaybookLinkRow.created_at,
+                    AgentPlaybookLinkRow.playbook_id,
+                )
+            )
+        ).all()
+        grouped: dict[int, list[int]] = {}
+        for agent_id, playbook_id in rows:
+            grouped.setdefault(agent_id, []).append(playbook_id)
+        return {agent_id: tuple(items) for agent_id, items in grouped.items()}
+
+    async def _with_links(self, agents: Sequence[Agent]) -> list[Agent]:
+        """把附加打法挂回聚合：`Agent` 是不可变值对象，用 replace 生成新实例。"""
+        links = await self._additional_links([agent.id for agent in agents])
+        return [
+            replace(agent, additional_playbook_ids=links.get(agent.id, ()))
+            for agent in agents
+        ]
+
+    async def replace_additional_playbooks(
+        self, agent_id: int, playbook_ids: Sequence[int]
+    ) -> None:
+        """整组替换附加打法（空列表 = 清空）；调用方负责去重与可见性校验。"""
+        await self.session.execute(
+            delete(AgentPlaybookLinkRow).where(AgentPlaybookLinkRow.agent_id == agent_id)
+        )
+        seen: set[int] = set()
+        for playbook_id in playbook_ids:
+            if playbook_id in seen:
+                continue
+            seen.add(playbook_id)
+            self.session.add(AgentPlaybookLinkRow(agent_id=agent_id, playbook_id=playbook_id))
+        await self.session.flush()
+
     # -- principal / agent ------------------------------------------------
 
     async def create_principal(self, *, kind: str, display_name: str) -> Principal:
@@ -289,7 +345,9 @@ class SqlIdentityRepository:
 
     async def get_agent(self, agent_id: int) -> Agent | None:
         row = await self.session.get(AgentRow, agent_id)
-        return _agent(row) if row is not None else None
+        if row is None:
+            return None
+        return (await self._with_links([_agent(row)]))[0]
 
     async def get_agents(self, agent_ids: list[int]) -> dict[int, Agent]:
         """批量取 agent（榜单一次查完，避免逐行 N+1）。"""
@@ -301,18 +359,21 @@ class SqlIdentityRepository:
             .scalars()
             .all()
         )
-        return {row.id: _agent(row) for row in rows}
+        agents = await self._with_links([_agent(row) for row in rows])
+        return {agent.id: agent for agent in agents}
 
     async def get_agent_by_principal(self, principal_id: int) -> Agent | None:
         stmt = (
             select(AgentRow).where(AgentRow.principal_id == principal_id).order_by(AgentRow.id)
         )
         row = (await self.session.execute(stmt)).scalars().first()
-        return _agent(row) if row is not None else None
+        if row is None:
+            return None
+        return (await self._with_links([_agent(row)]))[0]
 
     async def list_agents(self) -> list[Agent]:
         rows = (await self.session.execute(select(AgentRow).order_by(AgentRow.id))).scalars()
-        return [_agent(r) for r in rows]
+        return await self._with_links([_agent(r) for r in rows])
 
     async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]:
         rows = (
@@ -322,7 +383,7 @@ class SqlIdentityRepository:
                 .order_by(AgentRow.id)
             )
         ).scalars()
-        return [_agent(r) for r in rows]
+        return await self._with_links([_agent(r) for r in rows])
 
     async def list_agents_by_owner_page(
         self,
@@ -368,7 +429,7 @@ class SqlIdentityRepository:
                 .limit(limit)
             )
         ).scalars()
-        return [_agent(r) for r in rows], total
+        return await self._with_links([_agent(r) for r in rows]), total
 
     async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
         row = (
@@ -378,7 +439,9 @@ class SqlIdentityRepository:
                 )
             )
         ).scalars().first()
-        return _agent(row) if row is not None else None
+        if row is None:
+            return None
+        return (await self._with_links([_agent(row)]))[0]
 
     async def _update_agent_row(self, agent_id: int, values: dict[str, object]) -> Agent | None:
         if values:
@@ -389,7 +452,9 @@ class SqlIdentityRepository:
         row = (
             await self.session.execute(select(AgentRow).where(AgentRow.id == agent_id))
         ).scalars().first()
-        return _agent(row) if row is not None else None
+        if row is None:
+            return None
+        return (await self._with_links([_agent(row)]))[0]
 
     async def update_agent_profile(
         self,
@@ -413,6 +478,15 @@ class SqlIdentityRepository:
             values["playbook_id"] = playbook_id
         elif clear_playbook:
             values["playbook_id"] = None
+        if playbook_id is not None:
+            # 主打法不能同时留在附加表里（服务层会再提示一次）；这里兜底保证
+            # 任何写主绑定的入口（用户 PATCH / 后台绑定）都不会留下重复语义。
+            await self.session.execute(
+                delete(AgentPlaybookLinkRow).where(
+                    AgentPlaybookLinkRow.agent_id == agent_id,
+                    AgentPlaybookLinkRow.playbook_id == playbook_id,
+                )
+            )
         if mandate is not None:
             values.update(
                 max_position_pct=float(mandate.max_position_pct),

@@ -175,7 +175,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 46 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate） |
+| 46 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate/playbook_id、附加 additional_playbook_ids） |
 | 47 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
 | 48 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
 | 49 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |

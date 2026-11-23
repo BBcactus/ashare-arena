@@ -1,6 +1,8 @@
 """身份接入的仓储端口（domain 层）。"""
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -83,6 +85,18 @@ class IdentityRepositoryPort(Protocol):
 
         `playbook_id=None` 语义是「不动」；要解绑请传 `clear_playbook=True`。
         `autoexec_enabled=None` 也是「不动」（布尔开关没有「清空」语义）。
+
+        写入主打法时，实现方必须顺手删掉同 id 的附加关联（主不能同时是附加）。
+        """
+        ...
+
+    async def replace_additional_playbooks(
+        self, agent_id: int, playbook_ids: Sequence[int]
+    ) -> None:
+        """整组替换附加打法（空列表 = 清空），由调用方负责去重与可见性校验。
+
+        读侧口径：`get_agent` / 列表方法返回的 `Agent.additional_playbook_ids`
+        必须已包含当前关联（不是让调用方再查一次）。
         """
         ...
 
@@ -212,6 +226,14 @@ class RolePresetPort(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class PlaybookRef:
+    """identity 眼里的一行打法目录：只要 id 与 key（key 用来对 `allowed_playbooks`）。"""
+
+    playbook_id: int
+    key: str
+
+
 class RoleCatalogPort(Protocol):
     """读 strategy 域的角色与打法目录，只读。
 
@@ -230,5 +252,20 @@ class RoleCatalogPort(Protocol):
 
         `None` = 不限制；`[]` = **什么都不允许**。两者不是一回事，调用方不要用
         `or []` 把 `None` 折成空列表。
+        """
+        ...
+
+    async def visible_playbooks(
+        self,
+        playbook_ids: list[int],
+        *,
+        viewer_user_id: int | None,
+        viewer_is_admin: bool = False,
+    ) -> dict[int, PlaybookRef]:
+        """这批打法里**当前查看者可见**的那些（id → key）。
+
+        不存在与不可见用同一种结果表示（不在返回的 dict 里）：调用方不需要、也不该
+        区分「没有这个打法」和「别人的私有打法」，两者都是 403
+        `strategy.playbook_not_visible`。
         """
         ...
