@@ -1,7 +1,8 @@
 """接入文档（`install.md` / `install/{engine}.md` / `SKILL.md`）的一致性。
 
 守三件事：
-1. 六步骨架齐全，且**不写死 localhost**（agent 在别的机器上读，写死就连不上）；
+1. 七步骨架齐全（含「与 owner 确认初始化配置」），且**不写死 localhost**
+   （agent 在别的机器上读，写死就连不上）；
 2. 每个引擎的 MCP 写法互不相同（Claude 的 `claude mcp add` / Codex 的 TOML / 其余 JSON）；
 3. 文档里出现的每个 `/api/v1/...` 端点都真的注册了——这条最重要：文档写错端点，
    agent 照着做会 404，而人不会替你跑一遍。
@@ -34,8 +35,9 @@ STEPS = (
     "## 2. 记住 apikey",
     "## 3. 配 MCP",
     "## 4. 装 listener",
-    "## 5. 自查与更新",
-    "## 6. 汇报给 owner",
+    "## 5. 与 owner 确认初始化配置",
+    "## 6. 自查与更新",
+    "## 7. 汇报给 owner",
 )
 
 ENDPOINT_RE = re.compile(r"/api/v1/[A-Za-z0-9_./{}-]+")
@@ -84,11 +86,11 @@ def _assert_registered(text: str, *, source: str) -> None:
     assert not missing, f"{source} 里写了未注册的端点：{missing}"
 
 
-# -- 六步骨架 ---------------------------------------------------------------------
+# -- 七步骨架 ---------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("engine", list(ENGINES))
-def test_every_engine_renders_the_six_steps(engine: str) -> None:
+def test_every_engine_renders_the_seven_steps(engine: str) -> None:
     text = render_install_md(BASE, engine)  # type: ignore[arg-type]
 
     for step in STEPS:
@@ -118,6 +120,41 @@ def test_index_lists_every_client_doc() -> None:
 def test_index_asks_owner_before_installing() -> None:
     assert "先问 owner" in render_install_index_md(BASE)
     assert "先问 owner" in render_install_md(BASE, "claude")
+
+
+def test_step_five_asks_owner_for_init_config() -> None:
+    """第 5 步必须把「预设/自定义、谁能设、设完回读」讲清楚，不能只写一句「配置完成」。
+
+    套餐数字同时钉住种子里的角色名与预算默认值；种子改名/改默认值时这条会红，
+    提醒同步文档，而不是让文档静默漂移。
+    """
+    text = render_install_md(BASE, "claude")
+
+    assert "## 5. 与 owner 确认初始化配置（不可跳过）" in text
+    assert "AskUserQuestion" in text
+    assert "一次只问 1–3 个" in text
+    for package in ("A 稳健打板", "稳健打板手", "B 低吸波段", "低吸潜伏", "C 趋势跟随"):
+        assert package in text
+    assert "PRESET_ROLES" in text and "DEFAULT_BUDGET" in text
+    assert "100 次/日" in text and "100,000,000/日" in text
+    assert "改角色不会自动改 mandate" in text
+    assert "控制台没有总仓输入框" in text
+    assert "只落库、还不参与投递判定" in text
+    assert "少给的键会被丢掉" in text
+    assert "单票不能大于总仓" in text
+    assert "不返回 `playbook_id`" in text
+    assert f"{BASE}/me/agents/<agent_id>?tab=manage" in text
+    assert f"{BASE}/admin/accounts" in text
+    assert "用户端 `/me/accounts` 只能看" in text
+    assert "subscribe_list" in text and "account_query" in text
+
+
+def test_other_engines_use_their_own_ask_tool() -> None:
+    """不是所有客户端都有 AskUserQuestion：别把 Claude Code 的工具栏写进 Codex 文档。"""
+    codex = render_install_md(BASE, "codex")
+
+    assert "AskUserQuestion" not in codex
+    assert "交互确认" in codex
 
 
 # -- 每个引擎的 MCP 写法不同 -------------------------------------------------------
@@ -164,7 +201,8 @@ def test_per_client_doc_is_plain_text() -> None:
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
     assert "先问 owner" in response.text
-    assert "## 6. 汇报给 owner" in response.text
+    assert "## 5. 与 owner 确认初始化配置" in response.text
+    assert "## 7. 汇报给 owner" in response.text
 
 
 def test_index_route_returns_client_table() -> None:

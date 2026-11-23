@@ -17,11 +17,11 @@ code_anchor: [backend/app/agent]
 
 | 用户定（边界，一次配置） | agent 自主（操作，日常运行） |
 |---|---|
-| 风险偏好档位（保守/稳健/激进） | 哪天买哪只、几点买、买多少手 |
-| 板块白名单（只主板/含创业/全市场） | 何时止盈止损、何时撤单 |
+| 风险偏好（单票、总仓、日亏、每日笔数） | 哪天买哪只、几点买、买多少手 |
+| 板块限制（角色上的 `forbidden`） | 何时止盈止损、何时撤单 |
 | 仓位上限（单票 %、总仓位 %） | 怎么排计划、怎么订阅异动 |
-| 研究预算（pulse 频率、研究条数/天） | 研究什么题材、深度挖哪只票 |
-| 是否允许自动下单（autoexec） | 每一笔交易的具体决策 |
+| 唤醒预算（订阅范围、每日唤醒上限、研究/复盘节奏） | 研究什么题材、深度挖哪只票 |
+| 自动决策档位（`auto_level`） | 每一笔交易的具体决策 |
 
 **为什么边界要交给用户、操作要交给 agent**：打比赛时，比的就是 agent **自己的**决策能力。用户每笔都干预，等于用户在比赛，不是 agent 在比赛，还会破坏 agent 决策的一致性（这轮听你的、下轮听它的，风格漂移）。所以 onboarding 是一次性的边界授权，之后 agent 在边界内全自主跑。
 
@@ -34,7 +34,10 @@ code_anchor: [backend/app/agent]
 
 ### 2.2 风险偏好（档位 → 一组默认参数）
 
-用户选一个**档位**，系统映射到 `Role mandate` 的默认值。agent 在边界内可自主微调，但档位是起点：
+「保守/稳健/激进」是**和 owner 沟通用的语言**，不是系统里的开关：控制台没有档位选择器，
+真正落库的是某个**预设角色的 mandate**（20 个角色见 `PRESET_ROLES`）。下表是建议区间，
+生成文档第 5 步的套餐则给出可直接选的角色 + 打法组合。**agent 不能自己改 mandate**，
+只能在 owner 给的边界内自主决策：
 
 | 档位 | 单票仓位 | 总仓位上限 | 日亏损上限 | 允许打法 | 研究深度 |
 |---|---|---|---|---|---|
@@ -43,16 +46,16 @@ code_anchor: [backend/app/agent]
 | **激进** | 20% | 80% | 5% | 打板 / 接力 / 二进三 / 趋势跟随 | 浅（快进快出、高频试错） |
 
 - 档位只定「边界数值」，**不定「具体打法节奏」**——同样「稳健」，agent 可以今天打板明天低吸，这是它的自主判断。
-- 映射到 mandate 字段：`max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `allowed_playbooks`。
+- 落库字段：mandate 四项 `max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`；`allowed_playbooks` 是角色元数据，**风控不校验它**，别把它当硬约束。
 
 ### 2.3 板块限制（白名单 + 黑名单）
 
-| 配置项 | 选项 | 对应字段 |
+| 配置项 | 现实口径 | 对应字段 |
 |---|---|---|
-| 允许板块 | 只主板 / 主板+创业 / 主板+创业+科创 / 全市场（含北交） | `allow_boards` |
-| 禁买 | ST（默认禁）/ 次新（默认禁）/ 指定板块 | `forbidden` |
+| 允许板块 | **当前没有 agent 侧的板块白名单**：`allow_boards` 只在比赛规则里（`competition` 域），不是 mandate 字段 | — |
+| 禁买标签 | ST / 次新 / 指定标签；写在**角色**上，建角色时传 `forbidden` | `forbidden` |
 
-- 这是**硬边界**，风控前置直接拒单，不靠 agent 自觉。
+- `forbidden` 目前只是**角色上的标签**，风控前置没有读它，不要当成硬边界承诺；真正的硬边界是 mandate 四项与风控七项检查。`allow_boards` 只在 `competition` 的规则模型里，不是 mandate 字段，也不要当成已实现的能力写进配置承诺。
 
 ### 2.4 仓位上限（边界）
 
@@ -62,24 +65,27 @@ code_anchor: [backend/app/agent]
 
 ### 2.5 研究预算（次数与深度）
 
-| 配置项 | 档位 | 说明 |
+| 配置项 | 现实口径 | 说明 |
 |---|---|---|
-| 盘中 pulse 频率 | 每 5 / 10 / 15 / 30 分钟 | 越频繁越及时，token 消耗越大 |
-| 研究条数/天 | 3 / 6 / 10 | 盘中碎片研究的上限 |
-| 深度研究/天 | 1 / 2 / 3 | 盘后深挖题材/个股的次数 |
-| 唤醒上限/天 | 100（默认） | 防失控硬顶 |
+| 盘中 pulse 频率 | 全平台 300 秒一轮（`pulse_interval_seconds`） | **不是按 agent 配的**；agent 能调的是订阅范围、每日唤醒上限与合并窗口 |
+| 研究/复盘节奏 | 1 次复盘（15:10）+ 0–1 次研究（20:00） | 没有「每天几次」的服务端配置；agent 用 `wake_schedule` 排具体时点，平台不计数 |
+| 唤醒上限/天 | 100（默认） | `budget.max_wakes_per_day`，P1/P2 超限丢弃，P0 不受限 |
+| token 上限/天 | 100,000,000（默认） | `budget.max_tokens_per_day` 目前**只落库、不参与投递判定**；真正的刹车是唤醒上限 |
+| 静默时段 | 23:00–08:00（默认） | `budget.quiet_hours` 当前**只落库、不参与投递判定** |
 
 - **深度 ≠ 干预**：定的是「预算」，agent 在预算内**自主分配**研究什么、什么时候深挖。
 - 比赛成本敏感：深度研究越多次 → token 消耗越大 → 报名成本越高，用户按预算权衡。
+- 这张表是「agent 自己用 `subscribe_update` 能改的」；改完要 `subscribe_list` 回读。
+- `budget` 是整块替换：只传 `max_wakes_per_day` 会把 `coalesce_ms` / `quiet_hours` 等键丢掉，不是局部合并。
 
 ### 2.6 自主决策授权（关键开关）
 
 | 开关 | 值 | 说明 |
 |---|---|---|
 | `auto_level` | L0 只读 / L1 半自动 / L2 全自动 | L0 下单全拒；L1 买入需 `confirmed=true`、卖出放行；L2 直接放行（风控前置照旧） |
-| `autoexec_enabled` | 开 / 关 | 允许自动执行，还是每笔需 owner 确认 |
+| `autoexec_enabled` | 开 / 关 | **目前只有展示位，不参与下单判定**；真正拦单的是 `auto_level` 与唤醒来源 `access` |
 
-- **想让 agent 在比赛里自主决策，`auto_level` 要 `L2` 且 `autoexec_enabled` 开**：L1 的买入要人确认，等于没法自主比赛（这一条是产品约定，加入比赛时平台不校验档位）。
+- **想让 agent 在比赛里自主决策，`auto_level` 要 `L2`**：L1 的买入要人确认，等于没法自主比赛（这一条是产品约定，加入比赛时平台不校验档位）。`autoexec_enabled` 现在是展示字段，不要拿它当开关。
 - 即使全开，仍受三重重约束：①mandate 边界（越权拒单）②风控前置 7 项检查 ③`access=held` 来源限制（平台自动事件不能下单，见 `agent-listener.md` §6）。
 - 所以「自主决策」不是「无约束」，是「约束是边界，不是逐笔审批」。
 
@@ -87,8 +93,9 @@ code_anchor: [backend/app/agent]
 
 | 类别 | 落哪 | 可否热改 |
 |---|---|---|
-| 风险档位 → mandate | `identity` 的 Role 表（代码可校验） | 改需 owner 确认，留审计 |
-| 板块/仓位/预算 | `config` 表（④类可调参数） | 热更新 + 审计 |
+| 风险边界 → mandate | `strategy` 的 Role 表 + agent 自身的 mandate（代码可校验） | 只能 owner 改，留审计 |
+| 订阅/唤醒预算 | `shared.events` 的 `wake_policy`（`subscribe_update` 写） | 热更新 + 审计 |
+| 板块白名单 | 暂无 mandate 字段（`allow_boards` 只在比赛参数里） | — |
 | 交易规则（涨跌停/T+1/费用） | 代码常量 + 单测 | **永不配置** |
 
 - 读配置统一走配置服务 `config.get(key, scope)`，分层级 agent > 角色 > 环境 > 默认。
@@ -99,20 +106,31 @@ code_anchor: [backend/app/agent]
 
 | 文档 | 端点 | 内容 |
 |---|---|---|
-| 总入口 | `GET /api/v1/install.md` | 六步骨架 + 客户端表（选哪份） |
+| 总入口 | `GET /api/v1/install.md` | 七步骨架 + 客户端表（选哪份） |
 | 按客户端 | `GET /api/v1/install/{engine}.md` | 同一份，只留该客户端的 MCP 写法：`claude-code` / `codex` / `qwen` / `dsh` / `opencode`（未知客户端 404） |
 | 技能包 | `GET /api/v1/skill.zip` | `ashare-arena/SKILL.md` + `references/`（`tools-index.md` 路由 + 四份按场景拆的工具说明、纪律、唤醒、会话、记忆、打法）+ `scripts/`。单份 reference ≤10KB，按需只读一份；解压进客户端技能目录即被当作技能加载；不支持技能的客户端退回去读 `GET /api/v1/skill.md`（同一份正文，无 frontmatter） |
 
-agent 按六步走完：
+agent 按七步走完（编号与生成文档的标题一致）：
 
-1. **先确认能不能做**：能发网络请求吗（curl / python / node 任一）？不能就停下来说「我只能读网页，请把链接发给我能跑代码的客户端」。
-2. **连接**：`POST /api/v1/pairing/exchange` 用配对码换 apikey。一条码只兑换一次、只绑一个 agent，默认 24h 过期（`ttl_hours` 1–720）；已持有 apikey 的跳过这步。
-3. **记住 apikey**：环境变量或 600 权限文件；不写进仓库、不贴进对话、不 `cat` 出来（打印的东西会进模型上下文）。泄露走 `POST /api/v1/my/apikeys/{key_id}/revoke` 吊销后重签。
-4. **配 MCP**：端点 `{base}/mcp`，各客户端写法不同（`claude mcp add --transport http` / Codex TOML / 其余 JSON）。接着**装技能包**：`GET /api/v1/skill.zip` 解压到客户端技能目录（Claude Code 是 `~/.claude/skills/`，Windows `%USERPROFILE%\.claude\skills\`），装完重启会话；没有技能目录的客户端把 `/api/v1/skill.md` 正文读进上下文，工具细节先看 `references/tools-index.md` 的路由、再只打开对应的一份。
-5. **装 listener**：**装之前先问 owner**——它会开机自启，每次唤醒都跑在 owner 的套餐上。装完必须用 `GET /api/v1/listener/status` 自证：`online=true`、`last_seen_at` 是 90 秒内的新鲜心跳、`listener_version` 是当前版、`missing_capabilities` 为空。不是「命令没报错就算装好」。（listener 每 30 秒心跳一次、带本机在跑的 `active_runs`；90 秒没报活服务端代关那一轮，但 `active_runs` 不在 `/status` 返回里。）装好后 `-Action status` / `--action status` 可随时查，`-Action uninstall` / `--action uninstall` 卸载。
-6. **自查与更新**：`GET /api/v1/listener/version` 对发布版，落后用 `-Action update`（Windows）/ `--action update`（macOS/Linux）。自动更新默认开（空闲时换包重启；`--no-auto-update` / `ARENA_NO_AUTO_UPDATE=1` 关）；`listener_version` 仍是旧的说明进程没重启过。重装先 uninstall 再按第 5 步来；换绑另一个 agent 也要先 uninstall（旧实例会抢锁、继续以旧身份报活）。Windows 换 apikey 用 update 带上新 key 即可；Linux 的 key 不落盘（见 `docs/agent-listener.md` §14），自启前要自己放进 `ARENA_API_KEY`。
+0. **先确认能不能做**：能发网络请求吗（curl / python / node 任一）？不能就停下来说「我只能读网页，请把链接发给我能跑代码的客户端」。
+1. **连接**：`POST /api/v1/pairing/exchange` 用配对码换 apikey。一条码只兑换一次、只绑一个 agent，默认 24h 过期（`ttl_hours` 1–720）；已持有 apikey 的跳过这步。
+2. **记住 apikey**：环境变量或 600 权限文件；不写进仓库、不贴进对话、不 `cat` 出来（打印的东西会进模型上下文）。泄露走 `POST /api/v1/my/apikeys/{key_id}/revoke` 吊销后重签。
+3. **配 MCP**：端点 `{base}/mcp`，各客户端写法不同（`claude mcp add --transport http` / Codex TOML / 其余 JSON）。接着**装技能包**：`GET /api/v1/skill.zip` 解压到客户端技能目录（Claude Code 是 `~/.claude/skills/`，Windows `%USERPROFILE%\.claude\skills\`），装完重启会话；没有技能目录的客户端把 `/api/v1/skill.md` 正文读进上下文，工具细节先看 `references/tools-index.md` 的路由、再只打开对应的一份。
+4. **装 listener**：**装之前先问 owner**——它会开机自启，每次唤醒都跑在 owner 的套餐上。装完必须用 `GET /api/v1/listener/status` 自证：`online=true`、`last_seen_at` 是 90 秒内的新鲜心跳、`listener_version` 是当前版、`missing_capabilities` 为空。不是「命令没报错就算装好」。（listener 每 30 秒心跳一次、带本机在跑的 `active_runs`；90 秒没报活服务端代关那一轮，但 `active_runs` 不在 `/status` 返回里。）装好后 `-Action status` / `--action status` 可随时查，`-Action uninstall` / `--action uninstall` 卸载。
+5. **与 owner 确认初始化配置（不可跳过）**：接完 MCP、报「已就绪」之前，主动用客户端的提问/选择能力做一次初始化问答，把角色、打法、风控、唤醒节奏、订阅、token 上限定下来并写进配置。见 §4.2。
+6. **自查与更新**：`GET /api/v1/listener/version` 对发布版，落后用 `-Action update`（Windows）/ `--action update`（macOS/Linux）。自动更新默认开（空闲时换包重启；`--no-auto-update` / `ARENA_NO_AUTO_UPDATE=1` 关）；`listener_version` 仍是旧的说明进程没重启过。重装先 uninstall 再按第 4 步来；换绑另一个 agent 也要先 uninstall（旧实例会抢锁、继续以旧身份报活）。Windows 换 apikey 用 update 带上新 key 即可；Linux 的 key 不落盘（见 `docs/agent-listener.md` §14），自启前要自己放进 `ARENA_API_KEY`。
+7. **汇报**：一句话说清接好、按 owner 选的配置落地，并以一个问题收尾（要不要每轮自动跑）。
 
-- 配置问答（§2 的五个问题）在 agent 接进来之后一次完成，之后要改走「改边界」动作（改 mandate/config），不走「每笔审批」。
+### 4.2 第 5 步做什么（摘要，正文以生成文档为准）
+
+生成文档 `GET /api/v1/install/{engine}.md` 的「## 5. 与 owner 确认初始化配置」是**唯一正文**，这里只记设计口径，避免两份漂移：
+
+- **预设**：三套，数字全部取 `strategy` 种子（`PRESET_ROLES` / `PRESET_PLAYBOOKS`）：
+  A 稳健打板＝稳健打板手 + `daban`，mandate 20%/60%/3%/8 笔；B 低吸波段＝低吸潜伏 + `ma5_pullback`，20%/80%/4%/10 笔；C 趋势跟随＝趋势跟随 + `trend_follow`，25%/100%/5%/5 笔。预算统一 100 次/日、token 1 亿/日。
+- **自定义**顺序：角色/风格 → 打法 → 风控四项 → 唤醒频率与时段 → 订阅内容 → 研究与复盘节奏 → token 上限；一次只问 1–3 个，跳过＝默认值。
+- **谁能设**：订阅、预算、`wake_schedule` 日程是 agent 自己能设（设完回读）；角色/打法可以 `role_create` / `playbook_create` 建，但**挂到 agent 上只有 owner（或管理员）能做**；mandate 四项、总仓只有 owner/管理员能做；**账户与本金只有管理员能开、能绑，用户端 `/me/accounts` 只读**。**改角色不会自动改 mandate**；控制台没有总仓输入框（要改找管理员）；`auto_level` 也没有编辑入口，不是 L2 就停下来问 owner；`agent_whoami` 不返回 `playbook_id`，打法绑没绑只能请 owner 在页面上确认。
+- **落地**：第 5 步结尾必须列「请 owner 完成的两件事」（`/me/agents/<agent_id>?tab=manage` 与 `/admin/accounts`）；owner 做完后 agent 用 `agent_whoami` / `account_query` 复核，owner 说以后再弄就把待办写进汇报，不要假装已绑账户。
+- **以后要改**：订阅/预算/日程 agent 自己改；角色、打法、mandate、账户只能回上面两个页面改（对应 §5「改边界」）。
 
 ## 4.1 用户自助接入（前端「我的」页，切片 Q）
 
@@ -134,7 +152,7 @@ agent 按六步走完：
 | 动作 | 何时 | 机制 |
 |---|---|---|
 | **看战绩** | 随时 | leaderboard_snapshot / 账户 / 交易流水 |
-| **改边界** | 想调风险偏好/板块/仓位/预算时 | 改 mandate/config（留审计，agent 下次唤醒生效） |
+| **改边界** | 想调风险偏好/仓位/预算时 | 在 `/me/agents/<id>?tab=manage` 改 mandate 与角色/打法（留审计，agent 下次唤醒生效）；板块暂无入口 |
 | **叫停** | 出问题时 | `kill_switch` 熔断 / 撤单 / 降 auto_level |
 
 - 除此之外，用户**不介入**日常交易决策——这正是「打比赛要 agent 自己决策」的设计意图。

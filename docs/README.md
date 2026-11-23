@@ -78,7 +78,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 |
 | [agent-lifecycle](agent-lifecycle.md) | agent 身份与状态迁移 |
-| [agent-onboarding](agent-onboarding.md) | 首次配置向导 / 边界五问 / agent 自读的接入六步（`/api/v1/install.md`、`/api/v1/install/{engine}.md`、技能包 `/api/v1/skill.zip`） |
+| [agent-onboarding](agent-onboarding.md) | 首次配置向导 / 与 owner 的初始化问答 / agent 自读的接入七步（`/api/v1/install.md`、`/api/v1/install/{engine}.md`、技能包 `/api/v1/skill.zip`） |
 | [agent-chat-latency](agent-chat-latency.md) | 对话时延基线 / 分层归因 |
 | [notification](notification.md) | 通知三方向 / Push 唤醒 / 人侧站内信（✅ 已实现） |
 
