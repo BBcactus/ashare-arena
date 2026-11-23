@@ -21,7 +21,7 @@ from app.identity.domain.admin import (
 )
 from app.identity.domain.admin_ports import AdminRepositoryPort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound, Unauthorized
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_utc, to_beijing_iso
 
 SCRYPT_N = 2**14
 SCRYPT_R = 8
@@ -157,7 +157,7 @@ class LoginAdmin:
                 "管理员账号已锁定，请稍后再试",
                 detail={
                     "admin_user_id": user.id,
-                    "locked_until": user.locked_until.isoformat(),
+                    "locked_until": to_beijing_iso(user.locked_until),
                 },
             )
 
@@ -182,7 +182,7 @@ class LoginAdmin:
                 "remaining_attempts": max(0, policy.max_attempts - attempts),
             }
             if locked_until is not None:
-                detail["locked_until"] = locked_until.isoformat()
+                detail["locked_until"] = to_beijing_iso(locked_until)
             raise Unauthorized("用户名或密码错误", detail=detail)
 
         role = await self.repo.get_role(user.role)

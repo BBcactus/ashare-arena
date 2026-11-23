@@ -37,6 +37,7 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.base_url import public_base
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.time import to_beijing_iso
 
 router = APIRouter(prefix="/api/v1", tags=["identity"])
 
@@ -181,8 +182,8 @@ async def get_agent(agent_id: int):
                     "id": k.id,
                     "name": k.name,
                     "status": k.status.value,
-                    "expires_at": k.expires_at.isoformat() if k.expires_at else None,
-                    "last_used_at": k.last_used_at.isoformat() if k.last_used_at else None,
+                    "expires_at": to_beijing_iso(k.expires_at) if k.expires_at else None,
+                    "last_used_at": to_beijing_iso(k.last_used_at) if k.last_used_at else None,
                 }
                 for k in keys
             ],
@@ -218,7 +219,7 @@ async def issue_pairing_code(
         {
             "code": plain,
             "agent_id": agent_id,
-            "expires_at": code.expires_at.isoformat(),
+            "expires_at": to_beijing_iso(code.expires_at),
             "exchange_url": "/api/v1/pairing/exchange",
         }
     )
@@ -251,7 +252,7 @@ async def exchange_pairing_code(body: ExchangeBody):
             "agent_id": agent.id,
             "agent_name": agent.name,
             "memory_namespace": agent.memory_namespace,
-            "expires_at": key.expires_at.isoformat() if key.expires_at else None,
+            "expires_at": to_beijing_iso(key.expires_at) if key.expires_at else None,
             "note": "apikey 只显示一次，请立刻写入本机 MCP 配置",
         }
     )
@@ -281,7 +282,7 @@ async def issue_api_key(agent_id: int, body: IssueKeyBody, actor: OwnerDep):
             "apikey": plain,
             "key_id": key.id,
             "agent_id": agent_id,
-            "expires_at": key.expires_at.isoformat() if key.expires_at else None,
+            "expires_at": to_beijing_iso(key.expires_at) if key.expires_at else None,
         }
     )
 

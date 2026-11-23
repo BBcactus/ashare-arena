@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import now_cn, to_beijing_iso
 
 if TYPE_CHECKING:
     from app.marketdata.domain.models import NewsItem
@@ -50,7 +50,7 @@ class NewsCollectResult:
             "fetched": self.fetched,
             "written": self.written,
             "gaps": list(self.gaps),
-            "as_of": self.as_of.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
         }
 
 

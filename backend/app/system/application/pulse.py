@@ -24,7 +24,7 @@ from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.directory import SqlAccountAudience
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
-from app.shared.kernel.time import is_continuous_trading, now_cn, trade_date_of
+from app.shared.kernel.time import is_continuous_trading, now_cn, to_beijing_iso, trade_date_of
 from app.system.domain.pulse_rules import (
     MAX_SECTOR_EVENTS,
     Signal,
@@ -68,7 +68,7 @@ class PulseResult:
             "counts": dict(self.counts),
             "marked": self.marked,
             "gaps": list(self.gaps),
-            "as_of": self.as_of.isoformat() if self.as_of else None,
+            "as_of": to_beijing_iso(self.as_of) if self.as_of else None,
         }
 
 

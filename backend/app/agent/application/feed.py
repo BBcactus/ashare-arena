@@ -27,7 +27,7 @@ from app.agent.domain.models import AgendaStatus, PlanStatus
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
 from app.shared.kernel.result import ToolResult, ok
-from app.shared.kernel.time import now_cn, to_cn
+from app.shared.kernel.time import now_cn, to_beijing_iso, to_cn
 
 EVIDENCE_ACTION = "run_record + note/plan/agenda（按运行时间窗归属）"
 EVIDENCE_NOTE = "note（时间倒序）"
@@ -229,7 +229,7 @@ class GetAgentMemory:
             # 避免 SQL 取回的 naive 时间与带时区的 note 时间直接相减报错。
             note = agenda_notes.get(item.result_note_id)
             at = note.created_at if note is not None else item.due_at
-            return at.isoformat() if at is not None else ""
+            return to_beijing_iso(at) if at is not None else ""
 
         agenda = [
             agenda_entry(item, None) for item in due_agenda
@@ -246,7 +246,7 @@ class GetAgentMemory:
                 "watchlist": list(desk.watchlist or []),
                 "open_questions": list(desk.open_questions or []),
                 "constraints": dict(desk.constraints or {}),
-                "last_review": desk.last_review.isoformat() if desk.last_review else None,
+                "last_review": desk.last_review.isoformat() if desk.last_review else None,  # date：date 列没有时区概念
                 "updated_at": to_cn(desk.updated_at).isoformat() if desk.updated_at else None,
             },
             "plans": [
@@ -254,7 +254,7 @@ class GetAgentMemory:
                     "plan_id": plan.plan_id,
                     "thesis": plan.thesis,
                     "status": plan.status,
-                    "expiry": plan.expiry.isoformat() if plan.expiry else None,
+                    "expiry": to_beijing_iso(plan.expiry) if plan.expiry else None,
                     "triggers": plan.triggers,
                 }
                 for plan in open_plans

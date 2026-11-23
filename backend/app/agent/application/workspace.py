@@ -20,7 +20,7 @@ from app.agent.domain.models import (
 )
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_utc, to_beijing_iso
 
 # 议程最远可排 30 天（防 agent 排到天荒地老）
 MAX_AGENDA_HORIZON_DAYS = 30
@@ -127,7 +127,7 @@ class AddAgenda:
             "agenda_id": item.id,
             "kind": item.kind.value,
             "question": item.question,
-            "due_at": item.due_at.isoformat(),
+            "due_at": to_beijing_iso(item.due_at),
             "priority": item.priority,
             "status": item.status.value,
         }
@@ -146,7 +146,7 @@ class ListAgenda:
                 "agenda_id": i.id,
                 "kind": i.kind.value,
                 "question": i.question,
-                "due_at": i.due_at.isoformat(),
+                "due_at": to_beijing_iso(i.due_at),
                 "priority": i.priority,
                 "status": i.status.value,
                 "result_note_id": i.result_note_id,
@@ -283,7 +283,7 @@ class WriteNote:
             "note_id": note.id,
             "subject": note.subject,
             "confidence": note.confidence,
-            "as_of": note.as_of.isoformat(),
+            "as_of": to_beijing_iso(note.as_of),
         }
 
 
@@ -304,8 +304,8 @@ class ListNotes:
                 "claim": n.claim,
                 "evidence": n.evidence,
                 "confidence": n.confidence,
-                "as_of": n.as_of.isoformat(),
-                "created_at": n.created_at.isoformat() if n.created_at else None,
+                "as_of": to_beijing_iso(n.as_of),
+                "created_at": to_beijing_iso(n.created_at) if n.created_at else None,
             }
             for n in notes
         ]
@@ -363,7 +363,7 @@ class CreatePlan:
         return {
             "plan_id": plan.plan_id,
             "status": plan.status.value,
-            "expiry": plan.expiry.isoformat() if plan.expiry else None,
+            "expiry": to_beijing_iso(plan.expiry) if plan.expiry else None,
         }
 
 
@@ -436,7 +436,7 @@ class ListPlans:
                 "sizing": p.sizing,
                 "stop": p.stop,
                 "invalidations": p.invalidations,
-                "expiry": p.expiry.isoformat() if p.expiry else None,
+                "expiry": to_beijing_iso(p.expiry) if p.expiry else None,
             }
             for p in plans
         ]

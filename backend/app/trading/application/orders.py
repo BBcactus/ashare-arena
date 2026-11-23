@@ -24,7 +24,7 @@ from app.shared.kernel.errors import (
     NotFound,
 )
 from app.shared.kernel.result import ToolResult, ok
-from app.shared.kernel.time import MARKET_CLOSE, combine_cn, now_cn, trade_date_of
+from app.shared.kernel.time import MARKET_CLOSE, combine_cn, now_cn, to_beijing_iso, trade_date_of
 from app.shared.kernel.trace import ensure_trace_id
 from app.shared.kernel.trading_rules import (
     Side,
@@ -403,7 +403,7 @@ async def place_order(
                         "limit_pct": str(breaker.limit_pct),
                         "day": today.isoformat(),
                         "triggered_at": (
-                            breaker.triggered_at.isoformat()
+                            to_beijing_iso(breaker.triggered_at)
                             if breaker.triggered_at
                             else None
                         ),

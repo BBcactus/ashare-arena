@@ -16,6 +16,8 @@ from datetime import date, datetime
 from decimal import ROUND_CEILING, Decimal
 from enum import StrEnum
 
+from app.shared.kernel.time import to_beijing_iso
+
 
 class BreakerKind(StrEnum):
     """熔断种类。`kill_switch` 不在这里：它是平台级事故开关，存 `config` 表。
@@ -81,8 +83,8 @@ class Breaker:
             "limit_pct": str(self.limit_pct),
             "equity": str(self.equity),
             "day_start_equity": str(self.day_start_equity),
-            "triggered_at": self.triggered_at.isoformat() if self.triggered_at else None,
-            "cleared_at": self.cleared_at.isoformat() if self.cleared_at else None,
+            "triggered_at": to_beijing_iso(self.triggered_at) if self.triggered_at else None,
+            "cleared_at": to_beijing_iso(self.cleared_at) if self.cleared_at else None,
             "cleared_by": self.cleared_by,
             "note": self.note,
         }

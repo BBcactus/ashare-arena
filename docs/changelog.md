@@ -1395,3 +1395,15 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 改 `docs/README.md`：任务路由表加「写前端页面」前置 standards、「改接口参数/字段/单位」一行；领域索引「前端」节登记六份，路线图节登记一致性台账。
 - 边界：**只写文档，未改任何业务代码**（`backend/app/**`、`frontend/src/**` 一行未动）；未改一致性台账（另一 worker 产出，本片只引用其编号）。全量 280 路由的生成表与「类型对拍测试」留给后续切片。
 - 验证：`python ../scripts/check_docs.py` 0 error / 0 warning。
+
+### ✅ 已落地：standards 三条规范变成会失败的断言（时间出口 / Decimal 契约 / 单位与枚举）（2026-11-23）
+
+- 动机：`docs/standards/` 六份规范落地后仍是散文，违反者不会被拦。本片把「时间出口」「Decimal 必须是字符串」「ratio 不得混进百分数」「后端枚举必须有中文名」「前端禁 toLocale*/时间切片」写成测试或脚本，并修掉已确认的真错。
+- **任务一 时间出口**：全仓 `.isoformat()` 243 处，逐条分类 —— **A 类（进 HTTP 响应）93 处全部改成 `to_beijing_iso`**；B 类（日志/审计 payload/DB 写入/事件 payload 落库/去重键/测试断言）不动；C 类（已 `to_cn(...)` / `now_cn()` / `date.isoformat()`）不动。新增 `backend/app/shared/kernel/schemas.py` 的 `BeijingDateTime`（`PlainSerializer(to_beijing_iso)`）作为以后 Pydantic 响应模型的标准字段类型——放 `schemas.py` 而不是 `time.py`，因为 domain 会 import `time.py`，不能带 pydantic。
+  - B 类豁免理由模板：「该 `.isoformat()` 不出 HTTP 响应体：用于 <日志/审计 detail/DB 列/事件 payload 持久化/dedupe_key/测试断言>；前端读不到，序列化格式不影响契约。若它以后进了响应，改成 `to_beijing_iso` 或响应模型用 `BeijingDateTime`。」
+  - 误判修正：`desk.last_review` 是 `date`，4 处改成 `to_beijing_iso` 会 `AttributeError`，已回退成 `.isoformat()`（api-contract §4：`date → "YYYY-MM-DD"`）。
+- **任务二 Decimal 契约**：新增 `backend/tests/conftest.py`（session 级 `api_client`，`httpx.ASGITransport` 直打 app，真库连不上 `pytest.skip`）与 `backend/tests/test_serialization_contract.py`（6 条）：`candidates` 的 score/seal_pct/seal_amount/turnover/float_cap、`limit-up-pool` 的价格类字段、`portfolio/account` 的金额字段、`portfolio/position` 的 cost_price/last_price、`strategy/roles` 的 `created_at` 全部断言为 `str`，计数类（`board_count`/`qty_total`/`id`）显式断言为 `int`；另加「整包任何 `YYYY-MM-DDThh` 字符串必须以 `+08:00` 结尾」。**实测所有被覆盖端点都已是字符串，没有发现返回 number 的字段**（`Decimal` 经 `jsonable` 转 str）。
+- **任务三 前端**：`AdminContestsPage.tsx:158` 的 `new Date().toISOString().slice(0, 10)` 改成 `beijingToday()`（新增于 `frontend/src/lib/time.ts`）；新增零依赖 lint `frontend/scripts/lint-time-usage.mjs` + `npm run lint`，禁 `toLocale*` 渲染时间与时间串切片，`src/lib/time.ts` 豁免（文件头注明理由）。现状 **0 error / 11 warn**（11 处 `toLocale*` 登记为后续切片）。偏差说明：仓库没有 eslint 依赖/配置/node_modules，装 eslint 会违反「不引新依赖」，所以用 Node 脚本实现同一规则。
+- **任务四 参数契约扩两条**：`test_ratio_fields_stay_within_unit_range`（真库跑 limit-up-pool 与 candidates，`*_pct`/`*_rate` 必须 `abs<=1`；candidates 的 `seal_pct`/`turnover` 按 §5.2 例外豁免）；`test_every_backend_enum_value_has_frontend_label`（静态扫 `backend/app/.../domain/models.py` 里 27 个 `StrEnum` 成员与 `labels.ts` 键集合比差集）。为了变绿，`labels.ts` 补了 10 组中文名（WatchOnTrigger / ConversationEventKind / Duration / Eligibility / AutoLevel / SessionKind / AgentEngine / NotificationKind / Channel / LedgerType）与 `OrderStatus`/`OrderSide`，并给 `ApiKeyStatus` 补 `expired`。
+- 门禁：`pytest tests -q` → 1715 passed；`ruff check app tests` → All checks passed；`alembic heads` → `20261210_sprint_pool (head)`；`check_docs.py` → 0 error / 0 warning；`tsc -b --noEmit` / `npm run build` / `npm run lint` → 通过（lint 0 error / 11 warn）。
+- 边界：不加迁移、不改表结构、不改 DB 存储时区（库内仍 UTC）；未动 `CandidatesPage.tsx` / `queries.ts` / `types.ts`。

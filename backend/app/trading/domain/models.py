@@ -15,6 +15,7 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 
+from app.shared.kernel.time import to_beijing_iso
 from app.shared.kernel.trading_rules import Fee, Side
 
 ZERO = Decimal("0.00")
@@ -156,8 +157,8 @@ class AccountBinding:
             "owner_user_id": self.owner_user_id,
             "is_default": self.is_default,
             "source": self.source,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "revoked_at": self.revoked_at.isoformat() if self.revoked_at else None,
+            "created_at": to_beijing_iso(self.created_at) if self.created_at else None,
+            "revoked_at": to_beijing_iso(self.revoked_at) if self.revoked_at else None,
         }
 
 

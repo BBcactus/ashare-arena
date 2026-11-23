@@ -47,7 +47,7 @@ from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DomainError, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
-from app.shared.kernel.time import to_cn, to_utc
+from app.shared.kernel.time import to_beijing_iso, to_cn, to_utc
 
 router = APIRouter(prefix="/api/v1/admin/audit", tags=["admin-audit"])
 
@@ -248,8 +248,8 @@ async def admin_audit_trace(
                 "event_count": len(events),
                 # 按首次出现顺序去重：读起来就是这条链路的动作编排
                 "actions": list(dict.fromkeys(item["action"] for item in audit)),
-                "first_at": first_at.isoformat() if first_at else None,
-                "last_at": last_at.isoformat() if last_at else None,
+                "first_at": to_beijing_iso(first_at) if first_at else None,
+                "last_at": to_beijing_iso(last_at) if last_at else None,
                 "duration_ms": duration_ms,
                 "truncated": audit_truncated or event_truncated,
             },
@@ -329,8 +329,8 @@ def _event_dict(event: EventRecord) -> dict[str, Any]:
         "subject_id": event.subject_id,
         "origin": event.origin,
         "payload": event.payload,
-        "as_of": event.as_of.isoformat(),
-        "created_at": event.created_at.isoformat(),
+        "as_of": to_beijing_iso(event.as_of),
+        "created_at": to_beijing_iso(event.created_at),
     }
 
 

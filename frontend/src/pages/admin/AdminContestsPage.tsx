@@ -30,6 +30,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
+import { beijingToday } from "@/lib/time";
 import {
   approveAdminEntry,
   cancelAdminContest,
@@ -155,7 +156,8 @@ const ELIGIBILITY_OPTIONS: { value: ContestEligibility; label: string }[] = [
   { value: "invite", label: "邀请" },
 ];
 
-const today = () => new Date().toISOString().slice(0, 10);
+/** 表单默认起始日按北京时间取「今天」（UTC 切片在北京 00:00–08:00 会取到昨天）。 */
+const today = () => beijingToday();
 
 function Choice<T extends string>({
   value,

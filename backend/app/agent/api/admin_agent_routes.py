@@ -43,7 +43,7 @@ from app.shared.infra.models import AuditLog
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import attach_pagination, page_fact
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_utc, to_beijing_iso
 from app.trading.infrastructure.models import (
     AgentAccountBinding,
     CapitalAccount,
@@ -84,7 +84,7 @@ def _liveness(last_started: datetime | None, *, running: bool, now: datetime) ->
 
 
 def _iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value else None
+    return to_beijing_iso(value) if value else None
 
 
 async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, Any]]:
@@ -370,7 +370,7 @@ async def admin_agent_detail(admin: _AdminDep, agent_id: int):
                 "open_agenda": int(open_agenda or 0),
                 "open_plans": int(open_plans or 0),
                 "thesis": desk.thesis if desk else "",
-                "last_review": desk.last_review.isoformat()
+                "last_review": desk.last_review.isoformat()  # date：不带时区
                 if desk and desk.last_review
                 else None,
             },
@@ -668,7 +668,7 @@ async def admin_agent_memory(
                 "watchlist": list(desk.watchlist) if desk else [],
                 "open_questions": list(desk.open_questions) if desk else [],
                 "constraints": dict(desk.constraints) if desk else {},
-                "last_review": desk.last_review.isoformat() if desk and desk.last_review else None,
+                "last_review": desk.last_review.isoformat() if desk and desk.last_review else None,  # date：不带时区
                 "updated_at": _iso(desk.updated_at) if desk else None,
             },
             "agenda": [

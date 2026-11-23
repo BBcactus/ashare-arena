@@ -10,6 +10,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
 
+from app.shared.kernel.time import to_beijing_iso
+
 ZERO = Decimal("0.00")
 
 
@@ -181,7 +183,7 @@ class Contest:
             "prize_pool": str(self.prize_pool),
             "prize_split": list(self.prize_split),
             "params": dict(self.params),
-            "settled_at": self.settled_at.isoformat() if self.settled_at else None,
+            "settled_at": to_beijing_iso(self.settled_at) if self.settled_at else None,
         }
 
 
@@ -205,9 +207,9 @@ class ContestEntry:
             "agent_id": self.agent_id,
             "account_id": self.account_id,
             "status": self.status.value,
-            "joined_at": self.joined_at.isoformat() if self.joined_at else None,
+            "joined_at": to_beijing_iso(self.joined_at) if self.joined_at else None,
             "eliminated_at": (
-                self.eliminated_at.isoformat() if self.eliminated_at else None
+                to_beijing_iso(self.eliminated_at) if self.eliminated_at else None
             ),
             "reason": self.reason,
         }

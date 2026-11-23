@@ -53,7 +53,7 @@ from app.shared.events.domain.ports import (
 )
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, clamp, page_meta
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_utc, to_beijing_iso
 
 # 详情页「最近唤醒」的条数：够回答「上次唤醒是什么时候、成没成」，不撑爆面板。
 RECENT_WAKE_LIMIT = 10
@@ -66,7 +66,7 @@ class AdminEventStorePort(EventStorePort, Protocol):
 
 
 def _iso(moment: datetime | None) -> str | None:
-    return moment.isoformat() if moment is not None else None
+    return to_beijing_iso(moment) if moment is not None else None
 
 
 def _type_label(event_type: str) -> dict[str, str]:

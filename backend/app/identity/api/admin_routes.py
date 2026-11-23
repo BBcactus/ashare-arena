@@ -25,7 +25,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DomainError
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_utc, to_beijing_iso
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
@@ -54,8 +54,8 @@ def _user_payload(user: AdminUser) -> dict:
         "role": user.role,
         "status": user.status.value,
         "must_change_password": user.must_change_password,
-        "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
-        "created_at": user.created_at.isoformat() if user.created_at else None,
+        "last_login_at": to_beijing_iso(user.last_login_at) if user.last_login_at else None,
+        "created_at": to_beijing_iso(user.created_at) if user.created_at else None,
     }
 
 
@@ -64,10 +64,10 @@ def _session_payload(session: AdminSession, *, current_id: str | None = None) ->
         "id": session.id,
         "ip": session.ip,
         "user_agent": session.user_agent,
-        "expires_at": session.expires_at.isoformat(),
-        "idle_expires_at": session.idle_expires_at.isoformat(),
-        "revoked_at": session.revoked_at.isoformat() if session.revoked_at else None,
-        "created_at": session.created_at.isoformat() if session.created_at else None,
+        "expires_at": to_beijing_iso(session.expires_at),
+        "idle_expires_at": to_beijing_iso(session.idle_expires_at),
+        "revoked_at": to_beijing_iso(session.revoked_at) if session.revoked_at else None,
+        "created_at": to_beijing_iso(session.created_at) if session.created_at else None,
         "current": session.id == current_id,
     }
 
@@ -155,7 +155,7 @@ async def login(body: LoginBody, request: Request, response: Response):
                     permissions=result.role.permissions,
                 )
             ),
-            "expires_at": result.session.expires_at.isoformat(),
+            "expires_at": to_beijing_iso(result.session.expires_at),
         }
     )
 
@@ -201,7 +201,7 @@ async def admin_health(principal: AdminDep):
             "ok": True,
             "app": settings.app_name,
             "env": settings.app_env,
-            "time": now_utc().isoformat(),
+            "time": to_beijing_iso(now_utc()),
         }
     )
 

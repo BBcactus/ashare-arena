@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from typing import TYPE_CHECKING
 
-from app.shared.kernel.time import now_cn, to_cn, trade_date_of
+from app.shared.kernel.time import now_cn, to_beijing_iso, to_cn, trade_date_of
 
 if TYPE_CHECKING:
     from app.marketdata.domain.models import AuctionTick
@@ -51,7 +51,7 @@ class AuctionCollectResult:
             "fetched": self.fetched,
             "written": self.written,
             "gaps": list(self.gaps),
-            "as_of": self.as_of.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
         }
 
 

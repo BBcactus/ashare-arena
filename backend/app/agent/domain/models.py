@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import StrEnum
 
+from app.shared.kernel.time import to_beijing_iso
+
 
 class AgendaKind(StrEnum):
     PLAN = "plan"
@@ -173,7 +175,7 @@ class ChatMessage:
             "client_message_id": self.client_message_id,
             "meta": dict(self.meta or {}),
             "attachments": [item.to_payload() for item in self.attachments],
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": to_beijing_iso(self.created_at) if self.created_at else None,
         }
 
 
@@ -309,13 +311,13 @@ class ChatRoom:
             "name": self.name,
             "kind": self.kind,
             "agent_ids": list(self.agent_ids),
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": to_beijing_iso(self.created_at) if self.created_at else None,
             "last_message_at": (
-                self.last_message_at.isoformat() if self.last_message_at else None
+                to_beijing_iso(self.last_message_at) if self.last_message_at else None
             ),
             "last_message_preview": self.last_message_preview,
             "owner_last_read_seq": self.owner_last_read_seq,
-            "archived_at": self.archived_at.isoformat() if self.archived_at else None,
+            "archived_at": to_beijing_iso(self.archived_at) if self.archived_at else None,
             "unread": self.unread,
             "last_message": dict(self.last_message) if self.last_message else None,
         }
@@ -365,7 +367,7 @@ class ChatAttachment:
             "size_bytes": self.size_bytes,
             "mime": self.mime,
             "url": f"/api/v1/chat/attachments/{self.id}",
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": to_beijing_iso(self.created_at) if self.created_at else None,
         }
 
 
@@ -391,7 +393,7 @@ class RoomAttachment:
             "size_bytes": self.size_bytes,
             "mime": self.mime,
             "url": f"/api/v1/rooms/attachments/{self.id}",
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": to_beijing_iso(self.created_at) if self.created_at else None,
         }
 
 
@@ -426,10 +428,10 @@ class RoomMessage:
             "content": self.content,
             "batch_id": self.batch_id,
             "meta": dict(self.meta or {}),
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": to_beijing_iso(self.created_at) if self.created_at else None,
             "reply_to_id": self.reply_to_id,
             "reply_to": self.reply_to.to_payload() if self.reply_to else None,
             "mentions": list(self.mentions or []),
-            "recalled_at": self.recalled_at.isoformat() if self.recalled_at else None,
+            "recalled_at": to_beijing_iso(self.recalled_at) if self.recalled_at else None,
             "attachments": [item.to_payload() for item in self.attachments or []],
         }

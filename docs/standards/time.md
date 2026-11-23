@@ -60,7 +60,7 @@ def to_beijing_iso(dt: datetime | None) -> str | None:
 
 > ⚠️ **但它只对「`datetime` 对象」生效。**一旦 payload 里已经写成 `dt.isoformat()`，`jsonable` 看到的是 `str`，**原样放行**——`+00:00` 就这么漏出去的。这是审计 `D1` 的核心，也是本页最容易读错的一句。
 >
-> 判定：`grep -rn "\.isoformat()" backend/app --include=*.py | grep -v "to_beijing_iso\|to_cn"` —— **当前 225 处**。其中相当一部分是 `date`（`trade_date.isoformat()`，无害），但 `datetime` 的那些是真漏。
+> 判定：`grep -rn "\.isoformat()" backend/app --include=*.py | grep -v "to_beijing_iso\|to_cn"` —— **2026-11-23 切片后剩 151 处**（切片前 243 处）：93 处进 HTTP 响应的 `datetime` 已改成 `to_beijing_iso`，其余是 `date`（`trade_date.isoformat()`，无害）与日志/审计/DB/去重键等内部用途（B 类，见 `docs/changelog.md` 该切片条目）。`BeijingDateTime`（`backend/app/shared/kernel/schemas.py`）是以后响应模型的标准写法。
 
 ### 3.2 出口格式
 
@@ -188,10 +188,10 @@ def to_beijing_iso(dt: datetime | None) -> str | None:
 
 | 规范 | 现状 | 应该写成什么 |
 |---|---|---|
-| 前端不出现 `toLocale*` 渲染时间 | ⬜ 无门闸（现存 13 处） | ESLint `no-restricted-syntax` 禁 `toLocaleString`/`toLocaleTimeString`/`toLocaleDateString`，白名单只留 `time.ts` 自身 |
-| 前端不出现 `iso.slice(11` | ✅ `time.ts:5` 有注释警告，但**无强制** | 同上，加 `no-restricted-syntax` 匹配 `/\.slice\(1[01],/` |
-| 后端所有 datetime 出口带 `+08:00` | ✅ 已有测试 `backend/tests/test_data_quality_fixes.py`（33 条，7 类 payload 的时刻串全部 `+08:00` 结尾） | 保持；新增 domain 时同步加断言 |
+| 前端不出现 `toLocale*` 渲染时间 | ⚠️ `npm run lint`（`frontend/scripts/lint-time-usage.mjs`）报 11 处 warn，见 §4.3；`AdminContestsPage.tsx` 已修 | 后续切片把这 11 处迁到 `time.ts`，然后 warn 升 error |
+| 前端不出现 `iso.slice(11` / `toISOString().slice(0,10)` | ✅ 同上脚本强制（现存 0；`AdminContestsPage.tsx:158` 的 UTC 切片已改 `beijingToday()`） | 保持 |
+| 后端所有 datetime 出口带 `+08:00` | ✅ `backend/tests/test_data_quality_fixes.py`（33 条）+ 新增 `backend/tests/test_serialization_contract.py`（5 条，走 ASGITransport 断言整包时间以 `+08:00` 结尾） | 新增 domain 时同步加断言 |
 | `trade_date` 不带时间 | ✅ 靠 `Date` 列类型 | 保持 |
 | 时区常量只有一处 | ⬜ 现存 5 处 `"Asia/Shanghai"` 字面量 | 抽 `todayInBeijing()` / `formatClock()` 进 `time.ts`，扫描脚本断言字面量只出现 1 次 |
 
-**现有门闸**：`backend/tests/test_data_quality_fixes.py` 里的时刻串断言是这条规范**唯一**已经生效的强制点。它盯住了「出口」，没盯住「显示」——所以前端那 13 处才能活到现在。
+**现有门闸**：后端两条（`test_data_quality_fixes.py` 盯时刻串格式、`test_serialization_contract.py` 盯端点出口）；前端一条（`scripts/lint-time-usage.mjs`，零依赖——本仓库没有 eslint 依赖/配置，装它等于新增依赖，所以用 Node 脚本实现同一规则）。`toLocale*` 的 11 处仍在，属已知缺口，不是无门闸。

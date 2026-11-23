@@ -34,6 +34,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DomainError
+from app.shared.kernel.time import to_beijing_iso
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin-admin"])
 
@@ -68,10 +69,10 @@ def admin_payload(user: AdminUser, roles: dict[str, AdminRole]) -> dict[str, obj
         ),
         "status": user.status.value,
         "must_change_password": user.must_change_password,
-        "locked_until": user.locked_until.isoformat() if user.locked_until else None,
-        "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
-        "created_at": user.created_at.isoformat() if user.created_at else None,
-        "updated_at": user.updated_at.isoformat() if user.updated_at else None,
+        "locked_until": to_beijing_iso(user.locked_until) if user.locked_until else None,
+        "last_login_at": to_beijing_iso(user.last_login_at) if user.last_login_at else None,
+        "created_at": to_beijing_iso(user.created_at) if user.created_at else None,
+        "updated_at": to_beijing_iso(user.updated_at) if user.updated_at else None,
     }
 
 

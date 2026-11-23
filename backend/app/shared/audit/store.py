@@ -19,6 +19,7 @@ from app.shared.audit.context import current_client_meta
 from app.shared.audit.records import AuditRecord
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, clamp, page_meta
+from app.shared.kernel.time import to_beijing_iso
 
 
 async def record(session: AsyncSession, entry: AuditRecord) -> AuditLog:
@@ -97,7 +98,7 @@ def audit_row_dict(row: AuditLog) -> dict[str, Any]:
         "trace_id": row.trace_id,
         "result": row.result,
         "detail": row.detail,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "created_at": to_beijing_iso(row.created_at) if row.created_at else None,
         # 历史行没有这两列的值 → None（不是空串：前端要能区分「不知道」和「空」）
         "client_ip": row.client_ip,
         "user_agent": row.user_agent,

@@ -24,7 +24,7 @@ from app.agent.domain.models import (
 from app.agent.domain.ports import AgentRepositoryPort
 from app.agent.domain.watch import InvalidWatchCondition, normalize_conditions
 from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
-from app.shared.kernel.time import to_utc
+from app.shared.kernel.time import to_beijing_iso, to_utc
 from app.shared.kernel.trading_rules import normalize_code
 
 
@@ -44,8 +44,8 @@ def _item(item: WatchItem) -> dict:
         "note": item.note,
         "conditions": list(item.conditions),
         "on_trigger": item.on_trigger.value,
-        "expires_at": item.expires_at.isoformat() if item.expires_at else None,
-        "created_at": item.created_at.isoformat() if item.created_at else None,
+        "expires_at": to_beijing_iso(item.expires_at) if item.expires_at else None,
+        "created_at": to_beijing_iso(item.created_at) if item.created_at else None,
     }
 
 

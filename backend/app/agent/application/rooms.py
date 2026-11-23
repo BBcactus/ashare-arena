@@ -27,6 +27,7 @@ from app.agent.domain.ports import RoomRepositoryPort
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound
+from app.shared.kernel.time import to_beijing_iso
 
 
 class RoomBadRequest(DomainError):
@@ -534,14 +535,14 @@ class RecallRoomMessage:
         if message.sender is not RoomSender.USER or message.sender_id != user_id:
             raise NotFound("消息不存在", code="room.message_not_found")
         if message.recalled_at is not None:
-            return {"message_id": message_id, "recalled_at": message.recalled_at.isoformat()}
+            return {"message_id": message_id, "recalled_at": to_beijing_iso(message.recalled_at)}
         moment = now or datetime.now(UTC)
         if message.created_at is not None:
             age = (moment - message.created_at).total_seconds()
             if age > RECALL_WINDOW_SECONDS:
                 raise RecallExpired(f"超过 {RECALL_WINDOW_SECONDS} 秒的消息不能撤回")
         await self.repo.recall_message(room_id=room_id, message_id=message_id, at=moment)
-        return {"message_id": message_id, "recalled_at": moment.isoformat()}
+        return {"message_id": message_id, "recalled_at": to_beijing_iso(moment)}
 
 
 class AppendRoomAgentReply:

@@ -23,7 +23,7 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING
 
 from app.shared.kernel.errors import DataUnavailable
-from app.shared.kernel.time import MARKET_CLOSE, now_cn, to_cn
+from app.shared.kernel.time import MARKET_CLOSE, now_cn, to_beijing_iso, to_cn
 
 if TYPE_CHECKING:
     from app.marketdata.domain.ports import DailyKlinePort
@@ -68,7 +68,7 @@ class DailyKlineCollectResult:
             "pending": self.pending,
             "stopped": self.stopped,
             "gaps": list(self.gaps),
-            "as_of": self.as_of.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
         }
 
 

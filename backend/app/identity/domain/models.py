@@ -11,6 +11,8 @@ from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 
+from app.shared.kernel.time import to_beijing_iso
+
 
 class PrincipalKind(StrEnum):
     OWNER = "owner"  # 平台主人（admin 通道）
@@ -161,8 +163,8 @@ class UserAccount:
             "username": self.username,
             "display_name": self.display_name,
             "status": self.status,
-            "last_login_at": self.last_login_at.isoformat() if self.last_login_at else None,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "last_login_at": to_beijing_iso(self.last_login_at) if self.last_login_at else None,
+            "created_at": to_beijing_iso(self.created_at) if self.created_at else None,
         }
 
 

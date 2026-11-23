@@ -9,7 +9,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Protocol
 
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import now_cn, to_beijing_iso
 from app.trading.domain.selfcheck import CheckResult
 
 # 撮合每 3 秒一轮；整整一天没有任何一轮，说明循环根本没启动（或停了很久）。
@@ -59,7 +59,7 @@ class MatchingSelfCheck:
         )
         metrics: dict[str, Any] = {"state": state, "running": state == "running"}
         if last is not None:
-            metrics["last_run_at"] = last.isoformat()
+            metrics["last_run_at"] = to_beijing_iso(last)
             metrics["age_minutes"] = max(0, round((self._now() - last).total_seconds() / 60))
 
         if last is None:

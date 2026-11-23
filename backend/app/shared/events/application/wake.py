@@ -24,7 +24,7 @@ from app.shared.events.domain.models import (
 )
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import InvalidArgument, NotFound
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_utc, to_beijing_iso
 
 # 老 listener 的硬上限（它们不上报 active_runs，只走 started_at 判据）。
 # 语义变化：从「主判据」降级为「老 listener 兼容 + 兜底」，值保持 1800 不动。
@@ -143,7 +143,7 @@ class CompleteWake:
             "run_closed": True,
             "outcome": outcome,
             "summary": summary,
-            "next_scheduled": next_at.isoformat() if next_at else None,
+            "next_scheduled": to_beijing_iso(next_at) if next_at else None,
             "idempotent": False,
         }
 

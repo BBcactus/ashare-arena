@@ -17,6 +17,7 @@ from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.time import to_beijing_iso
 
 
 def batch_id_for(client_message_id: str) -> str:
@@ -34,7 +35,7 @@ def _message(message: ChatMessage) -> dict:
         "client_message_id": message.client_message_id,
         "meta": message.meta,
         "attachments": [item.to_payload() for item in message.attachments],
-        "created_at": message.created_at.isoformat() if message.created_at else None,
+        "created_at": to_beijing_iso(message.created_at) if message.created_at else None,
     }
 
 
@@ -202,7 +203,7 @@ class ListDmInbox:
                         "role": message.role.value,
                         "content": (message.content or "")[:200],
                         "created_at": (
-                            message.created_at.isoformat()
+                            to_beijing_iso(message.created_at)
                             if message.created_at
                             else None
                         ),

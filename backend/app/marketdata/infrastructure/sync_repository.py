@@ -66,6 +66,7 @@ from app.marketdata.infrastructure.models import (
 from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
 )
+from app.shared.kernel.time import to_beijing_iso
 from app.shared.kernel.trading_rules import normalize_code
 
 _POOL_TABLES = {"zt": ZtPool, "zb": ZbPool, "dt": DtPool}
@@ -1277,7 +1278,7 @@ class SqlSyncRepository:
                 "tags": row.tags or [],
                 "top_seats": row.top_seats or [],
                 "top_codes": row.top_codes or [],
-                "last_active": row.last_active.isoformat() if row.last_active else None,
+                "last_active": to_beijing_iso(row.last_active) if row.last_active else None,
             }
             for row in rows
         ]

@@ -21,6 +21,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
+from app.shared.kernel.time import to_beijing_iso
+
 # 只读看板复用配置中心的读权限点。任务描述里的 `system:config:read` 并未在迁移中
 # 种子（见 `alembic/versions/20261120_b7c1d2e3f4a5_admin_auth.py` 的 OPERATOR/ANALYST
 # 权限集合），而本片要求"不加迁移"；`config:param:read` 语义即"读配置"，
@@ -379,7 +381,7 @@ class DataHealthReport:
 
     def to_payload(self) -> dict[str, Any]:
         return {
-            "as_of": self.as_of.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
             "latest_trade_date": self.latest_trade_date.isoformat(),
             "summary": self.summary,
             "tables": [table.to_payload() for table in self.tables],

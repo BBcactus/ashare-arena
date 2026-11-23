@@ -21,6 +21,7 @@ from enum import StrEnum
 from typing import Any
 
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.time import to_beijing_iso
 
 # 权限点：迁移 `20261120_b7c1d2e3f4a5_admin_auth` 已种子，不新增
 READ_PERMISSION = "config:param:read"
@@ -182,7 +183,7 @@ class ConfigEntry:
             "editable": self.editable,
             "readonly_reason": RESERVED_KEYS.get(self.key),
             "updated_by": self.updated_by,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "updated_at": to_beijing_iso(self.updated_at) if self.updated_at else None,
         }
 
 
@@ -215,7 +216,7 @@ class ConfigVersion:
             "reason": self.reason,
             "actor_id": self.actor_id,
             "actor_type": self.actor_type,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": to_beijing_iso(self.created_at) if self.created_at else None,
             "rollback_from": self.rollback_from,
         }
 

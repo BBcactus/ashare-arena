@@ -16,7 +16,7 @@ from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import RateLimited
-from app.shared.kernel.time import CN_TZ, now_utc
+from app.shared.kernel.time import CN_TZ, now_utc, to_beijing_iso
 
 # 自激防护：agent 每天最多自建 3 条触发事件（`security.md` §四）
 MAX_SELF_TRIGGERS_PER_DAY = 3
@@ -130,7 +130,7 @@ class AgendaDispatcher:
                         "agent_id": item.agent_id,
                         "kind": item.kind.value,
                         "question": item.question,
-                        "due_at": item.due_at.isoformat(),
+                        "due_at": to_beijing_iso(item.due_at),
                     },
                     dedupe_key=f"agenda_due:{item.id}",
                     origin="scheduler",

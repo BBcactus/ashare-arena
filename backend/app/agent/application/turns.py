@@ -23,6 +23,7 @@ from app.agent.domain.ports import (
     RoomRepositoryPort,
 )
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.time import to_beijing_iso
 
 MAX_TURN_EVENTS = 200
 #: 物化进 `meta.blocks` 的上限：卡片条数与思考全文长度（避免一条消息撑爆）
@@ -110,7 +111,7 @@ class AppendTurnEvents:
                     "batch_id": batch_id,
                     "content": row.content,
                     "blocks": blocks,
-                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                    "created_at": to_beijing_iso(row.created_at) if row.created_at else None,
                 }
 
         return {
@@ -309,5 +310,5 @@ def _event_payload(event) -> dict:
         "kind": event.kind.value,
         "payload": event.payload,
         "source_event_id": event.source_event_id,
-        "created_at": event.created_at.isoformat() if event.created_at else None,
+        "created_at": to_beijing_iso(event.created_at) if event.created_at else None,
     }

@@ -4,6 +4,10 @@
  *
  * 禁止 `iso.slice(11, 16)` 这类字符串截取——那取到的是 UTC 墙上时间，
  * 会比北京时间少 8 小时；也禁止手写 `+8` 拼接，夏令时/历史时区交给 `Intl`。
+ *
+ * **本文件是时间出口本身，豁免 `scripts/lint-time-usage.mjs` 的两条禁令**
+ * （禁 `toLocale*`、禁时间串切片）：这里内部就要格式化/比较时间分量，
+ * 但输出全部经 `Intl.DateTimeFormat` 按 Asia/Shanghai 换算，不接受系统时区。
  */
 
 const BEIJING_TIME_ZONE = "Asia/Shanghai";
@@ -87,8 +91,17 @@ export function formatBeijingDate(
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
-/** ISO 时间 → 北京时间 `MM-DD`（顶栏、通知这类紧凑位置用，避免再对日期字符串切片）。 */
-export function formatBeijingMonthDay(
+/**
+ * 北京时间「今天」`YYYY-MM-DD`（表单默认日期用）。
+ *
+ * **不要写 `new Date().toISOString().slice(0, 10)`**：那是 UTC 日期，
+ * 北京时间 00:00–08:00 之间会取到昨天——2026-11 管理端建比赛就踩过。
+ */
+export function beijingToday(now: Date = new Date()): string {
+  return formatBeijingDate(now.toISOString());
+}
+
+/** ISO 时间 → 北京时间 `MM-DD`（顶栏、通知这类紧凑位置用，避免再对日期字符串切片）。 */export function formatBeijingMonthDay(
   iso: string | null | undefined,
   fallback = "-"
 ): string {

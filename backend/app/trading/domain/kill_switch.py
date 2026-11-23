@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from app.shared.kernel.time import to_beijing_iso
+
 KEY_KILL_SWITCH = "risk.kill_switch"
 SCOPE_GLOBAL = "global"
 CODE_KILL_SWITCH = "risk.breaker.kill_switch"
@@ -33,7 +35,7 @@ class KillSwitch:
             "enabled": self.enabled,
             "by": self.by,
             "reason": self.reason,
-            "since": self.since.isoformat() if self.since else None,
+            "since": to_beijing_iso(self.since) if self.since else None,
         }
 
     @property

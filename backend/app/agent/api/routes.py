@@ -195,7 +195,7 @@ async def get_desk(identity: AgentIdentityDep):
             "watchlist": desk.watchlist,
             "open_questions": desk.open_questions,
             "constraints": desk.constraints,
-            "last_review": desk.last_review.isoformat() if desk.last_review else None,
+            "last_review": desk.last_review.isoformat() if desk.last_review else None,  # date：date 列没有时区概念
         },
         evidence="desk 表（agent 当前立场）",
     )

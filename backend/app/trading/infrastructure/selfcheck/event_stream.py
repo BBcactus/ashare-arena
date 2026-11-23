@@ -20,7 +20,7 @@ from app.shared.events.domain.liveness import (
 )
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
-from app.shared.kernel.time import now_cn, now_utc
+from app.shared.kernel.time import now_cn, now_utc, to_beijing_iso
 from app.trading.domain.selfcheck import CheckResult, CheckStatus
 
 # 单机模拟盘的唤醒队列正常秒级清空：积压过百说明消费侧（listener / 唤醒循环）卡住了。
@@ -208,7 +208,7 @@ class EventStreamSelfCheck:
             "stale_runs": stale_runs,
         }
         if latest is not None:
-            metrics["latest_event_at"] = latest.isoformat()
+            metrics["latest_event_at"] = to_beijing_iso(latest)
             metrics["idle_minutes"] = max(
                 0, round((now_cn() - _aware(latest)).total_seconds() / 60)
             )

@@ -10,7 +10,7 @@ from datetime import datetime
 
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Frozen
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import now_cn, to_beijing_iso
 from app.trading.domain.kill_switch import (
     CODE_KILL_SWITCH,
     KillSwitch,
@@ -77,6 +77,6 @@ async def ensure_not_killed(repo: TradingRepository) -> None:
             "enabled": True,
             "by": switch.by,
             "reason": switch.reason,
-            "since": switch.since.isoformat() if switch.since else None,
+            "since": to_beijing_iso(switch.since) if switch.since else None,
         },
     )

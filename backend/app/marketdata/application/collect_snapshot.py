@@ -31,7 +31,7 @@ from app.marketdata.domain.snapshot import (
     plan_symbols,
 )
 from app.marketdata.domain.trading_days import is_trading_day
-from app.shared.kernel.time import is_continuous_trading, now_cn, trade_date_of
+from app.shared.kernel.time import is_continuous_trading, now_cn, to_beijing_iso, trade_date_of
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ class SnapshotResult:
             "ticks": self.ticks,
             "books": self.books,
             "gaps": list(self.gaps),
-            "as_of": self.as_of.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
         }
 
 

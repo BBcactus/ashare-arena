@@ -30,6 +30,7 @@ from app.shared.kernel.errors import DomainError
 from app.shared.kernel.time import (
     is_continuous_trading,
     now_cn,
+    to_beijing_iso,
     to_cn,
     trade_date_of,
 )
@@ -64,7 +65,7 @@ class WatchEvaluationResult:
             "hits": self.hits,
             "published": self.published,
             "gaps": list(self.gaps),
-            "as_of": self.as_of.isoformat() if self.as_of else None,
+            "as_of": to_beijing_iso(self.as_of) if self.as_of else None,
         }
 
 
@@ -129,7 +130,7 @@ class EvaluateWatches:
                         "trigger": hit.trigger.value,
                         "price": str(hit.price),
                         "change_pct": str(hit.change_pct),
-                        "as_of": hit.as_of.isoformat(),
+                        "as_of": to_beijing_iso(hit.as_of),
                     },
                     dedupe_key=(
                         f"watch_hit:{hit.agent_id}:{hit.code}:{day}:{hit.trigger.value}"

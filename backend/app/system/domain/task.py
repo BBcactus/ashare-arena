@@ -30,6 +30,7 @@ from app.shared.kernel.task_run import (  # noqa: F401  (re-export：本领域�
     TRIGGERS,
     TaskRunWriterPort,
 )
+from app.shared.kernel.time import to_beijing_iso
 
 # 权限点（已由 20261120_b7c1d2e3f4a5_admin_auth 种子，本片不新增）
 READ_PERMISSION = "task:job:read"
@@ -156,8 +157,8 @@ class TaskRunRecord:
             "task_name": self.task_name,
             "status": self.status,
             "trigger": self.trigger,
-            "started_at": self.started_at.isoformat(),
-            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+            "started_at": to_beijing_iso(self.started_at),
+            "finished_at": to_beijing_iso(self.finished_at) if self.finished_at else None,
             "duration_ms": self.duration_ms,
             "result": self.result,
             "error": self.error,
@@ -183,7 +184,7 @@ class TaskView:
             "schedule": self.schedule,
             "enabled": self.enabled,
             "running": self.running,
-            "next_run": self.next_run.isoformat() if self.next_run else None,
+            "next_run": to_beijing_iso(self.next_run) if self.next_run else None,
             "last": dict(self.last) if self.last else None,
         }
 

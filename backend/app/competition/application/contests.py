@@ -30,7 +30,7 @@ from app.competition.domain.ports import (
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.result import ok
-from app.shared.kernel.time import now_cn, trade_date_of
+from app.shared.kernel.time import now_cn, to_beijing_iso, trade_date_of
 
 MAX_CONTESTS_PER_LIST = 200
 MAX_LEADERBOARD_ROWS = 200
@@ -963,9 +963,9 @@ class SettleContest:
                 "paid": [],
                 "eliminated": [],
                 "gaps": [],
-                "settled_at": stored.settled_at.isoformat(),
+                "settled_at": to_beijing_iso(stored.settled_at),
                 "already_settled": True,
-                "as_of": at.isoformat(),
+                "as_of": to_beijing_iso(at),
             }
         # 赛末才结算（contest-config §4）：提前结算会冻结奖金，且 settled_at 不可逆。
         if stored.phase(trade_date_of(at)) not in (
@@ -1091,9 +1091,9 @@ class SettleContest:
             "paid": paid,
             "eliminated": eliminated,
             "gaps": gaps,
-            "settled_at": at.isoformat(),
+            "settled_at": to_beijing_iso(at),
             "already_settled": False,
-            "as_of": at.isoformat(),
+            "as_of": to_beijing_iso(at),
         }
 
 
@@ -1172,5 +1172,5 @@ class ScanContestBusts:
             "scanned_contests": scanned,
             "eliminated": eliminated,
             "gaps": gaps,
-            "as_of": at.isoformat(),
+            "as_of": to_beijing_iso(at),
         }

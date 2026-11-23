@@ -69,7 +69,7 @@ from app.shared.kernel.base_url import public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_utc, to_beijing_iso
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
 
@@ -119,7 +119,7 @@ async def login(body: LoginBody):
         {
             "access_token": token,
             "token_type": "Bearer",
-            "expires_at": expires_at.isoformat(),
+            "expires_at": to_beijing_iso(expires_at),
             "user": user.to_payload(),
         }
     )
@@ -267,7 +267,7 @@ async def get_my_agent(user: UserDep, agent_id: int):
     payload.update(presence.get(agent.id, {"online": False, "last_seen_at": None}))
     payload["history_summary"] = {
         "total": summary.total,
-        "latest_at": summary.latest_at.isoformat() if summary.latest_at is not None else None,
+        "latest_at": to_beijing_iso(summary.latest_at) if summary.latest_at is not None else None,
     }
     return api_ok(payload)
 
@@ -589,9 +589,9 @@ def _key_payload(key) -> dict[str, object]:
         "key_id": key.id,
         "name": key.name,
         "status": key.status.value,
-        "created_at": key.created_at.isoformat() if key.created_at else None,
-        "expires_at": key.expires_at.isoformat() if key.expires_at else None,
-        "last_used_at": key.last_used_at.isoformat() if key.last_used_at else None,
+        "created_at": to_beijing_iso(key.created_at) if key.created_at else None,
+        "expires_at": to_beijing_iso(key.expires_at) if key.expires_at else None,
+        "last_used_at": to_beijing_iso(key.last_used_at) if key.last_used_at else None,
     }
 
 
@@ -642,7 +642,7 @@ async def my_pairing_code(
         {
             "code": plain,
             "agent_id": agent_id,
-            "expires_at": code.expires_at.isoformat(),
+            "expires_at": to_beijing_iso(code.expires_at),
             "exchange_url": EXCHANGE_PATH,
             "onboarding_prompt": onboarding_prompt(agent, base, code=plain),
             "mcp_config": mcp_config(base),
@@ -678,7 +678,7 @@ async def my_issue_key(user: UserDep, agent_id: int, body: IssueMyKeyBody | None
             "apikey": plain,
             "key_id": key.id,
             "agent_id": agent_id,
-            "expires_at": key.expires_at.isoformat() if key.expires_at else None,
+            "expires_at": to_beijing_iso(key.expires_at) if key.expires_at else None,
             "note": "apikey 只显示一次，丢了只能重新签发",
         }
     )
