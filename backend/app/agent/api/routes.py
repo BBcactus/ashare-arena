@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from app.agent.application.activity import GetActivity
 from app.agent.application.attachments import AttachmentStore, chat_scope
 from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
+from app.agent.application.content_guard import ensure_plain_text
 from app.agent.application.turns import (
     AppendTurnEvents,
     GetCliSession,
@@ -652,6 +653,7 @@ async def download_chat_attachment(attachment_id: int, identity: AgentIdentityDe
 @router.post("/chat/messages/{message_id}/chunk")
 async def append_chat_chunk(message_id: int, body: ChatChunkBody, identity: AgentIdentityDep):
     """流式增量：agent/listener 边跑边追加，前端轮询或 SSE 都能看到气泡变长。"""
+    ensure_plain_text(body.delta, field="消息增量")
     async with session_scope() as session:
         row = await SqlAgentRepository(session).append_chat_chunk(message_id, body.delta)
         if row is None:
