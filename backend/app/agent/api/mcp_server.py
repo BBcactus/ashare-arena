@@ -520,14 +520,26 @@ async def minute_get(
 @server.tool(
     description="涨停池：当日涨停家数/最高板/连板梯队。"
     "时点最关键：15:05 前返回的是上一交易日的最终版，盘中别当今日数据用。"
-    "返回：fact.date/count/max_board/items[]（code/name/board/streak；stocks 是同页别名）。"
-    "分页信封：count 是当日涨停总家数（=pagination.total），本页条数看 len(items)；"
-    "本工具没有分页参数，默认只返回前 50 只，别拿 items 长度当涨停家数。"
+    "参数：trade_date 省略=最近交易日；page 默认 1；page_size 默认 200（=上限，覆盖单日常态全量），"
+    "涨停超过 200 只时才需要翻页。"
+    "返回：fact.date/count/max_board/items[]（code/name/board/streak；stocks 是同页别名）+ pagination。"
+    "分页信封：count 是当日涨停总家数（=pagination.total），本页条数看 len(items) 而不是 count；"
+    "fact.truncated=true 表示本页不是全部（按 pagination.page/total_pages 翻页），"
+    "fact.page_note 给「本页几条/共几条」的可读提示。"
     "失败：gap 表示当日池还没生成，等到 15:05 后再取。"
 )
-async def limit_up_pool_get() -> dict[str, Any]:
+async def limit_up_pool_get(
+    trade_date: TradeDate = None,
+    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[
+        int, Field(description="每页几条，默认 200（上限）", ge=1, le=200)
+    ] = 200,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"page": page, "page_size": page_size}
+    if trade_date:
+        params["date"] = trade_date.isoformat()
     try:
-        return await _request("GET", "/api/v1/market/limit-up-pool")
+        return await _request("GET", "/api/v1/market/limit-up-pool", params=params)
     except ArenaError as exc:
         return _gap(exc)
 
@@ -555,13 +567,27 @@ async def dragon_tiger_get(
     description="板块资金流：主力/超大单净流入排行。"
     "何时用：判断资金在行业间怎么流；个股价格看 quote_get，两者不要混用。"
     "口径：行业板块与概念板块会重叠，同一条新闻可能让多个板块同时净流入。"
-    "返回：fact.count/items[]（name/change_pct/net_inflow/main_inflow；sectors 是同页别名）。"
-    "分页信封：count 是板块总数（=pagination.total），本页条数看 len(items)。"
+    "参数：kind=industry|concept（默认 industry）；page 默认 1；page_size 默认 200（上限），"
+    "板块总数可能超过 200，要看全按 total/truncated 翻页。"
+    "返回：fact.count/items[]（name/change_pct/net_inflow/main_inflow；sectors 是同页别名）+ pagination。"
+    "分页信封：count 是板块总数（=pagination.total），本页条数看 len(items)；"
+    "fact.truncated=true 表示本页不是全部（按 pagination.page/total_pages 翻页），"
+    "fact.page_note 给可读提示。"
     "失败：空 items 表示源未更新，盘中稍后再取。"
 )
-async def sector_flow_get() -> dict[str, Any]:
+async def sector_flow_get(
+    kind: Annotated[str, Field(description="industry=行业板块，concept=概念板块")] = "industry",
+    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[
+        int, Field(description="每页几条，默认 200（上限）", ge=1, le=200)
+    ] = 200,
+) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/market/sector-flow")
+        return await _request(
+            "GET",
+            "/api/v1/market/sector-flow",
+            params={"kind": kind, "page": page, "page_size": page_size},
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -630,15 +656,20 @@ async def sprint_pool_get() -> dict[str, Any]:
 
 @server.tool(
     description="炸板池：当日涨停后打开过的股票，判断封板质量、看谁在出货。"
-    "参数：trade_date 省略=最近交易日；page 默认 1，page_size 默认 50、上限 200。"
+    "参数：trade_date 省略=最近交易日；page 默认 1；page_size 默认 200（=上限，覆盖单日常态全量）。"
     "时点：15:05 前是盘中快照，收盘后再复盘才是最终名单。"
     "返回：fact.trade_date/count/stocks[]（code/name/涨幅/开板次数等，以库为准）+ 分页信息。"
+    "count 是当日炸板总家数（=pagination.total），本页条数看 len(items)；"
+    "fact.truncated=true 表示本页不是全部（按 pagination.page/total_pages 翻页），"
+    "fact.page_note 给可读提示。"
     "失败：空 stocks 表示该日没有炸板（或还没采集），不是接口错误。"
 )
 async def broken_board_pool_get(
     trade_date: TradeDate = None,
     page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
-    page_size: Annotated[int, Field(description="每页几条，默认 50，上限 200", ge=1, le=200)] = 50,
+    page_size: Annotated[
+        int, Field(description="每页几条，默认 200（上限）", ge=1, le=200)
+    ] = 200,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"page": page, "page_size": page_size}
     if trade_date:

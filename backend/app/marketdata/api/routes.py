@@ -104,7 +104,9 @@ async def get_limit_up_pool(
     request: Request,
     trade_date: DateQuery = None,
     page: PageQuery = 1,
-    page_size: PageSizeQuery = 50,
+    # 涨跌停/炸板池是交易敏感数据：默认取全（单日常态 <200 只），
+    # MCP 不传分页时也不会只看到前 50 只；超过 200 只时响应里 truncated=true。
+    page_size: PageSizeQuery = MAX_PAGE_SIZE,
 ):
     result = await _container(request).get_zt_pool.execute(trade_date)
     fact = result.to_dict()
@@ -138,7 +140,7 @@ async def get_limit_down_pool(
     request: Request,
     trade_date: DateQuery = None,
     page: PageQuery = 1,
-    page_size: PageSizeQuery = 50,
+    page_size: PageSizeQuery = MAX_PAGE_SIZE,
 ):
     result = await _container(request).get_dt_pool.execute(trade_date)
     fact = result.to_dict()
@@ -152,7 +154,7 @@ async def get_broken_board_pool(
     request: Request,
     trade_date: DateQuery = None,
     page: PageQuery = 1,
-    page_size: PageSizeQuery = 50,
+    page_size: PageSizeQuery = MAX_PAGE_SIZE,
 ):
     result = await _container(request).get_zb_pool.execute(trade_date)
     fact = result.to_dict()

@@ -64,15 +64,15 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 10 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of |
 | 11 | `kline_get` | code, period, count | fact.bars[]（trade_date/open/high/low/close/volume） |
 | 12 | `minute_get` | code, date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated |
-| 13 | `limit_up_pool_get` | — | date/count/max_board/items[]（code/name/board/streak；`stocks` 是同页别名） |
+| 13 | `limit_up_pool_get` | trade_date?, page=1, page_size=200 | date/count/max_board/items[]（code/name/board/streak；`stocks` 是同页别名）+ pagination/truncated/page_note |
 | 14 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
 | 15 | `dragon_tiger_get` | date? | date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；`rows` 是同页别名）+ pagination |
 | 16 | `lhb_seats_get` | trade_date?, code? | stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]） |
-| 17 | `sector_flow_get` | — | count/items[]（name/change_pct/net_inflow/main_inflow；`sectors` 是同页别名） |
+| 17 | `sector_flow_get` | kind=industry, page=1, page_size=200 | count/items[]（name/change_pct/net_inflow/main_inflow；`sectors` 是同页别名）+ pagination/truncated/page_note |
 | 18 | `sector_water_get` | kind=industry, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
 | 19 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
 | 20 | `sprint_pool_get` | — | trade_date/count/stocks[]（强势股，仅当日） |
-| 21 | `broken_board_pool_get` | trade_date?, page=1, page_size=50 | trade_date/count/items[]（炸板池；`stocks` 是同页别名）+ pagination |
+| 21 | `broken_board_pool_get` | trade_date?, page=1, page_size=200 | trade_date/count/items[]（炸板池；`stocks` 是同页别名）+ pagination/truncated/page_note |
 | 22 | `auction_get` | trade_date?, limit=50 | rows[]（竞价额前 N，09:25 定盘；取前 N 不分页，无 items/pagination） |
 | 23 | `news_get` | limit | count/items[]（title/published_at/source/url；`news` 是同页别名）+ total |
 | 24 | `overseas_get` | symbols? | items[]（symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source）+ summary |
@@ -83,13 +83,15 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
   - **响应上限**：一次最多 `bar_limit`=241 根（一个交易日的分钟槽数），超了按时间留前 241 根、`truncated=true`，`evidence` 里写明原有点数。单次响应稳定在 30KB 以内。
   - **上游失败不断连**（item 140）：东财被 reset / 超时 / 返回体解析失败，一律变成 `gap`（`evidence` 里带异常类型），进程和连接都还在；`gap` 里出现「后端不可达」是后端重启窗口（本机开发期改 `.py` 会触发），等几秒重试一次，不是数据缺失。
 - `limit_up_pool_get`：15:05 前返回上一交易日最终版；盘中不要当今日数据。
+  - **默认取全、裁剪必须自报**（item 145）：`page_size` 默认 200（=上限），2026-11-23 实际 147 只涨停；`count` 是当日涨停总家数（`=pagination.total`），本页条数看 `len(items)`。涨停超过 200 只时 `fact.truncated=true`（本页不是全部），`fact.page_note` 给「本页 N 条 / 共 M 条」；agent 绝不能拿单页长度当涨停家数。
 - `limit_up_ladder_get`：与 `limit_up_pool_get` 分工——那个是平铺池（含封单/换手），这个按连板数分层；`is_final=false` 是盘中快照。`trade_date` 省略=最近交易日。
 - **列表类工具统一分页信封**（`limit_up_pool_get` / `dragon_tiger_get` / `sector_flow_get` / `broken_board_pool_get` / `news_get`）：`fact.items` 是当页数据，`fact.count` 恒等于 `pagination.total`（**总条数**），本页条数看 `len(items)`；旧键（`stocks`/`rows`/`sectors`/`news`）是同页别名。别把 `count` 当本页条数。`auction_get` 是「取前 N 名」不是分页列表（只有 `rows[]`），不在此列。
 - `dragon_tiger_get` / `lhb_seats_get`：16:00 后当日榜才最终。`lhb_seats_get` 给 `code`（6 位）只看这一只，该股当日没上榜时返回 gap（不是空 fact）。
+- `sector_flow_get`：`kind` 行业/概念；`page_size` 默认 200（上限），板块总数可超过 200（2026-11-23 行业 496 / 概念 500），按 `pagination.total` 翻页，`fact.truncated=true` 表示本页不是全部。
 - `sector_water_get`：`kind` 只能是 `industry`（默认）/`concept`；`limit` 1–60，默认 8。读法：`rank_pct`≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。数据来自本地板块日表，历史不够时返回 gap。
 - `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。
 - `sprint_pool_get`：**只支持当日**，上游不认历史日期，所以没有 `trade_date` 参数；历史日拿不到是上游限制，不是 bug。
-- `broken_board_pool_get`：`page` ≥1；`page_size` 1–200，默认 50；15:05 前是盘中快照，收盘后才最终。
+- `broken_board_pool_get`：`page` ≥1；`page_size` 1–200，默认 200；15:05 前是盘中快照，收盘后才最终。`count` 是当日炸板总家数（`=pagination.total`），`fact.truncated=true` 表示本页不是全部。
 - `dragon_tiger_get`：没有分页参数，路由默认 `page_size=200`（单日上榜数上限内一次取全）；`count`/`pagination.total` 是当日上榜总家数。
 - `auction_get`：`limit` 1–200，默认 50（竞价额前 N）。**只在 09:25–09:31 窗口内有效**，时点外返回空/薄是上游设计（不伪造）。
 - `news_get`：只能取最近 N 条（`limit` ≤100），不能翻页；`count`/`total` 是去重后的总条数。

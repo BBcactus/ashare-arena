@@ -28,8 +28,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# 上游单页上限 50
-DEFAULT_PAGE_SIZE = 50
+# 上游新闻接口单页上限 50；别与 `shared.kernel.pagination.DEFAULT_PAGE_SIZE`（接口默认页大小）混用。
+NEWS_SOURCE_PAGE_SIZE = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +66,7 @@ class CollectNews:
         sources: Sequence[NewsSourcePort | None],
         repository: NewsRepositoryPort,
         *,
-        page_size: int = DEFAULT_PAGE_SIZE,
+        page_size: int = NEWS_SOURCE_PAGE_SIZE,
     ) -> None:
         self._sources = [source for source in sources if source is not None]
         self._repository = repository

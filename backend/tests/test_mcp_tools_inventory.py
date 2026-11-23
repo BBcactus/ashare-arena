@@ -156,7 +156,13 @@ async def test_default_params(calls: _Recorder) -> None:
     await mcp_server.risk_breakers_get()
     assert calls.calls[-1]["params"] == {"status": "active", "limit": 50}
     await mcp_server.broken_board_pool_get()
-    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 50}
+    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
+    await mcp_server.limit_up_pool_get()
+    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
+    await mcp_server.limit_up_pool_get(page=2, page_size=50)
+    assert calls.calls[-1]["params"] == {"page": 2, "page_size": 50}
+    await mcp_server.sector_flow_get()
+    assert calls.calls[-1]["params"] == {"kind": "industry", "page": 1, "page_size": 200}
     await mcp_server.auction_get()
     assert calls.calls[-1]["params"] == {"limit": 50}
     await mcp_server.sector_water_get()
