@@ -280,6 +280,16 @@ function AccountsCard({
               {agent.mandate.max_trades_per_day} 笔
             </div>
           </div>
+          <div>
+            <div className="text-[11px] text-muted-foreground">日自主</div>
+            <div className="tabular-nums">
+              {agent.held_orders_today ?? "—"}
+              {agent.max_held_orders_per_day !== undefined
+                ? ` / ${agent.max_held_orders_per_day}`
+                : ""}{" "}
+              笔
+            </div>
+          </div>
         </div>
       </CardContent>
     </Card>

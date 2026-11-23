@@ -2,7 +2,7 @@
 title: 风控引擎
 aliases: [Risk Control, 风控]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-24
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -48,7 +48,7 @@ code_anchor: [backend/app/trading]
 | scope | 拒单码 |
 |---|---|
 | `market` | `risk.bad_qty`、`risk.price_out_of_cage` |
-| `platform` | `risk.mandate.*`、`risk.breaker.*`、`risk.frozen*`、`risk.held_session*` |
+| `platform` | `risk.mandate.*`、`risk.breaker.*`、`risk.frozen*`、`risk.held_*`（held 会话三道闸） |
 | `broker`（兜底） | 其余（`risk.bad_side` / `risk.bad_price` / `quote.*` / `stock.not_found` / `account.*` / `risk.insufficient_*`） |
 
 > 未知码按 `broker` 归类——宁可说「市场不接」，也不要把规则问题误报成 agent 越权。
@@ -245,6 +245,40 @@ agent 上做）：
 - `place_order` 关口位置：kill_switch 之后、数量/行情校验之前（档位不对不必看行情）。
 - 不传档位（`None`/空：脚本、巡检、内部路径）不设关卡；**给了脏值按 L0 拒**。
 - REST：`POST /api/v1/order` 支持 `confirmed`；MCP `order_place` 同名参数可透传。
+
+## 五·补二、held 会话的边界（2026-11-24 落地，item 129）
+
+owner 裁决：「**交易时段内限量自主：受 mandate + 每日 N 单约束**」。所以 `access` 从
+「origin 单向决定能不能下单」变成「**origin 定档 + 时段定能不能下 + 额度定还能下几笔**」：
+
+| 会话 | 连续竞价 09:30–11:30 / 13:00–14:57 | 集合竞价 09:15–09:25 / 14:57–15:00 | 非交易时段 | 撤单 |
+|---|---|---|---|---|
+| `held`（平台唤醒） | **可下单**，受 mandate 三档 + 每日自主笔数 N | 拒 `risk.held_auction_forbidden` | 拒 `risk.held_session_forbidden` | 可 |
+| `full`（owner 指令） | 可 | 可 | 可（仍过 mandate 与行情新鲜度） | 可 |
+
+- **为什么集合竞价一律拒**：这两个时段价格未定（09:15–09:20 可撤单的假单期、14:57 收盘
+  集合竞价抽签），自主下单等于赌开盘价/收盘价，不是「限量自主」而是「不可控」。owner 显式
+  指令仍可在竞价下——那时是人的判断，不是 agent 的反射。
+- **两道闸并列，顺序固定**：kill_switch → 时段闸（`trading.application.session_window`）→
+  auto_level → 行情/涨跌停/资金/持仓 → **每日自主笔数 N** → mandate 三档。时段闸最前面的
+  原因是它不依赖任何数字（不必拉行情）；N 在资金/持仓之后是因为「钱不够」比「额度不够」
+  更该先说。
+- **N 只在 held 上生效**：`agent.max_held_orders_per_day`，默认 10，`0` = 完全不许自主下单。
+  口径是「今日已成功入队、且 `audit_log.detail.access='held'` 的委托笔数」——
+  **未成交也算一笔**（它已经占住 mandate 笔数并冻结了资金，额度是「下单机会」不是「成交次数」；
+  拒单不入库故天然不计，撤单也不退额度）。计数在 `shared/audit/store.py::count_held_orders`，
+  不新增订单表、不给 `oms_order` 加 origin 列。
+- **谁有资格是 full（fail-closed）**：`X-Arena-Session` 回查 run 的 origin 决定 `full`/`held`；
+  **没有会话头时只有 owner 身份算 `full`**——用户 JWT，或本地 dev 无凭证兜底。agent 的
+  apikey 一律按 `held`。曾经的写法「没有会话头就是 full」等于让 agent 省掉一个请求头就把
+  自己提升成 owner：MCP 会注入会话头，但 apikey 直连 REST（curl / 自写脚本）不会，N 就白加了。
+  判断落在 `identity.domain.models.AgentIdentity.is_owner`（`api_key_id is None`）与
+  `trading.api.routes._session_access`；会话头存在但查不到 run 也算 `held`。
+- **审计可追**：每笔下单的 `audit_log.detail.access` 记 `held`/`full` + `session_id`，
+  事后能分清「平台唤醒后自己下的」与「owner 让我下的」。这两个键同时是 N 的统计口径。
+- **前端**：agent 详情页「权限」卡片末行显示「今日自主下单 已用/上限」。
+- MCP 侧三个新码都进 `CODE_HINT`（时段 / 竞价 / 额度各给一条「下一步」），
+  Listener 的 prompt 也在当次授权段写明时段与 N（`agent/listener/prompt.py`）。
 
 ## 六、四闸门（**不建设**，2026-11-22 决策）
 

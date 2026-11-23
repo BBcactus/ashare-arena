@@ -38,7 +38,8 @@ class AutoLevel(StrEnum):
 
 
 class AccessLevel(StrEnum):
-    """当次授权：owner 指令 full（可下单）/ 平台事件 held（不可下单）。"""
+    """当次授权：owner 指令 full（可下单，不受每日自主笔数限制）/
+    平台事件 held（连续竞价内可限量自主下单，集合竞价与非交易时段不可，见 item 129）。"""
 
     FULL = "full"
     HELD = "held"
@@ -118,6 +119,9 @@ class Agent:
     auto_level: AutoLevel
     autoexec_enabled: bool
     memory_namespace: str
+    #: 平台唤醒（held）会话每个交易日可自主下单的笔数上限；owner 指令不受此限。
+    #: 与 mandate 的 max_trades_per_day 是两道并列的闸（见 docs/risk-control.md）。
+    max_held_orders_per_day: int = 10
     engine: AgentEngine | None = None  # 绑定的执行端；None=未绑定
     engine_bound_at: datetime | None = None
     owner_user_id: int | None = None  # 归属用户（principal kind=user）；NULL=平台公共 agent
@@ -217,3 +221,13 @@ class AgentIdentity:
     agent: Agent
     api_key_id: int | None = None
     user_id: int | None = None  # 走用户 JWT 选 agent 时记下是谁（审计归因）
+
+    @property
+    def is_owner(self) -> bool:
+        """凭证是不是「人」这边给的：用户 JWT，或本地 dev 无凭证兜底。
+
+        判据是 `api_key_id is None`——apikey 通道必定带 key id，JWT 与 dev 通道都不带。
+        下单授权用它区分「谁有资格按 full 走」：**agent 的 apikey 永远不是 owner**，
+        否则 agent 省略 `X-Arena-Session` 头就能把自己提升成 full（绕过每日自主额度）。
+        """
+        return self.api_key_id is None

@@ -34,6 +34,7 @@ class IdentityRepositoryPort(Protocol):
         max_trades_per_day: int,
         auto_level: str,
         memory_namespace: str,
+        max_held_orders_per_day: int = 10,
         playbook_id: int | None = None,
         owner_user_id: int | None = None,
     ) -> Agent: ...

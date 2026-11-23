@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.models import Principal, UserAccount
 from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import count_held_orders
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.directory import SqlAccountAudience
@@ -724,6 +725,13 @@ class SqlTradingRepository:
         if until is not None:
             stmt = stmt.where(OmsOrder.submitted_at < to_utc(until))
         return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def count_held_orders_since(self, actor_id: str, since: datetime) -> int:
+        # 口径在 shared.audit.store：数 place_order 成功审计里 detail.access=held 的行
+        # （订单表没有 origin/access 列；审计与订单同一事务落库，因此等价于「已入队」）
+        return await count_held_orders(
+            self.session, actor_id=actor_id, since=to_utc(since)
+        )
 
     # ------------------------------------------------------------------ 熔断
 

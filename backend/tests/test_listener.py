@@ -38,15 +38,25 @@ def test_prompt_has_four_sections_in_order() -> None:
     assert "wake_done" in prompt
 
 
-def test_prompt_held_forbids_opening_positions() -> None:
+def test_prompt_held_allows_limited_autonomy_in_continuous_session() -> None:
+    """item 129：held 不再是「不能下单」，而是「连续竞价内限量自主 + 竞价/收盘不可」。"""
     held = build_prompt(_ctx(access="held"))
     full = build_prompt(_ctx(access="full"))
 
     assert "当次授权：held" in held
-    assert "不能开新仓" in held
-    assert "order_place`（本次 held，会被拒）" in held
+    assert "连续竞价" in held and "自主下单" in held
+    assert "09:30–11:30 / 13:00–14:57" in held
+    assert "撤单" in held
+    assert "order_place`（本次 held" in held
     assert "当次授权：full" in full
-    assert "（本次 held，会被拒）" not in full
+    assert "（本次 held" not in full
+
+
+def test_prompt_held_quota_comes_from_context() -> None:
+    """上限来自服务端（agent.max_held_orders_per_day），prompt 不自己编数。"""
+    assert "今天最多自主下 7 笔" in build_prompt(_ctx(access="held", max_held_orders_per_day=7))
+    # 拿不到（None）时不写具体数字，让 agent 以服务端返回为准
+    assert "每日自主下单上限以服务端返回为准" in build_prompt(_ctx(access="held"))
 
 
 def test_prompt_includes_desk_notes_and_owner_rules() -> None:

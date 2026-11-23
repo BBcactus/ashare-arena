@@ -55,6 +55,10 @@ export interface MyAgent {
   auto_level: string;
   owner_user_id: number | null;
   mandate: MyAgentMandate;
+  /** 平台唤醒（held）会话每日自主下单上限；owner 指令不受此限 */
+  max_held_orders_per_day?: number;
+  /** 今日已自主下单笔数（只有详情接口算，列表没有） */
+  held_orders_today?: number;
   /** 绑定的执行端；`null` = 还没配对（记忆仍在，换引擎不影响历史） */
   engine?: AgentEngine | null;
   engine_bound_at?: string | null;

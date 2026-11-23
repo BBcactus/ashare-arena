@@ -94,6 +94,7 @@ class CreateAgent:
         max_gross_pct: float | None = None,
         max_daily_loss_pct: float | None = None,
         max_trades_per_day: int | None = None,
+        max_held_orders_per_day: int | None = None,
         auto_level: str = AutoLevel.L2.value,
         memory_namespace: str | None = None,
         owner_user_id: int | None = None,
@@ -141,6 +142,13 @@ class CreateAgent:
             max_daily_loss_pct=_to_decimal(max_daily_loss_pct),
             max_trades_per_day=int(max_trades_per_day),
         )
+        # 每日自主下单笔数不在 mandate 里（它是「平台唤醒能下几笔」，不是账户授权），
+        # 挂在 agent 上；不跟随角色模板，只有显式值或 settings 兜底。
+        held_quota = (
+            max_held_orders_per_day
+            if max_held_orders_per_day is not None
+            else settings.default_max_held_orders_per_day
+        )
         principal = await self.repo.create_principal(
             kind=PrincipalKind.AGENT.value, display_name=name
         )
@@ -152,6 +160,7 @@ class CreateAgent:
             max_gross_pct=float(mandate.max_gross_pct),
             max_daily_loss_pct=float(mandate.max_daily_loss_pct),
             max_trades_per_day=mandate.max_trades_per_day,
+            max_held_orders_per_day=held_quota,
             auto_level=auto_level,
             memory_namespace=memory_namespace or f"agent.{name}",
             playbook_id=playbook_id,

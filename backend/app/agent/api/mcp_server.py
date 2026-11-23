@@ -34,7 +34,7 @@ BASE_URL = (
     or "http://127.0.0.1:8700"
 ).rstrip("/")
 API_KEY = os.environ.get("ARENA_API_KEY", "").strip()
-#: listener 唤起时注入的会话号；后端据此判当次授权（held 不能开新仓）
+#: listener 唤起时注入的会话号；后端据此判当次授权（held = 连续竞价内限量自主下单）
 SESSION_ID = os.environ.get("ARENA_SESSION", "").strip()
 HTTP_TIMEOUT = float(os.environ.get("ARENA_HTTP_TIMEOUT", "30"))
 
@@ -84,8 +84,10 @@ server = MCPServer(
         "自省先读再写：watchlist_get / plan_list / note_list / agenda_list，别重复创建。\n"
         "下单纪律：account_query → position_query → order_place → 成交看 trade_query；"
         "撤单后 order_query 看终态。一轮里不要重复调同一个读工具，同一 as_of 结果不变。\n"
-        "被平台事件唤醒时权限是 held：只能看和记，不能下单；只有 owner 直接指令（full）"
-        "才能 order_place。\n"
+        "被平台事件唤醒时权限是 held：连续竞价（09:30–11:30 / 13:00–14:57）里可以限量"
+        "自主下单（今日上限见 agent_whoami 的 max_held_orders_per_day），"
+        "并受 mandate 三档约束；集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不能下单；"
+        "撤单任何时候都可以。owner 直接指令（full）不受每日自主笔数限制。\n"
         "比赛：contest_list 看赛 → contest_me 看报名 → contest_join/cancel/withdraw。\n"
         "策略：role_list 看预设角色（mandate 是硬约束）→ playbook_get 读打法参数 → "
         "没有合适的就 playbook_create/role_create 自己生成。\n"
@@ -119,7 +121,12 @@ CODE_HINT: dict[str, str] = {
     "risk.price_out_of_cage": "price 改到当日跌停价与涨停价之间（quote_get 的 limit_up/limit_down）",
     "risk.insufficient_cash": "先 account_query 看 available_cash；减 qty 或等卖出资金到账",
     "risk.insufficient_position": "先 position_query 看 sellable_qty；T+1 当天买入不可卖",
-    "risk.held_session_forbidden": "本轮是平台事件唤醒（held），不能下单；等 owner 指令",
+    "risk.held_session_forbidden": "现在不在连续竞价时段（09:30–11:30 / 13:00–14:57）"
+    "或不是交易日；held 会话只在连续竞价能自主下单，撤单随时可做",
+    "risk.held_auction_forbidden": "集合竞价（09:15–09:25 / 14:57–15:00）价格未定，"
+    "held 会话不自主下单；等 09:30 / 13:00 之后的连续竞价",
+    "risk.held_order_quota_exceeded": "今日自主下单笔数已达上限（消息里有 已用/上限）；"
+    "剩下的机会留给 owner 指令，不要重试",
     "order.not_found": "order_id 不对或不属于你；order_query 不带参数看当日委托",
     "order.already_filled": "已全部成交，撤不了；用 trade_query 看成交明细",
     "order.state_changed": "状态已变化；重新 order_query 再决定",
@@ -208,7 +215,8 @@ def _gap(exc: Exception) -> dict[str, Any]:
 
 
 @server.tool(
-    description="确认我是谁。返回 agent_id/name/principal_id/auto_level/can_write/mandate。"
+    description="确认我是谁。返回 agent_id/name/principal_id/auto_level/can_write/mandate/"
+    "max_held_orders_per_day（平台唤醒会话每日自主下单上限；owner 指令不受此限）。"
     "何时用：接入后第一步、接错 key 或同机多 agent 并行时先自查；换 key 后也要先调。"
     "失败：401 说明 key 无效，找 owner 重发，不要继续交易。"
 )
@@ -250,9 +258,10 @@ async def position_query() -> dict[str, Any]:
 
 @server.tool(
     description="下单（入队，不是成交）。买入须 reason（≤200字，进审计）；L1 买入要 "
-    "confirmed=true，L0 与 held 唤醒拒。qty 整手（主板/创业/北交 100 倍数，科创 200 起），"
-    "price 在涨跌停内。返回 order_id/status=submitted/est_fee。成交查 trade_query，"
-    "撤单用 order_cancel；风控码看 gap，别原样重试。"
+    "confirmed=true，L0 一律拒。held（平台唤醒）会话在连续竞价可下，受 mandate 与每日"
+    "自主笔数上限约束；集合竞价与非交易时段拒。qty 整手（主板/创业/北交 100 倍数，"
+    "科创 200 起），price 在涨跌停内。返回 order_id/status=submitted/est_fee。"
+    "成交查 trade_query，撤单用 order_cancel；风控码看 gap，别原样重试。"
 )
 async def order_place(
     code: Annotated[str, Field(description="6 位股票代码，如 600000")],

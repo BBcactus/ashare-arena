@@ -3,8 +3,11 @@
 listener 唤起 agent CLI 时把自己的会话号注入环境（`ARENA_SESSION`），CLI 经 MCP / REST
 调用时带上 `X-Arena-Session` 头。风控前置据此回查 `run_record.access`：
 - `held`（平台自动事件 / 风控告警触发的唤醒）→ 只能看+记+排，**不能开新仓**；
-- `full`（owner 显式指令）→ 按 mandate 全权，仍受风控 7 项前置拦截；
-- 无会话头（前端直接点单、命令行脚本）→ 不拦。
+- `full`（owner 显式指令）→ 按 mandate 全权，仍受风控 7 项前置拦截。
+
+**没有会话头不等于 full**：那是调用方自己的声明，不是身份。谁能按 `full` 走由凭证决定——
+只有 owner（用户 JWT / 本地 dev）可以，agent 的 apikey 一律 `held`（见
+`docs/api-reference.md`「会话权限头」与 `trading.api.routes._session_access`）。
 """
 from __future__ import annotations
 

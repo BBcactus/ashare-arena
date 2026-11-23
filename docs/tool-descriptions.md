@@ -209,7 +209,7 @@ def _gap(exc: Exception) -> dict[str, Any]:
 ```text
 下单（入队，不是成交）。买入要 reason 说明为什么（≤200 字，进审计，缺失直接拒单）。
 何时用：owner 直接指令、且已有 plan 且触发条件成立时。
-何时别用：平台事件唤醒（held）不能下单；L0 只读档一律拒；卖出止损不需要 confirmed。
+何时别用：平台事件唤醒（held）只在连续竞价内可限量自主（超时段或超每日笔数会被拒）；L0 只读档一律拒；卖出止损不需要 confirmed。
 参数：qty 必须整手（主板/创业 100 起、科创 200 起），price 必须在当日涨跌停价内，越界直接拒。
 返回：fact.order_id / status=submitted / frozen_cash。
 失败后：成交要查 trade_query 看是否 filled；撤单用 order_cancel；mandate 越权看 gap 里的 mandate.* 码，别改参数重试。

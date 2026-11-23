@@ -68,6 +68,8 @@ class WakeContext:
     event_type: str = ""
     event_payload: dict[str, Any] = field(default_factory=dict)
     mandate: dict[str, Any] = field(default_factory=dict)
+    #: 平台唤醒会话每日自主下单上限（`agent.max_held_orders_per_day`；None=不知道，不写进 prompt）
+    max_held_orders_per_day: int | None = None
     now_text: str = ""
 
 
@@ -101,11 +103,16 @@ def _situation(ctx: WakeContext) -> str:
         lines.append(f"- 事件内容：`{ctx.event_payload}`")
     lines.append("")
     if ctx.access == "held":
+        quota = ctx.max_held_orders_per_day
+        quota_text = "每日自主下单上限以服务端返回为准" if quota is None else f"今天最多自主下 {quota} 笔"
         lines.append(
-            "**当次授权：held（只能看 + 记 + 排）**\n"
-            "这次是平台自动触发的唤醒，你**不能开新仓**（`order_place` 会被风控拒）；"
-            "可以下单的通道只有 owner 显式指令。持仓有风险时：写 note / 改 plan / 排 agenda，"
-            "必要时调 `order_cancel` 撤掉未成交的旧单（撤单是止损，不是开仓）。"
+            "**当次授权：held（连续竞价内限量自主）**\n"
+            "这次是平台自动触发的唤醒。**连续竞价（09:30–11:30 / 13:00–14:57）里你可以"
+            f"自主下单**，{quota_text}，并且照样受 mandate 三档约束；超限返回 "
+            "`risk.held_order_quota_exceeded`（消息里有已用/上限），别重试。\n"
+            "集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不要下单——价格未定或盘已收，"
+            "`order_place` 会被风控拒。持仓有风险时先写 note / 改 plan / 排 agenda，"
+            "必要时调 `order_cancel` 撤掉未成交的旧单（撤单任何时候都不受限）。"
         )
     else:
         lines.append(
@@ -116,7 +123,11 @@ def _situation(ctx: WakeContext) -> str:
 
 
 def _tools(ctx: WakeContext) -> str:
-    blocked = "`order_place`（本次 held，会被拒）" if ctx.access == "held" else "`order_place`"
+    blocked = (
+        "`order_place`（本次 held：连续竞价内可下，超出时段或今日笔数上限会被拒）"
+        if ctx.access == "held"
+        else "`order_place`"
+    )
     body = f"""\
 ## 三、你能用什么工具
 
@@ -170,8 +181,11 @@ def build_resume_prompt(ctx: WakeContext, *, owner_notes: str = "") -> str:
     if ctx.event_payload:
         lines.append(f"- 事件内容：`{ctx.event_payload}`")
     if ctx.access == "held":
+        quota = ctx.max_held_orders_per_day
+        quota_text = "额度以服务端为准" if quota is None else f"今日最多自主下 {quota} 笔"
         lines.append(
-            "- **当次授权：held**（本次是平台自动唤醒，不能开新仓；可读、可记、可排、可撤单）"
+            "- **当次授权：held**（连续竞价 09:30–11:30 / 13:00–14:57 内可自主下单，"
+            f"{quota_text}，受 mandate 约束；集合竞价与非交易时段会被拒；撤单不受限）"
         )
     else:
         lines.append("- **当次授权：full**（按 mandate 全权，仍受风控前置检查）")

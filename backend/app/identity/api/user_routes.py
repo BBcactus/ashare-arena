@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import time
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request
@@ -61,6 +62,7 @@ from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.agent_purge.sql_store import SqlAgentPurge
 from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import count_held_orders
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -70,7 +72,7 @@ from app.shared.kernel.base_url import public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
-from app.shared.kernel.time import now_utc, to_beijing_iso
+from app.shared.kernel.time import combine_cn, now_cn, now_utc, to_beijing_iso, trade_date_of
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
 
@@ -264,8 +266,16 @@ async def get_my_agent(user: UserDep, agent_id: int):
         summary = await GetAgentHistorySummary(
             SqlAgentHistoryRepository(session)
         ).execute(agent.id)
+        # 今日自主下单已用笔数（口径见 shared.audit.store.count_held_orders）；
+        # 只在详情页算，列表页跳过（列表里 N 次查询不值当）
+        held_orders_today = await count_held_orders(
+            session,
+            actor_id=str(agent.id),
+            since=combine_cn(trade_date_of(now_cn()), time.min),
+        )
     payload = agent_payload(agent)
     payload.update(presence.get(agent.id, {"online": False, "last_seen_at": None}))
+    payload["held_orders_today"] = held_orders_today
     payload["history_summary"] = {
         "total": summary.total,
         "latest_at": to_beijing_iso(summary.latest_at) if summary.latest_at is not None else None,

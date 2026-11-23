@@ -23,12 +23,14 @@ class RejectionScope(StrEnum):
 _MARKET_CODES = frozenset({"risk.bad_qty", "risk.price_out_of_cage"})
 
 #: 平台层拒单码前缀（mandate / 熔断 / 会话降权）
+#: `risk.held_` 覆盖 held 会话三道闸：held_session_forbidden（非交易时段）/
+#: held_auction_forbidden（集合竞价）/ held_order_quota_exceeded（每日自主笔数）
 _PLATFORM_PREFIXES = (
     "risk.mandate.",
     "risk.breaker.",
     "risk.auto_level.",
     "risk.frozen",
-    "risk.held_session",
+    "risk.held_",
 )
 
 

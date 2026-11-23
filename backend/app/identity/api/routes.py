@@ -49,6 +49,9 @@ class CreateAgentBody(BaseModel):
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
     max_trades_per_day: int | None = Field(None, ge=0)
+    max_held_orders_per_day: int | None = Field(
+        None, ge=0, description="平台唤醒（held）会话每日自主下单上限，0 = 不许自主下单"
+    )
     auto_level: str = Field("L2", pattern="^L[012]$")
     memory_namespace: str | None = Field(None, max_length=64)
 
@@ -94,6 +97,11 @@ async def create_agent(body: CreateAgentBody, actor: OwnerDep):
                 if body.max_trades_per_day is not None
                 else settings.default_max_trades_per_day
             ),
+            max_held_orders_per_day=(
+                body.max_held_orders_per_day
+                if body.max_held_orders_per_day is not None
+                else settings.default_max_held_orders_per_day
+            ),
             auto_level=body.auto_level,
             memory_namespace=body.memory_namespace,
         )
@@ -119,6 +127,7 @@ async def create_agent(body: CreateAgentBody, actor: OwnerDep):
             "status": agent.status.value,
             "auto_level": agent.auto_level.value,
             "memory_namespace": agent.memory_namespace,
+            "max_held_orders_per_day": agent.max_held_orders_per_day,
             "mandate": {
                 "max_position_pct": float(agent.mandate.max_position_pct),
                 "max_gross_pct": float(agent.mandate.max_gross_pct),
@@ -171,6 +180,7 @@ async def get_agent(agent_id: int):
             "autoexec_enabled": agent.autoexec_enabled,
             "playbook_id": agent.playbook_id,
             "memory_namespace": agent.memory_namespace,
+            "max_held_orders_per_day": agent.max_held_orders_per_day,
             "mandate": {
                 "max_position_pct": float(agent.mandate.max_position_pct),
                 "max_gross_pct": float(agent.mandate.max_gross_pct),
@@ -322,6 +332,7 @@ async def me(identity: AgentIdentityDep):
             "can_write": agent.can_write,
             "autoexec_enabled": agent.autoexec_enabled,
             "memory_namespace": agent.memory_namespace,
+            "max_held_orders_per_day": agent.max_held_orders_per_day,
             "mandate": {
                 "max_position_pct": float(agent.mandate.max_position_pct),
                 "max_gross_pct": float(agent.mandate.max_gross_pct),

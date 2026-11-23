@@ -125,6 +125,7 @@ class FakeIdentityRepo:
         max_trades_per_day: int,
         auto_level: str,
         memory_namespace: str,
+        max_held_orders_per_day: int = 10,
         playbook_id: int | None = None,
         owner_user_id: int | None = None,
     ) -> Agent:
@@ -144,6 +145,7 @@ class FakeIdentityRepo:
             auto_level=AutoLevel(auto_level),
             autoexec_enabled=False,
             memory_namespace=memory_namespace,
+            max_held_orders_per_day=max_held_orders_per_day,
             playbook_id=playbook_id,
             created_at=NOW,
         )
