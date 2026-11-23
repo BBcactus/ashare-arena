@@ -6,9 +6,14 @@
 - 库里存的是 klt=5，`fact.klt` 如实返回，不谎称 1 分钟。
 - 昨收取 `kline_daily` 里**严格早于当日**的最后一根收盘价（分时基准线），
   取不到给 `None`，不编 0。
+- **响应上限**：一天最多 `MAX_BARS`(=241) 根，超了按时间截断并在 fact.gap 里说明，
+  单个响应稳定在 30KB 以内（一个调用吐出几 MB 会拖垮 SSE/MCP 连接）。
+- **上游怎么炸都不抛穿**：取数失败（含连接被 reset）一律转成 `gap`，落 warning 日志，
+  让 agent 拿到「拿不到」而不是整条 MCP 会话断掉。
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import date
@@ -21,6 +26,8 @@ from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import CN_TZ, now_cn, now_utc, trade_date_of
 from app.shared.kernel.trading_rules import normalize_code
 
+logger = logging.getLogger(__name__)
+
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
 
 # 分时横轴固定 241 个 1 分钟点（9:30–11:30 + 13:01–15:00）
@@ -29,6 +36,8 @@ TODAY_BAR_COUNT = 241
 FALLBACK_BAR_COUNT = 1000
 # 取昨收时多要几根日线，避免当日/停牌导致取不到前一根
 PREV_CLOSE_BAR_COUNT = 5
+# 单次响应的点数上限：一个交易日的 1 分钟槽就 241 个，多的只可能是脏数据
+MAX_BARS = TODAY_BAR_COUNT
 
 
 class GetMinuteBars:
@@ -91,6 +100,14 @@ class GetMinuteBars:
             raw = await self._port.get_minute_bars(code, klt=1, count=count)
         except DataUnavailable as exc:
             return [], f"东财 minute kline 取数失败：{exc}"
+        except Exception as exc:  # noqa: BLE001 —— 上游任何异常都转缺口，不抛给 agent
+            # 外部数据源失败按 backend/CLAUDE.md §5 处理：转 gap + 落结构化日志。
+            # 注意 `except Exception` 不吞 CancelledError（BaseException），
+            # 所以后端关闭时的取消仍然正常向上传播。
+            logger.warning(
+                "分时实时取数异常 %s: %s: %s", code, type(exc).__name__, exc
+            )
+            return [], f"东财 minute kline 取数异常：{type(exc).__name__}: {exc}"
         kept = [
             bar.to_payload()
             for bar in sorted(raw, key=lambda bar: bar.bar_time)
@@ -114,12 +131,19 @@ class GetMinuteBars:
                 evidence=evidence,
                 as_of=now_utc(),
             )
+        total = len(bars)
+        truncated = total > MAX_BARS
+        if truncated:
+            bars = bars[:MAX_BARS]
+            evidence = f"{evidence}；响应上限 {MAX_BARS} 根，已截断（原 {total} 根）"
         return ok(
             {
                 "code": code,
                 "trade_date": target.isoformat(),
                 "klt": bars[0].get("klt", 1),
                 "bars": bars,
+                "bar_limit": MAX_BARS,
+                "truncated": truncated,
                 "prev_close": None if prev_close is None else str(prev_close),
                 "source": source,
             },
@@ -135,6 +159,11 @@ class GetMinuteBars:
             )
         except (DataUnavailable, InvalidArgument):
             return None
+        except Exception as exc:  # noqa: BLE001 —— 昨收只是基准线，炸了不能连累整条分时
+            logger.warning(
+                "取昨收异常 %s: %s: %s", code, type(exc).__name__, exc
+            )
+            return None
         earlier = [bar for bar in bars if bar.trade_date < target]
         if not earlier:
             return None
@@ -144,6 +173,12 @@ class GetMinuteBars:
         """gap 里的原因说明：非交易日 vs 交易日但库里没采。"""
         try:
             calendar = await self._calendar.get_calendar()
+            if calendar.days and target < calendar.first:
+                # 日历只覆盖最近几年，早于此的日期不能断定「非交易日」——那是在编事实
+                return (
+                    f"交易日历只覆盖 {calendar.first.isoformat()} 起，"
+                    "该日无法判断是否交易日，也没有分时"
+                )
             if not calendar.is_trading_day(target):
                 return "该日不是交易日"
         except NoTradingDayError:

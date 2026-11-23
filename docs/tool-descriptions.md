@@ -289,7 +289,7 @@ CODE_HINT = {
 |---|---|
 | `quote_get` | 时点口径（盘前/盘中/盘后）；`gap=quote.missing:<code>` 的含义（不是停牌）；返回含涨跌停价 |
 | `kline_get` | `period` 把 8 个合法值写全；`limit` 默认 60、上限；说明日线是不复权原价 |
-| `minute_get` | ✅ 已补（2026-11-23）：`date` 省略=当日走实时 1 分钟线；历史日读库、`klt=5` 是库里只有 5 分钟线；库里没有会实时补取并在 `evidence` 写明；`prev_close` 取不到是 `null` 不是 0 |
+| `minute_get` | ✅ 已补（2026-11-23）：`date` 省略=当日走实时 1 分钟线；历史日读库、`klt=5` 是库里只有 5 分钟线；库里没有会实时补取并在 `evidence` 写明；`prev_close` 取不到是 `null` 不是 0。✅ 再补（2026-11-24，item 140）：`bar_limit`=241 上限 + `truncated` 截断标记；上游 reset/超时/解析失败只变 `gap`（`evidence` 带异常类型）不断连；`gap=后端不可达` 是后端重启窗口，等几秒重试一次 |
 | `limit_up_pool_get` | 「15:05 前返回的是上一交易日的最终版」——这是最容易误判的一条，必须写进描述 |
 | `dragon_tiger_get` | 「16:00 前当日数据未最终」已在；补「不传 date 取最近交易日」 |
 | `sector_flow_get` | 行业互斥 / 概念重叠的口径差异（文档里有，代码描述没有）；与 `quote_get` 的分工 |
