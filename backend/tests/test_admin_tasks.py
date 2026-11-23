@@ -309,6 +309,31 @@ def test_next_run_daily_skips_non_trading_days() -> None:
     assert result.hour == 15 and result.minute == 5
 
 
+class _WeekendClosedClock:
+    def is_trading_day(self, day: date) -> bool:
+        return day.weekday() < 5
+
+
+class _WeekendClosedCalendar:
+    async def get_calendar(self) -> _WeekendClosedClock:
+        return _WeekendClosedClock()
+
+
+def test_list_tasks_next_run_skips_weekend_when_calendar_present() -> None:
+    """日历可用时 daily 任务的 next_run 跳过周末（item 149 缺口）。
+
+    周五 15:30 看 15:05 的任务：当天已过，下一个执行日是周一，不是周六。
+    """
+    scheduler = FakeScheduler(jobs={"pools": "15:05"})
+    calendar = asyncio.run(_WeekendClosedCalendar().get_calendar())
+
+    fact = ListTasks(
+        scheduler, FakeMatcher(), is_trading_day=calendar.is_trading_day
+    ).execute(now=_at(15, 30))
+
+    assert _view(fact, "pools")["next_run"] == "2026-11-23T15:05:00+08:00"
+
+
 def test_next_run_interval_uses_last_started_plus_interval() -> None:
     result = next_run_at(
         KIND_INTERVAL,

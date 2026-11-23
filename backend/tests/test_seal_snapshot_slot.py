@@ -134,6 +134,7 @@ def test_slot_written_even_when_clock_is_far_past(monkeypatch):
             trade_date=TODAY,
             universe=[],
             seal_slot="10:00",
+            now=LATE,
         )
     )
 
@@ -142,6 +143,28 @@ def test_slot_written_even_when_clock_is_far_past(monkeypatch):
     assert result["seal"]["fact"]["slot"] == "10:00"
     # 21:31 写入 10:00 槽 → 迟到标记，不冒充准时
     assert result["seal"]["fact"]["late"] is True
+
+
+def test_slot_on_time_is_not_marked_late(monkeypatch):
+    """10:03 补跑 10:00 槽（6 分钟宽限内）：落库且 late=False，不冒充迟到。"""
+    repo = _Repo()
+    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: repo)
+    on_time = datetime(2026, 11, 23, 10, 3, tzinfo=CN_TZ)
+
+    result = asyncio.run(
+        run_sync(
+            _container(),
+            ["seal"],
+            session_scope=_session_scope(),
+            trade_date=TODAY,
+            universe=[],
+            seal_slot="10:00",
+            now=on_time,
+        )
+    )
+
+    assert repo.calls == [(TODAY, "10:00", ["600000"])]
+    assert result["seal"]["fact"]["late"] is False
 
 
 def test_without_slot_the_window_still_rejects_late_runs(monkeypatch):
@@ -156,6 +179,7 @@ def test_without_slot_the_window_still_rejects_late_runs(monkeypatch):
             session_scope=_session_scope(),
             trade_date=TODAY,
             universe=[],
+            now=LATE,
         )
     )
 

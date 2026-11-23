@@ -13,7 +13,7 @@
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import column, select, table
 
@@ -129,21 +129,28 @@ async def run_sync(
     boards: list[str] | None = None,
     universe: list[str] | None = None,
     seal_slot: str | None = None,
+    now: datetime | None = None,
 ) -> dict[str, dict]:
     """按 `what` 跑采集，返回 {任务名: 结果 payload}。调用方负责 container 生命周期。
 
     `seal_slot`：调度器按任务名（`seal:10:00`）传入的目标时点。**必须显式传**——
-    进程重启后补跑时，时钟早已过了时点窗口，靠 `now` 反推会返回
+    进程重启后补跑时，时钟早已过了时点窗口，靠当下时刻反推会返回
     `outside_seal_slot` 把这一槽静默丢掉（2026-11-23 10:00 槽就是这么没的）。
     显式传时点后，补跑的数据以 `late=True` 落库，不丢也不冒充准时。
+
+    `now`：本次采集的墙钟时刻。生产不传时取 `now_cn()`（行为不变）；测试注入固定
+    时刻，让「补跑是否迟到」「缺省交易日是哪天」不再取决于跑测试的时间。
     """
+    moment = now or now_cn()
     results: dict[str, dict] = {}
     async with session_scope() as session:
         repo = SqlSyncRepository(session)
         tasks: list[tuple[str, ToolResult]] = []
         if universe is None and any(kind in what for kind in EXTRA_WHAT):
             universe = await _universe(
-                container, trade_date, extra=await _holder_codes(session)
+                container,
+                trade_date or moment.date(),
+                extra=await _holder_codes(session),
             )
         universe = universe or []
         if "emotion" in what:
@@ -158,7 +165,7 @@ async def run_sync(
             tasks.append((
                 "seal",
                 await SyncSealSnapshot(container.source_snapshot_port, repo).execute(
-                    slot=seal_slot, trade_date=trade_date
+                    slot=seal_slot, trade_date=trade_date, now=moment
                 ),
             ))
         if "pools" in what:
@@ -168,7 +175,7 @@ async def run_sync(
                 ("sprint", await SyncSprintPool(container.eastmoney, repo).execute(trade_date=trade_date))
             )
         if "reasons" in what:
-            day = trade_date or now_cn().date()
+            day = trade_date or moment.date()
             tasks.append(("reasons", await SyncZtReasons(container.ths, repo).execute(day)))
         if "lhb" in what:
             tasks.append(("lhb", await SyncLhb(container.eastmoney, repo).execute(trade_date=trade_date)))
@@ -209,7 +216,7 @@ async def run_sync(
                 result = await SyncIndexKline(container.source_kline_port, repo).execute(index)
                 tasks.append((f"index:{index}", result))
         if "kline" in what:
-            day = trade_date or now_cn().date()
+            day = trade_date or moment.date()
             collected = await container.collect_daily_kline.execute(
                 beg=day - timedelta(days=KLINE_WINDOW_DAYS), end=day
             )

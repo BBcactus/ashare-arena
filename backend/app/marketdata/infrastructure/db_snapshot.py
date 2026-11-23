@@ -667,10 +667,16 @@ class LockedFirstSnapshot:
             read_live=lambda: self._live.get_dragon_tiger(trade_date),
         )
 
-    async def get_sector_flow(self, kind: str = "industry", **kwargs) -> list[SectorFlow]:
-        # 板块资金流按「今天 15:30 之后」读库；盘中还是以实时接口为准
+    async def get_sector_flow(
+        self, kind: str = "industry", *, now: datetime | None = None
+    ) -> list[SectorFlow]:
+        """板块资金流按「今天 15:30 之后」读库；盘中还是以实时接口为准。
+
+        `now` 只为把定格判定变成可注入（测试给固定时刻），生产不传时仍取真实墙上时间。
+        """
+        moment = now or now_cn()
         return await locked_first(
-            locked=is_locked(now_cn().date(), now=now_cn(), ready_at=KLINE_READY),
+            locked=is_locked(moment.date(), now=moment, ready_at=KLINE_READY),
             label=f"{kind} 板块资金流",
             read_db=lambda: self._db.get_sector_flow(kind),
             read_live=lambda: self._live.get_sector_flow(kind),
