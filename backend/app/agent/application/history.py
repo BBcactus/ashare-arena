@@ -16,6 +16,7 @@ from app.agent.domain.history import (
     HistoryKind,
     HistorySummary,
 )
+from app.shared.events.domain.render import TITLE_MAX, clip, render_wake
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
 from app.shared.kernel.result import ToolResult, ok
 from app.shared.kernel.time import now_cn, to_cn
@@ -37,6 +38,13 @@ def run_item(entry: HistoryEntry) -> dict[str, Any]:
     if run is None:  # 仓储契约：kind=run 必带 run；真出现就是 bug，不静默造数
         raise ValueError("history entry kind=run 缺少 run 记录")
     trigger = entry.trigger
+    trigger_item = event_item(trigger) if trigger is not None else None
+    # 标题不能只写「执行 · acted」：那一轮的**原因**才是 owner 要看的（item 125）
+    reason_title = (
+        trigger_item["title"]
+        if trigger_item is not None
+        else render_wake(origin=run.origin, state=run.state, outcome=run.outcome)[0]
+    )
     duration_ms = (
         max(0, int((run.ended_at - run.started_at).total_seconds() * 1000))
         if run.ended_at is not None
@@ -48,7 +56,7 @@ def run_item(entry: HistoryEntry) -> dict[str, Any]:
             str(category_of(trigger.type)) if trigger is not None else ActivityCategory.SYSTEM.value
         ),
         "at": to_cn(run.started_at).isoformat(),
-        "title": f"执行 · {run.outcome or run.state}",
+        "title": clip(f"执行 · {reason_title}", TITLE_MAX),
         "detail": {
             "run_id": run.id,
             "wake_id": _wake_id(run.session_id),
@@ -62,7 +70,7 @@ def run_item(entry: HistoryEntry) -> dict[str, Any]:
             "ended_at": to_cn(run.ended_at).isoformat() if run.ended_at else None,
             "duration_ms": duration_ms,
             "trigger": trigger.type if trigger is not None else None,
-            "trigger_title": event_item(trigger)["title"] if trigger is not None else None,
+            "trigger_title": trigger_item["title"] if trigger_item is not None else None,
         },
         "event_id": trigger.id if trigger is not None else None,
         "trace_id": (trigger.trace_id or None) if trigger is not None else None,

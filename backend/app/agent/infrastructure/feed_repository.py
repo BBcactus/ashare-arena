@@ -22,6 +22,7 @@ from app.agent.infrastructure.models import AgendaItem as AgendaRow
 from app.agent.infrastructure.models import Note as NoteRow
 from app.agent.infrastructure.models import Plan as PlanRow
 from app.shared.events.domain.models import EventRecord, RunRecord
+from app.shared.events.domain.render import first_sentence
 from app.shared.events.infrastructure.models import Event, WakeQueue
 from app.shared.events.infrastructure.models import RunRecord as RunRecordRow
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -219,7 +220,7 @@ class SqlAgentActionRepository(AgentActionPort):
 
         notes = (
             await self.session.execute(
-                select(NoteRow.id, NoteRow.subject, NoteRow.created_at).where(
+                select(NoteRow.id, NoteRow.subject, NoteRow.claim, NoteRow.created_at).where(
                     NoteRow.agent_id == agent_id,
                     NoteRow.created_at >= start,
                     NoteRow.created_at <= end,
@@ -230,7 +231,8 @@ class SqlAgentActionRepository(AgentActionPort):
             {
                 "kind": "note",
                 "id": row.id,
-                "title": _title("笔记", row.subject),
+                # 判断在 claim 里（subject 只是标题）：列表要能直接读出结论，用首句
+                "title": _title("笔记", first_sentence(row.claim or row.subject)),
                 "at": row.created_at,
             }
             for row in notes

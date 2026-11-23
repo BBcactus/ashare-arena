@@ -586,7 +586,24 @@ item 103（2026-12-11）把审计点名的 5 条（`candidates.seal_pct` / `cand
 `pnl` 整体为 `null` = 那天没有权益快照（gap `pnl.history_unavailable`），**不是 0**。
 `pct_*` 是 `number | null`，`null` 时显示「-」（不要当 0、也不要乘 100 后再判空）。
 
-### 5.5 判定方式
+### 5.5 日历计数（`GET /calendar` 的 `days[].stats`）
+
+每天一格的数量统计，**全量**（不是当页 / 当视图的条数），与 `pnl` 并列、互不改写：
+
+| 字段 | 计什么 | 口径 |
+|---|---|---|
+| `runs` | 运行账 | 当天该 agent 全部 `run_record`（**含没有产出、没上日历的 noop 唤醒**） |
+| `wakes` | 唤醒 | 与 `entries[].kind=wake` 同口径：异常态 / 有产出 / 人指令的运行账 + 带 `;schedule=` 的节律唤醒议程 |
+| `notes` | 笔记 | 当天 `note.created_at` |
+| `plans` | 计划 | 当天 `plan.created_at` **以及**当天到期的 `plan.expiry`（到期也是那天发生的事） |
+| `agenda` | 议程 | 当天 `agenda_item.due_at`，且 `created_by` **没有** `;schedule=` 后缀（agent 自排的普通议程） |
+
+区分议程与唤醒只认 `scheduled_event_type()`（`backend/app/agent/domain/agenda_origin.py`）：
+普通议程的 `created_by` 也是 `agent:{id}`，**不能用 `agent:` 前缀判**。
+
+`runs − wakes` 就是「跑了但没值得上日历的唤醒数」；没有统计的日期给全 0 对象（不省略字段）。
+
+### 5.6 判定方式
 
 看到 `*_pct` 后缀 → 查本表 → **只有 §5.2 的 `total_pnl_pct` 是例外**，其余一律 `formatRatioPct`。**拿不准就 `grep` 那个字段的 `mapped_column` 类型**：`RATIO`/`PCT`/`CONFIDENCE` 是 ratio，裸 `Numeric(9,2)` 是待修的债（当前为 0 处；计算值要单独看出口表达式）。
 

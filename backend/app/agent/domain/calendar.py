@@ -46,6 +46,64 @@ class CalendarEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class DayStats:
+    """一天的数量统计（`days[].stats`）：**全量**，不是当页/当视图的条数。
+
+    `runs` 是当天全部运行账（含 noop），其余按日历条目的口径计数：
+    `wakes` = 上日历的唤醒（run_record 过滤后 + 节律唤醒议程），`agenda` = agent
+    自排的普通议程。runs 与 wakes 的差就是「没有产出、没上日历的唤醒」。
+    """
+
+    runs: int = 0
+    notes: int = 0
+    plans: int = 0
+    agenda: int = 0
+    wakes: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "runs": self.runs,
+            "notes": self.notes,
+            "plans": self.plans,
+            "agenda": self.agenda,
+            "wakes": self.wakes,
+        }
+
+
+#: 状态枚举 → 中文（日历/详情页展示用；后端只认原始枚举，不在契约里露英文）
+_STATUS_LABELS: dict[str, str] = {
+    # agenda_item.status
+    "pending": "未到期",
+    "due": "到点",
+    "done": "已完成",
+    "dropped": "已放弃",
+    # plan.status
+    "draft": "草稿",
+    "active": "生效中",
+    "triggered": "已触发",
+    "executed": "已执行",
+    "invalidated": "已失效",
+    "expired": "已过期",
+    # run_record.state
+    "running": "进行中",
+    "ok": "完成",
+    "failed": "失败",
+    "timeout": "超时",
+    # run_record.outcome（wake.done）
+    "acted": "有动作",
+    "noop": "空转",
+    "blocked": "被阻塞",
+}
+
+
+def status_label(status: str | None) -> str | None:
+    """日历条目的状态 → 中文；未登记的取值原样返回（不静默吞掉新枚举）。"""
+    if status is None:
+        return None
+    return _STATUS_LABELS.get(status, status)
+
+
+@dataclass(frozen=True, slots=True)
 class CalendarDay:
     """一个自然日：是否交易日 + 落在这一天的条目。"""
 

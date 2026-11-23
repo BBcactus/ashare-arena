@@ -18,7 +18,7 @@ from app.agent.application.calendar import (
     PNL_HISTORY_GAP,
     GetCalendar,
 )
-from app.agent.domain.calendar import CalendarEntry, CalendarEntryKind
+from app.agent.domain.calendar import CalendarEntry, CalendarEntryKind, DayStats
 from app.marketdata.domain.trading_days import day_flags, is_estimated, is_trading_day
 from app.shared.kernel.errors import InvalidArgument
 
@@ -39,13 +39,17 @@ def _entry(kind: CalendarEntryKind, entry_id: str, at: datetime, agent_id: int =
 
 
 class _FakeCalendar:
-    def __init__(self, entries: list[CalendarEntry]) -> None:
+    def __init__(self, entries: list[CalendarEntry], stats: dict | None = None) -> None:
         self.entries = entries
+        self.stats = stats or {}
         self.calls: list[tuple[list[int], datetime, datetime]] = []
 
     async def collect_entries(self, *, agent_ids, start, end):
         self.calls.append((agent_ids, start, end))
         return list(self.entries)
+
+    async def collect_stats(self, *, agent_ids, start, end):
+        return dict(self.stats)
 
 
 # --------------------------------------------------------------- 交易日纯函数
@@ -216,6 +220,9 @@ async def test_route_unions_all_owned_agents_when_agent_id_absent(monkeypatch):
         async def collect_entries(self, *, agent_ids, start, end):
             return []
 
+        async def collect_stats(self, *, agent_ids, start, end):
+            return {}
+
     monkeypatch.setattr(routes, "ListMyAgents", _ListMyAgents)
     monkeypatch.setattr(routes, "GetCalendar", _GetCalendar)
     monkeypatch.setattr(routes, "session_scope", _fake_scope)
@@ -227,3 +234,38 @@ async def test_route_unions_all_owned_agents_when_agent_id_absent(monkeypatch):
     # 路由要把同一个仓储当权益端口一起注入，否则 pnl 永远 null
     assert captured["equity_injected"] is True
     assert payload["data"]["days"][0]["date"] == "2026-11-23"
+
+
+@module_loop
+async def test_days_carry_full_stats_and_chinese_status():
+    """`stats` 是全量计数（独立于当页 entries），`status` 不露英文枚举。"""
+    at = datetime(2026, 11, 23, 1, 30, tzinfo=UTC)  # 北京 09:30
+    entry = CalendarEntry(
+        kind=CalendarEntryKind.AGENDA,
+        entry_id="agenda:1",
+        agent_id=1,
+        agent_name="agent-1",
+        title="复盘议程",
+        at=at,
+        status="done",
+        source="agenda_item",
+    )
+    repo = _FakeCalendar(
+        [entry],
+        stats={date(2026, 11, 23): DayStats(runs=85, notes=45, plans=1, agenda=11, wakes=43)},
+    )
+    result = await GetCalendar(repo).execute([1], start=date(2026, 11, 23), end=date(2026, 11, 23))
+    day = result.fact["days"][0]
+    assert day["stats"] == {"runs": 85, "notes": 45, "plans": 1, "agenda": 11, "wakes": 43}
+    assert day["entries"][0]["status"] == "已完成"
+    # 没有统计的日期给零值，不丢字段
+    empty = await GetCalendar(_FakeCalendar([])).execute(
+        [1], start=date(2026, 11, 24), end=date(2026, 11, 24)
+    )
+    assert empty.fact["days"][0]["stats"] == {
+        "runs": 0,
+        "notes": 0,
+        "plans": 0,
+        "agenda": 0,
+        "wakes": 0,
+    }

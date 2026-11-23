@@ -16,9 +16,9 @@ from enum import StrEnum
 from typing import Any
 
 from app.agent.domain.ports import AgentRepositoryPort
-from app.shared.events.domain.catalog import EVENT_LABELS
 from app.shared.events.domain.models import EventRecord, RunRecord
 from app.shared.events.domain.ports import EventStorePort
+from app.shared.events.domain.render import render_event, render_wake
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
 from app.shared.kernel.time import now_cn, to_cn
@@ -53,11 +53,8 @@ _PREFIX_CATEGORY: dict[str, ActivityCategory] = {
     "agent.note": ActivityCategory.MEMORY,
 }
 
-#: 事件类型的短标题：从 `shared/events/domain/catalog.EVENT_LABELS` 派生，
-#: 这里**不维护第二份中文名**——同一类型在两处叫法不同就是 bug（CLAUDE.md 铁律 3）。
-_TYPE_TITLE: dict[str, str] = {
-    event_type: label.name for event_type, label in EVENT_LABELS.items()
-}
+# 标题一律走 `shared/events/domain/render.render_event`：同一事件在活动流 / 历史 /
+# 日历里必须叫同一个名字，这里不维护第二份中文名（CLAUDE.md 铁律 3）。
 
 #: payload 里能直接点开的关联对象（key → 中文名）。顺序即展示顺序。
 _RELATED_KEYS: tuple[tuple[str, str], ...] = (
@@ -127,7 +124,7 @@ def related(payload: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def event_item(event: EventRecord) -> dict[str, Any]:
-    title = _TYPE_TITLE.get(event.type, event.type)
+    title, summary = render_event(event.type, event.payload)
     return {
         "kind": "event",
         "category": str(category_of(event.type)),
@@ -135,6 +132,7 @@ def event_item(event: EventRecord) -> dict[str, Any]:
         "title": title,
         "detail": {
             "type": event.type,
+            "summary": summary,
             "severity": event.severity,
             "origin": event.origin,
             "subject_type": event.subject_type,
@@ -154,15 +152,24 @@ def _wake_item(wake, run: RunRecord | None, event: EventRecord | None) -> dict[s
     """一次唤醒 = 一条事件 + 一条队列项（+ 可能有一本运行账）。"""
     payload = event.payload if event is not None else {}
     at = wake.created_at or (run.started_at if run is not None else None) or now_cn()
-    label = _TYPE_TITLE.get(event.type, event.type) if event is not None else "唤醒"
+    if event is not None:
+        rendered_title, rendered_summary = render_event(event.type, event.payload)
+    else:
+        # 没有源事件（历史数据 / 投递失败）时退回运行账自己的状态，不编事件名
+        rendered_title, rendered_summary = render_wake(
+            origin=run.origin if run is not None else None,
+            state=run.state if run is not None else None,
+            outcome=run.outcome if run is not None else None,
+        )
     return {
         "kind": "wake",
         "category": str(
             category_of(event.type) if event is not None else ActivityCategory.SYSTEM
         ),
         "at": to_cn(at).isoformat(),
-        "title": f"被唤醒 · {label}",
+        "title": f"被唤醒 · {rendered_title}",
         "detail": {
+            "summary": rendered_summary,
             "wake_id": wake.id,
             "session_id": run.session_id if run is not None else None,
             "status": wake.status,

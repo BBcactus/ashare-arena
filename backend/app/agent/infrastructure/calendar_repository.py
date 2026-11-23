@@ -12,39 +12,37 @@ SQL（4 条），区间过滤走各自的 `(agent_id, 时间)` 索引。
 """
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.domain.calendar import CalendarEntry, CalendarEntryKind, EquityPoint
+from app.agent.domain.agenda_origin import scheduled_event_type
+from app.agent.domain.calendar import (
+    CalendarEntry,
+    CalendarEntryKind,
+    DayStats,
+    EquityPoint,
+)
 from app.agent.infrastructure.models import AgendaItem, Note, Plan
 from app.identity.infrastructure.models import Agent as AgentRow
+from app.shared.events.domain.render import first_sentence, render_event, render_wake
 from app.shared.events.infrastructure.models import RunRecord
+from app.shared.kernel.time import to_cn
 from app.trading.infrastructure.models import AccountEquityDaily, AgentAccountBinding
 
-#: 自己给自己排的时间点（`wake.py` 调 `AddAgenda` 时写 `created_by=f"agent:{id}"`）。
-SELF_WAKE_PREFIX = "agent:"
 #: 人直接下的指令（listener / 对话页），这种唤醒一定是值得上日历的事。
 HUMAN_ORIGIN_PREFIX = "human"
 
-_WAKE_TITLES: dict[str, str] = {
-    "running": "唤醒进行中",
-    "failed": "唤醒失败",
-    "timeout": "唤醒超时",
-}
-
 
 def _wake_title(state: str, outcome: str | None, origin: str) -> str:
-    """一次唤醒的标题：人指令 > 异常态 > 有产出 > 兜底。"""
-    if origin.lower().startswith(HUMAN_ORIGIN_PREFIX):
-        return "人指令唤醒"
-    if state in _WAKE_TITLES:
-        return _WAKE_TITLES[state]
-    if outcome == "acted":
-        return "唤醒后动手"
-    return "唤醒"
+    """一次唤醒的标题：人指令 > 异常态 > 有产出 > 兜底。
+
+    规则只有一份（`render.render_wake` / `agent.wake_done`），日历不再自写一套。
+    """
+    return render_wake(origin=origin, state=state, outcome=outcome)[0]
 
 
 class SqlCalendarRepository:
@@ -67,6 +65,91 @@ class SqlCalendarRepository:
         ]
         entries.sort(key=lambda item: item.at)
         return entries
+
+    async def collect_stats(
+        self, *, agent_ids: list[int], start: datetime, end: datetime
+    ) -> dict[date, DayStats]:
+        """按北京日期全量计数。口径见 `CalendarDay.stats` / `DayStats`。
+
+        为什么在适配器里数而不是从 `entries` 推：`runs` 要含**没上日历的 noop 唤醒**，
+        而 `entries` 已经被过滤过。这里四张表各一条 SQL，再在 Python 里按北京日期落桶
+        （与时区分桶同源，不引 SQL 方言差异）。
+        """
+        if not agent_ids:
+            return {}
+        counters: dict[date, dict[str, int]] = defaultdict(
+            lambda: {"runs": 0, "notes": 0, "plans": 0, "agenda": 0, "wakes": 0}
+        )
+
+        def bump(at: datetime, field: str) -> None:
+            counters[to_cn(at).date()][field] += 1
+
+        for row in (
+            await self.session.execute(
+                select(
+                    RunRecord.started_at,
+                    RunRecord.state,
+                    RunRecord.outcome,
+                    RunRecord.origin,
+                ).where(
+                    RunRecord.agent_id.in_(agent_ids),
+                    RunRecord.started_at >= start,
+                    RunRecord.started_at < end,
+                )
+            )
+        ).all():
+            bump(row.started_at, "runs")
+            # 与 `_wakes` 同一过滤：有产出 / 异常态 / 人指令才上日历
+            if (
+                str(row.state) != "ok"
+                or row.outcome == "acted"
+                or str(row.origin).lower().startswith(HUMAN_ORIGIN_PREFIX)
+            ):
+                bump(row.started_at, "wakes")
+
+        for row in (
+            await self.session.execute(
+                select(Note.created_at).where(
+                    Note.agent_id.in_(agent_ids),
+                    Note.created_at >= start,
+                    Note.created_at < end,
+                )
+            )
+        ).all():
+            bump(row.created_at, "notes")
+
+        for row in (
+            await self.session.execute(
+                select(Plan.created_at, Plan.expiry).where(
+                    Plan.agent_id.in_(agent_ids),
+                    or_(
+                        and_(Plan.created_at >= start, Plan.created_at < end),
+                        and_(Plan.expiry >= start, Plan.expiry < end),
+                    ),
+                )
+            )
+        ).all():
+            if start <= row.created_at < end:
+                bump(row.created_at, "plans")
+            if row.expiry is not None and start <= row.expiry < end:
+                bump(row.expiry, "plans")
+
+        for row in (
+            await self.session.execute(
+                select(AgendaItem.due_at, AgendaItem.created_by).where(
+                    AgendaItem.agent_id.in_(agent_ids),
+                    AgendaItem.due_at >= start,
+                    AgendaItem.due_at < end,
+                )
+            )
+        ).all():
+            # 议程 vs 唤醒只认 `;schedule=` 后缀（和 `_agenda` 同一判定）
+            bump(
+                row.due_at,
+                "agenda" if scheduled_event_type(str(row.created_by)) is None else "wakes",
+            )
+
+        return {day: DayStats(**counts) for day, counts in counters.items()}
 
     async def _agent_names(self, agent_ids: list[int]) -> dict[int, str]:
         rows = (
@@ -121,21 +204,32 @@ class SqlCalendarRepository:
                 )
             )
         ).all()
-        return [
-            CalendarEntry(
-                kind=CalendarEntryKind.WAKE
-                if str(row.created_by).startswith(SELF_WAKE_PREFIX)
-                else CalendarEntryKind.AGENDA,
-                entry_id=f"agenda:{row.id}",
-                agent_id=int(row.agent_id),
-                agent_name=names.get(int(row.agent_id), ""),
-                title=str(row.question),
-                at=row.due_at,
-                status=str(row.status),
-                source="agenda_item",
+        entries: list[CalendarEntry] = []
+        for row in rows:
+            created_by = str(row.created_by)
+            # 普通议程的 created_by 也是 `agent:{id}`（wake.py 自己排的），按前缀判会把
+            # 15 条议程里的 13 条误标成唤醒。认 `;schedule=` 后缀，不认前缀（proposal §2.6）。
+            event_type = scheduled_event_type(created_by)
+            is_scheduled_wake = event_type is not None
+            entries.append(
+                CalendarEntry(
+                    kind=(
+                        CalendarEntryKind.WAKE if is_scheduled_wake else CalendarEntryKind.AGENDA
+                    ),
+                    entry_id=f"agenda:{row.id}",
+                    agent_id=int(row.agent_id),
+                    agent_name=names.get(int(row.agent_id), ""),
+                    title=(
+                        render_event(event_type or "", {})[0]
+                        if event_type is not None
+                        else str(row.question)
+                    ),
+                    at=row.due_at,
+                    status=str(row.status),
+                    source="agenda_item",
+                )
             )
-            for row in rows
-        ]
+        return entries
 
     async def _plans(
         self, agent_ids: list[int], start: datetime, end: datetime, names: dict[int, str]
@@ -143,27 +237,50 @@ class SqlCalendarRepository:
         rows = (
             await self.session.execute(
                 select(
-                    Plan.plan_id, Plan.agent_id, Plan.thesis, Plan.status, Plan.created_at
+                    Plan.plan_id,
+                    Plan.agent_id,
+                    Plan.thesis,
+                    Plan.status,
+                    Plan.created_at,
+                    Plan.expiry,
                 ).where(
                     Plan.agent_id.in_(agent_ids),
-                    Plan.created_at >= start,
-                    Plan.created_at < end,
+                    or_(
+                        and_(Plan.created_at >= start, Plan.created_at < end),
+                        and_(Plan.expiry >= start, Plan.expiry < end),
+                    ),
                 )
             )
         ).all()
-        return [
-            CalendarEntry(
-                kind=CalendarEntryKind.PLAN,
-                entry_id=f"plan:{row.plan_id}",
-                agent_id=int(row.agent_id),
-                agent_name=names.get(int(row.agent_id), ""),
-                title=str(row.thesis),
-                at=row.created_at,
-                status=str(row.status),
-                source="plan",
-            )
-            for row in rows
-        ]
+        entries: list[CalendarEntry] = []
+        for row in rows:
+            common = {
+                "kind": CalendarEntryKind.PLAN,
+                "agent_id": int(row.agent_id),
+                "agent_name": names.get(int(row.agent_id), ""),
+                "status": str(row.status),
+                "source": "plan",
+            }
+            if start <= row.created_at < end:
+                entries.append(
+                    CalendarEntry(
+                        entry_id=f"plan:{row.plan_id}",
+                        title=str(row.thesis),
+                        at=row.created_at,
+                        **common,
+                    )
+                )
+            if row.expiry is not None and start <= row.expiry < end:
+                # 到期也是「这一天发生的事」：只按 created_at 入桶会把它整段丢掉
+                entries.append(
+                    CalendarEntry(
+                        entry_id=f"plan:{row.plan_id}:expiry",
+                        title=f"计划到期 · {first_sentence(row.thesis, 32)}",
+                        at=row.expiry,
+                        **common,
+                    )
+                )
+        return entries
 
     async def _wakes(
         self, agent_ids: list[int], start: datetime, end: datetime, names: dict[int, str]
