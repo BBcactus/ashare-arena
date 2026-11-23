@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Protocol
 
-from app.agent.domain.calendar import CalendarEntry, EquityPoint
+from app.agent.domain.calendar import CalendarEntry, DayStats, EquityPoint
 from app.agent.domain.models import (
     AgendaItem,
     AgendaKind,
@@ -422,6 +422,16 @@ class CalendarRepositoryPort(Protocol):
         self, *, agent_ids: list[int], start: datetime, end: datetime
     ) -> list[CalendarEntry]:
         """返回区间内全部条目（含 agent_name），按 `at` 升序。"""
+        ...
+
+    async def collect_stats(
+        self, *, agent_ids: list[int], start: datetime, end: datetime
+    ) -> dict[date, DayStats]:
+        """按北京日期给出**全量**计数（runs/notes/plans/agenda/wakes）。
+
+        为什么与 `collect_entries` 分开：`runs` 要数「当天全部运行账」，包括没上日历
+        的 noop 唤醒；条目列表只保留值得展示的那部分，两者口径不同不能合并。
+        """
         ...
 
 

@@ -504,7 +504,8 @@ def test_activity_merges_and_sorts_newest_first() -> None:
     wake_item = fact["items"][1]
     # 唤醒项带着源事件：分类来自事件类型，标题是人话，关联对象可点开
     assert wake_item["category"] == "market"
-    assert wake_item["title"] == "被唤醒 · 涨停"
+    # 标题按 payload 落到具体标的（item 125）：只写「涨停」等于没告诉人哪只
+    assert wake_item["title"] == "被唤醒 · 600000 浦发银行 涨停"
     assert wake_item["event_type"] == "market.limit_up"
     assert wake_item["trace_id"] == "trace-abc"
     assert wake_item["detail"]["access"] == "held"

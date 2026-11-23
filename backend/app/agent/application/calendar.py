@@ -21,7 +21,12 @@ from datetime import date, time, timedelta
 from decimal import Decimal
 from typing import Any
 
-from app.agent.domain.calendar import CalendarEntry, EquityPoint
+from app.agent.domain.calendar import (
+    CalendarEntry,
+    DayStats,
+    EquityPoint,
+    status_label,
+)
 from app.agent.domain.ports import CalendarEquityPort, CalendarRepositoryPort
 from app.marketdata.domain.trading_days import day_flags, previous_trading_day
 from app.shared.kernel.errors import InvalidArgument
@@ -41,8 +46,11 @@ CALENDAR_ESTIMATED_GAP = "trading_calendar.estimated"
 PNL_SOURCE = "account_equity_daily"
 
 EVIDENCE = (
-    "agenda_item.due_at / note.created_at / plan.created_at / run_record.started_at "
-    "按北京日期聚合；交易日=holidays.json（工作日排除休市日）；"
+    "agenda_item.due_at / note.created_at / plan.created_at / plan.expiry / "
+    "run_record.started_at 按北京日期聚合；"
+    "stats 为当日全量计数（runs=全部运行账，wakes=上日历的唤醒，agenda=agent 自排议程，"
+    "按 agenda_item.created_by 的 `;schedule=` 后缀区分）；"
+    "交易日=holidays.json（工作日排除休市日）；"
     "盈亏=account_equity_daily（收盘权益按当日行情重估）"
 )
 
@@ -54,7 +62,8 @@ def entry_item(entry: CalendarEntry) -> dict[str, Any]:
         "id": entry.entry_id,
         "title": entry.title,
         "at": to_beijing_iso(entry.at),
-        "status": entry.status,
+        # 契约里 status 是给人看的：后端认原始枚举，展示一律中文
+        "status": status_label(entry.status),
         "agent_id": entry.agent_id,
         "agent_name": entry.agent_name,
         "source": entry.source,
@@ -95,11 +104,15 @@ class GetCalendar:
         if span > MAX_CALENDAR_DAYS:
             raise InvalidArgument(f"区间最多 {MAX_CALENDAR_DAYS} 天（本次 {span} 天）")
 
+        # 右端开区间：DB 里是 timestamptz，用北京日界切，不能用 date 直接比
+        span_start = combine_cn(start, time.min)
+        span_end = combine_cn(end + timedelta(days=1), time.min)
         entries = await self.calendar.collect_entries(
-            agent_ids=agent_ids,
-            # 右端开区间：DB 里是 timestamptz，用北京日界切，不能用 date 直接比
-            start=combine_cn(start, time.min),
-            end=combine_cn(end + timedelta(days=1), time.min),
+            agent_ids=agent_ids, start=span_start, end=span_end
+        )
+        # 计数单独取：`runs` 要含没上日历的 noop 唤醒，不能从 entries 反推
+        stats_by_day = await self.calendar.collect_stats(
+            agent_ids=agent_ids, start=span_start, end=span_end
         )
 
         by_day: dict[date, list[CalendarEntry]] = {}
@@ -114,7 +127,9 @@ class GetCalendar:
                 "is_trading_day": is_trading,
                 "estimated": estimated,
                 "holiday": None,  # 休市表只有日期没有节日名
+                # pnl 与 stats 并列：一个是钱，一个是「做了多少事」，互不改写（契约只加不改）
                 "pnl": pnl_by_day.get(day),
+                "stats": stats_by_day.get(day, DayStats()).as_dict(),
                 "entries": [entry_item(item) for item in by_day.get(day, ())],
             }
             for day, is_trading, estimated in flags

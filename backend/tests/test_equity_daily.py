@@ -311,6 +311,9 @@ class _FakeCalendarRepo:
     async def collect_entries(self, *, agent_ids, start, end):
         return []
 
+    async def collect_stats(self, *, agent_ids, start, end):
+        return {}
+
 
 class _FakeEquity:
     def __init__(self, points: list[EquityPoint], accounts=None) -> None:

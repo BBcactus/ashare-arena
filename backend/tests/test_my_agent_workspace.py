@@ -233,7 +233,8 @@ async def test_events_page_uses_real_total_and_category_prefixes():
     assert port.calls[0]["type_prefixes"] == ("trading.",)
     assert port.calls[0]["exclude_prefixes"] is None
     assert result.fact["items"][0]["category"] == "trade"
-    assert result.fact["items"][0]["title"] == "成交"
+    # 标题落到具体标的（item 125）：这是哪只票的成交，一眼能看出来
+    assert result.fact["items"][0]["title"] == "600519 成交"
 
 
 async def test_events_system_category_excludes_known_prefixes():
