@@ -288,6 +288,7 @@ function useInvalidateAgents() {
 
 /** 改名 / 改 mandate：只改传了的字段，记忆与历史不动。 */
 export function useUpdateMyAgent() {
+  const qc = useQueryClient();
   const invalidate = useInvalidateAgents();
   return useMutation({
     mutationFn: ({
@@ -297,7 +298,13 @@ export function useUpdateMyAgent() {
       agentId: number;
       input: UpdateMyAgentInput;
     }) => updateMyAgent(agentId, input),
-    onSuccess: invalidate,
+    onSuccess: (_data, { agentId }) => {
+      invalidate();
+      // 改角色/打法可能刚把预设订阅写进去，订阅面板要跟着刷新（item 137）。
+      void qc.invalidateQueries({
+        queryKey: ["user", "agent", agentId, "subscription"],
+      });
+    },
   });
 }
 
@@ -398,6 +405,13 @@ export interface SubscriptionBudget {
   [key: string]: unknown;
 }
 
+/** 每条订阅的来源：角色预设 / 打法预设 / 两边都没有算手动（同一 pattern 两者都有时算角色）。 */
+export interface SubscriptionSources {
+  role: string[];
+  playbook: string[];
+  manual: string[];
+}
+
 export interface AgentSubscription {
   agent_id: number;
   /** 没建过策略行时为 false（此时 on 为空，第一次保存必须带上 on）。 */
@@ -407,6 +421,14 @@ export interface AgentSubscription {
   priority: number;
   budget: SubscriptionBudget;
   available_types: SubscriptionEventType[];
+  /** 当前角色与打法带出的预设（含未采纳的），后端按 agent 现绑定的角色算。 */
+  role?: string;
+  role_preset?: string[];
+  playbook_preset?: string[];
+  preset?: string[];
+  sources?: SubscriptionSources;
+  /** 角色/打法建议、当前还没订阅的几条；空数组或没有这个键 = 没有建议。 */
+  suggested_subscriptions?: string[];
 }
 
 export interface SubscriptionUpdateInput {

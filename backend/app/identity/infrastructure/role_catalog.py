@@ -23,8 +23,9 @@ _ROLES = table(
     column("name"),
     column("mandate", JSONB),
     column("allowed_playbooks", JSONB),
+    column("preset_subscriptions", JSONB),
 )
-_PLAYBOOKS = table("playbook", column("id"))
+_PLAYBOOKS = table("playbook", column("id"), column("template", JSONB))
 
 
 class SqlRoleCatalog:
@@ -63,6 +64,31 @@ class SqlRoleCatalog:
         # 列是 NOT NULL，`None` 只会在老数据里出现，两个都归一成「不限制」。
         # 想全禁请用 `mandate.forbidden`——一个什么都不能做的角色没有意义。
         return [str(item) for item in value] if value else None
+
+    async def role_presets(self, name: str) -> list[str]:
+        row = (
+            await self.session.execute(
+                select(_ROLES.c.preset_subscriptions).where(_ROLES.c.name == name)
+            )
+        ).first()
+        return _patterns(row.preset_subscriptions if row is not None else None)
+
+    async def playbook_presets(self, playbook_id: int | None) -> list[str]:
+        if playbook_id is None:
+            return []
+        template = await self.session.scalar(
+            select(_PLAYBOOKS.c.template).where(_PLAYBOOKS.c.id == playbook_id)
+        )
+        if not isinstance(template, dict):
+            return []
+        return _patterns(template.get("preset_subscriptions"))
+
+
+def _patterns(value: Any) -> list[str]:
+    """JSONB 里存的是字符串数组；脏数据（老版本写入的非数组）一律当「没配」。"""
+    if not isinstance(value, list):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
 
 
 __all__ = ["SqlRoleCatalog"]

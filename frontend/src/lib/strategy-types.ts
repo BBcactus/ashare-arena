@@ -36,6 +36,8 @@ export interface StrategyRole {
   allowed_playbooks: string[];
   forbidden: string[];
   tags: string[];
+  /** 选这个角色时带出的事件订阅（`market.limit_up` 这类），默认空=不带出。 */
+  preset_subscriptions: string[];
   style: string | null;
   horizon: string | null;
   brief: StrategyBrief | null;
@@ -87,6 +89,7 @@ export interface StrategyRoleCreateBody {
   allowed_playbooks?: string[];
   forbidden?: string[];
   tags?: string[];
+  preset_subscriptions?: string[];
   style?: string | null;
   horizon?: string | null;
   brief?: StrategyBrief | null;

@@ -15,6 +15,9 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from app.identity.api.deps import AgentIdentityDep, UserDep
+from app.identity.application.preset_subscriptions import DescribeAgentPresets
+from app.identity.infrastructure.role_catalog import SqlRoleCatalog
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.subscription import (
@@ -28,6 +31,21 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import NotFound
 
 router = APIRouter(prefix="/api/v1", tags=["events"])
+
+
+async def _with_preset_context(session, agent, data: dict[str, Any]) -> dict[str, Any]:
+    """给读订阅的响应补上「这条订阅哪来的 / 角色还建议订阅什么」（item 137）。
+
+    api 层是唯一允许同时拿 identity 用例与 strategy 只读投影的地方（同 `user_routes`
+    引 `shared/events` 的口径）；`shared/events` 的业务代码本身不依赖预设，所以这里
+    拼装而不是塞进 `GetAgentSubscription`。
+    """
+    if agent is None:
+        return data
+    presets = await DescribeAgentPresets(SqlRoleCatalog(session)).execute(
+        role=agent.role, playbook_id=agent.playbook_id, on=list(data.get("on") or [])
+    )
+    return {**data, **presets}
 
 
 class SubscriptionBody(BaseModel):
@@ -57,10 +75,16 @@ async def _owned_agent_id(session, user, agent_id: int) -> int:
 
 @router.get("/my/agents/{agent_id}/subscription")
 async def get_my_agent_subscription(user: UserDep, agent_id: int):
-    """当前订阅 + 可订阅事件类型全量（用户端「订阅」页的一次性读）。"""
+    """当前订阅 + 可订阅事件类型全量（用户端「订阅」页的一次性读）。
+
+    附带 `sources` / `suggested_subscriptions`：每条订阅是角色预设、打法预设还是手动，
+    以及角色还建议补哪几条（`subscription_preset` 见 `docs/event-catalog.md`）。
+    """
     async with session_scope() as session:
         await _owned_agent_id(session, user, agent_id)
         data = await GetAgentSubscription(SqlEventStore(session)).execute(agent_id)
+        agent = await SqlIdentityRepository(session).get_agent(agent_id)
+        data = await _with_preset_context(session, agent, data)
     return api_ok(data)
 
 
@@ -98,16 +122,23 @@ async def put_my_agent_subscription(
             ),
         )
         await session.commit()
+        # 保存后仍要带来源与建议：前端把响应写回缓存，少了这两个键就退化成「全部手动」。
+        data = await _with_preset_context(
+            session,
+            await SqlIdentityRepository(session).get_agent(agent_id),
+            data,
+        )
     return api_ok(data)
 
 
 @router.get("/agent/subscription")
 async def get_agent_subscription(identity: AgentIdentityDep):
-    """agent 读自己的订阅（MCP `subscribe_list`）。"""
+    """agent 读自己的订阅（MCP `subscribe_list`），同带来源与建议。"""
     async with session_scope() as session:
         data = await GetAgentSubscription(SqlEventStore(session)).execute(
             identity.agent.id
         )
+        data = await _with_preset_context(session, identity.agent, data)
     return api_ok(data)
 
 
@@ -139,4 +170,9 @@ async def patch_agent_subscription(
             ),
         )
         await session.commit()
+        data = await _with_preset_context(
+            session,
+            await SqlIdentityRepository(session).get_agent(identity.agent.id),
+            data,
+        )
     return api_ok(data)

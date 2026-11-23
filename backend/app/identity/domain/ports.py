@@ -193,6 +193,22 @@ class IdentityRepositoryPort(Protocol):
     async def commit(self) -> None: ...
 
 
+class RolePresetPort(Protocol):
+    """读 strategy 域「角色/打法带出的预设事件订阅」，只读。
+
+    与 `RoleCatalogPort` 分开：建 agent / 改 mandate 只关心硬约束，预设订阅是可选的
+    软默认值，把两者塞进一个端口会让「没实现预设」的 adapter 也得造假数据。
+    """
+
+    async def role_presets(self, name: str) -> list[str]:
+        """角色不存在或没配 → `[]`（没预设是合法状态，不代表错误）。"""
+        ...
+
+    async def playbook_presets(self, playbook_id: int | None) -> list[str]:
+        """打法不存在 / 没绑 / 没配 → `[]`。"""
+        ...
+
+
 class RoleCatalogPort(Protocol):
     """读 strategy 域的角色与打法目录，只读。
 

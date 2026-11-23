@@ -19,6 +19,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from app.identity.domain.models import Mandate
+from app.shared.events.domain.catalog import EVENT_SEVERITY, is_registered
 from app.shared.kernel.errors import InvalidArgument
 
 #: 预设打法 key（`docs/glossary.md:63`）。agent 生成的自定义打法用 `custom_*` / `agent_*`。
@@ -191,6 +192,12 @@ def validate_template(template: Any) -> dict[str, Any]:
     take_profit = template.get("take_profit_pct")
     if take_profit is not None:
         _as_decimal(take_profit, field_name="template.take_profit_pct", code=code)
+    if "preset_subscriptions" in template:
+        checked = dict(template)
+        checked["preset_subscriptions"] = validate_preset_subscriptions(
+            template["preset_subscriptions"], code=code
+        )
+        return checked
     return dict(template)
 
 
@@ -322,6 +329,46 @@ def validate_tags(values: Any) -> tuple[list[str], list[str]]:
             continue
         cleaned.append(text)
     return list(dict.fromkeys(cleaned)), warnings
+
+
+def validate_preset_subscriptions(
+    values: Any, *, code: str = "strategy.role.invalid_preset_subscriptions"
+) -> list[str]:
+    """角色/打法「带出的预设事件订阅」：已注册事件类型或 `域.*` 通配。
+
+    与 `shared/events` 的 `_validate_on` 同一口径（同一份 `EVENT_SEVERITY` 注册表），
+    但**允许为空**——预设只是默认建议，没有预设的角色合法（用户自己订阅即可）。
+    未知类型一律拦保存：预设会直接写进 `wake_policy`，静默丢一条等于悄悄少一个唤醒源。
+    """
+    if values is None:
+        return []
+    if isinstance(values, (str, bytes)) or not isinstance(values, list):
+        raise InvalidArgument("preset_subscriptions 必须是字符串数组", code=code)
+    cleaned: list[str] = []
+    for item in values:
+        if not isinstance(item, str):
+            raise InvalidArgument("preset_subscriptions 里的每一项都必须是字符串", code=code)
+        pattern = item.strip()
+        if not pattern:
+            continue
+        if not _known_event_pattern(pattern):
+            raise InvalidArgument(
+                f"未知事件类型 {pattern!r}；只能是已注册类型或 `域.*` 通配",
+                code=code,
+            )
+        if pattern not in cleaned:
+            cleaned.append(pattern)
+    return cleaned
+
+
+def _known_event_pattern(pattern: str) -> bool:
+    """已注册类型，或至少命中一个已注册类型的 `xxx.*` 通配。"""
+    if is_registered(pattern):
+        return True
+    if pattern.endswith(".*"):
+        prefix = pattern[:-1]
+        return any(event_type.startswith(prefix) for event_type in EVENT_SEVERITY)
+    return False
 
 
 def validate_brief(value: Any) -> dict[str, str] | None:
@@ -479,6 +526,8 @@ class Role:
     horizon: str | None = None
     brief: dict[str, str] | None = None
     tags: list[str] = field(default_factory=list)  # 展示用分类标签：游资/基金经理/短线…
+    #: 绑定这个角色时**带出**的预设事件订阅（只是默认值：用户/agent 之后可随意增删）。
+    preset_subscriptions: list[str] = field(default_factory=list)
     source: str = "user"
     agent_id: int | None = None  # source=agent 时记创建者 agent，仅作来源标记
     #: 归属用户：角色是用户私有资源，同一用户名下所有 agent 都可选用。
@@ -503,6 +552,7 @@ class Role:
             "horizon": self.horizon,
             "brief": self.brief,
             "tags": self.tags,
+            "preset_subscriptions": self.preset_subscriptions,
             "source": self.source,
             "agent_id": self.agent_id,
             "user_id": self.user_id,
@@ -524,6 +574,7 @@ def build_role(
     horizon: Any = None,
     brief: Any = None,
     tags: Any = None,
+    preset_subscriptions: Any = None,
     source: Any = "user",
     agent_id: int | None = None,
     user_id: int | None = None,
@@ -555,6 +606,7 @@ def build_role(
             horizon=_optional_text(horizon, label="horizon", max_length=32),
             brief=validate_brief(brief),
             tags=checked_tags,
+            preset_subscriptions=validate_preset_subscriptions(preset_subscriptions),
             source=checked_source,
             agent_id=agent_id if checked_source == "agent" else None,
             user_id=user_id,
@@ -592,6 +644,7 @@ __all__ = [
     "validate_forbidden",
     "validate_name",
     "validate_playbook_key",
+    "validate_preset_subscriptions",
     "validate_source",
     "validate_status",
     "validate_tags",

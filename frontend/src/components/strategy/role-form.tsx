@@ -50,6 +50,8 @@ export interface RoleForm {
   allowed_playbooks: string[];
   forbidden: string;
   tags: string;
+  /** 角色预设订阅（逗号分隔的事件类型），选修这个角色时带出。 */
+  preset_subscriptions: string;
   style: string;
   horizon: string;
   brief: BriefForm;
@@ -66,6 +68,7 @@ export const EMPTY_ROLE_FORM: RoleForm = {
   allowed_playbooks: [],
   forbidden: "",
   tags: "",
+  preset_subscriptions: "",
   style: "",
   horizon: "",
   brief: { ...EMPTY_BRIEF },
@@ -124,6 +127,7 @@ export function roleToForm(role: StrategyRole): RoleForm {
     allowed_playbooks: [...role.allowed_playbooks],
     forbidden: role.forbidden.join(", "),
     tags: role.tags.join(", "),
+    preset_subscriptions: (role.preset_subscriptions ?? []).join(", "),
     style: role.style ?? "",
     horizon: role.horizon ?? "",
     brief: { ...EMPTY_BRIEF, ...(role.brief ?? {}) },
@@ -147,6 +151,7 @@ export function buildRoleBody(
     allowed_playbooks: form.allowed_playbooks,
     forbidden: splitList(form.forbidden),
     tags: splitList(form.tags),
+    preset_subscriptions: splitList(form.preset_subscriptions),
     style: form.style.trim() || null,
     horizon: form.horizon.trim() || null,
     brief: buildBrief(form.brief),
@@ -353,6 +358,21 @@ export function RoleFields({
           placeholder="游资, 打板, 短线"
           onChange={(event) =>
             setForm((current) => ({ ...current, tags: event.target.value }))
+          }
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="role-preset-subs">预设订阅（逗号分隔）</Label>
+        <Input
+          id="role-preset-subs"
+          value={form.preset_subscriptions}
+          autoComplete="off"
+          placeholder="market.limit_up, market.sector_surge"
+          onChange={(event) =>
+            setForm((current) => ({
+              ...current,
+              preset_subscriptions: event.target.value,
+            }))
           }
         />
       </div>

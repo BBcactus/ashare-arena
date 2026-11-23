@@ -3,9 +3,9 @@
  * 拆出来是因为这三个动作原来挤在「我的」页的 MyAgentsCard 里，现在列表页只负责展示，
  * 具体动作放到 `/me/agents/:agentId` 详情页，对话框集中在这里避免两套 UI 漂移。
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ShieldAlert } from "lucide-react";
+import { Check, ShieldAlert } from "lucide-react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -36,6 +36,7 @@ import {
 import {
   AGENT_ENGINES,
   type AgentEngine,
+  type AgentSubscriptionPreset,
   type MyAgent,
   type PairingCodeResult,
 } from "@/lib/user-auth";
@@ -76,7 +77,14 @@ export function EditAgentDialog({
   );
   const [roleCreateOpen, setRoleCreateOpen] = useState(false);
   const [playbookCreateOpen, setPlaybookCreateOpen] = useState(false);
+  // 换角色时后端可能刚按预设带出订阅：先把回执显示出来再关窗（item 137）。
+  const [receipt, setReceipt] = useState<AgentSubscriptionPreset | null>(null);
   const mutation = useUpdateMyAgent();
+
+  // 每次打开都从干净状态开始：上一次的「已订阅 N 条」回执照不应留在这一次。
+  useEffect(() => {
+    if (open) setReceipt(null);
+  }, [open]);
 
   // key 必须带 "active"：`["strategy","roles"]` / `["strategy","playbooks"]` 是「全部可见」的
   // 缓存（角色表单 / 我的角色 / 我的打法用），同一个 key 挂两种 queryFn 会按谁先挂载返回不同集合。
@@ -119,7 +127,16 @@ export function EditAgentDialog({
           max_trades_per_day: num(maxTrades),
         },
       },
-      { onSuccess: () => onOpenChange(false) },
+      {
+        onSuccess: (data) => {
+          const preset = data.subscription_preset;
+          if (preset && preset.applied.length > 0) {
+            setReceipt(preset);
+            return;
+          }
+          onOpenChange(false);
+        },
+      },
     );
   };
 
@@ -211,6 +228,14 @@ export function EditAgentDialog({
               </div>
             </div>
             <ErrorLine error={mutation.error} />
+            {receipt ? (
+              <Alert>
+                <Check className="size-4" />
+                <AlertDescription>
+                  已按「{receipt.role}」订阅 {receipt.applied.length} 条，可在订阅页继续增删。
+                </AlertDescription>
+              </Alert>
+            ) : null}
           </div>
           <DialogFooter>
             <Button
@@ -224,12 +249,16 @@ export function EditAgentDialog({
                 setMaxPosition(String(agent.mandate.max_position_pct));
                 setMaxDailyLoss(String(agent.mandate.max_daily_loss_pct));
                 setMaxTrades(String(agent.mandate.max_trades_per_day));
+                setReceipt(null);
               }}
             >
               重置
             </Button>
-            <Button onClick={submit} disabled={mutation.isPending || !name.trim()}>
-              {mutation.isPending ? "保存中…" : "保存"}
+            <Button
+              onClick={receipt ? () => onOpenChange(false) : submit}
+              disabled={mutation.isPending || !name.trim()}
+            >
+              {mutation.isPending ? "保存中…" : receipt ? "完成" : "保存"}
             </Button>
           </DialogFooter>
         </DialogContent>

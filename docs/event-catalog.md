@@ -143,3 +143,68 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 - **探针抹掉 `where`**：`where` 的条件落在**具体事件的 payload** 上（`change_pct >= 9.5` 之类），清单页只有类型没有那条事件。抹掉 `where` 让带条件的订阅照样出现、条件原样返回给人判断；不抹掉就会让它们静默消失。
 - **通配展开**：详情端点的 `matched_event_types` 用 `expand_patterns` 把 `on` 里的通配展开成 `catalog.py` 的 `EVENT_SEVERITY` 键集（`market.*` 覆盖哪些类型以本文件为准），前端不硬编类型全集。
 - **清单口径**：没有 `wake_policy` 行的 agent 不出现（订阅清单 ≠ agent 清单）；`agent` 行已不存在时 `agent_name: null`。修改订阅仍跳 Agent 详情，本端点只读。
+
+## 角色 / 打法预设订阅（item 137）
+
+预设订阅回答的是「选了这个角色，它该被哪几类事叫醒」——**只是默认值，不是规则**。平台在绑定/切换角色时把预设带出来一次，之后用户与 agent 用 `PUT/PATCH …/subscription`（`subscription_update`）照常增删，预设不再插手；也**没有**把事件全订阅当预设（噪音的主要来源就是全订）。
+
+### 口径三条
+
+1. **角色 ∪ 打法，去重保序**：角色表达性格与仓位（表达层），打法补动作层（入场/离场的具体信号）。两者天然粒度不同、且角色本来就约束了 `allowed_playbooks`，所以**以角色为主、打法为辅**：角色选打法，打法只在动作层面补两三条。两边都有同一 pattern 时算角色（`sources.role`）。
+2. **带出时附 P0 安全底线**（`SAFETY_FLOOR = P0_SUBSCRIPTIONS`）：只吃「涨停/炸板」的 agent 会收不到 owner 指令（`human.directive`）、熔断（`system.kill_switch`）与亏损上限（`risk.daily_loss_limit`）。安全底线**不写进角色预设表**，由 `ApplyRolePresetSubscriptions` 统一附加——这样改角色预设不会误伤安全网。
+3. **`schedule.*` 不进预设**：节律事件只有 agent 自己 `wake_schedule` 声明 agenda 后才定向发出（item 110 的诊断结论），写进预设等于订阅了一个永远不来的事件。
+
+另：`agent.self_trigger` / `agent.wake_done` / `agent.note_created` / `agent.idle` 这类**自产自销**的事件也不进预设（它们描述 agent 自己的动作，不是市场或风控信号）。
+
+### 带出时机（不打扰原则）
+
+| agent 当前订阅 | 行为 | 响应字段 |
+|---|---|---|
+| 没有策略行 / `on` 为空 | 直接把「角色 ∪ 打法 ∪ 安全底线」写进 `wake_policy` | `subscription_preset.applied` = 写入的清单 |
+| 已有订阅 | **一律不覆盖**，只算差集 | `subscription_preset.suggested` = 建议再订的几条 |
+
+- 预设为空（角色与打法都没配）时**什么都不写**——不会凭空造一条「只有安全底线」的订阅。
+- 只换打法（`playbook_id`）也走同一条逻辑：组合变了，建议跟着变。
+- 读订阅的响应带 `sources`（每条是角色预设 / 打法预设 / 手动）与 `suggested_subscriptions`（还没采纳的差集），前端据此标来源、给「一键采用」。采纳之后就是普通订阅，来源退化成「手动」或随当前角色重算——**不改写历史**。
+
+### 预置角色的预设（`backend/app/strategy/infrastructure/seed.py` 的 `PRESET_ROLE_SUBSCRIPTIONS`）
+
+| 角色 | 预设订阅 | 为什么 |
+|---|---|---|
+| 稳健打板手 | `market.limit_up`、`market.sector_surge`、`market.zt_pool_final`、`trading.order_rejected` | 打板要盯新晋封板与题材发力；收盘定版决定次日候选；本类角色最常吃「价格笼子/涨停价」拒单，要立刻知道 |
+| 接力选手 | `market.limit_up`、`market.sector_surge`、`market.lhb_publish`、`market.zt_pool_final` | 接力看的是谁被资金接走，龙虎榜席位比封单更关键 |
+| 低吸潜伏 | `market.limit_down`、`market.watch_hit`、`market.sector_surge`、`risk.take_profit`、`trading.order_filled` | 低吸的机会常来自错杀（跌停/观察池命中）；持仓后关心止盈与成交回执 |
+| 趋势跟随 | `market.sector_surge`、`market.limit_up`、`market.limit_down`、`risk.take_profit` | 趋势看板块与情绪拐点，不追单个封单 |
+| 游资 11 位（章盟主 / 陈小群 / 作手新一 / 赵老哥 / 炒股养家 / 佛山无影脚 / 欢乐海岸 / 拉萨天团 / 成都帮 / 宁波桑田路 / 独股一箭） | 涨停 + 板块异动 + 2 条各自风格相关（席位榜 `lhb_publish` / 定版 `zt_pool_final` / 拒单 `order_rejected` / 观察池 `watch_hit` / 跌停错杀 `limit_down`） | 同属短线情绪派，共同依赖「封板 + 题材」，差异只放在第二条之后 |
+| 基金经理 5 位（张坤 / 葛兰 / 刘格菘 / 朱少醒 / 谢治宇） | `market.sector_surge`、`market.news_flash`、`market.limit_down`、`risk.take_profit` | 中长线不做打板，关心板块与快讯、错杀机会与止盈提醒；事件模型里没有「行业级」事件，所以 5 人同口径 |
+
+每个角色 **3–5 条**，没有一条是 `域.*` 通配。
+
+### 打法的预设（`PRESET_PLAYBOOK_SUBSCRIPTIONS`）
+
+| 打法 | 预设订阅 | 补充的动作信号 |
+|---|---|---|
+| daban 打板 / shouban 首板 | `market.limit_up`、`market.sector_surge` | 封板与题材是入场前提 |
+| jieli 接力 | `market.limit_up`、`market.lhb_publish` | 接力看承接，席位是承接的证据 |
+| erjin3 二进三 | `market.limit_up`、`market.zt_pool_final` | 候选来自定版池 |
+| shouyin 首阴低吸 / low_absorb 低吸 | `market.limit_down`、`market.watch_hit` | 错杀与自定义阈值 |
+| ma5_pullback 5 日线回踩 | `market.watch_hit`、`risk.take_profit` | 回踩点靠观察条件，离场靠止盈 |
+| trend_follow 趋势跟随 | `market.sector_surge`、`risk.take_profit` | — |
+| sector_rotate 板块轮动 | `market.sector_surge`、`market.news_flash` | — |
+
+### 字段与接口
+
+| 位置 | 字段 | 说明 |
+|---|---|---|
+| `role` 表 | `preset_subscriptions` JSONB NOT NULL default `[]` | pattern 数组；校验与 `wake_policy.on` 同一套（已注册类型或 `域.*` 通配），非法值 → 422 `strategy.role.invalid_preset_subscriptions` |
+| `playbook.template` | `template.preset_subscriptions` | 可选键，`validate_template` 保留并校验（→ 422 `strategy.playbook.invalid_template`） |
+| `GET /my/agents/{id}/subscription`、`GET /agent/subscription`、PUT/PATCH 同路径 | `role`、`role_preset[]`、`playbook_preset[]`、`preset[]`、`sources{role,playbook,manual}`、`suggested_subscriptions[]` | 只加不改，老客户端忽略即可 |
+| `PATCH /my/agents/{id}` | `subscription_preset{role, role_preset, playbook_preset, preset, applied[], suggested[]}` | **只在 body 里带了 `role` 或 `playbook_id` 时出现** |
+| MCP | `role_create` / `role_update` 的 `preset_subscriptions` | 省略 = 不改，`[]` = 清空 |
+
+### 谁负责哪一段
+
+- **写**：`backend/app/identity/application/preset_subscriptions.py`（`ApplyRolePresetSubscriptions` / `DescribeAgentPresets` / `merge_presets` / `uncovered_presets` / `classify_sources`）。
+- **读投影**：`backend/app/identity/infrastructure/role_catalog.py` 的 `role_presets` / `playbook_presets`（跨域只读表投影，与 `role_mandate` 同口径，不进 strategy 的仓储）。
+- **数据**：`backend/app/strategy/infrastructure/seed.py` 的两张表 + 迁移 `20261214_role_preset_subs.py`（回填 20 个预置角色与 9 个预置打法）。
+- 预设变了要改两处并保持一致：seed（新库）与 migration 常量（存量库）；两者逐字一致由 `backend/tests/test_strategy_seed.py` 与 `backend/tests/test_identity_preset_subscriptions.py` 守卫。

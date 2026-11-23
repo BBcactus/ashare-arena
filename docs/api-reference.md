@@ -56,7 +56,7 @@ code_anchor: [backend/app]
 | POST | `/my/agents` | 在我的号下建 agent（归属当前用户）。body: `name` / `role`（**必填，必须是 `role` 表里存在的角色**，否则 409 `agent.role_not_found`）/ `playbook_id`（可选，不存在 409 `agent.playbook_not_found`）/ 四个比例（可选）。比例解析顺序：**显式值 → 角色的 `mandate` → `settings.default_*`**（角色 mandate 里写 0 视同没写） |
 | GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`）；不是自己的返回 **404**（防枚举） |
 | GET | `/my/agents/{agent_id}/history?page=&page_size=` | 历史时间线：`run_record` ∪ 相关 `event`（`UNION ALL` 在 SQL 里排序分页，时间倒序）；别人的 agent **404**。口径见 `my-agent.md` §3 |
-| PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / mandate 五项（局部更新，只改传了的字段）；别人的 agent **404** |
+| PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / 打法 / mandate（局部更新，只改传了的字段）；别人的 agent **404**。带了 `role` 或 `playbook_id` 时按预设带出事件订阅：**订阅为空**就写入「角色 ∪ 打法 ∪ P0 安全底线」并在响应里回`subscription_preset.applied`（已按角色订阅 N 条）；**已有订阅不覆盖**，只在 `subscription_preset.suggested` 里给建议（见 [event-catalog](event-catalog.md) 预设订阅） |
 | GET | `/my/agents/{agent_id}/delete-preview` | 删除前预检：`{has_history, counts}`（`counts` 只列非 0 的历史表）。`has_history=true` → 删除走软删（行留 `deleted_at`、历史可查）；`false` → 硬删（行消失、私有 role/playbook 一起清、名字可再用） |
 | DELETE | `/my/agents/{agent_id}` | 删除：按预检结果分流，返回 `{...agent, mode: "hard"\|"soft"}`。两条路都吊销 apikey、解绑引擎、清运行时行（配对码/通道/唤醒队列/会话）、发 `agent.deleted`；**不动 `audit_log` / `event`**。已删的再删幂等返回 `mode=soft` |
 | POST | `/my/agents/{agent_id}/status` | 启停用 `{status: active\|paused}`：**paused = 不再被唤醒**（唤醒事件留在队列，恢复后补送），不动持仓与凭据；传 `disabled` → 400（删除走 `DELETE`）。见 `my-agent.md` §7 |
@@ -69,7 +69,7 @@ code_anchor: [backend/app]
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
-| GET | `/my/agents/{agent_id}/subscription` | 该 agent 的事件订阅：`{agent_id, has_policy, on[], where, priority, budget, available_types[]}`。`available_types` 是 `domain/catalog.py` 全量事件（`type`/`label`/`description`/`severity`/`group`）；没有策略行为 `has_policy=false` 且 `on=[]`、`priority=2`。别人的 agent **404** `agent.not_owned` |
+| GET | `/my/agents/{agent_id}/subscription` | 该 agent 的事件订阅：`{agent_id, has_policy, on[], where, priority, budget, available_types[], role, role_preset[], playbook_preset[], preset[], sources{role,playbook,manual}, suggested_subscriptions[]}`——后六项是「这条订阅哪来的 / 角色还建议订什么」，只加不改，老客户端忽略即可。`available_types` 是 `domain/catalog.py` 全量事件（`type`/`label`/`description`/`severity`/`group`）；没有策略行为 `has_policy=false` 且 `on=[]`、`priority=2`。别人的 agent **404** `agent.not_owned` |
 | PUT | `/my/agents/{agent_id}/subscription` | 整条替换 `{on, where, priority, budget}`。`on` 必须是已注册类型或 `域.*` 通配且非空（空 → 422 `agent.subscription_empty`，非法 → 422 `agent.subscription_invalid`）；`priority` ∈ 0/1/2；`budget` 校验 `max_wakes_per_day`/`max_tokens_per_day` 正整数、`quiet_hours` 为 `[0-23, 0-23]`、`coalesce_ms >= 0`。写审计 `agent.subscription.update` |
 
 ### 用户通道（通知 / 站内信）
@@ -388,8 +388,8 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 |---|---|---|
 | GET | `/strategy/roles` | 角色列表（`status` / `source` 可筛），每项含 `user_id` / `visibility` / `can_edit` |
 | GET | `/strategy/roles/{name}` | 角色详情；看不到的私有角色 404（不泄露名字） |
-| POST | `/strategy/roles` | 建角色：归属取当前凭证（用户 JWT 或 apikey 的 owner）落 `user_id`；body 带 `visibility`（默认 `private`）。**请求体传 `source` / `agent_id` 会被忽略或写入报错** |
-| PUT | `/strategy/roles/{name}` | 改自己的角色（改名 / mandate / brief / visibility / 状态）；预设与他人条目 403 |
+| POST | `/strategy/roles` | 建角色：归属取当前凭证（用户 JWT 或 apikey 的 owner）落 `user_id`；body 带 `visibility`（默认 `private`）与可选的 `preset_subscriptions[]`（选这个角色时带出的事件类型，默认 `[]`，非法 → 422 `strategy.role.invalid_preset_subscriptions`）。**请求体传 `source` / `agent_id` 会被忽略或写入报错** |
+| PUT | `/strategy/roles/{name}` | 改自己的角色（改名 / mandate / brief / `preset_subscriptions` / visibility / 状态，省略字段=不改，`[]` 可清空）；预设与他人条目 403 |
 | DELETE | `/strategy/roles/{name}` | 删自己的角色；预设 409、他人私有 404、他人 public 403 |
 | PUT | `/strategy/roles/{name}/share` | 兼容开关 body `{shared: bool}`（等价 `visibility`）；幂等返回 `changed`；预设条目 422 `strategy.share.not_private` |
 | GET | `/strategy/playbooks` | 打法列表（同上可见性口径），每项含 `user_id` / `visibility` / `can_edit`，不含 `template` |
