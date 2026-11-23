@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from app.agent.application.attachments import AttachmentStore, chat_scope, validate_uploads
+from app.agent.application.content_guard import ensure_plain_text
 from app.agent.domain.models import MAX_CHAT_CHARS, ChatMessage, ChatRole
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.application.publish import PublishEvent
@@ -94,6 +95,9 @@ class SendDirective:
             raise InvalidArgument("指令不能为空")
         if client_message_id is not None and not client_message_id.strip():
             raise InvalidArgument("client_message_id 不能为空字符串")
+        # 正文先过不可见字符检查再落附件：校验失败不留半条消息，也不留孤儿文件
+        if text:
+            ensure_plain_text(text, field="指令")
         # 先校验附件再落消息：校验失败不留半条消息
         files = validate_uploads(
             scope=chat_scope(agent_id), uploads=list(attachments or []), store=self.store
@@ -171,6 +175,7 @@ class AppendAgentReply:
         text = (content or "").strip()
         if not text:
             raise InvalidArgument("消息内容不能为空")
+        ensure_plain_text(text)
         if len(text) > MAX_CHAT_CHARS:
             raise InvalidArgument(f"消息超过 {MAX_CHAT_CHARS} 字")
         message = await self.repo.create_chat_message(

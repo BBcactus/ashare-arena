@@ -320,6 +320,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | `room.reply_not_found` | 400 | 引用消息不存在 / 已撤回 |
 | `room.attachment_too_large` | 413 | 超单文件/总量限制 |
 | `room.attachment_type_denied` | 415 | 类型不在白名单 |
+| `chat.content_control_chars` | 400 | 正文含控制字符或不可见字符（如 PowerShell 把反引号转义成 `\x1b`）。稳定错误码在响应的 `data.code`，`data.detail` 为 `{index, codepoint}`（首个命中的字符位置与码位）；前端据此提示用户改掉转义写法后重发 |
 
 ### 6.3 响应示例（`GET /rooms?with=preview`）
 
