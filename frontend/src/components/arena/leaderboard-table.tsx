@@ -12,7 +12,8 @@ import { changeClass, formatAmount, formatRatioPct, toNumber } from "@/lib/forma
 
 interface LeaderboardTableProps {
   rows: LeaderboardRow[];
-  currentAgentId?: number | null;
+  /** 用户视角：名下所有 agent 都标「我」，不只是一个 */
+  myAgentIds?: number[];
 }
 
 const MEDAL: Record<number, string> = { 1: "🥇", 2: "🥈", 3: "🥉" };
@@ -21,7 +22,7 @@ function rankCell(rank: number): string {
   return MEDAL[rank] ?? String(rank);
 }
 
-export function LeaderboardTable({ rows, currentAgentId }: LeaderboardTableProps) {
+export function LeaderboardTable({ rows, myAgentIds = [] }: LeaderboardTableProps) {
   if (rows.length === 0) {
     return (
       <p className="py-8 text-center text-sm text-muted-foreground">
@@ -45,7 +46,7 @@ export function LeaderboardTable({ rows, currentAgentId }: LeaderboardTableProps
       </TableHeader>
       <TableBody>
         {rows.map((row) => {
-          const mine = currentAgentId != null && row.agent_id === currentAgentId;
+          const mine = myAgentIds.includes(row.agent_id);
           return (
             <TableRow key={row.agent_id} className={mine ? "bg-muted/50" : undefined}>
               <TableCell className="text-center font-medium tabular-nums">

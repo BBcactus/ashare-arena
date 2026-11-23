@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { Star } from "lucide-react";
+import { Bot, Star } from "lucide-react";
 
 import { ErrorState } from "@/components/market/data-state";
 import { AddWatchForm } from "@/components/watchlist/add-watch-form";
@@ -13,11 +13,22 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { useAgentMe, useWatchQuotes, useWatchlist } from "@/lib/agent-queries";
+import { useMyWatchlist, useWatchQuotes } from "@/lib/agent-queries";
+import { useMyAgents } from "@/lib/user-queries";
 import type { Quote } from "@/lib/types";
 
 type Scope = "all" | "user" | "agent";
+type AgentFilter = "all" | number;
 
 const SCOPES: { value: Scope; label: string }[] = [
   { value: "all", label: "全部" },
@@ -25,10 +36,21 @@ const SCOPES: { value: Scope; label: string }[] = [
   { value: "agent", label: "agent 关注" },
 ];
 
+/**
+ * 自选页（用户视角）：列出名下所有 agent 的自选，两个筛选各管一件事——
+ * 「所属 agent」是这行归谁，来源是这行谁加的（user / agent）。
+ */
 export function WatchlistPage() {
   const [scope, setScope] = useState<Scope>("all");
-  const me = useAgentMe();
-  const watch = useWatchlist();
+  const [agentFilter, setAgentFilter] = useState<AgentFilter>("all");
+  const [targetId, setTargetId] = useState<number | null>(null);
+
+  const agentsQuery = useMyAgents();
+  const agents = useMemo(
+    () => (agentsQuery.data?.items ?? []).filter((agent) => !agent.deleted_at),
+    [agentsQuery.data]
+  );
+  const watch = useMyWatchlist();
   const items = watch.data?.fact?.items ?? [];
 
   const codes = useMemo(() => items.map((item) => item.code), [items]);
@@ -45,11 +67,27 @@ export function WatchlistPage() {
   const missing = quotesQuery.data?.fact?.missing ?? [];
 
   const visible = useMemo(
-    () => (scope === "all" ? items : items.filter((i) => i.source === scope)),
-    [items, scope]
+    () =>
+      items.filter(
+        (item) =>
+          (scope === "all" || item.source === scope) &&
+          (agentFilter === "all" || item.agent_id === agentFilter)
+      ),
+    [items, scope, agentFilter]
   );
 
-  if (me.isError) {
+  // 只有一个 agent 时没得选，直接落成它；有多个就必须选，不替用户决定写进谁家。
+  const addTargetId =
+    agentFilter !== "all"
+      ? agentFilter
+      : (targetId ?? (agents.length === 1 ? agents[0].agent_id : null));
+  const filterName =
+    agentFilter === "all"
+      ? "全部 agent"
+      : (agents.find((agent) => agent.agent_id === agentFilter)?.name ??
+        "全部 agent");
+
+  if (!agentsQuery.isPending && agents.length === 0) {
     return (
       <Card>
         <CardHeader>
@@ -62,9 +100,6 @@ export function WatchlistPage() {
             <Link to="/chat">去「对话」接入</Link>
           </Button>
         </CardHeader>
-        <CardContent className="text-sm text-muted-foreground">
-          {(me.error as Error).message}
-        </CardContent>
       </Card>
     );
   }
@@ -78,22 +113,61 @@ export function WatchlistPage() {
               <Star className="size-4 text-primary" />
               自选
               <span className="text-xs font-normal text-muted-foreground">
-                {items.length} 只
+                {visible.length} 只
               </span>
             </CardTitle>
           </div>
-          <Tabs value={scope} onValueChange={(value) => setScope(value as Scope)}>
-            <TabsList>
-              {SCOPES.map((item) => (
-                <TabsTrigger key={item.value} value={item.value}>
-                  {item.label}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
+          <div className="flex flex-wrap items-center gap-2">
+            {agents.length > 1 ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" size="sm" className="gap-2">
+                    <Bot className="size-4" />
+                    <span className="max-w-[140px] truncate">{filterName}</span>
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-48">
+                  <DropdownMenuLabel>所属 agent</DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuRadioGroup
+                    value={agentFilter === "all" ? "all" : String(agentFilter)}
+                    onValueChange={(value) =>
+                      setAgentFilter(value === "all" ? "all" : Number(value))
+                    }
+                  >
+                    <DropdownMenuRadioItem value="all">
+                      全部 agent
+                    </DropdownMenuRadioItem>
+                    {agents.map((agent) => (
+                      <DropdownMenuRadioItem
+                        key={agent.agent_id}
+                        value={String(agent.agent_id)}
+                      >
+                        <span className="truncate">{agent.name}</span>
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
+            <Tabs value={scope} onValueChange={(value) => setScope(value as Scope)}>
+              <TabsList>
+                {SCOPES.map((item) => (
+                  <TabsTrigger key={item.value} value={item.value}>
+                    {item.label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+            </Tabs>
+          </div>
         </CardHeader>
         <CardContent className="space-y-3">
-          <AddWatchForm disabled={me.isPending} />
+          <AddWatchForm
+            agents={agents}
+            agentId={addTargetId}
+            onAgentIdChange={setTargetId}
+            disabled={agentsQuery.isPending}
+          />
           {watch.isError ? (
             <ErrorState
               message={(watch.error as Error).message}

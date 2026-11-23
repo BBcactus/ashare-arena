@@ -2,7 +2,12 @@
  * 竞技查询/变更（TanStack Query）：赛事列表 / 详情 / 排行榜 / 报名 / 建赛。
  * queryKey 约定：['contest', resource, ...params]。
  */
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 
 import { apiGet, apiPost } from "@/lib/api";
 import type {
@@ -47,10 +52,12 @@ export function useLeaderboard(contestId: number | null) {
   });
 }
 
+/** 报名：`mutationFn` 收目标 agent——用户页面替哪个 agent 报名必须显式指定。 */
 export function useJoinContest(contestId: number) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => apiPost<ContestEntry>(`/contests/${contestId}/join`, {}),
+    mutationFn: (agentId: number) =>
+      apiPost<ContestEntry>(`/contests/${contestId}/join`, {}, { agentId }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["contest", "leaderboard", contestId] });
       void qc.invalidateQueries({ queryKey: ["contest", "list"] });
@@ -64,19 +71,36 @@ export interface MyEntry {
   status: ContestEntry["status"] | null;
 }
 
-/** 当前 agent 在本场的报名状态（未报名时 status 为 null）。 */
+/** 单个 agent 在本场的报名状态（未报名时 status 为 null）。 */
 export function useMyEntry(contestId: number | null, agentId: number | null) {
   return useQuery({
     queryKey: ["contest", "me", contestId, agentId],
-    queryFn: () => apiGet<MyEntry>(`/contests/${contestId}/me`),
+    queryFn: () =>
+      apiGet<MyEntry>(`/contests/${contestId}/me`, undefined, { agentId }),
     enabled: contestId !== null && agentId !== null,
+  });
+}
+
+/**
+ * 用户视角：名下每个 agent 在本场的报名状态。
+ * 一个 agent 一个请求（后端只有 agent 身份的 `/me`），用 `useQueries` 并起来，不循环调 hook。
+ */
+export function useMyEntries(contestId: number | null, agentIds: number[]) {
+  return useQueries({
+    queries: agentIds.map((agentId) => ({
+      queryKey: ["contest", "me", contestId, agentId],
+      queryFn: () =>
+        apiGet<MyEntry>(`/contests/${contestId}/me`, undefined, { agentId }),
+      enabled: contestId !== null,
+    })),
   });
 }
 
 export function useCancelEntry(contestId: number) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => apiPost<ContestEntry>(`/contests/${contestId}/cancel`, {}),
+    mutationFn: (agentId: number) =>
+      apiPost<ContestEntry>(`/contests/${contestId}/cancel`, {}, { agentId }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["contest", "me", contestId] });
       void qc.invalidateQueries({ queryKey: ["contest", "leaderboard", contestId] });
@@ -114,8 +138,12 @@ export function useAgentRecords(agentId: number | null, limit = 200) {
 export function useWithdrawContest(contestId: number) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (reason: string) =>
-      apiPost<ContestEntry>(`/contests/${contestId}/withdraw`, { reason }),
+    mutationFn: ({ reason, agentId }: { reason: string; agentId: number }) =>
+      apiPost<ContestEntry>(
+        `/contests/${contestId}/withdraw`,
+        { reason },
+        { agentId }
+      ),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["contest", "me", contestId] });
       void qc.invalidateQueries({ queryKey: ["contest", "leaderboard", contestId] });

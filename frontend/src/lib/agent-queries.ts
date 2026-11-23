@@ -14,6 +14,7 @@ import type {
   ChatMessagesResult,
   EventDetailFact,
   MessageBlock,
+  MyWatchlistResult,
   QuotesResult,
   SendDirectiveResult,
   SendMessageResult,
@@ -27,10 +28,10 @@ import { streamTurnEvents } from "@/lib/turn-stream";
 import type { ToolResult } from "@/lib/types";
 
 /** 当前 agent 身份（dev 模式下后端退化为第一个 agent）。 */
-export function useAgentMe() {
+export function useAgentMe(agentId?: number | null) {
   return useQuery({
-    queryKey: ["agent", "me"],
-    queryFn: () => apiGet<AgentMe>("/agent/me"),
+    queryKey: ["agent", "me", agentId ?? "current"],
+    queryFn: () => apiGet<AgentMe>("/agent/me", undefined, { agentId }),
     retry: false,
     staleTime: 30_000,
   });
@@ -48,12 +49,17 @@ export function useCreateAgent() {
   });
 }
 
-/** 对话消息：3s 轮询（agent 回复由本地 listener 回灌，前端无推送通道）。 */
-export function useChatMessages(limit = 100) {
+/**
+ * 对话消息：3s 轮询（agent 回复由本地 listener 回灌，前端无推送通道）。
+ *
+ * `agentId` 显式指定会话属于哪个 agent——queryKey 里也带上它，否则切会话会先看到
+ * 上一个 agent 的缓存消息。
+ */
+export function useChatMessages(limit = 100, agentId?: number | null) {
   return useQuery({
-    queryKey: ["agent", "messages", limit],
+    queryKey: ["agent", "messages", agentId ?? "current", limit],
     queryFn: () =>
-      apiGet<ChatMessagesResult>("/chat/messages", { limit }),
+      apiGet<ChatMessagesResult>("/chat/messages", { limit }, { agentId }),
     refetchInterval: 3000,
   });
 }
@@ -81,12 +87,16 @@ export interface OptimisticTurn {
 }
 
 /** 单聊附件上传（两步式第一步）：落盘拿 `storage_key`，发消息时回传。 */
-export function useUploadChatAttachment() {
+export function useUploadChatAttachment(agentId?: number | null) {
   return useMutation({
     mutationFn: async (file: File) => {
       const form = new FormData();
       form.append("file", file);
-      const data = await apiUpload<{ fact: UploadedAttachment }>("/chat/attachments", form);
+      const data = await apiUpload<{ fact: UploadedAttachment }>(
+        "/chat/attachments",
+        form,
+        { agentId }
+      );
       return data.fact;
     },
   });
@@ -107,23 +117,27 @@ export function newClientMessageId(): string {
  * - 失败保留在列表里可原地重试（同一个 client_message_id，后端幂等）；
  * - 服务端出现同 `client_message_id` 的消息后，乐观气泡自动让位。
  */
-export function useAgentChat(limit = 200) {
+export function useAgentChat(limit = 200, agentId?: number | null) {
   const qc = useQueryClient();
-  const messages = useChatMessages(limit);
+  const messages = useChatMessages(limit, agentId);
   const [turns, setTurns] = useState<OptimisticTurn[]>([]);
 
   const send = useMutation({
     mutationFn: (input: { content: string; clientMessageId: string; attachments?: UploadedAttachment[] }) =>
-      apiPost<ToolResult<SendMessageResult>>("/messages", {
-        content: input.content,
-        client_message_id: input.clientMessageId,
-        attachments: (input.attachments ?? []).map((item) => ({
-          storage_key: item.storage_key,
-          name: item.name,
-          size_bytes: item.size_bytes,
-          mime: item.mime,
-        })),
-      }),
+      apiPost<ToolResult<SendMessageResult>>(
+        "/messages",
+        {
+          content: input.content,
+          client_message_id: input.clientMessageId,
+          attachments: (input.attachments ?? []).map((item) => ({
+            storage_key: item.storage_key,
+            name: item.name,
+            size_bytes: item.size_bytes,
+            mime: item.mime,
+          })),
+        },
+        { agentId }
+      ),
     onSuccess: (data, input) => {
       const batchId =
         data.fact?.batch_id ?? `turn-${input.clientMessageId}`;
@@ -271,7 +285,10 @@ function mergeBlock(blocks: MessageBlock[], block: MessageBlock): MessageBlock[]
 }
 
 /** 订阅一轮对话的 turn 事件（reset/delta/progress/done/error）。 */
-export function useTurnStream(batchId: string | null): TurnStreamState {
+export function useTurnStream(
+  batchId: string | null,
+  agentId?: number | null
+): TurnStreamState {
   const qc = useQueryClient();
   const [state, setState] = useState<TurnStreamState>(IDLE_TURN);
 
@@ -291,6 +308,7 @@ export function useTurnStream(batchId: string | null): TurnStreamState {
 
     void streamTurnEvents(batchId, {
       signal: controller.signal,
+      agentId,
       onEvent: (event) => {
         setState((prev) => {
           const at = Date.now();
@@ -373,19 +391,20 @@ export function useTurnStream(batchId: string | null): TurnStreamState {
     });
 
     return () => controller.abort();
-  }, [batchId, qc]);
+  }, [agentId, batchId, qc]);
 
   return state;
 }
 
 /** 用户中断当前轮：写一条 cancel 事件，listener 轮询到后杀 CLI 并落终态。 */
-export function useCancelTurn() {
+export function useCancelTurn(agentId?: number | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (batchId: string) =>
       apiPost<ToolResult<{ batch_id: string; cancelled: boolean; reason: string }>>(
         `/turns/${encodeURIComponent(batchId)}/cancel`,
-        {}
+        {},
+        { agentId }
       ),
     onSuccess: () => {
       // 事件流会把 cancel 推回来；顺手刷新一轮确保状态同步
@@ -399,6 +418,19 @@ export function useWatchlist(source?: WatchSource) {
   return useQuery({
     queryKey: ["watch", "list", source ?? "all"],
     queryFn: () => apiGet<WatchlistResult>("/watchlist", { source }),
+    refetchInterval: 15_000,
+  });
+}
+
+/**
+ * 用户作用域的自选：名下全部 agent 的条目，每条带归属。
+ * `agentId` 省略 = 全部 agent；页面按用户看，不按单个 agent 看。
+ */
+export function useMyWatchlist(agentId?: number | null) {
+  return useQuery({
+    queryKey: ["watch", "mine", agentId ?? "all"],
+    queryFn: () =>
+      apiGet<MyWatchlistResult>("/my/watchlist", { agent_id: agentId ?? undefined }),
     refetchInterval: 15_000,
   });
 }
@@ -419,13 +451,15 @@ export interface AddWatchInput {
   name?: string;
   source?: WatchSource;
   note?: string;
+  /** 写到哪个 agent 名下（用户页面跨 agent 时必须显式指定） */
+  agentId: number;
 }
 
 export function useAddWatch() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (input: AddWatchInput) =>
-      apiPost<ToolResult<WatchItem>>("/watchlist", input),
+    mutationFn: ({ agentId, ...input }: AddWatchInput) =>
+      apiPost<ToolResult<WatchItem>>("/watchlist", input, { agentId }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["watch"] });
     },
@@ -435,10 +469,19 @@ export function useAddWatch() {
 export function useRemoveWatch() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ code, source }: { code: string; source?: WatchSource }) =>
+    mutationFn: ({
+      code,
+      source,
+      agentId,
+    }: {
+      code: string;
+      source?: WatchSource;
+      agentId: number;
+    }) =>
       apiDelete<ToolResult<{ code: string; removed: number }>>(
         `/watchlist/${code}`,
-        { source }
+        { source },
+        { agentId }
       ),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["watch"] });

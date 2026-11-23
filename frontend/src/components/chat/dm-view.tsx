@@ -28,11 +28,11 @@ export function DmView({ agentId, onBack }: DmViewProps) {
   const qc = useQueryClient();
   const setAgentId = useAuthStore((state) => state.setAgentId);
   const currentAgentId = useAuthStore((state) => state.agentId);
-  const me = useAgentMe();
-  const chat = useAgentChat(200);
-  const stream = useTurnStream(chat.activeBatchId);
-  const cancelTurn = useCancelTurn();
-  const upload = useUploadChatAttachment();
+  const me = useAgentMe(agentId);
+  const chat = useAgentChat(200, agentId);
+  const stream = useTurnStream(chat.activeBatchId, agentId);
+  const cancelTurn = useCancelTurn(agentId);
+  const upload = useUploadChatAttachment(agentId);
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);

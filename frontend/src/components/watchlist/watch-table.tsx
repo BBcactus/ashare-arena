@@ -13,7 +13,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useRemoveWatch } from "@/lib/agent-queries";
-import type { WatchItem } from "@/lib/agent-types";
+import type { MyWatchItem } from "@/lib/agent-types";
 import type { Quote } from "@/lib/types";
 import {
   changeClass,
@@ -22,19 +22,22 @@ import {
 } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
-const SOURCE_LABEL: Record<WatchItem["source"], string> = {
+const SOURCE_LABEL: Record<MyWatchItem["source"], string> = {
   user: "我的",
   agent: "agent",
 };
 
-/** 自选表：行情按 `GET /market/quotes` 批量补，缺数据显式标「缺」，不当 0。 */
+/**
+ * 自选表（用户视角）：同一只票可能被多个 agent 各加一份，所以每行都标「所属 agent」；
+ * 行情按 `GET /market/quotes` 批量补，缺数据显式标「缺」，不当 0。
+ */
 export function WatchTable({
   items,
   quotes,
   missing,
   loading = false,
 }: {
-  items: WatchItem[];
+  items: MyWatchItem[];
   quotes: Map<string, Quote>;
   missing: string[];
   loading?: boolean;
@@ -68,6 +71,7 @@ export function WatchTable({
           <TableHead>名称</TableHead>
           <TableHead className="text-right">现价</TableHead>
           <TableHead className="text-right">涨跌幅</TableHead>
+          <TableHead className="w-[140px]">所属 agent</TableHead>
           <TableHead className="w-[90px]">来源</TableHead>
           <TableHead className="hidden md:table-cell">备注</TableHead>
           <TableHead className="w-[60px] text-right">操作</TableHead>
@@ -102,6 +106,9 @@ export function WatchTable({
               >
                 {isMissing ? "-" : formatRatioPct(quote?.change_pct)}
               </TableCell>
+              <TableCell className="max-w-[140px] truncate text-xs">
+                {item.agent_name}
+              </TableCell>
               <TableCell>
                 <Badge
                   variant={item.source === "agent" ? "secondary" : "outline"}
@@ -123,7 +130,11 @@ export function WatchTable({
                     disabled={remove.isPending}
                     onClick={(event) => {
                       event.stopPropagation();
-                      remove.mutate({ code: item.code, source: "user" });
+                      remove.mutate({
+                        code: item.code,
+                        source: "user",
+                        agentId: item.agent_id,
+                      });
                     }}
                   >
                     <Trash2 className="size-4" />

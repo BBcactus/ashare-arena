@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Trophy } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Bot, Trophy } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { ContestInfo } from "@/components/arena/contest-info";
@@ -21,21 +21,39 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useAgentMe } from "@/lib/agent-queries";
 import {
   useCancelEntry,
   useContests,
   useJoinContest,
   useLeaderboard,
-  useMyEntry,
+  useMyEntries,
   useWithdrawContest,
 } from "@/lib/competition-queries";
+import { useMyAgents } from "@/lib/user-queries";
 import { cn } from "@/lib/utils";
 import { ENTRY_STATUS_LABEL, labelOf, type EntryState } from "@/lib/labels";
 
 export function ArenaPage() {
-  const me = useAgentMe();
+  const agentsQuery = useMyAgents();
+  const myAgents = useMemo(
+    () => (agentsQuery.data?.items ?? []).filter((agent) => !agent.deleted_at),
+    [agentsQuery.data]
+  );
+  const myAgentIds = useMemo(
+    () => myAgents.map((agent) => agent.agent_id),
+    [myAgents]
+  );
+
   const contests = useContests();
   const list = contests.data?.items ?? [];
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -49,54 +67,109 @@ export function ArenaPage() {
   }, [list, selectedId]);
 
   const board = useLeaderboard(selectedId);
-  const myAgentId = me.data?.agent_id ?? null;
-  const entry = useMyEntry(selectedId, myAgentId);
+  const entries = useMyEntries(selectedId, myAgentIds);
   const join = useJoinContest(selectedId ?? 0);
   const cancel = useCancelEntry(selectedId ?? 0);
   const withdraw = useWithdrawContest(selectedId ?? 0);
 
   const fact = board.data?.fact ?? null;
   const rows = fact?.items ?? [];
-  const status: EntryState = (entry.data?.status ?? "none") as EntryState;
+
+  // 用户视角：每个 agent 各自的报名状态，报名/退赛都要指定替哪个 agent 操作
+  const statusOf = (agentId: number): EntryState => {
+    const index = myAgentIds.indexOf(agentId);
+    const status = index >= 0 ? entries[index]?.data?.status : null;
+    return (status ?? "none") as EntryState;
+  };
+  const entriesPending = entries.some((entry) => entry.isPending);
+
+  const [targetId, setTargetId] = useState<number | null>(null);
+  const enteredId = myAgents.find(
+    (agent) => statusOf(agent.agent_id) === "active"
+  )?.agent_id;
+  const target =
+    myAgents.find(
+      (agent) => agent.agent_id === (targetId ?? enteredId ?? myAgentIds[0])
+    ) ?? null;
+  const targetStatus: EntryState = target ? statusOf(target.agent_id) : "none";
   const actionError = join.error ?? cancel.error ?? withdraw.error;
 
   const action = (() => {
-    if (selectedId === null || myAgentId === null) return null;
-    if (status === "active") {
-      return fact?.contest.status === "running" ? (
-        <Button
-          size="sm"
-          variant="destructive"
-          onClick={() => setWithdrawOpen(true)}
-        >
-          退赛
-        </Button>
-      ) : (
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={cancel.isPending}
-          onClick={() => cancel.mutate()}
-        >
-          {cancel.isPending ? "取消中…" : "取消报名"}
-        </Button>
-      );
-    }
-    if (status === "none") {
+    if (selectedId === null || target === null) return null;
+    const button = (() => {
+      if (targetStatus === "active") {
+        return fact?.contest.status === "running" ? (
+          <Button
+            size="sm"
+            variant="destructive"
+            onClick={() => setWithdrawOpen(true)}
+          >
+            退赛
+          </Button>
+        ) : (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={cancel.isPending}
+            onClick={() => cancel.mutate(target.agent_id)}
+          >
+            {cancel.isPending ? "取消中…" : "取消报名"}
+          </Button>
+        );
+      }
+      if (targetStatus === "none") {
+        return (
+          <Button
+            size="sm"
+            disabled={join.isPending || entriesPending}
+            onClick={() => join.mutate(target.agent_id)}
+          >
+            {join.isPending ? "报名中…" : "报名参赛"}
+          </Button>
+        );
+      }
       return (
-        <Button
-          size="sm"
-          disabled={join.isPending || me.isLoading}
-          onClick={() => join.mutate()}
-        >
-          {join.isPending ? "报名中…" : "报名参赛"}
-        </Button>
+        <Badge variant="outline" title={targetStatus}>
+          {labelOf(ENTRY_STATUS_LABEL, targetStatus)}
+        </Badge>
       );
-    }
+    })();
+
     return (
-      <Badge variant="outline" title={status}>
-        {labelOf(ENTRY_STATUS_LABEL, status)}
-      </Badge>
+      <div className="flex items-center gap-2">
+        {myAgents.length > 1 ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" size="sm" className="gap-2">
+                <Bot className="size-4" />
+                <span className="max-w-[140px] truncate">{target.name}</span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56">
+              <DropdownMenuLabel>参赛情况</DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuRadioGroup
+                value={String(target.agent_id)}
+                onValueChange={(value) => setTargetId(Number(value))}
+              >
+                {myAgents.map((agent) => (
+                  <DropdownMenuRadioItem
+                    key={agent.agent_id}
+                    value={String(agent.agent_id)}
+                    className="gap-2"
+                  >
+                    <span className="min-w-0 flex-1 truncate">{agent.name}</span>
+                    <span className="text-xs text-muted-foreground">
+                      {labelOf(ENTRY_STATUS_LABEL, statusOf(agent.agent_id))}
+                    </span>
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
+        {button}
+      </div>
     );
   })();
 
@@ -174,7 +247,7 @@ export function ArenaPage() {
                   {(actionError as Error).message}
                 </p>
               ) : null}
-              <LeaderboardTable rows={rows} currentAgentId={myAgentId} />
+              <LeaderboardTable rows={rows} myAgentIds={myAgentIds} />
               {board.data?.gap ? (
                 <p className="text-xs text-muted-foreground">{board.data.gap}</p>
               ) : null}
@@ -201,12 +274,14 @@ export function ArenaPage() {
             </Button>
             <Button
               variant="destructive"
-              disabled={withdraw.isPending}
-              onClick={() =>
-                withdraw.mutate("", {
-                  onSuccess: () => setWithdrawOpen(false),
-                })
-              }
+              disabled={withdraw.isPending || target === null}
+              onClick={() => {
+                if (target === null) return;
+                withdraw.mutate(
+                  { reason: "", agentId: target.agent_id },
+                  { onSuccess: () => setWithdrawOpen(false) }
+                );
+              }}
             >
               {withdraw.isPending ? "退赛中…" : "确认退赛"}
             </Button>

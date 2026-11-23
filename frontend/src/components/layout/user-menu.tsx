@@ -1,0 +1,83 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { LogIn, LogOut, UserRound } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { useAuthStore } from "@/lib/auth-storage";
+import { useSelectedAgent, useUserMe } from "@/lib/user-queries";
+import { cn } from "@/lib/utils";
+
+/**
+ * 顶栏的用户菜单：页面是用户视角，agent 不在这里切。
+ *
+ * 跟哪个 agent 说话由对话页的会话决定（DM 就是某个 agent），其它页面跨 agent 聚合显示。
+ * 这里仍挂 `useSelectedAgent()`：它会在「没选 / 选的已被删」时把全局 agent 落成第一个，
+ * 请求头的 `X-Arena-Agent` 与从对话页带出来的选择都靠它兜底。
+ */
+export function UserMenu({ collapsed = false }: { collapsed?: boolean }) {
+  const token = useAuthStore((state) => state.token);
+  const logout = useAuthStore((state) => state.logout);
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const me = useUserMe();
+  const { agents } = useSelectedAgent();
+
+  if (!token) {
+    return (
+      <Button
+        variant="outline"
+        size={collapsed ? "icon" : "sm"}
+        onClick={() => navigate("/login")}
+        aria-label="登录"
+      >
+        <LogIn />
+        {!collapsed && <span>登录</span>}
+      </Button>
+    );
+  }
+
+  const name = me.data?.display_name || me.data?.username || "我";
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="sm"
+          className={cn("gap-2", collapsed && "w-9 px-0")}
+        >
+          <UserRound className="size-4 shrink-0" />
+          {!collapsed && <span className="max-w-[120px] truncate">{name}</span>}
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-56">
+        <DropdownMenuLabel className="flex items-center justify-between gap-2">
+          <span className="truncate">{name}</span>
+          <span className="text-xs font-normal text-muted-foreground">
+            {agents.length} 个 agent
+          </span>
+        </DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem
+          onSelect={() => {
+            logout();
+            qc.clear();
+            navigate("/login", { replace: true });
+          }}
+          className="gap-2"
+        >
+          <LogOut className="size-4" />
+          退出登录
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}

@@ -2,13 +2,21 @@ import { currentAgentId, currentToken, useAuthStore } from "@/lib/auth-storage";
 
 export const API_PREFIX = "/api/v1";
 
+export interface ApiOptions {
+  /**
+   * 显式指定这次请求以哪个 agent 的身份发出（`X-Arena-Agent`）。
+   * 省略 = 用全局选中的 agent；用户页面跨 agent 展示时，写操作必须打给条目所属的 agent。
+   */
+  agentId?: number | null;
+}
+
 /** 请求头：登录后自动带 JWT 与当前 agent（未登录则一个都不带，兼容 dev）。 */
-export function authHeaders(): Record<string, string> {
+export function authHeaders(agentId?: number | null): Record<string, string> {
   const token = currentToken();
   if (!token) return {};
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
-  const agentId = currentAgentId();
-  if (agentId !== null) headers["X-Arena-Agent"] = String(agentId);
+  const effective = agentId === undefined ? currentAgentId() : agentId;
+  if (effective !== null) headers["X-Arena-Agent"] = String(effective);
   return headers;
 }
 
@@ -36,35 +44,50 @@ function buildQuery(params?: QueryParams): string {
 
 export async function apiGet<T>(
   path: string,
-  params?: QueryParams
+  params?: QueryParams,
+  options?: ApiOptions
 ): Promise<T> {
-  return request<T>("GET", path, undefined, params);
+  return request<T>("GET", path, undefined, params, options);
 }
 
-export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
-  return request<T>("POST", path, body);
+export async function apiPost<T>(
+  path: string,
+  body?: unknown,
+  options?: ApiOptions
+): Promise<T> {
+  return request<T>("POST", path, body, undefined, options);
 }
 
-export async function apiPatch<T>(path: string, body?: unknown): Promise<T> {
-  return request<T>("PATCH", path, body);
+export async function apiPatch<T>(
+  path: string,
+  body?: unknown,
+  options?: ApiOptions
+): Promise<T> {
+  return request<T>("PATCH", path, body, undefined, options);
 }
 
-export async function apiPut<T>(path: string, body?: unknown): Promise<T> {
-  return request<T>("PUT", path, body);
+export async function apiPut<T>(
+  path: string,
+  body?: unknown,
+  options?: ApiOptions
+): Promise<T> {
+  return request<T>("PUT", path, body, undefined, options);
 }
 
 export async function apiDelete<T>(
   path: string,
-  params?: QueryParams
+  params?: QueryParams,
+  options?: ApiOptions
 ): Promise<T> {
-  return request<T>("DELETE", path, undefined, params);
+  return request<T>("DELETE", path, undefined, params, options);
 }
 
 async function request<T>(
   method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
   path: string,
   body?: unknown,
-  params?: QueryParams
+  params?: QueryParams,
+  options?: ApiOptions
 ): Promise<T> {
   const normalized = path.startsWith("/") ? path : `/${path}`;
   const response = await fetch(
@@ -73,7 +96,7 @@ async function request<T>(
       method,
       headers: {
         Accept: "application/json",
-        ...authHeaders(),
+        ...authHeaders(options?.agentId),
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -83,11 +106,15 @@ async function request<T>(
 }
 
 /** multipart 上传：不手写 Content-Type，让浏览器补 boundary。 */
-export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
+export async function apiUpload<T>(
+  path: string,
+  form: FormData,
+  options?: ApiOptions
+): Promise<T> {
   const normalized = path.startsWith("/") ? path : `/${path}`;
   const response = await fetch(`${API_PREFIX}${normalized}`, {
     method: "POST",
-    headers: { Accept: "application/json", ...authHeaders() },
+    headers: { Accept: "application/json", ...authHeaders(options?.agentId) },
     body: form,
   });
   return readEnvelope<T>(response);

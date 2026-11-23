@@ -25,7 +25,12 @@ from app.agent.application.turns import (
     SetCliSession,
 )
 from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
-from app.agent.application.watchlist import AddWatch, ListWatch, RemoveWatch
+from app.agent.application.watchlist import (
+    AddWatch,
+    ListWatch,
+    ListWatchForAgents,
+    RemoveWatch,
+)
 from app.agent.application.workspace import (
     AddAgenda,
     CloseAgenda,
@@ -44,7 +49,9 @@ from app.agent.infrastructure.sql_repository import (
     SqlAgentRepository,
     SqlConversationRepository,
 )
-from app.identity.api.deps import AgentIdentityDep
+from app.identity.api.deps import AgentIdentityDep, UserDep
+from app.identity.application.users import ListMyAgents
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
@@ -687,6 +694,30 @@ async def list_watchlist(
             agent_id=identity.agent.id, source=source
         )
     return ok(fact={"items": items, "count": len(items)}, evidence="watch_item 表")
+
+
+@router.get("/my/watchlist")
+async def my_watchlist(
+    user: UserDep,
+    agent_id: Annotated[int | None, Query()] = None,
+    source: Annotated[WatchSource | None, Query()] = None,
+):
+    """用户作用域：当前用户名下全部 agent 的自选，每条带 `agent_id`/`agent_name`。
+
+    与 `GET /watchlist`（agent 身份，MCP `watchlist_get` 在用）并存：用户页面按用户看，
+    agent 侧仍按单 agent 看。传 `agent_id` 只返回该 agent 的（不在用户名下 → 空列表）。
+    """
+    async with session_scope() as session:
+        agents = await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
+        items = await ListWatchForAgents(SqlAgentRepository(session)).execute(
+            agents=[(agent.id, agent.name) for agent in agents if agent.deleted_at is None],
+            agent_id=agent_id,
+            source=source,
+        )
+    return ok(
+        fact={"items": items, "count": len(items)},
+        evidence="watch_item 表（owner_user_id 名下全部 agent 聚合）",
+    )
 
 
 @router.post("/watchlist")
