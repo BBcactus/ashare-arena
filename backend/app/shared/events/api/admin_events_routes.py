@@ -33,7 +33,10 @@ from app.shared.events.application.admin import (
 )
 from app.shared.events.domain.catalog import is_registered
 from app.shared.events.domain.models import Severity
-from app.shared.events.infrastructure.directory import SqlAgentDirectory
+from app.shared.events.infrastructure.directory import (
+    SqlAccountAudience,
+    SqlAgentDirectory,
+)
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
@@ -173,7 +176,9 @@ async def admin_publish_event(
     `rule` / `agent:{id}`（否则回灌防护与审计口径都会失真）。其余字段与 agent 侧
     `PublishEventBody` 同口径，`PublishEvent` 的类型注册 / 预算 / 合并 / 回灌防护照常生效。
     """
-    result = await PublishAdminEvent(_store(session)).execute(
+    result = await PublishAdminEvent(
+        _store(session), audience=SqlAccountAudience(session)
+    ).execute(
         event_type=body.type,
         subject_type=body.subject_type,
         subject_id=body.subject_id,

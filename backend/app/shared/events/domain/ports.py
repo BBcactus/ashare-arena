@@ -40,6 +40,19 @@ class AgentDirectoryPort(Protocol):
         ...
 
 
+class AccountAudiencePort(Protocol):
+    """按账户取「谁在用这个账户」（数据在 trading 域的 `agent_account_binding`，事件域只读）。
+
+    用途：`trading.*` / `risk.*` 事件带 `account_id` 时，只投给绑定该账户的 agent。
+    绑定关系在 `agent_account_binding`（trading 域的表），事件中枢不认识账户模型，
+    因此只按协议问一句「这个账户归哪些 agent」；查不到账户 / 没绑定都返回空集。
+    """
+
+    async def agents_for_account(self, account_id: int) -> set[int]:
+        """返回绑定该账户且在用的 `agent_id` 集合；无绑定时返回空集。"""
+        ...
+
+
 class EventStorePort(Protocol):
     """持久化事件流 + 唤醒队列 + 运行账。"""
 

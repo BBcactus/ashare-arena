@@ -19,6 +19,7 @@ from app.identity.infrastructure.models import Principal, UserAccount
 from app.shared.audit.records import AuditRecord
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
+from app.shared.events.infrastructure.directory import SqlAccountAudience
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import ConfigEntry
@@ -1042,10 +1043,14 @@ class SqlTradingRepository:
     # ------------------------------------------------------------------ 事务
 
     async def emit(self, event: NewEvent) -> bool:
-        """在成交事务里投事件（不 commit，由调用方收口）。"""
-        receipt = await PublishEvent(SqlEventStore(self.session)).execute(
-            event, commit=False
-        )
+        """在成交事务里投事件（不 commit，由调用方收口）。
+
+        带上 `audience`：成交/拒单这类 `trading.*` 事件只投给绑定该账户的 agent，
+        别的 agent 不会被一笔与自己无关的成交唤醒（2026-11-23 事故）。
+        """
+        receipt = await PublishEvent(
+            SqlEventStore(self.session), audience=SqlAccountAudience(self.session)
+        ).execute(event, commit=False)
         return receipt.created
 
     async def commit(self) -> None:

@@ -46,7 +46,11 @@ from app.shared.events.domain.models import (
     WakePolicyRecord,
     WakeStatus,
 )
-from app.shared.events.domain.ports import AgentDirectoryPort, EventStorePort
+from app.shared.events.domain.ports import (
+    AccountAudiencePort,
+    AgentDirectoryPort,
+    EventStorePort,
+)
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, clamp, page_meta
 from app.shared.kernel.time import now_utc
@@ -415,6 +419,7 @@ class PublishAdminEvent:
     """手动发一条事件：复用 `PublishEvent` 全流程，`origin=admin:{actor_id}`。"""
 
     store: AdminEventStorePort
+    audience: AccountAudiencePort | None = None
 
     async def execute(
         self,
@@ -454,7 +459,9 @@ class PublishAdminEvent:
             trace_id=trace_id or "",
             as_of=as_of or now,
         )
-        receipt = await PublishEvent(self.store).execute(event, now=now, commit=False)
+        receipt = await PublishEvent(self.store, audience=self.audience).execute(
+            event, now=now, commit=False
+        )
         await self.store.add_audit(
             AuditRecord(
                 actor_type="admin",

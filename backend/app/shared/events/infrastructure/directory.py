@@ -1,12 +1,18 @@
-"""`AgentDirectoryPort` 的事件域实现：只读 `agent` 的 id / name / status。
+"""事件域的两个只读投影：`AgentDirectoryPort`（取 agent 身份）与
+`AccountAudiencePort`（取账户归哪些 agent）。
 
-`agent` 表归 identity 域：跨域刻意不 import 对方的 ORM，也不加 FK，只按表名引用
-（与 `sql_store._AGENT_IDS` 同口径）。两条口径由此而来：
+`agent` 表归 identity 域、`agent_account_binding` 归 trading 域：跨域刻意不 import
+对方的 ORM，也不加 FK，只按表名引用（与 `sql_store._AGENT_IDS` 同口径）。两条口径
+由此而来：
 
 - **批量**：一次 `IN (...)` 查完当前页，不逐行 `session.get`（订阅清单是列表页，N+1 会在
   每页 50 行时放大成 51 次往返）；
 - **查不到就缺席**：软删残留 / 行已物理删除时，该 id 不出现在返回的 dict 里，上层据此
   给 `agent_name: null`——**不拿 id 冒充名字**，否则「谁订阅的」这个问题会被假名字污染。
+
+`AccountAudiencePort` 用于 `trading.*` / `risk.*` 事件的按账户投递：
+**一条 join SQL 取完**，不先查绑定再逐个查 agent（N+1）；已 `disabled` 的 agent 和已撤销
+（`revoked_at` 非空）的绑定都不算在册——被停用的 agent 不该再被唤醒。
 """
 from __future__ import annotations
 
@@ -16,6 +22,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.shared.events.domain.ports import AgentSummary
 
 _AGENTS = table("agent", column("id"), column("name"), column("status"))
+_BINDINGS = table(
+    "agent_account_binding",
+    column("account_id"),
+    column("agent_id"),
+    column("revoked_at"),
+)
 
 
 class SqlAgentDirectory:
@@ -39,4 +51,26 @@ class SqlAgentDirectory:
         }
 
 
-__all__ = ["SqlAgentDirectory"]
+class SqlAccountAudience:
+    """`AccountAudiencePort` 的 PostgreSQL 实现：账户 → 在用且 active 的 agent 集合。"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def agents_for_account(self, account_id: int) -> set[int]:
+        stmt = (
+            select(_BINDINGS.c.agent_id)
+            .select_from(
+                _BINDINGS.join(_AGENTS, _AGENTS.c.id == _BINDINGS.c.agent_id)
+            )
+            .where(
+                _BINDINGS.c.account_id == account_id,
+                _BINDINGS.c.revoked_at.is_(None),
+                _AGENTS.c.status == "active",
+            )
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return {int(row) for row in rows}
+
+
+__all__ = ["SqlAccountAudience", "SqlAgentDirectory"]

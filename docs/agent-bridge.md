@@ -120,6 +120,8 @@ agent 操作 ──► 平台(事件落库) ──► 领域处理 ──► 产
 
 **为什么是核心**：有了持久化事件流，才有"会话"可管理、可重放、可审计；才有"订阅"（agent 按 wake_policy 声明关注什么事件）；才有"唤醒"（事件命中订阅 → 入队 → bridge.push）。
 
+**订阅匹配 + 账户收敛（`shared/events/application/publish.py`）**：`match_subscription(policy, record)` 是纯函数，只回答"这条事件的 type/where 命中这个 policy 吗"，不碰账户模型。命中之后、进预算裁剪之前还有一道**投递收敛**：`type` 以 `trading.` 或 `risk.` 开头、且 `payload.account_id` 能解析成正整数时，取 `audience = AccountAudiencePort.agents_for_account(account_id)`（只读投影 `agent_account_binding`，且只算 `agent.status='active'` 的 agent，已撤销绑定 `revoked_at IS NOT NULL` 不算），`policy.agent_id not in audience` 直接 skip——**不做预算裁剪、不入队**。账户存在但没绑 agent、或 `account_id` 在库里查不到（`audience` 空集）→ 一个都不投，事件只落 `event` 表；`payload` 没带 `account_id` 或不是数字 → **保守退化回广播**（宁可多投一次，也不要因为漏带字段静默丢唤醒）。归类别的、`market.*`、`agent.*`、`system.kill_switch` 等事件不受影响，照旧按订阅广播。动机是 2026-11-23 的事故：临时账户 27 的 `trading.order_filled` 被广播给无关的 agent 3 / agent 4，醒来后 `order_query` 404，白烧一轮上下文。
+
 ## 5. 容错契约（异常性处理）
 
 Agent Bridge 的所有实现**必须**遵守以下契约，不是后补：
