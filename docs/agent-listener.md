@@ -396,6 +396,7 @@ curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <api
 | 自更新写成功，但进程版本一直没变 | `run.cmd` 的 `cd pkg/<ver>` 在守护循环**外面**，同一 cmd 进程反复拉起 python 时 cwd 早已固定 | 版本读取与 `cd` 都挪进循环，每轮重读 `current.txt` |
 | 重装后新旧两个 listener 同时跑、互相抢锁 | `Stop-Listener` 只按 `python.exe` 匹配，守护循环的 `cmd.exe` 没被杀，继续在旧目录里拉进程 | 先按 `cmd.exe` + `run.cmd` 特征杀循环，再杀 python |
 | 安装脚本说「已连上 vX」，但那个版本号是上一次的 | 在线状态有 90 秒 TTL，`Wait-Online` 只看 `online` 就读到了旧实例的心跳 | `Wait-Online` 增加 `$Expect`，要求 `listener_version` 与服务端发布版本一致 |
+| 重装报「已连上」，实际一个新实例都没起 | 同版本重装时旧心跳同时满足 `online` 与 `$Expect`；旧进程占锁让新进程以退出码 2 静默退出 | 装完另看本机进程与日志启动时间；根治要 `last_seen_at >= 安装开始` 或 `boot_id`（见 `docs/audit-2026-11-24-rebind.md` §A1） |
 | 计划任务里日志全是乱码 | 无控制台时 Windows 按 ANSI 代码页编码 stdout | `run.cmd` 里 `chcp 65001` + `PYTHONUTF8/PYTHONIOENCODING`，bootstrap 里再 `reconfigure(encoding="utf-8")` |
 
 ### 15.2 验收脚本（本机端到端）
@@ -419,7 +420,7 @@ curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <api
 | 发布版是多少、有哪些能力、最低 Python | `GET /api/v1/listener/version` |
 | 我这台在跑什么版本、在不在线、缺哪些能力 | `GET /api/v1/listener/status`（生产环境要 apikey；开发态可走登录态 + `X-Arena-Agent`） |
 | 落后了怎么更新 | Windows `.\install-listener.ps1 -Action update`；macOS/Linux `curl -fsSL {base}/api/v1/listener/install.sh \| sh -s -- --action update --api-key <apikey>` |
-| 装完怎么算活着 | 上面那条 `status` 返回 `online=true` 且 `listener_version` 等于发布版 |
+| 装完怎么算活着 | `status` 返回 `online=true` 且 `last_seen_at` 在 90 秒内。**但这不证明新实例起来了**：同版本重装时旧实例的残留心跳也能满足（`presence` 只判断 90 秒内有心跳）；还要看本机旧进程是否已停、新进程日志是不是本次启动，根治方案见 `docs/audit-2026-11-24-rebind.md` §A1 |
 
 - **`--action update` 一定要带 `--api-key`**：PowerShell 版安装时 `setx ARENA_API_KEY` 落用户变量、`update` 能自己回读；
   sh 版不持久化，key 要先放进 systemd user 环境（见 §14），`--api-key` 只给这次自查和重新注册用。

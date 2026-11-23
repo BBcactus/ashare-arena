@@ -160,7 +160,9 @@ def _step_listener(base: str, engine: str) -> str:
         "看四个字段：`online` 为 `true`、`last_seen_at` 是 90 秒内的新鲜心跳、"
         "`listener_version` 是当前版本、`missing_capabilities` 为空。"
         "不是这样就不要向 owner 报「已接好」（listener 每 30 秒心跳一次，心跳里带本机在跑的 "
-        "`active_runs`；服务端 90 秒收不到报活会代关那一轮，但 `active_runs` 不在 `/status` 返回里）。\n"
+        "`active_runs`；服务端 90 秒收不到报活会代关那一轮，但 `active_runs` 不在 `/status` 返回里）。"
+        "注意这只证明「有心跳」：同版本重装时旧实例的残留心跳也能满足，"
+        "还要确认本机旧进程已停、新进程日志是本次启动。\n"
     )
 
 
