@@ -205,6 +205,23 @@ class Kline:
 
 
 @dataclass(frozen=True, slots=True)
+class DailySnapshot:
+    """全市场当日日线快照（收盘后一次批量拉取的结果）。
+
+    `bars` 只含当日确有成交的票；停牌/无成交的票不在里面（缺数据不当 0）。
+    `failed_pages` / `truncated` 用于上层判断快照是否完整：不完整时仍可先落部分，
+    但必须把缺口写进 `gap`，不能当成「全市场都齐了」。
+    """
+
+    trade_date: date
+    bars: tuple[DailyBar, ...]
+    pages: int = 0
+    failed_pages: tuple[int, ...] = ()
+    truncated: bool = False
+    as_of: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class DailyBar:
     """单日 K 线（主列口径 = 不复权原价，供 `kline_daily` 回补/增量）。
 

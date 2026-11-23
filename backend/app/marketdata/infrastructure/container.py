@@ -64,6 +64,9 @@ from app.marketdata.application.sector_view import (
 from app.marketdata.domain.ports import NewsSourcePort
 from app.marketdata.infrastructure import registry
 from app.marketdata.infrastructure.auction_source import EastmoneyAuctionAdapter
+from app.marketdata.infrastructure.daily_snapshot_source import (
+    EastmoneyDailySnapshotAdapter,
+)
 from app.marketdata.infrastructure.db_snapshot import (
     DbKlineAdapter,
     DbQuoteAdapter,
@@ -144,6 +147,8 @@ class MarketDataContainer:
         self.news_sources: list[NewsSourcePort] = []
         self._news_by_name: dict[str, Any] = {}
         self.auction_source: EastmoneyAuctionAdapter | None = None
+        # 当日全市场日线快照（收盘后一次 clist）；主源不是东财时为 None
+        self.daily_snapshot_source: EastmoneyDailySnapshotAdapter | None = None
         self.get_quote: GetQuote | None = None
         self.get_quotes: GetQuotes | None = None
         self.get_depth: GetDepth | None = None
@@ -348,12 +353,21 @@ class MarketDataContainer:
         self.get_minute = GetMinuteBars(
             self.primary, self.kline_port, market_repo_scope, self.calendar
         )
-        # 个股日线回补：只补缺不覆盖，bootstrap / 每日定时 / 数据健康修复共用
+        # 个股日线回补：只补缺不覆盖，bootstrap / 每日定时 / 数据健康修复共用。
+        # 当日截面走东财批量 clist（60 个请求 vs 逐只 5900 个），所以只在主源是
+        # 东财时启用——混源会把东财价写进别家口径的 kline_daily。
         self.daily_kline_port = (
             self.primary if registry.supports(self.primary, "get_daily_kline") else None
         )
+        if s.marketdata_source.strip() == "eastmoney":
+            self.daily_snapshot_source = EastmoneyDailySnapshotAdapter(
+                self._client, timeout=s.http_timeout
+            )
         self.collect_daily_kline = CollectDailyKline(
-            self.daily_kline_port, market_repo_scope
+            self.daily_kline_port,
+            market_repo_scope,
+            snapshot=self.daily_snapshot_source,
+            calendar=self.calendar,
         )
 
     async def _decorate_lhb(self, rows: list[dict]) -> list[dict]:

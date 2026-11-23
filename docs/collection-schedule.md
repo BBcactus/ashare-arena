@@ -26,7 +26,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:06 | `reasons` 涨停原因（同花顺） | `zt_reason` |
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
-| 15:10 | `kline-daily` 个股日线回补（全市场逐只，只补缺，见下节「日线回补的预算与续跑」） | `kline_daily` |
+| 15:10 | `kline-daily` 个股日线回补（收盘后当日截面走 `clist` 批量快照，历史缺口逐只只补缺，见下节） | `kline_daily` |
 | 15:20 / 15:21 | `flows` 个股资金流 / `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
@@ -83,17 +83,30 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 还会把不同时点拉到的事实混进同一天。它不违反上面那条铁律的本意：铁律禁止的是「用读优先包装把要写的数据读回来」
 （自举），而 `pool-flow` 写的是**另一张**表，且有明确的同交易日依赖顺序。
 
-### 日线回补的预算与续跑（`kline-daily`）
+### 日线回补：当日批量快照 + 历史缺口逐只续跑（`kline-daily`）
 
-`kline-daily` 逐只拉全市场（约 5900 只，节流 0.9s/只 ≈ 1.5 小时），很容易超过一天里任何合理的等待，且旧实现没有超时与心跳，进程重启时任务行永久停在 `running`。
+`kline-daily` 分两条路径，瓶颈不同、治不同：
+
+- **当日截面（收盘后）**：一次 `clist` 拉全市场（`EastmoneyDailySnapshotAdapter`，约 60 页 / 11 秒），
+  只补库里没有、或 `volume/amount/close = 0` 的坏占位行；已有正常行一根都不碰。
+  批量快照只在「目标日 = 今天 且 北京时间 ≥ 15:00 且 日历确认是交易日」时启用——
+  盘中、历史回补、节假日手动跑一律退回逐只，绝不拿「最新快照」冒充某个交易日的收盘价。
+- **历史缺口（逐只）**：节流 0.9s/只，只对「最新日线落在 `[beg, end)`」的票；
+  更早的（停牌 / 退市 / 上游缺失）记 `stale_kline:N` 写进 `fact.gaps`，不再每天重试。
+  旧实现把 358 只永久停牌股排在最前面，每轮先白拉它们再遍历已齐的票，
+  `inserted=0` 也要烧满 15 分钟预算，永远不收敛——这是 item 118 的根因。
 
 | 机制 | 取值 / 行为 | 理由 |
 |---|---|---|
-| 单次预算 | `KLINE_TASK_BUDGET_SECONDS = 15 * 60`（`collect_daily_kline.py`） | 到点停止继续拉，把已拉到的先写入并结束本轮，`task_run` 记 `ok` + `result.stopped="budget"` + `fetched`/`written`/`pending` |
-| 续跑 | 每轮先查 `kline_latest_dates`，把「库里最新日期 < 目标日」的票排在前面 | 不需要游标表：进度就是库里的数据本身，中断多少轮都能自然接上 |
-| 异常 | 用例异常 → `task_run` `status='error'` + `error` 文本 | 不再无声卡在 `running` |
-| 进程重启/关闭 | 调度器捕 `asyncio.CancelledError` 记 `error` 后重新抛出 | `except Exception` 兜不住 `CancelledError`，这是旧版留下永久 `running` 的直接原因 |
-| 孤儿回收 | 调度器启动时把 `started_at` 早于 2 小时仍 `running` 的行改成 `error`（`abandon_running`） | 进程被 kill -9 / 断电等无法收尾的情况，重启后有人清理 |
+| 当日快照 | 收盘后一次 `clist`（`f2/f17/f15/f16/f5/f6/f3`），`volume` 手→股、`change_pct` 百分数→比例 | 逐只 5900 请求 × 0.9s ≈ 93 分钟；批量约 11 秒，且只打一遍上游 |
+| 快照写库 | `upsert_kline_daily(repair_zero=True)`：`ON CONFLICT DO UPDATE ... WHERE volume=0 OR amount IS NULL OR amount=0 OR close=0` | 只修「缺数据当 0」的占位行；历史正常行可能是别处校对过的，不能顺手覆盖 |
+| 缺口 | 快照只返回当日有成交的票；停牌/无成交不写 0，逐只路径也拿不到时记 `stale_kline` gap | 缺数据不当 0（`docs/data-bootstrap.md`） |
+| 单次预算 | 逐只路径仍受 `KLINE_TASK_BUDGET_SECONDS = 15 * 60` 约束 | 批量路径正常几十秒跑完，预算只兜底「快照也不可用、退回逐只」的坏情况 |
+| 续跑 | 进度就是 `kline_daily` 已落库的行：第二轮 `latest_dates` 已到 end 的票不再逐只取；快照幂等且只有约 60 个请求 | 不需要进度表；重启后重跑代价可忽略，不会整轮重来 |
+| 盘中保护 | 目标日 = 今天且未收盘时跳过当日 bar；批量快照也不启用 | 半截 K 线写进去就永久错了 |
+| 异常 | 用例异常 → `task_run` `status='error'`；快照失败/单页失败降级逐只并写 gap | 不把任务打挂，也不把「没拿全」当「全齐了」 |
+| 进程重启/关闭 | 调度器捕 `asyncio.CancelledError` 记 `error` 后重新抛出 | `except Exception` 兜不住 `CancelledError` |
+| 启动清理 | `abandon_running(finished_at=now, older_than=0)` 把上个进程的 `running` 行收成 `error` | 进程被 kill -9 / 断电等无法收尾的情况，重启后有人清理 |
 
 
 ## 盘中行情快照采集（interval · quote_tick / quote_book）

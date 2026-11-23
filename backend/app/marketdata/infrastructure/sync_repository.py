@@ -606,12 +606,20 @@ class SqlSyncRepository:
 
     # -------------------------------------------------------------- 个股日线
     async def upsert_kline_daily(
-        self, bars: Sequence[DailyBar], *, ingested_at: datetime
+        self,
+        bars: Sequence[DailyBar],
+        *,
+        ingested_at: datetime,
+        repair_zero: bool = False,
     ) -> int:
-        """日线回补：`ON CONFLICT DO NOTHING`，**只补缺不覆盖**。
+        """日线回补：默认 `ON CONFLICT DO NOTHING`，**只补缺不覆盖**。
 
         已有行可能是更权威的整段历史（含复权派生列、别处校对过的值），
         回补只负责把空洞填上；要改已有值请走专门的数据修复，不在这里顺手覆盖。
+
+        `repair_zero=True` 是给「当日全市场快照」用的唯一例外：只更新
+        `volume=0 / amount 为 NULL 或 0 / close=0` 的已知坏占位行（历史遗留的
+        「缺数据当 0」痕迹），正常行仍然一根都不碰。
         """
         if not bars:
             return 0
@@ -633,16 +641,55 @@ class SqlSyncRepository:
         table = KlineDaily
         inserted = 0
         for chunk in _chunks(rows):
-            stmt = (
-                insert(table)
-                .values(chunk)
-                .on_conflict_do_nothing(
+            stmt = insert(table).values(chunk)
+            if repair_zero:
+                excluded = stmt.excluded
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[table.code, table.trade_date],
+                    set_={
+                        "open": excluded.open,
+                        "high": excluded.high,
+                        "low": excluded.low,
+                        "close": excluded.close,
+                        "volume": excluded.volume,
+                        "amount": excluded.amount,
+                        "change_pct": excluded.change_pct,
+                        "ingested_at": excluded.ingested_at,
+                    },
+                    where=or_(
+                        table.volume == 0,
+                        table.amount.is_(None),
+                        table.amount == 0,
+                        table.close == 0,
+                    ),
+                )
+            else:
+                stmt = stmt.on_conflict_do_nothing(
                     index_elements=[table.code, table.trade_date]
                 )
-            )
             result = await self._session.execute(stmt)
             inserted += result.rowcount or 0
         return inserted
+
+    async def kline_presence_on(
+        self, trade_date: date
+    ) -> dict[str, tuple[int, Decimal | None, Decimal]]:
+        """某交易日已落库的代码 → `(volume, amount, close)`。
+
+        当日快照落库前用：只补「没有行」或「行是 0 值占位」的票，已有正常行不重写。
+        """
+        result = await self._session.execute(
+            select(
+                KlineDaily.code,
+                KlineDaily.volume,
+                KlineDaily.amount,
+                KlineDaily.close,
+            ).where(KlineDaily.trade_date == trade_date)
+        )
+        return {
+            code: (volume, amount, close)
+            for code, volume, amount, close in result.all()
+        }
 
     async def active_security_codes(self) -> list[str]:
         """全部在市 A 股代码（`securities.status='active'`），日线回补的默认范围。"""

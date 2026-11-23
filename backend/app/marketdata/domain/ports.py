@@ -12,6 +12,7 @@ from typing import Protocol, runtime_checkable
 from app.marketdata.domain.models import (
     AuctionTick,
     DailyBar,
+    DailySnapshot,
     Depth,
     DragonTiger,
     DtStock,
@@ -114,6 +115,15 @@ class DailyKlinePort(Protocol):
     async def get_daily_kline(
         self, code: str, beg: date, end: date
     ) -> Sequence[DailyBar]: ...
+
+
+class DailySnapshotPort(Protocol):
+    """全市场当日日线快照（收盘后批量接口，替代逐只拉取补当日截面）。
+
+    只在交易日收盘后调用；返回的 `DailyBar` 是当日最终价，停牌/无成交的票不返回。
+    """
+
+    async def get_daily_snapshot(self, trade_date: date) -> DailySnapshot: ...
 
 
 @runtime_checkable
