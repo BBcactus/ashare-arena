@@ -1241,3 +1241,8 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **文档**：`docs/time-semantics.md` §3 改口径（历史靠日线、今天靠休市表、TTL 跨 09:30 失效、时段判断必须同时判交易日），并记事故与脚本入口。
 - **验证**：`pytest tests -q` 1605 passed / 5 skipped；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261209_chat_dm_read`（本片不加迁移）；`check_docs.py` 0 error 0 warning。
 - **已知限制**：休市表是人工维护的，国务院调休公告出来后要更新 `holidays.json`（未更新时工作日全部按交易日处理，宁可多跑不漏跑）；`watch_evaluator` / `pulse` 的 `force` 路径仍会拉周末快照，属刻意保留的人工入口；`trade_calendar` PG 表不在本片范围，未改动。
+
+### 2026-11-23 fix(ci): listener 安装/自更新用例在 Linux runner 上不再假失败
+
+- `tests/test_listener_installer.py::test_install_refuses_when_lock_held` 注入假 runner——原先 `task_registered` 会真的 shell 出 `schtasks`，CI（Linux）找不到命令直接 `FileNotFoundError`；
+- `tests/test_listener_updater.py` 的两条自更新用例按平台跳过（Linux 分支的覆盖仍是待补口子，没有硬改断言）。

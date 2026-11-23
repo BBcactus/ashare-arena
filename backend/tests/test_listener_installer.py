@@ -170,6 +170,9 @@ def test_install_writes_script_registers_and_starts(spec: InstallSpec, monkeypat
 
 def test_install_refuses_when_lock_held(spec: InstallSpec, monkeypatch) -> None:
     _passing(monkeypatch)
+    # 注入假 runner：`task_registered` 在 Windows 上会真的 shell 出 `schtasks`，
+    # 没注入时这条用例只能在 Windows 跑（CI 是 Linux，找不到 schtasks 直接 FileNotFoundError）。
+    spec.runner = FakeRunner()
     monkeypatch.setattr(installer, "lock_held", lambda _s: True)
     result = installer.install(spec)
     assert result.ok is False
