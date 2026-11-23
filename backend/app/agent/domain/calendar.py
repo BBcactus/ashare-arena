@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from enum import StrEnum
 
 
@@ -52,3 +53,17 @@ class CalendarDay:
     is_trading_day: bool
     estimated: bool  # 超出权威休市表覆盖范围（2027+），只能按工作日预估
     entries: tuple[CalendarEntry, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EquityPoint:
+    """某账户某交易日的收盘权益（`account_equity_daily` 的最小投影）。
+
+    为什么不用 trading 域的 `EquityDaily`：agent 的端口不该 import 另一个领域的模型，
+    日历算 pnl 只要权益 + 净出入金两列（`cash_close` 不参与）。
+    """
+
+    account_id: int
+    trade_date: date
+    equity_close: Decimal
+    net_flow: Decimal  # 正=资金流入，负=流出（trading/domain/equity_daily.py）

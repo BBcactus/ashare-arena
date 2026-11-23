@@ -34,6 +34,20 @@ code_anchor: [backend/app/shared/kernel/time.py, frontend/src/lib/time.ts, front
 - **写入**可以是 `now_cn()`（`backend/app/shared/kernel/time.py:56` 返回带 `+08:00` 的 aware datetime）——Postgres 会转成 UTC 存。**关键是 aware**，naive datetime 会被当成本地时间。
 - **`trade_date` 例外**：它是 `Date` 列，存的是**交易日**这个纯日期概念，跟时区无关。不要给它加时区。
 
+### 2.1 交易日口径：日界、上一交易日、区间归属
+
+四条例规，全都来自「日历上的日盈亏算错了」这一类事故：
+
+1. **日界是北京日界**：`Date` 列存的是**北京自然日**；把 `timestamptz` 归到某一天要 `to_cn(dt).date()`，
+   区间查询用 `[combine_cn(start, time.min), combine_cn(end + 1 day, time.min))` 半开区间，不要拿 `date` 直接比 `timestamptz`。
+2. **「上一交易日」必须倒推，不能 `- 1 day`**：
+   `marketdata/domain/trading_days.previous_trading_day(day)` 从 `day - 1` 往前找到第一个「工作日且不在休市表」的日期。
+   跨周末、跨长假（2026 国庆：10-09 的上一交易日是 09-30）都要对，长假期间充值不能算进交易收益。
+3. **区间归属按交易日**：日终权益快照只在交易日写行（`account_equity_daily.trade_date`），非交易日没有收盘价，
+   写了就是伪数据。周末/节假日发生的出入金归到**下一个交易日**的 `net_flow`，窗口是 `(上一交易日, 当日]`。
+4. **日历按北京日期分桶**：UTC 16:30 的条目属于**次日**（`docs/standards/api-contract.md` 的 `at` 出口带 `+08:00`），
+   前端 `date` 字段原样显示，不要 `new Date(day.date)` 再取本地日期（时区会把它挪成前一天/后一天）。
+
 ## 3. API 出口：一律带 `+08:00`
 
 ### 3.1 唯一锚点

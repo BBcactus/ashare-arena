@@ -120,6 +120,7 @@ from app.trading.api.admin_risk_routes import router as admin_risk_router
 from app.trading.api.binding_routes import router as binding_router
 from app.trading.api.capital_routes import router as capital_router
 from app.trading.api.routes import router as trading_router
+from app.trading.application.equity_daily import SnapshotDailyEquity
 from app.trading.application.mandate import record_day_start_equity
 from app.trading.application.orders import expire_open_orders
 from app.trading.application.selfcheck import RunSelfCheck
@@ -477,6 +478,14 @@ async def lifespan(app: FastAPI):
             ).execute(now_cn().date())
 
     scheduler.add_daily_job("candidate-score", time(15, 35), _refresh_candidates)
+
+    # 日终权益快照：结算（15:05 废单 / 15:35 比赛爆仓扫描）与收盘行情都落定之后写，
+    # 日历靠它算「某天赚了多少」。同一天重跑只更新不新增（唯一约束兜底）。
+    async def _snapshot_daily_equity() -> dict:
+        async with trading.repo_scope() as repo:
+            return await SnapshotDailyEquity(repo, trading.market).execute()
+
+    scheduler.add_daily_job("equity-close", time(15, 40), _snapshot_daily_equity)
     try:
         async with mcp_lifespan(app):
             yield

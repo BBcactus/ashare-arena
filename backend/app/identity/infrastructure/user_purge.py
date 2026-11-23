@@ -7,7 +7,7 @@
 **删什么、不删什么**：
 - 删：`principal` 及其 `apikey / pairing_code / principal_session`、名下 `agent` 及其
   desk / note / agenda / plan / wake / 会话 / 桥接通道 / 记忆、`capital_account` 及其
-  空订单与绑定、用户自己的 `chat_room` 与附件、`user_account`。
+  空订单、绑定与日权益快照、用户自己的 `chat_room` 与附件、`user_account`。
 - 不删：`event`（事件中枢是 append-only 的流水，删了会断审计链）、`audit_log`
   （同样 append-only，留着才能回答「谁在什么时候删了这个号」）。
 - 成交 / 持仓 / 资金流水 / 比赛报名**不允许出现在这里**：`DeleteUser` 会先拦下，
@@ -89,6 +89,7 @@ _PURGE_SQL: tuple[str, ...] = (
     f"delete from oms_order where agent_id in ({_AGENTS}) or account_id in ({_ACCOUNTS})",
     f"delete from oms_roll where account_id in ({_ACCOUNTS})",
     f"delete from agent_account_binding where agent_id in ({_AGENTS}) or account_id in ({_ACCOUNTS}) or owner_user_id = :uid",
+    f"delete from account_equity_daily where account_id in ({_ACCOUNTS})",
     f"delete from apikey where principal_id in {_PRINCIPALS}",
     f"delete from capital_account where principal_id in {_PRINCIPALS}",
     "delete from principal where id in (select principal_id from agent where owner_user_id = :uid)",

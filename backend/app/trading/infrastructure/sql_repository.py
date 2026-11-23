@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -33,6 +34,7 @@ from app.trading.domain.capital import (
     CapitalTransferRecord,
     UserCapitalPool,
 )
+from app.trading.domain.equity_daily import FLOW_LEDGER_TYPES, EquityDaily
 from app.trading.domain.kill_switch import (
     KEY_KILL_SWITCH,
     SCOPE_GLOBAL,
@@ -51,8 +53,10 @@ from app.trading.domain.models import (
     Security,
     T1Roll,
     Trade,
+    money,
 )
 from app.trading.infrastructure.models import (
+    AccountEquityDaily,
     AgentAccountBinding,
     CapitalAccount,
     OmsLedger,
@@ -1039,6 +1043,44 @@ class SqlTradingRepository:
             )
             for pool, display_name in rows
         ]
+
+    # ------------------------------------------------------- 日权益快照
+
+    async def sum_ledger_flow(self, account_id: int, *, after: date, upto: date) -> Decimal:
+        """`(after, upto]` 的净出入金；`delta_cash` 自带符号，这里只筛选求和。"""
+        total = (
+            await self.session.execute(
+                select(func.coalesce(func.sum(OmsLedger.delta_cash), 0)).where(
+                    OmsLedger.account_id == account_id,
+                    OmsLedger.type.in_(tuple(FLOW_LEDGER_TYPES)),
+                    OmsLedger.trade_date > after,
+                    OmsLedger.trade_date <= upto,
+                )
+            )
+        ).scalar_one()
+        return money(total or 0)
+
+    async def save_equity_daily(self, row: EquityDaily) -> None:
+        """幂等落一行：唯一约束冲突时只覆盖三列（重跑同一天不新增）。"""
+        await self.session.execute(
+            pg_insert(AccountEquityDaily)
+            .values(
+                account_id=row.account_id,
+                trade_date=row.trade_date,
+                equity_close=row.equity_close,
+                cash_close=row.cash_close,
+                net_flow=row.net_flow,
+            )
+            .on_conflict_do_update(
+                constraint="uq_account_equity_daily_account_date",
+                set_={
+                    "equity_close": row.equity_close,
+                    "cash_close": row.cash_close,
+                    "net_flow": row.net_flow,
+                    "updated_at": func.now(),
+                },
+            )
+        )
 
     # ------------------------------------------------------------------ 事务
 
