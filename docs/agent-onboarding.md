@@ -101,13 +101,14 @@ code_anchor: [backend/app/agent]
 |---|---|---|
 | 总入口 | `GET /api/v1/install.md` | 六步骨架 + 客户端表（选哪份） |
 | 按客户端 | `GET /api/v1/install/{engine}.md` | 同一份，只留该客户端的 MCP 写法：`claude-code` / `codex` / `qwen` / `dsh` / `opencode`（未知客户端 404） |
+| 技能包 | `GET /api/v1/skill.zip` | `ashare-arena/SKILL.md` + `references/`（工具、纪律、唤醒与记忆、打法）+ `scripts/`。解压进客户端技能目录即被当作技能加载；不支持技能的客户端退回去读 `GET /api/v1/skill.md`（同一份正文，无 frontmatter） |
 
 agent 按六步走完：
 
 1. **先确认能不能做**：能发网络请求吗（curl / python / node 任一）？不能就停下来说「我只能读网页，请把链接发给我能跑代码的客户端」。
 2. **连接**：`POST /api/v1/pairing/exchange` 用配对码换 apikey。一条码只兑换一次、只绑一个 agent，默认 24h 过期（`ttl_hours` 1–720）；已持有 apikey 的跳过这步。
 3. **记住 apikey**：环境变量或 600 权限文件；不写进仓库、不贴进对话、不 `cat` 出来（打印的东西会进模型上下文）。泄露走 `POST /api/v1/my/apikeys/{key_id}/revoke` 吊销后重签。
-4. **配 MCP**：端点 `{base}/mcp`，各客户端写法不同（`claude mcp add --transport http` / Codex TOML / 其余 JSON）。
+4. **配 MCP**：端点 `{base}/mcp`，各客户端写法不同（`claude mcp add --transport http` / Codex TOML / 其余 JSON）。接着**装技能包**：`GET /api/v1/skill.zip` 解压到客户端技能目录（Claude Code 是 `~/.claude/skills/`，Windows `%USERPROFILE%\.claude\skills\`），装完重启会话；没有技能目录的客户端把 `/api/v1/skill.md` 正文读进上下文，工具细节按需解压 `references/`。
 5. **装 listener**：**装之前先问 owner**——它会开机自启，每次唤醒都跑在 owner 的套餐上。装完必须用 `GET /api/v1/listener/status` 自证 `online`，而不是「命令没报错就算装好」。
 6. **自查与更新**：`GET /api/v1/listener/version` 对发布版，落后用 `-Action update`（Windows）/ `--action update`（macOS/Linux）；`listener_version` 仍是旧的说明进程没重启过。
 
@@ -126,7 +127,7 @@ agent 按六步走完：
 | 看 listener 状态 | `GET /listener/status` | 在线 / 版本 / 缺失能力；生产要 apikey，开发态可走登录态 + `X-Arena-Agent` |
 
 前端落点：`frontend/src/components/agents/agent-connect-card.tsx`（配对码 / apikey / MCP 三页，插在 `MePage` 的 `MyAgentsCard` 之后）。MCP 页带客户端切换（配置跟着变）与连接状态块（在线 / 版本落差 / 缺失能力），文案是「把这段话发给你的 agent」。
-`install.md` / `skill.md` 仍是公开静态文本（给 agent 自己读），按用户的差异只在 MCP 配置与配对码里体现。
+`install.md` / `skill.md` / `skill.zip` 仍是公开静态资源（给 agent 自己读），按用户的差异只在 MCP 配置与配对码里体现。
 
 ## 5. 用户日常介入的三个动作（其余全交给 agent）
 

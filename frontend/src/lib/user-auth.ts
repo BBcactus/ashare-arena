@@ -359,6 +359,8 @@ export interface ConnectInfo {
   urls: {
     install_md: string;
     skill_md: string;
+    /** 可解压安装的 Agent Skill 包（`~/.claude/skills/`）。 */
+    skill_zip: string;
     stream: string;
     /** 按客户端拆的接入文档（claude-code / codex / qwen / dsh / opencode）。 */
     per_client?: Record<string, string>;

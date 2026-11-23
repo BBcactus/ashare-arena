@@ -2,7 +2,7 @@
 title: 部署运维
 aliases: [Deployment, 部署]
 status: stable
-updated: 2026-11-19
+updated: 2026-11-23
 tags: [doc/guide, domain/ops]
 code_anchor: []
 ---
@@ -42,6 +42,43 @@ redis:7（队列 wake_queue / 缓存 / 租约）
 > **迁移**：`cd backend && alembic upgrade head`。迁移集中在 `backend/alembic`，URL 由 `alembic/env.py` 从 `settings.database_url` 读（只装 asyncpg，走异步引擎），迁移文件里不出现凭据。两处坑：`alembic.ini` 必须保持纯 ASCII（Windows 中文 locale 是 GBK，非 ASCII 注释会让它 `UnicodeDecodeError`）；新增领域模型后要登记进 `app/shared/infra/db.py` 的 `import_all_models()`，否则 autogenerate 会漏表。
 >
 > **历史数据回填**：仓库不附带历史数据，由本项目自己的采集器从东财回补——`cd backend && python -m scripts.bootstrap_history`（用法与耗时见 `docs/data-bootstrap.md`）。5900 只、3 年约 1–2 小时，可中断可重跑（`ON CONFLICT DO NOTHING`，只补缺不覆盖已有行）；日常增量靠每日 15:10 的 `kline-daily` 定时任务。历史导入口径四条要点：主价格存源侧 `raw_*` **不复权原价**、源侧前复权落 `adj_*`（算成 0/负数的行留 NULL，如 600000 2000-01-04 原价 25.57 → 前复权 -2.08）、`volume` 由「手」×100 转「股」、`change_pct` 由百分数 ÷100 转小数。源侧 `hfq_*`（后复权）与 `raw_*` 的日收益对不上，不可信，不用。**已回填结果**：`kline_daily` **18,376,756 行 / 一行不丢**（1990-12-19..2026-11-19，5,926 只，与源库全量一致）、`index_kline` 29,572、`securities` 5,927、`zt_pool` 1,425、`zb_pool` 708、`dt_pool` 592、`sector_daily` 159,541、`auction_daily` 43,671、`news` 15,909（`news` 比勘察时多 32 行是源库仍在实时采集）。已知 gap 保持原样不编数：`adj_*` 为 NULL 共 859,308 行 = 源侧前复权退化成 0/负数 809,153 行 + 最近 9 个交易日（2026-11-09..11-19）源侧没算前复权 50,155 行；`change_pct` 为 NULL 340 行（源侧缺值且原价序列前后差 >50% 疑似除权跳空，或源侧报 >2000% 却与原价序列自相矛盾，共 279 行被判为废数）；另有 45 行保留 >2000% 的极值，是 90 年代无涨跌幅限制的新股上市首日真值；`auction_daily.match_ratio` 少数 >1 是停牌股竞价量超前一交易日全天成交额所致。
+
+## 二·补、公网域名与反向代理
+
+对外地址**不写死在代码里**：`PUBLIC_BASE_URL` → 可信代理头 → 请求自身，三档取第一个（`backend/app/shared/kernel/base_url.py`）。install 文档、MCP 模板、`connect` 返回的地址、技能包里的脚本地址都走这一处，所以换域名只改环境变量。
+
+```nginx
+# /etc/nginx/sites-enabled/ashare-arena.conf（HTTPS 由 certbot 补）
+server {
+    listen 80;
+    server_name ashare-arena.cn;
+    client_max_body_size 10m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8700;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # SSE（agent 事件流 / 对话流）不能被 nginx 缓冲，否则 agent 收不到唤醒
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+生产后端 `.env` 三行（缺一行就可能拼出 `http://127.0.0.1:8700`）：
+
+```bash
+PUBLIC_BASE_URL=https://ashare-arena.cn
+TRUST_PROXY_HEADERS=true
+CORS_ORIGINS=https://ashare-arena.cn
+```
+
+- `PUBLIC_BASE_URL` 一改，`install.md`、`connect` 里的 MCP 配置、`skill.zip` 里的安装脚本全部跟着变，不需要改文档。
+- `TRUST_PROXY_HEADERS=true` 才认 `X-Forwarded-*`；直连后端（不经代理）时保持 `false`，否则客户端能伪造 `Host` 拼出任意地址。
+- agent 的 MCP 端点是 `https://ashare-arena.cn/mcp`（Streamable HTTP），`/api` 只是给人看的前端接口。
+- 内部进程（`collector` / `matcher`）调后端仍走 `ARENA_INTERNAL_BASE_URL`（默认 `127.0.0.1:8700`），不走公网域名。
 
 ## 三、容器化（docker-compose 扩展）
 

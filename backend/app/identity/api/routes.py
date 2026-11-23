@@ -5,12 +5,10 @@ owner 通道（`X-ZT-Key`）管 agent 与凭据；agent 通道（`Authorization:
 """
 from __future__ import annotations
 
-from pathlib import Path
-from string import Template
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
@@ -30,15 +28,15 @@ from app.identity.application.agents import (
     IssuePairingCode,
     RevokeApiKey,
 )
+from app.identity.application.skill_package import build_skill_zip, render_skill_body
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
+from app.shared.kernel.base_url import public_base
 from app.shared.kernel.envelope import api_ok
-
-SKILL_PATH_FILE = Path(__file__).with_name("SKILL.md")
 
 router = APIRouter(prefix="/api/v1", tags=["identity"])
 
@@ -338,7 +336,8 @@ async def me(identity: AgentIdentityDep):
 
 
 def _base_url(request: Request) -> str:
-    return str(request.base_url).rstrip("/")
+    """对外可达的 base（`PUBLIC_BASE_URL` / 代理头 / 请求），见 shared/kernel/base_url.py。"""
+    return public_base(request)
 
 
 @router.get("/install.md", response_class=PlainTextResponse, include_in_schema=False)
@@ -371,10 +370,24 @@ async def install_doc_for_engine(request: Request, engine_slug: str):
 
 
 @router.get("/skill.md", response_class=PlainTextResponse, include_in_schema=False)
-async def skill_doc(request: Request):
-    """agent 的「怎么在竞技场里活」：唤醒循环 + 工具纪律（模板见同目录 SKILL.md）。"""
-    template = Template(SKILL_PATH_FILE.read_text(encoding="utf-8"))
-    return template.safe_substitute(base=_base_url(request))
+async def skill_doc():
+    """退回路径：不支持 Agent Skills 的客户端把这段正文读进上下文。
+
+    完整技能包（frontmatter + references + 安装脚本）走 `/api/v1/skill.zip`。
+    """
+    return render_skill_body()
+
+
+@router.get("/skill.zip", include_in_schema=False)
+async def skill_zip(request: Request) -> Response:
+    """Agent Skill 包：解压到 `~/.claude/skills/` 即被客户端当成技能加载。"""
+    return Response(
+        content=build_skill_zip(_base_url(request)),
+        media_type="application/zip",
+        headers={
+            "content-disposition": 'attachment; filename="ashare-arena-skill.zip"',
+        },
+    )
 
 
 OwnerKeyDep = Annotated[str, Depends(require_owner)]

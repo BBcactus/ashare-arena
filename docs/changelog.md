@@ -12,6 +12,20 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：技能从「curl 一份 md」改成可安装的 skill 包（`/api/v1/skill.zip`）+ 对外地址全部走 `PUBLIC_BASE_URL`（2026-11-23）
+
+- 为什么改（owner 原话）：「skill.md 可能不够，会不会没有应用到 agent 客户端里面，通用的 skill 都是 `xxx名称/SKILL.md`、`reference/`、`asset/`、`script/` 这样的目录结构，可以打包成 zip 给到 agent 下载安装？」核实属实：原来 `GET /api/v1/skill.md` 只是把 100 行文本以 `text/plain` 吐出来，没有 frontmatter、不在技能目录里，支持 Agent Skills 的客户端不会把它当技能加载，`description` 也就没机会参与「什么时候用」的匹配。
+- 技能包（`backend/app/identity/application/skill_package.py`）：`GET /api/v1/skill.zip` 返回内存里现拼的包，顶层恰好 `ashare-arena/`，含 `SKILL.md`、`references/{tools,trading-discipline,wake-and-memory,playbooks}.md`、`scripts/install-listener.{ps1,sh}`。**zip 不落盘、不进仓库**；每个条目时间戳固定 `(2026,1,1,0,0,0)`，同样输入产出同样字节（有用例钉住）。
+- SKILL.md **瘦**：正文 57 行（有 ≤60 行预算用例），只放「什么时候用 / 循环 / 权限红线 / 场景速查 / 工具怎么读 / references 各查什么」。frontmatter 的 `name: ashare-arena` 与目录名一致，`description` 写的是**触发条件**（查行情、涨停池、龙虎榜、模拟委托、自选、笔记计划、被唤醒盯盘复盘），不是简介。67 个工具的说明挪进 `references/tools.md`——正文每次加载都进上下文，一次吃掉 12K+ token 不划算。
+- references **从 `docs/` 构建时现读**，不手抄：`tools.md` = `docs/mcp-tools.md`；`trading-discipline.md` 按标题层级切 `docs/risk-control.md` 的五节（下单前置 / mandate / auto_level / 四道关 / 防跑偏铁律）；`wake-and-memory.md` 摘 `docs/agent-wake-flow.md` §1/§3 + `docs/agent-memory.md` §2/§3/§4/§6；`playbooks.md` 由 `backend/app/strategy/infrastructure/seed.py` 的 9 个预设打法 + 20 个角色生成（加「怎么选」）。文档改了包自动跟着改。源码目录 / 打包安装两种路径都找得到仓库根，找不到某文件只 warning 跳过、不 500。
+- `scripts/` 与 `GET /api/v1/listener/install.{ps1,sh}` 同源（同一份 `install_scripts.PS1/SH`，`__BASE_URL__` 用本次请求的 base 渲染；ps1 带 BOM）。
+- 退回路径：`/api/v1/skill.md` 不删，语义改成「不支持 skills 的客户端把正文读进上下文」，内容 = 包里的 `SKILL.md` 正文（无 frontmatter，用例钉住两者一致）；`install.md` / `install/{engine}.md` 里按客户端分流——Claude Code 解压到 `~/.claude/skills/` 并重启会话，其余客户端读正文 + 按需解压看 `references/`。
+- **顺手修文档真错**：`docs/mcp-tools.md` 工具表编号重复（`23` 出现两次）且缺 `67`，总数却是 67——按行序重排为 1..67，工具名与顺序未动；新增用例断言编号恰好是 `1..EXPECTED_TOOL_COUNT`。
+- 对外地址（owner 同轮要求，域名不写死）：新增 `backend/app/shared/kernel/base_url.py` 的 `public_base(request)`——`settings.public_base_url` → `trust_proxy_headers` 为真时 `X-Forwarded-Proto` / `X-Forwarded-Host` → `request.base_url`，一律去尾斜杠。`/install*`、`connect`（含新 `urls.skill_zip`、`mcp_configs`）、`skill.zip` 渲染全部改走它；`mcp_http.py` / `mcp_server.py` 的内部默认改为 `ARENA_INTERNAL_BASE_URL` / `ARENA_BASE_URL` 显式覆盖 → `public_base_url` → `127.0.0.1:8700`。`docs/deployment.md` 新增「二·补、公网域名与反向代理」（nginx 片段含 `Host` / `X-Forwarded-Proto` / `X-Forwarded-For` 与 SSE 关缓冲，生产三行 env）。
+- 前端：`connect` URL 加 `skill_zip`；MCP 页技能块从「技能说明 skill.md」链接改成「接入说明 md + 技能包 zip」，Claude Code 直接给可复制的 `curl -L … -o skill.zip` + `unzip -o skill.zip -d ~/.claude/skills/`。
+- 测试：新增 `backend/tests/test_skill_package.py`（7 组：下载头、目录结构、frontmatter、正文行预算、SKILL.md 端点真实性、工具数=67、两次构建字节相同、`skill.md` 与包内正文一致）与 `backend/tests/test_public_base.py`（优先级三档 + install/connect/skill 端到端跟着域名走）；`test_mcp_tools_inventory.py` 的工具清单断言改指包内 `references/tools.md`（清单搬家不是放宽断言），场景速查仍在 SKILL.md。
+- 验证：见下条门禁输出（pytest / ruff / alembic / check_docs / tsc / build）。
+
 ### ✅ 已落地：agent 只该看到自己的事件（投递收敛扩展到 `agent.*` + 读侧作用域 + prompt 纠偏）（2026-11-23）
 
 - 事故（owner 2026-11-23 下午，看 agent 3 第一条唤醒 prompt）：①「事件内容」是 agent 4 的议程（`{'kind':'plan','agent_id':4,...}`）；②「最近事件」里出现 `agent.deleted · 71 阿戊`、`agent.unbound · 71`（owner 用 admin 账户建的测试 agent）；③「你的委托边界：本金 ?、单票上限 0.2…」读的是 11-22 已删的 `agent.capital`。真库证据：`agent.agenda_due` event 5064/5389/8228/8740 的 `payload.agent_id=3`，`wake_queue` 里却是 `[3, 4]`；event 4189/4190 是 agent 71 的 `agent.deleted` / `agent.unbound`。

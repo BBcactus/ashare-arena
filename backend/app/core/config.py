@@ -49,6 +49,9 @@ class Settings(BaseSettings):
 
     # 防护层
     api_token: str = ""
+    # 对外可达的 base（部署到域名时填 https://ashare-arena.cn）。
+    # 留空 = 从请求里推（本地开发就是这个行为）；取用统一走 shared/kernel/base_url.py
+    public_base_url: str = ""
     cors_origins: str = "http://localhost:5173"
     rate_limit_per_min: int = 120
     # 审计 client_ip 是否信 `X-Forwarded-For`：默认**不信**——这个头谁都能自带，

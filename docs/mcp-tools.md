@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-23
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -90,17 +90,17 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 23 | `candidate_list` | trade_date?, role? | 龙头候选池（按 score 降序）。`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察；`trade_date` 缺省=最近一个已打分的交易日。返回 trade_date/role/count/items[]（code/name/score/role/dims/reasons） |
-| 24 | `candidate_get` | code, trade_date? | 单只候选的完整打分（七维明细 + 理由）。404 表示**该日没进候选池**（不是股票不存在） |
-| 25 | `desk_get` | — | 工作台：thesis/watchlist/open_questions/constraints |
-| 26 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
-| 27 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |
-| 28 | `agenda_done` | agenda_id, result_note_id? | 收尾一件惦记的事：pending/due → done。执行完就调，否则一直挂未结议程并占记忆快照；重复调用幂等（`changed=false`，不覆盖原结论） |
-| 29 | `note_add` | subject, claim, evidence, confidence | append-only，写错只能再写一条更正 |
-| 30 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
-| 31 | `plan_update` | plan_id, status | draft→active→triggered→executed，或置 invalidated/expired |
-| 32 | `watch_create` | code, note, source=agent | 盯盘：条件满足时被唤醒，与 wake_schedule 分工 |
-| 33 | `watch_cancel` | code, source=agent | 按代码取消，幂等 |
+| 24 | `candidate_list` | trade_date?, role? | 龙头候选池（按 score 降序）。`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察；`trade_date` 缺省=最近一个已打分的交易日。返回 trade_date/role/count/items[]（code/name/score/role/dims/reasons） |
+| 25 | `candidate_get` | code, trade_date? | 单只候选的完整打分（七维明细 + 理由）。404 表示**该日没进候选池**（不是股票不存在） |
+| 26 | `desk_get` | — | 工作台：thesis/watchlist/open_questions/constraints |
+| 27 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
+| 28 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |
+| 29 | `agenda_done` | agenda_id, result_note_id? | 收尾一件惦记的事：pending/due → done。执行完就调，否则一直挂未结议程并占记忆快照；重复调用幂等（`changed=false`，不覆盖原结论） |
+| 30 | `note_add` | subject, claim, evidence, confidence | append-only，写错只能再写一条更正 |
+| 31 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
+| 32 | `plan_update` | plan_id, status | draft→active→triggered→executed，或置 invalidated/expired |
+| 33 | `watch_create` | code, note, source=agent | 盯盘：条件满足时被唤醒，与 wake_schedule 分工 |
+| 34 | `watch_cancel` | code, source=agent | 按代码取消，幂等 |
 
 参数边界：
 - `candidate_list.trade_date` 省略取最近一个**已打分**交易日（打分盘后跑）；空 items 表示该日还没打分，不是没股票。
@@ -111,10 +111,10 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 34 | `watchlist_get` | source? | 我的自选池（source=agent 自己建 / user owner 建）；配套 watch_create/watch_cancel |
-| 35 | `plan_list` | status?, limit=50 | 我的计划列表；status 省略=全部，limit 1–200 |
-| 36 | `note_list` | subject?, limit=50 | 我的笔记（append-only，时间倒序）；limit 1–200 |
-| 37 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不返回 done/dropped，给 status 时精确筛（忽略 include_closed） |
+| 35 | `watchlist_get` | source? | 我的自选池（source=agent 自己建 / user owner 建）；配套 watch_create/watch_cancel |
+| 36 | `plan_list` | status?, limit=50 | 我的计划列表；status 省略=全部，limit 1–200 |
+| 37 | `note_list` | subject?, limit=50 | 我的笔记（append-only，时间倒序）；limit 1–200 |
+| 38 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不返回 done/dropped，给 status 时精确筛（忽略 include_closed） |
 
 参数边界：
 - 四个工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
@@ -127,12 +127,12 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 38 | `wake_schedule` | due_at, reason, kind=plan | 同 agent+reason+due_at 幂等 |
-| 39 | `wake_done` | session_id, outcome, summary, next_at? | 每轮必须调；不调 30 分钟后记 timeout |
-| 40 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
-| 41 | `event_list` | types?, subject_id?, limit=20 | 读最近事件（倒序，上限 100） |
-| 42 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
-| 43 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
+| 39 | `wake_schedule` | due_at, reason, kind=plan | 同 agent+reason+due_at 幂等 |
+| 40 | `wake_done` | session_id, outcome, summary, next_at? | 每轮必须调；不调 30 分钟后记 timeout |
+| 41 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
+| 42 | `event_list` | types?, subject_id?, limit=20 | 读最近事件（倒序，上限 100） |
+| 43 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
+| 44 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
 
 参数边界：
 - `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。
@@ -144,29 +144,29 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 44 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate） |
-| 45 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
-| 46 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
-| 47 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
-| 48 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
-| 49 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
-| 50 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖 |
-| 51 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
-| 52 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；先看 mandate 再决定自己能不能这么做 |
-| 53 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / shared / agent_id；他人的私有角色 404 |
-| 54 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单；tags 只做展示分类 |
-| 55 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目 + 别人分享出来的条目** |
-| 56 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
-| 57 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>` |
-| 58 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
-| 59 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
-| 60 | `role_share` | name, shared | 把自己的角色分享给所有人用（`shared=true`）/ 撤回分享（`false`）；**分享只放宽可见，不改权限**——别人能看能用，仍然只有你能改；预设角色 422 `strategy.share.not_private`；幂等（返回 `changed`） |
-| 61 | `playbook_update` | key, template?, description?, name?, status? | 更新**自己生成**的打法，version 自增；`template` 给了就整段替换（至少 mode/sizing_pct/stop_loss_pct）；预设/他人打法只有管理员能改（403） |
-| 62 | `playbook_delete` | key | 删除**自己生成**的打法；**预设打法删不掉**（409 `playbook.preset_protected`，只能改或把 status 置 draft） |
-| 63 | `playbook_share` | key, shared | 把自己的打法分享给所有人用 / 撤回分享；口径与 `role_share` 一致（可改权限不随分享外放） |
-| 64 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；分配/转出前先看 |
-| 65 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；池不够或单账户超 100w 拒绝 |
-| 66 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出） |
+| 45 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate） |
+| 46 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
+| 47 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
+| 48 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
+| 49 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
+| 50 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
+| 51 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖 |
+| 52 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
+| 53 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；先看 mandate 再决定自己能不能这么做 |
+| 54 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / shared / agent_id；他人的私有角色 404 |
+| 55 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单；tags 只做展示分类 |
+| 56 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目 + 别人分享出来的条目** |
+| 57 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
+| 58 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>` |
+| 59 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
+| 60 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
+| 61 | `role_share` | name, shared | 把自己的角色分享给所有人用（`shared=true`）/ 撤回分享（`false`）；**分享只放宽可见，不改权限**——别人能看能用，仍然只有你能改；预设角色 422 `strategy.share.not_private`；幂等（返回 `changed`） |
+| 62 | `playbook_update` | key, template?, description?, name?, status? | 更新**自己生成**的打法，version 自增；`template` 给了就整段替换（至少 mode/sizing_pct/stop_loss_pct）；预设/他人打法只有管理员能改（403） |
+| 63 | `playbook_delete` | key | 删除**自己生成**的打法；**预设打法删不掉**（409 `playbook.preset_protected`，只能改或把 status 置 draft） |
+| 64 | `playbook_share` | key, shared | 把自己的打法分享给所有人用 / 撤回分享；口径与 `role_share` 一致（可改权限不随分享外放） |
+| 65 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；分配/转出前先看 |
+| 66 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；池不够或单账户超 100w 拒绝 |
+| 67 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出） |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 

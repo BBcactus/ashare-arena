@@ -26,7 +26,13 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
-BASE_URL = os.environ.get("ARENA_BASE_URL", "http://127.0.0.1:8700").rstrip("/")
+from app.core.config import settings
+
+BASE_URL = (
+    os.environ.get("ARENA_BASE_URL")
+    or settings.public_base_url
+    or "http://127.0.0.1:8700"
+).rstrip("/")
 API_KEY = os.environ.get("ARENA_API_KEY", "").strip()
 #: listener 唤起时注入的会话号；后端据此判当次授权（held 不能开新仓）
 SESSION_ID = os.environ.get("ARENA_SESSION", "").strip()

@@ -65,6 +65,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
+from app.shared.kernel.base_url import public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
@@ -558,8 +559,8 @@ async def delete_my_agent(user: UserDep, agent_id: int):
 
 
 def _base_url(request: Request) -> str:
-    """对外可达的 base（`install.md` / MCP 配置里要用它，不能写死 localhost）。"""
-    return str(request.base_url).rstrip("/")
+    """对外可达的 base（`install.md` / MCP 配置 / 技能包里的地址都用它）。"""
+    return public_base(request)
 
 
 async def _owned_agent(session, user, agent_id: int) -> Agent:

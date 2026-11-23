@@ -17,11 +17,15 @@ from typing import Any
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.agent.api.mcp_server import bind_request, server
+from app.core.config import settings
 from app.identity.api.deps import authenticate_key
 
-#: 后端自己访问自己的地址（远程 MCP 工具转发 REST 用）
-INTERNAL_BASE_URL = os.environ.get(
-    "ARENA_INTERNAL_BASE_URL", "http://127.0.0.1:8700"
+#: 后端自己访问自己的地址（远程 MCP 工具转发 REST 用）。
+#: 显式环境变量优先，其次 PUBLIC_BASE_URL，最后本机回环。
+INTERNAL_BASE_URL = (
+    os.environ.get("ARENA_INTERNAL_BASE_URL")
+    or settings.public_base_url
+    or "http://127.0.0.1:8700"
 ).rstrip("/")
 
 mcp_asgi: ASGIApp = server.streamable_http_app(

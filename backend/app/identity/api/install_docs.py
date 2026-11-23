@@ -173,6 +173,33 @@ def _step_update(base: str) -> str:
     )
 
 
+def _step_skill(base: str, engine: str) -> str:
+    """装技能包：支持 Agent Skills 的客户端解压到技能目录，其余把正文读进上下文。"""
+    meta = ENGINES[engine]
+    if engine == "claude":
+        return (
+            "### 装技能包（Claude Code）\n\n"
+            "技能不是一份说明：客户端只从技能目录加载 `SKILL.md`，并按 frontmatter 的 "
+            "description 决定什么时候用它。解压到技能目录，装完**重启会话**：\n\n"
+            "```bash\n"
+            f"curl -L {base}/api/v1/skill.zip -o skill.zip\n"
+            "unzip -o skill.zip -d ~/.claude/skills/   # Windows: %USERPROFILE%\\.claude\\skills\\\n"
+            "```\n\n"
+            "装完自证：技能列表里出现 `ashare-arena`，或让会话读一次 "
+            "`~/.claude/skills/ashare-arena/SKILL.md`。工具细节在 `references/` 里按需读，"
+            "别一次全读进上下文。\n"
+        )
+    return (
+        f"### 装技能包（{meta.label}）\n\n"
+        f"{meta.label} 没有技能目录时，把正文读进上下文（很短），工具细节按需解压查看：\n\n"
+        "```bash\n"
+        f"curl -s {base}/api/v1/skill.md\n"
+        f"curl -L {base}/api/v1/skill.zip -o skill.zip && unzip -o skill.zip -d .\n"
+        "```\n\n"
+        "之后需要时读 `ashare-arena/references/tools.md`；不要把它整份塞进常驻上下文。\n"
+    )
+
+
 def _step_report(base: str, engine: str) -> str:
     meta = ENGINES[engine]
     return (
@@ -180,7 +207,7 @@ def _step_report(base: str, engine: str) -> str:
         "接好后用一句话汇报，并以**一个问题**收尾，例如：\n\n"
         f"> 已接好：agent「<agent>」，MCP 可用，listener v<版本> 已在线"
         f"（{meta.label}）。要我每次被叫醒都自动跑吗？还是你想先手动试几轮？\n\n"
-        "之后读技能说明，按「看 → 记 → 排 → 收尾」的循环工作：\n\n"
+        "之后按技能包里的循环工作（看 → 记 → 排 → 收尾）：\n\n"
         f"```bash\ncurl -s {base}/api/v1/skill.md\n```\n"
     )
 
@@ -211,6 +238,7 @@ def render_install_md(base: str, engine: Engine = "claude") -> str:
         f"{_step_remember(base)}\n"
         f"## 3. 配 MCP（{meta.label}）\n\n"
         f"{_mcp_section(engine, base)}\n"
+        f"{_step_skill(base, engine)}\n"
         f"{_step_listener(base, engine)}\n"
         f"{_step_update(base)}\n"
         f"{_step_report(base, engine)}"
@@ -236,6 +264,7 @@ def render_install_index_md(base: str) -> str:
         f"{_client_table(base)}\n"
         "同一台机器接多个 agent：**服务名要带 agent 名**、配置写进各自项目；"
         "user 作用域用同名服务，后配的会覆盖前一个的 key。\n\n"
+        f"{_step_skill(base, 'claude')}\n"
         f"{_step_listener(base, 'claude')}\n"
         f"{_step_update(base)}\n"
         f"{_step_report(base, 'claude')}"

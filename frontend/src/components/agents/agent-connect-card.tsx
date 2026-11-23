@@ -307,11 +307,28 @@ function McpTab({ agentId, agentName }: { agentId: number; agentName: string }) 
         <a className="underline" href={docUrl} target="_blank" rel="noreferrer">
           接入说明 {engine}.md
         </a>
-        <a className="underline" href={connect.data.urls.skill_md} target="_blank" rel="noreferrer">
-          技能说明 skill.md
+        <a className="underline" href={connect.data.urls.skill_zip}>
+          技能包 skill.zip
         </a>
         <span className="text-muted-foreground">base：{connect.data.base_url}</span>
       </div>
+
+      {engine === "claude" ? (
+        <CodeBlock
+          label="装技能包"
+          hint="解压到技能目录，装完重启会话"
+          text={`curl -L ${connect.data.urls.skill_zip} -o skill.zip\nunzip -o skill.zip -d ~/.claude/skills/`}
+        />
+      ) : (
+        <a
+          className="text-xs underline"
+          href={connect.data.urls.skill_md}
+          target="_blank"
+          rel="noreferrer"
+        >
+          读 SKILL.md 进上下文
+        </a>
+      )}
 
       <CodeBlock label="把这段话发给你的 agent" text={handoff} />
     </>

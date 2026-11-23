@@ -22,6 +22,7 @@ __all__ = [
     "EXCHANGE_PATH",
     "INSTALL_PATH",
     "SKILL_PATH",
+    "SKILL_ZIP_PATH",
     "connect_info",
     "mcp_config",
     "onboarding_prompt",
@@ -29,6 +30,7 @@ __all__ = [
 
 INSTALL_PATH = "/api/v1/install.md"
 SKILL_PATH = "/api/v1/skill.md"
+SKILL_ZIP_PATH = "/api/v1/skill.zip"
 EXCHANGE_PATH = "/api/v1/pairing/exchange"
 
 
@@ -56,6 +58,7 @@ def connect_info(agent: Agent, base_url: str) -> dict[str, object]:
         "urls": {
             "install_md": f"{base}{INSTALL_PATH}",
             "skill_md": f"{base}{SKILL_PATH}",
+            "skill_zip": f"{base}{SKILL_ZIP_PATH}",
             "stream": f"{base}/api/v1/agent/events/stream?agent_id={agent.id}",
             # 按客户端拆的文档：前端切客户端时直接指过去，别在前端拼 URL
             "per_client": {
@@ -101,5 +104,6 @@ def onboarding_prompt(agent: Agent, base_url: str, *, code: str | None = None) -
         + f'   {{"type":"http","url":"{base}/mcp","headers":{{"Authorization":"Bearer <apikey>"}}}}\n'
         + "4. 接上 MCP 后第一步调 `agent_whoami`，确认返回的 agent_id/name 是本机这个 agent，"
         "再接账户；对不上说明配置用错了别人的 key，停下来找 owner。\n"
-        + f"5. 读技能说明，然后按「看 → 记 → 排 → 收尾」的循环工作：{base}{SKILL_PATH}\n"
+        + f"5. 读技能说明，然后按「看 → 记 → 排 → 收尾」的循环工作：{base}{SKILL_PATH}；"
+        f"技能包（含全部工具说明）在 {base}{SKILL_ZIP_PATH}\n"
     )

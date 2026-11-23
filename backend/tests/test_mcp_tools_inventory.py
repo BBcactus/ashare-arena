@@ -1,20 +1,26 @@
-"""MCP 工具清单一致性：代码 ↔ 文档 ↔ SKILL.md 三方对齐（漂了就挂测试）。
+"""MCP 工具清单一致性：代码 ↔ 文档 ↔ 技能包三方对齐（漂了就挂测试）。
 
 工具「能拿到 200」在本仓库没有 DB 集成测试环境（tests 全是不碰库的单测），所以分两层守：
 1. 每个新工具封装的 `(method, path)` 必须在 app 的 OpenAPI 里注册——写错路径/漏挂路由会 404，这里先挂；
 2. 用 stub 的 `_request` 把工具调一遍，断言参数被正确透传、返回仍是 `{fact,gap,evidence,as_of}`。
 真正的「200 + 真实数据」由门禁里的端到端链路兜底，不在单测里假装。
+
+工具清单已从 SKILL.md 挪进技能包的 `references/tools.md`（SKILL.md 太贵，每次加载都进上下文），
+所以「代码 ↔ 清单」这一层对着包里的文件守。
 """
 
 from __future__ import annotations
 
+import io
 import re
+import zipfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from app.agent.api import mcp_server
+from app.identity.application.skill_package import build_skill_zip
 
 BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
@@ -273,33 +279,40 @@ async def test_agenda_list_status_passthrough(calls: _Recorder) -> None:
     assert calls.calls[-1]["params"] == {"status": "due", "limit": 50}
 
 
-# --------------------------------------------------- SKILL.md（agent 接入读本）
+# --------------------------------------------------- 技能包里的工具清单
 
 
 def _skill_text() -> str:
     return SKILL_PATH.read_text(encoding="utf-8")
 
 
-def _skill_tool_section() -> str:
-    text = _skill_text()
-    start = text.index("## 工具清单")
-    end = text.index("\n## ", start + 1)
-    return text[start:end]
+def _skill_tools_text() -> str:
+    blob = build_skill_zip()
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        return archive.read("ashare-arena/references/tools.md").decode("utf-8")
+
+
+def _listed_tools() -> tuple[list[str], list[int]]:
+    """`docs/mcp-tools.md` 的工具表：编号 + 工具名 + 参数 + 说明。"""
+    rows = re.findall(r"^\| *(\d+) *\| *`([a-z][a-z0-9_]*)`", _skill_tools_text(), re.MULTILINE)
+    return [name for _, name in rows], [int(number) for number, _ in rows]
 
 
 async def test_skill_lists_exactly_the_registered_tools() -> None:
     """清单里写的每个名字都必须真的注册了，且注册的每个都有写进清单（防再次漂成 32）。"""
     names = set(await _tool_names())
-    listed = set(re.findall(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`", _skill_tool_section()))
+    listed = set(_listed_tools()[0])
     assert listed - names == set(), f"清单里有不存在的工具：{sorted(listed - names)}"
     assert names - listed == set(), f"注册了但清单没写：{sorted(names - listed)}"
     assert len(listed) == len(names)
 
 
-async def test_skill_header_count_matches_registry() -> None:
-    match = re.search(r"## 工具清单（(\d+)）", _skill_text())
-    assert match is not None
-    assert int(match.group(1)) == len(await _tool_names())
+async def test_skill_tools_reference_numbering_matches_registry() -> None:
+    """工具表编号必须是连续 1..67：漏行/重号会让 agent 数错工具。"""
+    names, numbers = _listed_tools()
+    assert len(names) == len(await _tool_names())
+    assert len(names) == EXPECTED_TOOL_COUNT
+    assert set(numbers) == set(range(1, EXPECTED_TOOL_COUNT + 1))
 
 
 def test_skill_has_scenario_cheatsheet() -> None:
