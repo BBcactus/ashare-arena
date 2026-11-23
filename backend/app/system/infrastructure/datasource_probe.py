@@ -18,7 +18,7 @@ import time
 from datetime import date
 from typing import Any, Protocol
 
-from app.shared.kernel.errors import DomainError
+from app.shared.kernel.errors import DataUnavailable, DomainError
 from app.shared.kernel.time import now_cn
 from app.system.domain.datasource import EndpointSpec, ProbeOutcome
 
@@ -174,6 +174,20 @@ class MarketDatasourceProber:
     async def _probe_lhb(self, market: MarketProbeTarget, today: date) -> str:
         rows = await market.eastmoney.get_dragon_tiger(today)
         return f"{today} 龙虎榜 {_count(rows)} 条（16:00 后才公布）"
+
+    async def _probe_overseas(self, market: MarketProbeTarget, today: date) -> str:
+        bars = await market.eastmoney.get_overseas_kline("100.NDX", count=5)
+        return f"纳指日线 {_count(bars)} 根（日线日期是美股当地交易日）"
+
+    async def _probe_margin(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.eastmoney.get_margin_trades(days=5)
+        if not rows:
+            raise DataUnavailable("东财两融汇总未返回任何行")
+        latest = max(rows, key=lambda item: item.trade_date)
+        return (
+            f"两融最新 {latest.trade_date}：融资余额 {latest.margin_finance}"
+            "（单位元，T+1 发布）"
+        )
 
     async def _probe_snapshot(self, market: MarketProbeTarget, today: date) -> str:
         """行情快照 = tick（东财）+ 五档（腾讯），两边都要通。"""

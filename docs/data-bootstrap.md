@@ -90,6 +90,7 @@ python -m scripts.bootstrap_history --years 3 --throttle 1.2
 | `kline_daily` | ✅ 本项目自己采（本文） |
 | `zt_pool` / `zb_pool` / `dt_pool` / `lhb_*` / `sector_daily` / `index_kline` … | ✅ `sync_marketdata.py` 对应 `--what` |
 | `auction_daily` / `margin_north_daily` / `market_intraday` / `news` | ❌ 时点快照，上游不提供历史，缺就写 gap |
+| `pool_flow` / `overseas_kline` | ⚠️ 有日更生产者（`pool-flow` / `overseas`，见 `docs/collection-schedule.md`），但**不做历史回补**：`overseas` 每次带近 520 根可自愈近期缺口，`pool-flow` 只能按「已落库的池子×成分×资金流」重算当日 |
 | `securities` | ❌ 无采集入口，需人工导入 |
 
 ## 7. 单位与口径速查

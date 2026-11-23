@@ -34,7 +34,20 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |
 | 16:00 | `members` 板块成分股 | `sector_member` |
 | 16:10 | `lhb` 龙虎榜 + 席位 + 派生统计 | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
+| 16:15 | `pool-flow` 池内资金流（读同日已落库的池子/成分/资金流聚合，不打上游） | `pool_flow` |
+| 16:20 | `overseas` 外盘指数日线（9 条，按 `(secid, us_date)` 幂等） | `overseas_kline` |
+| 16:25 | `margin` 两融余额（东财 datacenter 最新一行，T+1 发布；排在 16:30 新鲜度守卫之前） | `margin_north_daily` |
 | 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
+| 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
+
+> **item 115（2026-11-23）**：上表 `pool-flow` / `overseas` / `margin` / `intraday-snapshot` 是这次补上来的日更生产者。
+> 此前这四张表只有 11-19 的一次性 bootstrap 写入，没有任何任务续写，于是「表存在、数据停在 11-19」。四张表的
+> 新鲜度与可修性同时接进了「数据健康」看板：`pool_flow` 走 `pool-flow` 重算（可按日指定），`overseas_kline` 走
+> `overseas` 重拉，`margin_north_daily` / `market_intraday` 仍登记为不可回补（上游不提供历史，见 `docs/data-bootstrap.md`）。
+>
+> **为什么 `margin` 放 16:25 而不是与 `data-freshness` 同点 16:30**：后者是只读守卫，会读 `margin_north_daily` 判新鲜度。
+> 让 `margin` 先写完、守卫再读，守卫的结论反映一次已完成的写入；若同点触发，两者执行顺序由调度器堆序决定（不确定），
+> 守卫可能在 `margin` 落库前就判它滞后。16:25 与 16:20 的 `overseas` 错开 5 分钟，单次 HTTP 足够跑完。
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（dev 演示：启动即跑全部任务，仍按交易日每天一次）。
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。
@@ -63,6 +76,12 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 理由（2026-11-23 事故）：`SyncIndexKline(container.kline_port)` 的「同步」变成了「从本库 `index_kline` 读旧 K 线 → 再 upsert 写回本库」。库永远学不到新交易日，任务一直 `ok` 但 `result.end` 停在三天前，指数盘后一直显示旧点位。凡是「把读优先包装交给写库用例」都会自举：读到的就是自己要写的那份数据。
 
 盘后读库优先只属于**读接口**（`Get*` 用例），因为它们要的是「当前能拿到的最新事实」，不是「把上游数据搬进库」。
+
+**唯一例外：`pool-flow`（`app/marketdata/application/sync_daily_tables.py` 的 `SyncPoolFlow`）。**
+它的定位是「聚合表」，不是「采集表」——输入是同一交易日本库已落库的四张表（三池 15:05 / 个股资金流 15:20 /
+板块资金流 15:40 / 板块成分 16:00），输出是板块 × 池子的净流入汇总。重新打一遍上游要 590 个板块 × 90 天，
+还会把不同时点拉到的事实混进同一天。它不违反上面那条铁律的本意：铁律禁止的是「用读优先包装把要写的数据读回来」
+（自举），而 `pool-flow` 写的是**另一张**表，且有明确的同交易日依赖顺序。
 
 ### 日线回补的预算与续跑（`kline-daily`）
 
@@ -158,6 +177,9 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 24×7（每 20 分钟） | 资讯 | `news-collect`（同花顺 7×24） | 全天采，盘前/盘后公告同样影响决策；不翻页必须定时抓 |
 | 15:05 后 | 涨停池（最终版） | 东财 | 15:05 才给当日完整名单 |
 | 16:00 后 | 龙虎榜 | 东财/交易所 | 16:00 后公布 |
+| 16:15 | 池内资金流 | 本库同日四张表聚合（`pool-flow`） | 依赖 15:05 三池 + 15:20 个股资金流 + 15:40 板块资金流 + 16:00 成分 |
+| 16:20 | 外盘 9 条指数日线 | 东财 push2his（`overseas`） | 日线日期是美股当地交易日 `us_date`，A 股收盘后即可取最近一根已收盘日线 |
+| 16:25 | 两融余额 | 东财 datacenter `RPTA_RZRQ_LSHJ`（`margin`） | **T+1 发布**：取到的最新一行是上一交易日；排在 16:30 新鲜度守卫前，北向净买入 2024-08 起停发 |
 | 每日 | 日线回补 | 东财 | 每日一次 |
 | 每日 | 交易日历 | market_clock | 以 index_kline 最大日期为准 |
 

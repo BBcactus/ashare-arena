@@ -217,6 +217,10 @@ volume          bigint
 amount          Decimal(18,2)
 ingested_at     timestamptz
 ```
+> 口径：日线按上市地本地交易日（`us_date`），涨跌幅由相邻收盘自算（不信上游 f58）。
+> **生产者（2026-11-23 起）**：`overseas` 日更任务，16:20 重拉 9 条指数近 520 根日线，
+> 按 `(secid, us_date)` upsert。新鲜度判定容一天滞后（美股交易日与 A 股不同步）。
+> 每次跑都带 520 根，所以空表首次上线由它自愈，但历史缺口**不**做定向回补。
 
 ### kline_minute（5 分钟线，只采重点股）
 ```
@@ -243,6 +247,10 @@ payload         jsonb         -- 其余日内指标（首板数/连板梯队…�
 ingested_at     timestamptz
 ```
 > 首页情绪曲线的数据源。盘中实时算、不落日线，收盘后由 `emotion_daily` 定稿。
+>
+> **生产者（2026-11-23 起）**：`intraday-snapshot` 周期任务（180 秒，配置项 `collection.market_intraday.interval_seconds`），
+> 只在连续竞价时段落库（`is_continuous_trading`），`captured_at` 按分钟取整 —— 同一分钟内重跑撞同一主键走 upsert，
+> 不会写出两行同样的事实。三个池子任一拿不到时该列为 NULL 且 `payload.gaps` 记录原因，不写 0。
 
 ### seal_snapshot（封单快照，4 个时点）
 ```
@@ -326,6 +334,13 @@ share_pct       Decimal(7,4)
 ingested_at     timestamptz
 ```
 > 口径对齐 `pool_flow`（涨停池内的板块资金），不是全市场板块资金流；全市场口径见 `sector_flow_daily`。
+>
+> **生产者（2026-11-23 起）**：`pool-flow` 日更任务，`app/marketdata/application/sync_daily_tables.py` 的
+> `SyncPoolFlow`。它是**聚合**不是采集：`main_net` 取同交易日 `sector_flow_daily` 的板块主力净流入，
+> `zt_main_net` 取同交易日 `stock_flow` 里落在该板块且在该池中的股票净流入合计，`share_pct` 是两者之比
+> （ratio 四位小数，分母为 0 或超出 `Decimal(7,4)` 容量时留 NULL）。一只票同属多个概念板块会命中多行，
+> 因此行数远多于池子家数。写入是「按日先删后插」，同一天重跑不会留残行。
+> 历史行（11-19 及之前）来自已删除的 `scripts/import_from_longtou.py`，口径未留下记录，可能与上述不同。
 
 ### stock_flow（个股资金流）
 ```
@@ -362,6 +377,12 @@ north_quota_balance Decimal(18,2)
 ingested_at         timestamptz
 ```
 > 北向逐股数据 2024-08 起停止披露，只能拿到总量；两融是 T+1 盘后口径。
+>
+> **生产者（2026-11-23 起）**：`margin` 日更任务，16:25（排在 16:30 新鲜度守卫之前）从东财 datacenter `RPTA_RZRQ_LSHJ` 取**最新一行**
+> upsert（按 `trade_date` 幂等，只补最新、不做历史回补）。实测上游只提供三列：`RZYE` 融资余额、`RQYE` 融券余额、
+> `RZRQYE` 两融余额，单位**元**；`north_deal_amount` / `north_quota_balance` 上游恒 null（北向净买入 2024-08 停发、
+> 额度上限取消后不再披露），`margin_stock_count` 不在该报表内 —— 这三列按 NULL 落库并在 `fact.gap_fields` 说明，
+> **不写 0**。新鲜度判定容一天滞后（`TableSpec.allowed_lag_days=1`），因为 T+1 发布本身就会比最近交易日慢一天。
 
 ### lhb_record / lhb_seat / lhb_org（龙虎榜原始三表）
 

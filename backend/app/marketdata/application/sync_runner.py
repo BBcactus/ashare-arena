@@ -27,9 +27,11 @@ from app.marketdata.application.sync import (
     SyncSprintPool,
     SyncZtReasons,
 )
+from app.marketdata.application.sync_daily_tables import SyncMarginNorth, SyncPoolFlow
 from app.marketdata.application.sync_extras import (
     SyncEmotion,
     SyncMinuteBars,
+    SyncOverseasKline,
     SyncSealSnapshot,
     SyncStockFlows,
     SyncStockThemes,
@@ -52,6 +54,9 @@ ALL_WHAT = (
     "sprint",
 )
 EXTRA_WHAT = ("flows", "themes", "minute", "seal")
+#: 四张「此前没有日更生产者」的表（item 115）。`overseas` 是 9 条外盘指数、
+#: `margin` 只取上游最新一行、`pool-flow` 从同交易日已落库的四张表派生，都不需要股票池。
+DAILY_TABLE_WHAT = ("overseas", "margin", "pool-flow")
 #: 个股日线（全市场逐只，5900 只十几分钟到一两个小时），默认不跑，要显式指定。
 #: 不放进 EXTRA_WHAT：那批按「池子并集」取股票，日线要的是全市场。
 KLINE_WHAT = ("kline",)
@@ -181,6 +186,24 @@ async def run_sync(
                 "members",
                 await SyncSectorMembers(container.eastmoney, repo).execute(board_codes=boards),
             ))
+        if "overseas" in what:
+            # 外盘 9 条指数：近 520 根日线 upsert，重跑只更新（幂等由 (secid, us_date) 主键保证）
+            tasks.append(
+                ("overseas", await SyncOverseasKline(container.eastmoney, repo).execute())
+            )
+        if "margin" in what:
+            tasks.append(
+                (
+                    "margin",
+                    await SyncMarginNorth(
+                        container.eastmoney, repo, container.calendar
+                    ).execute(trade_date=trade_date),
+                )
+            )
+        if "pool-flow" in what:
+            tasks.append(
+                ("pool-flow", await SyncPoolFlow(repo).execute(trade_date=trade_date))
+            )
         if "index" in what:
             for index in indexes:
                 result = await SyncIndexKline(container.source_kline_port, repo).execute(index)

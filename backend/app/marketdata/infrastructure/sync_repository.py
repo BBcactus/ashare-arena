@@ -406,6 +406,47 @@ class SqlSyncRepository:
         result = await self._session.execute(stmt)
         return {row[0]: row[1] for row in result.all()}
 
+    # -------------------------------------------------- 池内资金流的同日读侧
+    # `pool_flow` 是从**同一交易日**已落库的四张表派生的聚合表（不是从上游再拉一遍），
+    # 所以这里提供同一天的三池代码 / 板块成分 / 板块主力净额 / 个股主力净额 四个只读查询。
+    async def pool_codes(self, trade_date: date) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for kind, model in (("zt", ZtPool), ("zb", ZbPool), ("dt", DtPool)):
+            rows = await self._session.execute(
+                select(model.code).where(model.trade_date == trade_date)
+            )
+            out[kind] = [str(code).strip() for code in rows.scalars().all() if code]
+        return out
+
+    async def sector_members_by_board(self) -> dict[str, list[str]]:
+        rows = await self._session.execute(
+            select(SectorMember.board_code, SectorMember.code)
+        )
+        out: dict[str, list[str]] = {}
+        for board_code, code in rows.all():
+            out.setdefault(str(board_code), []).append(str(code).strip())
+        return out
+
+    async def sector_flow_on(self, trade_date: date) -> dict[str, Decimal]:
+        """该交易日每个板块的主力净流入（元）。"""
+        rows = await self._session.execute(
+            select(SectorFlowDaily.board_code, SectorFlowDaily.main_net).where(
+                SectorFlowDaily.trade_date == trade_date,
+                SectorFlowDaily.main_net.is_not(None),
+            )
+        )
+        return {str(code): value for code, value in rows.all() if value is not None}
+
+    async def stock_flow_on(self, trade_date: date) -> dict[str, Decimal]:
+        """该交易日每只股票的主力净流入（元）。"""
+        rows = await self._session.execute(
+            select(StockFlow.code, StockFlow.main_net).where(
+                StockFlow.trade_date == trade_date,
+                StockFlow.main_net.is_not(None),
+            )
+        )
+        return {str(code): value for code, value in rows.all() if value is not None}
+
     async def replace_lhb(
         self,
         trade_date,

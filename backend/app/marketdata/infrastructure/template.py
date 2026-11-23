@@ -409,6 +409,26 @@ class TemplateAdapter:
         """重算当日题材聚合。返回写入行数。"""
         raise _todo("rebuild_theme_daily")
 
+    async def upsert_market_intraday(self, row, *, ingested_at: datetime) -> int:
+        """写一行盘中情绪快照。返回写入行数；按 (trade_date, captured_at) 幂等。"""
+        raise _todo("upsert_market_intraday")
+
+    async def upsert_margin_north(self, row, *, ingested_at: datetime) -> int:
+        """写一行两融/北向日表。返回写入行数；按 trade_date 幂等。"""
+        raise _todo("upsert_margin_north")
+
+    async def replace_pool_flow(
+        self, trade_date: date, rows: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """整体替换某日池内资金流。返回写入行数；先删后插，同日重跑不留残行。"""
+        raise _todo("replace_pool_flow")
+
+    async def upsert_overseas_kline(
+        self, secid: str, bars: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """写一条外盘指数的日线。返回写入行数；按 (secid, us_date) 幂等。"""
+        raise _todo("upsert_overseas_kline")
+
     async def commit(self) -> None:
         """提交当前事务。仓储实现里必须真正提交，不要依赖调用方。"""
         raise _todo("commit")
