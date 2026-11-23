@@ -1,10 +1,14 @@
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 import { cn } from "@/lib/utils";
 
 /**
  * 统一的 markdown 渲染（`frontend/CLAUDE.md` §Markdown）。
  * agent 的对话回复 / note / 复盘 / 研究产出一律经此组件，不在业务组件里各写一套。
+ *
+ * 必须挂 `remark-gfm`：agent 的复盘与研究产出大量使用表格与任务列表，
+ * 没有 gfm 时管道表格会以原始文本 `| a | b |` 显示。
  */
 export function Markdown({
   children,
@@ -29,13 +33,34 @@ export function Markdown({
         "[&_p]:my-1.5",
         "[&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-md [&_pre]:bg-muted [&_pre]:p-3 [&_pre_code]:bg-transparent [&_pre_code]:p-0",
         "[&_strong]:font-semibold",
-        "[&_table]:my-2 [&_table]:w-full [&_td]:border-b [&_td]:px-2 [&_td]:py-1 [&_th]:border-b [&_th]:px-2 [&_th]:py-1 [&_th]:text-left",
         "[&_ul]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5",
         "[&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+        // GFM 任务列表：去掉 ul 的圆点，让 checkbox 顶到行首
+        "[&_li.task-list-item]:list-none [&_input[type=checkbox]]:mr-1.5 [&_input[type=checkbox]]:align-middle",
         className
       )}
     >
-      <ReactMarkdown>{children}</ReactMarkdown>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          // 表格外包一层横向滚动容器：气泡宽度有限，宽表格要能滚不能撑破布局
+          table: ({ children: tableChildren }) => (
+            <div className="my-2 w-full overflow-x-auto rounded-md border">
+              <table className="w-full border-collapse text-xs">{tableChildren}</table>
+            </div>
+          ),
+          th: ({ children: cellChildren }) => (
+            <th className="border-b bg-muted/60 px-2 py-1 text-left font-medium whitespace-nowrap">
+              {cellChildren}
+            </th>
+          ),
+          td: ({ children: cellChildren }) => (
+            <td className="border-b px-2 py-1 align-top last:border-r-0">{cellChildren}</td>
+          ),
+        }}
+      >
+        {children}
+      </ReactMarkdown>
     </div>
   );
 }
