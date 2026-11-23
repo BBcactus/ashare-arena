@@ -215,6 +215,40 @@ class SqlTaskRunRecorder:
             logger.exception("回收孤儿 task_run 失败（不影响启动）")
             return 0
 
+    async def successful_results_since(
+        self, *, since: datetime
+    ) -> dict[str, Any] | None:
+        """`since` 之后每个任务最近一次 ok 的 result（启动补跑去重用）。
+
+        PostgreSQL 的 `DISTINCT ON (task_name)` 直接取每组按 `started_at` 排序的第一行，
+        不用把当天全部成功记录读进内存再挑。读失败返回 None（调用方不能把它当成
+        「今天没跑过」，否则会回到重启全量采集）。
+        """
+        try:
+            async with self._scope() as session:
+                rows = (
+                    await session.execute(
+                        select(TaskRunRow.task_name, TaskRunRow.result)
+                        .where(
+                            TaskRunRow.status == RUN_OK,
+                            TaskRunRow.started_at >= since,
+                        )
+                        .distinct(TaskRunRow.task_name)
+                        .order_by(
+                            TaskRunRow.task_name,
+                            TaskRunRow.started_at.desc(),
+                            TaskRunRow.id.desc(),
+                        )
+                    )
+                ).all()
+            return {name: result for name, result in rows}
+        except Exception:
+            logger.exception(
+                "读取 %s 之后的 task_run 成功记录失败（启动补跑暂停，等下一轮重试）",
+                since.isoformat(),
+            )
+            return None
+
 
 class SqlTaskRunStore:
     """读执行历史：按任务筛选 + 服务端分页（`started_at desc`）。"""

@@ -52,3 +52,16 @@ class TaskRunWriterPort(Protocol):
         只用于进程活着时的周期兜底（任务被静默取消、没走收尾）。
         """
         ...
+
+    async def successful_results_since(
+        self, *, since: datetime
+    ) -> dict[str, Any] | None:
+        """`since` 之后每个任务**最近一次成功**的 result（task_name → result）。
+
+        调度器启动时用它恢复「今天已成功跑过」集合，避免每次重启都把当天时点已过的
+        任务重跑一遍。同一任务有多条成功记录时取 `started_at` 最新的一条。
+
+        返回 None = 读取失败（无法确认哪些任务跑过）。调用方必须按「未知」处理并
+        跳过自动补跑，不能把读取失败当成「今天什么都没跑」——那正好会触发全量采集。
+        """
+        ...

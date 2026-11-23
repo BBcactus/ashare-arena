@@ -195,6 +195,12 @@ class FakeHistory:
     async def finished(self, run_id, **kwargs) -> None:
         self.finished_calls.append({"run_id": run_id, **kwargs})
 
+    async def abandon_running(self, **kwargs: Any) -> int:
+        return 0
+
+    async def successful_results_since(self, *, since: datetime) -> dict[str, Any]:
+        return {}
+
 
 class FakeStore:
     def __init__(self, rows: list[TaskRunRecord]) -> None:
