@@ -1,0 +1,48 @@
+"""用户视角的日历（只读）：`GET /calendar?from=&to=&agent_id=`。
+
+身份只来自登录 JWT（`UserDep`）：不传 `agent_id` 就是「我的全部 agent 的并集」，
+传了就**必须先过归属检查**——别人的 agent 一律 404，不暴露它存不存在。
+
+这是聚合读：不建表、不写库、不落审计（CLAUDE.md 铁律 6 管的是写操作）。
+"""
+from __future__ import annotations
+
+from datetime import date
+from typing import Annotated
+
+from fastapi import APIRouter, Query
+
+from app.agent.application.calendar import GetCalendar
+from app.agent.infrastructure.calendar_repository import SqlCalendarRepository
+from app.identity.api.deps import UserDep
+from app.identity.application.users import GetMyAgent, ListMyAgents
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.infra.db import session_scope
+from app.shared.kernel.envelope import api_ok
+
+router = APIRouter(prefix="/api/v1", tags=["calendar"])
+
+
+@router.get("/calendar")
+async def calendar(
+    user: UserDep,
+    from_: Annotated[date, Query(alias="from", description="起始日（含），北京日期")],
+    to: Annotated[date, Query(description="结束日（含），北京日期，最多 62 天")],
+    agent_id: Annotated[
+        int | None, Query(description="只看某个 agent；不传=我的全部 agent 并集")
+    ] = None,
+) -> dict:
+    """按月取日历：每天是否交易日 + 当天条目（笔记/计划/议程/唤醒）。"""
+    async with session_scope() as session:
+        identity = SqlIdentityRepository(session)
+        if agent_id is None:
+            agent_ids = [agent.id for agent in await ListMyAgents(identity).execute(user.user.id)]
+        else:
+            # 归属检查：不是我的 agent → NotFound（404），与「不存在」同一个口径
+            await GetMyAgent(identity).execute(user.user.id, agent_id)
+            agent_ids = [agent_id]
+        result = await GetCalendar(SqlCalendarRepository(session)).execute(
+            agent_ids, start=from_, end=to
+        )
+    # 与用户侧其它读接口一致：`data` 就是 fact 本身（gaps 在 fact 里），不套一层
+    return api_ok(result.fact)

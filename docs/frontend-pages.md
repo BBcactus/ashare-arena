@@ -198,7 +198,7 @@ MinePage
 | 入口 | 子页内容 |
 |---|---|
 | **持仓** | AccountSummary（资金三态）+ PositionTable + OrderTable（submitted/partial/filled/cancelled）+ TradeTable + OrderPanel（买/卖/限价/数量/reason 必填） |
-| **日历** | 事件中枢的时间轴视图：计划 / 任务 / 盈亏 / 交易日 / 节假日 / agent 创建的唤醒事件，全部落成事件按时间轴摆（`agent-cycle-and-arena.md` 的「日历升格」） |
+| **日历** | 月视图（`/calendar`）：一天一格，落当天的日记 / 计划 / 日程（含 agent 给自己排的时间点）/ 被唤醒记录，点某天出详情；顶部可切「全部 agent / 某 agent」。agent 详情页有同一组件的「日历」tab。盈亏区显示「暂无历史盈亏（待快照表）」——历史权益快照表还没建（`api-reference.md` 的 `GET /calendar`） |
 | **任务** | AgendaTable（due_at/status）+ Plan 列表（draft/active/triggered/executed/closed）+ 系统任务 |
 | **Agent 管理** | AgentList + AgentDetail（MandatePanel 只读 / MemoryPanel desk·agenda·note / AuditTable 审计流水 / ConversationLog 对话记录） |
 | **订阅·唤醒** | SubscriptionPanel（当前 on / 预算用量概览，编辑入口跳 `/me/subscriptions`）+ 预算使用（wake/day/token 用了多少） |
