@@ -78,8 +78,10 @@ export function EditAgentDialog({
   const [playbookCreateOpen, setPlaybookCreateOpen] = useState(false);
   const mutation = useUpdateMyAgent();
 
+  // key 必须带 "active"：`["strategy","roles"]` / `["strategy","playbooks"]` 是「全部可见」的
+  // 缓存（角色表单 / 我的角色 / 我的打法用），同一个 key 挂两种 queryFn 会按谁先挂载返回不同集合。
   const roles = useQuery({
-    queryKey: ["strategy", "roles"],
+    queryKey: ["strategy", "roles", "active"],
     queryFn: () => listRoles({ status: "active" }),
     staleTime: 30_000,
   });

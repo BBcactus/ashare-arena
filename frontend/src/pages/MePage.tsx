@@ -1,5 +1,4 @@
 import {
-  BellRing,
   BookOpen,
   Bot,
   CalendarDays,
@@ -30,7 +29,6 @@ import {
 } from "@/lib/format";
 import { beijingToday } from "@/lib/time";
 import { cn } from "@/lib/utils";
-import { useAgentSubscription, useSelectedAgent } from "@/lib/user-queries";
 
 /** 一个数：标签 + 主值 + 副说明。 */
 function Stat({
@@ -139,11 +137,6 @@ export function MePage() {
     (day) => day.is_trading_day,
   ).length;
   const calendarPending = calendar.isLoading ? "—" : null;
-  const { agent } = useSelectedAgent();
-  const subscription = useAgentSubscription(agent?.agent_id ?? null);
-  const sub = subscription.data;
-  const wildcardCount =
-    sub?.on.filter((pattern) => pattern.endsWith(".*")).length ?? 0;
   const data = overview.data;
 
   if (overview.isLoading) {
@@ -320,21 +313,6 @@ export function MePage() {
                 playbookItems.filter((item) => item.can_edit).length,
               ),
             },
-          ]}
-        />
-        <EntryCard
-          to={agent ? `/me/agents/${agent.agent_id}?tab=subscription` : "/me/agents"}
-          icon={<BellRing className="size-4" />}
-          title="事件订阅"
-          stats={[
-            { label: "事件类型", value: sub ? String(sub.on.length) : "—" },
-            {
-              label: "日唤醒上限",
-              value: sub?.budget.max_wakes_per_day
-                ? String(sub.budget.max_wakes_per_day)
-                : "—",
-            },
-            { label: "通配", value: sub ? String(wildcardCount) : "—" },
           ]}
         />
       </div>

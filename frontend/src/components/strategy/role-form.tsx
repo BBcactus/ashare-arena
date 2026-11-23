@@ -210,6 +210,17 @@ export function VisibilityToggle({
   );
 }
 
+/** 打法来源标记：预设「内置」、自己「我的」、他人的公开打法「公开」；草稿单独标出来。 */
+function playbookTag(playbook: {
+  source?: string;
+  can_edit?: boolean;
+  status?: string;
+}): string {
+  if (playbook.source === "preset") return " · 内置";
+  if (playbook.status && playbook.status !== "active") return " · 草稿";
+  return playbook.can_edit ? " · 我的" : " · 公开";
+}
+
 export function RoleFields({
   form,
   setForm,
@@ -217,7 +228,13 @@ export function RoleFields({
 }: {
   form: RoleForm;
   setForm: (updater: (form: RoleForm) => RoleForm) => void;
-  playbooks: { key: string; name: string; source?: string }[];
+  playbooks: {
+    key: string;
+    name: string;
+    source?: string;
+    can_edit?: boolean;
+    status?: string;
+  }[];
 }) {
   function togglePlaybook(key: string) {
     setForm((current) => ({
@@ -285,7 +302,7 @@ export function RoleFields({
                 onClick={() => togglePlaybook(playbook.key)}
               >
                 {playbook.name}
-                {playbook.source === "preset" ? " · 内置" : ""}
+                {playbookTag(playbook)}
               </Button>
             ))}
           </div>

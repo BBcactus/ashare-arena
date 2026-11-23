@@ -100,10 +100,13 @@ export function RolesPage() {
     queryFn: () => listRoles(),
     staleTime: 30_000,
   });
-  /** 允许打法的候选：只列 active，用户可选的必须真能跑。 */
+  /**
+   * 允许打法的候选：当前用户可见的全部打法（预设 + 自己的 + 他人 public），不按
+   * status 过滤——自己新建但还没启用的草稿也要能选，列表里标「草稿」。
+   */
   const playbooks = useQuery({
-    queryKey: ["strategy", "playbooks", "active"],
-    queryFn: () => listPlaybooks({ status: "active" }),
+    queryKey: ["strategy", "playbooks"],
+    queryFn: () => listPlaybooks(),
     staleTime: 60_000,
   });
 
@@ -112,6 +115,8 @@ export function RolesPage() {
     key: item.key,
     name: item.name,
     source: item.source,
+    can_edit: item.can_edit,
+    status: item.status,
   }));
 
   function invalidate() {

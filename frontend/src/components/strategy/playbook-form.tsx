@@ -8,7 +8,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { StatusToggle, VisibilityToggle } from "@/components/strategy/role-form";
-import { Picker } from "@/components/strategy/picker";
 import type {
   StrategyPlaybook,
   StrategyPlaybookCreateBody,
@@ -18,19 +17,6 @@ import type {
 
 /** 后端 `PLAYBOOK_KEY_RE`：小写字母开头的字母/数字/下划线，2–64 字符。 */
 export const PLAYBOOK_KEY_RE = /^[a-z][a-z0-9_]{1,63}$/;
-
-/** 内置打法的 mode 中文名；未知值原样显示（自定义模板可以写别的）。 */
-export const PLAYBOOK_MODE_LABEL: Record<string, string> = {
-  daban: "打板",
-  jieli: "接力",
-  erjin3: "二进三",
-  shouyin: "首阴",
-  shouban: "首板",
-  ma5_pullback: "五日线回踩",
-  trend_follow: "趋势跟随",
-  low_absorb: "低吸",
-  sector_rotate: "板块轮动",
-};
 
 const KNOWN_TEMPLATE_KEYS = new Set([
   "mode",
@@ -72,7 +58,7 @@ export const EMPTY_PLAYBOOK_FORM: PlaybookForm = {
   description: "",
   visibility: "private",
   status: "active",
-  mode: "daban",
+  mode: "",
   entry: "",
   exit: "",
   entryWindow: "",
@@ -112,7 +98,7 @@ export function playbookToForm(playbook: StrategyPlaybook): PlaybookForm {
     description: playbook.description ?? "",
     visibility: playbook.visibility,
     status: playbook.status,
-    mode: text(template.mode) || "daban",
+    mode: text(template.mode),
     entry: text(template.entry),
     exit: text(template.exit),
     entryWindow: text(template.entry_window),
@@ -173,8 +159,11 @@ export function buildPlaybookTemplate(
   const take = optionalNumber(form.takeProfitPct, "止盈比例");
   if (typeof take === "string") return take;
 
+  const mode = form.mode.trim();
+  if (!mode) return "风格 / 类型不能为空";
+
   const template: Record<string, unknown> = { ...form.extra };
-  template.mode = form.mode.trim() || "daban";
+  template.mode = mode;
   template.sizing_pct = sizing;
   template.stop_loss_pct = stop;
   for (const [key, value] of [
@@ -223,10 +212,6 @@ export function PlaybookFields({
   setForm: (updater: (form: PlaybookForm) => PlaybookForm) => void;
   keyEditable: boolean;
 }) {
-  const modeOptions = Object.entries(PLAYBOOK_MODE_LABEL).map(([value, label]) => ({
-    value,
-    label,
-  }));
   return (
     <>
       <div className="grid grid-cols-2 gap-3">
@@ -273,11 +258,16 @@ export function PlaybookFields({
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1.5">
-          <Label>风格 / 类型</Label>
-          <Picker
+          <Label htmlFor="playbook-mode">风格 / 类型</Label>
+          {/* template.mode 是自由标签（agent 读它理解这套打法），不是打法选择器 */}
+          <Input
+            id="playbook-mode"
             value={form.mode}
-            options={modeOptions}
-            onChange={(mode) => setForm((current) => ({ ...current, mode }))}
+            autoComplete="off"
+            placeholder="打板 / 低吸 / 趋势跟随"
+            onChange={(event) =>
+              setForm((current) => ({ ...current, mode: event.target.value }))
+            }
           />
         </div>
         <div className="space-y-1.5">
