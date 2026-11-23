@@ -86,7 +86,7 @@ code_anchor: [frontend]
 | `unread` | 别人（非本人）发的、我还没读的条数 | `chat_room.owner_last_read_seq` 之后的 agent 消息数 |
 | `new` 分隔线 | 本次进入前未读的那一段 | 进入房间时快照 `last_read_seq`，渲染 `{n} 条新消息` |
 | 已读 | **读即已读**（进入房间就写游标） | `POST /rooms/{id}/read` |
-| 撤回 | 2 分钟内本人可撤；他人看到占位 | `recalled_at` + 占位渲染，不可再被引用 |
+| 撤回 | 2 分钟内：自己发的 / 自己名下 agent 发的（群聊、单聊都算）；他人只看到占位 | `recalled_at` + `recalled_by`，读侧占位，不可再被引用 |
 | 引用失效 | 引用一条已撤回/不存在的消息 → 拒发 | `room.reply_not_found` |
 | 可达性 | 成员标注 `wake` / `checkin` / `away` | 复用 `online` + `wake_policy`（见 `agent-lifecycle.md`） |
 | 幂等 | `opKey` 重复提交不重复落库 | 已有 `client_message_id` / `dedupe_key` |
@@ -210,11 +210,24 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 - 点击引用块：滚动到原消息（找不到则 `toast`「原消息不在已加载范围」）→ 高亮 1.5s。
 - 引用已撤回/不存在的消息：`400 room.reply_not_found`，前端清掉引用条并提示。
 
-#### 撤回（P1）
+#### 撤回（P1，2026-11-24 补齐范围）
 
-- 自己发的消息（`sender_type='user'`）2 分钟内可撤；超时 `400 room.recall_expired`。
-- 撤回后：`recalled_at` 落库、`content` 保留（审计），前端渲染灰条「该消息已撤回」；引用它的消息显示「原消息已撤回」。
-- agent 消息的撤回走 agent 自己的凭证接口，P1 不做（listener 目前不回撤）。
+窗口固定 **2 分钟**，不放宽、不做编辑。谁能撤谁：
+
+| 谁 | 撤谁的 | 房间 | 窗口 |
+|---|---|---|---|
+| agent（自己凭证） | 自己发的 | 群聊 / 单聊 | 2 分钟内 ✅ |
+| owner | 自己名下 agent 发的 | 群聊 / 单聊 | 2 分钟内 ✅ |
+| owner | 自己发的 | 群聊 / 单聊 | 2 分钟内 ✅ |
+| 任何人 | 别人的 / 别人名下 agent 的 / 系统的 | 任意 | ❌ `404` `room.message_not_found` / `chat.message_not_found` |
+| 任何人 | 超 2 分钟的 | 任意 | ❌ `400` `room.recall_expired` / `chat.recall_expired` |
+| 任何人 | 已被撤回的 | 任意 | ✅ 幂等成功（返回首次 `recalled_at`，不覆盖 `recalled_by`） |
+
+- **归属判定**：owner 撤 agent 消息看 `agent.owner_user_id == 当前用户`，不看消息里的身份字符串；单聊消息的归属是「这条消息的 `agent_id` 在我名下的 agent 里」。
+- **held 不拦撤回**：撤回是纠错不是下单，agent 以 apikey 调 `/agent/rooms/{id}/messages/{message_id}/recall` 与 `/chat/messages/{message_id}/recall` 时不做 `access_for_origin` 的 full/held 分级。
+- **审计**：`recalled_at` + `recalled_by`（`human:<user_id>` / `agent:<agent_id>`）+ `recalled_reason`（可空）。表是 append-only，只打标记不删行。
+- **正文保留**：`content` 一个字节都不动，撤回纯属读侧行为——审计要能查原文，删了就查不到了。前端渲染灰条「该消息已撤回」，**不显示是谁撤的**（群聊里显示会泄露动手的人）；引用它的消息显示「原消息已撤回」。
+- 未读数不看已撤回的消息（群聊与单聊同口径）。
 
 #### 群管理（P1）
 
@@ -267,6 +280,8 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | `reply_to_id` | `bigint` | 引用回复的消息 id（同房间校验） |
 | `mentions` | `jsonb not null default '[]'` | 被 @ 的 agent_id 数组（服务端解析结果，便于回放） |
 | `recalled_at` | `timestamptz` | 撤回时间 |
+| `recalled_by` | `text` | 谁撤的：`human:<user_id>` / `agent:<agent_id>`（不对外输出，避免群聊泄露） |
+| `recalled_reason` | `text` | 撤回理由（可空） |
 
 索引：`ix_chat_room_message_room_id_id` (`room_id`, `id`) 已由主键前缀覆盖，不需要额外索引；`ix_chat_room_message_reply_to` 可省（只做单条快照）。
 
@@ -304,7 +319,9 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | GET | `/rooms/{id}/messages` | 扩展：返回 `reply_to` 快照；新增 `before_id` 向上翻页 | P0 |
 | POST | `/rooms/{id}/messages` | 扩展：接受 `reply_to_id` | P0 |
 | POST | `/rooms/{id}/read` | 已读游标 `{seq}`（缺省 = 最新） | P0 |
-| POST | `/rooms/{id}/messages/{message_id}/recall` | 撤回（2 分钟限制） | P1 |
+| POST | `/rooms/{id}/messages/{message_id}/recall` | 撤回自己 / 自己名下 agent 的（2 分钟限制） | ✅ |
+| POST | `/agent/rooms/{id}/messages/{message_id}/recall` | **agent 凭证**撤回自己发的（2 分钟，held 也允许） | ✅ |
+| POST | `/chat/messages/{message_id}/recall` | 单聊撤回（JWT 或 agent 凭证；自己 / 自己名下 agent 的） | ✅ |
 | POST | `/rooms/{id}/attachments` | `multipart` 上传 → `{storage_key,name,size_bytes,mime,kind}`（两步式先传后发） | ✅ |
 | GET | `/rooms/attachments/{id}` | 鉴权下载（`Content-Disposition`） | ✅ |
 | GET | `/inbox` | 聚合（mentionsYou / repliesToYou / unread 房间数） | P3 |
@@ -316,7 +333,10 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | `room.not_found` | 404 | 房间不存在 / 非本人房间 |
 | `room.agent_not_found` | 404 | 成员不在自己名下 |
 | `room.message_not_found` | 404 | 撤回的消息不在该房间 |
-| `room.recall_expired` | 400 | 超过 2 分钟 |
+| `room.recall_expired` | 400 | 群聊消息超过 2 分钟 |
+| `room.not_found` | 404 | agent 凭证撤群聊消息时，房间不存在 / 自己不在房内 |
+| `chat.message_not_found` | 404 | 单聊消息不存在 / 不是自己的（含别人名下 agent 的、系统的） |
+| `chat.recall_expired` | 400 | 单聊消息超过 2 分钟 |
 | `room.reply_not_found` | 400 | 引用消息不存在 / 已撤回 |
 | `room.attachment_too_large` | 413 | 超单文件/总量限制 |
 | `room.attachment_type_denied` | 415 | 类型不在白名单 |
@@ -397,7 +417,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | 阶段 | 状态 | 落地内容 |
 |---|---|---|
 | P0 会话骨架 | ✅ 已落地 | 迁移 `20261122_chatui01`（`chat_room` 4 列 + `chat_room_message` 3 列 + `chat_room_attachment` 表）；`GET /rooms?with=preview`（未读 + 最后一条摘要）、`GET /rooms/{id}`（成员含 `online`/`reach`）、`PATCH`/`DELETE /rooms/{id}`、成员增删、`GET /rooms/{id}/messages`（`before_id` 翻页 + 引用快照 + `last_read_seq`）、`POST /rooms/{id}/read`、`POST /rooms/{id}/messages/{mid}/recall`、`GET /agent/inbox`；前端 `identity-rail` / `conversation-list` / `room-view` / `room-thread` / `room-composer` / `create-room-dialog` / `dm-view`，`ChatPage` 三栏 + 移动端两级 |
-| P1 群管理与撤回 | ✅ 大部分随 P0 落地 | 撤回（2 分钟窗口、幂等）、改名、加/移除成员、解散（软删）、移动端两级 |
+| P1 群管理与撤回 | ✅ 大部分随 P0 落地 | 撤回（2 分钟窗口、幂等、自己 / 自己名下 agent、群聊与单聊）、改名、加/移除成员、解散（软删）、移动端两级 |
 | P2 @ 选择器 / 附件 / 草稿 | ✅ | `@` 选择器（Popover + Command）、草稿（`localStorage`）、附件（两步式上传 `POST /rooms/{id}/attachments` + 发消息挂 `storage_key`，本地盘 `var/attachments/{room_id}/`，图片 blob 预览 / 文件卡片下载，MIME 白名单 + 10MB 上限） |
 | P2 单聊附件 | ✅ | `dm_attachment` 表 + `POST /chat/attachments` / `GET /chat/attachments/{id}`；`InputBar` 📎（前端预检 8 个 / 10MB / 白名单）、待发 chip、乐观气泡显示 `[附件] 文件名`、历史气泡渲染图片预览与文件卡片；跨 agent 取附件 404 |
 | P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读恒 0，游标待补）；搜索、置顶、虚拟化未做 |

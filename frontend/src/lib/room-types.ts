@@ -118,6 +118,8 @@ export interface InboxItem {
     role: string;
     content: string;
     created_at: string | null;
+    /** 已撤回：摘要显示占位文案，不显示正文 */
+    recalled?: boolean;
   } | null;
   unread: number;
 }

@@ -128,6 +128,9 @@ def _chat(row: ChatRow) -> ChatMessage:
         client_message_id=row.client_message_id,
         meta=dict(row.meta or {}),
         created_at=row.created_at,
+        recalled_at=row.recalled_at,
+        recalled_by=row.recalled_by,
+        recalled_reason=row.recalled_reason,
     )
 
 
@@ -587,7 +590,10 @@ class SqlAgentRepository:
     async def unread_dm_counts(
         self, *, principal_id: int, agent_ids: list[int]
     ) -> dict[int, int]:
-        """每个 agent 的未读条数：`role='agent'` 且 `id > 已读游标`（无游标视为 0）。"""
+        """每个 agent 的未读条数：`role='agent'` 且 `id > 已读游标`（无游标视为 0）。
+
+        已撤回的不计（与群聊同口径：撤回后不该再提醒有未读）。
+        """
         if not agent_ids:
             return {}
         read = (
@@ -602,6 +608,7 @@ class SqlAgentRepository:
                 .outerjoin(read, read.c.agent_id == ChatRow.agent_id)
                 .where(ChatRow.agent_id.in_(agent_ids))
                 .where(ChatRow.role == ChatRole.AGENT.value)
+                .where(ChatRow.recalled_at.is_(None))
                 .where(ChatRow.id > func.coalesce(read.c.last_read_id, 0))
                 .group_by(ChatRow.agent_id)
             )
@@ -694,6 +701,21 @@ class SqlAgentRepository:
             await self.session.execute(select(ChatRow).where(ChatRow.id == message_id))
         ).scalar_one_or_none()
         return _chat(row) if row is not None else None
+
+    async def recall_chat_message(
+        self,
+        *,
+        message_id: int,
+        at: datetime,
+        recalled_by: str,
+        recalled_reason: str | None = None,
+    ) -> None:
+        """打撤回标记：正文不动（审计要留），只写三个撤回字段。"""
+        await self.session.execute(
+            update(ChatRow)
+            .where(ChatRow.id == message_id)
+            .values(recalled_at=at, recalled_by=recalled_by, recalled_reason=recalled_reason)
+        )
 
     # -- watchlist --------------------------------------------------------
 

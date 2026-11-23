@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AttachmentList } from "@/components/chat/attachments";
 import { Markdown } from "@/components/ui/markdown";
+import { canRecallMessage } from "@/lib/chat-recall";
 import { formatMessageTime } from "@/lib/conversation-types";
 import type { ReplySnapshot, RoomMessageItem } from "@/lib/room-types";
 import { cn } from "@/lib/utils";
@@ -28,8 +29,6 @@ export interface RoomThreadProps {
   /** 本轮发言被唤醒的 agent（顶部显示「{n} 个 agent 已接收」） */
   woken?: number[];
 }
-
-const RECALL_WINDOW_MS = 120_000;
 
 function initials(label: string): string {
   return (label || "?").slice(0, 1);
@@ -133,12 +132,16 @@ function MessageRow({
     );
   }
 
-  const canRecall =
-    isUser &&
-    userId != null &&
-    message.sender_id === userId &&
-    !recalled &&
-    Date.now() - new Date(message.created_at ?? Date.now()).getTime() < RECALL_WINDOW_MS;
+  // 撤回只认「自己发的」和「自己名下 agent 发的」；别人和他的 agent 没有入口
+  const canRecall = canRecallMessage(
+    {
+      sender: message.sender,
+      senderId: message.sender_id,
+      createdAt: message.created_at,
+      recalled,
+    },
+    { userId, ownAgentIds }
+  );
 
   return (
     <div

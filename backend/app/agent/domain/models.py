@@ -163,6 +163,11 @@ class ChatMessage:
     created_at: datetime | None = None
     #: 单聊附件（由仓储批量补齐，和房间附件同构）
     attachments: list[ChatAttachment] = field(default_factory=list)
+    #: 撤回时间（正文保留做审计，读侧按这个渲染「已撤回」，见 `docs/chat-ui.md` §4.4）
+    recalled_at: datetime | None = None
+    #: 谁撤的：`human:<user_id>` / `agent:<agent_id>`；群聊里不对外暴露，避免泄露动手的人
+    recalled_by: str | None = None
+    recalled_reason: str | None = None
 
     def to_payload(self) -> dict:
         return {
@@ -176,6 +181,7 @@ class ChatMessage:
             "meta": dict(self.meta or {}),
             "attachments": [item.to_payload() for item in self.attachments],
             "created_at": to_beijing_iso(self.created_at) if self.created_at else None,
+            "recalled_at": to_beijing_iso(self.recalled_at) if self.recalled_at else None,
         }
 
 
@@ -416,6 +422,9 @@ class RoomMessage:
     mentions: list[int] = field(default_factory=list)
     #: 撤回时间（内容保留做审计）
     recalled_at: datetime | None = None
+    #: 谁撤的：`human:<user_id>` / `agent:<agent_id>`；不对外暴露，避免群聊里泄露是谁动的手
+    recalled_by: str | None = None
+    recalled_reason: str | None = None
     #: 附件（仓储按 message_id 批量取回）
     attachments: list[RoomAttachment] = field(default_factory=list)
 
@@ -435,3 +444,60 @@ class RoomMessage:
             "recalled_at": to_beijing_iso(self.recalled_at) if self.recalled_at else None,
             "attachments": [item.to_payload() for item in self.attachments or []],
         }
+
+
+@dataclass(frozen=True, slots=True)
+class RecallActor:
+    """撤回的操作者（`docs/chat-ui.md` §4.4 权限矩阵）。
+
+    两种来源：
+    - 人（JWT）：`user_id` 是自己，`owned_agent_ids` 是他名下 agent —— 能撤自己发的，
+      也能撤自己 agent 发的（归属用 `agent.owner_user_id` 判定，登录时已按归属过滤，
+      不靠消息里的身份字符串猜）；
+    - agent（apikey）：只有 `agent_id`，只能撤自己发的。
+
+    撤回是**纠错**不是下单：不受 held 权限限制（held 的 agent 一样能撤自己 2 分钟内的消息）。
+    """
+
+    user_id: int | None = None
+    agent_id: int | None = None
+    owned_agent_ids: frozenset[int] = frozenset()
+
+    @property
+    def is_human(self) -> bool:
+        return self.user_id is not None
+
+    @property
+    def audit_label(self) -> str:
+        """落库用的操作者标识：`human:<user_id>` / `agent:<agent_id>`。"""
+        if self.user_id is not None:
+            return f"human:{self.user_id}"
+        return f"agent:{self.agent_id}"
+
+    def may_recall_agent_message(self, agent_id: int) -> bool:
+        """agent 发的消息：agent 身份只能撤自己的，人只能撤自己名下 agent 的。"""
+        if self.is_human:
+            return agent_id in self.owned_agent_ids
+        return self.agent_id is not None and self.agent_id == agent_id
+
+
+def room_message_recallable(message: RoomMessage, actor: RecallActor) -> bool:
+    """群聊消息的撤回权限（不含时间窗口，窗口由用例判）。"""
+    if message.sender is RoomSender.USER:
+        return actor.is_human and message.sender_id == actor.user_id
+    if message.sender is RoomSender.AGENT:
+        return actor.may_recall_agent_message(message.sender_id)
+    return False  # system：系统提示谁都不能撤
+
+
+def direct_message_recallable(message: ChatMessage, actor: RecallActor) -> bool:
+    """单聊消息的撤回权限（不含时间窗口）。
+
+    单聊没有 sender_id 列：`role=agent` 的发出方就是这个会话的 agent，
+    `role=user` 的发出方是**该 agent 的归属用户**——所以人这边要按 agent 归属判。
+    """
+    if message.role is ChatRole.AGENT:
+        return actor.may_recall_agent_message(message.agent_id)
+    if message.role is ChatRole.USER:
+        return actor.is_human and message.agent_id in actor.owned_agent_ids
+    return False  # system：系统提示谁都不能撤

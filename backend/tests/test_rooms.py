@@ -22,7 +22,13 @@ from app.agent.application.rooms import (
     parse_mentions,
     room_batch_id,
 )
-from app.agent.domain.models import ChatRoom, ReplySnapshot, RoomMessage, RoomSender
+from app.agent.domain.models import (
+    ChatRoom,
+    RecallActor,
+    ReplySnapshot,
+    RoomMessage,
+    RoomSender,
+)
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound
 
@@ -245,9 +251,20 @@ class FakeRoomRepo:
             room, owner_last_read_seq=max(int(room.owner_last_read_seq), int(seq))
         )
 
-    async def recall_message(self, *, room_id: int, message_id: int, at: datetime) -> None:
+    async def recall_message(
+        self,
+        *,
+        room_id: int,
+        message_id: int,
+        at: datetime,
+        recalled_by: str,
+        recalled_reason: str | None = None,
+    ) -> None:
         self.messages = [
-            replace(m, recalled_at=at) if m.id == message_id else m for m in self.messages
+            replace(m, recalled_at=at, recalled_by=recalled_by, recalled_reason=recalled_reason)
+            if m.id == message_id
+            else m
+            for m in self.messages
         ]
 
 
@@ -454,8 +471,13 @@ async def test_unread_counts_and_mark_read_is_idempotent() -> None:
     assert after["items"][0]["unread"] == 0
 
 
+OWNER = RecallActor(user_id=7, owned_agent_ids=frozenset({1}))
+AGENT_ONE = RecallActor(agent_id=1)
+
+
 @pytest.mark.asyncio
 async def test_recall_within_window_and_expiry() -> None:
+    # owner 撤自己发在群里的（已有能力，保留）
     repo = FakeRoomRepo()
     room = await repo.create_room(owner_user_id=7, name="早盘", agent_ids=[1])
     message = await repo.append_message(
@@ -465,11 +487,12 @@ async def test_recall_within_window_and_expiry() -> None:
     early = await recall.execute(
         room_id=room.id,
         owner_user_id=7,
-        user_id=7,
+        actor=OWNER,
         message_id=message.id,
         now=NOW + timedelta(seconds=30),
     )
     assert early["recalled_at"] is not None
+    assert (await repo.get_message(room_id=room.id, message_id=message.id)).recalled_by == "human:7"
     # 撤回后未读不计
     listed = await ListRooms(repo).execute(owner_user_id=7, agent_names={1: "阿戊"})
     assert listed["items"][0]["unread"] == 0
@@ -481,7 +504,7 @@ async def test_recall_within_window_and_expiry() -> None:
         await recall.execute(
             room_id=room.id,
             owner_user_id=7,
-            user_id=7,
+            actor=OWNER,
             message_id=other.id,
             now=NOW + timedelta(seconds=121),
         )
@@ -489,17 +512,126 @@ async def test_recall_within_window_and_expiry() -> None:
 
 
 @pytest.mark.asyncio
-async def test_recall_rejects_foreign_message() -> None:
+async def test_recall_agent_message_by_owner_and_by_itself() -> None:
+    """item 130 新增的两格：owner 撤自己名下 agent 的、agent 撤自己的（都含群聊）。"""
+    repo = FakeRoomRepo()
+    room = await repo.create_room(owner_user_id=7, name="早盘", agent_ids=[1])
+    recall = RecallRoomMessage(repo)
+
+    owned = await repo.append_message(
+        room_id=room.id, sender=RoomSender.AGENT, sender_id=1, content="我看好银行"
+    )
+    fact = await recall.execute(
+        room_id=room.id,
+        owner_user_id=7,
+        actor=OWNER,
+        message_id=owned.id,
+        now=NOW + timedelta(seconds=30),
+    )
+    assert fact["recalled_at"] is not None
+    stored = await repo.get_message(room_id=room.id, message_id=owned.id)
+    assert stored.recalled_by == "human:7"
+    # 正文保留（审计要能查原文），撤回只是读侧不显示
+    assert stored.content == "我看好银行"
+
+    mine = await repo.append_message(
+        room_id=room.id, sender=RoomSender.AGENT, sender_id=1, content="也在看券商"
+    )
+    fact = await recall.execute(
+        room_id=room.id,
+        owner_user_id=7,
+        actor=AGENT_ONE,
+        message_id=mine.id,
+        now=NOW + timedelta(seconds=30),
+    )
+    assert fact["recalled_at"] is not None
+    assert (await repo.get_message(room_id=room.id, message_id=mine.id)).recalled_by == "agent:1"
+
+
+@pytest.mark.asyncio
+async def test_recall_rejects_not_mine() -> None:
+    """不是自己的消息一律 404：别人的、别人名下 agent 的、系统的。"""
+    repo = FakeRoomRepo()
+    room = await repo.create_room(owner_user_id=7, name="早盘", agent_ids=[1, 2])
+    recall = RecallRoomMessage(repo)
+
+    foreign_agent = await repo.append_message(
+        room_id=room.id, sender=RoomSender.AGENT, sender_id=2, content="我也是 agent"
+    )
+    for actor in (
+        OWNER,  # owner 7 名下没有 agent 2
+        AGENT_ONE,  # agent 1 不能撤 agent 2 的
+        RecallActor(user_id=9, owned_agent_ids=frozenset({1})),  # 别人名下的 agent
+    ):
+        with pytest.raises(NotFound) as raised:
+            await recall.execute(
+                room_id=room.id, owner_user_id=7, actor=actor, message_id=foreign_agent.id
+            )
+        assert raised.value.code == "room.message_not_found"
+
+    somebody = await repo.append_message(
+        room_id=room.id, sender=RoomSender.USER, sender_id=9, content="另一用户"
+    )
+    with pytest.raises(NotFound):
+        await recall.execute(
+            room_id=room.id, owner_user_id=7, actor=OWNER, message_id=somebody.id
+        )
+
+    system = await repo.append_message(
+        room_id=room.id, sender=RoomSender.SYSTEM, sender_id=0, content="系统提示"
+    )
+    for actor in (OWNER, AGENT_ONE):
+        with pytest.raises(NotFound):
+            await recall.execute(
+                room_id=room.id, owner_user_id=7, actor=actor, message_id=system.id
+            )
+
+
+@pytest.mark.asyncio
+async def test_recall_expired_for_agent_message() -> None:
+    """窗口对所有身份一视同仁：超 2 分钟谁都不能撤。"""
     repo = FakeRoomRepo()
     room = await repo.create_room(owner_user_id=7, name="早盘", agent_ids=[1])
     message = await repo.append_message(
-        room_id=room.id, sender=RoomSender.AGENT, sender_id=1, content="我看好银行"
+        room_id=room.id, sender=RoomSender.AGENT, sender_id=1, content="过期了"
     )
-    with pytest.raises(NotFound) as raised:
-        await RecallRoomMessage(repo).execute(
-            room_id=room.id, owner_user_id=7, user_id=7, message_id=message.id
-        )
-    assert raised.value.code == "room.message_not_found"
+    for actor in (OWNER, AGENT_ONE):
+        with pytest.raises(DomainError) as raised:
+            await RecallRoomMessage(repo).execute(
+                room_id=room.id,
+                owner_user_id=7,
+                actor=actor,
+                message_id=message.id,
+                now=NOW + timedelta(seconds=121),
+            )
+        assert raised.value.code == "room.recall_expired"
+
+
+@pytest.mark.asyncio
+async def test_recall_is_idempotent_and_keeps_first_actor() -> None:
+    """已撤回再撤一次照样成功（前端重试无副作用），recalled_by 保留第一次的操作者。"""
+    repo = FakeRoomRepo()
+    room = await repo.create_room(owner_user_id=7, name="早盘", agent_ids=[1])
+    message = await repo.append_message(
+        room_id=room.id, sender=RoomSender.AGENT, sender_id=1, content="说错了"
+    )
+    recall = RecallRoomMessage(repo)
+    first = await recall.execute(
+        room_id=room.id,
+        owner_user_id=7,
+        actor=AGENT_ONE,
+        message_id=message.id,
+        now=NOW + timedelta(seconds=10),
+    )
+    again = await recall.execute(
+        room_id=room.id,
+        owner_user_id=7,
+        actor=OWNER,
+        message_id=message.id,
+        now=NOW + timedelta(seconds=30),
+    )
+    assert again["recalled_at"] == first["recalled_at"]
+    assert (await repo.get_message(room_id=room.id, message_id=message.id)).recalled_by == "agent:1"
 
 
 @pytest.mark.asyncio

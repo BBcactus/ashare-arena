@@ -64,6 +64,19 @@ export function useChatMessages(limit = 100, agentId?: number | null) {
   });
 }
 
+/** 撤回单聊消息：自己发的 / 自己名下 agent 发的，2 分钟内（后端 `chat.recall_expired`）。 */
+export function useRecallChatMessage() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (messageId: number) =>
+      apiPost(`/chat/messages/${messageId}/recall`, {}),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "inbox"] });
+    },
+  });
+}
+
 /** 发一条用户指令（落库 + 唤醒 agent）。 */
 export function useSendDirective() {
   const qc = useQueryClient();

@@ -10,15 +10,30 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 
 from app.agent.application.attachments import AttachmentStore, chat_scope, validate_uploads
 from app.agent.application.content_guard import ensure_plain_text
-from app.agent.domain.models import MAX_CHAT_CHARS, ChatMessage, ChatRole
+from app.agent.domain.models import (
+    MAX_CHAT_CHARS,
+    RECALL_WINDOW_SECONDS,
+    ChatMessage,
+    ChatRole,
+    RecallActor,
+    direct_message_recallable,
+)
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound
 from app.shared.kernel.time import to_beijing_iso
+
+
+class ChatRecallExpired(DomainError):
+    """超过撤回窗口（`docs/chat-ui.md` §4.4）：2 分钟外的消息不能撤。"""
+
+    code = "chat.recall_expired"
+    http_status = 400
 
 
 def batch_id_for(client_message_id: str) -> str:
@@ -37,6 +52,8 @@ def _message(message: ChatMessage) -> dict:
         "meta": message.meta,
         "attachments": [item.to_payload() for item in message.attachments],
         "created_at": to_beijing_iso(message.created_at) if message.created_at else None,
+        # 撤回只打标记：正文照旧返回（审计），前端按这个字段渲染「已撤回」占位
+        "recalled_at": to_beijing_iso(message.recalled_at) if message.recalled_at else None,
     }
 
 
@@ -212,6 +229,8 @@ class ListDmInbox:
                             if message.created_at
                             else None
                         ),
+                        # 摘要也是读侧：撤回后列表不显示正文（与群聊 last_message.recalled 同口径）
+                        "recalled": message.recalled_at is not None,
                     }
                     if (message := latest.get(agent_id)) is not None
                     else None
@@ -248,3 +267,41 @@ class MarkDmRead:
             principal_id=principal_id, agent_id=agent_id, last_read_id=last_read_id
         )
         return {"agent_id": agent_id, "last_read_id": cursor, "unread": 0}
+
+
+class RecallDirectMessage:
+    """撤回单聊消息（`docs/chat-ui.md` §4.4）：自己发的 / 自己名下 agent 发的，2 分钟内可撤。
+
+    - 正文**保留**做审计，只打 `recalled_at / recalled_by / recalled_reason`，读侧渲染占位；
+    - 已撤回的重复调用**幂等**（返回首次的 `recalled_at`，不覆盖首个操作者）；
+    - 窗口固定 2 分钟（`RECALL_WINDOW_SECONDS`），超窗口 400 `chat.recall_expired`。
+    """
+
+    def __init__(self, repo: AgentRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(
+        self,
+        *,
+        message_id: int,
+        actor: RecallActor,
+        now: datetime | None = None,
+    ) -> dict:
+        message = await self.repo.get_chat_message(message_id=message_id)
+        # 越权与不存在同一个答案（404）：不让人拿 id 探别人会话里有哪些消息
+        if message is None or not direct_message_recallable(message, actor):
+            raise NotFound("消息不存在", code="chat.message_not_found")
+        if message.recalled_at is not None:
+            return {
+                "message_id": message_id,
+                "recalled_at": to_beijing_iso(message.recalled_at),
+            }
+        moment = now or datetime.now(UTC)
+        if message.created_at is not None:
+            age = (moment - message.created_at).total_seconds()
+            if age > RECALL_WINDOW_SECONDS:
+                raise ChatRecallExpired(f"超过 {RECALL_WINDOW_SECONDS} 秒的消息不能撤回")
+        await self.repo.recall_chat_message(
+            message_id=message_id, at=moment, recalled_by=actor.audit_label
+        )
+        return {"message_id": message_id, "recalled_at": to_beijing_iso(moment)}

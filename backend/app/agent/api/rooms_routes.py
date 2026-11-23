@@ -28,6 +28,7 @@ from app.agent.application.rooms import (
     RenameRoom,
     SendRoomMessage,
 )
+from app.agent.domain.models import RecallActor
 from app.agent.infrastructure.models import ChatRoomMessage as ChatRoomMessageRow
 from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
@@ -364,12 +365,16 @@ async def mark_dm_read(agent_id: int, body: DmReadBody, user: UserDep):
 
 @router.post("/rooms/{room_id}/messages/{message_id}/recall")
 async def recall_room_message(room_id: int, message_id: int, user: UserDep):
-    """撤回：自己 2 分钟内发的消息。"""
+    """撤回：自己发的 / 自己名下 agent 发的消息，2 分钟内（`docs/chat-ui.md` §4.4）。"""
     async with session_scope() as session:
+        agents = await SqlIdentityRepository(session).list_agents_by_owner(user.user.id)
         fact = await RecallRoomMessage(SqlRoomRepository(session)).execute(
             room_id=room_id,
             owner_user_id=user.user.id,
-            user_id=user.user.id,
+            actor=RecallActor(
+                user_id=user.user.id,
+                owned_agent_ids=frozenset(agent.id for agent in agents),
+            ),
             message_id=message_id,
         )
         await session.commit()
@@ -392,3 +397,23 @@ async def append_room_agent_reply(room_id: int, body: RoomReplyBody, identity: A
         )
         await session.commit()
     return ok(fact=fact, evidence="chat_room_message(agent) 已落库")
+
+
+@router.post("/agent/rooms/{room_id}/messages/{message_id}/recall")
+async def recall_room_message_as_agent(
+    room_id: int, message_id: int, identity: AgentIdentityDep
+):
+    """agent 撤回自己发在房间里的消息（2 分钟内；held 身份也能撤——这是纠错不是下单）。"""
+    async with session_scope() as session:
+        repo = SqlRoomRepository(session)
+        room = await repo.get_room(room_id=room_id)
+        if room is None or identity.agent.id not in room.agent_ids:
+            raise NotFound("房间不存在", code="room.not_found")
+        fact = await RecallRoomMessage(repo).execute(
+            room_id=room_id,
+            owner_user_id=room.owner_user_id,
+            actor=RecallActor(agent_id=identity.agent.id),
+            message_id=message_id,
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_room_message.recalled_at 已置位")

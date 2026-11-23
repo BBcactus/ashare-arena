@@ -8,6 +8,7 @@ import {
 } from "@/components/chat/message-bubble";
 import type { OptimisticTurn, TurnStreamState } from "@/lib/agent-queries";
 import { parseMessageBlocks, type ChatMessage } from "@/lib/agent-types";
+import { canRecallMessage } from "@/lib/chat-recall";
 
 export interface AgentChatProps {
   items: ChatMessage[];
@@ -20,6 +21,12 @@ export interface AgentChatProps {
   /** 用户中断当前轮 */
   onCancel?: () => void;
   cancelling?: boolean;
+  /** 当前用户 id：单聊里自己发的消息可撤 */
+  userId?: number | null;
+  /** 本会话 agent id：owner 可撤自己名下 agent 的消息 */
+  ownAgentIds?: ReadonlySet<number>;
+  onRecall?: (message: ChatMessage) => void;
+  recallingId?: number | null;
 }
 
 /** 对话列表：服务端历史 + 乐观消息 + 本轮实时事件流（自动滚底）。 */
@@ -32,6 +39,10 @@ export function AgentChat({
   retrying = false,
   onCancel,
   cancelling = false,
+  userId,
+  ownAgentIds,
+  onRecall,
+  recallingId = null,
 }: AgentChatProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -61,16 +72,39 @@ export function AgentChat({
 
   return (
     <div className="flex flex-col gap-4 p-4">
-      {items.map((message) => (
-        <MessageBubble
-          key={message.id}
-          role={message.role}
-          content={message.content}
-          createdAt={message.created_at}
-          blocks={parseMessageBlocks(message.meta?.blocks)}
-          attachments={message.attachments}
-        />
-      ))}
+      {items.map((message) => {
+        const recalled = Boolean(message.recalled_at);
+        return (
+          <MessageBubble
+            key={message.id}
+            role={message.role}
+            content={message.content}
+            createdAt={message.created_at}
+            blocks={parseMessageBlocks(message.meta?.blocks)}
+            attachments={message.attachments}
+            recalled={recalled}
+            canRecall={
+              onRecall != null &&
+              canRecallMessage(
+                {
+                  sender: message.role,
+                  // 单聊是「我 ↔ 这一个 agent」：user 消息的作者就是当前用户，
+                  // agent 消息的归属看 agent_id 在不在这条会话的 agent 里
+                  senderId:
+                    message.role === "user"
+                      ? (userId ?? -1)
+                      : (message.agent_id ?? -1),
+                  createdAt: message.created_at,
+                  recalled,
+                },
+                { userId, ownAgentIds }
+              )
+            }
+            recalling={recallingId === message.id}
+            onRecall={onRecall ? () => onRecall(message) : undefined}
+          />
+        );
+      })}
       {pending.map((turn) => (
         <MessageBubble
           key={`pending-${turn.clientMessageId}`}
