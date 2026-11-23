@@ -71,7 +71,7 @@ def _base_url() -> str:
 server = MCPServer(
     name="ashare-arena",
     title="A股竞技场",
-    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 67 工具，"
+    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 68 工具，"
     "统一返回 {fact,gap,evidence,as_of}",
     version="1.2.0",
     instructions=(
@@ -209,6 +209,31 @@ def _gap(exc: Exception) -> dict[str, Any]:
             text = f"{text}｜下一步：{hint}"
         return {"fact": None, "gap": text, "evidence": "MCP → REST", "as_of": None}
     return {"fact": None, "gap": str(exc), "evidence": "MCP → REST", "as_of": None}
+
+
+#: MCP `overseas_get` 的默认核心一组（REST 缺省是库里配置的全部外盘）。
+DEFAULT_OVERSEAS = "100.DJIA,100.NDX,100.SPX,100.HSI,100.N225,100.GDAXI,100.FTSE"
+
+
+def _overseas_summary(items: list[dict[str, Any]]) -> str | None:
+    """一句话摘要：每个标的的收盘涨跌幅，agent 可直接引用。
+
+    `pct_chg` 是 ratio，这里用 `:+.2%` 转成 `+0.80%`；没有数据的标的写「无数据」，
+    不要从摘要里消失——看不到的标的比看错的标的更危险。
+    """
+    if not items:
+        return None
+    parts: list[str] = []
+    for item in items:
+        name = item.get("name") or item.get("symbol") or "?"
+        pct = item.get("pct_chg")
+        if pct is None:
+            parts.append(f"{name} 无数据")
+            continue
+        parts.append(f"{name} {float(pct):+.2%}")
+    partial = any(item.get("trade_date") and not item.get("is_final") for item in items)
+    prefix = "外盘（最新日线，含未收盘）：" if partial else "外盘（收盘）："
+    return prefix + "、".join(parts)
 
 
 # --------------------------------------------------------------------- 身份 1
@@ -379,7 +404,7 @@ async def risk_breakers_get(
         return _gap(exc)
 
 
-# --------------------------------------------------------------------- 行情 13
+# --------------------------------------------------------------------- 行情 14
 
 
 @server.tool(
@@ -407,6 +432,40 @@ async def quote_get(
             "evidence": "东财批量行情",
             "as_of": (data.get("fact") or {}).get("as_of"),
         }
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="外盘指数**日线/收盘级**行情：道指/纳指100/标普500/恒生/日经225/德国DAX/英国富时100。"
+    "何时用：盘前看隔夜外盘方向、给情绪定调；**不要**拿外盘点位替代 A 股的两个 gate"
+    "（竞价强度、A 股指数点位），也不要指望它给盘中实时点位——这是读库的日线，不是分时。"
+    "参数：symbols 逗号分隔（`100.NDX` / `HSI` / `IXIC` / `道指` 都认），缺省返回核心一组。"
+    "返回：fact.items[]（symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/"
+    "stale/synced_at/source）+ fact.summary 一句话摘要。"
+    "**pct_chg 是 ratio：0.0203 = +2.03%，不要再乘 100**。"
+    "is_final=false 表示该交易日还没收盘（值截至 as_of 的采集时刻）；stale=true 表示同步落后，"
+    "别当当日行情用。失败：fact.gaps 说明哪个标的没同步过、什么时候同步，不是接口错误。"
+)
+async def overseas_get(
+    symbols: Annotated[
+        str | None,
+        Field(description="逗号分隔，如 100.NDX,HSI,道指；缺省返回核心外盘一组"),
+    ] = None,
+) -> dict[str, Any]:
+    try:
+        data = await _request(
+            "GET",
+            "/api/v1/market/overseas",
+            params={"symbols": symbols or DEFAULT_OVERSEAS},
+        )
+        fact = data.get("fact")
+        if not isinstance(fact, dict):
+            return data
+        summary = _overseas_summary(fact.get("items") or [])
+        if summary is None:
+            return data
+        return {**data, "fact": {**fact, "summary": summary}}
     except ArenaError as exc:
         return _gap(exc)
 

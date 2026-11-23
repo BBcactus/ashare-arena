@@ -26,6 +26,7 @@ from app.marketdata.application.board_history import (
 from app.marketdata.application.collect_daily_kline import CollectDailyKline
 from app.marketdata.application.emotion import GetEmotion
 from app.marketdata.application.get_minute import GetMinuteBars
+from app.marketdata.application.get_overseas import GetOverseas
 from app.marketdata.application.get_profile import GetStockProfile
 from app.marketdata.application.get_quote import (
     GetDepth,
@@ -148,6 +149,7 @@ class MarketDataContainer:
         self.get_depth: GetDepth | None = None
         self.get_kline: GetKline | None = None
         self.get_index_kline: GetIndexKline | None = None
+        self.get_overseas: GetOverseas | None = None
         self.get_zt_pool: GetZtPool | None = None
         self.get_zb_pool: GetZbPool | None = None
         self.get_dt_pool: GetDtPool | None = None
@@ -333,6 +335,8 @@ class MarketDataContainer:
         self.get_auction_board = GetAuctionBoard(market_repo_scope)
         self.search_market = SearchMarket(market_repo_scope, self.quote_port)
         self.get_index_snapshot = GetIndexSnapshot(self.kline_port, market_repo_scope)
+        # 外盘日线：只读 overseas_kline（16:20 同步），请求路径不打上游
+        self.get_overseas = GetOverseas(market_repo_scope)
         self.get_stock_profile = GetStockProfile(
             self.quote_port,
             self.primary,

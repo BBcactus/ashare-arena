@@ -7,12 +7,16 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from app.agent.listener import installer
+from app.agent.listener.daemon import ListenerConfig
 from app.agent.listener.installer import Check, InstallSpec
+from app.agent.listener.win_console import EXIT_NOT_FOUND, decode_console, run_win
 from app.shared.kernel.agent_naming import (
     env_var_name,
     key_path_for,
@@ -24,18 +28,24 @@ from app.shared.kernel.agent_naming import (
 
 
 class FakeRunner:
-    """记录命令并按命令关键字返回预设退出码。"""
+    """记录命令并按命令关键字返回预设退出码（输出可以是 bytes，模拟真实管道）。"""
 
-    def __init__(self, codes: dict[str, int] | None = None) -> None:
+    def __init__(
+        self,
+        codes: dict[str, int] | None = None,
+        outputs: dict[str, bytes | str] | None = None,
+    ) -> None:
         self.calls: list[list[str]] = []
         self.codes = codes or {}
+        self.outputs = outputs or {}
 
-    def __call__(self, args, *, check=False, capture_output=True, text=True):
+    def __call__(self, args, *, check=False, capture_output=True, text=True, timeout=None, **_kw):
         self.calls.append(list(args))
         head = Path(args[0]).name if args else ""
         verb = args[1] if len(args) > 1 else ""
         code = self.codes.get(f"{head} {verb}", self.codes.get(head, 0))
-        return subprocess.CompletedProcess(args=list(args), returncode=code, stdout="", stderr="")
+        out = self.outputs.get(f"{head} {verb}", self.outputs.get(head, ""))
+        return subprocess.CompletedProcess(args=list(args), returncode=code, stdout=out, stderr="")
 
     @property
     def commands(self) -> list[str]:
@@ -60,6 +70,34 @@ def spec(tmp_path: Path) -> InstallSpec:
 
 def _passing(monkeypatch) -> None:
     monkeypatch.setattr(installer, "preflight", lambda spec, **_: [Check("all", True, "ok")])
+
+
+class FakeResponse:
+    """最小 httpx.Response 替身：只给 `_backend_reports_connected` 需要的两样。"""
+
+    def __init__(self, payload: dict, status_code: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status_code
+
+    def json(self) -> dict:
+        return self._payload
+
+
+def _offline_get(*_args, **_kwargs):
+    raise installer.httpx.ConnectError("offline")
+
+
+def _online_get(payload: dict):
+    def _get(*_args, **_kwargs):
+        return FakeResponse(payload)
+
+    return _get
+
+
+def _beijing_now() -> str:
+    """后端 `last_seen_at` 的口径（+08:00 ISO），心跳就是刚刚。"""
+    at = datetime.now(timezone(timedelta(hours=8))).replace(microsecond=0)
+    return at.isoformat()
 
 
 # ---------------------------------------------------------------- 渲染
@@ -129,7 +167,7 @@ def test_two_agents_get_distinct_paths_and_names(spec: InstallSpec) -> None:
 def test_key_file_is_written_into_workdir(spec: InstallSpec, monkeypatch) -> None:
     _passing(monkeypatch)
     monkeypatch.setattr(installer, "lock_held", lambda _s: False)
-    monkeypatch.setattr(installer, "_wait_started", lambda _s, timeout=0: True)
+    monkeypatch.setattr(installer, "_wait_connected", lambda _s, **_kw: (True, "假心跳"))
     spec.runner = FakeRunner()
     result = installer.install(spec, wait=0.1)
     assert result.ok is True
@@ -228,7 +266,7 @@ def test_install_aborts_before_touching_disk_when_check_fails(spec: InstallSpec,
 def test_install_writes_script_registers_and_starts(spec: InstallSpec, monkeypatch) -> None:
     _passing(monkeypatch)
     monkeypatch.setattr(installer, "lock_held", lambda _s: False)
-    monkeypatch.setattr(installer, "_wait_started", lambda _s, timeout=0: True)
+    monkeypatch.setattr(installer, "_wait_connected", lambda _s, **_kw: (True, "假心跳"))
     runner = FakeRunner()
     spec.runner = runner
     result = installer.install(spec, wait=0.1)
@@ -270,6 +308,8 @@ def test_install_rolls_back_when_start_fails(spec: InstallSpec, monkeypatch) -> 
 def test_install_rolls_back_when_never_connects(spec: InstallSpec, monkeypatch) -> None:
     _passing(monkeypatch)
     monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer.httpx, "get", _offline_get)
+    monkeypatch.setattr(installer, "_find_listener_processes", lambda _s: [])
     runner = FakeRunner()
     spec.runner = runner
     result = installer.install(spec, wait=0.01)
@@ -287,6 +327,140 @@ def test_register_failure_keeps_disk_clean(spec: InstallSpec, monkeypatch) -> No
     assert result.ok is False
     assert not spec.run_script.exists()
     assert not spec.config_path.exists()
+
+
+# ------------------------------------------------ 解码容错（item 135 根因）
+
+
+def test_decode_console_never_raises_on_gbk_bytes() -> None:
+    # 中文 Windows 的 schtasks 输出是 GBK；把首选编码钉成 UTF-8 复现 item 135 的现场：
+    # `UnicodeDecodeError: 'utf-8' codec can't decode byte 0xb4 in position 0`
+    raw = "错误: 任务已存在".encode("gbk")
+    assert raw[0] == 0xB4
+    text = decode_console(raw, encoding="utf-8")
+    assert "任务已存在" in text
+
+
+def test_decode_console_falls_back_to_replace_instead_of_raising() -> None:
+    # 半截多字节 + 非法字节：任何编码都解不干净，也必须返回 str 而不是抛异常
+    assert isinstance(decode_console(b"\xff\xfe\xb4\x00\xd6"), str)
+    assert decode_console(None) == ""
+    assert decode_console("已经是 str") == "已经是 str"
+
+
+def test_run_win_decodes_gbk_output_and_keeps_keyword() -> None:
+    raw = "错误: 任务已存在".encode("gbk")
+    runner = FakeRunner(outputs={"schtasks /Query": raw})
+    completed = run_win(["schtasks", "/Query", "/TN", "x"], runner=runner)
+    assert completed.returncode == 0
+    assert "任务已存在" in completed.stdout
+
+
+def test_run_win_reports_missing_command_instead_of_raising() -> None:
+    def _boom(*_a, **_k):
+        raise FileNotFoundError(2, "No such file or directory", "schtasks")
+
+    completed = run_win(["schtasks"], runner=_boom)
+    assert completed.returncode == EXIT_NOT_FOUND
+    assert "schtasks" in completed.stderr
+
+
+# ------------------------------------------------ 连没连上：查事实，不看文本
+
+
+def test_installer_lock_path_matches_listener_algorithm() -> None:
+    # item 135：两处拼法不一致 → 安装器永远看不到 listener 拿的那把锁
+    spec = InstallSpec(agent_id=3, api_key="zt_abc")
+    config = ListenerConfig(base_url="http://127.0.0.1:8700", api_key="zt_abc", agent_id=3)
+    assert spec.lock_path == config.lock_path
+
+
+def test_wait_connected_succeeds_on_backend_heartbeat_even_with_empty_output(
+    spec: InstallSpec, monkeypatch
+) -> None:
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer.httpx, "get", _online_get(
+        {"code": 0, "data": {"online": True, "last_seen_at": _beijing_now()}}
+    ))
+    spec.runner = FakeRunner()  # 控制台文本全空：判活绝不能靠它
+    connected, evidence = installer._wait_connected(spec, since=time.time(), timeout=0.2)
+    assert connected is True
+    assert "后端确认在线" in evidence
+
+
+def test_wait_connected_rejects_stale_backend_heartbeat(spec: InstallSpec, monkeypatch) -> None:
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    stale = (datetime.now(timezone(timedelta(hours=8))) - timedelta(minutes=5)).isoformat()
+    monkeypatch.setattr(
+        installer.httpx, "get", _online_get({"code": 0, "data": {"online": True, "last_seen_at": stale}})
+    )
+    spec.runner = FakeRunner()
+    connected, evidence = installer._wait_connected(spec, since=time.time(), timeout=0.01)
+    assert connected is False
+    assert "早于本次安装" in evidence
+
+
+def test_wait_connected_accepts_listener_log_heartbeat(spec: InstallSpec, monkeypatch) -> None:
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer.httpx, "get", _offline_get)  # 平台查不到时日志兜底
+    spec.install_home.mkdir(parents=True, exist_ok=True)
+    head = b"old line\n"
+    beat = (
+        b"2026-11-24 01:00:00,000 INFO httpx HTTP Request: POST "
+        b'http://127.0.0.1:8700/api/v1/agent/heartbeat "HTTP/1.1 200 OK"\n'
+    )
+    spec.log_path.write_bytes(head + beat)
+    offset = len(head)
+    connected, evidence = installer._wait_connected(
+        spec, since=time.time(), log_offset=offset, timeout=0.2
+    )
+    assert connected is True
+    assert "日志出现心跳成功" in evidence
+
+
+def test_install_keeps_task_when_process_alive_but_no_heartbeat(
+    spec: InstallSpec, monkeypatch
+) -> None:
+    """任务已注册 + 进程在跑 → 不回滚：删任务只会把正在重连的实例一起干掉。"""
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer, "_wait_connected", lambda _s, **_kw: (False, "后端探测超时"))
+    registered = iter([False, True])
+    monkeypatch.setattr(installer, "task_registered", lambda _s: next(registered, True))
+    monkeypatch.setattr(installer, "_find_listener_processes", lambda _s: [4242])
+    runner = FakeRunner()
+    spec.runner = runner
+    result = installer.install(spec, wait=0.1)
+    assert result.ok is False
+    assert result.task_registered is True
+    assert result.started is True
+    assert "未回滚" in result.message
+    assert spec.run_script.exists()
+    assert "schtasks /Delete" not in " | ".join(runner.commands)
+
+
+def test_rollback_reaps_leftover_processes_and_reports_count(
+    spec: InstallSpec, monkeypatch
+) -> None:
+    """任务没注册成 / 进程已退出才回滚；回滚要把残留进程真的杀掉并报数（item 135）。"""
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer, "_wait_connected", lambda _s, **_kw: (False, "没有心跳"))
+    monkeypatch.setattr(installer, "task_registered", lambda _s: False)
+    # 一次「判活时还活着」，一次「杀之前还在」，之后消失
+    pids = iter([[555], [555], []])
+    monkeypatch.setattr(installer, "_find_listener_processes", lambda _s: next(pids, []))
+    runner = FakeRunner()
+    spec.runner = runner
+    result = installer.install(spec, wait=0.1)
+    assert result.ok is False
+    assert result.reaped_processes == 1
+    assert "已清理残留进程 1 个" in result.message
+    joined = " | ".join(runner.commands)
+    assert "schtasks /End" in joined
+    assert "taskkill /F /T /PID 555" in joined
+    assert not spec.run_script.exists()
 
 
 # ---------------------------------------------------------------- 卸载与状态

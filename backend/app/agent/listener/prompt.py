@@ -134,8 +134,8 @@ def _tools(ctx: WakeContext) -> str:
 全部经 MCP 提供，返回统一 `{{fact, gap, evidence, as_of}}`——**数字以 fact 为准，gap 表示拿不到，
 gap 不是 0**，不要自己估算补齐。
 
-- 读：`quote_get` `kline_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`
-  `account_query` `position_query` `order_query` `trade_query` `desk_get`
+- 读：`quote_get` `kline_get` `overseas_get` `limit_up_pool_get` `dragon_tiger_get`
+  `sector_flow_get` `news_get` `account_query` `position_query` `order_query` `trade_query` `desk_get`
 - 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
 - 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
 - 动作：{blocked} `order_cancel` `watch_create` `watch_cancel`

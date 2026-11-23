@@ -26,8 +26,8 @@ BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 
 #: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）
-#: + 议程收尾 1（agenda_done）+ 订阅 2（subscribe_list / subscribe_update）。
-EXPECTED_TOOL_COUNT = 67
+#: + 议程收尾 1（agenda_done）+ 订阅 2（subscribe_list / subscribe_update）+ 外盘 1（overseas_get）。
+EXPECTED_TOOL_COUNT = 68
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -54,6 +54,7 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "role_share": ("PUT", "/api/v1/strategy/roles/{name}/share"),
     "playbook_share": ("PUT", "/api/v1/strategy/playbooks/{key}/share"),
     "minute_get": ("GET", "/api/v1/market/minute/{code}"),
+    "overseas_get": ("GET", "/api/v1/market/overseas"),
     "subscribe_list": ("GET", "/api/v1/agent/subscription"),
     "subscribe_update": ("PATCH", "/api/v1/agent/subscription"),
 }

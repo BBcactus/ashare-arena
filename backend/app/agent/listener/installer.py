@@ -3,8 +3,11 @@
 设计口径（`docs/agent-listener.md` §7）：
 
 - **先自检后安装**：平台可达、凭据有效、CLI 在 PATH、后端模块可导入，任一失败就报告原因不落地；
-- **安装后要证明活着**：注册任务 → 启动 → 探测单实例锁是否被持有；
-- **失败全量回滚**：任何一步失败都卸载干净，不留半装状态；
+- **安装后要证明活着**：注册任务 → 启动 → 查事实（单实例锁 / 平台 `listener/status` 的
+  新鲜心跳 / 日志里的心跳成功记录），**不看命令输出的文本**——中文 Windows 上
+  `schtasks` 的输出是 GBK，按 UTF-8 读会直接崩（item 135，见 `win_console.py`）；
+- **失败全量回滚**：任何一步失败都卸载干净（先 `/End`，再按 workdir 杀残留进程并确认
+  消失，最后才删文件），不留半装状态；「任务已注册 + 进程在跑」不回滚；
 - **按 agent 隔离**：任务名、产物目录、apikey 文件全部带 agent id
   （规则见 `app.shared.kernel.agent_naming`），同一台机器装两个 agent 不会互相覆盖；
 - **产物集中**：脚本、配置、状态、日志都在 `~/.arena-runs/listener/agent-<id>/` 下，
@@ -29,13 +32,16 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 import httpx
 
 from app.agent.listener.daemon import FileLock
 from app.agent.listener.runner import PRESETS
+from app.agent.listener.win_console import decode_console, run_win
 from app.shared.kernel.agent_naming import (
+    LEGACY_TASK_NAME,
     env_var_name,
     installer_home_for,
     task_name,
@@ -43,10 +49,17 @@ from app.shared.kernel.agent_naming import (
     workdir_for,
 )
 
-#: 启动后等待「锁被持有」的最长秒数
+#: 启动后等待「连上了」的最长秒数
 START_TIMEOUT_SECONDS = 60.0
 #: 探测间隔
 START_POLL_SECONDS = 2.0
+#: 判断「心跳是否晚于本次安装」时容忍的时钟偏差（秒）
+CLOCK_SKEW_SECONDS = 5.0
+#: 杀掉残留进程后等它真的消失（taskkill 返回 ≠ 进程已退出）
+PROCESS_GONE_TIMEOUT_SECONDS = 5.0
+PROCESS_GONE_POLL_SECONDS = 0.25
+#: 日志里心跳成功的两个特征：httpx 的请求行 + 200
+HEARTBEAT_LOG_MARKERS = ("agent/heartbeat", " 200 ")
 
 
 def _default_backend_dir() -> Path:
@@ -111,17 +124,20 @@ class InstallSpec:
         return self.resolved_workdir / "api-key"
 
     def lock_identifier(self) -> str:
-        """与 `ListenerConfig.lock_path` 同一算法——安装器靠它判断「跑起来了没有」。
+        """**必须与 `ListenerConfig.lock_path` 逐字同算法**——安装器靠它判断「跑起来了没有」。
 
-        有 agent id 时用 id：换 key（轮换）后锁名不变，重装不会被自己上一把锁挡住。
+        踩过的坑（item 135）：这里原来优先用 `agent-<id>`，而 listener 用的是
+        `sha256(apikey)[:12]`（见 `daemon.py` 的 `ListenerConfig.lock_path`：锁要按 apikey
+        分文件，按 workdir 走会挡不住同一个 agent 的双跑）。两处拼法一不一致，安装器就永远
+        看不到 listener 拿的那把锁，于是「已经连上了」被判成「未连上」并回滚掉刚装好的任务。
+
+        `lock_key`（install.json 里记下的那把）优先：status/uninstall 没有 apikey 时也能定位。
         """
         if self.lock_key:
             return self.lock_key
-        if self.agent_id:
-            return f"agent-{self.agent_id}"
         if self.api_key:
             return hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:12]
-        return "agent-default"
+        return f"agent-{self.agent_id}"
 
     @property
     def lock_path(self) -> Path:
@@ -169,6 +185,8 @@ class InstallResult:
     checks: list[Check] = field(default_factory=list)
     task_registered: bool = False
     started: bool = False
+    #: 回滚/卸载时清掉的残留 listener 进程数（回滚干净没干净，看这个数）
+    reaped_processes: int = 0
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -177,6 +195,7 @@ class InstallResult:
             "checks": [c.to_payload() for c in self.checks],
             "task_registered": self.task_registered,
             "started": self.started,
+            "reaped_processes": self.reaped_processes,
         }
 
 
@@ -328,16 +347,10 @@ def _run(
     spec: InstallSpec,
     args: Sequence[str],
     *,
-    check: bool = False,
-    capture: bool = True,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess:
-    runner = spec.runner or subprocess.run
-    return runner(
-        list(args),
-        check=check,
-        capture_output=capture,
-        text=True,
-    )
+    """跑一条外部命令：统一走 `run_win`，输出按控制台编码容错解码（绝不抛 UnicodeDecodeError）。"""
+    return run_win(list(args), runner=spec.runner, timeout=timeout)
 
 
 def _register(spec: InstallSpec) -> tuple[bool, str]:
@@ -387,40 +400,74 @@ def _start(spec: InstallSpec) -> tuple[bool, str]:
     return True, "已启动 systemd 单元"
 
 
-def _kill_listener_processes(spec: InstallSpec) -> list[int]:
-    """按 workdir 精确清理 listener 进程，返回被杀掉的 pid。
+def _pids(text: str | None) -> list[int]:
+    return [int(token) for token in (text or "").split() if token.strip().isdigit()]
 
-    踩过的坑：`schtasks /End` 只结束外层的 cmd.exe，`.cmd` 里拉起的 python 变成孤儿
-    继续跑，任务状态却仍算 Running，于是下次 `/Run` 被系统跳过、install 一直等不到锁。
-    所以停任务之后必须自己按命令行把进程杀掉。用 `--workdir` 匹配是因为安装器总会带上
-    `--agent-id`，workdir 里带 agent id，天然不会误伤同一台机器上别的 agent。
+
+def _find_listener_processes(spec: InstallSpec) -> list[int]:
+    """按 workdir 找 listener 进程（`-m app.agent.listener ... --workdir <workdir>`）。
+
+    用 `--workdir` 匹配是因为安装器总会带上 `--agent-id`，workdir 里带 agent id，
+    天然不会误伤同一台机器上别的 agent。
     """
     needle = str(spec.resolved_workdir)
-    killed: list[int] = []
     if spec.os_name == "nt":
         script = (
             "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
             f"Where-Object {{ $_.CommandLine -like '*app.agent.listener*' -and $_.CommandLine -like '*{needle}*' }} | "
             "ForEach-Object { $_.ProcessId }"
         )
-        query = _run(spec, ["powershell", "-NoProfile", "-NonInteractive", "-Command", script])
-        for token in (query.stdout or "").split():
-            if token.strip().isdigit():
-                pid = int(token)
-                _run(spec, ["taskkill", "/F", "/T", "/PID", str(pid)])
-                killed.append(pid)
-        return killed
+        query = _run(
+            spec, ["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout=20.0
+        )
+        return _pids(query.stdout)
 
-    match = _run(spec, ["pgrep", "-f", f"app.agent.listener.*{needle}"])
-    for token in (match.stdout or "").split():
-        if token.strip().isdigit():
-            pid = int(token)
-            _run(spec, ["kill", "-TERM", str(pid)])
-            killed.append(pid)
+    match = _run(spec, ["pgrep", "-f", f"app.agent.listener.*{needle}"], timeout=10.0)
+    return _pids(match.stdout)
+
+
+def _terminate(spec: InstallSpec, pid: int, *, force: bool) -> None:
+    if spec.os_name == "nt":
+        _run(spec, ["taskkill", "/F", "/T", "/PID", str(pid)], timeout=10.0)
+    else:
+        _run(spec, ["kill", "-KILL" if force else "-TERM", str(pid)], timeout=10.0)
+
+
+def _wait_processes_gone(spec: InstallSpec, *, timeout: float = PROCESS_GONE_TIMEOUT_SECONDS) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _find_listener_processes(spec):
+            return True
+        time.sleep(PROCESS_GONE_POLL_SECONDS)
+    return not _find_listener_processes(spec)
+
+
+def _kill_listener_processes(spec: InstallSpec) -> list[int]:
+    """按 workdir 清理 listener 进程，**确认进程真的消失**后返回被杀掉的 pid。
+
+    踩过的坑 1：`schtasks /End` 只结束外层的 cmd.exe，`.cmd` 里拉起的 python 变成孤儿
+    继续跑，任务状态却仍算 Running，于是下次 `/Run` 被系统跳过、install 一直等不到锁。
+
+    踩过的坑 2（item 135）：`taskkill` 是**异步**的——返回 0 只代表信号送到了，进程可能还在
+    退出；`.cmd` 里的 python 也可能在 kill 之后才起来。所以杀掉之后要轮询确认消失，
+    还活着就再杀一轮。回滚后仍有一个 python 在心跳，就是漏了这一步。
+    """
+    killed: list[int] = []
+    for attempt in (1, 2):
+        pids = _find_listener_processes(spec)
+        if not pids:
+            return killed
+        for pid in pids:
+            if pid not in killed:
+                killed.append(pid)
+            _terminate(spec, pid, force=attempt > 1)
+        if _wait_processes_gone(spec):
+            return killed
     return killed
 
 
-def _stop_and_unregister(spec: InstallSpec) -> list[str]:
+def _stop_and_unregister(spec: InstallSpec) -> tuple[list[str], int]:
+    """停任务 + 删注册 + 清残留进程；返回（命令报错文本, 清掉的进程数）。"""
     notes: list[str] = []
     task = task_name(spec.agent_id)
     if spec.os_name == "nt":
@@ -428,8 +475,7 @@ def _stop_and_unregister(spec: InstallSpec) -> list[str]:
             result = _run(spec, args)
             if result.returncode != 0:
                 notes.append((result.stderr or result.stdout or "").strip()[:200])
-        _kill_listener_processes(spec)
-        return notes
+        return notes, len(_kill_listener_processes(spec))
 
     unit = unit_name(spec.agent_id)
     _run(spec, ["systemctl", "--user", "stop", unit])
@@ -437,8 +483,7 @@ def _stop_and_unregister(spec: InstallSpec) -> list[str]:
     if spec.unit_path.exists():
         spec.unit_path.unlink()
         _run(spec, ["systemctl", "--user", "daemon-reload"])
-    _kill_listener_processes(spec)
-    return notes
+    return notes, len(_kill_listener_processes(spec))
 
 
 def task_registered(spec: InstallSpec) -> bool:
@@ -457,13 +502,96 @@ def lock_held(spec: InstallSpec) -> bool:
     return True
 
 
-def _wait_started(spec: InstallSpec, *, timeout: float = START_TIMEOUT_SECONDS) -> bool:
+def _iso_epoch(value: object) -> float | None:
+    """`to_beijing_iso` 出来的 `2026-11-24T09:17:55+08:00` → epoch 秒；解不出来返回 None。"""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return None
+
+
+def _backend_reports_connected(spec: InstallSpec, *, since: float, timeout: float = 5.0) -> tuple[bool, str]:
+    """问平台「这个 agent 现在在线吗」：`GET /api/v1/listener/status`（带该 agent 的 apikey）。
+
+    为什么不用 `/agent/me`：那个接口返回身份与 mandate，**没有心跳时间**，判不了「刚刚连上」。
+    `listener/status` 给的 `online + last_seen_at` 才是平台侧的事实（90s 内有心跳算在线）。
+
+    还要卡 `since`：装之前那个旧实例可能刚打过心跳，`online` 会短暂为真，不能算这次装成功。
+    """
+    if not spec.api_key:
+        return False, "没有 apikey，跳过后端在线探测"
+    url = f"{spec.base_url.rstrip('/')}/api/v1/listener/status"
+    try:
+        response = httpx.get(
+            url, headers={"authorization": f"Bearer {spec.api_key}"}, timeout=timeout
+        )
+    except httpx.HTTPError as exc:
+        return False, f"后端在线探测失败：{exc.__class__.__name__}"
+    if response.status_code != 200:
+        return False, f"{url} 返回 HTTP {response.status_code}"
+    data = response.json().get("data") or {}
+    last_seen = data.get("last_seen_at")
+    if not data.get("online"):
+        return False, f"后端报告 listener 离线（last_seen_at={last_seen}）"
+    last_seen_epoch = _iso_epoch(last_seen)
+    if last_seen_epoch is not None and last_seen_epoch < since - CLOCK_SKEW_SECONDS:
+        return False, f"后端最近心跳 {last_seen} 早于本次安装时刻"
+    return True, f"后端确认在线（last_seen_at={last_seen}）"
+
+
+def _log_shows_connected(spec: InstallSpec, *, offset: int) -> tuple[bool, str]:
+    """日志里这次安装之后有没有心跳成功记录（只认 `offset` 之后新写进去的部分）。"""
+    path = spec.log_path
+    if not path.exists():
+        return False, f"日志不存在：{path}"
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return False, f"读日志失败：{exc.__class__.__name__}"
+    text = decode_console(data[max(offset, 0) :])
+    for line in text.splitlines():
+        if all(marker in line for marker in HEARTBEAT_LOG_MARKERS):
+            return True, f"日志出现心跳成功：{line.strip()[-100:]}"
+    return False, "日志里还没有本次安装的心跳成功记录"
+
+
+def _is_connected(spec: InstallSpec, *, since: float, log_offset: int) -> tuple[bool, str]:
+    """三条事实任一成立就算连上了：单实例锁 / 平台在线 / 日志心跳成功。"""
+    if lock_held(spec):
+        return True, f"单实例锁已被 listener 持有：{spec.lock_path}"
+    backend_ok, backend_detail = _backend_reports_connected(spec, since=since)
+    if backend_ok:
+        return True, backend_detail
+    log_ok, log_detail = _log_shows_connected(spec, offset=log_offset)
+    if log_ok:
+        return True, log_detail
+    return False, f"{backend_detail}；{log_detail}"
+
+
+def _wait_connected(
+    spec: InstallSpec,
+    *,
+    since: float,
+    log_offset: int = 0,
+    timeout: float = START_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
+    """轮询判活，返回（连上没有, 证据）。
+
+    「证据」无论成败都要留着：成功时写进 message 让人知道凭什么判成功，失败时就是
+    `--json` 里的真实失败原因（item 135：不能再只甩一句「未连上」）。
+    """
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if lock_held(spec):
-            return True
-        time.sleep(START_POLL_SECONDS)
-    return False
+    evidence = "还没开始探测"
+    while True:
+        connected, evidence = _is_connected(spec, since=since, log_offset=log_offset)
+        if connected:
+            return True, evidence
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, evidence
+        time.sleep(min(START_POLL_SECONDS, remaining))
 
 
 # ---------------------------------------------------------------- 用例
@@ -547,7 +675,13 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
         checks.append(Check("previous_task", True, "已清理同名旧任务"))
 
     if lock_held(spec):
-        return InstallResult(False, "已有 listener 在运行（锁被占用），先 uninstall 或退出旧进程", checks)
+        return InstallResult(
+            False,
+            f"已有 listener 在运行（单实例锁被占用：{spec.lock_path}）。"
+            "先停掉旧实例或对它执行 uninstall 再装；旧版任务名可能是 "
+            f"{LEGACY_TASK_NAME}（无 agent 后缀）",
+            checks,
+        )
 
     spec.install_home.mkdir(parents=True, exist_ok=True)
     key_created = _write_key_file(spec)
@@ -581,24 +715,60 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
     registered, detail = _register(spec)
     if not registered:
         _cleanup_files(spec, remove_key=key_created)
-        return InstallResult(False, f"注册系统任务失败：{detail}", checks)
+        return InstallResult(False, f"注册系统任务失败：{detail or '命令没有输出'}", checks)
+
+    # 两条「连上了」的判据都有时间语义：平台心跳要晚于安装开始，日志只认新追加的部分。
+    # 基准必须在 `/Run` 之前取，否则旧实例的心跳会被算成这次的成功。
+    timeout = wait if wait is not None else START_TIMEOUT_SECONDS
+    since = time.time()
+    log_offset = spec.log_path.stat().st_size if spec.log_path.exists() else 0
 
     started, start_detail = _start(spec)
     if not started:
-        _stop_and_unregister(spec)
-        _cleanup_files(spec, remove_key=key_created)
-        return InstallResult(False, f"启动失败：{start_detail}", checks, task_registered=False)
-
-    if not _wait_started(spec, timeout=wait if wait is not None else START_TIMEOUT_SECONDS):
-        _stop_and_unregister(spec)
+        notes, reaped = _stop_and_unregister(spec)
         _cleanup_files(spec, remove_key=key_created)
         return InstallResult(
             False,
-            f"任务已注册但 {int(wait or START_TIMEOUT_SECONDS)}s 内未连上；已回滚。看日志：{spec.log_path}",
+            f"启动失败：{start_detail or '命令没有输出'}{_reaped_text(reaped)}{_notes_text(notes)}",
             checks,
+            reaped_processes=reaped,
         )
 
-    return InstallResult(True, f"已安装并启动，日志：{spec.log_path}", checks, True, True)
+    connected, evidence = _wait_connected(
+        spec, since=since, log_offset=log_offset, timeout=timeout
+    )
+    if connected:
+        return InstallResult(
+            True, f"已安装并启动（{evidence}），日志：{spec.log_path}", checks, True, True
+        )
+
+    tail = " | ".join(_tail(spec.log_path, lines=3))
+    # 超时 ≠ 没装上。先查事实再决定回不回滚：任务在、进程在，就不要把正在尝试连接的
+    # 实例连任务一起删掉（那会同时留下没人管的孤儿进程）。
+    registered_now = task_registered(spec)
+    alive = bool(_find_listener_processes(spec)) or lock_held(spec)
+    if registered_now and alive:
+        return InstallResult(
+            False,
+            f"任务已注册且进程在运行，但 {int(timeout)}s 内未确认心跳（{evidence}）；"
+            f"未回滚，现场保留。日志：{spec.log_path}"
+            + (f"；末行：{tail}" if tail else ""),
+            checks,
+            task_registered=True,
+            started=True,
+        )
+
+    notes, reaped = _stop_and_unregister(spec)
+    _cleanup_files(spec, remove_key=key_created)
+    return InstallResult(
+        False,
+        f"任务已注册但 {int(timeout)}s 内未连上（{evidence}）；已回滚，"
+        f"已清理残留进程 {reaped} 个。"
+        + (f"日志末行：{tail}" if tail else f"看日志：{spec.log_path}")
+        + _notes_text(notes),
+        checks,
+        reaped_processes=reaped,
+    )
 
 
 def spec_from_config(spec: InstallSpec) -> InstallSpec:
@@ -640,10 +810,10 @@ def configured_agent_ids() -> list[int]:
 
 
 def uninstall(spec: InstallSpec) -> InstallResult:
-    notes = _stop_and_unregister(spec)
+    notes, reaped = _stop_and_unregister(spec)
     _cleanup_files(spec)
     message = "已卸载" if not notes else f"已卸载（部分命令报错：{'; '.join(notes)}）"
-    return InstallResult(True, message)
+    return InstallResult(True, message + _reaped_text(reaped), reaped_processes=reaped)
 
 
 def status(spec: InstallSpec) -> dict[str, object]:
@@ -659,6 +829,7 @@ def status(spec: InstallSpec) -> dict[str, object]:
         "key_file": str(spec.key_path),
         "script": str(spec.run_script),
         "log": str(spec.log_path),
+        "lock": str(spec.lock_path),
         "log_tail": _tail(spec.log_path),
     }
 
@@ -706,11 +877,21 @@ def _cleanup_files(spec: InstallSpec, *, remove_key: bool = False) -> None:
         spec.key_path.unlink()
 
 
+def _reaped_text(count: int) -> str:
+    return f"；已清理残留进程 {count} 个" if count else ""
+
+
+def _notes_text(notes: list[str]) -> str:
+    return f"；卸载命令报错：{'; '.join(notes)}" if notes else ""
+
+
 def _tail(path: Path, lines: int = 5) -> list[str]:
     if not path.exists():
         return []
     try:
-        content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # listener 日志是 UTF-8（脚本里钉了 PYTHONUTF8=1），但启动失败时可能混进
+        # GBK 的原生命令输出：统一走容错解码，别让读日志本身抛异常
+        content = decode_console(path.read_bytes()).splitlines()
     except OSError:
         return []
     return content[-lines:]

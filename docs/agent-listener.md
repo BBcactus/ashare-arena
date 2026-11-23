@@ -248,7 +248,9 @@ python -m app.agent.listener.installer status --agent-id 3      # 回读 install
 python -m app.agent.listener.installer uninstall --agent-id 3
 ```
 
-`--json` 输出机器可读结果（`{ok,message,checks[],task_registered,started}`），供前端「接入 agent 向导」调用。
+`--json` 输出机器可读结果（`{ok,message,checks[],task_registered,started,reaped_processes}`），
+供前端「接入 agent 向导」调用。`message` 里必须带**真实失败原因**（哪条判据不成立、命令 stderr 原文、
+日志末行），不允许只给一句「未连上」。
 
 ### 13.2 自检四项（任一项失败即不安装）
 
@@ -292,18 +294,47 @@ key 在 `~/.arena-runs/agent-<id>/api-key`（见 13.3），会话记录落在 `~
 
 `run.cmd` 里固定 `PYTHONUTF8=1` + `PYTHONIOENCODING=utf-8`——计划任务没有控制台，不设这两项日志里的中文会变成问号。
 
-### 13.5 装完必须证明它活着
+### 13.5 装完必须证明它活着（查事实，不看命令文本）
 
-写入启动器 → 触发一次 → 每 2s 探一次 `lock_path`（`~/.arena-runs/listener-agent-<id>.lock`；
-锁真的被持有才算成功。**探锁比按进程名/任务状态判断可靠**——同名任务被覆盖后旧实例可能还留在
-Running 状态，而锁是谁在持有一目了然。超时（默认 60s）则**回滚**：停任务、删启动脚本、回读状态。
+写入启动器 → 触发一次 → 每 2s 探三条**事实**，任一成立即算连上：
+
+1. 单实例锁被持有：`~/.arena-runs/listener-<apikey 哈希>.lock`，锁标识必须与
+   `ListenerConfig.lock_path` **逐字同算法**（优先 `sha256(apikey)[:12]`，见 §13.6 的坑）；
+2. 平台侧在线：`GET /api/v1/listener/status`（带该 agent 的 apikey）返回 `online: true`，
+   且 `last_seen_at` 晚于本次安装开始时刻（安装前旧实例的心跳不能算这次成功）；
+3. 日志侧心跳：`listener.log` 中**安装开始之后新追加**的部分出现 `agent/heartbeat` + `200`。
+
+**为什么不看命令输出**（item 135 的根因）：中文 Windows 的 `schtasks` 输出是控制台代码页（GBK/936），
+而本仓库的 Python 侧常被 `PYTHONUTF8=1` 顶成 UTF-8；`subprocess.run(text=True, encoding="utf-8")`
+的读线程会抛 `UnicodeDecodeError: 'utf-8' codec can't decode byte 0xb4 in position 0`，`stdout` 变成
+`None`，安装器于是把「任务已注册 + listener 已在心跳」误判成「未连上」并回滚掉刚装好的任务。
+所有外部命令现在统一走 `app/agent/listener/win_console.py` 的 `run_win`：读字节，按
+控制台首选编码 → UTF-8 → GBK → `errors="replace"` 逐级降级，**任何情况都不抛解码异常**；
+命令不存在/超时也折成 `returncode`（127/124）而不是 traceback。
+
+超时（默认 60s）分两种，不再一律回滚：
+
+- **任务已注册 + 进程在跑** → **不回滚**，保留现场：message 写明「未确认心跳」+ 证据 + 日志末行。
+  此时回滚只会把正在重连的实例连任务一起删掉，还在机器上留下没人管的孤儿进程。
+- **任务没注册成 / 进程已退出** → 回滚：`schtasks /End` → 按 workdir 杀残留进程 →
+  **轮询确认进程真的消失** → 才删启动脚本；`--json` 给 `reaped_processes` 与
+  「已清理残留进程 N 个」。
 
 ### 13.6 停不干净会滚雪球（踩过的坑）
 
-`schtasks /End` 只结束外层 `cmd.exe`，`.cmd` 里拉起来的 `python` 会变成孤儿继续跑、任务状态却仍算
-Running；于是下一次 `schtasks /Run` 被系统当成"已在运行"直接跳过，install 永远等不到锁。
+**坑 1：`schtasks /End` 只结束外层 `cmd.exe`**，`.cmd` 里拉起来的 `python` 会变成孤儿继续跑、任务状态
+却仍算 Running；于是下一次 `schtasks /Run` 被系统当成"已在运行"直接跳过，install 永远等不到锁。
 
-所以卸载/重装都会在 `/End` 之后按 **`--workdir`** 精确清理进程（`Get-CimInstance` 筛
+**坑 2：`taskkill` 是异步的**（item 135），返回 0 只代表信号送到了，进程可能还在退出；`.cmd` 里的
+python 也可能在 kill 之后才起来。所以回滚必须「杀 → 轮询确认消失 → 还不消失再杀一轮」，确认进程
+消失之后才删文件；否则「已回滚」的现场里会留着一个继续心跳的孤儿。
+
+**坑 3：锁名两处拼法不一致**（item 135）。安装器原来优先用 `agent-<id>` 当锁标识，而 listener 用的是
+`sha256(apikey)[:12]`（按 apikey 分文件，才不会挡住同机多 agent），于是安装器永远探不到 listener 拿的
+那把锁，60s 后照样误判失败。现在 `InstallSpec.lock_identifier()` 与 `ListenerConfig.lock_path` 同算法，
+单测 `test_installer_lock_path_matches_listener_algorithm` 守着这条契约。
+
+卸载/重装都会在 `/End` 之后按 **`--workdir`** 精确清理进程（`Get-CimInstance` 筛
 `python.exe` + `CommandLine -like '*app.agent.listener*' + '*<workdir>*'` → `taskkill /F /T`；POSIX 用
 `pgrep -f`）。按 workdir 匹配是因为安装器必然带 `--agent-id`、workdir 里带 agent id，天生不会误伤
 同一台机器上别的 agent 的 listener。`install` 发现同名任务残留时也会先做一次这套清理。
@@ -312,11 +343,12 @@ Running；于是下一次 `schtasks /Run` 被系统当成"已在运行"直接跳
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| `install` 报「40s/60s 内未连上」 | 自检过了但进程没起来 | 看 `~/.arena-runs/listener/listener.log` 尾部；`status` 会给 `log_tail` |
+| `install` 报「60s 内未连上」 | 三条判据（锁/平台在线/日志心跳）都没成立 | 看 message 里的证据与日志末行；进程还活着时不会回滚 |
+| `install` 报「已有 listener 在运行」 | 单实例锁被占（升级前装的旧实例，任务名可能是无后缀的 `ArenaAgentListener`） | 先 `schtasks /End /TN ArenaAgentListener` 停旧任务，或用旧任务名卸载后再装 |
 | 日志 0 字节 | 启动脚本不可执行/不可写（ACL、`cd` 失败） | 手工执行 `run.cmd` 复现 |
 | 日志里 `401 Unauthorized` | apikey 失效 | 重新签发 key 再 `install` |
 | `status` 显示 `running:false` 但任务在 | 孤儿被杀或任务被系统禁用 | `install` 会自动清理同名任务后重装 |
-| 前端 agent 一直"离线" | 心跳没打出去 | 检查 listener 是否真在跑（`running` 应为 true） |
+| 前端 agent 一直"离线" | 心跳没打出去 | 检查 listener 是否真在跑（`status` 应为 true） |
 
 ## 14. 从服务器安装（用户视角，无需仓库）
 
