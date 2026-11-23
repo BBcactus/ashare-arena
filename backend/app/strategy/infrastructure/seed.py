@@ -656,19 +656,120 @@ PRESET_ROLES: list[dict[str, Any]] = [
 ]
 
 
+#: 20 个预设角色「选它时带出的事件订阅」（`docs/event-catalog.md` §常见问题）。
+#:
+#: 只写**这个角色打法真正要看**的 3–6 条，不写 `market.*` 这种全订阅——预设一旦
+#: 全覆盖就等于没有预设，唤醒噪音反而更大。三条口径：
+#:
+#: - 打板/首板：涨停、板块合力、收盘定版池，外加「打板挂单最常被价格笼子拒」；
+#: - 接力：涨停、梯队合力、龙虎榜（接力资金是谁），不看单票基本面；
+#: - 低吸/回踩/趋势：跌停（情绪冰点）、板块异动、观察池命中、止盈提醒；
+#: - 基金经理（60d 长线）：板块异动、政策快讯、跌停、止盈，日频足够。
+#:
+#: **不写 `schedule.*`**：节律事件只有 agent 自己 `wake_schedule` 声明 agenda 后才会
+#: 定向发出（item 110 的诊断），塞进预设只会制造「订阅了永远不来」的假象。
+#: **P0 安全底线不在表里**：`human.directive` / `kill_switch` / 熔断这类事件由带出
+#: 逻辑统一附上（见 `identity/application/preset_subscriptions.py`），角色可以不关心
+#: 风控，但 owner 的指令必须能叫醒它。
+PRESET_ROLE_SUBSCRIPTIONS: dict[str, list[str]] = {
+    # ---- 4 个基础角色
+    "稳健打板手": ["market.limit_up", "market.sector_surge", "market.zt_pool_final", "trading.order_rejected"],
+    "接力选手": ["market.limit_up", "market.sector_surge", "market.lhb_publish", "market.zt_pool_final"],
+    "低吸潜伏": [
+        "market.limit_down",
+        "market.watch_hit",
+        "market.sector_surge",
+        "trading.order_filled",
+        "risk.take_profit",
+    ],
+    "趋势跟随": ["market.sector_surge", "market.limit_up", "market.limit_down", "risk.take_profit"],
+    # ---- 11 个游资
+    "章盟主": ["market.limit_up", "market.sector_surge", "market.zt_pool_final", "market.lhb_publish"],
+    "陈小群": ["market.limit_up", "market.limit_down", "market.sector_surge", "market.zt_pool_final"],
+    "作手新一": ["market.limit_up", "market.limit_down", "market.watch_hit", "market.sector_surge"],
+    "赵老哥": ["market.limit_up", "market.sector_surge", "market.zt_pool_final", "trading.order_rejected"],
+    "炒股养家": ["market.limit_up", "market.sector_surge", "market.news_flash", "market.zt_pool_final"],
+    "佛山无影脚": ["market.limit_up", "market.sector_surge", "market.zt_pool_final", "trading.order_rejected"],
+    "欢乐海岸": ["market.limit_up", "market.sector_surge", "market.lhb_publish", "market.zt_pool_final"],
+    "拉萨天团": ["market.limit_up", "market.sector_surge", "trading.order_rejected", "market.zt_pool_final"],
+    "成都帮": ["market.limit_up", "market.sector_surge", "market.news_flash", "market.zt_pool_final"],
+    "宁波桑田路": ["market.limit_up", "market.sector_surge", "market.lhb_publish", "market.zt_pool_final"],
+    "独股一箭": ["market.watch_hit", "market.limit_down", "market.sector_surge", "risk.take_profit"],
+    # ---- 5 个基金经理（长线，事件模型里没有行业级事件，5 人同口径）
+    "张坤": ["market.sector_surge", "market.news_flash", "market.limit_down", "risk.take_profit"],
+    "葛兰": ["market.sector_surge", "market.news_flash", "market.limit_down", "risk.take_profit"],
+    "刘格菘": ["market.sector_surge", "market.news_flash", "market.limit_down", "risk.take_profit"],
+    "朱少醒": ["market.sector_surge", "market.news_flash", "market.limit_down", "risk.take_profit"],
+    "谢治宇": ["market.sector_surge", "market.news_flash", "market.limit_down", "risk.take_profit"],
+}
+
+#: 9 个预设打法的补充订阅，**比角色更细一层**：角色表达性格与仓位，打法只补「这套
+#: 动作盯什么」。两者按并集去重后带出。自定义角色（没配 preset_subscriptions）绑一个
+#: 打法也能拿到可用的默认订阅——这就是把打法也配一份的理由。
+PRESET_PLAYBOOK_SUBSCRIPTIONS: dict[str, list[str]] = {
+    "daban": ["market.limit_up", "market.sector_surge"],
+    "jieli": ["market.limit_up", "market.lhb_publish"],
+    "erjin3": ["market.limit_up", "market.zt_pool_final"],
+    "shouyin": ["market.limit_down", "market.watch_hit"],
+    "shouban": ["market.limit_up", "market.sector_surge"],
+    "ma5_pullback": ["market.watch_hit", "risk.take_profit"],
+    "trend_follow": ["market.sector_surge", "risk.take_profit"],
+    "low_absorb": ["market.limit_down", "market.watch_hit"],
+    "sector_rotate": ["market.sector_surge", "market.news_flash"],
+}
+
+
+def role_preset_subscriptions(name: str) -> list[str]:
+    """预设角色的带出订阅（未配的角色返回空数组，调用方不要 `or` 成别的默认值）。"""
+    return list(PRESET_ROLE_SUBSCRIPTIONS.get(name, []))
+
+
+def playbook_preset_subscriptions(key: str) -> list[str]:
+    """预设打法的补充订阅（同上）。"""
+    return list(PRESET_PLAYBOOK_SUBSCRIPTIONS.get(key, []))
+
+
+def _role_row(role: dict[str, Any]) -> dict[str, Any]:
+    """种子行 = 角色定义 + 它的预设订阅（订阅单独成表，审阅时一屏能看完 20 个角色）。"""
+    row = dict(role)
+    row["preset_subscriptions"] = role_preset_subscriptions(role["name"])
+    return row
+
+
+def _playbook_row(playbook: dict[str, Any]) -> dict[str, Any]:
+    """打法行的 `template` 里带一份 `preset_subscriptions`；`template` 允许额外键。"""
+    row = dict(playbook)
+    row["template"] = {
+        **playbook["template"],
+        "preset_subscriptions": playbook_preset_subscriptions(playbook["key"]),
+    }
+    return row
+
+
 async def seed_presets(session: AsyncSession) -> None:
     """幂等补齐预设：`ON CONFLICT DO NOTHING`，已存在的行（含 owner 改过的）原样保留。"""
     await session.execute(
         pg_insert(PlaybookRow)
-        .values(list(PRESET_PLAYBOOKS))
+        .values([_playbook_row(p) for p in PRESET_PLAYBOOKS])
         .on_conflict_do_nothing(index_elements=["key"])
     )
     await session.execute(
         pg_insert(RoleRow)
-        .values(list(PRESET_ROLES))
+        .values([_role_row(r) for r in PRESET_ROLES])
         .on_conflict_do_nothing(index_elements=["name"])
     )
     await session.commit()
+
+
+__all__ = [
+    "PRESET_PLAYBOOKS",
+    "PRESET_PLAYBOOK_SUBSCRIPTIONS",
+    "PRESET_ROLES",
+    "PRESET_ROLE_SUBSCRIPTIONS",
+    "playbook_preset_subscriptions",
+    "role_preset_subscriptions",
+    "seed_presets",
+]
 
 
 __all__ = ["PRESET_PLAYBOOKS", "PRESET_ROLES", "seed_presets"]

@@ -32,6 +32,7 @@ from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, UserDep, require_owner
 from app.identity.application.agents import (
     APIKEY_TTL_DAYS,
+    DEFAULT_BUDGET,
     PAIRING_CODE_TTL_HOURS,
     CreateAgent,
     DeleteAgent,
@@ -48,6 +49,7 @@ from app.identity.application.onboarding import (
     onboarding_prompt,
 )
 from app.identity.application.presence import heartbeat, presence_map
+from app.identity.application.preset_subscriptions import ApplyRolePresetSubscriptions
 from app.identity.application.users import (
     GetMyAgent,
     ListMyAgents,
@@ -486,8 +488,14 @@ class UpdateMyAgentBody(BaseModel):
 
 @router.patch("/my/agents/{agent_id}")
 async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody):
-    """改名 / 改打法 / 改 mandate / 开关自动执行——身份不动，记忆与历史全保留。"""
+    """改名 / 改打法 / 改 mandate / 开关自动执行——身份不动，记忆与历史全保留。
+
+    **换角色（或换打法）会带出预设订阅**：当前订阅为空就写入角色 ∪ 打法的预设
+    （外加 P0 安全底线）并回执 `applied`；已有订阅一律不覆盖，只回 `suggested`
+    让前端提示「还可以订阅这几条」。预设只是默认值，之后增删照旧。
+    """
     changes = body.model_dump(exclude_unset=True)
+    preset: dict | None = None
     async with session_scope() as session:
         before = await _owned_agent(session, user, agent_id)
         agent = await UpdateAgentProfile(
@@ -498,6 +506,20 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
             detail["autoexec_enabled"] = {
                 "before": before.autoexec_enabled,
                 "after": agent.autoexec_enabled,
+            }
+        if "role" in changes or "playbook_id" in changes:
+            preset = await ApplyRolePresetSubscriptions(
+                SqlEventStore(session), SqlRoleCatalog(session)
+            ).execute(
+                agent_id=agent_id,
+                role=agent.role,
+                playbook_id=agent.playbook_id,
+                budget=dict(DEFAULT_BUDGET),
+            )
+            detail["preset_subscriptions"] = {
+                "role": preset["role"],
+                "applied": preset["applied"],
+                "suggested": preset["suggested"],
             }
         await audit_record(
             session,
@@ -512,7 +534,10 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
             ),
         )
         await session.commit()
-    return api_ok(agent_payload(agent))
+    payload = agent_payload(agent)
+    if preset is not None:
+        payload["subscription_preset"] = preset
+    return api_ok(payload)
 
 
 @router.post("/my/agents/{agent_id}/unbind")

@@ -485,6 +485,10 @@ function RoleDetail({ role }: { role: StrategyRole }) {
       <DetailRow label="风格" value={role.style} />
       <DetailRow label="持有周期" value={role.horizon} />
       <DetailRow label="标签" value={role.tags.join(" / ") || null} />
+      <DetailRow
+        label="预设订阅"
+        value={(role.preset_subscriptions ?? []).join(" / ") || null}
+      />
       {BRIEF_FIELDS.map(({ key, label }) => (
         <DetailRow key={key} label={label} value={brief[key] ?? null} />
       ))}

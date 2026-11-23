@@ -44,6 +44,21 @@ export function engineLabel(engine?: string | null): string {
   return AGENT_ENGINES.find((item) => item.value === engine)?.label ?? engine;
 }
 
+/**
+ * 绑定/切换角色时后端按预设带出订阅后的回执（item 137）。
+ *
+ * `applied` 非空 = 当时订阅为空、已直接把这几条写进去；为空而 `suggested` 非空 =
+ * 已有订阅没被覆盖，这几条只是「角色建议再订阅」。
+ */
+export interface AgentSubscriptionPreset {
+  role: string;
+  role_preset?: string[];
+  playbook_preset?: string[];
+  preset?: string[];
+  applied: string[];
+  suggested: string[];
+}
+
 export interface MyAgent {
   agent_id: number;
   principal_id: number;
@@ -75,6 +90,8 @@ export interface MyAgent {
   missing_capabilities?: string[];
   /** 软删水位：有历史的 agent 删除后行还在，列表里显示「已删除」并可看历史。 */
   deleted_at?: string | null;
+  /** 只有 `PATCH /my/agents/{id}` 改了角色或打法时才有这个键。 */
+  subscription_preset?: AgentSubscriptionPreset;
 }
 
 /**

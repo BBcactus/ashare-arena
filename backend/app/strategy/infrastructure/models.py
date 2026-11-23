@@ -75,6 +75,9 @@ class RoleRow(Base):
     tags: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )  # 展示用分类标签：游资 / 基金经理 / 短线…（不参与风控判定）
+    preset_subscriptions: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )  # 绑定此角色时带出的预设事件订阅（只是默认值，用户/agent 之后可增删）
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
     agent_id: Mapped[int | None] = mapped_column(ID)  # 创建者 agent（来源标记，不再决定归属）
     user_id: Mapped[int | None] = mapped_column(ID)  # 归属用户：同一用户名下 agent 都可选用

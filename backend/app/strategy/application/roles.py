@@ -184,6 +184,7 @@ class CreateRole:
         horizon: Any = None,
         brief: Any = None,
         tags: Any = None,
+        preset_subscriptions: Any = None,
         source: Any = "user",
         agent_id: int | None = None,
         user_id: int | None = None,
@@ -206,6 +207,7 @@ class CreateRole:
             horizon=horizon,
             brief=brief,
             tags=tags,
+            preset_subscriptions=preset_subscriptions,
             source=source,
             agent_id=agent_id,
             user_id=user_id,
@@ -243,6 +245,7 @@ class UpdateRole:
         horizon: Any = None,
         brief: Any = _UNSET,
         tags: Any = None,
+        preset_subscriptions: Any = None,
         status: Any = None,
         visibility: Any = None,
         new_name: Any = None,
@@ -273,6 +276,11 @@ class UpdateRole:
             horizon=horizon if horizon is not None else existing.horizon,
             brief=brief if brief is not _UNSET else existing.brief,
             tags=tags if tags is not None else existing.tags,
+            preset_subscriptions=(
+                preset_subscriptions
+                if preset_subscriptions is not None
+                else existing.preset_subscriptions
+            ),
             source=existing.source,
             agent_id=existing.agent_id,
             user_id=existing.user_id,
@@ -292,6 +300,7 @@ class UpdateRole:
             horizon=role.horizon,
             brief=role.brief,
             tags=role.tags,
+            preset_subscriptions=role.preset_subscriptions,
             visibility=role.visibility,
             shared=role.shared,
             status=role.status,

@@ -176,6 +176,13 @@ class RoleCreateBody(BaseModel):
     tags: list[str] | None = Field(
         None, description="展示用分类标签，如 [游资, 打板, 短线]；空=无标签"
     )
+    preset_subscriptions: list[str] | None = Field(
+        None,
+        description=(
+            "绑定此角色时带出的预设事件订阅（事件类型或 `域.*` 通配）；"
+            "只是默认值，绑定后用户/agent 可随意增删。空=不带出"
+        ),
+    )
     source: str | None = Field(None, description="preset / user / agent（agent 调用时强制 agent）")
     agent_id: int | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
     visibility: str | None = Field(None, description="private / public，默认 private")
@@ -194,6 +201,9 @@ class RoleUpdateBody(BaseModel):
     )
     tags: list[str] | None = Field(
         None, description="整组替换；传 [] 清空。不传则保留原值"
+    )
+    preset_subscriptions: list[str] | None = Field(
+        None, description="整组替换；传 [] 清空（不再带出预设）。不传则保留原值"
     )
     visibility: str | None = Field(None, description="private / public")
     status: str | None = Field(None, description="active / draft")
@@ -453,6 +463,7 @@ async def create_role(
         horizon=body.horizon,
         brief=body.brief,
         tags=body.tags,
+        preset_subscriptions=body.preset_subscriptions,
         source=source,
         agent_id=role_agent_id,
         user_id=actor.user_id,
@@ -492,6 +503,7 @@ async def update_role(
         horizon=body.horizon,
         **({"brief": body.brief} if _provided(body, "brief") else {}),
         tags=body.tags,
+        preset_subscriptions=body.preset_subscriptions,
         visibility=body.visibility,
         status=body.status,
         new_name=body.name,
