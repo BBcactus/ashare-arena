@@ -183,7 +183,8 @@ code_anchor: [backend/app]
 | GET | `/market/ranking?sort=&direction=&page=&page_size=` | 全市场个股排行（涨跌幅/成交额/换手率），**服务端分页**，`pagination.total` 为 A 股总数（约 5900）；`count=` 为兼容旧参数 |
 | GET | `/market/auction-board?page=&page_size=&order=&filter=&q=` | 集合竞价全表（竞价额/竞价涨幅排序，涨停/高开筛选，代码/名称/拼音首字母搜索），服务端分页；数据源为 `auction-snapshot` 每日 09:25–09:31 采集的 `auction_daily` |
 | GET | `/market/search?q=&limit=&kind=` | 个股 + 板块模糊搜索（代码/名称/全拼/首字母，精确代码优先；limit 1–50） |
-| GET | `/market/index-snapshot` | 6 个 A 股指数最新点位 + 9 个外盘（盘中缺当日时按指数补实时；外盘缺失 `unavailable=true`，不换标的）。每个 index 带 `as_of`（真实数据日）与 `stale`（最新一根不是今天时为 true，前端标「截至 MM-DD」）——顶层 `trade_date` 是交易日，不代表点位属于当天 |
+| GET | `/market/index-snapshot` | 6 个 A 股指数最新点位 + 10 个外盘（盘中缺当日时按指数补实时；外盘缺失 `unavailable=true`，不换标的）。每个 index 带 `as_of`（真实数据日）与 `stale`（最新一根不是今天时为 true，前端标「截至 MM-DD」）——顶层 `trade_date` 是交易日，不代表点位属于当天 |
+| GET | `/market/overseas?symbols=&count=` | 外盘指数**日线/收盘级**（只读库 `overseas_kline`，16:20 同步；请求路径不打上游）。`symbols` 逗号分隔，认 `100.NDX` / `HSI` / `IXIC` / `道指` 等，缺省=全部已配置 10 个；`count` 1–60，默认 1。每标的 `symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source`；**`pct_chg` 是 ratio**（0.0203 = +2.03%，由 close/prev_close 现算，不信库里 `change_pct` 的混口径）。库里没有的标的字段全 `null` + `fact.gaps` 说明（HTTP 仍 200）；`is_final=false` 是该交易日未收盘（值截至 `as_of` 的采集时刻）；`stale=true` 是同步落后于预期交易日 |
 | GET | `/market/news?q=&source=&topic=&days=&date=&page=&page_size=` | 资讯（本地 `news` 表；`news-collect` 每 20 分钟并发采财联社 / 华尔街见闻 / 同花顺三源；`limit` 1–100；不传 `source` 时按标题同题去重（主源 `cls > wscn > ths`），传 `source` 时只回该源且不归并；`topic` 按 `topics.sectors[].name` 过滤，与其它条件 AND） |
 | GET | `/market/news/stats?q=&source=&days=&date=` | 资讯原始统计（不去重）：`total` / `by_source` / `by_day` / `by_topic`（题材计数 Top15）。`source` 只收窄题材榜（切媒体时题材分布跟着变）；`total` / `by_source` / `by_day` 始终全量口径，不因 `source` 归零 |
 | GET | `/market/quotes?codes=600000,000001` | 批量行情（自选表补价用，≤50 只；拿不到的进 `missing`，不当 0） |

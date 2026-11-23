@@ -115,7 +115,7 @@ class SearchMarket:
 
 
 class GetIndexSnapshot:
-    """6 个 A 股指数的最新点位 + 9 个外盘指数（供顶栏指数带与首页卡片）。"""
+    """6 个 A 股指数的最新点位 + 10 个外盘指数（供顶栏指数带与首页卡片）。"""
 
     def __init__(self, kline: KlinePort | None, repo_scope: RepoScope) -> None:
         self._kline = kline

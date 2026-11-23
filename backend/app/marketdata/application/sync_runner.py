@@ -54,7 +54,7 @@ ALL_WHAT = (
     "sprint",
 )
 EXTRA_WHAT = ("flows", "themes", "minute", "seal")
-#: 四张「此前没有日更生产者」的表（item 115）。`overseas` 是 9 条外盘指数、
+#: 四张「此前没有日更生产者」的表（item 115）。`overseas` 是 10 条外盘指数、
 #: `margin` 只取上游最新一行、`pool-flow` 从同交易日已落库的四张表派生，都不需要股票池。
 DAILY_TABLE_WHAT = ("overseas", "margin", "pool-flow")
 #: 个股日线（全市场逐只，5900 只十几分钟到一两个小时），默认不跑，要显式指定。

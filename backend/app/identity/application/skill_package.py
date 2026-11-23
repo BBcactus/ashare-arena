@@ -6,7 +6,7 @@
 description，agent 不会主动用它。
 
 四条构建约束：
-- **正文要瘦**：`SKILL.md` 每次加载都进上下文，67 个工具的全量说明放 `references/`；
+- **正文要瘦**：`SKILL.md` 每次加载都进上下文，68 个工具的全量说明放 `references/`；
 - **references 按场景拆**：单份不超过 `REFERENCE_SIZE_BUDGET`（10KB ≈ 3k token），
   agent 按 `tools-index.md` 的路由只读需要的那一份，不把全量工具书塞进上下文；
 - **构建期现取**：references 读 `docs/`、打法与角色读种子数据、安装脚本读 listener 模块，
@@ -160,8 +160,8 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     (
         "tools-market.md",
         "行情与市场数据",
-        "看盘、涨停池、龙虎榜、板块资金流、竞价、新闻、自选行情",
-        "`quote_get` `kline_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`",
+        "看盘、涨停池、龙虎榜、板块资金流、竞价、新闻、自选行情；盘前看隔夜外盘只作方向参考，不用它定价 A 股",
+        "`quote_get` `kline_get` `overseas_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`",
     ),
     (
         "tools-trading.md",
@@ -189,7 +189,7 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
         "tools-market.md",
         "行情与市场数据工具",
-        "看盘、涨停池、龙虎榜、板块资金流、竞价、新闻。",
+        "看盘、涨停池、龙虎榜、板块资金流、竞价、新闻、外盘日线。",
         ("三、行情类",),
     ),
     (

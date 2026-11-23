@@ -387,7 +387,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "外盘指数日线",
         time(16, 20),
         "overseas",
-        description="9 条外盘指数日线 upsert，落 overseas_kline",
+        description="10 条外盘指数日线 upsert，落 overseas_kline",
         url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
         at_min=time(16, 20),
         job_names=("overseas",),
