@@ -12,6 +12,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from app.agent.application.attachments import AttachmentStore, room_scope, validate_uploads
+from app.agent.application.content_guard import ensure_plain_text
 from app.agent.domain.models import (
     MAX_ROOM_CHARS,
     MAX_ROOM_MEMBERS,
@@ -410,6 +411,7 @@ class SendRoomMessage:
             if not attachments:
                 raise InvalidArgument("消息不能为空")
             text = "[附件]"
+        ensure_plain_text(text, field="房间消息")
         if len(text) > MAX_ROOM_CHARS:
             raise InvalidArgument(f"房间消息超过 {MAX_ROOM_CHARS} 字")
         room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
@@ -562,6 +564,8 @@ class AppendRoomAgentReply:
         text = (content or "").strip()
         if not text:
             raise InvalidArgument("回复不能为空")
+        # 先校验再截断：截断可能把一个控制字符序列切成两半，错误更难定位
+        ensure_plain_text(text)
         if len(text) > MAX_ROOM_CHARS:
             text = text[:MAX_ROOM_CHARS]
         room = await self.repo.get_room(room_id=room_id)

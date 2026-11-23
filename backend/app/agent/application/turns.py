@@ -11,6 +11,9 @@ listener 只把 CLI 输出映射成 `delta/progress/done/error/reset/...` 事件
 """
 from __future__ import annotations
 
+import logging
+
+from app.agent.application.content_guard import strip_invisible_chars
 from app.agent.application.rooms import AppendRoomAgentReply, parse_room_batch_id
 from app.agent.domain.models import (
     MAX_CHAT_CHARS,
@@ -29,6 +32,8 @@ MAX_TURN_EVENTS = 200
 #: 物化进 `meta.blocks` 的上限：卡片条数与思考全文长度（避免一条消息撑爆）
 MAX_BLOCKS = 20
 MAX_THINKING_CHARS = 8000
+
+logger = logging.getLogger(__name__)
 
 
 class AppendTurnEvents:
@@ -76,7 +81,17 @@ class AppendTurnEvents:
                 text = await self.conversations.batch_text(
                     conversation_id=conversation.id, batch_id=batch_id
                 )
-            text = text.strip()[:MAX_CHAT_CHARS]
+            text, removed = strip_invisible_chars(text.strip())
+            if removed:
+                # 这条链路没有 HTTP 调用方（listener 批量重投），400 只会让整批事件反复重试，
+                # 所以降级为清洗 + 告警；主动发消息的入口仍然是 400（见 content_guard）。
+                logger.warning(
+                    "turn 物化正文含不可见字符，已清洗 removed=%d agent=%s batch=%s",
+                    removed,
+                    agent_id,
+                    batch_id,
+                )
+            text = text[:MAX_CHAT_CHARS]
             room_message, room_id = await self._append_room_reply(
                 agent_id=agent_id, batch_id=batch_id, text=text
             )
