@@ -18,7 +18,7 @@
 由 `tests/test_strategy_seed.py` 守卫：改预设要同时改两处，否则测试红。
 
 Revision ID: 20261214_role_preset_subs
-Revises: 20261213_chat_recall_actor
+Revises: 20261213_agent_held_quota
 Create Date: 2026-11-24 02:10:00.000000
 """
 
@@ -31,7 +31,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "20261214_role_preset_subs"
-down_revision: str | None = "20261213_chat_recall_actor"
+down_revision: str | None = "20261213_agent_held_quota"
 branch_labels = None
 depends_on = None
 
