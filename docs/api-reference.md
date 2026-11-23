@@ -121,7 +121,7 @@ code_anchor: [backend/app]
 |---|---|---|
 | GET | `/my/overview` | 「我的」页汇总：`agents{total,bound,unbound}`、`accounts{total,active,archived,unbound}`、`cash`、`market_value`、`equity`、`initial_capital`、`total_pnl`、`total_pnl_pct`（**百分数值**，5.0 = 5%）、`today_pnl`（基准权益不齐时 null）、`evidence`、`gaps` |
 | GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），带 `bound_agent_ids` / `bound_agent_id`；**只读**，开户/改户走管理后台 |
-| GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` |
+| GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）；已归档账户照常返回；不属于本人或不存在一律 404 `account.not_found` |
 | GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户，每项带 `is_default` + `market_value`/`equity`（一次批量取行情） |
 | POST | `/my/agents/{id}/accounts` | 授权账户 `{account_id, is_default}`；重复绑定幂等，第一个自动成默认；账户已被别的 agent 绑 → 409 `binding.account_taken`；账户已归档 → 409 `account.archived` |
 | DELETE | `/my/agents/{id}/accounts/{account_id}` | 撤销授权（软删）；撤默认时把剩下最新的提升为默认 |

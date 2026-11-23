@@ -150,7 +150,7 @@ async def my_overview(user: UserDep, request: Request):
             for position in holdings.get(account.id, []):
                 quote = quotes.get(position.code)
                 price = quote.price if quote is not None else position.last_price
-                market_value += (position.qty * price).quantize(_CENT)
+                market_value += (position.qty_total * price).quantize(_CENT)
             bindings = await repo.list_bindings_by_account(account.id)
             if bindings:
                 bound_agent_ids.update(b.agent_id for b in bindings)
@@ -225,6 +225,43 @@ async def my_accounts(
     return api_ok({"items": items, "count": len(items)})
 
 
+@router.get("/my/accounts/{account_id}")
+async def my_account_detail(user: UserDep, request: Request, account_id: int):
+    """账户详情：资金 / 市值重估 + 业务记录计数（决定能否删除）。
+
+    归属校验与列表同口径：别人的账户和「不存在」一律 404 `account.not_found`（防枚举）。
+    已归档账户照常返回（详情页要显示「已归档」标记），不过滤 `archived`。
+    市值口径照抄 `my_agent_accounts` / `/my/overview`：行情缺失时退回持仓快照价，
+    并把 `{code}:quote.missing` 记进 gaps（缺数据写 gap，不当 0 放行）。
+    """
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _owned_account(repo, repo.session, user, account_id)
+        positions = await repo.list_positions(account.id)
+        quotes, missing = await _quote_map(
+            container.market, sorted({p.code for p in positions})
+        )
+        market_value = Decimal("0.00")
+        for position in positions:
+            quote = quotes.get(position.code)
+            price = quote.price if quote is not None else position.last_price
+            market_value += (position.qty_total * price).quantize(_CENT)
+        bindings = await repo.list_bindings_by_account(account.id)
+        activity = await repo.count_account_activity(account.id)
+    return api_ok(
+        {
+            **_account_payload(
+                account,
+                bound_agent_ids=[b.agent_id for b in bindings],
+                market_value=market_value,
+            ),
+            "activity": activity,
+            "position_count": len(positions),
+            "gaps": [f"{code}:quote.missing" for code in missing],
+        }
+    )
+
+
 # 账户的开通 / 改名 / 归档 / 删除统一在管理后台（`admin_account_routes.py`）。
 # 用户侧只读：GET /my/accounts 与 GET /my/accounts/{id}。
 
@@ -251,7 +288,7 @@ async def my_agent_accounts(user: UserDep, request: Request, agent_id: int):
         for position in holdings.get(account.id, []):
             quote = quotes.get(position.code)
             price = quote.price if quote is not None else position.last_price
-            market_value += (position.qty * price).quantize(_CENT)
+            market_value += (position.qty_total * price).quantize(_CENT)
         items.append(
             {
                 **binding.to_payload(),

@@ -1128,3 +1128,13 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 刻意不做：没加迁移（`alembic heads` 仍是 `20261208_shared_flag` 单头）；没给分时回看新开「该股有哪些交易日」的接口（复用现成交易日列表，宁可让没数据的日子显示空态）；没改 `KlineChart.tsx` 既有行为。
 - 验证：`pytest tests -q` **1476 passed, 4 skipped**（新增 `tests/test_get_minute.py` 12 条：当日走实时 klt=1 / 历史走库不碰实时 / 库空回退实时且 evidence 注明 / 都空 gap 中文 / prev_close 缺为 None / 非法代码 / 升序 / 未来日期拒绝）；`ruff check app tests` All checks passed；`alembic heads` 单头；`check_docs.py` 0 error 0 warning（除 `docs/verification-2026-11-23.md` 缺 frontmatter 这条**既有**问题，来自 e1a814e，不在本片范围）；前端 `npx tsc -b --noEmit` + `npm run build` 通过。真机（worktree 后端 8799 + vite 5175 代理）：`/api/v1/market/minute/002242?date=2026-11-20` 返回 `klt=5 / source=kline_minute / 48 根 / prev_close=31.21` 升序；不带 `date` 时（凌晨 02:08 未开盘）返回中文 gap「002242 在 2026-11-23 没有分钟线」——非交易时段如实为空，没有造假数据。`MinuteChart` 用 `renderToStaticMarkup` 实测 7 根 bar 的坐标/涨跌色/时间轴/空数据返回 null 均符合预期。
 - 已知限制：分时历史仍受采集窗口限制（`kline_minute` 只存 5 分钟线、只覆盖池子并集 + 自选持仓 + 60 天滚动），普通股票的历史日大概率只走「实时补取」或直接 gap；要全市场历史分时得单独扩采集（按需订阅 rather than 全量）。
+
+### ✅ 已落地：用户侧账户详情 `GET /my/accounts/{account_id}`（2026-11-23）
+
+- 断链：前端 `/me/accounts/:accountId` 详情页打开任何账户都显示「找不到这个账户」。根因是 `frontend/src/lib/account-queries.ts` 调 `GET /my/accounts/${accountId}`，但后端**从未实现过**这条路由（`git log -S'"/my/accounts/{account_id}"' -- backend/app` 为空；`binding_routes.py` 注释承诺了却只有列表）。数据本身完好，纯缺路由。
+- 路由（`trading/api/binding_routes.py`）：`GET /api/v1/my/accounts/{account_id}`，返回 `AccountDetail`——在 `_account_payload`（`market_value`/`equity`/`total_pnl` 按 `cash + 市值` 算）基础上补 `activity{orders,trades,ledger,positions,total}`、`position_count`、`gaps`。市值口径照抄 `GET /my/overview` / `GET /my/agents/{id}/accounts`：批量行情，缺失退回 `position.last_price` 并记 `{code}:quote.missing`；计数复用既有 `repo.count_account_activity`（四条 `count()`，不读全表）。归属用 `_owned_account`，别人的账户与不存在**同码 404 `account.not_found`**（防枚举）；不过滤 `archived`，归档账户照常返回（详情页显示「已归档」标记）。
+- 顺手修根因（同文件两处）：`GET /my/overview` 与 `GET /my/agents/{id}/accounts` 的市值循环写成 `position.qty`，但域模型 `Position` 只有 `qty_total`（`slots=True`），**只要账户有持仓就 `AttributeError`**。改为 `position.qty_total`，并加回归测试钉住两个端点。
+- 测试：`tests/test_my_account_detail.py` 9 条跑通 + 1 条真库计数 skip（worktree 无 `.env`）：自己的账户字段齐全、别人的账户 404、不存在 404、归档 200 且 `archived:true`、有行情走行情且无缺口、无行情退回快照并记缺口、`bound_agent_id` 有/无绑定、`activity` 透传；真库用例造 2 委托 / 1 成交 / 3 流水 / 1 持仓核对四表计数后回滚。
+- 文档：`docs/api-reference.md` 该行补 `position_count` / `gaps` / 归档与 404 口径。
+- 验证：`pytest tests -q` **1490 passed, 5 skipped**；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261208_shared_flag`（本片不加迁移）；`check_docs.py` 0 error 0 warning。
+- 已知限制：账户改名 / 归档 / 删除的用户侧接口仍未实现（本片按设计只做只读详情，写操作全在管理后台）。
