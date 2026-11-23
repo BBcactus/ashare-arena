@@ -79,8 +79,18 @@ def as_list(value: list[str] | str | None) -> list[str]:
     return value if isinstance(value, list) else [value]
 
 
+def iter_docs() -> list[Path]:
+    """docs/ 下全部 .md，递归但跳过隐藏目录（如 Obsidian 的 .obsidian/）。"""
+    out = []
+    for path in sorted(DOCS.rglob("*.md")):
+        if any(part.startswith(".") for part in path.relative_to(DOCS).parts):
+            continue
+        out.append(path)
+    return out
+
+
 def check_frontmatter(report: Report) -> None:
-    for path in sorted(DOCS.glob("*.md")):
+    for path in iter_docs():
         rel = path.relative_to(ROOT)
         parsed = parse_frontmatter(path.read_text(encoding="utf-8"))
         if parsed is None:
@@ -102,7 +112,7 @@ def check_frontmatter(report: Report) -> None:
 
 
 def check_links(report: Report) -> None:
-    for path in sorted(DOCS.glob("*.md")):
+    for path in iter_docs():
         rel = path.relative_to(ROOT)
         text = path.read_text(encoding="utf-8")
         targets = set(DOC_REF_RE.findall(text))
