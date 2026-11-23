@@ -300,6 +300,12 @@ export function useUpdateMyAgent() {
     }) => updateMyAgent(agentId, input),
     onSuccess: (_data, { agentId }) => {
       invalidate();
+      // 详情页（边界卡里的数字）读的是 ["user","agent",id]，不在总表的失效范围里。
+      // exact 是为了不顺手把 history / delete-preview 一起重拉。
+      void qc.invalidateQueries({
+        queryKey: ["user", "agent", agentId],
+        exact: true,
+      });
       // 改角色/打法可能刚把预设订阅写进去，订阅面板要跟着刷新（item 137）。
       void qc.invalidateQueries({
         queryKey: ["user", "agent", agentId, "subscription"],

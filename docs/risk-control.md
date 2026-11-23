@@ -263,20 +263,36 @@ owner 裁决：「**交易时段内限量自主：受 mandate + 每日 N 单约�
   auto_level → 行情/涨跌停/资金/持仓 → **每日自主笔数 N** → mandate 三档。时段闸最前面的
   原因是它不依赖任何数字（不必拉行情）；N 在资金/持仓之后是因为「钱不够」比「额度不够」
   更该先说。
-- **N 只在 held 上生效**：`agent.max_held_orders_per_day`，默认 10，`0` = 完全不许自主下单。
-  口径是「今日已成功入队、且 `audit_log.detail.access='held'` 的委托笔数」——
+- **N 只在 held 上生效**：`agent.max_held_orders_per_day`，默认 10，`0` = 完全不许自主下单
+  （建 agent 时仍收 `0` 兼容老调用；**改额度时区间是 1..50**，「不许自主下单」改由
+  `autoexec_enabled=false` 表达，见五·补三）。口径是「今日已成功入队、且
+  `audit_log.detail.access='held'` 的委托笔数」——
   **未成交也算一笔**（它已经占住 mandate 笔数并冻结了资金，额度是「下单机会」不是「成交次数」；
   拒单不入库故天然不计，撤单也不退额度）。计数在 `shared/audit/store.py::count_held_orders`，
   不新增订单表、不给 `oms_order` 加 origin 列。
+- **N 的入口（item 138）**：`PATCH /api/v1/my/agents/{id}` 的 `max_held_orders_per_day`
+  （owner 改自己名下，别人的 id 404）。body 层 `1..50` 越界直接 422（错误里带着边界值），
+  用例层 `UpdateAgentProfile` 再校一遍（`agent.held_quota_invalid`，消息写清「要禁止自主下单
+  请关 autoexec_enabled」——非 HTTP 调用方也能拿到同一句话）。写入落 `audit_log`，
+  `action=my.agent.update`，`detail.max_held_orders_per_day={before, after}`：配额改小会让
+  agent 当天突然不能下单，事后要能追到是谁改的、从几改成几。
 - **谁有资格是 full（fail-closed）**：`X-Arena-Session` 回查 run 的 origin 决定 `full`/`held`；
   **没有会话头时只有 owner 身份算 `full`**——用户 JWT，或本地 dev 无凭证兜底。agent 的
   apikey 一律按 `held`。曾经的写法「没有会话头就是 full」等于让 agent 省掉一个请求头就把
   自己提升成 owner：MCP 会注入会话头，但 apikey 直连 REST（curl / 自写脚本）不会，N 就白加了。
   判断落在 `identity.domain.models.AgentIdentity.is_owner`（`api_key_id is None`）与
   `trading.api.routes._session_access`；会话头存在但查不到 run 也算 `held`。
+- **会话必须属于调用方（item 138）**：会话号是 `wake:{id}`（整数可枚举），所以「查得到 run」
+  在交易侧不足以授权——`access_of_session(session_id, agent_id=...)` 还要求 `run.agent_id`
+  就是当前 agent，且 run 仍在 `running`。任一不满足 → 会话头作废（等价于没带头）：
+  apikey 降级 `held`、owner 仍 `full`，**不 403**——403 会把「把别人的会话号拼错了」
+  和「服务端会话过期」都打断，而安全后果（拿不到 full）已经止住了。归属不一致会打
+  warning 日志（`session_id` / `session_agent_id` / `caller_agent_id`）。
+  对称先例：`POST /api/v1/wakes/done` 的 `wake.not_owned`（那边是写操作，直接 403）。
 - **审计可追**：每笔下单的 `audit_log.detail.access` 记 `held`/`full` + `session_id`，
   事后能分清「平台唤醒后自己下的」与「owner 让我下的」。这两个键同时是 N 的统计口径。
-- **前端**：agent 详情页「权限」卡片末行显示「今日自主下单 已用/上限」。
+- **前端**：agent 设置抽屉「边界」卡片末行是「今日已用 已用/上限」+ 数字输入框（就地改，
+  保存后直接用 PATCH 回包的数字回填，不再二次请求；越界在本地就提示 1–50）。
 - MCP 侧三个新码都进 `CODE_HINT`（时段 / 竞价 / 额度各给一条「下一步」），
   Listener 的 prompt 也在当次授权段写明时段与 N（`agent/listener/prompt.py`）。
 

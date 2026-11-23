@@ -466,6 +466,7 @@ class SqlIdentityRepository:
         playbook_id: int | None = None,
         clear_playbook: bool = False,
         autoexec_enabled: bool | None = None,
+        max_held_orders_per_day: int | None = None,
     ) -> Agent | None:
         values: dict[str, object] = {}
         if name is not None:
@@ -474,6 +475,8 @@ class SqlIdentityRepository:
             values["role"] = role
         if autoexec_enabled is not None:
             values["autoexec_enabled"] = bool(autoexec_enabled)
+        if max_held_orders_per_day is not None:
+            values["max_held_orders_per_day"] = int(max_held_orders_per_day)
         if playbook_id is not None:
             values["playbook_id"] = playbook_id
         elif clear_playbook:

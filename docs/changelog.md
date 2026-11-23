@@ -1758,3 +1758,25 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 测试（把分支两侧都钉住，不再只测一侧）：`backend/tests/test_db_first_read_path.py` 新增 `test_sector_flow_reads_live_before_lock`（注入 2026-11-20 15:29 → 未定格，走实时源，库空也照样返回）与 `test_sector_flow_reads_db_after_lock`（15:30 → 只读库，库空报 `LocalDataMissing` 且 `live.calls == []`）；`backend/tests/test_seal_snapshot_slot.py` 新增 `test_slot_on_time_is_not_marked_late`（10:03 补跑 10:00 槽，6 分钟宽限内 → 落库且 `late=False`），与原有的 `LATE = 2026-11-23 21:31` 那条一起覆盖「准时」与「远晚」两侧；`backend/tests/test_admin_tasks.py` 新增 `test_list_tasks_next_run_skips_weekend_when_calendar_present`（周五 15:30 看 15:05 的 daily 任务 → `next_run` 落周一 `2026-11-23T15:05:00+08:00`，不是周六），补上「日历可用时跨周末推算」的缺口。
 - 门禁（merge-150，带真库 `.env`）：`pytest -q` → **2127 passed, 1 skipped, 0 failed**（同一条命令在改动前是 2–3 failed）；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261215_agent_playbook_link`；`scripts/check_docs.py` → 0 error / 0 warning；前端 `tsc -b`、`npm run build` 通过（本片未改前端）。主 checkout ff 到合并提交后复跑全量同为 **2127 passed, 1 skipped, 0 failed**，`/health` 200。
 - 剩余风险：①「时钟可注入」只覆盖 `run_sync` 主干与这条定格判定，仓库里还有直接调 `now_cn()` 的采集/路由分支，要做到「全链路可注入」仍需逐点收口；②它只解决「现在几点」，不解决「写死哪一天」——那 84 处周末日期字面量见 item 149 段；③`get_sector_flow` 从 `**kwargs` 收紧为显式参数后，仓库外若有调用方传别的键，会从静默变成 `TypeError`（仓库内已 grep，无此调用）。
+
+### ✅ 已落地：held 收尾——会话授权钉到 agent + `max_held_orders_per_day` 有了入口（item 138，2026-11-24）
+
+- 动机：item 129 把「会话在连续竞价内限量自主下单」落下来时留了两个口子——① 会话头只查 run 的 origin，不查这个 run 是不是本 agent 的；② 每日笔数 N 只在建 agent 时能设，owner 事后调不了。本片把两处补齐，不碰 item 136 的 `autoexec_enabled` 总闸。
+- **评估结论：现状不安全，已改（不是「理论风险」）**。证据链三条：
+  1. 会话号是 `wake:{id}`（`backend/app/shared/events/application/wake.py:43`，`wake.id` 是自增整数），不是不可猜的随机串；
+  2. 改动前 `backend/app/shared/events/infrastructure/access.py:22-31`（`git show 1fbb122:...`）的 `access_of_session(session_id)` 只做 `AccessLevel(run.access)`——**入参里没有 agent，也没有 run 状态判断**，`trading/api/routes.py` 的 `_session_access` 拿到什么就是什么；
+  3. 于是「A 的 owner 指令跑过一次 → B 拿自己的 apikey + `X-Arena-Session: wake:<A 的 run id>`」就能按 `full` 下单，绕过 item 129 的 N。可复现请求（改前）：
+     ```
+     curl -X POST $BASE/api/v1/order -H 'X-API-Key: <agent B 的 key>' \
+       -H 'X-Arena-Session: wake:123' -H 'Content-Type: application/json' \
+       -d '{"code":"600000","side":"buy","price":10.0,"qty":100}'
+     ```
+     run 123 是 agent A 的 `human:*`（full）会话 → 改前按 full 成交；改后同样请求按 `held` 走（仍受时段 / N / mandate 约束），**不再 403 也不放行 full**。
+- **修法（选 held 降级，不选 403）**：`access_of_session(session_id, *, agent_id)` 逐条校验 run 存在、`run.agent_id == 调用方 agent`、`run.state == running`；任一不满足返回 `None`，`_session_access` 把 `None` 当「没带会话头」处理——apikey 降级 `held`、owner 仍 `full`。**为什么不 403**：403 会把「会话号抄错 / 本机监听进程刚重启导致 run 已收尾」这些正常失败也变成请求级硬错，而安全后果（拿不到 full）在降级里已经止住；越权仍打 warning 日志（`session_id` / `session_agent_id` / `caller_agent_id`），事后可追。对称先例：`POST /api/v1/wakes/done` 是写操作，那边直接 403 `wake.not_owned`（`shared/events/api/routes.py:365-376`）。
+- **N 的入口**：`PATCH /api/v1/my/agents/{id}` 新增 `max_held_orders_per_day: int | None`（`Field(ge=1, le=50)`，越界 422 且错误里带边界；用例层 `UpdateAgentProfile` 再校一遍，非 HTTP 调用方拿到 `agent.held_quota_invalid` + 「要禁止自主下单请关 autoexec_enabled」）；写入走审计 `my.agent.update`，`detail.max_held_orders_per_day={before, after}`。建 agent 的 `ge=0` 保持不变（兼容老调用 + `0` = 不许自主下单）。
+- **口径写进文档**：N = **当天 held 成功受理（含未成交）的委托笔数，撤单不计**（`docs/risk-control.md` §五·补二、`docs/api-reference.md` 会话权限头段）。
+- **前端**：agent 设置抽屉「边界」卡片新增 `HeldQuotaField`（Label + 数字 `Input`(1–50) + 保存，旁边 Badge 显示「今日已用 已用/上限」）；保存后直接用 PATCH 回包的数字回填（不二次请求），并顺手补了 `useUpdateMyAgent` 对 `["user","agent",id]` 的精确失效——原来只失效 `["user","agents"]`，详情页的 autoexec / 边界数字改完不刷新。
+- **第 3 点（只给建议、不动迁移）**：`count_held_orders` 的 where 是 `action='place_order' AND result='success' AND actor_id AND created_at>=今日零点 AND detail['access'].astext='held'`，而 `audit_log` 只有 `(actor_type,actor_id)`、`(action,created_at)`、`created_at`、`(subject_type,subject_id)` 四个索引（`backend/app/shared/infra/models.py:22-28` + 初始迁移 `20261119_efa7110b9454`）——**没有 `(actor_id,created_at)` 复合索引，也没有 jsonb 表达式索引**，所以每条 held 下单都会把全平台当日下单审计扫一遍再逐行解 jsonb。三个候选修法（表达式部分索引 / `oms_order` 加 access 列 / 日汇总表）已记进 `docs/roadmap.md` 缺口 #12，本片不动 schema。
+- 测试：`backend/tests/test_held_session_access.py` 重写为 11 条（apikey 无头 = held、带自己的头按 origin、别人的 full 会话 → `None`、已收尾 run → `None`、端到端「别人的会话头 → HELD 且 session_id 仍带下去落审计」、N 额度端到端不退化）；新增 `backend/tests/test_held_quota_entry.py` 8 条（用例层写入 / 0·-1·51·1000 越界拒且不写库、路由审计 before/after、body 层 0/51/"abc"/1.5 → 422、1 与 50 通过）；`test_agent_lifecycle.py` 的仓储替身补新参数。
+- 门禁（worktree `heldclose138`，真库 `.env` 从主 checkout 拷入）：`pytest -q` → **2139 passed, 1 skipped, 0 failed**；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261215_agent_playbook_link`（本片无迁移）；`scripts/check_docs.py` → 0 error / 0 warning；前端 `tsc -b`、`npm run build` 通过，`npm run lint` 0 error / 11 warn（既有）。
+- 剩余风险：① 会话归属依赖 `run_record.agent_id` 正确，`open_run` 只有 `ClaimWakes` 一处调用方且带 agent_id，暂无别的写入路径——若将来新增「手动开 run」入口，必须同样钉 agent；② 会话号仍是可枚举整数，本片只做到「猜到了也没用」，若要做到「猜不到」需换成随机令牌（会动 listener 注入的 `ARENA_SESSION`，另开一片）；③ N 的计数读 jsonb 见上（缺口 #12）；④ 前端只做了 owner 侧入口，管理端 `PATCH /admin/agents/{id}/mandate` 仍没有该字段（后台改 N 只能代 owner 操作，未纳入本片）。

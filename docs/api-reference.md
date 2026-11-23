@@ -83,7 +83,7 @@ code_anchor: [backend/app]
 | POST | `/my/agents` | 在我的号下建 agent（归属当前用户）。body: `name` / `role`（**必填，必须是 `role` 表里存在的角色**，否则 409 `agent.role_not_found`）/ `playbook_id`（可选，不存在 409 `agent.playbook_not_found`）/ 四个比例（可选）。比例解析顺序：**显式值 → 角色的 `mandate` → `settings.default_*`**（角色 mandate 里写 0 视同没写） |
 | GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`）；不是自己的返回 **404**（防枚举） |
 | GET | `/my/agents/{agent_id}/history?page=&page_size=` | 历史时间线：`run_record` ∪ 相关 `event`（`UNION ALL` 在 SQL 里排序分页，时间倒序）；别人的 agent **404**。口径见 `my-agent.md` §3 |
-| PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / 打法 / mandate 五项 / `autoexec_enabled`（局部更新，只改传了的字段）；别人的 agent **404**。`autoexec_enabled=false`（默认）时平台唤醒（held）下单拒 `risk.autoexec_disabled`，owner 直接指令与撤单放行。带了 `role` 或 `playbook_id` 时按预设带出事件订阅：**订阅为空**就写入「角色 ∪ 打法 ∪ P0 安全底线」并在响应里回`subscription_preset.applied`（已按角色订阅 N 条）；**已有订阅不覆盖**，只在 `subscription_preset.suggested` 里给建议（见 [event-catalog](event-catalog.md) 预设订阅） |
+| PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / 打法 / mandate 五项 / `autoexec_enabled` / `max_held_orders_per_day`（局部更新，只改传了的字段）；别人的 agent **404**。`autoexec_enabled=false`（默认）时平台唤醒（held）下单拒 `risk.autoexec_disabled`，owner 直接指令与撤单放行。`max_held_orders_per_day` 是 **1..50 的整数**（越界 422，错误信息里带 1/50 两个边界；要禁止自主下单请关 `autoexec_enabled`），口径 = 当天 held 成功受理（含未成交）的委托笔数，撤单不计；改它写审计 `my.agent.update` 且 `detail.max_held_orders_per_day={before, after}`。带了 `role` 或 `playbook_id` 时按预设带出事件订阅：**订阅为空**就写入「角色 ∪ 打法 ∪ P0 安全底线」并在响应里回`subscription_preset.applied`（已按角色订阅 N 条）；**已有订阅不覆盖**，只在 `subscription_preset.suggested` 里给建议（见 [event-catalog](event-catalog.md) 预设订阅） |
 | GET | `/my/agents/{agent_id}/delete-preview` | 删除前预检：`{has_history, counts}`（`counts` 只列非 0 的历史表）。`has_history=true` → 删除走软删（行留 `deleted_at`、历史可查）；`false` → 硬删（行消失、私有 role/playbook 一起清、名字可再用） |
 | DELETE | `/my/agents/{agent_id}` | 删除：按预检结果分流，返回 `{...agent, mode: "hard"\|"soft"}`。两条路都吊销 apikey、解绑引擎、清运行时行（配对码/通道/唤醒队列/会话）、发 `agent.deleted`；**不动 `audit_log` / `event`**。已删的再删幂等返回 `mode=soft` |
 | POST | `/my/agents/{agent_id}/status` | 启停用 `{status: active\|paused}`：**paused = 不再被唤醒**（唤醒事件留在队列，恢复后补送），不动持仓与凭据；传 `disabled` → 400（删除走 `DELETE`）。见 `my-agent.md` §7 |
@@ -283,6 +283,8 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 **会话权限头**：listener 唤起 agent CLI 时注入 `ARENA_SESSION={session_id}`，CLI 经 MCP / REST 调用带 `X-Arena-Session` 头。后端下单前置回查该会话 `run_record.access`：`held`（平台自动唤醒）**连续竞价内可限量自主下单**（受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数），集合竞价与非交易时段 `403`，撤单任何时候都不拦。边界表见 `risk-control.md` §五·补二。
 
 **不带该头时按身份判（fail-closed）**：`full` 只给 owner 身份——用户 JWT（`Authorization: Bearer <user token>` + 可选 `X-Arena-Agent`）或本地 dev 无凭证兜底；**apikey 认证的 agent 请求一律按 `held`**。原先是「没有会话头就是 full」，agent 拿 apikey 直连 REST、省掉 `X-Arena-Session` 即可绕过每日自主额度，N 形同虚设；身份是凭证带出来的，不能靠省略请求头给自己提权。会话头存在但查不到 run（已回收/伪造）也按 `held`。
+
+**会话号的归属校验（item 138）**：会话号形如 `wake:{id}`（整数可枚举），所以「查得到 run」不算数——还要求 `run_record.agent_id` 就是当前 agent、且 run 仍在 `running`。不满足时该头作废（等价于没带头）：apikey 降级 `held`、owner 仍 `full`，**不 403**（403 会把「会话号抄错」和「会话已过期」都变成本可用不了的请求，而安全后果已经被 `held` 止住）。
 
 ### agent 工作台（desk / agenda / note / plan）
 
