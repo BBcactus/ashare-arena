@@ -1,0 +1,137 @@
+"""`GET /api/v1/portfolio/account` 的账户解析口径（默认 / 显式 / 他人）。
+
+路由把 `account_id` 透传给 `portfolio.get_account` → `orders.resolve_account`：
+- 不传 → 走该 agent 的默认绑定（旧行为，MCP 与老前端依赖）；
+- 传了绑定过的账户 → 返回该账户（下单面板的可用资金必须与账户详情一致）；
+- 传了未绑定的账户 → 404 `account.not_found`，与 `/portfolio/ledger` 等同目录路由同口径。
+"""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from starlette.testclient import TestClient
+
+from app.core.config import Settings
+from app.identity.api.deps import require_agent
+from app.main import app
+from app.trading.domain.models import Account, AccountBinding
+
+URL = "/api/v1/portfolio/account"
+
+
+class FakeRepo:
+    def __init__(self, accounts: list[Account], bindings: list[AccountBinding]) -> None:
+        self.accounts = {a.id: a for a in accounts}
+        self.bindings = bindings
+
+    async def get_account(self, account_id: int, *, for_update: bool = False):
+        return self.accounts.get(account_id)
+
+    async def get_account_by_principal(self, principal_id: int, *, for_update: bool = False):
+        return next(
+            (a for a in self.accounts.values() if a.principal_id == principal_id), None
+        )
+
+    async def list_bindings_by_agent(self, agent_id: int, *, active_only: bool = True):
+        rows = [
+            b
+            for b in self.bindings
+            if b.agent_id == agent_id and (b.revoked_at is None or not active_only)
+        ]
+        return sorted(rows, key=lambda b: (not b.is_default, -(b.id or 0)))
+
+    async def get_binding(self, agent_id: int, account_id: int, *, active_only: bool = True):
+        for b in self.bindings:
+            if b.agent_id == agent_id and b.account_id == account_id:
+                if active_only and b.revoked_at is not None:
+                    return None
+                return b
+        return None
+
+    async def list_positions(self, account_id: int):
+        return []
+
+
+class FakeContainer:
+    """只带 `get_account` 用到的依赖：无持仓时不会碰行情。"""
+
+    def __init__(self, repo: FakeRepo) -> None:
+        self.repo = repo
+        self.settings = Settings(dev_principal_id=1)
+        self.market = object()
+
+    @asynccontextmanager
+    async def repo_scope(self):
+        yield self.repo
+
+
+IDENTITY = SimpleNamespace(principal=SimpleNamespace(id=1), agent=SimpleNamespace(id=7))
+
+
+def _account(account_id: int, principal_id: int, cash: str, name: str) -> Account:
+    return Account(
+        id=account_id,
+        principal_id=principal_id,
+        cash=Decimal(cash),
+        withdrawable_cash=Decimal(cash),
+        initial_capital=Decimal(cash),
+        name=name,
+    )
+
+
+@pytest.fixture
+def client():
+    repo = FakeRepo(
+        accounts=[
+            _account(1, 1, "1000.00", "默认户"),
+            _account(2, 1, "2500.00", "第二户"),
+            _account(3, 2, "9999.00", "别人的户"),
+        ],
+        bindings=[
+            AccountBinding(agent_id=7, account_id=1, id=1, is_default=True),
+            AccountBinding(agent_id=7, account_id=2, id=2),
+        ],
+    )
+    had_trading = hasattr(app.state, "trading")
+    previous = getattr(app.state, "trading", None)
+    app.state.trading = FakeContainer(repo)
+    app.dependency_overrides[require_agent] = lambda: IDENTITY
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.pop(require_agent, None)
+        if had_trading:
+            app.state.trading = previous
+        else:
+            del app.state.trading
+
+
+def test_default_account_when_account_id_omitted(client: TestClient):
+    """不传 `account_id` → 仍走默认绑定（行为不能变）。"""
+    response = client.get(URL)
+
+    assert response.status_code == 200
+    fact = response.json()["data"]["fact"]
+    assert fact["id"] == 1
+    assert fact["cash"] == "1000.00"
+
+
+def test_explicit_bound_account(client: TestClient):
+    """传绑定过的账户 → 返回该账户自己的资金。"""
+    response = client.get(URL, params={"account_id": 2})
+
+    assert response.status_code == 200
+    fact = response.json()["data"]["fact"]
+    assert fact["id"] == 2
+    assert fact["cash"] == "2500.00"
+
+
+def test_other_agents_account_is_404(client: TestClient):
+    """传未绑定的账户 → 404 `account.not_found`（与其它按账户查询的路由同口径）。"""
+    response = client.get(URL, params={"account_id": 3})
+
+    assert response.status_code == 404
+    assert response.json()["data"]["code"] == "account.not_found"

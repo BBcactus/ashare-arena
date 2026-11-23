@@ -75,7 +75,11 @@ class CancelOrderBody(BaseModel):
 
 
 @router.get("/portfolio/account")
-async def get_account(request: Request, identity: AgentIdentityDep):
+async def get_account(
+    request: Request,
+    identity: AgentIdentityDep,
+    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认绑定")] = None,
+):
     container = _container(request)
     async with container.repo_scope() as repo:
         result = await portfolio_uc.get_account(
@@ -84,6 +88,7 @@ async def get_account(request: Request, identity: AgentIdentityDep):
             container.settings,
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
+            account_id=account_id,
         )
     return api_ok(result.to_dict())
 
