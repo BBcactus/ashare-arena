@@ -14,6 +14,7 @@ import type {
   AdminRepairKind,
   AdminTaskKind,
 } from "./admin-api";
+import type { ActivityCategory } from "./agent-types";
 import type { ContestStatus } from "./competition-types";
 import type { StrategySource, StrategyStatus } from "./strategy-types";
 
@@ -271,6 +272,51 @@ export const PLAN_STATUS_LABEL: Record<PlanStatus, string> = {
   executed: "已执行",
   invalidated: "已失效",
   expired: "已过期",
+};
+
+/** agent 活动分类（后端 `agent/application/activity.py` 的 `ActivityCategory`）。 */
+export const ACTIVITY_CATEGORY_LABEL: Record<ActivityCategory, string> = {
+  trade: "交易",
+  market: "行情",
+  risk: "风控",
+  plan: "计划",
+  memory: "记忆",
+  system: "系统",
+};
+
+/** 议程种类（后端 `agent/domain/models.py` 的 `AgendaKind`）。 */
+export type AgendaKind =
+  | "plan"
+  | "risk"
+  | "review"
+  | "research"
+  | "opportunity";
+
+export const AGENDA_KIND_LABEL: Record<AgendaKind, string> = {
+  plan: "计划",
+  risk: "风险",
+  review: "复盘",
+  research: "研究",
+  opportunity: "机会",
+};
+
+/** 议程状态（`AgendaStatus`）；记忆快照只列未收尾的 `pending` / `due`，其余算历史。 */
+export type AgendaStatus = "pending" | "due" | "done" | "dropped";
+
+export const AGENDA_STATUS_LABEL: Record<AgendaStatus, string> = {
+  pending: "待办",
+  due: "到期",
+  done: "已完成",
+  dropped: "已放弃",
+};
+
+/** 一轮唤醒落库的产出种类（`AgentActionOutput.kind`）。 */
+export type AgentOutputKind = "note" | "plan" | "agenda";
+
+export const AGENT_OUTPUT_KIND_LABEL: Record<AgentOutputKind, string> = {
+  note: "日记",
+  plan: "计划",
+  agenda: "议程",
 };
 
 export const CONTEST_STATUS_LABEL: Record<ContestStatus, string> = {

@@ -3,10 +3,22 @@
  * 和后端的四个只读视角一一对应（`docs/my-agent.md` §8）：
  * 事件 = 它被什么打扰；行动 = 每一轮干了什么；日记 = 它写下的判断；记忆 = 它现在记得什么。
  * 四块共用同一个「卡片 + 时间线 + 后端分页」外壳，避免各写一套分页和空态。
+ * 列表里的摘要是截断的，点开走 `AgentRecordSheet` 看完整内容（五个列表同一套交互）。
  */
 import { useState, type ReactNode } from "react";
 import { Activity, BookOpen, Brain, Clock, Zap } from "lucide-react";
 
+import {
+  AgentRecordSheet,
+  CopyableId,
+  JsonBlock,
+  RecordBadges,
+  RecordField,
+  RecordRow,
+  RecordSection,
+  TimelineRecordDetail,
+  formatRecordTime,
+} from "@/components/agents/agent-record-sheet";
 import { TimelineRow } from "@/components/agents/agent-history";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,6 +27,13 @@ import { Markdown } from "@/components/ui/markdown";
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatDate, formatTime } from "@/lib/format";
+import {
+  AGENDA_KIND_LABEL,
+  AGENDA_STATUS_LABEL,
+  AGENT_OUTPUT_KIND_LABEL,
+  PLAN_STATUS_LABEL,
+  labelOf,
+} from "@/lib/labels";
 import {
   useAgentActions,
   useAgentEvents,
@@ -25,30 +44,12 @@ import {
   AGENT_EVENT_CATEGORIES,
   type AgentActionItem,
   type AgentHistoryItem,
+  type AgentMemory as AgentMemoryFact,
   type AgentNoteItem,
 } from "@/lib/user-auth";
 import type { PaginationMeta } from "@/lib/types";
 
 const PAGE_SIZE = 20;
-
-const PLAN_STATUS_LABEL: Record<string, string> = {
-  draft: "草稿",
-  active: "生效中",
-  triggered: "已触发",
-};
-
-const AGENDA_KIND_LABEL: Record<string, string> = {
-  plan: "计划",
-  risk: "风险",
-  review: "复盘",
-  research: "研究",
-  opportunity: "机会",
-};
-
-const AGENDA_STATUS_LABEL: Record<string, string> = {
-  pending: "待办",
-  due: "到期",
-};
 
 /** 卡片 + 时间线 + 分页：四块共用（加载 / 错误 / 空态一并收在这里）。 */
 function FeedSection<T>({
@@ -103,6 +104,7 @@ function FeedSection<T>({
 export function AgentEvents({ agentId }: { agentId: number }) {
   const [page, setPage] = useState(1);
   const [category, setCategory] = useState<string | null>(null);
+  const [selected, setSelected] = useState<AgentHistoryItem | null>(null);
   const query = useAgentEvents(agentId, page, PAGE_SIZE, category);
   const items: AgentHistoryItem[] = query.data?.items ?? [];
 
@@ -148,9 +150,22 @@ export function AgentEvents({ agentId }: { agentId: number }) {
             key={`${item.event_id ?? index}-${item.at}`}
             item={item}
             last={index === items.length - 1}
+            onOpen={() => setSelected(item)}
           />
         )}
       />
+
+      <AgentRecordSheet
+        open={selected !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelected(null);
+        }}
+        title={selected?.title ?? ""}
+        time={selected?.at}
+        badges={selected ? <RecordBadges item={selected} /> : null}
+      >
+        {selected ? <TimelineRecordDetail item={selected} /> : null}
+      </AgentRecordSheet>
     </div>
   );
 }
@@ -158,92 +173,196 @@ export function AgentEvents({ agentId }: { agentId: number }) {
 /** 行动：一轮唤醒 = 一条；唤起原因、耗时、结果，以及这一轮的产出。 */
 export function AgentActions({ agentId }: { agentId: number }) {
   const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState<AgentActionItem | null>(null);
   const query = useAgentActions(agentId, page, PAGE_SIZE);
   const items: AgentActionItem[] = query.data?.items ?? [];
 
   return (
-    <FeedSection
-      title="行动"
-      icon={<Activity className="size-4 text-muted-foreground" />}
-      items={items}
-      pagination={query.data?.pagination}
-      loading={query.isLoading}
-      error={query.error}
-      empty="还没有执行记录。"
-      onPage={setPage}
-      renderItem={(item, index) => (
-        <TimelineRow
-          key={`${index}-${item.at}`}
-          item={item}
-          last={index === items.length - 1}
-          extra={
-            item.outputs.length === 0 ? null : (
-              <div className="mt-1 flex flex-wrap gap-1">
-                {item.outputs.map((output) => (
-                  <Badge
-                    key={`${output.kind}-${output.id}`}
-                    variant="outline"
-                    className="max-w-full truncate text-[10px] font-normal"
-                  >
-                    {output.title}
-                  </Badge>
-                ))}
-              </div>
-            )
-          }
-        />
-      )}
-    />
+    <div className="space-y-2">
+      <FeedSection
+        title="行动"
+        icon={<Activity className="size-4 text-muted-foreground" />}
+        items={items}
+        pagination={query.data?.pagination}
+        loading={query.isLoading}
+        error={query.error}
+        empty="还没有执行记录。"
+        onPage={setPage}
+        renderItem={(item, index) => (
+          <TimelineRow
+            key={`${index}-${item.at}`}
+            item={item}
+            last={index === items.length - 1}
+            onOpen={() => setSelected(item)}
+            extra={
+              item.outputs.length === 0 ? null : (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {item.outputs.map((output) => (
+                    <Badge
+                      key={`${output.kind}-${output.id}`}
+                      variant="outline"
+                      className="max-w-full truncate text-[10px] font-normal"
+                    >
+                      {output.title}
+                    </Badge>
+                  ))}
+                </div>
+              )
+            }
+          />
+        )}
+      />
+
+      <AgentRecordSheet
+        open={selected !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelected(null);
+        }}
+        title={selected?.title ?? ""}
+        time={selected?.at}
+        badges={selected ? <RecordBadges item={selected} /> : null}
+      >
+        {selected ? (
+          <TimelineRecordDetail
+            item={selected}
+            extra={
+              selected.outputs.length === 0 ? null : (
+                <RecordSection title={`产出（${selected.outputs.length}）`}>
+                  <div className="flex flex-col gap-1">
+                    {selected.outputs.map((output) => (
+                      <div
+                        key={`${output.kind}-${output.id}`}
+                        className="flex flex-wrap items-baseline gap-2 rounded-md border px-2 py-1 text-xs"
+                      >
+                        <span className="text-muted-foreground">
+                          {labelOf(AGENT_OUTPUT_KIND_LABEL, output.kind)}
+                        </span>
+                        <span className="min-w-0 break-words">
+                          {output.title}
+                        </span>
+                        <span className="ml-auto text-[11px] tabular-nums text-muted-foreground">
+                          {formatRecordTime(output.at)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </RecordSection>
+              )
+            }
+          />
+        ) : null}
+      </AgentRecordSheet>
+    </div>
   );
 }
 
 /** 日记：`note` 时间倒序，一条 = 一次判断。 */
 export function AgentNotes({ agentId }: { agentId: number }) {
   const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState<AgentNoteItem | null>(null);
   const query = useAgentNotes(agentId, page, PAGE_SIZE);
   const items: AgentNoteItem[] = query.data?.items ?? [];
 
   return (
-    <FeedSection
-      title="日记"
-      icon={<BookOpen className="size-4 text-muted-foreground" />}
-      items={items}
-      pagination={query.data?.pagination}
-      loading={query.isLoading}
-      error={query.error}
-      empty="它还没写下判断。"
-      onPage={setPage}
-      renderItem={(note, index) => (
-        <li
-          key={note.note_id}
-          className={
-            index === items.length - 1 ? "py-2" : "border-b py-2"
-          }
-        >
-          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-            <span className="text-sm font-medium">{note.subject}</span>
+    <div className="space-y-2">
+      <FeedSection
+        title="日记"
+        icon={<BookOpen className="size-4 text-muted-foreground" />}
+        items={items}
+        pagination={query.data?.pagination}
+        loading={query.isLoading}
+        error={query.error}
+        empty="它还没写下判断。"
+        onPage={setPage}
+        renderItem={(note, index) => (
+          <li
+            key={note.note_id}
+            className={index === items.length - 1 ? "" : "border-b"}
+          >
+            <RecordRow
+              onOpen={() => setSelected(note)}
+              label={note.subject}
+              className="py-2"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <span className="text-sm font-medium">{note.subject}</span>
+                  <Badge variant="outline" className="text-[10px] font-normal">
+                    置信 {(note.confidence * 100).toFixed(0)}%
+                  </Badge>
+                  <span className="ml-auto text-[11px] tabular-nums text-muted-foreground">
+                    {formatDate(note.created_at)} {formatTime(note.created_at)}
+                  </span>
+                </div>
+                <Markdown className="mt-1 line-clamp-3">{note.claim}</Markdown>
+                {note.evidence ? (
+                  <p className="mt-1 truncate text-[11px] text-muted-foreground">
+                    {note.evidence}
+                  </p>
+                ) : null}
+              </div>
+            </RecordRow>
+          </li>
+        )}
+      />
+
+      <AgentRecordSheet
+        open={selected !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelected(null);
+        }}
+        title={selected?.subject ?? ""}
+        time={selected?.created_at}
+        badges={
+          selected ? (
             <Badge variant="outline" className="text-[10px] font-normal">
-              置信 {(note.confidence * 100).toFixed(0)}%
+              置信 {(selected.confidence * 100).toFixed(0)}%
             </Badge>
-            <span className="ml-auto text-[11px] tabular-nums text-muted-foreground">
-              {formatDate(note.created_at)} {formatTime(note.created_at)}
-            </span>
-          </div>
-          <Markdown className="mt-1">{note.claim}</Markdown>
-          {note.evidence ? (
-            <p className="mt-1 text-[11px] text-muted-foreground">
-              {note.evidence}
-            </p>
-          ) : null}
-        </li>
-      )}
-    />
+          ) : null
+        }
+      >
+        {selected ? (
+          <>
+            <RecordSection title="正文">
+              <Markdown>{selected.claim}</Markdown>
+            </RecordSection>
+            {selected.evidence ? (
+              <RecordSection title="证据">
+                <Markdown>{selected.evidence}</Markdown>
+              </RecordSection>
+            ) : null}
+            <RecordSection title="基本信息">
+              <RecordField label="时间">
+                {formatRecordTime(selected.created_at)}
+              </RecordField>
+              <RecordField label="事实时点">
+                {formatRecordTime(selected.as_of)}
+              </RecordField>
+              <RecordField label="主体">{selected.subject || "—"}</RecordField>
+              <RecordField label="置信度">
+                {(selected.confidence * 100).toFixed(0)}%
+              </RecordField>
+              <CopyableId label="note_id" value={String(selected.note_id)} />
+            </RecordSection>
+          </>
+        ) : null}
+      </AgentRecordSheet>
+    </div>
   );
 }
+
+type MemoryPlan = AgentMemoryFact["plans"][number];
+type MemoryAgenda = AgentMemoryFact["agenda"][number];
+
+/** 记忆列表里可点开的两种条目（计划 / 议程）；立场与看板是整段正文，直接展示。 */
+type MemoryRecord =
+  | { kind: "plan"; plan: MemoryPlan }
+  | { kind: "agenda"; agenda: MemoryAgenda };
 
 /** 记忆：当前快照，不是历史——已收尾的计划 / 议程不在这里。 */
 export function AgentMemory({ agentId }: { agentId: number }) {
   const query = useAgentMemory(agentId);
+  const [selected, setSelected] = useState<MemoryRecord | null>(null);
   const memory = query.data;
 
   if (query.isLoading) return <Skeleton className="h-32 w-full" />;
@@ -266,6 +385,19 @@ export function AgentMemory({ agentId }: { agentId: number }) {
     plans.length === 0 &&
     agenda.length === 0 &&
     notes.count === 0;
+
+  const recordTitle =
+    selected === null
+      ? ""
+      : selected.kind === "plan"
+        ? selected.plan.thesis
+        : selected.agenda.question;
+  const recordTime =
+    selected === null
+      ? null
+      : selected.kind === "plan"
+        ? selected.plan.expiry
+        : selected.agenda.due_at;
 
   return (
     <div className="space-y-2">
@@ -324,20 +456,22 @@ export function AgentMemory({ agentId }: { agentId: number }) {
           </CardHeader>
           <CardContent className="space-y-1.5">
             {plans.map((plan) => (
-              <div
+              <RecordRow
                 key={plan.plan_id}
-                className="flex flex-wrap items-baseline gap-2 rounded-md border p-2 text-sm"
+                onOpen={() => setSelected({ kind: "plan", plan })}
+                label={plan.thesis}
+                className="items-baseline rounded-md border p-2 text-sm"
               >
                 <span className="min-w-0 flex-1 truncate">{plan.thesis}</span>
                 <Badge variant="outline" className="text-[10px] font-normal">
-                  {PLAN_STATUS_LABEL[plan.status] ?? plan.status}
+                  {labelOf(PLAN_STATUS_LABEL, plan.status)}
                 </Badge>
                 {plan.expiry ? (
                   <span className="text-[11px] tabular-nums text-muted-foreground">
                     {plan.expiry} 到期
                   </span>
                 ) : null}
-              </div>
+              </RecordRow>
             ))}
           </CardContent>
         </Card>
@@ -350,23 +484,91 @@ export function AgentMemory({ agentId }: { agentId: number }) {
           </CardHeader>
           <CardContent className="space-y-1.5">
             {agenda.map((item) => (
-              <div
+              <RecordRow
                 key={item.agenda_id}
-                className="flex flex-wrap items-baseline gap-2 rounded-md border p-2 text-sm"
+                onOpen={() => setSelected({ kind: "agenda", agenda: item })}
+                label={item.question}
+                className="items-baseline rounded-md border p-2 text-sm"
               >
                 <Badge variant="outline" className="text-[10px] font-normal">
-                  {AGENDA_KIND_LABEL[item.kind] ?? item.kind}
+                  {labelOf(AGENDA_KIND_LABEL, item.kind)}
                 </Badge>
                 <span className="min-w-0 flex-1 truncate">{item.question}</span>
                 <span className="text-[11px] tabular-nums text-muted-foreground">
-                  {AGENDA_STATUS_LABEL[item.status] ?? item.status}
-                  {item.due_at ? ` · ${formatDate(item.due_at)} ${formatTime(item.due_at)}` : ""}
+                  {labelOf(AGENDA_STATUS_LABEL, item.status)}
+                  {item.due_at
+                    ? ` · ${formatDate(item.due_at)} ${formatTime(item.due_at)}`
+                    : ""}
                 </span>
-              </div>
+              </RecordRow>
             ))}
           </CardContent>
         </Card>
       ) : null}
+
+      <AgentRecordSheet
+        open={selected !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelected(null);
+        }}
+        title={recordTitle}
+        time={recordTime}
+        timeLabel={recordTime ? "到期 " : undefined}
+        badges={
+          selected ? (
+            <Badge variant="outline" className="text-[10px] font-normal">
+              {selected.kind === "plan"
+                ? labelOf(PLAN_STATUS_LABEL, selected.plan.status)
+                : labelOf(AGENDA_STATUS_LABEL, selected.agenda.status)}
+            </Badge>
+          ) : null
+        }
+      >
+        {selected?.kind === "plan" ? (
+          <>
+            <RecordSection title="计划正文">
+              <Markdown>{selected.plan.thesis}</Markdown>
+            </RecordSection>
+            <RecordSection title="基本信息">
+              <RecordField label="状态">
+                {labelOf(PLAN_STATUS_LABEL, selected.plan.status)}
+              </RecordField>
+              <RecordField label="到期">
+                {formatRecordTime(selected.plan.expiry)}
+              </RecordField>
+              <CopyableId label="plan_id" value={selected.plan.plan_id} />
+            </RecordSection>
+            {selected.plan.triggers ? (
+              <RecordSection title="触发条件">
+                <JsonBlock value={selected.plan.triggers} />
+              </RecordSection>
+            ) : null}
+          </>
+        ) : null}
+
+        {selected?.kind === "agenda" ? (
+          <>
+            <RecordSection title="议程正文">
+              <Markdown>{selected.agenda.question}</Markdown>
+            </RecordSection>
+            <RecordSection title="基本信息">
+              <RecordField label="种类">
+                {labelOf(AGENDA_KIND_LABEL, selected.agenda.kind)}
+              </RecordField>
+              <RecordField label="状态">
+                {labelOf(AGENDA_STATUS_LABEL, selected.agenda.status)}
+              </RecordField>
+              <RecordField label="到期">
+                {formatRecordTime(selected.agenda.due_at)}
+              </RecordField>
+              <CopyableId
+                label="agenda_id"
+                value={String(selected.agenda.agenda_id)}
+              />
+            </RecordSection>
+          </>
+        ) : null}
+      </AgentRecordSheet>
     </div>
   );
 }
