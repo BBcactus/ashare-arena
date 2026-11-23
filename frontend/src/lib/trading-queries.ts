@@ -27,8 +27,14 @@ export interface PlaceOrderInput {
   account_id?: number;
 }
 
-/** 账户概览（资金三态 + 持仓市值）：3s 刷新。 */
-export function useAccount(accountId?: number | null) {
+/**
+ * 账户概览（资金三态 + 持仓市值）：3s 刷新。
+ *
+ * ⚠️ 后端 `GET /portfolio/account` 目前**不接受** `account_id`（忽略该参数，永远返回默认账户）。
+ * 非默认账户页面不要依赖它取资金——账户详情页传入自己的 `available_cash` 并设置
+ * `enabled=false`，免得请求回来了却是别的账户的钱。
+ */
+export function useAccount(accountId?: number | null, enabled = true) {
   return useQuery({
     queryKey: ["portfolio", "account", accountId ?? null],
     queryFn: () =>
@@ -36,6 +42,7 @@ export function useAccount(accountId?: number | null) {
         account_id: accountId ?? undefined,
       }),
     refetchInterval: 3000,
+    enabled,
   });
 }
 

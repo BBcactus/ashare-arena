@@ -6,8 +6,10 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatAmount, formatPrice, toNumber } from "@/lib/format";
+import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
 import { INDEX_ITEMS, useIndexHistory, useIndexSnapshot } from "@/lib/queries";
 import type { IndexKey } from "@/lib/queries";
+import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
 
 /** 指数量化区间：区间涨跌幅、最高/最低、成交额合计。 */
 function summarize(bars: Array<{ trade_date: string; close: string; high: string; low: string; amount?: string | null }>) {
@@ -97,8 +99,8 @@ export function IndexDetailPage() {
             <span className="text-[10px] font-normal text-muted-foreground">
               {quote?.as_of
                 ? quote.stale
-                  ? `截至 ${quote.as_of.slice(0, 10)}`
-                  : `行情 ${quote.source ?? ""} · ${quote.as_of.slice(11, 16)}`
+                  ? `截至 ${formatBeijingDate(quote.as_of)}`
+                  : `行情${quote.source ? ` ${labelOf(DATA_SOURCE_LABEL, quote.source)}` : ""} · ${formatBeijingTime(quote.as_of)}`
                 : ""}
             </span>
           </CardTitle>

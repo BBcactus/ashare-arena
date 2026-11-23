@@ -1,13 +1,14 @@
 import { Check } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { formatDate, formatTime } from "@/lib/format";
+import { formatTime } from "@/lib/format";
 import { kindLabel, severityBorder, type NotificationItem } from "@/lib/notification-types";
+import { formatBeijingMonthDay } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 function stamp(iso: string | null): string {
   if (!iso) return "-";
-  return `${formatDate(iso).slice(5)} ${formatTime(iso)}`;
+  return `${formatBeijingMonthDay(iso)} ${formatTime(iso)}`;
 }
 
 /** 一条通知：左边框 = 严重度，未读加粗，正文按行渲染（后端已排版好）。 */

@@ -8,6 +8,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { changeClass, formatPrice, toNumber } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
 import type { PositionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -28,7 +29,7 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
   if (positions.length === 0) {
     return (
       <p className="py-8 text-center text-sm text-muted-foreground">
-        暂无持仓
+        这个账户还没有持仓
       </p>
     );
   }
@@ -50,6 +51,9 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
       <TableBody>
         {positions.map((position) => {
           const pct = pnlPct(position);
+          // `quote_as_of` 为空 = 这次重估没拿到行情，`last_price`/`market_value` 是库里旧值，
+          // 直接当现价展示会误导（用户以为是最新价）。
+          const hasQuote = Boolean(position.quote_as_of);
           return (
             <TableRow key={position.code}>
               <TableCell>
@@ -75,10 +79,15 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
                 {formatPrice(position.cost_price)}
               </TableCell>
               <TableCell className="text-right tabular-nums">
-                {formatPrice(position.last_price)}
+                {hasQuote ? formatPrice(position.last_price) : "—"}
+                <div className="text-[10px] text-muted-foreground">
+                  {hasQuote
+                    ? formatBeijingTime(position.quote_as_of)
+                    : "无实时行情"}
+                </div>
               </TableCell>
               <TableCell className="hidden text-right tabular-nums sm:table-cell">
-                {formatPrice(position.market_value)}
+                {hasQuote ? formatPrice(position.market_value) : "—"}
               </TableCell>
               <TableCell
                 className={cn(

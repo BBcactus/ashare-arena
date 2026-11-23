@@ -52,7 +52,7 @@ export function PoolMiniCard({ title, data, isLoading, onSelect, hint }: PoolMin
                 <span className="text-[11px] text-muted-foreground">{hint(row)}</span>
               ) : null}
               <span className={`num ${changeClass(row.change_pct)}`}>
-                {row.change_pct ? formatRatioPct(row.change_pct) : "-"}
+                {row.change_pct == null ? "-" : formatRatioPct(row.change_pct)}
               </span>
             </span>
           </Button>

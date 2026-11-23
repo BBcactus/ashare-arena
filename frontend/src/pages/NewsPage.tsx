@@ -17,6 +17,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import type { NewsItem } from "@/lib/types";
 import { useNewsList, useNewsStats } from "@/lib/queries";
 import { formatDate, formatTime } from "@/lib/format";
+import {
+  formatBeijingDate,
+  formatBeijingHour,
+  formatBeijingMonthDay,
+} from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 const SOURCES = [
@@ -56,9 +61,9 @@ function groupByHour(items: NewsItem[]): NewsGroup[] {
   for (const item of [...items].sort((a, b) =>
     a.published_at < b.published_at ? 1 : -1
   )) {
-    const day = item.published_at.slice(5, 10);
-    const hour = item.published_at.slice(11, 13);
-    const key = `${day} ${hour}`;
+    const day = formatBeijingMonthDay(item.published_at);
+    const hour = formatBeijingHour(item.published_at);
+    const key = `${formatBeijingDate(item.published_at)} ${hour}`;
     const last = groups[groups.length - 1];
     if (last && last.key === key) {
       last.items.push(item);

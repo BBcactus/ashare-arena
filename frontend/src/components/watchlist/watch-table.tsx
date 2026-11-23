@@ -20,6 +20,7 @@ import {
   formatPrice,
   formatRatioPct,
 } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 const SOURCE_LABEL: Record<MyWatchItem["source"], string> = {
@@ -71,6 +72,7 @@ export function WatchTable({
           <TableHead>名称</TableHead>
           <TableHead className="text-right">现价</TableHead>
           <TableHead className="text-right">涨跌幅</TableHead>
+          <TableHead className="hidden text-right md:table-cell">行情时间</TableHead>
           <TableHead className="w-[140px]">所属 agent</TableHead>
           <TableHead className="w-[90px]">来源</TableHead>
           <TableHead className="hidden md:table-cell">备注</TableHead>
@@ -105,6 +107,9 @@ export function WatchTable({
                 )}
               >
                 {isMissing ? "-" : formatRatioPct(quote?.change_pct)}
+              </TableCell>
+              <TableCell className="hidden text-right text-xs tabular-nums text-muted-foreground md:table-cell">
+                {isMissing || !quote?.as_of ? "-" : formatBeijingTime(quote.as_of)}
               </TableCell>
               <TableCell className="max-w-[140px] truncate text-xs">
                 {item.agent_name}

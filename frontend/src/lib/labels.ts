@@ -392,6 +392,31 @@ export const REPAIR_KIND_LABEL: Record<AdminRepairKind, string> = {
 };
 
 /**
+ * 行情/数据的来源 code（`quote.source`、指数快照 `source`、消息卡 `source`）。
+ *
+ * 值由后端 adapter 写死（`EastmoneyAdapter` → `eastmoney`），已知集合就这几个；
+ * 但 MCP 工具/新 adapter 可能再写新值，所以展示一律走 `labelOf`，未知原样露出 code。
+ */
+export type DataSourceCode =
+  | "db"
+  | "eastmoney"
+  | "tencent"
+  | "sina"
+  | "ths"
+  | "cls"
+  | "wscn";
+
+export const DATA_SOURCE_LABEL: Record<DataSourceCode, string> = {
+  db: "本地库",
+  eastmoney: "东方财富",
+  tencent: "腾讯",
+  sina: "新浪",
+  ths: "同花顺",
+  cls: "财联社",
+  wscn: "华尔街见闻",
+};
+
+/**
  * 查表取名，**未知值原样返回**（不显示「未知」、不显示空）。
  *
  * 后端新加一个状态时，界面直接露出原始 code——看到就知道该补哪一行，

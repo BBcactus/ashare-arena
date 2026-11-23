@@ -4,6 +4,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
 import { useIndexSnapshot } from "@/lib/queries";
+import { formatBeijingMonthDay } from "@/lib/time";
 import type { IndexSnapshotItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -15,7 +16,7 @@ function AsOfBadge({ item }: { item: IndexSnapshotItem }) {
       className="rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground"
       title={`最新数据日 ${item.as_of}`}
     >
-      截至 {item.as_of.slice(5)}
+      截至 {formatBeijingMonthDay(item.as_of)}
     </span>
   );
 }

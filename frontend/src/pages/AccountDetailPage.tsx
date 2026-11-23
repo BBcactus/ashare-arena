@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Bot, ChevronLeft } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 
@@ -6,6 +6,7 @@ import { OrderPanel } from "@/components/portfolio/order-panel";
 import { OrdersTable } from "@/components/portfolio/orders-table";
 import { PositionsTable } from "@/components/portfolio/positions-table";
 import { TradesTable } from "@/components/portfolio/trades-table";
+import { ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,14 +40,41 @@ const STATUS_LABEL: Record<string, string> = {
   disabled: "已停用",
 };
 
+/**
+ * 三个交易列表的加载/错误分支。
+ *
+ * 持仓/委托/成交走 `X-Arena-Agent` 作用域，非默认账户可能 404——不能用 `?? []` 吞成空表，
+ * 否则「读不到」会显示成「没有」，用户会以为账户是空的。
+ */
+function DataBranch({
+  loading,
+  error,
+  label,
+  onRetry,
+  children,
+}: {
+  loading: boolean;
+  error: string | null;
+  label: string;
+  onRetry: () => void;
+  children: ReactNode;
+}) {
+  if (loading) return <TableSkeleton rows={5} />;
+  if (error) {
+    return <ErrorState message={`读不到这个账户的${label}：${error}`} onRetry={onRetry} />;
+  }
+  return <>{children}</>;
+}
+
 export function AccountDetailPage() {
   const { accountId } = useParams();
   const id = Number(accountId);
-  const detail = useAccountDetail(Number.isFinite(id) ? id : null);
+  const validId = Number.isFinite(id) ? id : null;
+  const detail = useAccountDetail(validId);
   const agentsQuery = useMyAgents();
-  const positions = usePositions(id);
-  const orders = useOrders(50, id);
-  const trades = useTrades(50, id);
+  const positions = usePositions(validId);
+  const orders = useOrders(50, validId);
+  const trades = useTrades(50, validId);
   const [preset, setPreset] = useState<{
     code: string;
     price: string;
@@ -67,6 +95,15 @@ export function AccountDetailPage() {
 
   if (detail.isLoading) {
     return <Skeleton className="h-64 w-full" />;
+  }
+
+  if (detail.isError) {
+    return (
+      <ErrorState
+        message={`读不到这个账户：${(detail.error as Error).message}`}
+        onRetry={() => void detail.refetch()}
+      />
+    );
   }
 
   if (!account) {
@@ -193,7 +230,12 @@ export function AccountDetailPage() {
       </Card>
 
       {account.archived ? null : (
-        <OrderPanel preset={preset} accountId={account.account_id} />
+        <OrderPanel
+          preset={preset}
+          accountId={account.account_id}
+          // `/portfolio/account` 不认 account_id，资金只能从本详情响应取（见 OrderPanel 注释）
+          availableCash={account.available_cash}
+        />
       )}
 
       <Card>
@@ -205,16 +247,37 @@ export function AccountDetailPage() {
               <TabsTrigger value="trades">成交</TabsTrigger>
             </TabsList>
             <TabsContent value="positions" className="mt-4">
-              <PositionsTable
-                positions={positions.data?.fact ?? []}
-                onSell={handleSell}
-              />
+              <DataBranch
+                loading={positions.isLoading}
+                error={positions.isError ? (positions.error as Error).message : null}
+                label="持仓"
+                onRetry={() => void positions.refetch()}
+              >
+                <PositionsTable
+                  positions={positions.data?.fact ?? []}
+                  onSell={handleSell}
+                />
+              </DataBranch>
             </TabsContent>
             <TabsContent value="orders" className="mt-4">
-              <OrdersTable orders={orders.data?.fact ?? []} />
+              <DataBranch
+                loading={orders.isLoading}
+                error={orders.isError ? (orders.error as Error).message : null}
+                label="委托"
+                onRetry={() => void orders.refetch()}
+              >
+                <OrdersTable orders={orders.data?.fact ?? []} />
+              </DataBranch>
             </TabsContent>
             <TabsContent value="trades" className="mt-4">
-              <TradesTable trades={trades.data?.fact ?? []} />
+              <DataBranch
+                loading={trades.isLoading}
+                error={trades.isError ? (trades.error as Error).message : null}
+                label="成交"
+                onRetry={() => void trades.refetch()}
+              >
+                <TradesTable trades={trades.data?.fact ?? []} />
+              </DataBranch>
             </TabsContent>
           </Tabs>
         </CardContent>

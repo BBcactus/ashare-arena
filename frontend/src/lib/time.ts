@@ -87,6 +87,24 @@ export function formatBeijingDate(
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
+/** ISO 时间 → 北京时间 `MM-DD`（顶栏、通知这类紧凑位置用，避免再对日期字符串切片）。 */
+export function formatBeijingMonthDay(
+  iso: string | null | undefined,
+  fallback = "-"
+): string {
+  const parts = beijingParts(iso);
+  if (!parts) return fallback;
+  return `${parts.month}-${parts.day}`;
+}
+
+/** ISO 时间 → 北京时间的小时 `HH`（按小时分组用）。 */
+export function formatBeijingHour(
+  iso: string | null | undefined,
+  fallback = "-"
+): string {
+  return beijingParts(iso)?.hour ?? fallback;
+}
+
 /**
  * ISO 时间 → 北京时间 `HH:mm:ss.SSS`（trace 时间线用：同一秒内的先后靠毫秒区分）。
  *

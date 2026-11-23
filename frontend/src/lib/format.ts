@@ -1,7 +1,11 @@
 /**
  * 数字展示格式化：后端 Decimal 为字符串、比例字段为 ratio（0.2 = 20%）。
  * 缺失值统一显示「-」，不当 0。
+ *
+ * 时间字段不在这里自己算：一律委托 `lib/time.ts`（Asia/Shanghai），
+ * 因为后端既可能给 `+08:00`，也可能给 `Z`/`+00:00`，字符串切片会把 UTC 当北京时间。
  */
+import { formatBeijingDate, formatBeijingTime } from "./time";
 
 export function toNumber(
   value: string | number | null | undefined
@@ -86,14 +90,12 @@ export function changeClass(
   return num > 0 ? "text-up" : "text-down";
 }
 
-/** ISO 时间 → HH:mm（后端统一 +08:00，取字符串避免本地时区偏移）。 */
+/** ISO 时间 → HH:mm（北京时间）。`Z`/`+00:00`/`+08:00` 都能正确解析。 */
 export function formatTime(iso: string | null | undefined): string {
-  if (!iso || iso.length < 16) return "-";
-  return iso.slice(11, 16);
+  return formatBeijingTime(iso);
 }
 
-/** ISO 日期时间 → YYYY-MM-DD。 */
+/** ISO 日期时间 → YYYY-MM-DD（北京时间）。 */
 export function formatDate(iso: string | null | undefined): string {
-  if (!iso) return "-";
-  return iso.slice(0, 10);
+  return formatBeijingDate(iso);
 }

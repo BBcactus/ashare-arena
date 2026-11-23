@@ -29,6 +29,8 @@ import {
   useStockMinute,
   useStockProfile,
 } from "@/lib/queries";
+import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
+import { formatBeijingTime } from "@/lib/time";
 import type {
   LhbDetail,
   Quote,
@@ -58,6 +60,15 @@ type Period = (typeof PERIODS)[number]["value"];
 
 /** 分时回看窗口：最近 20 个交易日（与选择器范围一致）。 */
 const MINUTE_DAYS = 20;
+
+/**
+ * 封板时间：`analysis` 的 `first_seal` 是纯 `HH:MM:SS`，涨停池的 `first_limit_time`
+ * 可能带日期（ISO）；后者按北京时间渲染，前者原样输出。
+ */
+function sealTime(value: string | null | undefined): string {
+  if (!value) return "-";
+  return value.includes("T") ? formatBeijingTime(value) : value;
+}
 
 /** 上海时区的今天（YYYY-MM-DD），避免浏览器时区跨天错位。 */
 function todayCN(): string {
@@ -217,8 +228,8 @@ function LimitUpCard({ stock }: { stock: ZtStock & { trade_date?: string } }) {
       <CardContent className="grid grid-cols-2 gap-y-2">
         <Field label="连板数" value={`${stock.board_count} 板`} />
         <Field label="开板次数" value={`${stock.break_count} 次`} />
-        <Field label="首次封板" value={stock.first_limit_time ?? "-"} />
-        <Field label="最后封板" value={stock.last_limit_time ?? "-"} />
+        <Field label="首次封板" value={sealTime(stock.first_limit_time)} />
+        <Field label="最后封板" value={sealTime(stock.last_limit_time)} />
         <Field label="封单金额" value={formatAmount(stock.seal_amount)} />
         <Field
           label="封单/流通"
@@ -324,7 +335,7 @@ function ReasonCard({ row }: { row: ZtReasonRow & { trade_date?: string } }) {
             </Badge>
           ))}
         </div>
-        <Field label="首次封板" value={row.first_seal ?? "-"} />
+        <Field label="首次封板" value={sealTime(row.first_seal)} />
         <Field label="数据日" value={formatDate(row.trade_date)} />
       </CardContent>
     </Card>
@@ -402,7 +413,9 @@ export function StockDetailContent({ code }: { code: string }) {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div className="text-xs text-muted-foreground">
-          {quote?.source ? `行情源 ${quote.source}` : "行情加载中"}
+          {quote?.source
+            ? `行情源 ${labelOf(DATA_SOURCE_LABEL, quote.source)}`
+            : "行情加载中"}
           {quote?.as_of ? ` · ${formatTime(quote.as_of)}` : ""}
         </div>
         <Button variant="outline" size="sm" onClick={refresh}>

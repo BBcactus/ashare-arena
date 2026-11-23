@@ -28,7 +28,7 @@ import {
   useRevokeMyKey,
   useSelectedAgent,
 } from "@/lib/user-queries";
-import { formatBeijingTime } from "@/lib/time";
+import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
 
 /** 文档支持的五种客户端（与 `app/identity/application/engines.py` 的 slug 一致）。 */
 const INSTALL_ENGINES = [
@@ -175,8 +175,10 @@ function ApiKeyTab({ agentId }: { agentId: number }) {
                   </Badge>
                 </div>
                 <p className="truncate text-xs text-muted-foreground">
-                  #{key.key_id} · 过期 {key.expires_at ? key.expires_at.slice(0, 10) : "—"} · 最近使用{" "}
-                  {key.last_used_at ? key.last_used_at.slice(0, 16).replace("T", " ") : "从未"}
+                  #{key.key_id} · 过期 {key.expires_at ? formatBeijingDate(key.expires_at) : "—"} · 最近使用{" "}
+                  {key.last_used_at
+                    ? formatBeijingTime(key.last_used_at, { date: true })
+                    : "从未"}
                 </p>
               </div>
               {key.status === "active" && (

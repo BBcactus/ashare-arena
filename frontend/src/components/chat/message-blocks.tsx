@@ -16,48 +16,29 @@ import type {
   QuoteBlock as QuoteBlockData,
   TradeBlock as TradeBlockData,
 } from "@/lib/agent-types";
+import { changeClass, formatRatioPct, toNumber } from "@/lib/format";
+import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
+import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
-function toNumber(value: unknown): number | null {
-  if (value === null || value === undefined || value === "") return null;
-  const num = Number(value);
-  return Number.isFinite(num) ? num : null;
-}
+/*
+ * 块里的数值单位（与 listener `runner.py:603-619` 落库的 payload 对齐，逐字段区分）：
+ * - `price` / `prev_close` / `limit_up` / `limit_down` / `avg_fill_price`：元，两位小数；
+ * - `change_pct`：**ratio**（0.0999 = +9.99%），展示必须走 `formatRatioPct`；
+ * - `qty` / `filled_qty`：股；
+ * - `as_of`：ISO 时刻（可能是 `Z` 也可能是 `+08:00`），按北京时间渲染。
+ */
 
 function fmtPrice(value: unknown): string {
-  const num = toNumber(value);
+  const num = toNumber(value as string | number | null | undefined);
   return num === null ? "--" : num.toFixed(2);
 }
 
 function fmtQty(value: unknown): string {
-  const num = toNumber(value);
+  const num = toNumber(value as string | number | null | undefined);
   return num === null ? "--" : String(Math.round(num));
 }
 
-function fmtPct(value: unknown): string {
-  const num = toNumber(value);
-  if (num === null) return "--";
-  return `${num > 0 ? "+" : ""}${num.toFixed(2)}%`;
-}
-
-/** 涨红跌绿：0 或缺失保持中性色（涨跌色只用 token，不写死 hex）。 */
-function pctClass(value: unknown): string {
-  const num = toNumber(value);
-  if (num === null || num === 0) return "text-muted-foreground";
-  return num > 0 ? "text-up" : "text-down";
-}
-
-function fmtTime(value: string | null | undefined): string {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
 
 /** 思考块：默认收起（流式中自动展开），只给「看过一眼」的入口。 */
 export function ThinkingBlock({
@@ -164,7 +145,9 @@ export function TradeBlock({ block }: { block: TradeBlockData }) {
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-muted-foreground">
           {block.order_id ? <span>#{block.order_id}</span> : null}
           {block.reason ? <span className="truncate">· {block.reason}</span> : null}
-          {block.as_of ? <span className="ml-auto">{fmtTime(block.as_of)}</span> : null}
+          {block.as_of ? (
+            <span className="ml-auto">{formatBeijingTime(block.as_of)}</span>
+          ) : null}
         </div>
       </CardContent>
     </Card>
@@ -181,11 +164,16 @@ export function QuoteBlock({ block }: { block: QuoteBlockData }) {
           {block.name ? (
             <span className="text-muted-foreground">{block.name}</span>
           ) : null}
-          <span className={cn("ml-auto text-base font-semibold", pctClass(block.change_pct))}>
+          <span
+            className={cn(
+              "ml-auto text-base font-semibold",
+              changeClass(block.change_pct)
+            )}
+          >
             {fmtPrice(block.price)}
           </span>
-          <span className={cn("font-medium", pctClass(block.change_pct))}>
-            {fmtPct(block.change_pct)}
+          <span className={cn("font-medium", changeClass(block.change_pct))}>
+            {formatRatioPct(block.change_pct)}
           </span>
         </div>
         <div className="grid grid-cols-3 gap-x-3 text-[10px] text-muted-foreground">
@@ -194,8 +182,12 @@ export function QuoteBlock({ block }: { block: QuoteBlockData }) {
           <span className="text-down">跌停 {fmtPrice(block.limit_down)}</span>
         </div>
         <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
-          {block.source ? <span>{block.source}</span> : null}
-          {block.as_of ? <span className="ml-auto">{fmtTime(block.as_of)}</span> : null}
+          {block.source ? (
+            <span>{labelOf(DATA_SOURCE_LABEL, block.source)}</span>
+          ) : null}
+          {block.as_of ? (
+            <span className="ml-auto">{formatBeijingTime(block.as_of)}</span>
+          ) : null}
         </div>
       </CardContent>
     </Card>

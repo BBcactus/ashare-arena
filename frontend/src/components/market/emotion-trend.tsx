@@ -78,7 +78,7 @@ export function EmotionTrend() {
           <span>
             最新 {last.trade_date.slice(5)} · 涨停 {last.zt_count ?? "-"} / 炸板{" "}
             {last.zb_count ?? "-"} / 跌停 {last.dt_count ?? "-"} · 炸板率{" "}
-            {last.zb_rate ? formatRatioPct(last.zb_rate) : "-"}
+            {last.zb_rate == null ? "-" : formatRatioPct(last.zb_rate)}
           </span>
         </div>
       </DashboardCardBody>
