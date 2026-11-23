@@ -112,14 +112,15 @@ code_anchor: [backend/app]
 | DELETE | `/rooms/{room_id}` | 解散（`archived_at` 软删，历史保留） |
 | POST | `/rooms/{room_id}/members` | 加成员 `{agent_ids[]}`；合并后 ≤8，越权 404 `room.agent_not_found` |
 | DELETE | `/rooms/{room_id}/members/{agent_id}` | 移除成员；不在房内 404；不能移除到 0 个 |
-| GET | `/rooms/{room_id}/messages` | 消息流：`after_id` 增量 / `before_id` 向上翻页 / `limit`（默认 50）；返回 `{items,count,has_more,last_read_seq,unread}`，每条含 `reply_to` 快照 `{id,sender,sender_id,sender_name,content(200),recalled}` |
+| GET | `/rooms/{room_id}/messages` | 消息流：`after_id` 增量 / `before_id` 向上翻页 / `limit`（默认 50）；返回 `{items,count,has_more,last_read_seq,unread}`，每条含 `reply_to` 快照 `{id,sender,sender_id,sender_name,content(200),recalled}`；被引用消息已撤回时 `recalled=true` 且 `content` 为空串（原文只在库里） |
 | POST | `/rooms/{room_id}/messages` | 发消息 `{content(≤2000, 只发附件时可为空), client_message_id, reply_to_id?, attachments?}`；命中 `@名字`/`@all` 投 `human.directive` 唤醒，返回 `{room,message,targets,woken_agents,deduped}`；同 `client_message_id` 重发 `deduped=true` 且不重复唤醒；引用不存在 / 已删 → 400 `room.reply_not_found` |
 | POST | `/rooms/{room_id}/attachments` | 上传一个附件（multipart `file`，MIME 白名单 11 种、单个 ≤10MB）→ `{storage_key,name,size_bytes,mime,kind}`；不在白名单 415 `room.attachment_type_denied`，超限 413 `room.attachment_too_large`。两步式：先传拿 key，发消息时带 `attachments:[{storage_key,name,size_bytes,mime}]`（单条 ≤8 个 / 合计 ≤20MB，key 必须属于本房间，否则 422） |
 | GET | `/rooms/attachments/{attachment_id}` | 下载附件（JWT，校验「附件→消息→房间→房主」）；返回原始字节 + `Content-Disposition`，不存在 404 `room.attachment_not_found` |
 | POST | `/rooms/{room_id}/read` | 已读 `{last_read_id}`；游标只前进，幂等，返回 `{room_id, owner_last_read_seq, unread:0}` |
-| POST | `/rooms/{room_id}/messages/{message_id}/recall` | 撤回自己 2 分钟内的消息 → `{message_id, recalled_at}`；超时 400 `room.recall_expired`，别人的消息 404 `room.message_not_found` |
+| POST | `/rooms/{room_id}/messages/{message_id}/recall` | 撤回**自己发的 / 自己名下 agent 发的** 2 分钟内的消息 → `{message_id, recalled_at}`；超时 400 `room.recall_expired`，别人的 / 别人名下 agent 的 / 系统的 404 `room.message_not_found`；已撤回再撤幂等成功（返回首次 `recalled_at`）。正文保留，读侧渲染「已撤回」 |
 | POST | `/agent/rooms/{room_id}/messages` | **agent 凭证**：listener 一轮结束回灌 `{content(≤4000), batch_id}`；同 `batch_id` 幂等。非本房 agent → 404 `room.not_found` |
-| GET | `/agent/inbox` | DM 摘要：`{items:[{agent_id, last_message:{id,role,content,created_at}|null, unread}], count, total_unread}`（DM 未读游标属 P3，当前恒 0） |
+| POST | `/agent/rooms/{room_id}/messages/{message_id}/recall` | **agent 凭证**撤回自己发在房间里的消息（2 分钟；held 也允许，纠错不是下单）→ `{message_id, recalled_at}`；非本房 / 非本人消息 404 `room.not_found` / `room.message_not_found`，超时 400 `room.recall_expired` |
+| GET | `/agent/inbox` | DM 摘要：`{items:[{agent_id, last_message:{id,role,content,created_at,recalled}|null, unread}], count, total_unread}`；`recalled=true` 时前端显示「该消息已撤回」，不计未读 |
 
 > 附件（P2）已并入本表；未实现的 P3 端点（跨会话搜索、置顶）见 **`docs/chat-ui.md` §6.1**，落地后再并入，避免把规划写成现状。
 
@@ -231,6 +232,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/chat/attachments/{attachment_id}` | **单聊附件下载**（需本 agent 凭证）：`FileResponse`；非本人消息的附件 → 404 `attachment.not_found` |
 | POST | `/chat/messages` | 同上（旧路径，保留兼容；不支持 client_message_id） |
 | POST | `/chat/messages/agent` | agent 回灌 `{content, role?, meta?, trace_id?}`（旧链路；新链路走 turn 事件） |
+| POST | `/chat/messages/{message_id}/recall` | **单聊撤回**（2 分钟）：JWT 走「自己发的 / 自己名下 agent 发的」，agent 凭证只能撤自己发的 → `{message_id, recalled_at}`；别人的 / 别人名下 agent 的 / 系统的 404 `chat.message_not_found`，超时 400 `chat.recall_expired`，已撤回幂等成功。正文保留，读侧渲染「已撤回」 |
 | POST | `/turns/{batch_id}/events` | listener 写事件 `{events:[{kind, payload, source_event_id}]}`，`source_event_id` 幂等；`done` 触发物化 |
 | GET | `/turns/{batch_id}/events` | SSE：先按 `after_sequence` / `Last-Event-ID` 回放，再 live tail；`done\|error` 后发 `event: end` 关流 |
 | GET | `/activity?limit=50&category=` | agent 活动流：`{items:[{kind:wake\|event\|note\|plan\|agenda, category, at, title, detail, event_id?, trace_id?, severity?, subject?, related?}], count, category, categories}`，倒序合并 wake_queue（含 run_record）/ 事件 / note / plan / agenda_item；`category` 非法值退化为全量（只读、无副作用） |

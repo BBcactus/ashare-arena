@@ -140,6 +140,11 @@ class ChatMessage(Base):
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    #: 撤回（`docs/chat-ui.md` §4.4）：正文保留做审计，只在读侧渲染「已撤回」
+    recalled_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    #: 谁撤的：`human:<user_id>` / `agent:<agent_id>`
+    recalled_by: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    recalled_reason: Mapped[str | None] = mapped_column(TEXT, nullable=True)
 
 
 class AgentConversation(Base):
@@ -272,6 +277,9 @@ class ChatRoomMessage(Base):
     )
     #: 撤回时间（内容保留做审计，前端渲染「该消息已撤回」）
     recalled_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    #: 谁撤的：`human:<user_id>` / `agent:<agent_id>`（审计用，不对外暴露）
+    recalled_by: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    recalled_reason: Mapped[str | None] = mapped_column(TEXT, nullable=True)
     meta: Mapped[dict] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )

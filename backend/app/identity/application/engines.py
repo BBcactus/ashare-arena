@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from app.shared.kernel.agent_naming import mcp_server_name
+
 Engine = Literal["claude", "codex", "qwen", "dsh", "opencode"]
 
 #: 文档里的 apikey 永远留占位符（明文只在签发响应里出现一次，见 `docs/security.md`）。
@@ -72,13 +74,14 @@ def mcp_config_for(
     base_url: str,
     *,
     apikey: str = APIKEY_PLACEHOLDER,
-    server_name: str = "ashare-arena",
+    server_name: str = mcp_server_name(None),
 ) -> dict[str, object]:
     """该引擎的远程 MCP 配置（Streamable HTTP，接入方不需要本项目源码）。
 
     只返回**该引擎真实认的字段**：Codex 是 TOML 的 `[mcp_servers.*]`（这里给 dict，
     渲染成 TOML 由调用方做），OpenCode 用 `mcp` 段 + `type: remote`，其余用
-    `mcpServers` + `type: http`。
+    `mcpServers` + `type: http`。服务名默认是占位符 `arena-agent-<agent>`，
+    真实调用必须传 `mcp_server_name(agent.id)`——同名 server 会覆盖前一个 agent 的 key。
     """
     base = base_url.rstrip("/")
     url = f"{base}/mcp"

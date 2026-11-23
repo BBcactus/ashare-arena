@@ -1,5 +1,13 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Bot, RotateCcw, Square, User } from "lucide-react";
+import {
+  AlertTriangle,
+  Bot,
+  Loader2,
+  RotateCcw,
+  Square,
+  Trash2,
+  User,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Markdown } from "@/components/ui/markdown";
@@ -51,6 +59,12 @@ export interface MessageBubbleProps {
   blocks?: MessageBlock[];
   /** 单聊附件：正文下方按图片 / 文件卡片渲染 */
   attachments?: ChatAttachment[];
+  /** 已撤回：正文换成灰色占位，时间戳照旧（不显示是谁撤的） */
+  recalled?: boolean;
+  /** 有撤回权限时给入口（2 分钟窗口由调用方判） */
+  canRecall?: boolean;
+  recalling?: boolean;
+  onRecall?: () => void;
   /** 乐观消息：失败可在原地重试 */
   failed?: boolean;
   error?: string;
@@ -65,6 +79,10 @@ export function MessageBubble({
   createdAt,
   blocks,
   attachments,
+  recalled = false,
+  canRecall = false,
+  recalling = false,
+  onRecall,
   failed = false,
   error,
   retrying = false,
@@ -82,13 +100,19 @@ export function MessageBubble({
   }
 
   const isUser = role === "user";
-  const { thinking, cards } = splitBlocks(isUser ? [] : (blocks ?? []));
-  const files = attachments ?? [];
+  // 已撤回：正文/附件/卡片都不渲染，只留灰色占位与时间戳（原文在库里供审计）
+  const { thinking, cards } = splitBlocks(
+    isUser || recalled ? [] : (blocks ?? [])
+  );
+  const files = recalled ? [] : (attachments ?? []);
   // 只发了附件：正文是占位符，不渲染空气泡
   const showText = !(isUser && content.trim() === "[附件]" && files.length > 0);
   return (
     <div
-      className={cn("flex gap-2", isUser ? "flex-row-reverse" : "flex-row")}
+      className={cn(
+        "group flex gap-2",
+        isUser ? "flex-row-reverse" : "flex-row"
+      )}
       data-pending={failed ? "failed" : undefined}
     >
       <Avatar role={role} />
@@ -104,7 +128,11 @@ export function MessageBubble({
           <span>{formatTime(createdAt)}</span>
         </div>
         {thinking ? <ThinkingBlock text={thinking} /> : null}
-        {showText ? (
+        {recalled ? (
+          <div className="rounded-lg border px-3 py-2 text-xs text-muted-foreground italic">
+            已撤回
+          </div>
+        ) : showText ? (
           <div
             className={cn(
               "rounded-lg border px-3 py-2",
@@ -129,6 +157,23 @@ export function MessageBubble({
           </div>
         ) : null}
         <BlockCards blocks={cards} />
+        {canRecall && !recalled ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 px-1.5 text-[11px] text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 max-sm:opacity-100"
+            disabled={recalling}
+            onClick={onRecall}
+          >
+            {recalling ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : (
+              <Trash2 className="size-3" />
+            )}
+            撤回
+          </Button>
+        ) : null}
         {failed && onRetry ? (
           <div className="flex items-center gap-2">
             {error ? (

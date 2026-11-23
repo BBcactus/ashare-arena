@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 from pathlib import Path
 
@@ -11,6 +13,14 @@ import pytest
 
 from app.agent.listener import installer
 from app.agent.listener.installer import Check, InstallSpec
+from app.shared.kernel.agent_naming import (
+    env_var_name,
+    key_path_for,
+    mcp_server_name,
+    task_name,
+    unit_name,
+    workdir_for,
+)
 
 
 class FakeRunner:
@@ -40,6 +50,7 @@ def spec(tmp_path: Path) -> InstallSpec:
         api_key="zt_test",
         agent_id=7,
         notes=tmp_path / "notes.md",
+        workdir=tmp_path / "work",
         home=tmp_path / "listener",
         backend_dir=tmp_path / "backend",
         python="/usr/bin/python3",
@@ -70,26 +81,89 @@ def test_run_script_posix_uses_exec_and_single_quoted_cwd(spec: InstallSpec) -> 
     script = installer.render_run_script(spec)
     assert script.startswith("#!/bin/sh")
     assert "exec " in script
-    assert script.count(">>") == 1
+    # 一次写启动日志、一次把 listener 输出追加进日志（不再有多余的重定向）
+    assert script.count(">>") == 2
+    assert "--api-key-file" in script
+    assert str(spec.key_path) in script
 
 
-def test_api_key_can_come_from_environment(spec: InstallSpec) -> None:
-    spec.api_key_from_env = True
-    assert "%ARENA_API_KEY%" in installer.render_run_script(spec)
+def test_run_script_reads_key_file_and_never_embeds_clear_text_key(spec: InstallSpec) -> None:
+    for os_name in ("nt", "posix"):
+        spec.os_name = os_name
+        script = installer.render_run_script(spec)
+        # key 只从落盘文件读：不进命令行、不进环境变量（同机另一个 agent 会串）
+        assert "--api-key-file" in script
+        assert str(spec.key_path) in script
+        assert "zt_test" not in script
+        assert "ARENA_API_KEY" not in script
+
+
+def test_key_file_lives_in_agent_workdir(spec: InstallSpec) -> None:
+    assert spec.key_path == spec.resolved_workdir / "api-key"
+    assert spec.key_path == spec.workdir / "api-key"
+    # 没有显式 --workdir 时才回落到 ~/.arena-runs/agent-<id>（见 test_naming_helpers_are_per_agent）
+    assert workdir_for(7).name == "agent-7"
+
+
+def test_two_agents_get_distinct_paths_and_names(spec: InstallSpec) -> None:
+    other = InstallSpec(
+        cli="claude",
+        base_url=spec.base_url,
+        api_key="zt_other",
+        agent_id=8,
+        notes=spec.notes,
+        workdir=spec.workdir.parent / "work-8",
+        home=spec.home.parent / "listener-8",
+        backend_dir=spec.backend_dir,
+        python=spec.python,
+        os_name="nt",
+    )
+    assert spec.key_path != other.key_path
+    assert spec.run_script != other.run_script
+    assert task_name(3) != task_name(4)
+    assert unit_name(3) != unit_name(4)
+    assert mcp_server_name(3) != mcp_server_name(4)
+    assert env_var_name(3) != env_var_name(4)
+
+
+def test_key_file_is_written_into_workdir(spec: InstallSpec, monkeypatch) -> None:
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer, "_wait_started", lambda _s, timeout=0: True)
+    spec.runner = FakeRunner()
+    result = installer.install(spec, wait=0.1)
+    assert result.ok is True
+    assert spec.key_path.exists()
+    assert spec.key_path.read_text(encoding="utf-8").strip() == "zt_test"
+    # key 不写进日志/配置
+    assert "zt_test" not in spec.run_script.read_text(encoding="utf-8")
+    assert "zt_test" not in spec.config_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 用 ACL 而不是 POSIX mode，见文档")
+def test_key_file_permissions_600(spec: InstallSpec) -> None:
     spec.os_name = "posix"
-    assert "${ARENA_API_KEY}" in installer.render_run_script(spec)
+    installer._write_key_file(spec)
+    assert stat.S_IMODE(spec.key_path.stat().st_mode) == 0o600
 
 
-def test_plain_key_is_written_when_env_mode_off(spec: InstallSpec) -> None:
-    spec.api_key_from_env = False
-    assert "--api-key zt_test" in installer.render_run_script(spec)
+def test_install_requires_agent_id_when_it_cannot_resolve(spec: InstallSpec, monkeypatch) -> None:
+    spec.agent_id = 0
+
+    def _boom(*_a, **_k):
+        raise installer.httpx.HTTPError("offline")
+
+    monkeypatch.setattr(installer.httpx, "get", _boom)
+    result = installer.install(spec, skip_checks=True)
+    assert result.ok is False
+    assert "--agent-id" in result.message
+    assert not spec.home.exists()
 
 
-def test_default_spec_never_writes_clear_text_key(spec: InstallSpec) -> None:
-    assert spec.api_key_from_env is True
-    script = installer.render_run_script(spec)
-    assert "zt_test" not in script
-    assert "%ARENA_API_KEY%" in script
+def test_naming_helpers_are_per_agent() -> None:
+    assert workdir_for(3) != workdir_for(4)
+    assert key_path_for(3) != key_path_for(4)
+    assert key_path_for(3).name == "api-key"
 
 
 def test_systemd_unit_restarts_on_failure(spec: InstallSpec) -> None:
@@ -189,6 +263,8 @@ def test_install_rolls_back_when_start_fails(spec: InstallSpec, monkeypatch) -> 
     joined = " | ".join(runner.commands)
     assert "schtasks /Delete" in joined
     assert not spec.run_script.exists()
+    # 这次安装新建的 key 文件也回滚掉，避免留下一个跟平台状态无关的凭据
+    assert not spec.key_path.exists()
 
 
 def test_install_rolls_back_when_never_connects(spec: InstallSpec, monkeypatch) -> None:

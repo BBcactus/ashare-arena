@@ -11,6 +11,7 @@ import {
   useAgentChat,
   useAgentMe,
   useCancelTurn,
+  useRecallChatMessage,
   useTurnStream,
   useUploadChatAttachment,
 } from "@/lib/agent-queries";
@@ -20,12 +21,14 @@ import { useMarkDmRead } from "@/lib/user-queries";
 
 export interface DmViewProps {
   agentId: number;
+  /** 当前登录用户 id：自己发的消息可撤（未登录为 null） */
+  userId?: number | null;
   /** 移动端两级导航的返回（桌面端不渲染） */
   onBack?: () => void;
 }
 
 /** 与一个 agent 的一对一对话（复用 turn 事件流 + blocks 渲染）。 */
-export function DmView({ agentId, onBack }: DmViewProps) {
+export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
   const qc = useQueryClient();
   const setAgentId = useAuthStore((state) => state.setAgentId);
   const currentAgentId = useAuthStore((state) => state.agentId);
@@ -35,6 +38,7 @@ export function DmView({ agentId, onBack }: DmViewProps) {
   const cancelTurn = useCancelTurn(agentId);
   const upload = useUploadChatAttachment(agentId);
   const markRead = useMarkDmRead();
+  const recall = useRecallChatMessage();
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -126,6 +130,10 @@ export function DmView({ agentId, onBack }: DmViewProps) {
             onCancel={() => {
               if (chat.activeBatchId) cancelTurn.mutate(chat.activeBatchId);
             }}
+            userId={userId}
+            ownAgentIds={new Set([agentId])}
+            onRecall={(message) => recall.mutate(message.id)}
+            recallingId={recall.isPending ? recall.variables ?? null : null}
           />
         )}
       </div>

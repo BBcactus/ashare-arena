@@ -205,6 +205,17 @@ class AgentRepositoryPort(Protocol):
 
     async def get_chat_message(self, *, message_id: int) -> ChatMessage | None: ...
 
+    async def recall_chat_message(
+        self,
+        *,
+        message_id: int,
+        at: datetime,
+        recalled_by: str,
+        recalled_reason: str | None = None,
+    ) -> None:
+        """打撤回标记（正文保留）：只写 recalled_at / recalled_by / recalled_reason。"""
+        ...
+
     # -- watchlist --------------------------------------------------------
 
     async def create_watch_item(
@@ -380,8 +391,16 @@ class RoomRepositoryPort(Protocol):
         """推进用户已读游标（只前进不后退）。"""
         ...
 
-    async def recall_message(self, *, room_id: int, message_id: int, at: datetime) -> None:
-        """撤回一条消息（内容保留，只打 `recalled_at`）。"""
+    async def recall_message(
+        self,
+        *,
+        room_id: int,
+        message_id: int,
+        at: datetime,
+        recalled_by: str,
+        recalled_reason: str | None = None,
+    ) -> None:
+        """撤回一条消息（内容保留，只打 `recalled_at` / `recalled_by` / `recalled_reason`）。"""
         ...
 
     async def find_message_by_dedupe(self, *, room_id: int, dedupe_key: str) -> RoomMessage | None:

@@ -162,7 +162,11 @@ export function ChatPage() {
               </p>
             </div>
           ) : active.kind === "dm" ? (
-            <DmView agentId={active.agentId} onBack={() => setActiveId(null)} />
+            <DmView
+              agentId={active.agentId}
+              userId={userMe.data?.id ?? null}
+              onBack={() => setActiveId(null)}
+            />
           ) : (
             <RoomView
               key={active.roomId}

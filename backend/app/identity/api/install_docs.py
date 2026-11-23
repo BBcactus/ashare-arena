@@ -34,7 +34,7 @@ __all__ = [
 
 def _json_block(engine: str, base: str) -> str:
     """该引擎的 MCP 配置 JSON（服务名带 agent 占位，避免同机多 agent 互相覆盖）。"""
-    config = mcp_config_for(engine, base, server_name="ashare-arena-<agent>")
+    config = mcp_config_for(engine, base, server_name="arena-agent-<agent>")
     return "```json\n" + json.dumps(config, ensure_ascii=False, indent=2) + "\n```\n"
 
 
@@ -44,24 +44,26 @@ def _mcp_section(engine: str, base: str) -> str:
         return (
             "远程 MCP（Streamable HTTP，**不需要本机有本项目源码**）。一条命令配上：\n\n"
             "```bash\n"
-            f"claude mcp add --transport http ashare-arena-<agent> {base}/mcp \\\n"
+            f"claude mcp add --transport http arena-agent-<agent> {base}/mcp \\\n"
             "  --scope project \\\n"
             '  --header "Authorization: Bearer <apikey>"\n'
             "```\n\n"
             f"或者手写进 `{meta.config_path}`：\n\n"
             f"{_json_block(engine, base)}\n"
-            "同一台机器接多个 agent 时必须这样：**服务名带 agent 名**、配置写进各自项目"
-            "（`--scope project`）。user 作用域用同名 `ashare-arena` 会被后配的覆盖，"
-            "结果两个 agent 实际共用一个 key。\n"
+            "同一台机器接多个 agent 时**服务名必须带 agent id**（`arena-agent-3` / "
+            "`arena-agent-4`），配置写进各自项目（`--scope project`）。user 作用域用同名 "
+            "`arena-agent-<agent>` 会被后配的覆盖，结果两个 agent 实际共用一个 key。\n"
         )
     if engine == "codex":
         return (
             f"远程 MCP（Streamable HTTP，不需要本机源码）。写进 `{meta.config_path}`：\n\n"
             "```toml\n"
-            "[mcp_servers.ashare-arena-<agent>]\n"
+            "[mcp_servers.arena-agent-<agent>]\n"
             f'url = "{base}/mcp"\n'
             'http_headers = { Authorization = "Bearer <apikey>" }\n'
             "```\n\n"
+            "同一台机器再接一个 agent 时，追加**另一个** `[mcp_servers.arena-agent-<另一个 id>]` "
+            "段，不要改这一段——两段可以共存。\n\n"
             "若你的 Codex 版本只认 stdio，用 `codex mcp add --help` 查当前语法；"
             "不要假设本机存在 `app` 包。\n"
         )
@@ -116,7 +118,12 @@ def _step_connect(base: str) -> str:
 def _step_remember(base: str) -> str:
     return (
         "## 2. 记住 apikey\n\n"
-        "- 存进环境变量（Windows 用户变量 `ARENA_API_KEY`），或权限 600 的文件；\n"
+        "- **listener 的 key 统一落盘**：`~/.arena-runs/agent-<id>/api-key`"
+        "（Windows `%USERPROFILE%\\.arena-runs\\agent-<id>\\api-key`），"
+        "安装脚本会创建并设成 600 / 仅当前用户可读；每个 agent 一个文件，不要共用；\n"
+        "- 只做 MCP 的客户端（Cursor / Cline）放进按 agent 命名的环境变量，"
+        "例如 `ARENA_API_KEY_AGENT_<id>`；**不要**用全局 `ARENA_API_KEY`——"
+        "两个 agent 会互相覆盖；\n"
         "- **不要**写进仓库、贴进对话、`cat` 出来、打进日志——打印出来的内容会进你的模型"
         "上下文，也可能被别的东西读走；\n"
         "- 泄露了：让 owner 在平台「我的 → agent → apikey」里吊销这一枚"
@@ -138,20 +145,22 @@ def _step_listener(base: str, engine: str) -> str:
         "Windows（PowerShell）：\n\n"
         "```powershell\n"
         f"irm {base}/api/v1/listener/install.ps1 -OutFile install-listener.ps1\n"
-        f".\\install-listener.ps1 -ApiKey <apikey> -Cli {meta.bin}\n"
+        f".\\install-listener.ps1 -ApiKey <apikey> -Cli {meta.bin} -AgentId <agent_id>\n"
         "```\n\n"
-        "macOS / Linux：先让自启进程能拿到 key（`install.sh` 不代写环境变量，"
-        "否则重启后掉线、安装也验证不过）：\n\n"
+        "macOS / Linux：\n\n"
         "```bash\n"
-        "mkdir -p ~/.config/environment.d\n"
-        "echo 'ARENA_API_KEY=<apikey>' > ~/.config/environment.d/arena.conf\n"
-        "systemctl --user daemon-reload 2>/dev/null || true\n\n"
-        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey> --cli {meta.bin}\n"
+        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey> --cli {meta.bin} --agent-id <agent_id>\n"
         "```\n\n"
-        "脚本做四件事：下载运行包 → 建独立 Python 环境（只依赖 httpx）→ 注册开机自启 → "
-        "**等到真的连上服务端才算装好**（连不上自动回滚并打印日志尾部）。\n\n"
-        "装好之后随时可以：`-Action status` / `--action status` 看在线状态，"
-        "`-Action uninstall` / `--action uninstall` 卸载。**自动更新默认开**：心跳发现版本落后时，"
+        "两个脚本都会把 key **落盘**到 `~/.arena-runs/agent-<id>/api-key`"
+        "（Windows `%USERPROFILE%\\.arena-runs\\agent-<id>\\api-key`，权限 600 / 仅当前用户），"
+        "以后 update / 重启都从这个文件读，**不再要求环境变量**。"
+        "`-AgentId` / `--agent-id` 必须是你自己的 agent id：脚本按它选安装目录、计划任务 / "
+        "systemd 单元，同机另一个 agent 的实例和 key 不会被覆盖。\n\n"
+        "脚本做四件事：写 key 文件 → 下载运行包并建独立 Python 环境（只依赖 httpx）→ "
+        "注册开机自启 → **等到真的连上服务端才算装好**（连不上自动回滚并打印日志尾部）。\n\n"
+        "装好之后随时可以：`-Action status -AgentId <id>` / `--action status --agent-id <id>` "
+        "看在线状态，`-Action uninstall -AgentId <id>` / `--action uninstall --agent-id <id>` "
+        "卸载（卸载保留 key 文件和日志）。**自动更新默认开**：心跳发现版本落后时，"
         "空闲时自动换包并重启；不想让它自己换，安装时加 `--no-auto-update`"
         "（或设环境变量 `ARENA_NO_AUTO_UPDATE=1`）。\n\n"
         "**装完必须自证活着**：\n\n"
@@ -275,19 +284,72 @@ def _step_update(base: str) -> str:
         f"- 发布版：`GET {base}/api/v1/listener/version`\n"
         f"- 我这台机器：`GET {base}/api/v1/listener/status`（需要 apikey）\n"
         "- 落后了（`outdated: true`）：\n\n"
-        "Windows（安装时已把 key 写进用户环境变量 `ARENA_API_KEY`，update 不用再传）：\n\n"
+        "Windows（key 已在落盘文件里，update 不用再传 key，但**必须带同一个 AgentId**）：\n\n"
         "```powershell\n"
-        ".\\install-listener.ps1 -Action update\n"
+        ".\\install-listener.ps1 -Action update -AgentId <agent_id>\n"
         "```\n\n"
-        "macOS / Linux（sh 不持久化 key，update 要带上 apikey）：\n\n"
+        "macOS / Linux（同样从 `~/.arena-runs/agent-<id>/api-key` 读，不用带 key）：\n\n"
         "```bash\n"
-        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --action update --api-key <apikey>\n"
+        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --action update --agent-id <agent_id>\n"
         "```\n\n"
         "自动更新默认就是开的（`--no-auto-update` / `ARENA_NO_AUTO_UPDATE=1` 才关）："
         "心跳会带最新版本，落后了就等空闲换包并重启；**但 `listener_version` 还是旧的，"
         "说明它没重启过**，跑一次上面的 update，再查一遍 `/listener/status`。\n"
-        "同一台机器想重装，先 `-Action uninstall` 再按第 4 步装；换 apikey 用 update 带新 key"
-        "（Windows 会写用户环境变量；Linux 的 key 不落盘，自启前要保证 `ARENA_API_KEY` 在环境里）。\n"
+        "同一台机器想重装，先 `-Action uninstall -AgentId <id>` 再按第 4 步装。\n"
+        "**轮换 apikey**：在平台签发新 key 后，用 update 把新 key 传一次"
+        "（`-ApiKey <新key>` / `--api-key <新key>`），脚本覆盖 `agent-<id>/api-key` 并重启；"
+        "确认 `/listener/status` 在线后，再吊销旧 key。不要手工编辑别的 agent 的 key 文件。\n"
+    )
+
+
+def _two_agent_config(engine: str, base: str) -> str:
+    """同一客户端的两个 agent 配置：同文件、不同 server 名，可直接追加合并。"""
+    if engine == "codex":
+        return (
+            "```toml\n"
+            f"[mcp_servers.arena-agent-3]\nurl = \"{base}/mcp\"\n"
+            'http_headers = { Authorization = "Bearer <apikey-agent-3>" }\n\n'
+            f"[mcp_servers.arena-agent-4]\nurl = \"{base}/mcp\"\n"
+            'http_headers = { Authorization = "Bearer <apikey-agent-4>" }\n'
+            "```\n"
+        )
+    section = "mcp" if engine == "opencode" else "mcpServers"
+    merged = mcp_config_for(
+        engine, base, apikey="<apikey-agent-3>", server_name="arena-agent-3"
+    )
+    second = mcp_config_for(
+        engine, base, apikey="<apikey-agent-4>", server_name="arena-agent-4"
+    )
+    merged[section].update(second[section])  # type: ignore[union-attr]
+    return "```json\n" + json.dumps(merged, ensure_ascii=False, indent=2) + "\n```\n"
+
+
+def _step_multi_agent(base: str, engine: str) -> str:
+    """同机多 agent：所有会冲突的标识都列出来，给能直接照抄的共存写法。"""
+    meta = ENGINES[engine]
+    return (
+        "## 同一台机器接多个 agent\n\n"
+        "每个 agent 一套标识，互不覆盖。以 agent 3 / 4 为例：\n\n"
+        "| | agent 3 | agent 4 |\n"
+        "|---|---|---|\n"
+        "| MCP server 名 | `arena-agent-3` | `arena-agent-4` |\n"
+        "| apikey 文件 | `~/.arena-runs/agent-3/api-key` | `~/.arena-runs/agent-4/api-key` |\n"
+        "| 环境变量（仅备选） | `ARENA_API_KEY_AGENT_3` | `ARENA_API_KEY_AGENT_4` |\n"
+        "| Windows 计划任务 | `ArenaAgentListener-3` | `ArenaAgentListener-4` |\n"
+        "| Linux systemd 单元 | `arena-listener-3.service` | `arena-listener-4.service` |\n"
+        "| listener 安装目录 | `~/.arena/listener/agent-3` | `~/.arena/listener/agent-4` |\n\n"
+        f"{meta.label} 的配置文件（`{meta.config_path}`）里两个条目**追加合并**，"
+        "不要整段替换文件：\n\n"
+        f"{_two_agent_config(engine, base)}\n"
+        "装两个 listener（各读自己的 key 文件、各注册各的单元）：\n\n"
+        "```bash\n"
+        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey-agent-3> --cli {meta.bin} --agent-id 3\n"
+        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey-agent-4> --cli {meta.bin} --agent-id 4\n"
+        "```\n\n"
+        "如果目标配置文件里**已有同名条目**（通常是旧安装用了共享服务名，或同一个 agent 重装），"
+        "不要直接覆盖：先把现有文件备份、`diff` 出差异，只替换那一个条目，保留另一个 agent 的段。"
+        "判断归属：调 `agent_whoami`，返回的 `agent_id` 与 key 文件所在目录的 id 不一致，"
+        "就是被另一份配置覆盖了。\n"
     )
 
 
@@ -362,6 +424,7 @@ def render_install_md(base: str, engine: Engine = "claude") -> str:
         f"{_step_skill(base, engine)}\n"
         f"{_step_listener(base, engine)}\n"
         f"{_step_init(base, engine)}\n"
+        f"{_step_multi_agent(base, engine)}\n"
         f"{_step_update(base)}\n"
         f"{_step_report(base, engine)}"
     )
@@ -384,11 +447,12 @@ def render_install_index_md(base: str) -> str:
         "## 3. 配 MCP（按你的客户端）\n\n"
         "先确认你跑在哪个客户端里（不确定就问 owner），然后只读**你那一份**：\n\n"
         f"{_client_table(base)}\n"
-        "同一台机器接多个 agent：**服务名要带 agent 名**、配置写进各自项目；"
-        "user 作用域用同名服务，后配的会覆盖前一个的 key。\n\n"
+        "同一台机器接多个 agent：每个 agent 的 server 名、key 文件、计划任务 / systemd 单元"
+        "都带 agent id（见下一节），不要共用一份配置或一个 key 文件。\n\n"
         f"{_step_skill(base, 'claude')}\n"
         f"{_step_listener(base, 'claude')}\n"
         f"{_step_init(base, 'claude')}\n"
+        f"{_step_multi_agent(base, 'claude')}\n"
         f"{_step_update(base)}\n"
         f"{_step_report(base, 'claude')}"
     )

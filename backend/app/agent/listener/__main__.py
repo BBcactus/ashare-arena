@@ -1,10 +1,10 @@
 """`python -m app.agent.listener` —— 本地监听进程入口。
 
-用法（agent 机器上常驻）：
+用法（agent 机器上常驻；key 落盘，权限 600，一个 agent 一份）：
 
-    export ARENA_API_KEY=zt_xxx
     python -m app.agent.listener --base-url http://127.0.0.1:8700 --cli claude \\
-        --notes ~/notes.md --workdir ~/.arena-runs
+        --api-key-file ~/.arena-runs/agent-3/api-key --agent-id 3 \\
+        --notes ~/notes.md --workdir ~/.arena-runs/agent-3
 
 自测（不调模型，直接把 prompt 打到 stdout）：
 
@@ -21,6 +21,7 @@ from pathlib import Path
 
 from app.agent.listener.daemon import Listener, ListenerConfig
 from app.agent.listener.runner import PRESETS
+from app.shared.kernel.agent_naming import env_var_name
 
 
 def _auto_update_enabled(args: argparse.Namespace) -> bool:
@@ -42,8 +43,13 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
     )
     parser.add_argument(
         "--api-key",
-        default=os.environ.get("ARENA_API_KEY", ""),
-        help="agent 的 apikey（默认取 ARENA_API_KEY）；多个用逗号分隔或重复传该参数",
+        default="",
+        help="agent 的 apikey（兼容用法；默认从 --api-key-file 或按 agent 的环境变量读）",
+    )
+    parser.add_argument(
+        "--api-key-file",
+        default="",
+        help="从文件读 apikey，推荐：~/.arena-runs/agent-<id>/api-key（权限 600）",
     )
     parser.add_argument(
         "--api-keys",
@@ -80,14 +86,12 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
     )
     args = parser.parse_args(argv)
 
-    keys = [k.strip() for k in (args.api_keys or "").split(",") if k.strip()]
-    if not keys:
-        keys = [args.api_key]
+    keys = _resolve_keys(args)
     if len(keys) > 1:
         return _multi_configs(args, keys)
     return ListenerConfig(
         base_url=args.base_url,
-        api_key=args.api_key,
+        api_key=keys[0],
         agent_id=args.agent_id,
         agent_name=args.agent_name,
         cli=args.cli,
@@ -99,6 +103,36 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
         once=args.once,
         auto_update=_auto_update_enabled(args),
     )
+
+
+def _read_key_file(raw: str) -> str:
+    """key 文件是唯一事实来源；读不到就直接退出并给出路径，不静默退回别的 agent 的 key。"""
+    path = Path(raw).expanduser()
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise SystemExit(f"读不到 apikey 文件：{path}（{exc.strerror or exc}）") from exc
+    if not key:
+        raise SystemExit(f"apikey 文件是空的：{path}")
+    return key
+
+
+def _resolve_keys(args: argparse.Namespace) -> list[str]:
+    """优先级：显式多 key > 显式单 key > key 文件 > 按 agent 的环境变量 > 老全局变量。"""
+    keys = [k.strip() for k in (args.api_keys or "").split(",") if k.strip()]
+    if keys:
+        return keys
+    if args.api_key:
+        return [args.api_key.strip()]
+    if args.api_key_file:
+        return [_read_key_file(args.api_key_file)]
+    names = [env_var_name(args.agent_id)] if args.agent_id else []
+    names.append("ARENA_API_KEY")
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return [value]
+    return [""]
 
 
 def _multi_configs(args: argparse.Namespace, keys: list[str]) -> list[ListenerConfig]:

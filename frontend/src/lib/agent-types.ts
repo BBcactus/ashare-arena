@@ -13,6 +13,8 @@ export type WatchSource = "agent" | "user";
 
 export interface ChatMessage {
   id: number;
+  /** 这条对话属于哪个 agent（单聊归属判定用） */
+  agent_id?: number | null;
   role: MessageRole;
   content: string;
   trace_id: string | null;
@@ -24,6 +26,8 @@ export interface ChatMessage {
   /** 单聊附件（与房间附件同构，下载走 `/chat/attachments/{id}`） */
   attachments?: ChatAttachment[];
   created_at: string | null;
+  /** 撤回时间：非空即「已撤回」，正文仍在库里供审计（`docs/chat-ui.md` §4.4） */
+  recalled_at?: string | null;
 }
 
 /** 单聊附件：字段与房间附件一致，只是下载路由不同。 */

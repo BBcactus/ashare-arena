@@ -7,7 +7,13 @@
 from __future__ import annotations
 
 import io
+import os
+import shutil
+import subprocess
 import zipfile
+from pathlib import Path
+
+import pytest
 
 from app.agent.listener import CAPABILITIES, __version__
 from app.agent.listener.bundle import build_zip, render_install_ps1, render_install_sh
@@ -24,6 +30,8 @@ def test_zip_keeps_package_layout_for_absolute_imports() -> None:
     assert "app/agent/listener/__main__.py" in names
     assert "app/agent/__init__.py" in names
     assert "run_listener.py" in names
+    # 命名规则在 shared/kernel：listener 包与安装脚本共用同一份，不能各写各的
+    assert "app/shared/kernel/agent_naming.py" in names
 
 
 def test_zip_is_self_contained() -> None:
@@ -59,8 +67,45 @@ def test_install_sh_inlines_base_url_and_systemd() -> None:
     script = render_install_sh("https://arena.example.com")
     assert 'BASE_URL="https://arena.example.com"' in script
     assert '$BASE_URL/api/v1/listener/package' in script
-    assert "systemctl --user enable --now arena-listener.service" in script
+    # 单元名按 agent 分：两个 agent 不能共用 arena-listener.service
+    assert 'UNIT_NAME="arena-listener-$AGENT_ID.service"' in script
+    assert 'systemctl --user enable --now "$UNIT_NAME"' in script
     assert "wait_online" in script
+    # key 落盘到 agent workdir，不再是共享环境变量
+    assert 'KEY_FILE="$WORK_DIR/api-key"' in script
+    assert "--api-key-file" in script
+    assert "chmod 600" in script
+
+
+def test_install_sh_errors_with_expected_key_path(tmp_path: Path) -> None:
+    # 真跑一遍：缺 key 文件时安装必须在动系统之前停下，并报出期望路径
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("本机没有 sh")
+    script = render_install_sh("http://127.0.0.1:1")
+    result = subprocess.run(
+        [sh, "-s", "--", "--action", "install", "--agent-id", "3"],
+        input=script,
+        text=True,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)},
+    )
+    assert result.returncode == 2
+    # sh 里 $HOME 可能是 MSYS 映射后的路径，按相对后缀断言更稳
+    assert ".arena-runs/agent-3/api-key" in result.stderr
+    assert "找不到 apikey" in result.stderr
+
+
+def test_install_ps1_isolates_agent_paths_and_names() -> None:
+    script = render_install_ps1("https://arena.example.com")
+    assert "ArenaAgentListener-$AgentId" in script
+    assert 'ARENA_API_KEY_AGENT_$AgentId' in script
+    assert "--api-key-file" in script
+    # key 由脚本写进 agent workdir，不再 setx 一个全机共享的 ARENA_API_KEY
+    assert "setx" not in script.lower()
 
 
 def test_capabilities_cover_listener_features() -> None:
@@ -75,8 +120,8 @@ def test_run_script_rereads_version_inside_the_loop() -> None:
     loop_at = script.index(":loop")
     read_at = script.index("set /p ARENA_VER=<")
     assert loop_at < read_at
-    # 每次拉起都留一行版本与目录，排障时能看出跑的是哪个包
-    assert "listener version %ARENA_VER% dir %CD%" in script
+    # 每次拉起都留一行版本、agent 与目录，排障时能看出跑的是哪个包、哪个 agent
+    assert "listener version %ARENA_VER% agent $AgentId dir %CD%" in script
     # 版本目录暂缺时重试而不是退出，避免 pkg 还没解压完就放弃
     assert "goto loop)" in script
     # 守护循环只对 0/2/77 收手，75（自更新）要走重试（模板里引号是反引号转义的，按片段断言）
