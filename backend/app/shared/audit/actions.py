@@ -87,6 +87,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "agent.apikey.revoke": "吊销 API Key",
     "agent.apikey.exchange": "用 API Key 换会话",
     "agenda.add": "排一条议程",
+    "agenda.done": "收尾议程",
     "agenda.close": "关闭议程",
     "note.write": "写笔记",
     "plan.create": "新建交易计划",

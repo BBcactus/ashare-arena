@@ -6,7 +6,7 @@
  * 列表里的摘要是截断的，点开走 `AgentRecordSheet` 看完整内容（五个列表同一套交互）。
  */
 import { useState, type ReactNode } from "react";
-import { Activity, BookOpen, Brain, Clock, Zap } from "lucide-react";
+import { Activity, BookOpen, Brain, ChevronDown, Clock, Zap } from "lucide-react";
 
 import {
   AgentRecordSheet,
@@ -23,9 +23,17 @@ import { TimelineRow } from "@/components/agents/agent-history";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Markdown } from "@/components/ui/markdown";
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Textarea } from "@/components/ui/textarea";
 import { formatDate, formatTime } from "@/lib/format";
 import {
   AGENDA_KIND_LABEL,
@@ -39,6 +47,7 @@ import {
   useAgentEvents,
   useAgentMemory,
   useAgentNotes,
+  useCloseAgentAgenda,
 } from "@/lib/user-queries";
 import {
   AGENT_EVENT_CATEGORIES,
@@ -354,15 +363,36 @@ export function AgentNotes({ agentId }: { agentId: number }) {
 type MemoryPlan = AgentMemoryFact["plans"][number];
 type MemoryAgenda = AgentMemoryFact["agenda"][number];
 
+/** 未结议程排序：到点的（due）在前，其次待办（pending）；同档按到期时间升序。 */
+function agendaRank(item: MemoryAgenda): number {
+  return item.status === "due" ? 0 : 1;
+}
+
+/** 议程状态：先说人话（待办 / 到期 / 已完成），不直接暴露英文 code。 */
+function AgendaStatusBadge({ status }: { status: string }) {
+  return (
+    <Badge
+      variant={status === "due" ? "default" : "outline"}
+      className="shrink-0 text-[10px] font-normal"
+    >
+      {labelOf(AGENDA_STATUS_LABEL, status)}
+    </Badge>
+  );
+}
+
 /** 记忆列表里可点开的两种条目（计划 / 议程）；立场与看板是整段正文，直接展示。 */
 type MemoryRecord =
   | { kind: "plan"; plan: MemoryPlan }
   | { kind: "agenda"; agenda: MemoryAgenda };
 
-/** 记忆：当前快照，不是历史——已收尾的计划 / 议程不在这里。 */
+/** 记忆：当前快照。议程分两段——未结的（due / pending）在前，已收尾的折在下面。 */
 export function AgentMemory({ agentId }: { agentId: number }) {
   const query = useAgentMemory(agentId);
   const [selected, setSelected] = useState<MemoryRecord | null>(null);
+  const [closing, setClosing] = useState<MemoryAgenda | null>(null);
+  const [claim, setClaim] = useState("");
+  const [showClosed, setShowClosed] = useState(false);
+  const closeAgenda = useCloseAgentAgenda(agentId);
   const memory = query.data;
 
   if (query.isLoading) return <Skeleton className="h-32 w-full" />;
@@ -378,6 +408,20 @@ export function AgentMemory({ agentId }: { agentId: number }) {
   if (!memory) return null;
 
   const { desk, plans, agenda, notes } = memory;
+  const openAgenda = agenda
+    .filter((item) => item.status === "due" || item.status === "pending")
+    .sort(
+      (a, b) =>
+        agendaRank(a) - agendaRank(b) ||
+        (a.due_at ?? "").localeCompare(b.due_at ?? "")
+    );
+  const closedAgenda = agenda
+    .filter((item) => item.status === "done")
+    .sort((a, b) =>
+      (b.completed_at ?? b.due_at ?? "").localeCompare(
+        a.completed_at ?? a.due_at ?? ""
+      )
+    );
   const empty =
     !desk.thesis &&
     desk.watchlist.length === 0 &&
@@ -397,7 +441,26 @@ export function AgentMemory({ agentId }: { agentId: number }) {
       ? null
       : selected.kind === "plan"
         ? selected.plan.expiry
-        : selected.agenda.due_at;
+        : selected.agenda.completed_at ?? selected.agenda.due_at;
+  const recordTimeLabel =
+    selected?.kind === "agenda" && selected.agenda.status === "done"
+      ? "完成 "
+      : recordTime
+        ? "到期 "
+        : undefined;
+
+  const submitClose = () => {
+    if (!closing) return;
+    closeAgenda.mutate(
+      { agendaId: closing.agenda_id, resultClaim: claim.trim() || null },
+      {
+        onSuccess: () => {
+          setClosing(null);
+          setClaim("");
+        },
+      }
+    );
+  };
 
   return (
     <div className="space-y-2">
@@ -477,34 +540,138 @@ export function AgentMemory({ agentId }: { agentId: number }) {
         </Card>
       ) : null}
 
-      {agenda.length > 0 ? (
+      {openAgenda.length > 0 ? (
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm">惦记着的事</CardTitle>
           </CardHeader>
           <CardContent className="space-y-1.5">
-            {agenda.map((item) => (
+            {openAgenda.map((item) => (
               <RecordRow
                 key={item.agenda_id}
                 onOpen={() => setSelected({ kind: "agenda", agenda: item })}
                 label={item.question}
-                className="items-baseline rounded-md border p-2 text-sm"
+                className="items-start rounded-md border p-2 text-sm"
               >
-                <Badge variant="outline" className="text-[10px] font-normal">
-                  {labelOf(AGENDA_KIND_LABEL, item.kind)}
-                </Badge>
-                <span className="min-w-0 flex-1 truncate">{item.question}</span>
-                <span className="text-[11px] tabular-nums text-muted-foreground">
-                  {labelOf(AGENDA_STATUS_LABEL, item.status)}
-                  {item.due_at
-                    ? ` · ${formatDate(item.due_at)} ${formatTime(item.due_at)}`
-                    : ""}
+                <AgendaStatusBadge status={item.status} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{item.question}</span>
+                  {item.result ? (
+                    <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
+                      {item.result.claim}
+                    </span>
+                  ) : null}
                 </span>
+                <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                  {item.due_at
+                    ? `${formatDate(item.due_at)} ${formatTime(item.due_at)}`
+                    : labelOf(AGENDA_KIND_LABEL, item.kind)}
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-6 shrink-0 px-2 text-[11px]"
+                  onClick={() => {
+                    setClaim("");
+                    setClosing(item);
+                  }}
+                >
+                  标记完成
+                </Button>
               </RecordRow>
             ))}
           </CardContent>
         </Card>
       ) : null}
+
+      {closedAgenda.length > 0 ? (
+        <Card>
+          <CardHeader className="pb-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setShowClosed((value) => !value)}
+              aria-expanded={showClosed}
+              className="-ml-2 h-7 px-2 font-semibold"
+            >
+              <ChevronDown
+                aria-hidden
+                className={`size-4 text-muted-foreground transition-transform ${
+                  showClosed ? "" : "-rotate-90"
+                }`}
+              />
+              已收尾
+              <span className="text-[11px] font-normal text-muted-foreground">
+                {closedAgenda.length}
+              </span>
+            </Button>
+          </CardHeader>
+          {showClosed ? (
+            <CardContent className="space-y-1.5">
+              {closedAgenda.map((item) => (
+                <RecordRow
+                  key={item.agenda_id}
+                  onOpen={() => setSelected({ kind: "agenda", agenda: item })}
+                  label={item.question}
+                  className="items-start rounded-md border p-2 text-sm"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-muted-foreground">
+                      {item.question}
+                    </span>
+                    {item.result ? (
+                      <span className="mt-0.5 block truncate text-[13px]">
+                        {item.result.claim}
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                    {item.completed_at
+                      ? formatRecordTime(item.completed_at)
+                      : labelOf(AGENDA_STATUS_LABEL, item.status)}
+                  </span>
+                </RecordRow>
+              ))}
+            </CardContent>
+          ) : null}
+        </Card>
+      ) : null}
+
+      <Dialog
+        open={closing !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setClosing(null);
+            setClaim("");
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="pr-6 text-sm">{closing?.question}</DialogTitle>
+          </DialogHeader>
+          <Textarea
+            value={claim}
+            onChange={(event) => setClaim(event.target.value)}
+            placeholder="结论（可选）：这件事做完了，结果是什么"
+            rows={3}
+            maxLength={2000}
+          />
+          {closeAgenda.error ? (
+            <p className="text-xs text-destructive">
+              {(closeAgenda.error as Error).message}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setClosing(null)}>
+              取消
+            </Button>
+            <Button onClick={submitClose} disabled={closeAgenda.isPending}>
+              {closeAgenda.isPending ? "收尾中…" : "标记完成"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <AgentRecordSheet
         open={selected !== null}
@@ -513,7 +680,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
         }}
         title={recordTitle}
         time={recordTime}
-        timeLabel={recordTime ? "到期 " : undefined}
+        timeLabel={recordTimeLabel}
         badges={
           selected ? (
             <Badge variant="outline" className="text-[10px] font-normal">
@@ -551,6 +718,20 @@ export function AgentMemory({ agentId }: { agentId: number }) {
             <RecordSection title="议程正文">
               <Markdown>{selected.agenda.question}</Markdown>
             </RecordSection>
+            {selected.agenda.result ? (
+              <RecordSection title="结论">
+                <Markdown>{selected.agenda.result.claim}</Markdown>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <CopyableId
+                    label="note_id"
+                    value={String(selected.agenda.result.note_id)}
+                  />
+                  <span className="text-[11px] text-muted-foreground">
+                    {formatRecordTime(selected.agenda.result.created_at)}
+                  </span>
+                </div>
+              </RecordSection>
+            ) : null}
             <RecordSection title="基本信息">
               <RecordField label="种类">
                 {labelOf(AGENDA_KIND_LABEL, selected.agenda.kind)}
@@ -561,6 +742,11 @@ export function AgentMemory({ agentId }: { agentId: number }) {
               <RecordField label="到期">
                 {formatRecordTime(selected.agenda.due_at)}
               </RecordField>
+              {selected.agenda.status === "done" ? (
+                <RecordField label="完成">
+                  {formatRecordTime(selected.agenda.completed_at)}
+                </RecordField>
+              ) : null}
               <CopyableId
                 label="agenda_id"
                 value={String(selected.agenda.agenda_id)}

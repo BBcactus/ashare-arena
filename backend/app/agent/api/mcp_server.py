@@ -703,6 +703,29 @@ async def agenda_add(
 
 
 @server.tool(
+    description="收尾一件惦记的事：pending/due → done。执行完一件议程就立刻调这个，"
+    "否则它会一直挂在未结议程里，还会一直占据记忆快照（agent.agenda_due 同一条议程只唤醒一次，"
+    "错过了不会自动再提醒，不调这个就永远关不掉）。"
+    "参数：agenda_id 是 agenda_list 返回的 id；result_note_id 可选，指向你写过的 note（先用 note_add 落结论）。"
+    "返回：fact.changed=true 表示这次真的收尾了；false 表示它已经 done，重复调用幂等、不会覆盖原结论。"
+    "失败：别人的/不存在的 agenda_id 404，result_note_id 不是自己的 note 也 404。"
+)
+async def agenda_done(
+    agenda_id: Annotated[int, Field(description="agenda_list 拿到的议程 id")],
+    result_note_id: Annotated[
+        int | None, Field(description="可选：结论 note 的 id，必须是自己写的")
+    ] = None,
+) -> dict[str, Any]:
+    body = {"result_note_id": result_note_id}
+    try:
+        return await _request(
+            "POST", f"/api/v1/agenda/{agenda_id}/done", json=body
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="写判断（append-only，写入后不能改也不能删）。"
     "参数：subject 标的或主题；claim 判断了什么；evidence 凭什么（数据/事件）；"
     "confidence 0~1。何时用：每次形成可复用的判断；写错只能再写一条更正。"

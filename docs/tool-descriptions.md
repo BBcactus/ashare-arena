@@ -295,13 +295,14 @@ CODE_HINT = {
 | `sector_flow_get` | 行业互斥 / 概念重叠的口径差异（文档里有，代码描述没有）；与 `quote_get` 的分工 |
 | `news_get` | ✅ 已补（2026-11-22）：三源（cls/wscn/ths）并发采集 + 同题只展示主源一条（展示口径，库里保留）；「不能翻页、只有落库部分」；`limit` 默认 20 / 上限 100 |
 
-### 分析 8
+### 分析 9
 
 | 工具 | 要补 |
 |---|---|
 | `desk_get` | 已合格（「唤醒第一眼先读它」是很好的 when-to-use） |
 | `desk_set` | 部分更新的语义（只传要改的字段）；四个字段各自该写什么 |
 | `agenda_add` | `due_at` 必须未来时间；`kind` 五值各是什么场合 |
+| `agenda_done` | ✅ 新补（2026-11-23）：写清「执行完就调，否则一直挂未结议程、占记忆快照」；补幂等（`changed=false` 不覆盖原结论）与 404 口径（别人的/不存在的议程、别人的 note 一律 404） |
 | `note_add` | 「append-only，不能改也不能删」；`threshold` 类约束（confidence 0~1）已写 |
 | `plan_create` | 五段式各自必填；`plan_id` 何时复用/新建；与 `watch_create` 的关系 |
 | `plan_update` | 状态机合法迁移（已写「跳步会被拒」）；补非法迁移的 gap code |

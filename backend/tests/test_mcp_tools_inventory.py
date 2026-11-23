@@ -19,8 +19,8 @@ from app.agent.api import mcp_server
 BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 
-#: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）。
-EXPECTED_TOOL_COUNT = 64
+#: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）+ 议程收尾 1（agenda_done）。
+EXPECTED_TOOL_COUNT = 65
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -41,6 +41,7 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "plan_list": ("GET", "/api/v1/plans"),
     "note_list": ("GET", "/api/v1/notes"),
     "agenda_list": ("GET", "/api/v1/agenda"),
+    "agenda_done": ("POST", "/api/v1/agenda/{agenda_id}/done"),
     "playbook_update": ("PUT", "/api/v1/strategy/playbooks/{key}"),
     "playbook_delete": ("DELETE", "/api/v1/strategy/playbooks/{key}"),
     "role_share": ("PUT", "/api/v1/strategy/roles/{name}/share"),
@@ -52,6 +53,7 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
 REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "candidate_get": {"code": "600519"},
     "minute_get": {"code": "600519"},
+    "agenda_done": {"agenda_id": 1},
     "playbook_update": {"key": "daban"},
     "playbook_delete": {"key": "daban"},
     "role_share": {"name": "自定义低吸", "shared": True},
@@ -127,6 +129,8 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         path = path.format(key=REQUIRED_ARGS[tool_name]["key"])
     if "{name}" in path:
         path = path.format(name=REQUIRED_ARGS[tool_name]["name"])
+    if "{agenda_id}" in path:
+        path = path.format(agenda_id=REQUIRED_ARGS[tool_name]["agenda_id"])
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path
     assert result["fact"] is not None and result["gap"] is None

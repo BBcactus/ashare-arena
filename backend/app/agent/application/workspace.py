@@ -157,28 +157,89 @@ class ListAgenda:
 
 @dataclass(slots=True)
 class CloseAgenda:
-    """议程收口：done（写了结论）或 dropped（决定不做）。"""
+    """议程收尾：把一件惦记的事标成 `done`，可以附一条自己写过的结论 note。
+
+    - **归属**：别人的议程一律 `NotFound`（不用 Forbidden，不泄露存在性）。
+    - **幂等**：已经 `done` 的重复调用返回 `{"changed": False}`，不覆盖原结论；
+      客户端重试、agent 连调两次都不会把已写的 `result_note_id` 洗掉。
+    - **流转**：只允许 `pending` / `due` → `done`。`dropped` 是「决定不做」，
+      语义不同（不需要结论），走 `DropAgenda`。
+    - **结论**：`result_note_id` 必须是**同一个 agent** 写过的 note——收尾要挂可复查的判断，
+      挂别人的 note 等于伪造记忆。
+
+    派发口径（有意为之）：`agent.agenda_due` 的 dedupe_key 是 `agenda_due:{agenda_id}`
+    （`app/agent/application/wake.py`），所以同一条议程一辈子只会派发一次唤醒。
+    收尾后不该再被同一条议程叫醒；没做的也只叫一次，剩下的靠 agent 自己记在 desk/agenda 里。
+    """
 
     repo: AgentRepositoryPort
 
     async def execute(
-        self,
-        *,
-        agent_id: int,
-        agenda_id: int,
-        status: AgendaStatus | str,
-        result_note_id: int | None = None,
+        self, *, agent_id: int, agenda_id: int, result_note_id: int | None = None
     ) -> dict:
         item = await self.repo.get_agenda(agenda_id)
         if item is None or item.agent_id != agent_id:
             raise NotFound("议程不存在", detail={"agenda_id": agenda_id})
-        if status not in {AgendaStatus.DONE.value, AgendaStatus.DROPPED.value}:
-            raise InvalidArgument("只能收口为 done 或 dropped")
+        if item.status == AgendaStatus.DONE:
+            return {
+                "agenda_id": agenda_id,
+                "status": AgendaStatus.DONE.value,
+                "result_note_id": item.result_note_id,
+                "changed": False,
+            }
+        if item.status not in (AgendaStatus.PENDING, AgendaStatus.DUE):
+            raise Conflict(
+                f"议程当前是 {item.status.value}，不能收尾",
+                detail={"agenda_id": agenda_id, "status": item.status.value},
+            )
+        if result_note_id is not None:
+            note = await self.repo.get_note(result_note_id)
+            if note is None or note.agent_id != agent_id:
+                raise NotFound("笔记不存在", detail={"note_id": result_note_id})
         await self.repo.update_agenda(
-            agenda_id, status=status, result_note_id=result_note_id
+            agenda_id, status=AgendaStatus.DONE, result_note_id=result_note_id
         )
         await self.repo.commit()
-        return {"agenda_id": agenda_id, "status": str(status)}
+        return {
+            "agenda_id": agenda_id,
+            "status": AgendaStatus.DONE.value,
+            "result_note_id": result_note_id,
+            "changed": True,
+        }
+
+
+@dataclass(slots=True)
+class DropAgenda:
+    """议程丢弃：决定不做（`dropped`），不需要结论，和 `done` 分开记。
+
+    保留在 `/agenda/{id}/close` 的 `status=dropped` 分支上；MCP 面没暴露这个动作，
+    agent 想「不做了」时可以先写一条 note 说明原因再收尾为 done。
+    """
+
+    repo: AgentRepositoryPort
+
+    async def execute(self, *, agent_id: int, agenda_id: int) -> dict:
+        item = await self.repo.get_agenda(agenda_id)
+        if item is None or item.agent_id != agent_id:
+            raise NotFound("议程不存在", detail={"agenda_id": agenda_id})
+        if item.status == AgendaStatus.DROPPED:
+            return {
+                "agenda_id": agenda_id,
+                "status": AgendaStatus.DROPPED.value,
+                "changed": False,
+            }
+        if item.status not in (AgendaStatus.PENDING, AgendaStatus.DUE):
+            raise Conflict(
+                f"议程当前是 {item.status.value}，不能丢弃",
+                detail={"agenda_id": agenda_id, "status": item.status.value},
+            )
+        await self.repo.update_agenda(agenda_id, status=AgendaStatus.DROPPED)
+        await self.repo.commit()
+        return {
+            "agenda_id": agenda_id,
+            "status": AgendaStatus.DROPPED.value,
+            "changed": True,
+        }
 
 
 @dataclass(slots=True)

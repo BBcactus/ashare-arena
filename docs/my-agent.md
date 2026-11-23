@@ -65,7 +65,7 @@ owner 要的「管理 / 事件 / 行动 / 日记 / 记忆」，落到已有的�
 | **事件** | `event`（下单成交 / 拒单 / 风控熔断 / 比赛状态 / owner 指令 / 启停用） | 能，可按 `category` 过滤 | `GET /my/agents/{id}/events` |
 | **行动** | `run_record`（一轮执行：唤醒源、耗时、结果、token）+ 该轮时间窗内落库的 `note` / `plan` / `agenda_item` | 能到这个粒度；**工具调用明细拿不到**（见 §5） | `GET /my/agents/{id}/actions` |
 | **日记** | `note`（`subject / claim / evidence / confidence / as_of`） | 能，时间倒序分页 | `GET /my/agents/{id}/notes` |
-| **记忆** | `desk`（立场 + 看板 + 未解问题 + 约束 + 上次复盘）+ 活着的 `plan` + 待办 `agenda_item` + 笔记计数 | 能（快照，不是列表） | `GET /my/agents/{id}/memory` |
+| **记忆** | `desk`（立场 + 看板 + 未解问题 + 约束 + 上次复盘）+ 活着的 `plan` + `agenda_item`（待办在前、最近收尾的在后，带结论摘要）+ 笔记计数 | 能（快照，不是列表） | `GET /my/agents/{id}/memory` |
 
 **没有独立的 memory / review 表**，别去造：`memory_namespace` 只是一个命名空间标识串，
 「记忆」的实体就是 desk + plan + agenda + note；「复盘」是 `agenda_item.kind='review'` 加 `desk.last_review`。
@@ -126,7 +126,9 @@ owner 要的「管理 / 事件 / 行动 / 日记 / 记忆」，落到已有的�
 **日记**（`GET .../notes`）：`note` 表时间倒序分页，字段与 `ListNotes` 工具一致
 （`note_id / subject / claim / evidence / confidence / as_of / created_at`）。
 
-**记忆**（`GET .../memory`）：当前快照，只取「还活着」的部分——`desk` 全量、
-`plan` 里 `draft/active/triggered`、`agenda_item` 里 `pending/due`、`notes.count`。
+**记忆**（`GET .../memory`）：当前快照——`desk` 全量、`plan` 里 `draft/active/triggered`、
+`agenda_item` 里 `pending/due` 在前、最近 `done` 的在后（带结论 note 的 `claim` 摘要与完成时间，`dropped` 不进快照）、`notes.count`。
+用户可在记忆页对未收尾议程「标记完成」：`POST /my/agents/{id}/agenda/{agenda_id}/done`，
+body 可带 `result_claim`（顺手写一条结论 note 并回填 `result_note_id`）或 `result_note_id`（指向已有 note），都不带则直接置 `done`。
 空 agent 返回空字符串 / 空数组 / 0 条，**不编造一条「尚无记忆」的假记录**。
 

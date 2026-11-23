@@ -18,6 +18,8 @@ from app.agent.application.feed import (
     ListAgentNotes,
 )
 from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
+from app.agent.application.workspace import CloseAgenda, WriteNote
+from app.agent.domain.models import AgendaStatus
 from app.agent.infrastructure.feed_repository import (
     SqlAgentActionRepository,
     SqlAgentEventRepository,
@@ -332,12 +334,81 @@ async def my_agent_notes(
 
 @router.get("/my/agents/{agent_id}/memory")
 async def my_agent_memory(user: UserDep, agent_id: int):
-    """记忆快照：当前立场 + 未收尾计划 + 待办议程 + 笔记条数（不是历史，是「现在记得什么」）。"""
+    """记忆快照：当前立场 + 未收尾计划 + 议程（未结的 + 最近收尾的）+ 笔记条数。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         await GetMyAgent(repo).execute(user.user.id, agent_id)
         result = await GetAgentMemory(SqlAgentRepository(session)).execute(agent_id)
     return api_ok(result.fact)
+
+
+class DoneMyAgendaBody(BaseModel):
+    """收尾议程。`result_claim` 是 owner 现写的一句结论：
+
+    传了就记成这个 agent 的一条 `note` 再回填 `result_note_id`（用户端没有单独的建 note 接口，
+    两步放在一个请求里才不会出现「note 写了但议程没关」的半截状态）。
+    传 `result_note_id` 则直接挂已有的 note（必须属于这个 agent）。
+    """
+
+    result_note_id: int | None = None
+    result_claim: str | None = Field(None, max_length=2000)
+
+
+OWNER_AGENDA_NOTE_EVIDENCE = "owner 在记忆页收尾议程时补记（无外部证据）"
+
+
+@router.post("/my/agents/{agent_id}/agenda/{agenda_id}/done")
+async def done_my_agenda(
+    user: UserDep, agent_id: int, agenda_id: int, body: DoneMyAgendaBody
+):
+    """owner 手动收尾一条议程：pending/due → done，重复调用幂等。
+
+    「标记完成」是 owner 的兜底动作：agent 自己该在 `agenda_done` 里收尾，
+    它忘了就先由人补上，别让一条做完的事永远挂在未结议程里。
+    """
+    async with session_scope() as session:
+        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        repo = SqlAgentRepository(session)
+        result_note_id = body.result_note_id
+        claim = (body.result_claim or "").strip()
+        if claim:
+            if result_note_id is not None:
+                raise InvalidArgument("result_claim 和 result_note_id 只能给一个")
+            # 先钉归属再落 note：别人的议程一律 404，不因为多写一句话就泄露存在性
+            agenda = await repo.get_agenda(agenda_id)
+            if agenda is None or agenda.agent_id != agent_id:
+                raise NotFound("议程不存在", detail={"agenda_id": agenda_id})
+            # 已收尾的直接幂等返回：重复点击别再多写一条没人挂的 note
+            if agenda.status != AgendaStatus.DONE:
+                note = await WriteNote(repo).execute(
+                    agent_id=agent_id,
+                    subject=f"议程收尾：{agenda.question}"[:200],
+                    claim=claim,
+                    evidence=OWNER_AGENDA_NOTE_EVIDENCE,
+                    confidence=1.0,
+                )
+                result_note_id = note["note_id"]
+        fact = await CloseAgenda(repo).execute(
+            agent_id=agent_id, agenda_id=agenda_id, result_note_id=result_note_id
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
+                action="agenda.done",
+                subject_type="agenda",
+                subject_id=str(agenda_id),
+                result="success",
+                detail={
+                    "agent_id": agent_id,
+                    "result_note_id": fact["result_note_id"],
+                    "changed": fact["changed"],
+                },
+            ),
+        )
+        await session.commit()
+    return api_ok(fact)
 
 
 class SetMyAgentStatusBody(BaseModel):
