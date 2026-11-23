@@ -39,6 +39,8 @@ PLAYBOOK_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 
 PLAYBOOK_SOURCES = frozenset({"preset", "user", "agent"})
 ROLE_SOURCES = frozenset({"preset", "user", "agent"})
+#: 角色可见性：私有只对创建者可见，公开对所有登录用户可见（只读可选）。
+ROLE_VISIBILITIES = frozenset({"private", "public"})
 STATUSES = frozenset({"active", "draft"})
 
 #: mandate 字段口径与 `app.identity.domain.models.Mandate` 一致，不写第二套区间。
@@ -373,6 +375,30 @@ def _optional_text(value: Any, *, label: str, max_length: int = 200) -> str | No
     return text or None
 
 
+def is_role_visible(
+    *,
+    source: str,
+    owner_user_id: int | None,
+    viewer_user_id: int | None,
+    viewer_is_admin: bool = False,
+    visibility: str = "private",
+) -> bool:
+    """角色可见性：用户私有资源，`visibility=public` 才给其他登录用户看。
+
+    预设角色是公共基线；`source=user` 且 `user_id` 为空的历史行沿用旧口径
+    （公共基线），避免升级后已有角色从列表里消失。
+    """
+    if viewer_is_admin:
+        return True
+    if source == "preset":
+        return True
+    if visibility == "public":
+        return True
+    if source == "user" and owner_user_id is None:
+        return True
+    return owner_user_id is not None and owner_user_id == viewer_user_id
+
+
 def is_visible(
     *,
     source: str,
@@ -401,7 +427,12 @@ def is_visible(
 
 @dataclass(frozen=True, slots=True)
 class Playbook:
-    """一套打法模板。`source=agent` 时 `agent_id` 记生成者。"""
+    """一套打法模板。`source=agent` 时 `agent_id` 记生成者。
+
+    自定义规则写在 `template`（声明式 JSON）里，不新增表/列；内置 9 种与用户
+    新建的打法共用同一结构（mode / entry / entry_window / sizing_pct /
+    stop_loss_pct / take_profit_pct / exit / notes）。
+    """
 
     key: str
     name: str
@@ -456,9 +487,13 @@ class Role:
     brief: dict[str, str] | None = None
     tags: list[str] = field(default_factory=list)  # 展示用分类标签：游资/基金经理/短线…
     source: str = "user"
-    agent_id: int | None = None  # source=agent 时记创建者，决定是否私有
+    agent_id: int | None = None  # source=agent 时记创建者 agent，仅作来源标记
+    #: 归属用户：角色是用户私有资源，同一用户名下所有 agent 都可选用。
+    user_id: int | None = None
+    #: 可见性 private（默认，仅本人）/ public（其他登录用户只读可选）。
+    visibility: str = "private"
     status: str = "active"
-    #: 作者主动分享：`source=agent` 的条目对所有人可见（但只有作者能改）。
+    #: 旧分享开关，保留与 visibility 同步（public ⇔ shared=True），供旧接口兼容。
     shared: bool = False
     id: int | None = None
     created_at: datetime | None = None
@@ -477,6 +512,8 @@ class Role:
             "tags": self.tags,
             "source": self.source,
             "agent_id": self.agent_id,
+            "user_id": self.user_id,
+            "visibility": self.visibility,
             "status": self.status,
             "shared": self.shared,
             "created_at": self.created_at,
@@ -496,6 +533,8 @@ def build_role(
     tags: Any = None,
     source: Any = "user",
     agent_id: int | None = None,
+    user_id: int | None = None,
+    visibility: Any = "private",
     status: Any = "active",
     role_id: int | None = None,
     mandate_defaults: Mapping[str, Any] | None = None,
@@ -507,6 +546,11 @@ def build_role(
     code = "strategy.role.invalid_name"
     checked_name = validate_name(name, code=code, label="role name")
     checked_source = validate_source(source, ROLE_SOURCES, code="strategy.role.invalid_source")
+    if visibility not in ROLE_VISIBILITIES:
+        raise InvalidArgument(
+            "visibility 只能是 private / public",
+            code="strategy.role.invalid_visibility",
+        )
     checked_status = validate_status(status, code="strategy.role.invalid_status")
     playbooks, warnings = check_allowed_playbooks(allowed_playbooks)
     checked_tags, tag_warnings = validate_tags(tags)
@@ -522,6 +566,9 @@ def build_role(
             tags=checked_tags,
             source=checked_source,
             agent_id=agent_id if checked_source == "agent" else None,
+            user_id=user_id,
+            visibility=visibility,
+            shared=visibility == "public",
             status=checked_status,
             id=role_id,
         ),
@@ -539,6 +586,7 @@ __all__ = [
     "PLAYBOOK_SOURCES",
     "PRESET_PLAYBOOK_KEYS",
     "ROLE_SOURCES",
+    "ROLE_VISIBILITIES",
     "STATUSES",
     "TAG_MAX_LENGTH",
     "TEMPLATE_REQUIRED_KEYS",
@@ -546,6 +594,7 @@ __all__ = [
     "Role",
     "build_role",
     "check_allowed_playbooks",
+    "is_role_visible",
     "is_visible",
     "normalize_mandate",
     "resolve_mandate_defaults",

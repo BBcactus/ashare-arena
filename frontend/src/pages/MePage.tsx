@@ -277,7 +277,7 @@ export function MePage() {
           ]}
         />
         <EntryCard
-          to="/me/subscriptions"
+          to={agent ? `/me/agents/${agent.agent_id}?tab=subscription` : "/me/agents"}
           icon={<BellRing className="size-4" />}
           title="事件订阅"
           stats={[

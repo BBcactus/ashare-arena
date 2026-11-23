@@ -74,8 +74,13 @@ class IdentityRepositoryPort(Protocol):
         name: str | None = None,
         role: str | None = None,
         mandate: Mandate | None = None,
+        playbook_id: int | None = None,
+        clear_playbook: bool = False,
     ) -> Agent | None:
-        """改展示信息 / mandate（`None` = 不动该项）。"""
+        """改展示信息 / mandate / 打法绑定（`None` = 不动该项）。
+
+        `playbook_id=None` 语义是「不动」；要解绑请传 `clear_playbook=True`。
+        """
         ...
 
     async def set_agent_engine(

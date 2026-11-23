@@ -178,3 +178,81 @@ async def test_playbook_id_is_persisted():
     assert repo.agent_kwargs is not None
     assert repo.agent_kwargs["playbook_id"] == 3
     assert agent.playbook_id == 3
+
+
+# ---------------------------------------------------------------------------
+# 改绑定：角色/打法换选（UpdateAgentProfile）
+# ---------------------------------------------------------------------------
+
+
+class ProfileRepo:
+    """只够 UpdateAgentProfile 用的仓储替身：记录是否真的落库。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.committed = False
+
+    async def get_agent(self, agent_id: int) -> Agent:
+        return Agent(
+            id=agent_id,
+            principal_id=1,
+            name="小打板",
+            role="稳健打板手",
+            mandate=Mandate(
+                max_position_pct=0.2,
+                max_gross_pct=0.6,
+                max_daily_loss_pct=0.03,
+                max_trades_per_day=8,
+            ),
+            status=AgentStatus.ACTIVE,
+            auto_level=AutoLevel.L0,
+            autoexec_enabled=False,
+            memory_namespace=f"agent-{agent_id}",
+            playbook_id=3,
+            owner_user_id=7,
+        )
+
+    async def update_agent_profile(self, agent_id: int, **kwargs: Any) -> Agent:
+        self.calls.append({"agent_id": agent_id, **kwargs})
+        return await self.get_agent(agent_id)
+
+    async def commit(self) -> None:
+        self.committed = True
+
+
+def _update_use_case(catalog: FakeCatalog | None = None):  # type: ignore[no-untyped-def]
+    from app.identity.application.agents import UpdateAgentProfile
+
+    repo = ProfileRepo()
+    return UpdateAgentProfile(repo, catalog or FakeCatalog()), repo
+
+
+async def test_update_agent_rejects_unknown_playbook_before_write():
+    use_case, repo = _update_use_case()
+
+    with pytest.raises(Conflict) as excinfo:
+        await use_case.execute(agent_id=1, playbook_id=404)
+
+    assert excinfo.value.code == "agent.playbook_not_found"
+    assert repo.calls == []
+    assert repo.committed is False
+
+
+async def test_update_agent_sets_playbook_id():
+    use_case, repo = _update_use_case()
+
+    await use_case.execute(agent_id=1, playbook_id=9)
+
+    assert repo.calls[0]["playbook_id"] == 9
+    assert repo.calls[0]["clear_playbook"] is False
+    assert repo.committed is True
+
+
+async def test_update_agent_can_clear_playbook_binding():
+    use_case, repo = _update_use_case()
+
+    await use_case.execute(agent_id=1, playbook_id=None)
+
+    assert repo.calls[0]["playbook_id"] is None
+    assert repo.calls[0]["clear_playbook"] is True
+    assert repo.committed is True

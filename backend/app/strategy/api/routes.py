@@ -62,11 +62,16 @@ _SourceQuery = Annotated[str | None, Query(description="preset / user / agent")]
 
 @dataclass(frozen=True, slots=True)
 class Actor:
-    """一次 strategy 写请求的调用者（admin 或 agent，二者必居其一）。"""
+    """一次 strategy 写请求的调用者（admin / agent / 登录用户）。
 
-    actor_type: str  # admin / agent
+    `user_id` 是角色归属与权限判定的口径：角色是用户私有资源，同一用户名下
+    所有 agent 都能选用；admin 没有用户归属，但拥有管理员权限。
+    """
+
+    actor_type: str  # admin / agent / owner
     actor_id: str
     agent_id: int | None = None
+    user_id: int | None = None
     is_admin: bool = False
 
 
@@ -91,11 +96,26 @@ async def current_actor(request: Request) -> Actor:
             actor_id=f"admin:{principal.user.username}",
             is_admin=True,
         )
-    identity = await require_agent(request)
+    identity = None
+    try:
+        identity = await require_agent(request)
+    except NotFound as exc:
+        # 登录了但没选 agent：写接口也必须能建角色/打法，否则用户一进页面就 404。
+        # 这里的 user 是 JWT 用户，权限按用户归属判定；agent 凭证仍优先。
+        if exc.code != "agent.none":
+            raise
+    if identity is not None:
+        return Actor(
+            actor_type="agent",
+            actor_id=str(identity.agent.id),
+            agent_id=identity.agent.id,
+            user_id=identity.user_id or identity.agent.owner_user_id,
+        )
+    user = await require_user(request)
     return Actor(
-        actor_type="agent",
-        actor_id=str(identity.agent.id),
-        agent_id=identity.agent.id,
+        actor_type="owner",
+        actor_id=f"user:{user.user.username}",
+        user_id=user.user.id,
     )
 
 
@@ -103,20 +123,12 @@ _ActorDep = Annotated[Actor, Depends(current_actor)]
 
 
 async def current_viewer(request: Request) -> Actor:
-    """GET 专用：**还没建 agent 的登录用户**也能读公开目录。
+    """GET 专用：与 `current_actor` 同一口径，保留独立依赖名方便审计/扩展。
 
-    用户侧「新建 agent」的第一步就是选角色——这时账号下没有任何 agent，
-    `require_agent` 会以 `agent.none` 拒绝，角色下拉框就永远拉不到数据。
-    读接口只做可见性过滤（`viewer_agent_id=None` → 只看公开条目），不涉及写，
-    因此这里放行「已登录但无 agent」的查看者；写接口仍走 `current_actor`。
+    早期实现只允许「已登录但无 agent」的用户读目录；现在 `current_actor` 本身
+    就会在 `agent.none` 时退回用户身份，所以这里直接复用。
     """
-    try:
-        return await current_actor(request)
-    except NotFound as exc:
-        if exc.code != "agent.none":
-            raise
-        user = await require_user(request)
-        return Actor(actor_type="owner", actor_id=f"user:{user.user.username}")
+    return await current_actor(request)
 
 
 _ViewerDep = Annotated[Actor, Depends(current_viewer)]
@@ -163,6 +175,7 @@ class RoleCreateBody(BaseModel):
     )
     source: str | None = Field(None, description="preset / user / agent（agent 调用时强制 agent）")
     agent_id: int | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
+    visibility: str | None = Field(None, description="private / public，默认 private")
     status: str | None = Field(None, description="active / draft")
 
 
@@ -179,11 +192,12 @@ class RoleUpdateBody(BaseModel):
     tags: list[str] | None = Field(
         None, description="整组替换；传 [] 清空。不传则保留原值"
     )
+    visibility: str | None = Field(None, description="private / public")
     status: str | None = Field(None, description="active / draft")
 
 
 class ShareBody(BaseModel):
-    """分享开关：`source=agent` 的条目才可分享；预设/用户条目本来就公共（422）。"""
+    """旧分享开关：等价于切换 visibility（public ⇔ shared=True）；预设角色 422。"""
 
     shared: bool
 
@@ -256,9 +270,36 @@ async def create_playbook(
     actor: _ActorDep,
     body: PlaybookCreateBody,
 ):
-    """新建打法。agent 凭证调用时 source 固定 agent、agent_id 取自 apikey。"""
-    source = body.source if actor.is_admin and body.source else "agent"
-    agent_id = body.agent_id if actor.is_admin else actor.agent_id
+    """新建打法。
+
+    - admin 可以指定 source/agent_id；
+    - agent 凭证固定 source=agent、agent_id 取自 apikey；
+    - 用户 JWT：必须带一个**自己名下**的 agent_id，落 source=agent（默认私有，
+      可通过 share 端点公开）。这样不新增用户归属列也能保证「默认私有」。
+    """
+    from app.shared.events.infrastructure.directory import SqlAgentDirectory
+
+    if actor.is_admin and body.source:
+        source = body.source
+        agent_id = body.agent_id
+    elif actor.agent_id is not None:
+        source = "agent"
+        agent_id = actor.agent_id
+    else:
+        if body.agent_id is None:
+            raise InvalidArgument(
+                "新建打法需要指定一个自己的 agent（打法默认私有，挂在 agent 名下）",
+                code="strategy.playbook.agent_required",
+            )
+        if actor.user_id is None or not await SqlAgentDirectory(session).owned_by(
+            body.agent_id, actor.user_id
+        ):
+            raise InvalidArgument(
+                "agent 不存在或不属于当前用户",
+                code="strategy.playbook.agent_not_owned",
+            )
+        source = "agent"
+        agent_id = body.agent_id
     result = await CreatePlaybook(SqlPlaybookRepository(session)).execute(
         key=body.key,
         name=body.name,
@@ -281,6 +322,26 @@ async def create_playbook(
     return api_ok(result.to_dict())
 
 
+async def _playbook_owner_agent_id(
+    session: AsyncSession, actor: Actor, key: str
+) -> int | None:
+    """用户 JWT 改打法时，把「他名下、持有这条打法」的 agent 作为归属凭证。
+
+    打法没有 user_id 列（本片不新增迁移）；用户创建的打法挂在 agent 名下，
+    这里校验该 agent 属于当前用户后，再交给 application 做作者校验。
+    """
+    if actor.is_admin or actor.agent_id is not None or actor.user_id is None:
+        return actor.agent_id
+    from app.shared.events.infrastructure.directory import SqlAgentDirectory
+
+    playbook = await SqlPlaybookRepository(session).get(key)
+    if playbook is None or playbook.agent_id is None:
+        return None
+    if not await SqlAgentDirectory(session).owned_by(playbook.agent_id, actor.user_id):
+        return None
+    return playbook.agent_id
+
+
 @router.put("/playbooks/{key}")
 async def update_playbook(
     session: _SessionDep,
@@ -289,6 +350,7 @@ async def update_playbook(
     key: _KeyPath,
 ):
     """更新打法模板/说明/状态，version 自增（模板演进可追溯）。"""
+    owner_agent_id = await _playbook_owner_agent_id(session, actor, key)
     result = await UpdatePlaybook(SqlPlaybookRepository(session)).execute(
         key,
         template=body.template,
@@ -296,7 +358,7 @@ async def update_playbook(
         name=body.name,
         status=body.status,
         actor_is_admin=actor.is_admin,
-        actor_agent_id=actor.agent_id,
+        actor_agent_id=owner_agent_id,
     )
     playbook = (result.fact or {}).get("playbook") or {}
     await _audit(
@@ -317,7 +379,7 @@ async def delete_playbook(session: _SessionDep, actor: _ActorDep, key: _KeyPath)
     result = await DeletePlaybook(SqlPlaybookRepository(session)).execute(
         key,
         actor_is_admin=actor.is_admin,
-        actor_agent_id=actor.agent_id,
+        actor_agent_id=await _playbook_owner_agent_id(session, actor, key),
     )
     await _audit(
         session,
@@ -345,7 +407,7 @@ async def share_playbook(
     result = await SetPlaybookShared(SqlPlaybookRepository(session)).execute(
         key,
         shared=body.shared,
-        actor_agent_id=actor.agent_id,
+        actor_agent_id=await _playbook_owner_agent_id(session, actor, key),
         actor_is_admin=actor.is_admin,
     )
     await _audit(
@@ -370,11 +432,11 @@ async def list_roles(
     status: _StatusQuery = None,
     source: _SourceQuery = None,
 ):
-    """角色列表：公开条目 + 该 agent 自己创建的私有条目；管理员看全部。"""
+    """角色列表：本人创建的全部 + 预设 + 其他用户公开的角色；管理员看全部。"""
     result = await ListRoles(SqlRoleRepository(session)).execute(
         status=status,
         source=source,
-        viewer_agent_id=actor.agent_id,
+        viewer_user_id=actor.user_id,
         viewer_is_admin=actor.is_admin,
     )
     return api_ok(result.to_dict())
@@ -384,7 +446,7 @@ async def list_roles(
 async def get_role(session: _SessionDep, actor: _ViewerDep, name: _NamePath):
     """单个角色详情。他人的私有角色 404（不泄露是否存在）。"""
     result = await GetRole(SqlRoleRepository(session)).execute(
-        name, viewer_agent_id=actor.agent_id, viewer_is_admin=actor.is_admin
+        name, viewer_user_id=actor.user_id, viewer_is_admin=actor.is_admin
     )
     return api_ok(result.to_dict())
 
@@ -395,13 +457,13 @@ async def create_role(
     actor: _ActorDep,
     body: RoleCreateBody,
 ):
-    """新建自定义角色：agent 调用时 source 固定 agent、agent_id 取自 apikey（私有）。
+    """新建自定义角色：归属当前用户（同一用户名下 agent 都可选用），默认私有。
 
     预设只由迁移/管理员建；agent 不能在参数里传别人的 agent_id 冒充归属。
     `mandate` 可整体省略——用配置中心的「初始配额」（`risk.default.*`），只给部分
     字段时缺的用默认补齐；更新角色（PATCH/PUT）不套默认。
     """
-    source = body.source if actor.is_admin and body.source else "agent"
+    source = body.source if actor.is_admin and body.source else ("agent" if actor.agent_id else "user")
     role_agent_id = body.agent_id if actor.is_admin else actor.agent_id
     if source == "agent" and role_agent_id is None:
         raise InvalidArgument(
@@ -421,6 +483,8 @@ async def create_role(
         tags=body.tags,
         source=source,
         agent_id=role_agent_id,
+        user_id=actor.user_id,
+        visibility=body.visibility or "private",
         status=body.status or "active",
     )
     await _audit(
@@ -429,7 +493,11 @@ async def create_role(
         action="strategy.role.create",
         subject_type="role",
         subject_id=body.name,
-        detail={"source": source, "allowed_playbooks": body.allowed_playbooks or []},
+        detail={
+            "source": source,
+            "visibility": body.visibility or "private",
+            "allowed_playbooks": body.allowed_playbooks or [],
+        },
     )
     await session.commit()
     return api_ok(result.to_dict())
@@ -442,7 +510,7 @@ async def update_role(
     body: RoleUpdateBody,
     name: _NamePath,
 ):
-    """更新角色；预设角色只有管理员能改（agent 调它会 403）。"""
+    """更新角色；只有创建者本人或管理员能改（他人的公开角色只读）。"""
     result = await UpdateRole(SqlRoleRepository(session)).execute(
         name,
         mandate=body.mandate,
@@ -452,9 +520,11 @@ async def update_role(
         horizon=body.horizon,
         **({"brief": body.brief} if _provided(body, "brief") else {}),
         tags=body.tags,
+        visibility=body.visibility,
         status=body.status,
         new_name=body.name,
         actor_is_admin=actor.is_admin,
+        actor_user_id=actor.user_id,
         actor_agent_id=actor.agent_id,
     )
     await _audit(
@@ -473,7 +543,7 @@ async def update_role(
 async def delete_role(session: _SessionDep, actor: _ActorDep, name: _NamePath):
     """删除角色：只允许删自己创建的（管理员可删任意）；预设/他人角色 404/403。"""
     result = await DeleteRole(SqlRoleRepository(session)).execute(
-        name, actor_agent_id=actor.agent_id, actor_is_admin=actor.is_admin
+        name, actor_user_id=actor.user_id, actor_is_admin=actor.is_admin
     )
     await _audit(
         session,
@@ -494,11 +564,11 @@ async def share_role(
     body: ShareBody,
     name: _NamePath,
 ):
-    """分享/撤回自己的角色。分享后别人能看到并选用，但仍只有作者能改。"""
+    """旧分享接口：等价于把角色切到 public / private（只有创建者能改）。"""
     result = await SetRoleShared(SqlRoleRepository(session)).execute(
         name,
         shared=body.shared,
-        actor_agent_id=actor.agent_id,
+        actor_user_id=actor.user_id,
         actor_is_admin=actor.is_admin,
     )
     await _audit(
@@ -515,6 +585,82 @@ async def share_role(
 
 def _changed(body: BaseModel) -> list[str]:
     return [name for name, value in body.model_dump().items() if value is not None]
+
+
+# ------------------------------------------------------------------ AI 草稿
+
+
+class AiDraftBody(BaseModel):
+    prompt: str = Field(
+        ..., min_length=2, max_length=2000, description="一句话描述想要的风格/打法"
+    )
+
+
+async def _ai_result(coro):
+    """把 LLM 通道错误翻成项目统一错误码（前端按 code 给不同提示）。"""
+    from app.shared.kernel.errors import DataUnavailable
+    from app.shared.llm import LlmInvalidOutput, LlmTimeout, LlmUnavailable
+
+    try:
+        return await coro
+    except LlmTimeout as exc:
+        raise DataUnavailable(str(exc), code="strategy.ai.timeout") from exc
+    except LlmUnavailable as exc:
+        raise DataUnavailable(str(exc), code="strategy.ai.unavailable") from exc
+    except LlmInvalidOutput as exc:
+        raise InvalidArgument(
+            f"模型输出不合法：{exc}", code="strategy.ai.invalid_output"
+        ) from exc
+
+
+@router.post("/roles/ai-draft")
+async def ai_role_draft(session: _SessionDep, actor: _ActorDep, body: AiDraftBody):
+    """根据一句话生成角色草稿；只返回字段，不落库（用户确认后再走 POST /roles）。
+
+    生成时把「当前可用打法 key」喂给模型，避免它编不存在的打法；输出仍走
+    `build_role` 校验，失败重试一次，不把半成品回填到表单。
+    """
+    from app.shared.llm import OpenAiCompatibleClient
+    from app.strategy.application.ai_templates import GenerateRoleTemplate
+    from app.strategy.infrastructure.repository import SqlPlaybookRepository
+
+    playbooks = await SqlPlaybookRepository(session).list(status="active")
+    result = await _ai_result(
+        GenerateRoleTemplate(OpenAiCompatibleClient()).execute(
+            body.prompt, playbook_keys=[item.key for item in playbooks]
+        )
+    )
+    await _audit(
+        session,
+        actor,
+        action="strategy.role.ai_draft",
+        subject_type="role",
+        subject_id="draft",
+        detail={"prompt_chars": len(body.prompt)},
+    )
+    await session.commit()
+    return api_ok(result)
+
+
+@router.post("/playbooks/ai-draft")
+async def ai_playbook_draft(session: _SessionDep, actor: _ActorDep, body: AiDraftBody):
+    """根据一句话生成打法模板草稿；只返回字段，不落库。"""
+    from app.shared.llm import OpenAiCompatibleClient
+    from app.strategy.application.ai_templates import GeneratePlaybookTemplate
+
+    result = await _ai_result(
+        GeneratePlaybookTemplate(OpenAiCompatibleClient()).execute(body.prompt)
+    )
+    await _audit(
+        session,
+        actor,
+        action="strategy.playbook.ai_draft",
+        subject_type="playbook",
+        subject_id="draft",
+        detail={"prompt_chars": len(body.prompt)},
+    )
+    await session.commit()
+    return api_ok(result)
 
 
 __all__ = ["Actor", "current_actor", "router"]

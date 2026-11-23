@@ -101,6 +101,13 @@ class Settings(BaseSettings):
     pairing_code_ttl_hours: int = 24
     apikey_ttl_days: int = 365
 
+    # LLM（角色/打法模板生成，OpenAI 兼容接口）。
+    # 留空即关闭：接口返回 503 strategy.ai.unavailable，不影响其它功能。
+    llm_base_url: str = ""  # 如 https://api.openai.com/v1 或自建网关
+    llm_api_key: str = ""
+    llm_model: str = ""
+    llm_timeout_seconds: float = 20.0
+
     # 用户登录（账号密码 → JWT）；agent 仍走 apikey，两条路并行
     user_jwt_secret: str = "dev-only-insecure-secret-change-me"
     user_jwt_ttl_hours: int = 168  # 7 天

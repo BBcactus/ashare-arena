@@ -1395,3 +1395,14 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 改 `docs/README.md`：任务路由表加「写前端页面」前置 standards、「改接口参数/字段/单位」一行；领域索引「前端」节登记六份，路线图节登记一致性台账。
 - 边界：**只写文档，未改任何业务代码**（`backend/app/**`、`frontend/src/**` 一行未动）；未改一致性台账（另一 worker 产出，本片只引用其编号）。全量 280 路由的生成表与「类型对拍测试」留给后续切片。
 - 验证：`python ../scripts/check_docs.py` 0 error / 0 warning。
+
+### ✅ 已落地：设计反馈 6 条（订阅归位 / 连接卡客户端化 / 编辑弹窗拆角色与打法 / AI 生成模板 / 角色用户私有 / 可见性）（2026-11-23）
+
+- **订阅归位**：`/me/subscriptions` 不再是一级页，改为跳转到选中 agent 的 `/me/agents/:id?tab=subscription`；`AgentSubscriptionPanel` 从旧页抽出，保留「有 N 个通配订阅」告警，可逐个移除；`MePage` 的入口同步指向 agent 详情。后端订阅本来就是按 agent 存取（`/my/agents/{id}/subscription`），未改数据模型。
+- **连接卡**：后端新增客户端清单 `identity/application/clients.py`（Claude Code / Codex / DSH / OpenCode / Qwen Code / Cursor / Cline / 通用 MCP JSON）；`connect_info` 返回 `clients[]`，配对码与 apikey 接口都接受 `client`，返回对应的 `config_path` 与 `mcp_config`。签发 apikey 时直接把明文 key 渲染进 MCP 配置（`Authorization: Bearer <key>`），前端「apikey 与配置」合并为一个分区，生成后即可整段复制；配对码按客户端分别签发、分别展示。
+- **编辑弹窗**：`EditAgentDialog` 的「打法 / 角色」单输入拆成「角色」「打法」两个下拉（角色来自用户角色列表，打法来自 playbook 列表），各带「新建」按钮，在弹窗内打开 `RoleCreateDialog` / `PlaybookCreateDialog`，创建成功后刷新并自动选中，不跳页、不关弹窗。后端 `UpdateAgentProfile` / `PATCH /my/agents/{id}` 增加 `playbook_id`，显式 `null` 表示解绑。
+- **角色归属**：角色从「agent 私有」改为「用户私有」——`role.user_id` 记录创建者，`agent_id` 降级为来源标记；同一用户的所有 agent 都能选用，换用户看不到。迁移 `20261123_role_owner` 从 `agent.owner_user_id` 反推历史数据，并写出可逆 downgrade。旧 `shared` 列保留为兼容，与 `visibility` 同步。
+- **角色可见性**：新增 `role.visibility`（默认 `private`）；列表返回「自己创建的全部 + 他人 public」；编辑/删除按创建者校验，他人公开角色只读；前端角色列表/详情显示「私有 / 公开」，新建与编辑表单可切换，默认私有。
+- **AI 生成模板（反馈 4）**：新增 `shared/llm` OpenAI-compatible 客户端（`llm_base_url` / `llm_api_key` / `llm_model` / `llm_timeout_seconds`，未配置时返回 503 `strategy.ai.unavailable`）与 `strategy/application/ai_templates.py`；`POST /strategy/roles/ai-draft`、`/strategy/playbooks/ai-draft` 走 Pydantic + domain 双层校验，连续两次不合规才失败，超时不重试；前端角色页、打法页与两个新建弹窗都接了「AI 生成」，失败不覆盖已填内容。
+- **打法**：沿用现有 playbook 实体与 `template` JSONB，不新增表/迁移；自定义规则（模式 / 买入 / 卖出 / 时间窗 / 仓位 / 止损止盈 / 场景 / 风控 / 说明）全部落在 `template`，未知键原样保留。已知缺口：playbook 仍无 `user_id` 列，用户自建打法必须挂在自己名下的 agent（`source=agent`），不能跨 agent 用户私有；补齐需要单独迁移，已记入 `docs/roadmap.md` 待办。
+- **验证**：后端全量 `1720 passed, 5 skipped`；`alembic upgrade head → downgrade -1 → upgrade head` 往返通过；前端 `tsc -b` 与 `vite build` 通过；接口手验覆盖按客户端配对码/apikey 配置、playbook 绑定解绑、私有/公开角色跨用户可见性与 403、AI 未配置 503。真浏览器 UI 未验证（worktree 未合并、5173 跑的是主 checkout）。

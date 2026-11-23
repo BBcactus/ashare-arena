@@ -1,9 +1,9 @@
 /**
  * 我的打法（/me/playbooks）：用户看 / 建 / 改 / 删打法模板。
  *
- * 模板是声明式 JSON，按最小结构校验（mode / sizing_pct / stop_loss_pct）。
- * 只有「自己 agent 建的」条目可改可删可分享；预设、以及别人分享出来的条目只读
- * （分享只放宽可见，不放宽可改）。新建时不传 source / agent_id。
+ * 模板是声明式 JSONB，表单单把常用规则（风格、买卖、仓位、止损止盈、场景、
+ * 风控）拆成字段，未知键原样保留。新建/编辑都支持 AI 生成草稿，确认后才落库。
+ * 只有自己名下的 agent 建的条目可改可删可分享；预设与别人分享的条目只读。
  */
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -20,8 +20,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -31,58 +29,42 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Textarea } from "@/components/ui/textarea";
+import { AiDraftBox } from "@/components/strategy/ai-draft-box";
+import { PlaybookCreateDialog } from "@/components/strategy/create-dialogs";
 import {
-  labelOf,
-  PRIVATE_BADGE,
-  SHARED_BADGE,
-  STRATEGY_AGENT_MINE_LABEL,
-  STRATEGY_AGENT_OTHERS_LABEL,
-  STRATEGY_SOURCE_LABEL,
-  STRATEGY_STATUS_LABEL,
-} from "@/lib/labels";
-import {
-  createPlaybook,
+  aiDraftPlaybook,
   deletePlaybook,
   getPlaybook,
   listPlaybooks,
   setPlaybookShared,
   updatePlaybook,
 } from "@/lib/strategy-api";
+import {
+  buildPlaybookTemplate,
+  draftToPlaybookForm,
+  EMPTY_PLAYBOOK_FORM,
+  PlaybookFields,
+  playbookToForm,
+  type PlaybookForm,
+} from "@/components/strategy/playbook-form";
+import {
+  labelOf,
+  PRIVATE_BADGE,
+  SHARED_BADGE,
+  STRATEGY_SOURCE_LABEL,
+  STRATEGY_STATUS_LABEL,
+} from "@/lib/labels";
 import type {
   StrategyPlaybook,
-  StrategyPlaybookCreateBody,
   StrategyPlaybookSummary,
   StrategyPlaybookUpdateBody,
-  StrategyStatus,
 } from "@/lib/strategy-types";
 import { currentAgentId } from "@/lib/user-auth";
 
 const PLAYBOOKS_KEY = ["strategy", "playbooks"] as const;
 
-/** 后端 `PLAYBOOK_KEY_RE`：小写字母开头的字母/数字/下划线，2–64 字符。 */
-const KEY_RE = /^[a-z][a-z0-9_]{1,63}$/;
-/** 后端 `TEMPLATE_REQUIRED_KEYS`。 */
-const TEMPLATE_REQUIRED = ["mode", "sizing_pct", "stop_loss_pct"] as const;
-
-interface PlaybookForm {
-  key: string;
-  name: string;
-  description: string;
-  status: StrategyStatus;
-  template: string;
-}
-
-const EMPTY_FORM: PlaybookForm = {
-  key: "",
-  name: "",
-  description: "",
-  status: "active",
-  template: '{\n  "mode": "daban",\n  "sizing_pct": 20,\n  "stop_loss_pct": -5\n}',
-};
-
 /**
- * 可改可删可分享的只有「自己 agent 建的」条目。
+ * 可改可删可分享的只有「自己名下 agent 建的」条目。
  *
  * 别人的分享条目 `source` 同样是 agent，所以必须再比 `agent_id`。
  */
@@ -92,136 +74,6 @@ function isMine(playbook: {
 }): boolean {
   const agentId = currentAgentId();
   return playbook.source === "agent" && agentId !== null && agentId === playbook.agent_id;
-}
-
-/** JSON 文本 → 模板对象；不合法返回错误文案（不做可视化编辑器）。 */
-function parseTemplate(text: string): Record<string, unknown> | string {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return "template 不是合法 JSON";
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return "template 必须是 JSON 对象";
-  }
-  const record = parsed as Record<string, unknown>;
-  const missing = TEMPLATE_REQUIRED.filter(
-    (key) => record[key] === undefined || record[key] === null,
-  );
-  if (missing.length > 0) return `template 缺必填键：${missing.join("、")}`;
-  return record;
-}
-
-function playbookToForm(playbook: StrategyPlaybook): PlaybookForm {
-  return {
-    key: playbook.key,
-    name: playbook.name,
-    description: playbook.description ?? "",
-    status: playbook.status,
-    template: JSON.stringify(playbook.template, null, 2),
-  };
-}
-
-function StatusToggle({
-  value,
-  onChange,
-}: {
-  value: StrategyStatus;
-  onChange: (status: StrategyStatus) => void;
-}) {
-  return (
-    <div className="flex gap-1">
-      {(["active", "draft"] as const).map((status) => (
-        <Button
-          key={status}
-          type="button"
-          size="sm"
-          variant={value === status ? "default" : "outline"}
-          className="h-7 px-2 text-xs"
-          onClick={() => onChange(status)}
-        >
-          {STRATEGY_STATUS_LABEL[status]}
-        </Button>
-      ))}
-    </div>
-  );
-}
-
-function PlaybookFields({
-  form,
-  setForm,
-  keyEditable,
-}: {
-  form: PlaybookForm;
-  setForm: (updater: (form: PlaybookForm) => PlaybookForm) => void;
-  keyEditable: boolean;
-}) {
-  return (
-    <>
-      <div className="grid grid-cols-2 gap-3">
-        <div className="space-y-1.5">
-          <Label htmlFor="playbook-key">Key</Label>
-          <Input
-            id="playbook-key"
-            className="font-mono"
-            value={form.key}
-            maxLength={64}
-            autoComplete="off"
-            disabled={!keyEditable}
-            placeholder="my_daban"
-            onChange={(event) =>
-              setForm((current) => ({ ...current, key: event.target.value }))
-            }
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="playbook-name">中文名</Label>
-          <Input
-            id="playbook-name"
-            value={form.name}
-            maxLength={64}
-            onChange={(event) =>
-              setForm((current) => ({ ...current, name: event.target.value }))
-            }
-          />
-        </div>
-      </div>
-      <div className="space-y-1.5">
-        <Label htmlFor="playbook-description">说明</Label>
-        <Input
-          id="playbook-description"
-          value={form.description}
-          maxLength={500}
-          onChange={(event) =>
-            setForm((current) => ({
-              ...current,
-              description: event.target.value,
-            }))
-          }
-        />
-      </div>
-      <div className="space-y-1.5">
-        <Label htmlFor="playbook-template">模板（JSON）</Label>
-        <Textarea
-          id="playbook-template"
-          className="min-h-48 font-mono text-xs"
-          spellCheck={false}
-          value={form.template}
-          onChange={(event) =>
-            setForm((current) => ({ ...current, template: event.target.value }))
-          }
-        />
-      </div>
-      <div className="space-y-1.5">
-        <Label>状态</Label>
-        <StatusToggle
-          value={form.status}
-          onChange={(status) => setForm((current) => ({ ...current, status }))}
-        />
-      </div>
-    </>
-  );
 }
 
 export function PlaybooksPage() {
@@ -234,7 +86,7 @@ export function PlaybooksPage() {
     useState<StrategyPlaybookSummary | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
   const [viewTarget, setViewTarget] = useState<StrategyPlaybook | null>(null);
-  const [form, setForm] = useState<PlaybookForm>({ ...EMPTY_FORM });
+  const [form, setForm] = useState<PlaybookForm>({ ...EMPTY_PLAYBOOK_FORM });
   const [formError, setFormError] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
@@ -248,17 +100,8 @@ export function PlaybooksPage() {
 
   function invalidate() {
     void queryClient.invalidateQueries({ queryKey: ["strategy", "playbooks"] });
+    void queryClient.invalidateQueries({ queryKey: ["strategy", "roles"] });
   }
-
-  const create = useMutation({
-    mutationFn: (body: StrategyPlaybookCreateBody) => createPlaybook(body),
-    onSuccess: () => {
-      setCreateOpen(false);
-      setForm({ ...EMPTY_FORM });
-      invalidate();
-    },
-    onError: (error: Error) => setFormError(error.message),
-  });
 
   const update = useMutation({
     mutationFn: ({
@@ -326,32 +169,6 @@ export function PlaybooksPage() {
     }
   }
 
-  function submitCreate() {
-    setFormError(null);
-    const key = form.key.trim();
-    if (!KEY_RE.test(key)) {
-      setFormError("key 只能是小写字母开头的字母/数字/下划线，2–64 字符");
-      return;
-    }
-    const name = form.name.trim();
-    if (!name) {
-      setFormError("中文名不能为空");
-      return;
-    }
-    const template = parseTemplate(form.template);
-    if (typeof template === "string") {
-      setFormError(template);
-      return;
-    }
-    create.mutate({
-      key,
-      name,
-      template,
-      description: form.description.trim() || null,
-      status: form.status,
-    });
-  }
-
   function submitUpdate() {
     if (!editTarget) return;
     setFormError(null);
@@ -360,7 +177,7 @@ export function PlaybooksPage() {
       setFormError("中文名不能为空");
       return;
     }
-    const template = parseTemplate(form.template);
+    const template = buildPlaybookTemplate(form);
     if (typeof template === "string") {
       setFormError(template);
       return;
@@ -376,20 +193,11 @@ export function PlaybooksPage() {
     });
   }
 
-  const pending = create.isPending || update.isPending;
-
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-2">
         <h1 className="text-base font-semibold">我的打法</h1>
-        <Button
-          size="sm"
-          onClick={() => {
-            setFormError(null);
-            setForm({ ...EMPTY_FORM });
-            setCreateOpen(true);
-          }}
-        >
+        <Button size="sm" onClick={() => setCreateOpen(true)}>
           <Plus className="size-4" />
           新建打法
         </Button>
@@ -460,8 +268,8 @@ export function PlaybooksPage() {
                         >
                           {playbook.source === "agent"
                             ? mine
-                              ? STRATEGY_AGENT_MINE_LABEL
-                              : STRATEGY_AGENT_OTHERS_LABEL
+                              ? "我的"
+                              : "他人"
                             : labelOf(STRATEGY_SOURCE_LABEL, playbook.source)}
                         </Badge>
                       </TableCell>
@@ -513,7 +321,7 @@ export function PlaybooksPage() {
                               删除
                             </Button>
                           </div>
-                        ) : sharedByOthers ? (
+                        ) : sharedByOthers || playbook.source === "preset" ? (
                           <Button
                             size="sm"
                             variant="ghost"
@@ -523,12 +331,7 @@ export function PlaybooksPage() {
                             查看
                           </Button>
                         ) : (
-                          <span
-                            className="text-xs text-muted-foreground"
-                            title="预设打法由平台维护，不能改也不能删"
-                          >
-                            只读
-                          </span>
+                          <span className="text-xs text-muted-foreground">只读</span>
                         )}
                       </TableCell>
                     </TableRow>
@@ -540,28 +343,16 @@ export function PlaybooksPage() {
         </CardContent>
       </Card>
 
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="max-h-[85vh] overflow-auto sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>新建打法</DialogTitle>
-            <DialogDescription>
-              key 是机器标识，建成后不能改；模板归当前 Agent 私有。
-            </DialogDescription>
-          </DialogHeader>
-          <PlaybookFields form={form} setForm={setForm} keyEditable />
-          {formError ? (
-            <p className="text-sm text-destructive">{formError}</p>
-          ) : null}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setCreateOpen(false)}>
-              取消
-            </Button>
-            <Button disabled={pending} onClick={submitCreate}>
-              创建
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <PlaybookCreateDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        agentId={currentAgentId()}
+        onCreated={(playbook) => {
+          invalidate();
+          setForm(playbookToForm(playbook));
+          setEditTarget(playbook);
+        }}
+      />
 
       <Dialog
         open={editTarget !== null}
@@ -576,6 +367,15 @@ export function PlaybooksPage() {
               保存后版本号 +1，引用它的角色下一次唤醒即生效。
             </DialogDescription>
           </DialogHeader>
+          <AiDraftBox
+            placeholder="一句话描述改成什么样，如「止盈放宽到 10%，回避 ST」"
+            onGenerate={async (prompt) => {
+              const result = await aiDraftPlaybook(prompt);
+              if (!result.fact?.draft) throw new Error("模型没有返回打法草稿");
+              setForm(draftToPlaybookForm(result.fact.draft));
+              return result.fact.warnings ?? [];
+            }}
+          />
           <PlaybookFields form={form} setForm={setForm} keyEditable={false} />
           {formError ? (
             <p className="text-sm text-destructive">{formError}</p>
@@ -584,7 +384,7 @@ export function PlaybooksPage() {
             <Button variant="outline" onClick={() => setEditTarget(null)}>
               取消
             </Button>
-            <Button disabled={pending} onClick={submitUpdate}>
+            <Button disabled={update.isPending} onClick={submitUpdate}>
               保存
             </Button>
           </DialogFooter>
@@ -637,8 +437,8 @@ export function PlaybooksPage() {
             </DialogTitle>
             <DialogDescription>
               {shareTarget?.shared
-                ? "取消后其他 Agent 就看不到这个打法了。"
-                : "分享后其他 Agent 可以看到并使用这个打法，但只有你能修改。随时可以取消分享。"}
+                ? "取消后其他登录用户看不到这个打法了。"
+                : "分享后其他登录用户可以看到并选用这个打法，但只有你能修改。"}
             </DialogDescription>
           </DialogHeader>
           {shareError ? (
@@ -674,7 +474,11 @@ export function PlaybooksPage() {
         <DialogContent className="max-h-[85vh] overflow-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{viewTarget?.name}</DialogTitle>
-            <DialogDescription>别人分享的打法，只能看，改不了。</DialogDescription>
+            <DialogDescription>
+              {viewTarget?.source === "preset"
+                ? "平台内置打法，只能看，改不了。"
+                : "别人分享的打法，只能看，改不了。"}
+            </DialogDescription>
           </DialogHeader>
           {viewTarget ? (
             <div className="space-y-3">

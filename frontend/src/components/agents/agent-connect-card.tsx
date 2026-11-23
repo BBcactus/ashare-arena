@@ -19,6 +19,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { Picker } from "@/components/strategy/picker";
 import {
   useAgentConnect,
   useIssueMyKey,
@@ -29,17 +30,55 @@ import {
   useSelectedAgent,
 } from "@/lib/user-queries";
 import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
+import type {
+  ClientInfo,
+  IssuedKey,
+  PairingCodeResult,
+} from "@/lib/user-auth";
 
-/** 文档支持的五种客户端（与 `app/identity/application/engines.py` 的 slug 一致）。 */
-const INSTALL_ENGINES = [
-  { value: "claude", label: "Claude Code" },
-  { value: "codex", label: "Codex" },
-  { value: "qwen", label: "Qwen" },
-  { value: "dsh", label: "DSH" },
-  { value: "opencode", label: "OpenCode" },
-] as const;
-
-type InstallEngine = (typeof INSTALL_ENGINES)[number]["value"];
+/** 后端 `clients` 拿不到时的兜底：至少覆盖 owner 点名的四类客户端。 */
+const FALLBACK_CLIENTS: ClientInfo[] = [
+  {
+    slug: "claude-code",
+    label: "Claude Code",
+    kind: "listener",
+    engine: "claude",
+    config_path: "~/.claude.json 或项目下 .mcp.json",
+    note: "",
+    listener_supported: true,
+    mcp_config: {},
+  },
+  {
+    slug: "cursor",
+    label: "Cursor",
+    kind: "mcp",
+    engine: null,
+    config_path: "~/.cursor/mcp.json",
+    note: "",
+    listener_supported: false,
+    mcp_config: {},
+  },
+  {
+    slug: "cline",
+    label: "Cline",
+    kind: "mcp",
+    engine: null,
+    config_path: "Cline 的 MCP 设置（cline_mcp_settings.json）",
+    note: "",
+    listener_supported: false,
+    mcp_config: {},
+  },
+  {
+    slug: "mcp-json",
+    label: "通用 MCP JSON",
+    kind: "mcp",
+    engine: null,
+    config_path: "任意支持 Streamable HTTP 的 MCP 客户端",
+    note: "",
+    listener_supported: false,
+    mcp_config: {},
+  },
+];
 
 /** 缺失能力的人话（能力名见 `app/agent/listener/__init__.py`）。 */
 const CAPABILITY_HINTS: Record<string, string> = {
@@ -94,21 +133,77 @@ function CodeBlock({
   );
 }
 
+function clientsOf(data: { clients?: ClientInfo[] } | undefined): ClientInfo[] {
+  return data?.clients?.length ? data.clients : FALLBACK_CLIENTS;
+}
+
+function ClientSelect({
+  clients,
+  value,
+  onChange,
+}: {
+  clients: ClientInfo[];
+  value: string;
+  onChange: (slug: string) => void;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <Picker
+        value={value}
+        onChange={onChange}
+        options={clients.map((client) => ({
+          value: client.slug,
+          label: client.label,
+          hint: client.listener_supported ? "支持 listener" : "MCP 直连",
+        }))}
+        placeholder="选择客户端"
+        className="w-full sm:w-56"
+      />
+      <ClientPath clients={clients} value={value} />
+    </div>
+  );
+}
+
+function ClientPath({ clients, value }: { clients: ClientInfo[]; value: string }) {
+  const client = clients.find((item) => item.slug === value);
+  if (!client?.config_path) return null;
+  return (
+    <p className="text-xs text-muted-foreground">
+      配置文件：<span className="font-mono">{client.config_path}</span>
+    </p>
+  );
+}
+
 function PairingTab({ agentId }: { agentId: number }) {
+  const connect = useAgentConnect(agentId);
   const issue = useIssuePairingCode(agentId);
+  const clients = clientsOf(connect.data);
+  const [client, setClient] = useState(clients[0]?.slug ?? "claude-code");
+  /** 每个客户端各自留一份最近生成的码，切换客户端不会互相覆盖。 */
+  const [issued, setIssued] = useState<Record<string, PairingCodeResult>>({});
+  const current = issued[client];
 
   return (
     <div className="space-y-3">
+      <ClientSelect clients={clients} value={client} onChange={setClient} />
       <div className="flex items-center gap-2">
         <Button
           size="sm"
-          onClick={() => issue.mutate(undefined)}
+          onClick={() =>
+            issue.mutate(
+              { client },
+              {
+                onSuccess: (data) =>
+                  setIssued((previous) => ({ ...previous, [client]: data })),
+              },
+            )
+          }
           disabled={issue.isPending}
         >
           <Link2 />
           {issue.isPending ? "生成中…" : "生成配对码"}
         </Button>
-        <Hint>24h 内有效</Hint>
+        <Hint>24h 内有效，换客户端各生成一份</Hint>
       </div>
       {issue.isError && (
         <Alert variant="destructive">
@@ -117,40 +212,103 @@ function PairingTab({ agentId }: { agentId: number }) {
           <AlertDescription>{(issue.error as Error).message}</AlertDescription>
         </Alert>
       )}
-      {issue.data && (
+      {current && (
         <div className="space-y-3">
-          <CodeBlock
-            label="配对码"
-            hint="只显示一次"
-            text={issue.data.code}
-          />
-          <CodeBlock label="提示语" text={issue.data.onboarding_prompt} />
+          <CodeBlock label="配对码" hint="只显示一次" text={current.code} />
+          <CodeBlock label="提示语" text={current.onboarding_prompt} />
         </div>
       )}
     </div>
   );
 }
 
-function ApiKeyTab({ agentId }: { agentId: number }) {
+function KeyList({ agentId }: { agentId: number }) {
   const keys = useMyKeys(agentId);
-  const issue = useIssueMyKey(agentId);
   const revoke = useRevokeMyKey(agentId);
+
+  if (keys.isPending) return <Skeleton className="h-16 w-full" />;
+  if ((keys.data?.items.length ?? 0) === 0) {
+    return <p className="text-sm text-muted-foreground">还没有 apikey。</p>;
+  }
+  return (
+    <ul className="divide-y rounded-md border text-sm">
+      {keys.data?.items.map((key) => (
+        <li key={key.key_id} className="flex items-center justify-between gap-3 px-3 py-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="truncate font-medium">{key.name}</span>
+              <Badge variant={key.status === "active" ? "secondary" : "outline"}>
+                {key.status === "active" ? "可用" : key.status === "revoked" ? "已吊销" : "已过期"}
+              </Badge>
+            </div>
+            <p className="truncate text-xs text-muted-foreground">
+              #{key.key_id} · 过期 {key.expires_at ? formatBeijingDate(key.expires_at) : "—"} · 最近使用{" "}
+              {key.last_used_at
+                ? formatBeijingTime(key.last_used_at, { date: true })
+                : "从未"}
+            </p>
+          </div>
+          {key.status === "active" && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => revoke.mutate(key.key_id)}
+              disabled={revoke.isPending}
+            >
+              吊销
+            </Button>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** 生成 apikey 后直接把 key 渲染进 MCP 配置：一个「生成」+ 一个「复制」。 */
+function ApiKeyAndConfigTab({ agentId }: { agentId: number }) {
+  const connect = useAgentConnect(agentId);
+  const issue = useIssueMyKey(agentId);
+  const status = useListenerStatus(agentId);
+  const clients = clientsOf(connect.data);
+  const [client, setClient] = useState(clients[0]?.slug ?? "claude-code");
+  /** 每个客户端各保存最近一次签发结果，换 client 时配置同步切换。 */
+  const [issued, setIssued] = useState<Record<string, IssuedKey>>({});
+  const current = issued[client];
+  const selected = clients.find((item) => item.slug === client);
+
+  const config = current?.mcp_config ?? selected?.mcp_config;
+  const configText = config ? JSON.stringify(config, null, 2) : "";
+  const baseUrl = connect.data?.base_url ?? "";
+  const updateCommand = baseUrl
+    ? [
+        ".\\install-listener.ps1 -Action update",
+        `curl -fsSL ${baseUrl}/api/v1/listener/install.sh | sh -s -- --action update --api-key <apikey>`,
+      ].join("\n")
+    : "";
 
   return (
     <div className="space-y-3">
+      <ClientSelect clients={clients} value={client} onChange={setClient} />
       <div className="flex items-center gap-2">
-        <Button size="sm" onClick={() => issue.mutate(undefined)} disabled={issue.isPending}>
+        <Button
+          size="sm"
+          onClick={() =>
+            issue.mutate(
+              { client },
+              {
+                onSuccess: (data) =>
+                  setIssued((previous) => ({ ...previous, [client]: data })),
+              },
+            )
+          }
+          disabled={issue.isPending}
+        >
           <KeyRound />
-          {issue.isPending ? "签发中…" : "签发 apikey"}
+          {issue.isPending ? "签发中…" : "生成 apikey"}
         </Button>
+        <Hint>明文只显示一次；重新生成会同步更新下面的 MCP 配置</Hint>
       </div>
-      {issue.data && (
-        <CodeBlock
-          label="新 apikey"
-          hint="明文只显示一次"
-          text={issue.data.apikey}
-        />
-      )}
+
       {issue.isError && (
         <Alert variant="destructive">
           <ShieldAlert />
@@ -159,50 +317,63 @@ function ApiKeyTab({ agentId }: { agentId: number }) {
         </Alert>
       )}
 
-      {keys.isPending ? (
-        <Skeleton className="h-16 w-full" />
-      ) : (keys.data?.items.length ?? 0) === 0 ? (
-        <p className="text-sm text-muted-foreground">还没有 apikey。</p>
+      {current ? (
+        <CodeBlock
+          label="apikey"
+          hint="明文只显示一次，已自动填进下面的配置"
+          text={current.apikey}
+        />
       ) : (
-        <ul className="divide-y rounded-md border text-sm">
-          {keys.data?.items.map((key) => (
-            <li key={key.key_id} className="flex items-center justify-between gap-3 px-3 py-2">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="truncate font-medium">{key.name}</span>
-                  <Badge variant={key.status === "active" ? "secondary" : "outline"}>
-                    {key.status === "active" ? "可用" : key.status === "revoked" ? "已吊销" : "已过期"}
-                  </Badge>
-                </div>
-                <p className="truncate text-xs text-muted-foreground">
-                  #{key.key_id} · 过期 {key.expires_at ? formatBeijingDate(key.expires_at) : "—"} · 最近使用{" "}
-                  {key.last_used_at
-                    ? formatBeijingTime(key.last_used_at, { date: true })
-                    : "从未"}
-                </p>
-              </div>
-              {key.status === "active" && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => revoke.mutate(key.key_id)}
-                  disabled={revoke.isPending}
-                >
-                  吊销
-                </Button>
-              )}
-            </li>
-          ))}
-        </ul>
+        <p className="text-sm text-muted-foreground">
+          先点「生成 apikey」；生成后这里给出已经填好 key 的 MCP 配置。
+        </p>
       )}
+
+      {configText ? (
+        <CodeBlock
+          label={`${selected?.label ?? client} MCP 配置`}
+          hint={current ? "key 已填好，可直接复制" : "占位 <apikey>，生成后替换"}
+          text={configText}
+        />
+      ) : null}
+
+      {selected?.listener_supported ? (
+        <ConnectionStatus status={status} updateCommand={updateCommand} />
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          {selected?.label ?? client} 走 MCP 直连，不需要装 listener。
+        </p>
+      )}
+
+      <div className="flex flex-wrap gap-2 text-xs">
+        {baseUrl ? (
+          <a
+            className="underline"
+            href={`${baseUrl}/api/v1/install.md`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            接入说明
+          </a>
+        ) : null}
+        {connect.data ? (
+          <a className="underline" href={connect.data.urls.skill_zip}>
+            技能包 skill.zip
+          </a>
+        ) : null}
+        {baseUrl ? <span className="text-muted-foreground">base：{baseUrl}</span> : null}
+      </div>
+
+      <details className="rounded-md border px-3 py-2 text-sm">
+        <summary className="cursor-pointer text-muted-foreground">已有 apikey</summary>
+        <div className="pt-2">
+          <KeyList agentId={agentId} />
+        </div>
+      </details>
     </div>
   );
 }
 
-/** 「我的」页里的接入卡：配对码 / apikey / MCP 配置三页。
-
-传 `agentId` 就用它（agent 详情页在用它）；不传则跟随全局选中的 agent。
-*/
 type ListenerStatusQuery = ReturnType<typeof useListenerStatus>;
 
 /** 连接状态：在线 / 版本落差 / 缺失能力。拿不到 apikey 是常见状态，只给一行浅色提示。 */
@@ -240,7 +411,9 @@ function ConnectionStatus({
           {data.outdated ? ` → v${data.latest_version}` : ""}
         </span>
       </div>
-      {data.outdated ? <CodeBlock label="更新 listener" text={updateCommand} /> : null}
+      {data.outdated && updateCommand ? (
+        <CodeBlock label="更新 listener" text={updateCommand} />
+      ) : null}
       {missing.length > 0 ? (
         <ul className="space-y-1 text-xs text-muted-foreground">
           {missing.map((capability) => (
@@ -251,89 +424,6 @@ function ConnectionStatus({
         </ul>
       ) : null}
     </div>
-  );
-}
-
-function McpTab({ agentId, agentName }: { agentId: number; agentName: string }) {
-  const connect = useAgentConnect(agentId);
-  const status = useListenerStatus(agentId);
-  const [engine, setEngine] = useState<InstallEngine>("claude");
-
-  if (connect.isPending) return <Skeleton className="h-24 w-full" />;
-  if (!connect.data) {
-    return (
-      <Alert variant="destructive">
-        <ShieldAlert />
-        <AlertTitle>拿不到接入信息</AlertTitle>
-        <AlertDescription>{(connect.error as Error)?.message ?? "请稍后重试"}</AlertDescription>
-      </Alert>
-    );
-  }
-
-  const label = INSTALL_ENGINES.find((item) => item.value === engine)?.label ?? engine;
-  const docUrl = connect.data.urls.per_client?.[engine] ?? connect.data.urls.install_md;
-  const config = connect.data.mcp_configs?.[engine] ?? connect.data.mcp_config;
-  const claudeCommand = [
-    `claude mcp add --transport http ashare-arena-${agentName} ${connect.data.base_url}/mcp \\`,
-    `  --scope project \\`,
-    `  --header "Authorization: Bearer <apikey>"`,
-  ].join("\n");
-  const updateCommand = [
-    ".\\install-listener.ps1 -Action update",
-    `curl -fsSL ${connect.data.base_url}/api/v1/listener/install.sh | sh -s -- --action update --api-key <apikey>`,
-  ].join("\n");
-  const handoff = `把这条链接发给你自己的 ${label}：「${docUrl}」——它读完会自己完成接入（换 apikey、写 MCP 配置、装 listener 之前会先问你）。`;
-
-  return (
-    <>
-      <div className="flex flex-wrap gap-1.5">
-        {INSTALL_ENGINES.map((item) => (
-          <Button
-            key={item.value}
-            type="button"
-            size="sm"
-            variant={engine === item.value ? "default" : "outline"}
-            onClick={() => setEngine(item.value)}
-          >
-            {item.label}
-          </Button>
-        ))}
-      </div>
-
-      <CodeBlock label="MCP 配置" text={JSON.stringify(config, null, 2)} />
-      {engine === "claude" ? <CodeBlock label="claude mcp add" text={claudeCommand} /> : null}
-
-      <ConnectionStatus status={status} updateCommand={updateCommand} />
-
-      <div className="flex flex-wrap gap-2 text-xs">
-        <a className="underline" href={docUrl} target="_blank" rel="noreferrer">
-          接入说明 {engine}.md
-        </a>
-        <a className="underline" href={connect.data.urls.skill_zip}>
-          技能包 skill.zip
-        </a>
-        <span className="text-muted-foreground">base：{connect.data.base_url}</span>
-      </div>
-
-      {engine === "claude" ? (
-        <CodeBlock
-          label="装技能包"
-          hint="解压到技能目录，装完重启会话"
-          text={`curl -L ${connect.data.urls.skill_zip} -o skill.zip\nunzip -o skill.zip -d ~/.claude/skills/`}
-        />
-      ) : (
-        <a
-          className="text-xs underline"
-          href={connect.data.urls.skill_md}
-          target="_blank"
-          rel="noreferrer"
-        >
-          读 SKILL.md 进上下文
-        </a>
-      )}
-
-      <CodeBlock label="把这段话发给你的 agent" text={handoff} />
-    </>
   );
 }
 
@@ -364,17 +454,13 @@ export function AgentConnectCard({
         <Tabs value={tab} onValueChange={setTab}>
           <TabsList>
             <TabsTrigger value="pairing">配对码</TabsTrigger>
-            <TabsTrigger value="apikey">apikey</TabsTrigger>
-            <TabsTrigger value="mcp">MCP 配置</TabsTrigger>
+            <TabsTrigger value="apikey">apikey 与配置</TabsTrigger>
           </TabsList>
           <TabsContent value="pairing" className="pt-3">
             <PairingTab agentId={resolvedId} />
           </TabsContent>
           <TabsContent value="apikey" className="pt-3">
-            <ApiKeyTab agentId={resolvedId} />
-          </TabsContent>
-          <TabsContent value="mcp" className="space-y-3 pt-3">
-            <McpTab agentId={resolvedId} agentName={resolvedName} />
+            <ApiKeyAndConfigTab agentId={resolvedId} />
           </TabsContent>
         </Tabs>
       </CardContent>
