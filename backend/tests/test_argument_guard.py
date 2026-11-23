@@ -21,6 +21,7 @@ from httpx import ASGITransport, AsyncClient
 from app.agent.api import mcp_server
 from app.main import app
 from app.shared.kernel.query import _declared_query_names
+from app.shared.kernel.time import now_cn
 
 module_loop = pytest.mark.asyncio(loop_scope="session")
 
@@ -152,9 +153,16 @@ def test_declared_names_include_legacy_alias() -> None:
 
 @module_loop
 async def test_rest_still_accepts_declared_alias(api_client: Any) -> None:
-    """`date` 是声明过的别名：不能被守门误杀。"""
+    """`date` 是声明过的别名：不能被守门误杀。
+
+    日期不能写字面量：写死到周末（2026-11-21 是周六）时后端按「不是交易日」422，
+    用例就常态红，和真正的守门回归混在一起。这里从 app 自己的交易日历取
+    「最近一个有数据的交易日」，测试永远落在交易日上，不依赖今天几号。
+    """
+    calendar = await app.state.marketdata.calendar.get_calendar()
+    trade_day = calendar.latest_on_or_before(now_cn().date())
     response = await api_client.get(
-        "/api/v1/market/emotion", params={"date": "2026-11-21"}
+        "/api/v1/market/emotion", params={"date": trade_day.isoformat()}
     )
     assert response.status_code == 200, response.text
 
