@@ -112,7 +112,7 @@ code_anchor: [backend/app]
 | DELETE | `/rooms/{room_id}` | 解散（`archived_at` 软删，历史保留） |
 | POST | `/rooms/{room_id}/members` | 加成员 `{agent_ids[]}`；合并后 ≤8，越权 404 `room.agent_not_found` |
 | DELETE | `/rooms/{room_id}/members/{agent_id}` | 移除成员；不在房内 404；不能移除到 0 个 |
-| GET | `/rooms/{room_id}/messages` | 消息流：`after_id` 增量 / `before_id` 向上翻页 / `limit`（默认 50）；返回 `{items,count,has_more,last_read_seq,unread}`，每条含 `reply_to` 快照 `{id,sender,sender_id,sender_name,content(200),recalled}` |
+| GET | `/rooms/{room_id}/messages` | 消息流：`after_id` 增量 / `before_id` 向上翻页 / `limit`（默认 50）；返回 `{items,count,has_more,last_read_seq,unread}`，每条含 `reply_to` 快照 `{id,sender,sender_id,sender_name,content(200),recalled}`；被引用消息已撤回时 `recalled=true` 且 `content` 为空串（原文只在库里） |
 | POST | `/rooms/{room_id}/messages` | 发消息 `{content(≤2000, 只发附件时可为空), client_message_id, reply_to_id?, attachments?}`；命中 `@名字`/`@all` 投 `human.directive` 唤醒，返回 `{room,message,targets,woken_agents,deduped}`；同 `client_message_id` 重发 `deduped=true` 且不重复唤醒；引用不存在 / 已删 → 400 `room.reply_not_found` |
 | POST | `/rooms/{room_id}/attachments` | 上传一个附件（multipart `file`，MIME 白名单 11 种、单个 ≤10MB）→ `{storage_key,name,size_bytes,mime,kind}`；不在白名单 415 `room.attachment_type_denied`，超限 413 `room.attachment_too_large`。两步式：先传拿 key，发消息时带 `attachments:[{storage_key,name,size_bytes,mime}]`（单条 ≤8 个 / 合计 ≤20MB，key 必须属于本房间，否则 422） |
 | GET | `/rooms/attachments/{attachment_id}` | 下载附件（JWT，校验「附件→消息→房间→房主」）；返回原始字节 + `Content-Disposition`，不存在 404 `room.attachment_not_found` |

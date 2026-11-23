@@ -207,6 +207,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 
 - 消息悬停「回复」→ 输入栏上方出现引用条（作者 + 摘要 + ×）→ 发送带 `reply_to_id`。
 - 服务端返回 `reply_to` 快照 `{id, sender_type, sender_name, content(截断 200), recalled}`；**不 join 多次**（一条消息一次 join）。
+- 目标已撤回时 `recalled=true` 且 `content` 下发**空串**（库里原文不动，只是不下发）：payload 是前端 / agent / 第三方脚本直接消费的面，带着原文等于没撤。
 - 点击引用块：滚动到原消息（找不到则 `toast`「原消息不在已加载范围」）→ 高亮 1.5s。
 - 引用已撤回/不存在的消息：`400 room.reply_not_found`，前端清掉引用条并提示。
 
@@ -227,6 +228,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 - **held 不拦撤回**：撤回是纠错不是下单，agent 以 apikey 调 `/agent/rooms/{id}/messages/{message_id}/recall` 与 `/chat/messages/{message_id}/recall` 时不做 `access_for_origin` 的 full/held 分级。
 - **审计**：`recalled_at` + `recalled_by`（`human:<user_id>` / `agent:<agent_id>`）+ `recalled_reason`（可空）。表是 append-only，只打标记不删行。
 - **正文保留**：`content` 一个字节都不动，撤回纯属读侧行为——审计要能查原文，删了就查不到了。前端渲染灰条「该消息已撤回」，**不显示是谁撤的**（群聊里显示会泄露动手的人）；引用它的消息显示「原消息已撤回」。
+- **引用快照同样不下发原文**：引用块走 `ReplySnapshot.to_payload()`，`recalled` 为真时 `content` 输出空串（DB 里的快照行不动）；`id / sender / sender_name / recalled` 照旧，前端仍知道引用的是谁。
 - 未读数不看已撤回的消息（群聊与单聊同口径）。
 
 #### 群管理（P1）
