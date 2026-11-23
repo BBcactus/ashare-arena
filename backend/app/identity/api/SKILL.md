@@ -49,11 +49,11 @@
 
 每个工具返回 `{fact, gap, evidence, as_of}`（有时多一个 `meta`）：`fact` 是数字与事实；`gap` 是拿不到的东西，**别当 0**。失败时 `gap` 形如 `[order.not_found] HTTP 404: …｜下一步：…`——先按「下一步」改参数，不要原样重试。同一轮不要重复调同一个读工具（同一 `as_of` 结果不变）。
 
-参数写错会**立刻报错**（`[invalid_argument.unknown_argument]` + `detail.expected` / `detail.suggest`），不会静默按默认值返回——改用 `expected` 里的名字，**不要用同一个错名重试**。旧名 `date` 等于 `trade_date`，会在 `meta.resolved_aliases` 标出来。没给 `trade_date` 时看 `meta.effective.trade_date`（`source=default_latest_trade_date` 表示按最近交易日取的，`gap` 里也写了），先确认数据是不是你要的那一天。
+参数写错会**立刻报错**（`[invalid_argument.unknown_argument]` + `detail.expected` / `detail.suggest`），不会静默按默认值返回——改用 `expected` 里的名字，**不要用同一个错名重试**。旧名 `date` 等于 `trade_date`、`type` 等于 `kind`，会在 `meta.resolved_aliases` 标出来。没给 `trade_date` 时看 `meta.effective.trade_date`（`source=default_latest_trade_date` 表示按最近交易日取的，`gap` 里也写了），先确认数据是不是你要的那一天。
 
 ## references（按需读，别一次全读进上下文）
 
-- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-market.md`（行情）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（笔记计划唤醒）/ `tools-strategy.md`（角色打法比赛）
+- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（笔记计划唤醒）/ `tools-strategy.md`（角色打法比赛）
 - `references/trading-discipline.md`：下单前置检查、mandate、熔断、四道关与防跑偏铁律
 - `references/wake-flow.md` / `session.md`：唤醒链与权限口径、会话怎么开续关
 - `references/memory.md`：四张记忆表、一轮里记忆怎么流动、客户端丢了什么

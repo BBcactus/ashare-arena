@@ -106,9 +106,9 @@ class ArenaMCPServer(MCPServer):
 server = ArenaMCPServer(
     name="ashare-arena",
     title="A股竞技场",
-    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 68 工具，"
+    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 75 工具，"
     "统一返回 {fact,gap,evidence,as_of}",
-    version="1.2.0",
+    version="1.3.0",
     instructions=(
         "你是竞技场里的交易 agent。\n"
         "接入后第一步调 agent_whoami，确认 agent_id/name 与预期一致，再看账户。\n"
@@ -446,7 +446,7 @@ async def risk_breakers_get(
         return _gap(exc)
 
 
-# --------------------------------------------------------------------- 行情 14
+# --------------------------------------------------------------------- 行情 22
 
 
 @server.tool(
@@ -828,6 +828,168 @@ async def sector_water_get(
         return await _request(
             "GET", "/api/v1/market/sector-water", params={"kind": kind, "limit": limit}
         )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="个股详情一屏：行情 + 换手/量比/PE/PB/流通市值/主力净流入/行业 + 涨停身份 + 龙虎榜身份 + 涨停原因。"
+    "何时用：决定要不要做这只票之前一次看全（省掉 quote/kline/龙虎榜来回拼）；只要盘中价格用 quote_get。"
+    "参数：code 6 位股票代码。"
+    "返回：fact.quote/extras/traits（board/is_st/industry）/limit_up/lhb/zt_reason/notes[]。"
+    "extras=null 表示东财 ulist 没给附加字段（notes 写明原因），不是没有这只股票；"
+    "limit_up/lhb/zt_reason=null 表示当日不在该榜（notes 说明），**别当成 0**。"
+    "失败：gap=行情拿不到（代码写错/停牌/源不可用），按 gap 里的下一步做，不要当 0 价重试。"
+)
+async def stock_profile_get(
+    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/market/stock/{code}/profile")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="全市场排行：按涨跌幅/成交额/换手率排全部 A 股，找最强、最活跃、最弱。"
+    "何时用：先缩小范围再逐只看——涨停池/强势池看情绪，排行看全市场（含没涨停的）。"
+    "参数：sort=change_pct（默认）/volume/amount/turnover_rate；direction=desc（默认）/asc；"
+    "page 默认 1；page_size 默认 20、上限 200。"
+    "返回：fact.items[]（code/name/price/change_pct/turnover_rate/amount 等）+ fact.total + "
+    "pagination（count/total 是总数，本页条数看 len(items)）。**change_pct 是 ratio（0.05=+5%）**。"
+    "失败：空 items 表示没有可排的数据（非交易日/上游未更新），换个参数或稍后再取，不要原样重试。"
+)
+async def ranking_get(
+    sort: Annotated[
+        str, Field(description="change_pct 涨跌幅（默认）/ volume 成交量 / amount 成交额 / turnover_rate 换手率")
+    ] = "change_pct",
+    direction: Annotated[str, Field(description="desc 从高到低（默认）/ asc 从低到高")] = "desc",
+    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[int, Field(description="每页几条，默认 20，上限 200", ge=1, le=200)] = 20,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "GET",
+            "/api/v1/market/ranking",
+            params={
+                "sort": sort,
+                "direction": direction,
+                "page": page,
+                "page_size": page_size,
+            },
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="大盘指数快照：6 个 A 股指数（上证/深证/创业板/科创50/沪深300/中证500）最新点位 + 外盘。"
+    "何时用：盘前/盘中先给大盘定调（顺风还是逆风）再决定打不打；个股价格用 quote_get，隔夜外盘方向用 overseas_get。"
+    "参数：无。返回：fact.indexes[]（key/name/price/change/change_pct/as_of/source/stale）+ fact.overseas[]。"
+    "**change_pct 是 ratio（0.0015=+0.15%）**；as_of 是真实数据日，stale=true 表示最新一根不是今天（按「截至 MM-DD」读）。"
+    "失败：price=null 表示该指数本地还没有数据（gap 会说明），不要当 0 点。"
+)
+async def index_snapshot_get() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/market/index-snapshot")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="板块榜：各行业/概念板块的成交额占比、水位 crowd、占比分位、涨跌幅、涨停数。"
+    "何时用：判断钱在往哪类板块集中、板块在高位还是低位；主力净流入/流出榜用 sector_pool_get，"
+    "逐条资金流用 sector_flow_get，个股用 quote_get。"
+    "参数：kind=industry（默认，行业）/concept（概念）——`type` 是 kind 的别名，想要概念必须显式传；"
+    "q 按名称/拼音过滤；sort=share（默认，成交额占比）/change（涨跌幅）/zt（涨停数）；"
+    "page 默认 1；page_size 默认 50、上限 200。"
+    "返回：fact.boards[] + fact.count（该 kind 板块总数，行业约 496/概念约 500）+ pagination；"
+    "行内 flow_missing=true 表示该板块当日无资金流（change_pct/main_net 为 null，**不是 0**），"
+    "fact.stale=true 表示数据日不是今天。"
+    "失败：gap 表示行业/概念日表还没数据；空 boards 表示 q 没匹配到，不是板块消失。"
+)
+async def sector_board_get(
+    kind: Annotated[str, Field(description="industry 行业（默认）/ concept 概念；type 是别名")] = "industry",
+    q: Annotated[str | None, Field(description="名称/拼音/首字母过滤，如 bk 或 半导体")] = None,
+    sort: Annotated[str, Field(description="share 成交额占比（默认）/ change 涨跌幅 / zt 涨停数")] = "share",
+    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[int, Field(description="每页几条，默认 50，上限 200", ge=1, le=200)] = 50,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "kind": kind,
+        "sort": sort,
+        "page": page,
+        "page_size": page_size,
+    }
+    if q:
+        params["q"] = q
+    try:
+        return await _request("GET", "/api/v1/market/sector-board", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="板块资金池：最新资金流日的主力净流入/净流出榜（钱从哪来、到哪去）。"
+    "何时用：看当日资金方向——哪个板块被买、哪个被卖；板块水位/分位用 sector_board_get，"
+    "全板块逐条净流入用 sector_flow_get。"
+    "参数：kind=industry（默认）/concept（`type` 是别名）；limit 取前几个，默认 10、上限 50。"
+    "返回：fact.kind/inflow[]/outflow[]（板块/净额/涨跌幅，以库为准）+ fact.trade_date"
+    "（资金流实际所在日，stale=true 表示不是今天）。"
+    "失败：gap 表示当日资金流还没落库；空榜表示该 kind 没有数据，**不是 0 流入**。"
+)
+async def sector_pool_get(
+    kind: Annotated[str, Field(description="industry 行业（默认）/ concept 概念；type 是别名")] = "industry",
+    limit: Annotated[int, Field(description="取前几个，默认 10，上限 50", ge=1, le=50)] = 10,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "GET", "/api/v1/market/sector-pool", params={"kind": kind, "limit": limit}
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="跌停池：当日跌停股（含连续跌停天数），看亏钱效应与风险扩散。"
+    "何时用：情绪定调时和涨停池一起看（跌停多家=退潮）；持仓跌停先看这里再决定砍不砍。"
+    "参数：trade_date 省略=最近交易日（`date` 也接受，是历史别名）；page 默认 1；"
+    "page_size 默认 200（=上限，覆盖单日常态全量）。"
+    "返回：fact.trade_date/is_final/count/items[]（code/name/跌幅/连续跌停天数等；stocks 是同页别名）+ "
+    "pagination/truncated/page_note。count 是当日跌停总家数（=pagination.total），本页条数看 len(items)；"
+    "15:05 前是盘中快照。"
+    "失败：gap 表示该日跌停池为空或上游未返回（非交易日也这样），**别当 0 家**。"
+)
+async def limit_down_pool_get(
+    trade_date: TradeDate = None,
+    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[int, Field(description="每页几条，默认 200（上限）", ge=1, le=200)] = 200,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"page": page, "page_size": page_size}
+    if trade_date:
+        params["trade_date"] = trade_date.isoformat()
+    try:
+        return await _request("GET", "/api/v1/market/limit-down-pool", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="涨停原因（同花顺涨停揭秘）：每只涨停股的题材理由 + 标签 + 首封时间 + 几天几板。"
+    "何时用：复盘/找题材主线时配合 limit_up_pool_get 看「为什么涨停」；"
+    "单只股票的原因已含在 stock_profile_get.zt_reason，不用再调这个。"
+    "参数：trade_date 省略=最近交易日（`date` 也接受，是历史别名）。"
+    "返回：fact.trade_date/is_final/count/stocks[]（code/name/reason/tags[]/limit_up_type/"
+    "high_days/first_seal）+ notes[]。时点与涨停池一致：15:05 前是盘中快照。"
+    "失败：gap 表示该日原因还没采集（不是没有涨停），等 15:05 后再取。"
+)
+async def zt_reasons_get(trade_date: TradeDate = None) -> dict[str, Any]:
+    try:
+        if trade_date:
+            return await _request(
+                "GET", "/api/v1/market/zt-reasons", params={"trade_date": trade_date.isoformat()}
+            )
+        return await _request("GET", "/api/v1/market/zt-reasons")
     except ArenaError as exc:
         return _gap(exc)
 

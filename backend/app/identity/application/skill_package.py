@@ -6,7 +6,7 @@
 description，agent 不会主动用它。
 
 四条构建约束：
-- **正文要瘦**：`SKILL.md` 每次加载都进上下文，68 个工具的全量说明放 `references/`；
+- **正文要瘦**：`SKILL.md` 每次加载都进上下文，75 个工具的全量说明放 `references/`；
 - **references 按场景拆**：单份不超过 `REFERENCE_SIZE_BUDGET`（10KB ≈ 3k token），
   agent 按 `tools-index.md` 的路由只读需要的那一份，不把全量工具书塞进上下文；
 - **构建期现取**：references 读 `docs/`、打法与角色读种子数据、安装脚本读 listener 模块，
@@ -164,6 +164,12 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`quote_get` `kline_get` `overseas_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`",
     ),
     (
+        "tools-market-extra.md",
+        "个股详情、板块与排行",
+        "一次看全个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因（复盘找题材主线）",
+        "`stock_profile_get` `sector_board_get` `sector_pool_get` `ranking_get` `index_snapshot_get` `limit_down_pool_get` `zt_reasons_get`",
+    ),
+    (
         "tools-trading.md",
         "交易与账户",
         "下单/撤单、查委托与成交、查持仓与资金、看风控状态与拒单口径",
@@ -191,6 +197,12 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "行情与市场数据工具",
         "看盘、涨停池、龙虎榜、板块资金流、竞价、新闻、外盘日线。",
         ("三、行情类",),
+    ),
+    (
+        "tools-market-extra.md",
+        "行情补全工具（个股详情 / 板块 / 排行）",
+        "个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因。",
+        ("三之二、行情补全",),
     ),
     (
         "tools-trading.md",
@@ -233,7 +245,7 @@ def _render_tools_index(doc: str) -> str:
     parts = [
         "# 工具总览与路由（先读这份）",
         "",
-        "> 工具按场景拆成 4 份，一次只读你要用的那份；全量清单见安装目录的",
+        "> 工具按场景拆成 " + str(len(TOOL_REF_ROUTES)) + " 份，一次只读你要用的那份；全量清单见安装目录的",
         "> `references/`。本文件与其余 `tools-*.md` 都由 `docs/mcp-tools.md` 构建期生成。",
         "",
         "## 我要做 X → 读哪份",

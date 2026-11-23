@@ -331,6 +331,21 @@ RATIO_ENDPOINTS: tuple[tuple[str, tuple[str, ...], dict[str, str], dict[str, Any
         {},
     ),
     (
+        # item 147：排行/板块榜是 agent 新拿到的读工具，涨跌幅/换手率必须同样是 ratio。
+        "/api/v1/market/ranking",
+        ("items",),
+        {},
+        {},
+    ),
+    (
+        "/api/v1/market/sector-board",
+        ("boards",),
+        # 板块日表缺当日行情（新板块/当日未采集）时 turnover_pct 是 null——
+        # 「缺数据」不是「0 换手」。豁免后该字段不再由本用例守范围（change_pct 仍守）。
+        {"turnover_pct": "板块当日无行情时该字段为 null（缺数据不当 0）"},
+        {},
+    ),
+    (
         # item 133：外盘日线的 pct_chg 由 close/prev_close 现算（库里 change_pct 混口径），
         # 客户端拿到的必须是 ratio。
         "/api/v1/market/overseas",

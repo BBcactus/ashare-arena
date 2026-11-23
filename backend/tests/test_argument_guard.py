@@ -67,6 +67,14 @@ FACTS: dict[str, dict[str, Any]] = {
         "count": 0,
         "rows": [],
     },
+    "/api/v1/market/sector-board": {
+        "kind": "concept",
+        "trade_date": "2026-11-21",
+        "count": 500,
+        "boards": [{"board_code": "BK1", "board_name": "储能"}],
+        "flow_missing_count": 0,
+        "notes": [],
+    },
 }
 
 
@@ -140,6 +148,43 @@ async def test_rest_rejects_unknown_param_on_analysis() -> None:
     assert detail["suggest"] == "trade_date"
 
 
+async def test_rest_rejects_unknown_param_on_new_market_route() -> None:
+    """item 147 新增/挪动的行情路由同样在守门覆盖内：`sector-board` 已没有 `limit`。"""
+    async with _bare_client() as client:
+        response = await client.get("/api/v1/market/sector-board", params={"limit": 5})
+    assert response.status_code == 422, response.text
+    detail = response.json()["data"]["detail"]
+    assert detail["unknown"] == ["limit"]
+    assert {"kind", "page", "page_size", "sort"} <= set(detail["expected"])
+
+
+GUARDED_PREFIXES = ("/api/v1/market/", "/api/v1/analysis/")
+
+
+def _has_guard(dependant: Any) -> bool:
+    stack = [dependant]
+    while stack:
+        node = stack.pop()
+        if getattr(getattr(node, "call", None), "__name__", "") == "reject_unknown_query_params":
+            return True
+        stack.extend(getattr(node, "dependencies", []) or [])
+    return False
+
+
+def test_every_market_and_analysis_route_is_guarded() -> None:
+    """守门是 router 级依赖：新建/挪动路由不能漏挂，否则参数又会被静默忽略。
+
+    只覆盖行情与分析（agent 读的主战场）；交易/管理类路由的参数契约另有
+    `test_query_param_contract.py` 守，不在本用例范围。
+    """
+    unguarded = [
+        route.path
+        for route in _walk(app.routes)
+        if route.path.startswith(GUARDED_PREFIXES) and not _has_guard(route.dependant)
+    ]
+    assert not unguarded, f"这些行情/分析路由没挂 reject_unknown_query_params：{unguarded}"
+
+
 def test_declared_names_include_legacy_alias() -> None:
     """守门必须能看见子依赖里声明的参数名，否则会把自己收的 `date` 判成未知。"""
     route = next(
@@ -175,6 +220,8 @@ UNKNOWN_CASES = [
     ("kline_get", {"code": "600000", "trade_date": "2026-11-23"}, "trade_date", None),
     ("sector_flow_get", {"kind": "industry", "trade_date": "2026-11-23"}, "trade_date", None),
     ("dragon_tiger_get", {"trade_date": "2026-11-23", "page": 2}, "page", None),
+    ("ranking_get", {"page_no": 2}, "page_no", "page"),
+    ("sector_board_get", {"zzz": 1}, "zzz", None),
 ]
 
 
@@ -242,6 +289,41 @@ async def test_conflicting_alias_and_canonical_are_rejected(upstream: _Upstream)
     )
     detail = _error_envelope(result)["detail"]
     assert detail["code"] == "invalid_argument.conflicting_trade_date"
+    assert upstream.calls == []
+
+
+async def test_type_alias_resolves_to_kind(upstream: _Upstream) -> None:
+    """`type` 是 `kind` 的别名（板块分类）：命中要真的生效并标记，不是只给个提示。"""
+    envelope = _envelope(await _call("sector_board_get", {"type": "concept"}))
+    assert upstream.calls[-1]["params"] == {
+        "kind": "concept",
+        "sort": "share",
+        "page": 1,
+        "page_size": 50,
+    }
+    meta = envelope["meta"]
+    assert meta["resolved_aliases"] == {"type": "kind"}
+    assert any("别名" in note for note in meta["notes"])
+    # 工具自己没有 trade_date 参数：回显事实里的数据日，而不是假装没有时间维度。
+    assert meta["effective"]["trade_date"] == "2026-11-21"
+
+
+async def test_type_and_kind_same_value_is_deduped(upstream: _Upstream) -> None:
+    envelope = _envelope(
+        await _call("sector_board_get", {"type": "concept", "kind": "concept"})
+    )
+    assert upstream.calls[-1]["params"]["kind"] == "concept"
+    assert "resolved_aliases" not in envelope["meta"]
+
+
+async def test_type_and_kind_conflict_uses_non_date_code(upstream: _Upstream) -> None:
+    """非日期别名冲突不能报 `conflicting_trade_date`（会骗人去找日期）。"""
+    result = await _call(
+        "sector_board_get", {"type": "concept", "kind": "industry"}
+    )
+    detail = _error_envelope(result)["detail"]
+    assert detail["code"] == "invalid_argument.conflicting_argument"
+    assert detail["suggest"] == "kind"
     assert upstream.calls == []
 
 

@@ -36,7 +36,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - **未知参数一律报错**，不会「按默认值照常返回」。返回 `is_error=true`，`gap` 形如
   `[invalid_argument.unknown_argument] 未知参数：date；本工具接受：code, trade_date（date 是 trade_date 的别名）｜下一步：把 date 改成 trade_date`，
   正文 JSON 带 `detail.unknown` / `detail.expected` / `detail.suggest`。**这种情况没有发出任何上游请求**，数据一定不是你问的那份。
-- **别名可用但会标记**：`date` → `trade_date`（历史参数名）。命中别名时响应 `meta.resolved_aliases` 写明改写了哪个参数；REST 侧同样两个名字都收，同时给且值不同 → `422 invalid_argument.conflicting_trade_date`。
+- **别名可用但会标记**：`date` → `trade_date`（历史参数名）、`type` → `kind`（板块/事件分类）。命中别名时响应 `meta.resolved_aliases` 写明改写了哪个参数；REST 侧交易日同样两个名字都收，同时给且值不同 → `422 invalid_argument.conflicting_trade_date`（非交易日别名冲突是 `invalid_argument.conflicting_argument`）。**别名只在 MCP 侧自动改写**；REST 要收别名，路由必须显式声明两个名字（目前只有交易日这么做），别以为写 `type=` 也能走 `/market/sector-board`。
 - **语义参数不猜默认**：`trade_date` 这类决定「你查的是哪一天」的参数省略时，`meta.effective` 回显实际用的值：
   `{"trade_date": "2026-11-21", "source": "default_latest_trade_date", "requested": "2026-11-23"}` —— `source` 为 `explicit` 表示用你给的（`requested` ≠ `trade_date` 说明那天没数据、回落到了实际日期），为 `default_latest_trade_date` 表示你没给、它按最近交易日取，此时 `gap` 也会写明「未指定交易日，按最近交易日 X 返回」。`meta.effective.defaults` 列出你没传、按默认值生效的参数。
 - **一句话**：参数错了会报错，**不要用同一个错名重试**，改用 `detail.expected` 里的名字；拿到数据先看 `meta.effective.trade_date` 确认是不是你要的那一天。
@@ -89,9 +89,11 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 23 | `news_get` | limit=20, page=1 | count/items[]（title/published_at/source/url；`news` 是同页别名）+ total + pagination/truncated/complete/page_note/scan_truncated |
 | 24 | `overseas_get` | symbols? | items[]（symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source）+ summary |
 
-> 以下列表接口**没有** MCP 工具，agent 目前只能走 REST：`/market/sector-board`（板块榜，996 = 行业 496 + 概念 500）、
-> `/market/lhb/dates`（榜单日 1239）、`/market/lhb/seats`（活跃席位 184）、`/market/lhb/profiles`（资金画像 93）。
+> 以下列表接口**没有** MCP 工具，agent 目前只能走 REST：`/market/lhb/dates`（榜单日 1239）、
+> `/market/lhb/seats`（活跃席位 184）、`/market/lhb/profiles`（资金画像 93）。
 > 它们都已按统一信封返回 `items` + `count`/`pagination.total` + `truncated`/`complete`/`page_note`。
+>
+> 行情补全（个股详情 / 板块榜 / 资金池 / 排行 / 指数快照 / 跌停池 / 涨停原因）见 §三之二，编号 69–75。
 
 参数边界：
 - `kline_get.period`：只有 `1d|1w|1m`，默认 `1d`；`count` 1–2000，默认 100；`adjust`：`qfq`（默认，前复权）/`hfq`（后复权）/`none`（不复权原价）——**默认就是复权价**，要与历史成交价/涨跌停价对账时显式传 `none`。`fact.adjust` 回显实际口径，别拿复权价当原始价算涨跌幅。
@@ -116,6 +118,27 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
   盘前看隔夜方向用，**不用它定价 A 股**（外盘只取方向、不取点位；盘中实时点位不保证，也不要拿它替代竞价强度与 A 股指数这两个 gate）。
   `pct_chg` 是 **ratio**（0.0203 = +2.03%），不要再乘 100。数据只读库 `overseas_kline`，库里没有的标的给 `null` + `fact.gaps`。
   `is_final=false` = 该交易日还没收盘（值截至 `as_of` 的采集时刻）；`stale=true` = 同步落后，别当当日行情。
+
+## 三之二、行情补全（详情 / 板块 / 排行）
+
+| # | MCP 工具 | 参数 | 返回 |
+|---|---|---|---|
+| 69 | `stock_profile_get` | code | quote/extras/traits（board/is_st/industry）/limit_up/lhb/zt_reason/notes[] |
+| 70 | `ranking_get` | sort=change_pct, direction=desc, page=1, page_size=20 | items[]（code/name/price/change_pct/turnover_rate/amount）+ total + pagination |
+| 71 | `index_snapshot_get` | — | indexes[]（key/name/price/change/change_pct/as_of/source/stale）+ overseas[] |
+| 72 | `sector_board_get` | kind=industry, q?, sort=share, page=1, page_size=50 | boards[]（成交额占比/水位/分位/涨跌幅/涨停数）+ count + pagination |
+| 73 | `sector_pool_get` | kind=industry, limit=10 | kind/inflow[]/outflow[] + trade_date（资金流实际日） |
+| 74 | `limit_down_pool_get` | trade_date?, page=1, page_size=200 | trade_date/is_final/count/items[]（`stocks` 是同页别名）+ pagination/truncated/page_note |
+| 75 | `zt_reasons_get` | trade_date? | trade_date/is_final/count/stocks[]（code/name/reason/tags[]/limit_up_type/high_days/first_seal）+ notes[] |
+
+§三之二的参数边界：
+- `stock_profile_get` 是**聚合读**：行情走 quote 端口（盘后自动读库），附加字段走东财 ulist；`extras=null` 表示附加字段缺失（`notes` 写原因），`limit_up`/`lhb`/`zt_reason=null` 表示当日不在该榜——都是「没有这一项」，不是 0。
+- `ranking_get`：`sort` 只有 `change_pct|volume|amount|turnover_rate`，`direction` 只有 `desc|asc`；`page_size` 默认 20、上限 200（REST 服务端分页）。`change_pct`/`turnover_rate` 是 **ratio**（0.05=+5%），别再乘 100。
+- `index_snapshot_get`：6 个 A 股指数 + 外盘；`indexes[].as_of` 是**真实数据日**，`stale=true` 表示最新一根不是今天（读作「截至 MM-DD」）；`price=null` 表示本地还没有该指数数据，不是 0 点。
+- `sector_board_get`：`kind` 的别名是 `type`（命中写 `meta.resolved_aliases`）；`sort` 只有 `share`（默认，成交额占比）/`change`/`zt`；`q` 支持名称/拼音/首字母。`flow_missing=true` 的行 `change_pct`/`main_net` 为 `null`（**不是 0**），`fact.stale=true` 表示数据日不是今天。
+- `sector_pool_get`：`kind` 别名同上；`limit` 1–50，默认 10；只给「最新资金流日」的净流入/净流出前 N，不是当日实时。
+- `limit_down_pool_get`：与 `broken_board_pool_get` 同一套分页信封；`count` 是当日跌停总家数（`=pagination.total`），本页条数看 `len(items)`；15:05 前是盘中快照。
+- `zt_reasons_get`：时点口径同涨停池（15:05 后最终）；`reason` 是原文整串（「A+B+C」），`tags[]` 是拆开的标签；单只股票的原因已含在 `stock_profile_get.zt_reason`，不必重复调。
 
 ## 四、分析类（打分 + 记）
 
@@ -205,7 +228,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **15** + 分析 **11** + 自省 **4** + 唤醒 **6** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **68 个**。
+- 交易 **9** + 行情 **15** + 行情补全 **7** + 分析 **11** + 自省 **4** + 唤醒 **6** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **75 个**。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。
@@ -311,6 +334,14 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 // sector_flow_get {} —— 默认值也回显，避免把行业口径当概念
 { "meta": { "effective": { "trade_date": "2026-11-21", "source": "response",
                            "defaults": { "kind": "industry" } } } }
+```
+
+```json
+// sector_board_get {"type": "concept"} —— type 是 kind 的别名，命中写 meta，不报错
+{ "meta": { "resolved_aliases": { "type": "kind" },
+            "effective": { "trade_date": "2026-11-21", "source": "response",
+                           "defaults": { "q": null, "sort": "share", "page": 1, "page_size": 50 } },
+            "notes": ["参数 type→kind 已按别名解析"] } }
 ```
 
 ## 十、防跑偏铁律
