@@ -4,6 +4,11 @@
 他们能拿到的只有服务端给的一条命令，所以安装逻辑必须自带：下载运行包、建 venv、装依赖、
 注册自启、验证真的连上、失败回滚。
 
+**按 agent 隔离**（owner 2026-11-24）：同一台机器两个 agent 接同一个 Claude Code / Codex 时，
+后装的不能覆盖先装的。所以脚本里所有会落盘或注册的标识都带 agent id：
+安装目录、workdir、apikey 文件、计划任务、systemd 单元。apikey 只落在
+`~/.arena-runs/agent-<id>/api-key`（0600），不再 `setx` 共享环境变量。
+
 脚本里的 `__BASE_URL__` 由服务端渲染成实际地址；其余内容保持纯文本，避免模板引擎把
 PowerShell 的 `$` 吃掉。
 """
@@ -12,16 +17,20 @@ from __future__ import annotations
 
 PS1 = r'''<#
   Arena Listener 一键安装（Windows）
-  install : irm __BASE_URL__/api/v1/listener/install.ps1 -OutFile i.ps1; .\i.ps1 -ApiKey zt_xxx -Cli claude
-  status  : .\i.ps1 -Action status -ApiKey zt_xxx
-  update  : .\i.ps1 -Action update
-  uninstall: .\i.ps1 -Action uninstall
+  install : irm __BASE_URL__/api/v1/listener/install.ps1 -OutFile i.ps1; .\i.ps1 -ApiKey zt_xxx -Cli claude -AgentId 3
+  status  : .\i.ps1 -Action status -AgentId 3
+  update  : .\i.ps1 -Action update -AgentId 3
+  uninstall: .\i.ps1 -Action uninstall -AgentId 3
+
+  apikey 落盘在 %USERPROFILE%\.arena-runs\agent-<id>\api-key，安装目录按 agent 分开。
+  同一台机器接多个 agent 时必须给 -AgentId（或先设 ARENA_AGENT_ID），否则拒绝安装。
 #>
 param(
     [string]$ApiKey = $env:ARENA_API_KEY,
     [string]$Cli = "claude",
     [string]$BaseUrl = "__BASE_URL__",
     [string]$Notes = "",
+    [int]$AgentId = 0,
     [ValidateSet("install", "update", "status", "uninstall")]
     [string]$Action = "install"
 )
@@ -30,16 +39,6 @@ param(
 # 于是「第一次安装」必然失败。要停的地方显式 throw，命令本身用 -ErrorAction Stop。
 $ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
-
-$Root        = Join-Path $env:USERPROFILE ".arena\listener"
-$PkgRoot     = Join-Path $Root "pkg"
-$Venv        = Join-Path $Root "venv"
-$VenvPy      = Join-Path $Venv "Scripts\python.exe"
-$RunScript   = Join-Path $Root "run.cmd"
-$LogFile     = Join-Path $Root "listener.log"
-$InstallFile = Join-Path $Root "install.json"
-$TaskName    = "ArenaAgentListener"
-$WorkDir     = Join-Path $Root "work"
 
 function Say([string]$Text, [string]$Color = "Gray") { Write-Host $Text -ForegroundColor $Color }
 function Section([string]$Text) { Write-Host ""; Write-Host "== $Text ==" -ForegroundColor Cyan }
@@ -57,13 +56,98 @@ function Get-AgentStatus {
     }
 }
 
+function Installed-AgentIds {
+    # 只扫新布局（~/.arena/listener/agent-<id>/install.json）；老布局没有 agent_id，不能猜。
+    $ids = @()
+    $base = Join-Path $env:USERPROFILE ".arena\listener"
+    if (Test-Path $base) {
+        Get-ChildItem -Path $base -Directory -Filter "agent-*" -ErrorAction SilentlyContinue | ForEach-Object {
+            $cfg = Join-Path $_.FullName "install.json"
+            if (Test-Path $cfg) {
+                try {
+                    $data = Get-Content $cfg -Raw | ConvertFrom-Json
+                    if ($data.agent_id) { $ids += [int]$data.agent_id }
+                } catch {}
+            }
+        }
+    }
+    return @($ids | Sort-Object -Unique)
+}
+
+function Resolve-AgentId {
+    # 隔离全靠 id：能从 key / 已装实例推断就推断，推断不唯一就拒绝，绝不退回共享目录。
+    if ($AgentId -gt 0) { return $AgentId }
+    if ($ApiKey) {
+        try {
+            $me = Invoke-RestMethod -Uri "$BaseUrl/api/v1/agent/me" -Headers @{ Authorization = "Bearer $ApiKey" } -TimeoutSec 20 -ErrorAction Stop
+            if ($me.data.agent_id) { return [int]$me.data.agent_id }
+        } catch {}
+    }
+    if ($env:ARENA_AGENT_ID) { return [int]$env:ARENA_AGENT_ID }
+    $ids = @(Installed-AgentIds)
+    if ($ids.Count -eq 1) { return $ids[0] }
+    if ($ids.Count -gt 1) {
+        throw "本机装了多个 agent 实例（$($ids -join ', ')），请加 -AgentId <id> 指定要操作哪一个"
+    }
+    # 老版本脚本给 agent 4 留过 ArenaAgentListener-4；能唯一定位时沿用，但安装仍换到新布局。
+    $tasks = @(Get-ScheduledTask -TaskName "ArenaAgentListener-*" -ErrorAction SilentlyContinue)
+    $fromTask = @($tasks | ForEach-Object {
+        if ($_.TaskName -match '^ArenaAgentListener-(\d+)$') { [int]$Matches[1] }
+    } | Sort-Object -Unique)
+    if ($fromTask.Count -eq 1) { return $fromTask[0] }
+    throw "缺少 -AgentId：同一台机器接多个 agent 时无法安全推断。先在平台查到 agent id，再加 -AgentId <id>"
+}
+
+$AgentId     = Resolve-AgentId
+$Slug        = "agent-$AgentId"
+$Root        = Join-Path $env:USERPROFILE ".arena\listener\$Slug"
+$PkgRoot     = Join-Path $Root "pkg"
+$Venv        = Join-Path $Root "venv"
+$VenvPy      = Join-Path $Venv "Scripts\python.exe"
+$RunScript   = Join-Path $Root "run.cmd"
+$LogFile     = Join-Path $Root "listener.log"
+$InstallFile = Join-Path $Root "install.json"
+$TaskName    = "ArenaAgentListener-$AgentId"
+$EnvName     = "ARENA_API_KEY_AGENT_$AgentId"
+$WorkDir     = Join-Path $env:USERPROFILE ".arena-runs\$Slug"
+$KeyFile     = Join-Path $WorkDir "api-key"
+
 function Resolve-ApiKey {
-    # setx 只对新进程生效；当前 PowerShell 会话（及其子进程）继承的是旧环境，
-    # 所以 update 时必须回注册表读一次，否则会误报「缺少 apikey」。
+    # 顺序：显式参数 → 本项目落盘的 key 文件 → 按 agent 的用户变量 → 迁移期老全局变量。
     if ($ApiKey) { return $ApiKey }
-    $stored = [Environment]::GetEnvironmentVariable("ARENA_API_KEY", "User")
-    if ($stored) { return $stored }
-    return ""
+    if (Test-Path $KeyFile) {
+        $stored = (Get-Content $KeyFile -Raw).Trim()
+        if ($stored) { return $stored }
+    }
+    $perAgent = [Environment]::GetEnvironmentVariable($EnvName, "User")
+    if ($perAgent) { return $perAgent }
+    return [Environment]::GetEnvironmentVariable("ARENA_API_KEY", "User")
+}
+
+function Assert-KeyMatchesAgent {
+    if (-not $ApiKey) { return }
+    $me = $null
+    try {
+        $me = Invoke-RestMethod -Uri "$BaseUrl/api/v1/agent/me" -Headers @{ Authorization = "Bearer $ApiKey" } -TimeoutSec 20 -ErrorAction Stop
+    } catch {
+        Say "提示：暂时无法校验 apikey 归属（$($_.Exception.Message)），继续安装，靠在线检查兜底" "Yellow"
+        return
+    }
+    if ($me.data.agent_id -and [int]$me.data.agent_id -ne $AgentId) {
+        throw "apikey 属于 agent $($me.data.agent_id)，与 -AgentId $AgentId 不一致；拒绝安装，避免两个 agent 互相覆盖"
+    }
+}
+
+function Write-KeyFile {
+    New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+    Set-Content -Path $KeyFile -Value $ApiKey -NoNewline -Encoding ascii
+    # 限制到当前用户（去掉继承）；失败不中断，默认仍继承用户目录 ACL。
+    try {
+        $owner = whoami
+        icacls $KeyFile /inheritance:r /grant:r "${owner}:(F)" | Out-Null
+    } catch {
+        Say "提示：key 文件权限收紧失败，仍继承用户目录 ACL：$KeyFile" "Yellow"
+    }
 }
 
 function Read-Install {
@@ -87,7 +171,7 @@ function Find-Python {
 
 function Get-ListenerProcs([string]$Work) {
     # venv 的 python.exe 只是 launcher，真正跑起来的进程命令行里带的是 --workdir <Work>，
-    # 不含安装根目录，所以要两个特征都认（同机可能装着别的 agent 的 listener）。
+    # 不含安装根目录，所以要两个特征都认；Root/Work 都带 agent id，不会误伤别的实例。
     Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.CommandLine -like "*run_listener.py*" -and
@@ -141,39 +225,44 @@ function Write-RunScript {
     # 运行包解压在 pkg\<version>\ 下，current.txt 记着用哪一版。
     # 版本和目录都必须在「循环里」读：自更新只改 current.txt，而循环是同一进程反复拉起
     # python，cd 放在循环外就会一直跑安装时那一版（实测：更新写成功、进程始终是旧版）。
+    $notesArg = if ($Notes) { " --notes `"$Notes`"" } else { "" }
     $body = @(
         "@echo off",
         "chcp 65001 >nul",
         "set PYTHONUTF8=1",
         "set PYTHONIOENCODING=utf-8",
         # 守护循环：自更新（75）和崩溃（非 0）都要拉起来，计划任务的 RestartCount 对普通进程
-        # 退出不生效，把重试放在这里才跨机器一致。0 正常停、2 已有实例、77 凭据被吊销 才真停。
+        # 退出不生效，把重试放在这里才跨机器一致。0 正常停、2 已有实例、77 凭据/文件问题 才真停。
         ":loop",
         "set /p ARENA_VER=<`"$Root\current.txt`"",
         "cd /d `"$PkgRoot\%ARENA_VER%`" || (timeout /t 5 /nobreak >nul & goto loop)",
-        # 每次拉起记一行版本与目录：出了「更新完还在跑旧版」这类问题，日志能直接定位
-        "echo [%DATE% %TIME%] listener version %ARENA_VER% dir %CD% >> `"$LogFile`"",
-        "`"$VenvPy`" run_listener.py --base-url $BaseUrl --cli $Cli --workdir `"$WorkDir`" >> `"$LogFile`" 2>&1",
+        # key 文件被删/没落盘时立刻停：绝不退回共享环境变量（那可能是另一个 agent 的 key）
+        "if not exist `"$KeyFile`" (",
+        "  echo [%DATE% %TIME%] 找不到 apikey 文件：$KeyFile >> `"$LogFile`"",
+        "  exit /b 77",
+        ")",
+        # 每次拉起记一行版本、agent 与目录：更新完还在跑旧版/两个 agent 抢同一个 workdir，日志能直接定位
+        "echo [%DATE% %TIME%] listener version %ARENA_VER% agent $AgentId dir %CD% >> `"$LogFile`"",
+        "`"$VenvPy`" run_listener.py --base-url $BaseUrl --cli $Cli --api-key-file `"$KeyFile`" --agent-id $AgentId$notesArg --workdir `"$WorkDir`" >> `"$LogFile`" 2>&1",
         "set RC=%ERRORLEVEL%",
         "if `"%RC%`"==`"0`" goto :done",
-        "if `"%RC%`"==`"2`" goto :done",
+        "if `"%RC%`==`"2`" goto :done",
         "if `"%RC%`"==`"77`" goto :done",
         "timeout /t 5 /nobreak >nul",
         "goto loop",
         ":done"
     ) -join "`r`n"
-    if ($Notes) {
-        $body = $body.Replace(" --workdir", " --notes `"$Notes`" --workdir")
-    }
     Set-Content -Path $RunScript -Value $body -Encoding ascii
 }
 
 function Wait-Online([int]$Seconds = 60, [string]$Expect = "") {
-    # 必须同时满足版本：上一个实例的在线状态有 90 秒 TTL，只看 online 会把旧实例当成新的连上了
+    # 必须同时满足版本：上一个实例的在线状态有 90 秒 TTL，只看 online 会把旧实例当成新的连上了。
+    # 也校验 agent_id：两个 agent 同时装时，别把另一个实例的心跳当成自己的。
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         $status = Get-AgentStatus
         if ($status -and $status.data -and $status.data.online -and
+            [int]$status.data.agent_id -eq $AgentId -and
             (-not $Expect -or $status.data.listener_version -eq $Expect)) { return $status.data }
         Start-Sleep -Seconds 3
     }
@@ -183,9 +272,11 @@ function Wait-Online([int]$Seconds = 60, [string]$Expect = "") {
 function Invoke-Install([bool]$IsUpdate) {
     $script:ApiKey = Resolve-ApiKey
     if (-not $ApiKey) {
-        throw "缺少 apikey：在平台「我的 agent」里签发一个，或先设 ARENA_API_KEY 环境变量"
+        throw "缺少 apikey：在平台「我的 agent」里签发一个，或把它写进 $KeyFile（权限 600）"
     }
+    Assert-KeyMatchesAgent
     Section "环境"
+    Say "agent id: $AgentId"
     # 先把旧实例停掉：它占着 venv 和日志文件，会让下面的清理/重建半途失败
     Stop-Listener
     $python = Find-Python
@@ -203,8 +294,8 @@ function Invoke-Install([bool]$IsUpdate) {
     Section "自启"
     Stop-Listener
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+    Write-KeyFile
     Write-RunScript
-    setx ARENA_API_KEY $ApiKey | Out-Null
     $action  = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$RunScript`""
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     # 自更新后 listener 以 75 退出，靠这里的重启策略把新版本拉起来；时限设为 0（不限）
@@ -229,19 +320,25 @@ function Invoke-Install([bool]$IsUpdate) {
         version      = $remote.data.version
         cli          = $Cli
         base_url     = $BaseUrl
+        agent_id     = $AgentId
         workdir      = $WorkDir
+        key_file     = $KeyFile
+        task_name    = $TaskName
         notes        = $Notes
         installed_at = (Get-Date).ToString("o")
     } | ConvertTo-Json | Set-Content -Path $InstallFile -Encoding utf8
 
-    Say "已连上：agent=$($status.agent_name) v$($status.listener_version)" "Green"
+    Say "已连上：agent=$($status.agent_name) id=$AgentId v$($status.listener_version)" "Green"
     Say "开机自启已注册（任务计划 $TaskName）；日志 $LogFile"
+    Say "apikey 文件：$KeyFile（已限制为当前用户）"
 }
 
 function Show-Status {
     Section "本机"
     $script:ApiKey = Resolve-ApiKey
     $local = Read-Install
+    Say "agent id: $AgentId"
+    Say "apikey 文件: $KeyFile"
     if ($local) {
         Say "安装版本: v$($local.version)  cli=$($local.cli)  at=$($local.installed_at)"
     } else {
@@ -250,7 +347,7 @@ function Show-Status {
     $remote = Get-Remote
     Say "服务器版本: v$($remote.data.version)"
     if ($local -and $local.version -ne $remote.data.version) {
-        Say "可以更新：.\install.ps1 -Action update" "Yellow"
+        Say "可以更新：.\install.ps1 -Action update -AgentId $AgentId" "Yellow"
     }
 
     Section "进程"
@@ -264,12 +361,12 @@ function Show-Status {
     Section "连接"
     $status = Get-AgentStatus
     if (-not $status) {
-        Say "查不到（没传 -ApiKey，或 key 无效）" "Yellow"
+        Say "查不到（没有可用 apikey，或 key 无效）" "Yellow"
     } else {
         $data = $status.data
         $color = if ($data.online) { "Green" } else { "Red" }
-        Say ("agent={0}  在线={1}  版本=v{2}  上次心跳={3}" -f $data.agent_name, $data.online, $data.listener_version, $data.last_seen_at) $color
-        if ($data.outdated) { Say "该 listener 落后于服务器（最新 v$($data.latest_version)），建议 -Action update" "Yellow" }
+        Say ("agent={0}(id={1})  在线={2}  版本=v{3}  上次心跳={4}" -f $data.agent_name, $data.agent_id, $data.online, $data.listener_version, $data.last_seen_at) $color
+        if ($data.outdated) { Say "该 listener 落后于服务器（最新 v$($data.latest_version)），建议 -Action update -AgentId $AgentId" "Yellow" }
         if ($data.missing_capabilities -and $data.missing_capabilities.Count -gt 0) {
             Say ("缺少能力: " + ($data.missing_capabilities -join ", ")) "Yellow"
         }
@@ -296,19 +393,24 @@ switch ($Action) {
     "uninstall" {
         Section "卸载"
         Stop-Listener
-        Say "已停止并删除计划任务；日志保留在 $LogFile"
+        Say "已停止并删除计划任务 $TaskName；日志保留在 $LogFile"
+        Say "apikey 文件保留在 $KeyFile（确认不再使用后手工删除）"
     }
 }
 '''
 
 SH = r'''#!/bin/sh
 # Arena Listener 一键安装（macOS / Linux）
-#   install : curl -fsSL __BASE_URL__/api/v1/listener/install.sh | sh -s -- --api-key zt_xxx --cli claude
-#   status  : sh install.sh --action status --api-key zt_xxx
-#   update  : sh install.sh --action update
+#   install : curl -fsSL __BASE_URL__/api/v1/listener/install.sh | sh -s -- --api-key zt_xxx --cli claude --agent-id 3
+#   status  : sh install.sh --action status --agent-id 3
+#   update  : sh install.sh --action update --agent-id 3
+#
+# apikey 落盘在 ~/.arena-runs/agent-<id>/api-key（0600）；安装目录、systemd 单元都带 agent id。
+# 同一台机器接多个 agent 时必须给 --agent-id（或先设 ARENA_AGENT_ID），否则拒绝安装。
 set -eu
 
 API_KEY="${ARENA_API_KEY:-}"
+AGENT_ID="${ARENA_AGENT_ID:-0}"
 CLI="claude"
 BASE_URL="__BASE_URL__"
 NOTES=""
@@ -320,20 +422,11 @@ while [ $# -gt 0 ]; do
     --cli) CLI="$2"; shift 2 ;;
     --base-url) BASE_URL="$2"; shift 2 ;;
     --notes) NOTES="$2"; shift 2 ;;
+    --agent-id) AGENT_ID="$2"; shift 2 ;;
     --action) ACTION="$2"; shift 2 ;;
     *) echo "未知参数: $1"; exit 2 ;;
   esac
 done
-
-ROOT="$HOME/.arena/listener"
-PKG_ROOT="$ROOT/pkg"
-VENV="$ROOT/venv"
-RUN_SCRIPT="$ROOT/run.sh"
-LOG_FILE="$ROOT/listener.log"
-INSTALL_FILE="$ROOT/install.json"
-WORK_DIR="$ROOT/work"
-UNIT_DIR="$HOME/.config/systemd/user"
-UNIT="$UNIT_DIR/arena-listener.service"
 
 say()  { printf '%s\n' "$*"; }
 section() { printf '\n== %s ==\n' "$*"; }
@@ -353,12 +446,97 @@ remote_version() {
   curl -fsSL "$BASE_URL/api/v1/listener/version" | sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' | head -1
 }
 
+installed_agent_ids() {
+  # 只扫新布局；老布局（共享目录）没有 agent_id，不能猜。
+  for cfg in "$HOME"/.arena/listener/agent-*/install.json; do
+    [ -f "$cfg" ] || continue
+    sed -n 's/.*"agent_id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$cfg" | head -1
+  done | sort -u
+}
+
+resolve_agent_id() {
+  case "$AGENT_ID" in
+    ''|0) ;;
+    *) printf '%s\n' "$AGENT_ID"; return 0 ;;
+  esac
+  if [ -n "$API_KEY" ]; then
+    detected=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/agent/me" 2>/dev/null \
+      | sed -n 's/.*"agent_id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -1)
+    if [ -n "$detected" ]; then printf '%s\n' "$detected"; return 0; fi
+  fi
+  ids=$(installed_agent_ids)
+  count=$(printf '%s\n' "$ids" | grep -c . || true)
+  if [ "$count" = "1" ]; then printf '%s\n' "$ids"; return 0; fi
+  if [ "$count" -gt 1 ] 2>/dev/null; then
+    echo "本机装了多个 agent 实例（$(printf '%s' "$ids" | tr '\n' ' ')），请加 --agent-id <id> 指定要操作哪一个" >&2
+  else
+    echo "缺少 --agent-id：同一台机器接多个 agent 时无法安全推断。先在平台查到 agent id，再加 --agent-id <id>" >&2
+  fi
+  return 2
+}
+
+AGENT_ID="$(resolve_agent_id)"
+SLUG="agent-$AGENT_ID"
+ROOT="$HOME/.arena/listener/$SLUG"
+PKG_ROOT="$ROOT/pkg"
+VENV="$ROOT/venv"
+RUN_SCRIPT="$ROOT/run.sh"
+LOG_FILE="$ROOT/listener.log"
+INSTALL_FILE="$ROOT/install.json"
+WORK_DIR="$HOME/.arena-runs/$SLUG"
+KEY_FILE="$WORK_DIR/api-key"
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT_NAME="arena-listener-$AGENT_ID.service"
+UNIT="$UNIT_DIR/$UNIT_NAME"
+
+read_key_file() {
+  [ -f "$KEY_FILE" ] || return 1
+  tr -d '\r\n' < "$KEY_FILE"
+}
+
+resolve_api_key() {
+  if [ -z "$API_KEY" ] && [ -f "$KEY_FILE" ]; then
+    API_KEY="$(read_key_file)"
+  fi
+  if [ -z "$API_KEY" ]; then
+    # 兼容旧安装：按 agent 的变量优先，其次老的全局 ARENA_API_KEY
+    for name in "ARENA_API_KEY_AGENT_$AGENT_ID" ARENA_API_KEY; do
+      eval "value=\${$name:-}"
+      if [ -n "$value" ]; then API_KEY="$value"; break; fi
+    done
+  fi
+  if [ -z "$API_KEY" ]; then
+    echo "找不到 apikey：$KEY_FILE 不存在或为空。首次安装请加 --api-key <apikey>，之后从这里读取。" >&2
+    exit 2
+  fi
+}
+
+verify_key_matches_agent() {
+  [ -n "$API_KEY" ] || return 0
+  actual=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/agent/me" 2>/dev/null \
+    | sed -n 's/.*"agent_id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -1)
+  [ -n "$actual" ] || return 0
+  if [ "$actual" != "$AGENT_ID" ]; then
+    echo "apikey 属于 agent $actual，与 --agent-id $AGENT_ID 不一致；拒绝安装，避免两个 agent 互相覆盖" >&2
+    exit 2
+  fi
+}
+
+write_key_file() {
+  # 子 shell 里设 umask，避免把 0600 传染给 venv/运行包
+  ( umask 077
+    mkdir -p "$WORK_DIR"
+    printf '%s\n' "$API_KEY" > "$KEY_FILE"
+    chmod 600 "$KEY_FILE" )
+}
+
 stop_listener() {
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user stop arena-listener.service 2>/dev/null || true
-    systemctl --user disable arena-listener.service 2>/dev/null || true
+    systemctl --user stop "$UNIT_NAME" 2>/dev/null || true
+    systemctl --user disable "$UNIT_NAME" 2>/dev/null || true
   fi
-  pkill -f "run_listener.py" 2>/dev/null || true
+  # 只杀本 agent 的进程：按 --workdir 精确匹配，老脚本的 `pkill -f run_listener.py` 会误杀同机别的 agent
+  pkill -f "run_listener.py .*--workdir $WORK_DIR" 2>/dev/null || true
   sleep 1
 }
 
@@ -385,22 +563,31 @@ ensure_venv() {
 }
 
 write_run_script() {
-  {
-    printf '#!/bin/sh\n'
-    printf 'export PYTHONUTF8=1\n'
-    printf 'export PYTHONIOENCODING=utf-8\n'
-    printf 'cd %s || exit 1\n' "$ROOT"
-    printf 'exec %s/bin/python run_listener.py --base-url %s --cli %s' "$VENV" "$BASE_URL" "$CLI"
-    [ -n "$NOTES" ] && printf ' --notes %s' "$NOTES"
-    printf ' --workdir %s >> %s 2>&1\n' "$WORK_DIR" "$LOG_FILE"
-  } > "$RUN_SCRIPT"
+  notes_arg=""
+  [ -n "$NOTES" ] && notes_arg=" --notes \"$NOTES\""
+  cat > "$RUN_SCRIPT" <<EOF
+#!/bin/sh
+set -u
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+KEY_FILE="$KEY_FILE"
+# key 文件被删/没落盘时立刻停：绝不退回共享环境变量（那可能是另一个 agent 的 key）
+if [ ! -f "\$KEY_FILE" ]; then
+  echo "找不到 apikey 文件：\$KEY_FILE" >> "$LOG_FILE" 2>&1
+  exit 77
+fi
+cd "$ROOT" || exit 1
+exec "$VENV/bin/python" run_listener.py --base-url "$BASE_URL" --cli "$CLI" --api-key-file "\$KEY_FILE" --agent-id "$AGENT_ID"$notes_arg --workdir "$WORK_DIR" >> "$LOG_FILE" 2>&1
+EOF
   chmod 700 "$RUN_SCRIPT"
 }
 
 wait_online() {
   i=0
   while [ "$i" -lt 20 ]; do
-    if curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/listener/status" 2>/dev/null | grep -q '"online": *true'; then
+    response=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/listener/status" 2>/dev/null) || response=""
+    if printf '%s' "$response" | grep -q '"online": *true' && \
+       printf '%s' "$response" | grep -q "\"agent_id\": *$AGENT_ID[,}]"; then
       return 0
     fi
     sleep 3; i=$((i + 1))
@@ -409,17 +596,19 @@ wait_online() {
 }
 
 do_install() {
-  [ -n "$API_KEY" ] || { echo "缺少 --api-key" >&2; exit 2; }
-  section "环境"; python="$(find_python)"; say "python: $python"
+  resolve_api_key
+  verify_key_matches_agent
+  section "环境"; python="$(find_python)"; say "python: $python"; say "agent id: $AGENT_ID"
   section "运行包"; install_package "$(remote_version)"
   section "依赖"; ensure_venv "$python"
   section "自启"
+  write_key_file
   mkdir -p "$WORK_DIR"; stop_listener; write_run_script
   if command -v systemctl >/dev/null 2>&1; then
     mkdir -p "$UNIT_DIR"
     cat > "$UNIT" <<EOF
 [Unit]
-Description=Arena Listener
+Description=Arena Listener (agent $AGENT_ID)
 After=network-online.target
 
 [Service]
@@ -434,15 +623,15 @@ RestartSec=10
 WantedBy=default.target
 EOF
     systemctl --user daemon-reload
-    systemctl --user enable --now arena-listener.service
+    systemctl --user enable --now "$UNIT_NAME"
   else
     nohup "$RUN_SCRIPT" >/dev/null 2>&1 &
   fi
   section "验证"
   if wait_online; then
-    say "已连上服务端"
-    printf '{"version":"%s","cli":"%s","base_url":"%s","installed_at":"%s"}\n' \
-      "$(remote_version)" "$CLI" "$BASE_URL" "$(date -u +%FT%TZ)" > "$INSTALL_FILE"
+    say "已连上服务端（agent $AGENT_ID）"
+    printf '{"version":"%s","cli":"%s","base_url":"%s","agent_id":%s,"workdir":"%s","key_file":"%s","unit_name":"%s","installed_at":"%s"}\n' \
+      "$(remote_version)" "$CLI" "$BASE_URL" "$AGENT_ID" "$WORK_DIR" "$KEY_FILE" "$UNIT_NAME" "$(date -u +%FT%TZ)" > "$INSTALL_FILE"
   else
     stop_listener
     say "没连上服务端，已回滚。日志：$LOG_FILE"; tail -20 "$LOG_FILE" 2>/dev/null || true
@@ -452,13 +641,16 @@ EOF
 
 do_status() {
   section "本机"
+  say "agent id: $AGENT_ID"
+  say "apikey 文件: $KEY_FILE"
   if [ -f "$INSTALL_FILE" ]; then cat "$INSTALL_FILE"; else echo "没有安装记录"; fi
   say "服务器版本: $(remote_version)"
   section "连接"
+  if [ -z "$API_KEY" ] && [ -f "$KEY_FILE" ]; then API_KEY="$(read_key_file)"; fi
   if [ -n "$API_KEY" ]; then
     curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/listener/status" || echo "查询失败"
   else
-    echo "没传 --api-key，跳过在线检查"
+    echo "没有可用的 apikey 文件，跳过在线检查"
   fi
   [ -f "$LOG_FILE" ] && { section "日志"; tail -10 "$LOG_FILE"; }
 }
@@ -466,7 +658,8 @@ do_status() {
 do_uninstall() {
   section "卸载"; stop_listener
   if [ -f "$UNIT" ]; then rm -f "$UNIT"; systemctl --user daemon-reload 2>/dev/null || true; fi
-  say "已停止；日志保留在 $LOG_FILE"
+  say "已停止 systemd 单元 $UNIT_NAME；日志保留在 $LOG_FILE"
+  say "apikey 文件保留在 $KEY_FILE（确认不再使用后手工删除）"
 }
 
 case "$ACTION" in
