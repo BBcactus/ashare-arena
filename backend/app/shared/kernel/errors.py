@@ -75,3 +75,13 @@ class DataUnavailable(DomainError):
 
     code = "data_unavailable"
     http_status = 503
+
+
+class LocalDataMissing(DataUnavailable):
+    """本地库没有这天的数据（已定格、应由采集任务补齐），不是上游故障。
+
+    是 `DataUnavailable` 的子类：上层照旧转 `gap`；但**不要**拿它去触发「换备用源」的降级路径——
+    换源也补不出已经定格的历史，只会把「库里缺一天」伪装成「上游可用」。
+    """
+
+    code = "local_data_missing"

@@ -1520,3 +1520,17 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **测试**：`backend/tests/test_daily_tables_sync.py` 12 条 —— 每张表「mock 一条 → 写一次 → 再跑一次行数不变」、非交易日/上游日期不对时 gap 不落库、部分失败时不写 0、三处 `CancelledError` 继续抛、`pool-flow` 交集为空时不写空行、`share_pct` 在板块资金流缺失时留空、以及「新任务确实挂在调度器 + 端点注册表上」。
 - 门禁：`pytest -q` → 1716 passed / 11 skipped；`ruff check app tests` → All checks passed；`alembic heads` → `20261210_sprint_pool (head)`（单头）；`check_docs.py` → 0 error / 0 warning。**无迁移**（四张表已在 `20261119_e4764879e186` 建好）。
 - 剩余风险 / 待决：①`pool_flow` 历史行（≤11-19）由已删除的 `scripts/import_from_longtou.py` 写入，口径无法追溯，新行与旧行可能不同口径且无法验证（本机无库、docker 未起）；②`share_pct`/`zt_main_net` 全仓无读路径，这张表的价值待确认；③`market_intraday` 无保留期清理（每 3 分钟一行 × 全历史）；④`margin_north_daily` 的北向两列永久为空，建议瘦身（见 roadmap #7）。
+
+### ✅ 已落地：行情读路径改 DB-first + 定格后不回源（item 117）（2026-11-23）
+
+- 动机（owner）：「前端行情页，采集过后直接从数据库取，根本不需要重新采集……股票数据基本是盘后就固定数据了，没必要每次打开页面都重新拉数据」。
+- **审计结论**（36 个 market GET 逐个过）：已有落库生产者且当天定格的读库，只有三处仍「库里有表却现场打上游」，另三处是真没数据可读。改前 `LockedFirstSnapshot` / `LockedFirstKline` / `LockedFirstQuote` 在「交易时段内 / 当日日线未入库」时**库空会回退上游**——在 3 秒轮询下等价于持续重试上游，这正是 owner 说的问题。
+- **新增读路径封装**：`backend/app/marketdata/infrastructure/db_first.py` 的 `locked_first(*, locked, label, read_db, read_live, fallback_when_empty=False)`——未定格走实时；定格 + 库空 + 不允许兜底 → warning 日志后抛 `LocalDataMissing`（上层照旧转 `gap`）；`fallback_when_empty=True` 仅用于「本库结构上不覆盖该数据」的两处（见下）。**判定口径不再各路由手写**。`backend/app/shared/kernel/errors.py` 新增 `LocalDataMissing(DataUnavailable, code="local_data_missing")`，语义是「本地缺，不是上游故障」——不要拿它触发换源。
+- **改为只读库（库空报缺口）**：①`/market/zt-reasons` → `LockedFirstZtReasons` 读 `zt_reason`（15:06 定格的同花顺涨停揭秘，此前表存在但没读）；②`/market/sector/{code}/flow-history` → 新增 `DbSnapshotAdapter.get_sector_flow_history` 读 `sector_flow_daily`（15:40 采集，此前每次请求打东财 `fflow/daykline`）；③池子/龙虎榜全套（`LockedFirstSnapshot` 七个方法）定格后库空**不再回源**。
+- **保留实时 + 代码里写了理由**：`/market/depth`（五档只有实时源，东财不返回五档）、`/market/minute`（当日分时）、`/market/quote`·`/quotes`（`kline_daily` 当日截面不齐，回源是唯一能给出今日价格的路）、`/market/ranking`（当日全市场截面同样依赖序贯回补，约 1.5 小时才齐）、`/market/sector/{code}/members`（`sector_member` 只有 code/board_name/weight，没有价/涨跌/额/换手，且成分是当前状态）。四处都写了 docstring 说明「为什么这里必须实时」。
+- **板块资金流不再降级新浪**：`GetSectorFlow.execute` 单独 `except LocalDataMissing` → 直接 gap；新浪源补不出当天主力净流入，换源只会把「库缺一天」伪装成可用（`DataUnavailable` 时的既有兜底不变）。
+- **前端**：新增 `frontend/src/lib/market-clock.ts` 的 `useMarketLive()`（基于 `lib/time.ts` 新增的 `isMarketLive`，交易日 09:15–15:05，北京时区，节假日不认——多轮询几小时但后端读库不出错），24 个行情查询的 `refetchInterval` 改成 `live ? N : false`；盘后打开页面只读一次库，不再是 3 秒一次。news / candidates 保留 60s（资讯是持续流）。
+- **契约**：`/market/sector/{code}/flow-history` 的 `fact.points[]` 增 `source`（`db`/`eastmoney`），`as_of` 读库时改为最后一根日线的 15:00；库空文案统一改成面向用户（去掉 `sync_marketdata --what …` 这类运维命令）。写进 `docs/standards/api-contract.md` §3.18。
+- **测试**：新增 `backend/tests/test_db_first_read_path.py`（14 条：`locked_first` 三分支、七个池子方法定格后 live 零调用、涨停原因、资金流历史的 `as_of`/`evidence`/`source`、新浪不兜底）；`test_historical_pool_read.py` 与 `test_data_quality_fixes.py` 两个「库空回退上游」用例按新契约改写为「库空报缺口且 live 零调用」（是契约变更，不是放宽断言）。
+- 门禁（本片分支）：`pytest -q` → **1857 passed, 20 skipped, 1 warning**；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261124_playbook_owner`（**无迁移**）；`scripts/check_docs.py` → 0 error / 0 warning；前端 `tsc -b` 通过、`vite build` 成功（chunk > 500kB 为既有提示）、`node scripts/lint-time-usage.mjs` → 0 error / 11 warn（既有）。
+- 剩余风险：①`/ranking` 与当日行情仍走上游（缺口 #8/#10，见 `docs/roadmap.md`），拥挤时会在页面上直接体现为东财报错；②`/sector/{code}/members` 仍上游（缺口 #9）；③前端只在「进入交易时段/离开交易时段」时切换轮询，页面长时间开着且跨过 15:05 时最后一帧可能是 15:04 的数据，靠切页或重新聚焦刷新（未做收尾刷新，属小概率）。

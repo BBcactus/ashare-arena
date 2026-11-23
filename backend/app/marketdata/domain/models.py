@@ -596,7 +596,7 @@ class SectorMember:
 
 @dataclass(frozen=True, slots=True)
 class SectorFlowPoint:
-    """板块资金流历史（fflow/daykline）。"""
+    """板块资金流历史（fflow/daykline）。`source="db"` 表示来自 `sector_flow_daily`。"""
 
     trade_date: date
     main_net: AMOUNT
@@ -607,6 +607,7 @@ class SectorFlowPoint:
     super_net: AMOUNT
     close: PRICE
     change_pct: RATIO
+    source: str = "eastmoney"
 
     def to_payload(self) -> dict:
         return {
@@ -619,6 +620,7 @@ class SectorFlowPoint:
             "super_net": str(self.super_net),
             "close": _pt(self.close),
             "change_pct": str(self.change_pct),
+            "source": self.source,
         }
 
 

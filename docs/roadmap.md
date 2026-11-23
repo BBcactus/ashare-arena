@@ -2,7 +2,7 @@
 title: 路线图与缺口
 aliases: [Roadmap, 路线图]
 status: living
-updated: 2026-11-22
+updated: 2026-11-23
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -78,6 +78,9 @@ code_anchor: []
 | 5 | **news_get 恒空** | ✅ 已落地（2026-11-22）：新增 `news-collect` 周期任务（默认 20 分钟，`NEWS_ENABLED` 可关），`app/marketdata/application/collect_news.py` 去重后 `ON CONFLICT (id) DO NOTHING` 落 `news`，`news_get` 不再恒空。✅ **三源聚合**（2026-11-22）：`app/marketdata/infrastructure/news_source.py` 增 `ClsNewsAdapter`（财联社电报，题材 `subjects` 过滤栏目名）与 `WscnNewsAdapter`（华尔街见闻全球，sectors 常空是预期），与 `ThsNewsAdapter` 三源 `asyncio.gather` 并发拉取、单源失败记 `news:fetch_failed:<source>:<异常名>` 不拖垮其余；读路径 `GetNews.merge_same_title` 按 `re.sub(r"\s+","",title)[:40]` 同题归并（主源 cls>wscn>ths），先取 `limit×10` 候选再归并再截断，库内原始记录保留。**边界**：仍只取各源首页 ≤50 条、不做情感分析；`news` 表无保留期清理 | 完成（情感分析/保留期清理待做） |
 | 6 | **竞价榜 / 资讯停在最后一次导入** | ✅ 已落地（2026-11-22）：`auction-snapshot` 每日任务（09:25:05，`AUCTION_ENABLED` 可关）在 09:25–09:31 窗口 + 交易日内跑一次，`app/marketdata/infrastructure/auction_source.py` 的 `EastmoneyAuctionAdapter` 滚东财全市场 clist，`collect_auction.py` 去重后 `ON CONFLICT (code, trade_date) DO UPDATE` 落 `auction_daily`；资讯侧见 #5（三源并发采集，任一源失败不影响其余）。**边界**：`match_ratio`（竞价额/昨日成交额）留空（历史额拿不到，查询时现算）；上游不稳定时整轮记 gap 不崩 | 完成（上游稳定性待观察） |
 | 7 | **四张表没有日更生产者** | ✅ 已落地（2026-11-23，item 115）：`market_intraday` / `pool_flow` / `margin_north_daily` / `overseas_kline` 此前只有 11-19 的一次性 bootstrap 写入、无任务续写。现分别挂到 `intraday-snapshot`（连续竞价每 3 分钟）/ `pool-flow`（16:15，聚合当日已落库的池子×成分×资金流）/ `margin`（16:30，东财 `RPTA_RZRQ_LSHJ` 最新一行）/ `overseas`（16:20，9 条外盘指数 520 根），全部按主键幂等 + 非交易日不跑（调度器交易日守卫）+ 失败落 `task_run` error 且 `CancelledError` 继续抛。**仍缺**：`margin_north_daily` 的北向两列与两融标的数上游不提供（实测 `NET_DEAL_AMT`/`QUOTA_BALANCE` 恒 null）→ 表可能该瘦身；`market_intraday` 没有保留期清理（每 3 分钟一行，一天 ~80 行 × 全历史）；`pool_flow` 历史行（≤11-19）口径无法追溯（源脚本已删除），列内 `share_pct` 无读路径 | 完成（北向瘦身/保留期另议） |
+| 8 | **当日 `kline_daily` 截面不齐** | 缺口（item 117 审计发现）：`kline-daily` 日任务 15:10 起跑、单班预算 900s（`KLINE_TASK_BUDGET_SECONDS`），全市场约 5900 只 × 0.9s ≈ 1.5 小时，一天只补得完约 1/6，跨日才续跑。后果：任何「当日全市场截面」都不能靠库——`/market/ranking` 因此**继续读上游**（DB-first 改造里唯一明确没做的接口）。修法二选一：把回补拆成多轮/多进程提高吞吐，或引入一份盘后一次性截面快照表；修完再谈排行读库 | 采集片（另排） |
+| 9 | **`sector_member` 只有 code/name/weight** | 缺口（item 117 审计发现）：`/market/sector/{code}/members` 需要价/涨跌幅/成交额/换手率，库里这张表一列都没有，而它是「当前状态」（成分会变），回填历史也没意义 → 该接口**继续读上游**东财。要么给它加行情列并纳入 16:00 采集，要么明确它就该实时 | 采集片（另排） |
+| 10 | **`securities` 无流通股本 → 换手率算不出** | 缺口（item 117 审计发现）：排行要的 `turnover_rate` 需要流通股本，`securities` 表没有该列，`kline_daily` 也没有换手率列 → 即便 #8 修好，排行读库仍缺一列。需在采集侧补流通股本（东财 f84/`RPT_F10`），并决定换手率是存量列还是读出时算 | 采集片（另排） |
 
 **其它已识别（未排期）**：后台 `/admin/{datasources,events,tasks,admins}` 仍占位（`config` 配置中心、`agents` 只读、`audit` 只读检索已做）；`analysis` 已落龙头候选池（切片 1，见 `changelog.md`），尚缺盘后定时打分与前端候选池页；`strategy` 已落 Role/Playbook 两张表 + 6 个 MCP 工具（切片 2，见 `changelog.md`），尚缺挂到 agent 的接线、风控按 `allowed_playbooks` 拒单、前端选择页与 Plan 状态机；**角色与打法都已改为用户私有 + private/public 可见性**（`role.user_id`/`role.visibility` 见迁移 `20261123_role_owner`，`playbook.user_id`/`playbook.visibility` 见 `20261124_playbook_owner`）：同一用户名下所有 agent 共用，他人 public 只读，`shared` 保留为与 `visibility` 同步的兼容列。
 

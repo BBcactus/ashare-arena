@@ -25,10 +25,13 @@ from app.marketdata.domain.models import (
     LhbSeat,
     Quote,
     SectorFlow,
+    SectorFlowPoint,
     SprintStock,
     ZbStock,
+    ZtReason,
     ZtStock,
 )
+from app.marketdata.infrastructure.db_first import locked_first
 from app.marketdata.infrastructure.models import (
     DtPool,
     IndexKline,
@@ -42,6 +45,9 @@ from app.marketdata.infrastructure.models import (
 )
 from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
+)
+from app.marketdata.infrastructure.models import (
+    ZtReason as ZtReasonRow,
 )
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import (
@@ -99,7 +105,7 @@ class DbSnapshotAdapter:
             raise DataUnavailable("读库需要显式交易日")
         rows = await self._pool(ZtPool, trade_date)
         if not rows:
-            raise DataUnavailable(f"本地库没有 {trade_date} 涨停池（先跑 sync_marketdata --what pools）")
+            raise DataUnavailable(f"本地库没有 {trade_date} 涨停池数据（每日 15:05 采集后可用）")
         return [
             ZtStock(
                 code=row.code,
@@ -130,7 +136,7 @@ class DbSnapshotAdapter:
             raise DataUnavailable("读库需要显式交易日")
         rows = await self._pool(ZbPool, trade_date)
         if not rows:
-            raise DataUnavailable(f"本地库没有 {trade_date} 炸板池")
+            raise DataUnavailable(f"本地库没有 {trade_date} 炸板池数据（每日 15:05 采集后可用）")
         return [
             ZbStock(
                 code=row.code,
@@ -154,7 +160,7 @@ class DbSnapshotAdapter:
             raise DataUnavailable("读库需要显式交易日")
         rows = await self._pool(DtPool, trade_date)
         if not rows:
-            raise DataUnavailable(f"本地库没有 {trade_date} 跌停池")
+            raise DataUnavailable(f"本地库没有 {trade_date} 跌停池数据（每日 15:05 采集后可用）")
         return [
             DtStock(
                 code=row.code,
@@ -187,7 +193,7 @@ class DbSnapshotAdapter:
                 )
             ).scalars().all()
         if not rows:
-            raise DataUnavailable(f"本地库没有 {trade_date} 强势股池")
+            raise DataUnavailable(f"本地库没有 {trade_date} 强势股池数据（每日 15:06 采集后可用）")
         return [
             SprintStock(
                 code=row.code,
@@ -214,7 +220,7 @@ class DbSnapshotAdapter:
                 await session.execute(select(LhbSeatRow).where(LhbSeatRow.trade_date == trade_date))
             ).scalars().all()
         if not records:
-            raise DataUnavailable(f"本地库没有 {trade_date} 龙虎榜（16:00 后跑 sync_marketdata --what lhb）")
+            raise DataUnavailable(f"本地库没有 {trade_date} 龙虎榜数据（每日 16:10 采集后可用）")
         # 同一天同一只票可能有多条上榜记录（不同 TRADE_ID），席位必须按 trade_id 归组，
         # 否则「买一/卖一」与机构/北向合计会把另一条榜单的席位混进来。
         by_trade: dict[tuple[str, str], dict[str, list[LhbSeat]]] = {}
@@ -275,7 +281,7 @@ class DbSnapshotAdapter:
             ).scalars().all()
         if not records:
             raise DataUnavailable(
-                f"本地库没有 {trade_date} 龙虎榜（16:00 后跑 sync_marketdata --what lhb）"
+                f"本地库没有 {trade_date} 龙虎榜数据（每日 16:10 采集后可用）"
             )
         merged: dict[str, DragonTiger] = {}
         for record in records:
@@ -378,6 +384,90 @@ class DbSnapshotAdapter:
         result.sort(key=lambda item: (item.net_inflow is None, -(item.net_inflow or 0)))
         return result
 
+    async def get_zt_reasons(self, trade_date: date) -> list[ZtReason]:
+        """涨停原因：15:06 采集落 `zt_reason`，盘后只读这里（同花顺源会随热度改口径）。"""
+        if trade_date is None:
+            raise DataUnavailable("读库需要显式交易日")
+        async with self._scope() as session:
+            rows = (
+                await session.execute(
+                    select(ZtReasonRow)
+                    .where(ZtReasonRow.trade_date == trade_date)
+                    .order_by(ZtReasonRow.code)
+                )
+            ).scalars().all()
+        if not rows:
+            raise DataUnavailable(
+                f"本地库没有 {trade_date} 涨停原因（每日 15:06 采集后可用）"
+            )
+        return [
+            ZtReason(
+                trade_date=trade_date,
+                code=row.code,
+                name=row.name or row.code,
+                reason=row.reason,
+                tags=tuple(row.tags or ()),
+                limit_up_type=row.limit_up_type,
+                high_days=row.high_days,
+                first_seal=row.first_seal,
+                as_of=_cn_at(trade_date, ZT_POOL_READY),
+                ingested_at=row.ingested_at,
+                source="db",
+            )
+            for row in rows
+        ]
+
+    async def get_sector_flow_history(
+        self, sector_code: str, days: int = 90
+    ) -> list[SectorFlowPoint]:
+        """板块资金流历史：15:40 采集落 `sector_flow_daily`，历史日是终值、只读库。
+
+        库里只存完整行；任一金额/价格列为 NULL 的行跳过（缺数据不当 0）。
+        """
+        board_code = sector_code.upper()
+        async with self._scope() as session:
+            rows = (
+                await session.execute(
+                    select(SectorFlowDaily)
+                    .where(SectorFlowDaily.board_code == board_code)
+                    .order_by(SectorFlowDaily.trade_date.desc())
+                    .limit(days)
+                )
+            ).scalars().all()
+        points: list[SectorFlowPoint] = []
+        for row in reversed(rows):  # 时间升序返回，与上游 daykline 一致
+            filled = (
+                row.main_net,
+                row.main_pct,
+                row.small_net,
+                row.mid_net,
+                row.big_net,
+                row.super_net,
+                row.close,
+                row.change_pct,
+            )
+            if any(value is None for value in filled):
+                continue
+            points.append(
+                SectorFlowPoint(
+                    trade_date=row.trade_date,
+                    main_net=row.main_net,
+                    main_pct=row.main_pct,
+                    small_net=row.small_net,
+                    mid_net=row.mid_net,
+                    big_net=row.big_net,
+                    super_net=row.super_net,
+                    close=row.close,
+                    change_pct=row.change_pct,
+                    source="db",
+                )
+            )
+        if not points:
+            raise DataUnavailable(
+                f"本地库没有 {board_code} 的板块资金流历史（每日 15:40 采集后可用）"
+            )
+        return points
+
 
 class DbKlineAdapter:
     """K 线库读：日线主存不复权原价，`adj_*` 是前复权派生列。"""
@@ -464,11 +554,12 @@ class DbKlineAdapter:
 
 
 class LockedFirstSnapshot:
-    """先看库、库里没有再打上游；盘后时段优先读库（避免无谓请求被限流）。
+    """定格后只读库（DB-first）：三池 15:05、龙虎榜 16:00、板块资金流 15:30。
 
-    三池的「锁定」是软优先：本地库没有该日数据（早于三池落库起点、或当天同步失败）时
-    回退上游——东财最多回溯 15 个交易日，更早的日期上游也会抛 `DataUnavailable`，
-    由用例层转成 gap，而不是在这里假装没有数据。
+    **库空不回源**（item 117，2026-11-23 owner 口径）：盘后上游能给的也是同一份终值，
+    缺的只是采集任务那一跑；行情页对同一接口 3–10 秒轮询一次，回源会变成持续重试。
+    库空就抛 `DataUnavailable`，由用例层转成 `gap`（前端空表 + 缺口说明），
+    等 `system` 的采集调度补齐。盘中（未定格）照旧走实时源——那时库里的还不是终值。
     """
 
     def __init__(self, db: DbSnapshotAdapter, live) -> None:
@@ -479,76 +570,107 @@ class LockedFirstSnapshot:
         return trade_date is not None and is_locked(trade_date, ready_at=ready_at)
 
     async def get_zt_pool(self, trade_date: date | None = None) -> list[ZtStock]:
-        if await self._locked(trade_date, ZT_POOL_READY):
-            try:
-                return await self._db.get_zt_pool(trade_date)
-            except DataUnavailable:
-                logger.info("%s 涨停池库内为空，回退实时源", trade_date)
-        return await self._live.get_zt_pool(trade_date)
+        return await locked_first(
+            locked=await self._locked(trade_date, ZT_POOL_READY),
+            label=f"{trade_date} 涨停池",
+            read_db=lambda: self._db.get_zt_pool(trade_date),
+            read_live=lambda: self._live.get_zt_pool(trade_date),
+        )
 
     async def get_zb_pool(self, trade_date: date | None = None) -> list[ZbStock]:
-        if await self._locked(trade_date, ZT_POOL_READY):
-            try:
-                return await self._db.get_zb_pool(trade_date)
-            except DataUnavailable:
-                logger.info("%s 炸板池库内为空，回退实时源", trade_date)
-        return await self._live.get_zb_pool(trade_date)
+        return await locked_first(
+            locked=await self._locked(trade_date, ZT_POOL_READY),
+            label=f"{trade_date} 炸板池",
+            read_db=lambda: self._db.get_zb_pool(trade_date),
+            read_live=lambda: self._live.get_zb_pool(trade_date),
+        )
 
     async def get_dt_pool(self, trade_date: date | None = None) -> list[DtStock]:
-        if await self._locked(trade_date, ZT_POOL_READY):
-            try:
-                return await self._db.get_dt_pool(trade_date)
-            except DataUnavailable:
-                logger.info("%s 跌停池库内为空，回退实时源", trade_date)
-        return await self._live.get_dt_pool(trade_date)
+        return await locked_first(
+            locked=await self._locked(trade_date, ZT_POOL_READY),
+            label=f"{trade_date} 跌停池",
+            read_db=lambda: self._db.get_dt_pool(trade_date),
+            read_live=lambda: self._live.get_dt_pool(trade_date),
+        )
 
     async def get_sprint_pool(self, trade_date: date | None = None) -> list[SprintStock]:
-        """强势股池：15:05 后读库（当日榜已定格），库内没有该日行再回退上游。"""
-        if await self._locked(trade_date, ZT_POOL_READY):
-            try:
-                return await self._db.get_sprint_pool(trade_date)
-            except DataUnavailable:
-                logger.info("%s 强势股池库内为空，回退实时源", trade_date)
-        return await self._live.get_sprint_pool()
+        return await locked_first(
+            locked=await self._locked(trade_date, ZT_POOL_READY),
+            label=f"{trade_date} 强势股池",
+            read_db=lambda: self._db.get_sprint_pool(trade_date),
+            read_live=lambda: self._live.get_sprint_pool(),
+        )
 
-    async def get_lhb_detail(self, trade_date: date | None = None, *, ready_at: time | None = None) -> list[LhbDetail]:
-        if await self._locked(trade_date, ready_at or time(16, 0)):
-            return await self._db.get_lhb_detail(trade_date)
-        return await self._live.get_lhb_detail(trade_date)
+    async def get_lhb_detail(
+        self, trade_date: date | None = None, *, ready_at: time | None = None
+    ) -> list[LhbDetail]:
+        return await locked_first(
+            locked=await self._locked(trade_date, ready_at or DRAGON_TIGER_READY),
+            label=f"{trade_date} 龙虎榜明细",
+            read_db=lambda: self._db.get_lhb_detail(trade_date),
+            read_live=lambda: self._live.get_lhb_detail(trade_date),
+        )
 
     async def get_dragon_tiger(self, trade_date: date | None = None) -> list[DragonTiger]:
-        """龙虎榜：16:00 后先读库，库内没有该日数据再回退上游（与三池同一套软优先语义）。"""
-        if await self._locked(trade_date, DRAGON_TIGER_READY):
-            try:
-                return await self._db.get_dragon_tiger(trade_date)
-            except DataUnavailable:
-                logger.info("%s 龙虎榜库内为空，回退实时源", trade_date)
-        return await self._live.get_dragon_tiger(trade_date)
+        return await locked_first(
+            locked=await self._locked(trade_date, DRAGON_TIGER_READY),
+            label=f"{trade_date} 龙虎榜",
+            read_db=lambda: self._db.get_dragon_tiger(trade_date),
+            read_live=lambda: self._live.get_dragon_tiger(trade_date),
+        )
 
     async def get_sector_flow(self, kind: str = "industry", **kwargs) -> list[SectorFlow]:
         # 板块资金流按「今天 15:30 之后」读库；盘中还是以实时接口为准
-        if is_locked(now_cn().date(), now=now_cn(), ready_at=KLINE_READY):
-            try:
-                return await self._db.get_sector_flow(kind)
-            except DataUnavailable:
-                pass
-        return await self._live.get_sector_flow(kind)
+        return await locked_first(
+            locked=is_locked(now_cn().date(), now=now_cn(), ready_at=KLINE_READY),
+            label=f"{kind} 板块资金流",
+            read_db=lambda: self._db.get_sector_flow(kind),
+            read_live=lambda: self._live.get_sector_flow(kind),
+        )
+
+
+class LockedFirstZtReasons:
+    """涨停原因：15:05 后只读库（同花顺当天口径 15:05 定格），盘中照旧走源。
+
+    与三池同一个理由：盘后回源拿不到更多信息，只会让涨停天梯/个股详情反复打同花顺。
+    """
+
+    def __init__(self, db: DbSnapshotAdapter, live) -> None:
+        self._db = db
+        self._live = live
+
+    async def get_zt_reasons(self, trade_date: date | None = None) -> list[ZtReason]:
+        locked = trade_date is not None and is_locked(trade_date, ready_at=ZT_POOL_READY)
+        return await locked_first(
+            locked=locked,
+            label=f"{trade_date} 涨停原因",
+            read_db=lambda: self._db.get_zt_reasons(trade_date),
+            read_live=lambda: self._live.get_zt_reasons(trade_date),
+        )
 
 
 class LockedFirstKline:
-    """日线/K 线：收盘后（15:30 起）优先读库；盘中仍走实时源，避免展示盘中的「半根」为终值。"""
+    """日线/K 线：收盘后（15:30 起）优先读库；盘中仍走实时源，避免展示盘中的「半根」为终值。
+
+    **这里保留库空回源**（item 117 里唯一例外的读路径，理由可查）：`kline_daily` 的当日截面
+    长期不齐——全市场 5900 只按 0.9s/只节流要 1.5 小时，日更任务单次预算只有 15 分钟
+    （`KLINE_TASK_BUDGET_SECONDS`），收盘后大半个市场当天这根日线还没进库。要是不回源，
+    盘后打开个股 K 线会大面积 404。等采集片把日更换成「盘后一次批量快照」后，
+    把 `fallback_when_empty` 改回 False 即可，配置点只在这一个类。
+    """
 
     def __init__(self, db: DbKlineAdapter, live) -> None:
         self._db = db
         self._live = live
 
     async def _call(self, name: str, *args, **kwargs):
-        if is_locked(now_cn().date(), ready_at=KLINE_READY):
-            try:
-                return await getattr(self._db, name)(*args, **kwargs)
-            except DataUnavailable:
-                logger.info("库内无 K 线数据，回退实时源：%s", name)
-        return await getattr(self._live, name)(*args, **kwargs)
+        return await locked_first(
+            locked=is_locked(now_cn().date(), ready_at=KLINE_READY),
+            label=f"K 线 {name}",
+            read_db=lambda: getattr(self._db, name)(*args, **kwargs),
+            read_live=lambda: getattr(self._live, name)(*args, **kwargs),
+            fallback_when_empty=True,
+        )
 
     async def get_kline_daily(self, code: str, count: int = 120, adjust: str = "qfq", *, period: str = "1d"):
         return await self._call("get_kline_daily", code, count, adjust, period=period)
@@ -641,30 +763,35 @@ class DbQuoteAdapter:
 
 
 class LockedFirstQuote:
-    """15:30 后先读库（当日日线已入库时），否则走实时源。"""
+    """15:30 后先读库（当日日线已入库时），否则走实时源。
+
+    与 K 线同一条理由保留回源：`DbQuoteAdapter` 要求「库内最新一根就是今天」，
+    而当日日线截面不齐（见 `LockedFirstKline`），所以盘后大部分票仍会回源；
+    周末/节假日也一样（库里最新是上个交易日）。逐只回源不放大成本，先保住价不缺口。
+    """
 
     def __init__(self, db: DbQuoteAdapter, live) -> None:
         self._db = db
         self._live = live
 
     async def get_quote(self, code: str):
-        from app.shared.kernel.errors import DataUnavailable
-
-        if is_locked(now_cn().date(), ready_at=KLINE_READY):
-            try:
-                return await self._db.get_quote(code)
-            except DataUnavailable:
-                pass
-        return await self._live.get_quote(code)
+        return await locked_first(
+            locked=is_locked(now_cn().date(), ready_at=KLINE_READY),
+            label="单只行情",
+            read_db=lambda: self._db.get_quote(code),
+            read_live=lambda: self._live.get_quote(code),
+            fallback_when_empty=True,
+        )
 
     async def get_quotes(self, codes: list[str]) -> dict[str, Quote]:
-        from app.shared.kernel.errors import DataUnavailable
-
+        # 批量不能「部分命中就用库」：持仓/账户页按返回的字典逐只取值，少一只就是少一行，
+        # 页面看起来像「这只没持仓」。所以要么整批齐、要么整批走实时源（一次批量请求）。
         if is_locked(now_cn().date(), ready_at=KLINE_READY):
             try:
                 quotes = await self._db.get_quotes(codes)
-                if len(quotes) == len(codes):
+                if len(quotes) == len(set(codes)):
                     return quotes
+                logger.info("批量行情库内只齐 %d/%d 只，整批回退实时源", len(quotes), len(set(codes)))
             except DataUnavailable:
                 pass
         return await self._live.get_quotes(codes)

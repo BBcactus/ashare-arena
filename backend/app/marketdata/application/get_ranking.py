@@ -16,6 +16,16 @@ _EVIDENCE = "东财 push2 clist/get（沪深京 A 股；涨跌幅/换手率 ÷10
 
 
 class GetRanking:
+    """排行仍读上游（item 117 审计结论，不是图省事）。
+
+    想读的库其实是有的（`kline_daily` 截面有涨跌幅/量额，alpha 索引只扫 5000 行），但两个硬缺口：
+    ①`kline_daily` 当日截面长期不齐——全市场 5900 只按 0.9s/只节流要 1.5 小时，日更任务单次预算只有
+    15 分钟（`KLINE_TASK_BUDGET_SECONDS`），当日只能补到约 1/6，用它排行会默默缺票；
+    ②换手率要流通股本，`securities` 里没有这一列。
+    两件事都属于采集片的活（盘后一次全市场 clist 快照 + 股本列），补齐后再切 DB-first。
+    在这里先只降轮询：前端收盘后不再 3 秒拉一次（见 `frontend/src/lib/queries.ts` 的 useMarketLive）。
+    """
+
     def __init__(self, port: RankingPort) -> None:
         self._port = port
 

@@ -1,14 +1,16 @@
-"""历史日期读库：15 天前的涨停池/天梯由本地库出数，库缺该日才回退上游（纯内存）。"""
+"""历史日期读库：15 天前的涨停池/天梯由本地库出数；库缺该日**不回源**，报缺口（纯内存）。"""
 from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
 
+import pytest
+
 from app.marketdata.application.get_snapshot import GetLimitUpLadder, GetZtPool
 from app.marketdata.domain.models import ZtStock
 from app.marketdata.infrastructure.db_snapshot import LockedFirstSnapshot
 from app.shared.infra.calendar import TradingCalendar
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import DataUnavailable, LocalDataMissing
 from app.shared.kernel.time import CN_TZ
 
 HISTORICAL = date(2026, 11, 2)
@@ -95,17 +97,23 @@ async def test_historical_date_reads_local_db_not_upstream():
     assert live.calls == []
 
 
-async def test_missing_historical_day_falls_back_to_upstream():
+async def test_missing_historical_day_reports_gap_without_falling_back():
+    """2026-11-23 owner 口径（item 117）：定格日库空就报缺口，不在请求里现场回源。
+
+    行情页是轮询的，回源会把「库里缺一天」变成对上游的持续重试；补齐是采集任务的活。
+    抛的是 `LocalDataMissing`（`DataUnavailable` 子类），提醒用例别换备用源。
+    """
     live_rows = [_stock("003029", "吉大正元", days=4, price="26.610", seal_ratio="0.0300")]
     db = FakeDb([], error=DataUnavailable("本地库没有 2026-11-02 涨停池"))
     live = FakeLive(live_rows)
     port = LockedFirstSnapshot(db, live)
 
-    rows = await port.get_zt_pool(HISTORICAL)
+    with pytest.raises(LocalDataMissing) as exc:
+        await port.get_zt_pool(HISTORICAL)
 
-    assert [row.code for row in rows] == ["003029"]
+    assert "本地库没有 2026-11-02 涨停池" in str(exc.value)
     assert db.calls == [HISTORICAL]
-    assert live.calls == [HISTORICAL]
+    assert live.calls == []
 
 
 async def test_historical_ladder_buckets_by_board_count_with_real_fields():
