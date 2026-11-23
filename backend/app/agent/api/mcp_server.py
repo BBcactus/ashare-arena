@@ -520,7 +520,9 @@ async def minute_get(
 @server.tool(
     description="涨停池：当日涨停家数/最高板/连板梯队。"
     "时点最关键：15:05 前返回的是上一交易日的最终版，盘中别当今日数据用。"
-    "返回：fact.date/count/max_board/items[]（code/name/board/streak）。"
+    "返回：fact.date/count/max_board/items[]（code/name/board/streak；stocks 是同页别名）。"
+    "分页信封：count 是当日涨停总家数（=pagination.total），本页条数看 len(items)；"
+    "本工具没有分页参数，默认只返回前 50 只，别拿 items 长度当涨停家数。"
     "失败：gap 表示当日池还没生成，等到 15:05 后再取。"
 )
 async def limit_up_pool_get() -> dict[str, Any]:
@@ -532,8 +534,10 @@ async def limit_up_pool_get() -> dict[str, Any]:
 
 @server.tool(
     description="龙虎榜。date 省略取最近交易日；16:00 前当日数据未最终，别据此下结论。"
-    "返回：fact.date/items[]（code/name/reason/buy_amount/sell_amount/net_amount）。"
-    "失败：空 items 表示该日无榜单（非交易日或未发布），换个日期。"
+    "返回：fact.date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；"
+    "rows 是同页别名）。分页信封：count 是当日上榜总家数（=pagination.total），"
+    "本工具一次取全（默认 page_size=200），items 长度应等于 count。"
+    "失败：空 items 且 count=0 表示该日无榜单（非交易日或未发布），换个日期。"
 )
 async def dragon_tiger_get(
     date: Annotated[
@@ -551,7 +555,8 @@ async def dragon_tiger_get(
     description="板块资金流：主力/超大单净流入排行。"
     "何时用：判断资金在行业间怎么流；个股价格看 quote_get，两者不要混用。"
     "口径：行业板块与概念板块会重叠，同一条新闻可能让多个板块同时净流入。"
-    "返回：fact.items[]（name/change_pct/net_inflow/main_inflow）。"
+    "返回：fact.count/items[]（name/change_pct/net_inflow/main_inflow；sectors 是同页别名）。"
+    "分页信封：count 是板块总数（=pagination.total），本页条数看 len(items)。"
     "失败：空 items 表示源未更新，盘中稍后再取。"
 )
 async def sector_flow_get() -> dict[str, Any]:
@@ -566,7 +571,8 @@ async def sector_flow_get() -> dict[str, Any]:
     "来源：财联社（A股+题材）/ 华尔街见闻（海外宏观）/ 同花顺（国内公司）三源并发采集，"
     "同一条被多源报到时只展示一条（主源 cls>wscn>ths，库里原始记录仍保留）。"
     "参数：limit 默认 20；不能翻页，只能取最近 N 条。"
-    "返回：fact.news[]（title/published_at/source，count 为条数）。"
+    "返回：fact.count/items[]（title/published_at/source；news 是同页别名）。"
+    "分页信封：count 是去重后的总条数（=pagination.total），本页条数是 len(items) 而不是 count。"
     "失败：空列表表示采集还没写入，不是没有新闻；稍后再取。"
 )
 async def news_get(

@@ -11,7 +11,7 @@ from fastapi import APIRouter, Query, Request
 
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.pagination import attach_pagination, page_fact
+from app.shared.kernel.pagination import MAX_PAGE_SIZE, attach_pagination, page_fact
 from app.shared.kernel.query import TradeDateParam
 
 router = APIRouter(prefix="/api/v1/market", tags=["market"])
@@ -178,12 +178,16 @@ async def get_dragon_tiger(
     request: Request,
     trade_date: DateQuery = None,
     page: PageQuery = 1,
-    page_size: PageSizeQuery = 50,
+    # 默认取全：MCP `dragon_tiger_get` 没有分页参数，默认 50 会让 agent 只看到半张榜；
+    # 龙虎榜单日 ≤200 条，正好是 MAX_PAGE_SIZE。前端仍显式传 page_size=50 分页浏览。
+    page_size: PageSizeQuery = MAX_PAGE_SIZE,
 ):
     result = await _container(request).get_dragon_tiger.execute(trade_date)
     fact = result.to_dict()
     if fact.get("fact"):
-        fact["fact"] = page_fact(fact["fact"], key="items", page=page, page_size=page_size)
+        # 用例返回的列表键是 `rows`（MCP 契约叫 `items`）：键名对不上曾让 items 恒空、
+        # total 恒 0，见 shared/kernel/pagination.py 的说明。
+        fact["fact"] = page_fact(fact["fact"], key="rows", page=page, page_size=page_size)
     return api_ok(fact)
 
 

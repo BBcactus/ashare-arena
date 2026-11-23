@@ -13,7 +13,7 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 from app.shared.kernel.errors import InvalidArgument
-from app.shared.kernel.pagination import page_meta
+from app.shared.kernel.pagination import paginate
 from app.shared.kernel.pinyin import pinyin_of
 from app.shared.kernel.result import ToolResult, jsonable
 from app.shared.kernel.time import combine_cn, now_utc
@@ -274,10 +274,18 @@ class GetNews:
         # 指定 source 时是「只看某源」，不能再按主源归并，否则会把别的源的重复项算进来
         if not source:
             rows = merge_same_title(rows, len(rows))
-        meta = page_meta(max(1, page), safe_size, len(rows))
-        start = (meta["page"] - 1) * meta["page_size"]
-        page_rows = rows[start : start + meta["page_size"]]
-        fact = {"count": len(page_rows), **meta, "news": page_rows}
+        # 分页走共享信封（`items` + `pagination` + `count`），与其它列表接口同一口径；
+        # 扁平的 page/page_size/total/total_pages 是 NewsPage 早已消费的旧字段，保留不改。
+        paged = paginate(rows, page=max(1, page), page_size=safe_size)
+        meta = paged["pagination"]
+        page_rows = paged["items"]
+        fact = {
+            "count": meta["total"],
+            **meta,
+            "news": page_rows,
+            "items": page_rows,
+            "pagination": meta,
+        }
         return ToolResult.ok_result(fact, as_of=now_utc())
 
 

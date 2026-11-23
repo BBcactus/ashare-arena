@@ -254,15 +254,21 @@ def test_pagination_total_and_pages_do_not_duplicate_or_skip():
     repo = FakeNewsRepo(rows)
 
     seen: list[str] = []
-    counts: list[int] = []
+    page_lengths: list[int] = []
+    totals: list[int] = []
     for page in (1, 2, 3):
         fact = _run_news(repo, page=page, page_size=2).fact
         assert fact["total"] == 5
         assert fact["total_pages"] == 3
-        counts.append(fact["count"])
+        # count 是总条数（= total），本页条数看 items/news 长度
+        assert fact["count"] == 5
+        assert fact["items"] == fact["news"]
+        totals.append(fact["count"])
+        page_lengths.append(len(fact["news"]))
         seen.extend(row["id"] for row in fact["news"])
 
-    assert counts == [2, 2, 1]
+    assert page_lengths == [2, 2, 1]
+    assert totals == [5, 5, 5]
     assert sorted(seen) == sorted(row["id"] for row in rows)
     assert len(set(seen)) == 5
 
@@ -321,7 +327,8 @@ def test_limit_still_works_as_page_size_for_old_callers():
 
     assert fact["page_size"] == 2
     assert fact["total"] == 5
-    assert fact["count"] == 2
+    assert fact["count"] == 5  # 总条数；本页 2 条看 len(news)
+    assert len(fact["news"]) == 2
 
 
 def test_empty_search_returns_gap():

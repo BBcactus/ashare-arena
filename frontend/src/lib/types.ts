@@ -260,8 +260,11 @@ export interface DragonTigerRow {
 export interface DragonTigerFact {
   pagination?: PaginationMeta;
   trade_date: string;
+  /** 当日上榜总家数（= pagination.total）；本页条数看 rows/items 的长度。 */
   count: number;
   rows: DragonTigerRow[];
+  /** `rows` 的同页别名（agent/MCP 读 items）。 */
+  items?: DragonTigerRow[];
   notes: string[];
 }
 
@@ -848,7 +851,7 @@ export interface NewsItem {
   published_at: string;
 }
 
-/** 资讯流分页结果：`count` 是当前页条数，其余为去重后的分页口径。 */
+/** 资讯流分页结果：`count` 是去重后的总条数（= `total`），本页条数看 `news`/`items` 长度。 */
 export interface NewsFact {
   count: number;
   /** 以下分页字段可空以兼容只返回 `{count, news}` 的旧调用。 */
@@ -857,6 +860,8 @@ export interface NewsFact {
   total?: number;
   total_pages?: number;
   news: NewsItem[];
+  /** `news` 的同页别名（agent/MCP 读 items）。 */
+  items?: NewsItem[];
 }
 
 export interface NewsDayCount {
