@@ -14,7 +14,7 @@ code_anchor: [backend/app, backend/alembic/versions]
 ## 约定
 
 - 主键默认 `id bigint`（自增）；业务幂等键用 `UNIQUE`。
-  **例外**：时序大表（`kline_daily` / `index_kline` / `quote_tick` / `quote_book` / `zt_pool` / `zb_pool` / `dt_pool` / `auction_daily` / `sector_daily`）直接用业务唯一键做**复合主键**，不加 `id`——
+  **例外**：时序大表（`kline_daily` / `index_kline` / `quote_tick` / `quote_book` / `zt_pool` / `zb_pool` / `dt_pool` / `sprint_pool` / `auction_daily` / `sector_daily`）直接用业务唯一键做**复合主键**，不加 `id`——
   `kline_daily` 单表 1800 万行级、`quote_tick` 每天 500 万行，多一个 `id` 代理主键就多养一棵同量级索引 + 每行 8 字节，纯浪费。事件流类（`event` / `audit_log` / `wake_queue` / `run_record`）保留 `id`，因为消费方按自增序做游标翻页。
 - 时间戳 `timestamptz`；「事实时点」用 `as_of`、「入库时点」用 `ingested_at`（见 `time-semantics.md`）。
 - 金额 `Decimal(18,2)`（按分 ROUND_HALF_UP）；价格 `Decimal(10,3)`；数量 `int`（股）；比例 `Decimal(5,4)`（20% = 0.2000）。
@@ -98,6 +98,24 @@ seal_amount     Decimal(18,2) -- 封单金额
 open_times      int         -- 炸板次数（zb_pool）
 status          text        -- 最终封住/炸板
 ```
+
+### sprint_pool（强势股池，当日定格）
+```
+code            text         -- 6 位代码
+trade_date      date         -- 定格交易日
+name            text
+price           Decimal(10,3)
+change_pct      Decimal(7,4) -- 小数，不是百分数
+turnover_pct    Decimal(7,4) -- 小数
+sector          text NULL    -- 东财给的所属板块
+source          text         -- eastmoney
+as_of           timestamptz  -- 行情时点（15:05 定格）
+ingested_at     timestamptz
+PRIMARY KEY (code, trade_date)
+```
+写入方：`sprint-pool` 任务，每交易日 **15:06** 落当日定格行（源：东财 `push2ex.eastmoney.com/getTopicQSPool`）。
+上游只回当日那一份、不可回查历史，所以**必须落库**——`/market/sprint-pool` 的 `is_final` 就是「库里有没有 15:05 之后的当日定格行」（`shared.kernel.time.is_locked`），不落库的话 16:39 也只能标「盘中快照」。
+读侧：`GetSprintPool` 走 `LockedFirstSnapshot`（盘后读库优先，库无则回退源站）。
 
 ### zt_reason（涨停原因，同花顺涨停揭秘）
 ```

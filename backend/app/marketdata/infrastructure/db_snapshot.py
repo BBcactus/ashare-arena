@@ -23,7 +23,9 @@ from app.marketdata.domain.models import (
     Kline,
     LhbDetail,
     LhbSeat,
+    Quote,
     SectorFlow,
+    SprintStock,
     ZbStock,
     ZtStock,
 )
@@ -34,6 +36,7 @@ from app.marketdata.infrastructure.models import (
     LhbRecord,
     SectorDaily,
     SectorFlowDaily,
+    SprintPool,
     ZbPool,
     ZtPool,
 )
@@ -46,6 +49,7 @@ from app.shared.kernel.time import (
     DRAGON_TIGER_READY,
     ZT_POOL_READY,
     combine_cn,
+    is_locked,
     now_cn,
 )
 
@@ -55,16 +59,6 @@ PoolScope = Callable[[], AbstractAsyncContextManager[object]]
 
 # 盘后「数据已定格」的时刻：三池 15:05、日线 15:30（收盘集合竞价后留 30 分钟余量）、龙虎榜 16:00
 KLINE_READY = time(15, 30)
-
-
-def is_locked(trade_date: date, *, now: datetime | None = None, ready_at: time = ZT_POOL_READY) -> bool:
-    """这个交易日的数据是否已经定格（可以放心读库）。"""
-    current = now or now_cn()
-    if trade_date < current.date():
-        return True
-    if trade_date > current.date():
-        return False
-    return current.timetz().replace(tzinfo=None) >= ready_at
 
 
 def _cn_at(day: date, at: time) -> datetime:
@@ -169,6 +163,38 @@ class DbSnapshotAdapter:
                 change_pct=row.change_pct,
                 days=row.limit_days or 0,
                 turnover_pct=row.turnover_pct or Decimal(0),
+                sector=row.sector,
+                as_of=_cn_at(trade_date, ZT_POOL_READY),
+                ingested_at=row.ingested_at,
+                source="db",
+            )
+            for row in rows
+        ]
+
+    async def get_sprint_pool(self, trade_date: date | None = None) -> list[SprintStock]:
+        """强势股池定格行（15:05 由 `sprint-pool` 任务写入）；库里没有就抛 `DataUnavailable`。
+
+        不复用 `_pool()`：强势股池没有连板/封板字段，排序按涨跌幅降序。
+        """
+        if trade_date is None:
+            raise DataUnavailable("读库需要显式交易日")
+        async with self._scope() as session:
+            rows = (
+                await session.execute(
+                    select(SprintPool)
+                    .where(SprintPool.trade_date == trade_date)
+                    .order_by(SprintPool.change_pct.desc().nullslast(), SprintPool.code)
+                )
+            ).scalars().all()
+        if not rows:
+            raise DataUnavailable(f"本地库没有 {trade_date} 强势股池")
+        return [
+            SprintStock(
+                code=row.code,
+                name=row.name or row.code,
+                price=row.price,
+                change_pct=row.change_pct,
+                turnover_pct=row.turnover_pct,
                 sector=row.sector,
                 as_of=_cn_at(trade_date, ZT_POOL_READY),
                 ingested_at=row.ingested_at,
@@ -471,7 +497,13 @@ class LockedFirstSnapshot:
                 logger.info("%s 跌停池库内为空，回退实时源", trade_date)
         return await self._live.get_dt_pool(trade_date)
 
-    async def get_sprint_pool(self):
+    async def get_sprint_pool(self, trade_date: date | None = None) -> list[SprintStock]:
+        """强势股池：15:05 后读库（当日榜已定格），库内没有该日行再回退上游。"""
+        if await self._locked(trade_date, ZT_POOL_READY):
+            try:
+                return await self._db.get_sprint_pool(trade_date)
+            except DataUnavailable:
+                logger.info("%s 强势股池库内为空，回退实时源", trade_date)
         return await self._live.get_sprint_pool()
 
     async def get_lhb_detail(self, trade_date: date | None = None, *, ready_at: time | None = None) -> list[LhbDetail]:
@@ -548,7 +580,6 @@ class DbQuoteAdapter:
             )
 
     async def get_quote(self, code: str):
-        from app.marketdata.domain.models import Quote
         from app.shared.kernel.errors import DataUnavailable
         from app.shared.kernel.trading_rules import limit_prices, normalize_code
 
@@ -584,15 +615,21 @@ class DbQuoteAdapter:
             low=latest.low,
         )
 
-    async def get_quotes(self, codes: list[str]):
+    async def get_quotes(self, codes: list[str]) -> dict[str, Quote]:
+        """批量行情：与 `QuotePort` 契约一致返回 `{规范化代码: Quote}`。
+
+        返回 list 会让下游（`MarketDataMarketAdapter.quotes` 的 `raw.items()`）在盘后
+        抛 `AttributeError` → 账户/持仓页 500。这里按代码建字典，单只缺日线只丢该只。
+        """
         from app.shared.kernel.errors import DataUnavailable
 
-        quotes = []
+        quotes: dict[str, Quote] = {}
         for code in codes:
             try:
-                quotes.append(await self.get_quote(code))
+                quote = await self.get_quote(code)
             except DataUnavailable:
                 continue
+            quotes[quote.code] = quote
         if not quotes:
             raise DataUnavailable("本地库没有可用日线")
         return quotes
@@ -615,7 +652,7 @@ class LockedFirstQuote:
                 pass
         return await self._live.get_quote(code)
 
-    async def get_quotes(self, codes: list[str]):
+    async def get_quotes(self, codes: list[str]) -> dict[str, Quote]:
         from app.shared.kernel.errors import DataUnavailable
 
         if is_locked(now_cn().date(), ready_at=KLINE_READY):

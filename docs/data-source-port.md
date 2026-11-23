@@ -47,6 +47,14 @@ code_anchor: [backend/app/marketdata]
 > 每个 Port 一个职责、一个数据源类型；行情/日线/快照/资讯分开，不搞「一个大而全的 DataProvider」。
 > 完整签名与每个方法的单位/口径见 `data-source-adapter.md` §三 与 `ports.py`。
 
+### 返回类型是契约本身（2026-11-23 事故）
+
+`QuotePort.get_quotes(codes) -> dict[str, Quote]`：**必须返回以股票代码为键的 dict，不是 list**。盘后 `LockedFirstQuote` 把库读结果原样透出，`DbQuoteAdapter` 当时返回 list，下游 `MarketDataMarketAdapter.quotes` 的 `raw.items()` 直接 `AttributeError`，`GET /portfolio/account` 与 `/portfolio/position` 在 15:30 之后必然 500。
+
+`backend/tests/test_adapter_conformance.py` 现在把这条钉住：遍历 `infrastructure` 里所有声明了 `get_quotes` 的类，断言**签名返回 `dict[str, Quote]`**、**同一输入都返回 dict 且键是规范化后的代码**。新增适配器不用记得补测试，扫描会带上它。
+
+同类口径：`MarketSnapshotPort.get_sprint_pool(trade_date=None)` 收下交易日但源站实现忽略它（上游只回当日那份），历史日期由库读实现负责；`SyncRepository.upsert_sprint_pool` 是强势股池定格落库口，与三池的 `upsert_pools` 分开（没有连板/封板字段）。
+
 ## 三、返回数据模型（字段定义）
 
 ### Quote（实时行情）

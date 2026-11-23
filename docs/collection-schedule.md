@@ -16,10 +16,13 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 进程内常驻的 asyncio 调度器（`app/system/application/scheduler.py`），只在交易日触发，每 20 秒扫一次任务表，每个任务当天最多跑一次；进程在时点之后重启会补跑当天错过的任务（采集全部幂等，补跑安全）。并发上限 2，避免把上游和数据打满。
 
+> 「当天最多跑一次」有两个例外，由 `_needs_another_round(fact)` 判定、**不记 `_done`**，下一个 tick（20s 后）接着跑：`result.stopped == "budget"` 且本轮 `inserted > 0`（单轮预算用尽，还有 `pending` 没补完），以及 `result.skipped in {"empty", "fetch_failed"}`（源站瞬时不可用）。两者都会自然收敛：日线补完 `stopped` 变 `None`，竞价窗口 09:25–09:31 一关就返回 `outside_auction_window`（非续跑态）。否则「报 ok 但空跑」和「15 分钟只补了 800 只」都会被当成「今天跑完了」。
+
 | 时点 | 任务 | 落库表 |
 |---|---|---|
 | 10:00 / 11:00 / 14:30 / 15:00 | `seal` 封单快照 | `seal_snapshot` |
 | 15:05 | `pools` 涨停/炸板/跌停池 | `zt_pool` / `zb_pool` / `dt_pool` |
+| 15:06 | `sprint-pool` 强势股池定格 | `sprint_pool` |
 | 15:06 | `reasons` 涨停原因（同花顺） | `zt_reason` |
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
@@ -30,7 +33,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:35 | `candidate-score` 龙头候选池打分（analysis，读涨停池/情绪/资金流/题材，覆盖写） | `candidates` |
 | 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |
 | 16:00 | `members` 板块成分股 | `sector_member` |
-| 18:00 | `lhb` 龙虎榜 + 席位 + 派生统计 | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
+| 16:10 | `lhb` 龙虎榜 + 席位 + 派生统计 | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（dev 演示：启动即跑全部任务，仍按交易日每天一次）。
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。

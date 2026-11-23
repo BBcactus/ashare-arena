@@ -252,6 +252,18 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         note="15:05 前不是最终版（铁律 2）",
     ),
     _daily(
+        "sprint-pool",
+        "eastmoney",
+        "强势股池",
+        time(15, 6),
+        "pool",
+        description="落 sprint_pool（当日定格，供盘后 is_final 读库）",
+        url="https://push2ex.eastmoney.com/getTopicQSPool",
+        at_min=time(15, 5),
+        job_names=("sprint-pool",),
+        note="上游只认当日口径，不落库的话盘后只能标「盘中快照」",
+    ),
+    _daily(
         "reasons",
         "ths",
         "涨停原因",

@@ -739,8 +739,11 @@ class EastmoneyAdapter:
             lambda: self._fetch_pool("dt", trade_date),
         )
 
-    async def get_sprint_pool(self) -> list[SprintStock]:
-        """强势股池：上游只认当日，`date` 必传但不认历史（2026-11-06 实测）。"""
+    async def get_sprint_pool(self, trade_date: date | None = None) -> list[SprintStock]:
+        """强势股池：上游只认当日，`date` 必传但不认历史（2026-11-06 实测）。
+
+        `trade_date` 收下但**不用**：上游今天只回今天这份。历史日期由库读适配器负责。
+        """
         return await self._cache.get_or_set(
             "sprint_pool",
             self._snapshot_ttl,

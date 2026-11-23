@@ -219,6 +219,31 @@ class DtPool(_PoolColumns, Base):
     __table_args__ = (Index("ix_dt_pool_trade_date", "trade_date"),)
 
 
+class SprintPool(Base):
+    """强势股池定格（15:05 后当日榜不再变）。
+
+    为什么要落库：上游 `getTopicQSPool` **只认当日**，盘后再打一次拿不到「昨天那份」，
+    被限流时还会返回空——页面就只能标「盘中快照」。落一份定格行之后，盘后一律读库：
+    `is_final=true`、可回溯、可对账，而不再是「每次请求当场编一份」。
+
+    列与 `_PoolColumns` 不同（没有封板/连板概念），所以单独建表而不是复用 zt_pool。
+    """
+
+    __tablename__ = "sprint_pool"
+    __table_args__ = (Index("ix_sprint_pool_trade_date", "trade_date"),)
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    name: Mapped[str | None] = mapped_column(TEXT)
+    price: Mapped[Decimal | None] = mapped_column(PRICE)
+    change_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    turnover_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    sector: Mapped[str | None] = mapped_column(TEXT)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'eastmoney'"))
+    as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
 class ZtReason(Base):
     """涨停原因（同花顺涨停揭秘）：reason 原样整串，tags 为拆分后的 jsonb 数组。"""
 

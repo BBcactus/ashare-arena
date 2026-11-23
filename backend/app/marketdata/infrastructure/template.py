@@ -348,6 +348,12 @@ class TemplateAdapter:
         """
         raise _todo("upsert_pools")
 
+    async def upsert_sprint_pool(
+        self, trade_date: date, stocks: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """写强势股池定格快照。返回写入行数；口径同 `upsert_pools`。"""
+        raise _todo("upsert_sprint_pool")
+
     async def upsert_sector_daily(
         self, trade_date: date, kind: str, sectors: Sequence, *, ingested_at: datetime
     ) -> int:
