@@ -15,6 +15,7 @@ import {
   Trash2,
   Unlink,
 } from "lucide-react";
+import { useEffect, useState } from "react";
 
 import { AgentConnectCard } from "@/components/agents/agent-connect-card";
 import { AgentSubscriptionPanel } from "@/components/agents/agent-subscription-panel";
@@ -26,6 +27,8 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Sheet,
   SheetContent,
@@ -38,6 +41,11 @@ import { autoexecBadgeLabel, autoexecHelpText } from "@/lib/autoexec";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { useSetAgentStatus, useUpdateMyAgent } from "@/lib/user-queries";
 import { engineLabel, type MyAgentDetail } from "@/lib/user-auth";
+
+/** `max_held_orders_per_day` 的区间，与后端 `UpdateMyAgentBody` 一致（0 由 autoexec 开关表达）。 */
+const HELD_QUOTA_MIN = 1;
+const HELD_QUOTA_MAX = 50;
+const HELD_QUOTA_FALLBACK = 10;
 
 export function AgentSettingsSheet({
   agent,
@@ -124,6 +132,7 @@ export function AgentSettingsSheet({
                 改名字与边界
               </Button>
               <AutoexecToggle agent={agent} />
+              <HeldQuotaField agent={agent} />
             </CardContent>
           </Card>
 
@@ -275,6 +284,81 @@ function AutoexecToggle({ agent }: { agent: MyAgentDetail }) {
       <p className="text-[11px] text-muted-foreground">
         {autoexecHelpText(enabled)}
       </p>
+      {mutation.error ? (
+        <p className="text-[11px] text-destructive">
+          {(mutation.error as Error).message}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * held 会话每日自主下单上限（item 138）：配额只作用于平台唤醒，owner 指令不算；
+ * 今日已用的分母是刚保存的值，所以保存后直接用 PATCH 回包的数字，不重新猜。
+ */
+function HeldQuotaField({ agent }: { agent: MyAgentDetail }) {
+  const mutation = useUpdateMyAgent();
+  const saved =
+    mutation.data?.max_held_orders_per_day ??
+    agent.max_held_orders_per_day ??
+    HELD_QUOTA_FALLBACK;
+  const used = mutation.data?.held_orders_today ?? agent.held_orders_today;
+  const [draft, setDraft] = useState(String(saved));
+
+  useEffect(() => setDraft(String(saved)), [saved]);
+
+  const next = Number(draft);
+  const inRange =
+    Number.isInteger(next) && next >= HELD_QUOTA_MIN && next <= HELD_QUOTA_MAX;
+  const dirty = inRange && next !== saved;
+  const save = () =>
+    mutation.mutate({
+      agentId: agent.agent_id,
+      input: { max_held_orders_per_day: next },
+    });
+
+  return (
+    <div className="space-y-2 rounded-md border p-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <Label htmlFor="held-quota" className="text-sm font-medium">
+            每日自主下单
+          </Label>
+          {typeof used === "number" ? (
+            <Badge variant="outline" className="text-[10px] font-normal">
+              今日已用 {used}/{saved}
+            </Badge>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Input
+            id="held-quota"
+            type="number"
+            min={HELD_QUOTA_MIN}
+            max={HELD_QUOTA_MAX}
+            inputMode="numeric"
+            className="h-8 w-16 text-right tabular-nums"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && dirty) save();
+            }}
+          />
+          <Button
+            size="sm"
+            disabled={!dirty || mutation.isPending}
+            onClick={save}
+          >
+            {mutation.isPending ? "保存中…" : "保存"}
+          </Button>
+        </div>
+      </div>
+      {draft !== "" && !inRange ? (
+        <p className="text-[11px] text-destructive">
+          {HELD_QUOTA_MIN}–{HELD_QUOTA_MAX} 笔
+        </p>
+      ) : null}
       {mutation.error ? (
         <p className="text-[11px] text-destructive">
           {(mutation.error as Error).message}

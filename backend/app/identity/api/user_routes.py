@@ -488,6 +488,13 @@ class UpdateMyAgentBody(BaseModel):
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
     max_trades_per_day: int | None = Field(None, ge=0)
+    # 平台唤醒（held）会话每日自主下单上限（item 129 的闸，item 138 补的入口）。
+    # 口径：当天 held **成功受理**（已入队，含未成交）的笔数，撤单不计、拒单不计。
+    # 范围 1..50：0 不再是入口——「完全不许自主下单」由下面的 autoexec_enabled=false 表达，
+    # 两个开关说同一件事会让人分不清该关哪个（建 agent 时仍允许 0，兼容老调用）。
+    max_held_orders_per_day: int | None = Field(
+        None, ge=1, le=50, description="held 会话每日自主下单上限（1..50 笔，撤单不计）"
+    )
     # 自动执行总开关（item 136）：false 时平台唤醒（held）不再代 agent 下单；
     # owner 直接指令仍可执行。撤单永远放行。
     autoexec_enabled: bool | None = None
@@ -522,6 +529,13 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
             detail["autoexec_enabled"] = {
                 "before": before.autoexec_enabled,
                 "after": agent.autoexec_enabled,
+            }
+        if "max_held_orders_per_day" in changes:
+            # 谁（actor_id=username）什么时候（审计 created_at）把 N 从几改成几——配额是
+            # 限权字段，改小可能导致 agent 当天「突然不能下单」，事后要能追到是人改的。
+            detail["max_held_orders_per_day"] = {
+                "before": before.max_held_orders_per_day,
+                "after": agent.max_held_orders_per_day,
             }
         if "role" in changes or "playbook_id" in changes:
             preset = await ApplyRolePresetSubscriptions(
