@@ -65,6 +65,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
+from app.shared.kernel.agent_naming import mcp_server_name
 from app.shared.kernel.base_url import public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
@@ -668,7 +669,7 @@ async def my_pairing_code(
                 agent, base, code=plain, client=meta.slug
             ),
             "mcp_config": client_mcp_config(
-                meta, base, server_name=f"ashare-arena-{agent.name}"
+                meta, base, server_name=mcp_server_name(agent.id)
             ),
             "note": "配对码只显示一次；把它和上面那段话一起交给你的 agent",
         }
@@ -713,7 +714,7 @@ async def my_issue_key(
             "client_label": meta.label,
             "config_path": meta.config_path,
             "mcp_config": client_mcp_config(
-                meta, base, apikey=plain, server_name=f"ashare-arena-{agent.name}"
+                meta, base, apikey=plain, server_name=mcp_server_name(agent.id)
             ),
             "expires_at": to_beijing_iso(key.expires_at) if key.expires_at else None,
             "note": "apikey 只显示一次，丢了只能重新签发；上面的 MCP 配置已填好 key",

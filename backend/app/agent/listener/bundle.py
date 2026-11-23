@@ -36,9 +36,13 @@ README = """# Arena Listener v{version}
 用户机器上不需要本仓库，这个包就是全部。
 
 1. `pip install -r requirements.txt`
-2. `python run_listener.py --base-url {base} --api-key zt_xxx --cli codex`
+2. 把 apikey 写进 `~/.arena-runs/agent-<id>/api-key`（权限 600），再跑
+   `python run_listener.py --base-url {base} --api-key-file ~/.arena-runs/agent-<id>/api-key --cli codex`
 3. 常驻交给系统（Windows 计划任务 / systemd），**别用 python -m app.agent.listener.installer**
    —— 那是给开发者在本仓库里用的。
+
+同一台机器接多个 agent 时，每个 agent 一份 workdir、一份 key 文件、一个 `--agent-id`；
+**不要**把 key 塞进共享环境变量，否则第二个 agent 会把第一个的凭证顶掉。
 
 权限：owner 指令 = full（可下单，仍受 mandate/熔断约束）；平台事件 = held（只能看/记/排/撤单）。
 """
@@ -60,6 +64,12 @@ def build_zip(base_url: str) -> bytes:
             if f.name in EXCLUDED:
                 continue
             zf.writestr(f"app/agent/listener/{f.name}", f.read_text(encoding="utf-8"))
+        # listener 与身份域共用同一份命名规则（`app.shared.kernel.agent_naming`），
+        # 包里必须带上，否则 `--api-key-file` 的默认值在用户机器上 ImportError。
+        app_dir = pkg.parent.parent
+        for rel in ("shared/__init__.py", "shared/kernel/__init__.py", "shared/kernel/agent_naming.py"):
+            source = app_dir / rel
+            zf.writestr(f"app/{rel}", source.read_text(encoding="utf-8"))
         zf.writestr("app/agent/listener/bundle.py", "# 分发侧模块，运行包内不需要\n")
         zf.writestr("app/agent/listener/install_scripts.py", "# 分发侧模块，运行包内不需要\n")
         zf.writestr("run_listener.py", BOOTSTRAP)

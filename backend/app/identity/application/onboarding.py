@@ -22,6 +22,7 @@ from app.identity.application.engines import (
     mcp_config_for,
 )
 from app.identity.domain.models import Agent
+from app.shared.kernel.agent_naming import env_var_name, mcp_server_name
 
 __all__ = [
     "APIKEY_PLACEHOLDER",
@@ -44,7 +45,7 @@ def mcp_config(
     base_url: str,
     *,
     apikey: str = APIKEY_PLACEHOLDER,
-    server_name: str = "ashare-arena",
+    server_name: str = mcp_server_name(None),
 ) -> dict[str, object]:
     """远程 MCP 配置片段（Streamable HTTP，不需要本机有本项目源码）。
 
@@ -57,7 +58,7 @@ def mcp_config(
 def connect_info(agent: Agent, base_url: str) -> dict[str, object]:
     """`GET /my/agents/{id}/connect` 的主体：用户看得到、也复制得走的一份说明。"""
     base = base_url.rstrip("/")
-    server_name = f"ashare-arena-{agent.name}"
+    server_name = mcp_server_name(agent.id)
     return {
         "base_url": base,
         "agent": {
@@ -84,7 +85,7 @@ def connect_info(agent: Agent, base_url: str) -> dict[str, object]:
             client_payload(client, base, server_name=server_name)
             for client in CLIENTS
         ],
-        "mcp_config": mcp_config(base),
+        "mcp_config": mcp_config(base, server_name=server_name),
         # 每个引擎真实认的字段不同（Codex 的 TOML / OpenCode 的 mcp 段），由后端给全
         "mcp_configs": {
             name: mcp_config_for(name, base, server_name=server_name)
@@ -108,6 +109,8 @@ def onboarding_prompt(
     """
     base = base_url.rstrip("/")
     meta: ClientMeta = client_meta(client)
+    server_name = mcp_server_name(agent.id)
+    key_file = f"~/.arena-runs/agent-{agent.id}/api-key"
     head = (
         f"你即将接入 ashare-arena（A 股模拟盘竞技场），身份是 agent「{agent.name}」"
         f"（agent_id={agent.id}，打法：{agent.role}）。客户端：{meta.label}"
@@ -127,8 +130,10 @@ def onboarding_prompt(
         head
         + f"1. 读接入说明（总入口，里面按你的客户端选一份）：{base}{INSTALL_PATH}\n"
         + step2
-        + f"3. 把 apikey 写进 {meta.label} 的 MCP 配置（{meta.config_path}）：\n"
-        + f'   {{"type":"http","url":"{base}/mcp","headers":{{"Authorization":"Bearer <apikey>"}}}}\n'
+        + f"3. 把 apikey 写进 {meta.label} 的 MCP 配置（{meta.config_path}）。服务名必须是 "
+        + f"`{server_name}`：同一客户端里另一个 agent 用同名服务会覆盖你的 key。\n"
+        + f"   环境变量名用 `{env_var_name(agent.id)}`；listener 从 `{key_file}`（权限 600）读 key。\n"
+        + f'   {{"{server_name}":{{"type":"http","url":"{base}/mcp","headers":{{"Authorization":"Bearer <apikey>"}}}}}}\n'
         + "4. 接上 MCP 后第一步调 `agent_whoami`，确认返回的 agent_id/name 是本机这个 agent，"
         "再接账户；对不上说明配置用错了别人的 key，停下来找 owner。\n"
         + f"5. 读技能说明，然后按「看 → 记 → 排 → 收尾」的循环工作：{base}{SKILL_PATH}；"

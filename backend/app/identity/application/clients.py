@@ -14,6 +14,7 @@ from app.identity.application.engines import (
     Engine,
     mcp_config_for,
 )
+from app.shared.kernel.agent_naming import mcp_server_name
 from app.shared.kernel.errors import InvalidArgument
 
 #: 客户端的两种接入方式。
@@ -121,9 +122,13 @@ def client_mcp_config(
     base_url: str,
     *,
     apikey: str = APIKEY_PLACEHOLDER,
-    server_name: str = "ashare-arena",
+    server_name: str = mcp_server_name(None),
 ) -> dict[str, Any]:
-    """按客户端格式生成 MCP 配置；`apikey` 传入时直接写进 Authorization。"""
+    """按客户端格式生成 MCP 配置；`apikey` 传入时直接写进 Authorization。
+
+    服务名默认是 `arena-agent-<agent>` 占位符；真实调用必须传
+    `mcp_server_name(agent.id)`，同名 server 会覆盖同一客户端里另一个 agent 的 key。
+    """
     if client.engine is not None:
         return mcp_config_for(
             client.engine, base_url, apikey=apikey, server_name=server_name
@@ -149,7 +154,7 @@ def client_payload(
     client: ClientMeta,
     base_url: str,
     *,
-    server_name: str = "ashare-arena",
+    server_name: str = mcp_server_name(None),
 ) -> dict[str, Any]:
     """给前端的客户端清单（配置里仍是 apikey 占位符）。"""
     return {

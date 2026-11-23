@@ -328,7 +328,7 @@ def test_connect_info_points_at_the_documented_endpoints() -> None:
     assert urls["skill_md"] == "http://127.0.0.1:8700/api/v1/skill.md"
     assert urls["stream"].endswith("/agent/events/stream?agent_id=3")
 
-    server = info["mcp_config"]["mcpServers"]["ashare-arena"]  # type: ignore[index]
+    server = info["mcp_config"]["mcpServers"]["arena-agent-3"]  # type: ignore[index]
     assert server["type"] == "http"
     assert server["url"] == "http://127.0.0.1:8700/mcp"
     # 明文 apikey 只会出现在签发响应里，模板里永远是占位符
@@ -354,8 +354,20 @@ def test_onboarding_prompt_without_code_mentions_manual_key() -> None:
 
 def test_mcp_config_accepts_a_real_key_for_the_paste_ready_case() -> None:
     cfg = mcp_config("http://h", apikey="zt_live")
-    server = cfg["mcpServers"]["ashare-arena"]  # type: ignore[index]
+    server = cfg["mcpServers"]["arena-agent-<agent>"]  # type: ignore[index]
     assert server["headers"]["Authorization"] == "Bearer zt_live"
+
+
+def test_connect_info_uses_agent_id_not_agent_name_in_server_key() -> None:
+    # 服务名必须带 agent id：用 agent 名会让「改名」把别人的配置顶掉，
+    # 用同一个共享名则后装的直接覆盖先装的。
+    info = connect_info(_agent(7, 1), "http://h")
+    assert "arena-agent-7" in info["mcp_config"]["mcpServers"]  # type: ignore[index]
+    assert all(
+        "arena-agent-7" in client["mcp_config"]["mcpServers"]  # type: ignore[index]
+        for client in info["clients"]  # type: ignore[union-attr]
+        if client["kind"] == "mcp"
+    )
 
 
 # --------------------------------------------------------- 管理员代管用户

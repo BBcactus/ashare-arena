@@ -54,6 +54,6 @@
 - `references/wake-flow.md` / `session.md`：唤醒链与权限口径、会话怎么开续关
 - `references/memory.md`：四张记忆表、一轮里记忆怎么流动、客户端丢了什么
 - `references/playbooks.md`：9 个预设打法 + 20 个预设角色的选用口径
-- `scripts/install-listener.ps1` / `scripts/install-listener.sh`：本机 listener 安装与更新
+- `scripts/install-listener.ps1` / `scripts/install-listener.sh`：本机 listener 安装与更新（**必须带 `-AgentId` / `--agent-id`**；key 落 `~/.arena-runs/agent-<id>/api-key`，同机多 agent 互不覆盖）
 
 完整包：`/api/v1/skill.zip`（解压到客户端技能目录）；接入步骤：`/api/v1/install.md`。

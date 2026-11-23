@@ -126,14 +126,14 @@ def test_index_asks_owner_before_installing() -> None:
 def test_claude_uses_mcp_add_command() -> None:
     text = render_install_md(BASE, "claude")
 
-    assert "claude mcp add --transport http ashare-arena-<agent>" in text
+    assert "claude mcp add --transport http arena-agent-<agent>" in text
     assert f"{BASE}/mcp" in text
 
 
 def test_codex_uses_toml() -> None:
     text = render_install_md(BASE, "codex")
 
-    assert "[mcp_servers.ashare-arena-<agent>]" in text
+    assert "[mcp_servers.arena-agent-<agent>]" in text
     assert f'url = "{BASE}/mcp"' in text
     assert '"mcpServers"' not in text
 
@@ -153,6 +153,41 @@ def test_opencode_uses_its_own_mcp_section() -> None:
     assert '"type": "remote"' in text
     assert '"mcp": {' in text
     assert '"mcpServers"' not in text
+
+
+# -- 多 agent 隔离 -----------------------------------------------------------------
+
+
+def test_docs_show_two_agents_can_coexist() -> None:
+    text = render_install_md(BASE, "claude")
+
+    assert "同一台机器接多个 agent" in text
+    # 两个 server 名、两个 key 路径、两套任务/单元名都要出现在同一个文件里
+    assert "arena-agent-3" in text and "arena-agent-4" in text
+    assert "~/.arena-runs/agent-3/api-key" in text
+    assert "~/.arena-runs/agent-4/api-key" in text
+    assert "ArenaAgentListener-3" in text and "ArenaAgentListener-4" in text
+    assert "arena-listener-3.service" in text and "arena-listener-4.service" in text
+    # 追加合并，不整段替换
+    assert "追加合并" in text
+
+
+def test_listener_doc_persists_key_and_uses_agent_id() -> None:
+    text = render_install_md(BASE, "claude")
+
+    assert "~/.arena-runs/agent-<id>/api-key" in text
+    assert "--agent-id" in text
+    assert "-AgentId" in text
+    # 旧方案：Linux 靠 environment.d 传 key；已改为落盘
+    assert "environment.d" not in text
+    assert "setx" not in text
+
+
+def test_index_doc_also_covers_multi_agent() -> None:
+    text = render_install_index_md(BASE)
+
+    assert "同一台机器接多个 agent" in text
+    assert "arena-agent-3" in text and "arena-agent-4" in text
 
 
 # -- 路由 -------------------------------------------------------------------------
@@ -178,7 +213,7 @@ def test_legacy_cli_query_still_returns_engine_doc() -> None:
     response = TestClient(app).get("/api/v1/install.md?cli=codex")
 
     assert response.status_code == 200
-    assert "[mcp_servers.ashare-arena-<agent>]" in response.text
+    assert "[mcp_servers.arena-agent-<agent>]" in response.text
 
 
 def test_unknown_engine_is_404() -> None:
