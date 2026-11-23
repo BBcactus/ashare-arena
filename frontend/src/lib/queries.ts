@@ -1,10 +1,14 @@
 /**
  * marketdata 查询定义（TanStack Query）。
  * queryKey 约定：['market', resource, ...params]。
+ *
+ * 轮询一律挂 `useMarketLive()`：盘后（15:05 之后 / 周末）数据已定格，关掉轮询，
+ * 打开页面只取一次（item 117：别再「每次打开页面都重新拉」）。
  */
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
 import { apiGet } from "@/lib/api";
+import { useMarketLive } from "@/lib/market-clock";
 import type {
   BoardHistoryFact,
   Candidate,
@@ -55,6 +59,7 @@ export type IndexKey = (typeof INDEX_ITEMS)[number]["key"];
 
 /** 个股排行：3s 刷新。 */
 export function useRanking(sort: RankingSort, page = 1, pageSize = 20) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "ranking", sort, page, pageSize],
     queryFn: () =>
@@ -63,17 +68,18 @@ export function useRanking(sort: RankingSort, page = 1, pageSize = 20) {
         page,
         page_size: pageSize,
       }),
-    refetchInterval: 3000,
+    refetchInterval: live ? 3000 : false,
     placeholderData: keepPreviousData,
   });
 }
 
 /** 指数快照：6 个指数 + 9 个外盘（顶栏与首页共用，10s 刷新）。 */
 export function useIndexSnapshot() {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "index-snapshot"],
     queryFn: () => apiGet<ToolResult<IndexSnapshotFact>>("/market/index-snapshot"),
-    refetchInterval: 10_000,
+    refetchInterval: live ? 10_000 : false,
     placeholderData: keepPreviousData,
   });
 }
@@ -96,6 +102,7 @@ export function useMarketSearch(q: string, limit = 20) {
 
 /** 指数最新两根日 K（用于算涨跌）：3s 刷新。 */
 export function useIndexKline(index: IndexKey) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "index", index, "kline"],
     queryFn: () =>
@@ -103,12 +110,13 @@ export function useIndexKline(index: IndexKey) {
         period: "1d",
         count: 2,
       }),
-    refetchInterval: 3000,
+    refetchInterval: live ? 3000 : false,
   });
 }
 
 /** 指数日线历史（详情页）：60s 刷新，默认近一年。 */
 export function useIndexHistory(index: IndexKey, count = 250) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "index", index, "history", count],
     queryFn: () =>
@@ -116,22 +124,24 @@ export function useIndexHistory(index: IndexKey, count = 250) {
         period: "1d",
         count,
       }),
-    refetchInterval: 60000,
+    refetchInterval: live ? 60000 : false,
   });
 }
 
 /** 涨停池：10s 刷新。 */
 export function useLimitUpPool(page = 1, pageSize = 50) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "limit-up-pool", page, pageSize],
     queryFn: () =>
       apiGet<ToolResult<ZtPoolFact>>("/market/limit-up-pool", { page, page_size: pageSize }),
-    refetchInterval: 10000,
+    refetchInterval: live ? 10000 : false,
   });
 }
 
 /** 炸板池：最新日 10s 刷新；历史日定格不再轮询。`tradeDate` 省略=最新交易日。 */
 export function useBrokenBoardPool(tradeDate?: string) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "broken-board-pool", tradeDate ?? "latest"],
     queryFn: () =>
@@ -139,12 +149,13 @@ export function useBrokenBoardPool(tradeDate?: string) {
         "/market/broken-board-pool",
         { page_size: 200, date: tradeDate || undefined }
       ),
-    refetchInterval: tradeDate ? false : 10000,
+    refetchInterval: tradeDate || !live ? false : 10000,
   });
 }
 
 /** 跌停池：最新日 10s 刷新；历史日定格不再轮询。`tradeDate` 省略=最新交易日。 */
 export function useLimitDownPool(tradeDate?: string) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "limit-down-pool", tradeDate ?? "latest"],
     queryFn: () =>
@@ -152,26 +163,28 @@ export function useLimitDownPool(tradeDate?: string) {
         "/market/limit-down-pool",
         { page_size: 200, date: tradeDate || undefined }
       ),
-    refetchInterval: tradeDate ? false : 10000,
+    refetchInterval: tradeDate || !live ? false : 10000,
   });
 }
 
 /** 封单走势：30s 刷新。 */
 export function useSealSnapshot() {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "seal-snapshot"],
     queryFn: () => apiGet<ToolResult<SealFact>>("/market/seal-snapshot", undefined),
-    refetchInterval: 30000,
+    refetchInterval: live ? 30000 : false,
   });
 }
 
 /** 板块水位：60s 刷新。 */
 export function useSectorWater(kind = "industry", limit = 8) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "sector-water", kind, limit],
     queryFn: () =>
       apiGet<ToolResult<SectorWaterFact>>("/market/sector-water", { kind, limit }),
-    refetchInterval: 60000,
+    refetchInterval: live ? 60000 : false,
   });
 }
 
@@ -183,6 +196,7 @@ export function useAuctionBoard(
   filter: "all" | "limit" | "up3" | "down3" = "all",
   q = ""
 ) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "auction-board", page, pageSize, order, filter, q],
     queryFn: () =>
@@ -193,12 +207,13 @@ export function useAuctionBoard(
         filter,
         q: q || undefined,
       }),
-    refetchInterval: 30000,
+    refetchInterval: live ? 30000 : false,
   });
 }
 
 /** 连板天梯：最新日 10s 刷新；历史日定格不再轮询。`tradeDate` 省略=最新交易日。 */
 export function useLimitUpLadder(tradeDate?: string) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "limit-up-ladder", tradeDate ?? "latest"],
     queryFn: () =>
@@ -206,7 +221,7 @@ export function useLimitUpLadder(tradeDate?: string) {
         "/market/limit-up-ladder",
         tradeDate ? { date: tradeDate } : undefined
       ),
-    refetchInterval: tradeDate ? false : 10000,
+    refetchInterval: tradeDate || !live ? false : 10000,
   });
 }
 
@@ -222,16 +237,18 @@ export function useLimitUpDates(limit = 90) {
 
 /** 龙虎榜：10s 刷新。 */
 export function useDragonTiger(page = 1, pageSize = 50) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "dragon-tiger", page, pageSize],
     queryFn: () =>
       apiGet<ToolResult<DragonTigerFact>>("/market/dragon-tiger", { page, page_size: pageSize }),
-    refetchInterval: 10000,
+    refetchInterval: live ? 10000 : false,
   });
 }
 
 /** 龙虎榜明细（按日期，含派生列）。 */
 export function useLhbDetail(date?: string) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "lhb-detail", date ?? "latest"],
     queryFn: () =>
@@ -239,7 +256,7 @@ export function useLhbDetail(date?: string) {
         "/market/lhb/detail",
         date ? { date } : undefined
       ),
-    refetchInterval: 10000,
+    refetchInterval: live ? 10000 : false,
   });
 }
 
@@ -272,15 +289,17 @@ export function useLhbProfiles(limit = 50) {
 
 /** 强势股池（冲刺）。 */
 export function useSprintPool() {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "sprint-pool"],
     queryFn: () => apiGet<ToolResult<PoolFact>>("/market/sprint-pool", undefined),
-    refetchInterval: 10000,
+    refetchInterval: live ? 10000 : false,
   });
 }
 
 /** 板块资金流：10s 刷新。 */
 export function useSectorFlow(kind: "industry" | "concept" = "industry", page = 1, pageSize = 50) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "sector-flow", kind, page, pageSize],
     queryFn: () =>
@@ -289,13 +308,14 @@ export function useSectorFlow(kind: "industry" | "concept" = "industry", page = 
         page,
         page_size: pageSize,
       }),
-    refetchInterval: 10000,
+    refetchInterval: live ? 10000 : false,
   });
 }
 
 /* -------------------- 个股详情（现价与五档 5 秒一轮，K 线按需） -------------------- */
 
 export function useQuote(code: string | null) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "quote", code],
     queryFn: () => {
@@ -303,13 +323,14 @@ export function useQuote(code: string | null) {
       return apiGet<ToolResult<Quote>>(`/market/quote/${code}`);
     },
     enabled: Boolean(code),
-    refetchInterval: 5000,
+    refetchInterval: live ? 5000 : false,
     refetchIntervalInBackground: false,
   });
 }
 
 /** 买卖五档：5 秒一轮（腾讯源内部 1s 防抖；盘后走库基本不变）。 */
 export function useDepth(code: string | null) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "depth", code],
     queryFn: () => {
@@ -317,7 +338,7 @@ export function useDepth(code: string | null) {
       return apiGet<ToolResult<Depth>>(`/market/depth/${code}`);
     },
     enabled: Boolean(code),
-    refetchInterval: 5000,
+    refetchInterval: live ? 5000 : false,
     refetchIntervalInBackground: false,
     placeholderData: keepPreviousData,
   });
@@ -348,6 +369,7 @@ export function useStockKline(
  * 传历史日 = 读库（`kline_minute` 基本不变，不轮询）。
  */
 export function useStockMinute(code: string | null, tradeDate?: string | null) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "minute", code, tradeDate ?? "today"],
     queryFn: () => {
@@ -357,7 +379,7 @@ export function useStockMinute(code: string | null, tradeDate?: string | null) {
       });
     },
     enabled: Boolean(code),
-    refetchInterval: tradeDate ? false : 30_000,
+    refetchInterval: tradeDate || !live ? false : 30_000,
     refetchIntervalInBackground: false,
     placeholderData: keepPreviousData,
   });
@@ -365,6 +387,7 @@ export function useStockMinute(code: string | null, tradeDate?: string | null) {
 
 /** 个股详情聚合（行情 + 估值/资金 + 涨停/龙虎榜身份）。 */
 export function useStockProfile(code: string | null) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "profile", code],
     queryFn: () => {
@@ -374,20 +397,22 @@ export function useStockProfile(code: string | null) {
       );
     },
     enabled: Boolean(code),
-    refetchInterval: 5000,
+    refetchInterval: live ? 5000 : false,
   });
 }
 
 /** 盘面情绪：盘中 3s 刷新（三池是实时快照，盘后走库）。 */
 export function useBoardHistory(days = 30) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "board-history", days],
     queryFn: () => apiGet<ToolResult<BoardHistoryFact>>("/market/board-history", { days }),
-    refetchInterval: 30_000,
+    refetchInterval: live ? 30_000 : false,
   });
 }
 
 export function useEmotion(tradeDate?: string) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "emotion", tradeDate ?? "latest"],
     queryFn: () =>
@@ -395,7 +420,7 @@ export function useEmotion(tradeDate?: string) {
         "/market/emotion",
         tradeDate ? { date: tradeDate } : undefined
       ),
-    refetchInterval: tradeDate ? false : 3000,
+    refetchInterval: tradeDate || !live ? false : 3000,
     staleTime: 3000,
   });
 }
@@ -408,6 +433,7 @@ export function useSectorBoard(
   sort: string,
   q?: string,
 ) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "sector-board", kind, page, pageSize, sort, q ?? ""],
     queryFn: () =>
@@ -418,29 +444,31 @@ export function useSectorBoard(
         sort,
         ...(q ? { q } : {}),
       }),
-    refetchInterval: 60000,
+    refetchInterval: live ? 60000 : false,
     placeholderData: keepPreviousData,
   });
 }
 
 /** 板块资金池：最新资金流日的主力净流入/净流出榜。 */
 export function useSectorPool(kind = "industry", limit = 6) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "sector-pool", kind, limit],
     queryFn: () =>
       apiGet<ToolResult<SectorPoolFact>>("/market/sector-pool", { kind, limit }),
-    refetchInterval: 60000,
+    refetchInterval: live ? 60000 : false,
   });
 }
 
 /** 板块详情：概况 + 近 N 日占比曲线 + 资金曲线 + 成分股。 */
 export function useSectorProfile(code: string | null, days = 60) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "sector-profile", code, days],
     queryFn: () =>
       apiGet<ToolResult<SectorProfileFact>>(`/market/sector/${code}/profile`, { days }),
     enabled: Boolean(code),
-    refetchInterval: 60000,
+    refetchInterval: live ? 60000 : false,
   });
 }
 

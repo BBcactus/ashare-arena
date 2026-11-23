@@ -7,21 +7,26 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime
+from datetime import date, datetime, time
 
 from app.marketdata.application.trading_dates import resolve_trade_date
 from app.marketdata.domain.ports import MarketSnapshotPort, TradingCalendarPort, ZtReasonPort
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import DataUnavailable, LocalDataMissing
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import (
     DRAGON_TIGER_READY,
     ZT_POOL_READY,
+    combine_cn,
     is_locked,
     now_cn,
     snapshot_as_of,
 )
 
 LhbDecorator = Callable[[list[dict]], Awaitable[list[dict]]]
+
+# 读库还是回源，evidence 要跟着说清楚；否则 agent 会以为每次都是现场拉的
+_FLOW_HISTORY_EVIDENCE = "本地 sector_flow_daily（东财 fflow/daykline 按日沉淀；缺行报 gap）"
+_ZT_REASON_EVIDENCE = "本地 zt_reason（同花顺涨停揭秘；当日 15:06 定格后读库，未定格读实时源）"
 
 _POOL_META = {
     "zt": ("涨停池", "东财 push2ex getTopicZTPool"),
@@ -278,6 +283,10 @@ class GetSectorFlow:
         degraded: str | None = None
         try:
             flows = await self._port.get_sector_flow(kind)
+        except LocalDataMissing as exc:
+            # 盘后库内没有这天：换新浪也补不出当天的主力净流入（备用源本来就没这列），
+            # 直接报缺口让采集任务补齐，别把「库缺一天」伪装成「降级可用」。
+            return missing(str(exc), evidence="sector_flow_daily（本地库）")
         except DataUnavailable as exc:
             if self._fallback is None:
                 return missing(str(exc), evidence="东财 push2 clist/get 板块资金流")
@@ -354,6 +363,13 @@ class GetSectorFlow:
 
 
 class GetSectorMembers:
+    """板块成分股当前快照（仍走上游）。
+
+    为什么不读库（item 117 审计结论）：`sector_member` 只在 16:00 落了「当前成分 + 权重」，
+    没有价格/涨跌幅/成交额/换手率——成分股是**当前状态**而不是按日的事实，历史日补不回来；
+    这里要的是每只成分股的价格，本库结构上不覆盖，等采集片给成分表补行情列再切。
+    """
+
     def __init__(self, port: MarketSnapshotPort) -> None:
         self._port = port
 
@@ -376,6 +392,8 @@ class GetSectorMembers:
 
 
 class GetSectorFlowHistory:
+    """板块资金流历史：历史日是终值，读 `sector_flow_daily`（15:40 采集），库空报缺口不回源。"""
+
     def __init__(self, port: MarketSnapshotPort) -> None:
         self._port = port
 
@@ -383,17 +401,22 @@ class GetSectorFlowHistory:
         try:
             points = await self._port.get_sector_flow_history(sector_code, days)
         except DataUnavailable as exc:
-            return missing(str(exc), evidence="东财 push2his fflow/daykline/get")
+            return missing(str(exc), evidence=_FLOW_HISTORY_EVIDENCE)
         if not points:
-            return missing(f"{sector_code} 无资金流历史", evidence="东财 push2his fflow/daykline/get")
+            return missing(f"{sector_code} 无资金流历史", evidence=_FLOW_HISTORY_EVIDENCE)
         return ok(
             {
                 "sector_code": sector_code.upper(),
                 "count": len(points),
                 "points": [p.to_payload() for p in points],
             },
-            evidence="东财 push2his fflow/daykline/get（板块 kline/get 的 f62 恒 0）",
-            as_of=now_cn(),
+            evidence=_FLOW_HISTORY_EVIDENCE,
+            # 读库时数据时点是最后一根日线（15:00 定格），不是「现在」
+            as_of=(
+                combine_cn(points[-1].trade_date, time(15, 0))
+                if points[-1].source == "db"
+                else now_cn()
+            ),
         )
 
 
@@ -422,7 +445,7 @@ class GetZtReasons:
         try:
             rows = await self._port.get_zt_reasons(resolved.trade_date)
         except DataUnavailable as exc:
-            return missing(str(exc), evidence="同花顺 dataapi limit_up_pool", as_of=as_of)
+            return missing(str(exc), evidence=_ZT_REASON_EVIDENCE, as_of=as_of)
         return ok(
             {
                 "trade_date": resolved.trade_date.isoformat(),
@@ -431,7 +454,7 @@ class GetZtReasons:
                 "stocks": [row.to_payload() for row in rows],
                 "notes": [],
             },
-            evidence="同花顺涨停揭秘 reason_type（原样整串 + tags 拆分）",
+            evidence=_ZT_REASON_EVIDENCE,
             as_of=as_of,
         )
 

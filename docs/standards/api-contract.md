@@ -449,6 +449,24 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 
 **覆盖统计**：17 个实体、**168 个字段**（含 3.17 的 4 个实体）。
 
+### 3.18 行情读路径：DB-first（item 117）
+
+行情接口分两类，前端只需知道「什么时候会收到 `gap` 而不是数据」。判据是**数据是否当日定格**：定格后（过去日 / 当天过采集时点）只读本地库，库空就报缺口，**请求里不再回源**；只有盘中会变的才走上游。
+
+| 端点 | 数据来源 / 定格时点 | 库空时 |
+|---|---|---|
+| `/market/limit-up-pool`、`/limit-down-pool`、`/broken-board-pool`、`/sprint-pool` | `zt_pool`/`zb_pool`/`dt_pool`/`sprint_pool`，当日 15:05–15:06 定格 | `gap`，不回源 |
+| `/market/dragon-tiger`、`/dragon-tiger/detail`、`/lhb/detail`、`/lhb/*` | `lhb_record`/`lhb_seat`，当日 16:10 定格 | `gap`，不回源 |
+| `/market/zt-reasons` | `zt_reason`，当日 15:06 定格 | `gap`，不回源 |
+| `/market/emotion`、`/sector-board`、`/sector-water`、`/sector-pool`、`/sector/{code}/profile`、`/board-history`、`/auction*`、`/news*` | 本地库（此前已如此） | `gap` |
+| `/market/sector/{sector_code}/flow-history` | `sector_flow_daily`（15:40 采集）；**没有实时源** | `gap`，不回源 |
+| `/market/quote/{code}`、`/quotes` | 优先库内当日日线还原；当日日线未入库才走上游 | 回源（当日日线由 15:10 起的回补任务逐步补齐，结构性缺口，见 roadmap #8） |
+| `/market/depth/{code}`、`/minute/{code}`、`/ranking` | 上游实时（五档 / 当日分时 / 全市场截面） | 透传上游错误 |
+
+`gap` 文案直接面向用户，例如「本地库没有 2026-11-20 涨停池数据（每日 15:05 采集后可用）」，**不再出现 `sync_marketdata` 这类运维命令**。前端按 §9 第 3 条把它显示出来即可，不要当空态吞掉。
+
+**本次新增字段（只加不改）**：`/market/sector/{sector_code}/flow-history` 的 `fact.points[]` 增 `source`——`"db"` = 本地 `sector_flow_daily`，`"eastmoney"` = 现场源/历史存量。同一端点的 `as_of` 在读库时改为「最后一根日线的 15:00」（原来拿请求时刻冒充）。涨停原因、池子、龙虎榜只改 `evidence` 文字（写清读的是本地哪张表），字段不变。
+
 ## 4. 序列化类型对照
 
 **根因**：`backend/app/shared/kernel/result.py:15-21`

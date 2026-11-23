@@ -70,6 +70,7 @@ from app.marketdata.infrastructure.db_snapshot import (
     LockedFirstKline,
     LockedFirstQuote,
     LockedFirstSnapshot,
+    LockedFirstZtReasons,
 )
 from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
@@ -273,7 +274,9 @@ class MarketDataContainer:
         self.get_depth = GetDepth(self.tencent)
         self.get_kline = GetKline(self.kline_port)
         self.get_index_kline = GetIndexKline(self.kline_port)
-        self.get_zt_reasons = GetZtReasons(self.ths, self.calendar)
+        self.get_zt_reasons = GetZtReasons(
+            LockedFirstZtReasons(self.db_snapshot, self.ths), self.calendar
+        )
         self.get_zt_pool = GetZtPool(self.snapshot_port, self.calendar)
         self.get_limit_up_ladder = GetLimitUpLadder(
             self.get_zt_pool, reasons=self.get_zt_reasons
@@ -284,7 +287,8 @@ class MarketDataContainer:
         self.get_dragon_tiger = GetDragonTiger(self.snapshot_port, self.calendar)
         self.get_sector_flow = GetSectorFlow(self.snapshot_port, fallback=self.sina)
         self.get_sector_members = GetSectorMembers(self.primary)
-        self.get_sector_flow_history = GetSectorFlowHistory(self.primary)
+        # 板块资金流历史是逐日终值：只读库（15:40 采集），库空报缺口，不再现场打 daykline
+        self.get_sector_flow_history = GetSectorFlowHistory(self.db_snapshot)
         self.get_lhb_detail = GetLhbDetail(
             self.snapshot_port, self.calendar, decorator=self._decorate_lhb
         )

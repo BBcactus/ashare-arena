@@ -139,3 +139,25 @@ export function formatBeijingClockMs(
   const millis = String(date.getMilliseconds()).padStart(3, "0");
   return `${parts.hour}:${parts.minute}:${parts.second}.${millis}`;
 }
+
+/** 集合竞价开始（09:15）到收盘集合竞价结束（15:05）：北京时间。 */
+const MARKET_LIVE_START_MINUTES = 9 * 60 + 15;
+const MARKET_LIVE_END_MINUTES = 15 * 60 + 5;
+
+/**
+ * 行情是否在「活」的时段：交易日（周一至周五）09:15–15:05（北京时间）。
+ *
+ * 用途是控制轮询：盘后池子/日线/资金流当天就不再变，再 3 秒拉一次只是白打上游
+ * （item 117 的起因）。只按星期判断，**不认节假日**——节假日会多轮询几个小时，
+ * 但不影响正确性（后端读库，节假日返回的也是最近交易日终值）。
+ */
+export function isMarketLive(now: Date = new Date()): boolean {
+  const parts = beijingParts(now.toISOString());
+  if (!parts) return false;
+  const weekday = new Date(
+    Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day))
+  ).getUTCDay(); // 0 = 周日，6 = 周六
+  if (weekday === 0 || weekday === 6) return false;
+  const minutes = Number(parts.hour) * 60 + Number(parts.minute);
+  return minutes >= MARKET_LIVE_START_MINUTES && minutes < MARKET_LIVE_END_MINUTES;
+}

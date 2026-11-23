@@ -33,7 +33,7 @@ from app.marketdata.domain.models import (
 from app.marketdata.domain.sentiment import PREMIUM_RATIO_MAX, normalize_premium_ratio
 from app.marketdata.infrastructure.db_snapshot import LockedFirstSnapshot
 from app.notification.domain.models import Notification
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import DataUnavailable, LocalDataMissing
 from app.shared.kernel.time import CN_TZ, to_beijing_iso
 from scripts.normalize_pct_columns import ALREADY_NORMALIZED_MAX, RATIO_SINCE, _pending
 
@@ -463,18 +463,22 @@ async def test_dragon_tiger_reads_db_after_close() -> None:
     assert live.calls == []
 
 
-async def test_dragon_tiger_falls_back_to_live_when_db_empty() -> None:
-    """库空（当日没跑 lhb 同步）：回落上游，不把「库空」当「无上榜」。"""
+async def test_dragon_tiger_reports_gap_when_db_empty() -> None:
+    """库空（当日没跑 lhb 同步）：报缺口、不回源（item 117，2026-11-23 owner 口径）。
+
+    16:00 后上游给的也是同一份终值，回源只是把「采集没跑」伪装成「上游可用」，
+    且龙虎榜页在轮询下会持续重试。缺的那天等 `lhb` 采集任务补齐。
+    """
     db = _DragonDb([], error=DataUnavailable("本地库没有 2026-11-20 龙虎榜"))
     live_rows = [_dragon("600000", source="eastmoney")]
     live = _DragonLive(live_rows)
     port = LockedFirstSnapshot(db, live)  # type: ignore[arg-type]
 
-    rows = await port.get_dragon_tiger(FLOW_DAY)
+    with pytest.raises(LocalDataMissing, match="本地库没有 2026-11-20 龙虎榜"):
+        await port.get_dragon_tiger(FLOW_DAY)
 
-    assert rows == live_rows
     assert db.calls == [FLOW_DAY]
-    assert live.calls == [FLOW_DAY]
+    assert live.calls == []
 
 
 # --------------------------------------------------------------------- M4
