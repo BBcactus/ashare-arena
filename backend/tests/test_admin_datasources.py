@@ -319,7 +319,7 @@ def test_validate_at_rejects_garbage() -> None:
 
 
 def test_seal_has_no_at_param() -> None:
-    """seal 一天三个时点，单个 at 表达不了 → 整体不开放时点编辑。"""
+    """seal 一天四个时点，单个 at 表达不了 → 整体不开放时点编辑。"""
     spec = endpoint("seal")
     assert "at" not in spec.editable_params
     assert "at" not in spec.limits()

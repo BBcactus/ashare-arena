@@ -45,5 +45,10 @@ class TaskRunWriterPort(Protocol):
     async def abandon_running(
         self, *, finished_at: datetime, older_than: timedelta | None = None
     ) -> int:
-        """进程启动时把上个进程遗留的 running 行收尾成 error（返回处理行数）。"""
+        """把上个进程遗留的 running 行收尾成 error（返回处理行数）。
+
+        **启动时传 `older_than=timedelta(0)`**：那一刻没有别的实例在跑，所有 running
+        行都是孤儿，不该按年龄等着；`older_than=None` 走实现的默认阈值（2 小时），
+        只用于进程活着时的周期兜底（任务被静默取消、没走收尾）。
+        """
         ...

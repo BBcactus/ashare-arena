@@ -75,6 +75,11 @@ jobs:
         working-directory: backend
         run: python ../scripts/check_docs.py
 
+      # 休市表判错不会报错，只会静默地把休市日当交易日：年份覆盖 / 格式 / 预估年份必须门禁。
+      - name: 休市表校验
+        working-directory: backend
+        run: python ../scripts/check_holidays.py
+
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 15

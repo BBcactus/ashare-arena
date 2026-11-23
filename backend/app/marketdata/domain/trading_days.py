@@ -15,17 +15,24 @@ from __future__ import annotations
 import json
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 _HOLIDAYS_FILE = (
     Path(__file__).resolve().parents[1] / "infrastructure" / "holidays.json"
 )
 
+#: 休市表最少要有多少个休市日才算「这一年排完了」（A股一年 15–20 天，取保守下界）
+MIN_HOLIDAYS_PER_YEAR = 10
+
+
+def _load_payload() -> dict[str, Any]:
+    return json.loads(_HOLIDAYS_FILE.read_text(encoding="utf-8"))
+
 
 def _load_holidays() -> frozenset[date]:
     """读取休市表；`_note` / `_source` 这类非年份键跳过。"""
-    payload = json.loads(_HOLIDAYS_FILE.read_text(encoding="utf-8"))
     days: set[date] = set()
-    for key, values in payload.items():
+    for key, values in _load_payload().items():
         if not key.isdigit():
             continue
         days.update(date.fromisoformat(str(value)) for value in values)
@@ -35,9 +42,96 @@ def _load_holidays() -> frozenset[date]:
 #: 全部休市日（跨年份合并，查询 O(1)）
 HOLIDAYS: frozenset[date] = _load_holidays()
 
+#: 表里已排的年份（升序）
+HOLIDAY_YEARS: tuple[int, ...] = tuple(
+    sorted(int(key) for key in _load_payload() if key.isdigit())
+)
+
+#: 预估年份：国务院公告还没发布，按主要节日估的日期。当年还在预估 = 必须核对。
+ESTIMATED_YEARS: frozenset[int] = frozenset(
+    int(year) for year in _load_payload().get("_estimated_years", [])
+)
+
 
 def is_trading_day(day: date) -> bool:
     """工作日且不在休市表里 —— 不查库、不联网、不 await。"""
     if day.weekday() >= 5:  # 5=周六, 6=周日
         return False
     return day not in HOLIDAYS
+
+
+def validate_holidays(payload: dict[str, Any] | None = None) -> list[str]:
+    """休市表结构与口径校验，返回 error 文案（空列表 = 通过）。
+
+    校验的是「表的写法」而不是「日期对不对」——日期对不对只有国务院公告能证明，
+    那部分靠 `holiday_issues()` 的预估年份提醒和人工核对。
+    """
+    payload = _load_payload() if payload is None else payload
+    errors: list[str] = []
+    year_keys = [key for key in payload if not key.startswith("_")]
+    if not year_keys:
+        errors.append("休市表没有任何年份键")
+    seen: dict[date, str] = {}
+    for key in year_keys:
+        if not (len(key) == 4 and key.isdigit()):
+            errors.append(f"年份键 {key!r} 不是四位数字")
+            continue
+        year = int(key)
+        values = payload[key]
+        if not isinstance(values, list):
+            errors.append(f"{key}: 值必须是日期数组")
+            continue
+        if len(values) < MIN_HOLIDAYS_PER_YEAR:
+            errors.append(f"{key}: 只有 {len(values)} 天休市，少于 {MIN_HOLIDAYS_PER_YEAR} 天，像没排完")
+        for raw in values:
+            try:
+                day = date.fromisoformat(str(raw))
+            except ValueError:
+                errors.append(f"{key}: {raw!r} 不是 YYYY-MM-DD")
+                continue
+            if day.isoformat() != str(raw):
+                errors.append(f"{key}: {raw!r} 不是规范写法（应为 {day.isoformat()}）")
+            if day.year != year:
+                errors.append(f"{key}: {day.isoformat()} 的年份与键不符")
+            if day.weekday() >= 5:
+                errors.append(
+                    f"{day.isoformat()} 是周末：休市表只列工作日休市"
+                    "（调休上班的周六同样不开市，不必列）"
+                )
+            if day in seen:
+                errors.append(f"{day.isoformat()} 重复出现在 {seen[day]} 与 {key}")
+            seen[day] = key
+    for year in ESTIMATED_YEARS:
+        if year not in {int(key) for key in year_keys if key.isdigit()}:
+            errors.append(f"_estimated_years 里的 {year} 不在年份键里（拼写错误？）")
+    return errors
+
+
+def holiday_issues(today: date) -> tuple[list[str], list[str]]:
+    """休市表的 (errors, warnings)：error 阻塞合并，warning 进 CI 日志提醒更新。
+
+    覆盖范围口径：**当年 + 下一年**都必须在表里。国务院一般 11 月发布次年安排，
+    所以 11 月起缺下一年表就是 warning；当年还在用预估表则是 error——那会直接
+    让交易日判错（把休市日当交易日跑采集/下单）。
+    """
+    errors = validate_holidays()
+    warnings: list[str] = []
+    for year in (today.year, today.year + 1):
+        if year in HOLIDAY_YEARS:
+            continue
+        message = (
+            f"{year} 年休市表缺失：国务院公告发布后按公告补进 "
+            f"{_HOLIDAYS_FILE.name}（当年 + 下一年都必须有）"
+        )
+        (errors if year == today.year else warnings).append(message)
+    if today.year in ESTIMATED_YEARS:
+        errors.append(
+            f"{today.year} 年休市表仍是预估（公告未发布）：公告出来后必须逐日核对，"
+            "否则休市日会被当成交易日"
+        )
+    elif today.year + 1 in ESTIMATED_YEARS:
+        warnings.append(
+            f"{today.year + 1} 年休市表是预估：公告发布后逐日核对，并从 "
+            f"{_HOLIDAYS_FILE.name} 的 _estimated_years 里移除"
+        )
+    return errors, warnings

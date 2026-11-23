@@ -87,6 +87,22 @@ def _escape_like(value: str) -> str:
 # asyncpg 单条语句最多 32767 个参数（index_kline 10 列 → 3000 行就爆），按 1000 行分批
 _CHUNK = 1000
 
+# 封单快照 upsert 时要刷新的列（主键 trade_date+slot+code 不动）
+_SEAL_UPDATE_COLUMNS = (
+    "name",
+    "price",
+    "seal_amount",
+    "float_cap",
+    "seal_ratio",
+    "break_count",
+    "first_limit_time",
+    "board_count",
+    "ts",
+    "late",
+    "source",
+    "ingested_at",
+)
+
 
 def _chunks(rows: list[dict], size: int = _CHUNK):
     for start in range(0, len(rows), size):
@@ -830,13 +846,13 @@ class SqlSyncRepository:
 
     # -------------------------------------------------------------- 封单快照
     async def replace_seal_snapshot(self, trade_date, slot: str, rows, *, ingested_at: datetime) -> int:
-        await self._session.execute(
-            delete(SealSnapshot).where(
-                SealSnapshot.trade_date == trade_date, SealSnapshot.slot == slot
-            )
-        )
-        if not rows:
-            return 0
+        """幂等写入一槽封单快照：主键冲突即更新，本轮没采到的代码删掉。
+
+        旧写法是「先删后插」，在并发下会炸：15:05 补跑时三个槽同时解析成 15:00，
+        两个 writer 都通过了 DELETE，接着撞 `seal_snapshot` 主键（trade_date+slot+code），
+        抛 `UniqueViolationError` 整轮失败（2026-11-23 15:05:54 现场）。
+        upsert 先行、再按本轮代码集精确删除，重复跑同一槽结果一致，并发也不丢数据。
+        """
         values = [
             {
                 "trade_date": trade_date,
@@ -857,8 +873,27 @@ class SqlSyncRepository:
             }
             for row in rows
         ]
+        if not values:
+            await self._session.execute(
+                delete(SealSnapshot).where(
+                    SealSnapshot.trade_date == trade_date, SealSnapshot.slot == slot
+                )
+            )
+            return 0
         for chunk in _chunks(values):
-            await self._session.execute(insert(SealSnapshot).values(chunk))
+            statement = insert(SealSnapshot).values(chunk)
+            statement = statement.on_conflict_do_update(
+                index_elements=["trade_date", "slot", "code"],
+                set_={name: getattr(statement.excluded, name) for name in _SEAL_UPDATE_COLUMNS},
+            )
+            await self._session.execute(statement)
+        await self._session.execute(
+            delete(SealSnapshot).where(
+                SealSnapshot.trade_date == trade_date,
+                SealSnapshot.slot == slot,
+                SealSnapshot.code.not_in([value["code"] for value in values]),
+            )
+        )
         return len(values)
 
     # -------------------------------------------------------------- 盘中快照

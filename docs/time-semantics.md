@@ -78,9 +78,10 @@ code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_d
 
 - **历史交易日**：有 `index_kline` 数据的日期 = 交易日（沪深300/上证指数日线；法定节假日、调休休市日自然无数据）。
 - **今天/未来**：工作日且不在 `backend/app/marketdata/infrastructure/holidays.json` 里。
-  该文件只列**工作日里休市**的日子（周末由 `weekday()` 判定），覆盖 2025–2027，
-  **每年国务院公告放假安排后更新**。纯函数 `marketdata/domain/trading_days.is_trading_day(day)`
-  同步、零 IO、不查库不联网——时段判断这种高频路径要能直接调。
+  该文件只列**工作日里休市**的日子（周末由 `weekday()` 判定），年份覆盖由
+  `scripts/check_holidays.py` 门禁，维护流程见下节「休市表维护」。纯函数
+  `marketdata/domain/trading_days.is_trading_day(day)` 同步、零 IO、不查库不联网——
+  时段判断这种高频路径要能直接调。
 - **分界**（`shared/infra/calendar.py`）：`TradingCalendar.is_trading_day(d)` 中
   `d < today` 走日线 bisect，`d >= today` 走休市表纯函数。
 - **初始化**：拉一次全量指数日线，提取所有 `trade_date` 建立交易日集合（缓存 + PG 表 `trade_calendar`）。
@@ -101,6 +102,32 @@ code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_d
   平台按 `trade_date_of(as_of)` 盖上 `2026-11-22` 发成 21 条 `origin='rule'` 事件。
   存量靠 `backend/scripts/audit_rule_events.py` 只读巡检（`--apply` 只加 `payload.invalid`
   标记，**不删行、不改 type/subject**）。
+
+#### 休市表维护（谁在什么时候补哪一年）
+
+休市表是**唯一能回答「今天开不开市」的离线判据**。它判错不会报错，只会静默地把休市日
+当交易日跑采集、发事件、算下单时间窗——所以缺年份、写错格式、用预估数据都必须能自动发现。
+
+- **文件**：`backend/app/marketdata/infrastructure/holidays.json`。只列**工作日里休市**的日子；
+  周末由 `weekday()` 判定，**调休上班的周六同样不开市，因此不进表**（这是 A 股与工作日历的差别）。
+- **覆盖口径**：**当年 + 下一年**都必须在表里。国务院办公厅一般在 **11 月**发布次年放假安排，
+  所以 11 月起缺下一年表就该动手；跨年还没补 = 1 月起交易日全判错。
+- **更新流程**（公告发布后，一次一条 PR）：
+  1. 按公告把新一年日期逐条加进 `holidays.json`（只加工作日里的休市日）；
+  2. 把该年从 `_estimated_years` 里删掉，`_source` 里补公告名称与日期；
+  3. 在 `backend/tests/test_holidays_maintenance.py` 的「已知日期」参数表里补 3–5 个
+     该年的具体日期（春节首日、国庆首日、除夕前后各一），钉死口径；
+  4. 跑 `python scripts/check_holidays.py` 与 `pytest tests/test_holidays_maintenance.py`。
+- **谁提醒**：`backend/scripts/check_holidays.py` 是门闸（CI 的 `休市表校验` 步，error 阻塞合并）：
+  - 当年仍在 `_estimated_years` = **error**（预估表会把休市日当交易日）；
+  - 下一年缺失或仍是预估 = **warning**（进 CI 日志，不阻塞）；
+  - 结构错（年份键非四位数字 / 日期非 `YYYY-MM-DD` / 年份与键不符 / 跨年份重复 / 列了周末 /
+    一年少于 `MIN_HOLIDAYS_PER_YEAR` 天）= **error**。
+  `holiday_issues(today)`（`marketdata/domain/trading_days.py`）是同一口径的纯函数，
+  `--today YYYY-MM-DD` 可按任意日期复核未来某年是否已覆盖。
+- **预估年份（当前：2027）**：公告未发布前，2027 年表是按主要节日估的，登记在
+  `_estimated_years` 里。预估只用于「未来某天的交易日」这类不影响当下账务的判断；
+  **公告发布后必须逐日核对**，不要因为「测试是绿的」就当作已确认。
 
 ## 4. 可重放（Replay）
 

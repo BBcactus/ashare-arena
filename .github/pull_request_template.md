@@ -18,5 +18,6 @@
 - [ ] `ruff check app tests` 干净
 - [ ] `alembic heads` 单头
 - [ ] `python scripts/check_docs.py` 0 error 0 warning
+- [ ] `python scripts/check_holidays.py` 0 error（休市表年份覆盖 / 格式 / 预估年份）
 - [ ] 改了前端则 `npx tsc -b --noEmit` + `npm run build` 通过
 - [ ] 改了 API / 数据模型 / MCP 工具则同步了 `docs/`

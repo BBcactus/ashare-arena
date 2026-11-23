@@ -33,7 +33,7 @@ from app.shared.kernel.errors import Forbidden, Unauthorized
 from app.shared.kernel.time import CN_TZ
 from app.system.api import admin_data_health_routes
 from app.system.application.data_health import GetDataHealth
-from app.system.domain.data_health import TABLE_SPECS, TRADE_DATE_TABLES
+from app.system.domain.data_health import SCHEDULE_CHECKS, TABLE_SPECS, TRADE_DATE_TABLES
 from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
 
 NOW = datetime(2026, 11, 23, 1, 20, tzinfo=CN_TZ)  # 周日凌晨，最近交易日 = 11-20
@@ -110,6 +110,14 @@ def _schema() -> MetaData:
     Table("user_capital", metadata, Column("id", Integer), Column("principal_id", Integer))
     Table("wake_policy", metadata, Column("agent_id", Integer))
     Table("oms_position", metadata, Column("id", Integer), Column("code", Text))
+    Table(
+        "task_run",
+        metadata,
+        Column("task_name", Text),
+        Column("status", Text),
+        Column("started_at", DateTime(timezone=True)),
+        Column("error", Text),
+    )
     return metadata
 
 
@@ -129,12 +137,12 @@ def _insert_dates(session: Session, metadata: MetaData, table: str, column: str,
     session.execute(target.insert(), [{column: day} for day in days])
 
 
-async def _run(session: Session, calendar: TradingCalendar | None = None):
+async def _run(session: Session, calendar: TradingCalendar | None = None, now: datetime | None = None):
     store = SqlDataHealthRepository(_SyncSession(session))
     use_case = GetDataHealth(
         store,
         _FakeCalendar(calendar or TradingCalendar(TRADING_DAYS)),
-        clock=lambda: NOW,
+        clock=lambda: now or NOW,
     )
     return await use_case.execute()
 
@@ -400,3 +408,152 @@ def test_calendar_is_the_source_of_expected_trade_date():
     assert not calendar.is_trading_day(date(2026, 11, 21))
     assert {spec.date_column for spec in TABLE_SPECS} == {"trade_date", "ingested_at"}
     assert len(TRADE_DATE_TABLES) == 19
+
+
+# ---------------------------------------------------------------------------
+# 8. 时点任务到点检查：09:20 基准权益 / 09:25 集合竞价
+# ---------------------------------------------------------------------------
+
+
+def _clock(day: str, clock: str) -> datetime:
+    return datetime.fromisoformat(f"{day}T{clock}").replace(tzinfo=CN_TZ)
+
+
+def _insert_run(
+    session: Session,
+    metadata: MetaData,
+    task_name: str,
+    *,
+    status: str,
+    started_at: datetime,
+    error: str | None = None,
+) -> None:
+    session.execute(
+        metadata.tables["task_run"].insert(),
+        [{"task_name": task_name, "status": status, "started_at": started_at, "error": error}],
+    )
+    session.commit()
+
+
+def _schedule(report) -> dict[str, object]:
+    return {check.task_name: check for check in report.schedule}
+
+
+def test_schedule_checks_cover_both_due_tasks():
+    assert [spec.task_name for spec in SCHEDULE_CHECKS] == [
+        "mandate-baseline",
+        "auction-snapshot",
+    ]
+
+
+async def test_schedule_before_due_is_pending(db):
+    """01:20 还没到 09:20：不是问题，不产生异常。"""
+    _metadata, session = db
+    report = await _run(session, now=_clock("2026-11-23", "01:20:00"))
+
+    assert {check.status for check in report.schedule} == {"pending"}
+    assert not any("仍未执行" in item.message for item in report.anomalies)
+
+
+async def test_schedule_non_trading_day_is_skipped(db):
+    """周日不检查：非交易日没有 09:20 基准，也不该报 fail。"""
+    _metadata, session = db
+    report = await _run(session, now=_clock("2026-11-22", "10:30:00"))
+
+    assert {check.status for check in report.schedule} == {"skipped"}
+    assert not any("仍未执行" in item.message for item in report.anomalies)
+
+
+async def test_schedule_missing_after_due_is_fail(db):
+    """交易日 10:30 还没有任何执行记录 → fail，并且进 anomalies。"""
+    _metadata, session = db
+    report = await _run(session, now=_clock("2026-11-23", "10:30:00"))
+
+    schedule = _schedule(report)
+    assert schedule["mandate-baseline"].status == "missing"
+    assert schedule["auction-snapshot"].status == "missing"
+    messages = [item.message for item in report.anomalies]
+    assert any("mandate-baseline 到 09:20 仍未执行" in message for message in messages)
+    assert any("auction-snapshot 到 09:25 仍未执行" in message for message in messages)
+    # 排序契约：fail 在前
+    assert report.anomalies[0].severity == "fail"
+
+
+async def test_schedule_ok_when_tasks_ran_and_auction_has_rows(db):
+    metadata, session = db
+    _insert_run(
+        session,
+        metadata,
+        "mandate-baseline",
+        status="ok",
+        started_at=_clock("2026-11-23", "09:20:01"),
+    )
+    _insert_run(
+        session,
+        metadata,
+        "auction-snapshot",
+        status="ok",
+        started_at=_clock("2026-11-23", "09:25:10"),
+    )
+    _insert_dates(
+        session, metadata, "auction_daily", "trade_date", [date(2026, 11, 23)] * 5
+    )
+
+    report = await _run(session, now=_clock("2026-11-23", "10:30:00"))
+
+    assert {check.status for check in report.schedule} == {"ok"}
+    assert not any("仍未执行" in item.message for item in report.anomalies)
+
+
+async def test_schedule_ok_run_without_auction_rows_is_empty(db):
+    """任务成功但 auction_daily 0 行（窗口外被跳过）等于没产出。"""
+    metadata, session = db
+    _insert_run(
+        session,
+        metadata,
+        "auction-snapshot",
+        status="ok",
+        started_at=_clock("2026-11-23", "09:25:10"),
+    )
+
+    report = await _run(session, now=_clock("2026-11-23", "10:30:00"))
+
+    check = _schedule(report)["auction-snapshot"]
+    assert check.status == "empty"
+    assert check.severity == "fail"
+    assert any("auction_daily 当天 0 行" in item.message for item in report.anomalies)
+
+
+async def test_schedule_failed_run_reports_error(db):
+    metadata, session = db
+    _insert_run(
+        session,
+        metadata,
+        "mandate-baseline",
+        status="error",
+        started_at=_clock("2026-11-23", "09:20:01"),
+        error="RuntimeError: 账户库连接失败",
+    )
+
+    report = await _run(session, now=_clock("2026-11-23", "10:30:00"))
+
+    check = _schedule(report)["mandate-baseline"]
+    assert check.status == "failed"
+    assert any("账户库连接失败" in item.message for item in report.anomalies)
+
+
+async def test_schedule_running_after_due_is_warn(db):
+    metadata, session = db
+    _insert_run(
+        session,
+        metadata,
+        "mandate-baseline",
+        status="running",
+        started_at=_clock("2026-11-23", "09:20:01"),
+    )
+
+    report = await _run(session, now=_clock("2026-11-23", "10:30:00"))
+
+    check = _schedule(report)["mandate-baseline"]
+    assert check.status == "running"
+    assert check.severity == "warn"
