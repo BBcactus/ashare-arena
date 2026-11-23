@@ -21,6 +21,7 @@ from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, Ad
 from app.shared.audit.store import list_audit_page
 from app.shared.events.domain.models import EventRecord
 from app.shared.kernel.errors import DomainError, Forbidden, Unauthorized
+from app.shared.kernel.time import to_beijing_iso
 from app.system.api import admin_audit_routes
 from app.system.api.admin_audit_routes import admin_audit_trace, admin_list_audit
 
@@ -149,7 +150,10 @@ async def test_detail_is_returned_verbatim():
     paged = await list_audit_page(session)
 
     assert paged["items"][0]["detail"] == {"enabled": True, "reason": "事故演练"}
-    assert paged["items"][0]["created_at"] == "2026-11-20T02:00:00+00:00"
+    # HTTP 出口统一北京时间：库里 UTC 02:00 → `+08:00`（docs/standards/time.md §2）
+    assert paged["items"][0]["created_at"] == to_beijing_iso(
+        datetime(2026, 11, 20, 2, 0, tzinfo=UTC)
+    )
 
 
 async def test_endpoint_returns_flat_paging_shape():
@@ -345,8 +349,8 @@ async def test_trace_view_is_ascending_with_summary(monkeypatch: pytest.MonkeyPa
         "audit_count": 3,
         "event_count": 2,
         "actions": ["order.place", "risk.check", "match.fill"],
-        "first_at": "2026-11-20T02:00:00+00:00",
-        "last_at": "2026-11-20T02:00:40+00:00",
+        "first_at": to_beijing_iso(datetime(2026, 11, 20, 2, 0, tzinfo=UTC)),
+        "last_at": to_beijing_iso(datetime(2026, 11, 20, 2, 0, 40, tzinfo=UTC)),
         "duration_ms": 40_000,
         "truncated": False,
     }

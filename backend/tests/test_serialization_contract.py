@@ -1,0 +1,233 @@
+"""跨端序列化契约：Decimal 必须是字符串、datetime 必须是 `+08:00`。
+
+**为什么值得一条测试**：FastAPI 会把 `Decimal` 原样丢进 JSON（`17.35`，number），
+而 SQLAlchemy `Numeric` 读出来是 `Decimal`；前端 `types.ts` 若按 number 声明，
+TypeScript 抓不到，运行时才炸——2026-11-23 `/market/candidates` 白屏（`e282b2e`）
+就是这么来的。口径见 `docs/standards/api-contract.md` §4：
+
+| Python | JSON |
+|---|---|
+| `Decimal`（Numeric 列） | **string**（`"17.350"`，保留标度） |
+| `float` | number |
+| `int` | number |
+| `datetime` | ISO 字符串，**必须 `+08:00`** |
+| `date` | `"YYYY-MM-DD"` |
+
+本文件对核心端点逐字段断言。字段表变化时先改这里，再改前端类型声明。
+"""
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from app.shared.kernel.schemas import BeijingDateTime
+
+module_loop = pytest.mark.asyncio(loop_scope="session")
+
+#: 断言失败时统一附在消息后：让后来者知道为什么必须是字符串，而不是照抄改断言。
+STRING_RULE = (
+    "该字段必须是字符串（前端按 string 声明并用 toNumber 转数值）；"
+    "返回 number 会让「金额精度」和「前端类型」两边同时失去约束，"
+    "先例见 2026-11-23 /market/candidates 白屏（commit e282b2e）。口径："
+    "docs/standards/api-contract.md §4。"
+)
+TIME_RULE = (
+    "时间字段必须是带 +08:00 的 ISO 字符串（docs/standards/time.md §2）；"
+    "出现 +00:00 / 无时区说明有出口绕过了 to_beijing_iso。"
+)
+
+DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _get(payload: dict[str, Any], path: str) -> Any:
+    """按 `a.b.c` 取值；路径不存在直接失败（字段改名比字段变类型更该被看见）。"""
+    current: Any = payload
+    for part in path.split("."):
+        assert isinstance(current, dict), f"取值路径 {path} 在 {part} 处不是对象"
+        assert part in current, f"响应里没有字段 {path}（字段被改名或没返回）"
+        current = current[part]
+    return current
+
+
+def _assert_str(payload: dict[str, Any], path: str) -> str:
+    value = _get(payload, path)
+    assert isinstance(value, str), f"{path} = {value!r}（{type(value).__name__}）。{STRING_RULE}"
+    return value
+
+
+def _assert_int(payload: dict[str, Any], path: str) -> int:
+    """整数计数类字段本就该是 number：显式断言，避免有人「顺手统一成字符串」。"""
+    value = _get(payload, path)
+    assert isinstance(value, int) and not isinstance(value, bool), (
+        f"{path} = {value!r} 应为整数（计数/序号类不是 Numeric 列，保持 number）"
+    )
+    return value
+
+
+def _walk_strings(value: Any, path: str = "") -> list[tuple[str, str]]:
+    if isinstance(value, dict):
+        rows: list[tuple[str, str]] = []
+        for key, item in value.items():
+            rows.extend(_walk_strings(item, f"{path}.{key}" if path else key))
+        return rows
+    if isinstance(value, list):
+        rows = []
+        for index, item in enumerate(value):
+            rows.extend(_walk_strings(item, f"{path}[{index}]"))
+        return rows
+    if isinstance(value, str):
+        return [(path, value)]
+    return []
+
+
+def _assert_all_times_beijing(payload: dict[str, Any]) -> None:
+    """任何形如 datetime 的字符串都必须以 `+08:00` 结尾（D1 的机器化门禁）。"""
+    bad = [
+        f"{path} = {value!r}"
+        for path, value in _walk_strings(payload)
+        if DATETIME_RE.match(value) and not value.endswith("+08:00")
+    ]
+    assert not bad, "这些时间字段不是 +08:00：\n" + "\n".join(bad) + f"\n{TIME_RULE}"
+
+
+def _first(items: Any) -> dict[str, Any]:
+    assert isinstance(items, list) and items, "端点返回空列表，无法断言字段契约（真库缺数据）"
+    first = items[0]
+    assert isinstance(first, dict)
+    return first
+
+
+# ---------------------------------------------------------------- 类型出口本身
+
+
+class _BeijingTimeOut(BaseModel):
+    at: BeijingDateTime
+
+
+def test_beijing_datetime_type_serializes_to_plus_8() -> None:
+    """`BeijingDateTime` 是响应模型的唯一正确写法；它坏了，以后所有新字段都坏。"""
+    raw = datetime(2026, 11, 23, 1, 30, tzinfo=UTC)  # UTC 01:30 = 北京 09:30
+    dumped = _BeijingTimeOut(at=raw).model_dump_json()
+    assert "2026-11-23T09:30:00+08:00" in dumped, dumped
+
+
+# ---------------------------------------------------------------- analysis
+
+
+@module_loop
+async def test_candidates_numeric_fields_are_strings(api_client) -> None:
+    response = await api_client.get("/api/v1/analysis/candidates")
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    item = _first((data["fact"] or {}).get("items"))
+    for field in ("score", "seal_pct", "seal_amount", "turnover", "float_cap"):
+        _assert_str(item, field)
+    # 计数类保持 number（board_count / sector_zt / break_count 不是 Numeric 列）
+    for field in ("board_count", "sector_zt", "break_count"):
+        _assert_int(item, field)
+    # first_seal 是 time 列：只到秒，没有日期与时区（前端唯一允许切片的场景）
+    assert re.match(r"^\d{2}:\d{2}:\d{2}$", _assert_str(item, "first_seal")), item["first_seal"]
+    _assert_all_times_beijing(data)
+
+
+# ---------------------------------------------------------------- marketdata
+
+
+@module_loop
+async def test_limit_up_pool_price_fields_are_strings(api_client) -> None:
+    response = await api_client.get("/api/v1/market/limit-up-pool", params={"page_size": 5})
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    item = _first((data["fact"] or {}).get("stocks"))
+    for field in (
+        "price",
+        "change_pct",
+        "turnover_pct",
+        "seal_ratio",
+        "seal_amount",
+        "float_cap",
+        "amount",
+    ):
+        _assert_str(item, field)
+    for field in ("board_count", "limit_days", "break_count"):
+        _assert_int(item, field)
+    _assert_all_times_beijing(data)
+
+
+# ---------------------------------------------------------------- trading
+
+
+@module_loop
+async def test_account_money_fields_are_strings(api_client) -> None:
+    response = await api_client.get("/api/v1/portfolio/account")
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    fact = data["fact"]
+    for field in (
+        "initial_capital",
+        "cash",
+        "frozen_cash",
+        "available_cash",
+        "withdrawable_cash",
+        "day_start_equity",
+        "market_value",
+        "equity",
+        "total_pnl",
+    ):
+        _assert_str(fact, field)
+    # id 类是 number（account_id 才是规范名，id 是历史别名，见 api-contract §3.2）
+    for field in ("id", "account_id", "principal_id"):
+        _assert_int(fact, field)
+    day = _assert_str(fact, "day_start_date")
+    assert DATE_RE.match(day), f"day_start_date 必须是 YYYY-MM-DD，实际 {day!r}"
+    _assert_all_times_beijing(data)
+
+
+@module_loop
+async def test_position_price_fields_are_strings(api_client) -> None:
+    response = await api_client.get("/api/v1/portfolio/position")
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    item = _first((data["fact"] or {}).get("items"))
+    for field in ("cost_price", "last_price", "market_value", "pnl"):
+        _assert_str(item, field)
+    for field in ("qty_total", "qty_available", "frozen_qty", "sellable_qty"):
+        _assert_int(item, field)
+    _assert_all_times_beijing(data)
+
+
+# ---------------------------------------------------------------- strategy
+
+
+@module_loop
+async def test_role_mandate_ratios_are_unit_floats(api_client) -> None:
+    """`mandate` 是 JSON 对象（不是 Numeric 列）：比例字段保持 number，但必须是 ratio。
+
+    前端 `formatRatioPct` 按 0.2 = 20% 渲染；这里挡住「百分数 20 混进 ratio 字段」。
+    """
+    response = await api_client.get("/api/v1/strategy/roles")
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    item = _first((data["fact"] or {}).get("items"))
+    mandate = _get(item, "mandate")
+    checked = 0
+    for key, value in mandate.items():
+        if not key.endswith(("_pct", "_rate")):
+            continue
+        checked += 1
+        assert isinstance(value, int | float) and not isinstance(value, bool), (
+            f"mandate.{key} 是比例字段，应为 number（前端 formatRatioPct），实际 {value!r}"
+        )
+        assert 0 <= float(value) <= 1, (
+            f"mandate.{key} = {value!r} 超出 [0,1]：ratio 字段存的是 0.2 不是 20"
+            "（docs/standards/api-contract.md §5.1）"
+        )
+    assert checked > 0, "mandate 里没有 *_pct/_rate 字段，契约测试失去意义"
+    for field in ("created_at", "updated_at"):
+        _assert_str(item, field)
+    _assert_all_times_beijing(data)

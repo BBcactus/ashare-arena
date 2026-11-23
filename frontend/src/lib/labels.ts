@@ -83,8 +83,8 @@ export type AuditSubjectType =
   | "wake_queue";
 /** Agent 的在线度（管理端列表，由最近一次心跳合成）。 */
 export type Liveness = "online" | "idle" | "offline";
-/** API Key / 配对码状态（`identity/domain/models.py`）。 */
-export type ApiKeyStatus = "active" | "revoked";
+/** API Key / 配对码状态（`identity/domain/models.py`），`expired` 是到期自动失效。 */
+export type ApiKeyStatus = "active" | "revoked" | "expired";
 /** 交易计划状态（`agent/domain/models.py` 的 PlanStatus）。 */
 export type PlanStatus =
   | "draft"
@@ -283,7 +283,39 @@ export const LIVENESS_LABEL: Record<Liveness, string> = {
 export const APIKEY_STATUS_LABEL: Record<ApiKeyStatus, string> = {
   active: "使用中",
   revoked: "已吊销",
+  expired: "已过期",
 };
+
+/** 委托状态（`trading/domain/models.py` 的 `OrderStatus`）；拒单不入库，没有 rejected。 */
+export type OrderStatus =
+  | "submitted"
+  | "partial"
+  | "filled"
+  | "cancelled"
+  | "expired";
+
+export const ORDER_STATUS_LABEL: Record<OrderStatus, string> = {
+  submitted: "已报",
+  partial: "部分成交",
+  filled: "已成交",
+  cancelled: "已撤单",
+  expired: "收盘废单",
+};
+
+/** 买卖方向（`trading/domain/models.py` 的委托 `side`）。 */
+export type OrderSide = "buy" | "sell";
+
+export const ORDER_SIDE_LABEL: Record<OrderSide, string> = {
+  buy: "买入",
+  sell: "卖出",
+};
+
+/** 委托状态机只到这五个值；`expired` 是日终作业写的，不是用户撤单。 */
+export const ORDER_STATUS_TERMINAL: readonly OrderStatus[] = [
+  "filled",
+  "cancelled",
+  "expired",
+];
 
 export const PLAN_STATUS_LABEL: Record<PlanStatus, string> = {
   draft: "草稿",
@@ -434,6 +466,145 @@ export const DATA_SOURCE_LABEL: Record<DataSourceCode, string> = {
   ths: "同花顺",
   cls: "财联社",
   wscn: "华尔街见闻",
+};
+
+/**
+ * 后端 `StrEnum` 的中文名（`backend/app/.../domain/models.py`）。
+ *
+ * `docs/standards/labels.md` 的硬要求：后端每加一个枚举值，界面上就得有一行中文名，
+ * 否则哪天这个值落到页面上，用户看到的是 `contest_prize` 这种原始 code。
+ * 这条靠机器守：`backend/tests/test_query_param_contract.py` 的枚举覆盖用例
+ * 会扫后端所有 StrEnum 成员，和本文件里出现的字符串键比差集，缺一个就红。
+ *
+ * 这里的 Record 用封闭联合类型——tsc 也会在漏值时报错，两层保险。
+ */
+export type WatchOnTrigger = "every" | "once";
+
+export const WATCH_ON_TRIGGER_LABEL: Record<WatchOnTrigger, string> = {
+  every: "每天提醒",
+  once: "仅提醒一次",
+};
+
+/** agent 单轮对话的 SSE 事件种类（`ConversationEventKind`）。 */
+export type ConversationEventKind =
+  | "delta"
+  | "progress"
+  | "done"
+  | "error"
+  | "reset"
+  | "cancel"
+  | "block";
+
+export const CONVERSATION_EVENT_LABEL: Record<ConversationEventKind, string> = {
+  delta: "增量文本",
+  progress: "过程提示",
+  done: "本轮完成",
+  error: "本轮失败",
+  reset: "重绘全文",
+  cancel: "请求中断",
+  block: "结构化块",
+};
+
+/** 赛期类型（`competition/domain/models.py` 的 `Duration`）。 */
+export type ContestDuration =
+  | "sprint_30"
+  | "season_90"
+  | "half_180"
+  | "annual_365";
+
+export const CONTEST_DURATION_LABEL: Record<ContestDuration, string> = {
+  sprint_30: "30 天冲刺赛",
+  season_90: "90 天赛季",
+  half_180: "180 天半年赛",
+  annual_365: "365 天年度赛",
+};
+
+/** 报名方式（`Eligibility`）。 */
+export type ContestEligibility = "open" | "approval" | "invite";
+
+export const CONTEST_ELIGIBILITY_LABEL: Record<ContestEligibility, string> = {
+  open: "开放报名",
+  approval: "需审核",
+  invite: "邀请制",
+};
+
+/**
+ * 常设授权档位（`identity/domain/models.py` 与 `trading/domain/auto_level.py`
+ * 各定义一份同名枚举，值域相同）：L0 只读 / L1 半自动 / L2 全自动。
+ */
+export type AutoLevel = "L0" | "L1" | "L2";
+
+export const AUTO_LEVEL_LABEL: Record<AutoLevel, string> = {
+  L0: "L0 只读",
+  L1: "L1 半自动",
+  L2: "L2 全自动",
+};
+
+/** 会话种类（`SessionKind`）：唤醒会话 / 用户对话 / 桥接通道。 */
+export type SessionKind = "wake" | "chat" | "bridge";
+
+export const SESSION_KIND_LABEL: Record<SessionKind, string> = {
+  wake: "唤醒会话",
+  chat: "对话会话",
+  bridge: "桥接会话",
+};
+
+/** agent 绑定的执行端（`AgentEngine`）。 */
+export type AgentEngine = "claude" | "codex" | "dsh" | "workbuddy" | "other";
+
+export const AGENT_ENGINE_LABEL: Record<AgentEngine, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  dsh: "DSH",
+  workbuddy: "WorkBuddy",
+  other: "其他",
+};
+
+/** 通知模板类型（`NotificationKind`）；与后端 `NOTIFICATION_KIND_LABELS` 逐条对齐。 */
+export type NotificationKind =
+  | "risk_alert"
+  | "bust"
+  | "contest"
+  | "anomaly"
+  | "test";
+
+export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
+  risk_alert: "风控预警",
+  bust: "爆仓",
+  contest: "赛况",
+  anomaly: "异常",
+  test: "测试消息",
+};
+
+/** 投递通道（`Channel`）：邮件/短信是后续切片，值域先留全。 */
+export type NotificationChannel = "inbox" | "email" | "sms";
+
+export const NOTIFICATION_CHANNEL_LABEL: Record<NotificationChannel, string> = {
+  inbox: "站内信",
+  email: "邮件",
+  sms: "短信",
+};
+
+/** 资金流水类型（`LedgerType`）：交易三类 + 比赛三条通道 + 本金池进出两条。 */
+export type LedgerType =
+  | "buy"
+  | "sell"
+  | "fee"
+  | "contest_entry"
+  | "contest_prize"
+  | "contest_refund"
+  | "capital_in"
+  | "capital_out";
+
+export const LEDGER_TYPE_LABEL: Record<LedgerType, string> = {
+  buy: "买入",
+  sell: "卖出",
+  fee: "费用",
+  contest_entry: "报名费",
+  contest_prize: "比赛奖金",
+  contest_refund: "报名费退还",
+  capital_in: "资金转入",
+  capital_out: "资金转出",
 };
 
 /**

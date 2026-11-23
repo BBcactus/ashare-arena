@@ -21,6 +21,7 @@ from app.agent.domain.watch import (
     evaluate_watch,
     normalize_conditions,
 )
+from app.shared.kernel.time import to_beijing_iso
 from tests.test_chat_watchlist import FakeAgentRepo
 from tests.test_watch_evaluator import (
     NOW,
@@ -237,7 +238,7 @@ async def test_add_watch_persists_conditions_and_trigger() -> None:
 
     assert fact["conditions"] == [{"metric": "change_pct", "op": ">=", "value": "0.05"}]
     assert fact["on_trigger"] == "once"
-    assert fact["expires_at"] == datetime(2026, 11, 30, 7, 0, tzinfo=UTC).isoformat()
+    assert fact["expires_at"] == to_beijing_iso(datetime(2026, 11, 30, 7, 0, tzinfo=UTC))
     stored = repo.watch[0]
     assert stored.on_trigger is WatchOnTrigger.ONCE
     assert stored.expires_at == datetime(2026, 11, 30, 7, 0, tzinfo=UTC)
@@ -278,7 +279,7 @@ async def test_add_watch_accepts_naive_expires_at_as_shanghai_wall_time() -> Non
         agent_id=1, code="600000", expires_at="2026-11-30T15:00:00"
     )
     # 不带时区按上海墙上时间解析，落库前统一 UTC（15:00+08:00 == 07:00Z）
-    assert fact["expires_at"] == datetime(2026, 11, 30, 7, 0, tzinfo=UTC).isoformat()
+    assert fact["expires_at"] == to_beijing_iso(datetime(2026, 11, 30, 7, 0, tzinfo=UTC))
 
 
 def test_custom_trigger_value_is_stable() -> None:

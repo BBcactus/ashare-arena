@@ -299,3 +299,140 @@ def test_frontend_query_keys_are_declared_by_backend() -> None:
         if missing:
             problems.append(f"{file}: {skeleton} 传了后端没声明的 {missing}（已声明 {sorted(allowed)}）")
     assert not problems, "前端查询参数与后端签名不一致：\n" + "\n".join(problems)
+
+
+# -- 单位契约：ratio 字段不能混进百分数 ---------------------------------------------
+#
+# `docs/standards/api-contract.md` §5.1：`*_pct` / `*_rate` 后缀一律 ratio（0.2 = 20%）。
+# 这条机器化——真库里有涨停股 change_pct=0.10，写错成 10 时这里才看得见。
+
+#: （端点, fact 里装列表的键, 豁免字段 -> 理由）
+#: 豁免只收 api-contract §5.2 明确登记为「百分数原值、待回填」的字段。
+RATIO_ENDPOINTS: tuple[tuple[str, tuple[str, ...], dict[str, str], dict[str, Any]], ...] = (
+    (
+        "/api/v1/market/limit-up-pool",
+        ("stocks", "items"),
+        {},
+        {"page_size": 20},
+    ),
+    (
+        "/api/v1/analysis/candidates",
+        ("items",),
+        {
+            "seal_pct": "§5.2 例外：candidates.seal_pct 是百分数原值（待回填）",
+            "turnover": "§5.2 例外：candidates.turnover 是百分数原值（待回填）",
+        },
+        {},
+    ),
+)
+
+
+def _as_number(value: Any) -> float | None:
+    """Numeric 列按 api-contract §4 序列化成字符串（"0.0999"），但要能转成数。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _ratio_violations(value: Any, path: str, exempt: dict[str, str]) -> list[str]:
+    """递归找 `*_pct` / `*_rate` 字段，值必须是 ratio；返回越界清单。"""
+    hits: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            field = f"{path}.{key}" if path else key
+            if key.endswith(("_pct", "_rate")) and (
+                key not in exempt
+            ):
+                number = _as_number(item)
+                if number is None:
+                    hits.append(
+                        f"{field} = {item!r}（比例字段应是 number 或数值字符串）"
+                    )
+                elif abs(number) > 1:
+                    hits.append(
+                        f"{field} = {item!r} 超出 [-1,1]：ratio 字段存 0.2 不是 20"
+                        "（docs/standards/api-contract.md §5.1）"
+                    )
+            else:
+                hits.extend(_ratio_violations(item, field, exempt))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            hits.extend(_ratio_violations(item, f"{path}[{index}]", exempt))
+    return hits
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_ratio_fields_stay_within_unit_range(api_client: Any) -> None:
+    problems: list[str] = []
+    checked = 0
+    for path, list_keys, exempt, params in RATIO_ENDPOINTS:
+        response = await api_client.get(path, params=params)
+        assert response.status_code == 200, f"{path} → {response.status_code}: {response.text}"
+        fact = response.json()["data"]["fact"] or {}
+        rows: list[Any] = []
+        for key in list_keys:
+            if isinstance(fact.get(key), list):
+                rows.extend(fact[key])
+        if not rows:
+            continue  # 真库这天没数据：不是契约错，跳过
+        checked += len(rows)
+        problems.extend(_ratio_violations(rows, path, exempt))
+    if checked == 0:
+        pytest.skip("真库没有可用于 ratio 校验的行情数据（非交易日/未采集）")
+    assert not problems, "比例字段混进了百分数：\n" + "\n".join(problems)
+
+
+# -- 枚举标签覆盖：后端每个 StrEnum 成员，前端都要有中文名 -------------------------
+#
+# `docs/standards/labels.md`：后端每加一个枚举值，界面就得有一行中文名。
+# 这里静态扫两边字符串集合比差集，不依赖运行 —— 新增枚举忘加中文时先红。
+
+DOMAIN_MODELS = sorted((BACKEND / "app").rglob("domain/models.py"))
+ENUM_CLASS_RE = re.compile(r"^class (\w+)\(StrEnum\):\n((?:(?:[ \t]+.*)?\n)*)", re.MULTILINE)
+MEMBER_RE = re.compile(r"^[ \t]{4}(\w+)\s*=\s*[\"']([^\"']+)[\"']", re.MULTILINE)
+#: labels.ts 里的对象键（2 空格缩进的 `key:` / `"key":`），就是前端已有的中文名条目。
+LABEL_KEY_RE = re.compile(r"^[ \t]+(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_]\w*)):\s", re.MULTILINE)
+
+
+def _backend_enum_members() -> dict[str, set[str]]:
+    enums: dict[str, set[str]] = {}
+    for file in DOMAIN_MODELS:
+        text = file.read_text(encoding="utf-8")
+        for match in ENUM_CLASS_RE.finditer(text):
+            members = {value for _, value in MEMBER_RE.findall(match.group(2))}
+            if members:
+                enums[f"{file.relative_to(BACKEND).as_posix()}::{match.group(1)}"] = members
+    return enums
+
+
+def _frontend_label_keys() -> set[str]:
+    text = (FRONTEND / "lib" / "labels.ts").read_text(encoding="utf-8")
+    keys: set[str] = set()
+    for groups in LABEL_KEY_RE.findall(text):
+        keys.add(next(group for group in groups if group))
+    return keys
+
+
+@pytest.mark.skipif(not FRONTEND.is_dir(), reason="wheel 安装没有前端源码")
+def test_every_backend_enum_value_has_frontend_label() -> None:
+    enums = _backend_enum_members()
+    assert len(enums) >= 20, f"只扫到 {len(enums)} 个 StrEnum，扫描器可能坏了"
+    keys = _frontend_label_keys()
+    assert len(keys) >= 100, f"labels.ts 只扫到 {len(keys)} 个键，扫描器可能坏了"
+    problems: list[str] = []
+    for name, members in sorted(enums.items()):
+        missing = sorted(members - keys)
+        if missing:
+            problems.append(f"{name}: 缺中文名 {missing}")
+    assert not problems, (
+        "后端枚举值在前端 labels.ts 里没有中文名（docs/standards/labels.md）：\n"
+        + "\n".join(problems)
+    )
+
