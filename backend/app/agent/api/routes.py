@@ -15,7 +15,12 @@ from pydantic import BaseModel, Field
 
 from app.agent.application.activity import GetActivity
 from app.agent.application.attachments import AttachmentStore, chat_scope
-from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
+from app.agent.application.chat import (
+    AppendAgentReply,
+    ListMessages,
+    RecallDirectMessage,
+    SendDirective,
+)
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.application.turns import (
     AppendTurnEvents,
@@ -45,7 +50,14 @@ from app.agent.application.workspace import (
     UpdatePlan,
     WriteNote,
 )
-from app.agent.domain.models import AgendaKind, AgendaStatus, ChatRole, PlanStatus, WatchSource
+from app.agent.domain.models import (
+    AgendaKind,
+    AgendaStatus,
+    ChatRole,
+    PlanStatus,
+    RecallActor,
+    WatchSource,
+)
 from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.agent.infrastructure.sql_repository import (
     SqlAgentRepository,
@@ -671,6 +683,29 @@ async def finish_chat_stream(message_id: int, identity: AgentIdentityDep):
             raise NotFound("消息不存在", code="chat.message_not_found")
         await session.commit()
     return ok(fact=row.to_payload(), evidence="chat_message 流式收尾")
+
+
+@router.post("/chat/messages/{message_id}/recall")
+async def recall_chat_message(message_id: int, identity: AgentIdentityDep):
+    """撤回单聊消息：自己发的 / 自己名下 agent 发的，2 分钟内（`docs/chat-ui.md` §4.4）。
+
+    两种凭证都能进：用户 JWT（`user_id` 有值）按「自己名下 agent」判归属，
+    apikey（agent 自己）只能撤自己发的。正文保留，只打撤回标记。
+    """
+    async with session_scope() as session:
+        if identity.user_id is not None:
+            agents = await SqlIdentityRepository(session).list_agents_by_owner(identity.user_id)
+            actor = RecallActor(
+                user_id=identity.user_id,
+                owned_agent_ids=frozenset(agent.id for agent in agents),
+            )
+        else:
+            actor = RecallActor(agent_id=identity.agent.id)
+        fact = await RecallDirectMessage(SqlAgentRepository(session)).execute(
+            message_id=message_id, actor=actor
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_message.recalled_at 已置位")
 
 
 @router.get("/chat/stream")

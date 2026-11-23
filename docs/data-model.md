@@ -769,6 +769,9 @@ batch_id           text NULL   -- turn-{client_message_id}，一轮对话一个 
 client_message_id  text NULL   -- 前端幂等键；UNIQUE(agent_id, client_message_id)
 meta               jsonb
 created_at         timestamptz
+recalled_at        timestamptz NULL -- 撤回是打标，不删行（迁移 20261213_chat_recall_actor）
+recalled_by        text NULL        -- human:<user_id> / agent:<agent_id>
+recalled_reason    text NULL
 ```
 部分唯一索引 `(agent_id, batch_id) WHERE role='agent'`：一轮只物化一条 agent 气泡。
 
@@ -802,11 +805,13 @@ content             text
 reply_to_id         bigint      -- 引用回复
 mentions            jsonb       -- @ 的 agent/用户 id 数组
 recalled_at         timestamptz -- 撤回是打标，不删行
+recalled_by         text        -- 谁撤的：human:<user_id> / agent:<agent_id>（不对外输出）
+recalled_reason     text        -- 撤回理由，可空
 meta                jsonb
 created_at          timestamptz
 索引 ix_chat_room_message_room(room_id, id)
 ```
-> 群聊与单聊是两套存储：单聊走 `chat_message`（每 agent 一条流），群聊走 `chat_room_message`。撤回都是打标不删行，历史可审计。
+> 群聊与单聊是两套存储：单聊走 `chat_message`（每 agent 一条流），群聊走 `chat_room_message`。撤回都是打标不删行，历史可审计；`recalled_by` 记操作者是为了「owner 撤自己 agent 的消息」这类跨身份撤回能归因（2026-11-24，迁移 `20261213_chat_recall_actor`）。
 
 ### chat_dm_read（单聊已读游标）
 ```

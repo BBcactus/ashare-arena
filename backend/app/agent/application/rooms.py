@@ -21,8 +21,10 @@ from app.agent.domain.models import (
     REPLY_SNAPSHOT_CHARS,
     ROOM_CONTEXT_MESSAGES,
     ChatRoom,
+    RecallActor,
     RoomMessage,
     RoomSender,
+    room_message_recallable,
 )
 from app.agent.domain.ports import RoomRepositoryPort
 from app.shared.events.application.publish import PublishEvent
@@ -516,7 +518,12 @@ class SendRoomMessage:
 
 
 class RecallRoomMessage:
-    """撤回：自己刚发的消息 2 分钟内可撤；内容保留做审计，只打 `recalled_at`。"""
+    """撤回（`docs/chat-ui.md` §4.4）：自己发的 / 自己名下 agent 发的消息，2 分钟内可撤。
+
+    - 正文**保留**做审计，只打 `recalled_at / recalled_by / recalled_reason`；
+    - 已撤回的重复调用**幂等**（返回首次的 `recalled_at`，不覆盖首个操作者）；
+    - 越权与不存在同一个答案（404 `room.message_not_found`），不拿 id 探别人房间。
+    """
 
     def __init__(self, repo: RoomRepositoryPort) -> None:
         self.repo = repo
@@ -526,15 +533,13 @@ class RecallRoomMessage:
         *,
         room_id: int,
         owner_user_id: int,
-        user_id: int,
+        actor: RecallActor,
         message_id: int,
         now: datetime | None = None,
     ) -> dict:
         await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
         message = await self.repo.get_message(room_id=room_id, message_id=message_id)
-        if message is None:
-            raise NotFound("消息不存在", code="room.message_not_found")
-        if message.sender is not RoomSender.USER or message.sender_id != user_id:
+        if message is None or not room_message_recallable(message, actor):
             raise NotFound("消息不存在", code="room.message_not_found")
         if message.recalled_at is not None:
             return {"message_id": message_id, "recalled_at": to_beijing_iso(message.recalled_at)}
@@ -543,7 +548,9 @@ class RecallRoomMessage:
             age = (moment - message.created_at).total_seconds()
             if age > RECALL_WINDOW_SECONDS:
                 raise RecallExpired(f"超过 {RECALL_WINDOW_SECONDS} 秒的消息不能撤回")
-        await self.repo.recall_message(room_id=room_id, message_id=message_id, at=moment)
+        await self.repo.recall_message(
+            room_id=room_id, message_id=message_id, at=moment, recalled_by=actor.audit_label
+        )
         return {"message_id": message_id, "recalled_at": to_beijing_iso(moment)}
 
 

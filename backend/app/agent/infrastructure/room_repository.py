@@ -86,6 +86,8 @@ def _message(
         reply_to=reply_to,
         mentions=[int(a) for a in (row.mentions or [])],
         recalled_at=row.recalled_at,
+        recalled_by=row.recalled_by,
+        recalled_reason=row.recalled_reason,
         attachments=list(attachments or []),
     )
 
@@ -494,10 +496,18 @@ class SqlRoomRepository:
             )
         )
 
-    async def recall_message(self, *, room_id: int, message_id: int, at: datetime) -> None:
+    async def recall_message(
+        self,
+        *,
+        room_id: int,
+        message_id: int,
+        at: datetime,
+        recalled_by: str,
+        recalled_reason: str | None = None,
+    ) -> None:
         await self.session.execute(
             update(MessageRow)
             .where(MessageRow.id == message_id)
             .where(MessageRow.room_id == room_id)
-            .values(recalled_at=at)
+            .values(recalled_at=at, recalled_by=recalled_by, recalled_reason=recalled_reason)
         )
