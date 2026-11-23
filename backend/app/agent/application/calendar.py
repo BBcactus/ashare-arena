@@ -67,6 +67,9 @@ def entry_item(entry: CalendarEntry) -> dict[str, Any]:
         "agent_id": entry.agent_id,
         "agent_name": entry.agent_name,
         "source": entry.source,
+        # 来源编码：`owner:2` 是人在日历上留的，`agent:7` 是它自己排的（item 127）
+        "created_by": entry.created_by,
+        "body": entry.body,
     }
 
 

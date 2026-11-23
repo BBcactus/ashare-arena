@@ -269,6 +269,14 @@ def _render_rejected(payload: dict[str, Any]) -> tuple[str, str]:
 
 def _render_agenda_due(payload: dict[str, Any]) -> tuple[str, str]:
     question = _text(payload, "question")
+    # owner 在日历上留的事项（`from_owner` 由派发器写进 payload）：标题要说清是「人留的」，
+    # 摘要优先用正文——正文才是人真正想交代的那段话。
+    if payload.get("from_owner"):
+        title = clip(
+            f"用户留言 · {first_sentence(question, TITLE_MAX - 5)}" if question else "用户留言",
+            TITLE_MAX,
+        )
+        return title, clip(_text(payload, "body") or question, SUMMARY_MAX)
     kind = _AGENDA_KIND_LABELS.get(_text(payload, "kind"), "")
     prefix = f"{kind}议程" if kind else "议程到期"
     title = clip(f"{prefix} · {first_sentence(question, TITLE_MAX - len(prefix) - 3)}", TITLE_MAX)

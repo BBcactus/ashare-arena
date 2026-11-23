@@ -57,6 +57,7 @@ class AgentRepositoryPort(Protocol):
         due_at: datetime,
         priority: int = 2,
         created_by: str = "agent",
+        body: str | None = None,
     ) -> AgendaItem: ...
 
     async def get_agenda(self, agenda_id: int) -> AgendaItem | None: ...
@@ -80,6 +81,8 @@ class AgentRepositoryPort(Protocol):
     ) -> None: ...
 
     async def due_agenda(self, now: datetime) -> list[AgendaItem]: ...
+
+    async def delete_agenda(self, agenda_id: int) -> None: ...
 
     # -- note -------------------------------------------------------------
 

@@ -71,7 +71,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
 |---|---|---|---|---|---|---|
 | `agent.plan_invalidated` | 计划失效 | P0 | 计划命中失效条件 | `{plan_id, reason, as_of}` | 该 agent（否决/修订/重申三选一） | `plan_inv:{plan_id}` |
-| `agent.agenda_due` | 议程到期 | P1 | 议程到期 | `{agenda_id, question, due_at}` | 该 agent | `agenda:{agenda_id}` |
+| `agent.agenda_due` | 议程到期 | P1 | 议程到期（owner 留的留言也走这条，payload 带 `from_owner=true`） | `{agenda_id, question, due_at, created_by, from_owner, body?}` | 该 agent | `agenda:{agenda_id}` |
 | `agent.note_created` | 笔记落笔 | P2 | agent 写了笔记 | `{note_id, subject}` | 该 agent（跨唤醒记忆） | `note:{note_id}` |
 | `agent.idle` | 空转 | P2 | 连续 3 次 idle | `{agent_id, count}` | 该 agent（降频提醒） | `idle:{agent}:{day}` |
 | `agent.wake_done` | 唤醒收尾 | P2 | 一次唤醒收尾 | `{agent_id, outcome, next_at}` | 平台内部（审计） | `wakedone:{run_id}` |

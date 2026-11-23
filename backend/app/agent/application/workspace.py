@@ -8,9 +8,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from app.agent.domain.agenda_origin import (
+    is_owner_origin,
+    owner_origin,
+)
+from app.agent.domain.agenda_origin import (
+    owner_user_id as owner_id_of,
+)
 from app.agent.domain.models import (
     MAX_NOTE_CHARS,
     MAX_PENDING_AGENDA,
+    AgendaItem,
     AgendaKind,
     AgendaStatus,
     Desk,
@@ -19,7 +27,7 @@ from app.agent.domain.models import (
     PlanStatus,
 )
 from app.agent.domain.ports import AgentRepositoryPort
-from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc, to_beijing_iso
 
 # 议程最远可排 30 天（防 agent 排到天荒地老）
@@ -131,6 +139,150 @@ class AddAgenda:
             "priority": item.priority,
             "status": item.status.value,
         }
+
+
+#: owner 留给 agent 的标题上限（一行放得下，日历格子里也塞得进）
+MAX_OWNER_TITLE_CHARS = 40
+#: owner 留给 agent 的正文上限（唤醒 payload 会整段带给 agent，别把事件撑爆）
+MAX_OWNER_BODY_CHARS = 2000
+#: owner 侧 due_at 允许的偏移：北京时间与 UTC 两种，别的偏移一律拒（避免前端猜时区）
+OWNER_DUE_OFFSETS = (timedelta(0), timedelta(hours=8))
+
+
+def owner_due_at(due_at: datetime, *, now: datetime) -> datetime:
+    """校验 owner 留的时点：必须带时区、只认 +08:00 / UTC、必须落在未来 30 天内。
+
+    时区是**写路径**的事：库里存 timestamptz，展示统一走 `to_beijing_iso`。放进来是为
+    了在入口就把「naive 或 +09:00」挡掉——否则同一条提醒会因为调用方时区不同而在错的
+    时刻叫醒 agent。
+    """
+    offset = due_at.utcoffset() if due_at.tzinfo is not None else None
+    if offset is None:
+        raise InvalidArgument(
+            "due_at 必须带时区（+08:00 或 UTC）",
+            detail={"due_at": due_at.isoformat(), "allowed_offsets": ["+08:00", "+00:00"]},
+        )
+    if offset not in OWNER_DUE_OFFSETS:
+        raise InvalidArgument(
+            "due_at 只接受 +08:00 或 UTC 偏移",
+            detail={"offset": offset.total_seconds() // 60},
+        )
+    if due_at <= now:
+        raise InvalidArgument("due_at 必须晚于当前时间")
+    if due_at > now + timedelta(days=MAX_AGENDA_HORIZON_DAYS):
+        raise InvalidArgument(f"due_at 最远 {MAX_AGENDA_HORIZON_DAYS} 天")
+    return due_at
+
+
+@dataclass(slots=True)
+class AddOwnerAgenda:
+    """owner 在日历上给 agent 留一件事：到点由调度器**真实叫醒**它。
+
+    与 agent 自己排的议程同一张表、同一套派发（普通议程 → `agent.agenda_due`），只有
+    三处不同：
+    - `created_by=owner:{user_id}`（`wake=false` 再带 `;nowake`）：读侧据此标
+      `kind=owner_agenda`，写侧据此判「只能删/改自己留的」；
+    - 多一列 `body` 正文，到点随唤醒 payload 整段交给 agent（提示词里能看到全文）；
+    - **不占** `MAX_PENDING_AGENDA` 配额：那 50 条是给 agent 自激设的上限，不该让人
+      因为 agent 把议程刷满就留不下一句话。人留言的代价只是一次唤醒，可控。
+    """
+
+    repo: AgentRepositoryPort
+
+    async def execute(
+        self,
+        *,
+        agent_id: int,
+        owner_user_id: int,
+        title: str,
+        body: str | None = None,
+        due_at: datetime,
+        wake: bool = True,
+        now: datetime | None = None,
+    ) -> dict:
+        now = now or now_utc()
+        title = (title or "").strip()
+        if not title:
+            raise InvalidArgument("title 必填")
+        if len(title) > MAX_OWNER_TITLE_CHARS:
+            raise InvalidArgument(f"title 最多 {MAX_OWNER_TITLE_CHARS} 字")
+        text = (body or "").strip() or None
+        if text is not None and len(text) > MAX_OWNER_BODY_CHARS:
+            raise InvalidArgument(f"body 最多 {MAX_OWNER_BODY_CHARS} 字")
+        due_at = owner_due_at(due_at, now=now)
+        created_by = owner_origin(owner_user_id, wake=wake)
+
+        # 幂等：同一个人对同一个 agent 留的同标题同时点，只留一条。重复提交（双击、
+        # 前端重试、多个标签页）不该变成两次唤醒。
+        existing = await self._find_same(agent_id, created_by, title, due_at)
+        if existing is not None:
+            return self._fact(existing, wake=wake, created=False)
+
+        item = await self.repo.create_agenda(
+            agent_id=agent_id,
+            kind=AgendaKind.PLAN,
+            question=title,
+            due_at=due_at,
+            priority=2,
+            created_by=created_by,
+            body=text,
+        )
+        await self.repo.commit()
+        return self._fact(item, wake=wake, created=True)
+
+    def _fact(self, item: AgendaItem, *, wake: bool, created: bool) -> dict:
+        return {
+            "agenda_id": item.id,
+            "title": item.question,
+            "body": item.body,
+            "due_at": to_beijing_iso(item.due_at),
+            "wake": wake,
+            "created_by": item.created_by,
+            "status": item.status.value,
+            "created": created,
+        }
+
+    async def _find_same(
+        self, agent_id: int, created_by: str, title: str, due_at: datetime
+    ) -> AgendaItem | None:
+        """同一 owner / 同一 agent / 同一时点 / 同一标题的未结事项。"""
+        for item in await self.repo.list_agenda(agent_id=agent_id, limit=200):
+            if (
+                item.created_by == created_by
+                and item.question == title
+                and item.due_at == due_at
+                and item.status in (AgendaStatus.PENDING, AgendaStatus.DUE)
+            ):
+                return item
+        return None
+
+
+@dataclass(slots=True)
+class DeleteOwnerAgenda:
+    """owner 撤掉自己在日历上留的事项。
+
+    口径：**人只能撤人自己留的**。agent 自己排的议程是它的记忆与判断（还有它自己的
+    配额），owner 能看、能收尾（`/agenda/{id}/done`），但不能替它删——那等于删掉它做过的
+    决定。所以非 owner 来源一律 403（不是 404：这条确实在**你的** agent 名下，只是不归你删）。
+    """
+
+    repo: AgentRepositoryPort
+
+    async def execute(self, *, agent_id: int, owner_user_id: int, agenda_id: int) -> dict:
+        item = await self.repo.get_agenda(agenda_id)
+        if item is None or item.agent_id != agent_id:
+            raise NotFound("事项不存在", detail={"agenda_id": agenda_id})
+        if not is_owner_origin(item.created_by):
+            raise Forbidden(
+                "只能删除自己在日历上留的事项",
+                code="agenda.not_owner_entry",
+                detail={"agenda_id": agenda_id, "created_by": item.created_by},
+            )
+        if owner_id_of(item.created_by) != owner_user_id:  # 防御：别人留的历史数据
+            raise NotFound("事项不存在", detail={"agenda_id": agenda_id})
+        await self.repo.delete_agenda(agenda_id)
+        await self.repo.commit()
+        return {"agenda_id": agenda_id, "title": item.question, "deleted": True}
 
 
 @dataclass(slots=True)

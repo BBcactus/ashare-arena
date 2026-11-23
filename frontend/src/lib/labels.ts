@@ -376,10 +376,19 @@ export const AGENT_OUTPUT_KIND_LABEL: Record<AgentOutputKind, string> = {
  *
  * 跟 `AgentOutputKind` 不是一套：日历还要画「排的时间点」和「被唤醒」，
  * 这两类不是 agent 写下的产出。`memo` 先留值，切片 1 不产生。
+ * `owner_agenda` 是我（用户）在日历上给 agent 留的事项（item 127），
+ * 到点按 `wake` 决定叫不叫醒它；只有这一种来源的条目我能删。
  */
-export type CalendarEntryKind = "note" | "plan" | "agenda" | "wake" | "memo";
+export type CalendarEntryKind =
+  | "owner_agenda"
+  | "note"
+  | "plan"
+  | "agenda"
+  | "wake"
+  | "memo";
 
 export const CALENDAR_ENTRY_KIND_LABEL: Record<CalendarEntryKind, string> = {
+  owner_agenda: "我留的",
   note: "日记",
   plan: "计划",
   agenda: "日程",

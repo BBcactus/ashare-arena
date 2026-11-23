@@ -18,6 +18,8 @@ from datetime import datetime, time
 from app.agent.application.workspace import AddAgenda
 from app.agent.domain.agenda_origin import (
     agent_origin,
+    is_owner_origin,
+    is_wake_muted,
     schedule_origin,
     scheduled_event_type,
 )
@@ -175,15 +177,27 @@ class AgendaDispatcher:
         now = now or now_utc()
         due = await self.agents.due_agenda(now)
         dispatched = 0
+        changed = 0
         publisher = PublishEvent(self.events)
         for item in due[:limit]:
+            if is_wake_muted(item.created_by):
+                # owner 留的事但关了唤醒（`;nowake`）：到点只把这条议程收掉，不投事件。
+                # 留着 pending 会让它永远挂在未结议程里、还每 30 秒被扫一次。
+                await self.agents.update_agenda(item.id, status=AgendaStatus.DONE)
+                changed += 1
+                continue
             payload = {
                 "agenda_id": item.id,
                 "agent_id": item.agent_id,
                 "kind": item.kind.value,
                 "question": item.question,
                 "due_at": to_beijing_iso(item.due_at),
+                "created_by": item.created_by,
+                "from_owner": is_owner_origin(item.created_by),
             }
+            if item.body:
+                # owner 写的正文整段交给 agent：listener 把 payload 直接铺进提示词
+                payload["body"] = item.body
             event_type = scheduled_event_type(item.created_by)
             if event_type is not None and event_type not in SCHEDULE_TYPES:
                 # 声明时校验过，这里不认只可能是 catalog 后来改了：降级成普通议程，
@@ -219,7 +233,8 @@ class AgendaDispatcher:
             await publisher.execute(event, now=now)
             await self.agents.update_agenda(item.id, status=AgendaStatus.DUE)
             dispatched += 1
-        if dispatched:
+            changed += 1
+        if changed:
             await self.agents.commit()
         return dispatched
 

@@ -51,6 +51,8 @@ class AgendaItem(Base):
         TEXT, nullable=False, server_default=text("'pending'")
     )  # pending/due/done/dropped
     created_by: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'agent'"))
+    #: owner 在日历上留的正文（≤2000 字）；agent 自排的议程为空
+    body: Mapped[str | None] = mapped_column(TEXT)
     result_note_id: Mapped[int | None] = mapped_column(ID)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 

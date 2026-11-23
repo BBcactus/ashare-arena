@@ -9,10 +9,17 @@
 import type { CalendarEntry } from "@/lib/calendar-api";
 
 /** 卡片粒度：比 `CalendarEntryKind` 多了「来源」这一维（agenda 会吸收自排议程）。 */
-export type CalendarCardKey = "plan" | "note" | "agenda" | "wake" | "memo";
+export type CalendarCardKey =
+  | "owner_agenda"
+  | "plan"
+  | "note"
+  | "agenda"
+  | "wake"
+  | "memo";
 
-/** 卡片顺序：有价值的少数在上，量大的唤醒沉底。 */
+/** 卡片顺序：我留的排最前（要盯它到点做了没），量大的唤醒沉底。 */
 export const CALENDAR_CARD_ORDER: readonly CalendarCardKey[] = [
+  "owner_agenda",
   "plan",
   "note",
   "agenda",

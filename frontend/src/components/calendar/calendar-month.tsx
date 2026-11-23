@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 
 /** 条目种类的点色：一眼看出这天是「写了东西」还是「只是排了个时间点」。 */
 const KIND_DOT: Record<CalendarEntryKind, string> = {
+  owner_agenda: "bg-violet-500",
   note: "bg-muted-foreground/60",
   plan: "bg-primary",
   agenda: "bg-sky-500",

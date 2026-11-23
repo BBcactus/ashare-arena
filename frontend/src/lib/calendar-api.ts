@@ -7,7 +7,7 @@
  * `pnl` 来自日终权益快照表 `account_equity_daily`（每个交易日 15:40 写）。没有快照的
  * 交易日仍是 `null` + gap `pnl.history_unavailable`：按 `null` 渲染占位，**不能当 0**。
  */
-import { apiGet } from "@/lib/api";
+import { apiDelete, apiGet, apiPost } from "@/lib/api";
 import type { CalendarEntryKind } from "@/lib/labels";
 
 export type { CalendarEntryKind };
@@ -23,6 +23,13 @@ export interface CalendarEntry {
   agent_id: number;
   agent_name: string;
   source: string;
+  /**
+   * 谁写的：`owner:2`（我留的，可删）、`agent:7`、`agent:7;schedule=...`（节律唤醒）。
+   * 老条目可能没有这个字段，按 null 处理。
+   */
+  created_by: string | null;
+  /** 正文（目前只有我留的事项有；其余来源为空）：弹窗里铺原文 */
+  body?: string | null;
 }
 
 /**
@@ -85,4 +92,43 @@ export function fetchCalendar(from: string, to: string, agentId: number | null) 
     to,
     agent_id: agentId,
   });
+}
+
+/** 我在日历上给 agent 留一件事（item 127）：到 `due_at` 按 `wake` 决定叫不叫醒它。 */
+export interface OwnerCalendarEntryInput {
+  title: string;
+  body?: string | null;
+  /** 必须是 `+08:00` 或 UTC 的 ISO，前端用 `beijingIsoFromLocal()` 生成 */
+  due_at: string;
+  wake: boolean;
+}
+
+export interface OwnerCalendarEntryFact {
+  /** 同一条重复提交（同 owner/agent/时点/标题）时为 false，`agenda_id` 仍是那条 */
+  created: boolean;
+  agenda_id: number;
+  title: string;
+  body: string | null;
+  due_at: string;
+  wake: boolean;
+  created_by: string;
+  /** `pending` / `due` / `done` */
+  status: string;
+}
+
+export function createOwnerCalendarEntry(
+  agentId: number,
+  input: OwnerCalendarEntryInput,
+) {
+  return apiPost<OwnerCalendarEntryFact>(
+    `/my/agents/${agentId}/calendar/entries`,
+    input,
+  );
+}
+
+/** 只删我自己留的；agent 自己写的会被后端 403。 */
+export function deleteOwnerCalendarEntry(agentId: number, agendaId: number) {
+  return apiDelete<{ agenda_id: number; deleted: boolean }>(
+    `/my/agents/${agentId}/calendar/entries/${agendaId}`,
+  );
 }
