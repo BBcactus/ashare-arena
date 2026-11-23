@@ -19,6 +19,7 @@ from typing import Any
 
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
+from app.shared.events.infrastructure.directory import SqlAccountAudience
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import is_continuous_trading, now_cn, trade_date_of
@@ -41,7 +42,10 @@ PublisherFactory = Callable[[], AbstractAsyncContextManager["PublishEvent"]]
 @asynccontextmanager
 async def _session_publisher() -> AsyncIterator[PublishEvent]:
     async with session_scope() as session:
-        yield PublishEvent(SqlEventStore(session))
+        # 止损/止盈等 risk.* 事件带 account_id：只唤醒持有该账户的 agent。
+        yield PublishEvent(
+            SqlEventStore(session), audience=SqlAccountAudience(session)
+        )
 
 
 @dataclass(slots=True)

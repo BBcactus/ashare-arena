@@ -4,6 +4,8 @@
 1. **类型注册**：type 必须来自 `event-catalog.md`（未注册直接拒绝，防自造同义词）；
 2. **幂等**：`dedupe_key` 唯一，重复发布返回首次事件、不重复入队；
 3. **订阅匹配**：`wake_policy.on` 精确 / `market.*` 通配 + `where` 条件过滤；
+3.5 **账户收敛**：`trading.*` / `risk.*` 带 `account_id` 时只投绑定该账户的 agent
+   （没带就回落为广播，见 `_account_scoped_account_id`）；
 4. **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent（防自激）；
 5. **注意力预算**：超每日唤醒配额只投 P0，P1/P2 丢弃（防刷屏）。
 
@@ -33,7 +35,7 @@ from app.shared.events.domain.models import (
     NewEvent,
     PublishReceipt,
 )
-from app.shared.events.domain.ports import EventStorePort
+from app.shared.events.domain.ports import AccountAudiencePort, EventStorePort
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.time import CN_TZ, now_utc
 
@@ -67,11 +69,40 @@ def _day_start(moment: datetime) -> datetime:
     return datetime.combine(local.date(), time.min, tzinfo=CN_TZ)
 
 
+#: 按账户收敛的事件前缀。`market.*` / `agent.*` / `competition.*` 不带账户语义，照常广播。
+_ACCOUNT_SCOPED_PREFIXES = ("trading.", "risk.")
+
+
+def _account_scoped_account_id(event: EventRecord) -> int | None:
+    """`trading.` / `risk.` 事件里带了合法 `account_id` 时返回它，否则 None（不收敛）。
+
+    保守退化：payload 没带 / 不是数字都按广播投递——宁可多投一次，也不要因为某个事件
+    忘了带 `account_id` 就静默丢掉唤醒。返回 `None` 与「账户没人绑」（返回空集）是两个
+    不同的意思，调用方必须分开处理。
+    """
+    if not event.type.startswith(_ACCOUNT_SCOPED_PREFIXES):
+        return None
+    raw = event.payload.get("account_id")
+    # 只认 int（bool 是 int 的子类，要排掉）与数字字符串；float / dict 之类一律不收敛，
+    # 免得把 `27.5` 截成 27 投给错的人。
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass(slots=True)
 class PublishEvent:
-    """发布一条事件，返回投递回执。"""
+    """发布一条事件，返回投递回执。
+
+    `audience` 为 `None` 时退回广播（现有测试与不关心账户的调用方不用改）：
+    `trading.*` / `risk.*` 事件照常投给所有订阅者。
+    """
 
     store: EventStorePort
+    audience: AccountAudiencePort | None = None
 
     async def execute(
         self,
@@ -116,6 +147,11 @@ class PublishEvent:
         await _run_hooks(self.store, record)
 
         policies = await self.store.list_policies()
+        # 账户收敛一次查完（不在循环里按 policy 查）：同一账户对整条事件只有一个受众。
+        scoped_account_id = _account_scoped_account_id(record)
+        account_audience: set[int] | None = None
+        if scoped_account_id is not None and self.audience is not None:
+            account_audience = await self.audience.agents_for_account(scoped_account_id)
         woken: list[int] = []
         skipped: list[int] = []
         for policy in policies:
@@ -124,6 +160,10 @@ class PublishEvent:
                 continue
             # 回灌防护：agent 自己刚发的事件不回灌给它自己
             if outcome is MatchOutcome.REFLOW:
+                skipped.append(policy.agent_id)
+                continue
+            # 账户收敛：交易/风控事件只投绑定该账户的 agent（空集 = 一个都不投）
+            if account_audience is not None and policy.agent_id not in account_audience:
                 skipped.append(policy.agent_id)
                 continue
             # 预算裁剪：P0 永远投递，P1/P2 超预算丢弃

@@ -31,6 +31,7 @@ from app.shared.events.application.wake import (
 )
 from app.shared.events.domain.models import NewEvent, WakeOutcome
 from app.shared.events.domain.ports import EventStorePort
+from app.shared.events.infrastructure.directory import SqlAccountAudience
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
@@ -76,7 +77,9 @@ class WakeDoneBody(BaseModel):
 @router.post("/events")
 async def publish_event(body: PublishEventBody):
     async with session_scope() as session:
-        receipt = await PublishEvent(SqlEventStore(session)).execute(
+        receipt = await PublishEvent(
+            SqlEventStore(session), audience=SqlAccountAudience(session)
+        ).execute(
             NewEvent(
                 type=body.type,
                 subject_type=body.subject_type,
