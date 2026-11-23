@@ -4,9 +4,8 @@
  * DTO 由后端 `app/agent/application/calendar.py` 钉死：一天一格，`entries` 是当天的
  * 日记 / 计划 / 日程 / 唤醒；`days` 是连续自然日（**非交易日也返回**，空着不等于没这天）。
  *
- * `pnl` 目前恒为 `null`——历史权益快照表还没有（`capital_account.day_start_equity`
- * 每天 09:20 被覆盖，事后算不出某天净盈亏）。要按 `null` 渲染占位，**不能当 0**；
- * 字段名按「含/不含入金」两种口径先留着，将来填数不用改前端类型。
+ * `pnl` 来自日终权益快照表 `account_equity_daily`（每个交易日 15:40 写）。没有快照的
+ * 交易日仍是 `null` + gap `pnl.history_unavailable`：按 `null` 渲染占位，**不能当 0**。
  */
 import { apiGet } from "@/lib/api";
 import type { CalendarEntryKind } from "@/lib/labels";
@@ -27,17 +26,19 @@ export interface CalendarEntry {
 }
 
 /**
- * 当日盈亏。**本切片后端恒给 `null`**，这里只先把两种口径的类型钉住。
- * 金额是 Decimal → JSON 字符串（`docs/standards/api-contract.md` §4）。
+ * 当日盈亏，两种口径都给（owner 定）：含出入金 / 剔除出入金。
+ * 金额是 Decimal → JSON 字符串（`docs/standards/api-contract.md` §4）；
+ * 百分比是 ratio（0.2 = 20%），分母为上一交易日权益，分母 <= 0 时给 `null`。
  */
 export interface CalendarPnl {
-  /** 含入金/出金：账上实际变动 */
+  /** 含入金/出金：账上实际变动 = 今日权益 − 上一交易日权益 */
   amount_net: string;
-  /** ratio（0.2 = 20%） */
-  pct_net: number;
-  /** 不含入金/出金：只看交易本身 */
+  /** ratio（0.2 = 20%）；上一交易日权益 <= 0 时为 null */
+  pct_net: number | null;
+  /** 不含入金/出金：再减当日净出入金，只看交易本身 */
   amount_ex_flow: string;
-  pct_ex_flow: number;
+  pct_ex_flow: number | null;
+  /** 数据来源表，便于排障 */
   source: string;
   gaps: string[];
 }

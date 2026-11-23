@@ -1,7 +1,9 @@
 import { BellRing, CalendarClock, NotebookPen, Target, StickyNote } from "lucide-react";
 import { Link } from "react-router-dom";
 
-import type { CalendarDay, CalendarEntry } from "@/lib/calendar-api";
+import type { CalendarDay, CalendarEntry, CalendarPnl } from "@/lib/calendar-api";
+import { cn } from "@/lib/utils";
+import { formatRatioPct, formatSignedAmount } from "@/lib/format";
 import { weekdayLabel } from "@/lib/calendar-month";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -27,7 +29,7 @@ interface CalendarDayPanelProps {
   showAgent: boolean;
 }
 
-/** 某天的详情：条目按时间排；盈亏没有历史快照，显式说「暂无」而不是显示 0。 */
+/** 某天的详情：盈亏（两种口径）+ 条目按时间排；没快照显式说「没有」而不是显示 0。 */
 export function CalendarDayPanel({ day, showAgent }: CalendarDayPanelProps) {
   if (!day) {
     return (
@@ -52,9 +54,12 @@ export function CalendarDayPanel({ day, showAgent }: CalendarDayPanelProps) {
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-3">
-        <div className="text-xs text-muted-foreground">
-          {day.pnl === null ? "暂无历史盈亏（待快照表）" : null}
-        </div>        {day.entries.length === 0 ? (
+        {day.pnl ? (
+          <PnlRows pnl={day.pnl} />
+        ) : (
+          <div className="text-xs text-muted-foreground">这天没有权益快照</div>
+        )}
+        {day.entries.length === 0 ? (
           <p className="text-sm text-muted-foreground">这天没有记录。</p>
         ) : (
           <ol className="space-y-2">
@@ -65,6 +70,45 @@ export function CalendarDayPanel({ day, showAgent }: CalendarDayPanelProps) {
         )}
       </CardContent>
     </Card>
+  );
+}
+
+/** 两行盈亏：含出入金看账上变动，剔除出入金看交易本身。红涨绿跌。 */
+function PnlRows({ pnl }: { pnl: CalendarPnl }) {
+  return (
+    <div className="space-y-1">
+      <PnlRow label="含出入金" amount={pnl.amount_net} pct={pnl.pct_net} />
+      <PnlRow label="剔除出入金" amount={pnl.amount_ex_flow} pct={pnl.pct_ex_flow} />
+    </div>
+  );
+}
+
+function PnlRow({
+  label,
+  amount,
+  pct,
+}: {
+  label: string;
+  amount: string;
+  pct: number | null;
+}) {
+  const num = Number(amount);
+  const tone =
+    !Number.isFinite(num) || num === 0
+      ? "text-muted-foreground"
+      : num > 0
+        ? "text-up"
+        : "text-down";
+  return (
+    <div className="flex items-baseline justify-between gap-2 text-xs">
+      <span className="text-muted-foreground">{label}</span>
+      <span className={cn("tabular-nums", tone)}>
+        {formatSignedAmount(amount)}
+        <span className="ml-1.5 text-[11px] opacity-80">
+          {formatRatioPct(pct)}
+        </span>
+      </span>
+    </div>
   );
 }
 

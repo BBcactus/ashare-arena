@@ -340,3 +340,42 @@ class CapitalTransfer(Base):
     operator: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     dedupe_key: Mapped[str | None] = mapped_column(TEXT)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class AccountEquityDaily(Base):
+    """日终权益快照（`docs/data-model.md` §账户权益快照）。
+
+    **为什么要有这张表**：`capital_account.day_start_equity` 只存「今天」，每天 09:20
+    被 `record_day_start_equity` 覆盖，所以日历问「上周三赚了多少」无从回溯。这里每天
+    收盘后落一行，日历按 `(account_id, trade_date)` 区间读。
+
+    `net_flow` = 当日至上一交易日之间的净出入金（正=流入、负=流出），只汇总
+    `oms_ledger` 里的资金通道流水（见 `trading/domain/equity_daily.py`）。买卖成交不算
+    出入金——现金换持仓是账户内部转换。
+
+    **幂等**：`uq_account_equity_daily_account_date` 唯一约束，同一天重跑只更新不新增；
+    这条唯一索引同时承担日历 `(account_id, trade_date BETWEEN ...)` 的区间查询，
+    不再重复建同列索引。
+    """
+
+    __tablename__ = "account_equity_daily"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "trade_date", name="uq_account_equity_daily_account_date"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("capital_account.id", ondelete="CASCADE"), nullable=False
+    )
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    # 收盘权益 = 现金 + 持仓市值（按收盘行情重估）
+    equity_close: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    cash_close: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    # 净出入金：正=流入（充值/奖金/退款），负=流出（提现/报名费/归档回流）
+    net_flow: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False, server_default=text("0.00"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )

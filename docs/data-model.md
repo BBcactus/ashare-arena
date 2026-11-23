@@ -941,6 +941,49 @@ owner_agent_id  bigint NULL          -- 比赛账户归属 agent
 迁移 `0c681047121d` 回填「每个 agent 绑其 principal 名下 id 最大的账户（默认）」，复刻旧的 `get_account_by_principal` 行为；
 迁移 `20261122_acctmgmt01` 建上述账户侧唯一索引前，先把「同一账户被多 agent 绑」的历史行软撤销，只留 `is_default` 优先、`created_at` 最早、`id` 最小的一条。
 
+### account_equity_daily（日终权益快照，日历盈亏的唯一数据源）
+
+`capital_account.day_start_equity` 只存「今天」，每天 09:20 被覆盖（`mandate-baseline`），
+所以日与日之间的盈亏**必须**另存一条序列。本表就是那条序列：每个交易日收盘后一行。
+
+```
+id           bigint PK
+account_id   bigint FK → capital_account.id   -- ON DELETE CASCADE
+trade_date   date        not null             -- 交易日（非交易日不写行）
+equity_close Decimal(18,2) not null           -- 收盘权益 = 现金 + 持仓按收盘行情重估
+cash_close   Decimal(18,2) not null           -- 收盘现金（含冻结）
+net_flow     Decimal(18,2) not null default 0 -- 当日净出入金（正=流入，负=流出）
+created_at / updated_at  timestamptz not null
+```
+
+约束：`UNIQUE (account_id, trade_date)`（`uq_account_equity_daily_account_date`，迁移 `20261212_account_equity_daily`）。
+**这个唯一索引同时是日历的区间查询索引**（`WHERE account_id IN (...) AND trade_date BETWEEN`），不重复建同列普通索引。
+FK 是 `ON DELETE CASCADE`：快照是派生数据，不是业务记录——只有快照行的账户仍然可以被物理删除
+（`account.has_records` 的判据只看委托/成交/账务/持仓）。
+
+写入：每个交易日 15:40 的 `equity-close` 计划任务（`app/trading/application/equity_daily.py`），
+结算与采集都跑完之后。同日重跑走 `INSERT … ON CONFLICT (account_id, trade_date) DO UPDATE`，只更新不新增。
+**持仓按收盘行情重估**：`oms_position.last_price` 只在撮合时更新，直接拿来算会把「早上最后一笔成交价」
+当收盘价；缺行情的账户记 gap、这一天不写行（缺数据不填 0）。单账户失败只记它自己，`CancelledError` 继续抛。
+
+**两种盈亏口径**（`app/trading/domain/equity_daily.py`，日历按 `(account_id, trade_date)` 区间读）：
+
+| 口径 | 公式 | 含义 |
+|---|---|---|
+| 含出入金 `amount_net` / `pct_net` | `equity_close(D) − equity_close(上一交易日)` | 账上实际变动，充钱也算涨 |
+| 剔除出入金 `amount_ex_flow` / `pct_ex_flow` | `amount_net − net_flow(D)` | 只看交易本身赚亏 |
+
+- `pct_*` 分母**统一是上一交易日的聚合权益**（`equity_close(上一交易日)`），值域是 ratio（`0.0123` = 1.23%），
+  不存百分数原值（`docs/standards/api-contract.md` §5）。
+- 分母 `<= 0`（账户曾清零）时 `pct_*` 给 `null`，不拿 0 当分母、也不编一个 100%。
+- 「上一交易日」走交易日历倒推（`marketdata/domain/trading_days.previous_trading_day`），不用 `-1 day`。
+- **`net_flow` 的窗口是 `(上一交易日, 当日]`**：周末与节假日期间的出入金归到下一个交易日，
+  否则周一会被算成「交易赚了」。来源是 `oms_ledger` 里四个资金通道的 `delta_cash` 之和
+  （`capital_in` / `capital_out` / `contest_entry` / `contest_prize` / `contest_refund`），
+  买卖成交与手续费**不算**出入金（现金↔持仓的内部转换）。
+- 日历把「这些 agent 当前有效绑定的账户」当一组聚合后再算两口径；某天只要有一个账户缺快照，那天就留空
+  （半截汇总比没有更误导）。没有快照的交易日一律 `null` + gap `pnl.history_unavailable`，历史补不出来不编数。
+
 ### risk_breaker（熔断记录，事故态留痕）
 ```
 id                bigint PK
@@ -1087,7 +1130,7 @@ status          text        -- pending 待审 / approved 通过 / rejected 拒�
 ```
 
 ### leaderboard_snapshot（每日排行快照）
-> ❌ **规划中，未建表**：排行榜当前按 `oms_*` 与 `capital_account` 现算，没有每日快照表（这也是日历页 `pnl` 恒 `null` 的原因之一——没有历史权益序列）。
+> ❌ **规划中，未建表**：排行榜当前按 `oms_*` 与 `capital_account` 现算，没有每日排行快照表（日历页的日盈亏已改走 `account_equity_daily`，与本节无关）。
 ```
 id              bigint PK
 contest_id      bigint

@@ -553,7 +553,22 @@ item 103（2026-12-11）把审计点名的 5 条（`candidates.seal_pct` / `cand
 |---|---|---|
 | `zt_pool.zt_stat` | `"3日2板"` | 后端拼好的中文，前端**原样显示**，不要拆 |
 
-### 5.4 判定方式
+### 5.4 日历盈亏（`GET /calendar` 的 `days[].pnl`）
+
+两种口径并列（含出入金 / 剔除出入金），字段名固定、不改语义：
+
+| 字段 | 单位 | 分母 / 来源 | 前端函数 |
+|---|---|---|---|
+| `amount_net` | 元（Decimal 字符串，带符号） | `equity_close(当日) − equity_close(上一交易日)` | `formatSignedAmount` |
+| `pct_net` | **ratio**（`0.0123` = 1.23%）、可为 `null` | 同上 ÷ `equity_close(上一交易日)`；分母 `<= 0` 给 `null` | `formatRatioPct` |
+| `amount_ex_flow` | 元（Decimal 字符串，带符号） | `amount_net − net_flow(当日)` | `formatSignedAmount` |
+| `pct_ex_flow` | **ratio**、可为 `null` | `amount_ex_flow ÷ equity_close(上一交易日)` | `formatRatioPct` |
+| `source` | 字符串 | 恒 `"account_equity_daily"`，排障用 | 原样（一般不显示） |
+
+`pnl` 整体为 `null` = 那天没有权益快照（gap `pnl.history_unavailable`），**不是 0**。
+`pct_*` 是 `number | null`，`null` 时显示「-」（不要当 0、也不要乘 100 后再判空）。
+
+### 5.5 判定方式
 
 看到 `*_pct` 后缀 → 查本表 → **只有 §5.2 的 `total_pnl_pct` 是例外**，其余一律 `formatRatioPct`。**拿不准就 `grep` 那个字段的 `mapped_column` 类型**：`RATIO`/`PCT`/`CONFIDENCE` 是 ratio，裸 `Numeric(9,2)` 是待修的债（当前为 0 处；计算值要单独看出口表达式）。
 

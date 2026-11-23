@@ -70,6 +70,25 @@ def is_estimated(day: date) -> bool:
     return day.year >= ESTIMATED_FROM_YEAR
 
 
+#: 倒推上一交易日最多回看多少天。春节 + 周末连休也不到 15 天，30 天是安全余量。
+MAX_LOOKBACK_DAYS = 30
+
+
+def previous_trading_day(day: date) -> date:
+    """`day` 之前最近的一个交易日（严格早于 `day`，不含当天）。
+
+    日历要拿 D 日和「上一交易日」比权益，而合约里「昨日」不能用 `-1 day`（`docs/time-semantics.md`）。
+    这里只认休市表 + 周末，不查库：连休最多十来天，回看 30 天足够；找不到说明休市表坏了，直接报错
+    比默默返回 0 强。
+    """
+    cursor = day - timedelta(days=1)
+    for _ in range(MAX_LOOKBACK_DAYS):
+        if is_trading_day(cursor):
+            return cursor
+        cursor -= timedelta(days=1)
+    raise ValueError(f"{day.isoformat()} 往前 {MAX_LOOKBACK_DAYS} 天找不到交易日：休市表可能有错")
+
+
 def day_flags(start: date, end: date) -> list[tuple[date, bool, bool]]:
     """`[start, end]` 每个自然日的 `(日期, 是否交易日, 是否预估)`。
 

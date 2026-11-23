@@ -203,11 +203,13 @@ async def test_route_unions_all_owned_agents_when_agent_id_absent(monkeypatch):
             return [_Agent(1), _Agent(2)]
 
     class _GetCalendar:
-        def __init__(self, repo) -> None:
-            pass
+        def __init__(self, calendar, equity=None) -> None:
+            self.calendar = calendar
+            self.equity = equity
 
         async def execute(self, agent_ids, *, start, end):
             captured["agent_ids"] = agent_ids
+            captured["equity_injected"] = self.equity is not None
             return await _RealGetCalendar(_EmptyRepo()).execute(agent_ids, start=start, end=end)
 
     class _EmptyRepo:
@@ -222,4 +224,6 @@ async def test_route_unions_all_owned_agents_when_agent_id_absent(monkeypatch):
         user=_FakeUser(), from_=date(2026, 11, 23), to=date(2026, 11, 23), agent_id=None
     )
     assert captured["agent_ids"] == [1, 2]
+    # 路由要把同一个仓储当权益端口一起注入，否则 pnl 永远 null
+    assert captured["equity_injected"] is True
     assert payload["data"]["days"][0]["date"] == "2026-11-23"

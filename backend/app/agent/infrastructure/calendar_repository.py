@@ -5,18 +5,24 @@ SQL（4 条），区间过滤走各自的 `(agent_id, 时间)` 索引。
 
 `run_record` 在 `shared/events` 域，但它是共享内核（shared），agent 基础设施读它不算
 跨域越界——和 `admin_agent_repository.py` 读 identity 的 Agent 表同一个先例。
+
+盈亏那半边（`CalendarEquityPort`）读的是 trading 域的 `agent_account_binding` +
+`account_equity_daily`：日历本来就是跨域只读聚合，端口留在 agent/domain 只认值对象
+（`EquityPoint`），具体表交给适配器，域层不见 trading 的模型。
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.domain.calendar import CalendarEntry, CalendarEntryKind
+from app.agent.domain.calendar import CalendarEntry, CalendarEntryKind, EquityPoint
 from app.agent.infrastructure.models import AgendaItem, Note, Plan
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.shared.events.infrastructure.models import RunRecord
+from app.trading.infrastructure.models import AccountEquityDaily, AgentAccountBinding
 
 #: 自己给自己排的时间点（`wake.py` 调 `AddAgenda` 时写 `created_by=f"agent:{id}"`）。
 SELF_WAKE_PREFIX = "agent:"
@@ -194,6 +200,55 @@ class SqlCalendarRepository:
                 at=row.started_at,
                 status=str(row.outcome or row.state),
                 source="run_record",
+            )
+            for row in rows
+        ]
+
+    # ------------------------------------------------ CalendarEquityPort（只读）
+
+    async def account_ids_of_agents(self, agent_ids: list[int]) -> list[int]:
+        """当前有效绑定（`revoked_at IS NULL`）的账户 id，去重升序。"""
+        if not agent_ids:
+            return []
+        rows = (
+            await self.session.execute(
+                select(AgentAccountBinding.account_id)
+                .where(
+                    AgentAccountBinding.agent_id.in_(agent_ids),
+                    AgentAccountBinding.revoked_at.is_(None),
+                )
+                .distinct()
+                .order_by(AgentAccountBinding.account_id)
+            )
+        ).scalars().all()
+        return [int(row) for row in rows]
+
+    async def daily_equity(
+        self, account_ids: list[int], *, start: date, end: date
+    ) -> list[EquityPoint]:
+        """`[start, end]` 的日快照；缺的日期不出现（日历据此留白，不填 0）。"""
+        if not account_ids:
+            return []
+        rows = (
+            await self.session.execute(
+                select(
+                    AccountEquityDaily.account_id,
+                    AccountEquityDaily.trade_date,
+                    AccountEquityDaily.equity_close,
+                    AccountEquityDaily.net_flow,
+                ).where(
+                    AccountEquityDaily.account_id.in_(account_ids),
+                    AccountEquityDaily.trade_date >= start,
+                    AccountEquityDaily.trade_date <= end,
+                )
+            )
+        ).all()
+        return [
+            EquityPoint(
+                account_id=int(row.account_id),
+                trade_date=row.trade_date,
+                equity_close=Decimal(row.equity_close),
+                net_flow=Decimal(row.net_flow),
             )
             for row in rows
         ]

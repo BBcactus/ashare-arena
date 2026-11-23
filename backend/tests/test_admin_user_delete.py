@@ -128,7 +128,7 @@ def test_purge_deletes_account_children_before_account():
 
     sql = "\n".join(_PURGE_SQL).lower()
     account_delete = sql.index("delete from capital_account")
-    for child in ("oms_roll", "oms_order", "agent_account_binding"):
+    for child in ("oms_roll", "oms_order", "agent_account_binding", "account_equity_daily"):
         assert sql.index(f"delete from {child}") < account_delete, f"{child} 必须在账户之前删"
 
 

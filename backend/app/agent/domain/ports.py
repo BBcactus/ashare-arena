@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Protocol
 
-from app.agent.domain.calendar import CalendarEntry
+from app.agent.domain.calendar import CalendarEntry, EquityPoint
 from app.agent.domain.models import (
     AgendaItem,
     AgendaKind,
@@ -422,4 +422,22 @@ class CalendarRepositoryPort(Protocol):
         self, *, agent_ids: list[int], start: datetime, end: datetime
     ) -> list[CalendarEntry]:
         """返回区间内全部条目（含 agent_name），按 `at` 升序。"""
+        ...
+
+
+class CalendarEquityPort(Protocol):
+    """日历的盈亏读端口：agent → 绑定账户 → 日权益快照。
+
+    为什么和 `CalendarRepositoryPort` 分开：条目聚合与账务快照是两套数据源，
+    测试可以只假其中一边；`GetCalendar` 拿不到 equity 端口时退回「pnl 恒 null + gap」。
+    """
+
+    async def account_ids_of_agents(self, agent_ids: list[int]) -> list[int]:
+        """这些 agent **当前有效**绑定的账户 id（去重、升序）；没有就是空列表。"""
+        ...
+
+    async def daily_equity(
+        self, account_ids: list[int], *, start: date, end: date
+    ) -> list[EquityPoint]:
+        """`[start, end]`（含两端）的日快照，缺的日期不出现在结果里。"""
         ...

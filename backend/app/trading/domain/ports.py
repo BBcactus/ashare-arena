@@ -18,6 +18,7 @@ from app.trading.domain.capital import (
     CapitalTransferRecord,
     UserCapitalPool,
 )
+from app.trading.domain.equity_daily import EquityDaily
 from app.trading.domain.kill_switch import KillSwitch
 from app.trading.domain.mandate import AgentProfile
 from app.trading.domain.models import (
@@ -206,6 +207,18 @@ class TradingRepository(Protocol):
 
     # 审计（append-only）
     async def add_audit(self, record: AuditRecord) -> None: ...
+
+    # 日权益快照（见 `trading/domain/equity_daily.py`）
+    async def sum_ledger_flow(self, account_id: int, *, after: date, upto: date) -> Decimal:
+        """汇总 `(after, upto]` 内的净出入金（只算资金通道流水，买卖不算）。
+
+        左开右闭是为了让周末/节假日发生的充值归属到下一个交易日的快照。
+        """
+        ...
+
+    async def save_equity_daily(self, row: EquityDaily) -> None:
+        """按 `(account_id, trade_date)` 幂等写入：已存在只覆盖三列，不新增。"""
+        ...
 
     # 用户本金池
     async def ensure_user_capital(
