@@ -385,7 +385,6 @@ export const DATA_HEALTH_LABEL: Record<AdminDataHealthStatus, string> = {
 /** 修复方式（`system/domain/data_health.py` 的 `RepairKind`）。 */
 export const REPAIR_KIND_LABEL: Record<AdminRepairKind, string> = {
   sync: "重新采集",
-  longtou: "从龙头战法库搬",
   recompute: "重新计算",
   manual: "需人工处理",
   none: "不可回补",

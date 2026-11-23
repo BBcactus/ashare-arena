@@ -290,7 +290,7 @@ function ProfilesTable({ data, isLoading }: { data: ReturnType<typeof useLhbProf
 }
 
 /**
- * 龙虎榜独立页（照龙头战法 Lhb 页）：
+ * 龙虎榜独立页：
  * 日期条（每日净买额）→ 三档（上榜个股 / 活跃席位 / 资金画像）+ 排序 + 搜索。
  */
 export function DragonTigerPage() {

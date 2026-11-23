@@ -11,7 +11,7 @@ code_anchor: [backend/app/trading]
 
 > 真实世界 = 资金账户（可用/可取/冻结三态）+ 证券账户（持仓）。本文件定模拟盘的账户/资金/持仓/流水四表 + T+1 交收 + 对账不变量。
 > 交收规则以 `trading-rules-reference.md` §5/§8 为准（证券 T+1、资金 T+0 可用/T+1 可取、三态必须拆分）。
-> 迁移自龙头战法 `capital_account` / `oms_position` / `oms_ledger` / `oms_trade` 四表 + `dev/oms_recon.py` 对账 + `v2/sched.py` 的 `maybe_roll_t1`。
+> 按 `capital_account` / `oms_position` / `oms_ledger` / `oms_trade` 四表 + 对账 + `maybe_roll_t1` 的语义设计。
 
 ## 一、资金三态（真实规则基准 §5，★ 旧实现只有单一 cash）
 
@@ -22,7 +22,7 @@ code_anchor: [backend/app/trading]
 | `available_cash` | 可用资金 | ✅ 用这个 | `= cash − frozen_cash`，可下单买入的额度 |
 | `withdrawable_cash` | 可取资金 | — | `= available_cash − 当日卖出所得`（T+1 才可取），比赛账户恒 0 |
 
-> 龙头战法旧实现 `capital_account` 只有 `initial_capital` + `cash`，**没区分可用/可取/冻结**。新项目至少拆 `frozen_cash`（挂单冻结），`withdrawable_cash` 字段预留（比赛账户禁提现恒 0，个人账户才有意义）。
+> 早期实现 `capital_account` 只有 `initial_capital` + `cash`，**没区分可用/可取/冻结**。新项目至少拆 `frozen_cash`（挂单冻结），`withdrawable_cash` 字段预留（比赛账户禁提现恒 0，个人账户才有意义）。
 
 ## 二、四张表
 
@@ -89,7 +89,7 @@ code_anchor: [backend/app/trading]
   - `sell`：delta_cash = +11000.00，delta_qty = −1000
   - `fee`：delta_cash = −10.61，delta_qty = 0
 
-> 满足龙头战法 `oms_recon.py` 的对账式：`delta_cash 合计 = −Σ买入 + Σ卖出 − Σ费用`。
+> 满足对账式：`delta_cash 合计 = −Σ买入 + Σ卖出 − Σ费用`。
 
 ## 四、T+1 交收（`maybe_roll_t1`）
 

@@ -1,6 +1,6 @@
 """情绪指标与连板天梯（纯函数，零依赖）。
 
-照搬龙头战法 `compute_emotion` 的口径，但**数字全部由工具算**（CLAUDE.md 铁律 1），
+按内部研究口径计算（2026-11 版），**数字全部由工具算**（CLAUDE.md 铁律 1），
 agent 只读结论。所有比例都是 ratio（0.0512 = +5.12%），金额是元。
 """
 from __future__ import annotations

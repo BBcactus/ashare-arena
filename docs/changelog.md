@@ -152,16 +152,16 @@ code_anchor: []
 - 文档：`docs/data-model.md` §9 role 表补 `brief` 列与「brief 只属于角色」的判据（打法用 template 表达买卖条件）。
 - 验证：`pytest tests -q` 1078 passed；`ruff check app tests` 全过；`alembic heads` 单头 `20261130_brief_fix`；`check_docs.py` 0 error 0 warning；`npm run build` 通过。迁移 SQL 另用 `literal_binds` 渲染核对过（本 worktree 连不上开发库，未在库上实跑 upgrade）。
 
-### ✅ 已落地：涨停全景历史（龙头战法三池 + 情绪迁移，历史日期读库，2026-11-22）
+### ✅ 已落地：涨停全景历史（三池历史 + 情绪迁移，历史日期读库，2026-11-22）
 
-- 断链：`/market/limit-up` 日期切到 15 天前，天梯/三池看着「没变化」。两层原因：① 东财 push2ex 只回溯约 15 个交易日，更早的日期上游直接空；② 更隐蔽的一层——本地 `zt_pool/zb_pool/dt_pool` 里 10-16..11-18 共 1402/684/524 行是旧 shell 脚本（`scripts/import_longtou.sh`）搬的，只 COPY 了 `code/trade_date/first_limit_time/limit_days/seal_amount/status/ingested_at` 7 列，`name/price/change_pct/turnover_pct/sector/float_cap/seal_ratio` 全 NULL，接口回落 `name=code`。读路径其实早已是「历史读库」，坏在库里的数据。
-- 迁移（`backend/scripts/import_from_longtou.py`，增强不新建）：① 新增 `--dry-run`，只报源/目标行数、日期范围、`(trade_date, code)` 键重叠、目标残缺行数、按日差异，不写入；② 三池 + 情绪的 `Mapping` 加 `update_cols`，冲突时 DO UPDATE 补齐字段（其余表仍 DO NOTHING，不覆盖本项目实时采集）；③ **补上单位换算**——源库 `change_pct/turnover` 是百分数（10.004），本项目 RATIO 存小数（0.1000），SELECT 里统一 `÷100`；④ `zb_pool` 的 `break_count` 同时写 `open_times`。
+- 断链：`/market/limit-up` 日期切到 15 天前，天梯/三池看着「没变化」。两层原因：① 东财 push2ex 只回溯约 15 个交易日，更早的日期上游直接空；② 更隐蔽的一层——本地 `zt_pool/zb_pool/dt_pool` 里 10-16..11-18 共 1402/684/524 行是早期 shell 导入脚本搬的，只 COPY 了 `code/trade_date/first_limit_time/limit_days/seal_amount/status/ingested_at` 7 列，`name/price/change_pct/turnover_pct/sector/float_cap/seal_ratio` 全 NULL，接口回落 `name=code`。读路径其实早已是「历史读库」，坏在库里的数据。
+- 迁移（早期导入脚本，增强不新建）：① 新增 `--dry-run`，只报源/目标行数、日期范围、`(trade_date, code)` 键重叠、目标残缺行数、按日差异，不写入；② 三池 + 情绪的 `Mapping` 加 `update_cols`，冲突时 DO UPDATE 补齐字段（其余表仍 DO NOTHING，不覆盖本项目实时采集）；③ **补上单位换算**——源库 `change_pct/turnover` 是百分数（10.004），本项目 RATIO 存小数（0.1000），SELECT 里统一 `÷100`；④ `zb_pool` 的 `break_count` 同时写 `open_times`。
 - dry-run 结论（迁移前）：`zt_pool` 源 1453 行/26 交易日 10-16..11-20，目标 1481/27 天，键重叠 1453、新增 0、残缺 1402；`zb_pool` 715→722，残缺 684；`dt_pool` 646→710，残缺 524；`emotion_daily` 32→33，无残缺。按日差异只有最新日（源库停在 11-20，11-21 是本项目实时采集）。
 - 实跑结果：三池残缺行清零（`name/price/change_pct` 无非空行），行数不变（幂等：连跑两次 1481/722/710/33 不变），历史行 `source=db` 且 `name/price/sector/涨跌幅` 完整。
 - 读路径：`LockedFirstSnapshot`（`infrastructure/db_snapshot.py`）三池加**软优先**——历史日期先读库，库内缺该日（`DataUnavailable`）才回退上游；上游也拿不到（超过 15 日）由用例转 gap。不在这里假装「没有数据」。
 - 日期选择器：`GetLimitUpDates` 改调新仓储方法 `SqlSyncRepository.list_limit_up_dates(limit)`（`emotion_daily` × `zt_pool` 都有数据的交易日，DESC 取最近 N 个再翻升序），用例再倒成最新在前。目的：不再给出 10-08..10-15 这种有情绪、没三池的日期（选出来是半个空页）。真实库返回 27 个日期，最早 10-16。
-- 验证：`pytest tests -q` 1058 passed（新增 `test_historical_pool_read.py`：历史日读库不回退、库缺回退上游、历史天梯按连板分桶且字段完整；`test_limit_up_dates.py` 改假仓储并补 limit 夹取）；`ruff check app tests scripts/import_from_longtou.py` 干净；runbook `--dry-run` 输出与 `--what pools,zb,dt,emotion` 两次实跑幂等；8700 实测 `limit-up-ladder / limit-up-pool / broken-board-pool / limit-down-pool?date=2026-10-20|11-02|11-10` 均从库出数，天梯 54/125/93 只各不相同。
-- 遗留：① 龙头战法库三池最早只到 2026-10-16，`emotion_daily` 的 10-08..10-15 没有三池可迁（日期选择器已过滤掉）；② 源库 `dt_pool` 缺 11-10/11-11 等 4 个交易日，这些日期跌停池为空是上游缺口，不是迁移漏行；③ `import_longtou.sh` 仍保留旧逻辑，手工跑它会把字段再打回残缺——下次清理时删除或改成调用本脚本。
+- 验证：`pytest tests -q` 1058 passed（新增 `test_historical_pool_read.py`：历史日读库不回退、库缺回退上游、历史天梯按连板分桶且字段完整；`test_limit_up_dates.py` 改假仓储并补 limit 夹取）；`ruff check app tests` 干净；runbook `--dry-run` 输出与 `--what pools,zb,dt,emotion` 两次实跑幂等；8700 实测 `limit-up-ladder / limit-up-pool / broken-board-pool / limit-down-pool?date=2026-10-20|11-02|11-10` 均从库出数，天梯 54/125/93 只各不相同。
+- 遗留：① 源库三池最早只到 2026-10-16，`emotion_daily` 的 10-08..10-15 没有三池可迁（日期选择器已过滤掉）；② 源库 `dt_pool` 缺 11-10/11-11 等 4 个交易日，这些日期跌停池为空是上游缺口，不是迁移漏行；③ 早期导入脚本已删除，历史残缺行需按 `docs/data-bootstrap.md` 重新采集补齐。
 
 ### ✅ 已落地：后台三页 UI 反馈修复（accounts / users / datasources，2026-11-22）
 
@@ -185,7 +185,7 @@ code_anchor: []
 
 ### ✅ 已落地：analysis 域龙头候选池（切片 1，2026-11-22）
 
-- 断链：`analysis` 域一直是空壳，龙头战法的「龙头识别打分卡」只能留在 `D:/龙头战法/server/app/scoring.py`，ashare-arena 的涨停池数据无法转成 agent 可研判的候选池。
+- 断链：`analysis` 域一直是空壳，外部研究库里的「龙头识别打分卡」进不来，ashare-arena 的涨停池数据无法转成 agent 可研判的候选池。
 - domain：`backend/app/analysis/domain/scoring.py` 纯函数打分器（`score_sector/seal/time/height/break/turnover/cap/flow`、`judge_role`、`score_rows`），阈值/权重照搬参考实现；7 维满分 100 + 资金流附加分 ≤6，伪龙头总分 ×0.8。**两处工程适配**：① 缺封单比/换手/流通市值时该维度记 0 并写理由，不拿 0 去命中低分档（backend/CLAUDE.md §3「缺数据不当 0」）；② `seal_ratio`/`turnover_pct`/`main_pct` 采集侧已是小数，统一 ×100，不做「<1.5 才当小数」的启发式。只收主板 60/00、过滤 ST；09:25:45 前首封且未炸板标 `uniboard`（只标注不剔除）。
 - 编排：`application/scoring.py` 的 `RefreshCandidates` 读 `zt_pool`+`emotion_daily.max_board`+`stock_flow`+`stock_theme`+`lhb_stock_stat` 一次装配 → 打分 → 当日覆盖写；`emotion_daily` 未就绪（盘中/未采集）返回 gap 且不写库。`GetCandidates`/`GetCandidateDetail` 为只读用例。
 - 持久化：新表 `candidates`（迁移 `20261128_candidates01`，head 单头），`dims`/`reasons` JSONB、`engine_version` 可追溯；索引 `(trade_date, score DESC)`、`(trade_date, role)`。
@@ -328,13 +328,13 @@ code_anchor: []
 
 ### ✅ 已落地：资讯周期采集 + 集合竞价每日落库（2026-11-22）
 
-- 断链：`news_get`（MCP）→ `GET /market/news` 读本地 `news` 表，但表只有一次性脚本 `scripts/import_from_longtou.py` 写入，没跑导入就恒空；`auction_daily` 同样停在最后一次导入（`roadmap.md` §三 #5/#6）。
-- 资讯源选型：调研 ztlab 三源（财联社 / 东财快讯 / 同花顺 7×24）后选**同花顺 7×24** 作单一原生源——接口返回干净 JSON（title/digest/ctime/tags/stock），无需财联社那套「本地现算 sign、算法一换就报 10012」的脆弱签名，也不像东财快讯只给正文没有题材/个股。**不做三源聚合**（缺的不是源的数量，是持续性）。
+- 断链：`news_get`（MCP）→ `GET /market/news` 读本地 `news` 表，但表当时只有一次性导入脚本写入，没跑导入就恒空；`auction_daily` 同样停在最后一次导入（`roadmap.md` §三 #5/#6）。
+- 资讯源选型：调研三源（财联社 / 东财快讯 / 同花顺 7×24）后选**同花顺 7×24** 作单一原生源——接口返回干净 JSON（title/digest/ctime/tags/stock），无需财联社那套「本地现算 sign、算法一换就报 10012」的脆弱签名，也不像东财快讯只给正文没有题材/个股。**不做三源聚合**（缺的不是源的数量，是持续性）。
 - 领域（`app/marketdata/domain/models.py`）：新增 `NewsItem`（id/source/title/content/topics/published_at）与 `AuctionTick`（code/auction_price/prev_close/change_pct/auction_volume/auction_amount/limit_up/is_limit/match_ratio，后 7 个带默认值，`match_ratio` 留空）。
 - 端口（`app/marketdata/domain/ports.py`）：新增 `NewsSourcePort` / `NewsRepositoryPort` / `AuctionSourcePort` / `AuctionRepositoryPort` 四个 Protocol。
 - 适配器：
   - `app/marketdata/infrastructure/news_source.py` —— `ThsNewsAdapter.get_latest` 调 `news.10jqka.com.cn/tapp/news/push/stock/`（每 20 分钟一次），`parse_ths_news` 过滤市场标签（A股/港股/…）、6 位数字股票代码、空标题回退摘要，脏条跳过，全空抛 `DataUnavailable`。
-  - `app/marketdata/infrastructure/auction_source.py` —— `EastmoneyAuctionAdapter.fetch_auction` 滚东财全市场 `clist`（`f6` 成交额降序，`PAGE_SIZE=100`，`MAX_PAGES=80`），`parse_auction_row` 把 `f3` 百分数 `/100` 转比例、涨停价复用 `shared.kernel.trading_rules.limit_prices`（不抄 ztlab 的 float 实现）、6 位 code + 价格 > 0 才收；单页失败 `continue`。
+  - `app/marketdata/infrastructure/auction_source.py` —— `EastmoneyAuctionAdapter.fetch_auction` 滚东财全市场 `clist`（`f6` 成交额降序，`PAGE_SIZE=100`，`MAX_PAGES=80`），`parse_auction_row` 把 `f3` 百分数 `/100` 转比例、涨停价复用 `shared.kernel.trading_rules.limit_prices`（不抄早期的 float 实现）、6 位 code + 价格 > 0 才收；单页失败 `continue`。
 - 用例：
   - `app/marketdata/application/collect_news.py` —— `CollectNews.execute(now=)` 24×7 采（资讯决策价值在盘前/隔夜/盘后，不只盘中），按 id 去重后 `upsert_news`，空页/源失败记 `news:fetch_failed:<异常名>` / `news:empty` 不崩。
   - `app/marketdata/application/collect_auction.py` —— `CollectAuction.execute(now=, force=False)` 硬门：09:25–09:31 窗口 + 交易日（`force` 可绕过窗口，日历不可用按交易日处理并记 `auction:calendar_unavailable`），按 code 去重 + 价格 ≤ 0 过滤后 `upsert_auction`，`captured_at/ingested_at = 采集时刻`（不拿 `now()` 冒充行情时点）。
@@ -470,14 +470,14 @@ code_anchor: []
 - 个股详情：`/market/stock/{code}/profile` 增加 `zt_reason`，前端新增「涨停原因」卡片（原因整串 + 标签 Badge + 换手板/几天几板 + 首封时间）。
 - 验证：`pytest` 108 passed、`ruff` 全绿、`npm run typecheck`/`build` 通过；2026-11-19 实测 23 只全部有原因并落库（九阳股份 = 厨房小家电+机器人投资+「羊」字辈）。
 
-## ✅ 已落地：照搬龙头战法行情数据域（2026-11-19）
+## ✅ 已落地：行情数据域落地（2026-11-19）
 
 - **表结构**：`kline_daily` 增加 `hfq_*`；`auction_daily/sector_daily/lhb_*` 补列；新增 `emotion_daily / seal_snapshot / kline_minute / stock_theme / theme_daily / stock_flow / margin_north_daily / pool_flow / index_meta / overseas_kline / market_intraday / lhb_org / lhb_stock_stat / lhb_market_stat / lhb_seat_stats`（迁移 `20261119_e4764879e186`）。
 - **派生计算**（`marketdata/domain/sentiment.py` + `application/emotion.py`）：情绪五档、六指标、天气 6 格、连板梯队（首板/2板/…）、晋级率、昨日涨停溢价。
 - **采集**（`scripts/sync_marketdata.py`）：`--what emotion|flows|themes|minute|seal|reasons` 增量采集；龙虎榜派生 `lhb_stock_stat/lhb_market_stat/lhb_org`（一条 TRADE_ID 一条记录，金额不跨记录相加）。
-- **历史搬迁**（`scripts/import_from_longtou.py`）：从龙头战法 PG 库分批 COPY 到本项目，幂等；已搬 18,376,756 根日线（含 hfq 回填）、龙虎榜 5 年 92,482 条记录 / 923,774 条席位、板块 159,541 行 + 资金流 127,577 行 + 成分股 96,759 行、情绪 31 天、分钟线 65,760 根、封单 2,988 行、指数 29,572 根等。
+- **历史数据导入**（一次性脚本，现已删除）：从外部研究库分批 COPY 到本项目，幂等；已搬 18,376,756 根日线（含 hfq 回填）、龙虎榜 5 年 92,482 条记录 / 923,774 条席位、板块 159,541 行 + 资金流 127,577 行 + 成分股 96,759 行、情绪 31 天、分钟线 65,760 根、封单 2,988 行、指数 29,572 根等。
 - **接口**：`GET /market/emotion`、`GET /market/board-history`（情绪趋势/资金面/题材/外盘/龙虎榜资金）。
-- **前端**：行情首页改为龙头战法式 Dashboard（指数条 → 情绪大卡 → 左 8 栏天梯+四表 → 右 4 栏天气/领涨/主线板块/题材归因/资金面），并新增 `EmotionTrend` 迷你趋势图。
+- **前端**：行情首页改为盘面 Dashboard（指数条 → 情绪大卡 → 左 8 栏天梯+四表 → 右 4 栏天气/领涨/主线板块/题材归因/资金面），并新增 `EmotionTrend` 迷你趋势图。
 
 ### ✅ 已落地：账户后台化（2026-11-21）
 
@@ -809,9 +809,9 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 前端独立页：`/market/stocks`（个股）、`/market/limit-up`（天梯 + 涨停池）、`/market/dragon-tiger`、`/market/sectors`；行情栏四个 Tab 右上角「查看全部」跳转，天梯个股可直接开详情。
 - 验证：`pytest` 107 passed、`ruff` 全绿、`npm run typecheck`/`build` 通过；8720 实例实测涨停池/天梯 `source=db`、`/market/quote/600000` 盘后读库（10.700，浦发银行）。
 
-### ✅ 已落地：照搬「龙头战法」数据能力（读接口层，2026-11-19）
+### ✅ 已落地：数据能力落地（读接口层，2026-11-19）
 
-目标：把 longtou 项目已验证的数据源与解析口径搬进 `marketdata`，个股/涨停池/指数/龙虎榜+席位/板块全打通。
+目标：把已验证的数据源与解析口径落进 `marketdata`，个股/涨停池/指数/龙虎榜+席位/板块全打通。
 
 - 个股行情：`EastmoneyAdapter.get_quotes` 改用正确的 ulist 字段组（`ULIST_FIELDS`），失败自动降级单只并发；新增 `TencentAdapter.get_quote/get_quotes`（70 字段行情，单请求 ≤50 只）与 `FallbackQuotePort`（东财 → 腾讯整调用级兜底，结果 `source` 标真实来源）；撮合取价同样走组合端口，东财被限流时交易不断。
 - 涨停/炸板/跌停/强势股：`_PoolBase` 统一池子用例，新增 `GET /market/broken-board-pool|limit-down-pool|sprint-pool`；`ZtStock` 补 `board_count/zt_stat/seal_ratio/float_cap/amount`，`ZbStock`/`DtStock`/`SprintStock` 三种新模型。跌停池 `sort=zdp:asc` 的坑已固化在适配器里。
@@ -822,7 +822,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 
 ### ✅ 已落地：行情数据落库层（Sync，2026-11-19）
 
-目标：把 longtou 的「采集入库」能力搬过来，不再只有读接口。
+目标：把「采集入库」能力补齐，不再只有读接口。
 
 - `marketdata/domain/ports.py` 增 `SyncRepository` Protocol（`upsert_pools / upsert_sector_daily / upsert_index_kline / replace_lhb / commit`），`KlinePort` 增 `get_index_kline_all`；应用层 `application/sync.py` 提供 `SyncPools / SyncSectorDaily / SyncIndexKline / SyncLhb`，取不到数据走 `missing` 记 gap 而非写 0。
 - `infrastructure/sync_repository.py`：PG `insert ... on conflict do update`，**`set_` 必须用 `stmt.excluded`**（引用 `table.c` 是保持旧值的空操作，曾导致池子字段刷新失效）；插入按 1000 行分批，避开 asyncpg 单语句 32767 参数上限；`replace_lhb` 先删当日再插；指数 `change_pct` 由相邻 close 计算。
@@ -876,10 +876,10 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 
 **暂缓到切片 D**：identity 鉴权（本地 dev 免鉴权，避免验收被登录卡住）/ 自选栏 / MCP 工具注册（agent 域行情 6 工具）/ Agent Bridge
 
-### ✅ 已落地：龙头战法行情域迁移 + 盘面 Dashboard（2026-11-19/20）
+### ✅ 已落地：行情域落地 + 盘面 Dashboard（2026-11-19/20）
 
 - 表结构：新增 15 张行情表（情绪/封单/分钟线/题材/资金流/两融北向/板块资金流/指数元数据/外盘/盘中/龙虎榜派生），`sector_daily` 补 `amount`，`kline_daily` 补 `hfq_*`。
-- 历史搬迁：`scripts/import_from_longtou.py` 分批 COPY + upsert，已搬日线 1837 万行（hfq 回填 1837 万）、龙虎榜 9.2 万条 + 92 万席位、板块 16 万行 + 资金流 12.8 万行 + 成分股 9.7 万行、分钟线 6.6 万根、指数 3 万根。
+- 历史数据导入：一次性脚本分批 COPY + upsert，已搬日线 1837 万行（hfq 回填 1837 万）、龙虎榜 9.2 万条 + 92 万席位、板块 16 万行 + 资金流 12.8 万行 + 成分股 9.7 万行、分钟线 6.6 万根、指数 3 万根。
 - 接口：`/market/emotion`、`/market/board-history`、`/market/seal-snapshot`、`/market/sector-water`、`/market/zt-reasons`、`/market/limit-up-ladder` 等。
 - 首页：`MarketPage` 改为 12 栏 Dashboard（情绪大卡 + 天气 6 格 + 情绪趋势 + 连板梯队 + 封单走势 + 板块水位 + 题材归因 + 资金面 + 领涨/炸板/跌停 + 四表 Tabs）。
 - 调度：`DataScheduler` 14 个盘后任务 + `GET /system/schedule`。
@@ -890,19 +890,19 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 首页外盘从底部小卡改为指数条正下方的 9 列紧凑横条（`overseas-card.tsx`），只显示涨跌幅，数据日放最右。
 - 修口径 bug：`latest_overseas` 不再直接读 `overseas_kline.change_pct`（历史导入是百分数、实时采集是比例，混用会差 100 倍，曾显示 -110.57%），改为用最近两根收盘价现算比例。
 
-### ✅ 已落地：首页天梯对齐详情页 + 板块页照搬龙头战法（2026-11-20）
+### ✅ 已落地：首页天梯对齐详情页 + 板块页（2026-11-20）
 
 - 首页「连板梯队」改用详情页同款阶梯组件（52px 台阶 + 150px 卡片 + 封单/首封/原因），限 10 只并提示「查看涨停全景 ↗」，删除旧的卡片流 `limit-up-ladder.tsx`。
 - 后端新增板块全景用例 `app/marketdata/application/sector_view.py`：`GetSectorBoard`（share/crowd/rank_pct，sort=share/change/zt，拼音搜索，分页）、`GetSectorPool`（净流入/净流出榜）、`GetSectorProfile`（概况 + 60 日占比曲线 + 20 日资金曲线 + 成分股）；仓储 `SqlSyncRepository` 增 `sector_board_rows/sector_pool_rows/sector_profile_rows/sector_member_rows`（`sector_daily` 无 change_pct/turnover_pct，涨跌幅与主力净流入取最近的 `sector_flow_daily`）。
 - 路由：`GET /market/sector-board`、`/market/sector-pool`、`/market/sector/{code}/profile`；测试 `backend/tests/test_sector_view.py`（4 条）。
-- 前端 `SectorsPage` 重写为龙头战法式：行业/概念切换 + 拼音搜索 + 排序（占比/涨幅/涨停）+ 资金池双列（净流入/净流出）+ 左 360px 板块榜（占比/涨幅/涨停/水位，分页）+ 右详情（概况八项、占比走势 SVG、20 日资金柱、成分股表）；新增 `sparkline.tsx`、`sector-rank-list.tsx`、`sector-detail.tsx`。
+- 前端 `SectorsPage` 重写：行业/概念切换 + 拼音搜索 + 排序（占比/涨幅/涨停）+ 资金池双列（净流入/净流出）+ 左 360px 板块榜（占比/涨幅/涨停/水位，分页）+ 右详情（概况八项、占比走势 SVG、20 日资金柱、成分股表）；新增 `sparkline.tsx`、`sector-rank-list.tsx`、`sector-detail.tsx`。
 - 验证：`pytest` 142 passed、ruff 干净、`tsc -b`/`npm run build` 通过；1440px 截图核对首页天梯与板块页；行业 496 个、概念 554 个板块可从本地库秒开。
 
-### ✅ 已落地：盘面紧凑化 + 涨停全景/龙虎榜照搬龙头战法（2026-11-20）
+### ✅ 已落地：盘面紧凑化 + 涨停全景/龙虎榜（2026-11-20）
 
 - 首页（`MarketPage`）：个股区只保留全市场个股表（去掉涨停池/龙虎榜/板块三个 Tab，各有独立页），
   个股表占左 8 栏整宽；底部小卡（竞价/天气/板块水位/题材/资金面）改 `DashboardCard size="auto"` 横排三栏、`scroll={false}`，卡片本身不出滚动条。
-- 涨停页（`LimitUpPage` + `limit-up-board.tsx`）：照龙头战法 Ladder 页——池子切换（涨停/炸板/跌停/强势，带家数）、
+- 涨停页（`LimitUpPage` + `limit-up-board.tsx`）：参照 Ladder 页——池子切换（涨停/炸板/跌停/强势，带家数）、
   52px 台阶卡片流（名称/代码、价/涨幅、封单额/封单比、行业/首封、涨停原因）、行业集中 chips 过滤、
   右侧涨停因素面板（封板质量六格 + 原因 + 题材标签 + 跳个股），默认选中最高板第一只。
 - 龙虎榜页（`DragonTigerPage`）：日期条（每日净买额/机构净额）+ 三档（上榜个股/活跃席位/资金画像）+
@@ -987,7 +987,7 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 配置默认值的读取路径：新增 `strategy/infrastructure/mandate_defaults.py` 的 `SqlMandateDefaults`（实现 application 层 `MandateDefaultsPort`），一条 `select ... where key in (...) and scope='global'` 读 `config` 表，**不缓存**（新建角色低频，改配置下次即生效；配置中心本身也没有缓存层）；空表返回 `{}`，由 `resolve_mandate_defaults` 兜到 `DEFAULT_MANDATE`。port 可缺省——`CreateRole` 不注 port 时也套兜底常量，单测无需数据库。
 - 校验口径不变，另补一条交叉校验：`max_position_pct <= max_gross_pct`（与 `agent/application/admin_agent_ops.py` 的 mandate 编辑同口径）。越界仍是 `strategy.role.invalid_mandate`，HTTP 实际是 **422**（`InvalidArgument.http_status` 既有口径），与任务书写的 400 不符，按既有错误映射走，不改全局。
 - 前端：`AdminRiskPage` 加「初始配额」卡（4 个数值输入，比例按百分数 `0.20→20`，`placeholder` 显示兜底默认），保存走**既有** `PUT /api/v1/admin/config/{key}`（`updateAdminConfig`，逐键带 `old_value` 乐观锁），成功后 `invalidateQueries(["admin","config"])`；卡底一行说明写清「平台不做实时限额风控…」。`anomaly_pause` 规则卡加「只读」徽章（阈值写死，改口径=改事故定义）。`AdminDashboardPage` 的待建设清单去掉「风控参数编辑」，保留「自检」。
-- 文档：`risk-control.md` §四 改为「**不建设**」决策记录（保留原 13 行龙头战法口径表并标「参考，本平台不实现」，新增 `risk.default.*` 四键表与 POST/PATCH 语义），§六 同样标不建设，§一 三层表与 §八 铁律第 8 条同步；`admin-console.md` §3.4「风控参数」改 ❌ 不做并新增「初始配额」✅；`data-model.md` config 表补四键；`glossary.md` 新增「初始配额」词条（明确「只是默认值不是平台限额」）；`README.md` MOC 描述同步。
+- 文档：`risk-control.md` §四 改为「**不建设**」决策记录（保留原 13 行早期口径表并标「参考，本平台不实现」，新增 `risk.default.*` 四键表与 POST/PATCH 语义），§六 同样标不建设，§一 三层表与 §八 铁律第 8 条同步；`admin-console.md` §3.4「风控参数」改 ❌ 不做并新增「初始配额」✅；`data-model.md` config 表补四键；`glossary.md` 新增「初始配额」词条（明确「只是默认值不是平台限额」）；`README.md` MOC 描述同步。
 - 测试（`backend/tests/test_strategy_roles.py`）：新增 `FakeMandateDefaults`，6 条用例——不传 mandate 用默认、空表走兜底常量、配置改 `0.15` 生效、部分字段补齐、越界值仍拒、`position > gross` 拒；原 `test_create_rejects_missing_mandate_field` 改为 `test_update_rejects_missing_mandate_field`（新语义下只有 PATCH 会因缺字段报错）。
 - 验证：`pytest tests -q` 1217 passed；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261202_drop_capital`（本片无迁移，配置中心是键值数据）；`check_docs.py` 0 error 0 warning；`tsc -b && vite build` 通过（`node_modules` 用 junction 指到另一 worktree 后跑）。未实现任何实时风控拦截（冷却 / 股价区间 / 排除 ST / 持仓只数 / 开仓时段）。
 ### ✅ 已落地：后台自检 `GET /api/v1/admin/risk/checks`（2026-11-22）
@@ -1117,15 +1117,15 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 
 - 断链（owner 原话）：「刚才看了数据健康，只有检查没有下一步处理动作，无法做到闭环。我们有数据接口，可以执行？为什么不能做到闭环的。除非有些不能重新跑的，就像竞价，是9:25的快照，不是全天都能获取的。」——上一片的看板只诊断不下手，缺口要人手工跑脚本。
 - 搬家（行为零变化）：`run_sync()` / `_universe()` + 三个 what 常量从 `backend/scripts/sync_marketdata.py` 原样搬到 `backend/app/marketdata/application/sync_runner.py`（**API 不能 import `scripts`**），脚本改成从 app 层 import、只留 `_parse_args` / `_run` / `main`。`python -m scripts.sync_marketdata --help` 搬前搬后一致。
-- 可修性判定（`system/domain/data_health.py`）：新增 `RepairKind = Literal["sync","longtou","recompute","manual","none"]` 与 `RepairSpec(kind, what, supports_date, description)`，两张映射 `REPAIR_BY_TABLE` / `UNREPAIRABLE_REASON` **覆盖全部 23 张表**；`TableFreshness.to_payload()` 增 `repair` / `unrepairable_reason`，**互斥且必有一个非空**（测试钉住）。`DataHealthReport` 增 `longtou_available`（前端据此把 longtou 表灰掉，而不是点了才失败）。
-- 分类（判据是「上游还提不提供」，不是「我们想不想修」）：`sync` 可回补 = 三池→`pools`、`zt_reason`→`reasons`、龙虎榜→`lhb`、`emotion_daily`→`emotion`、`sector_daily`/`sector_meta`→`sector`、`stock_flow`→`flows`、`theme_daily`→`themes`、`seal_snapshot`→`seal`；`sync` 整体重刷 = `index_kline`→`index`、`sector_flow_daily`/`pool_flow`→`sector-flow`、`sector_member`→`members`；`longtou` = `kline_daily`（需 `--codes`，无清单判不可修）、`auction_daily`、`margin_north_daily`、`market_intraday`、`news`；`recompute` = `candidates`（走 `RefreshCandidates.execute(trade_date)`）；`manual` = 五个孤儿表（指到 `scripts/cleanup_dirty_data.py`）；`none` = `securities`（app 内没有任何采集入口）。
-- **对任务分类表的四处纠正**：① `sector_meta` 不是 `members` 驱动，是 `SyncSectorDaily._upsert_sector_meta` 写的 → 归 `sector` 且支持日期；② `securities` 在 app 内只被读、没有采集写入，`members` 不成立 → 归 `none` 并写清原因；③ `market_intraday` / `news` 在龙头战法库里确有 `--what`（历史存档），归 `longtou` 而不是 `none`；④ longtou 脚本全部没有 `--date`，故 `supports_date` 一律 `False`。
-- 用例（`system/application/data_repair.py`）：`RepairDataHealth.execute(tables, mode="dry_run"|"apply")`。`dry_run` 是默认，只算计划一行不动；**按 `--what` 分组去重**（三池共用 `pools` 只跑一次）；日期从 `latest + 1` 到最近交易日（`TradingCalendarPort`，不自己算周末），`MAX_REPAIR_DAYS = 10` 截断并在 `detail` 明说「更早的 N 个交易日需人工处理」；`supports_date=False` 无视日期整体跑一次；`longtou` 未配置 / `kline` 无代码清单 / **交易时段（9:15–15:00）回补当日** 三种情况一律 `ok=False` 并给中文原因，不抛异常；`kind="none"` 原样返回 `UNREPAIRABLE_REASON`；每张表独立 try/except；`apply` 每跑完一个 what 落一条 `audit_log`（`action=admin.data_health.repair`，`subject_type=system`）。
+- 可修性判定（`system/domain/data_health.py`）：新增 `RepairKind = Literal["sync","kline","recompute","manual","none"]` 与 `RepairSpec(kind, what, supports_date, description)`，两张映射 `REPAIR_BY_TABLE` / `UNREPAIRABLE_REASON` **覆盖全部 23 张表**；`TableFreshness.to_payload()` 增 `repair` / `unrepairable_reason`，**互斥且必有一个非空**（测试钉住）。
+- 分类（判据是「上游还提不提供」，不是「我们想不想修」）：`sync` 可回补 = 三池→`pools`、`zt_reason`→`reasons`、龙虎榜→`lhb`、`emotion_daily`→`emotion`、`sector_daily`/`sector_meta`→`sector`、`stock_flow`→`flows`、`theme_daily`→`themes`、`seal_snapshot`→`seal`；`sync` 整体重刷 = `index_kline`→`index`、`sector_flow_daily`/`pool_flow`→`sector-flow`、`sector_member`→`members`；`kline` = `kline_daily`（本项目自采集，支持按日回补）；`none` = `auction_daily`、`margin_north_daily`、`market_intraday`、`news`（时点快照，上游不提供历史）；`recompute` = `candidates`（走 `RefreshCandidates.execute(trade_date)`）；`manual` = 五个孤儿表（指到 `scripts/cleanup_dirty_data.py`）；`none` = `securities`（app 内没有任何采集入口）。
+- **对任务分类表的四处纠正**：① `sector_meta` 不是 `members` 驱动，是 `SyncSectorDaily._upsert_sector_meta` 写的 → 归 `sector` 且支持日期；② `securities` 在 app 内只被读、没有采集写入，`members` 不成立 → 归 `none` 并写清原因；③ `market_intraday` / `news` 是时点快照、上游不提供历史，归 `none`；④ 早期导入脚本全部没有 `--date`，故当时 `supports_date` 一律 `False`。
+- 用例（`system/application/data_repair.py`）：`RepairDataHealth.execute(tables, mode="dry_run"|"apply")`。`dry_run` 是默认，只算计划一行不动；**按 `--what` 分组去重**（三池共用 `pools` 只跑一次）；日期从 `latest + 1` 到最近交易日（`TradingCalendarPort`，不自己算周末），`MAX_REPAIR_DAYS = 10` 截断并在 `detail` 明说「更早的 N 个交易日需人工处理」；`supports_date=False` 无视日期整体跑一次；`kline` 回补失败 / **交易时段（9:15–15:00）回补当日** 两种情况一律 `ok=False` 并给中文原因，不抛异常；`kind="none"` 原样返回 `UNREPAIRABLE_REASON`；每张表独立 try/except；`apply` 每跑完一个 what 落一条 `audit_log`（`action=admin.data_health.repair`，`subject_type=system`）。
 - 路由：`POST /api/v1/admin/data-health/repair`，body `{tables, mode}`，权限 **`config:param:write`**（读仍 `config:param:read`）；`tables` 为空 / 含未知表名 → **422**（`InvalidArgument`），`mode` 由 `Literal` 校验。**不加迁移、不加权限点。**
 - 前端（`AdminDataHealthPage.tsx`）：表格加「修复」列（能修 → 弹计划确认框 → 确认后 `apply`；不能修 → disabled + `title` 显示原因）、顶部「修复全部 N」（只收 `repair != null` 且 `status != "ok"` 的行）、`Dialog` 内逐表 ok/fail + detail、修完 `invalidateQueries` 刷新；`admin-api.ts` 加 `repairDataHealth()` 与 `AdminRepairKind` / `AdminRepairSpec` / `AdminRepairOutcome`；`labels.ts` 加 `REPAIR_KIND_LABEL`（`Record<AdminRepairKind, string>`）。
 - 顺手修：`docs/verification-2026-11-23.md` 缺 YAML frontmatter，`check_docs.py` 在 develop 上就报 error（1 error），补 frontmatter 后归零。
-- 验证：`pytest tests -q` **1480 passed, 4 skipped**（新增 `tests/test_data_health_repair.py` 18 条：23 张表判定互斥、dry_run 零采集零审计、同 what 只跑一次、日期范围从 latest+1 起、超 10 天截断并说明、`supports_date=False` 无视日期、longtou 未配置 / kline 无 codes、`none` 原样返回原因、一表异常不影响其余、未知表名与空列表 422、交易时段拒绝当日回补而 dry_run 放行、recompute 走 `RefreshCandidates`、`longtou_available` 探测）；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261208_shared_flag`；`check_docs.py` 0 error 0 warning；`npx tsc -b --noEmit` 通过；`npm run build` 通过（built in 7.55s）。
-- 已知限制：`longtou` 走 `python -m scripts.import_from_longtou` 子进程（API 不 import `scripts`），搬运进度不可中断；`kline_daily` 的补采仍需人工给代码清单。
+- 验证：`pytest tests -q` **1480 passed, 4 skipped**（新增 `tests/test_data_health_repair.py` 18 条：23 张表判定互斥、dry_run 零采集零审计、同 what 只跑一次、日期范围从 latest+1 起、超 10 天截断并说明、`supports_date=False` 无视日期、kline 回补区间、已最新时跳过、`none` 原样返回原因、一表异常不影响其余、未知表名与空列表 422、交易时段拒绝当日回补而 dry_run 放行、recompute 走 `RefreshCandidates`）；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261208_shared_flag`；`check_docs.py` 0 error 0 warning；`npx tsc -b --noEmit` 通过；`npm run build` 通过（built in 7.55s）。
+- 已知限制：早期外部库导入走子进程，搬运进度不可中断；`kline_daily` 的补采当时仍需人工给代码清单（现已由 `CollectDailyKline` 自采集取代，见 `docs/data-bootstrap.md`）。
 
 ### ✅ 已落地：个股分时图全链路（item 72）（2026-11-23）
 

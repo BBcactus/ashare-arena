@@ -1946,7 +1946,7 @@ class SqlSyncRepository:
     async def latest_overseas(self) -> list[dict]:
         """每个外盘指数最近一根，涨跌幅用最近两根收盘价现算（不信任库里的口径）。
 
-        历史上 longtou 导入的 `change_pct` 是百分数、实时采集写的是比例，
+        历史导入的数据 `change_pct` 是百分数、实时采集写的是比例，
         直接读会差 100 倍；这里统一用 close/prev_close-1 得到比例。
         """
         sql = text(

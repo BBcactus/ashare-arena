@@ -1,4 +1,4 @@
-"""个股级与盘面级附加数据的落库用例（迁移自龙头战法）。
+"""个股级与盘面级附加数据的落库用例。
 
 覆盖：盘面情绪日表、个股资金流、个股题材标签、分钟 K 线、封单快照。
 口径与 `sync.py` 一致：拿不到就 `missing`，绝不写 0；写入按主键幂等。
@@ -30,7 +30,7 @@ from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import CN_TZ, combine_cn, now_cn, now_utc, trade_date_of
 
-# 封单快照的四个时点（与龙头战法一致：10:00 / 11:00 / 14:30 / 15:00）
+# 封单快照的四个时点（10:00 / 11:00 / 14:30 / 15:00）
 SEAL_SLOTS: tuple[tuple[str, dt_time], ...] = (
     ("10:00", dt_time(10, 0)),
     ("11:00", dt_time(11, 0)),

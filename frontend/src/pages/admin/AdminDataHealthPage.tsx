@@ -80,18 +80,11 @@ function formatDate(value: string | null): string {
 /**
  * 这张表为什么现在修不了；`null` 表示能修。
  *
- * 两种情况要灰掉：本来就没有回补入口（竞价快照这类过了时点就没了），
- * 或者本机没配龙头战法库（点了只会失败，不如提前说清）。
+ * 没有回补入口的表直接灰掉并给出原因（竞价快照这类过了时点就没了）。
  */
-function repairBlocker(
-  table: AdminDataHealthTable,
-  longtouAvailable: boolean,
-): string | null {
+function repairBlocker(table: AdminDataHealthTable): string | null {
   if (!table.repair) {
     return table.unrepairable_reason ?? "该表没有可用的修复方式";
-  }
-  if (table.repair.kind === "longtou" && !longtouAvailable) {
-    return "未配置龙头战法库（LONGTOU_DATABASE_URL）";
   }
   return null;
 }
@@ -154,12 +147,10 @@ export function AdminDataHealthPage() {
   const tables = sortTables(data?.tables ?? []);
   const anomalies = data?.anomalies ?? [];
   const summary = data?.summary ?? { ok: 0, warn: 0, fail: 0 };
-  const longtouAvailable = data?.longtou_available ?? false;
 
-  // 一键修复只收「有回补入口 + 当前不 ok + 现在真能跑」的行。
+  // 一键修复只收「有回补入口 + 当前不 ok」的行。
   const repairable = tables.filter(
-    (table) =>
-      table.status !== "ok" && repairBlocker(table, longtouAvailable) === null,
+    (table) => table.status !== "ok" && repairBlocker(table) === null,
   );
 
   async function runRepair(selected: string[], mode: "dry_run" | "apply") {
@@ -333,7 +324,7 @@ export function AdminDataHealthPage() {
               </TableHeader>
               <TableBody>
                 {tables.map((table) => {
-                  const blocker = repairBlocker(table, longtouAvailable);
+                  const blocker = repairBlocker(table);
                   const hint = blocker ?? table.repair?.description ?? "";
                   return (
                     <TableRow

@@ -9,7 +9,7 @@ code_anchor: [backend/app/trading]
 
 # 撮合引擎与委托单生命周期（Trading Engine）
 
-> 这是「执行归风控」的落地。迁移自龙头战法 `server/app/v2/matcher.py`、`oms.py`、`risk.py`、`ingest/depth.py`、`routers/orders.py`。
+> 这是「执行归风控」的落地。设计参照早期撮合/订单/风控实现（`matcher.py`、`oms.py`、`risk.py`、`ingest/depth.py`、`routers/orders.py`）。
 > 涉及真金白银，规则必须精确到「什么条件、什么顺序、什么价格」——本文档就是防大模型跑偏的锚点。
 > **规则基准以 `trading-rules-reference.md`（真实 A 股交易规则）为准**，本文档里的数字若与其冲突，以基准文档为准。撮合引擎落地前必读基准 §2 涨跌停价、§3 价格笼子、§4 申报单位、§6 费用口径。
 

@@ -200,7 +200,7 @@ def test_tool_result_serializes_decimals_and_dates():
     assert jsonable(Decimal("1.5")) == "1.5"
 
 
-# ---------------------------------------------------------------- 龙头战法口径补齐
+# ---------------------------------------------------------------- 历史口径补齐
 def test_parse_zt_stock_keeps_lianban_and_seal_ratio():
     row = {
         "c": "002242",

@@ -1,6 +1,6 @@
 """集合竞价每日采集用例：09:25 定开盘价后抓一次全市场竞价撮合结果 → `auction_daily`。
 
-口径（移植自 ztlab `auction.py`，见 `docs/collection-schedule.md`）：
+口径（见 `docs/collection-schedule.md`）：
 - **只在「交易日 + 09:25–09:31」窗口采**：09:30 一开盘，最新价就混入连续竞价，
   抓晚了数据就不纯；宁可当天缺数据，也不要把开盘后的价格当竞价写进去。
 - **幂等**：按 `(code, trade_date)` 落库；同一窗口重复跑只在价格/量额变化时更新。
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# 09:25 定开盘价；09:30 后混入连续竞价，留 1 分钟容错（与 ztlab 的 gate 窗口一致）
+# 09:25 定开盘价；09:30 后混入连续竞价，留 1 分钟容错
 AUCTION_WINDOW_START = time(9, 25)
 AUCTION_WINDOW_END = time(9, 31)
 

@@ -24,7 +24,7 @@ from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DataUnavailable
 from app.system.application.data_health import CalendarPort, GetDataHealth
-from app.system.application.data_repair import RepairDataHealth, longtou_available
+from app.system.application.data_repair import RepairDataHealth
 from app.system.domain.config import WRITE_PERMISSION
 from app.system.domain.data_health import READ_PERMISSION
 from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
@@ -59,11 +59,7 @@ async def _report(session: AsyncSession, request: Request):
     calendar = _calendar(request)
     if calendar is None:
         raise DataUnavailable("交易日历不可用，无法判断数据新鲜度")
-    return await GetDataHealth(
-        SqlDataHealthRepository(session),
-        calendar,
-        longtou_available=longtou_available(),
-    ).execute()
+    return await GetDataHealth(SqlDataHealthRepository(session), calendar).execute()
 
 
 @router.get("")
@@ -99,7 +95,6 @@ async def admin_data_health_repair(
         SqlDataHealthRepository(session),
         _container(request),
         calendar,
-        longtou_available=longtou_available(),
     ).execute(body.tables, mode=body.mode)
     return api_ok(
         {

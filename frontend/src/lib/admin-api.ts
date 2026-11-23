@@ -1927,12 +1927,12 @@ export type AdminDataHealthStatus = "ok" | "stale" | "empty" | "dirty" | "incomp
 export type AdminDataHealthSeverity = "ok" | "warn" | "fail";
 
 /** `system/domain/data_health.py` 的 `RepairKind`。 */
-export type AdminRepairKind = "sync" | "longtou" | "recompute" | "manual" | "none";
+export type AdminRepairKind = "sync" | "recompute" | "manual" | "none";
 
 /** 一张表的可修性判定：能修时给出 `kind/what/description`，不能修时为 null。 */
 export interface AdminRepairSpec {
   kind: AdminRepairKind;
-  /** 传给采集/搬运的 `--what`；`recompute` / `manual` / `none` 为空串。 */
+  /** 传给采集入口的 `--what`；`recompute` / `manual` / `none` 为空串。 */
   what: string;
   /** 该 what 是否支持指定交易日（不支持只能整体重刷）。 */
   supports_date: boolean;
@@ -1972,8 +1972,6 @@ export interface AdminDataHealthReport {
   orphans: Record<string, number>;
   /** 人话异常，后端已按 fail > warn 排好序。 */
   anomalies: AdminDataHealthAnomaly[];
-  /** 本机是否配置了龙头战法库；`kind="longtou"` 的表要靠它才修得了。 */
-  longtou_available: boolean;
 }
 
 /** 一张表的修复结果（`system/application/data_repair.py` 的 `RepairOutcome`）。 */

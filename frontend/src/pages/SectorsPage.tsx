@@ -17,7 +17,7 @@ const KINDS = [
   { key: "concept", label: "概念" },
 ] as const;
 
-/** 板块页：照龙头战法 Sector 页（资金池 + 板块榜 + 详情）。 */
+/** 板块页（资金池 + 板块榜 + 详情）。 */
 export function SectorsPage() {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();

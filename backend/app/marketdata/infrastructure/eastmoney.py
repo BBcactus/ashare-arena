@@ -1,6 +1,6 @@
 """东财公开接口适配器（主源，零密钥）。
 
-迁移自「龙头战法」，全部改为 `httpx.AsyncClient` 异步实现。
+全部用 `httpx.AsyncClient` 异步实现。
 硬约束（docs/data-source-port.md §五）：
 - UTF-8（不是 gbk）；
 - 解析全部做容错，**失败抛 DataUnavailable，绝不返回伪造 0**；
@@ -64,7 +64,7 @@ PUSH2_UT = "fa5fd1943c7b386f172d6893dbfba10b"
 ZT_POOL_UT = "7eea3edcaed734bea9cbfc24409ed989"
 
 # 东财专属浏览器指纹：以前放在容器里，所有源共用；现在只跟着东财适配器走。
-# 东财对裸 python 客户端会直接断连（龙头战法实测），带上更稳。
+# 东财对裸 python 客户端会直接断连（实测），带上更稳。
 _EM_HEADERS: dict[str, str] = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -246,7 +246,7 @@ class EastmoneyAdapter:
         """批量行情。
 
         首选 `ulist.np/get` 一次拿全；该接口会整段 `Server disconnected`
-        （龙头战法 2026-11 实测，且与字段集无关），失败后并发退化为单只
+        （2026-11 实测，且与字段集无关），失败后并发退化为单只
         `stock/get`，语义仍是「能拿多少拿多少，全拿不到才抛 DataUnavailable」。
         """
         normalized = list(dict.fromkeys(normalize_code(c) for c in codes if normalize_code(c)))
@@ -705,7 +705,7 @@ class EastmoneyAdapter:
         )
 
     async def get_sprint_pool(self) -> list[SprintStock]:
-        """强势股池：上游只认当日，`date` 必传但不认历史（龙头战法 2026-11-06 实测）。"""
+        """强势股池：上游只认当日，`date` 必传但不认历史（2026-11-06 实测）。"""
         return await self._cache.get_or_set(
             "sprint_pool",
             self._snapshot_ttl,

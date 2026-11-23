@@ -89,7 +89,7 @@ function NavLinks({ pathname, collapsed = false, onNavigate }: NavLinksProps) {
   );
 }
 
-/** 左侧导航（照搬龙头战法的抽屉式左栏：宽栏 212px，可折叠成图标栏）。 */
+/** 左侧导航（抽屉式左栏：宽栏 212px，可折叠成图标栏）。 */
 export function AppLayout() {
   const { pathname } = useLocation();
   const [collapsed, setCollapsed] = useRailCollapsed();

@@ -11,7 +11,7 @@ import { changeClass, formatAmount, formatRatioPct, toNumber } from "@/lib/forma
 import type { SectorProfileFact } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-/** 板块详情（龙头战法 SectorDetail 的紧凑版）：概况 + 占比走势 + 资金 + 成分股。 */
+/** 板块详情（紧凑版）：概况 + 占比走势 + 资金 + 成分股。 */
 export function SectorDetail({
   fact,
   onOpenStock,

@@ -1,6 +1,6 @@
-"""东财行情域的「钉边缘」兜底（照搬龙头战法的 edge.py 方案）。
+"""东财行情域的「钉边缘」兜底。
 
-2026-11-12 龙头战法侧事故：`push2` / `push2his` 正常 DNS 命中的几台 CDN 边缘对本机出口
+2026-11-12 事故：`push2` / `push2his` 正常 DNS 命中的几台 CDN 边缘对本机出口
 握手成功、发完请求直接断连接（`RemoteDisconnected`），而钉到 `61.129.249.5`（`push2ex`
 在用的上海电信边缘）后 `ulist/clist/stock/get/kline/fflow` 全部 200。ashare-arena 在
 2026-11-19 晚上复现了同一现象（`Server disconnected without sending a response`）。

@@ -150,7 +150,7 @@ python -m app.agent.listener --cli claude --notes ~/notes.md
 
 ## 数据对接
 
-数据源见 `docs/data-source-inventory.md`（迁移自「龙头战法」，240+ 端点）和 `docs/data-source-port.md`（Port 抽象）。**只迁移数据接口，不迁移旧打法。**
+数据源见 `docs/data-source-inventory.md`（240+ 端点）和 `docs/data-source-port.md`（Port 抽象）。**只复用数据接口，不迁就旧打法。**
 
 ## 贡献
 
