@@ -9,7 +9,7 @@
 `sector-flow`（板块资金流历史回填）、`members`（板块成分股）、`index`（指数全历史日线）、
 `emotion`（盘面情绪日表）、`flows`（个股资金流）、`themes`（题材标签+题材榜）、`minute`（5 分钟线）、
 `seal`（封单快照）、`kline`（个股日线回补最近 30 天，只补缺）、
-`overseas`（9 条外盘指数日线）、`margin`（两融最新一行）、`pool-flow`（按同交易日已落库数据重算池内资金流）。
+`overseas`（10 条外盘指数日线）、`margin`（两融最新一行）、`pool-flow`（按同交易日已落库数据重算池内资金流）。
 默认全跑（不含 flows/themes/minute/seal/kline，它们按池子/全市场逐只取，单独触发更合适；
 `overseas`/`margin`/`pool-flow` 也不在默认里：外盘与大表重刷代价高，交给调度或单独触发）。
 每个用例自己 commit，互不影响。

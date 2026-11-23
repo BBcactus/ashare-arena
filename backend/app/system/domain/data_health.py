@@ -431,7 +431,7 @@ REPAIR_BY_TABLE: Mapping[str, RepairSpec] = {
         kind="sync",
         what="overseas",
         supports_date=False,
-        description="重拉 9 条外盘指数近 520 根日线（按 (secid, us_date) 幂等，不会重复插入）。",
+        description="重拉 10 条外盘指数近 520 根日线（按 (secid, us_date) 幂等，不会重复插入）。",
     ),
     "sector_member": RepairSpec(
         kind="sync",

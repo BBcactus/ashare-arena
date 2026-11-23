@@ -2151,5 +2151,38 @@ class SqlSyncRepository:
                     item["change_pct"] = None
         return list(latest.values())
 
+    async def overseas_bars(
+        self, secids: Sequence[str], *, count: int = 1
+    ) -> dict[str, list[dict]]:
+        """每个 secid 最近 `count+1` 根日线，按 secid 分组、日期升序。
+
+        多取一根是给用例算 `pct_chg` 用的：库里的 `change_pct` 历史行是百分数、
+        实时行是比例（见 `latest_overseas` 的注释），所以涨跌幅一律用收盘价现算。
+        """
+        if not secids or count < 1:
+            return {}
+        sql = text(
+            """
+            select secid, us_date, close, change_pct, ingested_at, rn
+              from (
+                select secid, us_date, close, change_pct, ingested_at,
+                       row_number() over (partition by secid order by us_date desc) as rn
+                  from overseas_kline
+                 where secid = any(:secids)
+              ) t
+             where rn <= :limit
+             order by secid, us_date asc
+            """
+        )
+        rows = (
+            await self._session.execute(
+                sql, {"secids": list(secids), "limit": count + 1}
+            )
+        ).mappings().all()
+        grouped: dict[str, list[dict]] = {}
+        for row in rows:
+            grouped.setdefault(row["secid"], []).append(dict(row))
+        return grouped
+
     async def commit(self) -> None:
         await self._session.commit()

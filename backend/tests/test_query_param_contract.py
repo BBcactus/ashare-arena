@@ -330,6 +330,14 @@ RATIO_ENDPOINTS: tuple[tuple[str, tuple[str, ...], dict[str, str], dict[str, Any
         {},
         {},
     ),
+    (
+        # item 133：外盘日线的 pct_chg 由 close/prev_close 现算（库里 change_pct 混口径），
+        # 客户端拿到的必须是 ratio。
+        "/api/v1/market/overseas",
+        ("items",),
+        {},
+        {},
+    ),
 )
 
 
