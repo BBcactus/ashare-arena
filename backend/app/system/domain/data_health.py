@@ -17,11 +17,12 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Literal
 
-from app.shared.kernel.time import to_beijing_iso
+from app.shared.kernel.task_run import RUN_OK, RUN_RUNNING
+from app.shared.kernel.time import CN_TZ, to_beijing_iso
 
 # 只读看板复用配置中心的读权限点。任务描述里的 `system:config:read` 并未在迁移中
 # 种子（见 `alembic/versions/20261120_b7c1d2e3f4a5_admin_auth.py` 的 OPERATOR/ANALYST
@@ -53,6 +54,173 @@ STATUS_SEVERITY: Mapping[DataHealthStatus, HealthSeverity] = {
     "empty": "fail",
     "dirty": "fail",
 }
+
+# ---------------------------------------------------------------- 时点任务到点检查
+# 为什么单列一类：`mandate-baseline`（09:20）与 `auction-snapshot`（09:25）都是
+# **一次性时点任务**。表新鲜度看不出「今天到点了但任务没跑」——`auction_daily`
+# 落后一天和「09:25 窗口外被跳过」在表里长得一样；`mandate-baseline` 全账户
+# skipped 时表里也没有新行。它们的交易日判断也不能靠当日日线（今天这根收盘后才有），
+# 走离线休市表 `is_trading_day`。所以看板直接查 `task_run` 的今日执行记录，
+# 交易日到点还没有 ok 记录就报 fail。
+
+ScheduleStatus = Literal["ok", "pending", "running", "missing", "failed", "empty", "skipped"]
+
+SCHEDULE_STATUS_SEVERITY: Mapping[ScheduleStatus, HealthSeverity] = {
+    "ok": "ok",
+    "pending": "ok",  # 还没到点，不是问题
+    "skipped": "ok",  # 非交易日，不检查
+    "running": "warn",
+    "missing": "fail",
+    "failed": "fail",
+    "empty": "fail",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleCheckSpec:
+    """一个必须按时产出的定时任务。
+
+    `table` 非空时，除了任务成功还要求该表当天有行（如 `auction_daily`）——
+    任务「跑成功但 0 行」等于没产出。
+    """
+
+    task_name: str
+    due_at: time
+    description: str
+    table: str | None = None
+
+
+#: 到点必须产出的任务。新增时点任务时同步补这里，`tests/test_admin_data_health.py`
+#: 的交易日用例会一起覆盖。
+SCHEDULE_CHECKS: tuple[ScheduleCheckSpec, ...] = (
+    ScheduleCheckSpec(
+        task_name="mandate-baseline",
+        due_at=time(9, 20),
+        description="09:20 记录当日基准权益（mandate 单日亏损的基准）",
+    ),
+    ScheduleCheckSpec(
+        task_name="auction-snapshot",
+        due_at=time(9, 25, 5),
+        description="09:25 定开盘价后采集集合竞价快照",
+        table="auction_daily",
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TaskRunSnapshot:
+    """`task_run` 今日执行记录（只取判定需要的列）。"""
+
+    task_name: str
+    status: str
+    started_at: datetime
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleCheck:
+    """一个时点任务的到点检查结果。"""
+
+    task_name: str
+    due_at: time
+    description: str
+    status: ScheduleStatus
+    last_started_at: datetime | None
+    last_status: str | None
+    rows: int | None
+    message: str
+
+    @property
+    def severity(self) -> HealthSeverity:
+        return SCHEDULE_STATUS_SEVERITY[self.status]
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "task_name": self.task_name,
+            "due_at": self.due_at.strftime("%H:%M"),
+            "description": self.description,
+            "status": self.status,
+            "severity": self.severity,
+            "last_started_at": (
+                None if self.last_started_at is None else to_beijing_iso(self.last_started_at)
+            ),
+            "last_status": self.last_status,
+            "rows": self.rows,
+            "message": self.message,
+        }
+
+
+def evaluate_schedule(
+    spec: ScheduleCheckSpec,
+    *,
+    now: datetime,
+    is_trading_day: bool,
+    runs: Sequence[TaskRunSnapshot],
+    rows: int | None = None,
+) -> ScheduleCheck:
+    """判定一个时点任务到点后是否已产出。
+
+    优先级：非交易日 > 未到点 > 成功（且表有行）> 运行中 > 失败/缺失。
+    一天里只要有一次成功的执行就算 ok（手动补跑、重启补跑都算），
+    不要求一定是 `due_at` 之后那次。
+    """
+    moment = now.astimezone(CN_TZ)
+    latest = max(runs, key=lambda run: run.started_at, default=None)
+    last_started = None if latest is None else latest.started_at
+    last_status = None if latest is None else latest.status
+
+    def _check(status: ScheduleStatus, message: str) -> ScheduleCheck:
+        return ScheduleCheck(
+            task_name=spec.task_name,
+            due_at=spec.due_at,
+            description=spec.description,
+            status=status,
+            last_started_at=last_started,
+            last_status=last_status,
+            rows=rows,
+            message=message,
+        )
+
+    if not is_trading_day:
+        return _check("skipped", f"{spec.task_name} 非交易日，不检查")
+    if moment.timetz().replace(tzinfo=None) < spec.due_at:
+        return _check("pending", f"{spec.task_name} 还没到 {spec.due_at:%H:%M}")
+
+    ok_run = next((run for run in runs if run.status == RUN_OK), None)
+    if ok_run is not None:
+        if spec.table is not None and not rows:
+            return _check(
+                "empty",
+                f"{spec.task_name} 今日执行成功，但 {spec.table} 当天 0 行"
+                f"（{spec.description}）",
+            )
+        return _check(
+            "ok",
+            f"{spec.task_name} 今日已成功执行（{ok_run.started_at.astimezone(CN_TZ):%H:%M:%S}）",
+        )
+    if any(run.status == RUN_RUNNING for run in runs):
+        return _check(
+            "running",
+            f"{spec.task_name} 正在运行（{moment:%H:%M} 已过 {spec.due_at:%H:%M} 仍未收尾）",
+        )
+    if latest is not None:
+        return _check(
+            "failed",
+            f"{spec.task_name} 今日执行失败：{latest.error or '未知错误'}",
+        )
+    return _check(
+        "missing",
+        f"{spec.task_name} 到 {spec.due_at:%H:%M} 仍未执行（{spec.description}）",
+    )
+
+
+def schedule_anomalies(checks: Sequence[ScheduleCheck]) -> tuple[Anomaly, ...]:
+    """时点检查里只把 warn/fail 翻成人话（ok/pending/skipped 不刷屏）。"""
+    return tuple(
+        Anomaly(severity=check.severity, message=check.message)
+        for check in checks
+        if check.severity != "ok"
+    )
 
 #: 五条孤儿检查，顺序即展示顺序。
 ORPHAN_CHECKS: tuple[str, ...] = (
@@ -370,6 +538,7 @@ class DataHealthReport:
     tables: tuple[TableFreshness, ...]
     orphans: dict[str, int]
     anomalies: tuple[Anomaly, ...]
+    schedule: tuple[ScheduleCheck, ...] = ()
 
     @property
     def summary(self) -> dict[str, int]:
@@ -387,6 +556,7 @@ class DataHealthReport:
             "tables": [table.to_payload() for table in self.tables],
             "orphans": dict(self.orphans),
             "anomalies": [anomaly.to_payload() for anomaly in self.anomalies],
+            "schedule": [check.to_payload() for check in self.schedule],
         }
 
 
@@ -563,6 +733,8 @@ __all__ = [
     "READ_PERMISSION",
     "REFERENCE_BASELINE_TABLES",
     "REPAIR_BY_TABLE",
+    "SCHEDULE_CHECKS",
+    "SCHEDULE_STATUS_SEVERITY",
     "STATUS_SEVERITY",
     "TABLE_SPECS",
     "TRADE_DATE_TABLES",
@@ -574,12 +746,18 @@ __all__ = [
     "OrphanAccountRef",
     "RepairKind",
     "RepairSpec",
+    "ScheduleCheck",
+    "ScheduleCheckSpec",
+    "ScheduleStatus",
     "TableFreshness",
     "TableSpec",
     "TableStat",
+    "TaskRunSnapshot",
     "build_anomalies",
     "classify_status",
+    "evaluate_schedule",
     "median_baseline",
     "recent_trading_days",
+    "schedule_anomalies",
     "trading_lag",
 ]

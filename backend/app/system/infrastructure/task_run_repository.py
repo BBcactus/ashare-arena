@@ -135,7 +135,9 @@ class SqlTaskRunRecorder:
         只动 `started_at < finished_at - older_than` 的行——给够余量，既不误伤
         另一实例正在跑的长任务，也能把孤儿收干净。
         """
-        cutoff = finished_at - (older_than or ORPHAN_RUN_AFTER)
+        # 注意 `older_than` 可能是 `timedelta(0)`（启动回收）——用 `or` 会把它当成没传，
+        # 悄悄退回 2 小时阈值，孤儿照旧挂两小时。必须显式判 None。
+        cutoff = finished_at - (ORPHAN_RUN_AFTER if older_than is None else older_than)
         try:
             async with self._scope() as session:
                 result = await session.execute(

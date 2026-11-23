@@ -4,7 +4,10 @@
 - 只在连续竞价结束后的固定时点跑（盘后数据才最终），进程重启当天会补跑错过的时点；
 - 每个任务独立 session + 独立 commit，任务之间的失败互不影响；
 - 采集结果幂等（上游 upsert / 先删后插），所以补跑安全；
-- 交易日判断走 `EastmoneyCalendarAdapter.get_calendar()`（由指数日线倒推，不硬编码节假日）；
+- 交易日判断：`TradingCalendar.is_trading_day(d)` 对 `d < today` 走指数日线，
+  **今天/未来走离线休市表**（`marketdata/domain/trading_days.is_trading_day`，读
+  `holidays.json`）——今天的日线要收盘后才有，只靠日线会把今天判成非交易日，
+  采集在交易时段空转（见 docs/time-semantics.md §3「交易日历实现」）；
 - 后台「数据接口」页的开关 / 间隔 / daily 时点通过 `is_enabled` / `interval_of` /
   `at_of` 注入，调度器不自己读配置表
   （配置读写只在 system/application/config.py 一处，见 docs/config-and-decoupling.md §六）；
@@ -20,7 +23,7 @@ import logging
 import time as time_module
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import date, time
+from datetime import date, time, timedelta
 from typing import Any
 
 from app.core.config import Settings
@@ -44,6 +47,10 @@ ERROR_TEXT_LIMIT = 500
 #: 窗口外（`outside_auction_window`）与节假日（`non_trading_day`）是确定性的，
 #: 重试只会空转，不算没干完。
 RETRYABLE_SKIPS = frozenset({"empty", "fetch_failed"})
+
+#: 孤儿 running 行的兜底扫描间隔。启动时已经不看年龄全收一遍，这里的周期扫描只对付
+#: 「进程没死、任务却被静默取消（没走收尾）」的行——那种行只有年龄阈值能判出来。
+ORPHAN_SWEEP_SECONDS = 1800.0
 
 
 def _error_text(exc: BaseException) -> str:
@@ -69,11 +76,16 @@ def _needs_another_round(fact: Any) -> bool:
 
 @dataclass(frozen=True)
 class Job:
-    """一个采集任务：`at` 之后当天执行一次。"""
+    """一个采集任务：`at` 之后当天执行一次。
+
+    `slot`：目标时点（`HH:MM`）。目前只有封单快照用——一个任务名固定写一槽，
+    补跑时才不会拿"当前时钟"去反推时点（10:00 的任务 21:31 补跑会解析不到任何槽）。
+    """
 
     name: str
     at: time
     run: Callable[[], Awaitable[dict]]
+    slot: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,12 +110,15 @@ class DataScheduler:
         interval_of: Callable[[str, float], float] | None = None,
         at_of: Callable[[str, time], time] | None = None,
         history: TaskRunWriterPort | None = None,
+        orphan_sweep_seconds: float = ORPHAN_SWEEP_SECONDS,
     ) -> None:
         self._settings = settings
         self._market = market
         self._interval = interval_seconds
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._orphan_task: asyncio.Task[None] | None = None
+        self._orphan_sweep_seconds = orphan_sweep_seconds
         self._done: dict[str, date] = {}
         self._running: set[str] = set()
         self._calendar_day: tuple[date, bool] | None = None
@@ -146,21 +161,42 @@ class DataScheduler:
     async def start(self) -> None:
         if not self._settings.scheduler_enabled or self._task is not None:
             return
-        # 上个进程若被 kill/重启，在跑的任务会在 task_run 里留下永久的 running；
-        # 启动时先把孤儿收成 error，再开始新一轮调度。
+        # 上个进程若被 kill/重启，在跑的任务会在 task_run 里留下永久的 running。
+        # 启动这一刻**没有别的实例在跑**（调度器单实例），所以所有 running 行都是孤儿：
+        # `older_than=0` 直接全收。以前用默认的 2 小时阈值，10 分钟前被 kill 的那条
+        # 要再等 2 小时才变 error，页面上一直显示「运行中」。
         if self._history is not None:
-            await self._history.abandon_running(finished_at=now_cn())
+            await self._history.abandon_running(
+                finished_at=now_cn(), older_than=timedelta(0)
+            )
         self._task = asyncio.create_task(self._loop(), name="market-scheduler")
+        # 进程活着、任务却被静默取消（没走收尾）时，只有年龄阈值能判出来 → 周期兜底
+        self._orphan_task = asyncio.create_task(
+            self._sweep_orphans(), name="scheduler-orphan-sweep"
+        )
         logger.info("行情调度已启动：%d 个任务", len(self._jobs))
 
     async def stop(self) -> None:
         if self._task is None:
             return
         self._stop.set()
-        self._task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self._task
+        for task in (self._orphan_task, self._task):
+            if task is None:
+                continue
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         self._task = None
+        self._orphan_task = None
+
+    async def _sweep_orphans(self) -> None:
+        """周期兜底：把超过阈值还停在 running 的行收成 error（启动时那次不看年龄）。"""
+        while not self._stop.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=self._orphan_sweep_seconds)
+            if self._stop.is_set() or self._history is None:
+                continue
+            await self._history.abandon_running(finished_at=now_cn())
 
     def status(self) -> dict:
         """调度状态：任务表 + 今日已跑/在跑。"""
@@ -447,8 +483,13 @@ class DataScheduler:
         async def _themes() -> dict:
             return await self._sync("themes", market, "themes")
 
-        async def _seal() -> dict:
-            return await self._sync("seal", market, "seal")
+        def _seal_job(slot: str) -> Callable[[], Awaitable[dict]]:
+            """封单快照按槽位各一个任务：时点写死在任务名里，补跑也落到自己那一槽。"""
+
+            async def _run() -> dict:
+                return await self._sync("seal", market, "seal", slot=slot)
+
+            return _run
 
         async def _sector() -> dict:
             return await self._sync("sector", market, "sector")
@@ -466,9 +507,11 @@ class DataScheduler:
             return await self._sync("lhb", market, "lhb")
 
         jobs = [
-            Job("seal:10:00", time(10, 0), _seal),
-            Job("seal:11:00", time(11, 0), _seal),
-            Job("seal:14:30", time(14, 30), _seal),
+            # 每槽一个任务名：`seal:10:00` 只管 10:00 那一槽，补跑不串槽
+            Job("seal:10:00", time(10, 0), _seal_job("10:00"), slot="10:00"),
+            Job("seal:11:00", time(11, 0), _seal_job("11:00"), slot="11:00"),
+            Job("seal:14:30", time(14, 30), _seal_job("14:30"), slot="14:30"),
+            Job("seal:15:00", time(15, 0), _seal_job("15:00"), slot="15:00"),
             Job("pools", time(15, 5), _pools),
             # 强势股池 15:05 定格：紧接着三池落一份，`/market/sprint-pool` 盘后才有库可读
             Job("sprint-pool", time(15, 6), _sprint),
@@ -489,7 +532,9 @@ class DataScheduler:
         # dev 演示：忽略时点，启动即跑（仍按交易日 + 每任务每天一次去重）
         return [Job(job.name, time(0, 0), job.run) for job in jobs]
 
-    async def _sync(self, label: str, market: MarketDataContainer, what: str) -> dict:
+    async def _sync(
+        self, label: str, market: MarketDataContainer, what: str, *, slot: str | None = None
+    ) -> dict:
         """复用 CLI 的任务表：一条 session 内串行跑该 what 对应的用例。"""
         from scripts.sync_marketdata import run_sync  # 延迟导入，避免运行期循环依赖
 
@@ -499,6 +544,7 @@ class DataScheduler:
             session_scope=session_scope,
             trade_date=now_cn().date(),
             indexes=DEFAULT_INDEXES,
+            seal_slot=slot,
         )
         logger.debug("采集 %s @ %s", label, now_utc())
         return results

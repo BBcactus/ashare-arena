@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Protocol
 
 from app.shared.infra.calendar import TradingCalendar
@@ -18,16 +18,21 @@ from app.system.domain.data_health import (
     ORPHAN_CHECKS,
     ORPHAN_DETAIL_LIMIT,
     REFERENCE_BASELINE_TABLES,
+    SCHEDULE_CHECKS,
     TABLE_SPECS,
     DataHealthReport,
     OrphanAccountRef,
+    ScheduleCheck,
     TableFreshness,
     TableSpec,
     TableStat,
+    TaskRunSnapshot,
     build_anomalies,
     classify_status,
+    evaluate_schedule,
     median_baseline,
     recent_trading_days,
+    schedule_anomalies,
     trading_lag,
 )
 
@@ -48,6 +53,10 @@ class DataHealthStorePort(Protocol):
     async def principal_total(self) -> int: ...
 
     async def orphan_accounts(self, limit: int) -> Sequence[OrphanAccountRef]: ...
+
+    async def task_runs_on(
+        self, day: date, task_names: Sequence[str]
+    ) -> Sequence[TaskRunSnapshot]: ...
 
 
 class CalendarPort(Protocol):
@@ -160,13 +169,53 @@ class GetDataHealth:
             principal_total=principal_total,
             orphan_accounts=orphan_accounts,
         )
+        schedule = await self._schedule_checks(as_of, trading_calendar)
+        # 时点任务的问题也进同一条 anomalies 流（看板/告警只认这一处），fail 排前面。
+        anomalies = tuple(
+            sorted(
+                (*anomalies, *schedule_anomalies(schedule)),
+                key=lambda item: 0 if item.severity == "fail" else 1,
+            )
+        )
         return DataHealthReport(
             as_of=as_of,
             latest_trade_date=expected,
             tables=tuple(freshness),
             orphans=orphans,
             anomalies=anomalies,
+            schedule=schedule,
         )
+
+    async def _schedule_checks(
+        self, as_of: datetime, trading_calendar: TradingCalendar
+    ) -> tuple[ScheduleCheck, ...]:
+        """09:20 基准 / 09:25 竞价：交易日到点还没有 ok 记录就报 fail。
+
+        交易日判定用离线休市表（`today` 参数），不依赖当日日线——今天这根收盘后才有。
+        """
+        day = as_of.date()
+        trading_today = trading_calendar.is_trading_day(day, today=day)
+        checks: list[ScheduleCheck] = []
+        for spec in SCHEDULE_CHECKS:
+            if not trading_today:
+                checks.append(
+                    evaluate_schedule(spec, now=as_of, is_trading_day=False, runs=())
+                )
+                continue
+            runs = await self._store.task_runs_on(day, [spec.task_name])
+            rows = (
+                await self._store.count_on(
+                    TableSpec(table=spec.table, date_column="trade_date"), day
+                )
+                if spec.table is not None
+                else None
+            )
+            checks.append(
+                evaluate_schedule(
+                    spec, now=as_of, is_trading_day=True, runs=runs, rows=rows
+                )
+            )
+        return tuple(checks)
 
     async def _completeness(
         self,

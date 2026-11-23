@@ -16,7 +16,7 @@
 口径约束（不可被本页参数破坏，见 `docs/collection-schedule.md` §五）：
 - 竞价只在 09:25–09:31 窗口内有效，涨停池 15:05 前不是最终版，龙虎榜 16:00 后才公布，
   财联社不翻页必须定时落库——所以**时点只能在铁律窗口内往后调**：每个 daily 端点带
-  `at_min` / `at_max` 硬边界（校验不过直接 422），`seal` 因为一天三个时点、单个 `at`
+  `at_min` / `at_max` 硬边界（校验不过直接 422），`seal` 因为一天四个时点、单个 `at`
   表达不了而整体不开放时点编辑；
 - 降级链只允许写入**真实存在的适配器**（如五档只有腾讯：东财明确拒绝返回五档，
   新浪目前只有指数 K 线适配器），不凭空造源。
@@ -76,7 +76,7 @@ RETRIES_MAX = 5
 
 _COMMON_PARAMS = (PARAM_TIMEOUT, PARAM_RETRIES, PARAM_DEGRADATION)
 _DAILY_PARAMS = (PARAM_ENABLED, PARAM_AT, *_COMMON_PARAMS)
-# seal 一天三个时点，单个 at 表达不了 → 不开放时点，其余参数照旧
+# seal 一天四个时点，单个 at 表达不了 → 不开放时点，其余参数照旧
 _DAILY_PARAMS_LOCKED_AT = (PARAM_ENABLED, *_COMMON_PARAMS)
 _INTERVAL_PARAMS = (PARAM_ENABLED, PARAM_INTERVAL, *_COMMON_PARAMS)
 
@@ -236,8 +236,11 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="池子并集封单额，落 seal_snapshot",
         url="https://push2ex.eastmoney.com/getTopicZTPool",
         at_editable=False,
-        job_names=("seal:10:00", "seal:11:00", "seal:14:30"),
-        note="一天三个时点（10:00 / 11:00 / 14:30），暂停/恢复对整个端点生效；单个时点表达不了，故不开放时点编辑",
+        job_names=("seal:10:00", "seal:11:00", "seal:14:30", "seal:15:00"),
+        note=(
+            "一天四个时点（10:00 / 11:00 / 14:30 / 15:00），暂停/恢复对整个端点生效；"
+            "单个时点表达不了，故不开放时点编辑"
+        ),
     ),
     _daily(
         "pools",

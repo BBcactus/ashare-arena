@@ -123,8 +123,15 @@ async def run_sync(
     indexes: tuple[str, ...] = DEFAULT_INDEXES,
     boards: list[str] | None = None,
     universe: list[str] | None = None,
+    seal_slot: str | None = None,
 ) -> dict[str, dict]:
-    """按 `what` 跑采集，返回 {任务名: 结果 payload}。调用方负责 container 生命周期。"""
+    """按 `what` 跑采集，返回 {任务名: 结果 payload}。调用方负责 container 生命周期。
+
+    `seal_slot`：调度器按任务名（`seal:10:00`）传入的目标时点。**必须显式传**——
+    进程重启后补跑时，时钟早已过了时点窗口，靠 `now` 反推会返回
+    `outside_seal_slot` 把这一槽静默丢掉（2026-11-23 10:00 槽就是这么没的）。
+    显式传时点后，补跑的数据以 `late=True` 落库，不丢也不冒充准时。
+    """
     results: dict[str, dict] = {}
     async with session_scope() as session:
         repo = SqlSyncRepository(session)
@@ -143,7 +150,12 @@ async def run_sync(
         if "minute" in what:
             tasks.append(("minute", await SyncMinuteBars(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
         if "seal" in what:
-            tasks.append(("seal", await SyncSealSnapshot(container.source_snapshot_port, repo).execute(trade_date=trade_date)))
+            tasks.append((
+                "seal",
+                await SyncSealSnapshot(container.source_snapshot_port, repo).execute(
+                    slot=seal_slot, trade_date=trade_date
+                ),
+            ))
         if "pools" in what:
             tasks.append(("pools", await SyncPools(container.eastmoney, repo).execute(trade_date=trade_date)))
         if "sprint" in what:

@@ -71,6 +71,7 @@ alembic upgrade head
 alembic heads                 # 必须只有一行（单头）
 pytest tests -q
 python ../scripts/check_docs.py   # 0 error 0 warning
+python ../scripts/check_holidays.py   # 休市表：0 error（`--today` 可指定日期复核）
 
 # 前端（在 frontend/ 下，改了前端才需要）
 npx tsc -b --noEmit

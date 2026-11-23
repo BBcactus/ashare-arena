@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import (
@@ -18,6 +18,7 @@ from sqlalchemy import (
     DateTime,
     Select,
     String,
+    Text,
     column,
     exists,
     func,
@@ -36,6 +37,7 @@ from app.system.domain.data_health import (
     OrphanAccountRef,
     TableSpec,
     TableStat,
+    TaskRunSnapshot,
 )
 
 #: 表名 -> 日期列类型。日期列必须带类型，SQLite / PostgreSQL 才会把参数和结果
@@ -98,6 +100,40 @@ def recent_counts_statement(
 def count_rows_statement(table_name: str, key_column: str) -> Select:
     target = health_table(table_name, key_column)
     return select(func.count()).select_from(target)
+
+
+# ---------------------------------------------------------------------------
+# 时点任务：今日执行记录。用「北京时间的自然日区间」而不是 `date(started_at)`，
+# 后者在 PostgreSQL 里按会话时区（UTC）取日，凌晨 00:00–08:00 北京会落到前一天。
+# ---------------------------------------------------------------------------
+
+_TASK_RUN = table(
+    "task_run",
+    column("task_name", String),
+    column("status", String),
+    column("started_at", DateTime(timezone=True)),
+    column("error", Text),
+)
+
+
+def task_runs_statement(day: date, task_names: Sequence[str]) -> Select:
+    """当天（北京时间）指定任务的执行记录，按开始时间升序。"""
+    start = datetime.combine(day, datetime.min.time(), tzinfo=CN_TZ)
+    end = start + timedelta(days=1)
+    return (
+        select(
+            _TASK_RUN.c.task_name,
+            _TASK_RUN.c.status,
+            _TASK_RUN.c.started_at,
+            _TASK_RUN.c.error,
+        )
+        .where(
+            _TASK_RUN.c.task_name.in_(tuple(task_names)),
+            _TASK_RUN.c.started_at >= start,
+            _TASK_RUN.c.started_at < end,
+        )
+        .order_by(_TASK_RUN.c.started_at)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +312,22 @@ class SqlDataHealthRepository:
             for row in rows
         )
 
+    async def task_runs_on(
+        self, day: date, task_names: Sequence[str]
+    ) -> tuple[TaskRunSnapshot, ...]:
+        rows = (
+            await self.session.execute(task_runs_statement(day, task_names))
+        ).all()
+        return tuple(
+            TaskRunSnapshot(
+                task_name=str(row.task_name),
+                status=str(row.status),
+                started_at=row.started_at,
+                error=None if row.error is None else str(row.error),
+            )
+            for row in rows
+        )
+
 
 def _as_date(value: object) -> date | None:
     """把驱动返回的 date / datetime / 字符串统一成 `date`（入库时间按北京时间取日）。"""
@@ -305,6 +357,7 @@ __all__ = [
     "principal_total_statement",
     "recent_counts_statement",
     "table_stats_statement",
+    "task_runs_statement",
     "user_capital_orphan_statement",
     "wake_policy_orphan_statement",
 ]
