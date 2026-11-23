@@ -24,6 +24,7 @@ from app.marketdata.application.sync import (
     SyncSectorDaily,
     SyncSectorFlowHistory,
     SyncSectorMembers,
+    SyncSprintPool,
     SyncZtReasons,
 )
 from app.marketdata.application.sync_extras import (
@@ -39,7 +40,17 @@ from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn
 
-ALL_WHAT = ("pools", "reasons", "lhb", "sector", "sector-flow", "members", "index", "emotion")
+ALL_WHAT = (
+    "pools",
+    "reasons",
+    "lhb",
+    "sector",
+    "sector-flow",
+    "members",
+    "index",
+    "emotion",
+    "sprint",
+)
 EXTRA_WHAT = ("flows", "themes", "minute", "seal")
 #: 个股日线（全市场逐只，5900 只十几分钟到一两个小时），默认不跑，要显式指定。
 #: 不放进 EXTRA_WHAT：那批按「池子并集」取股票，日线要的是全市场。
@@ -89,7 +100,8 @@ async def _universe(
         fact = getattr(result, "fact", None) if result is not None else None
         buckets[name] = (fact or {}).get("stocks", []) if isinstance(fact, dict) else []
     try:
-        sprint = await container.get_sprint_pool.execute()
+        # 源端口（不读本库）：强势股池盘后已定格，读优先包装会拿库里的旧行当上游
+        sprint = await container.source_sprint_pool.execute(trade_date=target)
         sprint_rows = (sprint.fact or {}).get("stocks", []) if isinstance(sprint.fact, dict) else []
     except Exception:  # noqa: BLE001
         sprint_rows = []
@@ -134,6 +146,10 @@ async def run_sync(
             tasks.append(("seal", await SyncSealSnapshot(container.source_snapshot_port, repo).execute(trade_date=trade_date)))
         if "pools" in what:
             tasks.append(("pools", await SyncPools(container.eastmoney, repo).execute(trade_date=trade_date)))
+        if "sprint" in what:
+            tasks.append(
+                ("sprint", await SyncSprintPool(container.eastmoney, repo).execute(trade_date=trade_date))
+            )
         if "reasons" in what:
             day = trade_date or now_cn().date()
             tasks.append(("reasons", await SyncZtReasons(container.ths, repo).execute(day)))

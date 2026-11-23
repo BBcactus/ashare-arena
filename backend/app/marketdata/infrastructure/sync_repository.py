@@ -55,6 +55,7 @@ from app.marketdata.infrastructure.models import (
     SectorMember,
     SectorMeta,
     Security,
+    SprintPool,
     StockFlow,
     StockTheme,
     ThemeDaily,
@@ -146,6 +147,44 @@ class SqlSyncRepository:
                 index_elements=[table.code, table.trade_date],
                 # 必须用 excluded（本次要插入的值）；直接引用 table.c 是「保持旧值」的空操作
                 set_={col: getattr(stmt.excluded, col) for col in update_cols},
+            )
+            await self._session.execute(stmt)
+        return len(rows)
+
+    async def upsert_sprint_pool(
+        self,
+        trade_date,
+        stocks: Sequence,
+        *,
+        ingested_at: datetime,
+    ) -> int:
+        """强势股池定格：按 `(code, trade_date)` 幂等 upsert（同日重跑只刷新，不重复）。"""
+        if not stocks:
+            return 0
+        rows = [
+            {
+                "code": stock.code,
+                "trade_date": trade_date,
+                "name": stock.name,
+                "price": stock.price,
+                "change_pct": stock.change_pct,
+                "turnover_pct": stock.turnover_pct,
+                "sector": stock.sector,
+                "source": stock.source,
+                "as_of": stock.as_of,
+                "ingested_at": ingested_at,
+            }
+            for stock in stocks
+        ]
+        for chunk in _chunks(rows):
+            stmt = insert(SprintPool).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[SprintPool.code, SprintPool.trade_date],
+                set_={
+                    col: getattr(stmt.excluded, col)
+                    for col in rows[0]
+                    if col not in ("code", "trade_date")
+                },
             )
             await self._session.execute(stmt)
         return len(rows)

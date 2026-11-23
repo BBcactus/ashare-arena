@@ -31,6 +31,7 @@ EXPECTED_TABLES = {
     "zt_reason",
     "zb_pool",
     "dt_pool",
+    "sprint_pool",
     "sector_daily",
     "sector_flow_daily",
     "sector_member",
@@ -228,6 +229,7 @@ NATURAL_PK = {
     "zt_pool": ("code", "trade_date"),
     "zb_pool": ("code", "trade_date"),
     "dt_pool": ("code", "trade_date"),
+    "sprint_pool": ("code", "trade_date"),
     "auction_daily": ("code", "trade_date"),
     "sector_daily": ("board_code", "kind", "trade_date"),
 }

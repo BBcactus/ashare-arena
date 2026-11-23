@@ -13,7 +13,13 @@ from app.marketdata.application.trading_dates import resolve_trade_date
 from app.marketdata.domain.ports import MarketSnapshotPort, TradingCalendarPort, ZtReasonPort
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing, ok
-from app.shared.kernel.time import DRAGON_TIGER_READY, ZT_POOL_READY, now_cn, snapshot_as_of
+from app.shared.kernel.time import (
+    DRAGON_TIGER_READY,
+    ZT_POOL_READY,
+    is_locked,
+    now_cn,
+    snapshot_as_of,
+)
 
 LhbDecorator = Callable[[list[dict]], Awaitable[list[dict]]]
 
@@ -188,21 +194,30 @@ class GetDtPool(_PoolBase):
 
 
 class GetSprintPool:
-    """强势股池：上游只认当日（`date` 必传但不认历史），不参与历史时点解析。"""
+    """强势股池：15:05 后当日榜定格，`is_final=true`。
+
+    上游 `getTopicQSPool` **只认当日**（`date` 必传但不认历史），盘后再打一次拿到的
+    仍是「今天这份」；所以真正的口径问题不是「回查历史」，而是「盘后有没有一份能信的
+    定格数据」。`sprint-pool` 任务 15:06 落库后，这里 15:05 起一律读库并标 `is_final`。
+    """
 
     def __init__(self, port: MarketSnapshotPort) -> None:
         self._port = port
 
-    async def execute(self, *, now: datetime | None = None) -> ToolResult:
+    async def execute(
+        self, trade_date: date | None = None, *, now: datetime | None = None
+    ) -> ToolResult:
         as_of = now or now_cn()
+        target = trade_date or as_of.date()
         try:
-            stocks = await self._port.get_sprint_pool()
+            stocks = await self._port.get_sprint_pool(target)
         except DataUnavailable as exc:
             return missing(str(exc), evidence="东财 push2ex getTopicQSPool", as_of=as_of)
         return ok(
             {
-                "trade_date": as_of.date().isoformat(),
-                "is_final": False,
+                "trade_date": target.isoformat(),
+                # 15:05 之后当日榜不再变；盘中（含盘前）拿到的都是「截至当前」快照
+                "is_final": is_locked(target, now=as_of, ready_at=ZT_POOL_READY),
                 "count": len(stocks),
                 "stocks": [stock.to_payload() for stock in stocks],
                 "notes": ["强势股池上游只认当日口径，不能回查历史"],

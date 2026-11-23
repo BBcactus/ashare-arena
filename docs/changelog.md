@@ -1302,3 +1302,49 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **修 `docs/data-model.md` 漂移**：`agenda_item.status` 从 `open/done/cancelled` 改为代码真实值 `pending/due/done/dropped`，`created_by` 改为 `agent` / `agent:{id}`，补 `created_at` 与 `result_note_id` 可空说明；`note.evidence`、`plan.evidence` 从 `jsonb` 改为 `text`；desk 补 `updated_at`，note/plan 补 `created_at`/`updated_at`；`agent_conversation` 补 `cli_sessions`。
 - **交叉引用**：`docs/agent-wake-flow.md` §4、`docs/data-model.md` §4 各加一条指向 agent-memory；`docs/README.md` 索引加一行。
 - **验证**：`pytest tests -q` 1635 passed / 5 skipped；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261209_chat_dm_read`；`check_docs.py` 0 error 0 warning。真库只读核对：`desk` 3 行；`note` agent 3 = 58 条、agent 4 = 47 条；`agent_conversation.cli_sessions` 两行均为 `{"claude": "<前 8 位>"}`（agent 3 `a5dfe12c…`、agent 4 `232c3a07…`）；`agenda_item` 实际分布 `pending` 2 / `done` 18，与代码枚举一致。
+
+### 2026-11-23 fix(marketdata): 盘后账户页 500 的契约 bug + 采集调度四个缺口（P0/M2/M3/M6/M7）
+
+审计原文 `docs/data-audit-2026-11-23.md`。一条 P0 是新发现的——盘后账户页**必然** 500；其余四条是采集调度漏采。
+
+#### P0 `get_quotes` 返回 list 违反端口契约 → 盘后 `/portfolio/account` 必 500
+
+- **现象**：15:30 之后只要账户有持仓，`GET /api/v1/portfolio/account` 与 `/portfolio/position` 必然 500。
+- **根因**：`DbQuoteAdapter.get_quotes` 返回 **list**，而 `QuotePort` 声明的是 `dict[str, Quote]`。盘后 `LockedFirstQuote` 判断「库里拿全了」就把库读结果原样透出，下游 `MarketDataMarketAdapter.quotes` 的 `raw.items()` 直接 `AttributeError: 'list' object has no attribute 'items'`（`trading/infrastructure/market_adapter.py:48` ← `trading/application/portfolio.py:26 _quote_map`）。另外四个适配器（`eastmoney` / `tencent` / `fallback` / `template`）本来就是 dict，只有这一个漏了。
+- **修法**：`DbQuoteAdapter.get_quotes` 改签名 `-> dict[str, Quote]`，按 `quote.code` 建键；`LockedFirstQuote.get_quotes` 补返回注解。**顺手把契约钉住**：`tests/test_adapter_conformance.py` 新增两条 conformance——`test_get_quotes_declares_code_keyed_dict_return`（用 `inspect.signature(..., eval_str=True)` 断言返回注解是 `dict[str, Quote]`）与 `test_get_quotes_returns_dict_not_list`（`pkgutil` 扫 `app.marketdata.infrastructure` 下所有声明了 `get_quotes` 的类，同一输入都必须回 dict），再加 `test_db_quote_adapter_keys_are_normalized_codes` 用假 session 钉住「键是规范化后的代码」。以后新加适配器不用记得补测试，扫描会自动带上。
+- **真库验证**（进程内 ASGI，非重启常驻进程）：修前 `AttributeError`；修后 `/portfolio/account`、`/portfolio/position`、`?account_id=8`、`/portfolio/ledger` 全 200，`last_price="10.750"` + `quote_as_of="2026-11-23T15:00:00+08:00"`（盘后用库里收盘价，正确行为）。
+
+#### M2 `kline_daily` 覆盖不全——**原因：预算太小**
+
+- **现象**：11-23 只有 1 行（审计时点），11-18/19/20 都是 5572–5573 行。
+- **三种可能逐个排除**：① `task_run` 有 `status=ok` 的完整记录（08:47 那轮 `inserted=825, pending=5926, duration_ms=918750`）⇒ 不是调度没跑；② 每轮都真插了 769–825 行、`gaps=[]` ⇒ 不是源站没返回；③ `KLINE_TASK_BUDGET_SECONDS=900s` + 节流 0.9s/只 × 5927 只 ≈ **89 分钟 ≫ 15 分钟预算** ⇒ 就是预算太小。
+- **真正的坑不是预算数字，是「一天只跑一次」**：`DataScheduler._run` 里 `self._done[job.name] = day`，第一轮 15 分钟到点 `stopped="budget"` 之后当天**永远不会再跑**，剩下 5100 只只能等第二天（而第二天又有第二天的量）。所以修法不是把 900 调成 5400（那要占满一整个下午、和别的采集抢上游），而是让「没跑完」不记成「跑完了」。
+- **修法**：新增 `_needs_another_round(fact)`（`system/application/scheduler.py`）——`stopped == "budget"` 且本轮 `inserted > 0` 时不记 `_done`，下一 tick（20s 后）从断点接着补。**`inserted > 0` 这个条件不能省**：源站整天不可用、一只都没补上时续跑会变成 20s 一次的死循环，那种情况落一条 `stopped=budget, inserted=0` 的 task_run 就够查了。预算值 `KLINE_TASK_BUDGET_SECONDS=900` 保持不变。
+- **真库验证**：11-23 行数 `1 → 826 → 1595 → 2337 → … → 5569`（每 15 分钟一轮 `+713~+825`，`pending` 逐轮收敛到 0），与 11-20 的 5572 行同一量级；仍差的 358 只全部是**11-20 之后就没有任何数据**的停牌/退市股（`kline_latest_dates` 显示最新一根停在 11-20），属源站无数据、不是采集缺口。`task_run` 每轮一条 `ok` + `stopped="budget"` + `pending`。
+
+#### M3 竞价跳过要留痕，且明天 09:25 必须能跑
+
+- **现象**：`auction_daily` 11-20 之后全空，今天 09:25 那次因交易日历 bug 漏了（不可回补）。
+- **修法**：`_needs_another_round` 同时接管瞬时跳过——`skipped ∈ {"empty", "fetch_failed"}`（`RETRYABLE_SKIPS`）不记 `_done`，20s 后重试。竞价窗口 09:25–09:31 内每 20s 重试一次，窗口一关返回 `outside_auction_window`（不可重试态）自然收敛，不会无限重试。
+- **留痕**：`task_run.result` 里本来就有 `skipped` 字段（`TaskRunWriter.finished(result=...)` 只在 `ok` 时写），所以「报 ok 但空跑」其实可查——真库最近 5 条 `auction-snapshot` 全是 `status=ok` + `result.skipped="outside_auction_window"`。缺的是「跳过之后还会再试」这一层，`_needs_another_round` 补上。
+- **明天会不会跑（依据）**：`TradingCalendar.is_trading_day(2026-11-24) == True`（周二，不在 `infrastructure/holidays.json` 的 53 条休市日里）；`settings.auction_enabled == True`；`scheduler._is_trading_day(2026-11-24) == True`。任务在 `main.lifespan` 里以 `add_daily_job("auction-snapshot", time(9,25,5))` 注册，**明天 09:25:05 会触发**。
+
+#### M6 冲刺池 `is_final` 恒 false——因为**根本没落库**
+
+- **现象**：`/market/sprint-pool` 16:39 仍 `is_final: false`，标「盘中快照」。
+- **根因**：`GetSprintPool.execute` 里 `"is_final": False` 是**硬编码**的，而库里连 `sprint_pool` 表都没有——强势股池只被 `sync_runner._universe` 当「当日强势股代码并集」临时用，从没落库，所以「有没有 15:05 之后的定格行」这个判断没有依据可用。
+- **修法**：① 新增 `sprint_pool` 表（复合主键 `(code, trade_date)`，迁移 `20261210_sprint_pool`）；② 新增 `SyncSprintPool` 用例 + `sprint-pool` 任务（**15:06**，紧跟 15:05 三池）；③ `is_final` 改成 `is_locked(target, now=as_of, ready_at=ZT_POOL_READY)`——`is_locked` 从 `infrastructure/db_snapshot.py` 上移到 `shared/kernel/time.py`（application 层要用，且 application 不该 import infrastructure）；④ 读侧 `GetSprintPool` 改走 `LockedFirstSnapshot`（盘后读库优先、库无回退源站），源站实现 `EastmoneyAdapter.get_sprint_pool(trade_date=None)` 收下参数但忽略（上游只回当日那份）。**只改标志不落库是假修**，所以三件事一起做。
+- **真库验证**：修前 `sprint_pool` 表不存在、`is_final` 恒 false；修后 `run_sync(["sprint"])` → `written=56`，`sprint_pool[2026-11-23] = 56` 行，`/market/sprint-pool` 返回 `{"trade_date":"2026-11-23","is_final":true,"count":56,"first":{"code":"301313",...,"as_of":"2026-11-23T15:05:00+08:00","source":"db"}}`。
+
+#### M7 龙虎榜没被调度——时点定得太晚
+
+- **现象**：`lhb_record` / `lhb_market_stat` 最新 11-20，11-23 全空。
+- **根因**：任务**有**（`Job("lhb", time(18, 0), _lhb)`），但 18:00 在审计时点（16:39）之后——东财 16:00 就陆续出了，等到 18:00 等于把盘后两小时的龙虎榜分析全部推迟。
+- **修法**：`18:00 → 16:10`（比 16:05 稳：16:00 刚过时东财还在陆续补数据，抢太早会采到残缺的一份）。
+- **真库验证**：修前 `lhb_record[2026-11-23] = 0`；修后 `run_sync(["lhb"])` → `records=88, seats=880, stats=68, market=71, orgs=71`，`lhb_record[2026-11-23] = 88` 行。
+
+#### 文档
+
+- `docs/collection-schedule.md`：调度表加 `sprint-pool`（15:06）、`lhb` 改 16:10；补 `_needs_another_round` 的「当天最多跑一次」两个例外与为何自然收敛。
+- `docs/data-source-port.md`：Port 表后新增「返回类型是契约本身」小节，写清 `get_quotes -> dict[str, Quote]` 事故与 conformance 扫描、`get_sprint_pool(trade_date=None)` 与 `upsert_sprint_pool` 的口径。
+- `docs/data-model.md`：新增 `### sprint_pool` 数据字典段，并把该表加进「时序大表用业务复合主键」的例外列表。

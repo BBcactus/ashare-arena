@@ -75,6 +75,38 @@ class SyncPools:
         return await self._port.get_dt_pool(trade_date)  # type: ignore[attr-defined]
 
 
+class SyncSprintPool:
+    """同步强势股池（15:05 后当日榜定格）。
+
+    为什么单独落一张表：上游 `getTopicQSPool` **只认当日**，盘后再打一次拿不到
+    「昨天那份」，被限流时返回空——`/market/sprint-pool` 就只能一直标「盘中快照」。
+    落一份定格行之后，盘后读库即可：`is_final=true`、可回溯、可对账。
+    """
+
+    def __init__(self, port: MarketSnapshotPort, repo: SyncRepository) -> None:
+        self._port = port
+        self._repo = repo
+
+    async def execute(self, *, trade_date: date | None = None) -> ToolResult:
+        target = trade_date or trade_date_of(now_cn())
+        ingested_at = now_utc()
+        try:
+            stocks = await self._port.get_sprint_pool()
+        except DataUnavailable as exc:
+            return missing(f"sprint: {exc}", as_of=ingested_at)
+        if not stocks:
+            return missing("sprint: 空池（非交易日或数据未就绪）", as_of=ingested_at)
+        written = await self._repo.upsert_sprint_pool(
+            target, stocks, ingested_at=ingested_at
+        )
+        await self._repo.commit()
+        return ok(
+            {"trade_date": target.isoformat(), "written": written},
+            evidence="东财 push2ex getTopicQSPool",
+            as_of=ingested_at,
+        )
+
+
 class SyncSectorDaily:
     """同步板块当日资金流/水位（行业与概念各一遍）。"""
 

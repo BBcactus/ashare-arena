@@ -98,6 +98,20 @@ def combine_cn(d: date, t: time) -> datetime:
     return datetime.combine(d, t, tzinfo=CN_TZ)
 
 
+def is_locked(trade_date: date, *, now: datetime | None = None, ready_at: time = ZT_POOL_READY) -> bool:
+    """这个交易日的数据是否已经定格（`ready_at` 之后不再变，可以放心读库）。
+
+    放在 shared kernel 里而不是库读适配器里：application 层要用它决定 `is_final`，
+    而 application 不该 import infrastructure（DDD 依赖单向）。
+    """
+    current = now or now_cn()
+    if trade_date < current.date():
+        return True
+    if trade_date > current.date():
+        return False
+    return current.timetz().replace(tzinfo=None) >= ready_at
+
+
 def market_phase(dt: datetime | None = None) -> MarketPhase:
     """判断墙钟时刻处于哪个交易时段（不考虑是否交易日/节假日）。"""
     t = to_cn(dt or now_cn()).time()

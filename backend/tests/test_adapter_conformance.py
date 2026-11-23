@@ -5,8 +5,11 @@
 """
 from __future__ import annotations
 
+import importlib
 import inspect
+import pkgutil
 from datetime import date, datetime
+from typing import Self, get_args, get_origin
 
 import httpx
 import pytest
@@ -282,3 +285,137 @@ async def test_http_failures_surface_as_domain_errors(label, factory, method, ar
         assert isinstance(excinfo.value, DataUnavailable)
     finally:
         await client.aclose()
+
+
+# ---- 批量行情（get_quotes）契约 ---------------------------------------------
+# 背景：盘后 `LockedFirstQuote` 把库里的批量结果**原样透出**，一旦某个实现返回 list，
+# 下游 `MarketDataMarketAdapter.quotes`（`raw.items()`）就抛 AttributeError，
+# `GET /portfolio/account`、`GET /portfolio/position` 必 500。这里把契约钉死。
+
+QUOTE_CODES = ["600000", "000001"]
+
+
+def _quote_implementations() -> list[tuple[str, object]]:
+    """扫 `app.marketdata.infrastructure` 下所有自己定义 `get_quotes` 的类。
+
+    按模块扫描而不是手写清单：新增数据源时自动纳入，漏写就是漏测。
+    """
+    package = importlib.import_module("app.marketdata.infrastructure")
+    found: list[tuple[str, object]] = []
+    for info in pkgutil.iter_modules(package.__path__):
+        module = importlib.import_module(f"{package.__name__}.{info.name}")
+        for name, obj in vars(module).items():
+            if not inspect.isclass(obj) or obj.__module__ != module.__name__:
+                continue
+            if "get_quotes" not in obj.__dict__:
+                continue
+            found.append((f"{module.__name__}.{name}.get_quotes", obj.__dict__["get_quotes"]))
+    return sorted(found, key=lambda item: item[0])
+
+
+def test_get_quotes_declares_code_keyed_dict_return() -> None:
+    """每个 `get_quotes` 实现都必须声明 `dict[str, Quote]`（键是股票代码）。"""
+    impls = _quote_implementations()
+    assert len(impls) >= 5, f"没扫到批量行情实现，扫描逻辑坏了：{[name for name, _ in impls]}"
+    for label, func in impls:
+        annotation = inspect.signature(func, eval_str=True).return_annotation
+        assert get_origin(annotation) is dict, f"{label} 必须返回 dict[str, Quote]，实际 {annotation!r}"
+        args = get_args(annotation)
+        assert args and args[0] is str, f"{label} 的键必须是股票代码 str，实际 {args!r}"
+
+
+@pytest.mark.asyncio
+async def test_get_quotes_returns_dict_not_list() -> None:
+    """可离线构造的内置源，空输入下必须返回 `{}` 而不是 `[]`。"""
+    checked = 0
+    for cls in _builtin_adapters():
+        impl = cls.__dict__.get("get_quotes")
+        if impl is None:
+            continue
+        client = _failing_client()
+        try:
+            try:
+                adapter = cls(client)
+            except TypeError:
+                continue
+            try:
+                quotes = await impl(adapter, [])
+            except DomainError:
+                continue
+            assert isinstance(quotes, dict), (
+                f"{cls.__name__}.get_quotes 返回了 {type(quotes).__name__}，必须是 dict"
+            )
+            checked += 1
+        finally:
+            await client.aclose()
+    assert checked, "没有任何内置源被验证到，用例形同虚设"
+
+
+class _FakeResult:
+    def __init__(self, rows: list) -> None:
+        self._rows = rows
+
+    def scalars(self) -> _FakeResult:
+        return self
+
+    def all(self) -> list:
+        return list(self._rows)
+
+
+class _FakeQuoteSession:
+    """只回答 `DbQuoteAdapter` 用到的两种查询：日线（execute）与名称（scalar）。"""
+
+    def __init__(self, bars: list, name: str) -> None:
+        self._bars = bars
+        self._name = name
+
+    async def execute(self, stmt) -> _FakeResult:
+        # 第一次查（600000）给日线，之后（000001）返回空 —— 模拟「库里有这只没那只」
+        rows, self._bars = self._bars, []
+        return _FakeResult(rows)
+
+    async def scalar(self, stmt) -> str:
+        return self._name
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info) -> bool:
+        return False
+
+
+def _bar(trade_date: date, close: str):
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        code="600000",
+        trade_date=trade_date,
+        open=Decimal("10.10"),
+        high=Decimal("11.20"),
+        low=Decimal("10.00"),
+        close=Decimal(close),
+        volume=1_000,
+        amount=Decimal(11000000),
+        ingested_at=now_utc(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_db_quote_adapter_keys_are_normalized_codes() -> None:
+    """盘后读库的批量行情必须按代码建字典（账户页靠 `quotes.get(position.code)` 取值）。"""
+    from app.marketdata.infrastructure.db_snapshot import DbQuoteAdapter
+    from app.shared.kernel.time import now_cn
+
+    today = now_cn().date()
+    bars = [_bar(today, "11.00"), _bar(date(2026, 11, 20), "10.00")]
+    session = _FakeQuoteSession(bars, "浦发银行")
+    adapter = DbQuoteAdapter(lambda: session)
+
+    # 000001 在库里没有日线 → 该只被丢弃，不能整批失败
+    quotes = await adapter.get_quotes(["600000", "000001"])
+
+    assert isinstance(quotes, dict)
+    assert list(quotes) == ["600000"]
+    assert quotes["600000"].code == "600000"
+    assert quotes["600000"].price == bars[0].close

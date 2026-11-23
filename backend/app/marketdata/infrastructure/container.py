@@ -280,7 +280,7 @@ class MarketDataContainer:
         )
         self.get_zb_pool = GetZbPool(self.snapshot_port, self.calendar)
         self.get_dt_pool = GetDtPool(self.snapshot_port, self.calendar)
-        self.get_sprint_pool = GetSprintPool(self.primary)
+        self.get_sprint_pool = GetSprintPool(self.snapshot_port)
         self.get_dragon_tiger = GetDragonTiger(self.snapshot_port, self.calendar)
         self.get_sector_flow = GetSectorFlow(self.snapshot_port, fallback=self.sina)
         self.get_sector_members = GetSectorMembers(self.primary)
@@ -306,6 +306,7 @@ class MarketDataContainer:
         self.source_zt_pool = GetZtPool(self.source_snapshot_port, self.calendar)
         self.source_zb_pool = GetZbPool(self.source_snapshot_port, self.calendar)
         self.source_dt_pool = GetDtPool(self.source_snapshot_port, self.calendar)
+        self.source_sprint_pool = GetSprintPool(self.source_snapshot_port)
         self.source_emotion = GetEmotion(
             zt_pool=self.source_zt_pool,
             zb_pool=self.source_zb_pool,

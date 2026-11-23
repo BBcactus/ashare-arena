@@ -39,10 +39,32 @@ logger = logging.getLogger(__name__)
 DEFAULT_INDEXES = ("sh", "sz", "cyb", "kc50", "bj50", "hs300")
 ERROR_TEXT_LIMIT = 500
 
+#: 任务自己声明「本轮没干完、下一 tick 接着来」的跳过原因。
+#: 只有**瞬时**原因才续跑：上游还没出数（`empty`）、请求失败（`fetch_failed`）。
+#: 窗口外（`outside_auction_window`）与节假日（`non_trading_day`）是确定性的，
+#: 重试只会空转，不算没干完。
+RETRYABLE_SKIPS = frozenset({"empty", "fetch_failed"})
+
 
 def _error_text(exc: BaseException) -> str:
     text = f"{type(exc).__name__}: {exc}"
     return text if len(text) <= ERROR_TEXT_LIMIT else f"{text[:ERROR_TEXT_LIMIT]}…"
+
+
+def _needs_another_round(fact: Any) -> bool:
+    """任务自己声明「本轮没干完，下一 tick 接着来」。
+
+    - 预算型（日线回补）：`stopped="budget"`。但**必须本轮确有落库进展**才续跑——
+      源站整天不可用、一只都没补上时 `inserted=0`，续跑会变成 20s 一次的死循环；
+      那种情况落一条 `stopped=budget, inserted=0` 的 task_run 就够查了。
+    - 瞬时跳过型（竞价快照）：`skipped` 属于 `RETRYABLE_SKIPS`。竞价窗口 09:25–09:31
+      内每 20s 重试一次，窗口一关就返回 `outside_auction_window`（不可重试）自然收敛。
+    """
+    if not isinstance(fact, dict):
+        return False
+    if fact.get("stopped") == "budget" and (fact.get("inserted") or 0) > 0:
+        return True
+    return fact.get("skipped") in RETRYABLE_SKIPS
 
 
 @dataclass(frozen=True)
@@ -338,7 +360,13 @@ class DataScheduler:
         try:
             async with self._gate:
                 fact = await job.run()
-            self._done[job.name] = day
+            if _needs_another_round(fact):
+                # 没跑完就不记 done：下一 tick（20s 后）从断点接着补。
+                # 预算型任务（日线回补）靠这条把「一次 15 分钟」变成「一轮接一轮直到补齐」，
+                # 否则 `_done` 一天只放行一次，超出预算的票当天永远补不上。
+                logger.info("采集本轮未跑完，下一轮继续 %s：%s", job.name, fact)
+            else:
+                self._done[job.name] = day
             logger.info("采集完成 %s：%s", job.name, fact)
             return await self._record_end(job.name, ok=True, result=fact)
         except asyncio.CancelledError:
@@ -401,6 +429,9 @@ class DataScheduler:
         async def _pools() -> dict:
             return await self._sync("pools", market, "pools")
 
+        async def _sprint() -> dict:
+            return await self._sync("sprint", market, "sprint")
+
         async def _reasons() -> dict:
             return await self._sync("reasons", market, "reasons")
 
@@ -439,6 +470,8 @@ class DataScheduler:
             Job("seal:11:00", time(11, 0), _seal),
             Job("seal:14:30", time(14, 30), _seal),
             Job("pools", time(15, 5), _pools),
+            # 强势股池 15:05 定格：紧接着三池落一份，`/market/sprint-pool` 盘后才有库可读
+            Job("sprint-pool", time(15, 6), _sprint),
             Job("reasons", time(15, 6), _reasons),
             Job("emotion", time(15, 7), _emotion),
             Job("minute", time(15, 10), _minute),
@@ -448,7 +481,8 @@ class DataScheduler:
             Job("index", time(15, 30), _index),
             Job("sector-flow", time(15, 40), _sector_flow),
             Job("members", time(16, 0), _members),
-            Job("lhb", time(18, 0), _lhb),
+            # 东财龙虎榜 16:00 之后陆续出，16:10 比 16:05 稳（16:05 常拿到空列表）
+            Job("lhb", time(16, 10), _lhb),
         ]
         if not self._settings.scheduler_force_session:
             return jobs
