@@ -3,6 +3,7 @@ import {
   BellRing,
   CalendarClock,
   ChevronDown,
+  Megaphone,
   NotebookPen,
   StickyNote,
   Target,
@@ -13,6 +14,8 @@ import { Link } from "react-router-dom";
 import type { CalendarEntry } from "@/lib/calendar-api";
 import type { CalendarCardGroup, CalendarCardKey } from "@/lib/calendar-cards";
 import { summarizeEntryText, truncateText } from "@/lib/calendar-cards";
+import { agendaIdOf, isOwnerEntry, isWakeMuted } from "@/lib/calendar-owner-entry";
+import { useDeleteOwnerEntry } from "@/lib/calendar-queries";
 import {
   AGENDA_STATUS_LABEL,
   PLAN_STATUS_LABEL,
@@ -50,6 +53,15 @@ interface CardMeta {
 }
 
 const CARD_META: Record<CalendarCardKey, CardMeta> = {
+  owner_agenda: {
+    label: "我留的",
+    icon: Megaphone,
+    iconClass: "text-violet-500",
+    wide: true,
+    limit: 3,
+    collapsedByDefault: false,
+    dense: false,
+  },
   plan: {
     label: "计划",
     icon: Target,
@@ -216,6 +228,10 @@ function EntryDetailDialog({
   showAgent: boolean;
   onClose: () => void;
 }) {
+  const remove = useDeleteOwnerEntry();
+  // 只有我自己留的能撤：agent 自己写的不归我改（后端 403，这里直接不给按钮）
+  const ownerAgendaId = entry && isOwnerEntry(entry.created_by) ? agendaIdOf(entry.id) : null;
+
   return (
     <Dialog open={entry !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-w-xl">
@@ -239,6 +255,40 @@ function EntryDetailDialog({
                 {entry.title}
               </p>
             </ScrollArea>
+            {entry.body ? (
+              <ScrollArea className="max-h-[40vh] pr-3">
+                <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">
+                  {entry.body}
+                </p>
+              </ScrollArea>
+            ) : null}
+            {ownerAgendaId ? (
+              <div className="flex items-center gap-2">
+                {isWakeMuted(entry.created_by) ? (
+                  <span className="text-xs text-muted-foreground">到点不唤醒</span>
+                ) : null}
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  className="ml-auto"
+                  disabled={remove.isPending}
+                  onClick={() =>
+                    remove.mutate(
+                      { agentId: entry.agent_id, agendaId: ownerAgendaId },
+                      { onSuccess: onClose },
+                    )
+                  }
+                >
+                  撤掉这条
+                </Button>
+              </div>
+            ) : null}
+            {remove.error ? (
+              <p className="text-xs text-destructive">
+                {(remove.error as Error).message}
+              </p>
+            ) : null}
           </>
         ) : null}
       </DialogContent>

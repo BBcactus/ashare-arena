@@ -84,6 +84,7 @@ def _agenda(row: AgendaRow) -> AgendaItem:
         created_by=row.created_by,
         result_note_id=row.result_note_id,
         created_at=row.created_at,
+        body=row.body,
     )
 
 
@@ -219,6 +220,7 @@ class SqlAgentRepository:
         due_at: datetime,
         priority: int = 2,
         created_by: str = "agent",
+        body: str | None = None,
     ) -> AgendaItem:
         row = AgendaRow(
             agent_id=agent_id,
@@ -228,6 +230,7 @@ class SqlAgentRepository:
             priority=priority,
             status=AgendaStatus.PENDING.value,
             created_by=created_by,
+            body=body,
         )
         self.session.add(row)
         await self.session.flush()
@@ -291,6 +294,14 @@ class SqlAgentRepository:
         )
         rows = (await self.session.execute(stmt)).scalars()
         return [_agenda(r) for r in rows]
+
+    async def delete_agenda(self, agenda_id: int) -> None:
+        """硬删一条议程：只给 owner 撤自己留的事项用（审计表留痕）。
+
+        没有外键指着 `agenda_item`，删行不会带走 note / plan；`result_note_id` 指向的
+        note 属于 agent 的记忆，保留不动（人撤的是「提醒」，不是它写下的判断）。
+        """
+        await self.session.execute(delete(AgendaRow).where(AgendaRow.id == agenda_id))
 
     # -- note -------------------------------------------------------------
 

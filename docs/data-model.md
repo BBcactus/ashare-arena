@@ -713,10 +713,11 @@ id              bigint PK
 agent_id        bigint
 kind            text
 question        text
+body            text NULL   -- 详情正文；目前只有 owner 在日历上留的事项会写（item 127，≤2000 字）
 due_at          timestamptz -- 到期唤醒
 priority        smallint
 status          text        -- pending 待办 / due 已到点 / done 完成 / dropped 不做（代码枚举 AgendaStatus）
-created_by      text        -- 谁排的：agent（agenda_add）/ agent:{id}（wake_schedule）/ agent:{id};schedule=schedule.reflect（wake_schedule 带 event_type，item 114）
+created_by      text        -- 谁排的：agent（agenda_add）/ agent:{id}（wake_schedule）/ agent:{id};schedule=schedule.reflect（wake_schedule 带 event_type，item 114）/ owner:{user_id}（owner 在日历上留的，item 127）
 result_note_id  bigint NULL -- 结果落到哪条 note；收尾时没挂结论就是 NULL
 created_at      timestamptz
 ```
@@ -725,6 +726,11 @@ created_at      timestamptz
 > 带后缀的议程到点发对应的 `schedule.*` 事件并按 `payload.target_agent_id` 只唤醒声明者，
 > 不带后缀的照旧发 `agent.agenda_due`。**没有新建列、没有迁移**——复用 `created_by` 纯文本，
 > 解析函数在 `backend/app/agent/domain/agenda_origin.py`，别在别处手写字符串拼接。
+>
+> `owner:{user_id}` 是 owner 在日历上给 agent 留的事项（item 127）：到点同样发 `agent.agenda_due`
+> （payload 多 `from_owner=true` 与完整 `body`，渲染成「用户留言 · …」），所以**没有第二套定时器**；
+> 再加 `;nowake` 后缀表示「只占日历，到点静默收掉」（派发时直接置 `done`，不投事件）。
+> `body` 列是为它加的（迁移 `20261216_owner_agenda_body`），agent 自己排的议程不写该列。
 
 ### note（笔记，带证据和置信度）
 ```

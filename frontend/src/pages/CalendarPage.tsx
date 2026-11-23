@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 
 import { CalendarDayPanel } from "@/components/calendar/calendar-day-panel";
 import { CalendarMonth } from "@/components/calendar/calendar-month";
+import { OwnerEntryDialog } from "@/components/calendar/owner-entry-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -33,7 +34,12 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
   const range = monthRange(month);
   const calendar = useCalendar(range.from, range.to, effectiveAgent);
   const agents = useMyAgents(1, 100, "");
-  const agentItems = fixed ? [] : agents.data?.items ?? [];
+  const allAgents = agents.data?.items ?? [];
+  const agentItems = fixed ? [] : allAgents;
+  // 「留一件事」要落在我名下的某个 agent 上：固定页只给那一个，否则给当前筛选/全部
+  const entryTargets = fixed
+    ? allAgents.filter((agent) => agent.agent_id === agentId)
+    : allAgents;
 
   const days = calendar.data?.days ?? [];
   const selectedDay =
@@ -90,30 +96,42 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
           ) : null}
         </div>
 
-        {fixed ? null : (
-          <div className="flex flex-wrap items-center gap-1">
-            <Button
-              type="button"
-              size="sm"
-              variant={agentFilter === null ? "secondary" : "ghost"}
-              onClick={() => setAgentFilter(null)}
-            >
-              全部 agent
-            </Button>
-            {agentItems.map((agent) => (
+        <div className="flex flex-wrap items-center gap-2">
+          {fixed ? null : (
+            <div className="flex flex-wrap items-center gap-1">
               <Button
-                key={agent.agent_id}
                 type="button"
                 size="sm"
-                variant={agentFilter === agent.agent_id ? "secondary" : "ghost"}
-                className="max-w-40 truncate"
-                onClick={() => setAgentFilter(agent.agent_id)}
+                variant={agentFilter === null ? "secondary" : "ghost"}
+                onClick={() => setAgentFilter(null)}
               >
-                {agent.name}
+                全部 agent
               </Button>
-            ))}
-          </div>
-        )}
+              {agentItems.map((agent) => (
+                <Button
+                  key={agent.agent_id}
+                  type="button"
+                  size="sm"
+                  variant={agentFilter === agent.agent_id ? "secondary" : "ghost"}
+                  className="max-w-40 truncate"
+                  onClick={() => setAgentFilter(agent.agent_id)}
+                >
+                  {agent.name}
+                </Button>
+              ))}
+            </div>
+          )}
+          <OwnerEntryDialog
+            agents={entryTargets}
+            defaultAgentId={effectiveAgent}
+            day={selected}
+            today={today}
+            onCreated={(createdDay) => {
+              setMonth(monthOf(createdDay));
+              setSelected(createdDay);
+            }}
+          />
+        </div>
       </div>
 
       <div className="grid gap-3 xl:grid-cols-[minmax(0,400px)_minmax(0,1fr)] xl:items-start">

@@ -29,6 +29,7 @@ function entry(
     agent_id: 1,
     agent_name: "agent",
     source: "test",
+    created_by: null,
   };
 }
 

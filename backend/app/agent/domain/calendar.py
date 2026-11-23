@@ -16,6 +16,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
 
+from app.agent.domain.agenda_origin import is_owner_origin, scheduled_event_type
+
 
 class CalendarEntryKind(StrEnum):
     """条目类型：前端按它着色分组，也是 `?kind=` 的取值集合。"""
@@ -25,6 +27,25 @@ class CalendarEntryKind(StrEnum):
     AGENDA = "agenda"  # 议程（agent 给自己排的问题）
     WAKE = "wake"  # 唤醒（run_record 或 wake 议程）
     MEMO = "memo"  # 预留：还没有存储来源，先占住枚举值
+    OWNER_AGENDA = "owner_agenda"  # owner 在日历上留给 agent 的事项（item 127）
+
+
+def agenda_entry_kind(created_by: str) -> CalendarEntryKind:
+    """一条 `agenda_item` 在日历上算哪一类（唯一判定，仓储与统计共用）。
+
+    三档只看 `created_by`：
+    - `owner:{id}` / `owner:{id};nowake` → 人留的事项，与 agent 自排的分开显示；
+    - 带 `;schedule=` → agent 自己声明的节律唤醒；
+    - 其余 → agent 自排的普通议程。
+
+    **不认 `agent:` 前缀**：普通议程的 created_by 也是 `agent:{id}`，按前缀判会把
+    15 条议程里的 13 条误标成唤醒（item 125 踩过）。
+    """
+    if is_owner_origin(created_by):
+        return CalendarEntryKind.OWNER_AGENDA
+    if scheduled_event_type(created_by) is not None:
+        return CalendarEntryKind.WAKE
+    return CalendarEntryKind.AGENDA
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +64,10 @@ class CalendarEntry:
     at: datetime
     status: str | None
     source: str  # 来源表名，便于排查与后续扩展
+    #: 原始来源编码（`agent:7` / `owner:2` / `owner:2;nowake`）：前端据此说清「谁留的」
+    created_by: str | None = None
+    #: 正文（目前只有 owner 留的事项有）：`title` 是一句话，细节放这里
+    body: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

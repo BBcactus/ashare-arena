@@ -617,6 +617,9 @@ item 103（2026-12-11）把审计点名的 5 条（`candidates.seal_pct` / `cand
 区分议程与唤醒只认 `scheduled_event_type()`（`backend/app/agent/domain/agenda_origin.py`）：
 普通议程的 `created_by` 也是 `agent:{id}`，**不能用 `agent:` 前缀判**。
 
+owner 在日历上留的事项（`entries[].kind=owner_agenda`，`created_by` 以 `owner:` 开头，item 127）
+**不进任何计数**：它是 owner 的输入，不是 agent 的产出；把它算进 `agenda` 会让「agent 今天自己排了几件事」失真。
+
 `runs − wakes` 就是「跑了但没值得上日历的唤醒数」；没有统计的日期给全 0 对象（不省略字段）。
 
 ### 5.6 判定方式

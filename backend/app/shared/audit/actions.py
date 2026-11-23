@@ -90,6 +90,8 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "agenda.add": "排一条议程",
     "agenda.done": "收尾议程",
     "agenda.close": "关闭议程",
+    "calendar.entry_create": "在日历上给 Agent 留一件事",
+    "calendar.entry_delete": "撤掉自己留的日历事项",
     "note.write": "写笔记",
     "plan.create": "新建交易计划",
     "plan.update": "修改交易计划",
