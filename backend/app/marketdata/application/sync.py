@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from app.marketdata.domain.models import (
     DtStock,
@@ -24,11 +24,28 @@ from app.marketdata.domain.ports import (
     SyncRepository,
     ZtReasonPort,
 )
+from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn, now_utc, trade_date_of
 
 POOL_KINDS = ("zt", "zb", "dt")
+
+#: 最长连休（国庆 + 中秋）也在这个天数以内；超过就说明休市表本身有问题，不再回退。
+MAX_HOLIDAY_LOOKBACK = 10
+
+
+def latest_trading_day(day: date) -> date:
+    """`day` 当天或之前最近的交易日。
+
+    周末/节假日手动触发采集时，"最新交易日"是上一个交易日，不是今天——
+    拿今天当目标会让每张表都判成「还没更新」，把全量历史重拉一遍。
+    """
+    for _ in range(MAX_HOLIDAY_LOOKBACK):
+        if is_trading_day(day):
+            return day
+        day -= timedelta(days=1)
+    return day
 
 
 class SyncPools:
@@ -221,6 +238,11 @@ class SyncSectorFlowHistory:
 
     板块清单默认取本地 `sector_daily` 已有的 board_code —— 这样即使 push2 clist 被限流
     （拿不到当日板块榜），也能用历史清单继续回填资金流。
+
+    「哪些板块不用再拉」的基准是**目标交易日**（`trade_date`，默认今天；周末/节假日回退到
+    上一交易日），不是本地数据自身的最大日期。用本地最大日期当基准的话，库里一旦整片停在
+    某一天（2026-11-23 全部板块停在 11-20），`max(latest)` 就等于那个旧日期、所有板块都被
+    判成「已是最新」而永久跳过，采集任务每天记 ok、页面上却永远是旧数据。
     """
 
     def __init__(self, port: MarketSnapshotPort, repo: SyncRepository) -> None:
@@ -232,26 +254,30 @@ class SyncSectorFlowHistory:
         *,
         board_codes: list[str] | None = None,
         kind: str | None = None,
+        trade_date: date | None = None,
         days: int = 90,
         concurrency: int = 2,
         pause_seconds: float = 0.25,
         max_errors: int = 30,
     ) -> ToolResult:
         ingested_at = now_utc()
+        target = latest_trading_day(trade_date or trade_date_of(now_cn()))
         codes = board_codes or await self._repo.list_sector_codes(kind)
         if board_codes is None:
             # 申万代码（801010）走的是 swsresearch，不是东财 BKxxxx，本地清单里要排除
             codes = [code for code in codes if code.upper().startswith("BK")]
-        # 已回填到最新交易日的板块不再重复请求：进程重启（uvicorn --reload）会补跑当天
-        # 错过的时点，不跳过的话每次重启都会把上千个板块的 90 天历史重拉一遍。
+        # 已经拿到目标交易日资金流的板块不再重复请求：进程重启（uvicorn --reload）会补跑
+        # 当天错过的时点，不跳过的话每次重启都会把上千个板块的 90 天历史重拉一遍。
         skipped: list[str] = []
         if board_codes is None and codes:
             latest = await self._repo.list_sector_flow_latest()
-            newest = max(latest.values(), default=None)
-            if newest is not None:
-                skipped = [code for code in codes if latest.get(code) == newest]
-                stale = set(skipped)
-                codes = [code for code in codes if code not in stale]
+            skipped = [
+                code
+                for code in codes
+                if (day := latest.get(code)) is not None and day >= target
+            ]
+            current = set(skipped)
+            codes = [code for code in codes if code not in current]
         if not codes:
             if skipped:
                 return ok(
@@ -259,11 +285,15 @@ class SyncSectorFlowHistory:
                         "boards": 0,
                         "rows": 0,
                         "skipped": len(skipped),
+                        "trade_date": target.isoformat(),
                         "gaps": [],
                         "gap_count": 0,
                         "stopped": False,
                     },
-                    evidence="东财 push2his fflow/daykline（全部板块已回填到最新交易日，跳过）",
+                    evidence=(
+                        "东财 push2his fflow/daykline"
+                        f"（全部板块已回填到目标交易日 {target}，跳过）"
+                    ),
                     as_of=ingested_at,
                 )
             return missing("本地没有板块清单，先跑一次 --what sector 或传入 --board", as_of=ingested_at)
@@ -299,6 +329,7 @@ class SyncSectorFlowHistory:
                 "boards": len(codes),
                 "rows": total,
                 "skipped": len(skipped),
+                "trade_date": target.isoformat(),
                 "gaps": gaps[:5],
                 "gap_count": len(gaps),
                 "stopped": stopped,

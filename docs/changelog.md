@@ -1407,3 +1407,22 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **任务四 参数契约扩两条**：`test_ratio_fields_stay_within_unit_range`（真库跑 limit-up-pool 与 candidates，`*_pct`/`*_rate` 必须 `abs<=1`；candidates 的 `seal_pct`/`turnover` 按 §5.2 例外豁免）；`test_every_backend_enum_value_has_frontend_label`（静态扫 `backend/app/.../domain/models.py` 里 27 个 `StrEnum` 成员与 `labels.ts` 键集合比差集）。为了变绿，`labels.ts` 补了 10 组中文名（WatchOnTrigger / ConversationEventKind / Duration / Eligibility / AutoLevel / SessionKind / AgentEngine / NotificationKind / Channel / LedgerType）与 `OrderStatus`/`OrderSide`，并给 `ApiKeyStatus` 补 `expired`。
 - 门禁：`pytest tests -q` → 1715 passed；`ruff check app tests` → All checks passed；`alembic heads` → `20261210_sprint_pool (head)`；`check_docs.py` → 0 error / 0 warning；`tsc -b --noEmit` / `npm run build` / `npm run lint` → 通过（lint 0 error / 11 warn）。
 - 边界：不加迁移、不改表结构、不改 DB 存储时区（库内仍 UTC）；未动 `CandidatesPage.tsx` / `queries.ts` / `types.ts`。
+
+### ✅ 已落地：板块资金流停在 11-20 的根因修复 + 盘后数据新鲜度守卫（2026-11-23）
+
+- 现象（owner）：「`/market/sectors` 板块列表（电子 8.36% / −5.76% / 0.96x 那一列）停在 11月20日」，而 11-23 是交易日、盘中还做过全链路验证。
+- 定位（逐段实查，不猜）：
+  - **采集**：`sector-flow` 任务今天跑了、状态 `ok`，但 `result = {"boards": 0, "rows": 0, "skipped": 1050, "stopped": false}`，`evidence` 写「东财 push2his fflow/daykline（全部板块已回填到最新交易日，跳过）」；同时 `sector` 任务 `ok` 且 `written.concept=500/industry=496`。
+  - **落库**：`sector_daily` 有 11-23 的 996 行；`sector_flow_daily` 11-18/19/20 各 1050 行、**11-23 零行**（11-21 周六、11-22 周日，本不该有）。
+  - **读取**：`sector_board_rows` 取「sector_daily ∩ sector_flow_daily 的共同最新日」＝11-20，读路径正确，不是写死日期也不是前端缓存。
+  - **交易日判断**：`is_trading_day(2026-11-23)=True`（holidays.json 无误），调度器当天把全部 daily job 都跑了 → 排除。
+  - **上游**：直连东财 `push2his .../fflow/daykline/get`（secid=90.BK0475）返回 200，最后一行 `2026-11-23,...` → 上游已就绪，断点 100% 在本地跳过逻辑。
+- 根因（`backend/app/marketdata/application/sync.py` 的 `SyncSectorFlowHistory.execute`）：跳过基准取「本地各板块资金流最新日的最大值」`max(latest.values())`。全库停在 11-20 时这个值就是 11-20，于是 1050 个板块全被判成「已回填到最新」跳过，任务天天 `ok`、库永远停在 11-20——一个自我确认的死循环。
+- 修复：
+  - `SyncSectorFlowHistory.execute` 新增 `trade_date: date | None = None`，目标交易日 = `latest_trading_day(trade_date or trade_date_of(now_cn()))`（非交易日逐日回退，最多 10 天，`MAX_HOLIDAY_LOOKBACK`）；只跳过 `latest >= target` 的板块；`fact` 回显 `trade_date`，`evidence` 改说「已回填到目标交易日」。
+  - `sync_runner.py` 把 `trade_date` 透传给 `SyncSectorFlowHistory`（原来只传 `board_codes`）。
+  - 新增 `backend/app/system/application/data_freshness.py`（`CheckDataFreshness`）+ `backend/app/main.py` 注册 `data-freshness` daily job（16:30，晚于最晚采集 `lhb` 16:10）：复用数据健康看板跑一遍 23 张表，非 ok 的表逐条 `warning` 日志并写进 `task_run.result.alerts`；`system/domain/data_health.py` 抽公共 `freshness_message()`，看板与守卫共用一处文案。
+- 防回归：`tests/test_sync_usecases.py` 两条旧用例改为显式传 `trade_date`（旧断言等于把 bug 语义钉住），新增「本地全停 11-20、目标 11-23 → 必须重采」与「周六触发回退到周五、不发请求」；新增 `tests/test_data_freshness.py`（stale 上报 / 全 ok / fail 排 warn 前 / `ingested_at` 表文案）。
+- 实跑守卫（真库只读）：`alert_count=7` —— `sector_flow_daily` 停在 11-20、`auction_daily` 停在 11-20（后端今天 14:56 才起，09:25 竞价窗口内进程不在）、`market_intraday` 11-19、`margin_north_daily` 11-18、`pool_flow` 11-19、`securities` 最后入库 11-19、`sector_daily` 11-23 行数 996 低于基线 1205（11-20 起不再采申万 kind，基线窗口内会自愈）。
+- 门禁：`pytest -q` 1721 passed；`ruff check`（改动文件）All checks passed（`scripts/` 里 6 条为历史遗留，未动）；`alembic heads` 单头 `20261210_sprint_pool`；`check_docs.py` 0 error / 0 warning。
+- 边界：未加迁移、未改数据口径与读接口、未动前端；未对生产库做任何补写（补跑方案见交付报告）。已知缺口（非本片修）：`pool_flow` / `market_intraday` / `margin_north_daily` / `overseas_kline` 没有日更生产者（最后一次写入都是 11-19 bootstrap），`pool_flow` 在 `REPAIR_BY_TABLE` 里映射到 `sector-flow` 但该采集并不写它，属口径错配。

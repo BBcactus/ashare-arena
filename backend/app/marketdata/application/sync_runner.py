@@ -160,7 +160,9 @@ async def run_sync(
         if "sector-flow" in what:
             tasks.append((
                 "sector-flow",
-                await SyncSectorFlowHistory(container.eastmoney, repo).execute(board_codes=boards),
+                await SyncSectorFlowHistory(container.eastmoney, repo).execute(
+                    board_codes=boards, trade_date=trade_date
+                ),
             ))
         if "members" in what:
             tasks.append((

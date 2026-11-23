@@ -98,6 +98,8 @@ from app.system.api.admin_data_health_routes import router as admin_data_health_
 from app.system.api.admin_datasource_routes import router as admin_datasource_router
 from app.system.api.admin_tasks_routes import router as admin_tasks_router
 from app.system.api.routes import router as system_router
+from app.system.application.data_freshness import CheckDataFreshness
+from app.system.application.data_health import GetDataHealth
 from app.system.application.datasources import CollectionSwitch
 from app.system.application.pulse import PulseEngine
 from app.system.application.scheduler import DataScheduler
@@ -106,6 +108,7 @@ from app.system.domain.datasource import CONFIG_GROUP
 from app.system.domain.task import CONFIG_GROUP as TASK_CONFIG_GROUP
 from app.system.domain.task import MATCHER_TASK_NAME
 from app.system.infrastructure.config_repository import SqlConfigRepository
+from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
 from app.system.infrastructure.task_run_repository import SqlTaskRunRecorder
 from app.trading.api.admin_account_routes import router as admin_account_router
 from app.trading.api.admin_risk_routes import router as admin_risk_router
@@ -242,6 +245,16 @@ async def lifespan(app: FastAPI):
         scheduler.add_interval_job(
             "watch-evaluate", settings.watch_eval_interval_seconds, _evaluate_watches
         )
+
+    # 盘后数据新鲜度守卫：收盘采集（lhb 16:10 最晚）跑完后再体检一遍。
+    # 用 task_run 结果 + warning 日志留痕，避免「任务全 ok、页面停在旧日期」再次无声发生。
+    async def _check_data_freshness() -> dict:
+        async with session_scope() as session:
+            return await CheckDataFreshness(
+                GetDataHealth(SqlDataHealthRepository(session), marketdata.calendar)
+            ).execute()
+
+    scheduler.add_daily_job("data-freshness", time(16, 30), _check_data_freshness)
 
     await scheduler.start()
     app.state.scheduler = scheduler

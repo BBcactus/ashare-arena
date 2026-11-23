@@ -34,11 +34,27 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |
 | 16:00 | `members` 板块成分股 | `sector_member` |
 | 16:10 | `lhb` 龙虎榜 + 席位 + 派生统计 | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
+| 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（dev 演示：启动即跑全部任务，仍按交易日每天一次）。
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。
 - 状态：`GET /api/v1/system/schedule`（任务表、今日已跑、在跑）；手动补跑 `POST /api/v1/system/schedule/run`。
 - 手动 CLI 仍保留：`python -m scripts.sync_marketdata --what pools,lhb,...`（同一套用例，见 `run_sync`）。
+
+### 板块资金流的「已回填」判定：基准是目标交易日，不是本地最大日期
+
+`sector-flow`（`SyncSectorFlowHistory`）对每个板块只拉最近 `days=90` 天的历史，靠「本地最新日 ≥ 目标交易日就跳过」避免每次重启重拉 90 天。**跳过基准必须是目标交易日**（`trade_date` 参数，缺省取当天，非交易日回退到最近交易日）：
+
+- 旧实现拿 `max(list_sector_flow_latest().values())`（本地各板块最新日的最大值）当基准。一旦全库停在同一个旧日期（如 11-20），它就把「11-20」当成「已经是最新」，1050 个板块全部跳过，任务每天记 `ok` + `rows: 0`，库永远停在 11-20（2026-11-23 事故：上游当天数据已就绪，页面却停在 11-20）。
+- 现在只跳过 `latest >= target` 的板块；`fact.trade_date` 回显本次目标交易日，`evidence` 写「已回填到目标交易日 X」而不是「最新交易日」。
+
+### 盘后数据新鲜度守卫（`data-freshness`，16:30）
+
+收盘采集（最晚 `lhb` 16:10）跑完后，任务会拿数据健康看板的判定逻辑（`app/system/application/data_health.py` + `domain/data_health.py`）体检全部 23 张表：业务日期列的最新值落后最近交易日、最新一天行数低于基线、或空表，都会折成告警写进 `task_run.result`（`{ok, alert_count, summary, alerts[]}`），同时每张异常表打一条 `warning` 日志。
+
+- **为什么需要它**：看板是「人打开才看」的页面。任务每日记 `ok`、库里却没进新数据时，只有主动跑一遍新鲜度检查才会把问题顶到日志和任务页（2026-11-23 板块资金流停在 11-20 就是这样暴露的）。
+- **口径不做白名单**：`pool_flow` / `market_intraday` / `margin_north_daily` / `securities` 这类没有日更生产者的表也是真实缺口，藏起来只会让看板「看起来很健康」。
+- 复用而非另造：判定（`trading_lag` / `classify_status`）与文案（`freshness_message`）都在 `system/domain/data_health.py`，守卫只负责「什么时候跑、怎么留痕」。
 
 ### 铁律：同步用例只连上游，不读本库
 

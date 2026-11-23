@@ -449,6 +449,46 @@ def classify_status(
     return "ok"
 
 
+def freshness_message(
+    table: str,
+    status: DataHealthStatus,
+    *,
+    latest: date | None,
+    expected: date | None,
+    lag_days: int | None,
+    date_column: str = "trade_date",
+    latest_rows: int | None = None,
+    baseline: int | None = None,
+    dirty_rows: int | None = None,
+) -> str:
+    """一条表级异常的人话描述。
+
+    看板（`build_anomalies`）与盘后新鲜度守卫（`CheckDataFreshness`）共用这一处措辞，
+    避免同一个问题在两处说成两种样子。守卫拿不到行数/基线时只说「低于基线」。
+    """
+    latest_text = _iso(latest) or "—"
+    expected_text = _iso(expected) or "—"
+    if status == "empty":
+        return f"{table} 没有任何数据（{date_column} 为空）"
+    if status == "dirty":
+        if dirty_rows is None:
+            return f"{table} 有数据写在非交易日 {latest_text}"
+        return f"{table} 有 {dirty_rows} 行写在非交易日 {latest_text}"
+    if status == "incomplete":
+        if latest_rows is None or baseline is None:
+            return f"{table} {latest_text} 行数低于基线（详见数据健康看板）"
+        return (
+            f"{table} {latest_text} 只有 {latest_rows} 行，"
+            f"低于基线 {baseline} 的 {round(INCOMPLETE_THRESHOLD * 100)}%"
+        )
+    # `ingested_at` 表的「最后数据日」是入库日，说「停在」会被读成交易日缺失。
+    stuck = "停在" if date_column == "trade_date" else "最后入库"
+    return (
+        f"{table} {stuck} {latest_text}，"
+        f"落后最近交易日 {expected_text} 共 {lag_days} 个交易日"
+    )
+
+
 def build_anomalies(
     tables: Sequence[TableFreshness],
     *,
@@ -466,31 +506,22 @@ def build_anomalies(
         severity = STATUS_SEVERITY[table.status]
         if severity == "ok":
             continue
-        latest = _iso(table.latest) or "—"
-        expected = _iso(table.expected) or "—"
-        if table.status == "empty":
-            message = f"{table.table} 没有任何数据（{table.date_column} 为空）"
-        elif table.status == "dirty":
-            written = dirty_rows.get(table.table)
-            if written is None:
-                message = f"{table.table} 有数据写在非交易日 {latest}"
-            else:
-                message = f"{table.table} 有 {written} 行写在非交易日 {latest}"
-        elif table.status == "incomplete":
-            baseline = baselines.get(table.table)
-            rows = latest_rows.get(table.table, 0)
-            message = (
-                f"{table.table} {latest} 只有 {rows} 行，"
-                f"低于基线 {baseline} 的 {round(INCOMPLETE_THRESHOLD * 100)}%"
+        anomalies.append(
+            Anomaly(
+                severity=severity,
+                message=freshness_message(
+                    table.table,
+                    table.status,
+                    latest=table.latest,
+                    expected=table.expected,
+                    lag_days=table.lag_days,
+                    date_column=table.date_column,
+                    latest_rows=latest_rows.get(table.table),
+                    baseline=baselines.get(table.table),
+                    dirty_rows=dirty_rows.get(table.table),
+                ),
             )
-        else:  # stale
-            # `ingested_at` 表的「最后数据日」是入库日，说「停在」会被读成交易日缺失。
-            stuck = "停在" if table.date_column == "trade_date" else "最后入库"
-            message = (
-                f"{table.table} {stuck} {latest}，"
-                f"落后最近交易日 {expected} 共 {table.lag_days} 个交易日"
-            )
-        anomalies.append(Anomaly(severity=severity, message=message))
+        )
 
     principal_orphans = orphans.get("principal", 0)
     if principal_orphans:
@@ -579,6 +610,7 @@ __all__ = [
     "TableStat",
     "build_anomalies",
     "classify_status",
+    "freshness_message",
     "median_baseline",
     "recent_trading_days",
     "trading_lag",
