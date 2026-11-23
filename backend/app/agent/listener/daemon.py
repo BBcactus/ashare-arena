@@ -384,6 +384,7 @@ class Listener:
             event_type=str(item.get("event_type") or ""),
             event_payload=item.get("event_payload") or {},
             mandate=me.get("mandate") or {},
+            max_held_orders_per_day=me.get("max_held_orders_per_day"),
             now_text=time.strftime("%Y-%m-%d %H:%M:%S"),
         ), desk, notes, recent
 

@@ -251,7 +251,9 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/agent/subscription` | agent 读自己的订阅（契约同 `/my/agents/{id}/subscription`），MCP `subscribe_list` 走这条 |
 | PATCH | `/agent/subscription` | **部分更新**：body 只带要改的 `on` / `where` / `priority` / `budget`，缺省字段保持原值；没有策略行时 `on` 必填。写审计 `agent.subscription.update`（`actor_type=agent`） |
 
-**会话权限头**：listener 唤起 agent CLI 时注入 `ARENA_SESSION={session_id}`，CLI 经 MCP / REST 调用带 `X-Arena-Session` 头。后端下单前置回查该会话 `run_record.access`：`held`（平台自动唤醒）→ `403 risk.held_session_forbidden`，撤单不拦；不带该头按 `full` 处理（前端点单、脚本）。
+**会话权限头**：listener 唤起 agent CLI 时注入 `ARENA_SESSION={session_id}`，CLI 经 MCP / REST 调用带 `X-Arena-Session` 头。后端下单前置回查该会话 `run_record.access`：`held`（平台自动唤醒）**连续竞价内可限量自主下单**（受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数），集合竞价与非交易时段 `403`，撤单任何时候都不拦。边界表见 `risk-control.md` §五·补二。
+
+**不带该头时按身份判（fail-closed）**：`full` 只给 owner 身份——用户 JWT（`Authorization: Bearer <user token>` + 可选 `X-Arena-Agent`）或本地 dev 无凭证兜底；**apikey 认证的 agent 请求一律按 `held`**。原先是「没有会话头就是 full」，agent 拿 apikey 直连 REST、省掉 `X-Arena-Session` 即可绕过每日自主额度，N 形同虚设；身份是凭证带出来的，不能靠省略请求头给自己提权。会话头存在但查不到 run（已回收/伪造）也按 `held`。
 
 ### agent 工作台（desk / agenda / note / plan）
 
@@ -275,7 +277,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | POST | `/system/pulse?force=false` | 手动跑一轮盘中巡检（`force=true` 忽略「连续竞价时段」闸门，联调用） |
 | GET | `/system/schedule` | 采集调度状态（任务表 / 今日已跑 / 在跑 / 节律任务） |
 
-巡检每 `pulse_interval_seconds`（默认 300s）在连续竞价时段自动跑：**持仓止损止盈**（浮亏 ≤ -7% → `risk.stop_loss` P0，浮盈 ≥ +10% → `risk.take_profit` P1）、**涨停池** → `market.limit_up`、**炸板池** → `market.break_board`（P1）、**板块涨幅 ≥ 3%** → `market.sector_surge`（一轮最多 3 个，按主力净流入取前）。事件 `origin=rule` → 被唤醒会话 `access=held`（只能看+记+排）。同一天同一标的同一类异动只投一次（`dedupe_key=pulse:{type}:{date}:{code}`），P1/P2 同类事件在队列里自动合并成一条待认领唤醒，P0 不合并。
+巡检每 `pulse_interval_seconds`（默认 300s）在连续竞价时段自动跑：**持仓止损止盈**（浮亏 ≤ -7% → `risk.stop_loss` P0，浮盈 ≥ +10% → `risk.take_profit` P1）、**涨停池** → `market.limit_up`、**炸板池** → `market.break_board`（P1）、**板块涨幅 ≥ 3%** → `market.sector_surge`（一轮最多 3 个，按主力净流入取前）。事件 `origin=rule` → 被唤醒会话 `access=held`（连续竞价内可限量自主下单，受 mandate + 每日笔数；竞价与非交易时段不能下单）。同一天同一标的同一类异动只投一次（`dedupe_key=pulse:{type}:{date}:{code}`），P1/P2 同类事件在队列里自动合并成一条待认领唤醒，P0 不合并。
 
 ### 持仓/交易（trading，前端「我的→持仓」）
 
@@ -288,7 +290,7 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 | GET | `/portfolio/position` | 持仓列表 |
 | GET | `/portfolio/order?status=&date=` | 当日委托 |
 | GET | `/portfolio/trade?date=` | 当日成交 |
-| POST | `/order` | 下单（走风控前置：kill_switch → auto_level → 行情/资金 → 异常暂停 → 仓位/日亏损熔断 → mandate，返回已入队） |
+| POST | `/order` | 下单（走风控前置：kill_switch → held 时段闸 → auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → mandate，返回已入队） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
@@ -304,7 +306,9 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 | `risk.mandate.position` / `.gross` / `.daily_loss` / `.trades` | platform | 超出 agent 的 mandate |
 | `risk.breaker.daily_loss` | platform | 当日已熔断，只许平仓（`POST /risk/breakers/{id}/clear` 人工解除） |
 | `risk.breaker.anomaly_pause` | platform | 当日已异常暂停（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔），只许平仓，人工解除同一入口 |
-| `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）不得开仓 |
+| `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）在非交易时段下单（`detail.phase` 给当时时段） |
+| `risk.held_auction_forbidden` | platform | held 会话在集合竞价（09:15–09:25 / 14:57–15:00）下单——价格未定，不自主 |
+| `risk.held_order_quota_exceeded` | platform | held 会话今日自主下单已达 `agent.max_held_orders_per_day`（消息带「今日已用 N/M」，`detail` 给 `used/quota/day`） |
 | `risk.breaker.kill_switch` | platform | 全局紧急停止中，一切新委托暂停（503，撤单不受影响） |
 
 ### 大赛（competition，前端「大赛」栏）

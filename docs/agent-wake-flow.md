@@ -93,7 +93,8 @@ flowchart TD
   `priority, created_at` 排序，并用 `FOR UPDATE SKIP LOCKED` 让多个 listener 不抢同一条。
 - **`access`**：由 `origin` 决定（`backend/app/shared/events/domain/models.py:72` `access_for_origin`）。
   `human:` / `owner` / `chat:` 前缀 → `full`；其余（`rule` / `scheduler` / `market` / `risk` / `trading` / `agent:*`）→ `held`。
-  `held` 不是 prompt 里的一句劝告，`order_place` 会在风控前置被拒。
+  `held` 不是 prompt 里的一句劝告：连续竞价内可限量自主下单（受 mandate +
+  `agent.max_held_orders_per_day`），集合竞价与非交易时段 `order_place` 会在风控前置被拒。
 - **心跳**：listener 每 30s `POST /listener/heartbeat` 上报 `active_runs`，服务端只刷新这些 run 的
   `last_heartbeat_at`。CLI 退出了但回调丢了（`active_runs` 里没有该 run）也会在 90s 后被收。
 
@@ -320,7 +321,7 @@ flowchart LR
 - 现在：2026-11-23 10:05:12
 - 事件内容：`{'code': '600000', 'name': '示例股份', 'price': '12.34', 'change_pct': '0.1002', 'trade_date': '2026-11-23', 'board_count': 2}`
 
-**当次授权：held（只能看 + 记 + 排）**
+**当次授权：held（连续竞价内限量自主）**
 这次是平台自动触发的唤醒，你**不能开新仓**（`order_place` 会被风控拒）；可以下单的通道只有 owner 显式指令。持仓有风险时：写 note / 改 plan / 排 agenda，必要时调 `order_cancel` 撤掉未成交的旧单（撤单是止损，不是开仓）。
 
 ## 三、你能用什么工具
@@ -332,7 +333,7 @@ gap 不是 0**，不要自己估算补齐。
   `account_query` `position_query` `order_query` `trade_query` `desk_get`
 - 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
 - 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
-- 动作：`order_place`（本次 held，会被拒） `order_cancel` `watch_create` `watch_cancel`
+- 动作：`order_place`（本次 held：连续竞价内可下，超出时段或今日笔数上限会被拒） `order_cancel` `watch_create` `watch_cancel`
 
 ## 四、上次你留了什么
 

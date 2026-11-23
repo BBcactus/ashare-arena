@@ -14,7 +14,7 @@ from datetime import datetime, time
 from decimal import Decimal
 
 from app.core.config import Settings
-from app.shared.audit.records import AuditRecord
+from app.shared.audit.records import FULL_ACCESS, HELD_ACCESS, ORDER_ACCESS_KEY, AuditRecord
 from app.shared.kernel.errors import (
     Conflict,
     DataUnavailable,
@@ -42,6 +42,7 @@ from app.trading.application.breaker import active_breaker, trip_daily_loss
 from app.trading.application.events import order_event, rejected_event
 from app.trading.application.kill_switch import ensure_not_killed
 from app.trading.application.mandate import ensure_day_start_equity, limits_from_settings
+from app.trading.application.session_window import CODE_HELD_QUOTA_EXCEEDED, ensure_held_window
 from app.trading.domain.anomaly import CODE_ANOMALY_PAUSE
 from app.trading.domain.auto_level import check_auto_level
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER
@@ -79,6 +80,16 @@ class PlaceOrderCommand:
     account_id: int | None = None
     confirmed: bool = False        # L1 半自动档的显式确认
     auto_level: str | None = None  # 当次授权档位（api 从身份取）
+    # 当次会话授权（api 从 `X-Arena-Session` 回查）：held = 平台唤醒后自主，full = owner 指令。
+    # held 多两道闸：连续竞价时段（session_window）+ 每日自主笔数上限；full 不受 N 约束。
+    session_access: str = FULL_ACCESS
+    session_id: str | None = None
+    # agent 上的每日自主下单上限（`agent.max_held_orders_per_day`）；None 走 settings 兜底
+    held_order_quota: int | None = None
+
+
+def is_held(cmd: PlaceOrderCommand) -> bool:
+    return cmd.session_access.strip().lower() == HELD_ACCESS
 
 
 def parse_side(raw: str) -> Side:
@@ -206,6 +217,9 @@ async def place_order(
     now = now or now_cn()
     side = parse_side(cmd.side)
     code = normalize_code(cmd.code)
+    today = trade_date_of(now)
+    held = is_held(cmd)
+    access_value = HELD_ACCESS if held else FULL_ACCESS
     account = await resolve_account(
         repo, settings, principal_id, agent_id=cmd.agent_id, account_id=cmd.account_id
     )
@@ -232,6 +246,9 @@ async def place_order(
     try:
         # 全局紧急停止最优先：事故态下不看行情、不算额度，直接拒（撤单不经过这里）
         await ensure_not_killed(repo)
+        if held:
+            # 平台唤醒的会话：连续竞价之外一律不许自主下单（集合竞价价格未定）
+            ensure_held_window(now)
         check_auto_level(cmd.auto_level, side=cmd.side, confirmed=cmd.confirmed)
 
         if cmd.qty <= 0:
@@ -329,6 +346,32 @@ async def place_order(
                     detail={"qty": cmd.qty, "sellable": sellable},
                 )
 
+        # ---- 每日自主下单笔数（只数 held；owner 指令不受 N 约束） ----
+        # 位置在资金/持仓之后：先给「钱不够」这种具体理由，再谈额度。
+        # 口径见 TradingRepository.count_held_orders_since：成功入队的 held 委托，
+        # 未成交也算（它已占 mandate 额度、已冻结资金）。
+        if held:
+            # count-then-insert，必须和 mandate 笔数一样先锁账户
+            if not await repo.try_lock_account(account.id):
+                raise Conflict(
+                    "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
+                )
+            quota = (
+                cmd.held_order_quota
+                if cmd.held_order_quota is not None
+                else settings.default_max_held_orders_per_day
+            )
+            used = await repo.count_held_orders_since(
+                actor_id, combine_cn(today, time.min)
+            )
+            if used >= quota:
+                raise Forbidden(
+                    f"平台唤醒的自主下单已达今日上限（今日已用 {used}/{quota} 笔）；"
+                    "剩余交易需 owner 显式指令",
+                    code=CODE_HELD_QUOTA_EXCEEDED,
+                    detail={"used": used, "quota": quota, "day": today.isoformat()},
+                )
+
         # ---- mandate 前置风控（只拦买入；越权不是 bug 是特性） ----
         if side is Side.BUY:
             # 先锁账户：笔数是 count-then-insert，不加锁两笔并发会一起看到 4 笔都放行
@@ -337,7 +380,6 @@ async def place_order(
                     "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
                 )
             limits = mandate or limits_from_settings(settings)
-            today = trade_date_of(now)
             # 异常暂停（§五）：只看下单行为（金额/笔数），不依赖持仓估值，
             # 所以放在快照之前——账户被暂停时不该报「持仓估值缺失」这种误导性理由
             paused = await active_anomaly(repo, account.id, today)
@@ -489,6 +531,10 @@ async def place_order(
                 "qty": cmd.qty,
                 "est_fee": str(est_fee),
                 "frozen_cash": str(account.frozen_cash),
+                # 来源标记：held = 平台唤醒后自己下的（每日自主笔数按它统计，见
+                # shared.audit.store.count_held_orders）；full = owner 指令
+                ORDER_ACCESS_KEY: access_value,
+                "session_id": cmd.session_id,
             },
         )
         await repo.commit()
@@ -542,6 +588,8 @@ async def place_order(
                 "message": exc.message,
                 # 拒单分层：市场不接(market) / 券商不接(broker) / 平台不授权(platform)
                 "scope": scope_of(exc.code).value,
+                ORDER_ACCESS_KEY: access_value,
+                "session_id": cmd.session_id,
                 **(exc.detail or {}),
             },
         )

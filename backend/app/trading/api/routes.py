@@ -14,7 +14,6 @@ from app.shared.audit.store import record as audit_record
 from app.shared.events.domain.models import AccessLevel
 from app.shared.events.infrastructure.access import SESSION_HEADER, access_of_session
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Forbidden
 from app.trading.application import breaker as breaker_uc
 from app.trading.application import kill_switch as kill_switch_uc
 from app.trading.application import orders as order_uc
@@ -40,23 +39,26 @@ def _container(request: Request) -> TradingContainer:
     return request.app.state.trading
 
 
-async def _guard_session(request: Request) -> None:
-    """held 会话不得开新仓（`docs/agent-listener.md` §6 防自激硬约束）。
+async def _session_access(request: Request, identity: AgentIdentity) -> tuple[AccessLevel, str]:
+    """当次会话授权：`held` = 平台唤醒后自主，`full` = owner 指令（item 129）。
 
-    平台自动唤醒（event/schedule/agenda/风控告警）跑出来的 agent 只能「看 + 记 + 排」，
-    下单前置直接拒；owner 显式指令（full）放行，仍走风控 7 项检查。
+    判据分两段，顺序不能反：
+
+    1. **有 `X-Arena-Session`**：按会话回查到的 run 授权（`human:*`/owner 来源 = full，
+       平台事件 = held）。查不到按 held——宁可收紧。
+    2. **没有会话头**：只有 **owner 身份**（用户 JWT，或本地 dev 无凭证兜底）按 full 走；
+       **agent 的 apikey 一律 held**。这条是 fail-closed 的关键：此前没有会话头即 full，
+       agent 拿 apikey 直连 REST（绕开 MCP 的会话头注入）就能无限下单，每日自主额度
+       形同虚设。身份是凭证带出来的，不是请求头自愿声明的，所以不能靠省略头提升权限。
+
+    时段与额度不在这里判——那是用例层的事（`trading.application.session_window` +
+    `orders.place_order`），保证 MCP/REST 两条入口同一套规则。
     """
     session_id = request.headers.get(SESSION_HEADER, "").strip()
     if not session_id:
-        return
+        return (AccessLevel.FULL if identity.is_owner else AccessLevel.HELD), ""
     access = await access_of_session(session_id)
-    if access is AccessLevel.HELD:
-        raise Forbidden(
-            "平台自动唤醒（access=held）不能自主开仓；持仓调整请等 owner 显式指令，"
-            "风控告警下只能撤单",
-            code="risk.held_session_forbidden",
-            detail={"session_id": session_id},
-        )
+    return (access or AccessLevel.HELD), session_id
 
 
 class PlaceOrderBody(BaseModel):
@@ -192,7 +194,7 @@ async def get_order(request: Request, order_id: int, identity: AgentIdentityDep)
 
 @router.post("/order")
 async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIdentityDep):
-    await _guard_session(request)
+    access, session_id = await _session_access(request, identity)
     container = _container(request)
     cmd = order_uc.PlaceOrderCommand(
         code=body.code,
@@ -205,6 +207,9 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
         account_id=body.account_id,
         confirmed=body.confirmed,
         auto_level=identity.agent.auto_level,
+        session_access=access.value,
+        session_id=session_id or None,
+        held_order_quota=identity.agent.max_held_orders_per_day,
     )
     async with container.repo_scope() as repo:
         result = await order_uc.place_order(

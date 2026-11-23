@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-24
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -84,12 +84,12 @@ sequenceDiagram
     LIS->>CLI: 无头启动，stdin 注入 prompt
     Note right of CLI: prompt = 四段 + notes + 权限声明
 
-    Note over CLI,PLT: ③ agent 运行——看 → 记 → 排
+    Note over CLI,PLT: ③ agent 运行——看 → 记 → 排(→ 限量下单)
     CLI->>PLT: 调 MCP 工具(读行情 / 写笔记 / 排计划)
-    PLT->>PLT: 风控前置(access=held 拒下单)
+    PLT->>PLT: 风控前置(access=held: 仅连续竞价 + 每日 N 笔内可下单)
     PLT-->>CLI: 返回 {fact,gap,evidence,as_of}
 
-    alt 下单(仅 owner full 授权)
+    alt 下单(held 限量自主 / owner full 不限笔数)
         CLI->>PLT: order.place
         PLT->>PLT: 风控前置 7 项检查
         PLT-->>CLI: 已入队 / 拒单(带原因)
@@ -132,13 +132,14 @@ sequenceDiagram
 
 | 唤醒来源 | 权限级别 | 能做什么 |
 |---|---|---|
-| owner 显式指令 | **full** | 按 mandate 全权（可下单，仍受风控前置拦截） |
-| 平台自动事件（pulse/plan 失效/agenda 到期） | **held** | 只能「看 + 记 + 排」（读数据、写 note/plan/watch/agenda），**不能下单** |
-| 风控告警 / 计划失效 | **held** | 同上，但可调用 `order.cancel`（撤单是止损，不是开新仓） |
+| owner 显式指令 | **full** | 按 mandate 全权（可下单，仍受风控前置拦截；**不受**每日自主笔数限制） |
+| 平台自动事件（pulse/plan 失效/agenda 到期） | **held** | 看 + 记 + 排，**连续竞价内可限量自主下单**（受 mandate 三档 + `agent.max_held_orders_per_day`，默认 10 笔/日）；集合竞价与非交易时段下单被拒 |
+| 风控告警 / 计划失效 | **held** | 同上（此时最该做的是 `order.cancel` 撤单降风险），撤单任何时段都不受限 |
 
-- `auto_level`（L0 只建议 / L1 只读 / L2 可写）是 agent 的**常设授权**；唤醒来源是**当次授权**。两者取交集：`held` 来源下即使 L2 也不下单。
-- 落库字段：session 记录 `origin`（owner/event/schedule/agenda）+ `access`（full/held），审计可追。
-- **这条是防自激、防失控的硬约束**：平台自动触发的唤醒永远不能自主开仓，只有 owner 显式说「去交易」或 mandate 明确授权的自动策略（且 autoexec_enabled 开）才放行。
+- `auto_level`（L0 只建议 / L1 只读 / L2 可写）是 agent 的**常设授权**；唤醒来源是**当次授权**。两者取交集：`held` 来源下即使 L2 也仍受时段 + 每日笔数闸。
+- 落库字段：session 记录 `origin`（owner/event/schedule/agenda）+ `access`（full/held），下单审计 `detail.access`/`detail.session_id` 与之对应，审计可追。
+- **没有会话头不等于 full**：REST 下单的判据是「凭证 + 会话头」，不是「有没有带头」。用户 JWT / 本地 dev → `full`；**agent 的 apikey 一律 `held`**（省掉 `X-Arena-Session` 不能给自己提权）。listener 唤起 CLI 时注入 `ARENA_SESSION`，MCP 会把它转成请求头，所以正常唤醒路径不受影响；受影响的是绕开 listener 用 apikey 直连 REST 的脚本——那本来就该走 held 规则。
+- **这条是防自激、防失控的硬约束**：平台自动触发的唤醒只能「限量自主」——额度（N）+ 时段（只连续竞价）+ mandate 三档，三道都不通过就拒；owner 显式说「去交易」才不受 N 限制（仍受 mandate）。边界表见 `risk-control.md` §五·补二。
 
 ## 7. 限流与隔离
 
@@ -184,7 +185,7 @@ sequenceDiagram
 |---|---|
 | `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{apikey 哈希}.lock`，与启动目录无关**（锁跟着 `--workdir` 走的话，换个目录启动的两个 listener 不互斥，同一 agent 会被双跑） |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
-| `prompt.py` | 四段 prompt（你是谁 / 什么情况 / 有什么工具 / 上次留了什么）+ owner 持久指令 + 收尾规则；`access=held` 时第 2、3 段直接写明「不能开新仓」 |
+| `prompt.py` | 四段 prompt（你是谁 / 什么情况 / 有什么工具 / 上次留了什么）+ owner 持久指令 + 收尾规则；`access=held` 时第 2、3 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」 |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
 | `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id 3 --api-key-file ~/.arena-runs/agent-3/api-key --workdir ~/.arena-runs/agent-3` |
 
@@ -194,7 +195,7 @@ sequenceDiagram
 
 - 认领时服务端按**事件 origin** 定 `access` 落 `run_record`（`human:*` / `owner` → `full`，其余 → `held`），`ClaimWakes` 内完成，规则在 `shared/events/domain/models.py:access_for_origin`；
 - Listener 把 `ARENA_SESSION={session_id}` 注入 CLI 环境，MCP 进程透传成 `X-Arena-Session` 请求头；
-- 后端 `trading` 下单前置（`app/shared/events/infrastructure/access.py:access_of_session`）回查该会话的 `access`，`held` 直接 `403 risk.held_session_forbidden`；**撤单不拦**（风控告警下的止损手段）。
+- 后端 `trading` 下单前置（`app/shared/events/infrastructure/access.py:access_of_session`）回查该会话的 `access`：`held` 仅在连续竞价（09:30–11:30 / 13:00–14:57）内可下单，且受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数约束；集合竞价 `403 risk.held_auction_forbidden`、非交易时段 `403 risk.held_session_forbidden`、超额度 `403 risk.held_order_quota_exceeded`；**撤单任何时候都不拦**（风控告警下的止损手段）。
 
 **与本文档仍有差距**（后续补）：
 

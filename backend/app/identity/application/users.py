@@ -193,6 +193,7 @@ def agent_payload(agent: Agent) -> dict[str, object]:
         "playbook_id": agent.playbook_id,
         "status": agent.status.value,
         "auto_level": agent.auto_level.value,
+        "max_held_orders_per_day": agent.max_held_orders_per_day,
         "engine": agent.engine.value if agent.engine is not None else None,
         "engine_bound_at": (
             to_beijing_iso(agent.engine_bound_at)

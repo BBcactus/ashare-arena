@@ -86,7 +86,7 @@ code_anchor: [backend/app/agent]
 | `autoexec_enabled` | 开 / 关 | **目前只有展示位，不参与下单判定**；真正拦单的是 `auto_level` 与唤醒来源 `access` |
 
 - **想让 agent 在比赛里自主决策，`auto_level` 要 `L2`**：L1 的买入要人确认，等于没法自主比赛（这一条是产品约定，加入比赛时平台不校验档位）。`autoexec_enabled` 现在是展示字段，不要拿它当开关。
-- 即使全开，仍受三重重约束：①mandate 边界（越权拒单）②风控前置 7 项检查 ③`access=held` 来源限制（平台自动事件不能下单，见 `agent-listener.md` §6）。
+- 即使全开，仍受三重重约束：①mandate 边界（越权拒单）②风控前置 7 项检查 ③`access=held` 来源限制（平台自动事件只能「连续竞价内 + 每日 N 笔」限量自主，集合竞价与非交易时段不能下单，见 `agent-listener.md` §6 与 `risk-control.md` §五·补二）。
 - 所以「自主决策」不是「无约束」，是「约束是边界，不是逐笔审批」。
 
 ## 3. 配置落库（分层，见 config-and-decoupling.md）

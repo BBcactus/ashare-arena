@@ -188,6 +188,15 @@ class TradingRepository(Protocol):
         """
         ...
 
+    async def count_held_orders_since(self, actor_id: str, since: datetime) -> int:
+        """统计某 agent `[since, ∞)` 内「平台唤醒自主下单」的已入队笔数（每日自主笔数闸）。
+
+        `actor_id` 与下单审计 `actor_id` 同一口径（agent 下单记 `str(agent_id)`）。
+        计数器口径见 `shared.audit.store.count_held_orders`：数的是 `place_order` 成功审计，
+        不是 `oms_order`（订单表没有 origin/access 列）。
+        """
+        ...
+
     # 熔断（事故态，账户 × 交易日 × 种类唯一）
     async def add_breaker(self, breaker: Breaker) -> Breaker:
         """置位一条熔断；同账户同日同类已存在时返回既有记录（幂等）。"""

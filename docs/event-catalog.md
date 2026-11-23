@@ -23,7 +23,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 - dedupe_key 保证同一事实只发一次（幂等）。
 - origin 决定回灌防护：`agent:{id}` 事件 60 秒内不回灌同 agent（防自激，见 `security.md`）。
 - **合并**：P1/P2 同类事件，若该 agent 已有一条同类型的未认领唤醒，则只落事件不再入队（`has_pending_wake`）；P0 永不合并。agent 醒来读事件流即可看到这一批全部事件。
-- **生产者**：`market.*` / `risk.*` 的事实判定由盘中巡检（`app/system/domain/pulse_rules.py`，`POST /system/pulse`）产出，`origin=rule`；被它唤醒的会话 `access=held`（只看+记+排，不能开仓）。
+- **生产者**：`market.*` / `risk.*` 的事实判定由盘中巡检（`app/system/domain/pulse_rules.py`，`POST /system/pulse`）产出，`origin=rule`；被它唤醒的会话 `access=held`（连续竞价内可限量自主下单，受 mandate + 每日笔数；集合竞价与非交易时段不能下单）。
 - **watch 事件**：`market.watch_hit` 由 watch 评估器（`app/agent/application/watch_evaluator.py`，`main.py` 的 `watch-evaluate` 周期任务，默认 30s）产出，`origin=rule`。只评估 `source=agent` 的观察池（`source=user` 是用户自己的自选，不构成 agent 的判断承诺），判定条件是客观的 `price >= limit_up` / `price <= limit_down`——`watch_item` 目前没有 `conditions[]/on_trigger/expires_at` 字段，评估器不发明阈值（缺口见 `roadmap.md` §三 #1）。payload 带 `target_agent_id`，只唤醒该 watch 的 owner；同一 agent + 同一代码 + 同一方向每天只投一次；只在连续竞价时段评估，行情 `as_of` 超过 300 秒视为过期（记 `gap`，不判定）。
 - **紧急停止**：`system.kill_switch` 由人工翻转开关时投出（置位与解除各一条，`origin=human:{actor}`，dedupe `kill:{ts}` 保证同一时刻只投一次），载荷 `{enabled, by, reason, hint}`。重复点同一个方向不投（`changed=false`）。
 - **投递收敛（账户隔离）**：`trading.*` / `risk.*` 事件的 `payload` 带 `account_id` 时，只投给**绑定了该账户**的 agent（`AccountAudiencePort.agents_for_account`，只算状态为 `active` 的 agent、且绑定未被撤销）；账户没绑 agent 或查不到 → 事件只落 `event` 表，不入任何唤醒队列。**没带 `account_id` 或不是数字 → 回落广播**（保守退化，不静默丢唤醒）。`market.*` / `system.*` 不受此约束。细则见 `agent-bridge.md` §4。

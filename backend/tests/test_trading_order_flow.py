@@ -168,6 +168,21 @@ class FakeRepo:
             and (until is None or o.submitted_at < until)
         )
 
+    async def count_held_orders_since(self, actor_id: str, since) -> int:
+        """口径同 shared.audit.store：数 place_order 成功审计里 detail.access=held 的行。
+
+        假仓储不记 `created_at`（AuditRecord 没有这个字段，真实行由 DB 默认值给），
+        所以这里忽略 `since`——测试里所有委托都在同一天，跨日边界由 SQL 层负责。
+        """
+        return sum(
+            1
+            for a in self.audits
+            if a.action == "place_order"
+            and a.result == "success"
+            and a.actor_id == actor_id
+            and (a.detail or {}).get("access") == "held"
+        )
+
     async def add_breaker(self, breaker):
         existing = await self.get_breaker(breaker.account_id, breaker.day, breaker.kind)
         if existing is not None:
