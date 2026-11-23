@@ -384,6 +384,7 @@ class UpdateAgentProfile:
         max_gross_pct: float | None = None,
         max_daily_loss_pct: float | None = None,
         max_trades_per_day: int | None = None,
+        max_held_orders_per_day: int | None = None,
         autoexec_enabled: bool | None = None,
     ) -> AgentProfileUpdate:
         agent = await self.repo.get_agent(agent_id)
@@ -391,6 +392,14 @@ class UpdateAgentProfile:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         if name is not None and not name.strip():
             raise InvalidArgument("agent name 必填")
+        if max_held_orders_per_day is not None and not 1 <= max_held_orders_per_day <= 50:
+            # 接口层已用 ge/le 挡过一遍；用例层再挡，是因为 MCP / 内部任务也可能走到这里，
+            # 而这条路一旦放进 0 或负数，held 闸（used >= quota）当天会变成「一律拒单」。
+            raise InvalidArgument(
+                "max_held_orders_per_day 必须是 1..50 的整数（要禁止自主下单请关 autoexec_enabled）",
+                code="agent.held_quota_invalid",
+                detail={"max_held_orders_per_day": max_held_orders_per_day},
+            )
         if playbook_id is not _UNSET and playbook_id is not None:
             exists = self.catalog is not None and await self.catalog.playbook_exists(
                 int(playbook_id)  # type: ignore[arg-type]
@@ -437,6 +446,7 @@ class UpdateAgentProfile:
             and role is None
             and mandate is None
             and autoexec_enabled is None
+            and max_held_orders_per_day is None
             and playbook_id is _UNSET
             and additional is None
         ):
@@ -447,6 +457,7 @@ class UpdateAgentProfile:
             role=role,
             mandate=mandate,
             autoexec_enabled=autoexec_enabled,
+            max_held_orders_per_day=max_held_orders_per_day,
             **(
                 {
                     "playbook_id": playbook_id,

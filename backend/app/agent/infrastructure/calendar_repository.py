@@ -25,6 +25,7 @@ from app.agent.domain.calendar import (
     CalendarEntryKind,
     DayStats,
     EquityPoint,
+    agenda_entry_kind,
 )
 from app.agent.infrastructure.models import AgendaItem, Note, Plan
 from app.identity.infrastructure.models import Agent as AgentRow
@@ -143,11 +144,12 @@ class SqlCalendarRepository:
                 )
             )
         ).all():
-            # 议程 vs 唤醒只认 `;schedule=` 后缀（和 `_agenda` 同一判定）
-            bump(
-                row.due_at,
-                "agenda" if scheduled_event_type(str(row.created_by)) is None else "wakes",
-            )
+            kind = agenda_entry_kind(str(row.created_by))
+            if kind is CalendarEntryKind.OWNER_AGENDA:
+                # owner 自己留的事项不进 agent 的产出统计（`agenda` 数的是 agent 自排的
+                # 议程）。它照样在 `entries[]` 里，只是不冒充「agent 今天干了什么」。
+                continue
+            bump(row.due_at, "wakes" if kind is CalendarEntryKind.WAKE else "agenda")
 
         return {day: DayStats(**counts) for day, counts in counters.items()}
 
@@ -197,6 +199,7 @@ class SqlCalendarRepository:
                     AgendaItem.due_at,
                     AgendaItem.status,
                     AgendaItem.created_by,
+                    AgendaItem.body,
                 ).where(
                     AgendaItem.agent_id.in_(agent_ids),
                     AgendaItem.due_at >= start,
@@ -207,26 +210,24 @@ class SqlCalendarRepository:
         entries: list[CalendarEntry] = []
         for row in rows:
             created_by = str(row.created_by)
-            # 普通议程的 created_by 也是 `agent:{id}`（wake.py 自己排的），按前缀判会把
-            # 15 条议程里的 13 条误标成唤醒。认 `;schedule=` 后缀，不认前缀（proposal §2.6）。
+            kind = agenda_entry_kind(created_by)
             event_type = scheduled_event_type(created_by)
-            is_scheduled_wake = event_type is not None
             entries.append(
                 CalendarEntry(
-                    kind=(
-                        CalendarEntryKind.WAKE if is_scheduled_wake else CalendarEntryKind.AGENDA
-                    ),
+                    kind=kind,
                     entry_id=f"agenda:{row.id}",
                     agent_id=int(row.agent_id),
                     agent_name=names.get(int(row.agent_id), ""),
                     title=(
-                        render_event(event_type or "", {})[0]
+                        render_event(event_type, {})[0]
                         if event_type is not None
                         else str(row.question)
                     ),
                     at=row.due_at,
                     status=str(row.status),
                     source="agenda_item",
+                    created_by=created_by,
+                    body=row.body,
                 )
             )
         return entries

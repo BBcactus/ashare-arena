@@ -60,6 +60,7 @@ class FakeAgentRepo:
         due_at: datetime,
         priority: int = 2,
         created_by: str = "agent",
+        body: str | None = None,
     ) -> AgendaItem:
         item = AgendaItem(
             id=self._id(),
@@ -71,9 +72,25 @@ class FakeAgentRepo:
             status=AgendaStatus.PENDING,
             created_by=created_by,
             created_at=NOW,
+            body=body,
         )
         self.agenda[item.id] = item
         return item
+
+    async def get_agenda(self, agenda_id: int) -> AgendaItem | None:
+        return self.agenda.get(agenda_id)
+
+    async def list_agenda(
+        self,
+        *,
+        agent_id: int,
+        status: AgendaStatus | str | None = None,
+        limit: int = 50,
+    ) -> list[AgendaItem]:
+        rows = [item for item in self.agenda.values() if item.agent_id == agent_id]
+        if status is not None:
+            rows = [item for item in rows if item.status.value == str(status)]
+        return rows[:limit]
 
     async def count_pending_agenda(self, agent_id: int) -> int:
         return sum(
@@ -108,7 +125,11 @@ class FakeAgentRepo:
             created_by=item.created_by,
             result_note_id=item.result_note_id if result_note_id is None else result_note_id,
             created_at=item.created_at,
+            body=item.body,
         )
+
+    async def delete_agenda(self, agenda_id: int) -> None:
+        self.agenda.pop(agenda_id, None)
 
     async def commit(self) -> None:
         self.commits += 1

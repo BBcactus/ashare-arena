@@ -44,12 +44,18 @@ async def _session_access(request: Request, identity: AgentIdentity) -> tuple[Ac
 
     判据分两段，顺序不能反：
 
-    1. **有 `X-Arena-Session`**：按会话回查到的 run 授权（`human:*`/owner 来源 = full，
-       平台事件 = held）。查不到按 held——宁可收紧。
-    2. **没有会话头**：只有 **owner 身份**（用户 JWT，或本地 dev 无凭证兜底）按 full 走；
-       **agent 的 apikey 一律 held**。这条是 fail-closed 的关键：此前没有会话头即 full，
-       agent 拿 apikey 直连 REST（绕开 MCP 的会话头注入）就能无限下单，每日自主额度
-       形同虚设。身份是凭证带出来的，不是请求头自愿声明的，所以不能靠省略头提升权限。
+    1. **会话头属实**：按会话回查到的 run 授权（`human:*`/owner 来源 = full，平台事件 =
+       held）。「属实」= 这条 run 属于**当前 agent** 且**还在跑**（item 138）：会话号是
+       `wake:{id}` 可枚举，光凭「查得到」就授 full 等于把别人的 owner 指令借来用，
+       `shared.events.infrastructure.access` 里说明了具体怎么被绕。
+    2. **会话头不作数**（没带 / 查不到 / 不是这个 agent 的 / run 已收尾）：只有
+       **owner 身份**（用户 JWT，或本地 dev 无凭证兜底）按 full 走；**agent 的 apikey
+       一律 held**。这条是 fail-closed 的关键：此前没有会话头即 full，agent 拿 apikey
+       直连 REST（绕开 MCP 的会话头注入）就能无限下单，每日自主额度形同虚设。身份是
+       凭证带出来的，不是请求头自愿声明的，所以不能靠省略头提升权限。
+
+    越权/伪造不 403 而是降级成 held：宁可收紧也不打死正常调用；真要拒单，后面的
+    风控前置会给出带 `code` 的明确理由（`risk.held_*`）。
 
     时段与额度不在这里判——那是用例层的事（`trading.application.session_window` +
     `orders.place_order`），保证 MCP/REST 两条入口同一套规则。
@@ -57,8 +63,10 @@ async def _session_access(request: Request, identity: AgentIdentity) -> tuple[Ac
     session_id = request.headers.get(SESSION_HEADER, "").strip()
     if not session_id:
         return (AccessLevel.FULL if identity.is_owner else AccessLevel.HELD), ""
-    access = await access_of_session(session_id)
-    return (access or AccessLevel.HELD), session_id
+    access = await access_of_session(session_id, agent_id=identity.agent.id)
+    if access is None:
+        return (AccessLevel.FULL if identity.is_owner else AccessLevel.HELD), session_id
+    return access, session_id
 
 
 class PlaceOrderBody(BaseModel):

@@ -88,6 +88,8 @@ class AgendaItem:
     created_by: str
     result_note_id: int | None = None
     created_at: datetime | None = None
+    #: owner 在日历上留的正文（agent 自排的议程没有正文，恒 None）；到点随唤醒 payload 带给 agent
+    body: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -7,16 +7,26 @@
 
     agent:7                             普通议程 → 到点发 agent.agenda_due
     agent:7;schedule=schedule.reflect   盘后时点 → 到点发 schedule.reflect
+    owner:2                             owner 在日历上留的事 → 到点发 agent.agenda_due
+    owner:2;nowake                     同上，但到点只落 done、不叫醒（`wake=false`）
 
 解析只认 `;schedule=` 这一段，没有它就是普通议程，行为与改造前完全一致。为什么不用
 `kind`：`kind` 是 `AgendaKind` 枚举（PLAN/RISK/REVIEW/RESEARCH/OPPORTUNITY），仓储层
 `AgendaKind(row.kind)` 强转，塞事件名会 ValueError；`question` 是给人看的，塞机器字段
 会出现在 agent 的提示词里。
+
+owner 来源（item 127）：`owner:{user_id}` 让「人在日历上留的事」与 agent 自己排的议程
+在同一张表里共存，但读侧（日历 `kind=owner_agenda`）、写权限（只有留的人能删）都能按
+前缀区分。`;nowake` 是**尾巴**标记，追加规则固定为「先 ;schedule=/;nowake 后缀，再没有别的」。
 """
 from __future__ import annotations
 
 #: created_by 里「到点该发哪个 schedule 事件」的分隔标记
 SCHEDULE_MARK = ";schedule="
+#: owner 留的事项来源前缀（`owner:{user_id}`）
+OWNER_PREFIX = "owner:"
+#: owner 关掉唤醒时的尾标记：到点只置 done，不投 `agent.agenda_due`
+NOWAKE_MARK = ";nowake"
 
 
 def agent_origin(agent_id: int) -> str:
@@ -27,6 +37,30 @@ def agent_origin(agent_id: int) -> str:
 def schedule_origin(agent_id: int, event_type: str) -> str:
     """声明了盘后时点的议程来源写法。"""
     return f"{agent_origin(agent_id)}{SCHEDULE_MARK}{event_type}"
+
+
+def owner_origin(user_id: int, *, wake: bool = True) -> str:
+    """owner 在日历上留的事项：`wake=False` 时多带 `;nowake` 尾巴。"""
+    origin = f"{OWNER_PREFIX}{user_id}"
+    return origin if wake else f"{origin}{NOWAKE_MARK}"
+
+
+def is_owner_origin(created_by: str) -> bool:
+    """这条议程是人（owner）在日历上留的，不是 agent 自己排的。"""
+    return created_by.startswith(OWNER_PREFIX)
+
+
+def owner_user_id(created_by: str) -> int | None:
+    """`owner:2` / `owner:2;nowake` → 2；不是 owner 来源返回 `None`。"""
+    if not is_owner_origin(created_by):
+        return None
+    head = created_by.partition(";")[0][len(OWNER_PREFIX) :]
+    return int(head) if head.isdigit() else None
+
+
+def is_wake_muted(created_by: str) -> bool:
+    """到点是否**不**该叫醒 agent（`wake=false` 的 owner 事项）。"""
+    return created_by.endswith(NOWAKE_MARK)
 
 
 def scheduled_event_type(created_by: str) -> str | None:

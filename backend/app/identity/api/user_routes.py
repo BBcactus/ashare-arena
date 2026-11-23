@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import contextlib
-from datetime import time
+from datetime import datetime, time
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request
@@ -20,7 +20,12 @@ from app.agent.application.feed import (
     ListAgentNotes,
 )
 from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
-from app.agent.application.workspace import CloseAgenda, WriteNote
+from app.agent.application.workspace import (
+    AddOwnerAgenda,
+    CloseAgenda,
+    DeleteOwnerAgenda,
+    WriteNote,
+)
 from app.agent.domain.models import AgendaStatus
 from app.agent.infrastructure.feed_repository import (
     SqlAgentActionRepository,
@@ -438,9 +443,86 @@ async def done_my_agenda(
     return api_ok(fact)
 
 
+class OwnerCalendarEntryBody(BaseModel):
+    """owner 在日历上给 agent 留一件事（item 127）。
+
+    `due_at` 必须带时区（+08:00 或 UTC），且必须晚于现在、最远 30 天——校验在用例里
+    （`AddOwnerAgenda`），这里只做长度与形状的守门。`wake=true` 时到点由既有调度器投
+    `agent.agenda_due` 真实叫醒它；`false` 只留一条当天可见的提醒。
+    """
+
+    title: str = Field(..., min_length=1, max_length=40)
+    body: str | None = Field(None, max_length=2000)
+    due_at: datetime
+    wake: bool = True
+
+
+@router.post("/my/agents/{agent_id}/calendar/entries")
+async def create_my_agent_calendar_entry(
+    user: UserDep, agent_id: int, body: OwnerCalendarEntryBody
+):
+    """给自己名下 agent 留一件事：落 `agenda_item`（`created_by=owner:{user_id}`）。
+
+    幂等：同一 owner / 同一 agent / 同一 `due_at` / 同一 title 重复提交命中已有未结
+    事项，返回 `created=false`，不会变成两次唤醒（前端重试、双击都安全）。
+    """
+    async with session_scope() as session:
+        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        fact = await AddOwnerAgenda(SqlAgentRepository(session)).execute(
+            agent_id=agent_id,
+            owner_user_id=user.user.id,
+            title=body.title,
+            body=body.body,
+            due_at=body.due_at,
+            wake=body.wake,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
+                action="calendar.entry_create",
+                subject_type="agenda",
+                subject_id=str(fact["agenda_id"]),
+                result="success",
+                detail={
+                    "agent_id": agent_id,
+                    "due_at": fact["due_at"],
+                    "wake": fact["wake"],
+                    "created": fact["created"],
+                },
+            ),
+        )
+        await session.commit()
+    return api_ok(fact)
+
+
+@router.delete("/my/agents/{agent_id}/calendar/entries/{agenda_id}")
+async def delete_my_agent_calendar_entry(user: UserDep, agent_id: int, agenda_id: int):
+    """撤掉自己留的事项。agent 自己写的议程不归 owner 删（403），别人的 agent 404。"""
+    async with session_scope() as session:
+        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        fact = await DeleteOwnerAgenda(SqlAgentRepository(session)).execute(
+            agent_id=agent_id, owner_user_id=user.user.id, agenda_id=agenda_id
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
+                action="calendar.entry_delete",
+                subject_type="agenda",
+                subject_id=str(agenda_id),
+                result="success",
+                detail={"agent_id": agent_id, "title": fact["title"]},
+            ),
+        )
+        await session.commit()
+    return api_ok(fact)
+
+
 class SetMyAgentStatusBody(BaseModel):
     """启停用：只允许 active ↔ paused（彻底停用走删除接口）。"""
-
     status: str = Field(..., pattern="^(active|paused)$")
 
 
@@ -488,6 +570,13 @@ class UpdateMyAgentBody(BaseModel):
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
     max_trades_per_day: int | None = Field(None, ge=0)
+    # 平台唤醒（held）会话每日自主下单上限（item 129 的闸，item 138 补的入口）。
+    # 口径：当天 held **成功受理**（已入队，含未成交）的笔数，撤单不计、拒单不计。
+    # 范围 1..50：0 不再是入口——「完全不许自主下单」由下面的 autoexec_enabled=false 表达，
+    # 两个开关说同一件事会让人分不清该关哪个（建 agent 时仍允许 0，兼容老调用）。
+    max_held_orders_per_day: int | None = Field(
+        None, ge=1, le=50, description="held 会话每日自主下单上限（1..50 笔，撤单不计）"
+    )
     # 自动执行总开关（item 136）：false 时平台唤醒（held）不再代 agent 下单；
     # owner 直接指令仍可执行。撤单永远放行。
     autoexec_enabled: bool | None = None
@@ -522,6 +611,13 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
             detail["autoexec_enabled"] = {
                 "before": before.autoexec_enabled,
                 "after": agent.autoexec_enabled,
+            }
+        if "max_held_orders_per_day" in changes:
+            # 谁（actor_id=username）什么时候（审计 created_at）把 N 从几改成几——配额是
+            # 限权字段，改小可能导致 agent 当天「突然不能下单」，事后要能追到是人改的。
+            detail["max_held_orders_per_day"] = {
+                "before": before.max_held_orders_per_day,
+                "after": agent.max_held_orders_per_day,
             }
         if "role" in changes or "playbook_id" in changes:
             preset = await ApplyRolePresetSubscriptions(

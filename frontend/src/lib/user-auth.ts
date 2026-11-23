@@ -478,6 +478,8 @@ export interface UpdateMyAgentInput {
   max_trades_per_day?: number;
   /** 自动执行总开关；省略 = 不改 */
   autoexec_enabled?: boolean;
+  /** held 会话每日自主下单上限（1..50 笔，撤单不计）；省略 = 不改 */
+  max_held_orders_per_day?: number;
 }
 
 /** 局部改：只传要改的字段，mandate 未传项沿用原值。 */
