@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
-from datetime import time
+from datetime import time, timedelta
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from app.agent.api.admin_agent_routes import router as admin_agent_router
 from app.agent.api.listener_routes import router as listener_router
@@ -244,6 +245,20 @@ async def lifespan(app: FastAPI):
     app.state.scheduler = scheduler
     logger.info("marketdata container started")
 
+    # 历史数据只检测不回补：1700 万行全量采集会让启动看起来卡死，交给运维显式跑脚本
+    try:
+        async with session_scope() as session:
+            has_kline = (
+                await session.execute(text("select exists(select 1 from kline_daily)"))
+            ).scalar()
+        if not has_kline:
+            logger.warning(
+                "kline_daily 为空，请先运行 python -m scripts.bootstrap_history"
+                "（见 docs/data-bootstrap.md）"
+            )
+    except Exception as exc:  # noqa: BLE001 - 检测失败不该挡住启动
+        logger.warning("kline_daily 空表检测失败：%s", exc)
+
     trading = TradingContainer.build(
         settings,
         marketdata,
@@ -365,6 +380,17 @@ async def lifespan(app: FastAPI):
             return (await expire_open_orders(repo, settings)).to_dict()
 
     scheduler.add_daily_job("order-expiry", time(15, 5), _expire_orders)
+
+    # 个股日线：15:10 补当日（排在 15:05 的废单/涨停池之后，避免抢写；只补缺不覆盖）
+    async def _collect_daily_kline() -> dict:
+        day = now_cn().date()
+        return (
+            await marketdata.collect_daily_kline.execute(
+                beg=day - timedelta(days=10), end=day
+            )
+        ).to_payload()
+
+    scheduler.add_daily_job("kline-daily", time(15, 10), _collect_daily_kline)
 
     # 爆仓巡检：收盘后按榜单同一口径标出局并发 contest.eliminated（不强平、不禁单）
     async def _scan_contest_busts() -> dict:

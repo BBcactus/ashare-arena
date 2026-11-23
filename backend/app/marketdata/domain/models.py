@@ -203,6 +203,42 @@ class Kline:
 
 
 @dataclass(frozen=True, slots=True)
+class DailyBar:
+    """单日 K 线（主列口径 = 不复权原价，供 `kline_daily` 回补/增量）。
+
+    与 `Kline` 的区别：这里是「只补缺」的写入单位，只要主列 + 涨跌幅，
+    不带前/后复权派生列；`change_pct` 是**比例**（1.59% → 0.0159），
+    与全库一致，见 `docs/data-bootstrap.md`。
+    """
+
+    code: str
+    trade_date: date
+    open: PRICE
+    high: PRICE
+    low: PRICE
+    close: PRICE
+    volume: int
+    amount: AMOUNT | None
+    change_pct: RATIO | None
+    as_of: datetime
+    ingested_at: datetime
+    source: str = "eastmoney"
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "trade_date": self.trade_date.isoformat(),
+            "open": str(self.open),
+            "high": str(self.high),
+            "low": str(self.low),
+            "close": str(self.close),
+            "volume": self.volume,
+            "amount": str(self.amount) if self.amount is not None else None,
+            "change_pct": None if self.change_pct is None else str(self.change_pct),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ZtStock:
     """涨停池个股。盘前=昨日最终；盘中=截至当前（可炸板）；15:05 后=当日最终。"""
 

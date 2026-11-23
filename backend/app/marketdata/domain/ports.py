@@ -11,6 +11,7 @@ from typing import Protocol, runtime_checkable
 
 from app.marketdata.domain.models import (
     AuctionTick,
+    DailyBar,
     Depth,
     DragonTiger,
     DtStock,
@@ -104,6 +105,15 @@ class KlinePort(Protocol):
     async def get_index_kline_all(
         self, index: str, *, adjust: str = "none"
     ) -> list[Kline]: ...
+
+
+@runtime_checkable
+class DailyKlinePort(Protocol):
+    """个股日线区间拉取（回补/增量采集用，主列口径 = 不复权原价）。"""
+
+    async def get_daily_kline(
+        self, code: str, beg: date, end: date
+    ) -> Sequence[DailyBar]: ...
 
 
 @runtime_checkable

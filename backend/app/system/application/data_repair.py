@@ -265,6 +265,14 @@ class RepairDataHealth:
                     ).execute(day)
             return f"已重算 {len(days)} 个交易日的候选池"
 
+        if plan.kind == "kline":
+            if not plan.run_dates:
+                return "无需回补个股日线（已是最新交易日）"
+            result = await self._container.collect_daily_kline.execute(
+                beg=plan.run_dates[0], end=plan.run_dates[-1]
+            )
+            return f"已回补个股日线 {_fmt_dates(plan.run_dates)}，新增 {result.inserted} 行"
+
         # 采集：supports_date=False 的整体跑一次，无视日期
         if plan.supports_date:
             for day in plan.run_dates:
@@ -282,6 +290,10 @@ class RepairDataHealth:
         dates = plan.per_table_dates.get(table, [])
         if plan.kind == "recompute":
             base = f"计划重算 what=候选池：{_fmt_dates(dates)}"
+        elif plan.kind == "kline":
+            base = f"计划回补个股日线：{_fmt_dates(dates)}"
+            if not dates:
+                base = "无需回补个股日线（已是最新交易日）"
         elif plan.supports_date:
             base = f"计划采集 what={plan.what}：{_fmt_dates(dates)}"
             if not dates:

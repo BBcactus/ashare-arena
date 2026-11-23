@@ -1150,3 +1150,13 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 文档：`docs/api-reference.md` 该行补 `position_count` / `gaps` / 归档与 404 口径。
 - 验证：`pytest tests -q` **1490 passed, 5 skipped**；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261208_shared_flag`（本片不加迁移）；`check_docs.py` 0 error 0 warning。
 - 已知限制：账户改名 / 归档 / 删除的用户侧接口仍未实现（本片按设计只做只读详情，写操作全在管理后台）。
+
+### ✅ 已落地：与外部研究项目切割 + 个股日线自采集（2026-11-23）
+
+- **去痕迹**：删掉外部研究库的导入脚本；`data_repair` / `data_health` 不再探测外部库、不再有外部库的修复方式与可用性字段（口径 → `none` + `docs/data-bootstrap.md`）；3 个历史迁移只改注释、文件名与 revision id 一字未动（已部署库的 `alembic_version` 仍指向它们）；全仓 docstring 的来源表述改为「内部研究口径（2026-11 版）」；前端 `AdminRepairKind` / `REPAIR_KIND_LABEL` / 数据健康页同步。changelog 历史条目保留事实、去掉项目名。
+- **日线自采集**：`EastmoneyAdapter.get_daily_kline(code, beg, end)`（`push2his .../kline/get`，`klt=101`、**`fqt=0` 不复权原价**、`fields2=f51..f59`）+ `parse_daily_bar`。两个口径坑写进代码注释：`f58` 是振幅、**`f59` 才是涨跌幅**；`change_pct` 入库前 ÷100 成 ratio（存 1.59 会让前端放大 100 倍）。`DailyKlinePort` 住 `marketdata/domain/ports.py`，`DailyBar` 住 `domain/models.py`。
+- **用例**：`CollectDailyKline`（`application/collect_daily_kline.py`）按 `securities.status='active'` 逐只拉、`upsert_kline_daily` 走 `ON CONFLICT (code, trade_date) DO NOTHING`（**只补缺不覆盖**，已有历史是权威），默认 0.9s 节流，跳过「今日未收盘」那根半截 K 线；删掉无调用方且会 `AttributeError` 的旧 `upsert_stock_kline`。
+- **入口**：`scripts/bootstrap_history.py`（`--years/--codes/--dry-run/--throttle`，全市场 3 年约 1–2 小时，可中断可重跑）；`sync_marketdata.py --what kline`（最近 30 天）；`main.py` 每日 **15:10** `kline-daily`（最近 10 天，排在 15:05 两个任务之后）；启动时 `kline_daily` 为空只打 WARNING，不自动跑长任务；管理后台「数据健康」的 `kline_daily` 行恢复 `kind="kline"`，按缺失区间调同一用例。
+- 文档：新增 `docs/data-bootstrap.md`；`README.md` 快速开始加「初始化历史数据」；`CLAUDE.md`、`docs/README.md` 索引补齐。
+- 验证：`pytest tests -q` 1519 passed / 5 skipped；`ruff check app tests` 通过；`alembic heads` 单头 `20261209_chat_dm_read`；`check_docs.py` 0 error 0 warning；前端 `tsc -b --noEmit` + `npm run build` 通过。真机（真库 + 东财）：`bootstrap_history --years 1 --codes 600000` → `fetched=242, inserted=0, skipped=1, gaps=[]`（库里已有 → 只补缺不覆盖得到验证）；同票近 5 日新采值与库内值逐字段一致（唯一差异是库里 11-20 那行 volume 记成手，`DO NOTHING` 没有改动它）；临时 schema 落库 242 行、重跑插入 0 行。
+- 已知限制：`kline_daily` 的 `adj_*` / `hfq_*` 派生列回补不写（只写主列 + `change_pct`）；全市场首次回补 1–2 小时，期间行情接口仍是唯一数据源，失败计入 gap 不中断。

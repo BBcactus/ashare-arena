@@ -350,3 +350,24 @@ def test_parse_zt_reason_splits_tags_and_keeps_reason():
     assert row.reason.startswith("厨房小家电+")
     assert row.limit_up_type == "换手板" and row.high_days == "3天2板"
     assert row.first_seal and len(row.first_seal) == 8
+
+
+def test_parse_daily_bar_stores_change_pct_as_ratio():
+    """日线回补：f58 是振幅、f59 是涨跌幅；change_pct 必须存 ratio（1.59% → 0.0159）。"""
+    bar = EastmoneyAdapter.parse_daily_bar(
+        "2024-01-02,6.63,6.60,6.70,6.58,123456,78901234.00,1.82,1.59",
+        code="600000",
+        ingested_at=INGESTED,
+    )
+    assert bar.open == Decimal("6.63") and bar.close == Decimal("6.60")
+    assert bar.high == Decimal("6.70") and bar.low == Decimal("6.58")
+    assert bar.volume == 12345600  # 东财给手，入库统一为股
+    assert bar.amount == Decimal("78901234.00")
+    assert bar.change_pct == Decimal("0.0159")
+
+
+def test_parse_daily_bar_rejects_short_row():
+    with pytest.raises(DataUnavailable):
+        EastmoneyAdapter.parse_daily_bar(
+            "2024-01-02,6.63,6.60", code="600000", ingested_at=INGESTED
+        )

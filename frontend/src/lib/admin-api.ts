@@ -1927,7 +1927,7 @@ export type AdminDataHealthStatus = "ok" | "stale" | "empty" | "dirty" | "incomp
 export type AdminDataHealthSeverity = "ok" | "warn" | "fail";
 
 /** `system/domain/data_health.py` 的 `RepairKind`。 */
-export type AdminRepairKind = "sync" | "recompute" | "manual" | "none";
+export type AdminRepairKind = "sync" | "kline" | "recompute" | "manual" | "none";
 
 /** 一张表的可修性判定：能修时给出 `kind/what/description`，不能修时为 null。 */
 export interface AdminRepairSpec {

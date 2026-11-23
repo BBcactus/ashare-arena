@@ -122,7 +122,7 @@ TABLE_SPECS: tuple[TableSpec, ...] = TRADE_DATE_TABLES + INGESTED_AT_TABLES
 # 能修的表不在后者里，不能修的表必须在前者里缺席并给出人话原因。
 # 新增表时两条映射必须同步补，否则 `tests/test_data_health_repair.py` 会挂。
 
-RepairKind = Literal["sync", "recompute", "manual", "none"]
+RepairKind = Literal["sync", "kline", "recompute", "manual", "none"]
 
 #: `MAX_REPAIR_DAYS` 之外更早的缺口只提示「需人工处理」，不自动跑。
 MAX_REPAIR_DAYS = 10
@@ -247,6 +247,16 @@ REPAIR_BY_TABLE: Mapping[str, RepairSpec] = {
         supports_date=False,
         description="刷新板块成分股当前快照（成分是当前状态，补不了历史）。",
     ),
+    # C. 个股日线：本项目自己向东财回补（只补缺，不覆盖已有行）
+    "kline_daily": RepairSpec(
+        kind="kline",
+        what="kline",
+        supports_date=True,
+        description=(
+            "按代码逐只回补个股日线（只补缺，不覆盖已有行；"
+            "全市场初次回补建议用 scripts/bootstrap_history.py）。"
+        ),
+    ),
     # E. 重算
     "candidates": RepairSpec(
         kind="recompute",
@@ -266,7 +276,6 @@ UNREPAIRABLE_REASON: Mapping[str, str] = {
         "证券主数据没有采集入口（现有 --what 都不写 securities），"
         "需要人工导入或初始化，无法自动回补。"
     ),
-    "kline_daily": "历史数据需回补，见 docs/data-bootstrap.md。",
     "auction_daily": (
         "集合竞价快照只在 9:25 那一瞬有效，上游不提供历史；"
         "历史数据需回补，见 docs/data-bootstrap.md。"

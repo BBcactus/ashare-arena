@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 
 from app.marketdata.domain.models import (
+    DailyBar,
     Depth,
     DragonTiger,
     DtStock,
@@ -89,6 +90,8 @@ ULIST_FIELDS = "f2,f3,f5,f6,f8,f12,f14,f15,f16,f17,f18,f124"
 PROFILE_FIELDS = "f8,f9,f10,f12,f20,f21,f23,f62,f100"
 QUOTE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
 KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+# 日线回补只要主列 + 涨跌幅：f58 是**振幅**，f59 才是涨跌幅（11-23 实测），别取错。
+DAILY_BAR_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59"
 FLOW_FIELDS = "f12,f14,f62,f184,f66,f69,f72,f75,f84,f87"
 THEME_FIELDS = "f57,f58,f127,f128,f129,f100"
 MINUTE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57"
@@ -656,6 +659,35 @@ class EastmoneyAdapter:
         return await self._cache.get_or_set(
             f"index_kline_all:{secid}:{adjust}", self._kline_ttl, _load
         )
+
+    async def get_daily_kline(
+        self, code: str, beg: date, end: date
+    ) -> list[DailyBar]:
+        """个股日线区间：主列口径 = **不复权原价**（fqt=0），与 `kline_daily` 一致。
+
+        前复权（fqt=1）锚定「今天」，除权后同一段历史的值会变；分批回补拼起来会出现
+        前后不一致的序列，所以只用它做 `adj_*` 派生列，不做主列。
+        """
+        c = normalize_code(code)
+        if beg > end:
+            raise InvalidArgument("beg 不能晚于 end")
+        payload = await self._get_json(
+            f"{self._his}/api/qt/stock/kline/get",
+            {
+                "secid": secid_for_code(c),
+                "klt": "101",
+                "fqt": "0",
+                "beg": beg.strftime("%Y%m%d"),
+                "end": end.strftime("%Y%m%d"),
+                "fields1": QUOTE_FIELDS1,
+                "fields2": DAILY_BAR_FIELDS2,
+            },
+            endpoint="kline/get",
+        )
+        data = (payload or {}).get("data") or {}
+        klines = data.get("klines") or []
+        ingested = now_utc()
+        return [self.parse_daily_bar(row, code=c, ingested_at=ingested) for row in klines]
 
     async def _fetch_kline(
         self, secid: str, code: str, count: int, fqt: str, klt: str, *, end: str = "20500101"
@@ -1313,6 +1345,35 @@ class EastmoneyAdapter:
                 )
             ),
             as_of=_epoch_to_cn(row.get("f124")) or ingested_at,
+            ingested_at=ingested_at,
+        )
+
+    @staticmethod
+    def parse_daily_bar(row: str, *, code: str, ingested_at: datetime) -> DailyBar:
+        """解析 kline/get 一行：date,open,close,high,low,volume(手),amount,振幅,涨跌幅%。
+
+        `change_pct` 在这里就 ÷100 变成比例（1.59 → 0.0159）——全库约定是 ratio，
+        存百分数会让前端放大 100 倍（见 `docs/data-bootstrap.md`）。
+        """
+        parts = str(row).split(",")
+        if len(parts) < 9:
+            raise DataUnavailable(f"日线字段不足: {row!r}")
+        trade_date = date.fromisoformat(parts[0])
+        now = now_cn()
+        close_dt = combine_cn(trade_date, MARKET_CLOSE)
+        as_of = now if trade_date == now.date() and now < close_dt else close_dt
+        change = _num(parts[8])
+        return DailyBar(
+            code=code,
+            trade_date=trade_date,
+            open=_dec(parts[1]) or Decimal(0),
+            close=_dec(parts[2]) or Decimal(0),
+            high=_dec(parts[3]) or Decimal(0),
+            low=_dec(parts[4]) or Decimal(0),
+            volume=(_int(parts[5]) or 0) * 100,  # 东财给手，库内统一存股
+            amount=_dec(parts[6]),
+            change_pct=None if change is None else _ratio(str(change)),
+            as_of=as_of,
             ingested_at=ingested_at,
         )
 

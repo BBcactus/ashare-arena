@@ -131,10 +131,11 @@ def _repair(
     *,
     clock=NOW,
     calendar: FakeCalendar | None = None,
+    container: Any | None = None,
 ) -> RepairDataHealth:
     return RepairDataHealth(
         store,
-        container=object(),
+        container=container or object(),
         calendar=calendar or FakeCalendar(),
         clock=lambda: clock,
     )
@@ -176,6 +177,7 @@ def test_table_payload_carries_exactly_one_verdict() -> None:
             assert payload["repair"]["description"]
             assert payload["repair"]["kind"] in {
                 "sync",
+                "kline",
                 "recompute",
                 "manual",
                 "none",
@@ -289,11 +291,60 @@ async def test_whole_table_refresh_ignores_dates(
 
 
 # ---------------------------------------------------------------------------
-# 6. 个股日线暂未接入采集器：明确指回 bootstrap 文档
+# 6. 个股日线：走本项目自己的采集器，按缺口区间一次补齐
 # ---------------------------------------------------------------------------
+class FakeKlineCollector:
+    """记录回补区间与写入行数，不碰网络/数据库。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[date, date]] = []
+
+    async def execute(self, *, beg: date, end: date, **_: Any) -> Any:
+        self.calls.append((beg, end))
+
+        class _Result:
+            inserted = 5
+
+        return _Result()
+
+
+class FakeContainer:
+    def __init__(self, collector: Any) -> None:
+        self.collect_daily_kline = collector
+
+
+async def test_kline_backfills_the_missing_range_once(
+    patched: list[Any],
+) -> None:
+    collector = FakeKlineCollector()
+    collector.calls = []
+    outcomes = await _repair(
+        FakeStore({"kline_daily": date(2026, 11, 13)}),
+        container=FakeContainer(collector),
+    ).execute(["kline_daily"], mode="apply")
+
+    assert collector.calls == [(date(2026, 11, 16), EXPECTED)]
+    assert outcomes[0].kind == "kline"
+    assert outcomes[0].ok is True
+    assert "新增 5 行" in outcomes[0].detail
+
+
+async def test_kline_up_to_date_skips_collection(patched: list[Any]) -> None:
+    class _Refuse:
+        async def execute(self, **_: Any) -> Any:
+            raise AssertionError("已是最新交易日时不该回补")
+
+    outcomes = await _repair(
+        FakeStore({"kline_daily": EXPECTED}), container=FakeContainer(_Refuse())
+    ).execute(["kline_daily"], mode="apply")
+
+    assert outcomes[0].ok is True
+    assert "无需回补" in outcomes[0].detail
+
+
 @pytest.mark.parametrize(
     "table",
-    ["kline_daily", "auction_daily", "margin_north_daily", "market_intraday", "news"],
+    ["auction_daily", "margin_north_daily", "market_intraday", "news"],
 )
 def test_historical_snapshots_point_to_bootstrap_doc(table: str) -> None:
     """时点快照补不了，原因必须指回 data-bootstrap，而不是留个空洞。"""

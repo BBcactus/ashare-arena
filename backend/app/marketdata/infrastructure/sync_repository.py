@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.marketdata.domain.models import (
     AuctionTick,
+    DailyBar,
     DtStock,
     Kline,
     LhbDetail,
@@ -498,13 +499,19 @@ class SqlSyncRepository:
         return [row[0] for row in result.all()]
 
     # -------------------------------------------------------------- 个股日线
-    async def upsert_stock_kline(self, code: str, bars: Sequence[Kline], *, ingested_at: datetime) -> int:
-        """日线：原始价（raw）与后复权（hfq）都落，前复权只作 adj_* 派生列。"""
+    async def upsert_kline_daily(
+        self, bars: Sequence[DailyBar], *, ingested_at: datetime
+    ) -> int:
+        """日线回补：`ON CONFLICT DO NOTHING`，**只补缺不覆盖**。
+
+        已有行可能是更权威的整段历史（含复权派生列、别处校对过的值），
+        回补只负责把空洞填上；要改已有值请走专门的数据修复，不在这里顺手覆盖。
+        """
         if not bars:
             return 0
         rows = [
             {
-                "code": normalize_code(code),
+                "code": normalize_code(bar.code),
                 "trade_date": bar.trade_date,
                 "open": bar.open,
                 "high": bar.high,
@@ -513,27 +520,32 @@ class SqlSyncRepository:
                 "volume": bar.volume,
                 "amount": bar.amount,
                 "change_pct": bar.change_pct,
-                "hfq_open": bar.hfq_open,
-                "hfq_high": bar.hfq_high,
-                "hfq_low": bar.hfq_low,
-                "hfq_close": bar.hfq_close,
                 "ingested_at": ingested_at,
             }
             for bar in bars
         ]
         table = KlineDaily
+        inserted = 0
         for chunk in _chunks(rows):
-            stmt = insert(table).values(chunk)
-            stmt = stmt.on_conflict_do_update(
-                index_elements=[table.code, table.trade_date],
-                set_={
-                    col: getattr(stmt.excluded, col)
-                    for col in chunk[0]
-                    if col not in ("code", "trade_date")
-                },
+            stmt = (
+                insert(table)
+                .values(chunk)
+                .on_conflict_do_nothing(
+                    index_elements=[table.code, table.trade_date]
+                )
             )
-            await self._session.execute(stmt)
-        return len(rows)
+            result = await self._session.execute(stmt)
+            inserted += result.rowcount or 0
+        return inserted
+
+    async def active_security_codes(self) -> list[str]:
+        """全部在市 A 股代码（`securities.status='active'`），日线回补的默认范围。"""
+        result = await self._session.execute(
+            select(Security.code)
+            .where(Security.status == "active")
+            .order_by(Security.code)
+        )
+        return [row[0] for row in result.all()]
 
     # -------------------------------------------------------------- 分钟线
     async def replace_kline_minute(self, code: str, trade_date, bars, *, ingested_at: datetime) -> int:
