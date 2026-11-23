@@ -12,6 +12,9 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### 📋 核查（只查未改）：用户端数据全面核查（2026-11-23）
+
+- 新增 [data-audit-2026-11-23](data-audit-2026-11-23.md)：盘后逐接口 + 对库核查 23 个用户端页面，产出 24 条问题（严重 8 / 中等 9 / 轻微 7）。最严重三条：①指数盘后仍显示 11-20 且页面不写日期（`index_kline` 今日 0 行 + 前端只渲染时分）；②板块资金流当日无数据时填 0（`db_snapshot.get_sector_flow`），全表显示 ¥0；③封板时间按 UTC 切片显示，01:25 而非 09:25。本片**未改任何业务代码**，修复工作留给对应切片。
 ### ✅ 已落地：指数盘后不再是旧数据（同步用例改用源端口）+ `kline-daily` 预算与收尾（2026-11-23）
 
 - 事故（owner 2026-11-23）：「指数盘中实时，盘后变成昨天的数据」——实际停在 **11-20**（三个交易日前）。真库证据：`task_run` 今日 `index` 三次 `status=ok` 但 `result.end="2026-11-20"`；`index_kline` max(trade_date)=11-20、11-23 共 0 行；直连东财同接口（`secid=1.000001&klt=101&fqt=0`）返回的最后一根就是 11-23。
@@ -34,7 +37,6 @@ code_anchor: []
 - 前端：`connect` URL 加 `skill_zip`；MCP 页技能块从「技能说明 skill.md」链接改成「接入说明 md + 技能包 zip」，Claude Code 直接给可复制的 `curl -L … -o skill.zip` + `unzip -o skill.zip -d ~/.claude/skills/`。
 - 测试：新增 `backend/tests/test_skill_package.py`（7 组：下载头、目录结构、frontmatter、正文行预算、SKILL.md 端点真实性、工具数=67、两次构建字节相同、`skill.md` 与包内正文一致）与 `backend/tests/test_public_base.py`（优先级三档 + install/connect/skill 端到端跟着域名走）；`test_mcp_tools_inventory.py` 的工具清单断言改指包内 `references/tools.md`（清单搬家不是放宽断言），场景速查仍在 SKILL.md。
 - 验证：见下条门禁输出（pytest / ruff / alembic / check_docs / tsc / build）。
-
 ### ✅ 已落地：agent 只该看到自己的事件（投递收敛扩展到 `agent.*` + 读侧作用域 + prompt 纠偏）（2026-11-23）
 
 - 事故（owner 2026-11-23 下午，看 agent 3 第一条唤醒 prompt）：①「事件内容」是 agent 4 的议程（`{'kind':'plan','agent_id':4,...}`）；②「最近事件」里出现 `agent.deleted · 71 阿戊`、`agent.unbound · 71`（owner 用 admin 账户建的测试 agent）；③「你的委托边界：本金 ?、单票上限 0.2…」读的是 11-22 已删的 `agent.capital`。真库证据：`agent.agenda_due` event 5064/5389/8228/8740 的 `payload.agent_id=3`，`wake_queue` 里却是 `[3, 4]`；event 4189/4190 是 agent 71 的 `agent.deleted` / `agent.unbound`。
