@@ -47,12 +47,13 @@ STATUS_TRANSITIONS: frozenset[tuple[AgentStatus, AgentStatus]] = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class AgentAdminState:
-    """后台写操作需要的最小现状：谁能吊销 key（principal）+ 当前状态 + mandate。"""
+    """后台写操作需要的最小现状：谁能吊销 key（principal）+ 当前状态 + mandate + 总开关。"""
 
     agent_id: int
     principal_id: int
     status: str
     mandate: Mandate
+    autoexec_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +70,10 @@ class MandateChange:
     before: Mandate
     after: Mandate
     changed: bool
+    # 自动执行总开关（item 136）：与 mandate 同一 PATCH 写入，审计里分开记 old/new
+    autoexec_before: bool = False
+    autoexec_after: bool = False
+    autoexec_changed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +91,8 @@ class AdminAgentPort(Protocol):
     async def set_status(self, agent_id: int, status: str) -> str: ...
 
     async def set_mandate(self, agent_id: int, mandate: Mandate) -> Mandate: ...
+
+    async def set_autoexec(self, agent_id: int, enabled: bool) -> bool: ...
 
     async def list_api_keys(self, principal_id: int) -> list[ApiKey]: ...
 
@@ -216,6 +223,7 @@ class UpdateAgentMandate:
         max_gross_pct: Decimal | float | str | None = None,
         max_daily_loss_pct: Decimal | float | str | None = None,
         max_trades_per_day: float | str | None = None,
+        autoexec_enabled: bool | None = None,
     ) -> MandateChange:
         state = await self._repo.get_state(agent_id)
         if state is None:
@@ -242,11 +250,37 @@ class UpdateAgentMandate:
                     "max_gross_pct": str(after.max_gross_pct),
                 },
             )
-        if after == state.mandate:
-            return MandateChange(agent_id=agent_id, before=state.mandate, after=after, changed=False)
 
-        saved = await self._repo.set_mandate(agent_id, after)
-        return MandateChange(agent_id=agent_id, before=state.mandate, after=saved, changed=True)
+        autoexec_changed = (
+            autoexec_enabled is not None
+            and autoexec_enabled != state.autoexec_enabled
+        )
+        autoexec_after = state.autoexec_enabled
+        if autoexec_changed:
+            autoexec_after = await self._repo.set_autoexec(agent_id, bool(autoexec_enabled))
+
+        mandate_changed = after != state.mandate
+        if not mandate_changed and not autoexec_changed:
+            return MandateChange(
+                agent_id=agent_id,
+                before=state.mandate,
+                after=after,
+                changed=False,
+                autoexec_before=state.autoexec_enabled,
+                autoexec_after=autoexec_after,
+                autoexec_changed=False,
+            )
+
+        saved = await self._repo.set_mandate(agent_id, after) if mandate_changed else after
+        return MandateChange(
+            agent_id=agent_id,
+            before=state.mandate,
+            after=saved,
+            changed=True,
+            autoexec_before=state.autoexec_enabled,
+            autoexec_after=autoexec_after,
+            autoexec_changed=autoexec_changed,
+        )
 
 
 class RevokeAgentApiKey:

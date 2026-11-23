@@ -60,6 +60,8 @@ class FakeRepo:
         self.audits: list = []
         self.rolls: dict[tuple[int, date], T1Roll] = {}
         self.bindings: dict[tuple[int, int], AccountBinding] = {}
+        # item 136：agent_id → autoexec_enabled；缺省 None = 假仓储没有这个 agent
+        self.agent_autoexec: dict[int, bool] = {}
         self.securities = {"600000": Security("600000", "浦发银行", "SH", "main", False, "listed")}
         self._next_order_id = 1
         self.commits = 0
@@ -94,6 +96,9 @@ class FakeRepo:
         if binding is None or (active_only and binding.revoked_at is not None):
             return None
         return binding
+
+    async def agent_autoexec_enabled(self, agent_id: int) -> bool | None:
+        return self.agent_autoexec.get(agent_id)
 
     async def security(self, code: str):
         return self.securities.get(code)

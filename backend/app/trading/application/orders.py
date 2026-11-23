@@ -38,6 +38,7 @@ from app.trading.application.anomaly import (
     detect_order_anomaly,
     trip_anomaly,
 )
+from app.trading.application.autoexec_gate import ensure_autoexec_allowed
 from app.trading.application.breaker import active_breaker, trip_daily_loss
 from app.trading.application.events import order_event, rejected_event
 from app.trading.application.kill_switch import ensure_not_killed
@@ -244,8 +245,18 @@ async def place_order(
             )
 
     try:
-        # 全局紧急停止最优先：事故态下不看行情、不算额度，直接拒（撤单不经过这里）
+        # 全局紧急停止：事故态下不看行情、不算额度，直接拒（撤单不经过这里）
         await ensure_not_killed(repo)
+        # 自动执行总开关（item 136）：平台唤醒（held）且 agent 没开 autoexec 时，
+        # 连 L0/L1/L2 与时段/额度都不用看，直接拒；owner 指令（full）不拦。
+        # 撤单不经过 place_order，因此「撤单永远放行」天然成立。
+        if held and cmd.agent_id is not None:
+            ensure_autoexec_allowed(
+                enabled=await repo.agent_autoexec_enabled(cmd.agent_id),
+                agent_id=cmd.agent_id,
+                session_access=cmd.session_access,
+                session_id=cmd.session_id,
+            )
         if held:
             # 平台唤醒的会话：连续竞价之外一律不许自主下单（集合竞价价格未定）
             ensure_held_window(now)

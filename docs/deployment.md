@@ -2,7 +2,7 @@
 title: 部署运维
 aliases: [Deployment, 部署]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-24
 tags: [doc/guide, domain/ops]
 code_anchor: []
 ---
@@ -20,6 +20,12 @@ code_anchor: []
 | prod | 实盘 | 真实数据 | 按角色授权开 |
 
 > 铁律：**autoexec_enabled 只在 prod 且角色授权后才开**，dev/staging 一律关。这是最后一道「不会误实盘」的保险。
+>
+> **已落地（item 136，2026-11-24）**：这不是环境变量，而是 `agent.autoexec_enabled` 列（建表默认 `false`）。
+> 关着时**平台唤醒（`access=held`）的下单一律拒** `risk.autoexec_disabled`；owner 直接指令（`access=full`）
+> 仍可执行，**撤单永远放行**。三闸顺序 `autoexec_enabled → access → auto_level`，任一层拒绝都拒。
+> 改开关走 `PATCH /api/v1/admin/agents/{id}/mandate`（管理员）或 `PATCH /api/v1/my/agents/{id}`（owner 改自己名下），
+> 两处都写 `audit_log`（detail 带 old/new）。dev/staging 的全平台默认关，由 owner 按 agent 决定是否打开。
 
 ## 二、服务拓扑
 
@@ -137,7 +143,7 @@ CORS_ORIGINS=https://ashare-arena.cn
 
 ## 八、防跑偏铁律
 
-1. **dev/staging 永远不开 autoexec**，实盘开关是独立的、有审计的。
+1. **dev/staging 永远不开 autoexec**，实盘开关是独立的、有审计的（`agent.autoexec_enabled`，按 agent 改，默认关）。
 2. **单实例进程靠锁保证**，不能靠「我觉得只会起一个」。
 3. **回测对拍是发布闸门**，对拍不过禁止部署。
 4. **raw jsonl 和 PG 一起备份**，可重放的根基不能丢。

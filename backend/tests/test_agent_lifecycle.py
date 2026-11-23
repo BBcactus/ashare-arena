@@ -110,6 +110,7 @@ class FakeIdentityRepo:
         name: str | None = None,
         role: str | None = None,
         mandate: Mandate | None = None,
+        autoexec_enabled: bool | None = None,
     ) -> Agent | None:
         agent = self.agents.get(agent_id)
         if agent is None:
@@ -119,6 +120,11 @@ class FakeIdentityRepo:
             name=agent.name if name is None else name,
             role=agent.role if role is None else role,
             mandate=agent.mandate if mandate is None else mandate,
+            autoexec_enabled=(
+                agent.autoexec_enabled
+                if autoexec_enabled is None
+                else autoexec_enabled
+            ),
         )
         self.agents[agent_id] = agent
         return agent

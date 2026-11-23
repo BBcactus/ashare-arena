@@ -400,12 +400,15 @@ class SqlIdentityRepository:
         mandate: Mandate | None = None,
         playbook_id: int | None = None,
         clear_playbook: bool = False,
+        autoexec_enabled: bool | None = None,
     ) -> Agent | None:
         values: dict[str, object] = {}
         if name is not None:
             values["name"] = name
         if role is not None:
             values["role"] = role
+        if autoexec_enabled is not None:
+            values["autoexec_enabled"] = bool(autoexec_enabled)
         if playbook_id is not None:
             values["playbook_id"] = playbook_id
         elif clear_playbook:
