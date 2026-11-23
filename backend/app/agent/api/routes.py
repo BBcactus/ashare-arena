@@ -35,6 +35,7 @@ from app.agent.application.workspace import (
     AddAgenda,
     CloseAgenda,
     CreatePlan,
+    DropAgenda,
     GetDesk,
     ListAgenda,
     ListNotes,
@@ -58,7 +59,7 @@ from app.shared.events.application.publish import PublishEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.result import ok as _tool_ok
 
 _SSE_NL = chr(10)
@@ -87,7 +88,15 @@ class AgendaBody(BaseModel):
 
 
 class CloseAgendaBody(BaseModel):
+    """`/close` 保留 done|dropped 两档（老契约）；`/done` 只收尾为 done。"""
+
     status: AgendaStatus = AgendaStatus.DONE
+    result_note_id: int | None = None
+
+
+class DoneAgendaBody(BaseModel):
+    """收尾议程：可选挂一条自己写过的结论 note。"""
+
     result_note_id: int | None = None
 
 
@@ -272,13 +281,24 @@ async def add_agenda(body: AgendaBody, identity: AgentIdentityDep):
 
 @router.post("/agenda/{agenda_id}/close")
 async def close_agenda(agenda_id: int, body: CloseAgendaBody, identity: AgentIdentityDep):
+    """议程收口：`done`（可挂结论 note）或 `dropped`（决定不做）。
+
+    新代码优先用 `/done`；`/close?status=dropped` 保留给「不做了」这一档。
+    """
+    if body.status not in (AgendaStatus.DONE, AgendaStatus.DROPPED):
+        raise InvalidArgument("只能收口为 done 或 dropped")
     async with session_scope() as session:
-        fact = await CloseAgenda(SqlAgentRepository(session)).execute(
-            agent_id=identity.agent.id,
-            agenda_id=agenda_id,
-            status=body.status,
-            result_note_id=body.result_note_id,
-        )
+        repo = SqlAgentRepository(session)
+        if body.status == AgendaStatus.DROPPED:
+            fact = await DropAgenda(repo).execute(
+                agent_id=identity.agent.id, agenda_id=agenda_id
+            )
+        else:
+            fact = await CloseAgenda(repo).execute(
+                agent_id=identity.agent.id,
+                agenda_id=agenda_id,
+                result_note_id=body.result_note_id,
+            )
         await audit_record(
             session,
             AuditRecord(
@@ -289,6 +309,38 @@ async def close_agenda(agenda_id: int, body: CloseAgendaBody, identity: AgentIde
                 subject_id=str(agenda_id),
                 result="success",
                 detail={"status": fact["status"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agenda_item 状态已更新")
+
+
+@router.post("/agenda/{agenda_id}/done")
+async def done_agenda(agenda_id: int, body: DoneAgendaBody, identity: AgentIdentityDep):
+    """收尾一件惦记的事：pending/due → done，重复调用幂等。
+
+    不调它议程会一直挂在 `due`：`agent.agenda_due` 同一条只派发一次唤醒，
+    不会再把这件事顶到你眼前，但记忆快照里会一直占位。
+    """
+    async with session_scope() as session:
+        fact = await CloseAgenda(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id,
+            agenda_id=agenda_id,
+            result_note_id=body.result_note_id,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="agenda.done",
+                subject_type="agenda",
+                subject_id=str(agenda_id),
+                result="success",
+                detail={
+                    "result_note_id": fact["result_note_id"],
+                    "changed": fact["changed"],
+                },
             ),
         )
         await session.commit()

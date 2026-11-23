@@ -24,6 +24,7 @@ from app.agent.application.workspace import (
     AddAgenda,
     CloseAgenda,
     CreatePlan,
+    DropAgenda,
     GetDesk,
     ListAgenda,
     ListNotes,
@@ -466,6 +467,9 @@ class FakeAgentRepo:
             rows = [n for n in rows if n.subject == subject]
         return rows[:limit]
 
+    async def get_note(self, note_id: int) -> Note | None:
+        return self.notes.get(note_id)
+
     async def create_plan(
         self,
         *,
@@ -764,21 +768,68 @@ async def test_agenda_capacity_guard() -> None:
     assert len(await ListAgenda(repo).execute(agent_id=1)) == MAX_PENDING_AGENDA
 
 
-async def test_close_agenda_guards_ownership_and_status() -> None:
+async def test_close_agenda_guards_ownership_note_and_idempotency() -> None:
     repo = FakeAgentRepo()
     fact = await AddAgenda(repo).execute(
         agent_id=1, kind="plan", question="?", due_at=NOW + timedelta(hours=1), now=NOW
     )
-    with pytest.raises(NotFound):
-        await CloseAgenda(repo).execute(agent_id=2, agenda_id=fact["agenda_id"], status="done")
-    with pytest.raises(InvalidArgument, match="done 或 dropped"):
-        await CloseAgenda(repo).execute(agent_id=1, agenda_id=fact["agenda_id"], status="pending")
+    agenda_id = fact["agenda_id"]
 
+    # 别人的议程、不存在的 agenda_id 都是 NotFound（不泄露存在性）
+    with pytest.raises(NotFound):
+        await CloseAgenda(repo).execute(agent_id=2, agenda_id=agenda_id)
+    with pytest.raises(NotFound):
+        await CloseAgenda(repo).execute(agent_id=1, agenda_id=10_000)
+
+    # 结论 note 必须是同一个 agent 的
+    other_note = await WriteNote(repo).execute(
+        agent_id=2, subject="s", claim="c", evidence="e", confidence=0.5, now=NOW
+    )
+    with pytest.raises(NotFound):
+        await CloseAgenda(repo).execute(
+            agent_id=1, agenda_id=agenda_id, result_note_id=other_note["note_id"]
+        )
+    with pytest.raises(NotFound):
+        await CloseAgenda(repo).execute(
+            agent_id=1, agenda_id=agenda_id, result_note_id=10_000
+        )
+
+    note = await WriteNote(repo).execute(
+        agent_id=1, subject="s", claim="c", evidence="e", confidence=0.5, now=NOW
+    )
     closed = await CloseAgenda(repo).execute(
-        agent_id=1, agenda_id=fact["agenda_id"], status="done", result_note_id=7
+        agent_id=1, agenda_id=agenda_id, result_note_id=note["note_id"]
     )
     assert closed["status"] == "done"
-    assert repo.agenda[fact["agenda_id"]].result_note_id == 7
+    assert closed["changed"] is True
+    assert repo.agenda[agenda_id].status == AgendaStatus.DONE
+    assert repo.agenda[agenda_id].result_note_id == note["note_id"]
+
+    # 重复调用幂等：不再写库、不覆盖已有结论
+    again = await CloseAgenda(repo).execute(agent_id=1, agenda_id=agenda_id)
+    assert again["changed"] is False
+    assert again["result_note_id"] == note["note_id"]
+
+    # done 之后再切 dropped 是非法流转
+    with pytest.raises(Conflict):
+        await DropAgenda(repo).execute(agent_id=1, agenda_id=agenda_id)
+
+
+async def test_drop_agenda_is_idempotent_and_closed_agenda_cannot_be_done() -> None:
+    repo = FakeAgentRepo()
+    fact = await AddAgenda(repo).execute(
+        agent_id=1, kind="plan", question="?", due_at=NOW + timedelta(hours=1), now=NOW
+    )
+    agenda_id = fact["agenda_id"]
+
+    assert (await DropAgenda(repo).execute(agent_id=1, agenda_id=agenda_id))["changed"] is True
+    assert repo.agenda[agenda_id].status == AgendaStatus.DROPPED
+    assert (await DropAgenda(repo).execute(agent_id=1, agenda_id=agenda_id))["changed"] is False
+
+    with pytest.raises(Conflict):
+        await CloseAgenda(repo).execute(agent_id=1, agenda_id=agenda_id)
+    with pytest.raises(NotFound):
+        await DropAgenda(repo).execute(agent_id=2, agenda_id=agenda_id)
 
 
 async def test_write_note_requires_evidence_and_confidence() -> None:

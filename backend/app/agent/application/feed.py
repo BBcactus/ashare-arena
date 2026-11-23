@@ -164,8 +164,12 @@ class ListAgentNotes:
 class GetAgentMemory:
     """`GET /my/agents/{id}/memory`：它现在「记得」什么——不是历史，是当前快照。
 
-    刻意只取「还活着」的部分：未结议程、未收尾计划、当前立场。已执行/已失效的计划属于历史，
-    混进来会让记忆看起来比实际更厚。
+    未结议程（`due` 先、`pending` 后）排在最前，**最近收尾的议程**用 `done` 收在最后：
+    owner 要看的是闭环——一件惦记的事做完了、结论是什么，而不是只剩「计划」没有「结果」。
+    已执行/已失效的计划仍然是历史，不进快照。
+
+    完成时间说明：`agenda_item` 没有 `done_at` 列（本片不加迁移），所以 `completed_at`
+    取收尾时挂的结论 note 的 `created_at`；没写结论的 done 议程 `completed_at` 为 `None`。
     """
 
     agents: AgentRepositoryPort
@@ -179,13 +183,62 @@ class GetAgentMemory:
         open_plans = [plan for plan in plans if plan.status in OPEN_PLAN_STATUSES][
             :MEMORY_PLAN_LIMIT
         ]
-        agenda = await self.agents.list_agenda(agent_id=agent_id, limit=MEMORY_AGENDA_LIMIT)
-        open_agenda = [
-            item
-            for item in agenda
-            if item.status in (AgendaStatus.PENDING, AgendaStatus.DUE)
-        ][:MEMORY_AGENDA_LIMIT]
+        due_agenda = await self.agents.list_agenda(
+            agent_id=agent_id, status=AgendaStatus.DUE, limit=MEMORY_AGENDA_LIMIT
+        )
+        pending_agenda = await self.agents.list_agenda(
+            agent_id=agent_id, status=AgendaStatus.PENDING, limit=MEMORY_AGENDA_LIMIT
+        )
+        done_agenda = await self.agents.list_agenda(
+            agent_id=agent_id, status=AgendaStatus.DONE, limit=MEMORY_AGENDA_LIMIT
+        )
+        agenda_notes: dict[int, Any] = {}
+        for item in done_agenda:
+            note_id = item.result_note_id
+            if note_id is not None and note_id not in agenda_notes:
+                agenda_notes[note_id] = await self.agents.get_note(note_id)
         note_count = await self.agents.count_notes(agent_id)
+
+        def agenda_entry(item, note) -> dict[str, Any]:
+            created_at = (
+                to_cn(note.created_at).isoformat()
+                if note is not None and note.created_at
+                else None
+            )
+            return {
+                "agenda_id": item.id,
+                "kind": item.kind,
+                "question": item.question,
+                "due_at": to_cn(item.due_at).isoformat() if item.due_at else None,
+                "status": item.status,
+                "result_note_id": item.result_note_id,
+                "result": (
+                    None
+                    if note is None
+                    else {
+                        "note_id": note.id,
+                        "claim": note.claim,
+                        "created_at": created_at,
+                    }
+                ),
+                "completed_at": created_at,
+            }
+
+        def done_sort_key(item) -> str:
+            # 有结论按结论时间，没结论按到期时间；拿不到就排最后。用 ISO 串比较，
+            # 避免 SQL 取回的 naive 时间与带时区的 note 时间直接相减报错。
+            note = agenda_notes.get(item.result_note_id)
+            at = note.created_at if note is not None else item.due_at
+            return at.isoformat() if at is not None else ""
+
+        agenda = [
+            agenda_entry(item, None) for item in due_agenda
+        ] + [
+            agenda_entry(item, None) for item in pending_agenda
+        ] + [
+            agenda_entry(item, agenda_notes.get(item.result_note_id))
+            for item in sorted(done_agenda, key=done_sort_key, reverse=True)
+        ]
 
         fact = {
             "desk": {
@@ -206,16 +259,7 @@ class GetAgentMemory:
                 }
                 for plan in open_plans
             ],
-            "agenda": [
-                {
-                    "agenda_id": item.id,
-                    "kind": item.kind,
-                    "question": item.question,
-                    "due_at": to_cn(item.due_at).isoformat() if item.due_at else None,
-                    "status": item.status,
-                }
-                for item in open_agenda
-            ],
+            "agenda": agenda,
             "notes": {"count": note_count},
         }
         return ok(fact, evidence=EVIDENCE_MEMORY, as_of=now_cn())

@@ -313,6 +313,10 @@ class SqlAgentRepository:
         await self.session.flush()
         return _note(row)
 
+    async def get_note(self, note_id: int) -> Note | None:
+        row = await self.session.get(NoteRow, note_id)
+        return _note(row) if row is not None else None
+
     async def list_notes(
         self, *, agent_id: int, subject: str | None = None, limit: int = 50
     ) -> list[Note]:

@@ -259,7 +259,14 @@ export function fetchAgentNotes(agentId: number, page = 1, pageSize = 20) {
   });
 }
 
-/** 记忆快照：只含「还活着」的部分（立场 / 未收尾计划 / 未结议程 / 笔记数）。 */
+/** 议程收尾时挂上的结论 note（`result_note_id` 非空才有）。 */
+export interface AgentAgendaResult {
+  note_id: number;
+  claim: string;
+  created_at: string;
+}
+
+/** 记忆快照：立场 / 未收尾计划 / 议程（未结在前、最近收尾在后）/ 笔记数。 */
 export interface AgentMemory {
   desk: {
     thesis: string;
@@ -282,12 +289,35 @@ export interface AgentMemory {
     question: string;
     due_at: string | null;
     status: string;
+    result_note_id: number | null;
+    result: AgentAgendaResult | null;
+    completed_at: string | null;
   }[];
   notes: { count: number };
 }
 
 export function fetchAgentMemory(agentId: number) {
   return apiGet<AgentMemory>(`/my/agents/${agentId}/memory`);
+}
+
+/**
+ * owner 兜底收尾议程：`result_claim` 现写一句结论（后端顺手落一条 note 并回填），
+ * `result_note_id` 挂已有 note，都不给就直接置 done。重复调用幂等（`changed=false`）。
+ */
+export function closeMyAgentAgenda(
+  agentId: number,
+  agendaId: number,
+  input: { result_note_id?: number | null; result_claim?: string | null } = {}
+) {
+  return apiPost<{
+    agenda_id: number;
+    status: string;
+    result_note_id: number | null;
+    changed: boolean;
+  }>(`/my/agents/${agentId}/agenda/${agendaId}/done`, {
+    result_note_id: input.result_note_id ?? null,
+    result_claim: input.result_claim ?? null,
+  });
 }
 
 /** 启停用：`paused` = 不再被唤醒（唤醒事件留在队列，恢复后补送），不动持仓与凭据。 */

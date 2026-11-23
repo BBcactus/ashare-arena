@@ -8,6 +8,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiPost } from "@/lib/api";
 import { useAuthStore } from "@/lib/auth-storage";
 import {
+  closeMyAgentAgenda,
   createMyAgent,
   deleteMyAgent,
   fetchAgentActions,
@@ -138,7 +139,7 @@ export function useAgentNotes(agentId: number | null, page = 1, pageSize = 20) {
   });
 }
 
-/** 记忆快照：立场 + 未收尾计划 + 未结议程 + 笔记数。 */
+/** 记忆快照：立场 + 未收尾计划 + 议程（未结在前、最近收尾在后）+ 笔记数。 */
 export function useAgentMemory(agentId: number | null) {
   const token = useSession();
   return useQuery({
@@ -147,6 +148,28 @@ export function useAgentMemory(agentId: number | null) {
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
+  });
+}
+
+/**
+ * owner 兜底收尾议程：agent 自己该在 `agenda_done` 里收尾，忘了就由人补上。
+ * 成功后刷新记忆快照（议程从「未结」挪到「已收尾」，带结论）。
+ */
+export function useCloseAgentAgenda(agentId: number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      agendaId,
+      resultClaim,
+    }: {
+      agendaId: number;
+      resultClaim?: string | null;
+    }) => closeMyAgentAgenda(agentId, agendaId, { result_claim: resultClaim }),
+    onSuccess: () => {
+      void qc.invalidateQueries({
+        queryKey: ["user", "agent", agentId, "memory"],
+      });
+    },
   });
 }
 

@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：议程能收尾（`agenda_done` + 记忆页闭环）（2026-11-23）
+
+- 断链：`agenda_item` 只有「加」（`agenda_add`）和「读」（`agenda_list`），没有「收尾」——真库 2026-11-23 现状 `due` 13 条 / `pending` 3 条 / `done` 1 条，`agent.agenda_due` 当天贡献 18 次唤醒全指向这些永远停在 `due` 的议程；`result_note_id` 全空，「做完写个结论」这条链路没被用起来。议程只增不减，记忆快照里的未结项越堆越多。
+- 后端 `CloseAgenda`（`agent/application/workspace.py`）重写为 done-only：入参 `agent_id, agenda_id, result_note_id?`；归属不符/不存在 → `NotFound`（不泄露存在性）；已 `done` 幂等返回 `{changed: false}` 且不覆盖原结论；只能 `pending|due → done`，其余 `Conflict`；`result_note_id` 必须是同一 agent 的 `note`（`AgentRepositoryPort.get_note` 新增）。原 `/close` 的 `dropped` 分支拆成独立用例 `DropAgenda`（幂等，`done` 之后不能再 drop），旧路由契约不破。
+- **`agenda_due` 的 dedupe_key 是有意的**：`wake.py:135` 的 `f"agenda_due:{item.id}"` 让同一条议程一辈子只派发一次——收尾之后本就不该再被同一条叫醒；代价是「错过了不会自动重提醒」，所以 `CloseAgenda` / `agenda_done` 的 description 都把「执行完就收尾」写成硬指令。本片未改派发逻辑。
+- REST：agent 身份 `POST /api/v1/agenda/{id}/done`（body `{result_note_id}`，audit `agenda.done`）；owner 身份 `POST /api/v1/my/agents/{id}/agenda/{agenda_id}/done`（body `result_claim?` 现写一句结论就顺手落 note 并回填、`result_note_id?` 挂已有 note，二者互斥；都不给直接置 done）——用户端没有单独建 note 的接口，两步合一才不会出现「note 写了但议程没关」的半截状态。
+- 记忆快照 `GetAgentMemory`：`agenda` 由「只给未结」改为 `due → pending → done`，每项带 `result_note_id` / `result{note_id, claim, created_at}` / `completed_at`（= 结论 note 的 `created_at`；`agenda_item` 无完成时间列，本片不加迁移），`dropped` 不进快照。
+- MCP：新增 `agenda_done(agenda_id, result_note_id?)`，工具数 **64 → 65**；描述写清幂等（`changed=false` 不覆盖）、404 口径与「不收尾就一直挂未结议程、占记忆快照」。同步 `docs/mcp-tools.md`（含重编号与分组计数）、`docs/tool-descriptions.md`、`docs/api-reference.md`、`docs/my-agent.md`、`backend/app/identity/api/SKILL.md`。
+- 前端 `/me/agents/:id` 记忆 tab：议程分「惦记着的事」（`due` 在前、`pending` 次之，带状态徽章、到期时间与「标记完成」按钮，可填结论）/「已收尾」（默认折叠，显示结论摘要与完成时间，无按钮）；结论摘要点开走既有 `AgentRecordSheet` 看全文与 `note_id`。
+- 验证：`pytest tests -q` **1514 passed, 5 skipped**（新增 `test_close_agenda_guards_ownership_note_and_idempotency` 覆盖他人/不存在 404、跨 agent note 404、正常收尾、重复幂等、done→drop Conflict；`test_drop_agenda_is_idempotent_and_closed_agenda_cannot_be_done`；`test_memory_orders_open_agenda_first_then_recent_done_with_result` 断言 `[due, pending, done]` 与结论摘要；`test_memory_done_agenda_without_note_has_no_completion_time`）；`ruff check app tests` All checks passed；`check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261209_chat_dm_read`（无新迁移）；`npx tsc -b --noEmit` 与 `npm run build` 通过。
+
 ### ✅ 已落地：网页改为用户视角（自选跨 agent 聚合 + 顶栏用户菜单）（2026-11-23）
 
 - 断链：网页原来按 agent 视角设计——顶栏下拉切 agent，自选/大赛只看「当前 agent」，用户名下有两个 agent 就得在顶栏来回切才能看全。而 agent 本来就是**会话级**身份（对话页按 `dm:<agentId>` 分会话），除对话外的页面没有理由绑定单一 agent。

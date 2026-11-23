@@ -359,7 +359,12 @@ def _plan(plan_id: str, status: PlanStatus) -> Plan:
     )
 
 
-def _agenda(agenda_id: int, status: AgendaStatus) -> AgendaItem:
+def _agenda(
+    agenda_id: int,
+    status: AgendaStatus,
+    *,
+    result_note_id: int | None = None,
+) -> AgendaItem:
     return AgendaItem(
         id=agenda_id,
         agent_id=1,
@@ -369,6 +374,7 @@ def _agenda(agenda_id: int, status: AgendaStatus) -> AgendaItem:
         priority=1,
         status=status,
         created_by="agent",
+        result_note_id=result_note_id,
         created_at=NOW,
     )
 
@@ -403,7 +409,13 @@ class FakeWorkspace:
         return self.plans[:limit]
 
     async def list_agenda(self, *, agent_id: int, status=None, limit: int = 50):
-        return self.agenda[:limit]
+        rows = self.agenda
+        if status is not None:
+            rows = [item for item in rows if item.status.value == str(status)]
+        return rows[:limit]
+
+    async def get_note(self, note_id: int):
+        return next((note for note in self.notes if note.id == note_id), None)
 
 
 async def test_notes_paginate_newest_first_with_total():
@@ -418,7 +430,7 @@ async def test_notes_paginate_newest_first_with_total():
     assert first["confidence"] == 0.7
 
 
-async def test_memory_keeps_only_live_plans_and_open_agenda():
+async def test_memory_orders_open_agenda_first_then_recent_done_with_result():
     workspace = FakeWorkspace(
         notes=[_note(1), _note(2)],
         plans=[
@@ -428,8 +440,9 @@ async def test_memory_keeps_only_live_plans_and_open_agenda():
         ],
         agenda=[
             _agenda(1, AgendaStatus.PENDING),
-            _agenda(2, AgendaStatus.DONE),
+            _agenda(2, AgendaStatus.DONE, result_note_id=2),
             _agenda(3, AgendaStatus.DUE),
+            _agenda(4, AgendaStatus.DROPPED),
         ],
         desk=Desk(
             agent_id=1,
@@ -447,9 +460,24 @@ async def test_memory_keeps_only_live_plans_and_open_agenda():
     assert fact["desk"]["thesis"] == "只做主线首板"
     assert fact["desk"]["last_review"] == "2026-11-19"
     assert [plan["plan_id"] for plan in fact["plans"]] == ["p1", "p3"]
-    assert [item["agenda_id"] for item in fact["agenda"]] == [1, 3]
+    # due 在前、pending 次之、done 收尾；dropped 是历史，不进记忆快照
+    assert [item["agenda_id"] for item in fact["agenda"]] == [3, 1, 2]
+    closed = fact["agenda"][2]
+    assert closed["status"] == "done"
+    assert closed["result_note_id"] == 2
+    assert closed["result"]["note_id"] == 2
+    assert closed["result"]["claim"] == "claim"
+    assert closed["completed_at"] is not None
     assert fact["notes"] == {"count": 2}
     assert result.evidence == "desk + plan + agenda_item + note"
+
+
+async def test_memory_done_agenda_without_note_has_no_completion_time():
+    workspace = FakeWorkspace(agenda=[_agenda(1, AgendaStatus.DONE)])
+    fact = (await GetAgentMemory(workspace).execute(1)).fact
+
+    assert fact["agenda"][0]["result"] is None
+    assert fact["agenda"][0]["completed_at"] is None
 
 
 async def test_memory_of_empty_agent_is_empty_not_fake():
