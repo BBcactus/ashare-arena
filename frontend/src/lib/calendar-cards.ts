@@ -1,10 +1,10 @@
 /**
  * 日历「按类型分卡」的归类与长文本折叠：纯函数，不依赖 React。
  *
- * 为什么要按 `id` 前缀再分一次：后端 `calendar_repository._agenda` 把
- * `created_by` 以 `agent:` 开头的**自排议程**标成 `kind="wake"`（它确实会定时唤醒），
- * 但 owner 眼里它是「惦记着要做的事」，该和普通唤醒分开。`entry_id` 保留了来源前缀
- * （`agenda:12` / `run:9`），这里只凭前缀还原，不动后端契约。
+ * 议程 vs 唤醒只认后端 `entries[].kind`：item 125 起 `calendar_repository._agenda`
+ * 用 `scheduled_event_type()` 判 `created_by` 的 `;schedule=` 后缀，自排议程给
+ * `kind="agenda"`，节律唤醒给 `kind="wake"`。前端不要再按 `id` 前缀
+ * （`agenda:12` / `run:9`）猜——同一个 `agenda:` 前缀下两种 kind 都有。
  */
 import type { CalendarEntry } from "@/lib/calendar-api";
 
@@ -20,9 +20,8 @@ export const CALENDAR_CARD_ORDER: readonly CalendarCardKey[] = [
   "memo",
 ] as const;
 
-/** 一条条目属于哪张卡。 */
-export function cardOf(entry: Pick<CalendarEntry, "kind" | "id">): CalendarCardKey {
-  if (entry.id.startsWith("agenda:")) return "agenda";
+/** 一条条目属于哪张卡；后端已经分好 kind，这里不再按 id 前缀二次猜。 */
+export function cardOf(entry: Pick<CalendarEntry, "kind">): CalendarCardKey {
   return entry.kind;
 }
 

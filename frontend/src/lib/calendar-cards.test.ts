@@ -32,8 +32,9 @@ function entry(
   };
 }
 
-test("cardOf：自排议程按 entry_id 前缀还原成 agenda", () => {
-  assert.equal(cardOf(entry("wake", "agenda:12")), "agenda");
+test("cardOf：议程与唤醒只认后端 kind，不按 agenda: 前缀猜", () => {
+  // 节律唤醒的 entry_id 也是 agenda:，但 kind 已经是 wake（item 125）。
+  assert.equal(cardOf(entry("wake", "agenda:12")), "wake");
   assert.equal(cardOf(entry("wake", "run:9")), "wake");
   assert.equal(cardOf(entry("agenda", "agenda:13")), "agenda");
   assert.equal(cardOf(entry("plan", "plan:2026-11-24-x")), "plan");
@@ -45,6 +46,7 @@ test("groupCalendarEntries：计划→日记→日程→唤醒→备忘，空组
     entry("note", "note:1"),
     entry("wake", "run:2"),
     entry("wake", "agenda:3"),
+    entry("agenda", "agenda:4"),
     entry("plan", "plan:a"),
   ]);
 
@@ -52,8 +54,15 @@ test("groupCalendarEntries：计划→日记→日程→唤醒→备忘，空组
     groups.map((group) => group.key),
     ["plan", "note", "agenda", "wake"],
   );
-  assert.equal(groups[2].entries[0].id, "agenda:3");
-  assert.equal(groups[3].entries[0].id, "run:2");
+  assert.deepEqual(
+    groups[2].entries.map((item) => item.id),
+    ["agenda:4"],
+  );
+  // 同组保持后端时间序：run:2 在 agenda:3 前。
+  assert.deepEqual(
+    groups[3].entries.map((item) => item.id),
+    ["run:2", "agenda:3"],
+  );
 });
 
 test("groupCalendarEntries：同组保持时间序（后端已排序，不再打乱）", () => {
