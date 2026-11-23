@@ -22,9 +22,12 @@ from app.shared.kernel.pagination import (
 from app.shared.kernel.pinyin import pinyin_of
 from app.shared.kernel.result import ToolResult, jsonable
 from app.shared.kernel.time import combine_cn, now_utc
-from app.shared.kernel.trading_rules import limit_prices
+from app.shared.kernel.trading_rules import limit_prices, normalize_code
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
+
+#: seal_snapshot 的时点集合：说清楚「为什么没有记录」，别让 agent 以为脚本挂了
+_SEAL_EVIDENCE = "本地 seal_snapshot（10:00/11:00/14:30/15:00 四个时点采集）"
 
 OVERSEAS_LABELS = {
     "100.DJIA": "道琼斯",
@@ -161,6 +164,38 @@ class GetSealDay:
         if not fact.get("slots"):
             return ToolResult.missing("seal.empty", as_of=now_utc())
         return ToolResult.ok_result(fact, as_of=now_utc())
+
+
+class GetSealSeries:
+    """单票封单时序（打板细节）：最近 N 个交易日 × 4 个时点的封单额/封单比/炸板次数。
+
+    数据只来自 `seal_snapshot`（10:00/11:00/14:30/15:00 采集）。没进过涨停池的票没有记录，
+    返回空 + `gap` 并说明为什么没有，**不编造也不补 0**。
+    """
+
+    def __init__(self, repo_scope: RepoScope) -> None:
+        self._repo_scope = repo_scope
+
+    async def execute(
+        self, code: str, *, trade_date: date_type | None = None, days: int = 5
+    ) -> ToolResult:
+        normalized = normalize_code(code)
+        if not normalized:
+            raise InvalidArgument(f"code={code!r} 不是 6 位 A 股代码")
+        async with self._repo_scope() as repo:
+            fact = await repo.seal_series(normalized, trade_date=trade_date, days=days)  # type: ignore[attr-defined]
+        if not fact.get("slots"):
+            when = trade_date.isoformat() if trade_date else f"最近 {days} 个交易日"
+            return ToolResult.missing(
+                f"seal_series.empty: {normalized} 在{when}没有封单快照",
+                as_of=now_utc(),
+                evidence=_SEAL_EVIDENCE,
+                notes=[
+                    "只有当日进过涨停池、且落在 10:00/11:00/14:30/15:00 四个采集时点的票才有记录",
+                    "先确认它今天/那天是否涨停：用 limit_up_pool_get；盘中盘口（含五档）用 quote_get",
+                ],
+            )
+        return ToolResult.ok_result(fact, as_of=now_utc(), evidence=_SEAL_EVIDENCE)
 
 
 class GetSectorWater:

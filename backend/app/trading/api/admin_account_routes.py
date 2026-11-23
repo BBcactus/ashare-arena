@@ -19,6 +19,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import NotFound
+from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.api.binding_routes import _account_payload, _container
 from app.trading.application.binding import (
     ArchiveAccount,
@@ -31,7 +32,11 @@ from app.trading.application.binding import (
 )
 from app.trading.application.capital import AdminGrantCapital, ListUserCapitals
 
-router = APIRouter(prefix="/api/v1/admin", tags=["admin-account"])
+router = APIRouter(
+    prefix="/api/v1/admin", tags=["admin-account"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 _AdminDep = Annotated[AdminPrincipal, Depends(require_admin("account:account:read"))]
 _AdminWriteDep = Annotated[AdminPrincipal, Depends(require_admin("account:account:write"))]
 _AgentReadDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:read"))]

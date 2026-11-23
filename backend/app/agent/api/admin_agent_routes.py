@@ -44,6 +44,7 @@ from app.shared.infra.models import AuditLog
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import attach_pagination, page_fact
+from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_utc, to_beijing_iso
 from app.trading.infrastructure.models import (
     AgentAccountBinding,
@@ -51,7 +52,11 @@ from app.trading.infrastructure.models import (
     OmsPosition,
 )
 
-router = APIRouter(prefix="/api/v1/admin", tags=["admin-agent"])
+router = APIRouter(
+    prefix="/api/v1/admin", tags=["admin-agent"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 _AdminDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:read"))]
 _AdminWriteDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:write"))]
 _FreezeDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:freeze"))]

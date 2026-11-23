@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
 from app.agent.application.calendar import GetCalendar
 from app.agent.infrastructure.calendar_repository import SqlCalendarRepository
@@ -19,8 +19,13 @@ from app.identity.application.users import GetMyAgent, ListMyAgents
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.query import reject_unknown_query_params
 
-router = APIRouter(prefix="/api/v1", tags=["calendar"])
+router = APIRouter(
+    prefix="/api/v1", tags=["calendar"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 
 @router.get("/calendar")

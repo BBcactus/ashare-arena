@@ -22,6 +22,7 @@ from app.identity.domain.admin import AdminPrincipal
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.query import reject_unknown_query_params
 from app.system.application.config import ConfigRepositoryPort
 from app.system.application.tasks import (
     ListTaskHistory,
@@ -42,7 +43,11 @@ from app.system.domain.task import (
 from app.system.infrastructure.config_repository import SqlConfigRepository
 from app.system.infrastructure.task_run_repository import SqlTaskRunStore
 
-router = APIRouter(prefix="/api/v1/admin/tasks", tags=["admin-tasks"])
+router = APIRouter(
+    prefix="/api/v1/admin/tasks", tags=["admin-tasks"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 logger = logging.getLogger(__name__)
 

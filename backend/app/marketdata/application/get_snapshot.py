@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime, time
+from typing import ClassVar
 
 from app.marketdata.application.trading_dates import resolve_trade_date
 from app.marketdata.domain.ports import MarketSnapshotPort, TradingCalendarPort, ZtReasonPort
-from app.shared.kernel.errors import DataUnavailable, LocalDataMissing
+from app.shared.kernel.errors import DataUnavailable, InvalidArgument, LocalDataMissing
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import (
     DRAGON_TIGER_READY,
@@ -39,6 +41,9 @@ _POOL_META = {
     "zb": ("炸板池", "东财 push2ex getTopicZBPool"),
     "dt": ("跌停池", "东财 push2ex getTopicDTPool"),
 }
+
+_SECTOR_MEMBERS_EVIDENCE = "东财 push2 clist/get fs=b:BKxxxx（逐页全量）"
+_KIND_LABELS = {"industry": "行业", "concept": "概念"}
 
 
 def _ratio_value(value: object) -> float:
@@ -425,26 +430,73 @@ class GetSectorMembers:
     为什么不读库（item 117 审计结论）：`sector_member` 只在 16:00 落了「当前成分 + 权重」，
     没有价格/涨跌幅/成交额/换手率——成分股是**当前状态**而不是按日的事实，历史日补不回来；
     这里要的是每只成分股的价格，本库结构上不覆盖，等采集片给成分表补行情列再切。
+
+    `kind` 只做**校验**不做筛选：板块代码（BKxxxx）本身唯一，行业/概念的区别在上游
+    同一条 `clist/get b:BKxxxx` 上体现不出来；但 agent 常拿错名称对应的代码，
+    给了 kind 就拿 `sector_meta` 对一下，对不上直接报错，好过返回另一个板块的成分股。
+    上游接口给不到的字段统一写进 `fact.gap_fields`（其中每一条都指明该去哪个工具取）。
     """
 
-    def __init__(self, port: MarketSnapshotPort) -> None:
-        self._port = port
+    #: 成分股接口不提供、但打板/选股常要的字段：说清「没有」与「去哪拿」。
+    GAP_FIELDS: ClassVar[dict[str, str]] = {
+        "seal_amount": "封单额/封单比不在成分股接口：用 limit_up_pool_get 或 seal_snapshot_get",
+        "board_count": "连板数不在成分股接口：用 limit_up_pool_get / limit_up_ladder_get",
+        "first_limit_time": "首次/最后封板时间只在 limit_up_pool_get 与 zt_reasons_get",
+        "float_cap": "流通市值不在成分股接口：用 stock_profile_get",
+        "weight": "东财 clist 不返回成分权重：用 /market/sector/{code}/profile（本地 sector_member.weight）",
+    }
 
-    async def execute(self, sector_code: str) -> ToolResult:
+    def __init__(
+        self,
+        port: MarketSnapshotPort,
+        repo_scope: Callable[[], AbstractAsyncContextManager[object]] | None = None,
+    ) -> None:
+        self._port = port
+        self._repo_scope = repo_scope
+
+    async def execute(self, sector_code: str, *, kind: str | None = None) -> ToolResult:
+        code = (sector_code or "").strip().upper()
+        if not code:
+            raise InvalidArgument("sector_code 不能为空")
+        if kind is not None and kind not in ("industry", "concept"):
+            raise InvalidArgument(f"kind 只能是 industry/concept，收到 {kind!r}")
+        notes: list[str] = []
+        # 本地分类顺手带出去：既是 kind 校验的依据，也省掉 agent 再查一次板块名
+        meta: dict | None = None
+        if self._repo_scope is not None:
+            async with self._repo_scope() as repo:
+                meta = await repo.sector_meta_row(code)  # type: ignore[attr-defined]
+        if kind is not None:
+            if meta and meta.get("kind") and meta["kind"] != kind:
+                raise InvalidArgument(
+                    f"{code} 是{_KIND_LABELS.get(meta['kind'], meta['kind'])}板块"
+                    f"（kind={meta['kind']}），不是 {kind}",
+                    code="invalid_argument.sector_kind_mismatch",
+                )
+            if meta is None:
+                notes.append(f"本地 sector_meta 没有 {code}，kind 未校验")
         try:
-            members = await self._port.get_sector_members(sector_code)
+            members = await self._port.get_sector_members(code)
         except DataUnavailable as exc:
-            return missing(str(exc), evidence="东财 push2 clist/get b:BKxxxx")
+            return missing(str(exc), evidence=_SECTOR_MEMBERS_EVIDENCE)
         if not members:
-            return missing(f"{sector_code} 无成分股", evidence="东财 push2 clist/get b:BKxxxx")
+            return missing(f"{code} 无成分股", evidence=_SECTOR_MEMBERS_EVIDENCE)
+        fact: dict = {
+            "sector_code": code,
+            "count": len(members),
+            "members": [m.to_payload() for m in members],
+            "gap_fields": dict(self.GAP_FIELDS),
+        }
+        if meta:
+            fact["sector_name"] = meta.get("board_name")
+            fact["kind"] = meta.get("kind") or kind
+        elif kind:
+            fact["kind"] = kind
         return ok(
-            {
-                "sector_code": sector_code.upper(),
-                "count": len(members),
-                "members": [m.to_payload() for m in members],
-            },
-            evidence="东财 push2 clist/get fs=b:BKxxxx（逐页全量）",
+            fact,
+            evidence=_SECTOR_MEMBERS_EVIDENCE,
             as_of=now_cn(),
+            notes=notes,
         )
 
 

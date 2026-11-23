@@ -12,7 +12,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 > agent 通过 MCP 工具操作账户、读取行情、安排未来。**交易类工具对齐真实券商柜台接口**（下单/撤单/委托查询/成交查询/持仓查询/资金查询），让 agent 的操作语义与真实世界一致。
 > 本文只记录**与代码一致的契约**；每个工具的行为描述以 `backend/app/agent/api/mcp_server.py` 的 `description` 为准，写法遵循 `docs/tool-descriptions.md`。
 >
-> 技能包（`/api/v1/skill.zip`）在构建期把本文按场景切成 `references/tools-{index,market,trading,agent,strategy}.md`，
+> 技能包（`/api/v1/skill.zip`）在构建期把本文按场景切成 `references/tools-{index,market,market-extra,market-detail,trading,agent,strategy}.md`，
 > 所以 `##`/`###` 章节边界是构建契约：改标题前先看 `backend/app/identity/application/skill_package.py` 的 `_TOOL_REF_PLAN`。
 
 ## 一、统一返回结构（每个工具都返回）
@@ -93,7 +93,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 > `/market/lhb/seats`（活跃席位 184）、`/market/lhb/profiles`（资金画像 93）。
 > 它们都已按统一信封返回 `items` + `count`/`pagination.total` + `truncated`/`complete`/`page_note`。
 >
-> 行情补全（个股详情 / 板块榜 / 资金池 / 排行 / 指数快照 / 跌停池 / 涨停原因）见 §三之二，编号 69–75。
+> 行情补全（个股详情 / 板块榜 / 资金池 / 排行 / 指数快照 / 跌停池 / 涨停原因）见 §三之二，编号 69–75；
+> 打板细节（板块成分 / 名称解析 / 封单时序）见 §三之三，编号 76–78。
 
 参数边界：
 - `kline_get.period`：只有 `1d|1w|1m`，默认 `1d`；`count` 1–2000，默认 100；`adjust`：`qfq`（默认，前复权）/`hfq`（后复权）/`none`（不复权原价）——**默认就是复权价**，要与历史成交价/涨跌停价对账时显式传 `none`。`fact.adjust` 回显实际口径，别拿复权价当原始价算涨跌幅。
@@ -139,6 +140,19 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `sector_pool_get`：`kind` 别名同上；`limit` 1–50，默认 10；只给「最新资金流日」的净流入/净流出前 N，不是当日实时。
 - `limit_down_pool_get`：与 `broken_board_pool_get` 同一套分页信封；`count` 是当日跌停总家数（`=pagination.total`），本页条数看 `len(items)`；15:05 前是盘中快照。
 - `zt_reasons_get`：时点口径同涨停池（15:05 后最终）；`reason` 是原文整串（「A+B+C」），`tags[]` 是拆开的标签；单只股票的原因已含在 `stock_profile_get.zt_reason`，不必重复调。
+
+## 三之三、打板细节（板块成分 / 名称解析 / 封单时序）
+
+| # | MCP 工具 | 参数 | 返回 |
+|---|---|---|---|
+| 76 | `sector_members_get` | code（BKxxxx）, kind?, page=1, page_size=200 | sector_code/sector_name/kind/count/members[]（code/name/price/change_pct/amount/turnover_pct）+ gap_fields + pagination |
+| 77 | `resolve_code_get` | q, limit=5 | query/count/exact/ambiguous/resolved/candidates[]（code/name/exchange=SH\|SZ\|BJ/board/is_st/price/change_pct） |
+| 78 | `seal_snapshot_get` | code, trade_date?, days=5 | code/name/dates[]/slots[]（trade_date/slot/ts/price/seal_amount/seal_ratio/break_count/board_count/first_limit_time/late）+ daily[] + latest_ts |
+
+§三之三的参数边界：
+- `sector_members_get`：`code` 是**板块代码**（`BK0475`），不是股票代码也不是板块名——名字先用 `resolve_code_get` 换成代码；`kind=industry/concept` **只校验不筛选**（板块代码本身唯一，行业/概念在上游 `clist/get b:BKxxxx` 上没有区别；给了 kind 就拿本地 `sector_meta` 对一下，对不上报 `invalid_argument.sector_kind_mismatch`，防止拿错代码看到别的板块）。成分股接口**不提供**封单额、连板数、首封时间、流通市值与权重，这些固定出现在 `fact.gap_fields` 里并写明该去哪个工具取（`limit_up_pool_get` / `seal_snapshot_get` / `stock_profile_get` / 板块详情），不要以为是漏字段。分页是**服务端切已取到的全量**（上游一次批量返回），`page_size` 上限 200。
+- `resolve_code_get`：参数名是 `q`（与 `/market/search` 一致），传 `name`/`keyword` 会被守门拒掉；`exact=true` 只表示代码或名称**完全相等**，`ambiguous=true` 时 `resolved=null`——此时必须自己按板块/涨幅确认，别拿 `candidates[0]` 当答案。`exchange` 由代码前缀判定（6/9→SH，0/2/3→SZ，4/8/920→BJ）。
+- `seal_snapshot_get`：数据来自 `seal_snapshot`（10:00/11:00/14:30/15:00 四个时点采集），**只有当日进过涨停池的票才有行**；没有记录返回空 + `gap`（`seal_series.empty`），不是封单为 0。给 `trade_date` 只看那一天；不给则取最近 `days` 个**有记录**的交易日。`seal_ratio` 是 ratio（0.052=5.2%，封单额/流通市值）；`late=true` 表示该时点是补采的。
 
 ## 四、分析类（打分 + 记）
 
@@ -228,7 +242,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **15** + 行情补全 **7** + 分析 **11** + 自省 **4** + 唤醒 **6** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **75 个**。
+- 交易 **9** + 行情 **15** + 行情补全 **7** + 打板细节 **3** + 分析 **11** + 自省 **4** + 唤醒 **6** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **78 个**。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。

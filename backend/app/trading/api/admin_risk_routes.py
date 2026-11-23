@@ -26,6 +26,7 @@ from app.identity.domain.admin import AdminPrincipal
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_cn, trade_date_of
 from app.trading.api.binding_routes import _container
 from app.trading.application import breaker as breaker_uc
@@ -34,7 +35,11 @@ from app.trading.application.selfcheck import RunSelfCheck
 from app.trading.domain.anomaly import DEFAULT_THRESHOLDS
 from app.trading.domain.breaker import BreakerStatus
 
-router = APIRouter(prefix="/api/v1/admin/risk", tags=["admin-risk"])
+router = APIRouter(
+    prefix="/api/v1/admin/risk", tags=["admin-risk"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 RISK_READ_PERMISSION = "risk:param:write"
 RISK_WRITE_PERMISSION = "risk:killswitch:write"

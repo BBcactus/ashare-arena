@@ -28,7 +28,7 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）
 #: + 议程收尾 1（agenda_done）+ 订阅 2（subscribe_list / subscribe_update）+ 外盘 1（overseas_get）
 #: + 行情补全 7（item 147：个股详情/排行/指数/板块榜/资金池/跌停池/涨停原因）。
-EXPECTED_TOOL_COUNT = 75
+EXPECTED_TOOL_COUNT = 78
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -65,6 +65,10 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "overseas_get": ("GET", "/api/v1/market/overseas"),
     "subscribe_list": ("GET", "/api/v1/agent/subscription"),
     "subscribe_update": ("PATCH", "/api/v1/agent/subscription"),
+    # item 152：打板细节 / 板块成分 / 名称解析
+    "sector_members_get": ("GET", "/api/v1/market/sector/{sector_code}/members"),
+    "resolve_code_get": ("GET", "/api/v1/market/resolve"),
+    "seal_snapshot_get": ("GET", "/api/v1/market/seal-snapshot/{code}"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -72,6 +76,9 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "candidate_get": {"code": "600519"},
     "minute_get": {"code": "600519"},
     "stock_profile_get": {"code": "600519"},
+    "sector_members_get": {"code": "BK0475"},
+    "resolve_code_get": {"q": "东晶电子"},
+    "seal_snapshot_get": {"code": "002199"},
     "agenda_done": {"agenda_id": 1},
     "playbook_update": {"key": "daban"},
     "playbook_delete": {"key": "daban"},
@@ -144,6 +151,8 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
     method, path = NEW_TOOLS[tool_name]
     if "{code}" in path:
         path = path.format(code=REQUIRED_ARGS[tool_name]["code"])
+    if "{sector_code}" in path:
+        path = path.format(sector_code=REQUIRED_ARGS[tool_name]["code"])
     if "{key}" in path:
         path = path.format(key=REQUIRED_ARGS[tool_name]["key"])
     if "{name}" in path:

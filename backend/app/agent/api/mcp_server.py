@@ -994,8 +994,78 @@ async def zt_reasons_get(trade_date: TradeDate = None) -> dict[str, Any]:
         return _gap(exc)
 
 
-# ------------------------------------------------------------------- 分析 10
+@server.tool(
+    description="板块成分股：某行业/概念板块当前的成分股列表（含现价、涨跌幅、成交额、换手率）。"
+    "何时用：涨停池里出现新题材、想知道「这个板块还有谁没涨」时；板块水位/资金流用 sector_board_get、"
+    "sector_flow_get，个股详情用 stock_profile_get。"
+    "参数：code=板块代码（如 BK0475，**不是** 6 位股票代码，也不是板块名——名字先用 resolve_code_get 换成代码）；"
+    "kind 可选 industry/concept，**只做校验不筛选**：和本地板块分类对不上直接报错，防止拿错代码；"
+    "page 默认 1；page_size 默认 200（上限）。"
+    "返回：fact.sector_code/sector_name/kind/count/members[]（code/name/price/change_pct/amount/turnover_pct）"
+    "+ fact.gap_fields（成分股接口给不到封单额/连板数/首封时间/流通市值/权重，写明该去哪个工具取）+ pagination。"
+    "失败：gap 表示上游没返回该板块成分（代码可能已失效）；count=0 说明这个板块当日没有成分股。"
+)
+async def sector_members_get(
+    code: Annotated[str, Field(description="板块代码，如 BK0475")],
+    kind: Annotated[str | None, Field(description="industry / concept：只校验不筛选")] = None,
+    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[int, Field(description="每页几条，默认 200（上限）", ge=1, le=200)] = 200,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"page": page, "page_size": page_size}
+    if kind:
+        params["kind"] = kind
+    try:
+        return await _request("GET", f"/api/v1/market/sector/{code}/members", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
 
+
+@server.tool(
+    description="名称→代码解析：把「东晶电子」「yhdz」这类说法换成候选股票代码（带交易所与板块）。"
+    "何时用：拿到的是名字而不是 6 位代码，且下一步要调 quote_get/kline_get/order_place 之前；"
+    "已经知道代码就别调，直接传 code。"
+    "参数：q=名称/拼音/首字母/代码片段（**参数名是 q**，传 name/keyword 会被拒）；limit 默认 5、上限 20。"
+    "返回：fact.query/count/exact/ambiguous/resolved/candidates[]（code/name/exchange=SH|SZ|BJ/board/is_st/"
+    "price/change_pct）。`exact=true` 表示精确命中名字或代码；`ambiguous=true` 表示命中多个且没有精确命中，"
+    "**此时 resolved 为 null，要自己按板块/涨幅确认，不要拿 candidates[0] 当答案**。"
+    "失败：gap 表示本地证券表没有匹配（换全称或拼音首字母再试，别用同一个说法重试）。"
+)
+async def resolve_code_get(
+    q: Annotated[str, Field(description="名称 / 拼音 / 首字母 / 代码片段，如 东晶电子、yhdz、0021")],
+    limit: Annotated[int, Field(description="最多返回几个候选，默认 5，上限 20", ge=1, le=20)] = 5,
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/market/resolve", params={"q": q, "limit": limit})
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="单票封单时序：某只票最近 N 个交易日、每个采集时点的封单额/封单比/炸板次数/连板数。"
+    "何时用：判断封板质量（封单是不是越来越薄、有没有炸板），尤其接力打板前；"
+    "当日涨停/连板梯队用 limit_up_pool_get、limit_up_ladder_get，实时盘口（含五档）用 quote_get。"
+    "参数：code=6 位股票代码（名字先用 resolve_code_get）；trade_date 省略=最近 days 个交易日（`date` 是别名）；"
+    "days 默认 5、上限 20。"
+    "返回：fact.code/name/dates[]/slots[]（trade_date/slot/ts/price/seal_amount/seal_ratio/break_count/"
+    "board_count/first_limit_time/late）+ fact.daily[]（每日最后一个时点汇总）+ fact.latest_ts。"
+    "seal_ratio 是 ratio（0.052=5.2%，封单额/流通市值）；slot 只有 10:00/11:00/14:30/15:00 四个。"
+    "失败：gap 表示该票在这些交易日没有封单快照——只有当日进过涨停池才有记录，**不是封单为 0**。"
+)
+async def seal_snapshot_get(
+    code: Annotated[str, Field(description="6 位股票代码，如 002199")],
+    trade_date: TradeDate = None,
+    days: Annotated[int, Field(description="取最近几个有记录的交易日，默认 5，上限 20", ge=1, le=20)] = 5,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"days": days}
+    if trade_date:
+        params["trade_date"] = trade_date.isoformat()
+    try:
+        return await _request("GET", f"/api/v1/market/seal-snapshot/{code}", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# ------------------------------------------------------------------- 分析 10
 
 @server.tool(
     description="读工作台：当前论点/盯盘清单/待解问题/约束。"

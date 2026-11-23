@@ -11,7 +11,7 @@ packages 链接，所以「装什么、装哪版、装没装上」必须由服�
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import PlainTextResponse, Response
 
 from app.agent.listener import CAPABILITIES, MIN_PYTHON, __version__
@@ -20,9 +20,14 @@ from app.identity.application.presence import ONLINE_TTL_SECONDS, is_online
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_utc, to_beijing_iso
 
-router = APIRouter(prefix="/api/v1/listener", tags=["listener"])
+router = APIRouter(
+    prefix="/api/v1/listener", tags=["listener"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 
 def _base_url(request: Request) -> str:

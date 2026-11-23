@@ -4,7 +4,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from app.identity.api.deps import AgentIdentityDep, OwnerDep
@@ -14,6 +14,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.events.domain.models import AccessLevel
 from app.shared.events.infrastructure.access import SESSION_HEADER, access_of_session
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.application import breaker as breaker_uc
 from app.trading.application import kill_switch as kill_switch_uc
 from app.trading.application import orders as order_uc
@@ -23,7 +24,11 @@ from app.trading.domain.breaker import BreakerStatus
 from app.trading.domain.mandate import MandateLimits
 from app.trading.infrastructure.container import TradingContainer
 
-router = APIRouter(prefix="/api/v1", tags=["trading"])
+router = APIRouter(
+    prefix="/api/v1", tags=["trading"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 def _as_items(result) -> dict:
     """统一口径：`fact` 一律 `{items, count}`（此前持仓/委托/成交返回裸数组）。"""
