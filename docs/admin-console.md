@@ -209,7 +209,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | anomaly_pause 规则 | 异常下单三阈值只读展示 | ✅ 已落地（阈值不开放后台改，改口径=改事故定义） |
 | 初始配额 | 新建角色时 mandate 的默认值（`risk.default.*` 四键，走配置中心写接口） | ✅ 已落地：风控页数值输入 + 保存 |
 | 风控参数 | 限额 / 闸门 / 冷却时间编辑 | ❌ 不做（决策见 `docs/risk-control.md` §四） |
-| 自检 | 数据库 / 事件流 / 采集链路 / 撮合 / 调度器健康检查，手动触发 | ✅ 已落地：`GET /admin/risk/checks`，五个只读探针聚合，前端风控页「运行自检」 |
+| 自检 | 数据库 / 事件流 / 采集链路 / 撮合 / 调度器 / 本金池健康检查，手动触发 | ✅ 已落地：`GET /admin/risk/checks`，六个只读探针聚合，前端风控页「运行自检」 |
 | 通知测试 | 各通道发送测试消息 | ✅ 已落地：`GET /admin/notifications*` 三读 + `POST /admin/notifications/test`，写一条 `kind=test` 的站内信自证链路 |
 
 > **已落地（2026-11-22，管理端）**：`/admin/notifications` 页面 + `GET /api/v1/admin/notifications`、`GET /api/v1/admin/notifications/stats`、`GET /api/v1/admin/notifications/channels`、`POST /api/v1/admin/notifications/test`（`backend/app/notification/api/admin_routes.py`、`application/admin.py`、`domain/ports.py` 的 `AdminNotificationPort`、`infrastructure/repository.py` 的只读投影、`frontend/src/pages/admin/AdminNotificationsPage.tsx`）。

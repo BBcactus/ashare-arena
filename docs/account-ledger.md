@@ -2,7 +2,7 @@
 title: 账户资金模型
 aliases: [Account Ledger, 资金账务]
 status: stable
-updated: 2026-11-21
+updated: 2026-11-23
 tags: [doc/reference, domain/trading, domain/account]
 code_anchor: [backend/app/trading]
 ---
@@ -108,6 +108,23 @@ available_cash = cash − frozen_cash
 
 - 每日盘后跑 `oms_recon` 对账，任何一条不成立 → 报警 + 冻结该账户。
 - 成交写四张表（trade + position + ledger×2 + capital_account）必须同一事务，缺一即账实不符。
+
+### 本金池不变量（用户级）
+
+本金池（`user_capital`）是**用户**的资金池，agent 账户从池里领钱——归属按 `agent.owner_user_id → user_account.principal_id` 解析，不看账户自身的 `principal_id`。因此对每个有归属的用户 principal：
+
+```
+Σ capital_account.initial_capital（该用户名下未归档账户）
+  = user_capital.total_capital − user_capital.available_capital
+  = Σ capital_transfer（allocate 为正，withdraw / refund 为负）
+```
+
+三者必须同时成立，任何一条不符 → 自检 `capital_pool` 探针报 `warn`（`detail` 给出 principal_id 与差额），不自动扣款。
+
+**历史回填**：本金池 2026-11-22 才上线，之前建的账户没有走过扣池。一次性脚本 `backend/scripts/reconcile_capital_pool.py` 默认 dry-run，`--apply` 才写库：
+- 只补 `diff > 0`（池少扣）：`available_capital -= diff` + 每个账户一条 `capital_transfer(kind='allocate')`，`note` 标注「历史回填」，`dedupe_key` 为 `reconcile:capital-pool:account:<id>`，重复执行第二次报 0 差异。
+- `diff < 0`（池多扣）只报告，不自动加回；差口与「初始资金 − 账户净入金」不一致、或池可用不够补时同样只报告，转人工。
+- 无 `user_capital` 行的 principal（agent 自有 principal）只列在「无归属账户」里，**不代为建池**——池是用户级概念，agent principal 的资金来源要 owner 定。
 
 ## 六、防跑偏铁律
 

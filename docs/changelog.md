@@ -1150,3 +1150,14 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 文档：`docs/api-reference.md` 该行补 `position_count` / `gaps` / 归档与 404 口径。
 - 验证：`pytest tests -q` **1490 passed, 5 skipped**；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261208_shared_flag`（本片不加迁移）；`check_docs.py` 0 error 0 warning。
 - 已知限制：账户改名 / 归档 / 删除的用户侧接口仍未实现（本片按设计只做只读详情，写操作全在管理后台）。
+
+### ✅ 已落地：本金池对账——历史遗留账户未扣用户本金（2026-11-23）
+
+- 断链（owner 原话）：「还有之前有几个脏账户，没有扣除用户本金。」真库实测：用户 awu（principal 3）池 `total 1,000,000 / available 900,000`，`capital_transfer` 只有一条 `allocate 100,000`（账户 #26）；但名下还有 #9（20 万，personal）、#17（10 万，contest，归属 awu-alpha）两个账户**从没走过扣池流水**——池显示已用 10 万，实际已分配 40 万（另有 agent awu 自己的 #8 10 万无归属）。根因是本金池功能 2026-11-22 才上线，这 3 个账户建得更早，属历史遗留，**不是** `AllocateCapital` 的逻辑 bug（该文件未改）。
+- 口径修正：对账按**用户 principal** 分组——agent 账户经 `agent.owner_user_id → user_account.principal_id` 归到用户名下，而不是按账户自身 `principal_id`。否则 #17（principal 4）会被当成「另一个 principal 无池记录」，凑不出 owner 说的「另外 30 万」。无归属的 #8 只报告、不建池（池是用户级概念，agent principal 的资金来源要 owner 定）。
+- 一次性脚本 `backend/scripts/reconcile_capital_pool.py`（新）：默认 dry-run 只打印，`--apply` 才写。三层校验：`diff = Σinitial_capital − (total − available)`；差额必须等于「初始资金 − 账户净入金（allocate − withdraw − refund）」，不等记 `mismatch`；`available − diff < 0` 记 `insufficient`——两者都只报告不落库。`diff < 0`（池多扣）同样只报告。补扣按账户拆流水，`dedupe_key = reconcile:capital-pool:account:<id>`、`note = 历史回填：本金池上线前建账，补记分配`，同一事务内递推 `pool_balance_after`，重复执行第二次报 0 差异。
+- 固化进自检：`backend/app/trading/infrastructure/selfcheck/capital_pool.py`（新）用 `owners` CTE 把账户归到用户 principal，左连 `user_capital` 比对，不一致 `warn` 并在 `detail` 列 principal_id 与差额（无池记录也 `warn`，query 异常 `fail`）；挂进 `build_selfcheck_probes`（`backend/app/trading/infrastructure/selfcheck/__init__.py`），管理端「运行自检」从五个探针变六个，**沿用既有 `RunSelfCheck`，没碰数据健康的表新鲜度体系**。
+- 测试 `backend/tests/test_capital_reconcile.py` 15 条：真库形状（#8/#9/#17/#26 + 池 90 万）报 30 万缺口且 dry-run 零写入；`--apply` 后池 60 万、两条回填流水、pool_balance_after 700,000→600,000、第二次 0 差异；池多扣 / 无池 / 可用不足 / 差额不可解释四种情形均只报告；withdraw/refund 抵扣净入金；归档账户排除并报告；自检探针 ok/warn/missing_pool/unattributed 与查询失败 `fail`。
+- 真库 dry-run（只读，未写库）：`principal 3（awu）· 需补扣`；账户合计 400,000.00；池已扣 100,000.00；差额 300,000.00；明细 #9 缺口 200,000、#17 缺口 100,000、#26 缺口 0；无归属账户 #8（principal 2）100,000；汇总「需补扣 1 个 principal / 300,000.00；扣多 0；无池 0；跳过 0；无归属账户 1」。探针真库结果 `warn`，detail「本金池与账户不一致：principal 3 差额 300000.00（账户合计 400000.00，池已扣 100000.00）」。
+- 验证：`pytest tests -q` **1525 passed, 5 skipped**；`ruff check app tests` All checks passed；`python ../scripts/check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261209_chat_dm_read`（本片不加迁移）。`--apply` 留待 owner 在收盘后执行——后端改动合并即重启，交易时段不动生产。
+- 已知限制：脚本只处理「账户初始资金 vs 池已扣」这一条不变量，账户 `cash` 与 `initial_capital + Σledger` 的偏差另有人工对账口径；agent 自有 principal（无 owner）的账户资金来源仍待 owner 定义。
