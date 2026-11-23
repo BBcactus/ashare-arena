@@ -116,7 +116,7 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
         )}
       </div>
 
-      <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_320px]">
+      <div className="grid gap-3 xl:grid-cols-[minmax(0,400px)_minmax(0,1fr)] xl:items-start">
         <Card>
           <CardContent className="p-3">
             {calendar.isLoading ? (
@@ -137,9 +137,16 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
           </CardContent>
         </Card>
 
-        <div className="lg:h-full">
+        <div className="min-w-0">
           {calendar.isLoading ? (
-            <Skeleton className="h-40 w-full" />
+            <div className="space-y-3">
+              <Skeleton className="h-12 w-full" />
+              <div className="grid gap-3 md:grid-cols-2">
+                <Skeleton className="h-40 w-full" />
+                <Skeleton className="h-40 w-full" />
+                <Skeleton className="h-24 w-full md:col-span-2" />
+              </div>
+            </div>
           ) : (
             <CalendarDayPanel day={selectedDay} showAgent={!fixed && agentFilter === null} />
           )}
