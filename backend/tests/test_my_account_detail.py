@@ -381,6 +381,7 @@ async def _repository_or_skip():
 
 @pytest.mark.asyncio
 async def test_activity_counts_match_real_rows() -> None:
+    from app.identity.infrastructure.models import Principal
     from app.trading.infrastructure.models import (
         CapitalAccount,
         OmsLedger,
@@ -392,9 +393,18 @@ async def test_activity_counts_match_real_rows() -> None:
     engine, session_factory, repository_cls = await _repository_or_skip()
     try:
         async with session_factory() as session:
-            # 用随机 principal 避开开发库里真实的账户，事务结束统一回滚
+            # 用随机 principal 避开开发库里真实的账户，事务结束统一回滚。
+            # principal_id 是外键，必须先造主体行，否则真库上直接 IntegrityError
+            # （worktree 连不上库时这条用例 skip，所以只有开发库会暴露）。
+            principal = Principal(
+                kind="user", display_name=f"test-{uuid.uuid4().hex[:8]}"
+            )
+            session.add(principal)
+            await session.flush()
+
             account = CapitalAccount(
-                principal_id=900_000_000 + uuid.uuid4().int % 1_000_000,
+                principal_id=principal.id,
+                name=f"测试账户 {uuid.uuid4().hex[:6]}",
                 initial_capital=Decimal("100000.00"),
                 cash=Decimal("100000.00"),
                 withdrawable_cash=Decimal("100000.00"),

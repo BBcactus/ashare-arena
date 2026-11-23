@@ -126,7 +126,8 @@ export type EventSubjectType =
   | "probe"
   | "sector"
   | "stock"
-  | "system";
+  | "system"
+  | "watch_item";
 
 export const AGENT_STATUS_LABEL: Record<AgentStatus, string> = {
   active: "活跃",
@@ -249,6 +250,7 @@ export const EVENT_SUBJECT_LABEL: Record<EventSubjectType, string> = {
   sector: "板块",
   stock: "个股",
   system: "系统",
+  watch_item: "自选",
 };
 
 export const LIVENESS_LABEL: Record<Liveness, string> = {
