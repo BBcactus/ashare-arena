@@ -13,7 +13,12 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 from app.shared.kernel.errors import InvalidArgument
-from app.shared.kernel.pagination import paginate
+from app.shared.kernel.pagination import (
+    attach_pagination,
+    clamp,
+    page_fact,
+    page_meta,
+)
 from app.shared.kernel.pinyin import pinyin_of
 from app.shared.kernel.result import ToolResult, jsonable
 from app.shared.kernel.time import combine_cn, now_utc
@@ -134,9 +139,10 @@ class GetLimitUpDates:
         size = min(max(limit, 1), LIMIT_UP_DATES_MAX)
         async with self._repo_scope() as repo:
             ascending = await repo.list_limit_up_dates(limit=size)  # type: ignore[attr-defined]
+            total = await repo.count_limit_up_dates()  # type: ignore[attr-defined]
         dates = list(reversed(ascending))
         return ToolResult.ok_result(
-            {"dates": dates, "count": len(dates)},
+            {"dates": dates, "count": len(dates), "total": total},
             as_of=now_utc(),
             evidence="emotion_daily.trade_date ∩ zt_pool.trade_date",
             notes=[] if dates else ["limit_up_dates.empty"],
@@ -214,9 +220,11 @@ def merge_same_title(rows: list[dict], limit: int) -> list[dict]:
     return picked[:limit]
 
 
-# 资讯全量拉取的安全上限：库里 ~1.8 万行，先全量去重再分页才对得上 total；
-# 上限只防未来暴涨把内存打满，正常量级不会触发。
-NEWS_SEARCH_MAX = 20000
+# 资讯全量拉取的安全上限：去重与分页都在内存里做，必须先把匹配行拉全才能算对 total。
+# 2026-11-24 实测库里有 20296 行，旧上限 20000 已经**实际截断**（total 少 296）；
+# 抬到 60000 并保留 `scan_truncated` 标记，未来再超限时调用方能看到 total 只是下界，
+# 而不是静默少一截。
+NEWS_SEARCH_MAX = 60000
 # 单页上限：比通用分页（200）更小，资讯页一次看不了那么多
 NEWS_PAGE_SIZE_MAX = 100
 
@@ -271,21 +279,25 @@ class GetNews:
             )
         if not rows:
             return ToolResult.missing("news.empty", as_of=now_utc())
+        # 读取上限被顶满时 total 只是下界：必须自报，不能把「扫到 60000」当成全库。
+        scan_truncated = len(rows) >= NEWS_SEARCH_MAX
         # 指定 source 时是「只看某源」，不能再按主源归并，否则会把别的源的重复项算进来
         if not source:
             rows = merge_same_title(rows, len(rows))
-        # 分页走共享信封（`items` + `pagination` + `count`），与其它列表接口同一口径；
+        # 分页走共享信封（`items` + `pagination` + `count` + `truncated`），
         # 扁平的 page/page_size/total/total_pages 是 NewsPage 早已消费的旧字段，保留不改。
-        paged = paginate(rows, page=max(1, page), page_size=safe_size)
-        meta = paged["pagination"]
-        page_rows = paged["items"]
-        fact = {
-            "count": meta["total"],
-            **meta,
-            "news": page_rows,
-            "items": page_rows,
-            "pagination": meta,
-        }
+        fact = page_fact(
+            {"news": rows, "scan_truncated": scan_truncated},
+            key="news",
+            page=max(1, page),
+            page_size=safe_size,
+        )
+        fact.update(fact["pagination"])  # 扁平兼容字段与 pagination 同值
+        if scan_truncated:
+            fact["page_note"] = (
+                f"{fact['page_note']}；本地读取上限 {NEWS_SEARCH_MAX} 条已顶满，"
+                "total 只是下界（可能还有更早的资讯未参与去重）"
+            )
         return ToolResult.ok_result(fact, as_of=now_utc())
 
 
@@ -315,16 +327,49 @@ class GetNewsStats:
 
 
 class GetAuction:
-    """集合竞价榜：某交易日竞价额前 N 名（默认最近一天）。"""
+    """集合竞价榜：某交易日竞价额前 N 名（默认最近一天），SQL 分页 + 真实 total。
+
+    本地 `auction_daily` 单日 5523 行（2026-11-20 实测），旧实现 `limit=min(limit, 200)`
+    只回前 200 且不说总量，调用方会把「前 50」当成全部。现在按 `page/page_size`
+    下推到 SQL（`OFFSET/LIMIT`），同一次查询同时取 `count(*)` 作为 total。
+    """
 
     def __init__(self, repo_scope: RepoScope) -> None:
         self._repo_scope = repo_scope
 
-    async def execute(self, *, trade_date=None, limit: int = 50) -> ToolResult:
+    async def execute(
+        self, *, trade_date=None, page: int = 1, page_size: int = 50
+    ) -> ToolResult:
+        safe_page, safe_size = clamp(page, page_size)
         async with self._repo_scope() as repo:
-            fact = await repo.auction_top(trade_date=trade_date, limit=min(limit, 200))
+            fact = await repo.auction_top(  # type: ignore[attr-defined]
+                trade_date=trade_date,
+                limit=safe_size,
+                offset=(safe_page - 1) * safe_size,
+            )
+        total = int(fact.get("total") or 0)
+        # 今天没有竞价数据是「数据没到」，不是截断：走 gap，不写 truncated 信封。
+        # 注意先判 total==0 再判 rows：页码越界时 rows 也可能为空（offset 超出末尾），
+        # 那是「页号太大」而不是「当日没数据」，要按末页重查而不是报 gap。
+        if total == 0:
+            return ToolResult.missing("auction.empty", as_of=now_utc())
+        meta = page_meta(safe_page, safe_size, total)
+        if meta["page"] != safe_page:
+            # 页码越界（如 total=5523、请求第 200 页）：按收敛后的页重查一次，
+            # 不能返回空 rows + page=最后一页的错位响应。
+            async with self._repo_scope() as repo:
+                fact = await repo.auction_top(  # type: ignore[attr-defined]
+                    trade_date=fact["trade_date"],
+                    limit=safe_size,
+                    offset=(meta["page"] - 1) * safe_size,
+                )
         if not fact.get("rows"):
             return ToolResult.missing("auction.empty", as_of=now_utc())
+        if "total" in fact:
+            fact.pop("total")
+        fact = attach_pagination(
+            fact, key="rows", page=meta["page"], page_size=safe_size, total=total
+        )
         return ToolResult.ok_result(fact, as_of=now_utc())
 
 

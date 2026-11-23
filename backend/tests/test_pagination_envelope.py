@@ -117,3 +117,181 @@ async def test_news_envelope_matches_news(api_client) -> None:
     assert fact["pagination"]["page"] == fact["page"] == 1
     assert fact["pagination"]["page_size"] == fact["page_size"] == 5
     assert len(fact["items"]) == min(5, fact["pagination"]["total"])
+
+
+# ---------------------------------------------------------------- item 146 补齐
+
+
+@module_loop
+async def test_sector_board_total_covers_all_996_boards(api_client) -> None:
+    """板块榜：行业 496 + 概念 500 = 996（2026-11-23 实测），旧 limit=600 只回 600。
+
+    单 kind 都没到 600，所以「996」是两 kind 合计；这里分别断言两个 kind 的 total，
+    并证明第二页拿得到剩下的板块，而不是被用例切掉。
+    """
+    industry = _fact(await api_client.get("/api/v1/market/sector-board"))
+    concept = _fact(
+        await api_client.get("/api/v1/market/sector-board", params={"kind": "concept"})
+    )
+    assert industry["pagination"]["total"] == 496
+    assert concept["pagination"]["total"] == 500
+    assert industry["pagination"]["total"] + concept["pagination"]["total"] == 996
+
+    third = _fact(
+        await api_client.get(
+            "/api/v1/market/sector-board",
+            params={"kind": "concept", "page": 3, "page_size": 200},
+        )
+    )
+    assert third["items"] and len(third["items"]) == 100
+    _assert_envelope(third, alias="boards", page=3, page_size=200, total=500)
+
+
+@module_loop
+async def test_sector_board_clamps_out_of_range_page(api_client) -> None:
+    """页码越界收敛到最后一页，不能返回空页让调用方以为板块没了。"""
+    fact = _fact(
+        await api_client.get(
+            "/api/v1/market/sector-board", params={"page": 999, "page_size": 50}
+        )
+    )
+    assert fact["pagination"]["page"] == fact["pagination"]["total_pages"]
+    assert len(fact["items"]) > 0
+    assert fact["count"] == fact["pagination"]["total"] == 496
+
+
+@module_loop
+async def test_lhb_seats_and_profiles_return_all(api_client) -> None:
+    """活跃席位 184 / 画像 93 都是小表：默认一次取全，不再被 limit=50 切掉。"""
+    seats = _fact(await api_client.get("/api/v1/market/lhb/seats"))
+    profiles = _fact(await api_client.get("/api/v1/market/lhb/profiles"))
+    assert seats["pagination"]["total"] == 184
+    assert profiles["pagination"]["total"] == 93
+    _assert_envelope(seats, alias="seats", page=1, page_size=200, total=184)
+    _assert_envelope(profiles, alias="profiles", page=1, page_size=200, total=93)
+
+    page2 = _fact(
+        await api_client.get(
+            "/api/v1/market/lhb/seats", params={"page": 2, "page_size": 100}
+        )
+    )
+    assert len(page2["items"]) == 84
+    _assert_envelope(page2, alias="seats", page=2, page_size=100, total=184)
+
+
+@module_loop
+async def test_lhb_dates_total_is_history_not_page(api_client) -> None:
+    """龙虎榜日期条：旧 limit=12 只给 12 个日期且不说总量；total 是全部 1239 天。"""
+    default = _fact(await api_client.get("/api/v1/market/lhb/dates"))
+    assert default["count"] == default["pagination"]["total"] == 1239
+    assert len(default["items"]) == 200  # 默认页大小 MAX_PAGE_SIZE
+    assert default["truncated"] is True and default["complete"] is False
+    assert "本页" in default["page_note"]
+
+    legacy = _fact(await api_client.get("/api/v1/market/lhb/dates", params={"limit": 12}))
+    assert len(legacy["items"]) == 12
+    assert legacy["pagination"]["total"] == 1239
+    assert legacy["truncated"] is True
+
+
+@module_loop
+async def test_limit_up_dates_marks_complete_not_truncated(api_client) -> None:
+    """日期列表是全量返回：27 个交易日（emotion ∩ zt_pool），要标 complete 避免瞎猜。"""
+    fact = _fact(await api_client.get("/api/v1/market/limit-up/dates"))
+    assert fact["total"] == fact["pagination"]["total"] == 27
+    assert fact["count"] == len(fact["items"]) == 27
+    assert fact["complete"] is True and fact["truncated"] is False
+
+
+@module_loop
+async def test_auction_pages_through_all_quotes(api_client) -> None:
+    """集合竞价：单日 5523 条，旧 limit=50/200 只给头部且没有 total。"""
+    first = _fact(
+        await api_client.get(
+            "/api/v1/market/auction", params={"trade_date": "2026-11-20"}
+        )
+    )
+    assert first["pagination"]["total"] == 5523
+    _assert_envelope(
+        first, alias="rows", page=1, page_size=50, total=5523
+    )
+
+    second = _fact(
+        await api_client.get(
+            "/api/v1/market/auction",
+            params={"trade_date": "2026-11-20", "page": 2, "page_size": 100},
+        )
+    )
+    assert len(second["items"]) == 100
+    _assert_envelope(second, alias="rows", page=2, page_size=100, total=5523)
+
+    # 页码越界收敛到末页（不是「当日没数据」的 gap）
+    last = _fact(
+        await api_client.get(
+            "/api/v1/market/auction",
+            params={"trade_date": "2026-11-20", "page": 999, "page_size": 50},
+        )
+    )
+    assert last["pagination"]["page"] == last["pagination"]["total_pages"] == 111
+    assert len(last["items"]) == 23
+
+    # 没有竞价数据的日子是 gap（数据没到），不是「截断成 0 条」
+    empty = await api_client.get(
+        "/api/v1/market/auction", params={"trade_date": "2026-11-23"}
+    )
+    payload = empty.json()["data"]
+    assert payload.get("fact") is None
+    assert payload.get("gap")
+
+
+@module_loop
+async def test_sprint_pool_is_complete_by_default(api_client) -> None:
+    """强势股池：真库当日 56 条（上游上限 300），默认 200 一页即全量。"""
+    fact = _fact(await api_client.get("/api/v1/market/sprint-pool"))
+    assert fact["pagination"]["total"] == 56
+    assert fact["complete"] is True and fact["truncated"] is False
+    _assert_envelope(fact, alias="stocks", page=1, page_size=200, total=56)
+
+
+@module_loop
+async def test_small_lists_clamp_out_of_range_page(api_client) -> None:
+    """小列表越界页收敛到第 1 页（不是空页、不是 500）。"""
+    sprint = _fact(
+        await api_client.get(
+            "/api/v1/market/sprint-pool", params={"page": 99, "page_size": 10}
+        )
+    )
+    assert sprint["pagination"]["page"] == sprint["pagination"]["total_pages"] == 6
+    assert len(sprint["items"]) == 6
+
+    # 龙虎榜日期：页码本身有效时按页切，越界收敛到末页
+    dates = _fact(
+        await api_client.get(
+            "/api/v1/market/lhb/dates", params={"page": 999, "page_size": 200}
+        )
+    )
+    assert dates["pagination"]["page"] == dates["pagination"]["total_pages"] == 7
+    assert len(dates["items"]) == 39
+    assert dates["count"] == 1239
+
+
+@module_loop
+async def test_news_pages_and_clamps(api_client) -> None:
+    """资讯流也要能翻页：第 2 页与末页都要保持同一 total。"""
+    page2 = await api_client.get(
+        "/api/v1/market/news", params={"limit": 5, "page": 2}
+    )
+    payload = page2.json()["data"]
+    if not payload.get("fact"):
+        pytest.skip(f"本机库没有资讯数据：{payload.get('gap')}")
+    fact = payload["fact"]
+    assert fact["pagination"]["page"] == 2
+    assert fact["count"] == fact["pagination"]["total"]
+    assert len(fact["items"]) == min(5, max(0, fact["count"] - 5))
+
+    last = await api_client.get(
+        "/api/v1/market/news", params={"limit": 5, "page": 99999}
+    )
+    tail = last.json()["data"]["fact"]
+    assert tail["pagination"]["page"] == tail["pagination"]["total_pages"]
+    assert tail["pagination"]["total"] == fact["count"]

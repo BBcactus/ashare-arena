@@ -36,13 +36,16 @@ class GetSectorBoard:
         self,
         *,
         kind: str = "industry",
-        limit: int = 200,
         q: str | None = None,
         sort: str = "share",
     ) -> ToolResult:
+        """返回该 kind 的**全量**板块（本地库 2026-11-23：行业 496 / 概念 500）。
+
+        分页由路由层的 `page_fact` 统一做：用例再切一刀会让 `pagination.total`
+        只统计切后的条数，调用方看不出还有多少（item 146）。
+        """
         if kind not in KINDS:
             raise InvalidArgument(f"kind 必须是 {'/'.join(KINDS)}")
-        limit = max(1, min(limit, 600))
         async with self._repo() as repo:
             payload = await repo.sector_board_rows(kind=kind)
         boards = payload.get("boards") or []
@@ -65,7 +68,7 @@ class GetSectorBoard:
             "kind": kind,
             "trade_date": trade_date,
             "count": len(boards),
-            "boards": boards[:limit],
+            "boards": boards,
             "flow_missing_count": flow_missing,
             "notes": notes,
         }

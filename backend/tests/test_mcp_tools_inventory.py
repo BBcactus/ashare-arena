@@ -164,11 +164,17 @@ async def test_default_params(calls: _Recorder) -> None:
     await mcp_server.sector_flow_get()
     assert calls.calls[-1]["params"] == {"kind": "industry", "page": 1, "page_size": 200}
     await mcp_server.auction_get()
-    assert calls.calls[-1]["params"] == {"limit": 50}
+    assert calls.calls[-1]["params"] == {"limit": 50, "page": 1}
+    await mcp_server.auction_get(page=3, page_size=100)
+    assert calls.calls[-1]["params"] == {"limit": 50, "page": 3, "page_size": 100}
     await mcp_server.sector_water_get()
     assert calls.calls[-1]["params"] == {"kind": "industry", "limit": 8}
     await mcp_server.sprint_pool_get()
-    assert "params" not in calls.calls[-1]
+    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
+    await mcp_server.news_get()
+    assert calls.calls[-1]["params"] == {"limit": 20, "page": 1}
+    await mcp_server.news_get(limit=5, page=2)
+    assert calls.calls[-1]["params"] == {"limit": 5, "page": 2}
     await mcp_server.plan_list()
     assert calls.calls[-1]["params"] == {"limit": 50}
     await mcp_server.note_list()

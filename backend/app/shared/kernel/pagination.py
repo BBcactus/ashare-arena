@@ -7,6 +7,8 @@
 - `fact.count`：总条数，恒等于 `pagination.total`（本页条数看 `len(items)`，不要用 `count`）；
 - `fact.truncated`：本页不是全部（`true` 时调用方绝不能把 `len(items)` 当总量）；
   与 `minute_get` 的 `fact.truncated` 同一含义，agent 只需认这一个字段；
+- `fact.complete`：`true` 表示这一页就是全部（与 `truncated` 互为反义，给「全量返回」的
+  日期/池类列表一个显式口径；调用方不必靠 `len(items) < total` 自己推）；
 - `fact.page_note`：一句可读提示（本页 N 条 / 共 M 条），给不看分页结构的调用方兜底；
 - 兼容别名（`stocks` / `rows` / `sectors` / `boards` / `news`）：值与 `items` 相同（同一页），
   供旧前端 / 旧调用继续读；新代码只写 `items`；
@@ -88,6 +90,7 @@ def attach_pagination(
     page_size: int | None,
     total: int | None = None,
     count_key: str | None = "count",
+    aliases: tuple[str, ...] = ("items",),
 ) -> dict[str, Any]:
     """列表已经由上游分页：只补分页信封，绝不再二次切片。
 
@@ -100,9 +103,13 @@ def attach_pagination(
     meta = page_meta(safe_page, safe_size, max(0, total if total is not None else len(rows)))
     merged = dict(fact)
     merged["pagination"] = meta
+    for alias in aliases:
+        if alias != key:
+            merged[alias] = rows
     if count_key:
         merged[count_key] = meta["total"]
     merged["truncated"] = len(rows) < meta["total"]
+    merged["complete"] = not merged["truncated"]
     merged["page_note"] = _page_note(meta, len(rows))
     return merged
 
@@ -147,5 +154,6 @@ def page_fact(
     if count_key:
         merged[count_key] = meta["total"]
     merged["truncated"] = returned < meta["total"]
+    merged["complete"] = not merged["truncated"]
     merged["page_note"] = _page_note(meta, returned)
     return merged

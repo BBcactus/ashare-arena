@@ -66,7 +66,6 @@ from app.marketdata.infrastructure.models import (
 from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
 )
-from app.shared.kernel.time import to_beijing_iso
 from app.shared.kernel.trading_rules import normalize_code
 
 _POOL_TABLES = {"zt": ZtPool, "zb": ZbPool, "dt": DtPool}
@@ -1178,6 +1177,15 @@ class SqlSyncRepository:
         rows = (await self._session.execute(stmt)).scalars().all()
         return [row.isoformat() for row in reversed(rows)]
 
+    async def count_limit_up_dates(self) -> int:
+        """同时有 emotion_daily 与涨停池的交易日总数（日期选择器的分母）。"""
+        stmt = (
+            select(func.count())
+            .select_from(EmotionDaily)
+            .where(exists().where(ZtPool.trade_date == EmotionDaily.trade_date))
+        )
+        return int(await self._session.scalar(stmt) or 0)
+
     async def latest_margin(self) -> dict | None:
         stmt = select(MarginNorthDaily).order_by(MarginNorthDaily.trade_date.desc()).limit(1)
         row = (await self._session.execute(stmt)).scalars().first()
@@ -1241,9 +1249,11 @@ class SqlSyncRepository:
             for row in rows
         ]
 
-    async def recent_lhb_dates(self, *, limit: int = 12) -> list[dict]:
-        """最近 N 个有龙虎榜的交易日（按日期倒序），带当日净额与上榜家数。"""
-        stmt = select(LhbMarketStat).order_by(LhbMarketStat.trade_date.desc()).limit(limit)
+    async def recent_lhb_dates(self, *, limit: int | None = None) -> list[dict]:
+        """有龙虎榜的交易日（按日期倒序）；`limit=None` 取全量（1239 个，供调用方自己分页）。"""
+        stmt = select(LhbMarketStat).order_by(LhbMarketStat.trade_date.desc())
+        if limit is not None:
+            stmt = stmt.limit(limit)
         rows = (await self._session.execute(stmt)).scalars().all()
         return [
             {
@@ -1256,8 +1266,8 @@ class SqlSyncRepository:
             for row in rows
         ]
 
-    async def latest_seat_stats(self, *, limit: int = 50) -> list[dict]:
-        """最新一版席位画像（窗口内买卖次数、次日收益、评分等级）。"""
+    async def latest_seat_stats(self, *, limit: int | None = None) -> list[dict]:
+        """最新一版席位画像（窗口内买卖次数、次日收益、评分等级）；`limit=None` 取全量。"""
         latest = (
             await self._session.execute(
                 select(LhbSeatStats.as_of_date).order_by(LhbSeatStats.as_of_date.desc()).limit(1)
@@ -1265,14 +1275,14 @@ class SqlSyncRepository:
         ).scalar()
         if latest is None:
             return []
-        rows = (
-            await self._session.execute(
-                select(LhbSeatStats)
-                .where(LhbSeatStats.as_of_date == latest)
-                .order_by(LhbSeatStats.score.desc().nullslast())
-                .limit(limit)
-            )
-        ).scalars().all()
+        stmt = (
+            select(LhbSeatStats)
+            .where(LhbSeatStats.as_of_date == latest)
+            .order_by(LhbSeatStats.score.desc().nullslast())
+        )
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        rows = (await self._session.execute(stmt)).scalars().all()
         return [
             {
                 "seat_code": row.seat_code,
@@ -1327,16 +1337,18 @@ class SqlSyncRepository:
         return {row[0]: row[1] for row in rows}
 
     async def alias_profiles(
-        self, *, limit: int = 50, alias_type: str | None = None
+        self, *, limit: int | None = None, alias_type: str | None = None
     ) -> list[dict]:
-        """资金画像：按评分、活跃度排序的别名画像。"""
+        """资金画像：按评分、活跃度排序的别名画像；`limit=None` 取全量（93 条）。"""
         stmt = select(LhbAliasProfile).order_by(
             LhbAliasProfile.score.desc().nullslast(),
             LhbAliasProfile.activity_rank.asc().nullslast(),
         )
         if alias_type:
             stmt = stmt.where(LhbAliasProfile.alias_type == alias_type)
-        rows = (await self._session.execute(stmt.limit(limit))).scalars().all()
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        rows = (await self._session.execute(stmt)).scalars().all()
         return [
             {
                 "alias": row.alias,
@@ -1362,7 +1374,10 @@ class SqlSyncRepository:
                 "tags": row.tags or [],
                 "top_seats": row.top_seats or [],
                 "top_codes": row.top_codes or [],
-                "last_active": to_beijing_iso(row.last_active) if row.last_active else None,
+                # last_active 是 Date（不是 timestamptz），按日期序列化；走 to_beijing_iso
+                # 会在真库上抛 AttributeError: 'datetime.date' object has no attribute 'tzinfo'，
+                # 让 /lhb/profiles 直接 500（item 146 拉全 93 行时才暴露）。
+                "last_active": row.last_active.isoformat() if row.last_active else None,
             }
             for row in rows
         ]
@@ -1895,19 +1910,32 @@ class SqlSyncRepository:
             "by_topic": [{"name": row.name, "count": int(row.count)} for row in topic_rows],
         }
 
-    async def auction_top(self, *, trade_date: date | None, limit: int = 50) -> dict:
+    async def auction_top(
+        self, *, trade_date: date | None, limit: int = 50, offset: int = 0
+    ) -> dict:
+        """某日竞价榜一页（按竞价额降序）+ 该日总行数。
+
+        `total` 与 `rows` 同一次查询口径（同一 `day`）：调用方据此判断本页是否被截断，
+        不用再猜「今天到底有没有 5000 只」。`offset` 供 SQL 分页，避免把 5000+ 行
+        全捞进内存再切片。
+        """
         day = trade_date or await self._session.scalar(select(func.max(AuctionDaily.trade_date)))
         if day is None:
-            return {"trade_date": None, "rows": []}
+            return {"trade_date": None, "rows": [], "total": 0}
+        total = await self._session.scalar(
+            select(func.count()).select_from(AuctionDaily).where(AuctionDaily.trade_date == day)
+        )
         stmt = (
             select(AuctionDaily)
             .where(AuctionDaily.trade_date == day)
             .order_by(AuctionDaily.auction_amount.desc().nulls_last())
+            .offset(max(0, offset))
             .limit(limit)
         )
         rows = (await self._session.execute(stmt)).scalars().all()
         return {
             "trade_date": day,
+            "total": int(total or 0),
             "rows": [
                 {
                     "code": row.code,

@@ -128,9 +128,25 @@ async def get_limit_up_ladder(request: Request, trade_date: DateQuery = None):
 
 @router.get("/limit-up/dates")
 async def get_limit_up_dates(request: Request, limit: LimitUpDatesQuery = 90):
-    """可用交易日（倒序，最新在前）：涨停页日期切换器用，默认回看 90 天。"""
+    """可用交易日（倒序，最新在前）：涨停页日期切换器用。
+
+    `limit` 是日期条长度（旧前端语义），不是分页页大小；`total` 是「情绪 + 涨停池
+    都有数据」的全部交易日数，`complete=true` 表示这条日期条没有截断。
+    """
     result = await _container(request).get_limit_up_dates.execute(limit=limit)
-    return api_ok(result.to_dict())
+    payload = result.to_dict()
+    if payload.get("fact"):
+        total = payload["fact"].get("total")
+        payload["fact"] = attach_pagination(
+            payload["fact"],
+            key="dates",
+            page=1,
+            # 日期条没有页码：页大小取 min(limit, total)，避免 total 比一页还小时
+            # 出现 page_size=90 / 本页 27 条 的自相矛盾。
+            page_size=min(limit, total) if total else limit,
+            total=total,
+        )
+    return api_ok(payload)
 
 
 @router.get("/emotion")
@@ -169,9 +185,19 @@ async def get_broken_board_pool(
 
 
 @router.get("/sprint-pool")
-async def get_sprint_pool(request: Request):
+async def get_sprint_pool(
+    request: Request,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = MAX_PAGE_SIZE,
+):
+    """强势股池：上游单日最多 300，真库当日 56（2026-11-23）；默认 200 一页即可取全。"""
     result = await _container(request).get_sprint_pool.execute()
-    return api_ok(result.to_dict())
+    payload = result.to_dict()
+    if payload.get("fact"):
+        payload["fact"] = page_fact(
+            payload["fact"], key="stocks", page=page, page_size=page_size
+        )
+    return api_ok(payload)
 
 
 @router.get("/zt-reasons")
@@ -212,25 +238,63 @@ async def get_lhb_detail(request: Request, trade_date: DateQuery = None):
 
 
 @router.get("/lhb/dates")
-async def get_lhb_dates(request: Request, limit: int = 12):
-    result = await _container(request).get_lhb_dates.execute(limit=limit)
-    return api_ok(result.to_dict())
+async def get_lhb_dates(
+    request: Request,
+    limit: int | None = None,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery | None = None,
+):
+    """龙虎榜日期条：`limit`（旧前端）等价于首页 `page_size`；total 是全部交易日数。"""
+    result = await _container(request).get_lhb_dates.execute()
+    payload = result.to_dict()
+    if payload.get("fact"):
+        payload["fact"] = page_fact(
+            payload["fact"],
+            key="dates",
+            page=page,
+            page_size=page_size or limit or MAX_PAGE_SIZE,
+        )
+    return api_ok(payload)
 
 
 @router.get("/lhb/seats")
-async def get_lhb_seats(request: Request, limit: int = 50):
-    result = await _container(request).get_lhb_seats.execute(limit=limit)
-    return api_ok(result.to_dict())
+async def get_lhb_seats(
+    request: Request,
+    limit: int | None = None,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery | None = None,
+):
+    """活跃席位画像：默认一次取全（184 条），`limit` 旧参数等价于首页页大小。"""
+    result = await _container(request).get_lhb_seats.execute()
+    payload = result.to_dict()
+    if payload.get("fact"):
+        payload["fact"] = page_fact(
+            payload["fact"],
+            key="seats",
+            page=page,
+            page_size=page_size or limit or MAX_PAGE_SIZE,
+        )
+    return api_ok(payload)
 
 
 @router.get("/lhb/profiles")
 async def get_lhb_profiles(
-    request: Request, limit: int = 50, alias_type: str | None = None
+    request: Request,
+    limit: int | None = None,
+    alias_type: str | None = None,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery | None = None,
 ):
-    result = await _container(request).get_lhb_profiles.execute(
-        limit=limit, alias_type=alias_type
-    )
-    return api_ok(result.to_dict())
+    result = await _container(request).get_lhb_profiles.execute(alias_type=alias_type)
+    payload = result.to_dict()
+    if payload.get("fact"):
+        payload["fact"] = page_fact(
+            payload["fact"],
+            key="profiles",
+            page=page,
+            page_size=page_size or limit or MAX_PAGE_SIZE,
+        )
+    return api_ok(payload)
 
 
 @router.get("/sector-flow")
@@ -254,14 +318,15 @@ async def sector_board(
     q: str | None = None,
     page: int = 1,
     page_size: int = 50,
-    limit: int = 600,
     sort: str = "share",
 ) -> dict:
-    """板块榜（本地库）：成交额占比 + 水位 + 分位；sort=share/change/zt。"""
+    """板块榜（本地库）：成交额占比 + 水位 + 分位；sort=share/change/zt。
+
+    用例返回该 kind 全量（行业 496 / 概念 500），分页只在这里做；`total` 是板块总数。
+    旧 `limit` 参数已移除（它只切到 600，单 kind 从未触顶，却让 total 变成截断后的条数）。
+    """
     container = _container(request)
-    result = await container.get_sector_board.execute(
-        kind=kind, q=q, limit=limit, sort=sort
-    )
+    result = await container.get_sector_board.execute(kind=kind, q=q, sort=sort)
     payload = result.to_dict()
     if payload.get("fact"):
         payload["fact"] = page_fact(
@@ -456,7 +521,20 @@ async def get_auction_board(
 
 
 @router.get("/auction")
-async def get_auction(request: Request, trade_date: DateQuery = None, limit: int = 50):
-    """集合竞价榜：竞价额前 N（默认最近一天）。"""
-    result = await _container(request).get_auction.execute(trade_date=trade_date, limit=limit)
+async def get_auction(
+    request: Request,
+    trade_date: DateQuery = None,
+    limit: int | None = None,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery | None = None,
+):
+    """集合竞价榜：按竞价额倒序，`total` 是当日全市场条数（真库 5523）。
+
+    `limit` 是旧前端传的「一页多少条」，等价于首页 `page_size`；翻页用 page。
+    """
+    result = await _container(request).get_auction.execute(
+        trade_date=trade_date,
+        page=page,
+        page_size=page_size or limit or 50,
+    )
     return api_ok(result.to_dict())

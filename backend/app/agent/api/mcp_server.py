@@ -645,16 +645,22 @@ async def sector_flow_get(
     description="快讯：最近落库的新闻，按发布先后。"
     "来源：财联社（A股+题材）/ 华尔街见闻（海外宏观）/ 同花顺（国内公司）三源并发采集，"
     "同一条被多源报到时只展示一条（主源 cls>wscn>ths，库里原始记录仍保留）。"
-    "参数：limit 默认 20；不能翻页，只能取最近 N 条。"
-    "返回：fact.count/items[]（title/published_at/source；news 是同页别名）。"
-    "分页信封：count 是去重后的总条数（=pagination.total），本页条数是 len(items) 而不是 count。"
+    "参数：limit 是每页条数（默认 20、上限 100）；page 从 1 开始，可翻页。"
+    "返回：fact.count/items[]（title/published_at/source；news 是同页别名）+ pagination。"
+    "分页信封：count 是去重后的总条数（=pagination.total），本页条数是 len(items) 而不是 count；"
+    "fact.truncated=true 表示还有更早的资讯没在本页（按 total_pages 翻页），"
+    "fact.complete=true 表示本页就是全部；fact.page_note 给可读提示。"
+    "fact.scan_truncated=true 表示库大到顶到本地扫描上限（6 万条），此时 total 只是下界。"
     "失败：空列表表示采集还没写入，不是没有新闻；稍后再取。"
 )
 async def news_get(
-    limit: Annotated[int, Field(description="最多几条，默认 20", ge=1, le=100)] = 20,
+    limit: Annotated[int, Field(description="每页几条，默认 20", ge=1, le=100)] = 20,
+    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
 ) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/market/news", params={"limit": limit})
+        return await _request(
+            "GET", "/api/v1/market/news", params={"limit": limit, "page": page}
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -693,12 +699,24 @@ async def limit_up_ladder_get(trade_date: TradeDate = None) -> dict[str, Any]:
 @server.tool(
     description="强势股池：东财涨幅榜前 300 的非涨停股，找情绪票、看资金外溢。"
     "**只支持当日**：上游不认历史日期，所以没有 trade_date 参数；历史日拿不到是限制不是 bug。"
-    "返回：fact.trade_date/count/stocks[]（code/name/change_pct/amount 等，以库为准）。"
+    "参数：page 默认 1；page_size 默认 200（上限），上游单日最多 300，超过要翻页。"
+    "返回：fact.trade_date/count/stocks[]（code/name/change_pct/amount 等，以库为准）+ pagination。"
+    "分页信封：count 是当日强势股总数（=pagination.total），本页条数看 len(items)；"
+    "fact.truncated=true 表示本页不是全部（按 total_pages 翻页），fact.complete=true 表示取全。"
     "失败：gap 说明上游当日还没出榜（盘中早段），稍后再取。"
 )
-async def sprint_pool_get() -> dict[str, Any]:
+async def sprint_pool_get(
+    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[
+        int, Field(description="每页几条，默认 200（上限）", ge=1, le=200)
+    ] = 200,
+) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/market/sprint-pool")
+        return await _request(
+            "GET",
+            "/api/v1/market/sprint-pool",
+            params={"page": page, "page_size": page_size},
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -730,17 +748,27 @@ async def broken_board_pool_get(
 
 
 @server.tool(
-    description="集合竞价榜：竞价额前 N（09:25 定盘）。何时用：9:25 后看谁被抢跑、谁低开。"
-    "参数：trade_date 省略=最近交易日；limit 默认 50、上限 200。"
+    description="集合竞价榜：按竞价额倒序（09:25 定盘）。何时用：9:25 后看谁被抢跑、谁低开。"
+    "参数：trade_date 省略=最近交易日；limit 是每页条数（默认 50、上限 200，旧语义）；"
+    "page 从 1 开始翻页，page_size 与 limit 二选一（给了 page_size 就以它为准）。"
     "时点：**只在 09:25–09:31 窗口内有效**，时点外返回空/薄是上游设计，不要当成没有竞价、更不要伪造。"
-    "返回：fact.rows[]（code/name/竞价额/竞价涨跌幅等）。"
+    "返回：fact.rows[]（code/name/竞价额/竞价涨跌幅等；items 是同页别名）+ pagination。"
+    "分页信封：count 是当日有竞价数据的股票总数（=pagination.total，真库约 5500），"
+    "本页条数看 len(items)；truncated=true 表示还有没展示的（按 total_pages 翻页），"
+    "complete=true 表示当日全量都在本页。当日没有数据时走 gap（不是截断）。"
     "失败：gap 说明竞价还没定盘或已过窗口。"
 )
 async def auction_get(
     trade_date: TradeDate = None,
-    limit: Annotated[int, Field(description="竞价额前 N，默认 50，上限 200", ge=1, le=200)] = 50,
+    limit: Annotated[int, Field(description="每页条数，默认 50，上限 200", ge=1, le=200)] = 50,
+    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[
+        int | None, Field(description="每页几条（给了就覆盖 limit）", ge=1, le=200)
+    ] = None,
 ) -> dict[str, Any]:
-    params: dict[str, Any] = {"limit": limit}
+    params: dict[str, Any] = {"limit": limit, "page": page}
+    if page_size:
+        params["page_size"] = page_size
     if trade_date:
         params["trade_date"] = trade_date.isoformat()
     try:
