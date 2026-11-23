@@ -2,7 +2,7 @@
 title: Agent Bridge 桥接层
 aliases: [Agent Bridge, 桥接层]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-23
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent, backend/app/identity]
 ---
@@ -153,3 +153,19 @@ Agent Bridge 的所有实现**必须**遵守以下契约，不是后补：
 - 调度器（system 领域）**不懂业务**，每 30 秒只做三件事：①`agenda_item.due_at<=now` → 生成事件 ②事件命中订阅 → 入队 ③cron tick → 入队。
 - 合并去重、按预算裁剪 → `wake_queue` → `AgentBridge.start`（真唤醒）。
 - 调度器是"投递员"，AgentBridge 是"送信的门"。
+
+## 8. CLI 输出的噪音过滤（ACP）
+
+Listener 从 CLI 的 stdout 里取正文（`StreamParser.feed`，`backend/app/agent/listener/runner.py`）。
+外部上下文插件 ACP（billion-context）会把压缩/缓存告警当**纯文本行**打到 stdout，还会在正文里
+留下消息信封标签。这些是插件运维信息，**不属于 agent 判断，也不该出现在用户对话气泡里**：
+
+| 噪音 | 处理 |
+|---|---|
+| `📦 [ACP] …` / `❌ [ACP] …` / `[ACP] …` 整行 | 整行丢弃，不产生 `delta` |
+| `<acp …>` / `</acp>` 标签 | 从 delta 文本里剥掉 |
+| 开标签被流式截断后的行首残片 `tokens="…" type="…" time="…">` | 剥掉前缀 |
+
+过滤集中在 `_is_acp_notice`（整行）与 `_strip_acp_noise`（文本）两个函数，所有 `delta` 出口统一
+过 `feed` 的清洗；**正文中的表格 `|`、代码块、普通 `<` 符号不碰**——宁可漏剥也不吃真实内容。
+ACP 将来改标记，只改这两个函数。

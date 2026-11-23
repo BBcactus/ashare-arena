@@ -6,6 +6,12 @@ Listener 不解析 agent 的业务判断，只认「进程退出码 + 有没有�
 CLI 输出各家格式不同，由 `StreamParser` 按 preset 归一成三类信号：
 `delta`（可显示的增量文本）/ `progress`（工具调用、状态提示）/ `session`（会话号，
 供下一轮 `--resume` 续用，见 `docs/agent-chat-latency.md` 优化项 C）。
+
+**ACP 噪音过滤**：ACP（billion-context 上下文压缩插件）是外部插件，它往 stdout
+打的运维告警（`📦 [ACP] …` / `❌ [ACP] …`）和消息信封标签（`<acp …>` / `</acp>` /
+被截断后残留的 `tokens="…" type="…" time="…">`）不属于 agent 正文，不该出现在用户
+对话里。过滤集中在 `_is_acp_notice`（整行丢弃）与 `_strip_acp_noise`（文本剥离）
+两个函数，所有 `delta` 出口都过 `feed` 的统一清洗；将来 ACP 改标记只改这两个函数。
 """
 from __future__ import annotations
 
@@ -13,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import time
@@ -420,10 +427,14 @@ class StreamParser:
     def feed(self, line: str) -> list[tuple[str, object]]:
         if not line.strip():
             return []
+        if _is_acp_notice(line):
+            return []
         if self.parser == PARSER_CLAUDE:
-            return self._feed_claude(line)
-        text = _delta_of(line)
-        return [("delta", text)] if text else []
+            events = self._feed_claude(line)
+        else:
+            text = _delta_of(line)
+            events = [("delta", text)] if text else []
+        return _clean_deltas(events)
 
     # -- claude stream-json --------------------------------------------
 
@@ -683,3 +694,54 @@ def _delta_of(line: str) -> str:
                 return value
         return ""
     return line
+
+
+# -- ACP 噪音过滤（外部上下文插件的运维告警，不属于 agent 正文）-------------------
+
+#: 整行丢弃：ACP 插件把压缩/缓存告警当纯文本行打到 stdout
+_ACP_LINE_PREFIXES = ("📦 [ACP]", "❌ [ACP]", "[ACP]", "[ACP ")
+
+#: `<acp …>` / `</acp>` / 裸 `<acp`：属性里可能含 `>` 以外任意字符；
+#: 不跨行匹配，避免半截标签吃掉后面的正文
+_ACP_TAG_RE = re.compile(r"</?acp(?![A-Za-z0-9_-])(?:[ \t][^<>\n]*)?>?")
+
+#: 信封开标签被流式截断后留在行首的残片：`tokens="95" type="text" time="…">`
+#: （时间可能被截断，`[^"]*` 宽松匹配；不匹配就原样保留）
+_ACP_ENVELOPE_RE = re.compile(
+    r'^[ \t]*tokens="\d+"[ \t]+type="[^"]*"[ \t]+time="[^"]*">', re.MULTILINE
+)
+
+
+def _is_acp_notice(line: str) -> bool:
+    """整行是否 ACP 插件的运维告警行（这类行不产生任何 delta）。"""
+    return line.strip().startswith(_ACP_LINE_PREFIXES)
+
+
+def _strip_acp_noise(text: str) -> str:
+    """剥掉 delta 文本里的 ACP 信封标签与行首残片；没命中就原样返回。
+
+    只动明确的 ACP 标记，正文中的表格 `|`、代码块、普通 `<` 符号一概不碰——
+    宁可漏剥也不吃真实内容。
+    """
+    if not text:
+        return text
+    # `</acp>` 连同它后面的空白一起去掉，避免正文里留空行
+    cleaned = re.sub(r"</acp\s*>\s*", "", text)
+    cleaned = _ACP_TAG_RE.sub("", cleaned)
+    cleaned = _ACP_ENVELOPE_RE.sub("", cleaned)
+    if cleaned == text:
+        return text
+    return cleaned.strip()
+
+
+def _clean_deltas(events: list[tuple[str, object]]) -> list[tuple[str, object]]:
+    """所有 delta 的统一出口：剥 ACP 噪音，剥完为空则丢弃该条事件。"""
+    out: list[tuple[str, object]] = []
+    for kind, value in events:
+        if kind == "delta":
+            text = _strip_acp_noise(str(value))
+            if text:
+                out.append((kind, text))
+            continue
+        out.append((kind, value))
+    return out
