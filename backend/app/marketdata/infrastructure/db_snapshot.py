@@ -80,6 +80,23 @@ def _seal_time(day: date, value) -> datetime | None:
     return combine_cn(day, value)
 
 
+def _inst_seat_names(seats) -> dict[tuple[str, str, str], tuple[str, ...]]:
+    """`(code, trade_id, side)` → 机构专用席位名称（按名去重、保持 rank 顺序）。
+
+    `lhb_seat.seat_type='inst'` 是东财标注的机构专用席位。空元组表示该榜单买卖五席里
+    **没有机构专用席位**（顶级游资/营业部席位不算），不是席位没采集——完整席位看
+    `get_lhb_detail` 的 `seats_buy`/`seats_sell`。
+    """
+    grouped: dict[tuple[str, str, str], list[str]] = {}
+    for seat in seats:
+        if seat.seat_type != "inst":
+            continue
+        names = grouped.setdefault((seat.code, seat.trade_id or "", seat.side), [])
+        if seat.seat_name and seat.seat_name not in names:
+            names.append(seat.seat_name)
+    return {key: tuple(names) for key, names in grouped.items()}
+
+
 class DbSnapshotAdapter:
     """`MarketSnapshotPort` 的库读实现（只读，不写库）。"""
 
@@ -217,7 +234,16 @@ class DbSnapshotAdapter:
                 await session.execute(select(LhbRecord).where(LhbRecord.trade_date == trade_date))
             ).scalars().all()
             seats = (
-                await session.execute(select(LhbSeatRow).where(LhbSeatRow.trade_date == trade_date))
+                await session.execute(
+                    select(LhbSeatRow)
+                    .where(LhbSeatRow.trade_date == trade_date)
+                    .order_by(
+                        LhbSeatRow.code,
+                        LhbSeatRow.trade_id,
+                        LhbSeatRow.side,
+                        LhbSeatRow.rank,
+                    )
+                )
             ).scalars().all()
         if not records:
             raise DataUnavailable(f"本地库没有 {trade_date} 龙虎榜数据（每日 16:10 采集后可用）")
@@ -267,11 +293,14 @@ class DbSnapshotAdapter:
         ]
 
     async def get_dragon_tiger(self, trade_date: date | None = None) -> list[DragonTiger]:
-        """龙虎榜（读 `lhb_record`）。
+        """龙虎榜（读 `lhb_record` + `lhb_seat`）。
 
         与实时源的语义保持一致：同一只票可能因多个上榜原因各有一条记录，列表按 code 去重、
-        保留 |净买入| 最大的一条；`buy_inst`/`sell_inst` 的**席位名称**库里没存（只有金额，
-        见 `LhbDetail`），这里给空元组，金额看 `/market/dragon-tiger/detail`。
+        保留 |净买入| 最大的一条。`buy_inst`/`sell_inst` 是该条榜单买卖五席里
+        `seat_type='inst'`（机构专用）的席位名称，按名去重、保持 rank 顺序；空元组表示
+        买/卖五席没有机构专用席位（游资营业部席位不算），不是席位没采集——完整席位看
+        `/market/dragon-tiger/detail`。item 139 前这里无条件返回空元组，把「有 34/68 只
+        股票带机构席位」硬说成「库里没存」。
         """
         if trade_date is None:
             raise DataUnavailable("读库需要显式交易日")
@@ -279,19 +308,33 @@ class DbSnapshotAdapter:
             records = (
                 await session.execute(select(LhbRecord).where(LhbRecord.trade_date == trade_date))
             ).scalars().all()
+            seats = (
+                await session.execute(
+                    select(LhbSeatRow)
+                    .where(LhbSeatRow.trade_date == trade_date)
+                    .order_by(
+                        LhbSeatRow.code,
+                        LhbSeatRow.trade_id,
+                        LhbSeatRow.side,
+                        LhbSeatRow.rank,
+                    )
+                )
+            ).scalars().all()
         if not records:
             raise DataUnavailable(
                 f"本地库没有 {trade_date} 龙虎榜数据（每日 16:10 采集后可用）"
             )
+        inst_names = _inst_seat_names(seats)
         merged: dict[str, DragonTiger] = {}
         for record in records:
+            key = (record.code, record.trade_id or "")
             item = DragonTiger(
                 code=record.code,
                 name=record.name or record.code,
                 trade_date=trade_date,
                 net_buy=record.net_buy or Decimal(0),
-                buy_inst=(),
-                sell_inst=(),
+                buy_inst=inst_names.get((*key, "buy"), ()),
+                sell_inst=inst_names.get((*key, "sell"), ()),
                 reason=record.reason or "",
                 as_of=_cn_at(trade_date, time(16, 0)),
                 ingested_at=record.ingested_at,
@@ -364,6 +407,10 @@ class DbSnapshotAdapter:
                         "net_inflow_pct": (
                             str(flow.main_pct) if flow and flow.main_pct is not None else None
                         ),
+                        # 上游没有板块涨停/跌停家数；两条产线必须发同一组键（item 139）。
+                        # 旧实现把 live 的 f104/f105 冒充成这两个键，DB 路径干脆没键。
+                        "limit_up_count": None,
+                        "limit_down_count": None,
                         "trade_date": latest.isoformat(),
                         "source": "db",
                     },
@@ -374,8 +421,9 @@ class DbSnapshotAdapter:
                     kind=kind,
                     change_pct=flow.change_pct if flow else None,
                     amount=row.amount,
-                    up_count=row.up_count or 0,
-                    down_count=row.down_count or 0,
+                    # None 保持 None：「没采集」不能写成「0 家上涨」（item 139）
+                    up_count=row.up_count,
+                    down_count=row.down_count,
                     flow_trade_date=flow_day if flow else None,
                     flow_missing=flow is None,
                 )

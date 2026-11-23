@@ -216,17 +216,22 @@ class SqlSyncRepository:
     ) -> int:
         if not sectors:
             return 0
-        total = sum((s.amount for s in sectors), Decimal(0))
+        total = sum((s.amount for s in sectors if s.amount is not None), Decimal(0))
         rows = [
             {
                 "board_code": sector.sector_code,
                 "kind": kind,
                 "trade_date": trade_date,
                 "board_name": sector.sector_name,
+                "amount": sector.amount,
                 "share": (sector.amount / total).quantize(Decimal("0.0001")) if total > 0 else None,
                 "rank_pct": None,
                 "crowd": None,
                 "share_delta": None,
+                # 涨/跌家数来自东财 clist f104/f105（item 139 之前从未落库，
+                # sector-board/sector-profile 只能显示「—」）；None 原样保留，不写 0。
+                "up_count": sector.up_count,
+                "down_count": sector.down_count,
                 "ingested_at": ingested_at,
             }
             for sector in sectors
@@ -237,7 +242,10 @@ class SqlSyncRepository:
                 index_elements=[SectorDaily.board_code, SectorDaily.kind, SectorDaily.trade_date],
                 set_={
                     "board_name": stmt.excluded.board_name,
+                    "amount": stmt.excluded.amount,
                     "share": stmt.excluded.share,
+                    "up_count": stmt.excluded.up_count,
+                    "down_count": stmt.excluded.down_count,
                     "ingested_at": stmt.excluded.ingested_at,
                 },
             )

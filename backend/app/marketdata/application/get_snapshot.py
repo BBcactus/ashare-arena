@@ -27,6 +27,12 @@ LhbDecorator = Callable[[list[dict]], Awaitable[list[dict]]]
 # 读库还是回源，evidence 要跟着说清楚；否则 agent 会以为每次都是现场拉的
 _FLOW_HISTORY_EVIDENCE = "本地 sector_flow_daily（东财 fflow/daykline 按日沉淀；缺行报 gap）"
 _ZT_REASON_EVIDENCE = "本地 zt_reason（同花顺涨停揭秘；当日 15:06 定格后读库，未定格读实时源）"
+# item 139：上游板块接口没有涨停/跌停家数，字段保留但恒为 null，别让 agent 以为是 bug
+_SECTOR_LIMIT_GAP = (
+    "level.limit_up_count / level.limit_down_count 上游不提供：东财 clist/get 只有 "
+    "f104/f105/f106 = 上涨/下跌/平盘家数，没有板块涨停/跌停家数；这两个字段固定为 null，"
+    "不要用 up_count/down_count 代替。板块涨停家数请用涨停池 × 板块成分股自行统计。"
+)
 
 _POOL_META = {
     "zt": ("涨停池", "东财 push2ex getTopicZTPool"),
@@ -260,14 +266,40 @@ class GetDragonTiger:
                 f"{resolved.trade_date} 龙虎榜为空（16:00 前未公布 / 当日无上榜）",
                 evidence="东财 datacenter 龙虎榜",
             )
+        source = rows[0].source
+        inst_rows = sum(1 for row in rows if row.buy_inst or row.sell_inst)
+        notes = list(resolved.notes)
+        if source == "db":
+            notes.append(
+                f"{len(rows)} 只上榜股票中 {inst_rows} 只买/卖五席含机构专用席位"
+            )
+            gap_fields = [
+                (
+                    "buy_inst/sell_inst 只含机构专用席位（lhb_seat.seat_type=inst）名称，按名去重、"
+                    "保持名次顺序；空数组表示该榜单买/卖五席没有机构专用席位，不是席位缺失。"
+                    "游资/营业部席位与完整买卖五席看 /market/dragon-tiger/detail 或 lhb_seats_get。"
+                )
+            ]
+        else:
+            gap_fields = [
+                (
+                    "实时榜单接口（东财 datacenter 列表）不带席位，buy_inst/sell_inst 恒为空数组；"
+                    "16:00 采集落库后读库路径才有席位名称，完整席位看 /market/dragon-tiger/detail。"
+                )
+            ]
         return ok(
             {
                 "trade_date": resolved.trade_date.isoformat(),
                 "count": len(rows),
                 "rows": [row.to_payload() for row in rows],
-                "notes": list(resolved.notes),
+                "notes": notes,
+                "gap_fields": gap_fields,
             },
-            evidence="东财 datacenter 龙虎榜（16:00 后公布当日数据）",
+            evidence=(
+                "本地 lhb_record + lhb_seat（东财 datacenter 16:10 采集）"
+                if source == "db"
+                else "东财 datacenter 龙虎榜（16:00 后公布当日数据）"
+            ),
             as_of=snapshot_as_of(resolved.trade_date, DRAGON_TIGER_READY, now=now),
         )
 
@@ -341,6 +373,26 @@ class GetSectorFlow:
                     f"{len(flows) - len(money_rows)} 个板块在 {flow_day} 无资金流行："
                     "金额字段为 null（不是 0），看 flow_missing"
                 )
+        null_counts = sum(1 for flow in flows if flow.up_count is None)
+        if source == "db":
+            if null_counts:
+                notes.append(
+                    f"{null_counts} 个板块没有涨/跌家数：up_count/down_count 为 null（不是 0），"
+                    "sector_daily 该日未采集这两列"
+                )
+        elif source == "eastmoney":
+            if null_counts:
+                notes.append(
+                    f"{null_counts} 个板块上游没返回 f104/f105：up_count/down_count 为 null（不是 0）"
+                )
+        else:
+            notes.append("备用源不提供涨/跌家数：up_count/down_count 为 null")
+        gap_fields = [_SECTOR_LIMIT_GAP]
+        if source == "db":
+            gap_fields.append(
+                "up_count/down_count 读自 sector_daily（item 139 起采集写入）；历史日为 null 表示当时未采集，"
+                "不可回填（东财 clist 只给最新快照）"
+            )
         return ToolResult(
             fact={
                 "kind": kind,
@@ -351,12 +403,17 @@ class GetSectorFlow:
                 "missing_count": len(flows) - len(money_rows),
                 "sectors": [flow.to_payload() for flow in flows],
                 "notes": notes,
+                "gap_fields": gap_fields,
             },
             gap=gap,
             evidence=(
-                "东财 push2 clist/get（f62 主力净流入 / f104 涨停家数）"
+                "东财 push2 clist/get（f62 主力净流入 / f104 上涨家数 / f105 下跌家数；无板块涨停家数）"
                 if source == "eastmoney"
-                else "新浪 newSinaHy 行业板块（降级源）"
+                else (
+                    "本地 sector_daily + sector_flow_daily（家数取 sector_daily；无板块涨停家数）"
+                    if source == "db"
+                    else "新浪 newSinaHy 行业板块（降级源；无涨跌家数）"
+                )
             ),
             as_of=as_of,
         )
