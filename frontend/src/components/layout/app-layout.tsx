@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { ErrorBoundary } from "@/components/ui/error-boundary";
 import {
   Sheet,
   SheetContent,
@@ -91,7 +92,7 @@ function NavLinks({ pathname, collapsed = false, onNavigate }: NavLinksProps) {
 
 /** 左侧导航（抽屉式左栏：宽栏 212px，可折叠成图标栏）。 */
 export function AppLayout() {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const [collapsed, setCollapsed] = useRailCollapsed();
   const [drawerOpen, setDrawerOpen] = useState(false);
 
@@ -160,7 +161,9 @@ export function AppLayout() {
 
         <main className="flex-1">
           <div className="mx-auto w-full max-w-[1200px] px-4 py-4">
-            <Outlet />
+            <ErrorBoundary key={pathname + search}>
+              <Outlet />
+            </ErrorBoundary>
           </div>
         </main>
       </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
@@ -21,7 +21,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useCandidates } from "@/lib/queries";
-import { formatAmount, formatPercent } from "@/lib/format";
+import { formatAmount, toNumber } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { Candidate, CandidateDims, CandidateRole } from "@/lib/types";
 
@@ -84,9 +84,23 @@ const DIM_LABEL: Record<keyof CandidateDims, string> = {
   lhb: "龙虎榜",
 };
 
-function scoreText(value: number | null | undefined) {
-  if (value === null || value === undefined) return "—";
-  return value.toFixed(2);
+/** 总分：后端是 Decimal 字符串（"82.20"），统一转 number 再格式化，别直接 `.toFixed()`。 */
+function scoreText(value: string | number | null | undefined) {
+  const num = toNumber(value);
+  return num === null ? "—" : num.toFixed(2);
+}
+
+/** 封单比 / 换手率：后端已是百分数原值（5.57 = 5.57%），无涨跌语义，不带正负号。 */
+function pctText(value: string | number | null | undefined) {
+  const num = toNumber(value);
+  return num === null ? "—" : `${num.toFixed(2)}%`;
+}
+
+const VALID_ROLES = new Set<string>(ROLE_FILTERS.filter((role) => role !== ""));
+
+/** 非法角色（手改 URL）当「全部」，别让后端 400 把整页变成错误态。 */
+function normalizeRole(raw: string | null): CandidateRole | "" {
+  return raw && VALID_ROLES.has(raw) ? (raw as CandidateRole) : "";
 }
 
 function ScoreBar({ label, value, max }: { label: string; value: number; max: number }) {
@@ -149,7 +163,7 @@ function CandidateDetail({ item }: { item: Candidate | null }) {
           </div>
           <div>
             <span className="text-muted-foreground">封单比 </span>
-            <span className="num tabular-nums">{formatPercent(item.seal_pct)}</span>
+            <span className="num tabular-nums">{pctText(item.seal_pct)}</span>
           </div>
           <div>
             <span className="text-muted-foreground">封单 </span>
@@ -161,7 +175,7 @@ function CandidateDetail({ item }: { item: Candidate | null }) {
           </div>
           <div>
             <span className="text-muted-foreground">换手 </span>
-            <span className="num tabular-nums">{formatPercent(item.turnover)}</span>
+            <span className="num tabular-nums">{pctText(item.turnover)}</span>
           </div>
           <div>
             <span className="text-muted-foreground">首封 </span>
@@ -214,7 +228,7 @@ export function CandidatesPage() {
   const [selectedCode, setSelectedCode] = useState<string | null>(null);
 
   const dateParam = searchParams.get("date") ?? "";
-  const roleParam = (searchParams.get("role") ?? "") as CandidateRole | "";
+  const roleParam = normalizeRole(searchParams.get("role"));
 
   function patchParams(next: { date?: string; role?: string }) {
     const params = new URLSearchParams(searchParams);
@@ -228,7 +242,7 @@ export function CandidatesPage() {
   const candidates = useCandidates(dateParam || undefined, roleParam || undefined);
   const fact = candidates.data?.fact ?? null;
   const gap = candidates.data?.gap ?? null;
-  const items = fact?.items ?? [];
+  const items = useMemo(() => fact?.items ?? [], [fact]);
 
   // 切日期/角色时清空选中，默认落到分数最高的一只
   useEffect(() => {
@@ -310,7 +324,11 @@ export function CandidatesPage() {
               />
             ) : items.length === 0 ? (
               <EmptyState
-                message={gap ?? "暂无候选，等待盘后打分"}
+                message={
+                  dateParam
+                    ? `${dateParam} 该交易日暂无候选池，请换一天`
+                    : (gap ?? "暂无候选，等待盘后打分")
+                }
               />
             ) : (
               <div className="max-h-[calc(100vh-260px)] overflow-auto">
@@ -355,7 +373,7 @@ export function CandidatesPage() {
                           {item.sector ?? "—"}
                         </TableCell>
                         <TableCell className="num text-right text-xs tabular-nums">
-                          {formatPercent(item.seal_pct)}
+                          {pctText(item.seal_pct)}
                         </TableCell>
                       </TableRow>
                     ))}

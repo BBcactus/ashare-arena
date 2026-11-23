@@ -1359,3 +1359,13 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **真机验证**（worktree 前端 5174，截图 4 张）：`?date=2026-11-20` → 头部 `2026-11-20 · 涨停 28 · 炸板 7 · 跌停 60 · 最高 4 板 · 情绪 修复`，天梯 4 板 2 只；`?date=2026-10-16`（最早）→ 涨停 61 · 炸板 49 · 跌停 0 · 最高 11 板（新华传媒 11 日 11 板）；不带 date → 11-23 / 147 家 / 5 板；`?date=2026-11-21`（周六）→ 中文兜底「无数据（非交易日或未采集）」。接口侧同日核对：`broken-board-pool?date=2026-11-20` → 7、`limit-down-pool?date=2026-11-20` → 60。修前同 URL 截图显示 11-23 的 147 家，作为对照。
 - **MCP**：`limit_up_ladder_get` / `limit_up_pool_get` 早已把 `trade_date` 转成 `?date=`，本次未动（另一 worker 在改 `mcp_server.py`）。`zt_pool/zb_pool/dt_pool` 本身按天落库，天梯无需建表。
 - 门禁：pytest（全量）/ ruff / check_docs / tsc -b / vite build 全过；无迁移、无后端改动。
+
+### ✅ 已落地：候选池页白屏（Decimal 字符串被当 number）（2026-11-23）
+
+- 现象（owner 2026-11-23 19:39）：「`/market/candidates` 候选池打开是空页面」。接口本身正常：`/analysis/candidates` 回 11-23 / 117 只，`?trade_date=2026-11-20` 回 25 只。
+- **定位（真实浏览器 + CDP 抓控制台，不是猜）**：页面 `#root` 子树被整棵卸载、`innerText` 为空；控制台 `TypeError: value.toFixed is not a function`，栈顶 `at scoreText (frontend/src/pages/CandidatesPage.tsx:95)` → `items.map` → 首行表格渲染即抛错，未加错误边界 ⇒ 整页白屏。
+- **根因**：`candidates.score` / `seal_pct` / `seal_amount` / `turnover` / `float_cap` 在库里是 `Numeric`/`AMOUNT`，FastAPI 序列化成**十进制字符串**（`"87.00"`、`"159198083.00"`）；`frontend/src/lib/types.ts` 却声明成 `number`，`scoreText` 直接 `.toFixed(2)` 打上去。类型声明与真实协议不一致，TS 检查不出来。
+- **修法**：① `types.ts` 把这 5 个字段改成 `string | number`，并写明「展示前走 `lib/format.toNumber`」；② `CandidatesPage` 的 `scoreText`/`pctText` 统一经 `toNumber` 格式化（封单比、换手率去掉 `formatPercent` 的 `+` 号——它们没有涨跌语义）；③ 手改 URL 的非法 `?role=` 归一到「全部」，不再让后端 400 把页面变成错误态；④ 新增 `frontend/src/components/ui/error-boundary.tsx`（中文错误卡 + 报错原文 + 重试），在 `AppLayout` 与 `AdminLayout` 的 `<Outlet />` 外层挂载，`key={pathname+search}` 保证切页/换查询自动复位；⑤ 候选池空态按日期给出「`<date>` 该交易日暂无候选池，请换一天」。
+- **真机验证**（worktree 前端 5273 + headless Chrome/CDP）：默认 → `2026-11-23 · 117 只`；`?date=2026-11-20` → `25 只`（首行真视通 82.20/5.57%）；`?role=补涨` → `48 只 · 补涨`；`?date=2026-11-21`（周六）→ 中文空态；`?role=乱写` → 回落「全部」117 只。错误边界单独验证：临时把 `scoreText` 改回 `.toFixed()` 制造同一异常，页面显示「这个页面出错了 / value.toFixed is not a function / 重试」，导航与顶栏仍在，还原后恢复 117 只、0 异常。
+- **参数名清单（只核对，不改）**：`/api/v1/market/**` 的日期参数是 `date`，`/api/v1/analysis/**` 是 `trade_date`；`frontend/src/lib/queries.ts` 现有调用全部对得上（:140/:153/:207/:240/:356/:396/:493/:527 传 `date`，:547/:562 传 `trade_date`），**本次未发现错配**。遗留能力缺口（非 bug）：`useLimitUpPool`、`useDragonTiger`、`useAuctionBoard` 不传日期，只取最新日。
+- 门禁：`tsc -b` / `vite build` / `scripts/check_docs.py` 全过；无后端改动、无迁移。

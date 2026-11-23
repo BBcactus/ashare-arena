@@ -902,22 +902,29 @@ export interface CandidateDims {
   lhb?: number;
 }
 
+/**
+ * 候选股。
+ *
+ * 注意：`score`/`seal_pct`/`seal_amount`/`turnover`/`float_cap` 在库里是 Numeric，
+ * FastAPI 序列化成**十进制字符串**（如 `"82.20"`、`"159198083.00"`），不是 number。
+ * 展示前一律走 `lib/format` 的 `toNumber`，不要在渲染里直接 `.toFixed()` 或做算术。
+ */
 export interface Candidate {
   trade_date: string;
   code: string;
   name: string;
   role: CandidateRole;
-  score: number;
+  score: string | number;
   board_count: number | null;
   sector: string | null;
   sector_zt: number | null;
   /** 封单比，百分数（5.0 = 5%）。 */
-  seal_pct: number | null;
-  seal_amount: number | null;
+  seal_pct: string | number | null;
+  seal_amount: string | number | null;
   break_count: number | null;
   /** 换手率，百分数。 */
-  turnover: number | null;
-  float_cap: number | null;
+  turnover: string | number | null;
+  float_cap: string | number | null;
   /** 首次封板时间，后端已格式化成 "HH:MM:SS"。 */
   first_seal: string | null;
   uniboard: boolean | null;
