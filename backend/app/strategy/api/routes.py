@@ -2,8 +2,9 @@
 
 两件事分清楚：
 - **读**：登录的管理员或 agent 都能读（选型/展示/agent 自查都用得上）；
-- **写**：admin 或 agent 本人。agent 只能写自己来源的数据（打法的 `agent_id` 由
-  apikey 解析，请求体里的 `agent_id` 一律不认，见 `docs/security.md` §二）；
+- **写**：admin 或归属用户本人。打法与角色都是用户私有资源：`user_id` 由凭证
+  解析（请求体里的 `agent_id` 一律不认，见 `docs/security.md` §二）；同一用户名下
+  所有 agent 共用一份，`visibility=public` 只放宽可见、不放宽可改；
   预设行是公共基线，只有管理员能改。
 
 权限沿用 identity 现有的两套依赖（`require_agent` / 后台会话），本片不新造权限点。
@@ -144,6 +145,7 @@ class PlaybookCreateBody(BaseModel):
     description: str | None = Field(None, max_length=2000)
     source: str | None = Field(None, description="preset / user / agent（agent 凭证调用时强制 agent）")
     agent_id: int | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
+    visibility: str | None = Field(None, description="private / public，默认 private")
     status: str | None = Field(None, description="active / draft，默认 active")
 
 
@@ -152,6 +154,7 @@ class PlaybookUpdateBody(BaseModel):
     description: str | None = Field(None, max_length=2000)
     name: str | None = Field(None, min_length=1, max_length=64)
     status: str | None = Field(None, description="active / draft")
+    visibility: str | None = Field(None, description="private / public")
 
 
 class RoleCreateBody(BaseModel):
@@ -249,7 +252,7 @@ async def list_playbooks(
     result = await ListPlaybooks(SqlPlaybookRepository(session)).execute(
         status=status,
         source=source,
-        viewer_agent_id=actor.agent_id,
+        viewer_user_id=actor.user_id,
         viewer_is_admin=actor.is_admin,
     )
     return api_ok(result.to_dict())
@@ -259,7 +262,7 @@ async def list_playbooks(
 async def get_playbook(session: _SessionDep, actor: _ViewerDep, key: _KeyPath):
     """单个打法详情：template 全量（agent 据此执行，不用猜参数）。他人的私有打法 404。"""
     result = await GetPlaybook(SqlPlaybookRepository(session)).execute(
-        key, viewer_agent_id=actor.agent_id, viewer_is_admin=actor.is_admin
+        key, viewer_user_id=actor.user_id, viewer_is_admin=actor.is_admin
     )
     return api_ok(result.to_dict())
 
@@ -270,15 +273,13 @@ async def create_playbook(
     actor: _ActorDep,
     body: PlaybookCreateBody,
 ):
-    """新建打法。
+    """新建打法：归属当前用户（同一用户名下 agent 都可选用），默认私有。
 
-    - admin 可以指定 source/agent_id；
-    - agent 凭证固定 source=agent、agent_id 取自 apikey；
-    - 用户 JWT：必须带一个**自己名下**的 agent_id，落 source=agent（默认私有，
-      可通过 share 端点公开）。这样不新增用户归属列也能保证「默认私有」。
+    - admin 可以指定 source/agent_id；归属用户为空（公共基线）；
+    - agent 凭证固定 source=agent、agent_id 取自 apikey，归属用户取其 owner；
+    - 用户 JWT：**不需要先建 agent**，落 source=user + 当前 user_id。入库默认
+      private，公开走 `PUT /playbooks/{key}/share` 或建/改时传 visibility。
     """
-    from app.shared.events.infrastructure.directory import SqlAgentDirectory
-
     if actor.is_admin and body.source:
         source = body.source
         agent_id = body.agent_id
@@ -286,20 +287,9 @@ async def create_playbook(
         source = "agent"
         agent_id = actor.agent_id
     else:
-        if body.agent_id is None:
-            raise InvalidArgument(
-                "新建打法需要指定一个自己的 agent（打法默认私有，挂在 agent 名下）",
-                code="strategy.playbook.agent_required",
-            )
-        if actor.user_id is None or not await SqlAgentDirectory(session).owned_by(
-            body.agent_id, actor.user_id
-        ):
-            raise InvalidArgument(
-                "agent 不存在或不属于当前用户",
-                code="strategy.playbook.agent_not_owned",
-            )
-        source = "agent"
-        agent_id = body.agent_id
+        source = "user"
+        agent_id = None
+    visibility = body.visibility or "private"
     result = await CreatePlaybook(SqlPlaybookRepository(session)).execute(
         key=body.key,
         name=body.name,
@@ -307,6 +297,8 @@ async def create_playbook(
         description=body.description,
         source=source,
         agent_id=agent_id,
+        user_id=actor.user_id,
+        visibility=visibility,
         status=body.status or "active",
     )
     playbook = (result.fact or {}).get("playbook") or {}
@@ -316,30 +308,10 @@ async def create_playbook(
         action="strategy.playbook.create",
         subject_type="playbook",
         subject_id=str(playbook.get("key", body.key)),
-        detail={"source": source, "version": playbook.get("version")},
+        detail={"source": source, "visibility": visibility, "version": playbook.get("version")},
     )
     await session.commit()
     return api_ok(result.to_dict())
-
-
-async def _playbook_owner_agent_id(
-    session: AsyncSession, actor: Actor, key: str
-) -> int | None:
-    """用户 JWT 改打法时，把「他名下、持有这条打法」的 agent 作为归属凭证。
-
-    打法没有 user_id 列（本片不新增迁移）；用户创建的打法挂在 agent 名下，
-    这里校验该 agent 属于当前用户后，再交给 application 做作者校验。
-    """
-    if actor.is_admin or actor.agent_id is not None or actor.user_id is None:
-        return actor.agent_id
-    from app.shared.events.infrastructure.directory import SqlAgentDirectory
-
-    playbook = await SqlPlaybookRepository(session).get(key)
-    if playbook is None or playbook.agent_id is None:
-        return None
-    if not await SqlAgentDirectory(session).owned_by(playbook.agent_id, actor.user_id):
-        return None
-    return playbook.agent_id
 
 
 @router.put("/playbooks/{key}")
@@ -350,15 +322,15 @@ async def update_playbook(
     key: _KeyPath,
 ):
     """更新打法模板/说明/状态，version 自增（模板演进可追溯）。"""
-    owner_agent_id = await _playbook_owner_agent_id(session, actor, key)
     result = await UpdatePlaybook(SqlPlaybookRepository(session)).execute(
         key,
         template=body.template,
         description=body.description,
         name=body.name,
         status=body.status,
+        visibility=body.visibility,
         actor_is_admin=actor.is_admin,
-        actor_agent_id=owner_agent_id,
+        actor_user_id=actor.user_id,
     )
     playbook = (result.fact or {}).get("playbook") or {}
     await _audit(
@@ -379,7 +351,7 @@ async def delete_playbook(session: _SessionDep, actor: _ActorDep, key: _KeyPath)
     result = await DeletePlaybook(SqlPlaybookRepository(session)).execute(
         key,
         actor_is_admin=actor.is_admin,
-        actor_agent_id=await _playbook_owner_agent_id(session, actor, key),
+        actor_user_id=actor.user_id,
     )
     await _audit(
         session,
@@ -407,7 +379,7 @@ async def share_playbook(
     result = await SetPlaybookShared(SqlPlaybookRepository(session)).execute(
         key,
         shared=body.shared,
-        actor_agent_id=await _playbook_owner_agent_id(session, actor, key),
+        actor_user_id=actor.user_id,
         actor_is_admin=actor.is_admin,
     )
     await _audit(

@@ -3,7 +3,10 @@
  *
  * 模板是声明式 JSONB，表单单把常用规则（风格、买卖、仓位、止损止盈、场景、
  * 风控）拆成字段，未知键原样保留。新建/编辑都支持 AI 生成草稿，确认后才落库。
- * 只有自己名下的 agent 建的条目可改可删可分享；预设与别人分享的条目只读。
+ *
+ * 打法与角色同一套口径：**归当前用户私有**（同一用户名下所有 agent 都能选用，
+ * 换用户登录看不到）；`visibility=public` 后其他登录用户只读可选。可改可删只看
+ * 后端给的 `can_edit`，前端不自己猜归属；预设与别人的公开条目只读。
  */
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -50,7 +53,7 @@ import {
 import {
   labelOf,
   PRIVATE_BADGE,
-  SHARED_BADGE,
+  PUBLIC_BADGE,
   STRATEGY_SOURCE_LABEL,
   STRATEGY_STATUS_LABEL,
 } from "@/lib/labels";
@@ -59,21 +62,18 @@ import type {
   StrategyPlaybookSummary,
   StrategyPlaybookUpdateBody,
 } from "@/lib/strategy-types";
-import { currentAgentId } from "@/lib/user-auth";
-
 const PLAYBOOKS_KEY = ["strategy", "playbooks"] as const;
 
-/**
- * 可改可删可分享的只有「自己名下 agent 建的」条目。
- *
- * 别人的分享条目 `source` 同样是 agent，所以必须再比 `agent_id`。
- */
-function isMine(playbook: {
-  source: string;
-  agent_id: number | null;
-}): boolean {
-  const agentId = currentAgentId();
-  return playbook.source === "agent" && agentId !== null && agentId === playbook.agent_id;
+/** 来源列：预设是平台基线；其余按后端 can_edit 区分「我的」与「他人」。 */
+function sourceLabel(playbook: StrategyPlaybookSummary): string {
+  if (playbook.source === "preset") return labelOf(STRATEGY_SOURCE_LABEL, "preset");
+  return playbook.can_edit ? "我的" : "他人";
+}
+
+/** 可见性列：预设恒公开；自己的与别人的公开条目都显示公开/私有。 */
+function visibilityLabel(playbook: StrategyPlaybookSummary): string {
+  if (playbook.source === "preset") return PUBLIC_BADGE;
+  return playbook.visibility === "public" ? PUBLIC_BADGE : PRIVATE_BADGE;
 }
 
 export function PlaybooksPage() {
@@ -188,6 +188,7 @@ export function PlaybooksPage() {
         name,
         template,
         description: form.description.trim() || null,
+        visibility: form.visibility,
         status: form.status,
       },
     });
@@ -236,15 +237,15 @@ export function PlaybooksPage() {
                   <TableHead>名称</TableHead>
                   <TableHead className="text-right">版本</TableHead>
                   <TableHead>来源</TableHead>
-                  <TableHead>共享</TableHead>
+                  <TableHead>可见性</TableHead>
                   <TableHead>状态</TableHead>
                   <TableHead className="text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {items.map((playbook) => {
-                  const mine = isMine(playbook);
-                  const sharedByOthers = playbook.source === "agent" && !mine;
+                  const mine = playbook.can_edit;
+                  const sharedByOthers = !mine && playbook.visibility === "public";
                   return (
                     <TableRow key={playbook.key}>
                       <TableCell className="font-mono text-xs">
@@ -266,24 +267,18 @@ export function PlaybooksPage() {
                           variant={mine ? "default" : "secondary"}
                           className="text-[10px] font-normal"
                         >
-                          {playbook.source === "agent"
-                            ? mine
-                              ? "我的"
-                              : "他人"
-                            : labelOf(STRATEGY_SOURCE_LABEL, playbook.source)}
+                          {sourceLabel(playbook)}
                         </Badge>
                       </TableCell>
                       <TableCell>
-                        {playbook.source === "agent" ? (
-                          <Badge
-                            variant={playbook.shared ? "default" : "outline"}
-                            className="text-[10px] font-normal"
-                          >
-                            {playbook.shared ? SHARED_BADGE : PRIVATE_BADGE}
-                          </Badge>
-                        ) : (
-                          <span className="text-xs text-muted-foreground">—</span>
-                        )}
+                        <Badge
+                          variant={
+                            playbook.visibility === "public" ? "default" : "outline"
+                          }
+                          className="text-[10px] font-normal"
+                        >
+                          {visibilityLabel(playbook)}
+                        </Badge>
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground">
                         {labelOf(STRATEGY_STATUS_LABEL, playbook.status)}
@@ -307,7 +302,7 @@ export function PlaybooksPage() {
                                 setShareTarget(playbook);
                               }}
                             >
-                              {playbook.shared ? "取消分享" : "分享"}
+                              {playbook.visibility === "public" ? "设为私有" : "公开"}
                             </Button>
                             <Button
                               size="sm"
@@ -346,7 +341,6 @@ export function PlaybooksPage() {
       <PlaybookCreateDialog
         open={createOpen}
         onOpenChange={setCreateOpen}
-        agentId={currentAgentId()}
         onCreated={(playbook) => {
           invalidate();
           setForm(playbookToForm(playbook));
@@ -433,12 +427,13 @@ export function PlaybooksPage() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
-              {shareTarget?.shared ? "取消分享" : "分享"} {shareTarget?.name}
+              {shareTarget?.visibility === "public" ? "设为私有" : "公开"}{" "}
+              {shareTarget?.name}
             </DialogTitle>
             <DialogDescription>
-              {shareTarget?.shared
-                ? "取消后其他登录用户看不到这个打法了。"
-                : "分享后其他登录用户可以看到并选用这个打法，但只有你能修改。"}
+              {shareTarget?.visibility === "public"
+                ? "设为私有后其他登录用户看不到这个打法了；你自己的 agent 照常可用。"
+                : "公开后其他登录用户可以看到并选用这个打法，但只有你能修改。"}
             </DialogDescription>
           </DialogHeader>
           {shareError ? (
@@ -454,12 +449,12 @@ export function PlaybooksPage() {
                 if (shareTarget) {
                   share.mutate({
                     key: shareTarget.key,
-                    shared: !shareTarget.shared,
+                    shared: shareTarget.visibility !== "public",
                   });
                 }
               }}
             >
-              {shareTarget?.shared ? "取消分享" : "分享"}
+              {shareTarget?.visibility === "public" ? "设为私有" : "公开"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -477,7 +472,7 @@ export function PlaybooksPage() {
             <DialogDescription>
               {viewTarget?.source === "preset"
                 ? "平台内置打法，只能看，改不了。"
-                : "别人分享的打法，只能看，改不了。"}
+                : "别人公开的打法，只能看，改不了。"}
             </DialogDescription>
           </DialogHeader>
           {viewTarget ? (

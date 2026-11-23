@@ -1,8 +1,8 @@
 """strategy 域持久化模型：`playbook`（打法模板）与 `role`（授权对象模板）。
 
-口径见 `docs/data-model.md` §10。两张表都**不挂业务外键**：
+口径见 `docs/data-model.md` §9。两张表都**不挂业务外键**：
 - `playbook.agent_id` / `role.agent_id` 只记生成者（来源标记，agent 被删后模板仍在）；
-- `role` 是**用户私有**资源：`user_id` 记归属用户，同一用户名下所有 agent 都能选用；
+- 两者都是**用户私有**资源：`user_id` 记归属用户，同一用户名下所有 agent 都能选用；
   `visibility=public` 时其他登录用户只读可选。`shared` 是旧分享开关，与 visibility 同步。
 """
 from __future__ import annotations
@@ -25,6 +25,7 @@ class PlaybookRow(Base):
     __table_args__ = (
         UniqueConstraint("key"),
         Index("ix_playbook_status_source", "status", "source"),
+        Index("ix_playbook_user", "user_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -34,9 +35,13 @@ class PlaybookRow(Base):
     template: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     description: Mapped[str | None] = mapped_column(TEXT)
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
-    agent_id: Mapped[int | None] = mapped_column(ID)
+    agent_id: Mapped[int | None] = mapped_column(ID)  # 生成者 agent（来源标记，不再决定归属）
+    user_id: Mapped[int | None] = mapped_column(ID)  # 归属用户：同一用户名下 agent 都可选用
+    visibility: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'private'")
+    )  # private / public
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
-    #: 作者主动分享：source=agent 的行对所有人可见（仍只有作者能改）。预设/用户行恒为 false。
+    #: 旧分享开关，与 visibility 同步：public ⇔ shared=True。
     shared: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

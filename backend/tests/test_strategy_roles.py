@@ -9,7 +9,7 @@ import pytest
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.strategy.application.roles import CreateRole, DeleteRole, GetRole, ListRoles, UpdateRole
 from app.strategy.domain.errors import RoleNameConflict
-from app.strategy.domain.models import DEFAULT_MANDATE, Role, is_role_visible
+from app.strategy.domain.models import DEFAULT_MANDATE, Role, is_visible_to_user
 
 MANDATE: dict[str, Any] = {
     "max_position_pct": 0.20,
@@ -48,7 +48,7 @@ class FakeRoleRepository:
             and (source is None or item.source == source)
             and (
                 include_private
-                or is_role_visible(
+                or is_visible_to_user(
                     source=item.source,
                     owner_user_id=item.user_id,
                     viewer_user_id=visible_to_user_id,

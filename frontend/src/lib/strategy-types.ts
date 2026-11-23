@@ -2,7 +2,9 @@
  * strategy 域的用户侧类型（后端 `app/strategy/api/routes.py`）。
  *
  * 与 `admin-api.ts` 里的同名类型是两套视图：管理员能指定 `source` / `agent_id`，
- * 用户侧**一律不传**——后端按当前 agent 凭证固定归属（`X-Arena-Agent`，见 `lib/api.ts`）。
+ * 用户侧**一律不传**——后端按当前凭证固定归属（`X-Arena-Agent` / JWT 的 user_id，
+ * 见 `lib/api.ts`）。打法与角色同一套口径：归用户私有，`visibility=public` 时
+ * 其他登录用户只读可选。
  */
 
 export type StrategySource = "preset" | "user" | "agent";
@@ -60,8 +62,15 @@ export interface StrategyPlaybookSummary {
   version: number;
   description: string | null;
   source: StrategySource;
+  /** 来源标记（哪个 agent 建的），不再决定归属。 */
   agent_id: number | null;
+  /** 归属用户；预设与历史公共行（source=user）为 null。 */
+  user_id: number | null;
+  /** 旧分享开关，与 visibility 同步：public ⇔ shared=true。 */
   shared: boolean;
+  visibility: StrategyVisibility;
+  /** 当前查看者能否编辑/删除（后端按 user 归属算好，前端不自己猜）。 */
+  can_edit: boolean;
   status: StrategyStatus;
 }
 
@@ -94,18 +103,15 @@ export interface StrategyPlaybookCreateBody {
   name: string;
   template: Record<string, unknown>;
   description?: string | null;
+  visibility?: StrategyVisibility;
   status?: StrategyStatus;
-  /**
-   * 用户 JWT 创建时必须带自己名下的 agent（后端按它校验归属）。
-   * 有选中的 agent 时 `lib/api.ts` 会自动带 `X-Arena-Agent`，此字段可省。
-   */
-  agent_id?: number | null;
 }
 
 export interface StrategyPlaybookUpdateBody {
   template?: Record<string, unknown>;
   description?: string | null;
   name?: string;
+  visibility?: StrategyVisibility;
   status?: StrategyStatus;
 }
 

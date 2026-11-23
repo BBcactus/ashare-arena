@@ -136,12 +136,10 @@ export function PlaybookCreateDialog({
   open,
   onOpenChange,
   onCreated,
-  agentId,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreated: (playbook: StrategyPlaybook) => void;
-  agentId?: number | null;
 }) {
   const queryClient = useQueryClient();
   const [form, setForm] = useState<PlaybookForm>({ ...EMPTY_PLAYBOOK_FORM });
@@ -168,7 +166,7 @@ export function PlaybookCreateDialog({
 
   function submit() {
     setError(null);
-    const body = buildPlaybookBody(form, agentId);
+    const body = buildPlaybookBody(form);
     if (typeof body === "string") {
       setError(body);
       return;
@@ -182,7 +180,7 @@ export function PlaybookCreateDialog({
         <DialogHeader>
           <DialogTitle>新建打法</DialogTitle>
           <DialogDescription>
-            key 是机器标识，建成后不能改；规则写进 template，先保存为草稿再启用。
+            打法归当前用户私有；同一用户名下所有 agent 都能用，换用户登录看不到。
           </DialogDescription>
         </DialogHeader>
         <AiDraftBox
