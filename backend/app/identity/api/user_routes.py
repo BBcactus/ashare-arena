@@ -476,7 +476,14 @@ class UpdateMyAgentBody(BaseModel):
 
     name: str | None = Field(None, min_length=1, max_length=64)
     role: str | None = Field(None, max_length=64)
-    playbook_id: int | None = Field(None, description="绑定的打法 id；null 表示不指定")
+    playbook_id: int | None = Field(None, description="主打法 id；null 表示不指定")
+    additional_playbook_ids: list[int] | None = Field(
+        None,
+        description=(
+            "附加打法 id 数组；传了就整组替换，null / [] 表示清空，不传表示不改。"
+            "主打法不能同时出现在这里（服务层会剔除并回 warnings）"
+        ),
+    )
     max_position_pct: float | None = Field(None, gt=0, le=1)
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
@@ -498,10 +505,19 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
     preset: dict | None = None
     async with session_scope() as session:
         before = await _owned_agent(session, user, agent_id)
-        agent = await UpdateAgentProfile(
+        outcome = await UpdateAgentProfile(
             SqlIdentityRepository(session), SqlRoleCatalog(session)
-        ).execute(agent_id=agent_id, **changes)
+        ).execute(
+            agent_id=agent_id,
+            viewer_user_id=user.user.id,
+            **changes,
+        )
+        agent = outcome.agent
         detail: dict[str, object] = {"fields": sorted(changes)}
+        if outcome.warnings:
+            # 归一提示（主在附加里被剔除 / 越出角色 allowed_playbooks / 无主）落审计，
+            # 不只回给这一次请求——事后追「为什么这个 agent 变成这样」要看得到。
+            detail["warnings"] = list(outcome.warnings)
         if "autoexec_enabled" in changes:
             detail["autoexec_enabled"] = {
                 "before": before.autoexec_enabled,
@@ -535,6 +551,8 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
         )
         await session.commit()
     payload = agent_payload(agent)
+    # 非致命提示：老客户端忽略即可；前端把非空数组显示在表单里。
+    payload["warnings"] = list(outcome.warnings)
     if preset is not None:
         payload["subscription_preset"] = preset
     return api_ok(payload)

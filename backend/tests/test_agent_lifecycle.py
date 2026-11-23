@@ -265,9 +265,10 @@ class FakeEvents:
 async def test_update_profile_merges_mandate_and_keeps_memory():
     repo = FakeIdentityRepo()
     repo.seed()
-    updated = await UpdateAgentProfile(repo).execute(
+    result = await UpdateAgentProfile(repo).execute(
         agent_id=1, name="  新名字  ", max_position_pct=0.05
     )
+    updated = result.agent
     assert updated.name == "新名字"
     # 只改传了的那一项，其余 mandate 保持原值
     assert float(updated.mandate.max_position_pct) == pytest.approx(0.05)

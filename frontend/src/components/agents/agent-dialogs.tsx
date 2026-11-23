@@ -21,11 +21,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Picker } from "@/components/strategy/picker";
+import { PlaybookMultiSelect } from "@/components/strategy/playbook-multi-select";
 import {
   PlaybookCreateDialog,
   RoleCreateDialog,
 } from "@/components/strategy/create-dialogs";
 import { listPlaybooks, listRoles } from "@/lib/strategy-api";
+import { mergeSelectedIds, withoutMain } from "@/lib/playbook-selection";
 import {
   useAgentDeletePreview,
   useDeleteMyAgent,
@@ -63,8 +65,11 @@ export function EditAgentDialog({
 }) {
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState(agent.role);
-  const [playbookId, setPlaybookId] = useState(
-    agent.playbook_id == null ? "" : String(agent.playbook_id),
+  const [playbookId, setPlaybookId] = useState<number | null>(
+    agent.playbook_id ?? null,
+  );
+  const [additionalIds, setAdditionalIds] = useState<number[]>(
+    agent.additional_playbook_ids ?? [],
   );
   const [maxPosition, setMaxPosition] = useState(
     String(agent.mandate.max_position_pct),
@@ -93,9 +98,11 @@ export function EditAgentDialog({
     queryFn: () => listRoles({ status: "active" }),
     staleTime: 30_000,
   });
+  // 打法下拉不再写死 `status=active`（item 119）：草稿打法也能绑定，可见性由后端按当前
+  // 用户算；`["strategy","playbooks"]` 就是「全部可见」的约定缓存。
   const playbooks = useQuery({
-    queryKey: ["strategy", "playbooks", "active"],
-    queryFn: () => listPlaybooks({ status: "active" }),
+    queryKey: ["strategy", "playbooks"],
+    queryFn: () => listPlaybooks(),
     staleTime: 60_000,
   });
 
@@ -104,11 +111,10 @@ export function EditAgentDialog({
     label: item.name,
     hint: item.source === "preset" ? "内置" : "我的",
   }));
-  const playbookOptions = (playbooks.data?.fact?.items ?? []).map((item) => ({
-    value: String(item.id),
-    label: item.name,
-    hint: item.key,
-  }));
+  const playbookChoices = (playbooks.data?.fact?.items ?? []).flatMap((item) =>
+    item.id == null ? [] : [{ id: item.id, name: item.name, hint: item.key }],
+  );
+  const selectedIds = mergeSelectedIds(additionalIds, playbookId);
 
   const submit = () => {
     const num = (value: string) => {
@@ -121,7 +127,8 @@ export function EditAgentDialog({
         input: {
           name: name.trim() || undefined,
           role,
-          playbook_id: playbookId ? Number(playbookId) : null,
+          playbook_id: playbookId,
+          additional_playbook_ids: withoutMain(additionalIds, playbookId),
           max_position_pct: num(maxPosition),
           max_daily_loss_pct: num(maxDailyLoss),
           max_trades_per_day: num(maxTrades),
@@ -156,30 +163,43 @@ export function EditAgentDialog({
                 onChange={(event) => setName(event.target.value)}
               />
             </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <Label>角色</Label>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <Label>角色</Label>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="link"
+                  className="h-auto px-0"
+                  onClick={() => setRoleCreateOpen(true)}
+                >
+                  新建角色
+                </Button>
+              </div>
+              <Picker
+                value={role}
+                onChange={setRole}
+                options={roleOptions}
+                placeholder={roles.isPending ? "加载中…" : "选择角色"}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <Label>打法</Label>
+                <div className="flex items-center gap-3">
                   <Button
                     type="button"
                     size="sm"
                     variant="link"
                     className="h-auto px-0"
-                    onClick={() => setRoleCreateOpen(true)}
+                    onClick={() => {
+                      setPlaybookId(null);
+                      setAdditionalIds([]);
+                    }}
+                    disabled={selectedIds.length === 0}
                   >
-                    新建角色
+                    清空
                   </Button>
-                </div>
-                <Picker
-                  value={role}
-                  onChange={setRole}
-                  options={roleOptions}
-                  placeholder={roles.isPending ? "加载中…" : "选择角色"}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <Label>打法</Label>
                   <Button
                     type="button"
                     size="sm"
@@ -190,13 +210,16 @@ export function EditAgentDialog({
                     新建打法
                   </Button>
                 </div>
-                <Picker
-                  value={playbookId}
-                  onChange={setPlaybookId}
-                  options={playbookOptions}
-                  placeholder={playbooks.isPending ? "加载中…" : "选择打法"}
-                />
               </div>
+              <PlaybookMultiSelect
+                choices={playbookChoices}
+                mainId={playbookId}
+                selectedIds={selectedIds}
+                onMainChange={setPlaybookId}
+                onSelectedChange={(ids) =>
+                  setAdditionalIds(withoutMain(ids, playbookId))
+                }
+              />
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-2">
@@ -243,9 +266,8 @@ export function EditAgentDialog({
               onClick={() => {
                 setName(agent.name);
                 setRole(agent.role);
-                setPlaybookId(
-                  agent.playbook_id == null ? "" : String(agent.playbook_id),
-                );
+                setPlaybookId(agent.playbook_id ?? null);
+                setAdditionalIds(agent.additional_playbook_ids ?? []);
                 setMaxPosition(String(agent.mandate.max_position_pct));
                 setMaxDailyLoss(String(agent.mandate.max_daily_loss_pct));
                 setMaxTrades(String(agent.mandate.max_trades_per_day));
@@ -277,7 +299,11 @@ export function EditAgentDialog({
         onOpenChange={setPlaybookCreateOpen}
         onCreated={async (created) => {
           await playbooks.refetch();
-          setPlaybookId(String(created.id));
+          const createdId = created.id;
+          if (createdId == null) return;
+          setAdditionalIds((current) =>
+            current.includes(createdId) ? current : [...current, createdId],
+          );
         }}
       />
     </>

@@ -18,6 +18,9 @@ from sqlalchemy import column, select, table
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.identity.domain.ports import PlaybookRef
+from app.strategy.domain.models import is_visible_to_user
+
 _ROLES = table(
     "role",
     column("name"),
@@ -25,7 +28,15 @@ _ROLES = table(
     column("allowed_playbooks", JSONB),
     column("preset_subscriptions", JSONB),
 )
-_PLAYBOOKS = table("playbook", column("id"), column("template", JSONB))
+_PLAYBOOKS = table(
+    "playbook",
+    column("id"),
+    column("key"),
+    column("source"),
+    column("user_id"),
+    column("visibility"),
+    column("template", JSONB),
+)
 
 
 class SqlRoleCatalog:
@@ -64,6 +75,46 @@ class SqlRoleCatalog:
         # 列是 NOT NULL，`None` 只会在老数据里出现，两个都归一成「不限制」。
         # 想全禁请用 `mandate.forbidden`——一个什么都不能做的角色没有意义。
         return [str(item) for item in value] if value else None
+
+    async def visible_playbooks(
+        self,
+        playbook_ids: list[int],
+        *,
+        viewer_user_id: int | None,
+        viewer_is_admin: bool = False,
+    ) -> dict[int, PlaybookRef]:
+        """按 strategy 域的同一套可见性规则筛（**不重写一份判定**）。
+
+        这里直接调 `is_visible_to_user`：identity 的目录 adapter 是跨域只读投影，
+        可见性口径属于 strategy 域；在这里复制一遍 if/else，最迟下一个人改分享逻辑时
+        就会漂移。不存在的 id 与不可见一样不返回。
+        """
+        ids = list(dict.fromkeys(playbook_ids))
+        if not ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(
+                    _PLAYBOOKS.c.id,
+                    _PLAYBOOKS.c.key,
+                    _PLAYBOOKS.c.source,
+                    _PLAYBOOKS.c.user_id,
+                    _PLAYBOOKS.c.visibility,
+                ).where(_PLAYBOOKS.c.id.in_(ids))
+            )
+        ).all()
+        visible: dict[int, PlaybookRef] = {}
+        for row in rows:
+            if not is_visible_to_user(
+                source=str(row.source),
+                owner_user_id=row.user_id,
+                viewer_user_id=viewer_user_id,
+                viewer_is_admin=viewer_is_admin,
+                visibility=str(row.visibility),
+            ):
+                continue
+            visible[int(row.id)] = PlaybookRef(playbook_id=int(row.id), key=str(row.key))
+        return visible
 
     async def role_presets(self, name: str) -> list[str]:
         row = (

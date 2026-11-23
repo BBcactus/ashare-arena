@@ -64,8 +64,10 @@ export interface MyAgent {
   principal_id: number;
   name: string;
   role: string;
-  /** 绑定的打法模板；编辑弹窗用它回显下拉。 */
+  /** 主打法：prompt 拼装 / 预设订阅 / 风控只读这一个；编辑弹窗用它回显。 */
   playbook_id?: number | null;
+  /** 附加打法（参考清单，不参与 prompt 与风控）；老后端没有这个键时按空处理。 */
+  additional_playbook_ids?: number[] | null;
   status: string;
   auto_level: string;
   /** 自动执行总开关：false 时平台唤醒不代下单（owner 直接指令仍可执行）；撤单永远放行 */
@@ -466,8 +468,10 @@ export interface ApiKeyItem {
 export interface UpdateMyAgentInput {
   name?: string;
   role?: string;
-  /** null = 清空打法绑定；省略 = 不改。 */
+  /** null = 清空主打法绑定；省略 = 不改。 */
   playbook_id?: number | null;
+  /** 附加打法整组替换；null / [] = 清空，省略 = 不改。主不能同时出现在这里。 */
+  additional_playbook_ids?: number[] | null;
   max_position_pct?: number;
   max_gross_pct?: number;
   max_daily_loss_pct?: number;

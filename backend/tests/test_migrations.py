@@ -62,7 +62,7 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261214_role_preset_subs"], heads
+    assert heads == ["20261215_agent_playbook_link"], heads
 
 
 def test_playbook_owner_sits_on_role_owner() -> None:
@@ -88,3 +88,8 @@ def test_agent_held_quota_sits_on_chat_recall_actor() -> None:
 def test_role_preset_subs_sits_on_agent_held_quota() -> None:
     revisions, _ = _chain()
     assert revisions["20261214_role_preset_subs"] == "20261213_agent_held_quota"
+
+
+def test_agent_playbook_link_sits_on_role_preset_subs() -> None:
+    revisions, _ = _chain()
+    assert revisions["20261215_agent_playbook_link"] == "20261214_role_preset_subs"

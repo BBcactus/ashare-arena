@@ -80,6 +80,7 @@ EXPECTED_TABLES = {
     # identity（身份接入）
     "principal",
     "agent",
+    "agent_playbook_link",
     "apikey",
     "pairing_code",
     "principal_session",
@@ -138,6 +139,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     # identity / agent 表由各自领域管理（无 ingested_at）
     "principal",
     "agent",
+    "agent_playbook_link",
     "apikey",
     "pairing_code",
     "principal_session",

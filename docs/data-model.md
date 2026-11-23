@@ -584,10 +584,24 @@ max_position_pct  Decimal(5,4)  -- 默认 0.20
 max_gross_pct     Decimal(5,4)  -- 默认 1.00
 max_daily_loss_pct Decimal(5,4) -- 默认 0.03
 max_trades_per_day int           -- 默认 5
-playbook_id     bigint NULL
+playbook_id     bigint NULL     -- 主用打法：prompt 拼装 / 预设订阅 / 风控只读这一列
 status          text        -- active 活跃 / paused 暂停 / disabled 停用
 deleted_at      timestamptz NULL -- 软删水位：NULL=活着（含管理员手动停用）
 ```
+
+> **打法多选**（item 122）：`playbook_id` 仍是**唯一的主用打法**，附加打法存在关联表
+> `agent_playbook_link`（见下）。
+> 附加清单不参与 prompt 拼装与风控，只是给 agent/owner 看的参考；写主时后端会删掉同 id 的附加行，
+> 读接口统一回 `additional_playbook_ids`（老客户端可忽略）。
+
+### agent_playbook_link（附加打法关联表，item 122）
+```
+agent_id     bigint FK agent(id) ON DELETE CASCADE
+playbook_id  bigint FK playbook(id) ON DELETE CASCADE
+created_at   timestamptz NOT NULL DEFAULT now()
+PRIMARY KEY (agent_id, playbook_id)   -- 同时挡住重复绑定
+```
+
 
 > **删除分两条路**（`backend/app/shared/agent_purge`）：有历史（`HISTORY_TABLES` 任一行）→ 软删，
 > `deleted_at` + `status=disabled`，历史原样留着、列表默认不列（`include_deleted=true` 可见）；

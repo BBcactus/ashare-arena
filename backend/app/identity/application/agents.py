@@ -340,9 +340,32 @@ class Authenticate:
 _UNSET: object = object()
 
 
+@dataclass(frozen=True, slots=True)
+class AgentProfileUpdate:
+    """改档结果：新的 agent + 非致命的归一提示（主/附加冲突、越界参考等）。
+
+    提示不写进 `Agent`：聚合根只表达「现在是什么」，`warnings` 是这次请求的副作用，
+    塞进实体会让别的读路径也带上一条只对写方有意义的文案。
+    """
+
+    agent: Agent
+    warnings: tuple[str, ...] = ()
+
+
 @dataclass(slots=True)
 class UpdateAgentProfile:
-    """改 agent 的展示信息 / mandate / 打法绑定（不用重建 agent，记忆与历史全保留）。"""
+    """改 agent 的展示信息 / mandate / 打法绑定（不用重建 agent，记忆与历史全保留）。
+
+    打法分两层（item 122）：**主打法** `playbook_id` 只有一个，prompt 拼装 / 预设订阅 /
+    风控继续读它；**附加打法** `additional_playbook_ids` 是整组替换的参考清单。归一规则：
+
+    - 主打法不能同时出现在附加里：自动从附加剔除，并回一条 warning（不静默改语义）；
+    - 附加必须对当前查看者可见（自己的 / 他人 public / 预设），否则 403
+      `strategy.playbook_not_visible`；
+    - 附加越出角色 `allowed_playbooks` 只 warning 不拦——`allowed_playbooks` 在角色侧
+      本来就是软校验（`strategy.domain.models.check_allowed_playbooks`），硬拦会把
+      已有 agent 卡死，也与「真正越权在交易风控做」的口径一致。
+    """
 
     repo: IdentityRepositoryPort
     catalog: RoleCatalogPort | None = None
@@ -354,12 +377,15 @@ class UpdateAgentProfile:
         name: str | None = None,
         role: str | None = None,
         playbook_id: int | None | object = _UNSET,
+        additional_playbook_ids: list[int] | None | object = _UNSET,
+        viewer_user_id: int | None = None,
+        viewer_is_admin: bool = False,
         max_position_pct: float | None = None,
         max_gross_pct: float | None = None,
         max_daily_loss_pct: float | None = None,
         max_trades_per_day: int | None = None,
         autoexec_enabled: bool | None = None,
-    ) -> Agent:
+    ) -> AgentProfileUpdate:
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
@@ -375,6 +401,20 @@ class UpdateAgentProfile:
                     code="agent.playbook_not_found",
                     detail={"playbook_id": playbook_id},
                 )
+        warnings: list[str] = []
+        effective_main = (
+            agent.playbook_id if playbook_id is _UNSET else playbook_id  # type: ignore[assignment]
+        )
+        additional: list[int] | None = None
+        if additional_playbook_ids is not _UNSET:
+            additional = await self._normalize_additional(
+                agent,
+                requested=additional_playbook_ids or [],
+                main=effective_main,
+                viewer_user_id=viewer_user_id,
+                viewer_is_admin=viewer_is_admin,
+                warnings=warnings,
+            )
         mandate_fields = {
             "max_position_pct": max_position_pct,
             "max_gross_pct": max_gross_pct,
@@ -398,8 +438,9 @@ class UpdateAgentProfile:
             and mandate is None
             and autoexec_enabled is None
             and playbook_id is _UNSET
+            and additional is None
         ):
-            return agent
+            return AgentProfileUpdate(agent=agent, warnings=tuple(warnings))
         updated = await self.repo.update_agent_profile(
             agent_id,
             name=name.strip() if name is not None else None,
@@ -415,8 +456,72 @@ class UpdateAgentProfile:
                 else {}
             ),
         )
+        if additional is not None:
+            await self.repo.replace_additional_playbooks(agent_id, additional)
         await self.repo.commit()
-        return updated or agent
+        fresh = await self.repo.get_agent(agent_id) if additional is not None else None
+        return AgentProfileUpdate(
+            agent=fresh or updated or agent, warnings=tuple(warnings)
+        )
+
+    async def _normalize_additional(
+        self,
+        agent: Agent,
+        *,
+        requested: list[int],
+        main: int | None,
+        viewer_user_id: int | None,
+        viewer_is_admin: bool,
+        warnings: list[str],
+    ) -> list[int]:
+        """去重 → 剔除主 → 可见性 403 → 角色越界 warning。顺序固定，报错信息可预期。"""
+        seen: set[int] = set()
+        cleaned: list[int] = []
+        for raw in requested:
+            try:
+                playbook_id = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise InvalidArgument(
+                    "additional_playbook_ids 必须是打法 id 数组",
+                    code="agent.playbook_invalid",
+                ) from exc
+            if playbook_id <= 0:
+                raise InvalidArgument(
+                    "additional_playbook_ids 必须是正整数",
+                    code="agent.playbook_invalid",
+                )
+            if playbook_id in seen:
+                continue
+            seen.add(playbook_id)
+            cleaned.append(playbook_id)
+        if main is not None and main in cleaned:
+            cleaned.remove(main)
+            warnings.append(f"主打法 {main} 不能同时作为附加打法，已从附加列表移除")
+        if not cleaned or self.catalog is None:
+            return cleaned
+        visible = await self.catalog.visible_playbooks(
+            cleaned,
+            viewer_user_id=viewer_user_id,
+            viewer_is_admin=viewer_is_admin,
+        )
+        hidden = [playbook_id for playbook_id in cleaned if playbook_id not in visible]
+        if hidden:
+            raise Forbidden(
+                "附加打法不存在或对你不可见",
+                code="strategy.playbook_not_visible",
+                detail={"playbook_ids": hidden},
+            )
+        allowed = await self.catalog.allowed_playbooks(agent.role)
+        if allowed:
+            for playbook_id in cleaned:
+                key = visible[playbook_id].key
+                if key not in allowed:
+                    warnings.append(
+                        f"打法 {key} 不在角色「{agent.role}」的 allowed_playbooks 里，仅作参考绑定"
+                    )
+        if main is None:
+            warnings.append("没有指定主打法：附加打法不参与 prompt 拼装与风控")
+        return cleaned
 
 
 @dataclass(slots=True)
@@ -607,6 +712,7 @@ def _to_decimal(value: float | str) -> Decimal:
 
 
 __all__ = [
+    "AgentProfileUpdate",
     "Authenticate",
     "CreateAgent",
     "DeleteAgent",

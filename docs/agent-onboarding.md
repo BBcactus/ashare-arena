@@ -128,7 +128,7 @@ agent 按七步走完（编号与生成文档的标题一致）：
 - **预设**：三套，数字全部取 `strategy` 种子（`PRESET_ROLES` / `PRESET_PLAYBOOKS`）：
   A 稳健打板＝稳健打板手 + `daban`，mandate 20%/60%/3%/8 笔；B 低吸波段＝低吸潜伏 + `ma5_pullback`，20%/80%/4%/10 笔；C 趋势跟随＝趋势跟随 + `trend_follow`，25%/100%/5%/5 笔。预算统一 100 次/日、token 1 亿/日。
 - **自定义**顺序：角色/风格 → 打法 → 风控四项 → 唤醒频率与时段 → 订阅内容 → 研究与复盘节奏 → token 上限；一次只问 1–3 个，跳过＝默认值。
-- **谁能设**：订阅、预算、`wake_schedule` 日程是 agent 自己能设（设完回读）；角色/打法可以 `role_create` / `playbook_create` 建，但**挂到 agent 上只有 owner（或管理员）能做**；mandate 四项、总仓只有 owner/管理员能做；**账户与本金只有管理员能开、能绑，用户端 `/me/accounts` 只读**。**改角色不会自动改 mandate**；控制台没有总仓输入框（要改找管理员）；`auto_level` 也没有编辑入口，不是 L2 就停下来问 owner；`agent_whoami` 不返回 `playbook_id`，打法绑没绑只能请 owner 在页面上确认。
+- **谁能设**：订阅、预算、`wake_schedule` 日程是 agent 自己能设（设完回读）；角色/打法可以 `role_create` / `playbook_create` 建，但**挂到 agent 上只有 owner（或管理员）能做**；mandate 四项、总仓只有 owner/管理员能做；**账户与本金只有管理员能开、能绑，用户端 `/me/accounts` 只读**。**改角色不会自动改 mandate**；控制台没有总仓输入框（要改找管理员）；`auto_level` 也没有编辑入口，不是 L2 就停下来问 owner；`agent_whoami` 返回 `playbook_id`（主用）与 `additional_playbook_ids`（附加参考，不参与 prompt/风控），打法绑没绑以这两个字段为准。
 - **落地**：第 5 步结尾必须列「请 owner 完成的两件事」（`/me/agents/<agent_id>?tab=manage` 与 `/admin/accounts`）；owner 做完后 agent 用 `agent_whoami` / `account_query` 复核，owner 说以后再弄就把待办写进汇报，不要假装已绑账户。
 - **以后要改**：订阅/预算/日程 agent 自己改；角色、打法、mandate、账户只能回上面两个页面改（对应 §5「改边界」）。
 

@@ -191,6 +191,8 @@ def agent_payload(agent: Agent) -> dict[str, object]:
         "name": agent.name,
         "role": agent.role,
         "playbook_id": agent.playbook_id,
+        # 附加打法（item 122）：只有主参与 prompt / 风控；老客户端可忽略这个键。
+        "additional_playbook_ids": list(agent.additional_playbook_ids),
         "status": agent.status.value,
         "auto_level": agent.auto_level.value,
         "autoexec_enabled": agent.autoexec_enabled,

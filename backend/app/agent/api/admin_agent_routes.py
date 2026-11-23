@@ -34,6 +34,7 @@ from app.identity.api.admin_deps import require_admin
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.domain.models import ApiKey, Mandate
 from app.identity.infrastructure.models import Agent as AgentRow
+from app.identity.infrastructure.models import AgentPlaybookLink as AgentPlaybookLinkRow
 from app.identity.infrastructure.models import UserAccount as UserAccountRow
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -110,6 +111,25 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, An
     }
     for agent in agents:
         core[agent.id]["owner_username"] = owners.get(agent.owner_user_id)
+
+    # 附加打法（item 122）：一次查完，避免逐 agent 查询
+    additional: dict[int, list[int]] = {}
+    for agent_id, playbook_id in (
+        await session.execute(
+            select(
+                AgentPlaybookLinkRow.agent_id, AgentPlaybookLinkRow.playbook_id
+            )
+            .where(AgentPlaybookLinkRow.agent_id.in_(ids))
+            .order_by(
+                AgentPlaybookLinkRow.agent_id,
+                AgentPlaybookLinkRow.created_at,
+                AgentPlaybookLinkRow.playbook_id,
+            )
+        )
+    ).all():
+        additional.setdefault(agent_id, []).append(playbook_id)
+    for agent in agents:
+        core[agent.id]["additional_playbook_ids"] = additional.get(agent.id, [])
 
     last_runs = dict(
         (
@@ -268,6 +288,7 @@ def _agent_payload(agent: AgentRow, core: dict[str, Any]) -> dict[str, Any]:
         "name": agent.name,
         "role": agent.role,
         "playbook_id": agent.playbook_id,
+        "additional_playbook_ids": core.get("additional_playbook_ids", []),
         "status": agent.status,
         "deleted_at": _iso(agent.deleted_at),
         "liveness": core.get("liveness", "offline"),
