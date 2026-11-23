@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
@@ -13,13 +12,15 @@ from fastapi import APIRouter, Query, Request
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.pagination import attach_pagination, page_fact
+from app.shared.kernel.query import TradeDateParam
 
 router = APIRouter(prefix="/api/v1/market", tags=["market"])
 
 PeriodQuery = Annotated[str, Query(pattern="^(1d|1w|1m)$")]
 CountQuery = Annotated[int, Query(ge=1, le=2000)]
 AdjustQuery = Annotated[str, Query(pattern="^(qfq|hfq|none)$")]
-DateQuery = Annotated[date | None, Query(alias="date")]
+#: 交易日参数：同时收 `trade_date`（规范名）与 `date`（历史别名），见 shared/kernel/query.py。
+DateQuery = TradeDateParam
 RankingSortQuery = Annotated[
     str, Query(pattern="^(change_pct|volume|amount|turnover_rate)$")
 ]

@@ -172,3 +172,41 @@ code_anchor: backend/app/shared/kernel/query.py
 - 未改 `backend/app/agent/api/mcp_server.py` 的工具行为，只改 description。
 - 未改 `frontend/src/pages/CandidatesPage.tsx`、`frontend/src/lib/queries.ts`、`frontend/src/lib/types.ts`（另一个 worker 在改）。
 - 本 worktree 的 8700 端口跑的是主 checkout `D:\projects\ashare-arena` 的进程，按要求未重启；因此 A1 的「真机静默忽略→双名生效」只能靠 OpenAPI 内省 + 单测证明，主 checkout 合并后应在 8700 复测一次 `GET /api/v1/market/limit-up-pool?trade_date=2020-01-02`。
+
+## 12. 门禁与实测（2026-11-23）
+
+全部在 worktree `C:\Users\Administrator\orca\workspaces\ashare-arena\gannet` 跑，后端解释器 `/d/projects/ashare-arena/backend/.venv/Scripts/python.exe`：
+
+```
+$ python -m pytest tests -q
+1702 passed, 5 skipped, 1 warning in 43.78s
+
+$ python -m pytest tests/test_query_param_contract.py -q
+4 passed in 3.13s
+
+$ python -m ruff check app tests
+All checks passed!
+
+$ python -m alembic heads
+20261210_sprint_pool (head)
+
+$ python ../scripts/check_docs.py
+0 error(s), 0 warning(s)
+
+$ cd frontend && npx tsc -b --noEmit
+（无输出，成功）
+
+$ npm run build
+✓ 2719 modules transformed.
+✓ built in 10.19s
+（仅 chunk >500kB 的既有提示）
+```
+
+OpenAPI 实测（`app.openapi()`）：
+
+```
+/api/v1/market/limit-up-pool ['page', 'page_size', 'trade_date', 'date']
+/api/v1/analysis/candidates ['role', 'trade_date', 'date']
+```
+
+真机未测：本 worktree 的 8700 端口跑的是主 checkout `D:\projects\ashare-arena\backend` 的进程，按要求未重启；因此在合并前，`GET /api/v1/market/limit-up-pool?trade_date=...` 在 8700 上仍会被旧进程静默忽略。合并后需复测一次。

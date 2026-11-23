@@ -1096,12 +1096,12 @@ async def plan_list(
 @server.tool(
     description="我的笔记（append-only，按时间倒序）。"
     "何时用：复盘前先读自己的历史判断，避免重复踩坑；写新笔记用 note_add（写错只能再写一条更正）。"
-    "参数：subject 可做模糊筛选；limit 默认 50、上限 200。"
+    "参数：subject 做**精确匹配**（不是模糊/前缀）；limit 默认 50、上限 200。"
     "返回：fact.items[]（subject/claim/evidence/confidence/as_of/created_at）+ count。"
     "失败：空 items 表示还没写过笔记，不是接口错误。"
 )
 async def note_list(
-    subject: Annotated[str | None, Field(description="按主题模糊筛，省略=全部")] = None,
+    subject: Annotated[str | None, Field(description="按主题精确匹配（整串相等），省略=全部")] = None,
     limit: Annotated[int, Field(description="最多几条，默认 50，上限 200", ge=1, le=200)] = 50,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"limit": limit}

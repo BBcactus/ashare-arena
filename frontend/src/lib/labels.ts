@@ -139,6 +139,26 @@ export const AGENT_STATUS_LABEL: Record<AgentStatus, string> = {
 /** 软删的 agent 行还在（历史可查），显示要压过 status，别让人误以为是「停用」。 */
 export const AGENT_DELETED_LABEL = "已删除";
 
+/**
+ * 管理员角色（`admin_user.role`）。
+ *
+ * 以前 `pages/admin/AdminAdminsPage.tsx` 与 `components/admin/admin-layout.tsx`
+ * 各写了一份且措辞不同（「超管」vs「超级管理员」），同一个角色两个页面显示两个名字。
+ */
+export type AdminRole = "super_admin" | "operator" | "analyst" | "viewer";
+
+export const ADMIN_ROLE_LABEL: Record<AdminRole, string> = {
+  super_admin: "超级管理员",
+  operator: "运营",
+  analyst: "分析员",
+  viewer: "只读",
+};
+
+/** 后端 `role` 是字符串，未知值原样露出（`labelOf` 的约定）。 */
+export function adminRoleLabel(role: string): string {
+  return labelOf(ADMIN_ROLE_LABEL, role);
+}
+
 export const WAKE_STATUS_LABEL: Record<WakeStatus, string> = {
   queued: "排队中",
   claimed: "已认领",

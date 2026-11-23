@@ -47,18 +47,13 @@ import {
   type StrategySource,
   type StrategyStatus,
 } from "@/lib/admin-api";
+import { STRATEGY_SOURCE_LABEL, STRATEGY_STATUS_LABEL } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 
-const SOURCE_LABEL: Record<StrategySource, string> = {
-  preset: "预设",
-  user: "用户",
-  agent: "智能体",
-};
-
-const STATUS_LABEL: Record<StrategyStatus, string> = {
-  active: "启用",
-  draft: "草稿",
-};
+/* 来源/状态中文名统一用 `lib/labels.ts`，本页不再各写一份（以前值还不一样：
+   source=user 这里叫「用户」、labels 叫「公共」；agent 这里叫「智能体」、labels 叫「Agent」）。 */
+const SOURCE_LABEL = STRATEGY_SOURCE_LABEL;
+const STATUS_LABEL = STRATEGY_STATUS_LABEL;
 
 /* ---------------- 长文本说明（5 固定区块） ---------------- */
 

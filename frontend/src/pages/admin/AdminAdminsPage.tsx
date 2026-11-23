@@ -33,18 +33,12 @@ import {
   updateManagedAdmin,
   type ManagedAdmin,
 } from "@/lib/admin-api";
+import { adminRoleLabel } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 
-const ROLE_LABEL: Record<string, string> = {
-  super_admin: "超管",
-  operator: "运营",
-  analyst: "分析",
-  viewer: "只读",
-};
-
-function roleLabel(role: string) {
-  return ROLE_LABEL[role] ?? role;
-}
+/* 角色中文名统一用 `lib/labels.ts` 的 `adminRoleLabel`（本页原写「超管/分析」，
+   与侧边栏的「超级管理员/分析员」不一致）。 */
+const roleLabel = adminRoleLabel;
 
 /** 后端时间戳是 UTC ISO，按北京时间显示。 */
 function formatLocal(iso: string | null) {

@@ -18,10 +18,17 @@ code_anchor: [backend/app]
   `api_auth_required=false`（默认 dev）时读接口退化为「第一个 agent」，方便本地联调。
 - 统一返回 envelope：`{ "code": 0, "message": "ok", "data": {...} }`；读接口的 `data` 里放 `{fact,gap,evidence,as_of}`。
 - 错误码：`400` 参数错 / `401` 未认证 / `403` 越权 / `404` 不存在 / `409` 冲突 / `422` 校验 / `429` 限流 / `500` 内部 / `503` 熔断。
-- **时间字段**：面向 UI 的**时刻**（封板时间 / `last_seen_at` / `created_at` / `as_of` / `ingested_at` …）一律是带 `+08:00` 偏移的 ISO 串（`2026-11-23T09:25:00+08:00`），由后端 `shared/kernel/time.to_beijing_iso` 统一序列化；**日期**字段（`trade_date` / `as_of_date`）仍是 `YYYY-MM-DD`。库里存 UTC，序列化转北京时间——前端直接按字符串展示/切片，不要自己再加 8 小时（曾因输出 `+00:00` 导致涨停页「首次封板 01:25」）。
+  错误 body 是 `{ "code": <HTTP 状态>, "message": "...", "data": { "code": "domain.action.reason", ... } }`。
+  **例外**：FastAPI 自身的请求校验失败（`RequestValidationError`）目前仍返回 `{"detail":[...]}`，不是 envelope，前端只显示「请求失败：HTTP 422」；统一包 envelope 已列进 `docs/consistency-audit-2026-11-23.md` F1。
+- **时间字段**：面向 UI 的**时刻**（封板时间 / `last_seen_at` / `created_at` / `as_of` / `ingested_at` …）**应**是带 `+08:00` 偏移的 ISO 串（`2026-11-23T09:25:00+08:00`），由后端 `shared/kernel/time.to_beijing_iso` 统一序列化；**日期**字段（`trade_date` / `as_of_date`）仍是 `YYYY-MM-DD`。库里存 UTC，序列化转北京时间——前端直接按字符串展示/切片，不要自己再加 8 小时（曾因输出 `+00:00` 导致涨停页「首次封板 01:25」）。
+  注意：agent/competition/identity 的部分接口仍直出 `dt.isoformat()`（`+00:00`），未完全统一，清单见 `docs/consistency-audit-2026-11-23.md` D1；前端 `lib/time.ts` 两种都能解析。
 - 实时类：唤醒走 SSE（`/agent/events/stream`），其余前端按需短轮询（`frontend-pages.md`）。
 
 ## 端点清单
+
+> **日期参数双名兼容**：`/market/**` 与 `/analysis/**` 的日期查询参数**同时接受** `trade_date`（规范名，推荐）与 `date`（历史别名）。
+> 两者都传且值不同 → `422 invalid_argument.conflicting_trade_date`；旧名不会删除，MCP 与老前端不用改。
+> 兼容层用于堵住「参数名对不上 → FastAPI 静默忽略 → 页面永远显示当天」这类无报错降级（见 `docs/consistency-audit-2026-11-23.md` A1）。
 
 ### 认证与接入（identity）
 

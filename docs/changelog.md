@@ -1359,3 +1359,13 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **真机验证**（worktree 前端 5174，截图 4 张）：`?date=2026-11-20` → 头部 `2026-11-20 · 涨停 28 · 炸板 7 · 跌停 60 · 最高 4 板 · 情绪 修复`，天梯 4 板 2 只；`?date=2026-10-16`（最早）→ 涨停 61 · 炸板 49 · 跌停 0 · 最高 11 板（新华传媒 11 日 11 板）；不带 date → 11-23 / 147 家 / 5 板；`?date=2026-11-21`（周六）→ 中文兜底「无数据（非交易日或未采集）」。接口侧同日核对：`broken-board-pool?date=2026-11-20` → 7、`limit-down-pool?date=2026-11-20` → 60。修前同 URL 截图显示 11-23 的 147 家，作为对照。
 - **MCP**：`limit_up_ladder_get` / `limit_up_pool_get` 早已把 `trade_date` 转成 `?date=`，本次未动（另一 worker 在改 `mcp_server.py`）。`zt_pool/zb_pool/dt_pool` 本身按天落库，天梯无需建表。
 - 门禁：pytest（全量）/ ruff / check_docs / tsc -b / vite build 全过；无迁移、无后端改动。
+
+### ✅ 已落地：全项目一致性审计 + 日期参数双名兼容（2026-11-23）
+
+- 动机（owner）：「调研项目所有不统一的地方，进行全面修复，并记录」。起因是 market 用 `?date=`、analysis 用 `?trade_date=`，前端传错名 FastAPI 静默忽略，页面永远显示当天。
+- **清单**：新增 `docs/consistency-audit-2026-11-23.md`，9 类共 59 条（查询参数 9 / 同概念两名 7 / 单位 8 / 时间 7 / 枚举标签 8 / 错误响应 6 / MCP 5 / 文档漂移 5 / 配置 4），其中 24 条 breaking 未动，逐条给「文件:行 + 现状 + 应统一成 + 是否 breaking」。
+- **参数兼容（A1）**：新增 `backend/app/shared/kernel/query.py` 的 `TradeDateParam`，market/analysis 所有日期接口同时收 `trade_date`（规范名）与 `date`（历史别名），冲突报 `invalid_argument.conflicting_trade_date`；旧名不删。
+- **机械修复**：`AdminAgentsPage` mandate 详情补 `ratioToPercent`（+0.20% → +20%）；6 处本地枚举表收敛到 `frontend/src/lib/labels.ts`（新增 `ADMIN_ROLE_LABEL`/`adminRoleLabel`）；`note_list` 描述从「模糊筛」改为「精确匹配」；`.env.example` 37 → 73 键；`docs/api-reference.md` 写清日期双名与 422 body 现状；`docs/glossary.md` 补连板字段映射。
+- **防回归**：新增 `backend/tests/test_query_param_contract.py`（4 条）——所有带日期参数的路由必须双名；静态扫描前端 `apiGet`/`apiDelete`/`adminGet` 类调用的查询键，必须出现在对应后端路由的 query 参数里。
+- 边界：不改表列名、不加迁移、不改对外 JSON 字段、不动单位口径（C1/C2/C3/C5/C7 需数据回填，单独排期）；未改 `mcp_server.py` 工具行为。
+- 验证：本 worktree 的 8700 跑的是主 checkout 进程，按要求未重启，A1 由 OpenAPI 内省 + 单测证明；合并后需在 8700 复测 `GET /api/v1/market/limit-up-pool?trade_date=2020-01-02`。

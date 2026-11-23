@@ -46,14 +46,9 @@ import {
 } from "@/components/ui/tooltip";
 import { useAgentAccounts } from "@/lib/account-queries";
 import { formatAmount } from "@/lib/format";
+import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { useMyAgent, useSetAgentStatus } from "@/lib/user-queries";
 import { engineLabel } from "@/lib/user-auth";
-
-const STATUS_LABEL: Record<string, string> = {
-  active: "运行中",
-  paused: "已暂停",
-  disabled: "已停用",
-};
 
 /** 徽章悬停说明：一句话，不占版面。 */
 function Hint({
@@ -123,7 +118,7 @@ export function AgentDetailPage() {
                 variant={agent.status === "active" ? "secondary" : "outline"}
                 className="text-[10px] font-normal"
               >
-                {STATUS_LABEL[agent.status] ?? agent.status}
+                {labelOf(AGENT_STATUS_LABEL, agent.status)}
               </Badge>
               <Badge variant="outline" className="text-[10px] font-normal">
                 {engineLabel(agent.engine)}
@@ -421,7 +416,7 @@ function AgentStatusCard({
             variant={status === "active" ? "secondary" : "outline"}
             className="text-[10px] font-normal"
           >
-            {STATUS_LABEL[status] ?? status}
+            {labelOf(AGENT_STATUS_LABEL, status)}
           </Badge>
           {paused ? (
             <span className="text-[11px] text-muted-foreground">

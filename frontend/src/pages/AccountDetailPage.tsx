@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/tooltip";
 import { useAccountDetail } from "@/lib/account-queries";
 import { formatAmount, formatSignedAmount } from "@/lib/format";
+import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import {
   useOrders,
   usePositions,
@@ -33,12 +34,6 @@ import {
 import type { PositionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
-
-const STATUS_LABEL: Record<string, string> = {
-  active: "运行中",
-  paused: "已暂停",
-  disabled: "已停用",
-};
 
 /**
  * 三个交易列表的加载/错误分支。
@@ -220,7 +215,7 @@ export function AccountDetailPage() {
                 {boundAgent.name}
               </Link>
               <Badge variant="outline" className="text-[10px] font-normal">
-                {STATUS_LABEL[boundAgent.status] ?? boundAgent.status}
+                {labelOf(AGENT_STATUS_LABEL, boundAgent.status)}
               </Badge>
             </div>
           ) : (
