@@ -646,6 +646,8 @@ export interface AdminAgentMandate {
   max_gross_pct: number;
   max_daily_loss_pct: number;
   max_trades_per_day: number;
+  /** 自动执行总开关（item 136）：false 时平台唤醒不代下单；owner 指令/撤单不受影响 */
+  autoexec_enabled?: boolean;
 }
 
 /** 4 个字段都可选，只改传了的。 */

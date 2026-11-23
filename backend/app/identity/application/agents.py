@@ -358,6 +358,7 @@ class UpdateAgentProfile:
         max_gross_pct: float | None = None,
         max_daily_loss_pct: float | None = None,
         max_trades_per_day: int | None = None,
+        autoexec_enabled: bool | None = None,
     ) -> Agent:
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
@@ -395,6 +396,7 @@ class UpdateAgentProfile:
             name is None
             and role is None
             and mandate is None
+            and autoexec_enabled is None
             and playbook_id is _UNSET
         ):
             return agent
@@ -403,6 +405,7 @@ class UpdateAgentProfile:
             name=name.strip() if name is not None else None,
             role=role,
             mandate=mandate,
+            autoexec_enabled=autoexec_enabled,
             **(
                 {
                     "playbook_id": playbook_id,

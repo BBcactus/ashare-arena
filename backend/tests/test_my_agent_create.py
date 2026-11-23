@@ -256,3 +256,12 @@ async def test_update_agent_can_clear_playbook_binding():
     assert repo.calls[0]["playbook_id"] is None
     assert repo.calls[0]["clear_playbook"] is True
     assert repo.committed is True
+
+
+async def test_update_agent_can_toggle_autoexec():
+    use_case, repo = _update_use_case()
+
+    await use_case.execute(agent_id=1, autoexec_enabled=True)
+
+    assert repo.calls[0]["autoexec_enabled"] is True
+    assert repo.committed is True

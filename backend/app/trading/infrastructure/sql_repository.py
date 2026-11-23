@@ -733,6 +733,14 @@ class SqlTradingRepository:
             self.session, actor_id=actor_id, since=to_utc(since)
         )
 
+    async def agent_autoexec_enabled(self, agent_id: int) -> bool | None:
+        # 自动执行总开关（item 136）：只读 identity.agent 的一列，不绕过仓储直接摸表
+        return (
+            await self.session.execute(
+                select(AgentRow.autoexec_enabled).where(AgentRow.id == agent_id)
+            )
+        ).scalar_one_or_none()
+
     # ------------------------------------------------------------------ 熔断
 
     async def add_breaker(self, breaker: Breaker) -> Breaker:

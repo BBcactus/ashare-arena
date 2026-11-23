@@ -197,6 +197,14 @@ class TradingRepository(Protocol):
         """
         ...
 
+    async def agent_autoexec_enabled(self, agent_id: int) -> bool | None:
+        """agent 的自动执行总开关（`agent.autoexec_enabled`，item 136）。
+
+        返回 `None` 表示查不到该 agent——下单路径随后会因没有账户绑定而拒，
+        不需要在这里另造一个「agent 不存在」的错误。
+        """
+        ...
+
     # 熔断（事故态，账户 × 交易日 × 种类唯一）
     async def add_breaker(self, breaker: Breaker) -> Breaker:
         """置位一条熔断；同账户同日同类已存在时返回既有记录（幂等）。"""

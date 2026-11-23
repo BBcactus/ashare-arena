@@ -139,11 +139,11 @@ mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agen
 
 下面这张是当初调研的**单账户口径**，保留仅供参考，**本平台不实现**——冷却时间、
 股价区间、排除 ST、最大持仓只数、开仓时段这类平台级实时拦截都不做（要做也是用户端在自己的
-agent 上做）：
+agent 上做）。其中 `autoexec_enabled` 是例外：它是 `agent` 表的一列，已落地成真总开关，
+见 §五·补三，不在这张「不建设」表的范围内：
 
 | 配置 | 默认 | 含义 |
 |---|---|---|
-| `autoexec_enabled` | false | 自动执行总开关（false=只建议不下单） |
 | `auto_trade_enabled` | false | 允许自动下单 |
 | `mode` | daban | 执行模式（daban/jieli/shouyin/shouban） |
 | `allow_boards` | 主板 | 允许交易的板块（主板/创业/科创/北交） |
@@ -164,7 +164,7 @@ agent 上做）：
 
 1. 生成一条 `risk.stop_loss` / `risk.take_profit` 事件（P1，唤醒该 agent）。
 2. **由 agent 判断**要不要平仓（「判断归 agent」）。
-3. 除非 agent 在 mandate 里授权了自动执行（`autoexec` 且 playbook 声明自动止损），否则平台只提醒不代砍。
+3. 除非 owner 为该 agent 打开了自动执行（`agent.autoexec_enabled=true` 且 playbook 声明自动止损），否则平台只提醒不代砍。
 
 > 铁律：**数字归工具，判断归 agent，执行归风控**。风控可以拒绝 agent 的越权单，但**不替 agent 做该不该卖的判断**。
 
@@ -280,6 +280,34 @@ owner 裁决：「**交易时段内限量自主：受 mandate + 每日 N 单约�
 - MCP 侧三个新码都进 `CODE_HINT`（时段 / 竞价 / 额度各给一条「下一步」），
   Listener 的 prompt 也在当次授权段写明时段与 N（`agent/listener/prompt.py`）。
 
+## 五·补三、`autoexec_enabled` 自动执行总开关（2026-11-24 落地，item 136）
+
+`agent.autoexec_enabled` 是建表就有的列（默认 `false`），此前只有展示位、不参与任何判定。
+owner 拍板接通成**真总开关**：关着时**平台触发的下单全部拒绝**，但 owner 显式指令与撤单不受影响。
+
+| 层 | 取值 | 作用 | 拒绝码 |
+|---|---|---|---|
+| ① `autoexec_enabled`（总开关，最外层） | 开 / 关（默认关） | 关：`access=held` 的平台下单直接拒；`full` 与撤单放行 | `risk.autoexec_disabled` |
+| ② `access`（唤醒来源） | `held` / `full` | 平台自动事件只能限量自主；owner 指令不受限 | `risk.held_*` 或放行 |
+| ③ `auto_level`（授权档位） | L0 / L1 / L2 | L0 全拒；L1 买入要 `confirmed=true`；L2 放行 | `risk.auto_level.*` |
+
+**三闸顺序：① → ② → ③；任一层拒绝都拒。** 紧急停止（`kill_switch`）在①之前：事故态下
+任何下单都先被停掉，报 `risk.kill_switch` 比报「没开自动执行」更接近真相。
+
+- **什么叫「平台触发」**：`access=held`，即事件/节律/议程/风控告警唤醒后的自主下单
+  （`shared/events/domain/models.py::access_for_origin`，只有 `human:*` / `owner` 是 `full`）。
+- **为什么 owner 指令不拦**：`full` 是 owner 本人在场、显式让 agent 动手（用户 JWT 或本地 dev）。
+  「关掉自动执行」= 平台不替它做决定，不是「agent 完全不能用」。否则会和现有 held/full 语义打架。
+- **撤单永远放行**：`cancel_order` 不经过 `place_order`，风控告警下的止损通道不能被总开关拦住。
+- **实现位置**：闸在 `backend/app/trading/application/autoexec_gate.py::ensure_autoexec_allowed`，
+  由 `place_order` 入口调用；开关值从 `TradingRepository.agent_autoexec_enabled(agent_id)` 读，
+  不绕过仓储直接摸表。REST / MCP 工具 / 策略引擎下单最终都走同一个 `place_order`，所以只此一处。
+- **写入口**：`PATCH /api/v1/admin/agents/{id}/mandate`（管理员，`risk:mandate:write`）与
+  `PATCH /api/v1/my/agents/{id}`（owner 改自己名下，别人的 id 一律 404）。两处都写 `audit_log`，
+  detail 里带 old/new；前端 agent 详情「边界」卡片有「自动执行」Switch。
+- **前端文案把后果写死**：开 =「平台可在唤醒中按其打法下单（仍受 L1/L2 档位与风控额度约束）」；
+  关 =「平台只提醒不下单；你手动让它动手仍可执行」。
+
 ## 六、四闸门（**不建设**，2026-11-22 决策）
 
 > **不建设。** 市场环境闸门（低开幅度、跌停家数、上涨占比…）是**策略判断**，不是平台风控：
@@ -321,7 +349,7 @@ flowchart TD
 
 | 关 | 时机 | 查什么 | 拒了去哪 |
 |---|---|---|---|
-| 1 下单前置 | 下单时 | 7 项 + mandate | 不入队，返拒单码 |
+| 1 下单前置 | 下单时 | 自动执行总开关（held）+ 7 项 + mandate | 不入队，返拒单码 |
 | 2 撮合复检 | 每 3 秒撮合前 | 锁后复检现金/可卖/盘口新鲜 | 跳单记 gap |
 | 3 盘中监控 | 每 30 秒 | 当日亏损、止损止盈、熔断条件 | 生成风控事件唤醒 agent |
 | 4 熔断置位 | 触发条件命中 | `kill_switch` 全局开关 / 账户熔断记录 | 全局停新单，或该账户当日只许平仓 |
@@ -335,7 +363,7 @@ flowchart TD
 1. **风控三层分清**：交易所规则（写死）/ 券商风控（写死）/ 平台风控（可配），拒单 `scope` 分别 `market`/`broker`/`platform`。
 2. **mandate 是代码可校验对象**，不是给 agent 看的提示文案；越权直接拒单并返回现值。
 3. **价格笼子 ≠ 涨跌停**（见 `trading-rules-reference.md` §3），术语和逻辑都要对。
-4. **止损止盈是「提醒+唤醒」，不是自动砍仓**；除非 mandate 授权自动执行。
+4. **止损止盈是「提醒+唤醒」，不是自动砍仓**；除非 owner 为该 agent 打开 `autoexec_enabled`（§五·补三）。
 5. **风控四道关**：下单前置 → 撮合复检 → 盘中监控 → 熔断置位，一道都不能省。
 6. **异常熔断只防自激，不做日预算硬停**（预算超了告警，关不关由人）。
 7. **拒单而不是事后解释**：拿不到行情/昨收/盘口时返回 gap，不拿 0 顶、不放行。

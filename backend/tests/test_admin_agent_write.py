@@ -73,6 +73,10 @@ class FakeRepo:
         self.state = dataclasses.replace(self.state, mandate=mandate)
         return mandate
 
+    async def set_autoexec(self, agent_id: int, enabled: bool) -> bool:
+        self.state = dataclasses.replace(self.state, autoexec_enabled=enabled)
+        return enabled
+
     async def list_api_keys(self, principal_id: int) -> list[ApiKey]:
         return [key for key in self.keys.values() if key.principal_id == principal_id]
 
@@ -268,6 +272,44 @@ async def test_mandate_noop_is_not_written():
 
     assert change.changed is False
     assert repo.mandate_writes == []
+
+
+async def test_autoexec_only_change_writes_switch_not_mandate():
+    """只改自动执行开关：mandate 一列都不能动，审计拿到 old/new。"""
+    repo = FakeRepo()
+
+    change = await UpdateAgentMandate(repo).execute(7, autoexec_enabled=True)
+
+    assert change.changed is True
+    assert change.autoexec_changed is True
+    assert change.autoexec_before is False
+    assert change.autoexec_after is True
+    assert repo.state.autoexec_enabled is True
+    assert repo.mandate_writes == []
+
+
+async def test_autoexec_same_value_is_noop():
+    repo = FakeRepo(dataclasses.replace(STATE, autoexec_enabled=True))
+
+    change = await UpdateAgentMandate(repo).execute(7, autoexec_enabled=True)
+
+    assert change.changed is False
+    assert change.autoexec_changed is False
+    assert repo.mandate_writes == []
+
+
+async def test_autoexec_and_mandate_change_together():
+    repo = FakeRepo()
+
+    change = await UpdateAgentMandate(repo).execute(
+        7, max_trades_per_day=9, autoexec_enabled=True
+    )
+
+    assert change.changed is True
+    assert change.autoexec_changed is True
+    assert change.after.max_trades_per_day == 9
+    assert repo.state.autoexec_enabled is True
+    assert repo.mandate_writes == [change.after]
 
 
 async def test_mandate_unknown_agent_is_404():

@@ -56,6 +56,7 @@ class SqlAdminAgentRepository:
             principal_id=row.principal_id,
             status=row.status,
             mandate=_mandate_of(row),
+            autoexec_enabled=bool(row.autoexec_enabled),
         )
 
     async def set_status(self, agent_id: int, status: str) -> str:
@@ -76,6 +77,14 @@ class SqlAdminAgentRepository:
         row.max_trades_per_day = mandate.max_trades_per_day
         await self._session.flush()
         return _mandate_of(row)
+
+    async def set_autoexec(self, agent_id: int, enabled: bool) -> bool:
+        row = await self._session.get(AgentRow, agent_id)
+        if row is None:
+            raise NotFound(f"agent {agent_id} 不存在", code="agent.not_found")
+        row.autoexec_enabled = bool(enabled)
+        await self._session.flush()
+        return bool(row.autoexec_enabled)
 
     async def list_api_keys(self, principal_id: int) -> list[ApiKey]:
         rows = (

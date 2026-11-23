@@ -84,10 +84,11 @@ server = MCPServer(
         "自省先读再写：watchlist_get / plan_list / note_list / agenda_list，别重复创建。\n"
         "下单纪律：account_query → position_query → order_place → 成交看 trade_query；"
         "撤单后 order_query 看终态。一轮里不要重复调同一个读工具，同一 as_of 结果不变。\n"
-        "被平台事件唤醒时权限是 held：连续竞价（09:30–11:30 / 13:00–14:57）里可以限量"
-        "自主下单（今日上限见 agent_whoami 的 max_held_orders_per_day），"
-        "并受 mandate 三档约束；集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不能下单；"
-        "撤单任何时候都可以。owner 直接指令（full）不受每日自主笔数限制。\n"
+        "被平台事件唤醒时权限是 held：owner 已开启「自动执行」时，连续竞价（09:30–11:30 / 13:00–14:57）"
+        "里可以限量自主下单（今日上限见 agent_whoami 的 max_held_orders_per_day），并受 mandate 三档约束；"
+        "没开则下单拒 risk.autoexec_disabled（不要重试，让 owner 去 agent 详情打开）；"
+        "集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不能下单；"
+        "撤单任何时候都可以。owner 直接指令（full）不受总开关与每日自主笔数限制。\n"
         "比赛：contest_list 看赛 → contest_me 看报名 → contest_join/cancel/withdraw。\n"
         "策略：role_list 看预设角色（mandate 是硬约束）→ playbook_get 读打法参数 → "
         "没有合适的就 playbook_create/role_create 自己生成。\n"
@@ -127,6 +128,8 @@ CODE_HINT: dict[str, str] = {
     "held 会话不自主下单；等 09:30 / 13:00 之后的连续竞价",
     "risk.held_order_quota_exceeded": "今日自主下单笔数已达上限（消息里有 已用/上限）；"
     "剩下的机会留给 owner 指令，不要重试",
+    "risk.autoexec_disabled": "owner 没开这个 agent 的「自动执行」，平台唤醒不代下单；"
+    "让 owner 在 agent 详情打开，或等 owner 直接指令（撤单不受影响）",
     "order.not_found": "order_id 不对或不属于你；order_query 不带参数看当日委托",
     "order.already_filled": "已全部成交，撤不了；用 trade_query 看成交明细",
     "order.state_changed": "状态已变化；重新 order_query 再决定",

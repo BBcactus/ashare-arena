@@ -33,8 +33,10 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { Switch } from "@/components/ui/switch";
+import { autoexecBadgeLabel, autoexecHelpText } from "@/lib/autoexec";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
-import { useSetAgentStatus } from "@/lib/user-queries";
+import { useSetAgentStatus, useUpdateMyAgent } from "@/lib/user-queries";
 import { engineLabel, type MyAgentDetail } from "@/lib/user-auth";
 
 export function AgentSettingsSheet({
@@ -121,6 +123,7 @@ export function AgentSettingsSheet({
                 <Pencil className="mr-1 size-4" />
                 改名字与边界
               </Button>
+              <AutoexecToggle agent={agent} />
             </CardContent>
           </Card>
 
@@ -234,5 +237,49 @@ function AgentStatusCard({
         ) : null}
       </CardContent>
     </Card>
+  );
+}
+
+/**
+ * 自动执行总开关（item 136）：关掉后平台唤醒（held）只提醒不下单，
+ * owner 直接指令与撤单不受影响。成功才落状态（mutation 成功后 invalidate refetch）。
+ */
+function AutoexecToggle({ agent }: { agent: MyAgentDetail }) {
+  const mutation = useUpdateMyAgent();
+  const enabled = agent.autoexec_enabled;
+
+  return (
+    <div className="space-y-2 rounded-md border p-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <span className="text-sm font-medium">自动执行</span>
+          <Badge
+            variant={enabled ? "secondary" : "outline"}
+            className="text-[10px] font-normal"
+          >
+            {autoexecBadgeLabel(enabled)}
+          </Badge>
+        </div>
+        <Switch
+          checked={enabled}
+          disabled={mutation.isPending}
+          aria-label="自动执行"
+          onCheckedChange={(next) =>
+            mutation.mutate({
+              agentId: agent.agent_id,
+              input: { autoexec_enabled: next },
+            })
+          }
+        />
+      </div>
+      <p className="text-[11px] text-muted-foreground">
+        {autoexecHelpText(enabled)}
+      </p>
+      {mutation.error ? (
+        <p className="text-[11px] text-destructive">
+          {(mutation.error as Error).message}
+        </p>
+      ) : null}
+    </div>
   );
 }

@@ -467,12 +467,14 @@ async def admin_agent_status(
 
 
 class AdminAgentMandateBody(BaseModel):
-    """4 个字段都可选，只改传了的；比例按 0~1 传（0.2 = 20%），不是百分数。"""
+    """5 个字段都可选，只改传了的；比例按 0~1 传（0.2 = 20%），不是百分数。"""
 
     max_position_pct: Decimal | None = None
     max_gross_pct: Decimal | None = None
     max_daily_loss_pct: Decimal | None = None
     max_trades_per_day: int | None = None
+    # 自动执行总开关（item 136）：false 时平台唤醒（held）不再代 agent 下单
+    autoexec_enabled: bool | None = None
 
 
 def _mandate_payload(mandate: Mandate) -> dict[str, float | int]:
@@ -488,7 +490,7 @@ def _mandate_payload(mandate: Mandate) -> dict[str, float | int]:
 async def admin_agent_mandate(
     agent_id: int, body: AdminAgentMandateBody, admin: _MandateDep
 ):
-    """改 mandate（风控硬约束）：越界 422 `agent.mandate_invalid`，单票>总仓 422 `agent.mandate_inconsistent`。"""
+    """改 mandate（风控硬约束）与自动执行总开关：越界 422 `agent.mandate_invalid`，单票>总仓 422 `agent.mandate_inconsistent`。"""
     async with session_scope() as session:
         change = await UpdateAgentMandate(SqlAdminAgentRepository(session)).execute(
             agent_id,
@@ -496,6 +498,7 @@ async def admin_agent_mandate(
             max_gross_pct=body.max_gross_pct,
             max_daily_loss_pct=body.max_daily_loss_pct,
             max_trades_per_day=body.max_trades_per_day,
+            autoexec_enabled=body.autoexec_enabled,
         )
         if change.changed:
             await audit_record(
@@ -510,10 +513,19 @@ async def admin_agent_mandate(
                     detail={
                         "before": _mandate_payload(change.before),
                         "after": _mandate_payload(change.after),
+                        "autoexec_enabled": {
+                            "before": change.autoexec_before,
+                            "after": change.autoexec_after,
+                        },
                     },
                 ),
             )
-    return api_ok(_mandate_payload(change.after))
+    return api_ok(
+        {
+            **_mandate_payload(change.after),
+            "autoexec_enabled": change.autoexec_after,
+        }
+    )
 
 
 def _apikey_payload(key: ApiKey) -> dict[str, Any]:

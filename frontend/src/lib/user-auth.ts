@@ -53,6 +53,8 @@ export interface MyAgent {
   playbook_id?: number | null;
   status: string;
   auto_level: string;
+  /** 自动执行总开关：false 时平台唤醒不代下单（owner 直接指令仍可执行）；撤单永远放行 */
+  autoexec_enabled: boolean;
   owner_user_id: number | null;
   mandate: MyAgentMandate;
   /** 平台唤醒（held）会话每日自主下单上限；owner 指令不受此限 */
@@ -453,6 +455,8 @@ export interface UpdateMyAgentInput {
   max_gross_pct?: number;
   max_daily_loss_pct?: number;
   max_trades_per_day?: number;
+  /** 自动执行总开关；省略 = 不改 */
+  autoexec_enabled?: boolean;
 }
 
 /** 局部改：只传要改的字段，mandate 未传项沿用原值。 */

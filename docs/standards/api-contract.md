@@ -2,7 +2,7 @@
 title: 前后端接口契约（语义对照）
 aliases: [API Contract, 接口契约, 语义对照表]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-24
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [backend/app/marketdata/api/routes.py, backend/app/analysis/api/routes.py, backend/app/shared/kernel, frontend/src/lib]
 ---
@@ -216,7 +216,7 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `max_daily_loss_pct` | `max_daily_loss_pct` | `string` | 比例 |
 | `max_trades_per_day` | `max_trades_per_day` | `number` | 整数 |
 | `auto_level` | `auto_level` | `string`（union） | `off`/`suggest`/`auto`，见 [labels](labels.md) |
-| `autoexec_enabled` | `autoexec_enabled` | `boolean` | — |
+| `autoexec_enabled` | `autoexec_enabled` | `boolean` | **可写**：`PATCH /admin/agents/{id}/mandate`（管理员）或 `PATCH /my/agents/{id}`（owner）；false 时 held 下单拒 `risk.autoexec_disabled`，full/撤单放行 |
 | `engine_bound_at` | `engine_bound_at` | `string \| null` | ISO `+08:00` |
 | `deleted_at` | `deleted_at` | `string \| null` | 软删除，配合 `include_deleted` |
 | `memory_namespace` | `memory_namespace` | `string` | 内部用，前端不显示 |
@@ -670,9 +670,14 @@ item 103（2026-12-11）把审计点名的 5 条（`candidates.seal_pct` / `cand
 ```
 trading.order.insufficient_funds
 risk.mandate.exceeded
+risk.autoexec_disabled        # 平台唤醒（held）下单，但 agent 未开自动执行
 marketdata.gap.not_ready
 identity.auth.token_expired
 ```
+
+`risk.autoexec_disabled` 的触发方是**平台**（不是 owner 指令）：只拦 `access=held` 的下单，
+撤单与 owner 显式指令（`access=full`）永远不会收到它。前端/agent 拿到时应提示 owner 去
+agent 详情打开「自动执行」，**不要重试**。
 
 **规范**：错误码是**契约**，前端可以 `switch` 它；`message` 是**文案**，随时可改。**不要**用 `message` 做判断。
 

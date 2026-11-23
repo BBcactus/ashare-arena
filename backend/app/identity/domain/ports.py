@@ -77,10 +77,12 @@ class IdentityRepositoryPort(Protocol):
         mandate: Mandate | None = None,
         playbook_id: int | None = None,
         clear_playbook: bool = False,
+        autoexec_enabled: bool | None = None,
     ) -> Agent | None:
         """改展示信息 / mandate / 打法绑定（`None` = 不动该项）。
 
         `playbook_id=None` 语义是「不动」；要解绑请传 `clear_playbook=True`。
+        `autoexec_enabled=None` 也是「不动」（布尔开关没有「清空」语义）。
         """
         ...
 

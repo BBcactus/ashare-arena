@@ -124,7 +124,8 @@ def _situation(ctx: WakeContext) -> str:
 
 def _tools(ctx: WakeContext) -> str:
     blocked = (
-        "`order_place`（本次 held：连续竞价内可下，超出时段或今日笔数上限会被拒）"
+        "`order_place`（本次 held：owner 开了「自动执行」才能在连续竞价内下；"
+        "没开会被拒 `risk.autoexec_disabled`，只能提醒 owner）"
         if ctx.access == "held"
         else "`order_place`"
     )

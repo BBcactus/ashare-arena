@@ -479,17 +479,26 @@ class UpdateMyAgentBody(BaseModel):
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
     max_trades_per_day: int | None = Field(None, ge=0)
+    # 自动执行总开关（item 136）：false 时平台唤醒（held）不再代 agent 下单；
+    # owner 直接指令仍可执行。撤单永远放行。
+    autoexec_enabled: bool | None = None
 
 
 @router.patch("/my/agents/{agent_id}")
 async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody):
-    """改名 / 改打法 / 改 mandate——身份不动，记忆与历史全保留。"""
+    """改名 / 改打法 / 改 mandate / 开关自动执行——身份不动，记忆与历史全保留。"""
     changes = body.model_dump(exclude_unset=True)
     async with session_scope() as session:
-        await _owned_agent(session, user, agent_id)
+        before = await _owned_agent(session, user, agent_id)
         agent = await UpdateAgentProfile(
             SqlIdentityRepository(session), SqlRoleCatalog(session)
         ).execute(agent_id=agent_id, **changes)
+        detail: dict[str, object] = {"fields": sorted(changes)}
+        if "autoexec_enabled" in changes:
+            detail["autoexec_enabled"] = {
+                "before": before.autoexec_enabled,
+                "after": agent.autoexec_enabled,
+            }
         await audit_record(
             session,
             AuditRecord(
@@ -499,7 +508,7 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
                 subject_type="agent",
                 subject_id=str(agent_id),
                 result="success",
-                detail={"fields": sorted(changes)},
+                detail=detail,
             ),
         )
         await session.commit()
