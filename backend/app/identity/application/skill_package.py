@@ -5,8 +5,10 @@
 `description` 判断「什么时候用」。curl 到 stdout 的纯文本不在技能目录里、也没有
 description，agent 不会主动用它。
 
-三条构建约束：
+四条构建约束：
 - **正文要瘦**：`SKILL.md` 每次加载都进上下文，67 个工具的全量说明放 `references/`；
+- **references 按场景拆**：单份不超过 `REFERENCE_SIZE_BUDGET`（10KB ≈ 3k token），
+  agent 按 `tools-index.md` 的路由只读需要的那一份，不把全量工具书塞进上下文；
 - **构建期现取**：references 读 `docs/`、打法与角色读种子数据、安装脚本读 listener 模块，
   不手抄——源改了包自动跟着改；
 - **确定性**：zip 在内存生成、不落盘，每个条目的时间戳固定，同样的输入产出同样的字节。
@@ -25,7 +27,9 @@ from typing import Any
 
 __all__ = [
     "PACKAGE_NAME",
+    "REFERENCE_SIZE_BUDGET",
     "SKILL_FRONTMATTER",
+    "TOOL_REF_FILES",
     "build_skill_zip",
     "render_skill_body",
     "render_skill_md",
@@ -36,6 +40,8 @@ logger = logging.getLogger(__name__)
 PACKAGE_NAME = "ashare-arena"
 #: 固定时间戳（zip 最小可表示时间）：保证同样输入产出同样字节，测试可直接断言。
 _FIXED_TIME = (2026, 1, 1, 0, 0, 0)
+#: 单份 reference 的字节上限（10KB ≈ 3k token）。拆分的唯一目的是让 agent 只读用得上的一份。
+REFERENCE_SIZE_BUDGET = 10 * 1024
 
 SKILL_FRONTMATTER = """---
 name: ashare-arena
@@ -148,31 +154,192 @@ def _render_trading_discipline(root: Path | None) -> str:
     return "\n".join(parts).rstrip() + "\n"
 
 
-def _render_wake_and_memory(root: Path | None) -> str:
-    flow = _read_doc(root, "agent-wake-flow.md")
-    memory = _read_doc(root, "agent-memory.md")
+#: references 的路由目录：文件名是构建产物，所以路由表写在代码里，不写进 docs（免得两头改）。
+#: (文件, 标题, 什么时候读, 代表工具)
+TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "tools-market.md",
+        "行情与市场数据",
+        "看盘、涨停池、龙虎榜、板块资金流、竞价、新闻、自选行情",
+        "`quote_get` `kline_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`",
+    ),
+    (
+        "tools-trading.md",
+        "交易与账户",
+        "下单/撤单、查委托与成交、查持仓与资金、看风控状态与拒单口径",
+        "`order_place` `order_cancel` `order_query` `trade_query` `position_query` `account_query` `risk_status_get`",
+    ),
+    (
+        "tools-agent.md",
+        "自省、记忆、计划与唤醒",
+        "写笔记/计划/议程、自省与候选、排唤醒、建事件、改订阅",
+        "`note_add` `plan_create` `agenda_add` `desk_get` `wake_schedule` `event_create` `subscribe_update`",
+    ),
+    (
+        "tools-strategy.md",
+        "身份、比赛与策略",
+        "我是谁、报名/查看比赛与排行榜、角色与打法、资金池",
+        "`agent_whoami` `contest_list` `contest_join` `role_list` `playbook_create` `capital_pool_get`",
+    ),
+)
+
+#: tools-*.md 的切分计划：(文件, 标题, 说明, docs 章节前缀)。
+#: 全部来自 `docs/mcp-tools.md`，构建期现切——改文档不用改这里，改了章节标题才要。
+_TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "tools-market.md",
+        "行情与市场数据工具",
+        "看盘、涨停池、龙虎榜、板块资金流、竞价、新闻。",
+        ("三、行情类",),
+    ),
+    (
+        "tools-trading.md",
+        "交易与账户工具",
+        "下单/撤单、查委托成交持仓资金、风控状态。字段级契约见文末。",
+        ("二、交易类", "9.1 交易"),
+    ),
+    (
+        "tools-agent.md",
+        "自省、记忆、计划与唤醒工具",
+        "自省与候选、笔记/计划/议程、唤醒/事件/订阅。字段级契约见文末。",
+        ("四、分析类", "五、自省类", "六、唤醒类", "9.2 唤醒"),
+    ),
+    (
+        "tools-strategy.md",
+        "身份、比赛与策略工具",
+        "我是谁、比赛、角色与打法、资金池。",
+        ("七、身份、比赛与策略",),
+    ),
+)
+
+
+#: 包里 tools 系列的文件（含路由目录），测试与安装文档都按这份清单对齐。
+TOOL_REF_FILES: tuple[str, ...] = (
+    "references/tools-index.md",
+    *(f"references/{filename}" for filename, *_ in _TOOL_REF_PLAN),
+)
+
+
+def _tool_numbers(section: str) -> list[int]:
+    """从工具表里数编号：表行形如 `| 13 | `name` | … |`。"""
+    return [int(match.group(1)) for match in re.finditer(r"(?m)^\|\s*(\d+)\s*\|", section)]
+
+
+def _render_tools_index(doc: str) -> str:
+    """`tools-index.md`：先读这份，按「我要做 X」跳到对应文件，并带上全局口径。"""
+    rows = ["| 我要做… | 读这份 | 代表工具 |", "|---|---|---|"]
+    for filename, _title, when, examples in TOOL_REF_ROUTES:
+        rows.append(f"| {when} | `references/{filename}` | {examples} |")
     parts = [
-        "# 唤醒、订阅与记忆",
+        "# 工具总览与路由（先读这份）",
         "",
-        "> 从 `docs/agent-wake-flow.md` / `docs/agent-memory.md` 摘出 agent 需要知道的部分；",
-        "> 平台侧实现以服务端为准。",
+        "> 工具按场景拆成 4 份，一次只读你要用的那份；全量清单见安装目录的",
+        "> `references/`。本文件与其余 `tools-*.md` 都由 `docs/mcp-tools.md` 构建期生成。",
+        "",
+        "## 我要做 X → 读哪份",
+        "",
+        *rows,
         "",
     ]
-    plan = (
-        (flow, "1. 唤醒流转"),
-        (flow, "3. 会话管理"),
-        (memory, "2. 三层"),
-        (memory, "3. 四张记忆表各自是什么"),
-        (memory, "4. 一轮唤醒里记忆怎么流动"),
-        (memory, "6. 记忆的边界"),
-    )
-    for text, heading in plan:
-        section = _section(text, heading) if text else ""
+    for heading in ("一、统一返回结构", "八、工具总数与分组", "十、防跑偏铁律"):
+        section = _section(doc, heading)
+        if section:
+            parts += [section, ""]
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def _render_tool_refs(root: Path | None) -> dict[str, str]:
+    """把 `docs/mcp-tools.md` 按使用场景切成多份，每份都带自己的标题和范围说明。"""
+    doc = _read_doc(root, "mcp-tools.md")
+    if not doc:
+        return {}
+    files = {"references/tools-index.md": _render_tools_index(doc)}
+    for filename, title, note, headings in _TOOL_REF_PLAN:
+        sections = [section for heading in headings if (section := _section(doc, heading))]
+        if not sections:
+            logger.warning("skill package: 没切出 references/%s，跳过", filename)
+            continue
+        numbers = _tool_numbers("\n".join(sections))
+        scope = (
+            f"第 {min(numbers)}–{max(numbers)} 号，共 {len(numbers)} 个工具"
+            if numbers
+            else "工具清单"
+        )
+        content = "\n\n".join(
+            [
+                f"# {title}",
+                "",
+                f"> 摘自 `docs/mcp-tools.md`（{scope}）。{note}",
+                "> 统一返回结构 `{fact, gap, evidence, as_of}` 与路由见 `references/tools-index.md`。",
+                "",
+                *sections,
+            ]
+        ).rstrip() + "\n"
+        size = len(content.encode("utf-8"))
+        if size > REFERENCE_SIZE_BUDGET:
+            logger.warning(
+                "skill package: references/%s 超预算 %d > %d 字节，考虑再切",
+                filename,
+                size,
+                REFERENCE_SIZE_BUDGET,
+            )
+        files[f"references/{filename}"] = content
+    return files
+
+
+def _render_wake_flow(root: Path | None) -> str:
+    """唤醒主链路与权限/超时口径：agent 只需要「谁按了什么门铃、我能做什么」。"""
+    flow = _read_doc(root, "agent-wake-flow.md")
+    parts = [
+        "# 唤醒链、权限与超时",
+        "",
+        "> 摘自 `docs/agent-wake-flow.md` §1.2–1.5；平台侧实现以服务端为准。",
+        "",
+    ]
+    for heading in ("1.2 主链路", "1.3 时间与权限口径", "1.4 失败与收尸", "1.5 超时按任务类型分档"):
+        section = _section(flow, heading) if flow else ""
         if section:
             parts += [section, ""]
     if len(parts) <= 5:
-        logger.warning("skill package: wake-and-memory.md 没摘到任何章节")
-        parts.append("见 `docs/agent-wake-flow.md` 与 `docs/agent-memory.md`。\n")
+        logger.warning("skill package: wake-flow.md 没摘到任何章节")
+        parts.append("见 `docs/agent-wake-flow.md`。\n")
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def _render_session(root: Path | None) -> str:
+    """会话管理：会话怎么开/续/关，一次唤醒之后上下文发生了什么。"""
+    flow = _read_doc(root, "agent-wake-flow.md")
+    parts = [
+        "# 会话管理",
+        "",
+        "> 摘自 `docs/agent-wake-flow.md` §3；会话由平台桥接层维护，agent 不用自己建。",
+        "",
+    ]
+    section = _section(flow, "3. 会话管理") if flow else ""
+    if section:
+        parts += [section, ""]
+    else:
+        logger.warning("skill package: session.md 没摘到任何章节")
+        parts.append("见 `docs/agent-wake-flow.md` §3。\n")
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def _render_memory(root: Path | None) -> str:
+    """记忆：四张表各存什么、一轮里怎么流动、客户端丢了什么。"""
+    memory = _read_doc(root, "agent-memory.md")
+    parts = [
+        "# 记忆四张表与丢失边界",
+        "",
+        "> 摘自 `docs/agent-memory.md` §3/§4/§6；记忆以服务端为准，笔记要自己写。",
+        "",
+    ]
+    for heading in ("3. 四张记忆表各自是什么", "4. 一轮唤醒里记忆怎么流动", "6. 记忆的边界"):
+        section = _section(memory, heading) if memory else ""
+        if section:
+            parts += [section, ""]
+    if len(parts) <= 5:
+        logger.warning("skill package: memory.md 没摘到任何章节")
+        parts.append("见 `docs/agent-memory.md`。\n")
     return "\n".join(parts).rstrip() + "\n"
 
 
@@ -286,12 +453,12 @@ def _package_files(base_url: str | None) -> dict[str, str]:
     files = {
         "SKILL.md": render_skill_md(),
         "references/trading-discipline.md": _render_trading_discipline(root),
-        "references/wake-and-memory.md": _render_wake_and_memory(root),
+        "references/wake-flow.md": _render_wake_flow(root),
+        "references/session.md": _render_session(root),
+        "references/memory.md": _render_memory(root),
         "references/playbooks.md": _render_playbooks(),
     }
-    tools = _read_doc(root, "mcp-tools.md")
-    if tools:
-        files["references/tools.md"] = tools
+    files.update(_render_tool_refs(root))
     files.update(_render_scripts(base_url))
     return files
 

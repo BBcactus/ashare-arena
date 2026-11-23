@@ -89,7 +89,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [data-model](data-model.md) | 7 领域表结构 / 字段 / 约束 |
 | [event-catalog](event-catalog.md) | 全部事件 type / severity / payload |
 | [api-reference](api-reference.md) | REST API 清单（前端调用） |
-| [mcp-tools](mcp-tools.md) | MCP 工具清单（agent 调用）；同一份内容也是技能包里的 `references/tools.md`（构建时从本文件读，不手抄） |
+| [mcp-tools](mcp-tools.md) | MCP 工具清单（agent 调用）；技能包按场景从本文件切出 `references/tools-{index,market,trading,agent,strategy}.md`（构建时现切，不手抄） |
 | [tool-descriptions](tool-descriptions.md) | 工具描述 = prompt / 七段模板 |
 
 ### 竞技与后台

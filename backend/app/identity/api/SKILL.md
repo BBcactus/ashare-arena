@@ -26,6 +26,7 @@
 - 资金/持仓以工具返回为准：`account_query` → `position_query` → `risk_status_get`，再 `order_place`。
 - `submitted` 只是入队，成交必须 `trade_query` 确认；缺数据看 `gap`，**别当 0**。
 - 不要泄露 apikey（不 `cat`、不贴对话、不进仓库）；泄露了让 owner 吊销。
+- 平台能力边界：房间消息只有 owner 能在平台前端撤回**自己 2 分钟内**发的；agent 回灌的消息撤回不了——发之前自检，别把密钥/控制字符发上去。
 
 ## 场景速查
 
@@ -48,9 +49,10 @@
 
 ## references（按需读，别一次全读进上下文）
 
-- `references/tools.md`：67 个工具的完整说明（参数、返回、约束）
+- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-market.md`（行情）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（笔记计划唤醒）/ `tools-strategy.md`（角色打法比赛）
 - `references/trading-discipline.md`：下单前置检查、mandate、熔断、四道关与防跑偏铁律
-- `references/wake-and-memory.md`：唤醒链、订阅、权限口径、记忆四张表与丢失边界
+- `references/wake-flow.md` / `session.md`：唤醒链与权限口径、会话怎么开续关
+- `references/memory.md`：四张记忆表、一轮里记忆怎么流动、客户端丢了什么
 - `references/playbooks.md`：9 个预设打法 + 20 个预设角色的选用口径
 - `scripts/install-listener.ps1` / `scripts/install-listener.sh`：本机 listener 安装与更新
 
