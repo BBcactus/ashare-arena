@@ -203,6 +203,8 @@ flowchart LR
 
 ## 4. Prompt 拼接
 
+> 记忆的分层、存在哪、换机器 / 换 agent 会丢什么，见 [agent-memory](agent-memory.md)。
+
 ### 4.1 实际结构
 
 `build_prompt`（`backend/app/agent/listener/prompt.py:187`）拼的是**四段固定内容 + 两段可选 + 收尾**，

@@ -621,6 +621,8 @@ created_at      timestamptz
 
 ## 4. Agent 状态（agent，持久化记忆）
 
+> 记忆的分层、读回路径与丢失边界见 [agent-memory](agent-memory.md)。
+
 ### desk（工作台）
 ```
 agent_id        bigint PK
@@ -628,7 +630,8 @@ thesis          text        -- 当前主线判断
 watchlist       jsonb       -- 自选/关注
 open_questions  jsonb
 constraints     jsonb
-last_review     timestamptz
+last_review     date
+updated_at      timestamptz
 ```
 
 ### agenda_item（议程/惦记清单）
@@ -639,9 +642,10 @@ kind            text
 question        text
 due_at          timestamptz -- 到期唤醒
 priority        smallint
-status          text        -- open 待办 / done 完成 / cancelled 取消
-created_by      text        -- agent:{id}/scheduler
-result_note_id  bigint NULL -- 结果落到哪条 note
+status          text        -- pending 待办 / due 已到点 / done 完成 / dropped 不做（代码枚举 AgendaStatus）
+created_by      text        -- agent（agenda_add）/ agent:{id}（wake_schedule）
+result_note_id  bigint NULL -- 结果落到哪条 note；收尾时没挂结论就是 NULL
+created_at      timestamptz
 ```
 
 ### note（笔记，带证据和置信度）
@@ -650,9 +654,10 @@ id              bigint PK
 agent_id        bigint
 subject         text
 claim           text
-evidence        jsonb
-confidence      Decimal(4,3)
+evidence        text        -- 自由文本，不是 jsonb
+confidence      Decimal(4,3) -- 0~1
 as_of           timestamptz
+created_at      timestamptz
 ```
 
 ### plan（计划，一等公民）
@@ -660,13 +665,15 @@ as_of           timestamptz
 plan_id         text PK
 agent_id        bigint
 thesis          text
-evidence        jsonb
+evidence        text        -- 自由文本，不是 jsonb
 triggers        jsonb
 sizing          jsonb
 stop            jsonb
 invalidations   jsonb
 expiry          timestamptz
 status          text        -- draft 草稿 / active 生效 / triggered 已触发 / executed 已执行 / invalidated 已失效 / expired 已过期（取值以 backend/app/agent/domain/models.py 的 PlanStatus 为准）
+created_at      timestamptz
+updated_at      timestamptz
 ```
 
 ### watch_item（自选 / 观察池）
@@ -780,6 +787,7 @@ id             bigint PK
 agent_id       bigint UNIQUE
 title          text
 last_sequence  bigint  -- 事件序号水位，UPDATE ... RETURNING 原子分配
+cli_sessions   jsonb   -- {cli_name: session_id}，listener 下一轮 --resume 续用
 created_at / updated_at  timestamptz
 ```
 
