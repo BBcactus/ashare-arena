@@ -82,6 +82,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     # ---- Agent 侧（MCP 工具） ----
     "agent.create": "新建 Agent",
     "agent.status_changed": "owner 启停 Agent",
+    "agent.subscription.update": "修改事件订阅",
     "agent.pairing_code.issue": "签发配对码",
     "agent.apikey.issue": "签发 API Key",
     "agent.apikey.revoke": "吊销 API Key",

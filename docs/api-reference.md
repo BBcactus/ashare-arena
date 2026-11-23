@@ -61,6 +61,8 @@ code_anchor: [backend/app]
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
+| GET | `/my/agents/{agent_id}/subscription` | 该 agent 的事件订阅：`{agent_id, has_policy, on[], where, priority, budget, available_types[]}`。`available_types` 是 `domain/catalog.py` 全量事件（`type`/`label`/`description`/`severity`/`group`）；没有策略行为 `has_policy=false` 且 `on=[]`、`priority=2`。别人的 agent **404** `agent.not_owned` |
+| PUT | `/my/agents/{agent_id}/subscription` | 整条替换 `{on, where, priority, budget}`。`on` 必须是已注册类型或 `域.*` 通配且非空（空 → 422 `agent.subscription_empty`，非法 → 422 `agent.subscription_invalid`）；`priority` ∈ 0/1/2；`budget` 校验 `max_wakes_per_day`/`max_tokens_per_day` 正整数、`quiet_hours` 为 `[0-23, 0-23]`、`coalesce_ms >= 0`。写审计 `agent.subscription.update` |
 
 ### 用户通道（通知 / 站内信）
 
@@ -236,6 +238,8 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/wakes?status=&agent_id=` | 唤醒队列查看 |
 | POST | `/agent/wake/done` | 收尾 `{session_id, outcome, summary, next_at, token_used}`（幂等） |
 | POST | `/wakes/reap` | 超时代关（`timeout_seconds`，默认 300s）+ 超租约（120s）回队 + 孤儿行清理；响应 `{reaped, requeued, orphans, runs, wakes}`，`orphans` 按表分组 `{wake_queue, wake_policy, run_record, total}`，判据是 agent 行已不存在（不是软删） |
+| GET | `/agent/subscription` | agent 读自己的订阅（契约同 `/my/agents/{id}/subscription`），MCP `subscribe_list` 走这条 |
+| PATCH | `/agent/subscription` | **部分更新**：body 只带要改的 `on` / `where` / `priority` / `budget`，缺省字段保持原值；没有策略行时 `on` 必填。写审计 `agent.subscription.update`（`actor_type=agent`） |
 
 **会话权限头**：listener 唤起 agent CLI 时注入 `ARENA_SESSION={session_id}`，CLI 经 MCP / REST 调用带 `X-Arena-Session` 头。后端下单前置回查该会话 `run_record.access`：`held`（平台自动唤醒）→ `403 risk.held_session_forbidden`，撤单不拦；不带该头按 `full` 处理（前端点单、脚本）。
 

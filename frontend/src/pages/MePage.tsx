@@ -1,4 +1,4 @@
-import { BookOpen, Bot, ChevronRight, Coins, Users, Wallet } from "lucide-react";
+import { BookOpen, BellRing, Bot, ChevronRight, Coins, Users, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 
@@ -18,6 +18,7 @@ import {
   formatSignedAmount,
 } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { useAgentSubscription, useSelectedAgent } from "@/lib/user-queries";
 
 /** 一个数：标签 + 主值 + 副说明。 */
 function Stat({
@@ -111,6 +112,11 @@ export function MePage() {
   });
   const roleItems = roles.data?.fact?.items ?? [];
   const playbookItems = playbooks.data?.fact?.items ?? [];
+  const { agent } = useSelectedAgent();
+  const subscription = useAgentSubscription(agent?.agent_id ?? null);
+  const sub = subscription.data;
+  const wildcardCount =
+    sub?.on.filter((pattern) => pattern.endsWith(".*")).length ?? 0;
   const data = overview.data;
 
   if (overview.isLoading) {
@@ -268,6 +274,21 @@ export function MePage() {
                 playbookItems.filter((item) => item.source === "agent").length,
               ),
             },
+          ]}
+        />
+        <EntryCard
+          to="/me/subscriptions"
+          icon={<BellRing className="size-4" />}
+          title="事件订阅"
+          stats={[
+            { label: "事件类型", value: sub ? String(sub.on.length) : "—" },
+            {
+              label: "日唤醒上限",
+              value: sub?.budget.max_wakes_per_day
+                ? String(sub.budget.max_wakes_per_day)
+                : "—",
+            },
+            { label: "通配", value: sub ? String(wildcardCount) : "—" },
           ]}
         />
       </div>

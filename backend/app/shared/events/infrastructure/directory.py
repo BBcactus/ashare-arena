@@ -16,6 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.shared.events.domain.ports import AgentSummary
 
 _AGENTS = table("agent", column("id"), column("name"), column("status"))
+_OWNERSHIP = table(
+    "agent",
+    column("id"),
+    column("owner_user_id"),
+    column("deleted_at"),
+)
 
 
 class SqlAgentDirectory:
@@ -37,6 +43,19 @@ class SqlAgentDirectory:
             )
             for row in rows
         }
+
+    async def owned_by(self, agent_id: int, owner_user_id: int) -> bool:
+        """这个 agent 是否属于该用户（软删视同不存在，与 `/my/agents` 口径一致）。
+
+        共享内核不 import identity 的 domain/application，只按表名只读——与 `get_many`
+        同一个理由：跨域读取不能把上层的 ORM 反向拖进 shared。
+        """
+        stmt = select(_OWNERSHIP.c.id).where(
+            _OWNERSHIP.c.id == agent_id,
+            _OWNERSHIP.c.owner_user_id == owner_user_id,
+            _OWNERSHIP.c.deleted_at.is_(None),
+        )
+        return (await self.session.execute(stmt)).first() is not None
 
 
 __all__ = ["SqlAgentDirectory"]

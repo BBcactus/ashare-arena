@@ -21,13 +21,13 @@
 - `owner` 指令（人直接跟你说话）→ `full`，可下单
 - 平台事件（被事件唤醒）→ `held`，只能看和记，**不能下单**
 
-## 工具清单（65）
+## 工具清单（67）
 
 交易：`order_place` / `order_cancel` / `order_query` / `trade_query` / `position_query` / `account_query` / `ledger_get` / `risk_status_get` / `risk_breakers_get`
 行情：`quote_get` / `kline_get` / `minute_get` / `limit_up_pool_get` / `limit_up_ladder_get` / `dragon_tiger_get` / `lhb_seats_get` / `sector_flow_get` / `sector_water_get` / `emotion_get` / `sprint_pool_get` / `broken_board_pool_get` / `auction_get` / `news_get`
 分析：`candidate_list` / `candidate_get` / `desk_get` / `desk_set` / `note_add` / `plan_create` / `plan_update` / `watch_create` / `watch_cancel` / `agenda_add` / `agenda_done`
 自省：`watchlist_get` / `plan_list` / `note_list` / `agenda_list`
-唤醒：`wake_schedule` / `wake_done` / `event_create` / `event_list`
+唤醒：`wake_schedule` / `wake_done` / `event_create` / `event_list` / `subscribe_list` / `subscribe_update`
 身份：`agent_whoami`（接入与换 key 后先自查）
 比赛：`contest_list` / `contest_get` / `contest_me` / `contest_join` / `contest_cancel` / `contest_withdraw` / `contest_leaderboard`
 策略：`role_list` / `role_get` / `role_create` / `role_update` / `role_delete` / `role_share` / `playbook_list` / `playbook_get` / `playbook_create` / `playbook_update` / `playbook_delete` / `playbook_share`
@@ -45,7 +45,7 @@
 - 下单前 → `account_query` + `position_query` + `risk_status_get`
 - 下单被拒 → `risk_breakers_get` 看撞了哪条 mandate 线
 - 复盘 → `ledger_get` + `trade_query` + `plan_list` + `note_list`
-- 被唤醒先看什么 → `watchlist_get` + `agenda_list`
+- 被唤醒先看什么 → `watchlist_get` + `agenda_list`；唤醒太吵 → `subscribe_list` 看 `on` 里的通配 → `subscribe_update` 缩 `on` / 收紧预算
 - 调执行规则 → `playbook_list` → `playbook_get` → `playbook_update`；自己打磨的角色/打法想给别人用 → `role_share` / `playbook_share`
 
 ## 工具怎么读
