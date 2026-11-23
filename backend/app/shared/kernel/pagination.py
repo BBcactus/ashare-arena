@@ -2,9 +2,16 @@
 
 约定（前端 `Pagination` 组件直接消费）：
 - `fact.items`：当前页数据（保持原对象的 payload 形态）；
-- `fact.pagination`：`{page, page_size, total, total_pages}`；
+- `fact.pagination`：`{page, page_size, total, total_pages}`，`total` 是**总条数**；
+- `fact.truncated`：本页之外还有数据（`true` 时调用方绝不能把 `len(items)` 当总量）；
+  与 `minute_get` 的 `fact.truncated` 同一含义，agent 只需认这一个字段；
+- `fact.page_note`：一句可读提示（本页 N 条 / 共 M 条），给不看分页结构的调用方兜底；
 - 需要兼容旧字段的接口可额外保留原列表键（如 `stocks`），值与本页 `items` 相同；
-- `page` 越界时收敛到最后一页，`page_size` 收敛到 `1..max_page_size`。
+- `page` 越界时收敛到最后一页，`page_size` 收敛到 `1..MAX_PAGE_SIZE`。
+
+历史坑（2026-11-24，item 145）：`/market/limit-up-pool` 默认 `page_size=50`，
+11-23 实际 147 只涨停却只回 50 只且没有截断标记，agent 会直接当成「今天只有 50 只涨停」。
+所以 `page_fact` 现在无条件写 `truncated` 与 `page_note`：切片必须自报截断。
 """
 
 from __future__ import annotations
@@ -71,6 +78,20 @@ def attach_pagination(
     return merged
 
 
+def _page_note(meta: dict[str, int], returned: int) -> str:
+    """一句人/agent 都能读的分页提示，避免只看 `items` 长度就下结论。"""
+    head = (
+        f"本页 {returned} 条 / 共 {meta['total']} 条"
+        f"（第 {meta['page']}/{meta['total_pages']} 页）"
+    )
+    if returned < meta["total"]:
+        return (
+            f"{head}；这只是其中一页，不是全部，"
+            f"翻页或调大 page_size（上限 {MAX_PAGE_SIZE}）再取。"
+        )
+    return f"{head}；已返回全部。"
+
+
 def page_fact(
     fact: dict[str, Any],
     *,
@@ -78,11 +99,19 @@ def page_fact(
     page: int | None = 1,
     page_size: int | None = DEFAULT_PAGE_SIZE,
 ) -> dict[str, Any]:
-    """对工具结果的 `key` 列表做分页，保留其它字段，并让 `key` 与 `items` 同为本页数据。"""
+    """对工具结果的 `key` 列表做分页，保留其它字段，并让 `key` 与 `items` 同为本页数据。
+
+    返回里必带 `truncated`（本页之外还有数据）与 `page_note`（可读提示）：
+    只回一页却不说还有多少，是 agent 把「前 50」当「全部」的根因（item 145）。
+    """
     rows = fact.get(key) or []
     paged = paginate(rows, page=page, page_size=page_size)
+    meta = paged["pagination"]
+    returned = len(paged["items"])
     merged = dict(fact)
     merged[key] = paged["items"]
     merged["items"] = paged["items"]
-    merged["pagination"] = paged["pagination"]
+    merged["pagination"] = meta
+    merged["truncated"] = returned < meta["total"]
+    merged["page_note"] = _page_note(meta, returned)
     return merged

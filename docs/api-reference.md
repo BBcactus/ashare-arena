@@ -162,11 +162,11 @@ code_anchor: [backend/app]
 | GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m；盘后读库） |
 | GET | `/market/minute/{code}?date=` | 个股分时（`date` 省略=当日走实时 1 分钟线；历史日读 `kline_minute`，库空实时补取；返回 `bars[]` + `prev_close` 昨收基准） |
 | GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ 涨停身份 + 龙虎榜身份 |
-| GET | `/market/limit-up-pool?date=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值 |
+| GET | `/market/limit-up-pool?date=&page=&page_size=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值。`page_size` 默认 200（上限，覆盖单日常态全量）；`count`/`pagination.total` 是真实涨停家数，`items` 是本页，`truncated=true` 表示本页不是全部，`page_note` 给可读提示 |
 | GET | `/market/limit-up-ladder?date=` | 连板天梯（按 board_count 聚合，含 max_days） |
 | GET | `/market/limit-up/dates?limit=90` | 可用交易日（倒序，最新在前；取 `emotion_daily.trade_date`，给涨停页日期切换器） |
-| GET | `/market/broken-board-pool?date=` | 炸板池（炸板次数/首次封板时间） |
-| GET | `/market/limit-down-pool?date=` | 跌停池（含连续跌停天数） |
+| GET | `/market/broken-board-pool?date=&page=&page_size=` | 炸板池（炸板次数/首次封板时间）；`page_size` 默认 200，`count`/`total` 为真实炸板家数，`truncated` 标记本页是否被裁剪 |
+| GET | `/market/limit-down-pool?date=&page=&page_size=` | 跌停池（含连续跌停天数）；`page_size` 默认 200，`count`/`total` 为真实跌停家数，`truncated` 标记本页是否被裁剪 |
 | GET | `/market/sprint-pool` | 强势股池（涨幅 ≥7%，**不可回查历史**） |
 | GET | `/market/zt-reasons?date=` | 涨停原因（同花顺涨停揭秘，reason 整串 + tags 拆分 + 首封/几天几板） |
 | GET | `/market/dragon-tiger?date=` | 龙虎榜榜单（16:00 后才算定格：先读本地 `lhb_record` + `lhb_seat`，库内没有该日数据再回落东财 datacenter）。同一只票多个上榜原因按 code 去重保留 \|净买入\| 最大的一条；`buy_inst`/`sell_inst` 是该条榜单**买/卖五席中机构专用（`seat_type=inst`）的席位名称**（按名去重、保持名次顺序），空数组表示该侧五席没有机构专用席位（游资/营业部不算），不是席位没采集——完整五席看 `/market/dragon-tiger/detail`；实时源（16:00 前）列表接口不带席位，此时两字段为空数组，`fact.gap_fields` 会说明 |
@@ -175,7 +175,7 @@ code_anchor: [backend/app]
 | GET | `/market/lhb/dates?limit=12` | 日期条：最近 N 个榜单日的净买额/机构净额/上榜家数/资金状态 |
 | GET | `/market/lhb/seats?limit=50` | 活跃席位画像（`lhb_seat_stats`：评级/评分/次日与 3 日收益/胜率/连板命中） |
 | GET | `/market/lhb/profiles?limit=50&alias_type=` | 资金画像（`lhb_alias_profile`：游资别名/风格/净买入/收益） |
-| GET | `/market/sector-flow?kind=industry\|concept` | 板块资金流/水位（东财不可用时行业自动降级新浪，缺主力净流入）。`fact` 带 `trade_date`（资金流数据日，可空）、`level_trade_date`（水位数据日）、`stale`、`missing_count`、`gap_fields`；顶层 `gap` 在资金流不是今天时说明「无 X 数据（最新 Y）」。每行 `net_inflow`/`change_pct`/`amount`/`turnover_pct` 在缺资金流时是 **`null`**（不是 `0`）并带 `flow_missing: true` + `flow_trade_date`——前端看到 `null`/`flow_missing` 显示「—」，看到 `0` 才是真的资金持平。`up_count`/`down_count` 是上涨/下跌家数（东财 f104/f105，库读时来自 `sector_daily`），未采集时是 `null` 不是 `0`；`level.limit_up_count`/`limit_down_count` **恒为 `null`**：上游 clist 没有板块涨停/跌停家数（item 139 前旧实现用 f104/f105 冒充，11-23 银行跌 0.21% 却显示 15 家涨停），要用涨停家数请用涨停池 × 板块成分股自算，`fact.gap_fields` 会说明 |
+| GET | `/market/sector-flow?kind=industry\|concept&page=&page_size=` | 板块资金流/水位（东财不可用时行业自动降级新浪，缺主力净流入）。`page_size` 默认 50、上限 200；`count`/`pagination.total` 是板块总数，`truncated=true` 表示本页不是全部。`fact` 带 `trade_date`（资金流数据日，可空）、`level_trade_date`（水位数据日）、`stale`、`missing_count`、`gap_fields`；顶层 `gap` 在资金流不是今天时说明「无 X 数据（最新 Y）」。每行 `net_inflow`/`change_pct`/`amount`/`turnover_pct` 在缺资金流时是 **`null`**（不是 `0`）并带 `flow_missing: true` + `flow_trade_date`——前端看到 `null`/`flow_missing` 显示「—」，看到 `0` 才是真的资金持平。`up_count`/`down_count` 是上涨/下跌家数（东财 f104/f105，库读时来自 `sector_daily`），未采集时是 `null` 不是 `0`；`level.limit_up_count`/`limit_down_count` **恒为 `null`**：上游 clist 没有板块涨停/跌停家数（item 139 前旧实现用 f104/f105 冒充，11-23 银行跌 0.21% 却显示 15 家涨停），要用涨停家数请用涨停池 × 板块成分股自算，`fact.gap_fields` 会说明 |
 | GET | `/market/sector-board?kind=&q=&sort=share\|change\|zt&page=&page_size=` | 板块榜（本地库）：成交额占比 + 水位 crowd + 占比分位，支持拼音搜索与分页。**同一行的所有数值只来自一个交易日**（水位 `sector_daily` 与资金流 `sector_flow_daily` 取共同最新日，宁可整行回退到较旧的一天），`fact.trade_date` 就是那个数据日、`fact.stale` 为「不是今天」，行内 `flow_missing` 表示该板块当日无资金流（`change_pct`/`main_net` 为 `null`）；两张表没有共同交易日时返回 `gap` 而不是拼行 |
 | GET | `/market/sector-pool?kind=&limit=` | 板块资金池（本地库）：最新资金流日的主力净流入/净流出前 N |
 | GET | `/market/sector/{sector_code}/profile?days=` | 板块详情（本地库）：概况 + 近 N 日占比/资金曲线 + 成分股。头部 `change_pct`/`main_net` 与 `trade_date` 同日，缺资金流时是 `null` + `flow_missing`/`flow_trade_date` |

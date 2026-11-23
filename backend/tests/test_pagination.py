@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from app.marketdata.infrastructure.eastmoney import _ranking_window
-from app.shared.kernel.pagination import attach_pagination, paginate
+from app.shared.kernel.pagination import attach_pagination, page_fact, paginate
 
 
 def test_paginate_clamps_page_before_slicing():
@@ -44,3 +44,41 @@ def test_ranking_window_math():
     assert _ranking_window(6, 20) == (2, 0, 20)
     assert _ranking_window(6, 30) == (2, 50, 30)  # 跨两块
     assert _ranking_window(1, 100) == (1, 0, 100)
+
+
+# ---------------------------------------------------- page_fact 必须自报截断（item 145）
+
+
+def _pool(total: int) -> dict:
+    return {
+        "trade_date": "2026-11-23",
+        "count": total,
+        "stocks": [{"code": f"{index:06d}"} for index in range(total)],
+    }
+
+
+def test_page_fact_marks_truncated_when_page_is_partial():
+    """只回 50 条却不说还有 97 条，agent 会把「前 50」当全天涨停家数。"""
+    merged = page_fact(_pool(147), key="stocks", page=1, page_size=50)
+    assert len(merged["items"]) == 50
+    assert len(merged["stocks"]) == 50
+    assert merged["pagination"]["total"] == 147
+    assert merged["count"] == 147
+    assert merged["truncated"] is True
+    assert "本页 50 条 / 共 147 条" in merged["page_note"]
+
+
+def test_page_fact_full_page_is_not_truncated():
+    merged = page_fact(_pool(147), key="stocks", page=1, page_size=200)
+    assert len(merged["items"]) == 147
+    assert merged["truncated"] is False
+    assert "已返回全部" in merged["page_note"]
+
+
+def test_page_fact_last_page_still_marks_truncated():
+    """最后一页也只有 47/147：`truncated` 的语义是「本页不是全部」，不是「还有下一页」。"""
+    merged = page_fact(_pool(147), key="stocks", page=3, page_size=50)
+    assert len(merged["items"]) == 47
+    assert merged["pagination"]["page"] == 3
+    assert merged["pagination"]["total_pages"] == 3
+    assert merged["truncated"] is True
