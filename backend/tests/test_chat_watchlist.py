@@ -14,7 +14,12 @@ import pytest
 
 from app.agent.application.activity import GetActivity, category_of
 from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
-from app.agent.application.watchlist import AddWatch, ListWatch, RemoveWatch
+from app.agent.application.watchlist import (
+    AddWatch,
+    ListWatch,
+    ListWatchForAgents,
+    RemoveWatch,
+)
 from app.agent.domain.models import (
     MAX_CHAT_CHARS,
     MAX_WATCH_ITEMS,
@@ -360,6 +365,42 @@ async def test_remove_watch_reports_missing() -> None:
 
     with pytest.raises(NotFound):
         await RemoveWatch(repo).execute(agent_id=1, code="600000")
+
+
+async def test_list_watch_for_agents_merges_owned_agents() -> None:
+    """用户视角：跨 agent 合并，条目带归属；传 agent_id 只留该 agent 的。"""
+    repo = FakeAgentRepo()
+    await AddWatch(repo).execute(agent_id=1, code="600000", source=WatchSource.USER)
+    await AddWatch(repo).execute(agent_id=2, code="000001", source=WatchSource.AGENT)
+    await AddWatch(repo).execute(agent_id=3, code="600519", source=WatchSource.USER)
+
+    owned = [(1, "阿甲"), (2, "阿乙")]
+    rows = await ListWatchForAgents(repo).execute(agents=owned)
+    assert [(r["code"], r["agent_name"]) for r in rows] == [
+        ("600000", "阿甲"),
+        ("000001", "阿乙"),
+    ]
+    assert [r["agent_id"] for r in rows] == [1, 2]
+
+    only = await ListWatchForAgents(repo).execute(agents=owned, agent_id=2)
+    assert [r["code"] for r in only] == ["000001"]
+
+    # 传了不在名下的 agent：空列表，不抛错（不泄露别人的 id 是否存在）
+    assert await ListWatchForAgents(repo).execute(agents=owned, agent_id=3) == []
+
+
+async def test_list_watch_for_agents_filters_source_and_empty_owner() -> None:
+    repo = FakeAgentRepo()
+    await AddWatch(repo).execute(agent_id=1, code="600000", source=WatchSource.USER)
+    await AddWatch(repo).execute(agent_id=1, code="000001", source=WatchSource.AGENT)
+
+    agent_rows = await ListWatchForAgents(repo).execute(
+        agents=[(1, "阿甲")], source=WatchSource.AGENT
+    )
+    assert [r["code"] for r in agent_rows] == ["000001"]
+
+    # 用户名下一个 agent 都没有：空列表，不报错
+    assert await ListWatchForAgents(repo).execute(agents=[]) == []
 
 
 # -- 活动流 ---------------------------------------------------------------

@@ -18,12 +18,12 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import { AgentSwitcher } from "@/components/layout/agent-switcher";
 import { GlobalSearch } from "@/components/layout/global-search";
 import { IndexTicker } from "@/components/layout/index-ticker";
 import { MarketClock } from "@/components/layout/market-clock";
 import { MarketSession } from "@/components/layout/market-session";
 import { NotificationBell } from "@/components/layout/notification-bell";
+import { UserMenu } from "@/components/layout/user-menu";
 import { cn } from "@/lib/utils";
 
 export const NAV_ITEMS = [
@@ -141,7 +141,7 @@ export function AppLayout() {
           <div className="ml-auto flex items-center gap-3">
             <GlobalSearch />
             <NotificationBell />
-            <AgentSwitcher />
+            <UserMenu />
             <MarketClock />
           </div>
         </header>
@@ -158,7 +158,7 @@ export function AppLayout() {
           <span className="hidden shrink-0 text-sm font-semibold sm:inline">缅A竞技台</span>
           <GlobalSearch className="min-w-0 w-auto flex-1" />
           <NotificationBell />
-          <AgentSwitcher collapsed />
+          <UserMenu collapsed />
           <MarketClock />
         </header>
 

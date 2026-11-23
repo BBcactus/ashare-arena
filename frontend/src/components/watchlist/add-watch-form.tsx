@@ -1,21 +1,46 @@
 import { useState } from "react";
-import { Loader2, Plus } from "lucide-react";
+import { Bot, Loader2, Plus } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { useAddWatch } from "@/lib/agent-queries";
+import type { MyAgent } from "@/lib/user-auth";
+
+export interface AddWatchFormProps {
+  agents: MyAgent[];
+  /** 写进哪个 agent 名下；null = 还没选（有多个 agent 时必须先选，不替用户决定） */
+  agentId: number | null;
+  onAgentIdChange: (agentId: number) => void;
+  disabled?: boolean;
+}
 
 /** 加自选：只填代码即可，名称由后端/行情补；重复与上限由后端报 Conflict。 */
-export function AddWatchForm({ disabled = false }: { disabled?: boolean }) {
+export function AddWatchForm({
+  agents,
+  agentId,
+  onAgentIdChange,
+  disabled = false,
+}: AddWatchFormProps) {
   const [code, setCode] = useState("");
   const [note, setNote] = useState("");
   const add = useAddWatch();
 
+  const target = agents.find((agent) => agent.agent_id === agentId);
+
   const submit = () => {
     const value = code.trim();
-    if (!value) return;
+    if (!value || agentId === null) return;
     add.mutate(
-      { code: value, note: note.trim(), source: "user" },
+      { code: value, note: note.trim(), source: "user", agentId },
       {
         onSuccess: () => {
           setCode("");
@@ -54,9 +79,43 @@ export function AddWatchForm({ disabled = false }: { disabled?: boolean }) {
             }
           }}
         />
+        {agents.length > 1 ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                className="justify-start gap-2 sm:max-w-[160px]"
+                disabled={disabled}
+              >
+                <Bot className="size-4 shrink-0" />
+                <span className="truncate">{target?.name ?? "选择 agent"}</span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-48">
+              <DropdownMenuLabel>加到哪个 agent</DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuRadioGroup
+                value={agentId === null ? "" : String(agentId)}
+                onValueChange={(value) => onAgentIdChange(Number(value))}
+              >
+                {agents.map((agent) => (
+                  <DropdownMenuRadioItem
+                    key={agent.agent_id}
+                    value={String(agent.agent_id)}
+                  >
+                    <span className="truncate">{agent.name}</span>
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
         <Button
           type="button"
-          disabled={disabled || add.isPending || code.trim() === ""}
+          disabled={
+            disabled || add.isPending || code.trim() === "" || agentId === null
+          }
           onClick={submit}
         >
           {add.isPending ? (

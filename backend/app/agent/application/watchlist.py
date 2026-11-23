@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 
 from app.agent.domain.models import (
@@ -88,6 +89,39 @@ class ListWatch:
     ) -> list[dict]:
         items = await self.repo.list_watch_items(agent_id=agent_id, source=source)
         return [_item(i) for i in items]
+
+
+class ListWatchForAgents:
+    """用户作用域：把一个用户名下多个 agent 的自选合成一列。
+
+    页面按「用户」看，不按「某个 agent」看——但每条数据仍属于某个 agent，增删要回到
+    那个 agent 上（前端用 `X-Arena-Agent` 指定）。所以条目除原有字段外带
+    `agent_id` / `agent_name`，前端据此显示「所属 agent」列并决定写操作打给谁。
+    """
+
+    def __init__(self, repo: AgentRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(
+        self,
+        *,
+        agents: Sequence[tuple[int, str]],
+        agent_id: int | None = None,
+        source: WatchSource | str | None = None,
+    ) -> list[dict]:
+        # 传了 agent_id 但不在 `agents` 里（别人的 agent）时返回空列表，不报错
+        scopes = [
+            (owner_id, name)
+            for owner_id, name in agents
+            if agent_id is None or owner_id == agent_id
+        ]
+        items: list[dict] = []
+        for owner_id, name in scopes:
+            rows = await self.repo.list_watch_items(agent_id=owner_id, source=source)
+            items.extend(
+                {**_item(row), "agent_id": owner_id, "agent_name": name} for row in rows
+            )
+        return items
 
 
 class AddWatch:

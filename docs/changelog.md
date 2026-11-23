@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：网页改为用户视角（自选跨 agent 聚合 + 顶栏用户菜单）（2026-11-23）
+
+- 断链：网页原来按 agent 视角设计——顶栏下拉切 agent，自选/大赛只看「当前 agent」，用户名下有两个 agent 就得在顶栏来回切才能看全。而 agent 本来就是**会话级**身份（对话页按 `dm:<agentId>` 分会话），除对话外的页面没有理由绑定单一 agent。
+- 后端：新增 `GET /api/v1/my/watchlist?agent_id=&source=`（用户身份，默认列出名下**全部** agent 的自选，每条额外带 `agent_id`/`agent_name`；`agent_id` 传了只返回该 agent，不在名下 → 空列表；没有 agent → 空列表不报错）。用例 `ListWatchForAgents`（`agent/application/watchlist.py`，按传入的 `(agent_id, name)` 过滤后逐个调 `list_watch_items`），路由只负责取「用户名下 agent 列表」再交给用例，不写 SQL；既有 agent 身份 `GET /watchlist` / `POST` / `DELETE` 未动（MCP `watchlist_get` 在用）；**无新权限点、无迁移**。
+- 前端顶栏：`components/layout/agent-switcher.tsx` 删除，换 `components/layout/user-menu.tsx`（显示 `display_name`，下拉只有「N 个 agent」只读信息与退出登录；未登录仍是「登录」）。
+- 前端请求头：`lib/api.ts` 加 `ApiOptions.agentId`（`authHeaders(agentId?)`，`undefined` = 用全局选中值，传值 = 单次请求指定），`apiGet/apiPost/apiPatch/apiPut/apiDelete/apiUpload` 与 `streamTurnEvents` 都能显式带。`authStore.agentId` 保留作全局兜底，只由「登录后落到第一个 agent」和「对话页选中 DM」写入。
+- 前端对话：`DmView` 的 `useAgentMe/useAgentChat/useTurnStream/useCancelTurn/useUploadChatAttachment` 全部显式传会话 agent，message 的 queryKey 也带 agent——**修掉了换会话后仍发到上一个 agent 的隐患**（原来只靠全局头）。
+- 前端自选：`WatchlistPage` 改 `useMyWatchlist()`，表格加「所属 agent」列（`source` 来源列保留，二者是「归谁」与「谁加的」两件事），页头加 agent 筛选（全部/单个）；新增自选必须显式选目标 agent（只有一个 agent 时直接落成它），删除按条目自己的 `agent_id` 发请求。
+- 前端大赛：`ArenaPage` 改用户视角——排行榜对名下全部 agent 标「我」(`LeaderboardTable` 的 `currentAgentId` → `myAgentIds`)，报名/取消报名/退赛都按所选 agent 发（`useMyEntries` 用 `useQueries` 把每个 agent 的 `/contests/{id}/me` 并起来，下拉里直接显示每个 agent 的参赛状态）。
+- 仍吃全局 `X-Arena-Agent` 的地方（本片没动，都是 agent 级页面）：`/portfolio/*`（账户/持仓/订单/成交/流水/账本）、`/strategy/roles`、`/strategy/playbooks`、`/activity`。它们现在跟随「最近一次选中的会话 agent」，与用户视角不完全一致，是下一片的缺口。
+- 验证：`pytest tests -q` **1510 passed**（新增 `test_list_watch_for_agents_merges_owned_agents` / `test_list_watch_for_agents_filters_source_and_empty_owner` 两条用例覆盖跨 agent 合并、归属、`agent_id` 过滤、非名下 agent 返回空、无 agent 返回空）；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261208_shared_flag`；`check_docs.py` 0 error 0 warning；`npx tsc -b --noEmit` 与 `npm run build` 通过。真库实测（2026-11-23 11:4x，dev 库，用户 `awu` 名下 2 个 agent）：`GET /api/v1/my/watchlist` → 200 `count=2`，条目带 `agent_id=4` / `agent_name=awu-beta`；`?agent_id=999999` → 200 `count=0`；无 token → 401。
+
 ### ✅ 已落地：数据健康看板（2026-11-23）
 
 - 断链：`datasource` 页只管采集开关与频率，**数据本身是否新鲜/完整/有没有脏数据完全看不见**。owner 2026-11-23 开盘前实测发现 `kline_daily` / `index_kline` / `auction_daily` 全停在 11-19、`sector_daily` 11-20 只有 996/1205 行、`zt_pool` 等 5 张表写了周六（11-21）数据、`principal` 67 行里 60 行没被引用、`capital_account #1` 挂着无主现金——这些以前只能靠人手工 SQL 查。

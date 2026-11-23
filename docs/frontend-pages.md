@@ -41,7 +41,8 @@ code_anchor: [frontend]
 ## 二·补、登录态与 agent 切换（切片 P）
 
 - 路由：`/login` 公开（`pages/LoginPage.tsx`，登录/注册两个 Tabs，注册成功自动登录）；`/chat`、`/watchlist`、`/arena`、`/me` 包在 `components/auth/require-user.tsx::RequireUser` 下；行情页不要求登录。
-- 顶栏：`components/layout/agent-switcher.tsx` —— 未登录显示「登录」；已登录显示当前 agent 名，下拉可切换 agent（切换即改 `X-Arena-Agent` 并清缓存）、进「管理我的 agent」、退出登录。
+- 顶栏：`components/layout/user-menu.tsx` —— 未登录显示「登录」；已登录显示用户名（`display_name`，无则 `username`），下拉只有「N 个 agent」只读信息与退出登录。**顶栏不切 agent**：网页是用户视角，其它页面跨 agent 聚合显示，跟谁对话由对话页的会话（DM）决定。
+- `authStore.agentId` 仍是全局 `X-Arena-Agent`（`api.ts` 用），但不再由用户手动切：`useSelectedAgent` 在为空或指向不存在的 agent 时落成该用户第一个；对话页选中某个 DM 时写回该 agent。需要「替哪个 agent 做事」的写操作（自选、报名、发消息）改为显式传 `agentId`（`api.ts` 的 `ApiOptions.agentId`），不吃全局值。
 - 「我的」页（`/me`）：只做资产总览 + 两个入口卡片（`/me/agents`、`/me/accounts`），详细管理下钻到二级页 —— 结构见 §三.5。
 - 数据层：`lib/auth-storage.ts`（zustand + localStorage）、`lib/user-auth.ts`（HTTP + 类型）、`lib/user-queries.ts`（`useUserMe`/`useMyAgents`/`useSelectedAgent`/`useCreateMyAgent`）。
 
@@ -64,14 +65,20 @@ MarketPage
 
 ```
 WatchlistPage
-├─ WatchGroupTabs          # 自选分组（agent 关注 / 我的关注）
-├─ WatchStockTable         # 自选股列表（实时行情摘要 + 涨跌）
+├─ WatchGroupTabs          # agent 关注 / 我的关注（谁加的，按 source 过滤）
+├─ AgentFilter             # 所属 agent（全部 / 单个），跨 agent 查看
+├─ WatchStockTable         # 自选股列表（实时行情摘要 + 涨跌 + 所属 agent）
 ├─ WatchDetail             # 点击自选股 → 详情抽屉（复用 StockDetail）
-└─ WatchManage             # 加自选 / 删自选 / 建分组
+└─ WatchManage             # 加自选（必须指定目标 agent）/ 删自选
 ```
 
 - 自选 = 观察池（**关注的票，还没买**），区别于「我的 → 持仓」（已买的票）。
-- 「agent 关注」分组显示 agent 的 watchlist（`agent-cycle-and-arena.md` 的 desk.watchlist），用户只读；「我的关注」用户自己加。
+- **页面是用户视角**：一次列出名下所有 agent 的自选（`GET /my/watchlist`），两个筛选各管一件事——
+  「所属 agent」（这行归谁）与来源（这行谁加的：用户 / agent）。同一只票被两个 agent 各加一份就是两行。
+- 「agent 关注」（`source=agent`）是 agent 自己维护的观察池（`agent-cycle-and-arena.md` 的 desk.watchlist），用户只读；
+  「我的关注」（`source=user`）用户自己加，可删。
+- 新增自选时目标 agent 显式选：筛选在「全部」且有多个 agent 时必须选，只有一个 agent 时直接落成它。
+  写操作带 `X-Arena-Agent` 打给条目所属 agent，不依赖「当前选中的 agent」。
 
 ### 3. 对话 `chat`（中间，核心）
 

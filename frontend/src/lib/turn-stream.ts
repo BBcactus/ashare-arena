@@ -29,6 +29,8 @@ export interface StreamTurnOptions {
   signal?: AbortSignal;
   /** 已消费到的序号：断线重连只补后面的 */
   afterSequence?: number | null;
+  /** 这一轮属于哪个 agent（省略 = 全局选中的 agent） */
+  agentId?: number | null;
   onEvent: (event: TurnStreamEvent) => void;
 }
 
@@ -83,7 +85,7 @@ export async function streamTurnEvents(
   const response = await fetch(
     `${API_PREFIX}/turns/${encodeURIComponent(batchId)}/events${query}`,
     {
-      headers: { Accept: "text/event-stream", ...authHeaders() },
+      headers: { Accept: "text/event-stream", ...authHeaders(options.agentId) },
       signal: options.signal,
     }
   );

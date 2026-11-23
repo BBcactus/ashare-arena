@@ -195,11 +195,16 @@ code_anchor: [backend/app]
 
 自选 = **观察池**（还没买），区别于「我的 → 持仓」（已买）。行情由前端按代码批量补 `/market/quotes`。
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/watchlist?source=user\|agent` | 自选列表（来源过滤；省略 = 全部） |
-| POST | `/watchlist` | 加自选 `{code, name?, source?, note?}`（重复 / 超 50 只报 409） |
-| DELETE | `/watchlist/{code}?source=` | 删自选（`source=agent` 只读，删报 404） |
+用户页面按**用户视角**看：一个用户名下的 agent 可能各自维护自选，所以有两条读路径——
+agent 身份（MCP `watchlist_get` 在用）与用户身份（网页在用）。写操作两边都支持，网页侧必须显式给出目标 agent
+（`X-Arena-Agent` 头），不靠「当前选中的 agent」隐式决定。
+
+| 方法 | 路径 | 身份 | 说明 |
+|---|---|---|---|
+| GET | `/watchlist?source=user\|agent` | agent | 该 agent 的自选列表（来源过滤；省略 = 全部） |
+| POST | `/watchlist` | agent | 加自选 `{code, name?, source?, note?}`（重复 / 超 50 只报 409） |
+| DELETE | `/watchlist/{code}?source=` | agent | 删自选（`source=agent` 只读，删报 404） |
+| GET | `/my/watchlist?agent_id=&source=` | 用户 | 用户名下**全部 agent** 的自选，每条额外带 `agent_id`/`agent_name`；`agent_id` 传了只返回该 agent（不在名下 → 空列表）；没有 agent → 空列表不报错 |
 
 ### 对话（chat，前端「对话」栏）
 

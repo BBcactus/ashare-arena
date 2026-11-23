@@ -102,6 +102,17 @@ export interface WatchFact {
   count: number;
 }
 
+/** 用户视角的自选条目：多一个归属 agent（写操作要打给这个 agent）。 */
+export interface MyWatchItem extends WatchItem {
+  agent_id: number;
+  agent_name: string;
+}
+
+export interface MyWatchFact {
+  items: MyWatchItem[];
+  count: number;
+}
+
 export interface QuotesFact {
   items: Quote[];
   count: number;
@@ -133,6 +144,7 @@ export interface AgentMe {
 
 export type ChatMessagesResult = ToolResult<ChatFact>;
 export type WatchlistResult = ToolResult<WatchFact>;
+export type MyWatchlistResult = ToolResult<MyWatchFact>;
 export type QuotesResult = ToolResult<QuotesFact>;
 
 export interface SendDirectiveResult {
