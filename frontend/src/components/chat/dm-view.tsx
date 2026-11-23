@@ -16,6 +16,7 @@ import {
 } from "@/lib/agent-queries";
 import { useAuthStore } from "@/lib/auth-storage";
 import type { UploadedAttachment } from "@/lib/room-types";
+import { useMarkDmRead } from "@/lib/user-queries";
 
 export interface DmViewProps {
   agentId: number;
@@ -33,10 +34,12 @@ export function DmView({ agentId, onBack }: DmViewProps) {
   const stream = useTurnStream(chat.activeBatchId, agentId);
   const cancelTurn = useCancelTurn(agentId);
   const upload = useUploadChatAttachment(agentId);
+  const markRead = useMarkDmRead();
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const readSentFor = useRef<string>("");
   const draftKey = `chat:draft:dm:${agentId}`;
 
   // 切 agent：先切鉴权头（store），再让 agent 域的缓存整体失效
@@ -63,6 +66,16 @@ export function DmView({ agentId, onBack }: DmViewProps) {
       /* 隐私模式下写入失败不影响使用 */
     }
   }, [draft, draftKey]);
+
+  // 打开会话 / 新消息到达后推进 DM 已读游标（每条会话消息只推一次）
+  useEffect(() => {
+    const latest = chat.items[chat.items.length - 1];
+    if (!latest) return;
+    const token = `${agentId}:${latest.id}`;
+    if (readSentFor.current === token) return;
+    readSentFor.current = token;
+    markRead.mutate({ agentId, lastReadId: latest.id });
+  }, [agentId, chat.items, markRead]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">

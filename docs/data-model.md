@@ -744,6 +744,17 @@ created_at          timestamptz
 ```
 > 群聊与单聊是两套存储：单聊走 `chat_message`（每 agent 一条流），群聊走 `chat_room_message`。撤回都是打标不删行，历史可审计。
 
+### chat_dm_read（单聊已读游标）
+```
+chat_dm_read        -- 某用户对某个 agent 的私聊读到第几条
+principal_id        bigint PK
+agent_id            bigint PK
+last_read_id        bigint default 0  -- 未读数水位（只前进不后退）
+updated_at          timestamptz
+索引 ix_chat_dm_read_agent(agent_id)
+```
+> 单聊没有房间表，游标单独存 `(principal_id, agent_id)`：未读 = `role='agent'` 且 `id > last_read_id`；无记录视为 0（历史消息全算未读）。群聊游标仍在 `chat_room.owner_last_read_seq`。
+
 ### chat_room_attachment / dm_attachment（附件）
 ```
 chat_room_attachment -- 群聊消息附件（P2）

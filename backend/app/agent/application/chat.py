@@ -16,7 +16,7 @@ from app.agent.domain.models import MAX_CHAT_CHARS, ChatMessage, ChatRole
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
-from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.errors import InvalidArgument, NotFound
 
 
 def batch_id_for(client_message_id: str) -> str:
@@ -176,3 +176,69 @@ class AppendAgentReply:
             agent_id=agent_id, role=role, content=text, trace_id=trace_id, meta=meta
         )
         return _message(message)
+
+
+class ListDmInbox:
+    """DM 会话摘要 + 未读数：每个 agent 最后一条消息与「我还没读的条数」。
+
+    未读口径与群聊一致：**该 agent 发来的**（`role='agent'`）且 `id > 已读游标`；
+    没有游标记录时游标视为 0，即历史消息全部算未读。
+    """
+
+    def __init__(self, repo: AgentRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, principal_id: int, agent_ids: list[int]) -> dict:
+        latest = await self.repo.latest_chat_messages(agent_ids=agent_ids)
+        unread = await self.repo.unread_dm_counts(
+            principal_id=principal_id, agent_ids=agent_ids
+        )
+        items = [
+            {
+                "agent_id": agent_id,
+                "last_message": (
+                    {
+                        "id": message.id,
+                        "role": message.role.value,
+                        "content": (message.content or "")[:200],
+                        "created_at": (
+                            message.created_at.isoformat()
+                            if message.created_at
+                            else None
+                        ),
+                    }
+                    if (message := latest.get(agent_id)) is not None
+                    else None
+                ),
+                "unread": unread.get(agent_id, 0),
+            }
+            for agent_id in agent_ids
+        ]
+        return {
+            "items": items,
+            "count": len(items),
+            "total_unread": sum(item["unread"] for item in items),
+        }
+
+
+class MarkDmRead:
+    """DM 已读：推进某个 agent 的私聊游标（只前进不后退，重复调用幂等）。"""
+
+    def __init__(self, repo: AgentRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(
+        self,
+        *,
+        principal_id: int,
+        agent_id: int,
+        last_read_id: int,
+        allowed_agent_ids: set[int],
+    ) -> dict:
+        # 只能推进自己名下 agent 的游标：别人的 agent 一律 404（防枚举）
+        if agent_id not in allowed_agent_ids:
+            raise NotFound("Agent 不存在", code="agent.not_found")
+        cursor = await self.repo.set_dm_read_cursor(
+            principal_id=principal_id, agent_id=agent_id, last_read_id=last_read_id
+        )
+        return {"agent_id": agent_id, "last_read_id": cursor, "unread": 0}

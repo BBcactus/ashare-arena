@@ -168,6 +168,26 @@ class AgentRepositoryPort(Protocol):
         self, *, agent_id: int, after_id: int | None = None, limit: int = 50
     ) -> list[ChatMessage]: ...
 
+    # -- DM 已读游标（单聊未读数，`docs/chat-ui.md` §2.2）-------------------
+
+    async def latest_chat_messages(
+        self, *, agent_ids: list[int]
+    ) -> dict[int, ChatMessage]:
+        """每个 agent 的最后一条消息（一条 `DISTINCT ON` 查完，不做 N+1）。"""
+        ...
+
+    async def unread_dm_counts(
+        self, *, principal_id: int, agent_ids: list[int]
+    ) -> dict[int, int]:
+        """每个 agent 的未读条数：`role='agent'` 且 `id > 已读游标`（无游标视为 0）。"""
+        ...
+
+    async def set_dm_read_cursor(
+        self, *, principal_id: int, agent_id: int, last_read_id: int
+    ) -> int:
+        """推进 DM 已读游标（只前进不后退），返回落库后的游标。"""
+        ...
+
     # -- chat attachments（单聊附件，与房间附件同构）-------------------------
 
     async def add_chat_attachments(

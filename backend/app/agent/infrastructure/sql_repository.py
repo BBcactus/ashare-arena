@@ -38,6 +38,9 @@ from app.agent.infrastructure.models import (
     AgentConversationEvent as EventRow,
 )
 from app.agent.infrastructure.models import (
+    ChatDmRead as ChatDmReadRow,
+)
+from app.agent.infrastructure.models import (
     ChatMessage as ChatRow,
 )
 from app.agent.infrastructure.models import (
@@ -560,6 +563,76 @@ class SqlAgentRepository:
             replace(m, attachments=by_message.get(m.id, [])) if m.id in by_message else m
             for m in messages
         ]
+
+    async def latest_chat_messages(
+        self, *, agent_ids: list[int]
+    ) -> dict[int, ChatMessage]:
+        """每个 agent 最后一条消息（一条 `DISTINCT ON` 查完，不做 N+1）。"""
+        if not agent_ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(ChatRow)
+                .where(ChatRow.agent_id.in_(agent_ids))
+                .distinct(ChatRow.agent_id)
+                .order_by(ChatRow.agent_id, ChatRow.id.desc())
+            )
+        ).scalars()
+        return {int(row.agent_id): _chat(row) for row in rows}
+
+    async def unread_dm_counts(
+        self, *, principal_id: int, agent_ids: list[int]
+    ) -> dict[int, int]:
+        """每个 agent 的未读条数：`role='agent'` 且 `id > 已读游标`（无游标视为 0）。"""
+        if not agent_ids:
+            return {}
+        read = (
+            select(ChatDmReadRow.agent_id, ChatDmReadRow.last_read_id)
+            .where(ChatDmReadRow.principal_id == principal_id)
+            .where(ChatDmReadRow.agent_id.in_(agent_ids))
+            .subquery()
+        )
+        rows = (
+            await self.session.execute(
+                select(ChatRow.agent_id, func.count())
+                .outerjoin(read, read.c.agent_id == ChatRow.agent_id)
+                .where(ChatRow.agent_id.in_(agent_ids))
+                .where(ChatRow.role == ChatRole.AGENT.value)
+                .where(ChatRow.id > func.coalesce(read.c.last_read_id, 0))
+                .group_by(ChatRow.agent_id)
+            )
+        ).all()
+        # 没有未读的 agent 不会被 group by 到，补 0（调用方按 agent_ids 顺序取值）
+        counts = {int(agent_id): int(count) for agent_id, count in rows}
+        return {int(agent_id): counts.get(int(agent_id), 0) for agent_id in agent_ids}
+
+    async def set_dm_read_cursor(
+        self, *, principal_id: int, agent_id: int, last_read_id: int
+    ) -> int:
+        """推进 DM 已读游标（`greatest`，只前进不后退），返回落库后的游标。"""
+        stmt = (
+            pg_insert(ChatDmReadRow)
+            .values(
+                principal_id=principal_id,
+                agent_id=agent_id,
+                last_read_id=int(last_read_id),
+            )
+            .on_conflict_do_update(
+                index_elements=[
+                    ChatDmReadRow.principal_id,
+                    ChatDmReadRow.agent_id,
+                ],
+                set_={
+                    "last_read_id": func.greatest(
+                        ChatDmReadRow.last_read_id, int(last_read_id)
+                    ),
+                    "updated_at": func.now(),
+                },
+            )
+            .returning(ChatDmReadRow.last_read_id)
+        )
+        cursor = (await self.session.execute(stmt)).scalar_one()
+        return int(cursor)
 
     # -- chat attachments -------------------------------------------------
 

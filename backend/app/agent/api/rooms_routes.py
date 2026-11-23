@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.agent.application.attachments import AttachmentStore, room_scope
+from app.agent.application.chat import ListDmInbox, MarkDmRead
 from app.agent.application.rooms import (
     AddRoomMembers,
     AppendRoomAgentReply,
@@ -27,9 +28,9 @@ from app.agent.application.rooms import (
     RenameRoom,
     SendRoomMessage,
 )
-from app.agent.infrastructure.models import ChatMessage as ChatMessageRow
 from app.agent.infrastructure.models import ChatRoomMessage as ChatRoomMessageRow
 from app.agent.infrastructure.room_repository import SqlRoomRepository
+from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.identity.api.deps import AgentIdentityDep, UserDep
 from app.identity.domain.models import AgentStatus, AutoLevel
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -85,6 +86,11 @@ class RoomReadBody(BaseModel):
     last_read_id: int = Field(ge=0)
 
 
+class DmReadBody(BaseModel):
+    #: 已读到的消息 id（只前进不后退）
+    last_read_id: int = Field(ge=0)
+
+
 class RoomReplyBody(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
     batch_id: str | None = Field(default=None, max_length=120)
@@ -117,42 +123,16 @@ def _with_members(fact: dict, details: dict[int, dict]) -> dict:
 
 @router.get("/agent/inbox")
 async def agent_inbox(user: UserDep):
-    """DM 会话摘要：每个 agent 最后一条对话（`chat-ui.md` §2.2）。
-
-    未读数依赖 DM 侧已读游标（P3），这里先给 0，前端只用来排列表与显示摘要。
-    """
+    """DM 会话摘要：每个 agent 最后一条对话 + 未读数（`chat-ui.md` §2.2）。"""
     async with session_scope() as session:
         agents = await SqlIdentityRepository(session).list_agents_by_owner(user.user.id)
-        agent_ids = [a.id for a in agents]
-        rows: dict[int, object] = {}
-        if agent_ids:
-            result = await session.execute(
-                select(ChatMessageRow)
-                .where(ChatMessageRow.agent_id.in_(agent_ids))
-                .distinct(ChatMessageRow.agent_id)
-                .order_by(ChatMessageRow.agent_id, ChatMessageRow.id.desc())
-            )
-            rows = {int(row.agent_id): row for row in result.scalars()}
-    items = [
-        {
-            "agent_id": agent_id,
-            "last_message": (
-                {
-                    "id": int(row.id),
-                    "role": row.role,
-                    "content": (row.content or "")[:200],
-                    "created_at": row.created_at.isoformat() if row.created_at else None,
-                }
-                if (row := rows.get(agent_id)) is not None
-                else None
-            ),
-            "unread": 0,
-        }
-        for agent_id in agent_ids
-    ]
+        fact = await ListDmInbox(SqlAgentRepository(session)).execute(
+            principal_id=user.principal_id,
+            agent_ids=[a.id for a in agents],
+        )
     return ok(
-        fact={"items": items, "count": len(items), "total_unread": 0},
-        evidence="chat_message 表（每个 agent 最后一条）",
+        fact=fact,
+        evidence="chat_message 表（每个 agent 最后一条）+ chat_dm_read 已读游标",
     )
 
 
@@ -365,6 +345,21 @@ async def mark_room_read(room_id: int, body: RoomReadBody, user: UserDep):
         )
         await session.commit()
     return ok(fact=fact, evidence="chat_room.owner_last_read_seq 已更新")
+
+
+@router.post("/agent/inbox/{agent_id}/read")
+async def mark_dm_read(agent_id: int, body: DmReadBody, user: UserDep):
+    """推进 DM 已读游标（只前进，重复调用幂等）；别人的 agent 一律 404。"""
+    async with session_scope() as session:
+        agents = await SqlIdentityRepository(session).list_agents_by_owner(user.user.id)
+        fact = await MarkDmRead(SqlAgentRepository(session)).execute(
+            principal_id=user.principal_id,
+            agent_id=agent_id,
+            last_read_id=body.last_read_id,
+            allowed_agent_ids={a.id for a in agents},
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_dm_read.last_read_id 已更新")
 
 
 @router.post("/rooms/{room_id}/messages/{message_id}/recall")

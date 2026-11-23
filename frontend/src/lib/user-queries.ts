@@ -5,6 +5,7 @@
 import { useEffect } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { apiPost } from "@/lib/api";
 import { useAuthStore } from "@/lib/auth-storage";
 import {
   createMyAgent,
@@ -311,6 +312,28 @@ export function useRevokeMyKey(agentId: number | null) {
     mutationFn: (keyId: number) => revokeMyKey(keyId),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["user", "apikeys", agentId] });
+    },
+  });
+}
+
+/** 推进某个 agent 的 DM 已读游标（打开会话 / 收到新消息时）；成功后刷新未读角标。 */
+export function useMarkDmRead() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      agentId,
+      lastReadId,
+    }: {
+      agentId: number;
+      lastReadId: number;
+    }) => {
+      const data = await apiPost<{
+        fact: { agent_id: number; last_read_id: number; unread: number };
+      }>(`/agent/inbox/${agentId}/read`, { last_read_id: lastReadId });
+      return data.fact;
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "inbox"] });
     },
   });
 }

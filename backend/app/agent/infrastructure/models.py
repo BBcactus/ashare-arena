@@ -308,3 +308,21 @@ class DmAttachment(Base):
     mime: Mapped[str] = mapped_column(TEXT, nullable=False)
     storage_key: Mapped[str] = mapped_column(TEXT, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class ChatDmRead(Base):
+    """单聊已读游标：某用户对某个 agent 的私聊读到第几条消息（`docs/chat-ui.md` §2.2）。
+
+    主键 `(principal_id, agent_id)`——用户与 agent 的私聊是 1:1 的一条流，游标只需一个
+    单调递增的消息 id。没有记录即「从未读过」，未读从第一条算起。
+    """
+
+    __tablename__ = "chat_dm_read"
+    __table_args__ = (Index("ix_chat_dm_read_agent", "agent_id"),)
+
+    principal_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    last_read_id: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
