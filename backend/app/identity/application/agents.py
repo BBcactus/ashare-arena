@@ -50,9 +50,12 @@ DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = (
 )
 
 # 注意力预算（`agent-cycle-and-arena.md` §5）
+# token 上限按「一次唤醒跑一个长会话」的实测量级给：复盘/调研/挖掘这类活一天
+# 百万起步，80 万会在下午就把 agent 掐成只读。上限是护栏不是配额，正常 agent
+# 远用不到 1 亿；真正需要控成本时按 agent 单独调低。
 DEFAULT_BUDGET: dict = {
     "max_wakes_per_day": 100,
-    "max_tokens_per_day": 800_000,
+    "max_tokens_per_day": 100_000_000,
     "coalesce_ms": 0,
     "quiet_hours": [23, 8],
 }

@@ -493,7 +493,7 @@ agent_id        bigint PK
 on              jsonb       -- 订阅的事件 type 列表
 where           jsonb       -- 过滤条件
 priority        smallint
-budget          jsonb       -- {max_wakes_per_day:40, max_tokens_per_day:800000, coalesce_ms:30000, quiet_hours:[23,8]}
+budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000000, coalesce_ms:0, quiet_hours:[23,8]}（新建默认，见 identity/application/agents.py）
 ```
 
 ### wake_queue（唤醒队列）

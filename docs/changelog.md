@@ -1483,3 +1483,16 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 实跑守卫（真库只读）：`alert_count=7` —— `sector_flow_daily` 停在 11-20、`auction_daily` 停在 11-20（后端今天 14:56 才起，09:25 竞价窗口内进程不在）、`market_intraday` 11-19、`margin_north_daily` 11-18、`pool_flow` 11-19、`securities` 最后入库 11-19、`sector_daily` 11-23 行数 996 低于基线 1205（11-20 起不再采申万 kind，基线窗口内会自愈）。
 - 门禁（本片分支）：`pytest -q` 1721 passed；`ruff check`（改动文件）All checks passed（`scripts/` 里 6 条为历史遗留，未动）；`alembic heads` 单头 `20261210_sprint_pool`；`check_docs.py` 0 error / 0 warning。**合入 develop 后重跑**（链尾已是 playbook 用户私有迁移）：`pytest -q` → **1827 passed, 1 warning**；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261124_playbook_owner`；`check_holidays.py` → 0 error / 1 warning（2027 预估）；`check_docs.py` → 0 error / 0 warning。
 - 边界：未加迁移、未改数据口径与读接口、未动前端；未对生产库做任何补写（补跑方案见交付报告）。已知缺口（非本片修）：`pool_flow` / `market_intraday` / `margin_north_daily` / `overseas_kline` 没有日更生产者（最后一次写入都是 11-19 bootstrap），`pool_flow` 在 `REPAIR_BY_TABLE` 里映射到 `sector-flow` 但该采集并不写它，属口径错配。
+
+### ✅ 已落地：唤醒分布诊断 + token 日预算提到 100M（item 110）（2026-11-23）
+
+- 动机（owner）：「今天唤醒全集中在开盘，盘后几乎没有唤醒」「要做复盘/调研/挖掘这类长活，怕被超时掐断」「token 现在都是百万起步，800k 太低，至少要 100M / agent / 日」。
+- **诊断工具**：新增 `backend/scripts/diagnose_wakes.py`（只读、可重复跑、文本表）：小时分布、盘后明细、事件源、订阅通配、预算消耗、run 时长六节。用法 `python -m scripts.diagnose_wakes [--days 7]`。2026-11-23 实测：alpha/beta 各 85/86 次开跑，09 点 27、10 点 30、11 点 24、13 点 51、14 点 36、**15 点后仅 2 次**；单 agent 单日最高 84 次，未撞 100 上限；`run_record.token_used` 全表为 0。
+- **根因（只记录，不改代码）**：盘后无唤醒是**事件源缺失**——`catalog.py` 登记的 `schedule.open/pre_plan/auction/close/reflect/research` 在 app 内没有任何发布点，15:05 后的 daily job 只采数不发事件；订阅和预算都不是瓶颈（3 个 agent 都订了 `schedule.*`）。另发现 `main.py:214` 给 `ReapTimeouts` 传死 1800s，跑满 30 分钟的心跳正常 run 也会被收成 `timeout`（当日 5 条），是「长活被掐断」的实际原因。两条都写进 `docs/agent-wake-flow.md` §6，属于另一片。
+- **配置**：`backend/app/identity/application/agents.py:56 DEFAULT_BUDGET.max_tokens_per_day` 800_000 → **100_000_000**；`max_wakes_per_day` 维持 100（诊断未见撞线，不盲改）。无环境变量覆盖；前端与错误文案没有写死 800k（`SubscriptionsPage` 空串=不设上限），无需改。
+- **存量数据**：新增 `backend/scripts/bump_wake_budget.py`（默认 dry-run 只读事务、`--apply` 才写、只改正好等于 `--from-value` 的行、`jsonb_set` 只替换一个键、幂等）。本机 dry-run 命中 3 行（awu/awu-alpha/awu-beta）。
+- **文档**：`docs/agent-wake-flow.md` 新增 §1.5「注意力预算（默认值与执行现状）」，写清 `max_tokens_per_day` 当前**没有执行点**、`quiet_hours` 不生效；§1.4 写清 30 分钟收尸的现状与两层超时；`docs/data-model.md` 的 wake_policy 默认值同步。
+- 测试：`tests/test_bump_wake_budget.py`（默认值 / merge 只替换一个键 / 真库 dry-run 不写 / apply 只改目标行且保留其它键 / 二次 apply 匹配 0 行）与 `test_create_agent_bootstraps_wake_policy` 补 token 默认值断言。
+- 门禁（合入 develop 后重跑）：`pytest -q` → **1831 passed, 1 warning**；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261124_playbook_owner`；`check_holidays.py` → 0 error / 1 warning（2027 预估）；`check_docs.py` → 0 error / 0 warning。开发库 `wake_policy` 三个 agent 的 `max_tokens_per_day` 已是 100_000_000，`alembic_version` 压在 `20261211_candidates_ratio`（未 upgrade 到 playbook 迁移，符合本机暂定口径）。
+- 边界：本片**零 alembic 迁移**（避免与 develop 上排队的分支撞双头，`alembic heads` 保持 `20261124_playbook_owner` 单头）；未改调度器与订阅模型；未动主 checkout、未跑 dev server。合入 develop 时与 113（16:30 数据新鲜度守卫）/ 108（09:20 基准 / 09:25 竞价时点检查）共存，`main.py` 的 `ReapTimeouts` 仍走 `WAKE_TIMEOUT_SECONDS` 常量单一来源。
+- 剩余风险：token 预算仍无执行点（listener 不上报 `token_used`），100M 只是护栏口径；盘后唤醒与 30 分钟收尸需另片修。

@@ -28,14 +28,14 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 | 1 | 事件产生 | `backend/app/shared/events/application/publish.py:107` `PublishEvent.execute` | 五道关：类型注册 → dedupe → 订阅匹配 → 回灌防护 → 预算/合并 |
 | 2 | 按主角收敛 | `publish.py:76` `_account_scoped_account_id` + `publish.py:154` `AccountAudiencePort.agents_for_account` | 只有 `trading.*` / `risk.*` 带 `payload.account_id` 时收敛；实现见 `backend/app/shared/events/infrastructure/directory.py:80` |
 | 3 | 订阅匹配 | `backend/app/shared/events/domain/matching.py:82` `match_subscription` | `on` 通配 → `where` → `targeted_away` → `is_reflow`，顺序固定 |
-| 4 | 预算与合并 | `publish.py:171-186` | P0 不受预算、不合并；其余按 `max_wakes_per_day` 和同类型 pending 合并 |
+| 4 | 预算与合并 | `publish.py:202-227` | P0 不受预算、不合并；其余按 `max_wakes_per_day` 和同类型 pending 合并。**`max_tokens_per_day` 当前没有执行点**（见 §1.5） |
 | 5 | 入队 | `publish.py:186` → `SqlEventStore.enqueue_wake` | `wake_queue.status=queued`，`run_after=now + coalesce_ms/1000` |
 | 6 | 领取 | `backend/app/shared/events/api/routes.py:274` `POST /wakes/claim` → `ClaimWakes`（`wake.py:68`） | `claim_wakes` 先置 `claimed`，`ClaimWakes` 再置 `running` 并 `open_run`（`run_record.state=running`） |
 | 7 | listener 起 CLI | `backend/app/agent/listener/daemon.py:301` `_drain`；`runner.py:268` `run_cli_streaming` | 单实例、串行；SSE 只是通知，**不认领**（`PeekWakes`） |
 | 8 | prompt 拼装 | `backend/app/agent/listener/prompt.py:187` `build_prompt` | 详见 §4 |
 | 9 | CLI 干活 | `backend/app/agent/api/mcp_server.py` | 统一返回 `{fact, gap, evidence, as_of}` |
 | 10 | 收尾 | `routes.py:356` `POST /agent/wake/done` → `CompleteWake`（`wake.py:103`） | `outcome=acted\|noop\|blocked`；`run_record.state=ok` + `wake_queue.status=done` |
-| 11 | 失败 / 超时 | `wake.py:152` `FailWake`、`wake.py:172` `ReapTimeouts`、`wake.py:226` `ReapStaleClaims` | 退避 5s/30s/120s，4 次后 `dead`；心跳 90s 无更新 / 6h 硬上限收尸 |
+| 11 | 失败 / 超时 | `wake.py:152` `FailWake`、`wake.py:172` `ReapTimeouts`、`wake.py:226` `ReapStaleClaims` | 退避 5s/30s/120s，4 次后 `dead`；心跳 90s 无更新 / 6h 硬上限收尸；**当前装配传了 30 分钟，见 §1.4** |
 
 > 说明：`agent.wake_done` 虽然登记在事件目录里，但当前**没有发布点**——收尾走的是
 > `POST /agent/wake/done` 这个同步接口，不是事件。两者名字像，别混。
@@ -102,13 +102,40 @@ flowchart TD
 | 场景 | 入口 | 行为 |
 |---|---|---|
 | agent 主动报错 | `FailWake`（`wake.py:152`） | `_retry_or_dead`：`attempts < 4` → 退避后回 `queued`；`attempts ≥ 4` → `dead`；`run_record=failed` |
-| 进程死了 / 回调丢了 | `ReapTimeouts`（`wake.py:172`） | 只收 `state=running` 且（心跳早于 90s 或 `started_at` 超 6h）的 run；`run_record=timeout` 后同样走 `_retry_or_dead` |
+| 进程死了 / 回调丢了 | `ReapTimeouts`（`wake.py:172`） | 不传显式超时时：只收 `state=running` 且（心跳早于 90s 或 `started_at` 超 6h）的 run；产品装配传 30min 时见下 |
 | 认领了但没跑起来 | `ReapStaleClaims`（`wake.py:226`） | `status=claimed` 超 120s 且没有 running run → 回 `queued`，`attempts-1`（这次不算它头上） |
 | agent 行已不存在 | `ReapOrphanWakes`（`wake.py:255`） | 清孤儿 `wake_queue` / `wake_policy` / `run_record`；软删 agent 的行还在，不清 |
 | 运维强制收 | `POST /wakes/reap?timeout_seconds=N` | 显式超时优先于心跳判活，只作为人工手段 |
 
-`ReapTimeouts` 的判据有两条，缺一不可：**新 listener**（心跳 channel 带 `run_liveness`）按 90s 判；
+`ReapTimeouts` 不传 `timeout_seconds` 时判据有两条：**新 listener**（心跳 channel 带 `run_liveness`）按 90s 判；
 **老 listener** 不上报能力，只能等 6h 硬上限。运行中的 run 不会被误杀——只要 heartbeat 还在刷。
+
+> ⚠️ **当前产品装配走的是第三条路**：`backend/app/main.py:214` 每 60s 调
+> `ReapTimeouts(store, timeout_seconds=WAKE_TIMEOUT_SECONDS)`，而
+> `backend/app/shared/events/application/wake.py:31` 的 `WAKE_TIMEOUT_SECONDS = 1800`。
+> 传了显式值就**只按 `started_at` 距今 30 分钟收**，不爱心跳——跑满 30 分钟的复盘/调研
+> 会被直接记 `timeout` 并重跑。2026-11-23 诊断里 5 条 30 分钟 timeout 都是这条路径
+> （`wake:357/358` 反复重跑），与 owner「长活怕被掐断」的体感一致。是否放宽属于另一片
+> （会话时长策略），本片只记录现状。
+> 另：listener 自己还有一层 `run_timeout=900`（`backend/app/agent/listener/runner.py:33`），
+> CLI 900s 无输出就中止且不落库。
+
+### 1.5 注意力预算（默认值与执行现状）
+
+`wake_policy.budget` 四个键的默认值在 `backend/app/identity/application/agents.py:56`
+`DEFAULT_BUDGET`，只在**新建 agent** 时写库；存量行用
+`python -m scripts.bump_wake_budget` 幂等修正（默认 dry-run）。
+
+| 键 | 默认 | 谁在读 | 执行现状 |
+|---|---|---|---|
+| `max_wakes_per_day` | 100 | `publish.py:203-212` | **生效**：P1/P2 在 `count_wakes_since >= 上限` 时丢弃，P0 永远投递；按 `wake_queue` 行数计，重跑同一条不重复计数 |
+| `max_tokens_per_day` | 100_000_000 | 目前无人读 | **不生效**：`run_record.token_used` 没有任何上报点（2026-11-23 全表 266 行都是 0），没有可裁剪的数据。上限只是给未来 listener 上报 token 留的口径 |
+| `coalesce_ms` | 0 | `publish.py:219-226` | 生效：`run_after = now + coalesce_ms/1000` |
+| `quiet_hours` | `[23, 8]` | 无人读 | **不生效**（已知缺口，见 §6） |
+
+2026-11-23 诊断口径（`python -m scripts.diagnose_wakes`）：单 agent 单日最高 84 次，
+没有撞到 100 上限，所以这次不动 `max_wakes_per_day`；token 上限从 800k 抬到 100M
+是因为长会话一天百万起步，80 万会在下午把 agent 压成只读。
 
 ## 2. 反例：一条事件为什么会被投给别人
 
@@ -340,7 +367,7 @@ sequenceDiagram
 |---|---|---|
 | 事件有了，没人被唤醒 | `PublishReceipt.skipped_agents` | 订阅没覆盖 / where 不匹配 / 预算满 / 同类型 pending 合并 |
 | 队列有 queued，一直不跑 | listener 是否在线、`run_after`、agent 是否 `paused` | `claim` 对非 `active` agent 返回空；`run_after` 未到 |
-| 跑了一半没了 | `run_record.state`、`last_heartbeat_at` | 心跳 90s 没刷 → `ReapTimeouts` 收成 `timeout` |
+| 跑了一半没了 | `run_record.state`、`last_heartbeat_at` | 心跳 90s 没刷 → `ReapTimeouts` 收成 `timeout`；当前装配下跑满 30 分钟也会被收（§1.4） |
 | 同一条唤醒反复跑 | `wake_queue.attempts` | 失败退避重试；4 次后应进 `dead` |
 | agent 说时间不对 | `payload.trade_date` vs `as_of` | 见 §2.2 的陈旧数据反例 |
 | 通知没收到，事件在 | `notification` 表、日志 `notification` | savepoint 回滚，核心链路不受影响 |
@@ -356,3 +383,14 @@ sequenceDiagram
    `market.limit_up` 不可信。
 4. **`agent.wake_done` 事件名在目录里但没有发布点**：收尾只写 `run_record` / `wake_queue`。
    要么删掉这个事件类型，要么在 `CompleteWake` 里补发——别让目录和实现各说一套。
+5. **`max_tokens_per_day` 没有执行点，也没有数据源**（item 110）：`run_record.token_used`
+   没有任何上报路径，预算比较无从做起。在 listener 回填 token 之前，这个键只是配置。
+6. **盘后没有 `schedule.*` 发布点**（item 110 诊断）：`catalog.py` 登记了
+   `schedule.open/pre_plan/auction/close/reflect/research`，但 app 内没有任何代码发布它们；
+   15:05 后的 daily job（`order-expiry` / `kline-daily` / `contest-bust-scan` /
+   `candidate-score`）只采数、不发事件。所以收盘后 agent 只能被 `agent.agenda_due`、
+   人工指令或零星风险事件叫醒——2026-11-23 15:00 后只有 1 条 agenda_due、2 次唤醒。
+   修这个问题属于 scheduler/订阅模型另一片，本片只留诊断。
+7. **`ReapTimeouts` 产品装配固定 30 分钟**：`main.py:214` 传 `timeout_seconds=1800`，
+   会把跑满 30 分钟的心跳正常 run 也记 `timeout`。长会话（复盘/调研）需要放宽或去掉
+   这个显式覆盖，属于会话时长策略另一片。
