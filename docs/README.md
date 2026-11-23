@@ -119,6 +119,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [roadmap](roadmap.md) | 当前缺口 / 待补强 / 切片计划 |
 | [next-slices](next-slices.md) | 「接下来做什么」的排队表 |
 | [consistency-audit-2026-11-23](consistency-audit-2026-11-23.md) | 前后端一致性台账（9 类 59 条，逐条 `文件:行` + breaking + 修没修） |
+| [retro-2026-11-23](retro-2026-11-23.md) | 交易日复盘：实际时间线 / 四条教训（日历、冒烟、task_run、看板）/ 下一交易日开盘清单 / 未闭环风险 |
 | [changelog](changelog.md) | 已落地记录（append-only） |
 | [proposal-agent-record](proposal-agent-record.md) | 提案：agent_record 战绩归档 |
 | [proposal-bust-scan](proposal-bust-scan.md) | 提案：爆仓巡检 |
