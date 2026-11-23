@@ -32,6 +32,20 @@ def _ratio_value(value: object) -> float:
         return 0.0
 
 
+def _level_date(flow) -> date | None:
+    """板块水位（sector_daily）的交易日：库读适配器写在 `level.trade_date` 里。"""
+    level = getattr(flow, "level", None)
+    if not isinstance(level, dict):
+        return None
+    raw = level.get("trade_date")
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw))
+    except ValueError:
+        return None
+
+
 class _PoolBase:
     """三池共用骨架：时点解析 + gap 上报（跌停池无 fbt，解析器各自处理）。"""
 
@@ -269,13 +283,52 @@ class GetSectorFlow:
             if degraded
             else []
         )
-        return ok(
-            {
+        money_rows = [flow for flow in flows if not flow.flow_missing]
+        gap: str | None = None
+        trade_date: str | None = None
+        level_trade_date: str | None = None
+        stale = False
+        if source == "db":
+            # 库读路径：资金流与水位可能停在不同的交易日，必须把「哪天」和「缺没缺」写进响应，
+            # 否则前端无法区分「资金持平 0」和「今天没采到」（2026-11-23 整页 ¥0 事故）。
+            flow_dates = sorted({flow.flow_trade_date for flow in flows if flow.flow_trade_date})
+            level_dates = sorted(
+                {day for flow in flows if (day := _level_date(flow)) is not None}
+            )
+            level_trade_date = level_dates[-1].isoformat() if level_dates else None
+            if not flow_dates:
+                return missing(
+                    f"sector_flow_daily 无可用资金流数据（{kind} 板块 {len(flows)} 行全部缺资金流）",
+                    evidence="sector_flow_daily（本地库）",
+                    as_of=as_of,
+                )
+            flow_day = flow_dates[-1]
+            trade_date = flow_day.isoformat()
+            today = now_cn().date()
+            stale = flow_day < today
+            if stale:
+                gap = (
+                    f"sector_flow_daily 无 {today} 数据（最新 {flow_day}"
+                    + (f"；水位 sector_daily 最新 {level_trade_date}" if level_trade_date else "")
+                    + "）"
+                )
+            if len(money_rows) < len(flows):
+                notes.append(
+                    f"{len(flows) - len(money_rows)} 个板块在 {flow_day} 无资金流行："
+                    "金额字段为 null（不是 0），看 flow_missing"
+                )
+        return ToolResult(
+            fact={
                 "kind": kind,
+                "trade_date": trade_date,
+                "level_trade_date": level_trade_date,
+                "stale": stale,
                 "count": len(flows),
+                "missing_count": len(flows) - len(money_rows),
                 "sectors": [flow.to_payload() for flow in flows],
                 "notes": notes,
             },
+            gap=gap,
             evidence=(
                 "东财 push2 clist/get（f62 主力净流入 / f104 涨停家数）"
                 if source == "eastmoney"

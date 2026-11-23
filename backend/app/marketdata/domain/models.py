@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 
+from app.shared.kernel.time import to_beijing_iso
+
 PRICE = Decimal
 AMOUNT = Decimal
 RATIO = Decimal
@@ -57,8 +59,8 @@ class Quote:
             "open": _pt(self.open),
             "high": _pt(self.high),
             "low": _pt(self.low),
-            "as_of": self.as_of.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -100,8 +102,8 @@ class RankingItem:
             "turnover_rate": (
                 str(self.turnover_rate) if self.turnover_rate is not None else None
             ),
-            "as_of": self.as_of.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -159,8 +161,8 @@ class Depth:
             "code": self.code,
             "bids": [level.to_payload() for level in self.bids],
             "asks": [level.to_payload() for level in self.asks],
-            "ts": self.ts.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "ts": to_beijing_iso(self.ts),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -196,8 +198,8 @@ class Kline:
             "close": str(self.close),
             "volume": self.volume,
             "amount": str(self.amount) if self.amount is not None else None,
-            "as_of": self.as_of.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -266,8 +268,8 @@ class ZtStock:
         return {
             "code": self.code,
             "name": self.name,
-            "first_limit_time": self.first_limit_time.isoformat() if self.first_limit_time else None,
-            "last_limit_time": self.last_limit_time.isoformat() if self.last_limit_time else None,
+            "first_limit_time": to_beijing_iso(self.first_limit_time),
+            "last_limit_time": to_beijing_iso(self.last_limit_time),
             "break_count": self.break_count,
             "seal_amount": str(self.seal_amount),
             "turnover_pct": str(self.turnover_pct),
@@ -280,8 +282,8 @@ class ZtStock:
             "price": _pt(self.price),
             "change_pct": str(self.change_pct) if self.change_pct is not None else None,
             "sector": self.sector,
-            "as_of": self.as_of.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -307,15 +309,15 @@ class ZbStock:
         return {
             "code": self.code,
             "name": self.name,
-            "first_limit_time": self.first_limit_time.isoformat() if self.first_limit_time else None,
+            "first_limit_time": to_beijing_iso(self.first_limit_time),
             "break_count": self.break_count,
             "turnover_pct": str(self.turnover_pct),
             "price": _pt(self.price),
             "change_pct": str(self.change_pct) if self.change_pct is not None else None,
             "sector": self.sector,
             "amount": str(self.amount) if self.amount is not None else None,
-            "as_of": self.as_of.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -344,8 +346,8 @@ class DtStock:
             "price": _pt(self.price),
             "change_pct": str(self.change_pct) if self.change_pct is not None else None,
             "sector": self.sector,
-            "as_of": self.as_of.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -372,8 +374,8 @@ class SprintStock:
             "change_pct": str(self.change_pct) if self.change_pct is not None else None,
             "turnover_pct": str(self.turnover_pct) if self.turnover_pct is not None else None,
             "sector": self.sector,
-            "as_of": self.as_of.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -402,8 +404,8 @@ class DragonTiger:
             "buy_inst": list(self.buy_inst),
             "sell_inst": list(self.sell_inst),
             "reason": self.reason,
-            "as_of": self.as_of.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -462,8 +464,8 @@ class ZtReason:
             "limit_up_type": self.limit_up_type,
             "high_days": self.high_days,
             "first_seal": self.first_seal,
-            "as_of": self.as_of.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -514,44 +516,56 @@ class LhbDetail:
             "reason": self.reason,
             "seats_buy": [seat.to_payload() for seat in self.seats_buy],
             "seats_sell": [seat.to_payload() for seat in self.seats_sell],
-            "as_of": self.as_of.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
 
 @dataclass(frozen=True, slots=True)
 class SectorFlow:
-    """板块资金流 + 水位。"""
+    """板块资金流 + 水位。
+
+    资金流（`net_inflow` / `change_pct` / `amount`）与水位（`level.share` 等）是**两张表**
+    两种口径，日期可能不同：
+    - `flow_trade_date`：这一行资金流数值来自哪个交易日（`None` = 完全没有资金流行）；
+    - `flow_missing`：该板块在 `flow_trade_date` 没有资金流行，金额类字段是 `None` 而不是 0
+      （「没有数据」和「资金持平 0」必须能区分，见 `docs/api-reference.md` 板块资金流）；
+    - `level["trade_date"]`：水位（成交额占比/crowd/rank_pct）的交易日。
+    """
 
     sector_code: str
     sector_name: str
-    net_inflow: AMOUNT
+    net_inflow: AMOUNT | None
     level: dict = field(default_factory=dict)
     as_of: datetime | None = None
     ingested_at: datetime | None = None
     source: str = "eastmoney"
     kind: str = "industry"              # industry / concept
-    change_pct: RATIO = Decimal(0)
-    turnover_pct: RATIO = Decimal(0)
-    amount: AMOUNT = Decimal(0)
+    change_pct: RATIO | None = None
+    turnover_pct: RATIO | None = None
+    amount: AMOUNT | None = None
     up_count: int = 0
     down_count: int = 0
+    flow_trade_date: date | None = None
+    flow_missing: bool = False
 
     def to_payload(self) -> dict:
         return {
             "sector_code": self.sector_code,
             "sector_name": self.sector_name,
             "kind": self.kind,
-            "net_inflow": str(self.net_inflow),
-            "change_pct": str(self.change_pct),
-            "turnover_pct": str(self.turnover_pct),
-            "amount": str(self.amount),
+            "net_inflow": _str(self.net_inflow),
+            "change_pct": _str(self.change_pct),
+            "turnover_pct": _str(self.turnover_pct),
+            "amount": _str(self.amount),
             "up_count": self.up_count,
             "down_count": self.down_count,
+            "flow_trade_date": self.flow_trade_date.isoformat() if self.flow_trade_date else None,
+            "flow_missing": self.flow_missing,
             "level": self.level,
-            "as_of": self.as_of.isoformat() if self.as_of else None,
-            "ingested_at": self.ingested_at.isoformat() if self.ingested_at else None,
+            "as_of": to_beijing_iso(self.as_of),
+            "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
 
@@ -625,8 +639,8 @@ class News:
             "source": self.source,
             "title": self.title,
             "content": self.content,
-            "published_at": self.published_at.isoformat(),
-            "ingested_at": self.ingested_at.isoformat(),
+            "published_at": to_beijing_iso(self.published_at),
+            "ingested_at": to_beijing_iso(self.ingested_at),
         }
 
 
@@ -685,7 +699,7 @@ class MinuteBar:
 
     def to_payload(self) -> dict:
         return {
-            "bar_time": self.bar_time.isoformat(),
+            "bar_time": to_beijing_iso(self.bar_time),
             "open": str(self.open),
             "high": str(self.high),
             "low": str(self.low),

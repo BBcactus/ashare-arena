@@ -34,6 +34,7 @@ from app.shared.agent_purge.sql_store import (
     owned_delete_statements,
     runtime_delete_statements,
 )
+from app.shared.kernel.time import to_beijing_iso
 from tests.test_agent_lifecycle import FakeIdentityRepo, FakePurge
 
 NOW = datetime(2026, 11, 23, 9, 30, tzinfo=UTC)
@@ -168,8 +169,10 @@ async def test_list_defaults_to_live_only_and_include_deleted_returns_all():
 
     assert listing.calls == [False, True]
     assert [item["agent_id"] for item in result.fact["items"]] == [1, 2]
-    assert result.fact["items"][1]["deleted_at"] == NOW.isoformat()
-    assert agent_payload(deleted)["deleted_at"] == NOW.isoformat()
+    # 面向前端的时刻统一是北京时间（+08:00）带偏移的 ISO 串（docs/api-reference.md）
+    assert result.fact["items"][1]["deleted_at"] == to_beijing_iso(NOW)
+    assert result.fact["items"][1]["deleted_at"] == "2026-11-23T17:30:00+08:00"
+    assert agent_payload(deleted)["deleted_at"] == to_beijing_iso(NOW)
 
 
 # -- SQL 层：清单与语句 ------------------------------------------------------------

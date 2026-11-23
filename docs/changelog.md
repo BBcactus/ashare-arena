@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：后端数据口径修复（S2 缺数填 0 / S3 混日拼行 / S4 UTC 时刻 / M1 龙虎榜 500 / M4 溢价混单位）（2026-11-23）
+
+- 为什么改：`docs/data-audit-2026-11-23.md` 里五条「用户能看到但数字是错的」，都属于**口径**问题而不是采集问题——数据其实在库里，只是读出来的形状骗人。owner 要求「数字归工具」这一层先把话说清楚：缺数据就报 gap，不同交易日不许拼，时刻统一北京时间，单位一次定死。
+- **S2 板块资金流缺数填 0**（`infrastructure/db_snapshot.py:get_sector_flow`）：原来「当日 `sector_flow_daily` 没有行」时 `net_inflow/change_pct/amount` 全填 `Decimal(0)`、`as_of` 还伪造当天 15:00，前端整页 ¥0 看着像「今天资金全平」。现在：金额类字段缺行就是 `None` + `flow_missing: true` + `flow_trade_date`（实际资金流日），水位另带 `level.trade_date`；用例层（`application/get_snapshot.py:GetSectorFlow`）输出 `fact.trade_date` / `level_trade_date` / `stale` / `missing_count`，`gap` 明写「sector_flow_daily 无 2026-11-23 数据（最新 2026-11-20；水位 sector_daily 最新 2026-11-23）」，全部缺行直接整页 missing 而不是 0。
+- **S3 板块榜混日**（`infrastructure/sync_repository.py:sector_board_rows`）：原来 `sector_daily` 取最新日、`sector_flow_daily` 取全表最新日拼一行，11-20 的涨跌幅/主力净额被标成 11-23。现在取两张表**都有数据的最新共同交易日**做整行日期（宁可全旧不混拼），flow 缺行的板块 `main_net`/`change_pct` 为 `None` + `flow_missing`；给不出同一天就返回 `boards=[]` + `gap`。用例层 `as_of` 改成**数据日 15:00**（原来用 `now_cn()`），并加 `stale` 与 note「板块榜取最近同日（水位+资金流）交易日 …」。`sector_profile_rows` 同病同修（`latest_flow = flow_by_date.get(latest.trade_date)`，头部字段缺 flow 即 `None`）。
+- **S4 时刻输出 UTC**：`shared/kernel/time.py` 新增 `to_beijing_iso(dt)`（DB 仍存 UTC，只改序列化）。出口全量改：`marketdata/domain/models.py` 的 `as_of/ingested_at/first_limit_time/last_limit_time` 等（涨停池 / 炸板池 / 跌停池 / 龙虎榜 / 板块资金流 / 行情 / K 线）、`identity/application/presence.py` 的 `last_seen_at`、`identity/application/users.py` 的 agent 时刻、`agent/api/listener_routes.py`、通知 `created_at/read_at`。修前 `"first_limit_time":"2026-11-23T01:25:00+00:00"`、`/my/agents` 的 `last_seen_at` 早 8 小时；修后 `"2026-11-23T09:25:00+08:00"` / `"2026-11-23T17:04:33+08:00"`。
+- **M1 `/market/dragon-tiger` 恒 500**：`LockedFirstSnapshot` 少 `get_dragon_tiger`，`GetDragonTiger` 调用即 `AttributeError`。补 `DbSnapshotAdapter.get_dragon_tiger`（读 `lhb_record`，按 code 去重保留 `abs(net_buy)` 最大的那条，`as_of` 固定 16:00；库空抛 `DataUnavailable` 说明跑 `sync_marketdata --what lhb`）与 `LockedFirstSnapshot.get_dragon_tiger`（16:00 后先读库，库空回退实时源，与三池同一套软优先语义）。实测 `?date=2026-11-20` 走库（61 条）、当日走东财（72 条）。
+- **M4 隔日溢价混单位**：`emotion_daily.premium_avg` 旧引擎存百分数（`-3.4`）、11-23 起新引擎存 ratio（`0.0769`），历史页显示 `-340.00%`。`domain/sentiment.py` 加 `normalize_premium_ratio` + `PREMIUM_RATIO_MAX=0.30`（依据：单日涨幅上限就是涨停板幅度，ratio 不可能超过 0.30），`get_emotion` / `list_emotion` 读路径统一成 ratio；一次性脚本 `scripts/normalize_pct_columns.py`（默认 dry-run、`--apply` 才写、跑完复跑 0 待改）把库内 25 行历史百分数改成 ratio（`2026-10-19 ~ 2026-11-20`）。其它 pct 列（stock_flow/pool_flow/lhb）存显一致，未动。
+- 测试：新增 `backend/tests/test_data_quality_fixes.py`（33 条：货架层 gap/null、板块榜同日选取与 gap、7 类 payload 的时刻串全部 `+08:00` 结尾、龙虎榜「盘后读库」「库空回落源」、归一函数阈值与脚本幂等）。`tests/test_agent_delete.py` 的 `deleted_at` 断言随之改成 `+08:00`（契约变更，不是放宽断言）。
+- 验证：pytest 1692 passed / ruff 全过 / alembic 单头 `20261209_chat_dm_read` / check_docs 通过；真实链路用进程内 ASGI 打 7 个端点（S2 gap 文本、S3 整行 11-20、S3 详情 `flow_missing=true`、M1 200、S4 `09:25+08:00`、M4 `-0.0340`）。
+
 ### 📋 核查（只查未改）：用户端数据全面核查（2026-11-23）
 
 - 新增 [data-audit-2026-11-23](data-audit-2026-11-23.md)：盘后逐接口 + 对库核查 23 个用户端页面，产出 24 条问题（严重 8 / 中等 9 / 轻微 7）。最严重三条：①指数盘后仍显示 11-20 且页面不写日期（`index_kline` 今日 0 行 + 前端只渲染时分）；②板块资金流当日无数据时填 0（`db_snapshot.get_sector_flow`），全表显示 ¥0；③封板时间按 UTC 切片显示，01:25 而非 09:25。本片**未改任何业务代码**，修复工作留给对应切片。

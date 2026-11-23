@@ -22,7 +22,7 @@ from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFo
 from app.shared.kernel.jwt import encode_token
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
 from app.shared.kernel.result import ToolResult, ok
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_utc, to_beijing_iso
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 MIN_PASSWORD_LEN = 8
@@ -194,11 +194,11 @@ def agent_payload(agent: Agent) -> dict[str, object]:
         "auto_level": agent.auto_level.value,
         "engine": agent.engine.value if agent.engine is not None else None,
         "engine_bound_at": (
-            agent.engine_bound_at.isoformat() if agent.engine_bound_at is not None else None
+            to_beijing_iso(agent.engine_bound_at)
         ),
         "owner_user_id": agent.owner_user_id,
-        "created_at": agent.created_at.isoformat() if agent.created_at is not None else None,
-        "deleted_at": agent.deleted_at.isoformat() if agent.deleted_at is not None else None,
+        "created_at": to_beijing_iso(agent.created_at),
+        "deleted_at": to_beijing_iso(agent.deleted_at),
         "mandate": {
             "max_position_pct": float(agent.mandate.max_position_pct),
             "max_gross_pct": float(agent.mandate.max_gross_pct),

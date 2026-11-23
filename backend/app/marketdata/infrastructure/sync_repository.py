@@ -28,6 +28,7 @@ from app.marketdata.domain.models import (
     ZbStock,
     ZtStock,
 )
+from app.marketdata.domain.sentiment import normalize_premium_ratio
 from app.marketdata.infrastructure.models import (
     AuctionDaily,
     DtPool,
@@ -487,7 +488,8 @@ class SqlSyncRepository:
             "max_board": row.max_board,
             "ladder": row.ladder or {},
             "promote_rate": row.promote_rate,
-            "premium_avg": row.premium_avg,
+            # 历史行是百分数、新行是 ratio，读路径统一成 ratio（见 normalize_premium_ratio）
+            "premium_avg": normalize_premium_ratio(row.premium_avg),
             "sentiment": row.sentiment,
             "metrics": row.metrics or {},
         }
@@ -1030,7 +1032,7 @@ class SqlSyncRepository:
                     "zb_rate": row.zb_rate,
                     "max_board": row.max_board,
                     "promote_rate": row.promote_rate,
-                    "premium_avg": row.premium_avg,
+                    "premium_avg": normalize_premium_ratio(row.premium_avg),
                     "sentiment": row.sentiment,
                     "metrics": row.metrics,
                 }
@@ -1306,7 +1308,14 @@ class SqlSyncRepository:
 
     # ---------------------------------------------------------------- 板块全景（只读）
     async def sector_board_rows(self, *, kind: str = "industry", days: int = 6) -> dict:
-        """板块榜：最新一日 + 前 N 日均值算水位 crowd 与占比分位 rank_pct。"""
+        """板块榜：同一行只能用一个交易日的数据（水位 + 资金流必须同日）。
+
+        水位 `sector_daily`（成交额占比，来自当日 clist 快照）与资金流 `sector_flow_daily`
+        （东财按日沉淀的 daykline）最新日可能不同。此前用「水位最新日 + 资金流最新日」拼一行，
+        会把 11-20 的涨跌幅/主力净额标成 11-23（混日假数据，见 docs/data-audit-2026-11-23.md S3）。
+        规则：取两张表**都有数据的最新共同交易日**——宁可整行旧一天，也不新旧混拼；
+        找不到共同交易日就返回空 + `gap`，让前端显式提示，而不是拼一行出来。
+        """
         rows = (
             (
                 await self._session.execute(
@@ -1319,33 +1328,48 @@ class SqlSyncRepository:
             .all()
         )
         if not rows:
-            return {"kind": kind, "trade_date": None, "boards": []}
-        flow_day = (
-            await self._session.execute(select(func.max(SectorFlowDaily.trade_date)))
-        ).scalar_one_or_none()
-        window = sorted({row.trade_date for row in rows}, reverse=True)[: max(days, 2)]
-        latest = window[0]
+            return {"kind": kind, "trade_date": None, "boards": [], "gap": "sector_daily.empty"}
+        day = await self._session.scalar(
+            select(SectorDaily.trade_date)
+            .where(SectorDaily.kind == kind)
+            .where(SectorDaily.trade_date.in_(select(SectorFlowDaily.trade_date)))
+            .order_by(SectorDaily.trade_date.desc())
+            .limit(1)
+        )
+        if day is None:
+            return {
+                "kind": kind,
+                "trade_date": None,
+                "boards": [],
+                "gap": (
+                    "sector_daily 与 sector_flow_daily 没有共同交易日，"
+                    "无法保证同一行同日口径（不拼行）"
+                ),
+            }
+        window = sorted(
+            {row.trade_date for row in rows if row.trade_date <= day}, reverse=True
+        )[: max(days, 2)]
         history: dict[str, list[float]] = {}
         for row in rows:
             if row.trade_date not in window[1:] or row.share is None:
                 continue
             history.setdefault(row.board_code, []).append(float(row.share))
-        latest_boards = [row for row in rows if row.trade_date == latest]
+        latest_boards = [row for row in rows if row.trade_date == day]
         flow_rows = (
             (
                 await self._session.execute(
                     select(SectorFlowDaily)
-                    .where(SectorFlowDaily.trade_date == flow_day)
+                    .where(SectorFlowDaily.trade_date == day)
                     .where(SectorFlowDaily.board_code.in_([r.board_code for r in latest_boards]))
                 )
             )
             .scalars()
             .all()
-        ) if latest_boards and flow_day else []
+        ) if latest_boards else []
         flows = {row.board_code: row for row in flow_rows}
         boards = []
         for row in rows:
-            if row.trade_date != latest:
+            if row.trade_date != day:
                 continue
             share = float(row.share or 0)
             flow = flows.get(row.board_code)
@@ -1356,7 +1380,7 @@ class SqlSyncRepository:
                     "board_code": row.board_code,
                     "board_name": row.board_name,
                     "kind": row.kind,
-                    "trade_date": latest,
+                    "trade_date": day,
                     "amount": row.amount,
                     "share": round(share, 4),
                     "crowd": round(share / base, 3) if base else None,
@@ -1364,7 +1388,8 @@ class SqlSyncRepository:
                     "turnover_pct": None,
                     "up_count": row.up_count,
                     "down_count": row.down_count,
-                    "main_net": flow.main_net if flow else row.main_net,
+                    "main_net": flow.main_net if flow else None,
+                    "flow_missing": flow is None,
                     "zt_count": row.zt_count,
                 }
             )
@@ -1373,7 +1398,7 @@ class SqlSyncRepository:
         for index, item in enumerate(boards):
             item["rank"] = index + 1
             item["rank_pct"] = round(1 - index / (total - 1), 4) if total > 1 else 1.0
-        return {"kind": kind, "trade_date": latest.isoformat(), "boards": boards}
+        return {"kind": kind, "trade_date": day.isoformat(), "boards": boards}
 
     async def sector_pool_rows(self, *, kind: str = "industry", limit: int = 10) -> dict:
         """资金池：该 kind 的板块在最新资金流日的主力净流入/净流出前 N。"""
@@ -1464,7 +1489,9 @@ class SqlSyncRepository:
             .all()
         )
         flow_by_date = {row.trade_date: row for row in flow}
-        latest_flow = flow[0] if flow else None
+        # 板块头部的涨跌幅/主力净额必须与 trade_date 同日；资金流停在更早的交易日时
+        # 不能拿旧值冒充今天（S3 混日），而是标 flow_missing 让前端显示「—」。
+        latest_flow = flow_by_date.get(latest.trade_date)
         history = (
             (
                 await self._session.execute(
@@ -1491,7 +1518,9 @@ class SqlSyncRepository:
                 "turnover_pct": None,
                 "up_count": latest.up_count,
                 "down_count": latest.down_count,
-                "main_net": latest_flow.main_net if latest_flow else latest.main_net,
+                "main_net": latest_flow.main_net if latest_flow else None,
+                "flow_trade_date": latest_flow.trade_date.isoformat() if latest_flow else None,
+                "flow_missing": latest_flow is None,
                 "zt_count": latest.zt_count,
             },
             "history": [

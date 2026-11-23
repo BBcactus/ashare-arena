@@ -11,6 +11,7 @@ from enum import StrEnum
 from typing import Any
 
 from app.shared.events.domain.models import Severity
+from app.shared.kernel.time import to_beijing_iso
 
 # severity 与事件中枢同源：0=P0 / 1=P1 / 2=P2，不新造第二套口径
 __all__ = [
@@ -111,6 +112,6 @@ class Notification:
             "body": self.body,
             "payload": self.payload,
             "event_id": self.event_id,
-            "read_at": self.read_at.isoformat() if self.read_at else None,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "read_at": to_beijing_iso(self.read_at),
+            "created_at": to_beijing_iso(self.created_at),
         }
