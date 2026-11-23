@@ -465,6 +465,15 @@ class DataScheduler:
         async def _lhb() -> dict:
             return await self._sync("lhb", market, "lhb")
 
+        async def _pool_flow() -> dict:
+            return await self._sync("pool-flow", market, "pool-flow")
+
+        async def _overseas() -> dict:
+            return await self._sync("overseas", market, "overseas")
+
+        async def _margin() -> dict:
+            return await self._sync("margin", market, "margin")
+
         jobs = [
             Job("seal:10:00", time(10, 0), _seal),
             Job("seal:11:00", time(11, 0), _seal),
@@ -483,6 +492,12 @@ class DataScheduler:
             Job("members", time(16, 0), _members),
             # 东财龙虎榜 16:00 之后陆续出，16:10 比 16:05 稳（16:05 常拿到空列表）
             Job("lhb", time(16, 10), _lhb),
+            # 池内资金流：吃当天已落库的池子(15:05)/个股资金流(15:20)/板块资金流(15:40)/成分(16:00)
+            Job("pool-flow", time(16, 15), _pool_flow),
+            # 外盘日线：美股收盘后任意时点都能拿到最近一根已收盘的日线，排在 A 股采集之后
+            Job("overseas", time(16, 20), _overseas),
+            # 两融 T+1 发布：16:30 取到的「最新一行」就是昨天（或上一交易日）那行
+            Job("margin", time(16, 30), _margin),
         ]
         if not self._settings.scheduler_force_session:
             return jobs

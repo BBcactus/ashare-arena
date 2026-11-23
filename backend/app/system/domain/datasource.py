@@ -365,6 +365,47 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         job_names=("members",),
     ),
     _daily(
+        "pool_flow",
+        "eastmoney",
+        "池内资金流",
+        time(16, 15),
+        "flows",
+        description="池子 × 板块成分 × 板块/个股主力净额 聚合，落 pool_flow",
+        at_min=time(16, 15),
+        job_names=("pool-flow",),
+        note=(
+            "不新增上游请求：吃当天已落库的 zt_pool/zb_pool/dt_pool(15:05)、stock_flow(15:20)、"
+            "sector_flow_daily(15:40)、sector_member(16:00)，故必须排在这四个之后"
+        ),
+    ),
+    _daily(
+        "overseas",
+        "eastmoney",
+        "外盘指数日线",
+        time(16, 20),
+        "overseas",
+        description="9 条外盘指数日线 upsert，落 overseas_kline",
+        url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
+        at_min=time(16, 20),
+        job_names=("overseas",),
+        note="日线日期是美股当地交易日（us_date），A 股收盘后取到的是最近一根已收盘日线",
+    ),
+    _daily(
+        "margin",
+        "eastmoney",
+        "两融余额",
+        time(16, 30),
+        "margin",
+        description="东财 datacenter RPTA_RZRQ_LSHJ 最新一行，落 margin_north_daily",
+        url="https://datacenter-web.eastmoney.com/api/data/v1/get",
+        at_min=time(16, 30),
+        job_names=("margin",),
+        note=(
+            "T+1 发布：16:30 取到的最新一行是上一交易日；北向净买入 2024-08 起停发、"
+            "额度余额恒 null、两融标的数不在报表内，三列按 gap 留空"
+        ),
+    ),
+    _daily(
         "lhb",
         "eastmoney",
         "龙虎榜 + 席位",
@@ -407,6 +448,21 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         degradation_options=("wscn", "ths"),
         job_names=("news-collect",),
         note="财联社不翻页，必须定时落库（铁律 4）；间隔下限 300 秒防限流",
+    ),
+    EndpointSpec(
+        id="market_intraday",
+        source="eastmoney",
+        kind="盘中情绪快照",
+        description="三池当前家数，每 3 分钟一行落 market_intraday",
+        schedule=SCHEDULE_INTERVAL,
+        probe="pool",
+        url="https://push2ex.eastmoney.com/getTopicZTPool",
+        interval_seconds=180.0,
+        min_interval_seconds=60.0,
+        max_interval_seconds=3_600.0,
+        degradation=(),
+        job_names=("intraday-snapshot",),
+        note="只在连续竞价时段落库，其余时段用例自己跳过（表注释「每 3 分钟一行」）",
     ),
     EndpointSpec(
         id="quote",

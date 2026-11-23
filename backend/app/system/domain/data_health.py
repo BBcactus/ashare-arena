@@ -77,13 +77,19 @@ ORPHAN_DETAIL_LIMIT = 20
 
 @dataclass(frozen=True, slots=True)
 class TableSpec:
-    """一张表的健康检查定义：表名 + 用来判新鲜度的日期列。"""
+    """一张表的健康检查定义：表名 + 用来判新鲜度的日期列。
+
+    `allowed_lag_days` 是「发布节奏本身造成的合理滞后」：只在**声明过**的表上放宽 stale 判定，
+    免得两融这类 T+1 发布的数据每天都被标成「今天该有但没有」。诊断结果里的 `lag_days`
+    仍然如实显示真实滞后，只有状态判定用放宽后的值。
+    """
 
     table: str
     date_column: str
+    allowed_lag_days: int = 0
 
 
-#: 有 `trade_date` 的 19 张表。
+#: 有 `trade_date` 的 19 张表（`margin_north_daily` 上游 T+1 发布，容一天滞后）。
 TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
     TableSpec(table=name, date_column="trade_date")
     for name in (
@@ -101,13 +107,12 @@ TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
         "auction_daily",
         "seal_snapshot",
         "market_intraday",
-        "margin_north_daily",
         "pool_flow",
         "zt_reason",
         "stock_flow",
         "candidates",
     )
-)
+) + (TableSpec(table="margin_north_daily", date_column="trade_date", allowed_lag_days=1),)
 
 #: 只有入库时间、没有业务日期的 4 张表。
 INGESTED_AT_TABLES: tuple[TableSpec, ...] = tuple(
@@ -115,7 +120,15 @@ INGESTED_AT_TABLES: tuple[TableSpec, ...] = tuple(
     for name in ("news", "sector_member", "sector_meta", "securities")
 )
 
-TABLE_SPECS: tuple[TableSpec, ...] = TRADE_DATE_TABLES + INGESTED_AT_TABLES
+#: 业务日期不是 `trade_date` 的表：外盘日线按**美股当地交易日** `us_date` 落库，
+#: A 股交易日 09:00 前最新一根就是上一美股交易日，故同样容一天滞后。
+US_DATE_TABLES: tuple[TableSpec, ...] = (
+    TableSpec(table="overseas_kline", date_column="us_date", allowed_lag_days=1),
+)
+
+TABLE_SPECS: tuple[TableSpec, ...] = (
+    TRADE_DATE_TABLES + INGESTED_AT_TABLES + US_DATE_TABLES
+)
 
 
 # ---------------------------------------------------------------- 可修性判定
@@ -239,9 +252,18 @@ REPAIR_BY_TABLE: Mapping[str, RepairSpec] = {
     ),
     "pool_flow": RepairSpec(
         kind="sync",
-        what="sector-flow",
+        what="pool-flow",
+        supports_date=True,
+        description=(
+            "按同一交易日已落库的池子/板块成分/板块与个股主力净额重算池内资金流"
+            "（16:15 的日更任务同一个用例；需先补齐这四张表的当日数据）。"
+        ),
+    ),
+    "overseas_kline": RepairSpec(
+        kind="sync",
+        what="overseas",
         supports_date=False,
-        description="按板块全历史重刷池内资金流（与 sector_flow_daily 共用 sector-flow 采集，只跑一次）。",
+        description="重拉 9 条外盘指数近 520 根日线（按 (secid, us_date) 幂等，不会重复插入）。",
     ),
     "sector_member": RepairSpec(
         kind="sync",
@@ -283,12 +305,12 @@ UNREPAIRABLE_REASON: Mapping[str, str] = {
         "历史数据需回补，见 docs/data-bootstrap.md。"
     ),
     "margin_north_daily": (
-        "融资融券/北向资金日表的历史缺口无法从现有采集入口回补；"
-        "历史数据需回补，见 docs/data-bootstrap.md。"
+        "东财两融汇总只给当前最新一行（T+1 发布），历史缺口无法从现有采集入口回补；"
+        "日更已接入（16:30 的 margin 任务），历史数据需回补，见 docs/data-bootstrap.md。"
     ),
     "market_intraday": (
         "盘中情绪脉冲只在当时提供，上游不提供历史；"
-        "历史数据需回补，见 docs/data-bootstrap.md。"
+        "日更已接入（连续竞价每 3 分钟，intraday-snapshot），历史数据需回补，见 docs/data-bootstrap.md。"
     ),
     "news": (
         "资讯上游只提供最新一页，历史缺口无法自动回补；"

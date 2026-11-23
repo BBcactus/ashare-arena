@@ -1,0 +1,343 @@
+"""四张「此前没有日更生产者」的表的落库用例（item 115）。
+
+owner 2026-11-23 决定这四张表**接上日更**，而不是登记成已知空表。本模块负责其中三张：
+`market_intraday`（盘中情绪快照）、`margin_north_daily`（两融日表）、`pool_flow`（板块池内资金流）；
+第四张 `overseas_kline` 的用例本来就在 `sync_extras.SyncOverseasKline`，只在 `sync_runner`
+里把它接进调度，不在这里重写一遍。
+
+三条与 `sync.py` / `sync_extras.py` 完全一致的口径：
+- 拿不到就 `missing` / 如实写 None，**绝不写 0**；
+- 写入按主键幂等（同一天重复跑只更新不新增），照 `sector_flow` / `seal` 的写法；
+- `asyncio.CancelledError` 一律继续抛：调度器靠它把「进程重启/关闭打断的采集」记成 error
+  （11-23 复盘教训：吞掉取消会让 task_run 永远停在 running，看起来像跑完了）。
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Protocol
+
+from app.marketdata.domain.models import IntradayRow, MarginNorthRow, PoolFlowRow
+from app.marketdata.domain.ports import SyncRepository, TradingCalendarPort
+from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.result import ToolResult, missing, ok
+from app.shared.kernel.time import CN_TZ, now_cn, now_utc, trade_date_of
+
+#: ratio 列是 Numeric(7,4)：四位小数（0.0512 = 5.12%），超出这个精度的位数没有意义
+_RATIO_QUANT = Decimal("0.0001")
+#: Numeric(7,4) 放不下更大的数：|占比| 超过它就存 None（不截断成假值）
+_RATIO_LIMIT = Decimal("999.9999")
+#: 两融是 T+1 发布：最新一行落后最近交易日 1 个交易日是**正常**，不是缺数
+MARGIN_PUBLISH_LAG = 1
+
+
+class PoolPort(Protocol):
+    """涨跌停池读用例（`container.source_zt_pool` 等源端口，盘中可用、`is_final=false`）。"""
+
+    async def execute(self, trade_date: date | None = None) -> ToolResult: ...
+
+
+class MarginPort(Protocol):
+    """两融汇总（`EastmoneyAdapter.get_margin_trades`）。"""
+
+    async def get_margin_trades(self, days: int = ...) -> list[MarginNorthRow]: ...
+
+
+class PoolFlowRepositoryPort(Protocol):
+    """`pool_flow` 的读侧（同一天已落库的三张表）+ 写侧。"""
+
+    async def pool_codes(self, trade_date: date) -> Mapping[str, Sequence[str]]: ...
+
+    async def sector_members_by_board(self) -> Mapping[str, Sequence[str]]: ...
+
+    async def sector_flow_on(self, trade_date: date) -> Mapping[str, Decimal]: ...
+
+    async def stock_flow_on(self, trade_date: date) -> Mapping[str, Decimal]: ...
+
+    async def replace_pool_flow(
+        self, trade_date: date, rows: Sequence[PoolFlowRow], *, ingested_at: datetime
+    ) -> int: ...
+
+    async def commit(self) -> None: ...
+
+
+def _ratio(numerator: Decimal, denominator: Decimal) -> Decimal | None:
+    """比值 → ratio（四位小数）；分母为 0 或超出 Numeric(7,4) 容量的给 None，不编造。"""
+    if denominator == 0:
+        return None
+    value = (numerator / denominator).quantize(_RATIO_QUANT, rounding=ROUND_HALF_UP)
+    if abs(value) > _RATIO_LIMIT:
+        return None
+    return value
+
+
+class SyncMarketIntraday:
+    """盘中情绪快照：三池当下的家数落 `market_intraday`（主键 `trade_date + captured_at`）。
+
+    `captured_at` 按分钟取整：同一分钟内重跑（调度重试 / 手动触发）落到同一个主键上走
+    upsert，不会把同一份事实写成两行。
+
+    盘中三池拿到的都是「截至当前」的快照（`is_final=false`），这正是这张表的用途；
+    非交易日 / 上游返回的日期不是今天时按 gap 记，不把上一交易日的池子当成今天的。
+    """
+
+    def __init__(self, zt: PoolPort, zb: PoolPort, dt: PoolPort, repo: SyncRepository) -> None:
+        self._ports = {"zt": zt, "zb": zb, "dt": dt}
+        self._repo = repo
+
+    async def execute(
+        self, *, trade_date: date | None = None, captured_at: datetime | None = None
+    ) -> ToolResult:
+        target = trade_date or trade_date_of(now_cn())
+        moment = captured_at or now_cn()
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=CN_TZ)
+        moment = moment.replace(second=0, microsecond=0)
+
+        counts: dict[str, int | None] = {}
+        final: dict[str, bool] = {}
+        gaps: list[str] = []
+        max_board: int | None = None
+        for kind, port in self._ports.items():
+            try:
+                result = await port.execute(target)
+            except asyncio.CancelledError:
+                raise  # 取消不吞：调度器要把它记成 error 并中断本轮
+            except DataUnavailable as exc:
+                gaps.append(f"{kind}: {exc}")
+                counts[kind] = None
+                continue
+            fact = result.fact if isinstance(result.fact, dict) else None
+            if not fact:
+                gaps.append(f"{kind}: {result.gap or '无数据'}")
+                counts[kind] = None
+                continue
+            day = str(fact.get("trade_date") or "")
+            if day and day != target.isoformat():
+                gaps.append(f"{kind}: 上游返回 {day}，不是 {target.isoformat()}")
+                counts[kind] = None
+                continue
+            stocks = fact.get("stocks") or []
+            counts[kind] = int(fact.get("count") or len(stocks))
+            final[kind] = bool(fact.get("is_final"))
+            if kind == "zt":
+                boards = [
+                    int(stock.get("board_count") or 0)
+                    for stock in stocks
+                    if isinstance(stock, dict)
+                ]
+                max_board = max(boards) if boards else None
+
+        if all(value is None for value in counts.values()):
+            return missing(
+                "；".join(gaps) or "三池均无数据",
+                evidence="东财 push2ex 三池（盘中口径）",
+                as_of=moment,
+            )
+
+        zt_count, zb_count, dt_count = counts["zt"], counts["zb"], counts["dt"]
+        zb_rate = (
+            _ratio(Decimal(zb_count), Decimal(zt_count + zb_count))
+            if zt_count is not None and zb_count is not None
+            else None
+        )
+        ingested_at = now_utc()
+        row = IntradayRow(
+            trade_date=target,
+            captured_at=moment,
+            zt_count=zt_count,
+            zb_count=zb_count,
+            dt_count=dt_count,
+            zb_rate=zb_rate,
+            max_board=max_board,
+            payload={"gaps": gaps, "is_final": final, "source": "eastmoney"},
+        )
+        written = await self._repo.upsert_market_intraday(row, ingested_at=ingested_at)
+        await self._repo.commit()
+        return ok(
+            {
+                "trade_date": target.isoformat(),
+                "captured_at": moment.isoformat(),
+                "zt_count": zt_count,
+                "zb_count": zb_count,
+                "dt_count": dt_count,
+                "zb_rate": None if zb_rate is None else str(zb_rate),
+                "max_board": max_board,
+                "written": written,
+                "gaps": gaps,
+                "gap_count": len(gaps),
+            },
+            evidence="东财 push2ex 三池（盘中口径，is_final=false；炸板率 = 炸板 /（涨停 + 炸板））",
+            as_of=moment,
+        )
+
+
+class SyncMarginNorth:
+    """两融日表：写「上游最新发布的那一行」（`RPTA_RZRQ_LSHJ`，单位元，T+1 发布）。
+
+    - 幂等：`upsert_margin_north` 按 `trade_date` 冲突更新，同一天重复跑只更新不新增；
+    - 只写最新一行，不做历史回补（边界见任务书；回补口径见 `docs/data-bootstrap.md`）；
+    - 北向两列与两融标的数上游拿不到（净买入 2024-08 停发、额度上限取消后额度余额恒 null），
+      按 None 落库并在结果里写明 gap —— 不写 0；
+    - 最新一行仍落后最近交易日时，`lag_trading_days` 会进 task_run 结果；16:30 的数据健康
+      守卫（`TABLE_SPECS` 里 `margin_north_daily`）会把这行标成 stale，两条痕迹互为兜底。
+    """
+
+    def __init__(
+        self,
+        port: MarginPort,
+        repo: SyncRepository,
+        calendar: TradingCalendarPort | None = None,
+    ) -> None:
+        self._port = port
+        self._repo = repo
+        self._calendar = calendar
+
+    async def execute(self, *, trade_date: date | None = None, days: int = 5) -> ToolResult:
+        target = trade_date or trade_date_of(now_cn())
+        try:
+            rows = await self._port.get_margin_trades(days=days)
+        except asyncio.CancelledError:
+            raise
+        except DataUnavailable as exc:
+            return missing(
+                f"两融汇总不可用：{exc}",
+                evidence="东财 datacenter RPTA_RZRQ_LSHJ",
+                as_of=now_utc(),
+            )
+        if not rows:
+            return missing(
+                "两融汇总为空（上游未发布或接口异常）",
+                evidence="东财 datacenter RPTA_RZRQ_LSHJ",
+                as_of=now_utc(),
+            )
+        latest = max(rows, key=lambda item: item.trade_date)
+        expected, lag = await self._lag(latest.trade_date, target)
+        ingested_at = now_utc()
+        written = await self._repo.upsert_margin_north(latest, ingested_at=ingested_at)
+        await self._repo.commit()
+        return ok(
+            {
+                **latest.to_payload(),
+                "expected_trade_date": None if expected is None else expected.isoformat(),
+                "lag_trading_days": lag,
+                "written": written,
+                "gap_fields": (
+                    "north_deal_amount / north_quota_balance / margin_stock_count 上游不提供"
+                    "（北向净买入 2024-08 起停发、额度余额恒 null、两融标的数不在该报表内）"
+                ),
+            },
+            evidence="东财 datacenter RPTA_RZRQ_LSHJ（金额单位元，T+1 发布）",
+            as_of=ingested_at,
+        )
+
+    async def _lag(self, latest: date, day: date) -> tuple[date | None, int | None]:
+        """最新已发布行 相对 最近交易日 的滞后（交易日数）；日历不可用时给 None。"""
+        if self._calendar is None:
+            return None, None
+        try:
+            calendar = await self._calendar.get_calendar()
+            expected = calendar.latest_on_or_before(day)
+            if latest >= expected:
+                return expected, 0
+            return expected, len(calendar.trading_days_between(latest, expected)) - 1
+        except Exception:  # noqa: BLE001 - 日历拿不到只影响 lag 标注，不影响落库
+            return None, None
+
+
+class SyncPoolFlow:
+    """池内资金流：按「池子 × 板块」聚合当天已经落库的三张表，写 `pool_flow`。
+
+    口径（`docs/data-model.md` §pool_flow，ratio 不是百分数）：
+    - `kind` 是池类型 `zt / zb / dt`；
+    - `main_net` 是该板块当天的主力净流入（`sector_flow_daily` 同日同板块）；
+    - `zt_main_net` 是该池落到这只板块里的股票主力净流入合计（`stock_flow` 同日逐只相加，
+      `zt` 池即「板块内涨停股」）；
+    - `share_pct` 是两者之比（ratio），分母为 0 或超出 Numeric(7,4) 容量时给 None。
+
+    一只票同属多个概念板块 → 每个命中的板块各出一行，所以行数会明显多于池子家数。
+
+    为什么从本库派生而不是再打一遍上游：池子（15:05）、个股资金流（15:20）、板块资金流
+    （15:40）、板块成分（16:00）都已经在同一个交易日落库，重拉一遍上游要 590 个板块 × 90 天，
+    还会把「同一天不同时点」的数据混在一起。这里只在同一个 `trade_date` 内做代数聚合。
+    **依赖顺序**：必须排在这四个采集之后（调度器里挂在 16:15）。
+
+    历史重算的注意点：`sector_member` 是**当前**成分快照，回算往日只能近似（成分已变）。
+    """
+
+    def __init__(self, repo: PoolFlowRepositoryPort) -> None:
+        self._repo = repo
+
+    async def execute(self, *, trade_date: date | None = None) -> ToolResult:
+        target = trade_date or trade_date_of(now_cn())
+        pools = await self._repo.pool_codes(target)
+        pool_sets = {
+            kind.upper(): {str(code).strip() for code in codes if str(code).strip()}
+            for kind, codes in pools.items()
+        }
+        empty = [kind for kind, codes in pool_sets.items() if not codes]
+        if not any(pool_sets.values()):
+            return missing(
+                f"{target} 本地没有涨停/炸板/跌停池的票，先跑 pools 采集再算池内资金流",
+                evidence="zt_pool / zb_pool / dt_pool（同交易日）",
+                as_of=now_utc(),
+            )
+        members = await self._repo.sector_members_by_board()
+        board_flow = await self._repo.sector_flow_on(target)
+        stock_flow = await self._repo.stock_flow_on(target)
+
+        rows: list[PoolFlowRow] = []
+        for kind, codes in pool_sets.items():
+            if not codes:
+                continue
+            for board_code, board_members in members.items():
+                hit = codes.intersection(str(code).strip() for code in board_members)
+                if not hit:
+                    continue
+                nets = [stock_flow[code] for code in hit if code in stock_flow]
+                zt_net = sum(nets, Decimal(0)) if nets else None
+                main_net = board_flow.get(board_code)
+                share = (
+                    _ratio(zt_net, main_net)
+                    if zt_net is not None and main_net is not None
+                    else None
+                )
+                rows.append(
+                    PoolFlowRow(
+                        kind=kind.lower(),
+                        board_code=board_code,
+                        main_net=main_net,
+                        zt_main_net=zt_net,
+                        share_pct=share,
+                    )
+                )
+        if not rows:
+            return missing(
+                f"{target} 池子里的票与板块成分没有交集（板块成分未采集？），池内资金流为空",
+                evidence="池子 × sector_member（当前成分快照）",
+                as_of=now_utc(),
+            )
+        rows.sort(key=lambda row: (row.kind, row.board_code))
+        ingested_at = now_utc()
+        written = await self._repo.replace_pool_flow(target, rows, ingested_at=ingested_at)
+        await self._repo.commit()
+        by_kind: dict[str, int] = {}
+        for row in rows:
+            by_kind[row.kind] = by_kind.get(row.kind, 0) + 1
+        return ok(
+            {
+                "trade_date": target.isoformat(),
+                "rows": written,
+                "by_kind": by_kind,
+                "boards": len({row.board_code for row in rows}),
+                "empty_pools": empty,
+                "gap": (
+                    "share_pct 在板块主力净流入为 0 或超出 Numeric(7,4) 容量时留空，"
+                    "不截断成假值"
+                ),
+            },
+            evidence="sector_flow_daily.main_net × sector_member × stock_flow × 三池（同交易日）",
+            as_of=ingested_at,
+        )

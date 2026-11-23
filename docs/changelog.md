@@ -1407,3 +1407,19 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **任务四 参数契约扩两条**：`test_ratio_fields_stay_within_unit_range`（真库跑 limit-up-pool 与 candidates，`*_pct`/`*_rate` 必须 `abs<=1`；candidates 的 `seal_pct`/`turnover` 按 §5.2 例外豁免）；`test_every_backend_enum_value_has_frontend_label`（静态扫 `backend/app/.../domain/models.py` 里 27 个 `StrEnum` 成员与 `labels.ts` 键集合比差集）。为了变绿，`labels.ts` 补了 10 组中文名（WatchOnTrigger / ConversationEventKind / Duration / Eligibility / AutoLevel / SessionKind / AgentEngine / NotificationKind / Channel / LedgerType）与 `OrderStatus`/`OrderSide`，并给 `ApiKeyStatus` 补 `expired`。
 - 门禁：`pytest tests -q` → 1715 passed；`ruff check app tests` → All checks passed；`alembic heads` → `20261210_sprint_pool (head)`；`check_docs.py` → 0 error / 0 warning；`tsc -b --noEmit` / `npm run build` / `npm run lint` → 通过（lint 0 error / 11 warn）。
 - 边界：不加迁移、不改表结构、不改 DB 存储时区（库内仍 UTC）；未动 `CandidatesPage.tsx` / `queries.ts` / `types.ts`。
+
+### ✅ 已落地：四张「停在 11-19」的表接上日更生产者（item 115，2026-11-23）
+
+- 动机（owner 2026-11-23 决定）：「这四张表**接上日更**，而不是登记成已知空表」。113 全表盘点的结论是它们没有日更生产者 —— 最后一次写入是 11-19 的 bootstrap，之后无人续写，于是「表存在、数据停在一周前」。
+- **逐表上游与挂载点**：
+  - `market_intraday` → 复用 `container.source_zt_pool/source_zb_pool/source_dt_pool`（东财 push2ex 三池，盘中 `is_final=false`），新用例 `SyncMarketIntraday`（`app/marketdata/application/sync_daily_tables.py`），挂 `intraday-snapshot` 周期任务（180 秒，端点 `market_intraday`，只在 `is_continuous_trading` 落库）。
+  - `margin_north_daily` → **新写**适配方法 `EastmoneyAdapter.get_margin_trades`（`eastmoney.py`，东财 datacenter `RPTA_RZRQ_LSHJ`，单位元、T+1 发布），用例 `SyncMarginNorth`，挂 `margin` 日任务 16:30（端点 `margin`，探活键 `margin`）。
+  - `pool_flow` → 不打上游：`SyncPoolFlow` 按同交易日已落库的 `zt/zb/dt_pool` × `sector_member` × `sector_flow_daily.main_net` × `stock_flow.main_net` 聚合，挂 `pool-flow` 日任务 16:15（端点 `pool_flow`）。
+  - `overseas_kline` → 复用已有的 `SyncOverseasKline`（9 条指数 × 520 根，`(secid, us_date)` 幂等），这次只是把它**接进** `sync_runner`（`what="overseas"`）与 `overseas` 日任务 16:20（端点 `overseas`）。
+- **幂等**：`market_intraday` 按 `(trade_date, captured_at)`（`captured_at` 按分钟取整，同一分钟重跑撞同一主键）、`margin_north_daily` 按 `trade_date`、`overseas_kline` 按 `(secid, us_date)`，全是 `on_conflict_do_update`；`pool_flow` 照 `lhb` 的「按日先删后插」保证同日重跑不留残行。
+- **交易日守卫与痕迹**：调度器本身只在交易日跑日任务；数据没出来时 → 调度器 `_record_end` 落 `task_run`（失败为 `status=error` + `error` 文本），`SyncMarginNorth` 另把 `lag_trading_days`/`expected_trade_date` 写进结果，`SyncMarketIntraday` 把三池 gaps 写进 `payload.gaps`。新鲜度守卫侧：`overseas_kline` 此前**不在** `TABLE_SPECS` 里（守卫覆盖不到），本次补成 `US_DATE_TABLES`（日期列 `us_date`，`TableSpec.allowed_lag_days=1`）；`margin_north_daily` 也补 `allowed_lag_days=1`（T+1 发布本身慢一天，否则天天报 stale）。`pool_flow` 的修复方式从错配的 `sector-flow` 改为它自己的 `pool-flow`（可按日指定），`overseas_kline` 补 `overseas` 修复项。
+- **不吞取消**：三个用例的取数都 `except asyncio.CancelledError: raise`，单测逐个钉住。
+- **实测上游（2026-11-23 真实请求）**：`RPTA_RZRQ_LSHJ` 有 11-20 行（融资余额 2.1508 万亿 / 融券余额 289.34 亿，元）；北向确认**拿不到** —— `RPT_MUTUAL_DEAL_HISTORY` 里 `001/003`（沪/深股通）的 `NET_DEAL_AMT` 与 `QUOTA_BALANCE` 恒 null（净买入 2024-08 停发、额度上限取消），`DEAL_AMT` 有值但单位无法用项目内任何口径验证，`margin_stock_count` 不在报表内 → 三列按 NULL 落库并在 `fact.gap_fields` 说明，**没有硬造**。
+- **测试**：`backend/tests/test_daily_tables_sync.py` 12 条 —— 每张表「mock 一条 → 写一次 → 再跑一次行数不变」、非交易日/上游日期不对时 gap 不落库、部分失败时不写 0、三处 `CancelledError` 继续抛、`pool-flow` 交集为空时不写空行、`share_pct` 在板块资金流缺失时留空、以及「新任务确实挂在调度器 + 端点注册表上」。
+- 门禁：`pytest -q` → 1716 passed / 11 skipped；`ruff check app tests` → All checks passed；`alembic heads` → `20261210_sprint_pool (head)`（单头）；`check_docs.py` → 0 error / 0 warning。**无迁移**（四张表已在 `20261119_e4764879e186` 建好）。
+- 剩余风险 / 待决：①`pool_flow` 历史行（≤11-19）由已删除的 `scripts/import_from_longtou.py` 写入，口径无法追溯，新行与旧行可能不同口径且无法验证（本机无库、docker 未起）；②`share_pct`/`zt_main_net` 全仓无读路径，这张表的价值待确认；③`market_intraday` 无保留期清理（每 3 分钟一行 × 全历史）；④`margin_north_daily` 的北向两列永久为空，建议瘦身（见 roadmap #7）。

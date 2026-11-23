@@ -41,7 +41,9 @@ from app.system.domain.data_health import (
 #: 表名 -> 日期列类型。日期列必须带类型，SQLite / PostgreSQL 才会把参数和结果
 #: 都当日期处理（`column()` 默认 NullType 会把 date 直接丢给驱动）。
 _DATE_COLUMNS = {
-    spec.table: spec.date_column for spec in TABLE_SPECS if spec.date_column == "trade_date"
+    spec.table: spec.date_column
+    for spec in TABLE_SPECS
+    if spec.date_column in ("trade_date", "us_date")
 }
 
 

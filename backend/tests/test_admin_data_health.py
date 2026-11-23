@@ -398,5 +398,10 @@ def test_calendar_is_the_source_of_expected_trade_date():
     calendar = TradingCalendar(TRADING_DAYS)
     assert calendar.latest_on_or_before(NOW.date()) == EXPECTED_TRADE_DATE
     assert not calendar.is_trading_day(date(2026, 11, 21))
-    assert {spec.date_column for spec in TABLE_SPECS} == {"trade_date", "ingested_at"}
+    # 日期列只有三种：A 股交易日 trade_date、入库时间 ingested_at、外盘 us_date（item 115 接入）
+    assert {spec.date_column for spec in TABLE_SPECS} == {
+        "trade_date",
+        "ingested_at",
+        "us_date",
+    }
     assert len(TRADE_DATE_TABLES) == 19

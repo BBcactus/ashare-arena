@@ -28,6 +28,7 @@ from app.marketdata.domain.models import (
     Kline,
     LhbDetail,
     LhbSeat,
+    MarginNorthRow,
     MinuteBar,
     News,
     Quote,
@@ -155,6 +156,23 @@ def _ratio(value: Any) -> Decimal:
 def _int(value: Any) -> int | None:
     n = _num(value)
     return None if n is None else int(n)
+
+
+def _date_of(value: Any) -> date | None:
+    """datacenter 的日期字段：`2026-11-20 00:00:00` / `2026-11-20` 都能解析。"""
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(str(value).strip()[:10])
+    except ValueError:
+        return None
+
+
+def _sum_optional(left: Decimal | None, right: Decimal | None) -> Decimal | None:
+    """两项都有才算合计：缺一项就不编造总额（缺数据不当 0）。"""
+    if left is None or right is None:
+        return None
+    return left + right
 
 
 def _ranking_window(page: int, page_size: int) -> tuple[int, int, int]:
@@ -1186,6 +1204,53 @@ class EastmoneyAdapter:
         if not points:
             raise DataUnavailable(f"{sector_code} 无板块资金流历史")
         return points
+
+    # ------------------------------------------------------------- 两融北向
+    async def get_margin_trades(self, days: int = 5) -> list[MarginNorthRow]:
+        """融资融券历史汇总（datacenter `RPTA_RZRQ_LSHJ`，单位元，T+1 发布）。
+
+        只给两融三列：`RZYE` 融资余额、`RQYE` 融券余额、`RZRQYE` 两融余额（元）。
+        **北向不再补**：沪深股通净买入自 2024-08 起停发（`NET_DEAL_AMT` 恒 null），
+        额度余额随额度上限取消也恒 null，两融标的数不在本报表内 —— 这三列留 None，
+        由上层按 gap 口径说明，不写 0。
+        """
+        limit = max(1, min(int(days), 30))
+        payload = await self._get_json(
+            f"{self._datacenter}/api/data/v1/get",
+            {
+                "reportName": "RPTA_RZRQ_LSHJ",
+                "columns": "ALL",
+                "sortColumns": "DIM_DATE",
+                "sortTypes": "-1",
+                "pageNumber": "1",
+                "pageSize": str(limit),
+                "source": "WEB",
+                "client": "WEB",
+            },
+            endpoint="datacenter/RPTA_RZRQ_LSHJ",
+        )
+        result = (payload or {}).get("result")
+        rows = (result or {}).get("data") or []
+        if not rows:
+            raise DataUnavailable("东财两融汇总未返回数据")
+        out: list[MarginNorthRow] = []
+        for row in rows:
+            trade_date = _date_of(row.get("DIM_DATE"))
+            if trade_date is None:
+                continue
+            out.append(
+                MarginNorthRow(
+                    trade_date=trade_date,
+                    margin_balance=_dec(row.get("RZRQYE")) or _sum_optional(
+                        _dec(row.get("RZYE")), _dec(row.get("RQYE"))
+                    ),
+                    margin_finance=_dec(row.get("RZYE")),
+                    margin_securities=_dec(row.get("RQYE")),
+                )
+            )
+        if not out:
+            raise DataUnavailable("东财两融汇总日期列无法解析")
+        return sorted(out, key=lambda item: item.trade_date, reverse=True)
 
     # ----------------------------------------------------------------- 资讯
     async def get_news(self, topic: str | None, since: datetime) -> list[News]:

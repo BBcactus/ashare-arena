@@ -127,7 +127,13 @@ class GetDataHealth:
             status = classify_status(
                 rows=stat.rows,
                 latest=stat.latest,
-                lag_days=lag_days,
+                # 发布节奏本身造成的滞后不算缺口（如两融 T+1、外盘按美股交易日）：
+                # 展示的 lag_days 保持真实值，只有状态判定用扣掉合理滞后后的值。
+                lag_days=(
+                    None
+                    if lag_days is None
+                    else max(0, lag_days - spec.allowed_lag_days)
+                ),
                 is_trading_day=latest_is_trading_day,
                 check_dirty=check_dirty,
                 latest_rows=latest_rows.get(spec.table),

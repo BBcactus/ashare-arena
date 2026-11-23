@@ -59,6 +59,7 @@ from app.marketdata.application.collect_auction import CollectAuction
 from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SECONDS
 from app.marketdata.application.collect_news import CollectNews
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
+from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
 from app.marketdata.domain.snapshot import SCOPE_ACTIVE, SCOPE_POSITION, SCOPE_WATCH
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.quote_snapshot_repository import (
@@ -89,7 +90,7 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import is_continuous_trading, now_cn
 from app.strategy.api.routes import router as strategy_router
 from app.strategy.infrastructure.seed import seed_presets
 from app.system.api.admin_audit_routes import router as admin_audit_router
@@ -354,6 +355,31 @@ async def lifespan(app: FastAPI):
         scheduler.add_interval_job(
             "news-collect", settings.news_interval_seconds, _collect_news
         )
+
+    # 盘中情绪快照：连续竞价时段按表注释的「每 3 分钟一行」落 `market_intraday`。
+    # 三池盘中拿到的是「截至当前」的快照（is_final=false），这正是这张表的用途；
+    # 非连续竞价时段（含午休 / 收盘后 / 周末）直接跳过，不落重复的定格数据 ——
+    # 收盘后的最终版由 15:05 的 pools 任务写 zt_pool/zb_pool/dt_pool，不写这里。
+    async def _collect_intraday() -> dict:
+        moment = now_cn()
+        if not is_continuous_trading(moment):
+            return {"skipped": "outside_continuous_session"}
+        # `is_continuous_trading` 只看时刻，周六 10:00 也算「连续竞价」；周期任务不像日任务那样
+        # 有调度器的交易日守卫，所以这里自己查日历（今天的判定走离线休市表，不额外打网络）。
+        calendar = await marketdata.calendar.get_calendar()
+        if not calendar.is_trading_day(moment.date(), today=moment.date()):
+            return {"skipped": "not_trading_day"}
+        async with session_scope() as session:
+            return (
+                await SyncMarketIntraday(
+                    marketdata.source_zt_pool,
+                    marketdata.source_zb_pool,
+                    marketdata.source_dt_pool,
+                    SqlSyncRepository(session),
+                ).execute(captured_at=moment)
+            ).to_dict()
+
+    scheduler.add_interval_job("intraday-snapshot", 180.0, _collect_intraday)
 
     # 集合竞价每日快照：09:25 定开盘价后抓一次全市场（09:30 后混入连续竞价）
     async def _collect_auction() -> dict:
