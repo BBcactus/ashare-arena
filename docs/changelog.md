@@ -12,6 +12,16 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：列表分页信封收敛（items/count/total 一处定义，dragon-tiger 不再自相矛盾）（2026-11-24，item 142）
+
+- 为什么改：item 139 的合并 worker 实测 `GET /api/v1/market/dragon-tiger?trade_date=2026-11-23` 返回 `count=68`、`fact.rows` 68 条，但同一条响应里 `fact.items=[]`、`pagination.total=0`。agent 的 MCP 工具只看 `items` / `total`，会得到「有 68 条数据，但列表是空的、总数是 0」——轻则答错，重则以为当天没人上榜。根因不是数据，是**信封键名对不上**：`GetDragonTiger` 返回的列表键是 `rows`，路由却写 `page_fact(key="items")`，而 `page_fact` 用 `fact.get(key) or []` 取列表，缺失键被当成空列表，原数据键原样留在响应里 → 两个互相矛盾的视图并存。
+- 口径（先定后改，一处定义）：`fact.items[]` 是**唯一规范列表键**（agent/MCP 契约）；`fact.count` 统一为**总条数**且恒等于 `pagination.total`；旧键 `stocks`/`rows`/`sectors`/`boards`/`news` 保留为**同页别名**（前端在用，值与当页 `items` 相同，不删）。本页条数一律看 `len(items)`——此前前端拿 `count` 当总数（涨停池「共 X 只」、sector-flow「X 个行业」、龙虎榜「共 X 只」）恰好与 `count=len(当前列表)` 在单页时重合，翻页就露馅。
+- 修法：`backend/app/shared/kernel/pagination.py` 收敛成唯一实现。`page_fact(fact, *, key, page, page_size, aliases=("items",), count_key="count")`：**列表键缺失或为 None 直接抛 `ValueError`**（不再静默空页，错误信息点明「键名对不上会让 items 恒空、pagination.total 恒 0」），写出 `fact[key]`、每个别名、`pagination`，并把 `count` 覆盖成总条数；`attach_pagination(..., count_key="count")` 同样同步 `count`。端点只调用它，不再各写各的。
+- 端点侧：`marketdata/api/routes.py` 的 `/dragon-tiger` 改 `key="rows"`，并把默认 `page_size` 提到 `MAX_PAGE_SIZE=200`——MCP `dragon_tiger_get` 没有分页参数，默认 50 会让 agent 只看到 68 条里的 50 条且无法翻页。`GetNews`（`application/board_history.py`）改用 `paginate()`：`items`/`news` 同页、`count` 从「本页条数」改为「去重后总条数」，扁平 `page/page_size/total/total_pages` 作为旧字段保留（`NewsPage` 仍在读）。`/limit-up-pool`、`/limit-down-pool`、`/broken-board-pool`（别名 `stocks`）、`/sector-flow`（`sectors`）、`/sector-board`（`boards`）、`/auction-board`（`rows`，顺带补上此前缺失的 `count`）、`/ranking` 走同一函数自动收敛。
+- 兼容影响：前端零改动即可继续工作（读 `rows`/`stocks`/`news`）；唯一行为变化是 `count` 从「本页条数」变「总条数」，而前端原本就把它当总数用（`StockTable`/`SectorFlow`/`AuctionBoard` 的 `count` 传的就是**全量长度**），所以显示不变、语义变对。MCP 侧 `dragon_tiger_get` 现在能一次看到全部 68 条；`limit_up_pool_get`（147 只只能看到 50 只）属同一类隐患，但要不要给该工具加分页参数是契约取舍，留给后续切片，见报告。
+- 测试：`backend/tests/test_pagination.py` 新增 7 条单测（别名与 `items` 同页、`count==total`、空结果真为空、缺键/None 抛错）；新建 `backend/tests/test_pagination_envelope.py` 打真实 DB 的 6 条路由级用例（dragon-tiger 默认 68 条、dragon-tiger 第 2 页 18 条、limit-up-pool、broken-board-pool、auction-board、news），统一断言 `len(items)==len(别名)==当页应有条数` 且 `count==pagination.total`。
+- 验证：真库进程内 ASGI 打 `/market/dragon-tiger?trade_date=2026-11-23` → `count=68, rows=68, items=68, pagination.total=68`（修前 `items=0, total=0`）；涨停池 `count=147/items=50(第 1 页)/total=147`；炸板池 `24/24/24`；板块资金流 `496/5/496`；竞价全表 `5523/100/5523`。`pytest tests/test_pagination.py tests/test_pagination_envelope.py` 18 passed；全套 pytest / ruff / alembic heads / check_docs / tsc + build 见交付记录，无迁移。
+
 ### ✅ 已落地：后端数据口径修复（S2 缺数填 0 / S3 混日拼行 / S4 UTC 时刻 / M1 龙虎榜 500 / M4 溢价混单位）（2026-11-23）
 
 - 为什么改：`docs/data-audit-2026-11-23.md` 里五条「用户能看到但数字是错的」，都属于**口径**问题而不是采集问题——数据其实在库里，只是读出来的形状骗人。owner 要求「数字归工具」这一层先把话说清楚：缺数据就报 gap，不同交易日不许拼，时刻统一北京时间，单位一次定死。

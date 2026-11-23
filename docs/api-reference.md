@@ -24,6 +24,31 @@ code_anchor: [backend/app]
   注意：agent/competition/identity 的部分接口仍直出 `dt.isoformat()`（`+00:00`），未完全统一，清单见 `docs/consistency-audit-2026-11-23.md` D1；前端 `lib/time.ts` 两种都能解析。
 - 实时类：唤醒走 SSE（`/agent/events/stream`），其余前端按需短轮询（`frontend-pages.md`）。
 
+### 列表分页信封（唯一口径）
+
+所有「列表 + 分页」的读接口在 `data.fact` 里用同一套字段，实现只有一份：
+`backend/app/shared/kernel/pagination.py` 的 `page_fact`（全量列表切页）与
+`attach_pagination`（上游已分页，只补元数据）。端点不要再各写各的。
+
+| 字段 | 含义 |
+|---|---|
+| `fact.items[]` | **当前页数据**，唯一规范列表键；agent 的 MCP 工具只读它 |
+| `fact.pagination` | `{page, page_size, total, total_pages}`；`total` 是**总条数**（筛选/去重后） |
+| `fact.count` | **总条数**，恒等于 `pagination.total`；本页条数看 `len(items)`，不要用 `count` |
+| 旧列表键（`stocks` / `rows` / `sectors` / `boards` / `news`） | 兼容别名，值与当页 `items` 完全相同；前端已在用，保留不删 |
+
+- `page` 越界收敛到最后一页（空结果收敛到第 1 页）；`page_size` 1–200。
+- **真正的空结果**：`items=[]` 且 `total=0`，三者自洽；拿不到数据走 `data.gap`，不用空列表冒充。
+- `page_fact` 对缺失的列表键**直接抛错**（500，开发期就该看见）：2026-12 龙虎榜曾因用例返回
+  `rows`、路由按 `items` 取键，把缺失键当空列表，响应 `items=[]`/`total=0` 而同一条响应
+  `rows` 有 68 条；agent 读 `items`/`total` 会以为当天没人上榜。
+- 例外：`/market/dragon-tiger` 默认 `page_size=200`（MCP `dragon_tiger_get` 没有分页参数，
+  默认 50 会让 agent 只看到半张榜）；响应里 `rows`（前端）与 `items`（agent）同为当页。
+- 覆盖端点：`/market` 的 `limit-up-pool` / `limit-down-pool` / `broken-board-pool` /
+  `dragon-tiger` / `sector-flow`（别名 `sectors`）/ `sector-board`（别名 `boards`）/
+  `auction-board`（别名 `rows`）/ `ranking` / `news`（别名 `news`），
+  以及 admin / agent 列表接口（`/admin/agents`、`/admin/audit`、feed、history）。
+
 ## 端点清单
 
 > **日期参数双名兼容**：`/market/**` 与 `/analysis/**` 的日期查询参数**同时接受** `trade_date`（规范名，推荐）与 `date`（历史别名）。
@@ -162,14 +187,14 @@ code_anchor: [backend/app]
 | GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m；盘后读库） |
 | GET | `/market/minute/{code}?date=` | 个股分时（`date` 省略=当日走实时 1 分钟线；历史日读 `kline_minute`，库空实时补取；返回 `bars[]` + `prev_close` 昨收基准） |
 | GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ 涨停身份 + 龙虎榜身份 |
-| GET | `/market/limit-up-pool?date=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值 |
+| GET | `/market/limit-up-pool?date=&page=&page_size=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日涨停总家数 |
 | GET | `/market/limit-up-ladder?date=` | 连板天梯（按 board_count 聚合，含 max_days） |
 | GET | `/market/limit-up/dates?limit=90` | 可用交易日（倒序，最新在前；取 `emotion_daily.trade_date`，给涨停页日期切换器） |
-| GET | `/market/broken-board-pool?date=` | 炸板池（炸板次数/首次封板时间） |
-| GET | `/market/limit-down-pool?date=` | 跌停池（含连续跌停天数） |
+| GET | `/market/broken-board-pool?date=&page=&page_size=` | 炸板池（炸板次数/首次封板时间）。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日炸板总家数 |
+| GET | `/market/limit-down-pool?date=&page=&page_size=` | 跌停池（含连续跌停天数）。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日跌停总家数 |
 | GET | `/market/sprint-pool` | 强势股池（涨幅 ≥7%，**不可回查历史**） |
 | GET | `/market/zt-reasons?date=` | 涨停原因（同花顺涨停揭秘，reason 整串 + tags 拆分 + 首封/几天几板） |
-| GET | `/market/dragon-tiger?date=` | 龙虎榜榜单（16:00 后才算定格：先读本地 `lhb_record` + `lhb_seat`，库内没有该日数据再回落东财 datacenter）。同一只票多个上榜原因按 code 去重保留 \|净买入\| 最大的一条；`buy_inst`/`sell_inst` 是该条榜单**买/卖五席中机构专用（`seat_type=inst`）的席位名称**（按名去重、保持名次顺序），空数组表示该侧五席没有机构专用席位（游资/营业部不算），不是席位没采集——完整五席看 `/market/dragon-tiger/detail`；实时源（16:00 前）列表接口不带席位，此时两字段为空数组，`fact.gap_fields` 会说明 |
+| GET | `/market/dragon-tiger?date=&page=&page_size=` | 龙虎榜榜单（16:00 后才算定格：先读本地 `lhb_record` + `lhb_seat`，库内没有该日数据再回落东财 datacenter）。分页信封：`fact.rows`（前端读）与 `fact.items`（agent 读）同为当页，`fact.count`/`pagination.total` 是当日上榜总家数，默认 `page_size=200`（MCP 无分页参数，一次取全）。同一只票多个上榜原因按 code 去重保留 \|净买入\| 最大的一条；`buy_inst`/`sell_inst` 是该条榜单**买/卖五席中机构专用（`seat_type=inst`）的席位名称**（按名去重、保持名次顺序），空数组表示该侧五席没有机构专用席位（游资/营业部不算），不是席位没采集——完整五席看 `/market/dragon-tiger/detail`；实时源（16:00 前）列表接口不带席位，此时两字段为空数组，`fact.gap_fields` 会说明 |
 | GET | `/market/dragon-tiger/detail?date=` | 龙虎榜买入/卖出各五席位 + 机构/北向分类 |
 | GET | `/market/lhb/detail?date=` | 同上（龙虎榜页别名），每条记录带派生列：机构/北向/游资/普通净额、净占比、买一卖一（含游资别名）、`trade_id`/`is_primary` |
 | GET | `/market/lhb/dates?limit=12` | 日期条：最近 N 个榜单日的净买额/机构净额/上榜家数/资金状态 |
@@ -181,12 +206,12 @@ code_anchor: [backend/app]
 | GET | `/market/sector/{sector_code}/profile?days=` | 板块详情（本地库）：概况 + 近 N 日占比/资金曲线 + 成分股。头部 `change_pct`/`main_net` 与 `trade_date` 同日，缺资金流时是 `null` + `flow_missing`/`flow_trade_date` |
 | GET | `/market/sector/{sector_code}/members` | 板块成分股（`BK0475` 这类板块代码） |
 | GET | `/market/sector/{sector_code}/flow-history?days=90` | 板块主力净流入历史（日线） |
-| GET | `/market/ranking?sort=&direction=&page=&page_size=` | 全市场个股排行（涨跌幅/成交额/换手率），**服务端分页**，`pagination.total` 为 A 股总数（约 5900）；`count=` 为兼容旧参数 |
-| GET | `/market/auction-board?page=&page_size=&order=&filter=&q=` | 集合竞价全表（竞价额/竞价涨幅排序，涨停/高开筛选，代码/名称/拼音首字母搜索），服务端分页；数据源为 `auction-snapshot` 每日 09:25–09:31 采集的 `auction_daily` |
+| GET | `/market/ranking?sort=&direction=&page=&page_size=` | 全市场个股排行（涨跌幅/成交额/换手率），**服务端分页**，`items` 为当页，`pagination.total` 为 A 股总数（约 5900），`count` 与 `pagination.total` 相等 |
+| GET | `/market/auction-board?page=&page_size=&order=&filter=&q=` | 集合竞价全表（竞价额/竞价涨幅排序，涨停/高开筛选，代码/名称/拼音首字母搜索），服务端分页；数据源为 `auction-snapshot` 每日 09:25–09:31 采集的 `auction_daily`。分页信封：`fact.rows` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是全表只数 |
 | GET | `/market/search?q=&limit=&kind=` | 个股 + 板块模糊搜索（代码/名称/全拼/首字母，精确代码优先；limit 1–50） |
 | GET | `/market/index-snapshot` | 6 个 A 股指数最新点位 + 10 个外盘（盘中缺当日时按指数补实时；外盘缺失 `unavailable=true`，不换标的）。每个 index 带 `as_of`（真实数据日）与 `stale`（最新一根不是今天时为 true，前端标「截至 MM-DD」）——顶层 `trade_date` 是交易日，不代表点位属于当天 |
 | GET | `/market/overseas?symbols=&count=` | 外盘指数**日线/收盘级**（只读库 `overseas_kline`，16:20 同步；请求路径不打上游）。`symbols` 逗号分隔，认 `100.NDX` / `HSI` / `IXIC` / `道指` 等，缺省=全部已配置 10 个；`count` 1–60，默认 1。每标的 `symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source`；**`pct_chg` 是 ratio**（0.0203 = +2.03%，由 close/prev_close 现算，不信库里 `change_pct` 的混口径）。库里没有的标的字段全 `null` + `fact.gaps` 说明（HTTP 仍 200）；`is_final=false` 是该交易日未收盘（值截至 `as_of` 的采集时刻）；`stale=true` 是同步落后于预期交易日 |
-| GET | `/market/news?q=&source=&topic=&days=&date=&page=&page_size=` | 资讯（本地 `news` 表；`news-collect` 每 20 分钟并发采财联社 / 华尔街见闻 / 同花顺三源；`limit` 1–100；不传 `source` 时按标题同题去重（主源 `cls > wscn > ths`），传 `source` 时只回该源且不归并；`topic` 按 `topics.sectors[].name` 过滤，与其它条件 AND） |
+| GET | `/market/news?q=&source=&topic=&days=&date=&page=&page_size=` | 资讯（本地 `news` 表；`news-collect` 每 20 分钟并发采财联社 / 华尔街见闻 / 同花顺三源；`limit` 1–100；不传 `source` 时按标题同题去重（主源 `cls > wscn > ths`），传 `source` 时只回该源且不归并；`topic` 按 `topics.sectors[].name` 过滤，与其它条件 AND）。分页信封：`fact.news` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是去重后的总条数（`count` 曾是本页条数，已按统一口径改正），扁平 `page/page_size/total/total_pages` 为兼容旧前端的同值字段 |
 | GET | `/market/news/stats?q=&source=&days=&date=` | 资讯原始统计（不去重）：`total` / `by_source` / `by_day` / `by_topic`（题材计数 Top15）。`source` 只收窄题材榜（切媒体时题材分布跟着变）；`total` / `by_source` / `by_day` 始终全量口径，不因 `source` 归零 |
 | GET | `/market/quotes?codes=600000,000001` | 批量行情（自选表补价用，≤50 只；拿不到的进 `missing`，不当 0） |
 

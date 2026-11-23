@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.marketdata.infrastructure.eastmoney import _ranking_window
-from app.shared.kernel.pagination import attach_pagination, paginate
+from app.shared.kernel.pagination import (
+    attach_pagination,
+    page_fact,
+    paginate,
+)
 
 
 def test_paginate_clamps_page_before_slicing():
@@ -44,3 +50,83 @@ def test_ranking_window_math():
     assert _ranking_window(6, 20) == (2, 0, 20)
     assert _ranking_window(6, 30) == (2, 50, 30)  # 跨两块
     assert _ranking_window(1, 100) == (1, 0, 100)
+
+
+def test_attach_pagination_syncs_count_to_total():
+    """同一响应里 `count` 不许是本页条数、`total` 是总条数（item 142 的口径）。"""
+    merged = attach_pagination(
+        {"items": [{"code": "600000"}], "count": 1},
+        key="items",
+        page=2,
+        page_size=50,
+        total=147,
+    )
+    assert merged["count"] == merged["pagination"]["total"] == 147
+    assert len(merged["items"]) == 1  # 本页条数看 len(items)，不是 count
+
+
+def test_page_fact_rows_alias_fills_items_and_total():
+    """dragon-tiger 回归：用例给 `rows`，信封必须把它同时填进 `items` 且 total 是总条数。
+
+    修前路由按 `items` 取键，`page_fact` 把缺失的键当空列表 → `items=[]`、`total=0`，
+    而同一条响应的 `rows` 有 68 条。
+    """
+    fact = {
+        "trade_date": "2026-11-23",
+        "count": 68,
+        "rows": [{"code": f"{i:06d}"} for i in range(68)],
+    }
+    merged = page_fact(fact, key="rows", page=1, page_size=50)
+    assert len(merged["items"]) == len(merged["rows"]) == 50
+    assert merged["count"] == merged["pagination"]["total"] == 68
+    assert merged["pagination"]["total_pages"] == 2
+    assert merged["trade_date"] == "2026-11-23"  # 其它字段原样保留
+
+    second = page_fact(fact, key="rows", page=2, page_size=50)
+    assert len(second["items"]) == len(second["rows"]) == 18
+    assert second["pagination"]["page"] == 2
+
+
+def test_page_fact_single_page_envelope_is_self_consistent():
+    """一页装得下时 items/rows/count/total 四个数必须相等（验收口径）。"""
+    fact = {"count": 68, "rows": [{"code": f"{i:06d}"} for i in range(68)]}
+    merged = page_fact(fact, key="rows", page=1, page_size=200)
+    assert (
+        len(merged["items"])
+        == len(merged["rows"])
+        == merged["count"]
+        == merged["pagination"]["total"]
+        == 68
+    )
+
+
+def test_page_fact_stocks_keeps_legacy_key_as_page_alias():
+    """涨停池的旧键 `stocks` 与本页 `items` 同值，前端不用改。"""
+    fact = {
+        "count": 3,
+        "stocks": [{"code": "600000"}, {"code": "600001"}, {"code": "600002"}],
+    }
+    merged = page_fact(fact, key="stocks", page=1, page_size=2)
+    assert merged["items"] == merged["stocks"]
+    assert len(merged["stocks"]) == 2
+    assert merged["count"] == merged["pagination"]["total"] == 3
+
+
+def test_page_fact_empty_list_is_really_empty():
+    """真的没有数据：items/rows 空、total=0 自洽（不是信封错位）。"""
+    merged = page_fact({"count": 0, "rows": []}, key="rows", page=3, page_size=50)
+    assert merged["items"] == merged["rows"] == []
+    assert merged["count"] == merged["pagination"]["total"] == 0
+    assert merged["pagination"]["page"] == 1  # 空结果收敛到第 1 页
+
+
+def test_page_fact_missing_key_raises():
+    """键名写错必须炸掉，不能再静默返回「空列表 + total=0」这种自相矛盾的信封。"""
+    with pytest.raises(ValueError, match="items"):
+        page_fact({"count": 68, "rows": [{"code": "600000"}]}, key="items")
+
+
+def test_page_fact_none_list_raises():
+    """`rows=None` 是「没拿到」，不是「空列表」；缺数据应在用例层返回 gap。"""
+    with pytest.raises(ValueError, match="None"):
+        page_fact({"rows": None}, key="rows")
