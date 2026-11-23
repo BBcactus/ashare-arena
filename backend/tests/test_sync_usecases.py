@@ -88,7 +88,7 @@ async def test_sector_flow_history_skips_boards_already_current():
         latest={"BK0475": date(2026, 11, 20), "BK0816": date(2026, 11, 19)},
     )
     port = _SnapPort(flow=[_point(date(2026, 11, 20))])
-    result = await SyncSectorFlowHistory(port, repo).execute()
+    result = await SyncSectorFlowHistory(port, repo).execute(trade_date=date(2026, 11, 20))
     assert result.fact["skipped"] == 1
     assert list(repo.flows) == ["BK0816"]
 
@@ -100,8 +100,38 @@ async def test_sector_flow_history_all_current_makes_no_requests():
         latest={"BK0475": date(2026, 11, 20)},
     )
     port = _SnapPort(flow=[_point(date(2026, 11, 20))])
-    result = await SyncSectorFlowHistory(port, repo).execute()
+    result = await SyncSectorFlowHistory(port, repo).execute(trade_date=date(2026, 11, 20))
     assert result.fact["rows"] == 0
+    assert result.fact["skipped"] == 1
+    assert repo.flows == {}
+
+
+@pytest.mark.asyncio
+async def test_sector_flow_history_is_stale_against_target_date_not_local_max():
+    """全库停在 11-20 时，11-23 必须重新采集——本地最大日期不能当「已最新」的基准。
+
+    回归的是 2026-11-23 线上现象：所有板块本地最新都停在 11-20，旧逻辑取
+    `max(latest)` 得到 11-20，把 1050 个板块全判成「已回填到最新」永久跳过，
+    任务每天记 ok、页面永远 11-20。
+    """
+    repo = _Repo(
+        ["BK0475", "BK0816"],
+        latest={"BK0475": date(2026, 11, 20), "BK0816": date(2026, 11, 20)},
+    )
+    port = _SnapPort(flow=[_point(date(2026, 11, 20)), _point(date(2026, 11, 23))])
+    result = await SyncSectorFlowHistory(port, repo).execute(trade_date=date(2026, 11, 23))
+    assert result.fact["skipped"] == 0
+    assert result.fact["trade_date"] == "2026-11-23"
+    assert sorted(repo.flows) == ["BK0475", "BK0816"]
+
+
+@pytest.mark.asyncio
+async def test_sector_flow_history_weekend_target_falls_back_to_friday():
+    """周末手动触发不发请求：目标交易日回退到周五，本地已到周五即全部跳过。"""
+    repo = _Repo(["BK0475"], latest={"BK0475": date(2026, 11, 20)})
+    port = _SnapPort(flow=[_point(date(2026, 11, 20))])
+    result = await SyncSectorFlowHistory(port, repo).execute(trade_date=date(2026, 11, 21))
+    assert result.fact["trade_date"] == "2026-11-20"
     assert result.fact["skipped"] == 1
     assert repo.flows == {}
 
