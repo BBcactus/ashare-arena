@@ -69,7 +69,7 @@ code_anchor: [frontend/src/lib/format.ts, frontend/src/pages/IndexDetailPage.tsx
 | 指数详情 `/market/index/:key` | `/market/index/{key}/kline?count=250` + `/market/index-snapshot` | bars[].trade_date/close；quote.as_of | 区间止于 11-20，标题写「行情 db · 15:00」无日期 | `(pct*100).toFixed(2)%` 正确 | 无 | 只有时分，无日期 | ❌ S1 |
 | 个股详情 `/market/stock/:code` | `/market/profile|quote|depth|kline|minute/` | quote.as_of；kline bars；分钟 bar_time | 行情 16:11（实时源）；日线止于 11-20；分时有 11-23 | `formatRatioPct` 正确 | 非池子股票分钟缺→空图，无提示 | 行情有 `formatTime`；日线无「今日缺」提示 | ⚠️ M2 + S4（封板时间） |
 | 涨停页 `/market/limit-up` | `/market/limit-up-ladder`、`/market/emotion`、`/market/broken-board-pool`、`/market/limit-down-pool`、`/market/sprint-pool`、`/market/limit-up/dates` | first_limit_time、is_final、trade_date | 11-23（`is_final:true`）；冲刺池 `is_final:false` | ratio 正确 | 无 | 日期有；封板时间 UTC | ❌ S4 / M6 |
-| 候选池 `/market/candidates` | `/analysis/candidates` | rank/score/seal_pct/turnover/first_seal | 11-23，117 只 | `seal_pct 4.19`、`turnover 0.92` 已是百分数，前端 `formatPercent` 正确 | 无 | 显示 trade_date | ✅ |
+| 候选池 `/market/candidates` | `/analysis/candidates` | rank/score/seal_pct/turnover/first_seal | 11-23，117 只 | `seal_pct 4.19`、`turnover 0.92` 已是百分数，前端 `formatPercent` 正确 | 无 | 显示 trade_date | ✅（**2026-12-11 已改 ratio**，见 §五「单位口径变更」） |
 | 龙虎榜 `/market/dragon-tiger` | `/market/lhb/detail`、`/lhb/dates`、`/lhb/seats`、`/lhb/profiles` | trade_date/count/stocks | 无 11-23 数据，页面 gap 文案「本地库没有 2026-11-23 的龙虎榜（16:00 后 sync_marketdata --what lhb）」 | 金额字符串原样 | 空态 + gap 正确 | 显示 trade_date | ✅（数据缺 M7） |
 | 板块页 `/market/sectors` | `/market/sector-board`、`/market/sector-flow`、`/market/sector-water`、`/market/sector-pool`、`/market/sector/{code}/profile` | trade_date、change_pct、main_net、share | 板块榜标 11-23 但涨跌/资金是 11-20；资金池 11-20；水位 11-23（资金字段 null） | share ratio 正确；main_net 元 | 资金流 0；水位资金 null 显示 `-` | 有 trade_date，但没有「资金是哪天」的标注 | ❌ S2/S3 |
 | 竞价页 `/market/auction` | `/market/auction-board` | trade_date、summary.avg_pct/up_ratio | 11-20（今日 0 行） | `avg_pct` ratio → `formatRatioPct` 正确；`up_ratio*100` + `formatPercent` 正确 | 无 | 显示 trade_date + 「09:25 撮合快照」 | ⚠️ M3（数据缺，页面诚实） |
@@ -365,7 +365,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "X-Arena-Agent: 4" \
 
 这些查过、确认没问题，列出来免得下次重复查：
 
-- **候选池**：`/analysis/candidates` 11-23、117 只；`score "87.00"`、`seal_pct "4.19"`、`turnover "0.92"` 是百分数，`frontend/src/pages/CandidatesPage.tsx:152,358` 用 `formatPercent` → 4.19% / 0.92%，正确；`score` 的 9 个维度权重加总 100。
+- **候选池**：`/analysis/candidates` 11-23、117 只；`score "87.00"`、`seal_pct "4.19"`、`turnover "0.92"` 是百分数，`frontend/src/pages/CandidatesPage.tsx:152,358` 用 `formatPercent` → 4.19% / 0.92%，正确；`score` 的 9 个维度权重加总 100。**（2026-12-11 起 `seal_pct`/`turnover` 改为 ratio，`CandidatesPage.tsx` 已改 `formatRatioPct`——本节是 11-23 的现场记录，保留原文以便对照，现行口径见 `docs/standards/api-contract.md` §5.1 与本文 §五。）**
 - **大赛 / 排行榜**：`/contests` 状态由 `phase()` 推导（id 1 → running，id 2 → applying），列表与详情一致；`return_pct` 是 ratio（`-0.000220`），`frontend/src/components/arena/leaderboard-table.tsx:74 formatRatioPct` → `-0.02%`；`equity 99977.99 = cash 98907.99 + market_value 1070.00` 对得上。
 - **战绩榜**：`/agent-records` 是 ratio（`win_rate "0.6667"` → 66.7%），`bust_rate` 的 `Number(...)===1` 判定兼容 0/1；当前 `agent_record` 0 行，空列表正确。
 - **我的**：`/my/overview` 的 `total_pnl_pct` 是百分数（`-0.5`），`frontend/src/pages/MePage.tsx` 用 `toFixed(2)%` → `-0.50%`，单位一致。
@@ -387,3 +387,17 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "X-Arena-Agent: 4" \
 - 开发库：PostgreSQL `127.0.0.1:5432/ashare_arena`；worktree 没有 `.venv`，查库用 `D:/projects/ashare-arena/backend/.venv/Scripts/python.exe`，`DATABASE_URL` 在 `D:/projects/ashare-arena/backend/.env`。
 - 身份：`/my/*` 需要用户 JWT；`/portfolio/*` 需要 `X-Arena-Agent`（用户选中的 agent）。用户 `awu` 名下 agent 3（awu-alpha，账户 9/17）与 agent 4（awu-beta，账户 26）。
 - `zt_pool`/`zb_pool`/`dt_pool`/`lhb_record` 是真实表名；`limit_up_pool` 之类不存在，别按猜测的表名查。
+
+## 五、单位口径变更（2026-12-11，item 103）
+
+本文是 **2026-11-23 的现场记录**，保留原文以便对照。此后单位口径统一过一轮，阅读时以本节为准：
+
+| 字段 | 11-23 记录 | 现在 | 影响本文 |
+|---|---|---|---|
+| `candidates.seal_pct` / `candidates.turnover` | 百分数原值（`4.19` = 4.19%） | **ratio**（`0.0419` = 4.19%） | §二「候选池」行、§四「候选池」条的「`formatPercent` 正确」已作废 |
+| `/market/index-snapshot` 的 `indexes[].change_pct` / `overseas[].change_pct` | 百分数原值 | **ratio** | §二「行情首页」「指数详情」行的「两套单位」描述已作废 |
+| `/market/search` 的 `indexes[]` / `overseas[]` | 百分数原值（与 `stocks[]` 不一致） | **ratio**（全响应一致） | §四「搜索」条 |
+| `sector_flow_daily.main_pct` 在 `SectorFlow.level` 里的键名 | `main_pct` | **`net_inflow_pct`**（与东财实时产线对齐） | §二「行情首页」「板块页」行的「板块资金流全 0」 |
+| `emotion_daily.premium_avg` 历史行 | 百分数（读时 `/100` 兼容） | **ratio**（`normalize_pct_columns.py` 可幂等回填） | §四「情绪指标」条 |
+
+现行口径与门禁见 `docs/standards/api-contract.md` §5，逐条处置见 `docs/consistency-audit-2026-11-23.md` §13。

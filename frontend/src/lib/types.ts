@@ -135,6 +135,7 @@ export interface IndexSnapshotItem {
   name: string;
   price: number | null;
   change: number | null;
+  /** 涨跌幅，ratio（0.0467 = 4.67%），展示走 `formatRatioPct`。 */
   change_pct: number | null;
   as_of: string | null;
   source: string | null;
@@ -146,6 +147,7 @@ export interface IndexSnapshotItem {
 export interface OverseasItem {
   name: string;
   price: number | null;
+  /** 涨跌幅，ratio（0.0467 = 4.67%），展示走 `formatRatioPct`。 */
   change_pct: number | null;
   us_date: string | null;
   source: string | null;
@@ -263,7 +265,7 @@ export interface DragonTigerFact {
   notes: string[];
 }
 
-/** 板块资金流水位（net_inflow_pct 已是百分数，1.42 = 1.42%）。 */
+/** 板块资金流水位（net_inflow_pct 是 ratio，0.0142 = 1.42%）。 */
 export interface SectorFlowLevel {
   net_inflow_pct?: string;
   [key: string]: unknown;
@@ -918,11 +920,11 @@ export interface Candidate {
   board_count: number | null;
   sector: string | null;
   sector_zt: number | null;
-  /** 封单比，百分数（5.0 = 5%）。 */
+  /** 封单比，ratio（0.05 = 5%），展示走 `formatRatioPct(v, 2, false)`。 */
   seal_pct: string | number | null;
   seal_amount: string | number | null;
   break_count: number | null;
-  /** 换手率，百分数。 */
+  /** 换手率，ratio（0.10 = 10%），展示走 `formatRatioPct(v, 2, false)`。 */
   turnover: string | number | null;
   float_cap: string | number | null;
   /** 首次封板时间，后端已格式化成 "HH:MM:SS"。 */

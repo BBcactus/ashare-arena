@@ -1,9 +1,10 @@
 """analysis 域持久化模型：龙头候选池 `candidates`（`docs/data-model.md` §8）。
 
 派生表：每个交易日由涨停池打分一次性生成，覆盖式写入（先 delete 当日再重插），
-因此不累积脏数据，可随时重算。数值口径：``seal_pct`` / ``turnover`` 存**百分数**
-（5.0 = 5%），与 `zt_pool` 里的小数 ratio 不同——表里存什么就直观显示什么，
-换算只在打分入口做一次。
+因此不累积脏数据，可随时重算。数值口径：``seal_pct`` / ``turnover`` 存**ratio**
+（0.05 = 5%），与 `zt_pool` 的 ``seal_ratio`` / ``turnover_pct`` 同口径
+（`docs/standards/api-contract.md` §5.1）。列名带 ``_pct`` 是历史包袱，
+20261211_candidates_ratio 迁移后语义已统一为小数，打分卡在出口处 ÷100 落库。
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
-from app.shared.infra.columns import AMOUNT, TEXT, TZ
+from app.shared.infra.columns import AMOUNT, RATIO, TEXT, TZ
 from app.shared.infra.db import Base
 
 ROLE_SQL = "'真龙','空间板','卡位','跟风','补涨','伪龙头','观察'"
@@ -38,10 +39,10 @@ class CandidateRow(Base):
     board_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
     sector: Mapped[str | None] = mapped_column(TEXT)
     sector_zt: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
-    seal_pct: Mapped[float | None] = mapped_column(Numeric(9, 2))
+    seal_pct: Mapped[float | None] = mapped_column(RATIO)
     seal_amount: Mapped[float | None] = mapped_column(AMOUNT)
     break_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
-    turnover: Mapped[float | None] = mapped_column(Numeric(9, 2))
+    turnover: Mapped[float | None] = mapped_column(RATIO)
     float_cap: Mapped[float | None] = mapped_column(AMOUNT)
     first_seal: Mapped[time | None] = mapped_column(Time)
     uniboard: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))

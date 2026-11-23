@@ -40,7 +40,7 @@ export function IndexDetailPage() {
   const stats = summarize(bars);
   const latest = quote?.price ?? (bars.length ? toNumber(bars[bars.length - 1].close) : null);
   const pct = quote?.change_pct !== null && quote?.change_pct !== undefined
-    ? quote.change_pct / 100
+    ? quote.change_pct
     : stats?.pct ?? null;
 
   if (!meta) {

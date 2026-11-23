@@ -24,8 +24,7 @@ function AsOfBadge({ item }: { item: IndexSnapshotItem }) {
 function IndexCard({ item, hint }: { item: IndexSnapshotItem; hint?: string }) {
   const close = item.price;
   const change = item.change;
-  const changePct =
-    item.change_pct !== null ? item.change_pct / 100 : null;
+  const changePct = item.change_pct;
 
   return (
     <Card className="transition-colors hover:border-primary/50">

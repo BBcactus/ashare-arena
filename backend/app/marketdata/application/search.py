@@ -162,10 +162,12 @@ class GetIndexSnapshot:
                 else None
             )
             change = price - previous_close if price is not None and previous_close else None
+            # 单位统一为 ratio（0.05 = 5%），与 /market/search 的 stocks[]/sectors[] 同口径
+            # （`docs/standards/api-contract.md` §5.1；审计 C5）。
             change_pct = (
-                float(last["change_pct"]) * 100
+                float(last["change_pct"])
                 if last.get("change_pct") is not None
-                else (change / previous_close * 100 if change and previous_close else None)
+                else (change / previous_close if change and previous_close else None)
             )
             indexes.append(
                 {
@@ -173,7 +175,7 @@ class GetIndexSnapshot:
                     "name": name,
                     "price": round(price, 2) if price is not None else None,
                     "change": round(change, 2) if change is not None else None,
-                    "change_pct": round(change_pct, 2) if change_pct is not None else None,
+                    "change_pct": round(change_pct, 4) if change_pct is not None else None,
                     "as_of": jsonable(last.get("trade_date")),
                     "source": last.get("source") or "db",
                     # 最新一根不是今天 = 展示的不是最新价，前端据此打「截至 MM-DD」
@@ -195,7 +197,7 @@ class GetIndexSnapshot:
                 {
                     "name": name,
                     "price": float(row["close"]) if row.get("close") is not None else None,
-                    "change_pct": round(float(row["change_pct"]) * 100, 2)
+                    "change_pct": round(float(row["change_pct"]), 4)
                     if row.get("change_pct") is not None
                     else None,
                     "us_date": jsonable(row.get("us_date")),

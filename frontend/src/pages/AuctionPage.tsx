@@ -22,7 +22,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { changeClass, formatAmount, formatPercent, formatPrice, formatRatioPct } from "@/lib/format"
+import { changeClass, formatAmount, formatPrice, formatRatioPct } from "@/lib/format"
 import { useAuctionBoard } from "@/lib/queries"
 
 type Order = "amount" | "pct" | "desc"
@@ -147,7 +147,7 @@ export function AuctionPage() {
               </div>
               <div>
                 <div className="text-muted-foreground">高开占比</div>
-                <div className="num">{summary ? formatPercent(summary.up_ratio * 100, 1) : "—"}</div>
+                <div className="num">{summary ? formatRatioPct(summary.up_ratio, 1) : "—"}</div>
               </div>
             </div>
           </CardContent>

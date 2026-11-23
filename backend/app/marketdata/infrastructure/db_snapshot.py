@@ -352,7 +352,12 @@ class DbSnapshotAdapter:
                         "share": str(row.share) if row.share is not None else None,
                         "rank_pct": str(row.rank_pct) if row.rank_pct is not None else None,
                         "crowd": str(row.crowd) if row.crowd is not None else None,
-                        "main_pct": str(flow.main_pct) if flow and flow.main_pct is not None else None,
+                        # 与东财实时路径（`eastmoney.py` 的 `level.net_inflow_pct`）同一个键名：
+                        # 两条产线必须发同一组键，否则同一响应类型在 DB 路径上少一个字段，
+                        # 前端永远显示「-」（审计 C3）。`main_pct` 列本身是 RATIO，原样透出。
+                        "net_inflow_pct": (
+                            str(flow.main_pct) if flow and flow.main_pct is not None else None
+                        ),
                         "trade_date": latest.isoformat(),
                         "source": "db",
                     },

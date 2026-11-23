@@ -5,9 +5,8 @@ import { Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import {
   changeClass,
-  formatPercent,
   formatPrice,
-  toNumber,
+  formatRatioPct,
 } from "@/lib/format";
 import { useMarketSearch } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -129,9 +128,7 @@ export function GlobalSearch({ className }: { className?: string }) {
               <span className="flex shrink-0 items-baseline gap-2 tabular-nums">
                 <span className="num">{formatPrice(row.price)}</span>
                 <span className={cn("num w-14 text-right", changeClass(row.change_pct))}>
-                  {row.change_pct === null
-                    ? "-"
-                    : formatPercent((toNumber(row.change_pct) ?? 0) * 100)}
+                  {formatRatioPct(row.change_pct)}
                 </span>
               </span>
             </button>
@@ -160,9 +157,7 @@ export function GlobalSearch({ className }: { className?: string }) {
                   <span className="num text-muted-foreground">{row.sector_code}</span>
                 </span>
                 <span className={cn("num shrink-0 tabular-nums", changeClass(row.change_pct))}>
-                  {row.change_pct === null
-                    ? "-"
-                    : formatPercent((toNumber(row.change_pct) ?? 0) * 100)}
+                  {formatRatioPct(row.change_pct)}
                 </span>
               </button>
             );

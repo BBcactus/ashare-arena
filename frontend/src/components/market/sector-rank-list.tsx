@@ -6,7 +6,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { changeClass, formatPercent, formatRatioPct, toNumber } from "@/lib/format";
+import { changeClass, formatRatioPct, toNumber } from "@/lib/format";
 import type { PaginationMeta, SectorBoardRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -159,7 +159,7 @@ export function PoolRows({
               {`${Math.abs(net) >= 1e8 ? `${(net / 1e8).toFixed(2)}亿` : `${(net / 1e4).toFixed(0)}万`}`}
             </span>
             <span className={cn("hidden w-14 text-right tabular-nums sm:block", changeClass(row.change_pct))}>
-              {formatPercent(toNumber(row.change_pct) ? (toNumber(row.change_pct) as number) * 100 : null)}
+              {formatRatioPct(row.change_pct)}
             </span>
           </button>
         );
