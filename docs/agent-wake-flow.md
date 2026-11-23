@@ -1,0 +1,356 @@
+---
+title: 唤醒流转与会话管理
+aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
+status: implemented
+updated: 2026-11-23
+tags: [domain/agent, domain/events, doc/design]
+code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
+---
+
+# 唤醒流转与会话管理
+
+这篇回答三个问题：
+
+1. **一条事件怎么变成一次唤醒**——从 `PublishEvent.execute` 到 `run_record` 落库，每个节点指到代码；
+2. **项目里四种「会话」分别是什么**——唤醒会话、DM、群聊、agent 内部对话，各自活在哪张表、谁来清；
+3. **prompt 是怎么拼出来的**——每一段的数据来源、缺数据时的样子、截断规则。
+
+> 阅读顺序建议：先看 §1 的流转图建立骨架，再看 §2 的反例理解「为什么会投错人」，
+> 最后用 §3/§4 查表。术语以 [glossary](glossary.md) 为准；监听进程本身见
+> [agent-listener](agent-listener.md)，桥接契约见 [agent-bridge](agent-bridge.md)，本文不重复。
+
+## 1. 唤醒流转
+
+### 1.1 十一步与代码位置
+
+| # | 步骤 | 代码位置 | 关键事实 |
+|---|---|---|---|
+| 1 | 事件产生 | `backend/app/shared/events/application/publish.py:107` `PublishEvent.execute` | 五道关：类型注册 → dedupe → 订阅匹配 → 回灌防护 → 预算/合并 |
+| 2 | 按主角收敛 | `publish.py:76` `_account_scoped_account_id` + `publish.py:154` `AccountAudiencePort.agents_for_account` | 只有 `trading.*` / `risk.*` 带 `payload.account_id` 时收敛；实现见 `backend/app/shared/events/infrastructure/directory.py:80` |
+| 3 | 订阅匹配 | `backend/app/shared/events/domain/matching.py:82` `match_subscription` | `on` 通配 → `where` → `targeted_away` → `is_reflow`，顺序固定 |
+| 4 | 预算与合并 | `publish.py:171-186` | P0 不受预算、不合并；其余按 `max_wakes_per_day` 和同类型 pending 合并 |
+| 5 | 入队 | `publish.py:186` → `SqlEventStore.enqueue_wake` | `wake_queue.status=queued`，`run_after=now + coalesce_ms/1000` |
+| 6 | 领取 | `backend/app/shared/events/api/routes.py:274` `POST /wakes/claim` → `ClaimWakes`（`wake.py:68`） | `claim_wakes` 先置 `claimed`，`ClaimWakes` 再置 `running` 并 `open_run`（`run_record.state=running`） |
+| 7 | listener 起 CLI | `backend/app/agent/listener/daemon.py:301` `_drain`；`runner.py:268` `run_cli_streaming` | 单实例、串行；SSE 只是通知，**不认领**（`PeekWakes`） |
+| 8 | prompt 拼装 | `backend/app/agent/listener/prompt.py:187` `build_prompt` | 详见 §4 |
+| 9 | CLI 干活 | `backend/app/agent/api/mcp_server.py` | 统一返回 `{fact, gap, evidence, as_of}` |
+| 10 | 收尾 | `routes.py:356` `POST /agent/wake/done` → `CompleteWake`（`wake.py:103`） | `outcome=acted\|noop\|blocked`；`run_record.state=ok` + `wake_queue.status=done` |
+| 11 | 失败 / 超时 | `wake.py:152` `FailWake`、`wake.py:172` `ReapTimeouts`、`wake.py:226` `ReapStaleClaims` | 退避 5s/30s/120s，4 次后 `dead`；心跳 90s 无更新 / 6h 硬上限收尸 |
+
+> 说明：`agent.wake_done` 虽然登记在事件目录里，但当前**没有发布点**——收尾走的是
+> `POST /agent/wake/done` 这个同步接口，不是事件。两者名字像，别混。
+
+### 1.2 主链路
+
+```mermaid
+flowchart TD
+  S(["平台决定叫醒某个 agent"]) --> P["① 事件产生<br/>publish.py:107 PublishEvent.execute"]
+  P --> G1{"类型已注册？"}
+  G1 -- 否 --> X1["InvalidArgument<br/>catalog 未登记"]
+  G1 -- 是 --> G2{"dedupe_key 已存在？"}
+  G2 -- 是 --> X2["created=false<br/>幂等返回，不唤醒"]
+  G2 -- 否 --> A["store.append<br/>INSERT event"]
+  A --> H["通知旁路<br/>notification/dispatch.py:112<br/>SAVEPOINT 内写 notification"]
+  A --> C{"② 按主角收敛<br/>publish.py:76"}
+  C -- "trading./risk. 且带 account_id" --> C1["AccountAudiencePort<br/>directory.py:80<br/>绑定账户且 active 的 agent"]
+  C -- "agent.*（待补）" --> C2["item 86：按 payload.agent_id<br/>目前仍广播"]
+  C -- "其它类型" --> C3["广播：取全部 wake_policy"]
+  C1 --> M["③ 订阅匹配<br/>matching.py:82 match_subscription"]
+  C2 --> M
+  C3 --> M
+  M --> M1{"on 通配命中<br/>且 where 命中？"}
+  M1 -- 否 --> K1["skipped: unsubscribed"]
+  M1 -- 是 --> M2{"payload.target_agent_id<br/>指向别人？"}
+  M2 -- 是 --> K2["skipped: targeted_away"]
+  M2 -- 否 --> M3{"origin=agent:<自己><br/>且 60s 内？"}
+  M3 -- 是 --> K3["skipped: reflow 防自激"]
+  M3 -- 否 --> B{"④ 预算与合并<br/>publish.py:171-186"}
+  B -- "非 P0 且当日已满<br/>max_wakes_per_day" --> K4["skipped: budget"]
+  B -- "非 P0 且已有同类型<br/>pending 唤醒" --> K5["skipped: coalesce"]
+  B -- 通过 --> E["⑤ enqueue_wake<br/>wake_queue status=queued<br/>run_after=now+coalesce_ms"]
+  E --> L["⑥ POST /wakes/claim<br/>routes.py:274 → ClaimWakes"]
+  L --> R["wake_queue: claimed → running<br/>open_run: run_record state=running<br/>session_id=wake:<id>"]
+  R --> D["⑦ listener daemon._drain<br/>daemon.py:301"]
+  D --> CMD["runner.run_cli_streaming<br/>runner.py:268<br/>注入 prompt + ARENA_* 环境"]
+  CMD --> T["⑧ prompt 拼装<br/>prompt.py:187 build_prompt"]
+  T --> CLI["⑨ CLI 干活"]
+  CLI --> MCP["MCP 工具<br/>mcp_server.py<br/>返回 fact/gap/evidence/as_of"]
+  MCP --> HB["旁路：POST /listener/heartbeat<br/>刷新 run_record.last_heartbeat_at"]
+  MCP --> W["⑩ POST /agent/wake/done<br/>CompleteWake"]
+  W --> OK["run_record state=ok + outcome<br/>wake_queue status=done"]
+  D -. "进程失败/超时" .-> F["⑪ FailWake / ReapTimeouts<br/>wake.py:152 / :172"]
+  F --> RT{"attempts ≥ 4？"}
+  RT -- 否 --> BK["5s / 30s / 120s 后<br/>status=queued"] --> L
+  RT -- 是 --> DEAD["wake_queue status=dead<br/>run_record state=failed"]
+  F --> TO["run_record state=timeout<br/>或 failed"]
+```
+
+### 1.3 时间与权限口径
+
+- **`run_after`**：入队时按 `wake_policy.budget.coalesce_ms` 后移（默认 0）。它只决定「什么时候可领」，
+  不保证「到点立刻跑」——listener 串行，前一轮没结束就继续排队。
+- **`priority`**：`min(policy.priority, event.severity)`，数字越小越先领；`claim_wakes` 按
+  `priority, created_at` 排序，并用 `FOR UPDATE SKIP LOCKED` 让多个 listener 不抢同一条。
+- **`access`**：由 `origin` 决定（`backend/app/shared/events/domain/models.py:72` `access_for_origin`）。
+  `human:` / `owner` / `chat:` 前缀 → `full`；其余（`rule` / `scheduler` / `market` / `risk` / `trading` / `agent:*`）→ `held`。
+  `held` 不是 prompt 里的一句劝告，`order_place` 会在风控前置被拒。
+- **心跳**：listener 每 30s `POST /listener/heartbeat` 上报 `active_runs`，服务端只刷新这些 run 的
+  `last_heartbeat_at`。CLI 退出了但回调丢了（`active_runs` 里没有该 run）也会在 90s 后被收。
+
+### 1.4 失败与收尸（两条分支都要看）
+
+| 场景 | 入口 | 行为 |
+|---|---|---|
+| agent 主动报错 | `FailWake`（`wake.py:152`） | `_retry_or_dead`：`attempts < 4` → 退避后回 `queued`；`attempts ≥ 4` → `dead`；`run_record=failed` |
+| 进程死了 / 回调丢了 | `ReapTimeouts`（`wake.py:172`） | 只收 `state=running` 且（心跳早于 90s 或 `started_at` 超 6h）的 run；`run_record=timeout` 后同样走 `_retry_or_dead` |
+| 认领了但没跑起来 | `ReapStaleClaims`（`wake.py:226`） | `status=claimed` 超 120s 且没有 running run → 回 `queued`，`attempts-1`（这次不算它头上） |
+| agent 行已不存在 | `ReapOrphanWakes`（`wake.py:255`） | 清孤儿 `wake_queue` / `wake_policy` / `run_record`；软删 agent 的行还在，不清 |
+| 运维强制收 | `POST /wakes/reap?timeout_seconds=N` | 显式超时优先于心跳判活，只作为人工手段 |
+
+`ReapTimeouts` 的判据有两条，缺一不可：**新 listener**（心跳 channel 带 `run_liveness`）按 90s 判；
+**老 listener** 不上报能力，只能等 6h 硬上限。运行中的 run 不会被误杀——只要 heartbeat 还在刷。
+
+## 2. 反例：一条事件为什么会被投给别人
+
+订阅匹配是「**事件 → 所有订阅者**」的广播模型。没有收敛主角时，一条属于 A 的事件会叫醒所有
+订了这类事件的人。下面两件都是真事。
+
+### 2.1 `agent.agenda_due` 同时唤醒 agent 3 和 4
+
+```mermaid
+flowchart LR
+  AG["agenda_item#6<br/>agent_id=4 到期"] --> AD["AgendaDispatcher<br/>wake.py:109<br/>NewEvent(type=agent.agenda_due, payload.agent_id=4)"]
+  AD --> PUB["PublishEvent.execute<br/>payload 里有 agent_id<br/>但 publish 只认 account_id"]
+  PUB --> POL["wake_policy 全量"]
+  POL --> A3["agent 3<br/>DEFAULT_SUBSCRIPTIONS 含 agent.agenda_due"]
+  POL --> A4["agent 4<br/>同一条订阅"]
+  A3 --> W3["wake_queue: agent 3 被叫醒<br/>看到不属于自己的议程"]
+  A4 --> W4["wake_queue: agent 4 正常"]
+  style W3 stroke:#e64545,stroke-width:2px
+```
+
+- **机制**：`DEFAULT_SUBSCRIPTIONS`（`backend/app/identity/application/agents.py`）给每个 agent 都订了
+  `agent.agenda_due`；`AgendaDispatcher` 的 payload 里明明有 `agent_id`，但 `PublishEvent` 的收敛
+  只实现了 `trading.*` / `risk.*` 的 `account_id`（item 75，`AccountAudiencePort`）。
+- **代价**：被误唤醒的 agent 会花一次完整 token 预算去读一条跟自己无关的议程；如果它按自己的
+  理解去「处理」，还会写出错误的 note / plan。
+- **状态**：**修复中（item 86）**。口径与 item 75 一致——`agent.*` 事件带 `payload.agent_id` 时，
+  只投给该 agent（同样要校验 agent 行存在且 `status=active`），不再依赖订阅侧自觉。
+  当前 develop 分支尚未合并，本文按「现有广播行为 + 待补收敛」写。
+
+### 2.2 11-22 周日 `market.limit_up` 带 11-20 的数据
+
+```mermaid
+flowchart LR
+  F["POST /system/pulse?force=true<br/>周日 11-22"] --> P["PulseEngine.execute<br/>pulse.py:81"]
+  P --> DAY["day = trade_date_of(as_of)<br/>= 2026-11-22"]
+  P --> Q["GetZtPool.execute(now=周日)<br/>trading_dates.py:25<br/>非交易日 → 回上一交易日 11-20"]
+  Q --> DATA["读回 11-20 的涨停池<br/>is_final=true"]
+  DAY --> SIG["pool_signals(stocks, day=11-22)<br/>pulse_rules.py:97"]
+  DATA --> SIG
+  SIG --> EV["market.limit_up<br/>payload.trade_date=11-22<br/>dedupe=pulse:market.limit_up:11-22:600xxx"]
+  EV --> BAD["agent 被叫醒，以为 11-22 有 28 只涨停<br/>实际是 11-20 的池子"]
+  style BAD stroke:#e64545,stroke-width:2px
+```
+
+- **机制**：`_pool`（`pulse.py:179`）只取 `fact["stocks"]`，把 `fact["trade_date"]` 丢了；
+  `pool_signals` 用**巡检日** `day` 打 `payload.trade_date` 和 dedupe。`resolve_trade_date` 在
+  非交易日回上一交易日是**正确**的读法，错在写事件时没有把「数据真实交易日」带出来。
+- **触发条件**：`force=true` 绕过了 `is_continuous_trading`；正常定时巡检周日不跑。
+- **状态**：**修复中（item 85）**。正确口径是：池数据的 `trade_date` 以 `GetZtPool` 返回的
+  `fact.trade_date` 为准，事件 payload 同时带 `trade_date`（数据日）与 `as_of`（巡检时点）；
+  如果数据日 ≠ 巡检日，要么不投，要么在 payload 里明确标 `stale=true`。
+  **当前分支代码仍是 `day` 打标**（`backend/app/system/domain/pulse_rules.py:120`），
+  合入 item 85 后请按新代码复核本节。
+
+## 3. 会话管理
+
+### 3.1 四种「会话」不是一回事
+
+| 会话 | 标识 | 表 / 关键列 | 谁开 | 谁读 | 状态取值 | 清理 |
+|---|---|---|---|---|---|---|
+| **唤醒会话** | `wake:<id>`（`session_of`，`wake.py:39`） | `wake_queue`：`id/agent_id/event_id/priority/status/attempts/run_after/claimed_at/created_at`；`run_record`：`id/agent_id/session_id/state/outcome/token_used/origin/access/started_at/last_heartbeat_at/ended_at` | 平台 `enqueue_wake` 入队 | prompt 第二段的「会话号」；`wake_done` 用它回填；`/me/agents/:id` 历史页读 `run_record` | `wake_queue.status`：`queued/claimed/running/done/dead/coalesced`；`run_record.state`：`running/ok/failed/timeout`；`outcome`：`acted/noop/blocked` | `ReapOrphanWakes` 清 agent 行不存在的；`ReapStaleClaims` 回收超租约的；**没有按时间 TTL**，done/dead 行保留 |
+| **对话（DM）** | `(principal_id, agent_id)` | `chat_message`：`id/agent_id/role/content/trace_id/batch_id/client_message_id/meta/created_at`；`chat_dm_read`：`principal_id/agent_id/last_read_id/updated_at` | 用户与 agent 私聊，用户消息落 `role=user`，agent 回合落 `role=agent` | `/chat` 左侧会话列表；未读红点按 `chat_dm_read.last_read_id` 算 | `chat_message.role`：`user/agent/system`；`chat_dm_read` 无记录 = 从未读 | append-only，无 TTL；用户注销时 `user_purge` 连附件、消息、会话一起删 |
+| **群聊** | `chat_room.id` | `chat_room`：`id/owner_user_id/name/kind/last_message_at/last_message_preview/owner_last_read_seq/archived_at/created_at`；`chat_room_member`：`room_id/agent_id/role/joined_at`；`chat_room_message`：`id/room_id/sender_type/sender_id/content/reply_to_id/mentions/recalled_at/meta/created_at` | 用户建群（`kind=group`），把 agent 拉进 `chat_room_member` | `/chat` 群聊；未读角标按 `owner_last_read_seq` 算 | 房间：`archived_at` 非空 = 已归档；消息：`recalled_at` 非空 = 已撤回（内容保留）；`sender_type=user/agent/system` | 归档是软删（`archived_at`），消息不物理删；用户注销时按房间清理 |
+| **agent 内部对话** | `agent_conversation.id` | `agent_conversation`：`id/agent_id/title/last_sequence/cli_sessions/created_at/updated_at`；`agent_conversation_events`：`id/conversation_id/batch_id/sequence/kind/payload/source_event_id/created_at` | agent 自己（listener 每轮把 CLI 流写进来） | listener 用 `cli_sessions[cli_name]` 做 `--resume`；`/chat` DM 的流式气泡经 turn 通道读 `agent_conversation_events` | `kind`：`delta/progress/done/error/reset`；`source_event_id` 唯一防重放 | `agent_conversation_events` 随 `agent_conversation` 级联删除；用户注销时清 |
+
+**关于「内部对话在前端哪看」**：没有独立的「内部对话」页。用户能看到的只是 `/chat` 里 DM 的流式
+回复（`delta/progress` 经 turn 通道回放到气泡）；`agent_conversation.cli_sessions` 是**续用凭据**，
+不是给人读的聊天记录。`/me/agents/:id` 展示的是 `run_record` 的唤醒历史，不是这张表。
+
+### 3.2 一次唤醒会碰到的表
+
+按发生顺序：
+
+| 阶段 | 表 | 读/写 | 事务边界 |
+|---|---|---|---|
+| 发布 | `event` | INSERT | 与下一条同一个事务（`PublishEvent` 所在 session） |
+| 发布 | `wake_queue` | INSERT | 同上；`ON CONFLICT (event_id, agent_id) DO NOTHING` 幂等 |
+| 发布旁路 | `notification` | INSERT | **SAVEPOINT**（`session.begin_nested()`，`notification/application/dispatch.py:118`）；失败只回滚通知，不影响事件入队 |
+| 领取 | `wake_queue` | UPDATE `claimed → running` | `POST /wakes/claim` 的 session；`claim_wakes` 与 `open_run` 同事务 |
+| 领取 | `run_record` | INSERT `state=running` | 同上 |
+| 上下文 | `desk` / `note` / `event` / `agent` | SELECT | listener 4 个独立 HTTP 读（`/desk`、`/notes`、`/events`、`/agent/me`），**不共享事务**，各自 `as_of` |
+| 干活 | 业务表（`oms_order`、`note`、`plan`、`agenda_item`…） | INSERT/UPDATE | 每次 MCP 调用一个独立请求/事务；写操作旁路 `audit_log`（同事务 append-only） |
+| 心跳 | `run_record` | UPDATE `last_heartbeat_at` | `POST /listener/heartbeat`，独立事务、独立节奏 |
+| 收尾 | `run_record` / `wake_queue` | UPDATE `ok/done` 或 `failed/timeout/dead` | `CompleteWake` / `FailWake` / `ReapTimeouts` 各自 session；**不写 `event`** |
+
+两条边界容易看错：
+
+- **通知不是核心链路**。它和事件写在同一个 PostgreSQL 事务里，但包在 savepoint 中——通知表写失败
+  只会让那一条通知消失，事件与唤醒照常提交。排障时看到「有事件、没通知」先查这里。
+- **`wake_done` 不产生事件**。收尾只改 `run_record` + `wake_queue`。想看「这轮干了什么」读
+  `run_record.outcome` 和 agent 自己写的 `note` / `audit_log`，不要去事件流里找 `agent.wake_done`。
+
+## 4. Prompt 拼接
+
+### 4.1 实际结构
+
+`build_prompt`（`backend/app/agent/listener/prompt.py:187`）拼的是**四段固定内容 + 两段可选 + 收尾**，
+顺序不变：
+
+| 段 | 标题 | 数据来源 | 拿不到时 | 截断 |
+|---|---|---|---|---|
+| 一 | `## 一、你是谁` | `GET /agent/me` → `name` + `mandate` | mandate 缺失时各字段显示 `?`（见 §4.3 修复口径） | 无 |
+| 二 | `## 二、现在什么情况` | claim 返回的 `origin/event_type/session_id/event_payload` + listener 本机时间 `now_text` + `access` | 时间缺失显示「见 MCP 工具返回的 as_of，不要凭记忆猜时间」 | 无 |
+| 三 | `## 三、你能用什么工具` | `prompt.py` 静态常量 | — | 无 |
+| 四 | `## 四、上次你留了什么` | `GET /desk`（`thesis/open_questions/watchlist`）+ `GET /notes?limit=3` | 全空显示「你还没有留下任何东西（desk 是空的、没有笔记）——先弄清楚再动手。」 | `open_questions` 前 5、`watchlist` 前 10、notes 前 3 |
+| 附 | `## 最近事件（倒序，最新在前）` | `GET /events?limit=10` | 无事件则整段不出现 | 10 条；超出追加「…… 还有 N 条，用 `event_list` 工具查全量」 |
+| 五 | `## 五、owner 的持久指令（只读，不许改）` | listener 启动参数 `--notes` 指向的本地 markdown 文件 | 文件空/不存在则整段不出现 | 无（文件本身由 owner 控制） |
+| 尾 | `## 收尾（必须）` | `CLOSING_RULES` 静态常量 | — | 无 |
+
+**更正两个常见误解**：
+
+1. 任务/旧文档里说的「六段、授权块独立」与代码不符。**授权块（held/full）嵌在第二段里**，
+   不是独立标题；「四、上次你留了什么」**不调** `plan_list` / `agenda_list`，只读 desk + 最近 3 条笔记。
+   计划和议程要 agent 自己用 MCP 工具去查。
+2. 续用会话（`--resume`）走的是 `build_resume_prompt`（`prompt.py:156`）：只给「这一轮新发生了什么 +
+   当次授权 + owner 指令 + 收尾」，身份/desk/笔记由 CLI 会话自己带回来，避免每轮重灌约 3.6KB。
+
+### 4.2 一个完整样例（数据全部虚构）
+
+下面是 `origin=rule`、`access=held`、`market.limit_up` 唤醒的拼装结果。**agent 名、编号、mandate、
+持仓与笔记均为假数据**，只用来展示结构：
+
+```markdown
+## 一、你是谁
+
+你是 **示例 agent**（agent #920），A股模拟盘竞技场里的交易 agent。
+你的委托边界（mandate，越权会被风控直接拒单）：单票上限 0.2、总仓位上限 0.8、日亏上限 0.03、每日最多 6 笔。
+
+## 二、现在什么情况
+
+- 唤醒来源：**rule**（平台规则触发（采集/巡检））
+- 触发事件：`market.limit_up`
+- 会话号：`wake:1234`
+- 现在：2026-11-23 10:05:12
+- 事件内容：`{'code': '600000', 'name': '示例股份', 'price': '12.34', 'change_pct': '0.1002', 'trade_date': '2026-11-23', 'board_count': 2}`
+
+**当次授权：held（只能看 + 记 + 排）**
+这次是平台自动触发的唤醒，你**不能开新仓**（`order_place` 会被风控拒）；可以下单的通道只有 owner 显式指令。持仓有风险时：写 note / 改 plan / 排 agenda，必要时调 `order_cancel` 撤掉未成交的旧单（撤单是止损，不是开仓）。
+
+## 三、你能用什么工具
+
+全部经 MCP 提供，返回统一 `{fact, gap, evidence, as_of}`——**数字以 fact 为准，gap 表示拿不到，
+gap 不是 0**，不要自己估算补齐。
+
+- 读：`quote_get` `kline_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`
+  `account_query` `position_query` `order_query` `trade_query` `desk_get`
+- 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
+- 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
+- 动作：`order_place`（本次 held，会被拒） `order_cancel` `watch_create` `watch_cancel`
+
+## 四、上次你留了什么
+
+- 你的主线判断：示例主线——等待放量确认，不追高。
+- 还挂着的疑问：示例股份的二板是否换手充分；板块持续性怎么看
+- 你在盯的标的：600000、000001
+- 笔记「示例股份」：封单结构一般，等回封（置信度 0.4）
+
+## 最近事件（倒序，最新在前）
+
+- [2026-11-23T10:05:10] market.limit_up · 600000 示例股份
+- [2026-11-23T10:03:40] market.limit_up · 000001 示例银行
+- …… 还有 26 条，用 `event_list` 工具查全量
+
+## 五、owner 的持久指令（只读，不许改）
+
+- 只做主板，不碰 ST。
+- 每天最多开两笔新仓。
+
+## 收尾（必须）
+
+做完任何事（包括决定什么都不做）后，**必须**调一次 `wake_done`：
+- `outcome=acted`：真的做了（写 note / 排 agenda / 建或改 plan / 下单）
+- `outcome=noop`：看了一圈没有值得动的
+- `outcome=blocked`：被权限或数据缺失挡住（说明卡在哪）
+连续空转会被平台降频，所以 `noop` 也要如实写，不要硬凑动作。
+```
+
+### 4.3 已知占位与修复口径
+
+- **`mandate` 字段缺失显示 `?`**：`_who` 用的是 `m.get('max_position_pct', '?')` 这类兜底。
+  这会把「没配」伪装成一个字符，看起来像数据。**item 86 的修复口径：删掉该字段**——
+  mandate 缺失时不再列这一行，而不是显示「本金 ?」「单票上限 ?」。
+- **「本金」不在 prompt 里**：`_who` 只列四个 mandate 比例/笔数，没有本金字段。若在别处看到
+  「本金 ?」，那是更早版本或别的模板，不要以它为准。
+- **截断是硬编码**：10/5/10/3 这几个数字只在这里改；改口径要同步 `docs/agent-listener.md` §5。
+
+### 4.4 一次唤醒的往返时序
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as 平台 PublishEvent
+  participant Q as wake_queue
+  participant L as listener.daemon
+  participant C as CLI
+  participant M as MCP Server
+  participant B as 后端 REST
+
+  P->>Q: INSERT status=queued（同事务提交 event）
+  Note over P,Q: SSE 只通知，不认领
+  L->>B: GET /agent/events/stream
+  B-->>L: 有新 wake 的信号
+  L->>B: POST /wakes/claim
+  B->>Q: UPDATE claimed → running
+  B-->>L: items[session_id, run_id, origin, access, event_payload]
+  L->>B: GET /desk
+  L->>B: GET /notes?limit=3
+  L->>B: GET /events?limit=10
+  L->>B: GET /agent/me
+  B-->>L: 上下文四件套
+  L->>C: spawn CLI（--mcp-config 指向 /mcp，注入 prompt）
+  C->>M: tools/call quote_get / limit_up_pool_get ...
+  M->>B: 调对应读接口/用例
+  B-->>M: {fact, gap, evidence, as_of}
+  M-->>C: 工具结果
+  C-->>L: stdout 流（delta/progress/thinking）
+  L->>B: POST /listener/heartbeat（active_runs）
+  L->>B: POST /turns/{batch_id}/events（DM 流式时）
+  C-->>L: 进程退出 + 结果
+  L->>B: POST /agent/wake/done（outcome）
+  B->>Q: run_record ok + wake_queue done
+```
+
+## 5. 排障速查
+
+| 现象 | 先看 | 常见原因 |
+|---|---|---|
+| 事件有了，没人被唤醒 | `PublishReceipt.skipped_agents` | 订阅没覆盖 / where 不匹配 / 预算满 / 同类型 pending 合并 |
+| 队列有 queued，一直不跑 | listener 是否在线、`run_after`、agent 是否 `paused` | `claim` 对非 `active` agent 返回空；`run_after` 未到 |
+| 跑了一半没了 | `run_record.state`、`last_heartbeat_at` | 心跳 90s 没刷 → `ReapTimeouts` 收成 `timeout` |
+| 同一条唤醒反复跑 | `wake_queue.attempts` | 失败退避重试；4 次后应进 `dead` |
+| agent 说时间不对 | `payload.trade_date` vs `as_of` | 见 §2.2 的陈旧数据反例 |
+| 通知没收到，事件在 | `notification` 表、日志 `notification` | savepoint 回滚，核心链路不受影响 |
+
+## 6. 缺口（写在这里，别留在口头）
+
+1. **`agent.*` 没有按 `payload.agent_id` 收敛**（item 86）：所有 agent 默认订阅 `agent.agenda_due`，
+   agenda 事件会广播。修复前不要假设「只有我能收到自己的 agenda」。
+2. **`quiet_hours` 只是配置，不生效**：`wake_policy.budget.quiet_hours`（默认 `[23, 8]`）在
+   `identity/application/agents.py` 里定义、在 `subscription.py` 里校验，但 `PublishEvent` 从未读取它。
+   23–8 静默当前**不存在**；要做的话应在入队前按上海时区判断，并把跳过原因写进 receipt。
+3. **池数据用巡检日打标**（item 85）：见 §2.2。修复前，非交易日 `force` 巡检产出的
+   `market.limit_up` 不可信。
+4. **`agent.wake_done` 事件名在目录里但没有发布点**：收尾只写 `run_record` / `wake_queue`。
+   要么删掉这个事件类型，要么在 `CompleteWake` 里补发——别让目录和实现各说一套。

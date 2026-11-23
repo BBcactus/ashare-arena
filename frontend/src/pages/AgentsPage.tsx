@@ -4,8 +4,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
-  Eye,
-  EyeOff,
   Pause,
   Play,
   Wallet,
@@ -21,20 +19,26 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useMyAccounts } from "@/lib/account-queries";
 import { useAuthStore } from "@/lib/auth-storage";
 import { formatDate, formatTime } from "@/lib/format";
-import { AGENT_DELETED_LABEL } from "@/lib/labels";
+import { AGENT_DELETED_LABEL, AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 import {
   useMyAgents,
   useSelectedAgent,
   useSetAgentStatus,
 } from "@/lib/user-queries";
-import { engineLabel, type MyAgent } from "@/lib/user-auth";
+import {
+  engineLabel,
+  type MyAgent,
+  type MyAgentFilter,
+} from "@/lib/user-auth";
 
-const STATUS_LABEL: Record<string, string> = {
-  active: "运行中",
-  paused: "已暂停",
-  disabled: "已停用",
-};
+const STATUS_FILTERS: { value: MyAgentFilter; label: string }[] = [
+  { value: "all", label: "全部" },
+  { value: "active", label: "活跃" },
+  { value: "paused", label: "暂停" },
+  { value: "disabled", label: "停用" },
+  { value: "deleted", label: "已删除" },
+];
 
 const AUTO_LEVEL_LABEL: Record<string, string> = {
   L0: "L0 只读",
@@ -98,22 +102,23 @@ function AgentRow({
                 </Badge>
               ) : null}
               <Badge
-                variant={
-                  agent.deleted_at
-                    ? "outline"
-                    : agent.status === "active"
-                      ? "secondary"
-                      : "outline"
-                }
+                variant={agent.status === "active" ? "secondary" : "outline"}
                 className={cn(
                   "text-[10px] font-normal",
-                  agent.deleted_at && "text-muted-foreground line-through"
+                  agent.status === "disabled" && "text-muted-foreground"
                 )}
               >
-                {agent.deleted_at
-                  ? AGENT_DELETED_LABEL
-                  : (STATUS_LABEL[agent.status] ?? agent.status)}
+                {labelOf(AGENT_STATUS_LABEL, agent.status)}
               </Badge>
+              {agent.deleted_at ? (
+                <Badge
+                  variant="outline"
+                  className="text-[10px] font-normal text-muted-foreground line-through"
+                  title={`删除于 ${formatDate(agent.deleted_at)}`}
+                >
+                  {AGENT_DELETED_LABEL}
+                </Badge>
+              ) : null}
               <Badge variant="outline" className="text-[10px] font-normal">
                 {AUTO_LEVEL_LABEL[agent.auto_level] ?? agent.auto_level}
               </Badge>
@@ -121,6 +126,8 @@ function AgentRow({
                 {engineLabel(agent.engine)}
               </Badge>
               <span
+                role="img"
+                aria-label={agent.online ? "listener 在线" : "listener 不在线"}
                 className={cn(
                   "size-1.5 rounded-full",
                   agent.online ? "bg-[#0aa869]" : "bg-muted-foreground/40",
@@ -163,7 +170,7 @@ function AgentRow({
               ¥{equity.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}
             </div>
           </div>
-          {!isCurrent ? (
+          {!isCurrent && !agent.deleted_at ? (
             <Button
               size="sm"
               variant="ghost"
@@ -188,8 +195,8 @@ function AgentRow({
 export function AgentsPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const [showDeleted, setShowDeleted] = useState(false);
-  const agentsQuery = useMyAgents(page, pageSize, showDeleted);
+  const [status, setStatus] = useState<MyAgentFilter>("all");
+  const agentsQuery = useMyAgents(page, pageSize, status);
   const accountsQuery = useMyAccounts();
   const { agent: current } = useSelectedAgent();
   const setAgentId = useAuthStore((state) => state.setAgentId);
@@ -222,22 +229,24 @@ export function AgentsPage() {
           </div>
         </div>
         <div className="flex items-center gap-1">
+          <CreateAgentDialog />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1">
+        {STATUS_FILTERS.map((item) => (
           <Button
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            title={showDeleted ? "只看在用" : "显示已删除"}
-            aria-label={showDeleted ? "只看在用" : "显示已删除"}
-            aria-pressed={showDeleted}
+            key={item.value}
+            size="sm"
+            variant={status === item.value ? "secondary" : "ghost"}
             onClick={() => {
-              setShowDeleted((value) => !value);
+              setStatus(item.value);
               setPage(1);
             }}
           >
-            {showDeleted ? <Eye className="size-4" /> : <EyeOff className="size-4" />}
+            {item.label}
           </Button>
-          <CreateAgentDialog />
-        </div>
+        ))}
       </div>
 
       {agentsQuery.isLoading ? (
@@ -255,8 +264,10 @@ export function AgentsPage() {
         <Card>
           <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
             <Bot className="size-6 text-muted-foreground" />
-            <p className="text-sm text-muted-foreground">还没有 agent</p>
-            <CreateAgentDialog />
+            <p className="text-sm text-muted-foreground">
+              {status === "all" ? "还没有 agent" : "没有符合条件的 agent"}
+            </p>
+            {status === "all" ? <CreateAgentDialog /> : null}
           </CardContent>
         </Card>
       ) : (

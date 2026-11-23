@@ -53,10 +53,13 @@ class IdentityRepositoryPort(Protocol):
         offset: int,
         limit: int,
         include_deleted: bool = False,
+        status: str | None = None,
     ) -> tuple[list[Agent], int]:
         """「我的 agent」分页：过滤条件在 SQL 里，返回 (本页, 总数)。
 
         默认只列活着的；`include_deleted=True` 时连软删的一起返回。
+        `status` 是用户端筛选口径：`active|paused|disabled` 只列**未删除**的该状态，
+        `deleted` 只列软删的，`all` 连软删一起列（优先级高于 `include_deleted`）。
         """
         ...
 

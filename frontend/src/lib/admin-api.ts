@@ -451,6 +451,8 @@ export interface AdminAgentRow {
   playbook_id: number | null;
   /** 生命周期：active / paused / disabled。 */
   status: string;
+  /** 软删水位：非 null 表示已删除（行还在，供历史追溯），与 disabled 不是一回事。 */
+  deleted_at: string | null;
   /** 存活推导：online / idle / offline。 */
   liveness: string;
   auto_level: string;

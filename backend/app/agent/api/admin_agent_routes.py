@@ -269,6 +269,7 @@ def _agent_payload(agent: AgentRow, core: dict[str, Any]) -> dict[str, Any]:
         "role": agent.role,
         "playbook_id": agent.playbook_id,
         "status": agent.status,
+        "deleted_at": _iso(agent.deleted_at),
         "liveness": core.get("liveness", "offline"),
         "auto_level": agent.auto_level,
         "autoexec_enabled": agent.autoexec_enabled,

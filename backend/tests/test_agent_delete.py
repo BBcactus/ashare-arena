@@ -146,7 +146,7 @@ class _ListRepo:
         self.calls: list[bool] = []
 
     async def list_agents_by_owner_page(
-        self, owner_user_id, *, offset, limit, include_deleted=False
+        self, owner_user_id, *, offset, limit, include_deleted=False, status=None
     ):
         self.calls.append(include_deleted)
         return self.agents, len(self.agents)

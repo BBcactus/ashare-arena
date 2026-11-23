@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+from typing import Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
@@ -182,16 +183,28 @@ async def my_agents(
     page: int = Query(1, ge=1, description="页码，从 1 起"),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
     include_deleted: bool = Query(False, description="是否连软删的一起列（默认只看活着的）"),
+    status: Literal["", "all", "active", "paused", "disabled", "deleted"] = Query(
+        "",
+        description=(
+            "运营状态筛选：active/paused/disabled 只列未删除的该状态；"
+            "deleted 只列已删除；all 连已删除一起列。留空沿用 include_deleted"
+        ),
+    ),
 ):
     """我的 agent（分页）：归属过滤在 SQL 里，别人的 agent 不会出现在任何一页。
 
     软删的 agent 默认不出现；带 `include_deleted=true` 时一并返回，前端据此显示
-    「已删除」徽章并允许进详情页看历史。
+    「已删除」徽章并允许进详情页看历史。`status` 是前端筛选按钮组的口径：
+    「运营状态」与「是否已删除」是两个独立维度，`deleted` 不并进 disabled。
     """
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         result = await ListMyAgentsPage(repo).execute(
-            user.user.id, page=page, page_size=page_size, include_deleted=include_deleted
+            user.user.id,
+            page=page,
+            page_size=page_size,
+            include_deleted=include_deleted,
+            status=status or None,
         )
         items = list(result.fact["items"])
         presence = await presence_map(repo, [item["agent_id"] for item in items])
