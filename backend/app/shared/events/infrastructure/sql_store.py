@@ -39,6 +39,7 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakePolicyRecord,
 )
+from app.shared.events.domain.visibility import visible_to_agent
 from app.shared.events.infrastructure.models import (
     Event,
     WakePolicy,
@@ -315,6 +316,7 @@ class SqlEventStore:
         subject_id: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        viewer_agent_id: int | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[EventRecord]:
@@ -329,8 +331,28 @@ class SqlEventStore:
             stmt = stmt.where(Event.created_at >= since)
         if until:
             stmt = stmt.where(Event.created_at <= until)
+        if viewer_agent_id is not None:
+            # agent 只该看到「与自己有关」的事件（`docs/agent-bridge.md` §4）：
+            # subject 是别的 agent、或 payload.agent_id 是别人的，都不返回。
+            # `payload->>'agent_id'` 对 int / 数字字符串都返回同一个文本，两边都覆盖到。
+            mine = str(viewer_agent_id)
+            stmt = stmt.where(
+                or_(
+                    Event.subject_type != "agent",
+                    Event.subject_id == mine,
+                ),
+                or_(
+                    Event.payload["agent_id"].astext.is_(None),
+                    Event.payload["agent_id"].astext == mine,
+                ),
+            )
         rows = (await self.session.execute(stmt.limit(limit).offset(offset))).scalars()
-        return [_event(r) for r in rows]
+        records = [_event(r) for r in rows]
+        if viewer_agent_id is None:
+            return records
+        # SQL 已在库里过滤（分页不能被别人的事件占满），这里再按领域口径过一遍：
+        # 规则只有 `visible_to_agent` 一份，SQL 是它的索引化实现，漏写条件时也不会串号。
+        return [record for record in records if visible_to_agent(record, viewer_agent_id)]
 
     async def list_events_by_ids(self, ids: Sequence[int]) -> list[EventRecord]:
         if not ids:

@@ -71,9 +71,16 @@ class EventStorePort(Protocol):
         subject_id: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        viewer_agent_id: int | None = None,
         limit: int = 100,
         offset: int = 0,
-    ) -> list[EventRecord]: ...
+    ) -> list[EventRecord]:
+        """按条件读事件流。
+
+        `viewer_agent_id` 是「谁在读」：带它时只返回这个 agent 有资格看到的事件
+        （subject 是别的 agent、或 payload.agent_id 是别人的，都过滤掉）。过滤放在
+        SQL 里做，`limit/offset` 的分页语义才不会被事后裁剪打乱。
+        """
 
     async def list_events_by_ids(self, ids: Sequence[int]) -> list[EventRecord]:
         """按 id 批量取事件（活动流把唤醒队列和事件拼起来用，避免 N+1）。"""

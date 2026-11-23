@@ -7,6 +7,9 @@
 只投给绑定该账户的 agent」，以及所有保守退化分支（没带 / 不是数字 / 不是这两类前缀）。
 连库语义（`agent_account_binding` 投影、`agent.status='active'` 过滤）由
 `SqlAccountAudience` 的 SQL 保证，集成测试需要真库。
+
+2026-11-23 的另一起事故（agenda 18 属于 agent 3，却唤醒了 agent 4）把同一套收敛
+扩展到 `agent.*`：payload 带 `agent_id` 就只投那个 agent，没带 / 不是数字仍广播。
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ from datetime import datetime
 from app.shared.events.application.publish import (
     PublishEvent,
     _account_scoped_account_id,
+    _agent_scoped_agent_id,
 )
 from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.models import (
@@ -286,3 +290,147 @@ def test_account_scoped_account_id_parsing() -> None:
     assert _account_scoped_account_id(record("trading.order_filled", {"account_id": 27.5})) is None
     assert _account_scoped_account_id(record("trading.order_filled", {"account_id": None})) is None
     assert _account_scoped_account_id(record("market.limit_up", {"account_id": 27})) is None
+
+
+# ---------------------------------------------------------------- agent.* 主角收敛
+
+
+def _agent_event(type_: str, agent_id: int, **payload: object) -> NewEvent:
+    """`agent.*` 事件的真实形状：subject 就是该 agent，payload 里也带 `agent_id`。
+
+    origin 用 `rule`（管理端/平台触发）：`agent:{id}` 会命中 60 秒回灌防护，
+    与这里要验证的主角收敛无关。
+    """
+    return NewEvent(
+        type=type_,
+        subject_type="agent",
+        subject_id=str(agent_id),
+        payload={"agent_id": agent_id, **payload},
+        dedupe_key=f"{type_}:{agent_id}:x",
+        origin="scheduler" if type_ == "agent.agenda_due" else "rule",
+        as_of=NOW,
+    )
+
+
+async def test_agenda_due_only_wakes_the_owning_agent() -> None:
+    """事故场景：agenda 18 属于 agent 3，却把 agent 4 也叫醒了。"""
+    store = FakeStore()
+    store.subscribe(3, "agent.*")
+    store.subscribe(4, "agent.*")
+    publisher = PublishEvent(store, audience=FakeAudience({}))
+
+    receipt = await publisher.execute(
+        _agent_event("agent.agenda_due", 3, agenda_id=18, kind="plan"), now=NOW
+    )
+
+    assert receipt.woken_agents == [3]
+    assert receipt.skipped_agents == [4]
+    assert [w.agent_id for w in store.wakes] == [3]
+
+
+async def test_agenda_due_string_agent_id_is_still_scoped() -> None:
+    """payload 里是字符串 `"4"` 也认（历史事件/序列化差异），只投 4。"""
+    store = FakeStore()
+    store.subscribe(3, "agent.*")
+    store.subscribe(4, "agent.*")
+    publisher = PublishEvent(store, audience=FakeAudience({}))
+
+    receipt = await publisher.execute(
+        NewEvent(
+            type="agent.agenda_due",
+            subject_type="agenda",
+            subject_id="18",
+            payload={"agent_id": "4", "agenda_id": 18},
+            dedupe_key="agent.agenda_due:4:str",
+            origin="scheduler",
+            as_of=NOW,
+        ),
+        now=NOW,
+    )
+
+    assert receipt.woken_agents == [4]
+    assert receipt.skipped_agents == [3]
+
+
+async def test_deleted_agent_event_only_goes_to_that_agent() -> None:
+    """`agent.deleted` 只该投给被删的那个 agent（71），别人不该看到。"""
+    store = FakeStore()
+    store.subscribe(3, "agent.*")
+    store.subscribe(71, "agent.*")
+    publisher = PublishEvent(store, audience=FakeAudience({}))
+
+    receipt = await publisher.execute(
+        _agent_event("agent.deleted", 71, target_agent_id=71), now=NOW
+    )
+
+    assert receipt.woken_agents == [71]
+    # agent 3 是 `targeted_away`（事件点名了 71），连候选都算不上，不进 skipped
+    assert [w.agent_id for w in store.wakes] == [71]
+
+
+async def test_agent_event_without_agent_id_still_broadcasts() -> None:
+    """保守退化：`agent.*` 没带 agent_id 就广播，宁可多投一次也不静默丢唤醒。"""
+    store = FakeStore()
+    store.subscribe(3, "agent.self_trigger")
+    store.subscribe(4, "agent.self_trigger")
+    publisher = PublishEvent(store, audience=FakeAudience({}))
+
+    receipt = await publisher.execute(
+        NewEvent(
+            type="agent.self_trigger",
+            subject_type="agent",
+            subject_id="3",
+            payload={"reason": "盯一下 600519 的回封"},
+            dedupe_key="agent.self_trigger:x",
+            origin="agent:3",
+            as_of=NOW,
+        ),
+        now=NOW,
+    )
+
+    # agent 3 自己的事件被回灌防护挡掉，agent 4 照常收到（说明没有按主角收敛）
+    assert receipt.woken_agents == [4]
+    assert receipt.skipped_agents == [3]
+
+
+async def test_market_event_with_agent_id_is_not_scoped() -> None:
+    """只有 `agent.` 前缀收敛；`market.*` 带 agent_id 仍按订阅广播。"""
+    store = FakeStore()
+    store.subscribe(3, "market.*")
+    store.subscribe(4, "market.*")
+    publisher = PublishEvent(store, audience=FakeAudience({}))
+
+    receipt = await publisher.execute(
+        _event("market.limit_up", agent_id=4), now=NOW
+    )
+
+    assert sorted(receipt.woken_agents) == [3, 4]
+    assert receipt.skipped_agents == []
+
+
+def test_agent_scoped_agent_id_parsing() -> None:
+    """只对 `agent.` 且能解析成正整数的情况收敛；其余返回 None。"""
+
+    def record(type_: str, payload: dict) -> EventRecord:
+        return EventRecord(
+            id=1,
+            type=type_,
+            severity=1,
+            subject_type="agent",
+            subject_id="1",
+            payload=payload,
+            dedupe_key="k",
+            origin="rule",
+            trace_id="",
+            as_of=NOW,
+            created_at=NOW,
+        )
+
+    assert _agent_scoped_agent_id(record("agent.agenda_due", {"agent_id": 4})) == 4
+    assert _agent_scoped_agent_id(record("agent.deleted", {"agent_id": "71"})) == 71
+    assert _agent_scoped_agent_id(record("agent.agenda_due", {})) is None
+    assert _agent_scoped_agent_id(record("agent.agenda_due", {"agent_id": "x"})) is None
+    assert _agent_scoped_agent_id(record("agent.agenda_due", {"agent_id": True})) is None
+    assert _agent_scoped_agent_id(record("agent.agenda_due", {"agent_id": 4.5})) is None
+    assert _agent_scoped_agent_id(record("agent.agenda_due", {"agent_id": None})) is None
+    assert _agent_scoped_agent_id(record("market.limit_up", {"agent_id": 4})) is None

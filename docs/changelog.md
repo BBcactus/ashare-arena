@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：agent 只该看到自己的事件（投递收敛扩展到 `agent.*` + 读侧作用域 + prompt 纠偏）（2026-11-23）
+
+- 事故（owner 2026-11-23 下午，看 agent 3 第一条唤醒 prompt）：①「事件内容」是 agent 4 的议程（`{'kind':'plan','agent_id':4,...}`）；②「最近事件」里出现 `agent.deleted · 71 阿戊`、`agent.unbound · 71`（owner 用 admin 账户建的测试 agent）；③「你的委托边界：本金 ?、单票上限 0.2…」读的是 11-22 已删的 `agent.capital`。真库证据：`agent.agenda_due` event 5064/5389/8228/8740 的 `payload.agent_id=3`，`wake_queue` 里却是 `[3, 4]`；event 4189/4190 是 agent 71 的 `agent.deleted` / `agent.unbound`。
+- 投递（`shared/events/application/publish.py`）：把 item 75 的账户收敛抽成统一的 `_scoped_agent_ids(event, audience) -> set[int] | None`——`agent.*` 且 `payload.agent_id` 能解析成正整数 → `{该 id}`；`trading.*` / `risk.*` 且 `payload.account_id` → `audience.agents_for_account()`；否则 `None`（广播）。`_parse_agent_id` 只认 `int` / 数字字符串（`bool` / `float` / 缺失一律不认），退化规则与账户收敛一致。位置不变：REFLOW 之后、预算裁剪之前。
+- 读侧（`shared/events/domain/visibility.py` 新 + `GET /events`）：`list_events` 新增 `viewer_agent_id`，`SqlEventStore` 用 `payload->>'agent_id'` / `subject_id` 在库里过滤（分页不能被别人的事件占满），返回前再用 `visible_to_agent(record, agent_id)` 过一遍——规则只有一份，SQL 是它的索引化实现。路由补 `AgentIdentityDep`（agent 通道本来就该认身份）。**刻意不做成「只返回订阅命中的」**：listener 的「最近事件」段正是靠它补齐合并投递后的上下文。
+- prompt（`agent/listener/prompt.py`）：`_who()` 本来就只打印 4 个比例、不读 `capital`；「本金 ?」来自 owner 机器上旧版 listener 包，当前源码无需删字段。新增用例把「prompt 不出现『本金』」「4 个比例跟着 `ctx.mandate` 走」钉住。真库核对 agent 3 的 mandate = `max_position_pct 0.2 / max_gross_pct 1.0 / max_daily_loss_pct 0.03 / max_trades_per_day 5`，与旧 prompt 打印的 `0.2 / 1.0 / 0.03 / 5` **完全一致**——来源是 `GET /agent/me` 返回的 `agent` 表真实 4 列，不是 `DEFAULT_MANDATE`（0.20 / 0.60 / 0.03 / 8）。
+- 测试：`tests/test_event_audience.py` 补 6 条（agenda_due 只唤醒主人 / 字符串 `"4"` 同样收敛 / `agent.deleted` 只投 71 / 没带 `agent_id` 回落广播 / `market.limit_up` 带 `agent_id` 不受影响 / `_agent_scoped_agent_id` 解析）；`tests/test_agent_events_scope.py` 新（`GET /events` 看不到别人的 subject、看不到 `payload.agent_id` 是别人的、市场事件照常可见）；`tests/test_listener_prompt.py` 新（无「本金」、4 个比例与 mandate 一致、自定义 mandate 跟随）。
+- 真库只读核对（worktree，2026-11-23）：改造后 `agent.agenda_due` 逐条核对——event 8740/8228/5389/5064/4347/4197 投 `{3}`（原来 `[3,4]`），event 4749/4196 投 `{4}`（原来 `[3,4]`）；`payload.agent_id=3` 的 agenda 一律不再叫醒 agent 4。`GET /events` 按 agent 3 身份取最近 10 条：改造前无差别返回全平台事件，改造后 agent 71 的 4189/4190 在 top50 里已不可见。
+- 验证（worktree，真实执行）：`pytest tests -q` → **1606 passed, 5 skipped**；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261209_chat_dm_read`（无迁移）；`check_docs.py` → 0 error 0 warning。
+- 已知限制 / 顺手发现（未在本片改）：`agent.deleted` / `agent.unbound` 的 `origin` 是 `agent:{被删 agent}`，会命中 60 秒回灌防护（`is_reflow`），发布瞬间就被跳过、不入队；`dedupe_key` 又保证不会补投，所以从事件流看，被删的 agent 收不到「清目录」这条唤醒。这与本片的主角收敛正交，留待单独确认。
+
 ### ✅ 已落地：议程能收尾（`agenda_done` + 记忆页闭环）（2026-11-23）
 
 - 断链：`agenda_item` 只有「加」（`agenda_add`）和「读」（`agenda_list`），没有「收尾」——真库 2026-11-23 现状 `due` 13 条 / `pending` 3 条 / `done` 1 条，`agent.agenda_due` 当天贡献 18 次唤醒全指向这些永远停在 `due` 的议程；`result_note_id` 全空，「做完写个结论」这条链路没被用起来。议程只增不减，记忆快照里的未结项越堆越多。

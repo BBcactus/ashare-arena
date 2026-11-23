@@ -108,17 +108,25 @@ async def publish_event(body: PublishEventBody):
 
 @router.get("/events")
 async def list_events(
+    identity: AgentIdentityDep,
     types: Annotated[list[str] | None, Query(description="事件类型，可多值")] = None,
     subject_type: Annotated[str | None, Query()] = None,
     subject_id: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
+    """读事件流（agent 通道）。
+
+    带 agent 身份时只看得到**与自己有关**的事件：别的 agent 的事件（subject 是它 /
+    payload 里点名它）一律不返回。这是投递收敛在「读」侧的对应项——listener 的
+    「最近事件」段正是用这个接口补上下文，不能把别人的事件串进来。
+    """
     async with session_scope() as session:
         rows = await SqlEventStore(session).list_events(
             types=types,
             subject_type=subject_type,
             subject_id=subject_id,
+            viewer_agent_id=identity.agent.id,
             limit=limit,
             offset=offset,
         )

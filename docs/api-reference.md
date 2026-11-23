@@ -231,7 +231,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/events` | 发布事件（未注册 type 报 422；agent 不能发 `schedule.*`） |
-| GET | `/events?types=&subject_type=&subject_id=&since=&limit=` | 事件流查询（可重放、可审计） |
+| GET | `/events?types=&subject_type=&subject_id=&since=&limit=` | 事件流查询（可重放、可审计）。**按 agent 身份读时只返回「与自己有关」的事件**：`subject_type='agent'` 是别人、或 `payload.agent_id` 点名的不是自己 → 不返回；市场/交易/风控等公共事件照常返回 |
 | GET | `/events/{event_id}?trace_limit=50` | 单条事件详情 + 同 `trace_id` 上下游链路 `{event, chain, agent_id}`（活动流详情面板用） |
 | GET | `/agent/events/stream?agent_id=` | SSE 唤醒推送（listener 长连接，2s 心跳） |
 | POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once）；返回 `session_id/origin/access/event_type/event_payload`，listener 据此写 prompt |

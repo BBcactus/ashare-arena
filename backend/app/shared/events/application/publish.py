@@ -4,8 +4,8 @@
 1. **类型注册**：type 必须来自 `event-catalog.md`（未注册直接拒绝，防自造同义词）；
 2. **幂等**：`dedupe_key` 唯一，重复发布返回首次事件、不重复入队；
 3. **订阅匹配**：`wake_policy.on` 精确 / `market.*` 通配 + `where` 条件过滤；
-3.5 **账户收敛**：`trading.*` / `risk.*` 带 `account_id` 时只投绑定该账户的 agent
-   （没带就回落为广播，见 `_account_scoped_account_id`）；
+3.5 **主角收敛**：`trading.*` / `risk.*` 带 `account_id` 时只投绑定该账户的 agent；
+   `agent.*` 带 `agent_id` 时只投那个 agent（没带就回落为广播，见 `_scoped_agent_ids`）；
 4. **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent（防自激）；
 5. **注意力预算**：超每日唤醒配额只投 P0，P1/P2 丢弃（防刷屏）。
 
@@ -69,8 +69,21 @@ def _day_start(moment: datetime) -> datetime:
     return datetime.combine(local.date(), time.min, tzinfo=CN_TZ)
 
 
-#: 按账户收敛的事件前缀。`market.*` / `agent.*` / `competition.*` 不带账户语义，照常广播。
+#: 按账户收敛的事件前缀。`market.*` / `competition.*` 不带账户语义，照常广播。
 _ACCOUNT_SCOPED_PREFIXES = ("trading.", "risk.")
+#: 按 agent 收敛的事件前缀：事件主角就是 payload 里那个 agent（议程到点 / 生命周期）。
+_AGENT_SCOPED_PREFIX = "agent."
+
+
+def _parse_agent_id(raw: object) -> int | None:
+    """把 payload 里的 id 解析成 int；bool / float / 杂七杂八一律不认。"""
+    # bool 是 int 的子类，要排掉；float 也不认，免得把 `27.5` 截成 27 投给错的人。
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def _account_scoped_account_id(event: EventRecord) -> int | None:
@@ -82,15 +95,37 @@ def _account_scoped_account_id(event: EventRecord) -> int | None:
     """
     if not event.type.startswith(_ACCOUNT_SCOPED_PREFIXES):
         return None
-    raw = event.payload.get("account_id")
-    # 只认 int（bool 是 int 的子类，要排掉）与数字字符串；float / dict 之类一律不收敛，
-    # 免得把 `27.5` 截成 27 投给错的人。
-    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+    return _parse_agent_id(event.payload.get("account_id"))
+
+
+def _agent_scoped_agent_id(event: EventRecord) -> int | None:
+    """`agent.*` 事件里带了合法 `agent_id` 时返回它，否则 None（不收敛）。
+
+    事故背景（2026-11-23）：`agent.agenda_due` 的 payload 带 `agent_id=3`，却被广播给
+    所有订阅了 `agent.*` 的 agent，agent 4 醒来看到的是 agent 3 的议程。`agent.*` 的主角
+    写得很明确，直接按 payload 收敛。退化规则与账户收敛一致：没带 / 不是数字就广播。
+    """
+    if not event.type.startswith(_AGENT_SCOPED_PREFIX):
         return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return None
+    return _parse_agent_id(event.payload.get("agent_id"))
+
+
+async def _scoped_agent_ids(
+    event: EventRecord, audience: AccountAudiencePort | None
+) -> set[int] | None:
+    """这条事件只该投给哪些 agent；`None` 表示不收敛（广播）。
+
+    - `agent.*` 带 `agent_id` → 只投该 agent（不需要 audience port）；
+    - `trading.*` / `risk.*` 带 `account_id` 且装配了 audience → 投绑定该账户的 agent；
+    - 其余情况（没带 id / 未装配 audience）→ `None`，保持广播。
+    """
+    agent_id = _agent_scoped_agent_id(event)
+    if agent_id is not None:
+        return {agent_id}
+    account_id = _account_scoped_account_id(event)
+    if account_id is not None and audience is not None:
+        return await audience.agents_for_account(account_id)
+    return None
 
 
 @dataclass(slots=True)
@@ -147,11 +182,8 @@ class PublishEvent:
         await _run_hooks(self.store, record)
 
         policies = await self.store.list_policies()
-        # 账户收敛一次查完（不在循环里按 policy 查）：同一账户对整条事件只有一个受众。
-        scoped_account_id = _account_scoped_account_id(record)
-        account_audience: set[int] | None = None
-        if scoped_account_id is not None and self.audience is not None:
-            account_audience = await self.audience.agents_for_account(scoped_account_id)
+        # 主角收敛一次算完（账户受众也不在循环里按 policy 查）：整条事件只有一个受众集合。
+        scoped_agents = await _scoped_agent_ids(record, self.audience)
         woken: list[int] = []
         skipped: list[int] = []
         for policy in policies:
@@ -162,8 +194,9 @@ class PublishEvent:
             if outcome is MatchOutcome.REFLOW:
                 skipped.append(policy.agent_id)
                 continue
-            # 账户收敛：交易/风控事件只投绑定该账户的 agent（空集 = 一个都不投）
-            if account_audience is not None and policy.agent_id not in account_audience:
+            # 主角收敛：交易/风控事件只投绑定该账户的 agent、agent 事件只投主角
+            # （空集 = 一个都不投，与「不收敛」的 None 不同）
+            if scoped_agents is not None and policy.agent_id not in scoped_agents:
                 skipped.append(policy.agent_id)
                 continue
             # 预算裁剪：P0 永远投递，P1/P2 超预算丢弃

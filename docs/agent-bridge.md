@@ -120,7 +120,11 @@ agent 操作 ──► 平台(事件落库) ──► 领域处理 ──► 产
 
 **为什么是核心**：有了持久化事件流，才有"会话"可管理、可重放、可审计；才有"订阅"（agent 按 wake_policy 声明关注什么事件）；才有"唤醒"（事件命中订阅 → 入队 → bridge.push）。
 
-**订阅匹配 + 账户收敛（`shared/events/application/publish.py`）**：`match_subscription(policy, record)` 是纯函数，只回答"这条事件的 type/where 命中这个 policy 吗"，不碰账户模型。命中之后、进预算裁剪之前还有一道**投递收敛**：`type` 以 `trading.` 或 `risk.` 开头、且 `payload.account_id` 能解析成正整数时，取 `audience = AccountAudiencePort.agents_for_account(account_id)`（只读投影 `agent_account_binding`，且只算 `agent.status='active'` 的 agent，已撤销绑定 `revoked_at IS NOT NULL` 不算），`policy.agent_id not in audience` 直接 skip——**不做预算裁剪、不入队**。账户存在但没绑 agent、或 `account_id` 在库里查不到（`audience` 空集）→ 一个都不投，事件只落 `event` 表；`payload` 没带 `account_id` 或不是数字 → **保守退化回广播**（宁可多投一次，也不要因为漏带字段静默丢唤醒）。归类别的、`market.*`、`agent.*`、`system.kill_switch` 等事件不受影响，照旧按订阅广播。动机是 2026-11-23 的事故：临时账户 27 的 `trading.order_filled` 被广播给无关的 agent 3 / agent 4，醒来后 `order_query` 404，白烧一轮上下文。
+**订阅匹配 + 账户收敛（`shared/events/application/publish.py`）**：`match_subscription(policy, record)` 是纯函数，只回答"这条事件的 type/where 命中这个 policy 吗"，不碰账户模型。命中之后、进预算裁剪之前还有一道**投递收敛**：`type` 以 `trading.` 或 `risk.` 开头、且 `payload.account_id` 能解析成正整数时，取 `audience = AccountAudiencePort.agents_for_account(account_id)`（只读投影 `agent_account_binding`，且只算 `agent.status='active'` 的 agent，已撤销绑定 `revoked_at IS NOT NULL` 不算），`policy.agent_id not in audience` 直接 skip——**不做预算裁剪、不入队**。账户存在但没绑 agent、或 `account_id` 在库里查不到（`audience` 空集）→ 一个都不投，事件只落 `event` 表；`payload` 没带 `account_id` 或不是数字 → **保守退化回广播**（宁可多投一次，也不要因为漏带字段静默丢唤醒）。归类别的、`market.*`、`system.kill_switch` 等事件不受影响，照旧按订阅广播。动机是 2026-11-23 的事故：临时账户 27 的 `trading.order_filled` 被广播给无关的 agent 3 / agent 4，醒来后 `order_query` 404，白烧一轮上下文。
+
+**agent 主角收敛（同一道关，2026-11-23 扩展）**：`type` 以 `agent.` 开头、且 `payload.agent_id` 能解析成正整数时，只投给那个 agent（`_scoped_agent_ids` 直接取 payload，不需要账户投影）；没带 / 不是数字同样回落广播。事故背景是 `agent.agenda_due`（payload 带 `agent_id=3`）被 `agent.*` 订阅广播给 agent 4——agent 4 醒来看到的是 agent 3 的议程。`agent.deleted` / `agent.unbound` / `agent.status_changed` 同理，只叫醒被点名的那个人。
+
+**读侧同口径**：`GET /api/v1/events` 认 agent 身份，返回前按 `domain/visibility.py` 的 `visible_to_agent` 过滤——`subject_type='agent'` 不是自己、或 `payload.agent_id` 点名别人 → 不返回；市场/交易/风控等公共事件照常可见。`SqlEventStore.list_events` 把同一规则编译成 `payload->>'agent_id'` 条件，在库里过滤以保证分页不被别人的事件占满，返回前再用同一函数过一遍（规则只有一份）。不做成「只返回订阅命中的」：listener 的「最近事件」段就是靠它补齐合并投递后的上下文。
 
 ## 5. 容错契约（异常性处理）
 
