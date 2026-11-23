@@ -230,12 +230,7 @@ export function AccountDetailPage() {
       </Card>
 
       {account.archived ? null : (
-        <OrderPanel
-          preset={preset}
-          accountId={account.account_id}
-          // `/portfolio/account` 不认 account_id，资金只能从本详情响应取（见 OrderPanel 注释）
-          availableCash={account.available_cash}
-        />
+        <OrderPanel preset={preset} accountId={account.account_id} />
       )}
 
       <Card>

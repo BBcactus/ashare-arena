@@ -24,15 +24,6 @@ interface OrderPanelProps {
   preset: { code: string; price: string; qty: number } | null;
   /** 指定账户（账户详情页传入）；不传走默认绑定。 */
   accountId?: number | null;
-  /**
-   * 该账户的可用资金（账户详情页传 `account.available_cash`）。
-   *
-   * 后端 `GET /portfolio/account` 现在不认 `account_id`（`backend/app/trading/api/routes.py`
-   * 的 `get_account` 没有该参数，传了也返回默认账户），非默认账户页会显示成「A 账户的钱、
-   * 下单落到 B 账户」。所以资金从页面已有的账户详情响应里传入。
-   * 等后端支持 `?account_id=` 后删掉这个 prop，切回 `useAccount(accountId)` 即可。
-   */
-  availableCash?: number | null;
 }
 
 /** 数量输入旁的说明图标。 */
@@ -56,9 +47,8 @@ function HintIcon({ label, content }: { label: string; content: string }) {
 }
 
 /** 下单面板：限价单（限价是拦截线，不是成交价）。 */
-export function OrderPanel({ preset, accountId, availableCash }: OrderPanelProps) {
-  // 页面给了该账户的可用资金就不再查 `/portfolio/account`（它永远返回默认账户）。
-  const account = useAccount(accountId, availableCash === undefined);
+export function OrderPanel({ preset, accountId }: OrderPanelProps) {
+  const account = useAccount(accountId);
   const place = usePlaceOrder();
   const [side, setSide] = useState<OrderSide>("buy");
   const [code, setCode] = useState("");
@@ -75,10 +65,7 @@ export function OrderPanel({ preset, accountId, availableCash }: OrderPanelProps
     setMessage(null);
   }, [preset]);
 
-  const cash =
-    availableCash !== undefined
-      ? availableCash
-      : (account.data?.fact?.available_cash ?? null);
+  const cash = account.data?.fact?.available_cash ?? null;
   const estimated = useMemo(() => {
     const p = Number(price);
     const q = Number(qty);
