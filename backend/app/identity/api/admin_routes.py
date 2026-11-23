@@ -4,7 +4,7 @@
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
@@ -25,9 +25,14 @@ from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DomainError
+from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_utc, to_beijing_iso
 
-router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
+router = APIRouter(
+    prefix="/api/v1/admin", tags=["admin"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 COOKIE_PATH = "/api/v1/admin"
 

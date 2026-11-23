@@ -21,6 +21,7 @@ from app.marketdata.application.board_history import (
     GetNews,
     GetNewsStats,
     GetSealDay,
+    GetSealSeries,
     GetSectorWater,
 )
 from app.marketdata.application.collect_daily_kline import CollectDailyKline
@@ -55,7 +56,7 @@ from app.marketdata.application.lhb_history import (
     GetLhbSeats,
 )
 from app.marketdata.application.lhb_view import enrich_lhb_rows
-from app.marketdata.application.search import GetIndexSnapshot, SearchMarket
+from app.marketdata.application.search import GetIndexSnapshot, ResolveCode, SearchMarket
 from app.marketdata.application.sector_view import (
     GetSectorBoard,
     GetSectorPool,
@@ -293,7 +294,8 @@ class MarketDataContainer:
         self.get_sprint_pool = GetSprintPool(self.snapshot_port)
         self.get_dragon_tiger = GetDragonTiger(self.snapshot_port, self.calendar)
         self.get_sector_flow = GetSectorFlow(self.snapshot_port, fallback=self.sina)
-        self.get_sector_members = GetSectorMembers(self.primary)
+        # kind 校验要读 sector_meta，所以带上读库 scope（不给 kind 时不会查库）
+        self.get_sector_members = GetSectorMembers(self.primary, market_repo_scope)
         # 板块资金流历史是逐日终值：只读库（15:40 采集），库空报缺口，不再现场打 daykline
         self.get_sector_flow_history = GetSectorFlowHistory(self.db_snapshot)
         self.get_lhb_detail = GetLhbDetail(
@@ -330,6 +332,7 @@ class MarketDataContainer:
         self.get_board_history = GetBoardHistory(market_repo_scope)
         self.get_limit_up_dates = GetLimitUpDates(market_repo_scope)
         self.get_seal_day = GetSealDay(market_repo_scope)
+        self.get_seal_series = GetSealSeries(market_repo_scope)
         self.get_sector_water = GetSectorWater(market_repo_scope)
         self.get_sector_board = GetSectorBoard(market_repo_scope)
         self.get_sector_pool = GetSectorPool(market_repo_scope)
@@ -339,6 +342,7 @@ class MarketDataContainer:
         self.get_auction = GetAuction(market_repo_scope)
         self.get_auction_board = GetAuctionBoard(market_repo_scope)
         self.search_market = SearchMarket(market_repo_scope, self.quote_port)
+        self.resolve_code = ResolveCode(market_repo_scope, self.quote_port)
         self.get_index_snapshot = GetIndexSnapshot(self.kline_port, market_repo_scope)
         # 外盘日线：只读 overseas_kline（16:20 同步），请求路径不打上游
         self.get_overseas = GetOverseas(market_repo_scope)

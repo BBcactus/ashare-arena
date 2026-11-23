@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
 from app.identity.api.deps import AgentIdentityDep, UserDep
@@ -29,8 +29,13 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import NotFound
+from app.shared.kernel.query import reject_unknown_query_params
 
-router = APIRouter(prefix="/api/v1", tags=["events"])
+router = APIRouter(
+    prefix="/api/v1", tags=["events"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 
 async def _with_preset_context(session, agent, data: dict[str, Any]) -> dict[str, Any]:

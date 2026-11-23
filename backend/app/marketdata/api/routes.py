@@ -354,9 +354,20 @@ async def sector_profile(
 
 
 @router.get("/sector/{sector_code}/members")
-async def get_sector_members(sector_code: str, request: Request):
-    result = await _container(request).get_sector_members.execute(sector_code)
-    return api_ok(result.to_dict())
+async def get_sector_members(
+    sector_code: str,
+    request: Request,
+    kind: str | None = Query(None, description="只校验不筛选：industry/concept，对不上 422"),
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = MAX_PAGE_SIZE,
+):
+    """板块成分股当前快照（上游 clist，单次批量）：成分股字段见 `gap_fields`。"""
+    result = await _container(request).get_sector_members.execute(sector_code, kind=kind)
+    payload = result.to_dict()
+    fact = payload.get("fact")
+    if fact:
+        payload["fact"] = page_fact(fact, key="members", page=page, page_size=page_size)
+    return api_ok(payload)
 
 
 @router.get("/sector/{sector_code}/flow-history")
@@ -413,6 +424,17 @@ async def search_market(
     return api_ok(result.to_dict())
 
 
+@router.get("/resolve")
+async def resolve_code(request: Request, q: str, limit: int = Query(5, ge=1, le=20)):
+    """名称/拼音/代码 → 候选代码（多命中全给，不猜）。
+
+    agent 拿到的常是「东晶电子」而不是 002199，用它换成代码再调行情/下单工具。
+    `resolved` 只有在精确命中或唯一候选时才非空；`ambiguous=true` 时自己按板块/涨幅判断。
+    """
+    result = await _container(request).resolve_code.execute(q, limit=limit)
+    return api_ok(result.to_dict())
+
+
 @router.get("/index-snapshot")
 async def get_index_snapshot(request: Request):
     """6 个 A 股指数最新点位 + 10 个外盘指数（顶栏指数带与首页卡片共用）。"""
@@ -441,6 +463,24 @@ async def get_overseas(
 async def get_seal_snapshot(request: Request):
     """封单走势：当日各时点封单家数/总额/平均封单比（本地库）。"""
     result = await _container(request).get_seal_day.execute()
+    return api_ok(result.to_dict())
+
+
+@router.get("/seal-snapshot/{code}")
+async def get_seal_series(
+    code: str,
+    request: Request,
+    trade_date: DateQuery = None,
+    days: int = Query(5, ge=1, le=20),
+):
+    """单票封单时序（打板细节）：按交易日 × 4 个时点看封单额/封单比/炸板次数。
+
+    数据来自 `seal_snapshot`（10:00/11:00/14:30/15:00 四个时点）；没进过涨停池的票
+    没有记录，返回空 + `gap`，不当 0。给 `trade_date` 只看那一天，不给则取最近 `days` 个有记录的交易日。
+    """
+    result = await _container(request).get_seal_series.execute(
+        code, trade_date=trade_date, days=days
+    )
     return api_ok(result.to_dict())
 
 

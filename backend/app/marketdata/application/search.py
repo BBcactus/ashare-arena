@@ -18,6 +18,7 @@ from app.marketdata.domain.ports import KlinePort, QuotePort
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult, jsonable
 from app.shared.kernel.time import now_cn
+from app.shared.kernel.trading_rules import exchange_of
 
 logger = logging.getLogger(__name__)
 
@@ -101,17 +102,89 @@ class SearchMarket:
         )
 
     async def _quotes_for(self, codes: list[str], notes: list[str]) -> dict:
-        if self._quotes is None or not codes:
-            return {}
-        try:
-            quotes = await self._quotes.get_quotes(codes)
-        except Exception:  # pragma: no cover - 行情缺失不该让搜索失败
-            logger.exception("搜索补行情失败")
-            notes.append("行情源不可用，搜索结果不含现价")
-            return {}
-        if isinstance(quotes, dict):
-            return quotes
-        return {getattr(quote, "code", ""): quote for quote in quotes}
+        return await fetch_quotes(self._quotes, codes, notes)
+
+
+async def fetch_quotes(port: QuotePort | None, codes: list[str], notes: list[str]) -> dict:
+    """批量补现价（搜索 / 代码解析共用）：行情源失败只记 note，不让读接口失败。"""
+    if port is None or not codes:
+        return {}
+    try:
+        quotes = await port.get_quotes(codes)
+    except Exception:  # pragma: no cover - 行情缺失不该让搜索失败
+        logger.exception("搜索补行情失败")
+        notes.append("行情源不可用，搜索结果不含现价")
+        return {}
+    if isinstance(quotes, dict):
+        return quotes
+    return {getattr(quote, "code", ""): quote for quote in quotes}
+
+
+class ResolveCode:
+    """名称/拼音/代码 → 候选代码（多命中全给，不猜）。
+
+    为什么单独一条读路径：agent 收到的常是「东晶电子」这种名称，而所有下单/行情工具
+    都要 6 位代码。搜索接口顺手带板块与行情；这里只把它收敛成「候选 + 是否精确」，
+    **命中多个就都返回**，让 agent 自己按涨幅/板块确认，而不是拿第一条当答案。
+    """
+
+    def __init__(self, repo_scope: RepoScope, quotes: QuotePort | None = None) -> None:
+        self._repo_scope = repo_scope
+        self._quotes = quotes
+
+    async def execute(self, q: str, *, limit: int = 5) -> ToolResult:
+        keyword = (q or "").strip()
+        if not keyword:
+            raise InvalidArgument("q 不能为空")
+        if limit < 1 or limit > 20:
+            raise InvalidArgument("limit 必须在 1..20")
+        async with self._repo_scope() as repo:
+            rows = await repo.search_securities(keyword, limit=limit)  # type: ignore[attr-defined]
+
+        notes: list[str] = []
+        quotes = await fetch_quotes(self._quotes, [row["code"] for row in rows], notes)
+        lookup = keyword.lower()
+        candidates = [
+            {
+                "code": row["code"],
+                "name": row["name"],
+                "exchange": exchange_of(row["code"]),
+                "board": row.get("board"),
+                "is_st": row.get("is_st"),
+                "price": jsonable(getattr(quotes.get(row["code"]), "price", None)),
+                "change_pct": jsonable(getattr(quotes.get(row["code"]), "change_pct", None)),
+            }
+            for row in rows
+        ]
+        if not candidates:
+            return ToolResult.missing(
+                "resolve.not_found",
+                evidence=f"securities（本地库）没有匹配「{keyword}」的证券",
+                as_of=now_cn(),
+                notes=["换全称或拼音首字母（如 yhdz）；已知代码直接传 6 位代码"],
+            )
+        exact = next(
+            (
+                item
+                for item in candidates
+                if item["code"] == lookup or (item["name"] or "").lower() == lookup
+            ),
+            None,
+        )
+        fact = {
+            "query": keyword,
+            "count": len(candidates),
+            "exact": exact is not None,
+            "ambiguous": exact is None and len(candidates) > 1,
+            "resolved": exact or (candidates[0] if len(candidates) == 1 else None),
+            "candidates": candidates,
+        }
+        return ToolResult.ok_result(
+            fact,
+            as_of=now_cn(),
+            evidence="securities 拼音索引 + 实时行情（价格缺失留空，不是 0）",
+            notes=notes,
+        )
 
 
 class GetIndexSnapshot:

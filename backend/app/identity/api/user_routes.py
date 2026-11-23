@@ -10,7 +10,7 @@ import contextlib
 from datetime import datetime, time
 from typing import Literal
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from app.agent.application.feed import (
@@ -79,9 +79,14 @@ from app.shared.kernel.base_url import public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import combine_cn, now_cn, now_utc, to_beijing_iso, trade_date_of
 
-router = APIRouter(prefix="/api/v1", tags=["auth"])
+router = APIRouter(
+    prefix="/api/v1", tags=["auth"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 
 class RegisterBody(BaseModel):

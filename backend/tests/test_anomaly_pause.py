@@ -247,8 +247,11 @@ def test_admin_risk_routes_are_guarded_by_risk_permissions():
     """每个后台风控路由都挂权限依赖：读 = risk:param:write，写 = risk:killswitch:write。"""
     seen: dict[str, set[str | None]] = {}
     for route in admin_risk_routes.router.routes:
+        # 只看带权限点的依赖：router 级还挂着参数守门等无权限依赖（item 152）
         permissions = {
-            getattr(dep.call, "permission", None) for dep in route.dependant.dependencies
+            getattr(dep.call, "permission", None)
+            for dep in route.dependant.dependencies
+            if getattr(dep.call, "permission", None)
         }
         seen[route.path] = permissions
     assert seen == {

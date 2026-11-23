@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 
-from app.marketdata.application.search import SearchMarket
+from app.marketdata.application.search import ResolveCode, SearchMarket
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.pinyin import pinyin_of
 
@@ -105,3 +105,37 @@ def test_limit_is_capped():
         pass
     else:  # pragma: no cover
         raise AssertionError("limit 上限 50")
+
+
+# ---------------------------------------------------------------- 名称→代码解析（item 152）
+def test_resolve_code_by_name_returns_candidates():
+    result = asyncio.run(ResolveCode(_scope(_Repo()), _Quotes()).execute("银河电子"))
+    assert result.fact is not None
+    assert result.fact["count"] == 1
+    assert result.fact["exact"] is True
+    assert result.fact["ambiguous"] is False
+    assert result.fact["resolved"]["code"] == "002519"
+    assert result.fact["candidates"][0]["exchange"] == "SZ"
+    assert result.fact["candidates"][0]["price"] == "10.70"
+
+
+def test_resolve_code_ambiguous_does_not_guess():
+    result = asyncio.run(ResolveCode(_scope(_Repo()), None).execute("银河"))
+    assert result.fact is not None
+    assert [row["code"] for row in result.fact["candidates"]] == ["002519", "000806"]
+    assert result.fact["exact"] is False
+    assert result.fact["ambiguous"] is True
+    assert result.fact["resolved"] is None
+
+
+def test_resolve_code_empty_and_miss():
+    usecase = ResolveCode(_scope(_Repo()), None)
+    try:
+        asyncio.run(usecase.execute("   "))
+    except InvalidArgument:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("空 q 应抛 InvalidArgument")
+    result = asyncio.run(usecase.execute("zzzz"))
+    assert result.fact is None
+    assert "resolve.not_found" in result.gap

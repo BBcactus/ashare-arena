@@ -16,6 +16,7 @@ from app.identity.api.admin_deps import require_admin
 from app.identity.domain.admin import AdminPrincipal
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.query import reject_unknown_query_params
 from app.system.application.config import (
     DEFAULT_HISTORY_LIMIT,
     MAX_HISTORY_LIMIT,
@@ -34,7 +35,11 @@ from app.system.domain.config import (
 )
 from app.system.infrastructure.config_repository import SqlConfigRepository
 
-router = APIRouter(prefix="/api/v1/admin/config", tags=["admin-config"])
+router = APIRouter(
+    prefix="/api/v1/admin/config", tags=["admin-config"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 _ReadDep = Annotated[AdminPrincipal, Depends(require_admin(READ_PERMISSION))]
 _WriteDep = Annotated[AdminPrincipal, Depends(require_admin(WRITE_PERMISSION))]

@@ -39,6 +39,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.infrastructure.models import (
     CapitalAccount,
     OmsLedger,
@@ -46,7 +47,11 @@ from app.trading.infrastructure.models import (
     OmsTrade,
 )
 
-router = APIRouter(prefix="/api/v1/admin", tags=["admin-user"])
+router = APIRouter(
+    prefix="/api/v1/admin", tags=["admin-user"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 _AdminReadDep = Annotated[AdminPrincipal, Depends(require_admin("identity:user:read"))]
 _AdminWriteDep = Annotated[AdminPrincipal, Depends(require_admin("identity:user:write"))]
 

@@ -158,7 +158,27 @@ async def test_rest_rejects_unknown_param_on_new_market_route() -> None:
     assert {"kind", "page", "page_size", "sort"} <= set(detail["expected"])
 
 
-GUARDED_PREFIXES = ("/api/v1/market/", "/api/v1/analysis/")
+#: 已挂守门的路由模块前缀（item 143 行情/分析 → item 152 交易/agent/身份/竞技/后台）。
+#: 按模块而不是按 URL 前缀列举：同一个包里的 admin 与用户侧路由往往同前缀不同 router，
+#: 用模块名能表达「这个包里的 GET 全都要挂」，新增路由自动纳入。
+GUARDED_MODULES = (
+    "app.marketdata.api.",
+    "app.analysis.api.",
+    "app.trading.api.",
+    "app.agent.api.",
+    "app.identity.api.",
+    "app.competition.api.",
+    "app.shared.events.api.",
+    "app.system.api.admin_",
+    "app.notification.api.admin_routes",
+)
+
+#: 明确不在 item 152 范围的 GET 路由（通知用户侧 / 系统调度 / 策略只读投影）。
+NOT_YET_GUARDED_MODULES = (
+    "app.notification.api.routes",
+    "app.system.api.routes",
+    "app.strategy.api.routes",
+)
 
 
 def _has_guard(dependant: Any) -> bool:
@@ -171,18 +191,57 @@ def _has_guard(dependant: Any) -> bool:
     return False
 
 
-def test_every_market_and_analysis_route_is_guarded() -> None:
-    """守门是 router 级依赖：新建/挪动路由不能漏挂，否则参数又会被静默忽略。
+def test_every_guarded_module_route_is_guarded() -> None:
+    """守门是 router 级依赖：新建/挪动路由不能漏挂，否则参数又会被静默忽略。"""
+    covered = {
+        module
+        for module in GUARDED_MODULES
+        if any(route.endpoint.__module__.startswith(module) for route in _walk(app.routes))
+    }
+    # 模块名写错（重构挪包）时上面会是空集合，这条断言把「测试自己失效」也拦住
+    assert covered == set(GUARDED_MODULES), f"这些模块名没对应到任何路由：{set(GUARDED_MODULES) - covered}"
 
-    只覆盖行情与分析（agent 读的主战场）；交易/管理类路由的参数契约另有
-    `test_query_param_contract.py` 守，不在本用例范围。
-    """
     unguarded = [
+        f"{route.endpoint.__module__} {route.path}"
+        for route in _walk(app.routes)
+        if route.endpoint.__module__.startswith(GUARDED_MODULES)
+        and not _has_guard(route.dependant)
+    ]
+    assert not unguarded, f"这些路由没挂 reject_unknown_query_params：{unguarded}"
+
+    # 反向：范围外的模块不许悄悄混进已守门名单（挂守门前要先核前端参数）
+    stray = [
         route.path
         for route in _walk(app.routes)
-        if route.path.startswith(GUARDED_PREFIXES) and not _has_guard(route.dependant)
+        if route.endpoint.__module__.startswith(NOT_YET_GUARDED_MODULES)
+        and _has_guard(route.dependant)
     ]
-    assert not unguarded, f"这些行情/分析路由没挂 reject_unknown_query_params：{unguarded}"
+    assert not stray, f"这些路由在范围外却挂了守门，请先核对调用方参数再更新名单：{stray}"
+
+
+#: 五组各取一条代表路由：未知参数必须在路由依赖（鉴权/取库）之前被拦住。
+GROUP_SMOKE_PATHS = [
+    "/api/v1/portfolio/account",
+    "/api/v1/desk",
+    "/api/v1/agents",
+    "/api/v1/contests",
+    "/api/v1/admin/audit",
+    "/api/v1/admin/events",
+    "/api/v1/admin/notifications/stats",
+]
+
+
+@pytest.mark.parametrize("path", GROUP_SMOKE_PATHS)
+async def test_every_group_rejects_unknown_param_before_auth(path: str) -> None:
+    """裸客户端（不装配容器、无 cookie）：未知参数先 422，说明守门跑在鉴权前。"""
+    async with _bare_client() as client:
+        response = await client.get(path, params={"zzz": 1})
+    assert response.status_code == 422, response.text
+    detail = response.json()["data"]["detail"]
+    assert detail["unknown"] == ["zzz"]
+    # 零参数路由（/desk、/agents）的 expected 就是空列表：说明「这个接口不收查询参数」，
+    # 不能因此判失败；这里只要求字段存在且是列表，调用方拿得到明确答复。
+    assert detail["expected"] == [] or set(detail["expected"])
 
 
 def test_declared_names_include_legacy_alias() -> None:

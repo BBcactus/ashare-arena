@@ -108,6 +108,11 @@ def _chunks(rows: list[dict], size: int = _CHUNK):
         yield rows[start : start + size]
 
 
+def _num(value) -> float | None:
+    """Numeric 列 → float；None 保持 None（缺数据不当 0，见 CLAUDE.md 铁律）。"""
+    return None if value is None else float(value)
+
+
 def _pool_row(stock: ZtStock | ZbStock | DtStock, trade_date, ingested_at: datetime) -> dict:
     row = {
         "code": stock.code,
@@ -1493,6 +1498,109 @@ class SqlSyncRepository:
         }
 
     # ---------------------------------------------------------------- 板块全景（只读）
+    async def sector_meta_row(self, board_code: str) -> dict | None:
+        """板块分类：给「kind 校验 + 板块名」用，本地没有该板块返回 None。"""
+        row = (
+            await self._session.execute(
+                select(SectorMeta.board_code, SectorMeta.board_name, SectorMeta.kind).where(
+                    SectorMeta.board_code == board_code
+                )
+            )
+        ).first()
+        if row is None:
+            return None
+        return {"board_code": row[0], "board_name": row[1], "kind": row[2]}
+
+    async def seal_series(self, code: str, *, trade_date=None, days: int = 5) -> dict:
+        """单票封单时序：最近 N 个**有记录**的交易日 × 各时点（打板细节）。
+
+        只有 10:00/11:00/14:30/15:00 四个时点采过、且当日进过涨停池的票才有行；
+        没记录就是没打过板，返回空列表让调用方报 gap，**不补 0 也不猜**。
+        """
+        dates_stmt = select(SealSnapshot.trade_date).where(SealSnapshot.code == code)
+        if trade_date is not None:
+            dates = [trade_date] if await self._session.scalar(
+                dates_stmt.where(SealSnapshot.trade_date == trade_date).limit(1)
+            ) else []
+        else:
+            found = (
+                (
+                    await self._session.execute(
+                        dates_stmt.distinct()
+                        .order_by(SealSnapshot.trade_date.desc())
+                        .limit(days)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            dates = sorted(found)
+        if not dates:
+            return {
+                "code": code,
+                "name": None,
+                "dates": [],
+                "slots": [],
+                "daily": [],
+                "latest_ts": None,
+            }
+        rows = (
+            (
+                await self._session.execute(
+                    select(SealSnapshot)
+                    .where(
+                        SealSnapshot.code == code,
+                        SealSnapshot.trade_date.in_(dates),
+                    )
+                    .order_by(SealSnapshot.trade_date, SealSnapshot.slot)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        slots = [
+            {
+                "trade_date": row.trade_date.isoformat(),
+                "slot": row.slot,
+                "ts": row.ts,
+                "price": _num(row.price),
+                "seal_amount": _num(row.seal_amount),
+                "seal_ratio": _num(row.seal_ratio),
+                "break_count": row.break_count,
+                "board_count": row.board_count,
+                "first_limit_time": row.first_limit_time,
+                "late": bool(row.late),
+            }
+            for row in rows
+        ]
+        daily: list[dict] = []
+        for day in dates:
+            points = [slot for slot in slots if slot["trade_date"] == day.isoformat()]
+            if not points:
+                continue
+            last = points[-1]
+            daily.append(
+                {
+                    "trade_date": last["trade_date"],
+                    "point_count": len(points),
+                    "last_slot": last["slot"],
+                    "seal_amount": last["seal_amount"],
+                    "seal_ratio": last["seal_ratio"],
+                    "board_count": last["board_count"],
+                    "break_count": last["break_count"],
+                    "first_limit_time": last["first_limit_time"],
+                    "price": last["price"],
+                }
+            )
+        return {
+            "code": code,
+            "name": rows[0].name if rows else None,
+            "dates": [day.isoformat() for day in dates],
+            "slots": slots,
+            "daily": daily,
+            "latest_ts": max((row.ts for row in rows if row.ts), default=None),
+        }
+
     async def sector_board_rows(self, *, kind: str = "industry", days: int = 6) -> dict:
         """板块榜：同一行只能用一个交易日的数据（水位 + 资金流必须同日）。
 

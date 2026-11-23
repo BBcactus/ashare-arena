@@ -47,9 +47,14 @@ from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DomainError, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import to_beijing_iso, to_cn, to_utc
 
-router = APIRouter(prefix="/api/v1/admin/audit", tags=["admin-audit"])
+router = APIRouter(
+    prefix="/api/v1/admin/audit", tags=["admin-audit"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 AUDIT_READ_PERMISSION = "audit:log:read"
 AUDIT_EXPORT_PERMISSION = "audit:log:export"

@@ -62,6 +62,22 @@ def board_of(code: str) -> Board:
     return Board.MAIN
 
 
+def exchange_of(code: str) -> str:
+    """按代码判断交易所：`SH` 沪 / `SZ` 深 / `BJ` 北交所。
+
+    agent 拿到的常是股票名称，解析成代码后还要知道去哪个市场取数；
+    沪市 6 开头（含 900 开头的 B 股），深市 0/2/3 开头，北交所 4/8 开头与 920。
+    """
+    c = normalize_code(code)
+    if c.startswith("920"):
+        return "BJ"
+    if c.startswith(("4", "8")):
+        return "BJ"
+    if c.startswith(("6", "9")):
+        return "SH"
+    return "SZ"
+
+
 def is_st(name: str | None) -> bool:
     """名称含 ST / *ST / S*ST 视为风险警示股（大小写不敏感）。"""
     if not name:

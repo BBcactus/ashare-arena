@@ -23,13 +23,18 @@ from app.identity.domain.admin import AdminPrincipal
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.query import reject_unknown_query_params
 from app.system.application.data_health import CalendarPort, GetDataHealth
 from app.system.application.data_repair import RepairDataHealth
 from app.system.domain.config import WRITE_PERMISSION
 from app.system.domain.data_health import READ_PERMISSION
 from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
 
-router = APIRouter(prefix="/api/v1/admin/data-health", tags=["admin-data-health"])
+router = APIRouter(
+    prefix="/api/v1/admin/data-health", tags=["admin-data-health"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 _ReadDep = Annotated[AdminPrincipal, Depends(require_admin(READ_PERMISSION))]
 _WriteDep = Annotated[AdminPrincipal, Depends(require_admin(WRITE_PERMISSION))]

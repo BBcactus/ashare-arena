@@ -18,6 +18,7 @@ from app.identity.domain.admin import AdminPrincipal
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Conflict, DataUnavailable
+from app.shared.kernel.query import reject_unknown_query_params
 from app.system.application.datasources import (
     CollectionSwitch,
     GetDatasourceHealth,
@@ -36,7 +37,11 @@ from app.system.domain.datasource import (
 from app.system.infrastructure.config_repository import SqlConfigRepository
 from app.system.infrastructure.datasource_probe import MarketDatasourceProber
 
-router = APIRouter(prefix="/api/v1/admin/datasources", tags=["admin-datasources"])
+router = APIRouter(
+    prefix="/api/v1/admin/datasources", tags=["admin-datasources"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 _ReadDep = Annotated[AdminPrincipal, Depends(require_admin(READ_PERMISSION))]
 _WriteDep = Annotated[AdminPrincipal, Depends(require_admin(WRITE_PERMISSION))]

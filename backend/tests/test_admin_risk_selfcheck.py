@@ -194,6 +194,8 @@ def test_checks_route_is_guarded_by_risk_param_write():
         route.path: {
             getattr(dependency.call, "permission", None)
             for dependency in route.dependant.dependencies
+            # 只看带权限点的依赖：router 级还挂着参数守门等无权限依赖（item 152）
+            if getattr(dependency.call, "permission", None)
         }
         for route in admin_risk_routes.router.routes
     }

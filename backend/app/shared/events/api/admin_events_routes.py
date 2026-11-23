@@ -42,9 +42,14 @@ from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DomainError
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import to_utc
 
-router = APIRouter(prefix="/api/v1/admin/events", tags=["admin-events"])
+router = APIRouter(
+    prefix="/api/v1/admin/events", tags=["admin-events"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 EVENT_READ_PERMISSION = "event:stream:read"
 EVENT_REPLAY_PERMISSION = "event:stream:replay"

@@ -7,12 +7,13 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from app.identity.api.deps import AgentIdentityDep, UserDep
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Conflict
+from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.api.binding_routes import (
     _account_payload,
     _container,
@@ -26,7 +27,11 @@ from app.trading.application.capital import (
 )
 from app.trading.domain.capital import MAX_ACCOUNT_CASH, MAX_ACTIVE_ACCOUNTS
 
-router = APIRouter(prefix="/api/v1", tags=["capital"])
+router = APIRouter(
+    prefix="/api/v1", tags=["capital"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 
 class OpenAccountBody(BaseModel):

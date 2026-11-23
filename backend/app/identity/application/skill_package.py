@@ -170,6 +170,12 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`stock_profile_get` `sector_board_get` `sector_pool_get` `ranking_get` `index_snapshot_get` `limit_down_pool_get` `zt_reasons_get`",
     ),
     (
+        "tools-market-detail.md",
+        "打板细节、板块成分与名称解析",
+        "板块成分股（谁还没涨）、把名称换成代码、看单票封单是变厚还是变薄（打板质量）",
+        "`sector_members_get` `resolve_code_get` `seal_snapshot_get`",
+    ),
+    (
         "tools-trading.md",
         "交易与账户",
         "下单/撤单、查委托与成交、查持仓与资金、看风控状态与拒单口径",
@@ -203,6 +209,12 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "行情补全工具（个股详情 / 板块 / 排行）",
         "个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因。",
         ("三之二、行情补全",),
+    ),
+    (
+        "tools-market-detail.md",
+        "打板细节工具（板块成分 / 名称解析 / 封单时序）",
+        "板块成分股、名称→代码、单票封单时序。",
+        ("三之三、打板细节",),
     ),
     (
         "tools-trading.md",
