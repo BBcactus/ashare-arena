@@ -72,6 +72,22 @@ def to_utc(dt: datetime) -> datetime:
     return to_cn(dt).astimezone(UTC)
 
 
+def to_beijing_iso(dt: datetime | None) -> str | None:
+    """面向用户的**时刻**字段统一序列化成北京时间 ISO 串（`+08:00` 偏移）。
+
+    为什么在出口做而不是落库做（见 `docs/api-reference.md`「时间字段」）：
+    - 库里 `timestamptz` 保持 UTC 是存储事实，改存储时区会污染历史数据与对账口径；
+    - 前端（Web / CLI / MCP 客户端）拿到的是展示值，直接按字符串切片（`slice(11, 16)`）
+      取时分，UTC 串会整体错 8 小时；
+    - 每个页面各自猜时区必然漂移，所以在唯一出口统一转一次。
+
+    日期字段（`trade_date`）不走这里——`date.isoformat()` 没有时区概念。
+    """
+    if dt is None:
+        return None
+    return to_cn(dt).isoformat()
+
+
 def trade_date_of(dt: datetime) -> date:
     """取该时刻对应的交易日（自然日，是否交易日由日历判断）。"""
     return to_cn(dt).date()

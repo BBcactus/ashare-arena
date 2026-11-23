@@ -19,6 +19,7 @@ from app.notification.infrastructure.repository import SqlNotificationRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.pagination import MAX_PAGE_SIZE
+from app.shared.kernel.time import to_beijing_iso
 
 router = APIRouter(prefix="/api/v1", tags=["notification"])
 
@@ -75,6 +76,6 @@ async def mark_read(user: UserDep, notification_id: int):
     return api_ok(
         {
             "id": row.id,
-            "read_at": row.read_at.isoformat() if row.read_at else None,
+            "read_at": to_beijing_iso(row.read_at),
         }
     )

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_utc, to_beijing_iso
 
 ONLINE_TTL_SECONDS = 90
 DEFAULT_KIND = "listener"
@@ -45,7 +45,7 @@ async def heartbeat(
     return {
         "agent_id": agent_id,
         "kind": kind,
-        "last_seen_at": at.isoformat(),
+        "last_seen_at": to_beijing_iso(at),
         "online": True,
         "ttl_seconds": ONLINE_TTL_SECONDS,
         # 顺带把「服务器这版是什么」告诉心跳方：listener 自己就能判断要不要更新
@@ -72,7 +72,7 @@ async def presence_map(repo, agent_ids, *, now: datetime | None = None) -> dict[
         capabilities = getattr(row, "capabilities", None)
         out[agent_id] = {
             "online": is_online(last, now=at),
-            "last_seen_at": last.isoformat() if last else None,
+            "last_seen_at": to_beijing_iso(last),
             "listener_version": version,
             "capabilities": list(capabilities) if capabilities else [],
             "latest_version": __version__,

@@ -15,9 +15,10 @@ from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime, time
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.marketdata.domain.models import (
+    DragonTiger,
     DtStock,
     Kline,
     LhbDetail,
@@ -40,7 +41,13 @@ from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
 )
 from app.shared.kernel.errors import DataUnavailable
-from app.shared.kernel.time import CN_TZ, ZT_POOL_READY, combine_cn, now_cn
+from app.shared.kernel.time import (
+    CN_TZ,
+    DRAGON_TIGER_READY,
+    ZT_POOL_READY,
+    combine_cn,
+    now_cn,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -227,7 +234,50 @@ class DbSnapshotAdapter:
             for record in records
         ]
 
+    async def get_dragon_tiger(self, trade_date: date | None = None) -> list[DragonTiger]:
+        """龙虎榜（读 `lhb_record`）。
+
+        与实时源的语义保持一致：同一只票可能因多个上榜原因各有一条记录，列表按 code 去重、
+        保留 |净买入| 最大的一条；`buy_inst`/`sell_inst` 的**席位名称**库里没存（只有金额，
+        见 `LhbDetail`），这里给空元组，金额看 `/market/dragon-tiger/detail`。
+        """
+        if trade_date is None:
+            raise DataUnavailable("读库需要显式交易日")
+        async with self._scope() as session:
+            records = (
+                await session.execute(select(LhbRecord).where(LhbRecord.trade_date == trade_date))
+            ).scalars().all()
+        if not records:
+            raise DataUnavailable(
+                f"本地库没有 {trade_date} 龙虎榜（16:00 后跑 sync_marketdata --what lhb）"
+            )
+        merged: dict[str, DragonTiger] = {}
+        for record in records:
+            item = DragonTiger(
+                code=record.code,
+                name=record.name or record.code,
+                trade_date=trade_date,
+                net_buy=record.net_buy or Decimal(0),
+                buy_inst=(),
+                sell_inst=(),
+                reason=record.reason or "",
+                as_of=_cn_at(trade_date, time(16, 0)),
+                ingested_at=record.ingested_at,
+                source="db",
+            )
+            prev = merged.get(item.code)
+            if prev is None or abs(item.net_buy) > abs(prev.net_buy):
+                merged[item.code] = item
+        return list(merged.values())
+
     async def get_sector_flow(self, kind: str = "industry") -> list[SectorFlow]:
+        """板块资金流 + 水位：两张表可能停在不同的交易日。
+
+        水位 `sector_daily` 来自当日 clist 快照（`share`/`crowd` 只能从当天攒），资金流
+        `sector_flow_daily` 是东财按日沉淀的 daykline。当日资金流还没落库时**不能填 0**——
+        496 个板块整页 `¥0.00` 会被读成「今日资金全部持平」，实际是「今天没有数据」。
+        正确处理：回退到最近一个有资金流的交易日，逐行标 `flow_missing`，让上层报 gap/stale。
+        """
         async with self._scope() as session:
             latest = await session.scalar(
                 select(SectorDaily.trade_date)
@@ -237,6 +287,12 @@ class DbSnapshotAdapter:
             )
             if latest is None:
                 raise DataUnavailable(f"本地库没有 {kind} 板块数据")
+            # 只往回找，不拿比水位更晚的资金流（否则等于用一个未来日填今天的行）
+            flow_day = await session.scalar(
+                select(func.max(SectorFlowDaily.trade_date)).where(
+                    SectorFlowDaily.trade_date <= latest
+                )
+            )
             rows = (
                 await session.execute(
                     select(SectorDaily).where(
@@ -244,14 +300,20 @@ class DbSnapshotAdapter:
                     )
                 )
             ).scalars().all()
-            flows = {
-                row.board_code: row
-                for row in (
-                    await session.execute(
-                        select(SectorFlowDaily).where(SectorFlowDaily.trade_date == latest)
-                    )
-                ).scalars().all()
-            }
+            flows = (
+                {
+                    row.board_code: row
+                    for row in (
+                        await session.execute(
+                            select(SectorFlowDaily).where(
+                                SectorFlowDaily.trade_date == flow_day
+                            )
+                        )
+                    ).scalars().all()
+                }
+                if flow_day is not None
+                else {}
+            )
         result: list[SectorFlow] = []
         for row in rows:
             flow = flows.get(row.board_code)
@@ -259,23 +321,30 @@ class DbSnapshotAdapter:
                 SectorFlow(
                     sector_code=row.board_code,
                     sector_name=row.board_name,
-                    net_inflow=flow.main_net if flow and flow.main_net is not None else Decimal(0),
+                    net_inflow=flow.main_net if flow else None,
                     level={
                         "share": str(row.share) if row.share is not None else None,
                         "rank_pct": str(row.rank_pct) if row.rank_pct is not None else None,
                         "crowd": str(row.crowd) if row.crowd is not None else None,
                         "main_pct": str(flow.main_pct) if flow and flow.main_pct is not None else None,
+                        "trade_date": latest.isoformat(),
                         "source": "db",
                     },
-                    as_of=_cn_at(latest, time(15, 0)),
+                    # as_of 取资金流的交易日（金额来自那天），水位日期在 level.trade_date
+                    as_of=_cn_at(flow_day or latest, time(15, 0)),
                     ingested_at=row.ingested_at,
                     source="db",
                     kind=kind,
-                    change_pct=flow.change_pct if flow and flow.change_pct is not None else Decimal(0),
-                    amount=Decimal(0),
+                    change_pct=flow.change_pct if flow else None,
+                    amount=row.amount,
+                    up_count=row.up_count or 0,
+                    down_count=row.down_count or 0,
+                    flow_trade_date=flow_day if flow else None,
+                    flow_missing=flow is None,
                 )
             )
-        result.sort(key=lambda item: item.net_inflow, reverse=True)
+        # 有资金流的行按净流入降序在前；缺数据的行沉底，但保留（前端可选择显示「—」）
+        result.sort(key=lambda item: (item.net_inflow is None, -(item.net_inflow or 0)))
         return result
 
 
@@ -409,6 +478,15 @@ class LockedFirstSnapshot:
         if await self._locked(trade_date, ready_at or time(16, 0)):
             return await self._db.get_lhb_detail(trade_date)
         return await self._live.get_lhb_detail(trade_date)
+
+    async def get_dragon_tiger(self, trade_date: date | None = None) -> list[DragonTiger]:
+        """龙虎榜：16:00 后先读库，库内没有该日数据再回退上游（与三池同一套软优先语义）。"""
+        if await self._locked(trade_date, DRAGON_TIGER_READY):
+            try:
+                return await self._db.get_dragon_tiger(trade_date)
+            except DataUnavailable:
+                logger.info("%s 龙虎榜库内为空，回退实时源", trade_date)
+        return await self._live.get_dragon_tiger(trade_date)
 
     async def get_sector_flow(self, kind: str = "industry", **kwargs) -> list[SectorFlow]:
         # 板块资金流按「今天 15:30 之后」读库；盘中还是以实时接口为准

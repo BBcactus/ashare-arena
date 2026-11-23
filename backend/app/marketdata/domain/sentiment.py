@@ -27,6 +27,34 @@ def _ratio(value: Decimal | None) -> Decimal | None:
     return value.quantize(PCT, rounding=ROUND_HALF_UP)
 
 
+# 单日「昨日涨停股今日平均涨幅」的物理上限是当日涨停板幅度（主板 10% / 创业科创 20% /
+# 北交 30%），所以 ratio 口径下 |v| 不可能超过 0.30。超过它的一定是百分数。
+PREMIUM_RATIO_MAX = Decimal("0.30")
+
+
+def normalize_premium_ratio(value: Decimal | None) -> Decimal | None:
+    """把 `emotion_daily.premium_avg` 统一成 ratio（0.0769 = +7.69%）。
+
+    为什么需要这个函数（`docs/data-audit-2026-11-23.md` M4）：旧引擎写的是**百分数**
+    （-3.4 = -3.4%），2026-11-23 起新引擎写 ratio（0.0769）。历史页直接把库值乘 100 显示，
+    于是 -3.4 变成了「-340.00%」。
+
+    判定用**量级**而不是写入日期：库里没有版本列，读路径也可能是脚本执行前的旧库。
+    阈值 `PREMIUM_RATIO_MAX = 0.30` 的依据是涨停板幅度上限——ratio 永远到不了 0.30 以上，
+    而旧引擎的百分数经常超过（-3.4、1.412、4.91）。`abs(v) > 0.30` → 除 100，其余原样。
+
+    残余边界：旧引擎也写过 |v| ≤ 0.30 的百分数（如 0.118 = 0.118%），量级上与 ratio 无法
+    区分，读路径不猜；这类历史行由一次性脚本 `scripts/normalize_pct_columns.py` 按
+    「2026-11-23 之前」的日期切分修库（脚本按日期 + 量级判定，跑完幂等）。
+    """
+    value = _dec(value)
+    if value is None:
+        return None
+    if abs(value) > PREMIUM_RATIO_MAX:
+        return value / Decimal(100)
+    return value
+
+
 def _safe_div(a: Decimal | int, b: Decimal | int | None) -> Decimal | None:
     if not b:
         return None

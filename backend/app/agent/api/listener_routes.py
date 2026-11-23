@@ -20,7 +20,7 @@ from app.identity.application.presence import ONLINE_TTL_SECONDS, is_online
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_utc, to_beijing_iso
 
 router = APIRouter(prefix="/api/v1/listener", tags=["listener"])
 
@@ -99,7 +99,7 @@ async def listener_status(identity: AgentIdentityDep) -> dict:
             "agent_id": agent.id,
             "agent_name": agent.name,
             "online": online,
-            "last_seen_at": last_seen.isoformat() if last_seen else None,
+            "last_seen_at": to_beijing_iso(last_seen),
             "online_ttl_seconds": ONLINE_TTL_SECONDS,
             "listener_version": installed,
             "latest_version": __version__,

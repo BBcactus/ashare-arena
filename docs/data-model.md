@@ -253,12 +253,25 @@ zb_rate         Decimal(7,4)     -- 炸板率
 max_board       int              -- 最高连板
 ladder          jsonb            -- {"1": 12, "2": 5} 连板梯队分布
 promote_rate    Decimal(7,4)     -- 晋级率
-premium_avg     Decimal(7,4)     -- 昨日涨停股今日平均涨幅（取前 300 只，打板赚钱效应代理）
+premium_avg     Decimal(7,4)     -- 隔日溢价：昨日涨停股今日平均涨幅，口径 ratio（0.0769 = +7.69%）
 sentiment       text             -- 情绪档位标签
 metrics         jsonb            -- 其余派生指标
 computed_at     timestamptz
 ingested_at     timestamptz
 ```
+
+**`premium_avg` 单位口径（2026-11-23 统一）**：一律存 ratio，前端乘 100 显示。
+
+- 历史遗留：旧情绪引擎把同一指标按**百分数**落库（`-3.4000` = -3.4%），2026-11-23 起新引擎写 ratio
+  （`0.0769`）。混存时涨停页历史日期显示成 `-340.00%` / `141.20%`（`docs/data-audit-2026-11-23.md` M4）。
+- **读路径**（`app/marketdata/domain/sentiment.py:normalize_premium_ratio`）按量级判定兼容旧行：
+  单日「昨日涨停股今日平均涨幅」的理论上限是当日涨停板幅度（主板 10% / 创业科创 20% / 北交 30%），
+  ratio 不可能超过 `0.30`，所以 **`abs(v) > 0.30` 视为百分数并除以 100**。阈值常量
+  `PREMIUM_RATIO_MAX = 0.30`，与 `docs/trading-rules-reference.md` 的涨跌幅上限同源。
+- 读路径判不出来的残余（旧引擎写过 `|v| ≤ 0.30` 的百分数，如 `0.0400` = 0.04%）由一次性脚本
+  `backend/scripts/normalize_pct_columns.py` 按「`trade_date < 2026-11-23` 且 `|v| > 0.05`」修库，
+  默认 dry-run、`--apply` 才写，跑完复跑 0 待改（幂等）。
+- 其它 pct 列（`stock_flow` / `pool_flow` / `lhb_*`）存显一致（都是 ratio），**不在本次归一范围内**。
 
 ### stock_theme（个股题材标签）
 ```

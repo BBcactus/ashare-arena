@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from datetime import datetime
+from datetime import date, datetime, time
 
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pinyin import pinyin_of
 from app.shared.kernel.result import ToolResult
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import combine_cn, now_cn
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
 
@@ -53,20 +53,38 @@ class GetSectorBoard:
             boards.sort(key=lambda row: _num(row.get("change_pct")), reverse=True)
         elif sort == "zt":
             boards.sort(key=lambda row: (row.get("zt_count") or 0), reverse=True)
+        trade_date = payload.get("trade_date")
+        notes: list[str] = [] if boards else ["本地库没有该板块类型的成交额数据"]
+        flow_missing = sum(1 for row in boards if row.get("flow_missing"))
+        if flow_missing:
+            notes.append(
+                f"{flow_missing} 个板块在 {trade_date} 无资金流行："
+                "main_net / change_pct 为 null（不是 0），看 flow_missing"
+            )
         fact = {
             "kind": kind,
-            "trade_date": payload.get("trade_date"),
+            "trade_date": trade_date,
             "count": len(boards),
             "boards": boards[:limit],
-            "notes": [] if boards else ["本地库没有该板块类型的成交额数据"],
+            "flow_missing_count": flow_missing,
+            "notes": notes,
         }
         if not boards:
+            # 两张表凑不出同一个交易日时不拼行，原样把仓库层的原因报成 gap
             return ToolResult.missing(
-                "sector_board.empty",
-                evidence="sector_daily（本地库）",
+                payload.get("gap") or "sector_board.empty",
+                evidence="sector_daily + sector_flow_daily（本地库）",
                 notes=[f"{KIND_LABELS.get(kind, kind)}板块暂无数据"],
             )
-        return ToolResult.ok_result(fact, as_of=now_cn(), evidence="sector_daily（本地库）")
+        # as_of 是**数据日**（两张表共同的最新交易日），不是请求时刻：
+        # 盘后当日资金流没落库时整行回退到旧一天，前端据此显示「数据日」。
+        day = date.fromisoformat(str(trade_date))
+        fact["stale"] = day < now_cn().date()
+        if fact["stale"]:
+            notes.append(f"板块榜取最近同日（水位+资金流）交易日 {trade_date}，不是今天")
+        return ToolResult.ok_result(
+            fact, as_of=combine_cn(day, time(15, 0)), evidence="sector_daily + sector_flow_daily（本地库）"
+        )
 
 
 def _num(value) -> float:
@@ -118,17 +136,26 @@ class GetSectorProfile:
             if payload is None:
                 raise NotFound(f"板块 {code} 没有本地数据")
             members = await repo.sector_member_rows(code)
+        board = payload["board"]
+        notes = [] if members else ["本地库没有该板块成分股"]
+        if board.get("flow_missing"):
+            notes.append(
+                f"该板块在 {board.get('trade_date')} 无资金流行："
+                "main_net / change_pct 为 null（不是 0）"
+            )
+        raw_day = board.get("trade_date")
+        board_day = date.fromisoformat(str(raw_day)) if raw_day else None
         profile = ToolResult.ok_result(
             {
-                "board": payload["board"],
+                "board": board,
                 "history": payload["history"],
                 "share_window": payload["share_window"],
                 "flow": payload["flow"],
                 "members": members,
                 "member_count": len(members),
-                "notes": [] if members else ["本地库没有该板块成分股"],
+                "notes": notes,
             },
-            as_of=now_cn(),
+            as_of=combine_cn(board_day, time(15, 0)) if board_day else now_cn(),
             evidence="sector_daily / sector_flow_daily / sector_member（本地库）",
         )
         return profile
