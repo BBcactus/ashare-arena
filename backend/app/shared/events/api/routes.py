@@ -18,6 +18,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, extract_key
 from app.identity.domain.models import AgentStatus
 from app.shared.events.application.publish import PublishEvent
@@ -31,6 +32,7 @@ from app.shared.events.application.wake import (
 )
 from app.shared.events.domain.models import NewEvent, WakeOutcome
 from app.shared.events.domain.ports import EventStorePort
+from app.shared.events.domain.timeouts import TimeoutPolicy
 from app.shared.events.infrastructure.directory import SqlAccountAudience
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
@@ -385,12 +387,20 @@ async def reap_timeouts(
 ):
     """存活判定代关 + 超租约认领回收 + 孤儿行清理：供调度器/运维手动触发（幂等）。
 
-    `timeout_seconds` 不传 = 按 listener 心跳活性收（活着不杀、心跳停了 90 秒后收、
-    6 小时硬上限兜底）；传了 = 强制按「started_at 距今超过 N 秒」收，只作为运维手段。
+    `timeout_seconds` 不传 = 按 listener 心跳活性收（活着不杀、心跳停了 90 秒后收），
+    再按任务类型的分档上限兜底（agent_wake / model_call / task_run，配置见
+    `TASK_TIMEOUT_TIERS`，默认档 `TASK_TIMEOUT_DEFAULT_SECONDS`）；传了 = 强制按
+    「started_at 距今超过 N 秒」收，只作为运维手段。返回的每条 run 带 `kind` /
+    `elapsed_seconds` / `limit_seconds` / `limit_source`，方便判断它是不是被误收。
     """
     async with session_scope() as session:
         store = SqlEventStore(session)
-        reaped = await ReapTimeouts(store, timeout_seconds=timeout_seconds).execute()
+        policy = TimeoutPolicy.from_config(
+            settings.task_timeout_tiers, settings.task_timeout_default_seconds
+        )
+        reaped = await ReapTimeouts(
+            store, policy=policy, timeout_seconds=timeout_seconds
+        ).execute()
         requeued = await ReapStaleClaims(store).execute()
         # agent 行已不存在的残留（wake_queue / wake_policy / run_record）：
         # 数据残留，不是消费侧卡住（`reaped`/`requeued` 语义不变）
@@ -400,7 +410,18 @@ async def reap_timeouts(
             "reaped": len(reaped),
             "requeued": len(requeued),
             "orphans": orphans,
-            "runs": [{"id": r.id, "agent_id": r.agent_id, "session_id": r.session_id} for r in reaped],
+            "runs": [
+                {
+                    "id": item.run.id,
+                    "agent_id": item.run.agent_id,
+                    "session_id": item.run.session_id,
+                    "kind": item.kind.value,
+                    "elapsed_seconds": round(item.elapsed_seconds),
+                    "limit_seconds": item.limit_seconds,
+                    "limit_source": item.limit_source,
+                }
+                for item in reaped
+            ],
             "wakes": [{"id": w.id, "agent_id": w.agent_id, "attempts": w.attempts} for w in requeued],
         }
     )

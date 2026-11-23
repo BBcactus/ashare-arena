@@ -35,6 +35,7 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakeStatus,
 )
+from app.shared.events.domain.timeouts import TimeoutPolicy
 from app.shared.events.infrastructure.heartbeat import touch_runs_stmt
 from app.shared.events.infrastructure.sql_store import _reapable_runs_stmt
 from app.shared.kernel.time import CN_TZ
@@ -223,7 +224,7 @@ async def test_dead_listener_run_is_reaped() -> None:
 
     reaped = await ReapTimeouts(store).execute(now=NOW)
 
-    assert [r.id for r in reaped] == [run.id]
+    assert [item.run.id for item in reaped] == [run.id]
     assert store.runs[run.id].state == RunState.TIMEOUT.value
     assert store.wakes[0].status == WakeStatus.QUEUED.value
     assert store.wakes[0].run_after == NOW + timedelta(seconds=RETRY_BACKOFF_SECONDS[0])
@@ -244,7 +245,7 @@ async def test_lost_callback_run_is_reaped() -> None:
 
     reaped = await ReapTimeouts(store).execute(now=NOW)
 
-    assert [r.id for r in reaped] == [orphan.id]
+    assert [item.run.id for item in reaped] == [orphan.id]
     assert store.runs[live.id].state == RunState.RUNNING.value
 
 
@@ -257,7 +258,7 @@ async def test_run_without_first_heartbeat_uses_started_at() -> None:
 
     reaped = await ReapTimeouts(store).execute(now=NOW)
 
-    assert [r.id for r in reaped] == [dead.id]
+    assert [item.run.id for item in reaped] == [dead.id]
     assert store.runs[fresh.id].state == RunState.RUNNING.value
     assert store.runs[dead.id].state == RunState.TIMEOUT.value
 
@@ -281,7 +282,7 @@ async def test_legacy_listener_only_hits_hard_cap() -> None:
     reaped = await ReapTimeouts(store).execute(
         now=NOW + timedelta(seconds=RUN_HARD_CAP_SECONDS + 1)
     )
-    assert [r.id for r in reaped] == [run.id]
+    assert [item.run.id for item in reaped] == [run.id]
 
 
 async def test_hard_cap_beats_live_heartbeat() -> None:
@@ -295,7 +296,7 @@ async def test_hard_cap_beats_live_heartbeat() -> None:
 
     reaped = await ReapTimeouts(store).execute(now=NOW)
 
-    assert [r.id for r in reaped] == [run.id]
+    assert [item.run.id for item in reaped] == [run.id]
     assert store.runs[run.id].state == RunState.TIMEOUT.value
 
 
@@ -371,7 +372,11 @@ def test_touch_runs_sql_has_three_conditions() -> None:
 async def test_reap_timeouts_both_modes_share_one_store_call(
     timeout_seconds: int | None,
 ) -> None:
-    """两条分支都走 `list_reapable_runs`，没有第二套收尸逻辑。"""
+    """两条分支都走 `list_reapable_runs`，没有第二套收尸逻辑。
+
+    默认分支按任务类型分档：每个不同的上限各问一次（同一个 `grace_before`、不同的
+    `hard_cap_before`）；显式覆盖分支只问一次、两个阈值收敛到同一个数。
+    """
     store = FakeStore()
     store.listen(1, MODERN)
     store.seed(
@@ -388,16 +393,25 @@ async def test_reap_timeouts_both_modes_share_one_store_call(
         )
 
     store.list_reapable_runs = spy  # type: ignore[method-assign]
-    reaped = await ReapTimeouts(store, timeout_seconds=timeout_seconds).execute(now=NOW)
+    policy = TimeoutPolicy()
+    reaped = await ReapTimeouts(
+        store, policy=policy, timeout_seconds=timeout_seconds
+    ).execute(now=NOW)
 
-    assert len(calls) == 1
-    expected = NOW - timedelta(seconds=timeout_seconds or RUN_HEARTBEAT_GRACE_SECONDS)
-    assert calls[0][0] == expected
-    # 显式覆盖时两个分支收敛到同一阈值；默认时硬上限是 6 小时
-    hard = (
-        expected
-        if timeout_seconds is not None
-        else NOW - timedelta(seconds=RUN_HARD_CAP_SECONDS)
-    )
-    assert calls[0][1] == hard
-    assert [r.state for r in reaped]  # 至少被查过一次
+    if timeout_seconds is not None:
+        # 运维强制：一个阈值收所有类型
+        assert len(calls) == 1
+        assert calls[0] == (
+            NOW - timedelta(seconds=timeout_seconds),
+            NOW - timedelta(seconds=timeout_seconds),
+        )
+    else:
+        # 分档：每个不同上限问一次，心跳宽限都一样
+        caps = sorted(set(policy.cap_seconds))
+        assert [hard for _, hard in calls] == [
+            NOW - timedelta(seconds=cap) for cap in caps
+        ]
+        assert {grace for grace, _ in calls} == {
+            NOW - timedelta(seconds=RUN_HEARTBEAT_GRACE_SECONDS)
+        }
+    assert [item.run.state for item in reaped]  # 至少被查过一次

@@ -90,7 +90,7 @@ code_anchor: []
 | **容错契约** | at-least-once 投递 / 存活判定（心跳 90 秒没报活系统代关，6 小时硬上限）/ 重试退避(5s/30s/2min 3次) / 死信队列 / 幂等去重 / 断连重连 |
 | **死信队列** | 重试仍失败的事件存放处，人工/系统事后处理 |
 | **租约** | 用 PG advisory lock 或 in_flight 唯一约束保证每 agent 串行、不重复唤醒 |
-| **存活判定** | 判断一个 run 是「还在跑」还是「已经死了」的唯一判据：listener 每 30s 心跳时自报在跑的 `run_id`（`active_runs`），平台写 `run_record.last_heartbeat_at`；**90 秒**没被报活＝死，系统代关记 `timeout`。不用「运行了多久」判——长任务跑多久都不该被杀。30 分钟定时器降级为 **6 小时硬上限**，只防 listener 活着但一直不报这个 run；老 listener（无 `run_liveness` 能力）只走硬上限 |
+| **存活判定** | 判断一个 run 是「还在跑」还是「已经死了」的唯一判据：listener 每 30s 心跳时自报在跑的 `run_id`（`active_runs`），平台写 `run_record.last_heartbeat_at`；**90 秒**没被报活＝死，系统代关记 `timeout`。不用「运行了多久」判——长任务跑多久都不该被杀。上限**按任务类型分档**（agent 会话 6 小时 / 单次模型调用 1 小时 / 采集任务 30 分钟，认不出的落默认档），只防 listener 活着但一直不报这个 run；老 listener（无 `run_liveness` 能力）只走硬上限 |
 
 ## 五、竞技域（competition）
 

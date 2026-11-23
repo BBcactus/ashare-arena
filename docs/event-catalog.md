@@ -82,14 +82,20 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 ### schedule（节律事件，origin=scheduler）
 
+> **谁收到**：盘后/定时要不要跑由 agent 自己声明（owner 2026-11-23）。agent 用
+> `wake_schedule(event_type="schedule.reflect")` 声明一个时点，写进 `agenda_item`；
+> 到点 `AgendaDispatcher` 发这条事件，payload 带 `target_agent_id` 定向，只唤醒声明它的
+> 那个 agent。**没声明的 agent 不会被拉起来**（订阅了 `schedule.*` 也一样）。
+> dedupe 是「事件类型 + agent + 当天该分钟」：同一天同一时点只发一次，重启不重发。
+
 | type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `schedule.open` | 开盘 | P1 | 09:30 开盘 | `{trade_date}` | 全部活跃 agent（盘中 pulse 开始） | `open:{day}` |
-| `schedule.pre_plan` | 盘前 | P1 | 08:50 盘前 | `{trade_date}` | 全部（盘前剧本） | `preplan:{day}` |
-| `schedule.auction` | 集合竞价 | P1 | 09:15 竞价 | `{trade_date}` | 关注竞价的 agent | `auction:{day}` |
-| `schedule.close` | 收盘 | P1 | 15:00 收盘 | `{trade_date}` | 全部（尾盘处理） | `close:{day}` |
-| `schedule.reflect` | 复盘 | P1 | 15:10 复盘 | `{trade_date}` | 全部（盘后 reflect） | `reflect:{day}` |
-| `schedule.research` | 研究 | P2 | 20:00 研究 | `{trade_date}` | 全部（深度研究） | `research:{day}` |
+| `schedule.open` | 开盘 | P1 | agent 自己声明的开盘时点（通常 09:30） | `{agenda_id, agent_id, kind, question, due_at, target_agent_id}` | 声明了该时点的 agent（默认订阅 `schedule.*`） | `schedule.open:{agent_id}:{yyyymmddThhmm}` |
+| `schedule.pre_plan` | 盘前 | P1 | agent 自己声明的盘前时点（通常 08:50） | 同上 | 同上 | `schedule.pre_plan:{agent_id}:{yyyymmddThhmm}` |
+| `schedule.auction` | 集合竞价 | P1 | agent 自己声明的竞价时点（通常 09:15） | 同上 | 同上 | `schedule.auction:{agent_id}:{yyyymmddThhmm}` |
+| `schedule.close` | 收盘 | P1 | agent 自己声明的收盘时点（通常 15:00） | 同上 | 同上 | `schedule.close:{agent_id}:{yyyymmddThhmm}` |
+| `schedule.reflect` | 复盘 | P1 | agent 自己声明的复盘时点（通常 15:10） | 同上 | 同上 | `schedule.reflect:{agent_id}:{yyyymmddThhmm}` |
+| `schedule.research` | 研究 | P2 | agent 自己声明的研判时点（通常 20:00） | 同上 | 同上 | `schedule.research:{agent_id}:{yyyymmddThhmm}` |
 
 ### system（系统事件，origin=rule 或 human）
 

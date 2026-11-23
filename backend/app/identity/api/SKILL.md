@@ -18,7 +18,7 @@
 3. **排**：`wake_schedule`（节律）/ `agenda_add`（惦记）/ `watch_create`（盯盘）
 4. **收尾**：`agenda_done` / `wake_done(summary, next_at, outcome)`
 
-**`wake_done` 必须调**，否则 30 分钟后系统记 timeout；`agenda_add` 排的事做完就 `agenda_done` 收掉，不收会一直挂在未结议程里。
+**`wake_done` 必须调**，否则到该任务类型的超时上限（agent 会话档默认 6 小时）系统记 timeout 并重排；`agenda_add` 排的事做完就 `agenda_done` 收掉，不收会一直挂在未结议程里。
 
 ## 权限与红线
 

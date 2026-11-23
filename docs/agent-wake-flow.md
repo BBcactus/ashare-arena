@@ -35,7 +35,7 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 | 8 | prompt 拼装 | `backend/app/agent/listener/prompt.py:187` `build_prompt` | 详见 §4 |
 | 9 | CLI 干活 | `backend/app/agent/api/mcp_server.py` | 统一返回 `{fact, gap, evidence, as_of}` |
 | 10 | 收尾 | `routes.py:356` `POST /agent/wake/done` → `CompleteWake`（`wake.py:103`） | `outcome=acted\|noop\|blocked`；`run_record.state=ok` + `wake_queue.status=done` |
-| 11 | 失败 / 超时 | `wake.py:152` `FailWake`、`wake.py:172` `ReapTimeouts`、`wake.py:226` `ReapStaleClaims` | 退避 5s/30s/120s，4 次后 `dead`；心跳 90s 无更新 / 6h 硬上限收尸 |
+| 11 | 失败 / 超时 | `wake.py:152` `FailWake`、`wake.py:172` `ReapTimeouts`、`wake.py:226` `ReapStaleClaims` | 退避 5s/30s/120s，4 次后 `dead`；心跳 90s 无更新 / **该任务类型的分档上限**收尸（§1.5） |
 
 > 说明：`agent.wake_done` 虽然登记在事件目录里，但当前**没有发布点**——收尾走的是
 > `POST /agent/wake/done` 这个同步接口，不是事件。两者名字像，别混。
@@ -102,13 +102,69 @@ flowchart TD
 | 场景 | 入口 | 行为 |
 |---|---|---|
 | agent 主动报错 | `FailWake`（`wake.py:152`） | `_retry_or_dead`：`attempts < 4` → 退避后回 `queued`；`attempts ≥ 4` → `dead`；`run_record=failed` |
-| 进程死了 / 回调丢了 | `ReapTimeouts`（`wake.py:172`） | 只收 `state=running` 且（心跳早于 90s 或 `started_at` 超 6h）的 run；`run_record=timeout` 后同样走 `_retry_or_dead` |
+| 进程死了 / 回调丢了 | `ReapTimeouts`（`wake.py:172`） | 只收 `state=running` 且（心跳早于 90s 或 `started_at` 超该任务类型的上限）的 run；`run_record=timeout` 后同样走 `_retry_or_dead` |
 | 认领了但没跑起来 | `ReapStaleClaims`（`wake.py:226`） | `status=claimed` 超 120s 且没有 running run → 回 `queued`，`attempts-1`（这次不算它头上） |
 | agent 行已不存在 | `ReapOrphanWakes`（`wake.py:255`） | 清孤儿 `wake_queue` / `wake_policy` / `run_record`；软删 agent 的行还在，不清 |
-| 运维强制收 | `POST /wakes/reap?timeout_seconds=N` | 显式超时优先于心跳判活，只作为人工手段 |
+| 采集任务跑到一半进程重启 | `TaskRunWriterPort.abandon_running`（`system/infrastructure/task_run_repository.py`） | 启动时把 `status=running` 且超过 **`task_run` 档上限**的任务改 `error`（原因文案带类型与上限） |
+| 运维强制收 | `POST /wakes/reap?timeout_seconds=N` | 显式超时优先于心跳判活，按年龄强收，只作为人工手段 |
 
 `ReapTimeouts` 的判据有两条，缺一不可：**新 listener**（心跳 channel 带 `run_liveness`）按 90s 判；
-**老 listener** 不上报能力，只能等 6h 硬上限。运行中的 run 不会被误杀——只要 heartbeat 还在刷。
+**老 listener** 不上报能力，只能等所属类型的上限。运行中的 run 不会被误杀——只要 heartbeat 还在刷。
+
+### 1.5 超时按任务类型分档（item 114）
+
+owner 2026-11-23 的决定：**长任务不是一刀切放宽，而是按类型分档**。上限只有一个来源：
+`backend/app/core/config.py` 的 `task_timeout_tiers`（`类型=秒` 逗号分隔）与
+`task_timeout_default_seconds`；解析与判定在 `backend/app/shared/events/domain/timeouts.py`。
+
+| 任务类型（`TaskKind`） | 怎么认出来的 | 默认上限 | 谁在用 |
+|---|---|---|---|
+| `agent_wake` | `run_record.session_id` 前缀 `wake:` | `21600`（6h） | 一次唤醒（含长会话、盘后复盘） |
+| `model_call` | 前缀 `chat:` | `3600`（1h） | 单次模型调用 |
+| `task_run` | 前缀 `task_run:`；采集任务另按 `task_run` 档收孤儿 | `1800`（30min） | 数据采集 / 定时任务 |
+| `unknown` | 其它任何前缀 | 落 `task_timeout_default_seconds`（默认 6h） | 兜底 |
+
+- **未知类型不会崩也不会被安静放过**：落到默认档，`limit_source=default`，日志里能直接看出来。
+- **运维覆盖还在**：`/wakes/reap?timeout_seconds=N` 与 `ReapTimeouts(timeout_seconds=...)` 仍按年龄强收，
+  日志标 `来源=override`。
+- **回收记录**：`ReapTimeouts.execute()` 返回 `list[StaleRun]`，每条带
+  `run / kind / limit_seconds / limit_source / elapsed_seconds`；`/wakes/reap` 的 `runs` 数组把这些字段透出，
+  日志一行 `唤醒超时回收：run=… session=… agent=… kind=… 实际=…s 上限=…s 来源=tier|default|override`
+  （`timeouts.py` 的 `describe_stale`）。调档时先看这一行，不要凭印象改配置。
+- 上限改这里就够了，别在 `main.py` / 路由 / 采集器里再写一遍数字（`tests/test_task_timeouts.py`
+  的 `test_settings_are_the_single_source_of_tiers` 守着这条）。
+
+### 1.6 节律事件（`schedule.*`）由 agent 自己声明
+
+owner 2026-11-23 的第二个决定：**系统不固定给所有 agent 安排盘后任务**——需不需要盘后调度由 agent 自己决定，
+平台只负责「到点了把事件发出来」。
+
+```mermaid
+flowchart LR
+  A["agent 在一次唤醒里判断<br/>『今天盘后我要复盘』"] -->|wake_schedule(event_type=schedule.reflect, due_at=15:10)| B["agenda_item<br/>created_by=agent:7;schedule=schedule.reflect"]
+  B -->|到点| C["AgendaDispatcher.execute<br/>agent/application/wake.py"]
+  C -->|"schedule.reflect + target_agent_id=7"| D["event（origin=scheduler, dedupe=schedule.reflect:7:20261123T1510）"]
+  D -->|订阅 schedule.* 且 payload.target_agent_id==7| E["只唤醒 agent 7"]
+```
+
+- **声明入口**：MCP 工具 `wake_schedule(due_at, reason, kind, event_type)`（`agent/api/mcp_server.py`）
+  或 `POST /wake/schedule`（`agent/api/routes.py`）。`event_type` 可选，必须是 catalog 里已注册的
+  `schedule.*`（open / pre_plan / auction / close / reflect / research）——否则 422，不会留下半条议程。
+  不传 `event_type` 就是普通议程，到点照旧发 `agent.agenda_due`。
+- **发布点**：`backend/app/agent/application/wake.py` 的 `AgendaDispatcher.execute`。它读 `agenda_item.created_by`
+  上的 `;schedule=<type>` 标记（`agent/domain/agenda_origin.py`），命中就发那条 `schedule.*`
+  （`subject_type=agent`、`subject_id=<agent>`、payload 带 `target_agent_id`、`origin="scheduler"`）。
+  `PublishEvent` 禁止 agent 自建 `schedule.*`（防自激），所以发布点只能是平台这一处。
+- **只叫醒声明者**：`schedule.*` 仍走订阅匹配，但 payload 带 `target_agent_id`，`match_subscription` 的
+  `targeted_away` 会把别的 agent 判成 `TARGETED_AWAY` 跳过。所以「默认订阅 `schedule.*`」不等于「每天都被拉起来」，
+  没声明时点的 agent 完全不受影响。
+- **幂等三层**：①`agenda_item` 那条从 `pending` 改 `due` 与发事件同事务；②事件的 `dedupe_key` 是
+  `事件类型 + agent + 当天该分钟`（`schedule_dedupe_key`），同日同时点重复声明只落一条事件；
+  ③重启后只捞 `status=pending` 的议程，已 `due` 的不会再发。
+- **降级**：若某事件类型后来从 catalog 移除，`AgendaDispatcher` 打 warning 并按普通议程发 `agent.agenda_due`，
+  宁可多叫一次也不静默丢唤醒。
+- **边界**：`backend/app/system/**/scheduler.py` 里既有的采集调度（涨停池 15:05、龙虎榜 16:00 等）不受影响，
+  本机制只管「agent 的节律事件」，不新建全局盘后任务。
 
 ## 2. 反例：一条事件为什么会被投给别人
 
@@ -347,8 +403,9 @@ sequenceDiagram
 
 ## 6. 缺口（写在这里，别留在口头）
 
-1. **`agent.*` 没有按 `payload.agent_id` 收敛**（item 86）：所有 agent 默认订阅 `agent.agenda_due`，
-   agenda 事件会广播。修复前不要假设「只有我能收到自己的 agenda」。
+1. **`schedule.*` 之外的节律事件仍没有发布点**：`schedule.*` 已由 agent 自己声明并在
+   `AgendaDispatcher` 发布（§1.6）；但目录里其余节律型事件（如 `agent.wake_done`）仍是「有名字没发布点」，
+   以实际代码为准，别照目录假设有系统定时器在发。
 2. **`quiet_hours` 只是配置，不生效**：`wake_policy.budget.quiet_hours`（默认 `[23, 8]`）在
    `identity/application/agents.py` 里定义、在 `subscription.py` 里校验，但 `PublishEvent` 从未读取它。
    23–8 静默当前**不存在**；要做的话应在入队前按上海时区判断，并把跳过原因写进 receipt。

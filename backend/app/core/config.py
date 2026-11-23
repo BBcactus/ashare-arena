@@ -95,6 +95,14 @@ class Settings(BaseSettings):
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
 
+    # 长任务超时按任务类型分档（owner 2026-11-23）：`类型=秒`，逗号分隔。
+    # 只有一个来源——唤醒代关、采集任务孤儿回收、事件流自检都读这里，别在调用点写死。
+    # 类型取 `app/shared/events/domain/timeouts.py` 的 TaskKind：agent_wake（agent 会话/
+    # 长任务）/ model_call（单次模型调用）/ task_run（采集定时任务）。写了会覆盖内置默认，
+    # 没写的类型仍用内置值；认不出类型的 run 落 `task_timeout_default_seconds` 这一档。
+    task_timeout_tiers: str = "agent_wake=21600,model_call=3600,task_run=1800"
+    task_timeout_default_seconds: int = 21600
+
     # 身份接入（切片 D）
     api_auth_required: bool = False  # 默认关：本地开发免鉴权（dev_principal_id 兜底）
     zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 503

@@ -8,15 +8,16 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.shared.events.domain.liveness import (
-    RUN_HARD_CAP_SECONDS,
-    RUN_HEARTBEAT_GRACE_SECONDS,
+from app.core.config import settings
+from app.shared.events.domain.timeouts import (
+    TimeoutPolicy,
+    find_stale_runs,
 )
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
@@ -168,16 +169,16 @@ class EventStreamSelfCheck:
                             )
                         ).scalar_one()
                     )
-                    # 当前存活判据下该被代关的 run：与 ReapTimeouts 共用同一条判据
-                    # （同一个 store 方法），不另写一份会漂的 SQL。
+                    # 当前存活判据下该被代关的 run：与 ReapTimeouts 共用同一个枚举
+                    # （`find_stale_runs` + 同一份分档配置），不另写一份会漂的 SQL。
                     now = now_utc()
+                    policy = TimeoutPolicy.from_config(
+                        settings.task_timeout_tiers,
+                        settings.task_timeout_default_seconds,
+                    )
                     stale_runs = len(
-                        await SqlEventStore(session).list_reapable_runs(
-                            now=now,
-                            grace_before=now
-                            - timedelta(seconds=RUN_HEARTBEAT_GRACE_SECONDS),
-                            hard_cap_before=now
-                            - timedelta(seconds=RUN_HARD_CAP_SECONDS),
+                        await find_stale_runs(
+                            SqlEventStore(session), policy, now=now
                         )
                     )
         except Exception as exc:  # noqa: BLE001 - 查询失败归到「事件流不可用」，只留类型名
