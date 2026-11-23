@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
@@ -48,6 +49,7 @@ from app.shared.infra.raw_store import RawStore
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.time import (
     CN_TZ,
+    CONTINUOUS_AM_START,
     MARKET_CLOSE,
     ZT_POOL_READY,
     combine_cn,
@@ -55,6 +57,7 @@ from app.shared.kernel.time import (
     now_utc,
     parse_hhmmss,
     snapshot_as_of,
+    to_cn,
 )
 from app.shared.kernel.trading_rules import limit_prices, normalize_code
 from app.shared.net import edge
@@ -228,7 +231,7 @@ class EastmoneyAdapter:
         self._ex = ex_base_url.rstrip("/")
         self._datacenter = datacenter_url.rstrip("/")
         self._raw = raw_store
-        self._cache = cache or TTLCache()
+        self._cache = cache if cache is not None else TTLCache()
         self._quote_ttl = quote_ttl
         self._kline_ttl = kline_ttl
         self._snapshot_ttl = snapshot_ttl
@@ -1578,14 +1581,35 @@ class EastmoneyAdapter:
 
 
 class EastmoneyCalendarAdapter:
-    """从沪深 300 指数日线倒推交易日（docs/time-semantics.md §3）。"""
+    """从沪深 300 指数日线倒推历史交易日（docs/time-semantics.md §3）。
 
-    def __init__(self, kline_port, *, cache: TTLCache | None = None) -> None:
+    **「今天/未来」不由日线决定**：今天的日线要收盘后才有，`TradingCalendar`
+    对 `d >= today` 走离线休市表（`marketdata/domain/trading_days.py`）。
+    本适配器只管拉历史日线与缓存。
+
+    缓存 TTL 不能跨过 09:30：开盘前拿到的那份日历只含昨天及以前，
+    若 1 小时 TTL 一直续着，09:30 之后的采集仍会用开盘前的缓存。
+    因此 TTL = 距「今天 09:30 或今天收盘」较近者的秒数，收盘后到次日 09:30。
+    """
+
+    #: 缓存下限，避免边界刚过就每次重拉
+    MIN_TTL_SECONDS = 60.0
+
+    def __init__(
+        self,
+        kline_port,
+        *,
+        cache: TTLCache | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._kline = kline_port
-        self._cache = cache or TTLCache()
+        self._cache = cache if cache is not None else TTLCache()
+        self._clock = clock or now_cn
 
     async def get_calendar(self) -> TradingCalendar:
-        return await self._cache.get_or_set("calendar", 3600.0, self.refresh)
+        return await self._cache.get_or_set(
+            "calendar", self._ttl_seconds(), self.refresh
+        )
 
     async def refresh(self) -> TradingCalendar:
         bars = await self._kline.get_index_kline("hs300", count=2000)
@@ -1593,8 +1617,20 @@ class EastmoneyCalendarAdapter:
         if not days:
             raise DataUnavailable("无法从指数日线构建交易日历")
         calendar = TradingCalendar.from_dates(days)
-        await self._cache.set("calendar", calendar, 3600.0)
+        await self._cache.set("calendar", calendar, self._ttl_seconds())
         return calendar
+
+    def _ttl_seconds(self) -> float:
+        """缓存到下一个 09:30 或今日收盘，取较近者；收盘后到次日 09:30。"""
+        current = to_cn(self._clock())
+        today = current.date()
+        boundaries = [
+            combine_cn(today, CONTINUOUS_AM_START),
+            combine_cn(today, MARKET_CLOSE),
+            combine_cn(today + timedelta(days=1), CONTINUOUS_AM_START),
+        ]
+        boundary = next(moment for moment in boundaries if moment > current)
+        return max((boundary - current).total_seconds(), self.MIN_TTL_SECONDS)
 
 
 def parse_stock_extras(data: dict[str, Any]) -> StockExtras:

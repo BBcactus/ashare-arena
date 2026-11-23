@@ -1,7 +1,8 @@
 """交易日历（docs/time-semantics.md §3「交易日对齐」）。
 
-交易日来源：指数日线（`index_kline`）出现过的日期 = 交易日。
-法定节假日 / 调休休市自然没有数据，**不手工维护节假日表**。
+历史交易日来源：指数日线（`index_kline`）出现过的日期 = 交易日。
+**今天与未来**：日线还不存在（今天这根要收盘后才有），改用离线休市表
+`marketdata/domain/trading_days.is_trading_day` 判定，否则开盘前会误判「今天不是交易日」。
 
 本模块是纯函数容器（无 IO）：从 DB 读出交易日日期后构造 `TradingCalendar`，
 业务层一律用它回溯"昨日 / 前 N 日"，禁止 `datetime - timedelta(days=1)`。
@@ -13,7 +14,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 
+from app.marketdata.domain.trading_days import is_trading_day as _is_trading_day
 from app.shared.kernel.errors import DomainError
+from app.shared.kernel.time import now_cn
 
 
 class NoTradingDayError(DomainError):
@@ -51,7 +54,18 @@ class TradingCalendar:
         if not self.days:
             raise NoTradingDayError("交易日历为空（尚未从 index_kline 初始化）")
 
-    def is_trading_day(self, d: date) -> bool:
+    def is_trading_day(self, d: date, *, today: date | None = None) -> bool:
+        """是否交易日。
+
+        - `d < today`：走历史日线，指数有数据才算交易日（权威口径）；
+        - `d >= today`：走离线休市表。今天的日线要收盘后才有，纯 bisect 会在
+          开盘前把今天判成「非交易日」，所以今天与未来不用日线判定。
+
+        `today` 仅供测试注入假时钟，业务代码不传。
+        """
+        current = today or now_cn().date()
+        if d >= current:
+            return _is_trading_day(d)
         self._ensure_non_empty()
         idx = bisect_left(self.days, d)
         return idx < len(self.days) and self.days[idx] == d

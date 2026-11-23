@@ -1218,3 +1218,17 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 文档：新增 `docs/data-bootstrap.md`；`README.md` 快速开始加「初始化历史数据」；`CLAUDE.md`、`docs/README.md` 索引补齐。
 - 验证：`pytest tests -q` 1519 passed / 5 skipped；`ruff check app tests` 通过；`alembic heads` 单头 `20261209_chat_dm_read`；`check_docs.py` 0 error 0 warning；前端 `tsc -b --noEmit` + `npm run build` 通过。真机（真库 + 东财）：`bootstrap_history --years 1 --codes 600000` → `fetched=242, inserted=0, skipped=1, gaps=[]`（库里已有 → 只补缺不覆盖得到验证）；同票近 5 日新采值与库内值逐字段一致（唯一差异是库里 11-20 那行 volume 记成手，`DO NOTHING` 没有改动它）；临时 schema 落库 242 行、重跑插入 0 行。
 - 已知限制：`kline_daily` 的 `adj_*` / `hfq_*` 派生列回补不写（只写主列 + `change_pct`）；全市场首次回补 1–2 小时，期间行情接口仍是唯一数据源，失败计入 gap 不中断。
+### ✅ 已落地：交易日历硬约束——不再拿「已有日线」推今天（2026-11-23）
+
+- **事故**：2026-11-22（周日）09:33 盘中巡检照跑，东财周末返回的是上一交易日（11-20）的涨停池 / 炸板池 / 板块快照，平台按 `trade_date_of(as_of)` 盖上 `trade_date=2026-11-22` 发成 `origin='rule'` 事件，agent 当成本周信号写进笔记。根因两处：①`is_continuous_trading()` 只看时分不看星期（`shared/kernel/time.py`），周日 09:33 照样是 `MORNING`；②`EastmoneyCalendarAdapter` 用**已完成的指数日线**推日历，今天这根日线开盘前不存在 → 「今天不是交易日」→ `quote-snapshot` / `auction-snapshot` / `mandate-baseline` 空转，且缓存 1 小时，09:30 之后继续用开盘前那份。
+- **独立判据**：新增 `backend/app/marketdata/domain/trading_days.py` 的 `is_trading_day(day)`——工作日且不在休市表里，纯函数、同步、零 IO（时段判断是高频路径，不能 await）。休市表 `backend/app/marketdata/infrastructure/holidays.json` 只列工作日休市的日子，覆盖 2025/2026/2027 共 53 天（18/18/17）；2027 年国务院公告未发布，按元旦/春节/清明/劳动/端午/中秋/国庆的主要日子预估，文件内注明「每年国务院公告后更新」。
+- **分界**：`TradingCalendar.is_trading_day(d)` 改成 `d < today` 走日线 bisect（历史权威），`d >= today` 走休市表纯函数；`today` 参数仅供测试注入假时钟。这样 `EastmoneyCalendarAdapter` 的推法不用改也自动能判今天。
+- **缓存不跨开盘**：适配器 TTL 从固定 3600s 改为「距今天 09:30 或今天收盘较近者，收盘后到次日 09:30」，下限 60s，`get_or_set` 与 `refresh` 的 `set` 同口径；适配器新增可选 `clock` 注入假时钟（测试不联网）。
+- **消费方**：`PulseEngine.execute`（`system/application/pulse.py`）、`EvaluateWatches.execute`（`agent/application/watch_evaluator.py`）、`CollectQuoteSnapshot.execute`（`marketdata/application/collect_snapshot.py`）都在连续竞价判断之外加 `is_trading_day(trade_date_of(as_of))`；`force=True` 保留人工强制语义并写进 docstring（明确绕过交易日检查）。快照用例先走纯函数再走日历 adapter，避免「日历 adapter 不可用 → 当成交易日」的旧降级路径在周末放行。
+- **顺带修的真 bug**：`EastmoneyAdapter` / `EastmoneyCalendarAdapter` / `TencentAdapter` / `SinaAdapter` 都写 `self._cache = cache or TTLCache()`，而 `TTLCache` 定义了 `__len__`——空缓存为假值，注入的共享缓存被**静默丢弃**、各 adapter 退回私有缓存。改为 `cache if cache is not None else TTLCache()`（测试里注入的假时钟缓存因此才真的生效）。
+- **存量污染（不删）**：新增 `backend/scripts/audit_rule_events.py`——列出 `origin='rule'` 且 `payload.trade_date` 落在非交易日的事件，默认只读，`--apply` 只做 `payload = payload || '{"invalid":"non_trading_day"}'`（不改 type/subject、不删行、已标记的跳过）。真库只读结果：带 `trade_date` 的 rule 事件 373 条，其中非交易日 **74 条**（`2026-11-21 × 37`、`2026-11-22 × 37`，id 285–321 / 2113–2149）。
+- **测试** `backend/tests/test_trading_days.py` 11 条：周末 / 2026 休市日 / 普通工作日；**核心回归**——日历只到 11-20 时对 11-23 仍返回 True；pulse / watch / collect_snapshot 在周日 09:33 早退；日历缓存 09:30 前后与收盘后到次日 09:30 的失效边界（假时钟）。
+- **真链路验证**（真库只读）：`index_kline` 8813 个交易日、最后一天 11-20；`TradingCalendar` 对今天 11-23 返回 True（修复前为 False），对 11-21/11-22 返回 False。
+- **文档**：`docs/time-semantics.md` §3 改口径（历史靠日线、今天靠休市表、TTL 跨 09:30 失效、时段判断必须同时判交易日），并记事故与脚本入口。
+- **验证**：`pytest tests -q` 1605 passed / 5 skipped；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261209_chat_dm_read`（本片不加迁移）；`check_docs.py` 0 error 0 warning。
+- **已知限制**：休市表是人工维护的，国务院调休公告出来后要更新 `holidays.json`（未更新时工作日全部按交易日处理，宁可多跑不漏跑）；`watch_evaluator` / `pulse` 的 `force` 路径仍会拉周末快照，属刻意保留的人工入口；`trade_calendar` PG 表不在本片范围，未改动。
