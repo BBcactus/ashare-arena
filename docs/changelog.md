@@ -1369,3 +1369,13 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **真机验证**（worktree 前端 5273 + headless Chrome/CDP）：默认 → `2026-11-23 · 117 只`；`?date=2026-11-20` → `25 只`（首行真视通 82.20/5.57%）；`?role=补涨` → `48 只 · 补涨`；`?date=2026-11-21`（周六）→ 中文空态；`?role=乱写` → 回落「全部」117 只。错误边界单独验证：临时把 `scoreText` 改回 `.toFixed()` 制造同一异常，页面显示「这个页面出错了 / value.toFixed is not a function / 重试」，导航与顶栏仍在，还原后恢复 117 只、0 异常。
 - **参数名清单（只核对，不改）**：`/api/v1/market/**` 的日期参数是 `date`，`/api/v1/analysis/**` 是 `trade_date`；`frontend/src/lib/queries.ts` 现有调用全部对得上（:140/:153/:207/:240/:356/:396/:493/:527 传 `date`，:547/:562 传 `trade_date`），**本次未发现错配**。遗留能力缺口（非 bug）：`useLimitUpPool`、`useDragonTiger`、`useAuctionBoard` 不传日期，只取最新日。
 - 门禁：`tsc -b` / `vite build` / `scripts/check_docs.py` 全过；无后端改动、无迁移。
+
+### ✅ 已落地：全项目一致性审计 + 日期参数双名兼容（2026-11-23）
+
+- 动机（owner）：「调研项目所有不统一的地方，进行全面修复，并记录」。起因是 market 用 `?date=`、analysis 用 `?trade_date=`，前端传错名 FastAPI 静默忽略，页面永远显示当天。
+- **清单**：新增 `docs/consistency-audit-2026-11-23.md`，9 类共 59 条（查询参数 9 / 同概念两名 7 / 单位 8 / 时间 7 / 枚举标签 8 / 错误响应 6 / MCP 5 / 文档漂移 5 / 配置 4），其中 24 条 breaking 未动，逐条给「文件:行 + 现状 + 应统一成 + 是否 breaking」。
+- **参数兼容（A1）**：新增 `backend/app/shared/kernel/query.py` 的 `TradeDateParam`，market/analysis 所有日期接口同时收 `trade_date`（规范名）与 `date`（历史别名），冲突报 `invalid_argument.conflicting_trade_date`；旧名不删。
+- **机械修复**：`AdminAgentsPage` mandate 详情补 `ratioToPercent`（+0.20% → +20%）；6 处本地枚举表收敛到 `frontend/src/lib/labels.ts`（新增 `ADMIN_ROLE_LABEL`/`adminRoleLabel`）；`note_list` 描述从「模糊筛」改为「精确匹配」；`.env.example` 37 → 73 键；`docs/api-reference.md` 写清日期双名与 422 body 现状；`docs/glossary.md` 补连板字段映射。
+- **防回归**：新增 `backend/tests/test_query_param_contract.py`（4 条）——所有带日期参数的路由必须双名；静态扫描前端 `apiGet`/`apiDelete`/`adminGet` 类调用的查询键，必须出现在对应后端路由的 query 参数里。
+- 边界：不改表列名、不加迁移、不改对外 JSON 字段、不动单位口径（C1/C2/C3/C5/C7 需数据回填，单独排期）；未改 `mcp_server.py` 工具行为。
+- 验证：本 worktree 的 8700 跑的是主 checkout 进程，按要求未重启，A1 由 OpenAPI 内省 + 单测证明；合并后需在 8700 复测 `GET /api/v1/market/limit-up-pool?trade_date=2020-01-02`。

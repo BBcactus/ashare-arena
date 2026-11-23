@@ -51,20 +51,12 @@ import type {
 } from "@/lib/competition-types";
 import type { ContestParams } from "@/lib/competition-types";
 import { formatAmount } from "@/lib/format";
-import { ENTRY_STATUS_LABEL, labelOf } from "@/lib/labels";
+import { CONTEST_STATUS_LABEL, ENTRY_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
-const STATUS_LABEL: Record<ContestStatus, string> = {
-  draft: "草稿",
-  published: "已发布",
-  applying: "报名中",
-  running: "进行中",
-  settling: "结算中",
-  finished: "已结束",
-  archived: "已归档",
-  cancelled: "已取消",
-};
+/* 状态中文名统一用 `lib/labels.ts` 的 `CONTEST_STATUS_LABEL`，本页不再复制一份。 */
+const STATUS_LABEL = CONTEST_STATUS_LABEL;
 
 interface ParamDraft {
   position: string;

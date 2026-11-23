@@ -11,18 +11,10 @@ import {
   logoutAdmin,
   type AdminPrincipal,
 } from "@/lib/admin-api";
+import { adminRoleLabel } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 
-const ROLE_LABEL: Record<string, string> = {
-  super_admin: "超级管理员",
-  operator: "运营",
-  analyst: "分析员",
-  viewer: "只读",
-};
-
-function roleLabel(role: string) {
-  return ROLE_LABEL[role] || role;
-}
+const roleLabel = adminRoleLabel;
 
 function isSuperAdmin(principal: AdminPrincipal) {
   return principal.role.name === "super_admin" || principal.permissions.includes("*");

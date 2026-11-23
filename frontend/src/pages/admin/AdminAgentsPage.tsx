@@ -596,9 +596,9 @@ function OverviewTab({
       <div>
         <div className="mb-2 font-medium">授权（mandate）</div>
         <div className="grid grid-cols-2 gap-x-6">
-          <Field label="单票上限" value={formatPercent(detail.mandate.max_position_pct)} />
-          <Field label="总仓上限" value={formatPercent(detail.mandate.max_gross_pct)} />
-          <Field label="单日亏损线" value={formatPercent(detail.mandate.max_daily_loss_pct)} />
+          <Field label="单票上限" value={formatPercent(ratioToPercent(detail.mandate.max_position_pct))} />
+          <Field label="总仓上限" value={formatPercent(ratioToPercent(detail.mandate.max_gross_pct))} />
+          <Field label="单日亏损线" value={formatPercent(ratioToPercent(detail.mandate.max_daily_loss_pct))} />
           <Field label="单日笔数" value={detail.mandate.max_trades_per_day} />
         </div>
       </div>

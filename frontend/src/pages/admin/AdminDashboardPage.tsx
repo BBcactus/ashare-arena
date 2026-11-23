@@ -28,6 +28,7 @@ import {
   fetchHealth,
   listAdminSessions,
 } from "@/lib/admin-api";
+import { CONTEST_STATUS_LABEL, labelOf } from "@/lib/labels";
 
 interface ContestSummary {
   id: number;
@@ -42,12 +43,8 @@ interface ContestList {
   count: number;
 }
 
-const CONTEST_STATUS_LABEL: Record<string, string> = {
-  pending: "未开始",
-  running: "进行中",
-  finished: "已结束",
-  cancelled: "已取消",
-};
+/* 状态中文名用 `lib/labels.ts` 的 `CONTEST_STATUS_LABEL`：这里以前另写了一份，
+   键还是旧的 `pending`，导致 draft/published/applying/settling/archived 裸露英文。 */
 
 /**
  * 切片进度：与 `admin-nav.ts` 的 slice 编号一一对应。
@@ -321,7 +318,7 @@ export function AdminDashboardPage() {
                   </p>
                 </div>
                 <Badge variant="secondary">
-                  {CONTEST_STATUS_LABEL[contest.status] || contest.status}
+                  {labelOf(CONTEST_STATUS_LABEL, contest.status)}
                 </Badge>
               </div>
             ))

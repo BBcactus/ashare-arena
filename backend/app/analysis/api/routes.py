@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
@@ -18,11 +17,13 @@ from app.analysis.application.scoring import (
 from app.analysis.infrastructure.repository import SqlCandidateRepository
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.query import TradeDateParam
 
 router = APIRouter(prefix="/api/v1/analysis", tags=["analysis"])
 
 _SessionDep = Annotated[AsyncSession, Depends(get_session)]
-_DateQuery = Annotated[date | None, Query(alias="trade_date")]
+#: 交易日参数：同时收 `trade_date`（规范名）与 `date`（历史别名），见 shared/kernel/query.py。
+_DateQuery = TradeDateParam
 _RoleQuery = Annotated[str | None, Query()]
 _CodePath = Annotated[str, Path(pattern=r"^\d{6}$")]
 
