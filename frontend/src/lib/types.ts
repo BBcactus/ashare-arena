@@ -138,6 +138,8 @@ export interface IndexSnapshotItem {
   change_pct: number | null;
   as_of: string | null;
   source: string | null;
+  /** true = 最新一根不是今天（`as_of` 就是数据日），展示要标「截至 MM-DD」 */
+  stale: boolean;
 }
 
 /** 外盘指数（缺数据时 unavailable=true，绝不换标的）。 */

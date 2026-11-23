@@ -547,6 +547,26 @@ class SqlSyncRepository:
         )
         return [row[0] for row in result.all()]
 
+    async def kline_latest_dates(self, codes: Sequence[str]) -> dict[str, date]:
+        """每个代码库里最新一根日线的日期（日线回补断点续跑用）。
+
+        不回库的代码不出现在结果里；调用方按「最新日期 < 目标日」判定还没补齐。
+        """
+        wanted = [normalize_code(code) for code in codes if code]
+        if not wanted:
+            return {}
+        latest: dict[str, date] = {}
+        for chunk in _chunks([{"code": code} for code in wanted], size=1000):
+            statement = (
+                select(KlineDaily.code, func.max(KlineDaily.trade_date))
+                .where(KlineDaily.code.in_([row["code"] for row in chunk]))
+                .group_by(KlineDaily.code)
+            )
+            for code, last_date in (await self._session.execute(statement)).all():
+                if last_date is not None:
+                    latest[code] = last_date
+        return latest
+
     # -------------------------------------------------------------- 分钟线
     async def replace_kline_minute(self, code: str, trade_date, bars, *, ingested_at: datetime) -> int:
         code = normalize_code(code)

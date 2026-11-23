@@ -11,6 +11,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
+from datetime import date, datetime
 
 from app.marketdata.application.board_history import OVERSEAS_LABELS
 from app.marketdata.domain.ports import KlinePort, QuotePort
@@ -148,7 +149,8 @@ class GetIndexSnapshot:
             if not rows:
                 indexes.append(
                     {"key": key, "name": name, "price": None, "change": None,
-                     "change_pct": None, "as_of": None, "source": None}
+                     "change_pct": None, "as_of": None, "source": None,
+                     "stale": False}
                 )
                 continue
             last = rows[-1]
@@ -174,6 +176,8 @@ class GetIndexSnapshot:
                     "change_pct": round(change_pct, 2) if change_pct is not None else None,
                     "as_of": jsonable(last.get("trade_date")),
                     "source": last.get("source") or "db",
+                    # 最新一根不是今天 = 展示的不是最新价，前端据此打「截至 MM-DD」
+                    "stale": _is_stale(last.get("trade_date"), today),
                 }
             )
 
@@ -221,10 +225,17 @@ class GetIndexSnapshot:
             "indexes": indexes,
             "overseas": overseas_items,
         }
+        stale = [item for item in indexes if item["stale"]]
+        if stale:
+            notes.append(
+                "指数最新数据不是今天："
+                + "、".join(f"{item['name']} {item['as_of']}" for item in stale)
+            )
         return ToolResult.ok_result(
             fact,
             as_of=now_cn(),
-            evidence="index_kline 最新一根 + overseas_kline（盘中缺当日时按指数补实时）",
+            evidence="index_kline 最新一根 + overseas_kline（盘中缺当日时按指数补实时；"
+            "stale=true 表示展示的不是当日数据）",
             notes=notes,
         )
 
@@ -244,6 +255,21 @@ class GetIndexSnapshot:
                  "change_pct": change_pct, "source": "live"}
             )
         return rows
+
+
+def _is_stale(value, today: date) -> bool:
+    """最新一根的时间是否早于今天（库里的 DATE 列、live 的 date、JSON 的字符串都接受）。"""
+    if value is None:
+        return False
+    moment = value
+    if isinstance(moment, datetime):
+        moment = moment.date()
+    elif isinstance(moment, str):
+        try:
+            moment = date.fromisoformat(moment[:10])
+        except ValueError:
+            return False
+    return isinstance(moment, date) and moment < today
 
 
 def _in_session_window(moment) -> bool:

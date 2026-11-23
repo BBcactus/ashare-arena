@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 # 任务名里的撮合循环（不是 DataScheduler 注册的 job）
@@ -41,3 +41,9 @@ class TaskRunWriterPort(Protocol):
         result: Any = None,
         error: str | None = None,
     ) -> None: ...
+
+    async def abandon_running(
+        self, *, finished_at: datetime, older_than: timedelta | None = None
+    ) -> int:
+        """进程启动时把上个进程遗留的 running 行收尾成 error（返回处理行数）。"""
+        ...

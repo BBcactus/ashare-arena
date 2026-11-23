@@ -126,6 +126,15 @@ CORS_ORIGINS=https://ashare-arena.cn
 - 指标暴露：prometheus-client（技术指标）+ 业务指标（撮合延迟、事件吞吐、唤醒成功率）。
 - 看板：grafana 大盘（服务健康 + 交易流水 + agent 活跃度）。
 
+### 重启与长任务收尾
+
+`task_run` 里的 `running` 行必须能被区分成「还在跑」和「已经死了」，否则重启一次就会留下一批永远 `running` 的假任务：
+
+- 正常结束 → `ok` / `error`。
+- 进程重启 / 窗口关闭（SIGTERM、`CTRL_C_EVENT`）→ 调度器捕获 `asyncio.CancelledError`，把该任务记成 `error` 再退出。
+- 进程被强杀 / 断电 → 下次启动时把 `started_at` 早于 2 小时仍 `running` 的行回收成 `error`（`SqlTaskRunRecorder.abandon_running`，`ORPHAN_RUN_AFTER = 2h`）。
+- 长任务（现在只有 `kline-daily`）有单次预算 `KLINE_TASK_BUDGET_SECONDS`（15 分钟）：超时本轮结束、`result.stopped="budget"`、`pending` 是没拉完的只数，下一轮按「库里最新日期 < 目标日」接着补。看到 `stopped="budget"` 是正常现象，不是故障。
+
 ## 八、防跑偏铁律
 
 1. **dev/staging 永远不开 autoexec**，实盘开关是独立的、有审计的。

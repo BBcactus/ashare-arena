@@ -56,6 +56,7 @@ from app.identity.application.admin_auth import AdminAuthPolicy, ensure_bootstra
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.marketdata.api.routes import router as market_router
 from app.marketdata.application.collect_auction import CollectAuction
+from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SECONDS
 from app.marketdata.application.collect_news import CollectNews
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.domain.snapshot import SCOPE_ACTIVE, SCOPE_POSITION, SCOPE_WATCH
@@ -383,11 +384,15 @@ async def lifespan(app: FastAPI):
     scheduler.add_daily_job("order-expiry", time(15, 5), _expire_orders)
 
     # 个股日线：15:10 补当日（排在 15:05 的废单/涨停池之后，避免抢写；只补缺不覆盖）
+    # 全市场 5900 只按 0.9s 节流要 1.5 小时，必须给单次预算：到点停拉、已拉到的落库、
+    # 任务正常结束（result.stopped="budget"），下一轮按「库里最新日期 < 目标日」接着补。
     async def _collect_daily_kline() -> dict:
         day = now_cn().date()
         return (
             await marketdata.collect_daily_kline.execute(
-                beg=day - timedelta(days=10), end=day
+                beg=day - timedelta(days=10),
+                end=day,
+                budget_seconds=KLINE_TASK_BUDGET_SECONDS,
             )
         ).to_payload()
 

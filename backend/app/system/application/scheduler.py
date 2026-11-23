@@ -124,6 +124,10 @@ class DataScheduler:
     async def start(self) -> None:
         if not self._settings.scheduler_enabled or self._task is not None:
             return
+        # 上个进程若被 kill/重启，在跑的任务会在 task_run 里留下永久的 running；
+        # 启动时先把孤儿收成 error，再开始新一轮调度。
+        if self._history is not None:
+            await self._history.abandon_running(finished_at=now_cn())
         self._task = asyncio.create_task(self._loop(), name="market-scheduler")
         logger.info("行情调度已启动：%d 个任务", len(self._jobs))
 
@@ -315,6 +319,12 @@ class DataScheduler:
             result = await job.run()
             logger.debug("节律任务完成 %s：%s", job.name, result)
             return await self._record_end(job.name, ok=True, result=result)
+        except asyncio.CancelledError:
+            logger.warning("节律任务被取消 %s（进程重启或关闭）", job.name)
+            await self._record_end(
+                job.name, ok=False, error="CancelledError: 任务被取消（进程重启或关闭）"
+            )
+            raise
         except Exception as exc:
             logger.exception("节律任务失败 %s", job.name)
             return await self._record_end(job.name, ok=False, error=_error_text(exc))
@@ -331,6 +341,13 @@ class DataScheduler:
             self._done[job.name] = day
             logger.info("采集完成 %s：%s", job.name, fact)
             return await self._record_end(job.name, ok=True, result=fact)
+        except asyncio.CancelledError:
+            # 进程重启/关闭会取消在跑的任务：不落 error 的话 task_run 会永远停在 running
+            logger.warning("采集被取消 %s（进程重启或关闭）", job.name)
+            await self._record_end(
+                job.name, ok=False, error="CancelledError: 任务被取消（进程重启或关闭）"
+            )
+            raise
         except Exception as exc:
             logger.exception("采集失败 %s", job.name)
             return await self._record_end(job.name, ok=False, error=_error_text(exc))

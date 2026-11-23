@@ -12,6 +12,15 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：指数盘后不再是旧数据（同步用例改用源端口）+ `kline-daily` 预算与收尾（2026-11-23）
+
+- 事故（owner 2026-11-23）：「指数盘中实时，盘后变成昨天的数据」——实际停在 **11-20**（三个交易日前）。真库证据：`task_run` 今日 `index` 三次 `status=ok` 但 `result.end="2026-11-20"`；`index_kline` max(trade_date)=11-20、11-23 共 0 行；直连东财同接口（`secid=1.000001&klt=101&fqt=0`）返回的最后一根就是 11-23。
+- 根因（自举）：`container.kline_port = LockedFirstKline(DbKlineAdapter, FallbackKlinePort)` 是「盘后读库优先」的读接口包装，`sync_runner` 却把它交给 `SyncIndexKline`。于是「同步」= 从本库读旧 K 线 → upsert 写回本库，库永远学不到新交易日，任务还一直 `ok`。同类隐患：`SyncSealSnapshot(container.snapshot_port)`、`_universe` / `SyncEmotion` 走 `LockedFirstSnapshot` / `LockedFirstQuote`。
+- 修法：`container.py` 显式暴露源端口 `source_kline_port` / `source_snapshot_port` / `source_quote_port` / `source_emotion`（含 `source_{zt,zb,dt}_pool`），`sync_runner.run_sync` 的**每一个** `Sync*` 构造改用它们；`sync_runner` 模块 docstring 与 `docs/collection-schedule.md` 写明铁律「同步只连上游，读优先包装只属于 `Get*` 读接口」。
+- 可观测（`GetIndexSnapshot`）：每个 index 补 `stale`（最新一根不是今天为 true），`as_of` 保持真实数据日，stale 汇总进 note；前端 `index-bar` / `index-ticker` / `IndexDetailPage` 在 stale 时标「截至 MM-DD」，顶层 `trade_date` 不再让人误以为是当天点位。
+- `kline-daily`：单次预算 `KLINE_TASK_BUDGET_SECONDS=15*60`（超时写已拉到的、`task_run` 记 `ok` + `result.stopped="budget"` + `pending`），续跑靠 `kline_latest_dates` 把缺当日的票排前面（不新增游标表）；`DataScheduler` 捕 `CancelledError` 记 `error` 再抛，启动时 `abandon_running` 把超 2 小时仍 `running` 的孤儿行回收成 `error`——旧版 `except Exception` 兜不住取消，这是任务永久 `running` 的直接原因。
+- 验证：`python -m scripts.sync_marketdata --what index` 六个指数全 OK、`end=2026-11-23`；库内 11-23 六行，上证 `close=3538.95`、`change_pct=0.0015`（比例）；进程内打 `GET /api/v1/market/index-snapshot` 六个 `as_of=2026-11-23`、`stale=false`。新增 `backend/tests/test_sync_source_ports.py`（6 条：源端口不被 LockedFirst 包装、假库旧+假源新写的是今天、stale true/false、预算耗尽 `task_run` 仍 `ok`）。pytest / ruff / alembic heads / check_docs / tsc / build 全过，无迁移。
+
 ### ✅ 已落地：技能从「curl 一份 md」改成可安装的 skill 包（`/api/v1/skill.zip`）+ 对外地址全部走 `PUBLIC_BASE_URL`（2026-11-23）
 
 - 为什么改（owner 原话）：「skill.md 可能不够，会不会没有应用到 agent 客户端里面，通用的 skill 都是 `xxx名称/SKILL.md`、`reference/`、`asset/`、`script/` 这样的目录结构，可以打包成 zip 给到 agent 下载安装？」核实属实：原来 `GET /api/v1/skill.md` 只是把 100 行文本以 `text/plain` 吐出来，没有 frontmatter、不在技能目录里，支持 Agent Skills 的客户端不会把它当技能加载，`description` 也就没机会参与「什么时候用」的匹配。
