@@ -243,8 +243,8 @@ def test_score_row_full_calculation():
     # sector14 + seal18 + time13 + height15 + break12 + turnover8 + cap8 + flow6
     assert row["score"] == pytest.approx(94.0)
     assert row["role"] == "真龙"
-    assert row["seal_pct"] == pytest.approx(6.0)  # ratio 0.06 → 6%
-    assert row["turnover"] == pytest.approx(10.0)
+    assert row["seal_pct"] == pytest.approx(0.06)  # 内部按百分数打分 6.0，落库 ratio 0.06
+    assert row["turnover"] == pytest.approx(0.10)
     assert row["sector_zt"] == 5
     assert row["engine_version"] == ENGINE_VERSION
     assert set(row["dims"]) == {

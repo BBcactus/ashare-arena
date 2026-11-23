@@ -307,7 +307,8 @@ def test_frontend_query_keys_are_declared_by_backend() -> None:
 # 这条机器化——真库里有涨停股 change_pct=0.10，写错成 10 时这里才看得见。
 
 #: （端点, fact 里装列表的键, 豁免字段 -> 理由）
-#: 豁免只收 api-contract §5.2 明确登记为「百分数原值、待回填」的字段。
+#: 审计 B3/B4/C5 把「同名不同单位」全部收编成 ratio 后，这里已无豁免：
+#: `exempt` 字段保留是为了将来真有例外时能显式登记（登记一次就少一处静默 100 倍）。
 RATIO_ENDPOINTS: tuple[tuple[str, tuple[str, ...], dict[str, str], dict[str, Any]], ...] = (
     (
         "/api/v1/market/limit-up-pool",
@@ -318,10 +319,15 @@ RATIO_ENDPOINTS: tuple[tuple[str, tuple[str, ...], dict[str, str], dict[str, Any
     (
         "/api/v1/analysis/candidates",
         ("items",),
-        {
-            "seal_pct": "§5.2 例外：candidates.seal_pct 是百分数原值（待回填）",
-            "turnover": "§5.2 例外：candidates.turnover 是百分数原值（待回填）",
-        },
+        {},
+        {},
+    ),
+    (
+        # 审计 C5：同一个响应里 indexes[] / overseas[] 曾经是百分数，与
+        # /market/search 的 stocks[] / sectors[] 的 ratio 差 100 倍，现已统一。
+        "/api/v1/market/index-snapshot",
+        ("indexes", "overseas"),
+        {},
         {},
     ),
 )

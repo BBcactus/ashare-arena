@@ -1,6 +1,6 @@
 import { useNavigate } from "react-router-dom";
 
-import { changeClass, formatPercent, formatPrice } from "@/lib/format";
+import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
 import { useIndexSnapshot } from "@/lib/queries";
 import { formatBeijingMonthDay } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -40,7 +40,7 @@ export function IndexTicker() {
               changeClass(item.change_pct)
             )}
           >
-            {item.change_pct === null ? "-" : formatPercent(item.change_pct)}
+            {item.change_pct === null ? "-" : formatRatioPct(item.change_pct)}
           </span>
         </button>
       ))}

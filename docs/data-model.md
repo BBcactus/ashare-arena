@@ -1185,10 +1185,10 @@ score           numeric(6,2)     -- 7 维总分 0~100 + 资金流附加分，伪
 board_count     int              -- 连板数（取自 zt_pool.limit_days）
 sector          text             -- 行业（zt_pool.sector，缺失时用 stock_theme.industry 兜底）
 sector_zt       int              -- 同板块当日涨停家数（全市场口径，含非主板/ST）
-seal_pct        numeric(9,2)     -- 封单比百分数（5.00 = 5%），由 zt_pool.seal_ratio ×100
+seal_pct        numeric(7,4)     -- 封单比 RATIO（0.0500 = 5%），直接取 zt_pool.seal_ratio 不换算
 seal_amount     numeric(18,2)    -- 封单额（元）
 break_count     int              -- 炸板次数
-turnover        numeric(9,2)     -- 换手百分数，由 zt_pool.turnover_pct ×100
+turnover        numeric(7,4)     -- 换手率 RATIO（0.0500 = 5%），直接取 zt_pool.turnover_pct 不换算
 float_cap       numeric(18,2)    -- 流通市值（元）
 first_seal      time             -- 首封时间（北京时间，仅时分秒）
 uniboard        bool             -- 一字板：09:25:45 前首封且未炸板（只标注不剔除）
@@ -1200,7 +1200,9 @@ INDEX ix_candidates_date_score (trade_date, score DESC)
 INDEX ix_candidates_date_role  (trade_date, role)
 ```
 
-> **派生 + 覆盖式**：每个交易日由 `zt_pool` + `emotion_daily` + `stock_flow` + `stock_theme` + `lhb_stock_stat` 计算一次，写入前先 `delete where trade_date`，可反复重算、不累积脏数据。**计算时点**：`zt_pool` 15:05 后才完整（`ZT_POOL_READY`），盘中重算得到的是半日榜；`emotion_daily` 未就绪时用例返回 gap，不写库。`seal_pct`/`turnover` 存百分数，与 marketdata 的小数 ratio 不同——换算只在打分入口做一次，避免二次换算差 100 倍。
+> **派生 + 覆盖式**：每个交易日由 `zt_pool` + `emotion_daily` + `stock_flow` + `stock_theme` + `lhb_stock_stat` 计算一次，写入前先 `delete where trade_date`，可反复重算、不累积脏数据。**计算时点**：`zt_pool` 15:05 后才完整（`ZT_POOL_READY`），盘中重算得到的是半日榜；`emotion_daily` 未就绪时用例返回 gap，不写库。
+>
+> **单位（2026-12-11 起）**：`seal_pct` / `turnover` 与 marketdata 的 `seal_ratio` / `turnover_pct` **同口径（ratio）**，直接透传、不换算。迁移 `20261211_candidates_ratio` 把历史行的百分数 ÷100 拉到 ratio，回填脚本 `backend/scripts/backfill_candidates_ratio.py` 可重算；`engine_version` 同步升到 `v3`。**旧库（`numeric(9,2)` 百分数）不要直接读**——先用迁移或回填脚本拉平。
 
 ## 9. 策略（strategy，Role 授权对象 / Playbook 打法模板）
 

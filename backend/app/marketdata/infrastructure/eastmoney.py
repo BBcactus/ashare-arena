@@ -1064,7 +1064,9 @@ class EastmoneyAdapter:
                 sector_name=str(row.get("f14") or ""),
                 net_inflow=_dec(row.get("f62")) or Decimal(0),
                 level={
-                    "net_inflow_pct": str(_dec(row.get("f184")) or Decimal(0)),
+                    # 上游 f184 是百分数（3.5 = 3.5%）；全仓 *_pct 统一 ratio
+                    # （`docs/standards/api-contract.md` §5.1；审计 C3）。
+                    "net_inflow_pct": str(_ratio(row.get("f184")) or Decimal(0)),
                     "limit_up_count": _int(row.get("f104")) or 0,
                     "limit_down_count": _int(row.get("f105")) or 0,
                 },

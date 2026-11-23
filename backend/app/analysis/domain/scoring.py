@@ -6,8 +6,12 @@
 1. **缺失值不当 0**（backend/CLAUDE.md §3）：封单比 / 换手 / 流通市值缺失时该维度记 0 分
    并写理由，不拿 0 去命中「4 分 / 8 分」档位；参考实现用 ``_num(...) or 0`` 会把缺数据
    算成低分档，与项目铁律冲突。
-2. **比例字段语义固定**：ashare-arena 的 ``seal_ratio`` / ``turnover_pct`` / ``main_pct``
-   在采集侧已统一成小数（0.05 = 5%），这里统一 ``×100``，不再做「<1.5 才当小数」的启发式。
+2. **比例字段语义固定**：ashare-arena 全仓 ``*_pct`` / ``*_ratio`` 一律是**小数**
+   （0.05 = 5%，见 ``docs/standards/api-contract.md`` §5.1），不再做「<1.5 才当小数」的启发式。
+   本打分卡内部沿用研究口径的**百分数**（阈值 8.0 表示 8%），因此在**入口**把入库的
+   ratio 用 ``_ratio_to_pct`` ×100、在**出口**把百分数用 ``_pct_to_ratio`` ÷100 存回
+   ``candidates.seal_pct`` / ``candidates.turnover``（这两列自 2026-12 迁移起也是 ratio，
+   列名带 ``_pct`` 是历史包袱，语义按 §5.1 统一）。
 
 打分=7 维、满分 100，外加资金流附加分（最多 +6）；龙虎榜修正默认关闭
 （ashare-arena 的 ``lhb_stock_stat`` 缺 ``net_amt``/``amount``，无法完整复现）。
@@ -18,7 +22,7 @@ from __future__ import annotations
 from datetime import time
 from typing import Any
 
-ENGINE_VERSION = "v2"
+ENGINE_VERSION = "v3"
 
 # 只给主板打分（60=沪主板，00=深主板）；创业板/科创板/北交所不参与龙头排序。
 MAIN_BOARD_PREFIXES: tuple[str, ...] = ("60", "00")
@@ -60,6 +64,11 @@ def _ratio_to_pct(value: Any) -> float | None:
     """ratio（0.05）→ 百分数（5.0）。采集侧已统一为小数，不做二次启发式。"""
     number = _num(value)
     return None if number is None else number * 100.0
+
+
+def _pct_to_ratio(value: float | None) -> float | None:
+    """百分数（5.0）→ ratio（0.05），按 4 位小数落库（``RATIO`` 列 = Numeric(7,4)）。"""
+    return None if value is None else round(value / 100.0, 4)
 
 
 def is_main_board(code: str | None) -> bool:
@@ -319,10 +328,10 @@ def score_row(row: dict[str, Any], max_board: int, sector_n: dict[str, int]) -> 
         "board_count": board_count,
         "sector": sector,
         "sector_zt": sector_hits,
-        "seal_pct": None if seal_pct is None else round(seal_pct, 2),
+        "seal_pct": _pct_to_ratio(seal_pct),
         "seal_amount": _num(row.get("seal_amount")),
         "break_count": breaks,
-        "turnover": None if turnover is None else round(turnover, 2),
+        "turnover": _pct_to_ratio(turnover),
         "float_cap": cap,
         "first_seal": first_seal,
         "uniboard": uniboard,

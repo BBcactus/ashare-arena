@@ -1,6 +1,6 @@
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { changeClass, formatPercent } from "@/lib/format";
+import { changeClass, formatRatioPct } from "@/lib/format";
 import { useIndexSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
@@ -36,7 +36,7 @@ export function OverseasCard() {
             >
               <span className="truncate text-muted-foreground">{row.name}</span>
               <span className={cn("shrink-0", !row.unavailable && changeClass(row.change_pct))}>
-                {row.unavailable ? "—" : formatPercent(row.change_pct)}
+                {row.unavailable ? "—" : formatRatioPct(row.change_pct)}
               </span>
             </div>
           ))}

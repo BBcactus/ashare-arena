@@ -95,6 +95,16 @@ def _assert_all_times_beijing(payload: dict[str, Any]) -> None:
     assert not bad, "这些时间字段不是 +08:00：\n" + "\n".join(bad) + f"\n{TIME_RULE}"
 
 
+def _ratio_number(value: Any) -> float | None:
+    """Numeric 列序列化成字符串（"0.0557"）；转成数做量级断言，转不了当缺失。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _first(items: Any) -> dict[str, Any]:
     assert isinstance(items, list) and items, "端点返回空列表，无法断言字段契约（真库缺数据）"
     first = items[0]
@@ -132,6 +142,89 @@ async def test_candidates_numeric_fields_are_strings(api_client) -> None:
         _assert_int(item, field)
     # first_seal 是 time 列：只到秒，没有日期与时区（前端唯一允许切片的场景）
     assert re.match(r"^\d{2}:\d{2}:\d{2}$", _assert_str(item, "first_seal")), item["first_seal"]
+    # 审计 B3/B4：seal_pct / turnover 与 zt_pool 的 seal_ratio / turnover_pct 同口径（ratio），
+    # 落库前已 ÷100，绝对值不可能超过 1（1 = 100%）。超过就是又写回了百分数。
+    for field in ("seal_pct", "turnover"):
+        number = _ratio_number(item[field])
+        assert number is None or abs(number) <= 1, (
+            f"candidates.{field} = {item[field]!r} 仍是百分数"
+            "（docs/standards/api-contract.md §5.1.1：同名不同单位禁止）"
+        )
+    _assert_all_times_beijing(data)
+
+
+@module_loop
+async def test_market_sector_flow_level_emits_net_inflow_pct(api_client) -> None:
+    """审计 C3：`level.net_inflow_pct` 两条产线必须发同一个键。
+
+    东财实时（`eastmoney.py`）发 `net_inflow_pct`，本地库（`db_snapshot.py`）曾发 `main_pct`，
+    前端按 `net_inflow_pct` 读 → DB 路径下恒显示「-」。这里钉住「键名存在且是 ratio」，
+    哪天两条产线又分叉，这条先红。
+    """
+    response = await api_client.get("/api/v1/market/sector-flow", params={"page_size": 5})
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    fact = data["fact"]
+    rows = fact["sectors"]
+    assert rows, "板块资金流返回空列表，无法断言 level 契约（真库缺数据）"
+    for row in rows:
+        level = row["level"]
+        assert "net_inflow_pct" in level, (
+            f"{row['sector_code']} 的 level 缺 net_inflow_pct，实际键：{sorted(level)}"
+            "（docs/standards/api-contract.md §5.2；审计 C3）"
+        )
+        number = _ratio_number(level["net_inflow_pct"])
+        assert number is None or abs(number) <= 1, (
+            f"{row['sector_code']}.level.net_inflow_pct = {level['net_inflow_pct']!r} 仍是百分数"
+        )
+    _assert_all_times_beijing(data)
+
+
+@module_loop
+async def test_market_search_change_pct_is_ratio(api_client) -> None:
+    """审计 C5：`/market/search` 里 `stocks[]` 与 `sectors[]` 的 `change_pct` 同一口径（ratio）。"""
+    response = await api_client.get("/api/v1/market/search", params={"q": "600", "limit": 5})
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    fact = data["fact"]
+    checked = 0
+    for key in ("stocks", "sectors"):
+        for row in fact.get(key) or []:
+            number = _ratio_number(row.get("change_pct"))
+            if number is None:
+                continue
+            assert abs(number) <= 1, (
+                f"search.{key}[{row.get('code') or row.get('sector_code')}].change_pct"
+                f" = {row['change_pct']!r} 仍是百分数（`docs/standards/api-contract.md` §5.1）"
+            )
+            checked += 1
+    assert checked, "搜索没返回任何带 change_pct 的行，无法验证 C5 口径（真库缺数据）"
+    _assert_all_times_beijing(data)
+
+
+@module_loop
+async def test_index_snapshot_change_pct_is_ratio(api_client) -> None:
+    """审计 C5：顶栏指数带 / 外盘卡片的 `change_pct` 是 ratio。
+
+    这两个字段在 JSON 里是**裸 number**（不是 Numeric 列序列化的字符串），
+    所以只能断言量级，不能套 `_assert_str`。
+    """
+    response = await api_client.get("/api/v1/market/index-snapshot")
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    fact = data["fact"]
+    checked = 0
+    for key in ("indexes", "overseas"):
+        for row in fact.get(key) or []:
+            number = _ratio_number(row.get("change_pct"))
+            if number is None:
+                continue
+            assert abs(number) <= 1, (
+                f"index-snapshot.{key}[{row.get('code')}].change_pct"
+                f" = {row['change_pct']!r} 仍是百分数（`docs/standards/api-contract.md` §5.1）"
+            )
+            checked += 1
+    assert checked, "指数快照没返回任何带 change_pct 的行，无法验证 C5 口径（真库缺数据）"
     _assert_all_times_beijing(data)
 
 
@@ -160,7 +253,6 @@ async def test_limit_up_pool_price_fields_are_strings(api_client) -> None:
 
 
 # ---------------------------------------------------------------- trading
-
 
 @module_loop
 async def test_account_money_fields_are_strings(api_client) -> None:

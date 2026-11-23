@@ -21,7 +21,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useCandidates } from "@/lib/queries";
-import { formatAmount, toNumber } from "@/lib/format";
+import { formatAmount, formatRatioPct, toNumber } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { Candidate, CandidateDims, CandidateRole } from "@/lib/types";
 
@@ -90,10 +90,9 @@ function scoreText(value: string | number | null | undefined) {
   return num === null ? "—" : num.toFixed(2);
 }
 
-/** 封单比 / 换手率：后端已是百分数原值（5.57 = 5.57%），无涨跌语义，不带正负号。 */
+/** 封单比 / 换手率：后端是 ratio（0.0557 = 5.57%），无涨跌语义，不带正负号。 */
 function pctText(value: string | number | null | undefined) {
-  const num = toNumber(value);
-  return num === null ? "—" : `${num.toFixed(2)}%`;
+  return formatRatioPct(value, 2, false);
 }
 
 const VALID_ROLES = new Set<string>(ROLE_FILTERS.filter((role) => role !== ""));

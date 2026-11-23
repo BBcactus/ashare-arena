@@ -26,16 +26,16 @@ def _item(code: str, score: float, role: str = "跟风", board: int = 2) -> dict
         "board_count": board,
         "sector": "AI",
         "sector_zt": 5,
-        "seal_pct": 4.0,
+        "seal_pct": 0.04,
         "seal_amount": 1.5e8,
         "break_count": 0,
-        "turnover": 9.0,
+        "turnover": 0.09,
         "float_cap": 40e8,
         "first_seal": time(9, 35),
         "uniboard": False,
         "dims": {"sector": 14.0},
         "reasons": ["测试"],
-        "engine_version": "v2",
+        "engine_version": "v3",
     }
 
 
@@ -124,7 +124,7 @@ async def test_refresh_scores_and_replaces_day():
     assert day == DAY
     assert items[0]["code"] == "600001"
     assert items[0]["role"] == "真龙"
-    assert items[0]["engine_version"] == "v2"
+    assert items[0]["engine_version"] == "v3"
 
 
 @pytest.mark.asyncio

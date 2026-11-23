@@ -8,7 +8,7 @@ import {
 } from "@/components/ui/table";
 import {
   changeClass,
-  formatPercent,
+  formatRatioPct,
   formatSignedAmount,
 } from "@/lib/format";
 import { useEffect, useState } from "react";
@@ -89,7 +89,7 @@ export function SectorFlowBoard({ compact = false }: SectorFlowBoardProps) {
                   changeClass(sector.level.net_inflow_pct)
                 )}
               >
-                {formatPercent(sector.level.net_inflow_pct)}
+                {formatRatioPct(sector.level.net_inflow_pct)}
               </TableCell>
             </TableRow>
           ))}

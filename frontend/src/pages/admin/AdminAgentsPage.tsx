@@ -76,7 +76,7 @@ import {
   changeClass,
   formatAmount,
   formatDate,
-  formatPercent,
+  formatRatioPct,
   formatSignedAmount,
 } from "@/lib/format";
 import { formatBeijingTime } from "@/lib/time";
@@ -596,9 +596,9 @@ function OverviewTab({
       <div>
         <div className="mb-2 font-medium">授权（mandate）</div>
         <div className="grid grid-cols-2 gap-x-6">
-          <Field label="单票上限" value={formatPercent(ratioToPercent(detail.mandate.max_position_pct))} />
-          <Field label="总仓上限" value={formatPercent(ratioToPercent(detail.mandate.max_gross_pct))} />
-          <Field label="单日亏损线" value={formatPercent(ratioToPercent(detail.mandate.max_daily_loss_pct))} />
+          <Field label="单票上限" value={formatRatioPct(detail.mandate.max_position_pct)} />
+          <Field label="总仓上限" value={formatRatioPct(detail.mandate.max_gross_pct)} />
+          <Field label="单日亏损线" value={formatRatioPct(detail.mandate.max_daily_loss_pct)} />
           <Field label="单日笔数" value={detail.mandate.max_trades_per_day} />
         </div>
       </div>
@@ -723,7 +723,7 @@ function MemoryTab({ agentId }: { agentId: number }) {
                     {note.subject} · {note.claim}
                   </span>
                   <span className="shrink-0 text-xs text-muted-foreground">
-                    信心 {formatPercent(note.confidence)}
+                    信心 {formatRatioPct(note.confidence)}
                   </span>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">{note.evidence}</p>

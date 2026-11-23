@@ -344,10 +344,10 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 |---|---|---|---|
 | `trade_date` | `trade_date` | `string` | 响应字段，`YYYY-MM-DD` |
 | `score` | `score` | **`string \| number`** | `Numeric(6,2)` → Decimal → **十进制字符串** `"87.50"`。`frontend/src/lib/types.ts` 现为**过渡态** `string \| number`（`e282b2e` 修白屏时改的），**目标终态是 `string`** |
-| `seal_pct` | `seal_pct` | **`string \| number \| null`** | `Numeric(9,2)`，**百分数原值**（1.42 = 1.42%），不是 ratio。见 §5.2、审计 `B4` |
+| `seal_pct` | `seal_pct` | **`string \| number \| null`** | `RATIO = Numeric(7,4)`，**ratio**（`0.0142` = 1.42%），要 `formatRatioPct`。2026-12-11 前的库是 `Numeric(9,2)` 百分数原值，迁移 `20261211_candidates_ratio` 已 ÷100 |
 | `seal_amount` | `seal_amount` | **`string \| number \| null`** | `AMOUNT = Numeric(18,2)`，元 |
 | `float_cap` | `float_cap` | **`string \| number \| null`** | 元 |
-| `turnover` | `turnover` | **`string \| number \| null`** | 换手率，**百分数原值**。**与 `zt_pool.turnover_pct` 同名不同单位**，见 §5.1 与审计 `B3` |
+| `turnover` | `turnover` | **`string \| number \| null`** | 换手率，**ratio**，与 `zt_pool.turnover_pct` 同口径同单位（见 §5.1.1）。同样由 `20261211_candidates_ratio` 回填 |
 | `board_count` | `board_count` | `number` | 连板数（`int`，不是 Decimal） |
 | `sector_zt` | `sector_zt` | `number` | 板块内涨停数 |
 | `break_count` | `break_count` | `number` | 炸板次数 |
@@ -482,10 +482,10 @@ def jsonable(value):
 | `frontend/src/lib/types.ts` `Candidate.score` | `string \| number` | `string` | **过渡态**（`e282b2e` 修白屏时改的，比 `number` 安全，但不是终态） |
 | `frontend/src/lib/types.ts` `Candidate.seal_pct` / `seal_amount` / `turnover` / `float_cap` | `string \| number \| null` | `string \| null` | **过渡态** |
 | `frontend/src/pages/admin/AdminAgentsPage.tsx:599-601` mandate 展示 | 少乘 100 | 已补 `ratioToPercent` | ✅ 审计 `C6` 已修 |
-| `candidates.turnover` / `seal_pct` 单位 | 百分数原值 | ratio | ❌ 待回填（审计 `B3`/`B4`/`C2`） |
-| `/market/search` 的 `indexes[]`/`overseas[]` `change_pct` | 百分数原值（同响应里 `stocks[]` 是 ratio） | ratio | ❌ 待改（审计 `C5`） |
-| `emotion_daily` 百分数分支 | 兼容两套 | 单一口径 | ❌ 待回填（审计 `C1`） |
-| `net_inflow_pct` | 上游百分数 | ratio | ❌ 待回填（审计 `C3`） |
+| `candidates.turnover` / `seal_pct` 单位 | ratio（`Numeric(7,4)`，迁移 `20261211_candidates_ratio`） | ratio | ✅ 已修（审计 `B3`/`B4`/`C2`） |
+| `/market/search` 的 `indexes[]`/`overseas[]` `change_pct` | ratio | ratio | ✅ 已修（审计 `C5`） |
+| `emotion_daily` 百分数分支 | 单一口径（`normalize_premium_ratio` 兼容历史行） | 单一口径 | ✅ 已修（审计 `C1`，`scripts/normalize_pct_columns.py` 可幂等回填） |
+| `net_inflow_pct` | ratio（两条产线同键） | ratio | ✅ 已修（审计 `C3`） |
 
 **为什么 `string | number` 是过渡态而不是终态**：它让 `.toFixed()` 编译不过（好事），但也让「这个字段到底是哪种」在类型上不可见——调用方仍要靠运行时 `toNumber` 兜。**终态是 `string`**，让「忘了 `toNumber`」变成编译错误，而不是运行时白屏。迁移方式：把 `types.ts` 改 `string`，`npx tsc -b --noEmit` 会一次性列出所有漏网调用点。
 
@@ -509,7 +509,9 @@ def jsonable(value):
 
 **同一个名字，在两张表里是两种单位——这是比「命名不一致」严重得多的问题，因为查名字查不出来。**
 
-| 名字 | 表 A | 表 B | 差距 |
+**历史事故（2026-12-11 前，已修）**：
+
+| 名字 | 表 A | 表 B（旧） | 差距 |
 |---|---|---|---|
 | `turnover_pct` | `zt_pool.turnover_pct` = **ratio**（`RATIO = Numeric(7,4)`，`0.0512` = 5.12%） | `candidates.turnover` = **百分数原值**（`5.12` = 5.12%） | **100 倍** |
 | `seal_ratio` vs `seal_pct` | `zt_pool.seal_ratio` = **ratio** | `candidates.seal_pct` = **百分数原值** | **100 倍** |
@@ -520,24 +522,24 @@ def jsonable(value):
 
 1. **后缀必须与单位一致**。ratio 就叫 `*_ratio` / `*_pct`（本项目历史约定），百分数原值就叫 `*_pct_value` 或干脆改列名带 `_raw`。**同一个词根 `*_pct` 不许既表示 ratio 又表示百分数。**
 2. **新增字段一律 ratio**，且用 §5 的别名（`RATIO`/`PCT`/`CONFIDENCE`），禁止裸 `Numeric(9,2)`。
-3. **目标态**：`candidates.turnover` / `candidates.seal_pct` 统一成 ratio。**现状是例外清单**（见 §5.2），**未做到**——迁移要重算打分引擎，单独排期（审计 §11 明确 C1/C2/C3/C5/C7 都要数据回填）。
-4. **在改之前**：任何读这两个字段的代码，**必须在调用点注释里写明「百分数原值」**，否则下一个照 `formatRatioPct` 写的人会再除一次 100。
+3. **目标态已达成**：`candidates.turnover` / `candidates.seal_pct` 已统一成 ratio（`RATIO` 列 + 迁移 `20261211_candidates_ratio` 的 `USING (col/100)` + `backend/scripts/backfill_candidates_ratio.py` 重算历史交易日）。**§5.2 的例外清单只剩 `total_pnl_pct` 一条**（不在本审计范围），`candidates` 侧不必再记「这里要除 100」。
+4. **回归门禁**：`backend/tests/test_serialization_contract.py` 对 `candidates.seal_pct` / `candidates.turnover` 断言 `abs(v) <= 1`，写回百分数就红。
 
-**同类例外（同一响应里两种单位，审计 `C5`）**：`GET /api/v1/market/search` 的 `stocks[]` / `sectors[]` 里 `change_pct` 是 **ratio**，`indexes[]` / `overseas[]` 里 `change_pct` 是 **百分数原值**。**同一个字段名、同一个响应体、两种单位**——这是本项目最恶劣的一处，任何按字段名批处理的代码（排序、着色、导出）都会在其中一半上错 100 倍。修法是让 `indexes[]`/`overseas[]` 也走 ratio（非 breaking，因为都是往 0 附近收敛的错误值），**现状未改**。
+**同类例外（同一响应里两种单位，审计 `C5`）已修**：`GET /api/v1/market/search` 的 `stocks[]` / `sectors[]` 里 `change_pct` 是 **ratio**，`indexes[]` / `overseas[]` 里 `change_pct` 现在**也是 ratio**（`backend/app/marketdata/application/search.py` 出口统一 `round(v/100, 4)`）。**同一个字段名、同一个响应体、两种单位**曾让任何按字段名批处理的代码（排序、着色、导出）在其中一半上错 100 倍；现在全仓 `grep -rn 'formatPercent' frontend/src` **零消费点**（`format.ts` 里的定义保留，避免误伤并行改动）。
+
+**另一条同源坑（审计 `C3`）**：`SectorFlow.level` 有两条产线——东财实时（`eastmoney.py`）发 `net_inflow_pct`，本地库（`db_snapshot.py`）曾发 `main_pct`。**同一个响应类型少一个键**，前端按 `net_inflow_pct` 读 → DB 路径下恒显示「-」。现在两条产线都发 `net_inflow_pct`（ratio）。**规范：同一响应类型的多产线必须发同一组键名，改一个产线就要改全部。**
 
 ### 5.2 例外：百分数原值
 
+item 103（2026-12-11）把审计点名的 5 条（`candidates.seal_pct` / `candidates.turnover` / `/market/search` 的 `indexes[].change_pct` 与 `overseas[].change_pct` / `emotion_daily` 百分数分支 / `net_inflow_pct`）全部收敛到 ratio。**审计 C 类已清零，但仓里还剩一条不在审计清单里的存量**：
+
 | 字段 | 表 | 实际单位 | 前端函数 | 目标态 |
 |---|---|---|---|---|
-| `candidates.seal_pct` | `candidates` | **百分数原值**（`1.42` = 1.42%） | `formatPercent(v)`（不乘 100） | ratio（审计 `C2`，待回填） |
-| `candidates.turnover` | `candidates` | **百分数原值** | `formatPercent(v)` | ratio（审计 `B3`，待回填） |
-| `/market/search` 的 `indexes[].change_pct` / `overseas[].change_pct` | 计算值 | **百分数原值** | `formatPercent(v)` | ratio（审计 `C5`，待改） |
-| `emotion_daily` 的百分数字段 | `emotion_daily` | **百分数原值**（兼容分支） | `formatPercent(v)` | ratio（审计 `C1`，待回填） |
-| `net_inflow_pct` | 计算值 | **百分数原值**（上游给的就是百分数） | `formatPercent(v)` | ratio（审计 `C3`，待回填） |
+| `total_pnl_pct`（`/api/v1/my/overview`） | 计算值 | **百分数原值**（`5.0` = 5%），`backend/app/trading/api/binding_routes.py:184-186` 出口 `total_pnl / initial * 100` | `formatPercent(v)`（不乘 100） | ratio（未排期；改动要同步 `frontend/src/pages/MePage.tsx`） |
 
-**这是历史遗留**：`candidates` 表比 `RATIO` 别名早，列类型是裸 `Numeric(9,2)`。**不要**为了统一去改它（breaking，且候选池打分引擎要重算）。**新增字段禁止**再出现百分数原值。
+**规范**：除上表这一条，**新增字段禁止**再出现百分数原值。真的必须发百分数（例如给外部系统看的展示串），用 §5.3 的**预格式化字符串**（后端拼好 `"5.12%"`），不要发裸百分数 number 让前端猜。
 
-> **「目标态 + 现状例外清单」是本节的写法约定**：上表右列写的是**该改成什么**，不是**已经是什么**。任何读了这张表就按 ratio 写代码的人，会在左列这些字段上错 100 倍。**以左列为准，右列是排期**。
+> **「目标态 + 现状例外清单」是本节的写法约定**：上表右列写的是**该改成什么**，不是**已经是什么**。除上表外，任何 `*_pct` 后缀都按 §5.1 当 ratio 处理。
 
 ### 5.3 字符串预格式化
 
@@ -547,7 +549,7 @@ def jsonable(value):
 
 ### 5.4 判定方式
 
-看到 `*_pct` 后缀 → 查本表 → 不是 §5.2 的两条就用 `formatRatioPct`。**拿不准就 `grep` 那个字段的 `mapped_column` 类型**：`RATIO`/`PCT`/`CONFIDENCE` 是 ratio，裸 `Numeric(9,2)` 要单独查。
+看到 `*_pct` 后缀 → 查本表 → **只有 §5.2 的 `total_pnl_pct` 是例外**，其余一律 `formatRatioPct`。**拿不准就 `grep` 那个字段的 `mapped_column` 类型**：`RATIO`/`PCT`/`CONFIDENCE` 是 ratio，裸 `Numeric(9,2)` 是待修的债（当前为 0 处；计算值要单独看出口表达式）。
 
 ## 6. 金额与数量
 
@@ -657,7 +659,7 @@ identity.auth.token_expired
 
 ## 10. 已知不一致清单
 
-**权威台账是 `docs/consistency-audit-2026-11-23.md`**（9 类 59 条，逐条带 `文件:行` + breaking 标记 + 是否本片修）。本节只留**会直接影响前端对接**的条目，编号与审计一一对应。**本片不修任何条目**——改代码是后续切片。
+**权威台账是 `docs/consistency-audit-2026-11-23.md`**（9 类 59 条，逐条带 `文件:行` + breaking 标记 + 是否本片修）。本节只留**会直接影响前端对接**的条目，编号与审计一一对应。**`967a6fc` + item 103 两片已修掉 A1/C1–C7/E/G/H 中的大部分；§10.2 剩下的都是需要单独排期的 breaking 改动。**
 
 ### 10.1 已修（审计 `967a6fc` 落地，可正常依赖）
 
@@ -668,6 +670,10 @@ identity.auth.token_expired
 | `E1`–`E6` | 本地 label 重复定义 | 见 `labels.md` §4 |
 | `G2` | `note_list` 描述与实现不符 | `backend/app/agent/api/mcp_server.py:1099-1104` 描述改「精确匹配」 |
 | `H1`–`H5` | 文档漂移 | `docs/api-reference.md` / `backend/.env.example` / `docs/glossary.md` / `docs/changelog.md` |
+| `B3`/`B4`/`C2` | `candidates.turnover` / `seal_pct` 百分数原值 | 列改 `RATIO`（`backend/app/analysis/infrastructure/models.py`）+ 迁移 `20261211_candidates_ratio`（`USING (col/100)`）+ 回填 `backend/scripts/backfill_candidates_ratio.py`；出口 `backend/app/analysis/domain/scoring.py` 的 `_pct_to_ratio`；`ENGINE_VERSION` 升 `v3` |
+| `C5` | `/market/search` 同一响应两种单位 | `backend/app/marketdata/application/search.py` 出口统一 ratio（`round(v/100, 4)`）；前端 5 处 `formatPercent(...*100)` 收口成 `formatRatioPct`，`grep -rn 'formatPercent' frontend/src` 零消费 |
+| `C1` | `emotion_daily.premium_avg` 历史百分数 | 读时 `normalize_premium_ratio`（阈值 `PREMIUM_RATIO_MAX=0.30`）+ `backend/scripts/normalize_pct_columns.py` 幂等回填 |
+| `C3` | `SectorFlow.level` 两条产线键名分叉 | `backend/app/marketdata/infrastructure/db_snapshot.py` 的 `level` 键 `main_pct` → `net_inflow_pct`，与 `eastmoney.py` 对齐（ratio） |
 
 ### 10.2 未修（前端对接**必须**逐条绕开）
 
@@ -684,7 +690,6 @@ identity.auth.token_expired
 | `B5` | 板块标识三种写法（`sector` 中文名 / `sector_code` / `industry`） | 见 §3.17 | 关联查询对不上 | 是 | 按端点查 |
 | `B6` | `main_net`（旧）vs `net_inflow`（新） | 资金流端点 | 同概念两名 | 是 | 用 `net_inflow` |
 | `B7` | `secid`（东财内部形态）泄漏到公开契约 | `docs/data-source-port.md` | 绑定单一数据源 | 是 | 公开发 API 用 `code`，`secid` 只在 adapter 内部 |
-| `C5` | `/market/search` 同一响应里 `change_pct` 两种单位 | `marketdata/api/routes.py` search | **100 倍**，且同字段名 | 是 | 见 §5.1.1 |
 | `D1` | 大量 `dt.isoformat()` 直出 `+00:00` | 见 `time.md` §3 | 显示早 8 小时 | 是 | 走 `to_beijing_iso` |
 | `D3` | 无时区偏移的入参按 `Asia/Shanghai` 解释 | `shared/kernel/time.py:66` `to_utc` | 边界日算错 | 否 | 前端一律带偏移 |
 | `D4` | `as_of` 有时是 datetime 有时是日期串 | 见 `time.md` §5 | 解析分支 | 是 | 按端点查 |
@@ -701,7 +706,7 @@ identity.auth.token_expired
 ### 10.3 三条「如果不绕开会静默出错」
 
 1. **`A1` 已修，但 `date` 仍是别名** —— 新代码写 `date` 仍能工作，于是没人会觉得该改。**写 `trade_date`**，让下一份代码是对的。
-2. **`B3`/`B4`/`C5` 的 100 倍** —— 这几处**不会报错**，只会显示成 500% 或 0.05%。查单位只能靠本表，不能靠直觉。
+2. **`B3`/`B4`/`C5` 的 100 倍曾是最难查的一类** —— 它们**不报错**，只显示成 500% 或 0.05%。2026-12-11 已全部收敛到 ratio，并各留了一条断言（`backend/tests/test_serialization_contract.py` 的 `abs(v) <= 1`）。**新增字段照 §5.1 走 ratio，就不会重新长出这类 bug**；真见到百分数原值，是回归，不是常态。
 3. **`F1` 的 422 不是 envelope** —— 表单校验失败时前端 `readEnvelope` 拿到 `undefined`，可能显示空白错误。**422 的 body 是 FastAPI 默认的 `{detail: [...]}`**。
 
 ## 11. 本规范由什么保证
@@ -723,7 +728,7 @@ identity.auth.token_expired
 |---|---|---|
 | 前端不再新写 `date` | ⬜ 无门闸 | `grep -rn 'date=' frontend/src/lib` 必须为空（`trade_date` 才是规范名）；或把 `:286` 的测试从「⊆ 声明集合」收紧成「⊆ {`trade_date`}」 |
 | `Numeric` 列 TS 声明为 `string` | ⬜ 无门闸 | **类型对拍测试**：`backend/app/**/models.py` 的 `Mapped[...]` 与 `frontend/src/lib/types.ts` 逐字段比对，`Numeric` 必须对 `string`（或 `string \| number` 过渡态）；这条能直接挡住 `e282b2e` 那一类 |
-| 比例字段不混用 | ⬜ 无门闸 | `grep -rn 'formatPercent' frontend/src` 只允许出现在 §5.2 左列那些字段的渲染处 |
+| 比例字段不混用 | ✅ `backend/tests/test_serialization_contract.py` 的 `test_market_search_change_pct_is_ratio` / `test_index_snapshot_change_pct_is_ratio` / `test_market_sector_flow_level_emits_net_inflow_pct` + `test_query_param_contract.py` 的 ratio 值域门禁 | `change_pct` / `net_inflow_pct` / `seal_pct` / `turnover` 实际返回值 `abs(v) <= 1`；`grep -rn 'formatPercent' frontend/src` 零消费（`format.ts` 定义除外） |
 | 错误不吞 | ⬜ 无门闸 | ESLint 禁空 `catch {}`；禁 `?? []` 兜底查询结果 |
 | 全部 280 路由有文档 | ⬜ | 生成 `docs/standards/generated/routes.md`，由 `scripts/check_docs.py` 校验覆盖率 |
 | 422 也是 envelope | ⬜ 审计 `F1` | 在 `app.add_exception_handler(RequestValidationError, ...)` 上套 `api_error`，然后 `readEnvelope` 加 `detail` 兜底（审计 `F5`） |
