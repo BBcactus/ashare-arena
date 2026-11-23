@@ -294,7 +294,7 @@ zt_main_net     Decimal(18,2)
 share_pct       Decimal(7,4)
 ingested_at     timestamptz
 ```
-> 口径对齐龙头战法 `pool_flow`（涨停池内的板块资金），不是全市场板块资金流；全市场口径见 `sector_flow_daily`。
+> 口径对齐 `pool_flow`（涨停池内的板块资金），不是全市场板块资金流；全市场口径见 `sector_flow_daily`。
 
 ### stock_flow（个股资金流）
 ```

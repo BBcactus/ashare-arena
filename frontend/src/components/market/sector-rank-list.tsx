@@ -19,7 +19,7 @@ interface SectorRankListProps {
   isLoading?: boolean;
 }
 
-/** 板块榜（龙头战法 VirtualBoardList 的紧凑版）：排名 / 名称 / 占比条 / 涨幅 / 涨停。 */
+/** 板块榜（紧凑版）：排名 / 名称 / 占比条 / 涨幅 / 涨停。 */
 export function SectorRankList({
   rows,
   selected,

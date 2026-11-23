@@ -180,7 +180,7 @@ class Kline:
     as_of: datetime
     ingested_at: datetime
     source: str = "eastmoney"
-    # 后复权口径（longtou hfq_* 列）：raw 存原始价，hfq 存后复权，前复权只作 adj_* 派生
+    # 后复权口径（hfq_* 列）：raw 存原始价，hfq 存后复权，前复权只作 adj_* 派生
     hfq_open: PRICE | None = None
     hfq_high: PRICE | None = None
     hfq_low: PRICE | None = None
@@ -199,6 +199,42 @@ class Kline:
             "as_of": self.as_of.isoformat(),
             "ingested_at": self.ingested_at.isoformat(),
             "source": self.source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DailyBar:
+    """单日 K 线（主列口径 = 不复权原价，供 `kline_daily` 回补/增量）。
+
+    与 `Kline` 的区别：这里是「只补缺」的写入单位，只要主列 + 涨跌幅，
+    不带前/后复权派生列；`change_pct` 是**比例**（1.59% → 0.0159），
+    与全库一致，见 `docs/data-bootstrap.md`。
+    """
+
+    code: str
+    trade_date: date
+    open: PRICE
+    high: PRICE
+    low: PRICE
+    close: PRICE
+    volume: int
+    amount: AMOUNT | None
+    change_pct: RATIO | None
+    as_of: datetime
+    ingested_at: datetime
+    source: str = "eastmoney"
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "trade_date": self.trade_date.isoformat(),
+            "open": str(self.open),
+            "high": str(self.high),
+            "low": str(self.low),
+            "close": str(self.close),
+            "volume": self.volume,
+            "amount": str(self.amount) if self.amount is not None else None,
+            "change_pct": None if self.change_pct is None else str(self.change_pct),
         }
 
 
@@ -602,7 +638,7 @@ class NewsItem:
     入库存哪一刻是仓储的事，避免用例里伪造 `ingested_at`。
 
     `topics` 统一存 `{"sectors": [...], "stocks": [...], "level": ...}`，
-    与 `scripts/import_from_longtou.py` 的历史口径一致（`news.topics` 是 JSONB 对象）。
+    与历史数据口径一致（`news.topics` 是 JSONB 对象）。
     """
 
     id: str

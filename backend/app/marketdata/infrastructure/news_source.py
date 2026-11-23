@@ -8,8 +8,8 @@
 - 三者互不依赖：一源失败由用例记 gap，其余照常落库。
 
 落库口径（`news` 表）：`id=<源>-<源 id>`（`cls-` / `wscn-` / `ths-`），三源可共存；
-`topics` 统一存 `{"sectors": [...], "stocks": [...], "level": ...}`（与
-`scripts/import_from_longtou.py` 一致），不因新增源改形状；`published_at` 用源站时间戳
+`topics` 统一存 `{"sectors": [...], "stocks": [...], "level": ...}`（历史数据口径），
+不因新增源改形状；`published_at` 用源站时间戳
 （cls 的 `ctime` / wscn 的 `display_time` / ths 的 `ctime`），不拿采集时刻冒充。
 
 财联社 sign（`md5(sha1(按 key 升序拼的 query))`）是网页端公开算法不是密钥；但上游换过算法

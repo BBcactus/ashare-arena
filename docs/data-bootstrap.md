@@ -1,0 +1,110 @@
+---
+title: 历史数据回补
+aliases: [Data Bootstrap, 历史数据初始化, 回补]
+status: stable
+updated: 2026-11-23
+tags: [doc/spec, domain/marketdata, domain/system]
+code_anchor: [backend/scripts/bootstrap_history.py, backend/app/marketdata/application/collect_daily_kline.py, backend/app/main.py]
+---
+
+# 历史数据回补（Data Bootstrap）
+
+> 历史行情**不随仓库分发**：初次部署由部署方从公开源自己采一遍。本文说清数据从哪来、
+> 要跑什么、跑多久、日常增量靠谁，以及单位约定。
+
+## 1. 为什么不在仓库里带历史数据
+
+- 日线十八个月就有几百万行，三年全市场一千多万行，塞进仓库既拖慢克隆，也让数据口径
+  与代码版本脱钩；
+- 本项目只依赖公开行情接口（东财 `push2his`，零密钥），任何部署方都能自己回补；
+- 回补是**幂等**的：`ON CONFLICT (code, trade_date) DO NOTHING`，只补缺、不覆盖，
+  中断、重跑、分批跑都不会写坏已有数据。
+
+## 2. 数据从哪来
+
+| 项 | 值 |
+|---|---|
+| 端点 | `https://push2his.eastmoney.com/api/qt/stock/kline/get` |
+| 参数 | `secid={1 或 0}.{code}`、`klt=101`（日线）、`fqt=0`（**不复权原价**）、`beg/end=YYYYMMDD` |
+| 字段 | `fields1=f1..f6`、`fields2=f51..f59`（f51 日期、f52 开、f53 收、f54 高、f55 低、f56 量、f57 额、f58 振幅、**f59 涨跌幅**） |
+| 落库 | `kline_daily`，主键 `(code, trade_date)` |
+
+两个容易踩的点：
+
+1. **主列存不复权原价（`fqt=0`）**。`kline_daily` 的 `open/high/low/close` 是真实成交价，
+   不随未来分红变化；前复权只作 `adj_*` 派生列。前复权锚定「今天」，除权后同一段历史的值会变，
+   分批回补拼起来会前后不一致。
+2. **`change_pct` 存比例**：东财 `f59` 给的是百分数（`1.59`），入库前 ÷100 成 `0.0159`。
+   全库（后端、MCP、前端）统一用 ratio；存成 `1.59` 会让页面放大 100 倍。
+   `f58` 是振幅，别拿错。
+
+## 3. 初次部署：三步
+
+```powershell
+cd backend
+# 1. 起库（WSL 或 docker）并建表
+alembic upgrade head
+
+# 2. 先看要发多少请求、大概多久（不发真实请求）
+.venv/Scripts/python.exe -m scripts.bootstrap_history --dry-run
+
+# 3. 真回补：默认 3 年、全市场 active 代码
+.venv/Scripts/python.exe -m scripts.bootstrap_history --years 3
+```
+
+- **耗时**：全市场约 5900 只、一只一个请求、默认 0.9s 节流，**约 1–2 小时**；
+  `--dry-run` 会按行数估一个值。
+- **可中断可重跑**：随时 Ctrl-C，重跑只补没写进去的日期；单只失败只记 gap，不中断整轮。
+- **只补缺不覆盖**：已有的历史行是权威，回补不会改写它们。
+
+常用变体：
+
+```powershell
+# 只补指定代码（调试 / 单票补洞）
+python -m scripts.bootstrap_history --years 1 --codes 600000,000001
+
+# 放慢或加快节流（默认 0.9 秒）
+python -m scripts.bootstrap_history --years 3 --throttle 1.2
+```
+
+## 4. 日常增量靠谁
+
+| 触发 | 做什么 |
+|---|---|
+| 每日 **15:10** `kline-daily` 定时任务（`backend/app/main.py`） | 回补最近 10 天，把当日 + 漏采的几天补齐（只补缺）；全市场约 5900 请求，跑完约 1.5 小时 |
+| `scripts/sync_marketdata.py --what kline` | 手动跑同一套，最近 30 天窗口 |
+| 管理后台「数据健康」`kline_daily` 行 | 按缺失交易日区间回补（最多 10 天，更早的提示人工处理） |
+
+15:10 排在 15:05 的废单/涨停池任务之后，避开抢写；盘中（15:00 前）采集会跳过当日那根
+半截 K 线，所以盘中重跑只会补到昨天为止。
+
+## 5. 启动检测（不自动回补）
+
+`backend/app/main.py` 启动时只查一次 `kline_daily` 是否有行：为空打一条 WARNING
+（提示跑 `bootstrap_history`），**不会自动开长任务**——一千多万行的采集会让启动看起来卡死。
+
+## 6. 其它历史表的现状
+
+| 表 | 能否自动回补 |
+|---|---|
+| `kline_daily` | ✅ 本项目自己采（本文） |
+| `zt_pool` / `zb_pool` / `dt_pool` / `lhb_*` / `sector_daily` / `index_kline` … | ✅ `sync_marketdata.py` 对应 `--what` |
+| `auction_daily` / `margin_north_daily` / `market_intraday` / `news` | ❌ 时点快照，上游不提供历史，缺就写 gap |
+| `securities` | ❌ 无采集入口，需人工导入 |
+
+## 7. 单位与口径速查
+
+| 列 | 单位 |
+|---|---|
+| `open/high/low/close` | 元（不复权原价） |
+| `volume` | **股**（东财给手，入库 ×100） |
+| `amount` | 元（东财原值） |
+| `change_pct` | **比例**（`0.0159` = 1.59%） |
+
+验证抽样：
+
+```sql
+SELECT trade_date, close, volume, amount, change_pct
+FROM kline_daily WHERE code = '600000'
+ORDER BY trade_date DESC LIMIT 5;
+```

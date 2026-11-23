@@ -86,6 +86,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `docs/risk-control.md` | 风控引擎（三层 / mandate / 熔断 / 四闸门） |
 | `docs/account-ledger.md` | 账户资金模型（资金三态 / 四表 / T+1） |
 | `docs/collection-schedule.md` | 采集调度表（进程 / 时间轴 / 锁与租约） |
+| `docs/data-bootstrap.md` | 历史数据回补（自采口径 / bootstrap 脚本 / 日常增量 / 单位约定） |
 | `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 40工具） |
 | `docs/tool-descriptions.md` | 工具描述规范（描述=prompt / 七段模板 / 逐条诊断 / 文档从代码生成） |
 | `docs/changelog.md` | 落地日志（append-only：每次交付一段，写清了什么、为什么、验证方式） |
@@ -124,6 +125,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
   - ⚠️ 停后端**不要用 `Stop-Process -Id`**：`--reload` 在 Windows 上是 reloader + worker 两进程，只杀父会让 worker 变孤儿继续占着 8700，而 netstat 显示的是已死父 PID（「幽灵进程」）。用 `taskkill /F /T /PID <pid>` 或直接跑 `.\start-dev.ps1`
 - 前端：`cd frontend && npm run dev`（代理 `/api` → 8700）
 - 数据库：`cd docker && docker compose up -d`
+- 历史数据回补：`cd backend && .venv/Scripts/activate && python -m scripts.bootstrap_history --years 3`（首次部署必跑，只补缺可重跑；见 `docs/data-bootstrap.md`）
 - Listener（本地唤醒执行端）：`cd backend && .venv/Scripts/activate && python -m app.agent.listener --cli claude --notes ~/notes.md`
 
 ## 6. 开发工作流

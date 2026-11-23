@@ -46,7 +46,7 @@ EXPECTED_TABLES = {
     "lhb_alias_seat",
     "lhb_alias_profile",
     "auction_daily",
-    # marketdata · 照搬龙头战法新增
+    # marketdata · 历史口径补齐
     "emotion_daily",
     "seal_snapshot",
     "kline_minute",

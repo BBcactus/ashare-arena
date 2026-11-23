@@ -38,7 +38,7 @@ code_anchor: []
 
 ## ② 迁移旧项目（已经造好的轮子，别重写）
 
-来源：`D:\龙头战法\`（240+ 端点 + 算法 + 表结构，已跑通）。
+来源：早期研究实现的 240+ 端点 + 算法 + 表结构（已跑通）。
 
 | 资产 | 迁移方式 |
 |---|---|
@@ -52,7 +52,7 @@ code_anchor: []
 
 **数据源决策（已拍板，2026-11-19）**：制定**统一数据标准（Port）+ 数据源适配器（Adapter）**，可随时切换源、后续接 level2。
 
-- **主源**：龙头战法迁移（东财公开接口，含全量个股日线数据 + 每日检查回补，用户已花大量精力对接）。
+- **主源**：东财公开接口（含个股日线自采集 + 每日检查回补）。
 - **备用源**：akshare（同为东财数据，作对拍/兜底）。
 - **未来**：level2 等更高频数据源。
 - 关键约束：**数据标准先行**——marketdata 领域先定统一数据契约（OHLCV/分时/逐笔/板块/龙虎榜等标准 schema），底层源换成什么都不影响上层。
@@ -62,7 +62,7 @@ code_anchor: []
 | 模块 | 参考对象 | 借鉴什么 | 自己写什么 |
 |---|---|---|---|
 | Agent Bridge | `Fei2411/Agent-Bridge`、`raysonmeng/agent-bridge`、`xx025/openab` | 桥接骨架、多 agent 连接、会话管理 | A股上下文包注入、交易操作事件回收 |
-| 唤醒循环 | ztlab `spec/agent-cognition.md` | 多唤醒通道、pairing code、四循环 | 事件中枢、订阅、注意力预算 |
+| 唤醒循环 | 早期设计 `spec/agent-cognition.md` | 多唤醒通道、pairing code、四循环 | 事件中枢、订阅、注意力预算 |
 | 回测引擎 | backtrader / qlib | 事件驱动回测骨架、绩效指标 | **时点上下文重放**（我们独有的"agent 当时看到什么"） |
 | 接入 | 自助接入（install.md / skill.md / pairing code） | 自助接入流程 | A股交易规则 Skill |
 
@@ -79,6 +79,6 @@ code_anchor: []
 
 ## 决策记录
 
-- [x] **数据源**：统一数据标准 + 适配器可切换；主源龙头战法(东财) + akshare 备用 + 未来 level2
+- [x] **数据源**：统一数据标准 + 适配器可切换；主源东财 + akshare 备用 + 未来 level2
 - [x] **接入方式**：pairing code 自助接入（见 docs/agent-bridge.md §1.1）
 - [x] **命名对齐**：Agent Bridge / session / wake / subscribe / pairing code 对齐业内

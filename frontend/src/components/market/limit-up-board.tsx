@@ -23,7 +23,7 @@ function sealClock(value: string | null | undefined): string {
   });
 }
 
-/** 单只涨停卡（龙头战法口径：名称/代码 → 价/涨幅 → 封单额/封单比 → 行业/首封 → 原因）。 */
+/** 单只涨停卡（名称/代码 → 价/涨幅 → 封单额/封单比 → 行业/首封 → 原因）。 */
 function LadderStockCard({
   stock,
   active,
@@ -67,7 +67,7 @@ function LadderStockCard({
   );
 }
 
-/** 连板天梯（龙头战法 Ladder 页样式）：左侧 52px 台阶 + 右侧卡片流。 */
+/** 连板天梯（Ladder 页样式）：左侧 52px 台阶 + 右侧卡片流。 */
 export function LimitUpBoard({
   selected,
   onSelect,

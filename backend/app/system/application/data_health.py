@@ -74,13 +74,10 @@ class GetDataHealth:
         store: DataHealthStorePort,
         calendar: CalendarPort,
         clock=now_cn,
-        *,
-        longtou_available: bool = False,
     ) -> None:
         self._store = store
         self._calendar = calendar
         self._clock = clock
-        self._longtou_available = longtou_available
 
     async def execute(self) -> DataHealthReport:
         as_of = self._clock()
@@ -169,7 +166,6 @@ class GetDataHealth:
             tables=tuple(freshness),
             orphans=orphans,
             anomalies=anomalies,
-            longtou_available=self._longtou_available,
         )
 
     async def _completeness(

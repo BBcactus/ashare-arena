@@ -86,7 +86,7 @@ class KlineDaily(Base):
     adj_high: Mapped[Decimal | None] = mapped_column(PRICE)
     adj_low: Mapped[Decimal | None] = mapped_column(PRICE)
     adj_close: Mapped[Decimal | None] = mapped_column(PRICE)
-    # 后复权派生列（对应 longtou 的 hfq_*，回测/长周期收益用）
+    # 后复权派生列（hfq_*，回测/长周期收益用）
     hfq_open: Mapped[Decimal | None] = mapped_column(PRICE)
     hfq_high: Mapped[Decimal | None] = mapped_column(PRICE)
     hfq_low: Mapped[Decimal | None] = mapped_column(PRICE)
@@ -262,7 +262,7 @@ class SectorDaily(Base):
     rank_pct: Mapped[Decimal | None] = mapped_column(RATIO)  # 60 日分位
     crowd: Mapped[Decimal | None] = mapped_column(RATIO)
     share_delta: Mapped[Decimal | None] = mapped_column(RATIO)
-    # 板块榜行情列（longtou sector_daily 口径）：涨跌家数与当日涨停数
+    # 板块榜行情列：涨跌家数与当日涨停数
     up_count: Mapped[int | None] = mapped_column(Integer)
     down_count: Mapped[int | None] = mapped_column(Integer)
     main_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
@@ -271,7 +271,7 @@ class SectorDaily(Base):
 
 
 class SectorFlowDaily(Base):
-    """板块资金流日线（对应 longtou 的 board_flow：fflow/daykline 口径）。
+    """板块资金流日线（fflow/daykline 口径）。
 
     与 `sector_daily`（水位/占比口径，来自 clist 当日快照）互补：这里按天存主力/超大/大/中/小单，
     可以回溯历史，`sector_daily` 只能从当日快照攒。
@@ -435,7 +435,7 @@ class LhbSeat(Base):
 
 
 class EmotionDaily(Base):
-    """每日情绪指标（longtou `emotion_daily` 口径）。
+    """每日情绪指标（内部研究口径）。
 
     收盘后由三池 + 前一日情绪算出，`ladder` 是 {"1": 12, "2": 5} 这样的连板天梯分布；
     盘中首页走实时现算，不读这张表。
@@ -565,7 +565,7 @@ class MarginNorthDaily(Base):
 
 
 class PoolFlow(Base):
-    """板块资金池日频（longtou pool_flow：板块主力净流入与涨停股主力净流入）。"""
+    """板块资金池日频（板块主力净流入与涨停股主力净流入）。"""
 
     __tablename__ = "pool_flow"
 
@@ -704,7 +704,7 @@ class LhbSeatStats(Base):
 
 
 class LhbSeatAlias(Base):
-    """席位展示别名（一个席位一个别名，来自龙头战法 lhb_seat_alias）。"""
+    """席位展示别名（一个席位一个别名，对应历史数据 lhb_seat_alias）。"""
 
     __tablename__ = "lhb_seat_alias"
 
@@ -736,7 +736,7 @@ class LhbAliasSeat(Base):
 
 
 class LhbAliasProfile(Base):
-    """游资/机构画像（别名维度聚合）：龙头战法 lhb_alias_profile 投影。"""
+    """游资/机构画像（别名维度聚合）：历史数据 lhb_alias_profile 投影。"""
 
     __tablename__ = "lhb_alias_profile"
 

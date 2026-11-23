@@ -39,7 +39,9 @@ class GetLhbSeats:
             return ToolResult.missing(
                 "lhb.seats_empty",
                 as_of=now_cn(),
-                notes=["本地库没有席位画像：先跑 import_from_longtou --what lhb_seat_stats"],
+                notes=[
+                    "本地库缺少席位画像：需先回补历史龙虎榜数据，见 docs/data-bootstrap.md"
+                ],
             )
         return ToolResult.ok_result(
             {"count": len(rows), "seats": rows},
@@ -61,7 +63,9 @@ class GetLhbProfiles:
             return ToolResult.missing(
                 "lhb.profiles_empty",
                 as_of=now_cn(),
-                notes=["本地库没有别名画像：先跑 import_from_longtou --what lhb_alias_profile"],
+                notes=[
+                    "本地库缺少别名画像：需先回补历史龙虎榜数据，见 docs/data-bootstrap.md"
+                ],
             )
         return ToolResult.ok_result(
             {"count": len(rows), "profiles": rows},

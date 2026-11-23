@@ -8,7 +8,8 @@
 `--what` 取值：`pools`（涨停/炸板/跌停）、`reasons`（同花顺涨停原因）、`lhb`（龙虎榜+席位）、`sector`（板块资金流）、
 `sector-flow`（板块资金流历史回填）、`members`（板块成分股）、`index`（指数全历史日线）、
 `emotion`（盘面情绪日表）、`flows`（个股资金流）、`themes`（题材标签+题材榜）、`minute`（5 分钟线）、
-`seal`（封单快照）。默认全跑（不含 flows/themes/minute/seal，它们按池子逐只取，单独触发更合适）。
+`seal`（封单快照）、`kline`（个股日线回补最近 30 天，只补缺）。默认全跑（不含 flows/themes/minute/seal/kline，
+它们按池子/全市场逐只取，单独触发更合适）。
 每个用例自己 commit，互不影响。
 
 采集编排已搬到 `app.marketdata.application.sync_runner`，供 CLI 与 API（数据健康闭环修复）共用；
@@ -33,6 +34,7 @@ from app.marketdata.application.sync_runner import (
     ALL_WHAT,
     DEFAULT_INDEXES,
     EXTRA_WHAT,
+    KLINE_WHAT,
     run_sync,
 )
 from app.marketdata.infrastructure.container import MarketDataContainer
@@ -44,7 +46,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--what",
         default=",".join(ALL_WHAT),
-        help="逗号分隔：pools,lhb,sector,sector-flow,members,index,emotion,flows,themes,minute,seal",
+        help="逗号分隔：pools,lhb,sector,sector-flow,members,index,emotion,flows,themes,minute,seal,kline",
     )
     parser.add_argument("--date", default=None, help="交易日 YYYY-MM-DD（pools/lhb/sector 用）")
     parser.add_argument(
@@ -61,7 +63,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 async def _run(args: argparse.Namespace) -> int:
     what = [item.strip() for item in args.what.split(",") if item.strip()]
-    unknown = [item for item in what if item not in ALL_WHAT and item not in EXTRA_WHAT]
+    known = (*ALL_WHAT, *EXTRA_WHAT, *KLINE_WHAT)
+    unknown = [item for item in what if item not in known]
     if unknown:
         print(f"未知 --what: {unknown}", file=sys.stderr)
         return 2

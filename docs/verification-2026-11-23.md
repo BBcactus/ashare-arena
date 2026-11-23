@@ -140,7 +140,7 @@ code_anchor: []
 
 | # | 问题 | 影响 | 状态 |
 |---|---|---|---|
-| 6.1 | `kline_daily`/`index_kline`/`auction_daily` 缺 **11-20** 整日 | 历史回看缺一天；今日实时不受影响 | 待补（`import_from_longtou` 源库若无 11-20 则补不了） |
+| 6.1 | `kline_daily`/`index_kline`/`auction_daily` 缺 **11-20** 整日 | 历史回看缺一天；今日实时不受影响 | 待补（按 `docs/data-bootstrap.md` 重新采集该日） |
 | 6.2 | `sector_daily` 11-20 仅 996 行（正常 1205） | 板块资金流 11-20 不完整 | 待补 |
 | 6.3 | `zt_pool` 28 / `stock_flow` 144 / `emotion_daily` 1 行落在 **11-21 周六** | 脏数据，污染统计 | 待清 |
 | 6.4 | `principal` 60 个孤儿（smoke 测试 + 重复「测试」系列） | 列表噪音 | 待清 |

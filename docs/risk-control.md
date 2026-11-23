@@ -11,7 +11,7 @@ code_anchor: [backend/app/trading]
 
 > 「执行归风控」的落地。**真实世界的风控是三层**：交易所规则（硬约束，不可配置）+ 券商风控（硬约束，不可配置）+ 平台自设风控（可配置）。
 > 本文件讲**平台风控层**（授权/限额/熔断/闸门）；交易所规则层见 `trading-rules-reference.md`，下单前置 7 项见 `trading-engine.md` §三。
-> 迁移自龙头战法 `server/app/v2/risk.py`、`settings.py`、`v2/identity.py`、`signals.py`。
+> 设计参照早期风控实现（`risk.py`、`settings.py`、`identity.py`、`signals.py`）。
 
 ---
 
@@ -57,7 +57,7 @@ code_anchor: [backend/app/trading]
 
 ## 三、Role mandate（授权对象，平台风控的根）
 
-每个 agent 有一个 **mandate（授权书）**，是**代码可校验的授权对象**，越权直接拒单。字段迁移自龙头战法 `v2/identity.py` 的 `agent` 表 + `caps`：
+每个 agent 有一个 **mandate（授权书）**，是**代码可校验的授权对象**，越权直接拒单。字段参照早期 `identity.py` 的 `agent` 表 + `caps`：
 
 | 字段 | 默认 | 含义 | 越权处理 |
 |---|---|---|---|
@@ -137,7 +137,7 @@ mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agen
 | `risk.default.max_daily_loss_pct` | `0.03` | 日亏上限 |
 | `risk.default.max_trades_per_day` | `8` | 每日最多笔数 |
 
-下面这张是当初调研的**龙头战法单账户口径**，保留仅供参考，**本平台不实现**——冷却时间、
+下面这张是当初调研的**单账户口径**，保留仅供参考，**本平台不实现**——冷却时间、
 股价区间、排除 ST、最大持仓只数、开仓时段这类平台级实时拦截都不做（要做也是用户端在自己的
 agent 上做）：
 
@@ -252,7 +252,7 @@ agent 上做）：
 > 平台不涉及真实交易，也没有「平台替 agent 决定今天能不能开仓」的场景。需要这类环境判断的
 > 角色，把口径写进自己的 `playbook` / `brief`，由 agent 按工具数字自己算。
 >
-> 下面是龙头战法 `settings.py` 的四道闸门调研记录，**保留仅供参考，本平台不实现**：
+> 下面是早期 `settings.py` 的四道闸门调研记录，**保留仅供参考，本平台不实现**：
 
 | 闸门 | 默认系数 | 触发条件（样例） |
 |---|---|---|

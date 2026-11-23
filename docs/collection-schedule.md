@@ -10,7 +10,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 # 采集任务调度表（Collection Schedule）
 
 > marketdata 的「眼」。列出所有常驻进程的周期/单实例锁/租约/静默时段 + 各数据源按交易日时间轴的采集时刻。
-> 迁移自龙头战法 `v2/collector.py`（3 秒采集）、`v2/sched.py`（30 秒调度）、`v2/evaluator.py`（watch 评估）、`v2/market_clock.py`（交易日历）、`settings.py` watchdog 组。
+> 设计参照早期实现的采集循环（3 秒采集、30 秒调度、watch 评估）、交易日历与 watchdog 组。
 
 ## 行情采集调度（system 域 · DataScheduler）
 
@@ -89,7 +89,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 采集窗口 | **09:25–09:31 且交易日**（`CollectAuction` 内判 `AUCTION_WINDOW_START/END`） | 09:25 集合竞价撮合出开盘价；09:30 开盘后价格混入连续竞价，窗口只有 5 分钟，过了就采不到「真竞价」，故用窗口硬门 |
 | 是否只在交易日 | 是（`TradingCalendar.get_calendar().is_trading_day`） | 非交易日无竞价；日历不可用时记 `auction:calendar_unavailable` 并按交易日处理（与 snapshot 同口径） |
 | 落库列 | `auction_price` / `auction_volume` / `auction_amount` / `prev_close` / `change_pct` / `limit_up` / `is_limit` / `captured_at` | 复用现有 `auction_daily` 表；`change_pct` 存比例（f3 百分数 /100），涨停价复用 `shared.kernel.trading_rules.limit_prices` |
-| `match_ratio` | 落 `NULL` | 竞价额/昨日成交额需历史成交额，当日拿不到；按 ztlab 口径「查询时现算不落库」，本表不伪造 |
+| `match_ratio` | 落 `NULL` | 竞价额/昨日成交额需历史成交额，当日拿不到；按内部研究口径「查询时现算不落库」，本表不伪造 |
 | 时间戳 | `captured_at = 采集时刻`（不是 `now()` 冒充行情时点）；`ingested_at = 采集时刻` | 双时间戳，`captured_at` 明示这是哪一刻抓到的竞价结果 |
 | 幂等 | `ON CONFLICT (code, trade_date) DO UPDATE ... WHERE auction_price/auction_amount IS DISTINCT FROM excluded` | 补跑同一天不重复插；值真变了才更新，值没变不动（不写无意义新版本） |
 

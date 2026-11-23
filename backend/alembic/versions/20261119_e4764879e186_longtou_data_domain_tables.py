@@ -1,4 +1,4 @@
-"""longtou data domain tables
+"""historical market data domain tables
 
 Revision ID: e4764879e186
 Revises: a91cd646da41

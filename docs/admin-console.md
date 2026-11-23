@@ -268,12 +268,12 @@ POST /api/v1/admin/auth/login  {username, password}
 | 可修性 `kind` | 含义 | 覆盖表 |
 |---|---|---|
 | `sync` | 重跑采集（`--what` 对应 `scripts/sync_marketdata.py`） | `pools`（zt/zb/dt 池）、`reasons`、`lhb`、`emotion`、`sector`（含 `sector_meta`）、`flows`、`themes`、`seal`；`index` / `sector-flow` / `members` 只能整体重刷（`supports_date=False`） |
-| `longtou` | 从龙头战法库搬（`scripts/import_from_longtou.py` 的 `--what`） | `kline_daily` / `auction_daily` / `margin_north_daily` / `market_intraday` / `news` |
+| `kline` | 本项目自采集个股日线（只补缺，不覆盖已有行） | `kline_daily` |
 | `recompute` | 不是采集，按当日 `emotion_daily` 重算 | `candidates`（`RefreshCandidates.execute(trade_date)`） |
 | `manual` | 不是数据同步问题 | 孤儿类（`principal` / `capital_account` / `user_capital` / `wake_policy` / `oms_position`）→ `scripts/cleanup_dirty_data.py`，人工确认后清理 |
 | `none` | 不可回补 | `securities`（没有采集入口） |
 
-- **判定依据是"上游还提不提供"**，不是"我们想不想修"：`market_intraday` 是盘中每 5 分钟的情绪脉冲，`auction_daily` 的竞价快照只有 9:25 那一瞬，过了时点上游就不再返回——这类表**宁可显示"不可回补"并写清原因，也不伪造"已修复"**。有龙头战法库时 `auction_daily` / `market_intraday` / `news` 走 `longtou`（历史库里有存档），没配置时前端灰掉并显示「未配置龙头战法库」。
+- **判定依据是"上游还提不提供"**，不是"我们想不想修"：`market_intraday` 是盘中每 5 分钟的情绪脉冲，`auction_daily` 的竞价快照只有 9:25 那一瞬，过了时点上游就不再返回——这类表**宁可显示"不可回补"并写清原因，也不伪造"已修复"**：`auction_daily` / `margin_north_daily` / `market_intraday` / `news` 归 `none`，原因指回 `docs/data-bootstrap.md`。个股日线 `kline_daily` 归 `kline`，按代码逐只回补缺口。
 - **`dry_run` 是默认**：只算计划（哪些表、哪几个交易日、用什么 `--what`），一行数据都不动；`apply` 才真跑。
 - **按 `--what` 分组去重**：`zt_pool` / `zb_pool` / `dt_pool` 共用 `pools`，只跑一次，不是三遍。
 - **日期范围从 `latest + 1` 到最近交易日**（`TradingCalendarPort`，不自己算周末），单次上限 `MAX_REPAIR_DAYS = 10`，超出部分在 `detail` 里明说「更早的 N 个交易日需人工处理」。`supports_date=False` 的 what 无视日期整体跑一次。
@@ -468,7 +468,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/data-health/tables` | `config:param:read` |
 | POST | `/admin/data-health/repair` | `config:param:write` |
 
-响应 `data`：`{as_of, latest_trade_date, summary:{ok,warn,fail}, tables[], orphans{}, anomalies[], longtou_available}`；日期一律 `YYYY-MM-DD`，`as_of` 为带时区 ISO。每张表另带 `repair`（`{kind,what,supports_date,description}` 或 `null`）与 `unrepairable_reason`（字符串或 `null`），两者互斥且必有一个非空。
+响应 `data`：`{as_of, latest_trade_date, summary:{ok,warn,fail}, tables[], orphans{}, anomalies[]}`；日期一律 `YYYY-MM-DD`，`as_of` 为带时区 ISO。每张表另带 `repair`（`{kind,what,supports_date,description}` 或 `null`）与 `unrepairable_reason`（字符串或 `null`），两者互斥且必有一个非空。
 
 修复请求体 `{tables: [...], mode: "dry_run" | "apply"}`（`mode` 缺省 `dry_run`），响应 `data`：`{outcomes: [{table, kind, ok, detail, missing_dates[]}], mode}`。`tables` 为空或含未知表名一律 **422**。
 

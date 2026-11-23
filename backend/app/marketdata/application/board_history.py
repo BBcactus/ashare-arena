@@ -1,6 +1,6 @@
 """盘面历史聚合：情绪趋势 / 资金面（两融北向）/ 题材榜 / 外盘 / 龙虎榜资金面。
 
-这些数据全部来自本地库（历史数据由 `scripts/import_from_longtou.py` 搬入），
+这些数据全部来自本地库（历史数据由本项目采集器回补，见 `docs/data-bootstrap.md`），
 不依赖上游，因此盘前盘后都能稳定返回；缺数据写 gap 而不是填 0。
 """
 from __future__ import annotations

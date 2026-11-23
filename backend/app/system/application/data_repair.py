@@ -3,7 +3,7 @@
 设计取舍（图 71 的闭环）：
 - **dry_run 是默认**：只算计划（哪张表、哪几个交易日、用什么 `--what`），一行数据都不动；
 - **按 what 分组去重**：`zt_pool` / `zb_pool` / `dt_pool` 共用 `pools`，只跑一次；
-- **能修才修，修不了就说清楚**：`longtou` 未配置、需要代码清单、交易时段回补当日数据，
+- **能修才修，修不了就说清楚**：上游不再提供的历史快照、交易时段回补当日数据，
   这些情况一律 `ok=False` 并在 `detail` 写人话，绝不伪造「已修复」；
 - **每张表独立 try/except**：一张表失败不影响其余，异常文本进 `detail`；
 - **apply 落审计**：每跑完一个 what 写一条 `audit_log`（append-only）。
@@ -12,14 +12,11 @@
 """
 from __future__ import annotations
 
-import asyncio
 import logging
-import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from datetime import time as dtime
-from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from app.analysis.application.scoring import RefreshCandidates
@@ -49,9 +46,6 @@ _TRADING_END = dtime(15, 0)
 _TABLE_NAMES = frozenset(spec.table for spec in TABLE_SPECS)
 
 _AUDIT_ACTION = "admin.data_health.repair"
-
-#: 龙头战法库的默认连接串文件（与 `scripts/import_from_longtou.py` 保持一致）。
-LONGTOU_ENV_PATH = Path("D:/龙头战法/server/.env")
 
 
 class DataHealthStorePort(Protocol):
@@ -101,15 +95,6 @@ class _Plan:
         return REPAIR_BY_TABLE[self.tables[0]].description
 
 
-def longtou_available() -> bool:
-    """本机是否配置了龙头战法库（环境变量优先，其次默认路径的 `.env`）。"""
-    import os
-
-    if os.environ.get("LONGTOU_DATABASE_URL"):
-        return True
-    return LONGTOU_ENV_PATH.exists()
-
-
 def _missing_dates(
     latest: date | None, expected: date, days: Sequence[date]
 ) -> tuple[list[date], int]:
@@ -151,13 +136,11 @@ class RepairDataHealth:
         container: Any,
         calendar: CalendarPort,
         *,
-        longtou_available: bool,
         clock=now_cn,
     ) -> None:
         self._store = store
         self._container = container
         self._calendar = calendar
-        self._longtou_available = longtou_available
         self._clock = clock
 
     async def execute(
@@ -264,14 +247,6 @@ class RepairDataHealth:
 
     def _guard(self, plan: _Plan, moment: datetime) -> str | None:
         """返回拒绝原因；None 表示可以执行。"""
-        if plan.kind == "longtou":
-            if not self._longtou_available:
-                return "未配置龙头战法库（LONGTOU_DATABASE_URL）"
-            if plan.what == "kline":
-                return (
-                    "个股日线需要 --codes 代码清单，API 侧无法自动生成；"
-                    "请用 backend/scripts/import_from_longtou.py --what kline --codes <代码> 人工执行"
-                )
         if (
             plan.kind in ("sync", "recompute")
             and moment.date() in plan.run_dates
@@ -290,9 +265,13 @@ class RepairDataHealth:
                     ).execute(day)
             return f"已重算 {len(days)} 个交易日的候选池"
 
-        if plan.kind == "longtou":
-            await _run_longtou(plan.what)
-            return f"已从龙头战法库搬运 what={plan.what}"
+        if plan.kind == "kline":
+            if not plan.run_dates:
+                return "无需回补个股日线（已是最新交易日）"
+            result = await self._container.collect_daily_kline.execute(
+                beg=plan.run_dates[0], end=plan.run_dates[-1]
+            )
+            return f"已回补个股日线 {_fmt_dates(plan.run_dates)}，新增 {result.inserted} 行"
 
         # 采集：supports_date=False 的整体跑一次，无视日期
         if plan.supports_date:
@@ -311,8 +290,10 @@ class RepairDataHealth:
         dates = plan.per_table_dates.get(table, [])
         if plan.kind == "recompute":
             base = f"计划重算 what=候选池：{_fmt_dates(dates)}"
-        elif plan.kind == "longtou":
-            base = f"计划从龙头战法库搬运 what={plan.what}"
+        elif plan.kind == "kline":
+            base = f"计划回补个股日线：{_fmt_dates(dates)}"
+            if not dates:
+                base = "无需回补个股日线（已是最新交易日）"
         elif plan.supports_date:
             base = f"计划采集 what={plan.what}：{_fmt_dates(dates)}"
             if not dates:
@@ -359,29 +340,8 @@ class RepairDataHealth:
             logger.warning("数据修复审计写入失败 what=%s: %s", plan.what, exc)
 
 
-async def _run_longtou(what: str) -> str:
-    """从龙头战法库搬运（子进程调 CLI，API 不直接 import scripts）。"""
-    backend_root = Path(__file__).resolve().parents[3]
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "scripts.import_from_longtou",
-        "--what",
-        what,
-        cwd=str(backend_root),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    out, err = await process.communicate()
-    text = (err or out).decode("utf-8", "replace").strip()
-    if process.returncode != 0:
-        raise RuntimeError(text[-500:] or f"exit {process.returncode}")
-    return text[-500:]
-
-
 __all__ = [
     "MAX_REPAIR_DAYS",
     "RepairDataHealth",
     "RepairOutcome",
-    "longtou_available",
 ]

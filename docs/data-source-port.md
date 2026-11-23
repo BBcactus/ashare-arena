@@ -9,7 +9,7 @@ code_anchor: [backend/app/marketdata]
 
 # 数据源适配器接口（Port 定义）
 
-> marketdata 领域的核心：「统一数据标准（Port）+ 数据源适配器（Adapter）可切换」。主源=龙头战法东财公开接口，akshare 备用，未来接 level2。**Port 定义不好，换数据源要改所有下游**——本文是防跑偏的接口锚点。
+> marketdata 领域的核心：「统一数据标准（Port）+ 数据源适配器（Adapter）可切换」。主源=东财公开接口，akshare 备用，未来接 level2。**Port 定义不好，换数据源要改所有下游**——本文是防跑偏的接口锚点。
 >
 > **想接自己的源**：看接入指南 `data-source-adapter.md`（六步、字段契约、降级链、验证方式）。本文只讲接口设计与硬约束。
 
@@ -147,7 +147,7 @@ published_at  datetime      源站发布时间（不是采集时刻）
 
 | Adapter | 数据源 | 角色 | 状态 |
 |---|---|---|---|
-| `EastmoneyAdapter` | 东财公开接口（迁移自龙头战法 240+ 端点） | 默认主源（行情/K 线/三池/龙虎榜/板块/排行/个股详情） | 已接入 |
+| `EastmoneyAdapter` | 东财公开接口（240+ 端点） | 默认主源（行情/K 线/三池/龙虎榜/板块/排行/个股详情） | 已接入 |
 | `EastmoneyCalendarAdapter` | 由主源指数日线倒推 | 交易日历 | 已接入 |
 | `TencentAdapter` | 腾讯 `qt.gtimg.cn` | 五档盘口（固定）+ 行情/K 线降级 | 已接入 |
 | `SinaSectorAdapter` | 新浪行业板块 | 板块资金流降级 | 已接入 |

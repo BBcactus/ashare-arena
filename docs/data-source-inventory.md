@@ -7,14 +7,14 @@ tags: [doc/reference, domain/marketdata]
 code_anchor: [backend/app/marketdata]
 ---
 
-# 数据对接清单（迁移自「龙头战法」）
+# 数据对接清单
 
-> 目标：把 `D:\龙头战法` 里已验证可用的数据对接能力，作为 `ashare-arena` 的数据层基座输入。
+> 目标：把已验证可用的数据对接能力，作为 `ashare-arena` 的数据层基座输入。
 > 结论先行：**全部外部数据源零密钥、零账号**，主力是东方财富公开接口。
-> 龙头战法旧实现用 `requests`（同步）；**迁移到 ashare-arena 时全部换成 `httpx.AsyncClient`**，全异步栈：
+> 早期实现用 `requests`（同步）；**本项目全部用 `httpx.AsyncClient`**，全异步栈：
 > 抓取 `httpx` / 数据库 `asyncpg` / ORM `SQLAlchemy asyncio` / 队列 `arq` / 定时 `APScheduler(AsyncIOScheduler)`。
 > 唯一同步点是 `pandas`（CPU 密集解析/指标计算），用 `anyio.to_thread.run_sync` 丢线程池，不阻塞事件循环。
-> 龙头战法当前暴露 **240+ 个 REST 端点**，覆盖行情 / K 线 / 板块 / 资讯 / 情绪 / 账户 / 任务调度（回测/策略端点不迁移，已剔除）。
+> 本项目共梳理 **240+ 个 REST 端点**，覆盖行情 / K 线 / 板块 / 资讯 / 情绪 / 账户 / 任务调度（回测/策略端点不接入）。
 
 ---
 

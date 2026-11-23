@@ -1,6 +1,6 @@
 """candidates (龙头候选池)
 
-切片 1：把龙头战法 `server/app/scoring.py` 的「龙头识别打分卡」落到 analysis 域。
+切片 1：把内部研究口径的「龙头识别打分卡」落到 analysis 域。
 每个交易日由 `zt_pool` + `emotion_daily` + `stock_flow` + `stock_theme` + `lhb_stock_stat`
 打分一次，覆盖式写入（先删当日再重插），可重算、不累积脏数据。
 

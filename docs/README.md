@@ -55,6 +55,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [data-source-adapter](data-source-adapter.md) | 接入自己的数据源：六步 / 字段契约 / 降级链 / 验证 |
 | [data-source-inventory](data-source-inventory.md) | 240+ 端点 / schema / 9 条坑 |
 | [collection-schedule](collection-schedule.md) | 采集进程 / 时间轴 / 锁与租约 |
+| [data-bootstrap](data-bootstrap.md) | 历史数据回补：数据从哪来 / 初次部署 / 日常增量 / 单位约定 |
 
 ### 交易、账务与风控
 

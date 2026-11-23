@@ -19,7 +19,6 @@ from app.system.application import data_repair
 from app.system.application.data_repair import (
     MAX_REPAIR_DAYS,
     RepairDataHealth,
-    longtou_available,
 )
 from app.system.domain.data_health import (
     REPAIR_BY_TABLE,
@@ -130,15 +129,14 @@ def patched(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 def _repair(
     store: FakeStore,
     *,
-    longtou: bool = True,
     clock=NOW,
     calendar: FakeCalendar | None = None,
+    container: Any | None = None,
 ) -> RepairDataHealth:
     return RepairDataHealth(
         store,
-        container=object(),
+        container=container or object(),
         calendar=calendar or FakeCalendar(),
-        longtou_available=longtou,
         clock=lambda: clock,
     )
 
@@ -179,7 +177,7 @@ def test_table_payload_carries_exactly_one_verdict() -> None:
             assert payload["repair"]["description"]
             assert payload["repair"]["kind"] in {
                 "sync",
-                "longtou",
+                "kline",
                 "recompute",
                 "manual",
                 "none",
@@ -293,37 +291,65 @@ async def test_whole_table_refresh_ignores_dates(
 
 
 # ---------------------------------------------------------------------------
-# 6. 龙头战法库未配置
+# 6. 个股日线：走本项目自己的采集器，按缺口区间一次补齐
 # ---------------------------------------------------------------------------
-async def test_longtou_unavailable_reports_without_error(
-    monkeypatch: pytest.MonkeyPatch, patched: list[Any]
+class FakeKlineCollector:
+    """记录回补区间与写入行数，不碰网络/数据库。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[date, date]] = []
+
+    async def execute(self, *, beg: date, end: date, **_: Any) -> Any:
+        self.calls.append((beg, end))
+
+        class _Result:
+            inserted = 5
+
+        return _Result()
+
+
+class FakeContainer:
+    def __init__(self, collector: Any) -> None:
+        self.collect_daily_kline = collector
+
+
+async def test_kline_backfills_the_missing_range_once(
+    patched: list[Any],
 ) -> None:
-    async def fail(*_: Any, **__: Any) -> Any:
-        raise AssertionError("未配置龙头战法库时不该尝试搬运")
+    collector = FakeKlineCollector()
+    collector.calls = []
+    outcomes = await _repair(
+        FakeStore({"kline_daily": date(2026, 11, 13)}),
+        container=FakeContainer(collector),
+    ).execute(["kline_daily"], mode="apply")
 
-    monkeypatch.setattr(data_repair, "_run_sync", fail)
-    outcomes = await _repair(FakeStore(), longtou=False).execute(
-        ["auction_daily"], mode="apply"
-    )
-
-    assert outcomes[0].ok is False
-    assert outcomes[0].kind == "longtou"
-    assert "未配置龙头战法库" in outcomes[0].detail
+    assert collector.calls == [(date(2026, 11, 16), EXPECTED)]
+    assert outcomes[0].kind == "kline"
+    assert outcomes[0].ok is True
+    assert "新增 5 行" in outcomes[0].detail
 
 
-async def test_longtou_kline_needs_codes(
-    monkeypatch: pytest.MonkeyPatch, patched: list[Any]
-) -> None:
-    async def fail(*_: Any, **__: Any) -> Any:
-        raise AssertionError("没有代码清单时不该搬运个股日线")
+async def test_kline_up_to_date_skips_collection(patched: list[Any]) -> None:
+    class _Refuse:
+        async def execute(self, **_: Any) -> Any:
+            raise AssertionError("已是最新交易日时不该回补")
 
-    monkeypatch.setattr(data_repair, "_run_sync", fail)
-    outcomes = await _repair(FakeStore(), longtou=True).execute(
-        ["kline_daily"], mode="apply"
-    )
+    outcomes = await _repair(
+        FakeStore({"kline_daily": EXPECTED}), container=FakeContainer(_Refuse())
+    ).execute(["kline_daily"], mode="apply")
 
-    assert outcomes[0].ok is False
-    assert "--codes" in outcomes[0].detail
+    assert outcomes[0].ok is True
+    assert "无需回补" in outcomes[0].detail
+
+
+@pytest.mark.parametrize(
+    "table",
+    ["auction_daily", "margin_north_daily", "market_intraday", "news"],
+)
+def test_historical_snapshots_point_to_bootstrap_doc(table: str) -> None:
+    """时点快照补不了，原因必须指回 data-bootstrap，而不是留个空洞。"""
+    assert table in UNREPAIRABLE_REASON
+    assert "docs/data-bootstrap.md" in UNREPAIRABLE_REASON[table]
 
 
 # ---------------------------------------------------------------------------
@@ -454,22 +480,3 @@ async def test_recompute_calls_refresh_candidates(
     assert outcomes[0].kind == "recompute"
     assert outcomes[0].ok is True
 
-
-# ---------------------------------------------------------------------------
-# 附加：longtou_available 探测
-# ---------------------------------------------------------------------------
-def test_longtou_available_follows_env(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    monkeypatch.delenv("LONGTOU_DATABASE_URL", raising=False)
-    monkeypatch.setattr(data_repair, "LONGTOU_ENV_PATH", tmp_path / "不存在.env")
-    assert longtou_available() is False
-
-    monkeypatch.setenv("LONGTOU_DATABASE_URL", "postgresql://x/y")
-    assert longtou_available() is True
-
-    monkeypatch.delenv("LONGTOU_DATABASE_URL")
-    env_file = tmp_path / ".env"
-    env_file.write_text("DATABASE_URL=postgresql://x/y\n", encoding="utf-8")
-    monkeypatch.setattr(data_repair, "LONGTOU_ENV_PATH", env_file)
-    assert longtou_available() is True

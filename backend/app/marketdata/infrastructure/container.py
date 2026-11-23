@@ -23,6 +23,7 @@ from app.marketdata.application.board_history import (
     GetSealDay,
     GetSectorWater,
 )
+from app.marketdata.application.collect_daily_kline import CollectDailyKline
 from app.marketdata.application.emotion import GetEmotion
 from app.marketdata.application.get_minute import GetMinuteBars
 from app.marketdata.application.get_profile import GetStockProfile
@@ -314,6 +315,13 @@ class MarketDataContainer:
         # 分时图：当日走实时（klt=1），历史读 kline_minute（klt=5）
         self.get_minute = GetMinuteBars(
             self.primary, self.kline_port, market_repo_scope, self.calendar
+        )
+        # 个股日线回补：只补缺不覆盖，bootstrap / 每日定时 / 数据健康修复共用
+        self.daily_kline_port = (
+            self.primary if registry.supports(self.primary, "get_daily_kline") else None
+        )
+        self.collect_daily_kline = CollectDailyKline(
+            self.daily_kline_port, market_repo_scope
         )
 
     async def _decorate_lhb(self, rows: list[dict]) -> list[dict]:

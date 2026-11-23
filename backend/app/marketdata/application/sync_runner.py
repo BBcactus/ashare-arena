@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 from sqlalchemy import column, select, table
 
@@ -30,11 +30,16 @@ from app.marketdata.application.sync_extras import (
 )
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
-from app.shared.kernel.result import ToolResult
+from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn
 
 ALL_WHAT = ("pools", "reasons", "lhb", "sector", "sector-flow", "members", "index", "emotion")
 EXTRA_WHAT = ("flows", "themes", "minute", "seal")
+#: 个股日线（全市场逐只，5900 只十几分钟到一两个小时），默认不跑，要显式指定。
+#: 不放进 EXTRA_WHAT：那批按「池子并集」取股票，日线要的是全市场。
+KLINE_WHAT = ("kline",)
+#: `--what kline` 一次的窗口：最近 30 天，重跑就能把断点/漏采的几天补齐。
+KLINE_WINDOW_DAYS = 30
 DEFAULT_INDEXES = ("sh", "sz", "cyb", "kc50", "bj50", "hs300")
 
 
@@ -142,6 +147,35 @@ async def run_sync(
             for index in indexes:
                 result = await SyncIndexKline(container.kline_port, repo).execute(index)
                 tasks.append((f"index:{index}", result))
+        if "kline" in what:
+            day = trade_date or now_cn().date()
+            collected = await container.collect_daily_kline.execute(
+                beg=day - timedelta(days=KLINE_WINDOW_DAYS), end=day
+            )
+            payload = collected.to_payload()
+            if collected.gaps and not collected.inserted:
+                tasks.append(
+                    (
+                        "kline",
+                        missing(
+                            "；".join(collected.gaps[:3]),
+                            evidence="eastmoney kline/get klt=101 fqt=0",
+                            as_of=collected.as_of,
+                            **payload,
+                        ),
+                    )
+                )
+            else:
+                tasks.append(
+                    (
+                        "kline",
+                        ok(
+                            payload,
+                            evidence="eastmoney kline/get klt=101 fqt=0",
+                            as_of=collected.as_of,
+                        ),
+                    )
+                )
         for name, result in tasks:
             results[name] = result.to_dict()
     return results

@@ -101,6 +101,14 @@ python run.py             # 端口 8700；watchfiles 监督，改 app/ 自动重
 ```
 
 ```powershell
+# 1.5 初始化历史数据（首次部署必跑；全市场约 1–2 小时，可中断可重跑）
+python -m scripts.bootstrap_history --dry-run   # 先看请求量与预估耗时
+python -m scripts.bootstrap_history --years 3   # 真回补个股日线，只补缺不覆盖
+```
+
+历史行情不随仓库分发，由部署方从公开源自己采一遍（口径、耗时、增量任务见 [docs/data-bootstrap.md](docs/data-bootstrap.md)）。
+
+```powershell
 # 2. 前端
 cd frontend
 npm install               # 首次安装；npm run dev 检测到 node_modules/.bin/vite 缺失时也会自动补
@@ -150,7 +158,7 @@ python -m app.agent.listener --cli claude --notes ~/notes.md
 
 ## 数据对接
 
-数据源见 `docs/data-source-inventory.md`（迁移自「龙头战法」，240+ 端点）和 `docs/data-source-port.md`（Port 抽象）。**只迁移数据接口，不迁移旧打法。**
+数据源见 `docs/data-source-inventory.md`（240+ 端点）和 `docs/data-source-port.md`（Port 抽象）。**只复用数据接口，不迁就旧打法。**
 
 ## 贡献
 

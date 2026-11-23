@@ -122,7 +122,7 @@ TABLE_SPECS: tuple[TableSpec, ...] = TRADE_DATE_TABLES + INGESTED_AT_TABLES
 # 能修的表不在后者里，不能修的表必须在前者里缺席并给出人话原因。
 # 新增表时两条映射必须同步补，否则 `tests/test_data_health_repair.py` 会挂。
 
-RepairKind = Literal["sync", "longtou", "recompute", "manual", "none"]
+RepairKind = Literal["sync", "kline", "recompute", "manual", "none"]
 
 #: `MAX_REPAIR_DAYS` 之外更早的缺口只提示「需人工处理」，不自动跑。
 MAX_REPAIR_DAYS = 10
@@ -133,7 +133,7 @@ class RepairSpec:
     """一张表的自动修复方式。
 
     - `kind="sync"`：走 `app.marketdata.application.sync_runner.run_sync`，`what` 是其 `--what` 名；
-    - `kind="longtou"`：走 `scripts/import_from_longtou.py`，`what` 是其 `--what` 名（需本机有龙头战法库）；
+    - `kind="kline"`：走 `CollectDailyKline` 回补个股日线（只补缺，不覆盖已有行）；
     - `kind="recompute"`：不是采集，按 `emotion_daily` 重算派生表；
     - `kind="manual"` / `kind="none"`：不可自动修，原因写在 `UNREPAIRABLE_REASON`。
     """
@@ -247,50 +247,14 @@ REPAIR_BY_TABLE: Mapping[str, RepairSpec] = {
         supports_date=False,
         description="刷新板块成分股当前快照（成分是当前状态，补不了历史）。",
     ),
-    # C. 只能从龙头战法库搬（需本机有库；未配置时前端灰掉）
+    # C. 个股日线：本项目自己向东财回补（只补缺，不覆盖已有行）
     "kline_daily": RepairSpec(
-        kind="longtou",
+        kind="kline",
         what="kline",
-        supports_date=False,
+        supports_date=True,
         description=(
-            "从龙头战法库按代码清单搬运个股日线（需要 --codes 代码清单，"
-            "且本机需有龙头战法库：LONGTOU_DATABASE_URL 或 D:/龙头战法/server/.env）。"
-        ),
-    ),
-    "auction_daily": RepairSpec(
-        kind="longtou",
-        what="auction",
-        supports_date=False,
-        description=(
-            "从龙头战法库搬运集合竞价快照（竞价只有 9:25 那一瞬，"
-            "本机需有龙头战法库：LONGTOU_DATABASE_URL 或 D:/龙头战法/server/.env）。"
-        ),
-    ),
-    "margin_north_daily": RepairSpec(
-        kind="longtou",
-        what="margin",
-        supports_date=False,
-        description=(
-            "从龙头战法库搬运融资融券/北向资金日表"
-            "（本机需有龙头战法库：LONGTOU_DATABASE_URL 或 D:/龙头战法/server/.env）。"
-        ),
-    ),
-    "market_intraday": RepairSpec(
-        kind="longtou",
-        what="intraday",
-        supports_date=False,
-        description=(
-            "从龙头战法库搬运盘中情绪脉冲（上游只在当时提供，"
-            "本机需有龙头战法库：LONGTOU_DATABASE_URL 或 D:/龙头战法/server/.env）。"
-        ),
-    ),
-    "news": RepairSpec(
-        kind="longtou",
-        what="news",
-        supports_date=False,
-        description=(
-            "从龙头战法库搬运资讯（上游只提供最新一页，"
-            "本机需有龙头战法库：LONGTOU_DATABASE_URL 或 D:/龙头战法/server/.env）。"
+            "按代码逐只回补个股日线（只补缺，不覆盖已有行；"
+            "全市场初次回补建议用 scripts/bootstrap_history.py）。"
         ),
     ),
     # E. 重算
@@ -305,12 +269,28 @@ REPAIR_BY_TABLE: Mapping[str, RepairSpec] = {
 
 #: 不能自动修的表 → 中文原因（给人看，说清为什么补不了）。
 #:
-#: `auction_daily` / `market_intraday` / `news` 在上面的 `REPAIR_BY_TABLE` 里走 longtou：
-#: 本机有龙头战法库时能从库里搬，没配置时 `RepairDataHealth` 会返回「未配置」而不是伪造修复。
+#: `auction_daily` / `margin_north_daily` / `market_intraday` / `news` 是时点快照：
+#: 上游只在当时提供，事后拿不到历史，本项目也不伪造这些行。
 UNREPAIRABLE_REASON: Mapping[str, str] = {
     "securities": (
         "证券主数据没有采集入口（现有 --what 都不写 securities），"
         "需要人工导入或初始化，无法自动回补。"
+    ),
+    "auction_daily": (
+        "集合竞价快照只在 9:25 那一瞬有效，上游不提供历史；"
+        "历史数据需回补，见 docs/data-bootstrap.md。"
+    ),
+    "margin_north_daily": (
+        "融资融券/北向资金日表的历史缺口无法从现有采集入口回补；"
+        "历史数据需回补，见 docs/data-bootstrap.md。"
+    ),
+    "market_intraday": (
+        "盘中情绪脉冲只在当时提供，上游不提供历史；"
+        "历史数据需回补，见 docs/data-bootstrap.md。"
+    ),
+    "news": (
+        "资讯上游只提供最新一页，历史缺口无法自动回补；"
+        "历史数据需回补，见 docs/data-bootstrap.md。"
     ),
 }
 
@@ -388,9 +368,6 @@ class DataHealthReport:
     tables: tuple[TableFreshness, ...]
     orphans: dict[str, int]
     anomalies: tuple[Anomaly, ...]
-    #: 本机是否配置了龙头战法库。`kind="longtou"` 的表要靠它才修得了，
-    #: 前端据此把修复按钮灰掉（而不是让管理员点了才看到失败）。
-    longtou_available: bool = False
 
     @property
     def summary(self) -> dict[str, int]:
@@ -408,7 +385,6 @@ class DataHealthReport:
             "tables": [table.to_payload() for table in self.tables],
             "orphans": dict(self.orphans),
             "anomalies": [anomaly.to_payload() for anomaly in self.anomalies],
-            "longtou_available": self.longtou_available,
         }
 
 

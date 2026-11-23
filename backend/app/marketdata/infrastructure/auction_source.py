@@ -1,4 +1,4 @@
-"""东方财富集合竞价适配器（原生实现，移植自 ztlab `auction.py` 的口径）。
+"""东方财富集合竞价适配器（原生实现，口径见 `docs/collection-schedule.md`）。
 
 口径（见 `docs/collection-schedule.md` 决策记录）：
 - **09:25 之后到 09:30 之前**，`clist` 的「最新价 / 成交量 / 成交额」就是集合竞价结果：
