@@ -158,6 +158,37 @@ def _int(value: Any) -> int | None:
     return None if n is None else int(n)
 
 
+def parse_sector_flow_row(
+    row: dict, *, kind: str, as_of: datetime, ingested_at: datetime
+) -> SectorFlow:
+    """东财 clist/get 一行 → SectorFlow。
+
+    `f104/f105/f106` = 上涨/下跌/平盘家数；上游**没有**板块涨停/跌停家数，
+    所以 `level.limit_up_count/limit_down_count` 恒为 None（item 139：旧实现把
+    f104/f105 同时写成涨跌家数与涨跌停家数，11-23 银行跌 0.21% 却显示 15 家涨停）。
+    """
+    return SectorFlow(
+        sector_code=str(row.get("f12") or ""),
+        sector_name=str(row.get("f14") or ""),
+        net_inflow=_dec(row.get("f62")) or Decimal(0),
+        level={
+            # 上游 f184 是百分数（3.5 = 3.5%）；全仓 *_pct 统一 ratio
+            # （`docs/standards/api-contract.md` §5.1；审计 C3）。
+            "net_inflow_pct": str(_ratio(row.get("f184")) or Decimal(0)),
+            "limit_up_count": None,
+            "limit_down_count": None,
+        },
+        kind=kind,
+        change_pct=_ratio(row.get("f3")),
+        turnover_pct=_ratio(row.get("f8")),
+        amount=_dec(row.get("f6")) or Decimal(0),
+        up_count=_int(row.get("f104")),
+        down_count=_int(row.get("f105")),
+        as_of=as_of,
+        ingested_at=ingested_at,
+    )
+
+
 def _date_of(value: Any) -> date | None:
     """datacenter 的日期字段：`2026-11-20 00:00:00` / `2026-11-20` 都能解析。"""
     if value is None:
@@ -1077,26 +1108,7 @@ class EastmoneyAdapter:
         now = now_cn()
         ingested = now_utc()
         return [
-            SectorFlow(
-                sector_code=str(row.get("f12") or ""),
-                sector_name=str(row.get("f14") or ""),
-                net_inflow=_dec(row.get("f62")) or Decimal(0),
-                level={
-                    # 上游 f184 是百分数（3.5 = 3.5%）；全仓 *_pct 统一 ratio
-                    # （`docs/standards/api-contract.md` §5.1；审计 C3）。
-                    "net_inflow_pct": str(_ratio(row.get("f184")) or Decimal(0)),
-                    "limit_up_count": _int(row.get("f104")) or 0,
-                    "limit_down_count": _int(row.get("f105")) or 0,
-                },
-                kind=kind,
-                change_pct=_ratio(row.get("f3")),
-                turnover_pct=_ratio(row.get("f8")),
-                amount=_dec(row.get("f6")) or Decimal(0),
-                up_count=_int(row.get("f104")) or 0,
-                down_count=_int(row.get("f105")) or 0,
-                as_of=now,
-                ingested_at=ingested,
-            )
+            parse_sector_flow_row(row, kind=kind, as_of=now, ingested_at=ingested)
             for row in collected
         ]
 

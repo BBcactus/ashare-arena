@@ -139,12 +139,19 @@ board_code      text
 board_name      text
 kind            text        -- industry/concept/sw
 trade_date      date
+amount          Decimal(18,2) -- 板块成交额（item 139 起采集写入）
 share           Decimal(7,4)  -- 板块成交额占同 kind 比
 rank_pct        Decimal(7,4)  -- 60日分位
 crowd           Decimal(7,4)  -- share/5日均值
 share_delta     Decimal(7,4)
+up_count        int         -- 上涨家数（东财 f104；item 139 起写入，历史 NULL=未采集）
+down_count      int         -- 下跌家数（东财 f105；同上）
+zt_count        int         -- 板块涨停家数；上游 clist 不提供，当前恒为 NULL（不为 0）
 UNIQUE(board_code, kind, trade_date)
 ```
+> 2026-11-24（item 139）前 `upsert_sector_daily` 只写名称/占比/`ingested_at`，`amount` 与
+> `up_count`/`down_count` 全历史 NULL，板块榜只能显示「—」。上游 clist 只有涨/跌/平家数，
+> **没有板块涨停家数**，`zt_count` 不要用 `up_count` 冒充。
 
 ### sector_flow_daily（板块资金流日线，回溯用）
 
