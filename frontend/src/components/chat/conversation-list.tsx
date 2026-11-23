@@ -72,8 +72,8 @@ function Row({
           <span className="truncate text-sm font-medium">{title}</span>
           <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">{time}</span>
         </span>
-        <span className="flex items-center">
-          <span className="truncate text-xs text-muted-foreground">{subtitle}</span>
+        <span className="flex min-w-0 items-center">
+          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{subtitle}</span>
           <UnreadBadge count={unread} />
         </span>
       </span>
