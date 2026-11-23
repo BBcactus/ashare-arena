@@ -43,6 +43,10 @@ export function MarketPage() {
   const fact = emotion.data?.fact ?? null;
   const brokenBoard = useBrokenBoardPool();
   const limitDown = useLimitDownPool();
+  const ladderDate = ladder.data?.fact?.trade_date;
+  const ladderHref = ladderDate
+    ? `/market/limit-up?date=${ladderDate}`
+    : "/market/limit-up";
 
   return (
     <div className="space-y-4">
@@ -64,10 +68,10 @@ export function MarketPage() {
                   候选池 ↗
                 </Link>
                 <Link
-                  to="/market/limit-up"
+                  to={ladderHref}
                   className="text-[11px] text-muted-foreground hover:text-foreground"
                 >
-                  涨停全景 ↗
+                  历史 / 全景 ↗
                 </Link>
               </div>
             </DashboardCardHeader>

@@ -179,10 +179,10 @@ export function LimitUpPage() {
     // 强势股是盘中实时，看历史日时不给数字，免得和历史口径混在一起
     sprint: dateParam ? null : (sprint.data?.fact?.count ?? null),
   };
-  // 历史日一律定格（收盘后即最终）；最新日仍以后端口径为准
+  // 历史日一律定格（收盘后即最终）；最新日仍以后端口径为准。无数据的日子不算定格。
   const isFinal =
     Boolean(fact?.is_final) ||
-    Boolean(dateParam && upperDate && dateParam < upperDate);
+    Boolean(fact && dateParam && upperDate && dateParam < upperDate);
   const noData = Boolean(dateParam) && !ladder.isLoading && !fact;
 
   return (
@@ -238,6 +238,9 @@ export function LimitUpPage() {
                 >
                   最新
                 </Button>
+              ) : null}
+              {datesQuery.isSuccess && dates.length <= 1 ? (
+                <span className="text-[10px] text-muted-foreground">暂无更早数据</span>
               ) : null}
             </div>
           </div>

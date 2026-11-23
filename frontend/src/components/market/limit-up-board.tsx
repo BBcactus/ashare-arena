@@ -186,7 +186,10 @@ export function LimitUpBoard({
           <span>
             仅显示 {shownCount} 只 · 共 {totalCount} 只
           </span>
-          <Link to="/market/limit-up" className="hover:text-foreground">
+          <Link
+            to={data?.trade_date ? `/market/limit-up?date=${data.trade_date}` : "/market/limit-up"}
+            className="hover:text-foreground"
+          >
             查看涨停全景 ↗
           </Link>
         </div>

@@ -1348,3 +1348,14 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - `docs/collection-schedule.md`：调度表加 `sprint-pool`（15:06）、`lhb` 改 16:10；补 `_needs_another_round` 的「当天最多跑一次」两个例外与为何自然收敛。
 - `docs/data-source-port.md`：Port 表后新增「返回类型是契约本身」小节，写清 `get_quotes -> dict[str, Quote]` 事故与 conformance 扫描、`get_sprint_pool(trade_date=None)` 与 `upsert_sprint_pool` 的口径。
 - `docs/data-model.md`：新增 `### sprint_pool` 数据字典段，并把该表加进「时序大表用业务复合主键」的例外列表。
+
+### ✅ 已落地：涨停天梯 / 涨跌停详情支持历史日期切换（2026-11-23）
+
+- 现象（owner 2026-11-23）：「涨跌停详情切换日期只有当天数据，做不到日期切换」。此前以为已修好，实际打开仍只能看到最新交易日。
+- **定位（真实浏览器 + 抓接口，不是猜）**：打开 `http://localhost:5173/market/limit-up?date=2026-11-20`，URL 与日期控件都是 11-20，页面头部却显示 `2026-11-23 · 涨停 147 家 · 最高 5 板`。直接 curl 后端：`?date=2026-11-20` 正确回 28 家/4 板，`?trade_date=2026-11-20` 也被 200 返回但**回的是 11-23**（FastAPI 忽略未知查询参数）。
+- **根因**：marketdata REST 的日期参数别名是 `date`（`routes.py:22 DateQuery = Annotated[date | None, Query(alias="date")]`，`docs/api-reference.md` 也写的 `?date=`），而 `frontend/src/lib/queries.ts` 里 `useLimitUpLadder` / `useEmotion` / `useBrokenBoardPool` / `useLimitDownPool` 传的是 `trade_date`。参数名对不上 ⇒ 请求永远落到「最新交易日」；`/limit-up/dates` 本身无日期参数所以正常，切换器看起来能点、URL 也变了，但四个区块的数据恒定在最新日。`useLhbDetail` 早前已改成 `date`，所以只有涨停页这批漏了。
+- **修法**：四处查询参数由 `trade_date` 改为 `date`；顺带把「历史日不再轮询」补上（`refetchInterval: tradeDate ? false : 原值`，历史日数据已定格，3s/10s 轮询纯属浪费）。
+- **历史日的入口与提示**：行情首页「连板梯队」卡片的入口改成「历史 / 全景 ↗」，目标带 `?date=<ladder.data.fact.trade_date>`，可直接落到卡片当前显示的那个交易日；天梯组件底部「查看涨停全景」同样带日期。可选日期只有 1 天时切换器旁显示「暂无更早数据」；无数据日（非交易日/未采集）不再误标「已定格」。
+- **真机验证**（worktree 前端 5174，截图 4 张）：`?date=2026-11-20` → 头部 `2026-11-20 · 涨停 28 · 炸板 7 · 跌停 60 · 最高 4 板 · 情绪 修复`，天梯 4 板 2 只；`?date=2026-10-16`（最早）→ 涨停 61 · 炸板 49 · 跌停 0 · 最高 11 板（新华传媒 11 日 11 板）；不带 date → 11-23 / 147 家 / 5 板；`?date=2026-11-21`（周六）→ 中文兜底「无数据（非交易日或未采集）」。接口侧同日核对：`broken-board-pool?date=2026-11-20` → 7、`limit-down-pool?date=2026-11-20` → 60。修前同 URL 截图显示 11-23 的 147 家，作为对照。
+- **MCP**：`limit_up_ladder_get` / `limit_up_pool_get` 早已把 `trade_date` 转成 `?date=`，本次未动（另一 worker 在改 `mcp_server.py`）。`zt_pool/zb_pool/dt_pool` 本身按天落库，天梯无需建表。
+- 门禁：pytest（全量）/ ruff / check_docs / tsc -b / vite build 全过；无迁移、无后端改动。

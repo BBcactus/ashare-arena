@@ -130,29 +130,29 @@ export function useLimitUpPool(page = 1, pageSize = 50) {
   });
 }
 
-/** 炸板池：10s 刷新。`tradeDate` 省略=最新交易日。 */
+/** 炸板池：最新日 10s 刷新；历史日定格不再轮询。`tradeDate` 省略=最新交易日。 */
 export function useBrokenBoardPool(tradeDate?: string) {
   return useQuery({
     queryKey: ["market", "broken-board-pool", tradeDate ?? "latest"],
     queryFn: () =>
       apiGet<ToolResult<PoolFact>>(
         "/market/broken-board-pool",
-        { page_size: 200, trade_date: tradeDate || undefined }
+        { page_size: 200, date: tradeDate || undefined }
       ),
-    refetchInterval: 10000,
+    refetchInterval: tradeDate ? false : 10000,
   });
 }
 
-/** 跌停池：10s 刷新。`tradeDate` 省略=最新交易日。 */
+/** 跌停池：最新日 10s 刷新；历史日定格不再轮询。`tradeDate` 省略=最新交易日。 */
 export function useLimitDownPool(tradeDate?: string) {
   return useQuery({
     queryKey: ["market", "limit-down-pool", tradeDate ?? "latest"],
     queryFn: () =>
       apiGet<ToolResult<PoolFact>>(
         "/market/limit-down-pool",
-        { page_size: 200, trade_date: tradeDate || undefined }
+        { page_size: 200, date: tradeDate || undefined }
       ),
-    refetchInterval: 10000,
+    refetchInterval: tradeDate ? false : 10000,
   });
 }
 
@@ -197,16 +197,16 @@ export function useAuctionBoard(
   });
 }
 
-/** 连板天梯：10s 刷新。`tradeDate` 省略=最新交易日。 */
+/** 连板天梯：最新日 10s 刷新；历史日定格不再轮询。`tradeDate` 省略=最新交易日。 */
 export function useLimitUpLadder(tradeDate?: string) {
   return useQuery({
     queryKey: ["market", "limit-up-ladder", tradeDate ?? "latest"],
     queryFn: () =>
       apiGet<ToolResult<LadderFact>>(
         "/market/limit-up-ladder",
-        tradeDate ? { trade_date: tradeDate } : undefined
+        tradeDate ? { date: tradeDate } : undefined
       ),
-    refetchInterval: 10000,
+    refetchInterval: tradeDate ? false : 10000,
   });
 }
 
@@ -393,9 +393,9 @@ export function useEmotion(tradeDate?: string) {
     queryFn: () =>
       apiGet<ToolResult<EmotionFact>>(
         "/market/emotion",
-        tradeDate ? { trade_date: tradeDate } : undefined
+        tradeDate ? { date: tradeDate } : undefined
       ),
-    refetchInterval: 3000,
+    refetchInterval: tradeDate ? false : 3000,
     staleTime: 3000,
   });
 }
