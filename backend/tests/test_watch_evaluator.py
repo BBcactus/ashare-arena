@@ -165,6 +165,10 @@ class FakeEventStore:
 
     async def count_wakes_since(self, agent_id: int, since: datetime) -> int:
         return sum(1 for _, woke in self.wakes if woke == agent_id)
+    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+        # 测试里没有运行记录（= 0 token），token 预算不生效；要测超预算的用例自带假实现
+        return 0
+
 
     async def commit(self) -> None:
         return None

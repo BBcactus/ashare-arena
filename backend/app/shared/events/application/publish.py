@@ -15,10 +15,12 @@
 """
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
+from typing import Any
 
 from app.shared.events.domain.catalog import (
     SCHEDULE_TYPES,
@@ -39,11 +41,36 @@ from app.shared.events.domain.ports import AccountAudiencePort, EventStorePort
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.time import CN_TZ, now_utc
 
+logger = logging.getLogger(__name__)
+
 # 回灌防护窗口在 `domain/matching.py`（重放共用同一口径），这里保留可导入的名字。
-__all__ = ["DEFAULT_MAX_WAKES_PER_DAY", "REFLOW_GUARD_SECONDS", "PublishEvent", "register_event_hook"]
+__all__ = [
+    "DEFAULT_MAX_WAKES_PER_DAY",
+    "REFLOW_GUARD_SECONDS",
+    "SKIP_COALESCED",
+    "SKIP_ENQUEUE_CONFLICT",
+    "SKIP_QUIET_HOURS",
+    "SKIP_REFLOW",
+    "SKIP_SCOPED_OUT",
+    "SKIP_TOKEN_BUDGET",
+    "SKIP_WAKE_BUDGET",
+    "PublishEvent",
+    "register_event_hook",
+]
 
 # 默认每日唤醒预算（`agent-cycle-and-arena.md` §5 注意力预算）
 DEFAULT_MAX_WAKES_PER_DAY = 100
+
+# 跳过原因码：进 `PublishReceipt.skipped_reasons` 与日志，运维照着这几个词就能 grep。
+# 预算类（quiet_hours / wake_budget / token_budget）说明「不是没订阅，是被限额挡住」，
+# 投递类（reflow / scoped_out / coalesced / enqueue_conflict）说明「这条没投给它」。
+SKIP_REFLOW = "reflow"
+SKIP_SCOPED_OUT = "scoped_out"
+SKIP_QUIET_HOURS = "quiet_hours"
+SKIP_WAKE_BUDGET = "wake_budget"
+SKIP_TOKEN_BUDGET = "token_budget"
+SKIP_COALESCED = "coalesced"
+SKIP_ENQUEUE_CONFLICT = "enqueue_conflict"
 
 # 事件落库后的旁路钩子（(store, event) -> None）。辅助链路必须自己兜异常：
 # 事件中枢是核心链路，一个通知失败不能让整条业务链回滚。
@@ -67,6 +94,48 @@ def _day_start(moment: datetime) -> datetime:
     """当日 00:00（上海），用于统计每日预算。"""
     local = moment.astimezone(CN_TZ)
     return datetime.combine(local.date(), time.min, tzinfo=CN_TZ)
+
+
+def _positive_int(raw: Any) -> int | None:
+    """budget 里的正整数；缺省 / 0 / 脏数据一律 `None`（= 不限额）。
+
+    `wake_policy.budget` 是 JSONB，历史数据里出现过字符串与浮点（`800000` vs
+    `"800000"`），这里统一按整数解析，解析不出来**不当限额**——预算读错成 0 会让
+    整条链路静音，比多叫醒一次危险得多。
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _quiet_window(raw: Any) -> tuple[int, int] | None:
+    """`quiet_hours=[start, end]`（上海小时）→ 元组；不合法或空窗口返回 `None`。
+
+    `start == end` 按「不静默」处理（空区间），不是「静默 24 小时」——写反了不该
+    让一个 agent 整天收不到唤醒。
+    """
+    if not isinstance(raw, list | tuple) or len(raw) != 2:
+        return None
+    try:
+        start, end = (int(item) for item in raw)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= start <= 23 and 0 <= end <= 23) or start == end:
+        return None
+    return start, end
+
+
+def _in_quiet_hours(moment: datetime, window: tuple[int, int]) -> bool:
+    """上海墙上时间是否落在静默窗口里（`[23, 8]` 这种跨零点也算）。"""
+    start, end = window
+    hour = moment.astimezone(CN_TZ).hour
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
 
 
 #: 按账户收敛的事件前缀。`market.*` / `competition.*` 不带账户语义，照常广播。
@@ -186,35 +255,60 @@ class PublishEvent:
         scoped_agents = await _scoped_agent_ids(record, self.audience)
         woken: list[int] = []
         skipped: list[int] = []
+        reasons: dict[int, str] = {}
+
+        def skip(agent_id: int, reason: str) -> None:
+            """记一条跳过：回执里可查、日志里可 grep（同一个原因只说一次）。"""
+            skipped.append(agent_id)
+            reasons[agent_id] = reason
+            logger.info(
+                "唤醒跳过 event=%s agent=%s reason=%s", record.id, agent_id, reason
+            )
+
         for policy in policies:
             outcome = match_subscription(policy, record, now=now)
             if outcome is MatchOutcome.UNSUBSCRIBED or outcome is MatchOutcome.TARGETED_AWAY:
                 continue
             # 回灌防护：agent 自己刚发的事件不回灌给它自己
             if outcome is MatchOutcome.REFLOW:
-                skipped.append(policy.agent_id)
+                skip(policy.agent_id, SKIP_REFLOW)
                 continue
             # 主角收敛：交易/风控事件只投绑定该账户的 agent、agent 事件只投主角
             # （空集 = 一个都不投，与「不收敛」的 None 不同）
             if scoped_agents is not None and policy.agent_id not in scoped_agents:
-                skipped.append(policy.agent_id)
+                skip(policy.agent_id, SKIP_SCOPED_OUT)
                 continue
-            # 预算裁剪：P0 永远投递，P1/P2 超预算丢弃
-            budget_limit = int(
-                policy.budget.get("max_wakes_per_day", DEFAULT_MAX_WAKES_PER_DAY)
-            )
-            if record.severity != 0 and budget_limit > 0:
+            # 注意力预算：P0 永远投递（风控/止损不能被预算吞掉），P1/P2 超限丢弃。
+            # 三道闸从便宜到贵：静默时段（纯内存）→ 唤醒笔数（count）→ token（sum）。
+            if record.severity != 0:
+                window = _quiet_window(policy.budget.get("quiet_hours"))
+                if window is not None and _in_quiet_hours(now, window):
+                    # 静默时段内不唤醒：事件照旧落库（agent 醒来能读到），只是不把它叫起来
+                    skip(policy.agent_id, SKIP_QUIET_HOURS)
+                    continue
+                budget_limit = (
+                    _positive_int(policy.budget.get("max_wakes_per_day"))
+                    or DEFAULT_MAX_WAKES_PER_DAY
+                )
                 used = await self.store.count_wakes_since(
                     policy.agent_id, _day_start(now)
                 )
                 if used >= budget_limit:
-                    skipped.append(policy.agent_id)
+                    skip(policy.agent_id, SKIP_WAKE_BUDGET)
                     continue
+                token_limit = _positive_int(policy.budget.get("max_tokens_per_day"))
+                if token_limit is not None:
+                    tokens = await self.store.sum_tokens_since(
+                        policy.agent_id, _day_start(now)
+                    )
+                    if tokens >= token_limit:
+                        skip(policy.agent_id, SKIP_TOKEN_BUDGET)
+                        continue
             # 合并：P1/P2 同类事件只留一条未认领的唤醒（agent 醒来后读事件流看全量）
             if record.severity != 0 and await self.store.has_pending_wake(
                 policy.agent_id, record.type
             ):
-                skipped.append(policy.agent_id)
+                skip(policy.agent_id, SKIP_COALESCED)
                 continue
             enqueued = await self.store.enqueue_wake(
                 event_id=record.id,
@@ -225,9 +319,13 @@ class PublishEvent:
             if enqueued:
                 woken.append(policy.agent_id)
             else:
-                skipped.append(policy.agent_id)
+                skip(policy.agent_id, SKIP_ENQUEUE_CONFLICT)
         if commit:
             await self.store.commit()
         return PublishReceipt(
-            event=record, created=True, woken_agents=woken, skipped_agents=skipped
+            event=record,
+            created=True,
+            woken_agents=woken,
+            skipped_agents=skipped,
+            skipped_reasons=reasons,
         )

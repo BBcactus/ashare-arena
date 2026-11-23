@@ -230,10 +230,11 @@ class RolePresetPort(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class PlaybookRef:
-    """identity 眼里的一行打法目录：只要 id 与 key（key 用来对 `allowed_playbooks`）。"""
+    """identity 眼里的一行打法目录：id + key（对 `allowed_playbooks`）+ name（给人看）。"""
 
     playbook_id: int
     key: str
+    name: str = ""
 
 
 class RoleCatalogPort(Protocol):
@@ -264,7 +265,7 @@ class RoleCatalogPort(Protocol):
         viewer_user_id: int | None,
         viewer_is_admin: bool = False,
     ) -> dict[int, PlaybookRef]:
-        """这批打法里**当前查看者可见**的那些（id → key）。
+        """这批打法里**当前查看者可见**的那些（id → 目录行 id/key/name）。
 
         不存在与不可见用同一种结果表示（不在返回的 dict 里）：调用方不需要、也不该
         区分「没有这个打法」和「别人的私有打法」，两者都是 403

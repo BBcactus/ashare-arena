@@ -185,6 +185,10 @@ class FakeStore:
         return sum(
             1 for w in self.wakes if w.agent_id == agent_id and w.created_at >= since
         )
+    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+        # 测试里没有运行记录（= 0 token），token 预算不生效；要测超预算的用例自带假实现
+        return 0
+
 
     async def claim_wakes(
         self, *, limit: int, now: datetime, agent_id: int | None = None

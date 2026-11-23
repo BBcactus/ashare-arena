@@ -47,6 +47,10 @@ const HELD_QUOTA_MIN = 1;
 const HELD_QUOTA_MAX = 50;
 const HELD_QUOTA_FALLBACK = 10;
 
+/** 总仓上限按百分比编辑（接口传比例）：1%–100%，且不得低于单票上限（后端 422 agent.mandate_inconsistent）。 */
+const GROSS_PCT_MIN = 1;
+const GROSS_PCT_MAX = 100;
+
 export function AgentSettingsSheet({
   agent,
   open,
@@ -132,6 +136,7 @@ export function AgentSettingsSheet({
                 改名字与边界
               </Button>
               <AutoexecToggle agent={agent} />
+              <GrossCapField agent={agent} />
               <HeldQuotaField agent={agent} />
             </CardContent>
           </Card>
@@ -284,6 +289,87 @@ function AutoexecToggle({ agent }: { agent: MyAgentDetail }) {
       <p className="text-[11px] text-muted-foreground">
         {autoexecHelpText(enabled)}
       </p>
+      {mutation.error ? (
+        <p className="text-[11px] text-destructive">
+          {(mutation.error as Error).message}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * 总仓上限（item 132）：mandate 里一直有这个字段，但控制台没有编辑位置，
+ * 只能让管理员去后台改。这里就地编辑，保存走同一个 `PATCH /my/agents/{id}`。
+ *
+ * 单票上限是它的下界——单票比总仓还大没有意义，后端会 422（`agent.mandate_inconsistent`），
+ * 所以先在前端把「保存」按掉，别让用户点了才看到红字。
+ */
+function GrossCapField({ agent }: { agent: MyAgentDetail }) {
+  const mutation = useUpdateMyAgent();
+  const toPercent = (ratio: number) => String(Math.round(ratio * 10_000) / 100);
+  const saved = toPercent(agent.mandate.max_gross_pct);
+  const floor = agent.mandate.max_position_pct * 100;
+  const [draft, setDraft] = useState(saved);
+
+  useEffect(() => setDraft(saved), [saved]);
+
+  const next = Number(draft);
+  const inRange =
+    draft.trim() !== "" &&
+    Number.isFinite(next) &&
+    next >= GROSS_PCT_MIN &&
+    next <= GROSS_PCT_MAX;
+  const belowFloor = inRange && next < floor;
+  const dirty = inRange && !belowFloor && next !== Number(saved);
+  const save = () =>
+    mutation.mutate({
+      agentId: agent.agent_id,
+      // 接口收比例（0–1），界面上按百分比显示
+      input: { max_gross_pct: next / 100 },
+    });
+
+  return (
+    <div className="space-y-2 rounded-md border p-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <Label htmlFor="gross-cap" className="text-sm font-medium">
+            总仓上限
+          </Label>
+          <Badge variant="outline" className="text-[10px] font-normal">
+            单票 {floor.toFixed(0)}%
+          </Badge>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Input
+            id="gross-cap"
+            type="number"
+            min={GROSS_PCT_MIN}
+            max={GROSS_PCT_MAX}
+            inputMode="decimal"
+            className="h-8 w-20 text-right tabular-nums"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && dirty) save();
+            }}
+          />
+          <span className="text-[11px] text-muted-foreground">%</span>
+          <Button size="sm" disabled={!dirty || mutation.isPending} onClick={save}>
+            {mutation.isPending ? "保存中…" : "保存"}
+          </Button>
+        </div>
+      </div>
+      {draft.trim() !== "" && !inRange ? (
+        <p className="text-[11px] text-destructive">
+          {GROSS_PCT_MIN}%–{GROSS_PCT_MAX}%
+        </p>
+      ) : null}
+      {belowFloor ? (
+        <p className="text-[11px] text-destructive">
+          不能低于单票上限 {floor.toFixed(0)}%
+        </p>
+      ) : null}
       {mutation.error ? (
         <p className="text-[11px] text-destructive">
           {(mutation.error as Error).message}

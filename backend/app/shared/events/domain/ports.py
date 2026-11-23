@@ -143,6 +143,16 @@ class EventStorePort(Protocol):
 
     async def count_wakes_since(self, agent_id: int, since: datetime) -> int: ...
 
+    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+        """`since` 之后这个 agent 消耗的 token 总数（`run_record.token_used` 求和）。
+
+        token 预算（`budget.max_tokens_per_day`）的唯一数据源：listener 收尾时把
+        CLI 自报的 in+out token 写进 `run_record`，发布时按当日累计判断。没有运行
+        记录（新 agent / 旧 listener 不上报）返回 0——**缺数据不当超预算**，宁可多叫
+        醒一次，也不要因为没上报就把唤醒全静音。
+        """
+        ...
+
     async def claim_wakes(
         self, *, limit: int, now: datetime, agent_id: int | None = None
     ) -> list[WakeItem]:

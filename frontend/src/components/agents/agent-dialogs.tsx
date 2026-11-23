@@ -74,6 +74,7 @@ export function EditAgentDialog({
   const [maxPosition, setMaxPosition] = useState(
     String(agent.mandate.max_position_pct),
   );
+  const [maxGross, setMaxGross] = useState(String(agent.mandate.max_gross_pct));
   const [maxDailyLoss, setMaxDailyLoss] = useState(
     String(agent.mandate.max_daily_loss_pct),
   );
@@ -115,6 +116,14 @@ export function EditAgentDialog({
     item.id == null ? [] : [{ id: item.id, name: item.name, hint: item.key }],
   );
   const selectedIds = mergeSelectedIds(additionalIds, playbookId);
+  // 单票不能大于总仓：后端也会 422（agent.mandate_inconsistent），这里先挡一次，
+  // 免得点了保存才看到红字。非数字（清空再输入）不算越界，交给后端按 min/max 报。
+  const positionExceedsGross =
+    maxPosition.trim() !== "" &&
+    maxGross.trim() !== "" &&
+    Number.isFinite(Number(maxPosition)) &&
+    Number.isFinite(Number(maxGross)) &&
+    Number(maxPosition) > Number(maxGross);
 
   const submit = () => {
     const num = (value: string) => {
@@ -130,6 +139,7 @@ export function EditAgentDialog({
           playbook_id: playbookId,
           additional_playbook_ids: withoutMain(additionalIds, playbookId),
           max_position_pct: num(maxPosition),
+          max_gross_pct: num(maxGross),
           max_daily_loss_pct: num(maxDailyLoss),
           max_trades_per_day: num(maxTrades),
         },
@@ -229,6 +239,16 @@ export function EditAgentDialog({
                   value={maxPosition}
                   onChange={(event) => setMaxPosition(event.target.value)}
                   inputMode="decimal"
+                  aria-invalid={positionExceedsGross}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="edit-gross">总仓上限（0–1）</Label>
+                <Input
+                  id="edit-gross"
+                  value={maxGross}
+                  onChange={(event) => setMaxGross(event.target.value)}
+                  inputMode="decimal"
                 />
               </div>
               <div className="space-y-2">
@@ -269,6 +289,7 @@ export function EditAgentDialog({
                 setPlaybookId(agent.playbook_id ?? null);
                 setAdditionalIds(agent.additional_playbook_ids ?? []);
                 setMaxPosition(String(agent.mandate.max_position_pct));
+                setMaxGross(String(agent.mandate.max_gross_pct));
                 setMaxDailyLoss(String(agent.mandate.max_daily_loss_pct));
                 setMaxTrades(String(agent.mandate.max_trades_per_day));
                 setReceipt(null);
@@ -278,7 +299,7 @@ export function EditAgentDialog({
             </Button>
             <Button
               onClick={receipt ? () => onOpenChange(false) : submit}
-              disabled={mutation.isPending || !name.trim()}
+              disabled={mutation.isPending || !name.trim() || positionExceedsGross}
             >
               {mutation.isPending ? "保存中…" : receipt ? "完成" : "保存"}
             </Button>

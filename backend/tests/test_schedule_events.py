@@ -190,6 +190,10 @@ class FakeEventStore:
             for wake in self.wakes
             if wake.agent_id == agent_id and wake.created_at >= since
         )
+    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+        # 测试里没有运行记录（= 0 token），token 预算不生效；要测超预算的用例自带假实现
+        return 0
+
 
     async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
         return any(

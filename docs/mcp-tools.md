@@ -175,7 +175,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 46 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate/playbook_id、附加 additional_playbook_ids） |
+| 46 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate/max_held_orders_per_day、打法 `playbook`（id/key/name）与 `additional_playbooks`（item 132）） |
 | 47 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
 | 48 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
 | 49 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
@@ -195,9 +195,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 63 | `playbook_update` | key, template?, description?, name?, status? | 更新**自己生成**的打法，version 自增；`template` 给了就整段替换（至少 mode/sizing_pct/stop_loss_pct）；预设/他人打法只有管理员能改（403） |
 | 64 | `playbook_delete` | key | 删除**自己生成**的打法；**预设打法删不掉**（409 `playbook.preset_protected`，只能改或把 status 置 draft） |
 | 65 | `playbook_share` | key, shared | 把自己的打法分享给所有人用 / 撤回分享；口径与 `role_share` 一致（可改权限不随分享外放） |
-| 66 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；分配/转出前先看 |
-| 67 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；池不够或单账户超 100w 拒绝 |
-| 68 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出） |
+| 66 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；**apikey 可读自己的**（`GET /api/v1/agent/capital`，item 132）；分配/转出前先看 |
+| 67 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；**owner 专属**（apikey 调 `/my/*` 会 403 `auth.missing_token`，别重试） |
+| 68 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出）；同上，owner 专属 |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 

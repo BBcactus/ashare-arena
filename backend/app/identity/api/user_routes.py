@@ -619,6 +619,22 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
                 "before": before.max_held_orders_per_day,
                 "after": agent.max_held_orders_per_day,
             }
+        mandate_fields = {
+            "max_position_pct",
+            "max_gross_pct",
+            "max_daily_loss_pct",
+            "max_trades_per_day",
+        } & set(changes)
+        if mandate_fields:
+            # 边界是风控硬约束（单票/总仓/日亏/笔数），只记字段名不够——事后要能回答
+            # 「是谁把总仓从 30% 放到 100% 的」。
+            detail["mandate"] = {
+                name: {
+                    "before": float(getattr(before.mandate, name)),
+                    "after": float(getattr(agent.mandate, name)),
+                }
+                for name in sorted(mandate_fields)
+            }
         if "role" in changes or "playbook_id" in changes:
             preset = await ApplyRolePresetSubscriptions(
                 SqlEventStore(session), SqlRoleCatalog(session)

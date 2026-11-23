@@ -441,6 +441,18 @@ class UpdateAgentProfile:
                 max_daily_loss_pct=_to_decimal(merged["max_daily_loss_pct"]),
                 max_trades_per_day=int(merged["max_trades_per_day"]),
             )
+            # 单票上限不能大于总仓上限（item 132）：与管理员改 mandate 的口径一致
+            # （`admin_agent_ops.UpdateAgentMandate` 同一个码），否则「总仓 30%、单票 50%」
+            # 这种自相矛盾的组合会被原样写进风控。
+            if mandate.max_position_pct > mandate.max_gross_pct:
+                raise InvalidArgument(
+                    "max_position_pct 不能大于 max_gross_pct（单票上限超过总仓上限没有意义）",
+                    code="agent.mandate_inconsistent",
+                    detail={
+                        "max_position_pct": str(mandate.max_position_pct),
+                        "max_gross_pct": str(mandate.max_gross_pct),
+                    },
+                )
         if (
             name is None
             and role is None
