@@ -62,13 +62,22 @@ export function durationText(ms: unknown): string | null {
 export function RecordRow({
   onOpen,
   label,
+  actionLabel = "查看详情",
   className,
+  trailing,
+  expanded,
   children,
 }: {
   onOpen: () => void;
-  /** 读屏用的行标题（「<标题>，查看详情」）。 */
+  /** 读屏用的行标题（「<标题>，<动作>」）。 */
   label?: string;
+  /** 读屏用的行动作；展开行传「展开明细」，默认「查看详情」。 */
+  actionLabel?: string;
   className?: string;
+  /** 行尾图标；默认 chevron-right。展开行传旋转的 chevron-down。 */
+  trailing?: ReactNode;
+  /** 展开行的 aria 状态；不传则不渲染 `aria-expanded`。 */
+  expanded?: boolean;
   children: ReactNode;
 }) {
   const handleClick = (event: MouseEvent<HTMLDivElement>) => {
@@ -94,7 +103,8 @@ export function RecordRow({
     <div
       role="button"
       tabIndex={0}
-      aria-label={label ? `${label}，查看详情` : "查看详情"}
+      aria-label={label ? `${label}，${actionLabel}` : actionLabel}
+      aria-expanded={expanded}
       onClick={handleClick}
       onKeyDown={handleKeyDown}
       className={cn(
@@ -104,10 +114,12 @@ export function RecordRow({
       )}
     >
       {children}
-      <ChevronRight
-        aria-hidden
-        className="size-3.5 shrink-0 self-start text-muted-foreground/50 transition-colors group-hover:text-foreground"
-      />
+      {trailing ?? (
+        <ChevronRight
+          aria-hidden
+          className="size-3.5 shrink-0 self-start text-muted-foreground/50 transition-colors group-hover:text-foreground"
+        />
+      )}
     </div>
   );
 }

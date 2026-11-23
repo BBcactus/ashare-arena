@@ -43,6 +43,20 @@ export interface CalendarPnl {
   gaps: string[];
 }
 
+/** 一天的数量统计：**全量**，不是当页/当视图的条数（item 125）。 */
+export interface CalendarDayStats {
+  /** 当天全部运行账（含 noop） */
+  runs: number;
+  /** 当天写的日记 */
+  notes: number;
+  /** 当天立下/到期的计划 */
+  plans: number;
+  /** agent 自排的普通议程 */
+  agenda: number;
+  /** 上日历的唤醒（有产出的 run + 节律唤醒议程） */
+  wakes: number;
+}
+
 export interface CalendarDay {
   /** 北京日期 `YYYY-MM-DD` */
   date: string;
@@ -52,6 +66,8 @@ export interface CalendarDay {
   /** 节日名；休市表只有日期，本切片恒 `null`（gap `holiday.name_unavailable`） */
   holiday: string | null;
   pnl: CalendarPnl | null;
+  /** 全量计数，`runs - wakes` = 没有产出、没上日历的唤醒 */
+  stats: CalendarDayStats;
   entries: CalendarEntry[];
 }
 

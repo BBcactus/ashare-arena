@@ -1,0 +1,238 @@
+/**
+ * 页头齿轮抽屉：订阅、接入、边界、危险操作从内容 tab 里搬到这里。
+ *
+ * 内容 tab 只回答「它现在怎么样」；改设置是低频动作，抽屉里做完就关。
+ * 表单仍用原来的 AgentConnectCard / AgentSubscriptionPanel，不复制一份，
+ * 避免两个入口写出两套口径。
+ */
+import {
+  Link2,
+  Pause,
+  Pencil,
+  Play,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+  Unlink,
+} from "lucide-react";
+
+import { AgentConnectCard } from "@/components/agents/agent-connect-card";
+import { AgentSubscriptionPanel } from "@/components/agents/agent-subscription-panel";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
+import { useSetAgentStatus } from "@/lib/user-queries";
+import { engineLabel, type MyAgentDetail } from "@/lib/user-auth";
+
+export function AgentSettingsSheet({
+  agent,
+  open,
+  onOpenChange,
+  onEdit,
+  onBind,
+  onUnbind,
+  onDelete,
+}: {
+  agent: MyAgentDetail;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onEdit: () => void;
+  onBind: () => void;
+  onUnbind: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent
+        side="right"
+        className="flex w-full flex-col p-0 sm:max-w-lg"
+      >
+        <SheetHeader className="border-b px-5 py-4 pr-12 text-left">
+          <SheetTitle className="break-words text-base">
+            {agent.name} · 设置
+          </SheetTitle>
+          <SheetDescription className="sr-only">
+            启停用、边界、订阅、接入与危险操作
+          </SheetDescription>
+        </SheetHeader>
+
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 py-4">
+          <AgentStatusCard
+            agentId={agent.agent_id}
+            status={agent.status}
+          />
+
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                <ShieldCheck className="size-4 text-muted-foreground" />
+                边界
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="grid grid-cols-2 gap-3 text-sm">
+                <div>
+                  <div className="text-[11px] text-muted-foreground">
+                    单票上限
+                  </div>
+                  <div className="tabular-nums">
+                    {(agent.mandate.max_position_pct * 100).toFixed(0)}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">
+                    总仓上限
+                  </div>
+                  <div className="tabular-nums">
+                    {(agent.mandate.max_gross_pct * 100).toFixed(0)}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">
+                    日亏熔断
+                  </div>
+                  <div className="tabular-nums">
+                    {(agent.mandate.max_daily_loss_pct * 100).toFixed(1)}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">
+                    每日交易笔数
+                  </div>
+                  <div className="tabular-nums">
+                    {agent.mandate.max_trades_per_day}
+                  </div>
+                </div>
+              </div>
+              <Button size="sm" variant="outline" onClick={onEdit}>
+                <Pencil className="mr-1 size-4" />
+                改名字与边界
+              </Button>
+            </CardContent>
+          </Card>
+
+          <AgentSubscriptionPanel agentId={agent.agent_id} />
+
+          <AgentConnectCard
+            agentId={agent.agent_id}
+            agentName={agent.name}
+          />
+
+          <Button
+            size="sm"
+            variant="outline"
+            className="self-start"
+            onClick={onBind}
+          >
+            <Link2 className="mr-1 size-4" />
+            {agent.engine ? "换引擎" : "绑定引擎"}
+            <span className="ml-1 text-[11px] text-muted-foreground">
+              {engineLabel(agent.engine)}
+            </span>
+          </Button>
+
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                <ShieldAlert className="size-4 text-muted-foreground" />
+                危险操作
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={onUnbind}>
+                <Unlink className="mr-1 size-4" />
+                解绑引擎（保留记忆）
+              </Button>
+              <Button size="sm" variant="destructive" onClick={onDelete}>
+                <Trash2 className="mr-1 size-4" />
+                删除 agent
+              </Button>
+            </CardContent>
+          </Card>
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+/** 暂停 = 不再被唤醒（唤醒事件留在队列，恢复后补送），持仓与比赛照旧。 */
+function AgentStatusCard({
+  agentId,
+  status,
+}: {
+  agentId: number;
+  status: string;
+}) {
+  const mutation = useSetAgentStatus(agentId);
+  const paused = status === "paused";
+  const disabled = status === "disabled";
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm">启停用</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge
+            variant={status === "active" ? "secondary" : "outline"}
+            className="text-[10px] font-normal"
+          >
+            {labelOf(AGENT_STATUS_LABEL, status)}
+          </Badge>
+          {paused ? (
+            <span className="text-[11px] text-muted-foreground">
+              不再被唤醒；唤醒事件留在队列，恢复后补送，持仓与比赛照旧。
+            </span>
+          ) : null}
+          <Button
+            size="sm"
+            variant={paused ? "default" : "outline"}
+            className="ml-auto"
+            disabled={disabled || mutation.isPending}
+            onClick={() =>
+              mutation.mutate({
+                agentId,
+                status: paused ? "active" : "paused",
+              })
+            }
+          >
+            {paused ? (
+              <Play className="mr-1 size-4" />
+            ) : (
+              <Pause className="mr-1 size-4" />
+            )}
+            {mutation.isPending
+              ? "处理中…"
+              : paused
+                ? "恢复唤醒"
+                : "暂停唤醒"}
+          </Button>
+        </div>
+        {disabled ? (
+          <p className="text-[11px] text-muted-foreground">
+            已停用：不再被唤醒；删除 agent 后历史仍会保留。
+          </p>
+        ) : null}
+        {mutation.error ? (
+          <p className="text-[11px] text-destructive">
+            {(mutation.error as Error).message}
+          </p>
+        ) : null}
+      </CardContent>
+    </Card>
+  );
+}
