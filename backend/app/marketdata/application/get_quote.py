@@ -128,7 +128,10 @@ class GetKline:
                 "count": len(bars),
                 "bars": [bar.to_payload() for bar in bars],
             },
-            evidence=f"东财 push2his kline/get klt={period} fqt={adjust}（价格已复权）",
+            evidence=(
+                f"东财 push2his kline/get klt={period} fqt={adjust}"
+                + ("（不复权原价）" if adjust == "none" else "（价格已复权）")
+            ),
             as_of=bars[-1].as_of,
         )
 

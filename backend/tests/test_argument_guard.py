@@ -1,0 +1,306 @@
+"""参数守门：未知参数显式报错、别名解析、默认值可自查（item 143）。
+
+为什么值得这一组测试：FastAPI/SDK 对未声明的参数都是**静默丢弃**。`minute_get(date=...)`
+曾经既不报错也不生效，agent 按默认日期拿到看似正常的数据，结论全错且永远发现不了
+（item 140 实测）。所以这里守三层：
+
+1. REST：`?limit=5` 这类未声明键 → 422 `invalid_argument.unknown_query_param`，带 expected；
+2. MCP：未知键 → `is_error` 结构化结果，且**不发出任何上游请求**（`_request` 调用数为 0）；
+3. MCP：别名（`date` → `trade_date`）可用但标记，省略日期时 `meta.effective` 回显实际交易日。
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+from fastapi.routing import APIRoute
+from httpx import ASGITransport, AsyncClient
+
+from app.agent.api import mcp_server
+from app.main import app
+from app.shared.kernel.query import _declared_query_names
+
+module_loop = pytest.mark.asyncio(loop_scope="session")
+
+
+def _walk(routes: Any) -> list[Any]:
+    """展平路由树：这版 FastAPI 的 include_router 会包一层 `_IncludedRouter`。"""
+    found: list[Any] = []
+    for route in routes:
+        if isinstance(route, APIRoute):
+            found.append(route)
+            continue
+        inner = getattr(route, "original_router", None)
+        sub = getattr(inner, "routes", None) or getattr(route, "routes", None)
+        if sub:
+            found.extend(_walk(sub))
+    return found
+
+#: 每条假响应按 path 固定形状，模拟真实 fact（日期在顶层或最后一根 bar 里）。
+FACTS: dict[str, dict[str, Any]] = {
+    "/api/v1/market/minute/600000": {
+        "code": "600000",
+        "trade_date": "2026-11-21",
+        "bars": [{"time": "2026-11-21 14:55", "close": "10.00"}],
+    },
+    "/api/v1/market/kline/600000": {
+        "code": "600000",
+        "period": "1d",
+        "adjust": "qfq",
+        "count": 100,
+        "bars": [
+            {"time": "2026-11-20 00:00", "close": "9.90"},
+            {"time": "2026-11-21 00:00", "close": "10.00"},
+        ],
+    },
+    "/api/v1/market/sector-flow": {
+        "kind": "industry",
+        "trade_date": "2026-11-21",
+        "count": 1,
+        "sectors": [{"name": "银行", "net_inflow": "100"}],
+    },
+    "/api/v1/market/dragon-tiger": {
+        "trade_date": "2026-11-21",
+        "count": 0,
+        "rows": [],
+    },
+}
+
+
+class _Upstream:
+    """替身 `_request`：记录调用，按 path 返回固定事实。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append({"method": method, "path": path, **kwargs})
+        fact = FACTS.get(path)
+        return {
+            "fact": fact,
+            "gap": None,
+            "evidence": "stub",
+            "as_of": "2026-11-21T15:05:00+08:00",
+        }
+
+
+@pytest.fixture
+def upstream(monkeypatch: pytest.MonkeyPatch) -> _Upstream:
+    recorder = _Upstream()
+    monkeypatch.setattr(mcp_server, "_request", recorder)
+    return recorder
+
+
+async def _call(name: str, arguments: dict[str, Any]) -> Any:
+    """走真实 MCP 入口（`call_tool`），才经过参数守门。"""
+    return await mcp_server.server.call_tool(name, arguments)
+
+
+def _envelope(result: Any) -> dict[str, Any]:
+    return result.structured_content
+
+
+def _error_envelope(result: Any) -> dict[str, Any]:
+    assert result.is_error is True, "参数错误必须是 is_error=True，不能当成正常结果"
+    return json.loads(result.content[0].text)
+
+
+# --------------------------------------------------------------- REST 侧未声明参数
+
+
+def _bare_client() -> AsyncClient:
+    """不装配容器的 app：守门依赖在路由依赖之前跑，参数错时根本不会碰库/数据源。"""
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+async def test_rest_rejects_unknown_query_param() -> None:
+    """`/market/sector-flow?limit=5`：limit 未声明，必须 422 而不是静默忽略。"""
+    async with _bare_client() as client:
+        response = await client.get("/api/v1/market/sector-flow", params={"limit": 5})
+    assert response.status_code == 422, response.text
+    body = response.json()
+    payload = body["data"]
+    assert payload["code"] == "invalid_argument.unknown_query_param"
+    assert payload["detail"]["unknown"] == ["limit"]
+    assert "kind" in payload["detail"]["expected"]
+    assert "kind" in body["message"]
+
+
+async def test_rest_rejects_unknown_param_on_analysis() -> None:
+    async with _bare_client() as client:
+        response = await client.get(
+            "/api/v1/analysis/candidates", params={"day": "2026-11-21"}
+        )
+    assert response.status_code == 422, response.text
+    detail = response.json()["data"]["detail"]
+    assert detail["unknown"] == ["day"]
+    assert detail["suggest"] == "trade_date"
+
+
+def test_declared_names_include_legacy_alias() -> None:
+    """守门必须能看见子依赖里声明的参数名，否则会把自己收的 `date` 判成未知。"""
+    route = next(
+        route
+        for route in _walk(app.routes)
+        if getattr(route, "path", "") == "/api/v1/market/minute/{code}"
+    )
+    names = _declared_query_names(route.dependant)
+    assert {"trade_date", "date"} <= names
+
+
+@module_loop
+async def test_rest_still_accepts_declared_alias(api_client: Any) -> None:
+    """`date` 是声明过的别名：不能被守门误杀。"""
+    response = await api_client.get(
+        "/api/v1/market/emotion", params={"date": "2026-11-21"}
+    )
+    assert response.status_code == 200, response.text
+
+
+# ----------------------------------------------------------- MCP：未知参数 → 报错
+
+UNKNOWN_CASES = [
+    # (工具, 入参, 未知键, suggest)
+    ("minute_get", {"code": "600000", "trade_day": "2026-11-23"}, "trade_day", "trade_date"),
+    ("kline_get", {"code": "600000", "trade_date": "2026-11-23"}, "trade_date", None),
+    ("sector_flow_get", {"kind": "industry", "trade_date": "2026-11-23"}, "trade_date", None),
+    ("dragon_tiger_get", {"trade_date": "2026-11-23", "page": 2}, "page", None),
+]
+
+
+@pytest.mark.parametrize(("tool", "arguments", "unknown", "suggest"), UNKNOWN_CASES)
+async def test_unknown_argument_is_structured_and_skips_upstream(
+    upstream: _Upstream,
+    tool: str,
+    arguments: dict[str, Any],
+    unknown: str,
+    suggest: str | None,
+) -> None:
+    result = await _call(tool, arguments)
+    envelope = _error_envelope(result)
+
+    detail = envelope["detail"]
+    assert detail["code"] == "invalid_argument.unknown_argument"
+    assert detail["type"] == "invalid_argument"
+    assert detail["unknown"] == [unknown]
+    assert unknown not in detail["expected"]
+    assert detail["suggest"] == suggest
+    assert envelope["gap"].startswith("[invalid_argument.unknown_argument]")
+    assert "不要用同名参数重试" in envelope["gap"]
+    assert upstream.calls == [], "参数错时不能发上游请求（否则又会拿默认值当结果）"
+
+
+async def test_unknown_argument_lists_the_names_the_tool_accepts(
+    upstream: _Upstream,
+) -> None:
+    """expected 必须是这个工具真实的参数名，agent 照着改就能用。"""
+    result = await _call("kline_get", {"code": "600000", "adjust_none": True})
+    detail = _error_envelope(result)["detail"]
+    assert detail["expected"] == ["adjust", "code", "count", "period"]
+
+
+# --------------------------------------------------- MCP：别名可用但被标记
+
+ALIAS_CASES = [
+    ("minute_get", {"code": "600000", "date": "2026-11-23"}),
+    ("dragon_tiger_get", {"date": "2026-11-23"}),
+]
+
+
+@pytest.mark.parametrize(("tool", "arguments"), ALIAS_CASES)
+async def test_alias_is_resolved_and_marked(
+    upstream: _Upstream, tool: str, arguments: dict[str, Any]
+) -> None:
+    result = await _call(tool, arguments)
+    assert result.is_error is not True
+    envelope = _envelope(result)
+
+    assert upstream.calls[-1]["params"] == {"trade_date": "2026-11-23"}
+    meta = envelope["meta"]
+    assert meta["resolved_aliases"] == {"date": "trade_date"}
+    assert any("别名" in note for note in meta["notes"])
+    # 请求日与数据实际日不同：必须让 agent 看见偏移，而不是当成 11-23 的数据。
+    assert meta["effective"]["requested"] == "2026-11-23"
+    assert meta["effective"]["trade_date"] == "2026-11-21"
+    assert any("数据实际对应 2026-11-21" in note for note in meta["notes"])
+
+
+async def test_conflicting_alias_and_canonical_are_rejected(upstream: _Upstream) -> None:
+    result = await _call(
+        "minute_get",
+        {"code": "600000", "date": "2026-11-23", "trade_date": "2026-11-20"},
+    )
+    detail = _error_envelope(result)["detail"]
+    assert detail["code"] == "invalid_argument.conflicting_trade_date"
+    assert upstream.calls == []
+
+
+# --------------------------------------------- MCP：省略关键参数 → 回显 effective
+
+
+async def test_minute_get_without_date_reports_effective_day(upstream: _Upstream) -> None:
+    envelope = _envelope(await _call("minute_get", {"code": "600000"}))
+    effective = envelope["meta"]["effective"]
+    assert effective["trade_date"] == "2026-11-21"
+    assert effective["source"] == "default_latest_trade_date"
+    # 默认日期会改变结论的含义，gap 里必须写明，不能只藏在 meta。
+    assert "未指定交易日" in envelope["gap"]
+    assert "2026-11-21" in envelope["gap"]
+
+
+async def test_explicit_date_does_not_add_default_warning(upstream: _Upstream) -> None:
+    envelope = _envelope(
+        await _call("minute_get", {"code": "600000", "trade_date": "2026-11-21"})
+    )
+    assert envelope["gap"] is None
+    assert envelope["meta"]["effective"]["source"] == "explicit"
+
+
+async def test_kline_echoes_adjust_and_latest_bar_date(upstream: _Upstream) -> None:
+    """K 线没有日期参数：默认周期/复权与「数据截止到哪天」都要能自查。"""
+    envelope = _envelope(await _call("kline_get", {"code": "600000"}))
+    effective = envelope["meta"]["effective"]
+    assert effective["defaults"] == {"period": "1d", "count": 100, "adjust": "qfq"}
+    assert effective["trade_date"] == "2026-11-21"
+    assert effective["source"] == "latest_bar"
+    assert upstream.calls[-1]["params"] == {"period": "1d", "count": 100, "adjust": "qfq"}
+
+
+async def test_sector_flow_echoes_default_kind(upstream: _Upstream) -> None:
+    """`kind` 默认 industry：不传时必须回显，否则 agent 会把行业当概念。"""
+    envelope = _envelope(await _call("sector_flow_get", {}))
+    effective = envelope["meta"]["effective"]
+    # item 145 的分页参数也是默认值，同样要回显（agent 才知道自己拿到的是第 1 页 200 条）
+    assert effective["defaults"] == {"kind": "industry", "page": 1, "page_size": 200}
+    assert effective["trade_date"] == "2026-11-21"
+    assert effective["source"] == "response"
+
+
+async def test_dragon_tiger_without_date_reports_effective_day(
+    upstream: _Upstream,
+) -> None:
+    envelope = _envelope(await _call("dragon_tiger_get", {}))
+    assert envelope["meta"]["effective"]["trade_date"] == "2026-11-21"
+    assert "未指定交易日" in envelope["gap"]
+
+
+async def test_gap_from_failure_is_not_overwritten(
+    upstream: _Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """上游失败时的 gap 比「按默认日期返回」更重要，不能被覆盖。"""
+
+    async def failing(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        upstream.calls.append({"method": method, "path": path, **kwargs})
+        return {
+            "fact": None,
+            "gap": "[data.unavailable] 源不可用｜下一步：稍后重试",
+            "evidence": "stub",
+            "as_of": None,
+        }
+
+    monkeypatch.setattr(mcp_server, "_request", failing)
+    envelope = _envelope(await _call("dragon_tiger_get", {}))
+    assert envelope["gap"].startswith("[data.unavailable]")
+    assert envelope["meta"]["effective"]["source"] == "default_latest_trade_date"

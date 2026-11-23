@@ -12,14 +12,38 @@
 """
 from __future__ import annotations
 
+import difflib
+from collections.abc import Iterable
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import Depends, Query
+from fastapi import Depends, Query, Request
 
 from app.shared.kernel.errors import InvalidArgument
 
 CANONICAL_TRADE_DATE_NAME = "trade_date"
+
+#: 同一个概念的历史写法 → 规范名。**只在这里维护**：REST 与 MCP 两层共用，
+#: 新增别名等于新增一个会被静默接受的入口，别在工具/路由里各写一份。
+ARGUMENT_ALIASES: dict[str, str] = {"date": CANONICAL_TRADE_DATE_NAME}
+
+#: 只用于「你是不是想写 X」的提示，不自动接受——写错了照样 422，但要能一眼看懂该改成什么。
+ARGUMENT_SYNONYMS: dict[str, str] = {
+    "day": CANONICAL_TRADE_DATE_NAME,
+    "dt": CANONICAL_TRADE_DATE_NAME,
+    "trade_day": CANONICAL_TRADE_DATE_NAME,
+}
+
+
+def suggest_argument(name: str, candidates: Iterable[str]) -> str | None:
+    """给一个写错的参数名找最可能的正确写法（先查别名/同义词，再做近似匹配）。"""
+    candidates = set(candidates)
+    for known in (ARGUMENT_ALIASES, ARGUMENT_SYNONYMS):
+        target = known.get(name)
+        if target and target in candidates:
+            return target
+    matches = difflib.get_close_matches(name, sorted(candidates), n=1, cutoff=0.6)
+    return matches[0] if matches else None
 
 
 def resolve_trade_date(
@@ -50,3 +74,54 @@ def resolve_trade_date(
 
 
 TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
+
+
+def _declared_query_names(dependant: Any) -> set[str]:
+    """收集路由（含子依赖）声明过的全部查询参数名。
+
+    `depends` 里的参数（如 `TradeDateParam` 展开的两个名字）挂在子
+    `Dependant.query_params` 上，必须递归收集，否则会把自己的合法参数判成未知。
+    """
+    names: set[str] = set()
+    stack = [dependant]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        for param in getattr(node, "query_params", ()) or ():
+            alias = getattr(param, "alias", None)
+            if alias:
+                names.add(alias)
+        stack.extend(getattr(node, "dependencies", ()) or ())
+    return names
+
+
+def reject_unknown_query_params(request: Request) -> None:
+    """路由级依赖：未声明的查询参数直接 422，不让 FastAPI 静默忽略。
+
+    这条守门和 `resolve_trade_date` 是一对：那个负责「同一个参数两个名字都能用」，
+    这个负责「第三个名字不能悄悄被丢掉」。历史事故见 `docs/consistency-audit-2026-11-23.md`。
+    """
+    dependant = getattr(request.scope.get("route"), "dependant", None)
+    if dependant is None:  # 非 APIRoute（挂载点/文档页）不管
+        return
+    allowed = _declared_query_names(dependant)
+    unknown = sorted({key for key in request.query_params if key not in allowed})
+    if not unknown:
+        return
+    suggestions = {key: suggest_argument(key, allowed) for key in unknown}
+    raise InvalidArgument(
+        f"未知查询参数：{', '.join(unknown)}；该接口接受：{', '.join(sorted(allowed))}",
+        code="invalid_argument.unknown_query_param",
+        detail={
+            "unknown": unknown,
+            "expected": sorted(allowed),
+            "suggest": (
+                suggestions[unknown[0]]
+                if len(unknown) == 1
+                else {key: value for key, value in suggestions.items()}
+            ),
+        },
+    )

@@ -17,9 +17,14 @@ from app.analysis.application.scoring import (
 from app.analysis.infrastructure.repository import SqlCandidateRepository
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.query import TradeDateParam
+from app.shared.kernel.query import TradeDateParam, reject_unknown_query_params
 
-router = APIRouter(prefix="/api/v1/analysis", tags=["analysis"])
+router = APIRouter(
+    prefix="/api/v1/analysis",
+    tags=["analysis"],
+    # 未声明的查询参数直接 422，见 shared/kernel/query.py 的历史事故说明。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 _SessionDep = Annotated[AsyncSession, Depends(get_session)]
 #: 交易日参数：同时收 `trade_date`（规范名）与 `date`（历史别名），见 shared/kernel/query.py。

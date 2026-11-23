@@ -177,12 +177,12 @@ async def test_default_params(calls: _Recorder) -> None:
     assert calls.calls[-1]["params"] == {}
 
 
-async def test_trade_date_uses_market_alias(calls: _Recorder) -> None:
-    """行情路由的 Query 别名是 `date`；`trade_date` 传 `trade_date` 会被静默忽略。"""
+async def test_trade_date_uses_canonical_market_name(calls: _Recorder) -> None:
+    """行情/分析两层统一发规范名 `trade_date`；`date` 由 REST 侧别名接收（item 143）。"""
     from datetime import date
 
     await mcp_server.emotion_get(trade_date=date(2026, 11, 21))
-    assert calls.calls[-1]["params"] == {"date": "2026-11-21"}
+    assert calls.calls[-1]["params"] == {"trade_date": "2026-11-21"}
     await mcp_server.candidate_list(trade_date=date(2026, 11, 21), role="真龙")
     assert calls.calls[-1]["params"] == {"trade_date": "2026-11-21", "role": "真龙"}
     await mcp_server.candidate_get(code="600519")

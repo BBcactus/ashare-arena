@@ -47,7 +47,9 @@
 
 ## 工具怎么读
 
-每个工具返回 `{fact, gap, evidence, as_of}`：`fact` 是数字与事实；`gap` 是拿不到的东西，**别当 0**。失败时 `gap` 形如 `[order.not_found] HTTP 404: …｜下一步：…`——先按「下一步」改参数，不要原样重试。同一轮不要重复调同一个读工具（同一 `as_of` 结果不变）。
+每个工具返回 `{fact, gap, evidence, as_of}`（有时多一个 `meta`）：`fact` 是数字与事实；`gap` 是拿不到的东西，**别当 0**。失败时 `gap` 形如 `[order.not_found] HTTP 404: …｜下一步：…`——先按「下一步」改参数，不要原样重试。同一轮不要重复调同一个读工具（同一 `as_of` 结果不变）。
+
+参数写错会**立刻报错**（`[invalid_argument.unknown_argument]` + `detail.expected` / `detail.suggest`），不会静默按默认值返回——改用 `expected` 里的名字，**不要用同一个错名重试**。旧名 `date` 等于 `trade_date`，会在 `meta.resolved_aliases` 标出来。没给 `trade_date` 时看 `meta.effective.trade_date`（`source=default_latest_trade_date` 表示按最近交易日取的，`gap` 里也写了），先确认数据是不是你要的那一天。
 
 ## references（按需读，别一次全读进上下文）
 

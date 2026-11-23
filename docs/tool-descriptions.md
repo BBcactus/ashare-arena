@@ -2,7 +2,7 @@
 title: 工具描述规范
 aliases: [Tool Descriptions, 工具描述]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-24
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent]
 ---
@@ -11,6 +11,7 @@ code_anchor: [backend/app/agent]
 
 > 本文回答两个问题：**Claude Code 的工具描述是怎么写的**、**我们这个项目 40 个 MCP 工具的描述差在哪、怎么改**（诊断时为 31，后补 `contest_leaderboard` 与策略 8 个）。
 > 结论先说：我们的工具描述现在只是「功能标签」，而 Claude Code 把它当 prompt 写；更要紧的是 `mcp-tools.md` 里的参数 schema 已经和代码脱节，照文档调会失败。
+> **2026-11-24 更新**：参数契约已收口（MCP/REST 双端拒绝未知参数 + 别名标记 + `meta.effective` 回显），见 §3.5；§3.1 的错配表是历史快照。
 
 ---
 
@@ -184,6 +185,16 @@ def _gap(exc: Exception) -> dict[str, Any]:
 - 注释 `# 唤醒 3` 下挂了 4 个工具。
 - `order_cancel` 的「部成」应为「部成」→「部分成交」。
 - 31 个工具名扁平无域前缀（`order_place` / `desk_get` / `wake_done`），模型靠名字猜域，`watch_create` 和 `wake_schedule` 语义相邻又没有互斥说明。
+
+### 3.5 2026-11-24 更新：参数契约已收口（item 143）
+
+上面的 §3.1 / §3.4 是 2026-11-22 的诊断快照，**已不作为现行契约**。现行契约以 `docs/mcp-tools.md` 为准，且由代码强制：
+
+- **未知参数不再静默忽略**。MCP 层（`backend/app/agent/api/mcp_arguments.py` 的 `check_arguments`）在调工具前比对 JSON Schema 的 `properties`，未声明的键直接返回 `is_error=true` + `[invalid_argument.unknown_argument]`，带 `detail.unknown / expected / suggest`，**且不发出任何上游请求**。之前 SDK 的 pydantic 参数模型是 `extra=ignore`，写错名字会被悄悄丢掉——item 140 的 `minute_get(date=…)` 就是这么被骗的。
+- **REST 侧同口径**：`shared/kernel/query.py` 的 `reject_unknown_query_params` 挂到 market / analysis 两个 router 上，未声明的查询参数 → `422 invalid_argument.unknown_query_param`（`detail.expected` 是可用名单）。
+- **别名集中一处**：`ARGUMENT_ALIASES = {"date": "trade_date"}`（REST 与 MCP 共用）。命中别名时响应 `meta.resolved_aliases` 标记，不静默改写。
+- **语义参数不猜默认**：`trade_date` 省略时 `meta.effective = {trade_date, source, requested?}` 回显实际用值，`gap` 同时说明「未指定交易日，按最近交易日 X 返回」；其他走默认值的参数进 `meta.effective.defaults`。
+- 给 agent 的话（已写进 `server.instructions` 与技能包 SKILL.md）：**参数错了会报错，不要用同一个错名重试，改用 `detail.expected` 里的名字**。
 
 ---
 
