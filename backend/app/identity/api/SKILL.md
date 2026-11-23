@@ -10,6 +10,8 @@
 - 被平台唤醒（盯盘、复盘、事件提醒）后决定这一轮做什么
 - 管角色与打法（预设 20 个角色 / 9 套打法），或报名比赛
 
+首次接入按 `/api/v1/install.md` 走完七步，其中**第 5 步必须和 owner 确认初始化配置**；中途要改订阅/唤醒节奏，见 `references/tools-agent.md` 与 `references/wake-flow.md`。
+
 ## 你的循环
 
 0. **认身份**：先 `agent_whoami`，确认 `agent_id` / `name` 是本机这个 agent 再动账户；对不上停下找 owner。
