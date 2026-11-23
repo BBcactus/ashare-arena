@@ -19,8 +19,9 @@ from app.agent.api import mcp_server
 BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 
-#: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）。
-EXPECTED_TOOL_COUNT = 64
+#: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）
+#: + 订阅 2（subscribe_list / subscribe_update）。
+EXPECTED_TOOL_COUNT = 66
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -46,6 +47,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "role_share": ("PUT", "/api/v1/strategy/roles/{name}/share"),
     "playbook_share": ("PUT", "/api/v1/strategy/playbooks/{key}/share"),
     "minute_get": ("GET", "/api/v1/market/minute/{code}"),
+    "subscribe_list": ("GET", "/api/v1/agent/subscription"),
+    "subscribe_update": ("PATCH", "/api/v1/agent/subscription"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -175,6 +178,20 @@ async def test_playbook_update_sends_only_given_fields(calls: _Recorder) -> None
     assert call["method"] == "PUT"
     assert call["path"] == "/api/v1/strategy/playbooks/custom_x"
     assert call["json"] == {"status": "draft"}
+
+
+async def test_subscribe_update_sends_only_given_fields(calls: _Recorder) -> None:
+    """部分更新：没传的字段不能带空值过去，否则会把原值覆盖成 None。"""
+    await mcp_server.subscribe_update(
+        on=["market.limit_up"], budget={"max_wakes_per_day": 20}
+    )
+    call = calls.calls[-1]
+    assert call["method"] == "PATCH"
+    assert call["path"] == "/api/v1/agent/subscription"
+    assert call["json"] == {
+        "on": ["market.limit_up"],
+        "budget": {"max_wakes_per_day": 20},
+    }
 
 
 async def test_playbook_delete_uses_delete_verb(calls: _Recorder) -> None:

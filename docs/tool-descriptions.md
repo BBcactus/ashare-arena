@@ -308,7 +308,7 @@ CODE_HINT = {
 | `watch_create` | 描述说「本质是一条机会类议程」，但没说清和 `wake_schedule` 的区别——**两者语义重叠，必须互斥指引** |
 | `watch_cancel` | 描述说「按 agenda_id」但参数是 code：改成「按代码取消盯盘」 |
 
-### 唤醒 4
+### 唤醒 6
 
 | 工具 | 要补 |
 |---|---|
@@ -316,6 +316,8 @@ CODE_HINT = {
 | `wake_done` | 已合格（「必须调」「不调 30 分钟记 timeout」是标准写法）；补 `outcome` 三值各自含义 |
 | `event_create` | 防自激配额（每天 3 条）已在；补 `subject_type` 合法值；补「这是给别的 agent 看的，不是给自己排程」 |
 | `event_list` | 完全缺描述质感：补「合并投递后补上下文」「倒序」「limit 上限 100」 |
+| `subscribe_list` | 已按七段写：何时用（被唤醒太吵先看 on 里的通配）、`fact` 字段、`available_types` 是可选清单不是已订阅 |
+| `subscribe_update` | 已按七段写：**部分更新**语义（不传的字段不动）、空 `on` 会被拒、通配的代价、校验失败码 |
 
 ### 比赛 7
 
@@ -370,3 +372,4 @@ CODE_HINT = {
 - P3：`ArenaError.code` + `CODE_HINT` + `_gap` 错误码输出已落地。
 - P4：`server.instructions` 调用纪律已重写；`install.md` / `onboarding_prompt` / `skill.md` 已把 `agent_whoami` 列为第一步。
 - P5 重命名（`order.place`→`order_place` 已在代码层完成）未做破坏性改名。
+- 2026-11-23 增补：`subscribe_list` / `subscribe_update`（订阅自管理）进入唤醒组，工具数 64 → 66，`docs/mcp-tools.md` §六已补参数边界。

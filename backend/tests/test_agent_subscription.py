@@ -1,0 +1,269 @@
+"""agent 订阅读写用例：校验口径、部分更新语义、catalog 全量清单。"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import pytest
+
+from app.shared.events.application.subscription import (
+    GetAgentSubscription,
+    UpdateAgentSubscription,
+    available_event_types,
+)
+from app.shared.events.domain.catalog import EVENT_SEVERITY
+from app.shared.events.domain.models import WakePolicyRecord
+from app.shared.kernel.errors import InvalidArgument
+
+
+class FakeStore:
+    """只实现订阅读写；`EventStorePort` 是 Protocol，不强制继承。"""
+
+    def __init__(self, policies: Sequence[WakePolicyRecord] = ()) -> None:
+        self.policies = {policy.agent_id: policy for policy in policies}
+        self.upserts: list[WakePolicyRecord] = []
+
+    async def list_policies(
+        self, *, agent_ids: Sequence[int] | None = None
+    ) -> list[WakePolicyRecord]:
+        if agent_ids is None:
+            return list(self.policies.values())
+        return [self.policies[i] for i in agent_ids if i in self.policies]
+
+    async def upsert_policy(self, policy: WakePolicyRecord) -> WakePolicyRecord:
+        self.policies[policy.agent_id] = policy
+        self.upserts.append(policy)
+        return policy
+
+    async def commit(self) -> None:  # pragma: no cover - 用例不提交，显式留空
+        pass
+
+
+def _policy(**overrides: Any) -> WakePolicyRecord:
+    values: dict[str, Any] = {
+        "agent_id": 7,
+        "subscribe_on": ["market.limit_up"],
+        "subscribe_where": {"code": "600519"},
+        "priority": 1,
+        "budget": {"max_wakes_per_day": 50, "quiet_hours": [23, 8]},
+    }
+    values.update(overrides)
+    return WakePolicyRecord(**values)
+
+
+# ------------------------------------------------------------------ 读
+
+
+async def test_get_returns_policy_and_full_catalog() -> None:
+    store = FakeStore([_policy()])
+    data = await GetAgentSubscription(store).execute(7)
+
+    assert data["has_policy"] is True
+    assert data["on"] == ["market.limit_up"]
+    assert data["where"] == {"code": "600519"}
+    assert data["priority"] == 1
+    assert data["budget"] == {"max_wakes_per_day": 50, "quiet_hours": [23, 8]}
+
+    types = data["available_types"]
+    assert [item["type"] for item in types] == list(EVENT_SEVERITY)
+    limit_up = next(item for item in types if item["type"] == "market.limit_up")
+    assert limit_up["label"] == "涨停"
+    assert limit_up["severity"] == EVENT_SEVERITY["market.limit_up"]
+    assert limit_up["group"] == "行情"
+
+
+async def test_get_without_policy_is_empty_not_an_error() -> None:
+    data = await GetAgentSubscription(FakeStore()).execute(9)
+    assert data["has_policy"] is False
+    assert data["on"] == []
+    assert data["where"] == {}
+    assert data["budget"] == {}
+    assert data["available_types"]
+
+
+# ------------------------------------------------------------------ 写
+
+
+async def test_full_replace_writes_every_field() -> None:
+    store = FakeStore([_policy()])
+    data = await UpdateAgentSubscription(store).execute(
+        agent_id=7,
+        on=["market.limit_up", "agent.agenda_due"],
+        where={"sector": "半导体"},
+        priority=0,
+        budget={"max_wakes_per_day": 10, "quiet_hours": [12, 13]},
+        partial=False,
+    )
+
+    assert data["on"] == ["market.limit_up", "agent.agenda_due"]
+    assert data["where"] == {"sector": "半导体"}
+    assert data["priority"] == 0
+    assert store.upserts[-1] == _policy(
+        subscribe_on=["market.limit_up", "agent.agenda_due"],
+        subscribe_where={"sector": "半导体"},
+        priority=0,
+        budget={"max_wakes_per_day": 10, "quiet_hours": [12, 13]},
+    )
+
+
+async def test_wildcards_are_valid_and_duplicates_removed() -> None:
+    store = FakeStore()
+    data = await UpdateAgentSubscription(store).execute(
+        agent_id=7,
+        on=[" market.* ", "market.limit_up", "market.*"],
+        where=None,
+        priority=2,
+        budget=None,
+        partial=False,
+    )
+    assert data["on"] == ["market.*", "market.limit_up"]
+
+
+@pytest.mark.parametrize(
+    "on",
+    [
+        [],
+        ["market"],
+        ["market."],
+        ["market.nope"],
+        ["*"],
+        ["nosuch.*"],
+        [1],
+    ],
+)
+async def test_invalid_on_rejected(on: list[Any]) -> None:
+    with pytest.raises(InvalidArgument) as info:
+        await UpdateAgentSubscription(FakeStore()).execute(
+            agent_id=7,
+            on=on,
+            where={},
+            priority=2,
+            budget={},
+            partial=False,
+        )
+    expected = "agent.subscription_empty" if on == [] else "agent.subscription_invalid"
+    assert info.value.code == expected
+
+
+@pytest.mark.parametrize("priority", [-1, 3, True, "1", None])
+async def test_invalid_priority_rejected(priority: Any) -> None:
+    with pytest.raises(InvalidArgument) as info:
+        await UpdateAgentSubscription(FakeStore()).execute(
+            agent_id=7,
+            on=["market.limit_up"],
+            where={},
+            priority=priority,
+            budget={},
+            partial=False,
+        )
+    assert info.value.code == "agent.subscription_invalid"
+
+
+@pytest.mark.parametrize(
+    "budget",
+    [
+        {"max_wakes_per_day": 0},
+        {"max_wakes_per_day": -1},
+        {"max_wakes_per_day": 1.5},
+        {"max_wakes_per_day": "10"},
+        {"max_wakes_per_day": True},
+        {"max_tokens_per_day": 0},
+        {"coalesce_ms": -1},
+        {"quiet_hours": [23]},
+        {"quiet_hours": [24, 8]},
+        {"quiet_hours": [23, 8, 9]},
+        {"quiet_hours": ["23", 8]},
+        {"quiet_hours": [True, 8]},
+    ],
+)
+async def test_invalid_budget_rejected(budget: dict[str, Any]) -> None:
+    with pytest.raises(InvalidArgument) as info:
+        await UpdateAgentSubscription(FakeStore()).execute(
+            agent_id=7,
+            on=["market.limit_up"],
+            where={},
+            priority=2,
+            budget=budget,
+            partial=False,
+        )
+    assert info.value.code == "agent.subscription_invalid"
+
+
+async def test_where_must_be_object() -> None:
+    with pytest.raises(InvalidArgument) as info:
+        await UpdateAgentSubscription(FakeStore()).execute(
+            agent_id=7,
+            on=["market.limit_up"],
+            where=["code", "600519"],  # type: ignore[arg-type]
+            priority=2,
+            budget={},
+            partial=False,
+        )
+    assert info.value.code == "agent.subscription_invalid"
+
+
+async def test_partial_update_keeps_untouched_fields() -> None:
+    store = FakeStore([_policy()])
+    data = await UpdateAgentSubscription(store).execute(
+        agent_id=7,
+        on=["agent.agenda_due"],
+        where=None,
+        priority=None,
+        budget=None,
+        partial=True,
+    )
+
+    assert data["on"] == ["agent.agenda_due"]
+    assert data["where"] == {"code": "600519"}
+    assert data["priority"] == 1
+    assert data["budget"] == {"max_wakes_per_day": 50, "quiet_hours": [23, 8]}
+
+
+async def test_partial_budget_only_changes_budget() -> None:
+    store = FakeStore([_policy()])
+    await UpdateAgentSubscription(store).execute(
+        agent_id=7,
+        on=None,
+        where=None,
+        priority=None,
+        budget={"max_wakes_per_day": 5},
+        partial=True,
+    )
+    assert store.upserts[-1].subscribe_on == ["market.limit_up"]
+    assert store.upserts[-1].budget == {"max_wakes_per_day": 5}
+
+
+async def test_partial_without_policy_cannot_leave_on_empty() -> None:
+    """没有策略行时，部分更新不能只改预算——`on` 没有原值可继承。"""
+    with pytest.raises(InvalidArgument) as info:
+        await UpdateAgentSubscription(FakeStore()).execute(
+            agent_id=7,
+            on=None,
+            where=None,
+            priority=1,
+            budget={"max_wakes_per_day": 5},
+            partial=True,
+        )
+    assert info.value.code == "agent.subscription_invalid"
+
+
+# ------------------------------------------------------------- 路由注册
+
+
+def test_subscription_routes_registered() -> None:
+    """owner 两条 + agent 两条都必须真的挂上（MCP 工具靠 PATCH 这条）。"""
+    from app.main import app
+
+    paths = app.openapi()["paths"]
+    owner = paths["/api/v1/my/agents/{agent_id}/subscription"]
+    assert {"get", "put"} <= set(owner)
+    agent = paths["/api/v1/agent/subscription"]
+    assert {"get", "patch"} <= set(agent)
+
+
+def test_available_types_is_catalog_order() -> None:
+    types = available_event_types()
+    assert [item["type"] for item in types] == list(EVENT_SEVERITY)
+    assert all(item["label"] for item in types)
+    assert {item["group"] for item in types} >= {"行情", "风控", "交易", "节律"}

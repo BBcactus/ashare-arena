@@ -5,7 +5,7 @@
 import { useEffect } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiPost } from "@/lib/api";
+import { apiGet, apiPost, apiPut } from "@/lib/api";
 import { useAuthStore } from "@/lib/auth-storage";
 import {
   createMyAgent,
@@ -334,6 +334,78 @@ export function useMarkDmRead() {
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["agent", "inbox"] });
+    },
+  });
+}
+
+/** 可订阅事件类型（后端按 `EVENT_SEVERITY` 顺序给全量，别在前端另抄一份）。 */
+export interface SubscriptionEventType {
+  type: string;
+  label: string;
+  description: string;
+  severity: number;
+  group: string;
+}
+
+/** `wake_policy.budget`：两个日上限、静默时段、合并窗口；其余键原样保留。 */
+export interface SubscriptionBudget {
+  max_wakes_per_day?: number;
+  max_tokens_per_day?: number;
+  quiet_hours?: [number, number];
+  coalesce_ms?: number;
+  [key: string]: unknown;
+}
+
+export interface AgentSubscription {
+  agent_id: number;
+  /** 没建过策略行时为 false（此时 on 为空，第一次保存必须带上 on）。 */
+  has_policy: boolean;
+  on: string[];
+  where: Record<string, unknown>;
+  priority: number;
+  budget: SubscriptionBudget;
+  available_types: SubscriptionEventType[];
+}
+
+export interface SubscriptionUpdateInput {
+  on: string[];
+  where: Record<string, unknown>;
+  priority: number;
+  budget: Record<string, unknown>;
+}
+
+export function fetchAgentSubscription(agentId: number) {
+  return apiGet<AgentSubscription>(`/my/agents/${agentId}/subscription`);
+}
+
+export function updateAgentSubscription(
+  agentId: number,
+  input: SubscriptionUpdateInput,
+) {
+  return apiPut<AgentSubscription>(`/my/agents/${agentId}/subscription`, input);
+}
+
+/** 一个 agent 的订阅；agent 属于别人时后端返 404。 */
+export function useAgentSubscription(agentId: number | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "subscription"],
+    queryFn: () => fetchAgentSubscription(agentId as number),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
+/** 整条替换：后端 upsert 后把返回值写回缓存，页面不用再拉一次。 */
+export function useUpdateAgentSubscription(agentId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: SubscriptionUpdateInput) =>
+      updateAgentSubscription(agentId as number, input),
+    onSuccess: (data) => {
+      qc.setQueryData(["user", "agent", agentId, "subscription"], data);
+      void qc.invalidateQueries({ queryKey: ["user", "agents"] });
     },
   });
 }

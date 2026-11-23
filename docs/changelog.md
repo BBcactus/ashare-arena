@@ -1150,3 +1150,15 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 文档：`docs/api-reference.md` 该行补 `position_count` / `gaps` / 归档与 404 口径。
 - 验证：`pytest tests -q` **1490 passed, 5 skipped**；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261208_shared_flag`（本片不加迁移）；`check_docs.py` 0 error 0 warning。
 - 已知限制：账户改名 / 归档 / 删除的用户侧接口仍未实现（本片按设计只做只读详情，写操作全在管理后台）。
+
+### ✅ 已落地：agent 与用户自管事件订阅（2026-11-23）
+
+- 需求（owner 原话）：「agent 被唤醒的次数有点多……用户前端没有管理订阅的功能，或者 agent 管理订阅的 mcp tool？」真库实测两个 agent 当天各被唤醒 59 / 60 次，其中 `market.limit_up` 40、`market.break_board` 34、`market.sector_surge` 24。根因是建 agent 的默认 `wake_policy.on` 含 `market.*` / `schedule.*` / `risk.*` 通配且 `where={}`。**本片只做「能改」，默认值按 owner 要求不动。**
+- 用例（`backend/app/shared/events/application/subscription.py`）：`GetAgentSubscription.execute(agent_id)` 返回 `{agent_id, has_policy, on, where, priority, budget, available_types}`；无策略行时 `has_policy=false`、`priority=2`，不编造订阅。`UpdateAgentSubscription.execute(agent_id, on, where, priority, budget, partial)` 负责校验 + `upsert_policy`，**不在用例里 commit**，由路由把写库与审计放同一事务。
+- 校验：`on` 每一项必须是 `catalog.is_registered()` 的精确类型或 `域.*` 通配（复用 `match_type` 口径，不另写正则）；空数组 → 422 `agent.subscription_empty`，未知类型 → 422 `agent.subscription_invalid`；`priority` 只收 0/1/2；`budget` 的 `max_wakes_per_day` / `max_tokens_per_day` 必须正整数、`quiet_hours` 为 `[0-23, 0-23]`、`coalesce_ms >= 0`；`where` 必须是对象。
+- 路由（`backend/app/shared/events/api/subscription_routes.py`）：用户通道 `GET/PUT /api/v1/my/agents/{agent_id}/subscription`（`UserDep` + `_owned_agent_id`，别人的 agent 与不存在同为 **404 `agent.not_owned`**，不泄露存在性；PUT 整条替换），agent 通道 `GET/PATCH /api/v1/agent/subscription`（`AgentIdentityDep`，PATCH 只改传了的字段）。两条写路径都落 `audit_log`（`action=agent.subscription.update`，`subject_type=agent`，`actor_type=owner|agent`）。
+- MCP：新增 `subscribe_list()` / `subscribe_update(on, where, priority, budget)`，走既有 `_request()` 调后端 REST，不在 MCP 层写业务逻辑；工具数 **64 → 66**，同步 `docs/mcp-tools.md`（§六补 41/42 与参数边界、后续编号顺延、§八总数）、`backend/app/identity/api/SKILL.md`（工具清单 66 + 场景速查「唤醒太吵先看通配」）、`tests/test_mcp_tools_inventory.py`（`EXPECTED_TOOL_COUNT` / `NEW_TOOLS` / 部分更新只传给定字段的用例）。
+- 前端：新增 `SubscriptionsPage.tsx`（`/me/subscriptions`）：多 agent 用 Tabs 切换；事件类型按 `available_types.group` 分组，label + 小字原始 type；`on` 里的 `域.*` 用 Alert 单独列出并可一键移除；预算编辑三个字段（日唤醒上限 / 日 token 上限 / 静默时段），保存只把本页编辑的三项换成新值，`where`、`priority` 与 budget 其余键（如 `coalesce_ms`）原样带回，避免整条替换时抹掉。入口是 MePage 的「事件订阅」EntryCard，**未加进侧栏**。
+- 顺手修：`AUDIT_ACTION_LABELS` 补 `agent.subscription.update`（`test_labels_inventory` 要求全仓 action 字面量都有中文名）。
+- 验证：`pytest tests -q` **1549 passed, 5 skipped**（新增 `tests/test_agent_subscription.py` 覆盖读/整条替换/部分更新/通配/空与非法 on/priority/budget/where/无策略行/路由注册/`available_types` 顺序）；`ruff check app tests` All checks passed；`check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261209_chat_dm_read`（本片不加迁移，`wake_policy` 表结构够用）；前端 `npx tsc -b --noEmit` 通过、`npm run build` 通过（8.82s）。
+- 已知限制：只做了「改」，建 agent 时的默认订阅仍然过宽（等 owner 定新默认值）；`where` 可在 MCP / API 改，前端暂不提供条件编辑器（只原样保留）；没有做「按最近 N 次唤醒试算」的预览。

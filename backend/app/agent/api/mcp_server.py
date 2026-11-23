@@ -104,6 +104,9 @@ CODE_HINT: dict[str, str] = {
     "account.not_found": "账户不存在或不属于你；让 owner 核对绑定",
     "account.busy": "账户正被撮合锁定，等 3–5 秒再查",
     "agent.not_found": "key 对应 agent 不存在；让 owner 重新签发 apikey",
+    "agent.subscription_empty": "on 至少留 1 个事件类型；先 subscribe_list 看 available_types",
+    "agent.subscription_invalid": "按 subscribe_list 的 available_types 改类型；通配写成 `域.*`；"
+    "priority 只能 0/1/2；预算字段按工具描述的类型给",
     "risk.bad_side": "side 只能是 buy 或 sell",
     "risk.bad_qty": "qty 必须是整手：主板/创业/北交 100 的倍数，科创 200 起",
     "risk.bad_price": "price 必须是正数，按 0.01 递增",
@@ -872,7 +875,7 @@ async def candidate_get(
         return _gap(exc)
 
 
-# ------------------------------------------------------------------- 唤醒 4
+# ------------------------------------------------------------------- 唤醒 6
 
 
 @server.tool(
@@ -968,6 +971,58 @@ async def event_list(
         "evidence": "事件中枢持久化事件流（倒序最新在前）",
         "as_of": fact.get("as_of"),
     }
+
+
+@server.tool(
+    description="读自己的事件订阅（唤醒策略）。何时用：觉得唤醒太吵、想确认哪些事件会叫醒自己时先读这里；"
+    "改之前必须先读，避免把整域通配又原样保存一遍。"
+    "参数：无。返回 fact：on（事件类型或域通配）/where/priority/budget/"
+    "available_types（可订阅全量，含中文 label、severity、group）/has_policy。"
+    "失败：has_policy=false 表示还没有策略行（不会被任何事件唤醒），不是接口坏了；"
+    "这时 subscribe_update 必须同时给 on。"
+)
+async def subscribe_list() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/agent/subscription")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="改自己的事件订阅，只改传了的字段，没传的保持原值。何时用：被 market.* 这类通配"
+    "频繁唤醒时，缩小 on 或收紧预算；改完用 subscribe_list 确认。"
+    "参数：on 事件类型数组（每项取 subscribe_list 的 available_types.type，或 `域.*`，至少 1 个）；"
+    "where payload 过滤对象；priority 0/1/2；budget 可含 max_wakes_per_day/max_tokens_per_day"
+    "（正整数）、quiet_hours（[开始,结束]，0–23）、coalesce_ms（>=0）。"
+    "返回 fact：改后的 on/where/priority/budget。"
+    "失败：agent.subscription_empty = on 空了（不想被唤醒请让 owner 停用 agent）；"
+    "agent.subscription_invalid = 类型/优先级/预算不合法，按 gap 提示改，不要原样重试。"
+)
+async def subscribe_update(
+    on: Annotated[
+        list[str] | None, Field(description="事件类型或 `域.*` 通配，至少 1 个")
+    ] = None,
+    where: Annotated[
+        dict[str, Any] | None, Field(description='payload 过滤对象，如 {"code": "600000"}')
+    ] = None,
+    priority: Annotated[
+        int | None, Field(description="唤醒优先级 0=P0 / 1=P1 / 2=P2")
+    ] = None,
+    budget: Annotated[dict[str, Any] | None, Field(description="唤醒预算，见工具描述")] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if on is not None:
+        body["on"] = on
+    if where is not None:
+        body["where"] = where
+    if priority is not None:
+        body["priority"] = priority
+    if budget is not None:
+        body["budget"] = budget
+    try:
+        return await _request("PATCH", "/api/v1/agent/subscription", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
 
 
 # --------------------------------------------------------------------- 自省 4

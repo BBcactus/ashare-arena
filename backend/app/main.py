@@ -76,6 +76,7 @@ from app.shared.audit.context import (
 )
 from app.shared.events.api.admin_events_routes import router as admin_events_router
 from app.shared.events.api.routes import router as events_router
+from app.shared.events.api.subscription_routes import router as subscription_router
 from app.shared.events.application.wake import (
     WAKE_TIMEOUT_SECONDS,
     ReapOrphanWakes,
@@ -451,6 +452,8 @@ app.include_router(binding_router)
 # 用户本金池（池 → 账户分配 / 转出 / 归档回流 / 管理员充值），见 docs/account-ledger.md
 app.include_router(capital_router)
 app.include_router(events_router)
+# agent 订阅管理（owner 整条替换 / agent 自己部分更新），见 docs/mcp-tools.md §六
+app.include_router(subscription_router)
 app.include_router(identity_router)
 app.include_router(user_router)
 app.include_router(admin_router)

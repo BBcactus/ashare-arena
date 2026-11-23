@@ -132,7 +132,17 @@ MePage (/me)
 ├─ 资产总览卡            # 总权益 / 累计盈亏＋百分比 / 今日盈亏 / 可用资金 / 持仓市值 + evidence + gaps
 ├─ EntryCard → /me/agents   # agent 总数 / 已绑账户数 / 空手 agent 数
 ├─ EntryCard → /me/accounts # 可用账户 / 已归档 / 未绑定 agent 的账户
-└─ EntryCard → /capital     # 总本金 / 池中可用 / 已分配
+├─ EntryCard → /capital     # 总本金 / 池中可用 / 已分配
+├─ EntryCard → /me/roles    # 角色可选 / 预设 / 自建
+├─ EntryCard → /me/playbooks# 打法可选 / 预设 / 自建
+└─ EntryCard → /me/subscriptions # 事件类型数 / 日唤醒上限 / 通配数
+
+SubscriptionsPage (/me/subscriptions)
+├─ agent 选择            # 名下多个 agent 用 Tabs 切换，单个直接显示名字
+├─ 通配提醒              # on 里的 `域.*` 用 Alert 列出，可一键移除（唤醒过多的头号原因）
+├─ 事件类型              # 按 available_types.group 分组，label + 小字原始 type；已勾选=当前 on
+├─ 唤醒预算              # 每日唤醒上限 / 每日 token 上限 / 静默时段（两个整点输入）
+└─ 保存                  # PUT 整条替换；where / priority / budget 其它键原样带回
 
 CapitalPage (/capital)      # 用户本金池：真钱只在这里，账户的钱从池里分配
 ├─ 池子四格              # 总本金 / 池中可用 / 已分配 / 活跃账户 n/5
@@ -191,7 +201,7 @@ MinePage
 | **日历** | 事件中枢的时间轴视图：计划 / 任务 / 盈亏 / 交易日 / 节假日 / agent 创建的唤醒事件，全部落成事件按时间轴摆（`agent-cycle-and-arena.md` 的「日历升格」） |
 | **任务** | AgendaTable（due_at/status）+ Plan 列表（draft/active/triggered/executed/closed）+ 系统任务 |
 | **Agent 管理** | AgentList + AgentDetail（MandatePanel 只读 / MemoryPanel desk·agenda·note / AuditTable 审计流水 / ConversationLog 对话记录） |
-| **订阅·唤醒** | SubscriptionPanel（wake_policy 只读）+ 预算使用（wake/day/token 用了多少） |
+| **订阅·唤醒** | SubscriptionPanel（当前 on / 预算用量概览，编辑入口跳 `/me/subscriptions`）+ 预算使用（wake/day/token 用了多少） |
 | **风控设置** | mandate / 限额 / 闸门 / 熔断参数（可配可回滚，见 risk-control.md） |
 | **桥接配置** | 各 agent 的通道配置 + 配对码签发（agent-bridge.md） |
 | **更多设置** | ApiKeyPanel（签发/轮换/撤销）+ AccountPanel（个人/比赛账户）+ DataSourcePanel（数据源适配器切换） |
@@ -252,7 +262,7 @@ MinePage
 3. **颜色 token 全站唯一**：涨 `#e64545` 红、跌 `#0aa869` 绿，不裸写颜色。
 4. **图表只调封装组件**，不直接写 ECharts option。
 5. **写操作（下单/撤单）必须乐观更新 + 失败回滚**。
-6. **agent 的 mandate/wake_policy 只读**，owner 在「我的→风控设置」里改，对话面板不给改入口。
+6. **agent 的 mandate 只读**，owner 在「我的→风控设置」里改；**wake_policy（事件订阅）可改**，入口在「我的→事件订阅」（`/me/subscriptions`），对话面板只做概览并跳过去，不重复放表单。
 7. **对话走桥接**，不另做一套聊天后端——前端对话就是 `agent-bridge.md` 的一个 UI 端点。
 8. **对话页三栏结构以 `chat-ui.md` 为准**：身份栏 / 会话列表 / 消息区；单聊与群聊统一成「会话」，不各写一套列表。
 9. **让布局自己解释，不加多余辅助标签与说明**：信息层级靠位置/对齐/字号/留白/颜色，不靠文字标注。`CardDescription` 不复述标题，控件旁边不解释它干什么，空态不写产品说明书。只有「不写会误读数据含义」「不写会做错动作」「口径反直觉」三种允许加字。
