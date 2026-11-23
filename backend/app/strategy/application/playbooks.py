@@ -1,7 +1,10 @@
 """strategy 用例：Playbook 的增查改（打法模板是数据，agent 可生成）。
 
-`CreatePlaybook` 的 `source=agent` 由 API 层按凭证解析（请求体里的 agent_id 不认），
-这里只负责「agent 来源必须能追到人」这一条硬约束。
+**归属**：打法与角色一样是**用户私有**资源——`user_id` 记归属用户，同一用户名下
+所有 agent 都能选用，换用户登录看不到私有打法；`visibility=public` 时其他登录用户
+只读可选。`agent_id` 降级为来源标记（`source=agent` 时记生成者）。
+
+可见 ≠ 可改：`_owns` 只认归属用户或管理员，公开条目对其他人仍然只读。
 """
 from __future__ import annotations
 
@@ -18,12 +21,13 @@ from app.strategy.domain.errors import (
 from app.strategy.domain.models import (
     PLAYBOOK_SOURCES,
     Playbook,
-    is_visible,
+    is_visible_to_user,
     validate_name,
     validate_playbook_key,
     validate_source,
     validate_status,
     validate_template,
+    validate_visibility,
 )
 
 EVIDENCE = "strategy.playbook（docs/agent-cycle-and-arena.md §二）"
@@ -35,7 +39,7 @@ class PlaybookRepositoryPort(Protocol):
         *,
         status: str | None = None,
         source: str | None = None,
-        visible_to_agent_id: int | None = None,
+        visible_to_user_id: int | None = None,
         include_private: bool = False,
     ) -> list[Playbook]: ...
 
@@ -51,11 +55,32 @@ class PlaybookRepositoryPort(Protocol):
         description: str | None = None,
         name: str | None = None,
         status: str | None = None,
+        visibility: str | None = None,
     ) -> Playbook: ...
 
     async def delete(self, key: str) -> None: ...
 
     async def set_shared(self, key: str, shared: bool) -> Playbook: ...
+
+
+def playbook_payload(
+    playbook: Playbook,
+    *,
+    viewer_user_id: int | None = None,
+    viewer_is_admin: bool = False,
+    summary: bool = False,
+) -> dict[str, Any]:
+    """打法响应：附带 `can_edit`，前端不用自己猜归属。
+
+    `summary=True` 走列表摘要（不带 template / 时间戳），详情才带完整模板。
+    """
+    payload = playbook.to_summary() if summary else playbook.to_payload()
+    payload["can_edit"] = viewer_is_admin or (
+        playbook.source != "preset"
+        and playbook.user_id is not None
+        and playbook.user_id == viewer_user_id
+    )
+    return payload
 
 
 class ListPlaybooks:
@@ -67,7 +92,7 @@ class ListPlaybooks:
         *,
         status: str | None = None,
         source: str | None = None,
-        viewer_agent_id: int | None = None,
+        viewer_user_id: int | None = None,
         viewer_is_admin: bool = False,
     ) -> ToolResult:
         if status is not None:
@@ -77,15 +102,43 @@ class ListPlaybooks:
         items = await self._repository.list(
             status=status,
             source=source,
-            visible_to_agent_id=viewer_agent_id,
+            visible_to_user_id=viewer_user_id,
             include_private=viewer_is_admin,
         )
         fact = {
-            "items": [item.to_summary() for item in items],
+            "items": [
+                playbook_payload(
+                    item,
+                    viewer_user_id=viewer_user_id,
+                    viewer_is_admin=viewer_is_admin,
+                    summary=True,
+                )
+                for item in items
+            ],
             "count": len(items),
             "as_of": datetime.now(UTC),
         }
         return ok(fact, evidence=EVIDENCE, as_of=datetime.now(UTC))
+
+
+def _visible(
+    playbook: Playbook, *, viewer_user_id: int | None, viewer_is_admin: bool
+) -> bool:
+    return is_visible_to_user(
+        source=playbook.source,
+        owner_user_id=playbook.user_id,
+        viewer_user_id=viewer_user_id,
+        viewer_is_admin=viewer_is_admin,
+        visibility=playbook.visibility,
+    )
+
+
+def _owns(playbook: Playbook, *, actor_user_id: int | None, actor_is_admin: bool) -> bool:
+    return actor_is_admin or (
+        playbook.source != "preset"
+        and playbook.user_id is not None
+        and playbook.user_id == actor_user_id
+    )
 
 
 class GetPlaybook:
@@ -93,20 +146,28 @@ class GetPlaybook:
         self._repository = repository
 
     async def execute(
-        self, key: str, *, viewer_agent_id: int | None = None, viewer_is_admin: bool = False
+        self,
+        key: str,
+        *,
+        viewer_user_id: int | None = None,
+        viewer_is_admin: bool = False,
     ) -> ToolResult:
         playbook = await self._repository.get(validate_playbook_key(key))
         # 他人的私有打法按「不存在」处理：404 不泄露 key 是否存在（docs/security.md）。
-        if playbook is None or not is_visible(
-            source=playbook.source,
-            owner_agent_id=playbook.agent_id,
-            viewer_agent_id=viewer_agent_id,
-            viewer_is_admin=viewer_is_admin,
-            shared=playbook.shared,
+        if playbook is None or not _visible(
+            playbook, viewer_user_id=viewer_user_id, viewer_is_admin=viewer_is_admin
         ):
             raise PlaybookNotFound(f"打法 {key} 不存在", detail={"key": key})
         return ok(
-            {"playbook": playbook.to_payload()}, evidence=EVIDENCE, as_of=datetime.now(UTC)
+            {
+                "playbook": playbook_payload(
+                    playbook,
+                    viewer_user_id=viewer_user_id,
+                    viewer_is_admin=viewer_is_admin,
+                )
+            },
+            evidence=EVIDENCE,
+            as_of=datetime.now(UTC),
         )
 
 
@@ -123,6 +184,8 @@ class CreatePlaybook:
         description: Any = None,
         source: Any = "user",
         agent_id: int | None = None,
+        user_id: int | None = None,
+        visibility: Any = "private",
         status: Any = "active",
     ) -> ToolResult:
         checked_key = validate_playbook_key(key)
@@ -131,6 +194,9 @@ class CreatePlaybook:
             source, PLAYBOOK_SOURCES, code="strategy.playbook.invalid_source"
         )
         checked_status = validate_status(status, code="strategy.playbook.invalid_status")
+        checked_visibility = validate_visibility(
+            visibility, code="strategy.playbook.invalid_visibility"
+        )
         if checked_source == "agent" and agent_id is None:
             raise InvalidArgument(
                 "source=agent 时无法解析到调用者的 agent_id",
@@ -148,11 +214,18 @@ class CreatePlaybook:
                 source=checked_source,
                 version=1,
                 agent_id=agent_id if checked_source == "agent" else None,
+                user_id=user_id,
+                visibility=checked_visibility,
+                shared=checked_visibility == "public",
                 status=checked_status,
             )
         )
         return ok(
-            {"playbook": playbook.to_payload()},
+            {
+                "playbook": playbook_payload(
+                    playbook, viewer_user_id=user_id, viewer_is_admin=False
+                )
+            },
             evidence=EVIDENCE,
             as_of=datetime.now(UTC),
         )
@@ -170,20 +243,21 @@ class UpdatePlaybook:
         description: Any = None,
         name: Any = None,
         status: Any = None,
+        visibility: Any = None,
         actor_is_admin: bool = False,
-        actor_agent_id: int | None = None,
+        actor_user_id: int | None = None,
     ) -> ToolResult:
         checked_key = validate_playbook_key(key)
         existing = await self._repository.get(checked_key)
-        if existing is None:
-            raise PlaybookNotFound(f"打法 {key} 不存在", detail={"key": checked_key})
-        # 预设/用户打法是公共基线，只有管理员能改；agent 生成的打法只有生成者本人能改。
-        # 注意这里比「可见」更严：能看见 user 打法不等于能改它。
-        if not actor_is_admin and not (
-            existing.source == "agent" and existing.agent_id == actor_agent_id
+        if existing is None or not _visible(
+            existing, viewer_user_id=actor_user_id, viewer_is_admin=actor_is_admin
         ):
+            raise PlaybookNotFound(f"打法 {key} 不存在", detail={"key": checked_key})
+        # 预设打法是公共基线，只有管理员能改；其余只有归属用户（同一用户名下任意 agent）能改。
+        # 注意这里比「可见」更严：能看见公开打法不等于能改它。
+        if not _owns(existing, actor_user_id=actor_user_id, actor_is_admin=actor_is_admin):
             raise Forbidden(
-                "只能修改自己生成的打法（预设/他人的打法只有管理员能改）",
+                "只能修改自己的打法（预设/他人的打法只读）",
                 detail={"key": existing.key, "source": existing.source},
             )
         checked_template = validate_template(template) if template is not None else None
@@ -197,22 +271,34 @@ class UpdatePlaybook:
             if status is not None
             else None
         )
+        checked_visibility = (
+            validate_visibility(visibility, code="strategy.playbook.invalid_visibility")
+            if visibility is not None
+            else None
+        )
         update_fields: dict[str, Any] = {
             "template": checked_template,
             "description": _clean_description(description) if description is not None else None,
             "name": checked_name,
             "status": checked_status,
+            "visibility": checked_visibility,
         }
         playbook = await self._repository.update(checked_key, **update_fields)
         return ok(
-            {"playbook": playbook.to_payload()},
+            {
+                "playbook": playbook_payload(
+                    playbook,
+                    viewer_user_id=actor_user_id,
+                    viewer_is_admin=actor_is_admin,
+                )
+            },
             evidence=EVIDENCE,
             as_of=datetime.now(UTC),
         )
 
 
 class DeletePlaybook:
-    """删打法：预设不可删（409，只能改）；用户打法只有管理员能删，agent 打法只有生成者本人能删。"""
+    """删打法：预设不可删（409，只能改）；其余只有归属用户或管理员能删。"""
 
     def __init__(self, repository: PlaybookRepositoryPort) -> None:
         self._repository = repository
@@ -222,11 +308,14 @@ class DeletePlaybook:
         key: str,
         *,
         actor_is_admin: bool = False,
-        actor_agent_id: int | None = None,
+        actor_user_id: int | None = None,
     ) -> ToolResult:
         checked_key = validate_playbook_key(key)
         existing = await self._repository.get(checked_key)
-        if existing is None:
+        # 他人的私有打法按「不存在」处理（404 不泄露存在性）；预设存在但不可删（409）。
+        if existing is None or not _visible(
+            existing, viewer_user_id=actor_user_id, viewer_is_admin=actor_is_admin
+        ):
             raise PlaybookNotFound(f"打法 {key} 不存在", detail={"key": checked_key})
         # 预设是公共基线：即使管理员也不允许删，避免引用它的角色/账户失去执行规则。
         if existing.source == "preset":
@@ -234,11 +323,9 @@ class DeletePlaybook:
                 f"预设打法 {checked_key} 不允许删除；不用了就把 status 改成 draft",
                 detail={"key": existing.key, "source": existing.source},
             )
-        if not actor_is_admin and not (
-            existing.source == "agent" and existing.agent_id == actor_agent_id
-        ):
+        if not _owns(existing, actor_user_id=actor_user_id, actor_is_admin=actor_is_admin):
             raise Forbidden(
-                "只能删除自己生成的打法（预设/他人的打法只有管理员能删）",
+                "只能删除自己的打法（预设/他人的打法只读）",
                 detail={"key": existing.key, "source": existing.source},
             )
         await self._repository.delete(checked_key)
@@ -250,9 +337,11 @@ class DeletePlaybook:
 
 
 class SetPlaybookShared:
-    """分享/撤回自己的打法：只放宽「可见」，不放宽「可改」。
+    """旧分享开关的兼容入口：本质上就是切换 `visibility` public/private。
 
-    预设/用户打法本来就公共，分享对它们没有意义，统一 422 `strategy.share.not_private`。
+    - 公开：其他登录用户可见、可选，但只有归属用户能改/删；
+    - 私有：只有归属用户可见。
+    预设打法本来就公共，分享对它们没有意义，统一按 422 `strategy.share.not_private`。
     """
 
     def __init__(self, repository: PlaybookRepositoryPort) -> None:
@@ -263,36 +352,40 @@ class SetPlaybookShared:
         key: str,
         *,
         shared: bool,
-        actor_agent_id: int | None = None,
+        actor_user_id: int | None = None,
         actor_is_admin: bool = False,
     ) -> ToolResult:
         checked_key = validate_playbook_key(key)
         existing = await self._repository.get(checked_key)
-        if existing is None or not is_visible(
-            source=existing.source,
-            owner_agent_id=existing.agent_id,
-            viewer_agent_id=actor_agent_id,
-            viewer_is_admin=actor_is_admin,
-            shared=existing.shared,
+        # 他人的私有打法按「不存在」处理，跟 GetPlaybook/DeletePlaybook 一个口径。
+        if existing is None or not _visible(
+            existing, viewer_user_id=actor_user_id, viewer_is_admin=actor_is_admin
         ):
             raise PlaybookNotFound(f"打法 {key} 不存在", detail={"key": checked_key})
-        if existing.source != "agent":
+        if existing.source == "preset":
             raise InvalidArgument(
-                f"打法 {existing.key} 是 {existing.source} 来源，本来就对所有人可见，无需分享",
+                f"打法 {existing.key} 是预设打法，本来就对所有人可见，无需分享",
                 code="strategy.share.not_private",
                 detail={"key": existing.key, "source": existing.source},
             )
-        if not actor_is_admin and existing.agent_id != actor_agent_id:
+        if not _owns(existing, actor_user_id=actor_user_id, actor_is_admin=actor_is_admin):
             raise Forbidden(
-                "只能分享自己生成的打法（别人分享出来的打法你只能看）",
+                "只能分享自己的打法（别人分享出来的打法你只能看）",
                 detail={"key": existing.key, "source": existing.source},
             )
-        changed = existing.shared != shared
+        changed = (existing.visibility == "public") != shared
         playbook = (
             await self._repository.set_shared(existing.key, shared) if changed else existing
         )
         return ok(
-            {"playbook": playbook.to_payload(), "changed": changed},
+            {
+                "playbook": playbook_payload(
+                    playbook,
+                    viewer_user_id=actor_user_id,
+                    viewer_is_admin=actor_is_admin,
+                ),
+                "changed": changed,
+            },
             evidence=EVIDENCE,
             as_of=datetime.now(UTC),
         )
@@ -314,4 +407,5 @@ __all__ = [
     "PlaybookRepositoryPort",
     "SetPlaybookShared",
     "UpdatePlaybook",
+    "playbook_payload",
 ]

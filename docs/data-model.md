@@ -1208,9 +1208,9 @@ INDEX ix_candidates_date_role  (trade_date, role)
 
 > Role 与 Playbook 是**模板/授权对象**，不是运行态：agent 选中后被复制进自己的 mandate / plan（接线在后续切片，`agent.role` / `agent.playbook_id` 暂未改）。语义见 `docs/agent-cycle-and-arena.md` §二。
 >
-> **可见性/所有权**：`source=preset/user` 是公共条目，所有人可读；`source=agent` 是创建者私有的——列表只返回公开条目 + 调用者自己的私有条目 + 别人 `shared=true` 分享出来的条目，读/改/删他人的私有条目一律 404（不泄露存在性，`admin` 例外）。归属 `agent_id` 一律由 apikey 解析，不接受请求体自报。
+> **可见性/所有权（角色与打法同一套口径）**：`user_id` 记创建者用户（迁移 `20261123_role_owner` / `20261124_playbook_owner` 从 `agent.owner_user_id` 反推）。列表返回「自己创建的全部 + 他人 `visibility='public'` + 预设」，每条带 `can_edit`；`private` 只有本人（同一用户名下所有 agent 共用）能看到，读/改/删他人的私有条目一律 404（不泄露存在性），他人公开条目只读（改/删 403），预设只读且不可删（409）。`admin` 例外。归属 `user_id` 一律由 apikey / JWT 解析，不接受请求体自报。
 >
-> **`shared` 只放宽可见，不放宽可改**：作者把自己的条目分享出去后，别人能看能选用，改/删仍然只有作者（或 admin）能做。「只查看不修改用户私有的角色和打法」是 owner 的硬要求，分享不破这条。
+> **`shared` 只放宽可见，不放宽可改**：兼容字段，与 `visibility` 同步（`public` ⇔ `shared=true`）。作者公开后别人能看能选用，改/删仍然只有作者（或 admin）能做。「只查看不修改用户私有的角色和打法」是 owner 的硬要求，公开不破这条。
 
 ### playbook（打法模板，数据非代码）
 ```
@@ -1221,14 +1221,19 @@ version         int NOT NULL DEFAULT 1   -- 改 template 即 +1
 template        jsonb NOT NULL    -- mode/entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit/notes
 description     text              -- 一句话说明
 source          text NOT NULL     -- preset / user / agent
-agent_id        bigint NULL       -- source=agent 时记生成者（无 FK，身份域不反向依赖）
+agent_id        bigint NULL       -- 来源标记：哪个 agent 建的（无 FK，不再决定归属）
+user_id         bigint NULL       -- 创建者用户 user_account.id；NULL=预设或历史公共行（source=user）
+visibility      text NOT NULL DEFAULT 'private'  -- private 只有创建者可见 / public 他人只读可选
 status          text NOT NULL DEFAULT 'active'  -- active 启用 / draft 草稿
-shared          boolean NOT NULL DEFAULT false   -- 作者主动分享：别人可见可选用，但仍只有作者能改
+shared          boolean NOT NULL DEFAULT false   -- 兼容列，与 visibility 同步（public ⇔ true）
 created_at      timestamptz NOT NULL DEFAULT now()
 updated_at      timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_playbook_key (key)
 INDEX ix_playbook_status_source (status, source)
+INDEX ix_playbook_user (user_id)
 ```
+
+> **回填与 NULL 判定**（迁移 `20261124_playbook_owner`）：`agent_id` 能对上 `agent.owner_user_id` 的行回填 `user_id`；对不上的 agent 行保持 `user_id=NULL` 且维持 `private`（仅管理员可见，不放大可见性，与角色迁移同口径）；`source=preset` 与历史 `source=user` 行 `user_id=NULL` = 公共基线，靠 `source` 规则对所有人可见；`shared=true` 的历史行迁移成 `visibility='public'`。
 
 ### role（授权对象模板，供用户选 / 自定义）
 ```
@@ -1241,14 +1246,17 @@ tags              jsonb NOT NULL DEFAULT '[]'  -- 展示用分类标签（游资
 style             text            -- 风格一句话
 horizon           text            -- 时间视野（1d/5d/20d）
 brief             jsonb NULL      -- 5 区块长文本说明：persona/buy_logic/sell_logic/risk_discipline/notes（只属于角色）
-source            text NOT NULL   -- preset / user / agent（agent=创建者私有）
-agent_id          bigint NULL     -- source=agent 时记创建者（无 FK）；私有归属与改删权限都看它
+source            text NOT NULL   -- preset / user / agent（agent=某个 agent 建的）
+agent_id          bigint NULL     -- 来源标记（无 FK），不再决定归属
+user_id           bigint NULL     -- 创建者用户；改删权限看它（NULL=预设或历史公共行）
+visibility        text NOT NULL DEFAULT 'private'  -- private 只有创建者可见 / public 他人只读可选
 status            text NOT NULL DEFAULT 'active'  -- active 启用 / draft 草稿
-shared            boolean NOT NULL DEFAULT false  -- 作者主动分享：别人可见可选用，但仍只有作者能改
+shared            boolean NOT NULL DEFAULT false  -- 兼容列，与 visibility 同步（public ⇔ true）
 created_at / updated_at timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_role_name (name)
 INDEX ix_role_status_source (status, source)
 INDEX ix_role_agent (agent_id)
+INDEX ix_role_user (user_id)
 ```
 
 > `mandate` 校验复用 `identity.domain.models.Mandate`（比例 (0,1]、trades≥0），错误码 `strategy.role.invalid_mandate`；不建第二套区间。预设种子在 `backend/app/strategy/infrastructure/seed.py`，迁移与启动都用 `ON CONFLICT DO NOTHING` 幂等写入。

@@ -7,12 +7,13 @@
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { StatusToggle } from "@/components/strategy/role-form";
+import { StatusToggle, VisibilityToggle } from "@/components/strategy/role-form";
 import { Picker } from "@/components/strategy/picker";
 import type {
   StrategyPlaybook,
   StrategyPlaybookCreateBody,
   StrategyStatus,
+  StrategyVisibility,
 } from "@/lib/strategy-types";
 
 /** 后端 `PLAYBOOK_KEY_RE`：小写字母开头的字母/数字/下划线，2–64 字符。 */
@@ -48,6 +49,8 @@ export interface PlaybookForm {
   key: string;
   name: string;
   description: string;
+  /** 可见性：私有只有自己（同一用户名下 agent 共用）能看到，公开其他登录用户只读可选。 */
+  visibility: StrategyVisibility;
   status: StrategyStatus;
   mode: string;
   entry: string;
@@ -67,6 +70,7 @@ export const EMPTY_PLAYBOOK_FORM: PlaybookForm = {
   key: "",
   name: "",
   description: "",
+  visibility: "private",
   status: "active",
   mode: "daban",
   entry: "",
@@ -106,6 +110,7 @@ export function playbookToForm(playbook: StrategyPlaybook): PlaybookForm {
     key: playbook.key,
     name: playbook.name,
     description: playbook.description ?? "",
+    visibility: playbook.visibility,
     status: playbook.status,
     mode: text(template.mode) || "daban",
     entry: text(template.entry),
@@ -137,7 +142,10 @@ export function draftToPlaybookForm(draft: {
     description: draft.description ?? null,
     source: "user",
     agent_id: null,
+    user_id: null,
     shared: false,
+    visibility: "private",
+    can_edit: true,
     status: draft.status ?? "active",
     template: draft.template,
     created_at: null,
@@ -184,10 +192,9 @@ export function buildPlaybookTemplate(
   return template;
 }
 
-/** 表单 → 新建请求体；agentId 用于用户 JWT 的归属校验。 */
+/** 表单 → 新建请求体（归属由后端按凭证落 user_id，前端不传）。 */
 export function buildPlaybookBody(
   form: PlaybookForm,
-  agentId?: number | null,
 ): StrategyPlaybookCreateBody | string {
   const key = form.key.trim();
   if (!PLAYBOOK_KEY_RE.test(key)) {
@@ -202,8 +209,8 @@ export function buildPlaybookBody(
     name,
     template,
     description: form.description.trim() || null,
+    visibility: form.visibility,
     status: form.status,
-    ...(agentId != null ? { agent_id: agentId } : {}),
   };
 }
 
@@ -374,12 +381,23 @@ export function PlaybookFields({
           }
         />
       </div>
-      <div className="space-y-1.5">
-        <Label>状态</Label>
-        <StatusToggle
-          value={form.status}
-          onChange={(status) => setForm((current) => ({ ...current, status }))}
-        />
+      <div className="flex flex-wrap items-center gap-6">
+        <div className="space-y-1.5">
+          <Label>可见性</Label>
+          <VisibilityToggle
+            value={form.visibility}
+            onChange={(visibility) =>
+              setForm((current) => ({ ...current, visibility }))
+            }
+          />
+        </div>
+        <div className="space-y-1.5">
+          <Label>状态</Label>
+          <StatusToggle
+            value={form.status}
+            onChange={(status) => setForm((current) => ({ ...current, status }))}
+          />
+        </div>
       </div>
     </>
   );

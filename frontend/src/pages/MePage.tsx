@@ -317,7 +317,7 @@ export function MePage() {
             {
               label: "我建的",
               value: String(
-                playbookItems.filter((item) => item.source === "agent").length,
+                playbookItems.filter((item) => item.can_edit).length,
               ),
             },
           ]}

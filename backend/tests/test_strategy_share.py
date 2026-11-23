@@ -40,7 +40,17 @@ def _private_role(**overrides: Any) -> Any:
 
 
 def _private_playbook(**overrides: Any) -> Any:
-    return _preset_playbook(key="agent_mine", source="agent", agent_id=AUTHOR, **overrides)
+    """用户私有的 agent 来源打法：归属 AUTHOR，shared 与 visibility 同步。"""
+    shared = bool(overrides.pop("shared", False))
+    return _preset_playbook(
+        key="agent_mine",
+        source="agent",
+        agent_id=AUTHOR,
+        user_id=AUTHOR,
+        visibility="public" if shared else "private",
+        shared=shared,
+        **overrides,
+    )
 
 
 # ------------------------------------------------------------------ Role
@@ -131,41 +141,41 @@ async def test_sharing_preset_role_is_422() -> None:
 async def test_private_playbook_invisible_to_others() -> None:
     repo = FakePlaybookRepository([_private_playbook()])
     with pytest.raises(NotFound):
-        await GetPlaybook(repo).execute("agent_mine", viewer_agent_id=OTHER)
-    listed = await ListPlaybooks(repo).execute(viewer_agent_id=OTHER)
+        await GetPlaybook(repo).execute("agent_mine", viewer_user_id=OTHER)
+    listed = await ListPlaybooks(repo).execute(viewer_user_id=OTHER)
     assert listed.fact["count"] == 0
 
 
 async def test_shared_playbook_visible_and_still_read_only() -> None:
     repo = FakePlaybookRepository([_private_playbook()])
-    shared = await SetPlaybookShared(repo).execute("agent_mine", shared=True, actor_agent_id=AUTHOR)
+    shared = await SetPlaybookShared(repo).execute("agent_mine", shared=True, actor_user_id=AUTHOR)
     assert shared.fact["changed"] is True
     assert shared.fact["playbook"]["shared"] is True
 
-    detail = await GetPlaybook(repo).execute("agent_mine", viewer_agent_id=OTHER)
+    detail = await GetPlaybook(repo).execute("agent_mine", viewer_user_id=OTHER)
     assert detail.fact["playbook"]["template"]["mode"] == "daban"
-    listed = await ListPlaybooks(repo).execute(viewer_agent_id=OTHER)
+    listed = await ListPlaybooks(repo).execute(viewer_user_id=OTHER)
     assert [item["key"] for item in listed.fact["items"]] == ["agent_mine"]
 
     # 可见 ≠ 可改：别人的分享条目改不了
     with pytest.raises(Forbidden):
         await UpdatePlaybook(repo).execute(
-            "agent_mine", description="我改一下", actor_agent_id=OTHER
+            "agent_mine", description="我改一下", actor_user_id=OTHER
         )
     with pytest.raises(Forbidden):
-        await SetPlaybookShared(repo).execute("agent_mine", shared=False, actor_agent_id=OTHER)
+        await SetPlaybookShared(repo).execute("agent_mine", shared=False, actor_user_id=OTHER)
 
 
 async def test_sharing_preset_playbook_is_422() -> None:
     repo = FakePlaybookRepository([_preset_playbook()])
     with pytest.raises(InvalidArgument) as exc:
-        await SetPlaybookShared(repo).execute("daban", shared=True, actor_agent_id=AUTHOR)
+        await SetPlaybookShared(repo).execute("daban", shared=True, actor_user_id=AUTHOR)
     assert exc.value.code == "strategy.share.not_private"
 
 
 async def test_playbook_share_idempotent() -> None:
     repo = FakePlaybookRepository([_private_playbook(shared=True)])
-    result = await SetPlaybookShared(repo).execute("agent_mine", shared=True, actor_agent_id=AUTHOR)
+    result = await SetPlaybookShared(repo).execute("agent_mine", shared=True, actor_user_id=AUTHOR)
     assert result.fact["changed"] is False
 
 

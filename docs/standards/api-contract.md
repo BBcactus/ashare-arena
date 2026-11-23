@@ -327,8 +327,11 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `allowed_playbooks` | `allowed_playbooks` | `string[]` | playbook key 列表 |
 | `forbidden` | `forbidden` | `string[]` | 禁止项 |
 | `style` / `horizon` | 同名 | `string \| null` | — |
-| `shared` | `shared` | `boolean` | 是否共享给他人 |
-| `source` | `source` | `string` | `preset`/`user`/`agent` |
+| `shared` | `shared` | `boolean` | 兼容列，与 `visibility` 同步（`public` ⇔ `true`） |
+| `source` | `source` | `string` | `preset`/`user`/`agent`（来源标记，不决定归属） |
+| `user_id` | `user_id` | `number \| null` | 创建者用户；NULL=预设或历史公共行 |
+| `visibility` | `visibility` | `"private" \| "public"` | 默认 private |
+| — | `can_edit` | `boolean` | 后端按 `user_id` 算好，前端不自己猜归属 |
 
 ### 3.10 playbook
 
@@ -336,7 +339,10 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 |---|---|---|---|
 | `key` | `key` | `string` | **字符串主键**，路径参数用它 |
 | `version` | `version` | `number` | 打法版本 |
-| `template` | `template` | `Record<string, unknown>` | JSONB |
+| `template` | `template` | `Record<string, unknown>` | JSONB；列表项不带它，详情才带 |
+| `user_id` | `user_id` | `number \| null` | 创建者用户；NULL=预设或历史公共行 |
+| `visibility` | `visibility` | `"private" \| "public"` | 默认 private |
+| — | `can_edit` | `boolean` | 与角色同口径 |
 
 ### 3.11 candidate（`candidates`）
 

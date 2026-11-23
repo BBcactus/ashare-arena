@@ -39,8 +39,9 @@ PLAYBOOK_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 
 PLAYBOOK_SOURCES = frozenset({"preset", "user", "agent"})
 ROLE_SOURCES = frozenset({"preset", "user", "agent"})
-#: 角色可见性：私有只对创建者可见，公开对所有登录用户可见（只读可选）。
-ROLE_VISIBILITIES = frozenset({"private", "public"})
+#: 用户私有资源（role / playbook）的可见性：私有只对归属用户可见，
+#: 公开对所有登录用户可见（只读可选）。两种资源同一套口径，不分叉。
+VISIBILITIES = frozenset({"private", "public"})
 STATUSES = frozenset({"active", "draft"})
 
 #: mandate 字段口径与 `app.identity.domain.models.Mandate` 一致，不写第二套区间。
@@ -375,7 +376,14 @@ def _optional_text(value: Any, *, label: str, max_length: int = 200) -> str | No
     return text or None
 
 
-def is_role_visible(
+def validate_visibility(value: Any, *, code: str) -> str:
+    """可见性：只能是 private / public（role 与 playbook 同一错误码口径）。"""
+    if value not in VISIBILITIES:
+        raise InvalidArgument("visibility 只能是 private / public", code=code)
+    return str(value)
+
+
+def is_visible_to_user(
     *,
     source: str,
     owner_user_id: int | None,
@@ -383,10 +391,12 @@ def is_role_visible(
     viewer_is_admin: bool = False,
     visibility: str = "private",
 ) -> bool:
-    """角色可见性：用户私有资源，`visibility=public` 才给其他登录用户看。
+    """用户私有资源（role / playbook）的可见性：`visibility=public` 才给其他登录用户看。
 
-    预设角色是公共基线；`source=user` 且 `user_id` 为空的历史行沿用旧口径
-    （公共基线），避免升级后已有角色从列表里消失。
+    预设条目是公共基线；`source=user` 且 `user_id` 为空的历史行沿用旧口径
+    （公共基线），避免升级后已有角色/打法从列表里消失。
+
+    **可见 ≠ 可改**：改/删仍只认归属用户或管理员（见 `_owns`，application 层）。
     """
     if viewer_is_admin:
         return True
@@ -399,35 +409,12 @@ def is_role_visible(
     return owner_user_id is not None and owner_user_id == viewer_user_id
 
 
-def is_visible(
-    *,
-    source: str,
-    owner_agent_id: int | None,
-    viewer_agent_id: int | None,
-    viewer_is_admin: bool = False,
-    shared: bool = False,
-) -> bool:
-    """`source=agent` 的 Role/Playbook 默认**私有**，作者可主动 `shared` 给所有人看。
-
-    `preset` / `user` 是公共基线（owner 制定、所有人可选），不因调用者变化。
-    **分享只放宽「可见」，不放宽「可改」**：改动/删除仍只认作者本人或管理员，
-    所以「别人分享出来的条目」是只读的（见 `UpdateRole` / `DeleteRole`）。
-    """
-    if viewer_is_admin:
-        return True
-    if source != "agent":
-        return True
-    if shared:
-        return True
-    return owner_agent_id is not None and owner_agent_id == viewer_agent_id
-
-
 # ------------------------------------------------------------------ 实体
 
 
 @dataclass(frozen=True, slots=True)
 class Playbook:
-    """一套打法模板。`source=agent` 时 `agent_id` 记生成者。
+    """一套打法模板。`source=agent` 时 `agent_id` 记生成者，归属看 `user_id`。
 
     自定义规则写在 `template`（声明式 JSON）里，不新增表/列；内置 9 种与用户
     新建的打法共用同一结构（mode / entry / entry_window / sizing_pct /
@@ -441,8 +428,12 @@ class Playbook:
     description: str | None = None
     version: int = 1
     agent_id: int | None = None
+    #: 归属用户：打法与角色一样是用户私有资源，同一用户名下所有 agent 都能选用。
+    user_id: int | None = None
+    #: 可见性 private（默认，仅归属用户）/ public（其他登录用户只读可选）。
+    visibility: str = "private"
     status: str = "active"
-    #: 作者主动分享：`source=agent` 的条目对所有人可见（但只有作者能改）。
+    #: 旧分享开关，保留与 visibility 同步（public ⇔ shared=True），供旧接口兼容。
     shared: bool = False
     id: int | None = None
     created_at: datetime | None = None
@@ -458,8 +449,10 @@ class Playbook:
             "source": self.source,
             "shared": self.shared,
             "status": self.status,
-            # 列表也要能判断「是不是我自己建的」：分享出去的行 source 仍是 agent。
+            # 列表也要能判断「是不是我自己建的」：来源 agent 与归属用户都返回。
             "agent_id": self.agent_id,
+            "user_id": self.user_id,
+            "visibility": self.visibility,
         }
 
     def to_payload(self) -> dict[str, Any]:
@@ -546,11 +539,9 @@ def build_role(
     code = "strategy.role.invalid_name"
     checked_name = validate_name(name, code=code, label="role name")
     checked_source = validate_source(source, ROLE_SOURCES, code="strategy.role.invalid_source")
-    if visibility not in ROLE_VISIBILITIES:
-        raise InvalidArgument(
-            "visibility 只能是 private / public",
-            code="strategy.role.invalid_visibility",
-        )
+    checked_visibility = validate_visibility(
+        visibility, code="strategy.role.invalid_visibility"
+    )
     checked_status = validate_status(status, code="strategy.role.invalid_status")
     playbooks, warnings = check_allowed_playbooks(allowed_playbooks)
     checked_tags, tag_warnings = validate_tags(tags)
@@ -567,8 +558,8 @@ def build_role(
             source=checked_source,
             agent_id=agent_id if checked_source == "agent" else None,
             user_id=user_id,
-            visibility=visibility,
-            shared=visibility == "public",
+            visibility=checked_visibility,
+            shared=checked_visibility == "public",
             status=checked_status,
             id=role_id,
         ),
@@ -586,16 +577,15 @@ __all__ = [
     "PLAYBOOK_SOURCES",
     "PRESET_PLAYBOOK_KEYS",
     "ROLE_SOURCES",
-    "ROLE_VISIBILITIES",
     "STATUSES",
     "TAG_MAX_LENGTH",
     "TEMPLATE_REQUIRED_KEYS",
+    "VISIBILITIES",
     "Playbook",
     "Role",
     "build_role",
     "check_allowed_playbooks",
-    "is_role_visible",
-    "is_visible",
+    "is_visible_to_user",
     "normalize_mandate",
     "resolve_mandate_defaults",
     "validate_brief",
@@ -606,4 +596,5 @@ __all__ = [
     "validate_status",
     "validate_tags",
     "validate_template",
+    "validate_visibility",
 ]

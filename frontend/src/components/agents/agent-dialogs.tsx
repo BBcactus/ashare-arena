@@ -244,7 +244,6 @@ export function EditAgentDialog({
       <PlaybookCreateDialog
         open={playbookCreateOpen}
         onOpenChange={setPlaybookCreateOpen}
-        agentId={agent.agent_id}
         onCreated={async (created) => {
           await playbooks.refetch();
           setPlaybookId(String(created.id));

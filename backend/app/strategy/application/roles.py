@@ -22,7 +22,7 @@ from app.strategy.domain.models import (
     ROLE_SOURCES,
     Role,
     build_role,
-    is_role_visible,
+    is_visible_to_user,
     resolve_mandate_defaults,
     validate_source,
     validate_status,
@@ -117,7 +117,7 @@ class ListRoles:
 def _visible(
     role: Role, *, viewer_user_id: int | None, viewer_is_admin: bool
 ) -> bool:
-    return is_role_visible(
+    return is_visible_to_user(
         source=role.source,
         owner_user_id=role.user_id,
         viewer_user_id=viewer_user_id,

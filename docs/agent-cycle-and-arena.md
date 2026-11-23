@@ -114,11 +114,12 @@ memory_namespace: agent_001
 
 声明式模板，8 个打法 + 1 个轮动：`daban`(打板) / `jieli`(接力) / `erjin3`(二进三) / `shouyin`(首阴低吸) / `shouban`(首板) / `ma5_pullback`(5日线回踩) / `trend_follow`(趋势跟随) / `low_absorb`(低吸) / `sector_rotate`(板块轮动)。新增打法 = 新增一个数据模板，不改代码。
 
-**谁的角色、谁的打法、能不能分享**（2026-11-23）：
+**谁的角色、谁的打法、能不能分享**（2026-11-23 起，角色与打法同一套口径）：
 
-- `source=preset/user` 是公共模板（平台种子 / 用户早期建的公共条目），所有人可读可选用；
-- `source=agent` 是**创建者私有**：`agent_id` 由 apikey / `X-Arena-Agent` 解析，不接受请求体自报。列表只给「公开 + 自己的」，读/改/删他人的私有条目一律 404/403（不泄露名字）；
-- 作者可以 `role_share` / `playbook_share` 把自己的条目**分享**出去：`shared=true` 后所有人可见可选用，但**仍然只有作者能改能删**——分享只放宽「可见」，不放宽「可改」。
+- 归属是**用户**：`user_id` 由 apikey / JWT 解析，同一个用户名下所有 agent 共用，换用户登录看不到；`agent_id` 降级为来源标记（哪个 agent 建的），不再决定归属；
+- `source=preset/user` 且 `user_id=NULL` 是公共基线（平台种子 / 历史公共条目），所有人可读可选用；
+- `visibility` 默认 `private`：列表只给「自己全部 + 他人 public + 预设」，每项带 `can_edit`；他人 private 按不存在处理（404），他人 public 只读（改/删 403），预设不可删（409）；
+- `role_share` / `playbook_share` 是 `visibility` 的兼容开关（`public` ⇔ `shared=true`）：公开后其他登录用户可见可选用，但**仍然只有创建者能改能删**——公开只放宽「可见」，不放宽「可改」。
 
 ### Plan（一等公民交易计划）
 

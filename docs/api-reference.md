@@ -380,18 +380,22 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/strategy/roles` | 角色列表：公开条目 + 自己 agent 的私有条目 + 别人分享的条目（`status` / `source` 可筛） |
+角色与打法**同一套口径**：归当前用户私有（`user_id`；同一用户名下所有 agent 共用，换用户看不到），`visibility=private|public` 默认私有。列表返回「自己全部 + 他人 public + 预设」，每项带 `can_edit`；他人 public 只读（改/删 403），他人 private 按不存在处理（404）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/strategy/roles` | 角色列表（`status` / `source` 可筛），每项含 `user_id` / `visibility` / `can_edit` |
 | GET | `/strategy/roles/{name}` | 角色详情；看不到的私有角色 404（不泄露名字） |
-| POST | `/strategy/roles` | 建角色：归属取当前 agent（`X-Arena-Agent`／apikey），**请求体传 `source` / `agent_id` 会被忽略或写入报错** |
-| PUT | `/strategy/roles/{name}` | 改自己的角色（改名 / mandate / brief / 状态）；预设与他人条目 403 |
-| DELETE | `/strategy/roles/{name}` | 删自己的角色；预设 409、他人私有 404 |
-| PUT | `/strategy/roles/{name}/share` | 分享开关 body `{shared: bool}`；幂等返回 `changed`；预设条目 422 `strategy.share.not_private` |
-| GET | `/strategy/playbooks` | 打法列表（同上可见性口径） |
+| POST | `/strategy/roles` | 建角色：归属取当前凭证（用户 JWT 或 apikey 的 owner）落 `user_id`；body 带 `visibility`（默认 `private`）。**请求体传 `source` / `agent_id` 会被忽略或写入报错** |
+| PUT | `/strategy/roles/{name}` | 改自己的角色（改名 / mandate / brief / visibility / 状态）；预设与他人条目 403 |
+| DELETE | `/strategy/roles/{name}` | 删自己的角色；预设 409、他人私有 404、他人 public 403 |
+| PUT | `/strategy/roles/{name}/share` | 兼容开关 body `{shared: bool}`（等价 `visibility`）；幂等返回 `changed`；预设条目 422 `strategy.share.not_private` |
+| GET | `/strategy/playbooks` | 打法列表（同上可见性口径），每项含 `user_id` / `visibility` / `can_edit`，不含 `template` |
 | GET | `/strategy/playbooks/{key}` | 打法全量（含 `template`） |
-| POST | `/strategy/playbooks` | 建打法；`key` 小写字母开头、`[a-z0-9_]` 2–64 |
-| PUT | `/strategy/playbooks/{key}` | 改自己的打法，`version` +1；预设与他人条目 403 |
+| POST | `/strategy/playbooks` | 建打法：`key` 小写字母开头、`[a-z0-9_]` 2–64；body 带 `visibility`（默认 `private`）。**不再要求先有自己名下的 agent**——纯用户 JWT 也能建，归属落 `user_id` |
+| PUT | `/strategy/playbooks/{key}` | 改自己的打法（`template` / `description` / `name` / `visibility` / `status`），`version` +1；预设与他人条目 403 |
 | DELETE | `/strategy/playbooks/{key}` | 删自己的打法；预设 409 `playbook.preset_protected` |
-| PUT | `/strategy/playbooks/{key}/share` | 分享开关，口径同角色 |
+| PUT | `/strategy/playbooks/{key}/share` | 兼容开关，口径同角色 |
 
 ## 与 MCP 工具的关系
 

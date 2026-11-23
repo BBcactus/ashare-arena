@@ -31,6 +31,8 @@ def _to_playbook(row: PlaybookRow) -> Playbook:
         description=row.description,
         source=row.source,
         agent_id=row.agent_id,
+        user_id=row.user_id,
+        visibility=row.visibility,
         status=row.status,
         shared=bool(row.shared),
         created_at=row.created_at,
@@ -69,7 +71,7 @@ class SqlPlaybookRepository:
         *,
         status: str | None = None,
         source: str | None = None,
-        visible_to_agent_id: int | None = None,
+        visible_to_user_id: int | None = None,
         include_private: bool = False,
     ) -> list[Playbook]:
         stmt = select(PlaybookRow).order_by(PlaybookRow.id)
@@ -78,15 +80,17 @@ class SqlPlaybookRepository:
         if source is not None:
             stmt = stmt.where(PlaybookRow.source == source)
         if not include_private:
-            # 公开条目 + 作者主动分享的条目 + 调用者自己生成的私有条目；
-            # 未识别调用者时只剩公开与已分享的条目。
-            stmt = stmt.where(
-                or_(
-                    PlaybookRow.source != "agent",
-                    PlaybookRow.shared.is_(True),
-                    PlaybookRow.agent_id == visible_to_agent_id,
-                )
-            )
+            # 预设 + 公开 + 归属当前用户的私有；历史 user 行（user_id 为空）沿用公共基线，
+            # 旧 shared 行也保底可见，避免升级后已有打法消失。
+            visible = [
+                PlaybookRow.source == "preset",
+                PlaybookRow.visibility == "public",
+                PlaybookRow.shared.is_(True),
+                and_(PlaybookRow.source == "user", PlaybookRow.user_id.is_(None)),
+            ]
+            if visible_to_user_id is not None:
+                visible.append(PlaybookRow.user_id == visible_to_user_id)
+            stmt = stmt.where(or_(*visible))
         rows = (await self._session.execute(stmt)).scalars().all()
         return [_to_playbook(row) for row in rows]
 
@@ -103,6 +107,8 @@ class SqlPlaybookRepository:
             description=playbook.description,
             source=playbook.source,
             agent_id=playbook.agent_id,
+            user_id=playbook.user_id,
+            visibility=playbook.visibility,
             status=playbook.status,
             shared=playbook.shared,
         )
@@ -126,6 +132,7 @@ class SqlPlaybookRepository:
         description: str | None = None,
         name: str | None = None,
         status: str | None = None,
+        visibility: str | None = None,
     ) -> Playbook:
         row = await self._session.scalar(
             select(PlaybookRow).where(PlaybookRow.key == key).with_for_update()
@@ -140,6 +147,9 @@ class SqlPlaybookRepository:
             row.name = name
         if status is not None:
             row.status = status
+        if visibility is not None:
+            row.visibility = visibility
+            row.shared = visibility == "public"
         row.version += 1
         await self._session.commit()
         await self._session.refresh(row)
@@ -155,13 +165,14 @@ class SqlPlaybookRepository:
         await self._session.commit()
 
     async def set_shared(self, key: str, shared: bool) -> Playbook:
-        """只改 `shared`，不碰 version：分享开关不是模板演进。"""
+        """旧分享开关：同时切换 `visibility`（public ⇔ shared=True），不碰 version。"""
         row = await self._session.scalar(
             select(PlaybookRow).where(PlaybookRow.key == key).with_for_update()
         )
         if row is None:
             raise PlaybookNotFound(f"打法 {key} 已不存在", detail={"key": key})
         row.shared = shared
+        row.visibility = "public" if shared else "private"
         await self._session.commit()
         await self._session.refresh(row)
         return _to_playbook(row)
