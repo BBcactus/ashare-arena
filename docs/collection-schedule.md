@@ -14,7 +14,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 ## 行情采集调度（system 域 · DataScheduler）
 
-进程内常驻的 asyncio 调度器（`app/system/application/scheduler.py`），只在交易日触发，每 20 秒扫一次任务表，每个任务当天最多跑一次；进程在时点之后重启会补跑当天错过的任务（采集全部幂等，补跑安全）。并发上限 2，避免把上游和数据打满。
+进程内常驻的 asyncio 调度器（`app/system/application/scheduler.py`），只在交易日触发，每 20 秒扫一次任务表，每个任务当天最多跑一次。**「当天跑过」以 `task_run` 里当天 `status=ok` 且结果不需要续跑为准**：进程重启后先读 `task_run` 恢复已完成集合，只补「时点已过、但当天还没有成功记录」的任务；已成功的不再重跑。读不到 `task_run` 时本轮只跑周期任务，日任务暂停到读取恢复（不能把「读不到」当成「今天没跑」——那会退化成重启全量采集）。采集全部幂等，补跑安全。并发上限 2，避免把上游和数据打满。
 
 > 「当天最多跑一次」有两个例外，由 `_needs_another_round(fact)` 判定、**不记 `_done`**，下一个 tick（20s 后）接着跑：`result.stopped == "budget"` 且本轮 `inserted > 0`（单轮预算用尽，还有 `pending` 没补完），以及 `result.skipped in {"empty", "fetch_failed"}`（源站瞬时不可用）。两者都会自然收敛：日线补完 `stopped` 变 `None`，竞价窗口 09:25–09:31 一关就返回 `outside_auction_window`（非续跑态）。否则「报 ok 但空跑」和「15 分钟只补了 800 只」都会被当成「今天跑完了」。
 
@@ -49,7 +49,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > 让 `margin` 先写完、守卫再读，守卫的结论反映一次已完成的写入；若同点触发，两者执行顺序由调度器堆序决定（不确定），
 > 守卫可能在 `margin` 落库前就判它滞后。16:25 与 16:20 的 `overseas` 错开 5 分钟，单次 HTTP 足够跑完。
 
-- 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（dev 演示：启动即跑全部任务，仍按交易日每天一次）。
+- 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）。
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。
 - 状态：`GET /api/v1/system/schedule`（任务表、今日已跑、在跑）；手动补跑 `POST /api/v1/system/schedule/run`。
 - 手动 CLI 仍保留：`python -m scripts.sync_marketdata --what pools,lhb,...`（同一套用例，见 `run_sync`）。

@@ -37,10 +37,15 @@ class _History:
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        self.successful_calls: list[datetime] = []
 
     async def abandon_running(self, **kwargs: Any) -> int:
         self.calls.append(kwargs)
         return 0
+
+    async def successful_results_since(self, *, since: datetime) -> dict[str, object]:
+        self.successful_calls.append(since)
+        return {}
 
 
 async def _noop() -> None:
@@ -65,6 +70,7 @@ def test_startup_reclaims_without_age_threshold():
 
     assert history.calls, "启动时必须回收孤儿 running"
     assert history.calls[0]["older_than"] == timedelta(0)
+    assert history.successful_calls, "启动时必须从 task_run 恢复当天已跑任务"
 
 
 def test_startup_skipped_when_no_history_port():

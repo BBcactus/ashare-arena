@@ -75,7 +75,7 @@ class Settings(BaseSettings):
     # 行情数据定时采集（system 域）
     scheduler_enabled: bool = True
     scheduler_interval_seconds: float = 20.0
-    scheduler_force_session: bool = False
+    scheduler_force_session: bool = False  # dev：后台手动采集可跳过 daily 时点（不影响启动/自动调度）
     # 盘中巡检（pulse）：涨停/炸板/板块异动/持仓止损止盈 → 事件
     pulse_enabled: bool = True
     pulse_interval_seconds: float = 300.0

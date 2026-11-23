@@ -1,7 +1,9 @@
 """行情数据定时采集：常驻 asyncio 任务，按交易日 + 时点触发落库用例。
 
 设计取舍：
-- 只在连续竞价结束后的固定时点跑（盘后数据才最终），进程重启当天会补跑错过的时点；
+- 只在连续竞价结束后的固定时点跑（盘后数据才最终）；进程重启只补「当天已过时点、
+  且 task_run 里没有成功记录」的任务，**已成功跑过的不再重跑**（2026-11-23 事故：
+  内存 `_done` 一重启就丢，当天每个时点都重跑一遍，一次重启打上游几百到几千次）；
 - 每个任务独立 session + 独立 commit，任务之间的失败互不影响；
 - 采集结果幂等（上游 upsert / 先删后插），所以补跑安全；
 - 交易日判断：`TradingCalendar.is_trading_day(d)` 对 `d < today` 走指数日线，
@@ -30,7 +32,7 @@ from app.core.config import Settings
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, NotFound
-from app.shared.kernel.time import now_cn, now_utc
+from app.shared.kernel.time import combine_cn, now_cn, now_utc
 from app.system.domain.task import (
     TRIGGER_MANUAL,
     TRIGGER_SCHEDULE,
@@ -71,7 +73,32 @@ def _needs_another_round(fact: Any) -> bool:
         return False
     if fact.get("stopped") == "budget" and (fact.get("inserted") or 0) > 0:
         return True
-    return fact.get("skipped") in RETRYABLE_SKIPS
+    skipped = fact.get("skipped")
+    return isinstance(skipped, str) and skipped in RETRYABLE_SKIPS
+
+
+def _fact_of(result: Any) -> Any:
+    """从 task_run.result 里取任务事实。
+
+    多数采集任务的结果是 `{"<label>": {"fact": {...}, "gap": ..., "as_of": ...}}`
+    （`run_sync` 的包装），`kline-daily` / `auction-snapshot` 等则直接是 fact。
+    """
+    if not isinstance(result, dict) or len(result) != 1:
+        return result
+    payload = next(iter(result.values()))
+    if isinstance(payload, dict) and isinstance(payload.get("fact"), dict):
+        return payload["fact"]
+    return result
+
+
+def _completed_in_history(result: Any) -> bool:
+    """task_run 里那条 ok 是否真的把当天这一轮跑完了。
+
+    `ok` 只代表「没有抛异常」，预算用尽后还有 pending、或瞬时 `empty`/`fetch_failed`
+    的轮次会继续在下一 tick 重跑。启动恢复 `_done` 时必须沿用同一判定，否则会把
+    「没跑完但没报错」误当成已完成，当天再也不补。
+    """
+    return not _needs_another_round(_fact_of(result))
 
 
 @dataclass(frozen=True)
@@ -136,9 +163,19 @@ class DataScheduler:
         self._history = history
         self._run_ids: dict[str, int | None] = {}
         self._trigger: dict[str, str] = {}
+        #: 已从 task_run 恢复到 `_done` 的日期；None = 还没成功读过
+        self._history_day: date | None = None
+        self._history_ready = history is None
+        self._history_warned_for: date | None = None
 
     @property
     def force_session(self) -> bool:
+        """后台「立即采集」是否允许跳过 daily 时点（`SCHEDULER_FORCE_SESSION`）。
+
+        只影响 `datasources.run_endpoint` 的手动触发闸门，**不影响自动调度与启动补跑**：
+        2026-11-23 之前它还会把每个任务的时点改成 00:00，导致 dev 一启动就全量采集，
+        那个行为已移除。
+        """
         return bool(self._settings.scheduler_force_session)
 
     def add_interval_job(
@@ -148,12 +185,7 @@ class DataScheduler:
         self._interval_jobs.append(IntervalJob(name, seconds, run))
 
     def add_daily_job(self, name: str, at: time, run: Callable[[], Awaitable[object]]) -> None:
-        """注册「每交易日 `at` 之后跑一次」的任务（如 09:20 记录当日基准权益）。
-
-        `scheduler_force_session=True` 时把时点挪到 00:00，方便本地/测试直接触发。
-        """
-        if self._settings.scheduler_force_session:
-            at = time(0, 0)
+        """注册「每交易日 `at` 之后跑一次」的任务（如 09:20 记录当日基准权益）。"""
         self._jobs.append(Job(name, at, run))
 
     # -- 生命周期 ---------------------------------------------------------
@@ -169,6 +201,9 @@ class DataScheduler:
             await self._history.abandon_running(
                 finished_at=now_cn(), older_than=timedelta(0)
             )
+            # 恢复「今天已成功跑过」的任务，否则每个 tick 都会把当天时点已过的任务
+            # 重新跑一遍（重启一次 = 一次全量采集）。
+            await self._ensure_history(now_cn().date())
         self._task = asyncio.create_task(self._loop(), name="market-scheduler")
         # 进程活着、任务却被静默取消（没走收尾）时，只有年龄阈值能判出来 → 周期兜底
         self._orphan_task = asyncio.create_task(
@@ -234,12 +269,8 @@ class DataScheduler:
         return float(self._interval_of(job.name, job.seconds))
 
     def _effective_at(self, job: Job) -> time:
-        """daily 任务生效时点：后台 `collection.<id>.at` 覆盖 > 注册时点。
-
-        `scheduler_force_session` 是本地/测试的「忽略时点立即跑」，此时不再接受覆盖，
-        否则 dev 环境会被库里残留的时点卡住。
-        """
-        if self._at_of is None or self.force_session:
+        """daily 任务生效时点：后台 `collection.<id>.at` 覆盖 > 注册时点。"""
+        if self._at_of is None:
             return job.at
         return self._at_of(job.name, job.at)
 
@@ -321,6 +352,40 @@ class DataScheduler:
 
     # -- 主循环 -----------------------------------------------------------
 
+    async def _ensure_history(self, day: date) -> bool:
+        """把 `day` 当天已成功跑完的任务恢复进 `_done`（启动 / 跨日各一次）。
+
+        返回 False = task_run 读不出来，**不能自动补跑**：把「读不到」当成「今天没跑过」
+        正是重启全量采集的老毛病。此时周期任务照跑，日任务等下一轮重试成功再判断。
+        """
+        if self._history is None:
+            return True
+        if self._history_ready and self._history_day == day:
+            return True
+        results = await self._history.successful_results_since(
+            since=combine_cn(day, time.min)
+        )
+        if results is None:
+            if self._history_warned_for != day:
+                logger.warning(
+                    "无法从 task_run 恢复 %s 的已跑任务，自动补跑暂停到读取恢复", day
+                )
+                self._history_warned_for = day
+            return False
+        completed = 0
+        for name, result in results.items():
+            if _completed_in_history(result):
+                self._done[name] = day
+                completed += 1
+        self._history_day = day
+        self._history_ready = True
+        logger.info(
+            "补跑去重就绪 %s：%d 个任务当天已成功跑完，其余按已过时点补齐",
+            day,
+            completed,
+        )
+        return True
+
     async def _loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -336,6 +401,8 @@ class DataScheduler:
         day = moment.date()
         started = await self._tick_intervals()
         if not await self._is_trading_day(day):
+            return started
+        if not await self._ensure_history(day):
             return started
         for job in self._jobs:
             if job.name in self._running or self._done.get(job.name) == day:
@@ -543,10 +610,7 @@ class DataScheduler:
             # 排在 16:30 的 data-freshness 只读守卫之前，让守卫读到的是已完成的两融写入（同点触发顺序不确定）
             Job("margin", time(16, 25), _margin),
         ]
-        if not self._settings.scheduler_force_session:
-            return jobs
-        # dev 演示：忽略时点，启动即跑（仍按交易日 + 每任务每天一次去重）
-        return [Job(job.name, time(0, 0), job.run) for job in jobs]
+        return jobs
 
     async def _sync(
         self, label: str, market: MarketDataContainer, what: str, *, slot: str | None = None

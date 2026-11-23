@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import time, timedelta
@@ -92,6 +93,7 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
 from app.shared.kernel.time import is_continuous_trading, now_cn
+from app.shared.net.loop_errors import install_loop_exception_handler
 from app.strategy.api.routes import router as strategy_router
 from app.strategy.infrastructure.seed import seed_presets
 from app.system.api.admin_audit_routes import router as admin_audit_router
@@ -161,6 +163,9 @@ async def lifespan(app: FastAPI):
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # Windows Proactor 在远端 reset keep-alive 连接时会把 ConnectionResetError
+    # 打到事件循环默认 handler，刷一屏 ERROR 栈；只降级这一类，其余异常原样交回。
+    install_loop_exception_handler(asyncio.get_running_loop())
     if settings.admin_bootstrap_username and settings.admin_bootstrap_password:
         try:
             async with session_scope() as session:
