@@ -10,18 +10,24 @@
 """
 
 from app.shared.agent_purge.domain import (
+    AGENT_KEYED_RUNTIME_TABLES,
     HISTORY_TABLES,
     OWNED_TABLES,
+    PRINCIPAL_KEYED_TABLES,
     RUNTIME_TABLES,
+    AgentExposure,
     AgentPurgePort,
     AgentPurgeReport,
 )
 from app.shared.agent_purge.sql_store import SqlAgentPurge
 
 __all__ = [
+    "AGENT_KEYED_RUNTIME_TABLES",
     "HISTORY_TABLES",
     "OWNED_TABLES",
+    "PRINCIPAL_KEYED_TABLES",
     "RUNTIME_TABLES",
+    "AgentExposure",
     "AgentPurgePort",
     "AgentPurgeReport",
     "SqlAgentPurge",

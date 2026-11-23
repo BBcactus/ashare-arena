@@ -637,9 +637,13 @@ class DeleteAgent:
     两条路都：吊销 apikey、解绑引擎、清运行时行（凭据/绑定/唤醒队列/会话）、
     发 `agent.deleted`（listener 收到后清本机目录）。
 
-    顺序：先吊销与解绑（写操作），再 inspect（此时不会新增历史行），最后按分流删除。
-    分流的判定必须在**写之前**：inspect 之后如果先改 `status`，旧实现会把「有没有历史」
-    和「是不是删过」混在一个字段里，分不清。
+    **在途资产拒绝删除**（item 151）：单独一个 agent 只要在它名下的账户上还有非零持仓
+    或未完成委托，就直接 409 `agent.delete_blocked`，什么都不写。理由与券商销户一致——
+    删掉绑定行之后账户失去操作者，持仓没人平、冻结资金没人解，事后只能靠人肉修库。
+
+    顺序：先查在途（只读）→ 再吊销与解绑（写操作）→ inspect（此时不会新增历史行）
+    → 按分流删除。分流的判定必须在**写之前**：inspect 之后如果先改 `status`，旧实现会把
+    「有没有历史」和「是不是删过」混在一个字段里，分不清。
 
     `audit_log` / `event` 一律不动——删除之后仍要能追溯谁在什么时候做了什么。
 
@@ -659,6 +663,13 @@ class DeleteAgent:
         if agent.deleted_at is not None:
             # 幂等：软删过就不再动任何东西（历史行也得原样留着）
             return DeleteAgentResult(agent=agent, mode="soft", purged={})
+        exposure = await self.purge.open_exposure(agent_id, agent.principal_id)
+        if exposure.blocked:
+            raise Conflict(
+                "该 agent 还有持仓或在途委托，先平仓撤单再删除",
+                code="agent.delete_blocked",
+                detail={"agent_id": agent_id, **exposure.to_payload()},
+            )
         for key in await self.repo.list_api_keys(agent.principal_id):
             if key.status == ApiKeyStatus.ACTIVE:
                 await self.repo.revoke_api_key(key.id, now)
@@ -675,7 +686,8 @@ class DeleteAgent:
             # agent 行已物理删除，返回的内存对象要反映终态（响应里不显示「活跃」）
             updated = replace(agent, status=AgentStatus.DISABLED, deleted_at=now)
 
-        purged = {"runtime": await self.purge.purge_runtime(agent_id)}
+        # `apikey` 没有 agent_id（挂在 principal 上），principal_id 必须在硬删之前取好
+        purged = {"runtime": await self.purge.purge_runtime(agent_id, agent.principal_id)}
         await self.events.append(
             NewEvent(
                 type="agent.deleted",
