@@ -467,6 +467,22 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 
 **本次新增字段（只加不改）**：`/market/sector/{sector_code}/flow-history` 的 `fact.points[]` 增 `source`——`"db"` = 本地 `sector_flow_daily`，`"eastmoney"` = 现场源/历史存量。同一端点的 `as_of` 在读库时改为「最后一根日线的 15:00」（原来拿请求时刻冒充）。涨停原因、池子、龙虎榜只改 `evidence` 文字（写清读的是本地哪张表），字段不变。
 
+### 3.19 角色 / 打法预设订阅（item 137）
+
+预设订阅是**默认值不是规则**：绑定/切换角色时带出一次，之后走普通订阅接口增删。语义与预置数据见 [event-catalog](../event-catalog.md)。
+
+| 位置 | 字段 | TS 类型 | 默认 / 可空 |
+|---|---|---|---|
+| `role` 表 → 角色响应 | `preset_subscriptions` | `string[]` | **必有**，`[]` = 不带出（新建不传也是 `[]`） |
+| `playbook.template` | `preset_subscriptions` | `string[]`（可选键） | 缺键 = 不带出 |
+| 订阅读接口 | `role` | `string` | 当前角色名 |
+| 订阅读接口 | `role_preset` / `playbook_preset` / `preset` | `string[]` | 后两者是并集结果；没配就是 `[]` |
+| 订阅读接口 | `sources` | `{role: string[]; playbook: string[]; manual: string[]}` | 按「角色优先于打法」分类，三条加起来等于 `on` |
+| 订阅读接口 | `suggested_subscriptions` | `string[]` | 预设里当前没覆盖到的；`[]` = 没建议 |
+| `PATCH /my/agents/{id}` | `subscription_preset` | `{role, role_preset, playbook_preset, preset, applied[], suggested[]}` | **只有 body 带了 `role` / `playbook_id` 时出现**；`applied` 非空 = 刚写入，`suggested` 非空 = 没覆盖只给建议 |
+
+**只加不改**：以上全是新增键，老响应形状不变；前端应当把它们都当可选（`?`），缺失时退化成「没有来源信息 / 没有建议」，不要因为缺键报错或把来源默认成「角色」。`preset_subscriptions` 里的 pattern 与 `wake_policy.on` 同一套校验（已注册类型或 `域.*` 通配）。
+
 ## 4. 序列化类型对照
 
 **根因**：`backend/app/shared/kernel/result.py:15-21`

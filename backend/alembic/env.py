@@ -66,6 +66,12 @@ async def run_async_migrations() -> None:
 
 
 def run_migrations_online() -> None:
+    # 已经有连接就复用它（Alembic 标准用法）：让调用方能先把 `search_path` 指到
+    # 隔离 schema 里再跑升级，迁移往返测试才不会碰到公共库的表。
+    connection = config.attributes.get("connection")
+    if connection is not None:
+        do_run_migrations(connection)
+        return
     asyncio.run(run_async_migrations())
 
 

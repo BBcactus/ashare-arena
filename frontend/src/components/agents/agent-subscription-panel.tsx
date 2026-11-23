@@ -9,7 +9,7 @@
  * budget 里的其它键原样带回，避免用户改个上限就把 `coalesce_ms` 抹掉。
  */
 import { useEffect, useMemo, useState } from "react";
-import { BellRing, Check, TriangleAlert, X } from "lucide-react";
+import { BellRing, Check, Plus, TriangleAlert, X } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -30,6 +30,15 @@ import {
   type SubscriptionBudget,
   type SubscriptionEventType,
 } from "@/lib/user-queries";
+
+type SourceKey = "role" | "playbook" | "manual";
+
+/** 来源只标三个词，读一眼就知道这条是自己加的还是角色带来的。 */
+const SOURCE_LABEL: Record<SourceKey, string> = {
+  role: "角色",
+  playbook: "打法",
+  manual: "手动",
+};
 
 /** 草稿：数字字段用 string，空串表示「不设」（后端允许缺键）。 */
 interface Draft {
@@ -100,10 +109,13 @@ function parseBudget(draft: Draft): { budget: Record<string, unknown> } | { erro
 function EventChip({
   item,
   active,
+  source,
   onToggle,
 }: {
   item: SubscriptionEventType;
   active: boolean;
+  /** 只在已订阅时给：这条是角色预设、打法预设还是手动加的。 */
+  source?: SourceKey | null;
   onToggle: () => void;
 }) {
   return (
@@ -126,6 +138,16 @@ function EventChip({
       >
         {item.type}
       </span>
+      {active && source ? (
+        <span
+          className={cn(
+            "rounded-sm bg-background/20 px-1 text-[10px] leading-4",
+            source === "manual" ? "opacity-60" : "opacity-90",
+          )}
+        >
+          {SOURCE_LABEL[source]}
+        </span>
+      ) : null}
     </Button>
   );
 }
@@ -203,6 +225,19 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
 
   const wildcards = draft.on.filter((pattern) => pattern.endsWith(".*"));
   const activeSet = new Set(draft.on);
+  const sources = subscription.data?.sources;
+  const sourceOf = (type: string): SourceKey => {
+    if (sources?.role?.includes(type)) return "role";
+    if (sources?.playbook?.includes(type)) return "playbook";
+    return "manual";
+  };
+  // 角色/打法建议、当前还没订的那些（草稿里已加的不再提示）。
+  const suggested = (subscription.data?.suggested_subscriptions ?? []).filter(
+    (pattern) => !activeSet.has(pattern),
+  );
+  const typeByPattern = new Map(
+    (subscription.data?.available_types ?? []).map((item) => [item.type, item]),
+  );
   const errorMessage =
     error ?? (update.error instanceof Error ? update.error.message : null);
 
@@ -226,9 +261,9 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
     );
   };
 
-  const save = () => {
+  const save = (on: string[] = draft.on) => {
     if (!draft) return;
-    if (!draft.on.length) {
+    if (!on.length) {
       setError("至少订阅一个事件；不想被唤醒请停用 agent");
       return;
     }
@@ -239,11 +274,22 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
     }
     setError(null);
     update.mutate({
-      on: draft.on,
+      on,
       where: draft.where,
       priority: draft.priority,
       budget: parsed.budget,
     });
+  };
+
+  /** 一键采用角色/打法建议：合并进当前订阅后立刻保存（不用再点保存）。 */
+  const adopt = (patterns: string[]) => {
+    if (!draft) return;
+    const merged = [...draft.on];
+    for (const pattern of patterns) {
+      if (!merged.includes(pattern)) merged.push(pattern);
+    }
+    setDraft((current) => (current ? { ...current, on: merged } : current));
+    save(merged);
   };
 
   return (
@@ -260,7 +306,7 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
               已保存
             </span>
           ) : null}
-          <Button size="sm" disabled={update.isPending} onClick={save}>
+          <Button size="sm" disabled={update.isPending} onClick={() => save()}>
             {update.isPending ? "保存中…" : "保存"}
           </Button>
         </div>
@@ -309,6 +355,41 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
         </Alert>
       ) : null}
 
+      {suggested.length > 0 ? (
+        <Card>
+          <CardHeader className="flex-row items-center justify-between gap-2 pb-3">
+            <CardTitle className="text-base">
+              {subscription.data?.role ?? "角色"} 建议再订阅 {suggested.length} 条
+            </CardTitle>
+            <Button size="sm" variant="outline" onClick={() => adopt(suggested)}>
+              一键采用
+            </Button>
+          </CardHeader>
+          <CardContent className="flex flex-wrap gap-1.5">
+            {suggested.map((pattern) => {
+              const item = typeByPattern.get(pattern);
+              return (
+                <Button
+                  key={pattern}
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 gap-1 text-xs"
+                  title={item?.description}
+                  onClick={() => adopt([pattern])}
+                >
+                  <Plus className="size-3" />
+                  {item?.label ?? pattern}
+                  <span className="font-mono text-[10px] text-muted-foreground">
+                    {pattern}
+                  </span>
+                </Button>
+              );
+            })}
+          </CardContent>
+        </Card>
+      ) : null}
+
       <Card>
         <CardHeader className="pb-3">
           <CardTitle className="text-base">事件类型</CardTitle>
@@ -325,6 +406,7 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
                     key={item.type}
                     item={item}
                     active={activeSet.has(item.type)}
+                    source={sourceOf(item.type)}
                     onToggle={() => toggleType(item.type)}
                   />
                 ))}

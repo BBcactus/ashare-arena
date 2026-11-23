@@ -1393,7 +1393,9 @@ async def role_get(
     "参数：mandate 必填且四个字段都要给——max_position_pct/max_gross_pct/"
     "max_daily_loss_pct 在 (0,1]（小数，0.2=20%）、max_trades_per_day>=0；"
     "allowed_playbooks 是打法 key 数组，空=不限；forbidden 如 [ST,次新]；style/horizon 是说明性文字；"
-    "tags 是展示用分类标签（如 [游资,短线]），空=无标签。"
+    "tags 是展示用分类标签（如 [游资,短线]），空=无标签；"
+    "preset_subscriptions 选这个角色时建议订阅的事件（3–6 条，如 [market.limit_up]），"
+    "空=不带出。"
     "返回：fact.role（含 id/mandate/allowed_playbooks）+ fact.warnings（非法 key 的软提示）。"
     "失败：strategy.role.name_conflict 换名字；strategy.role.invalid_mandate 按 gap 改区间。"
 )
@@ -1415,6 +1417,10 @@ async def role_create(
     tags: Annotated[
         list[str] | None, Field(description="展示用分类标签，如 [游资,短线]，空=无标签")
     ] = None,
+    preset_subscriptions: Annotated[
+        list[str] | None,
+        Field(description="这个角色带出的预设事件类型（3–6 条），空=不带出"),
+    ] = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"name": name, "mandate": mandate}
     if allowed_playbooks is not None:
@@ -1427,6 +1433,8 @@ async def role_create(
         payload["horizon"] = horizon
     if tags is not None:
         payload["tags"] = tags
+    if preset_subscriptions is not None:
+        payload["preset_subscriptions"] = preset_subscriptions
     try:
         return await _request("POST", "/api/v1/strategy/roles", json=payload)
     except ArenaError as exc:
@@ -1522,6 +1530,10 @@ async def role_update(
     tags: Annotated[
         list[str] | None, Field(description="展示用分类标签，省略=不改；传 [] 清空")
     ] = None,
+    preset_subscriptions: Annotated[
+        list[str] | None,
+        Field(description="选这个角色时带出的预设事件，省略=不改；传 [] 清空"),
+    ] = None,
     status: Annotated[str | None, Field(description="active 或 draft，省略=不改")] = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {}
@@ -1533,6 +1545,7 @@ async def role_update(
         "style": style,
         "horizon": horizon,
         "tags": tags,
+        "preset_subscriptions": preset_subscriptions,
         "status": status,
     }.items():
         if value is not None:
