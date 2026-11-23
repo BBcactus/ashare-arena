@@ -323,6 +323,7 @@ OVERSEAS_SECIDS: tuple[tuple[str, str], ...] = (
     ("100.N225", "日经225"),
     ("100.KS11", "韩国KOSPI"),
     ("100.GDAXI", "德国DAX"),
+    ("100.FTSE", "英国富时100"),
     ("100.UDI", "美元指数"),
     ("101.GC00Y", "COMEX黄金"),
 )

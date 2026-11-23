@@ -29,6 +29,8 @@ PageQuery = Annotated[int, Query(ge=1)]
 PageSizeQuery = Annotated[int, Query(ge=1, le=200)]
 RankingDirectionQuery = Annotated[str, Query(pattern="^(asc|desc)$")]
 LimitUpDatesQuery = Annotated[int, Query(ge=1, le=365)]
+#: 外盘日线根数：默认 1（只要最新收盘），上限 60（一屏够看，别拿它当历史行情下载器）。
+OverseasCountQuery = Annotated[int, Query(ge=1, le=60)]
 
 
 def _container(request: Request) -> MarketDataContainer:
@@ -337,8 +339,25 @@ async def search_market(
 
 @router.get("/index-snapshot")
 async def get_index_snapshot(request: Request):
-    """6 个 A 股指数最新点位 + 9 个外盘指数（顶栏指数带与首页卡片共用）。"""
+    """6 个 A 股指数最新点位 + 10 个外盘指数（顶栏指数带与首页卡片共用）。"""
     result = await _container(request).get_index_snapshot.execute()
+    return api_ok(result.to_dict())
+
+
+@router.get("/overseas")
+async def get_overseas(
+    request: Request,
+    symbols: str | None = Query(
+        None, description="逗号分隔，如 100.NDX,HSI,道指；缺省返回全部已配置外盘指数"
+    ),
+    count: OverseasCountQuery = 1,
+):
+    """外盘指数日线（**收盘级**，只读库 `overseas_kline`）。
+
+    每个标的：symbol/name/trade_date/close/pct_chg(ratio)/prev_close/as_of/is_final/
+    stale/synced_at/source。没同步过的标的字段给 null，原因写进 `fact.gaps`，HTTP 仍 200。
+    """
+    result = await _container(request).get_overseas.execute(symbols, count=count)
     return api_ok(result.to_dict())
 
 
