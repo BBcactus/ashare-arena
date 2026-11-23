@@ -68,7 +68,7 @@ class TencentAdapter:
     ) -> None:
         self._client = client
         self._raw = raw_store
-        self._cache = cache or TTLCache()
+        self._cache = cache if cache is not None else TTLCache()
         self._timeout = timeout
 
     async def get_depth(self, code: str) -> Depth:

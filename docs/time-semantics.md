@@ -2,9 +2,9 @@
 title: 时间语义
 aliases: [Time Semantics, 时间]
 status: stable
-updated: 2026-11-20
+updated: 2026-11-23
 tags: [doc/reference, domain/shared, domain/time]
-code_anchor: [backend/app/shared/kernel]
+code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_days.py]
 ---
 
 # 时间语义（Time Semantics）
@@ -70,19 +70,37 @@ code_anchor: [backend/app/shared/kernel]
 - 竞价数据采集在 **09:25** 之后。
 - 资讯（财联社等）定时落库，不依赖翻页。
 
-### 交易日历实现（法定节假日/调休，不靠自然日）
+### 交易日历实现（历史靠日线，今天靠休市表）
 
-> 交易日对齐的底座。**不硬编码节假日表**，从指数日线倒推（旧项目已验证的做法，最可靠）。
+> 交易日对齐的底座。**历史日期**从指数日线倒推（旧项目已验证的做法，最可靠）；
+> **今天与未来**不能用日线——今天这根日线要收盘后才有，开盘前它不存在，纯 bisect 会把
+> 今天判成「非交易日」。
 
-- **交易日定义**：有 `index_kline` 数据的日期 = 交易日（沪深300/上证指数日线；法定节假日、调休休市日自然无数据，无需手工维护调休表）。
+- **历史交易日**：有 `index_kline` 数据的日期 = 交易日（沪深300/上证指数日线；法定节假日、调休休市日自然无数据）。
+- **今天/未来**：工作日且不在 `backend/app/marketdata/infrastructure/holidays.json` 里。
+  该文件只列**工作日里休市**的日子（周末由 `weekday()` 判定），覆盖 2025–2027，
+  **每年国务院公告放假安排后更新**。纯函数 `marketdata/domain/trading_days.is_trading_day(day)`
+  同步、零 IO、不查库不联网——时段判断这种高频路径要能直接调。
+- **分界**（`shared/infra/calendar.py`）：`TradingCalendar.is_trading_day(d)` 中
+  `d < today` 走日线 bisect，`d >= today` 走休市表纯函数。
 - **初始化**：拉一次全量指数日线，提取所有 `trade_date` 建立交易日集合（缓存 + PG 表 `trade_calendar`）。
-- **每日更新**：收盘后（15:00 后）补最新交易日；以 `index_kline` 最大 `trade_date` 为准，不依赖外部日历接口。
+- **每日更新**：收盘后（15:00 后）补最新交易日；以 `index_kline` 最大 `trade_date` 为准。
+  日历适配器（`EastmoneyCalendarAdapter`）的缓存 TTL 到「下一个 09:30 或今日收盘，取较近者」，
+  **必须跨过 09:30 失效**——否则开盘前拿到的那份日历会一直用到 10:30 之后。
 - **API**（`shared/infra/calendar.py`，纯函数无副作用）：
-  - `is_trading_day(date) -> bool`
+  - `is_trading_day(date) -> bool`（历史走日线，今天/未来走休市表）
   - `prev_trading_day(date) -> date`（"昨日"用它，不用 `date - 1 day`）
   - `next_trading_day(date) -> date`
   - `trading_days_between(start, end) -> list[date]`
+- **时段判断也要判交易日**：`is_continuous_trading()` 只看时分不看星期，周日 09:33 同样是
+  `MORNING`。凡是要"在盘中做点什么"的地方（pulse 巡检 / watch 评估 / 行情快照），
+  必须 `is_continuous_trading()` **且** `is_trading_day()`；`force=True` 是人工补采/强制巡检，
+  明确绕过这两道检查。
 - **铁律**：所有"昨日 / 前 N 日 / 本月交易日数"判断**一律走交易日历**，禁止 `datetime - timedelta(days=1)` 当"昨日"。周一的"昨日"=上周五，长假后的"昨日"=节前最后交易日。
+- **事故记录（2026-11-22）**：周日 09:33 巡检照跑，东财返回的是 11-20 的池子快照，
+  平台按 `trade_date_of(as_of)` 盖上 `2026-11-22` 发成 21 条 `origin='rule'` 事件。
+  存量靠 `backend/scripts/audit_rule_events.py` 只读巡检（`--apply` 只加 `payload.invalid`
+  标记，**不删行、不改 type/subject**）。
 
 ## 4. 可重放（Replay）
 

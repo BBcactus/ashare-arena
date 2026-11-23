@@ -21,6 +21,7 @@ from typing import Any
 from app.agent.domain.models import WatchOnTrigger, WatchSource
 from app.agent.domain.ports import AgentRepositoryPort, WatchQuotePort
 from app.agent.domain.watch import WatchQuote, evaluate_watches, is_expired
+from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.models import NewEvent
@@ -80,10 +81,17 @@ class EvaluateWatches:
     async def execute(
         self, *, now: datetime | None = None, force: bool = False
     ) -> WatchEvaluationResult:
+        """跑一轮 watch 评估。
+
+        `force=True` 只用于人工强制评估，**跳过连续竞价与交易日两道检查**。
+        """
         as_of = now or now_cn()
         result = WatchEvaluationResult(as_of=as_of)
-        if not force and not is_continuous_trading(as_of):
-            result.skipped = "非连续竞价时段，watch 不评估"
+        if not force and (
+            not is_continuous_trading(as_of)
+            or not is_trading_day(trade_date_of(as_of))
+        ):
+            result.skipped = "非交易日或非连续竞价时段，watch 不评估"
             return result
 
         result.ran = True

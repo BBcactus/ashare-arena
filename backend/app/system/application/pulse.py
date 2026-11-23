@@ -4,7 +4,8 @@
 产出**事实事件**；至于「该不该追、该不该走」由被唤醒的 agent 自己判断。
 
 三条铁律：
-1. 只在连续竞价时段跑（`is_continuous_trading`），盘后跑没有意义；
+1. 只在**交易日**的连续竞价时段跑（`is_continuous_trading` + `is_trading_day`）：
+   周末/节假日东财会返回上一交易日快照，照跑就会把旧数据当成今天的事实投出去；
 2. 幂等靠 `dedupe_key = pulse:{type}:{trade_date}:{key}`——同一标的同一天同一类异动只投一次，
    进程重启 / 重复巡检不会刷屏；
 3. 事件 `origin="rule"`（来源是平台规则），因此被唤醒的会话 `access=held`，不能自主开仓。
@@ -17,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.directory import SqlAccountAudience
@@ -81,10 +83,18 @@ class PulseEngine:
     async def execute(
         self, *, now: datetime | None = None, force: bool = False
     ) -> PulseResult:
+        """跑一轮巡检。
+
+        `force=True` 只用于人工强制巡检，**跳过连续竞价与交易日两道检查**，
+        其余逻辑（幂等 dedupe_key / 事件 origin=rule）不变。
+        """
         as_of = now or now_cn()
         result = PulseResult(as_of=as_of)
-        if not force and not is_continuous_trading(as_of):
-            result.skipped = "非连续竞价时段，巡检不跑"
+        if not force and (
+            not is_continuous_trading(as_of)
+            or not is_trading_day(trade_date_of(as_of))
+        ):
+            result.skipped = "非交易日或非连续竞价时段，巡检不跑"
             return result
 
         result.ran = True

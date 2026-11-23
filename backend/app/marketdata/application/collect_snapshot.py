@@ -9,7 +9,8 @@
    用例内也先按主键去重，避免一次事务里自己撞自己。
 
 时段：只在连续竞价 + 交易日跑（与 watch 评估器同口径）。调度器的 interval 任务
-本身不判交易日，所以交易日检查必须放在这里。
+本身不判交易日，所以交易日检查必须放在这里。`force=True` 是手动补采用的，
+**跳过连续竞价与交易日检查**。
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ from app.marketdata.domain.snapshot import (
     TickRow,
     plan_symbols,
 )
+from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.kernel.time import is_continuous_trading, now_cn, trade_date_of
 
 logger = logging.getLogger(__name__)
@@ -118,6 +120,9 @@ class CollectQuoteSnapshot:
         if not force:
             if not is_continuous_trading(as_of):
                 return self._skipped("outside_continuous_trading", as_of, gaps)
+            # 先走离线休市表：不依赖「今天的日线已入库」，也不受日历 adapter 可用性影响
+            if not is_trading_day(trade_date_of(as_of)):
+                return self._skipped("non_trading_day", as_of, gaps)
             if not await self._is_trading_day(as_of, gaps):
                 return self._skipped("non_trading_day", as_of, gaps)
 
