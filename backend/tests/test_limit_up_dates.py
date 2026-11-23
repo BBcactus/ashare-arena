@@ -17,6 +17,9 @@ class _Repo:
         self.calls.append(limit)
         return self.dates[-limit:]
 
+    async def count_limit_up_dates(self) -> int:
+        return len(self.dates)
+
 
 def _scope(repo: _Repo):
     @asynccontextmanager
@@ -30,7 +33,11 @@ async def test_limit_up_dates_returns_descending_recent_days():
     dates = ["2026-11-18", "2026-11-19", "2026-11-20"]
     repo = _Repo(dates)
     result = await GetLimitUpDates(_scope(repo)).execute(limit=2)
-    assert result.fact == {"dates": ["2026-11-20", "2026-11-19"], "count": 2}
+    assert result.fact == {
+        "dates": ["2026-11-20", "2026-11-19"],
+        "count": 2,
+        "total": 3,
+    }
     assert result.gap is None
     assert repo.calls == [2]
     assert result.to_dict()["evidence"] == "emotion_daily.trade_date ∩ zt_pool.trade_date"
@@ -44,5 +51,5 @@ async def test_limit_up_dates_clamps_limit():
 
 async def test_limit_up_dates_empty_reports_gap_note():
     result = await GetLimitUpDates(_scope(_Repo([]))).execute()
-    assert result.fact == {"dates": [], "count": 0}
+    assert result.fact == {"dates": [], "count": 0, "total": 0}
     assert result.to_dict()["notes"] == ["limit_up_dates.empty"]

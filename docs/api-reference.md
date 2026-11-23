@@ -35,6 +35,8 @@ code_anchor: [backend/app]
 | `fact.items[]` | **当前页数据**，唯一规范列表键；agent 的 MCP 工具只读它 |
 | `fact.pagination` | `{page, page_size, total, total_pages}`；`total` 是**总条数**（筛选/去重后） |
 | `fact.count` | **总条数**，恒等于 `pagination.total`；本页条数看 `len(items)`，不要用 `count` |
+| `fact.truncated` / `fact.complete` | 本页是否为全部的反/正面标记（`complete == !truncated`，两者都写，省得调用方自己推）；`truncated=true` 时按 `pagination.total_pages` 翻页 |
+| `fact.page_note` | 可读提示：「本页 N 条 / 共 M 条」；上游或本地扫描被上限截断时在此写明「total 只是下界」 |
 | 旧列表键（`stocks` / `rows` / `sectors` / `boards` / `news`） | 兼容别名，值与当页 `items` 完全相同；前端已在用，保留不删 |
 
 - `page` 越界收敛到最后一页（空结果收敛到第 1 页）；`page_size` 1–200。
@@ -189,29 +191,30 @@ code_anchor: [backend/app]
 | GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ 涨停身份 + 龙虎榜身份 |
 | GET | `/market/limit-up-pool?date=&page=&page_size=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日涨停总家数；`page_size` 默认 200（=上限，覆盖单日常态全量），`truncated=true` 表示本页不是全部，`page_note` 给「本页 N 条 / 共 M 条」；`page_size>200` 报 422 |
 | GET | `/market/limit-up-ladder?date=` | 连板天梯（按 board_count 聚合，含 max_days） |
-| GET | `/market/limit-up/dates?limit=90` | 可用交易日（倒序，最新在前；取 `emotion_daily.trade_date`，给涨停页日期切换器） |
+| GET | `/market/limit-up/dates?limit=90` | 可用交易日（倒序，最新在前；取 `emotion_daily.trade_date` ∩ `zt_pool.trade_date`，给涨停页日期切换器）。**全量列表**：`limit` 是日期条长度（1–365，默认 90），`total` 是全部交易日数（2026-11-23 实测 27），`complete=true` 表示这条日期条没有截断；`truncated=true` 时按更大的 `limit` 取 |
 | GET | `/market/broken-board-pool?date=&page=&page_size=` | 炸板池（炸板次数/首次封板时间）。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日炸板总家数；`page_size` 默认 200（=上限），`truncated` 标记本页是否被裁剪，`page_size>200` 报 422 |
 | GET | `/market/limit-down-pool?date=&page=&page_size=` | 跌停池（含连续跌停天数）。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日跌停总家数；`page_size` 默认 200（=上限），`truncated` 标记本页是否被裁剪，`page_size>200` 报 422 |
-| GET | `/market/sprint-pool` | 强势股池（涨幅 ≥7%，**不可回查历史**） |
+| GET | `/market/sprint-pool?page=&page_size=` | 强势股池（涨幅 ≥7%，**不可回查历史**；上游单日最多 300）。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日强势股总数（2026-11-23 实测 56），`page_size` 默认 200（=上限），一页装得下时 `complete=true`/`truncated=false` |
 | GET | `/market/zt-reasons?date=` | 涨停原因（同花顺涨停揭秘，reason 整串 + tags 拆分 + 首封/几天几板） |
 | GET | `/market/dragon-tiger?date=&page=&page_size=` | 龙虎榜榜单（16:00 后才算定格：先读本地 `lhb_record` + `lhb_seat`，库内没有该日数据再回落东财 datacenter）。分页信封：`fact.rows`（前端读）与 `fact.items`（agent 读）同为当页，`fact.count`/`pagination.total` 是当日上榜总家数，默认 `page_size=200`（MCP 无分页参数，一次取全）。同一只票多个上榜原因按 code 去重保留 \|净买入\| 最大的一条；`buy_inst`/`sell_inst` 是该条榜单**买/卖五席中机构专用（`seat_type=inst`）的席位名称**（按名去重、保持名次顺序），空数组表示该侧五席没有机构专用席位（游资/营业部不算），不是席位没采集——完整五席看 `/market/dragon-tiger/detail`；实时源（16:00 前）列表接口不带席位，此时两字段为空数组，`fact.gap_fields` 会说明 |
 | GET | `/market/dragon-tiger/detail?date=` | 龙虎榜买入/卖出各五席位 + 机构/北向分类 |
 | GET | `/market/lhb/detail?date=` | 同上（龙虎榜页别名），每条记录带派生列：机构/北向/游资/普通净额、净占比、买一卖一（含游资别名）、`trade_id`/`is_primary` |
-| GET | `/market/lhb/dates?limit=12` | 日期条：最近 N 个榜单日的净买额/机构净额/上榜家数/资金状态 |
-| GET | `/market/lhb/seats?limit=50` | 活跃席位画像（`lhb_seat_stats`：评级/评分/次日与 3 日收益/胜率/连板命中） |
-| GET | `/market/lhb/profiles?limit=50&alias_type=` | 资金画像（`lhb_alias_profile`：游资别名/风格/净买入/收益） |
+| GET | `/market/lhb/dates?limit=&page=&page_size=` | 日期条：最近 N 个榜单日的净买额/机构净额/上榜家数/资金状态。**全量小表**：`limit`（旧前端）= 首页页大小，翻页用 `page`/`page_size`；`fact.count`/`pagination.total` 是全部榜单日数（2026-11-24 实测 1239），默认页大小 200，因此默认请求 `truncated=true`，要看全按 `total_pages` 翻页 |
+| GET | `/market/lhb/seats?limit=&page=&page_size=` | 活跃席位画像（`lhb_seat_stats`：评级/评分/次日与 3 日收益/胜率/连板命中）。默认一次取全（实测 184 条，`page_size` 默认 200）：`fact.count`/`pagination.total` 是席位总数，`complete=true` 表示本页就是全部；`limit`（旧前端）= 首页页大小 |
+| GET | `/market/lhb/profiles?limit=&alias_type=&page=&page_size=` | 资金画像（`lhb_alias_profile`：游资别名/风格/净买入/收益）。默认一次取全（实测 93 条）：分页信封同上；`last_active` 是日期字符串（`YYYY-MM-DD`，不是带时区的时间戳） |
 | GET | `/market/sector-flow?kind=industry\|concept&page=&page_size=` | 板块资金流/水位（东财不可用时行业自动降级新浪，缺主力净流入）。`page_size` 默认 50、上限 200；`count`/`pagination.total` 是板块总数，`truncated=true` 表示本页不是全部。`fact` 带 `trade_date`（资金流数据日，可空）、`level_trade_date`（水位数据日）、`stale`、`missing_count`、`gap_fields`；顶层 `gap` 在资金流不是今天时说明「无 X 数据（最新 Y）」。每行 `net_inflow`/`change_pct`/`amount`/`turnover_pct` 在缺资金流时是 **`null`**（不是 `0`）并带 `flow_missing: true` + `flow_trade_date`——前端看到 `null`/`flow_missing` 显示「—」，看到 `0` 才是真的资金持平。`up_count`/`down_count` 是上涨/下跌家数（东财 f104/f105，库读时来自 `sector_daily`），未采集时是 `null` 不是 `0`；`level.limit_up_count`/`limit_down_count` **恒为 `null`**：上游 clist 没有板块涨停/跌停家数（item 139 前旧实现用 f104/f105 冒充，11-23 银行跌 0.21% 却显示 15 家涨停），要用涨停家数请用涨停池 × 板块成分股自算，`fact.gap_fields` 会说明 |
-| GET | `/market/sector-board?kind=&q=&sort=share\|change\|zt&page=&page_size=` | 板块榜（本地库）：成交额占比 + 水位 crowd + 占比分位，支持拼音搜索与分页。**同一行的所有数值只来自一个交易日**（水位 `sector_daily` 与资金流 `sector_flow_daily` 取共同最新日，宁可整行回退到较旧的一天），`fact.trade_date` 就是那个数据日、`fact.stale` 为「不是今天」，行内 `flow_missing` 表示该板块当日无资金流（`change_pct`/`main_net` 为 `null`）；两张表没有共同交易日时返回 `gap` 而不是拼行 |
+| GET | `/market/sector-board?kind=&q=&sort=share\|change\|zt&page=&page_size=` | 板块榜（本地库）：成交额占比 + 水位 crowd + 占比分位，支持拼音搜索与分页。**返回该 kind 全量后再分页**：`fact.boards` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是该 kind 板块总数（2026-11-23 行业 496 / 概念 500，合计 996；旧 `limit=600` 参数已删除，单 kind 从未触顶）。**同一行的所有数值只来自一个交易日**（水位 `sector_daily` 与资金流 `sector_flow_daily` 取共同最新日，宁可整行回退到较旧的一天），`fact.trade_date` 就是那个数据日、`fact.stale` 为「不是今天」，行内 `flow_missing` 表示该板块当日无资金流（`change_pct`/`main_net` 为 `null`）；两张表没有共同交易日时返回 `gap` 而不是拼行 |
 | GET | `/market/sector-pool?kind=&limit=` | 板块资金池（本地库）：最新资金流日的主力净流入/净流出前 N |
 | GET | `/market/sector/{sector_code}/profile?days=` | 板块详情（本地库）：概况 + 近 N 日占比/资金曲线 + 成分股。头部 `change_pct`/`main_net` 与 `trade_date` 同日，缺资金流时是 `null` + `flow_missing`/`flow_trade_date` |
 | GET | `/market/sector/{sector_code}/members` | 板块成分股（`BK0475` 这类板块代码） |
 | GET | `/market/sector/{sector_code}/flow-history?days=90` | 板块主力净流入历史（日线） |
 | GET | `/market/ranking?sort=&direction=&page=&page_size=` | 全市场个股排行（涨跌幅/成交额/换手率），**服务端分页**，`items` 为当页，`pagination.total` 为 A 股总数（约 5900），`count` 与 `pagination.total` 相等 |
 | GET | `/market/auction-board?page=&page_size=&order=&filter=&q=` | 集合竞价全表（竞价额/竞价涨幅排序，涨停/高开筛选，代码/名称/拼音首字母搜索），服务端分页；数据源为 `auction-snapshot` 每日 09:25–09:31 采集的 `auction_daily`。分页信封：`fact.rows` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是全表只数 |
+| GET | `/market/auction?date=&limit=&page=&page_size=` | 集合竞价榜（按竞价额倒序，09:25 定盘）。**SQL 分页**：`limit`（旧前端）= 首页页大小，翻页用 `page`/`page_size`；`fact.rows` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日有竞价数据的股票总数（2026-11-20 实测 5523，旧实现只回前 50 且无 total）。当日没有竞价数据 → `data.gap`（不是「截断成 0 条」） |
 | GET | `/market/search?q=&limit=&kind=` | 个股 + 板块模糊搜索（代码/名称/全拼/首字母，精确代码优先；limit 1–50） |
 | GET | `/market/index-snapshot` | 6 个 A 股指数最新点位 + 10 个外盘（盘中缺当日时按指数补实时；外盘缺失 `unavailable=true`，不换标的）。每个 index 带 `as_of`（真实数据日）与 `stale`（最新一根不是今天时为 true，前端标「截至 MM-DD」）——顶层 `trade_date` 是交易日，不代表点位属于当天 |
 | GET | `/market/overseas?symbols=&count=` | 外盘指数**日线/收盘级**（只读库 `overseas_kline`，16:20 同步；请求路径不打上游）。`symbols` 逗号分隔，认 `100.NDX` / `HSI` / `IXIC` / `道指` 等，缺省=全部已配置 10 个；`count` 1–60，默认 1。每标的 `symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source`；**`pct_chg` 是 ratio**（0.0203 = +2.03%，由 close/prev_close 现算，不信库里 `change_pct` 的混口径）。库里没有的标的字段全 `null` + `fact.gaps` 说明（HTTP 仍 200）；`is_final=false` 是该交易日未收盘（值截至 `as_of` 的采集时刻）；`stale=true` 是同步落后于预期交易日 |
-| GET | `/market/news?q=&source=&topic=&days=&date=&page=&page_size=` | 资讯（本地 `news` 表；`news-collect` 每 20 分钟并发采财联社 / 华尔街见闻 / 同花顺三源；`limit` 1–100；不传 `source` 时按标题同题去重（主源 `cls > wscn > ths`），传 `source` 时只回该源且不归并；`topic` 按 `topics.sectors[].name` 过滤，与其它条件 AND）。分页信封：`fact.news` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是去重后的总条数（`count` 曾是本页条数，已按统一口径改正），扁平 `page/page_size/total/total_pages` 为兼容旧前端的同值字段 |
+| GET | `/market/news?q=&source=&topic=&days=&date=&page=&page_size=` | 资讯（本地 `news` 表；`news-collect` 每 20 分钟并发采财联社 / 华尔街见闻 / 同花顺三源；`limit` 1–100；不传 `source` 时按标题同题去重（主源 `cls > wscn > ths`），传 `source` 时只回该源且不归并；`topic` 按 `topics.sectors[].name` 过滤，与其它条件 AND）。分页信封：`fact.news` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是去重后的总条数（`count` 曾是本页条数，已按统一口径改正），扁平 `page/page_size/total/total_pages` 为兼容旧前端的同值字段。`truncated`/`complete`/`page_note` 同其它列表；全量扫描上限 `NEWS_SEARCH_MAX=60000`，`fact.scan_truncated=true` 表示库大到顶到上限、此时 `total` 只是下界（2026-11-24 前上限 20000，真库 20296 行已被静默少算 296 条） |
 | GET | `/market/news/stats?q=&source=&days=&date=` | 资讯原始统计（不去重）：`total` / `by_source` / `by_day` / `by_topic`（题材计数 Top15）。`source` 只收窄题材榜（切媒体时题材分布跟着变）；`total` / `by_source` / `by_day` 始终全量口径，不因 `source` 归零 |
 | GET | `/market/quotes?codes=600000,000001` | 批量行情（自选表补价用，≤50 只；拿不到的进 `missing`，不当 0） |
 
