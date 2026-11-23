@@ -59,9 +59,11 @@ export function RoleCreateDialog({
   const [form, setForm] = useState<RoleForm>({ ...EMPTY_ROLE_FORM });
   const [error, setError] = useState<string | null>(null);
 
+  // 候选 = 当前用户可见的全部打法（预设 / 自己的 / 他人 public），不按 status 过滤：
+  // 自己新建的草稿打法也要挂得上角色，界面上标「草稿」即可。
   const playbooks = useQuery({
-    queryKey: ["strategy", "playbooks", "active"],
-    queryFn: () => listPlaybooks({ status: "active" }),
+    queryKey: PLAYBOOKS_KEY,
+    queryFn: () => listPlaybooks(),
     staleTime: 60_000,
     enabled: open,
   });
@@ -69,6 +71,8 @@ export function RoleCreateDialog({
     key: item.key,
     name: item.name,
     source: item.source,
+    can_edit: item.can_edit,
+    status: item.status,
   }));
 
   useEffect(() => {

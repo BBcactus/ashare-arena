@@ -51,15 +51,23 @@ import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { useMyAgent, useSetAgentStatus } from "@/lib/user-queries";
 import { engineLabel } from "@/lib/user-auth";
 
+/**
+ * agent 详情的 tab 清单：`?tab=` 白名单与 TabsTrigger 都由这一份生成。
+ *
+ * 之前白名单是独立的字符串数组，加了 TabsTrigger/TabsContent 却忘了登记，
+ * 点进去 URL 变了又被兜底回 overview（「tab 点不开」）。单一来源后不会再有
+ * 「有按钮、没白名单」的分叉；新增 tab 时还要在下面补对应 TabsContent。
+ */
 const AGENT_TABS = [
-  "overview",
-  "subscription",
-  "manage",
-  "events",
-  "actions",
-  "notes",
-  "memory",
-];
+  { value: "overview", label: "概览" },
+  { value: "subscription", label: "订阅" },
+  { value: "manage", label: "管理" },
+  { value: "events", label: "事件" },
+  { value: "actions", label: "行动" },
+  { value: "notes", label: "日记" },
+  { value: "memory", label: "记忆" },
+  { value: "calendar", label: "日历" },
+] as const;
 
 /** 徽章悬停说明：一句话，不占版面。 */
 function Hint({
@@ -87,7 +95,9 @@ export function AgentDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const id = Number(agentId);
   const requestedTab = searchParams.get("tab") ?? "overview";
-  const tab = AGENT_TABS.includes(requestedTab) ? requestedTab : "overview";
+  const tab = AGENT_TABS.some((item) => item.value === requestedTab)
+    ? requestedTab
+    : "overview";
   const agentQuery = useMyAgent(Number.isFinite(id) ? id : null);
   const bindings = useAgentAccounts(Number.isFinite(id) ? id : null);
   const [dialog, setDialog] = useState<
@@ -204,14 +214,11 @@ export function AgentDetailPage() {
         className="space-y-3"
       >
         <TabsList className="h-auto w-full flex-wrap justify-start gap-1">
-          <TabsTrigger value="overview">概览</TabsTrigger>
-          <TabsTrigger value="subscription">订阅</TabsTrigger>
-          <TabsTrigger value="manage">管理</TabsTrigger>
-          <TabsTrigger value="events">事件</TabsTrigger>
-          <TabsTrigger value="actions">行动</TabsTrigger>
-          <TabsTrigger value="notes">日记</TabsTrigger>
-          <TabsTrigger value="memory">记忆</TabsTrigger>
-          <TabsTrigger value="calendar">日历</TabsTrigger>
+          {AGENT_TABS.map((item) => (
+            <TabsTrigger key={item.value} value={item.value}>
+              {item.label}
+            </TabsTrigger>
+          ))}
         </TabsList>
 
         <TabsContent value="subscription">
