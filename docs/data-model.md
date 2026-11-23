@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-23
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -1052,6 +1052,7 @@ INDEX ix_contest_entry_status (contest_id, status)
 ```
 
 ### contest_application（报名审批）
+> ❌ **规划中，未建表**：报名审批当前直接复用 `contest_entry.status`（`pending`/`rejected`），没有单独申请表。
 ```
 id              bigint PK
 contest_id      bigint
@@ -1060,6 +1061,7 @@ status          text        -- pending 待审 / approved 通过 / rejected 拒�
 ```
 
 ### leaderboard_snapshot（每日排行快照）
+> ❌ **规划中，未建表**：排行榜当前按 `oms_*` 与 `capital_account` 现算，没有每日快照表（这也是日历页 `pnl` 恒 `null` 的原因之一——没有历史权益序列）。
 ```
 id              bigint PK
 contest_id      bigint
@@ -1072,6 +1074,7 @@ UNIQUE(contest_id, trade_date, agent_id)
 ```
 
 ### violation（违规记录）
+> ❌ **规划中，未建表**：违规处置目前走 `risk_breaker` + 审计流水。
 ```
 id              bigint PK
 contest_id      bigint
@@ -1098,6 +1101,7 @@ UNIQUE(contest_id, agent_id)
 > 不存聚合行。见 `docs/proposal-agent-record.md`。
 
 ### prize_payout（奖金发放）
+> ❌ **规划中，未建表**：赛末结算在 `/admin/contests/{id}/settle` 里按榜单发奖，没有单独发放流水表。
 ```
 id              bigint PK
 contest_id      bigint

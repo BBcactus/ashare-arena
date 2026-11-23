@@ -371,6 +371,22 @@ export const AGENT_OUTPUT_KIND_LABEL: Record<AgentOutputKind, string> = {
   agenda: "议程",
 };
 
+/**
+ * 日历条目种类（后端 `agent/domain/calendar.py` 的 `CalendarEntryKind`）。
+ *
+ * 跟 `AgentOutputKind` 不是一套：日历还要画「排的时间点」和「被唤醒」，
+ * 这两类不是 agent 写下的产出。`memo` 先留值，切片 1 不产生。
+ */
+export type CalendarEntryKind = "note" | "plan" | "agenda" | "wake" | "memo";
+
+export const CALENDAR_ENTRY_KIND_LABEL: Record<CalendarEntryKind, string> = {
+  note: "日记",
+  plan: "计划",
+  agenda: "日程",
+  wake: "唤醒",
+  memo: "备忘",
+};
+
 export const CONTEST_STATUS_LABEL: Record<ContestStatus, string> = {
   draft: "草稿",
   published: "已发布",

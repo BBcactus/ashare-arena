@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 _HOLIDAYS_FILE = (
@@ -41,3 +41,29 @@ def is_trading_day(day: date) -> bool:
     if day.weekday() >= 5:  # 5=周六, 6=周日
         return False
     return day not in HOLIDAYS
+
+
+#: 休市表覆盖到哪一年为止。2027 是按主要节日**预估**的（见 holidays.json 的 `_note`），
+#: 2028 起根本没有表——这两年往后只能按「周一至周五」兜底，必须让调用方知道这是猜的。
+ESTIMATED_FROM_YEAR = 2027
+
+
+def is_estimated(day: date) -> bool:
+    """这一天的交易日判定是否只是预估（超出权威休市表覆盖范围）。"""
+    return day.year >= ESTIMATED_FROM_YEAR
+
+
+def day_flags(start: date, end: date) -> list[tuple[date, bool, bool]]:
+    """`[start, end]` 每个自然日的 `(日期, 是否交易日, 是否预估)`。
+
+    为什么不复用 `TradingCalendar.trading_days_between`：那是从**历史日线**倒推的，
+    未来日期还没有日线，永远返回空——日历页要看的是「未来几天排了什么」，只能按休市表自迭代。
+    """
+    if end < start:
+        return []
+    flags: list[tuple[date, bool, bool]] = []
+    day = start
+    while day <= end:
+        flags.append((day, is_trading_day(day), is_estimated(day)))
+        day += timedelta(days=1)
+    return flags

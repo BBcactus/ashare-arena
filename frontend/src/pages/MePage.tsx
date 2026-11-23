@@ -1,4 +1,13 @@
-import { BookOpen, BellRing, Bot, ChevronRight, Coins, Users, Wallet } from "lucide-react";
+import {
+  BellRing,
+  BookOpen,
+  Bot,
+  CalendarDays,
+  ChevronRight,
+  Coins,
+  Users,
+  Wallet,
+} from "lucide-react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 
@@ -11,12 +20,15 @@ import {
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useOverview } from "@/lib/account-queries";
+import { monthOf, monthRange } from "@/lib/calendar-month";
+import { useCalendar } from "@/lib/calendar-queries";
 import { useCapitalPool } from "@/lib/capital-queries";
 import { listPlaybooks, listRoles } from "@/lib/strategy-api";
 import {
   formatAmount,
   formatSignedAmount,
 } from "@/lib/format";
+import { beijingToday } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { useAgentSubscription, useSelectedAgent } from "@/lib/user-queries";
 
@@ -112,6 +124,21 @@ export function MePage() {
   });
   const roleItems = roles.data?.fact?.items ?? [];
   const playbookItems = playbooks.data?.fact?.items ?? [];
+  // 日历入口的统计就用「本月全部 agent 的并集」，跟点进去看到的第一屏一致
+  const calendarRange = monthRange(monthOf(beijingToday()));
+  const calendar = useCalendar(calendarRange.from, calendarRange.to, null);
+  const calendarDays = calendar.data?.days ?? [];
+  const calendarEntryCount = calendarDays.reduce(
+    (total, day) => total + day.entries.length,
+    0,
+  );
+  const calendarActiveDays = calendarDays.filter(
+    (day) => day.entries.length > 0,
+  ).length;
+  const calendarTradingDays = calendarDays.filter(
+    (day) => day.is_trading_day,
+  ).length;
+  const calendarPending = calendar.isLoading ? "—" : null;
   const { agent } = useSelectedAgent();
   const subscription = useAgentSubscription(agent?.agent_id ?? null);
   const sub = subscription.data;
@@ -233,6 +260,25 @@ export function MePage() {
             {
               label: "已分配",
               value: formatAmount(capital.data?.allocated_capital ?? 0),
+            },
+          ]}
+        />
+        <EntryCard
+          to="/calendar"
+          icon={<CalendarDays className="size-4" />}
+          title="日历"
+          stats={[
+            {
+              label: "本月记录",
+              value: calendarPending ?? String(calendarEntryCount),
+            },
+            {
+              label: "有记录的天",
+              value: calendarPending ?? String(calendarActiveDays),
+            },
+            {
+              label: "本月交易日",
+              value: calendarPending ?? String(calendarTradingDays),
             },
           ]}
         />

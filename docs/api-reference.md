@@ -338,12 +338,12 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 
 ### 我的（agent/calendar/tasks/config，前端「我的」栏）
 
-> ⚠️ 本节多为**规划中**：日历 / 任务 / 配置 / 桥接通道尚未落地；
+> ⚠️ 本节多为**规划中**：任务 / 配置 / 桥接通道尚未落地；**日历已落地**（见下表第一行）；
 > 已实现的身份与凭据见上文「认证与接入」，agent 列表用 `GET /agents`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/calendar?date=&range=` | 事件日历（计划/任务/盈亏/交易日/唤醒事件，时间轴视图） |
+| GET | `/calendar?from=&to=&agent_id=` | **已实现**（`backend/app/agent/api/calendar_routes.py`，用户侧需登录）。`from`/`to` 是北京日期 `YYYY-MM-DD`，**含两端**、跨度 ≤62 天（超了 422 `invalid_argument`）；`agent_id` 省略 = 当前用户全部 agent 的并集，传别人的 agent → 404 `agent.not_owned`（不暴露存在性）。返回 `{range:{from,to},days[],gaps[]}`：`days[]` 一天一格、**非交易日也返回**（`is_trading_day=false` 不空格），每项 `{date,is_trading_day,estimated,holiday,pnl,entries[]}`；`entries[]` 为 `{kind,id,title,at,status,agent_id,agent_name,source}`，`kind` ∈ `note`/`plan`/`agenda`/`wake`/`memo`。**`pnl` 本切片恒 `null`**，`gaps` 必带 `pnl.history_unavailable`（没有历史权益快照表，给 0 会被误读成那天没赚没亏）；`holiday` 恒 `null` + `holiday.name_unavailable`（休市表只有日期）；2027 起交易日按节假日预估，`estimated=true` + `trading_calendar.estimated` |
 | GET | `/tasks?status=` | 任务（agenda + plan） |
 | GET | `/agent/{id}/memory` | desk/agenda/note |
 | GET | `/agent/{id}/audit` | 审计流水 |

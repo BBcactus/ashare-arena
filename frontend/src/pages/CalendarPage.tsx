@@ -1,0 +1,150 @@
+import { useState } from "react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
+
+import { CalendarDayPanel } from "@/components/calendar/calendar-day-panel";
+import { CalendarMonth } from "@/components/calendar/calendar-month";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { monthLabel, monthOf, monthRange, shiftMonth } from "@/lib/calendar-month";
+import { useCalendar } from "@/lib/calendar-queries";
+import { beijingToday } from "@/lib/time";
+import { useMyAgents } from "@/lib/user-queries";
+
+interface CalendarPageProps {
+  /** 固定只看某个 agent（agent 详情页的「日历」tab）；省略 = 页面顶部可切「全部 / 某个」。 */
+  agentId?: number;
+}
+
+/**
+ * 日历：一天一格，看「这天 agent 做了什么」。
+ *
+ * 数字只来自已有记录（笔记 / 计划 / 日程 / 唤醒），盈亏暂无历史快照——
+ * 所以本片不画收益曲线，只保留一天的条目。
+ */
+export function CalendarPage({ agentId }: CalendarPageProps) {
+  const today = beijingToday();
+  const [month, setMonth] = useState(() => monthOf(today));
+  const [selected, setSelected] = useState<string | null>(null);
+  const [agentFilter, setAgentFilter] = useState<number | null>(null);
+
+  const fixed = agentId !== undefined;
+  const effectiveAgent = fixed ? agentId : agentFilter;
+  const range = monthRange(month);
+  const calendar = useCalendar(range.from, range.to, effectiveAgent);
+  const agents = useMyAgents(1, 100, "");
+  const agentItems = fixed ? [] : agents.data?.items ?? [];
+
+  const days = calendar.data?.days ?? [];
+  const selectedDay =
+    days.find((day) => day.date === selected) ??
+    days.find((day) => day.date === today) ??
+    days[0] ??
+    null;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-8"
+            aria-label="上个月"
+            onClick={() => {
+              setMonth((current) => shiftMonth(current, -1));
+              setSelected(null);
+            }}
+          >
+            <ChevronLeft className="size-4" />
+          </Button>
+          <span className="min-w-24 text-center text-sm font-medium tabular-nums">
+            {monthLabel(month)}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-8"
+            aria-label="下个月"
+            onClick={() => {
+              setMonth((current) => shiftMonth(current, 1));
+              setSelected(null);
+            }}
+          >
+            <ChevronRight className="size-4" />
+          </Button>
+          {month !== monthOf(today) ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setMonth(monthOf(today));
+                setSelected(today);
+              }}
+            >
+              今天
+            </Button>
+          ) : null}
+        </div>
+
+        {fixed ? null : (
+          <div className="flex flex-wrap items-center gap-1">
+            <Button
+              type="button"
+              size="sm"
+              variant={agentFilter === null ? "secondary" : "ghost"}
+              onClick={() => setAgentFilter(null)}
+            >
+              全部 agent
+            </Button>
+            {agentItems.map((agent) => (
+              <Button
+                key={agent.agent_id}
+                type="button"
+                size="sm"
+                variant={agentFilter === agent.agent_id ? "secondary" : "ghost"}
+                className="max-w-40 truncate"
+                onClick={() => setAgentFilter(agent.agent_id)}
+              >
+                {agent.name}
+              </Button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_320px]">
+        <Card>
+          <CardContent className="p-3">
+            {calendar.isLoading ? (
+              <Skeleton className="h-80 w-full" />
+            ) : calendar.error ? (
+              <p className="p-4 text-sm text-destructive">
+                {(calendar.error as Error).message}
+              </p>
+            ) : (
+              <CalendarMonth
+                month={month}
+                days={days}
+                selected={selectedDay?.date ?? null}
+                today={today}
+                onSelect={setSelected}
+              />
+            )}
+          </CardContent>
+        </Card>
+
+        <div className="lg:h-full">
+          {calendar.isLoading ? (
+            <Skeleton className="h-40 w-full" />
+          ) : (
+            <CalendarDayPanel day={selectedDay} showAgent={!fixed && agentFilter === null} />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

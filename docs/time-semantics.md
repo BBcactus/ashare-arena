@@ -83,7 +83,9 @@ code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_d
   同步、零 IO、不查库不联网——时段判断这种高频路径要能直接调。
 - **分界**（`shared/infra/calendar.py`）：`TradingCalendar.is_trading_day(d)` 中
   `d < today` 走日线 bisect，`d >= today` 走休市表纯函数。
-- **初始化**：拉一次全量指数日线，提取所有 `trade_date` 建立交易日集合（缓存 + PG 表 `trade_calendar`）。
+- **初始化**：拉一次全量指数日线，提取所有 `trade_date` 建立交易日集合（进程内缓存）。
+  **没有 `trade_calendar` PG 表**——交易日集合每次启动从日线重建，不落库（落库要多一张表 + 一份迁移，
+  而集合本身是日线的纯派生量，见 `changelog.md` 同一段的已知限制记录）。
 - **每日更新**：收盘后（15:00 后）补最新交易日；以 `index_kline` 最大 `trade_date` 为准。
   日历适配器（`EastmoneyCalendarAdapter`）的缓存 TTL 到「下一个 09:30 或今日收盘，取较近者」，
   **必须跨过 09:30 失效**——否则开盘前拿到的那份日历会一直用到 10:30 之后。
@@ -92,6 +94,9 @@ code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_d
   - `prev_trading_day(date) -> date`（"昨日"用它，不用 `date - 1 day`）
   - `next_trading_day(date) -> date`
   - `trading_days_between(start, end) -> list[date]`
+- **未来日期别走上面四个**：它们从历史日线倒推，未来没有日线——`next_trading_day(未来)` 抛
+  `NoTradingDayError`、`trading_days_between(今天, +7)` 返回 `[]`。要「往后数交易日」就用
+  `marketdata/domain/trading_days.is_trading_day` 自己迭代（日历月视图的 `day_flags()` 就是这么做的）。
 - **时段判断也要判交易日**：`is_continuous_trading()` 只看时分不看星期，周日 09:33 同样是
   `MORNING`。凡是要"在盘中做点什么"的地方（pulse 巡检 / watch 评估 / 行情快照），
   必须 `is_continuous_trading()` **且** `is_trading_day()`；`force=True` 是人工补采/强制巡检，

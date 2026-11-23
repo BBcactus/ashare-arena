@@ -23,6 +23,7 @@ import {
   AgentNotes,
 } from "@/components/agents/agent-feed";
 import { AgentHistory } from "@/components/agents/agent-history";
+import { CalendarPage } from "@/pages/CalendarPage";
 import {
   BindEngineDialog,
   ConfirmAgentDialog,
@@ -210,6 +211,7 @@ export function AgentDetailPage() {
           <TabsTrigger value="actions">行动</TabsTrigger>
           <TabsTrigger value="notes">日记</TabsTrigger>
           <TabsTrigger value="memory">记忆</TabsTrigger>
+          <TabsTrigger value="calendar">日历</TabsTrigger>
         </TabsList>
 
         <TabsContent value="subscription">
@@ -388,6 +390,9 @@ export function AgentDetailPage() {
         </TabsContent>
         <TabsContent value="memory">
           <AgentMemory agentId={id} />
+        </TabsContent>
+        <TabsContent value="calendar">
+          <CalendarPage agentId={id} />
         </TabsContent>
       </Tabs>
 

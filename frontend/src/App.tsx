@@ -31,6 +31,7 @@ import { MarketPage } from "@/pages/MarketPage";
 import { NewsPage } from "@/pages/NewsPage";
 import { NotificationsPage } from "@/pages/NotificationsPage";
 import { RecordsPage } from "@/pages/RecordsPage";
+import { CalendarPage } from "@/pages/CalendarPage";
 import { SectorsPage } from "@/pages/SectorsPage";
 import { IndexDetailPage } from "@/pages/IndexDetailPage";
 import { StockDetailPage } from "@/pages/StockDetailPage";
@@ -89,6 +90,7 @@ export default function App() {
           <Route path="/watchlist" element={<WatchlistPage />} />
           <Route path="/arena" element={<ArenaPage />} />
           <Route path="/records" element={<RecordsPage />} />
+          <Route path="/calendar" element={<CalendarPage />} />
           <Route path="/me" element={<MePage />} />
           <Route path="/notifications" element={<NotificationsPage />} />
           <Route path="/me/agents" element={<AgentsPage />} />

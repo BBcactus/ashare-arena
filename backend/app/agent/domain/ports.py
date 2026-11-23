@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Protocol
 
+from app.agent.domain.calendar import CalendarEntry
 from app.agent.domain.models import (
     AgendaItem,
     AgendaKind,
@@ -408,3 +409,17 @@ class WatchQuotePort(Protocol):
     """watch 评估所需的行情端口：只取当前快照，不落库、不写行情。"""
 
     async def get_quotes(self, codes: list[str]) -> dict[str, WatchQuote]: ...
+
+
+class CalendarRepositoryPort(Protocol):
+    """日历聚合读端口：跨 agent 一次查齐 `[start, end)` 内的条目。
+
+    为什么单独一个端口而不是塞进 `AgentRepositoryPort`：日历要读 `run_record`
+    （shared/events 的表），而 agent 仓储不该为了一个只读聚合长出跨域查询。
+    """
+
+    async def collect_entries(
+        self, *, agent_ids: list[int], start: datetime, end: datetime
+    ) -> list[CalendarEntry]:
+        """返回区间内全部条目（含 agent_name），按 `at` 升序。"""
+        ...
