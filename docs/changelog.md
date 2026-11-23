@@ -12,6 +12,10 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### 📋 核查（只查未改）：用户端数据全面核查（2026-11-23）
+
+- 新增 [data-audit-2026-11-23](data-audit-2026-11-23.md)：盘后逐接口 + 对库核查 23 个用户端页面，产出 24 条问题（严重 8 / 中等 9 / 轻微 7）。最严重三条：①指数盘后仍显示 11-20 且页面不写日期（`index_kline` 今日 0 行 + 前端只渲染时分）；②板块资金流当日无数据时填 0（`db_snapshot.get_sector_flow`），全表显示 ¥0；③封板时间按 UTC 切片显示，01:25 而非 09:25。本片**未改任何业务代码**，修复工作留给对应切片。
+
 ### ✅ 已落地：agent 只该看到自己的事件（投递收敛扩展到 `agent.*` + 读侧作用域 + prompt 纠偏）（2026-11-23）
 
 - 事故（owner 2026-11-23 下午，看 agent 3 第一条唤醒 prompt）：①「事件内容」是 agent 4 的议程（`{'kind':'plan','agent_id':4,...}`）；②「最近事件」里出现 `agent.deleted · 71 阿戊`、`agent.unbound · 71`（owner 用 admin 账户建的测试 agent）；③「你的委托边界：本金 ?、单票上限 0.2…」读的是 11-22 已删的 `agent.capital`。真库证据：`agent.agenda_due` event 5064/5389/8228/8740 的 `payload.agent_id=3`，`wake_queue` 里却是 `[3, 4]`；event 4189/4190 是 agent 71 的 `agent.deleted` / `agent.unbound`。
