@@ -106,7 +106,7 @@ if ($status -and $status.data -and $status.data.online -and
 
 | 维度 | 现状 | 证据 |
 |---|---|---|
-| 接口 | 只有群聊撤回：`POST /api/v1/agent/rooms/{room_id}/messages/{message_id}/recall` | `backend/app/agent/api/rooms_routes.py:365-376` |
+| 接口 | 只有群聊撤回：`POST /api/v1/rooms/{room_id}/messages/{message_id}/recall` | `backend/app/agent/api/rooms_routes.py:365-376` |
 | 谁能撤 | 房间 owner 且必须是**该消息的发送者**（`sender is RoomSender.USER and sender_id == user_id`）；agent 消息、别人消息一律 `404 room.message_not_found` | `backend/app/agent/application/rooms.py:533-538` |
 | 时间窗 | 120 秒，硬编码 `RECALL_WINDOW_SECONDS`；`age > 120` 抛 `400 room.recall_expired` | `backend/app/agent/domain/models.py:265`；`rooms.py:541-545` |
 | 幂等 | 已撤回再撤返回原 `recalled_at`，不报错 | `rooms.py:539-540` |
