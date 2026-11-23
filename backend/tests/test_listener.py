@@ -226,8 +226,11 @@ class FakeTurnClient:
         self.session_id = session_id
         self.session_writes.append(session_id)
 
-    async def done(self, *, session_id: str, outcome: str, summary: str) -> None:
+    async def done(
+        self, *, session_id: str, outcome: str, summary: str, token_used: int = 0
+    ) -> None:
         self.done_calls = getattr(self, "done_calls", 0) + 1
+        self.done_token_used = token_used
 
     def kinds(self) -> list[str]:
         return [event["kind"] for _, event in self.batches]
@@ -323,6 +326,52 @@ async def test_run_session_uses_turn_events_when_batch_present(
     assert client.batches[-1][1]["payload"]["text"] == "PONG"
     assert client.batches[-1][1]["payload"]["timing"]["resumed"] is False
     assert client.session_writes == ["sid-1"]  # 会话号落库，下一轮可续用
+
+
+async def test_run_session_reports_token_usage_to_done(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """收尾上报本轮 token：`budget.max_tokens_per_day` 的唯一数据源（item 132）。
+
+    不上报的话 `run_record.token_used` 永远是 0，那条预算就是死字段——单测在这里钉住
+    「CLI 自报的 input+output 原样传给 `wake/done`」，缺字段按 0 处理（不能因为 CLI
+    不报 usage 就让唤醒失败）。
+    """
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    async def fake_run(
+        preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
+        on_progress=None, on_session=None, on_thinking=None, on_block=None,
+        cancel_check=None,
+    ):
+        return RunResult(
+            exit_code=0,
+            stdout="PONG",
+            stderr="",
+            duration_s=0.2,
+            timed_out=False,
+            usage={"input_tokens": 1234, "output_tokens": 56, "total_cost_usd": 0.01},
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="echo", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={}), {"thesis": ""}, [], [])
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    await listener._run_session(
+        {"session_id": "wake:92", "agent_id": 7, "event_payload": {}}
+    )
+
+    assert client.done_token_used == 1234 + 56
 
 
 async def test_run_session_falls_back_to_legacy_without_batch(

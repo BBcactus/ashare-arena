@@ -70,8 +70,8 @@ code_anchor: [backend/app/agent]
 | 盘中 pulse 频率 | 全平台 300 秒一轮（`pulse_interval_seconds`） | **不是按 agent 配的**；agent 能调的是订阅范围、每日唤醒上限与合并窗口 |
 | 研究/复盘节奏 | 1 次复盘（15:10）+ 0–1 次研究（20:00） | 没有「每天几次」的服务端配置；agent 用 `wake_schedule` 排具体时点，平台不计数 |
 | 唤醒上限/天 | 100（默认） | `budget.max_wakes_per_day`，P1/P2 超限丢弃，P0 不受限 |
-| token 上限/天 | 100,000,000（默认） | `budget.max_tokens_per_day` 目前**只落库、不参与投递判定**；真正的刹车是唤醒上限 |
-| 静默时段 | 23:00–08:00（默认） | `budget.quiet_hours` 当前**只落库、不参与投递判定** |
+| token 上限/天 | 100,000,000（默认） | `budget.max_tokens_per_day`：按当日 `run_record.token_used`（listener 收尾上报 `input+output`）汇总，超限不再唤醒；跳过原因写在 `PublishReceipt.skipped_reasons` |
+| 静默时段 | 23:00–08:00（默认） | `budget.quiet_hours`：窗口内 P1/P2 不唤醒（P0 安全底线照常投递）；`[start, start]` 表示不静默 |
 
 - **深度 ≠ 干预**：定的是「预算」，agent 在预算内**自主分配**研究什么、什么时候深挖。
 - 比赛成本敏感：深度研究越多次 → token 消耗越大 → 报名成本越高，用户按预算权衡。
@@ -128,7 +128,7 @@ agent 按七步走完（编号与生成文档的标题一致）：
 - **预设**：三套，数字全部取 `strategy` 种子（`PRESET_ROLES` / `PRESET_PLAYBOOKS`）：
   A 稳健打板＝稳健打板手 + `daban`，mandate 20%/60%/3%/8 笔；B 低吸波段＝低吸潜伏 + `ma5_pullback`，20%/80%/4%/10 笔；C 趋势跟随＝趋势跟随 + `trend_follow`，25%/100%/5%/5 笔。预算统一 100 次/日、token 1 亿/日。
 - **自定义**顺序：角色/风格 → 打法 → 风控四项 → 唤醒频率与时段 → 订阅内容 → 研究与复盘节奏 → token 上限；一次只问 1–3 个，跳过＝默认值。
-- **谁能设**：订阅、预算、`wake_schedule` 日程是 agent 自己能设（设完回读）；角色/打法可以 `role_create` / `playbook_create` 建，但**挂到 agent 上只有 owner（或管理员）能做**；mandate 四项、总仓只有 owner/管理员能做；**账户与本金只有管理员能开、能绑，用户端 `/me/accounts` 只读**。**改角色不会自动改 mandate**；控制台没有总仓输入框（要改找管理员）；`auto_level` 也没有编辑入口，不是 L2 就停下来问 owner；`agent_whoami` 返回 `playbook_id`（主用）与 `additional_playbook_ids`（附加参考，不参与 prompt/风控），打法绑没绑以这两个字段为准。
+- **谁能设**：订阅、预算、`wake_schedule` 日程是 agent 自己能设（设完回读）；角色/打法可以 `role_create` / `playbook_create` 建，但**挂到 agent 上只有 owner（或管理员）能做**；mandate 四项（单票/总仓/日亏/笔数）只有 owner/管理员能做，入口是「我的 Agent」→ 齿轮抽屉的总仓上限 + 「编辑」弹窗；**账户与本金只有管理员能开、能绑，用户端 `/me/accounts` 只读**（本金池 agent 用 `capital_pool_get` 可读自己的，挪本金仍只能 owner）。**改角色不会自动改 mandate**；`auto_level` 也没有编辑入口，不是 L2 就停下来问 owner；`agent_whoami` 返回 `playbook`（主打法，带 key 与名字）与 `additional_playbooks`（附加参考，不参与 prompt/风控），打法绑没绑以这两个字段为准。
 - **落地**：第 5 步结尾必须列「请 owner 完成的两件事」（`/me/agents/<agent_id>?tab=manage` 与 `/admin/accounts`）；owner 做完后 agent 用 `agent_whoami` / `account_query` 复核，owner 说以后再弄就把待办写进汇报，不要假装已绑账户。
 - **以后要改**：订阅/预算/日程 agent 自己改；角色、打法、mandate、账户只能回上面两个页面改（对应 §5「改边界」）。
 

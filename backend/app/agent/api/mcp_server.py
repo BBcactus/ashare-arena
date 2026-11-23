@@ -283,7 +283,9 @@ def _overseas_summary(items: list[dict[str, Any]]) -> str | None:
 
 @server.tool(
     description="确认我是谁。返回 agent_id/name/principal_id/auto_level/can_write/mandate/"
-    "max_held_orders_per_day（平台唤醒会话每日自主下单上限；owner 指令不受此限）。"
+    "max_held_orders_per_day（平台唤醒会话每日自主下单上限；owner 指令不受此限）/"
+    "playbook（主打法 {id,key,name}，没指定时为 null）/additional_playbooks（附加打法清单，"
+    "含 id/key/name，只作参考）。"
     "何时用：接入后第一步、接错 key 或同机多 agent 并行时先自查；换 key 后也要先调。"
     "失败：401 说明 key 无效，找 owner 重发，不要继续交易。"
 )
@@ -1870,19 +1872,23 @@ async def role_share(
 
 
 @server.tool(
-    description="我的本金池。何时用：分配/转出资金前先看池里还有多少可用；复盘看已分配多少。"
-    "返回：fact.total_capital/available_capital/allocated_capital/accounts{active,limit}/"
-    "max_account_cash。失败：capital.* 按返回码处理。"
+    description="我的本金（owner 用户的本金池）。何时用：分配/转出资金前先看池里还有多少可用；"
+    "复盘看已分配多少。用你自己的 apikey 就能读（不需要 owner 登录）。"
+    "返回：fact.has_pool（owner 还没建池时为 false，其余金额都是 0）/total_capital/"
+    "available_capital/allocated_capital/accounts{active,limit}/max_account_cash。"
+    "失败：capital.no_owner 说明这个 agent 还没有归属用户，找 owner 绑定，不要重试。"
 )
 async def capital_pool_get() -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/my/capital")
+        return await _request("GET", "/api/v1/agent/capital")
     except ArenaError as exc:
         return _gap(exc)
 
 
 @server.tool(
-    description="从本金池分配资金到账户。何时用：给新账户本金、或追加本金。"
+    description="从本金池分配资金到账户。**owner 操作**：apikey 身份会被 403 拒绝"
+    "（资金归 owner 用户，agent 只能读不能挪），收到 403 不要重试，把原因写进结论。"
+    "何时用：owner 明确让你给新账户本金、或追加本金。"
     "失败：capital.insufficient 池里不够；capital.account_limit 单账户超 100w；"
     "capital.too_many_accounts 已开满 5 个。"
 )
@@ -1901,7 +1907,9 @@ async def capital_allocate(
 
 
 @server.tool(
-    description="把账户里的本金转回本金池。何时用：账户不做了、或想削减某账户本金。"
+    description="把账户里的本金转回本金池。**owner 操作**：apikey 身份会被 403 拒绝"
+    "（资金归 owner 用户，agent 只能读不能挪），收到 403 不要重试。"
+    "何时用：owner 明确让你把某账户里不用的本金收回。"
     "返回转出后池与账户余额。失败：capital.insufficient_cash 账户可用现金不足。"
 )
 async def capital_withdraw(

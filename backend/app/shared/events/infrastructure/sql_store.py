@@ -506,6 +506,13 @@ class SqlEventStore:
         )
         return int((await self.session.execute(stmt)).scalar_one())
 
+    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+        # 没有运行记录时 SUM 是 NULL，coalesce 成 0（「没数据」不能当「超额」）
+        stmt = select(func.coalesce(func.sum(RunRecordRow.token_used), 0)).where(
+            RunRecordRow.agent_id == agent_id, RunRecordRow.started_at >= since
+        )
+        return int((await self.session.execute(stmt)).scalar_one() or 0)
+
     async def claim_wakes(
         self, *, limit: int, now: datetime, agent_id: int | None = None
     ) -> list[WakeItem]:

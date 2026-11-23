@@ -1,0 +1,200 @@
+"""发布侧三道预算闸：静默时段 / 每日唤醒笔数 / 每日 token 预算（item 132）。
+
+修复前 `wake_policy.budget` 里的 `quiet_hours` 与 `max_tokens_per_day` 只做入参校验、
+落库后没有任何消费点（`docs/agent-wake-flow.md` §6 缺口 2/5），agent 配了也白配。
+这里把「什么情况下不唤醒、为什么」钉死：
+
+- 静默时段按**上海墙上时间**判断，支持 `[23, 8]` 这种跨零点窗口；
+- token 预算的数据源是 `run_record.token_used`（listener 收尾上报），没有记录算 0，
+  **缺数据不当超预算**（宁可多叫醒一次，也别因为没上报把整条链路静音）；
+- P0 事件（风控/止损/删除）绕过全部三道预算闸；
+- 每次跳过都写进 `PublishReceipt.skipped_reasons`，日志里能按原因码 grep。
+
+不连库：`FakeStore` 只实现 `PublishEvent` 用到的那几个方法。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+import pytest
+
+from app.shared.events.application.publish import (
+    SKIP_QUIET_HOURS,
+    SKIP_TOKEN_BUDGET,
+    SKIP_WAKE_BUDGET,
+    PublishEvent,
+)
+from app.shared.events.domain.models import (
+    EventRecord,
+    NewEvent,
+    WakePolicyRecord,
+)
+from app.shared.kernel.time import CN_TZ
+
+AGENT_ID = 7
+# P1：走预算闸；P0 用来验证「风控不能被预算吞掉」
+P1_TYPE = "market.news_flash"
+P0_TYPE = "risk.stop_loss"
+
+
+def _at(hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 11, 24, hour, minute, tzinfo=CN_TZ)
+
+
+class FakeStore:
+    """只够 publish 跑完的内存实现：单 policy、单 agent、可注入当日用量。"""
+
+    def __init__(self, budget: dict[str, object], *, wakes_today: int = 0, tokens_used: int = 0):
+        self.policy = WakePolicyRecord(
+            agent_id=AGENT_ID,
+            subscribe_on=["market.*", "risk.*"],
+            subscribe_where={},
+            priority=1,
+            budget=budget,
+        )
+        self.wakes_today = wakes_today
+        self.tokens_used = tokens_used
+        self.enqueued: list[tuple[int, int]] = []
+        self.commits = 0
+
+    async def append(self, event: NewEvent) -> tuple[EventRecord, bool]:
+        record = EventRecord(
+            id=1,
+            type=event.type,
+            severity=event.severity if event.severity is not None else 1,
+            subject_type=event.subject_type,
+            subject_id=event.subject_id,
+            payload=event.payload,
+            dedupe_key=event.dedupe_key or "dedupe",
+            origin=event.origin,
+            trace_id=event.trace_id or "trace",
+            as_of=event.as_of or _at(10),
+            created_at=_at(10),
+        )
+        return record, True
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def list_policies(self) -> list[WakePolicyRecord]:
+        return [self.policy]
+
+    async def count_wakes_since(self, agent_id: int, since: datetime) -> int:
+        assert agent_id == AGENT_ID
+        return self.wakes_today
+
+    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+        assert agent_id == AGENT_ID
+        return self.tokens_used
+
+    async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
+        return False
+
+    async def enqueue_wake(
+        self,
+        *,
+        event_id: int,
+        agent_id: int,
+        priority: int,
+        run_after: datetime | None = None,
+    ) -> bool:
+        self.enqueued.append((event_id, agent_id))
+        return True
+
+
+async def _publish(store: FakeStore, *, event_type: str, now: datetime):
+    return await PublishEvent(store).execute(
+        NewEvent(type=event_type, subject_type="market", subject_id="600000"),
+        now=now,
+    )
+
+
+# --------------------------------------------------------------------- 静默时段
+
+
+@pytest.mark.asyncio
+async def test_quiet_hours_skips_wake_and_records_reason() -> None:
+    """23:30 落在 [23, 8] 里：不唤醒，回执带原因，队列里也没有。"""
+    store = FakeStore({"quiet_hours": [23, 8]})
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(23, 30))
+
+    assert receipt.woken_agents == []
+    assert receipt.skipped_agents == [AGENT_ID]
+    assert receipt.skipped_reasons == {AGENT_ID: SKIP_QUIET_HOURS}
+    assert store.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_quiet_hours_wraps_midnight() -> None:
+    """跨零点窗口 [22, 6]：03:00 静默，12:00 正常投递。"""
+    quiet = FakeStore({"quiet_hours": [22, 6]})
+    assert (await _publish(quiet, event_type=P1_TYPE, now=_at(3))).woken_agents == []
+
+    awake = FakeStore({"quiet_hours": [22, 6]})
+    assert (await _publish(awake, event_type=P1_TYPE, now=_at(12))).woken_agents == [
+        AGENT_ID
+    ]
+
+
+@pytest.mark.asyncio
+async def test_quiet_hours_empty_window_means_no_quiet() -> None:
+    """`[0, 0]` 是空区间（不静默），不是「整天静默」——写反了不该让 agent 收不到唤醒。"""
+    store = FakeStore({"quiet_hours": [0, 0]})
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(0, 30))
+    assert receipt.woken_agents == [AGENT_ID]
+
+
+@pytest.mark.asyncio
+async def test_p0_bypasses_all_budgets() -> None:
+    """P0（止损/风控）在静默时段、预算耗尽时照样唤醒。"""
+    store = FakeStore(
+        {"quiet_hours": [23, 8], "max_wakes_per_day": 1, "max_tokens_per_day": 100},
+        wakes_today=99,
+        tokens_used=10_000,
+    )
+    receipt = await _publish(store, event_type=P0_TYPE, now=_at(23, 30))
+    assert receipt.woken_agents == [AGENT_ID]
+    assert receipt.skipped_reasons == {}
+
+
+# --------------------------------------------------------------------- token 预算
+
+
+@pytest.mark.asyncio
+async def test_token_budget_exhausted_skips_wake() -> None:
+    store = FakeStore({"max_tokens_per_day": 1_000}, tokens_used=1_000)
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10))
+
+    assert receipt.woken_agents == []
+    assert receipt.skipped_reasons == {AGENT_ID: SKIP_TOKEN_BUDGET}
+    assert store.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_token_budget_under_limit_still_wakes() -> None:
+    store = FakeStore({"max_tokens_per_day": 1_000}, tokens_used=999)
+    assert (await _publish(store, event_type=P1_TYPE, now=_at(10))).woken_agents == [
+        AGENT_ID
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dirty_token_budget_does_not_mute() -> None:
+    """预算值解析不出来（脏 JSONB）时按「不限额」处理，不能读成 0 把链路静音。"""
+    store = FakeStore({"max_tokens_per_day": "not-a-number"}, tokens_used=10**9)
+    assert (await _publish(store, event_type=P1_TYPE, now=_at(10))).woken_agents == [
+        AGENT_ID
+    ]
+
+
+# --------------------------------------------------------------------- 唤醒笔数
+
+
+@pytest.mark.asyncio
+async def test_wake_budget_skip_reason() -> None:
+    """唤醒笔数超限也要留原因（原来只记 agent id，无法区分「没订阅」）。"""
+    store = FakeStore({"max_wakes_per_day": 3}, wakes_today=3)
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10))
+
+    assert receipt.skipped_reasons == {AGENT_ID: SKIP_WAKE_BUDGET}
+    assert store.enqueued == []

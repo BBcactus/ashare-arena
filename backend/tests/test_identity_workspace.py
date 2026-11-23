@@ -313,6 +313,10 @@ class FakeEventStore:
 
     async def count_wakes_since(self, agent_id: int, since: datetime) -> int:
         return 0
+    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+        # 测试里没有运行记录（= 0 token），token 预算不生效；要测超预算的用例自带假实现
+        return 0
+
 
     async def commit(self) -> None:
         self.commits += 1
@@ -1016,4 +1020,6 @@ def test_receipt_shape_is_stable() -> None:
         "created",
         "woken_agents",
         "skipped_agents",
+        # item 132：跳过原因（agent_id → 原因码），与 skipped_agents 一一对应
+        "skipped_reasons",
     }

@@ -28,7 +28,7 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 | 1 | 事件产生 | `backend/app/shared/events/application/publish.py:107` `PublishEvent.execute` | 五道关：类型注册 → dedupe → 订阅匹配 → 回灌防护 → 预算/合并 |
 | 2 | 按主角收敛 | `publish.py:76` `_account_scoped_account_id` + `publish.py:154` `AccountAudiencePort.agents_for_account` | 只有 `trading.*` / `risk.*` 带 `payload.account_id` 时收敛；实现见 `backend/app/shared/events/infrastructure/directory.py:80` |
 | 3 | 订阅匹配 | `backend/app/shared/events/domain/matching.py:82` `match_subscription` | `on` 通配 → `where` → `targeted_away` → `is_reflow`，顺序固定 |
-| 4 | 预算与合并 | `publish.py:202-227` | P0 不受预算、不合并；其余按 `max_wakes_per_day` 和同类型 pending 合并。**`max_tokens_per_day` 当前没有执行点**（见 §1.7） |
+| 4 | 预算与合并 | `publish.py:256-323` | P0 不受预算、不合并；其余依次过 `quiet_hours` → `max_wakes_per_day` → `max_tokens_per_day` → 同类型 pending 合并，每个跳过都记原因（§1.7） |
 | 5 | 入队 | `publish.py:186` → `SqlEventStore.enqueue_wake` | `wake_queue.status=queued`，`run_after=now + coalesce_ms/1000` |
 | 6 | 领取 | `backend/app/shared/events/api/routes.py:274` `POST /wakes/claim` → `ClaimWakes`（`wake.py:68`） | `claim_wakes` 先置 `claimed`，`ClaimWakes` 再置 `running` 并 `open_run`（`run_record.state=running`） |
 | 7 | listener 起 CLI | `backend/app/agent/listener/daemon.py:301` `_drain`；`runner.py:268` `run_cli_streaming` | 单实例、串行；SSE 只是通知，**不认领**（`PeekWakes`） |
@@ -64,8 +64,10 @@ flowchart TD
   M2 -- 是 --> K2["skipped: targeted_away"]
   M2 -- 否 --> M3{"origin=agent:<自己><br/>且 60s 内？"}
   M3 -- 是 --> K3["skipped: reflow 防自激"]
-  M3 -- 否 --> B{"④ 预算与合并<br/>publish.py:171-186"}
-  B -- "非 P0 且当日已满<br/>max_wakes_per_day" --> K4["skipped: budget"]
+  M3 -- 否 --> B{"④ 预算与合并<br/>publish.py:282-321"}
+  B -- "非 P0 且落在 quiet_hours" --> K6["skipped: quiet_hours"]
+  B -- "非 P0 且当日已满<br/>max_wakes_per_day" --> K4["skipped: wake_budget"]
+  B -- "非 P0 且当日 token 超预算" --> K7["skipped: token_budget"]
   B -- "非 P0 且已有同类型<br/>pending 唤醒" --> K5["skipped: coalesce"]
   B -- 通过 --> E["⑤ enqueue_wake<br/>wake_queue status=queued<br/>run_after=now+coalesce_ms"]
   E --> L["⑥ POST /wakes/claim<br/>routes.py:274 → ClaimWakes"]
@@ -175,10 +177,17 @@ flowchart LR
 
 | 键 | 默认 | 谁在读 | 执行现状 |
 |---|---|---|---|
-| `max_wakes_per_day` | 100 | `publish.py:203-212` | **生效**：P1/P2 在 `count_wakes_since >= 上限` 时丢弃，P0 永远投递；按 `wake_queue` 行数计，重跑同一条不重复计数 |
-| `max_tokens_per_day` | 100_000_000 | 目前无人读 | **不生效**：`run_record.token_used` 没有任何上报点（2026-11-23 全表 266 行都是 0），没有可裁剪的数据。上限只是给未来 listener 上报 token 留的口径 |
-| `coalesce_ms` | 0 | `publish.py:219-226` | 生效：`run_after = now + coalesce_ms/1000` |
-| `quiet_hours` | `[23, 8]` | 无人读 | **不生效**（已知缺口，见 §6） |
+| `max_wakes_per_day` | 100 | `publish.py:290-297` | **生效**：P1/P2 在 `count_wakes_since >= 上限` 时丢弃（`skipped_reasons[agent]=wake_budget`），P0 永远投递；按 `wake_queue` 行数计，重跑同一条不重复计数 |
+| `max_tokens_per_day` | 100_000_000 | `publish.py:298-305` → `SqlEventStore.sum_tokens_since` | **生效**（item 132）：按当日 `run_record.token_used` 汇总，超限丢弃（原因 `token_budget`）。数据源是 listener 收尾时上报的 `input_tokens + output_tokens`（`daemon.py`）；没跑过当日 run 时汇总为 0，不会误伤 |
+| `coalesce_ms` | 0 | `publish.py:315-321` | 生效：`run_after = now + coalesce_ms/1000` |
+| `quiet_hours` | `[23, 8]` | `publish.py:282-288` | **生效**（item 132）：入队前按 `CN_TZ` 小时判断，静默窗口内 P1/P2 不唤醒（原因 `quiet_hours`）；`[start, start]` 视为「不静默」，支持 `[22, 6]` 跨零点 |
+
+**跳过原因可追**（item 132）：`PublishReceipt.skipped_reasons: dict[agent_id, reason]` 与
+`skipped_agents` 同序给出原因码（`reflow` / `scoped_out` / `quiet_hours` / `wake_budget` /
+`token_budget` / `coalesced` / `enqueue_conflict`），同时落一条
+`logger.info("唤醒跳过 event=%s agent=%s reason=%s")`——agent 问「为什么没叫醒我」时
+先看这里，不要靠猜。P0（`severity=0`，安全底线）**绕过静默与两道额度**：宁可多叫一次，
+也不能因为配置把止损提醒吞掉。
 
 2026-11-23 诊断口径（`python -m scripts.diagnose_wakes`）：单 agent 单日最高 84 次，
 没有撞到 100 上限，所以这次不动 `max_wakes_per_day`；token 上限从 800k 抬到 100M
@@ -424,15 +433,19 @@ sequenceDiagram
 1. **`schedule.*` 之外的节律事件仍没有发布点**：`schedule.*` 已由 agent 自己声明并在
    `AgendaDispatcher` 发布（§1.6）；但目录里其余节律型事件（如 `agent.wake_done`）仍是「有名字没发布点」，
    以实际代码为准，别照目录假设有系统定时器在发。
-2. **`quiet_hours` 只是配置，不生效**：`wake_policy.budget.quiet_hours`（默认 `[23, 8]`）在
-   `identity/application/agents.py` 里定义、在 `subscription.py` 里校验，但 `PublishEvent` 从未读取它。
-   23–8 静默当前**不存在**；要做的话应在入队前按上海时区判断，并把跳过原因写进 receipt。
+2. ~~**`quiet_hours` 只是配置，不生效**~~（item 132 已解决）：`PublishEvent` 现在入队前按
+   上海时区判断 `wake_policy.budget.quiet_hours`，静默窗口内 P1/P2 不唤醒，跳过原因写进
+   `PublishReceipt.skipped_reasons[agent] = "quiet_hours"` 并落一条 info 日志（§1.7）。
+   `[start, start]` 是「不静默」，避免「把窗口设成同一小时」被理解成全天静默。
 3. **池数据用巡检日打标**（item 85）：见 §2.2。修复前，非交易日 `force` 巡检产出的
    `market.limit_up` 不可信。
 4. **`agent.wake_done` 事件名在目录里但没有发布点**：收尾只写 `run_record` / `wake_queue`。
    要么删掉这个事件类型，要么在 `CompleteWake` 里补发——别让目录和实现各说一套。
-5. **`max_tokens_per_day` 没有执行点，也没有数据源**（item 110）：`run_record.token_used`
-   没有任何上报路径，预算比较无从做起。在 listener 回填 token 之前，这个键只是配置。
+5. ~~**`max_tokens_per_day` 没有执行点，也没有数据源**~~（item 132 已解决）：listener 收尾时
+   `daemon.py` 把 `usage.input_tokens + usage.output_tokens` 作为 `token_used` 报给
+   `POST /agent/wake/done`，`publish.py` 用 `sum_tokens_since`（当日 `run_record.token_used`
+   汇总）判定是否超限。**已知局限**：只统计「跑完并回填 usage」的 run——超时收尸的 run
+   记 0（没有上报点），所以额度是下界，不是精确账。
 6. ~~**盘后没有 `schedule.*` 发布点**~~（item 114 已解决）：`AgendaDispatcher` 按 agenda 上
    `;schedule=` 标记发布 agent 自己声明的 `schedule.*`（§1.6）。仍未做的是「系统级固定盘后任务」——
    owner 2026-11-23 明确不做，要不要盘后调度由 agent 自己声明。

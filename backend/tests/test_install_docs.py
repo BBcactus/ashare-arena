@@ -138,12 +138,16 @@ def test_step_five_asks_owner_for_init_config() -> None:
     assert "PRESET_ROLES" in text and "DEFAULT_BUDGET" in text
     assert "100 次/日" in text and "100,000,000/日" in text
     assert "改角色不会自动改 mandate" in text
-    assert "控制台没有总仓输入框" in text
-    assert "只落库、还不参与投递判定" in text
+    # item 132：总仓有了编辑入口、token 与静默时段真的会拦唤醒——文档口径随之改口径，
+    # 断言跟着改成「承诺现在成立」。反向守：别再写回「没有输入框 / 只落库」。
+    assert "总仓由 owner 在控制台改" in text
+    assert "控制台没有总仓输入框" not in text
+    assert "只落库、还不参与投递判定" not in text
+    assert "skipped_reasons" in text
     assert "少给的键会被丢掉" in text
     assert "单票不能大于总仓" in text
-    assert "`playbook_id`（主用打法）" in text
-    assert "`additional_playbook_ids`（附加参考）" in text
+    assert "`playbook`（主打法" in text
+    assert "`additional_playbooks`（附加参考清单" in text
     assert f"{BASE}/me/agents/<agent_id>?tab=manage" in text
     assert f"{BASE}/admin/accounts" in text
     assert "用户端 `/me/accounts` 只能看" in text

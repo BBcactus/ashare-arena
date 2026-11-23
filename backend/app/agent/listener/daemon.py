@@ -648,9 +648,18 @@ class Listener:
 
         outcome = DEFAULT_OUTCOME if result.ok else "blocked"
         summary = result.summary()
+        # 本轮消耗的 token 上报给服务端（`run_record.token_used`）：这是
+        # `budget.max_tokens_per_day` 的唯一数据源，不上报等于这条预算永远不生效。
+        # CLI 自报的 usage 与入口（claude/codex/opencode）有关，缺就不加（= 0）。
+        tokens_used = int(timing.get("input_tokens") or 0) + int(
+            timing.get("output_tokens") or 0
+        )
         try:
             await self.client.done(
-                session_id=session_id, outcome=outcome, summary=summary
+                session_id=session_id,
+                outcome=outcome,
+                summary=summary,
+                token_used=tokens_used,
             )
         except Exception:
             logger.exception("wake.done 失败（服务端会代关）：%s", session_id)

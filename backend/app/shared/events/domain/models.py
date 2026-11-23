@@ -166,9 +166,16 @@ class Subscriber:
 
 @dataclass(frozen=True, slots=True)
 class PublishReceipt:
-    """发布回执：幂等与投递结果。"""
+    """发布回执：幂等与投递结果。
+
+    `skipped_reasons` 与 `skipped_agents` 一一对应（agent_id → 原因码），原因是
+    **可执行的诊断口径**：`quiet_hours` / `token_budget` / `wake_budget` 是预算类，
+    `reflow` / `scoped_out` / `coalesced` / `enqueue_conflict` 是投递类。运维看到
+    「事件有了，没人被唤醒」时先看这里，再去翻日志（同一个原因也会打一条 info）。
+    """
 
     event: EventRecord
     created: bool
     woken_agents: list[int]
     skipped_agents: list[int]
+    skipped_reasons: dict[int, str] = field(default_factory=dict)

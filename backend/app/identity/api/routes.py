@@ -320,8 +320,32 @@ async def revoke_api_key(key_id: int, actor: OwnerDep):
 
 @router.get("/agent/me")
 async def me(identity: AgentIdentityDep):
-    """agent 自述：身份 + mandate + 可写性（agent 无权改）。"""
+    """agent 自述：身份 + mandate + 可写性 + 打法（agent 无权改）。
+
+    打法给两份：`playbook_id` / `additional_playbook_ids`（老键，只有 id）与
+    `playbook` / `additional_playbooks`（item 132：带 key 与名字）。**只返回当前查看者
+    可见的打法**（同一套 `is_visible_to_user`），看不到的不出现——agent 照 id 编不出
+    名字，也拿不到别人的私有打法。
+    """
     agent = identity.agent
+    viewer_user_id = identity.user_id or agent.owner_user_id
+    ids = [agent.playbook_id] if agent.playbook_id is not None else []
+    ids.extend(agent.additional_playbook_ids)
+    catalog: dict[int, object] = {}
+    if ids:
+        async with session_scope() as session:
+            catalog = await SqlRoleCatalog(session).visible_playbooks(
+                ids, viewer_user_id=viewer_user_id
+            )
+
+    def _ref(playbook_id: int | None) -> dict[str, object] | None:
+        if playbook_id is None:
+            return None
+        ref = catalog.get(playbook_id)
+        if ref is None:  # 不存在 / 不可见：id 照给，名字留空，不编
+            return {"id": playbook_id, "key": None, "name": None}
+        return {"id": ref.playbook_id, "key": ref.key, "name": ref.name}
+
     return api_ok(
         {
             "agent_id": agent.id,
@@ -336,6 +360,11 @@ async def me(identity: AgentIdentityDep):
             # 老版本 agent 读不到这两个键也不影响（没用它们做权限判定）。
             "playbook_id": agent.playbook_id,
             "additional_playbook_ids": list(agent.additional_playbook_ids),
+            # item 132：id 之外还带 key 与名字，agent 不用再调 playbook_list 反查。
+            "playbook": _ref(agent.playbook_id),
+            "additional_playbooks": [
+                ref for ref in (_ref(i) for i in agent.additional_playbook_ids) if ref
+            ],
             "memory_namespace": agent.memory_namespace,
             "max_held_orders_per_day": agent.max_held_orders_per_day,
             "mandate": {

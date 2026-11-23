@@ -32,6 +32,7 @@ _PLAYBOOKS = table(
     "playbook",
     column("id"),
     column("key"),
+    column("name"),
     column("source"),
     column("user_id"),
     column("visibility"),
@@ -97,6 +98,7 @@ class SqlRoleCatalog:
                 select(
                     _PLAYBOOKS.c.id,
                     _PLAYBOOKS.c.key,
+                    _PLAYBOOKS.c.name,
                     _PLAYBOOKS.c.source,
                     _PLAYBOOKS.c.user_id,
                     _PLAYBOOKS.c.visibility,
@@ -113,7 +115,9 @@ class SqlRoleCatalog:
                 visibility=str(row.visibility),
             ):
                 continue
-            visible[int(row.id)] = PlaybookRef(playbook_id=int(row.id), key=str(row.key))
+            visible[int(row.id)] = PlaybookRef(
+                playbook_id=int(row.id), key=str(row.key), name=str(row.name or "")
+            )
         return visible
 
     async def role_presets(self, name: str) -> list[str]:
