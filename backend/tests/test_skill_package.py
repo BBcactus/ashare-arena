@@ -15,7 +15,13 @@ import pytest
 from fastapi.routing import APIRoute
 from starlette.testclient import TestClient
 
-from app.identity.application.skill_package import build_skill_zip, render_skill_body
+from app.identity.application import skill_package
+from app.identity.application.skill_package import (
+    REFERENCE_SIZE_BUDGET,
+    TOOL_REF_FILES,
+    build_skill_zip,
+    render_skill_body,
+)
 from app.main import app
 from tests.test_mcp_tools_inventory import EXPECTED_TOOL_COUNT
 
@@ -82,9 +88,11 @@ def test_package_top_level_is_the_skill_directory() -> None:
     assert "ashare-arena/SKILL.md" in names
     for name in (
         "SKILL.md",
-        "references/tools.md",
+        *TOOL_REF_FILES,
         "references/trading-discipline.md",
-        "references/wake-and-memory.md",
+        "references/wake-flow.md",
+        "references/session.md",
+        "references/memory.md",
         "references/playbooks.md",
         "scripts/install-listener.ps1",
         "scripts/install-listener.sh",
@@ -127,16 +135,57 @@ def test_skill_md_only_references_registered_endpoints() -> None:
 # -- references -----------------------------------------------------------------
 
 
-def test_tools_reference_lists_every_registered_tool() -> None:
-    names = TOOL_ROW_RE.findall(_read("references/tools.md"))
+def test_tools_refs_together_list_every_registered_tool() -> None:
+    names: list[str] = []
+    for path in TOOL_REF_FILES:
+        if path.endswith("tools-index.md"):
+            continue
+        names += TOOL_ROW_RE.findall(_read(path))
 
-    assert names, "tools.md 里没有工具表"
-    assert len(set(names)) == EXPECTED_TOOL_COUNT
+    assert names, "tools-*.md 里没有工具表"
+    assert len(names) == len(set(names)) == EXPECTED_TOOL_COUNT
+
+
+def test_tools_index_routes_to_files_that_are_in_the_package() -> None:
+    names = set(_archive().namelist())
+    index = _read("references/tools-index.md")
+
+    assert "我要做 X" in index
+    for target in re.findall(r"`references/(tools-[a-z]+\.md)`", index):
+        assert f"ashare-arena/references/{target}" in names, target
+
+
+def test_every_reference_stays_within_the_size_budget() -> None:
+    for path in TOOL_REF_FILES + (
+        "references/trading-discipline.md",
+        "references/wake-flow.md",
+        "references/session.md",
+        "references/memory.md",
+        "references/playbooks.md",
+    ):
+        size = len(_read(path).encode("utf-8"))
+        assert size <= REFERENCE_SIZE_BUDGET, f"{path} {size} 字节，超 10KB 预算"
 
 
 def test_references_are_not_empty() -> None:
-    for name in ("trading-discipline.md", "wake-and-memory.md", "playbooks.md"):
+    for name in (
+        "trading-discipline.md",
+        "wake-flow.md",
+        "session.md",
+        "memory.md",
+        "playbooks.md",
+    ):
         assert len(_read(f"references/{name}").strip()) > 500, name
+
+
+def test_missing_docs_degrades_without_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(skill_package, "_repo_root", lambda: None)
+
+    names = _archive().namelist()
+
+    assert "ashare-arena/SKILL.md" in names
+    assert "ashare-arena/references/playbooks.md" in names
+    assert not [name for name in names if name.startswith("ashare-arena/references/tools-")]
 
 
 # -- 可复现 ---------------------------------------------------------------------

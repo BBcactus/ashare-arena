@@ -5,7 +5,7 @@
 2. 用 stub 的 `_request` 把工具调一遍，断言参数被正确透传、返回仍是 `{fact,gap,evidence,as_of}`。
 真正的「200 + 真实数据」由门禁里的端到端链路兜底，不在单测里假装。
 
-工具清单已从 SKILL.md 挪进技能包的 `references/tools.md`（SKILL.md 太贵，每次加载都进上下文），
+工具清单已从 SKILL.md 挪进技能包的 `references/tools-*.md`（SKILL.md 太贵，每次加载都进上下文），
 所以「代码 ↔ 清单」这一层对着包里的文件守。
 """
 
@@ -287,9 +287,16 @@ def _skill_text() -> str:
 
 
 def _skill_tools_text() -> str:
+    """四份 tools-*.md 拼起来：工具按场景拆开，编号仍是一份连续的 1..67。"""
     blob = build_skill_zip()
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
-        return archive.read("ashare-arena/references/tools.md").decode("utf-8")
+        parts = [
+            archive.read(name).decode("utf-8")
+            for name in archive.namelist()
+            if name.startswith("ashare-arena/references/tools-")
+            and not name.endswith("tools-index.md")
+        ]
+    return "\n".join(parts)
 
 
 def _listed_tools() -> tuple[list[str], list[int]]:

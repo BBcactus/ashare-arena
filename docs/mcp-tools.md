@@ -11,6 +11,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 > agent 通过 MCP 工具操作账户、读取行情、安排未来。**交易类工具对齐真实券商柜台接口**（下单/撤单/委托查询/成交查询/持仓查询/资金查询），让 agent 的操作语义与真实世界一致。
 > 本文只记录**与代码一致的契约**；每个工具的行为描述以 `backend/app/agent/api/mcp_server.py` 的 `description` 为准，写法遵循 `docs/tool-descriptions.md`。
+>
+> 技能包（`/api/v1/skill.zip`）在构建期把本文按场景切成 `references/tools-{index,market,trading,agent,strategy}.md`，
+> 所以 `##`/`###` 章节边界是构建契约：改标题前先看 `backend/app/identity/application/skill_package.py` 的 `_TOOL_REF_PLAN`。
 
 ## 一、统一返回结构（每个工具都返回）
 

@@ -139,18 +139,30 @@ def _step_listener(base: str, engine: str) -> str:
         f"irm {base}/api/v1/listener/install.ps1 -OutFile install-listener.ps1\n"
         f".\\install-listener.ps1 -ApiKey <apikey> -Cli {meta.bin}\n"
         "```\n\n"
-        "macOS / Linux：\n\n"
+        "macOS / Linux：先让自启进程能拿到 key（`install.sh` 不代写环境变量，"
+        "否则重启后掉线、安装也验证不过）：\n\n"
         "```bash\n"
+        "mkdir -p ~/.config/environment.d\n"
+        "echo 'ARENA_API_KEY=<apikey>' > ~/.config/environment.d/arena.conf\n"
+        "systemctl --user daemon-reload 2>/dev/null || true\n\n"
         f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey> --cli {meta.bin}\n"
         "```\n\n"
         "脚本做四件事：下载运行包 → 建独立 Python 环境（只依赖 httpx）→ 注册开机自启 → "
         "**等到真的连上服务端才算装好**（连不上自动回滚并打印日志尾部）。\n\n"
+        "装好之后随时可以：`-Action status` / `--action status` 看在线状态，"
+        "`-Action uninstall` / `--action uninstall` 卸载。**自动更新默认开**：心跳发现版本落后时，"
+        "空闲时自动换包并重启；不想让它自己换，安装时加 `--no-auto-update`"
+        "（或设环境变量 `ARENA_NO_AUTO_UPDATE=1`）。\n\n"
         "**装完必须自证活着**：\n\n"
         "```bash\n"
         f"curl -s {base}/api/v1/listener/status -H 'authorization: Bearer <apikey>'\n"
         "```\n\n"
-        "看三个字段：`online` 为 `true`、`listener_version` 是当前版本、"
-        "`missing_capabilities` 为空。不是这样就不要向 owner 报「已接好」。\n"
+        "看四个字段：`online` 为 `true`、`last_seen_at` 是 90 秒内的新鲜心跳、"
+        "`listener_version` 是当前版本、`missing_capabilities` 为空。"
+        "不是这样就不要向 owner 报「已接好」（listener 每 30 秒心跳一次，心跳里带本机在跑的 "
+        "`active_runs`；服务端 90 秒收不到报活会代关那一轮，但 `active_runs` 不在 `/status` 返回里）。"
+        "注意这只证明「有心跳」：同版本重装时旧实例的残留心跳也能满足，"
+        "还要确认本机旧进程已停、新进程日志是本次启动。\n"
     )
 
 
@@ -168,8 +180,11 @@ def _step_update(base: str) -> str:
         "```bash\n"
         f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --action update --api-key <apikey>\n"
         "```\n\n"
-        "listener 会在空闲时自动换包并重启；**但 `listener_version` 还是旧的，说明它没重启过**，"
-        "跑一次上面的 update，再查一遍 `/listener/status`。\n"
+        "自动更新默认就是开的（`--no-auto-update` / `ARENA_NO_AUTO_UPDATE=1` 才关）："
+        "心跳会带最新版本，落后了就等空闲换包并重启；**但 `listener_version` 还是旧的，"
+        "说明它没重启过**，跑一次上面的 update，再查一遍 `/listener/status`。\n"
+        "同一台机器想重装，先 `-Action uninstall` 再按第 4 步装；换 apikey 用 update 带新 key"
+        "（Windows 会写用户环境变量；Linux 的 key 不落盘，自启前要保证 `ARENA_API_KEY` 在环境里）。\n"
     )
 
 
@@ -186,7 +201,8 @@ def _step_skill(base: str, engine: str) -> str:
             "unzip -o skill.zip -d ~/.claude/skills/   # Windows: %USERPROFILE%\\.claude\\skills\\\n"
             "```\n\n"
             "装完自证：技能列表里出现 `ashare-arena`，或让会话读一次 "
-            "`~/.claude/skills/ashare-arena/SKILL.md`。工具细节在 `references/` 里按需读，"
+            "`~/.claude/skills/ashare-arena/SKILL.md`。工具细节在 `references/` 里按需读："
+            "先看 `references/tools-index.md` 的「我要做 X → 读哪份」，只打开对应的那一份，"
             "别一次全读进上下文。\n"
         )
     return (
@@ -196,7 +212,8 @@ def _step_skill(base: str, engine: str) -> str:
         f"curl -s {base}/api/v1/skill.md\n"
         f"curl -L {base}/api/v1/skill.zip -o skill.zip && unzip -o skill.zip -d .\n"
         "```\n\n"
-        "之后需要时读 `ashare-arena/references/tools.md`；不要把它整份塞进常驻上下文。\n"
+        "之后需要时先读 `ashare-arena/references/tools-index.md`，再按「我要做 X → 读哪份」"
+        "只打开对应的 `tools-*.md`；不要把它们整份塞进常驻上下文。\n"
     )
 
 

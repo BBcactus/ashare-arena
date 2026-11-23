@@ -71,7 +71,7 @@ def _base_url() -> str:
 server = MCPServer(
     name="ashare-arena",
     title="A股竞技场",
-    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 58 工具，"
+    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 67 工具，"
     "统一返回 {fact,gap,evidence,as_of}",
     version="1.2.0",
     instructions=(
