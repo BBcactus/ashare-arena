@@ -102,7 +102,7 @@ sequenceDiagram
     LIS->>CLI: 关 session(记 outcome)
 
     Note over PLT: ⑤ 异常兜底
-    alt 30 分钟没调 wake.done
+    alt 超过该任务类型的超时上限还没调 wake.done
         PLT->>HUB: 系统代关 timeout
     end
 ```
@@ -147,11 +147,11 @@ sequenceDiagram
 | 每日唤醒上限 | 每 agent 100 次（超限只投 P0，其余延后） |
 | 串行 | 同 agent 同一时刻只跑一个 session（`in_flight` 唯一约束）；新唤醒入队等 |
 | 长任务并发 | 单个 session 跑满 15 分钟仍未收尾，允许并起第二个（不阻塞其他事件），但同 agent 最多 2 并发 |
-| 超时代关 | 判据是**心跳存活**不是运行时长：run 的 `last_heartbeat_at` 超过 90 秒没被报活 → 系统代关，记 `timeout`；6 小时硬上限兜底。认领后崩溃超租约 120s 回队重试 |
+| 超时代关 | 判据是**心跳存活**不是运行时长：run 的 `last_heartbeat_at` 超过 90 秒没被报活 → 系统代关，记 `timeout`；再按任务类型的分档上限兜底（agent 会话 6 小时 / 模型调用 1 小时 / 采集 30 分钟）。认领后崩溃超租约 120s 回队重试 |
 
 ## 8. 兜底与收尾
 
-- **存活判定代关**：listener 每 30s 心跳时带上本机在跑的 `run_id`（`active_runs`），平台给这些 run 打 `last_heartbeat_at`。**90 秒**（30s × 3 次）没被报活 → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。30 分钟定时器降级为 6 小时硬上限，只防「listener 活着但一直不报这个 run」。
+- **存活判定代关**：listener 每 30s 心跳时带上本机在跑的 `run_id`（`active_runs`），平台给这些 run 打 `last_heartbeat_at`。**90 秒**（30s × 3 次）没被报活 → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。上限按任务类型分档（agent 会话 6 小时 / 模型调用 1 小时 / 采集 30 分钟，认不出的落默认档），只防「listener 活着但一直不报这个 run」。
 - **断连恢复**：Listener 崩溃/重启后，从事件流断点续传，未完成 session 标记 `crashed` 或由平台代关。
 - **产出回收**：run 结束必须有 outcome（`acted/noop/blocked`），没产出物记 `idle`，连续 3 次 idle 降频。
 

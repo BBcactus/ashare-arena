@@ -81,11 +81,11 @@ from app.shared.events.api.admin_events_routes import router as admin_events_rou
 from app.shared.events.api.routes import router as events_router
 from app.shared.events.api.subscription_routes import router as subscription_router
 from app.shared.events.application.wake import (
-    WAKE_TIMEOUT_SECONDS,
     ReapOrphanWakes,
     ReapStaleClaims,
     ReapTimeouts,
 )
+from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_error
@@ -110,7 +110,10 @@ from app.system.domain.task import CONFIG_GROUP as TASK_CONFIG_GROUP
 from app.system.domain.task import MATCHER_TASK_NAME
 from app.system.infrastructure.config_repository import SqlConfigRepository
 from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
-from app.system.infrastructure.task_run_repository import SqlTaskRunRecorder
+from app.system.infrastructure.task_run_repository import (
+    SqlTaskRunRecorder,
+    orphan_run_after_for,
+)
 from app.trading.api.admin_account_routes import router as admin_account_router
 from app.trading.api.admin_risk_routes import router as admin_risk_router
 from app.trading.api.binding_routes import router as binding_router
@@ -192,7 +195,26 @@ async def lifespan(app: FastAPI):
     # 后台「任务管理」页的暂停开关（task.<slug>.enabled），与采集端点开关是「与」关系
     task_switch = await _load_task_switch()
     app.state.task_switch = task_switch
-    task_run_history = SqlTaskRunRecorder()
+    # 长任务超时按类型分档：配置只读一次，回收点共用同一份 policy
+    timeout_policy = TimeoutPolicy.from_config(
+        settings.task_timeout_tiers, settings.task_timeout_default_seconds
+    )
+    logger.info(
+        "超时上限：%s（默认档 %ds）",
+        ", ".join(
+            f"{kind.value}={timeout_policy.cap_for(kind)}s"
+            for kind in (TaskKind.AGENT_WAKE, TaskKind.MODEL_CALL, TaskKind.TASK_RUN)
+        ),
+        timeout_policy.fallback_seconds,
+    )
+    task_run_history = SqlTaskRunRecorder(
+        # 启动回收孤儿 running 行的年龄也用分档配置（task_run 档），不再写死 2 小时
+        orphan_run_after=orphan_run_after_for(timeout_policy)
+    )
+    logger.info(
+        "孤儿 task_run 回收阈值：%ds",
+        int(task_run_history.orphan_run_after.total_seconds()),
+    )
     scheduler = DataScheduler(
         settings,
         marketdata,
@@ -215,9 +237,7 @@ async def lifespan(app: FastAPI):
     async def _reap_wakes() -> int:
         async with session_scope() as session:
             store = SqlEventStore(session)
-            reaped = await ReapTimeouts(
-                store, timeout_seconds=WAKE_TIMEOUT_SECONDS
-            ).execute()
+            reaped = await ReapTimeouts(store, policy=timeout_policy).execute()
             # 认领后进程崩了：超租约未开跑的回队列，避免一次崩溃就 dead
             requeued = await ReapStaleClaims(store).execute()
             # agent 行已不存在的残留行（三张表）

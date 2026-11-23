@@ -652,8 +652,10 @@ async def _durations(session, day_start: datetime, day_end: datetime) -> None:
         ["left", "left", "right", "left", "left"],
     )
     print(
-        "\n注：平台 `ReapTimeouts(timeout_seconds=WAKE_TIMEOUT_SECONDS=1800)` 每 60s 扫一次，"
-        "超过 30 分钟的 run 直接记 timeout；与 docs 写的「心跳 90s / 6h 硬上限」不一致。"
+        "\n注：平台 `ReapTimeouts(policy=TimeoutPolicy)` 每 60s 扫一次，按任务类型分档收："
+        "agent_wake 默认 6h / model_call 1h / task_run 30min，认不出类型落 "
+        "`task_timeout_default_seconds`（默认 6h）；心跳 90s 过期是独立判据。"
+        "分档配置见 `TASK_TIMEOUT_TIERS`（item 114）。"
     )
 
 

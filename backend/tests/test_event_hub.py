@@ -684,7 +684,7 @@ async def test_reap_timeouts_closes_stale_runs_and_requeues() -> None:
     )
     moment = NOW + timedelta(seconds=RUN_HARD_CAP_SECONDS + 1)
     reaped = await ReapTimeouts(store).execute(now=moment)
-    assert [r.id for r in reaped] == [run.id]
+    assert [item.run.id for item in reaped] == [run.id]
     assert store.runs[run.id].state == RunState.TIMEOUT.value
     assert store.wakes[0].status == WakeStatus.QUEUED.value
     assert store.wakes[0].run_after == moment + timedelta(seconds=RETRY_BACKOFF_SECONDS[0])

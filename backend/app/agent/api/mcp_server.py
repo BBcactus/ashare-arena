@@ -910,15 +910,24 @@ async def candidate_get(
 @server.tool(
     description="排一次未来唤醒：到点向你投 agent.agenda_due。"
     "参数：due_at ISO 且必须是未来；reason 写清到点干什么；kind=plan|risk|review。"
-    "幂等：同 agent+reason+due_at 只会排一次。与 agenda_add 分工：这里只管时间。"
-    "返回：fact.wake_id/due_at。失败：due_at 已过 422，改成未来时间。"
+    "event_type 可选，填 schedule.close / schedule.reflect / schedule.research 等已注册的"
+    "schedule.* 事件：到点发的是这条事件，只投给你（盘后要不要跑由你自己声明，系统不替所有"
+    "agent 排固定盘后任务）。"
+    "幂等：同 agent+reason+due_at 只会排一次；同一 agent 同一天同一分钟的同名 schedule 事件只发一次。"
+    "返回：fact.agenda_id/due_at/event_type。失败：due_at 已过 422，event_type 不在 catalog 422。"
 )
 async def wake_schedule(
     due_at: Annotated[str, Field(description="未来时间，ISO 8601")],
     reason: Annotated[str, Field(description="到点做什么", min_length=1)],
     kind: Annotated[str, Field(description="plan|risk|review，默认 plan")] = "plan",
+    event_type: Annotated[
+        str | None,
+        Field(description="可选：schedule.open|pre_plan|auction|close|reflect|research"),
+    ] = None,
 ) -> dict[str, Any]:
     body = {"due_at": due_at, "reason": reason, "kind": kind}
+    if event_type:
+        body["event_type"] = event_type
     try:
         return await _request("POST", "/api/v1/wake/schedule", json=body)
     except ArenaError as exc:
@@ -928,7 +937,7 @@ async def wake_schedule(
 @server.tool(
     description="收尾（每轮必须调）：session_id + outcome(acted 做了事|noop 没动|blocked 被拒)，"
     "summary 写下轮需要的上下文，next_at 可排下一次。"
-    "不调则 30 分钟后记 timeout，你的主动循环会失联。"
+    "不调则按超时分档回收（agent 会话档默认 6 小时，到时记 timeout 并重排）。"
     "返回：fact.session_id/status。失败：session 已关也返回成功（幂等）。"
 )
 async def wake_done(

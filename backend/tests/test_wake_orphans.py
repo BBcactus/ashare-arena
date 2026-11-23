@@ -13,7 +13,7 @@ SQL 级验证用 sqlite 直接跑真实语句（`_purge_orphan_stmt()` / `_count
 """
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
 import pytest
@@ -22,7 +22,8 @@ from sqlalchemy.orm import Session
 
 from app.identity.application.agents import DeleteAgent
 from app.shared.events.application.wake import ReapOrphanWakes
-from app.shared.events.domain.models import NewEvent
+from app.shared.events.domain.models import NewEvent, RunRecord
+from app.shared.events.domain.timeouts import StaleRun, TaskKind
 from app.shared.events.infrastructure.models import (
     RunRecord as RunRecordRow,
 )
@@ -48,6 +49,25 @@ class _Run(NamedTuple):
     id: int
     agent_id: int
     session_id: str
+
+    def as_stale(self, now: datetime) -> StaleRun:
+        """收尸接口返回的是 `StaleRun`（带类型/时长/上限），这里造一条最小的。"""
+        return StaleRun(
+            run=RunRecord(
+                id=self.id,
+                agent_id=self.agent_id,
+                session_id=self.session_id,
+                state="running",
+                outcome=None,
+                token_used=0,
+                started_at=now - timedelta(minutes=5),
+                ended_at=None,
+            ),
+            kind=TaskKind.AGENT_WAKE,
+            limit_seconds=6 * 3600,
+            limit_source="tier",
+            elapsed_seconds=300.0,
+        )
 
 
 class _Wake(NamedTuple):
@@ -387,11 +407,17 @@ async def test_reap_route_adds_orphans_without_changing_existing_fields(
     from app.shared.events.api import routes as module
 
     class FakeReapTimeouts:
-        def __init__(self, store: Any, *, timeout_seconds: int | None = None) -> None:
+        def __init__(
+            self,
+            store: Any,
+            *,
+            policy: Any = None,
+            timeout_seconds: int | None = None,
+        ) -> None:
             pass
 
         async def execute(self):
-            return [_Run(1, 5, "s-1")]
+            return [_Run(1, 5, "s-1").as_stale(NOW)]
 
     class FakeReapStaleClaims:
         def __init__(self, store: Any) -> None:

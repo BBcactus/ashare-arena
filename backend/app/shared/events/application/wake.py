@@ -4,17 +4,16 @@
     wake_queue 行  ──(认领)──►  run_record(session_id="wake:{id}", state=running)
                                   │
                        wake.done ─┴─► state=ok/failed + outcome
-                       心跳过期（90s）/ 硬上限（6h）──► state=timeout（系统代关，唤醒回队重试）
+             心跳过期（90s）/ 该类型的分档上限 ──► state=timeout（系统代关，唤醒回队重试）
+
+上限不是统一秒数：按任务类型分档，见 `domain/timeouts.py`（一个来源 = `core/config.py`）。
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from app.shared.events.domain.liveness import (
-    RUN_HARD_CAP_SECONDS,
-    RUN_HEARTBEAT_GRACE_SECONDS,
-)
 from app.shared.events.domain.models import (
     RunRecord,
     RunState,
@@ -23,12 +22,17 @@ from app.shared.events.domain.models import (
     access_for_origin,
 )
 from app.shared.events.domain.ports import EventStorePort
+from app.shared.events.domain.timeouts import (
+    StaleRun,
+    TimeoutPolicy,
+    describe_stale,
+    find_stale_runs,
+)
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc, to_beijing_iso
 
-# 老 listener 的硬上限（它们不上报 active_runs，只走 started_at 判据）。
-# 语义变化：从「主判据」降级为「老 listener 兼容 + 兜底」，值保持 1800 不动。
-WAKE_TIMEOUT_SECONDS = 1800
+logger = logging.getLogger(__name__)
+
 # 失败重试退避：5s / 30s / 2min，4 次尝试后进死信（agent-bridge §5）
 RETRY_BACKOFF_SECONDS = (5, 30, 120)
 MAX_ATTEMPTS = len(RETRY_BACKOFF_SECONDS) + 1
@@ -170,44 +174,42 @@ class FailWake:
 
 @dataclass(slots=True)
 class ReapTimeouts:
-    """存活判定代关：run 最近没有被 listener 报活 → 系统代关记 timeout，唤醒按退避回队。
+    """存活判定代关：run 最近没有被 listener 报活 / 过了自己那一档上限 → 代关记 timeout。
 
-    **判据只有一条**：「这个 run 最近有没有被报活」。listener 的心跳带着本机在跑的
+    **主判据还是「这个 run 最近有没有被报活」**。listener 的心跳带着本机在跑的
     `run_id`，平台据此给 run 打 `last_heartbeat_at`，于是三种情况自然区分开：
 
     - run 真的在跑 → 心跳持续报这个 run_id → 不收，跑多久都不收；
     - listener 死了 → 心跳停了 → `last_heartbeat_at` 过期 → 90 秒后收；
     - CLI 退了但回调丢了 → 心跳在，但 `active_runs` 里没这个 run_id → 同样过期 → 90 秒后收。
 
-    30 分钟定时器**降级为 6 小时硬上限**（`RUN_HARD_CAP_SECONDS`），只防「listener
-    活着但在撒谎」这种极端情况；不能直接删，删了就少一层保险。老 listener 不上报
-    `run_liveness` 能力，只走硬上限，行为与改造前一致。
+    **兜底上限按任务类型分档**（`domain/timeouts.py`，配置在 `core/config.py`）：
+    agent 会话 6 小时、单次模型调用 1 小时、采集任务 30 分钟，认不出的类型落默认档。
+    以前这里是一个 1800s 的统一阈值，把正常跑 30 分钟以上的长任务一并切掉（2026-11-23
+    的 5 条 1814–1824s 超时）。老 listener 不上报 `run_liveness` 能力，只走自己类型的上限。
 
     超时**不直接进死信**：可恢复故障（重启 / 部署 / OOM）和逻辑死循环要能区分开，
     所以跟 `FailWake` 走同一套重试收尾（`_retry_or_dead`）。run 记录的 state 仍记
     `timeout` 而不是 `failed`——超时率统计不能跟主动报错混在一起。
+
+    返回 `list[StaleRun]`：每条带类型、实际时长、用的上限与来源，日志/接口直接用它，
+    调档时不用再猜「刚才那 5 条是按哪一档收的」。
     """
 
     store: EventStorePort
-    #: 显式覆盖：传了就按时间收（运维手段），不传走活性判据。
+    #: 内置默认档 + 配置覆盖；不传就用代码里的默认值（测试与后台手动触发都够用）
+    policy: TimeoutPolicy = field(default_factory=TimeoutPolicy)
+    #: 显式覆盖：传了就按时间收（运维手段），不传走活性判据 + 分档上限。
     timeout_seconds: int | None = None
 
-    async def execute(self, *, now: datetime | None = None) -> list[RunRecord]:
+    async def execute(self, *, now: datetime | None = None) -> list[StaleRun]:
         now = now or now_utc()
-        if self.timeout_seconds is not None:
-            # 运维手段：按「started_at 距今超过 N 秒」强制收，两个分支都收敛到同一阈值
-            stale = await self.store.list_reapable_runs(
-                now=now,
-                grace_before=now - timedelta(seconds=self.timeout_seconds),
-                hard_cap_before=now - timedelta(seconds=self.timeout_seconds),
-            )
-        else:
-            stale = await self.store.list_reapable_runs(
-                now=now,
-                grace_before=now - timedelta(seconds=RUN_HEARTBEAT_GRACE_SECONDS),
-                hard_cap_before=now - timedelta(seconds=RUN_HARD_CAP_SECONDS),
-            )
-        for run in stale:
+        stale = await find_stale_runs(
+            self.store, self.policy, now=now, force_seconds=self.timeout_seconds
+        )
+        for item in stale:
+            run = item.run
+            logger.warning("唤醒超时回收：%s", describe_stale(item))
             await self.store.close_run(
                 run.id, state=RunState.TIMEOUT.value, outcome=None, ended_at=now
             )

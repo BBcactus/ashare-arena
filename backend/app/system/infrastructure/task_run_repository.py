@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.infra.db import session_scope
 from app.shared.kernel.pagination import clamp, page_meta
 from app.system.domain.task import (
@@ -30,10 +31,20 @@ logger = logging.getLogger(__name__)
 
 ERROR_TEXT_LIMIT = 1000
 RESULT_REPR_LIMIT = 500
-#: 启动时回收孤儿 running 行的最小年龄：正常任务远短于此，给够余量避免误伤在跑的长任务
+#: 启动时回收孤儿 running 行的最小年龄：默认取分档配置里的 task_run 档
+#: （`core/config.py` 的 `TASK_TIMEOUT_TIERS`），这里只是没人注入时的兜底
 ORPHAN_RUN_AFTER = timedelta(hours=2)
 
 SessionScope = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+
+
+def orphan_run_after_for(policy: TimeoutPolicy) -> timedelta:
+    """孤儿 running 行的年龄阈值 = 超时分档里的 `task_run` 档。
+
+    采集任务正常是秒级到分钟级；跑到「采集档上限」还没收尾，肯定是上一个进程死在里面了。
+    回收点（`DataScheduler.start` 的 `abandon_running`）与配置都从这里取，别在调用点写死。
+    """
+    return timedelta(seconds=policy.cap_for(TaskKind.TASK_RUN))
 
 
 def _jsonable(value: Any) -> Any:
@@ -69,8 +80,20 @@ def _record(row: TaskRunRow) -> TaskRunRecord:
 class SqlTaskRunRecorder:
     """写 `task_run`：先插 running，跑完 update 成 ok/error（同一行，不插两行）。"""
 
-    def __init__(self, scope: SessionScope = session_scope) -> None:
+    def __init__(
+        self,
+        scope: SessionScope = session_scope,
+        *,
+        orphan_run_after: timedelta | None = None,
+    ) -> None:
         self._scope = scope
+        #: 孤儿 running 行的年龄阈值（来自超时分档，`task_run` 那一档）
+        self._orphan_run_after = orphan_run_after or ORPHAN_RUN_AFTER
+
+    @property
+    def orphan_run_after(self) -> timedelta:
+        """生效的孤儿阈值（启动日志与测试读它，确认取的是配置而不是兜底常量）。"""
+        return self._orphan_run_after
 
     async def started(
         self, task_name: str, *, trigger: str, started_at: datetime
@@ -134,29 +157,59 @@ class SqlTaskRunRecorder:
         （2026-11-23 `kline-daily` 三条 running 就是这么来的）。启动时扫一遍：
         只动 `started_at < finished_at - older_than` 的行——给够余量，既不误伤
         另一实例正在跑的长任务，也能把孤儿收干净。
+
+        阈值默认取分档里的 `task_run` 档（`core/config.py`）。先 select 再 update，
+        是为了把每条的**任务类型 / 实际跑了多久 / 用的上限**写进回收日志——只按
+        rowcount 记一句，调档时看不出是哪种任务被误收。
         """
         # 注意 `older_than` 可能是 `timedelta(0)`（启动回收）——用 `or` 会把它当成没传，
-        # 悄悄退回 2 小时阈值，孤儿照旧挂两小时。必须显式判 None。
-        cutoff = finished_at - (ORPHAN_RUN_AFTER if older_than is None else older_than)
+        # 悄悄退回默认阈值，孤儿照旧挂到默认档。必须显式判 None。
+        limit = self._orphan_run_after if older_than is None else older_than
+        cutoff = finished_at - limit
+        error = _short_error(
+            f"{reason}（kind={TaskKind.TASK_RUN.value}，上限 {int(limit.total_seconds())}s）"
+        )
         try:
             async with self._scope() as session:
-                result = await session.execute(
-                    update(TaskRunRow)
-                    .where(
-                        TaskRunRow.status == RUN_RUNNING,
-                        TaskRunRow.started_at < cutoff,
+                orphans = (
+                    await session.execute(
+                        select(
+                            TaskRunRow.id,
+                            TaskRunRow.task_name,
+                            TaskRunRow.started_at,
+                        ).where(
+                            TaskRunRow.status == RUN_RUNNING,
+                            TaskRunRow.started_at < cutoff,
+                        )
                     )
-                    .values(
-                        status=RUN_ERROR,
-                        finished_at=finished_at,
-                        duration_ms=None,
-                        error=_short_error(reason),
+                ).all()
+                abandoned = 0
+                if orphans:
+                    result = await session.execute(
+                        update(TaskRunRow)
+                        .where(
+                            TaskRunRow.status == RUN_RUNNING,
+                            TaskRunRow.id.in_([row.id for row in orphans]),
+                        )
+                        .values(
+                            status=RUN_ERROR,
+                            finished_at=finished_at,
+                            duration_ms=None,
+                            error=error,
+                        )
                     )
-                )
+                    abandoned = int(result.rowcount or 0)
                 await session.commit()
-                abandoned = int(result.rowcount or 0)
-            if abandoned:
-                logger.warning("回收 %d 条孤儿 task_run（running → error）", abandoned)
+            for row in orphans:
+                elapsed = max(0.0, (finished_at - row.started_at).total_seconds())
+                logger.warning(
+                    "回收孤儿 task_run：run_id=%s task=%s kind=%s 实际=%.0fs 上限=%ds",
+                    row.id,
+                    row.task_name,
+                    TaskKind.TASK_RUN.value,
+                    elapsed,
+                    int(limit.total_seconds()),
+                )
             return abandoned
         except Exception:
             logger.exception("回收孤儿 task_run 失败（不影响启动）")

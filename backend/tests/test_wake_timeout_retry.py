@@ -28,6 +28,7 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakeStatus,
 )
+from app.shared.events.domain.timeouts import StaleRun, TaskKind
 from app.shared.kernel.time import CN_TZ
 
 NOW = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
@@ -198,7 +199,7 @@ async def test_timeout_requeues_with_backoff(attempts: int, delay: int) -> None:
 
     reaped = await ReapTimeouts(store).execute(now=NOW)
 
-    assert [r.id for r in reaped] == [run.id]
+    assert [item.run.id for item in reaped] == [run.id]
     assert store.wakes[0].status == WakeStatus.QUEUED.value
     assert store.wakes[0].run_after == NOW + timedelta(seconds=delay)
     assert wake.id  # 未被替换成别的行
@@ -229,7 +230,7 @@ async def test_run_state_stays_timeout_not_failed() -> None:
 
 
 async def test_reap_returns_every_timed_out_run_and_skips_fresh_ones() -> None:
-    """返回值语义不变：`reaped` = 这次代关了哪几个 run，跟唤醒最终去哪无关。"""
+    """返回值语义不变：`reaped` = 这次代关了哪几个 run（带类型/时长/上限），跟唤醒最终去哪无关。"""
     store = FakeStore()
     stale_a, run_a = store.seed(attempts=1)
     stale_b, run_b = store.seed(attempts=1, session_id="chat:1")  # 非唤醒会话也照样代关
@@ -238,8 +239,12 @@ async def test_reap_returns_every_timed_out_run_and_skips_fresh_ones() -> None:
     reaped = await ReapTimeouts(store).execute(now=NOW)
 
     assert isinstance(reaped, list)
-    assert all(isinstance(r, RunRecord) for r in reaped)
-    assert {r.id for r in reaped} == {run_a.id, run_b.id}
+    assert all(isinstance(item, StaleRun) for item in reaped)
+    assert all(isinstance(item.run, RunRecord) for item in reaped)
+    assert {item.run.id for item in reaped} == {run_a.id, run_b.id}
+    # 采集/模型/会话各拿自己那一档上限：chat 会话走 model_call 档
+    kinds = {item.run.session_id: item.kind for item in reaped}
+    assert kinds["chat:1"] is TaskKind.MODEL_CALL
     assert store.runs[run_fresh.id].state == RunState.RUNNING.value
     assert stale_a.id != stale_b.id
 

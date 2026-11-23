@@ -134,6 +134,9 @@ class ScheduleWakeBody(BaseModel):
     reason: str = Field(..., min_length=1, max_length=500)
     kind: AgendaKind = AgendaKind.PLAN
     priority: int = Field(2, ge=0, le=2)
+    #: 盘后调度（agent 自决）：填 catalog 里已注册的 `schedule.*` 事件名，到点发这条事件；
+    #: 不填 = 普通议程（到点发 `agent.agenda_due`）
+    event_type: str | None = Field(None, max_length=32)
 
 
 class SelfTriggerBody(BaseModel):
@@ -478,6 +481,7 @@ async def schedule_wake(body: ScheduleWakeBody, identity: AgentIdentityDep):
             reason=body.reason,
             kind=body.kind,
             priority=body.priority,
+            event_type=body.event_type,
         )
         await audit_record(
             session,
@@ -488,7 +492,11 @@ async def schedule_wake(body: ScheduleWakeBody, identity: AgentIdentityDep):
                 subject_type="agenda",
                 subject_id=str(fact["agenda_id"]),
                 result="success",
-                detail={"due_at": body.due_at.isoformat(), "reason": body.reason},
+                detail={
+                    "due_at": body.due_at.isoformat(),
+                    "reason": body.reason,
+                    "event_type": fact["event_type"],
+                },
             ),
         )
         await session.commit()

@@ -314,7 +314,7 @@ CODE_HINT = {
 | 工具 | 要补 |
 |---|---|
 | `wake_schedule` | 幂等键（同 agent+reason+due_at）；与 `agenda_add` 的分工（一个是「到点叫我」，一个是「惦记这件事」） |
-| `wake_done` | 已合格（「必须调」「不调 30 分钟记 timeout」是标准写法）；补 `outcome` 三值各自含义 |
+| `wake_done` | 已合格（「必须调」「不调到该类型超时上限记 timeout」是标准写法）；补 `outcome` 三值各自含义 |
 | `event_create` | 防自激配额（每天 3 条）已在；补 `subject_type` 合法值；补「这是给别的 agent 看的，不是给自己排程」 |
 | `event_list` | 完全缺描述质感：补「合并投递后补上下文」「倒序」「limit 上限 100」 |
 | `subscribe_list` | 已按七段写：何时用（被唤醒太吵先看 on 里的通配）、`fact` 字段、`available_types` 是可选清单不是已订阅 |

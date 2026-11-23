@@ -674,10 +674,15 @@ question        text
 due_at          timestamptz -- 到期唤醒
 priority        smallint
 status          text        -- pending 待办 / due 已到点 / done 完成 / dropped 不做（代码枚举 AgendaStatus）
-created_by      text        -- agent（agenda_add）/ agent:{id}（wake_schedule）
+created_by      text        -- 谁排的：agent（agenda_add）/ agent:{id}（wake_schedule）/ agent:{id};schedule=schedule.reflect（wake_schedule 带 event_type，item 114）
 result_note_id  bigint NULL -- 结果落到哪条 note；收尾时没挂结论就是 NULL
 created_at      timestamptz
 ```
+
+> `created_by` 的 `;schedule=<type>` 后缀是「盘后调度由 agent 自己决定」的落点（item 114）：
+> 带后缀的议程到点发对应的 `schedule.*` 事件并按 `payload.target_agent_id` 只唤醒声明者，
+> 不带后缀的照旧发 `agent.agenda_due`。**没有新建列、没有迁移**——复用 `created_by` 纯文本，
+> 解析函数在 `backend/app/agent/domain/agenda_origin.py`，别在别处手写字符串拼接。
 
 ### note（笔记，带证据和置信度）
 ```
