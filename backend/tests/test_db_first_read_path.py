@@ -125,8 +125,40 @@ async def test_pool_reads_never_hit_upstream_after_lock(method: str) -> None:
     live = _CountingLive()
     port = LockedFirstSnapshot(_EmptyDb(), live)  # type: ignore[arg-type]
 
+    if method == "get_sector_flow":
+        # 板块资金流没有 trade_date 参数，定格判定读的是「现在」——注入 15:30 之后，
+        # 不再依赖跑测试的墙上时间（否则 15:30 前跑必红）。
+        call = port.get_sector_flow(now=_flow_moment(15, 30))
+    else:
+        call = getattr(port, method)(date(2026, 11, 20))
+
     with pytest.raises(LocalDataMissing):
-        await getattr(port, method)(date(2026, 11, 20))
+        await call
+
+    assert live.calls == []
+
+
+def _flow_moment(hour: int, minute: int) -> datetime:
+    return datetime(2026, 11, 20, hour, minute, tzinfo=CN_TZ)
+
+
+async def test_sector_flow_reads_live_before_lock() -> None:
+    """15:30 前库里还不是终值：走实时源（库空也不影响这次读）。"""
+    live = _CountingLive()
+    port = LockedFirstSnapshot(_EmptyDb(), live)  # type: ignore[arg-type]
+
+    assert await port.get_sector_flow(now=_flow_moment(15, 29)) == []
+
+    assert live.calls == ["get_sector_flow"]
+
+
+async def test_sector_flow_reads_db_after_lock() -> None:
+    """15:30 起只读库：库空报缺口，不回源（与池子同一口径）。"""
+    live = _CountingLive()
+    port = LockedFirstSnapshot(_EmptyDb(), live)  # type: ignore[arg-type]
+
+    with pytest.raises(LocalDataMissing):
+        await port.get_sector_flow(now=_flow_moment(15, 30))
 
     assert live.calls == []
 
