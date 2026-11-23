@@ -9,7 +9,7 @@ import pytest
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.strategy.application.roles import CreateRole, DeleteRole, GetRole, ListRoles, UpdateRole
 from app.strategy.domain.errors import RoleNameConflict
-from app.strategy.domain.models import DEFAULT_MANDATE, Role
+from app.strategy.domain.models import DEFAULT_MANDATE, Role, is_role_visible
 
 MANDATE: dict[str, Any] = {
     "max_position_pct": 0.20,
@@ -38,7 +38,7 @@ class FakeRoleRepository:
         *,
         status: str | None = None,
         source: str | None = None,
-        visible_to_agent_id: int | None = None,
+        visible_to_user_id: int | None = None,
         include_private: bool = False,
     ) -> list[Role]:
         return [
@@ -48,9 +48,12 @@ class FakeRoleRepository:
             and (source is None or item.source == source)
             and (
                 include_private
-                or item.source != "agent"
-                or item.shared
-                or item.agent_id == visible_to_agent_id
+                or is_role_visible(
+                    source=item.source,
+                    owner_user_id=item.user_id,
+                    viewer_user_id=visible_to_user_id,
+                    visibility=item.visibility,
+                )
             )
         ]
 
@@ -72,7 +75,11 @@ class FakeRoleRepository:
 
     async def set_shared(self, name: str, shared: bool) -> Role:
         index = next(i for i, item in enumerate(self.items) if item.name == name)
-        updated = replace(self.items[index], shared=shared)
+        updated = replace(
+            self.items[index],
+            shared=shared,
+            visibility="public" if shared else "private",
+        )
         self.items[index] = updated
         return updated
 
@@ -344,18 +351,21 @@ async def test_update_preset_requires_admin() -> None:
     assert exc.value.http_status == 403
 
 
-async def test_update_own_agent_role_and_rename() -> None:
-    repo = FakeRoleRepository([_preset_role(name="我的打法", source="agent", agent_id=7)])
+async def test_update_own_user_role_and_rename() -> None:
+    repo = FakeRoleRepository(
+        [_preset_role(name="我的打法", source="user", user_id=7)]
+    )
     result = await UpdateRole(repo).execute(
         "我的打法",
         mandate={**MANDATE, "max_gross_pct": 0.5},
         new_name="我的打法2",
-        actor_agent_id=7,
+        actor_user_id=7,
     )
     role = result.fact["role"]
     assert role["name"] == "我的打法2"
     assert role["mandate"]["max_gross_pct"] == 0.5
     assert role["allowed_playbooks"] == ["daban", "shouban"]
+    assert role["can_edit"] is True
     assert repo.items[0].name == "我的打法2"
 
 
@@ -372,62 +382,105 @@ async def test_update_missing_role_404() -> None:
         await UpdateRole(FakeRoleRepository()).execute("不存在", style="x")
 
 
-async def test_create_agent_role_is_private_to_creator() -> None:
+async def test_create_agent_role_is_private_to_owner_user() -> None:
+    """agent 凭证建的角色归 agent 的用户：同用户其它 agent 可见，别的用户看不到。"""
     repo = FakeRoleRepository()
     result = await CreateRole(repo).execute(
-        name="我的角色", mandate=MANDATE, source="agent", agent_id=7
+        name="我的角色", mandate=MANDATE, source="agent", agent_id=7, user_id=7
     )
     role = result.fact["role"]
     assert role["source"] == "agent"
     assert role["agent_id"] == 7
+    assert role["user_id"] == 7
+    assert role["visibility"] == "private"
 
-    # 别的 agent 看不到；自己和管理员能看到。
-    other = await ListRoles(repo).execute(viewer_agent_id=8)
-    mine = await ListRoles(repo).execute(viewer_agent_id=7)
+    other_user = await ListRoles(repo).execute(viewer_user_id=8)
+    owner = await ListRoles(repo).execute(viewer_user_id=7)
     admin = await ListRoles(repo).execute(viewer_is_admin=True)
-    assert other.fact["count"] == 0
-    assert mine.fact["count"] == 1
+    assert other_user.fact["count"] == 0
+    assert owner.fact["count"] == 1
+    assert owner.fact["items"][0]["can_edit"] is True
     assert admin.fact["count"] == 1
 
 
+async def test_private_role_visible_to_all_owner_agents() -> None:
+    """角色跟着 user 走：同一 user 的另一个 agent 也能看到。"""
+    repo = FakeRoleRepository(
+        [_preset_role(name="私有", source="agent", agent_id=7, user_id=7)]
+    )
+    assert (await ListRoles(repo).execute(viewer_user_id=7)).fact["count"] == 1
+    assert (await ListRoles(repo).execute(viewer_user_id=8)).fact["count"] == 0
+
+
 async def test_get_private_role_hidden_from_others() -> None:
-    repo = FakeRoleRepository([_preset_role(name="私有", source="agent", agent_id=7)])
+    repo = FakeRoleRepository(
+        [_preset_role(name="私有", source="agent", agent_id=7, user_id=7)]
+    )
     with pytest.raises(NotFound):
-        await GetRole(repo).execute("私有", viewer_agent_id=8)
-    result = await GetRole(repo).execute("私有", viewer_agent_id=7)
+        await GetRole(repo).execute("私有", viewer_user_id=8)
+    result = await GetRole(repo).execute("私有", viewer_user_id=7)
     assert result.fact["role"]["agent_id"] == 7
     admin = await GetRole(repo).execute("私有", viewer_is_admin=True)
     assert admin.fact["role"]["name"] == "私有"
 
 
 async def test_update_others_private_role_forbidden() -> None:
-    repo = FakeRoleRepository([_preset_role(name="私有", source="agent", agent_id=7)])
+    repo = FakeRoleRepository(
+        [_preset_role(name="私有", source="agent", agent_id=7, user_id=7)]
+    )
+    # 他人的私有角色按不存在处理（不泄露存在性）。
+    with pytest.raises(NotFound):
+        await UpdateRole(repo).execute("私有", style="x", actor_user_id=8)
+    # 公开后才可见，但不可改。
+    repo.items[0] = replace(repo.items[0], visibility="public", shared=True)
     with pytest.raises(Forbidden) as exc:
-        await UpdateRole(repo).execute("私有", style="x", actor_agent_id=8)
+        await UpdateRole(repo).execute("私有", style="x", actor_user_id=8)
     assert exc.value.code == "forbidden"
 
 
-async def test_update_user_role_requires_admin() -> None:
-    repo = FakeRoleRepository([_preset_role(name="公用", source="user")])
+async def test_update_user_role_requires_owner_or_admin() -> None:
+    repo = FakeRoleRepository(
+        [_preset_role(name="公用", source="user", user_id=8, visibility="public")]
+    )
     with pytest.raises(Forbidden):
-        await UpdateRole(repo).execute("公用", style="x", actor_agent_id=7)
+        await UpdateRole(repo).execute("公用", style="x", actor_user_id=7)
     result = await UpdateRole(repo).execute("公用", style="x", actor_is_admin=True)
     assert result.fact["role"]["style"] == "x"
+
+
+async def test_public_role_visible_read_only_to_others() -> None:
+    repo = FakeRoleRepository(
+        [
+            _preset_role(
+                name="公开", source="user", user_id=7, visibility="public", shared=True
+            )
+        ]
+    )
+    seen = await ListRoles(repo).execute(viewer_user_id=8)
+    assert [item["name"] for item in seen.fact["items"]] == ["公开"]
+    assert seen.fact["items"][0]["can_edit"] is False
+
+    detail = await GetRole(repo).execute("公开", viewer_user_id=8)
+    assert detail.fact["role"]["visibility"] == "public"
+    with pytest.raises(Forbidden):
+        await UpdateRole(repo).execute("公开", style="x", actor_user_id=8)
+    with pytest.raises(Forbidden):
+        await DeleteRole(repo).execute("公开", actor_user_id=8)
 
 
 async def test_delete_own_role_only() -> None:
     repo = FakeRoleRepository(
         [
-            _preset_role(name="私有", source="agent", agent_id=7),
+            _preset_role(name="私有", source="agent", agent_id=7, user_id=7),
             _preset_role(name="预设"),
         ]
     )
     # 他人的私有角色按「不存在」处理（404 不泄露存在性）；预设角色存在但不可删（403）。
     with pytest.raises(NotFound):
-        await DeleteRole(repo).execute("私有", actor_agent_id=8)
+        await DeleteRole(repo).execute("私有", actor_user_id=8)
     with pytest.raises(Forbidden):
-        await DeleteRole(repo).execute("预设", actor_agent_id=7)
-    result = await DeleteRole(repo).execute("私有", actor_agent_id=7)
+        await DeleteRole(repo).execute("预设", actor_user_id=7)
+    result = await DeleteRole(repo).execute("私有", actor_user_id=7)
     assert result.fact["deleted"] == "私有"
     assert [item.name for item in repo.items] == ["预设"]
     assert (await DeleteRole(repo).execute("预设", actor_is_admin=True)).fact["deleted"] == "预设"

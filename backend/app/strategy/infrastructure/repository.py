@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -51,6 +51,8 @@ def _to_role(row: RoleRow) -> Role:
         tags=list(row.tags or []),
         source=row.source,
         agent_id=row.agent_id,
+        user_id=row.user_id,
+        visibility=row.visibility,
         status=row.status,
         shared=bool(row.shared),
         created_at=row.created_at,
@@ -174,7 +176,7 @@ class SqlRoleRepository:
         *,
         status: str | None = None,
         source: str | None = None,
-        visible_to_agent_id: int | None = None,
+        visible_to_user_id: int | None = None,
         include_private: bool = False,
     ) -> list[Role]:
         stmt = select(RoleRow).order_by(RoleRow.id)
@@ -183,13 +185,17 @@ class SqlRoleRepository:
         if source is not None:
             stmt = stmt.where(RoleRow.source == source)
         if not include_private:
-            stmt = stmt.where(
-                or_(
-                    RoleRow.source != "agent",
-                    RoleRow.shared.is_(True),
-                    RoleRow.agent_id == visible_to_agent_id,
-                )
-            )
+            # 预设 + 公开 + 自己创建的私有；历史 user 行（user_id 为空）沿用公共基线，
+            # 旧 shared 行也保底可见，避免升级后已有角色消失。
+            visible = [
+                RoleRow.source == "preset",
+                RoleRow.visibility == "public",
+                RoleRow.shared.is_(True),
+                and_(RoleRow.source == "user", RoleRow.user_id.is_(None)),
+            ]
+            if visible_to_user_id is not None:
+                visible.append(RoleRow.user_id == visible_to_user_id)
+            stmt = stmt.where(or_(*visible))
         rows = (await self._session.execute(stmt)).scalars().all()
         return [_to_role(row) for row in rows]
 
@@ -209,6 +215,8 @@ class SqlRoleRepository:
             tags=role.tags,
             source=role.source,
             agent_id=role.agent_id,
+            user_id=role.user_id,
+            visibility=role.visibility,
             status=role.status,
             shared=role.shared,
         )
@@ -254,13 +262,14 @@ class SqlRoleRepository:
         await self._session.commit()
 
     async def set_shared(self, name: str, shared: bool) -> Role:
-        """只改 `shared`：分享/撤回不影响角色本身的 mandate 与内容。"""
+        """旧分享开关：同时切换 `visibility`（public ⇔ shared=True）。"""
         row = await self._session.scalar(
             select(RoleRow).where(RoleRow.name == name).with_for_update()
         )
         if row is None:
             raise RoleNotFound(f"角色 {name} 已不存在", detail={"name": name})
         row.shared = shared
+        row.visibility = "public" if shared else "private"
         await self._session.commit()
         await self._session.refresh(row)
         return _to_role(row)

@@ -2,11 +2,14 @@
  * 用户侧 strategy API：角色 / 打法。
  *
  * 走 `lib/api.ts`（自动带 JWT 与 `X-Arena-Agent`），**不走 `admin-api.ts`**。
- * 请求体里绝不带 `source` / `agent_id`：后端按当前 agent 凭证把新建条目固定成
- * 私有（`source=agent`），前端传了反而可能落到公共可见。
+ * 角色归属由后端按当前用户落库（同一用户所有 agent 共用）；请求体绝不带
+ * `source` / `agent_id`。打法必须挂在自己名下的 agent，用户 JWT 无选中 agent
+ * 时需显式传 `agent_id`。
  */
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
 import type {
+  StrategyAiPlaybookDraft,
+  StrategyAiRoleDraft,
   StrategyListFact,
   StrategyPlaybook,
   StrategyPlaybookCreateBody,
@@ -59,6 +62,23 @@ export function setRoleShared(
   return apiPut<ToolResult<{ role: StrategyRole; changed: boolean }>>(
     `/strategy/roles/${encodeURIComponent(name)}/share`,
     { shared }
+  );
+}
+
+/** 让模型把一句需求扩成完整角色草稿；不落库，用户确认后再 createRole。 */
+export function aiDraftRole(prompt: string): Promise<ToolResult<StrategyAiRoleDraft>> {
+  return apiPost<ToolResult<StrategyAiRoleDraft>>("/strategy/roles/ai-draft", {
+    prompt,
+  });
+}
+
+/** 让模型把一句需求扩成打法草稿（规则进 template）；不落库。 */
+export function aiDraftPlaybook(
+  prompt: string
+): Promise<ToolResult<StrategyAiPlaybookDraft>> {
+  return apiPost<ToolResult<StrategyAiPlaybookDraft>>(
+    "/strategy/playbooks/ai-draft",
+    { prompt }
   );
 }
 

@@ -322,8 +322,8 @@ export function useDeleteMyAgent() {
 export function useIssuePairingCode(agentId: number | null) {
   const invalidate = useInvalidateAgents();
   return useMutation({
-    mutationFn: (engine?: AgentEngine) =>
-      issuePairingCode(agentId as number, 24, engine),
+    mutationFn: (options?: { engine?: AgentEngine; client?: string }) =>
+      issuePairingCode(agentId as number, 24, options),
     onSuccess: invalidate,
   });
 }
@@ -340,7 +340,8 @@ export function useMyKeys(agentId: number | null) {
 export function useIssueMyKey(agentId: number | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (name?: string) => issueMyKey(agentId as number, name),
+    mutationFn: (options?: { name?: string; client?: string }) =>
+      issueMyKey(agentId as number, options),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["user", "apikeys"] });
     },

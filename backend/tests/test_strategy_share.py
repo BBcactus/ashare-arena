@@ -27,7 +27,16 @@ OTHER = 8
 
 
 def _private_role(**overrides: Any) -> Any:
-    return _preset_role(source="agent", agent_id=AUTHOR, **overrides)
+    """用户私有的 agent 来源角色：归属 user，shared 与 visibility 同步。"""
+    shared = bool(overrides.pop("shared", False))
+    return _preset_role(
+        source="agent",
+        agent_id=AUTHOR,
+        user_id=AUTHOR,
+        visibility="public" if shared else "private",
+        shared=shared,
+        **overrides,
+    )
 
 
 def _private_playbook(**overrides: Any) -> Any:
@@ -40,12 +49,12 @@ def _private_playbook(**overrides: Any) -> Any:
 async def test_private_role_invisible_to_others() -> None:
     repo = FakeRoleRepository([_private_role()])
     with pytest.raises(NotFound):
-        await GetRole(repo).execute("稳健打板手", viewer_agent_id=OTHER)
+        await GetRole(repo).execute("稳健打板手", viewer_user_id=OTHER)
 
 
 async def test_shared_role_visible_to_others_with_full_content() -> None:
     repo = FakeRoleRepository([_private_role(shared=True)])
-    result = await GetRole(repo).execute("稳健打板手", viewer_agent_id=OTHER)
+    result = await GetRole(repo).execute("稳健打板手", viewer_user_id=OTHER)
     role = result.fact["role"]
     assert role["shared"] is True
     assert role["source"] == "agent"
@@ -60,31 +69,31 @@ async def test_list_shows_shared_but_not_private() -> None:
             _private_role(name="分享角色", shared=True),
         ]
     )
-    mine = await ListRoles(repo).execute(viewer_agent_id=OTHER)
+    mine = await ListRoles(repo).execute(viewer_user_id=OTHER)
     assert [item["name"] for item in mine.fact["items"]] == ["分享角色"]
 
 
 async def test_author_shares_and_retracts() -> None:
     repo = FakeRoleRepository([_private_role()])
-    shared = await SetRoleShared(repo).execute("稳健打板手", shared=True, actor_agent_id=AUTHOR)
+    shared = await SetRoleShared(repo).execute("稳健打板手", shared=True, actor_user_id=AUTHOR)
     assert shared.fact["changed"] is True
     assert shared.fact["role"]["shared"] is True
-    assert repo.items[0].shared is True
+    assert repo.items[0].visibility == "public"
 
     # 分享后别人能看到
-    await GetRole(repo).execute("稳健打板手", viewer_agent_id=OTHER)
+    await GetRole(repo).execute("稳健打板手", viewer_user_id=OTHER)
 
     retracted = await SetRoleShared(repo).execute(
-        "稳健打板手", shared=False, actor_agent_id=AUTHOR
+        "稳健打板手", shared=False, actor_user_id=AUTHOR
     )
     assert retracted.fact["changed"] is True
     with pytest.raises(NotFound):
-        await GetRole(repo).execute("稳健打板手", viewer_agent_id=OTHER)
+        await GetRole(repo).execute("稳健打板手", viewer_user_id=OTHER)
 
 
 async def test_share_is_idempotent() -> None:
     repo = FakeRoleRepository([_private_role(shared=True)])
-    result = await SetRoleShared(repo).execute("稳健打板手", shared=True, actor_agent_id=AUTHOR)
+    result = await SetRoleShared(repo).execute("稳健打板手", shared=True, actor_user_id=AUTHOR)
     assert result.fact["changed"] is False
     assert result.fact["role"]["shared"] is True
 
@@ -92,25 +101,25 @@ async def test_share_is_idempotent() -> None:
 async def test_others_shared_role_is_read_only() -> None:
     repo = FakeRoleRepository([_private_role(shared=True)])
     with pytest.raises(Forbidden) as exc:
-        await SetRoleShared(repo).execute("稳健打板手", shared=False, actor_agent_id=OTHER)
+        await SetRoleShared(repo).execute("稳健打板手", shared=False, actor_user_id=OTHER)
     assert exc.value.http_status == 403
     with pytest.raises(Forbidden):
-        await DeleteRole(repo).execute("稳健打板手", actor_agent_id=OTHER)
-    assert repo.items[0].shared is True
+        await DeleteRole(repo).execute("稳健打板手", actor_user_id=OTHER)
+    assert repo.items[0].visibility == "public"
 
 
 async def test_sharing_private_role_not_found_for_others() -> None:
     """他人的私有角色：分享开关也按「不存在」处理，不泄露名字。"""
     repo = FakeRoleRepository([_private_role()])
     with pytest.raises(NotFound) as exc:
-        await SetRoleShared(repo).execute("稳健打板手", shared=True, actor_agent_id=OTHER)
+        await SetRoleShared(repo).execute("稳健打板手", shared=True, actor_user_id=OTHER)
     assert exc.value.code == "strategy.role.not_found"
 
 
 async def test_sharing_preset_role_is_422() -> None:
     repo = FakeRoleRepository([_preset_role()])
     with pytest.raises(InvalidArgument) as exc:
-        await SetRoleShared(repo).execute("稳健打板手", shared=True, actor_agent_id=AUTHOR)
+        await SetRoleShared(repo).execute("稳健打板手", shared=True, actor_user_id=AUTHOR)
     assert exc.value.code == "strategy.share.not_private"
     assert exc.value.http_status == 422
     assert repo.items[0].shared is False

@@ -395,12 +395,18 @@ class SqlIdentityRepository:
         name: str | None = None,
         role: str | None = None,
         mandate: Mandate | None = None,
+        playbook_id: int | None = None,
+        clear_playbook: bool = False,
     ) -> Agent | None:
         values: dict[str, object] = {}
         if name is not None:
             values["name"] = name
         if role is not None:
             values["role"] = role
+        if playbook_id is not None:
+            values["playbook_id"] = playbook_id
+        elif clear_playbook:
+            values["playbook_id"] = None
         if mandate is not None:
             values.update(
                 max_position_pct=float(mandate.max_position_pct),

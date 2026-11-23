@@ -4,6 +4,7 @@
  * 具体动作放到 `/me/agents/:agentId` 详情页，对话框集中在这里避免两套 UI 漂移。
  */
 import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { ShieldAlert } from "lucide-react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -19,6 +20,12 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Picker } from "@/components/strategy/picker";
+import {
+  PlaybookCreateDialog,
+  RoleCreateDialog,
+} from "@/components/strategy/create-dialogs";
+import { listPlaybooks, listRoles } from "@/lib/strategy-api";
 import {
   useAgentDeletePreview,
   useDeleteMyAgent,
@@ -43,7 +50,7 @@ function ErrorLine({ error }: { error: unknown }) {
   );
 }
 
-/** 编辑展示信息与 mandate：身份不动，记忆 / 笔记 / 交割单全保留。 */
+/** 编辑展示信息、角色与打法绑定：身份不动，记忆 / 笔记 / 交割单全保留。 */
 export function EditAgentDialog({
   agent,
   open,
@@ -55,6 +62,9 @@ export function EditAgentDialog({
 }) {
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState(agent.role);
+  const [playbookId, setPlaybookId] = useState(
+    agent.playbook_id == null ? "" : String(agent.playbook_id),
+  );
   const [maxPosition, setMaxPosition] = useState(
     String(agent.mandate.max_position_pct),
   );
@@ -64,7 +74,31 @@ export function EditAgentDialog({
   const [maxTrades, setMaxTrades] = useState(
     String(agent.mandate.max_trades_per_day),
   );
+  const [roleCreateOpen, setRoleCreateOpen] = useState(false);
+  const [playbookCreateOpen, setPlaybookCreateOpen] = useState(false);
   const mutation = useUpdateMyAgent();
+
+  const roles = useQuery({
+    queryKey: ["strategy", "roles"],
+    queryFn: () => listRoles({ status: "active" }),
+    staleTime: 30_000,
+  });
+  const playbooks = useQuery({
+    queryKey: ["strategy", "playbooks", "active"],
+    queryFn: () => listPlaybooks({ status: "active" }),
+    staleTime: 60_000,
+  });
+
+  const roleOptions = (roles.data?.fact?.items ?? []).map((item) => ({
+    value: item.name,
+    label: item.name,
+    hint: item.source === "preset" ? "内置" : "我的",
+  }));
+  const playbookOptions = (playbooks.data?.fact?.items ?? []).map((item) => ({
+    value: String(item.id),
+    label: item.name,
+    hint: item.key,
+  }));
 
   const submit = () => {
     const num = (value: string) => {
@@ -77,6 +111,7 @@ export function EditAgentDialog({
         input: {
           name: name.trim() || undefined,
           role,
+          playbook_id: playbookId ? Number(playbookId) : null,
           max_position_pct: num(maxPosition),
           max_daily_loss_pct: num(maxDailyLoss),
           max_trades_per_day: num(maxTrades),
@@ -87,78 +122,135 @@ export function EditAgentDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>编辑 {agent.name}</DialogTitle>
-        </DialogHeader>
-        <div className="space-y-3">
-          <div className="space-y-2">
-            <Label htmlFor="edit-name">名字</Label>
-            <Input
-              id="edit-name"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="edit-role">打法 / 角色</Label>
-            <Input
-              id="edit-role"
-              value={role}
-              onChange={(event) => setRole(event.target.value)}
-            />
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
+    <>
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="max-h-[85vh] overflow-auto">
+          <DialogHeader>
+            <DialogTitle>编辑 {agent.name}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
             <div className="space-y-2">
-              <Label htmlFor="edit-position">单票上限（0–1）</Label>
+              <Label htmlFor="edit-name">名字</Label>
               <Input
-                id="edit-position"
-                value={maxPosition}
-                onChange={(event) => setMaxPosition(event.target.value)}
-                inputMode="decimal"
+                id="edit-name"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
               />
             </div>
-            <div className="space-y-2">
-              <Label htmlFor="edit-daily-loss">日亏熔断（0–1）</Label>
-              <Input
-                id="edit-daily-loss"
-                value={maxDailyLoss}
-                onChange={(event) => setMaxDailyLoss(event.target.value)}
-                inputMode="decimal"
-              />
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <Label>角色</Label>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="link"
+                    className="h-auto px-0"
+                    onClick={() => setRoleCreateOpen(true)}
+                  >
+                    新建角色
+                  </Button>
+                </div>
+                <Picker
+                  value={role}
+                  onChange={setRole}
+                  options={roleOptions}
+                  placeholder={roles.isPending ? "加载中…" : "选择角色"}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <Label>打法</Label>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="link"
+                    className="h-auto px-0"
+                    onClick={() => setPlaybookCreateOpen(true)}
+                  >
+                    新建打法
+                  </Button>
+                </div>
+                <Picker
+                  value={playbookId}
+                  onChange={setPlaybookId}
+                  options={playbookOptions}
+                  placeholder={playbooks.isPending ? "加载中…" : "选择打法"}
+                />
+              </div>
             </div>
-            <div className="space-y-2">
-              <Label htmlFor="edit-trades">每日最大笔数</Label>
-              <Input
-                id="edit-trades"
-                value={maxTrades}
-                onChange={(event) => setMaxTrades(event.target.value)}
-                inputMode="numeric"
-              />
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="edit-position">单票上限（0–1）</Label>
+                <Input
+                  id="edit-position"
+                  value={maxPosition}
+                  onChange={(event) => setMaxPosition(event.target.value)}
+                  inputMode="decimal"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="edit-daily-loss">日亏熔断（0–1）</Label>
+                <Input
+                  id="edit-daily-loss"
+                  value={maxDailyLoss}
+                  onChange={(event) => setMaxDailyLoss(event.target.value)}
+                  inputMode="decimal"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="edit-trades">每日最大笔数</Label>
+                <Input
+                  id="edit-trades"
+                  value={maxTrades}
+                  onChange={(event) => setMaxTrades(event.target.value)}
+                  inputMode="numeric"
+                />
+              </div>
             </div>
+            <ErrorLine error={mutation.error} />
           </div>
-          <ErrorLine error={mutation.error} />
-        </div>
-        <DialogFooter>
-          <Button
-            variant="ghost"
-            onClick={() => {
-              setName(agent.name);
-              setRole(agent.role);
-              setMaxPosition(String(agent.mandate.max_position_pct));
-              setMaxDailyLoss(String(agent.mandate.max_daily_loss_pct));
-              setMaxTrades(String(agent.mandate.max_trades_per_day));
-            }}
-          >
-            重置
-          </Button>
-          <Button onClick={submit} disabled={mutation.isPending || !name.trim()}>
-            {mutation.isPending ? "保存中…" : "保存"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+          <DialogFooter>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setName(agent.name);
+                setRole(agent.role);
+                setPlaybookId(
+                  agent.playbook_id == null ? "" : String(agent.playbook_id),
+                );
+                setMaxPosition(String(agent.mandate.max_position_pct));
+                setMaxDailyLoss(String(agent.mandate.max_daily_loss_pct));
+                setMaxTrades(String(agent.mandate.max_trades_per_day));
+              }}
+            >
+              重置
+            </Button>
+            <Button onClick={submit} disabled={mutation.isPending || !name.trim()}>
+              {mutation.isPending ? "保存中…" : "保存"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <RoleCreateDialog
+        open={roleCreateOpen}
+        onOpenChange={setRoleCreateOpen}
+        onCreated={async (created) => {
+          await roles.refetch();
+          setRole(created);
+        }}
+      />
+      <PlaybookCreateDialog
+        open={playbookCreateOpen}
+        onOpenChange={setPlaybookCreateOpen}
+        agentId={agent.agent_id}
+        onCreated={async (created) => {
+          await playbooks.refetch();
+          setPlaybookId(String(created.id));
+        }}
+      />
+    </>
   );
 }
 
@@ -235,7 +327,9 @@ export function BindEngineDialog({
         </div>
         <DialogFooter>
           <Button
-            onClick={() => mutation.mutate(engine, { onSuccess: setIssued })}
+            onClick={() =>
+              mutation.mutate({ engine }, { onSuccess: setIssued })
+            }
             disabled={mutation.isPending}
           >
             {mutation.isPending

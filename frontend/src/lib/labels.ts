@@ -414,6 +414,7 @@ export const STRATEGY_AGENT_OTHERS_LABEL = "他人";
 /** 共享状态：分享放宽「可见」，不放宽「可改」，所以别人的分享条目是只读的。 */
 export const SHARED_BADGE = "已共享";
 export const PRIVATE_BADGE = "私有";
+export const PUBLIC_BADGE = "公开";
 
 export const STRATEGY_STATUS_LABEL: Record<StrategyStatus, string> = {
   active: "启用",

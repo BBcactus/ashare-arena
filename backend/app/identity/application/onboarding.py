@@ -10,6 +10,12 @@
 
 from __future__ import annotations
 
+from app.identity.application.clients import (
+    CLIENTS,
+    ClientMeta,
+    client_meta,
+    client_payload,
+)
 from app.identity.application.engines import (
     APIKEY_PLACEHOLDER,
     ENGINES,
@@ -34,18 +40,24 @@ SKILL_ZIP_PATH = "/api/v1/skill.zip"
 EXCHANGE_PATH = "/api/v1/pairing/exchange"
 
 
-def mcp_config(base_url: str, *, apikey: str = APIKEY_PLACEHOLDER) -> dict[str, object]:
+def mcp_config(
+    base_url: str,
+    *,
+    apikey: str = APIKEY_PLACEHOLDER,
+    server_name: str = "ashare-arena",
+) -> dict[str, object]:
     """远程 MCP 配置片段（Streamable HTTP，不需要本机有本项目源码）。
 
     默认给 Claude Code 的写法；其它引擎用 `engines.mcp_config_for`（`connect_info`
     的 `mcp_configs` 字段按引擎全给一份）。
     """
-    return mcp_config_for("claude", base_url, apikey=apikey)
+    return mcp_config_for("claude", base_url, apikey=apikey, server_name=server_name)
 
 
 def connect_info(agent: Agent, base_url: str) -> dict[str, object]:
     """`GET /my/agents/{id}/connect` 的主体：用户看得到、也复制得走的一份说明。"""
     base = base_url.rstrip("/")
+    server_name = f"ashare-arena-{agent.name}"
     return {
         "base_url": base,
         "agent": {
@@ -66,25 +78,40 @@ def connect_info(agent: Agent, base_url: str) -> dict[str, object]:
                 for meta in ENGINES.values()
             },
         },
+        # 客户端清单：Claude Code / Codex / Cursor / Cline / 通用 MCP JSON 各有自己的
+        # 配置格式与放置路径；配对码按客户端签发（listener 型才有 CLI 维度）。
+        "clients": [
+            client_payload(client, base, server_name=server_name)
+            for client in CLIENTS
+        ],
         "mcp_config": mcp_config(base),
         # 每个引擎真实认的字段不同（Codex 的 TOML / OpenCode 的 mcp 段），由后端给全
         "mcp_configs": {
-            name: mcp_config_for(name, base, server_name="ashare-arena-<agent>")
+            name: mcp_config_for(name, base, server_name=server_name)
             for name in ENGINES
         },
         "onboarding_prompt": onboarding_prompt(agent, base),
     }
 
 
-def onboarding_prompt(agent: Agent, base_url: str, *, code: str | None = None) -> str:
+def onboarding_prompt(
+    agent: Agent,
+    base_url: str,
+    *,
+    code: str | None = None,
+    client: str | None = None,
+) -> str:
     """给 agent 的一段话：先读文档 → 换 apikey → 写 MCP 配置 → 读技能说明。
 
     带 `code` 时给出「配对码换 apikey」的现成命令；不带时说明 apikey 由人直接提供。
+    `client` 指定客户端时，步骤 3 会换成该客户端真实认的配置路径与格式。
     """
     base = base_url.rstrip("/")
+    meta: ClientMeta = client_meta(client)
     head = (
         f"你即将接入 ashare-arena（A 股模拟盘竞技场），身份是 agent「{agent.name}」"
-        f"（agent_id={agent.id}，打法：{agent.role}）。\n\n"
+        f"（agent_id={agent.id}，打法：{agent.role}）。客户端：{meta.label}"
+        f"（配置文件：{meta.config_path}）。\n\n"
     )
     if code:
         step2 = (
@@ -100,7 +127,7 @@ def onboarding_prompt(agent: Agent, base_url: str, *, code: str | None = None) -
         head
         + f"1. 读接入说明（总入口，里面按你的客户端选一份）：{base}{INSTALL_PATH}\n"
         + step2
-        + "3. 把 apikey 写进本机 MCP 配置（远程 HTTP，无需本机源码）：\n"
+        + f"3. 把 apikey 写进 {meta.label} 的 MCP 配置（{meta.config_path}）：\n"
         + f'   {{"type":"http","url":"{base}/mcp","headers":{{"Authorization":"Bearer <apikey>"}}}}\n'
         + "4. 接上 MCP 后第一步调 `agent_whoami`，确认返回的 agent_id/name 是本机这个 agent，"
         "再接账户；对不上说明配置用错了别人的 key，停下来找 owner。\n"

@@ -324,11 +324,16 @@ class Authenticate:
         return AgentIdentity(principal=principal, agent=agent, api_key_id=key.id)
 
 
+#: update 的「没传这个字段」哨兵：与显式传 None（清空 playbook 绑定）区分开。
+_UNSET: object = object()
+
+
 @dataclass(slots=True)
 class UpdateAgentProfile:
-    """改 agent 的展示信息 / mandate（不用重建 agent，记忆与历史全保留）。"""
+    """改 agent 的展示信息 / mandate / 打法绑定（不用重建 agent，记忆与历史全保留）。"""
 
     repo: IdentityRepositoryPort
+    catalog: RoleCatalogPort | None = None
 
     async def execute(
         self,
@@ -336,6 +341,7 @@ class UpdateAgentProfile:
         agent_id: int,
         name: str | None = None,
         role: str | None = None,
+        playbook_id: int | None | object = _UNSET,
         max_position_pct: float | None = None,
         max_gross_pct: float | None = None,
         max_daily_loss_pct: float | None = None,
@@ -346,6 +352,16 @@ class UpdateAgentProfile:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         if name is not None and not name.strip():
             raise InvalidArgument("agent name 必填")
+        if playbook_id is not _UNSET and playbook_id is not None:
+            exists = self.catalog is not None and await self.catalog.playbook_exists(
+                int(playbook_id)  # type: ignore[arg-type]
+            )
+            if not exists:
+                raise Conflict(
+                    f"打法 {playbook_id} 不存在",
+                    code="agent.playbook_not_found",
+                    detail={"playbook_id": playbook_id},
+                )
         mandate_fields = {
             "max_position_pct": max_position_pct,
             "max_gross_pct": max_gross_pct,
@@ -363,13 +379,26 @@ class UpdateAgentProfile:
                 max_daily_loss_pct=_to_decimal(merged["max_daily_loss_pct"]),
                 max_trades_per_day=int(merged["max_trades_per_day"]),
             )
-        if name is None and role is None and mandate is None:
+        if (
+            name is None
+            and role is None
+            and mandate is None
+            and playbook_id is _UNSET
+        ):
             return agent
         updated = await self.repo.update_agent_profile(
             agent_id,
             name=name.strip() if name is not None else None,
             role=role,
             mandate=mandate,
+            **(
+                {
+                    "playbook_id": playbook_id,
+                    "clear_playbook": playbook_id is None,
+                }
+                if playbook_id is not _UNSET
+                else {}
+            ),
         )
         await self.repo.commit()
         return updated or agent

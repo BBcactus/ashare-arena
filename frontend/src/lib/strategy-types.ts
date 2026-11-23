@@ -7,6 +7,8 @@
 
 export type StrategySource = "preset" | "user" | "agent";
 export type StrategyStatus = "active" | "draft";
+/** 角色可见性：private 只有创建者可见；public 其他登录用户只读可选。 */
+export type StrategyVisibility = "private" | "public";
 
 /** 长文本说明的固定 5 区块（后端 `BRIEF_SECTIONS`）；空串视同未填。 */
 export interface StrategyBrief {
@@ -36,9 +38,15 @@ export interface StrategyRole {
   horizon: string | null;
   brief: StrategyBrief | null;
   source: StrategySource;
+  /** 创建者用户；预设角色为 null。 */
+  user_id: number | null;
+  /** 来源标记（用户建的角色也会记下经由哪个 agent 创建），不再决定归属。 */
   agent_id: number | null;
-  /** 作者主动分享：别人也能看到并选用，但仍只有作者能改。 */
+  /** 旧分享开关，与 visibility 同步：public ⇔ shared=true。 */
   shared: boolean;
+  visibility: StrategyVisibility;
+  /** 当前查看者能否编辑/删除（后端按 user 归属算好，前端不自己猜）。 */
+  can_edit: boolean;
   status: StrategyStatus;
   created_at: string | null;
   updated_at: string | null;
@@ -73,6 +81,7 @@ export interface StrategyRoleCreateBody {
   style?: string | null;
   horizon?: string | null;
   brief?: StrategyBrief | null;
+  visibility?: StrategyVisibility;
   status?: StrategyStatus;
 }
 
@@ -86,6 +95,11 @@ export interface StrategyPlaybookCreateBody {
   template: Record<string, unknown>;
   description?: string | null;
   status?: StrategyStatus;
+  /**
+   * 用户 JWT 创建时必须带自己名下的 agent（后端按它校验归属）。
+   * 有选中的 agent 时 `lib/api.ts` 会自动带 `X-Arena-Agent`，此字段可省。
+   */
+  agent_id?: number | null;
 }
 
 export interface StrategyPlaybookUpdateBody {
@@ -99,4 +113,21 @@ export interface StrategyListFact<T> {
   items: T[];
   count: number;
   as_of: string | null;
+}
+
+/** AI 生成的草稿：角色返回完整 payload，打法返回待创建的表单字段。 */
+export interface StrategyAiRoleDraft {
+  draft: StrategyRole;
+  warnings: string[];
+}
+
+export interface StrategyAiPlaybookDraft {
+  draft: {
+    key: string;
+    name: string;
+    description: string | null;
+    template: Record<string, unknown>;
+    status: StrategyStatus;
+  };
+  warnings: string[];
 }

@@ -49,6 +49,8 @@ export interface MyAgent {
   principal_id: number;
   name: string;
   role: string;
+  /** 绑定的打法模板；编辑弹窗用它回显下拉。 */
+  playbook_id?: number | null;
   status: string;
   auto_level: string;
   owner_user_id: number | null;
@@ -353,6 +355,19 @@ export interface ConnectAgent {
   memory_namespace: string;
 }
 
+/** 接入客户端：listener = 本机常驻进程；mcp = 直接连 MCP 的编辑器/客户端。 */
+export interface ClientInfo {
+  slug: string;
+  label: string;
+  kind: "listener" | "mcp";
+  engine: string | null;
+  config_path: string;
+  note: string;
+  listener_supported: boolean;
+  /** 该客户端的 MCP 配置；apikey 默认占位，签 key 后后端返回已填好的版本。 */
+  mcp_config: Record<string, unknown>;
+}
+
 export interface ConnectInfo {
   base_url: string;
   agent: ConnectAgent;
@@ -368,6 +383,8 @@ export interface ConnectInfo {
   mcp_config: Record<string, unknown>;
   /** 每个客户端的 MCP 配置（字段名各不相同：Codex TOML / OpenCode mcp 段）。 */
   mcp_configs?: Record<string, Record<string, unknown>>;
+  /** 客户端清单（含 Cursor / Cline / 通用 MCP JSON）。 */
+  clients?: ClientInfo[];
   onboarding_prompt: string;
 }
 
@@ -395,6 +412,10 @@ export interface PairingCodeResult {
   onboarding_prompt: string;
   mcp_config: Record<string, unknown>;
   note: string;
+  client?: string;
+  client_label?: string;
+  listener_supported?: boolean;
+  config_path?: string;
 }
 
 export interface IssuedKey {
@@ -403,6 +424,11 @@ export interface IssuedKey {
   agent_id: number;
   expires_at: string | null;
   note: string;
+  /** 签 key 时选的客户端：后端已把 apikey 填进这份 MCP 配置。 */
+  client?: string;
+  client_label?: string;
+  config_path?: string;
+  mcp_config?: Record<string, unknown>;
 }
 
 export interface ApiKeyItem {
@@ -417,6 +443,8 @@ export interface ApiKeyItem {
 export interface UpdateMyAgentInput {
   name?: string;
   role?: string;
+  /** null = 清空打法绑定；省略 = 不改。 */
+  playbook_id?: number | null;
   max_position_pct?: number;
   max_gross_pct?: number;
   max_daily_loss_pct?: number;
@@ -452,16 +480,23 @@ export function fetchListenerStatus(agentId: number) {
 export function issuePairingCode(
   agentId: number,
   ttlHours = 24,
-  engine?: AgentEngine
+  options?: { engine?: AgentEngine; client?: string }
 ) {
   return apiPost<PairingCodeResult>(`/my/agents/${agentId}/pairing-code`, {
     ttl_hours: ttlHours,
-    ...(engine ? { engine } : {}),
+    ...(options?.engine ? { engine: options.engine } : {}),
+    ...(options?.client ? { client: options.client } : {}),
   });
 }
 
-export function issueMyKey(agentId: number, name = "default") {
-  return apiPost<IssuedKey>(`/my/agents/${agentId}/apikeys`, { name });
+export function issueMyKey(
+  agentId: number,
+  options?: { name?: string; client?: string }
+) {
+  return apiPost<IssuedKey>(`/my/agents/${agentId}/apikeys`, {
+    name: options?.name ?? "default",
+    ...(options?.client ? { client: options.client } : {}),
+  });
 }
 
 export function fetchMyKeys(agentId: number) {

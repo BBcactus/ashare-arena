@@ -13,9 +13,9 @@ import {
   Unlink,
   Wallet,
 } from "lucide-react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { AgentConnectCard } from "@/components/agents/agent-connect-card";
+import { AgentConnectCard } from "@/components/agents/agent-connect-card";import { AgentSubscriptionPanel } from "@/components/agents/agent-subscription-panel";
 import {
   AgentActions,
   AgentEvents,
@@ -50,6 +50,16 @@ import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { useMyAgent, useSetAgentStatus } from "@/lib/user-queries";
 import { engineLabel } from "@/lib/user-auth";
 
+const AGENT_TABS = [
+  "overview",
+  "subscription",
+  "manage",
+  "events",
+  "actions",
+  "notes",
+  "memory",
+];
+
 /** 徽章悬停说明：一句话，不占版面。 */
 function Hint({
   content,
@@ -73,7 +83,10 @@ function Hint({
 export function AgentDetailPage() {
   const { agentId } = useParams();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const id = Number(agentId);
+  const requestedTab = searchParams.get("tab") ?? "overview";
+  const tab = AGENT_TABS.includes(requestedTab) ? requestedTab : "overview";
   const agentQuery = useMyAgent(Number.isFinite(id) ? id : null);
   const bindings = useAgentAccounts(Number.isFinite(id) ? id : null);
   const [dialog, setDialog] = useState<
@@ -179,15 +192,29 @@ export function AgentDetailPage() {
         </div>
       </div>
 
-      <Tabs defaultValue="overview" className="space-y-3">
+      <Tabs
+        value={tab}
+        onValueChange={(value) => {
+          const next = new URLSearchParams(searchParams);
+          if (value === "overview") next.delete("tab");
+          else next.set("tab", value);
+          setSearchParams(next, { replace: true });
+        }}
+        className="space-y-3"
+      >
         <TabsList className="h-auto w-full flex-wrap justify-start gap-1">
           <TabsTrigger value="overview">概览</TabsTrigger>
+          <TabsTrigger value="subscription">订阅</TabsTrigger>
           <TabsTrigger value="manage">管理</TabsTrigger>
           <TabsTrigger value="events">事件</TabsTrigger>
           <TabsTrigger value="actions">行动</TabsTrigger>
           <TabsTrigger value="notes">日记</TabsTrigger>
           <TabsTrigger value="memory">记忆</TabsTrigger>
         </TabsList>
+
+        <TabsContent value="subscription">
+          <AgentSubscriptionPanel agentId={id} />
+        </TabsContent>
 
         <TabsContent value="overview" className="space-y-4">
           <AgentConnectCard agentId={id} agentName={agent.name} />

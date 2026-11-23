@@ -190,6 +190,7 @@ def agent_payload(agent: Agent) -> dict[str, object]:
         "principal_id": agent.principal_id,
         "name": agent.name,
         "role": agent.role,
+        "playbook_id": agent.playbook_id,
         "status": agent.status.value,
         "auto_level": agent.auto_level.value,
         "engine": agent.engine.value if agent.engine is not None else None,

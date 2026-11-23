@@ -40,10 +40,10 @@ from app.identity.application.agents import (
     UnbindEngine,
     UpdateAgentProfile,
 )
+from app.identity.application.clients import client_mcp_config, client_meta
 from app.identity.application.onboarding import (
     EXCHANGE_PATH,
     connect_info,
-    mcp_config,
     onboarding_prompt,
 )
 from app.identity.application.presence import heartbeat, presence_map
@@ -463,6 +463,7 @@ class UpdateMyAgentBody(BaseModel):
 
     name: str | None = Field(None, min_length=1, max_length=64)
     role: str | None = Field(None, max_length=64)
+    playbook_id: int | None = Field(None, description="绑定的打法 id；null 表示不指定")
     max_position_pct: float | None = Field(None, gt=0, le=1)
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
@@ -475,9 +476,9 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
     changes = body.model_dump(exclude_unset=True)
     async with session_scope() as session:
         await _owned_agent(session, user, agent_id)
-        agent = await UpdateAgentProfile(SqlIdentityRepository(session)).execute(
-            agent_id=agent_id, **changes
-        )
+        agent = await UpdateAgentProfile(
+            SqlIdentityRepository(session), SqlRoleCatalog(session)
+        ).execute(agent_id=agent_id, **changes)
         await audit_record(
             session,
             AuditRecord(
@@ -576,11 +577,15 @@ class IssuePairingBody(BaseModel):
     ttl_hours: int = Field(PAIRING_CODE_TTL_HOURS, ge=1, le=720)
     # 这个码发给哪个 CLI；兑换成功时写回 agent.engine（换引擎 = 发一个新 engine 的码）
     engine: str | None = Field(None, max_length=32)
+    # 客户端：claude-code / codex / cursor / cline / mcp-json …；决定配置格式与放置路径
+    client: str | None = Field(None, max_length=32)
 
 
 class IssueMyKeyBody(BaseModel):
     name: str = Field("default", max_length=64)
     ttl_days: int = Field(APIKEY_TTL_DAYS, ge=1, le=3650)
+    # 指定客户端时，响应里直接给一份把 apikey 填好的 MCP 配置
+    client: str | None = Field(None, max_length=32)
 
 
 def _key_payload(key) -> dict[str, object]:
@@ -607,9 +612,20 @@ async def my_agent_connect(request: Request, user: UserDep, agent_id: int):
 async def my_pairing_code(
     request: Request, user: UserDep, agent_id: int, body: IssuePairingBody | None = None
 ):
-    """签发一次性配对码（24h），并把「交给 agent 的一段话」一起返回。"""
+    """签发一次性配对码（24h），并把「交给 agent 的一段话」一起返回。
+
+    `client` 让不同客户端各拿各的配置：listener 型客户端（Claude Code / Codex / …）
+    发的是能启动 listener 的码；Cursor / Cline / 通用 MCP JSON 是纯 MCP 客户端，
+    仍可用配对码换 apikey，但没有 listener 引擎可绑定。
+    """
     ttl = body.ttl_hours if body is not None else PAIRING_CODE_TTL_HOURS
+    meta = client_meta(body.client if body is not None else None)
     raw_engine = body.engine if body is not None else None
+    if meta.engine is not None:
+        # 客户端清单里的 qwen/opencode 不在 AgentEngine 枚举里，配对码不绑定引擎。
+        raw_engine = (
+            meta.engine if meta.engine in {e.value for e in AgentEngine} else None
+        )
     if raw_engine is not None and raw_engine.strip().lower() not in {
         e.value for e in AgentEngine
     }:
@@ -630,7 +646,7 @@ async def my_pairing_code(
                 subject_type="agent",
                 subject_id=str(agent_id),
                 result="success",
-                detail={"ttl_hours": ttl},
+                detail={"ttl_hours": ttl, "client": meta.slug},
             ),
         )
         plain, code = await IssuePairingCode(SqlIdentityRepository(session)).execute(
@@ -642,22 +658,37 @@ async def my_pairing_code(
         {
             "code": plain,
             "agent_id": agent_id,
+            "client": meta.slug,
+            "client_label": meta.label,
+            "listener_supported": meta.listener_supported,
+            "config_path": meta.config_path,
             "expires_at": to_beijing_iso(code.expires_at),
             "exchange_url": EXCHANGE_PATH,
-            "onboarding_prompt": onboarding_prompt(agent, base, code=plain),
-            "mcp_config": mcp_config(base),
+            "onboarding_prompt": onboarding_prompt(
+                agent, base, code=plain, client=meta.slug
+            ),
+            "mcp_config": client_mcp_config(
+                meta, base, server_name=f"ashare-arena-{agent.name}"
+            ),
             "note": "配对码只显示一次；把它和上面那段话一起交给你的 agent",
         }
     )
 
 
 @router.post("/my/agents/{agent_id}/apikeys")
-async def my_issue_key(user: UserDep, agent_id: int, body: IssueMyKeyBody | None = None):
-    """跳过配对码直接签 apikey（自己手动填 MCP 配置时用）。明文只返回这一次。"""
+async def my_issue_key(
+    request: Request, user: UserDep, agent_id: int, body: IssueMyKeyBody | None = None
+):
+    """跳过配对码直接签 apikey；指定 client 时直接返回填好 key 的 MCP 配置。
+
+    明文只返回这一次——前端必须当场把 key 渲染进配置并允许复制。
+    """
     name = body.name if body is not None else "default"
     ttl_days = body.ttl_days if body is not None else APIKEY_TTL_DAYS
+    meta = client_meta(body.client if body is not None else None)
+    base = _base_url(request)
     async with session_scope() as session:
-        await _owned_agent(session, user, agent_id)
+        agent = await _owned_agent(session, user, agent_id)
         await audit_record(
             session,
             AuditRecord(
@@ -667,7 +698,7 @@ async def my_issue_key(user: UserDep, agent_id: int, body: IssueMyKeyBody | None
                 subject_type="agent",
                 subject_id=str(agent_id),
                 result="success",
-                detail={"name": name, "ttl_days": ttl_days},
+                detail={"name": name, "ttl_days": ttl_days, "client": meta.slug},
             ),
         )
         plain, key = await IssueApiKey(SqlIdentityRepository(session)).execute(
@@ -678,8 +709,14 @@ async def my_issue_key(user: UserDep, agent_id: int, body: IssueMyKeyBody | None
             "apikey": plain,
             "key_id": key.id,
             "agent_id": agent_id,
+            "client": meta.slug,
+            "client_label": meta.label,
+            "config_path": meta.config_path,
+            "mcp_config": client_mcp_config(
+                meta, base, apikey=plain, server_name=f"ashare-arena-{agent.name}"
+            ),
             "expires_at": to_beijing_iso(key.expires_at) if key.expires_at else None,
-            "note": "apikey 只显示一次，丢了只能重新签发",
+            "note": "apikey 只显示一次，丢了只能重新签发；上面的 MCP 配置已填好 key",
         }
     )
 
