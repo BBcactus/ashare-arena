@@ -6,11 +6,16 @@
 - **不写未收盘的当日 K 线**：盘中断点续跑时，当根 bar 只是半截，写进去就永久错了；
 - **限速**：一只一个请求，全市场 5900 只全量回补要一两个小时，按 `throttle` 串行节流，
   不能打成并发风暴；按批落库，可随时中断、重跑只补缺。
+- **单次预算**：定时任务传 `budget_seconds`，到点就停止继续拉、把已拉到的落库并正常返回
+  （`stopped="budget"`）。不然一轮跑 1.5 小时、跨过下一次调度，`task_run` 会长期停在 running。
+- **断点续跑**：库里最新日期还没到 `end` 的票排前面；预算截断后下一轮从这批接着补，
+  已补齐的票排在后面，被截断也不影响正确性（重跑只补缺）。
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import time as time_module
 from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -31,6 +36,8 @@ RepoScope = Callable[[], AbstractAsyncContextManager[object]]
 BATCH_ROWS = 2000
 #: 进度日志间隔（只数）
 LOG_EVERY = 200
+#: 定时任务单次运行的默认时间预算（15 分钟）：够补当日漏采，又不会跨过下一次调度
+KLINE_TASK_BUDGET_SECONDS = 15 * 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +52,10 @@ class DailyKlineCollectResult:
     skipped: int
     gaps: tuple[str, ...]
     as_of: datetime
+    #: 开跑时「库内最新日期 < end」的票数（断点续跑要看这个降没降）
+    pending: int = 0
+    #: None = 正常跑完；"budget" = 单次时间预算用尽，提前停
+    stopped: str | None = None
 
     def to_payload(self) -> dict:
         return {
@@ -54,6 +65,8 @@ class DailyKlineCollectResult:
             "fetched": self.fetched,
             "inserted": self.inserted,
             "skipped": self.skipped,
+            "pending": self.pending,
+            "stopped": self.stopped,
             "gaps": list(self.gaps),
             "as_of": self.as_of.isoformat(),
         }
@@ -82,7 +95,9 @@ class CollectDailyKline:
         end: date,
         codes: Sequence[str] | None = None,
         now: datetime | None = None,
+        budget_seconds: float | None = None,
     ) -> DailyKlineCollectResult:
+        started = time_module.monotonic()
         as_of = now or now_cn()
         gaps: list[str] = []
         if self._source is None:
@@ -99,9 +114,27 @@ class CollectDailyKline:
                     beg, end, 0, 0, 0, 0, ("securities 里没有 active 代码，先初始化证券主数据",), as_of
                 )
 
+            # 断点续跑：库里最新日期还没到 end 的票先补，补齐的排后面。
+            # 预算截断只影响「谁先跑」，不影响正确性——重跑时 upsert 只补缺。
+            latest = await repo.kline_latest_dates(universe)  # type: ignore[attr-defined]
+            backlog = [code for code in universe if (latest.get(code) or date.min) < end]
+            backlog_set = set(backlog)
+            ordered = backlog + [code for code in universe if code not in backlog_set]
+
             fetched = inserted = skipped = 0
+            stopped: str | None = None
             buffer = []
-            for index, code in enumerate(universe, start=1):
+            for index, code in enumerate(ordered, start=1):
+                if budget_seconds is not None and time_module.monotonic() - started >= budget_seconds:
+                    stopped = "budget"
+                    logger.warning(
+                        "日线回补触发单次预算 %.0fs，停在 %d/%d（剩余 %d 只下一轮继续）",
+                        budget_seconds,
+                        index - 1,
+                        len(ordered),
+                        len(ordered) - index + 1,
+                    )
+                    break
                 try:
                     bars = await self._source.get_daily_kline(code, beg, end)
                 except DataUnavailable as exc:
@@ -132,11 +165,11 @@ class CollectDailyKline:
                     logger.info(
                         "日线回补进度 %d/%d，已取 %d 行，新增 %d 行",
                         index,
-                        len(universe),
+                        len(ordered),
                         fetched,
                         inserted,
                     )
-                if self._throttle and index < len(universe):
+                if self._throttle and index < len(ordered):
                     await asyncio.sleep(self._throttle)
 
             if buffer:
@@ -145,7 +178,16 @@ class CollectDailyKline:
                 )
 
         return self._result(
-            beg, end, len(universe), fetched, inserted, skipped, tuple(gaps), as_of
+            beg,
+            end,
+            len(universe),
+            fetched,
+            inserted,
+            skipped,
+            tuple(gaps),
+            as_of,
+            pending=len(backlog),
+            stopped=stopped,
         )
 
     @staticmethod
@@ -158,6 +200,9 @@ class CollectDailyKline:
         skipped: int,
         gaps: tuple[str, ...],
         as_of: datetime,
+        *,
+        pending: int = 0,
+        stopped: str | None = None,
     ) -> DailyKlineCollectResult:
         return DailyKlineCollectResult(
             beg=beg,
@@ -168,4 +213,6 @@ class CollectDailyKline:
             skipped=skipped,
             gaps=gaps,
             as_of=as_of,
+            pending=pending,
+            stopped=stopped,
         )

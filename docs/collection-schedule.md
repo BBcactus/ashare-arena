@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-23
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -23,6 +23,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:06 | `reasons` 涨停原因（同花顺） | `zt_reason` |
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
+| 15:10 | `kline-daily` 个股日线回补（全市场逐只，只补缺，见下节「日线回补的预算与续跑」） | `kline_daily` |
 | 15:20 / 15:21 | `flows` 个股资金流 / `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
@@ -35,6 +36,27 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。
 - 状态：`GET /api/v1/system/schedule`（任务表、今日已跑、在跑）；手动补跑 `POST /api/v1/system/schedule/run`。
 - 手动 CLI 仍保留：`python -m scripts.sync_marketdata --what pools,lhb,...`（同一套用例，见 `run_sync`）。
+
+### 铁律：同步用例只连上游，不读本库
+
+`run_sync` / `DataScheduler` 里的每个 `Sync*` 用例（`sync.py`、`sync_extras.py`）的取数端口必须是**源站端口**（`container.source_*`：`source_kline_port` / `source_snapshot_port` / `source_quote_port` / `source_emotion`），**不允许**传 `LockedFirstKline` / `LockedFirstSnapshot` / `LockedFirstQuote` 这类「盘后读库优先」的包装。
+
+理由（2026-11-23 事故）：`SyncIndexKline(container.kline_port)` 的「同步」变成了「从本库 `index_kline` 读旧 K 线 → 再 upsert 写回本库」。库永远学不到新交易日，任务一直 `ok` 但 `result.end` 停在三天前，指数盘后一直显示旧点位。凡是「把读优先包装交给写库用例」都会自举：读到的就是自己要写的那份数据。
+
+盘后读库优先只属于**读接口**（`Get*` 用例），因为它们要的是「当前能拿到的最新事实」，不是「把上游数据搬进库」。
+
+### 日线回补的预算与续跑（`kline-daily`）
+
+`kline-daily` 逐只拉全市场（约 5900 只，节流 0.9s/只 ≈ 1.5 小时），很容易超过一天里任何合理的等待，且旧实现没有超时与心跳，进程重启时任务行永久停在 `running`。
+
+| 机制 | 取值 / 行为 | 理由 |
+|---|---|---|
+| 单次预算 | `KLINE_TASK_BUDGET_SECONDS = 15 * 60`（`collect_daily_kline.py`） | 到点停止继续拉，把已拉到的先写入并结束本轮，`task_run` 记 `ok` + `result.stopped="budget"` + `fetched`/`written`/`pending` |
+| 续跑 | 每轮先查 `kline_latest_dates`，把「库里最新日期 < 目标日」的票排在前面 | 不需要游标表：进度就是库里的数据本身，中断多少轮都能自然接上 |
+| 异常 | 用例异常 → `task_run` `status='error'` + `error` 文本 | 不再无声卡在 `running` |
+| 进程重启/关闭 | 调度器捕 `asyncio.CancelledError` 记 `error` 后重新抛出 | `except Exception` 兜不住 `CancelledError`，这是旧版留下永久 `running` 的直接原因 |
+| 孤儿回收 | 调度器启动时把 `started_at` 早于 2 小时仍 `running` 的行改成 `error`（`abandon_running`） | 进程被 kill -9 / 断电等无法收尾的情况，重启后有人清理 |
+
 
 ## 盘中行情快照采集（interval · quote_tick / quote_book）
 

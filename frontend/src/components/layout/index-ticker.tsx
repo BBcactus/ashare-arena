@@ -20,6 +20,11 @@ export function IndexTicker() {
           className="flex shrink-0 items-baseline gap-1.5 rounded px-1 text-xs hover:bg-muted/60"
         >
           <span className="text-muted-foreground">{item.name}</span>
+          {item.stale && item.as_of ? (
+            <span className="text-[10px] text-muted-foreground/80">
+              截至 {item.as_of.slice(5)}
+            </span>
+          ) : null}
           <span className="num hidden tabular-nums min-[1700px]:inline">
             {formatPrice(item.price)}
           </span>

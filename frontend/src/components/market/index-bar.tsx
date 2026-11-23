@@ -7,6 +7,19 @@ import { useIndexSnapshot } from "@/lib/queries";
 import type { IndexSnapshotItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+/** 数据日与「今天」不一致时给出「截至 MM-DD」，避免把旧点位当成最新价。 */
+function AsOfBadge({ item }: { item: IndexSnapshotItem }) {
+  if (!item.stale || !item.as_of) return null;
+  return (
+    <span
+      className="rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground"
+      title={`最新数据日 ${item.as_of}`}
+    >
+      截至 {item.as_of.slice(5)}
+    </span>
+  );
+}
+
 function IndexCard({ item, hint }: { item: IndexSnapshotItem; hint?: string }) {
   const close = item.price;
   const change = item.change;
@@ -17,7 +30,10 @@ function IndexCard({ item, hint }: { item: IndexSnapshotItem; hint?: string }) {
     <Card className="transition-colors hover:border-primary/50">
       <CardContent className="p-4" title={close === null ? hint : undefined}>
         <div className="flex items-center justify-between text-xs text-muted-foreground">
-          <span>{item.name}</span>
+          <span className="flex items-center gap-1.5">
+            {item.name}
+            <AsOfBadge item={item} />
+          </span>
           <span className="text-[10px] opacity-0 transition-opacity group-hover:opacity-100">详情 ↗</span>
         </div>
         <div

@@ -10,7 +10,7 @@ import json
 import logging
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 ERROR_TEXT_LIMIT = 1000
 RESULT_REPR_LIMIT = 500
+#: 启动时回收孤儿 running 行的最小年龄：正常任务远短于此，给够余量避免误伤在跑的长任务
+ORPHAN_RUN_AFTER = timedelta(hours=2)
 
 SessionScope = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
@@ -118,6 +120,45 @@ class SqlTaskRunRecorder:
                 await session.commit()
         except Exception:
             logger.exception("task_run 收尾落库失败（任务照跑）：run_id=%s", run_id)
+
+    async def abandon_running(
+        self,
+        *,
+        finished_at: datetime,
+        older_than: timedelta | None = None,
+        reason: str = "进程重启：上一轮任务未收尾，按中断处理",
+    ) -> int:
+        """把上一个进程遗留的 running 行收尾成 error，返回处理行数。
+
+        进程被 kill / 重启时 `_record_end` 不会执行，行会永远停在 running
+        （2026-11-23 `kline-daily` 三条 running 就是这么来的）。启动时扫一遍：
+        只动 `started_at < finished_at - older_than` 的行——给够余量，既不误伤
+        另一实例正在跑的长任务，也能把孤儿收干净。
+        """
+        cutoff = finished_at - (older_than or ORPHAN_RUN_AFTER)
+        try:
+            async with self._scope() as session:
+                result = await session.execute(
+                    update(TaskRunRow)
+                    .where(
+                        TaskRunRow.status == RUN_RUNNING,
+                        TaskRunRow.started_at < cutoff,
+                    )
+                    .values(
+                        status=RUN_ERROR,
+                        finished_at=finished_at,
+                        duration_ms=None,
+                        error=_short_error(reason),
+                    )
+                )
+                await session.commit()
+                abandoned = int(result.rowcount or 0)
+            if abandoned:
+                logger.warning("回收 %d 条孤儿 task_run（running → error）", abandoned)
+            return abandoned
+        except Exception:
+            logger.exception("回收孤儿 task_run 失败（不影响启动）")
+            return 0
 
 
 class SqlTaskRunStore:

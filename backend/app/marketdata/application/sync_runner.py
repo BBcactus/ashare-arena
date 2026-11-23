@@ -3,6 +3,12 @@
 从 `scripts/sync_marketdata.py` 原样搬到 app 层，供 CLI 与 API（数据健康闭环修复）共用。
 行为与搬迁前逐字节一致：`ALL_WHAT` / `EXTRA_WHAT` / `DEFAULT_INDEXES`、`_universe`、`run_sync`。
 
+**铁律：同步用例的数据来源必须是上游，不能用本库的「读优先」包装端口。**
+`container.kline_port` / `snapshot_port` / `quote_port` / `get_emotion` 都是
+`LockedFirst*`（盘后先读本库）。拿它们做同步就是自举——同步把库里的旧行读出来再写回库，
+库里永远学不到新的一天（2026-11-23 指数盘后停在 11-20 就是这个原因）。
+同步一律用 `container.source_*`：源端口只连上游，不读本库。
+
 每个用例自己 commit，互不影响；调用方负责 container 生命周期。
 """
 from __future__ import annotations
@@ -75,7 +81,9 @@ async def _universe(
     buckets = {}
     for name in ("zt", "zb", "dt"):
         try:
-            result = await getattr(container, f"get_{name}_pool").execute(trade_date=target)
+            # 源端口（不读本库）：同步链路的股票池也必须是上游当天的，不能用读优先包装
+            pool = getattr(container, f"source_{name}_pool")
+            result = await pool.execute(trade_date=target)
         except Exception:  # noqa: BLE001 - 单个池子失败不拖垮整体
             result = None
         fact = getattr(result, "fact", None) if result is not None else None
@@ -115,7 +123,7 @@ async def run_sync(
             )
         universe = universe or []
         if "emotion" in what:
-            tasks.append(("emotion", await SyncEmotion(container.get_emotion, repo).execute(trade_date=trade_date)))
+            tasks.append(("emotion", await SyncEmotion(container.source_emotion, repo).execute(trade_date=trade_date)))
         if "flows" in what:
             tasks.append(("flows", await SyncStockFlows(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
         if "themes" in what:
@@ -123,7 +131,7 @@ async def run_sync(
         if "minute" in what:
             tasks.append(("minute", await SyncMinuteBars(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
         if "seal" in what:
-            tasks.append(("seal", await SyncSealSnapshot(container.snapshot_port, repo).execute(trade_date=trade_date)))
+            tasks.append(("seal", await SyncSealSnapshot(container.source_snapshot_port, repo).execute(trade_date=trade_date)))
         if "pools" in what:
             tasks.append(("pools", await SyncPools(container.eastmoney, repo).execute(trade_date=trade_date)))
         if "reasons" in what:
@@ -145,7 +153,7 @@ async def run_sync(
             ))
         if "index" in what:
             for index in indexes:
-                result = await SyncIndexKline(container.kline_port, repo).execute(index)
+                result = await SyncIndexKline(container.source_kline_port, repo).execute(index)
                 tasks.append((f"index:{index}", result))
         if "kline" in what:
             day = trade_date or now_cn().date()

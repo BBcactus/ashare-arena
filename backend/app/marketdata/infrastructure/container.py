@@ -250,14 +250,23 @@ class MarketDataContainer:
             if registry.supports(source, "get_index_kline"):
                 kline_ports.append(source)
 
-        self.quote_port = _fold_quote(quote_ports)
-        # 盘后读库：池子/龙虎榜/板块在数据定格后直接读 PG，减少上游调用；K 线同理
+        # 源端口：只连上游、不读本库。**凡是「同步落库」用例都必须用它**——
+        # 把下面三个读优先端口交给 Sync* 会自举：同步时先读本库旧行再写回本库，
+        # 库永远学不到新的一天（2026-11-23 指数盘后停在 11-20 的根因）。
+        self.source_snapshot_port = self.primary
+        self.source_quote_port = _fold_quote(quote_ports)
+        self.source_kline_port = FallbackKlinePort(*kline_ports)
+
+        # 盘后读库：池子/龙虎榜/板块在数据定格后直接读 PG，减少上游调用；K 线同理。
+        # 只给「读接口」用，不要交给 Sync*（见上）。
         self.db_snapshot = DbSnapshotAdapter(session_scope)
-        self.snapshot_port = LockedFirstSnapshot(self.db_snapshot, self.primary)
-        self.quote_port = LockedFirstQuote(DbQuoteAdapter(session_scope), self.quote_port)
+        self.snapshot_port = LockedFirstSnapshot(self.db_snapshot, self.source_snapshot_port)
+        self.quote_port = LockedFirstQuote(
+            DbQuoteAdapter(session_scope), self.source_quote_port
+        )
         self.kline_port = LockedFirstKline(
             DbKlineAdapter(session_scope),
-            FallbackKlinePort(*kline_ports),
+            self.source_kline_port,
         )
         self.get_quote = GetQuote(self.quote_port)
         self.get_quotes = GetQuotes(self.quote_port)
@@ -288,6 +297,20 @@ class MarketDataContainer:
             zb_pool=self.get_zb_pool,
             dt_pool=self.get_dt_pool,
             quotes=self.quote_port,
+            load_emotion=_load_emotion,
+            load_zt_codes=_load_zt_codes,
+            calendar=self.calendar,
+        )
+        # 同步专用的池子/情绪：三池与报价都走源端口，口径不受本库旧行影响
+        # （读接口用上面的 get_*_pool / get_emotion，同步落库用这一组）。
+        self.source_zt_pool = GetZtPool(self.source_snapshot_port, self.calendar)
+        self.source_zb_pool = GetZbPool(self.source_snapshot_port, self.calendar)
+        self.source_dt_pool = GetDtPool(self.source_snapshot_port, self.calendar)
+        self.source_emotion = GetEmotion(
+            zt_pool=self.source_zt_pool,
+            zb_pool=self.source_zb_pool,
+            dt_pool=self.source_dt_pool,
+            quotes=self.source_quote_port,
             load_emotion=_load_emotion,
             load_zt_codes=_load_zt_codes,
             calendar=self.calendar,

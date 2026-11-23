@@ -95,7 +95,11 @@ export function IndexDetailPage() {
               {pct === null ? "-" : `${pct > 0 ? "+" : ""}${(pct * 100).toFixed(2)}%`}
             </span>
             <span className="text-[10px] font-normal text-muted-foreground">
-              {quote?.as_of ? `行情 ${quote.source ?? ""} · ${quote.as_of.slice(11, 16)}` : ""}
+              {quote?.as_of
+                ? quote.stale
+                  ? `截至 ${quote.as_of.slice(0, 10)}`
+                  : `行情 ${quote.source ?? ""} · ${quote.as_of.slice(11, 16)}`
+                : ""}
             </span>
           </CardTitle>
         </CardHeader>
