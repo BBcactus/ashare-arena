@@ -23,9 +23,15 @@ from datetime import date
 from typing import Annotated, Any
 
 import httpx
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from pydantic import Field
 
+from app.agent.api.mcp_arguments import (
+    ArgumentCheck,
+    attach_meta,
+    check_arguments,
+    invalid_argument_result,
+)
 from app.core.config import settings
 
 BASE_URL = (
@@ -68,7 +74,36 @@ def _base_url() -> str:
     return (_CTX_BASE.get() or BASE_URL).rstrip("/")
 
 
-server = MCPServer(
+class ArenaMCPServer(MCPServer):
+    """在 SDK 的 pydantic 校验之前拦住参数错误。
+
+    为什么重写 `call_tool`：SDK 的入参模型对未声明键是 `extra="ignore"`，
+    工具函数根本看不到写错的参数名（`minute_get(date=...)` 会按默认日期返回）。
+    这里先做一遍「未知参数 → 结构化错误 + 不发上游请求」，再交给 SDK 正常执行；
+    执行完补 `meta.effective` / `meta.resolved_aliases`，见 `mcp_arguments.py`。
+    """
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Context | None = None,
+    ) -> Any:
+        tool = self._tool_manager.get_tool(name)
+        if tool is None:  # 未知工具交给 SDK 报错，保持原有错误文案
+            return await super().call_tool(name, arguments, context)
+        checked: ArgumentCheck = check_arguments(tool, arguments)
+        if checked.error is not None:
+            return invalid_argument_result(checked.error)
+        if context is None:
+            context = Context(mcp_server=self, subscriptions=self._subscriptions)
+        raw = await self._tool_manager.call_tool(
+            name, checked.arguments, context, convert_result=False
+        )
+        return tool.fn_metadata.convert_result(attach_meta(raw, tool=tool, check=checked))
+
+
+server = ArenaMCPServer(
     name="ashare-arena",
     title="A股竞技场",
     description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 68 工具，"
@@ -92,7 +127,11 @@ server = MCPServer(
         "比赛：contest_list 看赛 → contest_me 看报名 → contest_join/cancel/withdraw。\n"
         "策略：role_list 看预设角色（mandate 是硬约束）→ playbook_get 读打法参数 → "
         "没有合适的就 playbook_create/role_create 自己生成。\n"
-        "拿不到数据看 gap（含错误码与下一步），不要当成 0，也不要原样重试。"
+        "拿不到数据看 gap（含错误码与下一步），不要当成 0，也不要原样重试。\n"
+        "参数名以工具 schema 为准：写错会立刻返回 [invalid_argument.unknown_argument]，"
+        "detail.expected 是可用参数名、detail.suggest 是建议改法——改用 expected 里的名字，"
+        "不要用同一个错名重试。没指定交易日时看 meta.effective.trade_date，"
+        "确认数据实际对应哪一天（默认是最近交易日，gap 里也会写明）。"
     ),
 )
 
@@ -474,9 +513,11 @@ async def overseas_get(
 
 
 @server.tool(
-    description="K 线。period 只有 1d/1w/1m 三种（默认 1d），count 默认 100、上限 2000。"
-    "返回不复权原价，前复权只作 adj_* 派生列；返回 fact.items[]，"
-    "每行 time/open/high/low/close/volume/amount。空 items 表示该周期无数据，"
+    description="K 线。period 只有 1d/1w/1m（默认 1d），count 默认 100、上限 2000。"
+    "**adjust 决定价格口径，默认 qfq（前复权）**：要原始不复权收盘价必须显式传 "
+    "adjust=none（回测/算涨跌停用这个），hfq=后复权。返回 fact.code/period/adjust/count/"
+    "bars[]（time/open/high/low/close/volume/amount，价格已按 adjust 处理），"
+    "响应里的 adjust 就是实际用的口径。空 bars 表示该周期无数据，"
     "换周期或减少 count，不要换代码硬试。"
 )
 async def kline_get(
@@ -485,10 +526,16 @@ async def kline_get(
         str, Field(description="1d 日线 / 1w 周线 / 1m 月线，默认 1d")
     ] = "1d",
     count: Annotated[int, Field(description="最多几根，默认 100", ge=1, le=2000)] = 100,
+    adjust: Annotated[
+        str,
+        Field(description="qfq 前复权（默认）/ hfq 后复权 / none 不复权原价"),
+    ] = "qfq",
 ) -> dict[str, Any]:
     try:
         return await _request(
-            "GET", f"/api/v1/market/kline/{code}", params={"period": period, "count": count}
+            "GET",
+            f"/api/v1/market/kline/{code}",
+            params={"period": period, "count": count, "adjust": adjust},
         )
     except ArenaError as exc:
         return _gap(exc)
@@ -507,11 +554,12 @@ async def kline_get(
 async def minute_get(
     code: Annotated[str, Field(description="6 位股票代码，如 600000")],
     trade_date: Annotated[
-        str | None, Field(description="交易日 YYYY-MM-DD；省略取今日")
+        date | None,
+        Field(description="交易日 YYYY-MM-DD；省略=今日（非交易日按最近交易日）"),
     ] = None,
 ) -> dict[str, Any]:
     try:
-        params = {"date": trade_date} if trade_date else {}
+        params = {"trade_date": trade_date.isoformat()} if trade_date else {}
         return await _request("GET", f"/api/v1/market/minute/{code}", params=params)
     except ArenaError as exc:
         return _gap(exc)
@@ -531,17 +579,14 @@ async def limit_up_pool_get() -> dict[str, Any]:
 
 
 @server.tool(
-    description="龙虎榜。date 省略取最近交易日；16:00 前当日数据未最终，别据此下结论。"
-    "返回：fact.date/items[]（code/name/reason/buy_amount/sell_amount/net_amount）。"
-    "失败：空 items 表示该日无榜单（非交易日或未发布），换个日期。"
+    description="龙虎榜。参数：trade_date 交易日（`date` 也接受，是历史别名），省略取最近交易日；"
+    "16:00 前当日数据未最终，别据此下结论。"
+    "返回：fact.trade_date/count/rows[]（code/name/reason/buy_amount/sell_amount/net_amount）。"
+    "失败：空 rows 表示该日无榜单（非交易日或未发布），换个日期。"
 )
-async def dragon_tiger_get(
-    date: Annotated[
-        str | None, Field(description="交易日 YYYY-MM-DD；省略取最近交易日")
-    ] = None,
-) -> dict[str, Any]:
+async def dragon_tiger_get(trade_date: TradeDate = None) -> dict[str, Any]:
     try:
-        params = {"date": date} if date else {}
+        params = {"trade_date": trade_date.isoformat()} if trade_date else {}
         return await _request("GET", "/api/v1/market/dragon-tiger", params=params)
     except ArenaError as exc:
         return _gap(exc)
@@ -550,13 +595,21 @@ async def dragon_tiger_get(
 @server.tool(
     description="板块资金流：主力/超大单净流入排行。"
     "何时用：判断资金在行业间怎么流；个股价格看 quote_get，两者不要混用。"
-    "口径：行业板块与概念板块会重叠，同一条新闻可能让多个板块同时净流入。"
-    "返回：fact.items[]（name/change_pct/net_inflow/main_inflow）。"
-    "失败：空 items 表示源未更新，盘中稍后再取。"
+    "参数：kind=industry（默认，行业板块）/ concept（概念板块）——**想要概念必须显式传**，"
+    "不传就是行业。口径：行业与概念会重叠，同一条新闻可能让多个板块同时净流入。"
+    "返回：fact.kind/trade_date/count/sectors[]（name/change_pct/net_inflow/main_inflow 等，"
+    "以库为准）+ notes[]；trade_date 是资金流实际所在交易日，stale=true 表示不是今天。"
+    "失败：空 sectors 表示源未更新，盘中稍后再取。"
 )
-async def sector_flow_get() -> dict[str, Any]:
+async def sector_flow_get(
+    kind: Annotated[
+        str, Field(description="industry 行业（默认）/ concept 概念")
+    ] = "industry",
+) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/market/sector-flow")
+        return await _request(
+            "GET", "/api/v1/market/sector-flow", params={"kind": kind}
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -587,7 +640,7 @@ async def news_get(
     "失败：gap 表示当日涨停池还没生成，15:05 后再取；warnings 里的空池提醒不要当 0。"
 )
 async def emotion_get(trade_date: TradeDate = None) -> dict[str, Any]:
-    params = {"date": trade_date.isoformat()} if trade_date else {}
+    params = {"trade_date": trade_date.isoformat()} if trade_date else {}
     try:
         return await _request("GET", "/api/v1/market/emotion", params=params)
     except ArenaError as exc:
@@ -602,7 +655,7 @@ async def emotion_get(trade_date: TradeDate = None) -> dict[str, Any]:
     "失败：gap 表示该日没有涨停数据（非交易日或未采集）。"
 )
 async def limit_up_ladder_get(trade_date: TradeDate = None) -> dict[str, Any]:
-    params = {"date": trade_date.isoformat()} if trade_date else {}
+    params = {"trade_date": trade_date.isoformat()} if trade_date else {}
     try:
         return await _request("GET", "/api/v1/market/limit-up-ladder", params=params)
     except ArenaError as exc:
@@ -636,7 +689,7 @@ async def broken_board_pool_get(
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"page": page, "page_size": page_size}
     if trade_date:
-        params["date"] = trade_date.isoformat()
+        params["trade_date"] = trade_date.isoformat()
     try:
         return await _request("GET", "/api/v1/market/broken-board-pool", params=params)
     except ArenaError as exc:
@@ -656,7 +709,7 @@ async def auction_get(
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"limit": limit}
     if trade_date:
-        params["date"] = trade_date.isoformat()
+        params["trade_date"] = trade_date.isoformat()
     try:
         return await _request("GET", "/api/v1/market/auction", params=params)
     except ArenaError as exc:
@@ -679,7 +732,7 @@ async def lhb_seats_get(
 ) -> dict[str, Any]:
     params: dict[str, Any] = {}
     if trade_date:
-        params["date"] = trade_date.isoformat()
+        params["trade_date"] = trade_date.isoformat()
     try:
         data = await _request("GET", "/api/v1/market/lhb/detail", params=params)
     except ArenaError as exc:

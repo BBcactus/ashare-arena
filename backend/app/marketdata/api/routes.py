@@ -7,14 +7,19 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.pagination import attach_pagination, page_fact
-from app.shared.kernel.query import TradeDateParam
+from app.shared.kernel.query import TradeDateParam, reject_unknown_query_params
 
-router = APIRouter(prefix="/api/v1/market", tags=["market"])
+router = APIRouter(
+    prefix="/api/v1/market",
+    tags=["market"],
+    # 未声明的查询参数直接 422：FastAPI 默认静默忽略，agent 会拿着默认值当查询结果用。
+    dependencies=[Depends(reject_unknown_query_params)],
+)
 
 PeriodQuery = Annotated[str, Query(pattern="^(1d|1w|1m)$")]
 CountQuery = Annotated[int, Query(ge=1, le=2000)]

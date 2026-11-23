@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-24
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -22,13 +22,25 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
   "fact": "<本次调用的确定性结果，缺数据为 null>",
   "gap": "<拿不到/不确定的信息 + 错误码 + 下一步，null 表示无缺口>",
   "evidence": "<事实依据：数据源、推导口径>",
-  "as_of": "<数据时点>"
+  "as_of": "<数据时点>",
+  "meta": "<可选：参数怎么被解释的（别名/默认值/实际交易日），见下>"
 }
 ```
 
 > 铁律：**数字归工具，判断归 agent**。工具只返回事实 + 缺口，不给建议、不做判断、不替 agent 决定买不买。缺数据**写 gap，不当 0**。
 >
 > 失败时 `gap` 形如 `[order.not_found] HTTP 404: 委托不存在｜下一步：order_query 不带参数看当日委托`——错误码是给 agent 的分支条件，不是给人看的日志。
+
+### 1.1 参数契约（写错就报错，不静默忽略）
+
+- **未知参数一律报错**，不会「按默认值照常返回」。返回 `is_error=true`，`gap` 形如
+  `[invalid_argument.unknown_argument] 未知参数：date；本工具接受：code, trade_date（date 是 trade_date 的别名）｜下一步：把 date 改成 trade_date`，
+  正文 JSON 带 `detail.unknown` / `detail.expected` / `detail.suggest`。**这种情况没有发出任何上游请求**，数据一定不是你问的那份。
+- **别名可用但会标记**：`date` → `trade_date`（历史参数名）。命中别名时响应 `meta.resolved_aliases` 写明改写了哪个参数；REST 侧同样两个名字都收，同时给且值不同 → `422 invalid_argument.conflicting_trade_date`。
+- **语义参数不猜默认**：`trade_date` 这类决定「你查的是哪一天」的参数省略时，`meta.effective` 回显实际用的值：
+  `{"trade_date": "2026-11-21", "source": "default_latest_trade_date", "requested": "2026-11-23"}` —— `source` 为 `explicit` 表示用你给的（`requested` ≠ `trade_date` 说明那天没数据、回落到了实际日期），为 `default_latest_trade_date` 表示你没给、它按最近交易日取，此时 `gap` 也会写明「未指定交易日，按最近交易日 X 返回」。`meta.effective.defaults` 列出你没传、按默认值生效的参数。
+- **一句话**：参数错了会报错，**不要用同一个错名重试**，改用 `detail.expected` 里的名字；拿到数据先看 `meta.effective.trade_date` 确认是不是你要的那一天。
+
 
 ## 二、交易类（对齐真实券商柜台，★ 核心）
 
@@ -62,13 +74,13 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
 | 10 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of |
-| 11 | `kline_get` | code, period, count | fact.bars[]（trade_date/open/high/low/close/volume） |
-| 12 | `minute_get` | code, date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated |
+| 11 | `kline_get` | code, period=1d, count=100, adjust=qfq | fact.code/period/adjust/count/bars[]（trade_date/open/high/low/close/volume/amount） |
+| 12 | `minute_get` | code, trade_date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated |
 | 13 | `limit_up_pool_get` | — | date/count/max_board/items[]（code/name/board/streak） |
 | 14 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
-| 15 | `dragon_tiger_get` | date? | date/items[]（code/name/reason/buy_amount/sell_amount/net_amount） |
+| 15 | `dragon_tiger_get` | trade_date? | trade_date/count/rows[]（code/name/reason/buy_amount/sell_amount/net_amount） |
 | 16 | `lhb_seats_get` | trade_date?, code? | stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]） |
-| 17 | `sector_flow_get` | — | items[]（name/change_pct/net_inflow/main_inflow） |
+| 17 | `sector_flow_get` | kind=industry | kind/trade_date/count/sectors[]（name/change_pct/net_inflow/main_inflow）+ notes[] |
 | 18 | `sector_water_get` | kind=industry, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
 | 19 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
 | 20 | `sprint_pool_get` | — | trade_date/count/stocks[]（强势股，仅当日） |
@@ -78,13 +90,14 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 24 | `overseas_get` | symbols? | items[]（symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source）+ summary |
 
 参数边界：
-- `kline_get.period`：只有 `1d|1w|1m`，默认 `1d`；`count` 1–2000，默认 100。返回**不复权原价**，前复权只作 `adj_*` 派生列。
-- `minute_get`：`date` 省略=当日走实时（1 分钟线，241 根覆盖 9:30–11:30 + 13:00–15:00）；`date` 是历史日则读 `kline_minute` 本地库（`fact.klt=5` 就是库里只有 5 分钟线，不是 bug），库里没有该日会实时补取一次并在 `evidence` 写明。`prev_close`（昨收）取不到是 `null`，不是 0——分时图的基准线不能编。
+- `kline_get.period`：只有 `1d|1w|1m`，默认 `1d`；`count` 1–2000，默认 100；`adjust`：`qfq`（默认，前复权）/`hfq`（后复权）/`none`（不复权原价）——**默认就是复权价**，要与历史成交价/涨跌停价对账时显式传 `none`。`fact.adjust` 回显实际口径，别拿复权价当原始价算涨跌幅。
+- `minute_get`：`trade_date` 省略=最近交易日走当日实时（1 分钟线，241 根覆盖 9:30–11:30 + 13:00–15:00）；给了历史日则读 `kline_minute` 本地库（`fact.klt=5` 就是库里只有 5 分钟线，不是 bug），库里没有该日会实时补取一次并在 `evidence` 写明。`prev_close`（昨收）取不到是 `null`，不是 0——分时图的基准线不能编。旧名 `date` 仍可用，但会在 `meta.resolved_aliases` 标记。
   - **响应上限**：一次最多 `bar_limit`=241 根（一个交易日的分钟槽数），超了按时间留前 241 根、`truncated=true`，`evidence` 里写明原有点数。单次响应稳定在 30KB 以内。
   - **上游失败不断连**（item 140）：东财被 reset / 超时 / 返回体解析失败，一律变成 `gap`（`evidence` 里带异常类型），进程和连接都还在；`gap` 里出现「后端不可达」是后端重启窗口（本机开发期改 `.py` 会触发），等几秒重试一次，不是数据缺失。
 - `limit_up_pool_get`：15:05 前返回上一交易日最终版；盘中不要当今日数据。
 - `limit_up_ladder_get`：与 `limit_up_pool_get` 分工——那个是平铺池（含封单/换手），这个按连板数分层；`is_final=false` 是盘中快照。`trade_date` 省略=最近交易日。
-- `dragon_tiger_get` / `lhb_seats_get`：16:00 后当日榜才最终。`lhb_seats_get` 给 `code`（6 位）只看这一只，该股当日没上榜时返回 gap（不是空 fact）。
+- `dragon_tiger_get` / `lhb_seats_get`：16:00 后当日榜才最终。参数名统一 `trade_date`（旧名 `date` 仍收，`meta.resolved_aliases` 会标）；返回 `fact.trade_date` + `fact.rows[]`。`lhb_seats_get` 给 `code`（6 位）只看这一只，该股当日没上榜时返回 gap（不是空 fact）。
+- `sector_flow_get`：`kind` 只有 `industry`（默认，行业）/`concept`（概念），**要概念必须显式传**——省略拿到的是行业口径，`fact.kind` 会回显实际值。返回 `fact.trade_date` + `fact.sectors[]`；`stale=true` 表示库里还没有当日数据（`gap` 会写最新日期），别当当日资金流。
 - `sector_water_get`：`kind` 只能是 `industry`（默认）/`concept`；`limit` 1–60，默认 8。读法：`rank_pct`≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。数据来自本地板块日表，历史不够时返回 gap。
 - `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。
 - `sprint_pool_get`：**只支持当日**，上游不认历史日期，所以没有 `trade_date` 参数；历史日拿不到是上游限制，不是 bug。
@@ -263,6 +276,33 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 { "trade_date": "2026-11-21", "role": null, "count": 12,
   "items": [{ "code": "600519", "name": "贵州茅台", "score": "82.5",
               "role": "真龙", "dims": {...}, "reasons": ["..."] }] }
+```
+
+### 9.4 行情（参数守门与回显）
+
+```json
+// 传了不存在的参数（is_error=true；没有发出任何上游请求）
+// minute_get {"code": "600000", "date": "2026-11-23"} —— date 是别名，可用 ↓
+{ "gap": "[invalid_argument.unknown_argument] 未知参数：date；本工具接受：code, trade_date（date 是 trade_date 的别名）｜下一步：把 date 改成 trade_date。参数错了会报错，不要用同一个错名重试",
+  "detail": { "unknown": ["date"], "expected": ["code", "trade_date"], "suggest": "trade_date" } }
+```
+
+```json
+// minute_get {"code": "600000", "trade_date": "2026-11-23"} 的 meta
+{ "meta": { "effective": { "trade_date": "2026-11-21", "source": "explicit", "requested": "2026-11-23" },
+            "notes": ["请求交易日 2026-11-23，数据实际对应 2026-11-21（该日无数据或未到采集时点）"] } }
+```
+
+```json
+// dragon_tiger_get {} —— 没给交易日：gap 说明按最近交易日返回，meta.effective 回显实际日期
+{ "gap": "未指定交易日，按最近交易日 2026-11-21 返回",
+  "meta": { "effective": { "trade_date": "2026-11-21", "source": "default_latest_trade_date" } } }
+```
+
+```json
+// sector_flow_get {} —— 默认值也回显，避免把行业口径当概念
+{ "meta": { "effective": { "trade_date": "2026-11-21", "source": "response",
+                           "defaults": { "kind": "industry" } } } }
 ```
 
 ## 十、防跑偏铁律
