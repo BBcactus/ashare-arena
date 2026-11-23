@@ -341,12 +341,14 @@ class ReplySnapshot:
     recalled: bool = False
 
     def to_payload(self) -> dict:
+        # 被引用消息撤回后**不下发原文**：payload 是前端 / agent / 第三方脚本直接消费的面，
+        # 带着原文等于没撤。原文仍留在库里供审计（DB 一个字节都不动），读侧只看 `recalled`。
         return {
             "id": self.id,
             "sender": self.sender.value,
             "sender_id": self.sender_id,
             "sender_name": self.sender_name,
-            "content": self.content,
+            "content": "" if self.recalled else self.content,
             "recalled": self.recalled,
         }
 

@@ -134,16 +134,16 @@ class FakeRoomRepo:
     ) -> list[RoomMessage]:
         items = [m for m in self.messages if m.room_id == room_id]
         if after_id is not None:
-            return [m for m in items if m.id > after_id][:limit]
+            return [self._with_replies(m) for m in items if m.id > after_id][:limit]
         if before_id is not None:
-            return [m for m in items if m.id < before_id][-limit:]
+            return [self._with_replies(m) for m in items if m.id < before_id][-limit:]
         # 与 SQL 实现一致：首次进入取「最近 N 条」
-        return items[-limit:]
+        return [self._with_replies(m) for m in items[-limit:]]
 
     async def get_message(self, *, room_id: int, message_id: int) -> RoomMessage | None:
         for message in self.messages:
             if message.room_id == room_id and message.id == message_id:
-                return message
+                return self._with_replies(message)
         return None
 
     async def recent_messages(self, *, room_id: int, limit: int = 10) -> list[RoomMessage]:
@@ -152,7 +152,7 @@ class FakeRoomRepo:
             for m in self.messages
             if m.room_id == room_id and m.recalled_at is None
         ]
-        return items[-limit:]
+        return [self._with_replies(m) for m in items[-limit:]]
 
     async def find_message_by_dedupe(
         self, *, room_id: int, dedupe_key: str
@@ -194,6 +194,13 @@ class FakeRoomRepo:
             content=target.content[:200],
             recalled=target.recalled_at is not None,
         )
+
+    def _with_replies(self, message: RoomMessage) -> RoomMessage:
+        """读时重算引用快照（对齐 SQL 实现的 `_with_replies`）：目标撤回后引用块要跟着变。"""
+        if message.reply_to_id is None:
+            return message
+        _, snapshot = self._snapshot(message.reply_to_id)
+        return replace(message, reply_to=snapshot)
 
     async def append_message(
         self,
@@ -632,6 +639,47 @@ async def test_recall_is_idempotent_and_keeps_first_actor() -> None:
     )
     assert again["recalled_at"] == first["recalled_at"]
     assert (await repo.get_message(room_id=room.id, message_id=message.id)).recalled_by == "agent:1"
+
+
+@pytest.mark.asyncio
+async def test_recalled_reply_snapshot_keeps_recalled_flag_but_hides_content() -> None:
+    """A 发一句 → B 引用 A → 撤回 A → 读 B：引用块 content 置空、recalled 为真（原文只在库里）。"""
+    repo = FakeRoomRepo()
+    room = await repo.create_room(owner_user_id=7, name="早盘", agent_ids=[1])
+    send = SendRoomMessage(repo, FakeEvents())
+    first = await send.execute(
+        room_id=room.id, owner_user_id=7, user_id=7, content="@阿戊 这句要撤回", agent_names={1: "阿戊"}
+    )
+    second = await send.execute(
+        room_id=room.id,
+        owner_user_id=7,
+        user_id=7,
+        content="我引用一下",
+        agent_names={1: "阿戊"},
+        reply_to_id=first["message"]["id"],
+    )
+    # 撤回之前引用块照旧带原文
+    assert second["message"]["reply_to"]["content"] == "@阿戊 这句要撤回"
+    assert second["message"]["reply_to"]["recalled"] is False
+
+    await RecallRoomMessage(repo).execute(
+        room_id=room.id,
+        owner_user_id=7,
+        actor=OWNER,
+        message_id=first["message"]["id"],
+        now=NOW + timedelta(seconds=30),
+    )
+
+    listed = await ListRoomMessages(repo).execute(room_id=room.id, owner_user_id=7)
+    quoting = next(item for item in listed["items"] if item["id"] == second["message"]["id"])
+    assert quoting["reply_to"]["recalled"] is True
+    assert quoting["reply_to"]["content"] == ""
+    # 谁被引用仍可读（前端引用块头部要显示），只有正文不下发
+    assert quoting["reply_to"]["id"] == first["message"]["id"]
+    assert quoting["reply_to"]["sender_name"] == "我"
+    # 库里原文一个字节都没少
+    stored = await repo.get_message(room_id=room.id, message_id=first["message"]["id"])
+    assert stored.content == "@阿戊 这句要撤回"
 
 
 @pytest.mark.asyncio
