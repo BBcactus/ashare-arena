@@ -1,32 +1,205 @@
-"""按引擎的 install.md 渲染（S5）：每个引擎都要给出 MCP 配置与 listener 命令。"""
+"""接入文档（`install.md` / `install/{engine}.md` / `SKILL.md`）的一致性。
+
+守三件事：
+1. 六步骨架齐全，且**不写死 localhost**（agent 在别的机器上读，写死就连不上）；
+2. 每个引擎的 MCP 写法互不相同（Claude 的 `claude mcp add` / Codex 的 TOML / 其余 JSON）；
+3. 文档里出现的每个 `/api/v1/...` 端点都真的注册了——这条最重要：文档写错端点，
+   agent 照着做会 404，而人不会替你跑一遍。
+
+端点校验照 `test_mcp_tools_inventory.py` 的思路：遍历 `app.routes` 里的 `APIRoute.path`
+（`include_in_schema=False` 的路由不在 OpenAPI 里，所以不能用 `app.openapi()`），
+把模板里的 `{...}` 当通配符匹配。
+"""
+
 from __future__ import annotations
 
-import pytest
+import re
+from fnmatch import fnmatchcase
+from pathlib import Path
 
-from app.identity.api.install_docs import ENGINES, render_install_md
+import pytest
+from fastapi.routing import APIRoute
+from starlette.testclient import TestClient
+
+from app.identity.api.install_docs import ENGINES, render_install_index_md, render_install_md
+from app.main import app
+
+BACKEND = Path(__file__).resolve().parents[1]
+SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
+BASE = "http://arena.local"
+
+STEPS = (
+    "## 0. 先确认你能不能做这件事",
+    "## 1. 连接",
+    "## 2. 记住 apikey",
+    "## 3. 配 MCP",
+    "## 4. 装 listener",
+    "## 5. 自查与更新",
+    "## 6. 汇报给 owner",
+)
+
+ENDPOINT_RE = re.compile(r"/api/v1/[A-Za-z0-9_./{}-]+")
+
+
+def _endpoints(text: str) -> set[str]:
+    """抽出文档里出现的 `/api/v1/...` 路径（去掉行尾标点与反引号）。"""
+    return {
+        raw.rstrip("`'\".,;:)，。、")
+        for raw in ENDPOINT_RE.findall(text)
+        if raw.rstrip("`'\".,;:)，。、") != "/api/v1"
+    }
+
+
+def _walk_paths(routes: object) -> list[str]:
+    """递归取路由路径。
+
+    标准 FastAPI 的 `include_router` 会把 `APIRoute` 直接摊进 `app.routes`，但本机这版
+    FastAPI 用 `_IncludedRouter` 包了一层（没有 `.path`，只有 `original_router.routes`），
+    所以两种形态都要认。
+    """
+    paths: list[str] = []
+    for route in routes:  # type: ignore[union-attr]
+        if isinstance(route, APIRoute):
+            paths.append(route.path)
+            continue
+        inner = getattr(route, "original_router", None)
+        inner_routes = getattr(inner, "routes", None) or getattr(route, "routes", None)
+        if inner_routes:
+            paths.extend(_walk_paths(inner_routes))
+    return paths
+
+
+def _registered_paths() -> set[str]:
+    """`include_in_schema=False` 的路由不在 OpenAPI 里，所以只能从 `app.routes` 取。"""
+    return set(_walk_paths(app.routes))
+
+
+def _assert_registered(text: str, *, source: str) -> None:
+    templates = _registered_paths()
+    missing = sorted(
+        path
+        for path in _endpoints(text)
+        if not any(fnmatchcase(path, re.sub(r"\{[^}]+\}", "*", tpl)) for tpl in templates)
+    )
+    assert not missing, f"{source} 里写了未注册的端点：{missing}"
+
+
+# -- 六步骨架 ---------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("engine", list(ENGINES))
-def test_every_engine_renders_mcp_and_listener(engine: str) -> None:
-    text = render_install_md("http://arena.local", engine)  # type: ignore[arg-type]
-    assert "http://arena.local/mcp" in text
+def test_every_engine_renders_the_six_steps(engine: str) -> None:
+    text = render_install_md(BASE, engine)  # type: ignore[arg-type]
+
+    for step in STEPS:
+        assert step in text, f"{engine} 缺 {step}"
+    assert f"{BASE}/mcp" in text  # 远程 MCP 入口
+    assert "localhost" not in text  # 写死 localhost 的文档在别的机器上必然连不上
     assert "Authorization" in text
-    assert "app.agent.api.mcp_server" not in text  # 用户不需要本机源码跑 stdio
-    assert f"--cli {engine}" in text
-    assert "room_context" in text  # 群聊里被 @ 唤醒的上下文
-    assert "http://arena.local/api/v1/pairing/exchange" in text
 
 
-def test_codex_uses_remote_url_and_toml() -> None:
-    text = render_install_md("http://arena.local", "codex")
-    assert "[mcp_servers.ashare-arena]" in text
-    assert 'url = "http://arena.local/mcp"' in text
+def test_engine_doc_pins_its_own_cli() -> None:
+    for engine, meta in ENGINES.items():
+        text = render_install_md(BASE, engine)  # type: ignore[arg-type]
+        assert f"--cli {meta.bin}" in text
+        assert f"-Cli {meta.bin}" in text
+
+
+def test_index_lists_every_client_doc() -> None:
+    text = render_install_index_md(BASE)
+
+    for step in STEPS:
+        assert step in text
+    for meta in ENGINES.values():
+        assert f"{BASE}/api/v1/install/{meta.slug}.md" in text
+    assert "localhost" not in text
+
+
+def test_index_asks_owner_before_installing() -> None:
+    assert "先问 owner" in render_install_index_md(BASE)
+    assert "先问 owner" in render_install_md(BASE, "claude")
+
+
+# -- 每个引擎的 MCP 写法不同 -------------------------------------------------------
+
+
+def test_claude_uses_mcp_add_command() -> None:
+    text = render_install_md(BASE, "claude")
+
+    assert "claude mcp add --transport http ashare-arena-<agent>" in text
+    assert f"{BASE}/mcp" in text
+
+
+def test_codex_uses_toml() -> None:
+    text = render_install_md(BASE, "codex")
+
+    assert "[mcp_servers.ashare-arena-<agent>]" in text
+    assert f'url = "{BASE}/mcp"' in text
     assert '"mcpServers"' not in text
 
 
-def test_claude_and_qwen_share_remote_http_shape() -> None:
-    for engine in ("claude", "qwen"):
-        text = render_install_md("http://arena.local", engine)  # type: ignore[arg-type]
-        assert '"mcpServers"' in text
-        assert '"type": "http"' in text
-        assert '"url": "http://arena.local/mcp"' in text
+@pytest.mark.parametrize("engine", ["qwen", "dsh"])
+def test_json_engines_use_mcpservers(engine: str) -> None:
+    text = render_install_md(BASE, engine)  # type: ignore[arg-type]
+
+    assert "```json" in text
+    assert '"mcpServers"' in text
+    assert '"type": "http"' in text
+
+
+def test_opencode_uses_its_own_mcp_section() -> None:
+    text = render_install_md(BASE, "opencode")
+
+    assert '"type": "remote"' in text
+    assert '"mcp": {' in text
+    assert '"mcpServers"' not in text
+
+
+# -- 路由 -------------------------------------------------------------------------
+
+
+def test_per_client_doc_is_plain_text() -> None:
+    response = TestClient(app).get("/api/v1/install/claude-code.md")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert "先问 owner" in response.text
+    assert "## 6. 汇报给 owner" in response.text
+
+
+def test_index_route_returns_client_table() -> None:
+    response = TestClient(app).get("/api/v1/install.md")
+
+    assert response.status_code == 200
+    assert "/api/v1/install/claude-code.md" in response.text
+
+
+def test_legacy_cli_query_still_returns_engine_doc() -> None:
+    response = TestClient(app).get("/api/v1/install.md?cli=codex")
+
+    assert response.status_code == 200
+    assert "[mcp_servers.ashare-arena-<agent>]" in response.text
+
+
+def test_unknown_engine_is_404() -> None:
+    """未知客户端选 404（不是 422）：`{engine_slug}` 是路径段，没有枚举可校验。"""
+    response = TestClient(app).get("/api/v1/install/cursor.md")
+
+    assert response.status_code == 404
+    assert "未知客户端" in response.text
+
+
+# -- 端点真实性（最重要） ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("engine", list(ENGINES))
+def test_install_docs_only_reference_registered_endpoints(engine: str) -> None:
+    _assert_registered(render_install_md(BASE, engine), source=f"install/{engine}.md")
+
+
+def test_install_index_only_references_registered_endpoints() -> None:
+    _assert_registered(render_install_index_md(BASE), source="install.md")
+
+
+def test_skill_md_only_references_registered_endpoints() -> None:
+    _assert_registered(SKILL_PATH.read_text(encoding="utf-8"), source="SKILL.md")

@@ -1246,3 +1246,14 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 
 - `tests/test_listener_installer.py::test_install_refuses_when_lock_held` 注入假 runner——原先 `task_registered` 会真的 shell 出 `schtasks`，CI（Linux）找不到命令直接 `FileNotFoundError`；
 - `tests/test_listener_updater.py` 的两条自更新用例按平台跳过（Linux 分支的覆盖仍是待补口子，没有硬改断言）。
+
+### 2026-11-23 feat(identity): 接入文档改成「agent 自己读、自己装」，接入卡显示连接状态
+
+- **口径转变**：`install.md` 从「写给人在平台上照着敲命令」改成**写给 agent 读**——用户只把链接转给自己客户端里的 agent，agent 自己确认能不能发网络请求、自己换 apikey、自己配 MCP、**先问过 owner 再装 listener**、装完自证在线、自己汇报。六步骨架落在 `backend/app/identity/api/install_docs.py`（step 0 做不到就先停 / 1 配对换 key / 2 记住 apikey 与泄露吊销 / 3 配 MCP / 4 装 listener 前先问 owner / 5 自查与更新 / 6 汇报并问一个问题）。
+- **按客户端拆分**：新增 `GET /api/v1/install/{engine}.md`（`claude-code` / `codex` / `qwen` / `dsh` / `opencode`，未知客户端 404），只保留该客户端的 MCP 写法并 `--cli/-Cli` 钉死；`GET /api/v1/install.md` 变总入口（六步 + 客户端表）。两者都 `include_in_schema=False`，全文用 `_base_url(request)`，不写死 localhost。
+- **清单放到 application 层**：新增 `backend/app/identity/application/engines.py`（`ENGINES` / `SLUG_TO_ENGINE` / `mcp_config_for`），避免 application→api 依赖倒挂；`onboarding.py` 的 `connect_info` 增 `urls.per_client`（每客户端文档地址）与 `mcp_configs`（每客户端 MCP 配置），既有键不变。
+- **SKILL.md**：新增「我的 listener 是不是旧的」（`/listener/version` 对发布版、`/listener/status` 看在线/版本/缺失能力、Windows `-Action update` 与 macOS/Linux `--action update --api-key`），`## MCP 接入` 补按客户端的文档地址；工具清单 67 与交易纪律等既有节未动。
+- **前端接入卡**：`agent-connect-card.tsx` 的「MCP 配置」页加客户端切换（配置跟着变，Claude 单独给一行 `claude mcp add`）、连接状态块（在线/最后心跳/`listener_version` vs 发布版/缺失能力人话，落后给可复制更新命令，拿不到 apikey 只给一行浅色提示不报红），「提示语」改成「把这段话发给你的 agent」（转 `{base}/api/v1/install/{engine}.md` 链接）。配对码 / apikey 两页未动。
+- **文档**：`docs/agent-onboarding.md` §4 换成六步骨架 + §4.1 端点表补 `install/{engine}.md` 与 `/listener/status`；`docs/agent-listener.md` 新增 §15.3「自查与更新（agent 视角）」；`docs/README.md` 索引行同步。
+- **测试** `backend/tests/test_install_docs.py`（24 条）：每引擎六步齐全 / 无 `localhost` / 各引擎 MCP 写法互不相同（`claude mcp add`、`[mcp_servers.`、`"mcpServers"`、opencode `"mcp": {`）/ 每客户端文档 200 且含「先问 owner」/ 未知客户端 404 / **五引擎 + 总入口 + SKILL.md 里出现的每个 `/api/v1/...` 都在 `app.routes` 里注册**（`include_in_schema=False` 的路由不在 OpenAPI 里，故遍历 `app.routes`，并对本机这版 FastAPI 的 `_IncludedRouter` 递归取 `.original_router.routes`）。
+- **验证**：`pytest tests -q` 1635 passed / 5 skipped；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261209_chat_dm_read`（本片不加迁移）；`check_docs.py` 0 error 0 warning；前端 `tsc -b --noEmit` 无输出、`npm run build` 成功。TestClient 实测：五个客户端文档 + 总入口 + `skill.md` + `listener/version` + `install.ps1`/`install.sh`/`package` 全 200，`install/cursor.md` 404。

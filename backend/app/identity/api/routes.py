@@ -15,7 +15,12 @@ from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, OwnerDep, require_owner
-from app.identity.api.install_docs import ENGINES, render_install_md
+from app.identity.api.install_docs import (
+    ENGINES,
+    SLUG_TO_ENGINE,
+    render_install_index_md,
+    render_install_md,
+)
 from app.identity.application.agents import (
     APIKEY_TTL_DAYS,
     PAIRING_CODE_TTL_HOURS,
@@ -338,10 +343,30 @@ def _base_url(request: Request) -> str:
 
 @router.get("/install.md", response_class=PlainTextResponse, include_in_schema=False)
 async def install_doc(
-    request: Request, cli: Annotated[str, Query(description="claude/codex/qwen/dsh/opencode")] = "claude"
+    request: Request,
+    cli: Annotated[
+        str | None, Query(description="claude/codex/qwen/dsh/opencode；给了就直接给该引擎版本")
+    ] = None,
 ):
-    """agent 自助接入：第一步（`agent-bridge.md` §2）；按引擎给不同的 MCP 配置（S5）。"""
-    engine = cli if cli in ENGINES else "claude"
+    """接入总入口（`agent-bridge.md` §2）：agent 自己读、自己装。
+
+    默认返回总入口（你是谁 + 客户端表 + 各客户端专属文档地址）；带 `?cli=` 时直接给
+    该引擎的完整版本，兼容老链接。
+    """
+    base = _base_url(request)
+    if cli is not None and cli in ENGINES:
+        return render_install_md(base, cli)  # type: ignore[arg-type]
+    return render_install_index_md(base)
+
+
+@router.get("/install/{engine_slug}.md", response_class=PlainTextResponse, include_in_schema=False)
+async def install_doc_for_engine(request: Request, engine_slug: str):
+    """按客户端拆的接入文档：只保留该客户端的 MCP 写法，listener 的 `--cli` 钉死。"""
+    from app.shared.kernel.errors import NotFound
+
+    engine = SLUG_TO_ENGINE.get(engine_slug)
+    if engine is None:
+        raise NotFound("未知客户端", detail={"engine_slug": engine_slug})
     return render_install_md(_base_url(request), engine)  # type: ignore[arg-type]
 
 

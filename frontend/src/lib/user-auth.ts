@@ -356,9 +356,33 @@ export interface ConnectAgent {
 export interface ConnectInfo {
   base_url: string;
   agent: ConnectAgent;
-  urls: { install_md: string; skill_md: string; stream: string };
+  urls: {
+    install_md: string;
+    skill_md: string;
+    stream: string;
+    /** 按客户端拆的接入文档（claude-code / codex / qwen / dsh / opencode）。 */
+    per_client?: Record<string, string>;
+  };
   mcp_config: Record<string, unknown>;
+  /** 每个客户端的 MCP 配置（字段名各不相同：Codex TOML / OpenCode mcp 段）。 */
+  mcp_configs?: Record<string, Record<string, unknown>>;
   onboarding_prompt: string;
+}
+
+/** `GET /listener/status`：listener 心跳自报的版本与能力。 */
+export interface ListenerStatus {
+  agent_id: number;
+  agent_name: string;
+  online: boolean;
+  last_seen_at: string | null;
+  online_ttl_seconds: number;
+  listener_version: string | null;
+  latest_version: string;
+  outdated: boolean;
+  capabilities: string[];
+  missing_capabilities: string[];
+  server_capabilities: string[];
+  server: string;
 }
 
 export interface PairingCodeResult {
@@ -416,6 +440,11 @@ export function deleteMyAgent(agentId: number) {
 
 export function fetchConnect(agentId: number) {
   return apiGet<ConnectInfo>(`/my/agents/${agentId}/connect`);
+}
+
+/** listener 在线/版本/能力。身份走登录态 + `X-Arena-Agent`（前端没有明文 apikey）。 */
+export function fetchListenerStatus(agentId: number) {
+  return apiGet<ListenerStatus>("/listener/status", undefined, { agentId });
 }
 
 export function issuePairingCode(

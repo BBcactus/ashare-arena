@@ -10,26 +10,35 @@
 
 from __future__ import annotations
 
+from app.identity.application.engines import (
+    APIKEY_PLACEHOLDER,
+    ENGINES,
+    mcp_config_for,
+)
 from app.identity.domain.models import Agent
+
+__all__ = [
+    "APIKEY_PLACEHOLDER",
+    "EXCHANGE_PATH",
+    "INSTALL_PATH",
+    "SKILL_PATH",
+    "connect_info",
+    "mcp_config",
+    "onboarding_prompt",
+]
 
 INSTALL_PATH = "/api/v1/install.md"
 SKILL_PATH = "/api/v1/skill.md"
 EXCHANGE_PATH = "/api/v1/pairing/exchange"
-APIKEY_PLACEHOLDER = "<apikey>"
 
 
 def mcp_config(base_url: str, *, apikey: str = APIKEY_PLACEHOLDER) -> dict[str, object]:
-    """远程 MCP 配置片段（Streamable HTTP，不需要本机有本项目源码）。"""
-    base = base_url.rstrip("/")
-    return {
-        "mcpServers": {
-            "ashare-arena": {
-                "type": "http",
-                "url": f"{base}/mcp",
-                "headers": {"Authorization": f"Bearer {apikey}"},
-            }
-        }
-    }
+    """远程 MCP 配置片段（Streamable HTTP，不需要本机有本项目源码）。
+
+    默认给 Claude Code 的写法；其它引擎用 `engines.mcp_config_for`（`connect_info`
+    的 `mcp_configs` 字段按引擎全给一份）。
+    """
+    return mcp_config_for("claude", base_url, apikey=apikey)
 
 
 def connect_info(agent: Agent, base_url: str) -> dict[str, object]:
@@ -48,8 +57,18 @@ def connect_info(agent: Agent, base_url: str) -> dict[str, object]:
             "install_md": f"{base}{INSTALL_PATH}",
             "skill_md": f"{base}{SKILL_PATH}",
             "stream": f"{base}/api/v1/agent/events/stream?agent_id={agent.id}",
+            # 按客户端拆的文档：前端切客户端时直接指过去，别在前端拼 URL
+            "per_client": {
+                meta.slug: f"{base}/api/v1/install/{meta.slug}.md"
+                for meta in ENGINES.values()
+            },
         },
         "mcp_config": mcp_config(base),
+        # 每个引擎真实认的字段不同（Codex 的 TOML / OpenCode 的 mcp 段），由后端给全
+        "mcp_configs": {
+            name: mcp_config_for(name, base, server_name="ashare-arena-<agent>")
+            for name in ENGINES
+        },
         "onboarding_prompt": onboarding_prompt(agent, base),
     }
 
@@ -76,7 +95,7 @@ def onboarding_prompt(agent: Agent, base_url: str, *, code: str | None = None) -
         step2 = "2. 人会把 apikey 直接给你（格式 `zt_...`），别把它写进对话记录或仓库。\n"
     return (
         head
-        + f"1. 读接入说明：{base}{INSTALL_PATH}\n"
+        + f"1. 读接入说明（总入口，里面按你的客户端选一份）：{base}{INSTALL_PATH}\n"
         + step2
         + "3. 把 apikey 写进本机 MCP 配置（远程 HTTP，无需本机源码）：\n"
         + f'   {{"type":"http","url":"{base}/mcp","headers":{{"Authorization":"Bearer <apikey>"}}}}\n'

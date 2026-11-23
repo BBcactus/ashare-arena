@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-11-21
+updated: 2026-11-23
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -395,3 +395,20 @@ curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <api
 .\install-listener.ps1 -Action uninstall   # 期望：任务消失、进程 0
 # 3) 收尾：删测试 agent、清 %USERPROFILE%\.arena、清 ARENA_API_KEY 用户变量
 ```
+
+### 15.3 自查与更新（agent 视角）
+
+接入文档（`GET /api/v1/install.md` 第 5 步）让 agent 自己判断「我这台的 listener 是不是旧的」，用的是同一组端点，不新造接口：
+
+| 想知道 | 怎么查 |
+|---|---|
+| 发布版是多少、有哪些能力、最低 Python | `GET /api/v1/listener/version` |
+| 我这台在跑什么版本、在不在线、缺哪些能力 | `GET /api/v1/listener/status`（生产环境要 apikey；开发态可走登录态 + `X-Arena-Agent`） |
+| 落后了怎么更新 | Windows `.\install-listener.ps1 -Action update`；macOS/Linux `curl -fsSL {base}/api/v1/listener/install.sh \| sh -s -- --action update --api-key <apikey>` |
+| 装完怎么算活着 | 上面那条 `status` 返回 `online=true` 且 `listener_version` 等于发布版 |
+
+- **`--action update` 一定要带 `--api-key`**：PowerShell 版安装时 `setx ARENA_API_KEY` 落用户变量、`update` 能自己回读；
+  sh 版不持久化，靠 `--api-key` 传。
+- **版本号没变 ≠ 更新失败**：自动更新是「先退出（退出码 75）再被启动器拉起来」，`listener_version` 仍是旧的
+  说明它还没重启过（`_busy` 时只在下一轮心跳切），等空闲或手动 `-Action update`。
+- 四条运维命令（`install` / `update` / `status` / `uninstall`）与退出码约定见 §13.1、§15。

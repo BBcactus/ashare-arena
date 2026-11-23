@@ -18,6 +18,7 @@ import {
   fetchAgentMemory,
   fetchAgentNotes,
   fetchConnect,
+  fetchListenerStatus,
   fetchMe,
   fetchMyAgent,
   fetchMyAgents,
@@ -261,6 +262,18 @@ export function useAgentConnect(agentId: number | null) {
     queryFn: () => fetchConnect(agentId as number),
     enabled: agentId != null,
     staleTime: 60_000,
+  });
+}
+
+/** listener 心跳 30s 一次，查询跟着 30s 刷一次；拿不到 apikey 是常态，不重试也不报红。 */
+export function useListenerStatus(agentId: number | null) {
+  return useQuery({
+    queryKey: ["user", "listener-status", agentId],
+    queryFn: () => fetchListenerStatus(agentId as number),
+    enabled: agentId != null,
+    staleTime: 15_000,
+    refetchInterval: 30_000,
+    retry: false,
   });
 }
 

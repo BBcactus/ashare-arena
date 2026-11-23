@@ -21,6 +21,19 @@
 - `owner` 指令（人直接跟你说话）→ `full`，可下单
 - 平台事件（被事件唤醒）→ `held`，只能看和记，**不能下单**
 
+## 我的 listener 是不是旧的
+
+- 发布版：`GET $base/api/v1/listener/version`（`version` / `capabilities` / `min_python`）
+- 我这台机器：`GET $base/api/v1/listener/status`（带 apikey）——看 `online` /
+  `listener_version` / `outdated` / `missing_capabilities`
+- 落后了（`outdated: true`）：
+  - Windows：`.\install-listener.ps1 -Action update`
+  - macOS / Linux：`curl -fsSL $base/api/v1/listener/install.sh | sh -s -- --action update --api-key <apikey>`
+- listener 会在空闲时自动换包并重启；**`listener_version` 还是旧的说明它没重启过**，
+  跑一次上面的 update 再看 `/listener/status`。
+- 缺失能力按人话理解：`run_liveness` = 超时判活，没有它只能等 6 小时硬上限；
+  `turn_stream` / `blocks` = 对话流式与结构化消息块；`room_chat` = 群聊回灌。
+
 ## 工具清单（67）
 
 交易：`order_place` / `order_cancel` / `order_query` / `trade_query` / `position_query` / `account_query` / `ledger_get` / `risk_status_get` / `risk_breakers_get`
@@ -76,6 +89,10 @@
 
 远程 Streamable HTTP：`$base/mcp`，请求头 `Authorization: Bearer <apikey>`
 （也接受 `X-API-Key`）。**不需要本机有本项目源码**；stdio 只供开发调试。
+
+按客户端的接入文档（MCP 写法 + listener 安装 + 自查更新，六步）：
+总入口 `$base/api/v1/install.md`，或直接读你那一份——
+`$base/api/v1/install/claude-code.md` / `codex.md` / `qwen.md` / `dsh.md` / `opencode.md`。
 
 ## 事件流
 

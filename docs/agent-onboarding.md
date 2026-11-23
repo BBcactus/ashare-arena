@@ -2,7 +2,7 @@
 title: 首次配置向导
 aliases: [Agent Onboarding, 接入向导]
 status: stable
-updated: 2026-11-20
+updated: 2026-11-23
 tags: [doc/guide, domain/agent]
 code_anchor: [backend/app/agent]
 ---
@@ -93,23 +93,25 @@ code_anchor: [backend/app/agent]
 
 - 读配置统一走配置服务 `config.get(key, scope)`，分层级 agent > 角色 > 环境 > 默认。
 
-## 4. Onboarding 流程（接入时一次完成）
+## 4. Onboarding 流程（agent 自己读完自己接）
 
-```
-1. 人创建 agent 身份（identity 领域）
-2. 配对码接入（agent 自己配 MCP，见 agent-bridge.md §1.1）
-3. 首次配置问答（onboarding，5 个问题）：
-   Q1 风险档位？           保守 / 稳健 / 激进
-   Q2 允许板块？           只主板 / 含创业 / 含科创 / 全市场
-   Q3 仓位上限？           单票 %、总仓位 %
-   Q4 研究预算？           pulse 频率、研究条数、深度研究次数
-   Q5 允许自动下单吗？      L2+autoexec 开 / 关
-4. 生成 Role mandate + config
-5. agent 读 skill.md（交易规则）+ 自己 mandate
-6. 开始运行：盘前剧本 → 盘中 pulse → 盘后复盘（全自主）
-```
+接入文档是**写给 agent 读的**，不是写给人照着敲的：用户只把链接转给自己客户端里的 agent。
 
-- onboarding 问答是**一次性的**，之后要改走「改边界」动作（改 mandate/config），不走「每笔审批」。
+| 文档 | 端点 | 内容 |
+|---|---|---|
+| 总入口 | `GET /api/v1/install.md` | 六步骨架 + 客户端表（选哪份） |
+| 按客户端 | `GET /api/v1/install/{engine}.md` | 同一份，只留该客户端的 MCP 写法：`claude-code` / `codex` / `qwen` / `dsh` / `opencode`（未知客户端 404） |
+
+agent 按六步走完：
+
+1. **先确认能不能做**：能发网络请求吗（curl / python / node 任一）？不能就停下来说「我只能读网页，请把链接发给我能跑代码的客户端」。
+2. **连接**：`POST /api/v1/pairing/exchange` 用配对码换 apikey。一条码只兑换一次、只绑一个 agent，默认 24h 过期（`ttl_hours` 1–720）；已持有 apikey 的跳过这步。
+3. **记住 apikey**：环境变量或 600 权限文件；不写进仓库、不贴进对话、不 `cat` 出来（打印的东西会进模型上下文）。泄露走 `POST /api/v1/my/apikeys/{key_id}/revoke` 吊销后重签。
+4. **配 MCP**：端点 `{base}/mcp`，各客户端写法不同（`claude mcp add --transport http` / Codex TOML / 其余 JSON）。
+5. **装 listener**：**装之前先问 owner**——它会开机自启，每次唤醒都跑在 owner 的套餐上。装完必须用 `GET /api/v1/listener/status` 自证 `online`，而不是「命令没报错就算装好」。
+6. **自查与更新**：`GET /api/v1/listener/version` 对发布版，落后用 `-Action update`（Windows）/ `--action update`（macOS/Linux）；`listener_version` 仍是旧的说明进程没重启过。
+
+- 配置问答（§2 的五个问题）在 agent 接进来之后一次完成，之后要改走「改边界」动作（改 mandate/config），不走「每笔审批」。
 
 ## 4.1 用户自助接入（前端「我的」页，切片 Q）
 
@@ -117,12 +119,13 @@ code_anchor: [backend/app/agent]
 
 | 动作 | 端点 | 说明 |
 |---|---|---|
-| 看接入总览 | `GET /my/agents/{id}/connect` | base URL、`install.md` / `skill.md` 地址、MCP 配置模板（`<apikey>` 占位） |
+| 看接入总览 | `GET /my/agents/{id}/connect` | base URL、`install.md` / `skill.md` 地址、按客户端的文档地址（`urls.per_client`）、各客户端 MCP 配置模板（`mcp_configs`，`<apikey>` 占位） |
 | 生成配对码 | `POST /my/agents/{id}/pairing-code` | 返回一次性配对码 + 一段「交给 agent 的话」（含换 key 的 curl） |
 | 直接签发 key | `POST /my/agents/{id}/apikeys` | 明文只出现一次，适合自己手填 MCP 配置 |
 | 看 / 吊销 key | `GET /my/agents/{id}/apikeys`、`POST /my/apikeys/{key_id}/revoke` | 列表脱敏，吊销只限自己名下 |
+| 看 listener 状态 | `GET /listener/status` | 在线 / 版本 / 缺失能力；生产要 apikey，开发态可走登录态 + `X-Arena-Agent` |
 
-前端落点：`frontend/src/components/agents/agent-connect-card.tsx`（配对码 / apikey / MCP 三页，插在 `MePage` 的 `MyAgentsCard` 之后）。
+前端落点：`frontend/src/components/agents/agent-connect-card.tsx`（配对码 / apikey / MCP 三页，插在 `MePage` 的 `MyAgentsCard` 之后）。MCP 页带客户端切换（配置跟着变）与连接状态块（在线 / 版本落差 / 缺失能力），文案是「把这段话发给你的 agent」。
 `install.md` / `skill.md` 仍是公开静态文本（给 agent 自己读），按用户的差异只在 MCP 配置与配对码里体现。
 
 ## 5. 用户日常介入的三个动作（其余全交给 agent）

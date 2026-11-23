@@ -76,7 +76,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [agent-wake-flow](agent-wake-flow.md) | 唤醒流转（事件→队列→claim→CLI→收尾）/ 四种会话 / prompt 拼接 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 |
 | [agent-lifecycle](agent-lifecycle.md) | agent 身份与状态迁移 |
-| [agent-onboarding](agent-onboarding.md) | 首次配置向导 / 边界五问 |
+| [agent-onboarding](agent-onboarding.md) | 首次配置向导 / 边界五问 / agent 自读的接入六步（`/api/v1/install.md`、`/api/v1/install/{engine}.md`） |
 | [agent-chat-latency](agent-chat-latency.md) | 对话时延基线 / 分层归因 |
 | [notification](notification.md) | 通知三方向 / Push 唤醒 / 人侧站内信（✅ 已实现） |
 
