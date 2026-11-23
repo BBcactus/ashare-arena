@@ -498,10 +498,11 @@ async def kline_get(
     description="个股分时（1 分钟 K 线）：当日实时，历史交易日读本地库（klt=5）。"
     "何时用：看单只股票当天走势强弱（价格线 + 均价线 + 成交量）；多日 K 线用 kline_get，别混用。"
     "返回：fact.code/trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）"
-    "/prev_close/source。"
+    "/prev_close/source/bar_limit（单次上限 241 根，超了按时间截断，fact.truncated=true）。"
     "prev_close 为 null 表示取不到昨收（停牌 / 库内无日线），不要当 0 画基准线。"
     "横轴固定 9:30–11:30 + 13:00–15:00 共 241 个 1 分钟槽，没有 bar 的分钟是空档不是 0。"
     "失败：gap 说明该交易日无分时数据（非交易日 / 该股未采集），换日期或换工具，不要原样重试。"
+    "gap=后端不可达 是后端重启窗口（本机开发），等几秒重试一次即可，不是数据缺失。"
 )
 async def minute_get(
     code: Annotated[str, Field(description="6 位股票代码，如 600000")],

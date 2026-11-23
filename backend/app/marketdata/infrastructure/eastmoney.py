@@ -99,6 +99,8 @@ DAILY_BAR_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59"
 FLOW_FIELDS = "f12,f14,f62,f184,f66,f69,f72,f75,f84,f87"
 THEME_FIELDS = "f57,f58,f127,f128,f129,f100"
 MINUTE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57"
+# 进程内同时打给东财的分钟线请求上限（见 get_minute_bars 里的闸）
+MINUTE_MAX_CONCURRENCY = 4
 
 INDEX_SECIDS: dict[str, str] = {
     "sh": "1.000001",      # 上证指数
@@ -255,6 +257,11 @@ class EastmoneyAdapter:
         self._snapshot_ttl = snapshot_ttl
         self._timeout = timeout
         self._retries = max(1, retries)
+        # 分钟线是 agent 的高频工具（多个 agent 同时刷分时），上游对并发很敏感：
+        # 同时打太多条会直接被 reset / 限流。这里在进程内给分钟线单独设一道闸，
+        # 免得一个 agent 连打把上游的 reset 传染成整台后端的事件循环抖动。
+        # 闸只罩分钟线，不影响行情/日线等其它端点。
+        self._minute_gate = asyncio.Semaphore(MINUTE_MAX_CONCURRENCY)
         if install_edge:
             edge.configure(enabled=True, pins=edge_pins, probe_ttl=edge_probe_ttl)
             edge.install()
@@ -395,19 +402,20 @@ class EastmoneyAdapter:
         c = normalize_code(code)
         if count < 1 or count > 1000:
             raise InvalidArgument("count 必须在 1..1000")
-        payload = await self._get_json(
-            f"{self._his}/api/qt/stock/kline/get",
-            {
-                "secid": secid_for_code(c),
-                "klt": str(klt),
-                "fqt": "1",
-                "lmt": str(count),
-                "end": "20500101",
-                "fields1": QUOTE_FIELDS1,
-                "fields2": MINUTE_FIELDS2,
-            },
-            endpoint="kline/get(minute)",
-        )
+        async with self._minute_gate:
+            payload = await self._get_json(
+                f"{self._his}/api/qt/stock/kline/get",
+                {
+                    "secid": secid_for_code(c),
+                    "klt": str(klt),
+                    "fqt": "1",
+                    "lmt": str(count),
+                    "end": "20500101",
+                    "fields1": QUOTE_FIELDS1,
+                    "fields2": MINUTE_FIELDS2,
+                },
+                endpoint="kline/get(minute)",
+            )
         rows = (((payload or {}).get("data") or {}).get("klines")) or []
         if not rows:
             raise DataUnavailable(f"{c} 无 {klt} 分钟 K 线")

@@ -11,6 +11,7 @@ import pytest
 
 from app.marketdata.application.get_minute import (
     FALLBACK_BAR_COUNT,
+    MAX_BARS,
     TODAY_BAR_COUNT,
     GetMinuteBars,
 )
@@ -79,6 +80,24 @@ class FakeKlinePort:
         if self._error:
             raise DataUnavailable(f"本地库没有 {code} 的日线")
         return list(self._bars)
+
+
+class ScriptedMinutePort:
+    """按脚本依次出招的分钟线源：元素是 bar 列表或要抛的异常实例。
+
+    用来模拟「上游连打时先 reset、再成功」这类真实上游行为。
+    """
+
+    def __init__(self, script: list[Any]) -> None:
+        self._script = list(script)
+        self.calls = 0
+
+    async def get_minute_bars(self, code: str, *, klt: int = 5, count: int = 240):
+        self.calls += 1
+        step = self._script.pop(0) if self._script else []
+        if isinstance(step, BaseException):
+            raise step
+        return list(step)
 
 
 class FakeReadRepo:
@@ -175,6 +194,17 @@ async def test_both_sources_empty_returns_chinese_gap() -> None:
     assert result.gap is not None and "无分时数据" in result.gap
 
 
+async def test_gap_says_calendar_not_covered_instead_of_pretending_holiday() -> None:
+    """日历只覆盖最近几年：早于它覆盖范围的日期不能断言「非交易日」。"""
+    ancient = HISTORY - timedelta(days=365 * 5)
+    usecase = _usecase(minute=FakeMinutePort([]), repo=FakeReadRepo([]))
+    result = await usecase.execute("600000", trade_date=ancient)
+
+    assert result.fact is None
+    assert result.gap is not None
+    assert "只覆盖" in result.gap and "不是交易日" not in result.gap
+
+
 async def test_prev_close_is_none_when_daily_missing() -> None:
     port = FakeMinutePort([_bar(TODAY, 9, 31)])
     result = await _usecase(minute=port, kline=FakeKlinePort(error=True)).execute("600000")
@@ -211,3 +241,98 @@ async def test_future_trade_date_rejected() -> None:
         await _usecase(minute=FakeMinutePort([])).execute(
             "600000", trade_date=TODAY + timedelta(days=1)
         )
+
+
+# --------------------------------------------------------------- 上游异常不抛穿
+# item 140 的教训：分时是 agent 盘中盯盘用的高频工具，上游怎么炸都只能变成 gap。
+# 一个未接住的异常会让 MCP 那条 HTTP 连接看起来「断掉」，agent 随后几秒内寸步难行。
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ConnectionResetError(10054, "远程主机强迫关闭了一个现有的连接。"),
+        TimeoutError("timed out"),
+        RuntimeError("上游返回体解析炸了"),
+    ],
+)
+async def test_upstream_error_becomes_gap_not_raise(exc: BaseException) -> None:
+    port = ScriptedMinutePort([exc])
+    result = await _usecase(minute=port).execute("600000", trade_date=HISTORY)
+
+    assert result.fact is None
+    assert result.gap is not None
+    # 上游异常类型写进 evidence（gap 是对 agent 的中文口径，不塞堆栈）
+    assert result.evidence is not None
+    assert type(exc).__name__ in result.evidence
+    assert port.calls == 1
+
+
+async def test_second_call_succeeds_after_upstream_failure() -> None:
+    """agent「连打」场景：第一次被 reset，紧接着的第二次必须照常返回数据。"""
+    port = ScriptedMinutePort(
+        [ConnectionResetError(10054, "reset"), [_bar(HISTORY, 14, 59, klt=1)]]
+    )
+    usecase = _usecase(minute=port)
+
+    first = await usecase.execute("600000", trade_date=HISTORY)
+    second = await usecase.execute("600000", trade_date=HISTORY)
+
+    assert first.gap is not None
+    assert second.gap is None
+    assert len(second.fact["bars"]) == 1
+    assert port.calls == 2
+
+
+async def test_prev_close_survives_unexpected_kline_error() -> None:
+    """昨收只是基准线：日线源抛非 DataUnavailable 的异常也不能连累整条分时。"""
+
+    class BoomKlinePort(FakeKlinePort):
+        async def get_kline_daily(self, *args, **kwargs):
+            raise RuntimeError("日线接口 500")
+
+    result = await _usecase(minute=FakeMinutePort([_bar(TODAY, 9, 31)]), kline=BoomKlinePort()).execute(
+        "600000"
+    )
+
+    assert result.gap is None
+    assert result.fact["prev_close"] is None
+
+
+# ------------------------------------------------------------------- 响应上限
+
+
+async def test_history_bars_truncated_to_max_bars() -> None:
+    rows = [
+        {
+            "bar_time": datetime.combine(HISTORY, time(9, 30), tzinfo=CN_TZ)
+            + timedelta(minutes=i),
+            "klt": 1,
+            "open": Decimal("10.1"),
+            "high": Decimal("10.2"),
+            "low": Decimal("10.0"),
+            "close": Decimal("10.15"),
+            "volume": 500,
+            "amount": Decimal(5000),
+            "source": "eastmoney",
+        }
+        for i in range(MAX_BARS + 59)
+    ]
+    result = await _usecase(minute=FakeMinutePort([]), repo=FakeReadRepo(rows)).execute(
+        "600000", trade_date=HISTORY
+    )
+
+    assert result.fact["bar_limit"] == MAX_BARS
+    assert result.fact["truncated"] is True
+    assert len(result.fact["bars"]) == MAX_BARS
+    # 截断按时间留前 241 根（fact 里的 bar_time 还是 datetime，序列化在 to_dict 做）
+    assert result.fact["bars"][0]["bar_time"] == rows[0]["bar_time"]
+    assert result.evidence is not None and "截断" in result.evidence
+
+
+async def test_no_truncation_under_limit() -> None:
+    port = FakeMinutePort([_bar(TODAY, 9, 31)])
+    result = await _usecase(minute=port).execute("600000")
+
+    assert result.fact["truncated"] is False
+    assert len(result.fact["bars"]) == 1

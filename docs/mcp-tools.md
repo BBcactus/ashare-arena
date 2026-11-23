@@ -63,7 +63,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 |---|---|---|---|
 | 10 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of |
 | 11 | `kline_get` | code, period, count | fact.bars[]（trade_date/open/high/low/close/volume） |
-| 12 | `minute_get` | code, date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close |
+| 12 | `minute_get` | code, date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated |
 | 13 | `limit_up_pool_get` | — | date/count/max_board/items[]（code/name/board/streak） |
 | 14 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
 | 15 | `dragon_tiger_get` | date? | date/items[]（code/name/reason/buy_amount/sell_amount/net_amount） |
@@ -80,6 +80,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 参数边界：
 - `kline_get.period`：只有 `1d|1w|1m`，默认 `1d`；`count` 1–2000，默认 100。返回**不复权原价**，前复权只作 `adj_*` 派生列。
 - `minute_get`：`date` 省略=当日走实时（1 分钟线，241 根覆盖 9:30–11:30 + 13:00–15:00）；`date` 是历史日则读 `kline_minute` 本地库（`fact.klt=5` 就是库里只有 5 分钟线，不是 bug），库里没有该日会实时补取一次并在 `evidence` 写明。`prev_close`（昨收）取不到是 `null`，不是 0——分时图的基准线不能编。
+  - **响应上限**：一次最多 `bar_limit`=241 根（一个交易日的分钟槽数），超了按时间留前 241 根、`truncated=true`，`evidence` 里写明原有点数。单次响应稳定在 30KB 以内。
+  - **上游失败不断连**（item 140）：东财被 reset / 超时 / 返回体解析失败，一律变成 `gap`（`evidence` 里带异常类型），进程和连接都还在；`gap` 里出现「后端不可达」是后端重启窗口（本机开发期改 `.py` 会触发），等几秒重试一次，不是数据缺失。
 - `limit_up_pool_get`：15:05 前返回上一交易日最终版；盘中不要当今日数据。
 - `limit_up_ladder_get`：与 `limit_up_pool_get` 分工——那个是平铺池（含封单/换手），这个按连板数分层；`is_final=false` 是盘中快照。`trade_date` 省略=最近交易日。
 - `dragon_tiger_get` / `lhb_seats_get`：16:00 后当日榜才最终。`lhb_seats_get` 给 `code`（6 位）只看这一只，该股当日没上榜时返回 gap（不是空 fact）。
