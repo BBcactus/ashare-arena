@@ -1,0 +1,731 @@
+---
+title: 前后端接口契约（语义对照）
+aliases: [API Contract, 接口契约, 语义对照表]
+status: stable
+updated: 2026-11-23
+tags: [doc/reference, domain/frontend, doc/standards]
+code_anchor: [backend/app/marketdata/api/routes.py, backend/app/analysis/api/routes.py, backend/app/shared/kernel, frontend/src/lib]
+---
+
+# 前后端接口契约
+
+> 本页是「同一个东西在 DB / API / 前端各叫什么」的**唯一对照表**。
+> 全量字段以 `docs/data-model.md` 为准；本页只记**差异**与**规范**。
+
+## 1. 范围与口径
+
+| 层 | 事实来源 | 本页怎么用 |
+|---|---|---|
+| DB 列 | `backend/app/**/infrastructure/models.py` 的 `Mapped[...]` | 第三列照抄 |
+| Wire 名 | 路由函数形参 + `Query(alias=...)`（**alias 优先**） | 第二列以 alias 为准 |
+| 前端类型 | `frontend/src/lib/types.ts`、`admin-api.ts` 等 `interface` | 第四列 |
+| 序列化 | `backend/app/shared/kernel/result.py:15` `jsonable()` | §4 |
+
+**一条铁律**：FastAPI 对**未声明的查询参数静默忽略**，返回 200。所以「参数名对不对」没有任何运行时兜底——只能靠查表。
+
+## 2. 查询参数命名规范
+
+### 2.1 日期参数（本项目最大的一颗雷）
+
+**规范名是 `trade_date`。** `date` 是**历史别名，永远继续接收，永不删除**。
+
+唯一实现：`backend/app/shared/kernel/query.py` 的 `TradeDateParam`（审计 `A1` 已落地）。
+
+```python
+CANONICAL_TRADE_DATE_NAME = "trade_date"
+
+def resolve_trade_date(trade_date_value=Query(alias="trade_date", ...),
+                       date_value=Query(alias="date", ...)) -> date | None:
+    if trade_date_value and date_value and trade_date_value != date_value:
+        raise InvalidArgument(..., code="invalid_argument.conflicting_trade_date")
+    return trade_date_value if trade_date_value is not None else date_value
+
+TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
+```
+
+| 域 | 定义 | 接收的 wire 名 |
+|---|---|---|
+| market | `backend/app/marketdata/api/routes.py:22` `DateQuery = TradeDateParam` | `trade_date` + `date` |
+| analysis | `backend/app/analysis/api/routes.py:25` `_DateQuery = TradeDateParam` | `trade_date` + `date` |
+
+**为什么定 `trade_date` 而不是 `date`**：`trade_date` 与 `docs/glossary.md` 的交易日字段名一致，也与响应体字段名一致（响应里一直叫 `trade_date`）。定 `date` 会造成「请求叫 `date`、响应对应字段叫 `trade_date`」的二次割裂。
+
+**为什么两个都收**：FastAPI 对**未声明**的查询参数**静默忽略**。改名前已有一批调用方（前端 `lib/queries.ts`、agent 侧脚本、MCP 工具）在传 `date`。删掉它 = 这些调用方**不报错、只拿到默认值**，正是「涨停天梯切不了日期」那类故障。
+
+**为什么冲突要 422 而不是「取一个」**：静默选一个会让「为什么数据不对」变成下一次考古题。宁可显式失败（`invalid_argument.conflicting_trade_date`）。
+
+**规范**：
+
+1. **新端点只声明 `TradeDateParam`**，不要自己写 `Query(alias=...)`。
+2. **前端传 `trade_date`**（规范名）。传 `date` 仍然工作，但新代码不写。
+3. 路径参数里的 `{code}`、`{agent_id}` 等不受影响。
+4. **响应体里仍然叫 `trade_date`**，不要改成 `date`——响应字段跟 DB 列名走，请求参数跟规范名走，这两件事本来就不同。
+
+**全部 16 个日期端点**（`?trade_date=YYYY-MM-DD`，`?date=` 同义）：
+
+| 端点 | 函数 | 定义 |
+|---|---|---|
+| `GET /api/v1/market/minute/{code}` | `get_minute` (`marketdata/api/routes.py:81`) | `trade_date: DateQuery` |
+| `GET /api/v1/market/limit-up-pool` | `get_limit_up_pool` (`:101`) | 同上 |
+| `GET /api/v1/market/limit-up-ladder` | `get_limit_up_ladder` (`:115`) | 同上 |
+| `GET /api/v1/market/emotion` | `get_emotion` (`:128`) | 同上 |
+| `GET /api/v1/market/limit-down-pool` | `get_limit_down_pool` (`:135`) | 同上 |
+| `GET /api/v1/market/broken-board-pool` | `get_broken_board_pool` (`:149`) | 同上 |
+| `GET /api/v1/market/zt-reasons` | `get_zt_reasons` (`:169`) | 同上 |
+| `GET /api/v1/market/dragon-tiger` | `get_dragon_tiger` (`:175`) | 同上 |
+| `GET /api/v1/market/dragon-tiger/detail` | `get_dragon_tiger_detail` (`:189`) | 同上 |
+| `GET /api/v1/market/lhb/detail` | `get_lhb_detail` (`:196`) | 同上 |
+| `GET /api/v1/market/news` | `get_news` (`:360`) | 同上（给了 `trade_date` 就忽略 `days`） |
+| `GET /api/v1/market/news/stats` | `get_news_stats` (`:389`) | 同上 |
+| `GET /api/v1/market/auction-board` | `get_auction_board` (`:408`) | 同上 |
+| `GET /api/v1/market/auction` | `get_auction` (`:429`) | 同上 |
+| `GET /api/v1/analysis/candidates` | `list_candidates` (`analysis/api/routes.py:36`) | 同上（缺省 = 最新交易日） |
+| `GET /api/v1/analysis/candidates/{code}` | `get_candidate` (`:47`) | 同上 |
+
+> **仍然存在的坑**：`/market/zt-reasons` 的形参名是 `date`，其余 13 个 market 形参名是 `trade_date`。**形参名与 wire 名无关**（wire 名由 `TradeDateParam` 里两个 `Query(alias=)` 决定），但读签名时容易被 `:169` 带偏。以本表为准。
+
+**前端调用点现状**（7 处，全部已被 `backend/tests/test_query_param_contract.py` 覆盖）：
+
+| 调用点 | 端点 | 传的键 |
+|---|---|---|
+| `frontend/src/lib/queries.ts:139` | `/market/broken-board-pool` | `date` |
+| `frontend/src/lib/queries.ts:206` | `/market/limit-up-ladder` | `date` |
+| `frontend/src/lib/queries.ts:355` | `/market/minute/{code}` | `date` |
+| `frontend/src/lib/queries.ts:488` | `/market/news` | `date` |
+| `frontend/src/lib/queries.ts:523` | `/market/news/stats` | `date` |
+| `frontend/src/lib/queries.ts:546` | `/analysis/candidates` | `trade_date` |
+| `frontend/src/lib/queries.ts:561` | `/analysis/candidates/{code}` | `trade_date` |
+
+**统计**：`queries.ts` 里 **7 个日期调用点**，其中 **5 个传 `date`、2 个传 `trade_date`**。`/market/limit-up-pool`（`:128`）与 `/market/dragon-tiger`（`:228`）当前**不传日期**（只传 `page`/`page_size`）——它们不是漏了，是这两个 hook 还没做历史日期切换。**加日期能力时按 §2.1 传 `trade_date`。**
+
+**迁移建议**：把 `queries.ts` 里 5 处 `date` 改为 `trade_date`（**non-breaking**，后端双名都收），然后在 `test_query_param_contract.py` 加一条「前端不再新写 `date`」的断言。不要在一次提交里同时改后端别名语义和前端调用点——那会让「谁坏了」无法二分。
+
+### 2.2 分页参数
+
+**现状**（55 个分页端点，3 套并存；审计 `A2`）：
+
+| 风格 | 参数 | 端点数 | 典型 |
+|---|---|---|---|
+| 页码分页 | `page` + `page_size` | **24** | `GET /api/v1/market/limit-up-pool` |
+| 游标分页 | `limit` + `offset` | **3** | `GET /api/v1/events`、`GET /api/v1/agent-records`、`GET /api/v1/agent-records/{agent_id}` |
+| Top-N | 只有 `limit` | **28** | `GET /api/v1/contests`、`GET /api/v1/portfolio/order` |
+| 游标（消息） | `after_id` / `before_id` + `limit` | 2 | `GET /api/v1/rooms/{room_id}/messages` |
+
+**规范**：
+
+- **`page` / `page_size` 是默认**。新增列表接口一律用它，返回 `{items, pagination:{page,page_size,total,total_pages}}`（`backend/app/shared/kernel/pagination.py:25 page_meta`）。
+- **`page` 从 1 起**（`PageQuery = Annotated[int, Query(ge=1)]`，`marketdata/api/routes.py:27`），`offset` 从 0 起。
+- **`page_size` 默认 50、上限 200**（`backend/app/shared/kernel/pagination.py:15-16` `MAX_PAGE_SIZE=200` / `DEFAULT_PAGE_SIZE=50`）。超上限**不报错，静默 clamp**（`:22`）——这也是个静默行为，前端传 5000 只会拿到 200 条。
+- **`limit` 只用于「Top-N，不需要翻页」**（榜单、最近 N 条）。一旦有翻页需求，就是 `page`/`page_size`。
+- **`offset` 不再新增**。已有的 3 个保持，文档标注为历史遗留。
+- 每个上限都写 `Query(ge=…, le=…)`，别在 handler 里 `min()`。
+
+### 2.3 主体标识
+
+| 概念 | 参数名 | 类型 | 说明 |
+|---|---|---|---|
+| 交易账户 | `account_id` | `int` | `user_account.id`。**不是** `capital_account.id` |
+| Agent | `agent_id` | `int` | `agent.id` |
+| 管理员 | `admin_id` | `int` | `admin_user.id` |
+| 用户 | `user_id` / `recipient_user_id` | `int` | `principal.id`。列表筛选用 `recipient_user_id`（`notification/api/admin/routes.py`） |
+| 证券代码 | `code` | `str` | **6 位字符串**，`"000001"`。永远不当数字 |
+| 指数代码 | `index` | `str` | `"sh000001"` |
+| 赛事 | `contest_id` | `int` | — |
+| 角色 / 打法 | `key`（playbook）/ `role_id`（role） | `str` / `int` | playbook 用 `key` 字符串主键 |
+| 事件 | `event_id` | `int` | — |
+| 会话 | `room_id` / `session_id` | `int` / `str` | `session_id` 是字符串 |
+| trace | `trace_id` | `str` | 32 位十六进制 |
+
+**规范**：主键参数一律 `<实体单数>_id`；路径参数用同名（`@router.get("/agents/{agent_id}")` → `agent_id: int`）。**禁止** `id`、`aid`、`agentId`（camelCase 只允许出现在前端本地变量，不能出现在 wire 上）。
+
+**已知例外（审计 `A4` / `A5`，历史遗留，不要求本片修）**：
+
+| 位置 | 例外 | 目标名 | breaking |
+|---|---|---|---|
+| `backend/app/shared/events/api/admin_events_routes.py:204` | 按 agent 筛用 `agent`，其余接口用 `agent_id` | `agent_id` | 是 |
+| `backend/app/agent/api/rooms_routes.py:142-143` | `with=preview\|none` | `with_preview=true\|false` 或 `include_preview` | 是 |
+| `backend/app/trading/api/admin_risk_routes.py:55-60` | `/admin/risk/status?status=active`，参数名与资源同名 | `state` 或 `breaker_status` | 否（纯可读性） |
+
+**正例（照这个写）**：`backend/app/shared/events/api/admin_events_routes.py:200-201` 的 `types` / `severities`——**对内复数、对外单数**（`Query(alias="type")`）。Python 形参用复数是因为它是列表，wire 用单数是因为用户把它当「一个筛选维度」。这个不一致是**故意的**，别「修正」。
+
+### 2.4 布尔与可选
+
+| 写法 | 含义 | 例 |
+|---|---|---|
+| `include_archived` | 包含**已归档/已删除**记录。默认 `false` | `GET /api/v1/admin/accounts?include_archived=true` |
+| `include_deleted` | 同上，**新接口用这个** | — |
+| `is_<状态>` | 只读派生标记（响应字段，**不做查询参数**） | `is_final`、`is_read` |
+| 多值 | 重复同名 key：`?status=a&status=b` | `GET /api/v1/admin/events?type=risk.triggered&type=trade.filled` |
+| 可选字符串 | 空字符串 **和** 缺省都要当「不过滤」 | `q=` |
+
+**规范**：
+
+- 布尔查询参数一律 `true` / `false` 字面量（FastAPI 对此宽松，`1`/`0`/`yes` 也认，但**前端只许发 `true`/`false`**，否则日志里一半一种写法）。
+- 多值参数用 `Annotated[list[str] | None, Query(alias="type")]`。**注意**：形参是复数（`types`），wire 名是单数（`type`）——见 `backend/app/shared/events/api/admin_events_routes.py:200-201`。
+- 查询参数**永远不传 `undefined` 之外的假值**。`frontend/src/lib/api.ts` 的 `buildQuery` 会跳过 `undefined`/`null`，但**不跳过 `""` 和 `0`**——`0` 是真值，别指望它被丢掉。
+
+**时间区间参数（审计 `A3`）**：
+
+| 现状 | 位置 | 目标 |
+|---|---|---|
+| 事件检索用 `from` / `to` | `backend/app/shared/events/api/admin_events_routes.py:207-208` | 统一 `since` / `until`（`from` 是 Python 关键字，本来就要 `from_` 转一次） |
+| 审计 / 通知用 `since` / `until` | `backend/app/system/api/admin_audit_routes.py:170-171`、`backend/app/notification/api/admin_routes.py:113-114` | 保持 |
+
+**规范**：区间一律 `since` / `until`，**左闭右开**，收 ISO 8601。**无时区偏移的按 `Asia/Shanghai` 墙上时间解释**（`to_utc` 归一，审计 `D3`）——这条必须写进任何时间参数的 `description`。
+
+**两个「看起来像不一致、其实不是」的（审计 `A9` / `A8`，别去改）**：
+
+- `frontend/src/pages/*` 里的 `/market/limit-up?date=` 是 **react-router 前端路由**，不是 API 调用。它叫什么与后端无关。
+- `backend/app/marketdata/api/routes.py:53` 的批量行情 `?codes=`（复数）与单票路径 `{code}` 语义不同，保持；**不要**再造 `symbol` / `secid`。`secid` 只允许出现在 adapter 内部（审计 `B7`）。
+
+### 2.5 全部 280 条路由
+
+按域拆分的完整清单由后续切片生成到 `docs/standards/generated/routes.md`。本页只固化**规范**与**不一致项**。
+
+**现在就有**的机器可读事实来源：`backend/tests/test_query_param_contract.py`（审计 §10 第 13 条）用 `app.routes` 内省出每个路由的 query 参数，并静态扫描前端 `apiGet` / `apiDelete` / `apiGetBlob` / `adminRequest` 的查询键，断言「前端写的键必须被后端声明」。**它已经能回答「这个端点收哪些参数」**——比手抄表可靠。
+
+生成全量表的脚本（需要人读时用）：
+
+```bash
+cd backend && .venv/Scripts/activate && python -c "
+import ast,pathlib
+for p in sorted(pathlib.Path('app').rglob('routes.py')):
+    t=ast.parse(p.read_text(encoding='utf-8'))
+    for n in ast.walk(t):
+        if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)):
+            for d in n.decorator_list:
+                if isinstance(d,ast.Call) and hasattr(d.func,'attr') and d.func.attr in ('get','post','put','patch','delete'):
+                    print(p, d.args[0].value, n.name)
+"
+```
+
+> **注意**：脚本只到「Python 形参名」为止。**wire 名要看 `Query(alias=...)`**，而 `TradeDateParam` 的 alias 藏在 `backend/app/shared/kernel/query.py` 里——这正是 §2.1 那个坑的来源。
+
+## 3. 前后端语义对照表
+
+四列：`DB 列名` → `API 字段名` → `TS 类型` → 备注。**只列有差异或易错的字段**；同名同类型的不列。
+
+### 3.1 agent
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `id` | `agent_id` | `number` | **改名**，在 `_agent_payload` 里（`backend/app/agent/api/admin_agent_routes.py:263`、`backend/app/identity/application/users.py:188`） |
+| `principal_id` | `agent_id`（`/agent/me` 上下文） | `number` | 同一列在不同端点有不同名，见 §8 |
+| `max_position_pct` | `max_position_pct` | `string` | **比例**，Decimal→字符串 |
+| `max_gross_pct` | `max_gross_pct` | `string` | 比例 |
+| `max_daily_loss_pct` | `max_daily_loss_pct` | `string` | 比例 |
+| `max_trades_per_day` | `max_trades_per_day` | `number` | 整数 |
+| `auto_level` | `auto_level` | `string`（union） | `off`/`suggest`/`auto`，见 [labels](labels.md) |
+| `autoexec_enabled` | `autoexec_enabled` | `boolean` | — |
+| `engine_bound_at` | `engine_bound_at` | `string \| null` | ISO `+08:00` |
+| `deleted_at` | `deleted_at` | `string \| null` | 软删除，配合 `include_deleted` |
+| `memory_namespace` | `memory_namespace` | `string` | 内部用，前端不显示 |
+
+### 3.2 account（`user_account`）
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `user_account.id` | `account_id` | `number` | 交易账户主键 |
+| `user_account.id` | `account.id`（嵌套对象） | `number` | 同一实体在 `/my/accounts` 里是对象 |
+| `username` | `username` | `string` | — |
+| `display_name` | `display_name` | `string` | 展示名 |
+| `password_hash` | **不出现** | — | 永不出 wire |
+| `status` | `status` | `string` | `active`/`suspended`/`archived` |
+| `last_login_at` | `last_login_at` | `string \| null` | ISO `+08:00` |
+
+**注意**：`capital_account`（`capital_account` 表）是**资金账户**，与 `user_account`（登录账户）不是一回事。API 里 `account_id` 指 `user_account.id`。资金账户在 `/my/capital` 下，没有独立 id 参数。
+
+### 3.3 position（`oms_position`）
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `account_id` | **不出现** | — | 按账户上下文隐式 |
+| `code` | `code` | `string` | 6 位字符串 |
+| `qty_total` | `qty_total` | `number` | 股 |
+| `qty_available` | `qty_available` | `number` | **T+1 可卖**，不是 `qty_total` |
+| `frozen_qty` | `frozen_qty` | `number` | 挂单冻结 |
+| `cost_price` | `cost_price` | `string` | Decimal→字符串 |
+| `last_price` | `last_price` | `string` | Decimal→字符串 |
+
+**规范**：`qty_total = qty_available + frozen_qty + 当日买入不可卖`。前端显示「可用」用 `qty_available`，显示「持有」用 `qty_total`，两者不可互换。
+
+### 3.4 order（`oms_order`）
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `id` | `order_id` | `number` | — |
+| `agent_id` | `agent_id` | `number \| null` | 手工单为 `null` |
+| `side` | `side` | `string` | **`buy`/`sell`**，不是 `B`/`S` |
+| `price` | `price` | `string` | 限价，Decimal→字符串 |
+| `qty` | `qty` | `number` | 股 |
+| `filled_qty` | `filled_qty` | `number` | 已成交股数 |
+| `filled_amount` | `filled_amount` | `string` | 已成交金额 |
+| `est_fee` | `est_fee` | `string` | 预估费用 |
+| `status` | `status` | `string` | `submitted`/`partial`/`filled`/`cancelled`/`expired` |
+| `reason` | `reason` | `string \| null` | 拒单原因 |
+| `idempotency_key` | `idempotency_key` | `string` | 幂等键，前端**不要**自己生成新格式 |
+| `submitted_at` | `submitted_at` | `string` | ISO `+08:00` |
+| `filled_at` / `cancelled_at` / `expired_at` | 同名 | `string \| null` | 三个可空时间戳 |
+
+### 3.5 trade（`oms_trade`）
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `id` | `trade_id` | `number` | — |
+| `order_id` | `order_id` | `number` | 一个订单可多笔成交 |
+| `amount` | `amount` | `string` | 成交额 |
+| `fee` | `fee` | `string` | **总费用** = 下面三项之和 |
+| `commission` | `commission` | `string` | 佣金（万 2.5 最低 5） |
+| `stamp_tax` | `stamp_tax` | `string` | 印花税（卖出 0.05%） |
+| `transfer_fee` | `transfer_fee` | `string` | 过户费（双边 0.001%） |
+| `traded_at` | `traded_at` | `string` | ISO `+08:00` |
+
+**规范**：**不要**在前端把 `amount − fee` 当成本；`fee = commission + stamp_tax + transfer_fee`，展示时给「费用」一行即可，别拆开算。
+
+### 3.6 plan
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `plan_id` | `plan_id` | `string` | **字符串主键**，不是自增 int |
+| `thesis` | `thesis` | `string` | 立场 |
+| `evidence` | `evidence` | `string` | 依据 |
+| `triggers` | `triggers` | `Record<string, unknown>` | JSONB |
+| `sizing` | `sizing` | `Record<string, unknown>` | JSONB |
+| `stop` | `stop` | `Record<string, unknown>` | JSONB |
+| `invalidations` | `invalidations` | `string[]` | JSONB 数组 |
+| `expiry` | `expiry` | `string \| null` | ISO `+08:00` |
+| `status` | `status` | `string` | 见 `PLAN_STATUS_LABEL` |
+
+### 3.7 note
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `id` | `note_id` | `number` | **改名** |
+| `subject` | `subject` | `string` | 笔记对象（自由文本，不是外键） |
+| `claim` | `claim` | `string` | 主张 |
+| `evidence` | `evidence` | `string` | 依据 |
+| `confidence` | `confidence` | `string` | `Numeric(4,3)`，Decimal→**字符串**，如 `"0.750"` |
+| `as_of` | `as_of` | `string` | 时点对齐，ISO `+08:00` |
+
+### 3.8 agenda（`agenda_item`）
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `id` | `agenda_id` | `number` | **改名**（`backend/app/agent/application/feed.py:208`） |
+| `kind` | `kind` | `string` | 见 `AGENDA_KIND_LABEL` |
+| `question` | `question` | `string` | — |
+| `due_at` | `due_at` | `string` | **惦记的截止时刻**，ISO `+08:00` |
+| `priority` | `priority` | `number` | 越大越急 |
+| `result_note_id` | `result_note_id` | `number \| null` | 回填的笔记 |
+
+### 3.9 role
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `name` | `name` | `string` | — |
+| `mandate` | `mandate` | `Record<string, unknown>` | 越权边界 |
+| `allowed_playbooks` | `allowed_playbooks` | `string[]` | playbook key 列表 |
+| `forbidden` | `forbidden` | `string[]` | 禁止项 |
+| `style` / `horizon` | 同名 | `string \| null` | — |
+| `shared` | `shared` | `boolean` | 是否共享给他人 |
+| `source` | `source` | `string` | `preset`/`user`/`agent` |
+
+### 3.10 playbook
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `key` | `key` | `string` | **字符串主键**，路径参数用它 |
+| `version` | `version` | `number` | 打法版本 |
+| `template` | `template` | `Record<string, unknown>` | JSONB |
+
+### 3.11 candidate（`candidates`）
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `trade_date` | `trade_date` | `string` | 响应字段，`YYYY-MM-DD` |
+| `score` | `score` | **`string \| number`** | `Numeric(6,2)` → Decimal → **十进制字符串** `"87.50"`。`frontend/src/lib/types.ts` 现为**过渡态** `string \| number`（`e282b2e` 修白屏时改的），**目标终态是 `string`** |
+| `seal_pct` | `seal_pct` | **`string \| number \| null`** | `Numeric(9,2)`，**百分数原值**（1.42 = 1.42%），不是 ratio。见 §5.2、审计 `B4` |
+| `seal_amount` | `seal_amount` | **`string \| number \| null`** | `AMOUNT = Numeric(18,2)`，元 |
+| `float_cap` | `float_cap` | **`string \| number \| null`** | 元 |
+| `turnover` | `turnover` | **`string \| number \| null`** | 换手率，**百分数原值**。**与 `zt_pool.turnover_pct` 同名不同单位**，见 §5.1 与审计 `B3` |
+| `board_count` | `board_count` | `number` | 连板数（`int`，不是 Decimal） |
+| `sector_zt` | `sector_zt` | `number` | 板块内涨停数 |
+| `break_count` | `break_count` | `number` | 炸板次数 |
+| `first_seal` | `first_seal` | `string \| null` | **`"HH:mm:ss"`**，不是完整时间戳（`backend/app/analysis/infrastructure/repository.py:169` `row.first_seal.strftime("%H:%M:%S")`） |
+| `uniboard` | `uniboard` | `boolean` | 是否一字板 |
+| `dims` | `dims` | `Record<string, string \| number>` | 各维度得分（JSONB，**保留 DB 精度**，不做 `str()`） |
+| `reasons` | `reasons` | `string[]` | 入选理由（JSONB 原生 list） |
+| `engine_version` | `engine_version` | `string` | 打分引擎版本 |
+
+> **这张表就是 `e282b2e` 的事故现场**：5 个 Decimal 字段（`score`/`seal_pct`/`seal_amount`/`turnover`/`float_cap`）在 `types.ts` 里曾写 `number`，运行时拿到 `"82.20"`，`toFixed` 直接 `TypeError` 白屏。**不是后端错了，是类型声明撒谎**。修法两选一（`string` 或 `string | number`）都对，但**必须有一个地方写死**——详见 §4。
+
+### 3.12 zt_pool（涨停池）
+
+**这一行是「同源不同名」的典型**：
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `limit_days` | `limit_days` + `board_count` | `number` | **同一列两个名字都发**（`backend/app/marketdata/domain/models.py:261,276-277`）。`board_count` 缺省回落到 `limit_days`。**新代码用 `board_count`**，`limit_days` 保留兼容 |
+| `first_limit_time` | `first_limit_time` | `string \| null` | 首封**时刻**，ISO `+08:00` |
+| `last_limit_time` | `last_limit_time` | `string \| null` | 最后封板时刻 |
+| `change_pct` | `change_pct` | `string` | **ratio**（`RATIO = Numeric(7,4)`，`0.0512` = +5.12%），要 `formatRatioPct` |
+| `turnover_pct` | `turnover_pct` | `string` | 命名带 `_pct` 但**存的是 ratio**，见 §5 |
+| `seal_ratio` | `seal_ratio` | `string` | 封单额 / 流通市值，**ratio** |
+| `seal_amount` | `seal_amount` | `string` | 元 |
+| `zt_stat` | `zt_stat` | `string \| null` | `"N日M板"` 预格式化字符串 |
+| `status` | `status` | `string \| null` | 最终封住 / 炸板 |
+| `price` | `price` | `string` | `PRICE = Numeric(10,3)`，3 位小数 |
+| `sector` | `sector` | `string \| null` | 东财行业 |
+| `ingested_at` | `ingested_at` | `string` | 采集时刻 |
+
+### 3.13 contest
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `duration` | `duration` | `string` | 赛制周期 |
+| `start_date` / `end_date` | 同名 | `string` | **纯日期 `YYYY-MM-DD`**，不带时间 |
+| `entry_fee` | `entry_fee` | `string` | 元 |
+| `initial_capital` | `initial_capital` | `string` | 元 |
+| `prize_pool` | `prize_pool` | `string` | 元 |
+| `prize_split` | `prize_split` | `Record<string, number>[]` | JSONB |
+| `eligibility` | `eligibility` | `string` | 自由文本 |
+| `params` | `params` | `Record<string, unknown>` | 全字段可配，见 `docs/contest-config.md` |
+| `settled_at` | `settled_at` | `string \| null` | 结算时刻 |
+
+### 3.14 notification
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `recipient_user_id` | `recipient_user_id` | `number` | 接收人（`principal.id`） |
+| `kind` | `kind` | `string` | 见 `NOTIFICATION_KIND_LABELS` |
+| `severity` | `severity` | `number` | **1–4 整数**，不是字符串 |
+| `channel` | `channel` | `string` | `inbox`/`push`/… |
+| `payload` | `payload` | `Record<string, unknown>` | JSONB |
+| `event_id` | `event_id` | `number \| null` | 来源事件 |
+| `dedupe_key` | `dedupe_key` | `string \| null` | 幂等键 |
+| `read_at` | `read_at` | `string \| null` | **`null` = 未读**。不要用 `is_read` 布尔列（不存在） |
+
+### 3.15 audit（`audit_log`）
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `actor_type` | `actor_type` | `string` | 见 `AUDIT_ACTOR_TYPE_LABELS` |
+| `actor_id` | `actor_id` | `string` | **字符串**（可能是 `"system"`） |
+| `action` | `action` | `string` | 见 `AUDIT_ACTION_LABELS` |
+| `subject_type` | `subject_type` | `string \| null` | 见 `AUDIT_SUBJECT_TYPE_LABELS` |
+| `subject_id` | `subject_id` | `string \| null` | 字符串 |
+| `result` | `result` | `string` | `ok`/`denied`/… |
+| `detail` | `detail` | `Record<string, unknown>` | JSONB |
+| `client_ip` / `user_agent` | 同名 | `string \| null` | 审计留痕 |
+
+### 3.16 event
+
+| DB 列 | API 字段 | TS 类型 | 备注 |
+|---|---|---|---|
+| `type` | `event_type` | `string` | **改名**（`event.type` 在 Python 里撞内置，payload 里叫 `event_type`） |
+| `severity` | `severity` | `number` | 1–4 |
+| `subject_type` + `subject_id` | `subject: {type, id}` | `{type: string; id: string}` | **嵌套**，不是两个平铺字段 |
+| `payload` | `payload` | `Record<string, unknown>` | JSONB |
+| `dedupe_key` | `dedupe_key` | `string` | 幂等 |
+| `origin` | `origin` | `string` | 来源 |
+| `trace_id` | `trace_id` | `string` | — |
+| `as_of` | `as_of` | `string` | **业务时点**（数据是什么时候的） |
+| `created_at` | `created_at` | `string` | **入库时点**。与 `as_of` 不是一回事，见 [time](time.md) |
+
+### 3.17 其它常用实体
+
+| 实体 | 关键差异 |
+|---|---|
+| `wake_queue` | `run_after` 可空；`claimed_at` 可空；`attempts` 重试次数 |
+| `run_record` | `state` 见 `RUN_STATE_LABEL`，`outcome` 见 `WAKE_OUTCOME_LABEL`；`token_used` 是整数 |
+| `capital_transfer` | `id` → `transfer_id`（`backend/app/trading/api/capital_routes.py:52`） |
+| `apikey` | `id` → `key_id`（`backend/app/identity/api/user_routes.py:588`）；**`key` 明文只在创建时返回一次** |
+
+**覆盖统计**：17 个实体、**168 个字段**（含 3.17 的 4 个实体）。
+
+## 4. 序列化类型对照
+
+**根因**：`backend/app/shared/kernel/result.py:15-21`
+
+```python
+def jsonable(value):
+    if isinstance(value, Decimal):
+        return str(value)          # ← 十进制字符串
+    if isinstance(value, datetime):
+        return to_cn(value).isoformat()   # ← 带 +08:00 的字符串
+    if isinstance(value, date):
+        return value.isoformat()
+```
+
+所有走 `api_ok`（`backend/app/shared/kernel/envelope.py:15` `data=jsonable(data)`）的响应都经过它。
+
+| Python 类型 | JSON 里长什么样 | TS 该声明成 | 能不能直接 `.toFixed()` |
+|---|---|---|---|
+| `Decimal`（所有 `Numeric` 列） | `"17.350"` | **`string`** | ❌ 会抛 `TypeError` |
+| `float` | `17.35` | `number` | ✅ |
+| `int` | `17` | `number` | ✅ |
+| `datetime`（`TZ` 列） | `"2026-11-23T09:25:00+08:00"` | `string` | — |
+| `date` | `"2026-11-23"` | `string` | — |
+| `enum.StrEnum` | `"limit_up"` | 字面量 union | — |
+
+**规范**：
+
+1. **`Numeric` 列一律 `string`**。`ID = BigInteger`、`Integer`、`SmallInteger`、`Boolean` 是 `number`/`boolean`。
+2. 前端拿到可能为字符串的数字，**统一过 `frontend/src/lib/format.ts` 的 `toNumber()`**，不要 `Number(x)` 裸转（`Number(null)` 是 0，`Number(undefined)` 是 `NaN`，`toNumber` 把两者都变 `null`）。
+3. **禁止**在组件里对后端字段直接 `.toFixed()` / `.toLocaleString()` / `+`。全部走 `format.ts`。
+4. **`float` 标注是骗人的**：`backend/app/analysis/infrastructure/models.py` 的 `score: Mapped[float] = mapped_column(Numeric(6, 2))` 在 SQLAlchemy 里实际返回 `Decimal`。**注解写 `float` 不代表 JSON 是 number**——看的是 `mapped_column` 的类型。
+
+**已修 / 未修清单**（审计 `B3` / `B4` / `C1`–`C7`）：
+
+| 位置 | 现状 | 应为 | 状态 |
+|---|---|---|---|
+| `frontend/src/lib/types.ts` `Candidate.score` | `string \| number` | `string` | **过渡态**（`e282b2e` 修白屏时改的，比 `number` 安全，但不是终态） |
+| `frontend/src/lib/types.ts` `Candidate.seal_pct` / `seal_amount` / `turnover` / `float_cap` | `string \| number \| null` | `string \| null` | **过渡态** |
+| `frontend/src/pages/admin/AdminAgentsPage.tsx:599-601` mandate 展示 | 少乘 100 | 已补 `ratioToPercent` | ✅ 审计 `C6` 已修 |
+| `candidates.turnover` / `seal_pct` 单位 | 百分数原值 | ratio | ❌ 待回填（审计 `B3`/`B4`/`C2`） |
+| `/market/search` 的 `indexes[]`/`overseas[]` `change_pct` | 百分数原值（同响应里 `stocks[]` 是 ratio） | ratio | ❌ 待改（审计 `C5`） |
+| `emotion_daily` 百分数分支 | 兼容两套 | 单一口径 | ❌ 待回填（审计 `C1`） |
+| `net_inflow_pct` | 上游百分数 | ratio | ❌ 待回填（审计 `C3`） |
+
+**为什么 `string | number` 是过渡态而不是终态**：它让 `.toFixed()` 编译不过（好事），但也让「这个字段到底是哪种」在类型上不可见——调用方仍要靠运行时 `toNumber` 兜。**终态是 `string`**，让「忘了 `toNumber`」变成编译错误，而不是运行时白屏。迁移方式：把 `types.ts` 改 `string`，`npx tsc -b --noEmit` 会一次性列出所有漏网调用点。
+
+## 5. 单位规范
+
+### 5.1 比例：一律 ratio
+
+**ratio**（0.2 = 20%）是唯一正确口径，写进 `Numeric` 的列都是它。
+
+| 后缀 | 含义 | 前端函数 |
+|---|---|---|
+| `change_pct` | 涨跌幅 **ratio** | `formatRatioPct(v)` → `+5.12%` |
+| `turnover_pct` | 换手率 **ratio** | `formatRatioPct(v)` |
+| `seal_ratio` | 封单比 **ratio** | `formatRatioPct(v)` |
+| `*_pct`（agent 的 `max_position_pct` / `max_gross_pct` / `max_daily_loss_pct`） | **ratio**（`PCT = Numeric(5,4)`，`0.2000` = 20%） | `formatRatioPct(v)` |
+| `confidence` | **ratio**（`CONFIDENCE = Numeric(4,3)`） | `formatRatioPct(v)` |
+
+**规范**：`*_pct` / `*_rate` / `*_ratio` 后缀**一律是 ratio**，前端一律 `formatRatioPct`。
+
+### 5.1.1 同名不同单位是禁止的（审计 `B3` / `B4` / `C2`）
+
+**同一个名字，在两张表里是两种单位——这是比「命名不一致」严重得多的问题，因为查名字查不出来。**
+
+| 名字 | 表 A | 表 B | 差距 |
+|---|---|---|---|
+| `turnover_pct` | `zt_pool.turnover_pct` = **ratio**（`RATIO = Numeric(7,4)`，`0.0512` = 5.12%） | `candidates.turnover` = **百分数原值**（`5.12` = 5.12%） | **100 倍** |
+| `seal_ratio` vs `seal_pct` | `zt_pool.seal_ratio` = **ratio** | `candidates.seal_pct` = **百分数原值** | **100 倍** |
+
+这不是命名问题，是**换手率 5% 在候选池和涨停池显示成 500% 和 5%** 的问题。
+
+**规范**：
+
+1. **后缀必须与单位一致**。ratio 就叫 `*_ratio` / `*_pct`（本项目历史约定），百分数原值就叫 `*_pct_value` 或干脆改列名带 `_raw`。**同一个词根 `*_pct` 不许既表示 ratio 又表示百分数。**
+2. **新增字段一律 ratio**，且用 §5 的别名（`RATIO`/`PCT`/`CONFIDENCE`），禁止裸 `Numeric(9,2)`。
+3. **目标态**：`candidates.turnover` / `candidates.seal_pct` 统一成 ratio。**现状是例外清单**（见 §5.2），**未做到**——迁移要重算打分引擎，单独排期（审计 §11 明确 C1/C2/C3/C5/C7 都要数据回填）。
+4. **在改之前**：任何读这两个字段的代码，**必须在调用点注释里写明「百分数原值」**，否则下一个照 `formatRatioPct` 写的人会再除一次 100。
+
+**同类例外（同一响应里两种单位，审计 `C5`）**：`GET /api/v1/market/search` 的 `stocks[]` / `sectors[]` 里 `change_pct` 是 **ratio**，`indexes[]` / `overseas[]` 里 `change_pct` 是 **百分数原值**。**同一个字段名、同一个响应体、两种单位**——这是本项目最恶劣的一处，任何按字段名批处理的代码（排序、着色、导出）都会在其中一半上错 100 倍。修法是让 `indexes[]`/`overseas[]` 也走 ratio（非 breaking，因为都是往 0 附近收敛的错误值），**现状未改**。
+
+### 5.2 例外：百分数原值
+
+| 字段 | 表 | 实际单位 | 前端函数 | 目标态 |
+|---|---|---|---|---|
+| `candidates.seal_pct` | `candidates` | **百分数原值**（`1.42` = 1.42%） | `formatPercent(v)`（不乘 100） | ratio（审计 `C2`，待回填） |
+| `candidates.turnover` | `candidates` | **百分数原值** | `formatPercent(v)` | ratio（审计 `B3`，待回填） |
+| `/market/search` 的 `indexes[].change_pct` / `overseas[].change_pct` | 计算值 | **百分数原值** | `formatPercent(v)` | ratio（审计 `C5`，待改） |
+| `emotion_daily` 的百分数字段 | `emotion_daily` | **百分数原值**（兼容分支） | `formatPercent(v)` | ratio（审计 `C1`，待回填） |
+| `net_inflow_pct` | 计算值 | **百分数原值**（上游给的就是百分数） | `formatPercent(v)` | ratio（审计 `C3`，待回填） |
+
+**这是历史遗留**：`candidates` 表比 `RATIO` 别名早，列类型是裸 `Numeric(9,2)`。**不要**为了统一去改它（breaking，且候选池打分引擎要重算）。**新增字段禁止**再出现百分数原值。
+
+> **「目标态 + 现状例外清单」是本节的写法约定**：上表右列写的是**该改成什么**，不是**已经是什么**。任何读了这张表就按 ratio 写代码的人，会在左列这些字段上错 100 倍。**以左列为准，右列是排期**。
+
+### 5.3 字符串预格式化
+
+| 字段 | 形态 | 说明 |
+|---|---|---|
+| `zt_pool.zt_stat` | `"3日2板"` | 后端拼好的中文，前端**原样显示**，不要拆 |
+
+### 5.4 判定方式
+
+看到 `*_pct` 后缀 → 查本表 → 不是 §5.2 的两条就用 `formatRatioPct`。**拿不准就 `grep` 那个字段的 `mapped_column` 类型**：`RATIO`/`PCT`/`CONFIDENCE` 是 ratio，裸 `Numeric(9,2)` 要单独查。
+
+## 6. 金额与数量
+
+| 概念 | 列类型 | 单位 | 前端 |
+|---|---|---|---|
+| 价格 | `PRICE = Numeric(10,3)` | 元，**3 位小数** | `formatPrice`（2 位展示，3 位在详情） |
+| 金额 | `AMOUNT = Numeric(18,2)` | **元**（不是万元） | `formatAmount`（自动 万/亿） |
+| 带符号金额 | 同上 | 元 | `formatSignedAmount`（正数带 `+`，真 0 显示 `"0.00"`） |
+| 数量 | `Integer` | **股**（不是手） | `formatLots(n)` 转手 |
+| 佣金 | `AMOUNT` | 元 | — |
+
+**规范**：
+
+1. **后端只发元与股**。不发万元、不发手。换算只在前端 `format.ts`。
+2. **真 0 显示 `0.00`，不是 `-`**。`-` 只表示「没有这个值」（`null`）。`formatSignedAmount(0)` 已按此实现。
+3. **`-0`**：`formatSignedAmount(-0)` 必须出 `"0.00"` 而不是 `"-0.00"`。
+4. **金额不要用 `toFixed(2)` 后再拼**——大数会丢精度，用 `formatAmount`。
+
+## 7. 日期与时间字段
+
+| 字段 | 类型 | 语义边界 | 出口形态 |
+|---|---|---|---|
+| `trade_date` | `date` | **交易日**（对齐用）。不是「那天的时间」 | `"2026-11-23"` |
+| `start_date` / `end_date` | `date` | 赛事起止日 | `"2026-11-23"` |
+| `as_of` | `datetime` | **业务时点**：这份数据是什么时候的 | ISO `+08:00` |
+| `ingested_at` | `datetime` | **采集时点**：什么时候抓进来的 | ISO `+08:00` |
+| `created_at` / `updated_at` | `datetime` | 记录生命周期 | ISO `+08:00` |
+| `due_at` | `datetime` | agenda 的截止时刻 | ISO `+08:00` |
+| `expiry` | `datetime \| null` | plan 失效时刻 | ISO `+08:00` |
+| `first_seal` | `time \| null` | **只有时刻没有日期** | `"HH:mm:ss"` |
+| `first_limit_time` / `last_limit_time` | `datetime \| null` | 首封 / 末封**时刻** | ISO `+08:00` |
+| `run_after` | `datetime \| null` | 最早可唤醒时刻 | ISO `+08:00` |
+| `settled_at` / `filled_at` / `cancelled_at` / `expired_at` / `read_at` | `datetime \| null` | 各种终态时刻 | ISO `+08:00` |
+
+**规范**：
+
+1. **`date` 字段不带时间**，不要 `new Date("2026-11-23")`（会被当 UTC 零点，在东八区显示成 `08:00`）。直接字符串比较/显示。
+2. **`as_of` ≠ `created_at`**。前者是「数据描述的时刻」（三对齐里的时点对齐），后者是「这行什么时候写的」。**页面标「数据时间」用 `as_of`**，不要用 `created_at`。
+3. `first_seal` 是 `time`，**不要**当日期解析。
+4. 详细规则见 [time](time.md)。
+
+## 8. 错误响应结构
+
+### 8.1 包裹规则
+
+**所有 REST 端点**统一走 `api_ok` / `api_error`（`backend/app/shared/kernel/envelope.py`）：
+
+```json
+{ "code": 0, "message": "ok", "data": <payload> }
+```
+
+- `code`：`0` = 成功；非 0 = 业务错误码（与 HTTP 状态码**同时**给）
+- `message`：给人看的，**可以直接显示**
+- `data`：载荷；错误时为 `null`
+
+**例外**：MCP 工具（`/mcp`）返回 `{fact, gap, evidence, as_of}`，**不套 envelope**。两者不要混用——REST 走 `apiGet`，MCP 走 MCP client。
+
+### 8.2 错误码格式
+
+`domain.action.reason`，全小写 + 下划线，例：
+
+```
+trading.order.insufficient_funds
+risk.mandate.exceeded
+marketdata.gap.not_ready
+identity.auth.token_expired
+```
+
+**规范**：错误码是**契约**，前端可以 `switch` 它；`message` 是**文案**，随时可改。**不要**用 `message` 做判断。
+
+### 8.3 HTTP 状态码
+
+| 状态 | 什么时候用 | 前端该做什么 |
+|---|---|---|
+| `200` | 成功（含业务 `code != 0` 的拒绝） | 按 `code` 分支 |
+| `400` | 请求参数语义错误（格式对但值不对） | 显示 `message` |
+| `401` | 未认证 / token 过期 | `api.ts` 自动 logout 并跳登录 |
+| `403` | 已认证但越权（mandate / RBAC） | 显示 `message`，不跳转 |
+| `404` | 资源不存在，**含「存在但无权看」** | 显示空态，不区分（防探测） |
+| `409` | 状态冲突（重复提交、已结算再操作） | 提示刷新 |
+| `422` | Pydantic 校验失败（类型/边界） | **不应该发生**——发生了说明前端传错类型 |
+| `500` | 未捕获异常 | 显示「加载失败」+ 重试 |
+
+**规范**：`404` 对无权限资源**故意**不返回 `403`（`docs/my-agent.md` 的归属隔离口径）。前端不要试图区分。
+
+### 8.4 前端封装
+
+`frontend/src/lib/api.ts` 的 `readEnvelope` 已经做了：非 2xx 或 `code !== 0` 一律抛 `Error(message)`；401 且有 token 时 logout。
+
+**所以前端拿到的错误永远是 `Error`**，用 `(err as Error).message` 取文案。**不要** `catch {}` 吞掉。
+
+## 9. 空值语义
+
+| 值 | 含义 | 前端显示 |
+|---|---|---|
+| `null` | **没有这个数据**（字段不存在 / 未采集 / 不适用） | `-` |
+| `[]` | **查询成功，但没有结果** | 空态文案（「还没有 X」） |
+| `""` | 空字符串（后端偶尔给） | 当 `null` 处理，走 `toNumber`/`|| "-"` |
+| `0` | **真的是 0** | `0.00` / `0`，**不能显示成 `-`** |
+| `false` | 真的是 false | 显示「否」，不是 `-` |
+
+**规范**：
+
+1. **禁止 `data ?? []`** 把「加载失败」变成「空列表」。用 TanStack Query 的 `isError` 分支（例：`pages/AccountDetailPage.tsx:100`、`pages/admin/AdminAdminsPage.tsx:247`）。
+2. **禁止 `||` 兜底数字**。`0 || "-"` 是 `"-"`，这是错的。用 `??`。
+3. **`gap` 字段不是空**。后端用 `gap` 明说「这段数据缺失及原因」（见 `CLAUDE.md` 铁律 2），前端要**显示它**，不要当空态吞掉（正例：`pages/IndexDetailPage.tsx:141` 显示 `history.data?.gap ?? "暂无该指数日线"`）。
+
+## 10. 已知不一致清单
+
+**权威台账是 `docs/consistency-audit-2026-11-23.md`**（9 类 59 条，逐条带 `文件:行` + breaking 标记 + 是否本片修）。本节只留**会直接影响前端对接**的条目，编号与审计一一对应。**本片不修任何条目**——改代码是后续切片。
+
+### 10.1 已修（审计 `967a6fc` 落地，可正常依赖）
+
+| 审计 | 内容 | 落地 |
+|---|---|---|
+| `A1` | 日期参数双名 | `backend/app/shared/kernel/query.py` 的 `TradeDateParam`；market/analysis 全部 16 个日期端点同时收 `trade_date` 与 `date`，冲突 422 |
+| `C6` | mandate 展示少乘 100 | `frontend/src/pages/admin/AdminAgentsPage.tsx:599-601` 补 `ratioToPercent` |
+| `E1`–`E6` | 本地 label 重复定义 | 见 `labels.md` §4 |
+| `G2` | `note_list` 描述与实现不符 | `backend/app/agent/api/mcp_server.py:1099-1104` 描述改「精确匹配」 |
+| `H1`–`H5` | 文档漂移 | `docs/api-reference.md` / `backend/.env.example` / `docs/glossary.md` / `docs/changelog.md` |
+
+### 10.2 未修（前端对接**必须**逐条绕开）
+
+| 审计 | 不一致 | 位置 | 影响 | breaking | 绕开方式 |
+|---|---|---|---|---|---|
+| `A2` | 分页 3 套：`page/page_size` 24 个、`limit+offset` 3 个、只有 `limit` 28 个 | 见 §2.2 | 每个列表页单独想 | 是 | 新增一律 `page/page_size`；`offset` 不再新增 |
+| `A3` | 事件检索用 `from`/`to`，审计/通知用 `since`/`until` | `shared/events/api/admin_events_routes.py:207-208` | 复制粘贴必错 | 是 | 按端点查 §2.4 |
+| `A4` | 按 agent 筛：事件用 `agent`，其余用 `agent_id` | `shared/events/api/admin_events_routes.py:204` | 静默失效 | 是 | 按端点查 |
+| `A5` | 房间列表用 `with=preview` 而非布尔 | `agent/api/rooms_routes.py:142-143` | 语义不清 | 是 | 按端点查 |
+| `B1` | 连板三处三名：`zt_pool.limit_days` / `board_count` / `candidates.max_days` | 见 §3.12 | 同概念三个名 | 否 | 新代码用 `board_count`（`candidates` 侧用 `board_count`） |
+| `B2` | 首封：`zt_pool.first_limit_time` 是 `datetime`，`candidates.first_seal` 是 `time` | 见 §3.11/§3.12 | 后者不能当时间戳解析 | 是 | `first_seal` 已是 `"HH:mm:ss"` 字符串，**原样显示** |
+| `B3` | 换手率同名不同单位（`turnover_pct` ratio vs `turnover` 百分数） | 见 §5.1.1 | **100 倍** | 是 | 按字段查 §5.2 |
+| `B4` | 封单比同名不同单位（`seal_ratio` ratio vs `seal_pct` 百分数） | 见 §5.1.1 | **100 倍** | 是 | 按字段查 §5.2 |
+| `B5` | 板块标识三种写法（`sector` 中文名 / `sector_code` / `industry`） | 见 §3.17 | 关联查询对不上 | 是 | 按端点查 |
+| `B6` | `main_net`（旧）vs `net_inflow`（新） | 资金流端点 | 同概念两名 | 是 | 用 `net_inflow` |
+| `B7` | `secid`（东财内部形态）泄漏到公开契约 | `docs/data-source-port.md` | 绑定单一数据源 | 是 | 公开发 API 用 `code`，`secid` 只在 adapter 内部 |
+| `C5` | `/market/search` 同一响应里 `change_pct` 两种单位 | `marketdata/api/routes.py` search | **100 倍**，且同字段名 | 是 | 见 §5.1.1 |
+| `D1` | 大量 `dt.isoformat()` 直出 `+00:00` | 见 `time.md` §3 | 显示早 8 小时 | 是 | 走 `to_beijing_iso` |
+| `D3` | 无时区偏移的入参按 `Asia/Shanghai` 解释 | `shared/kernel/time.py:66` `to_utc` | 边界日算错 | 否 | 前端一律带偏移 |
+| `D4` | `as_of` 有时是 datetime 有时是日期串 | 见 `time.md` §5 | 解析分支 | 是 | 按端点查 |
+| `D5` | 龙虎榜返回 `date`，其它行情返回 `trade_date` | `agent/api/mcp_server.py:463` | 前端要写两种 | 是 | 按端点查 |
+| `F1` | `RequestValidationError` 的 body **不是** envelope | `shared/kernel/errors.py` | 422 时 `readEnvelope` 取不到 `code` | 是 | 见 §8.1 |
+| `F2` | 外层 `code` 是 int，内层 `data.code` 是字符串 | `shared/kernel/envelope.py` | 断言写错 | 否 | 外层判 `=== 0` |
+| `F3` | 同一语义 `400` 与 `422` 并存 | 见 §8.3 | 前端统一当失败 | 是 | 见 §8.3 |
+| `F5` | `readEnvelope` 不读 `detail` | `frontend/src/lib/api.ts` | 422 时 message 是兜底串 | 否 | 见 §8.4 |
+| `G1` | MCP `dragon_tiger_get(date=)` 其余行情工具用 `trade_date` | `agent/api/mcp_server.py:466-473` | MCP 契约 | 是 | agent 侧按工具查 |
+| `E7` | `notification.kind` 后端是 `str` 未枚举 | `notification/domain/models.py` | 前端 union 可能漏 | 是 | 用 `labelOf` 兜底 |
+| `I2` | `ARENA_*` 环境变量无默认值文档 | listener / mcp_http | 部署踩坑 | 否 | 见 `deployment.md` |
+| `I4` | `.env.example` 与 `config.py` 双份默认值 | `backend/.env.example` | 改一处不生效 | 否 | 以 `config.py` 为准 |
+
+### 10.3 三条「如果不绕开会静默出错」
+
+1. **`A1` 已修，但 `date` 仍是别名** —— 新代码写 `date` 仍能工作，于是没人会觉得该改。**写 `trade_date`**，让下一份代码是对的。
+2. **`B3`/`B4`/`C5` 的 100 倍** —— 这几处**不会报错**，只会显示成 500% 或 0.05%。查单位只能靠本表，不能靠直觉。
+3. **`F1` 的 422 不是 envelope** —— 表单校验失败时前端 `readEnvelope` 拿到 `undefined`，可能显示空白错误。**422 的 body 是 FastAPI 默认的 `{detail: [...]}`**。
+
+## 11. 本规范由什么保证
+
+**机器可执行的已有**（`backend/tests/`）：
+
+| 保证 | 实现 | 覆盖 |
+|---|---|---|
+| 日期参数双名都收 | `backend/tests/test_query_param_contract.py:94` `test_every_date_parameter_accepts_both_names` | 全部 16 个日期端点 |
+| 冲突名显式 422 | `:47` `test_resolve_rejects_conflicting_names` | `resolve_trade_date` |
+| 前端查询键必须被后端声明 | `:286` `test_frontend_query_keys_are_declared_by_backend` | 静态扫 `apiGet` / `apiDelete` / `apiGetBlob` / `adminRequest` |
+| 标签无遗漏 | `backend/tests/test_labels_inventory.py`（11 个测试） | 见 `labels.md` §1 |
+
+> `:286` 那条是**本项目的静默失效终结者**：它把「前端传了个后端不认识的参数名」从「上线后靠人眼发现」变成「CI 红」。FastAPI 对未声明查询参数**静默忽略**，这类 bug 没有报错、没有日志，只有「数据不对」。
+
+**还没写成断言、本片只点名的**（后续切片实现）：
+
+| 规范 | 现状 | 应该写成什么 |
+|---|---|---|
+| 前端不再新写 `date` | ⬜ 无门闸 | `grep -rn 'date=' frontend/src/lib` 必须为空（`trade_date` 才是规范名）；或把 `:286` 的测试从「⊆ 声明集合」收紧成「⊆ {`trade_date`}」 |
+| `Numeric` 列 TS 声明为 `string` | ⬜ 无门闸 | **类型对拍测试**：`backend/app/**/models.py` 的 `Mapped[...]` 与 `frontend/src/lib/types.ts` 逐字段比对，`Numeric` 必须对 `string`（或 `string \| number` 过渡态）；这条能直接挡住 `e282b2e` 那一类 |
+| 比例字段不混用 | ⬜ 无门闸 | `grep -rn 'formatPercent' frontend/src` 只允许出现在 §5.2 左列那些字段的渲染处 |
+| 错误不吞 | ⬜ 无门闸 | ESLint 禁空 `catch {}`；禁 `?? []` 兜底查询结果 |
+| 全部 280 路由有文档 | ⬜ | 生成 `docs/standards/generated/routes.md`，由 `scripts/check_docs.py` 校验覆盖率 |
+| 422 也是 envelope | ⬜ 审计 `F1` | 在 `app.add_exception_handler(RequestValidationError, ...)` 上套 `api_error`，然后 `readEnvelope` 加 `detail` 兜底（审计 `F5`） |
+
+⬜ 的由后续切片实现，本片只点名。**一条规范如果没写进这里，它就还只是散文。**

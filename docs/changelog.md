@@ -1379,3 +1379,19 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **防回归**：新增 `backend/tests/test_query_param_contract.py`（4 条）——所有带日期参数的路由必须双名；静态扫描前端 `apiGet`/`apiDelete`/`adminGet` 类调用的查询键，必须出现在对应后端路由的 query 参数里。
 - 边界：不改表列名、不加迁移、不改对外 JSON 字段、不动单位口径（C1/C2/C3/C5/C7 需数据回填，单独排期）；未改 `mcp_server.py` 工具行为。
 - 验证：本 worktree 的 8700 跑的是主 checkout 进程，按要求未重启，A1 由 OpenAPI 内省 + 单测证明；合并后需在 8700 复测 `GET /api/v1/market/limit-up-pool?trade_date=2020-01-02`。
+
+### ✅ 已落地：前端对接标准文档集（`docs/standards/` 六份 + CLAUDE.md 强制读取点）（2026-11-23）
+
+- 为什么做（owner 原话）：「我发现使用大模型进行开发很容易造成无法对齐的问题……是否还需要增加前后端语义对照表，还有前端标准参数等，做之前先查看文档，和后端接口，必须对齐参数才行，还有我看好像还有一些组件也是各用各的，例如 admin 的后台管理，一个新建按钮就有好几种 +新建账户，新建，+，等按钮，根本没有统一 UI，还有时间显示，有些是 UTC，有些是北京时间，没有全部统一北京时间显示。你先调研一下，分几个类型，写作标准文档，每次对接前端时读取。」
+- 根因判断：现有 `docs/glossary.md`（术语）与 `frontend/CLAUDE.md`（别裸写样式）都是**散文**——写代码时不会去查，查了也无法判定「违反了没有」。真正的出血点是**接口两侧对同一个东西叫不同名字**，而 FastAPI 对未声明查询参数**静默忽略**（HTTP 200、`code: 0`、数据是默认值），类型系统看不见、症状与原因隔得远。所以这批文档必须是**可查询（对照表）/ 可判定（每条能回答违反了没有）/ 可强制（点名由哪条测试保证）**。
+- 新增 `docs/standards/`：
+  - `README.md` —— 索引 + 「改动类型 → 必读哪几份」表 + 与 `docs/consistency-audit-2026-11-23.md` 台账的分工（台账记「有几处」，规范记「该怎么做」）+ 可强制化现状（✅ 已有门闸 / ⬜ 待实现）。
+  - `api-contract.md` —— 查询参数命名规范（日期定 `trade_date` 为规范名、`date` 永不删除的别名，引 `TradeDateParam`；分页 `page/page_size` 为准；主体标识 `<实体>_id`；区间 `since/until` 左闭右开）、17 个核心实体的 `DB 列 → API 字段 → TS 类型` 三列对照、序列化类型（`Decimal → string`，含 `e282b2e` 事故）、单位规范（ratio 为准 + 「同名不同单位是禁止的」）、金额数量、日期时间、错误响应（envelope / 422 不是 envelope / 错误码 `domain.action.reason`）、空值语义（`null` vs `[]` vs `0`）、已知不一致清单（按 `docs/consistency-audit-2026-11-23.md` 编号分「已修 / 未修+绕开方式」）、本规范由什么保证。
+  - `time.md` —— 库内存 UTC（`TZ = DateTime(timezone=True)`，`trade_date` 例外）、出口一律 `+08:00`（唯一锚点 `backend/app/shared/kernel/time.py:75 to_beijing_iso`）、**现状例外清单**（`jsonable` 只对 `datetime` 对象生效，225 处 `.isoformat()` 直出 `+00:00`，登记 10 个文件）、前端只走 `frontend/src/lib/time.ts`（禁 `.slice()` / `toLocale*`）、时间字段总表、12 处反模式清单。
+  - `ui-components.md` —— 24 个 shadcn 组件清单与缺失项、「新建」类主按钮统一规则（`新建<对象>` + `<Plus />` + `size="sm"` + 右上）、10 处「新建」现状盘点 + 迁移表、空/加载/错误三件套（`components/market/data-state.tsx`）、确认弹窗（全仓无 AlertDialog、仅 1 处 `window.confirm`）、Dialog vs Sheet、42 个图标按钮中 9 处缺 `aria-label`、表单校验、表格。
+  - `labels.md` —— 五层已有门闸（`backend/tests/test_labels_inventory.py` 11 条）、后端 12 个 `*_LABELS` 先例、前端 `Record<Union, string>` + `labelOf` 未知值兜底 + 原始 code 保留、重复定义残留清单（E1–E6 已修 / 11 处未修）。
+  - `frontend-integration-checklist.md` —— 一页纸可勾选（接口 / 类型与单位 / 时间 / 标签 / 状态 / 交互 / 门闸七组）+ 核对参数名的两条命令 + 四个真实事故 + 哪些已被机器守着。
+- 改 `CLAUDE.md`：新增 §3.1「前端对接与接口改动」，并在 §4 文档表加 `docs/standards/README.md` 一行——让**下一次接到前端活儿的模型第一件事就是读这批文档**。
+- 改 `docs/README.md`：任务路由表加「写前端页面」前置 standards、「改接口参数/字段/单位」一行；领域索引「前端」节登记六份，路线图节登记一致性台账。
+- 边界：**只写文档，未改任何业务代码**（`backend/app/**`、`frontend/src/**` 一行未动）；未改一致性台账（另一 worker 产出，本片只引用其编号）。全量 280 路由的生成表与「类型对拍测试」留给后续切片。
+- 验证：`python ../scripts/check_docs.py` 0 error / 0 warning。

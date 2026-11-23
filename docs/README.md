@@ -25,7 +25,8 @@ code_anchor: [docs, scripts/check_docs.py]
 | 改撮合 / 交易账务 | [trading-engine](trading-engine.md) | [trading-rules-reference](trading-rules-reference.md) → [account-ledger](account-ledger.md) → [risk-control](risk-control.md) → [data-model](data-model.md) 交易节 → [testing](testing.md) |
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
 | 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
-| 写前端页面 | `frontend/CLAUDE.md` | [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
+| 写前端页面 | `frontend/CLAUDE.md` | **[standards/](standards/README.md)（先读，参数/单位/时间/组件/标签全在这里）** → [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
+| 改接口参数 / 字段 / 单位 | **[standards/api-contract](standards/api-contract.md)** | [api-reference](api-reference.md) → [data-model](data-model.md) → [consistency-audit-2026-11-23](consistency-audit-2026-11-23.md)（台账） |
 | 排障 / 查审计 | [observability](observability.md) | [event-catalog](event-catalog.md) → [security](security.md) → [deployment](deployment.md) |
 | 定新术语 / 新领域 | [glossary](glossary.md) | [architecture](architecture.md) → [config-and-decoupling](config-and-decoupling.md) |
 | 看接下来做什么 | [roadmap](roadmap.md) | [next-slices](next-slices.md) → [changelog](changelog.md)（已完成） |
@@ -102,6 +103,12 @@ code_anchor: [docs, scripts/check_docs.py]
 
 | 文档 | 内容 |
 |---|---|
+| [standards/](standards/README.md) | **前端对接标准（入口）**：语义对照 / 参数命名 / 时间 / 组件 / 标签 / 检查清单 |
+| [standards/api-contract](standards/api-contract.md) | 前后端语义对照表 / 查询参数规范 / 序列化类型 / 单位 / 金额 / 日期 / 错误 / 空值 / 不一致清单 |
+| [standards/time](standards/time.md) | 时间与时区：库内 UTC / 出口 `+08:00` / 前端只走 `time.ts` |
+| [standards/ui-components](standards/ui-components.md) | 按钮文案与形态 / 图标按钮 / 三件套 / 确认弹窗 / Dialog vs Sheet |
+| [standards/labels](standards/labels.md) | 中文标签：枚举必有映射 / `Record<Union,string>` / 未知值兜底 |
+| [standards/frontend-integration-checklist](standards/frontend-integration-checklist.md) | 对接前逐条打勾 |
 | [frontend-pages](frontend-pages.md) | 5 栏结构 / 组件树 / 图表封装 |
 | [chat-ui](chat-ui.md) | 对话三栏 / 未读·引用·撤回 / API 契约 |
 
@@ -111,6 +118,7 @@ code_anchor: [docs, scripts/check_docs.py]
 |---|---|
 | [roadmap](roadmap.md) | 当前缺口 / 待补强 / 切片计划 |
 | [next-slices](next-slices.md) | 「接下来做什么」的排队表 |
+| [consistency-audit-2026-11-23](consistency-audit-2026-11-23.md) | 前后端一致性台账（9 类 59 条，逐条 `文件:行` + breaking + 修没修） |
 | [changelog](changelog.md) | 已落地记录（append-only） |
 | [proposal-agent-record](proposal-agent-record.md) | 提案：agent_record 战绩归档 |
 | [proposal-bust-scan](proposal-bust-scan.md) | 提案：爆仓巡检 |
