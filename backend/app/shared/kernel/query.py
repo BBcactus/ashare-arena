@@ -25,7 +25,16 @@ CANONICAL_TRADE_DATE_NAME = "trade_date"
 
 #: 同一个概念的历史写法 → 规范名。**只在这里维护**：REST 与 MCP 两层共用，
 #: 新增别名等于新增一个会被静默接受的入口，别在工具/路由里各写一份。
-ARGUMENT_ALIASES: dict[str, str] = {"date": CANONICAL_TRADE_DATE_NAME}
+#:
+#: 注意两层的能力不同：MCP 侧 `check_arguments` 会把别名键改写成规范名（真的接受）；
+#: REST 侧只能用于「你是不是想写 X」的提示与守门的白名单提示——FastAPI 要接受别名，
+#: 路由必须显式声明两个名字（交易日就是这么做的，见 `resolve_trade_date`）。
+#: 所以别把别名当成「不用改路由也能收」的通行证。
+ARGUMENT_ALIASES: dict[str, str] = {
+    "date": CANONICAL_TRADE_DATE_NAME,
+    # 板块/事件的分类字段统一叫 `kind`；agent 很自然写成 `type`，按别名接受。
+    "type": "kind",
+}
 
 #: 只用于「你是不是想写 X」的提示，不自动接受——写错了照样 422，但要能一眼看懂该改成什么。
 ARGUMENT_SYNONYMS: dict[str, str] = {

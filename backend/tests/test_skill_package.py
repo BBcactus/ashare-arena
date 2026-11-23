@@ -1,7 +1,7 @@
 """技能包（zip）：目录结构、frontmatter、钱花在哪（正文行数）、端点真实性。
 
 技能正文每次加载都进上下文，所以 SKILL.md 必须瘦；工具清单放 `references/` 里按需读。
-这里把「瘦」和「齐全」同时钉死，防止以后又有人把 67 个工具塞回正文。
+这里把「瘦」和「齐全」同时钉死，防止以后又有人把 75 个工具塞回正文。
 """
 
 from __future__ import annotations
@@ -151,7 +151,7 @@ def test_tools_index_routes_to_files_that_are_in_the_package() -> None:
     index = _read("references/tools-index.md")
 
     assert "我要做 X" in index
-    for target in re.findall(r"`references/(tools-[a-z]+\.md)`", index):
+    for target in re.findall(r"`references/(tools-[a-z-]+\.md)`", index):
         assert f"ashare-arena/references/{target}" in names, target
 
 

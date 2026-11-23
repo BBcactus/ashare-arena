@@ -8,7 +8,7 @@
 三条约定（与 `shared/kernel/query.py` 的 REST 侧同源）：
 1. 未知参数 → `[invalid_argument.unknown_argument]` + `detail.unknown/expected/suggest`，
    **在调用工具前返回，确保没有发出任何上游请求**；
-2. 别名（`date` → `trade_date`）照常可用，但响应 `meta.resolved_aliases` 标明；
+2. 别名（`date` → `trade_date`、`type` → `kind`）照常可用，但响应 `meta.resolved_aliases` 标明；
 3. 没给交易日时，`meta.effective` 写清数据实际对应的交易日，并在 `gap` 里明说
    「未指定交易日，按最近交易日 X 返回」——默认值不隐藏。
 """
@@ -40,6 +40,25 @@ class ArgumentCheck:
 
 def _same_day(left: Any, right: Any) -> bool:
     return str(left).strip()[:10] == str(right).strip()[:10]
+
+
+def _same_value(canonical: str, left: Any, right: Any) -> bool:
+    """别名与规范名同时给时判断是否同一个值。
+
+    日期只比到「日」（`2026-11-24` 与 `2026-11-24T00:00` 算同一个）；
+    其它参数（如 `kind=industry`）按去空白后的原值比。
+    """
+    if canonical == TRADE_DATE:
+        return _same_day(left, right)
+    return str(left).strip() == str(right).strip()
+
+
+def _conflict_code(canonical: str) -> str:
+    return (
+        "invalid_argument.conflicting_trade_date"
+        if canonical == TRADE_DATE
+        else "invalid_argument.conflicting_argument"
+    )
 
 
 def _properties(tool: Tool) -> set[str]:
@@ -78,13 +97,15 @@ def check_arguments(tool: Tool, arguments: dict[str, Any] | None) -> ArgumentChe
 
     - 未知键 → error（不执行工具，不发上游请求）；
     - 别名键 → 改写成规范名并记下，同时在 `meta` 里回显；
-    - 规范名与别名同时给且值不同 → `invalid_argument.conflicting_trade_date`，不猜。
+    - 规范名与别名同时给且值不同 → `invalid_argument.conflicting_trade_date`
+      （交易日）/ `invalid_argument.conflicting_argument`（其它别名），不猜。
     """
     properties = _properties(tool)
     aliases = {
         alias: canonical
         for alias, canonical in ARGUMENT_ALIASES.items()
-        if canonical in properties
+        # 工具自己声明了同名参数时以工具为准（别名只补它没声明的名字）
+        if canonical in properties and alias not in properties
     }
     raw = dict(arguments or {})
     unknown = sorted(key for key in raw if key not in properties and key not in aliases)
@@ -102,12 +123,12 @@ def check_arguments(tool: Tool, arguments: dict[str, Any] | None) -> ArgumentChe
             resolved[key] = value
             continue
         if canonical in raw:
-            if _same_day(raw[canonical], value):
+            if _same_value(canonical, raw[canonical], value):
                 continue  # 规范名与同值别名并存：以规范名为准，不重复传
             return ArgumentCheck(
                 arguments=raw,
                 error={
-                    "code": "invalid_argument.conflicting_trade_date",
+                    "code": _conflict_code(canonical),
                     "type": "invalid_argument",
                     "unknown": [],
                     "expected": [canonical, *aliases],

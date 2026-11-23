@@ -26,8 +26,9 @@ BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 
 #: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）
-#: + 议程收尾 1（agenda_done）+ 订阅 2（subscribe_list / subscribe_update）+ 外盘 1（overseas_get）。
-EXPECTED_TOOL_COUNT = 68
+#: + 议程收尾 1（agenda_done）+ 订阅 2（subscribe_list / subscribe_update）+ 外盘 1（overseas_get）
+#: + 行情补全 7（item 147：个股详情/排行/指数/板块榜/资金池/跌停池/涨停原因）。
+EXPECTED_TOOL_COUNT = 75
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -42,6 +43,13 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     # 个股席位买卖明细在 /lhb/detail；/lhb/seats 是活跃席位画像（不同口径）
     "lhb_seats_get": ("GET", "/api/v1/market/lhb/detail"),
     "sector_water_get": ("GET", "/api/v1/market/sector-water"),
+    "stock_profile_get": ("GET", "/api/v1/market/stock/{code}/profile"),
+    "ranking_get": ("GET", "/api/v1/market/ranking"),
+    "index_snapshot_get": ("GET", "/api/v1/market/index-snapshot"),
+    "sector_board_get": ("GET", "/api/v1/market/sector-board"),
+    "sector_pool_get": ("GET", "/api/v1/market/sector-pool"),
+    "limit_down_pool_get": ("GET", "/api/v1/market/limit-down-pool"),
+    "zt_reasons_get": ("GET", "/api/v1/market/zt-reasons"),
     "candidate_list": ("GET", "/api/v1/analysis/candidates"),
     "candidate_get": ("GET", "/api/v1/analysis/candidates/{code}"),
     "watchlist_get": ("GET", "/api/v1/watchlist"),
@@ -63,6 +71,7 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
 REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "candidate_get": {"code": "600519"},
     "minute_get": {"code": "600519"},
+    "stock_profile_get": {"code": "600519"},
     "agenda_done": {"agenda_id": 1},
     "playbook_update": {"key": "daban"},
     "playbook_delete": {"key": "daban"},
@@ -169,6 +178,43 @@ async def test_default_params(calls: _Recorder) -> None:
     assert calls.calls[-1]["params"] == {"limit": 50, "page": 3, "page_size": 100}
     await mcp_server.sector_water_get()
     assert calls.calls[-1]["params"] == {"kind": "industry", "limit": 8}
+    await mcp_server.ranking_get()
+    assert calls.calls[-1]["params"] == {
+        "sort": "change_pct",
+        "direction": "desc",
+        "page": 1,
+        "page_size": 20,
+    }
+    await mcp_server.ranking_get(sort="amount", direction="asc", page=2, page_size=50)
+    assert calls.calls[-1]["params"] == {
+        "sort": "amount",
+        "direction": "asc",
+        "page": 2,
+        "page_size": 50,
+    }
+    await mcp_server.sector_board_get()
+    assert calls.calls[-1]["params"] == {
+        "kind": "industry",
+        "sort": "share",
+        "page": 1,
+        "page_size": 50,
+    }
+    await mcp_server.sector_board_get(kind="concept", q="储能", sort="zt")
+    assert calls.calls[-1]["params"] == {
+        "kind": "concept",
+        "sort": "zt",
+        "page": 1,
+        "page_size": 50,
+        "q": "储能",
+    }
+    await mcp_server.sector_pool_get()
+    assert calls.calls[-1]["params"] == {"kind": "industry", "limit": 10}
+    await mcp_server.limit_down_pool_get()
+    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
+    await mcp_server.index_snapshot_get()
+    assert "params" not in calls.calls[-1]
+    await mcp_server.zt_reasons_get()
+    assert "params" not in calls.calls[-1]
     await mcp_server.sprint_pool_get()
     assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
     await mcp_server.news_get()
@@ -181,6 +227,29 @@ async def test_default_params(calls: _Recorder) -> None:
     assert calls.calls[-1]["params"] == {"limit": 50}
     await mcp_server.watchlist_get()
     assert calls.calls[-1]["params"] == {}
+
+
+async def test_ranking_keeps_rest_pagination_envelope(calls: _Recorder) -> None:
+    """分页信封是 REST 出的，MCP 只透传：items 与 pagination 的键不能被改名/丢掉。"""
+    calls.response = {
+        "fact": {
+            "items": [{"code": "600000"}],
+            "count": 1,
+            "total": 5400,
+            "pagination": {"page": 1, "page_size": 20, "total": 5400, "has_more": True},
+        },
+        "gap": None,
+        "evidence": "stub",
+        "as_of": "2026-11-21T15:05:00+08:00",
+    }
+    result = await mcp_server.ranking_get()
+    assert result["fact"]["items"] == [{"code": "600000"}]
+    assert result["fact"]["pagination"] == {
+        "page": 1,
+        "page_size": 20,
+        "total": 5400,
+        "has_more": True,
+    }
 
 
 async def test_trade_date_uses_canonical_market_name(calls: _Recorder) -> None:
@@ -300,7 +369,7 @@ def _skill_text() -> str:
 
 
 def _skill_tools_text() -> str:
-    """四份 tools-*.md 拼起来：工具按场景拆开，编号仍是一份连续的 1..67。"""
+    """各份 tools-*.md 拼起来：工具按场景拆开，编号仍是一份连续的 1..75。"""
     blob = build_skill_zip()
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
         parts = [
@@ -328,7 +397,7 @@ async def test_skill_lists_exactly_the_registered_tools() -> None:
 
 
 async def test_skill_tools_reference_numbering_matches_registry() -> None:
-    """工具表编号必须是连续 1..67：漏行/重号会让 agent 数错工具。"""
+    """工具表编号必须是连续 1..75：漏行/重号会让 agent 数错工具。"""
     names, numbers = _listed_tools()
     assert len(names) == len(await _tool_names())
     assert len(names) == EXPECTED_TOOL_COUNT
