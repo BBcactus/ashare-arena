@@ -75,12 +75,14 @@ import {
 import {
   changeClass,
   formatAmount,
+  formatDate,
   formatPercent,
   formatSignedAmount,
 } from "@/lib/format";
 import { formatBeijingTime } from "@/lib/time";
 import {
   ACCESS_LEVEL_LABEL,
+  AGENT_DELETED_LABEL,
   AGENT_STATUS_LABEL,
   LIVENESS_LABEL,
   PLAN_STATUS_LABEL,
@@ -471,6 +473,15 @@ function AgentTable({
                 <LivenessBadge value={agent.liveness} />
                 {agent.status !== "active" ? (
                   <StatusBadge value={agent.status} />
+                ) : null}
+                {agent.deleted_at ? (
+                  <Badge
+                    variant="outline"
+                    className="text-xs font-normal text-muted-foreground line-through"
+                    title={`删除于 ${formatDate(agent.deleted_at)}`}
+                  >
+                    {AGENT_DELETED_LABEL}
+                  </Badge>
                 ) : null}
               </div>
             </TableCell>

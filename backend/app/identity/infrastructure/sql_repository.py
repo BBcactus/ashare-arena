@@ -328,14 +328,25 @@ class SqlIdentityRepository:
         offset: int,
         limit: int,
         include_deleted: bool = False,
+        status: str | None = None,
     ) -> tuple[list[Agent], int]:
         """归属过滤 + 分页都在 SQL 里：先查总量再取本页，不在 Python 里切。
 
         默认只列活着的（`deleted_at IS NULL`）——软删的 agent 留在库里供历史追溯，
         不该混进「我的 agent」列表；带 `include_deleted=true` 才一并返回。
+
+        `status` 是用户端筛选：运营状态（active/paused/disabled）只筛**未删除**的行，
+        `deleted` 只筛软删行，`all` 连软删一起列。状态与「是否删除」是两个维度，
+        不能合成一个取值——软删行虽然 `status=disabled`，语义上不是「停用」。
         """
         where_owner = AgentRow.owner_user_id == owner_user_id
-        if not include_deleted:
+        if status == "deleted":
+            where_owner = where_owner & AgentRow.deleted_at.is_not(None)
+        elif status in ("active", "paused", "disabled"):
+            where_owner = where_owner & AgentRow.deleted_at.is_(None) & (
+                AgentRow.status == status
+            )
+        elif status != "all" and not include_deleted:
             where_owner = where_owner & AgentRow.deleted_at.is_(None)
         total = int(
             (

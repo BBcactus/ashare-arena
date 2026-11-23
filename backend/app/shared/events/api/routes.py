@@ -363,7 +363,7 @@ async def list_wakes(
 
 @router.post("/agent/wake/done")
 async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentityDep):
-    """`wake.done`：结束本轮，必须给 outcome（否则 30 分钟后系统代关记 timeout）。"""
+    """`wake.done`：结束本轮，必须给 outcome（不回调则由心跳判活收尸：90 秒无心跳，6 小时硬上限）。"""
     async with session_scope() as session:
         if extract_key(request):
             run = await SqlEventStore(session).get_run_by_session(body.session_id)

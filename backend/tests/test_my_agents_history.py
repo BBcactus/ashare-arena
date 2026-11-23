@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -62,13 +63,19 @@ class FakeAgentRepo:
         offset: int,
         limit: int,
         include_deleted: bool = False,
+        status: str | None = None,
     ) -> tuple[list[Agent], int]:
-        owned = [
-            a
-            for a in self.agents
-            if a.owner_user_id == owner_user_id
-            and (include_deleted or a.deleted_at is None)
-        ]
+        owned = [a for a in self.agents if a.owner_user_id == owner_user_id]
+        if status == "deleted":
+            owned = [a for a in owned if a.deleted_at is not None]
+        elif status in ("active", "paused", "disabled"):
+            owned = [
+                a
+                for a in owned
+                if a.deleted_at is None and a.status.value == status
+            ]
+        elif status != "all" and not include_deleted:
+            owned = [a for a in owned if a.deleted_at is None]
         return owned[offset : offset + limit], len(owned)
 
     async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
@@ -120,6 +127,29 @@ async def test_list_my_agents_clamps_page_size():
     result = await ListMyAgentsPage(repo).execute(1, page=0, page_size=999)
     assert result.fact["pagination"]["page"] == 1
     assert result.fact["pagination"]["page_size"] == 200
+
+
+async def test_list_my_agents_status_filter_keeps_delete_separate_from_disabled():
+    """运营状态与「是否已删除」是两个维度：筛 disabled 不该带出软删行。"""
+    live_active = _agent(1, 1)
+    paused = replace(_agent(2, 1), status=AgentStatus.PAUSED)
+    disabled = replace(_agent(3, 1), status=AgentStatus.DISABLED)
+    deleted = replace(
+        _agent(4, 1), status=AgentStatus.DISABLED, deleted_at=NOW
+    )
+    repo = FakeAgentRepo([live_active, paused, disabled, deleted])
+    use_case = ListMyAgentsPage(repo)
+
+    async def ids(**kwargs) -> list[int]:
+        result = await use_case.execute(1, page=1, page_size=10, **kwargs)
+        return [item["agent_id"] for item in result.fact["items"]]
+
+    assert await ids() == [1, 2, 3]
+    assert await ids(status="active") == [1]
+    assert await ids(status="paused") == [2]
+    assert await ids(status="disabled") == [3]
+    assert await ids(status="deleted") == [4]
+    assert await ids(status="all") == [1, 2, 3, 4]
 
 
 # ---------------------------------------------------------------- 详情越权

@@ -31,6 +31,7 @@ import {
   type AgentEngine,
   type AgentListFact,
   type MyAgent,
+  type MyAgentFilter,
   type UpdateMyAgentInput,
 } from "@/lib/user-auth";
 
@@ -50,11 +51,15 @@ export function useUserMe() {
 }
 
 /** 我的 agent（后端分页）：`page` 从 1 起，切页要重新请求，不做前端假分页。 */
-export function useMyAgents(page = 1, pageSize = 20, includeDeleted = false) {
+export function useMyAgents(
+  page = 1,
+  pageSize = 20,
+  status: MyAgentFilter | "" = ""
+) {
   const token = useSession();
   return useQuery({
-    queryKey: ["user", "agents", page, pageSize, includeDeleted],
-    queryFn: () => fetchMyAgents(page, pageSize, includeDeleted),
+    queryKey: ["user", "agents", page, pageSize, status],
+    queryFn: () => fetchMyAgents(page, pageSize, status),
     enabled: Boolean(token),
     retry: false,
     staleTime: 15_000,

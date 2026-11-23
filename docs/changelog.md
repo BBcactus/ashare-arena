@@ -23,6 +23,15 @@ code_anchor: []
 - 验证（worktree，真实执行）：`pytest tests -q` → **1606 passed, 5 skipped**；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261209_chat_dm_read`（无迁移）；`check_docs.py` → 0 error 0 warning。
 - 已知限制 / 顺手发现（未在本片改）：`agent.deleted` / `agent.unbound` 的 `origin` 是 `agent:{被删 agent}`，会命中 60 秒回灌防护（`is_reflow`），发布瞬间就被跳过、不入队；`dedupe_key` 又保证不会补投，所以从事件流看，被删的 agent 收不到「清目录」这条唤醒。这与本片的主角收敛正交，留待单独确认。
 
+### ✅ 已落地：唤醒流转文档 + agent 状态显示拆开（2026-11-23）
+
+- 新增 [agent-wake-flow](agent-wake-flow.md)：把「一条事件 → 一次唤醒 → 结果落库」的 11 步全部指到代码（`PublishEvent.execute` / `AccountAudiencePort` / `match_subscription` / `enqueue_wake` / `ClaimWakes` / `daemon._drain` / `build_prompt` / `CompleteWake` / `FailWake` / `ReapTimeouts`），并单独画了两张反例图——`agent.agenda_due` 属于 agent 4 却同时唤醒 agent 3（item 86，待补 `payload.agent_id` 收敛）、11-22 周日 `market.limit_up` 带 11-20 陈旧池（item 85，`_pool` 丢 `fact.trade_date`，用巡检日打标）。同一篇把四种「会话」（唤醒 `wake:<id>`、DM、群聊、agent 内部对话）的真实表/列/状态/清理方式列成对照表，并说明一次唤醒碰到哪些表、哪些在同一事务、哪些是旁路（notification `EventHook` 走 savepoint；`wake_done` 不产生事件）。
+- 文档里如实写了三处与旧说法不一致的地方：prompt 实际是「四段 + 最近事件 + owner 指令 + 收尾」（授权块嵌在第二段，不是独立第六段）；`quiet_hours` 只在 `wake_policy.budget` 里存着、投递路径从未消费（23–8 静默当前不生效）；`agent.wake_done` 在事件目录里登记但没有发布点。
+- 前端 `/me/agents` 徽章拆成两个维度：状态徽章只显示 `agent.status`（活跃/暂停/停用，`disabled` 变暗），`deleted_at` 非空时并排一个「已删除」outline + 删除线徽章，不再互相顶掉；连接圆点补 `role="img"` + `aria-label`；页头把原来的「显示/隐藏已删除」开关换成 `全部 / 活跃 / 暂停 / 停用 / 已删除` 筛选按钮组（与 `/admin/agents` 的按钮观感一致，但那边筛的是连接状态）。已删除 agent 不再显示「切换」按钮。
+- 后端配合 `GET /my/agents` 新增 `status=all|active|paused|disabled|deleted`：`active/paused/disabled` 只筛未删除，`deleted` 只筛软删，`all` 连软删一起返回；`include_deleted` 旧参数保留兼容。管理员列表 `_agent_payload` 补 `deleted_at`，`AdminAgentsPage` 对软删 agent 也显示「已删除」，避免和「停用」混为一谈（管理员筛选仍只筛连接状态）。
+- 顺手修掉两处过时 docstring（`listener/daemon.py` 模块说明、`POST /agent/wake/done`）：收尸口径已是 90 秒心跳 + 6 小时硬上限，不再是「30 分钟无回调代关」。
+- 验证：`pytest tests -q` **1595 passed, 5 skipped**（新增 `test_list_my_agents_status_filter_keeps_delete_separate_from_disabled` 覆盖 5 个筛选口径）；`ruff check app tests` All checks passed；`alembic heads` 单头 `20261209_chat_dm_read`（无新迁移）；`scripts/check_docs.py` 0 error 0 warning；`npx tsc -b --noEmit` 与 `npm run build` 通过。真库只读实测（ASGI 直连 dev 库，自签 `awu` 用户 token）：`/my/agents` 默认与 `?status=active` 均返回 agent 3 / 4（`active`、`deleted_at=null`），`?status=deleted` 返回 0 条，`?include_deleted=true` 与默认一致——当前 dev 库 `awu` 名下**没有软删样本**（只有 2 个活 agent），「已删除」徽章需要拿有软删数据的账号或管理员页的孤儿行验；前端 UI 点击验证见交付说明。
+
 ### ✅ 已落地：议程能收尾（`agenda_done` + 记忆页闭环）（2026-11-23）
 
 - 断链：`agenda_item` 只有「加」（`agenda_add`）和「读」（`agenda_list`），没有「收尾」——真库 2026-11-23 现状 `due` 13 条 / `pending` 3 条 / `done` 1 条，`agent.agenda_due` 当天贡献 18 次唤醒全指向这些永远停在 `due` 的议程；`result_note_id` 全空，「做完写个结论」这条链路没被用起来。议程只增不减，记忆快照里的未结项越堆越多。

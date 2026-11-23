@@ -128,6 +128,7 @@ class ListMyAgentsPage:
         page: int = 1,
         page_size: int = DEFAULT_PAGE_SIZE,
         include_deleted: bool = False,
+        status: str | None = None,
     ) -> ToolResult:
         safe_page, safe_size = clamp(page, page_size)
         agents, total = await self.repo.list_agents_by_owner_page(
@@ -135,6 +136,7 @@ class ListMyAgentsPage:
             offset=(safe_page - 1) * safe_size,
             limit=safe_size,
             include_deleted=include_deleted,
+            status=status or None,
         )
         fact = attach_pagination(
             {"items": [agent_payload(agent) for agent in agents], "count": total},

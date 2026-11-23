@@ -69,6 +69,12 @@ export interface MyAgent {
   deleted_at?: string | null;
 }
 
+/**
+ * `/my/agents` 的筛选口径：`active|paused|disabled` 是运营状态（只含未删除行），
+ * `deleted` 是「已删除」维度，`all` 连已删除一起列——别把 deleted 并进 disabled。
+ */
+export type MyAgentFilter = "all" | "active" | "paused" | "disabled" | "deleted";
+
 export interface LoginResult {
   access_token: string;
   token_type: string;
@@ -106,12 +112,12 @@ export interface AgentListFact {
 export function fetchMyAgents(
   page = 1,
   pageSize = 20,
-  includeDeleted = false
+  status: MyAgentFilter | "" = ""
 ) {
   return apiGet<AgentListFact>("/my/agents", {
     page,
     page_size: pageSize,
-    ...(includeDeleted ? { include_deleted: true } : {}),
+    ...(status ? { status } : {}),
   });
 }
 
