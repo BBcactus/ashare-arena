@@ -153,7 +153,8 @@ async def test_delete_agent_purges_runtime_rows_and_keeps_other_agent():
     result = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
 
     assert result.mode == "hard"
-    assert purge.runtime_purged == [1]
+    # agent 1 的 principal 是 101（FakeIdentityRepo.seed）；apikey 按 principal 清
+    assert purge.runtime_purged == [(1, 101)]
     assert purge.owned_purged == [1]
     assert purge.hard_deleted == [1]
     (event,) = events.events
@@ -174,7 +175,7 @@ async def test_delete_agent_is_idempotent_and_does_not_repurge():
     again = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
 
     assert first.mode == "soft" and again.mode == "soft"
-    assert purge.runtime_purged == purged_once == [1]
+    assert purge.runtime_purged == purged_once == [(1, 101)]
     assert [e.type for e in events.events].count("agent.deleted") == 1
 
 

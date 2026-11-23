@@ -40,7 +40,7 @@ HISTORY_TABLES: tuple[str, ...] = (
 # agent 私有的配置：role 与 playbook 的 `agent_id` 为 NULL 表示预设/公共，不能碰。
 OWNED_TABLES: tuple[str, ...] = ("role", "playbook")
 
-# 运行时状态：重建成本为零，硬删软删都清。
+# 运行时状态：重建成本为零，硬删软删都清。默认按 `agent_id` 定位。
 RUNTIME_TABLES: tuple[str, ...] = (
     "pairing_code",
     "apikey",
@@ -49,6 +49,17 @@ RUNTIME_TABLES: tuple[str, ...] = (
     "wake_policy",
     "wake_queue",
     "principal_session",
+)
+
+# 少数运行时表没有 `agent_id`，只能经 agent 的 principal 间接归属（item 151）。
+# `apikey` 是唯一一张：`agent.principal_id` 有唯一约束（一个 agent 一个 principal），
+# 所以按 principal 删等价于按 agent 删，不会波及别人的 key。早先按 `apikey.agent_id`
+# 删，列不存在直接 ProgrammingError → DELETE 接口 500。
+PRINCIPAL_KEYED_TABLES: tuple[str, ...] = ("apikey",)
+
+# 按 `agent_id` 直接定位的那部分运行时表。
+AGENT_KEYED_RUNTIME_TABLES: tuple[str, ...] = tuple(
+    name for name in RUNTIME_TABLES if name not in PRINCIPAL_KEYED_TABLES
 )
 
 
@@ -63,8 +74,40 @@ class AgentPurgeReport:
         return {"has_history": self.has_history, "counts": dict(self.counts)}
 
 
+@dataclass(frozen=True, slots=True)
+class AgentExposure:
+    """删除前的在途盘点：这个 agent 还能不能立刻删。
+
+    agent 能动的资金账户有三类，漏一类就会漏拦：自己名下的比赛账户
+    （`capital_account.owner_agent_id`）、绑定给它且在用的账户
+    （`agent_account_binding` 未撤销）、挂在它自己 principal 下的账户
+    （`capital_account.principal_id`）。只要这些账户上还有
+    **非零持仓**或**未完成委托**，删除就必须拒绝——不拒绝的后果是账户失去操作者，
+    钱和票留在库里没人能平，而清除绑定行会让它连归属都找不到。
+
+    语义与真实券商销户一致：**先平仓、撤单，再删**。
+    """
+
+    account_count: int
+    position_count: int
+    open_order_count: int
+
+    @property
+    def blocked(self) -> bool:
+        return self.position_count > 0 or self.open_order_count > 0
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "blocked": self.blocked,
+            "account_count": self.account_count,
+            "position_count": self.position_count,
+            "open_order_count": self.open_order_count,
+        }
+
+
 class AgentPurgePort(Protocol):
     async def inspect(self, agent_id: int) -> AgentPurgeReport: ...
-    async def purge_runtime(self, agent_id: int) -> int: ...
+    async def open_exposure(self, agent_id: int, principal_id: int) -> AgentExposure: ...
+    async def purge_runtime(self, agent_id: int, principal_id: int) -> int: ...
     async def purge_owned(self, agent_id: int) -> int: ...
     async def hard_delete(self, agent_id: int) -> None: ...

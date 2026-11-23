@@ -211,14 +211,23 @@ class FakeIdentityRepo:
 
 
 class FakePurge:
-    """`AgentPurgePort` 的桩：`has_history` 决定删除走哪条路。"""
+    """`AgentPurgePort` 的桩：`has_history` 决定删除走哪条路，`exposure_*` 决定是否被拦。"""
 
     def __init__(
-        self, *, has_history: bool = True, counts: dict[str, int] | None = None
+        self,
+        *,
+        has_history: bool = True,
+        counts: dict[str, int] | None = None,
+        positions: int = 0,
+        open_orders: int = 0,
+        accounts: int = 0,
     ) -> None:
         self.has_history = has_history
         self.counts = counts if counts is not None else ({"note": 1} if has_history else {})
-        self.runtime_purged: list[int] = []
+        self.positions = positions
+        self.open_orders = open_orders
+        self.accounts = accounts
+        self.runtime_purged: list[tuple[int, int]] = []
         self.owned_purged: list[int] = []
         self.hard_deleted: list[int] = []
 
@@ -227,8 +236,17 @@ class FakePurge:
 
         return AgentPurgeReport(has_history=self.has_history, counts=self.counts)
 
-    async def purge_runtime(self, agent_id: int) -> int:
-        self.runtime_purged.append(agent_id)
+    async def open_exposure(self, agent_id: int, principal_id: int):
+        from app.shared.agent_purge.domain import AgentExposure
+
+        return AgentExposure(
+            account_count=self.accounts,
+            position_count=self.positions,
+            open_order_count=self.open_orders,
+        )
+
+    async def purge_runtime(self, agent_id: int, principal_id: int) -> int:
+        self.runtime_purged.append((agent_id, principal_id))
         return 0
 
     async def purge_owned(self, agent_id: int) -> int:

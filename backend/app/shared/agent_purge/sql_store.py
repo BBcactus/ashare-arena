@@ -9,21 +9,52 @@ statement 在 SQLite 上跑，断言"预设 role/playbook 不会被带走""audit
 """
 from __future__ import annotations
 
-from sqlalchemy import Delete, Select, column, delete, func, literal, select, table, union_all
+from sqlalchemy import (
+    Delete,
+    Select,
+    column,
+    delete,
+    func,
+    literal,
+    select,
+    table,
+    union,
+    union_all,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.agent_purge.domain import (
+    AGENT_KEYED_RUNTIME_TABLES,
     HISTORY_TABLES,
     OWNED_TABLES,
-    RUNTIME_TABLES,
+    PRINCIPAL_KEYED_TABLES,
+    AgentExposure,
     AgentPurgeReport,
 )
 
 _AGENT = table("agent", column("id"))
+# 每张清单表都声明两个可能的主键列：语句只用得到其中一个，另一列不会出现在 SQL 里。
+# `apikey` 按 `principal_id` 清、其余按 `agent_id`，语句只用其中一个。
 _TABLES = {
-    name: table(name, column("agent_id"))
-    for name in (*HISTORY_TABLES, *OWNED_TABLES, *RUNTIME_TABLES)
+    name: table(name, column("agent_id"), column("principal_id"))
+    for name in (
+        *HISTORY_TABLES,
+        *OWNED_TABLES,
+        *AGENT_KEYED_RUNTIME_TABLES,
+        *PRINCIPAL_KEYED_TABLES,
+    )
 }
+
+# 在途判定用到的交易域表（只读；仍然不 import 交易域 ORM）
+_ACCOUNT = table("capital_account", column("id"), column("owner_agent_id"), column("principal_id"))
+_BINDING = table(
+    "agent_account_binding", column("agent_id"), column("account_id"), column("revoked_at")
+)
+_POSITION = table("oms_position", column("account_id"), column("qty_total"))
+_ORDER = table("oms_order", column("agent_id"), column("status"))
+
+# 未完成委托：`filled` / `cancelled` / `expired` 之外都算在途（状态机见 docs/trading-engine.md）
+OPEN_ORDER_STATUSES: tuple[str, ...] = ("submitted", "partial")
 
 
 def inspect_statement(agent_id: int) -> Select[tuple[str, int]]:
@@ -37,12 +68,75 @@ def inspect_statement(agent_id: int) -> Select[tuple[str, int]]:
     return union_all(*parts)
 
 
-def runtime_delete_statements(agent_id: int) -> list[Delete]:
-    return [delete(_TABLES[name]).where(_TABLES[name].c.agent_id == agent_id) for name in RUNTIME_TABLES]
+def runtime_delete_statements(agent_id: int, principal_id: int) -> list[Delete]:
+    """清运行时行：多数表按 `agent_id`，`apikey` 只能按 agent 的 `principal_id`。
+
+    `principal_id` 必须由调用方在删 `agent` 行**之前**读好传进来——硬删后 agent 行已不存在，
+    再想从 `agent.principal_id` 反查就是空集（这也是不写成子查询的原因）。
+    """
+    statements = [
+        delete(_TABLES[name]).where(_TABLES[name].c.agent_id == agent_id)
+        for name in AGENT_KEYED_RUNTIME_TABLES
+    ]
+    statements += [
+        delete(_TABLES[name]).where(_TABLES[name].c.principal_id == principal_id)
+        for name in PRINCIPAL_KEYED_TABLES
+    ]
+    return statements
+
+
+def account_ids_statement(agent_id: int, principal_id: int) -> Select[tuple[int]]:
+    """该 agent 能动到的资金账户，三个来源缺一不可。
+
+    只按绑定算会漏掉「账户建在 agent 自己 principal 下、还没走绑定」的情况（这种
+    账户一样能下单，删了 agent 就没人平仓）；只按 `owner_agent_id` 算又只覆盖比赛账户。
+    """
+    owned = select(_ACCOUNT.c.id.label("account_id")).where(
+        _ACCOUNT.c.owner_agent_id == agent_id
+    )
+    bound = select(_BINDING.c.account_id.label("account_id")).where(
+        _BINDING.c.agent_id == agent_id, _BINDING.c.revoked_at.is_(None)
+    )
+    by_principal = select(_ACCOUNT.c.id.label("account_id")).where(
+        _ACCOUNT.c.principal_id == principal_id
+    )
+    return union(owned, bound, by_principal)
+
+
+def exposure_statement(agent_id: int, principal_id: int) -> Select[tuple[int, int, int]]:
+    """一次往返拿「账户数 / 持仓条数 / 在途委托数」。
+
+    两种在途的口径不同，别混：
+
+    - **持仓**挂在账户上（`oms_position` 没有 agent_id），所以按账户集合算；
+    - **在途委托**挂在 agent 上，只算它自己下的（`oms_order.agent_id`）。别人的委托
+      就算落在同一个账户上，也不是删这个 agent 会丢的东西——按账户算会误拦。
+    """
+    accounts = account_ids_statement(agent_id, principal_id).subquery()
+    account_ids = select(accounts.c.account_id)
+    return select(
+        select(func.count()).select_from(accounts).scalar_subquery().label("accounts"),
+        select(func.count())
+        .select_from(_POSITION)
+        .where(_POSITION.c.account_id.in_(account_ids), _POSITION.c.qty_total > 0)
+        .scalar_subquery()
+        .label("positions"),
+        select(func.count())
+        .select_from(_ORDER)
+        .where(
+            _ORDER.c.agent_id == agent_id,
+            _ORDER.c.status.in_(OPEN_ORDER_STATUSES),
+        )
+        .scalar_subquery()
+        .label("orders"),
+    )
 
 
 def owned_delete_statements(agent_id: int) -> list[Delete]:
-    return [delete(_TABLES[name]).where(_TABLES[name].c.agent_id == agent_id) for name in OWNED_TABLES]
+    return [
+        delete(_TABLES[name]).where(_TABLES[name].c.agent_id == agent_id)
+        for name in OWNED_TABLES
+    ]
 
 
 def hard_delete_statement(agent_id: int) -> Delete:
@@ -58,9 +152,17 @@ class SqlAgentPurge:
         counts = {str(row.table_name): int(row.rows) for row in rows if int(row.rows) > 0}
         return AgentPurgeReport(has_history=bool(counts), counts=counts)
 
-    async def purge_runtime(self, agent_id: int) -> int:
+    async def open_exposure(self, agent_id: int, principal_id: int) -> AgentExposure:
+        row = (await self.session.execute(exposure_statement(agent_id, principal_id))).one()
+        return AgentExposure(
+            account_count=int(row.accounts),
+            position_count=int(row.positions),
+            open_order_count=int(row.orders),
+        )
+
+    async def purge_runtime(self, agent_id: int, principal_id: int) -> int:
         deleted = 0
-        for statement in runtime_delete_statements(agent_id):
+        for statement in runtime_delete_statements(agent_id, principal_id):
             result = await self.session.execute(statement)
             deleted += int(result.rowcount or 0)
         return deleted
@@ -77,7 +179,10 @@ class SqlAgentPurge:
 
 
 __all__ = [
+    "OPEN_ORDER_STATUSES",
     "SqlAgentPurge",
+    "account_ids_statement",
+    "exposure_statement",
     "hard_delete_statement",
     "inspect_statement",
     "owned_delete_statements",

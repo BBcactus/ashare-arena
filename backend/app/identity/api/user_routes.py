@@ -584,11 +584,17 @@ async def unbind_my_agent(user: UserDep, agent_id: int):
 
 @router.get("/my/agents/{agent_id}/delete-preview")
 async def my_agent_delete_preview(user: UserDep, agent_id: int):
-    """删除前预检：有没有历史决定这次是硬删还是软删，前端据此写清对话框里的后果。"""
+    """删除前预检：有没有历史决定这次是硬删还是软删，前端据此写清对话框里的后果。
+
+    `exposure.blocked` 为真时删除会被 409 拒掉——前端要在这时就告诉用户「先平仓撤单」，
+    而不是等点下去才吃错误（语义见 `docs/agent-lifecycle.md` §2）。
+    """
     async with session_scope() as session:
-        await _owned_agent(session, user, agent_id)
-        report = await SqlAgentPurge(session).inspect(agent_id)
-    return api_ok(report.to_payload())
+        agent = await _owned_agent(session, user, agent_id)
+        purge = SqlAgentPurge(session)
+        report = await purge.inspect(agent_id)
+        exposure = await purge.open_exposure(agent_id, agent.principal_id)
+    return api_ok({**report.to_payload(), "exposure": exposure.to_payload()})
 
 
 @router.delete("/my/agents/{agent_id}")

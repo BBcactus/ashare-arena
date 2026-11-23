@@ -2,7 +2,7 @@
 title: Agent 生命周期
 aliases: [Agent Lifecycle, 生命周期]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-24
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent]
 ---
@@ -29,10 +29,25 @@ code_anchor: [backend/app/agent]
 
 1. **身份与执行端分离**：`agent`（身份/记忆/mandate）≠ `engine`（CLI 类型 + 本机凭据）。换引擎只换执行端，身份不动。
 2. **解绑 = 吊销凭据**：`POST /my/agents/{id}/unbind` 吊销该 agent 所有 active apikey，listener 下一次轮询即 401，自然失联；本地目录由 `agent.unbound` 事件清理。
-3. **删除 = 软删 + 下发**：`DELETE /my/agents/{id}` 置 `status=disabled` + 吊销凭据 + 发 `agent.deleted`（P0 定向事件），listener 收到后清 `workdir/agent-{id}` 并停止该 agent 的心跳。
+3. **删除 = 按有无历史分流 + 下发**：`DELETE /my/agents/{id}` 先查在途资产（见 2.1），没有在途时按 `shared.agent_purge` 清单判定——**没有历史行就硬删**（清私有 role/playbook 与运行时行、物理删 `agent` 行，名字立刻可再用），**有历史行就软删**（`deleted_at` + `status=disabled`，行为记录原样保留）。两条路都吊销凭据、清运行时行、发 `agent.deleted`（P0 定向事件），listener 收到后清 `workdir/agent-{id}` 并停止该 agent 的心跳。`audit_log` / `event` 一律不动。
 4. **消息状态是 turn 的一等公民**：一轮对话有明确状态机，前端永远能回答「它在跑吗？能中断吗？」。
 5. **富卡片是消息的 `blocks`，不是 Markdown 硬拼**：消息体 = `text + blocks[]`，前端按 block 类型渲染组件。
 6. **群聊复用同一套 turn 事件流**：群聊 = `room` 维度的事件流，不另造一套协议。
+
+### 2.1 在途资产：拒绝删除，不做级联清库
+
+手上还有钱和票的 agent **不允许被删**，`DELETE` 直接 `409 agent.delete_blocked`，detail 给出
+`{position_count, open_order_count, account_count}`，前端按它提示「先平仓撤单」。语义与真实券商销户一致。
+
+- **在途** = 任一能动账户上有非零持仓（`oms_position.qty_total > 0`），或该 agent 自己还有未完成委托
+  （`oms_order.status ∈ {submitted, partial}`）。
+- **能动账户**三来源缺一不可：`capital_account.owner_agent_id`（比赛账户）、
+  `agent_account_binding` 未撤销的绑定、`capital_account.principal_id = agent.principal_id`（直接挂在自己 principal 下的账户）。
+  只按前两者算会漏掉第三类，持仓就看不见了。
+- **拦在任何写操作之前**：被拦时 apikey 不吊销、引擎不解绑、运行时行不清、事件不发。查清在途是只读操作，
+  与后续写在同一个事务里，要么全成要么全回滚，不会留「apikey 删了 agent 还在」的半状态。
+- 平仓撤单后再删即可，不存在「永久锁」。
+- 预检：`GET /my/agents/{id}/delete-preview` 返回 `exposure`，前端在弹确认框时就该按 `blocked` 分流。
 
 ## 3. 数据模型变更
 
@@ -75,7 +90,8 @@ reset → (delta|progress)* → done | error | cancelled
 | `PATCH` | `/api/v1/my/agents/{id}` | 改名 / 改 role / 改 mandate（不用重建 agent） |
 | `POST` | `/api/v1/my/agents/{id}/pairing-code` | body `{engine}`，生成绑定该引擎的配对码 |
 | `POST` | `/api/v1/my/agents/{id}/unbind` | 解绑：`engine=NULL` + 吊销全部 active key + 发 `agent.unbound` |
-| `DELETE` | `/api/v1/my/agents/{id}` | 删除：`status=disabled` + 吊销 key + 发 `agent.deleted` |
+| `GET` | `/api/v1/my/agents/{id}/delete-preview` | 预检：`has_history`（决定硬删/软删）+ `counts` + `exposure`（在途盘点） |
+| `DELETE` | `/api/v1/my/agents/{id}` | 删除：无历史→硬删、有历史→软删；吊销 key + 清运行时行 + 发 `agent.deleted`。有持仓/在途委托时 `409 agent.delete_blocked`；重复删除软删返回 200、已硬删返回 404 |
 
 ## 5. 事件契约（`docs/event-catalog.md` 同步）
 
