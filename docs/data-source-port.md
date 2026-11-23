@@ -127,18 +127,24 @@ limit_days    int           连板数
 code          str
 name          str
 net_buy       Decimal(18,2) 净买入
-buy_inst      list[str]     买入机构席位
-sell_inst     list[str]     卖出机构席位
+buy_inst      list[str]     买入机构专用席位名称（lhb_seat.seat_type=inst，按名去重、名次序）
+sell_inst     list[str]     卖出机构专用席位名称；空数组=该侧五席无机构专用，不是未采集
 reason        str           上榜原因
 ```
-> 16:00 后才有当日龙虎榜，盘前/盘中=昨日。
+> 16:00 后才有当日龙虎榜，盘前/盘中=昨日。实时列表接口不带席位，`buy_inst`/`sell_inst` 为空；
+> 16:00 采集落 `lhb_seat` 后读库路径才有值。完整买卖五席（含游资/北向）走 `get_lhb_detail`。
 
 ### SectorFlow（板块资金流）
 ```
 sector_code   str
 sector_name   str
-net_inflow    Decimal(18,2) 主力净流入
-level         str           板块水位（share/rankPct/crowd/shareDelta 分位）
+net_inflow    Decimal(18,2) 主力净流入（缺资金流为 None，不是 0）
+amount        Decimal(18,2) 板块成交额
+up_count      int|None      上涨家数（东财 f104；未采集为 None，不是 0）
+down_count    int|None      下跌家数（东财 f105；未采集为 None，不是 0）
+level         dict          水位（share/rankPct/crowd/shareDelta 分位）
+                             + limit_up_count/limit_down_count 恒为 None：
+                               上游 clist/get 没有板块涨停/跌停家数（item 139）
 ```
 
 ### News（资讯）

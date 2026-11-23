@@ -545,8 +545,12 @@ class SectorFlow:
     change_pct: RATIO | None = None
     turnover_pct: RATIO | None = None
     amount: AMOUNT | None = None
-    up_count: int = 0
-    down_count: int = 0
+    # 涨/跌家数：`None` = 这一行没有采集到（东财 clist 的 f104/f105 缺失，或历史
+    # sector_daily 行没写这两列），不是「0 家上涨」。`level.limit_up_count` /
+    # `level.limit_down_count` 恒为 None：上游 clist 只给涨/跌/平家数，没有板块涨停
+    # 家数（item 139 复盘：旧实现把 f104/f105 同时冒充成涨跌家数与涨跌停家数）。
+    up_count: int | None = None
+    down_count: int | None = None
     flow_trade_date: date | None = None
     flow_missing: bool = False
 
