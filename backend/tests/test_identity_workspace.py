@@ -611,6 +611,8 @@ async def test_create_agent_bootstraps_wake_policy() -> None:
     assert "risk.*" in policy.subscribe_on
     assert "schedule.*" in policy.subscribe_on
     assert policy.budget["max_wakes_per_day"] == 100
+    # token 上限按「长会话一天百万起步」的实测量级给，800k 会在下午把 agent 掐成只读
+    assert policy.budget["max_tokens_per_day"] == 100_000_000
     # P0 全订
     assert "risk.stop_loss" in DEFAULT_SUBSCRIPTIONS
 
