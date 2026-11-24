@@ -118,6 +118,17 @@ def _schema() -> MetaData:
         Column("started_at", DateTime(timezone=True)),
         Column("error", Text),
     )
+    # 板块资金影子对拍留档：GetDataHealth 会读它（有偏差才进 anomalies）
+    Table(
+        "sector_flow_recon",
+        metadata,
+        Column("trade_date", Date),
+        Column("kind", Text),
+        Column("compared", Integer),
+        Column("mismatched", Integer),
+        Column("max_rel_diff", Numeric(18, 10)),
+        Column("as_of", DateTime(timezone=True)),
+    )
     return metadata
 
 
