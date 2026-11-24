@@ -2,7 +2,7 @@
 title: 文档总览（LLM Wiki 入口）
 aliases: [Docs Index, 文档索引, MOC]
 status: living
-updated: 2026-11-23
+updated: 2026-11-24
 tags: [doc/index, domain/shared]
 code_anchor: [docs, scripts/check_docs.py]
 ---
@@ -57,6 +57,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [data-source-inventory](data-source-inventory.md) | 240+ 端点 / schema / 9 条坑 |
 | [collection-schedule](collection-schedule.md) | 采集进程 / 时间轴 / 锁与租约 |
 | [data-bootstrap](data-bootstrap.md) | 历史数据回补：数据从哪来 / 初次部署 / 日常增量 / 单位约定 |
+| [relative-strength](relative-strength.md) | 个股相对强度 RS：窗口/锚点/基准（一级行业等权或指数）/超额公式 / 分位与位次 / 接口与实测耗时 |
 
 ### 交易、账务与风控
 

@@ -34,6 +34,7 @@ from app.marketdata.domain.models import (
     ZtReason,
     ZtStock,
 )
+from app.marketdata.domain.relative_strength import WindowClosesSnapshot
 from app.shared.infra.calendar import TradingCalendar
 
 
@@ -267,3 +268,43 @@ class TradingCalendarPort(Protocol):
     async def get_calendar(self) -> TradingCalendar: ...
 
     async def refresh(self) -> TradingCalendar: ...
+
+
+@runtime_checkable
+class RelativeStrengthPort(Protocol):
+    """个股相对强度读路径（item 176）：全市场收盘截面 + 板块归属 + 指数收盘。
+
+    一次 `market_window_closes` 取全市场（约 5573 只）× 任意窗口的「当前收盘 + 各锚点
+    收盘」，调用方在内存里算收益/RS/分位——**不允许按股票逐只查（N+1）**。
+    """
+
+    async def market_window_closes(self, windows: Sequence[int]) -> WindowClosesSnapshot:
+        """最新交易日有日线的全市场截面；库空抛 `DataUnavailable`。"""
+        ...
+
+    async def stock_window_closes(
+        self, code: str, windows: Sequence[int]
+    ) -> WindowClosesSnapshot | None:
+        """单只股票「≤ 最新交易日的最后一根日线」及各自锚点收盘；无任何日线 → None。
+
+        停牌股走这条：锚点按**它自己的最后交易日**往前数，不是全市场最新日。
+        """
+        ...
+
+    async def index_window_closes(
+        self, code: str, windows: Sequence[int]
+    ) -> WindowClosesSnapshot | None:
+        """指数收盘（`index_kline`）；指数代码不存在 → None。"""
+        ...
+
+    async def industry_memberships(self) -> list[dict[str, str]]:
+        """全部行业（kind='industry'）归属：`[{code, board_code, board_name}]`，用于算所属板块。"""
+        ...
+
+    async def sector_meta_row(self, board_code: str) -> dict[str, str] | None:
+        """单个板块元数据（board_code/board_name/kind）；不存在 → None。"""
+        ...
+
+    async def sector_member_codes(self, board_code: str) -> list[str]:
+        """板块成分股代码（含概念板块）；板块不存在 → 空列表。"""
+        ...

@@ -56,6 +56,10 @@ from app.marketdata.application.lhb_history import (
     GetLhbSeats,
 )
 from app.marketdata.application.lhb_view import enrich_lhb_rows
+from app.marketdata.application.relative_strength import (
+    GetRelativeStrength,
+    GetRelativeStrengthRanking,
+)
 from app.marketdata.application.search import GetIndexSnapshot, ResolveCode, SearchMarket
 from app.marketdata.application.sector_flow_local import PollSectorFlow, ReconcileSectorFlow
 from app.marketdata.application.sector_view import (
@@ -70,6 +74,7 @@ from app.marketdata.infrastructure.daily_snapshot_source import (
     EastmoneyDailySnapshotAdapter,
 )
 from app.marketdata.infrastructure.db_ranking import DbRankingAdapter, LockedFirstRanking
+from app.marketdata.infrastructure.db_relative_strength import DbRelativeStrengthAdapter
 from app.marketdata.infrastructure.db_snapshot import (
     DbKlineAdapter,
     DbQuoteAdapter,
@@ -166,6 +171,8 @@ class MarketDataContainer:
         self.get_dragon_tiger: GetDragonTiger | None = None
         self.get_sector_flow: GetSectorFlow | None = None
         self.get_sector_members: GetSectorMembers | None = None
+        self.get_relative_strength: GetRelativeStrength | None = None
+        self.get_relative_strength_ranking: GetRelativeStrengthRanking | None = None
         self.get_sector_flow_history: GetSectorFlowHistory | None = None
         self.get_lhb_detail: GetLhbDetail | None = None
         self.get_ranking: GetRanking | None = None
@@ -316,6 +323,10 @@ class MarketDataContainer:
         )
         # 成分关系读 sector_member、行情读 kline_daily：一次查询取全板块，不打上游
         self.get_sector_members = GetSectorMembers(market_repo_scope)
+        # 相对强度：只读本地库（kline_daily + sector_member + index_kline），一次截面出全市场
+        relative_strength_port = DbRelativeStrengthAdapter(session_scope)
+        self.get_relative_strength = GetRelativeStrength(relative_strength_port)
+        self.get_relative_strength_ranking = GetRelativeStrengthRanking(relative_strength_port)
         # 板块资金流历史是逐日终值：只读库（15:40 采集），库空报缺口，不再现场打 daykline
         self.get_sector_flow_history = GetSectorFlowHistory(self.db_snapshot)
         self.get_lhb_detail = GetLhbDetail(
