@@ -1,4 +1,4 @@
-import { Bot, CircleDot } from "lucide-react";
+import { Bot, CircleDot, Info } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import {
@@ -70,6 +70,15 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
       </div>
 
       <div className="ml-auto flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="flex cursor-help items-center gap-1">
+              <Info className="size-3" />
+              下单权限
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>平台事件唤醒时不可下单</TooltipContent>
+        </Tooltip>
         <span>
           单票上限{" "}
           <span className="text-foreground">

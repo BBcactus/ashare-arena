@@ -4,7 +4,6 @@ import { ArrowLeft, Loader2 } from "lucide-react";
 import { AgentChat, AgentChatSkeleton } from "@/components/chat/agent-chat";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { InputBar } from "@/components/chat/input-bar";
-import { QuickActions } from "@/components/chat/quick-actions";
 import { Button } from "@/components/ui/button";
 import {
   useAgentChat,
@@ -45,6 +44,14 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const readSentFor = useRef<string>("");
   const draftKey = `chat:draft:dm:${agentId}`;
+  // 本轮 agent 是否还在跑：发送键据此切换成「中断」（沿用流式气泡的 running 口径）
+  const turnRunning =
+    chat.activeBatchId !== null &&
+    stream.batchId === chat.activeBatchId &&
+    (stream.status === "streaming" || stream.status === "cancelling");
+  const cancelActiveTurn = () => {
+    if (chat.activeBatchId) cancelTurn.mutate(chat.activeBatchId);
+  };
 
   useEffect(() => {
     try {
@@ -118,10 +125,6 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
             activeBatchId={chat.activeBatchId}
             onRetry={chat.retry}
             retrying={chat.sending}
-            cancelling={cancelTurn.isPending}
-            onCancel={() => {
-              if (chat.activeBatchId) cancelTurn.mutate(chat.activeBatchId);
-            }}
             userId={userId}
             ownAgentIds={new Set([agentId])}
             agentId={agentId}
@@ -131,21 +134,14 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
         )}
       </div>
 
-      <div className="space-y-2 border-t px-3 pt-3">
-        <QuickActions
-          disabled={chat.sending}
-          onPick={(text) => {
-            setDraft(text);
-            textareaRef.current?.focus();
-          }}
-        />
-      </div>
-
       <InputBar
         ref={textareaRef}
         value={draft}
         onValueChange={setDraft}
         sending={chat.sending || upload.isPending}
+        running={turnRunning}
+        cancelling={cancelTurn.isPending}
+        onCancel={cancelActiveTurn}
         disabled={me.data?.status !== "active"}
         attachments={pendingFiles}
         uploading={upload.isPending}

@@ -19,9 +19,6 @@ export interface AgentChatProps {
   activeBatchId: string | null;
   onRetry: (clientMessageId: string) => void;
   retrying?: boolean;
-  /** 用户中断当前轮 */
-  onCancel?: () => void;
-  cancelling?: boolean;
   /** 当前用户 id：单聊里自己发的消息可撤 */
   userId?: number | null;
   /** 本会话 agent id：owner 可撤自己名下 agent 的消息；附件下载也按它取（群聊为 null） */
@@ -40,8 +37,6 @@ export function AgentChat({
   activeBatchId,
   onRetry,
   retrying = false,
-  onCancel,
-  cancelling = false,
   userId,
   ownAgentIds,
   agentId = null,
@@ -138,11 +133,7 @@ export function AgentChat({
         <TurnFailureRow stream={activeStream} />
       ) : null}
       {showStream && activeStream ? (
-        <StreamingBubble
-          stream={activeStream}
-          onCancel={onCancel}
-          cancelling={cancelling}
-        />
+        <StreamingBubble stream={activeStream} />
       ) : null}
       <div ref={bottomRef} />
     </div>

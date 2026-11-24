@@ -1,14 +1,9 @@
 import { forwardRef, useRef, useState } from "react";
-import { Info, Loader2, Paperclip, Send } from "lucide-react";
+import { Loader2, Paperclip, Send, Square } from "lucide-react";
 
 import { PendingAttachmentList } from "@/components/chat/attachments";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import type { UploadedAttachment } from "@/lib/room-types";
 
 const MAX_CHARS = 4000;
@@ -39,6 +34,11 @@ export const InputBar = forwardRef<
     onSend: (text: string, attachments: UploadedAttachment[]) => void;
     sending?: boolean;
     disabled?: boolean;
+    /** agent 正在跑这一轮：发送键切换成「中断」，同时禁止再发一条 */
+    running?: boolean;
+    /** 中断请求已发出、等 listener 收尾 */
+    cancelling?: boolean;
+    onCancel?: () => void;
     value?: string;
     onValueChange?: (text: string) => void;
     attachments?: UploadedAttachment[];
@@ -52,6 +52,9 @@ export const InputBar = forwardRef<
     onSend,
     sending = false,
     disabled = false,
+    running = false,
+    cancelling = false,
+    onCancel,
     value,
     onValueChange,
     attachments = [],
@@ -75,7 +78,8 @@ export const InputBar = forwardRef<
 
   const submit = () => {
     const trimmed = text.trim();
-    if ((!trimmed && attachments.length === 0) || sending || disabled) return;
+    if ((!trimmed && attachments.length === 0) || sending || running || disabled)
+      return;
     onSend(trimmed, attachments);
     setText("");
   };
@@ -173,27 +177,24 @@ export const InputBar = forwardRef<
           type="button"
           size="icon"
           className="size-[52px] shrink-0"
-          disabled={sending || disabled || !canSend}
-          onClick={submit}
-          aria-label="发送"
+          disabled={running ? cancelling : sending || disabled || !canSend}
+          onClick={running ? onCancel : submit}
+          aria-label={running ? "中断" : "发送"}
         >
-          {sending ? (
+          {running ? (
+            cancelling ? (
+              <Loader2 className="size-4 animate-spin" />
+            ) : (
+              <Square className="size-4 fill-current" />
+            )
+          ) : sending ? (
             <Loader2 className="size-4 animate-spin" />
           ) : (
             <Send className="size-4" />
           )}
         </Button>
       </div>
-      <div className="mt-1 flex items-center justify-between text-[11px] text-muted-foreground">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="flex cursor-help items-center gap-1">
-              <Info className="size-3" />
-              下单权限
-            </span>
-          </TooltipTrigger>
-          <TooltipContent>平台事件唤醒时不可下单</TooltipContent>
-        </Tooltip>
+      <div className="mt-1 flex items-center justify-end text-[11px] text-muted-foreground">
         <span>
           {text.length}/{MAX_CHARS}
         </span>

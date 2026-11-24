@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Bot,
+  ChevronDown,
+  ChevronRight,
   Loader2,
   RotateCcw,
-  Square,
   Trash2,
   User,
 } from "lucide-react";
@@ -45,6 +46,72 @@ function Avatar({ role }: { role: MessageRole }) {
     >
       {isUser ? <User className="size-4" /> : <Bot className="size-4" />}
     </span>
+  );
+}
+
+interface EventJsonSummary {
+  /** 一行摘要：`hook_started · SessionStart:resume` / `system:init` */
+  label: string;
+  /** 原始 JSON 全文（展开后展示） */
+  raw: string;
+}
+
+/**
+ * 识别 `{"type":"system","subtype":"hook_started",...}` 这类 CLI 事件行。
+ *
+ * raw 解析器会把整行事件原样塞进消息正文，直接 Markdown 渲染会撑破气泡；
+ * 只认带 `type` 且是 system / hook / 带 subtype 的事件，普通 JSON 回复照常渲染。
+ */
+function parseEventJson(content: string): EventJsonSummary | null {
+  const text = content.trim();
+  if (!text.startsWith("{") || !text.endsWith("}")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  const type = typeof record.type === "string" ? record.type : null;
+  const subtype = typeof record.subtype === "string" ? record.subtype : null;
+  const hookName =
+    typeof record.hook_name === "string" ? record.hook_name : null;
+  if (!type || (type !== "system" && !subtype && !hookName)) return null;
+  const label = hookName
+    ? `${subtype ?? type} · ${hookName}`
+    : subtype
+      ? `${type}:${subtype}`
+      : type;
+  return { label, raw: text };
+}
+
+/** 事件 JSON 默认折叠成一行摘要：点开看全文，再点收起（高度封顶，不撑长对话）。 */
+function EventJsonContent({ event }: { event: EventJsonSummary }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="min-w-0 max-w-full">
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="h-6 max-w-full justify-start gap-1 px-1.5 text-[11px] font-normal"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {open ? (
+          <ChevronDown className="size-3 shrink-0" />
+        ) : (
+          <ChevronRight className="size-3 shrink-0" />
+        )}
+        <span className="truncate">{event.label}</span>
+      </Button>
+      {open ? (
+        <pre className="mt-1 max-h-32 max-w-full overflow-auto rounded-md bg-muted/60 p-2 text-[11px] whitespace-pre-wrap break-all">
+          {event.raw}
+        </pre>
+      ) : null}
+    </div>
   );
 }
 
@@ -89,11 +156,18 @@ export function MessageBubble({
   onRetry,
 }: MessageBubbleProps) {
   if (role === "system") {
+    const event = parseEventJson(content);
     return (
       <div className="flex justify-center">
-        <div className="flex max-w-[90%] items-start gap-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+        <div className="flex min-w-0 max-w-[90%] items-start gap-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <span className="break-words whitespace-pre-wrap">{content}</span>
+          {event ? (
+            <EventJsonContent event={event} />
+          ) : (
+            <span className="min-w-0 break-all whitespace-pre-wrap">
+              {content}
+            </span>
+          )}
         </div>
       </div>
     );
@@ -107,6 +181,8 @@ export function MessageBubble({
   const files = recalled ? [] : (attachments ?? []);
   // 只发了附件：正文是占位符，不渲染空气泡
   const showText = !(isUser && content.trim() === "[附件]" && files.length > 0);
+  // CLI 原始事件 JSON：折叠成一行摘要，别把整段 JSON 铺开
+  const event = !isUser && !recalled ? parseEventJson(content) : null;
   return (
     <div
       className={cn(
@@ -118,7 +194,7 @@ export function MessageBubble({
       <Avatar role={role} />
       <div
         className={cn(
-          "flex max-w-[85%] flex-col gap-1 sm:max-w-[75%]",
+          "flex min-w-0 max-w-[85%] flex-col gap-1 sm:max-w-[75%]",
           isUser ? "items-end" : "items-start"
         )}
       >
@@ -149,6 +225,8 @@ export function MessageBubble({
               >
                 {content}
               </CollapsibleContent>
+            ) : event ? (
+              <EventJsonContent event={event} />
             ) : (
               <CollapsibleContent fadeClassName="from-card">
                 <Markdown className="markdown">{content}</Markdown>
@@ -206,9 +284,8 @@ export function MessageBubble({
   );
 }
 
-/** 静默多久算「卡住」：先提示，再建议中断（避免无限等待） */
-const STALL_WARN_SECONDS = 30;
-const STALL_ALERT_SECONDS = 90;
+/** 无新输出多久才提示「可能卡住」：120 秒内只显示「思考中…」+ 一个计时 */
+const STALL_HINT_MS = 120_000;
 
 function formatElapsed(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;
@@ -219,17 +296,10 @@ function formatElapsed(seconds: number): string {
 
 export interface StreamingBubbleProps {
   stream: TurnStreamState;
-  /** 用户中断：写 cancel 事件，listener 会杀 CLI */
-  onCancel?: () => void;
-  cancelling?: boolean;
 }
 
 /** 正在输出中的 agent 气泡（事件流 delta 拼接，还没有服务端消息 id）。 */
-export function StreamingBubble({
-  stream,
-  onCancel,
-  cancelling = false,
-}: StreamingBubbleProps) {
+export function StreamingBubble({ stream }: StreamingBubbleProps) {
   const hasText = stream.text.trim().length > 0;
   const { thinking, cards } = splitBlocks(stream.blocks);
   const failed = stream.status === "error";
@@ -247,10 +317,10 @@ export function StreamingBubble({
   const elapsed = stream.startedAt
     ? Math.max(0, Math.round((now - stream.startedAt) / 1000))
     : 0;
-  const idle = stream.lastEventAt
-    ? Math.max(0, Math.round((now - stream.lastEventAt) / 1000))
+  const idleMs = stream.lastEventAt
+    ? Math.max(0, now - stream.lastEventAt)
     : 0;
-  const stalled = running && idle >= STALL_WARN_SECONDS;
+  const stalled = running && idleMs >= STALL_HINT_MS;
   const phase =
     stream.status === "cancelling"
       ? "正在中断…"
@@ -261,7 +331,7 @@ export function StreamingBubble({
   return (
     <div className="flex gap-2">
       <Avatar role="agent" />
-      <div className="flex max-w-[85%] flex-col gap-1 sm:max-w-[75%]">
+      <div className="flex min-w-0 max-w-[85%] flex-col gap-1 sm:max-w-[75%]">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <span>{ROLE_LABEL.agent}</span>
           {running ? (
@@ -279,18 +349,9 @@ export function StreamingBubble({
             <span className="tabular-nums">已等待 {formatElapsed(elapsed)}</span>
           ) : null}
           {stalled ? (
-            <span
-              className={cn(
-                "flex items-center gap-1",
-                idle >= STALL_ALERT_SECONDS
-                  ? "text-destructive"
-                  : "text-amber-600"
-              )}
-            >
+            <span className="flex items-center gap-1 text-destructive">
               <AlertTriangle className="size-3" />
-              {idle >= STALL_ALERT_SECONDS
-                ? `${formatElapsed(idle)} 无新输出，可能卡住`
-                : `${formatElapsed(idle)} 无新输出`}
+              无新输出，可能卡住
             </span>
           ) : null}
           {failed ? (
@@ -332,21 +393,6 @@ export function StreamingBubble({
           )}
         </div>
         <BlockCards blocks={cards} />
-        {running && onCancel ? (
-          <div className="flex items-center justify-end">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-6 gap-1 px-2 text-[11px]"
-              disabled={stream.cancelRequested || cancelling}
-              onClick={onCancel}
-            >
-              <Square className="size-3 fill-current" />
-              {stream.cancelRequested ? "正在中断" : "中断"}
-            </Button>
-          </div>
-        ) : null}
       </div>
     </div>
   );
