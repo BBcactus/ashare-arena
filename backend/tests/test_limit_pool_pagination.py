@@ -63,6 +63,7 @@ async def _get(client: Any, **params: Any) -> dict[str, Any]:
     return fact
 
 
+@pytest.mark.env_data
 async def test_default_request_reports_true_total(api_client: Any) -> None:
     """不传参数：默认页就应当覆盖单日常态全量，并给出真实 total 与 truncated。"""
     fact = await _get(api_client)

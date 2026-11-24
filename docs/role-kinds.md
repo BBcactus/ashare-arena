@@ -155,8 +155,12 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
 
 ## 九、已知限制 / 留给 S3
 
-- `run_profile` / `budget` / `output_contract` 只是**数据**，listener 还不会按它跑；
-  S3 要做的是「读档案 → 定超时/唤醒上限/续跑 → 按 output_contract 收集交付物」。
+- **S3 已落地（item 111 切片 3）**：`run_timeout_seconds` / `resume_limit` / `checkpoint_required`
+  经 `/wakes/claim` 回执下发到 listener（交易档 900s、研究 3600s、复盘 7200s；下发值夹在平台
+  `agent_wake` 分档内），超时记 `partial` + 断点 + 最多续跑 1 次，心跳带 `run_tokens` 写
+  `run_record.token_live`。见 [agent-listener](agent-listener.md) §7.1.4。
+- **仍未接线**：`max_wakes_per_day`（发给/频率仍走订阅 budget）、`max_run_tokens`（单 run 硬闸仍读订阅
+  `budget_max_run_tokens`）、`model`（CLI 模型覆盖）。`output_contract` 仍只进 prompt，未做交付物校验。
 - 前端只加了新字段（`/strategy/roles` 响应加而不减），没有做按 kind 分组的 UI 与「禁交易」徽标。
 - `/agent/me` 新增 `role_kind / trading_enabled / capabilities / budget / run_profile / output_contract`
   六个字段，listener 需要升级到带分支的版本才会用它们；旧 listener 照旧按交易 agent 说话，

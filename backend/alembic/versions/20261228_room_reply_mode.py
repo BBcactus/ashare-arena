@@ -14,7 +14,7 @@
 免 @ 必须由房间显式开启。
 
 Revision ID: 20261228_room_reply_mode
-Revises: 20261227_role_kind
+Revises: 20261228_run_token_live
 Create Date: 2026-11-24 19:40:00.000000
 """
 
@@ -25,7 +25,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "20261228_room_reply_mode"
-down_revision: str | None = "20261227_role_kind"
+down_revision: str | None = "20261228_run_token_live"
 branch_labels = None
 depends_on = None
 

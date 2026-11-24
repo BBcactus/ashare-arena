@@ -398,6 +398,7 @@ def _ratio_violations(value: Any, path: str, exempt: dict[str, str]) -> list[str
 
 
 @pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.env_data
 async def test_ratio_fields_stay_within_unit_range(api_client: Any) -> None:
     problems: list[str] = []
     checked = 0

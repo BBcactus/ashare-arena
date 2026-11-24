@@ -182,11 +182,39 @@ sequenceDiagram
 （`StreamParser.observed`，不是等 `result` 结算后的 `token_usage`），超过就 `_kill_tree` 杀进程树，
 返回 `RunResult(token_cutoff=True)`。listener 于是：
 
-- `wake.done` 的 outcome 记 `blocked`（不是正常 `acted/noop`，后台能看出这轮是被掐的）；
+- `wake.done` 的 outcome 记 `blocked`（不是正常 `acted/noop`，后台能看出这轮是被掐的；**超时**则记 `partial`，见 §7.1.4）；
 - **照实上报掐断前已经烧掉的量**，`usage_source` 前缀 `cutoff:`；
 - 不再因「会话续用失败」重跑一遍（预算判定不是会话过期）。
 
 上限从 `/wakes/claim` 回执的 `token_budget` 字段取（服务端 `budget_max_run_tokens`，默认 200 万）。
+
+### 7.1.4 单 run 超时档位与断点续跑（item 111 / S3）
+
+**档位由平台按角色下发，执行端不自己拍**。`/wakes/claim` 回执除 `token_budget` 外还带三项，
+全部来自该 agent 角色的 `run_profile`（口径见 [role-kinds](role-kinds.md) §六）：
+
+| 回执字段 | 含义 | 交易档默认 | 研究 / 复盘档 |
+|---|---|---|---|
+| `run_timeout_seconds` | 单次 CLI 墙钟上限 | 900 | 3600 / 7200 |
+| `resume_limit` | 超时后允许续跑几次（平台夹到 ≤1） | 0 | 1 |
+| `checkpoint_required` | 是否要求落断点 | false | 复盘 true |
+
+规则：
+- 交易类角色的 900s 不变——没有角色、没配 `run_profile`、老服务端不回这三个字段时，
+  listener 回落自己的 `--run-timeout`（默认 900s）且不续跑。
+- 下发值不会超过平台 `agent_wake` 分档（默认 6h）：超了就按上限下发并 warning，
+  否则平台先判 timeout 再重投，续跑与重投撞在一起。
+- **超时 = `partial`**：记断点（`runs/<session>/checkpoint.json`：会话号 / 已用 token /
+  已续次数 / 已产出尾巴）→ 带 CLI 会话号（`--resume`）续跑 **最多 1 次**，输出接在已流出的内容后面。
+  续跑把活干完 → `acted`（摘要里注明续跑过）；仍超时 → `partial`，断点留盘，同一 session 重投时
+  按断点里的 `resumes` 继续封顶，**不会无限续**。
+- **cancel 优先**：用户中断（`cancelled`）不续跑、不留断点，即时生效。
+- **对话轮不适用**：`human:*` 来源仍按 240s 跑（owner 在等回话），超时记 `blocked`、不续跑、不留断点。
+
+**装到本机要做什么**：换新版运行包（`-Action update` / `sh -s -- --action update`）即可；
+`run_timeout_seconds` 走平台下发，**改角色档位不用重装**。安装脚本另透出 `-RunTimeout` /
+`--run-timeout`（默认 900，落 `run.cmd`/`run.sh` 与 `install.json`，`update` 不传时沿用旧值），
+只在老平台 / 离线排查时作为兜底。
 agent 日 / 房间日两级上限不在 listener 侧判——它们要按「今天这个 agent / 这个房间累计了多少」算，
 listener 不知道别人的账，判在服务端认领时（口径与理由见 [cost-budget](cost-budget.md) §3）。
 
@@ -201,7 +229,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 
 - **存活判定代关**：listener 每 30s 心跳时带上本机在跑的 `run_id`（`active_runs`），平台给这些 run 打 `last_heartbeat_at`。**90 秒**（30s × 3 次）没被报活 → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。上限按任务类型分档（agent 会话 6 小时 / 模型调用 1 小时 / 采集 30 分钟，认不出的落默认档），只防「listener 活着但一直不报这个 run」。
 - **断连恢复**：Listener 崩溃/重启后，从事件流断点续传，未完成 session 标记 `crashed` 或由平台代关。
-- **产出回收**：run 结束必须有 outcome（`acted/noop/blocked`），没产出物记 `idle`，连续 3 次 idle 降频。
+- **产出回收**：run 结束必须有 outcome（`acted/noop/blocked/partial`；`partial` = 跑到档位上限被中止、断点已存），没产出物记 `idle`，连续 3 次 idle 降频。
 
 ## 9. 与调度器的关系（决策端 vs 执行端）
 
@@ -230,7 +258,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 
 | 文件 | 职责 |
 |---|---|
-| `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{apikey 哈希}.lock`，与启动目录无关**（锁跟着 `--workdir` 走的话，换个目录启动的两个 listener 不互斥，同一 agent 会被双跑） |
+| `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{agent-<id>}.lock`，与启动目录、apikey 都无关**（跟着 `--workdir` 走会挡不住换目录双跑；跟着 apikey 指纹走会挡不住重装换 key 双跑，见 §13.6 坑 4）。`agent_id` 未知时先解析身份再抢锁 |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
 | `prompt.py` | 四段 prompt（你是谁 / 什么情况 / 有什么工具 / 上次留了什么）+ owner 持久指令 + 收尾规则；`access=held` 时第 2、3 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」 |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
@@ -270,9 +298,12 @@ payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`）
 
 - listener 启动即打一次、之后每 **30 秒** `POST /api/v1/agent/heartbeat`（`ARENA_API_KEY` 或用户 JWT 身份），
   服务端把 `bridge_channel(kind="listener")` 的 `last_seen_at` 更新、`status="connected"`。
-- 心跳 body 带 `active_runs`（本机正在跑的 `run_record.id` 列表，v0.4.0 起）：服务端在同一次事务里给这些
+- 心跳 body 带 `active_runs`（本机正在跑的 `run_record.id` 列表，v0.4.0 起）与 `run_tokens`
+  （`{run_id: 累计 token}`，item 111 / S3 起）：服务端在同一次事务里给这些
   run 打 `last_heartbeat_at`，reaper 据此判活（`agent-bridge.md` §5）。响应带 `touched_runs`——与报上来的
   条数不等说明客户端状态漂移（run 已收尾或不存在）。`--once` 模式不传 `active_runs` 也能打。
+  `run_tokens` 写进 `run_record.token_live`（只增不减、只作进度展示，**不参与预算**——预算读
+  `token_billed`，进度列若也计入会让「跑到一半」提前触发日档）。
 - 前端读的是**观测值**：`GET /api/v1/my/agents` 每项带 `online` 与 `last_seen_at`，
   判定 TTL = **90 秒**（心跳 30s × 3）；离线不是故障，只是没人来领唤醒。
 - 心跳失败静默重试，不打断唤醒主循环；`--once` 模式也会打一次，便于本地自检。
@@ -347,8 +378,9 @@ key 在 `~/.arena-runs/agent-<id>/api-key`（见 13.3），会话记录落在 `~
 
 写入启动器 → 触发一次 → 每 2s 探三条**事实**，任一成立即算连上：
 
-1. 单实例锁被持有：`~/.arena-runs/listener-<apikey 哈希>.lock`，锁标识必须与
-   `ListenerConfig.lock_path` **逐字同算法**（优先 `sha256(apikey)[:12]`，见 §13.6 的坑）；
+1. 单实例锁被持有：`~/.arena-runs/listener-<agent 身份>.lock`（`agent-<id>`，见 §13.6 的坑 4），
+   锁标识必须与 `ListenerConfig.lock_identifier()` **逐字同算法**；升级过渡期还要看旧指纹锁
+   `listener-<sha256(apikey)[:12]>.lock`（`lock_paths()`）；
 2. 平台侧在线：`GET /api/v1/listener/status`（带该 agent 的 apikey）返回 `online: true`，
    且 `last_seen_at` 晚于本次安装开始时刻（安装前旧实例的心跳不能算这次成功）；
 3. 日志侧心跳：`listener.log` 中**安装开始之后新追加**的部分出现 `agent/heartbeat` + `200`。
@@ -380,8 +412,32 @@ python 也可能在 kill 之后才起来。所以回滚必须「杀 → 轮询�
 
 **坑 3：锁名两处拼法不一致**（item 135）。安装器原来优先用 `agent-<id>` 当锁标识，而 listener 用的是
 `sha256(apikey)[:12]`（按 apikey 分文件，才不会挡住同机多 agent），于是安装器永远探不到 listener 拿的
-那把锁，60s 后照样误判失败。现在 `InstallSpec.lock_identifier()` 与 `ListenerConfig.lock_path` 同算法，
-单测 `test_installer_lock_path_matches_listener_algorithm` 守着这条契约。
+那把锁，60s 后照样误判失败。现在 `InstallSpec.lock_identifier()` 与 `ListenerConfig.lock_identifier()`
+同算法，单测 `test_installer_lock_path_matches_listener_algorithm` 守着这条契约。
+
+**坑 4：锁标识不能取 apikey 指纹——重装会补发新 key**（item 183）。锁的语义是「一个 agent 只能有一个
+listener」，那键就该是 **agent 身份**（`listener-agent-<id>.lock`）；按 apikey 指纹分文件时，重装补发
+新 key 后旧进程握旧指纹锁、新进程握新指纹锁，两把锁互不相干，于是**新旧两个 listener 同时轮询同一个
+agent**。旧版抢到唤醒后按老代码收尾（压根没有 usage 字段），服务端只能记 `token_measured=false` +
+`usage_source='unmeasured'` + 估算入账（`DEFAULT_UNMEASURED_RUN_TOKENS`），账没错但完全看不出「跑的是
+旧进程」——只能靠翻机器进程表才查得出来，而且它的 `stdout.log` 会被后一个进程覆盖，原始用量永久丢失。
+
+修法三条，缺一不可：
+
+1. `ListenerConfig.lock_identifier` 优先 `agent-<id>`（`agent_id` 为 0 时才退回 apikey 指纹）；
+2. `ListenerConfig.lock_paths` / `InstallSpec.lock_paths()` **同时抢旧指纹锁**（`legacy_lock_path`）——
+   0.5.0 及更早的残留进程只认它，抢不到就退出并提示先停旧进程。旧进程清干净后这条过渡逻辑连同
+   `legacy_lock_path` 一起删；
+3. 服务端认领时留痕，两条：①`POST /api/v1/wakes/claim` 调 `presence.note_claim_listener()`——
+   按 `x-arena-listener`（默认 `pid<pid>`）在 5 分钟窗口内统计「同一个 agent 有几个 listener 进程
+   在认领」，多于一个就 `logger.warning("同一 agent 有多个 listener 在认领 …")`。这是**唯一不依赖
+   锁**的检测手段（不同 apikey 的两个进程各握各的锁，互相看不见），进程内内存即可，不做准入判断；
+   ②`presence.listener_capability_gap()` 比对心跳自报的 `listener_version` / `capabilities` 与
+   `app.agent.listener.__version__` / `CAPABILITIES`，落后就 `logger.warning("listener 能力落后 …")`。
+
+单测：`test_listener_lock_is_keyed_by_agent_not_api_key`、`test_installer_lock_identifier_ignores_api_key_rotation`、
+`test_lock_held_treats_legacy_lock_as_running`、`test_listener_capability_gap_reports_missing_token_usage`、
+`test_note_claim_listener_reports_dual_runners`。
 
 卸载/重装都会在 `/End` 之后按 **`--workdir`** 精确清理进程（`Get-CimInstance` 筛
 `python.exe` + `CommandLine -like '*app.agent.listener*' + '*<workdir>*'` → `taskkill /F /T`；POSIX 用
@@ -425,6 +481,17 @@ macOS / Linux：
 
 ```bash
 curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <apikey> --cli claude --agent-id <agent_id>
+```
+
+单 run 兜底超时可选传（默认 900s = 交易档；**正常以平台按角色下发的 `run_timeout_seconds` 为准**，
+改角色档位不用重装）：
+
+```powershell
+.\install-listener.ps1 -ApiKey <apikey> -Cli claude -AgentId <agent_id> -RunTimeout 3600
+```
+
+```bash
+curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <apikey> --cli claude --agent-id <agent_id> --run-timeout 3600
 ```
 
 没有 `--agent-id` 时脚本会先用 key 调 `/api/v1/agent/me` 问出归属；问不到就**拒绝安装**并要求显式给，

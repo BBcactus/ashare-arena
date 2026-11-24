@@ -4,7 +4,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -304,14 +304,22 @@ class EventStorePort(Protocol):
 
 
 class RunHeartbeatPort(Protocol):
-    """把 listener 报活的 run 打上时间戳。"""
+    """把 listener 报活的 run 打上时间戳（顺带落进行中的 token 进度）。"""
 
     async def touch_runs(
-        self, *, agent_id: int, run_ids: Sequence[int], now: datetime
+        self,
+        *,
+        agent_id: int,
+        run_ids: Sequence[int],
+        now: datetime,
+        tokens: Mapping[int, int] | None = None,
     ) -> int:
         """返回**实际更新到的行数**。
 
         与 `run_ids` 不等说明 listener 报了个不存在的 run（或已收尾），
         属于客户端状态漂移，值得在自检里提一句。
+
+        `tokens` 是 `{run_id: 本轮累计 token}`（item 111 / S3）：**只写进度列
+        `token_live`**，不碰账目列。老 listener 不带它，行为与以前一致。
         """
         ...

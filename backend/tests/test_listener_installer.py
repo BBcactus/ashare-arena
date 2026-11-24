@@ -10,11 +10,12 @@ import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from app.agent.listener import installer
-from app.agent.listener.daemon import ListenerConfig
+from app.agent.listener.daemon import FileLock, ListenerConfig
 from app.agent.listener.installer import Check, InstallSpec
 from app.agent.listener.win_console import EXIT_NOT_FOUND, decode_console, run_win
 from app.shared.kernel.agent_naming import (
@@ -373,6 +374,33 @@ def test_installer_lock_path_matches_listener_algorithm() -> None:
     spec = InstallSpec(agent_id=3, api_key="zt_abc")
     config = ListenerConfig(base_url="http://127.0.0.1:8700", api_key="zt_abc", agent_id=3)
     assert spec.lock_path == config.lock_path
+
+
+def test_installer_lock_identifier_ignores_api_key_rotation() -> None:
+    """item 183：重装补发新 key 也要撞同一把身份锁，否则装完两个 listener 一起轮询。"""
+    before = InstallSpec(agent_id=3, api_key="k-old")
+    after = InstallSpec(agent_id=3, api_key="k-new")
+
+    assert before.lock_identifier() == after.lock_identifier() == "agent-3"
+    assert before.lock_path == after.lock_path
+    # 身份锁 + 旧指纹锁：只看身份锁会漏掉 0.5.0 及更早的残留进程
+    assert len(after.lock_paths()) == 2
+    assert before.lock_paths()[0] == before.lock_path
+
+
+def test_lock_held_treats_legacy_lock_as_running(tmp_path: Path) -> None:
+    """旧版 listener 只握 apikey 指纹锁——看不见它就会再装一个（item 183）。"""
+    identity = tmp_path / "listener-agent-3.lock"
+    legacy = tmp_path / "listener-8bcd1f59a7fc.lock"
+    spec = SimpleNamespace(lock_paths=lambda: (identity, legacy))
+
+    assert installer.lock_held(spec) is False
+    holder = FileLock(legacy)
+    assert holder.acquire()
+    try:
+        assert installer.lock_held(spec) is True
+    finally:
+        holder.release()
 
 
 def test_wait_connected_succeeds_on_backend_heartbeat_even_with_empty_output(

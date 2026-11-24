@@ -34,7 +34,7 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 | 7 | listener 起 CLI | `backend/app/agent/listener/daemon.py:301` `_drain`；`runner.py:268` `run_cli_streaming` | 单实例、串行；SSE 只是通知，**不认领**（`PeekWakes`） |
 | 8 | prompt 拼装 | `backend/app/agent/listener/prompt.py:187` `build_prompt` | 详见 §4 |
 | 9 | CLI 干活 | `backend/app/agent/api/mcp_server.py` | 统一返回 `{fact, gap, evidence, as_of}` |
-| 10 | 收尾 | `routes.py:356` `POST /agent/wake/done` → `CompleteWake`（`wake.py:103`） | `outcome=acted\|noop\|blocked`；`run_record.state=ok` + `wake_queue.status=done` |
+| 10 | 收尾 | `routes.py:356` `POST /agent/wake/done` → `CompleteWake`（`wake.py:103`） | `outcome=acted\|noop\|blocked\|partial`；`run_record.state=ok` + `wake_queue.status=done` |
 | 11 | 失败 / 超时 | `wake.py:152` `FailWake`、`wake.py:172` `ReapTimeouts`、`wake.py:226` `ReapStaleClaims` | 退避 5s/30s/120s，4 次后 `dead`；心跳 90s 无更新 / **该任务类型的分档上限**收尸（§1.5） |
 
 > 说明：`agent.wake_done` 虽然登记在事件目录里，但当前**没有发布点**——收尾走的是
@@ -97,8 +97,8 @@ flowchart TD
   `human:` / `owner` / `chat:` 前缀 → `full`；其余（`rule` / `scheduler` / `market` / `risk` / `trading` / `agent:*`）→ `held`。
   `held` 不是 prompt 里的一句劝告：连续竞价内可限量自主下单（受 mandate +
   `agent.max_held_orders_per_day`），集合竞价与非交易时段 `order_place` 会在风控前置被拒。
-- **心跳**：listener 每 30s `POST /listener/heartbeat` 上报 `active_runs`，服务端只刷新这些 run 的
-  `last_heartbeat_at`。CLI 退出了但回调丢了（`active_runs` 里没有该 run）也会在 90s 后被收。
+- **心跳**：listener 每 30s `POST /listener/heartbeat` 上报 `active_runs` + `run_tokens`，服务端只刷新这些 run 的
+  `last_heartbeat_at` 与进度列 `token_live`（认领回执下发的角色档位见 [agent-listener](agent-listener.md) §7.1.4）。CLI 退出了但回调丢了（`active_runs` 里没有该 run）也会在 90s 后被收。
 
 ### 1.4 失败与收尸（两条分支都要看）
 
@@ -252,7 +252,7 @@ flowchart LR
 
 | 会话 | 标识 | 表 / 关键列 | 谁开 | 谁读 | 状态取值 | 清理 |
 |---|---|---|---|---|---|---|
-| **唤醒会话** | `wake:<id>`（`session_of`，`wake.py:39`） | `wake_queue`：`id/agent_id/event_id/priority/status/attempts/run_after/claimed_at/created_at`；`run_record`：`id/agent_id/session_id/state/outcome/token_used/origin/access/started_at/last_heartbeat_at/ended_at` | 平台 `enqueue_wake` 入队 | prompt 第二段的「会话号」；`wake_done` 用它回填；`/me/agents/:id` 历史页读 `run_record` | `wake_queue.status`：`queued/claimed/running/done/dead/coalesced`；`run_record.state`：`running/ok/failed/timeout`；`outcome`：`acted/noop/blocked` | `ReapOrphanWakes` 清 agent 行不存在的；`ReapStaleClaims` 回收超租约的；**没有按时间 TTL**，done/dead 行保留 |
+| **唤醒会话** | `wake:<id>`（`session_of`，`wake.py:39`） | `wake_queue`：`id/agent_id/event_id/priority/status/attempts/run_after/claimed_at/created_at`；`run_record`：`id/agent_id/session_id/state/outcome/token_used/token_live/origin/access/started_at/last_heartbeat_at/ended_at` | 平台 `enqueue_wake` 入队 | prompt 第二段的「会话号」；`wake_done` 用它回填；`/me/agents/:id` 历史页读 `run_record` | `wake_queue.status`：`queued/claimed/running/done/dead/coalesced`；`run_record.state`：`running/ok/failed/timeout`；`outcome`：`acted/noop/blocked/partial` | `ReapOrphanWakes` 清 agent 行不存在的；`ReapStaleClaims` 回收超租约的；**没有按时间 TTL**，done/dead 行保留 |
 | **对话（DM）** | `(principal_id, agent_id)` | `chat_message`：`id/agent_id/role/content/trace_id/batch_id/client_message_id/meta/created_at`；`chat_dm_read`：`principal_id/agent_id/last_read_id/updated_at` | 用户与 agent 私聊，用户消息落 `role=user`，agent 回合落 `role=agent` | `/chat` 左侧会话列表；未读红点按 `chat_dm_read.last_read_id` 算 | `chat_message.role`：`user/agent/system`；`chat_dm_read` 无记录 = 从未读 | append-only，无 TTL；用户注销时 `user_purge` 连附件、消息、会话一起删 |
 | **群聊** | `chat_room.id` | `chat_room`：`id/owner_user_id/name/kind/last_message_at/last_message_preview/owner_last_read_seq/archived_at/created_at`；`chat_room_member`：`room_id/agent_id/role/joined_at`；`chat_room_message`：`id/room_id/sender_type/sender_id/content/reply_to_id/mentions/recalled_at/meta/created_at` | 用户建群（`kind=group`），把 agent 拉进 `chat_room_member` | `/chat` 群聊；未读角标按 `owner_last_read_seq` 算 | 房间：`archived_at` 非空 = 已归档；消息：`recalled_at` 非空 = 已撤回（内容保留）；`sender_type=user/agent/system` | 归档是软删（`archived_at`），消息不物理删；用户注销时按房间清理 |
 | **agent 内部对话** | `agent_conversation.id` | `agent_conversation`：`id/agent_id/title/last_sequence/cli_sessions/created_at/updated_at`；`agent_conversation_events`：`id/conversation_id/batch_id/sequence/kind/payload/source_event_id/created_at` | agent 自己（listener 每轮把 CLI 流写进来） | listener 用 `cli_sessions[cli_name]` 做 `--resume`；`/chat` DM 的流式气泡经 turn 通道读 `agent_conversation_events` | `kind`：`delta/progress/done/error/reset`；`source_event_id` 唯一防重放 | `agent_conversation_events` 随 `agent_conversation` 级联删除；用户注销时清 |

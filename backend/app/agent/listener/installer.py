@@ -124,24 +124,47 @@ class InstallSpec:
         return self.resolved_workdir / "api-key"
 
     def lock_identifier(self) -> str:
-        """**必须与 `ListenerConfig.lock_path` 逐字同算法**——安装器靠它判断「跑起来了没有」。
+        """**必须与 `ListenerConfig.lock_identifier` 逐字同算法**——安装器靠它判断「跑起来了没有」。
 
-        踩过的坑（item 135）：这里原来优先用 `agent-<id>`，而 listener 用的是
-        `sha256(apikey)[:12]`（见 `daemon.py` 的 `ListenerConfig.lock_path`：锁要按 apikey
-        分文件，按 workdir 走会挡不住同一个 agent 的双跑）。两处拼法一不一致，安装器就永远
-        看不到 listener 拿的那把锁，于是「已经连上了」被判成「未连上」并回滚掉刚装好的任务。
+        踩过的坑 1（item 135）：两处拼法一不一致，安装器就永远看不到 listener 拿的那把锁，
+        于是「已经连上了」被判成「未连上」并回滚掉刚装好的任务。
 
-        `lock_key`（install.json 里记下的那把）优先：status/uninstall 没有 apikey 时也能定位。
+        踩过的坑 2（item 183）：锁从 apikey 指纹改成 agent 身份——**重装会补发新 key**，
+        按指纹分文件时旧进程握旧锁、新进程握新锁，两个 listener 同时轮询同一个 agent，
+        旧版抢到唤醒后报不出用量，服务端只能记 `token_measured=false` + 估算。
+
+        `agent_id` 由 CLI 必填，正常情况下走第一支；`lock_key`（install.json 里记下的旧
+        指纹）只作 status/uninstall 在没有 apikey 时的兜底。
         """
+        if self.agent_id:
+            return f"agent-{self.agent_id}"
         if self.lock_key:
             return self.lock_key
         if self.api_key:
             return hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:12]
-        return f"agent-{self.agent_id}"
+        return "anonymous"
 
     @property
     def lock_path(self) -> Path:
         return Path.home() / ".arena-runs" / f"listener-{self.lock_identifier()}.lock"
+
+    def lock_paths(self) -> tuple[Path, ...]:
+        """与 `ListenerConfig.lock_paths` 同算法：身份锁 + 旧指纹锁（升级过渡期）。
+
+        只看身份锁会漏掉 0.5.0 及更早的残留进程（它们只握旧指纹锁），于是安装器以为
+        「没在跑」并启动第二个——那正是 item 183 的现场。
+        """
+        identifiers = [self.lock_identifier()]
+        if self.api_key:
+            identifiers.append(
+                hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:12]
+            )
+        if self.lock_key:
+            identifiers.append(self.lock_key)
+        unique = list(dict.fromkeys(identifiers))
+        return tuple(
+            Path.home() / ".arena-runs" / f"listener-{item}.lock" for item in unique
+        )
 
     def launch_args(self) -> list[str]:
         """传给 `python -m app.agent.listener` 的参数（两端复用，便于测试断言）。
@@ -494,12 +517,18 @@ def task_registered(spec: InstallSpec) -> bool:
 
 
 def lock_held(spec: InstallSpec) -> bool:
-    """锁被别的进程持有 = listener 真的在跑（比查进程名可靠）。"""
-    lock = FileLock(spec.lock_path)
-    if lock.acquire():
-        lock.release()
-        return False
-    return True
+    """锁被别的进程持有 = listener 真的在跑（比查进程名可靠）。
+
+    两把都看（`spec.lock_paths`）：身份锁挡得住新版，旧指纹锁挡得住 0.5.0 及更早的残留
+    进程——只看身份锁会在旧进程还活着时判「没在跑」，然后启动第二个（item 183）。
+    """
+    for path in spec.lock_paths():
+        lock = FileLock(path)
+        if lock.acquire():
+            lock.release()
+            continue
+        return True
+    return False
 
 
 def _iso_epoch(value: object) -> float | None:

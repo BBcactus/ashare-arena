@@ -21,6 +21,7 @@ PS1 = r'''<#
   status  : .\i.ps1 -Action status -AgentId 3
   update  : .\i.ps1 -Action update -AgentId 3
   uninstall: .\i.ps1 -Action uninstall -AgentId 3
+  timeout : .\i.ps1 -ApiKey zt_xxx -AgentId 3 -RunTimeout 3600   # 单 run 兜底超时（可选）
 
   apikey 落盘在 %USERPROFILE%\.arena-runs\agent-<id>\api-key，安装目录按 agent 分开。
   同一台机器接多个 agent 时必须给 -AgentId（或先设 ARENA_AGENT_ID），否则拒绝安装。
@@ -31,6 +32,10 @@ param(
     [string]$BaseUrl = "__BASE_URL__",
     [string]$Notes = "",
     [int]$AgentId = 0,
+    # 单 run 兜底超时秒数（0 = 未指定）：正常由平台按 agent 角色下发 run_timeout_seconds，
+    # 这里只是老平台 / 离线排查时的兜底。900 = 交易档位（与 listener 默认一致）；
+    # 研究 / 复盘角色由平台下发 3600–7200，改角色档位不用重装本机。
+    [int]$RunTimeout = 0,
     [ValidateSet("install", "update", "status", "uninstall")]
     [string]$Action = "install"
 )
@@ -243,7 +248,7 @@ function Write-RunScript {
         ")",
         # 每次拉起记一行版本、agent 与目录：更新完还在跑旧版/两个 agent 抢同一个 workdir，日志能直接定位
         "echo [%DATE% %TIME%] listener version %ARENA_VER% agent $AgentId dir %CD% >> `"$LogFile`"",
-        "`"$VenvPy`" run_listener.py --base-url $BaseUrl --cli $Cli --api-key-file `"$KeyFile`" --agent-id $AgentId$notesArg --workdir `"$WorkDir`" >> `"$LogFile`" 2>&1",
+        "`"$VenvPy`" run_listener.py --base-url $BaseUrl --cli $Cli --api-key-file `"$KeyFile`" --agent-id $AgentId$notesArg --run-timeout $RunTimeout --workdir `"$WorkDir`" >> `"$LogFile`" 2>&1",
         "set RC=%ERRORLEVEL%",
         "if `"%RC%`"==`"0`" goto :done",
         "if `"%RC%`==`"2`" goto :done",
@@ -275,8 +280,16 @@ function Invoke-Install([bool]$IsUpdate) {
         throw "缺少 apikey：在平台「我的 agent」里签发一个，或把它写进 $KeyFile（权限 600）"
     }
     Assert-KeyMatchesAgent
+    # 兜底档位（平台按角色下发 run_timeout_seconds 覆盖它）：落到 run.cmd，记进 install.json，
+    # 这样 -Action update 不传 -RunTimeout 时也不会把它退回 900
+    $local = Read-Install
+    if ($RunTimeout -le 0 -and $local -and $local.run_timeout) {
+        $RunTimeout = [int]$local.run_timeout
+    }
+    if ($RunTimeout -le 0) { $RunTimeout = 900 }
     Section "环境"
     Say "agent id: $AgentId"
+    Say "单 run 兜底超时: ${RunTimeout}s（平台按角色档位下发时以平台为准）"
     # 先把旧实例停掉：它占着 venv 和日志文件，会让下面的清理/重建半途失败
     Stop-Listener
     $python = Find-Python
@@ -325,6 +338,7 @@ function Invoke-Install([bool]$IsUpdate) {
         key_file     = $KeyFile
         task_name    = $TaskName
         notes        = $Notes
+        run_timeout  = $RunTimeout
         installed_at = (Get-Date).ToString("o")
     } | ConvertTo-Json | Set-Content -Path $InstallFile -Encoding utf8
 
@@ -341,6 +355,7 @@ function Show-Status {
     Say "apikey 文件: $KeyFile"
     if ($local) {
         Say "安装版本: v$($local.version)  cli=$($local.cli)  at=$($local.installed_at)"
+        if ($local.run_timeout) { Say "单 run 兜底超时: $($local.run_timeout)s（实际以平台下发档位为准）" }
     } else {
         Say "本机没有安装记录（$InstallFile）" "Yellow"
     }
@@ -404,6 +419,7 @@ SH = r'''#!/bin/sh
 #   install : curl -fsSL __BASE_URL__/api/v1/listener/install.sh | sh -s -- --api-key zt_xxx --cli claude --agent-id 3
 #   status  : sh install.sh --action status --agent-id 3
 #   update  : sh install.sh --action update --agent-id 3
+#   timeout : sh install.sh --api-key zt_xxx --agent-id 3 --run-timeout 3600   # 单 run 兜底超时（可选）
 #
 # apikey 落盘在 ~/.arena-runs/agent-<id>/api-key（0600）；安装目录、systemd 单元都带 agent id。
 # 同一台机器接多个 agent 时必须给 --agent-id（或先设 ARENA_AGENT_ID），否则拒绝安装。
@@ -415,6 +431,9 @@ CLI="claude"
 BASE_URL="__BASE_URL__"
 NOTES=""
 ACTION="install"
+# 单 run 兜底超时（0 / 空 = 未指定）：正常由平台按角色下发 run_timeout_seconds 覆盖它。
+# 900 = 交易档位；研究 / 复盘由平台下发 3600–7200，改角色档位不用重装本机。
+RUN_TIMEOUT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -423,6 +442,7 @@ while [ $# -gt 0 ]; do
     --base-url) BASE_URL="$2"; shift 2 ;;
     --notes) NOTES="$2"; shift 2 ;;
     --agent-id) AGENT_ID="$2"; shift 2 ;;
+    --run-timeout) RUN_TIMEOUT="$2"; shift 2 ;;
     --action) ACTION="$2"; shift 2 ;;
     *) echo "未知参数: $1"; exit 2 ;;
   esac
@@ -577,7 +597,7 @@ if [ ! -f "\$KEY_FILE" ]; then
   exit 77
 fi
 cd "$ROOT" || exit 1
-exec "$VENV/bin/python" run_listener.py --base-url "$BASE_URL" --cli "$CLI" --api-key-file "\$KEY_FILE" --agent-id "$AGENT_ID"$notes_arg --workdir "$WORK_DIR" >> "$LOG_FILE" 2>&1
+exec "$VENV/bin/python" run_listener.py --base-url "$BASE_URL" --cli "$CLI" --api-key-file "\$KEY_FILE" --agent-id "$AGENT_ID"$notes_arg --run-timeout "$RUN_TIMEOUT" --workdir "$WORK_DIR" >> "$LOG_FILE" 2>&1
 EOF
   chmod 700 "$RUN_SCRIPT"
 }
@@ -599,6 +619,13 @@ do_install() {
   resolve_api_key
   verify_key_matches_agent
   section "环境"; python="$(find_python)"; say "python: $python"; say "agent id: $AGENT_ID"
+  # 兜底档位：没显式给就看上次 install.json 记的值，再没有就用 900（交易档）。
+  # 平台按角色下发 run_timeout_seconds 时以平台为准，这里只影响老平台 / 离线排查。
+  if [ -z "$RUN_TIMEOUT" ] && [ -f "$INSTALL_FILE" ]; then
+    RUN_TIMEOUT=$(sed -n 's/.*"run_timeout"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$INSTALL_FILE" | head -1)
+  fi
+  RUN_TIMEOUT="${RUN_TIMEOUT:-900}"
+  say "单 run 兜底超时: ${RUN_TIMEOUT}s"
   section "运行包"; install_package "$(remote_version)"
   section "依赖"; ensure_venv "$python"
   section "自启"
@@ -630,8 +657,8 @@ EOF
   section "验证"
   if wait_online; then
     say "已连上服务端（agent $AGENT_ID）"
-    printf '{"version":"%s","cli":"%s","base_url":"%s","agent_id":%s,"workdir":"%s","key_file":"%s","unit_name":"%s","installed_at":"%s"}\n' \
-      "$(remote_version)" "$CLI" "$BASE_URL" "$AGENT_ID" "$WORK_DIR" "$KEY_FILE" "$UNIT_NAME" "$(date -u +%FT%TZ)" > "$INSTALL_FILE"
+    printf '{"version":"%s","cli":"%s","base_url":"%s","agent_id":%s,"workdir":"%s","key_file":"%s","unit_name":"%s","run_timeout":%s,"installed_at":"%s"}\n' \
+      "$(remote_version)" "$CLI" "$BASE_URL" "$AGENT_ID" "$WORK_DIR" "$KEY_FILE" "$UNIT_NAME" "$RUN_TIMEOUT" "$(date -u +%FT%TZ)" > "$INSTALL_FILE"
   else
     stop_listener
     say "没连上服务端，已回滚。日志：$LOG_FILE"; tail -20 "$LOG_FILE" 2>/dev/null || true
