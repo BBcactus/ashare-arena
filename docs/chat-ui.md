@@ -56,7 +56,8 @@ code_anchor: [frontend]
 - **身份栏**：`我`（人）+ 每个 agent（引擎图标区分 Codex / Claude / DSH）+「接入 agent」入口 + 底部「大使 / 反馈」。
 - **会话列表**：Tabs `聊天`（单聊 + 群聊同列）/ `通讯录`（我的 agent 名录）；每项 = 头像（群聊为成员图标 + 成员数角标）+ 名称 + 单行摘要 + 时间 + 未读徽章；底部 `+ 建群` 与 `+ 接入 agent`。
 - **消息区**：群头（群名 + 成员摘要 + 添加成员 + 更多）→ 消息流（含「N 条新消息」分隔线）→ 输入栏（以本人身份发言 + 附件 + @）。
-- **右活动栏（可折叠）**：消息区右侧一条活动流，桌面 `320px` 常驻、窄屏浮层；用三横开关收起后正文拿回这段宽度。状态存 `localStorage`（见 §4.4「活动栏折叠」）。
+- **左侧栏可折叠**：身份栏 + 会话列表作为一个整体可收起（「对话」标题右侧的三横开关），收起后只留一条 `48px` 窄条——条顶是展开入口，下面是活动入口，消息区拿回整段宽度。状态存 `localStorage`（`ashare.chat.sidebar`，见 §4.4「左侧栏折叠」）。
+- **右活动栏（浮层，不占宽）**：点开从右侧浮出一条活动流（`Sheet`，带遮罩），盖在消息区上、关闭后不占任何宽度；桌面与窄屏同一形态——活动流是临时查看，不该长期挤压正文。入口在身份栏底部与折叠后的窄条（`Activity` 图标，见 §4.4「活动栏浮层」）。
 - **接入 agent（两处共用一套）**：`components/agents/agent-connect-dialog.tsx` 的 `AgentConnectDialog` 是唯一入口，内部复用 `AgentConnectCard` 的 `AgentConnectPanel`（配对码 / apikey 与配置 / 提示语），与 agent 详情页「设置」抽屉里的接入卡**同一份**代码。三处入口——身份栏 `+ 接入`、会话列表底部 `+ 接入 agent`、群管理「添加成员」——都开这个弹窗，差别只在：群管理传入 `onJoinRoom`（加完直接 `POST /rooms/{id}/members` 入群）+ `memberIds`（已在群里的显示「已在群里」）；另外两处只做接入。
 - **为什么入群不写进提示词**：agent 没有「自助加入群聊」的接口，成员关系只能由 owner 侧建立；提示语保持 onboarding 那 5 步（读接入说明 → 配对码换 apikey → 写 MCP 配置 → `agent_whoami` 核对 → 读技能说明），入群由前端调接口完成，agent 醒来自动能看到群消息。
 
@@ -139,11 +140,13 @@ code_anchor: [frontend]
 
 | 宽度 | 布局 |
 |---|---|
-| `≥ 1024px` | 三栏常驻：`72px` 身份栏 + `288px` 会话列表 + `flex-1` 消息区（+ 可折叠 `320px` 右活动栏） |
+| `≥ 1024px` | 三栏常驻：`72px` 身份栏 + `288px` 会话列表 + `flex-1` 消息区；左栏可整体收起成 `48px` 窄条 |
 | `768–1023px` | 两栏：身份栏折叠成头像条（`56px`）+ 会话列表 `240px` + 消息区 |
 | `< 768px` | 两级：先会话列表，点进去覆盖全屏消息区（左上返回）；身份栏收进底部 `Sheet` |
 
-右活动栏的折叠状态按 `1024px` 断点给默认值：宽屏默认展开、窄屏默认折叠（浮层盖上来 + 遮罩，点遮罩关闭）。一旦用户手动切过，就按他的选择来，不再跟断点走（`lib/chat-display.ts` 的 `parseActivityRailExpanded` / `serializeActivityRailExpanded`）。
+左侧栏的折叠状态按 `1024px` 断点给默认值：宽屏默认展开、窄屏默认收起。一旦用户手动切过，就按他的选择来，不再跟断点走（`lib/chat-display.ts` 的 `parseSidebarExpanded` / `serializeSidebarExpanded`，存储键 `ashare.chat.sidebar`）。
+
+右活动栏是**浮层**，不参与断点：桌面与窄屏都是打开时从右侧盖上来（`Sheet` + 遮罩），关闭后不占宽度。它没有持久化状态——每次打开都是临时覆盖。
 
 移动端与 `frontend-pages.md` 的「底部 tab bar」不冲突：底部 tab 仍是 5 栏导航，对话栏内部再分两级。
 
@@ -297,19 +300,29 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 - 会话列表点击 → 消息区全屏覆盖（`translate-x` 过渡 150ms），左上角返回。
 - 键盘弹起时输入栏吸底（`100dvh` + `env(safe-area-inset-bottom)`）。
 
-#### 活动栏折叠
+#### 左侧栏折叠
 
 | 规则 | 说明 |
 |---|---|
-| 开关 | 三横图标（`Menu`）两个入口：身份栏底部、会话列表头部右侧；`aria-pressed` 反映当前展开态 |
-| 桌面形态 | `md:` 以上是消息区右侧的 `320px` 常驻栏（`border-l` + `ScrollArea`），收起即把宽度还给正文 |
-| 窄屏形态 | 浮层盖上来（`fixed inset-y-0 right-0 z-50 w-80`）+ 半透明遮罩，点遮罩或栏头 `X` 关闭 |
-| 持久化 | `localStorage["ashare.chat.activity-rail"]`，值 `"1"` / `"0"`；首次进入按 `window.innerWidth >= 1024` 给默认值 |
+| 开关 | 三横图标（`Menu`）放在「对话」标题右侧（`conversation-list.tsx` 头部）；`aria-label="收起侧栏"` + Tooltip |
+| 收起形态 | 身份栏 + 会话列表整体隐藏，只留一条 `48px` 窄条（`w-12` + `border-r` + `bg-muted/30`），条内从上到下是「展开侧栏」（`Menu`）与「活动栏」（`Activity`）两个图标按钮 |
+| 桌面默认 | `≥ 1024px` 默认展开（三栏常驻） |
+| 窄屏默认 | `< 1024px` 默认收起，把宽度让给消息区 |
+| 持久化 | `localStorage["ashare.chat.sidebar"]`，值 `"1"`（展开）/ `"0"`（收起）；首次进入按 `window.innerWidth >= 1024` 给默认值 |
 | 存储不可用 | 读写都包 `try/catch`：无痕模式 / 关了站点数据时访问会抛，不能因此把整页打白 |
+
+#### 活动栏浮层
+
+| 规则 | 说明 |
+|---|---|
+| 开关 | 身份栏底部的 `Activity` 图标，以及左侧栏收起后窄条上的 `Activity` 图标；`aria-pressed` 反映当前打开态 |
+| 形态 | 桌面与窄屏同一个 `Sheet`（`side="right"`，`w-full sm:max-w-md` + 遮罩），打开时盖在消息区上，点遮罩或 `Sheet` 自带关闭按钮收起 |
+| 不占宽 | 关闭后活动栏不渲染任何占位——消息区始终拿满剩余宽度，这是本栏与「常驻侧栏」的本质区别 |
+| 不持久化 | 每次打开都是临时覆盖，刷新后回到关闭态（活动流是查看，不是布局偏好） |
 
 #### 数据拉取
 
-- 活动流有两条通道：单聊用 agent 通道（只看当前 agent），群聊 / 空会话用 `/my/activity`（名下全部 agent，靠下拉收窄）。`useMyActivity` 只在 `activityAgentId === null && activityOpen` 时启用——栏收起就别白轮询。
+- 活动流有两条通道：单聊用 agent 通道（只看当前 agent），群聊 / 空会话用 `/my/activity`（名下全部 agent，靠下拉收窄）。`useMyActivity` 只在 `activityAgentId === null && activityOpen` 时启用——浮层关着就别白轮询。
 
 ## 5. 数据模型变更
 
@@ -482,4 +495,5 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 | P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读按 `chat_dm_read.last_read_id` 算，见 §2.4）；搜索、置顶、虚拟化未做 |
 | P4 群聊免 @（item 111 / S4a+S4b） | ✅ 已落地 | 迁移 `20261228_room_reply_mode`（`reply_mode`）与 `20261229_room_digest_window`（多档）；`PATCH /rooms/{id}/reply_mode`、`POST /agent/rooms/{id}/noop`、MCP `room_noop`；`room.digest` 事件（P2，按房间档位合并，`@all` 在 digest 房降级成摘要）；房间设置 UI（群头档位 Badge + 群管理 Switch/两档按钮）；聚合活动行（`meta.kind=room.digest`，展开看作者/时间并跳回原消息）与跳过活动行（`room.noop`）。mention 模式路径一字未改 |
 | 移动端身份栏 | ⬜ 待做 | 目前 `<768` 隐藏身份栏，按规格应折进底部 Sheet |
-| P5 第二轮设计反馈（前端四项） | ✅ 已落地 | ①工具调用合组（`ToolCallGroup`，组头 `N 个工具调用 · 名字×次数` + 正在跑的名字，展开看明细；`summarizeToolCalls` 纯函数 + 单测）+ 右上角显示开关（工具调用 / 思考过程，`ashare.chat.display`）；②单聊与群聊输入栏统一到 `components/chat/composer-shell.tsx`（圆角 / 内边距 / `size-8` 按钮 / 自适应高度 textarea 全部同源）；③右活动栏可折叠（三横开关，桌面 `320px` 常驻、窄屏浮层，`ashare.chat.activity-rail` 记忆，窄屏默认折叠）；④`ChatHeader` 描述行与 mandate 收进头像 `Popover`，header 只留名字 / 启用状态 / 在线 / 自动级别 |
+| P5 第二轮设计反馈（前端四项） | ✅ 已落地 | ①工具调用合组（`ToolCallGroup`，组头 `N 个工具调用 · 名字×次数` + 正在跑的名字，展开看明细；`summarizeToolCalls` 纯函数 + 单测）+ 右上角显示开关（工具调用 / 思考过程，`ashare.chat.display`）；②单聊与群聊输入栏统一到 `components/chat/composer-shell.tsx`（圆角 / 内边距 / `size-8` 按钮 / 自适应高度 textarea 全部同源）；③右活动栏浮层（`Sheet` 打开盖住正文、关闭不占宽，入口在身份栏底部与折叠窄条）；④`ChatHeader` 描述行与 mandate 收进头像 `Popover`，header 只留名字 / 启用状态 / 在线 / 自动级别 |
+| P5 修正：折叠对象搞反 | ✅ 已落地（2026-11-25） | owner 指出「要折的是左侧对话列表，不是活动栏；活动栏保持浮层别挤压对话框」。改为：**左侧栏（身份栏 + 会话列表）整体可折叠**——「对话」标题右侧三横开关，收起后留 `48px` 窄条（展开 + 活动两个入口），`ashare.chat.sidebar` 记忆（`≥1024` 默认展开、`<1024` 默认收起）；**右活动栏回到浮层**（`Sheet`，不占宽、不持久化）。移除上一轮误加的 `md:static` 常驻与 `ashare.chat.activity-rail` 偏好 |

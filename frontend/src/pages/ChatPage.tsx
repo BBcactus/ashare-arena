@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { PartyPopper, PlugZap, X } from "lucide-react";
+import { Activity, Menu, PartyPopper, PlugZap } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { CreateAgentDialog } from "@/components/agent-create-dialog";
@@ -20,35 +20,40 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { TooltipProvider } from "@/components/ui/tooltip";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { useAgentActivity } from "@/lib/agent-queries";
 import {
-  ACTIVITY_RAIL_BREAKPOINT,
-  ACTIVITY_RAIL_STORAGE_KEY,
-  defaultActivityRailExpanded,
-  parseActivityRailExpanded,
-  serializeActivityRailExpanded,
+  CHAT_SIDEBAR_BREAKPOINT,
+  CHAT_SIDEBAR_STORAGE_KEY,
+  defaultSidebarExpanded,
+  parseSidebarExpanded,
+  serializeSidebarExpanded,
 } from "@/lib/chat-display";
 import { buildConversations, type Conversation } from "@/lib/conversation-types";
 import { useInbox, useRooms } from "@/lib/room-queries";
 import { useMyAgents, useMyActivity, useSession, useUserMe } from "@/lib/user-queries";
 
 /**
- * 右活动栏初始状态：记住上次的选择，第一次进来按屏宽定（窄屏折叠）。
+ * 左侧栏（身份栏 + 会话列表）初始状态：记住上次的选择，第一次进来按屏宽定（窄屏收起）。
  *
  * 读 localStorage 必须包 try/catch——无痕模式 / 关闭站点数据时访问会抛，
  * 抛在这里会把整个对话页打白。
  */
-function initialActivityOpen(): boolean {
-  if (typeof window === "undefined") return defaultActivityRailExpanded(ACTIVITY_RAIL_BREAKPOINT);
+function initialSidebarOpen(): boolean {
+  if (typeof window === "undefined") return defaultSidebarExpanded(CHAT_SIDEBAR_BREAKPOINT);
   let raw: string | null = null;
   try {
-    raw = window.localStorage.getItem(ACTIVITY_RAIL_STORAGE_KEY);
+    raw = window.localStorage.getItem(CHAT_SIDEBAR_STORAGE_KEY);
   } catch {
     raw = null;
   }
-  return parseActivityRailExpanded(raw, window.innerWidth);
+  return parseSidebarExpanded(raw, window.innerWidth);
 }
 
 /** 未登录：对话页需要登录态（群聊 / DM 都按 owner 隔离）。 */
@@ -112,19 +117,21 @@ export function ChatPage() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
-  const [activityOpen, setActivityOpen] = useState(initialActivityOpen);
+  // 左侧栏折叠：切换后跨刷新记住（与 `AppLayout` 的左栏 RAIL_KEY 同一套习惯）
+  const [sidebarOpen, setSidebarOpen] = useState(initialSidebarOpen);
+  // 活动栏是浮层：每次打开都是临时覆盖，不持久化
+  const [activityOpen, setActivityOpen] = useState(false);
 
-  // 折叠状态跨刷新记住（与 `AppLayout` 的左栏 RAIL_KEY 同一套习惯）
   useEffect(() => {
     try {
       window.localStorage.setItem(
-        ACTIVITY_RAIL_STORAGE_KEY,
-        serializeActivityRailExpanded(activityOpen)
+        CHAT_SIDEBAR_STORAGE_KEY,
+        serializeSidebarExpanded(sidebarOpen)
       );
     } catch {
       // 存不了就算了：本次会话照常生效，不因为存储不可用打断对话
     }
-  }, [activityOpen]);
+  }, [sidebarOpen]);
 
   const conversations = useMemo(
     () =>
@@ -179,38 +186,78 @@ export function ChatPage() {
     <TooltipProvider delayDuration={200}>
       <ChatDisplayProvider>
         <div className="flex h-[calc(100dvh-7.5rem)] min-h-[520px] overflow-hidden rounded-lg border bg-background">
-          <div className="hidden md:flex">
-            <IdentityRail
-              userName={userName}
-              conversations={conversations}
-              activeId={active?.kind === "dm" ? active.id : null}
-              onSelect={(id) => setActiveId(id)}
-              onConnectAgent={() => setConnectOpen(true)}
-              activityOpen={activityOpen}
-              onToggleActivity={() => setActivityOpen((value) => !value)}
-            />
-          </div>
+          {sidebarOpen ? (
+            <>
+              <div className="hidden md:flex">
+                <IdentityRail
+                  userName={userName}
+                  conversations={conversations}
+                  activeId={active?.kind === "dm" ? active.id : null}
+                  onSelect={(id) => setActiveId(id)}
+                  onConnectAgent={() => setConnectOpen(true)}
+                  activityOpen={activityOpen}
+                  onToggleActivity={() => setActivityOpen((value) => !value)}
+                />
+              </div>
 
-          <div
-            className={`${
-              active ? "hidden md:flex" : "flex"
-            } min-h-0 min-w-0`}
-          >
-            <ConversationList
-              conversations={conversations}
-              activeId={resolvedId}
-              onSelect={(id) => setActiveId(id)}
-              onCreateRoom={() => setCreateOpen(true)}
-              onConnectAgent={() => setConnectOpen(true)}
-              activityOpen={activityOpen}
-              onToggleActivity={() => setActivityOpen((value) => !value)}
-              loading={roomsQuery.isPending && inboxQuery.isPending}
-            />
-          </div>
+              <div
+                className={`${
+                  active ? "hidden md:flex" : "flex"
+                } min-h-0 min-w-0`}
+              >
+                <ConversationList
+                  conversations={conversations}
+                  activeId={resolvedId}
+                  onSelect={(id) => setActiveId(id)}
+                  onCreateRoom={() => setCreateOpen(true)}
+                  onConnectAgent={() => setConnectOpen(true)}
+                  onCollapseSidebar={() => setSidebarOpen(false)}
+                  loading={roomsQuery.isPending && inboxQuery.isPending}
+                />
+              </div>
+            </>
+          ) : (
+            /*
+              左侧栏收起：只留一条窄条，把宽度全还给消息区。展开入口在条顶，
+              活动栏入口也挪到这里——否则收起后右侧浮层就没法打开了。
+            */
+            <aside className="flex w-12 shrink-0 flex-col items-center gap-1 border-r bg-muted/30 py-3">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="size-9 rounded-xl"
+                    aria-label="展开侧栏"
+                    onClick={() => setSidebarOpen(true)}
+                  >
+                    <Menu className="size-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="right">展开侧栏</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="size-9 rounded-xl"
+                    aria-label="活动栏"
+                    onClick={() => setActivityOpen(true)}
+                  >
+                    <Activity className="size-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="right">活动栏</TooltipContent>
+              </Tooltip>
+            </aside>
+          )}
 
           <section
             className={`${
-              active ? "flex" : "hidden md:flex"
+              active || !sidebarOpen ? "flex" : "hidden md:flex"
             } min-w-0 flex-1 flex-col`}
           >
             {!active ? (
@@ -256,72 +303,53 @@ export function ChatPage() {
           />
 
           {/*
-            活动栏：桌面常驻在消息区右侧（可折叠，把宽度还给正文）；窄屏浮层盖上来，
-            点遮罩关闭。两种形态共用一份内容，不重复渲染面板。
+            活动栏：右侧浮层（`Sheet`），打开时盖在消息区上、不占宽度，点遮罩或关闭按钮收起。
+            桌面与窄屏同一个形态——活动流是临时查看，不该长期挤压正文。
           */}
-          {activityOpen ? (
-            <>
-              <div
-                className="fixed inset-0 z-40 bg-black/30 md:hidden"
-                onClick={() => setActivityOpen(false)}
-                aria-hidden
-              />
-              <aside className="fixed inset-y-0 right-0 z-50 flex w-80 max-w-[85vw] flex-col border-l bg-background shadow-lg md:static md:z-auto md:w-[320px] md:max-w-none md:shrink-0 md:shadow-none">
-                <div className="flex items-center justify-between border-b px-4 py-3">
-                  <h2 className="text-sm font-semibold">活动</h2>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-7"
-                    aria-label="收起活动栏"
-                    onClick={() => setActivityOpen(false)}
-                  >
-                    <X className="size-4" />
-                  </Button>
-                </div>
-                <ScrollArea className="min-h-0 flex-1">
-                  <div className="p-3">
-                    {activityAgentId === null ? (
-                      myActivity.isPending ? (
-                        <ActivityPanelSkeleton />
-                      ) : myActivity.isError ? (
-                        <ErrorState
-                          message={(myActivity.error as Error).message}
-                          onRetry={() => void myActivity.refetch()}
-                        />
-                      ) : (
-                        <ActivityPanel
-                          items={myActivity.data?.items ?? []}
-                          agentId={null}
-                          agentFilter={{
-                            agents: agents.map((agent) => ({
-                              id: agent.agent_id,
-                              name: agent.name,
-                            })),
-                            value: activityAgentFilter,
-                            onChange: setActivityAgentFilter,
-                          }}
-                        />
-                      )
-                    ) : activity.isPending ? (
-                      <ActivityPanelSkeleton />
-                    ) : activity.isError ? (
-                      <ErrorState
-                        message={(activity.error as Error).message}
-                        onRetry={() => void activity.refetch()}
-                      />
-                    ) : (
-                      <ActivityPanel
-                        items={activity.data?.fact?.items ?? []}
-                        agentId={activityAgentId}
-                      />
-                    )}
-                  </div>
-                </ScrollArea>
-              </aside>
-            </>
-          ) : null}
+          <Sheet open={activityOpen} onOpenChange={setActivityOpen}>
+            <SheetContent side="right" className="w-full sm:max-w-md">
+              <SheetHeader>
+                <SheetTitle>活动</SheetTitle>
+              </SheetHeader>
+              <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
+                {activityAgentId === null ? (
+                  myActivity.isPending ? (
+                    <ActivityPanelSkeleton />
+                  ) : myActivity.isError ? (
+                    <ErrorState
+                      message={(myActivity.error as Error).message}
+                      onRetry={() => void myActivity.refetch()}
+                    />
+                  ) : (
+                    <ActivityPanel
+                      items={myActivity.data?.items ?? []}
+                      agentId={null}
+                      agentFilter={{
+                        agents: agents.map((agent) => ({
+                          id: agent.agent_id,
+                          name: agent.name,
+                        })),
+                        value: activityAgentFilter,
+                        onChange: setActivityAgentFilter,
+                      }}
+                    />
+                  )
+                ) : activity.isPending ? (
+                  <ActivityPanelSkeleton />
+                ) : activity.isError ? (
+                  <ErrorState
+                    message={(activity.error as Error).message}
+                    onRetry={() => void activity.refetch()}
+                  />
+                ) : (
+                  <ActivityPanel
+                    items={activity.data?.fact?.items ?? []}
+                    agentId={activityAgentId}
+                  />
+                )}
+              </div>
+            </SheetContent>
+          </Sheet>
         </div>
       </ChatDisplayProvider>
     </TooltipProvider>

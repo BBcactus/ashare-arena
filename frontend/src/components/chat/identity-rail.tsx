@@ -1,4 +1,4 @@
-import { CircleHelp, Megaphone, Menu, Plus } from "lucide-react";
+import { Activity, CircleHelp, Megaphone, Plus } from "lucide-react";
 
 import { AgentAvatar } from "@/components/chat/agent-avatar";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -162,7 +162,7 @@ export function IdentityRail({
               className={cn("size-9 rounded-xl", activityOpen && "bg-accent")}
               onClick={onToggleActivity}
             >
-              <Menu className="size-4" />
+              <Activity className="size-4" />
             </Button>
           </TooltipTrigger>
           <TooltipContent side="right">
