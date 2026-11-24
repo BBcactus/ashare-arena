@@ -52,6 +52,7 @@ from app.marketdata.infrastructure.models import (
     SealSnapshot,
     SectorDaily,
     SectorFlowDaily,
+    SectorFlowRecon,
     SectorMember,
     SectorMeta,
     Security,
@@ -113,6 +114,25 @@ _SEAL_UPDATE_COLUMNS = (
 def _chunks(rows: list[dict], size: int = _CHUNK):
     for start in range(0, len(rows), size):
         yield rows[start : start + size]
+
+
+def _recon_row(row) -> dict:
+    """`sector_flow_recon` 一行 → dict（对拍用例与读路径都用同一形状）。"""
+    return {
+        "trade_date": row.trade_date,
+        "kind": row.kind,
+        "boards": row.boards,
+        "compared": row.compared,
+        "mismatched": row.mismatched,
+        "skipped_no_members": row.skipped_no_members,
+        "skipped_dynamic": row.skipped_dynamic,
+        "skipped_missing": row.skipped_missing,
+        "max_rel_diff": _num(row.max_rel_diff),
+        "median_rel_diff": _num(row.median_rel_diff),
+        "details": list(row.details or []),
+        "as_of": row.as_of,
+        "ingested_at": row.ingested_at,
+    }
 
 
 def _num(value) -> float | None:
@@ -465,6 +485,133 @@ class SqlSyncRepository:
             )
         )
         return {str(code): value for code, value in rows.all() if value is not None}
+
+    async def kline_codes_on(self, trade_date: date) -> list[str]:
+        """该交易日有日线的**全部**代码——资金流采集与板块聚合的唯一全市场口径。
+
+        为什么不用三池 ∪ 持仓（`sync_runner._universe`）：那只是盘中关心的子集
+        （11-23 实测 199 只），板块求和需要全市场 5570 只。
+        """
+        rows = await self._session.execute(
+            select(KlineDaily.code).where(KlineDaily.trade_date == trade_date)
+        )
+        return [str(code).strip() for code in rows.scalars().all() if code]
+
+    async def latest_kline_codes(self, *, on_or_before: date) -> tuple[date | None, list[str]]:
+        """`on_or_before` 之前最近一个有日线的交易日及其全部代码（盘中还没有当日日线时兜底）。"""
+        day = await self._session.scalar(
+            select(func.max(KlineDaily.trade_date)).where(KlineDaily.trade_date <= on_or_before)
+        )
+        if day is None:
+            return None, []
+        return day, await self.kline_codes_on(day)
+
+    async def latest_stock_flow_date(self) -> date | None:
+        """`stock_flow` 最近一个交易日（审计脚本挑默认对拍日）。"""
+        return await self._session.scalar(select(func.max(StockFlow.trade_date)))
+
+    async def stock_flow_coverage(self, *, days: int = 10) -> list[dict]:
+        """最近 N 个交易日：日线只数 vs 个股资金流只数（只读，缺口自己说话）。"""
+        recent = (
+            select(KlineDaily.trade_date)
+            .distinct()
+            .order_by(KlineDaily.trade_date.desc())
+            .limit(max(int(days), 1))
+            .scalar_subquery()
+        )
+        kline = (
+            select(KlineDaily.trade_date, func.count().label("rows"))
+            .where(KlineDaily.trade_date.in_(recent))
+            .group_by(KlineDaily.trade_date)
+            .subquery()
+        )
+        flows = (
+            select(StockFlow.trade_date, func.count().label("rows"))
+            .where(StockFlow.trade_date.in_(recent))
+            .group_by(StockFlow.trade_date)
+            .subquery()
+        )
+        rows = await self._session.execute(
+            select(
+                kline.c.trade_date,
+                kline.c.rows.label("kline_codes"),
+                func.coalesce(flows.c.rows, 0).label("flow_codes"),
+            )
+            .outerjoin(flows, flows.c.trade_date == kline.c.trade_date)
+            .order_by(kline.c.trade_date)
+        )
+        return [
+            {
+                "trade_date": row.trade_date,
+                "kline_codes": int(row.kline_codes or 0),
+                "flow_codes": int(row.flow_codes or 0),
+            }
+            for row in rows.all()
+        ]
+
+    async def sector_names_kinds(self) -> tuple[dict[str, str], dict[str, str]]:
+        """板块名与类别（`sector_meta` 是板块名的唯一来源）。"""
+        rows = await self._session.execute(
+            select(SectorMeta.board_code, SectorMeta.board_name, SectorMeta.kind)
+        )
+        names: dict[str, str] = {}
+        kinds: dict[str, str] = {}
+        for board_code, board_name, kind in rows.all():
+            code = str(board_code)
+            if board_name:
+                names[code] = str(board_name)
+            if kind:
+                kinds[code] = str(kind)
+        return names, kinds
+
+    async def upsert_sector_flow_recon(self, values: dict) -> None:
+        """影子对拍留档：按 `(trade_date, kind)` 幂等 upsert（重跑同一天覆盖旧结果）。"""
+        table = SectorFlowRecon
+        stmt = insert(table).values(**values)
+        await self._session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[table.trade_date, table.kind],
+                set_={
+                    col: getattr(stmt.excluded, col)
+                    for col in values
+                    if col not in ("trade_date", "kind")
+                },
+            )
+        )
+
+    async def sector_flow_recon_rows(
+        self, *, trade_date: date | None = None, days: int = 5
+    ) -> list[dict]:
+        """对拍留档（默认最近 N 个交易日，按日倒序）。"""
+        stmt = select(SectorFlowRecon)
+        if trade_date is not None:
+            stmt = stmt.where(SectorFlowRecon.trade_date == trade_date)
+        else:
+            recent = (
+                select(SectorFlowRecon.trade_date)
+                .distinct()
+                .order_by(SectorFlowRecon.trade_date.desc())
+                .limit(days)
+            )
+            stmt = stmt.where(SectorFlowRecon.trade_date.in_(recent))
+        rows = await self._session.execute(
+            stmt.order_by(SectorFlowRecon.trade_date.desc(), SectorFlowRecon.kind)
+        )
+        return [_recon_row(row) for row in rows.scalars().all()]
+
+    async def prune_sector_flow_recon(self, *, keep_days: int = 5) -> int:
+        """只留最近 N 个交易日的对拍行（这张表是留档，不是历史明细）。"""
+        keep = (
+            select(SectorFlowRecon.trade_date)
+            .distinct()
+            .order_by(SectorFlowRecon.trade_date.desc())
+            .limit(max(keep_days, 1))
+            .scalar_subquery()
+        )
+        result = await self._session.execute(
+            delete(SectorFlowRecon).where(SectorFlowRecon.trade_date.not_in(keep))
+        )
+        return int(result.rowcount or 0)
 
     async def replace_lhb(
         self,

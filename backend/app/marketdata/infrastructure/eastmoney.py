@@ -25,10 +25,12 @@ from app.marketdata.domain.models import (
     Depth,
     DragonTiger,
     DtStock,
+    FlowTick,
     Kline,
     LhbDetail,
     LhbSeat,
     MarginTradeRow,
+    MarketFlowTickBatch,
     MinuteBar,
     News,
     Quote,
@@ -97,6 +99,8 @@ KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 # 日线回补只要主列 + 涨跌幅：f58 是**振幅**，f59 才是涨跌幅（11-23 实测），别取错。
 DAILY_BAR_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59"
 FLOW_FIELDS = "f12,f14,f62,f184,f66,f69,f72,f75,f84,f87"
+# 盘中一拍：上面那套资金流字段 + f6 成交额 + f3 涨跌幅（板块本地聚合要用成交额与涨跌幅）。
+FLOW_TICK_FIELDS = f"{FLOW_FIELDS},f6,f3"
 THEME_FIELDS = "f57,f58,f127,f128,f129,f100"
 MINUTE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57"
 # 进程内同时打给东财的分钟线请求上限（见 get_minute_bars 里的闸）
@@ -153,6 +157,14 @@ def _ratio(value: Any) -> Decimal:
     if n is None:
         return Decimal(0)
     return (n / Decimal(100)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+def _percent_to_ratio(value: Any) -> Decimal | None:
+    """百分数 → 比例；**缺值返回 None**（盘中逐只快照缺字段不当 0，见 CLAUDE.md 铁律）。"""
+    n = _dec(value)
+    if n is None:
+        return None
+    return (n / Decimal(100)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
 
 
 def _int(value: Any) -> int | None:
@@ -377,6 +389,54 @@ class EastmoneyAdapter:
         if not out and failures:
             raise DataUnavailable("个股资金流整批缺失")
         return out
+
+    async def get_market_flow_ticks(self, codes: list[str]) -> MarketFlowTickBatch:
+        """盘中一拍：全市场逐只 `f62`（当日累计主力净额）+ `f6`（累计成交额）+ `f3`（涨跌幅）。
+
+        与 `get_stock_flows` 同一个 `ulist` 接口、同样 100 只一批，区别只多要两个字段
+        （`f3`/`f6`）且**不落库**。失败语义按「拍」而不是按「天」：
+        - 单批断连 → `failed_batches += 1`，继续抓下一批（少的那批由上层用上一拍兜底）；
+        - 一批都没拿到 → 抛 `DataUnavailable`，让轮询记 stale 而不是写一份空快照。
+        """
+        wanted = [normalize_code(c) for c in codes if str(c).strip()]
+        if not wanted:
+            return MarketFlowTickBatch(ticks={}, requested=0)
+        ticks: dict[str, FlowTick] = {}
+        failures = 0
+        for start in range(0, len(wanted), 100):
+            chunk = wanted[start : start + 100]
+            try:
+                payload = await self._get_json(
+                    f"{self._base}/api/qt/ulist.np/get",
+                    {
+                        "ut": PUSH2_UT,
+                        "fltt": "2",
+                        "invt": "2",
+                        "fields": FLOW_TICK_FIELDS,
+                        "secids": ",".join(secid_for_code(c) for c in chunk),
+                    },
+                    endpoint="ulist.np/get",
+                )
+            except DataUnavailable:
+                failures += 1
+                continue
+            diff = (((payload or {}).get("data") or {}).get("diff")) or []
+            if isinstance(diff, dict):
+                diff = list(diff.values())
+            for item in diff:
+                code = str(item.get("f12") or "").strip()
+                if not code:
+                    continue
+                ticks[code] = FlowTick(
+                    main_net=_dec(item.get("f62")),
+                    amount=_dec(item.get("f6")),
+                    change_pct=_percent_to_ratio(item.get("f3")),
+                )
+        if not ticks and failures:
+            raise DataUnavailable("盘中资金流整批缺失")
+        return MarketFlowTickBatch(
+            ticks=ticks, requested=len(wanted), failed_batches=failures
+        )
 
     async def get_stock_themes(
         self, codes: list[str], *, concurrency: int = 4

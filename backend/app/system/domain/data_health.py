@@ -554,6 +554,57 @@ class Anomaly:
 
 
 @dataclass(frozen=True, slots=True)
+class SectorFlowReconSnapshot:
+    """一天的板块资金对拍汇总（`sector_flow_recon` 一行，storage 在 marketdata 域）。"""
+
+    trade_date: date
+    kind: str
+    compared: int
+    mismatched: int
+    max_rel_diff: float | None = None
+    as_of: datetime | None = None
+
+
+def sector_flow_recon_anomalies(
+    rows: Sequence[SectorFlowReconSnapshot],
+) -> tuple[Anomaly, ...]:
+    """把对拍结果翻成异常条目：有偏差 → warn；某天本地值与上游完全对不上 → fail。
+
+    data_health 是在线算出来的，没有「健康记录表」；这里只读对拍留档，不写任何东西。
+    没有留档（刚上线 / 非交易日）时安静地不报，别把「还没开始对拍」当异常。
+    """
+    anomalies: list[Anomaly] = []
+    for row in rows:
+        if not row.compared:
+            continue
+        if row.mismatched == row.compared:
+            anomalies.append(
+                Anomaly(
+                    severity="fail",
+                    message=(
+                        f"板块资金对拍 {row.trade_date} {row.kind}：{row.compared} 个可比板块"
+                        "全部对不上上游，本地 Σ成分股口径疑似失效（成分表过期或资金流没采全），"
+                        "读路径已回退上游值"
+                    ),
+                )
+            )
+            continue
+        if row.mismatched:
+            worst = "" if row.max_rel_diff is None else f"，最大相对偏差 {row.max_rel_diff:.2%}"
+            anomalies.append(
+                Anomaly(
+                    severity="warn",
+                    message=(
+                        f"板块资金对拍 {row.trade_date} {row.kind}：{row.mismatched}/{row.compared} "
+                        f"个板块本地值与上游差 >5% 或符号相反{worst}（详见 sector_flow_recon.details，"
+                        "动态板块与 sw1/sw2 已按设计排除）"
+                    ),
+                )
+            )
+    return tuple(anomalies)
+
+
+@dataclass(frozen=True, slots=True)
 class DataHealthReport:
     as_of: datetime
     latest_trade_date: date

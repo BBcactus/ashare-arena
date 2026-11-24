@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -760,6 +761,19 @@ class StockFlowRow:
 
 
 @dataclass(frozen=True, slots=True)
+class FlowTick:
+    """一只个股在某一拍的资金流三件事（盘中 `ulist` f62 / f6 / f3）。
+
+    `f62` 是**当日累计**主力净额（不是瞬时增量），`f6` 是当日累计成交额，`f3` 是涨跌幅
+    （ratio）。三个字段都可能单独缺失：缺就留 `None`，聚合时不计入（缺数据不当 0）。
+    """
+
+    main_net: AMOUNT | None = None
+    amount: AMOUNT | None = None
+    change_pct: RATIO | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class MarginTradeRow:
     """两融交易余额（融资 / 融券 / 合计），单位元。"""
 
@@ -775,6 +789,20 @@ class MarginTradeRow:
             "margin_finance": None if self.margin_finance is None else str(self.margin_finance),
             "margin_securities": None if self.margin_securities is None else str(self.margin_securities),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class MarketFlowTickBatch:
+    """一拍全市场逐只快照 + 缺批统计。
+
+    `stale_codes`：这些代码这一拍抓失败，沿用上一拍的值（缺口可见，不是静默少 100 只）；
+    `failed_batches`：整批失败次数（一次 `ulist` 断连就是一批 = 100 只）。
+    """
+
+    ticks: Mapping[str, FlowTick] = field(default_factory=dict)
+    requested: int = 0
+    failed_batches: int = 0
+    stale_codes: int = 0
 
 
 @dataclass(frozen=True, slots=True)

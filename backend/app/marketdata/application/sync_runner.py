@@ -146,7 +146,7 @@ async def run_sync(
     async with session_scope() as session:
         repo = SqlSyncRepository(session)
         tasks: list[tuple[str, ToolResult]] = []
-        if universe is None and any(kind in what for kind in EXTRA_WHAT):
+        if universe is None and any(kind in what for kind in EXTRA_WHAT if kind != "flows"):
             universe = await _universe(
                 container,
                 trade_date or moment.date(),
@@ -156,7 +156,23 @@ async def run_sync(
         if "emotion" in what:
             tasks.append(("emotion", await SyncEmotion(container.source_emotion, repo).execute(trade_date=trade_date)))
         if "flows" in what:
-            tasks.append(("flows", await SyncStockFlows(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
+            # 全市场个股资金流（板块本地聚合的原料）：universe 取目标交易日 kline_daily 的全体代码。
+            # 旧口径「三池 ∪ 持仓」只覆盖 199 只（11-23 实测），板块求和会集体失真；
+            # 当天日线还没落（kline 15:10 任务失败）时退回三池，至少别整轮空转。
+            flow_universe = universe
+            if not flow_universe:
+                target = trade_date or moment.date()
+                flow_universe = await repo.kline_codes_on(target)
+                if not flow_universe:
+                    flow_universe = await _universe(
+                        container, target, extra=await _holder_codes(session)
+                    )
+            tasks.append((
+                "flows",
+                await SyncStockFlows(container.eastmoney, repo).execute(
+                    flow_universe, trade_date=trade_date
+                ),
+            ))
         if "themes" in what:
             tasks.append(("themes", await SyncStockThemes(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
         if "minute" in what:

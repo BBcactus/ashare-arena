@@ -11,6 +11,14 @@ from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime, time
 from typing import ClassVar
 
+from app.marketdata.application.sector_flow_local import (
+    KINDS as SECTOR_LOCAL_KINDS,
+)
+from app.marketdata.application.sector_flow_local import (
+    SectorLocalReadPort,
+    format_reconcile,
+    merge_local_flows,
+)
 from app.marketdata.application.trading_dates import resolve_trade_date
 from app.marketdata.domain.ports import MarketSnapshotPort, TradingCalendarPort, ZtReasonPort
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument, LocalDataMissing
@@ -310,13 +318,33 @@ class GetDragonTiger:
 
 
 class GetSectorFlow:
-    """行业 / 概念板块资金流（分页拉全，带涨跌家数与换手）。"""
+    """行业 / 概念板块资金流（分页拉全，带涨跌家数与换手）。
 
-    def __init__(self, port: MarketSnapshotPort, *, fallback=None) -> None:
+    两套口径按时刻切换（`docs/changelog.md` item 170）：
+    - **盘中**：本地 Σ成分股（`sector_flow_local` 每 5 分钟一拍的内存快照）覆盖
+      `net_inflow` / `change_pct` / `amount`，行上 `source="local"`，fact 里 `source="local"`；
+    - **收盘后**：仍读 `sector_flow_daily`（上游 15:40 落库，`source="upstream"`），并把当天
+      影子对拍结果放进 `fact.reconcile`（`max_rel_diff` / `mismatched` / 5 天留档），
+      既不覆盖上游值也不藏起差异。
+
+    没算出来的板块（sw1/sw2、动态板块、成分缺失）原样保留上游值并在 `level.flow_derived=false`
+    标原因——前端与 agent 能逐行分清这一行是谁算的。
+    """
+
+    def __init__(
+        self,
+        port: MarketSnapshotPort,
+        *,
+        fallback=None,
+        local: SectorLocalReadPort | None = None,
+        clock: Callable[[], datetime] = now_cn,
+    ) -> None:
         self._port = port
         self._fallback = fallback
+        self._local = local
+        self._clock = clock
 
-    async def execute(self, kind: str = "industry") -> ToolResult:
+    async def execute(self, kind: str = "industry", *, now: datetime | None = None) -> ToolResult:
         degraded: str | None = None
         try:
             flows = await self._port.get_sector_flow(kind)
@@ -337,8 +365,21 @@ class GetSectorFlow:
                 )
         if not flows:
             return missing("板块资金流为空", evidence="东财 push2 clist/get 板块资金流")
+        # 合并本地值之前先记住上游来源：后面的「哪天 / 缺没缺」判定仍然按上游口径写
+        upstream_source = flows[0].source
+        local_snapshot = None
+        local_stats = None
+        if self._local is not None and kind in SECTOR_LOCAL_KINDS:
+            local_snapshot = self._local.live_snapshot(now=now)
+            if local_snapshot is not None:
+                flows, local_stats = merge_local_flows(
+                    flows, local_snapshot, trade_date=local_snapshot.trade_date
+                )
         as_of = max((flow.as_of for flow in flows if flow.as_of), default=now_cn())
-        source = flows[0].source
+        if local_snapshot is not None:
+            # 本地这一拍比上游日频新：as_of 用快照时点，才不会被前端当成「15:40 的旧值」
+            as_of = local_snapshot.as_of
+        source = upstream_source
         notes = (
             [f"主源降级：{degraded}", "备用源无主力净流入字段（level.gap=net_inflow_missing）"]
             if degraded
@@ -398,18 +439,42 @@ class GetSectorFlow:
                 "up_count/down_count 读自 sector_daily（item 139 起采集写入）；历史日为 null 表示当时未采集，"
                 "不可回填（东财 clist 只给最新快照）"
             )
+        if local_snapshot is not None and local_stats is not None:
+            notes.append(
+                f"盘中本地聚合：{local_stats.derived}/{local_stats.boards} 个板块的资金值由成分股实时求和"
+                f"（{local_snapshot.as_of:%H:%M:%S}，成分股覆盖 {local_snapshot.received_codes}/"
+                f"{local_snapshot.requested_codes} 只"
+                + (f"，{local_snapshot.stale_codes} 只沿用上一拍" if local_snapshot.stale_codes else "")
+                + "）；其余板块保留上游值并标 level.flow_derived=false"
+            )
+        fact_payload = {
+            "kind": kind,
+            "trade_date": trade_date,
+            "level_trade_date": level_trade_date,
+            "stale": stale,
+            "count": len(flows),
+            "missing_count": len(flows) - len(money_rows),
+            "sectors": [flow.to_payload() for flow in flows],
+            "notes": notes,
+            "gap_fields": gap_fields,
+            # 契约只加不改：`data_source` 保留原来的 eastmoney/db/sina 口径，
+            # `source` 是给前端与 agent 用的二值口径（local 本地聚合 / upstream 上游）
+            "data_source": source,
+            "source": "local"
+            if (local_stats is not None and local_stats.derived)
+            else "upstream",
+        }
+        if local_snapshot is not None and local_stats is not None:
+            fact_payload["local"] = {
+                **local_snapshot.to_payload(),
+                "skipped": local_stats.to_payload()["skipped"],
+            }
+        if self._local is not None:
+            reconcile = format_reconcile(await self._local.recon_rows(days=5))
+            if reconcile is not None:
+                fact_payload["reconcile"] = reconcile
         return ToolResult(
-            fact={
-                "kind": kind,
-                "trade_date": trade_date,
-                "level_trade_date": level_trade_date,
-                "stale": stale,
-                "count": len(flows),
-                "missing_count": len(flows) - len(money_rows),
-                "sectors": [flow.to_payload() for flow in flows],
-                "notes": notes,
-                "gap_fields": gap_fields,
-            },
+            fact=fact_payload,
             gap=gap,
             evidence=(
                 "东财 push2 clist/get（f62 主力净流入 / f104 上涨家数 / f105 下跌家数；无板块涨停家数）"
@@ -419,6 +484,11 @@ class GetSectorFlow:
                     if source == "db"
                     else "新浪 newSinaHy 行业板块（降级源；无涨跌家数）"
                 )
+            )
+            + (
+                "；盘中资金值来自本地 Σ成分股（东财 ulist f62/f6/f3，5 分钟一拍）"
+                if local_stats is not None and local_stats.derived
+                else ""
             ),
             as_of=as_of,
         )

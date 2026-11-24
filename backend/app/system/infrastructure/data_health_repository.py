@@ -35,6 +35,7 @@ from app.shared.kernel.time import CN_TZ
 from app.system.domain.data_health import (
     TABLE_SPECS,
     OrphanAccountRef,
+    SectorFlowReconSnapshot,
     TableSpec,
     TableStat,
     TaskRunSnapshot,
@@ -135,6 +136,41 @@ def task_runs_statement(day: date, task_names: Sequence[str]) -> Select:
             _TASK_RUN.c.started_at < end,
         )
         .order_by(_TASK_RUN.c.started_at)
+    )
+
+
+#: 板块资金影子对拍留档（marketdata 写的表，这里只读汇总列；明细 details 不参与健康判定）。
+_SECTOR_FLOW_RECON = table(
+    "sector_flow_recon",
+    column("trade_date", Date),
+    column("kind", Text),
+    column("compared"),
+    column("mismatched"),
+    column("max_rel_diff"),
+    column("as_of", DateTime(timezone=True)),
+)
+
+
+def sector_flow_recon_statement(days: int) -> Select:
+    """最近 N 个交易日的对拍汇总（按日期倒序，两个 kind 都在内）。"""
+    recent = (
+        select(_SECTOR_FLOW_RECON.c.trade_date)
+        .distinct()
+        .order_by(_SECTOR_FLOW_RECON.c.trade_date.desc())
+        .limit(max(int(days), 1))
+        .scalar_subquery()
+    )
+    return (
+        select(
+            _SECTOR_FLOW_RECON.c.trade_date,
+            _SECTOR_FLOW_RECON.c.kind,
+            _SECTOR_FLOW_RECON.c.compared,
+            _SECTOR_FLOW_RECON.c.mismatched,
+            _SECTOR_FLOW_RECON.c.max_rel_diff,
+            _SECTOR_FLOW_RECON.c.as_of,
+        )
+        .where(_SECTOR_FLOW_RECON.c.trade_date.in_(recent))
+        .order_by(_SECTOR_FLOW_RECON.c.trade_date.desc(), _SECTOR_FLOW_RECON.c.kind)
     )
 
 
@@ -328,6 +364,25 @@ class SqlDataHealthRepository:
                 error=None if row.error is None else str(row.error),
             )
             for row in rows
+        )
+
+    async def sector_flow_recon(
+        self, days: int
+    ) -> tuple[SectorFlowReconSnapshot, ...]:
+        rows = (await self.session.execute(sector_flow_recon_statement(days))).all()
+        return tuple(
+            SectorFlowReconSnapshot(
+                trade_date=_as_date(row.trade_date),
+                kind=str(row.kind),
+                compared=int(row.compared or 0),
+                mismatched=int(row.mismatched or 0),
+                max_rel_diff=None
+                if row.max_rel_diff is None
+                else float(row.max_rel_diff),
+                as_of=row.as_of,
+            )
+            for row in rows
+            if row.trade_date is not None
         )
 
 

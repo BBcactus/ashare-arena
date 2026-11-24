@@ -340,6 +340,29 @@ async def lifespan(app: FastAPI):
     if settings.pulse_enabled:
         scheduler.add_interval_job("pulse", settings.pulse_interval_seconds, _pulse)
 
+    # 板块资金本地实时：盘中每 N 秒（默认 300）抓一次全市场个股资金流 → 内存快照，不落库。
+    # 与 pulse 是两条独立的 interval job（各有自己的名字与节奏），谁失败都不影响对方；
+    # 非交易时段/非竞价时段这一拍自己 skip，不空转上游。
+    async def _poll_sector_flow() -> dict:
+        return (await marketdata.poll_sector_flow.execute()).to_payload()
+
+    if settings.sector_live_enabled:
+        scheduler.add_interval_job(
+            marketdata.poll_sector_flow.NAME,
+            settings.sector_live_interval_seconds,
+            _poll_sector_flow,
+        )
+
+    # 影子对拍：15:40 上游 sector_flow_daily 落库后跑一次，本地收盘值 vs 上游逐板块比，
+    # 结果写 sector_flow_recon（留 5 天）。只读上游，不改任何值。
+    async def _reconcile_sector_flow() -> dict:
+        return (
+            await marketdata.reconcile_sector_flow.execute(now_cn().date())
+        ).to_dict()
+
+    if settings.sector_live_enabled:
+        scheduler.add_daily_job("sector-flow-recon", time(15, 45), _reconcile_sector_flow)
+
     # 盘中行情快照：持仓 ∪ agent 观察池 ∪ 当日强势股 ∪ 手工配置 → quote_tick / quote_book。
     # 范围与上限是硬约束（全市场 5000+ 只每 30 秒会打爆库与上游），理由见
     # docs/collection-schedule.md「行情快照采集」。

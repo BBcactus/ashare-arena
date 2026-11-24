@@ -23,6 +23,7 @@ from app.system.domain.data_health import (
     DataHealthReport,
     OrphanAccountRef,
     ScheduleCheck,
+    SectorFlowReconSnapshot,
     TableFreshness,
     TableSpec,
     TableStat,
@@ -33,6 +34,7 @@ from app.system.domain.data_health import (
     median_baseline,
     recent_trading_days,
     schedule_anomalies,
+    sector_flow_recon_anomalies,
     trading_lag,
 )
 
@@ -58,6 +60,10 @@ class DataHealthStorePort(Protocol):
         self, day: date, task_names: Sequence[str]
     ) -> Sequence[TaskRunSnapshot]: ...
 
+    async def sector_flow_recon(
+        self, days: int
+    ) -> Sequence[SectorFlowReconSnapshot]: ...
+
 
 class CalendarPort(Protocol):
     async def get_calendar(self) -> TradingCalendar: ...
@@ -69,6 +75,9 @@ _COUNT_KEYS: Mapping[str, str] = {
     "index_meta": "code",
     "principal": "id",
 }
+
+#: 板块资金影子对拍在健康看板上回看的交易日数（与留档天数一致）。
+RECON_HEALTH_DAYS = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,10 +185,16 @@ class GetDataHealth:
             orphan_accounts=orphan_accounts,
         )
         schedule = await self._schedule_checks(as_of, trading_calendar)
+        # 板块资金影子对拍：有偏差就进同一条 anomalies 流（读 `sector_flow_recon` 留档，不写）
+        recon = await self._store.sector_flow_recon(RECON_HEALTH_DAYS)
         # 时点任务的问题也进同一条 anomalies 流（看板/告警只认这一处），fail 排前面。
         anomalies = tuple(
             sorted(
-                (*anomalies, *schedule_anomalies(schedule)),
+                (
+                    *anomalies,
+                    *schedule_anomalies(schedule),
+                    *sector_flow_recon_anomalies(recon),
+                ),
                 key=lambda item: 0 if item.severity == "fail" else 1,
             )
         )

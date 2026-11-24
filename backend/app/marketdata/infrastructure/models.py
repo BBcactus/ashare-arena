@@ -351,6 +351,32 @@ class SectorMeta(Base):
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class SectorFlowRecon(Base):
+    """板块资金「本地 Σ成分股 vs 上游」的影子对拍留档（每天每 kind 一行，只留 5 天）。
+
+    不是业务表：读路径不依赖它，唯一的用途是回答「本地口径能不能替代上游」——
+    连续 5 天 `compared > 0 且 mismatched/compared ≤ 1%` 才算够格（见 `docs/changelog.md`
+    item 170）。按 `(trade_date, kind)` 幂等 upsert，`prune` 由对拍用例自己清。
+    """
+
+    __tablename__ = "sector_flow_recon"
+    __table_args__ = (Index("ix_sector_flow_recon_date", "trade_date"),)
+
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    kind: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    boards: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    compared: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    mismatched: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    skipped_no_members: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    skipped_dynamic: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    skipped_missing: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    max_rel_diff: Mapped[Decimal | None] = mapped_column(RATIO)
+    median_rel_diff: Mapped[Decimal | None] = mapped_column(RATIO)
+    details: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    as_of: Mapped[datetime | None] = mapped_column(TZ)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
 class News(Base):
     """资讯。id 带来源前缀（cls-/wscn-/ths-/em-），必须定时落库（源站会翻页丢失）。"""
 

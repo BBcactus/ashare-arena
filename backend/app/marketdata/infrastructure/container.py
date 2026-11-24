@@ -57,6 +57,7 @@ from app.marketdata.application.lhb_history import (
 )
 from app.marketdata.application.lhb_view import enrich_lhb_rows
 from app.marketdata.application.search import GetIndexSnapshot, ResolveCode, SearchMarket
+from app.marketdata.application.sector_flow_local import PollSectorFlow, ReconcileSectorFlow
 from app.marketdata.application.sector_view import (
     GetSectorBoard,
     GetSectorPool,
@@ -79,6 +80,7 @@ from app.marketdata.infrastructure.db_snapshot import (
 )
 from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.sector_flow_local import LocalSectorFlowAdapter
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.marketdata.infrastructure.transport import build_client
 from app.shared.infra.cache import TTLCache
@@ -167,6 +169,10 @@ class MarketDataContainer:
         self.get_lhb_detail: GetLhbDetail | None = None
         self.get_ranking: GetRanking | None = None
         self.get_minute: GetMinuteBars | None = None
+        # 板块资金本地实时（盘中 Σ成分股 → 内存快照 / 收盘影子对拍）
+        self.sector_live: LocalSectorFlowAdapter | None = None
+        self.poll_sector_flow: PollSectorFlow | None = None
+        self.reconcile_sector_flow: ReconcileSectorFlow | None = None
 
     def _source(self, name: str, plugins: str, *, capability: str | None = None) -> Any:
         """按 (源名, 用途) 记忆化实例化：同一个源不会重复建连接池/适配器。"""
@@ -293,7 +299,20 @@ class MarketDataContainer:
         self.get_dt_pool = GetDtPool(self.snapshot_port, self.calendar)
         self.get_sprint_pool = GetSprintPool(self.snapshot_port)
         self.get_dragon_tiger = GetDragonTiger(self.snapshot_port, self.calendar)
-        self.get_sector_flow = GetSectorFlow(self.snapshot_port, fallback=self.sina)
+        # 注意传的是 market_repo_scope（产出 SqlSyncRepository），不是裸 session_scope：
+        # 盘中读、收盘对拍写都走同一个仓储，对拍只写 sector_flow_recon 一张汇总表。
+        self.sector_live = LocalSectorFlowAdapter(
+            market_repo_scope,
+            self.eastmoney,
+            max_age_seconds=max(s.sector_live_interval_seconds * 2, 600.0),
+        )
+        self.poll_sector_flow = PollSectorFlow(
+            self.sector_live, interval_seconds=s.sector_live_interval_seconds
+        )
+        self.reconcile_sector_flow = ReconcileSectorFlow(self.sector_live)
+        self.get_sector_flow = GetSectorFlow(
+            self.snapshot_port, fallback=self.sina, local=self.sector_live
+        )
         # kind 校验要读 sector_meta，所以带上读库 scope（不给 kind 时不会查库）
         self.get_sector_members = GetSectorMembers(self.primary, market_repo_scope)
         # 板块资金流历史是逐日终值：只读库（15:40 采集），库空报缺口，不再现场打 daykline

@@ -79,6 +79,11 @@ class Settings(BaseSettings):
     # 盘中巡检（pulse）：涨停/炸板/板块异动/持仓止损止盈 → 事件
     pulse_enabled: bool = True
     pulse_interval_seconds: float = 300.0
+    # 板块资金本地实时（Σ成分股个股资金流 → 内存快照，不落库）：
+    # 盘中 5 分钟一拍，只覆盖 09:30–11:30 / 13:00–15:00 + 15:00 后一轮收尾。
+    # 与 pulse 各占自己的 interval job 名（sector-flow-live），互不影响。
+    sector_live_enabled: bool = True
+    sector_live_interval_seconds: float = 300.0
     # watch 评估（agent 观察池命中涨跌停 → market.watch_hit 定向唤醒 owner）
     watch_eval_enabled: bool = True
     watch_eval_interval_seconds: float = 30.0

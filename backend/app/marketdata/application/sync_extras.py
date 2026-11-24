@@ -127,13 +127,26 @@ class SyncStockFlows:
             target, list(rows.values()), ingested_at=ingested_at
         )
         await self._repo.commit()
-        return ok(
-            {
+        # 覆盖度要显式报：全市场口径下总有一批退市/停牌代码上游不返回（11-23 实测 5570 只里
+        # 约 92 只在 sector_member 里但已无日线），不足 90% 才当缺口说，别把「正常少量缺」
+        # 和「整批断连」混成同一件事。
+        coverage = written / len(wanted)
+        gaps: list[str] = []
+        if coverage < 0.9:
+            gaps.append(
+                f"个股资金流只覆盖 {written}/{len(wanted)}（{coverage:.1%}）：上游 ulist 未返回的代码"
+                "通常是退市/停牌，板块聚合会相应少算这些成分"
+            )
+        # 直接构造 ToolResult：`ok()` 不接受 gap，传进去会掉进 extra 里静默丢掉（踩过）
+        return ToolResult(
+            fact={
                 "trade_date": target.isoformat(),
                 "requested": len(wanted),
                 "written": written,
+                "coverage": round(coverage, 4),
                 "missing": [code for code in wanted if code not in rows][:20],
             },
+            gap="；".join(gaps) or None,
             evidence="东财 ulist.np/get（f62/f184/f66/f69/f72/f75/f84/f87）",
             as_of=ingested_at,
         )
