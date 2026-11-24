@@ -8,6 +8,7 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
 import { apiGet } from "@/lib/api";
+import { toNumber } from "@/lib/format";
 import { useMarketLive } from "@/lib/market-clock";
 import type {
   BoardHistoryFact,
@@ -302,8 +303,20 @@ export function useSprintPool() {
   });
 }
 
-/** 板块资金流：10s 刷新。 */
-export function useSectorFlow(kind: "industry" | "concept" = "industry", page = 1, pageSize = 50) {
+/**
+ * 板块资金流：盘中 5 分钟一轮。
+ *
+ * 节奏由数据源决定，不由页面决定：`sector-flow-live` 采集任务本身 300s 拍一次全市场资金流
+ * （`backend/app/marketdata/application/sector_flow_local.py`），后端读的是这一拍的内存快照。
+ * 前端比它快就是空转（同一拍重复拉），比它慢就会落后一拍——所以跟它对齐到 300s。
+ * 盘后整块数据定格，`useMarketLive()` 关掉轮询。
+ */
+export function useSectorFlow(
+  kind: "industry" | "concept" = "industry",
+  page = 1,
+  pageSize = 50,
+  enabled = true,
+) {
   const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "sector-flow", kind, page, pageSize],
@@ -313,9 +326,50 @@ export function useSectorFlow(kind: "industry" | "concept" = "industry", page = 
         page,
         page_size: pageSize,
       }),
-    refetchInterval: live ? 10000 : false,
+    enabled,
+    refetchInterval: live && enabled ? 300_000 : false,
     staleTime: 5_000,
   });
+}
+
+/**
+ * 板块资金流两端：净流入前 N / 净流出前 N。
+ *
+ * 后端按 `net_inflow` 降序返回（缺数据的沉底），所以「靠前」就是第一页、「靠后」就是最后一页；
+ * 两页都只要 N 条（这里给尾页留 2N 的余量，好让缺资金流的行被过滤掉后仍凑得齐）。
+ * `net_inflow=null` 是「上游没有这一行」，不参与排名，也绝不补成 0。
+ *
+ * 尾页要等首页知道总数后才算得出来，所以先 `enabled: false` 挂着——否则会先按总数未知的
+ * 第 1 页拉一次（跟首页同一份数据），之后还多一个常驻轮询的空查询。
+ */
+export function useSectorFlowEnds(
+  kind: "industry" | "concept",
+  size = 6,
+) {
+  const head = useSectorFlow(kind, 1, size);
+  const total = head.data?.fact?.count ?? 0;
+  const tailSize = size * 2;
+  const tailPage = Math.max(1, Math.ceil(total / tailSize));
+  const tail = useSectorFlow(kind, tailPage, tailSize, total > 0);
+
+  const inflow = (head.data?.fact?.sectors ?? [])
+    .filter((row) => toNumber(row.net_inflow) !== null)
+    .slice(0, size);
+  const outflow = (tail.data?.fact?.sectors ?? [])
+    .filter((row) => toNumber(row.net_inflow) !== null)
+    .slice(-size)
+    .reverse();
+
+  return {
+    fact: head.data?.fact ?? null,
+    asOf: head.data?.as_of ?? null,
+    inflow,
+    outflow,
+    isLoading: head.isLoading || tail.isLoading,
+    isError: head.isError,
+    error: head.error,
+    refetch: head.refetch,
+  };
 }
 
 /* -------------------- 个股详情（现价与五档 5 秒一轮，K 线按需） -------------------- */

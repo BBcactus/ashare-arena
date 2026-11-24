@@ -129,7 +129,16 @@ export function PoolRows({
   onSelect,
   tone,
 }: {
-  rows: Array<{ board_code: string; board_name: string; main_net?: string | null; change_pct?: string | null }>;
+  rows: Array<{
+    board_code: string;
+    board_name: string;
+    main_net?: string | null;
+    change_pct?: string | null;
+    /** 行来源标记：本地口径下没算出来的行标「上游」。 */
+    mark?: string | null;
+    /** 悬停说明（本地算不出的原因 / 缺数据）。 */
+    note?: string | null;
+  }>;
   onSelect: (code: string) => void;
   tone: "in" | "out";
 }) {
@@ -140,23 +149,36 @@ export function PoolRows({
   return (
     <div className="divide-y">
       {rows.map((row) => {
-        const net = toNumber(row.main_net) ?? 0;
+        // `main_net` 为 null 是「上游没有这一行」，不是 0：显示「—」并且不画条。
+        const net = toNumber(row.main_net);
         return (
           <button
             key={row.board_code}
             type="button"
             onClick={() => onSelect(row.board_code)}
             className="flex w-full items-center gap-2 py-1.5 text-left text-xs hover:bg-muted/60"
+            title={row.note ?? undefined}
           >
-            <span className="min-w-0 flex-1 truncate">{row.board_name}</span>
+            <span className="min-w-0 flex-1 truncate">
+              {row.board_name}
+              {row.mark ? (
+                <span className="ml-1 rounded bg-muted px-1 text-[9px] font-normal text-muted-foreground">
+                  {row.mark}
+                </span>
+              ) : null}
+            </span>
             <span className="h-1.5 w-16 overflow-hidden rounded-full bg-muted">
-              <span
-                className={cn("block h-full rounded-full", tone === "in" ? "bg-up/70" : "bg-down/70")}
-                style={{ width: `${Math.max(4, (Math.abs(net) / max) * 100)}%` }}
-              />
+              {net === null ? null : (
+                <span
+                  className={cn("block h-full rounded-full", tone === "in" ? "bg-up/70" : "bg-down/70")}
+                  style={{ width: `${Math.max(4, (Math.abs(net) / max) * 100)}%` }}
+                />
+              )}
             </span>
             <span className={cn("w-16 text-right tabular-nums", changeClass(net))}>
-              {`${Math.abs(net) >= 1e8 ? `${(net / 1e8).toFixed(2)}亿` : `${(net / 1e4).toFixed(0)}万`}`}
+              {net === null
+                ? "—"
+                : `${Math.abs(net) >= 1e8 ? `${(net / 1e8).toFixed(2)}亿` : `${(net / 1e4).toFixed(0)}万`}`}
             </span>
             <span className={cn("hidden w-14 text-right tabular-nums sm:block", changeClass(row.change_pct))}>
               {formatRatioPct(row.change_pct)}

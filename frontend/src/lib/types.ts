@@ -268,26 +268,109 @@ export interface DragonTigerFact {
   notes: string[];
 }
 
-/** 板块资金流水位（net_inflow_pct 是 ratio，0.0142 = 1.42%）。 */
+/**
+ * 板块资金流水位（net_inflow_pct / net_flow_ratio 都是 ratio，0.0142 = 1.42%）。
+ *
+ * `flow_derived` 起区分「这一行的资金是谁算的」（item 170）：true = 盘中由本地 Σ成分股
+ * 实时算出，看 `net_flow_ratio`；false = 保留上游日频值，`local_gap` 说明算不出的原因。
+ * 字段缺失（老后端）按上游看，不要当成「本地算出来但为 0」。
+ */
 export interface SectorFlowLevel {
-  net_inflow_pct?: string;
+  net_inflow_pct?: string | null;
+  /** 该行资金是否由本地聚合算出；缺字段 = 老后端 / 非本地口径。 */
+  flow_derived?: boolean;
+  /** 本地没算出来的原因码（`sector_flow.*`），只在 flow_derived=false 时有。 */
+  local_gap?: string | null;
+  /** 本地口径的主力净流入占比 = Σmain_net / Σamount（与上游 main_pct 同口径）。 */
+  net_flow_ratio?: string | null;
+  member_count?: number | null;
+  member_flow_count?: number | null;
+  member_flow_coverage?: number | null;
+  /** 本地这一拍的时点。 */
+  local_as_of?: string | null;
+  /** 行级其它上游字段（水位 / 涨停家数 …），不逐个声明。 */
   [key: string]: unknown;
 }
 
 export interface SectorFlowItem {
   sector_code: string;
   sector_name: string;
-  net_inflow: string;
+  kind?: string;
+  /** 资金流为 null 表示上游没有这一行（`flow_missing=true`），不是 0。 */
+  net_inflow: string | null;
+  change_pct?: string | null;
+  amount?: string | null;
+  turnover_pct?: string | null;
+  up_count?: number | null;
+  down_count?: number | null;
+  flow_missing?: boolean;
+  flow_trade_date?: string | null;
   level: SectorFlowLevel;
   as_of: string | null;
   ingested_at: string | null;
+  /** 行来源：local（本地聚合）/ db / eastmoney / sina … */
   source: string;
+}
+
+/** 盘中本地聚合这一拍的信息（两档口径的「本地」一侧）。 */
+export interface SectorFlowLocal {
+  source?: string;
+  as_of?: string | null;
+  trade_date?: string | null;
+  /** boards / derived_boards 是全市场（行业 + 概念）口径，不是当前 kind 的数量。 */
+  boards?: number;
+  derived_boards?: number;
+  requested_codes?: number;
+  received_codes?: number;
+  code_coverage?: number | null;
+  stale_codes?: number;
+  failed_batches?: number;
+  elapsed_seconds?: number;
+  /** 按 gap 原因码计数（当前 kind 的没算出来的板块）。 */
+  skipped?: Record<string, number> | null;
+}
+
+export interface SectorFlowReconcileKind {
+  compared: number;
+  mismatched: number;
+  max_rel_diff: number | null;
+}
+
+/** 收盘后 15:45 的影子对拍摘要（`sector_flow_recon` 留档近 5 个交易日）。 */
+export interface SectorFlowReconcile {
+  trade_date: string;
+  compared: number;
+  mismatched: number;
+  max_rel_diff?: number | null;
+  clean_ratio?: number | null;
+  kinds?: Record<string, SectorFlowReconcileKind>;
+  history?: {
+    trade_date: string;
+    kind: string;
+    compared: number;
+    mismatched: number;
+    max_rel_diff: number | null;
+  }[];
 }
 
 export interface SectorFlowFact {
   pagination?: PaginationMeta;
+  kind?: string;
+  /** 资金流数据日（上游口径）；盘中本地聚合时可能为空。 */
+  trade_date?: string | null;
+  level_trade_date?: string | null;
+  stale?: boolean;
   count: number;
+  missing_count?: number;
   sectors: SectorFlowItem[];
+  notes?: string[];
+  gap_fields?: string[];
+  /** 原始数据源（eastmoney / db / sina / local …），契约只加不改。 */
+  data_source?: string;
+  /** 二值口径：local = 盘中本地聚合，upstream = 上游；缺字段 = 老后端。 */
+  source?: "local" | "upstream";
+  local?: SectorFlowLocal | null;
+  reconcile?: SectorFlowReconcile | null;
 }
 
 /** 个股排序字段（与后端 SORTS 对齐）。 */

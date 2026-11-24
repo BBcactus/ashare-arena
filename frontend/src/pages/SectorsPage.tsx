@@ -4,18 +4,32 @@ import { ArrowLeft, Search } from "lucide-react";
 
 import { PoolRows, SectorRankList, SortSwitch } from "@/components/market/sector-rank-list";
 import { SectorDetail } from "@/components/market/sector-detail";
+import { SectorFlowSource } from "@/components/market/sector-flow-source";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useSectorBoard, useSectorPool, useSectorProfile } from "@/lib/queries";
-import type { SectorBoardRow } from "@/lib/types";
+import { useSectorBoard, useSectorFlowEnds, useSectorProfile } from "@/lib/queries";
+import { isUpstreamValueRow, rowValueHint } from "@/lib/sector-flow";
+import type { SectorBoardRow, SectorFlowFact, SectorFlowItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const KINDS = [
   { key: "industry", label: "行业" },
   { key: "concept", label: "概念" },
 ] as const;
+
+/** 资金流行 → 资金池行。本地口径下没算出来的行标「上游」，缺值不补 0。 */
+function toPoolRow(row: SectorFlowItem, fact: SectorFlowFact | null) {
+  return {
+    board_code: row.sector_code,
+    board_name: row.sector_name,
+    main_net: row.net_inflow,
+    change_pct: row.change_pct ?? null,
+    mark: isUpstreamValueRow(row, fact) ? "上游" : null,
+    note: rowValueHint(row, fact),
+  };
+}
 
 /** 板块页（资金池 + 板块榜 + 详情）。 */
 export function SectorsPage() {
@@ -38,12 +52,22 @@ export function SectorsPage() {
   };
 
   const boardQuery = useSectorBoard(kind, page, 50, sort, keyword || undefined);
-  const poolQuery = useSectorPool(kind, 6);
+  // 资金池走 sector-flow 两端（净流入前 N / 净流出前 N）：盘中 5 分钟跟本地快照，
+  // 不像原先 sector-pool 那样停在上一个资金流日。
+  const flowQuery = useSectorFlowEnds(kind, 6);
   const fact = boardQuery.data?.fact;
   const rows = fact?.boards ?? [];
   const selectedCode = board ?? rows[0]?.board_code ?? null;
   const profileQuery = useSectorProfile(selectedCode);
-  const pool = poolQuery.data?.fact;
+  const flowFact = flowQuery.fact;
+  const inflowRows = useMemo(
+    () => flowQuery.inflow.map((row) => toPoolRow(row, flowFact)),
+    [flowQuery.inflow, flowFact],
+  );
+  const outflowRows = useMemo(
+    () => flowQuery.outflow.map((row) => toPoolRow(row, flowFact)),
+    [flowQuery.outflow, flowFact],
+  );
 
   const selected = useMemo(
     () => rows.find((row) => row.board_code === selectedCode) ?? null,
@@ -97,30 +121,38 @@ export function SectorsPage() {
         <SortSwitch value={sort} onChange={(next) => patch({ sort: next, page: null })} />
       </div>
 
+      <SectorFlowSource fact={flowFact} asOf={flowQuery.asOf} className="px-0.5" />
+
       <Card>
         <CardHeader className="space-y-0 pb-2 pt-4">
           <CardTitle className="flex items-center justify-between text-sm">
-            <span>{kind === "concept" ? "概念" : "行业"}资金池</span>
-            <span className="text-[10px] font-normal text-muted-foreground">
-              {pool?.trade_date ?? "—"} · 主力净流入
-            </span>
+            <span>{kind === "concept" ? "概念" : "行业"}资金</span>
+            <span className="text-[10px] font-normal text-muted-foreground">主力净流入</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="grid gap-x-6 gap-y-2 pb-3 sm:grid-cols-2">
           <div>
             <p className="mb-1 text-[10px] text-muted-foreground">净流入靠前</p>
-            {poolQuery.isLoading ? (
+            {flowQuery.isLoading ? (
               <Skeleton className="h-24 w-full" />
+            ) : flowQuery.isError ? (
+              <p className="py-3 text-center text-[11px] text-muted-foreground">
+                {flowQuery.error?.message ?? "板块资金流不可用"}
+              </p>
             ) : (
-              <PoolRows rows={pool?.inflow ?? []} onSelect={(code) => patch({ board: code })} tone="in" />
+              <PoolRows rows={inflowRows} onSelect={(code) => patch({ board: code })} tone="in" />
             )}
           </div>
           <div>
             <p className="mb-1 text-[10px] text-muted-foreground">净流出靠前</p>
-            {poolQuery.isLoading ? (
+            {flowQuery.isLoading ? (
               <Skeleton className="h-24 w-full" />
+            ) : flowQuery.isError ? (
+              <p className="py-3 text-center text-[11px] text-muted-foreground">
+                {flowQuery.error?.message ?? "板块资金流不可用"}
+              </p>
             ) : (
-              <PoolRows rows={pool?.outflow ?? []} onSelect={(code) => patch({ board: code })} tone="out" />
+              <PoolRows rows={outflowRows} onSelect={(code) => patch({ board: code })} tone="out" />
             )}
           </div>
         </CardContent>
