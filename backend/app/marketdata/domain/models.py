@@ -775,6 +775,22 @@ class FlowTick:
     change_pct: RATIO | None = None
 
 
+#: 两融余额按「元」口径的量级下限：单日全市场两融余额是万亿量级（≈2e12），
+#: 而「亿元」口径只有万量级（≈2e4）。低于 10 亿元只可能是把亿元当元写了。
+#: item 155：2026-11-19 的旧 importer 就是这么把 9 行亿元值写进来的。
+MARGIN_YUAN_FLOOR = Decimal(1_000_000_000)
+
+
+def margin_amounts_look_yuan(*amounts: Decimal | None) -> bool:
+    """三列两融金额的数量级是否像契约口径「元」。
+
+    只做量级判断，不猜单位：非空金额的绝对值都必须 >= `MARGIN_YUAN_FLOOR`。
+    `None` 表示这一列没采到（如 11-09 全 NULL 行），不参与判断；三列全 `None` 也返回 True
+    （「没有值」不是「单位错了」，别让修数脚本去动它）。
+    """
+    return all(value is None or abs(value) >= MARGIN_YUAN_FLOOR for value in amounts)
+
+
 @dataclass(frozen=True, slots=True)
 class MarginTradeRow:
     """两融交易余额（融资 / 融券 / 合计），单位元。"""

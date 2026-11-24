@@ -519,9 +519,22 @@ ingested_at         timestamptz
 > upsert（按 `trade_date` 幂等，只补最新、不做历史回补）。上游只提供三列：`RZYE` 融资余额、`RQYE` 融券余额、
 > `RZRQYE` 两融余额，单位**元**。新鲜度判定容一天滞后（`TableSpec.allowed_lag_days=1`），因为 T+1 发布本身就会比最近交易日慢一天。
 >
-> **存量口径提醒**：11-06 ~ 11-18 的 9 行来自 2026-11-19 的旧 importer，金额列存的是「亿元」（如 `margin_balance=21898.41`），
-> 与现契约「元」不一致；11-20 起的新行是元。读侧只有 `latest_margin()`（取最新一行，即新行），这 9 行不在展示路径上。
-> 若要拿它们做历史比较，先 ×1e8 归一，或重导。
+> **存量口径已归一（item 155，2026-11-24）**：11-06 ~ 11-18 的 9 行来自 2026-11-19 的旧
+> importer（`backend/scripts/import_from_longtou.py`，已删除），金额列原样存的是源库的「亿元」
+> （如 `margin_balance=21898.41`），与现契约「元」差 1e8。已用一次性脚本
+> `backend/scripts/fix_margin_history_units.py --apply` 把**有值的 8 行** ×1e8 换算成元；
+> 11-09 那一行三列本来就是 NULL（源库缺数），没有单位可换、保持 NULL。换算**不改**
+> `ingested_at`（保留原始入库时点，订正记录见 `docs/changelog.md`）。
+>
+> **单位判据与守卫**：`margin_amounts_look_yuan()`（`app/marketdata/domain/models.py`）只做量级判断——
+> 非空金额绝对值必须 ≥ `MARGIN_YUAN_FLOOR`（1e9，10 亿元）。单日全市场两融余额是万亿量级
+> （≈2e12），亿元口径只有万量级（≈2e4），中间没有灰色地带。三处生效：
+> ①`SyncMarginTrade.execute` 拿到亿元量级就返回 `gap`、不落库；②`SqlSyncRepository.upsert_margin_trade`
+> 是所有写入的收口点，量级不对直接 `ValueError` 拒写；③`backend/tests/test_margin_units.py`
+> 对真库整表断言「不存在亿元行」（连不上库则 skip）。
+>
+> **历史对比/回测**：现在整表都是元，直接用；不需要再 ×1e8。再出现亿元量级只可能是新写入
+> 绕过了上面两道守卫（例如用裸 SQL 的一次性 importer），跑一遍脚本的 dry-run 就能盘点出来。
 
 ### lhb_record / lhb_seat / lhb_org（龙虎榜原始三表）
 

@@ -30,6 +30,7 @@ from app.marketdata.domain.models import (
     SecuritySyncResult,
     ZbStock,
     ZtStock,
+    margin_amounts_look_yuan,
 )
 from app.marketdata.domain.sentiment import normalize_premium_ratio
 from app.marketdata.domain.turnover import turnover_rate
@@ -1072,6 +1073,16 @@ class SqlSyncRepository:
 
     # -------------------------------------------------------------- 两融交易
     async def upsert_margin_trade(self, row, *, ingested_at: datetime) -> int:
+        # 单位收口（item 155）：所有两融写入都经这里，亿元量级直接拒写。
+        # 读侧只有最新一行，脏行要等历史对比/回测才暴露，所以拦在写入口最便宜。
+        if not margin_amounts_look_yuan(
+            row.margin_balance, row.margin_finance, row.margin_securities
+        ):
+            raise ValueError(
+                "两融金额数量级不像「元」（疑似亿元）："
+                f"{row.trade_date} balance={row.margin_balance} "
+                f"finance={row.margin_finance} securities={row.margin_securities}"
+            )
         table = MarginTradeDaily
         values = {
             "trade_date": row.trade_date,
