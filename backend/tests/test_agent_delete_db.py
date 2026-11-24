@@ -68,9 +68,14 @@ def _user_ctx() -> UserContext:
     )
 
 
-@pytest_asyncio.fixture(scope="session", loop_scope=LOOP_SCOPE)
+@pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
 async def delete_client() -> AsyncIterator[AsyncClient]:
-    """真 app + 冒充业主的 `require_user`；不跑 lifespan（删除用例不依赖容器）。"""
+    """真 app + 冒充业主的 `require_user`；不跑 lifespan（删除用例不依赖容器）。
+
+    **必须是函数级**：`dependency_overrides` 挂在进程里唯一的 `app` 上，session 级
+    会让「冒充业主 999151」泄漏到后面所有模块（item 153 的 `/my/*` 真库用例就撞上过，
+    请求全部落到不存在的 999151）。用完即清。
+    """
     from app.main import app
 
     try:

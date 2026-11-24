@@ -7,6 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet, apiPost } from "@/lib/api";
 import type { MyAccount } from "@/lib/account-types";
 import type {
+  CapitalDepositResult,
   CapitalPool,
   CapitalTransferList,
 } from "@/lib/capital-types";
@@ -41,6 +42,27 @@ export function useOpenCapitalAccount() {
   return useMutation({
     mutationFn: (input: { name: string; amount: string }) =>
       apiPost<MyAccount>("/my/accounts", input),
+    onSuccess: () => invalidateAll(queryClient),
+  });
+}
+
+/**
+ * owner 自助模拟入账（模拟盘额度，不涉及真实资金）。
+ * `requestId` 由调用方在弹窗打开时生成、重试期间保持不变——网络超时重试不会加两次。
+ */
+export function useDepositCapital() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      amount: string;
+      note?: string;
+      requestId: string;
+    }) =>
+      apiPost<CapitalDepositResult>("/my/capital/deposit", {
+        amount: input.amount,
+        note: input.note ?? "",
+        request_id: input.requestId,
+      }),
     onSuccess: () => invalidateAll(queryClient),
   });
 }

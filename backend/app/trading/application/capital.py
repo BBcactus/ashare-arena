@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
@@ -326,6 +327,137 @@ class ListUserCapitals:
 
     async def execute(self, search: str = "") -> list[CapitalPoolRow]:
         return await self.repo.list_user_capitals(search)
+@dataclass(frozen=True, slots=True)
+class DepositResult:
+    """一次自助模拟入账的结果。
+
+    `daily_used` 含本笔（重复提交时 = 库里已落那笔之后当天的累计），供接口回显额度。
+    池对象是加钱之后的快照；重复提交时是当前池（不等于那笔当时的水位）。
+    """
+
+    pool: UserCapitalPool
+    transfer: CapitalTransferRecord
+    duplicate: bool
+    daily_used: Decimal
+
+
+@dataclass(slots=True)
+class DepositCapital:
+    """owner 自助模拟入账（item 153）。
+
+    与 `AdminGrantCapital` 的区别是**语义**而不是金额：这条是用户给自己加模拟盘额度，
+    审计 actor 是 owner 本人、运算符 `user:<principal_id>`；管理员那条是代操作，
+    actor 是 admin、必须填备注。两条都只动池（total 与 available 同步加），
+    账户侧必须再走 `AllocateCapital` 才能拿到钱。
+    """
+
+    repo: TradingRepository
+
+    async def execute(
+        self,
+        *,
+        principal_id: int,
+        amount: Decimal | str | float,
+        max_per_request: Decimal | str | float,
+        daily_limit: Decimal | str | float,
+        note: str = "",
+        idempotency_key: str | None = None,
+    ) -> DepositResult:
+        value = _amount(amount)
+        per_request = _amount(max_per_request)
+        per_day = _amount(daily_limit)
+        clean_note = (note or "").strip()
+        if len(clean_note) > 64:
+            raise InvalidArgument("备注最多 64 个字符", code="capital.note_too_long")
+        dedupe_key = _deposit_dedupe_key(principal_id, idempotency_key)
+
+        pool = await EnsureUserCapital(self.repo).execute(
+            principal_id, for_update=True
+        )
+        # 先锁池再查 dedupe（与 Allocate/Withdraw 同序）：并发同键请求串行，
+        # 后来者看到已落库的流水直接返回；上限检查排在后面，重放不会被额度变化打成 422。
+        if dedupe_key:
+            existing = await self.repo.get_capital_transfer_by_dedupe(dedupe_key)
+            if existing is not None:
+                return DepositResult(
+                    pool=pool,
+                    transfer=existing,
+                    duplicate=True,
+                    daily_used=await self._used_today(principal_id),
+                )
+        if value > per_request:
+            raise InvalidArgument(
+                f"单次模拟入账上限 {per_request}，本次 {value}",
+                code="capital.deposit_over_request_limit",
+                detail={
+                    "max_per_request": str(per_request),
+                    "amount": str(value),
+                },
+            )
+        used = await self._used_today(principal_id)
+        if used + value > per_day:
+            raise InvalidArgument(
+                f"今日模拟入账额度 {per_day}，已用 {used}，本次 {value}",
+                code="capital.deposit_over_daily_limit",
+                detail={
+                    "daily_limit": str(per_day),
+                    "daily_used": str(used),
+                    "amount": str(value),
+                },
+            )
+
+        pool.total_capital = money(pool.total_capital + value)
+        pool.available_capital = money(pool.available_capital + value)
+        await self.repo.save_user_capital(pool)
+        transfer = await self.repo.add_capital_transfer(
+            CapitalTransferRecord(
+                principal_id=principal_id,
+                account_id=None,
+                kind=CapitalTransferKind.DEPOSIT,
+                amount=value,
+                pool_balance_after=pool.available_capital,
+                account_balance_after=None,
+                note=clean_note or "模拟入账",
+                operator=_operator(principal_id),
+                dedupe_key=dedupe_key or None,
+            )
+        )
+        await self.repo.commit()
+        return DepositResult(
+            pool=pool,
+            transfer=transfer,
+            duplicate=False,
+            daily_used=money(used + value),
+        )
+
+    async def _used_today(self, principal_id: int) -> Decimal:
+        return await deposit_used_today(self.repo, principal_id)
+
+
+async def deposit_used_today(repo: TradingRepository, principal_id: int) -> Decimal:
+    """今天（北京时间自然日）已模拟入账的总额；池接口与额度校验共用同一口径。"""
+    return await repo.sum_capital_transfers(
+        principal_id,
+        kind=CapitalTransferKind.DEPOSIT,
+        since=_day_start_cn(),
+    )
+
+
+def _day_start_cn() -> datetime:
+    """每日额度窗口按**自然日**（北京时间 00:00 重置），与交易日/开盘无关。"""
+    return now_cn().replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _deposit_dedupe_key(principal_id: int, idempotency_key: str | None) -> str:
+    """幂等键加主体命名空间：同一个客户端 key 不会串到别人或别的业务上。"""
+    raw = (idempotency_key or "").strip()
+    if not raw:
+        return ""
+    if len(raw) > 64:
+        raise InvalidArgument(
+            "幂等键最多 64 个字符", code="capital.idempotency_key_too_long"
+        )
+    return f"capital:deposit:{principal_id}:{raw}"
 
 
 async def refund_archived_account(

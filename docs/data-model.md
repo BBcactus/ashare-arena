@@ -910,7 +910,7 @@ created_at       timestamptz
 ```
 id                bigint PK
 principal_id      bigint UNIQUE        -- kind=user 的 principal
-total_capital     Decimal(18,2)        -- 累计获得本金（管理员充值累加，只增不减）
+total_capital     Decimal(18,2)        -- 累计获得本金（管理员充值 + 自助模拟入账，只增不减）
 available_capital Decimal(18,2)        -- 池中可用（分配扣、转出/归档回流加）
 created_at / updated_at timestamptz
 ```
@@ -923,13 +923,14 @@ created_at / updated_at timestamptz
 ```
 id                    bigint PK
 principal_id          bigint
-account_id            bigint NULL      -- 管理员充值入池时为 NULL
-kind                  text             -- allocate / withdraw / refund / admin_grant
+account_id            bigint NULL      -- 只入池不落账户时为 NULL（admin_grant / deposit）
+kind                  text             -- allocate / withdraw / refund / admin_grant / deposit
 amount                Decimal(18,2)    -- 正数
 pool_balance_after    Decimal(18,2)
 account_balance_after Decimal(18,2) NULL
 note                  text
 operator              text             -- user:<principal_id> / admin:<admin_id>
+                                          --   deposit 恒为 user:<principal_id>（自助入账）
 dedupe_key            text NULL        -- UNIQUE WHERE dedupe_key IS NOT NULL（幂等）
 created_at            timestamptz
 INDEX (principal_id, created_at DESC) / (account_id)

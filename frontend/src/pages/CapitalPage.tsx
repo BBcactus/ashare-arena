@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router-dom";
 
+import { DepositButton } from "@/components/capital/deposit-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -52,6 +53,7 @@ const TRANSFER_LABEL: Record<CapitalTransfer["kind"], string> = {
   withdraw: "转出",
   refund: "销户回流",
   admin_grant: "管理员充值",
+  deposit: "模拟入账",
 };
 
 type Action = { kind: "allocate" | "withdraw"; account: MyAccount };
@@ -166,17 +168,20 @@ export function CapitalPage() {
           </Button>
           <h1 className="text-base font-semibold">我的本金</h1>
         </div>
-        <Button
-          size="sm"
-          onClick={() => {
-            setError("");
-            setCreateOpen(true);
-          }}
-          disabled={atAccountLimit || createMax <= 0}
-        >
-          <Plus className="mr-1 size-3.5" />
-          新建账户
-        </Button>
+        <div className="flex items-center gap-2">
+          <DepositButton />
+          <Button
+            size="sm"
+            onClick={() => {
+              setError("");
+              setCreateOpen(true);
+            }}
+            disabled={atAccountLimit || createMax <= 0}
+          >
+            <Plus className="mr-1 size-3.5" />
+            新建账户
+          </Button>
+        </div>
       </div>
 
       <Card>

@@ -124,6 +124,11 @@ class Settings(BaseSettings):
     user_registration_open: bool = True  # dev 允许自助注册；生产建议关掉改由 owner 开户
     # 新 agent 的默认授权（mandate 是硬约束，越权直接拒单）
     default_capital: float = 1_000_000.0
+    # 本金池自助模拟入账（item 153）：模拟盘额度，不涉及真实资金。
+    # 单次 = 单账户现金上限（一次加满一个账户）；每日 = 5 个账户 × 单账户上限，
+    # 与 MAX_ACTIVE_ACCOUNTS 对齐——一天最多能筹措到「五个满仓账户」的量，再多没有去处。
+    capital_deposit_max_per_request: float = 1_000_000.0
+    capital_deposit_daily_limit: float = 5_000_000.0
     default_max_position_pct: float = 0.20
     default_max_gross_pct: float = 1.00
     default_max_daily_loss_pct: float = 0.03

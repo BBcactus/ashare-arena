@@ -183,6 +183,35 @@ code_anchor: [backend/app]
 | DELETE | `/admin/accounts/{id}/bind?agent_id=` | 解绑 |
 | DELETE | `/admin/accounts/{id}` | 删除零记录账户 |
 
+#### 本金池（模拟盘额度）
+
+钱只有一份：**先在本金池，再从池里分配到账户**。池是 `user_capital`（一人一行，首访自动建，默认 100 万），
+流水是 `capital_transfer`（append-only）。账户的钱只能从池里拿，销户/归档退回池；
+单账户现金上限 100 万（`MAX_ACCOUNT_CASH`）、最多 5 个活跃个人账户（`MAX_ACTIVE_ACCOUNTS`）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/my/capital` | 我的池：`total_capital` / `available_capital` / `allocated_capital` / `accounts{active,limit}` / `max_account_cash` / `deposit_limits{max_per_request, daily_limit, daily_used, daily_remaining}` |
+| GET | `/my/capital/transfers?limit=` | 池流水（倒序）：`kind` ∈ `allocate` / `withdraw` / `refund` / `admin_grant` / `deposit` |
+| POST | `/my/accounts` | 开户并从池分配 `{name?, amount}` |
+| POST | `/my/accounts/{id}/allocate` | 从池追加到账户 `{amount}` |
+| POST | `/my/accounts/{id}/withdraw` | 从账户转回池 `{amount}` |
+| POST | `/my/capital/deposit` | **owner 自助模拟入账**（见下），只进池，不自动分配到账户 |
+
+`POST /my/capital/deposit`（item 153）：
+
+- body `{amount, note?, request_id?, principal_id?}`；`amount` > 0、两位小数。
+- **模拟盘**：这是给本金池写一笔模拟额度，不涉及任何真实资金，入账后仍需显式 `allocate` 才到账户。
+- 上限来自配置：`CAPITAL_DEPOSIT_MAX_PER_REQUEST`（默认 1,000,000）/ `CAPITAL_DEPOSIT_DAILY_LIMIT`
+  （默认 5,000,000，按**北京时间自然日**累计）。超单次 422 `capital.deposit_over_request_limit`；
+  超每日 422 `capital.deposit_over_daily_limit`（`detail` 带 `daily_limit` / `daily_used` / `amount`），**余额不变**。
+- 幂等：`Idempotency-Key` 头或 body `request_id`（头优先，≤64 字），按 `capital:deposit:<principal_id>:<key>`
+  落 `dedupe_key`；重复提交返回**同一笔**（`duplicate=true`，HTTP 200），不会加两次。
+- 权限：只认用户 JWT（apikey 401/403 `auth.token_invalid`）；body 里 `principal_id` 与登录身份不一致 → 403
+  `capital.not_owner`。审计 `my.capital.deposit`（actor `owner`，detail 带 before/after、金额、备注、幂等键）。
+- 返回 `{principal_id, transfer_id, kind:"deposit", amount, duplicate, note, created_at, total_capital,
+  available_capital, allocated_capital, pool_balance_after, limits{...}}`。
+
 > 下单/持仓接口（`/portfolio/{account,position,order,trade,ledger}`）都加可选 `account_id`：不传走默认绑定（agent 上下文）或 principal 最新账户；传了就必须是本人可访问的账户。
 
 ### 行情（marketdata，前端「行情」栏）

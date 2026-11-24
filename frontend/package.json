@@ -33,6 +33,7 @@
     "react-markdown": "^9.0.1",
     "react-router-dom": "^6.27.0",
     "remark-gfm": "^4.0.1",
+    "sonner": "^2.0.8",
     "tailwind-merge": "^2.6.2",
     "tailwindcss-animate": "^1.0.7",
     "zustand": "^4.5.5"

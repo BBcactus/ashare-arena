@@ -116,6 +116,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "my.apikey.issue": "用户签发 API Key",
     "my.apikey.revoke": "用户吊销 API Key",
     "my.pairing.issue": "用户签发配对码",
+    "my.capital.deposit": "自助模拟入账本金池",
     # ---- 我的：比赛 ----
     "contest.join": "报名参赛",
     "contest.cancel_entry": "取消报名",

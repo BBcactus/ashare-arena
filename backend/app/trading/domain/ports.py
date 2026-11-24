@@ -264,6 +264,12 @@ class TradingRepository(Protocol):
         self, principal_id: int, *, limit: int = 50
     ) -> list[CapitalTransferRecord]: ...
 
+    async def sum_capital_transfers(
+        self, principal_id: int, *, kind: str, since: datetime
+    ) -> Decimal:
+        """某主体自 `since` 起、指定类型流水的金额合计（每日模拟入账额度用）。"""
+        ...
+
     async def resolve_user_principal(self, principal_id: int) -> int | None:
         """principal → 用户本金 principal。
 

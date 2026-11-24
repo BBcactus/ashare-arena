@@ -944,6 +944,20 @@ class SqlTradingRepository:
         ).scalars().all()
         return [_capital_transfer(row) for row in rows]
 
+    async def sum_capital_transfers(
+        self, principal_id: int, *, kind: str, since: datetime
+    ) -> Decimal:
+        value = (
+            await self.session.execute(
+                select(func.coalesce(func.sum(CapitalTransferRow.amount), 0)).where(
+                    CapitalTransferRow.principal_id == principal_id,
+                    CapitalTransferRow.kind == str(kind),
+                    CapitalTransferRow.created_at >= since,
+                )
+            )
+        ).scalar_one()
+        return money(Decimal(str(value)))
+
     async def resolve_user_principal(self, principal_id: int) -> int | None:
         principal = await self.session.get(Principal, principal_id)
         if principal is None:

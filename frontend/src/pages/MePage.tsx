@@ -10,6 +10,7 @@ import {
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 
+import { DepositButton } from "@/components/capital/deposit-dialog";
 import { Badge } from "@/components/ui/badge";
 import {
   Card,
@@ -22,6 +23,7 @@ import { useOverview } from "@/lib/account-queries";
 import { monthOf, monthRange } from "@/lib/calendar-month";
 import { useCalendar } from "@/lib/calendar-queries";
 import { useCapitalPool } from "@/lib/capital-queries";
+import type { CapitalPool } from "@/lib/capital-types";
 import { listPlaybooks, listRoles } from "@/lib/strategy-api";
 import {
   formatAmount,
@@ -104,6 +106,36 @@ function EntryCard({
         </CardContent>
       </Card>
     </Link>
+  );
+}
+
+/** 本金池卡：余额 + 加钱（模拟入账）——加钱不再埋进 /capital 两跳。 */
+function CapitalPoolCard({ pool }: { pool?: CapitalPool }) {
+  return (
+    <Card className="h-full">
+      <CardHeader className="pb-2">
+        <div className="flex items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2 text-sm font-medium">
+            <Coins className="size-4" />
+            本金池
+          </CardTitle>
+          <DepositButton variant="ghost" className="h-7 px-2 text-xs" />
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        <Stat
+          label="池中可用"
+          value={`¥${formatAmount(pool?.available_capital ?? 0)}`}
+          hint={`总本金 ¥${formatAmount(pool?.total_capital ?? 0)} · 已分配 ¥${formatAmount(pool?.allocated_capital ?? 0)}`}
+        />
+        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+          <span>模拟盘，不涉及真实资金</span>
+          <Link to="/capital" className="hover:text-foreground">
+            明细
+          </Link>
+        </div>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -240,22 +272,7 @@ export function MePage() {
             { label: "未绑定", value: String(data?.accounts.unbound ?? 0) },
           ]}
         />
-        <EntryCard
-          to="/capital"
-          icon={<Coins className="size-4" />}
-          title="我的本金"
-          stats={[
-            { label: "总本金", value: formatAmount(capital.data?.total_capital ?? 0) },
-            {
-              label: "池中可用",
-              value: formatAmount(capital.data?.available_capital ?? 0),
-            },
-            {
-              label: "已分配",
-              value: formatAmount(capital.data?.allocated_capital ?? 0),
-            },
-          ]}
-        />
+        <CapitalPoolCard pool={capital.data} />
         <EntryCard
           to="/calendar"
           icon={<CalendarDays className="size-4" />}

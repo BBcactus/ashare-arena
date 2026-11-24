@@ -23,6 +23,8 @@ class CapitalTransferKind(StrEnum):
     WITHDRAW = "withdraw"  # 账户 → 池（用户主动转出）
     REFUND = "refund"  # 销户/归档回流
     ADMIN_GRANT = "admin_grant"  # 管理员充值入池（无账户）
+    # owner 自助模拟入账（item 153）：模拟盘额度，不涉及真实资金；只进池，不自动分配到账户
+    DEPOSIT = "deposit"
 
 
 @dataclass(slots=True)

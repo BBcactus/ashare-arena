@@ -10,10 +10,14 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
+from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, UserDep
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Conflict
+from app.shared.kernel.errors import Conflict, Forbidden
 from app.shared.kernel.query import reject_unknown_query_params
+from app.shared.kernel.time import to_beijing_iso
 from app.trading.api.binding_routes import (
     _account_payload,
     _container,
@@ -21,9 +25,11 @@ from app.trading.api.binding_routes import (
 )
 from app.trading.application.capital import (
     AllocateCapital,
+    DepositCapital,
     EnsureUserCapital,
     OpenPersonalAccount,
     WithdrawCapital,
+    deposit_used_today,
 )
 from app.trading.domain.capital import MAX_ACCOUNT_CASH, MAX_ACTIVE_ACCOUNTS
 
@@ -43,14 +49,46 @@ class AmountBody(BaseModel):
     amount: Decimal = Field(..., gt=0)
 
 
-def _pool_payload(pool, active_accounts: int) -> dict[str, object]:
-    return {
+class DepositBody(BaseModel):
+    """自助模拟入账（模拟盘额度，不涉及真实资金）。"""
+
+    amount: Decimal = Field(..., gt=0, description="本次模拟入账金额（元）")
+    note: str = Field("", max_length=64, description="备注，留空记「模拟入账」")
+    request_id: str | None = Field(
+        None,
+        max_length=64,
+        description="幂等键；也接受 `Idempotency-Key` 头，头优先",
+    )
+    principal_id: int | None = Field(
+        None,
+        description="只做越权断言：与登录身份不一致回 403，正常调用不要传",
+    )
+
+
+def _pool_payload(pool, active_accounts: int, deposit_limits=None) -> dict[str, object]:
+    payload: dict[str, object] = {
         "principal_id": pool.principal_id,
         "total_capital": float(pool.total_capital),
         "available_capital": float(pool.available_capital),
         "allocated_capital": float(pool.allocated_capital),
         "accounts": {"active": active_accounts, "limit": MAX_ACTIVE_ACCOUNTS},
         "max_account_cash": float(MAX_ACCOUNT_CASH),
+    }
+    if deposit_limits is not None:
+        payload["deposit_limits"] = deposit_limits
+    return payload
+
+
+async def _deposit_limits(repo, principal_id: int) -> dict[str, float]:
+    """模拟入账额度（单次 / 每日 / 今日已用 / 今日剩余），供前端输入框提示。"""
+    per_request = Decimal(str(settings.capital_deposit_max_per_request))
+    per_day = Decimal(str(settings.capital_deposit_daily_limit))
+    used = await deposit_used_today(repo, principal_id)
+    return {
+        "max_per_request": float(per_request),
+        "daily_limit": float(per_day),
+        "daily_used": float(used),
+        "daily_remaining": float(max(Decimal("0.00"), per_day - used)),
     }
 
 
@@ -119,8 +157,9 @@ async def my_capital(user: UserDep, request: Request):
     async with container.repo_scope() as repo:
         pool = await EnsureUserCapital(repo).execute(user.principal_id)
         active = await repo.count_active_personal_accounts(user.principal_id)
+        limits = await _deposit_limits(repo, user.principal_id)
         await repo.commit()
-    return api_ok(_pool_payload(pool, active))
+    return api_ok(_pool_payload(pool, active, limits))
 
 
 @router.get("/my/capital/transfers")
@@ -134,6 +173,89 @@ async def my_capital_transfers(
         items = await repo.list_capital_transfers(user.principal_id, limit=limit)
     return api_ok(
         {"items": [_transfer_payload(item) for item in items], "count": len(items)}
+    )
+
+
+@router.post("/my/capital/deposit")
+async def my_deposit_capital(user: UserDep, request: Request, body: DepositBody):
+    """owner 给自己加模拟盘本金（模拟入账，不涉及真实资金）。
+
+    口径：
+    - 只进本金池（total 与 available 同步加），**不自动分配**到任何账户——
+      账户资金仍必须显式走 `/my/accounts/{id}/allocate`；
+    - 单次 / 每日上限来自配置（`CAPITAL_DEPOSIT_MAX_PER_REQUEST` / `CAPITAL_DEPOSIT_DAILY_LIMIT`），
+      每日按北京时间自然日累计，超限回 422 且余额不变；
+    - 幂等键取 `Idempotency-Key` 头或 body `request_id`，重复提交返回**同一笔**
+      （`duplicate=true`），不会加两次；
+    - 身份只认用户 JWT：apikey（agent）一律 403；body 里的 `principal_id`
+      与登录身份不一致一律 403（只做越权断言，不参与取身份）。
+    """
+    if body.principal_id is not None and body.principal_id != user.principal_id:
+        raise Forbidden("只能给自己的本金池模拟入账", code="capital.not_owner")
+    idempotency_key = (
+        request.headers.get("idempotency-key") or body.request_id or ""
+    ).strip()
+
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        result = await DepositCapital(repo).execute(
+            principal_id=user.principal_id,
+            amount=body.amount,
+            max_per_request=Decimal(str(settings.capital_deposit_max_per_request)),
+            daily_limit=Decimal(str(settings.capital_deposit_daily_limit)),
+            note=body.note,
+            idempotency_key=idempotency_key or None,
+        )
+        pool, transfer = result.pool, result.transfer
+        if not result.duplicate:
+            await audit_record(
+                repo.session,
+                AuditRecord(
+                    actor_type="owner",
+                    actor_id=user.username,
+                    action="my.capital.deposit",
+                    subject_type="principal",
+                    subject_id=str(user.principal_id),
+                    result="success",
+                    detail={
+                        "amount": str(transfer.amount),
+                        "total_before": str(pool.total_capital - transfer.amount),
+                        "total_after": str(pool.total_capital),
+                        "available_before": str(
+                            transfer.pool_balance_after - transfer.amount
+                        ),
+                        "available_after": str(transfer.pool_balance_after),
+                        "note": transfer.note,
+                        "idempotency_key": idempotency_key or None,
+                    },
+                ),
+            )
+            await repo.commit()
+
+    daily_remaining = max(
+        Decimal("0.00"),
+        Decimal(str(settings.capital_deposit_daily_limit)) - result.daily_used,
+    )
+    return api_ok(
+        {
+            "principal_id": user.principal_id,
+            "transfer_id": transfer.id,
+            "kind": str(transfer.kind),
+            "amount": float(transfer.amount),
+            "duplicate": result.duplicate,
+            "note": transfer.note,
+            "created_at": to_beijing_iso(transfer.created_at),
+            "total_capital": float(pool.total_capital),
+            "available_capital": float(pool.available_capital),
+            "allocated_capital": float(pool.allocated_capital),
+            "pool_balance_after": float(transfer.pool_balance_after),
+            "limits": {
+                "max_per_request": settings.capital_deposit_max_per_request,
+                "daily_limit": settings.capital_deposit_daily_limit,
+                "daily_used": float(result.daily_used),
+                "daily_remaining": float(daily_remaining),
+            },
+        }
     )
 
 
