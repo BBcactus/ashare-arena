@@ -18,6 +18,8 @@ services:
       retries: 10
 
   redis:
+    # 可选：目标态依赖，当前后端不连 Redis（缓存走 app/shared/infra/cache.py 的进程内 TTLCache）。
+    # 保留这个服务是为后续切共享缓存；本地开发可以不启（只 `up -d postgres` 也能跑）。
     image: redis:7-alpine
     container_name: ashare-redis
     ports:
