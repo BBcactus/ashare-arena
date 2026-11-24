@@ -22,6 +22,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { useChatDisplay } from "@/components/chat/chat-display";
 import type {
   MessageBlock,
   QuoteBlock as QuoteBlockData,
@@ -30,6 +31,7 @@ import type {
 import {
   formatTokenCount,
   hasUsage,
+  summarizeToolCalls,
   thinkingSummary,
   toolCallSummary,
   toolInputText,
@@ -79,7 +81,10 @@ export function ThinkingBlock({
   redacted?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  // 显示开关关掉「思考过程」时整块不渲染——折叠态那一行也一起去掉
+  const { showThinking } = useChatDisplay();
 
+  if (!showThinking) return null;
   if (!text.trim() && !redacted) return null;
   const label = redacted ? "思考内容已隐藏" : thinkingSummary(text, streaming);
   return (
@@ -217,16 +222,74 @@ export function ToolCallCard({ card }: { card: TurnToolCard }) {
   );
 }
 
-/** 一组工具卡：按到达顺序（同一轮的调用是有序的）。 */
-export function ToolCards({ tools }: { tools: TurnToolCard[] }) {
-  if (tools.length === 0) return null;
+/**
+ * 同一轮的工具调用默认合并成一组：组头只留「N 个工具调用 · 名字×次数 …」，
+ * 点开才铺开逐张卡。十几个工具卡平铺会把正文挤没；正在跑的工具名一定露在组头，
+ * 折叠不会让人看不见它还在转。
+ */
+export function ToolCallGroup({ tools }: { tools: TurnToolCard[] }) {
+  const [open, setOpen] = useState(false);
+  const group = summarizeToolCalls(tools);
+
   return (
-    <div className="flex flex-col gap-1.5">
-      {tools.map((card) => (
-        <ToolCallCard key={card.callId} card={card} />
-      ))}
-    </div>
+    <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="tool-group">
+      <CardContent className="space-y-1 px-2.5 py-1.5 text-xs">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-6 w-full justify-start gap-1.5 px-1 text-[11px] font-normal"
+          onClick={() => setOpen((value) => !value)}
+          aria-expanded={open}
+        >
+          {open ? (
+            <ChevronDown className="size-3 shrink-0" />
+          ) : (
+            <ChevronRight className="size-3 shrink-0" />
+          )}
+          <Wrench className="size-3 shrink-0" />
+          <span className="shrink-0 font-medium">{group.count} 个工具调用</span>
+          {group.names ? (
+            <span className="min-w-0 truncate text-muted-foreground">
+              · {group.names}
+            </span>
+          ) : null}
+          <span
+            className={cn(
+              "ml-auto shrink-0 text-[10px]",
+              group.status === "running"
+                ? "text-emerald-600"
+                : group.status === "error"
+                  ? "text-destructive"
+                  : "text-muted-foreground"
+            )}
+          >
+            {group.runningTool
+              ? `${TOOL_STATUS_LABEL[group.status]} · ${group.runningTool}`
+              : TOOL_STATUS_LABEL[group.status]}
+          </span>
+        </Button>
+        {open ? (
+          <div className="space-y-1.5 border-t px-1 pt-1.5">
+            {tools.map((card) => (
+              <ToolCallCard key={card.callId} card={card} />
+            ))}
+          </div>
+        ) : null}
+      </CardContent>
+    </Card>
   );
+}
+
+/**
+ * 一组工具卡：按到达顺序（同一轮的调用是有序的）。
+ * 单个工具沿用原来的卡片；两个以上合并成组（见 `ToolCallGroup`）。
+ */
+export function ToolCards({ tools }: { tools: TurnToolCard[] }) {
+  const { showTools } = useChatDisplay();
+  if (!showTools || tools.length === 0) return null;
+  if (tools.length === 1) return <ToolCallCard card={tools[0]} />;
+  return <ToolCallGroup tools={tools} />;
 }
 
 /** 用量小字：输入/输出 token、缓存、上下文额度、花费。不占版面，只给一眼。 */

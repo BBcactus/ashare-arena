@@ -1,11 +1,14 @@
-import { Bot, CircleDot, Info } from "lucide-react";
+import { Bot, CircleDot } from "lucide-react";
 
+import { ChatDisplayToggle } from "@/components/chat/chat-display";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { Separator } from "@/components/ui/separator";
 import type { AgentMe } from "@/lib/agent-types";
 import { cn } from "@/lib/utils";
 
@@ -21,15 +24,68 @@ const LEVEL_HINT: Record<AgentMe["auto_level"], string> = {
   L2: "全自动",
 };
 
-/** 对话页头：agent 身份 + 授权边界（mandate 由用户定，agent 无权改）。 */
+/**
+ * 对话页头：agent 身份 + 关键状态。
+ *
+ * 只常显「谁 + 在不在线 + 什么自动级别」——角色、记忆空间、mandate 这些是**点开才需要**
+ * 的信息，常驻一行会把 header 撑成说明书（`frontend/CLAUDE.md` §0.1）。它们收进头像
+ * 弹层，标题行只留下扫一眼就要知道的状态。
+ */
 export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
   const active = me.status === "active";
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-3">
       <div className="flex items-center gap-2">
-        <span className="flex size-8 items-center justify-center rounded-full bg-primary/10 text-primary">
-          <Bot className="size-4" />
-        </span>
+        <Popover>
+          <PopoverTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-8 shrink-0 rounded-full bg-primary/10 text-primary hover:bg-primary/20"
+              aria-label="查看 agent 授权信息"
+            >
+              <Bot className="size-4" />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="start" className="w-72 p-3 text-xs">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-semibold">{me.name}</span>
+                <Badge variant="outline" className="text-[10px]">
+                  {me.auto_level} · {LEVEL_HINT[me.auto_level]}
+                </Badge>
+              </div>
+              <p className="text-muted-foreground">
+                {me.role} · 记忆空间{" "}
+                <span className="text-foreground">{me.memory_namespace}</span>
+              </p>
+              <Separator />
+              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                <dt className="text-muted-foreground">单票上限</dt>
+                <dd className="text-right tabular-nums text-foreground">
+                  {(me.mandate.max_position_pct * 100).toFixed(0)}%
+                </dd>
+                <dt className="text-muted-foreground">当日亏损熔断</dt>
+                <dd className="text-right tabular-nums text-foreground">
+                  {(me.mandate.max_daily_loss_pct * 100).toFixed(1)}%
+                </dd>
+                <dt className="text-muted-foreground">每日交易</dt>
+                <dd className="text-right tabular-nums text-foreground">
+                  {me.mandate.max_trades_per_day} 笔
+                </dd>
+              </dl>
+              <p className="text-[10px] text-muted-foreground">
+                下单权限：平台事件唤醒时不可下单
+              </p>
+              {me.dev_mode ? (
+                <Badge variant="outline" className="text-[10px]">
+                  dev 模式
+                </Badge>
+              ) : null}
+            </div>
+          </PopoverContent>
+        </Popover>
         <div className="leading-tight">
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold">{me.name}</span>
@@ -50,58 +106,11 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
             </Badge>
             <Badge variant="outline">{me.auto_level}</Badge>
           </div>
-          <div className="text-xs text-muted-foreground">
-            {me.role} ·{" "}
-            {me.auto_level === "L1" ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="cursor-help underline decoration-dotted underline-offset-2">
-                    {LEVEL_HINT[me.auto_level]}
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent>下单需你确认</TooltipContent>
-              </Tooltip>
-            ) : (
-              LEVEL_HINT[me.auto_level]
-            )}{" "}
-            · 记忆空间 {me.memory_namespace}
-          </div>
         </div>
       </div>
 
-      <div className="ml-auto flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="flex cursor-help items-center gap-1">
-              <Info className="size-3" />
-              下单权限
-            </span>
-          </TooltipTrigger>
-          <TooltipContent>平台事件唤醒时不可下单</TooltipContent>
-        </Tooltip>
-        <span>
-          单票上限{" "}
-          <span className="text-foreground">
-            {(me.mandate.max_position_pct * 100).toFixed(0)}%
-          </span>
-        </span>
-        <span>
-          当日亏损熔断{" "}
-          <span className="text-foreground">
-            {(me.mandate.max_daily_loss_pct * 100).toFixed(1)}%
-          </span>
-        </span>
-        <span>
-          每日交易{" "}
-          <span className="text-foreground">
-            {me.mandate.max_trades_per_day} 笔
-          </span>
-        </span>
-        {me.dev_mode ? (
-          <Badge variant="outline" className="text-[10px]">
-            dev 模式
-          </Badge>
-        ) : null}
+      <div className="ml-auto flex items-center gap-1">
+        <ChatDisplayToggle />
       </div>
     </div>
   );

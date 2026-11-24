@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AttachmentList } from "@/components/chat/attachments";
+import { useChatDisplay } from "@/components/chat/chat-display";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import {
   BlockCards,
@@ -307,15 +308,18 @@ export interface StreamingBubbleProps {
 
 /** 正在输出中的 agent 气泡（事件流 delta 拼接，还没有服务端消息 id）。 */
 export function StreamingBubble({ stream }: StreamingBubbleProps) {
+  const { showTools } = useChatDisplay();
   const hasText = stream.text.trim().length > 0;
   const { cards } = splitBlocks(stream.blocks);
   const failed = stream.status === "error";
   const running =
     stream.status === "streaming" || stream.status === "cancelling";
   const hasThinking = stream.thinking.trim().length > 0 || stream.thinkingRedacted;
+  // 工具卡被显示开关关掉时按「没有工具」算，否则正文占位会一起消失、留一片空白
+  const visibleToolCount = showTools ? stream.tools.length : 0;
   // 正文占位只在「还没有任何东西可看」时出现：工具有卡、未知事件有行，就不再顶一个思考中
   const showBody =
-    hasText || failed || (stream.tools.length === 0 && stream.unknown.length === 0);
+    hasText || failed || (visibleToolCount === 0 && stream.unknown.length === 0);
 
   // 每秒重绘：等待时长 / 静默提醒都得靠时间流逝触发
   const [now, setNow] = useState(() => Date.now());

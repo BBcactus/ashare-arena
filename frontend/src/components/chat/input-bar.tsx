@@ -1,12 +1,20 @@
-import { forwardRef, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Paperclip, Send, Square } from "lucide-react";
 
 import { PendingAttachmentList } from "@/components/chat/attachments";
+import {
+  COMPOSER_ICON_BUTTON_CLASS,
+  COMPOSER_OUTER_CLASS,
+  COMPOSER_TEXTAREA_CLASS,
+  ComposerShell,
+} from "@/components/chat/composer-shell";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import type { UploadedAttachment } from "@/lib/room-types";
 
 const MAX_CHARS = 4000;
+/** 与群聊 composer 一致：超过这个高度就内部滚动，别把正文顶到看不见 */
+const MAX_TEXTAREA_HEIGHT = 180;
 /** 与后端 `MAX_ATTACHMENTS_PER_MESSAGE` / `ATTACHMENT_MIME_ALLOWLIST` / `MAX_ATTACHMENT_BYTES` 对齐 */
 const MAX_ATTACHMENTS = 8;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -68,12 +76,30 @@ export const InputBar = forwardRef<
   const [inner, setInner] = useState("");
   const [composing, setComposing] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const text = value === undefined ? inner : value;
   const setText = (next: string) => {
     if (value === undefined) setInner(next);
     onValueChange?.(next);
   };
+  // 高度跟着内容走：父级把 ref 拿去聚焦，所以既要转发又要留一份自己量高度
+  const setTextareaRef = useCallback(
+    (node: HTMLTextAreaElement | null) => {
+      textareaRef.current = node;
+      if (typeof ref === "function") ref(node);
+      else if (ref) {
+        (ref as React.MutableRefObject<HTMLTextAreaElement | null>).current = node;
+      }
+    },
+    [ref]
+  );
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
+  }, [text]);
   const canSend = text.trim() !== "" || attachments.length > 0;
 
   const submit = () => {
@@ -108,7 +134,7 @@ export const InputBar = forwardRef<
   };
 
   return (
-    <div className="border-t bg-card/40 p-3">
+    <div className={COMPOSER_OUTER_CLASS}>
       {attachments.length || uploading ? (
         <div className="mb-2">
           <PendingAttachmentList
@@ -123,7 +149,7 @@ export const InputBar = forwardRef<
           {localError ?? uploadError}
         </p>
       ) : null}
-      <div className="flex items-end gap-2">
+      <ComposerShell>
         {onPickFiles ? (
           <>
             <input
@@ -141,7 +167,7 @@ export const InputBar = forwardRef<
               type="button"
               variant="ghost"
               size="icon"
-              className="size-[52px] shrink-0"
+              className={COMPOSER_ICON_BUTTON_CLASS}
               disabled={disabled || uploading}
               aria-label="添加附件"
               onClick={() => fileRef.current?.click()}
@@ -155,12 +181,12 @@ export const InputBar = forwardRef<
           </>
         ) : null}
         <Textarea
-          ref={ref}
+          ref={setTextareaRef}
           value={text}
-          rows={2}
+          rows={1}
           maxLength={MAX_CHARS}
           placeholder="说点什么"
-          className="max-h-40 min-h-[52px] resize-none"
+          className={COMPOSER_TEXTAREA_CLASS}
           disabled={disabled}
           onChange={(event) => setText(event.target.value)}
           onCompositionStart={() => setComposing(true)}
@@ -176,7 +202,7 @@ export const InputBar = forwardRef<
         <Button
           type="button"
           size="icon"
-          className="size-[52px] shrink-0"
+          className={COMPOSER_ICON_BUTTON_CLASS}
           disabled={running ? cancelling : sending || disabled || !canSend}
           onClick={running ? onCancel : submit}
           aria-label={running ? "中断" : "发送"}
@@ -193,8 +219,8 @@ export const InputBar = forwardRef<
             <Send className="size-4" />
           )}
         </Button>
-      </div>
-      <div className="mt-1 flex items-center justify-end text-[11px] text-muted-foreground">
+      </ComposerShell>
+      <div className="mt-1 flex items-center justify-end px-1 text-[11px] text-muted-foreground">
         <span>
           {text.length}/{MAX_CHARS}
         </span>

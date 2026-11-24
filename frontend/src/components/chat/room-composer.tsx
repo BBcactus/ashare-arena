@@ -18,6 +18,12 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { PendingAttachmentList } from "@/components/chat/attachments";
+import {
+  COMPOSER_ICON_BUTTON_CLASS,
+  COMPOSER_OUTER_CLASS,
+  COMPOSER_TEXTAREA_CLASS,
+  ComposerShell,
+} from "@/components/chat/composer-shell";
 import type { RoomMember, UploadedAttachment } from "@/lib/room-types";
 import { engineLabel } from "@/lib/user-auth";
 import { cn } from "@/lib/utils";
@@ -132,7 +138,7 @@ export function RoomComposer({
   };
 
   return (
-    <div className="border-t bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2">
+    <div className={COMPOSER_OUTER_CLASS}>
       {replyTo ? (
         <div className="mb-2 flex items-start gap-2 rounded-md border-l-2 border-primary/50 bg-muted/50 px-2 py-1.5">
           <MessageSquareQuote className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
@@ -165,14 +171,14 @@ export function RoomComposer({
 
       <Popover open={mentionOpen} onOpenChange={setMentionOpen}>
         <PopoverAnchor asChild>
-          <div className="flex items-end gap-2 rounded-xl border bg-background p-1.5 focus-within:ring-2 focus-within:ring-ring">
+          <ComposerShell>
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="size-8 shrink-0"
+                  className={COMPOSER_ICON_BUTTON_CLASS}
                   aria-label="提及某人"
                   disabled={disabled}
                   onClick={() => {
@@ -199,7 +205,7 @@ export function RoomComposer({
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="size-8 shrink-0"
+                  className={COMPOSER_ICON_BUTTON_CLASS}
                   aria-label="添加附件"
                   disabled={disabled || uploading}
                   onClick={() => fileRef.current?.click()}
@@ -227,7 +233,7 @@ export function RoomComposer({
               value={value}
               disabled={disabled}
               placeholder="说点什么"
-              className="min-h-8 resize-none border-0 bg-transparent px-1 py-1.5 text-sm shadow-none focus-visible:ring-0"
+              className={COMPOSER_TEXTAREA_CLASS}
               onChange={handleChange}
               onKeyDown={handleKeyDown}
               onClick={(event) =>
@@ -238,7 +244,7 @@ export function RoomComposer({
             <Button
               type="button"
               size="icon"
-              className="size-8 shrink-0"
+              className={COMPOSER_ICON_BUTTON_CLASS}
               aria-label="发送"
               disabled={
                 disabled || sending || uploading || (value.trim() === "" && attachments.length === 0)
@@ -251,7 +257,7 @@ export function RoomComposer({
                 <Send className="size-4" />
               )}
             </Button>
-          </div>
+          </ComposerShell>
         </PopoverAnchor>
 
         <PopoverContent
