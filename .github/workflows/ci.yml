@@ -38,6 +38,12 @@ jobs:
       # 主仓 .env 曾把 MATCHER_FORCE_SESSION 设成 true，导致 admin_tasks 的撮合用例恒失败。
       # CI 不读本地 .env，显式钉成 false，保证与生产默认一致。
       MATCHER_FORCE_SESSION: "false"
+      # CI 的 postgres 只跑 `alembic upgrade head`，一行行情数据都没有（真库靠本机回补）。
+      # 一批契约用例断言的是「某几个交易日的涨停池/龙虎榜/日线有数据」，空库下必然红，
+      # 而它们不是代码 bug。打开「允许空库」开关后，`backend/tests/conftest.py` 探测到
+      # securities / kline_daily 无行时只 skip 标了 `@pytest.mark.env_data` 的用例
+      # （不依赖数据的用例照跑）。本机不设该变量 → 缺数据就是失败，行为不变。
+      ARENA_TEST_ALLOW_EMPTY_DB: "1"
     steps:
       - uses: actions/checkout@v4
 

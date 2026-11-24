@@ -37,6 +37,8 @@ from app.marketdata.domain.relative_strength import (
 from app.shared.kernel.errors import InvalidArgument, NotFound
 
 module_loop = pytest.mark.asyncio(loop_scope="session")
+#: 依赖真库行情数据；CI 空库时由 tests/conftest.py 统一 skip。
+env_data = pytest.mark.env_data
 
 T0 = date(2026, 11, 24)
 ANCHOR20 = date(2026, 10, 27)
@@ -376,6 +378,7 @@ ENDPOINT = "/api/v1/market/relative-strength"
 
 
 @module_loop
+@env_data
 async def test_api_single_stock_contract(api_client) -> None:
     response = await api_client.get(
         f"{ENDPOINT}/600519", params={"window": 20, "benchmark": "hs300"}
@@ -395,6 +398,7 @@ async def test_api_single_stock_contract(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_api_ranking_envelope_and_order(api_client) -> None:
     response = await api_client.get(
         "/api/v1/market/relative-strength-ranking",
@@ -413,6 +417,7 @@ async def test_api_ranking_envelope_and_order(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_api_sector_benchmark_contract(api_client) -> None:
     response = await api_client.get(
         "/api/v1/market/relative-strength/600519",

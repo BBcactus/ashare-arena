@@ -70,6 +70,24 @@ backend/tests/
 - 参数化测试：`@pytest.mark.parametrize` 覆盖边界。
 - CI 跑单测 + 集成，回测对拍单独一个 job（数据大）。
 
+### 真库数据依赖：`@pytest.mark.env_data`
+
+有一批契约用例断的是「真库里有某几个交易日的涨停池/龙虎榜/日线」，CI 的
+`postgres` service 只跑 `alembic upgrade head`（一行行情数据都没有），这类用例
+在 CI 里必然红，而它们不是代码 bug。
+
+- 打标：只给**真的依赖库里行情数据**的用例/模块打 `@pytest.mark.env_data`。
+  不依赖数据的用例（`test_argument_guard` 这类能抓真 bug 的）**不要打**——打了
+  等于把它从 CI 里摘掉。
+- 机制：`backend/tests/conftest.py` 的 `pytest_collection_modifyitems` 在
+  `ARENA_TEST_ALLOW_EMPTY_DB=1`（只在 `.github/workflows/ci.yml` 的 backend job 设）
+  且探测到 `securities` / `kline_daily` 都没有行时，把标了该 marker 的用例 `pytest.skip`。
+  探测失败（连不上/表不存在）**不**当空库——那种情况由 `api_client` 夹具的 skip 兜底。
+- 本机不设该变量 → 行为完全不变：缺数据就是失败，不许悄悄跳过。本地门禁必须
+  `2553 passed` 全绿（skip 只有 3 条：2 条 volume 单位已回补 + 1 条 Windows-only）。
+- 数据可回补的用例不要写死条数（`1239` → 1240 就会误报），断「total 覆盖全量 /
+  本页只截 N 条」这类契约。
+
 ## 六点五、静态检查
 
 ```bash
