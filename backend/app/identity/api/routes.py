@@ -28,6 +28,7 @@ from app.identity.application.agents import (
     IssuePairingCode,
     RevokeApiKey,
 )
+from app.identity.application.presence import presence_map
 from app.identity.application.skill_package import build_skill_zip, render_skill_body
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -346,6 +347,10 @@ async def me(identity: AgentIdentityDep):
                 ids, viewer_user_id=viewer_user_id
             )
         gate = await role_catalog.role_gate(agent.role)
+        # 真实在线判据：`status` 是身份状态（启用/暂停/停用），不是「执行端活着」——
+        # listener 进程死了 status 仍是 active。online 取 bridge_channel 心跳（TTL 90s，
+        # 与 `/my/agents` 同一份 presence.py），前端据此显示在线/离线。
+        presence = (await presence_map(SqlIdentityRepository(session), [agent.id]))[agent.id]
 
     def _ref(playbook_id: int | None) -> dict[str, object] | None:
         if playbook_id is None:
@@ -389,6 +394,9 @@ async def me(identity: AgentIdentityDep):
             "budget": gate.budget if gate is not None else {},
             "run_profile": gate.run_profile if gate is not None else {},
             "output_contract": gate.output_contract if gate is not None else {},
+            # ---- 执行端在线状态（与 `/my/agents` 同口径：bridge_channel 心跳，TTL 90s）
+            "online": bool(presence["online"]),
+            "last_seen_at": presence["last_seen_at"],
             "dev_mode": not settings.api_auth_required,
         }
     )

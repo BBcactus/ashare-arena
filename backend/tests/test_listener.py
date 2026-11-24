@@ -388,6 +388,76 @@ async def test_run_session_uses_turn_events_when_batch_present(
     assert client.session_writes == ["sid-1"]  # 会话号落库，下一轮可续用
 
 
+def test_parseable_output_drops_stream_json_lines() -> None:
+    """CLI 的 stream-json / JSONL 不是正文：整行是 `{...}` JSON 就丢掉。"""
+    from app.agent.listener.daemon import parseable_output
+
+    raw = (
+        '{"type":"system","subtype":"hook_started","session_id":"s"}\n'
+        '{"type":"assistant","message":{"content":[]}}\n'
+        "真正的回答\n"
+        "第二行 {不是整行 JSON}\n"
+    )
+    assert parseable_output(raw) == "真正的回答\n第二行 {不是整行 JSON}"
+    # 全是 system 行 → 没有可展示的正文（调用方据此判失败，而不是物化一坨 JSON）
+    assert parseable_output('{"type":"system","subtype":"hook_started"}\n') == ""
+    assert parseable_output("") == ""
+
+
+async def test_run_session_rejects_raw_stream_json_instead_of_done(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """解析器无产出 + stdout 全是 system 行：落 error 说清楚原因，不把原始 JSON 当回复。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    async def fake_run(
+        preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
+        on_progress=None, on_session=None, on_thinking=None, on_block=None,
+        cancel_check=None, token_limit=None, on_usage=None,
+    ):
+        # parser 一个 delta 都没有（system 行返回 [])，stdout 里全是 stream-json
+        return RunResult(
+            exit_code=0,
+            stdout='{"type":"system","subtype":"hook_started"}\n{"type":"result"}\n',
+            stderr="",
+            duration_s=0.3,
+            timed_out=False,
+            first_output_s=None,
+            session_id="sid-2",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="echo", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-m5"}), {"thesis": ""}, [], [])
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {
+            "session_id": "wake:91",
+            "run_id": 46,
+            "agent_id": 7,
+            "event_payload": {"batch_id": "turn-m5"},
+        }
+    )
+
+    assert outcome is not None and outcome.outcome == "blocked"
+    # 只有 reset/progress + 终态 error：没有 done，就没有物化出 agent 气泡
+    assert client.kinds()[-1] == "error"
+    assert "done" not in client.kinds()
+    message = client.batches[-1][1]["payload"]["message"]
+    assert "没有产出可解析的输出" in message
+    assert "hook_started" not in message
+
+
 async def test_run_session_reports_token_usage_to_done(
     tmp_path: Path, monkeypatch
 ) -> None:

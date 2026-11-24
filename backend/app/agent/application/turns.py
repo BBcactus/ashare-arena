@@ -107,6 +107,11 @@ class AppendTurnEvents:
                 }
             else:
                 meta: dict = {"batch_id": batch_id, "streaming": False, "done": True}
+                # 离线队列合并：这一轮回答的是哪几条用户消息带来的几个 batch
+                # （回复只物化在最新 batch 上，原始 batch 记在 meta 里可追溯）
+                merged_batch_ids = done_payload.get("merged_batch_ids")
+                if isinstance(merged_batch_ids, list) and merged_batch_ids:
+                    meta["merged_batch_ids"] = [str(item) for item in merged_batch_ids]
                 blocks = _collect_blocks(
                     await self.conversations.list_events(
                         conversation_id=conversation.id, batch_id=batch_id, limit=5000

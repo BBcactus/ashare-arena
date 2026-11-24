@@ -9,11 +9,18 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
 from app.agent.application.activity import GetActivity, category_of
-from app.agent.application.chat import AppendAgentReply, ListMessages, SendDirective
+from app.agent.application.chat import (
+    ACK_PENDING,
+    AppendAgentReply,
+    ListMessages,
+    ListPendingDirectives,
+    SendDirective,
+)
 from app.agent.application.watchlist import (
     AddWatch,
     ListWatch,
@@ -120,6 +127,26 @@ class FakeAgentRepo:
         if after_id is not None:
             rows = [m for m in rows if m.id > after_id]
         return rows[-limit:]
+
+    async def list_pending_directives(
+        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+    ) -> list[ChatMessage]:
+        answered = {
+            m.batch_id
+            for m in self.chat
+            if m.agent_id == agent_id and m.role == ChatRole.AGENT and m.batch_id
+        }
+        rows = [
+            m
+            for m in self.chat
+            if m.agent_id == agent_id
+            and m.role == ChatRole.USER
+            and m.batch_id is not None
+            and m.batch_id not in answered
+        ]
+        if after_id is not None:
+            rows = [m for m in rows if m.id >= after_id]
+        return rows[:limit]
 
     async def create_watch_item(
         self,
@@ -254,12 +281,37 @@ class FakeStore:
         # 测试里没有运行记录（= 0 token），token 预算不生效；要测超预算的用例自带假实现
         return 0
 
+    async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
+        # 这个 fake 不记 event_type/status：入过队就算「队列里还有没认领的」
+        return any(a == agent_id for _, a in self.wakes)
+
 
     async def commit(self) -> None:
         return None
 
 
 # ------------------------------------------------------------------ 对话
+
+
+class FakeConversationRepo:
+    """只实现 ack 需要的两步：开会话 + 追加事件（source_event_id 幂等）。"""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str, dict, str]] = []
+        self._seen: set[str] = set()
+
+    async def get_or_create_conversation(self, *, agent_id: int, title: str = ""):
+        return SimpleNamespace(id=1, agent_id=agent_id)
+
+    async def append_events(self, *, conversation_id: int, batch_id: str, events):
+        stored = []
+        for kind, payload, source_event_id in events:
+            if source_event_id in self._seen:
+                continue
+            self._seen.add(source_event_id)
+            self.events.append((batch_id, str(kind), dict(payload), source_event_id))
+            stored.append((kind, payload, source_event_id))
+        return stored
 
 
 async def test_send_directive_persists_and_wakes_only_target() -> None:
@@ -281,6 +333,85 @@ async def test_send_directive_persists_and_wakes_only_target() -> None:
     assert fact["woken_agents"] == [1]
     assert store.events[0].type == "human.directive"
     assert store.events[0].payload["target_agent_id"] == 1
+
+
+async def test_send_directive_acks_before_listener_claims() -> None:
+    """发完立刻有一条 progress：前端 1 秒内必有可见状态，不用本地计时猜。"""
+    repo = FakeAgentRepo()
+    store = FakeStore()
+    store.subscribe(1)
+    conversations = FakeConversationRepo()
+
+    fact = await SendDirective(repo, PublishEvent(store), conversations=conversations).execute(
+        agent_id=1, content="在吗", client_message_id="c-ack"
+    )
+
+    assert fact["batch_id"] == "turn-c-ack"
+    assert conversations.events == [
+        ("turn-c-ack", "progress", {"message": ACK_PENDING}, "turn-c-ack:ack")
+    ]
+
+
+async def test_send_directive_skips_ack_without_batch() -> None:
+    """老入口（`/chat/messages`，不带 client_message_id）没有 batch，写不了回执。"""
+    repo = FakeAgentRepo()
+    store = FakeStore()
+    store.subscribe(1)
+    conversations = FakeConversationRepo()
+
+    await SendDirective(repo, PublishEvent(store), conversations=conversations).execute(
+        agent_id=1, content="老入口"
+    )
+
+    assert conversations.events == []
+
+
+async def test_human_directive_coalesces_to_one_pending_wake() -> None:
+    """离线连发几条：事件照旧落库（消息不丢），队列里只留一条唤醒（醒来合并成一轮）。"""
+    repo = FakeAgentRepo()
+    store = FakeStore()
+    store.subscribe(1)
+    case = SendDirective(repo, PublishEvent(store))
+
+    await case.execute(agent_id=1, content="第一条", client_message_id="c-1")
+    second = await case.execute(agent_id=1, content="第二条", client_message_id="c-2")
+
+    assert [e.payload["content"] for e in store.events] == ["第一条", "第二条"]
+    assert store.wakes == [(1, 1)]
+    assert second["event_id"] == 2
+    assert second["woken_agents"] == []
+
+
+async def test_list_pending_directives_returns_unanswered_in_order() -> None:
+    repo = FakeAgentRepo()
+    first = await repo.create_chat_message(
+        agent_id=1, role=ChatRole.USER, content="a", batch_id="turn-a"
+    )
+    second = await repo.create_chat_message(
+        agent_id=1, role=ChatRole.USER, content="b", batch_id="turn-b"
+    )
+    # 老入口没有 batch：不参与合并（它自己会单独起一轮）
+    await repo.create_chat_message(agent_id=1, role=ChatRole.USER, content="无 batch")
+    await repo.create_chat_message(
+        agent_id=2, role=ChatRole.USER, content="别人的", batch_id="turn-x"
+    )
+
+    rows = await ListPendingDirectives(repo).execute(agent_id=1)
+    assert [r["content"] for r in rows] == ["a", "b"]
+
+    # after_id = 触发唤醒的那条：更早的（上一轮已经合并过的）不再重复发送
+    rows = await ListPendingDirectives(repo).execute(agent_id=1, after_id=second.id)
+    assert [r["content"] for r in rows] == ["b"]
+
+    # 已有 agent 回复的 batch 不算未处理
+    await repo.create_chat_message(
+        agent_id=1, role=ChatRole.AGENT, content="答 a", batch_id="turn-a"
+    )
+    rows = await ListPendingDirectives(repo).execute(agent_id=1, after_id=first.id)
+    assert [r["content"] for r in rows] == ["b"]
+
+    with pytest.raises(InvalidArgument):
+        await ListPendingDirectives(repo).execute(agent_id=1, limit=0)
 
 
 async def test_send_directive_rejects_blank_and_oversize() -> None:

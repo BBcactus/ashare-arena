@@ -272,6 +272,28 @@ class ArenaClient:
             response.raise_for_status()
             return self._unwrap(response.json())
 
+    async def pending_directives(
+        self, *, after_id: int | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """未处理的用户指令（离线队列）：这一轮要把它们合并成一份 prompt。
+
+        读失败返回空列表——合并是优化，不能让它挡掉唤醒本身（回落到单条 payload）。
+        """
+        params: dict[str, Any] = {"limit": limit}
+        if after_id is not None:
+            params["after_id"] = after_id
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    self._url("/chat/pending"), params=params, headers=self._headers
+                )
+                response.raise_for_status()
+                data = self._unwrap(response.json())
+            return list((data.get("fact") or {}).get("items") or [])
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            logger.warning("读未处理指令失败（按单条执行）：%s", exc)
+            return []
+
     async def desk(self) -> dict[str, Any]:
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:

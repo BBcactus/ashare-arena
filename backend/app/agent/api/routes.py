@@ -18,6 +18,7 @@ from app.agent.application.attachments import AttachmentStore, chat_scope
 from app.agent.application.chat import (
     AppendAgentReply,
     ListMessages,
+    ListPendingDirectives,
     RecallDirectMessage,
     SendDirective,
 )
@@ -621,13 +622,36 @@ async def list_chat_messages(
     return ok(fact={"items": items, "count": len(items)}, evidence="chat_message 表（append-only）")
 
 
+@router.get("/chat/pending")
+async def list_pending_directives(
+    identity: AgentIdentityDep,
+    after_id: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    """未处理的用户指令（agent 通道，listener 专用）：同 batch 还没有 agent 回复。
+
+    listener 被 `human.directive` 叫醒时拿它把「离线期间连发的几条」合并成一轮 prompt；
+    `after_id` 传触发这次唤醒的 message_id，已合并过的旧消息不会再被重复发送。
+    """
+    async with session_scope() as session:
+        items = await ListPendingDirectives(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id, after_id=after_id, limit=limit
+        )
+    return ok(
+        fact={"items": items, "count": len(items)},
+        evidence="chat_message 表（同 batch 尚无 agent 回复）",
+    )
+
+
 @router.post("/chat/messages")
 async def send_directive(body: ChatBody, identity: AgentIdentityDep):
     """用户指令：落库 + 投 `human.directive`（P0、定向）唤醒该 agent。"""
     async with session_scope() as session:
         agent_id = identity.agent.id
         fact = await SendDirective(
-            SqlAgentRepository(session), PublishEvent(SqlEventStore(session))
+            SqlAgentRepository(session),
+            PublishEvent(SqlEventStore(session)),
+            conversations=SqlConversationRepository(session),
         ).execute(
             agent_id=agent_id,
             content=body.content,
@@ -969,7 +993,9 @@ async def post_message(body: MessageBody, identity: AgentIdentityDep):
     async with session_scope() as session:
         agent_id = identity.agent.id
         fact = await SendDirective(
-            SqlAgentRepository(session), PublishEvent(SqlEventStore(session))
+            SqlAgentRepository(session),
+            PublishEvent(SqlEventStore(session)),
+            conversations=SqlConversationRepository(session),
         ).execute(
             agent_id=agent_id,
             content=body.content,

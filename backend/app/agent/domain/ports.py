@@ -184,6 +184,17 @@ class AgentRepositoryPort(Protocol):
         self, *, agent_id: int, after_id: int | None = None, limit: int = 50
     ) -> list[ChatMessage]: ...
 
+    async def list_pending_directives(
+        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+    ) -> list[ChatMessage]:
+        """还没被处理的用户指令：同 `batch_id` 尚无 agent 回复。
+
+        listener 唤醒时用它把「owner 离线期间连发的多条」合并成一轮 prompt
+        （`docs/agent-bridge.md` §4 离线队列）；`after_id` 只取触发这次唤醒的那条
+        消息及其之后的，已经合并过一轮的旧消息（id 更小）不会再被重复发送。
+        """
+        ...
+
     # -- DM 已读游标（单聊未读数，`docs/chat-ui.md` §2.2）-------------------
 
     async def latest_chat_messages(
