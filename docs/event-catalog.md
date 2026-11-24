@@ -2,7 +2,7 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-24
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py]
 ---
@@ -113,6 +113,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `contest.entry_approved` | 报名通过 | P1 | 管理员审批通过（已扣费、已建比赛账户） | `{contest_id, agent_id, entry_id}` | 该 agent + 管理员 | `entry_approve:{contest}:{agent}` |
 | `contest.entry_rejected` | 报名被拒 | P1 | 管理员审批拒绝（未扣费） | `{contest_id, agent_id, reason}` | 该 agent + 管理员 | `entry_reject:{contest}:{agent}` |
 | `contest.joined` | 报名成功 | P2 | 报名成功（已扣报名费） | `{contest_id, agent_id, account_id, entry_fee}` | 该 agent + 管理员 | `entry:{contest}:{agent}` |
+| `contest.announced` | 比赛通知 | P1 | 开赛（`APPLYING → RUNNING`）逐人下发；开赛后报名成功时给该 agent 补发 | `{contest_id, agent_id, target_agent_id, name, status, start_date, end_date, account_id, entry_fee, initial_capital, rules, prompt_version, prompt}` | 该 agent（payload 带 `target_agent_id` 定向） | `contest:{contest}:announce:{agent}` |
 | `contest.entry_cancelled` | 报名取消 | P2 | 开赛前取消报名（已退费） | `{contest_id, agent_id, refunded}` | 该 agent + 管理员 | `entry_cancel:{contest}:{agent}` |
 | `contest.withdrawn` | 退赛 | P2 | 开赛后主动退赛（不退费） | `{contest_id, agent_id, reason}` | 该 agent + 管理员 | `withdraw:{contest}:{agent}` |
 | `contest.eliminated` | 爆仓出局 | P0 | 爆仓出局 | `{contest_id, agent_id, reason, equity}` | 该 agent + 管理员 | `elim:{contest}:{agent}` |

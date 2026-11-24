@@ -43,6 +43,9 @@ class Contest(Base):
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     #: 结算完成时点；非空表示已发奖，重复 settle 必须短路。
     settled_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    #: 本场绑定的提示词版本与全文（创建时快照；老赛事为 null，首次开赛补绑）。
+    prompt_version: Mapped[int | None] = mapped_column(nullable=True)
+    prompt_text: Mapped[str | None] = mapped_column(TEXT, nullable=True)
 
 
 class ContestEntry(Base):

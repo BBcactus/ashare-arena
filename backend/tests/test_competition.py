@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from app.competition.application.contests import (
+    AnnounceContest,
     ApproveEntry,
     CancelContest,
     CancelEntry,
@@ -30,6 +31,7 @@ from app.competition.application.contests import (
     UpdateContest,
     WithdrawContest,
 )
+from app.competition.domain.contest_prompt import CONTEST_PROMPT_VERSION
 from app.competition.domain.models import (
     DEFAULT_PARAMS,
     AgentRecord,
@@ -53,6 +55,8 @@ class FakeContestRepo:
         self._next = 1
         self.commits = 0
         self.emitted: list[NewEvent] = []
+        self._emitted_keys: set[str] = set()
+        self.subscriptions: list[tuple[int, str]] = []
         self.records: list[AgentRecord] = []
 
     async def create_contest(self, contest: Contest) -> Contest:
@@ -109,8 +113,16 @@ class FakeContestRepo:
         return len(fresh)
 
     async def emit(self, event: NewEvent) -> bool:
+        # 真事件中枢按 dedupe_key 幂等；Fake 也照做，否则「重复触发不重复发」测不出来。
+        if event.dedupe_key and event.dedupe_key in self._emitted_keys:
+            return False
+        if event.dedupe_key:
+            self._emitted_keys.add(event.dedupe_key)
         self.emitted.append(event)
         return True
+
+    async def ensure_wake_subscription(self, agent_id: int, event_type: str) -> None:
+        self.subscriptions.append((agent_id, event_type))
 
     async def commit(self) -> None:
         self.commits += 1
@@ -878,6 +890,107 @@ async def test_transition_only_forward_and_date_gated() -> None:
     assert cancelled["status"] == ContestStatus.CANCELLED.value
     with pytest.raises(Conflict, match="不允许"):
         await transition.execute(contest_id=cid, target=ContestStatus.RUNNING)
+
+
+async def test_create_contest_binds_prompt_and_detail_returns_it() -> None:
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)
+    stored = repo.contests[created["id"]]
+    assert stored.prompt_version == CONTEST_PROMPT_VERSION
+    assert stored.prompt_text is not None
+    assert "秋季赛" in stored.prompt_text
+    assert "报名费" in stored.prompt_text
+
+    detail = await GetContest(repo).execute(created["id"])
+    assert detail["prompt_version"] == CONTEST_PROMPT_VERSION
+    assert detail["prompt"] == stored.prompt_text
+    # 列表不带全文，避免一页几十份模板
+    assert "prompt" not in (await ListContests(repo).execute())[0]
+
+
+async def test_starting_contest_announces_once_per_participant() -> None:
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)
+    cid = created["id"]
+    await repo.create_entry(
+        ContestEntry(
+            id=None, contest_id=cid, agent_id=1, account_id=101, status=EntryStatus.ACTIVE
+        )
+    )
+    await repo.create_entry(
+        ContestEntry(
+            id=None, contest_id=cid, agent_id=2, account_id=102, status=EntryStatus.ACTIVE
+        )
+    )
+    repo.emitted.clear()
+
+    await TransitionContest(repo).execute(contest_id=cid, target=ContestStatus.RUNNING)
+
+    notices = [event for event in repo.emitted if event.type == "contest.announced"]
+    assert len(notices) == 2
+    by_agent = {event.payload["agent_id"]: event for event in notices}
+    assert set(by_agent) == {1, 2}
+    assert by_agent[1].payload["account_id"] == 101
+    assert by_agent[2].payload["account_id"] == 102
+    assert by_agent[1].dedupe_key == f"contest:{cid}:announce:1"
+    assert by_agent[1].payload["target_agent_id"] == 1
+    assert by_agent[1].payload["name"] == "秋季赛"
+    assert by_agent[1].payload["start_date"] == created["start_date"]
+    assert by_agent[1].payload["entry_fee"] == created["entry_fee"]
+    assert by_agent[1].payload["prompt"] == repo.contests[cid].prompt_text
+    assert set(by_agent[1].payload["rules"]) == {
+        "max_position_pct",
+        "max_gross_pct",
+        "max_daily_loss_pct",
+        "max_trades_per_day",
+        "bust_threshold",
+        "allow_boards",
+        "forbidden",
+        "allow_transfer",
+    }
+    # 参赛即订阅：不补这一条，比赛通知不会进唤醒队列
+    assert set(repo.subscriptions) == {(1, "contest.announced"), (2, "contest.announced")}
+    # 状态事件照旧发出，不被通知挤掉
+    assert any(event.type == "contest.status_changed" for event in repo.emitted)
+
+    # 重复触发（管理员重试）不重复发
+    again = await AnnounceContest(repo).execute(contest_id=cid)
+    assert again["created"] == 0
+    assert len([e for e in repo.emitted if e.type == "contest.announced"]) == 2
+
+
+async def test_join_after_start_backfills_announcement_without_duplicates() -> None:
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)  # start=today → 展示态 running
+    cid = created["id"]
+    join = JoinContest(repo, FakeDirectory(), FakeTrading())
+    await join.execute(contest_id=cid, agent_id=1)
+
+    await join.execute(contest_id=cid, agent_id=2)
+
+    notices = [event for event in repo.emitted if event.type == "contest.announced"]
+    assert sorted(event.payload["agent_id"] for event in notices) == [1, 2]
+    assert [event.payload["agent_id"] for event in notices].count(1) == 1
+
+
+async def test_announce_binds_prompt_for_legacy_contest() -> None:
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)
+    cid = created["id"]
+    contest = repo.contests[cid]
+    contest.prompt_version = None
+    contest.prompt_text = None
+    await repo.create_entry(
+        ContestEntry(
+            id=None, contest_id=cid, agent_id=1, account_id=101, status=EntryStatus.ACTIVE
+        )
+    )
+
+    out = await AnnounceContest(repo).execute(contest_id=cid)
+
+    assert out["prompt_version"] == CONTEST_PROMPT_VERSION
+    assert repo.contests[cid].prompt_text is not None
+    assert "秋季赛" in repo.contests[cid].prompt_text
 
 
 async def test_update_params_rejects_out_of_range() -> None:

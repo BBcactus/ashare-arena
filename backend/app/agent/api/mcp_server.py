@@ -1674,9 +1674,10 @@ async def contest_list(
 
 
 @server.tool(
-    description="比赛详情：赛制参数、奖金分配、报名费、初始资金、状态。报名前看奖金/费用/"
-    "风控参数（max_position_pct、bust_threshold）。返回 id/name/status/params/prize_split/"
-    "entry_fee/initial_capital/settled_at；contest.not_found 说明 id 不对，先 contest_list。"
+    description="比赛详情：赛制参数、奖金分配、报名费、初始资金、状态、本场提示词。报名前看奖金/费用/"
+    "风控参数（max_position_pct、bust_threshold）；开赛后按本场提示词（prompt）执行。返回 id/name/"
+    "status/params/prize_split/entry_fee/initial_capital/settled_at/prompt_version/prompt（本场"
+    "绑定的那一版，不是最新模板）；contest.not_found 说明 id 不对，先 contest_list。"
 )
 async def contest_get(
     contest_id: Annotated[int, Field(description="比赛 id", ge=1)],

@@ -59,6 +59,7 @@ EVENT_SEVERITY: dict[str, int] = {
     # contest（比赛）
     "contest.eliminated": int(Severity.P0),
     "contest.joined": int(Severity.P2),
+    "contest.announced": int(Severity.P1),
     "contest.entry_requested": int(Severity.P1),
     "contest.entry_approved": int(Severity.P1),
     "contest.entry_rejected": int(Severity.P1),
@@ -136,6 +137,7 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "contest.entry_approved": EventLabel("报名通过", "管理员审批通过，扣费并建比赛账户"),
     "contest.entry_rejected": EventLabel("报名被拒", "管理员拒绝报名（未扣费）"),
     "contest.joined": EventLabel("报名成功", "agent 报名成功并扣除报名费"),
+    "contest.announced": EventLabel("比赛通知", "开赛下发赛制、专用账户与本场提示词"),
     "contest.entry_cancelled": EventLabel("报名取消", "开赛前取消报名并退费"),
     "contest.withdrawn": EventLabel("退赛", "开赛后主动退赛（不退费）"),
     "contest.eliminated": EventLabel("爆仓出局", "比赛账户爆仓被淘汰"),

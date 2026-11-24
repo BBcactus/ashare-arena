@@ -127,6 +127,10 @@ class Contest:
     created_at: datetime | None = None
     #: 结算完成时点。非空即「已结算」，重复 settle 不再发奖（幂等锚点）。
     settled_at: datetime | None = None
+    #: 本场绑定的提示词版本与全文（创建时快照，agent 看到的就是这一版）。
+    #: 老赛事为 None = 未绑定（不冒充最新版），首次开赛下发时才补绑。
+    prompt_version: int | None = None
+    prompt_text: str | None = None
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -169,8 +173,8 @@ class Contest:
             return ZERO
         return (pool * Decimal(str(self.prize_split[rank - 1]))).quantize(Decimal("0.01"))
 
-    def to_payload(self, today: date | None = None) -> dict:
-        return {
+    def to_payload(self, today: date | None = None, *, include_prompt: bool = False) -> dict:
+        payload = {
             "id": self.id,
             "name": self.name,
             "status": (self.phase(today) if today else self.status).value,
@@ -185,6 +189,10 @@ class Contest:
             "params": dict(self.params),
             "settled_at": to_beijing_iso(self.settled_at) if self.settled_at else None,
         }
+        if include_prompt:
+            payload["prompt_version"] = self.prompt_version
+            payload["prompt"] = self.prompt_text
+        return payload
 
 
 @dataclass(slots=True)

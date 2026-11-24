@@ -9,6 +9,11 @@ import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
+from app.competition.domain.contest_prompt import (
+    CONTEST_PROMPT_VERSION,
+    render_contest_prompt,
+    rules_summary,
+)
 from app.competition.domain.models import (
     DEFAULT_PARAMS,
     DURATION_DAYS,
@@ -81,6 +86,11 @@ class CreateContest:
         except ValueError as exc:  # 领域不变量（日期 / 奖金比例 / 初始资金）
             raise InvalidArgument(str(exc)) from exc
         created = await self.repo.create_contest(contest)
+        # 建行拿到 id 后再渲染：提示词里要写 contest_id。渲染结果与版本一起落库，
+        # 之后模板升级不会改掉本场那版（见 domain/contest_prompt.py）。
+        created.prompt_version = CONTEST_PROMPT_VERSION
+        created.prompt_text = render_contest_prompt(created)
+        await self.repo.save_contest(created)
         await self.repo.commit()
         return created.to_payload(trade_date_of(now_cn()))
 
@@ -271,7 +281,8 @@ class GetContest:
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         today = trade_date_of(now_cn())
-        payload = contest.to_payload(today)
+        # 详情带本场绑定的提示词（列表不带全文，避免一页几十份模板）。
+        payload = contest.to_payload(today, include_prompt=True)
         payload["entries"] = await self.repo.count_entries(contest_id)
         return payload
 
@@ -436,6 +447,10 @@ class JoinContest:
                 as_of=now_cn(),
             )
         )
+        if phase is ContestStatus.RUNNING:
+            # 开赛后才报名的，错过开赛那一刻的下发：这里补发；dedupe 保证老参赛者不重复收。
+            # 与报名同事务：补发失败则报名一并回滚，客户端重试即可，不会留下「报了名却没收到规则」。
+            await AnnounceContest(self.repo).execute(contest_id=contest_id, commit=False)
         await self.repo.commit()
         return entry.to_payload()
 
@@ -679,6 +694,92 @@ ALLOWED_TRANSITIONS: dict[ContestStatus, set[ContestStatus]] = {
 }
 
 
+class AnnounceContest:
+    """开赛通知：给每个在册参赛 agent 下发一条结构化通知 + 本场提示词。
+
+    走既有事件中枢（`shared/events`）——事件落库后由订阅匹配入 `wake_queue`，
+    listener 认领唤醒时把 payload 放进提示词，agent 因此能读到比赛信息与规则。
+    不新造通道、不直接写唤醒队列。
+
+    幂等：每人一条，`dedupe_key = contest:{id}:announce:{agent_id}`；
+    重复触发（管理员重试 / 晚报名补发）只命中已存在事件，不再入队。
+    """
+
+    EVENT_TYPE = "contest.announced"
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int, commit: bool = True) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+
+        entries = [
+            entry
+            for entry in await self.repo.list_entries(contest_id)
+            if entry.status is EntryStatus.ACTIVE and entry.account_id is not None
+        ]
+        if not entries:
+            return {
+                "contest_id": contest_id,
+                "prompt_version": contest.prompt_version,
+                "announced": [],
+                "created": 0,
+            }
+
+        # 老赛事创建时还没这个字段：首次开赛补绑，之后与新建赛事一致。
+        if contest.prompt_text is None:
+            contest.prompt_version = CONTEST_PROMPT_VERSION
+            contest.prompt_text = render_contest_prompt(contest)
+            await self.repo.save_contest(contest)
+
+        rules = rules_summary(contest)
+        announced = []
+        for entry in entries:
+            # 参赛即订阅：默认订阅不含 contest.*，先把这一类并进 wake_policy。
+            await self.repo.ensure_wake_subscription(entry.agent_id, self.EVENT_TYPE)
+            created = await self.repo.emit(
+                NewEvent(
+                    type=self.EVENT_TYPE,
+                    subject_type="contest",
+                    subject_id=str(contest_id),
+                    payload={
+                        "contest_id": contest_id,
+                        "agent_id": entry.agent_id,
+                        "target_agent_id": entry.agent_id,
+                        "name": contest.name,
+                        "status": contest.status.value,
+                        "start_date": contest.start_date.isoformat(),
+                        "end_date": contest.end_date.isoformat(),
+                        "account_id": entry.account_id,
+                        "entry_fee": str(contest.entry_fee),
+                        "initial_capital": str(contest.initial_capital),
+                        "rules": rules,
+                        "prompt_version": contest.prompt_version,
+                        "prompt": contest.prompt_text,
+                    },
+                    dedupe_key=f"contest:{contest_id}:announce:{entry.agent_id}",
+                    origin="rule",
+                    as_of=now_cn(),
+                )
+            )
+            announced.append(
+                {
+                    "agent_id": entry.agent_id,
+                    "account_id": entry.account_id,
+                    "created": created,
+                }
+            )
+        await self.repo.commit()
+        return {
+            "contest_id": contest_id,
+            "prompt_version": contest.prompt_version,
+            "announced": announced,
+            "created": sum(1 for item in announced if item["created"]),
+        }
+
+
 class TransitionContest:
     """管理员状态流转：只允许顺向 + 取消；日期闸门挡住提前开赛/结算。"""
 
@@ -726,6 +827,11 @@ class TransitionContest:
                 as_of=now_cn(),
             )
         )
+        if to is ContestStatus.RUNNING:
+            # 开赛即下发：此时参赛名单已定，agent 需要规则与专用账户才能行动。
+            # 与状态流转同事务——通知写不进去就整体回滚，管理员重试即可，
+            # 不会出现「已开赛但参赛 agent 永远收不到规则」的中间态。
+            await AnnounceContest(self.repo).execute(contest_id=contest_id, commit=False)
         await self.repo.commit()
         return {**contest.to_payload(today), "previous_status": current.value}
 

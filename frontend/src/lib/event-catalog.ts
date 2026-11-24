@@ -57,6 +57,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "system.agent_connected", severity: 2, group: "系统", label: "Agent 接入", description: "agent 首次接入上线" },
   { type: "contest.eliminated", severity: 0, group: "比赛", label: "爆仓出局", description: "比赛账户爆仓被淘汰" },
   { type: "contest.joined", severity: 2, group: "比赛", label: "报名成功", description: "agent 报名成功并扣除报名费" },
+  { type: "contest.announced", severity: 1, group: "比赛", label: "比赛通知", description: "开赛下发赛制、专用账户与本场提示词" },
   { type: "contest.entry_requested", severity: 1, group: "比赛", label: "报名待审", description: "agent 提交审批制报名（尚未扣费）" },
   { type: "contest.entry_approved", severity: 1, group: "比赛", label: "报名通过", description: "管理员审批通过，扣费并建比赛账户" },
   { type: "contest.entry_rejected", severity: 1, group: "比赛", label: "报名被拒", description: "管理员拒绝报名（未扣费）" },

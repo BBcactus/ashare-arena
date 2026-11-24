@@ -21,7 +21,8 @@ from app.competition.infrastructure.models import AgentRecordRow
 from app.competition.infrastructure.models import Contest as ContestRow
 from app.competition.infrastructure.models import ContestEntry as EntryRow
 from app.shared.events.application.publish import PublishEvent
-from app.shared.events.domain.models import NewEvent
+from app.shared.events.domain.catalog import match_type
+from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 
 
@@ -94,6 +95,8 @@ def _contest(row: ContestRow) -> Contest:
         params=dict(row.params or {}),
         created_at=row.created_at,
         settled_at=row.settled_at,
+        prompt_version=row.prompt_version,
+        prompt_text=row.prompt_text,
     )
 
 
@@ -129,6 +132,8 @@ class SqlContestRepository:
             prize_pool=contest.prize_pool,
             prize_split=list(contest.prize_split),
             params=dict(contest.params),
+            prompt_version=contest.prompt_version,
+            prompt_text=contest.prompt_text,
         )
         self.session.add(row)
         await self.session.flush()
@@ -167,6 +172,8 @@ class SqlContestRepository:
         row.prize_split = list(contest.prize_split)
         row.params = dict(contest.params)
         row.settled_at = contest.settled_at
+        row.prompt_version = contest.prompt_version
+        row.prompt_text = contest.prompt_text
         await self.session.flush()
 
     # ------------------------------------------------------------------ 报名
@@ -314,3 +321,26 @@ class SqlContestRepository:
             event, commit=False
         )
         return receipt.created
+
+    async def ensure_wake_subscription(self, agent_id: int, event_type: str) -> None:
+        """参赛即订阅：只往 `wake_policy.subscribe_on` 里加 pattern，不动原有 where/预算。
+
+        agent 默认订阅不含 `contest.*`，不补这一条比赛通知只会落事件、不会进唤醒队列。
+        已有订阅行按原值合并；没有行时按 P2 默认档建一条只订该类型的。
+        """
+        store = SqlEventStore(self.session)
+        policies = await store.list_policies(agent_ids=[agent_id])
+        current = policies[0] if policies else None
+        if current is not None and any(
+            match_type(pattern, event_type) for pattern in current.subscribe_on
+        ):
+            return
+        await store.upsert_policy(
+            WakePolicyRecord(
+                agent_id=agent_id,
+                subscribe_on=[*(current.subscribe_on if current else []), event_type],
+                subscribe_where=dict(current.subscribe_where) if current else {},
+                priority=current.priority if current else 2,
+                budget=dict(current.budget) if current else {},
+            )
+        )

@@ -74,6 +74,14 @@ class ContestRepositoryPort(Protocol):
     async def emit(self, event: NewEvent) -> bool: ...
     async def commit(self) -> None: ...
 
+    async def ensure_wake_subscription(self, agent_id: int, event_type: str) -> None:
+        """确保该 agent 的唤醒订阅覆盖 `event_type`（参赛即订阅，只加不删）。
+
+        agent 默认订阅不含 `contest.*`；比赛通知必须走既有事件/唤醒通道，
+        所以下发前把这一条并入其 wake_policy，保留 owner 已配的 where/优先级/预算。
+        """
+        ...
+
 
 class AgentDirectoryPort(Protocol):
     """按 agent_id 取身份信息（identity 领域提供）。"""

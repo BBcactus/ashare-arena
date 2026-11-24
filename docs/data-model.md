@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-24
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -1173,6 +1173,8 @@ params          jsonb         NOT NULL default {}          -- 其余赛制参数
                                                            --   max_daily_loss_pct/max_trades_per_day/bust_threshold/bust_exit/
                                                            --   allow_transfer/token_per_wake/token_per_day/freeze_memory/merge_after
 created_at      timestamptz   NOT NULL default now()
+prompt_version  int           NULL       -- 本场绑定的提示词版本（创建时快照，见 contest-config「参赛通知」）
+prompt_text     text          NULL       -- 该版本的渲染全文；NULL = 老赛事未绑定，首次开赛补绑
 INDEX ix_contest_status_start (status, start_date)
 ```
 

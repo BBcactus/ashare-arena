@@ -2,7 +2,7 @@
 title: 比赛赛制参数化
 aliases: [Contest Config, 赛制]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-24
 tags: [doc/spec, domain/competition]
 code_anchor: [backend/app/competition]
 ---
@@ -147,6 +147,37 @@ draft → published → applying → running → settling → finished → archi
 - `POST .../reject`：entry 置 `rejected`（不扣费），发 `contest.entry_rejected`（P1）。
 - pending 阶段 agent 可 `cancel` 撤回，无退款、无奖金池变动；已 active 的取消走原退款逻辑。
 - 报名期结束（进入 `running`）后不再接受审批，避免赛中补人。
+
+## 参赛通知与提示词版本（已落地）
+
+开赛要让每个参赛 agent 知道：打哪场、用哪个账户、什么规则、怎么操作。这些都走**既有**事件流，
+不新造通知通道。
+
+### 通知
+
+- 事件类型 `contest.announced`（P1，origin=rule），逐人一条：payload 带 `target_agent_id`，
+  事件中枢的定向投递只把它放进该 agent 的 `wake_queue`；listener 认领唤醒后 payload 原样进提示词。
+- 内容：`contest_id / name / start_date / end_date / account_id（contest source 比赛账户）/
+  entry_fee / initial_capital / rules（参数摘要）/ prompt_version / prompt（本场提示词全文）`。
+- 触发点：
+  1. `TransitionContest` 把状态推进到 `RUNNING`（管理员开赛）时，对每个 `status=active` 且已绑账户的报名下发；
+  2. 开赛后报名（`JoinContest` 时 `phase == running`）成功后给该 agent 补发——他不在开赛那一刻的名单里。
+- **参赛即订阅**：agent 默认订阅不含 `contest.*`，`AnnounceContest` 在下发前把
+  `contest.announced` 并进该 agent 的 `wake_policy`（只加 pattern，保留 owner 配的 `where`/优先级/预算）。
+  不补这一条，事件会落库但不会进唤醒队列。
+- 幂等：`dedupe_key = contest:{contest}:announce:{agent}`，同场同人只发一次；
+  管理员重试开赛、晚报名补发都只命中已存在事件，不重复入队。
+
+### 提示词版本
+
+- 模板在 `backend/app/competition/domain/contest_prompt.py`：`CONTEST_PROMPT_VERSION` +
+  `render_contest_prompt(contest)`（比赛信息 / 参赛标准 / 操作说明 / 风控要求）。
+  **放代码不放库**：文案跟代码一起 review、测试、回滚，git 就是版本历史，不值得为一份纯文本多建表。
+- 创建比赛时渲染并**快照**进 `contest.prompt_text` + `prompt_version`；agent 拿的是「本场那一版」，
+  之后模板升级只影响新赛事，不会悄悄改掉已开赛比赛的规则。
+- 存量赛事两列为 `NULL`（未绑定），首次开赛下发时用当前模板补绑；不冒充最新版。
+- agent 主动查：`contest_get` 返回 `prompt_version` / `prompt`，无需新增 MCP 工具。
+- 改文案必须递增 `CONTEST_PROMPT_VERSION`。
 
 ## 5. 与既有设计的关系
 

@@ -2068,3 +2068,16 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 测试与证据：新增 `frontend/src/lib/sector-flow.test.ts` 9 条（来源判定 / 时点 / 标题 / 覆盖行 / 对拍行 / 上游行判定 / 缺数据提示 / gap 翻译 / 占比取值优先级），`npm test` **44 pass / 0 fail**（原 35 + 9）。真机证据用「本地桩只伪造 `/sector-flow`（新契约）、其余转发真 8700」的方式取：1440 / 768 / 390 三档截图 + DOM 文本（`本地实时 · 14:35`、`本地计算 1770/1996 个板块`、`与上游对拍：误差 >5% 的板块 46 个`、`行业021 上游`）；轮询实测由桩的访问日志确认 300s 一轮。
 - 门禁：`tsc -b` 通过；`npm run build` 通过（2.3MB bundle 的既有体积告警）；`npm run lint` **0 error / 11 warn**（warn 全是既有的 `toLocale*`，本片文件 0 条）；`npm test` 44 pass；`python scripts/check_docs.py` 0 error。
 - 剩余风险：①8700 仍是老代码，**要等后端片合并并重启**页面才会真正显示「本地实时」；在那之前页面显示「上游实时」+ 响应 `as_of`（已在本机真实 8700 上验证降级路径）；②净流出取尾页，若尾部缺资金流的行超过 2N 会凑不满 6 条（当前 `industry` 496 / `concept` 500 个板块，2N=12 有富余）；③板块榜与详情卡仍读 DB 上一资金流日（本片未动，属后端 sector-board 口径）；④390 宽度整页有横向溢出，来自工具栏固定的 260px 搜索框，**改动前就有**（已用 `git stash` 前后对比确认），不在本片范围。
+
+### ✅ 已落地：开赛给参赛 agent 下发比赛通知 + 本场提示词（item 160，2026-11-24）
+
+- 为什么做：比赛域原来只有「状态变了」和「报名成功」两条事件，agent 开赛后拿不到赛制、专用账户和操作要求——它得自己猜该看哪场比赛、用哪个账户、按什么风控参数做。owner 要求创建/开始时把「比赛通知 + 一版提示词」送到参赛 agent，口径对齐 item 159 的比赛户（contest source 账户）。
+- 通知走**既有**事件中枢：新增 `contest.announced`（P1，origin=rule），逐人一条，`payload` 带 `target_agent_id`，定向投递只进该 agent 的 `wake_queue`；listener 认领唤醒时把 payload 原样铺进提示词（`agent/listener/prompt.py::_situation`），不需要新通道、新 MCP 工具。`payload` 含 `contest_id / name / start_date / end_date / account_id / entry_fee / initial_capital / rules / prompt_version / prompt`。
+- **参赛即订阅**：agent 默认订阅只有 P0 + market/risk/交易/agent 几类，不含 `contest.*`；`AnnounceContest` 下发前调 `ContestRepositoryPort.ensure_wake_subscription`，把 `contest.announced` 并进该 agent 的 `wake_policy`（只加 pattern，保留原 `where`/`priority`/`budget`）。否则事件会落库但不会进唤醒队列——这是本片最容易漏的一环。
+- 触发点两处：`TransitionContest` 目标 `RUNNING`（管理员开赛）时对全部 active 且已绑账户的报名下发；开赛后 `JoinContest` 成功时给晚报名的人补发（他不在开赛那一刻的名单里）。
+- 幂等：`dedupe_key = contest:{id}:announce:{agent}`，同场同人只一条；管理员重试开赛、晚报名补发都只命中已存在事件、不再入队（沿用 item 168 的 dedupe 语义，未改事件中枢的重投/超时逻辑）。
+- 提示词版本：模板放 `backend/app/competition/domain/contest_prompt.py`（`CONTEST_PROMPT_VERSION = 1` + `render_contest_prompt`），**创建比赛时**渲染并快照进 `contest.prompt_text` / `prompt_version`；agent 读到的是本场那一版，模板升级只影响新赛事。选「代码模板 + 行内快照」而不是「模板表」：文案跟代码一起 review/测试/回滚，git 就是版本历史，一份纯文本不值得多建一张表。存量赛事两列为 `NULL`（未绑定），首次开赛下发时补绑，不冒充最新版。
+- `contest_get` 返回 `prompt_version` / `prompt`（MCP 工具描述同步），agent 可主动查；`GetContest` 带全文，`ListContests` 不带，避免一页几十份模板。
+- 迁移 `20261225_contest_prompt`：`contest` 加两列（均可空），单头；`alembic upgrade 20261224_sector_flow_recon:20261225_contest_prompt --sql` 能出 `ALTER TABLE contest ADD COLUMN ...`。**未对真库 upgrade**。
+- 测试（`backend/tests/test_competition.py` 新增 4 条，Fake 补 dedupe + 订阅记录）：创建后版本/全文绑定且详情可读、列表不带全文；开赛两名参赛者各一条且字段齐、账户对、提示词与本场快照一致、订阅已补；重复触发 `created=0` 不新增；开赛后报名补发且老参赛者不重复；老赛事首次开赛补绑。
+- 门禁：pytest 全绿（见末行原文）、ruff 通过、`check_docs.py` 0/0、alembic 单头与离线 SQL 通过。
