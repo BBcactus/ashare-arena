@@ -3,6 +3,7 @@ import { PartyPopper, PlugZap } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { CreateAgentDialog } from "@/components/agent-create-dialog";
+import { AgentConnectDialog } from "@/components/agents/agent-connect-dialog";
 import { ActivityPanel, ActivityPanelSkeleton } from "@/components/chat/activity-panel";
 import { ConversationList } from "@/components/chat/conversation-list";
 import { CreateRoomDialog } from "@/components/chat/create-room-dialog";
@@ -75,13 +76,17 @@ GET /api/v1/skill.md     # 工具清单与调用约定`}
 export function ChatPage() {
   const token = useSession();
   const userMe = useUserMe();
-  const myAgents = useMyAgents();
+  // 对话页的 agent 列表是「全量名录」：通讯录、建群成员、接入都是从这里取。
+  // 取默认 20 条时，第 21 个 agent 会静默消失（新建完看不到，正好违反本条验收），
+  // 所以按后端上限（`MAX_PAGE_SIZE=200`）一次取全。
+  const myAgents = useMyAgents(1, 200);
   const agents = useMemo(() => myAgents.data?.items ?? [], [myAgents.data]);
   const roomsQuery = useRooms();
   const inboxQuery = useInbox();
 
   const [activeId, setActiveId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
 
   const conversations = useMemo(
@@ -133,7 +138,7 @@ export function ChatPage() {
             conversations={conversations}
             activeId={active?.kind === "dm" ? active.id : null}
             onSelect={(id) => setActiveId(id)}
-            onConnectAgent={() => setCreateOpen(true)}
+            onConnectAgent={() => setConnectOpen(true)}
             onOpenActivity={() => setActivityOpen(true)}
           />
         </div>
@@ -148,6 +153,7 @@ export function ChatPage() {
             activeId={resolvedId}
             onSelect={(id) => setActiveId(id)}
             onCreateRoom={() => setCreateOpen(true)}
+            onConnectAgent={() => setConnectOpen(true)}
             loading={roomsQuery.isPending && inboxQuery.isPending}
           />
         </div>
@@ -188,6 +194,12 @@ export function ChatPage() {
           open={createOpen}
           onOpenChange={setCreateOpen}
           onCreated={(roomId) => setActiveId(`room:${roomId}`)}
+        />
+
+        <AgentConnectDialog
+          open={connectOpen}
+          onOpenChange={setConnectOpen}
+          agents={agents}
         />
 
         <Sheet open={activityOpen} onOpenChange={setActivityOpen}>

@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/popover";
 import { useStrategyPlaybooks, useStrategyRoles } from "@/lib/strategy-queries";
 import { useCreateMyAgent } from "@/lib/user-queries";
+import type { MyAgent } from "@/lib/user-auth";
 import { cn } from "@/lib/utils";
 
 interface CatalogOption {
@@ -127,9 +128,16 @@ const NO_PLAYBOOK = "__none__";
 /**
  * 新建 agent：先选角色（目录只读，来自 strategy 域），再选打法。
  * 角色必选——后端按角色的 mandate 兜底比例，手打一个不存在的角色会被拒。
- * `trigger` 让对话页能复用同一个弹窗做首次接入。
+ * `trigger` 让对话页能复用同一个弹窗做首次接入；`onCreated` 把新建结果交给调用方
+ * （接入弹窗要立刻选中它并生成提示词，群管理要顺手把它拉进群）。
  */
-export function CreateAgentDialog({ trigger }: { trigger?: ReactNode }) {
+export function CreateAgentDialog({
+  trigger,
+  onCreated,
+}: {
+  trigger?: ReactNode;
+  onCreated?: (agent: MyAgent) => void;
+}) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
@@ -258,9 +266,10 @@ export function CreateAgentDialog({ trigger }: { trigger?: ReactNode }) {
             : undefined,
       },
       {
-        onSuccess: () => {
+        onSuccess: (agent) => {
           reset();
           setOpen(false);
+          onCreated?.(agent);
         },
       }
     );

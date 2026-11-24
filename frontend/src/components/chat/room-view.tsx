@@ -13,6 +13,7 @@ import {
 import { RoomComposer, type ReplyTarget } from "@/components/chat/room-composer";
 import { formatBytes } from "@/components/chat/attachments";
 import { RoomThread } from "@/components/chat/room-thread";
+import { AgentConnectDialog } from "@/components/agents/agent-connect-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -102,6 +103,7 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
   const [woken, setWoken] = useState<number[]>([]);
   const [manageOpen, setManageOpen] = useState(false);
+  const [addMemberOpen, setAddMemberOpen] = useState(false);
   const [dissolveOpen, setDissolveOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const draftKey = `chat:draft:room:${roomId}`;
@@ -378,7 +380,19 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
             </div>
 
             <div className="space-y-1.5">
-              <span className="text-xs font-medium text-muted-foreground">成员</span>
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-muted-foreground">成员</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1 text-xs"
+                  onClick={() => setAddMemberOpen(true)}
+                >
+                  <UserPlus className="size-3" />
+                  添加成员
+                </Button>
+              </div>
               <ScrollArea className="max-h-56">
                 <div className="space-y-1 pr-1">
                   {members.map((member) => (
@@ -454,6 +468,23 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* 「添加成员」快捷入口：选已有 agent 或现场新建，接入凭证与入群一步做完。
+          入群走已有的 POST /rooms/{id}/members，不另造接口。 */}
+      <AgentConnectDialog
+        open={addMemberOpen}
+        onOpenChange={setAddMemberOpen}
+        agents={agents}
+        memberIds={room?.agent_ids ?? []}
+        roomName={room?.name}
+        initialAgentId={
+          agents.find((agent) => !(room?.agent_ids ?? []).includes(agent.agent_id))
+            ?.agent_id ??
+          agents[0]?.agent_id ??
+          null
+        }
+        onJoinRoom={(agentId) => addMembers.mutateAsync([agentId])}
+      />
 
       <Dialog open={dissolveOpen} onOpenChange={setDissolveOpen}>
         <DialogContent className="sm:max-w-sm" aria-describedby={undefined}>

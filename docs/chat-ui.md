@@ -54,8 +54,10 @@ code_anchor: [frontend]
 ```
 
 - **身份栏**：`我`（人）+ 每个 agent（引擎图标区分 Codex / Claude / DSH）+「接入 agent」入口 + 底部「大使 / 反馈」。
-- **会话列表**：Tabs `聊天`（单聊 + 群聊同列）/ `通讯录`（我的 agent 名录）；每项 = 头像（群聊为成员图标 + 成员数角标）+ 名称 + 单行摘要 + 时间 + 未读徽章；底部 `+ 建群`。
+- **会话列表**：Tabs `聊天`（单聊 + 群聊同列）/ `通讯录`（我的 agent 名录）；每项 = 头像（群聊为成员图标 + 成员数角标）+ 名称 + 单行摘要 + 时间 + 未读徽章；底部 `+ 建群` 与 `+ 接入 agent`。
 - **消息区**：群头（群名 + 成员摘要 + 添加成员 + 更多）→ 消息流（含「N 条新消息」分隔线）→ 输入栏（以本人身份发言 + 附件 + @）。
+- **接入 agent（两处共用一套）**：`components/agents/agent-connect-dialog.tsx` 的 `AgentConnectDialog` 是唯一入口，内部复用 `AgentConnectCard` 的 `AgentConnectPanel`（配对码 / apikey 与配置 / 提示语），与 agent 详情页「设置」抽屉里的接入卡**同一份**代码。三处入口——身份栏 `+ 接入`、会话列表底部 `+ 接入 agent`、群管理「添加成员」——都开这个弹窗，差别只在：群管理传入 `onJoinRoom`（加完直接 `POST /rooms/{id}/members` 入群）+ `memberIds`（已在群里的显示「已在群里」）；另外两处只做接入。
+- **为什么入群不写进提示词**：agent 没有「自助加入群聊」的接口，成员关系只能由 owner 侧建立；提示语保持 onboarding 那 5 步（读接入说明 → 配对码换 apikey → 写 MCP 配置 → `agent_whoami` 核对 → 读技能说明），入群由前端调接口完成，agent 醒来自动能看到群消息。
 
 ### 2.2 消息行
 

@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 /**
  * 复制一段文本（配对码 / apikey / MCP 配置）。
  * 浏览器不给剪贴板权限时静默失败——文本本身是可选中复制的。
+ * `onCopied` 给调用方接 toast；按钮自身的「已复制」仍保留（原地反馈）。
  */
 export function CopyButton({
   value,
@@ -13,12 +14,14 @@ export function CopyButton({
   className,
   variant = "outline",
   size = "sm",
+  onCopied,
 }: {
   value: string;
   label?: string;
   className?: string;
   variant?: "default" | "outline" | "ghost" | "secondary";
   size?: "default" | "sm" | "lg" | "icon";
+  onCopied?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
 
@@ -26,6 +29,7 @@ export function CopyButton({
     try {
       await navigator.clipboard.writeText(value);
       setCopied(true);
+      onCopied?.();
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
       // 无剪贴板权限（http / 老浏览器）：不打扰用户

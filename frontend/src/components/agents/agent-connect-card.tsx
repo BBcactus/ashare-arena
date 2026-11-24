@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Info, KeyRound, Link2, ShieldAlert, Terminal } from "lucide-react";
+import { toast } from "sonner";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -106,7 +107,7 @@ function Hint({ children }: { children: string }) {
   );
 }
 
-/** 代码块 + 一键复制（配对码 / apikey / MCP 配置都用它）。 */
+/** 代码块 + 一键复制（配对码 / apikey / MCP 配置都用它）。复制成功给 toast。 */
 function CodeBlock({
   text,
   label,
@@ -123,7 +124,10 @@ function CodeBlock({
           {label}
           {hint ? <Hint>{hint}</Hint> : null}
         </span>
-        <CopyButton value={text} />
+        <CopyButton
+          value={text}
+          onCopied={() => toast.success(`已复制${label}`)}
+        />
       </div>
       <pre className="max-h-64 overflow-auto px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap break-all">
         {text}
@@ -426,6 +430,39 @@ function ConnectionStatus({
   );
 }
 
+/**
+ * 接入表单本体（两个 tab：配对码 / apikey 与配置），**不含外框**。
+ *
+ * 抽出来供「我的 agent 详情 · 设置抽屉」与「对话页 · 接入 agent 弹窗」共用：
+ * 两处必须是同一套提示词与配置口径，不允许再抄一份（item 167）。
+ * 记住：`issued` 是组件内状态，切 agent 时必须靠 `key={agentId}` 重挂载，
+ * 否则会把上一个 agent 的配对码显示在这个 agent 名下。
+ */
+export function AgentConnectPanel({
+  agentId,
+  defaultTab = "pairing",
+}: {
+  agentId: number;
+  defaultTab?: string;
+}) {
+  const [tab, setTab] = useState(defaultTab);
+
+  return (
+    <Tabs value={tab} onValueChange={setTab}>
+      <TabsList>
+        <TabsTrigger value="pairing">配对码</TabsTrigger>
+        <TabsTrigger value="apikey">apikey 与配置</TabsTrigger>
+      </TabsList>
+      <TabsContent value="pairing" className="pt-3">
+        <PairingTab key={`pairing-${agentId}`} agentId={agentId} />
+      </TabsContent>
+      <TabsContent value="apikey" className="pt-3">
+        <ApiKeyAndConfigTab key={`apikey-${agentId}`} agentId={agentId} />
+      </TabsContent>
+    </Tabs>
+  );
+}
+
 export function AgentConnectCard({
   agentId,
   agentName,
@@ -434,7 +471,6 @@ export function AgentConnectCard({
   agentId: number;
   agentName?: string;
 }) {
-  const [tab, setTab] = useState("pairing");
   const resolvedName = agentName ?? "agent";
 
   return (
@@ -446,18 +482,7 @@ export function AgentConnectCard({
         </CardTitle>
       </CardHeader>
       <CardContent>
-        <Tabs value={tab} onValueChange={setTab}>
-          <TabsList>
-            <TabsTrigger value="pairing">配对码</TabsTrigger>
-            <TabsTrigger value="apikey">apikey 与配置</TabsTrigger>
-          </TabsList>
-          <TabsContent value="pairing" className="pt-3">
-            <PairingTab agentId={agentId} />
-          </TabsContent>
-          <TabsContent value="apikey" className="pt-3">
-            <ApiKeyAndConfigTab agentId={agentId} />
-          </TabsContent>
-        </Tabs>
+        <AgentConnectPanel agentId={agentId} />
       </CardContent>
     </Card>
   );

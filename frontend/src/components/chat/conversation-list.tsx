@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Bot, Plus, Users } from "lucide-react";
+import { Bot, PlugZap, Plus, Users } from "lucide-react";
 
 import { AgentAvatar } from "@/components/chat/agent-avatar";
 import { Button } from "@/components/ui/button";
@@ -19,6 +19,8 @@ export interface ConversationListProps {
   activeId: string | null;
   onSelect: (id: string) => void;
   onCreateRoom: () => void;
+  /** 「接入 agent」：弹的是与 agent 管理页同一套的接入表单 */
+  onConnectAgent: () => void;
   /** 列表加载中（首次进入显示骨架行） */
   loading?: boolean;
 }
@@ -89,6 +91,7 @@ export function ConversationList({
   activeId,
   onSelect,
   onCreateRoom,
+  onConnectAgent,
   loading = false,
 }: ConversationListProps) {
   const [tab, setTab] = useState("chats");
@@ -211,6 +214,15 @@ export function ConversationList({
         >
           <Plus className="size-3.5" />
           建群
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          className="mt-1.5 w-full justify-start gap-2 text-xs"
+          onClick={onConnectAgent}
+        >
+          <PlugZap className="size-3.5" />
+          接入 agent
         </Button>
       </div>
     </div>
