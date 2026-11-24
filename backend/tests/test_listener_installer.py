@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -15,6 +16,12 @@ from types import SimpleNamespace
 import pytest
 
 from app.agent.listener import installer
+from app.agent.listener.acp_probe import (
+    STATUS_AVAILABLE,
+    STATUS_BROKEN,
+    STATUS_MISSING,
+    AdapterProbe,
+)
 from app.agent.listener.daemon import FileLock, ListenerConfig
 from app.agent.listener.installer import Check, InstallSpec
 from app.agent.listener.win_console import EXIT_NOT_FOUND, decode_console, run_win
@@ -71,6 +78,16 @@ def spec(tmp_path: Path) -> InstallSpec:
 
 def _passing(monkeypatch) -> None:
     monkeypatch.setattr(installer, "preflight", lambda spec, **_: [Check("all", True, "ok")])
+
+
+@pytest.fixture(autouse=True)
+def _no_acp_adapter(monkeypatch) -> None:
+    """本机有没有 adapter 不该影响单测：默认「没装」，要别的状态就在用例里再 monkeypatch。"""
+    monkeypatch.setattr(
+        installer,
+        "probe_adapter",
+        lambda *_a, **_kw: AdapterProbe(STATUS_MISSING, reason="找不到 ACP adapter claude-agent-acp"),
+    )
 
 
 class FakeResponse:
@@ -222,13 +239,152 @@ def test_task_name_matches_query_target(spec: InstallSpec) -> None:
 # ---------------------------------------------------------------- 自检
 
 
-def test_preflight_collects_all_six_kinds(spec: InstallSpec, monkeypatch) -> None:
+def test_preflight_collects_all_five_kinds(spec: InstallSpec, monkeypatch) -> None:
     monkeypatch.setattr(installer, "check_platform", lambda s, **_: Check("platform", True))
     monkeypatch.setattr(installer, "check_credentials", lambda s, **_: Check("credentials", True))
     monkeypatch.setattr(installer, "check_cli", lambda s, **_: Check("cli", True))
     monkeypatch.setattr(installer, "check_backend", lambda s: Check("backend", True))
-    names = [c.name for c in installer.preflight(spec)]
-    assert names == ["platform", "credentials", "cli", "backend"]
+    checks = installer.preflight(spec)
+    assert [c.name for c in checks] == ["platform", "credentials", "cli", "backend", "acp"]
+    # 缺 adapter 不是安装失败：这一项不阻断
+    assert checks[-1].ok is False
+    assert checks[-1].blocking is False
+    assert "降级 cli" in checks[-1].detail
+
+
+# ---------------------------------------------------------------- ACP adapter
+
+
+def test_check_acp_reports_available_with_version(spec: InstallSpec) -> None:
+    found = AdapterProbe(
+        STATUS_AVAILABLE, path="/opt/acp/claude-agent-acp", source="PATH", version="0.110.1"
+    )
+    check = installer.check_acp(spec, result=found)
+    assert check.ok is True
+    assert check.blocking is False
+    assert "0.110.1" in check.detail and "ACP" in check.detail
+
+
+def test_check_acp_reports_missing(spec: InstallSpec) -> None:
+    check = installer.check_acp(spec, result=AdapterProbe(STATUS_MISSING, reason="没找到"))
+    assert check.ok is False
+    assert "未安装" in check.detail and "降级 cli" in check.detail
+
+
+def test_check_acp_reports_broken_with_reason(spec: InstallSpec) -> None:
+    found = AdapterProbe(STATUS_BROKEN, path="/opt/acp/x", source="PATH", reason="--version 退出码 1：boom")
+    check = installer.check_acp(spec, result=found)
+    assert check.ok is False
+    assert "--version 退出码 1" in check.detail
+
+
+def test_check_acp_is_blocking_when_required(spec: InstallSpec) -> None:
+    spec.acp_policy = "require"
+    check = installer.check_acp(spec, result=AdapterProbe(STATUS_MISSING, reason="没找到"))
+    assert check.blocking is True
+
+
+def test_no_acp_skips_probe_entirely(spec: InstallSpec) -> None:
+    spec.acp_policy = "off"
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("--no-acp 不该去探测 adapter")
+
+    spec.runner = FakeRunner()
+    result = installer.resolve_transport(spec, probe=_boom)
+    assert result.available is False
+    assert "cli" in result.summary
+    assert spec.transport_setting == "cli"
+
+
+def test_probe_crash_degrades_to_cli(spec: InstallSpec) -> None:
+    def _boom(*_a, **_kw):
+        raise RuntimeError("探测写错了")
+
+    result = installer.resolve_transport(spec, probe=_boom)
+    assert result.available is False
+    assert "探测失败" in result.summary
+
+
+def test_install_without_adapter_still_installs_and_says_cli(spec: InstallSpec, monkeypatch) -> None:
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer, "_wait_connected", lambda _s, **_kw: (True, "假心跳"))
+    spec.runner = FakeRunner()
+    result = installer.install(spec, wait=0.1)
+    assert result.ok is True
+    assert result.transport == "cli"
+    assert "降级 cli" in result.transport_note
+    # auto 不往启动脚本里写死传输，交给 listener 自己探测（adapter 以后装上就自动生效）
+    assert "ARENA_AGENT_TRANSPORT" not in spec.run_script.read_text(encoding="utf-8")
+    # install.json 里记下这次探测结论，status 不用重新猜
+    config = json.loads(spec.config_path.read_text(encoding="utf-8"))
+    assert config["transport"] == "auto" and config["acp_available"] is False
+
+
+def test_with_acp_refuses_install_when_adapter_missing(spec: InstallSpec, monkeypatch) -> None:
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    spec.acp_policy = "require"
+    spec.runner = FakeRunner()
+    result = installer.install(spec)
+    assert result.ok is False
+    assert "--with-acp" in result.message
+    assert not spec.run_script.exists()
+
+
+def test_install_acp_uses_prefix_never_global(
+    spec: InstallSpec, tmp_path: Path, monkeypatch
+) -> None:
+    runner = FakeRunner()
+    spec.runner = runner
+    spec.acp_prefix = tmp_path / "acp"
+    monkeypatch.setattr(installer.shutil, "which", lambda _name: "/usr/bin/npm")
+    check = installer.install_acp_adapter(spec)
+    assert check.ok is True
+    command = runner.calls[0]
+    assert command[0] == "/usr/bin/npm"
+    assert command[1:3] == ["install", "--prefix"]
+    assert command[3] == str(tmp_path / "acp")
+    assert "@agentclientprotocol/claude-agent-acp@0.110.1" in command
+    assert "-g" not in command and "--global" not in command
+
+
+def test_install_acp_failure_records_and_continues(
+    spec: InstallSpec, monkeypatch, tmp_path: Path
+) -> None:
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer, "_wait_connected", lambda _s, **_kw: (True, "假心跳"))
+    monkeypatch.setattr(installer.shutil, "which", lambda _name: "/usr/bin/npm")
+    spec.install_acp = True
+    spec.acp_prefix = tmp_path / "acp"
+    spec.runner = FakeRunner({"npm install": 1})
+    result = installer.install(spec, wait=0.1)
+    assert result.ok is True
+    install_check = next(c for c in result.checks if c.name == "acp_install")
+    assert install_check.ok is False
+    assert "npm install 失败" in install_check.detail
+
+
+def test_install_acp_success_forces_acp_transport(spec: InstallSpec, monkeypatch) -> None:
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer, "_wait_connected", lambda _s, **_kw: (True, "假心跳"))
+    monkeypatch.setattr(
+        installer,
+        "probe_adapter",
+        lambda *_a, **_kw: AdapterProbe(STATUS_AVAILABLE, path="/x/claude-agent-acp", source="PATH"),
+    )
+    spec.acp_policy = "require"
+    spec.acp_command = "/x/claude-agent-acp"
+    spec.runner = FakeRunner()
+    result = installer.install(spec, wait=0.1)
+    assert result.ok is True
+    assert result.transport == "acp"
+    script = spec.run_script.read_text(encoding="utf-8")
+    assert 'set "ARENA_AGENT_TRANSPORT=acp"' in script
+    assert 'set "ARENA_ACP_CLAUDE=/x/claude-agent-acp"' in script
 
 
 def test_check_cli_reports_missing_binary(spec: InstallSpec) -> None:

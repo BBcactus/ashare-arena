@@ -182,4 +182,4 @@ token 降幅在纯问答轮为 23.4k→16.1k（−31%，未到 −50%），差�
 - 契约：`agent-bridge.md` §3.1（turn 事件）、`agent-listener.md` §11.1（listener 映射）
 - 数据：`data-model.md`（`agent_conversation` / `agent_conversation_events`）
 - 前端：`frontend-pages.md` §3（AgentChat / StreamingBubble）
-- ACP 传输（`thinking` / `tool_call` / `usage` 事件的来源）：`agent-acp-setup.md`
+- ACP 传输（`thinking` / `tool_call` / `usage` 事件的来源）：[agent-listener](agent-listener.md) §13.8

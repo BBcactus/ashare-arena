@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：ACP 接入侧（install.md 写 ACP / 安装器自装自检 / 装不上降级 cli，2026-11-24）
+
+- 为什么做：listener 只负责拉进程，adapter 由接入方自己装；但接入文档没写「怎么装、装没装成、装不上怎么办」，agent 会把可选加速项当成准入门槛卡住。owner 口径：**写进 install.md，agent 自己装自己判断，不成功降级 cli**——ACP 是协议层适配，比每轮拉 CLI 进程更该拥抱。
+- `backend/app/identity/api/install_docs.py`：第 4 步末尾新增 `### 4.1 传输：先装 ACP adapter（装不上就降级 cli，不影响交易）` + `### 4.2 确认真的走了 ACP`。写清为什么走 ACP（协议标准化 / codex `app-server` 常驻省资源 / 换引擎不改平台）、claude & codex 的安装命令（`@agentclientprotocol/claude-agent-acp@0.110.1` / `codex-acp@2.11.0`）、`--version` 自检、`~/.arena-runs/acp/` 非全局装法、降级话术、`ARENA_AGENT_TRANSPORT=auto|acp|cli` 与 `ARENA_ACP_<ENGINE>`、体检 ACP 一栏作为完成标志；**其余引擎**（qwen/dsh/opencode）只写一句「没有 adapter，直接走 cli」。
+- 新增 `backend/app/agent/listener/acp_probe.py`：接入侧只读探测。状态 `available / missing / broken / unsupported / disabled / error`；顺序＝`configured` → 专属环境变量 → PATH → `~/.arena-runs/acp/`；`--version` 失败再试 `--help`，都失败才判「装但起不来」；能 import 到另一片 worker 的 `app.agent.listener.acp.detect.detect_adapter` 就优先用它（`available` 只代表文件存在，本模块再补一次可运行性验证），import 不到走本地等价实现。
+- `backend/app/agent/listener/installer.py`：体检加第 5 项 `acp`（三态 + 含版本/原因），`Check` 新增 `blocking`（ACP 默认 `false`，缺 adapter 不拦安装；`--with-acp` 时才是硬要求），`InstallResult` 新增 `transport` / `transport_note`；新参数 `--with-acp` / `--no-acp` / `--install-acp` / `--acp-command` / `--acp-prefix`。`--install-acp` 用 `npm install --prefix <~/.arena-runs/acp> --no-fund --no-audit`，**不碰全局 node_modules**，失败只记一条并继续装。传输选择通过启动脚本环境变量下发（`ARENA_AGENT_TRANSPORT`、`ARENA_ACP_*`）：本分支 listener 还没有 `--transport` 参数，加未知参数会让真实安装启动即报错。安装收尾打印一行「传输：走 ACP（…）/ 降级 cli（原因）」。
+- 文档收拢：原独立的 `agent-acp-setup.md` 删除，内容并入 `docs/agent-listener.md` §13.8（角色、装法、探测顺序与状态处置、turn 事件映射、权限默认拒绝、排障表、责任边界）；§13.1/§13.2 更新为五项体检与开关表；`docs/agent-onboarding.md` 第 4 步摘要补一句；`docs/agent-chat-latency.md` §9 的 ACP 指针改指 `agent-listener.md` §13.8。
+- 测试：`backend/tests/test_listener_installer.py` 新增 12 条（五项体检、ACP 三态、`--with-acp` 拒装、`--no-acp` 不探测、探测异常降级、缺 adapter 仍装成功并打印降级、`--install-acp` 只写 prefix、装失败继续、成功时启动脚本带 `ARENA_AGENT_TRANSPORT=acp`）；`backend/tests/test_install_docs.py` 断言 4.1/4.2 与降级话术。
+- 探测的 Windows 坑：`node_modules/.bin/<name>` 旁边同时有无扩展名的 POSIX shim 和 `.cmd`，前者直接起会 `WinError 193 不是有效的 Win32 应用程序`（本机 `~/.arena-runs/acp/` 实测）。`acp_probe` 拿到无扩展名路径时自动换成 `.cmd`/`.bat`/`.exe`，约定目录里也先找能跑的那个；上游 `acp/detect.py` 同样按无扩展名优先，这一层兜住、不依赖它改。
+- 剩余风险：①探测优先用另一片的 `detect_adapter`，若其签名/返回键改名要跟着改 `acp_probe._detect/_normalize`；②listener 侧 `--transport` / `--acp-command` 落地后可把环境变量改成显式参数（当前用环境变量是为了不产出未知参数）；③`--with-acp` 是硬要求，装错环境会装不上——文案已给出「去掉 --with-acp」的退路。
+
 ### ✅ 已落地：迁移降级冒烟脚本 + CI 门禁（item 188，2026-11-24）
 
 - 为什么做：`20261205_notification_admin` 之后的约 30 条迁移的 `downgrade()` 从来没被真跑过。item 185 证明这会导致真 bug（`20261206_audit_actor_type` 降级腿传全名 `ck_audit_log_result`，被命名约定再补一次前缀，DROP 一个不存在的约束）——`upgrade head` 一路绿，降级腿必炸，而 CI 只跑 `upgrade head`。这一片把整条链的降级腿一次性验通，并让以后每次加迁移都自动验。

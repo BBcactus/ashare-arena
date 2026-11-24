@@ -37,6 +37,21 @@ from pathlib import Path
 
 import httpx
 
+from app.agent.listener.acp_probe import (
+    ADAPTERS as ACP_ADAPTERS,
+)
+from app.agent.listener.acp_probe import (
+    DEFAULT_PREFIX as ACP_DEFAULT_PREFIX,
+)
+from app.agent.listener.acp_probe import (
+    STATUS_BROKEN,
+    STATUS_DISABLED,
+    STATUS_ERROR,
+    STATUS_MISSING,
+    STATUS_UNSUPPORTED,
+    AdapterProbe,
+    probe_adapter,
+)
 from app.agent.listener.daemon import FileLock
 from app.agent.listener.runner import PRESETS
 from app.agent.listener.win_console import decode_console, run_win
@@ -60,6 +75,8 @@ PROCESS_GONE_TIMEOUT_SECONDS = 5.0
 PROCESS_GONE_POLL_SECONDS = 0.25
 #: 日志里心跳成功的两个特征：httpx 的请求行 + 200
 HEARTBEAT_LOG_MARKERS = ("agent/heartbeat", " 200 ")
+#: `npm install` 走网络，慢机器/镜像源给足时间
+ACP_INSTALL_TIMEOUT_SECONDS = 300.0
 
 
 def _default_backend_dir() -> Path:
@@ -85,6 +102,24 @@ class InstallSpec:
     os_name: str = field(default_factory=lambda: os.name)
     #: 锁标识（写入 install.json，让 status/uninstall 不依赖 apikey 也能定位锁）
     lock_key: str = ""
+    #: ACP 策略：`auto`（默认，探测到 adapter 就用，没有就提示并降级 cli）/
+    #: `require`（--with-acp，adapter 不可用就拒绝安装）/ `off`（--no-acp，不探测直接 cli）
+    acp_policy: str = "auto"
+    #: 真的去装 adapter（`npm install --prefix`，失败只记录、不拦安装）
+    install_acp: bool = False
+    #: adapter 可执行文件；写进启动脚本的 ARENA_ACP_<ENGINE>，优先级高于 PATH
+    acp_command: str = ""
+    #: adapter 安装目录；默认 `~/.arena-runs/acp`，**绝不写全局 node_modules**
+    acp_prefix: Path | None = None
+
+    @property
+    def acp_home(self) -> Path:
+        return self.acp_prefix or ACP_DEFAULT_PREFIX
+
+    @property
+    def transport_setting(self) -> str:
+        """写进启动脚本的显式传输（`auto` 留空，交给 listener 自己探测）。"""
+        return {"require": "acp", "off": "cli"}.get(self.acp_policy, "")
 
     @property
     def install_home(self) -> Path:
@@ -196,9 +231,16 @@ class Check:
     name: str
     ok: bool
     detail: str = ""
+    #: 失败是否阻断安装。ACP adapter 是可选加速项：缺了/坏了只降级 cli，不拦安装。
+    blocking: bool = True
 
     def to_payload(self) -> dict[str, object]:
-        return {"name": self.name, "ok": self.ok, "detail": self.detail}
+        return {
+            "name": self.name,
+            "ok": self.ok,
+            "detail": self.detail,
+            "blocking": self.blocking,
+        }
 
 
 @dataclass(slots=True)
@@ -210,6 +252,10 @@ class InstallResult:
     started: bool = False
     #: 回滚/卸载时清掉的残留 listener 进程数（回滚干净没干净，看这个数）
     reaped_processes: int = 0
+    #: 这次装完会走哪条传输（`acp` / `cli`）——装不上 adapter 也照样装，只是走 cli
+    transport: str = "cli"
+    #: 一行总结（走 ACP 还是降级 cli、为什么），安装结束打到终端
+    transport_note: str = ""
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -219,6 +265,8 @@ class InstallResult:
             "task_registered": self.task_registered,
             "started": self.started,
             "reaped_processes": self.reaped_processes,
+            "transport": self.transport,
+            "transport_note": self.transport_note,
         }
 
 
@@ -282,16 +330,113 @@ def check_backend(spec: InstallSpec) -> Check:
     return Check("backend", True, str(spec.backend_dir))
 
 
-def preflight(spec: InstallSpec, *, which: Callable[[str], str | None] = shutil.which) -> list[Check]:
+def install_acp_adapter(spec: InstallSpec) -> Check:
+    """真的去装 ACP adapter：装到 `spec.acp_home`（默认 `~/.arena-runs/acp/`）。
+
+    失败不是安装失败——adapter 只是传输层加速项，缺了就退 cli。
+    """
+    adapter = ACP_ADAPTERS.get(spec.cli)
+    if adapter is None:
+        return Check("acp_install", False, f"{spec.cli} 没有 ACP adapter（只有 claude / codex），继续用 cli", blocking=False)
+    npm = shutil.which("npm")
+    if not npm:
+        return Check("acp_install", False, "找不到 npm（先装 Node.js），继续用 cli", blocking=False)
+    prefix = spec.acp_home
+    try:
+        prefix.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return Check("acp_install", False, f"建目录 {prefix} 失败：{exc}；继续用 cli", blocking=False)
+    # 只装到 prefix，不动全局 node_modules：不污染本机、不需要管理员权限、卸载就是删目录
+    completed = _run(
+        spec,
+        [npm, "install", "--prefix", str(prefix), "--no-fund", "--no-audit", adapter.package],
+        timeout=ACP_INSTALL_TIMEOUT_SECONDS,
+    )
+    if completed.returncode != 0:
+        output = " ".join(part for part in (completed.stdout, completed.stderr) if part).strip()
+        tail = _last_line(output) or "无输出"
+        return Check(
+            "acp_install",
+            False,
+            f"npm install 失败（退出码 {completed.returncode}）：{tail}；继续用 cli",
+            blocking=False,
+        )
+    return Check("acp_install", True, f"已装到 {prefix}（{adapter.package}），继续用 cli 跑不影响交易", blocking=False)
+
+
+def resolve_transport(
+    spec: InstallSpec, *, probe: Callable[..., AdapterProbe] | None = None
+) -> AdapterProbe:
+    """决定这次安装/运行走 ACP 还是 cli；任何异常都降级 cli，不向上抛。"""
+    if spec.acp_policy == "off":
+        return AdapterProbe(STATUS_DISABLED, reason="--no-acp：跳过探测，强制走 cli")
+    detect = probe or probe_adapter
+    try:
+        return detect(spec.cli, configured=spec.acp_command, prefix=spec.acp_home)
+    except Exception as exc:  # noqa: BLE001 — 探测写错不能挡住接入
+        return AdapterProbe(STATUS_ERROR, reason=f"{type(exc).__name__}: {exc}")
+
+
+def check_acp(
+    spec: InstallSpec,
+    *,
+    result: AdapterProbe | None = None,
+    probe: Callable[..., AdapterProbe] | None = None,
+) -> Check:
+    """体检第 5 项：ACP adapter 三态（可用含版本 / 未安装 / 装但起不来）。"""
+    found = result if result is not None else resolve_transport(spec, probe=probe)
+    blocking = spec.acp_policy == "require"
+    if found.available:
+        where = f"{found.source or 'path'} " if found.source else ""
+        version = found.version or "版本未知"
+        detail = f"可用（{where}{version}，{found.path}）→ 传输走 ACP"
+        return Check("acp", True, detail, blocking=blocking)
+    if found.status == STATUS_DISABLED:
+        return Check("acp", True, "已关闭（--no-acp：不探测，直接走 cli）", blocking=blocking)
+    if found.status == STATUS_UNSUPPORTED:
+        return Check("acp", True, f"{spec.cli} 没有 ACP adapter，直接走 cli", blocking=blocking)
+    if found.status == STATUS_BROKEN or found.status == STATUS_ERROR:
+        return Check("acp", False, f"{found.reason} → 降级 cli，不影响交易", blocking=blocking)
+    if found.status == STATUS_MISSING:
+        return Check("acp", False, f"未安装（{found.reason}）→ 降级 cli，不影响交易", blocking=blocking)
+    return Check("acp", found.available, f"{found.reason} → 降级 cli，不影响交易", blocking=blocking)
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1][:200] if lines else ""
+
+
+def preflight(
+    spec: InstallSpec, *, which: Callable[[str], str | None] = shutil.which, acp: AdapterProbe | None = None
+) -> list[Check]:
+    """体检五项。前四项任一失败不装；第五项（ACP）失败只降级 cli。"""
     return [
         check_platform(spec),
         check_credentials(spec),
         check_cli(spec, which=which),
         check_backend(spec),
+        check_acp(spec, result=acp),
     ]
 
 
 # ---------------------------------------------------------------- 渲染
+
+
+def _acp_env(spec: InstallSpec) -> list[tuple[str, str]]:
+    """ACP 相关环境变量：传输选择 + adapter 路径。
+
+    走环境变量而不是命令行参数，是因为 listener 的 `--transport` / `--acp-command`
+    可能还没落地（另一片在加）；环境变量新老 listener 都无害，传错也不会启动即报错。
+    """
+    out: list[tuple[str, str]] = []
+    setting = spec.transport_setting
+    if setting:
+        out.append(("ARENA_AGENT_TRANSPORT", setting))
+    adapter = ACP_ADAPTERS.get(spec.cli)
+    if spec.acp_command and adapter is not None:
+        out.append((adapter.env_var, spec.acp_command))
+    return out
 
 
 def render_run_script(spec: InstallSpec) -> str:
@@ -300,6 +445,10 @@ def render_run_script(spec: InstallSpec) -> str:
     python = _quote_arg(spec.python)
     log = _quote_arg(str(spec.log_path))
     key = _quote_arg(str(spec.key_path))
+    acp_env = _acp_env(spec)
+    # `set "K=V"` 保留值里的空格；这里只有传输开关和 adapter 路径，不写任何密钥
+    nt_env = "".join(f'set "{name}={value}"\r\n' for name, value in acp_env)
+    sh_env = "".join(f"export {name}={_shell_quote(value)}\n" for name, value in acp_env)
     if spec.os_name == "nt":
         return (
             "@echo off\r\n"
@@ -307,6 +456,7 @@ def render_run_script(spec: InstallSpec) -> str:
             # 计划任务里没有控制台，Python 会退回 GBK 写日志，中文全变问号
             "set PYTHONUTF8=1\r\n"
             "set PYTHONIOENCODING=utf-8\r\n"
+            f"{nt_env}"
             # key 文件被删/未落盘时立刻停（退出码 77 让 systemd 不无限重试），
             # 绝不退回别的 agent 的环境变量
             f"if not exist {key} (\r\n"
@@ -321,6 +471,7 @@ def render_run_script(spec: InstallSpec) -> str:
         "set -u\n"
         "export PYTHONUTF8=1\n"
         "export PYTHONIOENCODING=utf-8\n"
+        f"{sh_env}"
         f"if [ ! -f {_shell_quote(str(spec.key_path))} ]; then\n"
         f"  echo \"找不到 apikey 文件：{spec.key_path}\" >> {_shell_quote(str(spec.log_path))} 2>&1\n"
         "  exit 77\n"
@@ -344,6 +495,7 @@ def render_systemd_unit(spec: InstallSpec) -> str:
         "[Service]",
         "Type=simple",
         f"WorkingDirectory={spec.backend_dir}",
+        *(f"Environment={name}={value}" for name, value in _acp_env(spec)),
         "ExecStart=" + " ".join([spec.python, *spec.launch_args()]),
         "Restart=on-failure",
         "RestartSec=10",
@@ -681,17 +833,53 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
     agent_id, resolve_error = _resolve_agent_id(spec)
     if resolve_error:
         return InstallResult(
-            False, resolve_error, [Check("agent_id", False, resolve_error)]
+            False,
+            resolve_error,
+            [Check("agent_id", False, resolve_error)],
+            transport_note="未定（agent_id 解析失败，未探测 ACP）",
         )
     spec.agent_id = agent_id
 
+    # 装 adapter 必须赶在体检之前：装完要重新探测，否则第 5 项还按「没装」报。
+    if spec.install_acp:
+        checks.append(install_acp_adapter(spec))
+    acp = resolve_transport(spec)
+    transport = "acp" if acp.available else "cli"
+    note = acp.summary
+
+    if spec.acp_policy == "require" and not acp.available:
+        adapter = ACP_ADAPTERS.get(spec.cli)
+        if adapter is None:
+            hint = f"--with-acp 但 {spec.cli} 没有 ACP adapter；去掉 --with-acp 走 cli。"
+        else:
+            hint = (
+                f"--with-acp 但 ACP adapter 不可用：{acp.reason}。"
+                f"先 `npm install --prefix {spec.acp_home} {adapter.package}`"
+                "（或加 --install-acp 让安装器装），否则去掉 --with-acp 用降级 cli。"
+            )
+        return InstallResult(
+            False, hint, checks, transport=transport, transport_note=note
+        )
+
     if not skip_checks:
-        checks = preflight(spec)
-        failed = [c for c in checks if not c.ok]
+        checks += preflight(spec, acp=acp)
+        failed = [c for c in checks if not c.ok and c.blocking]
         if failed:
-            return InstallResult(False, f"自检未通过：{failed[0].name} — {failed[0].detail}", checks)
+            return InstallResult(
+                False,
+                f"自检未通过：{failed[0].name} — {failed[0].detail}",
+                checks,
+                transport=transport,
+                transport_note=note,
+            )
     elif not spec.api_key:
-        return InstallResult(False, "缺少 apikey（--api-key 或 ARENA_API_KEY_AGENT_<id>）", checks)
+        return InstallResult(
+            False,
+            "缺少 apikey（--api-key 或 ARENA_API_KEY_AGENT_<id>）",
+            checks,
+            transport=transport,
+            transport_note=note,
+        )
 
     notice = legacy_layout_notice(spec)
     if notice:
@@ -710,6 +898,8 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
             "先停掉旧实例或对它执行 uninstall 再装；旧版任务名可能是 "
             f"{LEGACY_TASK_NAME}（无 agent 后缀）",
             checks,
+            transport=transport,
+            transport_note=note,
         )
 
     spec.install_home.mkdir(parents=True, exist_ok=True)
@@ -731,6 +921,10 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
                 "unit_name": unit_name(spec.agent_id),
                 "backend_dir": str(spec.backend_dir),
                 "python": spec.python,
+                "transport": spec.transport_setting or "auto",
+                "acp_command": spec.acp_command,
+                "acp_available": acp.available,
+                "acp_reason": acp.reason,
                 "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             },
             ensure_ascii=False,
@@ -744,7 +938,13 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
     registered, detail = _register(spec)
     if not registered:
         _cleanup_files(spec, remove_key=key_created)
-        return InstallResult(False, f"注册系统任务失败：{detail or '命令没有输出'}", checks)
+        return InstallResult(
+            False,
+            f"注册系统任务失败：{detail or '命令没有输出'}",
+            checks,
+            transport=transport,
+            transport_note=note,
+        )
 
     # 两条「连上了」的判据都有时间语义：平台心跳要晚于安装开始，日志只认新追加的部分。
     # 基准必须在 `/Run` 之前取，否则旧实例的心跳会被算成这次的成功。
@@ -761,6 +961,8 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
             f"启动失败：{start_detail or '命令没有输出'}{_reaped_text(reaped)}{_notes_text(notes)}",
             checks,
             reaped_processes=reaped,
+            transport=transport,
+            transport_note=note,
         )
 
     connected, evidence = _wait_connected(
@@ -768,7 +970,13 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
     )
     if connected:
         return InstallResult(
-            True, f"已安装并启动（{evidence}），日志：{spec.log_path}", checks, True, True
+            True,
+            f"已安装并启动（{evidence}），日志：{spec.log_path}",
+            checks,
+            True,
+            True,
+            transport=transport,
+            transport_note=note,
         )
 
     tail = " | ".join(_tail(spec.log_path, lines=3))
@@ -785,6 +993,8 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
             checks,
             task_registered=True,
             started=True,
+            transport=transport,
+            transport_note=note,
         )
 
     notes, reaped = _stop_and_unregister(spec)
@@ -797,6 +1007,8 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
         + _notes_text(notes),
         checks,
         reaped_processes=reaped,
+        transport=transport,
+        transport_note=note,
     )
 
 
@@ -940,6 +1152,12 @@ def _spec_from_args(args: argparse.Namespace) -> InstallSpec:
         notes=Path(args.notes).expanduser() if args.notes else None,
         workdir=Path(args.workdir).expanduser() if args.workdir else None,
         backend_dir=Path(args.backend).expanduser() if args.backend else _default_backend_dir(),
+        acp_policy=(
+            "require" if getattr(args, "with_acp", False) else "off" if getattr(args, "no_acp", False) else "auto"
+        ),
+        install_acp=bool(getattr(args, "install_acp", False)),
+        acp_command=getattr(args, "acp_command", "") or "",
+        acp_prefix=Path(args.acp_prefix).expanduser() if getattr(args, "acp_prefix", "") else None,
     )
 
 
@@ -962,6 +1180,26 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--notes", default="", help="owner 持久指令文件")
         p.add_argument("--workdir", default="", help="会话工作目录（默认 ~/.arena-runs/agent-<id>）")
         p.add_argument("--backend", default="", help="backend 目录（默认随源码定位）")
+        acp_group = p.add_mutually_exclusive_group()
+        acp_group.add_argument(
+            "--with-acp",
+            action="store_true",
+            help="强制 ACP：adapter 探测不到就**不安装**（默认是探测不到就降级 cli）",
+        )
+        acp_group.add_argument(
+            "--no-acp", action="store_true", help="不探测 ACP adapter，直接走 cli"
+        )
+        p.add_argument(
+            "--install-acp",
+            action="store_true",
+            help="先 npm install adapter（装到 --acp-prefix，默认 ~/.arena-runs/acp），失败继续用 cli",
+        )
+        p.add_argument("--acp-command", default="", help="ACP adapter 可执行文件（写进 ARENA_ACP_<ENGINE>）")
+        p.add_argument(
+            "--acp-prefix",
+            default="",
+            help="adapter 安装/探测目录（默认 ~/.arena-runs/acp；绝不写全局 node_modules）",
+        )
         p.add_argument("--json", action="store_true", help="输出 JSON")
 
     add_common(sub.add_parser("install", help="自检 + 安装 + 启动 + 验证"))
@@ -978,15 +1216,26 @@ def main(argv: list[str] | None = None) -> int:
     spec = _spec_from_args(args)
 
     if args.command == "check":
-        checks = preflight(spec)
-        payload = {"ok": all(c.ok for c in checks), "checks": [c.to_payload() for c in checks]}
+        checks: list[Check] = []
+        if spec.install_acp:
+            checks.append(install_acp_adapter(spec))
+        acp = resolve_transport(spec)
+        checks += preflight(spec, acp=acp)
+        ok = all(c.ok for c in checks if c.blocking)
+        payload = {
+            "ok": ok,
+            "checks": [c.to_payload() for c in checks],
+            "transport": "acp" if acp.available else "cli",
+            "transport_note": acp.summary,
+        }
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             for check in checks:
                 mark = "✓" if check.ok else "✗"
                 print(f"{mark} {check.name}: {check.detail}")
-        return 0 if payload["ok"] else 1
+            print(f"传输：{acp.summary}")
+        return 0 if ok else 1
 
     if args.command in ("status", "uninstall") and not spec.agent_id:
         # 两个 agent 并存时不能猜：猜错就会停掉另一个实例的任务。
@@ -1019,6 +1268,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result.to_payload(), ensure_ascii=False, indent=2))
     else:
         print(("✓ " if result.ok else "✗ ") + result.message)
+        if result.transport_note:
+            print(f"传输：{result.transport_note}")
     return 0 if result.ok else 1
 
 
