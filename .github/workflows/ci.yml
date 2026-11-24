@@ -74,7 +74,9 @@ jobs:
 
       - name: pytest
         working-directory: backend
-        run: pytest tests -q
+        # `-rs` 打印 skip 原因：空库跳过的 env_data 用例必须能一眼看出「为什么没跑」，
+        # 否则「绿」和「被静默摘掉」在日志里长得一样。
+        run: pytest tests -q -rs
 
       # 与 docs.yml 故意冗余：docs.yml 有 paths 过滤，改了代码但没改文档时它不跑，这里能兜住。
       - name: docs 契约校验
