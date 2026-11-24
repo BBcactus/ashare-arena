@@ -3,6 +3,9 @@
  *
  * 附件接口需要 JWT，`<img src>` / `<a href>` 带不上请求头，所以统一先用
  * `apiGetBlob` 取回二进制再转 objectURL；同一附件走 TanStack Query 缓存，不重复下载。
+ *
+ * 单聊附件（`/chat/attachments/{id}`）是 **agent 通道**：必须传 `agentId`（这条消息属于哪个
+ * agent）。群聊附件走 `/rooms/attachments/{id}`（用户通道），传 `null` 即可。
  */
 import { useQuery } from "@tanstack/react-query";
 import { Download, FileText, ImageOff, Loader2, X } from "lucide-react";
@@ -28,11 +31,14 @@ export function formatBytes(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** 把带鉴权的附件取成 objectURL（同一 id 复用缓存）。 */
-export function useAttachmentUrl(item: RoomAttachment | null | undefined) {
+/** 把带鉴权的附件取成 objectURL（同一 id + agent 复用缓存）。 */
+export function useAttachmentUrl(
+  item: RoomAttachment | null | undefined,
+  agentId: number | null
+) {
   const { data, isPending, isError } = useQuery({
-    queryKey: ["attachment", item?.id],
-    queryFn: () => apiGetBlob(item!.url),
+    queryKey: ["attachment", item?.id, agentId],
+    queryFn: () => apiGetBlob(item!.url, agentId),
     enabled: Boolean(item?.id),
     staleTime: Infinity,
     gcTime: 10 * 60_000,
@@ -46,8 +52,8 @@ export function useAttachmentUrl(item: RoomAttachment | null | undefined) {
   return { url, isPending, isError };
 }
 
-async function saveAttachment(item: RoomAttachment) {
-  const blob = await apiGetBlob(item.url);
+async function saveAttachment(item: RoomAttachment, agentId: number | null) {
+  const blob = await apiGetBlob(item.url, agentId);
   const href = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = href;
@@ -58,8 +64,14 @@ async function saveAttachment(item: RoomAttachment) {
   setTimeout(() => URL.revokeObjectURL(href), 1_000);
 }
 
-function ImageAttachment({ item }: { item: RoomAttachment }) {
-  const { url, isPending, isError } = useAttachmentUrl(item);
+function ImageAttachment({
+  item,
+  agentId,
+}: {
+  item: RoomAttachment;
+  agentId: number | null;
+}) {
+  const { url, isPending, isError } = useAttachmentUrl(item, agentId);
   const [open, setOpen] = useState(false);
 
   if (isPending) {
@@ -104,7 +116,13 @@ function ImageAttachment({ item }: { item: RoomAttachment }) {
   );
 }
 
-function FileAttachment({ item }: { item: RoomAttachment }) {
+function FileAttachment({
+  item,
+  agentId,
+}: {
+  item: RoomAttachment;
+  agentId: number | null;
+}) {
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   return (
@@ -132,7 +150,7 @@ function FileAttachment({ item }: { item: RoomAttachment }) {
           setSaving(true);
           setFailed(false);
           try {
-            await saveAttachment(item);
+            await saveAttachment(item, agentId);
           } catch {
             setFailed(true);
           } finally {
@@ -153,9 +171,12 @@ function FileAttachment({ item }: { item: RoomAttachment }) {
 /** 一条消息上的附件区：图片按列排，文件卡片逐个排。 */
 export function AttachmentList({
   items,
+  agentId = null,
   className,
 }: {
   items: RoomAttachment[];
+  /** 单聊附件属于哪个 agent（群聊 / 用户附件传 null） */
+  agentId?: number | null;
   className?: string;
 }) {
   if (!items.length) return null;
@@ -163,9 +184,9 @@ export function AttachmentList({
     <div className={cn("flex flex-wrap gap-2", className)}>
       {items.map((item) =>
         item.kind === "image" ? (
-          <ImageAttachment key={item.id} item={item} />
+          <ImageAttachment key={item.id} item={item} agentId={agentId} />
         ) : (
-          <FileAttachment key={item.id} item={item} />
+          <FileAttachment key={item.id} item={item} agentId={agentId} />
         ),
       )}
     </div>

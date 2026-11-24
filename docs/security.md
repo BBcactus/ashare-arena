@@ -18,7 +18,7 @@ code_anchor: [backend/app/shared/security]
 - **session 绑定**：每次唤醒开一次性 session（`principal_session`），跑完 revoke。**身份只来自 session 绑定，不来自请求体**——工具永远不看请求里的 `agent_id` 参数，只认 `session_id → principal`。
 - **owner 通道**：owner 用 `X-ZT-Key` 头。`ZT_OWNER_KEY` 未配置时，所有写接口返回 503（不降级成无鉴权）。
 - **用户通道（JWT）**：前端用户用账号密码 `POST /auth/login` 换 JWT，之后 `Authorization: Bearer <token>` 访问 `/auth/me`、`/my/*`。口令只存 `pbkdf2_sha256$240000$salt$hash`（`identity/domain/password.py`），迭代数随哈希存储，将来调高不用强制改密；JWT 用 HS256、`sub`=principal_id、`typ=user`，**不放权限**（改权限立即生效）。密钥 `USER_JWT_SECRET` 默认值仅供 dev，生产必须换（≥32 字节）。
-- **前端登录态**：token 存 localStorage（`ashare.user.auth`，zustand `auth-storage`），`api.ts` 统一注入 `Authorization` 与 `X-Arena-Agent`；401 自动清态 → 路由守卫 `RequireUser` 送回 `/login`。四个交互页（对话/自选/大赛/我的）需登录，行情页保持公开。`X-Arena-Agent` 默认取全局选中值（登录后落成第一个 agent，对话页选中 DM 时改），跨 agent 的页面与写操作显式传 `agentId`（`api.ts` 的 `ApiOptions`），不靠全局值决定写到谁家。
+- **前端登录态**：token 存 localStorage（`ashare.user.auth`，zustand `auth-storage`，**只存 token**），`api.ts` 统一注入 `Authorization`；401 自动清态 → 路由守卫 `RequireUser` 送回 `/login`。四个交互页（对话/自选/大赛/我的）需登录，行情页保持公开。`X-Arena-Agent` 不再有「全局选中值」兜底（item 157）：需要 agent 作用域的请求由调用方按**数据归属**显式传 `agentId`（`api.ts` 的 `ApiOptions`），省略即不带，后端按登录用户身份解析——这样「界面停在哪个 agent」不会悄悄改变请求打到谁家。
 - **双路不互替**：用户 JWT 不能用来越权调 agent 接口（`typ` 校验 + `/agent/*` 只认 apikey）；agent apikey 也不能当用户 token 用。
 
 > **实现现状（2026-11-20，切片 O）**：注册（`/auth/register`，`USER_REGISTRATION_OPEN=true` 时可自助；关掉后只有 owner 能开户）、登录、`/auth/me`、`/my/agents`（严格 1:n 归属，取他人 agent 一律 404 防枚举）。已落地代码 `identity/api/user_routes.py`、`identity/application/users.py`、`shared/kernel/jwt.py`、`identity/domain/password.py`；库表 `user_account` + `agent.owner_user_id`（迁移 `d13db1c29a3b`）。**缺口**：无找回密码 / 无邮箱验证 / 无刷新 token（过期即重新登录）/ 无登录失败限流（防暴破留待四闸门）。

@@ -12,15 +12,15 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useAuthStore } from "@/lib/auth-storage";
-import { useSelectedAgent, useUserMe } from "@/lib/user-queries";
+import { useMyAgents, useUserMe } from "@/lib/user-queries";
 import { cn } from "@/lib/utils";
 
 /**
  * 顶栏的用户菜单：页面是用户视角，agent 不在这里切。
  *
  * 跟哪个 agent 说话由对话页的会话决定（DM 就是某个 agent），其它页面跨 agent 聚合显示。
- * 这里仍挂 `useSelectedAgent()`：它会在「没选 / 选的已被删」时把全局 agent 落成第一个，
- * 请求头的 `X-Arena-Agent` 与从对话页带出来的选择都靠它兜底。
+ * 菜单里的「N 个 agent」只是个数统计，**不选中任何 agent**——请求头里的 `X-Arena-Agent`
+ * 由每个调用点按数据归属显式传（item 157 拆掉了全局选中兜底）。
  */
 export function UserMenu({ collapsed = false }: { collapsed?: boolean }) {
   const token = useAuthStore((state) => state.token);
@@ -28,7 +28,8 @@ export function UserMenu({ collapsed = false }: { collapsed?: boolean }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const me = useUserMe();
-  const { agents } = useSelectedAgent();
+  const myAgents = useMyAgents();
+  const agents = myAgents.data?.items ?? [];
 
   if (!token) {
     return (

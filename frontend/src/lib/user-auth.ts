@@ -1,14 +1,15 @@
 /**
- * 用户登录态 API 层：JWT + 当前选中的 agent。
+ * 用户登录态 API 层：JWT（+ 调用方显式声明的 agent 作用域）。
  *
- * 身份模型是 **user 1─n agent**：登录后 `/agent/*`、`/chat/*`、`/watchlist` 都带
- * `X-Arena-Agent: <选中的 agent_id>`，后端按归属校验，选到别人的直接 404。
+ * 身份模型是 **user 1─n agent**：`/agent/*`、`/chat/*`、`/watchlist` 这类 agent 通道
+ * 需要 `X-Arena-Agent: <agent_id>`，**由调用方按「这条数据属于哪个 agent」显式传**，
+ * 不再有全局「当前选中的 agent」兜底；`/my/*` 只认 JWT。
  * 存储部分在 `lib/auth-storage.ts`（给 api.ts 复用，避免循环依赖）。
  */
 import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
 import type { PaginationMeta } from "@/lib/types";
 
-export { currentAgentId, currentToken, useAuthStore } from "@/lib/auth-storage";
+export { currentToken, useAuthStore } from "@/lib/auth-storage";
 
 export interface UserMe {
   id: number;

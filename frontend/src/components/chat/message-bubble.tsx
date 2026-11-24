@@ -59,6 +59,8 @@ export interface MessageBubbleProps {
   blocks?: MessageBlock[];
   /** 单聊附件：正文下方按图片 / 文件卡片渲染 */
   attachments?: ChatAttachment[];
+  /** 单聊附件属于哪个 agent（群聊传 null）：附件下载是 agent 通道 */
+  agentId?: number | null;
   /** 已撤回：正文换成灰色占位，时间戳照旧（不显示是谁撤的） */
   recalled?: boolean;
   /** 有撤回权限时给入口（2 分钟窗口由调用方判） */
@@ -79,6 +81,7 @@ export function MessageBubble({
   createdAt,
   blocks,
   attachments,
+  agentId = null,
   recalled = false,
   canRecall = false,
   recalling = false,
@@ -153,7 +156,11 @@ export function MessageBubble({
         ) : null}
         {files.length ? (
           <div className={cn("w-full", isUser ? "flex justify-end" : "")}>
-            <AttachmentList items={files} className="max-w-full" />
+            <AttachmentList
+              items={files}
+              agentId={agentId}
+              className="max-w-full"
+            />
           </div>
         ) : null}
         <BlockCards blocks={cards} />

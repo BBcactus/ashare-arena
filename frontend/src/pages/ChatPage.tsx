@@ -23,7 +23,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAgentActivity } from "@/lib/agent-queries";
 import { buildConversations, type Conversation } from "@/lib/conversation-types";
 import { useInbox, useRooms } from "@/lib/room-queries";
-import { useMyAgents, useSelectedAgent, useSession, useUserMe } from "@/lib/user-queries";
+import { useMyAgents, useSession, useUserMe } from "@/lib/user-queries";
 
 /** 未登录：对话页需要登录态（群聊 / DM 都按 owner 隔离）。 */
 function LoginCard() {
@@ -76,10 +76,9 @@ export function ChatPage() {
   const token = useSession();
   const userMe = useUserMe();
   const myAgents = useMyAgents();
-  const { agents } = useSelectedAgent();
+  const agents = useMemo(() => myAgents.data?.items ?? [], [myAgents.data]);
   const roomsQuery = useRooms();
   const inboxQuery = useInbox();
-  const activity = useAgentActivity(50);
 
   const [activeId, setActiveId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -101,6 +100,11 @@ export function ChatPage() {
       : (conversations[0]?.id ?? null);
   const active: Conversation | null =
     conversations.find((item) => item.id === resolvedId) ?? null;
+
+  // 活动流是 agent 通道（`/activity`）：按「当前这个单聊属于哪个 agent」取，
+  // 没打开单聊（群聊 / 空会话）就没有 agent 作用域，面板显示引导文案而不是猜一个。
+  const activityAgentId = active?.kind === "dm" ? active.agentId : null;
+  const activity = useAgentActivity(50, null, activityAgentId);
 
   const userName = userMe.data?.display_name || userMe.data?.username;
 
@@ -192,7 +196,11 @@ export function ChatPage() {
               <SheetTitle>活动</SheetTitle>
             </SheetHeader>
             <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
-              {activity.isPending ? (
+              {activityAgentId === null ? (
+                <p className="p-4 text-sm text-muted-foreground">
+                  打开一个 agent 的单聊后再看它的活动。
+                </p>
+              ) : activity.isPending ? (
                 <ActivityPanelSkeleton />
               ) : activity.isError ? (
                 <ErrorState
@@ -200,7 +208,10 @@ export function ChatPage() {
                   onRetry={() => void activity.refetch()}
                 />
               ) : (
-                <ActivityPanel items={activity.data?.fact?.items ?? []} />
+                <ActivityPanel
+                  items={activity.data?.fact?.items ?? []}
+                  agentId={activityAgentId}
+                />
               )}
             </div>
           </SheetContent>

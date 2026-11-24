@@ -17,15 +17,10 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useMyAccounts } from "@/lib/account-queries";
-import { useAuthStore } from "@/lib/auth-storage";
 import { formatDate, formatTime } from "@/lib/format";
 import { AGENT_DELETED_LABEL, AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { cn } from "@/lib/utils";
-import {
-  useMyAgents,
-  useSelectedAgent,
-  useSetAgentStatus,
-} from "@/lib/user-queries";
+import { useMyAgents, useSetAgentStatus } from "@/lib/user-queries";
 import {
   engineLabel,
   type MyAgent,
@@ -77,13 +72,9 @@ function StatusToggle({ agent }: { agent: MyAgent }) {
 function AgentRow({
   agent,
   accounts,
-  isCurrent,
-  onSetCurrent,
 }: {
   agent: MyAgent;
   accounts: { account_id: number; name: string; equity?: number }[];
-  isCurrent: boolean;
-  onSetCurrent: () => void;
 }) {
   const equity = accounts.reduce((sum, a) => sum + (a.equity ?? 0), 0);
   return (
@@ -96,11 +87,6 @@ function AgentRow({
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="truncate text-sm font-medium">{agent.name}</span>
-              {isCurrent ? (
-                <Badge variant="secondary" className="text-[10px] font-normal">
-                  当前
-                </Badge>
-              ) : null}
               <Badge
                 variant={agent.status === "active" ? "secondary" : "outline"}
                 className={cn(
@@ -170,20 +156,6 @@ function AgentRow({
               ¥{equity.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}
             </div>
           </div>
-          {!isCurrent && !agent.deleted_at ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="shrink-0"
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onSetCurrent();
-              }}
-            >
-              切换
-            </Button>
-          ) : null}
           <StatusToggle agent={agent} />
           <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
         </CardContent>
@@ -198,8 +170,6 @@ export function AgentsPage() {
   const [status, setStatus] = useState<MyAgentFilter>("all");
   const agentsQuery = useMyAgents(page, pageSize, status);
   const accountsQuery = useMyAccounts();
-  const { agent: current } = useSelectedAgent();
-  const setAgentId = useAuthStore((state) => state.setAgentId);
   const agents = agentsQuery.data?.items ?? [];
   const pagination = agentsQuery.data?.pagination;
   const accounts = accountsQuery.data?.items ?? [];
@@ -277,8 +247,6 @@ export function AgentsPage() {
               key={agent.agent_id}
               agent={agent}
               accounts={byAgent.get(agent.agent_id) ?? []}
-              isCurrent={current?.agent_id === agent.agent_id}
-              onSetCurrent={() => setAgentId(agent.agent_id)}
             />
           ))}
           {pagination && pagination.total > 0 ? (

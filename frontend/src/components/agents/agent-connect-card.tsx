@@ -27,7 +27,6 @@ import {
   useListenerStatus,
   useMyKeys,
   useRevokeMyKey,
-  useSelectedAgent,
 } from "@/lib/user-queries";
 import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
 import type {
@@ -431,16 +430,12 @@ export function AgentConnectCard({
   agentId,
   agentName,
 }: {
-  agentId?: number;
+  /** 必填：接入卡片属于哪个 agent。以前省略 = 用全局选中的 agent（item 157 拆掉了） */
+  agentId: number;
   agentName?: string;
-} = {}) {
-  const { agent: selected, isPending } = useSelectedAgent();
+}) {
   const [tab, setTab] = useState("pairing");
-  const resolvedId = agentId ?? selected?.agent_id ?? null;
-  const resolvedName = agentName ?? selected?.name ?? "agent";
-
-  if (agentId == null && isPending) return <Skeleton className="h-48 w-full" />;
-  if (resolvedId == null) return null;
+  const resolvedName = agentName ?? "agent";
 
   return (
     <Card>
@@ -457,10 +452,10 @@ export function AgentConnectCard({
             <TabsTrigger value="apikey">apikey 与配置</TabsTrigger>
           </TabsList>
           <TabsContent value="pairing" className="pt-3">
-            <PairingTab agentId={resolvedId} />
+            <PairingTab agentId={agentId} />
           </TabsContent>
           <TabsContent value="apikey" className="pt-3">
-            <ApiKeyAndConfigTab agentId={resolvedId} />
+            <ApiKeyAndConfigTab agentId={agentId} />
           </TabsContent>
         </Tabs>
       </CardContent>

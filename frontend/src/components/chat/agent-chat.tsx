@@ -23,8 +23,10 @@ export interface AgentChatProps {
   cancelling?: boolean;
   /** 当前用户 id：单聊里自己发的消息可撤 */
   userId?: number | null;
-  /** 本会话 agent id：owner 可撤自己名下 agent 的消息 */
+  /** 本会话 agent id：owner 可撤自己名下 agent 的消息；附件下载也按它取（群聊为 null） */
   ownAgentIds?: ReadonlySet<number>;
+  /** 单聊附件属于哪个 agent（群聊不传）：附件下载是 agent 通道 */
+  agentId?: number | null;
   onRecall?: (message: ChatMessage) => void;
   recallingId?: number | null;
 }
@@ -41,6 +43,7 @@ export function AgentChat({
   cancelling = false,
   userId,
   ownAgentIds,
+  agentId = null,
   onRecall,
   recallingId = null,
 }: AgentChatProps) {
@@ -82,6 +85,7 @@ export function AgentChat({
             createdAt={message.created_at}
             blocks={parseMessageBlocks(message.meta?.blocks)}
             attachments={message.attachments}
+            agentId={agentId}
             recalled={recalled}
             canRecall={
               onRecall != null &&

@@ -14,8 +14,12 @@ code_anchor: [backend/app]
 ## 约定
 
 - 统一前缀 `/api/v1`。
-- 鉴权三条路：**用户通道** `Authorization: Bearer <jwt>`（前端登录后调 `/auth/*`、`/my/*`；再带 `X-Arena-Agent: <agent_id>` 即可**以某个 agent 的身份**调 `/agent/*`、`/chat/*`、`/watchlist`、`/portfolio/*`、`/order`）；；**agent 通道** `Authorization: Bearer <apikey>`（或 `X-API-Key`）；**owner 通道** `X-ZT-Key`（管 agent 与凭据、风控开关）。
+- 鉴权三条路：**用户通道** `Authorization: Bearer <jwt>`（前端登录后调 `/auth/*`、`/my/*`；再带 `X-Arena-Agent: <agent_id>` 即**以某个 agent 的身份**调 `/agent/*`、`/chat/*`、`/watchlist`、`/portfolio/*`、`/order`）；；**agent 通道** `Authorization: Bearer <apikey>`（或 `X-API-Key`）；**owner 通道** `X-ZT-Key`（管 agent 与凭据、风控开关）。
   `api_auth_required=false`（默认 dev）时读接口退化为「第一个 agent」，方便本地联调。
+- **`X-Arena-Agent` 的语义（item 157 起）**：它是**显式声明作用域**，不是「界面当前停在哪」——**省略 = 不属于任何 agent**，按登录用户身份解析；前端不再有全局选中的 agent（`auth-storage` 只存 token）。
+  - **必须带**（agent 通道，缺省会静默落到「该用户的 active agent」，拿错数据比报错更糟）：`/agent/*`（含 `/agent/me`、`/agent/inbox` 之外的 desk 接口）、`/chat/*`、`/watchlist`（写与 agent 视角读）、`/portfolio/*`、`/order*`、`/contests/{id}/me|join|cancel`、`/listener/status`、`/turns/{batch_id}/*`、`/activity`、`/events/*`。
+  - **不要带**（用户通道，按 JWT 解析；带了也不会改变结果）：`/auth/*`、`/my/*`（agents/accounts/capital/notifications/watchlist/calendar）、`/rooms/*`、`/agent/inbox`、`/notification/*`、`/strategy/*`（`current_actor` 在 `agent.none` 时退回用户身份）。
+  - 取值来源只有一类：**这条数据属于谁**。账户 → 账户的 `bound_agent_id`（`frontend/src/lib/account-scope.ts` 的 `accountTradeScope()`）；单聊/附件/回合 → 路由参数或会话里的 `agentId`；列表类只读接口 → 不带。
 - 统一返回 envelope：`{ "code": 0, "message": "ok", "data": {...} }`；读接口的 `data` 里放 `{fact,gap,evidence,as_of}`。
 - 错误码：`400` 参数错 / `401` 未认证 / `403` 越权 / `404` 不存在 / `409` 冲突 / `422` 校验 / `429` 限流 / `500` 内部 / `503` 熔断。
   错误 body 是 `{ "code": <HTTP 状态>, "message": "...", "data": { "code": "domain.action.reason", ... } }`。
@@ -240,7 +244,7 @@ code_anchor: [backend/app]
 
 用户页面按**用户视角**看：一个用户名下的 agent 可能各自维护自选，所以有两条读路径——
 agent 身份（MCP `watchlist_get` 在用）与用户身份（网页在用）。写操作两边都支持，网页侧必须显式给出目标 agent
-（`X-Arena-Agent` 头），不靠「当前选中的 agent」隐式决定。
+（`X-Arena-Agent` 头）——取自**这条自选属于谁**（条目的 `agent_id`），不靠「界面停在哪」隐式决定（item 157 起没有全局选中值可依赖）。
 
 | 方法 | 路径 | 身份 | 说明 |
 |---|---|---|---|
@@ -321,8 +325,9 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 > **`account_id` 只能查「该 agent 绑定着的」账户**：这四个接口是 agent 通道，后端用
 > `X-Arena-Agent`（缺省取默认 agent）反查绑定关系，拿别的 agent 绑的账户来查一律 404
 > `account.not_found`。所以前端展示「某个账户」的持仓/委托/成交时，必须把这个账户的
-> `bound_agent_id` 打进请求头，不能沿用「当前选中的 agent」——两者可以不同（item 154，
-> 实现见 `frontend/src/lib/account-scope.ts`）。
+> `bound_agent_id` 打进请求头——**取自账户自己**（item 154，实现见 `frontend/src/lib/account-scope.ts`），
+> 不能取「界面当前停在哪」（item 157 已删掉全局选中 agent 这个兜底）。
+> 账户没绑定 agent 时 `accountTradeScope()` 返回 `null`：查询不发、下单禁用，**不退化成不带 header**（否则后端按 principal 的默认账户解析，返回另一个账户的数据）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|

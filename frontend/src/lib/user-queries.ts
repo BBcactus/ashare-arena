@@ -2,7 +2,6 @@
  * 登录态相关的查询 hooks。
  * queryKey 约定：['user', resource]、['user', 'agents']。
  */
-import { useEffect } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiGet, apiPost, apiPut } from "@/lib/api";
@@ -31,7 +30,6 @@ import {
   updateMyAgent,
   type AgentEngine,
   type AgentListFact,
-  type MyAgent,
   type MyAgentFilter,
   type UpdateMyAgentInput,
 } from "@/lib/user-auth";
@@ -221,27 +219,6 @@ export function useSetAgentStatus(agentId?: number | null) {
       }
     },
   });
-}
-
-/**
- * 当前操作的 agent：优先用户手动选的；没有或已被删 → 退回第一个（active 优先，由后端排）。
- * 选中结果写回 store，所以刷新后仍停在同一个 agent。
- */
-export function useSelectedAgent() {
-  const agentId = useAuthStore((state) => state.agentId);
-  const setAgentId = useAuthStore((state) => state.setAgentId);
-  const query = useMyAgents();
-  const agents: MyAgent[] = query.data?.items ?? [];
-  const selected =
-    agents.find((agent) => agent.agent_id === agentId) ?? agents[0] ?? null;
-
-  useEffect(() => {
-    if (selected && selected.agent_id !== agentId) {
-      setAgentId(selected.agent_id);
-    }
-  }, [agentId, selected, setAgentId]);
-
-  return { agent: selected, agents, ...query };
 }
 
 export function useCreateMyAgent() {

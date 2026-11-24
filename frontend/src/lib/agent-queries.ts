@@ -1,6 +1,10 @@
 /**
  * agent 查询/变更定义（TanStack Query）：身份 / 对话 / 自选。
  * queryKey 约定：['agent', resource, ...params]、['watch', resource, ...params]。
+ *
+ * 这些是 **agent 通道**：每个 hook 都要求调用方显式传 `agentId`（这条数据属于哪个 agent），
+ * 省略 = 不属于任何 agent，查询直接不发（`enabled: agentId != null`）。
+ * 没有「全局选中的 agent」兜底——以前那个兜底会让 `awu-alpha` 的账户读到 `awu-beta` 的持仓（item 154）。
  */
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -16,28 +20,27 @@ import type {
   MessageBlock,
   MyWatchlistResult,
   QuotesResult,
-  SendDirectiveResult,
   SendMessageResult,
   WatchItem,
   WatchSource,
-  WatchlistResult,
 } from "@/lib/agent-types";
 import { parseMessageBlocks } from "@/lib/agent-types";
 
 import { streamTurnEvents } from "@/lib/turn-stream";
 import type { ToolResult } from "@/lib/types";
 
-/** 当前 agent 身份（dev 模式下后端退化为第一个 agent）。 */
-export function useAgentMe(agentId?: number | null) {
+/** 某个 agent 的身份（dev 模式下后端退化为第一个 agent）。`agentId` 必填：不知道属于谁就别发。 */
+export function useAgentMe(agentId: number | null) {
   return useQuery({
-    queryKey: ["agent", "me", agentId ?? "current"],
+    queryKey: ["agent", "me", agentId],
     queryFn: () => apiGet<AgentMe>("/agent/me", undefined, { agentId }),
+    enabled: agentId != null,
     retry: false,
     staleTime: 30_000,
   });
 }
 
-/** 首次接入：创建 agent（dev 模式免 owner key；线上需 `X-ZT-Key`）。 */
+/** 首次接入：创建 agent（dev 模式免 owner key；线上需 `X-ZT-Key`）。走 owner 通道，不需要 agent 作用域。 */
 export function useCreateAgent() {
   const qc = useQueryClient();
   return useMutation({
@@ -55,36 +58,25 @@ export function useCreateAgent() {
  * `agentId` 显式指定会话属于哪个 agent——queryKey 里也带上它，否则切会话会先看到
  * 上一个 agent 的缓存消息。
  */
-export function useChatMessages(limit = 100, agentId?: number | null) {
+export function useChatMessages(limit = 100, agentId: number | null) {
   return useQuery({
-    queryKey: ["agent", "messages", agentId ?? "current", limit],
+    queryKey: ["agent", "messages", agentId, limit],
     queryFn: () =>
       apiGet<ChatMessagesResult>("/chat/messages", { limit }, { agentId }),
+    enabled: agentId != null,
     refetchInterval: 3000,
   });
 }
 
 /** 撤回单聊消息：自己发的 / 自己名下 agent 发的，2 分钟内（后端 `chat.recall_expired`）。 */
-export function useRecallChatMessage() {
+export function useRecallChatMessage(agentId: number | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (messageId: number) =>
-      apiPost(`/chat/messages/${messageId}/recall`, {}),
+      apiPost(`/chat/messages/${messageId}/recall`, {}, { agentId }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
       void qc.invalidateQueries({ queryKey: ["agent", "inbox"] });
-    },
-  });
-}
-
-/** 发一条用户指令（落库 + 唤醒 agent）。 */
-export function useSendDirective() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (content: string) =>
-      apiPost<ToolResult<SendDirectiveResult>>("/chat/messages", { content }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
     },
   });
 }
@@ -130,7 +122,7 @@ export function newClientMessageId(): string {
  * - 失败保留在列表里可原地重试（同一个 client_message_id，后端幂等）；
  * - 服务端出现同 `client_message_id` 的消息后，乐观气泡自动让位。
  */
-export function useAgentChat(limit = 200, agentId?: number | null) {
+export function useAgentChat(limit = 200, agentId: number | null) {
   const qc = useQueryClient();
   const messages = useChatMessages(limit, agentId);
   const [turns, setTurns] = useState<OptimisticTurn[]>([]);
@@ -300,7 +292,7 @@ function mergeBlock(blocks: MessageBlock[], block: MessageBlock): MessageBlock[]
 /** 订阅一轮对话的 turn 事件（reset/delta/progress/done/error）。 */
 export function useTurnStream(
   batchId: string | null,
-  agentId?: number | null
+  agentId: number | null
 ): TurnStreamState {
   const qc = useQueryClient();
   const [state, setState] = useState<TurnStreamState>(IDLE_TURN);
@@ -410,7 +402,7 @@ export function useTurnStream(
 }
 
 /** 用户中断当前轮：写一条 cancel 事件，listener 轮询到后杀 CLI 并落终态。 */
-export function useCancelTurn(agentId?: number | null) {
+export function useCancelTurn(agentId: number | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (batchId: string) =>
@@ -426,19 +418,7 @@ export function useCancelTurn(agentId?: number | null) {
   });
 }
 
-/** 自选清单（source 省略 = 用户 + agent 全部）。 */
-export function useWatchlist(source?: WatchSource) {
-  return useQuery({
-    queryKey: ["watch", "list", source ?? "all"],
-    queryFn: () => apiGet<WatchlistResult>("/watchlist", { source }),
-    refetchInterval: 15_000,
-  });
-}
-
-/**
- * 用户作用域的自选：名下全部 agent 的条目，每条带归属。
- * `agentId` 省略 = 全部 agent；页面按用户看，不按单个 agent 看。
- */
+/** 自选清单（`source` 省略 = 用户 + agent 全部）。用户页看全部 agent 用 `useMyWatchlist`。 */
 export function useMyWatchlist(agentId?: number | null) {
   return useQuery({
     queryKey: ["watch", "mine", agentId ?? "all"],
@@ -502,25 +482,39 @@ export function useRemoveWatch() {
   });
 }
 
-/** agent 活动流：唤醒 / 笔记 / 计划 / 议程（15s 轮询，比对话松一档）。 */
-export function useAgentActivity(limit = 50, category?: ActivityCategory | null) {
+/**
+ * agent 活动流：唤醒 / 笔记 / 计划 / 议程（15s 轮询，比对话松一档）。
+ *
+ * `/activity` 是 agent 通道，`agentId` 必填；没有打开的会话（`null`）就不查，
+ * 面板显示引导文案——不再退化成「后端默认挑一个 agent」。
+ */
+export function useAgentActivity(
+  limit = 50,
+  category: ActivityCategory | null | undefined,
+  agentId: number | null
+) {
   return useQuery({
-    queryKey: ["agent", "activity", limit, category ?? "all"],
+    queryKey: ["agent", "activity", limit, category ?? "all", agentId],
     queryFn: () =>
-      apiGet<ToolResult<ActivityFact>>("/activity", {
-        limit,
-        category: category ?? undefined,
-      }),
+      apiGet<ToolResult<ActivityFact>>(
+        "/activity",
+        {
+          limit,
+          category: category ?? undefined,
+        },
+        { agentId }
+      ),
+    enabled: agentId != null,
     refetchInterval: 15_000,
   });
 }
 
-/** 单条事件详情 + 同 trace 的上下游链路（详情面板打开时才拉）。 */
-export function useEventTrace(eventId: number | null) {
+/** 单条事件详情 + 同 trace 的上下游链路（详情面板打开时才拉；事件同样按 agent 作用域读）。 */
+export function useEventTrace(eventId: number | null, agentId: number | null) {
   return useQuery({
-    queryKey: ["agent", "event", eventId],
-    queryFn: () => apiGet<EventDetailFact>(`/events/${eventId}`),
-    enabled: eventId !== null,
+    queryKey: ["agent", "event", eventId, agentId],
+    queryFn: () => apiGet<EventDetailFact>(`/events/${eventId}`, undefined, { agentId }),
+    enabled: eventId !== null && agentId != null,
     staleTime: 60_000,
   });
 }

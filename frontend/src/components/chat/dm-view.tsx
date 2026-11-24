@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Loader2 } from "lucide-react";
 
 import { AgentChat, AgentChatSkeleton } from "@/components/chat/agent-chat";
@@ -15,7 +14,6 @@ import {
   useTurnStream,
   useUploadChatAttachment,
 } from "@/lib/agent-queries";
-import { useAuthStore } from "@/lib/auth-storage";
 import type { UploadedAttachment } from "@/lib/room-types";
 import { useMarkDmRead } from "@/lib/user-queries";
 
@@ -27,32 +25,26 @@ export interface DmViewProps {
   onBack?: () => void;
 }
 
-/** 与一个 agent 的一对一对话（复用 turn 事件流 + blocks 渲染）。 */
+/**
+ * 与一个 agent 的一对一对话（复用 turn 事件流 + blocks 渲染）。
+ *
+ * 这里的所有请求都以 `agentId`（这条会话属于哪个 agent）发 `X-Arena-Agent`；
+ * 不再把 agentId 写进全局 store——那是 item 157 拆掉的隐式兜底。
+ */
 export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
-  const qc = useQueryClient();
-  const setAgentId = useAuthStore((state) => state.setAgentId);
-  const currentAgentId = useAuthStore((state) => state.agentId);
   const me = useAgentMe(agentId);
   const chat = useAgentChat(200, agentId);
   const stream = useTurnStream(chat.activeBatchId, agentId);
   const cancelTurn = useCancelTurn(agentId);
   const upload = useUploadChatAttachment(agentId);
   const markRead = useMarkDmRead();
-  const recall = useRecallChatMessage();
+  const recall = useRecallChatMessage(agentId);
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const readSentFor = useRef<string>("");
   const draftKey = `chat:draft:dm:${agentId}`;
-
-  // 切 agent：先切鉴权头（store），再让 agent 域的缓存整体失效
-  useEffect(() => {
-    if (currentAgentId !== agentId) {
-      setAgentId(agentId);
-      void qc.invalidateQueries({ queryKey: ["agent"] });
-    }
-  }, [agentId, currentAgentId, qc, setAgentId]);
 
   useEffect(() => {
     try {
@@ -132,6 +124,7 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
             }}
             userId={userId}
             ownAgentIds={new Set([agentId])}
+            agentId={agentId}
             onRecall={(message) => recall.mutate(message.id)}
             recallingId={recall.isPending ? recall.variables ?? null : null}
           />

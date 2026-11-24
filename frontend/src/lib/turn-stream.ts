@@ -29,8 +29,8 @@ export interface StreamTurnOptions {
   signal?: AbortSignal;
   /** 已消费到的序号：断线重连只补后面的 */
   afterSequence?: number | null;
-  /** 这一轮属于哪个 agent（省略 = 全局选中的 agent） */
-  agentId?: number | null;
+  /** 这一轮属于哪个 agent（必填：`/turns/*` 是 agent 通道，没有全局兜底） */
+  agentId: number | null;
   onEvent: (event: TurnStreamEvent) => void;
 }
 

@@ -1,22 +1,25 @@
-import { currentAgentId, currentToken, useAuthStore } from "@/lib/auth-storage";
+import { currentToken, useAuthStore } from "@/lib/auth-storage";
 
 export const API_PREFIX = "/api/v1";
 
 export interface ApiOptions {
   /**
-   * 显式指定这次请求以哪个 agent 的身份发出（`X-Arena-Agent`）。
-   * 省略 = 用全局选中的 agent；用户页面跨 agent 展示时，写操作必须打给条目所属的 agent。
+   * 显式声明这次请求以哪个 agent 的身份发出（`X-Arena-Agent`）。
+   * 省略 / `null` = **不属于任何 agent**，按登录用户身份发，后端不会替你挑一个。
+   *
+   * 只有「这条数据属于某个 agent」时才传：账户 → 绑定该账户的 agent
+   * （`account-scope.ts` 的 `accountTradeScope`），单聊 / agent 详情 → 路由里的 agent。
+   * 判断标准是数据归属，不是「界面当前停在哪」。
    */
   agentId?: number | null;
 }
 
-/** 请求头：登录后自动带 JWT 与当前 agent（未登录则一个都不带，兼容 dev）。 */
+/** 请求头：登录后带 JWT；`agentId` 显式给了才带 `X-Arena-Agent`（未登录则一个都不带，兼容 dev）。 */
 export function authHeaders(agentId?: number | null): Record<string, string> {
   const token = currentToken();
   if (!token) return {};
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
-  const effective = agentId === undefined ? currentAgentId() : agentId;
-  if (effective !== null) headers["X-Arena-Agent"] = String(effective);
+  if (agentId != null) headers["X-Arena-Agent"] = String(agentId);
   return headers;
 }
 
@@ -120,13 +123,21 @@ export async function apiUpload<T>(
   return readEnvelope<T>(response);
 }
 
-/** 二进制下载（附件要带鉴权头，`<a href>` 带不上 JWT）。 */
-export async function apiGetBlob(path: string): Promise<Blob> {
+/**
+ * 二进制下载（附件要带鉴权头，`<a href>` 带不上 JWT）。
+ *
+ * 单聊附件（`/chat/attachments/{id}`）是 agent 通道，必须传 `agentId`——附件属于
+ * 哪条会话就传哪个 agent，省略 = 按用户身份发，后端会 404 `attachment.not_found`。
+ */
+export async function apiGetBlob(
+  path: string,
+  agentId?: number | null
+): Promise<Blob> {
   const normalized = path.startsWith("/") ? path : `/${path}`;
   const url = normalized.startsWith(API_PREFIX)
     ? normalized
     : `${API_PREFIX}${normalized}`;
-  const response = await fetch(url, { headers: authHeaders() });
+  const response = await fetch(url, { headers: authHeaders(agentId) });
   if (!response.ok) {
     if (response.status === 401 && currentToken()) {
       useAuthStore.getState().logout();

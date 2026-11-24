@@ -42,9 +42,9 @@ code_anchor: [frontend]
 
 - 路由：`/login` 公开（`pages/LoginPage.tsx`，登录/注册两个 Tabs，注册成功自动登录）；`/chat`、`/watchlist`、`/arena`、`/me` 包在 `components/auth/require-user.tsx::RequireUser` 下；行情页不要求登录。
 - 顶栏：`components/layout/user-menu.tsx` —— 未登录显示「登录」；已登录显示用户名（`display_name`，无则 `username`），下拉只有「N 个 agent」只读信息与退出登录。**顶栏不切 agent**：网页是用户视角，其它页面跨 agent 聚合显示，跟谁对话由对话页的会话（DM）决定。
-- `authStore.agentId` 仍是全局 `X-Arena-Agent`（`api.ts` 用），但不再由用户手动切：`useSelectedAgent` 在为空或指向不存在的 agent 时落成该用户第一个；对话页选中某个 DM 时写回该 agent。需要「替哪个 agent 做事」的写操作（自选、报名、发消息）改为显式传 `agentId`（`api.ts` 的 `ApiOptions.agentId`），不吃全局值。
+- **没有「当前选中的 agent」**（item 157 拆掉）：`auth-storage` 只存 token，`api.ts` 的 `authHeaders(agentId)` 省略即**不带** `X-Arena-Agent`。需要 agent 作用域的请求，agentId 一律从**这条数据属于谁**取：账户 → `account-scope.ts` 的 `accountTradeScope()`；单聊/附件/回合/活动流 → 路由参数或当前会话的 `agentId`；用户级只读（`/my/*`、`/rooms/*`、`/notification/*`）→ 不带。对话页选中某个 DM 不再写任何全局状态，只影响该页发出的请求。
 - 「我的」页（`/me`）：只做资产总览 + 两个入口卡片（`/me/agents`、`/me/accounts`），详细管理下钻到二级页 —— 结构见 §三.5。
-- 数据层：`lib/auth-storage.ts`（zustand + localStorage）、`lib/user-auth.ts`（HTTP + 类型）、`lib/user-queries.ts`（`useUserMe`/`useMyAgents`/`useSelectedAgent`/`useCreateMyAgent`）。
+- 数据层：`lib/auth-storage.ts`（zustand + localStorage，只存 token）、`lib/user-auth.ts`（HTTP + 类型）、`lib/user-queries.ts`（`useUserMe`/`useMyAgents`/`useCreateMyAgent`；`useSelectedAgent` 已删）。
 
 ## 三、5 栏组件树
 
@@ -78,7 +78,7 @@ WatchlistPage
 - 「agent 关注」（`source=agent`）是 agent 自己维护的观察池（`agent-cycle-and-arena.md` 的 desk.watchlist），用户只读；
   「我的关注」（`source=user`）用户自己加，可删。
 - 新增自选时目标 agent 显式选：筛选在「全部」且有多个 agent 时必须选，只有一个 agent 时直接落成它。
-  写操作带 `X-Arena-Agent` 打给条目所属 agent，不依赖「当前选中的 agent」。
+  写操作带 `X-Arena-Agent` 打给**条目所属的 agent**（`item.agent_id`），没有全局选中值可依赖（item 157）。
 
 ### 3. 对话 `chat`（中间，核心）
 

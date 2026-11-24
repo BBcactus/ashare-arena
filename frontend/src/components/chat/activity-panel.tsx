@@ -126,9 +126,16 @@ function DetailField({ label, value }: { label: string; value: string }) {
   );
 }
 
-function ActivityDetail({ item }: { item: ActivityItem }) {
+function ActivityDetail({
+  item,
+  agentId,
+}: {
+  item: ActivityItem;
+  /** 这条活动属于哪个 agent（`/events/*` 是 agent 通道，必填） */
+  agentId: number | null;
+}) {
   // 有源事件才拉链路（笔记/计划/议程没有 trace）
-  const trace = useEventTrace(item.event_id ?? null);
+  const trace = useEventTrace(item.event_id ?? null, agentId);
   const chain = trace.data?.chain ?? [];
   const payload = (item.detail?.payload ?? {}) as Record<string, unknown>;
 
@@ -262,9 +269,12 @@ export function ActivityPanelSkeleton() {
 
 export function ActivityPanel({
   items,
+  agentId,
   emptyHint = "还没有活动",
 }: {
   items: ActivityItem[];
+  /** 活动流属于哪个 agent；`null` = 当前没有打开的单聊，事件详情不查（列表由调用方给空态） */
+  agentId: number | null;
   emptyHint?: string;
 }) {
   const [category, setCategory] = useState<ActivityCategory | "all">("all");
@@ -359,7 +369,7 @@ export function ActivityPanel({
           <SheetHeader>
             <SheetTitle>活动详情</SheetTitle>
           </SheetHeader>
-          {selected ? <ActivityDetail item={selected} /> : null}
+          {selected ? <ActivityDetail item={selected} agentId={agentId} /> : null}
         </SheetContent>
       </Sheet>
     </div>
