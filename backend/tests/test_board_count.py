@@ -65,6 +65,16 @@ def test_gem_and_bse_limits():
     assert count_consecutive_limit_up("830799", bse, as_of=date(2026, 11, 23)).count == 1
 
 
+def test_bse_limit_price_floors_to_cent():
+    # 北交所涨停价向下取整：9.65×1.3=12.545 → 12.54，收盘 12.54 才算涨停（12.55 不是涨停价）。
+    # 真实案例：920489 2026-11-17 收 12.54 进 zt_pool。
+    bars = [_bar("2026-11-16", "9.65"), _bar("2026-11-17", "12.54", "0.2995")]
+    result = count_consecutive_limit_up("920489", bars, as_of=date(2026, 11, 17))
+    assert result.count == 1
+    assert result.days[0].limit_price == D("12.54")
+    assert result.days[0].matched_by == "price"
+
+
 def test_break_on_non_limit_day():
     bars = [
         _bar("2026-11-17", "10.00"),
