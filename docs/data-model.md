@@ -385,6 +385,30 @@ ingested_at     timestamptz
 ```
 > `sector_daily` / `sector_member` 只存 `board_code`，**板块名称与拼音的唯一来源是这张表**——不要在别处再抄一份名称映射。
 
+### sector_flow_recon（板块资金本地口径 vs 上游的影子对拍留档）
+```
+trade_date          date PK(1)    -- 交易日
+kind                text PK(2)    -- industry / concept
+boards              int           -- 该 kind 下上游有几个板块
+compared            int           -- 本地能算且上游有值、真正逐块比对的板块数
+mismatched          int           -- 对不上的板块数（相对误差 >5% 或符号相反）
+skipped_no_members  int           -- 没有可算成分（无成分 / 成分全是 B 股·停牌）
+skipped_dynamic     int           -- 动态/风格板块（东财每天重算成分，本地不算）
+skipped_missing     int           -- 本地有成分但一只都没采到资金流
+max_rel_diff        Decimal(7,4)  -- 本轮最大相对误差
+median_rel_diff     Decimal(7,4)  -- 本轮相对误差中位数
+details             jsonb         -- 对不上的板块明细（最多 20 条，含 gap 原因）
+as_of               timestamptz   -- 本轮对拍时点
+ingested_at         timestamptz
+```
+> **为什么只留摘要不留逐板块明细**：留着是为了「连续 5 天对拍记录」（每天每 kind 一行，`prune` 只留 5 个交易日），
+> 不是新的明细事实表；明细最多 20 条，够定位问题就停，避免又长出一张日增表。
+>
+> **生产者**：15:45 的 `sector-flow-recon` 任务（上游 15:40 `sector-flow` 落库之后）。它**只读** `stock_flow` +
+> `sector_member` + `sector_flow_daily`，写这张表，**不改上游值、不改读路径**。`GetDataHealth` 会读最近 5 天写 anomaly
+> （`compared` 全部对不上 → fail；有板块超 5% → warn），所以它同时是数据健康的信号源。
+> 读路径上的 `reconcile` 字段（`/api/v1/market/sector-flow`、MCP `sector_flow_get`）就是这张表的最近 5 天摘要。
+
 ### margin_trade_daily（两融交易余额日频，原名 margin_north_daily）
 ```
 trade_date          date PK

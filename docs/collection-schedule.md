@@ -27,11 +27,12 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
 | 15:10 | `kline-daily` 个股日线回补（收盘后当日截面走 `clist` 批量快照，历史缺口逐只只补缺，见下节） | `kline_daily` |
-| 15:20 / 15:21 | `flows` 个股资金流 / `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
+| 15:20 / 15:21 | `flows` 个股资金流（**全市场**：当日 `kline_daily` 全体代码）/ `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
 | 15:35 | `candidate-score` 龙头候选池打分（analysis，读涨停池/情绪/资金流/题材，覆盖写） | `candidates` |
 | 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |
+| 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要） | `sector_flow_recon` |
 | 16:00 | `members` 板块成分股 | `sector_member` |
 | 16:10 | `lhb` 龙虎榜 + 席位 + 派生统计 | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
 | 16:15 | `pool-flow` 池内资金流（读同日已落库的池子/成分/资金流聚合，不打上游） | `pool_flow` |
@@ -40,6 +41,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
 | 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
+| 连续竞价每 5 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 内存聚合，**不落库**） | 无（内存 `SectorLiveCache`） |
 
 > **item 115（2026-11-23）**：上表 `pool-flow` / `overseas` / `margin` / `intraday-snapshot` 是这次补上来的日更生产者。
 > 此前这四张表只有 11-19 的一次性 bootstrap 写入，没有任何任务续写，于是「表存在、数据停在 11-19」。四张表的
@@ -54,6 +56,13 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > `market_intraday` 加 90 天保留期，每天 16:35（`data-freshness` 之后）由 `intraday-purge` 清理，
 > 按 `trade_date < 今天 − 90 天` 删、边界日保留，删除条数进 `task_run.result.deleted`。`pool-flow`（16:15）的
 > 生产者与 `TABLE_SPECS` 新鲜度检查保留不动。
+>
+> **item 170（2026-11-24）**：`flows` 的 universe 从「三池 ∪ 持仓」（11-23 实测 199 只）改成**当日 `kline_daily` 全体代码**
+> （实测 5570 只，56 批 × 100，2.8s），否则板块聚合只有 3.5% 的成分股有资金流；盘中另有 `sector-flow-live` 每 5 分钟
+> 抓一次全市场 `f62`（累计主力净额）+ `f6`（成交额）只放内存，收盘 15:45 用 `sector-flow-recon` 与上游 `sector_flow_daily`
+> 逐板块对拍并留 5 天记录。三个新任务的开关与间隔：`SECTOR_LIVE_ENABLED`（默认 true）、`SECTOR_LIVE_INTERVAL_SECONDS`
+> （默认 300）；`sector-flow-recon` 随 `SECTOR_LIVE_ENABLED` 一起注册。它们与 `pulse`（默认 300s）各占自己的
+> interval job 名，互不抢占。
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）。
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。
