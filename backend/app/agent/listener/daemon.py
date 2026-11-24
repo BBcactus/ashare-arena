@@ -47,6 +47,8 @@ RECONNECT_BACKOFF = (1.0, 5.0, 30.0, 60.0)
 DEFAULT_OUTCOME = "acted"
 #: 自更新失败后的冷却（秒）：别让一次坏包把心跳变成下载风暴
 UPDATE_RETRY_SECONDS = 600.0
+#: 一轮 drain 最多认领几条唤醒（防服务端一直返回同一条时空转；正常一轮几条就空了）
+MAX_DRAIN_CLAIMS = 20
 
 
 @dataclass(slots=True)
@@ -299,36 +301,50 @@ class Listener:
             self._wake_signal.clear()
 
     async def _drain(self) -> int:
-        """取走所有待处理唤醒并逐个跑（同 agent 串行）。"""
-        try:
-            items = await self.client.claim(
-                agent_id=self.config.agent_id or None, limit=5
-            )
-        except httpx.HTTPStatusError as exc:
-            # 401/403 = 凭据被吊销（agent 被解绑或删除）：本机执行端应当下线，
-            # 而不是无限重试一个已经不存在的身份（docs/agent-lifecycle.md §6）。
-            if exc.response.status_code in (401, 403):
-                await self._retire("凭据已吊销（agent 被解绑或删除）")
-                return 0
-            raise
-        for item in items:
+        """逐条认领、逐条执行（同 agent 串行）。
+
+        一次只认领 1 条：服务端是「认领即开 run」并开始算存活，而本机串行执行——
+        一次认领 5 条会让排队中的 4 条 run 在没有任何心跳的情况下被判 timeout
+        （90 秒宽限），收尸后回队重投，于是同一条唤醒被反复执行、反复写终态
+        （item 168 的重投环）。认领到空为止，最多 `MAX_DRAIN_CLAIMS` 条：
+        服务端若一直返回同一条（比如 done 一直失败），这里也不能空转死循环。
+        """
+        processed = 0
+        for _ in range(MAX_DRAIN_CLAIMS):
             if self._stop.is_set():
                 break
-            # 跑唤醒期间禁止自更新：codex/claude 正在改文件、下单，代码不能在脚下换
-            self._busy = True
-            run_id = self._tracked_run_id(item)
-            if run_id is not None:
-                self._active_runs[run_id] = time.monotonic()
             try:
-                await self._run_session(item)
-            finally:
-                # wake.done 成功或抛异常都要摘掉：留在表里等于这个 run 永远被报活、
-                # 永远不被回收（比不改造更糟）。放在这里而不是 done 的 try 里——
-                # 会话体任何一处抛异常都要能兜住。
+                items = await self.client.claim(
+                    agent_id=self.config.agent_id or None, limit=1
+                )
+            except httpx.HTTPStatusError as exc:
+                # 401/403 = 凭据被吊销（agent 被解绑或删除）：本机执行端应当下线，
+                # 而不是无限重试一个已经不存在的身份（docs/agent-lifecycle.md §6）。
+                if exc.response.status_code in (401, 403):
+                    await self._retire("凭据已吊销（agent 被解绑或删除）")
+                    return processed
+                raise
+            if not items:
+                break
+            for item in items:
+                if self._stop.is_set():
+                    break
+                # 跑唤醒期间禁止自更新：codex/claude 正在改文件、下单，代码不能在脚下换
+                self._busy = True
+                run_id = self._tracked_run_id(item)
                 if run_id is not None:
-                    self._active_runs.pop(run_id, None)
-                self._busy = False
-        return len(items)
+                    self._active_runs[run_id] = time.monotonic()
+                try:
+                    await self._run_session(item)
+                finally:
+                    # wake.done 成功或抛异常都要摘掉：留在表里等于这个 run 永远被报活、
+                    # 永远不被回收（比不改造更糟）。放在这里而不是 done 的 try 里——
+                    # 会话体任何一处抛异常都要能兜住。
+                    if run_id is not None:
+                        self._active_runs.pop(run_id, None)
+                    self._busy = False
+                processed += 1
+        return processed
 
     @staticmethod
     def _tracked_run_id(item: dict) -> int | None:
@@ -412,6 +428,21 @@ class Listener:
             logger.info("生命周期事件 %s：%s", event_type, reason)
             return None
 
+        # 重投幂等：同一个 batch 已经写出终态事件（done/error），说明上一轮已经收尾，
+        # 这次投递只是 at-least-once 的重复——不跑 CLI、不写 reset、不写 error（写了就是
+        # 又回放一条「已中断」/重复回答），直接 ack done(blocked) 结束这条唤醒。
+        # 放在 mkdir / 取上下文之前：重复投递不该有任何副作用（item 168）。
+        batch_id = str((item.get("event_payload") or {}).get("batch_id") or "")
+        if batch_id and (await self.client.turn_state(batch_id))["finished"]:
+            logger.info(
+                "batch %s 已有终态事件，重投跳过：session=%s", batch_id, session_id
+            )
+            try:
+                await self.client.done(session_id, "blocked", "本轮已有终态，重投跳过")
+            except Exception:
+                logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
+            return None
+
         # CLI 的工作目录必须稳定（claude/codex 的会话按 cwd 归档，换目录就 resume 不上）；
         # 每轮的 prompt/日志另放 runs/<session> 下，方便排查。
         agent_dir = self.config.workdir / f"agent-{item.get('agent_id') or self.config.agent_id}"
@@ -450,9 +481,9 @@ class Listener:
                 session_id=session_id,
                 trim_tools=ctx.origin == "human",
             )
-        # 新链路：一轮对话 = 一个 batch，把 CLI 输出映射成 turn 事件写库，
-        # 消息由服务端在 done 时物化；旧唤醒（payload 无 batch_id）仍走老路径。
-        batch_id = str(ctx.event_payload.get("batch_id") or "")
+        # 新链路：一轮对话 = 一个 batch（`batch_id` 在上面做重投幂等检查时已取好），
+        # 把 CLI 输出映射成 turn 事件写库，消息由服务端在 done 时物化；
+        # 旧唤醒（payload 无 batch_id）仍走老路径。
         streamed: list[str] = []
         writer: TurnWriter | None = None
         message_id: int | None = None

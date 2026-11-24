@@ -103,8 +103,14 @@ class ArenaClient:
             f"/turns/{quote(str(batch_id), safe='')}/events", {"events": events}
         )
 
-    async def turn_cancel_requested(self, batch_id: str) -> bool:
-        """本轮是否被用户要求中断（listener 流式中每秒问一次）。"""
+    async def turn_state(self, batch_id: str) -> dict[str, bool]:
+        """这一轮的状态：是否被要求中断（`cancelled`）+ 是否已有终态事件（`finished`）。
+
+        `finished` 用来做「重投幂等跳过」：同一个 batch 已经写出 done/error，就说明
+        上一轮已经收尾，重投进来的唤醒不该再跑一遍 CLI（item 168 的重投环）。
+        查询失败一律返回 `{"cancelled": False, "finished": False}`——一次查询抖动
+        不能让本该执行的唤醒被跳过，也不能让它因为查不到 cancel 就永远不中断。
+        """
         try:
             response = await self._shared().get(
                 self._url(f"/turns/{quote(str(batch_id), safe='')}/cancel"),
@@ -112,9 +118,16 @@ class ArenaClient:
             )
             response.raise_for_status()
             fact = self._unwrap(response.json()).get("fact") or {}
-            return bool(fact.get("cancelled"))
-        except Exception:  # noqa: BLE001 - 查询失败当成「没要求中断」，下一拍再试
-            return False
+            return {
+                "cancelled": bool(fact.get("cancelled")),
+                "finished": bool(fact.get("finished")),
+            }
+        except Exception:  # noqa: BLE001 - 查询失败当成「没要求中断、还没结束」，下一拍再试
+            return {"cancelled": False, "finished": False}
+
+    async def turn_cancel_requested(self, batch_id: str) -> bool:
+        """本轮是否被用户要求中断（listener 流式中每秒问一次）。"""
+        return (await self.turn_state(batch_id))["cancelled"]
 
     async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         response = await self._shared().post(

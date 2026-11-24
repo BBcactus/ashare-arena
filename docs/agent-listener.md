@@ -209,6 +209,8 @@ sequenceDiagram
 
 唤醒 payload 带 `batch_id` 时走新链路（`app/agent/listener/turn.py`）：
 
+- **开跑前先查该 batch 有没有终态事件**（`GET /turns/{batch_id}/cancel` 的 `finished`）：有就说明这一轮已经收尾，本次投递只是 at-least-once 的重复——不跑 CLI、不写 `reset`、不写 `error`，直接 `wake.done(blocked)`。没有这一步，一次 `error` 收尾的 batch 会被重投再跑一遍、再写一条终态（item 168 的「同一条『已中断』回放 4 次」）；
+- `cancel` 是**对某一次执行**的指令，不是 batch 的永久标记：batch 一旦落过终态，那条 cancel 视为已消费（`GetTurnCancel` 返回 `cancelled=false, finished=true`），不会把重投进来的新执行在 1.4 秒内杀掉；
 - 执行前发 `reset`（重跑时清掉上次残留增量）；
 - CLI 每吐一行攒进缓冲，满 **0.4s / 400 字** 发一次 `delta`；
 - 收尾发 `done{text, exit_code, timed_out, duration_s}`；没有产出则发 `error{message}`；
@@ -349,6 +351,8 @@ python 也可能在 kill 之后才起来。所以回滚必须「杀 → 轮询�
 | 日志里 `401 Unauthorized` | apikey 失效 | 重新签发 key 再 `install` |
 | `status` 显示 `running:false` 但任务在 | 孤儿被杀或任务被系统禁用 | `install` 会自动清理同名任务后重装 |
 | 前端 agent 一直"离线" | 心跳没打出去 | 检查 listener 是否真在跑（`status` 应为 true） |
+| 同一条唤醒每 3–5 分钟又跑一次、`run_record` 一个 session 攒出好几条 `timeout`（item 168） | **认领即开 run**：服务端 `/wakes/claim` 一认领就开始算存活，而本机是串行执行——一次认领多条会让排队中的 run 在没有任何心跳的情况下被 90 秒宽限收掉。另一头 `wake.done` 若关的是「最早那条」旧 run，正在跑的那条永远关不掉 | listener 固定 `limit=1`（`_drain` 逐条认领到空），心跳只报当前 `_active_runs`；服务端 `get_run_by_session` 认「当前 running 那条」 |
+| 用户只点了一次中断，`/chat` 却回放多条「已中断（用户取消）」 | 同一个 batch 被多个 `run_id` 重跑，每条 error 的 `source_event_id` 不同 | 重投时先查 `finished` 跳过（见 §11.1）；已产生的历史事件不清理 |
 
 ## 14. 从服务器安装（用户视角，无需仓库）
 

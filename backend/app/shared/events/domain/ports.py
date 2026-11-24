@@ -264,7 +264,13 @@ class EventStorePort(Protocol):
         """
         ...
 
-    async def get_run_by_session(self, session_id: str) -> RunRecord | None: ...
+    async def get_run_by_session(self, session_id: str) -> RunRecord | None:
+        """该会话**当前**的 run：优先最新一条 running，没有 running 才给最新一条。
+
+        同一 session 会因超时重投攒下多条 run（`session_id = wake:{id}` 不变），
+        不能直接取最早那条——那通常是已经被收掉的 timeout，`wake.done` 会关错行。
+        """
+        ...
 
     async def commit(self) -> None: ...
 

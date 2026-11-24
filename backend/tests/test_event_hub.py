@@ -325,7 +325,12 @@ class FakeStore:
         ]
 
     async def get_run_by_session(self, session_id: str) -> RunRecord | None:
-        return next((r for r in self.runs.values() if r.session_id == session_id), None)
+        """与 `SqlEventStore` 同语义：优先最新 running，否则最新一条。"""
+        matched = [r for r in self.runs.values() if r.session_id == session_id]
+        if not matched:
+            return None
+        running = [r for r in matched if r.state == RunState.RUNNING.value]
+        return max(running or matched, key=lambda r: r.id)
 
     async def commit(self) -> None:
         self.commits += 1

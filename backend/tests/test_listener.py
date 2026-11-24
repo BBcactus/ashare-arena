@@ -205,6 +205,13 @@ class FakeTurnClient:
         self.say_calls = 0
         self.session_id = ""
         self.session_writes: list[str] = []
+        # batch → turn 状态（重投幂等检查用；默认「没跑过、没取消」）
+        self.turn_states: dict[str, dict[str, bool]] = {}
+
+    async def turn_state(self, batch_id: str) -> dict[str, bool]:
+        return self.turn_states.get(
+            batch_id, {"cancelled": False, "finished": False}
+        )
 
     async def turn_events(self, batch_id: str, events: list[dict]) -> dict:
         if self.fail:

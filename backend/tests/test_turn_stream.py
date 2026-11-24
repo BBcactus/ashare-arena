@@ -445,3 +445,25 @@ async def test_get_turn_cancel_reflects_request() -> None:
     assert (await check.execute(agent_id=1, batch_id="turn-c3"))["cancelled"] is True
     # 别的 batch 不受影响
     assert (await check.execute(agent_id=1, batch_id="turn-c4"))["cancelled"] is False
+
+
+async def test_get_turn_cancel_stops_applying_once_the_batch_finished() -> None:
+    """cancel 是对「某一次执行」的指令，不是 batch 的永久标记（item 168）。
+
+    这个 batch 一旦落过终态（done/error），那条 cancel 已经消费过；此时若因为重投
+    又起了一次执行，它不属于被取消的「这一次」，不该在 1.4 秒内被同一个旧 cancel 杀掉
+    再写一条「已中断（用户取消）」——线上同一条中断被回放 4 次就是这么来的。
+    """
+    repo = FakeConversationRepo()
+    await RequestTurnCancel(repo).execute(agent_id=1, batch_id="turn-c5")  # type: ignore[arg-type]
+    conversation = await repo.get_or_create_conversation(agent_id=1)
+
+    await repo.append_events(
+        conversation_id=conversation.id,
+        batch_id="turn-c5",
+        events=[(ConversationEventKind.ERROR, {"message": "已中断（用户取消）"}, "run-1:error")],
+    )
+
+    fact = await GetTurnCancel(repo).execute(agent_id=1, batch_id="turn-c5")  # type: ignore[arg-type]
+
+    assert fact == {"batch_id": "turn-c5", "cancelled": False, "finished": True}

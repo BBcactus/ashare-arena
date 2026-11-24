@@ -730,7 +730,21 @@ class SqlEventStore:
         return [_run(r) for r in rows]
 
     async def get_run_by_session(self, session_id: str) -> RunRecord | None:
-        stmt = select(RunRecordRow).where(RunRecordRow.session_id == session_id)
+        """取该会话**当前**的运行账：优先最新一条 running，没有 running 才给最新一条。
+
+        认领即开 run，而 `session_id` 固定是 `wake:{id}`——同一个唤醒超时重投会在这个
+        session 下攒出多条 run（`wake:529` 四条）。老实现只 `.first()`（最早那条，通常是
+        第一次被收掉的 timeout），于是 `wake.done` 每次都「幂等」关不到真正在跑的那条，
+        那条 90 秒后又被收成 timeout 再重投，形成重投环（item 168）。
+        历史 run 一律保留（超时率/重投次数要靠它统计），这里只改「认哪一条」。
+        """
+        stmt = (
+            select(RunRecordRow)
+            .where(RunRecordRow.session_id == session_id)
+            # running 排最前（PostgreSQL/sqlite 的 boolean desc 都是 true 优先），同组取最新
+            .order_by((RunRecordRow.state == "running").desc(), RunRecordRow.id.desc())
+            .limit(1)
+        )
         row = (await self.session.execute(stmt)).scalars().first()
         return _run(row) if row is not None else None
 

@@ -75,6 +75,7 @@ start ──► running ──► done(正常) / timeout(超时代关) / crashed
 - 一个 **session** = agent 一次唤醒从启动到收尾的**完整事件序列**，落库可重放、可审计。
 - 会话事件类型：`wake`(被唤醒) / `tool_call`(调了某工具) / `agent_action`(产出操作) / `note_written` / `agenda_added` / `plan_created` / `wake_done`(收尾) / `timeout` / `crashed`。
 - `wake.done(summary, next_at)` 必须给 outcome（`acted/noop/blocked`）；**没调 → 到该任务类型的超时上限后系统代关记 timeout**（分档：agent 会话默认 6 小时，见 §5 存活判定），唤醒按退避回队重试而不是直接进死信。
+- `wake.done` 只带 `session_id`（= `wake:{id}`），一个 session 在重投下会有**多条** `run_record`。服务端取的是**当前那条**：优先 `state='running'`，没有 running 才取最新一条（`SqlEventStore.get_run_by_session`）。历史 run 全部保留——超时率、重投次数都靠它们统计。语义修正前这里取的是「最早一条」（通常早已 timeout），于是每次 `wake.done` 都命中幂等分支、正在跑的那条永远关不掉，90 秒后被收成 timeout 再重投（item 168 的重投环）。
 - 认领与通知分离：SSE 只 **peek** 通知，认领只由 listener 自己 `/wakes/claim` 做；认领后崩溃，超租约 120s 自动回队，不会直接 dead。
 
 ### 3.1 一轮对话 = 一个 turn（batch）

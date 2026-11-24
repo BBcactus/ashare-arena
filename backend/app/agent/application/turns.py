@@ -226,19 +226,31 @@ class RequestTurnCancel:
 
 
 class GetTurnCancel:
-    """listener 轮询：本轮是否被用户要求中断（每次开跑/流式中定时问）。"""
+    """listener 轮询：本轮是否被用户要求中断（每次开跑/流式中定时问）。
+
+    `cancel` 是**对某一次执行**的指令，不是对 batch 的永久标记：只要该 batch 已经写出
+    终态事件（done/error），上一次执行就已经收尾，重投进来的新一轮不该再被同一条
+    cancel 杀掉。老实现只看「有没有 cancel 事件」，于是超时重投进来的每一轮都在 1.4
+    秒内被杀并再写一条「已中断（用户取消）」（item 168：同一条消息被回放 4 次）。
+    现在多返回 `finished`，listener 用它做「重投幂等跳过」的前置判断。
+    """
 
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
     async def execute(self, *, agent_id: int, batch_id: str) -> dict:
         conversation = await self.conversations.get_or_create_conversation(agent_id=agent_id)
-        cancelled = await self.conversations.has_event_kind(
-            conversation_id=conversation.id,
-            batch_id=batch_id,
-            kind=ConversationEventKind.CANCEL,
+        finished = await self.conversations.has_terminal_event(
+            conversation_id=conversation.id, batch_id=batch_id
         )
-        return {"batch_id": batch_id, "cancelled": cancelled}
+        cancelled = False
+        if not finished:
+            cancelled = await self.conversations.has_event_kind(
+                conversation_id=conversation.id,
+                batch_id=batch_id,
+                kind=ConversationEventKind.CANCEL,
+            )
+        return {"batch_id": batch_id, "cancelled": cancelled, "finished": finished}
 
 
 class GetCliSession:
