@@ -1093,6 +1093,23 @@ class SqlConversationRepository:
         )
         return (await self.session.execute(stmt)).first() is not None
 
+    async def batch_belongs_to_agent(self, *, agent_id: int, batch_id: str) -> bool:
+        event_stmt = (
+            select(EventRow.id)
+            .join(ConversationRow, ConversationRow.id == EventRow.conversation_id)
+            .where(ConversationRow.agent_id == agent_id, EventRow.batch_id == batch_id)
+            .limit(1)
+        )
+        if (await self.session.execute(event_stmt)).first() is not None:
+            return True
+        # 刚发出、listener 还没写事件的单聊 batch：`chat_message` 是归属凭据
+        message_stmt = (
+            select(ChatRow.id)
+            .where(ChatRow.agent_id == agent_id, ChatRow.batch_id == batch_id)
+            .limit(1)
+        )
+        return (await self.session.execute(message_stmt)).first() is not None
+
     async def get_cli_session(self, *, agent_id: int, cli: str) -> str:
         conversation = await self.get_or_create_conversation(agent_id=agent_id)
         return str((conversation.cli_sessions or {}).get(cli) or "")

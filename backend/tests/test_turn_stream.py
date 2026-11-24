@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import pytest
+
 from app.agent.application.chat import SendDirective, batch_id_for
 from app.agent.application.turns import (
     AppendTurnEvents,
@@ -22,6 +24,7 @@ from app.agent.domain.models import (
     ConversationEvent,
     ConversationEventKind,
 )
+from app.shared.kernel.errors import Conflict
 from app.shared.kernel.time import CN_TZ
 
 NOW = datetime(2026, 11, 21, 10, 0, 0, tzinfo=CN_TZ)
@@ -190,6 +193,29 @@ class FakeConversationRepo:
             and e.kind in (ConversationEventKind.DONE, ConversationEventKind.ERROR)
             for e in self.events
         )
+
+    async def batch_belongs_to_agent(self, *, agent_id: int, batch_id: str) -> bool:
+        conversation = next(
+            (c for c in self.conversations.values() if c.agent_id == agent_id), None
+        )
+        if conversation is None:
+            return False
+        return any(
+            e.conversation_id == conversation.id and e.batch_id == batch_id
+            for e in self.events
+        )
+
+
+async def claim_batch(repo: FakeConversationRepo, agent_id: int, batch_id: str) -> None:
+    """模拟真实链路：batch 由发给该 agent 的消息产生，发消息即写一条 `ack` 回执。"""
+    conversation = await repo.get_or_create_conversation(agent_id=agent_id)
+    await repo.append_events(
+        conversation_id=conversation.id,
+        batch_id=batch_id,
+        events=[
+            (ConversationEventKind.PROGRESS, {"message": "已投递"}, f"{batch_id}:ack")
+        ],
+    )
 
 
 class FakeEventPublisher:
@@ -468,6 +494,7 @@ async def test_cli_session_roundtrip_per_agent_and_cli() -> None:
 
 async def test_cancel_writes_single_cancel_event_and_is_idempotent() -> None:
     repo = FakeConversationRepo()
+    await claim_batch(repo, agent_id=1, batch_id="turn-c1")
     use_case = RequestTurnCancel(repo)  # type: ignore[arg-type]
 
     first = await use_case.execute(agent_id=1, batch_id="turn-c1")
@@ -477,7 +504,35 @@ async def test_cancel_writes_single_cancel_event_and_is_idempotent() -> None:
     # 重复点：source_event_id 幂等，不会写第二条
     assert second["cancelled"] is False
     assert second["reason"] == "already_requested"
-    assert [e.kind for e in repo.events] == [ConversationEventKind.CANCEL]
+    assert [e.kind for e in repo.events].count(ConversationEventKind.CANCEL) == 1
+
+
+async def test_cancel_rejects_batch_of_another_agent() -> None:
+    """切换会话带过来的旧 batch：以当前 agent 身份取消必须被拒，且不写事件。"""
+    repo = FakeConversationRepo()
+    await claim_batch(repo, agent_id=4, batch_id="turn-foreign")
+
+    with pytest.raises(Conflict) as excinfo:
+        await RequestTurnCancel(repo).execute(  # type: ignore[arg-type]
+            agent_id=3, batch_id="turn-foreign"
+        )
+
+    assert excinfo.value.code == "turn.batch_mismatch"
+    assert excinfo.value.http_status == 409
+    assert ConversationEventKind.CANCEL not in [e.kind for e in repo.events]
+
+
+async def test_cancel_rejects_unknown_batch() -> None:
+    """归属不明（库里没有任何凭据）同样拒绝：宁可让前端刷新，也不猜着写。"""
+    repo = FakeConversationRepo()
+
+    with pytest.raises(Conflict) as excinfo:
+        await RequestTurnCancel(repo).execute(  # type: ignore[arg-type]
+            agent_id=3, batch_id="turn-unknown"
+        )
+
+    assert excinfo.value.code == "turn.batch_mismatch"
+    assert repo.events == []
 
 
 async def test_cancel_after_done_is_noop() -> None:
@@ -497,6 +552,8 @@ async def test_cancel_after_done_is_noop() -> None:
 
 async def test_get_turn_cancel_reflects_request() -> None:
     repo = FakeConversationRepo()
+    await claim_batch(repo, agent_id=1, batch_id="turn-c3")
+    await claim_batch(repo, agent_id=1, batch_id="turn-c4")
     check = GetTurnCancel(repo)  # type: ignore[arg-type]
     assert (await check.execute(agent_id=1, batch_id="turn-c3"))["cancelled"] is False
 
@@ -507,6 +564,19 @@ async def test_get_turn_cancel_reflects_request() -> None:
     assert (await check.execute(agent_id=1, batch_id="turn-c4"))["cancelled"] is False
 
 
+async def test_get_turn_cancel_rejects_batch_of_another_agent() -> None:
+    """listener 以当前 agent 身份轮询别的 agent 的 batch：409，不返回状态。"""
+    repo = FakeConversationRepo()
+    await claim_batch(repo, agent_id=4, batch_id="turn-foreign")
+
+    with pytest.raises(Conflict) as excinfo:
+        await GetTurnCancel(repo).execute(  # type: ignore[arg-type]
+            agent_id=3, batch_id="turn-foreign"
+        )
+
+    assert excinfo.value.code == "turn.batch_mismatch"
+
+
 async def test_get_turn_cancel_stops_applying_once_the_batch_finished() -> None:
     """cancel 是对「某一次执行」的指令，不是 batch 的永久标记（item 168）。
 
@@ -515,6 +585,7 @@ async def test_get_turn_cancel_stops_applying_once_the_batch_finished() -> None:
     再写一条「已中断（用户取消）」——线上同一条中断被回放 4 次就是这么来的。
     """
     repo = FakeConversationRepo()
+    await claim_batch(repo, agent_id=1, batch_id="turn-c5")
     await RequestTurnCancel(repo).execute(agent_id=1, batch_id="turn-c5")  # type: ignore[arg-type]
     conversation = await repo.get_or_create_conversation(agent_id=1)
 
