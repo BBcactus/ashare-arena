@@ -1,6 +1,12 @@
 ﻿# 一键启动 A股竞技场 开发环境（后端 8700 + 前端 5173）
-# 用法：项目根目录下执行  .\start-dev.ps1
-# 中间件（PG16 / Redis7）默认已在 WSL 里跑，本脚本只检查端口可达性，不启动 docker。
+# 用法：项目根目录下执行  .\start-dev.ps1 [-SkipMiddlewareCheck]
+# 中间件地址从 backend\.env 的 DATABASE_URL / REDIS_URL 读（解析不到时用 127.0.0.1:5432 / 6379）；
+# 本脚本只检查端口可达性，不启动 docker。Redis 当前代码不连（缓存走进程内 TTLCache），
+# 不可达只警告、不退出；PostgreSQL 是硬依赖，不可达仍然退出。
+
+param(
+    [switch]$SkipMiddlewareCheck
+)
 
 $ErrorActionPreference = "Stop"
 # 控制台按 UTF-8 显示（本文件须保存为 UTF-8 with BOM，否则 PowerShell 5.1 会把中文当 GBK 读成乱码）
@@ -8,10 +14,10 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 function Test-Port {
-    param([int]$port)
+    param([string]$hostName, [int]$port)
     $c = New-Object System.Net.Sockets.TcpClient
     try {
-        $iar = $c.BeginConnect("127.0.0.1", $port, $null, $null)
+        $iar = $c.BeginConnect($hostName, $port, $null, $null)
         $ok = $iar.AsyncWaitHandle.WaitOne(800)
         if ($ok) { $c.EndConnect($iar) }
         return $ok
@@ -22,19 +28,50 @@ function Test-Port {
     }
 }
 
+function Get-DotEnvValue {
+    param([string]$name)
+    # 只读 backend\.env（gitignored）。缺失/没有该键返回 $null，交给默认值。
+    $envFile = Join-Path $root "backend\.env"
+    if (-not (Test-Path $envFile)) { return $null }
+    foreach ($line in (Get-Content $envFile -Encoding UTF8)) {
+        if ($line -match "^\s*$name\s*=\s*(.*)$") {
+            return $Matches[1].Trim().Trim('"').Trim("'")
+        }
+    }
+    return $null
+}
+
+function Split-UrlEndpoint {
+    param([string]$url, [int]$defaultPort)
+    # postgresql+asyncpg://user:pass@127.0.0.1:15432/db → host=127.0.0.1, port=15432
+    # 解析不出 host/port（空值、旧写法）时整体退回 $defaultPort，不猜其它地址。
+    if ($url -and $url -match '^[a-zA-Z0-9+.-]+://(?:[^@/]*@)?([^/:?#]+)(?::(\d+))?') {
+        $h = $Matches[1]
+        $p = if ($Matches[2]) { [int]$Matches[2] } else { $defaultPort }
+        return @{ Host = $h; Port = $p }
+    }
+    return @{ Host = "127.0.0.1"; Port = $defaultPort }
+}
+
 Write-Host "== A股竞技场 开发环境 ==" -ForegroundColor Cyan
 
-# 1. 中间件检查
-Write-Host "[1/5] 检查中间件 (WSL: PG 5432 / Redis 6379)..." -ForegroundColor Cyan
-if (-not (Test-Port 5432)) {
-    Write-Warning "PostgreSQL 5432 不可达 —— 请先在 WSL 里启动 PostgreSQL"
-    exit 1
+# 1. 中间件检查（PG16 / Redis7 地址从 backend\.env 读；PG 是硬依赖，Redis 当前代码不连只警告）
+$pg = Split-UrlEndpoint (Get-DotEnvValue "DATABASE_URL") 5432
+$redis = Split-UrlEndpoint (Get-DotEnvValue "REDIS_URL") 6379
+if ($SkipMiddlewareCheck) {
+    Write-Host "[1/5] 跳过中间件检查（-SkipMiddlewareCheck）" -ForegroundColor Cyan
+} else {
+    Write-Host "[1/5] 检查中间件 (backend\.env: PG $($pg.Host):$($pg.Port) / Redis $($redis.Host):$($redis.Port))..." -ForegroundColor Cyan
+    if (-not (Test-Port -hostName $pg.Host -port $pg.Port)) {
+        Write-Warning "PostgreSQL $($pg.Host):$($pg.Port) 不可达 —— 先起 PG（WSL / 原生 / docker），或核对 backend\.env 的 DATABASE_URL；见 docs/deploy-local.md"
+        exit 1
+    }
+    if (-not (Test-Port -hostName $redis.Host -port $redis.Port)) {
+        Write-Warning "Redis $($redis.Host):$($redis.Port) 不可达 —— 当前代码不连 Redis（缓存走进程内 TTLCache），可以不启动；见 docs/deploy-local.md"
+    } else {
+        Write-Host "      PostgreSQL / Redis 均可达" -ForegroundColor Green
+    }
 }
-if (-not (Test-Port 6379)) {
-    Write-Warning "Redis 6379 不可达 —— 请先在 WSL 里启动 Redis"
-    exit 1
-}
-Write-Host "      中间件 OK" -ForegroundColor Green
 
 # 2. 数据库迁移（开发库 alembic_version 落后于代码会让新字段缺列，接口 500）
 # 幂等：库已是最新时 alembic 直接通过、不产生变更，所以每次启动跑一遍没副作用。
@@ -43,7 +80,7 @@ Write-Host "      中间件 OK" -ForegroundColor Green
 Write-Host "[2/5] 执行数据库迁移 (alembic upgrade head)..." -ForegroundColor Cyan
 $py = Join-Path $root "backend\.venv\Scripts\python.exe"
 if (-not (Test-Path $py)) {
-    Write-Warning "找不到 $py —— 请先在 backend 下创建 venv 并安装依赖"
+    Write-Warning "找不到 $py —— 先在 backend 下建 venv：python -m venv .venv; .\.venv\Scripts\activate; pip install -e '.[dev]'（本脚本只用 venv 里的 python，不会退回系统 python）"
     exit 1
 }
 # 必须在 backend 目录下执行：alembic.ini 的 script_location = alembic 是按「当前目录」解析的，
