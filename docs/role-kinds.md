@@ -57,7 +57,7 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
 
 1. **工具清单（看得见）**：MCP `tools/list` 按 agent 的 `capabilities + trading_enabled` 过滤。
    非交易角色看不到 `order_place` / `order_cancel`（`order_query` 是只读查单，保留）。
-   映射表在 `backend/app/agent/domain/tool_capabilities.py`，**79 个工具每个都必须登记**，
+   映射表在 `backend/app/agent/domain/tool_capabilities.py`，**全量工具每个都必须登记**，
    有单测盯住「注册的工具集合 == 映射表集合」——新加工具忘了登记会直接红。
    后端不可达时回退全量（老 agent 不该因为读不到 `/agent/me` 就失去工具）。
 2. **用例层（做不做得了）**：`place_order` 的最外层（`ensure_not_killed` 之前）读

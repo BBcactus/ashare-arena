@@ -329,3 +329,35 @@ class PublishEvent:
             skipped_agents=skipped,
             skipped_reasons=reasons,
         )
+
+    async def recent_targets(
+        self,
+        *,
+        event_type: str,
+        room_id: int,
+        since: datetime,
+        limit: int = 200,
+    ) -> set[int]:
+        """房间维度滑窗：`since` 之后投过的 `event_type` 事件，都定向给了哪些 agent。
+
+        为什么需要它：`execute` 的合并只按「同类型是否还有未认领唤醒」去重（P1/P2），
+        一旦 agent 认领掉，下一条同类事件又会唤醒它——挡不住「10 条消息 = 10 次唤醒」。
+        `room.digest` 的口径是「每 agent 每房间 10 分钟最多 1 条」，必须在发布前查
+        窗口内已经投给谁，靠 `subject_type="room"` + `payload.target_agent_id` 收敛。
+
+        一次调用最多扫 `limit` 条（每个房间每 10 分钟的 digest 条数受成员数约束，
+        200 足够；超出部分按「最近优先」截断，最坏情况只是多合并一轮）。
+        """
+        events = await self.store.list_events(
+            types=[event_type],
+            subject_type="room",
+            subject_id=str(room_id),
+            since=since,
+            limit=limit,
+        )
+        targets: set[int] = set()
+        for event in events:
+            agent_id = _parse_agent_id(event.payload.get("target_agent_id"))
+            if agent_id is not None:
+                targets.add(agent_id)
+        return targets

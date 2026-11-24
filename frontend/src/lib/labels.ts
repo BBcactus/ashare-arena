@@ -79,6 +79,7 @@ export type AuditSubjectType =
   | "playbook"
   | "principal"
   | "role"
+  | "room"
   | "task"
   | "user_account"
   | "wake_queue";
@@ -253,6 +254,7 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   playbook: "打法",
   principal: "资金主体",
   role: "角色",
+  room: "群聊房间",
   task: "定时任务",
   user_account: "用户账号",
   wake_queue: "唤醒队列",

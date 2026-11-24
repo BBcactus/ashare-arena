@@ -236,6 +236,10 @@ class ChatRoom(Base):
     owner_user_id: Mapped[int] = mapped_column(ID, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'group'"))
+    #: 回复模式：`mention`（只有 @ 唤醒，历史行为）/ `digest`（免 @，按 10 分钟窗口合并）
+    reply_mode: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'mention'")
+    )
     #: 最后一条消息的时间与摘要（发消息时同事务更新，列表直接读，不再 join 消息表）
     last_message_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     last_message_preview: Mapped[str | None] = mapped_column(TEXT, nullable=True)

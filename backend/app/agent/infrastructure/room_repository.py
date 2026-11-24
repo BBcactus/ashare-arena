@@ -15,6 +15,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.domain.models import (
+    REPLY_MODE_MENTION,
     ChatRoom,
     ReplySnapshot,
     RoomAttachment,
@@ -43,6 +44,7 @@ def _room(
         owner_user_id=row.owner_user_id,
         name=row.name,
         kind=row.kind or "group",
+        reply_mode=row.reply_mode or REPLY_MODE_MENTION,
         agent_ids=list(agent_ids),
         created_at=row.created_at,
         last_message_at=row.last_message_at,
@@ -99,9 +101,17 @@ class SqlRoomRepository:
     # -- 房间 -------------------------------------------------------------
 
     async def create_room(
-        self, *, owner_user_id: int, name: str, agent_ids: list[int], kind: str = "group"
+        self,
+        *,
+        owner_user_id: int,
+        name: str,
+        agent_ids: list[int],
+        kind: str = "group",
+        reply_mode: str = REPLY_MODE_MENTION,
     ) -> ChatRoom:
-        row = RoomRow(owner_user_id=owner_user_id, name=name, kind=kind)
+        row = RoomRow(
+            owner_user_id=owner_user_id, name=name, kind=kind, reply_mode=reply_mode
+        )
         self.session.add(row)
         await self.session.flush()
         await self.add_members(room_id=row.id, agent_ids=agent_ids)
@@ -218,12 +228,15 @@ class SqlRoomRepository:
         room_id: int,
         name: str | None = None,
         archived_at: datetime | None = None,
+        reply_mode: str | None = None,
     ) -> None:
         values: dict = {}
         if name is not None:
             values["name"] = name
         if archived_at is not None:
             values["archived_at"] = archived_at
+        if reply_mode is not None:
+            values["reply_mode"] = reply_mode
         if not values:
             return
         await self.session.execute(

@@ -1474,6 +1474,24 @@ async def wake_schedule(
 
 
 @server.tool(
+    description="群聊显式跳过（digest 房间）：收到 room.digest 后决定不回时调它。"
+    "它只落一条审计，**不投事件**——所以跳过本身不会再触发下一轮。"
+    "参数：room_id 房间；reason 为什么跳过（给自己和 owner 看）。"
+    "返回：fact.skipped=true。失败：不在房间里 404 room.not_found。"
+    "注意：回不回都该调——沉默和「没收到」在事件流里必须能区分。"
+)
+async def room_noop(
+    room_id: Annotated[int, Field(description="房间 id")],
+    reason: Annotated[str, Field(description="为什么跳过", max_length=200)] = "",
+) -> dict[str, Any]:
+    body = {"reason": reason}
+    try:
+        return await _request("POST", f"/api/v1/agent/rooms/{room_id}/noop", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="收尾（每轮必须调）：session_id + outcome(acted 做了事|noop 没动|blocked 被拒)，"
     "summary 写下轮需要的上下文，next_at 可排下一次。"
     "不调则按超时分档回收（agent 会话档默认 6 小时，到时记 timeout 并重排）。"

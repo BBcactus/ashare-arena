@@ -23,6 +23,7 @@ from app.agent.application.rooms import (
     room_batch_id,
 )
 from app.agent.domain.models import (
+    REPLY_MODE_MENTION,
     ChatRoom,
     RecallActor,
     ReplySnapshot,
@@ -46,7 +47,13 @@ class FakeRoomRepo:
         self._seq = 0
 
     async def create_room(
-        self, *, owner_user_id: int, name: str, agent_ids: list[int], kind: str = "group"
+        self,
+        *,
+        owner_user_id: int,
+        name: str,
+        agent_ids: list[int],
+        kind: str = "group",
+        reply_mode: str = REPLY_MODE_MENTION,
     ) -> ChatRoom:
         self._seq += 1
         room = ChatRoom(
@@ -54,6 +61,7 @@ class FakeRoomRepo:
             owner_user_id=owner_user_id,
             name=name,
             kind=kind,
+            reply_mode=reply_mode,
             agent_ids=list(agent_ids),
             created_at=NOW,
         )
@@ -105,13 +113,19 @@ class FakeRoomRepo:
         return self.rooms.get(room_id)
 
     async def update_room(
-        self, *, room_id: int, name: str | None = None, archived_at: datetime | None = None
+        self,
+        *,
+        room_id: int,
+        name: str | None = None,
+        archived_at: datetime | None = None,
+        reply_mode: str | None = None,
     ) -> None:
         room = self.rooms[room_id]
         self.rooms[room_id] = replace(
             room,
             name=name or room.name,
             archived_at=archived_at or room.archived_at,
+            reply_mode=reply_mode or room.reply_mode,
         )
 
     async def add_members(self, *, room_id: int, agent_ids: list[int]) -> None:
@@ -276,18 +290,42 @@ class FakeRoomRepo:
 
 
 class FakeEvents:
+    """内存版 `PublishEvent`：记「投了哪些事件、唤醒了谁、什么时候投的」。
+
+    `recent_targets` 是 digest 的 10 分钟滑窗查询（真实实现在 SQL 里按
+    `subject_type='room'` + `payload.target_agent_id` 收敛），假实现按内存时间戳过滤。
+    """
+
     def __init__(self) -> None:
         self.events: list[NewEvent] = []
+        self.published_at: list[datetime] = []
 
     async def execute(self, event: NewEvent):
         self.events.append(event)
+        self.published_at.append(datetime.now(UTC))
+        target = event.payload.get("target_agent_id")
+        woken = [int(target)] if target is not None else [int(event.subject_id)]
 
         class _Receipt:
-            def __init__(self, event_id: int, subject_id: int) -> None:
+            def __init__(self, event_id: int, woken_agents: list[int]) -> None:
                 self.event = type("E", (), {"id": event_id})()
-                self.woken_agents = [subject_id]
+                self.woken_agents = woken_agents
 
-        return _Receipt(len(self.events), int(event.subject_id))
+        return _Receipt(len(self.events), woken)
+
+    async def recent_targets(
+        self, *, event_type: str, room_id: int, since: datetime, limit: int = 200
+    ) -> set[int]:
+        targets: set[int] = set()
+        for event, at in list(zip(self.events, self.published_at, strict=False))[-limit:]:
+            if event.type != event_type or at < since:
+                continue
+            if event.payload.get("room_id") != room_id:
+                continue
+            agent_id = event.payload.get("target_agent_id")
+            if agent_id is not None:
+                targets.add(int(agent_id))
+        return targets
 
 
 def test_parse_mentions_matches_longest_name_first() -> None:

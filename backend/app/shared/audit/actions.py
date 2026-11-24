@@ -102,6 +102,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "watch.remove": "移出观察池",
     "chat.directive": "人给 Agent 下发指令",
     "chat.reply": "Agent 回复对话",
+    "room.noop": "Agent 跳过群聊摘要（显式不回）",
     "turn.cancel": "撤销唤醒回合",
     "turn.events": "上报唤醒回合事件",
     # ---- 我的（用户端） ----
@@ -180,6 +181,7 @@ AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
     "playbook": "打法",
     "principal": "资金主体",
     "role": "角色",
+    "room": "群聊房间",
     "stock": "股票",
     "system": "系统",
     "task": "定时任务",

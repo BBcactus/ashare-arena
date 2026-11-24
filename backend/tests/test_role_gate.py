@@ -6,7 +6,7 @@
    下单，也返回 `role.trading_disabled`；平仓与撤单不受限（不留裸仓）。
 2. **工具清单过滤**：非交易角色的 `tools/list` 里没有 `order_*`，交易角色数量不变。
 3. **档案默认值**：非交易角色不允许 `trading_enabled=true`（配置自相矛盾直接 400）。
-4. **迁移/映射完整性**：79 个 MCP 工具每个都有能力归属。
+4. **迁移/映射完整性**：全量 MCP 工具每个都有能力归属。
 
 为什么这些测试不用真库：拒单发生在用例入口、工具过滤是纯函数，用假仓储能精确断言
 「没有入队、没有冻结、落了 rejected 审计」；真库路径由 `test_migration_*` 与门禁里的
@@ -39,6 +39,7 @@ from app.trading.application.orders import (
 )
 from app.trading.domain.models import OrderStatus, Position
 from app.trading.domain.ports import RoleTradingGate
+from tests.test_mcp_tools_inventory import EXPECTED_TOOL_COUNT
 from tests.test_trading_order_flow import FakeMarket, _bind, _quote, _settings, _setup
 
 NOW = datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)
@@ -211,7 +212,7 @@ async def test_mcp_tools_list_full_for_trading_role(monkeypatch):
 
     monkeypatch.setattr(mcp_server, "_request", _fake_request)
     tools = await mcp_server.server.list_tools()
-    assert len(tools) == 79
+    assert len(tools) == EXPECTED_TOOL_COUNT
     assert {t.name for t in tools} >= {"order_place", "order_cancel"}
 
 
@@ -222,7 +223,7 @@ async def test_mcp_tools_list_falls_back_to_full_when_me_unavailable(monkeypatch
 
     monkeypatch.setattr(mcp_server, "_request", _fake_request)
     tools = await mcp_server.server.list_tools()
-    assert len(tools) == 79
+    assert len(tools) == EXPECTED_TOOL_COUNT
 
 
 # ---------------------------------------------------------------- prompt 分支

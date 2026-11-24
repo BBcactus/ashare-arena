@@ -62,6 +62,7 @@ STRATEGY_WRITE_TOOLS: frozenset[str] = frozenset(
         "watch_cancel",
         "wake_schedule",
         "wake_done",
+        "room_noop",
         "event_create",
         "subscribe_update",
         "contest_join",
@@ -103,7 +104,12 @@ STRATEGY_READ_TOOLS: frozenset[str] = frozenset(
 )
 
 #: 会话生命线：任何角色都可见（不过滤），理由见模块 docstring。
-ALWAYS_VISIBLE_TOOLS: frozenset[str] = frozenset({"agent_whoami", "wake_done"})
+#: `room_noop` 跟 `wake_done` 同源——房间成员身份不受角色能力约束，所以「收到群聊摘要
+#: 后决定不回」这个动作每个角色都得能调，否则研究型角色在 digest 房里只能干沉默、审计里
+#: 看不到它为什么没回。
+ALWAYS_VISIBLE_TOOLS: frozenset[str] = frozenset(
+    {"agent_whoami", "wake_done", "room_noop"}
+)
 
 #: 工具 → 能力。行情读工具不在表里，统一落到 `market.read`（见 `capability_of`）。
 TOOL_CAPABILITIES: dict[str, str] = {

@@ -7,6 +7,7 @@ from typing import Protocol
 
 from app.agent.domain.calendar import CalendarEntry, DayStats, EquityPoint
 from app.agent.domain.models import (
+    REPLY_MODE_MENTION,
     AgendaItem,
     AgendaKind,
     AgendaStatus,
@@ -325,7 +326,13 @@ class RoomRepositoryPort(Protocol):
     """群聊房间：房间 + 成员 + 消息（`docs/agent-lifecycle.md` §7.5、`docs/chat-ui.md` §5）。"""
 
     async def create_room(
-        self, *, owner_user_id: int, name: str, agent_ids: list[int], kind: str = "group"
+        self,
+        *,
+        owner_user_id: int,
+        name: str,
+        agent_ids: list[int],
+        kind: str = "group",
+        reply_mode: str = REPLY_MODE_MENTION,
     ) -> ChatRoom: ...
 
     async def list_rooms(
@@ -342,8 +349,9 @@ class RoomRepositoryPort(Protocol):
         room_id: int,
         name: str | None = None,
         archived_at: datetime | None = None,
+        reply_mode: str | None = None,
     ) -> None:
-        """改名 / 软删（解散）。"""
+        """改名 / 软删（解散）/ 改回复模式。"""
         ...
 
     async def add_members(self, *, room_id: int, agent_ids: list[int]) -> None: ...

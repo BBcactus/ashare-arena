@@ -69,6 +69,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "contest.finished", severity: 1, group: "比赛", label: "赛事结算", description: "赛末结算并发放奖金" },
   { type: "contest.status_changed", severity: 2, group: "比赛", label: "赛事状态变更", description: "管理员推进比赛状态机" },
   { type: "human.directive", severity: 0, group: "人", label: "人工指令", description: "人在前端对话里给 agent 发指令" },
+  { type: "room.digest", severity: 2, group: "人", label: "群聊摘要", description: "digest 房间把最近若干条消息合并成一次唤醒（10 分钟最多 1 条）" },
 ];
 
 /** 手动发事件只允许 P0/P1（P2 是合并级噪音，后端直接拒）。 */

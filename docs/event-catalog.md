@@ -140,12 +140,14 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
 |---|---|---|---|---|---|---|
 | `human.directive` | 人工指令 | P0 | 人在前端对话发指令；或群聊里 `@名字` / `@all` | 单聊：`{message, chat_session_id}`；群聊：`{target_agent_id, room_id, room_name, members, message_id, content, room_context[], batch_id, client_message_id}`（`origin=human:room`，`room_context` 是最近 10 条 `{who, you, content}`） | 目标 agent（走桥接 push） | 单聊 `human:{session}:{seq}`；群聊 `room-directive:{message_id}:{agent_id}` |
+| `room.digest` | 群聊摘要 | P2 | **仅 `reply_mode=digest` 的房间**：人发消息且没显式 `@` 该 agent（`@all` 也走这里）。一条消息对每个成员**最多一条**——10 分钟窗口内同一 agent 只发第一条 | `{target_agent_id, room_id, room_name, members, message_id, summary, room_context[], batch_id, window, reply_expectation}` | 房间里除被显式 `@` 之外的成员 | `room-digest:{room_id}:{agent_id}:{window}`（`window = epoch // 600`，桶化去重） |
 
 ## 订阅关系速查
 
 - **P0 全订**：`risk.mandate_violation`、`risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.plan_invalidated`、`system.kill_switch`、`contest.eliminated`——这些默认推给对应 agent（不受预算裁剪，超预算也投）。
 - **预算裁剪**：P1/P2 事件超每日预算时，只投 P0（见 `agent-cycle-and-arena.md` 注意力预算）。
 - **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent；agent 不能自建 `schedule.tick`、不能改自己 `wake_policy`（见 `security.md`）。
+- **`room.digest` 三层收敛**（item 111 / S4a）：①`SendRoomMessage` 里的 10 分钟窗口（`room-digest:{room_id}:{agent_id}:{window}` 桶化 dedupe_key，查最近 `room.digest` 事件的 `target_agent_id`）——每 agent 每房间每 10 分钟最多 1 条；②`PublishEvent` 的同类型合并（同 agent 已有未认领的 `room.digest` 唤醒就不再加）；③P2 走全部预算关（静默 / 每日唤醒数 / token），payload 带 `room_id` 所以 S1 的房间日 token 闸也生效。**P0 那套「绕预算」不适用于摘要**——免 @ 的代价就是它会排队、会被拦。
 
 ### 跨 agent 查看（管理端只读）
 

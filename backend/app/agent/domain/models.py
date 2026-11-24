@@ -283,6 +283,16 @@ class RoomSender(StrEnum):
 MAX_ROOM_MEMBERS = 8
 ROOM_CONTEXT_MESSAGES = 10
 MAX_ROOM_CHARS = 2000
+#: 房间回复模式（`docs/chat-ui.md` §5、`docs/proposal-agent-collaboration.md` §4 S4）：
+#: - `mention`：只有 `@名字` / `@all` 才唤醒（历史行为，默认）；
+#: - `digest`：免 @，每条消息都进摘要，按 [`DIGEST_WINDOW_SECONDS`] 合并成一条
+#:   `room.digest` 投给每个成员 —— 群聊刷屏不再变成 N 次全量唤醒。
+REPLY_MODE_MENTION = "mention"
+REPLY_MODE_DIGEST = "digest"
+REPLY_MODES = frozenset({REPLY_MODE_MENTION, REPLY_MODE_DIGEST})
+#: digest 模式的最小唤醒间隔：同一 agent 在同一房间 10 分钟内最多被摘要唤醒 1 次
+#: （`proposal-agent-collaboration.md` §4 S4 done-means）。
+DIGEST_WINDOW_SECONDS = 600
 #: 会话列表里的摘要是单行，80 字足够（`chat-ui.md` §4.2）
 PREVIEW_CHARS = 80
 #: 引用块只带原文前 200 字，避免列表被长消息撑爆
@@ -319,6 +329,8 @@ class ChatRoom:
     name: str
     kind: str = "group"
     agent_ids: list[int] = field(default_factory=list)
+    #: 回复模式：`mention`（只有 @ 唤醒，默认）/ `digest`（免 @，按窗口合并成 room.digest）
+    reply_mode: str = REPLY_MODE_MENTION
     created_at: datetime | None = None
     #: 最后一条消息时间 + 摘要（列表排序与「最近说了什么」，发消息时同事务更新）
     last_message_at: datetime | None = None
@@ -337,6 +349,7 @@ class ChatRoom:
             "name": self.name,
             "kind": self.kind,
             "agent_ids": list(self.agent_ids),
+            "reply_mode": self.reply_mode,
             "created_at": to_beijing_iso(self.created_at) if self.created_at else None,
             "last_message_at": (
                 to_beijing_iso(self.last_message_at) if self.last_message_at else None

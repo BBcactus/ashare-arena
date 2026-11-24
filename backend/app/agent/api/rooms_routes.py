@@ -17,6 +17,7 @@ from app.agent.application.chat import ListDmInbox, MarkDmRead
 from app.agent.application.rooms import (
     AddRoomMembers,
     AppendRoomAgentReply,
+    AppendRoomNoop,
     CreateRoom,
     DissolveRoom,
     GetRoom,
@@ -27,6 +28,7 @@ from app.agent.application.rooms import (
     RemoveRoomMembers,
     RenameRoom,
     SendRoomMessage,
+    SetRoomReplyMode,
 )
 from app.agent.domain.models import RecallActor
 from app.agent.infrastructure.models import ChatRoomMessage as ChatRoomMessageRow
@@ -35,6 +37,8 @@ from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.identity.api.deps import AgentIdentityDep, UserDep
 from app.identity.domain.models import AgentStatus, AutoLevel
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
@@ -62,6 +66,12 @@ class RoomCreateBody(BaseModel):
 
 class RoomRenameBody(BaseModel):
     name: str = Field(min_length=1, max_length=64)
+
+
+class RoomReplyModeBody(BaseModel):
+    """回复模式：`mention`（只有 @ 唤醒，默认）/ `digest`（免 @，10 分钟合并一次）。"""
+
+    reply_mode: str = Field(pattern="^(mention|digest)$")
 
 
 class RoomMembersBody(BaseModel):
@@ -100,6 +110,12 @@ class DmReadBody(BaseModel):
 class RoomReplyBody(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
     batch_id: str | None = Field(default=None, max_length=120)
+
+
+class RoomNoopBody(BaseModel):
+    """agent 显式跳过：收到摘要后决定不回（只写审计，不投事件）。"""
+
+    reason: str = Field(default="", max_length=200)
 
 
 async def _owned_agents(session, owner_user_id: int) -> dict[int, str]:
@@ -197,6 +213,21 @@ async def rename_room(room_id: int, body: RoomRenameBody, user: UserDep):
         )
         await session.commit()
     return ok(fact=fact, evidence="chat_room.name 已更新")
+
+
+@router.patch("/rooms/{room_id}/reply_mode")
+async def set_room_reply_mode(room_id: int, body: RoomReplyModeBody, user: UserDep):
+    """切换回复模式：`mention`（只有 @ 唤醒，默认）/ `digest`（免 @，10 分钟合并一次）。"""
+    async with session_scope() as session:
+        names = await _owned_agents(session, user.user.id)
+        fact = await SetRoomReplyMode(SqlRoomRepository(session)).execute(
+            room_id=room_id,
+            owner_user_id=user.user.id,
+            reply_mode=body.reply_mode,
+            agent_names=names,
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="chat_room.reply_mode 已更新")
 
 
 @router.delete("/rooms/{room_id}")
@@ -402,6 +433,29 @@ async def append_room_agent_reply(room_id: int, body: RoomReplyBody, identity: A
         )
         await session.commit()
     return ok(fact=fact, evidence="chat_room_message(agent) 已落库")
+
+
+@router.post("/agent/rooms/{room_id}/noop")
+async def room_noop(room_id: int, body: RoomNoopBody, identity: AgentIdentityDep):
+    """agent 显式跳过：收到 `room.digest` 后决定不回（只落审计，不投事件）。"""
+    async with session_scope() as session:
+        fact = await AppendRoomNoop(SqlRoomRepository(session)).execute(
+            room_id=room_id, agent_id=identity.agent.id, reason=body.reason
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="room.noop",
+                subject_type="room",
+                subject_id=str(room_id),
+                result="success",
+                detail={"reason": fact["reason"]},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="audit_log(action=room.noop)；跳过本身不投事件，不触发下一轮")
 
 
 @router.post("/agent/rooms/{room_id}/messages/{message_id}/recall")

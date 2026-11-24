@@ -12,6 +12,19 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：群聊免 @ 的第一刀——`reply_mode` + `room.digest` + 显式 skip（item 111 / S4a，2026-11-24）
+
+- 为什么做：群聊目前**只有 `@` 一个入口**——`SendRoomMessage` 只对 `parse_mentions` 命中的 agent 投 `human.directive`（P0），无 @ 就是零唤醒；而 agent 自己的回复（`AppendRoomAgentReply`）**根本不投事件**。要做「免 @ 的群聊摘要」不能直接复用 P0：一条 `@all` 在 8 人房会变成 8 个 full 会话，还绕过静默 / 每日唤醒数 / token 三道预算。这一刀只做「不会失控」，产品化（设置 UI、多档摘要、通知聚合）留给 S4b。
+- 数据模型：`chat_room` 加 `reply_mode text not null default 'mention'` + `ck_chat_room_reply_mode` 取值约束（迁移 `20261228_room_reply_mode`，`down_revision=20261227_role_kind`）。**服务端默认取 `mention`**：升级瞬间没有存量房间因为新语义改变唤醒行为，免 @ 必须由房间显式开启。
+- 两条路径（mention 逐字未改）：`SendRoomMessage.execute` 先算 `p0_targets`——mention 模式 = 全部命中者（原逻辑原样），digest 模式 = `[] if is_all_mention(text) else 显式单人提及`；`human.directive` 的循环体一个字没动。digest 模式下剩下的人走 `_publish_digest`，投 `room.digest`（P2、`subject_type=room`、payload 带 `target_agent_id` + `room_id` + 一句摘要 + 最近 10 条 `room_context`）。
+- 四道收敛（防失控的实质）：①**10 分钟滑窗**——`digest_window(now)=epoch//600` 桶化，`room_digest_batch_id(room, agent, window)` 做 dedupe_key，且发之前查一次最近 `room.digest` 的 `target_agent_id` 集合（`PublishEvent.recent_targets` 走现成的 `list_events` 过滤，不改端口）；②**PublishEvent 同类型合并**——同 agent 已有未认领的 `room.digest` 就不再加；③**P2 走全部预算关**——静默 / `max_wakes_per_day` / token 全生效，payload 带 `room_id` 所以 S1 的房间日 token 闸也拦得住；④**agent 发言零事件**（`AppendRoomAgentReply` 不动）——A↔B 循环没有起点。
+- 显式 skip：新增 `POST /api/v1/agent/rooms/{room_id}/noop`（agent apikey）+ MCP `room_noop(room_id, reason?)`。`AppendRoomNoop` 只校验成员身份并写 `audit_log`（`action=room.noop`），**不投事件**——所以「跳过」本身不会再触发下一轮。`room_noop` 进 `ALWAYS_VISIBLE_TOOLS`（房间成员身份不受角色能力约束，研究型角色也必须能跳过，否则 digest 房里只能干沉默、审计里看不到原因）。
+- `@all` 降级的取舍：digest 房里 `@all` 没有额外信息量（人人都会被摘要叫醒），却会把每个成员推成 P0。**owner-only 没有另加闸**——用户发言端点只挂 `UserDep`、agent 回复路径不解析 mention 也不投事件，所以「只有 owner 能 `@all`」是结构性成立的，再加一道反而挡住将来「agent 之间互相点名」。理由写进 `chat-ui.md` §4.4。
+- soak 自证（`tests/test_room_digest.py::test_digest_soak_100_messages_eight_agents`，内存假仓储、真 `SendRoomMessage`/`PublishEvent` 语义）：8 人 digest 房连发 100 条 `@all` → **事件 8 条 / 唤醒 8 个 agent / payload 合计 3032 字符（≈1516 tokens）**；同样 100 条 `@all` 在 mention 房是 **800 条 P0**。消息落库 100 条一条不少（摘要合并的是唤醒，不是消息）。
+- 门禁：`pytest` 2561 passed / 5 failed（其中 `test_single_head` 因临时引入兄弟迁移而红，已单独确认；另 4 个 `test_pagination_envelope` / `test_pattern_screening` 在**未改动的干净树**上同样失败，是共享开发库被 develop 的数据修复带前导致，不属本片）；`ruff check app/ tests/ <本片迁移>` 全绿；`alembic heads` 单头 + 真库 upgrade→downgrade→upgrade 往返（列与约束均可逆）；`scripts/check_docs.py` 0 error 0 warning；`tsc` / `npm run build` 见下条。
+- 已知遗留（S4b）：房间设置 UI、多档摘要策略（当前只有「10 分钟一条」一档）、通知聚合展示；以及 `20261206_audit_actor_type.py` 的 `downgrade()` 传了全名 `ck_audit_log_result`，会被命名约定再补一次前缀——那条迁移的降级腿跑不通（本片只记不发，改它属于另一片）。
+
+
 ### ✅ 已落地：清理不可复现的回测成绩陈述 + 订正文档里的过期计数（item 182，2026-11-24）
 
 - 为什么做：README/文档里流传过「打板确认回测 366 笔、胜率 55.7%、累计 +118%、盈亏比 1.98」这组成绩，但仓库里既没有产生它的代码，`git log -S` 也追不到来源。这类数字一旦被当成事实，后面所有「策略能不能赚钱」的判断都建在沙子上。
