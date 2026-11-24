@@ -32,7 +32,7 @@ code_anchor: backend/app/shared/kernel/query.py
 | ID | 文件:行 | 现状 | 应统一成 | breaking | 本片 |
 |---|---|---|---|---|---|
 | A1 | `backend/app/marketdata/api/routes.py:25,27`；`backend/app/analysis/api/routes.py:31,35` | market wire 名 `date`；analysis wire 名 `trade_date`；Python 参数名都叫 `trade_date` | 规范名 `trade_date`，`date` 作为历史别名**同时接收** | 否（纯新增） | ✅ 已修：`TradeDateParam` 双名兼容 |
-| A2 | `backend/app/competition/api/routes.py:165-182`；`backend/app/shared/events/api/routes.py`（`/events`） | 分页 `limit`/`offset` | 列表统一 `page`/`page_size`（或明确「游标型接口」例外） | 是 | ❌ 排期 |
+| A2 | `backend/app/competition/api/routes.py:165-182`；`backend/app/shared/events/api/routes.py`（`/events`） | 分页 `limit`/`offset` | 列表统一 `page`/`page_size`（或明确「游标型接口」例外） | 是 | 🟡 部分（item 106：竞技 2 个已收 `page/page_size`；`/events` 按「游标型例外」保留，见 api-contract §2.2 例外表） |
 | A3 | `backend/app/shared/events/api/admin_events_routes.py:207-208`；`backend/app/system/api/admin_audit_routes.py:170-171`；`backend/app/notification/api/admin_routes.py:113-114` | 事件检索用 `from`/`to`；审计/通知用 `since`/`until` | 统一 `since`/`until`（`from` 是 Python 关键字，本来就要 `from_` 转一次） | 是 | ❌ 排期 |
 | A4 | `backend/app/shared/events/api/admin_events_routes.py:204` | 按 agent 筛用 `agent`；其余接口用 `agent_id` | `agent_id` | 是 | ❌ 排期 |
 | A5 | `backend/app/agent/api/rooms_routes.py:142-143` | `with=preview|none` | `with_preview=true|false` 或 `include_preview` | 是 | ❌ 排期 |

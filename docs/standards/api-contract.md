@@ -102,14 +102,27 @@ TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
 
 ### 2.2 分页参数
 
-**现状**（55 个分页端点，3 套并存；审计 `A2`）：
+**现状**（item 106 实测：60 个分页端点，4 套并存；审计 `A2` 写的是 55 个/3 套，后被十几个切片改过）：
 
 | 风格 | 参数 | 端点数 | 典型 |
 |---|---|---|---|
-| 页码分页 | `page` + `page_size` | **24** | `GET /api/v1/market/limit-up-pool` |
-| 游标分页 | `limit` + `offset` | **3** | `GET /api/v1/events`、`GET /api/v1/agent-records`、`GET /api/v1/agent-records/{agent_id}` |
-| Top-N | 只有 `limit` | **28** | `GET /api/v1/contests`、`GET /api/v1/portfolio/order` |
-| 游标（消息） | `after_id` / `before_id` + `limit` | 2 | `GET /api/v1/rooms/{room_id}/messages` |
+| 页码分页 | `page` + `page_size` | **31** | `GET /api/v1/market/limit-up-pool` |
+| 游标分页 | `limit` + `offset` | **3** | `GET /api/v1/events`（agent 通道，形状 `{events,count}` 不动）、`GET /api/v1/contests/agent-records`、`…/agent-records/{agent_id}` |
+| Top-N | 只有 `limit` | **23** | `GET /api/v1/contests`、`GET /api/v1/portfolio/order` |
+| 游标（消息） | `after_id` / `before_id` + `limit` | 3 | `GET /api/v1/rooms/{room_id}/messages`、`GET /api/v1/chat/messages`、`GET /api/v1/chat/stream` |
+
+**item 106 统一了什么**（都是加参数、加字段，没有删字段，老调用不断）：
+
+- 竞技 `/agent-records` 与 `/agent-records/{agent_id}` **收 `page`/`page_size`**，`limit`/`offset` 保留为过渡兼容；两套同时传 → `422`（`pagination.mixed_params`），不让一套静默胜出。收敛实现在 `backend/app/shared/kernel/pagination.py:resolve_page_window`。
+- 5 个管理端列表（事件检索、死信、订阅、审计、通知）原来返回**扁平页** `{items,total,page,page_size,total_pages}`，现在**追加** `pagination` / `truncated` / `page_note`，扁平字段原样保留。信封从此只有一份（嵌套），扁平读法继续可用。
+
+**明确不统一的三类**（写下来比硬改有用）：
+
+| 端点 | 为什么不动 |
+|---|---|
+| `GET /api/v1/events` | agent 通道 + 本地 listener 的 SSE 长连接依赖 `{events, count}` 形状与 `dedupe_key` 语义；改信封要同时改 agent 运行时，跨版本兼容成本高于收益 |
+| 消息三端点（`limit` + `after_id`/`before_id`） | 是「向上翻历史」的游标，不是页码；`page` 语义不成立 |
+| 23 个 Top-N | 规范本来就允许（见下条），只有 `limit` 是对的 |
 
 **规范**：
 
@@ -117,7 +130,8 @@ TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
 - **`page` 从 1 起**（`PageQuery = Annotated[int, Query(ge=1)]`，`marketdata/api/routes.py:27`），`offset` 从 0 起。
 - **`page_size` 默认 50、上限 200**（`backend/app/shared/kernel/pagination.py:15-16` `MAX_PAGE_SIZE=200` / `DEFAULT_PAGE_SIZE=50`）。超上限**不报错，静默 clamp**（`:22`）——这也是个静默行为，前端传 5000 只会拿到 200 条。
 - **`limit` 只用于「Top-N，不需要翻页」**（榜单、最近 N 条）。一旦有翻页需求，就是 `page`/`page_size`。
-- **`offset` 不再新增**。已有的 3 个保持，文档标注为历史遗留。
+- **`offset` 不再新增**。已有的 3 个保持，文档标注为历史遗留；竞技那 2 个已收 `page`/`page_size`，`offset` 只剩 `GET /events`。
+- **一个端点只认一套**。同时传 `page` 与 `limit`（或 `page_size` 与 `offset`）必须 `422`，别让一套静默生效——前端会以为自己传的那套在起作用。
 - 每个上限都写 `Query(ge=…, le=…)`，别在 handler 里 `min()`。
 
 ### 2.3 主体标识
@@ -759,7 +773,7 @@ agent 详情打开「自动执行」，**不要重试**。
 
 | 审计 | 不一致 | 位置 | 影响 | breaking | 绕开方式 |
 |---|---|---|---|---|---|
-| `A2` | 分页 3 套：`page/page_size` 24 个、`limit+offset` 3 个、只有 `limit` 28 个 | 见 §2.2 | 每个列表页单独想 | 是 | 新增一律 `page/page_size`；`offset` 不再新增 |
+| `A2` | 分页 4 套：`page/page_size` 31 个、`limit+offset` 3 个、只有 `limit` 23 个、消息游标 3 个（item 106 实测） | 见 §2.2 | 每个列表页单独想 | 是 | ✅ 已统一：竞技 2 个收 `page/page_size`、管理端扁平页补嵌套信封；`/events` 与消息游标按表列原因保持不动 |
 | `A3` | 事件检索用 `from`/`to`，审计/通知用 `since`/`until` | `shared/events/api/admin_events_routes.py:207-208` | 复制粘贴必错 | 是 | 按端点查 §2.4 |
 | `A4` | 按 agent 筛：事件用 `agent`，其余用 `agent_id` | `shared/events/api/admin_events_routes.py:204` | 静默失效 | 是 | 按端点查 |
 | `A5` | 房间列表用 `with=preview` 而非布尔 | `agent/api/rooms_routes.py:142-143` | 语义不清 | 是 | 按端点查 |

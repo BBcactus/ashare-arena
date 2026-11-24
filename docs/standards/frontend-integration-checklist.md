@@ -2,7 +2,7 @@
 title: 前端对接检查清单
 aliases: [Integration Checklist, 对接清单, 检查表]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-24
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [frontend/src/lib, docs/standards]
 ---
@@ -57,8 +57,8 @@ code_anchor: [frontend/src/lib, docs/standards]
 
 ## 交互
 - [ ] 「新建」按钮是 `新建<对象>` + `<Plus />`（不写 className）+ `size="sm"`，在右上角
-- [ ] 弹窗提交按钮是「创建」（新建）/「保存」（编辑）/「确认」（确认），不是「新建」
-- [ ] 每个 `size="icon"` 按钮都有 `aria-label` + `Tooltip`
+- [ ] 弹窗提交按钮是「创建」（新建）/「保存」（编辑）/「确认」（确认），不是「新建」（`npm run lint` 已自动查）
+- [ ] 每个 `size="icon"` 按钮都有 `aria-label` + `Tooltip`（`aria-label` 已自动查；`Tooltip` 仍靠人眼）
 - [ ] 危险操作（删除/熔断）是 `variant="destructive"` + `Dialog` 二次确认
 - [ ] 没有 `window.confirm`
 - [ ] 表单错误在输入框下方，带 `aria-invalid` + `aria-describedby`
@@ -117,8 +117,8 @@ grep -rn 'apiGet<\|apiPost<\|apiPatch<\|apiPut<\|apiDelete<' frontend/src/lib | 
 | 文档 frontmatter 与代码锚点 | `scripts/check_docs.py` | ✅ 已生效 |
 | Decimal 字段 TS 声明为 `string` | 类型对拍测试 | ⬜ 待实现 |
 | 前端不再新写 `date` | `grep -rn 'date=' frontend/src/lib` 为空 | ⬜ 待实现 |
-| 时间走 `time.ts` | ESLint `no-restricted-syntax` 禁 `slice(11` / `toLocale*` | ⬜ 待实现 |
-| 图标按钮有 `aria-label` | `eslint-plugin-jsx-a11y` | ⬜ 待实现 |
+| 时间走 `time.ts` | `frontend/scripts/lint-time-usage.mjs`（禁 `toLocale*` / 时间串切片，0 违规） | ✅ 已生效 |
+| 图标按钮有 `aria-label` | `frontend/scripts/lint-ui-standards.mjs`（46/46；`asChild` 也要写在 `<Button>` 上） | ✅ 已生效 |
 | 页面里不再新写 `Record<string,string>` 的 `*_LABEL` | `test_labels_inventory.py` 第 6 层 | ⬜ 待实现 |
 | 三件套齐全 | 代码评审清单（本页） | ✅ 现在就能用 |
 

@@ -100,6 +100,12 @@ jobs:
         working-directory: frontend
         run: npx tsc -b --noEmit
 
+      # 零依赖静态检查（Node 20 可跑）：时间出口 + 图标按钮 aria-label + 弹窗提交文案。
+      # 口径 docs/standards/time.md §4.2 / ui-components.md §6.3 §7；新增违规即退出码 1。
+      - name: 前端标准 lint
+        working-directory: frontend
+        run: npm run lint
+
       - name: 打包（vite）
         working-directory: frontend
         run: npm run build

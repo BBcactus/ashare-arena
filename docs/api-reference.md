@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-06
+updated: 2026-11-24
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -123,7 +123,7 @@ code_anchor: [backend/app]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/admin/notifications?recipient_user_id=&kind=&severity=&read=&channel=&since=&until=&page=&page_size=` | 全站检索，`id` 倒序扁平分页 `{items[], total, page, page_size, total_pages}`；`read` 是布尔（`true` 已读 / `false` 未读）；`items[]` 在用户侧字段上多 `recipient_user_id` + `recipient_username`（按 `user_account.id` 投影，查不到为 null） |
+| GET | `/admin/notifications?recipient_user_id=&kind=&severity=&read=&channel=&since=&until=&page=&page_size=` | 全站检索，`id` 倒序分页 `{items[], total, page, page_size, total_pages, pagination{...}}`（扁平字段保留，item 106 起追加嵌套 `pagination`/`truncated`/`page_note`）；`read` 是布尔（`true` 已读 / `false` 未读）；`items[]` 在用户侧字段上多 `recipient_user_id` + `recipient_username`（按 `user_account.id` 投影，查不到为 null） |
 | GET | `/admin/notifications/stats?since=&until=` | `{total, unread, by_kind: {...}, by_severity: {"0":…}, by_channel: {...}}`，同一套时间范围 |
 | POST | `/admin/notifications/test` | body `{recipient_user_id?, severity?}`；不传收件人 = 按管理员用户名反查 `user_account` 发给自己（查不到 422 `notification.recipient_unresolved`），`severity` 默认 2。写一条 `kind=test` 的站内信，返回 `{id, recipient_user_id, kind, severity, channel, title}`；落审计 `action=notification.test.send` |
 | GET | `/admin/notifications/channels` | `{channels:[{name, enabled, description, configured}]}`；现在只有 `inbox` 的 `enabled`/`configured` 为 true，`webhook`/`email`/`sms` 为 false（配置项不存在即 false） |
@@ -406,6 +406,8 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | POST | `/contests/{id}/cancel` | 开赛前取消报名：报名费原路退回、奖金池扣回、状态 `cancelled`（开赛后 409 `contest.already_started`） |
 | POST | `/contests/{id}/withdraw` | 开赛后主动退赛：状态 `withdrawn`、报名费不退（仅 running） |
 | GET | `/contests/{id}/leaderboard?limit=` | 排行榜 `{contest,items,count,updated_at,gaps}`（收益率降序、爆仓标记、前三奖金预览） |
+| GET | `/agent-records?page=&page_size=` | 战绩榜（前端 `/records`）：`fact` 里 `items[]` 每行 `rank/agent_id/agent_name/role/contests/wins/busts/win_rate/bust_rate/avg_return_pct/best_rank`，统一信封 `pagination`。`limit`/`offset` 是过渡兼容别名，**两套同时传 → 422 `pagination.mixed_params`** |
+| GET | `/agent-records/{agent_id}?page=&page_size=` | 单个 agent 的逐场明细（`contest_id` 倒序），同信封；`page_size` 默认 50、上限 200 |
 
 **建赛/改赛/状态流转/报名审批/取消赛/结算/报名名单全部在管理后台**（Cookie 会话 + `contest:contest:read|write`、`contest:settle:write`）：
 
@@ -448,7 +450,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/admin/events/subscriptions?event_type=&has_budget=&page=&page_size=` | 跨 agent 的订阅清单（`wake_policy` 只读），`event:stream:read`。返回扁平分页 `{items[], total, page, page_size, total_pages}`，`items[]` 每项 `{agent_id, agent_name, agent_status, on[], priority, budget, where, subscribed_to_event_type}`。**传 `event_type` 只返回确实会命中它的订阅**（走 `domain/matching.py` 的 `match_subscription`，通配 `market.*` 同样命中）；`subscribed_to_event_type` 传类型时是 `true`、没传是 `null`（三态，不给 `false`）。`has_budget=true` 只看配了注意力预算的。**没有 `wake_policy` 行的 agent 不出现**（这是订阅清单不是 agent 清单）；`agent` 行已不存在的给 `agent_name: null`。未注册的类型 → 400 `event.invalid_filter` |
+| GET | `/admin/events/subscriptions?event_type=&has_budget=&page=&page_size=` | 跨 agent 的订阅清单（`wake_policy` 只读），`event:stream:read`。返回分页 `{items[], total, page, page_size, total_pages, pagination{...}}`（扁平字段保留，item 106 起追加嵌套 `pagination`），`items[]` 每项 `{agent_id, agent_name, agent_status, on[], priority, budget, where, subscribed_to_event_type}`。**传 `event_type` 只返回确实会命中它的订阅**（走 `domain/matching.py` 的 `match_subscription`，通配 `market.*` 同样命中）；`subscribed_to_event_type` 传类型时是 `true`、没传是 `null`（三态，不给 `false`）。`has_budget=true` 只看配了注意力预算的。**没有 `wake_policy` 行的 agent 不出现**（这是订阅清单不是 agent 清单）；`agent` 行已不存在的给 `agent_name: null`。未注册的类型 → 400 `event.invalid_filter` |
 | GET | `/admin/events/subscriptions/{agent_id}` | 单个 agent 的订阅详情，`event:stream:read`。返回 `{agent_id, agent_name, agent_status, on[], priority, budget, where, matched_event_types[], recent_wakes[]}`：`matched_event_types` 把 `on` 里的通配展开成 `domain/catalog.py` 注册表里真实存在的类型；`recent_wakes` 是该 agent 最近 10 条 `wake_queue`（`id` 倒序）。没有 `wake_policy` 行 → 404 `subscription.not_found`（`detail: {agent_id}`） |
 
 ### 审计日志（shared/audit，只有管理后台能读）
@@ -457,7 +459,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/admin/audit` | 审计检索，`audit:log:read`。查询参数：`action`（精确）/ `actor_type`（`owner`\|`agent`\|`system`\|`admin`）/ `actor_id` / `subject_type` / `subject_id` / `trace_id` / `result`（`success`\|`rejected`\|`failed`）/ `since` / `until`（ISO 时间，缺时区按上海墙上时间换算 UTC）/ `page` / `page_size`（默认 50，上限 200）。枚举值非法 → 400 `audit.invalid_filter` |
+| GET | `/admin/audit` | 审计检索，`audit:log:read`。查询参数：`action`（精确）/ `actor_type`（`owner`\|`agent`\|`system`\|`admin`）/ `actor_id` / `subject_type` / `subject_id` / `trace_id` / `result`（`success`\|`rejected`\|`failed`）/ `since` / `until`（ISO 时间，缺时区按上海墙上时间换算 UTC）/ `page` / `page_size`（默认 50，上限 200）。枚举值非法 → 400 `audit.invalid_filter`。返回 `{items[], total, page, page_size, total_pages, pagination{...}}`——扁平字段保留，item 106 起追加嵌套信封（与其它列表同一份口径） |
 | GET | `/admin/audit/trace/{trace_id}` | 一条业务链路的全貌，`audit:log:read`。返回 `{trace_id, audit[], events[], summary}`：两段各按 `id` 升序；`summary` = `{audit_count, event_count, actions[], first_at, last_at, duration_ms, truncated}`（审计上限 500、事件上限 200，超了 `truncated=true`）。`audit` 为空 → 404 `audit.trace_not_found`；`events` 为空是正常情况（200，`event_count=0`） |
 | GET | `/admin/audit/export` | 导出，`audit:log:export`。`format=csv`（默认）\|`jsonl` + 与检索相同的过滤参数（`page`/`page_size` 不生效）。同步流式返回文件：CSV 带 UTF-8 BOM、12 列（含 `client_ip`/`user_agent`，`detail` 为 JSON 字符串）、**表头与枚举列全中文**（`操作者类型`/`动作`/`对象类型`/`结果` 走 `shared/audit/actions.py` 的映射）、以 `=` `+` `-` `@` 开头的单元格前缀 `'` 防公式注入；JSONL 一行一个对象且**保持原始 code**（机器读，不翻译）。硬上限 50 000 行，超了 400 `audit.export_too_large`（`detail: {matched, limit}`） |
 | GET | `/admin/agents/{id}/audit` | 单个 agent 的审计流水（`subject_type='agent'`），返回 `{items,count,pagination}` |

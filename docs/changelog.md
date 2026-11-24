@@ -2091,6 +2091,20 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 迁移 `20261225_contest_prompt`：`contest` 加两列（均可空），单头；`alembic upgrade 20261224_sector_flow_recon:20261225_contest_prompt --sql` 能出 `ALTER TABLE contest ADD COLUMN ...`。**未对真库 upgrade**。
 - 测试（`backend/tests/test_competition.py` 新增 4 条，Fake 补 dedupe + 订阅记录）：创建后版本/全文绑定且详情可读、列表不带全文；开赛两名参赛者各一条且字段齐、账户对、提示词与本场快照一致、订阅已补；重复触发 `created=0` 不新增；开赛后报名补发且老参赛者不重复；老赛事首次开赛补绑。
 - 门禁：pytest 全绿（见末行原文）、ruff 通过、`check_docs.py` 0/0、alembic 单头与离线 SQL 通过。
+
+### ✅ 已落地：前端标准统一（分页 / 弹窗文案 / 图标按钮 aria-label / 时间 lint 清零）（item 106，2026-11-24）
+
+- 为什么做：`docs/consistency-audit-2026-11-23.md` 里 24 条 breaking 拆片后留下的一类「不是 bug 但不统一」的账——四套分页参数、弹窗提交按钮四种说法、图标按钮靠自觉加 `aria-label`、时间出口 lint 报 11 条 warn 却一直没人清。这类账不修不会坏，但每加一个页面就多一份抄错的机会，所以按切片一次性收口，并且把能机器查的部分接进 CI。
+- **数字先说清（审计写的 vs 实测）**：分页 审计 55 个端点 / 3 套 → 实测 **60 个 / 4 套**（`page`31、`limit+offset`3、只有`limit`23、消息游标3）；弹窗提交文案 审计 20 处 4 种 → 实测 4 种、**违规只剩 1 处**（`AdminAccountsPage` 新建弹窗写「新建」）；图标按钮 审计「42 个缺 9 个」→ 实测 **46 个、真实缺失 0 个**（审计的正则被 `onClick={() => …}` 的 `>` 截断，属假阳性，5 处是 `asChild` 把标签挂在子 `<Link>` 上）；时间 lint 审计 11 条 → 实测 **11 条**。
+- **分页（`f053e38`）**：`backend/app/shared/kernel/pagination.py` 新增 `resolve_page_window(page, page_size, limit, offset)`，把规范参数与历史参数收敛成 `(page, page_size, offset)`；**两套同时传直接 422 `pagination.mixed_params`**，不让一套静默胜出（fastapi 静默忽略是这类 bug 的老家）。竞技 `/agent-records` 与 `/agent-records/{agent_id}` 收 `page/page_size`，`limit/offset` 留作过渡别名，fact 补统一信封。5 个管理端列表（事件检索 / 死信 / 订阅 / 审计 / 通知）原来返回**扁平页**，现在扁平字段原样保留、**追加** `pagination`/`truncated`/`page_note`——信封只有一份，老读法不断。前端战绩榜改发 `page/page_size`，`total` 读后端给的信封，不再自己按 offset 推算（顺手修掉一处编译不过的 `total` 引用）。
+- **不统一的三类（写进 `docs/standards/api-contract.md` §2.2 例外表）**：`GET /events`（agent 通道 + listener 的 SSE 依赖 `{events,count}` 形状）、消息三端点（`after_id`/`before_id` 是游标不是页码）、23 个 Top-N（规范本来就只允许 `limit`）。改这三类的收益是「整齐」，代价是动 agent 运行时，不划算。
+- **文案与 aria-label（`a376afd`）**：`AdminAccountsPage` 新建弹窗提交按钮「新建」→「创建」（补 pending「创建中…」），四种说法收口为新建→创建 / 编辑→保存 / 确认类→确认。5 个返回按钮的 `aria-label` 从 `asChild` 的子 `<Link>` 上移到 `<Button>` 本体（Slot 透传，渲染不变），从此 46/46 都能静态校验。
+- **时间 lint（`9cc6b59`）**：`frontend/scripts/lint-time-usage.mjs` 的 11 条 warn 全部清零——`activity-panel` / `message-bubble` / `market-clock` / `limit-up-board` / `stock-detail` / `ArenaPage` / `LimitUpPage` / `NewsPage` 改走 `time.ts`；`conversation-types` 的「今天/昨天」改为按北京时间日界判（比较 `YYYY-MM-DD`，不再用本地 `getDate()`），因为该模块被 `node --test` 直接跑（没有 vite 别名），导入必须写成相对路径 `./time.ts`。脚本本身删掉 `ERROR_FILES`/warn 这一档，**任何违规都退出码 1**——「先记 warn 以后再说」正是这 11 条躺了一个月的原因（已用探针文件验证退出码）。
+- **CI 方案（结论）**：能做的做了——新增 `frontend/scripts/lint-ui-standards.mjs`（零依赖，120 行），查两条：`<Button size="icon">` 必须有 `aria-label`（`asChild` 也必须写在 `<Button>` 上）、`<DialogFooter>` 里不许出现「新建/添加/新增」；`npm run lint` 串起时间与 UI 两个脚本，`.github/workflows/ci.yml` 的 frontend job 加一步「前端标准 lint」（Node 20 可跑）。**没有新增任何 npm 依赖**：本仓库不装 eslint，为两条结构检查引入 `eslint` + `eslint-plugin-jsx-a11y` 不划算；`npm test` 仍没进 CI——它要 Node ≥22.18 的类型剥离，而 CI 钉在 Node 20，要么升 Node 要么等，属另一件事。
+- **没做的两件**：①审计 §3.3 的 `<Plus />` 去 `className`（5 处，图标尺寸/间距要上眼验，先定「尺寸谁说了算」再上规则）；②`EmptyState` / `window.confirm` / 空态句号三条扫描规则（同样是零依赖脚本能做的，缺的是先修存量）。
+- 测试：`backend/tests/test_pagination.py` 新增 3 条覆盖 `resolve_page_window`（规范参数 / 历史参数 / 混传 422）。
+- 门禁（本 worktree，末行原文）：pytest → `2364 passed, 1 skipped, 15 warnings in 37.81s`（基线 2361 + 3 条新增）；ruff → `All checks passed!`；check_docs → `0 error(s), 0 warning(s)`；`npm run build` → `✓ built in 8.33s`；`npm test` → `tests 60 / pass 60 / fail 0`；`npm run lint` → 时间 0 处违规 + UI 46 个图标按钮 0 处违规。
+- 契约变更（要 review 的只有这一条）：管理端 5 个列表的响应**多了** `pagination`/`truncated`/`page_note` 三个键，扁平字段一个没少；`tests/test_admin_audit_read.py` 的原断言「集合恰好等于扁平 5 键」随之改成「扁平 5 键仍在 + `pagination` 值正确」。竞技 `/agent-records` 的 `limit`/`offset` 仍在，只是也让收 `page`/`page_size`。
 ### ✅ 已落地：换手率落库（`securities.float_shares` + 排行读库 + 板块成分换手率）（item 172，2026-11-24）
 
 - 为什么做：`/market/ranking` 是 DB-first 改造里**唯一还在整表打上游**的行情接口（roadmap #10/#11 记的缺口），卡点不是日线——`kline_daily` 当日截面已经有 5575-5576 只（roadmap #9 的顾虑 11-24 复测已不成立）——而是 `securities` 没有流通股本，换手率的分母算不出来。本片补上这一列，把读路径切到库。

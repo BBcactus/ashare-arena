@@ -2,7 +2,7 @@
 title: 时间与时区规范
 aliases: [Time Standards, 时间规范, 时区]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-24
 tags: [doc/reference, domain/shared, domain/time, doc/standards]
 code_anchor: [backend/app/shared/kernel/time.py, frontend/src/lib/time.ts, frontend/src/lib/format.ts]
 ---
@@ -202,10 +202,10 @@ def to_beijing_iso(dt: datetime | None) -> str | None:
 
 | 规范 | 现状 | 应该写成什么 |
 |---|---|---|
-| 前端不出现 `toLocale*` 渲染时间 | ⚠️ `npm run lint`（`frontend/scripts/lint-time-usage.mjs`）报 11 处 warn，见 §4.3；`AdminContestsPage.tsx` 已修 | 后续切片把这 11 处迁到 `time.ts`，然后 warn 升 error |
+| 前端不出现 `toLocale*` 渲染时间 | ✅ `npm run lint`（`frontend/scripts/lint-time-usage.mjs`）0 违规；item 106 把 §4.3 的 11 处迁到 `time.ts` 后，脚本删掉了 `ERROR_FILES`/warn 这一档，现在任何违规都退出码 1（CI 也跑） | 保持；新增时间显示一律走 `time.ts` |
 | 前端不出现 `iso.slice(11` / `toISOString().slice(0,10)` | ✅ 同上脚本强制（现存 0；`AdminContestsPage.tsx:158` 的 UTC 切片已改 `beijingToday()`） | 保持 |
 | 后端所有 datetime 出口带 `+08:00` | ✅ `backend/tests/test_data_quality_fixes.py`（33 条）+ 新增 `backend/tests/test_serialization_contract.py`（5 条，走 ASGITransport 断言整包时间以 `+08:00` 结尾） | 新增 domain 时同步加断言 |
 | `trade_date` 不带时间 | ✅ 靠 `Date` 列类型 | 保持 |
 | 时区常量只有一处 | ⬜ 现存 5 处 `"Asia/Shanghai"` 字面量 | 抽 `todayInBeijing()` / `formatClock()` 进 `time.ts`，扫描脚本断言字面量只出现 1 次 |
 
-**现有门闸**：后端两条（`test_data_quality_fixes.py` 盯时刻串格式、`test_serialization_contract.py` 盯端点出口）；前端一条（`scripts/lint-time-usage.mjs`，零依赖——本仓库没有 eslint 依赖/配置，装它等于新增依赖，所以用 Node 脚本实现同一规则）。`toLocale*` 的 11 处仍在，属已知缺口，不是无门闸。
+**现有门闸**：后端两条（`test_data_quality_fixes.py` 盯时刻串格式、`test_serialization_contract.py` 盯端点出口）；前端一条（`scripts/lint-time-usage.mjs`，零依赖——本仓库没有 eslint 依赖/配置，装它等于新增依赖，所以用 Node 脚本实现同一规则）。item 106 之后 `toLocale*` 与时间串切片都是 0 违规，脚本对**任何**违规退出码 1，CI 的 `npm run lint` 会拦。

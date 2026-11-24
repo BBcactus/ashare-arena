@@ -2,7 +2,7 @@
 title: 组件与交互规范
 aliases: [UI Components, 组件规范, 交互规范]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-24
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [frontend/src/components/ui, frontend/src/components/market/data-state.tsx, frontend/src/pages]
 ---
@@ -253,7 +253,8 @@ if (!query.data?.items.length) return <EmptyState message="还没有<对象>" />
 | 确认 | **确认** |
 | ❌ 禁止 | 「新建」（与触发按钮重复，且语义错——它是提交不是打开） |
 
-**迁移**：`pages/admin/AdminAccountsPage.tsx:392` 的「新建」→「创建」。
+**迁移**：✅ item 106 已完成——`pages/admin/AdminAccountsPage.tsx` 的「新建」→「创建」（补齐 pending 态「创建中…」）。
+item 106 复核时 DialogFooter 已长到 20+ 处，新增的都是「创建 / 保存 / 确认」，口径没再漂。
 
 ## 7. 图标按钮（`size="icon"`）
 
@@ -277,28 +278,22 @@ if (!query.data?.items.length) return <EmptyState message="还没有<对象>" />
 | `components/market/stock-detail.tsx` | 2 |
 | 其余 9 个文件各 1（`AccountDetailPage` / `AccountsPage` / `AgentDetailPage` / `CapitalPage` / `chat/dm-view` / `layout/notification-bell` / `notification/notification-row` / `portfolio/order-panel` / `watchlist/watch-table`） | 9 |
 
-**无障碍覆盖**：
+**无障碍覆盖**（item 106 复测：46 个 `<Button size="icon">`）：
 
 | 状态 | 数量 | 占比 |
 |---|---|---|
-| 有 `aria-label` | **33** | 79% |
-| **缺 `aria-label`** | **9** | **21%** |
-| 有 `Tooltip` 包裹 | **8** | 19% |
-| 有 `aria-label` 但**无** `Tooltip` | 25 | 60% |
+| 有 `aria-label`（写在 `<Button>` 本体） | **46** | 100% |
+| 有 `Tooltip` 包裹 | 8 | 17% |
 
-**缺 `aria-label` 的 9 处**（必须修；行号按合并 `967a6fc` 后的当前代码）：
+**上面那张「缺 9 处」的表是假阳性，已作废。** 根因：审计用 `/<Button[^>]*>/` 抓开标签，
+属性里有 `onClick={() => …}` 时正则会在 `=>` 的 `>` 处提前截断，于是后面明明写着的
+`aria-label` 落在截断之外，被判成缺失。真正的情况是：41 处标签本来就在按钮上，
+另外 5 处（`AccountDetailPage` / `AccountsPage` / `AgentDetailPage` / `AgentsPage` /
+`CapitalPage` 的返回按钮）写在 `asChild` 的子 `<Link>` 上——运行时有效，静态查不到。
+item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），现在 46/46 都能机器校验。
 
-```
-frontend/src/pages/AccountDetailPage.tsx:122
-frontend/src/pages/AccountsPage.tsx:32
-frontend/src/pages/AgentDetailPage.tsx:109
-frontend/src/pages/AgentsPage.tsx:222
-frontend/src/pages/CapitalPage.tsx:162
-frontend/src/pages/NewsPage.tsx:367
-frontend/src/pages/NewsPage.tsx:417
-frontend/src/pages/NewsPage.tsx:434
-frontend/src/pages/admin/AdminAgentsPage.tsx:1185
-```
+教训：**审计脚本的正则要按 JSX 实际语法写**（花括号嵌套 + 引号），别用 `[^>]*`；
+否则统计出的「违规数」本身不可信，修起来是白工。
 
 ### 7.2 规范
 
@@ -321,7 +316,9 @@ frontend/src/pages/admin/AdminAgentsPage.tsx:1185
 | 行内表格操作用 `variant="ghost"` | 有底会太吵 |
 | 图标**不写** `className` 控制尺寸 | 基类 `[&_svg]:size-4` 已给 |
 
-**本规范由什么保证**：⬜ 待实现——ESLint 自定义规则：`<Button size="icon">` 缺 `aria-label` 报错。目前 21% 违反率，说明现在是纯靠自觉。
+**本规范由什么保证**：✅ `frontend/scripts/lint-ui-standards.mjs`（零依赖，`npm run lint` 与 CI 都跑）：
+`<Button size="icon">` 缺 `aria-label` 直接报错并退出码 1；`asChild` 时也要求写在 `<Button>` 上，
+写在子节点算违规（宁可静态查不到就等于没有）。
 
 ## 8. 表单校验提示
 
@@ -361,14 +358,21 @@ frontend/src/pages/admin/AdminAgentsPage.tsx:1185
 
 ## 10. 本规范由什么保证
 
+**能机器查的只有两条，但这两条已经真的在 CI 里跑**（`npm run lint` → `frontend/scripts/lint-ui-standards.mjs`，
+零依赖、不需要 eslint；item 106 落地）。为什么不用 ESLint：本仓库没有 eslint 依赖与配置，
+装 `eslint` + `eslint-plugin-jsx-a11y` 是新增前端依赖，得先过「要新增依赖先问」这一关；
+对这两条结构检查，一个 120 行的 Node 脚本扫描到的范围和插件一样，还不用维护 ignore 清单。
+
 | 规范 | 现状 | 应该写成什么 |
 |---|---|---|
 | 「新建」按钮有 `<Plus />` 且不写 className | ⬜ 5 处缺失、3 种写法 | ESLint：`<Button>` 子元素含「新建」时必须含 `<Plus />`；`<Plus className=...>` 报错 |
-| 弹窗提交文案 ∈ {创建, 保存, 确认} | ⬜ 1 处「新建」 | 同上 |
-| 图标按钮必须有 `aria-label` | ⬜ 9 处缺失 | `eslint-plugin-jsx-a11y` 的 `control-has-associated-label` |
+| 弹窗提交文案 ∈ {创建, 保存, 确认} | ✅ 0 违规（`lint-ui-standards.mjs` 扫 DialogFooter） | 同上 |
+| 图标按钮必须有 `aria-label` | ✅ 0 违规（46/46，`lint-ui-standards.mjs`） | 自写脚本代替 `eslint-plugin-jsx-a11y`（本仓库不装 eslint，见下） |
 | 空态用 `EmptyState` | ⬜ 28 处自写 | 扫描脚本：`pages/**` 里出现 `py-10 text-center text-sm text-muted-foreground` 就报错 |
 | 禁 `window.confirm` | ⬜ 1 处 | ESLint `no-alert` |
 | 空态文案不带句号 | ⬜ 1 处 | 扫描脚本 |
 | 三件套齐全 | ⬜ | 代码评审清单（[frontend-integration-checklist](frontend-integration-checklist.md)） |
 
-⬜ 的由后续切片实现。
+⬜ 的由后续切片实现。「空态用 `EmptyState`」「禁 `window.confirm`」「空态文案不带句号」三条同样是
+结构检查，可以直接加进 `lint-ui-standards.mjs`（不需要新依赖）；`<Plus />` 那条要先定「图标尺寸谁说了算」，
+现在 5 处各写各的 `className`，定完再上规则。
