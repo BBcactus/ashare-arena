@@ -86,6 +86,7 @@ from app.marketdata.infrastructure.db_snapshot import (
 )
 from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.listing import ListingAwareQuotePort, ListingIndexResolver
 from app.marketdata.infrastructure.sector_flow_local import LocalSectorFlowAdapter
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.marketdata.infrastructure.transport import build_client
@@ -284,8 +285,17 @@ class MarketDataContainer:
         # 只给「读接口」用，不要交给 Sync*（见上）。
         self.db_snapshot = DbSnapshotAdapter(session_scope)
         self.snapshot_port = LockedFirstSnapshot(self.db_snapshot, self.source_snapshot_port)
-        self.quote_port = LockedFirstQuote(
-            DbQuoteAdapter(session_scope), self.source_quote_port
+        # 上市初期无涨跌幅（item 190）：上市日三级兜底（securities → kline 首日 → 东财 F10），
+        # 拿不到就当「有涨跌幅」。包在 quote_port 这一层，agent 工具 / 监控评估 /
+        # 交易适配器一次覆盖；拿不到上市日时重算结果与原来一致，普通股票行为不变。
+        self.listing = ListingIndexResolver(
+            market_repo_scope,
+            self.calendar,
+            source=getattr(self, "eastmoney", None),
+        )
+        self.quote_port = ListingAwareQuotePort(
+            LockedFirstQuote(DbQuoteAdapter(session_scope), self.source_quote_port),
+            self.listing,
         )
         self.kline_port = LockedFirstKline(
             DbKlineAdapter(session_scope),
@@ -375,7 +385,7 @@ class MarketDataContainer:
         self.get_news = GetNews(market_repo_scope)
         self.get_news_stats = GetNewsStats(market_repo_scope)
         self.get_auction = GetAuction(market_repo_scope)
-        self.get_auction_board = GetAuctionBoard(market_repo_scope)
+        self.get_auction_board = GetAuctionBoard(market_repo_scope, self.listing)
         self.search_market = SearchMarket(market_repo_scope, self.quote_port)
         self.resolve_code = ResolveCode(market_repo_scope, self.quote_port)
         self.get_index_snapshot = GetIndexSnapshot(self.kline_port, market_repo_scope)

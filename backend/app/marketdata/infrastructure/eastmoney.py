@@ -63,7 +63,7 @@ from app.shared.kernel.time import (
     snapshot_as_of,
     to_cn,
 )
-from app.shared.kernel.trading_rules import limit_prices, normalize_code
+from app.shared.kernel.trading_rules import exchange_of, limit_prices, normalize_code
 from app.shared.net import edge
 
 logger = logging.getLogger(__name__)
@@ -383,6 +383,32 @@ class EastmoneyAdapter:
         if not diff:
             raise DataUnavailable(f"个股详情无数据: {c}")
         return parse_stock_extras(diff[0])
+
+    async def get_listing_date(self, code: str) -> date | None:
+        """上市日（东财 F10 `CompanySurvey` 的 `LISTING_DATE`）。
+
+        只在上游缺口的最后一道兜底用：`push2 stock/get` 的 f26 实测根本不返回上市日
+        （请求了也不在 data 里），而 F10 这个端点对沪深北、新股老股都稳定返回，
+        已与 `securities.listed_date` / 日线首日逐只对拍（600000 / 300750 / 001381 /
+        920067 / 688827 全部一致）。返回 `None` 表示源里没有这个字段，不猜。
+        """
+        c = normalize_code(code)
+        payload = await self._get_json(
+            "https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax",
+            {"code": f"{exchange_of(c)}{c}"},
+            endpoint="CompanySurvey",
+        )
+        rows = (payload or {}).get("fxxg") or []
+        if not rows:
+            return None
+        raw = str(rows[0].get("LISTING_DATE") or "").strip()
+        if len(raw) < 10:
+            return None
+        try:
+            return date.fromisoformat(raw[:10])
+        except ValueError:
+            logger.warning("东财 F10 上市日无法解析 code=%s raw=%r", c, raw)
+            return None
 
     async def get_stock_flows(self, codes: list[str]) -> dict[str, StockFlowRow]:
         """批量个股资金流（ulist 一次最多 100 只，f62/f184 等字段）。"""

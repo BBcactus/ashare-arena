@@ -17,6 +17,7 @@ import pytest
 
 from app.shared.infra.calendar import NoTradingDayError, TradingCalendar
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.trading_rules import ListingPosition
 from app.strategy.application.backtest import (
     MarketReplay,
     ReplayData,
@@ -394,3 +395,27 @@ def test_replay_skips_window_tail() -> None:
     assert report.count == 0
     assert report.skips == {"窗口末端无 T+1/T+2 交易日，无法结算": 1}
     assert report.daily_returns == ()
+
+
+def test_breakout_keeps_no_limit_listing_day_close() -> None:
+    """上市第 1 个交易日无涨跌幅：收盘 11.00 不是涨停价，不能被涨停过滤挡掉。"""
+    bars = _series(code="001381", close=Decimal("11.00"), volume=FLAT_VOLUME * 3)
+    listing = {"001381": ListingPosition(1, bars[-1].trade_date)}
+    snapshot = MarketSnapshot(
+        trade_date=bars[-1].trade_date,
+        bars={"001381": bars},
+        universe={"001381": "某主板新股"},
+        listing=listing,
+    )
+    assert [intent.code for intent in Ma20VolumeBreakout().select(snapshot)] == ["001381"]
+
+
+def test_breakout_still_skips_limit_up_without_listing_info() -> None:
+    """回归：没有上市信息时，收盘涨停仍然被过滤（与改动前一致）。"""
+    bars = _series(code="001381", close=Decimal("11.00"), volume=FLAT_VOLUME * 3)
+    snapshot = MarketSnapshot(
+        trade_date=bars[-1].trade_date,
+        bars={"001381": bars},
+        universe={"001381": "某主板新股"},
+    )
+    assert Ma20VolumeBreakout().select(snapshot) == ()

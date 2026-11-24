@@ -14,11 +14,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.marketdata.infrastructure.models import (
@@ -30,7 +30,7 @@ from app.marketdata.infrastructure.models import (
     ZtPool,
 )
 from app.shared.infra.calendar import NoTradingDayError, TradingCalendar
-from app.shared.kernel.trading_rules import limit_prices
+from app.shared.kernel.trading_rules import ListingPosition, limit_prices
 from app.strategy.domain.backtest import (
     BacktestReport,
     Bar,
@@ -64,6 +64,8 @@ class ReplayData:
     snapshots: Mapping[date, MarketSnapshot]
     #: 执行价：日期 → {代码: 开盘价}。**只给执行层用**，不进快照。
     opens: Mapping[date, Mapping[str, Decimal]]
+    #: 上市日：执行层用它算 T+1 的上市位置（上市初期无涨跌幅时没有一字板）。
+    listed_dates: Mapping[str, date | None] = field(default_factory=dict)
 
 
 class MarketReplay:
@@ -117,10 +119,23 @@ class MarketReplay:
 
         series_by_code = await self._load_bars(window_start, window_end)
         universe = await self._load_names()
+        listed_dates = await self._load_listed_dates()
         pool_by_date = await self._load_zt_pool(ordered)
         emotion_by_date = await self._load_emotion(ordered)
         sectors_by_date = await self._load_sectors(ordered)
         opens = await self._load_opens(self._execution_dates(calendar, ordered))
+
+        # 上市位置只在「上市头几个交易日」用得上：按日预算，超过窗口的不放进快照。
+        listing_by_date: dict[date, dict[str, ListingPosition]] = {}
+        for trade_date in ordered:
+            items: dict[str, ListingPosition] = {}
+            for code, listed in listed_dates.items():
+                if listed is None:
+                    continue
+                index = calendar.trade_index_since(listed, trade_date)
+                if index is not None and index <= 5:
+                    items[code] = ListingPosition(trade_index=index, listed_date=listed)
+            listing_by_date[trade_date] = items
 
         snapshots: dict[date, MarketSnapshot] = {}
         cursor: dict[str, int] = defaultdict(int)
@@ -160,9 +175,33 @@ class MarketReplay:
                 emotion=emotion,
                 sectors=sectors_by_date.get(trade_date, ()),
                 unreliable_volume=frozenset(unreliable),
+                listing=listing_by_date[trade_date],
                 gaps=tuple(gaps),
             )
-        return ReplayData(calendar=calendar, snapshots=snapshots, opens=opens)
+        return ReplayData(
+            calendar=calendar,
+            snapshots=snapshots,
+            opens=opens,
+            listed_dates=listed_dates,
+        )
+
+    async def _load_listed_dates(self) -> dict[str, date | None]:
+        """上市日：`securities.listed_date` 优先；为空（新股主数据未导入）用日线首日兜底。
+
+        两条都拿不到的代码保持 `None`——回测里按「有涨跌幅」处理，不把未知当首日。
+        """
+        rows = (await self._session.execute(select(Security.code, Security.listed_date))).all()
+        listed: dict[str, date | None] = {code: value for code, value in rows}
+        missing = [code for code, value in listed.items() if value is None]
+        if missing:
+            first = await self._session.execute(
+                select(KlineDaily.code, func.min(KlineDaily.trade_date))
+                .where(KlineDaily.code.in_(missing))
+                .group_by(KlineDaily.code)
+            )
+            for code, first_date in first.all():
+                listed[code] = first_date
+        return listed
 
     async def _load_names(self) -> dict[str, str]:
         rows = (await self._session.execute(select(Security.code, Security.name))).all()
@@ -364,6 +403,15 @@ def _benchmark(
     return sum(returns) / len(returns) if returns else None
 
 
+def _position(data: ReplayData, code: str, trade_date: date) -> ListingPosition:
+    """执行日用到的上市位置（T+1 与 T 的上市序号可能跨过窗口边界，必须按执行日算）。"""
+    listed = data.listed_dates.get(code)
+    if listed is None:
+        return ListingPosition()
+    index = data.calendar.trade_index_since(listed, trade_date)
+    return ListingPosition(trade_index=index, listed_date=listed)
+
+
 def _execute(
     *,
     snapshot: MarketSnapshot,
@@ -374,6 +422,7 @@ def _execute(
     exit_price: Decimal | None,
     notional: Decimal,
     skips: dict[str, int],
+    position: ListingPosition,
 ) -> Trade | None:
     """T+1 开盘买 → T+2 开盘卖；买不进的（停牌 / 一字板）记进 `skips` 而不是丢掉。"""
     if entry_price is None or exit_price is None:
@@ -386,8 +435,15 @@ def _execute(
     if bar is None:  # 理论上不可能：策略只对当日有 bar 的票出信号
         skips["当日无行情"] = skips.get("当日无行情", 0) + 1
         return None
-    limit_up, _ = limit_prices(bar.close, intent.code, snapshot.name(intent.code))
-    if entry_price >= limit_up:
+    limit_up = limit_prices(
+        bar.close,
+        intent.code,
+        snapshot.name(intent.code),
+        listing_trade_index=position.trade_index,
+        listed_date=position.listed_date,
+    ).up
+    # 上市初期无涨跌幅：没有涨停价，也就不存在「一字板买不进」
+    if limit_up is not None and entry_price >= limit_up:
         # 一字板：开盘即涨停，买不进去。这不是费用问题，是没有卖盘。
         key = "T+1 一字涨停（买不进）"
         skips[key] = skips.get(key, 0) + 1
@@ -444,6 +500,7 @@ def replay_strategy(
                 exit_price=opens_exit.get(intent.code),
                 notional=notional,
                 skips=skips,
+                position=_position(data, intent.code, entry_date),
             )
             if trade is not None:
                 trades.append(trade)

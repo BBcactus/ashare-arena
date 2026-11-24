@@ -11,6 +11,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import date as date_type
 from datetime import datetime, time, timedelta
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.pagination import (
@@ -22,7 +23,14 @@ from app.shared.kernel.pagination import (
 from app.shared.kernel.pinyin import pinyin_of
 from app.shared.kernel.result import ToolResult, jsonable
 from app.shared.kernel.time import combine_cn, now_utc
-from app.shared.kernel.trading_rules import limit_prices, normalize_code
+from app.shared.kernel.trading_rules import (
+    ListingPosition,
+    limit_prices,
+    normalize_code,
+)
+
+if TYPE_CHECKING:
+    from app.marketdata.domain.ports import ListingIndexPort
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
 
@@ -459,8 +467,9 @@ def _num(value: object) -> float:
 class GetAuctionBoard:
     """集合竞价全表 + 强弱分布（读本地库，昨收缺失时用前一根日线回填）。"""
 
-    def __init__(self, repo_scope: RepoScope) -> None:
+    def __init__(self, repo_scope: RepoScope, listing: ListingIndexPort | None = None) -> None:
         self._repo_scope = repo_scope
+        self._listing = listing
 
     async def execute(
         self,
@@ -481,6 +490,16 @@ class GetAuctionBoard:
         if not rows:
             return ToolResult.missing("auction.empty", as_of=now_utc())
 
+        # 上市初期无涨跌幅：按当日上市位置重算，库里存的 limit_up 是采集时按板块比例
+        # 算的（不知道上市日），历史行也要在读取时纠正。
+        positions = (
+            await self._listing.positions(
+                [row["code"] for row in rows], raw["trade_date"]
+            )
+            if self._listing is not None and raw.get("trade_date") is not None
+            else {}
+        )
+
         counts = {"up5": 0, "up3": 0, "up0": 0, "flat": 0, "down0": 0, "down3": 0, "down5": 0}
         pcts: list[float] = []
         total_amount = Decimal(0)
@@ -494,7 +513,21 @@ class GetAuctionBoard:
             if change_pct is None and price and prev_close:
                 change_pct = (Decimal(price) / Decimal(prev_close) - 1).quantize(Decimal("0.0001"))
             limit_up = row.get("limit_up")
-            if limit_up is None and prev_close:
+            if self._listing is not None:
+                position = positions.get(normalize_code(row["code"]), ListingPosition())
+                limits = (
+                    limit_prices(
+                        Decimal(prev_close),
+                        row["code"],
+                        row.get("name"),
+                        listing_trade_index=position.trade_index,
+                        listed_date=position.listed_date,
+                    )
+                    if prev_close
+                    else None
+                )
+                limit_up = limits.up if limits is not None else None
+            elif limit_up is None and prev_close:
                 limit_up = limit_prices(Decimal(prev_close), row["code"], row.get("name"))[0]
             is_limit = bool(price and limit_up and Decimal(price) >= Decimal(limit_up))
             amount = row.get("auction_amount")

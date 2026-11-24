@@ -362,8 +362,9 @@ class QuoteView:
     name: str
     price: Decimal
     prev_close: Decimal
-    limit_up: Decimal
-    limit_down: Decimal
+    # 上市初期无涨跌幅（北交所首日 / 科创创业与主板注册制新股前 5 个交易日）时为 None
+    limit_up: Decimal | None
+    limit_down: Decimal | None
     as_of: datetime
     ingested_at: datetime
     trade_date: date

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import date
 from decimal import Decimal
 
 from app.marketdata.application.board_history import GetAuctionBoard
+from app.shared.kernel.trading_rules import ListingPosition
 
 
 class _Repo:
@@ -92,3 +94,42 @@ def test_keyword_matches_initials_and_pinyin():
     assert [row["code"] for row in by_initials.fact["rows"]] == ["002519"]
     by_pinyin = asyncio.run(GetAuctionBoard(_scope(repo)).execute(limit=100, q="pufa"))
     assert [row["code"] for row in by_pinyin.fact["rows"]] == ["600000"]
+
+
+# ---------------------------------------------------------------- 上市初期无涨跌幅（item 190）
+
+
+class _Listing:
+    def __init__(self, positions_by_code: dict[str, object], day=None) -> None:
+        self._positions = positions_by_code
+        self.day = day
+
+    async def positions(self, codes, trade_date):
+        self.day = trade_date
+        return self._positions
+
+    async def position(self, code, trade_date):
+        return self._positions.get(code, ListingPosition())
+
+
+def test_listing_day_has_no_limit_up():
+    """920067 上市首日竞价 +66%：无涨跌幅 → limit_up 为空、不算涨停。"""
+    repo = _Repo([_row("920067", "39.10", "23.52", "1000", name="某北交所新股")])
+    listing = _Listing({"920067": ListingPosition(1, date(2026, 11, 23))})
+    fact = asyncio.run(
+        GetAuctionBoard(_scope(repo), listing).execute(trade_date=date(2026, 11, 23))
+    ).fact
+    assert fact is not None
+    assert fact["rows"][0]["limit_up"] is None
+    assert fact["rows"][0]["is_limit"] is False
+    assert fact["summary"]["limit_count"] == 0
+
+
+def test_listing_unknown_keeps_board_pct():
+    """回归：解析不到上市日时，普通股票涨停价与 is_limit 一字未变。"""
+    repo = _Repo([_row("600000", "11.00", "10.00", "1000")])
+    listing = _Listing({})  # 空映射 = 未知
+    fact = asyncio.run(GetAuctionBoard(_scope(repo), listing).execute()).fact
+    assert fact is not None
+    assert Decimal(fact["rows"][0]["limit_up"]) == Decimal("11.00")
+    assert fact["rows"][0]["is_limit"] is True

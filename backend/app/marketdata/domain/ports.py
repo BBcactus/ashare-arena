@@ -36,6 +36,7 @@ from app.marketdata.domain.models import (
 )
 from app.marketdata.domain.relative_strength import WindowClosesSnapshot
 from app.shared.infra.calendar import TradingCalendar
+from app.shared.kernel.trading_rules import ListingPosition
 
 
 @runtime_checkable
@@ -268,6 +269,28 @@ class TradingCalendarPort(Protocol):
     async def get_calendar(self) -> TradingCalendar: ...
 
     async def refresh(self) -> TradingCalendar: ...
+
+
+@runtime_checkable
+class ListingIndexPort(Protocol):
+    """上市日 → 「上市第 N 个交易日」，供「上市初期无涨跌幅」判定使用。
+
+    实现必须遵守一条铁律：**拿不到上市日就返回空 `ListingPosition`（全部 None）**，
+    让调用方退回板块比例；绝不能猜成上市首日。
+    """
+
+    async def position(self, code: str, trade_date: date) -> ListingPosition: ...
+
+    async def positions(
+        self, codes: Sequence[str], trade_date: date
+    ) -> dict[str, ListingPosition]: ...
+
+
+@runtime_checkable
+class ListingDatePort(Protocol):
+    """上游上市日来源（本地 securities / kline 都缺失时的最后兜底）。"""
+
+    async def get_listing_date(self, code: str) -> date | None: ...
 
 
 @runtime_checkable
