@@ -350,6 +350,59 @@ export function StreamingBubble({
   );
 }
 
+/**
+ * 终态失败 → 折叠成一行小字。
+ *
+ * 流式气泡只在「真的在跑」时占版面；轮次已经 error 结束后，留一个流式气泡
+ * 会永久顶在输入框上方（回放旧事件时每次都重现）。这里只留一行状态 + 可展开
+ * 的原始错误，半截输出仍然保留（不丢已流出的内容）。
+ *
+ * 文案全部来自事件 payload（cancelled / timed_out / message），不在这里
+ * 替后端编原因——「用户取消」这种归因只能由后端给。
+ */
+export function TurnFailureRow({ stream }: { stream: TurnStreamState }) {
+  const [open, setOpen] = useState(false);
+  const reason = stream.error?.trim() || "执行失败";
+  const label = stream.cancelled
+    ? "已中断"
+    : stream.timedOut
+      ? "超时已中止"
+      : "本轮失败";
+
+  return (
+    <div className="flex gap-2">
+      <Avatar role="agent" />
+      <div className="flex min-w-0 flex-col gap-1">
+        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+          <span>{ROLE_LABEL.agent}</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-5 max-w-full gap-1 px-1 text-[11px] font-normal text-muted-foreground hover:text-foreground"
+            title={reason}
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
+          >
+            <AlertTriangle className="size-3" />
+            <span className="truncate">{label}</span>
+          </Button>
+        </div>
+        {open ? (
+          <p className="max-w-[75%] whitespace-pre-wrap break-words text-xs text-muted-foreground">
+            {reason}
+          </p>
+        ) : null}
+        {stream.text.trim() ? (
+          <Markdown className="markdown text-sm text-muted-foreground">
+            {stream.text}
+          </Markdown>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export function MessageBubbleSkeleton() {
   return (
     <div className="space-y-4 p-4" aria-label="加载中">

@@ -5,6 +5,7 @@ import {
   MessageBubble,
   MessageBubbleSkeleton,
   StreamingBubble,
+  TurnFailureRow,
 } from "@/components/chat/message-bubble";
 import type { OptimisticTurn, TurnStreamState } from "@/lib/agent-queries";
 import { parseMessageBlocks, type ChatMessage } from "@/lib/agent-types";
@@ -53,8 +54,18 @@ export function AgentChat({
   const lastAgent = [...items].reverse().find((item) => item.role === "agent");
   const materialized =
     activeBatchId !== null && lastAgent?.batch_id === activeBatchId;
-  const showStream =
-    activeBatchId !== null && !materialized && stream.status !== "idle";
+  // 换 batch 的那一帧 effect 还没重跑，stream 里还是上一轮的终态——按 batchId 认领，
+  // 否则刚发出新消息会先闪一下旧错误
+  const activeStream =
+    activeBatchId !== null && stream.batchId === activeBatchId ? stream : null;
+  const streamLive =
+    activeStream?.status === "streaming" || activeStream?.status === "cancelling";
+  const showStream = activeBatchId !== null && !materialized && streamLive;
+  // 轮次已经结束（error）：流式气泡让位，折叠成一行历史 + 可展开的原始错误
+  const failedTurn =
+    activeBatchId !== null &&
+    !materialized &&
+    activeStream?.status === "error";
 
   const tailKey = `${items.length}:${pending.length}:${stream.text.length}:${stream.status}`;
 
@@ -123,9 +134,12 @@ export function AgentChat({
           onRetry={() => onRetry(turn.clientMessageId)}
         />
       ))}
-      {showStream ? (
+      {failedTurn && activeStream ? (
+        <TurnFailureRow stream={activeStream} />
+      ) : null}
+      {showStream && activeStream ? (
         <StreamingBubble
-          stream={stream}
+          stream={activeStream}
           onCancel={onCancel}
           cancelling={cancelling}
         />

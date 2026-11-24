@@ -237,6 +237,8 @@ export function useAgentChat(limit = 200, agentId: number | null) {
 }
 
 export interface TurnStreamState {
+  /** 这份状态属于哪个 batch：换 batch 的瞬间 effect 还没重跑，靠它挡住上一轮的终态 */
+  batchId: string | null;
   text: string;
   progress: string | null;
   /** 本轮的结构化消息块：thinking 整段替换，trade/quote 顺次追加 */
@@ -249,11 +251,14 @@ export interface TurnStreamState {
   startedAt: number | null;
   /** 最近一次收到事件的时刻（ms）：判定「卡住」用 */
   lastEventAt: number | null;
-  /** listener 确认是用户中断（不是故障），重试用「已中断」措辞 */
+  /** listener 报的中断（cancelled 事件，不一定来自用户操作） */
   cancelled: boolean;
+  /** listener 报的「CLI 无输出超时」：与中断分开，文案别混 */
+  timedOut: boolean;
 }
 
 const IDLE_TURN: TurnStreamState = {
+  batchId: null,
   text: "",
   progress: null,
   blocks: [],
@@ -263,6 +268,7 @@ const IDLE_TURN: TurnStreamState = {
   startedAt: null,
   lastEventAt: null,
   cancelled: false,
+  timedOut: false,
 };
 
 /** 往流式状态里并一块：thinking 覆盖前一份快照，卡片按 tool_use_id（或业务键）去重。 */
@@ -306,6 +312,7 @@ export function useTurnStream(
     const startedAt = Date.now();
     setState({
       ...IDLE_TURN,
+      batchId,
       status: "streaming",
       startedAt,
       lastEventAt: startedAt,
@@ -376,6 +383,7 @@ export function useTurnStream(
                 status: "error",
                 error: String(event.payload.message ?? "执行失败"),
                 cancelled: Boolean(event.payload.cancelled),
+                timedOut: Boolean(event.payload.timed_out),
                 lastEventAt: at,
               };
             default:
