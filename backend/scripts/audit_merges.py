@@ -132,6 +132,22 @@ def heading_text(line: str) -> str | None:
     return norm(m.group(2)) if m else None
 
 
+def parse_headings(text: str | None) -> list[tuple[int, str]]:
+    """解析 markdown 标题，返回 [(级别, 规范化标题文本)]（保持出现顺序）。
+
+    `check_changelog_monotonic.py` 与本脚本共用这一份解析口径：标题判定出错时
+    两边一起错，而不是各写一份 regex 各自漂移。
+    """
+    if not text:
+        return []
+    rows: list[tuple[int, str]] = []
+    for line in text.splitlines():
+        m = _HEADING_RE.match(line.strip())
+        if m:
+            rows.append((len(m.group(1)), norm(m.group(2))))
+    return rows
+
+
 def identifiers(line: str) -> list[str]:
     return [t for t in _IDENT_RE.findall(line) if t.lower() not in _IDENT_STOP]
 
@@ -396,9 +412,7 @@ def norm_line_set(text: str | None) -> set[str]:
 
 
 def heading_set(text: str | None) -> set[str]:
-    if not text:
-        return set()
-    return {h for h in (heading_text(ln) for ln in text.splitlines()) if h}
+    return {text_ for _, text_ in parse_headings(text)}
 
 
 def audit(

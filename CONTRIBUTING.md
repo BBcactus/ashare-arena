@@ -119,6 +119,29 @@ CI 会起一个 PostgreSQL 16 service container，库名 `ashare_test`，所以�
 
 `check_docs.py` 会校验 frontmatter、文档互链、表名 / 事件名 / 工具名与代码对齐。新增 `docs/*.md` 必须带 frontmatter（`title` / `status` / `updated` / `tags` / `code_anchor`，`code_anchor` 指向真实存在的路径）。
 
+## 合并纪律（append-only 文档）
+
+`docs/changelog.md` 是 append-only 文档：既有段落只增不减、不改名。真实事故：feature 分支基于较早的分支点、带着旧版 changelog 合回 `develop` 时，git 判「无冲突」直接取 feature 侧版本，`develop` 上新增的两整段被整体覆盖（`e0223bb` 吃掉 item 117 / item 130，9 分钟后才补回）。审计见 [docs/merge-audit-2026-11-24.md](docs/merge-audit-2026-11-24.md)。
+
+合并涉及 `docs/changelog.md` 时，按这三条做：
+
+1. **先同步再合并**：合并前先 `git merge origin/develop` 到 feature 分支，解决完再合回 `develop`；不要拿旧分支直接覆盖目标分支的 changelog。
+2. **冲突两侧都留**：有冲突时两侧条目都保留，按时间升序重排；不许「取一个版本」了事。
+3. **合并后核对**：跑一次窄门禁 + 一次抽查。
+
+```bash
+# 在 backend/ 下：合并结果的 ✅ 段落必须覆盖第一父（develop），只增不减
+python -m scripts.check_changelog_monotonic origin/develop HEAD
+# 已经形成合并提交时，显式拿第一父比（等价于上面的事后口径）
+python -m scripts.check_changelog_monotonic HEAD^1 HEAD
+
+# 全量审计保持 report-only，每周围一次，人判候选清单
+# ⚠️ 会覆写 docs/merge-audit-<日期>.md：日期区间要圈到目标合并，跑完 git diff 看一眼再提交
+python -m scripts.audit_merges --since <上次审计日>
+```
+
+`check_changelog_monotonic` 只做「append-only 文档不许少段」这一件事（2 次 `git show`，退出码 0/1），**不进 CI 必过门禁**——全量逐行审计误报率 95%，但「少段 / 改名」命中就是真问题。段落标题被改名也会报，按提示合并两侧内容即可。
+
 ## PR 流程
 
 1. 从 `develop` 切分支开发。
