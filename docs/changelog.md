@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：迁移降级冒烟脚本 + CI 门禁（item 188，2026-11-24）
+
+- 为什么做：`20261205_notification_admin` 之后的约 30 条迁移的 `downgrade()` 从来没被真跑过。item 185 证明这会导致真 bug（`20261206_audit_actor_type` 降级腿传全名 `ck_audit_log_result`，被命名约定再补一次前缀，DROP 一个不存在的约束）——`upgrade head` 一路绿，降级腿必炸，而 CI 只跑 `upgrade head`。这一片把整条链的降级腿一次性验通，并让以后每次加迁移都自动验。
+- 脚本 `backend/scripts/alembic_roundtrip_smoke.py`：`upgrade head` → 逐条 `downgrade -1` 到 base → 再逐条 `upgrade` 回 head，每步记录状态与耗时；失败打印 revision、迁移文件 `file:行号` + 该行源码、数据库异常原文，退出码非 0（1=迁移失败 / 2=参数或环境错误）；`--from-rev` / `--to-rev` 跑区间（先静默 bootstrap 到下界）、`--json`、`--verbose`、`--keep-schema` 排障、`--database-url` 覆盖。
+- **隔离方式**：随机 schema `alembic_smoke_<UTC时间戳>_<6hex>`，每条命令连接先 `SET search_path TO "<schema>", pg_catalog` 再经 `config.attributes["connection"]` 交给 `alembic/env.py`（env.py 本来就支持复用连接）；`public` 不在搜索路径里，未限定 DDL 与 `alembic_version` 全落临时 schema；跑前跑后比对 `public.alembic_version`，不一致直接判失败；结束 `DROP SCHEMA ... CASCADE`。不建第二个库、不需要 SUPERUSER。
+- **实跑结果：整链 74 条 revision × 3 腿 = 222 步全绿**（base `efa7110b9454` → head `20261229_agent_task`），故本片没有需要修的降级腿——item 185 已修掉唯一坏的那条，其余 30 条符合预期。为证明脚本不是「见谁都绿」，临时把 `20261206_audit_actor_type` 的降级改回传全名重跑区间：脚本在 `20261206_audit_actor_type.py:56` 报 `constraint "ck_audit_log_ck_audit_log_result" ... does not exist`、退出码 1，验后已还原（`git status` 干净）。
+- CI：`ci.yml` backend job 在「断言 alembic 单头」之后加 `python -m scripts.alembic_roundtrip_smoke`（已用现成的 `postgres:16` service，不新增依赖；约 2 分钟）。
+- 测试：新增 `backend/tests/test_alembic_roundtrip_smoke.py` 2 条——假迁移目录（复制真 `env.py` + 两条假 revision）造「传全名」的坏降级，断言整体判失败、失败步骤 = `(downgrade, fake0002)`、报错含被二次加前缀的真约束名、定位到 `fake0002_check.py`、临时 schema 用完即删；对照组（裸名）断言六步全 ok，防「见谁都报红」。连不上库 skip。
+- 文档：`docs/testing.md` 新增「六点六、迁移往返门禁」。
+- 剩余风险：①schema 级隔离只覆盖「未限定名」的 DDL；迁移里若写死 `public.xxx` 会真的动到 public（脚本的 `public.alembic_version` 比对兜不住 public 其它表，新增迁移评审时要注意）；②`SET search_path` 不含 `public`，所以迁移**不能**依赖 public 里的扩展/类型——目前全部迁移满足，但以后引入 `CREATE EXTENSION` 或 `public.my_type` 就得给脚本加扩展预装；③脚本按时间顺序逐条跑，跑一次约 2 分钟，迁移数量继续增长后 CI 时间会线性上涨（可改为只跑新增区间 + 定期全量）；④`pytest` 里那两条是真库用例，CI 有库才跑，本机无库时 skip。
+
 ### ✅ 已落地：chat 状态可见性层（真在线 / 发消息即 ack / 离线合并 / 去 raw stdout 回退，2026-11-24）
 
 - 为什么做：`/chat` 等一轮 agent 能空白几分钟。根因不是缺流式，而是三处状态不可见——发消息到 listener 认领之间服务端没有事件、在线判据用错字段、解析器无产出时把 CLI 原始 JSON 物化成了 agent 气泡。
@@ -532,7 +543,6 @@ code_anchor: []
 - 前端：`pages/admin/AdminAuditPage.tsx` 替换占位——action 输入 + 起止时间 `datetime-local` + actor_type/result 按钮组 + 重置，表格（时间 / 来源 / 动作 / 对象 / 结果 / trace）行点击展开 `detail` JSON，底部统一 `Pagination`（含 20/50/100 每页切换）。`lib/admin-api.ts` 增 `listAdminAudit()` + `AdminAuditPage` 类型（`AdminAuditRow` 补 `subject_type`/`subject_id`），`App.tsx` 换路由；`admin-nav.ts` 里该项原本就在。
 - 测试：`backend/tests/test_admin_audit_read.py`（15 条）——count 与数据页同一 where（逐个谓词断言编译后的 SQL + 绑定参数）、无过滤时不带 where、`total_pages`/`OFFSET` 计算、越界页收敛、`detail` 原样、`since` 时区归一（`+08:00` 与 naive 两条）、四类非法过滤值 400、未登录 401、角色无权限 403、路由只读且挂对权限点。不连库（`FakeSession` 记录语句）。
 - 验证：`pytest` 661 passed、`ruff check app tests` 干净（alembic/scripts 的历史 I001 与本片无关）、`scripts/check_docs.py` 0 error / 0 warning、`tsc -b` + `npm run build` 通过。
-
 
 
 - 断链：kill-switch / breakers 只有 owner 通道 API、后台无操作页；`anomaly_pause` 在事件目录与文档里被反复引用，代码里没有实现（`roadmap.md` §三 #3）。
@@ -2365,14 +2375,3 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 装到本机要做什么：`-Action update` / `--action update` 换新版运行包即可；两个计划任务不动（由 owner 装）。
 - 测试：`test_listener_run_profile.py` 8 条（平台下发 1200s / 脏值回落 900 / 研究档跑满 1200s 记 acted / 交易档仍 900 / 超时→续跑成功→acted / 两轮都超时→partial 且断点封顶、重投不再续 / cancel 不续跑且不留断点 / 心跳 token 只增不减）；`test_run_limits.py` 6 条（交易默认不移、研究 3600 与复盘 7200 原样、8h 夹到 6h、resume 夹 1、脏值回落）；`test_run_profile_db.py` 3 条真库（agent→role join 出档位、未知 agent 为 None、`touch_runs(tokens=)` 只写自己的 run 且不带 tokens 时不回 0）。
 - 剩余风险：①续跑的「断点」是会话号 + 已产出尾巴，不是中间产物快照——CLI 必须支持 `--resume`，不支持续跑的 preset（echo 等）直接 partial；②`max_wakes_per_day` / `max_run_tokens` / `model` 仍未接线（见 role-kinds §九）；③listener 串行执行，长研究档会推迟同 agent 的 tick 唤醒（`_drain` 一次只领 1 条，不会超领）；④`token_live` 是心跳快照，进程被杀会停在最后值（收尾写 `token_billed`，视图以 `ended` 后的 `token_used` 为准）。
-
-### ✅ 已落地：迁移降级冒烟脚本 + CI 门禁（item 188，2026-11-24）
-
-- 为什么做：`20261205_notification_admin` 之后的约 30 条迁移的 `downgrade()` 从来没被真跑过。item 185 证明这会导致真 bug（`20261206_audit_actor_type` 降级腿传全名 `ck_audit_log_result`，被命名约定再补一次前缀，DROP 一个不存在的约束）——`upgrade head` 一路绿，降级腿必炸，而 CI 只跑 `upgrade head`。这一片把整条链的降级腿一次性验通，并让以后每次加迁移都自动验。
-- 脚本 `backend/scripts/alembic_roundtrip_smoke.py`：`upgrade head` → 逐条 `downgrade -1` 到 base → 再逐条 `upgrade` 回 head，每步记录状态与耗时；失败打印 revision、迁移文件 `file:行号` + 该行源码、数据库异常原文，退出码非 0（1=迁移失败 / 2=参数或环境错误）；`--from-rev` / `--to-rev` 跑区间（先静默 bootstrap 到下界）、`--json`、`--verbose`、`--keep-schema` 排障、`--database-url` 覆盖。
-- **隔离方式**：随机 schema `alembic_smoke_<UTC时间戳>_<6hex>`，每条命令连接先 `SET search_path TO "<schema>", pg_catalog` 再经 `config.attributes["connection"]` 交给 `alembic/env.py`（env.py 本来就支持复用连接）；`public` 不在搜索路径里，未限定 DDL 与 `alembic_version` 全落临时 schema；跑前跑后比对 `public.alembic_version`，不一致直接判失败；结束 `DROP SCHEMA ... CASCADE`。不建第二个库、不需要 SUPERUSER。
-- **实跑结果：整链 74 条 revision × 3 腿 = 222 步全绿**（base `efa7110b9454` → head `20261229_agent_task`），故本片没有需要修的降级腿——item 185 已修掉唯一坏的那条，其余 30 条符合预期。为证明脚本不是「见谁都绿」，临时把 `20261206_audit_actor_type` 的降级改回传全名重跑区间：脚本在 `20261206_audit_actor_type.py:56` 报 `constraint "ck_audit_log_ck_audit_log_result" ... does not exist`、退出码 1，验后已还原（`git status` 干净）。
-- CI：`ci.yml` backend job 在「断言 alembic 单头」之后加 `python -m scripts.alembic_roundtrip_smoke`（已用现成的 `postgres:16` service，不新增依赖；约 2 分钟）。
-- 测试：新增 `backend/tests/test_alembic_roundtrip_smoke.py` 2 条——假迁移目录（复制真 `env.py` + 两条假 revision）造「传全名」的坏降级，断言整体判失败、失败步骤 = `(downgrade, fake0002)`、报错含被二次加前缀的真约束名、定位到 `fake0002_check.py`、临时 schema 用完即删；对照组（裸名）断言六步全 ok，防「见谁都报红」。连不上库 skip。
-- 文档：`docs/testing.md` 新增「六点六、迁移往返门禁」。
-- 剩余风险：①schema 级隔离只覆盖「未限定名」的 DDL；迁移里若写死 `public.xxx` 会真的动到 public（脚本的 `public.alembic_version` 比对兜不住 public 其它表，新增迁移评审时要注意）；②`SET search_path` 不含 `public`，所以迁移**不能**依赖 public 里的扩展/类型——目前全部迁移满足，但以后引入 `CREATE EXTENSION` 或 `public.my_type` 就得给脚本加扩展预装；③脚本按时间顺序逐条跑，跑一次约 2 分钟，迁移数量继续增长后 CI 时间会线性上涨（可改为只跑新增区间 + 定期全量）；④`pytest` 里那两条是真库用例，CI 有库才跑，本机无库时 skip。
