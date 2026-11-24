@@ -1,0 +1,6 @@
+# check-copy baseline（存量债，不计为新违规）
+# 格式：<相对仓库根路径>::<规则>::<细节>；不含行号。
+# 新增条目必须在 PR 里说明为什么是存量、本片为什么不修。
+
+frontend/src/pages/AccountDetailPage.tsx::empty-copy-long::这个账户还没绑定agent持仓委托成交要按绑定的agent查
+frontend/src/pages/admin/AdminAccountsPage.tsx::window-confirm::windowconfirm

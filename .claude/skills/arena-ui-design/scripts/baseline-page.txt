@@ -1,0 +1,9 @@
+# check-page baseline（存量债，不计为新违规）
+# 格式：<相对仓库根路径>::<规则>::<细节>；不含行号。
+# 新增条目必须在 PR 里说明为什么是存量、本片为什么不修。
+
+frontend/src/pages/ArenaPage.tsx::raw-html::button
+frontend/src/pages/DragonTigerPage.tsx::raw-html::button
+frontend/src/pages/SectorsPage.tsx::raw-html::button
+frontend/src/pages/SubscriptionsPage.tsx::swallowed-array::dataitems
+frontend/src/pages/admin/AdminContestsPage.tsx::raw-html::button
