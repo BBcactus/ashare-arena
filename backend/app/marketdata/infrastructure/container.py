@@ -314,8 +314,8 @@ class MarketDataContainer:
         self.get_sector_flow = GetSectorFlow(
             self.snapshot_port, fallback=self.sina, local=self.sector_live
         )
-        # kind 校验要读 sector_meta，所以带上读库 scope（不给 kind 时不会查库）
-        self.get_sector_members = GetSectorMembers(self.primary, market_repo_scope)
+        # 成分关系读 sector_member、行情读 kline_daily：一次查询取全板块，不打上游
+        self.get_sector_members = GetSectorMembers(market_repo_scope)
         # 板块资金流历史是逐日终值：只读库（15:40 采集），库空报缺口，不再现场打 daykline
         self.get_sector_flow_history = GetSectorFlowHistory(self.db_snapshot)
         self.get_lhb_detail = GetLhbDetail(

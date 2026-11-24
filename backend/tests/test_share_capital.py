@@ -43,6 +43,48 @@ def test_turnover_rate_rejects_non_positive_denominator() -> None:
     assert turnover_rate(0, 823_040_000) is None
 
 
+# --------------------------------------------------- 板块成分读库：换手率接线
+class _Rows:
+    def __init__(self, rows: list[tuple]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[tuple]:
+        return self._rows
+
+
+class _Session:
+    def __init__(self, rows: list[tuple]) -> None:
+        self._rows = rows
+        self.statements: list[object] = []
+
+    async def execute(self, stmt):
+        self.statements.append(stmt)
+        return _Rows(self._rows)
+
+
+async def test_sector_member_rows_uses_turnover_rate_on_own_bar() -> None:
+    """板块成分行的换手率 = 该股自己最后一根日线的量 ÷ 流通股本；缺股本 → None。"""
+    from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+
+    day = date(2026, 11, 24)
+    rows = [
+        # code, board_name, name, trade_date, close, change_pct, amount, volume, float_shares
+        ("000001", "银行", "平安银行", day, Decimal("12.30"), Decimal("-0.0032"),
+         Decimal("2053290902.85"), 12_345_600, 823_040_000),
+        ("000002", "银行", "万科A", day, Decimal("8.00"), Decimal("0.0100"),
+         Decimal(1000000), 1_000_000, None),
+    ]
+    repo = SqlSyncRepository(_Session(rows))  # type: ignore[arg-type]
+
+    out = await repo.sector_member_rows("bk0475")
+
+    assert out[0]["turnover_pct"] == Decimal("0.0150")
+    assert out[1]["turnover_pct"] is None
+    # 行情列仍是该股自己的那根日线
+    assert out[0]["trade_date"] == day
+    assert out[0]["sector_code"] == "BK0475"
+
+
 # ------------------------------------------------------- 东财 clist → 流通股本
 def test_parse_share_capital_divides_float_cap_by_price() -> None:
     row = {"f12": "000001", "f2": 12.3, "f21": 238_689_925_389.3}

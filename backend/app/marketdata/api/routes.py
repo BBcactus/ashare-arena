@@ -361,7 +361,7 @@ async def get_sector_members(
     page: PageQuery = 1,
     page_size: PageSizeQuery = MAX_PAGE_SIZE,
 ):
-    """板块成分股当前快照（上游 clist，单次批量）：成分股字段见 `gap_fields`。"""
+    """板块成分股（本地库）：成分 + 每只股票最新一根日线；行内口径与缺口见 `gap_fields`。"""
     result = await _container(request).get_sector_members.execute(sector_code, kind=kind)
     payload = result.to_dict()
     fact = payload.get("fact")

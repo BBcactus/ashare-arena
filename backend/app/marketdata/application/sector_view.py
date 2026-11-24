@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime, time
 
+from app.marketdata.application.sector_member_quotes import build_member_quote_rows
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pinyin import pinyin_of
 from app.shared.kernel.result import ToolResult
@@ -140,11 +141,23 @@ class GetSectorProfile:
                 raise NotFound(f"板块 {code} 没有本地数据")
             members = await repo.sector_member_rows(code)
         board = payload["board"]
+        member_quotes = build_member_quote_rows(members)
         notes = [] if members else ["本地库没有该板块成分股"]
         if board.get("flow_missing"):
             notes.append(
                 f"该板块在 {board.get('trade_date')} 无资金流行："
                 "main_net / change_pct 为 null（不是 0）"
+            )
+        if member_quotes["missing_quote_count"] or member_quotes["stale_count"]:
+            notes.append(
+                f"成分股行情取每只最新一根日线：{member_quotes['missing_quote_count']} 只无日线"
+                f"（price=null），{member_quotes['stale_count']} 只最后一根早于"
+                f" {member_quotes['trade_date']}（可能是停牌，也可能是日线尚未采到）"
+            )
+        if member_quotes["turnover_missing_count"]:
+            notes.append(
+                f"{member_quotes['turnover_missing_count']} 只成分股没有换手率"
+                "（缺流通股本或当日无成交，turnover_pct=null）"
             )
         raw_day = board.get("trade_date")
         board_day = date.fromisoformat(str(raw_day)) if raw_day else None
@@ -154,8 +167,12 @@ class GetSectorProfile:
                 "history": payload["history"],
                 "share_window": payload["share_window"],
                 "flow": payload["flow"],
-                "members": members,
-                "member_count": len(members),
+                "members": member_quotes["members"],
+                "member_count": len(member_quotes["members"]),
+                "member_trade_date": member_quotes["trade_date"],
+                "member_missing_quote_count": member_quotes["missing_quote_count"],
+                "member_stale_count": member_quotes["stale_count"],
+                "member_turnover_missing_count": member_quotes["turnover_missing_count"],
                 "notes": notes,
             },
             as_of=combine_cn(board_day, time(15, 0)) if board_day else now_cn(),

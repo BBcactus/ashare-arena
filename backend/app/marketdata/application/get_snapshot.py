@@ -19,6 +19,7 @@ from app.marketdata.application.sector_flow_local import (
     format_reconcile,
     merge_local_flows,
 )
+from app.marketdata.application.sector_member_quotes import build_member_quote_rows
 from app.marketdata.application.trading_dates import resolve_trade_date
 from app.marketdata.domain.ports import MarketSnapshotPort, TradingCalendarPort, ZtReasonPort
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument, LocalDataMissing
@@ -50,7 +51,10 @@ _POOL_META = {
     "dt": ("跌停池", "东财 push2ex getTopicDTPool"),
 }
 
-_SECTOR_MEMBERS_EVIDENCE = "东财 push2 clist/get fs=b:BKxxxx（逐页全量）"
+_SECTOR_MEMBERS_EVIDENCE = (
+    "本地 sector_member + kline_daily（成分每交易日 16:00 刷新；"
+    "行情取每只成分股最新一根日线，原价不复权）"
+)
 _KIND_LABELS = {"industry": "行业", "concept": "概念"}
 
 
@@ -495,16 +499,20 @@ class GetSectorFlow:
 
 
 class GetSectorMembers:
-    """板块成分股当前快照（仍走上游）。
+    """板块成分股 + 每只成分股最新一根日线（只读库，不打上游）。
 
-    为什么不读库（item 117 审计结论）：`sector_member` 只在 16:00 落了「当前成分 + 权重」，
-    没有价格/涨跌幅/成交额/换手率——成分股是**当前状态**而不是按日的事实，历史日补不回来；
-    这里要的是每只成分股的价格，本库结构上不覆盖，等采集片给成分表补行情列再切。
+    成分关系来自 `sector_member`（每交易日 16:00 整板先删后插）；行情来自
+    `kline_daily`，一次 `LEFT JOIN LATERAL` 查询取全板块，避免 N+1。**盘中调用
+    拿到的也是最近一根日线（通常是上一交易日收盘），不是实时价**；要实时值用行情接口。
+    「最新」是**每只股票各自的最后一根日线**，不是全市场同一交易日：停牌股会停在
+    停牌前那天，`kline-daily` 尚未采到的股票也会更早（roadmap #9）。每行带
+    `trade_date` 与 `stale`，缺行情给 `null` 不填 0。`turnover_pct` 由仓储用
+    `domain/turnover.py` 的 `turnover_rate`（当日成交量 ÷ 最新流通股本）算好；
+    缺流通股本或当日无成交时为 `null`，计入 `turnover_missing_count`。
 
     `kind` 只做**校验**不做筛选：板块代码（BKxxxx）本身唯一，行业/概念的区别在上游
     同一条 `clist/get b:BKxxxx` 上体现不出来；但 agent 常拿错名称对应的代码，
     给了 kind 就拿 `sector_meta` 对一下，对不上直接报错，好过返回另一个板块的成分股。
-    上游接口给不到的字段统一写进 `fact.gap_fields`（其中每一条都指明该去哪个工具取）。
     """
 
     #: 成分股接口不提供、但打板/选股常要的字段：说清「没有」与「去哪拿」。
@@ -513,16 +521,18 @@ class GetSectorMembers:
         "board_count": "连板数不在成分股接口：用 limit_up_pool_get / limit_up_ladder_get",
         "first_limit_time": "首次/最后封板时间只在 limit_up_pool_get 与 zt_reasons_get",
         "float_cap": "流通市值不在成分股接口：用 stock_profile_get",
-        "weight": "东财 clist 不返回成分权重：用 /market/sector/{code}/profile（本地 sector_member.weight）",
+        "weight": "成分权重不在本接口：用 /market/sector/{code}/profile（本地 sector_member.weight）",
+        "turnover_pct": (
+            "换手率 = 当日成交量 / 最新流通股本（item 172，比例口径，0.0512 = 5.12%）；"
+            "缺流通股本或当日无成交时为 null 并计入 turnover_missing_count，不要当 0"
+        ),
     }
 
     def __init__(
         self,
-        port: MarketSnapshotPort,
-        repo_scope: Callable[[], AbstractAsyncContextManager[object]] | None = None,
+        repo_scope: Callable[[], AbstractAsyncContextManager[object]],
     ) -> None:
-        self._port = port
-        self._repo_scope = repo_scope
+        self._repo = repo_scope
 
     async def execute(self, sector_code: str, *, kind: str | None = None) -> ToolResult:
         code = (sector_code or "").strip().upper()
@@ -532,29 +542,29 @@ class GetSectorMembers:
             raise InvalidArgument(f"kind 只能是 industry/concept，收到 {kind!r}")
         notes: list[str] = []
         # 本地分类顺手带出去：既是 kind 校验的依据，也省掉 agent 再查一次板块名
-        meta: dict | None = None
-        if self._repo_scope is not None:
-            async with self._repo_scope() as repo:
-                meta = await repo.sector_meta_row(code)  # type: ignore[attr-defined]
-        if kind is not None:
-            if meta and meta.get("kind") and meta["kind"] != kind:
-                raise InvalidArgument(
-                    f"{code} 是{_KIND_LABELS.get(meta['kind'], meta['kind'])}板块"
-                    f"（kind={meta['kind']}），不是 {kind}",
-                    code="invalid_argument.sector_kind_mismatch",
-                )
-            if meta is None:
-                notes.append(f"本地 sector_meta 没有 {code}，kind 未校验")
-        try:
-            members = await self._port.get_sector_members(code)
-        except DataUnavailable as exc:
-            return missing(str(exc), evidence=_SECTOR_MEMBERS_EVIDENCE)
-        if not members:
-            return missing(f"{code} 无成分股", evidence=_SECTOR_MEMBERS_EVIDENCE)
+        async with self._repo() as repo:
+            meta = await repo.sector_meta_row(code)  # type: ignore[attr-defined]
+            if kind is not None:
+                if meta and meta.get("kind") and meta["kind"] != kind:
+                    raise InvalidArgument(
+                        f"{code} 是{_KIND_LABELS.get(meta['kind'], meta['kind'])}板块"
+                        f"（kind={meta['kind']}），不是 {kind}",
+                        code="invalid_argument.sector_kind_mismatch",
+                    )
+                if meta is None:
+                    notes.append(f"本地 sector_meta 没有 {code}，kind 未校验")
+            rows = await repo.sector_member_rows(code)  # type: ignore[attr-defined]
+        if not rows:
+            return missing(
+                "sector_members.empty",
+                evidence=_SECTOR_MEMBERS_EVIDENCE,
+                notes=[f"本地 sector_member 没有 {code} 的成分股（每交易日 16:00 刷新）"],
+            )
+        quotes = build_member_quote_rows(rows)
         fact: dict = {
             "sector_code": code,
-            "count": len(members),
-            "members": [m.to_payload() for m in members],
+            "count": len(quotes["members"]),
+            **quotes,
             "gap_fields": dict(self.GAP_FIELDS),
         }
         if meta:
@@ -562,10 +572,22 @@ class GetSectorMembers:
             fact["kind"] = meta.get("kind") or kind
         elif kind:
             fact["kind"] = kind
+        if quotes["missing_quote_count"] or quotes["stale_count"]:
+            notes.append(
+                f"成分股行情取每只最新一根日线：{quotes['missing_quote_count']} 只无日线"
+                f"（price=null），{quotes['stale_count']} 只最后一根早于 {quotes['trade_date']}"
+                "（可能是停牌，也可能是日线尚未采到，不能据此断停牌）"
+            )
+        if quotes["turnover_missing_count"]:
+            notes.append(
+                f"{quotes['turnover_missing_count']} 只成分股没有换手率（缺流通股本或当日无成交，"
+                "turnover_pct=null）"
+            )
+        latest = quotes["trade_date"]
         return ok(
             fact,
             evidence=_SECTOR_MEMBERS_EVIDENCE,
-            as_of=now_cn(),
+            as_of=combine_cn(date.fromisoformat(latest), time(15, 0)) if latest else None,
             notes=notes,
         )
 

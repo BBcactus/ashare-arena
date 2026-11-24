@@ -2007,25 +2007,46 @@ class SqlSyncRepository:
         }
 
     async def sector_member_rows(self, board_code: str, *, limit: int = 5000) -> list[dict]:
-        """成分股 + 最新日线截面的换手率（缺日线或流通股本 → None，不填 0）。"""
+        """板块成分 + 每只成分股最新一根日线（一次查询，避免 N+1）。
+
+        用 `LEFT JOIN LATERAL (... ORDER BY trade_date DESC LIMIT 1)` 让每只成分股
+        各走一次 `kline_daily` 主键 `(code, trade_date)` 的倒序索引；**不要**写成
+        `DISTINCT ON`：PG 会把整张 `kline_daily`（1800 万行）hash join 进来再排序，
+        实测最大板块（2000 只）要 10 秒以上。LATERAL 实测 ~0.5 秒（冷缓存）。
+
+        换手率用**该股自己最后一根日线**的成交量 ÷ 最新流通股本（口径见
+        `domain/turnover.py`），不用全市场最新交易日截面：停牌股会把旧量对到新一天。
+        缺日线或缺流通股本 → `turnover_pct=None`，不填 0。
+        """
         board_code = board_code.upper()
-        latest_day = select(func.max(KlineDaily.trade_date)).scalar_subquery()
+        latest_bar = (
+            select(
+                KlineDaily.trade_date,
+                KlineDaily.close,
+                KlineDaily.change_pct,
+                KlineDaily.amount,
+                KlineDaily.volume,
+            )
+            .where(KlineDaily.code == SectorMember.code)
+            .order_by(KlineDaily.trade_date.desc())
+            .limit(1)
+            .lateral("latest_bar")
+        )
         rows = (
             await self._session.execute(
                 select(
                     SectorMember.code,
                     SectorMember.board_name,
                     Security.name,
-                    KlineDaily.volume,
+                    latest_bar.c.trade_date,
+                    latest_bar.c.close,
+                    latest_bar.c.change_pct,
+                    latest_bar.c.amount,
+                    latest_bar.c.volume,
                     Security.float_shares,
                 )
                 .join(Security, Security.code == SectorMember.code, isouter=True)
-                .join(
-                    KlineDaily,
-                    (KlineDaily.code == SectorMember.code)
-                    & (KlineDaily.trade_date == latest_day),
-                    isouter=True,
-                )
+                .join(latest_bar, true(), isouter=True)
                 .where(SectorMember.board_code == board_code)
                 .order_by(SectorMember.code)
                 .limit(limit)
@@ -2033,12 +2054,27 @@ class SqlSyncRepository:
         ).all()
         return [
             {
+                "sector_code": board_code,
                 "code": code,
                 "name": name or code,
                 "board_name": board_name,
+                "price": close,
+                "change_pct": change_pct,
+                "amount": amount,
                 "turnover_pct": turnover_rate(volume, float_shares),
+                "trade_date": trade_date,
             }
-            for code, board_name, name, volume, float_shares in rows
+            for (
+                code,
+                board_name,
+                name,
+                trade_date,
+                close,
+                change_pct,
+                amount,
+                volume,
+                float_shares,
+            ) in rows
         ]
 
     async def sector_water(self, *, kind: str = "industry", limit: int = 8) -> dict:

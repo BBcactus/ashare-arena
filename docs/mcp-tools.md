@@ -147,12 +147,12 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
-| 33 | `sector_members_get` | code（BKxxxx）, kind?, page=1, page_size=200 | sector_code/sector_name/kind/count/members[]（code/name/price/change_pct/amount/turnover_pct）+ gap_fields + pagination |
+| 33 | `sector_members_get` | code（BKxxxx）, kind?, page=1, page_size=200 | sector_code/sector_name/kind/count/trade_date/missing_quote_count/stale_count/turnover_missing_count/members[]（code/name/price/change_pct/amount/turnover_pct/trade_date/quote_missing/stale）+ gap_fields + pagination |
 | 34 | `resolve_code_get` | q, limit=5 | query/count/exact/ambiguous/resolved/candidates[]（code/name/exchange=SH\|SZ\|BJ/board/is_st/price/change_pct） |
 | 35 | `seal_snapshot_get` | code, trade_date?, days=5 | code/name/dates[]/slots[]（trade_date/slot/ts/price/seal_amount/seal_ratio/break_count/board_count/first_limit_time/late）+ daily[] + latest_ts |
 
 §三之三的参数边界：
-- `sector_members_get`：`code` 是**板块代码**（`BK0475`），不是股票代码也不是板块名——名字先用 `resolve_code_get` 换成代码；`kind=industry/concept` **只校验不筛选**（板块代码本身唯一，行业/概念在上游 `clist/get b:BKxxxx` 上没有区别；给了 kind 就拿本地 `sector_meta` 对一下，对不上报 `invalid_argument.sector_kind_mismatch`，防止拿错代码看到别的板块）。成分股接口**不提供**封单额、连板数、首封时间、流通市值与权重，这些固定出现在 `fact.gap_fields` 里并写明该去哪个工具取（`limit_up_pool_get` / `seal_snapshot_get` / `stock_profile_get` / 板块详情），不要以为是漏字段。分页是**服务端切已取到的全量**（上游一次批量返回），`page_size` 上限 200。
+- `sector_members_get`：`code` 是**板块代码**（`BK0475`），不是股票代码也不是板块名——名字先用 `resolve_code_get` 换成代码；`kind=industry/concept` **只校验不筛选**（板块代码本身唯一；给了 kind 就拿本地 `sector_meta` 对一下，对不上报 `invalid_argument.sector_kind_mismatch`，防止拿错代码看到别的板块）。**item 174 起读本地库**：成分来自 `sector_member`，行情来自 `kline_daily` 中每只股票**自己的最后一根日线**——盘中也是最近一根日线（通常上一交易日收盘），不是实时价；`stale=true` 可能是停牌，也可能是 `kline-daily` 尚未采到（roadmap #9），不能据此断停牌；无日线时 `price/change_pct/amount=null` + `quote_missing=true`，不填 0；`turnover_pct` = 该股最后一根日线的成交量 ÷ 最新流通股本（`domain/turnover.py` 的 `turnover_rate`，比例 4 位，item 172），缺股本或当日无成交为 `null` 并计入 `turnover_missing_count`，不要当 0。价格是原价（不复权），`change_pct` 是比例。封单额、连板数、首封时间、流通市值与权重固定出现在 `fact.gap_fields` 并写明该去哪个工具取（`limit_up_pool_get` / `seal_snapshot_get` / `stock_profile_get` / 板块详情），不要以为是漏字段。分页是**服务端切已取到的全量**（本地按板块一次查完），`page_size` 上限 200。
 - `resolve_code_get`：参数名是 `q`（与 `/market/search` 一致），传 `name`/`keyword` 会被守门拒掉；`exact=true` 只表示代码或名称**完全相等**，`ambiguous=true` 时 `resolved=null`——此时必须自己按板块/涨幅确认，别拿 `candidates[0]` 当答案。`exchange` 由代码前缀判定（6/9→SH，0/2/3→SZ，4/8/920→BJ）。
 - `seal_snapshot_get`：数据来自 `seal_snapshot`（10:00/11:00/14:30/15:00 四个时点采集），**只有当日进过涨停池的票才有行**；没有记录返回空 + `gap`（`seal_series.empty`），不是封单为 0。给 `trade_date` 只看那一天；不给则取最近 `days` 个**有记录**的交易日。`seal_ratio` 是 ratio（0.052=5.2%，封单额/流通市值）；`late=true` 表示该时点是补采的。
 

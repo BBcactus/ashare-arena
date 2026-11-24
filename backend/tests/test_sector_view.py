@@ -79,7 +79,18 @@ class FakeRepo:
         }
 
     async def sector_member_rows(self, board_code: str, *, limit: int = 5000) -> list[dict]:
-        return [{"code": "688981", "name": "中芯国际", "board_name": "半导体", "turnover_pct": Decimal("0.0150")}]
+        return [
+            {
+                "code": "688981",
+                "name": "中芯国际",
+                "board_name": "半导体",
+                "price": Decimal("88.50"),
+                "change_pct": Decimal("0.0321"),
+                "amount": Decimal(4560000000),
+                "turnover_pct": Decimal("0.0150"),
+                "trade_date": date(2026, 11, 20),
+            }
+        ]
 
 
 def scope_factory(repo: FakeRepo):
@@ -124,8 +135,14 @@ async def test_profile_and_not_found() -> None:
     assert result.gap is None
     assert result.fact["board"]["board_name"] == "半导体"
     assert result.fact["members"][0]["code"] == "688981"
+    # 成分页的行情列与成分列表接口同源（kline_daily 最新一根）
+    assert result.fact["members"][0]["price"] == "88.50"
+    assert result.fact["members"][0]["change_pct"] == "0.0321"
     # 换手率跟着成分行走（缺日线/股本时是 None，不填 0）
-    assert result.fact["members"][0]["turnover_pct"] == Decimal("0.0150")
+    assert result.fact["members"][0]["turnover_pct"] == "0.0150"
+    assert result.fact["members"][0]["trade_date"] == "2026-11-20"
+    assert result.fact["member_trade_date"] == "2026-11-20"
+    assert result.fact["member_turnover_missing_count"] == 0
     assert result.fact["share_window"]["avg"] == 0.051
 
     with pytest.raises(NotFound):

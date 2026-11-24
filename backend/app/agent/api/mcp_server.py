@@ -1062,15 +1062,21 @@ async def zt_reasons_get(trade_date: TradeDate = None) -> dict[str, Any]:
 
 
 @server.tool(
-    description="板块成分股：某行业/概念板块当前的成分股列表（含现价、涨跌幅、成交额、换手率）。"
+    description="板块成分股：某行业/概念板块当前的成分股列表（含最新收盘价、涨跌幅、成交额、换手率）。"
     "何时用：涨停池里出现新题材、想知道「这个板块还有谁没涨」时；板块水位/资金流用 sector_board_get、"
     "sector_flow_get，个股详情用 stock_profile_get。"
     "参数：code=板块代码（如 BK0475，**不是** 6 位股票代码，也不是板块名——名字先用 resolve_code_get 换成代码）；"
     "kind 可选 industry/concept，**只做校验不筛选**：和本地板块分类对不上直接报错，防止拿错代码；"
     "page 默认 1；page_size 默认 200（上限）。"
-    "返回：fact.sector_code/sector_name/kind/count/members[]（code/name/price/change_pct/amount/turnover_pct）"
-    "+ fact.gap_fields（成分股接口给不到封单额/连板数/首封时间/流通市值/权重，写明该去哪个工具取）+ pagination。"
-    "失败：gap 表示上游没返回该板块成分（代码可能已失效）；count=0 说明这个板块当日没有成分股。"
+    "返回：fact.sector_code/sector_name/kind/count/trade_date/missing_quote_count/stale_count/"
+    "turnover_missing_count/members[]"
+    "（code/name/price/change_pct/amount/turnover_pct/trade_date/quote_missing/stale）"
+    "+ fact.gap_fields（封单额/连板数/首封时间/流通市值/权重给不到，写明该去哪个工具取）+ pagination。"
+    "口径：读本地库，**盘中也是最近一根日线（通常上一交易日收盘），不是实时价**；每只股票取自己最后一根日线，"
+    "`stale=true` 可能是停牌也可能是日线尚未采到，不能据此断停牌；`price/change_pct/amount` 缺失为 null（quote_missing），"
+    "`turnover_pct` = 该股最后一根日线的成交量 ÷ 最新流通股本（比例），缺股本或当日无成交为 null 并计入 "
+    "turnover_missing_count，不要当 0。"
+    "失败：gap=sector_members.empty 表示本地没有该板块成分（代码可能已失效）；count=0 说明这个板块没有成分股。"
 )
 async def sector_members_get(
     code: Annotated[str, Field(description="板块代码，如 BK0475")],

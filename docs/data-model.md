@@ -197,6 +197,8 @@ PK(board_code, code)
 ```
 
 > 概念板块是重叠标签，一只股票可属多个板块；成分股整板「先删后插」，避免退出的股票残留。
+>
+> **本表不存行情列**（item 174）：成分页的价格/涨跌幅/成交额是读出时 join `kline_daily` 取每股自己最后一根日线算出来的，不是这张表的列，也没有回填历史的必要——成分是「当前状态」，历史行情本来就在 `kline_daily`。`turnover_pct` 用 `domain/turnover.py::turnover_rate`（该股最后一根日线的 `volume ÷ securities.float_shares`，item 172），缺股本或当日无成交为 `null` 并计入 `turnover_missing_count`（roadmap #11），不填 0。口径见 `docs/api-reference.md` 的 `/market/sector/{code}/members`。
 
 ### news（资讯，财联社/华尔街见闻/同花顺/东财）
 ```

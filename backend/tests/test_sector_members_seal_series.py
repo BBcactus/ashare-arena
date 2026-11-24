@@ -1,7 +1,7 @@
-"""item 152 的三条新读路径：
+"""item 152 / 174 的读路径：
 
 - `GetSectorMembers`：`kind` 只校验不筛选（对不上报错，而不是返回另一个板块的成分股），
-  上游给不到的字段进 `fact.gap_fields`；
+  成分与行情全部读库（`sector_member` + `kline_daily`），不再打上游；
 - `GetSealSeries`：只有进过涨停池的票才有封单快照，没记录返回空 + gap（不是 0）；
 - `sector_members_get` 的分页：服务端切上游一次取回的全量。
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -23,34 +24,42 @@ from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.pagination import page_fact
 
 
-class _Member:
-    def __init__(self, code: str) -> None:
-        self._code = code
-
-    def to_payload(self) -> dict:
-        return {"code": self._code, "name": f"股票{self._code}", "price": "10.00"}
-
-
-class _SnapshotPort:
-    def __init__(self, members: list[_Member]) -> None:
-        self._members = members
-        self.calls: list[str] = []
-
-    async def get_sector_members(self, sector_code: str):
-        self.calls.append(sector_code)
-        return self._members
+def _row(
+    code: str,
+    *,
+    trade_date: date | None = date(2026, 11, 21),
+    close: str = "10.00",
+    turnover_pct: Decimal | None = None,
+) -> dict:
+    return {
+        "code": code,
+        "name": f"股票{code}",
+        "board_name": "半导体",
+        "price": Decimal(close) if trade_date else None,
+        "change_pct": Decimal("0.0123") if trade_date else None,
+        "amount": Decimal(1000000) if trade_date else None,
+        "turnover_pct": turnover_pct,
+        "trade_date": trade_date,
+    }
 
 
 class _Repo:
-    def __init__(self, meta: dict | None) -> None:
+    def __init__(self, meta: dict | None, rows: list[dict] | None = None) -> None:
         self._meta = meta
+        self._rows = rows or []
+        self.calls: list[tuple[str, str]] = []
 
     async def sector_meta_row(self, board_code: str):
+        self.calls.append(("meta", board_code))
         return self._meta
 
+    async def sector_member_rows(self, board_code: str, *, limit: int = 5000):
+        self.calls.append(("members", board_code))
+        return self._rows
 
-def _scope(*, meta: dict | None = None, series: dict | None = None):
-    repo = _Repo(meta)
+
+def _scope(*, meta: dict | None = None, rows: list[dict] | None = None, series: dict | None = None):
+    repo = _Repo(meta, rows)
     if series is not None:
         repo.seal_series = _series_fn(series)  # type: ignore[attr-defined]
 
@@ -58,7 +67,7 @@ def _scope(*, meta: dict | None = None, series: dict | None = None):
     async def _cm():
         yield repo
 
-    return _cm
+    return _cm, repo
 
 
 def _series_fn(series: dict):
@@ -68,18 +77,27 @@ def _series_fn(series: dict):
     return _call
 
 
-def test_sector_members_lists_gap_fields_and_paginates():
-    port = _SnapshotPort([_Member(f"60000{i}") for i in range(3)])
-    result = asyncio.run(
-        GetSectorMembers(port, _scope(meta={"board_name": "半导体", "kind": "concept"})).execute(
-            " bk1036 "
-        )
-    )
-    assert port.calls == ["BK1036"]  # 代码统一大写后再打上游
+def test_sector_members_reads_db_with_quotes_and_paginates():
+    rows = [_row(f"60000{i}") for i in range(3)]
+    scope, repo = _scope(meta={"board_name": "半导体", "kind": "concept"}, rows=rows)
+    usecase = GetSectorMembers(scope)
+    result = asyncio.run(usecase.execute(" bk1036 "))
+    assert repo.calls == [("meta", "BK1036"), ("members", "BK1036")]  # 一次取全板块
+    assert not hasattr(usecase, "_port")  # 上游端口已从构造器移除，读路径结构上不可能打上游
     assert result.fact is not None
     assert result.fact["sector_code"] == "BK1036"
     assert result.fact["sector_name"] == "半导体"
     assert result.fact["count"] == 3
+    assert result.fact["trade_date"] == "2026-11-21"
+    assert result.fact["missing_quote_count"] == 0
+    assert result.fact["stale_count"] == 0
+    first = result.fact["members"][0]
+    assert first["price"] == "10.00"
+    assert first["change_pct"] == "0.0123"
+    assert first["amount"] == "1000000"
+    assert first["trade_date"] == "2026-11-21"
+    assert first["stale"] is False
+    assert first["quote_missing"] is False
     # 上游不给的字段必须显式声明成缺口，并指明该去哪拿
     assert set(result.fact["gap_fields"]) == {
         "seal_amount",
@@ -87,34 +105,84 @@ def test_sector_members_lists_gap_fields_and_paginates():
         "first_limit_time",
         "float_cap",
         "weight",
+        "turnover_pct",
     }
+    assert "item 172" in result.fact["gap_fields"]["turnover_pct"]
+    assert result.as_of is not None
     page = page_fact(dict(result.fact), key="members", page=2, page_size=2)
     assert page["count"] == 3
     assert [row["code"] for row in page["members"]] == ["600002"]
     assert page["pagination"]["total_pages"] == 2
 
 
-def test_sector_members_kind_mismatch_is_rejected():
-    port = _SnapshotPort([_Member("600000")])
-    usecase = GetSectorMembers(port, _scope(meta={"board_name": "半导体", "kind": "concept"}))
+def test_sector_members_marks_stale_and_missing_quotes_as_null():
+    rows = [
+        _row("600000"),
+        _row("600001", trade_date=date(2026, 11, 20)),
+        _row("600002", trade_date=None),
+    ]
+    scope, _ = _scope(meta=None, rows=rows)
+    result = asyncio.run(GetSectorMembers(scope).execute("BK1036"))
+    assert result.fact is not None
+    assert result.fact["trade_date"] == "2026-11-21"
+    assert result.fact["stale_count"] == 1
+    assert result.fact["missing_quote_count"] == 1
+    stale, missing = result.fact["members"][1:]
+    assert stale["stale"] is True and stale["trade_date"] == "2026-11-20"
+    assert missing["price"] is None
+    assert missing["change_pct"] is None
+    assert missing["amount"] is None
+    assert missing["quote_missing"] is True
+    assert missing["stale"] is False
+    assert any("不能据此断停牌" in note for note in result.extra["notes"])
+
+
+def test_sector_members_turnover_present_and_missing_counted() -> None:
+    """有流通股本的出换手率，没有的仍为 null 并计入缺口（不填 0）。"""
+    rows = [
+        _row("600000", turnover_pct=Decimal("0.0150")),
+        _row("600001", turnover_pct=None),
+    ]
+    scope, _ = _scope(meta=None, rows=rows)
+    result = asyncio.run(GetSectorMembers(scope).execute("BK1036"))
+    assert result.fact is not None
+    assert result.fact["members"][0]["turnover_pct"] == "0.0150"
+    assert result.fact["members"][1]["turnover_pct"] is None
+    assert result.fact["turnover_missing_count"] == 1
+    # 缺口字段仍在，且说明缺股本给 null、有数时不填 0
+    assert "turnover_missing_count" in result.fact["gap_fields"]["turnover_pct"]
+    assert any("turnover_pct=null" in note for note in result.extra["notes"])
+
+
+def test_sector_members_kind_mismatch_is_rejected_before_member_query():
+    scope, repo = _scope(meta={"board_name": "半导体", "kind": "concept"}, rows=[_row("600000")])
+    usecase = GetSectorMembers(scope)
     with pytest.raises(InvalidArgument) as exc:
         asyncio.run(usecase.execute("BK1036", kind="industry"))
     assert exc.value.code == "invalid_argument.sector_kind_mismatch"
-    assert port.calls == []  # 校验失败不打上游
+    assert repo.calls == [("meta", "BK1036")]  # 校验失败不查成分
 
 
 def test_sector_members_kind_without_local_meta_only_notes():
-    port = _SnapshotPort([_Member("600000")])
-    result = asyncio.run(
-        GetSectorMembers(port, _scope(meta=None)).execute("BK9999", kind="industry")
-    )
+    scope, _ = _scope(meta=None, rows=[_row("600000")])
+    result = asyncio.run(GetSectorMembers(scope).execute("BK9999", kind="industry"))
     assert result.fact is not None
     assert result.fact["kind"] == "industry"
     assert any("kind 未校验" in note for note in result.extra["notes"])
 
 
+def test_sector_members_empty_is_gap_not_empty_list():
+    scope, repo = _scope(meta=None, rows=[])
+    result = asyncio.run(GetSectorMembers(scope).execute("BK9999"))
+    assert result.fact is None
+    assert result.gap == "sector_members.empty"
+    assert repo.calls == [("meta", "BK9999"), ("members", "BK9999")]
+    assert any("16:00" in note for note in result.extra["notes"])
+
+
 def test_sector_members_rejects_unknown_kind():
-    usecase = GetSectorMembers(_SnapshotPort([]), _scope())
+    scope, _ = _scope()
+    usecase = GetSectorMembers(scope)
     with pytest.raises(InvalidArgument):
         asyncio.run(usecase.execute("BK1036", kind="theme"))
 
@@ -128,7 +196,8 @@ def test_seal_series_empty_is_gap_not_zero():
         "daily": [],
         "latest_ts": None,
     }
-    result = asyncio.run(GetSealSeries(_scope(series=series)).execute("002199"))
+    scope, _ = _scope(series=series)
+    result = asyncio.run(GetSealSeries(scope).execute("002199"))
     assert result.fact is None
     assert "seal_series.empty" in result.gap
     assert any("10:00/11:00/14:30/15:00" in note for note in result.extra["notes"])
@@ -150,8 +219,9 @@ def test_seal_series_returns_slots():
         "daily": [{"trade_date": "2026-11-21", "point_count": 1}],
         "latest_ts": None,
     }
+    scope, _ = _scope(series=series)
     result = asyncio.run(
-        GetSealSeries(_scope(series=series)).execute("002199", trade_date=date(2026, 11, 21))
+        GetSealSeries(scope).execute("002199", trade_date=date(2026, 11, 21))
     )
     assert result.fact is not None
     assert result.fact["code"] == "002199"
@@ -159,7 +229,8 @@ def test_seal_series_returns_slots():
 
 
 def test_seal_series_rejects_bad_code():
-    usecase = GetSealSeries(_scope(series={"slots": []}))
+    scope, _ = _scope(series={"slots": []})
+    usecase = GetSealSeries(scope)
     with pytest.raises(InvalidArgument):
         asyncio.run(usecase.execute("东晶电子"))
 
