@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-11-20
+updated: 2026-11-24
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -76,7 +76,13 @@ backend/tests/
 cd backend && .venv/Scripts/python.exe -m ruff check app scripts tests   # 风格/未用导入
 cd backend && .venv/Scripts/python.exe -m mypy app/trading/application     # 类型
 cd frontend && npm run typecheck                                           # 前端类型
+cd frontend && npm test                                                    # 前端纯逻辑单测（node:test）
 ```
+
+- **前端单测**用 Node 内置 `node:test`（不引 vitest/jest）：Node 24 能直接跑 `.ts`（类型擦除），
+  所以测试文件里只能写纯逻辑——不碰 JSX、不碰 React 组件。放 `src/lib/*.test.ts`，`npm test`
+  用 `node --test "src/**/*.test.ts"` 扫全目录；`tsc -b` 也照常类型检查它们。
+  典型对象：解包/映射/AI 状态串这类「错了页面就空白」的纯函数（如 `src/lib/account-scope.ts`）。
 
 - `mypy` 配置在 `backend/pyproject.toml`（`explicit_package_bases = true`，否则 `app.x` 和 `x` 会被
   当成两个模块报 "Source file found twice"）。

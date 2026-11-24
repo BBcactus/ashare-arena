@@ -1,12 +1,16 @@
 /**
  * trading 查询/变更定义（TanStack Query）。
- * queryKey 约定：['portfolio', resource, ...params]。
+ * queryKey 约定：['portfolio', resource, accountId, agentId, ...params]。
  *
- * `accountId` 传了就精确到某个账户（账户详情页用）；不传走后端默认绑定
- * （老「我的」页与 agent 侧的默认账户语义保持不变）。
+ * 这些接口都是 **agent 通道**：后端用 `X-Arena-Agent` 定位 agent，再校验该 agent 有没有
+ * 绑到这个账户。所以这里一律要求传 `TradeScope`（账户 + 该账户绑定的 agent，见
+ * `@/lib/account-scope`）——作用域为 null 时查询不发、写操作不许提交。
+ * 别退回「不带 agentId = 用全局选中的 agent」：用户切过 agent 之后，
+ * 账户详情的三个列表会变成 404 空白（item 154 的根因）。
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import type { TradeScope } from "@/lib/account-scope";
 import { apiGet, apiPost } from "@/lib/api";
 import type {
   AccountFact,
@@ -23,26 +27,30 @@ export interface PlaceOrderInput {
   price: string;
   qty: number;
   reason?: string;
-  /** 指定账户；不传由后端按默认绑定解析。 */
-  account_id?: number;
+}
+
+/** 作用域两段摊进 queryKey，换账户或换 agent 都是不同的缓存条目。 */
+function scopeKey(scope: TradeScope | null): [number | null, number | null] {
+  return [scope?.accountId ?? null, scope?.agentId ?? null];
 }
 
 /**
  * 账户概览（资金三态 + 持仓市值）：3s 刷新。
  *
- * ⚠️ 后端 `GET /portfolio/account` 目前**不接受** `account_id`（忽略该参数，永远返回默认账户）。
- * 非默认账户页面不要依赖它取资金——账户详情页传入自己的 `available_cash` 并设置
- * `enabled=false`，免得请求回来了却是别的账户的钱。
+ * `GET /portfolio/account` 接受 `account_id`，但仍是按 agent 绑定解析账户的
+ * （`resolve_account`）：agent 与账户不匹配就 404，所以必须成对传作用域。
  */
-export function useAccount(accountId?: number | null, enabled = true) {
+export function useAccount(scope: TradeScope | null) {
   return useQuery({
-    queryKey: ["portfolio", "account", accountId ?? null],
+    queryKey: ["portfolio", "account", ...scopeKey(scope)],
     queryFn: () =>
-      apiGet<ToolResult<AccountFact>>("/portfolio/account", {
-        account_id: accountId ?? undefined,
-      }),
+      apiGet<ToolResult<AccountFact>>(
+        "/portfolio/account",
+        { account_id: scope?.accountId },
+        { agentId: scope?.agentId ?? null },
+      ),
     refetchInterval: 3000,
-    enabled,
+    enabled: scope !== null,
   });
 }
 
@@ -52,56 +60,66 @@ function itemsOf<T>(r: ToolResult<{ items: T[]; count: number }>): ToolResult<T[
 }
 
 /** 持仓：3s 刷新。 */
-export function usePositions(accountId?: number | null) {
+export function usePositions(scope: TradeScope | null) {
   return useQuery({
-    queryKey: ["portfolio", "positions", accountId ?? null],
+    queryKey: ["portfolio", "positions", ...scopeKey(scope)],
     queryFn: async () =>
       itemsOf<PositionItem>(
         await apiGet<ToolResult<{ items: PositionItem[]; count: number }>>(
           "/portfolio/position",
-          { account_id: accountId ?? undefined },
+          { account_id: scope?.accountId },
+          { agentId: scope?.agentId ?? null },
         ),
       ),
     refetchInterval: 3000,
+    enabled: scope !== null,
   });
 }
 
 /** 委托：2s 刷新（撮合每 3s 一轮，订单状态变化要跟手）。 */
-export function useOrders(limit = 50, accountId?: number | null) {
+export function useOrders(limit = 50, scope: TradeScope | null = null) {
   return useQuery({
-    queryKey: ["portfolio", "orders", limit, accountId ?? null],
+    queryKey: ["portfolio", "orders", ...scopeKey(scope), limit],
     queryFn: async () =>
       itemsOf<OrderItem>(
         await apiGet<ToolResult<{ items: OrderItem[]; count: number }>>(
           "/portfolio/order",
-          { limit, account_id: accountId ?? undefined },
+          { limit, account_id: scope?.accountId },
+          { agentId: scope?.agentId ?? null },
         ),
       ),
     refetchInterval: 2000,
+    enabled: scope !== null,
   });
 }
 
 /** 成交：5s 刷新。 */
-export function useTrades(limit = 50, accountId?: number | null) {
+export function useTrades(limit = 50, scope: TradeScope | null = null) {
   return useQuery({
-    queryKey: ["portfolio", "trades", limit, accountId ?? null],
+    queryKey: ["portfolio", "trades", ...scopeKey(scope), limit],
     queryFn: async () =>
       itemsOf<TradeItem>(
         await apiGet<ToolResult<{ items: TradeItem[]; count: number }>>(
           "/portfolio/trade",
-          { limit, account_id: accountId ?? undefined },
+          { limit, account_id: scope?.accountId },
+          { agentId: scope?.agentId ?? null },
         ),
       ),
     refetchInterval: 5000,
+    enabled: scope !== null,
   });
 }
 
 /** 下单：成功后立刻刷新账户/持仓/委托/成交。 */
-export function usePlaceOrder() {
+export function usePlaceOrder(scope: TradeScope | null) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: PlaceOrderInput) =>
-      apiPost<ToolResult<OrderFact>>("/order", input),
+      apiPost<ToolResult<OrderFact>>(
+        "/order",
+        { ...input, account_id: scope?.accountId },
+        { agentId: scope?.agentId ?? null },
+      ),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["portfolio"] });
     },
@@ -109,11 +127,15 @@ export function usePlaceOrder() {
 }
 
 /** 撤单。 */
-export function useCancelOrder() {
+export function useCancelOrder(scope: TradeScope | null) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (orderId: number) =>
-      apiPost<ToolResult<OrderFact>>(`/order/${orderId}/cancel`, {}),
+      apiPost<ToolResult<OrderFact>>(
+        `/order/${orderId}/cancel`,
+        {},
+        { agentId: scope?.agentId ?? null },
+      ),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["portfolio"] });
     },
