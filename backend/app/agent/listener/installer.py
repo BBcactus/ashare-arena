@@ -52,6 +52,7 @@ from app.agent.listener.acp_probe import (
     AdapterProbe,
     probe_adapter,
 )
+from app.agent.listener.console_output import configure_stdout_and_stderr, emit
 from app.agent.listener.daemon import FileLock
 from app.agent.listener.runner import PRESETS
 from app.agent.listener.win_console import decode_console, run_win
@@ -1162,6 +1163,9 @@ def _spec_from_args(args: argparse.Namespace) -> InstallSpec:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 中文 Windows 控制台是 GBK，✓/✗ 会让 print 抛 UnicodeEncodeError 直接崩掉安装器。
+    # 入口先探测一次：能安全切 UTF-8 就切，切不了就把符号退化 [OK]/[!!]（见 console_output.py）。
+    style = configure_stdout_and_stderr()
     parser = argparse.ArgumentParser(
         prog="app.agent.listener.installer",
         description="把监听进程装成登录自启的系统任务（按 agent 隔离）",
@@ -1229,12 +1233,11 @@ def main(argv: list[str] | None = None) -> int:
             "transport_note": acp.summary,
         }
         if args.json:
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            emit(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             for check in checks:
-                mark = "✓" if check.ok else "✗"
-                print(f"{mark} {check.name}: {check.detail}")
-            print(f"传输：{acp.summary}")
+                emit(f"{style.mark(check.ok)} {check.name}: {check.detail}")
+            emit(f"传输：{acp.summary}")
         return 0 if ok else 1
 
     if args.command in ("status", "uninstall") and not spec.agent_id:
@@ -1243,15 +1246,15 @@ def main(argv: list[str] | None = None) -> int:
         if len(found) == 1:
             spec.agent_id = found[0]
         elif len(found) > 1:
-            print(
+            emit(
                 f"本机装了多个 agent：{', '.join(str(i) for i in found)}；请加 --agent-id",
-                file=sys.stderr,
+                stream=sys.stderr,
             )
             return 2
         else:
-            print(
+            emit(
                 "没有找到已安装的 agent（旧布局需显式 --agent-id，例如 --agent-id 3）",
-                file=sys.stderr,
+                stream=sys.stderr,
             )
             return 2
 
@@ -1261,15 +1264,15 @@ def main(argv: list[str] | None = None) -> int:
         result = uninstall(spec_from_config(spec))
     else:
         payload = status(spec_from_config(spec))
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        emit(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     if args.json:
-        print(json.dumps(result.to_payload(), ensure_ascii=False, indent=2))
+        emit(json.dumps(result.to_payload(), ensure_ascii=False, indent=2))
     else:
-        print(("✓ " if result.ok else "✗ ") + result.message)
+        emit(style.mark(result.ok) + " " + result.message)
         if result.transport_note:
-            print(f"传输：{result.transport_note}")
+            emit(f"传输：{result.transport_note}")
     return 0 if result.ok else 1
 
 
