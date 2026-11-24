@@ -26,6 +26,8 @@ FS_ALL = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
 FIELDS = "f12,f14,f2,f3,f5,f6,f8,f15,f16,f17,f18"
 PAGE_SIZE = 100  # 东财 clist 的 pz 上限就是 100
 MAX_PAGES = 80  # 全市场 5900+ 只，滚 60 页足够，留余量
+# 东财 f5（成交量）的单位是「手」，本项目全库统一存「股」
+HUNDRED = 100
 _SLEEP = 0.05
 AUCTION_HEADERS = {
     "User-Agent": (
@@ -71,7 +73,9 @@ def parse_auction_row(item: dict) -> AuctionTick | None:
         prev_close=prev_close,
         # f3 是百分数（10.00 = +10%），domain 口径是比例，落库前 /100
         change_pct=(change_pct / Decimal(100)).quantize(Decimal("0.0001")) if change_pct is not None else None,
-        auction_volume=int(volume) if volume is not None else None,
+        # f5 是「手」，`auction_volume` 与 kline_daily.volume 一样存「股」（item 181：
+        # 这里原先漏了 ×100，2026-11-20 / 11-24 的竞价量因此按手入库）
+        auction_volume=int(volume * HUNDRED) if volume is not None else None,
         auction_amount=_num(item.get("f6")),
         limit_up=limit_up,
         is_limit=bool(limit_up is not None and price >= limit_up - Decimal("0.005")),

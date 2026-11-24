@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
@@ -31,6 +32,7 @@ from app.marketdata.domain.models import (
 )
 from app.marketdata.domain.sentiment import normalize_premium_ratio
 from app.marketdata.domain.turnover import turnover_rate
+from app.marketdata.domain.volume_unit import is_volume_unit_suspect
 from app.marketdata.infrastructure.models import (
     AuctionDaily,
     DtPool,
@@ -71,6 +73,8 @@ from app.marketdata.infrastructure.models import (
 )
 from app.shared.kernel.pagination import page_meta
 from app.shared.kernel.trading_rules import normalize_code
+
+logger = logging.getLogger(__name__)
 
 _POOL_TABLES = {"zt": ZtPool, "zb": ZbPool, "dt": DtPool}
 
@@ -781,7 +785,24 @@ class SqlSyncRepository:
         `repair_zero=True` 是给「当日全市场快照」用的唯一例外：只更新
         `volume=0 / amount 为 NULL 或 0 / close=0` 的已知坏占位行（历史遗留的
         「缺数据当 0」痕迹），正常行仍然一根都不碰。
+
+        **单位守卫**（item 181）：`volume` 与 `amount/close` 量级差 20 倍以上的行直接丢弃，
+        不写也不改（判据见 `domain/volume_unit.py`）。这里是所有日线写入的最后一关——
+        在线用例会在 gap 里说明丢了几根，脚本直连本方法时至少留下 warning 日志。
         """
+        suspect = [
+            bar
+            for bar in bars
+            if is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
+        ]
+        if suspect:
+            sample = "、".join(f"{bar.code} {bar.trade_date.isoformat()}" for bar in suspect[:5])
+            logger.warning(
+                "日线单位可疑，已拒绝写入 %d 根（volume 与 amount/close 量级差 20 倍以上，疑似按手）：%s",
+                len(suspect),
+                sample,
+            )
+            bars = [bar for bar in bars if not is_volume_unit_suspect(bar.volume, bar.close, bar.amount)]
         if not bars:
             return 0
         rows = [

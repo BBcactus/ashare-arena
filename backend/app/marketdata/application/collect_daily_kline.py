@@ -14,6 +14,9 @@
 - **可续跑**：进度就是 `kline_daily` 里已落库的行——中断后重跑，`latest_dates` 已到 end 的
   票不会再被逐只拉；当日批量快照幂等且只有约 60 个请求，重跑代价可忽略。
 - **限速**：逐只回补仍按 `throttle` 串行；批量快照只在收盘后跑，不占盘中带宽。
+- **单位守卫**（item 181）：`volume` 与 `amount/close` 量级差 20 倍以上（典型是上游按「手」
+  给、我们按「股」存）的 bar **不写**，按 `volume_unit_suspect` 写进 gap；不猜、不自动 ×100，
+  重采才可能拿到对的值（判据见 `domain/volume_unit.py`）。
 """
 from __future__ import annotations
 
@@ -26,10 +29,12 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING
 
+from app.marketdata.domain.volume_unit import is_volume_unit_suspect, volume_unit_gap
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import MARKET_CLOSE, now_cn, to_beijing_iso, to_cn
 
 if TYPE_CHECKING:
+    from app.marketdata.domain.models import DailyBar
     from app.marketdata.domain.ports import (
         DailyKlinePort,
         DailySnapshotPort,
@@ -149,6 +154,8 @@ class CollectDailyKline:
             snapshot_used = False
             snapshot_fetched = 0
             snapshot_written = 0
+            #: 单位可疑、拒绝写入的 bar（最后统一报进 gap）
+            suspect: list[DailyBar] = []
 
             # 当日截面：只在一个很窄的条件成立时用批量接口——目标日就是今天、
             # 已过收盘、且日历确认今天是交易日。盘中 / 历史回补 / 节假日手动跑
@@ -177,12 +184,23 @@ class CollectDailyKline:
                         presence = await repo.kline_presence_on(end)  # type: ignore[attr-defined]
                         # 传了 codes 就只写这个范围（脚本/修复用的定向回补不该顺手写全市场）
                         scope = set(universe) if codes is not None else None
-                        need = [
+                        candidates = [
                             bar
                             for bar in snapshot.bars
                             if (scope is None or bar.code in scope)
                             and _zero_placeholder(presence.get(bar.code))
                         ]
+                        # 单位守卫：量级不对的 bar 不写（写进去就是 100 倍的错），改报 gap
+                        need = [
+                            bar
+                            for bar in candidates
+                            if not is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
+                        ]
+                        suspect.extend(
+                            bar
+                            for bar in candidates
+                            if is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
+                        )
                         if need:
                             snapshot_written = await repo.upsert_kline_daily(  # type: ignore[attr-defined]
                                 need, ingested_at=as_of, repair_zero=True
@@ -265,6 +283,10 @@ class CollectDailyKline:
                         # 当日还没收盘：这半根 bar 写进去就再也改不回来了
                         skipped += 1
                         continue
+                    if is_volume_unit_suspect(bar.volume, bar.close, bar.amount):
+                        # 单位明显不对（按手入库那类）：不写、不猜，报 gap 等人收
+                        suspect.append(bar)
+                        continue
                     buffer.append(bar)
 
                 fetched += len(bars)
@@ -288,6 +310,15 @@ class CollectDailyKline:
                 inserted += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
                     buffer, ingested_at=as_of
                 )
+
+            if suspect:
+                sample = "、".join(
+                    f"{bar.code} {bar.trade_date.isoformat()}" for bar in suspect[:5]
+                )
+                logger.warning(
+                    "日线单位可疑 %d 根，已拒绝写入（疑似按手入库）：%s", len(suspect), sample
+                )
+                gaps.append(volume_unit_gap(len(suspect), sample, fetched))
 
         return self._result(
             beg,

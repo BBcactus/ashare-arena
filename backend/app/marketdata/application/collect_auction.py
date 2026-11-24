@@ -10,10 +10,11 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from typing import TYPE_CHECKING
 
+from app.marketdata.domain.volume_unit import is_volume_unit_suspect, volume_unit_gap
 from app.shared.kernel.time import now_cn, to_beijing_iso, to_cn, trade_date_of
 
 if TYPE_CHECKING:
@@ -94,11 +95,23 @@ class CollectAuction:
 
         valid: list[AuctionTick] = []
         seen: set[str] = set()
+        suspect = 0
         for row in rows:
             if row.code in seen or row.auction_price <= 0:
                 continue
             seen.add(row.code)
+            if is_volume_unit_suspect(
+                row.auction_volume, row.auction_price, row.auction_amount
+            ):
+                # 单位明显不对（按手入库那类）：价格/金额照常留，**量置空**不猜，
+                # 空值在库里是 NULL（不是 0），最后按 gap 报出来
+                suspect += 1
+                row = replace(row, auction_volume=None)
             valid.append(row)
+        if suspect:
+            gaps.append(
+                volume_unit_gap(suspect, "auction_daily", len(rows), action="量已置空")
+            )
         if not valid:
             return self._skipped("empty", as_of, trade_date, gaps)
 
