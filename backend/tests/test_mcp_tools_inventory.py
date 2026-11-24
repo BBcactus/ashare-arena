@@ -28,7 +28,7 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）
 #: + 议程收尾 1（agenda_done）+ 订阅 2（subscribe_list / subscribe_update）+ 外盘 1（overseas_get）
 #: + 行情补全 7（item 147：个股详情/排行/指数/板块榜/资金池/跌停池/涨停原因）。
-EXPECTED_TOOL_COUNT = 78
+EXPECTED_TOOL_COUNT = 79
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {

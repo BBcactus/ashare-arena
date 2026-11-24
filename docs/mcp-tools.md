@@ -46,21 +46,23 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 对齐柜台 | 参数（以代码为准） | 返回 fact |
 |---|---|---|---|---|
-| 1 | `order_place` | OrderInsert | code, side, price, qty, reason, confirmed=False | order_id / status=submitted / est_fee |
-| 2 | `order_cancel` | OrderCancel | order_id | status / 释放的冻结资金与数量 |
-| 3 | `order_query` | OrderQuery | order_id?（省略=当日全部） | 单笔或 items[]（含 filled_qty/status/reason） |
-| 4 | `trade_query` | TradeQuery | — | items[]（code/side/price/qty/fee/traded_at） |
-| 5 | `position_query` | PositionQuery | — | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl） |
-| 6 | `account_query` | CapitalQuery | — | cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl |
-| 7 | `ledger_get` | CapitalFlow | limit=100 | entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note） |
-| 8 | `risk_status_get` | — | — | enabled/by/reason/since（全局 kill_switch） |
-| 9 | `risk_breakers_get` | — | status=active, limit=50 | items[]（kind/status/day/loss_pct/limit_pct/equity/triggered_at） |
+| 1 | `order_place` | OrderInsert | code, side, price, qty, reason, confirmed=False, account_id? | order_id / account_id / account_name / source / status=submitted / est_fee |
+| 2 | `order_cancel` | OrderCancel | order_id, account_id? | status / account_id / account_name / source / 释放的冻结资金与数量 |
+| 3 | `order_query` | OrderQuery | order_id?（省略=当日全部）, account_id? | 单笔或 items[]（含 filled_qty/status/reason），account_id/account_name/source |
+| 4 | `trade_query` | TradeQuery | account_id? | items[]（code/side/price/qty/fee/traded_at），account_id/account_name/source |
+| 5 | `position_query` | PositionQuery | account_id? | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl），account_id/account_name/source |
+| 6 | `account_list` | AccountList | — | items[]（account_id/name/source/contest_id/cash/equity/position_count/is_default） |
+| 7 | `account_query` | CapitalQuery | account_id? | account_id/account_name/source/contest_id/cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl |
+| 8 | `ledger_get` | CapitalFlow | limit=100 | entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note） |
+| 9 | `risk_status_get` | — | — | enabled/by/reason/since（全局 kill_switch） |
+| 10 | `risk_breakers_get` | — | status=active, limit=50 | items[]（kind/status/day/loss_pct/limit_pct/equity/triggered_at） |
 
-> 这 6 个（`order_place` / `order_cancel` / `order_query` / `trade_query` / `position_query` / `account_query`）是 agent 操作的**最小闭环**：下单→撤单→查委托→查成交→查持仓→查资金；`ledger_get` 看钱怎么动，`risk_status_get` / `risk_breakers_get` 解释「为什么被拒」。
+> 这 7 个（`account_list` / `order_place` / `order_cancel` / `order_query` / `trade_query` / `position_query` / `account_query`）是 agent 操作的**最小闭环**：认户→下单→撤单→查委托→查成交→查持仓→查资金；`ledger_get` 看钱怎么动，`risk_status_get` / `risk_breakers_get` 解释「为什么被拒」。
 
 ### 交易类硬约束（防跑偏）
 
 - `order_place` 的 `reason` 必填（≤200 字），落 audit_log；没有理由的委托拒单。
+- **多账户（item 159）**：六个账户类工具都收可选 `account_id`；不传走**默认户**（个人户优先——最早绑定的 `source='personal'`，没有个人户才退到比赛户），传了没绑过的户 404 `account.not_found`。响应回显 `account_id` / `account_name` / `source`，所以**动钱之前先 `account_list` 看清自己在哪个户上**。比赛账户可正常交易（owner 2026-11-24 定），但 `withdrawable_cash` 恒 0（资金锁定到赛后结算）。
 - `order_place` 是**入队**（status=submitted），不是成交；成交必须查 `trade_query`。
 - `order_place` 的 `confirmed=true` 只对 L1 半自动档买入强制；卖出不需要（保证能止损离场）；L0 档一律拒。
 - `order_cancel` 是异步受理，最终状态用 `order_query` 确认；已成交不可撤。
@@ -73,21 +75,21 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
-| 10 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of |
-| 11 | `kline_get` | code, period=1d, count=100, adjust=qfq | fact.code/period/adjust/count/bars[]（trade_date/open/high/low/close/volume/amount） |
-| 12 | `minute_get` | code, trade_date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated |
-| 13 | `limit_up_pool_get` | trade_date?, page=1, page_size=200 | date/count/max_board/items[]（code/name/board/streak；`stocks` 是同页别名）+ pagination/truncated/page_note |
-| 14 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
-| 15 | `dragon_tiger_get` | trade_date? | trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；`rows` 是同页别名）+ pagination |
-| 16 | `lhb_seats_get` | trade_date?, code? | stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]） |
-| 17 | `sector_flow_get` | kind=industry, page=1, page_size=200 | fact.kind/trade_date/count/items[]（name/change_pct/net_inflow/main_inflow；`sectors` 是同页别名）+ notes[] + pagination/truncated/page_note |
-| 18 | `sector_water_get` | kind=industry, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
-| 19 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
-| 20 | `sprint_pool_get` | page=1, page_size=200 | trade_date/count/items[]（强势股，仅当日；`stocks` 是同页别名）+ pagination/truncated/complete/page_note |
-| 21 | `broken_board_pool_get` | trade_date?, page=1, page_size=200 | trade_date/count/items[]（炸板池；`stocks` 是同页别名）+ pagination/truncated/page_note |
-| 22 | `auction_get` | trade_date?, limit=50, page=1, page_size? | rows[]/items[]（按竞价额倒序，09:25 定盘）+ count + pagination/truncated/complete/page_note（`count` 是当日总数，真库约 5500） |
-| 23 | `news_get` | limit=20, page=1 | count/items[]（title/published_at/source/url；`news` 是同页别名）+ total + pagination/truncated/complete/page_note/scan_truncated |
-| 24 | `overseas_get` | symbols? | items[]（symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source）+ summary |
+| 11 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of |
+| 12 | `kline_get` | code, period=1d, count=100, adjust=qfq | fact.code/period/adjust/count/bars[]（trade_date/open/high/low/close/volume/amount） |
+| 13 | `minute_get` | code, trade_date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated |
+| 14 | `limit_up_pool_get` | trade_date?, page=1, page_size=200 | date/count/max_board/items[]（code/name/board/streak；`stocks` 是同页别名）+ pagination/truncated/page_note |
+| 15 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
+| 16 | `dragon_tiger_get` | trade_date? | trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；`rows` 是同页别名）+ pagination |
+| 17 | `lhb_seats_get` | trade_date?, code? | stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]） |
+| 18 | `sector_flow_get` | kind=industry, page=1, page_size=200 | fact.kind/trade_date/count/items[]（name/change_pct/net_inflow/main_inflow；`sectors` 是同页别名）+ notes[] + pagination/truncated/page_note |
+| 19 | `sector_water_get` | kind=industry, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
+| 20 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
+| 21 | `sprint_pool_get` | page=1, page_size=200 | trade_date/count/items[]（强势股，仅当日；`stocks` 是同页别名）+ pagination/truncated/complete/page_note |
+| 22 | `broken_board_pool_get` | trade_date?, page=1, page_size=200 | trade_date/count/items[]（炸板池；`stocks` 是同页别名）+ pagination/truncated/page_note |
+| 23 | `auction_get` | trade_date?, limit=50, page=1, page_size? | rows[]/items[]（按竞价额倒序，09:25 定盘）+ count + pagination/truncated/complete/page_note（`count` 是当日总数，真库约 5500） |
+| 24 | `news_get` | limit=20, page=1 | count/items[]（title/published_at/source/url；`news` 是同页别名）+ total + pagination/truncated/complete/page_note/scan_truncated |
+| 25 | `overseas_get` | symbols? | items[]（symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source）+ summary |
 
 > 以下列表接口**没有** MCP 工具，agent 目前只能走 REST：`/market/lhb/dates`（榜单日 1239）、
 > `/market/lhb/seats`（活跃席位 184）、`/market/lhb/profiles`（资金画像 93）。
@@ -124,13 +126,13 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
-| 69 | `stock_profile_get` | code | quote/extras/traits（board/is_st/industry）/limit_up/lhb/zt_reason/notes[] |
-| 70 | `ranking_get` | sort=change_pct, direction=desc, page=1, page_size=20 | items[]（code/name/price/change_pct/turnover_rate/amount）+ total + pagination |
-| 71 | `index_snapshot_get` | — | indexes[]（key/name/price/change/change_pct/as_of/source/stale）+ overseas[] |
-| 72 | `sector_board_get` | kind=industry, q?, sort=share, page=1, page_size=50 | boards[]（成交额占比/水位/分位/涨跌幅/涨停数）+ count + pagination |
-| 73 | `sector_pool_get` | kind=industry, limit=10 | kind/inflow[]/outflow[] + trade_date（资金流实际日） |
-| 74 | `limit_down_pool_get` | trade_date?, page=1, page_size=200 | trade_date/is_final/count/items[]（`stocks` 是同页别名）+ pagination/truncated/page_note |
-| 75 | `zt_reasons_get` | trade_date? | trade_date/is_final/count/stocks[]（code/name/reason/tags[]/limit_up_type/high_days/first_seal）+ notes[] |
+| 26 | `stock_profile_get` | code | quote/extras/traits（board/is_st/industry）/limit_up/lhb/zt_reason/notes[] |
+| 27 | `ranking_get` | sort=change_pct, direction=desc, page=1, page_size=20 | items[]（code/name/price/change_pct/turnover_rate/amount）+ total + pagination |
+| 28 | `index_snapshot_get` | — | indexes[]（key/name/price/change/change_pct/as_of/source/stale）+ overseas[] |
+| 29 | `sector_board_get` | kind=industry, q?, sort=share, page=1, page_size=50 | boards[]（成交额占比/水位/分位/涨跌幅/涨停数）+ count + pagination |
+| 30 | `sector_pool_get` | kind=industry, limit=10 | kind/inflow[]/outflow[] + trade_date（资金流实际日） |
+| 31 | `limit_down_pool_get` | trade_date?, page=1, page_size=200 | trade_date/is_final/count/items[]（`stocks` 是同页别名）+ pagination/truncated/page_note |
+| 32 | `zt_reasons_get` | trade_date? | trade_date/is_final/count/stocks[]（code/name/reason/tags[]/limit_up_type/high_days/first_seal）+ notes[] |
 
 §三之二的参数边界：
 - `stock_profile_get` 是**聚合读**：行情走 quote 端口（盘后自动读库），附加字段走东财 ulist；`extras=null` 表示附加字段缺失（`notes` 写原因），`limit_up`/`lhb`/`zt_reason=null` 表示当日不在该榜——都是「没有这一项」，不是 0。
@@ -145,9 +147,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
-| 76 | `sector_members_get` | code（BKxxxx）, kind?, page=1, page_size=200 | sector_code/sector_name/kind/count/members[]（code/name/price/change_pct/amount/turnover_pct）+ gap_fields + pagination |
-| 77 | `resolve_code_get` | q, limit=5 | query/count/exact/ambiguous/resolved/candidates[]（code/name/exchange=SH\|SZ\|BJ/board/is_st/price/change_pct） |
-| 78 | `seal_snapshot_get` | code, trade_date?, days=5 | code/name/dates[]/slots[]（trade_date/slot/ts/price/seal_amount/seal_ratio/break_count/board_count/first_limit_time/late）+ daily[] + latest_ts |
+| 33 | `sector_members_get` | code（BKxxxx）, kind?, page=1, page_size=200 | sector_code/sector_name/kind/count/members[]（code/name/price/change_pct/amount/turnover_pct）+ gap_fields + pagination |
+| 34 | `resolve_code_get` | q, limit=5 | query/count/exact/ambiguous/resolved/candidates[]（code/name/exchange=SH\|SZ\|BJ/board/is_st/price/change_pct） |
+| 35 | `seal_snapshot_get` | code, trade_date?, days=5 | code/name/dates[]/slots[]（trade_date/slot/ts/price/seal_amount/seal_ratio/break_count/board_count/first_limit_time/late）+ daily[] + latest_ts |
 
 §三之三的参数边界：
 - `sector_members_get`：`code` 是**板块代码**（`BK0475`），不是股票代码也不是板块名——名字先用 `resolve_code_get` 换成代码；`kind=industry/concept` **只校验不筛选**（板块代码本身唯一，行业/概念在上游 `clist/get b:BKxxxx` 上没有区别；给了 kind 就拿本地 `sector_meta` 对一下，对不上报 `invalid_argument.sector_kind_mismatch`，防止拿错代码看到别的板块）。成分股接口**不提供**封单额、连板数、首封时间、流通市值与权重，这些固定出现在 `fact.gap_fields` 里并写明该去哪个工具取（`limit_up_pool_get` / `seal_snapshot_get` / `stock_profile_get` / 板块详情），不要以为是漏字段。分页是**服务端切已取到的全量**（上游一次批量返回），`page_size` 上限 200。
@@ -158,17 +160,17 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 25 | `candidate_list` | trade_date?, role? | 龙头候选池（按 score 降序）。`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察；`trade_date` 缺省=最近一个已打分的交易日。返回 trade_date/role/count/items[]（code/name/score/role/dims/reasons） |
-| 26 | `candidate_get` | code, trade_date? | 单只候选的完整打分（七维明细 + 理由）。404 表示**该日没进候选池**（不是股票不存在） |
-| 27 | `desk_get` | — | 工作台：thesis/watchlist/open_questions/constraints |
-| 28 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
-| 29 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |
-| 30 | `agenda_done` | agenda_id, result_note_id? | 收尾一件惦记的事：pending/due → done。执行完就调，否则一直挂未结议程并占记忆快照；重复调用幂等（`changed=false`，不覆盖原结论） |
-| 31 | `note_add` | subject, claim, evidence, confidence | append-only，写错只能再写一条更正 |
-| 32 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
-| 33 | `plan_update` | plan_id, status, reason? | draft→active→triggered→executed，或置 invalidated/expired；`reason` 可选，写进计划状态时间线（owner 在「记忆」tab 能看到） |
-| 34 | `watch_create` | code, note, source=agent | 盯盘：条件满足时被唤醒，与 wake_schedule 分工 |
-| 35 | `watch_cancel` | code, source=agent | 按代码取消，幂等 |
+| 36 | `candidate_list` | trade_date?, role? | 龙头候选池（按 score 降序）。`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察；`trade_date` 缺省=最近一个已打分的交易日。返回 trade_date/role/count/items[]（code/name/score/role/dims/reasons） |
+| 37 | `candidate_get` | code, trade_date? | 单只候选的完整打分（七维明细 + 理由）。404 表示**该日没进候选池**（不是股票不存在） |
+| 38 | `desk_get` | — | 工作台：thesis/watchlist/open_questions/constraints |
+| 39 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
+| 40 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |
+| 41 | `agenda_done` | agenda_id, result_note_id? | 收尾一件惦记的事：pending/due → done。执行完就调，否则一直挂未结议程并占记忆快照；重复调用幂等（`changed=false`，不覆盖原结论） |
+| 42 | `note_add` | subject, claim, evidence, confidence | append-only，写错只能再写一条更正 |
+| 43 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
+| 44 | `plan_update` | plan_id, status, reason? | draft→active→triggered→executed，或置 invalidated/expired；`reason` 可选，写进计划状态时间线（owner 在「记忆」tab 能看到） |
+| 45 | `watch_create` | code, note, source=agent | 盯盘：条件满足时被唤醒，与 wake_schedule 分工 |
+| 46 | `watch_cancel` | code, source=agent | 按代码取消，幂等 |
 
 参数边界：
 - `candidate_list.trade_date` 省略取最近一个**已打分**交易日（打分盘后跑）；空 items 表示该日还没打分，不是没股票。
@@ -179,10 +181,10 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 36 | `watchlist_get` | source? | 我的自选池（source=agent 自己建 / user owner 建）；配套 watch_create/watch_cancel |
-| 37 | `plan_list` | status?, limit=50 | 我的计划列表；status 省略=全部，limit 1–200 |
-| 38 | `note_list` | subject?, limit=50 | 我的笔记（append-only，时间倒序）；limit 1–200 |
-| 39 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不返回 done/dropped，给 status 时精确筛（忽略 include_closed） |
+| 47 | `watchlist_get` | source? | 我的自选池（source=agent 自己建 / user owner 建）；配套 watch_create/watch_cancel |
+| 48 | `plan_list` | status?, limit=50 | 我的计划列表；status 省略=全部，limit 1–200 |
+| 49 | `note_list` | subject?, limit=50 | 我的笔记（append-only，时间倒序）；limit 1–200 |
+| 50 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不返回 done/dropped，给 status 时精确筛（忽略 include_closed） |
 
 参数边界：
 - 四个工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
@@ -195,12 +197,12 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 40 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
-| 41 | `wake_done` | session_id, outcome, summary, next_at? | 每轮必须调；不调到该任务类型的超时上限（会话档默认 6 小时）记 timeout 并重排 |
-| 42 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
-| 43 | `event_list` | types?, subject_id?, limit=20 | 读最近事件（倒序，上限 100） |
-| 44 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
-| 45 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
+| 51 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
+| 52 | `wake_done` | session_id, outcome, summary, next_at? | 每轮必须调；不调到该任务类型的超时上限（会话档默认 6 小时）记 timeout 并重排 |
+| 53 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
+| 54 | `event_list` | types?, subject_id?, limit=20 | 读最近事件（倒序，上限 100） |
+| 55 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
+| 56 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
 
 参数边界：
 - `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。
@@ -212,29 +214,29 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 46 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate/max_held_orders_per_day、打法 `playbook`（id/key/name）与 `additional_playbooks`（item 132）） |
-| 47 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
-| 48 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
-| 49 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
-| 50 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
-| 51 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
-| 52 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖 |
-| 53 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
-| 54 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；先看 mandate 再决定自己能不能这么做 |
-| 55 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / shared / agent_id；他人的私有角色 404 |
-| 56 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单；tags 只做展示分类 |
-| 57 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目 + 别人分享出来的条目** |
-| 58 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
-| 59 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>` |
-| 60 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
-| 61 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
-| 62 | `role_share` | name, shared | 把自己的角色分享给所有人用（`shared=true`）/ 撤回分享（`false`）；**分享只放宽可见，不改权限**——别人能看能用，仍然只有你能改；预设角色 422 `strategy.share.not_private`；幂等（返回 `changed`） |
-| 63 | `playbook_update` | key, template?, description?, name?, status? | 更新**自己生成**的打法，version 自增；`template` 给了就整段替换（至少 mode/sizing_pct/stop_loss_pct）；预设/他人打法只有管理员能改（403） |
-| 64 | `playbook_delete` | key | 删除**自己生成**的打法；**预设打法删不掉**（409 `playbook.preset_protected`，只能改或把 status 置 draft） |
-| 65 | `playbook_share` | key, shared | 把自己的打法分享给所有人用 / 撤回分享；口径与 `role_share` 一致（可改权限不随分享外放） |
-| 66 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；**apikey 可读自己的**（`GET /api/v1/agent/capital`，item 132）；分配/转出前先看 |
-| 67 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；**owner 专属**（apikey 调 `/my/*` 会 403 `auth.missing_token`，别重试） |
-| 68 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出）；同上，owner 专属 |
+| 57 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate/max_held_orders_per_day、打法 `playbook`（id/key/name）与 `additional_playbooks`（item 132）） |
+| 58 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
+| 59 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
+| 60 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
+| 61 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
+| 62 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
+| 63 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖 |
+| 64 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
+| 65 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；先看 mandate 再决定自己能不能这么做 |
+| 66 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / shared / agent_id；他人的私有角色 404 |
+| 67 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单；tags 只做展示分类 |
+| 68 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目 + 别人分享出来的条目** |
+| 69 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
+| 70 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>` |
+| 71 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
+| 72 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
+| 73 | `role_share` | name, shared | 把自己的角色分享给所有人用（`shared=true`）/ 撤回分享（`false`）；**分享只放宽可见，不改权限**——别人能看能用，仍然只有你能改；预设角色 422 `strategy.share.not_private`；幂等（返回 `changed`） |
+| 74 | `playbook_update` | key, template?, description?, name?, status? | 更新**自己生成**的打法，version 自增；`template` 给了就整段替换（至少 mode/sizing_pct/stop_loss_pct）；预设/他人打法只有管理员能改（403） |
+| 75 | `playbook_delete` | key | 删除**自己生成**的打法；**预设打法删不掉**（409 `playbook.preset_protected`，只能改或把 status 置 draft） |
+| 76 | `playbook_share` | key, shared | 把自己的打法分享给所有人用 / 撤回分享；口径与 `role_share` 一致（可改权限不随分享外放） |
+| 77 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；**apikey 可读自己的**（`GET /api/v1/agent/capital`，item 132）；分配/转出前先看 |
+| 78 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；**owner 专属**（apikey 调 `/my/*` 会 403 `auth.missing_token`，别重试） |
+| 79 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出）；同上，owner 专属 |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 
@@ -242,7 +244,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **9** + 行情 **15** + 行情补全 **7** + 打板细节 **3** + 分析 **11** + 自省 **4** + 唤醒 **6** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **78 个**。
+- 交易 **10** + 行情 **15** + 行情补全 **7** + 打板细节 **3** + 分析 **11** + 自省 **4** + 唤醒 **6** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **79 个**。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。
@@ -252,17 +254,27 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 ### 9.1 交易
 
 ```json
-// order_place 请求
+// order_place 请求（account_id 可选：不传走默认户=个人户优先）
 { "code": "600000", "side": "buy", "price": 10.87, "qty": 100,
-  "reason": "≤200字必填", "confirmed": false }
-// 返回 fact
-{ "order_id": 123, "status": "submitted", "est_fee": "5.00" }
+  "reason": "≤200字必填", "confirmed": false, "account_id": null }
+// 返回 fact（顶层回显账户维度，agent 每笔都知道自己在哪个户上）
+{ "order_id": 123, "account_id": 17, "account_name": "比赛户", "source": "contest",
+  "status": "submitted", "est_fee": "5.00" }
 ```
 
 ```json
-// order_query 请求：{ "order_id?": 123 }；省略即当日全部
+// account_list 返回 fact
+{ "items": [ { "account_id": 9, "name": "个人户", "source": "personal", "contest_id": null,
+               "cash": "142595.08", "equity": "160000.00", "position_count": 1,
+               "is_default": true } ],
+  "count": 1 }
+```
+
+```json
+// order_query 请求：{ "order_id?": 123, "account_id?": 17 }；省略即当日全部
 // 返回 fact（单笔或 items[]）
-{ "order_id": 123, "code": "600000", "side": "buy", "price": "10.87",
+{ "order_id": 123, "account_id": 17, "account_name": "比赛户", "source": "contest",
+  "code": "600000", "side": "buy", "price": "10.87",
   "qty": 100, "filled_qty": 0, "status": "submitted", "reason": "..." }
 ```
 

@@ -87,6 +87,9 @@ class PlaceOrderBody(BaseModel):
 
 class CancelOrderBody(BaseModel):
     reason: str = Field("", max_length=200)
+    account_id: int | None = Field(
+        None, ge=1, description="账户 id（多账户时显式指定；不传走默认户）"
+    )
 
 
 @router.get("/portfolio/account")
@@ -104,6 +107,28 @@ async def get_account(
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
             account_id=account_id,
+        )
+    return api_ok(result.to_dict())
+
+
+@router.get("/portfolio/accounts")
+async def list_accounts(
+    request: Request,
+    identity: AgentIdentityDep,
+):
+    """该 agent 全部未撤销绑定的账户（多账户维度，item 159）。
+
+    只列自己绑过的：别人的账户**压根不出现**（不是 403）。`source` 区分
+    personal / contest，`is_default` 标出「不传 `account_id` 时命中的户」。
+    """
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        result = await portfolio_uc.list_accounts(
+            repo,
+            container.market,
+            container.settings,
+            principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
         )
     return api_ok(result.to_dict())
 
@@ -192,7 +217,12 @@ async def list_ledger(
 
 
 @router.get("/order/{order_id}")
-async def get_order(request: Request, order_id: int, identity: AgentIdentityDep):
+async def get_order(
+    request: Request,
+    order_id: int,
+    identity: AgentIdentityDep,
+    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认户")] = None,
+):
     container = _container(request)
     async with container.repo_scope() as repo:
         result = await portfolio_uc.get_order(
@@ -201,6 +231,7 @@ async def get_order(request: Request, order_id: int, identity: AgentIdentityDep)
             order_id,
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
+            account_id=account_id,
         )
     return api_ok(_as_items(result))
 
@@ -263,6 +294,7 @@ async def cancel_order(
             reason=(body.reason if body else ""),
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
+            account_id=(body.account_id if body else None),
         )
     return api_ok(result.to_dict())
 

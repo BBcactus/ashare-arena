@@ -71,7 +71,13 @@ def _pool_payload(pool, active_accounts: int, deposit_limits=None) -> dict[str, 
         "total_capital": float(pool.total_capital),
         "available_capital": float(pool.available_capital),
         "allocated_capital": float(pool.allocated_capital),
-        "accounts": {"active": active_accounts, "limit": MAX_ACTIVE_ACCOUNTS},
+        # item 159：账户维度的口径写进返回，别让 agent 以为 active 数的是全部账户
+        # （比赛户也是账户，但本金池只数个人户，见 docs/risk-control.md「多账户」）。
+        "accounts": {
+            "active": active_accounts,
+            "limit": MAX_ACTIVE_ACCOUNTS,
+            "counting": "source=personal",
+        },
         "max_account_cash": float(MAX_ACCOUNT_CASH),
     }
     if deposit_limits is not None:
@@ -142,7 +148,11 @@ async def agent_capital(identity: AgentIdentityDep, request: Request):
                 "total_capital": 0.0,
                 "available_capital": 0.0,
                 "allocated_capital": 0.0,
-                "accounts": {"active": active, "limit": MAX_ACTIVE_ACCOUNTS},
+                "accounts": {
+                    "active": active,
+                    "limit": MAX_ACTIVE_ACCOUNTS,
+                    "counting": "source=personal",
+                },
                 "max_account_cash": float(MAX_ACCOUNT_CASH),
             }
         )

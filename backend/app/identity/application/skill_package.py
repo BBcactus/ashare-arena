@@ -6,7 +6,7 @@
 description，agent 不会主动用它。
 
 四条构建约束：
-- **正文要瘦**：`SKILL.md` 每次加载都进上下文，75 个工具的全量说明放 `references/`；
+- **正文要瘦**：`SKILL.md` 每次加载都进上下文，79 个工具的全量说明放 `references/`；
 - **references 按场景拆**：单份不超过 `REFERENCE_SIZE_BUDGET`（10KB ≈ 3k token），
   agent 按 `tools-index.md` 的路由只读需要的那一份，不把全量工具书塞进上下文；
 - **构建期现取**：references 读 `docs/`、打法与角色读种子数据、安装脚本读 listener 模块，
@@ -178,8 +178,8 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     (
         "tools-trading.md",
         "交易与账户",
-        "下单/撤单、查委托与成交、查持仓与资金、看风控状态与拒单口径",
-        "`order_place` `order_cancel` `order_query` `trade_query` `position_query` `account_query` `risk_status_get`",
+        "下单/撤单、查委托与成交、查持仓与资金、先看自己在哪个账户上、看风控状态与拒单口径",
+        "`account_list` `account_query` `position_query` `order_place` `order_cancel` `order_query` `trade_query` `risk_status_get`",
     ),
     (
         "tools-agent.md",
@@ -219,7 +219,7 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
         "tools-trading.md",
         "交易与账户工具",
-        "下单/撤单、查委托成交持仓资金、风控状态。字段级契约见文末。",
+        "下单/撤单、查委托成交持仓资金、账户维度与默认户口径、风控状态。字段级契约见文末。",
         ("二、交易类", "9.1 交易"),
     ),
     (

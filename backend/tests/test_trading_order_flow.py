@@ -992,6 +992,122 @@ async def test_get_order_principal_only_path_enforced():
         await get_order_uc(repo, _settings(), order.id, principal_id=99)
 
 
+# ------------------------------------------------- 账户维度（item 159）
+
+
+def _add_contest_account(
+    repo: FakeRepo, cash: str = "100000.00", *, account_id: int = 9
+) -> None:
+    repo.add_account(
+        Account(
+            id=account_id,
+            principal_id=1,
+            initial_capital=Decimal(cash),
+            cash=Decimal(cash),
+            withdrawable_cash=Decimal(cash),
+            source="contest",
+            contest_id=1,
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_default_account_prefers_personal_over_contest():
+    """不传 account_id → 默认户是**个人户**，即使比赛户被标成 is_default。"""
+    repo, market = _setup()
+    _add_contest_account(repo)
+    _bind(repo, 2, 1, default=False)  # 个人户
+    _bind(repo, 2, 9, default=True)  # 比赛户（仓库排序会把它排第一）
+
+    order = await _buy_as(repo, market, 2)
+
+    assert order.account_id == 1
+    assert repo.accounts[1].frozen_cash > 0
+    assert repo.accounts[9].frozen_cash == Decimal("0.00")
+
+
+@pytest.mark.asyncio
+async def test_default_account_falls_back_to_contest_when_only_contest_bound():
+    """只绑比赛户 → 默认户退到比赛户，且能正常下单（比赛账户可交易）。"""
+    repo = FakeRepo()
+    _add_contest_account(repo)
+    market = FakeMarket(_quote())
+    _bind(repo, 2, 9)
+
+    result = await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(
+            code="600000", side="buy", price=Decimal("10.00"), qty=100, agent_id=2
+        ),
+        principal_id=1,
+        now=NOW,
+    )
+
+    assert result.fact["account_id"] == 9
+    assert result.fact["source"] == "contest"
+    assert repo.accounts[9].frozen_cash > 0
+
+
+@pytest.mark.asyncio
+async def test_get_order_with_other_account_id_is_not_found():
+    """多账户下用错 account_id 查委托 → 404 `order.not_found`（不暴露单号存在）。"""
+    repo, market = _setup()
+    _add_contest_account(repo)
+    _bind(repo, 2, 1)
+    _bind(repo, 2, 9, default=False)
+    order = await _buy_as(repo, market, 2)
+
+    with pytest.raises(NotFound) as exc:
+        await get_order_uc(
+            repo, _settings(), order.id, principal_id=1, agent_id=2, account_id=9
+        )
+    assert exc.value.code == "order.not_found"
+
+    result = await get_order_uc(
+        repo, _settings(), order.id, principal_id=1, agent_id=2, account_id=1
+    )
+    assert result.fact["account_id"] == 1
+    assert result.fact["account_name"] == repo.accounts[1].name
+    assert result.fact["source"] == "personal"
+
+
+@pytest.mark.asyncio
+async def test_place_and_cancel_echo_account_dimension():
+    """下单/撤单响应顶层回显 account_name 与 source（嵌套 account 保持原样）。"""
+    repo, market = _setup()
+    _add_contest_account(repo)
+    _bind(repo, 2, 9)
+
+    result = await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(
+            code="600000",
+            side="buy",
+            price=Decimal("10.00"),
+            qty=100,
+            agent_id=2,
+            account_id=9,
+        ),
+        principal_id=1,
+        now=NOW,
+    )
+
+    assert result.fact["account_id"] == 9
+    assert result.fact["account_name"] == repo.accounts[9].name
+    assert result.fact["source"] == "contest"
+    assert result.fact["account"]["contest_id"] == 1
+
+    cancelled = await cancel_order(
+        repo, _settings(), result.fact["id"], principal_id=1, agent_id=2, account_id=9
+    )
+    assert cancelled.fact["account_id"] == 9
+    assert cancelled.fact["source"] == "contest"
+
+
 @pytest.mark.asyncio
 async def test_revoked_binding_loses_order_access():
     repo, market = _setup()

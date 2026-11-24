@@ -59,6 +59,8 @@ async def _positions_with_price(
 
 def _account_payload(account: Account, market_value: Decimal) -> dict:
     payload = account.to_payload()
+    # item 159：每条账户类响应都回显「在哪个户上」，agent 不用靠记忆猜自己动的是哪笔钱。
+    payload["account_name"] = account.name
     payload["market_value"] = str(market_value)
     payload["equity"] = str(
         (account.cash + market_value).quantize(Decimal("0.01"))
@@ -69,8 +71,70 @@ def _account_payload(account: Account, market_value: Decimal) -> dict:
     return payload
 
 
+def _account_echo(account: Account) -> dict:
+    """账户维度的最小回显：账户 id / 名称 / 来源（personal|contest）/ 比赛 id。"""
+    return {
+        "account_id": account.id,
+        "account_name": account.name,
+        "source": account.source,
+        "contest_id": account.contest_id,
+    }
+
+
 def _order_payload(order: Order) -> dict:
     return order.to_payload()
+
+
+async def list_accounts(
+    repo: TradingRepository,
+    market: MarketReadPort,
+    settings: Settings,
+    *,
+    principal_id: int | None = None,
+    agent_id: int | None = None,
+) -> ToolResult:
+    """该 agent **全部未撤销绑定**的账户（多账户维度，item 159）。
+
+    别人的账户**压根不出现**（不是 403，是查不到）；`source` 区分 personal / contest，
+    比赛户带 `contest_id`。`is_default` 标出「不传 `account_id` 时命中的那个户」
+    （个人户优先，见 `orders.resolve_account`），agent 每笔委托前先看它。
+    """
+    default = await resolve_account(repo, settings, principal_id, agent_id=agent_id)
+    if agent_id is None:
+        # 无 agent 身份（命令行/ dev 兜底）：只有一个 principal 账户，口径同 resolve_account。
+        accounts = [default]
+    else:
+        accounts = []
+        for binding in await repo.list_bindings_by_agent(agent_id):
+            account = await repo.get_account(binding.account_id)
+            if account is not None:
+                accounts.append(account)
+    items: list[dict] = []
+    gaps: list[str] = []
+    for account in accounts:
+        rows, account_gaps, market_value = await _positions_with_price(repo, market, account)
+        gaps.extend(f"#{account.id} {gap}" for gap in account_gaps)
+        items.append(
+            {
+                "account_id": account.id,
+                "name": account.name,
+                "source": account.source,
+                "contest_id": account.contest_id,
+                "cash": str(account.cash),
+                "equity": str((account.cash + market_value).quantize(Decimal("0.01"))),
+                "position_count": len(rows),
+                "is_default": account.id == default.id,
+            }
+        )
+    return ok(
+        {"items": items, "count": len(items)},
+        evidence=(
+            "账户为该 agent 全部未撤销绑定；equity=现金+市值（实时行情重估）；"
+            "is_default=不传 account_id 时命中的账户（个人户优先，没有个人户才退到第一条绑定）"
+        ),
+        gaps=gaps,
+        as_of=now_cn(),
+    )
 
 
 async def get_account(
@@ -104,7 +168,12 @@ async def list_positions(
         repo, settings, principal_id, agent_id=agent_id, account_id=account_id
     )
     rows, gaps, _ = await _positions_with_price(repo, market, account)
-    return ok(rows, evidence=f"共 {len(rows)} 只持仓", gaps=gaps, as_of=now_cn())
+    return ok(
+        {**_account_echo(account), "items": rows, "count": len(rows)},
+        evidence=f"共 {len(rows)} 只持仓",
+        gaps=gaps,
+        as_of=now_cn(),
+    )
 
 
 async def list_orders(
@@ -125,7 +194,11 @@ async def list_orders(
     parsed = [OrderStatus(s) for s in statuses] if statuses else None
     orders = await repo.list_orders(account.id, statuses=parsed, limit=limit)
     return ok(
-        [_order_payload(o) for o in orders],
+        {
+            **_account_echo(account),
+            "items": [_order_payload(o) for o in orders],
+            "count": len(orders),
+        },
         evidence=f"共 {len(orders)} 笔委托（最新在前）",
         as_of=now_cn(),
     )
@@ -145,7 +218,11 @@ async def list_trades(
     )
     trades = await repo.list_trades(account.id, limit=limit)
     return ok(
-        [t.to_payload() for t in trades],
+        {
+            **_account_echo(account),
+            "items": [t.to_payload() for t in trades],
+            "count": len(trades),
+        },
         evidence=f"共 {len(trades)} 笔成交（最新在前）",
         as_of=now_cn(),
     )
@@ -158,6 +235,7 @@ async def get_order(
     *,
     principal_id: int | None = None,
     agent_id: int | None = None,
+    account_id: int | None = None,
 ) -> ToolResult:
     from app.shared.kernel.errors import NotFound
 
@@ -167,4 +245,15 @@ async def get_order(
         repo, order.account_id, principal_id=principal_id, agent_id=agent_id
     ):
         raise NotFound(f"委托不存在: {order_id}", code="order.not_found")
-    return ok(_order_payload(order), evidence="委托状态", as_of=order.submitted_at)
+    # 传了 account_id 就是「我在这个户上查这笔单」：单子不在这户也一律「不存在」，
+    # 与 cancel_order 的归属口径一致（否则 agent 会以为单子在 A 户、实际在 B 户）。
+    if account_id is not None and order.account_id != account_id:
+        raise NotFound(f"委托不存在: {order_id}", code="order.not_found")
+    account = await repo.get_account(order.account_id)
+    if account is None:
+        raise NotFound(f"委托不存在: {order_id}", code="order.not_found")
+    return ok(
+        {**_account_echo(account), **_order_payload(order)},
+        evidence="委托状态",
+        as_of=order.submitted_at,
+    )

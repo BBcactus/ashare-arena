@@ -40,6 +40,8 @@ code_anchor: []
 | **龙头身份** | `judge_role` 的判定结果：真龙 / 空间板 / 卡位 / 跟风 / 补涨 / 伪龙头 / 观察；伪龙头 = 高位（≥3 板）但炸板≥2 或封单比<1.5%，总分 ×0.8 | 角色、role |
 | **收盘废单** | A 股委托**当日有效**（券商 GFO 口径）：收盘后仍未成交的部分自动失效，状态 `expired`，日终作业 15:05 执行；与"撤单"（`cancelled`，人或 agent 主动）是两件事 | 过期单、失效单、日终撤单 |
 | **未成交委托** | 状态为 `submitted` 或 `partial` 的委托（还有剩余股数在队列里等撮合） | 挂单、在途单、活动委托 |
+| **账户维度** | 一笔资金/持仓/委托属于哪个**具体账户**（`account_id`）。一个 agent 可同时绑个人户与比赛户，仓位与日亏**按账户各自算不合并**；账户类工具都收可选 `account_id`，响应回显 `account_id/account_name/source` | 多账户、子账户（指代时统一说"账户维度"） |
+| **默认户** | 请求不传 `account_id` 时命中的账户：**个人户优先**（`source='personal'` 里最早绑定的），没有个人户才退到第一条绑定（比赛户）。实现见 `backend/app/trading/application/orders.py:_default_binding_account` | 主账户、默认账户 |
 
 ## 二、时段语义（time-semantics）
 

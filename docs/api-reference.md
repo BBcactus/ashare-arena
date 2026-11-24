@@ -348,8 +348,11 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 ### 持仓/交易（trading，前端「我的→持仓」）
 
-账户按**请求身份**解析：带 apikey 取该 principal 最新账户（有比赛账户时命中比赛账户），
-dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_principal_id`。
+账户按**请求身份**解析：带 agent 身份时只认绑定（`agent_account_binding`，未撤销）；
+不传 `account_id` 命中**默认户**——**个人户优先**（最早绑定的 `source='personal'`），
+没有个人户才退到第一条绑定（比赛户），见 `backend/app/trading/application/orders.py`
+的 `_default_binding_account`。传了没绑过的账户 → 404 `account.not_found`。
+命令行脚本不带身份仍用 `dev_principal_id`。
 
 > **`account_id` 只能查「该 agent 绑定着的」账户**：这四个接口是 agent 通道，后端用
 > `X-Arena-Agent`（缺省取默认 agent）反查绑定关系，拿别的 agent 绑的账户来查一律 404
@@ -360,12 +363,14 @@ dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_prin
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/portfolio/account` | 资金三态（cash/frozen/available/withdrawable/equity） |
-| GET | `/portfolio/position` | 持仓列表 |
-| GET | `/portfolio/order?status=&date=` | 当日委托 |
-| GET | `/portfolio/trade?date=` | 当日成交 |
-| POST | `/order` | 下单（走风控前置：kill_switch → held 时段闸 → auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → mandate，返回已入队） |
-| POST | `/order/{id}/cancel` | 撤单（异步受理） |
+| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default`；没绑过返回 404 `account.not_bound` |
+| GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` |
+| GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id` |
+| GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
+| GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |
+| GET | `/portfolio/order/{id}?account_id=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
+| POST | `/order` | 下单（body 可选 `account_id`；走风控前置：kill_switch → held 时段闸 → auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → mandate，返回已入队） |
+| POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
 | POST | `/risk/kill-switch` | 置位 / 解除全局紧急停止（owner 通道，`{enabled, reason}`，审计 `system.kill_switch`，重复置位返回 `changed=false`） |

@@ -48,3 +48,92 @@ async def test_order_place_confirmed_defaults_false(monkeypatch: pytest.MonkeyPa
 
     await mcp_server.order_place(code="600000", side="buy", price=10.0, qty=100, reason="测试")
     assert captured["confirmed"] is False
+
+# ------------------------------------------------- 账户维度（item 159）
+
+TRADING_PATHS: dict[str, str] = {
+    "account_query": "/api/v1/portfolio/account",
+    "position_query": "/api/v1/portfolio/position",
+    "order_query": "/api/v1/portfolio/order",
+    "trade_query": "/api/v1/portfolio/trade",
+}
+
+
+@pytest.mark.parametrize(("tool", "path"), sorted(TRADING_PATHS.items()))
+async def test_account_id_is_passed_as_query_param(
+    monkeypatch: pytest.MonkeyPatch, tool: str, path: str
+) -> None:
+    """六个账户类工具都要把 `account_id` 透传到 REST（否则 agent 指定了也白指定）。"""
+    captured: dict[str, Any] = {}
+
+    async def fake_request(method: str, real_path: str, **kwargs: Any) -> dict[str, Any]:
+        captured["method"] = method
+        captured["path"] = real_path
+        captured["params"] = kwargs.get("params")
+        return {"fact": None, "gap": None, "evidence": "stub", "as_of": None}
+
+    monkeypatch.setattr(mcp_server, "_request", fake_request)
+
+    await getattr(mcp_server, tool)(account_id=17)
+
+    assert captured["method"] == "GET"
+    assert captured["path"] == path
+    assert captured["params"] == {"account_id": 17}
+
+
+@pytest.mark.parametrize("tool", sorted(TRADING_PATHS))
+async def test_omitted_account_id_sends_no_param(
+    monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    """不传 `account_id` 时**不能**拼一个 `account_id=None`：那会 422，默认户逻辑走不到。"""
+    captured: dict[str, Any] = {}
+
+    async def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        captured["params"] = kwargs.get("params")
+        return {"fact": None, "gap": None, "evidence": "stub", "as_of": None}
+
+    monkeypatch.setattr(mcp_server, "_request", fake_request)
+
+    await getattr(mcp_server, tool)()
+
+    assert captured["params"] is None
+
+
+async def test_account_list_calls_portfolio_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    async def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        captured["method"] = method
+        captured["path"] = path
+        return {"fact": None, "gap": None, "evidence": "stub", "as_of": None}
+
+    monkeypatch.setattr(mcp_server, "_request", fake_request)
+
+    await mcp_server.account_list()
+
+    assert captured["method"] == "GET"
+    assert captured["path"] == "/api/v1/portfolio/accounts"
+
+
+async def test_order_place_and_cancel_carry_account_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """下单 body 与撤单 body 都要能带 `account_id`，且不传时是 None（不报 422）。"""
+    captured: list[dict[str, Any]] = []
+
+    async def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        captured.append({"method": method, "path": path, **kwargs})
+        return {"fact": None, "gap": None, "evidence": "stub", "as_of": None}
+
+    monkeypatch.setattr(mcp_server, "_request", fake_request)
+
+    await mcp_server.order_place(
+        code="600000", side="buy", price=10.0, qty=100, reason="测试", account_id=17
+    )
+    await mcp_server.order_cancel(order_id=9, account_id=17)
+    await mcp_server.order_place(code="600000", side="buy", price=10.0, qty=100, reason="测试")
+    await mcp_server.order_cancel(order_id=9)
+
+    place_body = PlaceOrderBody(**captured[0]["json"])
+    assert place_body.account_id == 17
+    assert captured[1]["json"] == {"account_id": 17}
+    assert PlaceOrderBody(**captured[2]["json"]).account_id is None
+    assert captured[3]["json"] is None

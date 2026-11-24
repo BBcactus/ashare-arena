@@ -58,6 +58,7 @@ from app.trading.domain.mandate import (
 from app.trading.domain.matching import check_price
 from app.trading.domain.models import (
     Account,
+    AccountBinding,
     BookView,
     LedgerType,  # noqa: F401  (留作文档锚点：撤单不动资金流水)
     Order,
@@ -102,6 +103,37 @@ def parse_side(raw: str) -> Side:
         ) from exc
 
 
+def _binding_order(binding: AccountBinding) -> tuple[bool, float, int]:
+    """绑定时间的升序键：`created_at` 缺失的排最后，同一时刻按 id 升序。"""
+    created = binding.created_at
+    return (
+        created is None,
+        created.timestamp() if created is not None else 0.0,
+        binding.id or 0,
+    )
+
+
+async def _default_binding_account(
+    repo: TradingRepository, bindings: list[AccountBinding]
+) -> Account | None:
+    """默认户：**个人户优先**（`source='personal'` 里最早绑定的），没有个人户才退到第一条绑定。
+
+    为什么不直接取 `bindings[0]`：仓库按 `is_default` 倒序给第一条，现在这条恰好是个人户，
+    但那是数据巧合——agent 只绑了比赛户（`source='contest'`）时，默认户就该是比赛户。
+    比赛账户**可交易**（owner 2026-11-24 定），这里只决定「不传 account_id 时落到哪个户」。
+    """
+    fallback: Account | None = None
+    for binding in bindings:
+        fallback = await repo.get_account(binding.account_id)
+        if fallback is not None:
+            break
+    for binding in sorted(bindings, key=_binding_order):
+        account = await repo.get_account(binding.account_id)
+        if account is not None and account.source == "personal":
+            return account
+    return fallback
+
+
 async def resolve_account(
     repo: TradingRepository,
     settings: Settings,
@@ -112,8 +144,10 @@ async def resolve_account(
 ) -> Account:
     """按请求身份取账户；未带身份（如命令行脚本）退化到 `settings.dev_principal_id`。
 
-    同一 principal 可能既有个人账户也有比赛账户（`source='contest'`），仓库按 id 倒序
-    取最新一个 —— 比赛期间 agent 的下单落在比赛账户上，与大赛排行榜口径一致。
+    带 agent 身份时只认绑定（没绑定就不许下单）；未指定 `account_id` 走**默认户**——
+    **个人户优先**（最早绑定的个人账户），没有个人户才退到第一条绑定（见
+    `_default_binding_account`）。所以不传参数的 agent 看到的一律是同一个户，
+    要操作别的户必须显式传 `account_id`，并且必须绑过（否则 404 `account.not_found`）。
     """
     if agent_id is not None:
         # 带 agent 身份：只认绑定（用户口径：没绑定就不许下单）；显式 account_id 必须绑过
@@ -131,8 +165,7 @@ async def resolve_account(
                 "agent 尚未绑定任何证券账户，请先在「我的」页授权账户",
                 code="account.not_bound",
             )
-        binding = bindings[0]
-        hit = await repo.get_account(binding.account_id)
+        hit = await _default_binding_account(repo, bindings)
         if hit is None:
             raise NotFound("账户不存在", code="account.not_found")
         return hit
@@ -197,6 +230,10 @@ def _order_fact(order: Order, account: Account, **extra) -> dict:
     payload.update(
         {
             "account": account.to_payload(),
+            # 顶层回显账户维度（item 159）：agent 每笔都知道自己在哪个户上，
+            # 嵌套的 `account` 保持不变，这里只是平铺一份。
+            "account_name": account.name,
+            "source": account.source,
             "est_fee": order.est_fee,
             "frozen_remaining": order.frozen_remaining(),
         }

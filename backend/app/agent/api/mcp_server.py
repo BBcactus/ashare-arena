@@ -106,7 +106,7 @@ class ArenaMCPServer(MCPServer):
 server = ArenaMCPServer(
     name="ashare-arena",
     title="A股竞技场",
-    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 75 工具，"
+    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 79 工具，"
     "统一返回 {fact,gap,evidence,as_of}",
     version="1.3.0",
     instructions=(
@@ -253,6 +253,22 @@ def _gap(exc: Exception) -> dict[str, Any]:
     return {"fact": None, "gap": str(exc), "evidence": "MCP → REST", "as_of": None}
 
 
+def _account_params(account_id: int | None) -> dict[str, int] | None:
+    """多账户维度（item 159）：不传就**不塞这个参数**，让后端走默认户。
+
+    FastAPI 会把 `?account_id=None` 当字符串校验失败（422），所以 None 必须省掉，
+    不能写成 `{"account_id": None}`。
+    """
+    return None if account_id is None else {"account_id": account_id}
+
+
+#: 账户类工具共用的 account_id 参数说明（口径统一，别每个工具各写一套）。
+AccountId = Annotated[
+    int | None,
+    Field(description="账户 id；不传走默认户（个人户优先）。先用 account_list 看有哪些户", ge=1),
+]
+
+
 #: MCP `overseas_get` 的默认核心一组（REST 缺省是库里配置的全部外盘）。
 DEFAULT_OVERSEAS = "100.DJIA,100.NDX,100.SPX,100.HSI,100.N225,100.GDAXI,100.FTSE"
 
@@ -296,31 +312,55 @@ async def agent_whoami() -> dict[str, Any]:
         return _gap(exc)
 
 
-# --------------------------------------------------------------------- 交易 9
+# --------------------------------------------------------------------- 交易 10
+
+
+@server.tool(
+    description="列出你绑定的全部账户（多账户维度）。何时用：**下单前确认自己在哪个户上**——"
+    "账户可能不止一个（个人户 + 比赛户），下单/查持仓/查委托都默认落在同一个「默认户」上。"
+    "参数：无。"
+    "返回：fact.items[]（account_id/name/source=personal|contest/contest_id/cash/equity/"
+    "position_count/is_default）；is_default=true 就是不传 account_id 时命中的户。"
+    "失败：account.not_bound 表示还没绑户，找 owner 授权，不要重试下单。"
+)
+async def account_list() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/portfolio/accounts")
+    except ArenaError as exc:
+        return _gap(exc)
 
 
 @server.tool(
     description="账户资金与总资产。何时用：下单前必看 available_cash；复盘看当日盈亏。"
+    "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
     "返回：fact.cash/frozen_cash/available_cash/withdrawable_cash/market_value/equity/"
-    "total_pnl/positions；比赛账户 withdrawable_cash 恒 0。"
-    "失败：account.not_bound 找 owner 绑定账户，不要重试下单。"
+    "total_pnl/positions，并回显 account_id/account_name/source（确认动的是哪个户）；"
+    "比赛账户 withdrawable_cash 恒 0。"
+    "失败：account.not_bound 找 owner 绑定账户，不要重试下单；account.not_found 是 "
+    "account_id 没绑过，用 account_list 看可选值。"
 )
-async def account_query() -> dict[str, Any]:
+async def account_query(
+    account_id: AccountId = None,
+) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/portfolio/account")
+        return await _request("GET", "/api/v1/portfolio/account", params=_account_params(account_id))
     except ArenaError as exc:
         return _gap(exc)
 
 
 @server.tool(
     description="当前持仓。何时用：卖出前先看 sellable_qty；下单前看已占多少仓位。"
-    "返回：每行 code/qty_total/qty_available/frozen_qty/sellable_qty/cost_price/"
-    "last_price/market_value/pnl。T+1 买入当天 qty_available=0。"
+    "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
+    "返回：fact.items[]，每行 code/qty_total/qty_available/frozen_qty/sellable_qty/cost_price/"
+    "last_price/market_value/pnl；另回显 account_id/account_name/source。T+1 买入当天 "
+    "qty_available=0。"
     "失败：quote.missing 表示该行估值用最近价，不影响可卖数量。"
 )
-async def position_query() -> dict[str, Any]:
+async def position_query(
+    account_id: AccountId = None,
+) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/portfolio/position")
+        return await _request("GET", "/api/v1/portfolio/position", params=_account_params(account_id))
     except ArenaError as exc:
         return _gap(exc)
 
@@ -329,7 +369,8 @@ async def position_query() -> dict[str, Any]:
     description="下单（入队，不是成交）。买入须 reason（≤200字，进审计）；L1 买入要 "
     "confirmed=true，L0 一律拒。held（平台唤醒）会话在连续竞价可下，受 mandate 与每日"
     "自主笔数上限约束；集合竞价与非交易时段拒。qty 整手（主板/创业/北交 100 倍数，"
-    "科创 200 起），price 在涨跌停内。返回 order_id/status=submitted/est_fee。"
+    "科创 200 起），price 在涨跌停内。多账户时用 account_id 指定户，不传走默认户"
+    "（个人户优先，先用 account_list 确认）。返回 order_id/status=submitted/est_fee。"
     "成交查 trade_query，撤单用 order_cancel；风控码看 gap，别原样重试。"
 )
 async def order_place(
@@ -341,6 +382,7 @@ async def order_place(
     confirmed: Annotated[
         bool, Field(description="L1 半自动档买入必须显式 true；卖出可省略")
     ] = False,
+    account_id: AccountId = None,
 ) -> dict[str, Any]:
     body = {
         "code": code,
@@ -349,6 +391,7 @@ async def order_place(
         "qty": qty,
         "reason": reason,
         "confirmed": confirmed,
+        "account_id": account_id,
     }
     try:
         return await _request("POST", "/api/v1/order", json=body)
@@ -358,15 +401,17 @@ async def order_place(
 
 @server.tool(
     description="撤单。只对未成交/部分成交的单有效；受理是异步的，终态用 order_query 确认。"
-    "参数：order_id 来自 order_query 或下单返回。"
-    "返回：fact.status=cancelled 与释放的冻结资金/数量。"
+    "参数：order_id 来自 order_query 或下单返回；多账户时用 account_id 指定户，不传走默认户。"
+    "返回：fact.status=cancelled 与释放的冻结资金/数量，并回显 account_id/account_name/source。"
     "失败：order.already_filled 撤不了，改查 trade_query；order.state_changed 重新查单。"
 )
 async def order_cancel(
     order_id: Annotated[int, Field(description="委托 id", ge=1)],
+    account_id: AccountId = None,
 ) -> dict[str, Any]:
     try:
-        return await _request("POST", f"/api/v1/order/{order_id}/cancel")
+        body = {"account_id": account_id} if account_id is not None else None
+        return await _request("POST", f"/api/v1/order/{order_id}/cancel", json=body)
     except ArenaError as exc:
         return _gap(exc)
 
@@ -374,16 +419,23 @@ async def order_cancel(
 @server.tool(
     description="查单。传 order_id 查单笔；不传返回当日全部委托（含状态与未成交原因）。"
     "何时用：下单/撤单后确认状态；别用 trade_query 查未成交单。"
-    "返回：每行 order_id/code/side/price/qty/filled_qty/status/reason。"
-    "失败：order.not_found 表示 id 不对或不属于你，去掉参数查当日列表。"
+    "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
+    "返回：单笔字段或 fact.items[]，每行 order_id/code/side/price/qty/filled_qty/status/reason；"
+    "另回显 account_id/account_name/source。"
+    "失败：order.not_found 表示 id 不对或不属于你（或不在指定户上），去掉参数查当日列表。"
 )
 async def order_query(
     order_id: Annotated[int | None, Field(description="委托 id；省略则查当日全部", ge=1)] = None,
+    account_id: AccountId = None,
 ) -> dict[str, Any]:
     try:
         if order_id is not None:
-            return await _request("GET", f"/api/v1/order/{order_id}")
-        return await _request("GET", "/api/v1/portfolio/order")
+            return await _request(
+                "GET", f"/api/v1/order/{order_id}", params=_account_params(account_id)
+            )
+        return await _request(
+            "GET", "/api/v1/portfolio/order", params=_account_params(account_id)
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -391,12 +443,16 @@ async def order_query(
 @server.tool(
     description="成交回报：当日逐笔成交。何时用：下单后确认是否真的成交、算实际费用。"
     "与 order_query 分工：那边看委托状态，这边看已成交明细。"
-    "返回：每行 code/side/price/qty/fee/traded_at/order_id。"
+    "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
+    "返回：fact.items[]，每行 code/side/price/qty/fee/traded_at/order_id；"
+    "另回显 account_id/account_name/source。"
     "失败：空列表表示当日还没有成交，不是数据缺失。"
 )
-async def trade_query() -> dict[str, Any]:
+async def trade_query(
+    account_id: AccountId = None,
+) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/portfolio/trade")
+        return await _request("GET", "/api/v1/portfolio/trade", params=_account_params(account_id))
     except ArenaError as exc:
         return _gap(exc)
 
@@ -1952,7 +2008,8 @@ async def role_share(
     description="我的本金（owner 用户的本金池）。何时用：分配/转出资金前先看池里还有多少可用；"
     "复盘看已分配多少。用你自己的 apikey 就能读（不需要 owner 登录）。"
     "返回：fact.has_pool（owner 还没建池时为 false，其余金额都是 0）/total_capital/"
-    "available_capital/allocated_capital/accounts{active,limit}/max_account_cash。"
+    "available_capital/allocated_capital/accounts{active,limit,counting}/max_account_cash。"
+    "accounts.active **只数个人户**（counting=\"source=personal\"），比赛户不占本金池名额。"
     "失败：capital.no_owner 说明这个 agent 还没有归属用户，找 owner 绑定，不要重试。"
 )
 async def capital_pool_get() -> dict[str, Any]:
