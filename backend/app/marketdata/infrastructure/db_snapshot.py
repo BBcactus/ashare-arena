@@ -53,6 +53,7 @@ from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import (
     CN_TZ,
     DRAGON_TIGER_READY,
+    KLINE_READY,
     ZT_POOL_READY,
     combine_cn,
     is_locked,
@@ -63,8 +64,8 @@ logger = logging.getLogger(__name__)
 
 PoolScope = Callable[[], AbstractAsyncContextManager[object]]
 
-# 盘后「数据已定格」的时刻：三池 15:05、日线 15:30（收盘集合竞价后留 30 分钟余量）、龙虎榜 16:00
-KLINE_READY = time(15, 30)
+# 盘后「数据已定格」的时刻：KLINE_READY 定义在 shared/kernel/time.py（日线 15:30），
+# 这里保留同名导入给本模块既有调用方；三池 15:05、龙虎榜 16:00 同样在 shared 常量表。
 
 
 def _cn_at(day: date, at: time) -> datetime:

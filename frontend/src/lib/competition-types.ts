@@ -52,6 +52,33 @@ export interface Contest {
   params: ContestParams;
   entries?: number;
   settled_at?: string | null;
+  /** 本场绑定的提示词版本与全文（创建时快照）；列表不带，详情才有。 */
+  prompt_version?: number | null;
+  prompt?: string | null;
+  /** 提示词生成（绑定）时点，北京时间 ISO 串。 */
+  created_at?: string | null;
+}
+
+/**
+ * 一条下发状态 = 一个报名 agent（item 173）。
+ * 事实来源是事件中枢里的 `contest.announced`，同场同人只有一条。
+ */
+export interface ContestAnnouncementItem {
+  agent_id: number;
+  entry_status: ContestEntry["status"];
+  account_id: number | null;
+  announced: boolean;
+  /** 下发时点（北京时间 ISO 串）；未下发为 null。 */
+  announced_at: string | null;
+  prompt_version: number | null;
+}
+
+export interface ContestAnnouncementFact {
+  contest_id: number;
+  prompt_version: number | null;
+  items: ContestAnnouncementItem[];
+  count: number;
+  announced_count: number;
 }
 
 export interface ContestEntry {

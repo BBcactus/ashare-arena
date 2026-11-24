@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import Protocol
 
@@ -40,6 +41,19 @@ class AccountSnapshot:
     gaps: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class ContestAnnouncement:
+    """一条已下发的比赛通知（从事件记录读出的只读快照）。
+
+    事实来源是事件中枢而不是 `contest` 行：`contest.announced` 事件落库即
+    「该 agent 已收到本场提示词」，`dedupe_key` 保证同场同人只有一条。
+    """
+
+    agent_id: int
+    prompt_version: int | None
+    announced_at: datetime
+
+
 class ContestRepositoryPort(Protocol):
     async def create_contest(self, contest: Contest) -> Contest: ...
     async def get_contest(self, contest_id: int) -> Contest | None: ...
@@ -54,6 +68,11 @@ class ContestRepositoryPort(Protocol):
     async def list_entries(self, contest_id: int) -> list[ContestEntry]: ...
     async def count_entries(self, contest_id: int) -> int: ...
     async def save_entry(self, entry: ContestEntry) -> None: ...
+
+    async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
+        """本场已下发的通知（`contest.announced` 事件），每人一条，按下发先后。"""
+        ...
+
     async def save_agent_records(self, records: list[AgentRecord]) -> int: ...
     async def aggregate_agent_records(
         self, *, limit: int, offset: int

@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.competition.domain.models import (
+    CONTEST_ANNOUNCED_EVENT,
     AgentRecord,
     AgentRecordSummary,
     Contest,
@@ -17,12 +18,14 @@ from app.competition.domain.models import (
     Eligibility,
     EntryStatus,
 )
+from app.competition.domain.ports import ContestAnnouncement
 from app.competition.infrastructure.models import AgentRecordRow
 from app.competition.infrastructure.models import Contest as ContestRow
 from app.competition.infrastructure.models import ContestEntry as EntryRow
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.catalog import match_type
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
+from app.shared.events.infrastructure.models import Event
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 
 
@@ -201,7 +204,7 @@ class SqlContestRepository:
 
     async def get_entry_by_id(self, entry_id: int) -> ContestEntry | None:
         row = await self.session.get(EntryRow, entry_id)
-        return None if row is None else self._entry(row)
+        return None if row is None else _entry(row)
 
     async def list_entries(self, contest_id: int) -> list[ContestEntry]:
         stmt = (
@@ -217,6 +220,35 @@ class SqlContestRepository:
             EntryRow.contest_id == contest_id
         )
         return int((await self.session.execute(stmt)).scalar_one())
+
+    async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
+        """读回 `contest.announced` 事件：每人一条，事件 id 升序即下发先后。
+
+        `subject_id` 是文本列，用 `str(contest_id)` 命中 `(subject_type, subject_id)` 索引。
+        """
+        stmt = (
+            select(Event)
+            .where(
+                Event.type == CONTEST_ANNOUNCED_EVENT,
+                Event.subject_type == "contest",
+                Event.subject_id == str(contest_id),
+            )
+            .order_by(Event.id.asc())
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        announcements = []
+        for row in rows:
+            agent_id = (row.payload or {}).get("agent_id")
+            if agent_id is None:  # 没有 agent_id 就不是「逐人下发」，不当成已下发
+                continue
+            announcements.append(
+                ContestAnnouncement(
+                    agent_id=int(agent_id),
+                    prompt_version=(row.payload or {}).get("prompt_version"),
+                    announced_at=row.as_of,
+                )
+            )
+        return announcements
 
     async def save_entry(self, entry: ContestEntry) -> None:
         if entry.id is None:

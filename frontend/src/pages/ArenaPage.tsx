@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { Bot, Trophy } from "lucide-react";
 import { Link } from "react-router-dom";
 
+import { ContestDispatchCard } from "@/components/arena/contest-dispatch-card";
 import { ContestInfo } from "@/components/arena/contest-info";
+import { ContestPromptCard } from "@/components/arena/contest-prompt-card";
 import { LeaderboardTable } from "@/components/arena/leaderboard-table";
 import { ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
@@ -33,6 +35,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   useCancelEntry,
+  useContestAnnouncements,
   useContests,
   useJoinContest,
   useLeaderboard,
@@ -68,6 +71,7 @@ export function ArenaPage() {
   }, [list, selectedId]);
 
   const board = useLeaderboard(selectedId);
+  const announcements = useContestAnnouncements(selectedId);
   const entries = useMyEntries(selectedId, myAgentIds);
   const join = useJoinContest(selectedId ?? 0);
   const cancel = useCancelEntry(selectedId ?? 0);
@@ -75,6 +79,14 @@ export function ArenaPage() {
 
   const fact = board.data?.fact ?? null;
   const rows = fact?.items ?? [];
+  // 下发状态里可能有不参赛榜单的 agent（退赛/未结算），名字取不到就退回 `#id`
+  const agentNames = useMemo(
+    () =>
+      Object.fromEntries(
+        (fact?.items ?? []).map((row) => [row.agent_id, row.agent_name])
+      ),
+    [fact]
+  );
 
   // 用户视角：每个 agent 各自的报名状态，报名/退赛都要指定替哪个 agent 操作
   const statusOf = (agentId: number): EntryState => {
@@ -227,6 +239,15 @@ export function ArenaPage() {
       {fact ? (
         <>
           <ContestInfo contest={fact.contest} />
+
+          <ContestPromptCard contest={fact.contest} />
+
+          <ContestDispatchCard
+            fact={announcements.data ?? null}
+            agentNames={agentNames}
+            loading={announcements.isLoading}
+            error={announcements.error}
+          />
 
           <Card>
             <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">

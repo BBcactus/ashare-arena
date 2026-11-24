@@ -34,6 +34,12 @@ PageQuery = Annotated[int, Query(ge=1)]
 PageSizeQuery = Annotated[int, Query(ge=1, le=200)]
 RankingDirectionQuery = Annotated[str, Query(pattern="^(asc|desc)$")]
 LimitUpDatesQuery = Annotated[int, Query(ge=1, le=365)]
+#: 相对强度回看窗口（交易日）：1..250，常用 20 / 60 两档。
+RsWindowQuery = Annotated[int, Query(ge=1, le=250)]
+#: 相对强度基准：所属行业板块等权，或某个指数（代码同 index_kline）。
+BenchmarkQuery = Annotated[
+    str, Query(pattern="^(sector|hs300|sh|sz|cyb|kc50|bj50)$")
+]
 #: 外盘日线根数：默认 1（只要最新收盘），上限 60（一屏够看，别拿它当历史行情下载器）。
 OverseasCountQuery = Annotated[int, Query(ge=1, le=60)]
 
@@ -403,6 +409,45 @@ async def get_ranking(
             total=fact.get("total"),
         )
     return api_ok(payload)
+
+
+@router.get("/relative-strength-ranking")
+async def get_relative_strength_ranking(
+    request: Request,
+    window: RsWindowQuery = 20,
+    benchmark: BenchmarkQuery = "hs300",
+    sector: str | None = Query(None, description="限定板块（如 BK0475）；给了就用该板块等权作基准"),
+    direction: RankingDirectionQuery = "desc",
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = 50,
+):
+    """个股相对强度榜：全市场或指定板块，RS 降序（可 asc），服务端分页。"""
+    result = await _container(request).get_relative_strength_ranking.execute(
+        window=window, benchmark=benchmark, sector=sector, direction=direction
+    )
+    payload = result.to_dict()
+    fact = payload.get("fact")
+    if fact:
+        payload["fact"] = page_fact(fact, key="items", page=page, page_size=page_size)
+    return api_ok(payload)
+
+
+@router.get("/relative-strength/{code}")
+async def get_relative_strength(
+    request: Request,
+    code: str,
+    window: RsWindowQuery = 20,
+    benchmark: BenchmarkQuery = "hs300",
+    sector: str | None = Query(None, description="指名基准板块：个股必须属于该板块，否则 422"),
+):
+    """单只个股相对强度：RS / 分位 / 位次 + 基准与窗口。
+
+    注意路由顺序：榜单 `/relative-strength-ranking` 必须定义在这个动态段之前。
+    """
+    result = await _container(request).get_relative_strength.execute(
+        code, window=window, benchmark=benchmark, sector=sector
+    )
+    return api_ok(result.to_dict())
 
 
 @router.get("/board-history")

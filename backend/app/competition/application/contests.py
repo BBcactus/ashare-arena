@@ -15,6 +15,7 @@ from app.competition.domain.contest_prompt import (
     rules_summary,
 )
 from app.competition.domain.models import (
+    CONTEST_ANNOUNCED_EVENT,
     DEFAULT_PARAMS,
     DURATION_DAYS,
     ZERO,
@@ -285,6 +286,54 @@ class GetContest:
         payload = contest.to_payload(today, include_prompt=True)
         payload["entries"] = await self.repo.count_entries(contest_id)
         return payload
+
+
+class GetAnnouncementStatus:
+    """本场提示词的下发状态：每个报名 agent 一行，已下发/未下发 + 时间。
+
+    事实来源是事件中枢里的 `contest.announced`（item 160）：事件落库即「收到了」，
+    这里只读聚合，不重发、不改幂等。未下发 = 该报名没有对应事件
+    （不在册状态、开赛前、或下发失败），不是「失败原因」的推断。
+    """
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        entries = await self.repo.list_entries(contest_id)
+        # 同场同人只该有一条事件（dedupe_key），真出现重复时取最后一条，不重复出行。
+        by_agent = {
+            item.agent_id: item for item in await self.repo.list_announcements(contest_id)
+        }
+        items = []
+        for entry in entries:
+            announcement = by_agent.get(entry.agent_id)
+            items.append(
+                {
+                    "agent_id": entry.agent_id,
+                    "entry_status": entry.status.value,
+                    "account_id": entry.account_id,
+                    "announced": announcement is not None,
+                    "announced_at": (
+                        to_beijing_iso(announcement.announced_at) if announcement else None
+                    ),
+                    "prompt_version": (
+                        announcement.prompt_version
+                        if announcement is not None
+                        else contest.prompt_version
+                    ),
+                }
+            )
+        return {
+            "contest_id": contest_id,
+            "prompt_version": contest.prompt_version,
+            "items": items,
+            "count": len(items),
+            "announced_count": sum(1 for item in items if item["announced"]),
+        }
 
 
 async def _fund_contest_account(
@@ -705,7 +754,7 @@ class AnnounceContest:
     重复触发（管理员重试 / 晚报名补发）只命中已存在事件，不再入队。
     """
 
-    EVENT_TYPE = "contest.announced"
+    EVENT_TYPE = CONTEST_ANNOUNCED_EVENT
 
     def __init__(self, repo: ContestRepositoryPort) -> None:
         self.repo = repo
