@@ -156,13 +156,20 @@ async def test_detail_is_returned_verbatim():
     )
 
 
-async def test_endpoint_returns_flat_paging_shape():
-    """契约是扁平 `{total, items, page, page_size, total_pages}`，不是嵌套 `pagination`。"""
+async def test_endpoint_keeps_flat_paging_and_adds_envelope():
+    """扁平字段保留（历史契约），另附嵌套 `pagination`（item 106 起统一信封）。
+
+    改契约的原因：管理端这 5 个列表原来只有扁平页，而市场/agent 侧是
+    `{items, pagination}`，前端得记两套。item 106 选择**加而不删**——扁平字段继续
+    可读，嵌套信封作为唯一口径；删扁平字段属后续切片，届时同步前端读法。
+    """
     body = await admin_list_audit(None, FakeSession(total=1, rows=[_row(1)]))
 
     assert body["code"] == 0
-    assert set(body["data"]) == {"items", "total", "page", "page_size", "total_pages"}
+    flat = {"items", "total", "page", "page_size", "total_pages"}
+    assert flat <= set(body["data"])  # 扁平字段一个都不能少
     assert body["data"]["total"] == 1
+    assert body["data"]["pagination"] == {"page": 1, "page_size": 50, "total": 1, "total_pages": 1}
 
 
 async def test_since_window_is_utc():
