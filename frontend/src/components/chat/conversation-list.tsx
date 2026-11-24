@@ -6,6 +6,11 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import {
   formatListTime,
   type Conversation,
   type DmConversation,
@@ -21,9 +26,8 @@ export interface ConversationListProps {
   onCreateRoom: () => void;
   /** 「接入 agent」：弹的是与 agent 管理页同一套的接入表单 */
   onConnectAgent: () => void;
-  /** 右侧活动栏是否展开（三横开关的按下态） */
-  activityOpen?: boolean;
-  onToggleActivity?: () => void;
+  /** 收起整个左侧栏（身份栏 + 会话列表），把宽度还给消息区 */
+  onCollapseSidebar?: () => void;
   /** 列表加载中（首次进入显示骨架行） */
   loading?: boolean;
 }
@@ -95,8 +99,7 @@ export function ConversationList({
   onSelect,
   onCreateRoom,
   onConnectAgent,
-  activityOpen = false,
-  onToggleActivity,
+  onCollapseSidebar,
   loading = false,
 }: ConversationListProps) {
   const [tab, setTab] = useState("chats");
@@ -113,6 +116,21 @@ export function ConversationList({
     <div className="flex h-full w-full min-w-0 flex-col border-r bg-background md:w-[288px] md:shrink-0">
       <div className="flex items-center gap-2 px-3 pb-2 pt-3">
         <h2 className="text-sm font-semibold">对话</h2>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-7 shrink-0"
+              aria-label="收起侧栏"
+              onClick={onCollapseSidebar}
+            >
+              <Menu className="size-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">收起侧栏</TooltipContent>
+        </Tooltip>
         <Tabs value={tab} onValueChange={setTab} className="ml-auto">
           <TabsList className="h-7">
             <TabsTrigger value="chats" className="h-6 px-2 text-xs">
@@ -123,17 +141,6 @@ export function ConversationList({
             </TabsTrigger>
           </TabsList>
         </Tabs>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className={cn("size-7 shrink-0", activityOpen && "bg-accent")}
-          aria-label="活动栏"
-          aria-pressed={activityOpen}
-          onClick={onToggleActivity}
-        >
-          <Menu className="size-4" />
-        </Button>
       </div>
 
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">
