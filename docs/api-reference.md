@@ -318,6 +318,12 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 账户按**请求身份**解析：带 apikey 取该 principal 最新账户（有比赛账户时命中比赛账户），
 dev 模式退化为第一个 agent；命令行脚本不带身份仍用 `dev_principal_id`。
 
+> **`account_id` 只能查「该 agent 绑定着的」账户**：这四个接口是 agent 通道，后端用
+> `X-Arena-Agent`（缺省取默认 agent）反查绑定关系，拿别的 agent 绑的账户来查一律 404
+> `account.not_found`。所以前端展示「某个账户」的持仓/委托/成交时，必须把这个账户的
+> `bound_agent_id` 打进请求头，不能沿用「当前选中的 agent」——两者可以不同（item 154，
+> 实现见 `frontend/src/lib/account-scope.ts`）。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/portfolio/account` | 资金三态（cash/frozen/available/withdrawable/equity） |

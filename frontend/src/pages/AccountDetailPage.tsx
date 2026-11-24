@@ -24,6 +24,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useAccountDetail } from "@/lib/account-queries";
+import { accountTradeScope } from "@/lib/account-scope";
 import { formatAmount, formatSignedAmount } from "@/lib/format";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import {
@@ -38,8 +39,9 @@ import { useMyAgents } from "@/lib/user-queries";
 /**
  * 三个交易列表的加载/错误分支。
  *
- * 持仓/委托/成交走 `X-Arena-Agent` 作用域，非默认账户可能 404——不能用 `?? []` 吞成空表，
- * 否则「读不到」会显示成「没有」，用户会以为账户是空的。
+ * 持仓/委托/成交是 agent 通道，按账户绑定的 agent 查（`accountTradeScope`）；
+ * 查不到要如实显示错误，不能用 `?? []` 吞成空表——「读不到」显示成「没有」，
+ * 用户会以为账户是空的。
  */
 function DataBranch({
   loading,
@@ -67,9 +69,11 @@ export function AccountDetailPage() {
   const validId = Number.isFinite(id) ? id : null;
   const detail = useAccountDetail(validId);
   const agentsQuery = useMyAgents();
-  const positions = usePositions(validId);
-  const orders = useOrders(50, validId);
-  const trades = useTrades(50, validId);
+  // 交易列表/下单都要按这个账户**绑定的 agent** 查，不能用全局选中的 agent（item 154）。
+  const scope = accountTradeScope(detail.data);
+  const positions = usePositions(scope);
+  const orders = useOrders(50, scope);
+  const trades = useTrades(50, scope);
   const [preset, setPreset] = useState<{
     code: string;
     price: string;
@@ -224,52 +228,56 @@ export function AccountDetailPage() {
         </CardContent>
       </Card>
 
-      {account.archived ? null : (
-        <OrderPanel preset={preset} accountId={account.account_id} />
-      )}
+      {account.archived ? null : <OrderPanel preset={preset} scope={scope} />}
 
       <Card>
         <CardContent className="p-3 sm:p-4">
-          <Tabs defaultValue="positions">
-            <TabsList className="grid w-full grid-cols-3">
-              <TabsTrigger value="positions">持仓</TabsTrigger>
-              <TabsTrigger value="orders">委托</TabsTrigger>
-              <TabsTrigger value="trades">成交</TabsTrigger>
-            </TabsList>
-            <TabsContent value="positions" className="mt-4">
-              <DataBranch
-                loading={positions.isLoading}
-                error={positions.isError ? (positions.error as Error).message : null}
-                label="持仓"
-                onRetry={() => void positions.refetch()}
-              >
-                <PositionsTable
-                  positions={positions.data?.fact ?? []}
-                  onSell={handleSell}
-                />
-              </DataBranch>
-            </TabsContent>
-            <TabsContent value="orders" className="mt-4">
-              <DataBranch
-                loading={orders.isLoading}
-                error={orders.isError ? (orders.error as Error).message : null}
-                label="委托"
-                onRetry={() => void orders.refetch()}
-              >
-                <OrdersTable orders={orders.data?.fact ?? []} />
-              </DataBranch>
-            </TabsContent>
-            <TabsContent value="trades" className="mt-4">
-              <DataBranch
-                loading={trades.isLoading}
-                error={trades.isError ? (trades.error as Error).message : null}
-                label="成交"
-                onRetry={() => void trades.refetch()}
-              >
-                <TradesTable trades={trades.data?.fact ?? []} />
-              </DataBranch>
-            </TabsContent>
-          </Tabs>
+          {scope === null ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">
+              这个账户还没绑定 agent，持仓/委托/成交要按绑定的 agent 查
+            </p>
+          ) : (
+            <Tabs defaultValue="positions">
+              <TabsList className="grid w-full grid-cols-3">
+                <TabsTrigger value="positions">持仓</TabsTrigger>
+                <TabsTrigger value="orders">委托</TabsTrigger>
+                <TabsTrigger value="trades">成交</TabsTrigger>
+              </TabsList>
+              <TabsContent value="positions" className="mt-4">
+                <DataBranch
+                  loading={positions.isLoading}
+                  error={positions.isError ? (positions.error as Error).message : null}
+                  label="持仓"
+                  onRetry={() => void positions.refetch()}
+                >
+                  <PositionsTable
+                    positions={positions.data?.fact ?? []}
+                    onSell={handleSell}
+                  />
+                </DataBranch>
+              </TabsContent>
+              <TabsContent value="orders" className="mt-4">
+                <DataBranch
+                  loading={orders.isLoading}
+                  error={orders.isError ? (orders.error as Error).message : null}
+                  label="委托"
+                  onRetry={() => void orders.refetch()}
+                >
+                  <OrdersTable orders={orders.data?.fact ?? []} scope={scope} />
+                </DataBranch>
+              </TabsContent>
+              <TabsContent value="trades" className="mt-4">
+                <DataBranch
+                  loading={trades.isLoading}
+                  error={trades.isError ? (trades.error as Error).message : null}
+                  label="成交"
+                  onRetry={() => void trades.refetch()}
+                >
+                  <TradesTable trades={trades.data?.fact ?? []} />
+                </DataBranch>
+              </TabsContent>
+            </Tabs>
+          )}
         </CardContent>
       </Card>
       </div>

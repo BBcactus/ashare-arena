@@ -16,14 +16,18 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useAccount, usePlaceOrder } from "@/lib/trading-queries";
+import type { TradeScope } from "@/lib/account-scope";
 import type { OrderSide } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface OrderPanelProps {
   /** 从持仓表点「卖出」时带入的预填值。 */
   preset: { code: string; price: string; qty: number } | null;
-  /** 指定账户（账户详情页传入）；不传走默认绑定。 */
-  accountId?: number | null;
+  /**
+   * 下单作用域（账户 + 该账户绑定的 agent）。
+   * 下单是 agent 通道：后端按 `X-Arena-Agent` 校验账户归属，作用域为 null 就提交不了。
+   */
+  scope: TradeScope | null;
 }
 
 /** 数量输入旁的说明图标。 */
@@ -47,9 +51,9 @@ function HintIcon({ label, content }: { label: string; content: string }) {
 }
 
 /** 下单面板：限价单（限价是拦截线，不是成交价）。 */
-export function OrderPanel({ preset, accountId }: OrderPanelProps) {
-  const account = useAccount(accountId);
-  const place = usePlaceOrder();
+export function OrderPanel({ preset, scope }: OrderPanelProps) {
+  const account = useAccount(scope);
+  const place = usePlaceOrder(scope);
   const [side, setSide] = useState<OrderSide>("buy");
   const [code, setCode] = useState("");
   const [price, setPrice] = useState("");
@@ -76,6 +80,7 @@ export function OrderPanel({ preset, accountId }: OrderPanelProps) {
   }, [price, qty]);
 
   const canSubmit =
+    scope !== null &&
     code.trim().length >= 6 &&
     Number(price) > 0 &&
     Number.isInteger(Number(qty)) &&
@@ -90,7 +95,6 @@ export function OrderPanel({ preset, accountId }: OrderPanelProps) {
         side,
         price: Number(price).toFixed(2),
         qty: Number(qty),
-        account_id: accountId ?? undefined,
       },
       {
         onSuccess: (result) => {
@@ -169,7 +173,9 @@ export function OrderPanel({ preset, accountId }: OrderPanelProps) {
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2 text-xs text-muted-foreground">
-            {side === "buy" ? (
+            {scope === null ? (
+              <span>这个账户还没绑定 agent，不能下单</span>
+            ) : side === "buy" ? (
               <span>
                 可用 {cash ?? "-"} 元
                 {estimated

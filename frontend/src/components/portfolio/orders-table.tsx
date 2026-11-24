@@ -15,6 +15,7 @@ import {
   formatTime,
 } from "@/lib/format";
 import { useCancelOrder } from "@/lib/trading-queries";
+import type { TradeScope } from "@/lib/account-scope";
 import type { OrderItem, OrderStatus } from "@/lib/types";
 
 const STATUS_LABEL: Record<OrderStatus, string> = {
@@ -36,8 +37,15 @@ const STATUS_VARIANT: Record<
   expired: "outline",
 };
 
-export function OrdersTable({ orders }: { orders: OrderItem[] }) {
-  const cancel = useCancelOrder();
+/** 撤单也走 agent 通道：scope 必须是这批委托所属的账户 + 它的 agent。 */
+export function OrdersTable({
+  orders,
+  scope,
+}: {
+  orders: OrderItem[];
+  scope: TradeScope | null;
+}) {
+  const cancel = useCancelOrder(scope);
   const [cancellingId, setCancellingId] = useState<number | null>(null);
 
   if (orders.length === 0) {
