@@ -24,6 +24,14 @@ code_anchor: []
 - 门禁（worktree 原文）：`pytest -q` → **2624 passed, 1 skipped, 15 warnings in 57.48s**；`ruff check backend/app backend/tests` → `All checks passed!`；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`alembic heads` → `20261229_agent_task (head)`（单头，本片无迁移）；前端 `typecheck` 通过、`lint` 0 处违规、`npm test` 67 pass / 0 fail、`build` `✓ built in 8.29s`。
 - 剩余风险：①合并轮失败（`error`）时被合并的旧消息仍算未处理，下一条消息会带着它们重试一次（宁可多带上下文，不静默丢话）；②`after_id` 下界依赖 wake payload 里的 `message_id`，老 listener 推送的唤醒没这个字段时退化为「全部未处理」；③在线判据依赖 listener 心跳，执行端进程活着但 CLI 卡死仍显示在线——「在线」只代表执行端在轮询。
 
+### ✅ 已落地：北交所涨跌停取整口径下沉 `trading_rules.limit_prices`（item 179，2026-11-24）
+
+- 为什么做：item 175 的连板自证为对齐上游，自己写了一份「北交所涨停价向下取整」，与 `trading_rules.limit_prices` 的四舍五入并存。两套口径的后果不只是连板数不一致——**下单价格校验对北交所买卖两边都偏松 1 分**：买价可用交易所实际封不上的 12.55（真实涨停 12.54），卖价可用交易所实际成交不了的 22.77（真实跌停 22.78）。约 48% 的北交所「昨收→当日价」对在涨停侧差 1 分、37% 在跌停侧差 1 分。
+- 证据（这次是交易所自己的字段，不是网上投教文章）：腾讯 `qt.gtimg.cn` 的 f47/f48 就是官方涨停价/跌停价。60 只北交所样本中，涨停两法分叉 29 只**全部**等于 floor、0 只等于 half-up；跌停分叉 22 只**全部**等于 ceil、0 只等于 half-up。叠加 2026-09..11 全市场日线对 `zt_pool`/`dt_pool` 对拍（涨停 15/15 floor、沪深 752/754 half-up），同一方向零反例。
+- 实现：`backend/app/shared/kernel/trading_rules.py` 的 `limit_prices` 按板块分流——北交所 `up` 用 `ROUND_DOWN`、`down` 用 `ROUND_UP`，沪深创科与 ST 保持 `ROUND_HALF_UP`。`backend/app/marketdata/domain/board_count.py` 删掉 `_limit_up_price` 独立实现，改调 `limit_prices(...)[0]`（行为不变，本来也是 floor），两处不再有第二份口径。
+- 影响面：撮合 `matching.check_price` 对北交所更严（只拒真越界的价，不误杀合法分价）；`matching.py` 全贴板判定更早命中 → 模拟成交略降（宁可少撮不假装有量）；回测的涨停过滤与 T+1 一字板跳过、竞价看板 `is_limit` 对北交所变准。
+- 测试：新增北交所分叉样本（9.65→12.54/6.76、32.53→42.28/22.78、11.23→14.59/7.87）与沪深对照（5.79→6.37/5.21、28.68→34.42/22.94），`test_board_count.py` 加 920489 真实案例；替换掉原先只有 10.00×1.3 这种「取整无差异」的价格。
+- 未做：新股/无涨跌幅规则（920067 首日 +66%、001381 前 5 日）仍是缺口，另开 item。
 ### ✅ 已落地：成交量单位历史数据回补 + 删除读侧兜底（item 181 收尾，2026-11-24）
 
 - 为什么做：owner 拍板「直接改正，回补后删掉读侧兜底」。上片只写了脚本与写侧守卫，库里 `2026-11-20` 的 5572 行 kline 与两天 auction 仍是「手」；读侧 `normalize_volume` 只能骗过接口，事实行还是错的。

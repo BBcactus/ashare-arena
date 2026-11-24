@@ -6,9 +6,10 @@
 
 口径（2026-11-24 真库对拍验证，见 `docs/data-model.md` 的「连板数口径」一节）：
 
-1. **涨停判定**：`close == round_price(prev_close × (1 + limit_pct), 2)`，四舍五入到分，
-   涨跌幅限制复用 `shared.kernel.trading_rules.limit_pct`（主板 10% / ST 5% /
-   创业板·科创板 20% / 北交所 30%）。
+1. **涨停判定**：`close == limit_prices(prev_close, code, name)[0]`，涨跌停价统一走
+   `shared.kernel.trading_rules.limit_prices`（沪深创科四舍五入到分；北交所涨停
+   向下、跌停向上取整）。涨跌幅限制同样复用 `trading_rules.limit_pct`
+   （主板 10% / ST 5% / 创业板·科创板 20% / 北交所 30%）。
 2. **除权除息兜底**：除息日交易所按「除权参考价」算涨跌幅，用原始昨收算出来的涨停价
    必然对不上（603040 `XD新坐标` 11-23、002827 11-24 实测）。此时若该日线自带
    `change_pct`（上游按交易所参考价算），且「原始涨幅」与 `change_pct` 明显不符、
@@ -17,21 +18,22 @@
    真库 002122（11-20 停牌）与 002872（11-23 停牌）都是跳过停牌日继续连板，
    上游同样按 2 板 / 1 板计数。跳过的市场交易日数记进 `BoardDay.skipped_sessions`
    （需要调用方传入全市场交易日序列才非 0）。
-4. **北交所取整口径不同**：沪深创科是「四舍五入到分」，北交所实测是「向下取整到分」。
-   2026-09..11 全市场日线验证：北交所落在涨停价的 12 个交易日全部等于向下取整值、
-   0 个等于四舍五入值（920096 27.52×1.3=35.776→35.77，920489 9.65×1.3=12.545→12.54）；
-   沪深创科则相反（836 个四舍五入值 vs 0 个向下取整值）。`shared.kernel.trading_rules`
-   的 `limit_prices` 仍按四舍五入，**本模块只在连板自证里用北交所的向下取整**，
-   不动下单链路（涨跌停价检查对此不敏感：向下取整的涨停价更严，不会放过越界单）。
+4. **取整口径随板块走**：沪深创科是「四舍五入到分」，北交所实测是「涨停向下、
+   跌停向上取整到分」。2026-09..11 全市场日线验证：北交所落在涨停价的 12 个
+   交易日全部等于向下取整值、0 个等于四舍五入值（920096 27.52×1.3=35.776→35.77，
+   920489 9.65×1.3=12.545→12.54）；沪深创科则相反（836 个四舍五入值 vs 0 个向下
+   取整值）。2026-11-24 又用交易所行情字段（腾讯 f47/f48）对 60 只北交所样本复核，
+   同向零反例。口径已下沉到 `trading_rules.limit_prices`，本模块不再自带实现，
+   下单链路与连板自证共用同一套算法。
 """
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_DOWN, Decimal
+from decimal import Decimal
 
-from app.shared.kernel.trading_rules import Board, board_of, limit_pct, round_price
+from app.shared.kernel.trading_rules import limit_pct, limit_prices
 
 __all__ = [
     "CHANGE_PCT_TOL",
@@ -49,7 +51,6 @@ CORPORATE_ACTION_EPS = Decimal("0.0005")
 # change_pct 与涨跌幅限制的容差：低价股涨停价取整会让实际涨幅略超限制。
 # 例：昨收 2.69 → 涨停价 2.96，涨幅 10.04%，比 10% 高 0.04 个百分点。
 CHANGE_PCT_TOL = Decimal("0.006")
-CENT = Decimal("0.01")
 
 _MATCHED_BY_PRICE = "price"
 _MATCHED_BY_CHANGE_PCT = "change_pct"
@@ -107,18 +108,10 @@ def _normalize_bars(bars: Iterable[DailyBar], as_of: date) -> list[DailyBar]:
     return [by_date[d] for d in sorted(by_date)]
 
 
-def _limit_up_price(prev_close: Decimal, code: str, name: str | None, pct: Decimal) -> Decimal:
-    """涨停价：沪深创科四舍五入到分，北交所向下取整到分（见模块 docstring 第 4 条）。"""
-    raw = prev_close * (Decimal(1) + pct)
-    if board_of(code) is Board.BSE:
-        return raw.quantize(CENT, rounding=ROUND_DOWN)
-    return round_price(raw)
-
-
 def _route(bar: DailyBar, prev: DailyBar, code: str, name: str | None) -> tuple[bool, str, Decimal, Decimal]:
     """判断 `bar` 是否涨停；返回 (是否涨停, 判定依据, 涨停价, 涨跌幅限制)。"""
     pct = limit_pct(code, name)
-    limit_price = _limit_up_price(prev.close, code, name, pct)
+    limit_price, _ = limit_prices(prev.close, code, name)
     if bar.close == limit_price:
         return True, _MATCHED_BY_PRICE, limit_price, pct
     if bar.change_pct is not None:
