@@ -238,7 +238,8 @@ class CompleteWake:
         now = now or now_utc()
         if outcome not in {o.value for o in WakeOutcome}:
             raise InvalidArgument(
-                "outcome 必须是 acted/noop/blocked", detail={"outcome": str(outcome)}
+                "outcome 必须是 acted/noop/blocked/partial",
+                detail={"outcome": str(outcome)},
             )
         run = await self.store.get_run_by_session(session_id)
         if run is None:

@@ -114,6 +114,7 @@ def _run(row: RunRecordRow) -> RunRecord:
         token_cache_read=int(row.token_cache_read or 0),
         token_cache_write=int(row.token_cache_write or 0),
         token_billed=int(row.token_billed or 0),
+        token_live=int(row.token_live or 0),
         usage_source=row.usage_source or "",
         room_id=row.room_id,
     )

@@ -162,25 +162,38 @@ class ArenaClient:
         response.raise_for_status()
         return self._unwrap(response.json())
 
-    async def heartbeat(self, active_runs: Sequence[int] = ()) -> dict | None:
+    async def heartbeat(
+        self,
+        active_runs: Sequence[int] = (),
+        run_tokens: Mapping[int, int] | None = None,
+    ) -> dict | None:
         """打一次在线心跳（失败静默：在线只是观测，不影响干活）。
 
         顺带自报版本与能力：用户在「我的 agent」上就能看到跑的是哪一版、缺哪些功能，
         不用登到机器上翻日志。`active_runs` 是本机正在跑的 `run_id`，服务端据此
         给 run 打存活时间戳——不传（`--once` 自检）就当没有在跑的。
+
+        `run_tokens`（`{run_id: 本轮累计 token}`，item 111 / S3）只报**正在跑的**那几条：
+        一轮 20 分钟的研究在收尾前也要能看到进度。老平台不认这个字段，多传无副作用。
         """
         from app.agent.listener import CAPABILITIES, __version__
 
+        body: dict[str, Any] = {
+            "endpoint": self.base_url,
+            "version": __version__,
+            "capabilities": list(CAPABILITIES),
+            "active_runs": sorted(active_runs),
+        }
+        progress = {
+            int(run_id): int(tokens)
+            for run_id, tokens in (run_tokens or {}).items()
+            if int(tokens) > 0
+        }
+        if progress:
+            body["run_tokens"] = {str(run_id): tokens for run_id, tokens in progress.items()}
+
         try:
-            return await self._post(
-                "/agent/heartbeat",
-                {
-                    "endpoint": self.base_url,
-                    "version": __version__,
-                    "capabilities": list(CAPABILITIES),
-                    "active_runs": sorted(active_runs),
-                },
-            )
+            return await self._post("/agent/heartbeat", body)
         except Exception:  # noqa: BLE001 - 心跳失败不该打断唤醒循环
             return None
 

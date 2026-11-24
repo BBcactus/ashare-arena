@@ -304,7 +304,7 @@ async def test_run_session_uses_turn_events_when_batch_present(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None,
+        cancel_check=None, token_limit=None, on_usage=None,
     ):
         if on_line is not None:
             await on_line("PO")
@@ -361,7 +361,7 @@ async def test_run_session_reports_token_usage_to_done(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None,
+        cancel_check=None, token_limit=None, on_usage=None,
     ):
         return RunResult(
             exit_code=0,
@@ -418,7 +418,7 @@ async def test_run_session_reports_cutoff_usage_as_blocked(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None,
+        cancel_check=None, token_limit=None, on_usage=None,
     ):
         return RunResult(
             exit_code=1,
@@ -464,7 +464,7 @@ async def test_run_session_falls_back_to_legacy_without_batch(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None,
+        cancel_check=None, token_limit=None, on_usage=None,
     ):
         return RunResult(exit_code=0, stdout="旧路径", stderr="", duration_s=0.1, timed_out=False)
 
@@ -826,7 +826,7 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None,
+        cancel_check=None, token_limit=None, on_usage=None,
     ):
         seen["command"] = command
         seen["prompt"] = prompt
@@ -880,7 +880,7 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None,
+        cancel_check=None, token_limit=None, on_usage=None,
     ):
         prompts.append(prompt)
         commands.append(command)
@@ -934,7 +934,7 @@ async def test_run_session_cancel_writes_error_without_retry(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None,
+        cancel_check=None, token_limit=None, on_usage=None,
     ):
         assert cancel_check is not None  # 有 batch 就必须能中断
         commands.append(command)

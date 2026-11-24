@@ -182,11 +182,39 @@ sequenceDiagram
 （`StreamParser.observed`，不是等 `result` 结算后的 `token_usage`），超过就 `_kill_tree` 杀进程树，
 返回 `RunResult(token_cutoff=True)`。listener 于是：
 
-- `wake.done` 的 outcome 记 `blocked`（不是正常 `acted/noop`，后台能看出这轮是被掐的）；
+- `wake.done` 的 outcome 记 `blocked`（不是正常 `acted/noop`，后台能看出这轮是被掐的；**超时**则记 `partial`，见 §7.1.4）；
 - **照实上报掐断前已经烧掉的量**，`usage_source` 前缀 `cutoff:`；
 - 不再因「会话续用失败」重跑一遍（预算判定不是会话过期）。
 
 上限从 `/wakes/claim` 回执的 `token_budget` 字段取（服务端 `budget_max_run_tokens`，默认 200 万）。
+
+### 7.1.4 单 run 超时档位与断点续跑（item 111 / S3）
+
+**档位由平台按角色下发，执行端不自己拍**。`/wakes/claim` 回执除 `token_budget` 外还带三项，
+全部来自该 agent 角色的 `run_profile`（口径见 [role-kinds](role-kinds.md) §六）：
+
+| 回执字段 | 含义 | 交易档默认 | 研究 / 复盘档 |
+|---|---|---|---|
+| `run_timeout_seconds` | 单次 CLI 墙钟上限 | 900 | 3600 / 7200 |
+| `resume_limit` | 超时后允许续跑几次（平台夹到 ≤1） | 0 | 1 |
+| `checkpoint_required` | 是否要求落断点 | false | 复盘 true |
+
+规则：
+- 交易类角色的 900s 不变——没有角色、没配 `run_profile`、老服务端不回这三个字段时，
+  listener 回落自己的 `--run-timeout`（默认 900s）且不续跑。
+- 下发值不会超过平台 `agent_wake` 分档（默认 6h）：超了就按上限下发并 warning，
+  否则平台先判 timeout 再重投，续跑与重投撞在一起。
+- **超时 = `partial`**：记断点（`runs/<session>/checkpoint.json`：会话号 / 已用 token /
+  已续次数 / 已产出尾巴）→ 带 CLI 会话号（`--resume`）续跑 **最多 1 次**，输出接在已流出的内容后面。
+  续跑把活干完 → `acted`（摘要里注明续跑过）；仍超时 → `partial`，断点留盘，同一 session 重投时
+  按断点里的 `resumes` 继续封顶，**不会无限续**。
+- **cancel 优先**：用户中断（`cancelled`）不续跑、不留断点，即时生效。
+- **对话轮不适用**：`human:*` 来源仍按 240s 跑（owner 在等回话），超时记 `blocked`、不续跑、不留断点。
+
+**装到本机要做什么**：换新版运行包（`-Action update` / `sh -s -- --action update`）即可；
+`run_timeout_seconds` 走平台下发，**改角色档位不用重装**。安装脚本另透出 `-RunTimeout` /
+`--run-timeout`（默认 900，落 `run.cmd`/`run.sh` 与 `install.json`，`update` 不传时沿用旧值），
+只在老平台 / 离线排查时作为兜底。
 agent 日 / 房间日两级上限不在 listener 侧判——它们要按「今天这个 agent / 这个房间累计了多少」算，
 listener 不知道别人的账，判在服务端认领时（口径与理由见 [cost-budget](cost-budget.md) §3）。
 
@@ -201,7 +229,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 
 - **存活判定代关**：listener 每 30s 心跳时带上本机在跑的 `run_id`（`active_runs`），平台给这些 run 打 `last_heartbeat_at`。**90 秒**（30s × 3 次）没被报活 → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。上限按任务类型分档（agent 会话 6 小时 / 模型调用 1 小时 / 采集 30 分钟，认不出的落默认档），只防「listener 活着但一直不报这个 run」。
 - **断连恢复**：Listener 崩溃/重启后，从事件流断点续传，未完成 session 标记 `crashed` 或由平台代关。
-- **产出回收**：run 结束必须有 outcome（`acted/noop/blocked`），没产出物记 `idle`，连续 3 次 idle 降频。
+- **产出回收**：run 结束必须有 outcome（`acted/noop/blocked/partial`；`partial` = 跑到档位上限被中止、断点已存），没产出物记 `idle`，连续 3 次 idle 降频。
 
 ## 9. 与调度器的关系（决策端 vs 执行端）
 
@@ -270,9 +298,12 @@ payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`）
 
 - listener 启动即打一次、之后每 **30 秒** `POST /api/v1/agent/heartbeat`（`ARENA_API_KEY` 或用户 JWT 身份），
   服务端把 `bridge_channel(kind="listener")` 的 `last_seen_at` 更新、`status="connected"`。
-- 心跳 body 带 `active_runs`（本机正在跑的 `run_record.id` 列表，v0.4.0 起）：服务端在同一次事务里给这些
+- 心跳 body 带 `active_runs`（本机正在跑的 `run_record.id` 列表，v0.4.0 起）与 `run_tokens`
+  （`{run_id: 累计 token}`，item 111 / S3 起）：服务端在同一次事务里给这些
   run 打 `last_heartbeat_at`，reaper 据此判活（`agent-bridge.md` §5）。响应带 `touched_runs`——与报上来的
   条数不等说明客户端状态漂移（run 已收尾或不存在）。`--once` 模式不传 `active_runs` 也能打。
+  `run_tokens` 写进 `run_record.token_live`（只增不减、只作进度展示，**不参与预算**——预算读
+  `token_billed`，进度列若也计入会让「跑到一半」提前触发日档）。
 - 前端读的是**观测值**：`GET /api/v1/my/agents` 每项带 `online` 与 `last_seen_at`，
   判定 TTL = **90 秒**（心跳 30s × 3）；离线不是故障，只是没人来领唤醒。
 - 心跳失败静默重试，不打断唤醒主循环；`--once` 模式也会打一次，便于本地自检。
@@ -425,6 +456,17 @@ macOS / Linux：
 
 ```bash
 curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <apikey> --cli claude --agent-id <agent_id>
+```
+
+单 run 兜底超时可选传（默认 900s = 交易档；**正常以平台按角色下发的 `run_timeout_seconds` 为准**，
+改角色档位不用重装）：
+
+```powershell
+.\install-listener.ps1 -ApiKey <apikey> -Cli claude -AgentId <agent_id> -RunTimeout 3600
+```
+
+```bash
+curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <apikey> --cli claude --agent-id <agent_id> --run-timeout 3600
 ```
 
 没有 `--agent-id` 时脚本会先用 key 调 `/api/v1/agent/me` 问出归属；问不到就**拒绝安装**并要求显式给，

@@ -39,7 +39,13 @@ _WATCH_TRIGGER_LABELS: dict[str, str] = {
     "limit_down": "跌停",
     "custom": "自定义阈值",
 }
-_OUTCOME_LABELS: dict[str, str] = {"acted": "有动作", "noop": "空转", "blocked": "被阻塞"}
+_OUTCOME_LABELS: dict[str, str] = {
+    "acted": "有动作",
+    "noop": "空转",
+    "blocked": "被阻塞",
+    # item 111 / S3：跑到墙钟上限被中止（不是被挡下，别和 blocked 混）
+    "partial": "未跑完",
+}
 _AGENT_STATE_LABELS: dict[str, str] = {
     "active": "已启用",
     "paused": "已暂停",

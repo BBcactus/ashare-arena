@@ -659,7 +659,7 @@ id                    bigint PK
 agent_id              bigint
 session_id            text
 state                 text        -- running/ok/failed/timeout
-outcome               text        -- acted/noop/blocked（由 wake.done 写）
+outcome               text        -- acted/noop/blocked/partial（由 wake.done 写；partial=跑到角色档位上限被中止，断点已存）
 token_used            int         -- 计入预算的量：实测总量，或未计量时的估算值
 token_measured        boolean     -- 本轮用量是不是真测到的（false = CLI 没报）
 token_input           bigint      -- 以下是 CLI 原始计数，未计量时全 0
@@ -667,6 +667,7 @@ token_output          bigint
 token_cache_read      bigint
 token_cache_write     bigint
 token_billed          bigint      -- = token_used，预算求和只读这一列
+token_live            bigint      -- 心跳上报的进行中累计（进度展示，不参与预算；item 111/S3）
 usage_source          text        -- claude-result / claude-stream / codex-turn / cutoff:* / unmeasured / legacy
 room_id               bigint NULL -- 群聊唤醒所属房间（私聊与平台事件为 null）
 started_at / ended_at

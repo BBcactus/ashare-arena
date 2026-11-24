@@ -90,6 +90,8 @@ def run_db(tmp_path, monkeypatch: pytest.MonkeyPatch):
                 "token_cache_read BIGINT NOT NULL DEFAULT 0, "
                 "token_cache_write BIGINT NOT NULL DEFAULT 0, "
                 "token_billed BIGINT NOT NULL DEFAULT 0, "
+                # 进度列（item 111 / S3）：`_run()` 的 SELECT 会读到
+                "token_live BIGINT NOT NULL DEFAULT 0, "
                 "usage_source VARCHAR(64) NOT NULL DEFAULT '', room_id BIGINT, "
                 "origin VARCHAR(64) NOT NULL DEFAULT '', "
                 "access VARCHAR(16) NOT NULL DEFAULT 'held', "

@@ -113,7 +113,7 @@ class RunRecord(Base):
     state: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'running'")
     )  # running/ok/failed/timeout
-    outcome: Mapped[str | None] = mapped_column(TEXT)  # acted/noop/blocked
+    outcome: Mapped[str | None] = mapped_column(TEXT)  # acted/noop/blocked/partial
     token_used: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
     # 成本计量（item 111 / S1）：`token_used` 是预算分子的历史别名，保留不动；
     # 拆列是为了把「这一轮到底烧了多少」按 input/output/cache 分开核对。
@@ -127,6 +127,9 @@ class RunRecord(Base):
     token_cache_write: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
     #: 计入预算的分子：计量值，或未计量时按 `budget_unmeasured_run_tokens` 估算
     token_billed: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    #: 心跳上报的本轮**进行中**累计 token（item 111 / S3）：run 还没收尾时后台据此看进度。
+    #: 收尾后以 `token_*` 为准——它不是账目列，不参与预算汇总。
+    token_live: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
     #: 口径来源（claude-result / codex-turn / unmeasured…），对账时先看它
     usage_source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     #: 群聊轮次的房间号（单 room 日限额的汇总键）；私聊与自主轮次为 NULL

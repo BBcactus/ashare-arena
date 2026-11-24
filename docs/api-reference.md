@@ -321,7 +321,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/events?types=&subject_type=&subject_id=&since=&limit=` | 事件流查询（可重放、可审计）。**按 agent 身份读时只返回「与自己有关」的事件**：`subject_type='agent'` 是别人、或 `payload.agent_id` 点名的不是自己 → 不返回；市场/交易/风控等公共事件照常返回 |
 | GET | `/events/{event_id}?trace_limit=50` | 单条事件详情 + 同 `trace_id` 上下游链路 `{event, chain, agent_id}`（活动流详情面板用） |
 | GET | `/agent/events/stream?agent_id=` | SSE 唤醒推送（listener 长连接，2s 心跳） |
-| POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once）；返回 `session_id/origin/access/event_type/event_payload`，listener 据此写 prompt |
+| POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once）；返回 `session_id/origin/access/event_type/event_payload` 与执行档位 `run_timeout_seconds/resume_limit/checkpoint_required`（来自角色 `run_profile`，item 111/S3），listener 据此写 prompt 并决定超时与续跑 |
 | GET | `/wakes?status=&agent_id=` | 唤醒队列查看 |
 | POST | `/agent/wake/done` | 收尾 `{session_id, outcome, summary, next_at, token_used}`（幂等） |
 | POST | `/wakes/reap` | 超时代关（`timeout_seconds`，默认 300s）+ 超租约（120s）回队 + 孤儿行清理；响应 `{reaped, requeued, orphans, runs, wakes}`，`orphans` 按表分组 `{wake_queue, wake_policy, run_record, total}`，判据是 agent 行已不存在（不是软删） |

@@ -66,6 +66,9 @@ def run_item(entry: HistoryEntry) -> dict[str, Any]:
             "origin": run.origin,
             "access": run.access,
             "token_used": run.token_used,
+            # 进行中的累计 token（item 111 / S3）：run 未收尾时 token_used 还是 0，
+            # 页面靠它显示「这一轮已经烧了多少」。
+            "token_live": run.token_live,
             "started_at": to_cn(run.started_at).isoformat(),
             "ended_at": to_cn(run.ended_at).isoformat() if run.ended_at else None,
             "duration_ms": duration_ms,

@@ -12,11 +12,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shutil
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -35,12 +37,18 @@ from app.agent.listener.runner import (
     run_cli_streaming,
 )
 from app.agent.listener.turn import TurnWriter
+from app.agent.listener.usage import TokenUsage
 
 logger = logging.getLogger(__name__)
 
 #: 轮询兜底间隔（`agent-listener.md` §4：每 2 分钟 checkin）
 POLL_INTERVAL_SECONDS = 120
 HEARTBEAT_SECONDS = 30.0
+#: 超时续跑的平台封顶（item 111 / S3）：claim 回执的 `resume_limit` 只能更严。
+#: 无限续跑 = 无限烧钱，而且跑不完的任务更该回头看 prompt 而不是一直重试。
+MAX_TIMEOUT_RESUMES = 1
+#: 断点文件名（落在 `runs/<session>/` 下）：续跑要「接着跑」而不是从头来
+CHECKPOINT_NAME = "checkpoint.json"
 #: SSE 断线重连退避（秒）
 RECONNECT_BACKOFF = (1.0, 5.0, 30.0, 60.0)
 #: 唤醒来源 → wake.done 的 outcome 归因（跑成功但没产出也算 acted，由 agent 自己报 noop）
@@ -49,6 +57,59 @@ DEFAULT_OUTCOME = "acted"
 UPDATE_RETRY_SECONDS = 600.0
 #: 一轮 drain 最多认领几条唤醒（防服务端一直返回同一条时空转；正常一轮几条就空了）
 MAX_DRAIN_CLAIMS = 20
+
+
+def claim_tier(item: Mapping[str, Any], fallback: float) -> tuple[float, int, bool]:
+    """认领回执的执行档位 → `(单 run 超时秒数, 续跑次数, 是否要求 checkpoint)`。
+
+    档位由平台按 agent 角色下发（`role.run_profile`，见 `docs/role-kinds.md`）：
+    研究档位 3600s / 可续 1 次，交易档位 900s / 不续——**执行端不自己拍**，
+    改角色不用重装本机。
+
+    老服务端不回这三个字段：回落 listener 自己的 `--run-timeout`（默认 900s）
+    且不续跑，升级 listener 不改变它在旧平台上的行为。脏值同样回落而不是报错。
+    """
+    raw_timeout = item.get("run_timeout_seconds")
+    try:
+        timeout = float(raw_timeout) if raw_timeout is not None else fallback
+    except (TypeError, ValueError):
+        timeout = fallback
+    if timeout <= 0:
+        timeout = fallback
+    try:
+        resumes = int(item.get("resume_limit") or 0)
+    except (TypeError, ValueError):
+        resumes = 0
+    return (
+        timeout,
+        max(0, min(resumes, MAX_TIMEOUT_RESUMES)),
+        bool(item.get("checkpoint_required")),
+    )
+
+
+def read_checkpoint(run_dir: Path) -> dict[str, Any]:
+    """读上一条断点（没有 / 坏了都当空的：断点丢了只是从头再来，不该让唤醒失败）。"""
+    try:
+        data = json.loads((run_dir / CHECKPOINT_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_checkpoint(run_dir: Path, **fields: Any) -> None:
+    """落断点（写失败只 warning：续跑是加分项，不能因为它把这一轮拖成失败）。"""
+    try:
+        (run_dir / CHECKPOINT_NAME).write_text(
+            json.dumps(fields, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        logger.warning("写断点失败：%s", run_dir / CHECKPOINT_NAME)
+
+
+def clear_checkpoint(run_dir: Path) -> None:
+    """这一轮有了正常终态：断点作废（留着会让下一次唤醒以为已经续过）。"""
+    with contextlib.suppress(OSError):
+        (run_dir / CHECKPOINT_NAME).unlink()
 
 
 @dataclass(slots=True)
@@ -160,6 +221,9 @@ class Listener:
         #: 本机正在跑的 run（run_id → 开始的 monotonic 秒）。心跳带上它，服务端据此
         #: 判活（`docs/agent-bridge.md` §5）：还在跑就一直新鲜，listener 死了自然过期。
         self._active_runs: dict[int, float] = {}
+        #: 正在跑的 run 的累计 token（run_id → 本轮到目前的用量）。心跳带上它，
+        #: 一轮 20 分钟的研究在 `wake.done` 之前也能看到进度（item 111 / S3）。
+        self._active_tokens: dict[int, int] = {}
         self._last_update_try = 0.0
         #: 退出码：自更新后返回 75，让计划任务 / systemd 把新版本拉起来
         self._exit_code = 0
@@ -232,6 +296,14 @@ class Listener:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text("1", encoding="utf-8")
 
+    def _heartbeat_args(self) -> tuple[list[int], dict[int, int]]:
+        """心跳要报的两样：在跑的 run_id，以及各自已经烧掉的 token（进度展示用）。
+
+        分开成方法是为了能被单测直接断言——心跳里少报一次 token，后台就只能看到
+        「在跑」看不到「跑到哪」。
+        """
+        return list(self._active_runs), dict(self._active_tokens)
+
     async def _heartbeat_loop(self) -> None:
         """每 30s 报一次在线（服务端 90s 内没心跳算离线）。
 
@@ -240,7 +312,8 @@ class Listener:
         """
         while not self._stop.is_set():
             try:
-                payload = await self.client.heartbeat(list(self._active_runs))
+                runs, tokens = self._heartbeat_args()
+                payload = await self.client.heartbeat(runs, tokens)
                 await self._maybe_auto_update(payload)
             except Exception:  # noqa: BLE001
                 logger.debug("心跳失败，下轮重试")
@@ -342,6 +415,7 @@ class Listener:
                     # 会话体任何一处抛异常都要能兜住。
                     if run_id is not None:
                         self._active_runs.pop(run_id, None)
+                        self._active_tokens.pop(run_id, None)
                     self._busy = False
                 processed += 1
         return processed
@@ -416,6 +490,11 @@ class Listener:
         # 单 run token 上限由认领回执下发（`budget.max_run_tokens`）；0/缺省 = 不设闸
         # （老服务端不回这个字段，listener 升级后照样能跑，只是没有单 run 硬闸）
         run_token_limit = int(item.get("token_budget") or 0) or None
+        # 执行档位（item 111 / S3）：平台按 agent 角色下发，执行端只照着跑
+        claim_timeout, claim_resumes, checkpoint_required = claim_tier(
+            item, self.config.run_timeout
+        )
+        run_id = self._tracked_run_id(item)
         if not session_id:
             logger.warning("唤醒项缺 session_id，跳过：%s", item)
             return None
@@ -457,6 +536,15 @@ class Listener:
         agent_dir = self.config.workdir / f"agent-{item.get('agent_id') or self.config.agent_id}"
         run_dir = agent_dir / "runs" / session_id.replace(":", "-")
         run_dir.mkdir(parents=True, exist_ok=True)
+
+        # 断点（item 111 / S3）：同一个 session 重投时 run_dir 不变，续跑次数要接着算——
+        # 平台重投一次、listener 又续一次，合起来也不能无限续。
+        checkpoint = read_checkpoint(run_dir)
+        try:
+            resumes_used = max(0, int(checkpoint.get("resumes") or 0))
+        except (TypeError, ValueError):
+            resumes_used = 0
+        resume_budget = max(0, claim_resumes - resumes_used)
 
         ctx, desk, notes, recent = await self._context(item)
         owner_notes = ""
@@ -534,6 +622,13 @@ class Listener:
             # 用户点「中断」→ 平台写 cancel 事件 → 这里轮询到就杀进程树
             return bool(batch_id) and await self.client.turn_cancel_requested(batch_id)
 
+        async def on_usage(usage: TokenUsage) -> None:
+            # 心跳进度（item 111 / S3）：只增不减，CLI 偶发重报旧累计量时别把进度打回去
+            if run_id is not None:
+                self._active_tokens[run_id] = max(
+                    self._active_tokens.get(run_id, 0), usage.total
+                )
+
         # 续用上一轮 CLI 会话（优化项 C）：只补增量 prompt，不重灌四段上下文
         resume_id = await self.client.cli_session(cli) if preset.resume else ""
         attempt = 0
@@ -553,11 +648,11 @@ class Listener:
             if writer is not None:
                 await writer.progress("续用上一轮会话" if command else "加载上下文")
             spawn_at = time.monotonic()
-            # 对话轮等不起 15 分钟：超时即失败，前端给重试
+            # 对话轮等不起 15 分钟：超时即失败，前端给重试；唤醒轮用平台下发的角色档位
             run_timeout = (
                 CHAT_RUN_TIMEOUT_SECONDS
                 if ctx.origin.startswith("human")
-                else self.config.run_timeout
+                else claim_timeout
             )
             result = await run_cli_streaming(
                 preset,
@@ -571,6 +666,7 @@ class Listener:
                 on_progress=on_progress,
                 on_thinking=on_thinking,
                 on_block=on_block,
+                on_usage=on_usage,
                 cancel_check=cancel_requested if writer is not None else None,
             )
             # 用户中断/超时不是「会话过期」，别重跑（重跑会立刻又被杀，白烧一次）
@@ -596,11 +692,65 @@ class Listener:
                 if writer is not None:
                     await writer.start()  # reset：覆盖刚才流出去的半截内容
                 continue
+            # 超时续跑（item 111 / S3）：深度研究 20 分钟被 900s 腰斩是配置问题，不是
+            # 任务失败。续跑的前提是**有 CLI 会话号**——没有会话号等于从头再来，那不算
+            # 续跑，反而白烧一遍。`resume_budget` 已按角色档位与历史断点封顶（最多 1 次）；
+            # 用户取消（cancelled）不在此列：cancel 必须即时生效，不能被续跑吞掉。
+            if (
+                result.timed_out
+                and not result.cancelled
+                # 对话轮不续跑：owner 在等回话，240s 到了就该给他「重试」而不是再挂 4 分钟
+                and not ctx.origin.startswith("human")
+                and preset.resume
+                and result.session_id
+                and resumes_used < resume_budget
+            ):
+                resumes_used += 1
+                write_checkpoint(
+                    run_dir,
+                    session_id=result.session_id,
+                    cli=cli,
+                    resumes=resumes_used,
+                    tokens=result.token_usage.total,
+                    run_timeout_seconds=run_timeout,
+                    checkpoint_required=checkpoint_required,
+                    tail=("".join(streamed).strip() or result.stdout.strip())[-2000:],
+                )
+                logger.warning(
+                    "CLI 超时（%.0fs），带断点续跑第 %d 次：session=%s",
+                    run_timeout,
+                    resumes_used,
+                    session_id,
+                )
+                if writer is not None:
+                    await writer.progress(
+                        f"上一段跑满 {run_timeout:.0f}s 超时，接着断点继续（{resumes_used}/{resume_budget}）"
+                    )
+                # 不清 streamed：续跑的输出接着拼在已经流出去的内容后面，用户不用重读
+                resume_id = result.session_id
+                attempt += 1
+                continue
             break
 
         if result.session_id and not result.cancelled:
             # 中断的会话号不值得续用（下次还是新的一轮）
             await self.client.set_cli_session(cli, result.session_id)
+        # 「跑到档位上限被中止」= partial：唤醒轮才适用。对话轮超时仍是失败（owner 在等回话）。
+        partial = result.timed_out and not result.cancelled and not ctx.origin.startswith("human")
+        # 断点收尾：超时未收工就留断点（重投/续跑从这接着跑）；正常、取消、超预算都清掉
+        if partial:
+            write_checkpoint(
+                run_dir,
+                session_id=result.session_id or str(checkpoint.get("session_id") or ""),
+                cli=cli,
+                resumes=resumes_used,
+                tokens=result.token_usage.total,
+                run_timeout_seconds=run_timeout,
+                checkpoint_required=checkpoint_required,
+                tail=("".join(streamed).strip() or result.stdout.strip())[-2000:],
+            )
+        else:
+            clear_checkpoint(run_dir)
         (run_dir / ("stdout.log" if attempt == 0 else f"stdout.retry{attempt}.log")).write_text(
             result.stdout, encoding="utf-8"
         )
@@ -634,11 +784,14 @@ class Listener:
                     timing=timing,
                 )
             elif result.timed_out:
-                # 挂住的轮次不能当正常产出：落 error，前端显示可重试
+                # 挂住的轮次不能当正常产出：落 error，前端显示可重试；
+                # 续过跑就说明是「跑不完」而不是「卡死」，如实写出来
                 await writer.error(
-                    f"CLI 超时（{run_timeout:.0f}s 无输出），已中止本轮",
+                    f"CLI 超时（{run_timeout:.0f}s 无输出），已中止本轮"
+                    + (f"（已续跑 {resumes_used} 次）" if resumes_used else ""),
                     exit_code=result.exit_code,
                     timed_out=True,
+                    checkpoint=partial,
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
@@ -711,8 +864,21 @@ class Listener:
             result.token_cutoff,
         )
 
-        outcome = DEFAULT_OUTCOME if result.ok else "blocked"
+        if partial:
+            # 超时既不是「跑完了」也不是「失败了」：记 `partial`（item 111 / S3），
+            # 断点已落盘；平台按角色档位只允许再续 1 次，收尾账目照常上报
+            outcome = "partial"
+        else:
+            outcome = DEFAULT_OUTCOME if result.ok else "blocked"
         summary = result.summary()
+        if partial:
+            summary = (
+                f"跑到 {run_timeout:.0f}s 超时，已停止（断点已存，续跑 {resumes_used} 次）：{summary}"
+            )
+        elif resumes_used:
+            # 续跑把活干完了：结局是 acted，但「中途断过一次」要留在摘要里，
+            # 否则看不出这轮为什么比平时慢、账单为什么翻倍
+            summary = f"{summary}（期间超时续跑 {resumes_used} 次）"
         if result.token_cutoff:
             summary = f"本轮 token 超过单次上限（{run_token_limit or 0}），已中止：{summary}"
         # 本轮消耗上报给服务端（`run_record.token_*`）：这是三级 token 预算的唯一数据源。

@@ -648,6 +648,8 @@ async def admin_agent_runs(
             "origin": r.origin,
             "access": r.access,
             "token_used": int(r.token_used),
+            # 进行中累计用量（item 111 / S3）：由 listener 心跳上报，run 未收尾时看它
+            "token_live": int(r.token_live),
             # 成本口径（item 111 / S1）：measured=False 表示这一轮**没拿到用量**，不是没消耗
             "token_measured": bool(r.token_measured),
             "token_input": int(r.token_input),

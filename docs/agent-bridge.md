@@ -74,7 +74,7 @@ start ──► running ──► done(正常) / timeout(超时代关) / crashed
 
 - 一个 **session** = agent 一次唤醒从启动到收尾的**完整事件序列**，落库可重放、可审计。
 - 会话事件类型：`wake`(被唤醒) / `tool_call`(调了某工具) / `agent_action`(产出操作) / `note_written` / `agenda_added` / `plan_created` / `wake_done`(收尾) / `timeout` / `crashed`。
-- `wake.done(summary, next_at)` 必须给 outcome（`acted/noop/blocked`）；**没调 → 到该任务类型的超时上限后系统代关记 timeout**（分档：agent 会话默认 6 小时，见 §5 存活判定），唤醒按退避回队重试而不是直接进死信。
+- `wake.done(summary, next_at)` 必须给 outcome（`acted/noop/blocked/partial`；`partial` = 单轮跑到角色档位上限被中止、断点已落盘，既不是跑完也不是失败，不污染失败率）；**没调 → 到该任务类型的超时上限后系统代关记 timeout**（分档：agent 会话默认 6 小时，见 §5 存活判定），唤醒按退避回队重试而不是直接进死信。
 - `wake.done` 只带 `session_id`（= `wake:{id}`），一个 session 在重投下会有**多条** `run_record`。服务端取的是**当前那条**：优先 `state='running'`，没有 running 才取最新一条（`SqlEventStore.get_run_by_session`）。历史 run 全部保留——超时率、重投次数都靠它们统计。语义修正前这里取的是「最早一条」（通常早已 timeout），于是每次 `wake.done` 都命中幂等分支、正在跑的那条永远关不掉，90 秒后被收成 timeout 再重投（item 168 的重投环）。
 - 认领与通知分离：SSE 只 **peek** 通知，认领只由 listener 自己 `/wakes/claim` 做；认领后崩溃，超租约 120s 自动回队，不会直接 dead。
 
@@ -135,7 +135,7 @@ Agent Bridge 的所有实现**必须**遵守以下契约，不是后补：
 |---|---|
 | 事件可能丢失 | **at-least-once** 投递（`FOR UPDATE SKIP LOCKED` 消费，失败不丢） |
 | 通知与认领 | **分离**：SSE 只推 `wake_id`（peek，不改状态），认领只由 listener 的 `POST /wakes/claim` 做。SSE 代认领会把载荷丢掉，唤醒被饿死成 dead |
-| agent 无响应 / 卡死 | **存活判定**（不是盲定时器）：判据只有一条——「这个 run 最近有没有被 listener 报活」。listener 每 30s 心跳时自报本机在跑的 `run_id`（`POST /agent/heartbeat` 的 `active_runs`），平台给这些 run 打 `run_record.last_heartbeat_at`；reaper 收「`last_heartbeat_at` 早于 90 秒」的 run（30s 心跳 × 3 次没报活＝死）。**一条判据覆盖三种情况**：①run 真的在跑 → 心跳持续报这个 run_id → 跑多久都不收（改造前 40 分钟的长任务会被 30 分钟定时器误杀）；②listener 死了 → 心跳停了 → `last_heartbeat_at` 自然过期 → 90 秒后收（不用单独判 `bridge_channel.last_seen_at`，少一个条件就少一处能写错的地方）；③CLI 退了但 `wake.done` 丢了 → 心跳还在、只是不报这个 run_id → 同样过期 → 90 秒后收。**上限按任务类型分档**（`backend/app/core/config.py` 的 `TASK_TIMEOUT_TIERS`：agent 会话 6 小时 / 单次模型调用 1 小时 / 采集任务 30 分钟，认不出的类型落默认档），只防「listener 活着但一直不报这个 run」的极端情况，不能删——删了就少一层保险。老 listener 没有 `run_liveness` 能力标记，只走硬上限，行为与改造前一致（升级服务端不会把老 listener 的 run 90 秒杀掉）。超时的唤醒**不直接进死信**，走跟 `wake.failure` 相同的重试退避（5s/30s/2min，4 次后死信）——可恢复故障（重启/部署）和逻辑死循环要能区分开；`run_record.state` 仍记 `timeout` 不记 `failed`，否则超时率统计失真 |
+| agent 无响应 / 卡死 | **存活判定**（不是盲定时器）：判据只有一条——「这个 run 最近有没有被 listener 报活」。listener 每 30s 心跳时自报本机在跑的 `run_id` 与各自累计 token（`POST /agent/heartbeat` 的 `active_runs` + `run_tokens`），平台给这些 run 打 `run_record.last_heartbeat_at` 并写进度列 `run_record.token_live`；reaper 收「`last_heartbeat_at` 早于 90 秒」的 run（30s 心跳 × 3 次没报活＝死）。**一条判据覆盖三种情况**：①run 真的在跑 → 心跳持续报这个 run_id → 跑多久都不收（改造前 40 分钟的长任务会被 30 分钟定时器误杀）；②listener 死了 → 心跳停了 → `last_heartbeat_at` 自然过期 → 90 秒后收（不用单独判 `bridge_channel.last_seen_at`，少一个条件就少一处能写错的地方）；③CLI 退了但 `wake.done` 丢了 → 心跳还在、只是不报这个 run_id → 同样过期 → 90 秒后收。**上限按任务类型分档**（`backend/app/core/config.py` 的 `TASK_TIMEOUT_TIERS`：agent 会话 6 小时 / 单次模型调用 1 小时 / 采集任务 30 分钟，认不出的类型落默认档），只防「listener 活着但一直不报这个 run」的极端情况，不能删——删了就少一层保险。老 listener 没有 `run_liveness` 能力标记，只走硬上限，行为与改造前一致（升级服务端不会把老 listener 的 run 90 秒杀掉）。超时的唤醒**不直接进死信**，走跟 `wake.failure` 相同的重试退避（5s/30s/2min，4 次后死信）——可恢复故障（重启/部署）和逻辑死循环要能区分开；`run_record.state` 仍记 `timeout` 不记 `failed`，否则超时率统计失真 |
 | 认领后进程崩溃 | **超租约回收**：`claimed` 超过 120s 且无 running run → 回 `queued`，`attempts` 回退不重复计次 |
 | 投递失败 / 超时 | **重试退避**：5s / 30s / 2min，4 次尝试（首次 + 3 次重试）后进死信队列 |
 | 重试导致重复 | **幂等去重**：`dedupe_key` unique + 消费幂等 |
