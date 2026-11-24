@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-24
+updated: 2026-11-25
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
+
+### ✅ 已落地：item 196 收尾（7 个开发 skill 接入常驻约定 + 文档口径统一，2026-11-25）
+
+- 为什么做：前 3 片把 7 个 skill 落进了 `.claude/skills/`，但 `CLAUDE.md` 完全不知道它们存在，索引只写了 3 个；同时 §1 领域列表漏 `notification`、`docs/glossary.md` 仍写「9 个：…/shared」、`backend/CLAUDE.md` 把 Redis/arq 写成现有依赖。新会话按错的领域数和错的依赖写代码，比没有文档更糟。
+- `.claude/skills/README.md`：索引补齐 7 个（触发条件 + 目录内脚本），补「骨架约定」（SKILL.md ≤200 行、reference/assets/scripts 分工、baseline 只对新增退出 1、与 `docs/standards` 冲突以 standards 为准、不与用户级 `~/.claude/skills/ashare-arena` 同名）与「脚本总表」（13 个脚本的跑法、范围、盲区，照各 SKILL.md 的边界直说）。
+- `CLAUDE.md`：§1 改为「9 个业务领域 + shared 共享内核 + core 基础设施」并补 `notification`；新增 §1.1 改动落点、§4.1 项目级 skill 索引（7 行，写明 `.claude/hooks/route-prompt.ps1` 未接线）、§4.2 契约同步、§7 多人/多 worktree 协作（禁止裸 `git stash`/`stash pop`）。§5 常用命令未动。
+- 口径统一：`docs/glossary.md` 领域行改成 9 业务 + shared + core 并补 core 定义；`docs/architecture.md` 领域表补 `notification` / `core`、`system` 职责去掉「通知」、目录全貌补两行；`README.md`、`backend/CLAUDE.md` §1、`docs/README.md` 同步同一口径。`backend/CLAUDE.md` §9 把 `redis + arq` 改为「当前代码不连，缓存是进程内 TTLCache」。
+- 验证：`cd backend && python ../scripts/check_docs.py` 0 error 0 warning；领域数比对 `ls backend/app`（9 业务 + shared + core）与四处文档一致；`python -m scripts.check_changelog_monotonic` 通过。
+- 未做（另开）：接 `.claude/settings.json` 让 hooks 生效；`docs/roadmap.md` 的工具数/事件数刷新。
 
 ### ✅ 已落地：ACP 接入侧（install.md 写 ACP / 安装器自装自检 / 装不上降级 cli，2026-11-24）
 
