@@ -416,7 +416,7 @@ A 只能向 owner 提议，owner 手动唤醒 B。
 | S2 ✅ | 角色 `kind` + 非交易硬闸 | `Role` 加 kind/capabilities/trading_enabled/budget/run_profile/output_contract；交易用例最外层拒绝；MCP 工具按 capability 过滤；prompt 分支；3 个预设 | 非交易角色即使 owner full 调 `order_place` 也返回 `role.trading_disabled`；`tools/list` 不含 `order_*`；prompt 不再自称交易 agent；3 个预设可见 | M（3–5 天） | 无（已落地 2026-11-24，见 [role-kinds](role-kinds.md) 与 `changelog.md`） |
 | S3 | 深度运行档位 | claim 下发 `run_timeout`；安装脚本透出 `--run-timeout`；角色档位；超时 `partial` + checkpoint + 最多 1 次续跑；心跳带 tokens | 20 分钟研究任务在默认安装下能跑完；900s 的交易 wake 不被放宽；超时后能续 1 次且不会无限续；cancel 仍即时生效 | M（2–4 天） | S2 的 run_profile |
 | S4 🟡 | 群聊免 @（digest） | room.reply_mode；`room.digest` P2 + coalesce；room_noop；房间级限额；`@all` 降级与 owner-only；agent 发言不触发 | digest 房里 10 条消息最多触发 1 次/agent/10 分钟；agent 能显式 skip；`@all` 不再产生 8 条 P0；100 条消息 soak 不出现 A↔B 循环 | L（5–7 天） | S1 的 room 预算、S2 的 capabilities（可选）（**S4a 已落地 2026-11-24**：服务端全链路 + soak 自证，见 [chat-ui](chat-ui.md) §4.4 与 `changelog.md`；S4b 差房间设置 UI / 多档摘要策略 / 通知聚合展示） |
-| S5 | agent 任务板 | `agent_task` 表 + `task_assign/list/accept/decline/complete`；定向 P2 通知；depth/配额/审计；owner 可见 | A 建任务、B 拒绝、A 下次唤醒看到 `declined`；depth=3 被拒；agent 任务不获得 full/下单权；100 条任务 soak 无唤醒风暴 | L（5–7 天） | S2 的权限模型 |
+| S5 ✅ | agent 任务板 | `agent_task` 表 + `task_assign/list/accept/decline/complete`；定向 P2 通知；depth/配额/审计；owner 可见 | A 建任务、B 拒绝、A 下次唤醒看到 `declined`；depth=3 被拒；agent 任务不获得 full/下单权；100 条任务 soak 无唤醒风暴 | L（5–7 天） | S2 的权限模型（**已落地 2026-11-24**，见 `changelog.md` 与 [my-agent](my-agent.md) §9） |
 
 建议排期：S1 与 S2 并行起步；S1 完成后 S4 才能量化成本；S3 依赖 S2 的 run_profile；S5 最后做，因为它需要前面把“agent 权限”定清楚。
 

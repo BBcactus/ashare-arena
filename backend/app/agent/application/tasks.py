@@ -336,15 +336,15 @@ class _ReceiptAction:
         *,
         expected: AgentTaskStatus,
         target: AgentTaskStatus,
-        action: str,
+        verb: str,
         decline_reason: str | None = None,
         result: str | None = None,
     ) -> AgentTask:
         if not task_can_transition(expected, target):
             raise Conflict(
-                f"状态 {task.status.value} 不能执行 {action}",
+                f"状态 {task.status.value} 不能执行 {verb}",
                 code=CODE_INVALID_STATE,
-                detail={"status": task.status.value, "action": action},
+                detail={"status": task.status.value, "action": verb},
             )
         changed = await self.repo.claim_status(
             task_id=task.id,
@@ -356,9 +356,9 @@ class _ReceiptAction:
         if changed is None:
             # 并发：另一个人已经推进过这条任务
             raise Conflict(
-                f"任务状态已变化，{action} 未生效",
+                f"任务状态已变化，{verb} 未生效",
                 code=CODE_INVALID_STATE,
-                detail={"task_id": task.id, "action": action, "expected": expected.value},
+                detail={"task_id": task.id, "action": verb, "expected": expected.value},
             )
         receipt = None
         if self.publish is not None:
@@ -378,7 +378,7 @@ class AcceptTask(_ReceiptAction):
             task,
             expected=AgentTaskStatus.PENDING,
             target=AgentTaskStatus.ACCEPTED,
-            action="accept",
+            verb="accept",
         )
 
 
@@ -397,7 +397,7 @@ class DeclineTask(_ReceiptAction):
             task,
             expected=AgentTaskStatus.PENDING,
             target=AgentTaskStatus.DECLINED,
-            action="decline",
+            verb="decline",
             decline_reason=clean_reason,
         )
 
@@ -417,7 +417,7 @@ class CompleteTask(_ReceiptAction):
             task,
             expected=AgentTaskStatus.ACCEPTED,
             target=AgentTaskStatus.DONE,
-            action="complete",
+            verb="complete",
             result=clean_result,
         )
 

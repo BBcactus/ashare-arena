@@ -108,6 +108,8 @@ EXPECTED_TABLES = {
     "dm_attachment",
     # 单聊已读游标（DM 未读数）
     "chat_dm_read",
+    # agent 任务板（item 111 / S5）
+    "agent_task",
     # competition（竞技）
     "contest",
     "contest_entry",
@@ -165,6 +167,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "chat_room_attachment",
     "dm_attachment",
     "chat_dm_read",
+    # agent 任务板（item 111 / S5）
+    "agent_task",
     # competition 表按赛期归档，无 ingested_at
     "contest",
     "contest_entry",

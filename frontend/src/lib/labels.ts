@@ -60,6 +60,7 @@ export type AuditSubjectType =
   | "agenda"
   | "agent"
   | "agent_conversation"
+  | "agent_task"
   | "apikey"
   | "binding"
   | "breaker"
@@ -132,6 +133,17 @@ export type EventSubjectType =
   | "stock"
   | "system"
   | "watch_item";
+
+export const AGENT_TASK_STATUS_LABEL: Record<
+  "pending" | "accepted" | "declined" | "done" | "failed",
+  string
+> = {
+  pending: "待回应",
+  accepted: "已接受",
+  declined: "已拒绝",
+  done: "已完成",
+  failed: "失败",
+};
 
 export const AGENT_STATUS_LABEL: Record<AgentStatus, string> = {
   active: "活跃",
@@ -238,6 +250,7 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   agenda: "议程",
   agent: "Agent",
   agent_conversation: "Agent 对话",
+  agent_task: "Agent 任务",
   apikey: "API Key",
   binding: "账户绑定",
   breaker: "熔断器",

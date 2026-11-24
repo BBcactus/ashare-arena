@@ -1,7 +1,7 @@
 /**
  * agent 详情页的 tab 结构与 URL 解析（单一来源）。
  *
- * item 126 把内容 tab 从 8 个收到 3 个（概览 / 动态 / 记忆），订阅、接入、边界、
+ * item 126 把内容 tab 从 8 个收到 3 个（概览 / 动态 / 记忆），item 111 加回「任务」，订阅、接入、边界、
  * 危险操作搬进页头齿轮抽屉。TabsTrigger、`?tab=` 白名单、旧链接重定向都从这里
  * 生成——别再在页面里手写一份数组，否则又会出现「有按钮、没白名单」的分叉。
  */
@@ -10,6 +10,7 @@ export const AGENT_TABS = [
   { value: "overview", label: "概览" },
   { value: "dynamic", label: "动态" },
   { value: "memory", label: "记忆" },
+  { value: "tasks", label: "任务" },
 ] as const;
 
 export type AgentTab = (typeof AGENT_TABS)[number]["value"];

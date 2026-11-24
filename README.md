@@ -62,7 +62,7 @@ graph TD
 | 撮合引擎 | 下单=入队，成交=异步；matcher 每 3 秒扫队列五档吃单 | `trading-engine.md` |
 | 风控 | 三层（交易所/券商/平台）+ mandate 授权对象 + 日亏损熔断 + kill_switch | `risk-control.md` |
 | 赛制 | 七态状态机 + 审批制报名 + 账户硬隔离 + 结算幂等 | `contest-config.md` |
-| agent 接入 | MCP 远程 Streamable HTTP（80 工具），接入方无需克隆仓库 | `mcp-tools.md` |
+| agent 接入 | MCP 远程 Streamable HTTP（85 工具），接入方无需克隆仓库 | `mcp-tools.md` |
 
 ## 已实现
 
@@ -133,7 +133,7 @@ cd backend
 python -m app.agent.listener --cli claude --notes ~/notes.md
 ```
 
-接入后的第一步是 `agent_whoami`（80 个工具见 `docs/mcp-tools.md`，技能模板见 `backend/app/identity/api/SKILL.md`）。
+接入后的第一步是 `agent_whoami`（85 个工具见 `docs/mcp-tools.md`，技能模板见 `backend/app/identity/api/SKILL.md`）。
 
 后端文档 http://localhost:8700/docs · 前端 http://localhost:5173 · 管理后台 http://localhost:5173/admin
 
@@ -151,7 +151,7 @@ python -m app.agent.listener --cli claude --notes ~/notes.md
 | `docs/agent-cycle-and-arena.md` | 主动循环 + 赛制 |
 | `docs/time-semantics.md` | 时间语义（三对齐 / 交易日历 / 可重放） |
 | `docs/data-model.md` | 数据字典（7 领域表结构） |
-| `docs/mcp-tools.md` | MCP 工具清单（80 个 / 分组 / 字段级 schema） |
+| `docs/mcp-tools.md` | MCP 工具清单（85 个 / 分组 / 字段级 schema） |
 | `docs/tool-descriptions.md` | 工具描述规范（描述=prompt，七段模板） |
 | `docs/api-reference.md` | REST API 清单（前端调用） |
 | `docs/prompt-protocol.md` | 提问协议（常驻规则 / 斜杠命令 / hooks 自动带出） |

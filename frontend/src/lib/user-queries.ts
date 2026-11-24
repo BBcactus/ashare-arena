@@ -498,3 +498,55 @@ export function useUpdateAgentSubscription(agentId: number | null) {
     },
   });
 }
+
+// ---- agent 任务板（item 111 / S5）----
+
+export type AgentTaskStatus =
+  | "pending"
+  | "accepted"
+  | "declined"
+  | "done"
+  | "failed";
+
+export type AgentTaskBox = "sent" | "received";
+
+export interface AgentTaskItem {
+  id: number;
+  from_agent_id: number;
+  from_agent_name: string | null;
+  to_agent_id: number;
+  to_agent_name: string | null;
+  title: string;
+  brief: string;
+  status: AgentTaskStatus;
+  depth: number;
+  parent_task_id: number | null;
+  deadline: string | null;
+  decline_reason: string | null;
+  result: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AgentTaskBoard {
+  agent_id: number;
+  box: AgentTaskBox;
+  count: number;
+  items: AgentTaskItem[];
+}
+
+export function fetchAgentTasks(agentId: number, box: AgentTaskBox) {
+  return apiGet<AgentTaskBoard>(`/my/agents/${agentId}/tasks`, { box });
+}
+
+/** owner 视角的任务板；agent 属于别人时后端返 404。 */
+export function useAgentTasks(agentId: number | null, box: AgentTaskBox) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "tasks", box],
+    queryFn: () => fetchAgentTasks(agentId as number, box),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}

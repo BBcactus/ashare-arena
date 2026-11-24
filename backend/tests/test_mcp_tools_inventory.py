@@ -29,7 +29,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: + 议程收尾 1（agenda_done）+ 订阅 2（subscribe_list / subscribe_update）+ 外盘 1（overseas_get）
 #: + 行情补全 7（item 147：个股详情/排行/指数/板块榜/资金池/跌停池/涨停原因）。
 #: + 群聊摘要跳过 1（item 111 S4a：room_noop）。
-EXPECTED_TOOL_COUNT = 80
+#: + 任务板 5（item 111 S5：task_assign/list/accept/decline/complete）。
+EXPECTED_TOOL_COUNT = 85
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -70,6 +71,12 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "sector_members_get": ("GET", "/api/v1/market/sector/{sector_code}/members"),
     "resolve_code_get": ("GET", "/api/v1/market/resolve"),
     "seal_snapshot_get": ("GET", "/api/v1/market/seal-snapshot/{code}"),
+    # item 111 S5：任务板
+    "task_assign": ("POST", "/api/v1/agent/tasks"),
+    "task_list": ("GET", "/api/v1/agent/tasks"),
+    "task_accept": ("POST", "/api/v1/agent/tasks/{task_id}/accept"),
+    "task_decline": ("POST", "/api/v1/agent/tasks/{task_id}/decline"),
+    "task_complete": ("POST", "/api/v1/agent/tasks/{task_id}/complete"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -85,6 +92,10 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "playbook_delete": {"key": "daban"},
     "role_share": {"name": "自定义低吸", "shared": True},
     "playbook_share": {"key": "agent_mine", "shared": True},
+    "task_assign": {"to_agent_id": 2, "title": "调研银行板块"},
+    "task_accept": {"task_id": 1},
+    "task_decline": {"task_id": 1},
+    "task_complete": {"task_id": 1},
 }
 
 
@@ -160,6 +171,8 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         path = path.format(name=REQUIRED_ARGS[tool_name]["name"])
     if "{agenda_id}" in path:
         path = path.format(agenda_id=REQUIRED_ARGS[tool_name]["agenda_id"])
+    if "{task_id}" in path:
+        path = path.format(task_id=REQUIRED_ARGS[tool_name]["task_id"])
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path
     assert result["fact"] is not None and result["gap"] is None

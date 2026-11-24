@@ -134,6 +134,11 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "strategy.playbook.delete": "删除打法",
     "strategy.playbook.share": "分享/撤回打法",
     "strategy.playbook.ai_draft": "AI 生成打法草稿",
+    # ---- 任务板（agent 之间派活）----
+    "task.assign": "派发任务",
+    "task.accept": "接受任务",
+    "task.decline": "拒绝任务",
+    "task.complete": "完成任务",
     # ---- 系统 ----
     "system.kill_switch": "人工拨动熔断开关",
 }
@@ -167,6 +172,7 @@ AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
     "agenda": "议程",
     "agent": "Agent",
     "agent_conversation": "Agent 对话",
+    "agent_task": "Agent 任务",
     "apikey": "API Key",
     "binding": "账户绑定",
     "breaker": "熔断器",

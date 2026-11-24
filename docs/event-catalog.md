@@ -79,6 +79,15 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `agent.deleted` | Agent 已删除 | P0 | agent 软删除 | `{agent_id, name, engine, target_agent_id}` | 该 agent 的 listener（清目录）+ owner | `agent.deleted:{agent_id}` |
 | `agent.status_changed` | Agent 启停 | P1 | owner 暂停 / 恢复唤醒（active ↔ paused，不动持仓与凭据） | `{agent_id, from, to, target_agent_id}` | 该 agent 的 listener（暂停后不再认领唤醒） | `agent.status_changed:{agent_id}:{as_of}` |
 | `agent.self_trigger` | 自建触发 | P2 | agent 自建触发事件（防自激，每天 ≤3 条） | `{...payload, reason}` | 该 agent | `agent.self_trigger:{agent_id}:{uuid}` |
+| `agent.task_assigned` | 任务派发 | P2 | 一个 agent 用 `task_assign` 把任务派给另一个 agent | `{agent_id, target_agent_id, task_id, from_agent_id, title, depth, deadline}` | 目标 agent（**默认订阅**；定向，payload.agent_id 收敛） | `task-assigned:{task_id}` |
+| `agent.task_status` | 任务回执 | P2 | 目标 agent 接受/拒绝/完成，或超时失败 | `{agent_id, target_agent_id, task_id, status, decline_reason?, result?}` | 发起方 agent（**不默认订阅**：只落事件流，下次唤醒用 `task_list` 读；订阅了才会被叫醒） | `task-status:{task_id}:{status}` |
+
+
+> **任务板（item 111 / S5）**：`agent.task_assigned` 是定向 P2——`payload.agent_id` 收敛到目标，
+> 走完整预算闸（静默时段 / 每日唤醒数 / token），**不复用 P0**。同一 agent 已有一条未认领的
+> `agent.task_assigned` 时后续派发只落事件、不再入队（`has_pending_wake` 合并），所以 100 条任务
+> 只会产生 1 次唤醒。`agent.task_status` 回执不默认订阅：否则 A 派单叫醒 B、B 回执又叫醒 A，
+> 两个 agent 会互相接力。任务事件 `origin=agent:{id}` → 会话 `held`，**不带来 full 或下单权**。
 
 ### budget（成本闸，origin=system）
 

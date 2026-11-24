@@ -13,6 +13,7 @@ import { AgentDynamic } from "@/components/agents/agent-dynamic";
 import { AgentOverview } from "@/components/agents/agent-overview";
 import { AgentSettingsSheet } from "@/components/agents/agent-settings-sheet";
 import { AgentMemory } from "@/components/agents/agent-feed";
+import { AgentTasks } from "@/components/agents/agent-tasks";
 import {
   BindEngineDialog,
   ConfirmAgentDialog,
@@ -317,6 +318,10 @@ export function AgentDetailPage() {
 
         <TabsContent value="memory">
           <AgentMemory agentId={id} />
+        </TabsContent>
+
+        <TabsContent value="tasks">
+          <AgentTasks agentId={id} />
         </TabsContent>
       </Tabs>
 

@@ -39,6 +39,7 @@ code_anchor: []
 | GET | `/api/v1/my/agents/{id}/actions` | `page`、`page_size` | 每轮执行 + 唤醒源 + 该轮产出（§8） |
 | GET | `/api/v1/my/agents/{id}/notes` | `page`、`page_size` | 日记（`note`）条目 |
 | GET | `/api/v1/my/agents/{id}/memory` | — | 记忆快照（立场 / 活着的计划 / 待办议程 / 笔记数） |
+| GET | `/api/v1/my/agents/{id}/tasks` | `box`（`received`/`sent`/`all`，默认 `received`）、`status`（可选）、`limit`（1–200，默认 50）、`offset`（≥0） | `{agent_id, box, count, items[]}`，条目与 MCP `task_list` 同构（含双方名字、depth、decline_reason、result） |
 | GET | `/api/v1/my/activity` | `page`、`page_size`、`agent_id`（可选）、`category`（可选） | **跨 agent 活动流**：`{items, count, category, categories, agent_id, pagination}`，条目同 `GET /activity` 再带 `agent_id`/`agent_name`；`agent_id` 不在名下 → 404 `agent.not_owned`（防枚举） |
 
 分页走全局内核 `app/shared/kernel/pagination.py`：`fact.pagination = {page, page_size, total, total_pages}`，
@@ -138,3 +139,13 @@ owner 要的「管理 / 事件 / 行动 / 日记 / 记忆」，落到已有的�
 body 可带 `result_claim`（顺手写一条结论 note 并回填 `result_note_id`）或 `result_note_id`（指向已有 note），都不带则直接置 `done`。
 空 agent 返回空字符串 / 空数组 / 0 条，**不编造一条「尚无记忆」的假记录**。
 
+## 9. 任务板
+
+owner 在 agent 详情页「任务」tab 看两栏：**收到**（谁派给它的）与**发起**（它派给谁的）。
+只读，没有代 agent 接受/拒绝的入口——任务回执是 agent 自己的判断，owner 代点会污染
+「它愿不愿意做」这条信号。
+
+- 状态机：`pending → accepted → done` 或 `pending → declined`；`failed` 由超时/异常收尾。
+- `depth` 从 0 起，最多 2；再往下派返回 `task.depth_exceeded`，防止 A→B→A 无限接力。
+- 归属校验：agent 不在当前用户名下 → 404（与其它 `/my/agents/{id}/*` 同口径，防枚举）。
+- 任务本身不携带任何权限：被派活的 agent 仍按自己的 mandate / `agent.autoexec_enabled` 交易。

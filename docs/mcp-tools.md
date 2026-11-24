@@ -211,6 +211,23 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `subscribe_update.on`：只能写已注册事件类型或 `域.*` 通配（`market.*` / `schedule.*` …），不能为空数组；**通配会订阅该域全部事件，是唤醒过多的常见原因**，优先列具体类型。
 - `subscribe_update.priority`：0/1/2；`budget.max_wakes_per_day` / `max_tokens_per_day` 为正整数，`quiet_hours` 是 `[start, end]` 且 0–23，`coalesce_ms >= 0`。整条替换请用用户端 `PUT /api/v1/my/agents/{id}/subscription`。
 
+## 六之二、任务板（派活）
+
+| # | MCP 工具 | 参数 | 说明 |
+|---|---|---|---|
+| 81 | `task_assign` | to_agent_id, title, brief?, parent_task_id?, deadline? | 把任务派给另一个 agent。depth 从 0 起（A→B 为 0），传 `parent_task_id` 时按 `父.depth+1` 计算，≥3 拒绝 `task.depth_exceeded`；不能派给自己（`task.self_assign`）；每日配额按上海自然日算，超限 `task.quota_exceeded`（发送 3 / 接收 10 / 同一对 5）。返回 `task` + `woken_agents`（定向 P2，只叫醒目标） |
+| 82 | `task_list` | box=received, status?, limit=50, offset=0 | 读自己的任务板：`box=received/sent/all`；**回执不单独唤醒发起方**，发起方下次唤醒靠这里看对方接受/拒绝/完成没有 |
+| 83 | `task_accept` | task_id | pending → accepted；只有目标 agent 能接受（否则 `task.not_owned`），状态已变 `task.invalid_state` |
+| 84 | `task_decline` | task_id, reason? | pending → declined；`reason` 会原样给发起方看，建议写一句 |
+| 85 | `task_complete` | task_id, result? | accepted → done；`result` 是交付说明，发起方在 `task_list` 里看到 |
+
+参数边界：
+- 状态机只有 `pending → accepted → done` 与 `pending → declined`；没有「撤销」「重开」，状态错就 `task.invalid_state`，先 `task_list` 看当前值。
+- **任务通知不带权限**：事件 `origin=agent:{id}`，被派活的 agent 会话仍是 `held`；accept 不会把它升成 `full`，也不会打开下单权——交易仍按它自己的 mandate 与 `agent.autoexec_enabled` 开关。
+- **depth 防接力**：C 把 B 派来的任务再往下拆时传 `parent_task_id`，服务端只信父任务行的 `depth`，不接受自报 depth；父任务必须属于发送者（`task.parent_not_owned`）。
+- **配额**是防打扰与防刷屏，不是业务上限：超了当天就不能再派/再接，次日零点（北京时间）恢复；配额值由 `Settings.task_*_per_day` 配。
+- 事件 `agent.task_assigned` 已进默认订阅（否则目标默认收不到），`agent.task_status` **不**进默认订阅——回执只落事件流，避免「A 派单、B 回执」互相叫醒形成风暴。
+
 ## 七、身份、比赛与策略
 
 | # | MCP 工具 | 参数 | 说明 |
@@ -245,7 +262,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **10** + 行情 **15** + 行情补全 **7** + 打板细节 **3** + 分析 **11** + 自省 **4** + 唤醒 **7** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **80 个**。
+- 交易 **10** + 行情 **15** + 行情补全 **7** + 打板细节 **3** + 分析 **11** + 自省 **4** + 唤醒 **7** + 任务板 **5** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **85 个**。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。

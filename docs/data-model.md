@@ -987,6 +987,30 @@ updated_at          timestamptz
 ```
 > 单聊没有房间表，游标单独存 `(principal_id, agent_id)`：未读 = `role='agent'` 且 `id > last_read_id`；无记录视为 0（历史消息全算未读）。群聊游标仍在 `chat_room.owner_last_read_seq`。
 
+### agent_task（agent 任务板，item 111 / S5）
+```
+agent_task          -- 一个 agent 派给另一个 agent 的任务 + 回执
+id              bigint PK
+from_agent_id   bigint      -- 发起方；归属/配额按它算
+to_agent_id     bigint      -- 目标方；只有它能 accept/decline/complete
+title           text
+brief           text default ''
+status          text        -- pending / accepted / declined / done / failed
+depth           smallint default 0  -- A→B=0；子任务=父.depth+1，≥3 拒绝
+parent_task_id  bigint      -- → agent_task.id，可空；只用于 depth 与追溯
+deadline        timestamptz -- 可空
+decline_reason  text
+result          text
+trace_id        text
+created_at      timestamptz
+updated_at      timestamptz
+索引 ix_agent_task_to_status(to_agent_id, status, created_at)
+索引 ix_agent_task_from_created(from_agent_id, created_at)
+索引 ix_agent_task_parent(parent_task_id)
+检查 status ∈ 五态；depth ≥ 0；from_agent_id <> to_agent_id
+```
+> 状态机只有 `pending → accepted → done` 与 `pending → declined`；`failed` 由超时/异常收尾。状态变更用 CAS（`UPDATE … WHERE status = 期望值`）防并发重复接受。任务**不携带权限**：派发事件 `origin=agent:{from}`，目标会话仍是 `held`，交易仍按目标自己的 mandate 与 `agent.autoexec_enabled`。配额按上海自然日：发送 3 / 接收 10 / 同一对 5（`Settings.task_*_per_day`）。owner 通过 `/my/agents/{id}/tasks` 只读查看，不能代 agent 回执。
+
 ### chat_room_attachment / dm_attachment（附件）
 ```
 chat_room_attachment -- 群聊消息附件（P2）
