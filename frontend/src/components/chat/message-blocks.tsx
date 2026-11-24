@@ -132,6 +132,8 @@ function cardBlocks(blocks: MessageBlock[]): Array<TradeBlockData | QuoteBlockDa
 export function ToolCallCard({ card }: { card: TurnToolCard }) {
   const [open, setOpen] = useState(false);
   const running = card.status === "pending" || card.status === "running";
+  // 轮次已结束却仍没有结论：不转圈、不写成功，明确说「没回传」（见 closeOpenToolCards）
+  const unreported = card.unreported && !running;
   const title = card.title || card.name || card.mcp?.tool || "工具调用";
   const summary = toolCallSummary(card.input);
   const inputText = toolInputText(card.input);
@@ -161,14 +163,16 @@ export function ToolCallCard({ card }: { card: TurnToolCard }) {
           <span
             className={cn(
               "ml-auto shrink-0 text-[10px]",
-              card.status === "error"
-                ? "text-destructive"
-                : running
-                  ? "text-emerald-600"
-                  : "text-muted-foreground"
+              unreported
+                ? "text-muted-foreground"
+                : card.status === "error"
+                  ? "text-destructive"
+                  : running
+                    ? "text-emerald-600"
+                    : "text-muted-foreground"
             )}
           >
-            {TOOL_STATUS_LABEL[card.status]}
+            {unreported ? "未回传" : TOOL_STATUS_LABEL[card.status]}
           </span>
         </Button>
         {open ? (
@@ -186,7 +190,11 @@ export function ToolCallCard({ card }: { card: TurnToolCard }) {
                 </pre>
               </div>
             ) : null}
-            {card.content ? (
+            {unreported ? (
+              <p className="text-[11px] text-muted-foreground">
+                {card.content ?? "本轮结束时仍未收到这个工具调用的结果"}
+              </p>
+            ) : card.content ? (
               <div>
                 <p className="text-[10px] text-muted-foreground">
                   结果{card.truncated ? "（已截断）" : ""}

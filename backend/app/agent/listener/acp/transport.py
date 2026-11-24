@@ -134,6 +134,23 @@ _TOOL_KINDS: dict[str, str] = {
 #: 这些 ACP 工具类别在本项目的对话轮里一律拒绝（与 `--disallowedTools` 同一语义）
 _DENY_ACP_KINDS = frozenset({"read", "edit", "delete", "move", "execute", "search", "fetch"})
 
+#: ACP `ToolCallStatus` 里的终态：工具不会再有后续 update
+_TERMINAL_TOOL_STATUS = frozenset({"completed", "failed"})
+
+
+def _tool_status_of(status: str) -> str:
+    """ACP 状态 → 前端卡片状态。
+
+    `completed`/`failed` 必须映射成终态而不是 `pending`：codex-acp 2.11 对 MCP startup、
+    图片查看、上下文压缩这类一次性工具只发一帧带终态的 `tool_call`，不再补
+    `tool_call_update`；映射成 `pending` 会让卡片永远转圈（2026-11-24 真实故障）。
+    """
+    if status == "completed":
+        return "ok"
+    if status == "failed":
+        return "error"
+    return "running" if status in ("in_progress", "running") else "pending"
+
 
 def tool_name_of(call: Mapping[str, Any]) -> str:
     """从 ACP 的 toolCall 里挖出**原始工具名**（title 只是人类可读描述）。"""
@@ -375,7 +392,7 @@ class AcpMapper:
             "name": name or str(update.get("title") or "工具"),
             "provider": self.provider,
             "kind": "mcp" if name.startswith("mcp__") else _TOOL_KINDS.get(kind, "other"),
-            "status": "running" if status in ("in_progress", "running") else "pending",
+            "status": _tool_status_of(status),
         }
         title = str(update.get("title") or "")
         if title:
@@ -389,7 +406,13 @@ class AcpMapper:
         elif isinstance(raw_input, str) and raw_input:
             payload["input"] = raw_input[:2000]
         self._tool_meta[call_id] = dict(payload)
-        return [AcpEvent("tool_call", payload, call_id)]
+        events = [AcpEvent("tool_call", payload, call_id)]
+        if status in _TERMINAL_TOOL_STATUS:
+            # ACP 允许首帧 `tool_call` 就带终态（codex-acp 的 MCP startup 回报、图片/压缩等
+            # 一次性工具都这么发，且不会再补 `tool_call_update`）。只建卡不补结果，前端
+            # 这张卡就永远停在「运行中」——真实故障 2026-11-24 的根因。
+            events.append(self._result_event(call_id, status, update, seq=1))
+        return events
 
     def _tool_call_update(self, update: Mapping[str, Any]) -> list[AcpEvent]:
         call_id = str(update.get("toolCallId") or update.get("tool_call_id") or "")
@@ -398,24 +421,8 @@ class AcpMapper:
         seq = self._tool_updates.get(call_id, 0) + 1
         self._tool_updates[call_id] = seq
         status = str(update.get("status") or "").lower()
-        if status in ("completed", "failed"):
-            text = _content_text(update.get("content")) or _content_text(
-                update.get("rawOutput")
-            )
-            truncated = len(text) > MAX_TOOL_RESULT_CHARS
-            text = text[:MAX_TOOL_RESULT_CHARS]
-            payload: dict[str, Any] = {
-                "call_id": call_id,
-                "status": "ok" if status == "completed" else "error",
-                "content": text,
-                "truncated": truncated,
-                "bytes": len(text.encode("utf-8")),
-            }
-            name = self._tool_names.get(call_id) or tool_name_of(update)
-            block = block_from_tool_result(name, text, tool_use_id=call_id)
-            if block is not None:
-                payload["blocks"] = [block]
-            return [AcpEvent("tool_result", payload, f"{call_id}:{seq}")]
+        if status in _TERMINAL_TOOL_STATUS:
+            return [self._result_event(call_id, status, update, seq=seq)]
         # 参数后到 / 状态推进：同一个 call_id 再发一次 tool_call，前端按 call_id 覆盖
         payload = dict(
             self._tool_meta.get(call_id)
@@ -435,6 +442,26 @@ class AcpMapper:
         elif isinstance(raw_input, str) and raw_input:
             payload["input"] = raw_input[:2000]
         return [AcpEvent("tool_call", payload, f"{call_id}:{seq}")]
+
+    def _result_event(
+        self, call_id: str, status: str, update: Mapping[str, Any], *, seq: int
+    ) -> AcpEvent:
+        """终态 → `tool_result` 事件（`tool_call` 首帧即终态时也同样走这里）。"""
+        text = _content_text(update.get("content")) or _content_text(update.get("rawOutput"))
+        truncated = len(text) > MAX_TOOL_RESULT_CHARS
+        text = text[:MAX_TOOL_RESULT_CHARS]
+        payload: dict[str, Any] = {
+            "call_id": call_id,
+            "status": "ok" if status == "completed" else "error",
+            "content": text,
+            "truncated": truncated,
+            "bytes": len(text.encode("utf-8")),
+        }
+        name = self._tool_names.get(call_id) or tool_name_of(update)
+        block = block_from_tool_result(name, text, tool_use_id=call_id)
+        if block is not None:
+            payload["blocks"] = [block]
+        return AcpEvent("tool_result", payload, f"{call_id}:{seq}")
 
     # -- 用量 -----------------------------------------------------------
 

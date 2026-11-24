@@ -32,6 +32,17 @@ MAX_TURN_EVENTS = 200
 #: 物化进 `meta.blocks` 的上限：卡片条数与思考全文长度（避免一条消息撑爆）
 MAX_BLOCKS = 20
 MAX_THINKING_CHARS = 8000
+#: 收尾兜底扫一个 batch 已落库事件的条数上限（与 `batch_text` 同口径）
+TURN_EVENTS_SCAN_LIMIT = 10000
+#: 终态事件：一轮在这里结束，之后不会再有人补工具结果
+TERMINAL_EVENT_KINDS = frozenset(
+    {ConversationEventKind.DONE.value, ConversationEventKind.ERROR.value}
+)
+_RESET = ConversationEventKind.RESET.value
+_TOOL_CALL = ConversationEventKind.TOOL_CALL.value
+_TOOL_RESULT = ConversationEventKind.TOOL_RESULT.value
+#: 收尾补的「未见结果」内容（前端也按 payload.unreported 显示成「未回传」）
+MISSING_TOOL_RESULT_TEXT = "本轮结束时仍未收到这个工具调用的结果（adapter 未回传）"
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +76,9 @@ class AppendTurnEvents:
             raise InvalidArgument(f"单批事件不能超过 {MAX_TURN_EVENTS} 条")
 
         conversation = await self.conversations.get_or_create_conversation(agent_id=agent_id)
+        events = await self._close_unfinished_tool_calls(
+            conversation_id=conversation.id, batch_id=batch_id, events=events
+        )
         stored = await self.conversations.append_events(
             conversation_id=conversation.id, batch_id=batch_id, events=events
         )
@@ -141,6 +155,64 @@ class AppendTurnEvents:
             "count": len(stored),
             "message": message,
         }
+
+    async def _close_unfinished_tool_calls(
+        self,
+        *,
+        conversation_id: int,
+        batch_id: str,
+        events: list[tuple[ConversationEventKind, dict, str]],
+    ) -> list[tuple[ConversationEventKind, dict, str]]:
+        """收尾兜底：给「建了卡、没等到结果」的工具调用补一条终态 `tool_result`。
+
+        为什么会缺（`docs/agent-listener.md` §13.8 排障表）：adapter 对 MCP 启动、一次性
+        工具只发一帧 `tool_call` 不发 `tool_call_update`，或进程收尾时丢帧。前端按
+        `call_id` 配对（`frontend/src/lib/turn-events.ts`），缺结果这张卡就永远转圈。
+        补在事件层而不是前端：刷新页面、换端、别的 agent 接入都看得到。
+        **必须排在 done/error 之前**——SSE 一发出终态就关流（`api/routes.py`），补在后面
+        live 流永远投递不到。
+        """
+        terminal_index = next(
+            (
+                index
+                for index, (kind, _payload, _source) in enumerate(events)
+                if _kind_of(kind) in TERMINAL_EVENT_KINDS
+            ),
+            None,
+        )
+        if terminal_index is None:
+            return events
+        stored = await self.conversations.list_events(
+            conversation_id=conversation_id,
+            batch_id=batch_id,
+            limit=TURN_EVENTS_SCAN_LIMIT,
+        )
+        base = max((event.sequence for event in stored), default=0)
+        # 已落库 + 本批终态之前的事件拼成一条时间线，统一按「最后一次 reset 之后」判定
+        timeline: list[tuple[int, str, dict, str]] = [
+            (event.sequence, _kind(event), event.payload or {}, event.source_event_id or "")
+            for event in stored
+        ]
+        timeline += [
+            (base + 1 + index, _kind_of(kind), payload or {}, source or "")
+            for index, (kind, payload, source) in enumerate(events[:terminal_index])
+        ]
+        fallbacks = [
+            (
+                ConversationEventKind.TOOL_RESULT,
+                _missing_tool_result(call_id),
+                f"{run_id or batch_id}:tool_result:{call_id}:turn_end",
+            )
+            for call_id, run_id in _unfinished_tool_calls(timeline)
+        ]
+        if not fallbacks:
+            return events
+        logger.info(
+            "turn 收尾补工具结果 batch=%s calls=%s",
+            batch_id,
+            [payload["call_id"] for _kind, payload, _source in fallbacks],
+        )
+        return [*events[:terminal_index], *fallbacks, *events[terminal_index:]]
 
     async def _append_room_reply(
         self, *, agent_id: int, batch_id: str, text: str
@@ -369,8 +441,59 @@ def _collect_blocks(events) -> list[dict]:
 
 
 def _kind(event) -> str:
-    kind = event.kind
+    return _kind_of(event.kind)
+
+
+def _kind_of(kind: ConversationEventKind | str) -> str:
+    """`ConversationEventKind` 与字符串都认（事件可能刚从 HTTP 体解析出来）。"""
     return getattr(kind, "value", str(kind))
+
+
+def _call_id_of(payload: dict) -> str:
+    for field in ("call_id", "tool_call_id", "tool_use_id"):
+        value = str(payload.get(field) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _run_id_of(source_event_id: str) -> str:
+    """从 `{run_id}:tool_call:{native_id}` 取回 run_id（兜底结果要落在同一命名空间）。"""
+    prefix, separator, _rest = source_event_id.partition(":tool_call:")
+    return prefix if separator else ""
+
+
+def _unfinished_tool_calls(timeline: list[tuple[int, str, dict, str]]) -> list[tuple[str, str]]:
+    """返回 `(call_id, run_id)`：最后一次 reset 之后建了卡、却没有配对终态的调用。"""
+    reset_sequence = max(
+        (sequence for sequence, kind, _payload, _source in timeline if kind == _RESET),
+        default=-1,
+    )
+    calls: dict[str, str] = {}
+    finished: set[str] = set()
+    for sequence, kind, payload, source in sorted(timeline, key=lambda item: item[0]):
+        if sequence <= reset_sequence:
+            continue
+        call_id = _call_id_of(payload)
+        if not call_id:
+            continue
+        if kind == _TOOL_CALL:
+            calls.setdefault(call_id, _run_id_of(source))
+        elif kind == _TOOL_RESULT:
+            finished.add(call_id)
+    return [(call_id, run_id) for call_id, run_id in calls.items() if call_id not in finished]
+
+
+def _missing_tool_result(call_id: str) -> dict:
+    return {
+        "call_id": call_id,
+        "status": "error",
+        # 语义是「没见过结果」，不是「调用失败」：`unreported` 让前端能把两种画开
+        "unreported": True,
+        "content": MISSING_TOOL_RESULT_TEXT,
+        "truncated": False,
+        "bytes": len(MISSING_TOOL_RESULT_TEXT.encode("utf-8")),
+    }
 
 
 def _event_payload(event) -> dict:

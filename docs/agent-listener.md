@@ -533,9 +533,31 @@ adapter 的版本与升级由接入方自负，平台不代管也不自动升级
 | agent message chunk | `text`（旧 `delta`） | 正文追加 |
 | agent thought chunk | `thinking`（`mode=delta` / `snapshot`） | 折叠一行「思考中…」，点开看全文 |
 | `tool_call` | `tool_call` | 建卡：工具名 + 参数摘要 |
+| `tool_call`（首帧就带 `status: completed/failed`） | `tool_call` + `tool_result` | 同一拍补结果：`completed`→「完成」、`failed`→「失败」 |
 | `tool_call_update`（结果） | `tool_result` | 回填同一张卡（按 `call_id` 配对），未到显示「运行中」 |
 | `usage_update` | `usage` | 小字：输入/输出 token |
 | 轮结束 | `done` / `error` | 终态；`error` 带 `code` / `retryable` |
+
+**首帧终态为什么要补结果**：ACP 允许 `tool_call` 一帧就把状态带到终态，且此后再无
+`tool_call_update`。codex-acp 2.11 对 MCP 启动（`mcp__<server>__startup`，成功不发、失败发
+`status:"failed"`）、看图（`completed`）、上下文压缩、生成图片都这么发。早期 mapper 把非
+`in_progress` 一律映射成 `pending` 并丢掉 `content`，于是 2026-11-24 真实故障里
+`mcp__ashare-arena__startup` 的卡片**永远转圈**，adapter 给的失败原因也被吞掉。
+
+**收尾兜底（事件层）**：`done` / `error` 落库前，服务端
+（`backend/app/agent/application/turns.py: _close_unfinished_tool_calls`）会扫该 batch 的事件流，
+凡「最后一次 `reset` 之后建了卡、却没有配对 `tool_result`」的调用，补一条
+
+```json
+{"call_id": "...", "status": "error", "unreported": true,
+ "content": "本轮结束时仍未收到这个工具调用的结果（adapter 未回传）"}
+```
+
+`source_event_id` 取 `{run_id}:tool_result:{call_id}:turn_end`（同一 run 只会补一次），且**插在
+`done`/`error` 之前**——SSE 一发出终态就 `end` 关流，补在后面 live 连接永远收不到。`status`
+给 `error` 而不是 `ok`：没见过结果不能算成功；`unreported` 让前端把「未回传」和「工具真的失败」
+画成两种颜色。前端 `turn-events.ts` 还有一层同语义兜底（终态到达时仍 pending/running 的卡
+一律收成「未回传」），兜住旧数据与其它 adapter 的丢帧。
 
 认不出的 `kind` 前端折成一行原始摘要可展开（协议演进时的兜底，不靠「一定认识」）。
 
@@ -550,7 +572,7 @@ adapter 的版本与升级由接入方自负，平台不代管也不自动升级
 | `WinError 193`（不是有效的 Win32 应用程序） | 找到的是 `node_modules/.bin/<name>`（无扩展名的 POSIX shim） | 用旁边的 `<name>.cmd`；本仓探测已自动换过去，手工配 `ARENA_ACP_*` 时要写 `.cmd` |
 | 握手失败 / `session/new` 后没有 `session/update` | adapter 版本与本机 CLI 版本 | 按 adapter 声明的兼容范围对齐；跨 minor 升级先看 CHANGELOG |
 | 能握手能开会话，第一轮就报认证错误 | 本机 `claude` / `codex` 是否登录 | 跑一次交互确认登录态 |
-| 工具卡「运行中」 | listener 日志里有没有对应 `session/update` | 没有＝adapter 没发，回到版本排查 |
+| 工具卡「运行中」 | listener 日志里有没有对应 `session/update` | 没有＝adapter 没发；首帧带终态的由 mapper 补结果，全程没结果的由 turn 收尾补 `unreported` |
 | 整轮没输出 | listener 的「CLI 无输出超时」兜底 | 会落 `error`（`timed_out=true`），不是 ACP 特有 |
 
 ## 14. 从服务器安装（用户视角，无需仓库）

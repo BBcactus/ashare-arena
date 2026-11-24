@@ -598,3 +598,147 @@ async def test_get_turn_cancel_stops_applying_once_the_batch_finished() -> None:
     fact = await GetTurnCancel(repo).execute(agent_id=1, batch_id="turn-c5")  # type: ignore[arg-type]
 
     assert fact == {"batch_id": "turn-c5", "cancelled": False, "finished": True}
+
+
+async def test_turn_end_closes_tool_calls_that_never_reported_a_result() -> None:
+    """收尾兜底：adapter 只发了 `tool_call`、没回 `tool_call_update`，turn 结束时补终态。
+
+    真实故障（2026-11-24 codex ACP）：`mcp__ashare-arena__startup` 只有一帧
+    `status=pending` 的 `tool_call`，之后既没有 update 也没有迟到事件；前端按
+    `call_id` 配对，这张卡永远转圈。
+    """
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+    batch = "turn-tool-1"
+    source = "run-9:tool_call:mcp_startup.ashare-arena.9e4f42a3"
+
+    await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[
+            (
+                ConversationEventKind.TOOL_CALL,
+                {
+                    "call_id": "mcp_startup.ashare-arena.9e4f42a3",
+                    "name": "mcp__ashare-arena__startup",
+                    "kind": "mcp",
+                    "status": "pending",
+                },
+                source,
+            ),
+        ],
+    )
+    fact = await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[(ConversationEventKind.DONE, {"text": "在线"}, "run-9:done")],
+    )
+
+    kinds = [item["kind"] for item in fact["stored"]]
+    assert "tool_result" in kinds
+    # 兜底必须排在 done 之前：SSE 发出终态就 end 关流，补在后面 live 流投递不到
+    assert kinds.index("tool_result") < kinds.index("done")
+    result = next(item for item in fact["stored"] if item["kind"] == "tool_result")
+    assert result["payload"]["call_id"] == "mcp_startup.ashare-arena.9e4f42a3"
+    assert result["payload"]["status"] == "error"  # 没见过结果 ≠ 成功
+    assert result["payload"]["unreported"] is True
+    assert "未收到" in result["payload"]["content"]
+    assert result["source_event_id"] == (
+        "run-9:tool_result:mcp_startup.ashare-arena.9e4f42a3:turn_end"
+    )
+
+    # 幂等：重投同一批 done 不会再补第二条（source_event_id 去重）
+    replay = await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[(ConversationEventKind.DONE, {"text": "在线"}, "run-9:done")],
+    )
+    assert replay["count"] == 0
+    fallbacks = [
+        event
+        for event in conversations.events
+        if event.kind == ConversationEventKind.TOOL_RESULT
+        and event.payload.get("unreported")
+    ]
+    assert len(fallbacks) == 1
+    assert fallbacks[0].source_event_id.endswith(":turn_end")
+
+
+async def test_turn_end_keeps_tool_calls_that_already_have_a_result() -> None:
+    """正常路径不许被兜底污染：已完成/失败的工具调用不再补终态事件。"""
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+    batch = "turn-tool-2"
+
+    await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[
+            (
+                ConversationEventKind.TOOL_CALL,
+                {"call_id": "t1", "name": "quote", "status": "running"},
+                "run-1:tool_call:t1",
+            ),
+            (
+                ConversationEventKind.TOOL_RESULT,
+                {"call_id": "t1", "status": "ok", "content": "五档"},
+                "run-1:tool_result:t1:result",
+            ),
+            (
+                ConversationEventKind.TOOL_CALL,
+                {"call_id": "t2", "name": "order", "status": "pending"},
+                "run-1:tool_call:t2",
+            ),
+            (
+                ConversationEventKind.TOOL_RESULT,
+                {"call_id": "t2", "status": "error", "content": "余额不足"},
+                "run-1:tool_result:t2:result",
+            ),
+        ],
+    )
+    fact = await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[(ConversationEventKind.ERROR, {"message": "已中断（用户取消）"}, "run-1:error")],
+    )
+
+    assert [item["kind"] for item in fact["stored"]] == ["error"]
+    assert not any(event.payload.get("unreported") for event in conversations.events)
+
+
+async def test_turn_end_ignores_tool_calls_wiped_by_reset() -> None:
+    """`reset` 之前那次执行的工具调用不算数（续用会话失败重跑），不该被补终态。"""
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+    batch = "turn-tool-3"
+
+    await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[
+            (
+                ConversationEventKind.TOOL_CALL,
+                {"call_id": "stale", "name": "quote", "status": "pending"},
+                "run-1:tool_call:stale",
+            ),
+            (ConversationEventKind.RESET, {"text": ""}, "run-1:reset"),
+            (
+                ConversationEventKind.TOOL_CALL,
+                {"call_id": "fresh", "name": "quote", "status": "pending"},
+                "run-1:tool_call:fresh",
+            ),
+        ],
+    )
+    fact = await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[(ConversationEventKind.DONE, {"text": "重跑完成"}, "run-1:done")],
+    )
+
+    closed = [
+        item["payload"]["call_id"] for item in fact["stored"] if item["kind"] == "tool_result"
+    ]
+    assert closed == ["fresh"]

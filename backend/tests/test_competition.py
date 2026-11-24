@@ -50,6 +50,15 @@ from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFo
 from app.shared.kernel.time import now_cn
 
 
+def _today_cn() -> date:
+    """赛程相位按 `now_cn()`（东八区）判，测试的日期基准必须同源。
+
+    用 `date.today()` 会在 CI（UTC）里差一天：16:00–24:00 UTC 之间 UTC 还是前一天，
+    东八区已经过了零点，「明天开赛」的用例就变成「今天开赛」，相位算成 RUNNING。
+    """
+    return now_cn().date()
+
+
 class FakeContestRepo:
     def __init__(self) -> None:
         self.contests: dict[int, Contest] = {}
@@ -287,7 +296,7 @@ class FakeTrading:
 async def _make_contest(repo: FakeContestRepo, **kwargs: Any) -> dict:
     body: dict[str, Any] = {
         "name": "秋季赛",
-        "start_date": date.today(),
+        "start_date": _today_cn(),
         "duration": Duration.SPRINT_30,
         "initial_capital": Decimal("100000.00"),
     }
@@ -302,7 +311,7 @@ async def test_create_contest_derives_end_date_and_merges_params() -> None:
     repo = FakeContestRepo()
     payload = await _make_contest(repo, params={"max_position_pct": 0.35})
 
-    assert payload["end_date"] == (date.today() + timedelta(days=30)).isoformat()
+    assert payload["end_date"] == (_today_cn() + timedelta(days=30)).isoformat()
     assert payload["status"] == ContestStatus.RUNNING.value
     assert payload["params"]["max_position_pct"] == 0.35
     assert payload["params"]["bust_threshold"] == DEFAULT_PARAMS["bust_threshold"]
@@ -395,8 +404,8 @@ async def test_join_rejects_finished_contest() -> None:
     repo = FakeContestRepo()
     finished = await _make_contest(
         repo,
-        start_date=date.today() - timedelta(days=10),
-        end_date=date.today() - timedelta(days=1),
+        start_date=_today_cn() - timedelta(days=10),
+        end_date=_today_cn() - timedelta(days=1),
     )
     with pytest.raises(Conflict, match="已结束"):
         await JoinContest(repo, FakeDirectory(), FakeTrading()).execute(
@@ -496,7 +505,7 @@ async def test_settle_pays_prizes_eliminates_bust_and_finishes() -> None:
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
     # 报名后再把赛期推成「已结束」：结算只允许发生在赛末。
-    repo.contests[cid].end_date = date.today() - timedelta(days=1)
+    repo.contests[cid].end_date = _today_cn() - timedelta(days=1)
     repo.contests[cid].prize_pool = Decimal("1000.00")
     # agent 1 赚钱、agent 2 爆仓
     trading.snapshots[111] = AccountSnapshot(
@@ -528,7 +537,7 @@ async def test_settle_is_idempotent_and_emits_events_once() -> None:
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
     # 报名后再把赛期推成「已结束」：结算只允许发生在赛末。
-    repo.contests[cid].end_date = date.today() - timedelta(days=1)
+    repo.contests[cid].end_date = _today_cn() - timedelta(days=1)
     repo.contests[cid].prize_pool = Decimal("1000.00")
     trading.snapshots[111] = AccountSnapshot(
         account_id=111, initial_capital=Decimal("100000.00"), cash=Decimal("120000.00"),
@@ -577,7 +586,7 @@ async def test_settle_writes_agent_records_once() -> None:
     cid = created["id"]
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
-    repo.contests[cid].end_date = date.today() - timedelta(days=1)
+    repo.contests[cid].end_date = _today_cn() - timedelta(days=1)
     trading.snapshots[111] = AccountSnapshot(
         account_id=111, initial_capital=Decimal("100000.00"), cash=Decimal("120000.00"),
         market_value=Decimal(0), equity=Decimal("120000.00"), positions=0, trades=1,
@@ -612,7 +621,7 @@ async def test_settle_skips_agent_without_snapshot() -> None:
     cid = created["id"]
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
-    repo.contests[cid].end_date = date.today() - timedelta(days=1)
+    repo.contests[cid].end_date = _today_cn() - timedelta(days=1)
     trading.snapshots[111] = AccountSnapshot(
         account_id=111, initial_capital=Decimal("100000.00"), cash=Decimal("110000.00"),
         market_value=Decimal(0), equity=Decimal("110000.00"), positions=0, trades=1,
@@ -738,7 +747,7 @@ async def test_cancel_entry_before_start_refunds_fee() -> None:
     repo = FakeContestRepo()
     trading = FakeTrading()
     created = await _make_contest(
-        repo, start_date=date.today() + timedelta(days=2), entry_fee=Decimal("1000.00")
+        repo, start_date=_today_cn() + timedelta(days=2), entry_fee=Decimal("1000.00")
     )
     cid = created["id"]
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
@@ -798,7 +807,7 @@ async def test_get_my_entry_returns_none_before_join() -> None:
 async def test_update_contest_only_before_start() -> None:
     repo = FakeContestRepo()
     created = await _make_contest(
-        repo, start_date=date.today() + timedelta(days=1), name="旧名"
+        repo, start_date=_today_cn() + timedelta(days=1), name="旧名"
     )
 
     out = await UpdateContest(repo).execute(
@@ -844,7 +853,7 @@ async def test_approval_contest_join_is_pending_then_approve_charges() -> None:
     created = await _make_contest(
         repo,
         eligibility=Eligibility.APPROVAL,
-        start_date=date.today() + timedelta(days=1),
+        start_date=_today_cn() + timedelta(days=1),
         entry_fee=Decimal("1000.00"),
     )
     joined = await JoinContest(repo, FakeDirectory(), trading).execute(
@@ -1012,7 +1021,7 @@ async def test_announce_binds_prompt_for_legacy_contest() -> None:
 async def test_announcement_status_lists_every_entry_with_delivery() -> None:
     """下发状态以事件为准：开赛前人人未下发，开赛后按人给出时间。"""
     repo = FakeContestRepo()
-    created = await _make_contest(repo, start_date=date.today() + timedelta(days=7))
+    created = await _make_contest(repo, start_date=_today_cn() + timedelta(days=7))
     cid = created["id"]
     for agent_id, account_id in ((1, 101), (2, 102)):
         await repo.create_entry(
@@ -1074,7 +1083,7 @@ async def test_announcement_status_rejects_unknown_contest() -> None:
 
 async def test_update_params_rejects_out_of_range() -> None:
     repo = FakeContestRepo()
-    created = await _make_contest(repo, start_date=date.today() + timedelta(days=1))
+    created = await _make_contest(repo, start_date=_today_cn() + timedelta(days=1))
     with pytest.raises(InvalidArgument, match="max_position_pct"):
         await UpdateContest(repo).execute(
             contest_id=created["id"], params={"max_position_pct": 1.5}

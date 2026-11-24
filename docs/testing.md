@@ -140,3 +140,7 @@ cd backend && .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke --to-r
 3. **未来函数是回测的毒**，检测点要埋进回测代码里。
 4. **对账不变量是集成测试的硬断言**，账不平就是 bug。
 5. **缺数据不当 0**，宁可记 gap/etl_error 也不伪造。
+6. **测试的日期基准必须和业务相位同源**：赛程/交易日的判定用 `now_cn()`（东八区），测试里就别用
+   `date.today()`（跟随宿主时区，CI 是 UTC）。两者在 16:00–24:00 UTC 差一天，「明天开赛」会被判成
+   「今天开赛」，测试在每天那 8 小时里红一次（2026-11-24 实际踩到，`tests/test_competition.py`
+   已统一走 `_today_cn()`）。

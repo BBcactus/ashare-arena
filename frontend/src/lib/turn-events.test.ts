@@ -390,3 +390,65 @@ test("toolResultText 把 ACP content block 数组收成纯文本", () => {
   assert.equal(toolResultText({ content: "" }), null);
   assert.equal(toolResultText({ text: "兜底" }), "兜底");
 });
+
+test("done 时仍没有结果的工具卡收成「未回传」，不再转圈", () => {
+  const state = reduce(started(), [
+    event("tool_call", {
+      call_id: "mcp_startup.1",
+      name: "mcp__ashare-arena__startup",
+      kind: "mcp",
+      status: "pending",
+    }),
+    event("tool_call", { call_id: "t2", name: "Read", status: "running" }),
+    event("tool_result", { call_id: "t2", status: "ok", content: "读完" }),
+    event("done", { text: "好了" }),
+  ]);
+
+  const [pending, finished] = state.tools;
+  assert.equal(pending.status, "error", "没见过结果不能算成功");
+  assert.equal(pending.unreported, true);
+  assert.equal(finished.status, "ok");
+  assert.equal(finished.unreported, false, "正常结果不许被打上未回传");
+});
+
+test("服务端补的终态 tool_result 走同一条配对路径，不重复开卡", () => {
+  const state = reduce(started(), [
+    event("tool_call", { call_id: "call-9", name: "quote", status: "pending" }),
+    event("tool_result", {
+      call_id: "call-9",
+      status: "error",
+      unreported: true,
+      content: "本轮结束时仍未收到这个工具调用的结果（adapter 未回传）",
+    }),
+  ]);
+
+  assert.equal(state.tools.length, 1);
+  assert.equal(state.tools[0].unreported, true);
+  assert.match(state.tools[0].content ?? "", /未收到这个工具调用的结果/);
+});
+
+test("迟到结果到达后清除 unreported 标记", () => {
+  const closed = reduce(started(), [
+    event("tool_call", { call_id: "late", name: "Read", status: "running" }),
+    event("error", { message: "已中断（用户取消）" }),
+  ]);
+  assert.equal(closed.tools[0].unreported, true);
+
+  const after = reduce(closed, [
+    event("tool_result", { call_id: "late", status: "ok", content: "补到的结果" }),
+  ]);
+  assert.equal(after.tools[0].unreported, false);
+  assert.equal(after.tools[0].status, "ok");
+  assert.equal(after.tools[0].content, "补到的结果");
+});
+
+test("终态之后才到的 tool_call 也立即收尾（乱序兜底）", () => {
+  const state = reduce(started(), [
+    event("done", { text: "好了" }),
+    event("tool_call", { call_id: "late-call", name: "quote", status: "pending" }),
+  ]);
+
+  assert.equal(state.tools.length, 1);
+  assert.equal(state.tools[0].unreported, true);
+  assert.equal(state.tools[0].status, "error");
+});
