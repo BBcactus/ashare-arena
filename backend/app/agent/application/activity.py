@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -20,6 +21,7 @@ from app.shared.events.domain.models import EventRecord, RunRecord
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.events.domain.render import render_event, render_wake
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.pagination import clamp, page_fact
 from app.shared.kernel.result import ToolResult, ok
 from app.shared.kernel.time import now_cn, to_cn
 
@@ -199,6 +201,108 @@ def _wake_item(wake, run: RunRecord | None, event: EventRecord | None) -> dict[s
     }
 
 
+def _normalize_category(category: str | None) -> str:
+    """`?category=` → 合法分类值；空 / 非法都退化成「不过滤」。"""
+    wanted = (category or "").strip().lower()
+    if wanted and wanted not in {item.value for item in ActivityCategory}:
+        return ""
+    return wanted
+
+
+async def _collect_activity(
+    agents: AgentRepositoryPort,
+    events: EventStorePort,
+    agent_id: int,
+    limit: int,
+    wanted: str,
+) -> list[dict[str, Any]]:
+    """单个 agent 的活动条目，按时间倒序；不在这里按全局 `limit` 截断。
+
+    用户作用域的 [`ListMyActivity`] 要先把多个 agent 的条目合到一起再分页，
+    所以截断留给调用方——「一个 agent 的活动长什么样」只有这一处定义。
+    """
+    wakes = await events.list_wakes(agent_id=agent_id, status=None, limit=limit)
+    runs = {
+        run.session_id: run for run in await events.list_runs(agent_id, limit=limit)
+    }
+    # 批量取唤醒对应的事件，避免 N+1
+    event_ids = [wake.event_id for wake in wakes if wake.event_id]
+    event_map = (
+        {event.id: event for event in await events.list_events_by_ids(event_ids)}
+        if event_ids
+        else {}
+    )
+
+    items: list[dict[str, Any]] = [
+        _wake_item(
+            wake,
+            runs.get(f"wake:{wake.id}"),
+            event_map.get(wake.event_id),
+        )
+        for wake in wakes
+    ]
+
+    for note in await agents.list_notes(agent_id=agent_id, limit=limit):
+        items.append(
+            {
+                "kind": "note",
+                "category": str(ActivityCategory.MEMORY),
+                "at": to_cn(note.created_at).isoformat(),
+                "title": f"记笔记 · {note.subject}",
+                "detail": {"claim": note.claim, "confidence": str(note.confidence)},
+                "event_id": None,
+                "trace_id": None,
+                "severity": None,
+                "event_type": None,
+                "subject": {"type": "note", "id": str(note.id)},
+                "related": [{"type": "note_id", "label": "笔记", "value": str(note.id)}],
+            }
+        )
+
+    for plan in await agents.list_plans(agent_id=agent_id, limit=limit):
+        items.append(
+            {
+                "kind": "plan",
+                "category": str(ActivityCategory.PLAN),
+                "at": to_cn(plan.updated_at or plan.created_at).isoformat(),
+                "title": f"计划 {plan.plan_id} · {plan.status.value}",
+                "detail": {"thesis": plan.thesis, "triggers": plan.triggers},
+                "event_id": None,
+                "trace_id": None,
+                "severity": None,
+                "event_type": None,
+                "subject": {"type": "plan", "id": str(plan.plan_id)},
+                "related": [
+                    {"type": "plan_id", "label": "计划", "value": str(plan.plan_id)}
+                ],
+            }
+        )
+
+    for agenda in await agents.list_agenda(agent_id=agent_id, status=None, limit=limit):
+        items.append(
+            {
+                "kind": "agenda",
+                "category": str(ActivityCategory.PLAN),
+                "at": to_cn(agenda.due_at).isoformat(),
+                "title": f"议程 · {agenda.question}",
+                "detail": {"status": agenda.status.value, "priority": agenda.priority},
+                "event_id": None,
+                "trace_id": None,
+                "severity": None,
+                "event_type": None,
+                "subject": {"type": "agenda", "id": str(agenda.id)},
+                "related": [
+                    {"type": "agenda_id", "label": "议程", "value": str(agenda.id)}
+                ],
+            }
+        )
+
+    if wanted:
+        items = [item for item in items if item["category"] == wanted]
+    items.sort(key=lambda item: item["at"], reverse=True)
+    return items
+
+
 @dataclass(slots=True)
 class GetActivity:
     """按时间倒序合并：唤醒（源事件 + 运行账）+ 笔记 + 计划 + 议程。"""
@@ -210,94 +314,10 @@ class GetActivity:
         self, agent_id: int, limit: int = 50, category: str | None = None
     ) -> ToolResult:
         limit = max(1, min(limit, MAX_ACTIVITY_ITEMS))
-        wanted = (category or "").strip().lower()
-        if wanted and wanted not in {item.value for item in ActivityCategory}:
-            wanted = ""
-
-        wakes = await self.events.list_wakes(
-            agent_id=agent_id, status=None, limit=limit
+        wanted = _normalize_category(category)
+        items = await _collect_activity(
+            self.agents, self.events, agent_id, limit, wanted
         )
-        runs = {
-            run.session_id: run
-            for run in await self.events.list_runs(agent_id, limit=limit)
-        }
-        # 批量取唤醒对应的事件，避免 N+1
-        event_ids = [wake.event_id for wake in wakes if wake.event_id]
-        events = (
-            {event.id: event for event in await self.events.list_events_by_ids(event_ids)}
-            if event_ids
-            else {}
-        )
-
-        items: list[dict[str, Any]] = [
-            _wake_item(
-                wake,
-                runs.get(f"wake:{wake.id}"),
-                events.get(wake.event_id),
-            )
-            for wake in wakes
-        ]
-
-        for note in await self.agents.list_notes(agent_id=agent_id, limit=limit):
-            items.append(
-                {
-                    "kind": "note",
-                    "category": str(ActivityCategory.MEMORY),
-                    "at": to_cn(note.created_at).isoformat(),
-                    "title": f"记笔记 · {note.subject}",
-                    "detail": {"claim": note.claim, "confidence": str(note.confidence)},
-                    "event_id": None,
-                    "trace_id": None,
-                    "severity": None,
-                    "event_type": None,
-                    "subject": {"type": "note", "id": str(note.id)},
-                    "related": [{"type": "note_id", "label": "笔记", "value": str(note.id)}],
-                }
-            )
-
-        for plan in await self.agents.list_plans(agent_id=agent_id, limit=limit):
-            items.append(
-                {
-                    "kind": "plan",
-                    "category": str(ActivityCategory.PLAN),
-                    "at": to_cn(plan.updated_at or plan.created_at).isoformat(),
-                    "title": f"计划 {plan.plan_id} · {plan.status.value}",
-                    "detail": {"thesis": plan.thesis, "triggers": plan.triggers},
-                    "event_id": None,
-                    "trace_id": None,
-                    "severity": None,
-                    "event_type": None,
-                    "subject": {"type": "plan", "id": str(plan.plan_id)},
-                    "related": [
-                        {"type": "plan_id", "label": "计划", "value": str(plan.plan_id)}
-                    ],
-                }
-            )
-
-        for agenda in await self.agents.list_agenda(
-            agent_id=agent_id, status=None, limit=limit
-        ):
-            items.append(
-                {
-                    "kind": "agenda",
-                    "category": str(ActivityCategory.PLAN),
-                    "at": to_cn(agenda.due_at).isoformat(),
-                    "title": f"议程 · {agenda.question}",
-                    "detail": {"status": agenda.status.value, "priority": agenda.priority},
-                    "event_id": None,
-                    "trace_id": None,
-                    "severity": None,
-                    "event_type": None,
-                    "subject": {"type": "agenda", "id": str(agenda.id)},
-                    "related": [
-                        {"type": "agenda_id", "label": "议程", "value": str(agenda.id)}
-                    ],
-                }
-            )
-
-        if wanted:
-            items = [item for item in items if item["category"] == wanted]
-        items.sort(key=lambda item: item["at"], reverse=True)
         return ok(
             {
                 "items": items[:limit],
@@ -306,5 +326,60 @@ class GetActivity:
                 "categories": [item.value for item in ActivityCategory],
             },
             evidence="event + run_record + note + plan + agenda_item",
+            as_of=now_cn(),
+        )
+
+
+@dataclass(slots=True)
+class ListMyActivity:
+    """用户作用域的活动流：名下**全部** agent 合成一条时间线。
+
+    与 [`GetActivity`]（agent 通道，只看自己）并存：这里按 `principal` 名下的
+    agent 聚合，每条带 `agent_id` / `agent_name`，前端据此切换事件链路。
+    归属判定在路由层（`/my/*` 家族），越权一律 404，不在这里泄露存在性。
+
+    分页：`total` 是**下界**——每个 agent 只取最近 `offset + size + 1` 条，
+    所以 `complete=False` 时 `total` 只保证「至少这么多」，`complete=True` 时才精确。
+    """
+
+    agents: AgentRepositoryPort
+    events: EventStorePort
+
+    async def execute(
+        self,
+        *,
+        agents: Sequence[tuple[int, str]],
+        agent_id: int | None = None,
+        page: int = 1,
+        page_size: int = 50,
+        category: str | None = None,
+    ) -> ToolResult:
+        safe_page, safe_size = clamp(page, page_size)
+        wanted = _normalize_category(category)
+        # 每个 agent 多取 1 条：用来判断本页之后还有没有数据，不编造 total
+        per_agent = min((safe_page - 1) * safe_size + safe_size + 1, MAX_ACTIVITY_ITEMS)
+
+        items: list[dict[str, Any]] = []
+        for scope_id, scope_name in agents:
+            if agent_id is not None and scope_id != agent_id:
+                continue
+            for item in await _collect_activity(
+                self.agents, self.events, scope_id, per_agent, wanted
+            ):
+                items.append(
+                    {**item, "agent_id": scope_id, "agent_name": scope_name}
+                )
+        items.sort(key=lambda item: item["at"], reverse=True)
+
+        fact: dict[str, Any] = {
+            "items": items,
+            "count": len(items),
+            "category": wanted or None,
+            "categories": [item.value for item in ActivityCategory],
+            "agent_id": agent_id,
+        }
+        return ok(
+            page_fact(fact, key="items", page=safe_page, page_size=safe_size),
+            evidence="event + run_record + note + plan + agenda_item（owner 名下 agent 聚合）",
             as_of=now_cn(),
         )

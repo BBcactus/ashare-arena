@@ -24,7 +24,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAgentActivity } from "@/lib/agent-queries";
 import { buildConversations, type Conversation } from "@/lib/conversation-types";
 import { useInbox, useRooms } from "@/lib/room-queries";
-import { useMyAgents, useSession, useUserMe } from "@/lib/user-queries";
+import { useMyAgents, useMyActivity, useSession, useUserMe } from "@/lib/user-queries";
 
 /** 未登录：对话页需要登录态（群聊 / DM 都按 owner 隔离）。 */
 function LoginCard() {
@@ -106,10 +106,19 @@ export function ChatPage() {
   const active: Conversation | null =
     conversations.find((item) => item.id === resolvedId) ?? null;
 
-  // 活动流是 agent 通道（`/activity`）：按「当前这个单聊属于哪个 agent」取，
-  // 没打开单聊（群聊 / 空会话）就没有 agent 作用域，面板显示引导文案而不是猜一个。
+  // 活动流有两条通道：
+  // - 单聊：agent 通道（`/activity`），只看当前这个 agent；
+  // - 群聊 / 空会话：用户通道（`/my/activity`），名下**全部** agent 的时间线，
+  //   靠 agent 下拉收窄（item 158）。
   const activityAgentId = active?.kind === "dm" ? active.agentId : null;
   const activity = useAgentActivity(50, null, activityAgentId);
+  const [activityAgentFilter, setActivityAgentFilter] = useState<number | null>(null);
+  const myActivity = useMyActivity(
+    activityAgentFilter,
+    1,
+    50,
+    activityAgentId === null && activityOpen,
+  );
 
   const userName = userMe.data?.display_name || userMe.data?.username;
 
@@ -209,9 +218,27 @@ export function ChatPage() {
             </SheetHeader>
             <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
               {activityAgentId === null ? (
-                <p className="p-4 text-sm text-muted-foreground">
-                  打开一个 agent 的单聊后再看它的活动。
-                </p>
+                myActivity.isPending ? (
+                  <ActivityPanelSkeleton />
+                ) : myActivity.isError ? (
+                  <ErrorState
+                    message={(myActivity.error as Error).message}
+                    onRetry={() => void myActivity.refetch()}
+                  />
+                ) : (
+                  <ActivityPanel
+                    items={myActivity.data?.items ?? []}
+                    agentId={null}
+                    agentFilter={{
+                      agents: agents.map((agent) => ({
+                        id: agent.agent_id,
+                        name: agent.name,
+                      })),
+                      value: activityAgentFilter,
+                      onChange: setActivityAgentFilter,
+                    }}
+                  />
+                )
               ) : activity.isPending ? (
                 <ActivityPanelSkeleton />
               ) : activity.isError ? (

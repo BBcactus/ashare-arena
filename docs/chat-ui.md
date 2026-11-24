@@ -107,6 +107,8 @@ code_anchor: [frontend]
 | 房间三表 + `@` 解析 + 幂等回灌 | `app/agent/application/rooms.py`、`app/agent/infrastructure/room_repository.py` |
 | 群聊 3s 轮询 | `lib/room-queries.ts` |
 | 活动流（唤醒/事件分类 + trace 详情） | `components/chat/activity-panel.tsx` |
+| 活动流的筛选/归属纯函数（分类 + agent 双维度、agent 名回落） | `lib/activity-feed.ts` |
+| 跨 agent 活动流（群聊/空会话时 `/my/activity`，带 agent 下拉） | `pages/ChatPage.tsx`、`useMyActivity`（`lib/user-queries.ts`） |
 | agent 身份头（mandate / 在线 / auto_level） | `components/chat/chat-header.tsx` |
 
 ### 3.2 缺口（本文要补的）

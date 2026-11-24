@@ -5,7 +5,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiGet, apiPost, apiPut } from "@/lib/api";
+import type { ActivityFact } from "@/lib/agent-types";
 import { useAuthStore } from "@/lib/auth-storage";
+import type { PaginationMeta } from "@/lib/types";
 import {
   closeMyAgentAgenda,
   createMyAgent,
@@ -116,6 +118,46 @@ export function useAgentEvents(
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
+  });
+}
+
+/** `/my/activity` 的响应：`/my/*` 家族的信封是 `data` 直接放 fact（不是 `ToolResult`）。 */
+export interface MyActivityFact extends ActivityFact {
+  /** 当前筛选的 agent；`null` = 名下全部 agent */
+  agent_id: number | null;
+  pagination: PaginationMeta;
+  /** 本页不是全部（后端聚合后的口径：`total` 是下界，见 `app/shared/kernel/pagination.py`） */
+  truncated: boolean;
+  complete: boolean;
+  page_note: string;
+}
+
+/**
+ * 我名下**全部** agent 的活动流：跨 agent 聚合、时间倒序、后端分页。
+ *
+ * 和 `useAgentActivity`（`/activity`，agent 通道只看自己）的区别就是归属：
+ * 每条带 `agent_id` / `agent_name`，`agentId` 传值即按 agent 收窄。
+ * `enabled` 给页面控制——聊天页没打开活动面板时不用拉。
+ */
+export function useMyActivity(
+  agentId: number | null = null,
+  page = 1,
+  pageSize = 50,
+  enabled = true,
+) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "activity", agentId, page, pageSize],
+    queryFn: () =>
+      apiGet<MyActivityFact>("/my/activity", {
+        page,
+        page_size: pageSize,
+        agent_id: agentId,
+      }),
+    enabled: Boolean(token) && enabled,
+    retry: false,
+    staleTime: 15_000,
+    refetchInterval: 15_000,
   });
 }
 

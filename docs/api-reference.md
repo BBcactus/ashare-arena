@@ -300,6 +300,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | POST | `/turns/{batch_id}/events` | listener 写事件 `{events:[{kind, payload, source_event_id}]}`，`source_event_id` 幂等；`done` 触发物化 |
 | GET | `/turns/{batch_id}/events` | SSE：先按 `after_sequence` / `Last-Event-ID` 回放，再 live tail；`done\|error` 后发 `event: end` 关流 |
 | GET | `/activity?limit=50&category=` | agent 活动流：`{items:[{kind:wake\|event\|note\|plan\|agenda, category, at, title, detail, event_id?, trace_id?, severity?, subject?, related?}], count, category, categories}`，倒序合并 wake_queue（含 run_record）/ 事件 / note / plan / agenda_item；`category` 非法值退化为全量（只读、无副作用） |
+| GET | `/my/activity?page=&page_size=&agent_id=&category=` | **用户通道**活动流（item 158）：`{items:[{...同上, agent_id, agent_name}], count, category, categories, agent_id, pagination}`，按 **Bearer JWT 名下全部 agent** 聚合、时间倒序；`agent_id` 收窄到单个 agent（不在名下 → **404** `agent.not_owned`，防枚举），`category` 同 `/activity` 非法值退化为全量。每条多两个归属字段；`pagination.total` 是**下界**（每个 agent 最多取 200 条，`truncated` 自报「本页不是全部」），精确分页页级足够、全局计数不保证。agent 通道语义不变（agent 仍只看自己） |
 
 ### 事件中枢（events，唤醒通道）
 

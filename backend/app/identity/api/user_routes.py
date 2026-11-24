@@ -13,6 +13,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
+from app.agent.application.activity import ListMyActivity
 from app.agent.application.feed import (
     GetAgentMemory,
     ListAgentActions,
@@ -311,6 +312,39 @@ async def my_agent_history(
         await GetMyAgent(repo).execute(user.user.id, agent_id)  # 别人的 agent → 404
         result = await ListAgentHistory(SqlAgentHistoryRepository(session)).execute(
             agent_id, page=page, page_size=page_size
+        )
+    return api_ok(result.fact)
+
+
+@router.get("/my/activity")
+async def my_activity(
+    user: UserDep,
+    page: int = Query(1, ge=1, description="页码，从 1 起"),
+    page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
+    agent_id: int | None = Query(None, description="只看某个 agent 的活动；不在名下 → 404"),
+    category: str | None = Query(
+        None, description="trade / market / risk / plan / memory / system，不传=全部"
+    ),
+):
+    """我名下**全部** agent 的活动流（唤醒 / 笔记 / 计划 / 议程），时间倒序、后端分页。
+
+    与 `GET /activity`（agent 通道，只看自己）并存：这里按登录用户聚合，每条带
+    `agent_id` / `agent_name`，前端据此切换事件链路。`agent_id` 不在名下时 404——
+    不泄露「这个 agent 存在但不属于你」（防枚举）。
+    """
+    async with session_scope() as session:
+        identity_repo = SqlIdentityRepository(session)
+        agents = await ListMyAgents(identity_repo).execute(user.user.id)
+        if agent_id is not None and all(agent.id != agent_id for agent in agents):
+            raise NotFound("agent 不存在", code="agent.not_owned")
+        result = await ListMyActivity(
+            SqlAgentRepository(session), SqlEventStore(session)
+        ).execute(
+            agents=[(agent.id, agent.name) for agent in agents],
+            agent_id=agent_id,
+            page=page,
+            page_size=page_size,
+            category=category,
         )
     return api_ok(result.fact)
 

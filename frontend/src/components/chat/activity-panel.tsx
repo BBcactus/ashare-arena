@@ -12,16 +12,34 @@ import {
   ArrowRight,
   BellRing,
   CalendarClock,
+  ChevronDown,
   CircleDot,
   ListTodo,
   Radio,
   StickyNote,
 } from "lucide-react";
 
+import { Button } from "@/components/ui/button";
 import { CopyButton } from "@/components/ui/copy-button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useEventTrace } from "@/lib/agent-queries";
+import {
+  ALL_AGENTS,
+  agentFilterOptions,
+  agentFilterValue,
+  filterActivity,
+  itemAgentId,
+  itemAgentLabel,
+  type MyActivityItem,
+} from "@/lib/activity-feed";
 import type {
   ActivityCategory,
   ActivityItem,
@@ -130,14 +148,15 @@ function ActivityDetail({
   item,
   agentId,
 }: {
-  item: ActivityItem;
-  /** 这条活动属于哪个 agent（`/events/*` 是 agent 通道，必填） */
+  item: MyActivityItem;
+  /** 条目自己没有归属时的回落 agent（单聊视图）；`/events/*` 是 agent 通道，必填 */
   agentId: number | null;
 }) {
-  // 有源事件才拉链路（笔记/计划/议程没有 trace）
-  const trace = useEventTrace(item.event_id ?? null, agentId);
+  // 有源事件才拉链路（笔记/计划/议程没有 trace）；聚合视图按条目自己的 agent 查
+  const trace = useEventTrace(item.event_id ?? null, itemAgentId(item, agentId));
   const chain = trace.data?.chain ?? [];
   const payload = (item.detail?.payload ?? {}) as Record<string, unknown>;
+  const agentLabel = itemAgentLabel(item);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto">
@@ -162,6 +181,7 @@ function ActivityDetail({
 
       <div className="flex flex-col gap-2">
         <h4 className="text-xs font-medium text-muted-foreground">基本信息</h4>
+        {agentLabel ? <DetailField label="agent" value={agentLabel} /> : null}
         {item.event_type ? <DetailField label="类型" value={item.event_type} /> : null}
         {item.subject ? (
           <DetailField
@@ -270,53 +290,111 @@ export function ActivityPanelSkeleton() {
 export function ActivityPanel({
   items,
   agentId,
+  agentFilter,
   emptyHint = "还没有活动",
 }: {
-  items: ActivityItem[];
-  /** 活动流属于哪个 agent；`null` = 当前没有打开的单聊，事件详情不查（列表由调用方给空态） */
+  items: MyActivityItem[];
+  /**
+   * 活动流属于哪个 agent；`null` = 名下全部 agent 的聚合视图
+   * （此时事件详情按条目自身的 `agent_id` 查）
+   */
   agentId: number | null;
+  /** 聚合视图的 agent 下拉；不传就不显示（单聊视图只有一个 agent，没什么可筛） */
+  agentFilter?: {
+    agents: { id: number; name: string }[];
+    value: number | null;
+    onChange: (agentId: number | null) => void;
+  };
   emptyHint?: string;
 }) {
   const [category, setCategory] = useState<ActivityCategory | "all">("all");
-  const [selected, setSelected] = useState<ActivityItem | null>(null);
+  const [selected, setSelected] = useState<MyActivityItem | null>(null);
 
-  const visible =
-    category === "all"
-      ? items
-      : items.filter((item) => item.category === category);
+  const filterValue = agentFilter?.value ?? null;
+  const visible = filterActivity(items, { category, agentId: filterValue });
   const counts = items.reduce<Record<string, number>>((acc, item) => {
     acc[item.category] = (acc[item.category] ?? 0) + 1;
     return acc;
   }, {});
+  const agentOptions = agentFilter
+    ? agentFilterOptions(agentFilter.agents, items)
+    : [];
+  // 选中的 agent 已被删掉（选项里没有）时不能显示成「全部 agent」——那会让人以为
+  // 筛选没生效，实际是筛出来空。回落成 #id，至少能对着看清楚。
+  const agentOptionLabel =
+    filterValue === null
+      ? "全部 agent"
+      : (agentOptions.find((option) => option.value === String(filterValue))
+          ?.label ?? `#${filterValue}`);
 
   return (
     <div className="flex flex-col">
-      <div className="flex flex-wrap gap-1 border-b px-3 py-2">
-        {CATEGORY_FILTERS.map((filter) => {
-          const active = category === filter.value;
-          const count =
-            filter.value === "all" ? items.length : (counts[filter.value] ?? 0);
-          return (
-            <button
-              key={filter.value}
-              type="button"
-              onClick={() => setCategory(filter.value)}
-              className={cn(
-                "rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
-                active
-                  ? "border-primary bg-primary text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted/60"
-              )}
-            >
-              {filter.label}
-              {count > 0 ? (
-                <span className={cn("ml-1 tabular-nums", active ? "" : "opacity-60")}>
-                  {count}
-                </span>
-              ) : null}
-            </button>
-          );
-        })}
+      <div className="flex flex-col gap-2 border-b px-3 py-2">
+        {agentFilter ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-6 w-fit gap-1 rounded-full px-2.5 text-[11px] font-normal"
+              >
+                <span className="max-w-32 truncate">{agentOptionLabel}</span>
+                <ChevronDown className="size-3 opacity-60" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="max-h-72 overflow-y-auto">
+              <DropdownMenuRadioGroup
+                value={String(filterValue ?? ALL_AGENTS)}
+                onValueChange={(next) =>
+                  agentFilter.onChange(agentFilterValue(next))
+                }
+              >
+                {agentOptions.map((option) => (
+                  <DropdownMenuRadioItem
+                    key={option.value}
+                    value={option.value}
+                    className="gap-2 text-xs"
+                  >
+                    <span className="max-w-48 truncate">{option.label}</span>
+                    {option.count !== null ? (
+                      <span className="ml-auto tabular-nums text-muted-foreground">
+                        {option.count}
+                      </span>
+                    ) : null}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
+
+        <div className="flex flex-wrap gap-1">
+          {CATEGORY_FILTERS.map((filter) => {
+            const active = category === filter.value;
+            const count =
+              filter.value === "all" ? items.length : (counts[filter.value] ?? 0);
+            return (
+              <button
+                key={filter.value}
+                type="button"
+                onClick={() => setCategory(filter.value)}
+                className={cn(
+                  "rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
+                  active
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:bg-muted/60"
+                )}
+              >
+                {filter.label}
+                {count > 0 ? (
+                  <span className={cn("ml-1 tabular-nums", active ? "" : "opacity-60")}>
+                    {count}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {visible.length === 0 ? (
@@ -330,6 +408,7 @@ export function ActivityPanel({
             const meta = KIND_META[item.kind] ?? KIND_META.event;
             const Icon = meta.icon;
             const summary = summarize(item);
+            const agentLabel = itemAgentLabel(item);
             return (
               <li key={`${item.kind}-${item.at}-${index}`}>
                 <button
@@ -340,6 +419,11 @@ export function ActivityPanel({
                   <Icon className={cn("mt-0.5 size-4 shrink-0", meta.className)} />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-baseline gap-2">
+                      {agentLabel ? (
+                        <span className="shrink-0 rounded-full border px-1.5 text-[10px] leading-5 text-muted-foreground">
+                          {agentLabel}
+                        </span>
+                      ) : null}
                       <span className="truncate text-sm">{item.title}</span>
                       <span className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground">
                         {formatTime(item.at)}

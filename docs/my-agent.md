@@ -39,9 +39,15 @@ code_anchor: []
 | GET | `/api/v1/my/agents/{id}/actions` | `page`、`page_size` | 每轮执行 + 唤醒源 + 该轮产出（§8） |
 | GET | `/api/v1/my/agents/{id}/notes` | `page`、`page_size` | 日记（`note`）条目 |
 | GET | `/api/v1/my/agents/{id}/memory` | — | 记忆快照（立场 / 活着的计划 / 待办议程 / 笔记数） |
+| GET | `/api/v1/my/activity` | `page`、`page_size`、`agent_id`（可选）、`category`（可选） | **跨 agent 活动流**：`{items, count, category, categories, agent_id, pagination}`，条目同 `GET /activity` 再带 `agent_id`/`agent_name`；`agent_id` 不在名下 → 404 `agent.not_owned`（防枚举） |
 
 分页走全局内核 `app/shared/kernel/pagination.py`：`fact.pagination = {page, page_size, total, total_pages}`，
 `total` 是 SQL 里 `count(*)` 的真值，越界页收敛到最后一页，前端不做假分页。
+
+> 例外是 `/my/activity`：它按 agent 循环取现成的 per-agent 用例（不另写跨表查询），
+> 每个 agent 最多取 `MAX_ACTIVITY_ITEMS=200` 条，所以 `pagination.total` 是**下界**——
+> 页内顺序与页级正确，全局精确计数不保证；`truncated` 明确「本页不是全部」。
+> 需要精确总数就得在 `EventStorePort` 上补跨表 count，那是另一件事。
 
 ## 3. 历史数据口径
 
