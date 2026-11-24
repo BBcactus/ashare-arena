@@ -144,6 +144,10 @@ export interface AgentMe {
   memory_namespace: string;
   mandate: Mandate;
   dev_mode: boolean;
+  /** 执行端（listener）是否在线：服务端 bridge_channel 心跳，TTL 90s。
+   *  `status` 是身份状态，不是「执行端活着」——字段缺失（老后端）按离线处理。 */
+  online?: boolean;
+  last_seen_at?: string | null;
 }
 
 export type ChatMessagesResult = ToolResult<ChatFact>;

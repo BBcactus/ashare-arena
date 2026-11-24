@@ -154,6 +154,35 @@ def _who_non_trader(ctx: WakeContext) -> str:
     return "## 一、你是谁\n\n" + "\n".join(lines)
 
 
+def _directive_lines(ctx: WakeContext) -> list[str]:
+    """把「这一轮要处理的指令」写成 prompt 片段。
+
+    离线队列合并时 payload 里有 `directives`（>1 条）：按发送时间逐条列出，并明确要求
+    一起回答。否则沿用旧格式（整段 payload 打出来），保持对存量唤醒的字节级兼容。
+    """
+    directives = (ctx.event_payload or {}).get("directives")
+    if isinstance(directives, list) and len(directives) > 1:
+        lines = [
+            (
+                f"- owner 离线期间累计了 {len(directives)} 条指令，已合并成这一轮处理"
+                "（按发送时间从早到晚）："
+            )
+        ]
+        for index, item in enumerate(directives, start=1):
+            if not isinstance(item, dict):
+                continue
+            lines.append(
+                f"  {index}. [{item.get('sent_at') or '时间未知'}] {item.get('content') or ''}"
+            )
+        lines.append(
+            "  这些消息要**一起回答**：先归并相关的问题，再给一份完整回复，不要逐条重复客套。"
+        )
+        return lines
+    if ctx.event_payload:
+        return [f"- 事件内容：`{ctx.event_payload}`"]
+    return []
+
+
 def _situation(ctx: WakeContext) -> str:
     lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
@@ -161,8 +190,7 @@ def _situation(ctx: WakeContext) -> str:
         f"- 会话号：`{ctx.session_id}`",
         f"- 现在：{ctx.now_text or '（见 MCP 工具返回的 as_of，不要凭记忆猜时间）'}",
     ]
-    if ctx.event_payload:
-        lines.append(f"- 事件内容：`{ctx.event_payload}`")
+    lines.extend(_directive_lines(ctx))
     lines.append("")
     if not is_trader(ctx):
         lines.append(
@@ -266,8 +294,7 @@ def build_resume_prompt(ctx: WakeContext, *, owner_notes: str = "") -> str:
         f"- 会话号：`{ctx.session_id}`",
         f"- 现在：{ctx.now_text or '以 MCP 工具返回的 as_of 为准'}",
     ]
-    if ctx.event_payload:
-        lines.append(f"- 事件内容：`{ctx.event_payload}`")
+    lines.extend(_directive_lines(ctx))
     if ctx.access == "held":
         quota = ctx.max_held_orders_per_day
         quota_text = "额度以服务端为准" if quota is None else f"今日最多自主下 {quota} 笔"

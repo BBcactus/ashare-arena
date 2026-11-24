@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：chat 状态可见性层（真在线 / 发消息即 ack / 离线合并 / 去 raw stdout 回退，2026-11-24）
+
+- 为什么做：`/chat` 等一轮 agent 能空白几分钟。根因不是缺流式，而是三处状态不可见——发消息到 listener 认领之间服务端没有事件、在线判据用错字段、解析器无产出时把 CLI 原始 JSON 物化成了 agent 气泡。
+- **真在线**：`GET /api/v1/agent/me` 增加 `online` / `last_seen_at`，数据源复用 `identity/application/presence.py` 的 `presence_map`（listener 心跳 TTL 90s），不再让前端拿 `status`（身份状态 active/paused/disabled）冒充在线。前端 `AgentMe` 加字段（缺失按离线），`dm-view` 传 `online={me.data.online === true}`（灰点 + 「离线」），`useAgentMe` 加 15s 轮询——90s TTL 下前端最多晚 15s 知道执行端上下线。
+- **发消息即 ack**：`SendDirective` 落完用户消息后追加 `progress`（`source_event_id={batch_id}:ack`，「已投递，等待 agent 认领」），幂等；老入口（不带 `client_message_id`、没有 batch）跳过。前端本来就把 `progress` 渲染成状态行（`StreamingBubble` 无正文时 `phase = progress`），所以 1 秒内必有可见状态。
+- **离线队列 + 唤醒合并**：`human.directive`（P0）也进 `has_pending_wake` 合并闸——离线连发 N 条只醒一次、事件逐条落库不丢；listener 认领后拉 `GET /api/v1/chat/pending?after_id=…` 把未处理消息合并成一轮 prompt（每条标发送时间），`batch_id` 取最新一条（与前端 `activeBatchId` 的「最后一条还没回复的用户消息」天然对齐），`done` 与物化消息 meta 带 `merged_batch_ids`。队列不新增表：「未处理」= user + 有 batch + 同 batch 无 agent 回复 + id ≥ 触发消息 id。不能靠一次认领多条来合并，因为 `_drain` 刻意 `limit=1`（多认领会把排队 run 留在无心跳状态被判超时，item 168）。
+- **去 raw stdout 回退**：`parseable_output()` 过滤整行 `{"type":…}` 的 stream-json/JSONL；过滤后为空 → `writer.error(...)` + `wake.done(blocked)`，不再 `done(原始 stdout)`；两处断点 `tail` 同样过滤；无 writer 的老链路 `say()` 也只发过滤后的文本。
+- 文档：`docs/agent-bridge.md` §3.1/§3.2（ack 与离线队列合并规则）、`docs/agent-listener.md`（无 stdout 兜底 + 合并）。
+- 测试：新增 `test_send_directive_acks_before_listener_claims`、`test_send_directive_skips_ack_without_batch`、`test_human_directive_coalesces_to_one_pending_wake`、`test_list_pending_directives_returns_unanswered_in_order`、`test_parseable_output_drops_stream_json_lines`、`test_run_session_rejects_raw_stream_json_instead_of_done`。
+- 门禁（worktree 原文）：`pytest -q` → **2624 passed, 1 skipped, 15 warnings in 57.48s**；`ruff check backend/app backend/tests` → `All checks passed!`；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`alembic heads` → `20261229_agent_task (head)`（单头，本片无迁移）；前端 `typecheck` 通过、`lint` 0 处违规、`npm test` 67 pass / 0 fail、`build` `✓ built in 8.29s`。
+- 剩余风险：①合并轮失败（`error`）时被合并的旧消息仍算未处理，下一条消息会带着它们重试一次（宁可多带上下文，不静默丢话）；②`after_id` 下界依赖 wake payload 里的 `message_id`，老 listener 推送的唤醒没这个字段时退化为「全部未处理」；③在线判据依赖 listener 心跳，执行端进程活着但 CLI 卡死仍显示在线——「在线」只代表执行端在轮询。
+
 ### ✅ 已落地：北交所涨跌停取整口径下沉 `trading_rules.limit_prices`（item 179，2026-11-24）
 
 - 为什么做：item 175 的连板自证为对齐上游，自己写了一份「北交所涨停价向下取整」，与 `trading_rules.limit_prices` 的四舍五入并存。两套口径的后果不只是连板数不一致——**下单价格校验对北交所买卖两边都偏松 1 分**：买价可用交易所实际封不上的 12.55（真实涨停 12.54），卖价可用交易所实际成交不了的 22.77（真实跌停 22.78）。约 48% 的北交所「昨收→当日价」对在涨停侧差 1 分、37% 在跌停侧差 1 分。

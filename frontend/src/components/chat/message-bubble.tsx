@@ -15,7 +15,14 @@ import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AttachmentList } from "@/components/chat/attachments";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
-import { BlockCards, splitBlocks, ThinkingBlock } from "@/components/chat/message-blocks";
+import {
+  BlockCards,
+  splitBlocks,
+  ThinkingBlock,
+  ToolCards,
+  UnknownEventRows,
+  UsageLine,
+} from "@/components/chat/message-blocks";
 import type { ChatAttachment, MessageBlock, MessageRole } from "@/lib/agent-types";
 import type { TurnStreamState } from "@/lib/agent-queries";
 import { cn } from "@/lib/utils";
@@ -301,10 +308,14 @@ export interface StreamingBubbleProps {
 /** 正在输出中的 agent 气泡（事件流 delta 拼接，还没有服务端消息 id）。 */
 export function StreamingBubble({ stream }: StreamingBubbleProps) {
   const hasText = stream.text.trim().length > 0;
-  const { thinking, cards } = splitBlocks(stream.blocks);
+  const { cards } = splitBlocks(stream.blocks);
   const failed = stream.status === "error";
   const running =
     stream.status === "streaming" || stream.status === "cancelling";
+  const hasThinking = stream.thinking.trim().length > 0 || stream.thinkingRedacted;
+  // 正文占位只在「还没有任何东西可看」时出现：工具有卡、未知事件有行，就不再顶一个思考中
+  const showBody =
+    hasText || failed || (stream.tools.length === 0 && stream.unknown.length === 0);
 
   // 每秒重绘：等待时长 / 静默提醒都得靠时间流逝触发
   const [now, setNow] = useState(() => Date.now());
@@ -360,39 +371,50 @@ export function StreamingBubble({ stream }: StreamingBubbleProps) {
             </span>
           ) : null}
         </div>
-        {thinking ? <ThinkingBlock text={thinking} streaming={running} /> : null}
-        <div
-          className={cn(
-            "rounded-lg border bg-card px-3 py-2",
-            failed && "border-destructive/40"
-          )}
-        >
-          {hasText ? (
-            <>
-              <Markdown className="markdown">{stream.text}</Markdown>
-              {stream.status === "streaming" ? (
-                <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-emerald-500 align-middle" />
-              ) : null}
-            </>
-          ) : failed ? (
-            <div className="flex flex-col gap-1.5">
-              <p className="text-sm text-destructive">
-                {stream.error ?? "执行失败"}
-              </p>
-              {stream.cancelled ? (
-                <p className="text-[11px] text-muted-foreground">已中断</p>
-              ) : null}
-            </div>
-          ) : (
-            <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
-              <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
-              <span className="size-1.5 animate-pulse rounded-full bg-emerald-500 [animation-delay:150ms]" />
-              <span className="size-1.5 animate-pulse rounded-full bg-emerald-500 [animation-delay:300ms]" />
-              <span className="ml-1">{stream.progress ?? "思考中…"}</span>
-            </div>
-          )}
-        </div>
+        {hasThinking ? (
+          <ThinkingBlock
+            text={stream.thinking}
+            streaming={running}
+            redacted={stream.thinkingRedacted}
+          />
+        ) : null}
+        <ToolCards tools={stream.tools} />
+        {showBody ? (
+          <div
+            className={cn(
+              "rounded-lg border bg-card px-3 py-2",
+              failed && "border-destructive/40"
+            )}
+          >
+            {hasText ? (
+              <>
+                <Markdown className="markdown">{stream.text}</Markdown>
+                {stream.status === "streaming" ? (
+                  <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-emerald-500 align-middle" />
+                ) : null}
+              </>
+            ) : failed ? (
+              <div className="flex flex-col gap-1.5">
+                <p className="text-sm text-destructive">
+                  {stream.error ?? "执行失败"}
+                </p>
+                {stream.cancelled ? (
+                  <p className="text-[11px] text-muted-foreground">已中断</p>
+                ) : null}
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
+                <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
+                <span className="size-1.5 animate-pulse rounded-full bg-emerald-500 [animation-delay:150ms]" />
+                <span className="size-1.5 animate-pulse rounded-full bg-emerald-500 [animation-delay:300ms]" />
+                <span className="ml-1">{stream.progress ?? "思考中…"}</span>
+              </div>
+            )}
+          </div>
+        ) : null}
         <BlockCards blocks={cards} />
+        <UnknownEventRows events={stream.unknown} />
+        <UsageLine usage={stream.usage} />
       </div>
     </div>
   );

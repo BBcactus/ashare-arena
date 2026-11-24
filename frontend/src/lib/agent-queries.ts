@@ -17,17 +17,19 @@ import type {
   AgentMe,
   ChatMessagesResult,
   EventDetailFact,
-  MessageBlock,
   MyWatchlistResult,
   QuotesResult,
   SendMessageResult,
   WatchItem,
   WatchSource,
 } from "@/lib/agent-types";
-import { parseMessageBlocks } from "@/lib/agent-types";
 
+import { applyTurnEvent, createTurnState, IDLE_TURN } from "@/lib/turn-events";
+import type { TurnStreamState } from "@/lib/turn-events";
 import { streamTurnEvents } from "@/lib/turn-stream";
 import type { ToolResult } from "@/lib/types";
+
+export type { TurnStreamState } from "@/lib/turn-events";
 
 /** 某个 agent 的身份（dev 模式下后端退化为第一个 agent）。`agentId` 必填：不知道属于谁就别发。 */
 export function useAgentMe(agentId: number | null) {
@@ -37,6 +39,9 @@ export function useAgentMe(agentId: number | null) {
     enabled: agentId != null,
     retry: false,
     staleTime: 30_000,
+    // `online` 是 listener 心跳（服务端 TTL 90s）：15s 轮一次，执行端上下线
+    // 前端最多晚 15s 知道，不至于一直显示旧状态
+    refetchInterval: 15_000,
   });
 }
 
@@ -236,66 +241,12 @@ export function useAgentChat(limit = 200, agentId: number | null) {
   };
 }
 
-export interface TurnStreamState {
-  /** 这份状态属于哪个 batch：换 batch 的瞬间 effect 还没重跑，靠它挡住上一轮的终态 */
-  batchId: string | null;
-  text: string;
-  progress: string | null;
-  /** 本轮的结构化消息块：thinking 整段替换，trade/quote 顺次追加 */
-  blocks: MessageBlock[];
-  status: "idle" | "streaming" | "cancelling" | "done" | "error";
-  error: string | null;
-  /** 用户已点中断、等 listener 收尾（UI 别让人重复点） */
-  cancelRequested: boolean;
-  /** 本轮开跑时间戳（ms）：状态条显示已等待多久 */
-  startedAt: number | null;
-  /** 最近一次收到事件的时刻（ms）：判定「卡住」用 */
-  lastEventAt: number | null;
-  /** listener 报的中断（cancelled 事件，不一定来自用户操作） */
-  cancelled: boolean;
-  /** listener 报的「CLI 无输出超时」：与中断分开，文案别混 */
-  timedOut: boolean;
-}
-
-const IDLE_TURN: TurnStreamState = {
-  batchId: null,
-  text: "",
-  progress: null,
-  blocks: [],
-  status: "idle",
-  error: null,
-  cancelRequested: false,
-  startedAt: null,
-  lastEventAt: null,
-  cancelled: false,
-  timedOut: false,
-};
-
-/** 往流式状态里并一块：thinking 覆盖前一份快照，卡片按 tool_use_id（或业务键）去重。 */
-function mergeBlock(blocks: MessageBlock[], block: MessageBlock): MessageBlock[] {
-  if (block.type === "thinking") {
-    const rest = blocks.filter((item) => item.type !== "thinking");
-    const text = String(block.text ?? "").trim();
-    return text ? [{ type: "thinking", text: String(block.text) }, ...rest] : rest;
-  }
-  const key =
-    block.tool_use_id ||
-    `${block.type}:${"order_id" in block ? block.order_id ?? "" : ""}:${block.code}:${
-      block.as_of ?? ""
-    }`;
-  const exists = blocks.some((item) => {
-    if (item.type !== block.type) return false;
-    const itemKey =
-      item.tool_use_id ||
-      `${item.type}:${"order_id" in item ? item.order_id ?? "" : ""}:${item.code}:${
-        item.as_of ?? ""
-      }`;
-    return itemKey === key;
-  });
-  return exists ? blocks : [...blocks, block];
-}
-
-/** 订阅一轮对话的 turn 事件（reset/delta/progress/done/error）。 */
+/**
+ * 订阅一轮对话的 turn 事件（reset/text/thinking/tool_call/tool_result/usage/progress/done/error）。
+ *
+ * 状态怎么变全在 `applyTurnEvent`（纯函数，`turn-events.test.ts` 覆盖）；
+ * 这里只负责「换 batch 重订 / 卸载中断 / 终态刷新消息列表」。
+ */
 export function useTurnStream(
   batchId: string | null,
   agentId: number | null
@@ -309,87 +260,13 @@ export function useTurnStream(
       return;
     }
     const controller = new AbortController();
-    const startedAt = Date.now();
-    setState({
-      ...IDLE_TURN,
-      batchId,
-      status: "streaming",
-      startedAt,
-      lastEventAt: startedAt,
-    });
+    setState(createTurnState(batchId, Date.now()));
 
     void streamTurnEvents(batchId, {
       signal: controller.signal,
       agentId,
       onEvent: (event) => {
-        setState((prev) => {
-          const at = Date.now();
-          switch (event.kind) {
-            case "reset":
-              return {
-                ...prev,
-                text: "",
-                progress: null,
-                blocks: [],
-                status: prev.cancelRequested ? "cancelling" : "streaming",
-                lastEventAt: at,
-              };
-            case "delta":
-              return {
-                ...prev,
-                text: prev.text + String(event.payload.text ?? ""),
-                lastEventAt: at,
-              };
-            case "progress":
-              return {
-                ...prev,
-                progress: String(event.payload.message ?? ""),
-                lastEventAt: at,
-              };
-            case "block": {
-              const [block] = parseMessageBlocks(event.payload.block);
-              if (!block) return prev;
-              return {
-                ...prev,
-                blocks: mergeBlock(prev.blocks, block),
-                lastEventAt: at,
-              };
-            }
-            case "cancel":
-              return {
-                ...prev,
-                progress: "正在中断…",
-                status: "cancelling",
-                cancelRequested: true,
-                lastEventAt: at,
-              };
-            case "done": {
-              const final =
-                typeof event.payload.text === "string" && event.payload.text
-                  ? event.payload.text
-                  : prev.text;
-              return {
-                ...prev,
-                text: final,
-                progress: null,
-                status: "done",
-                lastEventAt: at,
-              };
-            }
-            case "error":
-              return {
-                ...prev,
-                progress: null,
-                status: "error",
-                error: String(event.payload.message ?? "执行失败"),
-                cancelled: Boolean(event.payload.cancelled),
-                timedOut: Boolean(event.payload.timed_out),
-                lastEventAt: at,
-              };
-            default:
-              return prev;
-          }
-        });
+        setState((prev) => applyTurnEvent(prev, event, Date.now()));
         if (event.kind === "done" || event.kind === "error") {
           void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
         }

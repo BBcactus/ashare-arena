@@ -122,6 +122,15 @@ sequenceDiagram
   → 收尾：wake.done(outcome) / 超时代关 / 异常回收
 ```
 
+- **没有「原始 stdout 兜底」**：解析器一个 delta 都没产出时，不再把 CLI 的 stdout 当正文。
+  整行是 `{"type":…}` 的 stream-json 行（claude 的 `system`/`result`、codex 的 JSONL）一律过滤，
+  过滤后仍为空 → 这一轮落 `error`（「agent 没有产出可解析的输出，见本机日志（退出码 N）」）
+  并且 `wake.done(outcome=blocked)`。旧实现把 `{"type":"system","subtype":"hook_started",…}`
+  物化成了 agent 气泡，用户看到的就是一坨 JSON。断点 `tail` 也用同一过滤。
+- **离线消息合并**：这一轮来自 `human.directive` 时，先拉 `GET /agent/chat/pending?after_id=…`
+  把 owner 离线期间累计的未处理消息合并成一段 prompt（每条带发送时间），`batch_id` 取最新一条；
+  详见 `agent-bridge.md` §3.2。
+
 - **prompt 固定四段**（与 `agent-cycle-and-arena.md` 一致）：你是谁 / 现在什么情况 / 你能用什么工具 / 上次你留了什么。
 - **notes 注入**：每次唤起额外注入一份持久指令文件（本地持久指令文件，每次唤起注入），内容 = 这个 agent 的交易风格、禁忌、owner 特别交代，由 owner 维护，run 不改它。
 - **工作目录隔离**：每个 agent 独立目录，每次 session 独立子目录，agent 之间互不可见对方的文件。

@@ -57,6 +57,30 @@ DEFAULT_OUTCOME = "acted"
 UPDATE_RETRY_SECONDS = 600.0
 #: 一轮 drain 最多认领几条唤醒（防服务端一直返回同一条时空转；正常一轮几条就空了）
 MAX_DRAIN_CLAIMS = 20
+#: 离线队列合并上限：一次最多把多少条未处理用户消息合成一轮 prompt
+MERGE_MAX_DIRECTIVES = 50
+
+
+def parseable_output(text: str) -> str:
+    """CLI 原始输出里「人能读」的部分：丢掉整行是 JSON 对象的机器可读行。
+
+    parser 一条 delta 都没产出时（典型：claude 只吐了
+    `{"type":"system","subtype":"hook_started",…}` 就退出），旧实现把原始 stdout
+    当正文落进气泡，用户看到的是一坨 JSON。这里滤掉 stream-json / JSONL 行；
+    过滤后为空时由调用方落 error——**不要**再用原文兜底。
+    """
+    kept: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                continue
+        kept.append(line)
+    return "\n".join(kept).strip()
 
 
 def claim_tier(item: Mapping[str, Any], fallback: float) -> tuple[float, int, bool]:
@@ -568,6 +592,55 @@ class Listener:
             output_contract=me.get("output_contract") or {},
         ), desk, notes, recent
 
+    async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:
+        """把这一轮要处理的未处理用户消息合并成一份 payload（离线队列）。
+
+        - 顺序：消息 id 升序，每条前面标发送时间；
+        - `batch_id` 归**最新一条**（本轮回复与流式事件落这里）；
+        - `merged_batch_ids` / `merged_message_ids` 记进 payload，done 事件会把它带进
+          agent 消息的 meta，审计与前端都能看出这一轮合并了哪几条。
+
+        只有一条 / 读不到时原样返回：合并不是唤醒的前提。
+        """
+        payload = dict(item.get("event_payload") or {})
+        if payload.get("room_id"):
+            # 群聊轮：一条消息一个 batch，合并会把别人的消息混进来，不并
+            return item
+        try:
+            trigger_id = int(payload.get("message_id") or 0)
+        except (TypeError, ValueError):
+            trigger_id = 0
+        pending = await self.client.pending_directives(
+            after_id=trigger_id or None, limit=MERGE_MAX_DIRECTIVES
+        )
+        if len(pending) <= 1:
+            return item
+        directives = [
+            {
+                "message_id": message.get("id"),
+                "batch_id": message.get("batch_id"),
+                "sent_at": message.get("created_at"),
+                "content": str(message.get("content") or ""),
+            }
+            for message in pending
+        ]
+        latest = directives[-1]
+        merged = dict(payload)
+        merged["content"] = "\n\n".join(
+            f"[{d['sent_at'] or '时间未知'}] {d['content']}" for d in directives
+        )
+        merged["batch_id"] = latest["batch_id"] or payload.get("batch_id")
+        merged["merged_batch_ids"] = [d["batch_id"] for d in directives if d["batch_id"]]
+        merged["merged_message_ids"] = [d["message_id"] for d in directives]
+        merged["directives"] = directives
+        logger.info(
+            "合并 %d 条未处理指令成一轮：batch=%s messages=%s",
+            len(directives),
+            merged["batch_id"],
+            merged["merged_message_ids"],
+        )
+        return {**item, "event_payload": merged}
+
     async def _run_session(self, item: dict[str, Any]) -> SessionOutcome | None:
         claimed_at = time.monotonic()
         session_id = str(item.get("session_id") or "")
@@ -614,6 +687,28 @@ class Listener:
             except Exception:
                 logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
             return None
+
+        # 离线队列合并：owner 离线时连发的多条指令只留一条唤醒（发布侧已合并，见
+        # `shared/events/application/publish.py` 的 COALESCED_WAKE_TYPES），这里把
+        # 「同 batch 还没回复」的用户消息合成一轮。batch 归**最新一条**：前端按「最后一条
+        # 没有回复的用户消息」定当前轮，回复与流式事件落到那个 batch 才对得上。
+        if event_type == "human.directive":
+            item = await self._merge_directives(item)
+            merged_batch = str((item.get("event_payload") or {}).get("batch_id") or "")
+            if merged_batch and merged_batch != batch_id:
+                # 合并后的 batch 也可能已经有终态（比如那轮以 error 收尾、没有物化回复，
+                # 所以仍算「未处理」被选成新 batch）：同样不能重跑，否则会在已收尾的
+                # batch 上再写一条 reset，前端流早就在第一条终态处结束了。
+                batch_id = merged_batch
+                if (await self.client.turn_state(batch_id))["finished"]:
+                    logger.info(
+                        "合并 batch %s 已有终态事件，跳过：session=%s", batch_id, session_id
+                    )
+                    try:
+                        await self.client.done(session_id, "blocked", "本轮已有终态，重投跳过")
+                    except Exception:
+                        logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
+                    return None
 
         # CLI 的工作目录必须稳定（claude/codex 的会话按 cwd 归档，换目录就 resume 不上）；
         # 每轮的 prompt/日志另放 runs/<session> 下，方便排查。
@@ -798,7 +893,7 @@ class Listener:
                     tokens=result.token_usage.total,
                     run_timeout_seconds=run_timeout,
                     checkpoint_required=checkpoint_required,
-                    tail=("".join(streamed).strip() or result.stdout.strip())[-2000:],
+                    tail=parseable_output("".join(streamed) or result.stdout)[-2000:],
                 )
                 logger.warning(
                     "CLI 超时（%.0fs），带断点续跑第 %d 次：session=%s",
@@ -831,7 +926,7 @@ class Listener:
                 tokens=result.token_usage.total,
                 run_timeout_seconds=run_timeout,
                 checkpoint_required=checkpoint_required,
-                tail=("".join(streamed).strip() or result.stdout.strip())[-2000:],
+                tail=parseable_output("".join(streamed) or result.stdout)[-2000:],
             )
         else:
             clear_checkpoint(run_dir)
@@ -856,8 +951,12 @@ class Listener:
         }
         timing.update(result.usage)
 
+        failed_output = False
         if writer is not None:
-            text = "".join(streamed).strip() or result.stdout.strip()
+            # 只认 parser 产出的正文或 stdout 里人能读的行；解析器一条都没有、stdout 又全是
+            # stream-json 行时**不兜底**——那一轮就是失败，让前端显示原因，而不是把 JSON
+            # 当成 agent 的回复物化进气泡。
+            text = "".join(streamed).strip() or parseable_output(result.stdout)
             if result.cancelled:
                 # 用户主动中断：已流出的半截内容保留（前端标「已中断」可重试）
                 await writer.error(
@@ -889,12 +988,17 @@ class Listener:
                     timing=timing,
                 )
             elif text:
+                turn_extra: dict[str, Any] = {}
+                merged_batch_ids = ctx.event_payload.get("merged_batch_ids")
+                if merged_batch_ids:
+                    turn_extra["merged_batch_ids"] = list(merged_batch_ids)
                 await writer.done(
                     text,
                     exit_code=result.exit_code,
                     timed_out=result.timed_out,
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
+                    **turn_extra,
                 )
                 # 群聊轮（payload 带 room_id）：服务端已按 batch_id 把回复物化进房间，
                 # 这里再回灌一次只是兜底（同 dedupe_key 幂等；服务端旧版本时也有用）
@@ -904,8 +1008,9 @@ class Listener:
                         int(room_id), text, batch_id=batch_id or None
                     )
             else:
-                reason = (
-                    result.stderr.strip()[-800:] or f"CLI 退出码 {result.exit_code}"
+                failed_output = True
+                reason = parseable_output(result.stderr)[-800:] or (
+                    f"agent 没有产出可解析的输出，见本机日志（退出码 {result.exit_code}）"
                 )
                 await writer.error(
                     reason,
@@ -917,9 +1022,10 @@ class Listener:
         else:
             if message_id is not None:
                 await self.client.finish_message(message_id)
-            if not streamed and result.stdout.strip():
-                # 没流式（比如 CLI 不逐行输出）：退回一次性发送
-                await self.client.say(result.stdout.strip()[:4000])
+            plain = parseable_output(result.stdout)
+            if not streamed and plain:
+                # 没流式（比如 CLI 不逐行输出）：退回一次性发送（同样不许发原始 JSON）
+                await self.client.say(plain[:4000])
 
         logger.info(
             "turn.timing session=%s cli=%s resumed=%s context=%dms first_delta=%sms "
@@ -953,7 +1059,7 @@ class Listener:
             # 断点已落盘；平台按角色档位只允许再续 1 次，收尾账目照常上报
             outcome = "partial"
         else:
-            outcome = DEFAULT_OUTCOME if result.ok else "blocked"
+            outcome = DEFAULT_OUTCOME if (result.ok and not failed_output) else "blocked"
         summary = result.summary()
         if partial:
             summary = (

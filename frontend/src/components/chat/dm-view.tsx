@@ -44,8 +44,24 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const readSentFor = useRef<string>("");
   const draftKey = `chat:draft:dm:${agentId}`;
-  // 本轮 agent 是否还在跑：发送键据此切换成「中断」（沿用流式气泡的 running 口径）
+  // 真实在线判据（listener 心跳），不是身份 status：执行端死了 status 仍是 active
+  const online = me.data?.online === true;
+  // 还没被 agent 回复的用户消息 = 离线队列里等唤醒的那批（上线后会被合并成一轮）
+  const answeredBatches = new Set(
+    chat.items
+      .filter((message) => message.role === "agent")
+      .map((message) => message.batch_id)
+  );
+  const queuedCount = chat.items.filter(
+    (message) =>
+      message.role === "user" &&
+      message.batch_id != null &&
+      !answeredBatches.has(message.batch_id)
+  ).length;
+  // 本轮 agent 是否还在跑：发送键据此切换成「中断」（沿用流式气泡的 running 口径）。
+  // 离线时一律不算「在跑」：没有执行端，等再久也不会有人回，输入框得能继续发（进队列）。
   const turnRunning =
+    online &&
     chat.activeBatchId !== null &&
     stream.batchId === chat.activeBatchId &&
     (stream.status === "streaming" || stream.status === "cancelling");
@@ -97,7 +113,7 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
         ) : null}
         <div className="min-w-0 flex-1">
           {me.data ? (
-            <ChatHeader me={me.data} online={me.data.status === "active"} />
+            <ChatHeader me={me.data} online={online} />
           ) : (
             <div className="px-4 py-3 text-xs text-muted-foreground">
               {me.isError ? (me.error as Error).message : "加载中…"}
@@ -133,6 +149,12 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
           />
         )}
       </div>
+
+      {!online && queuedCount > 0 ? (
+        <p className="px-3 pb-1 text-[11px] text-muted-foreground">
+          已离线，{queuedCount} 条待发送
+        </p>
+      ) : null}
 
       <InputBar
         ref={textareaRef}
