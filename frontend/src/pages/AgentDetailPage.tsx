@@ -180,8 +180,14 @@ export function AgentDetailPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Button asChild variant="ghost" size="icon" className="size-8">
-            <Link to="/me/agents" aria-label="返回 agent 列表">
+          <Button
+            asChild
+            variant="ghost"
+            size="icon"
+            className="size-8"
+            aria-label="返回 agent 列表"
+          >
+            <Link to="/me/agents">
               <ChevronLeft className="size-4" />
             </Link>
           </Button>

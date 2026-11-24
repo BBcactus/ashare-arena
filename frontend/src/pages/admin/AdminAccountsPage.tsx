@@ -389,7 +389,7 @@ export function AdminAccountsPage() {
               disabled={principalId === null || create.isPending}
               onClick={() => create.mutate()}
             >
-              新建
+              {create.isPending ? "创建中…" : "创建"}
             </Button>
           </DialogFooter>
         </DialogContent>
