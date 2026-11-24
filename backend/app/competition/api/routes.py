@@ -30,7 +30,9 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.pagination import attach_pagination, resolve_page_window
 from app.shared.kernel.query import reject_unknown_query_params
+from app.shared.kernel.result import ToolResult
 
 router = APIRouter(
     prefix="/api/v1", tags=["competition"],
@@ -169,26 +171,55 @@ async def leaderboard(
 
 @router.get("/agent-records")
 async def agent_record_leaderboard(
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    page: Annotated[int | None, Query(ge=1)] = None,
+    page_size: Annotated[int | None, Query(ge=1, le=200)] = None,
+    limit: Annotated[int | None, Query(ge=1, le=200, description="历史参数，等价 page_size")] = None,
+    offset: Annotated[int | None, Query(ge=0, description="历史参数，等价 (page-1)*page_size")] = None,
 ):
-    """跨场战绩榜（公开只读）：已结算比赛的单场战绩按 agent 聚合。"""
+    """跨场战绩榜（公开只读）：已结算比赛的单场战绩按 agent 聚合。
+
+    分页参数已统一到 `page` / `page_size`（docs/standards/api-contract.md §2.2），
+    `limit` / `offset` 保留为过渡兼容，两套同时传会 422，不做静默取舍。
+    """
+    safe_page, safe_size, safe_offset = resolve_page_window(
+        page=page, page_size=page_size, limit=limit, offset=offset
+    )
     async with session_scope() as session:
         result = await ListAgentRecordLeaderboard(
             SqlContestRepository(session), SqlAgentDirectory()
-        ).execute(limit=limit, offset=offset)
-    return api_ok(result.to_dict())
+        ).execute(limit=safe_size, offset=safe_offset)
+    return api_ok(_with_pagination(result, page=safe_page, page_size=safe_size))
 
 
 @router.get("/agent-records/{agent_id}")
 async def agent_record_detail(
     agent_id: int,
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    page: Annotated[int | None, Query(ge=1)] = None,
+    page_size: Annotated[int | None, Query(ge=1, le=200)] = None,
+    limit: Annotated[int | None, Query(ge=1, le=200, description="历史参数，等价 page_size")] = None,
+    offset: Annotated[int | None, Query(ge=0, description="历史参数，等价 (page-1)*page_size")] = None,
 ):
-    """单个 agent 的逐场战绩 + 聚合汇总（公开只读）。"""
+    """单个 agent 的逐场战绩 + 聚合汇总（公开只读）。分页口径同上。"""
+    safe_page, safe_size, safe_offset = resolve_page_window(
+        page=page, page_size=page_size, limit=limit, offset=offset
+    )
     async with session_scope() as session:
         result = await GetAgentRecords(
             SqlContestRepository(session), SqlAgentDirectory()
-        ).execute(agent_id=agent_id, limit=limit, offset=offset)
-    return api_ok(result.to_dict())
+        ).execute(agent_id=agent_id, limit=safe_size, offset=safe_offset)
+    return api_ok(_with_pagination(result, page=safe_page, page_size=safe_size))
+
+
+def _with_pagination(result: ToolResult, *, page: int, page_size: int) -> dict:
+    """战绩类结果的 `fact` 补统一分页信封（`items` + `pagination`），历史 `total` 保留。"""
+    payload = result.to_dict()
+    fact = payload.get("fact")
+    if isinstance(fact, dict) and "items" in fact:
+        payload["fact"] = attach_pagination(
+            fact,
+            key="items",
+            page=page,
+            page_size=page_size,
+            total=fact.get("total"),
+        )
+    return payload

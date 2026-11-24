@@ -41,7 +41,11 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DomainError
-from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from app.shared.kernel.pagination import (
+    DEFAULT_PAGE_SIZE,
+    MAX_PAGE_SIZE,
+    attach_pagination,
+)
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import to_utc
 
@@ -132,6 +136,17 @@ def _store(session: AsyncSession) -> SqlEventStore:
     return SqlEventStore(session)
 
 
+def _paged(paged: dict[str, Any], *, page: int, page_size: int) -> dict[str, Any]:
+    """扁平分页页（`{items,total,page,page_size,total_pages}`）补嵌套 `pagination`。
+
+    历史扁平字段原样保留（后台前端已在读），新调用方只读 `pagination`——信封唯一口径
+    见 docs/standards/api-contract.md §2.2，别在管理端另起一套。
+    """
+    return attach_pagination(
+        paged, key="items", page=page, page_size=page_size, total=paged.get("total")
+    )
+
+
 # --------------------------------------------------------------- 死信 / 手动发
 # 注意路由顺序：`/dead-letters`、`/publish` 必须声明在 `/{event_id}` 之前，
 # 否则 "dead-letters" 会被当成 event_id 去解析。
@@ -146,7 +161,7 @@ async def admin_list_dead_letters(
 ):
     """死信列表：按 attempts 降序（死得越多越靠前），带关联事件摘要。"""
     paged = await ListDeadLetters(_store(session)).execute(page=page, page_size=page_size)
-    return api_ok(paged)
+    return api_ok(_paged(paged, page=page, page_size=page_size))
 
 
 @router.post("/dead-letters/{wake_id}/requeue")
@@ -231,7 +246,7 @@ async def admin_list_events(
         page=page,
         page_size=page_size,
     )
-    return api_ok(paged)
+    return api_ok(_paged(paged, page=page, page_size=page_size))
 
 
 @router.get("/subscriptions")
@@ -268,7 +283,7 @@ async def admin_list_event_subscriptions(
         page=page,
         page_size=page_size,
     )
-    return api_ok(paged)
+    return api_ok(_paged(paged, page=page, page_size=page_size))
 
 
 @router.get("/subscriptions/{agent_id}")

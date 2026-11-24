@@ -46,7 +46,11 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DomainError, NotFound
-from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from app.shared.kernel.pagination import (
+    DEFAULT_PAGE_SIZE,
+    MAX_PAGE_SIZE,
+    attach_pagination,
+)
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import to_beijing_iso, to_cn, to_utc
 
@@ -199,7 +203,13 @@ async def admin_list_audit(
         ),
     )
     return api_ok(
-        {**paged, "items": [_with_action_label(row) for row in paged["items"]]}
+        attach_pagination(
+            {**paged, "items": [_with_action_label(row) for row in paged["items"]]},
+            key="items",
+            page=page,
+            page_size=page_size,
+            total=paged.get("total"),
+        )
     )
 
 

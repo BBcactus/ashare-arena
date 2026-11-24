@@ -3,6 +3,8 @@
  * 金额/比例都以字符串返回（后端 Decimal），比例是 ratio（0.2 = 20%）。
  */
 
+import type { PaginationMeta } from "@/lib/types";
+
 export type ContestStatus =
   | "draft"
   | "published"
@@ -123,6 +125,8 @@ export interface AgentRecordLeaderboardFact {
   limit: number;
   offset: number;
   gaps: string[];
+  /** 统一分页信封（docs/standards/api-contract.md §2.2）：新代码只读这个。 */
+  pagination?: PaginationMeta;
 }
 
 export interface AgentRecordDetailFact {
@@ -131,4 +135,6 @@ export interface AgentRecordDetailFact {
   summary: AgentRecordSummary;
   items: AgentRecordDetailRow[];
   total: number;
+  /** 统一分页信封（同上）。 */
+  pagination?: PaginationMeta;
 }

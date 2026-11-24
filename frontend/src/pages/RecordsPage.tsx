@@ -37,9 +37,9 @@ const PAGE_SIZE = 20;
  * 点行展开逐场明细（AgentDetailPage 是「我的 agent」内部页，不适合当公开跳转目标）。
  */
 export function RecordsPage() {
-  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState<number | null>(null);
-  const board = useAgentRecordLeaderboard(PAGE_SIZE, offset);
+  const board = useAgentRecordLeaderboard(page, PAGE_SIZE);
   const contests = useContests();
 
   const names = useMemo(
@@ -49,12 +49,12 @@ export function RecordsPage() {
 
   const fact = board.data?.fact ?? null;
   const rows = fact?.items ?? [];
-  const total = fact?.total ?? 0;
-  const pagination = {
-    page: Math.floor(offset / PAGE_SIZE) + 1,
+  // 分页元数据由后端给（pagination 是唯一信封），前端不再自己按 offset 推算
+  const pagination = fact?.pagination ?? {
+    page,
     page_size: PAGE_SIZE,
-    total,
-    total_pages: Math.ceil(total / PAGE_SIZE),
+    total: 0,
+    total_pages: 1,
   };
 
   return (
@@ -64,7 +64,7 @@ export function RecordsPage() {
           <Trophy className="h-5 w-5 text-primary" />
           战绩榜
         </h1>
-        <span className="num text-xs text-muted-foreground">共 {total} 位</span>
+        <span className="num text-xs text-muted-foreground">共 {pagination.total} 位</span>
       </div>
 
       <Card>
@@ -165,9 +165,9 @@ export function RecordsPage() {
             <Pagination
               pagination={pagination}
               unit="位"
-              onChange={(page) => {
+              onChange={(next) => {
                 setExpanded(null);
-                setOffset((page - 1) * PAGE_SIZE);
+                setPage(next);
               }}
             />
           ) : null}

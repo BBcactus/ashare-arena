@@ -5,10 +5,14 @@ from __future__ import annotations
 import pytest
 
 from app.marketdata.infrastructure.eastmoney import _ranking_window
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.pagination import (
+    DEFAULT_PAGE_SIZE,
+    MAX_PAGE_SIZE,
     attach_pagination,
     page_fact,
     paginate,
+    resolve_page_window,
 )
 
 
@@ -168,3 +172,31 @@ def test_page_fact_last_page_still_marks_truncated():
     assert merged["pagination"]["page"] == 3
     assert merged["pagination"]["total_pages"] == 3
     assert merged["truncated"] is True
+
+
+# ------------------------------------------- page/page_size 与 limit/offset 的收敛（item 106）
+
+
+def test_resolve_page_window_canonical_params():
+    """规范参数：页码换 offset，越界/超限按 clamp 收敛。"""
+    assert resolve_page_window(page=1, page_size=50) == (1, 50, 0)
+    assert resolve_page_window(page=3, page_size=20) == (3, 20, 40)
+    assert resolve_page_window(page=0, page_size=999) == (1, MAX_PAGE_SIZE, 0)
+    assert resolve_page_window() == (1, DEFAULT_PAGE_SIZE, 0)
+
+
+def test_resolve_page_window_legacy_params():
+    """历史 limit/offset 原样透传，页码由 offset 反推（保持老调用行为不变）。"""
+    assert resolve_page_window(limit=20, offset=0) == (1, 20, 0)
+    assert resolve_page_window(limit=20, offset=40) == (3, 20, 40)
+    assert resolve_page_window(offset=7) == (1, DEFAULT_PAGE_SIZE, 7)
+    assert resolve_page_window(limit=20) == (1, 20, 0)
+
+
+def test_resolve_page_window_rejects_mixed_params():
+    """两套同时传必须 422：让一套静默胜出，调用方会以为自己传的另一套生效了。"""
+    with pytest.raises(InvalidArgument) as caught:
+        resolve_page_window(page=2, limit=20)
+    assert caught.value.code == "pagination.mixed_params"
+    with pytest.raises(InvalidArgument):
+        resolve_page_window(page_size=20, offset=40)

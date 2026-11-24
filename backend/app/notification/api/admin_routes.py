@@ -37,6 +37,7 @@ from app.shared.events.domain.models import Severity
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.pagination import attach_pagination
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import to_utc
 
@@ -133,7 +134,9 @@ async def list_notifications(
             page=page,
             page_size=page_size,
         )
-    return api_ok(fact)
+    return api_ok(
+        attach_pagination(fact, key="items", page=page, page_size=page_size, total=fact.get("total"))
+    )
 
 
 @router.get("/stats")

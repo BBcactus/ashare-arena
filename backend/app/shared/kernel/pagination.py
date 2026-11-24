@@ -29,6 +29,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from app.shared.kernel.errors import InvalidArgument
+
 MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 50
 
@@ -37,6 +39,37 @@ def clamp(page: int | None, page_size: int | None) -> tuple[int, int]:
     safe_page = max(1, int(page or 1))
     safe_size = int(page_size or DEFAULT_PAGE_SIZE)
     return safe_page, min(max(safe_size, 1), MAX_PAGE_SIZE)
+
+
+def resolve_page_window(
+    *,
+    page: int | None = None,
+    page_size: int | None = None,
+    limit: int | None = None,
+    offset: int | None = None,
+) -> tuple[int, int, int]:
+    """把两套分页入参收敛成 `(page, page_size, offset)`。
+
+    `page` / `page_size` 是规范参数（docs/standards/api-contract.md §2.2）；
+    `limit` / `offset` 只给历史端点做过渡兼容。两套**同时**传直接 `InvalidArgument`：
+    让其中一套静默胜出，调用方会以为自己传的另一套生效了，排查时极难看出来。
+
+    仓储层仍是 `limit` / `offset`（`OFFSET` 语义），所以这里多返回一个 offset：
+    历史调用按 offset 原样透传，规范调用由页码换算。
+    """
+    legacy = limit is not None or offset is not None
+    if legacy and (page is not None or page_size is not None):
+        raise InvalidArgument(
+            "page/page_size 与 limit/offset 不能同时传",
+            code="pagination.mixed_params",
+            detail={"page": page, "page_size": page_size, "limit": limit, "offset": offset},
+        )
+    if legacy:
+        safe_size = min(max(int(limit or DEFAULT_PAGE_SIZE), 1), MAX_PAGE_SIZE)
+        safe_offset = max(0, int(offset or 0))
+        return safe_offset // safe_size + 1, safe_size, safe_offset
+    safe_page, safe_size = clamp(page, page_size)
+    return safe_page, safe_size, (safe_page - 1) * safe_size
 
 
 def page_meta(page: int, page_size: int, total: int) -> dict[str, int]:

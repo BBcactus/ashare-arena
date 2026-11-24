@@ -110,25 +110,26 @@ export function useCancelEntry(contestId: number) {
 }
 
 /** 跨场战绩榜（已结算比赛聚合），排序由后端定：胜率降 → 爆仓率升 → 平均收益降。 */
-export function useAgentRecordLeaderboard(limit = 20, offset = 0) {
+export function useAgentRecordLeaderboard(page = 1, pageSize = 20) {
   return useQuery({
-    queryKey: ["agent-record", "leaderboard", limit, offset],
+    queryKey: ["agent-record", "leaderboard", page, pageSize],
     queryFn: () =>
       apiGet<ToolResult<AgentRecordLeaderboardFact>>("/agent-records", {
-        limit,
-        offset,
+        page,
+        page_size: pageSize,
       }),
     staleTime: 60_000,
   });
 }
 
 /** 单个 agent 的逐场战绩；展开榜单行时才查。 */
-export function useAgentRecords(agentId: number | null, limit = 200) {
+export function useAgentRecords(agentId: number | null, pageSize = 200) {
   return useQuery({
-    queryKey: ["agent-record", "detail", agentId, limit],
+    queryKey: ["agent-record", "detail", agentId, pageSize],
     queryFn: () =>
       apiGet<ToolResult<AgentRecordDetailFact>>(`/agent-records/${agentId}`, {
-        limit,
+        page: 1,
+        page_size: pageSize,
       }),
     enabled: agentId !== null,
     staleTime: 60_000,
