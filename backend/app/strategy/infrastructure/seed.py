@@ -1,4 +1,4 @@
-"""strategy 域预设种子：9 个打法 + 20 个角色（`docs/glossary.md:63` / `docs/risk-control.md` §二）。
+"""strategy 域预设种子：9 个打法 + 23 个角色（20 个交易 + 3 个非交易）（`docs/glossary.md:63` / `docs/risk-control.md` §二）。
 
 两条落地路径共用这份数据：
 - 迁移 `20261128_role_playbook01`（新库一次灌入 4 个基础角色）+ `20261130_preset_roles_16`
@@ -19,6 +19,7 @@ from typing import Any
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.strategy.domain.role_profile import KIND_TRADING, default_profile
 from app.strategy.infrastructure.models import PlaybookRow, RoleRow
 
 #: 9 个预设打法。key 与中文名固定（术语以 glossary 为准），模板其余键可按领域微调。
@@ -653,10 +654,121 @@ PRESET_ROLES: list[dict[str, Any]] = [
         "source": "preset",
         "status": "active",
     },
+    # ---- item 111 / S2：3 个非交易角色（研究 / 风控 / 复盘）。
+    # 它们不参与交易：`tool_gate` 在最外层拒开仓、MCP `tools/list` 不暴露 `order_*`。
+    # mandate 仍按 schema 填最小值（max_trades_per_day=0），是闸门之外的兜底：
+    # 就算有人把 trading_enabled 改回来，mandate 也不允许开新仓。
+    {
+        "name": "研报挖掘",
+        "kind": "research",
+        "mandate": {
+            "max_position_pct": 0.01,
+            "max_gross_pct": 0.01,
+            "max_daily_loss_pct": 0.01,
+            "max_trades_per_day": 0,
+        },
+        "allowed_playbooks": [],
+        "forbidden": ["daban", "jieli", "erjin3", "shouyin", "shouban", "low_absorb", "ma5_pullback"],
+        "style": "从公告/研报/新闻里挖可交易线索，只交报告不下单",
+        "horizon": "5d",
+        "brief": {
+            "persona": "卖方研究出身，习惯先找证据链再给结论；对题材的可持续性比涨幅更敏感。",
+            "buy_logic": "不适用——本角色不交易。挖到线索写成「标的 + 逻辑 + 催化 + 证伪条件」交给人或交易角色。",
+            "sell_logic": "不适用。跟踪中的逻辑被证伪时，在下一次报告里明确标出并降级。",
+            "risk_discipline": "每个结论至少两条独立证据；拿不到数据写 gap，不猜；不引用无法追溯来源的传闻。",
+            "notes": "产出是报告不是仓位；交易角色可读你的 note/事件，所以结论要能被别人直接执行或反驳。",
+        },
+        "tags": ["研究", "研报", "非交易"],
+        "capabilities": ["market.read", "account.read", "strategy.read", "strategy.write"],
+        "trading_enabled": False,
+        "budget": {"max_tokens_per_day": 20000000, "max_runs_per_day": 24},
+        "output_contract": {
+            "deliverable": "research_report",
+            "format": "markdown",
+            "sections": ["结论", "标的", "催化", "证伪条件", "证据", "跟踪项"],
+            "requires_evidence": True,
+        },
+        "source": "preset",
+        "status": "active",
+    },
+    {
+        "name": "风控调研",
+        "kind": "risk",
+        "mandate": {
+            "max_position_pct": 0.01,
+            "max_gross_pct": 0.01,
+            "max_daily_loss_pct": 0.01,
+            "max_trades_per_day": 0,
+        },
+        "allowed_playbooks": [],
+        "forbidden": ["daban", "jieli", "erjin3", "shouyin", "shouban", "low_absorb", "ma5_pullback"],
+        "style": "盯持仓集中度/流动性/事件风险，只出风险备忘录",
+        "horizon": "5d",
+        "brief": {
+            "persona": "风控中台视角，先问「最坏会怎样」，再问「概率多大」；不替交易角色做方向判断。",
+            "buy_logic": "不适用——本角色不交易。对现有持仓与在途委托做压力测试，给出风险点与建议动作。",
+            "sell_logic": "不适用。风险解除了也要在备忘录里写清「为什么解除」，方便复盘。",
+            "risk_discipline": "风险结论必须带触发条件（价格/时间/事件），不写「注意风险」这种无法执行的话。",
+            "notes": "建议动作分「提醒 / 减仓 / 清仓」三档并说明依据；是否执行由 owner 或交易角色决定。",
+        },
+        "tags": ["风控", "研究", "非交易"],
+        "capabilities": ["market.read", "account.read", "strategy.read", "strategy.write"],
+        "trading_enabled": False,
+        "budget": {"max_tokens_per_day": 10000000, "max_runs_per_day": 24},
+        "output_contract": {
+            "deliverable": "risk_memo",
+            "format": "markdown",
+            "sections": ["风险点", "触发条件", "建议动作", "证据", "复核时间"],
+            "requires_evidence": True,
+        },
+        "source": "preset",
+        "status": "active",
+    },
+    {
+        "name": "盘后复盘",
+        "kind": "review",
+        "mandate": {
+            "max_position_pct": 0.01,
+            "max_gross_pct": 0.01,
+            "max_daily_loss_pct": 0.01,
+            "max_trades_per_day": 0,
+        },
+        "allowed_playbooks": [],
+        "forbidden": ["daban", "jieli", "erjin3", "shouyin", "shouban", "low_absorb", "ma5_pullback"],
+        "style": "收盘后对账当日操作与计划，写复盘笔记",
+        "horizon": "1d",
+        "brief": {
+            "persona": "交易日志作者，先对事实（成交/费用/滑点）再谈判断，不美化亏损单。",
+            "buy_logic": "不适用——本角色不交易。逐笔对照计划与执行，标出「计划外操作」与「该做没做」。",
+            "sell_logic": "不适用。卖出复盘看的是纪律（止损是否执行）而不是事后涨跌。",
+            "risk_discipline": "只写当日可核对的事实；归因不足时明确写「无法归因」，不编故事。",
+            "notes": "明日计划要写成可执行的条件（价位/事件/时间），供交易角色次日直接参考。",
+        },
+        "tags": ["复盘", "研究", "非交易"],
+        "capabilities": ["market.read", "account.read", "strategy.read", "strategy.write"],
+        "trading_enabled": False,
+        "budget": {"max_tokens_per_day": 20000000, "max_runs_per_day": 12},
+        "run_profile": {
+            "run_timeout_seconds": 7200,
+            "max_wakes_per_day": 12,
+            "max_run_tokens": None,
+            "checkpoint_required": True,
+            "resume_limit": 1,
+            "model": None,
+        },
+        "output_contract": {
+            "deliverable": "review_note",
+            "format": "markdown",
+            "sections": ["今日操作", "得失", "明日计划", "证据"],
+            "requires_evidence": True,
+        },
+        "source": "preset",
+        "status": "active",
+    },
 ]
 
 
-#: 20 个预设角色「选它时带出的事件订阅」（`docs/event-catalog.md` §常见问题）。
+#: 23 个预设角色「选它时带出的事件订阅」（`docs/event-catalog.md` §常见问题）。
 #:
 #: 只写**这个角色打法真正要看**的 3–6 条，不写 `market.*` 这种全订阅——预设一旦
 #: 全覆盖就等于没有预设，唤醒噪音反而更大。三条口径：
@@ -701,6 +813,16 @@ PRESET_ROLE_SUBSCRIPTIONS: dict[str, list[str]] = {
     "刘格菘": ["market.sector_surge", "market.news_flash", "market.limit_down", "risk.take_profit"],
     "朱少醒": ["market.sector_surge", "market.news_flash", "market.limit_down", "risk.take_profit"],
     "谢治宇": ["market.sector_surge", "market.news_flash", "market.limit_down", "risk.take_profit"],
+    # ---- 3 个非交易角色（item 111 / S2）：研究看公告/异动，风控看跌停/撤单/熔断，复盘看收盘定版
+    "研报挖掘": ["market.news_flash", "market.sector_surge", "market.zt_pool_final"],
+    # P0 事件（日亏熔断 / 越权 / 止损）由平台按安全底线统一附加，预设只订 P1+
+    "风控调研": [
+        "market.limit_down",
+        "market.limit_up",
+        "trading.order_rejected",
+        "risk.take_profit",
+    ],
+    "盘后复盘": ["market.zt_pool_final", "market.limit_up", "trading.order_filled", "trading.order_rejected"],
 }
 
 #: 9 个预设打法的补充订阅，**比角色更细一层**：角色表达性格与仓位，打法只补「这套
@@ -730,8 +852,14 @@ def playbook_preset_subscriptions(key: str) -> list[str]:
 
 
 def _role_row(role: dict[str, Any]) -> dict[str, Any]:
-    """种子行 = 角色定义 + 它的预设订阅（订阅单独成表，审阅时一屏能看完 20 个角色）。"""
-    row = dict(role)
+    """种子行 = kind 默认档案 + 角色定义 + 它的预设订阅。
+
+    档案先铺默认值、再用角色自己的键覆盖：20 个交易预设不写这些字段也能拿到
+    `kind=trading / trading_enabled=true / capabilities=["*"]`，新增非交易预设只在
+    角色定义里写自己关心的差异（见 `app/strategy/domain/role_profile.py`）。
+    """
+    kind = role.get("kind") or KIND_TRADING
+    row: dict[str, Any] = {**default_profile(kind), **role}
     row["preset_subscriptions"] = role_preset_subscriptions(role["name"])
     return row
 
@@ -771,5 +899,3 @@ __all__ = [
     "seed_presets",
 ]
 
-
-__all__ = ["PRESET_PLAYBOOKS", "PRESET_ROLES", "seed_presets"]

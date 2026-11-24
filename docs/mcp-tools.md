@@ -206,7 +206,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 参数边界：
 - `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。
-- `wake_done.outcome`：`acted`（做了事）/`noop`（没动）/`blocked`（被拒）。
+- `wake_done.outcome`：`acted`（做了事）/`noop`（没动）/`blocked`（被拒）/`partial`（跑到本角色档位上限被中止，断点已存；listener 自动续跑最多 1 次）。
 - `subscribe_update.on`：只能写已注册事件类型或 `域.*` 通配（`market.*` / `schedule.*` …），不能为空数组；**通配会订阅该域全部事件，是唤醒过多的常见原因**，优先列具体类型。
 - `subscribe_update.priority`：0/1/2；`budget.max_wakes_per_day` / `max_tokens_per_day` 为正整数，`quiet_hours` 是 `[start, end]` 且 0–23，`coalesce_ms >= 0`。整条替换请用用户端 `PUT /api/v1/my/agents/{id}/subscription`。
 

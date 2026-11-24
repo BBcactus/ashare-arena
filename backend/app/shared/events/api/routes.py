@@ -25,6 +25,7 @@ from app.identity.application.presence import (
     note_claim_listener,
 )
 from app.identity.domain.models import AgentStatus
+from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.wake import (
@@ -43,7 +44,7 @@ from app.shared.events.domain.budget import (
 )
 from app.shared.events.domain.models import NewEvent, WakeOutcome
 from app.shared.events.domain.ports import EventStorePort
-from app.shared.events.domain.timeouts import TimeoutPolicy
+from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.events.domain.usage import TokenUsage
 from app.shared.events.infrastructure.directory import SqlAccountAudience
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -53,6 +54,7 @@ from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import jsonable
 from app.shared.kernel.time import now_utc
+from app.strategy.domain.role_profile import resolve_run_profile
 
 logger = logging.getLogger(__name__)
 
@@ -375,6 +377,49 @@ async def _announce_budget_blocked(
             logger.warning("budget.exceeded 未在事件目录登记，跳过知会")
 
 
+#: 没有角色 / 角色没配时的单 run 墙钟上限：与 listener 的历史默认一致。
+#: **不能**回落到平台的 `agent_wake` 分档（6h）——那是 reaper 的兜底上限，
+#: 拿来当下发值会把交易 agent 的 900s 顺带放宽（item 111 / S3 的硬要求）。
+FALLBACK_RUN_TIMEOUT_SECONDS = 900
+#: 平台侧对「超时续跑」的硬封顶：角色只能更严，不能更松（listener 也各有一份同值封顶）
+MAX_TIMEOUT_RESUMES = 1
+
+
+def run_limits(profile: dict[str, Any] | None, *, cap_seconds: int) -> dict[str, Any]:
+    """角色的 `run_profile` → claim 回执里的执行档位（item 111 / S3）。
+
+    档位从角色流到 listener 的唯一入口就是这里：`role.run_profile` 是配置事实，
+    默认值由 strategy 域的 `resolve_run_profile` 补（与角色编辑校验同一份口径），
+    这里只做两件事——给没有角色的 agent 回落交易档、按平台分档夹上限。
+
+    为什么夹上限：listener 若按 8 小时跑，平台 6 小时就会把 run 判 timeout 并
+    按退避重投同一条唤醒，续跑与重投撞在一起；下发值必须 ≤ reaper 的分档上限。
+    """
+    raw = (profile or {}).get("run_profile")
+    kind = str((profile or {}).get("kind") or "trading")
+    try:
+        resolved = resolve_run_profile(raw if isinstance(raw, dict) else {}, kind)
+    except InvalidArgument:
+        # 库里存着非法档位（手工改库 / 老版本写进去的脏值）时**不能连坐认领**：
+        # 抛出去会让这个 agent 永远领不到唤醒。回落交易档并留 warning 让人来修。
+        logger.warning("角色 %s 的 run_profile 非法，按交易档下发：%s", kind, raw)
+        resolved = resolve_run_profile({}, "trading")
+    timeout = int(resolved.get("run_timeout_seconds") or FALLBACK_RUN_TIMEOUT_SECONDS)
+    clamped = max(1, min(timeout, cap_seconds))
+    if clamped != timeout:
+        logger.warning(
+            "角色档位 run_timeout=%ss 超过平台 agent_wake 分档 %ss，按平台上限下发",
+            timeout,
+            cap_seconds,
+        )
+    resume_limit = int(resolved.get("resume_limit") or 0)
+    return {
+        "run_timeout_seconds": clamped,
+        "resume_limit": max(0, min(resume_limit, MAX_TIMEOUT_RESUMES)),
+        "checkpoint_required": bool(resolved.get("checkpoint_required")),
+    }
+
+
 @router.post("/wakes/claim")
 async def claim_wakes(
     request: Request,
@@ -386,15 +431,29 @@ async def claim_wakes(
 
     agent 被用户暂停时返回空页（不认领），事件留在队列里等恢复；listener 看到
     `paused=true` 只打一行日志，不当成错误重试。
+
+    回执除事件载荷外还带**这一轮的执行档位**（`run_timeout_seconds` /
+    `resume_limit` / `checkpoint_required`，来自该 agent 角色的 `run_profile`）：
+    listener 是执行端，档位由平台下发，改角色不用重装本机（item 111 / S3）。
     """
     agent_id = _agent_scope(request, identity, agent_id)
     if not _awake(identity):
         return api_ok({"items": [], "count": 0, "paused": True})
     limits = BudgetLimits.from_settings(settings)
+    policy = TimeoutPolicy.from_config(
+        settings.task_timeout_tiers, settings.task_timeout_default_seconds
+    )
+    cap_seconds = policy.cap_for(TaskKind.AGENT_WAKE)
     async with session_scope() as session:
         store = SqlEventStore(session)
+        catalog = SqlRoleCatalog(session)
         claimer = ClaimWakes(store, limits=limits)
         claimed = await claimer.execute(limit=limit, agent_id=agent_id)
+        # 每个 agent 只查一次角色档案（一次认领里常见的是同一个 agent 的多条唤醒）
+        profiles: dict[int, dict[str, Any] | None] = {}
+        for wake, _run in claimed:
+            if wake.agent_id not in profiles:
+                profiles[wake.agent_id] = await catalog.run_profile_of_agent(wake.agent_id)
         if claimed:
             # 谁认领的必须可查：曾在无 wake 目录的情况下出现 dead，排查无从下手
             logger.info(
@@ -450,8 +509,10 @@ async def claim_wakes(
     items: list[dict[str, Any]] = []
     for wake, run in claimed:
         event = events.get(wake.event_id)
+        # 这一轮的执行档位（角色 run_profile 下发，item 111 / S3）：一次认领只查一次角色
         items.append(
             {
+                **run_limits(profiles.get(wake.agent_id), cap_seconds=cap_seconds),
                 "wake_id": wake.id,
                 "event_id": wake.event_id,
                 "agent_id": wake.agent_id,

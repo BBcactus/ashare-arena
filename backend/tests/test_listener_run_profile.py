@@ -1,0 +1,370 @@
+"""item 111 / S3：深度运行档位——超时由平台下发、超时续跑最多 1 次、cancel 优先。
+
+三条不变式：
+
+1. 超时由**平台按角色**下发，执行端不自己拍：研究档 1200s 不被 900s 腰斩，
+   交易档 900s 也不会被研究档位顺带放宽（老服务端不回字段时回落 `--run-timeout`）。
+2. 超时记 `partial`（不是 blocked）+ 断点，**最多续 1 次**；没有 CLI 会话号不续
+   （等于从头再来，不算续跑）。
+3. 用户 cancel 优先：已取消的轮次不再续跑，断点也不留。
+
+不连库：`run_cli_streaming` 与 `_context` 都换成本地假实现，只验 listener 的调度逻辑。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from app.agent.listener import daemon as daemon_mod
+from app.agent.listener.daemon import Listener, ListenerConfig, claim_tier
+from app.agent.listener.prompt import WakeContext
+from app.agent.listener.runner import RunResult
+from app.agent.listener.usage import TokenUsage
+
+
+class FakeClient:
+    """只实现 `_run_session` 用到的几个方法（其余调用都保持无副作用）。"""
+
+    def __init__(self) -> None:
+        self.done_outcome = ""
+        self.done_summary = ""
+        self.done_token_used = 0
+        self.session_id = ""
+        self.session_writes: list[str] = []
+
+    async def turn_state(self, batch_id: str) -> dict[str, bool]:
+        return {"cancelled": False, "finished": False}
+
+    async def start_message(self, content: str) -> None:
+        return None
+
+    async def say(self, content: str) -> None:
+        return None
+
+    async def chunk(self, message_id: Any, delta: str) -> None:
+        return None
+
+    async def finish_message(self, message_id: Any) -> None:
+        return None
+
+    async def cli_session(self, cli: str) -> str:
+        return self.session_id
+
+    async def set_cli_session(self, cli: str, session_id: str) -> None:
+        self.session_id = session_id
+        self.session_writes.append(session_id)
+
+    async def done(
+        self,
+        *,
+        session_id: str,
+        outcome: str,
+        summary: str,
+        next_at: str | None = None,
+        token_used: int = 0,
+        usage: dict | None = None,
+    ) -> None:
+        self.done_outcome = outcome
+        self.done_summary = summary
+        self.done_token_used = token_used
+
+
+def _ctx(**kwargs) -> WakeContext:
+    base = {
+        "agent_id": 7,
+        "agent_name": "阿武",
+        "session_id": "wake:120",
+        "origin": "market:limit_up",
+        "access": "held",
+        "event_type": "market.limit_up",
+        "event_payload": {},
+        "mandate": {},
+        "now_text": "2026-11-24 10:30:00",
+    }
+    base.update(kwargs)
+    return WakeContext(**base)
+
+
+def _timed_out(session_id: str = "cli-s1", **kwargs: Any) -> RunResult:
+    return RunResult(
+        exit_code=-9,
+        stdout="前 20 分钟的分析",
+        stderr="",
+        duration_s=1200.0,
+        timed_out=True,
+        session_id=session_id,
+        **kwargs,
+    )
+
+
+def _listener(tmp_path: Path, client: FakeClient | None = None) -> Listener:
+    listener = Listener(ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path))
+    listener.client = client or FakeClient()
+    return listener
+
+
+def _run_dir(tmp_path: Path, session_id: str) -> Path:
+    return tmp_path / "agent-7" / "runs" / session_id.replace(":", "-")
+
+
+async def _patch_context(monkeypatch: Any, listener: Listener) -> None:
+    async def fake_context(item: dict[str, Any]):
+        return (_ctx(), {"thesis": ""}, [], [])
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+
+def test_claim_tier_comes_from_platform_and_falls_back() -> None:
+    assert daemon_mod.MAX_TIMEOUT_RESUMES == 1
+    # 研究档：20 分钟任务不该被 900s 腰斩
+    assert claim_tier({"run_timeout_seconds": 1200, "resume_limit": 1}, 900) == (
+        1200.0,
+        1,
+        False,
+    )
+    # 老服务端 / 没角色：回落 listener 自己的 --run-timeout，且不续跑
+    assert claim_tier({}, 900) == (900.0, 0, False)
+    # 脏值回落而不是炸掉
+    assert claim_tier({"run_timeout_seconds": "abc"}, 900) == (900.0, 0, False)
+    assert claim_tier({"run_timeout_seconds": -5}, 900) == (900.0, 0, False)
+    # 续跑次数由平台夹死：多给的按 1 次算
+    assert claim_tier({"resume_limit": 99}, 900)[1] == 1
+    assert claim_tier({"resume_limit": -1}, 900)[1] == 0
+
+
+async def test_run_session_uses_claim_timeout_for_research(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """研究档 1200s 原样传进 CLI（能跑满 20 分钟不被腰斩）。"""
+    seen: list[float] = []
+
+    async def fake_run(preset, prompt, *, timeout=0, **kwargs):
+        seen.append(timeout)
+        return RunResult(exit_code=0, stdout="研究结论", stderr="", duration_s=timeout - 1)
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_context(monkeypatch, listener)
+
+    await listener._run_session(
+        {
+            "session_id": "wake:120",
+            "agent_id": 7,
+            "event_payload": {},
+            "run_timeout_seconds": 1200,
+            "resume_limit": 1,
+        }
+    )
+
+    assert seen == [1200]
+    assert listener.client.done_outcome == "acted"
+
+
+async def test_run_session_keeps_900s_for_trading(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """交易档：没下发档位 / 下发 900 时，执行端仍是 900，不被研究档位带跑。"""
+    seen: list[float] = []
+
+    async def fake_run(preset, prompt, *, timeout=0, **kwargs):
+        seen.append(timeout)
+        return RunResult(exit_code=0, stdout="盯盘", stderr="", duration_s=1.0)
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_context(monkeypatch, listener)
+
+    await listener._run_session(
+        {
+            "session_id": "wake:121",
+            "agent_id": 7,
+            "event_payload": {},
+            "run_timeout_seconds": 900,
+            "resume_limit": 0,
+        }
+    )
+    await listener._run_session(
+        {"session_id": "wake:122", "agent_id": 7, "event_payload": {}}
+    )
+
+    assert seen == [900, 900]
+
+
+async def test_run_session_timeout_then_resume_finishes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """超时 → 带会话号续 1 次 → 第二次跑完：结局 acted，摘要里留下「续跑过」。"""
+    calls: list[str | None] = []
+
+    async def fake_run(preset, prompt, *, timeout=0, command=None, **kwargs):
+        resumed = bool(command) and "--resume" in command
+        calls.append(command[command.index("--resume") + 1] if resumed else None)
+        if len(calls) == 1:
+            return _timed_out()
+        return RunResult(
+            exit_code=0, stdout="续跑完成", stderr="", duration_s=30.0, session_id="cli-s1"
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_context(monkeypatch, listener)
+
+    await listener._run_session(
+        {
+            "session_id": "wake:123",
+            "agent_id": 7,
+            "event_payload": {},
+            "run_timeout_seconds": 1200,
+            "resume_limit": 1,
+        }
+    )
+
+    # 第一轮全量 prompt，第二轮带 --resume 接着跑
+    assert calls == [None, "cli-s1"]
+    assert listener.client.done_outcome == "acted"
+    assert "续跑 1 次" in listener.client.done_summary
+    # 跑完了就不该再留断点（下一次是新的一轮，不是「接着跑」）
+    assert daemon_mod.read_checkpoint(_run_dir(tmp_path, "wake:123")) == {}
+
+
+async def test_run_session_timeout_resumes_at_most_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """两轮都超时：平台给 5 次也只续 1 次（2 次调用），结局 partial + 断点在盘上。"""
+    calls: list[int] = []
+
+    async def fake_run(preset, prompt, *, timeout=0, **kwargs):
+        calls.append(1)
+        return _timed_out()
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_context(monkeypatch, listener)
+
+    await listener._run_session(
+        {
+            "session_id": "wake:124",
+            "agent_id": 7,
+            "event_payload": {},
+            "run_timeout_seconds": 1200,
+            "resume_limit": 5,
+        }
+    )
+
+    assert len(calls) == 2
+    assert listener.client.done_outcome == "partial"
+    assert "超时" in listener.client.done_summary
+    checkpoint = daemon_mod.read_checkpoint(_run_dir(tmp_path, "wake:124"))
+    assert checkpoint["resumes"] == 1
+    assert checkpoint["session_id"] == "cli-s1"
+
+    # 同一 session 再被重投一次（at-least-once）：断点里记着已续 1 次 → 一次都不再续
+    calls.clear()
+    await listener._run_session(
+        {
+            "session_id": "wake:124",
+            "agent_id": 7,
+            "event_payload": {},
+            "run_timeout_seconds": 1200,
+            "resume_limit": 5,
+        }
+    )
+    assert len(calls) == 1
+
+
+async def test_run_session_cancel_wins_over_resume(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """cancel 即时生效：已取消的轮次不续跑，也不留断点。"""
+    calls: list[int] = []
+
+    async def fake_run(preset, prompt, *, timeout=0, **kwargs):
+        calls.append(1)
+        return _timed_out(cancelled=True)
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_context(monkeypatch, listener)
+
+    await listener._run_session(
+        {
+            "session_id": "wake:125",
+            "agent_id": 7,
+            "event_payload": {},
+            "run_timeout_seconds": 1200,
+            "resume_limit": 1,
+        }
+    )
+
+    assert calls == [1]
+    assert listener.client.done_outcome == "blocked"
+    assert daemon_mod.read_checkpoint(_run_dir(tmp_path, "wake:125")) == {}
+
+
+async def test_heartbeat_reports_live_tokens(tmp_path: Path, monkeypatch) -> None:
+    """心跳带上当前 run 的累计 token，且只增不减。"""
+    usages = [
+        TokenUsage(input=120, output=30, measured=True, source="claude-result"),
+        TokenUsage(input=900, output=80, measured=True, source="claude-result"),
+    ]
+
+    async def fake_run(preset, prompt, *, on_usage=None, **kwargs):
+        for usage in usages:
+            await on_usage(usage)
+        return RunResult(exit_code=0, stdout="ok", stderr="", duration_s=1.0)
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_context(monkeypatch, listener)
+
+    listener._active_runs[55] = 0.0
+    try:
+        await listener._run_session(
+            {"session_id": "wake:126", "agent_id": 7, "run_id": 55, "event_payload": {}}
+        )
+        # 心跳报的是「在跑的 run + 它的进度 token」（run_id 由 _drain 在收尾时摘掉）
+        assert listener._heartbeat_args() == ([55], {55: 980})
+    finally:
+        listener._active_runs.pop(55, None)
+        listener._active_tokens.pop(55, None)
+
+
+async def test_chat_timeout_is_still_blocked_and_never_resumes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """对话轮不进这套语义：240s 超时就是失败（owner 在等回话），不续跑、不留断点。"""
+    calls: list[str | None] = []
+
+    async def fake_run(preset, prompt, *, timeout=0, command=None, **kwargs):
+        calls.append(command)
+        return RunResult(
+            exit_code=-9,
+            stdout="",
+            stderr="",
+            duration_s=timeout,
+            timed_out=True,
+            session_id="cli-s1",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+
+    async def chat_context(item: dict[str, Any]):
+        return (_ctx(origin="human:directive", access="full"), {}, [], [])
+
+    monkeypatch.setattr(listener, "_context", chat_context)
+
+    await listener._run_session(
+        {
+            "session_id": "wake:130",
+            "agent_id": 7,
+            "event_payload": {},
+            "run_timeout_seconds": 3600,  # 研究角色也会被对话超时压回 240s
+            "resume_limit": 1,
+        }
+    )
+
+    assert len(calls) == 1  # 没有续跑
+    assert listener.client.done_outcome == "blocked"  # 不是 partial
+    assert daemon_mod.read_checkpoint(_run_dir(tmp_path, "wake:130")) == {}

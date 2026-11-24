@@ -21,6 +21,16 @@ from typing import Any
 from app.identity.domain.models import Mandate
 from app.shared.events.domain.catalog import EVENT_SEVERITY, is_registered
 from app.shared.kernel.errors import InvalidArgument
+from app.strategy.domain.role_profile import (
+    CAP_ALL,
+    KIND_TRADING,
+    resolve_budget,
+    resolve_capabilities,
+    resolve_output_contract,
+    resolve_run_profile,
+    resolve_trading_enabled,
+    validate_kind,
+)
 
 #: 预设打法 key（`docs/glossary.md:63`）。agent 生成的自定义打法用 `custom_*` / `agent_*`。
 PRESET_PLAYBOOK_KEYS: tuple[str, ...] = (
@@ -528,6 +538,20 @@ class Role:
     tags: list[str] = field(default_factory=list)  # 展示用分类标签：游资/基金经理/短线…
     #: 绑定这个角色时**带出**的预设事件订阅（只是默认值：用户/agent 之后可随意增删）。
     preset_subscriptions: list[str] = field(default_factory=list)
+    #: 角色类型（item 111 / S2，见 `docs/role-kinds.md`）：trading/research/risk/review。
+    #: 存量 20 个预设回填成 trading，行为不变。
+    kind: str = KIND_TRADING
+    #: 这个角色能用哪些能力（`market.read` / `trading.write` …，`*` = 全量）。
+    #: MCP tools/list 与 REST 下单闸门都读它——**权限在数据里，不在 prompt 里**。
+    capabilities: list[str] = field(default_factory=lambda: [CAP_ALL])
+    #: 是否允许开仓。非交易角色恒 false（`resolve_trading_enabled` 拦自相矛盾的行）。
+    trading_enabled: bool = True
+    #: 日预算（token/次数/成本），None = 不限；S3 运行档案读它。
+    budget: dict[str, Any] = field(default_factory=dict)
+    #: 怎么跑：单轮超时 / 每日唤醒上限 / 单轮 token 上限 / 检查点 / 续跑 / 模型覆盖。
+    run_profile: dict[str, Any] = field(default_factory=dict)
+    #: 交付什么：deliverable / format / sections / requires_evidence。
+    output_contract: dict[str, Any] = field(default_factory=dict)
     source: str = "user"
     agent_id: int | None = None  # source=agent 时记创建者 agent，仅作来源标记
     #: 归属用户：角色是用户私有资源，同一用户名下所有 agent 都可选用。
@@ -553,6 +577,12 @@ class Role:
             "brief": self.brief,
             "tags": self.tags,
             "preset_subscriptions": self.preset_subscriptions,
+            "kind": self.kind,
+            "capabilities": self.capabilities,
+            "trading_enabled": self.trading_enabled,
+            "budget": self.budget,
+            "run_profile": self.run_profile,
+            "output_contract": self.output_contract,
             "source": self.source,
             "agent_id": self.agent_id,
             "user_id": self.user_id,
@@ -575,6 +605,12 @@ def build_role(
     brief: Any = None,
     tags: Any = None,
     preset_subscriptions: Any = None,
+    kind: Any = None,
+    capabilities: Any = None,
+    trading_enabled: Any = None,
+    budget: Any = None,
+    run_profile: Any = None,
+    output_contract: Any = None,
     source: Any = "user",
     agent_id: int | None = None,
     user_id: int | None = None,
@@ -596,6 +632,7 @@ def build_role(
     checked_status = validate_status(status, code="strategy.role.invalid_status")
     playbooks, warnings = check_allowed_playbooks(allowed_playbooks)
     checked_tags, tag_warnings = validate_tags(tags)
+    checked_kind = validate_kind(kind)
     return (
         Role(
             name=checked_name,
@@ -607,6 +644,12 @@ def build_role(
             brief=validate_brief(brief),
             tags=checked_tags,
             preset_subscriptions=validate_preset_subscriptions(preset_subscriptions),
+            kind=checked_kind,
+            capabilities=resolve_capabilities(capabilities, checked_kind),
+            trading_enabled=resolve_trading_enabled(checked_kind, trading_enabled),
+            budget=resolve_budget(budget, checked_kind),
+            run_profile=resolve_run_profile(run_profile, checked_kind),
+            output_contract=resolve_output_contract(output_contract, checked_kind),
             source=checked_source,
             agent_id=agent_id if checked_source == "agent" else None,
             user_id=user_id,

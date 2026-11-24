@@ -54,6 +54,8 @@ def sqlite_session(tmp_path):
                 "token_cache_read BIGINT NOT NULL DEFAULT 0, "
                 "token_cache_write BIGINT NOT NULL DEFAULT 0, "
                 "token_billed BIGINT NOT NULL DEFAULT 0, "
+                # 进度列（item 111 / S3）：心跳写、`_run()` 会读
+                "token_live BIGINT NOT NULL DEFAULT 0, "
                 "usage_source TEXT NOT NULL DEFAULT '', room_id BIGINT, "
                 "origin TEXT NOT NULL DEFAULT '', access TEXT NOT NULL DEFAULT 'held', "
                 "started_at TIMESTAMP, last_heartbeat_at TIMESTAMP, ended_at TIMESTAMP)"

@@ -31,6 +31,8 @@ _PLATFORM_PREFIXES = (
     "risk.auto_level.",
     "risk.frozen",
     "risk.held_",
+    # item 111 / S2：角色没开交易（非交易角色想开仓）——平台不授权
+    "role.",
 )
 
 

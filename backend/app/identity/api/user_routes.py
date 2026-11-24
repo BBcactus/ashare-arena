@@ -156,6 +156,8 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
     body 可选（老版 listener 只发 endpoint），读不出来就当没带。
     `active_runs` 是本机正在跑的 `run_record.id` 列表：平台据此给这些 run 打
     `last_heartbeat_at`，reaper 用「心跳是否过期」判活（`docs/agent-bridge.md` §5）。
+    `run_tokens` 是 `{run_id: 本轮累计 token}`（item 111 / S3）：落 `token_live`，
+    让一轮跑 20 分钟的研究在收尾前也能看到进度；老 listener 不带它，行为不变。
     """
     body: dict = {}
     with contextlib.suppress(Exception):
@@ -163,11 +165,12 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
         body = parsed if isinstance(parsed, dict) else {}
     caps = body.get("capabilities")
     run_ids = _run_ids(body.get("active_runs"))
+    tokens = _run_tokens(body.get("run_tokens"), run_ids)
     now = now_utc()
     # 心跳与 run 存活写入必须同一事务：拆开会有一半成功一半失败的窗口。
     async with session_scope() as session:
         touched = await SqlRunHeartbeat(session).touch_runs(
-            agent_id=identity.agent.id, run_ids=run_ids, now=now
+            agent_id=identity.agent.id, run_ids=run_ids, now=now, tokens=tokens
         )
         payload = await heartbeat(
             SqlIdentityRepository(session),
@@ -192,6 +195,32 @@ def _run_ids(value: object) -> list[int]:
         except (TypeError, ValueError):
             continue
     return run_ids
+
+
+def _run_tokens(value: object, run_ids: list[int]) -> dict[int, int]:
+    """解析 `run_tokens`（`{run_id: 累计 token}`，item 111 / S3）。
+
+    **只认本次 `active_runs` 里的 run**：心跳不该给一个没报活的 run 写进度，
+    否则客户端时间漂移会污染别的会话的数字。负数与非整数一律丢掉（宁可少报）。
+    """
+    if not isinstance(value, dict) or not run_ids:
+        return {}
+    allowed = set(run_ids)
+    tokens: dict[int, int] = {}
+    for raw_id, raw_tokens in value.items():
+        try:
+            run_id = int(str(raw_id).strip())
+        except (TypeError, ValueError):
+            continue
+        if run_id not in allowed or isinstance(raw_tokens, bool):
+            continue
+        try:
+            count = int(raw_tokens)
+        except (TypeError, ValueError):
+            continue
+        if count > 0:
+            tokens[run_id] = count
+    return tokens
 
 
 @router.get("/my/agents")

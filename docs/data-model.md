@@ -659,7 +659,7 @@ id                    bigint PK
 agent_id              bigint
 session_id            text
 state                 text        -- running/ok/failed/timeout
-outcome               text        -- acted/noop/blocked（由 wake.done 写）
+outcome               text        -- acted/noop/blocked/partial（由 wake.done 写；partial=跑到角色档位上限被中止，断点已存）
 token_used            int         -- 计入预算的量：实测总量，或未计量时的估算值
 token_measured        boolean     -- 本轮用量是不是真测到的（false = CLI 没报）
 token_input           bigint      -- 以下是 CLI 原始计数，未计量时全 0
@@ -667,6 +667,7 @@ token_output          bigint
 token_cache_read      bigint
 token_cache_write     bigint
 token_billed          bigint      -- = token_used，预算求和只读这一列
+token_live            bigint      -- 心跳上报的进行中累计（进度展示，不参与预算；item 111/S3）
 usage_source          text        -- claude-result / claude-stream / codex-turn / cutoff:* / unmeasured / legacy
 room_id               bigint NULL -- 群聊唤醒所属房间（私聊与平台事件为 null）
 started_at / ended_at
@@ -1477,7 +1478,7 @@ INDEX ix_playbook_user (user_id)
 ### role（授权对象模板，供用户选 / 自定义）
 ```
 id                bigserial PK
-name              text NOT NULL   -- 预设 20 个（4 基础 + 11 游资 + 5 基金经理风格），name 唯一
+name              text NOT NULL   -- 预设 23 个（20 交易：4 基础 + 11 游资 + 5 基金经理；3 非交易：研报挖掘/风控调研/盘后复盘），name 唯一
 mandate           jsonb NOT NULL  -- max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day
 allowed_playbooks jsonb NOT NULL  -- playbook key 数组，空数组=不限；未知 key 只 warning 不拒
 forbidden         jsonb NOT NULL DEFAULT '[]'  -- ["ST","次新"] 之类
@@ -1491,6 +1492,12 @@ user_id           bigint NULL     -- 创建者用户；改删权限看它（NULL
 visibility        text NOT NULL DEFAULT 'private'  -- private 只有创建者可见 / public 他人只读可选
 status            text NOT NULL DEFAULT 'active'  -- active 启用 / draft 草稿
 shared            boolean NOT NULL DEFAULT false  -- 兼容列，与 visibility 同步（public ⇔ true）
+kind              text NOT NULL DEFAULT 'trading'  -- trading / research / risk / review（见 role-kinds.md）
+capabilities      jsonb NOT NULL DEFAULT '["*"]'  -- 能力词表；"*"=全量；交易角色默认 ["*"]，非交易默认读+策略写
+trading_enabled   boolean NOT NULL DEFAULT true   -- 交易开关，与 capabilities 的 trading.write 是「与」关系
+budget            jsonb NOT NULL DEFAULT '{}'     -- 角色级预算档案（交易角色留空，沿用 agent/room 三级硬闸）
+run_profile       jsonb NOT NULL DEFAULT '{}'     -- 运行档案：run_timeout_seconds/max_wakes_per_day/max_run_tokens/checkpoint_required/resume_limit/model（S3 执行）
+output_contract   jsonb NOT NULL DEFAULT '{}'     -- 产出契约：deliverable/format/sections/requires_evidence
 created_at / updated_at timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_role_name (name)
 INDEX ix_role_status_source (status, source)

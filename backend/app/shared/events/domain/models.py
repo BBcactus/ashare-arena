@@ -51,11 +51,18 @@ class RunState(StrEnum):
 
 
 class WakeOutcome(StrEnum):
-    """`wake.done` 的产出：真的主动 / 空转 / 被阻塞。"""
+    """`wake.done` 的产出：真的主动 / 空转 / 被阻塞 / 跑到半途（超时）。
+
+    `partial` 是 item 111 / S3 新增：深度研究一轮跑不完是**正常结果**，不能报
+    `blocked`（那是「被挡下，没干活」，会污染失败率与排查口径）。listener 在
+    CLI 墙钟超时后带 checkpoint 报它；平台照常关账，续跑由 listener 自己发起
+    （最多 1 次），账目上表现为同一 wake 的多条 run。
+    """
 
     ACTED = "acted"
     NOOP = "noop"
     BLOCKED = "blocked"
+    PARTIAL = "partial"
 
 
 class AccessLevel(StrEnum):
@@ -164,6 +171,8 @@ class RunRecord:
     token_cache_write: int = 0
     #: 计入预算的分子（计量值，或未计量时按每次估算记账；见 domain/budget.py）
     token_billed: int = 0
+    #: 心跳自报的进行中累计 token（进度展示；收尾后以 token_* 为准，不参与预算）
+    token_live: int = 0
     usage_source: str = ""
     #: 群聊轮次的房间号（从 `human.directive` 载荷带下来，单 room 日限额靠它汇总）
     room_id: int | None = None

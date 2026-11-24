@@ -78,6 +78,30 @@ class RoleRow(Base):
     preset_subscriptions: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )  # 绑定此角色时带出的预设事件订阅（只是默认值，用户/agent 之后可增删）
+    #: 角色类型（item 111 / S2）：trading / research / risk / review。存量行由
+    #: 迁移的 server_default 回填成 trading，行为不变。
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'trading'"))
+    #: 能力清单：market.read / account.read / trading.write / strategy.read /
+    #: strategy.write，`["*"]` = 全量。MCP tools/list 与下单闸门都读这一列。
+    capabilities: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[\"*\"]'::jsonb")
+    )
+    #: 是否允许开仓；非 trading 类角色恒 false（应用层校验，迁移只回填不动逻辑）。
+    trading_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    #: 日预算（token/次数/成本），{} = 不限额；S3 运行档案读它。
+    budget: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: 怎么跑：单轮超时 / 每日唤醒上限 / 检查点 / 续跑 / 模型覆盖。
+    run_profile: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: 交付契约：deliverable / format / sections / requires_evidence。
+    output_contract: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
     agent_id: Mapped[int | None] = mapped_column(ID)  # 创建者 agent（来源标记，不再决定归属）
     user_id: Mapped[int | None] = mapped_column(ID)  # 归属用户：同一用户名下 agent 都可选用

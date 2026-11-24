@@ -43,11 +43,16 @@ run = _load_run_module()
 
 windows_only = pytest.mark.skipif(os.name != "nt", reason="CTRL_BREAK 是 Windows 语义")
 
+# `CREATE_NEW_PROCESS_GROUP` 只有 Windows 有，Linux CI 直接取会 AttributeError。
+# 与 `run.py` 的 `_NEW_GROUP` 同一写法：拿不到就当 0（无标志），让不依赖
+# CTRL_BREAK 的用例在 POSIX 上也能真跑。
+_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
 
 def _spawn(code: str) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, "-c", code],
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        creationflags=_NEW_PROCESS_GROUP,
     )
 
 
@@ -94,7 +99,7 @@ def test_stop_worker_shuts_uvicorn_down_gracefully(tmp_path: Path) -> None:
         cwd=tmp_path,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        creationflags=_NEW_PROCESS_GROUP,
     )
     try:
         _wait_listening(port)

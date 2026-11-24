@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -237,6 +237,25 @@ class PlaybookRef:
     name: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class RoleGate:
+    """角色的权限闸门（strategy `role` 表的只读投影）。
+
+    identity 用它回答「这个 agent 的角色能不能开仓 / 能用哪些工具」，不 import
+    strategy 的领域模型：字段口径见 `docs/role-kinds.md`，两边靠这张表对齐。
+    """
+
+    name: str
+    kind: str
+    trading_enabled: bool
+    #: `market.read` / `trading.write` …；`*` = 全量。不在这里解释语义——判定在
+    #: `app/strategy/domain/role_profile.py` 与 `app/agent/domain/tool_capabilities.py`。
+    capabilities: tuple[str, ...]
+    budget: dict[str, Any] = field(default_factory=dict)
+    run_profile: dict[str, Any] = field(default_factory=dict)
+    output_contract: dict[str, Any] = field(default_factory=dict)
+
+
 class RoleCatalogPort(Protocol):
     """读 strategy 域的角色与打法目录，只读。
 
@@ -246,6 +265,14 @@ class RoleCatalogPort(Protocol):
 
     async def role_mandate(self, name: str) -> dict[str, Any] | None:
         """角色不存在返回 `None`；存在则返回它的 mandate 原始 dict（可能缺字段）。"""
+        ...
+
+    async def role_gate(self, name: str) -> RoleGate | None:
+        """角色不存在返回 `None`（调用方按「没有闸门」处理，保持存量行为）。
+
+        存在则返回 kind/trading_enabled/capabilities + 三份档案原始 dict；
+        **不在 adapter 里补默认值**：默认值属于 strategy 域的 role_profile。
+        """
         ...
 
     async def playbook_exists(self, playbook_id: int) -> bool: ...

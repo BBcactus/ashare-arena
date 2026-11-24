@@ -27,6 +27,7 @@ from app.strategy.domain.models import (
     validate_source,
     validate_status,
 )
+from app.strategy.domain.role_profile import validate_kind
 
 EVIDENCE = "strategy.role（docs/agent-cycle-and-arena.md §二 / docs/risk-control.md §二）"
 
@@ -185,6 +186,12 @@ class CreateRole:
         brief: Any = None,
         tags: Any = None,
         preset_subscriptions: Any = None,
+        kind: Any = None,
+        capabilities: Any = None,
+        trading_enabled: Any = None,
+        budget: Any = None,
+        run_profile: Any = None,
+        output_contract: Any = None,
         source: Any = "user",
         agent_id: int | None = None,
         user_id: int | None = None,
@@ -208,6 +215,12 @@ class CreateRole:
             brief=brief,
             tags=tags,
             preset_subscriptions=preset_subscriptions,
+            kind=kind,
+            capabilities=capabilities,
+            trading_enabled=trading_enabled,
+            budget=budget,
+            run_profile=run_profile,
+            output_contract=output_contract,
             source=source,
             agent_id=agent_id,
             user_id=user_id,
@@ -246,6 +259,12 @@ class UpdateRole:
         brief: Any = _UNSET,
         tags: Any = None,
         preset_subscriptions: Any = None,
+        kind: Any = None,
+        capabilities: Any = None,
+        trading_enabled: Any = None,
+        budget: Any = None,
+        run_profile: Any = None,
+        output_contract: Any = None,
         status: Any = None,
         visibility: Any = None,
         new_name: Any = None,
@@ -265,6 +284,17 @@ class UpdateRole:
             )
 
         # 只校验「这次真要改的字段」：没传的字段沿用原值，不做二次校验。
+        # 例外：换 kind 时，没显式传的档案字段**重置成新类型的默认值**——否则
+        # trading → research 会把 capabilities=["*"] / trading_enabled=true 带过去，
+        # 角色标着研究却还能下单，闸门等于没装。
+        target_kind = validate_kind(kind) if kind is not None else existing.kind
+        kind_changed = target_kind != existing.kind
+
+        def _carry(value: Any, current: Any) -> Any:
+            if value is not None:
+                return value
+            return None if kind_changed else current
+
         role, warnings = build_role(
             name=new_name if new_name is not None else existing.name,
             mandate=mandate if mandate is not None else existing.mandate,
@@ -281,6 +311,12 @@ class UpdateRole:
                 if preset_subscriptions is not None
                 else existing.preset_subscriptions
             ),
+            kind=target_kind,
+            capabilities=_carry(capabilities, existing.capabilities),
+            trading_enabled=_carry(trading_enabled, existing.trading_enabled),
+            budget=_carry(budget, existing.budget),
+            run_profile=_carry(run_profile, existing.run_profile),
+            output_contract=_carry(output_contract, existing.output_contract),
             source=existing.source,
             agent_id=existing.agent_id,
             user_id=existing.user_id,
@@ -301,6 +337,12 @@ class UpdateRole:
             brief=role.brief,
             tags=role.tags,
             preset_subscriptions=role.preset_subscriptions,
+            kind=role.kind,
+            capabilities=role.capabilities,
+            trading_enabled=role.trading_enabled,
+            budget=role.budget,
+            run_profile=role.run_profile,
+            output_contract=role.output_contract,
             visibility=role.visibility,
             shared=role.shared,
             status=role.status,

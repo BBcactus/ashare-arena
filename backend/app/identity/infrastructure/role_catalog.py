@@ -18,7 +18,7 @@ from sqlalchemy import column, select, table
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.identity.domain.ports import PlaybookRef
+from app.identity.domain.ports import PlaybookRef, RoleGate
 from app.strategy.domain.models import is_visible_to_user
 
 _ROLES = table(
@@ -27,6 +27,13 @@ _ROLES = table(
     column("mandate", JSONB),
     column("allowed_playbooks", JSONB),
     column("preset_subscriptions", JSONB),
+    # item 111 / S2：角色闸门字段（列存在性由迁移保证；adapter 不 import strategy ORM）
+    column("kind"),
+    column("trading_enabled"),
+    column("capabilities", JSONB),
+    column("budget", JSONB),
+    column("run_profile", JSONB),
+    column("output_contract", JSONB),
 )
 _PLAYBOOKS = table(
     "playbook",
@@ -38,6 +45,8 @@ _PLAYBOOKS = table(
     column("visibility"),
     column("template", JSONB),
 )
+# `agent` 归 identity 自己（这里读它的 role 列，再按角色名取 run_profile）
+_AGENTS = table("agent", column("id"), column("role"))
 
 
 class SqlRoleCatalog:
@@ -56,6 +65,67 @@ class SqlRoleCatalog:
             return None
         mandate = row.mandate
         return dict(mandate) if isinstance(mandate, dict) else {}
+
+    async def role_gate(self, name: str) -> RoleGate | None:
+        row = (
+            await self.session.execute(
+                select(
+                    _ROLES.c.kind,
+                    _ROLES.c.trading_enabled,
+                    _ROLES.c.capabilities,
+                    _ROLES.c.budget,
+                    _ROLES.c.run_profile,
+                    _ROLES.c.output_contract,
+                ).where(_ROLES.c.name == name)
+            )
+        ).mappings().first()
+        if row is None:
+            return None
+        # 缺列/脏数据一律按「交易角色、全量能力」兜底——存量行在迁移回填前就长这样，
+        # 这里不能把「字段还没写」解释成「禁止交易」。
+        caps = row["capabilities"] if isinstance(row["capabilities"], list) else ["*"]
+        enabled = row["trading_enabled"]
+        return RoleGate(
+            name=name,
+            kind=str(row["kind"] or "trading"),
+            # NULL（迁移前的老行）按 True 处理：闸门是新增约束，不能把「字段还没写」
+            # 解释成「禁止交易」，否则升级瞬间存量 agent 全部无法下单。
+            trading_enabled=True if enabled is None else bool(enabled),
+            capabilities=tuple(str(item) for item in caps),
+            budget=dict(row["budget"]) if isinstance(row["budget"], dict) else {},
+            run_profile=(
+                dict(row["run_profile"]) if isinstance(row["run_profile"], dict) else {}
+            ),
+            output_contract=(
+                dict(row["output_contract"])
+                if isinstance(row["output_contract"], dict)
+                else {}
+            ),
+        )
+
+    async def run_profile_of_agent(self, agent_id: int) -> dict[str, Any] | None:
+        """agent → 所属角色的 `{kind, run_profile}` 原始档案（item 111 / S3）。
+
+        **不在这里补默认值**：角色没配的字段原样缺着，由调用方用
+        `strategy.domain.role_profile.resolve_run_profile` 补——默认值只有一处
+        解释（同 `role_gate` 的口径）。agent 行或角色行不存在返回 `None`，
+        调用方按交易角色的历史默认档处理（存量 agent 不许因为查不到角色被放宽）。
+        """
+        row = (
+            await self.session.execute(
+                select(_ROLES.c.kind, _ROLES.c.run_profile)
+                .select_from(_AGENTS.join(_ROLES, _AGENTS.c.role == _ROLES.c.name))
+                .where(_AGENTS.c.id == agent_id)
+            )
+        ).mappings().first()
+        if row is None:
+            return None
+        return {
+            "kind": str(row["kind"] or "trading"),
+            "run_profile": (
+                dict(row["run_profile"]) if isinstance(row["run_profile"], dict) else {}
+            ),
+        }
 
     async def playbook_exists(self, playbook_id: int) -> bool:
         found = await self.session.scalar(

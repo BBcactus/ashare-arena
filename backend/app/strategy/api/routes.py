@@ -183,6 +183,32 @@ class RoleCreateBody(BaseModel):
             "只是默认值，绑定后用户/agent 可随意增删。空=不带出"
         ),
     )
+    kind: str | None = Field(
+        None, description="trading / research / risk / review；缺省 trading（交易角色）"
+    )
+    capabilities: list[str] | None = Field(
+        None,
+        description=(
+            "能力清单：market.read / account.read / trading.write / strategy.read / "
+            "strategy.write，`*`=全量；缺省按 kind 填（trading=[*]，其余只读+写作）"
+        ),
+    )
+    trading_enabled: bool | None = Field(
+        None, description="是否允许开仓；非 trading 类角色不允许为 true"
+    )
+    budget: dict[str, Any] | None = Field(
+        None, description="日预算：max_tokens_per_day / max_runs_per_day / max_cost_per_day_cny"
+    )
+    run_profile: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "怎么跑：run_timeout_seconds / max_wakes_per_day / max_run_tokens / "
+            "checkpoint_required / resume_limit / model"
+        ),
+    )
+    output_contract: dict[str, Any] | None = Field(
+        None, description="交付契约：deliverable / format / sections / requires_evidence"
+    )
     source: str | None = Field(None, description="preset / user / agent（agent 调用时强制 agent）")
     agent_id: int | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
     visibility: str | None = Field(None, description="private / public，默认 private")
@@ -205,6 +231,17 @@ class RoleUpdateBody(BaseModel):
     preset_subscriptions: list[str] | None = Field(
         None, description="整组替换；传 [] 清空（不再带出预设）。不传则保留原值"
     )
+    kind: str | None = Field(
+        None,
+        description="改类型：trading / research / risk / review。换类型时未显式传的档案字段重置为新类型默认值",
+    )
+    capabilities: list[str] | None = Field(None, description="整组替换；`*`=全量")
+    trading_enabled: bool | None = Field(
+        None, description="只有 trading 类角色能为 true；换 kind 时缺省按新类型重置"
+    )
+    budget: dict[str, Any] | None = Field(None, description="整包替换")
+    run_profile: dict[str, Any] | None = Field(None, description="整包替换")
+    output_contract: dict[str, Any] | None = Field(None, description="整包替换")
     visibility: str | None = Field(None, description="private / public")
     status: str | None = Field(None, description="active / draft")
 
@@ -464,6 +501,12 @@ async def create_role(
         brief=body.brief,
         tags=body.tags,
         preset_subscriptions=body.preset_subscriptions,
+        kind=body.kind,
+        capabilities=body.capabilities,
+        trading_enabled=body.trading_enabled,
+        budget=body.budget,
+        run_profile=body.run_profile,
+        output_contract=body.output_contract,
         source=source,
         agent_id=role_agent_id,
         user_id=actor.user_id,
@@ -480,6 +523,8 @@ async def create_role(
             "source": source,
             "visibility": body.visibility or "private",
             "allowed_playbooks": body.allowed_playbooks or [],
+            "kind": body.kind,
+            "trading_enabled": body.trading_enabled,
         },
     )
     await session.commit()
@@ -504,6 +549,14 @@ async def update_role(
         **({"brief": body.brief} if _provided(body, "brief") else {}),
         tags=body.tags,
         preset_subscriptions=body.preset_subscriptions,
+        kind=body.kind,
+        capabilities=body.capabilities,
+        trading_enabled=(
+            body.trading_enabled if _provided(body, "trading_enabled") else None
+        ),
+        budget=body.budget,
+        run_profile=body.run_profile,
+        output_contract=body.output_contract,
         visibility=body.visibility,
         status=body.status,
         new_name=body.name,

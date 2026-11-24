@@ -27,6 +27,8 @@ from pydantic import BaseModel
 from app.shared.kernel.schemas import BeijingDateTime
 
 module_loop = pytest.mark.asyncio(loop_scope="session")
+#: 依赖真库行情数据；CI 空库时由 tests/conftest.py 统一 skip。
+env_data = pytest.mark.env_data
 
 #: 断言失败时统一附在消息后：让后来者知道为什么必须是字符串，而不是照抄改断言。
 STRING_RULE = (
@@ -130,6 +132,7 @@ def test_beijing_datetime_type_serializes_to_plus_8() -> None:
 
 
 @module_loop
+@env_data
 async def test_candidates_numeric_fields_are_strings(api_client) -> None:
     response = await api_client.get("/api/v1/analysis/candidates")
     assert response.status_code == 200, response.text
@@ -154,6 +157,7 @@ async def test_candidates_numeric_fields_are_strings(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_market_sector_flow_level_emits_net_inflow_pct(api_client) -> None:
     """审计 C3：`level.net_inflow_pct` 两条产线必须发同一个键。
 
@@ -181,6 +185,7 @@ async def test_market_sector_flow_level_emits_net_inflow_pct(api_client) -> None
 
 
 @module_loop
+@env_data
 async def test_market_search_change_pct_is_ratio(api_client) -> None:
     """审计 C5：`/market/search` 里 `stocks[]` 与 `sectors[]` 的 `change_pct` 同一口径（ratio）。"""
     response = await api_client.get("/api/v1/market/search", params={"q": "600", "limit": 5})
@@ -203,6 +208,7 @@ async def test_market_search_change_pct_is_ratio(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_index_snapshot_change_pct_is_ratio(api_client) -> None:
     """审计 C5：顶栏指数带 / 外盘卡片的 `change_pct` 是 ratio。
 
@@ -232,6 +238,7 @@ async def test_index_snapshot_change_pct_is_ratio(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_limit_up_pool_price_fields_are_strings(api_client) -> None:
     response = await api_client.get("/api/v1/market/limit-up-pool", params={"page_size": 5})
     assert response.status_code == 200, response.text
@@ -255,6 +262,7 @@ async def test_limit_up_pool_price_fields_are_strings(api_client) -> None:
 # ---------------------------------------------------------------- trading
 
 @module_loop
+@env_data
 async def test_account_money_fields_are_strings(api_client) -> None:
     response = await api_client.get("/api/v1/portfolio/account")
     assert response.status_code == 200, response.text
@@ -281,6 +289,7 @@ async def test_account_money_fields_are_strings(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_position_price_fields_are_strings(api_client) -> None:
     response = await api_client.get("/api/v1/portfolio/position")
     assert response.status_code == 200, response.text
@@ -297,6 +306,7 @@ async def test_position_price_fields_are_strings(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_role_mandate_ratios_are_unit_floats(api_client) -> None:
     """`mandate` 是 JSON 对象（不是 Numeric 列）：比例字段保持 number，但必须是 ratio。
 

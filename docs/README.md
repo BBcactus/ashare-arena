@@ -27,6 +27,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
 | 做选股 / 形态筛选 | [pattern-screening](pattern-screening.md) | [glossary](glossary.md) → [data-model](data-model.md) kline 节 → [testing](testing.md) |
 | 改 token 计量 / 预算闸 | [cost-budget](cost-budget.md) | [agent-listener](agent-listener.md) 计量与单 run 闸 → [event-catalog](event-catalog.md) 的 `budget.*` → [data-model](data-model.md) run_record |
+| 改角色类型 / 做非交易 agent | [role-kinds](role-kinds.md) | [risk-control](risk-control.md) 授权节 → [mcp-tools](mcp-tools.md) 工具清单闸 → [agent-listener](agent-listener.md) prompt 分支 → [data-model](data-model.md) role 节 |
 | 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
 | 写前端页面 | `frontend/CLAUDE.md` | **[standards/](standards/README.md)（先读，参数/单位/时间/组件/标签全在这里）** → [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
 | 改接口参数 / 字段 / 单位 | **[standards/api-contract](standards/api-contract.md)** | [api-reference](api-reference.md) → [data-model](data-model.md) → [consistency-audit-2026-11-23](consistency-audit-2026-11-23.md)（台账） |
@@ -79,6 +80,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 文档 | 内容 |
 |---|---|
 | [agent-cycle-and-arena](agent-cycle-and-arena.md) | 创建-订阅-唤醒循环 / 四循环 / 赛制 |
+| [role-kinds](role-kinds.md) | 角色类型（trading/research/risk/review）/ 能力词表 / 三道闸（工具清单·用例·提示词）/ 撤单平仓放行 / run_profile 档案 |
 | [agent-bridge](agent-bridge.md) | 桥接接口 / 会话生命周期 / 容错契约 |
 | [agent-wake-flow](agent-wake-flow.md) | 唤醒流转（事件→队列→claim→CLI→收尾）/ 四种会话 / prompt 拼接 |
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |

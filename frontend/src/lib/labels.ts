@@ -180,13 +180,15 @@ export const RUN_STATE_LABEL: Record<RunState, string> = {
   never: "未运行",
 };
 
-/** 唤醒收尾时 agent 自报的产出（`WakeOutcome`）：真做事 / 空转 / 被挡。 */
-export type WakeOutcome = "acted" | "noop" | "blocked";
+/** 唤醒收尾时 agent 自报的产出（`WakeOutcome`）：真做事 / 空转 / 被挡 / 没跑完。 */
+export type WakeOutcome = "acted" | "noop" | "blocked" | "partial";
 
 export const WAKE_OUTCOME_LABEL: Record<WakeOutcome, string> = {
   acted: "做了事",
   noop: "没动",
   blocked: "被挡",
+  // 深度研究跑满档位被中止（断点已存，最多续跑 1 次）：既不是失败也不是做完
+  partial: "没跑完",
 };
 
 /** 一次唤醒的授权级别（`AccessLevel`）：owner 直连=full，平台事件=held（不可开仓）。 */

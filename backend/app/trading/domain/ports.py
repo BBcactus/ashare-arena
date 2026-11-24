@@ -5,12 +5,14 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Protocol
 
 from app.shared.audit.records import AuditRecord
 from app.shared.events.domain.models import NewEvent
+from app.shared.kernel.capabilities import can_trade
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.breaker import Breaker, BreakerKind, BreakerStatus
 from app.trading.domain.capital import (
@@ -69,6 +71,25 @@ class AgentProfilePort(Protocol):
     async def profile_of_principal(self, principal_id: int) -> AgentProfile | None: ...
 
     async def profile_of_agent(self, agent_id: int) -> AgentProfile | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RoleTradingGate:
+    """角色闸门的只读投影（来自 strategy `role` 表，经仓储 adapter）。
+
+    只带下单路径需要的三个事实：角色名（报错用）、kind（报错用）、能不能开仓。
+    `can_open` 的口径在 `app/shared/kernel/capabilities.py`——判据只有一份，
+    `/agent/me`、MCP 工具过滤、这里都调同一个函数。
+    """
+
+    role: str
+    kind: str
+    trading_enabled: bool
+    capabilities: tuple[str, ...]
+
+    @property
+    def can_open(self) -> bool:
+        return can_trade(self.capabilities, self.trading_enabled)
 
 
 class TradingRepository(Protocol):
@@ -202,6 +223,16 @@ class TradingRepository(Protocol):
 
         返回 `None` 表示查不到该 agent——下单路径随后会因没有账户绑定而拒，
         不需要在这里另造一个「agent 不存在」的错误。
+        """
+        ...
+
+    async def agent_role_gate(self, agent_id: int) -> RoleTradingGate | None:
+        """agent 绑定角色的交易闸门（item 111 / S2）。
+
+        `None` 表示 agent 不存在 / 角色行已删 / 角色字段缺——三种都按「历史行为」
+        （无角色闸门）放过，**不是** fail closed：角色表是授权模板，删角色不应
+        让存量 agent 在升级后突然不能交易；真正的禁交易靠 `trading_enabled=false`
+        这条显式配置。
         """
         ...
 

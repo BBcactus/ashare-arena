@@ -32,6 +32,7 @@ from app.agent.api.mcp_arguments import (
     check_arguments,
     invalid_argument_result,
 )
+from app.agent.domain.tool_capabilities import visible_tool_names
 from app.core.config import settings
 
 BASE_URL = (
@@ -82,6 +83,43 @@ class ArenaMCPServer(MCPServer):
     这里先做一遍「未知参数 → 结构化错误 + 不发上游请求」，再交给 SDK 正常执行；
     执行完补 `meta.effective` / `meta.resolved_aliases`，见 `mcp_arguments.py`。
     """
+
+    async def list_tools(self) -> list[Any]:
+        """按角色能力过滤工具清单（item 111 / S2）。
+
+        非交易角色的 `tools/list` 里不出现 `order_*`：看不见就不会去规划一个调不通的
+        动作。判定口径只有一份（`app/agent/domain/tool_capabilities.py`），REST 侧的执行
+        闸门在 trading 用例最外层——这一层只是「少给选项」，不是安全边界。
+
+        失败时**不过滤**（返回全量）：后端短暂不可达 / 老版本没有这几个字段时，把工具
+        全藏掉会让 agent 连 agent_whoami 都调不了；真下单仍会被用例层拒。
+        """
+        tools = await super().list_tools()
+        gate = await self._role_gate()
+        if gate is None:
+            return tools
+        capabilities, trading_enabled = gate
+        keep = set(
+            visible_tool_names(
+                [tool.name for tool in tools], capabilities, trading_enabled
+            )
+        )
+        return [tool for tool in tools if tool.name in keep]
+
+    async def _role_gate(self) -> tuple[list[str], bool] | None:
+        """读 `/api/v1/agent/me` 的闸门字段；拿不到返回 `None`（按「不过滤」处理）。"""
+        try:
+            payload = await _request("GET", "/api/v1/agent/me")
+        except Exception:  # noqa: BLE001 - 探测失败不该让 tools/list 整个失败
+            return None
+        fact = payload.get("fact")
+        if not isinstance(fact, dict):
+            return None
+        capabilities = fact.get("capabilities")
+        trading_enabled = fact.get("trading_enabled")
+        if not isinstance(capabilities, list) or not isinstance(trading_enabled, bool):
+            return None  # 老后端：没有闸门字段 → 保持全量
+        return [str(item) for item in capabilities], trading_enabled
 
     async def call_tool(
         self,
@@ -147,6 +185,9 @@ class ArenaError(Exception):
 
 #: 错误码 → 下一步动作。写清「改什么 / 换哪条路」，避免 agent 原样重试。
 CODE_HINT: dict[str, str] = {
+    # item 111 / S2：角色没开交易。换角色比改参数有用——重试同一单一定还是这个码。
+    "role.trading_disabled": "你的角色不是交易角色，不能开仓；平仓/撤单不受限。"
+    "需要交易请让 owner 换一个交易类角色，不要重试。",
     "account.not_bound": "让 owner 在 /admin/accounts 绑定可用账户；不要重试下单",
     "account.archived": "账户已归档；让 owner 恢复或换一个绑定账户",
     "account.not_found": "账户不存在或不属于你；让 owner 核对绑定",

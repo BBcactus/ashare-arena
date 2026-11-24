@@ -1,7 +1,7 @@
 ---
 title: item 183 收尾：为什么 listener 0.5.0 跑完是 token_measured=false
 aliases: [item183, token_measured, listener 双跑]
-status: done
+status: implemented
 updated: 2026-11-24
 tags: [listener, 成本计量, 单实例锁, 排障]
 code_anchor: backend/app/agent/listener/daemon.py

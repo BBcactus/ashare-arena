@@ -57,7 +57,12 @@ class GetEmotion:
         zt_result = await self._zt_pool.execute(trade_date)
         zt = zt_result.fact
         if not zt or not zt.get("stocks"):
-            return ToolResult.missing("本地库与上游都没有涨停数据", as_of=moment, gap=["zt.empty"])
+            # `ToolResult.missing` 的第一个位置参数就叫 `gap`（见
+            # `shared/kernel/result.py`），再传 `gap=` 会 `TypeError: got multiple
+            # values`。`gap` 契约是 `str | None` 且前端原样展示给用户
+            # （`emotion-summary.tsx` 渲染「情绪数据暂不可用：{gap}」），所以这里给
+            # 中文说明而不是错误码，也绝不能传 list。
+            return ToolResult.missing("本地库与上游都没有涨停数据", as_of=moment)
         day = date.fromisoformat(str(zt["trade_date"])) if zt.get("trade_date") else moment.date()
         zb = (await self._zb_pool.execute(day)).fact or {}
         dt = (await self._dt_pool.execute(day)).fact or {}

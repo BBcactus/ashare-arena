@@ -14,6 +14,16 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.shared.kernel.capabilities import CAP_ALL, can_trade
+
+#: 角色类型 → prompt 里的自称（item 111 / S2）。trading 之外的都**不交易**。
+KIND_LABELS: dict[str, str] = {
+    "trading": "交易",
+    "research": "研究",
+    "risk": "风控",
+    "review": "复盘",
+}
+
 #: 唤醒来源 → 人话（写进 prompt 第二段）
 SOURCE_LABELS: dict[str, str] = {
     "human": "owner 直接对话",
@@ -71,6 +81,21 @@ class WakeContext:
     #: 平台唤醒会话每日自主下单上限（`agent.max_held_orders_per_day`；None=不知道，不写进 prompt）
     max_held_orders_per_day: int | None = None
     now_text: str = ""
+    #: 角色闸门（item 111 / S2）：来自 `/api/v1/agent/me` 的 role_kind/trading_enabled/
+    #: capabilities/output_contract。默认值 = 老服务端没回这些字段时的「交易角色」语义。
+    role_kind: str = "trading"
+    trading_enabled: bool = True
+    capabilities: tuple[str, ...] = (CAP_ALL,)
+    output_contract: dict[str, Any] = field(default_factory=dict)
+
+
+def is_trader(ctx: WakeContext) -> bool:
+    """这个角色这次能不能开仓（prompt 分支的唯一判据）。"""
+    return ctx.trading_enabled and can_trade(ctx.capabilities, ctx.trading_enabled)
+
+
+def _kind_label(kind: str) -> str:
+    return KIND_LABELS.get(kind, kind or "交易")
 
 
 def _source_label(origin: str) -> str:
@@ -79,6 +104,8 @@ def _source_label(origin: str) -> str:
 
 
 def _who(ctx: WakeContext) -> str:
+    if not is_trader(ctx):
+        return _who_non_trader(ctx)
     lines = [f"你是 **{ctx.agent_name}**（agent #{ctx.agent_id}），A股模拟盘竞技场里的交易 agent。"]
     if ctx.mandate:
         m = ctx.mandate
@@ -92,6 +119,41 @@ def _who(ctx: WakeContext) -> str:
     return "## 一、你是谁\n\n" + "\n".join(lines)
 
 
+def _who_non_trader(ctx: WakeContext) -> str:
+    """非交易角色（research / risk / review）的自述：不自称交易 agent，也不报交易额度。"""
+    lines = [
+        (
+            f"你是 **{ctx.agent_name}**（agent #{ctx.agent_id}），A股模拟盘竞技场里的"
+            f"**{_kind_label(ctx.role_kind)} agent**——你的角色不参与交易。"
+        )
+    ]
+    if ctx.role_kind == "research":
+        lines.append(
+            "你的产出是**可被别人执行的结论**（标的 / 逻辑 / 催化 / 证伪条件 / 证据），不是仓位。"
+        )
+    elif ctx.role_kind == "risk":
+        lines.append(
+            "你的产出是**风险判断与建议动作**（提醒 / 减仓 / 清仓 + 触发条件），执行与否由 owner 或交易角色定。"
+        )
+    elif ctx.role_kind == "review":
+        lines.append("你的产出是**复盘笔记**（今日操作 / 得失 / 明日可执行计划），不美化亏损单。")
+    contract = ctx.output_contract or {}
+    if contract:
+        deliverable = contract.get("deliverable") or "报告"
+        sections = contract.get("sections") or []
+        lines.append(
+            f"交付契约：`{deliverable}`"
+            + (f"，分区 {' / '.join(str(s) for s in sections)}" if sections else "")
+            + ("；结论必须带证据（requires_evidence）" if contract.get("requires_evidence") else "")
+            + "。"
+        )
+    lines.append(
+        "**你没有下单权限**：`order_place` / `order_cancel` 不在你的工具清单里，"
+        "平台在用例层也会拒 `role.trading_disabled`——不要尝试绕过，也不要把「建议买入」写成已执行。"
+    )
+    return "## 一、你是谁\n\n" + "\n".join(lines)
+
+
 def _situation(ctx: WakeContext) -> str:
     lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
@@ -102,7 +164,13 @@ def _situation(ctx: WakeContext) -> str:
     if ctx.event_payload:
         lines.append(f"- 事件内容：`{ctx.event_payload}`")
     lines.append("")
-    if ctx.access == "held":
+    if not is_trader(ctx):
+        lines.append(
+            "**当次授权：只读**\n"
+            f"这次是{_source_label(ctx.origin)}唤醒。你的角色不交易：看数据、写结论、排下一次唤醒；"
+            "下单请求一律会被拒（`role.trading_disabled`）。"
+        )
+    elif ctx.access == "held":
         quota = ctx.max_held_orders_per_day
         quota_text = "每日自主下单上限以服务端返回为准" if quota is None else f"今天最多自主下 {quota} 笔"
         lines.append(
@@ -122,7 +190,26 @@ def _situation(ctx: WakeContext) -> str:
     return "## 二、现在什么情况\n\n" + "\n".join(lines)
 
 
+def _non_trader_tools() -> str:
+    """非交易角色的工具段：只列读/记/排，并明说没有 order_*。"""
+    return """## 三、你能用什么工具
+
+全部经 MCP 提供，返回统一 `{fact, gap, evidence, as_of}`——**数字以 fact 为准，gap 表示拿不到，
+gap 不是 0**，不要自己估算补齐。
+
+- 读：`quote_get` `kline_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get`
+  `news_get` `emotion_get` `seal_snapshot_get` `account_query` `position_query` `order_query`
+  `trade_query` `ledger_get` `desk_get` `candidate_list`
+- 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
+- 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
+- 动作：`watch_create` `watch_cancel`
+- **没有** `order_place` / `order_cancel`：你的角色不交易（工具清单里也不会出现）
+"""
+
+
 def _tools(ctx: WakeContext) -> str:
+    if not is_trader(ctx):
+        return _non_trader_tools()
     blocked = (
         "`order_place`（本次 held：owner 开了「自动执行」才能在连续竞价内下；"
         "没开会被拒 `risk.autoexec_disabled`，只能提醒 owner）"
@@ -190,6 +277,11 @@ def build_resume_prompt(ctx: WakeContext, *, owner_notes: str = "") -> str:
         )
     else:
         lines.append("- **当次授权：full**（按 mandate 全权，仍受风控前置检查）")
+    if not is_trader(ctx):
+        lines.append(
+            f"- **角色：{_kind_label(ctx.role_kind)}（不交易）**——`order_*` 不在工具清单里，"
+            "下单会被拒 `role.trading_disabled`；这轮只读数据、写结论。"
+        )
     if owner_notes.strip():
         lines.append("")
         lines.append("## owner 的持久指令（只读，不许改）")

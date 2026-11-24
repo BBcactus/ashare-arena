@@ -76,7 +76,16 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
         default=120.0,
         help="轮询兜底间隔秒数（长连接正常时只是兜底）",
     )
-    parser.add_argument("--run-timeout", type=float, default=900.0, help="单次 CLI 超时秒数")
+    parser.add_argument(
+        "--run-timeout",
+        type=float,
+        default=900.0,
+        help=(
+            "单次 CLI 超时秒数（兜底默认）：900s = 交易档位，与研究/复盘任务的 3600–7200s 不同。"
+            "正常由平台按 agent 角色下发 run_timeout_seconds 覆盖，这里只在该字段缺失时生效；"
+            "改角色档位不用重装本机"
+        ),
+    )
     parser.add_argument("--no-sse", action="store_true", help="只用轮询，不开长连接")
     parser.add_argument("--once", action="store_true", help="跑完一批就退出（自测/手跑）")
     parser.add_argument(

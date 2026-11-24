@@ -296,6 +296,7 @@ async def run_cli_streaming(
     on_block: Callable[[dict], Awaitable[None]] | None = None,
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
     token_limit: int | None = None,
+    on_usage: Callable[[TokenUsage], Awaitable[None]] | None = None,
 ) -> RunResult:
     """同 `run_cli`，但逐行把 stdout 解析成增量/进度交给回调。
 
@@ -308,6 +309,8 @@ async def run_cli_streaming(
     - `cancel_check`：每秒问一次「用户是否要求中断」，是就杀进程树；
     - `token_limit`：本轮 token 上限，累计用量越过就杀进程树并标 `token_cutoff`
       （只认 CLI 自报的 usage，拿不到 usage 的 CLI 这里不会误杀）；
+    - `on_usage`：累计用量每次变大时回调一次（item 111 / S3 心跳进度用）：
+      一轮跑 20 分钟的研究在收尾前也要能被看见烧了多少，不能只在 `wake.done` 报；
     - stderr 边跑边排空（否则 verbose 输出会把管道写满卡死进程），逐行转进度。
     """
     started = time.monotonic()
@@ -318,6 +321,7 @@ async def run_cli_streaming(
     first_output_s: float | None = None
     cancelled = False
     token_cutoff = False
+    reported_tokens = 0
     parser = StreamParser(preset.parser)
 
     try:
@@ -334,7 +338,7 @@ async def run_cli_streaming(
         return RunResult(exit_code=127, stdout="", stderr=f"命令不存在：{argv[0]}", duration_s=0.0)
 
     async def pump_stdout() -> None:
-        nonlocal first_output_s, token_cutoff
+        nonlocal first_output_s, token_cutoff, reported_tokens
         assert process.stdout is not None
         while True:
             raw = await process.stdout.readline()
@@ -360,6 +364,10 @@ async def run_cli_streaming(
                         await on_progress(str(value))
                 elif kind == "session" and on_session is not None:
                     await on_session(str(value))
+            # 进度上报先于硬闸：掐断前把「已经烧了多少」先交出去，收尾时才对得上账
+            if on_usage is not None and parser.observed.total > reported_tokens:
+                reported_tokens = parser.observed.total
+                await on_usage(parser.observed)
             # 单 run 硬闸：CLI 每报一次 usage 就看一眼累计量，越过就立刻掐断，
             # 不等这一轮自己跑完（刻意的：越早掐越省）。已烧掉的部分照常上报。
             if token_limit and not token_cutoff and parser.observed.total > token_limit:

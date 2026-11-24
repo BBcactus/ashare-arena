@@ -54,4 +54,10 @@ target-version = "py312"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    # 依赖真库行情数据（某几个交易日的涨停池/龙虎榜/日线）的契约用例。
+    # CI 空库（ARENA_TEST_ALLOW_EMPTY_DB=1 且 securities/kline_daily 无行）时由
+    # tests/conftest.py 的 pytest_collection_modifyitems 统一 skip；本机不设该变量，照跑。
+    "env_data: 依赖真库行情数据的契约用例；CI 空库时跳过",
+]
 

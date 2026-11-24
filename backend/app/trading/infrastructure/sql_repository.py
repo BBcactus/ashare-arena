@@ -11,7 +11,8 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import column, delete, func, select, table, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,6 +57,7 @@ from app.trading.domain.models import (
     Trade,
     money,
 )
+from app.trading.domain.ports import RoleTradingGate
 from app.trading.infrastructure.models import (
     AccountEquityDaily,
     AgentAccountBinding,
@@ -213,6 +215,17 @@ def _trade(row: OmsTrade) -> Trade:
         ),
         traded_at=row.traded_at,
     )
+
+
+#: strategy `role` 表的只读投影（item 111 / S2）。与 `identity/infrastructure/role_catalog.py`
+#: 同口径：不 import 对方 ORM、不建 FK，只按表名 + 列名取闸门需要的四列。
+_ROLE_TABLE = table(
+    "role",
+    column("name"),
+    column("kind"),
+    column("trading_enabled"),
+    column("capabilities", JSONB),
+)
 
 
 class SqlTradingRepository:
@@ -740,6 +753,35 @@ class SqlTradingRepository:
                 select(AgentRow.autoexec_enabled).where(AgentRow.id == agent_id)
             )
         ).scalar_one_or_none()
+
+    async def agent_role_gate(self, agent_id: int) -> RoleTradingGate | None:
+        # 角色闸门（item 111 / S2）：identity.agent.role 存的是角色名，JOIN 到 role 表。
+        # 只读、只取四列；agent 不存在或 role 名对不上（角色被删）→ None（无闸门）。
+        row = (
+            await self.session.execute(
+                select(
+                    _ROLE_TABLE.c.name,
+                    _ROLE_TABLE.c.kind,
+                    _ROLE_TABLE.c.trading_enabled,
+                    _ROLE_TABLE.c.capabilities,
+                )
+                .select_from(AgentRow.__table__.join(
+                    _ROLE_TABLE, _ROLE_TABLE.c.name == AgentRow.role
+                ))
+                .where(AgentRow.id == agent_id)
+            )
+        ).mappings().first()
+        if row is None:
+            return None
+        caps = row["capabilities"] if isinstance(row["capabilities"], list) else ["*"]
+        enabled = row["trading_enabled"]
+        return RoleTradingGate(
+            role=str(row["name"]),
+            kind=str(row["kind"] or "trading"),
+            # NULL（迁移前的老行）按 True：闸门是新增约束，不能把「字段还没写」当「禁交易」
+            trading_enabled=True if enabled is None else bool(enabled),
+            capabilities=tuple(str(item) for item in caps),
+        )
 
     # ------------------------------------------------------------------ 熔断
 
