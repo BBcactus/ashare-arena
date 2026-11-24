@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：群聊免 @ 的产品化——多档摘要 + 房间设置 + 聚合/跳过可见（item 111 / S4b，2026-11-24）
+
+- 为什么做：S4a 只证明「免 @ 不会失控」，但房间模式没有 UI、只有 10 分钟一档、digest 触发后前端只看到 agent 没回话。这一片把「怎么开、开多大、这一轮聚合了什么」补成可用产品，交易语义一条没动。
+- 多档：`chat_room` 加 `digest_window_seconds int not null default 600` + `ck_chat_room_digest_window_seconds`（只允许 600 / 3600，迁移 `20261229_room_digest_window`，`down_revision=20261228_room_reply_mode`）。档位是**房间级配置**：`ChatRoom.digest_window_seconds` → `_publish_digest()` 读当前值 → `digest_window(now, window_seconds)` 算桶 → `dedupe_key` 与 `recent_targets(since=now-window)` 同用一个值。`SendRoomMessage` 每条消息重读房间，切换即时生效，不重启、不缓存。
+- 设置 UI：群头加档位 Badge（`仅 @` / `免 @ · 10 分钟`），群管理 Dialog 加「免 @ 摘要」Switch + 两档按钮；权限就是现有房主口径（`UserDep` + `_load_room` 别人的房间 404），没有新授权模型。`PATCH /rooms/{id}/reply_mode` 接受可选 `digest_window_seconds`，非法档位沿用 `room.reply_mode_invalid`；切换写 `audit_log`（`action=room.reply_mode`，`actor_type=owner`，detail 记 from/to 模式与档位）。
+- 聚合可见：digest 真投递一轮时，在同一消息流落一条 `sender=system` 的活动行（`meta.kind=room.digest`，只存 agent_ids / 被聚合消息 id / 窗口，**不复制正文**）；前端折叠显示「已聚合 N 条 · M 个 agent 已收到」，展开按「作者 + 时间」列出并跳回原消息。活动行被 `_unread_counts` / `_last_messages` / `recent_messages` 三处过滤——不计未读、不覆盖会话摘要、不进下一轮 agent 上下文。
+- 跳过可见：`AppendRoomNoop` 落一条 `meta.kind=room.noop` 的活动行（`content="已跳过"`，meta 带 agent_id/reason/window），同桶幂等；仍**零事件**。前端显示「{名字} 已跳过 · {reason}」，不再像掉消息。
+- 契约只加不改：`/rooms` 与 `/rooms/{id}` 的 fact 多 `digest_window_seconds` 与派生 `digest_tier`（mention 下为 null），旧客户端忽略即可；消息多出的活动行对旧客户端只是普通 system 气泡。
+- 测试：`test_room_digest.py` 注入时钟（`FakeEvents.now` + `SendRoomMessage(now=)`）跨 11 分钟发两条，断言 600 档 4 事件/2 活动行、3600 档 2 事件/1 活动行；noop 展示态与幂等；活动行不进上下文/未读/摘要；迁移单头与真库 upgrade→downgrade→upgrade 往返。门禁原文见本片报告。
+- 已知取舍：`digest_tier` 是派生字段（`DIGEST_TIER_LABELS` 唯一事实来源在后端），前端只做展示；新增档位要同时改迁移check、`DIGEST_WINDOW_CHOICES` 与前端 `DIGEST_TIERS`，没有做动态配置——两档是当前产品需求，不为未出现的第三档提前抽象。
+
 ### ✅ 已落地：群聊免 @ 的第一刀——`reply_mode` + `room.digest` + 显式 skip（item 111 / S4a，2026-11-24）
 
 - 为什么做：群聊目前**只有 `@` 一个入口**——`SendRoomMessage` 只对 `parse_mentions` 命中的 agent 投 `human.directive`（P0），无 @ 就是零唤醒；而 agent 自己的回复（`AppendRoomAgentReply`）**根本不投事件**。要做「免 @ 的群聊摘要」不能直接复用 P0：一条 `@all` 在 8 人房会变成 8 个 full 会话，还绕过静默 / 每日唤醒数 / token 三道预算。这一刀只做「不会失控」，产品化（设置 UI、多档摘要、通知聚合）留给 S4b。

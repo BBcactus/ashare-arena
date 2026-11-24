@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from app.agent.application.attachments import AttachmentStore, room_scope, validate_uploads
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.domain.models import (
+    DIGEST_WINDOW_CHOICES,
     DIGEST_WINDOW_SECONDS,
     MAX_ROOM_CHARS,
     MAX_ROOM_MEMBERS,
@@ -23,6 +24,8 @@ from app.agent.domain.models import (
     REPLY_MODES,
     REPLY_SNAPSHOT_CHARS,
     ROOM_CONTEXT_MESSAGES,
+    ROOM_DIGEST_ACTIVITY,
+    ROOM_NOOP_ACTIVITY,
     ChatRoom,
     RecallActor,
     RoomMessage,
@@ -72,9 +75,9 @@ def room_batch_id(room_id: int, agent_id: int, client_message_id: str) -> str:
     return f"room{room_id}-{client_message_id}-{agent_id}"
 
 
-def digest_window(now: datetime) -> int:
-    """digest 的 10 分钟桶号（epoch 对齐，稳定可复现）。"""
-    return int(now.timestamp()) // DIGEST_WINDOW_SECONDS
+def digest_window(now: datetime, window_seconds: int = DIGEST_WINDOW_SECONDS) -> int:
+    """digest 桶号（epoch 对齐，稳定可复现）。档位由房间配置传入。"""
+    return int(now.timestamp()) // window_seconds
 
 
 def room_digest_batch_id(room_id: int, agent_id: int, window: int) -> str:
@@ -338,6 +341,7 @@ class SetRoomReplyMode:
         room_id: int,
         owner_user_id: int,
         reply_mode: str,
+        digest_window_seconds: int | None = None,
         agent_names: dict[int, str] | None = None,
     ) -> dict:
         mode = (reply_mode or "").strip()
@@ -345,10 +349,31 @@ class SetRoomReplyMode:
             raise ReplyModeInvalid(
                 f"reply_mode 只能是 {' / '.join(sorted(REPLY_MODES))}，收到 {reply_mode!r}"
             )
-        await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
-        await self.repo.update_room(room_id=room_id, reply_mode=mode)
+        if (
+            digest_window_seconds is not None
+            and digest_window_seconds not in DIGEST_WINDOW_CHOICES
+        ):
+            choices = " / ".join(str(item) for item in DIGEST_WINDOW_CHOICES)
+            raise ReplyModeInvalid(
+                f"digest_window_seconds 只能是 {choices}，收到 {digest_window_seconds!r}"
+            )
+        room = await _load_room(
+            self.repo, room_id=room_id, owner_user_id=owner_user_id
+        )
+        previous = {
+            "reply_mode": room.reply_mode,
+            "digest_window_seconds": room.digest_window_seconds,
+        }
+        await self.repo.update_room(
+            room_id=room_id,
+            reply_mode=mode,
+            digest_window_seconds=digest_window_seconds,
+        )
         room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
-        return _room_fact(room, agent_names)
+        fact = _room_fact(room, agent_names)
+        # 只加不改：旧字段原样，审计/前端需要「从哪档切到哪档」时读这个
+        fact["previous"] = previous
+        return fact
 
 
 class DissolveRoom:
@@ -490,6 +515,7 @@ class SendRoomMessage:
         agent_names: dict[int, str] | None = None,
         reply_to_id: int | None = None,
         attachments: list[dict] | None = None,
+        now: datetime | None = None,
     ) -> dict:
         text = (content or "").strip()
         if not text:
@@ -594,7 +620,7 @@ class SendRoomMessage:
             )
             woken.extend(receipt.woken_agents)
         if room.reply_mode == REPLY_MODE_DIGEST:
-            # 免 @：没被显式 @ 的成员走摘要（每 agent 每 10 分钟最多 1 条）
+            # 免 @：没被显式 @ 的成员走摘要（每 agent 每档窗口最多 1 条）
             digest_targets = [a for a in room.agent_ids if a not in set(p0_targets)]
             woken.extend(
                 await self._publish_digest(
@@ -603,6 +629,7 @@ class SendRoomMessage:
                     message_id=message.id,
                     recent=recent,
                     targets=digest_targets,
+                    now=now,
                 )
             )
         return {
@@ -625,33 +652,43 @@ class SendRoomMessage:
         message_id: int,
         recent: list[RoomMessage],
         targets: list[int],
+        now: datetime | None = None,
     ) -> list[int]:
-        """digest 模式：把这次发言合并成「每 agent 每 10 分钟最多 1 条」`room.digest`。
+        """digest 模式：把这次发言合并成「每 agent 每档窗口最多 1 条」`room.digest`。
+
+        档位来自房间配置 `room.digest_window_seconds`（10 分钟 / 1 小时），每条消息都
+        重新读取房间，所以切换档位后下一条消息立即按新窗口桶化，不需要重启进程。
 
         为什么不能复用 `human.directive`：那是 P0，绕过静默 / 唤醒数 / token 三道预算，
         一条 `@all` 在 8 人房里就是 8 个 full 会话。`room.digest` 是 P2，撞闸照样被拦。
 
         合并的两层（缺一不可）：
-        1. **滑窗查询**（严格口径）：`since = now - 10min` 内已经投给这个 agent 的
-           digest 就不再投 —— 「10 条消息最多 1 次」由它保证；
-        2. **桶化 `dedupe_key`**（并发兜底）：同一房间 × 同一 agent × 同一 10 分钟桶
+        1. **滑窗查询**（严格口径）：`since = now - 档位窗口` 内已经投给这个 agent 的
+           digest 就不再投 —— 「窗口内 N 条消息最多 1 次」由它保证；
+        2. **桶化 `dedupe_key`**（并发兜底）：同一房间 × 同一 agent × 同一档位桶
            只有一个 key，`dedupe_key` 唯一约束让并发发布不会投出第二条。
 
         为什么不会 A↔B 循环：agent 的回复走 `AppendRoomAgentReply`，那条路径**零事件**，
         所以 B 的回复永远进不了这里；digest 只由「人」的发言产生，循环没有起点。
+
+        投递成功后在消息流补一条 system 活动行（`meta.kind=room.digest`），记下这轮
+        聚合了哪几条消息——UI 靠它画「已聚合 N 条」；它不计未读、不进 agent 上下文。
         """
         if not targets:
             return []
-        now = datetime.now(UTC)
-        window = digest_window(now)
-        # 10 分钟滑窗：窗口内已经收到过摘要的 agent 不重复唤醒（1 条消息 1 次查询）
+        now = now or datetime.now(UTC)
+        window_seconds = room.digest_window_seconds or DIGEST_WINDOW_SECONDS
+        window = digest_window(now, window_seconds)
+        # 档位窗口：窗口内已经收到过摘要的 agent 不重复唤醒（1 条消息 1 次查询）
         already = await self.events.recent_targets(
             event_type=ROOM_DIGEST_TYPE,
             room_id=room.id,
-            since=now - timedelta(seconds=DIGEST_WINDOW_SECONDS),
+            since=now - timedelta(seconds=window_seconds),
         )
         summary = _digest_summary(recent, names)
+        summary_ids = [item.id for item in recent[-DIGEST_SUMMARY_MESSAGES:]]
         woken: list[int] = []
+        delivered: list[int] = []
         for agent_id in targets[:MAX_DIGEST_TARGETS]:
             if agent_id in already:
                 continue
@@ -675,6 +712,7 @@ class SendRoomMessage:
                         # 回灌时原样带回 /agent/rooms/{id}/messages（回复或 room_noop 都可）
                         "batch_id": room_digest_batch_id(room.id, agent_id, window),
                         "window": window,
+                        "window_seconds": window_seconds,
                         "reply_expectation": "reply_or_noop",
                     },
                     dedupe_key=f"room-digest:{room.id}:{agent_id}:{window}",
@@ -682,7 +720,24 @@ class SendRoomMessage:
                     trace_id=None,
                 )
             )
+            delivered.append(agent_id)
             woken.extend(receipt.woken_agents)
+        if delivered:
+            # 活动行按触发消息幂等：重试同一 client_message_id 不会重复追加
+            await self.repo.append_message(
+                room_id=room.id,
+                sender=RoomSender.SYSTEM,
+                sender_id=0,
+                content=f"已聚合 {len(summary_ids)} 条 · {len(delivered)} 个 agent",
+                meta={
+                    "kind": ROOM_DIGEST_ACTIVITY,
+                    "agent_ids": delivered,
+                    "message_ids": summary_ids,
+                    "window": window,
+                    "window_seconds": window_seconds,
+                },
+                dedupe_key=f"room-digest-note:{room.id}:{message_id}",
+            )
         return woken
 
 
@@ -775,24 +830,51 @@ class AppendRoomNoop:
     """agent 显式跳过（item 111 / S4a）：收到 `room.digest` 后决定不回。
 
     为什么要有它：免 @ 的房间里，沉默是最常见的正确反应。没有显式 skip，agent 只能靠
-    「什么都不做」表达跳过，事后无法区分「看过但决定不说」和「没收到」。它只写一条
-    审计，**不投任何事件**——所以 skip 本身不会再触发下一轮（否则跳过也会刷屏）。
+    「什么都不做」表达跳过，事后无法区分「看过但决定不说」和「没收到」。它不投任何事件
+    ——所以 skip 本身不会再触发下一轮（否则跳过也会刷屏）。
+
+    S4b：额外在消息流补一条 system 活动行（`meta.kind=room.noop`），刷新时 UI 显示
+    「某某 已跳过」而不是把「没消息」误读成「没回应」。活动行按「房间 × agent × 档位桶」
+    幂等，同一窗口内重复 skip 只留一条；不计未读、不覆盖会话摘要、不进 agent 上下文。
     """
 
     def __init__(self, repo: RoomRepositoryPort) -> None:
         self.repo = repo
 
     async def execute(
-        self, *, room_id: int, agent_id: int, reason: str = ""
+        self,
+        *,
+        room_id: int,
+        agent_id: int,
+        reason: str = "",
+        now: datetime | None = None,
     ) -> dict:
         room = await self.repo.get_room(room_id=room_id)
         if room is None or room.archived_at is not None:
             raise NotFound("房间不存在", code="room.not_found")
         if agent_id not in room.agent_ids:
             raise NotFound("房间不存在", code="room.not_found")
+        reason = (reason or "").strip()[:200]
+        window_seconds = room.digest_window_seconds or DIGEST_WINDOW_SECONDS
+        window = digest_window(now or datetime.now(UTC), window_seconds)
+        note = await self.repo.append_message(
+            room_id=room_id,
+            sender=RoomSender.SYSTEM,
+            sender_id=agent_id,
+            content="已跳过",
+            meta={
+                "kind": ROOM_NOOP_ACTIVITY,
+                "agent_id": agent_id,
+                "reason": reason,
+                "window": window,
+                "window_seconds": window_seconds,
+            },
+            dedupe_key=f"room-noop-note:{room_id}:{agent_id}:{window}",
+        )
         return {
             "room_id": room_id,
             "agent_id": agent_id,
             "skipped": True,
-            "reason": (reason or "").strip()[:200],
+            "reason": reason,
+            "message_id": note.id,
         }

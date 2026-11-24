@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  AtSign,
   Loader2,
   MoreHorizontal,
   PencilLine,
@@ -33,6 +34,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Switch } from "@/components/ui/switch";
 import {
   Tooltip,
   TooltipContent,
@@ -48,6 +50,7 @@ import {
   useRoomDetail,
   useRoomMessages,
   useSendRoomMessage,
+  useSetRoomReplyMode,
   useUploadRoomAttachment,
 } from "@/lib/room-queries";
 import type { UploadedAttachment } from "@/lib/room-types";
@@ -79,6 +82,16 @@ const ATTACHMENT_MIME_ALLOWLIST = new Set([
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_MESSAGE = 8;
 
+/** 摘要档位：与后端 DIGEST_WINDOW_CHOICES 逐字对齐；档位是房间级配置。 */
+const DIGEST_TIERS = [
+  { seconds: 600, label: "10 分钟" },
+  { seconds: 3600, label: "1 小时" },
+] as const;
+
+function digestTierLabel(seconds: number): string {
+  return DIGEST_TIERS.find((tier) => tier.seconds === seconds)?.label ?? `${seconds} 秒`;
+}
+
 function newClientMessageId(): string {
   return `room-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -91,6 +104,7 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
   const recall = useRecallRoomMessage(roomId);
   const markRead = useMarkRoomRead();
   const rename = useRenameRoom(roomId);
+  const setReplyMode = useSetRoomReplyMode(roomId);
   const dissolve = useDissolveRoom();
   const addMembers = useAddRoomMembers(roomId);
   const removeMember = useRemoveRoomMember(roomId);
@@ -250,6 +264,27 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
               </TooltipTrigger>
               <TooltipContent>仅 @ 到的 agent 会被唤醒</TooltipContent>
             </Tooltip>
+            {room ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="hidden shrink-0 cursor-help sm:inline-flex" tabIndex={0}>
+                    <Badge
+                      variant={room.reply_mode === "digest" ? "secondary" : "outline"}
+                      className="text-[10px]"
+                    >
+                      {room.reply_mode === "digest"
+                        ? `免 @ · ${digestTierLabel(room.digest_window_seconds)}`
+                        : "仅 @"}
+                    </Badge>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {room.reply_mode === "digest"
+                    ? `免 @：消息按 ${digestTierLabel(room.digest_window_seconds)} 合并成一条摘要；显式 @ 仍立即唤醒`
+                    : "仅显式 @ 到的 agent 会被唤醒"}
+                </TooltipContent>
+              </Tooltip>
+            ) : null}
           </div>
         </div>
 
@@ -377,6 +412,55 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
                   改名
                 </Button>
               </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+                  <AtSign className="size-3.5" />
+                  免 @ 摘要
+                </span>
+                <Switch
+                  checked={room?.reply_mode === "digest"}
+                  disabled={!room || setReplyMode.isPending}
+                  aria-label="免 @ 摘要"
+                  onCheckedChange={(checked) =>
+                    setReplyMode.mutate({
+                      reply_mode: checked ? "digest" : "mention",
+                      digest_window_seconds: room?.digest_window_seconds,
+                    })
+                  }
+                />
+              </div>
+              {room?.reply_mode === "digest" ? (
+                <div className="flex items-center gap-1 pl-5" aria-label="摘要档位">
+                  {DIGEST_TIERS.map((tier) => (
+                    <Button
+                      key={tier.seconds}
+                      type="button"
+                      size="sm"
+                      variant={
+                        room.digest_window_seconds === tier.seconds ? "secondary" : "ghost"
+                      }
+                      className="h-7 px-2 text-xs"
+                      disabled={setReplyMode.isPending}
+                      onClick={() =>
+                        setReplyMode.mutate({
+                          reply_mode: "digest",
+                          digest_window_seconds: tier.seconds,
+                        })
+                      }
+                    >
+                      {tier.label}
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
+              {setReplyMode.isError ? (
+                <p className="text-xs text-destructive">
+                  {(setReplyMode.error as Error).message}
+                </p>
+              ) : null}
             </div>
 
             <div className="space-y-1.5">

@@ -103,6 +103,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "chat.directive": "人给 Agent 下发指令",
     "chat.reply": "Agent 回复对话",
     "room.noop": "Agent 跳过群聊摘要（显式不回）",
+    "room.reply_mode": "修改群聊唤醒口径",
     "turn.cancel": "撤销唤醒回合",
     "turn.events": "上报唤醒回合事件",
     # ---- 我的（用户端） ----
