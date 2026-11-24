@@ -76,6 +76,10 @@ EVENT_SEVERITY: dict[str, int] = {
     "room.digest": int(Severity.P2),
     # 内部：agent 自建触发事件的兜底 type（按 security.md 限制每天 3 条）
     "agent.self_trigger": int(Severity.P2),
+    # 任务板（item 111 / S5）：定向派发只投目标 agent；回执投回发起方但不默认订阅。
+    # 两者都是 P2——任务不是安全事件，要排队、走预算闸，也不许抢 P0 通道。
+    "agent.task_assigned": int(Severity.P2),
+    "agent.task_status": int(Severity.P2),
     # 成本（item 111 / S1）：撞到 token 硬闸时的知会。P1 而不是 P0——它不是安全事件，
     # 但它必须能被后台与事件流看到，所以也不能降成 P2 被同类合并吞掉。
     "budget.exceeded": int(Severity.P1),
@@ -127,6 +131,12 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "agent.deleted": EventLabel("Agent 已删除", "agent 被软删除，本地要清目录"),
     "agent.status_changed": EventLabel("Agent 启停", "owner 暂停或恢复 agent 的唤醒"),
     "agent.self_trigger": EventLabel("自建触发", "agent 自己投一条事件提醒自己（每天上限 3 条）"),
+    "agent.task_assigned": EventLabel(
+        "收到任务", "另一个 agent 派来一条任务（只投给目标 agent，P2 走预算闸）"
+    ),
+    "agent.task_status": EventLabel(
+        "任务回执", "任务被接受/拒绝/完成，投回发起方（不默认订阅，下次唤醒读 task_list）"
+    ),
     # schedule（节律）
     "schedule.open": EventLabel("开盘", "09:30 开盘，盘中脉动开始"),
     "schedule.pre_plan": EventLabel("盘前", "08:50 盘前，写当日剧本"),

@@ -536,3 +536,86 @@ def direct_message_recallable(message: ChatMessage, actor: RecallActor) -> bool:
     if message.role is ChatRole.USER:
         return actor.is_human and message.agent_id in actor.owned_agent_ids
     return False  # system：系统提示谁都不能撤
+
+
+class AgentTaskStatus(StrEnum):
+    """agent 任务状态机（`docs/proposal-agent-collaboration.md` §2.4）。
+
+    pending（已派发）→ accepted / declined；accepted → done / failed。
+    declined / done / failed 是终态；accepted 只能由**目标 agent** 自己推进。
+    """
+
+    PENDING = "pending"
+    ACCEPTED = "accepted"
+    DECLINED = "declined"
+    DONE = "done"
+    FAILED = "failed"
+
+
+TASK_TRANSITIONS: dict[AgentTaskStatus, frozenset[AgentTaskStatus]] = {
+    AgentTaskStatus.PENDING: frozenset(
+        {AgentTaskStatus.ACCEPTED, AgentTaskStatus.DECLINED}
+    ),
+    AgentTaskStatus.ACCEPTED: frozenset(
+        {AgentTaskStatus.DONE, AgentTaskStatus.FAILED}
+    ),
+    AgentTaskStatus.DECLINED: frozenset(),
+    AgentTaskStatus.DONE: frozenset(),
+    AgentTaskStatus.FAILED: frozenset(),
+}
+
+#: 标题/说明/结果的长度上限（落库前截断不静默丢内容：超了直接拒，让调用方改）
+MAX_TASK_TITLE_CHARS = 120
+MAX_TASK_BRIEF_CHARS = 2000
+MAX_TASK_RESULT_CHARS = 2000
+
+
+def task_can_transition(current: AgentTaskStatus, target: AgentTaskStatus) -> bool:
+    """状态机是否允许这一步（跳步/回退一律 False，由用例抛 `task.invalid_state`）。"""
+    return target in TASK_TRANSITIONS.get(current, frozenset())
+
+
+@dataclass(frozen=True, slots=True)
+class AgentTask:
+    """一条 agent 任务：发起方 → 目标方，带 depth 与回执。
+
+    depth 从 0 起：A→B 是 0，B→C 是 1，C→D 是 2。再往下（=3）拒绝——防 A→B→A 的
+    无限接力。`parent_task_id` 只用于算 depth 与追溯，不表示子任务能继承父任务的
+    权限：目标 agent 永远按自己的 mandate 行事。
+    """
+
+    id: int
+    from_agent_id: int
+    to_agent_id: int
+    title: str
+    brief: str
+    status: AgentTaskStatus
+    depth: int
+    parent_task_id: int | None = None
+    deadline: datetime | None = None
+    decline_reason: str | None = None
+    result: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    from_agent_name: str | None = None
+    to_agent_name: str | None = None
+
+    def to_payload(self) -> dict:
+        """对外统一形状（MCP / REST / owner 面板共用）。时间统一北京时间 ISO。"""
+        return {
+            "id": self.id,
+            "from_agent_id": self.from_agent_id,
+            "from_agent_name": self.from_agent_name,
+            "to_agent_id": self.to_agent_id,
+            "to_agent_name": self.to_agent_name,
+            "title": self.title,
+            "brief": self.brief,
+            "status": self.status.value,
+            "depth": self.depth,
+            "parent_task_id": self.parent_task_id,
+            "deadline": to_beijing_iso(self.deadline),
+            "decline_reason": self.decline_reason,
+            "result": self.result,
+            "created_at": to_beijing_iso(self.created_at),
+            "updated_at": to_beijing_iso(self.updated_at),
+        }

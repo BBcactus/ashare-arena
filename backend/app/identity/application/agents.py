@@ -46,6 +46,9 @@ DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = (
     "trading.order_cancelled",
     "agent.agenda_due",
     "agent.plan_invalidated",
+    # 任务板（item 111 / S5）：只订「收到任务」，不订「任务回执」——发起方下次唤醒
+    # 用 task_list 读状态，避免每条 accept/decline 再唤醒一次（100 条任务=100 次风暴）。
+    "agent.task_assigned",
     "human.directive",
 )
 

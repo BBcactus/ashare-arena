@@ -120,6 +120,13 @@ class Settings(BaseSettings):
     # 没拿到 usage 的轮次按多少 token 计账（不能当 0，否则超时收尸的轮次白烧）
     budget_unmeasured_run_tokens: int = 50_000
 
+    # agent 任务板（item 111 / S5）。depth 从 0 起：A→B=0，B→C=1，C→D=2，D 再派=3 拒。
+    # 发/收/同一对三条每日配额都在派发时按上海自然日查库，超了抛 task.quota_exceeded。
+    task_max_depth: int = 2
+    task_out_per_day: int = 3
+    task_in_per_day: int = 10
+    task_pair_per_day: int = 5
+
     # 身份接入（切片 D）
     api_auth_required: bool = False  # 默认关：本地开发免鉴权（dev_principal_id 兜底）
     zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 503

@@ -32,6 +32,7 @@ from app.agent.api.mcp_http import app as mcp_app
 from app.agent.api.mcp_http import lifespan as mcp_lifespan
 from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
+from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
@@ -606,6 +607,8 @@ app.include_router(admin_agent_router)
 app.include_router(agent_router)
 app.include_router(calendar_router)
 app.include_router(rooms_router)
+# agent 任务板（派发/收件箱/接受/拒绝/完成 + owner 可见），见 docs/proposal-agent-collaboration.md §2.4
+app.include_router(tasks_router)
 app.include_router(listener_router)
 app.include_router(competition_router)
 app.include_router(admin_contest_router)

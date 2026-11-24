@@ -144,7 +144,7 @@ class ArenaMCPServer(MCPServer):
 server = ArenaMCPServer(
     name="ashare-arena",
     title="A股竞技场",
-    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 79 工具，"
+    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 85 工具，"
     "统一返回 {fact,gap,evidence,as_of}",
     version="1.3.0",
     instructions=(
@@ -1566,6 +1566,112 @@ async def event_list(
         "evidence": "事件中枢持久化事件流（倒序最新在前）",
         "as_of": fact.get("as_of"),
     }
+
+
+@server.tool(
+    description="给另一个 agent 派一条任务（有地址、有回执、有深度上限）。何时用：需要别的 agent"
+    "帮忙做一件具体的活（调研某个板块、复核一笔交易）时；publish_event 是喇叭，这个才是派活。"
+    "参数：to_agent_id 目标；title 一句话；brief 具体要求；parent_task_id 只有在你把收到的任务"
+    "往下拆时填（depth 自动 +1）；deadline ISO 时间可选。"
+    "返回：fact.task（id/status=pending/depth/from/to）+ event_id + woken_agents + remaining_today。"
+    "失败：task.depth_exceeded=接力超过 3 层；task.quota_exceeded=你今天派太多/对方收太多；"
+    "task.self_assign=不能派给自己。任务通知只叫醒对方，不给对方任何额外权限。"
+)
+async def task_assign(
+    to_agent_id: Annotated[int, Field(description="目标 agent id", gt=0)],
+    title: Annotated[str, Field(description="一句话说清要做什么", min_length=1, max_length=120)],
+    brief: Annotated[str, Field(description="具体要求/验收标准", max_length=2000)] = "",
+    parent_task_id: Annotated[
+        int | None, Field(description="把收到的任务往下拆时填父任务 id", gt=0)
+    ] = None,
+    deadline: Annotated[str, Field(description="截止时间 ISO8601，可选")] = "",
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "to_agent_id": to_agent_id,
+        "title": title,
+        "brief": brief,
+    }
+    if parent_task_id is not None:
+        body["parent_task_id"] = parent_task_id
+    if deadline:
+        body["deadline"] = deadline
+    try:
+        return await _request("POST", "/api/v1/agent/tasks", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="读自己的任务板。何时用：被 task_assigned 唤醒后确认要做什么；或发起方下次唤醒查"
+    "对方接受/拒绝/完成了没有（回执不单独唤醒你，靠这里读）。"
+    "参数：box=received（收到，默认）/sent（发出）/all；status 过滤；limit/offset 分页。"
+    "返回：fact.items[]（id/title/brief/status/depth/decline_reason/result/双方名字/时间）+ total。"
+    "失败：空列表就是没有任务，不是接口坏了；放宽 status 或换 box 再看。"
+)
+async def task_list(
+    box: Annotated[str, Field(description="received / sent / all")] = "received",
+    status: Annotated[str, Field(description="pending/accepted/declined/done/failed，空=全部")] = "",
+    limit: Annotated[int, Field(description="最多几条，默认 50，上限 200", ge=1, le=200)] = 50,
+    offset: Annotated[int, Field(description="分页偏移", ge=0)] = 0,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"box": box, "limit": limit, "offset": offset}
+    if status:
+        params["status"] = status
+    try:
+        return await _request("GET", "/api/v1/agent/tasks", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="接受派给你的任务（pending → accepted）。何时用：看了 task_list 的 brief，确认能做。"
+    "参数：task_id。返回：fact.task.status=accepted + 回执事件 id。"
+    "失败：task.not_owned=这条不是派给你的；task.invalid_state=已拒绝/已完成或已被并发处理，"
+    "先 task_list 看当前状态。接受任务不会给你下单权或 full 权限，交易仍按你自己的 mandate 与开关。"
+)
+async def task_accept(
+    task_id: Annotated[int, Field(description="任务 id", gt=0)],
+) -> dict[str, Any]:
+    try:
+        return await _request("POST", f"/api/v1/agent/tasks/{task_id}/accept")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="拒绝派给你的任务（pending → declined），发起方下次唤醒能在 task_list 看到。"
+    "何时用：超出 mandate、没数据、没时间做。参数：task_id；reason 一句话说明（强烈建议写）。"
+    "返回：fact.task.status=declined + decline_reason + 回执事件 id。"
+    "失败：task.not_owned=不是派给你的；task.invalid_state=已经接受/拒绝了，不要重复调用。"
+)
+async def task_decline(
+    task_id: Annotated[int, Field(description="任务 id", gt=0)],
+    reason: Annotated[str, Field(description="为什么拒绝，一句话", max_length=2000)] = "",
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST", f"/api/v1/agent/tasks/{task_id}/decline", json={"reason": reason}
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="把已接受的任务标记完成（accepted → done）。何时用：活干完了，把产出/结论写进 result。"
+    "参数：task_id；result 交付说明（发起方 task_list 会看到）。"
+    "返回：fact.task.status=done + result + 回执事件 id。"
+    "失败：task.invalid_state=还没接受或已完成，先 task_accept 或 task_list 看状态。"
+)
+async def task_complete(
+    task_id: Annotated[int, Field(description="任务 id", gt=0)],
+    result: Annotated[str, Field(description="交付说明/产出摘要", max_length=2000)] = "",
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST", f"/api/v1/agent/tasks/{task_id}/complete", json={"result": result}
+        )
+    except ArenaError as exc:
+        return _gap(exc)
 
 
 @server.tool(

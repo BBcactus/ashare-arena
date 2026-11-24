@@ -340,3 +340,43 @@ class ChatDmRead(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class AgentTask(Base):
+    """agent 任务板（`docs/proposal-agent-collaboration.md` §2.4 / item 111 S5）。
+
+    depth 用父子链在写入时算好落库（不在读时递归）：调用方派生子任务时带
+    `parent_task_id`，用例读父任务 depth +1，超过上限直接拒。读侧永远只看这一列，
+    不会因为父任务被删/改而漂移。
+    """
+
+    __tablename__ = "agent_task"
+    __table_args__ = (
+        Index("ix_agent_task_to_status", "to_agent_id", "status", "created_at"),
+        Index("ix_agent_task_from_created", "from_agent_id", "created_at"),
+        Index("ix_agent_task_parent", "parent_task_id"),
+        CheckConstraint(
+            "status in ('pending','accepted','declined','done','failed')", name="status"
+        ),
+        CheckConstraint("depth >= 0", name="depth_non_negative"),
+        CheckConstraint("from_agent_id <> to_agent_id", name="not_self"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    from_agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    to_agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    title: Mapped[str] = mapped_column(TEXT, nullable=False)
+    brief: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'pending'")
+    )
+    depth: Mapped[int] = mapped_column(SMALLINT, nullable=False, server_default=text("0"))
+    parent_task_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    deadline: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    decline_reason: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    result: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    trace_id: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )

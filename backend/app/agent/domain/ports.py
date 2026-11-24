@@ -12,6 +12,8 @@ from app.agent.domain.models import (
     AgendaKind,
     AgendaStatus,
     AgentConversation,
+    AgentTask,
+    AgentTaskStatus,
     ChatAttachment,
     ChatMessage,
     ChatRole,
@@ -486,4 +488,71 @@ class CalendarEquityPort(Protocol):
         self, account_ids: list[int], *, start: date, end: date
     ) -> list[EquityPoint]:
         """`[start, end]`（含两端）的日快照，缺的日期不出现在结果里。"""
+        ...
+
+
+class AgentTaskRepositoryPort(Protocol):
+    """agent 任务板（`docs/proposal-agent-collaboration.md` §2.4）。
+
+    配额计数与状态推进都放在仓储里做「带条件的单条 SQL」：先用例读、再写会
+    在并发派发时超发；`claim_status` 用 `WHERE status = expected` 保证只有一个人赢。
+    """
+
+    async def create_task(
+        self,
+        *,
+        from_agent_id: int,
+        to_agent_id: int,
+        title: str,
+        brief: str,
+        depth: int,
+        parent_task_id: int | None = None,
+        deadline: datetime | None = None,
+        trace_id: str = "",
+    ) -> AgentTask: ...
+
+    async def get_task(self, task_id: int) -> AgentTask | None:
+        """按 id 取任务（含双方名字）；不存在返回 None。"""
+        ...
+
+    async def list_tasks(
+        self,
+        *,
+        agent_id: int,
+        box: str = "received",
+        status: AgentTaskStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[AgentTask], int]:
+        """`box` = received（to_agent_id）/ sent（from_agent_id）/ all（两边）。返回 (items,total)。"""
+        ...
+
+    async def claim_status(
+        self,
+        *,
+        task_id: int,
+        expected: AgentTaskStatus,
+        target: AgentTaskStatus,
+        decline_reason: str | None = None,
+        result: str | None = None,
+    ) -> AgentTask | None:
+        """原子推进状态：`WHERE id=? AND status=expected`；被别人抢先返回 None。"""
+        ...
+
+    async def count_out_since(self, *, from_agent_id: int, since: datetime) -> int:
+        """该 agent 自 `since` 以来派出的任务数（每日发件配额）。"""
+        ...
+
+    async def count_in_since(self, *, to_agent_id: int, since: datetime) -> int:
+        """该 agent 自 `since` 以来收到的任务数（每日收件配额）。"""
+        ...
+
+    async def count_pair_since(
+        self, *, from_agent_id: int, to_agent_id: int, since: datetime
+    ) -> int:
+        """同一对 agent 自 `since` 以来的派发数（防单点骚扰）。"""
+        ...
+
+    async def agent_exists(self, agent_id: int) -> bool:
+        """目标 agent 是否存在且未删除（派发前置校验）。"""
         ...
