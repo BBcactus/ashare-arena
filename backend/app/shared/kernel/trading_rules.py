@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal
 from enum import StrEnum
 
 from app.shared.kernel.errors import InvalidArgument
@@ -111,12 +111,25 @@ def limit_prices(
     code: str,
     name: str | None = None,
 ) -> tuple[Decimal, Decimal]:
-    """按 `round(昨收 × (1 ± pct), 2)` 计算 (涨停价, 跌停价)。"""
+    """按交易所口径计算 (涨停价, 跌停价)，精确到分。
+
+    - 沪深创科（含 ST）：`round(昨收 × (1 ± pct), 2)`，ROUND_HALF_UP。
+    - 北交所：涨停**向下**取整、跌停**向上**取整。依据是交易所行情字段实测
+      （腾讯 `qt.gtimg.cn` 的 f47/f48 官方涨停价/跌停价）：60 只北交所样本里
+      涨停分叉 29 只全为 floor、跌停分叉 22 只全为 ceil，0 例四舍五入；
+      全市场日线对涨停池/跌停池对拍同向、零反例。两向取整只会让可报区间更窄，
+      不会让越界委托通过，也不会误杀任何合法的分价委托。
+    """
     base = Decimal(prev_close)
     pct = limit_pct(code, name)
-    up = round_price(base * (Decimal(1) + pct))
-    down = round_price(base * (Decimal(1) - pct))
-    return up, down
+    raw_up = base * (Decimal(1) + pct)
+    raw_down = base * (Decimal(1) - pct)
+    if board_of(code) is Board.BSE:
+        return (
+            raw_up.quantize(CENT, rounding=ROUND_DOWN),
+            raw_down.quantize(CENT, rounding=ROUND_UP),
+        )
+    return round_price(raw_up), round_price(raw_down)
 
 
 @dataclass(frozen=True, slots=True)

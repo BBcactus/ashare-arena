@@ -60,6 +60,23 @@ def test_limit_prices_bse_30pct():
     assert limit_prices(Decimal("10.00"), "830799", "艾融软件")[0] == Decimal("13.00")
 
 
+def test_limit_prices_bse_floors_limit_up_and_ceils_limit_down():
+    # 北交所口径：涨停向下取整、跌停向上取整（不是四舍五入）。
+    # 样本来自交易所行情字段（腾讯 qt.gtimg.cn f47/f48）与 zt_pool 实证：
+    # 2026-11-24 复核 60 只北交所，涨停分叉 29 只全为 floor、跌停分叉 22 只全为 ceil，0 例四舍五入。
+    assert limit_prices(Decimal("9.65"), "920489", None) == (Decimal("12.54"), Decimal("6.76"))
+    assert limit_prices(Decimal("32.53"), "920162", None) == (Decimal("42.28"), Decimal("22.78"))
+    assert limit_prices(Decimal("11.23"), "920489", None) == (Decimal("14.59"), Decimal("7.87"))
+    # 830799 是 4/8 开头的北交所代码，同样走 floor/ceil
+    assert limit_prices(Decimal("9.65"), "830799", None) == (Decimal("12.54"), Decimal("6.76"))
+
+
+def test_limit_prices_main_and_gem_still_round_half_up():
+    # 沪深创科在同样的分叉样本上必须仍然是四舍五入，不能被北交所口径带偏。
+    assert limit_prices(Decimal("5.79"), "600000", "浦发银行") == (Decimal("6.37"), Decimal("5.21"))
+    assert limit_prices(Decimal("28.68"), "300750", "宁德时代") == (Decimal("34.42"), Decimal("22.94"))
+
+
 def test_limit_price_rounds_half_up_to_cent():
     # 10.05 × 1.1 = 11.055 → 11.06（四舍五入到分，不是银行家舍入）
     assert limit_prices(Decimal("10.05"), "600000", "浦发银行")[0] == Decimal("11.06")
