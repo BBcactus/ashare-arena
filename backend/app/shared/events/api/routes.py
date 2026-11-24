@@ -30,14 +30,21 @@ from app.shared.events.application.wake import (
     ReapStaleClaims,
     ReapTimeouts,
 )
+from app.shared.events.domain.budget import (
+    CODE_TOKEN_BUDGET,
+    LEVEL_ROOM_DAY,
+    BudgetLimits,
+    day_start,
+)
 from app.shared.events.domain.models import NewEvent, WakeOutcome
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.events.domain.timeouts import TimeoutPolicy
+from app.shared.events.domain.usage import TokenUsage
 from app.shared.events.infrastructure.directory import SqlAccountAudience
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Forbidden, NotFound
+from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import jsonable
 from app.shared.kernel.time import now_utc
@@ -79,6 +86,33 @@ class WakeDoneBody(BaseModel):
     summary: str = Field("", max_length=2000)
     next_at: datetime | None = None
     token_used: int = Field(0, ge=0)
+    #: 计量的拆分口径（item 111 / S1）。**都不传 = 未计量**，不是「消耗 0」：
+    #: 服务端落 `token_measured=False` 并按每次估算记账（见 `domain/budget.py`）。
+    #: claude：input 不含缓存，总量 = input + cache_write + cache_read + output；
+    #: codex：cached 是 input 的子集，总量 = input + output。
+    token_input: int | None = Field(None, ge=0)
+    token_output: int | None = Field(None, ge=0)
+    token_cache_read: int | None = Field(None, ge=0)
+    token_cache_write: int | None = Field(None, ge=0)
+    usage_source: str = Field("", max_length=64, description="claude-result / codex-turn / …")
+
+    def to_usage(self) -> TokenUsage:
+        """归一成 domain 的 `TokenUsage`；一个计数都没给就是未计量。"""
+        if (
+            self.token_input is None
+            and self.token_output is None
+            and self.token_cache_read is None
+            and self.token_cache_write is None
+        ):
+            return TokenUsage.unmeasured(self.usage_source or "unmeasured")
+        return TokenUsage(
+            input=self.token_input or 0,
+            output=self.token_output or 0,
+            cache_read=self.token_cache_read or 0,
+            cache_write=self.token_cache_write or 0,
+            measured=True,
+            source=self.usage_source or "listener",
+        )
 
 
 @router.post("/events")
@@ -286,6 +320,56 @@ async def stream_events(
     )
 
 
+async def _announce_budget_blocked(
+    publish: PublishEvent,
+    *,
+    agent_id: int | None,
+    rejected: list[dict],
+    limits: BudgetLimits,
+) -> None:
+    """超预算时先「知会」再拒（item 111 §硬闸）：每个 agent × 级别 × 当日只发一条事件。
+
+    不指望 agent 自己读到（它的唤醒正是被拦掉的那批），这条事件的读者是**人和后台**：
+    `/admin/events` 能看到「谁在哪一级撞了上限、上限多少、已用多少」。dedupe_key 带日期，
+    同一天反复撞不会刷屏。
+    """
+    now = now_utc()
+    seen: set[tuple[int, str]] = set()
+    for item in rejected:
+        target = int(item["agent_id"]) if item.get("agent_id") else (agent_id or 0)
+        level = str(item.get("level") or "")
+        if (target, level) in seen:
+            continue
+        seen.add((target, level))
+        limit = int(item.get("limit") or 0) or (
+            limits.max_room_tokens_per_day
+            if level == LEVEL_ROOM_DAY
+            else limits.max_agent_tokens_per_day
+        )
+        try:
+            await publish.execute(
+                NewEvent(
+                    type="budget.exceeded",
+                    subject_type="agent",
+                    subject_id=str(target),
+                    payload={
+                        "agent_id": target,
+                        "level": level,
+                        "code": item.get("code", CODE_TOKEN_BUDGET),
+                        "limit": limit,
+                        "used": item.get("used", 0),
+                        "remaining": item.get("remaining", 0),
+                        "wake_id": item.get("wake_id"),
+                    },
+                    dedupe_key=f"budget.exceeded:{target}:{level}:{day_start(now).date()}",
+                    origin="system",
+                ),
+                now=now,
+            )
+        except InvalidArgument:  # 类型没注册时不该把认领整条链路打挂
+            logger.warning("budget.exceeded 未在事件目录登记，跳过知会")
+
+
 @router.post("/wakes/claim")
 async def claim_wakes(
     request: Request,
@@ -301,9 +385,11 @@ async def claim_wakes(
     agent_id = _agent_scope(request, identity, agent_id)
     if not _awake(identity):
         return api_ok({"items": [], "count": 0, "paused": True})
+    limits = BudgetLimits.from_settings(settings)
     async with session_scope() as session:
         store = SqlEventStore(session)
-        claimed = await ClaimWakes(store).execute(limit=limit, agent_id=agent_id)
+        claimer = ClaimWakes(store, limits=limits)
+        claimed = await claimer.execute(limit=limit, agent_id=agent_id)
         if claimed:
             # 谁认领的必须可查：曾在无 wake 目录的情况下出现 dead，排查无从下手
             logger.info(
@@ -314,8 +400,16 @@ async def claim_wakes(
                 len(claimed),
                 [wake.id for wake, _ in claimed],
             )
+        if claimer.rejected:
+            await _announce_budget_blocked(
+                PublishEvent(store, audience=SqlAccountAudience(session)),
+                agent_id=agent_id,
+                rejected=claimer.rejected,
+                limits=limits,
+            )
         # 唤醒项带上事件类型与载荷：listener 要用它写 prompt（它不懂业务，只负责转述）
         events = {wake.event_id: await store.get_event(wake.event_id) for wake, _ in claimed}
+        await store.commit()
 
     items: list[dict[str, Any]] = []
     for wake, run in claimed:
@@ -332,9 +426,13 @@ async def claim_wakes(
                 "access": run.access,
                 "event_type": event.type if event is not None else "",
                 "event_payload": event.payload if event is not None else {},
+                # 单 run 上限由平台给（listener 只是执行端，落库配置变了不用重装它）：
+                # 从这一轮开始计，超过 listener 就掐断进程树
+                "token_budget": limits.max_run_tokens,
             }
         )
-    return api_ok({"items": items, "count": len(items)})
+    # `rejected` 是加成字段（契约只加不改）：listener 只 log 一行，不当错误
+    return api_ok({"items": items, "count": len(items), "rejected": claimer.rejected})
 
 
 @router.get("/wakes")
@@ -382,6 +480,8 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             summary=body.summary,
             next_at=body.next_at,
             token_used=body.token_used,
+            usage=body.to_usage(),
+            unmeasured_charge=settings.budget_unmeasured_run_tokens,
         )
     return api_ok(fact)
 

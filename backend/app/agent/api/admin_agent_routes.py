@@ -30,6 +30,7 @@ from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentReposit
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
 from app.competition.infrastructure.models import Contest, ContestEntry
+from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.domain.models import ApiKey, Mandate
@@ -38,7 +39,10 @@ from app.identity.infrastructure.models import AgentPlaybookLink as AgentPlayboo
 from app.identity.infrastructure.models import UserAccount as UserAccountRow
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
+from app.shared.events.domain.budget import BudgetLimits, day_start
+from app.shared.events.domain.usage import UsageSummary
 from app.shared.events.infrastructure.models import RunRecord, WakePolicy, WakeQueue
+from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.envelope import api_ok
@@ -644,12 +648,205 @@ async def admin_agent_runs(
             "origin": r.origin,
             "access": r.access,
             "token_used": int(r.token_used),
+            # 成本口径（item 111 / S1）：measured=False 表示这一轮**没拿到用量**，不是没消耗
+            "token_measured": bool(r.token_measured),
+            "token_input": int(r.token_input),
+            "token_output": int(r.token_output),
+            "token_cache_read": int(r.token_cache_read),
+            "token_cache_write": int(r.token_cache_write),
+            "token_billed": int(r.token_billed),
+            "usage_source": r.usage_source or "",
+            "room_id": r.room_id,
             "started_at": _iso(r.started_at),
             "ended_at": _iso(r.ended_at),
         }
         for r in rows
     ]
     fact = {"items": items, "count": len(items)}
+    return api_ok(
+        attach_pagination(fact, key="items", page=page, page_size=page_size, total=total or 0)
+    )
+
+
+@router.get("/agents/{agent_id}/cost")
+async def admin_agent_cost(
+    admin: _AdminDep,
+    agent_id: int,
+    days: int = Query(7, ge=1, le=30),
+):
+    """成本视图（item 111 / S1）：某 agent 当日用量、三级上限、剩余额度、近 N 天曲线。
+
+    三个数刻意分开给：`measured_tokens` 是 CLI 自报的实测值，`unmeasured_tokens` 是
+    **没拿到用量时按每次估算记的账**，`total_tokens` 才是计入预算的分子。只报一个总数时
+    「已用 0」会有两种含义（真的没跑 / 跑了但没计量），把两者拆开就没有歧义。
+    """
+    now = now_utc()
+    window_start = day_start(now)
+    series_start = window_start - timedelta(days=days - 1)
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        policy = await session.get(WakePolicy, agent_id)
+        store = SqlEventStore(session)
+        today = await store.summarize_usage_since(agent_id, window_start)
+        skipped_today = await session.scalar(
+            select(func.count()).where(
+                WakeQueue.agent_id == agent_id,
+                WakeQueue.status == "skipped",
+                WakeQueue.created_at >= window_start,
+            )
+        )
+        local_day = func.date_trunc(
+            "day", func.timezone("Asia/Shanghai", RunRecord.started_at)
+        ).label("day")
+        series = list(
+            (
+                await session.execute(
+                    select(
+                        local_day,
+                        func.count().label("runs"),
+                        func.count()
+                        .filter(RunRecord.token_measured.is_(True))
+                        .label("measured_runs"),
+                        func.coalesce(func.sum(RunRecord.token_billed), 0).label("tokens"),
+                    )
+                    .where(
+                        RunRecord.agent_id == agent_id,
+                        RunRecord.started_at >= series_start,
+                    )
+                    .group_by(local_day)
+                    .order_by(local_day)
+                )
+            ).all()
+        )
+    limits = BudgetLimits.from_settings(settings).with_policy(
+        policy.budget if policy is not None else None
+    )
+    billed = today.billed
+    fact = {
+        "agent_id": agent_id,
+        "agent_name": agent.name,
+        "day": window_start.date().isoformat(),
+        "today": {
+            **today.as_dict(),
+            "skipped_wakes": int(skipped_today or 0),
+        },
+        "limits": {
+            "max_run_tokens": limits.max_run_tokens,
+            "max_agent_tokens_per_day": limits.max_agent_tokens_per_day,
+            "max_room_tokens_per_day": limits.max_room_tokens_per_day,
+            "unmeasured_run_tokens": limits.unmeasured_run_tokens,
+            # 上限是从哪来的：policy=该 agent 的 wake_policy 覆盖过，default=全局默认
+            "agent_day_source": (
+                "policy"
+                if (policy is not None and policy.budget.get("max_tokens_per_day"))
+                else "default"
+            ),
+        },
+        "remaining": {
+            "agent_day": max(0, limits.max_agent_tokens_per_day - billed),
+            "run": limits.max_run_tokens,
+        },
+        "days": [
+            {
+                "date": row.day.date().isoformat(),
+                "runs": int(row.runs),
+                "measured_runs": int(row.measured_runs),
+                "total_tokens": int(row.tokens),
+            }
+            for row in series
+        ],
+    }
+    return api_ok(fact)
+
+
+@router.get("/cost")
+async def admin_cost_overview(
+    admin: _AdminDep,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+):
+    """成本总览（item 111 / S1）：每个 agent 当日用量 + 剩余额度，用量高的排前面。
+
+    这是「后台能看到 agent 日消耗」的那一屏。未计量的轮次同样计入 `total_tokens`，
+    另外单列 `unmeasured_runs`——看到它有值就说明这一列是**估算**，不是实测。
+    """
+    now = now_utc()
+    window_start = day_start(now)
+    async with session_scope() as session:
+        total = await session.scalar(select(func.count()).select_from(AgentRow))
+        agents = list(
+            (
+                await session.execute(
+                    select(AgentRow).order_by(AgentRow.id).offset((page - 1) * page_size).limit(page_size)
+                )
+            ).scalars()
+        )
+        ids = [a.id for a in agents]
+        usage: dict[int, Any] = {}
+        if ids:
+            rows = (
+                await session.execute(
+                    select(
+                        RunRecord.agent_id,
+                        func.count().label("runs"),
+                        func.count()
+                        .filter(RunRecord.token_measured.is_(True))
+                        .label("measured_runs"),
+                        func.coalesce(
+                            func.sum(RunRecord.token_billed)
+                            .filter(RunRecord.token_measured.is_(True)),
+                            0,
+                        ).label("measured_tokens"),
+                        func.count()
+                        .filter(RunRecord.token_measured.is_(False))
+                        .label("unmeasured_runs"),
+                        func.coalesce(
+                            func.sum(RunRecord.token_billed)
+                            .filter(RunRecord.token_measured.is_(False)),
+                            0,
+                        ).label("unmeasured_tokens"),
+                    )
+                    .where(
+                        RunRecord.agent_id.in_(ids),
+                        RunRecord.started_at >= window_start,
+                    )
+                    .group_by(RunRecord.agent_id)
+                )
+            ).all()
+            usage = {int(r.agent_id): r for r in rows}
+        policies = {
+            p.agent_id: dict(p.budget)
+            for p in (
+                await session.execute(select(WakePolicy).where(WakePolicy.agent_id.in_(ids)))
+            ).scalars()
+        } if ids else {}
+
+    base = BudgetLimits.from_settings(settings)
+    items = []
+    for agent in agents:
+        row = usage.get(agent.id)
+        summary = UsageSummary(
+            runs=int(getattr(row, "runs", 0) or 0),
+            measured_runs=int(getattr(row, "measured_runs", 0) or 0),
+            measured_tokens=int(getattr(row, "measured_tokens", 0) or 0),
+            unmeasured_runs=int(getattr(row, "unmeasured_runs", 0) or 0),
+            unmeasured_tokens=int(getattr(row, "unmeasured_tokens", 0) or 0),
+        )
+        limit = base.with_policy(policies.get(agent.id)).max_agent_tokens_per_day
+        items.append(
+            {
+                "agent_id": agent.id,
+                "agent_name": agent.name,
+                "status": agent.status,
+                **summary.as_dict(),
+                "limit": limit,
+                "remaining": max(0, limit - summary.billed),
+            }
+        )
+    items.sort(key=lambda item: item["total_tokens"], reverse=True)
+    fact = {"day": window_start.date().isoformat(), "items": items, "count": len(items)}
     return api_ok(
         attach_pagination(fact, key="items", page=page, page_size=page_size, total=total or 0)
     )

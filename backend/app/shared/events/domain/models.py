@@ -36,6 +36,9 @@ class WakeStatus(StrEnum):
     DEAD = "dead"
     COALESCED = "coalesced"
     DISCARDED = "discarded"
+    #: 认领时被预算闸挡掉的唤醒（item 111）：不是失败、也不是人工结论，是「今天额度用完了」。
+    #: 与 `dead` 分开是为了让「预算拒绝」在统计上可数，不被算进失败率。
+    SKIPPED = "skipped"
 
 
 class RunState(StrEnum):
@@ -153,6 +156,17 @@ class RunRecord:
     access: str = AccessLevel.HELD.value
     #: listener 最近一次自报「这个 run 还在跑」的时间（存活判定，见 `ReapTimeouts`）
     last_heartbeat_at: datetime | None = None
+    #: 这一轮有没有真拿到 CLI 自报的 usage（False = 未计量，**不等于消耗 0**）
+    token_measured: bool = False
+    token_input: int = 0
+    token_output: int = 0
+    token_cache_read: int = 0
+    token_cache_write: int = 0
+    #: 计入预算的分子（计量值，或未计量时按每次估算记账；见 domain/budget.py）
+    token_billed: int = 0
+    usage_source: str = ""
+    #: 群聊轮次的房间号（从 `human.directive` 载荷带下来，单 room 日限额靠它汇总）
+    room_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

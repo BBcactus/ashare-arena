@@ -12,6 +12,11 @@ CLI 输出各家格式不同，由 `StreamParser` 按 preset 归一成三类信�
 被截断后残留的 `tokens="…" type="…" time="…">`）不属于 agent 正文，不该出现在用户
 对话里。过滤集中在 `_is_acp_notice`（整行丢弃）与 `_strip_acp_noise`（文本剥离）
 两个函数，所有 `delta` 出口都过 `feed` 的统一清洗；将来 ACP 改标记只改这两个函数。
+
+**token 计量与单 run 硬闸**（item 111 / S1）：`StreamParser` 顺手把 CLI 自报的 usage 归一成
+`TokenUsage`（口径见 `listener/usage.py`），`run_cli_streaming` 每收一行就看一眼累计量，
+超过 `token_limit` 就杀进程树并把这一轮标成 `token_cutoff`——这是平台**唯一**能在本轮结束前
+发现「这一轮烧超了」的地方（`wake.done` 是事后）。已经烧掉的部分照常上报，不写 0。
 """
 from __future__ import annotations
 
@@ -27,6 +32,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.agent.listener.usage import CLI_CLAUDE, CLI_CODEX, TokenUsage
+
 logger = logging.getLogger(__name__)
 
 #: 一次 run 的默认上限（15 分钟；超过由平台按超时分档代关，见 agent-bridge §5）
@@ -40,9 +47,11 @@ CANCEL_POLL_SECONDS = 1.0
 #: 对话轮（human 指令）等不起 15 分钟：CLI 挂住要尽快失败并让前端可重试
 CHAT_RUN_TIMEOUT_SECONDS = float(os.environ.get("ARENA_CHAT_RUN_TIMEOUT", "240"))
 
-#: 解析器类型：raw = 原样透传（逐行文本），claude = stream-json（含 partial messages）
+#: 解析器类型：raw = 原样透传（逐行文本），claude = stream-json（含 partial messages），
+#: codex = `codex exec --json` 的 JSONL 事件流
 PARSER_RAW = "raw"
 PARSER_CLAUDE = "claude"
+PARSER_CODEX = "codex"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,8 +86,11 @@ PRESETS: dict[str, CliPreset] = {
     ),
     "codex": CliPreset(
         name="codex",
-        command=("codex", "exec", "-"),
-        resume=("codex", "exec", "resume", "{session_id}", "-"),
+        # 不加 `--json` 时 usage 只以人类可读的 `tokens used / 14,482` 打在 stderr，
+        # 拆不出 input/output，也没法做单 run 硬闸（实测 codex-cli 0.171.0）
+        command=("codex", "exec", "--json", "-"),
+        parser=PARSER_CODEX,
+        resume=("codex", "exec", "resume", "--json", "{session_id}", "-"),
     ),
     # 兼容其它 agent CLI：只要能「无头吃 stdin、把回答写 stdout」就能接
     # （qwen-code / dsh / workerbuddy 等，命令名与参数按各自文档填；不支持无头模式的只能走 pty，另议）
@@ -169,6 +181,10 @@ class RunResult:
     session_id: str = ""
     #: CLI 报的 token 用量（input_tokens/output_tokens/total_cost_usd），没有就是空
     usage: dict[str, float] = field(default_factory=dict)
+    #: 归一后的本轮 token 用量（口径见 `listener/usage.py`）；`measured=False` = 没拿到
+    token_usage: TokenUsage = field(default_factory=TokenUsage)
+    #: 本轮撞到单 run token 上限被 listener 掐断（与超时/中断区分：这是预算判定）
+    token_cutoff: bool = False
 
     @property
     def ok(self) -> bool:
@@ -279,6 +295,7 @@ async def run_cli_streaming(
     on_thinking: Callable[[str], Awaitable[None]] | None = None,
     on_block: Callable[[dict], Awaitable[None]] | None = None,
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
+    token_limit: int | None = None,
 ) -> RunResult:
     """同 `run_cli`，但逐行把 stdout 解析成增量/进度交给回调。
 
@@ -289,6 +306,8 @@ async def run_cli_streaming(
     - `on_thinking`：思考增量（上游自行累计/节流）；
     - `on_block`：结构化消息块（trade / quote，由 MCP 工具结果映射而来）；
     - `cancel_check`：每秒问一次「用户是否要求中断」，是就杀进程树；
+    - `token_limit`：本轮 token 上限，累计用量越过就杀进程树并标 `token_cutoff`
+      （只认 CLI 自报的 usage，拿不到 usage 的 CLI 这里不会误杀）；
     - stderr 边跑边排空（否则 verbose 输出会把管道写满卡死进程），逐行转进度。
     """
     started = time.monotonic()
@@ -298,6 +317,7 @@ async def run_cli_streaming(
     stderr_chunks: list[str] = []
     first_output_s: float | None = None
     cancelled = False
+    token_cutoff = False
     parser = StreamParser(preset.parser)
 
     try:
@@ -314,7 +334,7 @@ async def run_cli_streaming(
         return RunResult(exit_code=127, stdout="", stderr=f"命令不存在：{argv[0]}", duration_s=0.0)
 
     async def pump_stdout() -> None:
-        nonlocal first_output_s
+        nonlocal first_output_s, token_cutoff
         assert process.stdout is not None
         while True:
             raw = await process.stdout.readline()
@@ -340,6 +360,18 @@ async def run_cli_streaming(
                         await on_progress(str(value))
                 elif kind == "session" and on_session is not None:
                     await on_session(str(value))
+            # 单 run 硬闸：CLI 每报一次 usage 就看一眼累计量，越过就立刻掐断，
+            # 不等这一轮自己跑完（刻意的：越早掐越省）。已烧掉的部分照常上报。
+            if token_limit and not token_cutoff and parser.observed.total > token_limit:
+                token_cutoff = True
+                logger.warning(
+                    "单 run token 超限 %s > %s，掐断进程（session=%s）",
+                    parser.observed.total,
+                    token_limit,
+                    parser.session_id or "-",
+                )
+                await _kill_tree(process)
+                return
 
     async def pump_stderr() -> None:
         assert process.stderr is not None
@@ -402,6 +434,8 @@ async def run_cli_streaming(
         first_output_s=first_output_s,
         session_id=parser.session_id,
         usage=dict(parser.usage),
+        token_usage=parser.observed,
+        token_cutoff=token_cutoff,
     )
 
 
@@ -415,14 +449,30 @@ class StreamParser:
     def __init__(self, parser: str = PARSER_RAW) -> None:
         self.parser = parser
         self.session_id = ""
-        #: claude result 里的 token 用量
+        #: claude result 里的 token 用量（原样，含 total_cost_usd）
         self.usage: dict[str, float] = {}
+        #: 归一后的本轮累计用量（口径见 `listener/usage.py`；未计量 = measured False）
+        self.token_usage: TokenUsage = TokenUsage.unmeasured(
+            "unmeasured" if parser != PARSER_RAW else "raw"
+        )
+        #: claude 单次 API 调用的快照（一次 agent 回合里可能调好几次模型，按次累加）
+        self._call_usage: TokenUsage = TokenUsage.unmeasured()
         #: claude 没开 partial 时只有整段 `assistant`，用它兜底；已流式则忽略避免重复
         self._partial_seen = False
         #: tool_use id → {name, input}：tool_result 回来时按 id 找回工具名
         self._tool_calls: dict[str, dict] = {}
         #: 已经产出过消息块的 tool_use id（同一结果只出一张卡）
         self._blocked_tools: set[str] = set()
+
+    @property
+    def observed(self) -> TokenUsage:
+        """到目前为止看到的用量，**含还没结算的那次调用**。
+
+        流式 usage 先落在 `_call_usage`（同一次调用的累计快照），下一次 `message_start`
+        或 `result` 才结算进 `token_usage`。闸门与 `RunResult` 必须读这里：读 `token_usage`
+        会漏掉「正在跑的这一轮」，单 run 上限要等这一轮结束才生效就失去意义了。
+        """
+        return self.token_usage.plus(self._call_usage)
 
     def feed(self, line: str) -> list[tuple[str, object]]:
         if not line.strip():
@@ -431,6 +481,8 @@ class StreamParser:
             return []
         if self.parser == PARSER_CLAUDE:
             events = self._feed_claude(line)
+        elif self.parser == PARSER_CODEX:
+            events = self._feed_codex(line)
         else:
             text = _delta_of(line)
             events = [("delta", text)] if text else []
@@ -470,6 +522,9 @@ class StreamParser:
             sid = str(obj.get("session_id") or "")
             if sid:
                 self.session_id = sid
+            # 最后一次调用的快照还没结算进本轮（没有下一条 message_start 了）
+            self.token_usage = self.token_usage.plus(self._call_usage)
+            self._call_usage = TokenUsage.unmeasured()
             self._collect_usage(obj)
             if self._partial_seen:
                 return []
@@ -478,7 +533,11 @@ class StreamParser:
         return []
 
     def _collect_usage(self, obj: dict) -> None:
-        """把 result 事件里的 usage/cost 收起来（验收「token 降 ≥50%」用）。"""
+        """收 result 事件的 usage/cost。
+
+        result 是**整轮**的权威终值（一次 agent 回合里可能调了好几次模型，各项是总和），
+        所以和流式攒下来的值取逐项较大者：既有实时闸门要的快照，又不会被中途的快照低估。
+        """
         usage = obj.get("usage")
         if isinstance(usage, dict):
             for key in ("input_tokens", "output_tokens"):
@@ -488,12 +547,88 @@ class StreamParser:
             cached = usage.get("cache_read_input_tokens")
             if isinstance(cached, (int, float)):
                 self.usage["cache_read_input_tokens"] = float(cached)
+            self.token_usage = self.token_usage.grown(
+                TokenUsage.from_raw(CLI_CLAUDE, usage, source="claude-result")
+            )
         cost = obj.get("total_cost_usd")
         if isinstance(cost, (int, float)):
             self.usage["total_cost_usd"] = float(cost)
 
+    # -- codex `exec --json` -------------------------------------------
+
+    def _feed_codex(self, line: str) -> list[tuple[str, object]]:
+        """`codex exec --json` 的 JSONL 事件流（实测 codex-cli 0.171.0）。
+
+        事件：`thread.started`（会话号）/ `item.started|item.updated|item.completed`
+        （每项一个 item，agent 正文在 `item.completed` 且 `item.type == "agent_message"`）/
+        `turn.completed`（带 `usage`，**是整条 thread 的累计值**，所以只能取大不能相加）/
+        `turn.failed` / `error`（读 stderr 那行人类可读的错）。
+        """
+        text = line.strip()
+        if not text.startswith("{"):
+            return [("delta", line)] if text else []
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            return [("delta", line)]
+        if not isinstance(obj, dict):
+            return []
+        kind = obj.get("type")
+        if kind == "thread.started":
+            sid = str(obj.get("thread_id") or "")
+            if not sid:
+                return []
+            self.session_id = sid
+            return [("session", sid), ("progress", "已启动")]
+        if kind == "item.completed":
+            item = obj.get("item") or {}
+            if not isinstance(item, dict):
+                return []
+            itype = item.get("type")
+            if itype == "agent_message":
+                value = item.get("text")
+                return [("delta", value)] if isinstance(value, str) and value else []
+            if itype == "reasoning":
+                value = item.get("text")
+                return [("thinking", value)] if isinstance(value, str) and value else []
+            # 命令执行/文件编辑等：只报一行过程提示，正文别混进对话
+            label = item.get("command") or itype
+            return [("progress", f"{itype or '工具'}：{label}")] if itype else []
+        if kind == "turn.completed":
+            usage = obj.get("usage")
+            if isinstance(usage, dict):
+                self.token_usage = self.token_usage.grown(
+                    TokenUsage.from_raw(CLI_CODEX, usage, source="codex-turn")
+                )
+            return []
+        if kind == "turn.failed":
+            err = obj.get("error") or {}
+            message = err.get("message") if isinstance(err, dict) else None
+            return [("progress", f"失败：{message or 'codex 报错'}")]
+        if kind == "error":
+            message = obj.get("message")
+            return [("progress", f"失败：{message or 'codex 报错'}")]
+        return []
+
     def _feed_stream_event(self, event: dict) -> list[tuple[str, object]]:
         etype = event.get("type")
+        if etype == "message_start":
+            # 一次 API 调用开始：把上一次调用的量结算进本轮，再开新的一次。
+            # 单次调用内的 usage 是累计快照（取大），跨调用才是相加。
+            self.token_usage = self.token_usage.plus(self._call_usage)
+            message = event.get("message") or {}
+            usage = message.get("usage") if isinstance(message, dict) else None
+            self._call_usage = TokenUsage.from_raw(
+                CLI_CLAUDE, usage if isinstance(usage, dict) else None, source="claude-stream"
+            )
+            return []
+        if etype == "message_delta":
+            usage = event.get("usage")
+            if isinstance(usage, dict):
+                self._call_usage = self._call_usage.grown(
+                    TokenUsage.from_raw(CLI_CLAUDE, usage, source="claude-stream")
+                )
+            return []
         if etype == "content_block_delta":
             delta = event.get("delta") or {}
             dtype = delta.get("type")

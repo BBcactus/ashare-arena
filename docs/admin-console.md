@@ -83,7 +83,7 @@ POST /api/v1/admin/auth/login  {username, password}
 │   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
 ├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除）
 ├─ /admin/users                 用户管理（列表 / 新建 / 重置口令 / 启停用 / 删除）
-├─ /admin/agents                Agent 管理（列表 / 存活筛选 / 暂停·恢复·停用 / 详情抽屉：概览 / 风控 / 凭据 / 运行账 / 记忆 / 审计）
+├─ /admin/agents                Agent 管理（列表 / 存活筛选 / 暂停·恢复·停用 / 详情抽屉：概览 / 风控 / 凭据 / 运行账 / 成本 / 记忆 / 审计）
 ├─ /admin/config                配置中心
 ├─ /admin/risk                  风控与运维
 ├─ /admin/datasources           数据接口管理
@@ -423,6 +423,8 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/agents/{id}/apikeys` | `agent:agent:read`（脱敏，无 `key_hash`） |
 | POST | `/admin/agents/{id}/apikeys/{key_id}/revoke` | `agent:credential:rotate`（置 revoked 不删行；跨 agent 404 `apikey.not_found`） |
 | GET | `/admin/agents/{id}/audit` | `audit:log:read` |
+| GET | `/admin/agents/{id}/cost?days=7` | `agent:agent:read`（当日用量分实测/估算、四档上限、剩余额度、被拦次数、近 N 天曲线；口径见 [cost-budget](cost-budget.md)） |
+| GET | `/admin/cost?page=&page_size=` | `agent:agent:read`（全平台按当日消耗倒序，用于「谁最贵」） |
 
 > 强制撤销全部 session（`/sessions/revoke`）与重签 apikey（`/apikey/rotate`）尚未建设。
 

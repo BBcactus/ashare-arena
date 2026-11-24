@@ -24,6 +24,7 @@ code_anchor: [docs, scripts/check_docs.py]
 |---|---|---|
 | 改撮合 / 交易账务 | [trading-engine](trading-engine.md) | [trading-rules-reference](trading-rules-reference.md) → [account-ledger](account-ledger.md) → [risk-control](risk-control.md) → [data-model](data-model.md) 交易节 → [testing](testing.md) |
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
+| 改 token 计量 / 预算闸 | [cost-budget](cost-budget.md) | [agent-listener](agent-listener.md) 计量与单 run 闸 → [event-catalog](event-catalog.md) 的 `budget.*` → [data-model](data-model.md) run_record |
 | 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
 | 写前端页面 | `frontend/CLAUDE.md` | **[standards/](standards/README.md)（先读，参数/单位/时间/组件/标签全在这里）** → [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
 | 改接口参数 / 字段 / 单位 | **[standards/api-contract](standards/api-contract.md)** | [api-reference](api-reference.md) → [data-model](data-model.md) → [consistency-audit-2026-11-23](consistency-audit-2026-11-23.md)（台账） |
@@ -77,6 +78,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [agent-wake-flow](agent-wake-flow.md) | 唤醒流转（事件→队列→claim→CLI→收尾）/ 四种会话 / prompt 拼接 |
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 |
+| [cost-budget](cost-budget.md) | token 计量口径 / 三级硬闸（单 run·单 agent 日·单 room 日）/ 成本视图 |
 | [agent-lifecycle](agent-lifecycle.md) | agent 身份与状态迁移 |
 | [agent-onboarding](agent-onboarding.md) | 首次配置向导 / 与 owner 的初始化问答 / agent 自读的接入七步（`/api/v1/install.md`、`/api/v1/install/{engine}.md`、技能包 `/api/v1/skill.zip`） |
 | [agent-chat-latency](agent-chat-latency.md) | 对话时延基线 / 分层归因 |

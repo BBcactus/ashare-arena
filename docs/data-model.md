@@ -585,7 +585,7 @@ id              bigint PK
 agent_id        bigint
 event_id        bigint
 priority        smallint
-status          text        -- queued 排队 / claimed 已认领 / running 执行中 / done 已投递 / dead 死信 / coalesced 已合并
+status          text        -- queued 排队 / claimed 已认领 / running 执行中 / done 已投递 / dead 死信 / coalesced 已合并 / skipped 预算拦下
 attempts        int
 run_after       timestamptz -- 退避后的重试时间
 claimed_at      timestamptz
@@ -594,14 +594,33 @@ created_at      timestamptz
 
 ### run_record（一次唤醒的运行记录）
 ```
-id              bigint PK
-agent_id        bigint
-session_id      text
-state           text        -- running/ok/failed/timeout
-outcome         text        -- acted/noop/blocked（由 wake.done 写）
-token_used      int
+id                    bigint PK
+agent_id              bigint
+session_id            text
+state                 text        -- running/ok/failed/timeout
+outcome               text        -- acted/noop/blocked（由 wake.done 写）
+token_used            int         -- 计入预算的量：实测总量，或未计量时的估算值
+token_measured        boolean     -- 本轮用量是不是真测到的（false = CLI 没报）
+token_input           bigint      -- 以下是 CLI 原始计数，未计量时全 0
+token_output          bigint
+token_cache_read      bigint
+token_cache_write     bigint
+token_billed          bigint      -- = token_used，预算求和只读这一列
+usage_source          text        -- claude-result / claude-stream / codex-turn / cutoff:* / unmeasured / legacy
+room_id               bigint NULL -- 群聊唤醒所属房间（私聊与平台事件为 null）
 started_at / ended_at
+last_heartbeat_at     timestamptz
+CREATE INDEX ix_run_record_room_started (room_id, started_at)   -- 单房间日预算
 ```
+
+> **token_used 与 token_billed 为什么是两列**：`token_used` 是老契约（运行账页面、审计导出都在读），
+> `token_billed` 是预算口径的唯一来源。两者在收尾时同时写入，取值相同；分列是为了以后能只改预算口径
+> 而不动已发布字段。**求和只认 `token_billed`**——`SUM(token_used)` 会把「还没回填的历史行」和
+> 「口径调整后的行」混在一起。
+>
+> **未计量不记 0**：CLI 没报 usage 时 `token_measured=false`、四个明细列全 0，`token_billed` 按
+> `budget_unmeasured_run_tokens`（默认 5 万）估算入账。理由：写 0 等于「这轮免费」，会让预算永远
+> 撞不到；写估算值是上界方向的一致假设，并且 `token_measured=false` 让后台能看出这是估的。
 
 ## 3. 身份与接入（identity）
 

@@ -180,11 +180,33 @@ async def test_token_budget_under_limit_still_wakes() -> None:
 
 @pytest.mark.asyncio
 async def test_dirty_token_budget_does_not_mute() -> None:
-    """预算值解析不出来（脏 JSONB）时按「不限额」处理，不能读成 0 把链路静音。"""
-    store = FakeStore({"max_tokens_per_day": "not-a-number"}, tokens_used=10**9)
+    """预算值解析不出来（脏 JSONB）时回落**全局默认 100M**，不能读成 0 把链路静音。
+
+    item 111 之前 agent 没配 `max_tokens_per_day` 就等于不限；现在默认值对所有 agent
+    生效，所以「脏数据」的语义从「不限额」变成「按默认值算」——这里钉住的是它没有变成 0。
+    """
+    store = FakeStore({"max_tokens_per_day": "not-a-number"}, tokens_used=1_000)
     assert (await _publish(store, event_type=P1_TYPE, now=_at(10))).woken_agents == [
         AGENT_ID
     ]
+
+
+@pytest.mark.asyncio
+async def test_dirty_token_budget_still_honors_global_default() -> None:
+    """脏值回落默认值时仍然是**限额**，不是免检：超过 100M 照样被拒并留原因。"""
+    store = FakeStore({"max_tokens_per_day": "not-a-number"}, tokens_used=10**8)
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10))
+    assert receipt.woken_agents == []
+    assert receipt.skipped_reasons == {AGENT_ID: SKIP_TOKEN_BUDGET}
+
+
+@pytest.mark.asyncio
+async def test_agent_without_token_budget_key_is_still_capped() -> None:
+    """没配 `max_tokens_per_day` 的 agent 也进闸（默认 100M）——以前它完全不受限。"""
+    store = FakeStore({}, tokens_used=10**8)
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10))
+    assert receipt.skipped_reasons == {AGENT_ID: SKIP_TOKEN_BUDGET}
+    assert store.enqueued == []
 
 
 # --------------------------------------------------------------------- 唤醒笔数

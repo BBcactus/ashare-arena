@@ -412,7 +412,7 @@ A 只能向 owner 提议，owner 手动唤醒 B。
 
 | # | 切片 | 做什么 | done means | 规模 | 依赖 |
 |---|---|---|---|---|---|
-| S1 | 成本计量与硬闸 | claude/codex usage 入库；cache token 口径；单 run / 单 agent / 单 room 三级上限；P0 白名单；按 agent/role 的成本视图 | 一次真实 run 后 `token_used>0`；构造 10M 的 run 能在上限被杀；超预算的下一轮被 `token_budget` 拒绝；后台能看到 agent 日消耗 | M（3–4 天） | 无 |
+| S1 ✅ | 成本计量与硬闸 | claude/codex usage 入库；cache token 口径；单 run / 单 agent / 单 room 三级上限；P0 白名单；按 agent/role 的成本视图 | 一次真实 run 后 `token_used>0`；构造 10M 的 run 能在上限被杀；超预算的下一轮被 `token_budget` 拒绝；后台能看到 agent 日消耗 | M（3–4 天） | 无（已落地 2026-11-24，见 [cost-budget](cost-budget.md) 与 `changelog.md`） |
 | S2 | 角色 `kind` + 非交易硬闸 | `Role` 加 kind/capabilities/trading_enabled/budget/run_profile/output_contract；交易用例最外层拒绝；MCP 工具按 capability 过滤；prompt 分支；3 个预设 | 非交易角色即使 owner full 调 `order_place` 也返回 `role.trading_disabled`；`tools/list` 不含 `order_*`；prompt 不再自称交易 agent；3 个预设可见 | M（3–5 天） | 无（可与 S1 并行） |
 | S3 | 深度运行档位 | claim 下发 `run_timeout`；安装脚本透出 `--run-timeout`；角色档位；超时 `partial` + checkpoint + 最多 1 次续跑；心跳带 tokens | 20 分钟研究任务在默认安装下能跑完；900s 的交易 wake 不被放宽；超时后能续 1 次且不会无限续；cancel 仍即时生效 | M（2–4 天） | S2 的 run_profile |
 | S4 | 群聊免 @（digest） | room.reply_mode；`room.digest` P2 + coalesce；room_noop；房间级限额；`@all` 降级与 owner-only；agent 发言不触发 | digest 房里 10 条消息最多触发 1 次/agent/10 分钟；agent 能显式 skip；`@all` 不再产生 8 条 P0；100 条消息 soak 不出现 A↔B 循环 | L（5–7 天） | S1 的 room 预算、S2 的 capabilities（可选） |

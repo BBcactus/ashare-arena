@@ -17,7 +17,7 @@ import os
 import shutil
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -407,6 +407,9 @@ class Listener:
     async def _run_session(self, item: dict[str, Any]) -> SessionOutcome | None:
         claimed_at = time.monotonic()
         session_id = str(item.get("session_id") or "")
+        # 单 run token 上限由认领回执下发（`budget.max_run_tokens`）；0/缺省 = 不设闸
+        # （老服务端不回这个字段，listener 升级后照样能跑，只是没有单 run 硬闸）
+        run_token_limit = int(item.get("token_budget") or 0) or None
         if not session_id:
             logger.warning("唤醒项缺 session_id，跳过：%s", item)
             return None
@@ -424,7 +427,7 @@ class Listener:
                 await self.client.set_cli_session(self.config.cli, "")
             elif event_type == "agent.deleted":
                 await self._retire(reason)
-            await self.client.done(session_id, "skipped", reason)
+            await self.client.done(session_id=session_id, outcome="skipped", summary=reason)
             logger.info("生命周期事件 %s：%s", event_type, reason)
             return None
 
@@ -557,6 +560,7 @@ class Listener:
                 env=env,
                 timeout=run_timeout,
                 command=command,
+                token_limit=run_token_limit,
                 on_line=on_line,
                 on_progress=on_progress,
                 on_thinking=on_thinking,
@@ -569,6 +573,8 @@ class Listener:
                 and attempt == 0
                 and not result.cancelled
                 and not result.timed_out
+                # 撞了 token 上限是预算判定，不是会话过期：重跑只会再烧一遍
+                and not result.token_cutoff
                 and (not result.ok or not result.stdout.strip())
             ):
                 # 会话过期/换机：清掉会话号，退回全量 prompt 再跑一次
@@ -630,6 +636,15 @@ class Listener:
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
+            elif result.token_cutoff:
+                # 撞到单 run 上限被自己掐断：半截内容保留，前端显示可继续
+                await writer.error(
+                    f"本轮 token 用量超过单次上限（{run_token_limit or 0}），已中止",
+                    exit_code=result.exit_code,
+                    token_cutoff=True,
+                    duration_s=round(result.duration_s, 1),
+                    timing=timing,
+                )
             elif text:
                 await writer.done(
                     text,
@@ -676,21 +691,42 @@ class Listener:
             int(timing.get("input_tokens") or 0),
             int(timing.get("output_tokens") or 0),
         )
+        logger.info(
+            "turn.tokens session=%s cli=%s measured=%s total=%d (in=%d out=%d cache_r=%d "
+            "cache_w=%d) cutoff=%s",
+            session_id,
+            cli,
+            result.token_usage.measured,
+            result.token_usage.total,
+            result.token_usage.input,
+            result.token_usage.output,
+            result.token_usage.cache_read,
+            result.token_usage.cache_write,
+            result.token_cutoff,
+        )
 
         outcome = DEFAULT_OUTCOME if result.ok else "blocked"
         summary = result.summary()
-        # 本轮消耗的 token 上报给服务端（`run_record.token_used`）：这是
-        # `budget.max_tokens_per_day` 的唯一数据源，不上报等于这条预算永远不生效。
-        # CLI 自报的 usage 与入口（claude/codex/opencode）有关，缺就不加（= 0）。
-        tokens_used = int(timing.get("input_tokens") or 0) + int(
-            timing.get("output_tokens") or 0
-        )
+        if result.token_cutoff:
+            summary = f"本轮 token 超过单次上限（{run_token_limit or 0}），已中止：{summary}"
+        # 本轮消耗上报给服务端（`run_record.token_*`）：这是三级 token 预算的唯一数据源。
+        # `usage` 里带的是**归一后的四个计数**（input 不含缓存，见 `listener/usage.py`）；
+        # 没拿到 usage 时只带 `usage_source`，服务端据此记「未计量」并按估算入账——
+        # 绝不能传 0 假装零消耗（那会让预算永不生效，也看不出接线断了）。
+        usage = result.token_usage
+        if result.token_cutoff:
+            # 掐断的轮次照实上报「掐断前烧掉的量」，来源标 cutoff，别和正常完成混在一起
+            usage = replace(
+                usage,
+                source=("cutoff:" + (usage.source or cli)) if usage.measured else "cutoff",
+            )
         try:
             await self.client.done(
                 session_id=session_id,
                 outcome=outcome,
                 summary=summary,
-                token_used=tokens_used,
+                token_used=usage.total,
+                usage=usage.wire(),
             )
         except Exception:
             logger.exception("wake.done 失败（服务端会代关）：%s", session_id)

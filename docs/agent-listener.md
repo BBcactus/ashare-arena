@@ -150,6 +150,53 @@ sequenceDiagram
 | 长任务并发 | 单个 session 跑满 15 分钟仍未收尾，允许并起第二个（不阻塞其他事件），但同 agent 最多 2 并发 |
 | 超时代关 | 判据是**心跳存活**不是运行时长：run 的 `last_heartbeat_at` 超过 90 秒没被报活 → 系统代关，记 `timeout`；再按任务类型的分档上限兜底（agent 会话 6 小时 / 模型调用 1 小时 / 采集 30 分钟）。认领后崩溃超租约 120s 回队重试 |
 
+## 7.1 成本计量与单 run 硬闸
+
+> 口径只有一份：`backend/app/agent/listener/usage.py`（listener 随包发布，不能 import 服务端内部模块，
+> 所以这里自包含一份；服务端 `shared/events/domain/usage.py` 只认线格式，不再解析 CLI 输出）。
+
+### 7.1.1 三条 CLI 通道的真实 usage 来源
+
+| CLI | 命令 | usage 在哪 | 总量口径 |
+|---|---|---|---|
+| claude | `claude -p --output-format stream-json --verbose --include-partial-messages` | `message_start` 的 `message.usage`（流式，先到）与 `result` 的 `usage`（收尾，权威） | `input + cache_creation_input + cache_read_input + output` |
+| codex | `codex exec --json -`（resume 同样带 `--json`） | `turn.completed` 的 `usage` | `input + output`，其中 `cached_input_tokens` **从 input 里扣出来**放进 `cache_read` |
+
+两条容易踩的口径：
+
+- **Anthropic 的 `input_tokens` 不含缓存**。实测同一会话第二轮 `input_tokens=198` 而
+  `cache_read_input_tokens=32256`：只加 input+output 会把命中缓存的那几万 token 记成 0，
+  于是「省钱的缓存」在账上等于没发生。所以总量必须四项相加。
+- **OpenAI 的 `cached_input_tokens` 是 input 的子集**。再单独加一遍就是重复计费。
+  `usage.py` 里先把 cached 从 input 扣掉，再按四项相加，两条 CLI 因此共用同一个总量公式。
+- **`turn.completed` 是累计快照不是增量**：同一条 codex 会话里第二轮 `input_tokens` ≈ 首轮的两倍。
+  同一次调用内取大（`grown`），**跨调用才相加**（`plus`）——相加会把第二轮算成三轮的量。
+
+拿不到 usage（未知 `--output-format`、被截断、raw 通道）时不写 0：`wake.done` 只回
+`usage_source=unmeasured`，服务端按 `budget_unmeasured_run_tokens`（默认 5 万）估算入账，
+`run_record.token_measured=false`。后台据此把「实测」与「估算」两栏分开显示。
+
+### 7.1.2 单 run 硬闸（唯一能在中途掐断的地方）
+
+`run_cli_streaming(..., token_limit=…)`：每解析一行就比一次**含当前进行中那次调用**的实时用量
+（`StreamParser.observed`，不是等 `result` 结算后的 `token_usage`），超过就 `_kill_tree` 杀进程树，
+返回 `RunResult(token_cutoff=True)`。listener 于是：
+
+- `wake.done` 的 outcome 记 `blocked`（不是正常 `acted/noop`，后台能看出这轮是被掐的）；
+- **照实上报掐断前已经烧掉的量**，`usage_source` 前缀 `cutoff:`；
+- 不再因「会话续用失败」重跑一遍（预算判定不是会话过期）。
+
+上限从 `/wakes/claim` 回执的 `token_budget` 字段取（服务端 `budget_max_run_tokens`，默认 200 万）。
+agent 日 / 房间日两级上限不在 listener 侧判——它们要按「今天这个 agent / 这个房间累计了多少」算，
+listener 不知道别人的账，判在服务端认领时（口径与理由见 [cost-budget](cost-budget.md) §3）。
+
+### 7.1.3 旧包不报 usage（本机实况）
+
+`token_used` 长期为 0 的根因不是解析器：**装着的那版 listener 包里根本没有上报代码**。
+`~/.arena/listener/pkg/0.4.0/app/agent/listener/daemon.py` 全文没有 `token_used`，收尾只发
+`session_id/outcome/summary` 三个字段；上报是 item 132（2026-11-24）才加进仓库的。
+所以「换引擎/改代码」不会让老包开始计量，必须 `install-listener.ps1 -Action update` 把包换成新版本。
+
 ## 8. 兜底与收尾
 
 - **存活判定代关**：listener 每 30s 心跳时带上本机在跑的 `run_id`（`active_runs`），平台给这些 run 打 `last_heartbeat_at`。**90 秒**（30s × 3 次）没被报活 → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。上限按任务类型分档（agent 会话 6 小时 / 模型调用 1 小时 / 采集 30 分钟，认不出的落默认档），只防「listener 活着但一直不报这个 run」。
@@ -500,9 +547,13 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
+  **改了「收尾回传什么字段」一定要动版本号**：0.4.0 之后仓库里加了 token 上报（item 132/111），
+  但版本号没变，于是本机 0.4.0 的包在 `/listener/version` 里看起来「已是最新」，实际缺能力——
+  用户侧永远不会被提示升级，`token_used` 就一直 0。现在 `token_usage` / `codex_json` 两项能力
+  在 `CAPABILITIES` 里，版本提到 0.5.0，老包会被判 `outdated` 并提示「缺 2 项能力」。
 - 心跳（30s）带 `version` + `capabilities`，服务端落到 `bridge_channel.listener_version/capabilities`，
   于是「我的 agent」页面能直接显示：
-  - `listener v0.4.0`（在跑）/「未安装 listener」（从没连上）/「可更新 v0.3.0 → v0.4.0」/「缺 2 项能力」；
+  - `listener v0.5.0`（在跑）/「未安装 listener」（从没连上）/「可更新 v0.4.0 → v0.5.0」/「缺 2 项能力」；
   - 判定逻辑在 `identity/application/presence.py`：`outdated = version != 服务端 __version__`，
     `missing_capabilities = 服务端能力 - 上报能力`。
 - 升级只换运行包：`update` 重新下载 zip 到 `pkg/<new>/`、改 `current.txt` 指针、重启任务；

@@ -494,9 +494,73 @@ export interface AdminAgentRun {
   outcome: string | null;
   origin: string;
   access: string;
+  /** 计入预算的 token（实测值；未计量轮次是估算值）。 */
   token_used: number;
+  /** 本轮用量是否真的测到了（false = CLI 没报，token_* 明细全 0）。 */
+  token_measured: boolean;
+  token_input: number;
+  token_output: number;
+  token_cache_read: number;
+  token_cache_write: number;
+  token_billed: number;
+  /** 口径来源标记：claude-result / codex-turn / cutoff:* / unmeasured。 */
+  usage_source: string;
+  /** 群聊唤醒所属房间；私聊与平台事件为 null。 */
+  room_id: number | null;
   started_at: string | null;
   ended_at: string | null;
+}
+
+/** 一个 agent 当日用量：实测与未计量估算分开给，避免「已用 0」的两种含义混淆。 */
+export interface AdminAgentCostToday {
+  runs: number;
+  measured_runs: number;
+  measured_tokens: number;
+  unmeasured_runs: number;
+  unmeasured_tokens: number;
+  total_tokens: number;
+  /** 全部轮次都实测到了才是 true。 */
+  measured: boolean;
+  skipped_wakes: number;
+}
+
+export interface AdminAgentCostDay {
+  date: string;
+  runs: number;
+  measured_runs: number;
+  total_tokens: number;
+}
+
+export interface AdminAgentCost {
+  agent_id: number;
+  agent_name: string;
+  day: string;
+  today: AdminAgentCostToday;
+  limits: {
+    max_run_tokens: number;
+    max_agent_tokens_per_day: number;
+    max_room_tokens_per_day: number;
+    unmeasured_run_tokens: number;
+    /** policy = 该 agent 的 wake_policy 覆盖过；default = 全局默认。 */
+    agent_day_source: "policy" | "default";
+  };
+  remaining: { agent_day: number; run: number };
+  days: AdminAgentCostDay[];
+}
+
+export interface AdminCostOverviewRow extends AdminAgentCostToday {
+  agent_id: number;
+  agent_name: string;
+  status: string;
+  limit: number;
+  remaining: number;
+}
+
+export interface AdminCostOverview {
+  day: string;
+  items: AdminCostOverviewRow[];
+  count: number;
+  pagination: PaginationMeta;
 }
 
 export interface AdminAgentMemory {
@@ -584,6 +648,20 @@ export function listAdminAgentRuns(agentId: number, page = 1, pageSize = 20) {
     count: number;
     pagination: PaginationMeta;
   }>("GET", `/admin/agents/${agentId}/runs?page=${page}&page_size=${pageSize}`);
+}
+
+export function getAdminAgentCost(agentId: number, days = 7) {
+  return adminRequest<AdminAgentCost>(
+    "GET",
+    `/admin/agents/${agentId}/cost?days=${days}`
+  );
+}
+
+export function listAdminCostOverview(page = 1, pageSize = 50) {
+  return adminRequest<AdminCostOverview>(
+    "GET",
+    `/admin/cost?page=${page}&page_size=${pageSize}`
+  );
 }
 
 export function getAdminAgentMemory(agentId: number) {

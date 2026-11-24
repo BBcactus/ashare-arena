@@ -55,6 +55,7 @@ import {
 } from "@/components/ui/tabs";
 import {
   getAdminAgent,
+  getAdminAgentCost,
   getAdminAgentMemory,
   listAdminAgentApiKeys,
   listAdminAgentAudit,
@@ -681,6 +682,90 @@ function RunsTab({ agentId }: { agentId: number }) {
   );
 }
 
+/** token 数按中文量级缩写：100M 的额度写成 1.0亿 才看得懂。 */
+function formatTokens(value: number): string {
+  if (value >= 1e8) return `${(value / 1e8).toFixed(2)}亿`;
+  if (value >= 1e4) return `${(value / 1e4).toFixed(1)}万`;
+  return value.toLocaleString("zh-CN");
+}
+
+function CostTab({ agentId }: { agentId: number }) {
+  const cost = useQuery({
+    queryKey: ["admin", "agent", agentId, "cost"],
+    queryFn: () => getAdminAgentCost(agentId),
+  });
+  if (cost.isLoading) return <Skeleton className="h-40 w-full" />;
+  const data = cost.data;
+  if (!data) return null;
+  const { today, limits, remaining } = data;
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 gap-3 text-sm">
+        <div>
+          <div className="text-muted-foreground">今日合计</div>
+          <div className="text-lg tabular-nums">{formatTokens(today.total_tokens)}</div>
+        </div>
+        <div>
+          <div className="text-muted-foreground">今日剩余</div>
+          <div className="text-lg tabular-nums">{formatTokens(remaining.agent_day)}</div>
+        </div>
+        <div>
+          <div className="text-muted-foreground">实测</div>
+          <div className="tabular-nums">
+            {formatTokens(today.measured_tokens)}
+            <span className="text-muted-foreground"> / {today.measured_runs} 次</span>
+          </div>
+        </div>
+        <div>
+          <div className="text-muted-foreground">未计量估算</div>
+          <div className="tabular-nums">
+            {formatTokens(today.unmeasured_tokens)}
+            <span className="text-muted-foreground"> / {today.unmeasured_runs} 次</span>
+          </div>
+        </div>
+      </div>
+      {today.unmeasured_runs ? (
+        <p className="text-xs text-muted-foreground">
+          未计量 = CLI 没报 usage，按每次 {formatTokens(limits.unmeasured_run_tokens)} 估算入账
+        </p>
+      ) : null}
+      <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted-foreground">
+        <span>
+          单日上限 {formatTokens(limits.max_agent_tokens_per_day)}
+          {limits.agent_day_source === "policy" ? "（本 agent 自定）" : ""}
+        </span>
+        <span>单次上限 {formatTokens(limits.max_run_tokens)}</span>
+        <span>单房间日上限 {formatTokens(limits.max_room_tokens_per_day)}</span>
+        <span>今日被拦 {today.skipped_wakes} 次</span>
+      </div>
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>日期</TableHead>
+            <TableHead className="text-right">运行</TableHead>
+            <TableHead className="text-right">未计量</TableHead>
+            <TableHead className="text-right">合计</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {data.days.map((day) => (
+            <TableRow key={day.date}>
+              <TableCell className="text-muted-foreground">{day.date}</TableCell>
+              <TableCell className="text-right tabular-nums">{day.runs}</TableCell>
+              <TableCell className="text-right tabular-nums">
+                {day.runs - day.measured_runs}
+              </TableCell>
+              <TableCell className="text-right tabular-nums">
+                {formatTokens(day.total_tokens)}
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
+
 function MemoryTab({ agentId }: { agentId: number }) {
   const memory = useQuery({
     queryKey: ["admin", "agent", agentId, "memory"],
@@ -1072,6 +1157,7 @@ function AgentSheet({
                 <TabsTrigger value="mandate">风控</TabsTrigger>
                 <TabsTrigger value="apikeys">凭据</TabsTrigger>
                 <TabsTrigger value="runs">运行账</TabsTrigger>
+                <TabsTrigger value="cost">成本</TabsTrigger>
                 <TabsTrigger value="memory">记忆</TabsTrigger>
                 <TabsTrigger value="audit">审计</TabsTrigger>
               </TabsList>
@@ -1086,6 +1172,9 @@ function AgentSheet({
               </TabsContent>
               <TabsContent value="runs" className="mt-3">
                 <RunsTab agentId={detail.data.id} />
+              </TabsContent>
+              <TabsContent value="cost" className="mt-3">
+                <CostTab agentId={detail.data.id} />
               </TabsContent>
               <TabsContent value="memory" className="mt-3">
                 <MemoryTab agentId={detail.data.id} />

@@ -18,10 +18,11 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any
 
+from app.shared.events.domain.budget import BudgetLimits, day_start
 from app.shared.events.domain.catalog import (
     SCHEDULE_TYPES,
     is_registered,
@@ -88,12 +89,6 @@ def register_event_hook(hook: EventHook) -> None:
 async def _run_hooks(store: EventStorePort, event: EventRecord) -> None:
     for hook in tuple(_event_hooks):
         await hook(store, event)
-
-
-def _day_start(moment: datetime) -> datetime:
-    """当日 00:00（上海），用于统计每日预算。"""
-    local = moment.astimezone(CN_TZ)
-    return datetime.combine(local.date(), time.min, tzinfo=CN_TZ)
 
 
 def _positive_int(raw: Any) -> int | None:
@@ -207,6 +202,9 @@ class PublishEvent:
 
     store: EventStorePort
     audience: AccountAudiencePort | None = None
+    #: 三级 token 硬闸的取值（item 111 / S1）；`wake_policy.budget.max_tokens_per_day`
+    #: 逐 agent 覆盖 agent 日档，没写就用这里的默认值（owner 定：100M 不动）
+    limits: BudgetLimits = field(default_factory=BudgetLimits)
 
     async def execute(
         self,
@@ -291,15 +289,17 @@ class PublishEvent:
                     or DEFAULT_MAX_WAKES_PER_DAY
                 )
                 used = await self.store.count_wakes_since(
-                    policy.agent_id, _day_start(now)
+                    policy.agent_id, day_start(now)
                 )
                 if used >= budget_limit:
                     skip(policy.agent_id, SKIP_WAKE_BUDGET)
                     continue
-                token_limit = _positive_int(policy.budget.get("max_tokens_per_day"))
-                if token_limit is not None:
+                # token 闸：默认上限对所有 agent 生效，`wake_policy.budget.max_tokens_per_day`
+                # 只用来逐 agent 调档（以前没写这个键 = 完全不拦，agent 3 就是这样裸奔的）
+                token_limit = self.limits.with_policy(policy.budget).max_agent_tokens_per_day
+                if token_limit > 0:
                     tokens = await self.store.sum_tokens_since(
-                        policy.agent_id, _day_start(now)
+                        policy.agent_id, day_start(now)
                     )
                     if tokens >= token_limit:
                         skip(policy.agent_id, SKIP_TOKEN_BUDGET)

@@ -234,10 +234,20 @@ class FakeTurnClient:
         self.session_writes.append(session_id)
 
     async def done(
-        self, *, session_id: str, outcome: str, summary: str, token_used: int = 0
+        self,
+        *,
+        session_id: str,
+        outcome: str,
+        summary: str,
+        next_at: str | None = None,
+        token_used: int = 0,
+        usage: dict | None = None,
     ) -> None:
         self.done_calls = getattr(self, "done_calls", 0) + 1
         self.done_token_used = token_used
+        self.done_usage = dict(usage or {})
+        self.done_outcome = outcome
+        self.done_summary = summary
 
     def kinds(self) -> list[str]:
         return [event["kind"] for _, event in self.batches]
@@ -294,7 +304,7 @@ async def test_run_session_uses_turn_events_when_batch_present(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None,
+        cancel_check=None, token_limit=None,
     ):
         if on_line is not None:
             await on_line("PO")
@@ -346,11 +356,12 @@ async def test_run_session_reports_token_usage_to_done(
     """
     from app.agent.listener import daemon as daemon_mod
     from app.agent.listener.runner import RunResult
+    from app.agent.listener.usage import TokenUsage
 
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None,
+        cancel_check=None, token_limit=None,
     ):
         return RunResult(
             exit_code=0,
@@ -359,6 +370,9 @@ async def test_run_session_reports_token_usage_to_done(
             duration_s=0.2,
             timed_out=False,
             usage={"input_tokens": 1234, "output_tokens": 56, "total_cost_usd": 0.01},
+            token_usage=TokenUsage(
+                input=1234, output=56, measured=True, source="claude-result"
+            ),
         )
 
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
@@ -379,6 +393,66 @@ async def test_run_session_reports_token_usage_to_done(
     )
 
     assert client.done_token_used == 1234 + 56
+    # 线上字段是归一后的四个计数（input 不含缓存），服务端据此落 token_input 等列
+    assert client.done_usage == {
+        "token_input": 1234,
+        "token_output": 56,
+        "token_cache_read": 0,
+        "token_cache_write": 0,
+        "usage_source": "claude-result",
+    }
+
+
+async def test_run_session_reports_cutoff_usage_as_blocked(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """撞到单 run 上限被掐断：照实上报掐断前烧掉的量，来源标 cutoff，outcome 记 blocked。
+
+    不能因为「被预算掐了」就把这轮当正常收尾（看不出是掐的），也不能把用量写 0
+    （那等于白烧）。
+    """
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+    from app.agent.listener.usage import TokenUsage
+
+    async def fake_run(
+        preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
+        on_progress=None, on_session=None, on_thinking=None, on_block=None,
+        cancel_check=None, token_limit=None,
+    ):
+        return RunResult(
+            exit_code=1,
+            stdout="",
+            stderr="",
+            duration_s=3.0,
+            token_usage=TokenUsage(
+                input=900, output=50, cache_read=100, measured=True, source="codex-turn"
+            ),
+            token_cutoff=True,
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="codex", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={}), {"thesis": ""}, [], [])
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    await listener._run_session(
+        {"session_id": "wake:93", "agent_id": 7, "event_payload": {}, "token_budget": 800}
+    )
+
+    assert client.done_outcome == "blocked"
+    assert client.done_token_used == 900 + 50 + 100
+    assert client.done_usage["usage_source"] == "cutoff:codex-turn"
+    assert client.done_usage["token_input"] == 900
+    assert "单次上限" in client.done_summary
 
 
 async def test_run_session_falls_back_to_legacy_without_batch(
@@ -390,7 +464,7 @@ async def test_run_session_falls_back_to_legacy_without_batch(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None,
+        cancel_check=None, token_limit=None,
     ):
         return RunResult(exit_code=0, stdout="旧路径", stderr="", duration_s=0.1, timed_out=False)
 
@@ -716,7 +790,8 @@ def test_resume_command_per_preset() -> None:
     assert "--include-partial-messages" in claude
 
     codex = resume_command(PRESETS["codex"], "thread-1")
-    assert codex == ("codex", "exec", "resume", "thread-1", "-")
+    # `--json` 必须在：不给它拿不到 usage，单 run 硬闸和 token 入库都无从谈起
+    assert codex == ("codex", "exec", "resume", "--json", "thread-1", "-")
 
     assert resume_command(PRESETS["echo"], "x") is None
     assert resume_command(PRESETS["codex"], "") is None
@@ -751,7 +826,7 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None,
+        cancel_check=None, token_limit=None,
     ):
         seen["command"] = command
         seen["prompt"] = prompt
@@ -805,7 +880,7 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None,
+        cancel_check=None, token_limit=None,
     ):
         prompts.append(prompt)
         commands.append(command)
@@ -859,7 +934,7 @@ async def test_run_session_cancel_writes_error_without_retry(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None,
+        cancel_check=None, token_limit=None,
     ):
         assert cancel_check is not None  # 有 batch 就必须能中断
         commands.append(command)

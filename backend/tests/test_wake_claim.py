@@ -123,10 +123,25 @@ class FakeStore:
             claimed.append(self.wakes[i])
         return claimed
 
+    async def sum_tokens_since(self, agent_id: int, since) -> int:
+        """本用例不测预算：没有用量 = 0，三级闸都不触发（超预算用例见 test_token_budget_*）。"""
+        return 0
+
+    async def sum_room_tokens_since(self, room_id: int, since) -> int:
+        return 0
+
     async def get_event(self, event_id: int) -> EventRecord | None:
         return self.events.get(event_id)
 
-    async def open_run(self, *, agent_id: int, session_id: str, origin: str, access: str) -> RunRecord:
+    async def open_run(
+        self,
+        *,
+        agent_id: int,
+        session_id: str,
+        origin: str,
+        access: str,
+        room_id: int | None = None,
+    ) -> RunRecord:
         run = RunRecord(
             id=self._next_run,
             agent_id=agent_id,

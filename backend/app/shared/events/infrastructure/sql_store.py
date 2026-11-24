@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
+from app.shared.events.domain.budget import billed
 from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.liveness import RUN_LIVENESS_CAPABILITY
 from app.shared.events.domain.models import (
@@ -39,6 +40,7 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakePolicyRecord,
 )
+from app.shared.events.domain.usage import TokenUsage, UsageSummary
 from app.shared.events.domain.visibility import visible_to_agent
 from app.shared.events.infrastructure.models import (
     Event,
@@ -106,6 +108,14 @@ def _run(row: RunRecordRow) -> RunRecord:
         origin=row.origin or "",
         access=row.access or "held",
         last_heartbeat_at=row.last_heartbeat_at,
+        token_measured=bool(row.token_measured),
+        token_input=int(row.token_input or 0),
+        token_output=int(row.token_output or 0),
+        token_cache_read=int(row.token_cache_read or 0),
+        token_cache_write=int(row.token_cache_write or 0),
+        token_billed=int(row.token_billed or 0),
+        usage_source=row.usage_source or "",
+        room_id=row.room_id,
     )
 
 
@@ -507,11 +517,43 @@ class SqlEventStore:
         return int((await self.session.execute(stmt)).scalar_one())
 
     async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
-        # 没有运行记录时 SUM 是 NULL，coalesce 成 0（「没数据」不能当「超额」）
-        stmt = select(func.coalesce(func.sum(RunRecordRow.token_used), 0)).where(
+        # 求和读 `token_billed`：收尾时已把「实测总量」或「未计量估算」定稿进这一列，
+        # 所以未计量的轮次也计入预算（item 111：token_used 恒 0 时预算等于没开）。
+        stmt = select(func.coalesce(func.sum(RunRecordRow.token_billed), 0)).where(
             RunRecordRow.agent_id == agent_id, RunRecordRow.started_at >= since
         )
         return int((await self.session.execute(stmt)).scalar_one() or 0)
+
+    async def sum_room_tokens_since(self, room_id: int, since: datetime) -> int:
+        stmt = select(func.coalesce(func.sum(RunRecordRow.token_billed), 0)).where(
+            RunRecordRow.room_id == room_id, RunRecordRow.started_at >= since
+        )
+        return int((await self.session.execute(stmt)).scalar_one() or 0)
+
+    async def summarize_usage_since(self, agent_id: int, since: datetime) -> UsageSummary:
+        stmt = select(
+            func.count(),
+            func.count().filter(RunRecordRow.token_measured.is_(True)),
+            func.coalesce(
+                func.sum(RunRecordRow.token_billed).filter(RunRecordRow.token_measured.is_(True)),
+                0,
+            ),
+            func.count().filter(RunRecordRow.token_measured.is_(False)),
+            func.coalesce(
+                func.sum(RunRecordRow.token_billed).filter(RunRecordRow.token_measured.is_(False)),
+                0,
+            ),
+        ).where(RunRecordRow.agent_id == agent_id, RunRecordRow.started_at >= since)
+        runs, measured_runs, measured_tokens, unmeasured_runs, unmeasured_tokens = (
+            await self.session.execute(stmt)
+        ).one()
+        return UsageSummary(
+            runs=int(runs or 0),
+            measured_runs=int(measured_runs or 0),
+            measured_tokens=int(measured_tokens or 0),
+            unmeasured_runs=int(unmeasured_runs or 0),
+            unmeasured_tokens=int(unmeasured_tokens or 0),
+        )
 
     async def claim_wakes(
         self, *, limit: int, now: datetime, agent_id: int | None = None
@@ -683,6 +725,7 @@ class SqlEventStore:
         session_id: str,
         origin: str = "",
         access: str = "held",
+        room_id: int | None = None,
     ) -> RunRecord:
         row = RunRecordRow(
             agent_id=agent_id,
@@ -690,6 +733,7 @@ class SqlEventStore:
             state="running",
             origin=origin,
             access=access,
+            room_id=room_id,
         )
         self.session.add(row)
         await self.session.flush()
@@ -702,15 +746,28 @@ class SqlEventStore:
         state: str,
         outcome: str | None = None,
         token_used: int = 0,
+        usage: TokenUsage | None = None,
+        unmeasured_charge: int | None = None,
         ended_at: datetime | None = None,
     ) -> None:
+        usage, charge = billed(
+            usage, token_used=token_used, unmeasured_run_tokens=unmeasured_charge
+        )
         await self.session.execute(
             update(RunRecordRow)
             .where(RunRecordRow.id == run_id)
             .values(
                 state=state,
                 outcome=outcome,
-                token_used=token_used,
+                # `token_used` 是历史列（Bridge/历史页在读），与口径总量保持同步
+                token_used=charge,
+                token_measured=usage.measured,
+                token_input=usage.input,
+                token_output=usage.output,
+                token_cache_read=usage.cache_read,
+                token_cache_write=usage.cache_write,
+                token_billed=charge,
+                usage_source=usage.source,
                 ended_at=ended_at or now_utc(),
             )
         )

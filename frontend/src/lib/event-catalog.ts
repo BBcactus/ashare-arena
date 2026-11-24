@@ -46,6 +46,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "agent.deleted", severity: 0, group: "Agent", label: "Agent 已删除", description: "agent 被软删除，本地要清目录" },
   { type: "agent.status_changed", severity: 1, group: "Agent", label: "Agent 启停", description: "owner 暂停或恢复 agent 的唤醒" },
   { type: "agent.self_trigger", severity: 2, group: "Agent", label: "自建触发", description: "agent 自己投一条事件提醒自己（每天上限 3 条）" },
+  { type: "budget.exceeded", severity: 1, group: "Agent", label: "成本超限", description: "agent 或群聊当日 token 用量撞上硬闸，后续唤醒被拒" },
   { type: "schedule.open", severity: 1, group: "节律", label: "开盘", description: "09:30 开盘，盘中脉动开始" },
   { type: "schedule.pre_plan", severity: 1, group: "节律", label: "盘前", description: "08:50 盘前，写当日剧本" },
   { type: "schedule.auction", severity: 1, group: "节律", label: "集合竞价", description: "09:15 集合竞价开始" },

@@ -28,7 +28,8 @@ export type WakeStatus =
   | "done"
   | "dead"
   | "coalesced"
-  | "discarded";
+  | "discarded"
+  | "skipped";
 /**
  * 一次运行的结局。两个来源合起来才齐：
  * - `task_run.status`（定时任务/数据源）：`running` / `ok` / `error`，`never` 是后端合成的「还没跑过」；
@@ -167,6 +168,7 @@ export const WAKE_STATUS_LABEL: Record<WakeStatus, string> = {
   dead: "死信",
   coalesced: "已合并",
   discarded: "已丢弃",
+  skipped: "预算拦下",
 };
 
 export const RUN_STATE_LABEL: Record<RunState, string> = {

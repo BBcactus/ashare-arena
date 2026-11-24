@@ -3,14 +3,16 @@
 事件中枢是平台与 agent 之间的唯一通信通道，所以事件必须**落库而非进程内瞬时**：
 - `event`：不可变事实，靠 `dedupe_key` unique 做幂等（at-least-once 消费）
 - `wake_policy`：agent 的订阅声明（谁能被什么唤醒）
-- `wake_queue`：唤醒队列，status 走 queued → claimed → running → done/dead/coalesced
-- `run_record`：一次唤醒的运行账（token 用量、结果 acted/noop/blocked）
+- `wake_queue`：唤醒队列，status 走 queued → claimed → running → done/dead/coalesced；
+  `skipped` 是认领时被 token 预算挡掉的终态（item 111），不是失败
+- `run_record`：一次唤醒的运行账（token 用量、结果 acted/noop/blocked；`token_*` 拆列见迁移
+  `20261226_run_token_usage`）
 """
 from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Index, UniqueConstraint, func, text
+from sqlalchemy import Boolean, Index, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -113,6 +115,22 @@ class RunRecord(Base):
     )  # running/ok/failed/timeout
     outcome: Mapped[str | None] = mapped_column(TEXT)  # acted/noop/blocked
     token_used: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    # 成本计量（item 111 / S1）：`token_used` 是预算分子的历史别名，保留不动；
+    # 拆列是为了把「这一轮到底烧了多少」按 input/output/cache 分开核对。
+    #: False = listener 没上报 / 超时收尸 / CLI 不吐 usage——**未计量不等于 0 消耗**
+    token_measured: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    token_input: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    token_output: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    token_cache_read: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    token_cache_write: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    #: 计入预算的分子：计量值，或未计量时按 `budget_unmeasured_run_tokens` 估算
+    token_billed: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    #: 口径来源（claude-result / codex-turn / unmeasured…），对账时先看它
+    usage_source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    #: 群聊轮次的房间号（单 room 日限额的汇总键）；私聊与自主轮次为 NULL
+    room_id: Mapped[int | None] = mapped_column(ID)
     # 唤醒来源（human:{id} / agent:{id} / scheduler…）与当次授权（full / held）
     origin: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     access: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'held'"))

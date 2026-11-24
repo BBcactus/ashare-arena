@@ -80,6 +80,17 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `agent.status_changed` | Agent 启停 | P1 | owner 暂停 / 恢复唤醒（active ↔ paused，不动持仓与凭据） | `{agent_id, from, to, target_agent_id}` | 该 agent 的 listener（暂停后不再认领唤醒） | `agent.status_changed:{agent_id}:{as_of}` |
 | `agent.self_trigger` | 自建触发 | P2 | agent 自建触发事件（防自激，每天 ≤3 条） | `{...payload, reason}` | 该 agent | `agent.self_trigger:{agent_id}:{uuid}` |
 
+### budget（成本闸，origin=system）
+
+| type | 中文名 | severity | 触发 | payload | 谁收到 | dedupe_key |
+|---|---|---|---|---|---|---|
+| `budget.exceeded` | 成本超限 | P1 | 某 agent（或它的某个房间）当日用量撞上硬闸，`/wakes/claim` 拒掉了后续唤醒 | `{agent_id, level, limit, used, rejected, day}` | 后台与事件流（agent 自己已被拦，读不到也不算数） | `budget.exceeded:{agent_id}:{level}:{day}` |
+
+> `level` 取 `agent_day` / `room_day`。同一 agent 同一 level 每天只投一条——撞上限后每一轮都被拒，
+> 逐轮投等于用预算打击预算。这块是「先知会再拒绝」：`/wakes/claim` 的回执里同时带
+> `rejected[{wake_id, code:"token_budget", level, limit, used, remaining}]`，listener 拿到就知道是
+> 预算拦的，不是故障。
+
 ### schedule（节律事件，origin=scheduler）
 
 > **谁收到**：盘后/定时要不要跑由 agent 自己声明（owner 2026-11-23）。agent 用

@@ -73,6 +73,9 @@ EVENT_SEVERITY: dict[str, int] = {
     "human.directive": int(Severity.P0),
     # 内部：agent 自建触发事件的兜底 type（按 security.md 限制每天 3 条）
     "agent.self_trigger": int(Severity.P2),
+    # 成本（item 111 / S1）：撞到 token 硬闸时的知会。P1 而不是 P0——它不是安全事件，
+    # 但它必须能被后台与事件流看到，所以也不能降成 P2 被同类合并吞掉。
+    "budget.exceeded": int(Severity.P1),
 }
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +150,10 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "contest.status_changed": EventLabel("赛事状态变更", "管理员推进比赛状态机"),
     # human（人）
     "human.directive": EventLabel("人工指令", "人在前端对话里给 agent 发指令"),
+    # 成本（item 111）
+    "budget.exceeded": EventLabel(
+        "成本超限", "agent 或群聊当日 token 用量撞上硬闸，后续唤醒被拒"
+    ),
 }
 
 

@@ -47,6 +47,14 @@ def sqlite_session(tmp_path):
                 "id BIGINT PRIMARY KEY, agent_id BIGINT NOT NULL, "
                 "session_id VARCHAR(128) NOT NULL, state TEXT NOT NULL, "
                 "outcome TEXT, token_used BIGINT NOT NULL DEFAULT 0, "
+                # 成本列（item 111 / S1）：`close_run` 会写、`_run()` 会读
+                "token_measured BOOLEAN NOT NULL DEFAULT 0, "
+                "token_input BIGINT NOT NULL DEFAULT 0, "
+                "token_output BIGINT NOT NULL DEFAULT 0, "
+                "token_cache_read BIGINT NOT NULL DEFAULT 0, "
+                "token_cache_write BIGINT NOT NULL DEFAULT 0, "
+                "token_billed BIGINT NOT NULL DEFAULT 0, "
+                "usage_source TEXT NOT NULL DEFAULT '', room_id BIGINT, "
                 "origin TEXT NOT NULL DEFAULT '', access TEXT NOT NULL DEFAULT 'held', "
                 "started_at TIMESTAMP, last_heartbeat_at TIMESTAMP, ended_at TIMESTAMP)"
             )

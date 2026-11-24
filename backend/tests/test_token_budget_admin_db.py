@@ -1,0 +1,227 @@
+"""成本视图（item 111 / S1）：后台看得到「某 agent 今天烧了多少、还剩多少」。
+
+真库 + 真 SQL：两列（实测 / 未计量估算）的分开统计、剩余额度、上限来源（policy 还是
+全局默认）都只有跑真语句才看得见。用临时 agent（唯一名字）建数据，teardown 全清，
+不碰种子 agent 的额度——把测试数据写进 `agent 3` 会直接改掉真实预算。
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
+from typing import Any, NamedTuple
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import text
+
+from app.agent.api.admin_agent_routes import admin_agent_cost, admin_cost_overview
+from app.shared.events.domain.usage import TokenUsage
+from app.shared.infra.db import session_scope
+
+pytestmark = pytest.mark.asyncio(loop_scope="session")
+CN = timezone(timedelta(hours=8))
+
+
+class Fixture(NamedTuple):
+    agent_id: int
+    principal_id: int
+    measured_run: int
+    unmeasured_run: int
+    skipped_wake: int
+
+
+async def _create_agent() -> Fixture:
+    """临时 agent + 一条实测运行账 + 一条未计量运行账 + 一条被预算挡掉的唤醒。"""
+    from app.shared.events.infrastructure.sql_store import SqlEventStore
+
+    tag = f"item111-{uuid.uuid4().hex[:10]}"
+    today = datetime.now(CN).replace(hour=1, minute=0, second=0, microsecond=0)
+    async with session_scope() as session:
+        principal_id = int(
+            (
+                await session.execute(
+                    text(
+                        "INSERT INTO principal (kind, display_name) "
+                        "VALUES ('agent', :tag) RETURNING id"
+                    ),
+                    {"tag": tag},
+                )
+            ).scalar_one()
+        )
+        agent_id = int(
+            (
+                await session.execute(
+                    text(
+                        "INSERT INTO agent (principal_id, name, role, memory_namespace, status) "
+                        "VALUES (:pid, :name, '稳健打板手', :ns, 'active') RETURNING id"
+                    ),
+                    {"pid": principal_id, "name": tag, "ns": f"agent.{tag}"},
+                )
+            ).scalar_one()
+        )
+        await session.execute(
+            text(
+                "INSERT INTO wake_policy (agent_id, budget) "
+                "VALUES (:aid, '{\"max_tokens_per_day\": 1000}'::jsonb)"
+            ),
+            {"aid": agent_id},
+        )
+        store = SqlEventStore(session)
+        measured = await store.open_run(
+            agent_id=agent_id, session_id=f"wake:{tag}-m", origin="schedule", access="held"
+        )
+        await store.close_run(
+            measured.id,
+            state="ok",
+            outcome="acted",
+            usage=TokenUsage(
+                input=300, output=60, cache_read=80, cache_write=20,
+                measured=True, source="claude-result",
+            ),
+        )
+        unmeasured = await store.open_run(
+            agent_id=agent_id, session_id=f"wake:{tag}-u", origin="schedule", access="held"
+        )
+        await store.close_run(unmeasured.id, state="ok", outcome="noop")
+        await session.execute(
+            text(
+                "UPDATE run_record SET started_at = :ts, ended_at = :ts "
+                "WHERE id = ANY(:ids)"
+            ),
+            {"ts": today, "ids": [measured.id, unmeasured.id]},
+        )
+        event_id = int(
+            (
+                await session.execute(
+                    text(
+                        "INSERT INTO event (type, severity, subject_type, subject_id, payload, "
+                        "dedupe_key, origin, trace_id, as_of, created_at) "
+                        "VALUES ('agent.self_trigger', 2, 'agent', :subject, '{}'::jsonb, "
+                        ":dedupe, 'agent:1', :trace, :ts, :ts) RETURNING id"
+                    ),
+                    {
+                        "subject": str(agent_id),
+                        "dedupe": f"item111-{tag}-skipped",
+                        "trace": f"trace-{tag}",
+                        "ts": today,
+                    },
+                )
+            ).scalar_one()
+        )
+        skipped = int(
+            (
+                await session.execute(
+                    text(
+                        "INSERT INTO wake_queue (agent_id, event_id, priority, status, created_at) "
+                        "VALUES (:aid, :eid, 2, 'skipped', :ts) RETURNING id"
+                    ),
+                    {"aid": agent_id, "eid": event_id, "ts": today},
+                )
+            ).scalar_one()
+        )
+        await session.commit()
+    return Fixture(
+        agent_id=agent_id,
+        principal_id=principal_id,
+        measured_run=measured.id,
+        unmeasured_run=unmeasured.id,
+        skipped_wake=skipped,
+    )
+
+
+async def _drop(fixture: Fixture) -> None:
+    async with session_scope() as session:
+        for sql, params in [
+            ("DELETE FROM run_record WHERE agent_id = :aid", {"aid": fixture.agent_id}),
+            (
+                "DELETE FROM wake_queue WHERE agent_id = :aid",
+                {"aid": fixture.agent_id},
+            ),
+            (
+                "DELETE FROM event WHERE subject_type = 'agent' AND subject_id = :sid",
+                {"sid": str(fixture.agent_id)},
+            ),
+            (
+                "DELETE FROM wake_policy WHERE agent_id = :aid",
+                {"aid": fixture.agent_id},
+            ),
+            ("DELETE FROM agent WHERE id = :aid", {"aid": fixture.agent_id}),
+            ("DELETE FROM principal WHERE id = :pid", {"pid": fixture.principal_id}),
+        ]:
+            await session.execute(text(sql), params)
+        await session.commit()
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def fixture() -> AsyncIterator[Fixture]:
+    built = await _create_agent()
+    try:
+        yield built
+    finally:
+        await _drop(built)
+
+
+def _fact(response: dict[str, Any]) -> dict[str, Any]:
+    assert response["code"] == 0, response
+    return response["data"]
+
+
+async def test_agent_cost_view_shows_measured_unmeasured_and_remaining(
+    fixture: Fixture,
+) -> None:
+    """一次真实查询：实测 460 + 未计量估算，剩余额度按两者的和算。"""
+    # 直接调路由函数（本仓库后台用例的既有姿势）：`admin` 只作鉴权依赖占位，
+    # `Query(...)` 默认值不被 FastAPI 注入时必须显式传，否则拿到的是 Query 对象
+    fact = _fact(
+        await admin_agent_cost(None, fixture.agent_id, days=7)  # type: ignore[arg-type]
+    )
+
+    today = fact["today"]
+    assert today["runs"] == 2
+    assert today["measured_runs"] == 1
+    assert today["measured_tokens"] == 460
+    assert today["unmeasured_runs"] == 1
+    assert today["unmeasured_tokens"] > 0
+    assert today["total_tokens"] == today["measured_tokens"] + today["unmeasured_tokens"]
+    # 有未计量轮次时整体不能被当成「精确值」
+    assert today["measured"] is False
+    assert today["skipped_wakes"] == 1
+
+    # 该 agent 的 wake_policy 里写了 max_tokens_per_day=1000 → 上限来源是 policy
+    assert fact["limits"]["agent_day_source"] == "policy"
+    assert fact["limits"]["max_agent_tokens_per_day"] == 1000
+    assert fact["remaining"]["agent_day"] == max(0, 1000 - today["total_tokens"])
+    assert fact["days"][-1]["date"] == fact["day"]
+    assert fact["days"][-1]["total_tokens"] == today["total_tokens"]
+
+
+async def test_agent_cost_view_404_for_missing_agent() -> None:
+    from app.shared.kernel.errors import NotFound
+
+    with pytest.raises(NotFound):
+        await admin_agent_cost(None, 10**9, days=7)  # type: ignore[arg-type]
+
+
+async def test_overview_lists_agent_with_day_usage_and_limit(fixture: Fixture) -> None:
+    """总览页要能定位到任意 agent：分页取到最后一页（临时 agent 是 id 最大的那个）。"""
+    async with session_scope() as session:
+        total = int((await session.execute(text("SELECT count(*) FROM agent"))).scalar_one())
+    page_size = 200
+    page = (total + page_size - 1) // page_size
+
+    fact = _fact(
+        await admin_cost_overview(None, page=page, page_size=page_size)  # type: ignore[arg-type]
+    )
+
+    items = {item["agent_id"]: item for item in fact["items"]}
+    mine = items[fixture.agent_id]
+    assert mine["runs"] == 2
+    assert mine["measured_tokens"] == 460
+    assert mine["unmeasured_runs"] == 1
+    assert mine["limit"] == 1000
+    assert mine["remaining"] == max(0, 1000 - mine["total_tokens"])
+    # 用量高的排前面：同页里不能出现「有消耗却排在 0 消耗后面」
+    totals = [item["total_tokens"] for item in fact["items"]]
+    assert totals == sorted(totals, reverse=True)

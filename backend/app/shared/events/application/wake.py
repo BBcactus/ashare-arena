@@ -14,6 +14,15 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from app.shared.events.domain.budget import (
+    LEVEL_AGENT_DAY,
+    LEVEL_ROOM_DAY,
+    BudgetLimits,
+    BudgetVerdict,
+    budget_exempt_reason,
+    day_start,
+    evaluate_daily,
+)
 from app.shared.events.domain.models import (
     RunRecord,
     RunState,
@@ -28,6 +37,7 @@ from app.shared.events.domain.timeouts import (
     describe_stale,
     find_stale_runs,
 )
+from app.shared.events.domain.usage import TokenUsage
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc, to_beijing_iso
 
@@ -43,6 +53,22 @@ CLAIM_LEASE_SECONDS = 120
 def session_of(wake: WakeItem) -> str:
     """唤醒项 ↔ 运行会话号的唯一映射（wake.done 靠它回查）。"""
     return f"wake:{wake.id}"
+
+
+def _room_id(payload: dict) -> int | None:
+    """群聊轮次的房间号（`human.directive` 载荷里的 `room_id`）。
+
+    认不出就返回 None（= 不计房间额度）：脏载荷不该让整轮唤醒失败，也不该被
+    硬塞进 0 号房间把别人的额度算它头上。
+    """
+    raw = payload.get("room_id")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
 
 
 @dataclass(slots=True)
@@ -74,9 +100,18 @@ class ClaimWakes:
 
     认领时按**事件来源**定当次授权（`agent-listener.md` §6）：owner 显式指令 full，
     平台自动事件 held —— 落进 `run_record.access`，下单前置用它拦截。
+
+    认领也是**成本硬闸的最后一处关卡**（item 111 / S1，`domain/budget.py`）：投递侧
+    已经按 agent 日限额拦了一道，但那是「发的时候」的判定，队列里积压的、并发投递的、
+    以及群聊按房间汇总的额度，只有到认领这一刻才能算准。被挡的唤醒落 `status=skipped`
+    （不是失败，不进失败率），原因记在 `self.rejected` 里给接口回执。
     """
 
     store: EventStorePort
+    #: 三级限额；不传就用代码默认值（测试与手动触发够用，生产由路由按配置注入）
+    limits: BudgetLimits = field(default_factory=BudgetLimits)
+    #: 本次认领中被预算挡掉的唤醒（接口回执用；每次 execute 重置）
+    rejected: list[dict] = field(default_factory=list)
 
     async def execute(
         self,
@@ -86,26 +121,105 @@ class ClaimWakes:
         agent_id: int | None = None,
     ) -> list[tuple[WakeItem, RunRecord]]:
         now = now or now_utc()
+        day_start = self._day_start(now)
+        self.rejected = []
+        agent_used: dict[int, int] = {}
+        room_used: dict[int, int] = {}
         claimed = await self.store.claim_wakes(limit=limit, now=now, agent_id=agent_id)
         result: list[tuple[WakeItem, RunRecord]] = []
         for wake in claimed:
             event = await self.store.get_event(wake.event_id)
             origin = event.origin if event is not None else ""
+            event_type = event.type if event is not None else ""
+            payload = event.payload if event is not None else {}
+            room_id = _room_id(payload)
+            verdict = await self._blocked(
+                wake=wake,
+                event_type=event_type,
+                room_id=room_id,
+                day_start=day_start,
+                agent_used=agent_used,
+                room_used=room_used,
+            )
+            if verdict is not None:
+                await self.store.update_wake(wake.id, status="skipped")
+                self.rejected.append(
+                    {"wake_id": wake.id, "agent_id": wake.agent_id, **verdict.as_dict()}
+                )
+                logger.warning(
+                    "认领被预算拦下：wake=%s agent=%s level=%s used=%s limit=%s",
+                    wake.id,
+                    wake.agent_id,
+                    verdict.level,
+                    verdict.used,
+                    verdict.limit,
+                )
+                continue
             run = await self.store.open_run(
                 agent_id=wake.agent_id,
                 session_id=session_of(wake),
                 origin=origin,
                 access=access_for_origin(origin).value,
+                room_id=room_id,
             )
             await self.store.update_wake(wake.id, status="running")
             result.append((wake, run))
         await self.store.commit()
         return result
 
+    async def _blocked(
+        self,
+        *,
+        wake: WakeItem,
+        event_type: str,
+        room_id: int | None,
+        day_start: datetime,
+        agent_used: dict[int, int],
+        room_used: dict[int, int],
+    ) -> BudgetVerdict | None:
+        """这一条唤醒该不该被预算挡掉；不挡返回 None。
+
+        房间档先判：它管的是「这个群今天烧了多少」，与事件类型无关——human 指令也不能
+        在一个已经烧穿的房间里无限续。agent 档后判，人的指令与安全事件豁免。
+        """
+        if room_id is not None:
+            if room_id not in room_used:
+                room_used[room_id] = await self.store.sum_room_tokens_since(room_id, day_start)
+            verdict = evaluate_daily(
+                level=LEVEL_ROOM_DAY,
+                limit=self.limits.max_room_tokens_per_day,
+                used=room_used[room_id],
+            )
+            if not verdict.allowed:
+                return verdict
+        if budget_exempt_reason(event_type) is not None:
+            return None
+        if wake.agent_id not in agent_used:
+            agent_used[wake.agent_id] = await self.store.sum_tokens_since(
+                wake.agent_id, day_start
+            )
+        verdict = evaluate_daily(
+            level=LEVEL_AGENT_DAY,
+            limit=self.limits.max_agent_tokens_per_day,
+            used=agent_used[wake.agent_id],
+        )
+        if not verdict.allowed:
+            return verdict
+        return None
+
+    @staticmethod
+    def _day_start(moment: datetime) -> datetime:
+        return day_start(moment)
+
 
 @dataclass(slots=True)
 class CompleteWake:
-    """`wake.done`：关运行账（outcome 必填，否则 agent 的「主动」会失联）。"""
+    """`wake.done`：关运行账（outcome 必填，否则 agent 的「主动」会失联）。
+
+    `usage` 是 listener 自报的 token 明细（item 111 / S1）。缺省即「未计量」——
+    老 listener 不带这个字段，落 `token_measured=False` + 按每次估算记账，
+    **不写 0**：写 0 等于宣称「这一轮没花钱」，预算就永远拦不住。
+    """
 
     store: EventStorePort
 
@@ -117,6 +231,8 @@ class CompleteWake:
         summary: str = "",
         next_at: datetime | None = None,
         token_used: int = 0,
+        usage: TokenUsage | None = None,
+        unmeasured_charge: int | None = None,
         now: datetime | None = None,
     ) -> dict:
         now = now or now_utc()
@@ -137,7 +253,13 @@ class CompleteWake:
                 "idempotent": True,
             }
         await self.store.close_run(
-            run.id, state=RunState.OK.value, outcome=outcome, token_used=token_used, ended_at=now
+            run.id,
+            state=RunState.OK.value,
+            outcome=outcome,
+            token_used=token_used,
+            usage=usage,
+            unmeasured_charge=unmeasured_charge,
+            ended_at=now,
         )
         wake_id = _wake_id(session_id)
         if wake_id is not None:

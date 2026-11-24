@@ -23,6 +23,7 @@ from app.shared.events.application.wake import (
     ReapTimeouts,
     session_of,
 )
+from app.shared.events.domain.budget import billed
 from app.shared.events.domain.catalog import (
     EVENT_SEVERITY,
     SCHEDULE_TYPES,
@@ -43,6 +44,7 @@ from app.shared.events.domain.models import (
     WakeStatus,
     access_for_origin,
 )
+from app.shared.events.domain.usage import TokenUsage
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
 
@@ -272,6 +274,7 @@ class FakeStore:
         session_id: str,
         origin: str = "",
         access: str = "held",
+        room_id: int | None = None,
     ) -> RunRecord:
         run = RunRecord(
             id=self._next_run,
@@ -284,6 +287,7 @@ class FakeStore:
             ended_at=None,
             origin=origin,
             access=access,
+            room_id=room_id,
         )
         self._next_run += 1
         self.runs[run.id] = run
@@ -297,7 +301,10 @@ class FakeStore:
         outcome: str | None = None,
         token_used: int = 0,
         ended_at: datetime | None = None,
+        usage: TokenUsage | None = None,
+        unmeasured_charge: int | None = None,
     ) -> None:
+        usage, token_used = billed(usage, token_used=token_used, unmeasured_run_tokens=unmeasured_charge)
         run = self.runs[run_id]
         self.runs[run_id] = RunRecord(
             id=run.id,

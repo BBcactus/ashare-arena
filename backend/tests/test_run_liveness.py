@@ -24,6 +24,7 @@ from app.shared.events.application.wake import (
     RETRY_BACKOFF_SECONDS,
     ReapTimeouts,
 )
+from app.shared.events.domain.budget import billed
 from app.shared.events.domain.liveness import (
     RUN_HARD_CAP_SECONDS,
     RUN_HEARTBEAT_GRACE_SECONDS,
@@ -36,6 +37,7 @@ from app.shared.events.domain.models import (
     WakeStatus,
 )
 from app.shared.events.domain.timeouts import TimeoutPolicy
+from app.shared.events.domain.usage import TokenUsage
 from app.shared.events.infrastructure.heartbeat import touch_runs_stmt
 from app.shared.events.infrastructure.sql_store import _reapable_runs_stmt
 from app.shared.kernel.time import CN_TZ
@@ -175,12 +177,14 @@ class FakeStore:
         outcome: str | None = None,
         token_used: int = 0,
         ended_at: datetime | None = None,
+        usage: TokenUsage | None = None,
+        unmeasured_charge: int | None = None,
     ) -> None:
         self.runs[run_id] = _replace(
             self.runs[run_id],
             state=state,
             outcome=outcome,
-            token_used=token_used,
+            token_used=billed(usage, token_used=token_used, unmeasured_run_tokens=unmeasured_charge)[1],
             ended_at=ended_at or NOW,
         )
 

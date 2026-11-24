@@ -32,7 +32,10 @@ PLANNED_TABLES = {"contest_application", "leaderboard_snapshot", "violation", "p
 # 文档中作为反例出现的伪事件，不属于注册表
 PSEUDO_EVENTS = {"schedule.tick"}
 
-EVENT_RE = re.compile(r"((?:market|risk|trading|agent|schedule|system|contest|human)\.[a-z_]+)")
+# `budget.*` 是 item 111 引入的成本闸事件域（预算拒绝/超限），跟其它域一样受漂移门禁约束
+EVENT_RE = re.compile(
+    r"((?:market|risk|trading|agent|schedule|system|contest|human|budget)\.[a-z_]+)"
+)
 DOC_REF_RE = re.compile(r"`(docs/[a-zA-Z0-9_./-]+\.md)`")
 MD_LINK_RE = re.compile(r"\]\(([^)#]+\.md)(?:#[^)]*)?\)")
 

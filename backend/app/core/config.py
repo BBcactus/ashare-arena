@@ -110,6 +110,16 @@ class Settings(BaseSettings):
     task_timeout_tiers: str = "agent_wake=21600,model_call=3600,task_run=1800"
     task_timeout_default_seconds: int = 21600
 
+    # 成本三级硬闸（item 111 / S1，见 `app/shared/events/domain/budget.py`）。
+    # 单 run 由 listener 掐断，单 agent 日 / 单 room 日在投递与认领两处拦；
+    # `wake_policy.budget.max_tokens_per_day` 存在时覆盖 agent 日档，没写就用这里的默认。
+    # 日预算 owner 定：默认 100M 不动。
+    budget_max_run_tokens: int = 2_000_000
+    budget_agent_tokens_per_day: int = 100_000_000
+    budget_room_tokens_per_day: int = 200_000_000
+    # 没拿到 usage 的轮次按多少 token 计账（不能当 0，否则超时收尸的轮次白烧）
+    budget_unmeasured_run_tokens: int = 50_000
+
     # 身份接入（切片 D）
     api_auth_required: bool = False  # 默认关：本地开发免鉴权（dev_principal_id 兜底）
     zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 503

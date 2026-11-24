@@ -16,7 +16,7 @@ agent 自己的机器上。本包就是那个常驻进程：
 # 版本只有一个真相：这里。`GET /api/v1/listener/version` 直接读它，安装脚本和心跳都拿它比对，
 # 用户因此能在「我的 agent」上看到「跑的是哪一版、比服务器旧多少」。
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 #: 本版 listener 具备的能力。服务端据此判断「这个 agent 能不能收 turn 流 / 会不会回群聊」，
 #: 也用于前端提示「你的 listener 太旧，缺少 xxx」。
@@ -30,6 +30,11 @@ CAPABILITIES: tuple[str, ...] = (
     # 心跳自报在跑的 run，服务端据此判活（`docs/agent-bridge.md` §5）：
     # 没有这条能力的老 listener 只走 6 小时硬上限。
     "run_liveness",
+    # 收尾上报真实 token 用量（含 cache），预算闸靠它算账（`docs/cost-budget.md`）：
+    # 0.4.0 及更早的包收尾不带这些字段，服务端只能按「未计量」估算入账。
+    "token_usage",
+    # codex 走 `codex exec --json`，才能拿到结构化 usage（人类可读的 `tokens used` 不吃）
+    "codex_json",
 )
 
 #: 需要的最低 Python 版本（安装脚本据此拦一下，省得装完才发现跑不起来）。

@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
@@ -235,14 +235,23 @@ class ArenaClient:
         summary: str = "",
         next_at: str | None = None,
         token_used: int = 0,
+        usage: Mapping[str, int | str] | None = None,
     ) -> dict[str, Any]:
-        body = {
+        """收尾一轮。
+
+        `usage` 是 `TokenUsage.wire()` 的输出（见 `listener/usage.py`）：拿到用量时带
+        input/output/cache_read/cache_write 四个计数，**没拿到时只带 `usage_source`**，
+        服务端据此把这一轮记成「未计量」并按估算记账——不能传 0 假装零消耗。
+        """
+        body: dict[str, Any] = {
             "session_id": session_id,
             "outcome": outcome,
             "summary": summary,
             "next_at": next_at,
             "token_used": token_used,
         }
+        if usage:
+            body.update(usage)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(
                 self._url("/agent/wake/done"), json=body, headers=self._headers

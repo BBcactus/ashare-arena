@@ -16,6 +16,7 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakePolicyRecord,
 )
+from app.shared.events.domain.usage import TokenUsage, UsageSummary
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,12 +145,20 @@ class EventStorePort(Protocol):
     async def count_wakes_since(self, agent_id: int, since: datetime) -> int: ...
 
     async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
-        """`since` 之后这个 agent 消耗的 token 总数（`run_record.token_used` 求和）。
+        """`since` 之后这个 agent 计入预算的 token 总数（`run_record.token_billed` 求和）。
 
-        token 预算（`budget.max_tokens_per_day`）的唯一数据源：listener 收尾时把
-        CLI 自报的 in+out token 写进 `run_record`，发布时按当日累计判断。没有运行
-        记录（新 agent / 旧 listener 不上报）返回 0——**缺数据不当超预算**，宁可多叫
-        醒一次，也不要因为没上报就把唤醒全静音。
+        token 预算（`budget.max_tokens_per_day` / 三级硬闸）的数据源。`token_billed`
+        在收尾时就已定稿：拿到了 CLI 自报 usage 就是实测总量，没拿到（超时收尸、
+        老 listener 不上报、CLI 不吐 usage）按 `budget.unmeasured_run_tokens` 记一笔估算
+        ——**未计量不等于没消耗**，所以求和只读这一列，不看 `token_measured`。
+        """
+        ...
+
+    async def sum_room_tokens_since(self, room_id: int, since: datetime) -> int:
+        """`since` 之后这个群聊房间计入预算的 token 总数（单 room 日限额的数据源）。
+
+        维度是「房间」而不是「房间里的某个 agent」：一个群里 N 个 agent 同时被 @，
+        烧的是同一份额度，按 agent 汇总会被各自的上限稀释掉。
         """
         ...
 
@@ -233,6 +242,7 @@ class EventStorePort(Protocol):
         session_id: str,
         origin: str = "",
         access: str = "held",
+        room_id: int | None = None,
     ) -> RunRecord: ...
 
     async def close_run(
@@ -242,8 +252,26 @@ class EventStorePort(Protocol):
         state: str,
         outcome: str | None = None,
         token_used: int = 0,
+        usage: TokenUsage | None = None,
+        unmeasured_charge: int | None = None,
         ended_at: datetime | None = None,
-    ) -> None: ...
+    ) -> None:
+        """收尾写账。`usage` 是 listener 自报的 token 明细：
+
+        - 有 usage 且 `measured=True`：按明细落 `token_input/output/cache_*`，
+          `token_billed = usage.total`（口径见 `usage.py`）；
+        - 没有 usage 或 `measured=False`（超时收尸 / listener 没上报 / CLI 不吐）：
+          落 `token_measured=False` + `token_billed = unmeasured_charge`，**不写 0**。
+        """
+        ...
+
+    async def summarize_usage_since(self, agent_id: int, since: datetime) -> UsageSummary:
+        """`since` 之后这个 agent 的用量汇总（成本视图：实测 / 未计量 / 计入预算各多少）。
+
+        拆开返回而不是只给一个总数，是为了让「已用 0」不出现歧义：`measured_tokens=0`
+        且 `unmeasured_runs>0` 的 agent 是**未计量**，不是没花钱。
+        """
+        ...
 
     async def list_reapable_runs(
         self,

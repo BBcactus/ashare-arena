@@ -24,6 +24,7 @@ from app.shared.events.domain.timeouts import (
     parse_tiers,
     task_kind_of,
 )
+from app.shared.events.domain.usage import TokenUsage
 from app.shared.kernel.time import CN_TZ
 from app.system.infrastructure.task_run_repository import (
     SqlTaskRunRecorder,
@@ -94,7 +95,14 @@ class FakeRunStore:
         return self.wakes.get(wake_id)
 
     async def close_run(
-        self, run_id: int, *, state: str, outcome: str | None, ended_at: datetime
+        self,
+        run_id: int,
+        *,
+        state: str,
+        outcome: str | None,
+        ended_at: datetime,
+        usage: TokenUsage | None = None,
+        unmeasured_charge: int | None = None,
     ) -> None:
         self.closed.append((run_id, state))
 
