@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from app.competition.application.contests import (
     CancelEntry,
     GetAgentRecords,
+    GetAnnouncementStatus,
     GetContest,
     GetLeaderboard,
     GetMyEntry,
@@ -67,6 +68,20 @@ async def get_contest(contest_id: int):
     async with session_scope() as session:
         contest = await GetContest(SqlContestRepository(session)).execute(contest_id)
     return api_ok(contest)
+
+
+@router.get("/contests/{contest_id}/announcements")
+async def contest_announcements(contest_id: int):
+    """本场提示词的下发状态：每个报名 agent 一行（已下发/未下发 + 时间）。
+
+    与比赛详情同权限（公开只读）：用户能看到「这场规则发给了谁」，
+    管理端读同一份；事实来源是事件中枢里的 `contest.announced`，不是另存状态。
+    """
+    async with session_scope() as session:
+        fact = await GetAnnouncementStatus(SqlContestRepository(session)).execute(
+            contest_id=contest_id
+        )
+    return api_ok(fact)
 
 
 @router.get("/contests/{contest_id}/me")

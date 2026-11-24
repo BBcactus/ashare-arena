@@ -12,6 +12,16 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：比赛页看得到「本场提示词」与逐人下发状态（item 173，2026-11-24）
+
+- 为什么做：item 160 已把开赛通知做成逐人事件（`contest.announced`，`dedupe_key=contest:{id}:announce:{agent}`）并绑定了提示词快照（`contest.prompt_version` / `prompt_text`），但**只有 agent 能读到**——管理员/用户打开一场比赛，看不到「这场给 agent 的赛制说明是什么」也看不到「谁收到了、谁没收到」。这一片只补**人能看到**：读侧聚合，不动 160 的通知与幂等。
+- 后端（只读）：`GET /api/v1/contests/{contest_id}/announcements` → `{contest_id,prompt_version,items[],count,announced_count}`，`items[]` 每人一行 `{agent_id,entry_status,account_id,announced,announced_at,prompt_version}`。事实来源是事件中枢里的 `contest.announced`（`type + subject_type="contest" + subject_id=str(id)`），不另存状态表——事件落库即「收到了」，`dedupe_key` 保证同场同人只有一条。未下发 = 该报名没有对应事件（未开赛 / 无账户 / 下发失败），不推断失败原因。权限与 `GET /contests/{id}` 一致（公开只读）。
+- 应用层 `GetAnnouncementStatus`（`competition/application/contests.py`）：`NotFound(code="contest.not_found")` 与详情同口径；重复事件（理论上不可能）取最后一条，不出重复行。领域侧新增只读端口 `ContestRepositoryPort.list_announcements(contest_id) -> list[ContestAnnouncement]`（`agent_id / prompt_version / announced_at`），SQL 实现在 `SqlContestRepository` 里按 `Event.id` 升序读。
+- 详情补 `created_at`：`Contest.to_payload(include_prompt=True)` 现在多带 `created_at`（北京时间 ISO 串）。提示词是创建时渲染的快照（老赛事首次开赛补绑），这个时点就是「什么时候、按哪版模板生成」的答案；列表仍不带全文，避免一页几十份模板。事件类型常量上移到 `domain/models.py` 的 `CONTEST_ANNOUNCED_EVENT`（infrastructure 不能反 import application），`AnnounceContest.EVENT_TYPE` 仍指向它，**值不变、行为不变**。
+- 前端：`ArenaPage` 详情在赛制卡下面新增「本场提示词」卡片（版本徽章 + 创建时点 + 定高滚动全文）与「下发状态」卡片（每行 agent / 状态徽章 / 下发时间，未下发排在前）；纯函数 `lib/contest-announcements.ts` 负责把接口事实整理成行——已下发/未下发只看 `announced`，未下发的 `announced_at` 保持 `null`、页面显示 `—` 而不是拿 `entry_status` 凑一个时间。
+- 测试：`tests/test_competition.py` 补 3 条应用层用例（逐人读回、重复触发仍只有一条、未知赛事 `contest.not_found`）；`tests/test_contest_announcements_api.py` 新（真库走 `api_client`：事件读回逐人一行、重复触发 `created==0` 且不多行、未知赛事 404）。前端 `lib/contest-announcements.test.ts` 纯函数用例。
+- 门禁：`2401 passed, 1 skipped, 15 warnings in 40.73s` / `All checks passed!` / `0 error(s), 0 warning(s)` / `✓ built in 8.65s` / `ℹ pass 64` / `时间出口 lint：0 处违规` + `UI 标准 lint：46 个图标按钮 / 0 处违规`。
+
 ### ✅ 已落地：后端数据口径修复（S2 缺数填 0 / S3 混日拼行 / S4 UTC 时刻 / M1 龙虎榜 500 / M4 溢价混单位）（2026-11-23）
 
 - 为什么改：`docs/data-audit-2026-11-23.md` 里五条「用户能看到但数字是错的」，都属于**口径**问题而不是采集问题——数据其实在库里，只是读出来的形状骗人。owner 要求「数字归工具」这一层先把话说清楚：缺数据就报 gap，不同交易日不许拼，时刻统一北京时间，单位一次定死。

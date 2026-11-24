@@ -14,6 +14,10 @@ from app.shared.kernel.time import to_beijing_iso
 
 ZERO = Decimal("0.00")
 
+#: 开赛通知事件类型（item 160 下发、下发状态查询读回，同一口径只此一处）。
+#: 放 domain 是因为 infrastructure 读事件记录时不能反过来 import application。
+CONTEST_ANNOUNCED_EVENT = "contest.announced"
+
 
 class ContestStatus(StrEnum):
     """七态 + 取消（contest-config §4）。只允许顺向流转。"""
@@ -192,6 +196,11 @@ class Contest:
         if include_prompt:
             payload["prompt_version"] = self.prompt_version
             payload["prompt"] = self.prompt_text
+            # 提示词在创建时渲染快照（legacy 场次是首次开赛补绑），`created_at` 就是
+            # 它被生成并绑定的时点——页面要说明「什么时候、按哪版模板生成」。
+            payload["created_at"] = (
+                to_beijing_iso(self.created_at) if self.created_at else None
+            )
         return payload
 
 

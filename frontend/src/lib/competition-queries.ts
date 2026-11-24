@@ -14,6 +14,7 @@ import type {
   AgentRecordDetailFact,
   AgentRecordLeaderboardFact,
   Contest,
+  ContestAnnouncementFact,
   ContestEntry,
   ContestStatus,
   LeaderboardFact,
@@ -36,6 +37,17 @@ export function useContest(contestId: number | null) {
   return useQuery({
     queryKey: ["contest", "detail", contestId],
     queryFn: () => apiGet<Contest>(`/contests/${contestId}`),
+    enabled: contestId !== null,
+    staleTime: 30_000,
+  });
+}
+
+/** 本场提示词的下发状态：事件记录只增不改，30s 缓存够用。 */
+export function useContestAnnouncements(contestId: number | null) {
+  return useQuery({
+    queryKey: ["contest", "announcements", contestId],
+    queryFn: () =>
+      apiGet<ContestAnnouncementFact>(`/contests/${contestId}/announcements`),
     enabled: contestId !== null,
     staleTime: 30_000,
   });

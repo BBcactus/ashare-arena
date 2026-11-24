@@ -19,6 +19,7 @@ from app.competition.application.contests import (
     CancelContest,
     CancelEntry,
     CreateContest,
+    GetAnnouncementStatus,
     GetContest,
     GetLeaderboard,
     GetMyEntry,
@@ -33,6 +34,7 @@ from app.competition.application.contests import (
 )
 from app.competition.domain.contest_prompt import CONTEST_PROMPT_VERSION
 from app.competition.domain.models import (
+    CONTEST_ANNOUNCED_EVENT,
     DEFAULT_PARAMS,
     AgentRecord,
     Contest,
@@ -42,7 +44,7 @@ from app.competition.domain.models import (
     Eligibility,
     EntryStatus,
 )
-from app.competition.domain.ports import AccountSnapshot, AgentBrief
+from app.competition.domain.ports import AccountSnapshot, AgentBrief, ContestAnnouncement
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import now_cn
@@ -101,6 +103,20 @@ class FakeContestRepo:
 
     async def count_entries(self, contest_id: int) -> int:
         return len(await self.list_entries(contest_id))
+
+    async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
+        # 真实现读事件表；Fake 从已发事件里挑同一口径（type + subject），人人一条。
+        return [
+            ContestAnnouncement(
+                agent_id=int(event.payload["agent_id"]),
+                prompt_version=event.payload.get("prompt_version"),
+                announced_at=event.as_of,
+            )
+            for event in self.emitted
+            if event.type == CONTEST_ANNOUNCED_EVENT
+            and event.subject_id == str(contest_id)
+            and event.payload.get("agent_id") is not None
+        ]
 
     async def save_entry(self, entry: ContestEntry) -> None:
         if entry.id is not None:
@@ -991,6 +1007,69 @@ async def test_announce_binds_prompt_for_legacy_contest() -> None:
     assert out["prompt_version"] == CONTEST_PROMPT_VERSION
     assert repo.contests[cid].prompt_text is not None
     assert "秋季赛" in repo.contests[cid].prompt_text
+
+
+async def test_announcement_status_lists_every_entry_with_delivery() -> None:
+    """下发状态以事件为准：开赛前人人未下发，开赛后按人给出时间。"""
+    repo = FakeContestRepo()
+    created = await _make_contest(repo, start_date=date.today() + timedelta(days=7))
+    cid = created["id"]
+    for agent_id, account_id in ((1, 101), (2, 102)):
+        await repo.create_entry(
+            ContestEntry(
+                id=None,
+                contest_id=cid,
+                agent_id=agent_id,
+                account_id=account_id,
+                status=EntryStatus.ACTIVE,
+            )
+        )
+
+    before = await GetAnnouncementStatus(repo).execute(contest_id=cid)
+
+    assert before["contest_id"] == cid
+    assert before["prompt_version"] == CONTEST_PROMPT_VERSION
+    assert before["count"] == 2
+    assert before["announced_count"] == 0
+    assert [item["agent_id"] for item in before["items"]] == [1, 2]
+    assert all(item["announced"] is False for item in before["items"])
+    assert all(item["announced_at"] is None for item in before["items"])
+    # 未下发时版本仍取本场绑定的那一版，页面不用另查详情
+    assert all(item["prompt_version"] == CONTEST_PROMPT_VERSION for item in before["items"])
+
+    await AnnounceContest(repo).execute(contest_id=cid)
+    after = await GetAnnouncementStatus(repo).execute(contest_id=cid)
+
+    assert after["announced_count"] == 2
+    assert all(item["announced"] is True for item in after["items"])
+    assert all(item["announced_at"] for item in after["items"])
+
+
+async def test_announcement_status_keeps_one_row_after_repeated_trigger() -> None:
+    """重复触发（管理员重试）不新增事件，状态里也不多出行。"""
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)
+    cid = created["id"]
+    await repo.create_entry(
+        ContestEntry(
+            id=None, contest_id=cid, agent_id=1, account_id=101, status=EntryStatus.ACTIVE
+        )
+    )
+
+    await AnnounceContest(repo).execute(contest_id=cid)
+    await AnnounceContest(repo).execute(contest_id=cid)
+    status = await GetAnnouncementStatus(repo).execute(contest_id=cid)
+
+    assert status["count"] == 1
+    assert status["announced_count"] == 1
+    assert [event.payload["agent_id"] for event in repo.emitted if event.type == "contest.announced"] == [1]
+
+
+async def test_announcement_status_rejects_unknown_contest() -> None:
+    with pytest.raises(NotFound) as exc:
+        await GetAnnouncementStatus(FakeContestRepo()).execute(contest_id=999)
+
+    assert exc.value.code == "contest.not_found"
 
 
 async def test_update_params_rejects_out_of_range() -> None:
