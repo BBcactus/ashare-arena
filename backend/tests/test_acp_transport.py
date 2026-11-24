@@ -287,32 +287,58 @@ def test_mapper_maps_tool_call_and_result() -> None:
     assert failed[0].payload["content"] == "boom"
 
 
-def test_mapper_closes_tool_call_that_reports_terminal_state_upfront() -> None:
-    """首帧 `tool_call` 就带终态时必须同时发 `tool_result`（2026-11-24 真实故障）。
+def test_mapper_neutralizes_adapter_internal_mcp_startup() -> None:
+    """adapter 自己的 MCP 启动回报不建工具卡：只留一行 progress（2026-11-25 反馈 #6）。
 
-    codex-acp 2.11 对 MCP 启动失败 / 图片查看 / 上下文压缩这类工具只发一帧带
-    `status:"failed"|"completed"` 的 `tool_call`，不再补 `tool_call_update`。以前这里把
-    状态一律映射成 `pending`，也没有结果事件，卡片就永远停在「运行中」。
+    codex-acp 2.11 把 MCP 启动也报成 `tool_call`，首帧即 `failed`。以前这里会建出一张
+    红色失败卡，看着像 agent 的工具挂了；撞名的真实原因已在 `codex_mcp.py` 里改名避让，
+    剩下的失败只是 adapter 内部步骤，映射成中性状态 + progress 留痕即可。
     """
     mapper = AcpMapper("codex")
     out = mapper.map_update(
         _update(
             "tool_call",
             toolCallId="mcp_startup.ashare-arena.9e4f42a3",
-            title="mcp__ashare-arena__startup",
+            title="MCP server ashare-arena was not started",
             kind="other",
             status="failed",
-            content=[{"type": "text", "text": "MCP server failed to start"}],
+            content=[{"type": "text", "text": "already defines an MCP server with this name"}],
         )
     )
 
-    assert [event.kind for event in out] == ["tool_call", "tool_result"]
-    assert out[0].payload["status"] == "error"
-    assert out[0].payload["kind"] == "mcp"
-    assert out[1].payload["status"] == "error"
-    assert out[1].payload["content"] == "MCP server failed to start"
-    assert out[1].native_id == "mcp_startup.ashare-arena.9e4f42a3:1"
+    assert [event.kind for event in out] == ["progress"]
+    message = out[0].payload["message"]
+    assert message.startswith("MCP 启动未完成（adapter 内部步骤，已忽略）：")
+    assert "already defines an MCP server" in message
+    assert "\n" not in message
 
+    # 同一个 call_id 只留一行：后续 update 不再重复报
+    assert (
+        mapper.map_update(
+            _update("tool_call_update", toolCallId="mcp_startup.ashare-arena.9e4f42a3", status="failed")
+        )
+        == []
+    )
+
+    ok = AcpMapper("codex").map_update(
+        _update(
+            "tool_call",
+            toolCallId="mcp_startup.ashare-arena.7f00",
+            title="MCP server ashare-arena started",
+            status="completed",
+        )
+    )
+    assert [event.kind for event in ok] == ["progress"]
+    assert ok[0].payload["message"].startswith("MCP 已连接：")
+
+
+def test_mapper_closes_tool_call_that_reports_terminal_state_upfront() -> None:
+    """首帧 `tool_call` 就带终态时必须同时发 `tool_result`（2026-11-24 真实故障）。
+
+    codex-acp 2.11 对图片查看 / 上下文压缩这类一次性工具只发一帧带
+    `status:"failed"|"completed"` 的 `tool_call`，不再补 `tool_call_update`。以前这里把
+    状态一律映射成 `pending`，也没有结果事件，卡片就永远停在「运行中」。
+    """
     ok = AcpMapper("codex").map_update(
         _update(
             "tool_call",
@@ -326,6 +352,7 @@ def test_mapper_closes_tool_call_that_reports_terminal_state_upfront() -> None:
     assert [event.kind for event in ok] == ["tool_call", "tool_result"]
     assert ok[0].payload["status"] == "ok"
     assert ok[1].payload["status"] == "ok"
+
 
 
 def test_mapper_maps_usage_from_quota_meta() -> None:

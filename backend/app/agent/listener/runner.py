@@ -32,6 +32,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.agent.listener.banner import CliBannerFilter
 from app.agent.listener.usage import CLI_CLAUDE, CLI_CODEX, TokenUsage
 
 logger = logging.getLogger(__name__)
@@ -342,8 +343,29 @@ async def run_cli_streaming(
     except FileNotFoundError:
         return RunResult(exit_code=127, stdout="", stderr=f"命令不存在：{argv[0]}", duration_s=0.0)
 
+    async def emit(events: list[tuple[str, object]]) -> None:
+        nonlocal first_output_s
+        for kind, value in events:
+            if kind == "delta":
+                text = str(value)
+                if first_output_s is None and text.strip():
+                    first_output_s = time.monotonic() - started
+                if on_line is not None:
+                    await on_line(text)
+            elif kind == "thinking":
+                if on_thinking is not None:
+                    await on_thinking(str(value))
+            elif kind == "block":
+                if on_block is not None and isinstance(value, dict):
+                    await on_block(value)
+            elif kind == "progress":
+                if on_progress is not None:
+                    await on_progress(str(value))
+            elif kind == "session" and on_session is not None:
+                await on_session(str(value))
+
     async def pump_stdout() -> None:
-        nonlocal first_output_s, token_cutoff, reported_tokens
+        nonlocal token_cutoff, reported_tokens
         assert process.stdout is not None
         while True:
             raw = await process.stdout.readline()
@@ -351,24 +373,7 @@ async def run_cli_streaming(
                 break
             line = raw.decode("utf-8", "replace")
             stdout_chunks.append(line)
-            for kind, value in parser.feed(line):
-                if kind == "delta":
-                    text = str(value)
-                    if first_output_s is None and text.strip():
-                        first_output_s = time.monotonic() - started
-                    if on_line is not None:
-                        await on_line(text)
-                elif kind == "thinking":
-                    if on_thinking is not None:
-                        await on_thinking(str(value))
-                elif kind == "block":
-                    if on_block is not None and isinstance(value, dict):
-                        await on_block(value)
-                elif kind == "progress":
-                    if on_progress is not None:
-                        await on_progress(str(value))
-                elif kind == "session" and on_session is not None:
-                    await on_session(str(value))
+            await emit(parser.feed(line))
             # 进度上报先于硬闸：掐断前把「已经烧了多少」先交出去，收尾时才对得上账
             if on_usage is not None and parser.observed.total > reported_tokens:
                 reported_tokens = parser.observed.total
@@ -437,6 +442,8 @@ async def run_cli_streaming(
     finally:
         if watcher is not None:
             watcher.cancel()
+    # 收尾：把还压在公告过滤器里的候选段落倒出来（真公告丢掉、普通文本放行）
+    await emit(parser.flush())
     return RunResult(
         exit_code=process.returncode or 0,
         cancelled=cancelled,
@@ -476,6 +483,8 @@ class StreamParser:
         self._tool_calls: dict[str, dict] = {}
         #: 已经产出过消息块的 tool_use id（同一结果只出一张卡）
         self._blocked_tools: set[str] = set()
+        #: 跨行的 CLI 公告过滤器（公告可能被 partial 模式拆成多个 delta）
+        self._banner = CliBannerFilter()
 
     @property
     def observed(self) -> TokenUsage:
@@ -499,7 +508,18 @@ class StreamParser:
         else:
             text = _delta_of(line)
             events = [("delta", text)] if text else []
-        return _clean_deltas(events)
+        return _clean_deltas(events, self._banner)
+
+    def flush(self) -> list[tuple[str, object]]:
+        """收尾：把还压着的候选段落判掉（真公告就丢，普通文本原样交出）。
+
+        `feed` 为防漏剥会缓冲「段首像 `Warning:` 但还没到段落结尾」的内容，进程
+        结束时必须倒出来，否则最后一段正文会被吞。
+        """
+        return [
+            ("delta" if piece_kind == "text" else "progress", piece)
+            for piece_kind, piece in self._banner.flush()
+        ]
 
     # -- claude stream-json --------------------------------------------
 
@@ -882,14 +902,26 @@ def _strip_acp_noise(text: str) -> str:
     return cleaned.strip()
 
 
-def _clean_deltas(events: list[tuple[str, object]]) -> list[tuple[str, object]]:
-    """所有 delta 的统一出口：剥 ACP 噪音，剥完为空则丢弃该条事件。"""
+def _clean_deltas(
+    events: list[tuple[str, object]], banner: CliBannerFilter | None = None
+) -> list[tuple[str, object]]:
+    """所有 delta 的统一出口：剥 ACP 噪音与 CLI 自带公告，剥完为空则丢弃该条事件。
+
+    `banner` 是按 run 复用的流式过滤器（`listener/banner.py`）：CLI 的 delta 可能逐
+    token 到，公告会被拆开，所以状态要跨行保持。命中公告时产出一条 `progress`
+    （「已忽略 CLI 公告」），不合流成正文，也不静默消失。
+    """
     out: list[tuple[str, object]] = []
     for kind, value in events:
         if kind == "delta":
             text = _strip_acp_noise(str(value))
-            if text:
+            if not text:
+                continue
+            if banner is None:
                 out.append((kind, text))
+                continue
+            for piece_kind, piece in banner.feed(text):
+                out.append(("delta" if piece_kind == "text" else "progress", piece))
             continue
         out.append((kind, value))
     return out

@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-25
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -574,6 +574,70 @@ adapter 的版本与升级由接入方自负，平台不代管也不自动升级
 | 能握手能开会话，第一轮就报认证错误 | 本机 `claude` / `codex` 是否登录 | 跑一次交互确认登录态 |
 | 工具卡「运行中」 | listener 日志里有没有对应 `session/update` | 没有＝adapter 没发；首帧带终态的由 mapper 补结果，全程没结果的由 turn 收尾补 `unreported` |
 | 整轮没输出 | listener 的「CLI 无输出超时」兜底 | 会落 `error`（`timed_out=true`），不是 ACP 特有 |
+| 回复里夹着 `> **Warning:** We're changing auto mode …` | CLI 自己往 assistant 文本流里插的公告（不是 agent 写的），见 §13.9 | 已在事件层剥掉；历史上落库的旧事件不会追溯清洗 |
+| 每轮一句 `[codex-acp] MCP server ashare-arena was not started, because the Codex config already defines an MCP server with this name.` | codex 配置里已有同名 MCP，codex 整轮丢掉我们这份，见 §13.10 | 已改名避让（`ashare-arena-agent` 照传）；红的工具卡也不再出现 |
+
+### 13.9 正文里混进 CLI 自带公告（`listener/banner.py`）
+
+Claude Code 会在 assistant 文本流里插入一段「auto mode 计费变更」公告（`> **Warning:** We're
+changing auto mode …`，本机走 `127.0.0.1:18789` 代理时说本 session 不适用）。`claude-agent-acp`
+把它原样转成 `agent_message_chunk`，listener 照单收进 `text`，`done.text` 也拼了进去，前端当成
+agent 正文渲染——库里的证据是 `agent_conversation_events` 里 `kind=text` 的 payload 就带这段。
+
+**收口在哪**：listener 的两条传输各一个入口、共用一套判定——ACP 在
+`AcpMapper.map_update`（`agent_message_chunk` → 事件之前），CLI 在 `StreamParser.feed`
+（`_clean_deltas` 里，所有 delta 的唯一出口）。**不放服务端 `turns.py`**：那是事后清洗，
+`text` 事件的 payload（用户实时看到的）和库里的原文仍带公告；两条传输各有唯一入口，不算
+「同一路径削两刀」。每轮一个 `CliBannerFilter` 实例，状态跨 chunk 保留（partial 模式会把公告
+拆成多个 delta）。
+
+**跨 chunk 边界**：段落起点按「已收到文本的尾巴」判断（留最近 16 个字符），不是只看当前
+chunk——partial 模式下 `
+
+` 会被拆到两个 delta 里，只看当前 chunk 就会漏判「这里是段落
+起点」，整段公告被当正文放出去（第一版实现踩过这个坑，用例已补）。
+
+**判定口径（保守）**：整段以 `Warning:` 开头（可带 `>` 引用、`**` 加粗，大小写不敏感），
+**且**段落里出现 `Claude Code` 或 `auto mode` 才算公告；命中才整段丢弃。普通 `Warning:`
+段落、正文里的引用块、代码块一律不动——宁可漏剥，也不吃掉 agent 的真回复。因为公告可能被
+拆开，按段落缓冲、到段落结束（空行）再判定；判定不命中就把缓冲原样交还，不丢字节；1200
+字符内还没出现公告特征就放行，避免卡住流式。
+
+CLI 那条路径的 stdout 兜底（`daemon.py` 里的 `parseable_output`）也过同一个判定
+（`strip_cli_banners`）：CLI 一条 delta 都没产出、只剩公告时，不会把公告当正文物化。
+
+**留痕**：剥掉时产出一条 `progress`（`已忽略 CLI 公告：Warning: …`，一行、截断），走
+`TurnWriter.progress` 落库，前端进度条可见，日志里也有 `已忽略 CLI 自带公告` 一行。不静默消失
+——以后同类问题能直接从事件流里看出「这轮确实收到过公告」。
+
+### 13.10 codex 自带同名 MCP：改名避让 + 内部步骤中性化（`listener/acp/codex_mcp.py`）
+
+现象：codex 的每轮都回一句 `[codex-acp] MCP server ashare-arena was not started, because
+the Codex config already defines an MCP server with this name.`，对话里还有一张红色失败卡，
+agent 这轮没有任何交易/行情工具。原因不在我们：codex **不允许配置里出现两个同名 MCP**，用户
+`~/.codex/config.toml` 里已经有 `[mcp_servers.ashare-arena]`（另一次安装/另一个用途）时，
+`session/new` 传来的那一份会被整份丢掉——我们只是没收到通知，被当成了正常一轮。
+
+**改名避让**（只 codex、只改本轮传的这份，不动用户的配置）：`run_acp_streaming` 在
+`session/new` 之前调 `avoid_mcp_name_conflict(servers, cli=cli)`——读 `CODEX_HOME` 或
+`~/.codex/config.toml` 里已声明的名字，撞名就把我们的 server 改成 `<name>-agent`
+（`ashare-arena-agent`）照传，凭据/headers 跟着走；新名字也已存在时退化为「本轮不挂 MCP」。
+两种情况各发一行 `progress`（`检测到 codex 自带同名 MCP ashare-arena，本轮改用
+ashare-arena-agent 以带上本 agent 的凭据`），让人知道工具为什么换了名字或为什么没有工具。
+
+读配置全程容错：文件不存在、TOML 语法错、环境没有 `tomllib`，一律按「无冲突」原样返回——
+这一步是锦上添花，绝不能让它挡掉本轮对话。判不准时只有漏改名（回到今天之前的现状），不会
+误改。
+
+**内部步骤中性化**：codex-acp 把 adapter 自己的 MCP 启动也报成 `tool_call`
+（`call_id` 形如 `mcp_startup.ashare-arena.<uuid>`），首帧即 `failed`。这不是 agent 调的
+工具，以前会渲染出一张红卡，看着像 agent 的工具挂了。现在 `AcpMapper._tool_call` /
+`_tool_call_update` 把这些 id 交给 `_internal_step_events`：**不建工具卡**，只发一条
+`progress`（`MCP 启动未完成（adapter 内部步骤，已忽略）：<标题>：<原因>`，同一 `call_id`
+只发一次）；`completed` 则记 `MCP 已连接：…`。不产 `tool_result` 的原因很实际：它的
+`status` 只有 `ok/error` 两态，塞第三种前端 `ToolCallStatus` 认不出来，卡会一直停在
+「运行中」。**真正的工具失败不受影响**——`failed` 依旧是 `tool_result.status=error` 的红卡
+（`tests/test_acp_transport.py::test_mapper_maps_tool_call_and_result` 守住这条）。
 
 ## 14. 从服务器安装（用户视角，无需仓库）
 

@@ -1458,6 +1458,9 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 
 - **现象**：`auction_daily` 11-20 之后全空，今天 09:25 那次因交易日历 bug 漏了（不可回补）。
 - **修法**：`_needs_another_round` 同时接管瞬时跳过——`skipped ∈ {"empty", "fetch_failed"}`（`RETRYABLE_SKIPS`）不记 `_done`，20s 后重试。竞价窗口 09:25–09:31 内每 20s 重试一次，窗口一关返回 `outside_auction_window`（不可重试态）自然收敛，不会无限重试。
+- **跨 chunk 边界**：段落起点靠「已收文本的尾巴」判断（保留最近 16 字符），不是只看当前 chunk——partial 模式下 `
+
+` 会被拆到两个 delta，只看当前 chunk 就会漏判段落起点、把整段公告当正文放出去（第一版实现踩到，已修并补用例）。
 - **留痕**：`task_run.result` 里本来就有 `skipped` 字段（`TaskRunWriter.finished(result=...)` 只在 `ok` 时写），所以「报 ok 但空跑」其实可查——真库最近 5 条 `auction-snapshot` 全是 `status=ok` + `result.skipped="outside_auction_window"`。缺的是「跳过之后还会再试」这一层，`_needs_another_round` 补上。
 - **明天会不会跑（依据）**：`TradingCalendar.is_trading_day(2026-11-24) == True`（周二，不在 `infrastructure/holidays.json` 的 53 条休市日里）；`settings.auction_enabled == True`；`scheduler._is_trading_day(2026-11-24) == True`。任务在 `main.lifespan` 里以 `add_daily_job("auction-snapshot", time(9,25,5))` 注册，**明天 09:25:05 会触发**。
 
@@ -2453,3 +2456,25 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **改法**：README「快速开始」重写成两条主路径（Windows+WSL / Windows+Docker 中间件）＋链到新文档，整节 44 行；`docs/data-bootstrap.md` §3 从「三步」改成五步并写清顺序为什么不能换、§6 里 `securities` 从「❌ 无采集入口」改为 `--what float-shares`；新增 `docs/deploy-local.md`（五平台矩阵 + 可复制命令 + 验证门 + 坑表 + 未验证清单），进 `docs/README.md` 的任务路由与领域索引；`start-dev.ps1` 的中间件检查改成从 `backend/.env` 的 `DATABASE_URL` / `REDIS_URL` 解析 host/port（解析不到才退回 5432/6379），新增 `-SkipMiddlewareCheck`，Redis 不可达从 `exit 1` 降为 warning，缺 `.venv` 的报错写清怎么建且明说不会退回系统 python；新增 `start-dev.sh`（macOS/Linux，后端前台 + 前端后台 + 退出收尾）；`CONTRIBUTING.md` 与 `CLAUDE.md` §5 同步口径。
 - **验证**：`python ../scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`bash -n start-dev.sh` 通过（shellcheck 本机未装）；`start-dev.sh --help` / 未知参数退出码 0 / 2，`.env` 解析与端口探测函数用抽取出的真函数手测（CRLF、带引号、缺键回退、无端口 URL）；`powershell -File start-dev.ps1` 三个分支实跑——PG 可达 + Redis 不可达 → Redis 只 WARNING、继续跑迁移；PG 不可达 → 退出 1；`-SkipMiddlewareCheck` → 打印跳过；删掉 `.venv` → 可读报错。（测试用的临时 `.env` 与 venv junction 已删。）
 - **未覆盖**：macOS / Linux 端到端、Windows 原生 PG16、Windows+Docker 中间件从零走通都**没实测**，`docs/deploy-local.md` §2 与 §7 逐条标了「未验证」；`start-dev.sh` 只做了静态验证。
+
+### ✅ 已落地：剥掉 CLI 自带公告（`> **Warning:**` auto mode 计费提示不再进对话正文，2026-11-25）
+
+- **根因**：Claude Code 会把「auto mode 计费变更」公告写进 assistant 文本流，`claude-agent-acp` 原样转成 `agent_message_chunk`，listener 的 `on_text` 直接 `writer.delta`，`text` 事件与 `done.text` 都带上它，前端当 agent 正文渲染。真库证据：`agent_conversation_events` 的 `turn-2c6b21f3-6b2f-4512-b3f7-b6719c1cd7b4` sequence 504（`kind=text` 整段公告）与同 batch sequence 722（`done.text` 以公告开头），`turn-824f2952-fa8c-4cfe-9ba3-4ebd72e7dfbb` sequence 489/493（公告在正文之后到达）。公告不是我们发起的：本机请求走 `127.0.0.1:18789` 代理，所以提示说本 session 不适用。
+- **收口层**：新增 `backend/app/agent/listener/banner.py` 的 `CliBannerFilter`（流式状态机）；**listener 两条传输各一个入口、共用一套判定**——ACP 在 `AcpMapper.map_update`（`agent_message_chunk` → 事件之前），CLI 在 `StreamParser.feed`（`_clean_deltas`，所有 delta 的唯一出口）。不放服务端 `turns.py`：那是事后清洗，`text` 事件的 payload（用户实时看到的）与库里原文仍带公告；两条传输本来各有唯一入口，不算同一路径削两刀。每轮一个实例，跨 chunk 保留状态（partial 模式会把公告拆成多个 delta）。
+- **判定（保守）**：`_WARNING_START_RE = re.compile(r"(?i)[ \t]*(?:>[ \t]*)?(?:\*\*)?warning:(?:\*\*)?")` 命中段首 **且** 段落 lower 里含 `("claude code", "auto mode")` 之一才整段丢弃。按段落缓冲、到空行再判；判定不命中原样交还，不丢字节；1200 字符内没出现公告特征就放行，不卡流式。`daemon.py` 的 stdout 兜底（`parseable_output`）也过 `strip_cli_banners`，CLI 只吐公告时不会把公告当正文物化。
+- **留痕**：剥掉时产出一条 `progress`（`已忽略 CLI 公告：Warning: …`，单行、截断 120 字符）走 `TurnWriter.progress` 落库，日志另有一条 `已忽略 CLI 自带公告`。收尾 `parser.flush()` / `mapper.flush()` 把还压着的候选段落倒出来，避免最后一段正文被吞。
+- **测试**：新增 `backend/tests/test_listener_cli_banner.py` 17 条——带公告留正文、公告在正文后、整段只有公告（正文为空不报错）、公告跨 chunk 拆分（含 `
+
+` 被拆到两个 delta、关键字被截断后同 chunk 还有正文）、正常文本一字不动、无公告特征的 `Warning:` 不动、`is_cli_banner_paragraph` / `banner_notice` 单行、四种段首变体、ACP 假 chunk（`agent_message_chunk`）、CLI stream-json delta、stdout 兜底。
+- **文档**：`docs/agent-listener.md` 新增 §13.9（收口层选择与判定口径）＋ §13.8 排障表加一行「回复里夹着 `> **Warning:**`」。
+- **未覆盖**：历史库里已落库的旧事件不追溯清洗（只影响新产生的轮次）；判定是段落级的——若公告与正文挤在**同一段**（中间没有空行），整段会被当成公告丢弃（实测公告总是独立段落，且比「吃掉真回复」的代价小，刻意如此）。
+
+### ✅ 已落地：codex 同名 MCP 改名避让 + adapter 内部步骤中性化（2026-11-25）
+
+- **根因（本机实证）**：codex **不允许配置里出现两个同名 MCP**。用户 `~/.codex/config.toml` 里已有 `[mcp_servers.ashare-arena]`（本机实测声明了 `ashare-arena`、`ashare-arena-awu-beta`、`bili`、`node_repl`），`session/new` 传来的那份就被 codex 整轮丢掉，只回一句 `[codex-acp] MCP server ashare-arena was not started, because the Codex config already defines an MCP server with this name.`；agent 这一轮**没有任何交易/行情工具**，对话里还多一张红色失败卡（`mcp_startup.ashare-arena.<uuid>` 首帧 `failed` 被映射成 `tool_result.status=error`）。
+- **改法 1（改名避让，`backend/app/agent/listener/acp/codex_mcp.py`）**：`run_acp_streaming` 在 `session/new` **之前**调 `avoid_mcp_name_conflict(servers, cli=cli)`——读 `CODEX_HOME` 或 `~/.codex/config.toml` 已声明的名字（`tomllib`），撞名就把我们的 server 改成 `<name>-agent`（`ashare-arena-agent`）照传，`headers`（Bearer apikey + `X-Arena-Session`）跟着走；新名字也已存在时退化为「本轮不挂 MCP」。两种情况各发一行 `progress`：`检测到 codex 自带同名 MCP ashare-arena，本轮改用 ashare-arena-agent 以带上本 agent 的凭据` / `检测到 codex 自带同名 MCP（ashare-arena、ashare-arena-agent），本轮不挂竞技场工具`。只 codex、只改本轮传的这份，不动用户配置。读配置全程容错：文件不存在 / TOML 语法错 / 没有 `tomllib` 一律按「无冲突」原样返回——判不准只会漏改名（回到今天之前的现状），不会误改。
+- **改法 2（内部步骤中性化，`transport.py`）**：`AcpMapper._tool_call` / `_tool_call_update` 把 `call_id` / 名字以 `mcp_startup` 开头的调用交给 `_internal_step_events`：**不建工具卡**，只发一条 `progress`（失败 `MCP 启动未完成（adapter 内部步骤，已忽略）：<标题>：<原因>`、成功 `MCP 已连接：…`，单行、截断 160 字符，同一 `call_id` 只发一次）。不产 `tool_result` 的理由是硬约束：它的 `status` 只有 `ok`/`error`，第三态前端 `ToolCallStatus`（`pending|running|ok|error`）认不出来，卡会一直停在「运行中」。**真正的工具失败不受影响**，仍是 `tool_result.status=error` 的红卡（既有用例 `test_mapper_maps_tool_call_and_result` 守住）。
+- **测试**：新增 `backend/tests/test_acp_codex_mcp.py` 8 条（撞名→改名且 headers 不丢；无冲突→原样；新名也撞→不挂 + 文案；文件缺失 / TOML 非法 / 无 `tomllib`→按无冲突且不抛；claude 不改名；`CODEX_HOME` / 显式 `home` 路径；两条接线用例用假 adapter 落盘 `session/new` 收到的 `mcpServers`，断言改名发生在起会话之前）；`test_acp_transport.py` 把原「`mcp_startup` 首帧 `failed` → 红卡」用例换成 `test_mapper_neutralizes_adapter_internal_mcp_startup`（progress 中性 + 同 call_id 不重复）。
+- **门禁（本 worktree 原文）**：`ruff check app tests` → `All checks passed!`；`pytest -q`（真库，`DATABASE_URL` 取自主 checkout `.env`）→ **2757 passed, 1 skipped, 15 warnings in 56.90s**；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
+- **文档**：`docs/agent-listener.md` 新增 §13.10（改名规则 + progress 文案 + 内部步骤为何不建卡），§13.8 排障表加一行「每轮一句 `[codex-acp] MCP server … was not started`」。
+- **未覆盖**：没在本机真 codex adapter 上端到端跑一轮（按约束不重启 8700；接线已由假 adapter 用例钉住）；`ashare-arena-agent` 是所有 agent 共用名，同机多 listener 并发也不冲突（各会话各传自己的那份），但若用户配置里已有该名则退化为「不挂 MCP」。

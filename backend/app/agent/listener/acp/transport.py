@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 
 from app.agent.listener import __version__
+from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
+from app.agent.listener.banner import CliBannerFilter
 from app.agent.listener.runner import (
     CANCEL_POLL_SECONDS,
     CHAT_DISALLOWED_TOOLS,
@@ -136,6 +138,24 @@ _DENY_ACP_KINDS = frozenset({"read", "edit", "delete", "move", "execute", "searc
 
 #: ACP `ToolCallStatus` 里的终态：工具不会再有后续 update
 _TERMINAL_TOOL_STATUS = frozenset({"completed", "failed"})
+
+#: adapter 自己的生命周期步骤（不是 agent 调的工具），`call_id` / 名字的前缀：
+#: codex-acp 报 MCP 启动用的就是 `mcp_startup.ashare-arena.<uuid>`（2026-11-25 实测）
+_INTERNAL_STEP_PREFIXES = ("mcp_startup",)
+#: 内部步骤 progress 文案里摘要的截断长度：进度行只值一行
+_INTERNAL_STEP_SUMMARY_CHARS = 160
+
+
+def _is_adapter_internal_step(call_id: str, name: str) -> bool:
+    return any(
+        value.startswith(prefix)
+        for value in (call_id, name)
+        for prefix in _INTERNAL_STEP_PREFIXES
+    )
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
 
 
 def _tool_status_of(status: str) -> str:
@@ -322,7 +342,13 @@ class AcpEvent:
 
 
 class AcpMapper:
-    """`session/update` → turn 事件（纯函数式，喂构造数据即可单测）。"""
+    """`session/update` → turn 事件（纯函数式，喂构造数据即可单测）。
+
+    `agent_message_chunk` 里混进 CLI 自带公告是常态（claude-agent-acp 原样转发
+    assistant 文本流，见 `listener/banner.py`），所以在**进入事件之前**剥掉：
+    公告那段不产 `text`，只产一条 `progress` 留痕。CLI 传输走 `StreamParser` 的
+    同一个过滤器，两条链路各一个入口、共用一套判定。
+    """
 
     def __init__(self, provider: str) -> None:
         self.provider = provider
@@ -330,11 +356,29 @@ class AcpMapper:
         self._tool_names: dict[str, str] = {}
         self._tool_meta: dict[str, dict[str, Any]] = {}
         self._tool_updates: dict[str, int] = {}
+        self._banner = CliBannerFilter()
+        self._internal_steps: set[str] = set()
         self.cost_usd: float = 0.0
 
     def _next(self, kind: str) -> str:
         self._counts[kind] = self._counts.get(kind, 0) + 1
         return str(self._counts[kind])
+
+    def _text_events(self, pieces: list[tuple[str, str]]) -> list[AcpEvent]:
+        """过滤器片段 → 事件：正文给 `text`，剥公告的留痕给 `progress`。"""
+        events: list[AcpEvent] = []
+        for piece_kind, piece in pieces:
+            if piece_kind == "text":
+                events.append(AcpEvent("text", {"text": piece}, self._next("text")))
+            else:
+                events.append(
+                    AcpEvent("progress", {"message": piece}, self._next("progress"))
+                )
+        return events
+
+    def flush(self) -> list[AcpEvent]:
+        """一轮收尾：倒出还压在过滤器里的候选段落（公告丢掉、正文照常给）。"""
+        return self._text_events(self._banner.flush())
 
     def map_update(self, update: Mapping[str, Any]) -> list[AcpEvent]:
         if not isinstance(update, Mapping):
@@ -344,7 +388,7 @@ class AcpMapper:
             text = _content_text(update.get("content"))
             if not text:
                 return []
-            return [AcpEvent("text", {"text": text}, self._next("text"))]
+            return self._text_events(self._banner.feed(text))
         if kind == "agent_thought_chunk":
             text = _content_text(update.get("content"))
             if not text:
@@ -387,6 +431,8 @@ class AcpMapper:
         self._tool_names[call_id] = name
         kind = str(update.get("kind") or "").lower()
         status = str(update.get("status") or "").lower()
+        if _is_adapter_internal_step(call_id, name):
+            return self._internal_step_events(call_id, status, update)
         payload: dict[str, Any] = {
             "call_id": call_id,
             "name": name or str(update.get("title") or "工具"),
@@ -414,10 +460,45 @@ class AcpMapper:
             events.append(self._result_event(call_id, status, update, seq=1))
         return events
 
+    def _internal_step_events(
+        self, call_id: str, status: str, update: Mapping[str, Any]
+    ) -> list[AcpEvent]:
+        """adapter 内部步骤（MCP 启动等）→ 一行 progress，不建工具卡。
+
+        这不是 agent 调的工具，是 adapter 自己的生命周期回报。建卡会让前端多一张
+        红/绿卡：codex 配置里已有同名 MCP 时它会回 `failed`，看着像 agent 的工具挂了，
+        其实 agent 什么都没做（撞名已在 `codex_mcp.py` 里改名避让）。状态一律按中性处理，
+        用 progress 留痕即可——`tool_result` 的 schema 只有 ok/error 两态，硬塞第三态
+        前端认不出来（`ToolCallStatus`），所以干脆不产卡。
+        """
+        if status not in _TERMINAL_TOOL_STATUS or call_id in self._internal_steps:
+            return []
+        self._internal_steps.add(call_id)
+        # 标题是 adapter 给的人话，详情里才是原因（撞的是哪个名字 / 哪一步失败），都留
+        parts = [
+            _one_line(str(update.get("title") or "")),
+            _one_line(
+                _content_text(update.get("content")) or _content_text(update.get("rawOutput"))
+            ),
+        ]
+        summary = "：".join(part for part in parts if part) or "MCP 启动"
+        summary = summary[:_INTERNAL_STEP_SUMMARY_CHARS]
+        if status == "failed":
+            message = f"MCP 启动未完成（adapter 内部步骤，已忽略）：{summary}"
+        else:
+            message = f"MCP 已连接：{summary}"
+        return [AcpEvent("progress", {"phase": "tool", "message": message}, self._next("progress"))]
+
     def _tool_call_update(self, update: Mapping[str, Any]) -> list[AcpEvent]:
         call_id = str(update.get("toolCallId") or update.get("tool_call_id") or "")
         if not call_id:
             return []
+        if call_id in self._internal_steps or _is_adapter_internal_step(
+            call_id, self._tool_names.get(call_id, "")
+        ):
+            return self._internal_step_events(
+                call_id, str(update.get("status") or "").lower(), update
+            )
         seq = self._tool_updates.get(call_id, 0) + 1
         self._tool_updates[call_id] = seq
         status = str(update.get("status") or "").lower()
@@ -879,7 +960,12 @@ async def run_acp_streaming(
             isinstance(mcp_caps, Mapping) and mcp_caps.get("http")
         )
         servers = list(mcp_servers) if supports_http_mcp else []
-        if mcp_servers and not servers:
+        if servers:
+            # codex 的配置里已有同名 MCP 时它会整轮丢掉我们这份：改名后照传（见 codex_mcp）
+            servers, mcp_notice = avoid_mcp_name_conflict(servers, cli=cli)
+            if mcp_notice and on_progress is not None:
+                await on_progress(mcp_notice)
+        elif mcp_servers:
             message = "ACP adapter 未声明 HTTP MCP 能力，本轮未挂竞技场工具"
             logger.warning("%s（cli=%s）", message, cli)
             if on_progress is not None:
@@ -958,6 +1044,13 @@ async def run_acp_streaming(
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
         await _shutdown(process, reader, stderr_task)
+
+    # 收尾：把还压在公告过滤器里的候选段落倒出来（真公告丢掉、正文放行）
+    try:
+        for event in mapper.flush():
+            await dispatch(event)
+    except Exception:
+        logger.warning("ACP 收尾倒出悬挂文本失败", exc_info=True)
 
     duration = time.monotonic() - started
     stderr_text = redact_secrets("\n".join(stderr_chunks))[-MAX_STDERR_CHARS:]
