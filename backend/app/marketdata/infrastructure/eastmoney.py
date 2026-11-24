@@ -588,6 +588,11 @@ class EastmoneyAdapter:
             if not block.items:
                 break
             collected.extend(block.items)
+            # 本窗口已经取够就立刻停：旧代码先往下走、翻页再 `sleep(0.9)`，
+            # 即使首页 20 条在第一块里已经取全也要白等 0.9s（item 158 实测排名接口
+            # 0.90–1.00s，去掉这段空等后缓存命中约 0ms）。
+            if len(collected) >= skip + need:
+                break
             if len(block.items) < RANKING_PAGE_SIZE:
                 break
             if total is not None and pn * RANKING_PAGE_SIZE >= total:

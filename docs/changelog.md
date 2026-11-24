@@ -1944,3 +1944,29 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 门禁：见下方「验证」（本轮实测数字）。
 - **发现的脏数据（未改，留给数据侧）**：账户 `#17` 的 `source='contest'` 但 `contest_id IS NULL`，因此 `Account.is_contest`（按 `contest_id is not None` 判定）为假——它的 `withdrawable_cash` 不是 0，下单时被同步成 `cash - frozen`（实测 100000 → 99000）。对照 `#26`（`source='contest'` + `contest_id=1`）`withdrawable_cash` 恒 0。也就是说「比赛户资金锁定」这条规则实际按 `contest_id` 生效，`source` 只是标签；两者不一致时以 `contest_id` 为准。本片按要求只报不改。
 - **另一处数据巧合**：仓库 `list_bindings_by_agent` 排序是 `is_default desc, created_at desc, id desc`，所以 `bindings[0]` 之前恰好是 #9 是因为它是 `is_default`，而不是「最早绑定」——旧注释的说法与实现不符，已随本片一起改掉。
+
+### ✅ 已落地：行情首页加载慢（item 158，2026-11-24）
+
+- 现象（owner 2026-11-24 11:15 盘中实测，本机 8700）：`/market/sector-water` 1.392s / `auction-board` 1.203s / `ranking` 0.953s / `news` 0.897s，其余 ≤0.28s；`MarketPage` 一次渲染 ~15 张卡各自发请求，首屏全并发 **2.2s**。
+- **复现口径**：写 `bench_home.py`（ASGITransport 打真 app、真库、不起端口），同一交易日同一参数，先预热再取 3 次中位数；改前数字在 develop(605f634) 主 checkout 上跑，改后在 item 158 worktree 上跑（`PYTHONPATH` 指向 worktree，否则 editable install 会加载主 checkout 旧代码——第一轮数字没变就是这么踩的）。
+- 三个真根因（都不是「上游慢」，也都不需要缓存）：
+  1. **sector-water 全表物化**：`SyncRepository.sector_water()` 用 `select(SectorDaily).where(kind==…).order_by(trade_date.desc())` 把 kind 下 **69,936 行**（`sector_daily` 全表 161,533 行 / 147 天）全拉进内存再在 Python 里挑最近 6 个交易日 → 1204ms。改成两步 SQL：`select distinct trade_date ... order by desc limit 6` 再 `where trade_date in (...)`，**38ms**（32×）。
+  2. **auction-board 逐行反查 K 线**：`SyncRepository.auction_board()` 的 `left join lateral (… from kline_daily … limit 1) on true` 对当日 5,560 行**逐行**做索引反查，冷缓存 `EXPLAIN ANALYZE` 5,403ms（loops=5560）；把 `a.prev_close is null` 写进**子查询 where**（写进 `on` 仍 99.7ms）后 warm **118ms**、冷启 `kline_daily` 索引扫描 "never executed"。响应体 63.4KB 与改前逐字节一致。
+  3. **news 全表物化去重分页**：`GetNews` 无 `source` 时把最多 `NEWS_SEARCH_MAX=60000` 行（含 `content`）拉进内存，再 `merge_same_title` 去重、再 Python 切片 → 705ms。新增 `SyncRepository.search_news_dedup_page()`：`count(distinct title_key)` 出总数 → `page_meta` 收敛页号 → `select(distinct on (title_key))` 只取当页 id（排序 = 主源优先级 `cls<wscn<ths` → `published_at desc nulls last` → `id`）→ join 回 `News` 取本页正文，**131ms**（5.4×），`total=17929` 与旧口径一致，`scan_truncated` 不再可能为 true。
+      - `title_key` 用 `coalesce(nullif(left(regexp_replace(title, <NEWS_TITLE_SPACE_RE>, '', 'g'), 40), ''), id)`；那个正则字符类是 Python `re.sub(r"\s+")` 的**完整 Unicode 空白口径**——PG 的 `\s` 只认 ASCII，全角空格/U+3000 会让同题分叉（实测 total 会变 17930，加上该集合后与 17929 对齐）。
+  4. **ranking 的 0.9s 是自伤**：`eastmoney.py:_fetch_ranking_window` 在 `collected` 已够 `skip+need` 后仍先 `pn += 1; await asyncio.sleep(0.9)` 再回到 while 条件退出——首页 20 条白等 0.9s（缓存命中时 fetchcalls 仍为 1，证明不是上游）。加 `if len(collected) >= skip + need: break`，**909ms → 2.6ms**（命中）/ 冷启 375ms。
+- **不改契约**：四个端点响应体与改前 **逐字节一致**（`as_of` 时间戳除外），没有删字段、没有截断（`auction-board` 63.4KB / `news` 130.6KB / `sector-water` 1.1KB / news 带 `q` 第 2 页 31.7KB 全同）。
+- 前端去重复请求：`main.tsx` 的 QueryClient 默认 `staleTime: 0 → 5000`（同一 queryKey 的第二个观察者挂载时会再拉一次；刷新节奏仍由各 hook 的 `refetchInterval` 决定），并给首页几个 hook 补显式 `staleTime`（ranking 盘中 2s/盘后 60s、auction-board 15s、seal-snapshot 15s、sector-water 30s、sector-board 30s、sector-flow 5s）。
+- 测试：`test_news_merge.py` / `test_news_api.py` 的 fake repo 补 `search_news_dedup_page` 同契约（并把「先取候选再归并」的断言改成「归并在 SQL 里，不再调 `search_news`」）；`merge_same_title` 保留为**等价性 oracle**（生产已不调用，docstring 写明两处必须同步改）；`tests/test_pagination_envelope.py` 两条**先存失败**（写死真库强势股池 56 只，今日 83 只，develop 同样红）改成数据无关断言（`total>=1`、`complete is (total<=200)`、越界页 `page==total_pages` 且本页条数自洽），不是改测试迁就今天的数据。
+- 实测（同一 bench、同一交易日）：
+  | 端点 | 改前 | 改后 |
+  |---|---|---|
+  | sector-water | 1204ms | **38ms** |
+  | ranking | 909ms | **2.6ms**（冷启 375ms） |
+  | news | 705ms | **131ms** |
+  | auction-board | 156ms | **118ms**（冷启 5403ms → 子查询剪枝） |
+  | limit-up-ladder | 215ms | 141ms（上游抖动，未改） |
+  | 首屏 11 请求全并发 wall | **2196ms** | **293ms** |
+- 门禁（本 worktree）：`pytest -q` → 2250 passed / 2 skipped / 0 failed；`ruff check app tests` → All checks passed；`alembic heads` → 单头 `20261216_owner_agenda_body`（**无迁移**：sector_water/auction_board 走既有索引，news 的 `distinct on` 在 20,713 行上 <140ms）；`scripts/check_docs.py` → 0 error / 0 warning；前端 `tsc -b` / `npm run build` / `npm run lint`（0 error，11 条既有 `no-locale-time` warn）/ `npm test` 全过。
+- **未做（有意）**：①首页接口合并（`sector-water` + `sector-flow` + `sector-board` + `sector-pool` → 一个 `/market/sectors`）只给方案：合并后首屏请求数 11 → 8、少 3 次 HTTP 往返（本机 ~1ms/次，收益主要在浏览器连接数与前端渲染次数，不在后端耗时），代价是四个 hook 全要改、`/market/sector-board` 的分页/搜索会变成可选参数；等首页其余端点也降到 ms 级再谈，别先合并不准的接口。②ranking 读库仍缺 `securities` 流通股本（roadmap 缺口 #10 未动，采集中枢另排）。③`search_news_dedup_page` 未加 `(title_key)` 表达式索引：20k 行全表 count 已经 <140ms，等 `news` 上量再加。
+- 剩余风险：①`distinct on` 的排序键与 `merge_same_title` 必须始终一致，改归并规则时两处同改（已写进 docstring，测试用 oracle 兜）；②`sector_water` 的「最近 6 个交易日」现在按 `distinct trade_date` 取，某天整类板块没采到会**顺延到更早的一天**（与旧行为一致，不是新引入）；③`auction_board` 的 lateral 剪枝依赖 `kline_daily(code, trade_date)` 索引，若将来换表结构要重跑 `EXPLAIN` 确认 "never executed"；④bench 是 ASGITransport 进程内口径，比 owner 的本机 HTTP 实测少 ~100–300ms 网络/序列化开销，首屏真实值应在 400–600ms 区间——**收盘后请在 8700 复测确认 <500ms**。

@@ -231,10 +231,14 @@ def _news_sort_key(row: dict) -> str:
 
 
 def merge_same_title(rows: list[dict], limit: int) -> list[dict]:
-    """同题去重（**只影响展示**，库里原始记录不删）。
+    """同题去重的**参照实现**（生产读路径已下推 SQL，见 `SyncRepository.search_news_dedup_page`）。
 
     同一 key 只保留主源那条（`cls` > `wscn` > `ths`），其余丢弃——`News` 表没有
     `alsoFrom` 字段，也不为了来源可追溯去改契约；原始数据仍在库里，随时可回溯。
+
+    为什么还留着：SQL 版（`distinct on (title_key)` + `case` 优先级）与这里的口径
+    必须逐字一致，`tests/test_news_merge.py` / `tests/test_news_api.py` 用本函数当
+    oracle 断言两者等价。改归并规则时两处一起改。
     """
     groups: dict[str, list[dict]] = {}
     order: list[str] = []
@@ -308,6 +312,28 @@ class GetNews:
         size = page_size if page_size is not None else min(max(limit, 1), NEWS_PAGE_SIZE_MAX)
         safe_size = min(max(size, 1), NEWS_PAGE_SIZE_MAX)
         since, until = news_window(days, date)
+        if not source:
+            # 无 source：同题归并与分页都下沉 SQL，只取当前页正文（旧路径全量物化 6 万行，0.9s 起）
+            async with self._repo_scope() as repo:
+                rows, total, effective_page = await repo.search_news_dedup_page(  # type: ignore[attr-defined]
+                    q=q,
+                    since=since,
+                    until=until,
+                    topic=topic,
+                    page=max(1, page),
+                    page_size=safe_size,
+                )
+            if total == 0:
+                return ToolResult.missing("news.empty", as_of=now_utc())
+            fact = attach_pagination(
+                {"news": rows, "scan_truncated": False},
+                key="news",
+                page=effective_page,
+                page_size=safe_size,
+                total=total,
+            )
+            fact.update(fact["pagination"])  # 扁平兼容字段与 pagination 同值
+            return ToolResult.ok_result(fact, as_of=now_utc())
         async with self._repo_scope() as repo:
             rows = await repo.search_news(  # type: ignore[attr-defined]
                 q=q, source=source, since=since, until=until, topic=topic, limit=NEWS_SEARCH_MAX
@@ -316,9 +342,6 @@ class GetNews:
             return ToolResult.missing("news.empty", as_of=now_utc())
         # 读取上限被顶满时 total 只是下界：必须自报，不能把「扫到 60000」当成全库。
         scan_truncated = len(rows) >= NEWS_SEARCH_MAX
-        # 指定 source 时是「只看某源」，不能再按主源归并，否则会把别的源的重复项算进来
-        if not source:
-            rows = merge_same_title(rows, len(rows))
         # 分页走共享信封（`items` + `pagination` + `count` + `truncated`），
         # 扁平的 page/page_size/total/total_pages 是 NewsPage 早已消费的旧字段，保留不改。
         fact = page_fact(

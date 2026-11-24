@@ -12,8 +12,8 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import delete, exists, func, or_, select, text, true
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import case, delete, exists, func, or_, select, text, true
+from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.marketdata.domain.models import (
@@ -66,12 +66,19 @@ from app.marketdata.infrastructure.models import (
 from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
 )
+from app.shared.kernel.pagination import page_meta
 from app.shared.kernel.trading_rules import normalize_code
 
 _POOL_TABLES = {"zt": ZtPool, "zb": ZbPool, "dt": DtPool}
 
 # 资讯全量检索上限（库里 ~1.8 万行，去重后才能算准 total；见 GetNews）
 NEWS_SEARCH_MAX_ROWS = 20000
+# 同题 key 的空白归一化：Python `re.sub(r"\s+")` 的 Unicode 口径。
+# PG 的 `\s` 只认 ASCII 空白，标题里的全角空格（U+3000）/不换行空格（U+00A0）
+# 会让同题 key 分叉，`DISTINCT ON` 的 total 就会比旧的内存归并多 1 条。
+NEWS_TITLE_SPACE_RE = (
+    "[\\s\x1c-\x1f\x85   -     　]+"
+)
 # 分天统计最多返回的最近天数
 NEWS_STATS_DAYS = 90
 # 题材榜返回的题材数（按出现条数降序）
@@ -1867,17 +1874,33 @@ class SqlSyncRepository:
         ]
 
     async def sector_water(self, *, kind: str = "industry", limit: int = 8) -> dict:
-        """板块水位：成交额占比 share + 相对过去 5 日均值的水位 crowd。"""
+        """板块水位：成交额占比 share + 相对过去 5 日均值的水位 crowd。
+
+        两步 SQL 取「最近 6 个交易日」：先 `distinct trade_date desc limit 6`，
+        再只捞这 6 天的行。旧写法把该 kind 的全部历史行（实测 6.9 万行）拉进 Python
+        再挑 6 天，ORM 物化就要 1 秒以上（item 158）。
+        """
+        days = (
+            await self._session.execute(
+                select(SectorDaily.trade_date)
+                .where(SectorDaily.kind == kind)
+                .distinct()
+                .order_by(SectorDaily.trade_date.desc())
+                .limit(6)
+            )
+        ).scalars().all()
+        if not days:
+            return {"kind": kind, "trade_date": None, "boards": []}
         rows = (
             await self._session.execute(
                 select(SectorDaily)
-                .where(SectorDaily.kind == kind)
-                .order_by(SectorDaily.trade_date.desc())
+                .where(
+                    SectorDaily.kind == kind,
+                    SectorDaily.trade_date.in_(days),
+                    SectorDaily.share.is_not(None),
+                )
             )
         ).scalars().all()
-        if not rows:
-            return {"kind": kind, "trade_date": None, "boards": []}
-        days = sorted({row.trade_date for row in rows}, reverse=True)[:6]
         latest = days[0]
         by_board: dict[str, dict] = {}
         for row in rows:
@@ -1995,6 +2018,80 @@ class SqlSyncRepository:
             }
             for row in rows
         ]
+
+    async def search_news_dedup_page(
+        self,
+        *,
+        q: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        topic: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict], int, int]:
+        """同题去重后的**一页**资讯 + 去重后总数 + 生效页号（SQL 侧算）。
+
+        旧路径把最多 6 万行 ORM 全量物化进 Python 再去重分页，响应 0.9s 起（item 158）。
+        这里把「同题 key → 每个 key 取主源一条」下沉成 `DISTINCT ON`，只在页内取回正文：
+        `cls > wscn > ths > 其它`，同主源取最新，再按发布时间倒序分页。
+        `source` 非空时不能归并（那会混入其它源的同题行），仍走 `search_news`。
+        `page` 越界时按 `page_meta` 收敛到最后一页（与 `page_fact` 同口径）。
+        """
+        filters = self._news_filters(q=q, source=None, since=since, until=until, topic=topic)
+        title_key = func.coalesce(
+            func.nullif(
+                func.left(func.regexp_replace(News.title, NEWS_TITLE_SPACE_RE, "", "g"), 40), ""
+            ),
+            News.id,
+        )
+        priority = case(
+            (News.source == "cls", 0),
+            (News.source == "wscn", 1),
+            (News.source == "ths", 2),
+            else_=9,
+        )
+        total = await self._session.scalar(
+            select(func.count()).select_from(
+                select(title_key.label("title_key")).where(*filters).distinct().subquery()
+            )
+        )
+        total = int(total or 0)
+        meta = page_meta(max(1, page), max(1, page_size), total)
+        picked = (
+            select(News.id, News.published_at, title_key.label("title_key"))
+            .where(*filters)
+            .ext(distinct_on(title_key))
+            .order_by(
+                title_key, priority, News.published_at.desc().nulls_last(), News.id
+            )
+            .subquery()
+        )
+        stmt = (
+            select(
+                News.id,
+                News.source,
+                News.title,
+                News.content,
+                News.topics,
+                News.published_at,
+            )
+            .join(picked, picked.c.id == News.id)
+            .order_by(picked.c.published_at.desc().nulls_last(), picked.c.id)
+            .offset((meta["page"] - 1) * meta["page_size"])
+            .limit(meta["page_size"])
+        )
+        rows = (await self._session.execute(stmt)).mappings().all()
+        return [
+            {
+                "id": row.id,
+                "source": row.source,
+                "title": row.title,
+                "content": row.content,
+                "topics": row.topics or [],
+                "published_at": row.published_at,
+            }
+            for row in rows
+        ], total, meta["page"]
 
     async def news_stats(
         self,
@@ -2123,7 +2220,11 @@ class SqlSyncRepository:
               left join lateral (
                     select k.close
                       from kline_daily k
-                     where k.code = a.code and k.trade_date < a.trade_date
+                     -- 只在昨收缺失时才回查日线：条件写进子查询，PG 对 prev_close 有值的行
+                     -- 直接跳过整个反查（EXPLAIN 显示索引扫描 never executed），
+                     -- 否则 5500 行每天反查一次 kline，冷缓存要 5.4s（item 158）。
+                     where a.prev_close is null
+                       and k.code = a.code and k.trade_date < a.trade_date
                      order by k.trade_date desc
                      limit 1
               ) k on true

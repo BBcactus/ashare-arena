@@ -253,18 +253,20 @@ async def test_auction_pages_through_all_quotes(api_client) -> None:
 async def test_sprint_pool_is_complete_by_default(api_client) -> None:
     """强势股池：真库当日全量（上游上限 300），默认 200 一页即全量。
 
-    条数不写死：池子每天随行情变化（56 → 72 就会误报），断的是「一页装得下」这个契约。
+    条数不写死：池子每天随行情变化（56 → 72 → 83 都会误报），断的是「一页装得下」这个契约；
+    超过 200 条时必须自报截断（`page_fact` 的 `truncated = returned < total`）。
     """
     fact = _fact(await api_client.get("/api/v1/market/sprint-pool"))
     total = fact["pagination"]["total"]
     assert total > 0
-    assert fact["complete"] is True and fact["truncated"] is False
     _assert_envelope(fact, alias="stocks", page=1, page_size=200, total=total)
+    assert fact["complete"] is (total <= 200)
+    assert fact["truncated"] is (total > 200)
 
 
 @module_loop
 async def test_small_lists_clamp_out_of_range_page(api_client) -> None:
-    """小列表越界页收敛到第 1 页（不是空页、不是 500）。"""
+    """小列表越界页收敛到最后一页（不是空页、不是 500）。"""
     sprint = _fact(
         await api_client.get(
             "/api/v1/market/sprint-pool", params={"page": 99, "page_size": 10}

@@ -154,10 +154,10 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 脏数据 | 单条缺 id / 缺时间戳 / 字段类型不对 → 跳过该条，不弃整页 | 上游偶发半条脏数据不应让整页白白丢掉（沿用 `ThsNewsAdapter` 口径） |
 | 财联社签名 | `sign = md5(sha1(按 key 升序拼的 query).encode()).hexdigest()`；`errno` 非 `"0"/"None"` 直接抛 `DataUnavailable`，**不重试** | 签名是网页端公开算法不是密钥，可本地现算；但算法换了重试也没用，直接放弃该源当 gap |
 | 同题去重 | **读路径**做：`re.sub(r"\s+","",title)[:40]` 归并，主源 `cls > wscn > ths`，同 key 只留主源那条 | 同一事件三家都报时不刷屏；库里保留各源原始记录（去重是展示口径，原始数据留着方便调） |
-| 归并与分页 | `GetNews` 先取 `limit × 10`（封顶 1000）候选再归并再截断；指定 `source` 时不归并 | 先截断再归并会让最新一天被跨源重复占满，看不到前几天的资讯 |
+| 归并与分页 | SQL 内做：`count(distinct title_key)` 出总数，`distinct on (title_key)` 按主源优先级取当页 id 再 join 回正文；指定 `source` 时不归并 | 先截断再归并会让最新一天被跨源重复占满，看不到前几天的资讯；整表拉到内存再归并会让首页 `/market/news` 每次 0.7–1.4s |
 
 - 落 `news` 表；`news_get`（MCP）→ `GET /api/v1/market/news` 读本地表，本任务保证「没手动跑导入脚本时也不空」。
-- 同题去重只做在展示层（`GetNews.merge_same_title`），不改表结构、不加 `alsoFrom` 字段：多源重复本身就是「这条重要」的信号，落库保留，将来要换口径（比如按重要度/来源数加权）不用回填数据。
+- 同题去重只做在展示层（读路径 `search_news_dedup_page`，`GetNews.merge_same_title` 留作等价性 oracle），不改表结构、不加 `alsoFrom` 字段：多源重复本身就是「这条重要」的信号，落库保留，将来要换口径（比如按重要度/来源数加权）不用回填数据。
 
 ## 集合竞价每日采集（daily · auction_daily）
 

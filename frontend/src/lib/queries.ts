@@ -69,6 +69,8 @@ export function useRanking(sort: RankingSort, page = 1, pageSize = 20) {
         page_size: pageSize,
       }),
     refetchInterval: live ? 3000 : false,
+    // 领涨卡与个股表用同一个 key，2s 内重挂载不再重复拉
+    staleTime: live ? 2000 : 60_000,
     placeholderData: keepPreviousData,
   });
 }
@@ -174,6 +176,7 @@ export function useSealSnapshot() {
     queryKey: ["market", "seal-snapshot"],
     queryFn: () => apiGet<ToolResult<SealFact>>("/market/seal-snapshot", undefined),
     refetchInterval: live ? 30000 : false,
+    staleTime: 15_000,
   });
 }
 
@@ -185,6 +188,7 @@ export function useSectorWater(kind = "industry", limit = 8) {
     queryFn: () =>
       apiGet<ToolResult<SectorWaterFact>>("/market/sector-water", { kind, limit }),
     refetchInterval: live ? 60000 : false,
+    staleTime: 30_000,
   });
 }
 
@@ -208,6 +212,7 @@ export function useAuctionBoard(
         q: q || undefined,
       }),
     refetchInterval: live ? 30000 : false,
+    staleTime: 15_000,
   });
 }
 
@@ -309,6 +314,7 @@ export function useSectorFlow(kind: "industry" | "concept" = "industry", page = 
         page_size: pageSize,
       }),
     refetchInterval: live ? 10000 : false,
+    staleTime: 5_000,
   });
 }
 
@@ -445,6 +451,7 @@ export function useSectorBoard(
         ...(q ? { q } : {}),
       }),
     refetchInterval: live ? 60000 : false,
+    staleTime: 30_000,
     placeholderData: keepPreviousData,
   });
 }

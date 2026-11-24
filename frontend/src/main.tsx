@@ -8,7 +8,13 @@ import "./index.css";
 
 const queryClient = new QueryClient({
   defaultOptions: {
-    queries: { retry: 1, refetchOnWindowFocus: false },
+    queries: {
+      retry: 1,
+      refetchOnWindowFocus: false,
+      // 默认 0 会让同一 queryKey 的第二个观察者（首页多张卡共用）在挂载时再拉一次；
+      // 行情页的刷新节奏由各 hook 的 refetchInterval 决定，这里只去重复请求。
+      staleTime: 5_000,
+    },
   },
 });
 

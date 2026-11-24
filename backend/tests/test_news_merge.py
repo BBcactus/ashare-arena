@@ -109,6 +109,7 @@ class _NewsRepo:
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
         self.calls: list[dict] = []
+        self.dedup_calls: list[dict] = []
 
     async def search_news(
         self,
@@ -133,6 +134,34 @@ class _NewsRepo:
         rows = [row for row in self.rows if source is None or row["source"] == source]
         return rows[:limit]
 
+    async def search_news_dedup_page(
+        self,
+        *,
+        q: str | None = None,
+        since=None,
+        until=None,
+        topic: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict], int, int]:
+        """内存版 SQL 去重分页（与 `search_news_dedup_page` 同契约）。"""
+        self.dedup_calls.append(
+            {
+                "q": q,
+                "since": since,
+                "until": until,
+                "topic": topic,
+                "page": page,
+                "page_size": page_size,
+            }
+        )
+        merged = merge_same_title(list(self.rows), len(self.rows))
+        total = len(merged)
+        total_pages = max(1, -(-total // page_size))
+        effective = min(max(1, page), total_pages)
+        start = (effective - 1) * page_size
+        return merged[start : start + page_size], total, effective
+
 
 def _scope(repo: _NewsRepo):
     @asynccontextmanager
@@ -142,7 +171,7 @@ def _scope(repo: _NewsRepo):
     return scope
 
 
-def test_get_news_fetches_all_then_merges_before_paging():
+def test_get_news_dedups_before_paging():
     rows = [
         _row("c1", source="cls", title="重复标题", minutes=0),
         _row("w1", source="wscn", title="重复标题", minutes=1),
@@ -154,14 +183,16 @@ def test_get_news_fetches_all_then_merges_before_paging():
     # 旧调用方式：不给 page_size 时 limit 就是页大小
     result = asyncio.run(GetNews(_scope(repo)).execute(limit=2))
 
-    assert repo.calls == [
+    # 无 source 时归并 + 分页都走 SQL 版本，不再全量拉 6 万行
+    assert repo.calls == []
+    assert repo.dedup_calls == [
         {
             "q": None,
-            "source": None,
             "since": None,
             "until": None,
             "topic": None,
-            "limit": NEWS_SEARCH_MAX,
+            "page": 1,
+            "page_size": 2,
         }
     ]
     assert result.fact["count"] == 2

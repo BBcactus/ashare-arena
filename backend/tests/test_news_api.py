@@ -18,6 +18,7 @@ from app.marketdata.application.board_history import (
     NEWS_SEARCH_MAX,
     GetNews,
     GetNewsStats,
+    merge_same_title,
     news_window,
 )
 from app.marketdata.infrastructure.models import News
@@ -61,6 +62,7 @@ class FakeNewsRepo:
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
         self.search_calls: list[dict] = []
+        self.dedup_calls: list[dict] = []
         self.stats_calls: list[dict] = []
 
     def _filtered(self, q, source, since, until, topic=None) -> list[dict]:
@@ -106,6 +108,34 @@ class FakeNewsRepo:
             }
         )
         return self._filtered(q, source, since, until, topic)[:limit]
+
+    async def search_news_dedup_page(
+        self,
+        *,
+        q: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        topic: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict], int, int]:
+        """内存版「同题去重 + 分页」（与 SQL 的 `search_news_dedup_page` 同契约）。"""
+        self.dedup_calls.append(
+            {
+                "q": q,
+                "since": since,
+                "until": until,
+                "topic": topic,
+                "page": page,
+                "page_size": page_size,
+            }
+        )
+        merged = merge_same_title(self._filtered(q, None, since, until, topic), len(self.rows))
+        total = len(merged)
+        total_pages = max(1, -(-total // page_size))
+        effective = min(max(1, page), total_pages)
+        start = (effective - 1) * page_size
+        return merged[start : start + page_size], total, effective
 
     async def news_stats(self, *, q=None, source=None, since=None, until=None) -> dict:
         self.stats_calls.append({"q": q, "source": source, "since": since, "until": until})
@@ -182,7 +212,20 @@ def test_search_forwards_filters_and_uses_full_fetch_limit():
     assert call["q"] == "降准"
     assert call["source"] == "cls"
     assert call["since"] is not None and call["until"] is None
-    assert call["limit"] == NEWS_SEARCH_MAX  # 全量拉取，不能先 limit 再去重
+    assert call["limit"] == NEWS_SEARCH_MAX  # 指定 source 时仍是全量拉取再去重（不归并）
+
+
+def test_no_source_news_dedup_and_paging_push_down_to_sql():
+    repo = FakeNewsRepo([_row("c1")])
+
+    _run_news(repo, q="降准", days=3, page=2, page_size=20)
+
+    assert repo.search_calls == []  # 不再全量物化 6 万行
+    call = repo.dedup_calls[0]
+    assert call["q"] == "降准"
+    assert call["since"] is not None and call["until"] is None
+    assert call["page"] == 2
+    assert call["page_size"] == 20
 
 
 def test_like_wildcards_are_escaped():
@@ -229,8 +272,8 @@ def test_date_filter_keeps_only_that_shanghai_day():
     result = _run_news(repo, date=date(2026, 11, 20), days=999)
 
     assert sorted(row["id"] for row in result.fact["news"]) == ["cls-c1", "cls-c2"]
-    assert repo.search_calls[0]["since"] == datetime(2026, 11, 20, 0, 0, tzinfo=CN_TZ)
-    assert repo.search_calls[0]["until"] == datetime(2026, 11, 21, 0, 0, tzinfo=CN_TZ)
+    assert repo.dedup_calls[0]["since"] == datetime(2026, 11, 20, 0, 0, tzinfo=CN_TZ)
+    assert repo.dedup_calls[0]["until"] == datetime(2026, 11, 21, 0, 0, tzinfo=CN_TZ)
 
 
 def test_days_filter_uses_now_minus_n_days():
@@ -449,7 +492,7 @@ def test_topic_filter_matches_sector_name():
 
     assert [row["id"] for row in result.fact["news"]] == ["cls-c1", "cls-c3"]
     assert result.fact["total"] == 2
-    assert repo.search_calls[0]["topic"] == "新能源汽车"
+    assert repo.dedup_calls[0]["topic"] == "新能源汽车"
 
 
 def test_topic_ands_with_source_and_query():
