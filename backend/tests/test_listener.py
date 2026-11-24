@@ -483,8 +483,17 @@ async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypat
     assert "delta" not in kinds
     assert client.batches[-1][1]["payload"]["text"] == "PO"
     assert client.batches[-1][1]["payload"]["stop_reason"] == "end_turn"
-    # ACP 的 adapter 会话号不写回服务端（下次唤醒是新 adapter 会话）
-    assert client.session_writes == []
+    # ACP 的 adapter 会话号落库（`acp:<cli>` 键），下一轮先试 session/load
+    from app.agent.listener.acp.session_reuse import decode_record
+
+    assert len(client.session_writes) == 1
+    record = decode_record(client.session_writes[0])
+    assert record is not None and record.session_id == "sess-acp"
+    assert record.stop_reason == "end_turn"
+    # 没有可复用的上一轮会话：这次没请求 load，prompt 是全量四段
+    assert seen["resume_session_id"] == ""
+    assert "## 四、" in str(seen["prompt"])
+    assert client.batches[-1][1]["payload"]["timing"]["acp_session_reused"] is False
     # 传给 ACP 的 MCP 配置里要带竞技场端点与 session 头
     servers = seen["mcp_servers"]
     assert servers[0]["url"].endswith("/mcp")

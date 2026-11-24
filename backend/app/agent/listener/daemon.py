@@ -35,6 +35,17 @@ from app.agent.listener.acp import (
     detect_adapter,
     resolve_transport,
     run_acp_streaming,
+    session_reuse,
+)
+from app.agent.listener.acp.session_reuse import (
+    REUSABLE_STOP_REASONS,
+    SessionRecord,
+    decode_record,
+    encode_record,
+    reuse_enabled,
+    reuse_minutes,
+    reuse_verdict,
+    workdir_key,
 )
 from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient
@@ -938,40 +949,99 @@ class Listener:
                 )
 
         # 续用上一轮 CLI 会话（优化项 C）：只补增量 prompt，不重灌四段上下文。
-        # ACP 每次唤醒新建 adapter 会话（见 listener/acp.py），不走这条续用路径。
         resume_id = (
             await self.client.cli_session(cli)
             if preset.resume and transport == TRANSPORT_CLI
             else ""
         )
-        # ACP 的 adapter 会话号只在**内存里**用于续一段（一轮内多段续跑）；不落服务端
+        # ACP 的 adapter 会话号只在**内存里**用于续一段（一轮内多段续跑）；落库走
+        # `cli_sessions` 的 `acp:<cli>` 键（与 CLI 的裸会话号分开，互不覆盖）。
         acp_session_id = ""
         # 本轮实际在跑哪条传输：auto 模式下 ACP 起不来会**就地翻成 cli**（见下面降级分支），
         # 之后的续用/会话号/stop_reason 都按这个变量判断，而不是按最初的选择。
         use_acp = transport == TRANSPORT_ACP
+        started_acp = use_acp
+        # 跨轮复用闸（默认长期复用，对齐 CLI）：开关开着 + 同 workdir + 上轮正常结束
+        # 才试 load；只有显式配了 ARENA_ACP_REUSE_MINUTES>0 才加空闲过期。
+        acp_reuse_id = ""
+        acp_reuse_attempted = False
+        acp_reuse_reason = ""
+        acp_record_raw = ""
+        acp_workdir = workdir_key(agent_dir)
+        acp_session_reused = False
+        # 这条会话已经跑过多少轮（复用命中时继承，新开会话从 0 起）
+        acp_session_turns = 0
+        # 累计吞吐（含缓存输入）与轮换标记：只读写字段，轮换策略另开一片做。
+        acp_total_tokens = 0
+        acp_rotate_requested_at = 0.0
+        acp_rotate_reason = ""
+        if use_acp:
+            if not preset.resume:
+                acp_reuse_reason = "当前 CLI 不支持续用"
+            else:
+                record_raw = await self.client.cli_session(session_reuse.session_key(cli))
+                acp_record_raw = record_raw
+                record = decode_record(record_raw)
+                enabled = reuse_enabled()
+                acp_reuse_reason = reuse_verdict(
+                    record,
+                    workdir=acp_workdir,
+                    now=time.time(),
+                    minutes=reuse_minutes(),
+                    enabled=enabled,
+                )
+                if not acp_reuse_reason and record is not None:
+                    acp_reuse_id = record.session_id
+                    acp_reuse_attempted = True
+                    acp_session_turns = record.turns
+                    acp_total_tokens = record.total_tokens
+                    acp_rotate_requested_at = record.rotate_requested_at
+                    acp_rotate_reason = record.rotate_reason
+                    if record.rotate_requested_at:
+                        # 只读 + 留痕：真正「下一个轮次边界换新会话」的逻辑还没做（另开一片）
+                        logger.info(
+                            "acp.session rotate_requested session=%s cli=%s reason=%s",
+                            record.session_id,
+                            cli,
+                            record.rotate_reason or "-",
+                        )
+                elif record_raw and enabled:
+                    # 脏数据/上轮异常结束/显式窗口过期：清掉，别让下一轮再拿它试。
+                    # 开关关着时保留记录（重新打开还能接上），与 /new 的清除语义分开。
+                    await self.client.set_cli_session(session_reuse.session_key(cli), "")
         attempt = 0
         while True:
             resumed_command = (
                 resume_command(preset, resume_id) if not use_acp else None
             )
             command = (resumed_command or preset.command) + extra_args
-            prompt = (
+            full_prompt = build_prompt(
+                ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+            )
+            # 复用命中时只补增量（上一轮的会话里已经有四段上下文）；load 失败时
+            # transport 会退回 full_prompt，所以这里两份都要备着。
+            resume_prompt = (
                 build_resume_prompt(ctx, owner_notes=owner_notes)
-                if resumed_command
-                else build_prompt(
-                    ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+                if (resumed_command or (use_acp and acp_reuse_id))
+                else ""
+            )
+            prompt = resume_prompt or full_prompt
+            prompt_name = "prompt.md" if attempt == 0 else f"prompt.retry{attempt}.md"
+            (run_dir / prompt_name).write_text(prompt, encoding="utf-8")
+            if full_prompt != prompt:
+                # 复用失败时 transport 会退回全量 prompt：落到磁盘方便复盘「当时实际发了什么」
+                (run_dir / prompt_name.replace(".md", ".full.md")).write_text(
+                    full_prompt, encoding="utf-8"
                 )
-            )
-            (run_dir / ("prompt.md" if attempt == 0 else f"prompt.retry{attempt}.md")).write_text(
-                prompt, encoding="utf-8"
-            )
             if writer is not None:
-                # CLI 传输保持原文案（command 恒真）；ACP 没有会话续用，按实际状态说
-                await writer.progress(
-                    "续用上一轮会话"
-                    if resumed_command or not use_acp
-                    else "加载上下文"
-                )
+                # CLI 传输保持原文案（command 恒真）；ACP 按「有没有上一轮会话可接」说
+                if resumed_command or not use_acp:
+                    progress_text = "续用上一轮会话"
+                elif acp_reuse_id:
+                    progress_text = "复用上一轮会话"
+                else:
+                    progress_text = "加载上下文"
+                await writer.progress(progress_text)
             spawn_at = time.monotonic()
             # 对话轮等不起 15 分钟：超时即失败，前端给重试；唤醒轮用平台下发的角色档位
             run_timeout = (
@@ -993,7 +1063,9 @@ class Listener:
                     result = await run_acp_streaming(
                         cli=cli,
                         command=acp_command,
-                        prompt=prompt,
+                        prompt=full_prompt,
+                        resume_session_id=acp_reuse_id,
+                        resume_prompt=resume_prompt,
                         cwd=agent_dir,
                         session_id=acp_session_id or session_id,
                         mcp_servers=arena_mcp_servers(
@@ -1014,6 +1086,7 @@ class Listener:
                         cancel_check=cancel_requested if writer is not None else None,
                     )
                     acp_session_id = result.session_id or acp_session_id
+                    acp_session_reused = result.session_reused
             else:
                 result = await run_cli_streaming(
                     preset,
@@ -1030,6 +1103,25 @@ class Listener:
                     on_usage=on_usage,
                     cancel_check=cancel_requested if writer is not None else None,
                 )
+            # 复用超时：adapter 可能已经卡死，换一个新进程、不带复用号重跑本轮。
+            # 复用只是省上下文，绝不能让它把这一轮拖失败（见 transport.AcpReuseTimeout）。
+            if use_acp and result.error_code == "reuse_timeout" and attempt == 0:
+                logger.warning(
+                    "ACP 会话复用超时，换新进程新开会话重跑：%s",
+                    result.stderr.strip()[-200:] or "session/load timeout",
+                )
+                acp_reuse_id = ""
+                acp_session_reused = False
+                acp_session_turns = 0
+                acp_total_tokens = 0
+                acp_rotate_requested_at = 0.0
+                acp_rotate_reason = ""
+                attempt = 1
+                streamed.clear()
+                if writer is not None:
+                    await writer.start()  # reset：丢掉复用失败前可能流出的半截
+                    await writer.progress("上一轮会话不可用，已新开本轮会话")
+                continue
             # auto 模式：ACP 起不来（adapter 崩了 / 没登录 / 协议对不上）就**本轮降级 cli**，
             # 装了 adapter 却跑不通时至少这一轮对话不丢；显式 --transport acp 不降级（上面已落错）。
             if (
@@ -1118,10 +1210,52 @@ class Listener:
                 continue
             break
 
-        # ACP 的会话号不进服务端：一轮内多段续跑用它，但下一轮重新 session/new
+        # CLI 会话号：中断的不值得续用（下次还是新的一轮）
         if result.session_id and not result.cancelled and not use_acp:
-            # 中断的会话号不值得续用（下次还是新的一轮）
             await self.client.set_cli_session(cli, result.session_id)
+        if use_acp:
+            # ACP 会话号落库（`acp:<cli>` 键），下一轮先试 session/load。只有「正常说完」
+            # 的会话才值得续：失败/取消/超时/撞 token 上限留下的都是半截会话，续上只会
+            # 让模型接着一段没结论的历史跑，不如新开。
+            reusable = (
+                result.ok
+                and bool(result.session_id)
+                and not result.token_cutoff
+                and not result.error_code
+                and result.stop_reason in REUSABLE_STOP_REASONS
+            )
+            if reusable:
+                await self.client.set_cli_session(
+                    session_reuse.session_key(cli),
+                    encode_record(
+                        SessionRecord(
+                            session_id=result.session_id,
+                            workdir=acp_workdir,
+                            ended_at=time.time(),
+                            stop_reason=result.stop_reason,
+                            # 真复用了才把上一轮计数接上；load 失败新开的会话从 1 重新数
+                            turns=(acp_session_turns if result.session_reused else 0) + 1,
+                            # 上下文占用 = 最近一轮；累计吞吐 = 每轮 total 相加（含缓存输入）
+                            context_tokens=result.token_usage.total,
+                            total_tokens=(
+                                acp_total_tokens if result.session_reused else 0
+                            )
+                            + result.token_usage.total,
+                            # 轮换标记跟着会话走；新开会话（load 失败/未复用）不继承
+                            rotate_requested_at=(
+                                acp_rotate_requested_at if result.session_reused else 0.0
+                            ),
+                            rotate_reason=(
+                                acp_rotate_reason if result.session_reused else ""
+                            ),
+                        )
+                    ),
+                )
+            else:
+                await self.client.set_cli_session(session_reuse.session_key(cli), "")
+        elif started_acp and acp_record_raw:
+            # 本轮从 ACP 降级到 cli：这一轮的对话不在 adapter 会话里，旧会话不再连续
+            await self.client.set_cli_session(session_reuse.session_key(cli), "")
         # 「跑到档位上限被中止」= partial：唤醒轮才适用。对话轮超时仍是失败（owner 在等回话）。
         partial = result.timed_out and not result.cancelled and not ctx.origin.startswith("human")
         # 断点收尾：超时未收工就留断点（重投/续跑从这接着跑）；正常、取消、超预算都清掉
@@ -1148,6 +1282,8 @@ class Listener:
         timing = {
             "cli": cli,
             "resumed": bool(resumed_command),
+            # ACP 跨轮复用命中与否：前端/复盘据此区分「有记忆」和「重灌上下文」
+            "acp_session_reused": bool(acp_session_reused),
             "context_ms": round((spawn_at - claimed_at) * 1000),
             "spawn_to_first_delta_ms": (
                 round(result.first_output_s * 1000)
@@ -1256,6 +1392,20 @@ class Listener:
                 # 没流式（比如 CLI 不逐行输出）：退回一次性发送（同样不许发原始 JSON）
                 await self.client.say(plain[:4000])
 
+        if started_acp:
+            logger.info(
+                "acp.session session=%s cli=%s reused=%s reason=%s",
+                session_id,
+                cli,
+                acp_session_reused,
+                "复用命中"
+                if acp_session_reused
+                else (
+                    "复用失败，已新开"
+                    if acp_reuse_attempted
+                    else (acp_reuse_reason or "新开会话")
+                ),
+            )
         logger.info(
             "turn.timing session=%s cli=%s resumed=%s context=%dms first_delta=%sms "
             "run=%dms total=%dms in_tokens=%s out_tokens=%s",

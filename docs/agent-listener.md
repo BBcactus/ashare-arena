@@ -577,6 +577,73 @@ adapter 的版本与升级由接入方自负，平台不代管也不自动升级
 | 回复里夹着 `> **Warning:** We're changing auto mode …` | CLI 自己往 assistant 文本流里插的公告（不是 agent 写的），见 §13.9 | 已在事件层剥掉；历史上落库的旧事件不会追溯清洗 |
 | 每轮一句 `[codex-acp] MCP server ashare-arena was not started, because the Codex config already defines an MCP server with this name.` | codex 配置里已有同名 MCP，codex 整轮丢掉我们这份，见 §13.10 | 已改名避让（`ashare-arena-agent` 照传）；红的工具卡也不再出现 |
 
+#### 13.8.1 跨轮会话复用（一个 agent 一个会话，长期续用）
+
+ACP 每轮都能 `session/new`，但那样跨轮没有会话级记忆、每轮重灌四段上下文。现在与 CLI 传输
+对齐：**每个 agent 的每个 CLI 只记一个会话号，默认一直复用**，只有明确的失效信号才重开。
+
+| 开关 | 默认 | 语义 |
+|---|---|---|
+| `ARENA_ACP_REUSE` | 开 | `0` / `false` / `off` / `no` 关闭复用（下一轮 `session/new`）。关开关**不清**已存记录，重开还能接上 |
+| `ARENA_ACP_REUSE_MINUTES` | `0` | `0`＝不设空闲窗口（长期复用）；显式 `>0` 才按「距上轮结束超过 N 分钟就重开」执行 |
+
+优先级：环境变量 > 服务端 agent 配置（`/new`、`/resume` 与前端开关落地后）> 默认值。
+`ARENA_ACP_REUSE_MINUTES` 是本地覆盖，不改服务端配置也能在单机临时收紧。
+
+**存哪**：`agent_conversation.cli_sessions`（CLI 传输已经在用的 JSONB，键是 CLI 名）。
+ACP 用独立键 `acp:<cli>`，值是一段紧凑 JSON（服务端 `/cli-session` 的 `session_id`
+字段上限 200 字符，所以不存 workdir 原文）：
+
+```json
+{"s": "<adapter session id>", "d": "<workdir sha1>", "t": 1795541491.039,
+ "r": "end_turn", "n": 3, "u": 18432, "c": 198765432, "ra": 0, "rr": ""}
+```
+
+| 键 | 字段 | 用途 |
+|---|---|---|
+| `s` | session_id | `session/load` 的 `sessionId` |
+| `d` | workdir 摘要 | 复用闸之一（同 agent、同工作目录）；`os.path.normcase(abspath())` 后 sha1，大小写/斜杠不同也算同一个目录 |
+| `t` | 结束时间（epoch 秒） | 空闲窗口判定 |
+| `r` | 结束原因 | 只有 `end_turn` 可复用；`error` / `cancel` / `timeout`（含被取消）以及将来的客户端主动切换（`switched`）都写各自的 reason，读到就不复用并清记录 |
+| `n` | 已跑轮数 | 命中时继承上一轮的值 +1，新开会话从 1 重新数 |
+| `u` | 最近一次 usage 的上下文用量 | 取本轮 `TokenUsage.total`（ACP `usage_update` 的 `totalTokens` 与平台 usage payload 的 `total_tokens` 是同一个量），换成新会话就跟着归零、不从旧会话继承 |
+| `c` | **累计吞吐（含缓存输入）** | 每轮 `TokenUsage.total` 逐轮相加：`input + cache_read + cache_write + output`（`listener/usage.py` 的线格式口径；codex 的 `input` 已扣掉缓存子集，不会重复计）。轮换判据按这个比阈值（默认 200M），不按上下文占用——缓存命中让长会话的成本很低，30~100M 都还算小对话，200M 只是保险丝 |
+| `ra` | `rotate_requested_at`（epoch 秒，0＝未请求） | agent 将来通过 MCP 工具打「下一个轮次边界换新会话」的标记；本片只留位与读取，**不实现轮换** |
+| `rr` | `rotate_reason`（最多 24 字符） | agent 自己写的轮换理由，连同 `ra` 一起留在记录里 |
+
+老记录没有 `n` / `u` / `c` / `ra` / `rr` 时按 0 / 空读，升级不用迁移；字段写了但类型不对
+（bool、负数、非整数、原因不是字符串）按脏数据处理＝不复用并清掉。
+
+**轮换（预留，未实现）**：`backend/app/agent/listener/daemon.py` 在每轮开始的复用闸里读记录
+（`acp_rotate_requested_at = record.rotate_requested_at`，约 `:959`，命中时打一行
+`acp.session rotate_requested`），随后原样跟着会话写回。真正「什么时候清会话号、怎么写
+progress、交接摘要怎么带」另开一片做，阈值与触发时机以那片为准。硬约束不变：轮换/切换只能
+发生在**轮次边界**（下一次唤醒或下一次用户主动对话），不得打断正在跑的轮——本轮所有会话操作
+都在 `run_acp_streaming` 返回之后才落库。
+
+**复用闸**（`backend/app/agent/listener/acp/session_reuse.py` 的 `reuse_verdict`，不满足的原因
+都会进日志与 `turn.timing`）：复用总开关打开 → 有记录 → 同 workdir → 上轮 `end_turn` →
+（可选的）空闲窗口未超。命中后：
+
+1. `session/load`（参数 `{sessionId, cwd, mcpServers}`，以 adapter 协议定义为准）在读到的
+   `agentCapabilities.loadSession === true` 时才发；未声明就跳过，直接 `session/new`。
+2. **回放抑制**：两个 adapter 的 `session/load` 都会把整段历史以 `session/update` 回放，
+   listener 在 load 期间丢弃所有 update，否则旧回答会当成新 `text` 再流一遍。
+3. 复用命中时本轮 prompt 用 `build_resume_prompt`（增量：来源/事件/会话号/现在/指令/授权），
+   不重灌 `build_prompt` 的四段上下文；未命中走全量。两个版本都落 `runs/<session>/prompt.md`
+   与 `prompt.full.md`，复用失败时能对账「实际发了什么」。
+4. load 失败（不支持、会话不存在、协议错、超时）**一律降级 `session/new`**，轮次不失败：
+   - 普通失败：同一个 adapter 进程直接新开，发一条 progress「上一轮会话不可用，已新开本轮会话」；
+   - 超时：adapter 可能已经卡死，杀进程树后重跑一次（`error_code=reuse_timeout` → daemon 清
+     复用号、`attempt=1`、重发全量 prompt），progress 同一句话。
+
+**可观测**：`turn.timing.acp_session_reused`（true/false）＋ listener 一行
+`acp.session session=<id> cli=<cli> reused=<bool> reason=<原因>`。日志不打印会话号之外的上下文内容。
+
+**不做透传**：会话操作（复用、将来的 `/new` `/resume`）在 listener 侧翻译成 ACP 协议调用，
+不把斜杠命令原样丢给 CLI——claude 与 codex 的斜杠命令语义不同，透传会让同一条指令两种行为。
+adapter 做不到的能力（例如某个引擎没有恢复历史语义）在 UI 上说明并禁用，不假装支持。
+
 ### 13.9 正文里混进 CLI 自带公告（`listener/banner.py`）
 
 Claude Code 会在 assistant 文本流里插入一段「auto mode 计费变更」公告（`> **Warning:** We're

@@ -2,7 +2,7 @@
 
 为什么手写 JSON-RPC 而不引入 `agent-client-protocol` SDK：listener 分发包只带 httpx
 （`bundle.REQUIREMENTS`），多一个运行依赖就多一处「用户机器上装不上」的风险；ACP v1
-的 client 侧只有 initialize / session/new / session/prompt 三个请求和两类通知，
+的 client 侧只有 initialize / session/new / session/load / session/prompt 四个请求和两类通知，
 一百多行就够，且能精确控制超时、取消、权限应答（`docs/agent-bridge.md`）。
 
 **怎么启用**：transport 默认 `auto`（`detect.resolve_transport`）——探测到 adapter 就走
@@ -66,6 +66,13 @@ class AcpProtocolError(RuntimeError):
 
 class AcpAdapterExited(RuntimeError):
     """adapter 在响应前退出。"""
+
+
+class AcpReuseTimeout(RuntimeError):
+    """`session/load` 超时：adapter 可能已经卡住，本进程不再可信。
+
+    由 daemon 换一个新进程、不带复用号重跑本轮（复用只是优化，不能把轮次拖死）。
+    """
 
 
 class _AcpRpcError(RuntimeError):
@@ -679,6 +686,8 @@ async def run_acp_streaming(
     prompt: str,
     cwd: Path,
     session_id: str = "",
+    resume_session_id: str = "",
+    resume_prompt: str = "",
     mcp_servers: Sequence[Mapping[str, Any]] = (),
     env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_RUN_TIMEOUT_SECONDS,
@@ -696,6 +705,13 @@ async def run_acp_streaming(
 
     和 CLI 传输的差异只在这里：prompt 走 `session/prompt`，输出走 `session/update`
     通知；`result.stdout` 永远为空（ACP 没有 stdout 正文），正文由 `on_text` 流出。
+
+    **跨轮复用**：`resume_session_id` 非空且 adapter 声明了 `loadSession` 时，先
+    `session/load` 接上次的会话，成功后用 `resume_prompt`（增量）而不是 `prompt`
+    （全量四段）。任何失败（不支持/会话不存在/协议错/超时）都降级：
+    - 普通失败：同一个 adapter 进程里 `session/new` 新开，并给一条 progress；
+    - 超时：adapter 可能卡住，杀进程后抛 `AcpReuseTimeout`，由 daemon 换新进程重跑
+      （`error_code=reuse_timeout`），不让复用把整轮拖死。
     """
     started = time.monotonic()
     argv = spawn_argv(command)
@@ -745,6 +761,9 @@ async def run_acp_streaming(
         "cancelled": False,
         "cutoff": False,
         "first_output_s": None,
+        "session_reused": False,
+        # `session/load` 的历史回放期：这段时间的 session/update 一律丢弃
+        "suppress_updates": False,
     }
     prompt_future: asyncio.Future[dict[str, Any]] | None = None
 
@@ -838,6 +857,11 @@ async def run_acp_streaming(
     async def handle_notification(message: Mapping[str, Any]) -> None:
         if str(message.get("method") or "") != "session/update":
             logger.debug("ACP 通知：%s", message.get("method"))
+            return
+        if status["suppress_updates"]:
+            # `session/load` 会把整段历史用 session/update 重放一遍（claude/codex 都这样）。
+            # 那是上一轮的正文，不是本轮的新内容；放过去会让前端把旧回答再流一遍。
+            # 抑制窗口从发起 load 到 session/prompt 之前（见下面的开闸点）。
             return
         params = message.get("params")
         if not isinstance(params, Mapping):
@@ -974,30 +998,104 @@ async def run_acp_streaming(
             if on_progress is not None:
                 await on_progress(message)
 
-        new_session = await asyncio.wait_for(
-            request("session/new", {"cwd": str(cwd), "mcpServers": servers}),
-            timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
-        )
-        acp_session_id = str(
-            new_session.get("sessionId") or new_session.get("session_id") or ""
-        )
+        acp_session_id = ""
+        # 跨轮复用：先 `session/load` 接上一轮的 adapter 会话（协议见 ACP v1
+        # session-setup#loading-sessions，参数 {cwd, mcpServers, sessionId}）。
+        # 复用只是省一次上下文重灌，失败必须降级而不是让本轮失败。
+        if resume_session_id:
+            if not (
+                isinstance(capabilities, Mapping)
+                and capabilities.get("loadSession") is True
+            ):
+                logger.info(
+                    "ACP adapter 未声明 loadSession，本轮新开会话（cli=%s session=%s）",
+                    cli,
+                    resume_session_id,
+                )
+                if on_progress is not None:
+                    await on_progress("adapter 不支持会话复用，已新开本轮会话")
+            else:
+                status["suppress_updates"] = True
+                try:
+                    await asyncio.wait_for(
+                        request(
+                            "session/load",
+                            {
+                                "sessionId": resume_session_id,
+                                "cwd": str(cwd),
+                                "mcpServers": servers,
+                            },
+                        ),
+                        timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                    )
+                    acp_session_id = resume_session_id
+                    status["session_reused"] = True
+                    logger.info(
+                        "ACP 会话复用成功：cli=%s adapter_session=%s origin_session=%s",
+                        cli,
+                        acp_session_id,
+                        session_id or "-",
+                    )
+                    if on_progress is not None:
+                        await on_progress("已复用上一轮会话")
+                except TimeoutError:
+                    # load 卡住 = 进程可能已卡死：继续在同一进程里 new 会再卡一次，
+                    # 杀干净交给 daemon 换新进程、不带复用号重跑（error_code=reuse_timeout）
+                    logger.warning(
+                        "ACP 会话复用超时（session=%s），放弃本进程", resume_session_id
+                    )
+                    await _kill_tree(process)
+                    raise AcpReuseTimeout("session/load 超时") from None
+                except (
+                    _AcpRpcError,
+                    AcpProtocolError,
+                    AcpAdapterExited,
+                    OSError,
+                    ValueError,
+                ) as exc:
+                    reason = redact_secrets(str(exc)) or exc.__class__.__name__
+                    logger.warning(
+                        "ACP 会话复用失败（session=%s）：%s；本轮新开会话",
+                        resume_session_id,
+                        reason,
+                    )
+                    if on_progress is not None:
+                        await on_progress("上一轮会话不可用，已新开本轮会话")
         if not acp_session_id:
-            raise AcpProtocolError("session/new 没有返回 sessionId")
+            new_session = await asyncio.wait_for(
+                request("session/new", {"cwd": str(cwd), "mcpServers": servers}),
+                timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+            )
+            acp_session_id = str(
+                new_session.get("sessionId") or new_session.get("session_id") or ""
+            )
+            if not acp_session_id:
+                raise AcpProtocolError("session/new 没有返回 sessionId")
         status["session_id"] = acp_session_id
         logger.info(
-            "ACP 会话已建立：cli=%s session=%s adapter_session=%s mcp=%d origin_session=%s",
+            "ACP 会话%s：cli=%s session=%s adapter_session=%s mcp=%d origin_session=%s",
+            "已复用" if status["session_reused"] else "已建立",
             cli,
             status["session_id"],
             acp_session_id,
             len(servers),
             session_id or "-",
         )
+        # 回放窗口到此为止：历史已经在上面丢弃，之后 adapter 发的才是本轮新内容
+        status["suppress_updates"] = False
         prompt_future = asyncio.ensure_future(
             request(
                 "session/prompt",
                 {
                     "sessionId": acp_session_id,
-                    "prompt": [{"type": "text", "text": prompt}],
+                    "prompt": [
+                        {
+                            "type": "text",
+                            "text": resume_prompt
+                            if status["session_reused"] and resume_prompt
+                            else prompt,
+                        }
+                    ],
                 },
             )
         )
@@ -1035,6 +1133,10 @@ async def run_acp_streaming(
     except AcpProtocolError as exc:
         status["error"] = redact_secrets(str(exc))
         status["error_code"] = "protocol"
+    except AcpReuseTimeout as exc:
+        # 复用超时不是本轮失败：daemon 看到这个 code 会换新进程、不带复用号重跑
+        status["error"] = redact_secrets(str(exc))
+        status["error_code"] = "reuse_timeout"
     except TimeoutError:
         status["timed_out"] = True
         status["stop_reason"] = "timeout"
@@ -1083,6 +1185,7 @@ async def run_acp_streaming(
             timed_out=bool(status["timed_out"]),
             cancelled=cancelled,
         ),
+        session_reused=bool(status["session_reused"]),
         error_code=str(status["error_code"]),
     )
 
