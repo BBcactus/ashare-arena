@@ -69,9 +69,14 @@ class RoomRenameBody(BaseModel):
 
 
 class RoomReplyModeBody(BaseModel):
-    """回复模式：`mention`（只有 @ 唤醒，默认）/ `digest`（免 @，10 分钟合并一次）。"""
+    """回复模式：`mention`（只有 @ 唤醒，默认）/ `digest`（免 @，按档位窗口合并）。
+
+    `digest_window_seconds` 只在 `digest` 下有展示意义，但两种模式下都存库：
+    切回 `mention` 再切回 `digest` 时不用重选档位。缺省不动已有档位。
+    """
 
     reply_mode: str = Field(pattern="^(mention|digest)$")
+    digest_window_seconds: int | None = Field(default=None)
 
 
 class RoomMembersBody(BaseModel):
@@ -217,17 +222,39 @@ async def rename_room(room_id: int, body: RoomRenameBody, user: UserDep):
 
 @router.patch("/rooms/{room_id}/reply_mode")
 async def set_room_reply_mode(room_id: int, body: RoomReplyModeBody, user: UserDep):
-    """切换回复模式：`mention`（只有 @ 唤醒，默认）/ `digest`（免 @，10 分钟合并一次）。"""
+    """切换回复模式与 digest 档位（房主；别人的房间 404）。
+
+    档位变更立刻生效：`SendRoomMessage` 每条消息都重新读房间配置。
+    """
     async with session_scope() as session:
         names = await _owned_agents(session, user.user.id)
         fact = await SetRoomReplyMode(SqlRoomRepository(session)).execute(
             room_id=room_id,
             owner_user_id=user.user.id,
             reply_mode=body.reply_mode,
+            digest_window_seconds=body.digest_window_seconds,
             agent_names=names,
         )
+        previous = fact.get("previous") or {}
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user.user.id),
+                action="room.reply_mode",
+                subject_type="room",
+                subject_id=str(room_id),
+                result="success",
+                detail={
+                    "from_reply_mode": previous.get("reply_mode"),
+                    "to_reply_mode": fact.get("reply_mode"),
+                    "from_digest_window_seconds": previous.get("digest_window_seconds"),
+                    "to_digest_window_seconds": fact.get("digest_window_seconds"),
+                },
+            ),
+        )
         await session.commit()
-    return ok(fact=fact, evidence="chat_room.reply_mode 已更新")
+    return ok(fact=fact, evidence="chat_room.reply_mode / digest_window_seconds 已更新")
 
 
 @router.delete("/rooms/{room_id}")

@@ -15,7 +15,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.domain.models import (
+    DIGEST_WINDOW_SECONDS,
     REPLY_MODE_MENTION,
+    ROOM_ACTIVITY_KINDS,
     ChatRoom,
     ReplySnapshot,
     RoomAttachment,
@@ -32,6 +34,11 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _not_activity():
+    """过滤系统活动行（digest 投递记录 / agent 跳过）：它们不算未读、不进摘要与上下文。"""
+    return func.coalesce(MessageRow.meta["kind"].astext, "").notin_(ROOM_ACTIVITY_KINDS)
+
+
 def _room(
     row: RoomRow,
     agent_ids: list[int],
@@ -45,6 +52,7 @@ def _room(
         name=row.name,
         kind=row.kind or "group",
         reply_mode=row.reply_mode or REPLY_MODE_MENTION,
+        digest_window_seconds=int(row.digest_window_seconds or DIGEST_WINDOW_SECONDS),
         agent_ids=list(agent_ids),
         created_at=row.created_at,
         last_message_at=row.last_message_at,
@@ -108,9 +116,14 @@ class SqlRoomRepository:
         agent_ids: list[int],
         kind: str = "group",
         reply_mode: str = REPLY_MODE_MENTION,
+        digest_window_seconds: int = DIGEST_WINDOW_SECONDS,
     ) -> ChatRoom:
         row = RoomRow(
-            owner_user_id=owner_user_id, name=name, kind=kind, reply_mode=reply_mode
+            owner_user_id=owner_user_id,
+            name=name,
+            kind=kind,
+            reply_mode=reply_mode,
+            digest_window_seconds=digest_window_seconds,
         )
         self.session.add(row)
         await self.session.flush()
@@ -170,6 +183,7 @@ class SqlRoomRepository:
                 .where(MessageRow.room_id.in_(room_ids))
                 .where(MessageRow.sender_type != RoomSender.USER.value)
                 .where(MessageRow.recalled_at.is_(None))
+                .where(_not_activity())
                 .where(MessageRow.id > RoomRow.owner_last_read_seq)
                 .group_by(MessageRow.room_id)
             )
@@ -185,6 +199,7 @@ class SqlRoomRepository:
                 await self.session.execute(
                     select(MessageRow)
                     .where(MessageRow.room_id.in_(room_ids))
+                    .where(_not_activity())
                     .distinct(MessageRow.room_id)
                     .order_by(MessageRow.room_id.asc(), MessageRow.id.desc())
                 )
@@ -229,6 +244,7 @@ class SqlRoomRepository:
         name: str | None = None,
         archived_at: datetime | None = None,
         reply_mode: str | None = None,
+        digest_window_seconds: int | None = None,
     ) -> None:
         values: dict = {}
         if name is not None:
@@ -237,6 +253,8 @@ class SqlRoomRepository:
             values["archived_at"] = archived_at
         if reply_mode is not None:
             values["reply_mode"] = reply_mode
+        if digest_window_seconds is not None:
+            values["digest_window_seconds"] = digest_window_seconds
         if not values:
             return
         await self.session.execute(
@@ -371,6 +389,7 @@ class SqlRoomRepository:
                     select(MessageRow)
                     .where(MessageRow.room_id == room_id)
                     .where(MessageRow.recalled_at.is_(None))
+                    .where(_not_activity())
                     .order_by(MessageRow.id.desc())
                     .limit(limit)
                 )

@@ -62,7 +62,7 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261228_room_reply_mode"], heads
+    assert heads == ["20261229_room_digest_window"], heads
 
 
 def test_playbook_owner_sits_on_role_owner() -> None:
@@ -98,3 +98,8 @@ def test_role_kind_sits_on_run_token_usage() -> None:
 def test_agent_playbook_link_sits_on_role_preset_subs() -> None:
     revisions, _ = _chain()
     assert revisions["20261215_agent_playbook_link"] == "20261214_role_preset_subs"
+
+
+def test_room_digest_window_sits_on_room_reply_mode() -> None:
+    revisions, _ = _chain()
+    assert revisions["20261229_room_digest_window"] == "20261228_room_reply_mode"

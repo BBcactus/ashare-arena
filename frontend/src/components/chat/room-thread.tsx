@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CornerUpLeft, Loader2, Trash2 } from "lucide-react";
+import {
+  CheckCheck,
+  ChevronDown,
+  CornerUpLeft,
+  Loader2,
+  MinusCircle,
+  Trash2,
+} from "lucide-react";
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -9,7 +16,9 @@ import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import { Markdown } from "@/components/ui/markdown";
 import { canRecallMessage } from "@/lib/chat-recall";
 import { formatMessageTime } from "@/lib/conversation-types";
+import { formatBeijingTime } from "@/lib/time";
 import type { ReplySnapshot, RoomMessageItem } from "@/lib/room-types";
+import { ROOM_DIGEST_ACTIVITY, ROOM_NOOP_ACTIVITY } from "@/lib/room-types";
 import { cn } from "@/lib/utils";
 
 export interface RoomThreadProps {
@@ -90,9 +99,119 @@ function QuoteBlock({
   );
 }
 
+/**
+ * digest 投递记录：只展示「这一轮聚合了哪几条」（作者 + 时间 + 可跳转），
+ * 正文仍在原消息里，这里不复制。折叠态只留一行计数，避免占聊天流。
+ */
+function DigestActivity({
+  message,
+  names,
+  byId,
+  onJumpTo,
+}: {
+  message: RoomMessageItem;
+  names: Map<number, string>;
+  byId: Map<number, RoomMessageItem>;
+  onJumpTo: (messageId: number) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rawIds = message.meta.message_ids;
+  const messageIds = Array.isArray(rawIds)
+    ? rawIds.filter((id): id is number => typeof id === "number")
+    : [];
+  const rawAgents = message.meta.agent_ids;
+  const agentCount = Array.isArray(rawAgents) ? rawAgents.length : 0;
+
+  const senderLabel = (item: RoomMessageItem) =>
+    item.sender === "user"
+      ? "我"
+      : names.get(item.sender_id) ?? `agent#${item.sender_id}`;
+
+  return (
+    <div className="py-1" data-message-id={message.id}>
+      <div className="flex justify-center">
+        <button
+          type="button"
+          className="flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted/80"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <CheckCheck className="size-3" />
+          <span>已聚合 {messageIds.length} 条</span>
+          <span aria-hidden>·</span>
+          <span>{agentCount} 个 agent 已收到</span>
+          <ChevronDown
+            className={cn("size-3 transition-transform", open && "rotate-180")}
+          />
+        </button>
+      </div>
+      {open ? (
+        <div className="mx-auto mt-1 w-fit max-w-[min(680px,92%)] space-y-0.5 rounded-md border bg-background/60 px-1.5 py-1">
+          {messageIds.map((id, index) => {
+            const item = byId.get(id);
+            return (
+              <Button
+                key={id}
+                type="button"
+                variant="link"
+                size="sm"
+                className="h-5 gap-1.5 px-1 text-[11px] font-normal text-muted-foreground"
+                disabled={!item}
+                onClick={() => onJumpTo(id)}
+              >
+                <span className="w-3 text-right tabular-nums opacity-60">
+                  {index + 1}
+                </span>
+                <span className="text-foreground/70">
+                  {item ? senderLabel(item) : `#${id}`}
+                </span>
+                <span className="tabular-nums">
+                  {item
+                    ? formatBeijingTime(item.created_at, { seconds: true })
+                    : "不在当前页"}
+                </span>
+              </Button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** agent 显式 skip：显示「已跳过」而不是让用户以为掉消息了。 */
+function NoopActivity({
+  message,
+  names,
+}: {
+  message: RoomMessageItem;
+  names: Map<number, string>;
+}) {
+  const rawAgentId = message.meta.agent_id;
+  const agentId =
+    typeof rawAgentId === "number" ? rawAgentId : message.sender_id;
+  const reason = typeof message.meta.reason === "string" ? message.meta.reason : "";
+  return (
+    <div
+      id={`msg-${message.id}`}
+      className="flex justify-center py-1"
+      data-message-id={message.id}
+    >
+      <span className="flex max-w-[min(680px,92%)] items-center gap-1.5 rounded-full border border-dashed px-2.5 py-1 text-[11px] text-muted-foreground">
+        <MinusCircle className="size-3 shrink-0" />
+        <span className="shrink-0">{names.get(agentId) ?? `agent#${agentId}`} 已跳过</span>
+        {reason ? (
+          <span className="truncate opacity-70">· {reason}</span>
+        ) : null}
+      </span>
+    </div>
+  );
+}
+
 function MessageRow({
   message,
   names,
+  byId,
   ownAgentIds,
   userId,
   highlighted,
@@ -103,6 +222,7 @@ function MessageRow({
 }: {
   message: RoomMessageItem;
   names: Map<number, string>;
+  byId: Map<number, RoomMessageItem>;
   ownAgentIds: Set<number>;
   userId?: number | null;
   highlighted: boolean;
@@ -124,8 +244,25 @@ function MessageRow({
       : names.get(message.sender_id) ?? `agent#${message.sender_id}`;
 
   if (isSystem) {
+    if (message.meta.kind === ROOM_DIGEST_ACTIVITY) {
+      return (
+        <DigestActivity
+          message={message}
+          names={names}
+          byId={byId}
+          onJumpTo={onJumpTo}
+        />
+      );
+    }
+    if (message.meta.kind === ROOM_NOOP_ACTIVITY) {
+      return <NoopActivity message={message} names={names} />;
+    }
     return (
-      <div className="flex justify-center py-1" data-message-id={message.id}>
+      <div
+        id={`msg-${message.id}`}
+        className="flex justify-center py-1"
+        data-message-id={message.id}
+      >
         <span className="rounded-full bg-muted px-2.5 py-1 text-[11px] text-muted-foreground">
           {message.content}
         </span>
@@ -287,6 +424,11 @@ export function RoomThread({
     const firstNew = messages.find((m) => m.id > lastReadSeq && m.sender !== "user");
     return firstNew?.id ?? null;
   }, [lastReadSeq, messages.length]);
+  // digest 活动行按 id 找被聚合的消息（只读作者/时间，不搬正文）
+  const byId = useMemo(
+    () => new Map(messages.map((message) => [message.id, message])),
+    [messages],
+  );
 
   useEffect(() => {
     const el = bottomRef.current;
@@ -347,6 +489,7 @@ export function RoomThread({
             <MessageRow
               message={message}
               names={names}
+              byId={byId}
               ownAgentIds={ownAgentIds}
               userId={userId}
               highlighted={highlighted === message.id}

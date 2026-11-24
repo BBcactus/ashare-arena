@@ -13,6 +13,7 @@ import type {
   InboxResult,
   RoomListResult,
   RoomMessagesResult,
+  RoomReplyMode,
   SendRoomMessageResult,
   UploadedAttachment,
 } from "@/lib/room-types";
@@ -99,6 +100,25 @@ export function useRenameRoom(roomId: number | null) {
   return useMutation({
     mutationFn: async (name: string) => {
       const data = await apiPatch<{ fact: ChatRoom }>(`/rooms/${roomId}`, { name });
+      return data.fact;
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ROOM_KEY });
+    },
+  });
+}
+
+export function useSetRoomReplyMode(roomId: number | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: {
+      reply_mode: RoomReplyMode;
+      digest_window_seconds?: number;
+    }) => {
+      const data = await apiPatch<{ fact: ChatRoom }>(
+        `/rooms/${roomId}/reply_mode`,
+        input,
+      );
       return data.fact;
     },
     onSuccess: () => {

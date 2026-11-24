@@ -26,7 +26,14 @@ from app.agent.application.rooms import (
     is_all_mention,
     room_digest_batch_id,
 )
-from app.agent.domain.models import REPLY_MODE_DIGEST, REPLY_MODE_MENTION
+from app.agent.domain.models import (
+    DIGEST_WINDOW_1H,
+    REPLY_MODE_DIGEST,
+    REPLY_MODE_MENTION,
+    ROOM_DIGEST_ACTIVITY,
+    ROOM_NOOP_ACTIVITY,
+    RoomSender,
+)
 from app.shared.kernel.errors import NotFound
 from tests.test_rooms import FakeEvents, FakeRoomRepo
 
@@ -46,15 +53,53 @@ async def test_set_room_reply_mode_switches_and_rejects_unknown() -> None:
         room_id=room.id, owner_user_id=7, reply_mode=REPLY_MODE_DIGEST
     )
     assert fact["reply_mode"] == REPLY_MODE_DIGEST
+    assert fact["digest_window_seconds"] == DIGEST_WINDOW_SECONDS
+    assert fact["digest_tier"] == "digest:10m"
     with pytest.raises(ReplyModeInvalid):
         await SetRoomReplyMode(repo).execute(
             room_id=room.id, owner_user_id=7, reply_mode="off"
+        )
+    with pytest.raises(ReplyModeInvalid):
+        await SetRoomReplyMode(repo).execute(
+            room_id=room.id,
+            owner_user_id=7,
+            reply_mode=REPLY_MODE_DIGEST,
+            digest_window_seconds=900,
         )
     with pytest.raises(NotFound):
         # 别人的房间：不拿 id 探
         await SetRoomReplyMode(repo).execute(
             room_id=room.id, owner_user_id=8, reply_mode=REPLY_MODE_DIGEST
         )
+
+
+async def test_set_room_reply_mode_switches_digest_tier() -> None:
+    """档位是房间级配置：切换后立刻落库，mention 下也保留，切回 digest 不用重选。"""
+    repo = FakeRoomRepo()
+    room = await repo.create_room(owner_user_id=7, name="早盘", agent_ids=[1])
+    fact = await SetRoomReplyMode(repo).execute(
+        room_id=room.id,
+        owner_user_id=7,
+        reply_mode=REPLY_MODE_DIGEST,
+        digest_window_seconds=DIGEST_WINDOW_1H,
+    )
+    assert fact["digest_window_seconds"] == DIGEST_WINDOW_1H
+    assert fact["digest_tier"] == "digest:1h"
+    assert fact["previous"] == {
+        "reply_mode": REPLY_MODE_MENTION,
+        "digest_window_seconds": DIGEST_WINDOW_SECONDS,
+    }
+    # mention 下隐藏档位名，但值保留
+    back = await SetRoomReplyMode(repo).execute(
+        room_id=room.id, owner_user_id=7, reply_mode=REPLY_MODE_MENTION
+    )
+    assert back["digest_window_seconds"] == DIGEST_WINDOW_1H
+    assert back["digest_tier"] is None
+    again = await SetRoomReplyMode(repo).execute(
+        room_id=room.id, owner_user_id=7, reply_mode=REPLY_MODE_DIGEST
+    )
+    assert again["digest_tier"] == "digest:1h"
+    assert repo.rooms[room.id].digest_window_seconds == DIGEST_WINDOW_1H
 
 
 def test_is_all_mention_matches_parse_mentions_aliases() -> None:
@@ -141,8 +186,125 @@ async def test_digest_coalesces_to_one_wake_per_agent_per_window() -> None:
         woken.update(fact["woken_agents"])
     assert [e.type for e in events.events] == [ROOM_DIGEST_TYPE] * 3
     assert woken == {1, 2, 3}
-    # 落库的消息一条不少（摘要是唤醒的合并，不是消息的合并）
-    assert len(repo.messages) == 10
+    # 落库的用户消息一条不少（摘要是唤醒的合并，不是消息的合并）
+    user_messages = [m for m in repo.messages if m.sender is RoomSender.USER]
+    assert len(user_messages) == 10
+    # 只有第一轮真的投递了，才留一条聚合活动行；后续窗口内已被去重，不再追加
+    activities = [
+        m for m in repo.messages if m.meta.get("kind") == ROOM_DIGEST_ACTIVITY
+    ]
+    assert len(activities) == 1
+    assert activities[0].sender is RoomSender.SYSTEM
+    assert activities[0].meta["agent_ids"] == [1, 2, 3]
+    assert activities[0].meta["message_ids"] == [user_messages[0].id]
+    assert activities[0].meta["window_seconds"] == DIGEST_WINDOW_SECONDS
+    assert "第 0 条" not in activities[0].content  # 只记 id，不复制正文
+    # 活动行不进会话列表摘要
+    assert repo.rooms[room.id].last_message_preview == "第 9 条"
+
+
+async def test_digest_tier_from_room_config_widens_window() -> None:
+    """档位从房间配置流到桶化窗口：同一对时间点，1 小时档只投一轮、10 分钟档投两轮。"""
+    start = datetime(2026, 11, 24, 10, 0, tzinfo=UTC)
+    later = start + timedelta(minutes=11)
+    cases = ((DIGEST_WINDOW_SECONDS, 4, 2), (DIGEST_WINDOW_1H, 2, 1))
+    for window_seconds, expected_events, expected_notes in cases:
+        repo = FakeRoomRepo()
+        events = FakeEvents()
+        room = await repo.create_room(
+            owner_user_id=7, name="档位", agent_ids=[1, 2]
+        )
+        await SetRoomReplyMode(repo).execute(
+            room_id=room.id,
+            owner_user_id=7,
+            reply_mode=REPLY_MODE_DIGEST,
+            digest_window_seconds=window_seconds,
+        )
+        send = SendRoomMessage(repo, events)
+        events.now = start
+        await send.execute(
+            room_id=room.id,
+            owner_user_id=7,
+            user_id=7,
+            content="第一条",
+            now=start,
+        )
+        events.now = later
+        await send.execute(
+            room_id=room.id,
+            owner_user_id=7,
+            user_id=7,
+            content="第二条",
+            now=later,
+        )
+        assert len(events.events) == expected_events, window_seconds
+        notes = [
+            m for m in repo.messages if m.meta.get("kind") == ROOM_DIGEST_ACTIVITY
+        ]
+        assert len(notes) == expected_notes, window_seconds
+        assert events.events[0].payload["window_seconds"] == window_seconds
+        # 桶号按档位算：同一时刻两种档位的 window 不相等，dedupe_key 不会串档
+        assert events.events[0].payload["window"] == digest_window(start, window_seconds)
+
+
+async def test_digest_activity_row_keeps_context_clean() -> None:
+    """活动行进消息流给 UI 看，但不进 agent 的 room_context / 摘要。"""
+    repo = FakeRoomRepo()
+    events = FakeEvents()
+    room = await repo.create_room(
+        owner_user_id=7, name="上下文", agent_ids=[1], reply_mode=REPLY_MODE_DIGEST
+    )
+    send = SendRoomMessage(repo, events)
+    await send.execute(
+        room_id=room.id, owner_user_id=7, user_id=7, content="第一条"
+    )
+    events.now = datetime.now(UTC) + timedelta(minutes=11)
+    await send.execute(
+        room_id=room.id,
+        owner_user_id=7,
+        user_id=7,
+        content="第二条",
+        now=events.now,
+    )
+    context = events.events[-1].payload["room_context"]
+    assert [item["content"] for item in context] == ["第一条", "第二条"]
+    assert events.events[-1].payload["summary"].startswith("2 条新消息")
+    assert "已聚合" not in events.events[-1].payload["summary"]
+    listed = await repo.list_messages(room_id=room.id)
+    assert any(m.meta.get("kind") == ROOM_DIGEST_ACTIVITY for m in listed)
+
+
+async def test_room_noop_visible_as_skipped_row() -> None:
+    """`room_noop` 在 UI 上是「已跳过」活动行，不是「没回应」；同窗口重复 skip 只留一条。"""
+    repo = FakeRoomRepo()
+    room = await repo.create_room(
+        owner_user_id=7, name="八人房", agent_ids=[1], reply_mode=REPLY_MODE_DIGEST
+    )
+    now = datetime(2026, 11, 24, 10, 0, tzinfo=UTC)
+    fact = await AppendRoomNoop(repo).execute(
+        room_id=room.id, agent_id=1, reason="与我无关", now=now
+    )
+    notes = [m for m in repo.messages if m.meta.get("kind") == ROOM_NOOP_ACTIVITY]
+    assert len(notes) == 1
+    note = notes[0]
+    assert note.sender is RoomSender.SYSTEM
+    assert note.content == "已跳过"
+    assert note.sender_id == 1
+    assert note.meta["agent_id"] == 1
+    assert note.meta["reason"] == "与我无关"
+    assert fact["message_id"] == note.id
+    # 同一档位桶里再 skip 一次：幂等，不重复刷活动行
+    await AppendRoomNoop(repo).execute(
+        room_id=room.id, agent_id=1, reason="还是不说", now=now
+    )
+    assert (
+        len([m for m in repo.messages if m.meta.get("kind") == ROOM_NOOP_ACTIVITY])
+        == 1
+    )
+    # 活动行不计未读、不覆盖会话摘要
+    listed = await repo.list_rooms(owner_user_id=7, with_preview=True)
+    assert listed[0].unread == 0
+    assert listed[0].last_message is None
 
 
 def test_digest_batch_id_is_stable_within_window() -> None:

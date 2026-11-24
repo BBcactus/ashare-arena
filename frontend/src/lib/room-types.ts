@@ -5,6 +5,13 @@
 
 export type RoomSender = "user" | "agent" | "system";
 
+/** 房间唤醒口径：mention=仅显式 @；digest=免 @ 按档位合并成摘要。 */
+export type RoomReplyMode = "mention" | "digest";
+
+/** 消息 meta.kind：digest 投递聚合 / agent 显式跳过（活动行，不是聊天正文）。 */
+export const ROOM_DIGEST_ACTIVITY = "room.digest";
+export const ROOM_NOOP_ACTIVITY = "room.noop";
+
 /** 引用快照：一条消息一次 join 取回，不在前端二次请求。 */
 export interface ReplySnapshot {
   id: number;
@@ -77,6 +84,11 @@ export interface ChatRoom {
   name: string;
   kind: string;
   agent_ids: number[];
+  reply_mode: RoomReplyMode;
+  /** digest 档位秒数；mention 下也保留，切回 digest 不用重选 */
+  digest_window_seconds: number;
+  /** 服务端派生的档位名（digest:10m / digest:1h）；mention 下为 null */
+  digest_tier: string | null;
   created_at: string | null;
   last_message_at: string | null;
   last_message_preview: string | null;

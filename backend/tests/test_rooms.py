@@ -23,7 +23,9 @@ from app.agent.application.rooms import (
     room_batch_id,
 )
 from app.agent.domain.models import (
+    DIGEST_WINDOW_SECONDS,
     REPLY_MODE_MENTION,
+    ROOM_ACTIVITY_KINDS,
     ChatRoom,
     RecallActor,
     ReplySnapshot,
@@ -34,6 +36,11 @@ from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound
 
 NOW = datetime(2026, 11, 21, 10, 0, 0, tzinfo=UTC)
+
+
+def _is_activity(message: RoomMessage) -> bool:
+    """系统活动行（digest 投递记录 / 已跳过）：不计未读、不进列表摘要与 agent 上下文。"""
+    return message.meta.get("kind") in ROOM_ACTIVITY_KINDS
 
 
 class FakeRoomRepo:
@@ -54,6 +61,7 @@ class FakeRoomRepo:
         agent_ids: list[int],
         kind: str = "group",
         reply_mode: str = REPLY_MODE_MENTION,
+        digest_window_seconds: int = DIGEST_WINDOW_SECONDS,
     ) -> ChatRoom:
         self._seq += 1
         room = ChatRoom(
@@ -62,6 +70,7 @@ class FakeRoomRepo:
             name=name,
             kind=kind,
             reply_mode=reply_mode,
+            digest_window_seconds=digest_window_seconds,
             agent_ids=list(agent_ids),
             created_at=NOW,
         )
@@ -80,10 +89,11 @@ class FakeRoomRepo:
                 out.append(room)
                 continue
             mine = [m for m in self.messages if m.room_id == room.id]
-            last = mine[-1] if mine else None
+            visible = [m for m in mine if not _is_activity(m)]
+            last = visible[-1] if visible else None
             unread = sum(
                 1
-                for m in mine
+                for m in visible
                 if m.sender is not RoomSender.USER
                 and m.id > room.owner_last_read_seq
                 and m.recalled_at is None
@@ -119,6 +129,7 @@ class FakeRoomRepo:
         name: str | None = None,
         archived_at: datetime | None = None,
         reply_mode: str | None = None,
+        digest_window_seconds: int | None = None,
     ) -> None:
         room = self.rooms[room_id]
         self.rooms[room_id] = replace(
@@ -126,6 +137,11 @@ class FakeRoomRepo:
             name=name or room.name,
             archived_at=archived_at or room.archived_at,
             reply_mode=reply_mode or room.reply_mode,
+            digest_window_seconds=(
+                digest_window_seconds
+                if digest_window_seconds is not None
+                else room.digest_window_seconds
+            ),
         )
 
     async def add_members(self, *, room_id: int, agent_ids: list[int]) -> None:
@@ -164,7 +180,9 @@ class FakeRoomRepo:
         items = [
             m
             for m in self.messages
-            if m.room_id == room_id and m.recalled_at is None
+            if m.room_id == room_id
+            and m.recalled_at is None
+            and not _is_activity(m)
         ]
         return [self._with_replies(m) for m in items[-limit:]]
 
@@ -299,10 +317,12 @@ class FakeEvents:
     def __init__(self) -> None:
         self.events: list[NewEvent] = []
         self.published_at: list[datetime] = []
+        # 注入时钟：档位窗口测试要跨 10 分钟 / 1 小时，不能等真实时间
+        self.now: datetime | None = None
 
     async def execute(self, event: NewEvent):
         self.events.append(event)
-        self.published_at.append(datetime.now(UTC))
+        self.published_at.append(self.now or datetime.now(UTC))
         target = event.payload.get("target_agent_id")
         woken = [int(target)] if target is not None else [int(event.subject_id)]
 

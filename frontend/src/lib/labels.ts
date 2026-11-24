@@ -127,6 +127,7 @@ export type EventSubjectType =
   | "plan"
   | "position"
   | "probe"
+  | "room"
   | "sector"
   | "stock"
   | "system"
@@ -274,6 +275,7 @@ export const EVENT_SUBJECT_LABEL: Record<EventSubjectType, string> = {
   plan: "交易计划",
   position: "持仓",
   probe: "探针",
+  room: "群聊",
   sector: "板块",
   stock: "个股",
   system: "系统",

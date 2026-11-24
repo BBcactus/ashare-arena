@@ -3,7 +3,16 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from sqlalchemy import CheckConstraint, Date, ForeignKey, Index, UniqueConstraint, func, text
+from sqlalchemy import (
+    CheckConstraint,
+    Date,
+    ForeignKey,
+    Index,
+    Integer,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -236,9 +245,13 @@ class ChatRoom(Base):
     owner_user_id: Mapped[int] = mapped_column(ID, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'group'"))
-    #: 回复模式：`mention`（只有 @ 唤醒，历史行为）/ `digest`（免 @，按 10 分钟窗口合并）
+    #: 回复模式：`mention`（只有 @ 唤醒，历史行为）/ `digest`（免 @，按窗口合并）
     reply_mode: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'mention'")
+    )
+    #: digest 档位窗口（秒）：10 分钟 / 1 小时；切回 mention 也保留，改回 digest 不用重选
+    digest_window_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("600")
     )
     #: 最后一条消息的时间与摘要（发消息时同事务更新，列表直接读，不再 join 消息表）
     last_message_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)

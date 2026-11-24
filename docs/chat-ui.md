@@ -258,11 +258,21 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | 模式 | 什么会唤醒成员 | 一条 `@all` |
 |---|---|---|
 | `mention`（默认，升级前的行为） | 只有被 `@名字` / `@all` 命中的 agent，P0 立即唤醒 | 8 人房 = 8 条 P0 |
-| `digest` | 免 @：每条消息进摘要，**每 agent 每 10 分钟最多 1 条** `room.digest`（P2）；被显式 `@` 的人仍走 P0 | 8 人房 = 8 条 P2，且受静默/唤醒数/token 三道预算 |
+| `digest` | 免 @：每条消息进摘要，**每 agent 每档位最多 1 条** `room.digest`（P2）；被显式 `@` 的人仍走 P0 | 8 人房 = 8 条 P2，且受静默/唤醒数/token 三道预算 |
+
+`digest` 的档位是房间级配置 `chat_room.digest_window_seconds`（600 = 10 分钟 / 3600 = 1 小时，迁移 `20261229_room_digest_window`）。`SendRoomMessage` 每条消息重读房间，切换立即生效；档位同时决定桶号（`digest_window(now, window_seconds)`）、去重窗口（`recent_targets(since=now-window)`）和 dedupe_key，三处同源。mention 模式下档位值保留但隐藏，切回 digest 不用重选。
+
+### 4.5 digest 的活动行（S4b）
+
+digest 真投递一轮时，在消息流落一条 `sender=system` 的活动行（`meta.kind=room.digest`）：只存 `agent_ids`、被聚合消息 id、窗口，**不复制消息正文**。前端折叠成「已聚合 N 条 · M 个 agent 已收到」，展开按「作者 + 时间」列出，点击跳回原消息。
+
+agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content="已跳过"`，meta 带 reason），前端显示「{名字} 已跳过 · {reason}」，同档位桶内幂等，仍然零事件。
+
+活动行对读侧有三处例外：**不计未读、不覆盖会话最后一条摘要、不进 agent 的 `room_context` / digest 摘要**（仓储 `_unread_counts` / `_last_messages` / `recent_messages` 统一按 `meta.kind` 过滤）；`GET /rooms/{id}/messages` 不过滤，UI 才看得到。
 
 为什么 `@all` 在 digest 房里降级：免 @ 的房间里 `@all` 没有额外信息量（本来人人都会被摘要叫醒），却会一次性把每个成员推成 P0 full 会话、绕过全部预算。**owner-only 的取舍**：用户发消息的端点只挂 `UserDep`，agent 回复路径（`AppendRoomAgentReply`）根本不解析 mention、也不投事件——所以「只有 owner 能 `@all`」不用另加一道闸，它是结构性成立的；再收紧成 owner-only 反而会挡住将来「agent 之间互相点名」的扩展。
 
-前端要补的（S4b）：房间设置里的模式开关（`PATCH /api/v1/rooms/{room_id}/reply_mode`）、摘要气泡（`room.digest` 的 `summary` 是一句合并后的摘要，不是完整消息，别当消息渲染）。agent 侧收到摘要后可以调 `room_noop(room_id, reason)` 显式跳过——只落审计、**不投事件**，所以跳过本身不会触发下一轮。
+前端（S4b 已落地）：群头显示当前档位（`仅 @` / `免 @ · 10 分钟` / `免 @ · 1 小时`），群管理 Dialog 里有「免 @ 摘要」Switch 与档位按钮；切换走 `PATCH /api/v1/rooms/{room_id}/reply_mode` 并写审计。`room.digest` 的 `summary` 是一句合并后的摘要，不是完整消息，别当消息渲染；消息流里只放「聚合了哪几条」的活动行（见 §4.5）。agent 侧收到摘要后可以调 `room_noop(room_id, reason)` 显式跳过——只落审计、**不投事件**，跳过本身不会触发下一轮，UI 显示为「已跳过」。
 
 #### 附件（P2）
 
@@ -292,7 +302,8 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | `last_message_preview` | `text` | 最后一条摘要（80 字，附件存占位文案） |
 | `owner_last_read_seq` | `bigint not null default 0` | 用户已读游标（用户恒为房主、不入 `chat_room_member`，所以放房间表） |
 | `archived_at` | `timestamptz` | 解散时间（软删，列表过滤） |
-| `reply_mode` | `text not null default 'mention'` | 唤醒模式：`mention`（只有 `@` 才叫醒，升级前行为）/ `digest`（免 @，10 分钟一条摘要）。迁移 `20261228_room_reply_mode`，带 `ck_chat_room_reply_mode` 取值约束 |
+| `reply_mode` | `text not null default 'mention'` | 唤醒模式：`mention`（只有 `@` 才叫醒，升级前行为）/ `digest`（免 @，按档位合并摘要）。迁移 `20261228_room_reply_mode`，带 `ck_chat_room_reply_mode` 取值约束 |
+| `digest_window_seconds` | `int not null default 600` | digest 档位：600（10 分钟）/ 3600（1 小时）。迁移 `20261229_room_digest_window`，带取值约束；mention 下也保留 |
 
 索引：`ix_chat_room_owner_last_message` (`owner_user_id`, `last_message_at desc nulls last`)。
 
@@ -336,7 +347,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | GET | `/rooms?with=preview` | 房间列表 + 最后消息摘要 + 未读数 | P0 |
 | GET | `/rooms/{id}` | 房间详情：成员（名字/引擎/在线/reach）+ 房主 | P0 |
 | PATCH | `/rooms/{id}` | 改名 `{name}` | P1 |
-| PATCH | `/rooms/{id}/reply_mode` | 切换唤醒模式 `{reply_mode: "mention"\|"digest"}`（房主；非法值 400 `room.reply_mode_invalid`） | ✅ |
+| PATCH | `/rooms/{id}/reply_mode` | 切换唤醒模式 `{reply_mode: "mention"\|"digest", digest_window_seconds?: 600\|3600}`（房主；非法值 400 `room.reply_mode_invalid`；写审计 `room.reply_mode`） | ✅ |
 | POST | `/agent/rooms/{id}/noop` | **agent 凭证**显式跳过摘要 `{reason?}`：只落审计，不投事件 | ✅ |
 | DELETE | `/rooms/{id}` | 解散（软删） | P1 |
 | POST | `/rooms/{id}/members` | 加成员 `{agent_ids[]}` | P1 |
@@ -359,7 +370,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | `room.agent_not_found` | 404 | 成员不在自己名下 |
 | `room.message_not_found` | 404 | 撤回的消息不在该房间 |
 | `room.recall_expired` | 400 | 群聊消息超过 2 分钟 |
-| `room.reply_mode_invalid` | 400 | `reply_mode` 不是 `mention` / `digest` |
+| `room.reply_mode_invalid` | 400 | `reply_mode` 不是 `mention` / `digest`，或 `digest_window_seconds` 不是 600 / 3600 |
 | `room.not_found` | 404 | agent 凭证撤群聊消息时，房间不存在 / 自己不在房内 |
 | `chat.message_not_found` | 404 | 单聊消息不存在 / 不是自己的（含别人名下 agent 的、系统的） |
 | `chat.recall_expired` | 400 | 单聊消息超过 2 分钟 |
@@ -447,5 +458,5 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | P2 @ 选择器 / 附件 / 草稿 | ✅ | `@` 选择器（Popover + Command）、草稿（`localStorage`）、附件（两步式上传 `POST /rooms/{id}/attachments` + 发消息挂 `storage_key`，本地盘 `var/attachments/{room_id}/`，图片 blob 预览 / 文件卡片下载，MIME 白名单 + 10MB 上限） |
 | P2 单聊附件 | ✅ | `dm_attachment` 表 + `POST /chat/attachments` / `GET /chat/attachments/{id}`；`InputBar` 📎（前端预检 8 个 / 10MB / 白名单）、待发 chip、乐观气泡显示 `[附件] 文件名`、历史气泡渲染图片预览与文件卡片；跨 agent 取附件 404 |
 | P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读按 `chat_dm_read.last_read_id` 算，见 §2.4）；搜索、置顶、虚拟化未做 |
-| P4 群聊免 @（item 111 / S4a） | 🟡 服务端已落地 | 迁移 `20261228_room_reply_mode`（`chat_room.reply_mode` + 取值约束）；`PATCH /rooms/{id}/reply_mode`、`POST /agent/rooms/{id}/noop`、MCP `room_noop`；`room.digest` 事件（P2，10 分钟窗口合并，`@all` 在 digest 房降级成摘要）；mention 模式路径一字未改。**未做（S4b）**：房间设置 UI、多档摘要策略（当前只有「10 分钟一条」一档）、通知聚合展示 |
+| P4 群聊免 @（item 111 / S4a+S4b） | ✅ 已落地 | 迁移 `20261228_room_reply_mode`（`reply_mode`）与 `20261229_room_digest_window`（多档）；`PATCH /rooms/{id}/reply_mode`、`POST /agent/rooms/{id}/noop`、MCP `room_noop`；`room.digest` 事件（P2，按房间档位合并，`@all` 在 digest 房降级成摘要）；房间设置 UI（群头档位 Badge + 群管理 Switch/两档按钮）；聚合活动行（`meta.kind=room.digest`，展开看作者/时间并跳回原消息）与跳过活动行（`room.noop`）。mention 模式路径一字未改 |
 | 移动端身份栏 | ⬜ 待做 | 目前 `<768` 隐藏身份栏，按规格应折进底部 Sheet |
