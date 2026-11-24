@@ -1,0 +1,39 @@
+"""<一句话说明这张迁移做什么>
+
+为什么要它：<现象 / 需求 / 根因>。
+
+⚠️ 本文件**不许 import app.* 任何东西**（连 `from app.shared.kernel.pinyin import ...` 也不行）。
+   原因：`alembic upgrade head --sql` 离线模式要在无 DB 下 import 迁移，
+   import 应用代码会拉 `result.all()` 直接炸（20261120 事故）。
+   需要纯函数就**复制进来**，不要 import。
+
+⚠️ `down_revision` 写死成 `alembic heads` 当前的唯一 head，别用 autogenerate 猜、别写 None、别用元组。
+
+⚠️ 历史迁移只加不改。
+
+Revision ID: <rev>
+Revises: <parent_rev>
+Create Date: <YYYY-MM-DD HH:MM:SS>
+"""
+
+from collections.abc import Sequence
+
+import sqlalchemy as sa
+from alembic import op
+
+revision: str = "<rev>"
+down_revision: str | None = "<parent_rev>"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+
+def upgrade() -> None:
+    # 建表 / 加列 / 建索引。
+    # 加 NOT NULL 列要带 server_default，再单独 ALTER 掉默认值。
+    pass
+
+
+def downgrade() -> None:
+    # 降级腿必须真能跑：约束名传**最终**名字（命名约定可能又补前缀，见 item 185）。
+    # 本地跑：python -m scripts.alembic_roundtrip_smoke
+    pass
