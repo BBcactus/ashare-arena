@@ -1,5 +1,6 @@
 import { Activity, CircleHelp, Megaphone, Plus } from "lucide-react";
 
+import { AgentAvatar } from "@/components/chat/agent-avatar";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -90,7 +91,11 @@ export function IdentityRail({
 
       <div className="my-1 h-px w-8 bg-border" />
 
-      <div className="flex min-h-0 flex-1 flex-col items-center gap-2 overflow-y-auto">
+      {/*
+        宽度必须撑满 + 留出内边距：`overflow-y-auto` 会把 overflow-x 算成 auto，
+        容器若只收缩到按钮宽度（40px），头像右上角的未读角标会被裁掉顶端与右沿。
+      */}
+      <div className="flex w-full min-h-0 flex-1 flex-col items-center gap-2 overflow-y-auto px-2 py-1.5">
         {dmItems.map((conversation) => {
           const item = conversation as Extract<Conversation, { kind: "dm" }>;
           const active = activeId === item.id;
@@ -110,27 +115,12 @@ export function IdentityRail({
                   {active ? (
                     <span className="absolute -left-2 top-1/2 h-6 w-[3px] -translate-y-1/2 rounded-r bg-primary" />
                   ) : null}
-                  <span
-                    className={cn(
-                      "flex size-9 items-center justify-center rounded-full text-xs font-semibold",
-                      item.online
-                        ? "bg-primary/10 text-primary"
-                        : "bg-muted text-muted-foreground",
-                    )}
-                  >
-                    {item.title.slice(0, 1)}
-                  </span>
-                  <span
-                    className={cn(
-                      "absolute bottom-1 right-1 size-2.5 rounded-full border-2 border-background",
-                      item.online ? "bg-emerald-500" : "bg-muted-foreground/40",
-                    )}
+                  <AgentAvatar
+                    name={item.title}
+                    online={item.online}
+                    unread={item.unread}
+                    size="md"
                   />
-                  {item.unread > 0 ? (
-                    <span className="absolute -right-1 -top-1 flex min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-medium leading-4 text-destructive-foreground">
-                      {item.unread > 99 ? "99+" : item.unread}
-                    </span>
-                  ) : null}
                 </button>
               </TooltipTrigger>
               <TooltipContent side="right">

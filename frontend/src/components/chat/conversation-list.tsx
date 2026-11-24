@@ -1,15 +1,10 @@
 import { useMemo, useState } from "react";
 import { Bot, Plus, Users } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
+import { AgentAvatar } from "@/components/chat/agent-avatar";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import {
   formatListTime,
   type Conversation,
@@ -26,18 +21,6 @@ export interface ConversationListProps {
   onCreateRoom: () => void;
   /** 列表加载中（首次进入显示骨架行） */
   loading?: boolean;
-}
-
-function UnreadBadge({ count }: { count: number }) {
-  if (count <= 0) return null;
-  return (
-    <span
-      aria-label={`${count} 条未读`}
-      className="ml-2 flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-medium leading-4 text-destructive-foreground"
-    >
-      {count > 99 ? "99+" : count}
-    </span>
-  );
 }
 
 /**
@@ -79,17 +62,14 @@ function Row({
         active && "bg-accent",
       )}
     >
-      <span className="relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-        {icon}
-        {cornerBadge ? (
-          <span
-            aria-label={cornerBadgeLabel}
-            className="absolute -bottom-1 -right-1 flex min-w-4 items-center justify-center rounded-full border border-background bg-background px-1 text-[9px] font-medium leading-4 text-muted-foreground"
-          >
-            {cornerBadge}
-          </span>
-        ) : null}
-      </span>
+      <AgentAvatar
+        name={title}
+        icon={icon}
+        unread={unread}
+        cornerBadge={cornerBadge}
+        cornerBadgeLabel={cornerBadgeLabel}
+        className="mt-0.5"
+      />
       <span className="min-w-0 flex-1">
         <span className="flex items-baseline gap-1">
           <span className="truncate text-sm font-medium">{title}</span>
@@ -97,7 +77,6 @@ function Row({
         </span>
         <span className="flex min-w-0 items-center">
           <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{subtitle}</span>
-          <UnreadBadge count={unread} />
         </span>
       </span>
     </button>
@@ -233,22 +212,6 @@ export function ConversationList({
           <Plus className="size-3.5" />
           建群
         </Button>
-        <div className="mt-1.5 flex px-1">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span
-                className="inline-flex cursor-help"
-                tabIndex={0}
-                aria-label="仅 @ 到的 agent 会被唤醒"
-              >
-                <Badge variant="outline" className="h-4 px-1 text-[10px]">
-                  @
-                </Badge>
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>仅 @ 到的 agent 会被唤醒</TooltipContent>
-          </Tooltip>
-        </div>
       </div>
     </div>
   );

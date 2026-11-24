@@ -193,9 +193,9 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | 规则 | 说明 |
 |---|---|
 | 时间格式 | 今天 `HH:mm`；昨天 `昨天`；今年 `MM-DD`；更早 `YYYY-MM-DD` |
-| 摘要 | 服务端/`conversation-types` **不截断数据**，渲染层单行 `truncate`（任何宽度不横向溢出）；`[图片]` / `[文件] name` 占位；系统消息不更新摘要 |
+| 摘要 | 服务端/`conversation-types` **不截断数据**，渲染层单行 `truncate`（80 字，任何宽度不横向溢出）；`[图片]` / `[文件] name` 占位；系统消息不更新摘要 |
 | 群聊标识 | 头像位用成员图标（`Users`）+ 右下角成员数角标；单聊仍用引擎/agent 图标 |
-| 未读徽章 | 服务端 `unread`：单聊取 `GET /agent/inbox` 的 `unread`，群聊取 `GET /rooms?with=preview` 的 `unread`；`0` 不显示，`1–99` 显示数字，`>99` 显示 `99+`，`aria-label` 为「N 条未读」；切进会话即清零 |
+| 未读徽章 | 挂在会话头像右上角（与身份栏共用同一个 `AgentAvatar` + `UnreadBadge`）；服务端 `unread`：单聊取 `GET /agent/inbox` 的 `unread`，群聊取 `GET /rooms?with=preview` 的 `unread`；`0` 不显示，`1–99` 显示数字，`>99` 显示 `99+`，`aria-label` 为「N 条未读」；切进会话即清零 |
 | 滚动容器 | `ScrollArea` 的 viewport 内容层被 Radix 注入 `display: table`，会把行撑到 max-content——列表用 `[&_[data-radix-scroll-area-viewport]>div]:!block` 压回 `block`，`truncate` 才生效 |
 | 空态 | 「还没有会话。建一个群，把你的几个 agent 拉进来一起看盘。」 |
 | 加载态 | 每项一个 `Skeleton` 行，不用整页骨架 |
@@ -425,5 +425,5 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | P1 群管理与撤回 | ✅ 大部分随 P0 落地 | 撤回（2 分钟窗口、幂等、自己 / 自己名下 agent、群聊与单聊）、改名、加/移除成员、解散（软删）、移动端两级 |
 | P2 @ 选择器 / 附件 / 草稿 | ✅ | `@` 选择器（Popover + Command）、草稿（`localStorage`）、附件（两步式上传 `POST /rooms/{id}/attachments` + 发消息挂 `storage_key`，本地盘 `var/attachments/{room_id}/`，图片 blob 预览 / 文件卡片下载，MIME 白名单 + 10MB 上限） |
 | P2 单聊附件 | ✅ | `dm_attachment` 表 + `POST /chat/attachments` / `GET /chat/attachments/{id}`；`InputBar` 📎（前端预检 8 个 / 10MB / 白名单）、待发 chip、乐观气泡显示 `[附件] 文件名`、历史气泡渲染图片预览与文件卡片；跨 agent 取附件 404 |
-| P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读恒 0，游标待补）；搜索、置顶、虚拟化未做 |
+| P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读按 `chat_dm_read.last_read_id` 算，见 §2.4）；搜索、置顶、虚拟化未做 |
 | 移动端身份栏 | ⬜ 待做 | 目前 `<768` 隐藏身份栏，按规格应折进底部 Sheet |

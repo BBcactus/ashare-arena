@@ -1996,3 +1996,19 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 文档：`docs/chat-ui.md` 更新「会话列表」摘要口径（数据不截断、渲染层单行 truncate）、群聊成员数角标、未读徽章数据来源与 `aria-label`、ScrollArea 内容层 `display: table` 这条坑、长消息折叠规则；`frontmatter.updated` 改 2026-11-24。
 - 门禁（本 worktree）：`npm run typecheck`（`tsc -b`）通过；`npm run build` → ✓ built in 8.71s；`npm run lint` → 0 error / 11 warn（全是既有 `no-locale-time`，本片未新增）；`npm test` → 39 tests / 0 fail；`scripts/check_docs.py` → 0 error / 0 warning。
 - 剩余风险：①`SCROLL_VIEWPORT_CLASS` 依赖 Radix 的 `data-radix-scroll-area-viewport` 属性与「内容层是直接子 div」这两个实现细节，升级 Radix 大版本要重新跑一遍三档宽度（没有自动化守卫，`npm test` 只看纯函数）；②折叠阈值 320px 是固定像素，暗色/缩放/将来加大字号时「约 14 行」会漂，且 `ResizeObserver` 在首次渲染前有一帧未折叠（内容极长时可能闪一下）；③未读角标依赖服务端 10s 轮询，当前打开的会话靠本地清零，没有 `last_read_at` 推送，切回列表最多延迟 10s；④群聊成员数来自 `room.memberCount`（`agent_ids.length`），只包含 agent 成员不含 owner；⑤真实页面验证用 harness 复刻 `ChatPage` 的容器结构（`ChatPage` 需要登录与真库），未在盘中打开 5173 做端到端点击验证——留给合并后的回归。
+
+### ✅ 已落地：/chat 未读角标统一挂到头像 + 删掉会话列表多余的 @ 按钮（item 166，2026-11-24）
+
+- 为什么改（owner 2026-11-24）：「这里agent头像不显示角标。我之前的需求是在对话框里显示角标。」（指身份栏 agent 头像）「删除这个按钮」（指会话列表底部那个孤零零的 `@`）。
+- **「之前的角标需求」查证结论：是 DM 未读角标，不是在线/运行中**。证据是 `86c2ffc feat(chat): DM 未读角标——已读游标 + 打开会话推进`（2026-11-23）的提交正文：「群聊未读早已可用（`chat_room.owner_last_read_seq`），DM 侧却硬编码 `"unread": 0`，前端 `UnreadBadge` 永远不亮。补上 DM 这一半」，配套表 `chat_dm_read(principal_id, agent_id, last_read_id, updated_at)`；口径写在 `docs/chat-ui.md:196`（1–99 显示数字，>99 显示 99+，切进会话即清零）与 `docs/agent-wake-flow.md:257`（未读红点按 `chat_dm_read.last_read_id` 算）。→ 角标本体早就存在（`identity-rail.tsx` 里就有），owner 看不到的不是功能缺失，是**渲染**问题。
+- 根因（headless Chrome 实测，不是推测）：身份栏滚动容器 `flex min-h-0 flex-1 flex-col items-center overflow-y-auto` 在 `items-center` 下宽度收缩成按钮的 40px，而 `overflow-y:auto` 按 CSS 规则把 `overflow-x` 也算成 `auto`，于是 `-right-1 -top-1` 的角标被裁——量到容器 `width=40 / overflow-x=auto`，角标 `top=73` 对容器 `top=77`（**顶端裁 4px**）、`right=59.5` 对容器 `right=55.5`（**右沿裁 4px**），红块只剩大半个并贴着按钮边，观感就是「没显示」。
+- 改法（一处实现、两处共用）：
+  - 新增 `frontend/src/components/chat/unread-badge.tsx`：`UnreadBadge({count, className})`，>0 才渲染、>99 显示 `99+`，全项目唯一实现。
+  - 新增 `frontend/src/components/chat/agent-avatar.tsx`：`AgentAvatar({name, icon, online, unread, size})` = 头像 + 在线点 + 角标。角标挂在**头像外层的 `relative` 容器**上——不能放进 Radix `Avatar` root，它自身带 `overflow-hidden`，放里面同样会被裁；`size="md"`（36px）给身份栏、`"sm"`（32px）给会话列表。
+  - `frontend/src/components/chat/identity-rail.tsx:98` 滚动容器补 `w-full px-2 py-1.5`（撑满 + 给角标留出裁剪区之外的余量）；`:118` 原先内联的「首字头像 + 在线点 + 角标」三段 JSX 换成 `<AgentAvatar size="md" />`。
+  - `frontend/src/components/chat/conversation-list.tsx:53` 行头像换成 `<AgentAvatar unread />`，副标题行里原来那个未读徽章删掉（同一条会话不再出现两处红点）。
+  - `conversation-list.tsx` 底部 `@` 按钮连同 `div.mt-1.5.flex.px-1` 整块、以及随之不再使用的 `Tooltip/TooltipContent/TooltipTrigger/Badge` 导入一并删除。删前确认无外部依赖：`ConversationList` 的唯一调用点是 `frontend/src/pages/ChatPage.tsx:146`，`onCreateRoom` 仍被「建群」按钮使用；`UnreadBadge` 是文件内局部函数（已抽出）；`@` 的说明文案在 `frontend/src/components/chat/room-view.tsx:249`（群头成员徽章 tooltip）已有同一句，删掉列表底部这个不丢信息。
+- 文档：`docs/chat-ui.md` 会话列表「未读徽章」一行补「挂在会话头像右上角（与身份栏同一个 `AgentAvatar`）」；§六 P3 行把「DM 未读恒 0，游标待补」更正为「DM 未读按 `chat_dm_read.last_read_id` 算」（86c2ffc 之后该行已过时）。
+- 验证（worktree 内、真组件渲染）：临时入口 `.tmp/badge-harness/live`（mock 三条会话，vite 起在 5179，跑完已 `taskkill /F /T` 释放端口；`.tmp` 不入库）截图——身份栏两条会话头像右上角红色 `3` / `12`、会话列表三行头像右上角 `3` / `12` / `5` 全部完整显示；修前同结构 harness 的截图里角标顶端与右沿是被切平的。
+- 门禁（本 worktree）：`npx tsc -b` → 通过（无输出）；`npm run build` → ✓ built in 8.71s（chunk>500kB 为既有警告）；`npm run lint` → 0 error / 11 warn（全是既有 `no-locale-time`）；`npm test` → 35 tests / 0 fail；`scripts/check_docs.py` → 0 error / 0 warning。
+- 剩余风险：①没用真库真后端跑「agent 回一条 → 未读变 1 → 打开即清零」的端到端（本片只动渲染层，`unread` 仍来自 `/agent/inbox` 的 `items[].unread`，口径未变）；②`99+` 角标比头像宽，最窄的 `compact` 身份栏（56px）下约贴边 6px，建议真机瞄一眼；③会话列表「通讯录」Tab 仍不显示未读（原行为：名录不是收件箱），若 owner 要求统一再改。
