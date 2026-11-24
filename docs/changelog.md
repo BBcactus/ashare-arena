@@ -12,6 +12,19 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：成交量单位事故查根因 + 采集侧守卫 + 回补脚本（item 181，2026-11-24）
+
+- 为什么做：item 177 已在读侧用 `amount/close` 兜底归一（`volume_unit_fixed_bars`），但库里 `2026-11-20` 那 5572 行 `volume` 仍是「手」。兜底只能骗过读接口，事实行还是错的；而且**同一类错误还能再发生一次**——写入口没有任何校验。本片补根因、写侧守卫和一次性回补脚本（**脚本本片不执行**，等 owner 拍板）。
+- 根因：外部导入脚本 `scripts/import_from_longtou.py`（随 `867037a`「与外部研究项目切割」删除）。它自述「唯一的换算是百分数 ÷100」，`volume` 从上游逐字段原样搬运（上游是「手」）；`5026e69` 只给 `index/kline/auction` 三张表补了 `change_pct ÷100`，**没补 volume**。时间线对得上：`2026-11-20` 全市场 5572 行的 `ingested_at` 全是 `2026-11-22 17:33:50Z`（周一凌晨手工批量），同一分钟 `task_run` 只有 pulse/plan-expire，没有 kline 任务——不是定时采集写的。
+- 波及面（真库只读核对）：`kline_daily` **只有 2026-11-20** 这一天整批按手（5572/5572 行 ratio ≈ 0.010，其余交易日中位 1.000）。`minute_bar` 不存在；`index_kline` 同期无异常。**额外发现**：`auction_daily` 的 `2026-11-20`（5523 行）与 `2026-11-24`（5560 行）也按手入库，其中 11-24 是 `auction-snapshot` 正常竞价采集写的——`auction_source.parse_auction_row` 对东财 `f5` 漏了 ×100，是**活的 bug**，不只是历史导入。
+- 写侧守卫（不动 item 177 的读侧兜底）：新增 `marketdata/domain/volume_unit.py`——`volume_to_amount_ratio` / `is_volume_unit_suspect` 判据 `volume/(amount/close) ∈ [0.02, 20]`（真库 1996 年后合法区间 0.89~2.85，股转系统两票恒 10.0，手/股是 0.01，取 20 倍留足噪音余量；amount/close 缺失时不参与判断，缺数据不当成可疑）。`SyncRepository.upsert_kline_daily` 在最后一关丢弃可疑行并 warning；`CollectDailyKline`（快照与逐只两条路）与 `CollectAuction` 把数量写进 `gap`（`volume_unit_suspect:N/M 根 …`）。**不自动 ×100**：单位错了是数据不知道对错，猜着改等于把错误洗成事实，宁可整根不写等重采。
+- 竞价适配器修好：`auction_source.parse_auction_row` 补 `f5 × 100`，`auction_volume` 与 `kline_daily.volume` 同为「股」；`CollectAuction` 遇到量级不对的 tick 把 `auction_volume` 置 NULL（价格/金额照留）并报 gap。
+- 回补脚本：`backend/scripts/fix_volume_unit.py`，默认 dry-run（打印按交易日的行数 + 样例 + 「需人工」组），`--apply` 才写，写前导 JSON 备份到 `backend/backups/`；用乘法比较（`volume × close` vs `amount × 阈值`）而不是除法——PG 里 `amount/close` 会按 typmod 收精度，实测直接 `numeric field overflow`。整库盘点：候选 5704 行，整百倍 5701 行 / 8 个交易日（2026-11-20 5572 + 1995-11-17 122 + 1991~1995 散户行 7），另 3 行（1994 年，ratio 0.001）不是漏乘 100，脚本不动、打出来交人工；修完 ratio ≈ 1，复跑待改 0 行（幂等）。
+- 文档：`docs/data-model.md` 的 `kline_daily` 段写清「全库存股」的单位契约、判据、事故时间线与读侧兜底/写侧守卫的分工；`auction_daily` 段补单位与「这两天历史行尚未回补」（缺口记进 roadmap）。
+- 测试：新增 `tests/test_volume_unit_guard.py`（12 条：判据正反例与边界、缺值不判、gap 文案、逐只/快照两条路的拒写与 gap、竞价置 NULL、仓储全可疑时一条 SQL 都不发、`plan_fix` 只挑整百倍且幂等）；`tests/test_collect_auction.py` 的 `f5=1200 → 120000` 断言随契约更新（fixture 的 `amount/price` 本来就是 12 万股，不是放宽断言）。
+- 门禁：见本片报告（pytest / ruff / check_docs 末行原文）。
+
+
 ### ✅ 已落地：比赛页看得到「本场提示词」与逐人下发状态（item 173，2026-11-24）
 
 - 为什么做：item 160 已把开赛通知做成逐人事件（`contest.announced`，`dedupe_key=contest:{id}:announce:{agent}`）并绑定了提示词快照（`contest.prompt_version` / `prompt_text`），但**只有 agent 能读到**——管理员/用户打开一场比赛，看不到「这场给 agent 的赛制说明是什么」也看不到「谁收到了、谁没收到」。这一片只补**人能看到**：读侧聚合，不动 160 的通知与幂等。

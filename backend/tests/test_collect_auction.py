@@ -30,7 +30,7 @@ def _tick(code: str = "600000", *, price: str = "11.00") -> AuctionTick:
         auction_price=Decimal(price),
         prev_close=Decimal("10.00"),
         change_pct=Decimal("0.10"),
-        auction_volume=1000,
+        auction_volume=100000,  # 股：与 amount/price = 1,100,000/11 一致（item 181 单位守卫）
         auction_amount=Decimal(1100000),
         limit_up=Decimal("11.00"),
         is_limit=True,
@@ -107,7 +107,7 @@ def test_parse_auction_row_converts_percent_and_limit():
     assert tick.auction_price == Decimal("11.00")
     assert tick.prev_close == Decimal("10.00")
     assert tick.change_pct == Decimal("0.1000")  # /100 转比例
-    assert tick.auction_volume == 1200
+    assert tick.auction_volume == 120000  # f5 是手，库里存股（×100，item 181）
     assert tick.auction_amount == Decimal(1320000)
     assert tick.limit_up == Decimal("11.00")  # 主板 10%
     assert tick.is_limit is True

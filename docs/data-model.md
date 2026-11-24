@@ -68,6 +68,32 @@ PK(code, trade_date)                 -- 时序大表用自然复合主键，见 
 > 所以主列存不复权原价，前复权只作为派生列给回测/长周期指标用；退化行 `adj_*` 落 NULL。
 > 回测取价规则：有 `adj_close` 用 `adj_close`，为 NULL 时该段必须显式降级（写 gap），不许静默拼接。
 
+> **成交量单位契约（item 181，2026-11-20 事故）**
+> `volume` 全库统一**存「股」**：东财 `f5` 给的是「手」（1 手 = 100 股），所有适配器入库前
+> `×100`（`daily_snapshot_source.py`、`eastmoney.parse_daily_bar`、`auction_source.py` 均如此）。
+> 判「单位对不对」的口径：A 股 `amount = Σ(价 × 量)`，所以 `volume ≈ amount / close`
+> （差额来自当日均价 vs 收盘价）。真库按年核对（18.37 百万行）：**1996 年后合法行落在 0.89 ~ 2.85**，
+> 股转系统两票（`810011`/`810014`，价恒 100）恒 10.0，手/股混用则是 0.01。
+>
+> *事故*：`2026-11-20` 全市场 **5572 行**的 `volume` 按「手」入库（ratio 全 0.010），
+> `ingested_at` 同一刻 `2026-11-22 17:33:50Z`（周一凌晨手工批量写）。根因是外部数据导入脚本
+> `scripts/import_from_longtou.py`（随 `867037a`「与外部研究项目切割」删除）——它自述
+> 「唯一的换算是百分数 ÷100」，`volume` 原样搬运；同一提交链 `5026e69` 补了
+> `index/kline/auction` 三表的 `change_pct ÷100`，**漏了 volume**。同脚本还把
+> `2026-11-20` 与 `2026-11-24` 的 `auction_daily.auction_volume` 按手写入。
+>
+> *现状*：
+> - 读侧兜底（item 177）：`analysis/domain/patterns.py:normalize_volume` 用 `amount/close`
+>   归一，并在响应 `volume_unit_fixed_bars` 暴露被修正根数——**历史库没修之前不要撤掉**。
+> - 写侧守卫（item 181）：`domain/volume_unit.py` 判据 `[0.02, 20]`（差 20 倍以上才怀疑单位，
+>   留足北交所/股转系统的噪音余量），`upsert_kline_daily` 丢弃可疑行并 warning，
+>   `CollectDailyKline` / `CollectAuction` 把丢掉的根数写进 `gap`（`volume_unit_suspect:…`）。
+>   **不自动 ×100**：单位错了不是缺一点点，猜着改等于把错误洗成事实。
+> - 数据修复：`backend/scripts/fix_volume_unit.py`（默认 dry-run，`--apply` 才写，写前导备份
+>   `backend/backups/kline_volume_unit_<stamp>.json`）。整库盘点：候选 5704 行，其中整百倍
+>   5701 行 / 8 个交易日（5572 行集中在 2026-11-20，另 122 行 1995-11-17 与 7 行 1991–1995 散户行），
+>   另 3 行（1994 年，ratio 0.001）不是漏乘 100，脚本**不自动改**、打出来交人工。
+
 ### index_kline（指数日线，与个股分表，000001 撞号）
 ```
 code            text        -- 指数代码
@@ -244,11 +270,18 @@ ingested_at     timestamptz
 code            text
 trade_date      date
 auction_price   Decimal(10,3)
-auction_volume  int
+auction_volume  int           -- 股（东财 f5 是手，入库前 ×100）
 auction_amount  Decimal(18,2)
 match_ratio     Decimal(7,4)  -- 竞价额/昨日成交额
 UNIQUE(code, trade_date)
 ```
+
+> **单位（item 181）**：`auction_volume` 与 `kline_daily.volume` 同为「股」。
+> 2026-11 之前 `auction_source.parse_auction_row` 漏了 ×100（`f5` 是手），
+> `2026-11-20` 与 `2026-11-24` 两天的竞价量因此按手入库（ratio 0.010，其余交易日 1.000）；
+> 现已修好适配器，`CollectAuction` 遇到量级不对的 tick 会把 `auction_volume` 置 NULL
+> 并报 `volume_unit_suspect` gap（价格/金额仍保留）。**这两天历史行尚未回补**——
+> 修复脚本本片只覆盖 `kline_daily`，`auction_daily` 单位修正见 `docs/roadmap.md` 缺口表。
 
 ### index_meta（指数元数据）
 ```
