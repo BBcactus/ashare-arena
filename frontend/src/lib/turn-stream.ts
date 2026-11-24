@@ -4,26 +4,16 @@
  * 为什么不用 EventSource：接口要带 `Authorization: Bearer`，原生 EventSource
  * 不能自定义请求头。这里用 fetch + ReadableStream 手解 SSE，断线用
  * `after_sequence`（Last-Event-ID）续传。
+ *
+ * 只负责「连接 + 拆帧」；状态怎么变在 `turn-events.ts`（纯归约，可单测）。
  */
 import { API_PREFIX, authHeaders } from "@/lib/api";
+import type {
+  TurnEventKind,
+  TurnStreamEvent,
+} from "@/lib/turn-events";
 
-export type TurnEventKind =
-  | "reset"
-  | "delta"
-  | "progress"
-  /** 结构化消息块：`payload.block`（thinking 是累计全文快照，trade/quote 是卡片） */
-  | "block"
-  | "done"
-  | "error"
-  /** 用户请求中断（服务端写）：UI 立刻变「正在中断」，等 listener 落 error 终态 */
-  | "cancel"
-  | "end";
-
-export interface TurnStreamEvent {
-  kind: TurnEventKind;
-  sequence: number | null;
-  payload: Record<string, unknown>;
-}
+export type { TurnEventKind, TurnStreamEvent } from "@/lib/turn-events";
 
 export interface StreamTurnOptions {
   signal?: AbortSignal;
@@ -37,6 +27,7 @@ export interface StreamTurnOptions {
 function parseChunk(chunk: string): TurnStreamEvent | null {
   let kind: TurnEventKind | null = null;
   let sequence: number | null = null;
+  let sourceEventId: string | null = null;
   const data: string[] = [];
 
   for (const rawLine of chunk.split("\n")) {
@@ -67,11 +58,14 @@ function parseChunk(chunk: string): TurnStreamEvent | null {
       if (sequence === null && typeof body.sequence === "number") {
         sequence = body.sequence;
       }
+      if (typeof body.source_event_id === "string" && body.source_event_id) {
+        sourceEventId = body.source_event_id;
+      }
     } catch {
       payload = {};
     }
   }
-  return { kind, sequence, payload };
+  return { kind, sequence, sourceEventId, payload };
 }
 
 /** 消费一整条 turn 流，直到收到 `end` 或连接断开。 */
