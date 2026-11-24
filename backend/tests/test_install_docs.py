@@ -232,6 +232,58 @@ def test_index_doc_also_covers_multi_agent() -> None:
     assert "arena-agent-3" in text and "arena-agent-4" in text
 
 
+# -- ACP 接入（agent 自己装、自己判断、装不上降级 cli） ---------------------------------
+
+
+def test_acp_section_is_in_step_four() -> None:
+    text = render_install_md(BASE, "claude")
+
+    assert "### 4.1 传输：先装 ACP adapter" in text
+    assert "### 4.2 确认真的走了 ACP" in text
+    # 必须排在「装 listener」之后、第 5 步之前
+    assert text.index("## 4. 装 listener") < text.index("### 4.1 传输") < text.index("## 5. 与 owner")
+
+
+def test_acp_section_pins_packages_and_selfcheck() -> None:
+    claude = render_install_md(BASE, "claude")
+    codex = render_install_md(BASE, "codex")
+
+    assert "npm i -g @agentclientprotocol/claude-agent-acp@0.110.1" in claude
+    assert "claude-agent-acp --version" in claude
+    assert "npm i -g @agentclientprotocol/codex-acp@2.11.0" in codex
+    assert "codex-acp --version" in codex
+    # 示例体检行要跟该引擎的 adapter 版本一致，别把 claude 的版本号抄给 codex
+    assert "2.11.0" in codex.split("### 4.2")[1]
+    assert "0.110.1" in claude.split("### 4.2")[1]
+
+
+def test_acp_section_says_fallback_to_cli() -> None:
+    text = render_install_md(BASE, "claude")
+
+    assert "降级 cli 继续跑，不影响交易" in text
+    assert "turn 上标明降级原因" in text
+    # 装不上不该让 agent 卡在这一步
+    assert "先把 listener 跑起来才是接入目标" in text
+    # 明确非全局装法，避免 agent 在 owner 机器上直接动 node_modules
+    assert "npm install --prefix ~/.arena-runs/acp" in text
+
+
+def test_acp_section_documents_transport_switch() -> None:
+    text = render_install_md(BASE, "codex")
+
+    assert "ARENA_AGENT_TRANSPORT" in text and "auto" in text
+    assert "ARENA_ACP_CODEX" in text
+    assert "由你（接入方）负责" in text  # 版本与升级归接入方
+
+
+def test_engines_without_adapter_go_straight_to_cli() -> None:
+    for engine in ("qwen", "dsh", "opencode"):
+        text = render_install_md(BASE, engine)  # type: ignore[arg-type]
+        assert "### 4.1 传输：直接走 cli" in text
+        assert "没有 ACP adapter" in text
+        assert "npm i -g @agentclientprotocol" not in text
+
+
 # -- 路由 -------------------------------------------------------------------------
 
 

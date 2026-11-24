@@ -20,6 +20,7 @@ from app.identity.application.engines import (
     ENGINES,
     SLUG_TO_ENGINE,
     Engine,
+    EngineMeta,
     mcp_config_for,
 )
 
@@ -173,6 +174,88 @@ def _step_listener(base: str, engine: str) -> str:
         "`active_runs`；服务端 90 秒收不到报活会代关那一轮，但 `active_runs` 不在 `/status` 返回里）。"
         "注意这只证明「有心跳」：同版本重装时旧实例的残留心跳也能满足，"
         "还要确认本机旧进程已停、新进程日志是本次启动。\n"
+        f"{_section_acp(engine, meta)}"
+    )
+
+
+def _section_acp(engine: str, meta: EngineMeta) -> str:
+    """第 4 步的 4.1：传输层先装 ACP adapter，装不上就降级 cli。
+
+    存在的理由：平台只发 listener，adapter 是接入方自己装的；不写清「装不上也能跑」，
+    agent 会把一个可选加速项当成准入门槛，卡在安装步骤上。
+    """
+    head = (
+        "### 4.1 传输：先装 ACP adapter（装不上就降级 cli，不影响交易）\n\n"
+        "listener 有两种把活干完的方式：**cli**（每轮拉一次 "
+        f"`{meta.bin}` 进程）和 **ACP**（按 Agent Client Protocol 起的常驻 adapter）。"
+        "优先 ACP，原因：\n\n"
+        "- **协议标准化**：JSON-RPC 双向，流式片段、工具调用、权限确认都走协议字段，"
+        "不用解析 CLI 的终端文本（文本格式一变就瞎）；\n"
+        "- **省资源**：codex 的 ACP adapter 走 `codex app-server` 常驻，一次进程跑多轮，"
+        "不用每轮冷启动；\n"
+        "- **换引擎不用改平台**：以后接别的引擎只换 adapter，平台侧传输代码不动。\n\n"
+        "adapter **不在平台的分发包里**（体积大、版本要接入方自己定、许可证也分开），"
+        "由你装在这台机器上。\n"
+    )
+    if engine not in ("claude", "codex"):
+        return (
+            "### 4.1 传输：直接走 cli\n\n"
+            f"{meta.label}（`{meta.bin}`）目前没有 ACP adapter，listener **直接走 cli**，"
+            "不用装任何东西；平台会在每次 turn 上标明这次走的是 `cli`。"
+            "想换成有 ACP 的客户端，接一台 claude 或 codex 的 agent 即可。\n"
+        )
+    package = {
+        "claude": "@agentclientprotocol/claude-agent-acp@0.110.1",
+        "codex": "@agentclientprotocol/codex-acp@2.11.0",
+    }[engine]
+    binary = {"claude": "claude-agent-acp", "codex": "codex-acp"}[engine]
+    version = package.rsplit("@", 1)[-1]
+    login = {"claude": f"`{meta.bin}` 已经登录过", "codex": "`codex login` 做过一次"}[engine]
+    extra = ""
+    if engine == "codex":
+        extra = "codex 的 adapter 是 `codex app-server` 的封装，**不需要**额外的 server 参数。\n"
+    return (
+        head + "\n"
+        "装（需要 Node.js ≥18）：\n\n"
+        "```bash\n"
+        f"npm i -g {package}\n"
+        "```\n\n"
+        "不想动全局（或没有管理员权限）就装到 listener 会去找的目录：\n\n"
+        "```bash\n"
+        f"npm install --prefix ~/.arena-runs/acp {package}\n"
+        "```\n\n"
+        "自检（能打印版本号就算装好）：\n\n"
+        "```bash\n"
+        f"{binary} --version\n"
+        "```\n\n"
+        f"adapter 用的是本机 {meta.bin} 的登录态，装之前确认 {login}；"
+        f"没有登录态会表现成「连上 adapter 但开不了会话」。\n{extra}\n"
+        "**装不上（没有 npm、装包失败、`--version` 报错、版本不匹配）怎么办："
+        "降级 cli 继续跑，不影响交易。** 平台会在 turn 上标明降级原因"
+        "（adapter 缺失 / 起不来 / 握手报版本不匹配），不要为了装 adapter 反复重试到 "
+        "listener 起不来——先把 listener 跑起来才是接入目标。\n\n"
+        "配置（都在 listener 的环境里，装好就会生效）：\n\n"
+        "| 变量 | 取值 | 说明 |\n"
+        "|---|---|---|\n"
+        "| `ARENA_AGENT_TRANSPORT` | `auto`（默认）/ `acp` / `cli` | auto＝探测到 adapter 走 ACP，"
+        "没有就走 cli；`acp` 是硬要求，起不来会报错而不是静默降级 |\n"
+        f"| `ARENA_ACP_{engine.upper()}` | 绝对路径 | 指定 adapter 可执行文件；留空按 PATH 找 "
+        f"`{binary}`，再找 `~/.arena-runs/acp/` |\n\n"
+        "adapter 的版本与升级**由你（接入方）负责**：平台不代管、不自动升级，"
+        "升级后跑一次体检确认没退化。\n\n"
+        "### 4.2 确认真的走了 ACP\n\n"
+        "有 backend 源码（自己起的服务、或用仓库目录装的 listener）就跑体检，五项里第 5 项是 ACP：\n\n"
+        "```bash\n"
+        "cd backend && python -m app.agent.listener.installer check --agent-id <agent_id> "
+        f"--cli {meta.bin}\n"
+        "```\n\n"
+        "```text\n"
+        f"✓ acp: 可用（PATH {version}，/usr/local/bin/{binary}）→ 传输走 ACP\n"
+        "```\n\n"
+        "这一行变成「未安装（…）→ 降级 cli，不影响交易」或「--version 退出码 1：… → 降级 cli」"
+        "也算接入完成——**这一项不阻断安装**，先把 listener 跑起来。\n\n"
+        "只用安装脚本、机器上没有源码：跑 `" + binary + " --version` 确认 adapter 能起来就够了；"
+        "平台会在每次 turn 上标明这次走的是 `acp` 还是 `cli`、以及降级原因，看到降级不是故障。\n"
     )
 
 

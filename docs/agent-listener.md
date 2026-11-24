@@ -326,7 +326,7 @@ payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`）
 ### 13.1 四种用法
 
 ```bash
-# 体检：平台 / 凭据 / CLI / 后端目录，四项全绿才允许安装
+# 体检：平台 / 凭据 / CLI / 后端目录 + ACP adapter（第五项不阻断安装，见 13.2）
 python -m app.agent.listener.installer check --cli claude --api-key zt_xxx --agent-id 3
 
 # 安装（--agent-id 强烈建议显式给；key 默认取 ARENA_API_KEY_AGENT_3，见 13.3）
@@ -337,11 +337,21 @@ python -m app.agent.listener.installer status --agent-id 3      # 回读 install
 python -m app.agent.listener.installer uninstall --agent-id 3
 ```
 
-`--json` 输出机器可读结果（`{ok,message,checks[],task_registered,started,reaped_processes}`），
-供前端「接入 agent 向导」调用。`message` 里必须带**真实失败原因**（哪条判据不成立、命令 stderr 原文、
-日志末行），不允许只给一句「未连上」。
+传输相关的开关（默认 `auto`：探测到 adapter 走 ACP，没有就降级 cli 并打印原因，见 13.8）：
 
-### 13.2 自检四项（任一项失败即不安装）
+| 参数 | 作用 |
+|---|---|
+| `--with-acp` | 硬要求 ACP：adapter 不可用就**不安装**（宁可失败也不假装 ACP 生效） |
+| `--no-acp` | 不探测 adapter，直接走 cli |
+| `--install-acp` | 先 `npm install --prefix <--acp-prefix> <adapter 包>`，失败只记录、继续装 |
+| `--acp-command <path>` | 指定 adapter 可执行文件，写进启动脚本的 `ARENA_ACP_CLAUDE` / `ARENA_ACP_CODEX` |
+| `--acp-prefix <dir>` | adapter 安装/探测目录，默认 `~/.arena-runs/acp/`；**从不写全局 node_modules** |
+
+`--json` 输出机器可读结果（`{ok,message,checks[],task_registered,started,reaped_processes,transport,transport_note}`），
+供前端「接入 agent 向导」调用。`message` 里必须带**真实失败原因**（哪条判据不成立、命令 stderr 原文、
+日志末行），不允许只给一句「未连上」。`transport_note` 是一行总结：这次走 `acp` 还是降级 `cli`、为什么。
+
+### 13.2 自检五项（前四项任一失败即不安装；第五项只降级）
 
 | 检查 | 内容 | 失败含义 |
 |---|---|---|
@@ -349,6 +359,7 @@ python -m app.agent.listener.installer uninstall --agent-id 3
 | `credentials` | `GET /api/v1/agent/me` | apikey 无效/过期；`--agent-id` 与 key 绑定的 agent 不一致 |
 | `cli` | `shutil.which(preset.command[0])` | 引擎 CLI 没装或不在 PATH（`echo` 预设自带，用于自测） |
 | `backend` | 后端目录存在 | 安装到别的机器/路径时 `--backend` 指错 |
+| `acp` | 探测 adapter（`backend/app/agent/listener/acp_probe.py`） | 三态：可用（含版本）/ 未安装 / 装但起不来（含原因）。**`blocking=false`**：缺了只降级 cli，不拦安装；`--with-acp` 时才是硬要求 |
 
 ### 13.3 凭据落盘，按 agent 隔离
 
@@ -466,6 +477,82 @@ agent**。旧版抢到唤醒后按老代码收尾（压根没有 usage 字段）
 | 同一条唤醒每 3–5 分钟又跑一次、`run_record` 一个 session 攒出好几条 `timeout`（item 168） | **认领即开 run**：服务端 `/wakes/claim` 一认领就开始算存活，而本机是串行执行——一次认领多条会让排队中的 run 在没有任何心跳的情况下被 90 秒宽限收掉。另一头 `wake.done` 若关的是「最早那条」旧 run，正在跑的那条永远关不掉 | listener 固定 `limit=1`（`_drain` 逐条认领到空），心跳只报当前 `_active_runs`；服务端 `get_run_by_session` 认「当前 running 那条」 |
 | 用户只点了一次中断，`/chat` 却回放多条「已中断（用户取消）」 | 同一个 batch 被多个 `run_id` 重跑，每条 error 的 `source_event_id` 不同 | 重投时先查 `finished` 跳过（见 §11.1）；已产生的历史事件不清理 |
 
+### 13.8 ACP adapter 与传输降级（接入方自己装）
+
+listener 把一轮活干完有两条路：**cli**（每轮拉一次引擎进程）和 **ACP**（按
+[Agent Client Protocol](https://agentclientprotocol.com) 起的常驻 adapter）。默认 `transport: auto`：
+探测到 adapter 走 ACP，没有就降级 cli，并在 turn 上标明原因。
+
+**为什么走 ACP**：协议标准化（JSON-RPC 双向，流式片段 / 工具调用 / 权限确认都是协议字段，
+不用解析终端文本）；codex 的 adapter 走 `codex app-server` 常驻，一次进程跑多轮，省冷启动；
+以后接别的引擎只换 adapter，平台侧传输代码不动。
+
+**为什么不在平台侧打包**：adapter 体积几十到两百多 MB、版本要接入方跟着自己的 CLI 走、
+许可证也不是我们的；而且不装也能跑（cli）。
+
+| 引擎 | adapter 包 | 可执行文件 | 指定路径的变量 |
+|---|---|---|---|
+| claude | `@agentclientprotocol/claude-agent-acp@0.110.1` | `claude-agent-acp` | `ARENA_ACP_CLAUDE` |
+| codex | `@agentclientprotocol/codex-acp@2.11.0` | `codex-acp` | `ARENA_ACP_CODEX` |
+
+装法（二选一，前者全局、后者只装到 listener 会找的目录——安装器 `--install-acp` 用的就是后者）：
+
+```bash
+npm i -g @agentclientprotocol/claude-agent-acp@0.110.1
+npm install --prefix ~/.arena-runs/acp @agentclientprotocol/claude-agent-acp@0.110.1
+claude-agent-acp --version   # 能打印版本号就算装好
+```
+
+探测顺序（`backend/app/agent/listener/acp_probe.py`，固定不变）：显式 `--acp-command` →
+`ARENA_ACP_<ENGINE>` → PATH → `~/.arena-runs/acp/`。显式给了路径但文件不存在时**不再往下找**，
+直接报「配置的路径不存在」——猜错的路径比没配更坑。
+
+状态与处置：
+
+| 体检 `acp` 结果 | 运行时行为 | 该怎么办 |
+|---|---|---|
+| 可用（含版本） | 走 ACP | 无 |
+| 未安装 | 降级 cli，turn 上标原因 | 想用 ACP 就装 adapter；不装也能交易 |
+| 装但起不来（`--version` / `--help` 都失败、超时） | 降级 cli | 修 adapter（重装、查依赖、查登录态），别反复重试到 listener 起不来 |
+| 版本不匹配（握手期） | 报错，不静默降级 | 升级 adapter 到与 CLI 匹配的版本 |
+| `--no-acp` | 强制 cli | 无 |
+| `--with-acp` 且不可用 | **不安装** | 装好 adapter 再装，或去掉 `--with-acp` |
+
+**这一项不阻断安装**：`check` 里 `acp` 的 `blocking=false`，安装照做，收尾打印
+`传输：走 ACP（…）` 或 `传输：降级 cli（未安装 ACP adapter：…）`。
+`--with-acp` 是唯一的例外——显式要 ACP 就该失败，否则用户以为 ACP 生效了。
+adapter 的版本与升级由接入方自负，平台不代管也不自动升级。
+
+**谁是谁**：ACP 把宿主叫 client。这里 client＝listener 进程（起 adapter 子进程、发
+`session/prompt`、收 `session/update`、答权限请求）；agent＝接入方装的 adapter；
+真正干活的是本机 `claude` / `codex` CLI（登录态、模型配置都在这一层）。
+`session/update` → turn 事件的映射（前端 `frontend/src/lib/turn-events.ts` 消费的就是这些 `kind`）：
+
+| ACP 通知 | 平台 `kind` | 前端表现 |
+|---|---|---|
+| agent message chunk | `text`（旧 `delta`） | 正文追加 |
+| agent thought chunk | `thinking`（`mode=delta` / `snapshot`） | 折叠一行「思考中…」，点开看全文 |
+| `tool_call` | `tool_call` | 建卡：工具名 + 参数摘要 |
+| `tool_call_update`（结果） | `tool_result` | 回填同一张卡（按 `call_id` 配对），未到显示「运行中」 |
+| `usage_update` | `usage` | 小字：输入/输出 token |
+| 轮结束 | `done` / `error` | 终态；`error` 带 `code` / `retryable` |
+
+认不出的 `kind` 前端折成一行原始摘要可展开（协议演进时的兜底，不靠「一定认识」）。
+
+**权限**：默认拒绝、显式放行——策略表里查不到的一律禁用，运行期**不阻塞等人工**
+（竞技场里没人在旁边守着，策略在配置时定好，与 `docs/risk-control.md` 的闸门思路一致）。
+
+**排障顺序**（先在本机 CLI 跑通，再回来接平台；CLI 跑不通 adapter 一定跑不通）：
+
+| 现象 | 先查什么 | 处置 |
+|---|---|---|
+| `ENOENT` / `not found` | `where claude-agent-acp`、`where codex-acp` | 重装；或把 `ARENA_ACP_*` 配成绝对路径 |
+| `WinError 193`（不是有效的 Win32 应用程序） | 找到的是 `node_modules/.bin/<name>`（无扩展名的 POSIX shim） | 用旁边的 `<name>.cmd`；本仓探测已自动换过去，手工配 `ARENA_ACP_*` 时要写 `.cmd` |
+| 握手失败 / `session/new` 后没有 `session/update` | adapter 版本与本机 CLI 版本 | 按 adapter 声明的兼容范围对齐；跨 minor 升级先看 CHANGELOG |
+| 能握手能开会话，第一轮就报认证错误 | 本机 `claude` / `codex` 是否登录 | 跑一次交互确认登录态 |
+| 工具卡「运行中」 | listener 日志里有没有对应 `session/update` | 没有＝adapter 没发，回到版本排查 |
+| 整轮没输出 | listener 的「CLI 无输出超时」兜底 | 会落 `error`（`timed_out=true`），不是 ACP 特有 |
+
 ## 14. 从服务器安装（用户视角，无需仓库）
 
 用户机器上没有本仓库。§13 的 `python -m app.agent.listener.installer` 只服务于**开发者本地**，
@@ -512,6 +599,12 @@ Python → 下载运行包到 `~/.arena/listener/agent-<id>/pkg/<version>/` → 
 （`--api-key-file`，key 不落命令行）→ 注册开机自启（Windows 计划任务 `ArenaAgentListener-<id>` /
 Linux systemd user unit `arena-listener-<id>.service`）→ **轮询 `/api/v1/listener/status` 直到
 `online:true` 且 `agent_id` 匹配**，60 秒连不上就停任务、卸注册并报错。
+
+运行的传输**不由脚本决定**：分发包里不带 ACP adapter，装了 adapter 且 listener 探测到就走 ACP，
+没装/起不来就走 cli，两者都能正常接入（细节与装法见 §13.8；接入文档 `install.md` 第 4.1 节有面向
+agent 的操作步骤）。要强制某一边，在 `install.json` 或 `run.cmd`/`run.sh` 的环境里设
+`ARENA_AGENT_TRANSPORT=acp|cli` 后再重启 listener（`-Action update` 会重写 `run.cmd`/`run.sh`，
+所以改那里会被覆盖：用系统环境变量，或改完再 update 一次确认脚本里没有残留旧值）。
 
 运维命令（脚本自带 `-Action` / `--action`；首次安装不带 action。`-AgentId` / `--agent-id` 建议每次都给）：
 
