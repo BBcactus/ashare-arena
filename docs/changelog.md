@@ -12,6 +12,15 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：清理不可复现的回测成绩陈述 + 订正文档里的过期计数（item 182，2026-11-24）
+
+- 为什么做：README/文档里流传过「打板确认回测 366 笔、胜率 55.7%、累计 +118%、盈亏比 1.98」这组成绩，但仓库里既没有产生它的代码，`git log -S` 也追不到来源。这类数字一旦被当成事实，后面所有「策略能不能赚钱」的判断都建在沙子上。
+- 出现位置（全仓 grep + 全历史 `git log -S`）：只有两处——`docs/backtest-baseline.md`（反例表）与 `docs/changelog.md` 的 item 178 条目。**README.md 与 docs/roadmap.md 当前及历史提交里都没有这组数字**；item 178 条目里「README/roadmap 里…」的表述无法由 git 佐证，但 changelog 是 append-only，旧条目保留原样，以本条为准。
+- 处理：`docs/backtest-baseline.md` 的反例行改写为事实陈述——补齐四个数字（366 / 55.7% / +118% / 1.98），明确写「来自项目前身的一次观测，本仓库无实现、不可复现」，并指向可跑的替代基线 `backend/scripts/backtest_baseline.py`。没有删任何仍能复现的事实。
+- 顺带的过期计数（明确错误才改）：MCP 工具数 README 三处（32/32/63）与 `CLAUDE.md` 一处（40）统一为 **79**（`mcp_server.py` 注册数、`test_mcp_tools_inventory.py` 的 `EXPECTED_TOOL_COUNT`、`docs/mcp-tools.md` §八 三方一致）；README 的「578 / 551 个后端测试」「35 个迁移」「用户端 17 页 + 管理后台 6 页」改为**不带数字**的表述（测试与迁移数随库和环境漂移，页面数已与 `pages/` 实际不符），只留可验证入口。
+- 留待 owner 定的口径（本次未改）：README「日线 1837 万根」「240+ 端点」「规范文档 40 份」；`docs/tool-descriptions.md` 的「40 个工具」（该文是历史诊断，单改数字会谎报 description 覆盖率）；`docs/verification-2026-11-23.md`「63 个」、`docs/merge-audit-2026-11-24.md`「78 个工具」等 dated 审计快照。
+- 门禁：`scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
+
 ### ✅ 已落地：成交量单位事故查根因 + 采集侧守卫 + 回补脚本（item 181，2026-11-24）
 
 - 为什么做：item 177 已在读侧用 `amount/close` 兜底归一（`volume_unit_fixed_bars`），但库里 `2026-11-20` 那 5572 行 `volume` 仍是「手」。兜底只能骗过读接口，事实行还是错的；而且**同一类错误还能再发生一次**——写入口没有任何校验。本片补根因、写侧守卫和一次性回补脚本（**脚本本片不执行**，等 owner 拍板）。

@@ -23,7 +23,7 @@ code_anchor: [backend/app/strategy/domain/backtest.py, backend/app/strategy/appl
 | 交易日历 | `app/shared/infra/calendar.py` `TradingCalendar` | **直接复用**（`from_dates` / `shift` / `latest_on_or_before`） |
 | 涨停价 / 费用 / ST 判定 | `app/shared/kernel/trading_rules.py` | **直接复用**（`limit_prices` / `calc_fee` / `is_st`），不另写一套 |
 | 复权与除权 | `kline_daily` 的 `adj_*` / `hfq_*` 派生列 | **不可用**：`adj_close` 全窗口约 46% 为 NULL，`hfq_close` 在 2026-11-23/24 两天全 NULL。回测只用不复权原价（见「已知偏差」） |
-| 打板回测「366 笔 / 胜率 55.7%」 | 仓库内**找不到** | 全仓 grep 不到 55.7 / 366，`git log -S` 也没有。该数字是历史口头结论，**没有可复现的实现**，不能当基线 |
+| 打板回测「366 笔 / 胜率 55.7% / 累计 +118% / 盈亏比 1.98」 | 仓库内**找不到** | 全仓 grep 不到 366 / 55.7 / +118% / 1.98，`git log -S` 也没有；该组数字来自**项目前身的一次观测**，本仓库无实现、不可复现，不能当基线。要可复现的数字，跑本文基线：`backend/scripts/backtest_baseline.py`（口径见 §一，实测结果见 §四·结果，运行方式见 §六） |
 
 结论：**没有可复用的回测代码，只有规范**。所以本次是从零实现「快照回放 + 策略接口 + 一条基线」，
 但把涨停价、费用、日历、连板这些已经正确的口径**全部**接到 `shared/kernel`，不复制第二份。
