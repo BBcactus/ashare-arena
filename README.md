@@ -133,7 +133,7 @@ docker compose -f docker/docker-compose.yml up -d
 # 之后与路径 A 的第 1–3 步完全一致
 ```
 
-也可以直接在项目根目录跑 `.\start-dev.ps1`（Windows；中间件地址从 `backend/.env` 读，`-SkipMiddlewareCheck` 跳过检查）或 `./start-dev.sh`（macOS/Linux，未实测）：先清掉旧的 8700 进程树，再起前后端。
+也可以直接在项目根目录跑 `.\start-dev.ps1`（Windows；中间件地址从 `backend/.env` 读，`-SkipMiddlewareCheck` 跳过检查；会先清掉旧的 8700 进程树）或 `./start-dev.sh`（macOS/Linux，未实测；端口被占只提示不自动 kill）。
 
 > ⚠️ 不要用 `uvicorn --reload`：Windows 上它给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE 长连接会让它永久卡在「Reloading...」。停服务用 `taskkill /F /T /PID <pid>`，只 `Stop-Process` 会留下孤儿 worker。
 
