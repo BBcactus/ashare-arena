@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import bindparam, case, delete, exists, func, or_, select, text, true, update
+from sqlalchemy import bindparam, case, delete, exists, func, or_, select, text, true
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -2671,9 +2671,12 @@ class SqlSyncRepository:
             if row.code in existing
         ]
         if updates:
+            # 走 Core Table 的 update：ORM 实体的 executemany update 会被当成「按主键批量 UPDATE」，
+            # 而这里的 where 是 `code == :b_code`（值在参数里），并且不回读 ORM 对象。
+            securities = Security.__table__
             await self._session.execute(
-                update(Security)
-                .where(Security.code == bindparam("b_code"))
+                securities.update()
+                .where(securities.c.code == bindparam("b_code"))
                 .values(
                     float_shares=bindparam("b_float_shares"),
                     float_shares_as_of=bindparam("b_float_shares_as_of"),
