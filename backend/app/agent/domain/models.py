@@ -239,6 +239,8 @@ class AgentConversation:
     last_sequence: int = 0
     #: `{cli_name: session_id}`——下一轮 `--resume` 用（`docs/agent-chat-latency.md` 优化项 C）
     cli_sessions: dict = field(default_factory=dict)
+    #: ACP 会话复用开关（服务端配置，默认开；`ARENA_ACP_REUSE` 是本机覆盖）
+    acp_reuse_enabled: bool = True
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

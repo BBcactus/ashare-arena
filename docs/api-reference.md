@@ -304,7 +304,11 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/chat/messages?after_id=&limit=` | 历史消息（id 升序，`after_id` 增量拉取，limit 1–200）；每条含 `attachments[]`（`url=/api/v1/chat/attachments/{id}`，需带凭证取） |
-| POST | `/messages` | 发消息（幂等）`{content(≤4000, 只发附件时可为空), client_message_id?, trace_id?, attachments?}` → 落库 + 投 `human.directive`（payload 带附件摘要）；同 id 重试返回 `deduped:true`、不再唤醒、附件仍返回 |
+| POST | `/messages` | 发消息（幂等）`{content(≤4000, 只发附件时可为空), client_message_id?, trace_id?, attachments?}` → 落库 + 投 `human.directive`（payload 带附件摘要）；同 id 重试返回 `deduped:true`、不再唤醒、附件仍返回。**以 `/` 开头的正文不走这里** → 422 `chat.command_not_message`（斜杠指令走 `/chat/commands`，不透传给 CLI） |
+| POST | `/chat/commands` | **chat 原生指令**（item 202）`{text(≤200)}`：`/new` 归档当前 ACP 记录并清 `acp:<cli>` 与裸 `<cli>`（不唤醒）；`/resume [序号\|id]` 无参返回列表、带参切回（原样写回记录，下一轮走 `session/load`）。未知指令 422 `chat.unknown_command`；进行中的轮次返回 `applied:false` + `reason`；指令**不落 chat_message**，落库成功才写审计 `chat.command.new` / `chat.command.resume` |
+| GET | `/chat/acp-sessions` | `/resume` 的列表数据：`{command:"resume", list:true, supported, enabled, cli, limit:10, items:[{index, session_id, ended_at, turns, total_tokens, context_tokens, summary, current}], message}`；`supported=false` 表示当前执行端没有 ACP 适配器（仅 claude / codex） |
+| GET | `/chat/acp-reuse` | 会话复用开关：`{enabled, supported, cli, retention}`。默认开；`ARENA_ACP_REUSE` 是 listener **本机覆盖**，不改这个值 |
+| PUT | `/chat/acp-reuse` | 改开关 `{enabled}` → `{enabled}`，审计 `chat.acp_reuse`；只改下一轮行为，**不清**已存会话（重开还能接上） |
 | POST | `/chat/attachments` | **单聊附件上传**（两步式第一步，multipart `file`）：落盘 `var/attachments/chat_{agent_id}/` → `{storage_key, name, size_bytes, mime, kind}`；MIME 白名单 / 10MB → 415 `attachment.type_denied`、413 `attachment.too_large` |
 | GET | `/chat/attachments/{attachment_id}` | **单聊附件下载**（需本 agent 凭证）：`FileResponse`；非本人消息的附件 → 404 `attachment.not_found` |
 | POST | `/chat/messages` | 同上（旧路径，保留兼容；不支持 client_message_id） |

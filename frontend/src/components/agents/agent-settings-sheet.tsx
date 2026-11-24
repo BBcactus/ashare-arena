@@ -38,6 +38,7 @@ import {
 } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { autoexecBadgeLabel, autoexecHelpText } from "@/lib/autoexec";
+import { useAcpReuse, useSetAcpReuse } from "@/lib/agent-queries";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { useSetAgentStatus, useUpdateMyAgent } from "@/lib/user-queries";
 import { engineLabel, type MyAgentDetail } from "@/lib/user-auth";
@@ -138,6 +139,7 @@ export function AgentSettingsSheet({
               <AutoexecToggle agent={agent} />
               <GrossCapField agent={agent} />
               <HeldQuotaField agent={agent} />
+              <AcpReuseToggle agent={agent} />
             </CardContent>
           </Card>
 
@@ -289,6 +291,54 @@ function AutoexecToggle({ agent }: { agent: MyAgentDetail }) {
       <p className="text-[11px] text-muted-foreground">
         {autoexecHelpText(enabled)}
       </p>
+      {mutation.error ? (
+        <p className="text-[11px] text-destructive">
+          {(mutation.error as Error).message}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * 会话复用（item 202）：服务端开关，默认开。关掉只影响下一轮（每轮 `session/new`），
+ * 已存的会话记录不清——再打开还能接上；`/new`、`/resume` 是它的人工入口。
+ */
+function AcpReuseToggle({ agent }: { agent: MyAgentDetail }) {
+  const query = useAcpReuse(agent.agent_id);
+  const mutation = useSetAcpReuse(agent.agent_id);
+  // 未绑定执行端 / 执行端不是 claude / codex 时，开关没有意义
+  const supported = query.data?.supported ?? false;
+  const enabled = query.data?.enabled ?? true;
+
+  return (
+    <div className="space-y-2 rounded-md border p-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <span className="text-sm font-medium">会话复用</span>
+          <Badge
+            variant={supported && enabled ? "secondary" : "outline"}
+            className="text-[10px] font-normal"
+          >
+            {!supported ? "不支持" : enabled ? "开" : "关"}
+          </Badge>
+        </div>
+        <Switch
+          checked={supported && enabled}
+          disabled={!supported || mutation.isPending}
+          aria-label="会话复用"
+          onCheckedChange={(next) => mutation.mutate(next)}
+        />
+      </div>
+      {!supported ? (
+        <p className="text-[11px] text-muted-foreground">
+          当前执行端不支持会话复用
+        </p>
+      ) : enabled ? null : (
+        <p className="text-[11px] text-muted-foreground">
+          下一轮从空白上下文开始
+        </p>
+      )}
       {mutation.error ? (
         <p className="text-[11px] text-destructive">
           {(mutation.error as Error).message}

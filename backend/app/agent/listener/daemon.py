@@ -1212,7 +1212,7 @@ class Listener:
 
         # CLI 会话号：中断的不值得续用（下次还是新的一轮）
         if result.session_id and not result.cancelled and not use_acp:
-            await self.client.set_cli_session(cli, result.session_id)
+            await self.client.set_cli_session(cli, result.session_id, batch_id=batch_id)
         if use_acp:
             # ACP 会话号落库（`acp:<cli>` 键），下一轮先试 session/load。只有「正常说完」
             # 的会话才值得续：失败/取消/超时/撞 token 上限留下的都是半截会话，续上只会
@@ -1250,6 +1250,7 @@ class Listener:
                             ),
                         )
                     ),
+                    batch_id=batch_id,
                 )
             else:
                 await self.client.set_cli_session(session_reuse.session_key(cli), "")

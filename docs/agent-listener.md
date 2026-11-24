@@ -587,7 +587,8 @@ ACP 每轮都能 `session/new`，但那样跨轮没有会话级记忆、每轮�
 | `ARENA_ACP_REUSE` | 开 | `0` / `false` / `off` / `no` 关闭复用（下一轮 `session/new`）。关开关**不清**已存记录，重开还能接上 |
 | `ARENA_ACP_REUSE_MINUTES` | `0` | `0`＝不设空闲窗口（长期复用）；显式 `>0` 才按「距上轮结束超过 N 分钟就重开」执行 |
 
-优先级：环境变量 > 服务端 agent 配置（`/new`、`/resume` 与前端开关落地后）> 默认值。
+优先级：环境变量（`ARENA_ACP_REUSE`）> 服务端 agent 配置（`agent_conversation.acp_reuse_enabled`，
+前端设置抽屉里那个开关）> 默认值（开）。任一为关即不复用，但**都不清**已存记录。
 `ARENA_ACP_REUSE_MINUTES` 是本地覆盖，不改服务端配置也能在单机临时收紧。
 
 **存哪**：`agent_conversation.cli_sessions`（CLI 传输已经在用的 JSONB，键是 CLI 名）。
@@ -640,9 +641,35 @@ progress、交接摘要怎么带」另开一片做，阈值与触发时机以那
 **可观测**：`turn.timing.acp_session_reused`（true/false）＋ listener 一行
 `acp.session session=<id> cli=<cli> reused=<bool> reason=<原因>`。日志不打印会话号之外的上下文内容。
 
-**不做透传**：会话操作（复用、将来的 `/new` `/resume`）在 listener 侧翻译成 ACP 协议调用，
-不把斜杠命令原样丢给 CLI——claude 与 codex 的斜杠命令语义不同，透传会让同一条指令两种行为。
-adapter 做不到的能力（例如某个引擎没有恢复历史语义）在 UI 上说明并禁用，不假装支持。
+**不做透传**：会话操作（复用、`/new`、`/resume`）在服务端翻译成会话记录操作、在 listener 侧
+翻译成 ACP 协议调用，不把斜杠命令原样丢给 CLI——claude 与 codex 的斜杠命令语义不同，透传会让
+同一条指令两种行为。adapter 做不到的能力（例如某个引擎没有恢复历史语义）在 UI 上说明并禁用，
+不假装支持。
+
+#### 13.8.2 chat 原生指令：`/new`、`/resume`（item 202）
+
+用户入口只有两个，解析在**服务端**（`POST /chat/commands`，`agent/application/acp_sessions.py`），
+listener 不解析指令；`SendDirective` 对 `/` 开头的正文直接 422 `chat.command_not_message`，
+保证任何调用方都不会把指令当消息透传下去。
+
+| 指令 | 行为 |
+|---|---|
+| `/new` | 当前 ACP 记录（`turns>=1`）先归档进 `acp:<cli>:history`，再清 `acp:<cli>` 与 CLI 裸键 `<cli>`；**不落消息、不投事件、不唤醒**，只回一条命令结果（前端 toast）。下一轮 `session/new` |
+| `/resume` | 无参：按「时间 / 轮数 / 累计吞吐 / 首条摘要」列最近 10 条（摘要取自该会话 `batch_id` 的首条用户消息，没有就只给时间与轮数）；带序号或会话 id 前缀：把那条记录**原样**写回 `acp:<cli>`，下一轮复用闸与 `session/load` 完全沿用 13.8.1，本片不重复判断 |
+
+**历史存哪**：同一个 `cli_sessions` JSONB 的 `acp:<cli>:history` 键，值是
+`[{"raw": "<原记录字符串>", "b": "<batch_id>"}]`（最新在前，上限 10，同 session_id 去重、
+超上限淘汰最旧）。只存原始记录、不复制时间/轮数/吞吐，避免与记录格式漂移；一条约 120 字符，
+10 条约 1.2KB，和现有会话号同生命周期、同事务、同清理入口，不值得为「列 10 条给人选」单开表。
+记录格式坏掉（非 JSON、缺 `s`/`d`）的条目在读历史时自愈丢弃、`/new` 也不因它失败。
+
+**进行中的轮次不切**：最近一个 batch 没有 `done`/`error` 且最后一条事件在 17 分钟内
+（15 分钟 claim 超时 + 2 分钟收尾宽限），`/new` 与 `/resume` 都返回 `applied:false` 并说明
+「先中断再切」；超过窗口视为监听端已失联，不拦用户。
+
+**服务端开关**：`agent_conversation.acp_reuse_enabled`（默认 true）。关掉后 `GET /cli-session`
+对 `acp:` 键返回空串（记录保留、重开还能接上），listener 下一轮 `session/new`；
+`ARENA_ACP_REUSE` 仍是本机覆盖，两者关系见 13.8.1 的优先级。
 
 ### 13.9 正文里混进 CLI 自带公告（`listener/banner.py`）
 

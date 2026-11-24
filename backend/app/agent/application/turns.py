@@ -13,6 +13,12 @@ from __future__ import annotations
 
 import logging
 
+from app.agent.application.acp_sessions import (
+    ACP_KEY_PREFIX,
+    HISTORY_LIMIT,
+    history_key,
+    upsert_history,
+)
 from app.agent.application.content_guard import strip_invisible_chars
 from app.agent.application.rooms import AppendRoomAgentReply, parse_room_batch_id
 from app.agent.domain.models import (
@@ -361,22 +367,47 @@ class GetCliSession:
         self.conversations = conversations
 
     async def execute(self, *, agent_id: int, cli: str) -> dict:
-        return {
-            "cli": cli,
-            "session_id": await self.conversations.get_cli_session(agent_id=agent_id, cli=cli),
-        }
+        session_id = await self.conversations.get_cli_session(agent_id=agent_id, cli=cli)
+        # 服务端关了 ACP 复用：listener 视为没有记录（下一轮 session/new）。
+        # 记录本身保留，重开开关还能接上——与 `ARENA_ACP_REUSE` 的本地口径一致。
+        if (
+            session_id
+            and cli.startswith(ACP_KEY_PREFIX)
+            and not await self.conversations.get_acp_reuse_enabled(agent_id=agent_id)
+        ):
+            session_id = ""
+        return {"cli": cli, "session_id": session_id}
 
 
 class SetCliSession:
-    """记录/清除 CLI 会话号（续用失败时传空串降级回全量 prompt）。"""
+    """记录/清除 CLI 会话号（续用失败时传空串降级回全量 prompt）。
+
+    ACP 记录（`acp:<cli>`）同时追加到 `acp:<cli>:history`，供 `/resume` 列出；
+    `batch_id` 只用于把历史条目对回用户首条消息，缺了也不影响写入。
+    """
 
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
-    async def execute(self, *, agent_id: int, cli: str, session_id: str) -> dict:
+    async def execute(
+        self, *, agent_id: int, cli: str, session_id: str, batch_id: str = ""
+    ) -> dict:
         await self.conversations.set_cli_session(
             agent_id=agent_id, cli=cli, session_id=session_id
         )
+        if session_id and cli.startswith(ACP_KEY_PREFIX):
+            # cli 这里带 `acp:` 前缀（listener 写的是记录键），历史键按裸 cli 拼
+            key = history_key(cli[len(ACP_KEY_PREFIX) :])
+            history = await self.conversations.get_cli_session(
+                agent_id=agent_id, cli=key
+            )
+            await self.conversations.set_cli_session(
+                agent_id=agent_id,
+                cli=key,
+                session_id=upsert_history(
+                    history, session_id, batch_id=batch_id, limit=HISTORY_LIMIT
+                ),
+            )
         return {"cli": cli, "session_id": session_id}
 
 

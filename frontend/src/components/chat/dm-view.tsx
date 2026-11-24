@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Loader2 } from "lucide-react";
+import { toast } from "sonner";
 
+import { AcpSessionPicker } from "@/components/chat/acp-session-picker";
 import { AgentChat, AgentChatSkeleton } from "@/components/chat/agent-chat";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { InputBar } from "@/components/chat/input-bar";
@@ -10,6 +12,7 @@ import {
   useAgentMe,
   useCancelTurn,
   useRecallChatMessage,
+  useRunChatCommand,
   useTurnStream,
   useUploadChatAttachment,
 } from "@/lib/agent-queries";
@@ -38,9 +41,11 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
   const upload = useUploadChatAttachment(agentId);
   const markRead = useMarkDmRead();
   const recall = useRecallChatMessage(agentId);
+  const runCommand = useRunChatCommand(agentId);
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [sessionPickerOpen, setSessionPickerOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const readSentFor = useRef<string>("");
   const draftKey = `chat:draft:dm:${agentId}`;
@@ -69,6 +74,25 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
     // 只中断「当前 agent 且本轮确实在跑」的 batch：activeBatchId 已按 agent 隔离
     // （`chat-turns.ts`），这里再确认一轮在跑，避免对已结束/归属不明的 batch 写 cancel
     if (turnRunning && chat.activeBatchId) cancelTurn.mutate(chat.activeBatchId);
+  };
+  /** `/new`、`/resume`：服务端解析成会话操作，结果用 toast 回一句。 */
+  const sendCommand = (text: string) => {
+    runCommand.mutate(text, {
+      onSuccess: (result) => {
+        // 不带参数的 `/resume` 先给列表，选中后由这里再发一次带 id 的指令
+        if (result.list) {
+          setSessionPickerOpen(true);
+          return;
+        }
+        if (result.applied) {
+          setSessionPickerOpen(false);
+          toast.success(result.message || "已切换会话");
+          return;
+        }
+        toast.error(result.reason || "这条指令现在用不了");
+      },
+      onError: (error) => toast.error((error as Error).message),
+    });
   };
 
   useEffect(() => {
@@ -192,6 +216,16 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
           setDraft("");
           setPendingFiles([]);
         }}
+        onCommand={sendCommand}
+        onUnsupported={(name, reason) => toast.error(reason || `不支持 ${name}`)}
+      />
+
+      <AcpSessionPicker
+        agentId={agentId}
+        open={sessionPickerOpen}
+        onOpenChange={setSessionPickerOpen}
+        picking={runCommand.isPending}
+        onPick={(sessionId) => sendCommand(`/resume ${sessionId}`)}
       />
 
       {cancelTurn.isPending ? (

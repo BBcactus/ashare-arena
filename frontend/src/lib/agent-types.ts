@@ -178,6 +178,65 @@ export interface SendMessageResult {
 
 export type ActivityKind = "wake" | "note" | "plan" | "agenda" | "event";
 
+/**
+ * `/resume` 的一条历史会话。
+ *
+ * 服务端已把 JS(`acp:<cli>:history`) 里的记录折算成展示字段，前端不再二次解析——
+ * 记录格式属于 listener 的契约（`app/agent/listener/acp/session_reuse.py`）。
+ */
+export interface AcpSessionItem {
+  /** 1 起的序号，`/resume <序号>` 就按它选 */
+  index: number;
+  session_id: string;
+  /** ISO 时间（带 +08:00），展示用 `formatBeijingTime` */
+  ended_at: string;
+  turns: number;
+  total_tokens: number;
+  context_tokens: number;
+  /** 该会话第一条用户消息的前 60 字；没有就空串 */
+  summary: string;
+  /** 是不是当前正在用的那一段 */
+  current: boolean;
+}
+
+export interface AcpSessionListResult {
+  command: "resume";
+  list: true;
+  /** 当前执行端是否支持 ACP 复用（claude / codex） */
+  supported: boolean;
+  enabled: boolean;
+  cli: string;
+  limit: number;
+  items: AcpSessionItem[];
+  message: string;
+}
+
+/** `/chat/commands` 的结果：列表 / 成功 / 被拒共用一个形状，`applied` 区分。 */
+export interface ChatCommandResult {
+  command: "new" | "resume";
+  applied?: boolean;
+  /** 被拒原因（进行中轮次、序号越界、执行端不支持…） */
+  reason?: string;
+  message?: string;
+  session_id?: string;
+  turns?: number;
+  archived?: boolean;
+  list?: boolean;
+  items?: AcpSessionItem[];
+  supported?: boolean;
+  enabled?: boolean;
+  cli?: string;
+  limit?: number;
+}
+
+/** ACP 会话复用开关。`ARENA_ACP_REUSE` 是 listener 本机覆盖，不在这里体现。 */
+export interface AcpReuseResult {
+  enabled: boolean;
+  supported: boolean;
+  cli: string;
+  retention: number;
+}
+
 /** 活动分类（后端 `ActivityCategory` 同一套取值） */
 export type ActivityCategory =
   | "trade"

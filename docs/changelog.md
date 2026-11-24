@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：chat 原生指令 `/new`、`/resume` + 会话历史 + 复用开关（item 202，2026-11-25）
+
+- 为什么做：item 201 让 ACP 能跨轮续用，但用户没有「换一个话题」「回到上周那次讨论」的入口——只能等记录因异常失效，或者干脆改工作目录。斜杠命令也不能直接透传给 CLI：claude 与 codex 的命令集不同，同一条输入在两端行为不一致（codex 的 `/new` 是清屏）。所以指令由**服务端解析成会话记录操作**，listener 侧仍是 ACP 协议调用，两个 CLI 行为一致。
+- 历史存哪（本片决策）：仍放 `agent_conversation.cli_sessions`，新增 `acp:<cli>:history` 键，值 `[{"raw": "<listener 原始记录>", "b": "<batch_id>"}]`，最近 10 条、最新在前、同 session_id 去重、超上限淘汰最旧。只存原始记录字符串、不复制时间/轮数/吞吐，避免与 `session_reuse.encode_record` 漂移；一条约 120 字符，10 条约 1.2KB，与现有会话号同事务、同生命周期、同清理入口——为「列 10 条给人选」单开表不划算。脏条目（非 JSON、缺 `s`/`d`）读时逐条丢弃，不影响其它条目。
+- `/new`：把当前记录（`turns>=1`）归档进历史 → 清 `acp:<cli>` 与 CLI 裸键 `<cli>` → 不落消息、不投 `human.directive`、不唤醒，下一轮 `session/new`。最近一个 batch 没有 `done`/`error` 且最后一条事件在 17 分钟内（15 分钟 claim 超时 + 2 分钟收尾宽限）时拒绝并提示「先中断再切」；超窗口视为监听端失联，不拦用户。
+- `/resume`：无参返回最近 10 条（时间、轮数、累计吞吐、该会话首条用户消息摘要 ≤60 字）；带序号或 session id 前缀时把历史里的原始记录**原样写回** `acp:<cli>`，下一轮复用闸/`session/load`/回放抑制完全沿用 item 201，没有第二套判断。同样受「进行中轮次不切」约束。
+- 不透传：`SendDirective` 对 `/` 开头的正文直接 422 `chat.command_not_message`；未知指令在接口层 422 `chat.unknown_command`，前端本地也拦（不发请求、toast「不支持 /xxx」）。`/new`/`/resume` 成功才写审计 `chat.command.new` / `chat.command.resume`；`/resume` 无参列表不写审计。
+- 服务端开关：迁移 `20261231_acpreuse01` 给 `agent_conversation` 加 `acp_reuse_enabled boolean NOT NULL DEFAULT true`（挂在 `20261230_skillver01` 之后，只加列）。关闭后 `GET /cli-session` 对 `acp:` 键返回空串（记录保留，重开还能接上）；`ARENA_ACP_REUSE` 仍是 listener 本机覆盖，任一为关即不复用。开关走 `PATCH` 之外的独立接口 `PUT /chat/acp-reuse`，避免把「本机行为」混进 agent 边界配置。
+- 前端：输入框打 `/` 出命令菜单（↑↓ 选择、Enter 补全、Esc 关闭；本轮进行中显示但置灰并说明「先中断」）；`/resume` 返回可点的会话列表（`Dialog` + `Table`，标「当前」）；agent 详情页设置抽屉「边界」新增「会话复用」开关（不支持时置灰 + 原因）；成功/失败都用 sonner toast，不落 system 消息（system 气泡是警告样式）。
+- 验证：`pytest -q` **2850 passed, 1 skipped**（新增 `backend/tests/test_acp_sessions.py` 30 例：`/new` 清双键+归档、脏当前记录、进行中拒绝、僵尸 batch 不拦、列表/摘要截断/脏历史逐条降级、按序号与 id 前缀恢复、越界/无匹配、历史幂等与 10 条上限、开关关闭隐藏记录、指令解析；并更新 `test_acp_session_reuse.py` / `test_listener.py` / `test_listener_run_profile.py` 的 `set_cli_session` 替身签名以接收 `batch_id`）；`ruff check app tests` 全绿；`alembic heads` 单头 `20261231_acpreuse01`；`scripts/check_docs.py` 0 error 0 warning；前端 `npm run typecheck` / `npm run lint`（时间出口 0 违规、UI 标准 0 违规）/ `npm run test -- --run`（120 pass）/ `npm run build`（8.28s）全过。
+- 未做：会话标题/搜索（只有首条消息摘要）；跨 workdir 恢复（复用闸仍要求同工作目录，历史列表不跨目录合并）；`/resume` 不重建 CLI 传输的裸键（那是 `--resume` 会话号，语义不同，刻意不写）。
+
 ### ✅ 已落地：ACP 传输跨轮复用 adapter 会话（item 201 片 1，2026-11-25）
 
 - 为什么做：ACP 每轮唤醒都 `session/new`，跨轮没有会话级记忆、每轮重灌四段上下文；CLI 传输早就有「一个 agent 一个 cli 记一个会话号」的续用，ACP 却每次都断，同一件事两种体验。

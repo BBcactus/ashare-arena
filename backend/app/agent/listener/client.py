@@ -150,10 +150,19 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 续用只是优化，失败退回全量
             return ""
 
-    async def set_cli_session(self, cli: str, session_id: str) -> None:
-        """记下 CLI 会话号（空串 = 清除），供下一轮 `--resume`。"""
+    async def set_cli_session(
+        self, cli: str, session_id: str, *, batch_id: str = ""
+    ) -> None:
+        """记下 CLI 会话号（空串 = 清除），供下一轮 `--resume`。
+
+        `batch_id` 只让服务端把 ACP 记录对回产生它的那轮消息（`/resume` 历史摘要用），
+        旧服务端不认识这个字段会忽略，不影响写入。
+        """
+        body: dict[str, Any] = {"cli": cli, "session_id": session_id}
+        if batch_id:
+            body["batch_id"] = batch_id
         try:
-            await self._put("/cli-session", {"cli": cli, "session_id": session_id})
+            await self._put("/cli-session", body)
         except Exception:  # noqa: BLE001 - 记不住只是下一轮慢一点
             logger.warning("写 cli_session 失败（cli=%s）", cli)
 
