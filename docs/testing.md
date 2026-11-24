@@ -108,6 +108,31 @@ cd frontend && npm test                                                    # 前
   当前口径是「新改的文件不新增告警」，不是「一次清零」。改动后至少对改过的文件跑一遍：
   `.venv/Scripts/python.exe -m mypy app/trading/application/orders.py`。
 
+## 六点六、迁移往返门禁（降级腿必须真跑）
+
+`alembic upgrade head` 绿 ≠ 迁移写对了。`20261206_audit_actor_type` 的 `downgrade()` 把
+约束名写成全名 `ck_audit_log_result`，被命名约定（`ck_%(table_name)s_%(constraint_name)s`）
+再补一次前缀，DROP 的是一个不存在的约束——`upgrade` 一路绿，`downgrade` 必炸，直到 item 185
+才被发现。所以降级腿要有专门的门禁：
+
+```bash
+cd backend && .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke   # 全链，约 2 分钟
+cd backend && .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke --from-rev 20261205_notification_admin
+cd backend && .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke --to-rev 20261210_sprint_pool
+```
+
+- **隔离**：在同一个 Postgres 实例里建随机 schema（`alembic_smoke_<时间戳>_<随机>`），每条命令的
+  连接先 `SET search_path TO "<临时 schema>", pg_catalog`——`public` 不在搜索路径里，所有
+  未限定的 DDL 与 `alembic_version` 都落在临时 schema；跑前跑后各读一次
+  `public.alembic_version`，值变了直接判失败；结束 `DROP SCHEMA ... CASCADE`。
+  **不需要第二个数据库，也不需要 `SUPERUSER`**（有建 schema 权限即可）。
+- **判据**：`upgrade head` → 逐条 `downgrade -1` 到 base → 再逐条 `upgrade` 回 head；
+  任一步失败即非 0 退出，并打印 revision、迁移文件 `file:行号` 与该行源码、数据库异常原文。
+- CI 里紧跟「断言 alembic 单头」之后跑（`ci.yml` → 迁移降级冒烟）。只加迁移不改 upgrade 语义时，
+  这一步是唯一能证明新 `downgrade()` 可用的东西。
+- 脚本自身的判定逻辑由 `backend/tests/test_alembic_roundtrip_smoke.py` 守着：用假迁移目录造一个
+  「传全名」的坏降级，断言脚本判失败且报出被二次加前缀的真约束名；外加一条对照组证明不是见谁都报红。
+
 ## 七、防跑偏铁律
 
 1. **交易规则函数必须有精确单测**，否则「数字归工具」是空话。

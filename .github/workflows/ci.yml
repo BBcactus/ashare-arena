@@ -72,6 +72,15 @@ jobs:
           echo "alembic heads: $heads"
           test "$heads" -eq 1
 
+      # 全链往返（item 188）：upgrade head → 逐条 downgrade 回 base → 再 upgrade head。
+      # 上面两步只跑 upgrade，降级腿写错永远不暴露（item 185：check 约束传全名，
+      # 被命名约定再补一次前缀，DROP 一个不存在的约束——upgrade 一路绿、downgrade 必炸）。
+      # 脚本自建随机 schema + search_path，跑前跑后比对 public.alembic_version，
+      # 不碰 public / 开发库数据，跑完 DROP SCHEMA。
+      - name: 迁移降级冒烟（全链往返）
+        working-directory: backend
+        run: python -m scripts.alembic_roundtrip_smoke
+
       - name: pytest
         working-directory: backend
         # `-rs` 打印 skip 原因：空库跳过的 env_data 用例必须能一眼看出「为什么没跑」，
