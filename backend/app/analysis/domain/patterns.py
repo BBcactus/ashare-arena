@@ -17,10 +17,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 
-#: 成交额反推股数与库里 volume 差到 1/50 以下，判定该行 volume 是按「手」入库。
-#: 正常交易日 `volume * close ≈ amount`（收盘价 vs 当日均价，误差通常 <20%）。
-VOLUME_UNIT_RATIO = 0.02
-
 
 @dataclass(frozen=True, slots=True)
 class Bar:
@@ -95,20 +91,6 @@ class ConditionSpec:
     definition: str
     required_bars: RequiredBarsFn
     evaluate: ConditionFn
-
-
-def normalize_volume(volume: int, close: float, amount: float | None) -> tuple[int, bool]:
-    """把「按手入库」的成交量归一成股。
-
-    返回 `(归一后的 volume, 是否发生归一)`。只在成交额与 `volume*close` 相差
-    50 倍以上时触发（2026-11-20 全市场 volume 按手入库，见 changelog），
-    正常行原样返回；amount 缺失时不做猜测。
-    """
-    if amount is None or amount <= 0 or volume <= 0 or close <= 0:
-        return volume, False
-    if volume * close < amount * VOLUME_UNIT_RATIO:
-        return volume * 100, True
-    return volume, False
 
 
 def moving_average(bars: Sequence[Bar], window: int, *, offset: int = 0) -> float | None:

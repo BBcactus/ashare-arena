@@ -22,7 +22,6 @@ from app.analysis.domain.patterns import (
     Bar,
     PatternContext,
     PatternOptions,
-    normalize_volume,
 )
 from app.shared.kernel.errors import InvalidArgument
 
@@ -241,15 +240,6 @@ def test_pullback_insufficient_when_window_short() -> None:
     assert result.insufficient and not result.hit
 
 
-# ---------------------------------------------------------------- 成交量归一
-
-
-def test_normalize_volume_repairs_lots_and_leaves_clean_rows_alone() -> None:
-    assert normalize_volume(1_008_667, 10.87, 1_080_161_854.0) == (100_866_700, True)
-    assert normalize_volume(72_450_400, 10.69, 771_751_341.0) == (72_450_400, False)
-    assert normalize_volume(1_008_667, 10.87, None) == (1_008_667, False), "没有 amount 不猜"
-
-
 # ---------------------------------------------------------------- 组合与排序
 
 
@@ -292,7 +282,6 @@ def _universe() -> PatternUniverse:
         stocks=stocks,
         bars=bars,
         limit_up={},
-        volume_unit_fixed_bars=7,
     )
 
 
@@ -313,7 +302,7 @@ async def test_screen_all_requires_every_condition_and_reports_reasons() -> None
     ]
     assert all(hit["reason"] for hit in fact["items"][0]["hits"])
     assert fact["items"][0]["board"] == "银行Ⅱ"
-    assert fact["volume_unit_fixed_bars"] == 7
+    assert "volume_unit_fixed_bars" not in fact  # 历史行已回补，读侧不再兜底
     assert fact["insufficient_history_count"] == 1
 
 
@@ -390,10 +379,11 @@ async def test_screen_rejects_unknown_condition_and_bad_options() -> None:
 
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.env_data
-async def test_repository_normalizes_lots_and_matches_amount(api_client) -> None:
-    """真库不变量：归一后每根有成交额的日线都满足 volume≈amount/close。
+async def test_repository_volume_matches_amount(api_client) -> None:
+    """真库不变量：每根有成交额的日线都满足 volume≈amount/close。
 
-    2026-11-20 的 volume 按「手」入库，原始值差 100 倍；读路径必须修复。
+    历史异常行已在 item 181 通过 `scripts/fix_volume_unit.py --apply` 回补，
+    读侧不再做单位归一，数据本身必须成立。
     """
     from app.analysis.infrastructure.pattern_repository import SqlPatternMarket
     from app.shared.infra.db import session_scope
@@ -414,15 +404,6 @@ async def test_repository_normalizes_lots_and_matches_amount(api_client) -> None
                 )
                 checked += 1
     assert checked > 100_000
-    if universe.volume_unit_fixed_bars == 0:
-        # 2026-11-20 的「手」单位数据已被 `scripts/fix_volume_unit.py --apply` 回补成
-        # 「股」，窗口内没有需要归一的行——这是数据已修好，不是读路径坏了。归一逻辑本身
-        # 由 `test_normalize_volume_repairs_lots_and_leaves_clean_rows_alone` 覆盖；
-        # 这里只在真有异常样本时验证「读路径确实修了」。
-        pytest.skip(
-            "真库 2026-11-20 的 volume 已回补为「股」：窗口内 volume_unit_fixed_bars == 0，"
-            "读路径归一没有可观测样本（归一逻辑见 test_normalize_volume_*）"
-        )
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -440,6 +421,7 @@ async def test_patterns_api_contract(api_client) -> None:
     assert fact["pagination"]["page_size"] == 3
     assert fact["pagination"]["total"] >= len(fact["items"])
     assert fact["universe_count"] > 1000
+    assert "volume_unit_fixed_bars" not in fact  # 已回补，不再暴露读侧修复根数
     for item in fact["items"]:
         assert item["code"] and item["name"]
         assert item["board"]
@@ -467,11 +449,5 @@ async def test_patterns_api_contract(api_client) -> None:
     assert missing.status_code == 200
     assert missing.json()["data"]["gap"]
 
-    # 契约最后一条：窗口含 2026-11-20（volume 按「手」入库）时读路径必须归一。
-    # 该日数据已被 `scripts/fix_volume_unit.py --apply` 回补成「股」，此时
-    # volume_unit_fixed_bars == 0 是「数据已修好」，不是契约被破坏。
-    if not fact["volume_unit_fixed_bars"]:
-        pytest.skip(
-            "真库 2026-11-20 的 volume 已回补为「股」：volume_unit_fixed_bars == 0，"
-            "读路径归一没有可观测样本（归一逻辑见 test_normalize_volume_*）"
-        )
+    # 契约最后一条：读路径不再做单位归一（item 181 已回补历史行，兜底字段随之移除）。
+    assert "volume_unit_fixed_bars" not in fact

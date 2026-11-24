@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：成交量单位历史数据回补 + 删除读侧兜底（item 181 收尾，2026-11-24）
+
+- 为什么做：owner 拍板「直接改正，回补后删掉读侧兜底」。上片只写了脚本与写侧守卫，库里 `2026-11-20` 的 5572 行 kline 与两天 auction 仍是「手」；读侧 `normalize_volume` 只能骗过接口，事实行还是错的。
+- 脚本：`backend/scripts/fix_volume_unit.py` 补 `auction_daily` 分支（`--what kline|auction|all`，默认 `all`，默认 dry-run，`--apply` 才写，写前导 JSON 备份）。两表同一整百倍判据（`0.005 ≤ ratio < 0.02`），同一份代码按 `VolumeTable` 描述表/量/价/额字段，避免复制粘贴。
+- **发现并修掉一个会让回补半途而废的精度 bug**：`amount` 是 `Numeric(18,2)`，`amount * Decimal("0.005")` 的绑定参数会继承 `::NUMERIC(18, 2)`，服务端把 0.005 四舍五入成 0.01——「整百倍」下界变 0.01，ratio≈0.010 的行全被漏掉。首次 `--apply` 因此只改了 kline 763/5701、auction 10197/11083（无报错）。改用 `literal(value, Numeric())` 绑成无精度 NUMERIC 后修正；新增回归测试 `test_threshold_binds_unconstrained_numeric`。
+- 回补结果：`--what all --apply` 更新 `kline_daily` 5701 行（8 个交易日，其中 2026-11-20 5572 行；1995-11-17 122 行、1991–1995 散户行 7 行）、`auction_daily` 11083 行（2026-11-20 5523 + 2026-11-24 5560）；复跑 dry-run 输出 `nothing to fix`。备份四份：首轮 `backend/backups/kline_volume_unit_20261124T184549.json`（5701 行）与 `auction_volume_unit_20261124T184606.json`（11083 行）是全量候选（含当时只改了一部分的行）；修正精度后补跑 `..._20261124T185707.json`（4938 行）与 `..._20261124T185741.json`（886 行）。1994 年 3 行 ratio 0.001 不是漏乘 100，脚本不动，交人工。
+- 删读侧兜底：`analysis/domain/patterns.py` 删 `VOLUME_UNIT_RATIO` / `normalize_volume`；`pattern_repository.py` 直接读 `volume`；`pattern_screen.py` 删 `PatternUniverse.volume_unit_fixed_bars` 与响应字段，EVIDENCE 改为「成交量为股」。`marketdata/infrastructure/db_snapshot.py` 本就没有兜底（item 177 只给它加了 `KLINE_READY` import），无需改动。
+- 回放确认：item 178 的 `find_volume_anomalies` 用 VWAP 偏离 5 倍标记 unreliable volume，只读不写；数据修正后 2026-11-20 的 VWAP 正常，不再误触发，逻辑保留。
+- 文档：`docs/data-model.md`（kline/auction 两段写清回补事实、日期与备份）、`docs/pattern-screening.md`（删掉兜底口径与响应字段）、`docs/roadmap.md` #16 标记完成。
+- 测试：`test_pattern_screening.py` 删 `normalize_volume` 三态用例与 `volume_unit_fixed_bars` 断言，真库用例改名为 `test_repository_volume_matches_amount`（数据本身满足 `volume≈amount/close`，不再依赖读侧归一）。
+- 门禁：`pytest -q` → `2537 passed, 1 skipped`；`ruff check`（本片改动文件）→ `All checks passed!`（全量 `app tests scripts` 仍有 6 条既有告警，全是 develop 上原本就有的 scripts/*，不在本片范围）；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
 ### ✅ 已落地：S5 agent 任务板（item 111 最后一刀，2026-11-24）
 
 - 为什么做：S4a 之后 agent 之间只有一个喇叭——`agent.self_trigger`（每天 3 条、无地址、无回执，默认订阅里还没有它）。B 无法说「不做」，A 也无法知道 B 做没做，更没法防 A→B→A 的无限接力。这一片把「派活」做成有地址、有状态、有回执、有深度上限的一等对象：`agent_task` 表 + `task_assign/list/accept/decline/complete`。

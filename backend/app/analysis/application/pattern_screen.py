@@ -28,7 +28,7 @@ from app.shared.kernel.time import KLINE_READY, snapshot_as_of
 EVIDENCE = (
     "形态筛选=基于 kline_daily 不复权日线（当日及之前）+ zt_pool 涨停事实；"
     "只用 as_of 当日及之前的数据，窗口内没有未来数据；"
-    "成交量为股（按手入库的异常行已用 amount/close 归一，见 fact.volume_unit_fixed_bars）"
+    "成交量为股"
 )
 
 MATCH_MODES = ("all", "any")
@@ -61,7 +61,6 @@ class PatternUniverse:
     stocks: Mapping[str, StockMeta]
     bars: dict[str, tuple[Bar, ...]]
     limit_up: Mapping[str, Mapping[date, int]] = field(default_factory=dict)
-    volume_unit_fixed_bars: int = 0
 
 
 class PatternMarketPort(Protocol):
@@ -255,7 +254,6 @@ class ScreenPatterns:
             },
             "universe_count": len(universe.bars),
             "insufficient_history_count": insufficient_count,
-            "volume_unit_fixed_bars": universe.volume_unit_fixed_bars,
             "items": items,
         }
         return ok(fact, evidence=EVIDENCE, as_of=snapshot_as_of(day, KLINE_READY))

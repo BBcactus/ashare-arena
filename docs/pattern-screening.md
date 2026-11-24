@@ -47,20 +47,16 @@ code_anchor: [backend/app/analysis/domain/patterns.py, backend/app/analysis/appl
 - 不复权价的已知缺陷：除权/除息日前后 `close` 会跳变，均线可能瞬间「站上/跌破」；
   这是沿用现有 K 线读路径的口径（`adj_close` 盘中/当日不可用），见 §8。
 
-### 成交量单位归一（2026-11-20 真实缺陷）
+### 成交量单位（2026-11-20 真实缺陷，已回补）
 
-2026-11-20 全市场 `kline_daily.volume` 被按**手**写入（= 股 / 100），其余日期是股。
-筛选的放量条件直接读原始值会把当日均量算小 100 倍。读路径统一做归一：
+2026-11-20 全市场 `kline_daily.volume` 曾按**手**写入（= 股 / 100），其余日期是股。
+item 177 曾在读路径用 `volume * close < amount * 0.02 → ×100` 兜底，并在响应
+`fact.volume_unit_fixed_bars` 暴露修复根数（窗口含 11-20 时为 5,572）。
 
-```text
-if amount 存在 and volume > 0 and volume * close < amount * 0.02:
-    volume *= 100   # 该行按手入库，恢复成股
-```
-
-只修「明显是单位错」的行（正常行 `volume*close ≈ amount`，比值约 1）；`amount` 缺失
-时不猜。响应里的 `fact.volume_unit_fixed_bars` 给出本次修复的根数（2026-11-24 窗口
-含 11-20 时为 5,572 根），不静默改数。上游采集未改，这是读路径的兜底，已在 changelog
-登记；根因修复另开切片。
+**2026-11-24 owner 批准后，历史行已用 `backend/scripts/fix_volume_unit.py --what all --apply`
+改正**（kline 5701 行 + auction 11083 行，复跑 `nothing to fix`），读侧兜底（`normalize_volume`
+与 `volume_unit_fixed_bars`）已删除——数据既然改正，再兜底会把正常行二次 ×100。
+采集侧守卫保留（`domain/volume_unit.py`，写入口拒收可疑行并报 gap）。
 
 ## 3. 条件清单与口径
 
@@ -121,7 +117,6 @@ if amount 存在 and volume > 0 and volume * close < amount * 0.02:
               "pullback_days": 10, "pullback_ma": 5, "min_limit_days": 1},
   "universe_count": 5575,
   "insufficient_history_count": 24,
-  "volume_unit_fixed_bars": 5572,
   "items": [{
     "code": "300550", "name": "和仁科技", "market": "创业板", "board": "软件开发",
     "close": 16.8, "change_pct": 0.0998,
@@ -161,8 +156,8 @@ if amount 存在 and volume > 0 and volume * close < amount * 0.02:
   - 6 个条件各正例/反例；等号边界（收盘=均线、量比=阈值）、新高「相等不算」；
   - 新股窗口不足、停牌导致上一根不是上一交易日；
   - 组合 `all`/`any`、排序空值最后、分页信封、未知条件/参数 422、gap 分支；
-  - 真库不变量：归一后每根有成交额的日线满足 `0.5 ≤ volume/(amount/close) ≤ 2.0`，
-    且 2026-11-20 窗口的 `volume_unit_fixed_bars > 0`。
+  - 真库不变量：每根有成交额的日线满足 `0.5 ≤ volume/(amount/close) ≤ 2.0`
+    （历史行已回补，读侧不再归一）。
 - 门禁：`pytest -q`、`ruff check app tests`、仓库根 `python scripts/check_docs.py`。
 
 ## 7. 真库实测（2026-11-24，全市场）
@@ -185,15 +180,15 @@ if amount 存在 and volume > 0 and volume * close < amount * 0.02:
 组合：`above_ma20,volume_breakout`（`all`）14 只，`any` 544 只。
 
 ASGI 端到端（含 FastAPI 校验、分页与 JSON 序列化）0.80–2.62s；首轮冷查询装 30 根
-窗口（约 16.7 万行）2.84s，`volume_unit_fixed_bars=5,572`。耗时随窗口根数近似线性，
+窗口（约 16.7 万行）2.84s。耗时随窗口根数近似线性，
 `above_ma5`/`first_yin` 只装 6 根，明显更快。
 
 ## 8. 已知限制与后续
 
 - **不复权除权跳变**：均线在除权日附近可能失真；等 `adj_close` 当日可用后，可改成
   「复权价算形态、原价算涨跌停」的双口径（需要先修派生列采集）。
-- **成交量单位**：2026-11-20 按手入库已读路径归一，但根因在上游采集，需另开切片修
-  采集并回补；本接口的 `volume_unit_fixed_bars` 是临时可观测信号。
+- **成交量单位**：2026-11-20 按手入库的历史行已于 2026-11-24 回补，读侧兜底已删；
+  采集侧守卫避免再发生。
 - **ST/退市/流动性**：当前不默认过滤；如需「排除 ST」应加显式参数，不在谓词里偷偷改
   universe。
 - **首阴的「连板」口径**：默认 1 板（glossary 的「涨停后」），严格连板用

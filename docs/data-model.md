@@ -82,17 +82,23 @@ PK(code, trade_date)                 -- 时序大表用自然复合主键，见 
 > `index/kline/auction` 三表的 `change_pct ÷100`，**漏了 volume**。同脚本还把
 > `2026-11-20` 与 `2026-11-24` 的 `auction_daily.auction_volume` 按手写入。
 >
-> *现状*：
-> - 读侧兜底（item 177）：`analysis/domain/patterns.py:normalize_volume` 用 `amount/close`
->   归一，并在响应 `volume_unit_fixed_bars` 暴露被修正根数——**历史库没修之前不要撤掉**。
+> *现状*（2026-11-24 已回补）：
+> - **历史行已改正**：`backend/scripts/fix_volume_unit.py --what all --apply` 于 2026-11-24 执行，
+>   把 `kline_daily` 8 个交易日的 5701 行、`auction_daily` 两天的 11083 行 `×100` 归一成股；
+>   写前备份 `backend/backups/kline_volume_unit_20261124T184549.json`（5701 行）、
+>   `backend/backups/auction_volume_unit_20261124T184606.json`（11083 行）——这两份是全量候选；
+>   因下界绑定精度 bug 首轮只改了一部分，修正后复跑 `--apply` 再补 4938 + 886 行
+>   （备份 `..._20261124T185707.json` / `..._20261124T185741.json` 为补改部分）。最终复跑 dry-run
+>   输出 `nothing to fix`（幂等）。2026-11-20 那 5572 行 kline 与 11-20/11-24 两天 auction 全部覆盖。
+> - 读侧兜底已删除（item 181 收尾）：`analysis/domain/patterns.py:normalize_volume` 与响应字段
+>   `volume_unit_fixed_bars` 一并移除——数据既然改正，兜底会把正常行再改一次。
 > - 写侧守卫（item 181）：`domain/volume_unit.py` 判据 `[0.02, 20]`（差 20 倍以上才怀疑单位，
 >   留足北交所/股转系统的噪音余量），`upsert_kline_daily` 丢弃可疑行并 warning，
 >   `CollectDailyKline` / `CollectAuction` 把丢掉的根数写进 `gap`（`volume_unit_suspect:…`）。
 >   **不自动 ×100**：单位错了不是缺一点点，猜着改等于把错误洗成事实。
-> - 数据修复：`backend/scripts/fix_volume_unit.py`（默认 dry-run，`--apply` 才写，写前导备份
->   `backend/backups/kline_volume_unit_<stamp>.json`）。整库盘点：候选 5704 行，其中整百倍
->   5701 行 / 8 个交易日（5572 行集中在 2026-11-20，另 122 行 1995-11-17 与 7 行 1991–1995 散户行），
->   另 3 行（1994 年，ratio 0.001）不是漏乘 100，脚本**不自动改**、打出来交人工。
+> - 修复脚本：`backend/scripts/fix_volume_unit.py --what kline|auction|all`（默认 `all`），
+>   默认 dry-run，`--apply` 才写，写前导备份。判据仍是整百倍（`0.005 ≤ ratio < 0.02`）；
+>   1994 年 3 行（ratio 0.001，不是漏乘 100）**不自动改**，打出来交人工，至今保留。
 
 ### index_kline（指数日线，与个股分表，000001 撞号）
 ```
@@ -277,11 +283,11 @@ UNIQUE(code, trade_date)
 ```
 
 > **单位（item 181）**：`auction_volume` 与 `kline_daily.volume` 同为「股」。
-> 2026-11 之前 `auction_source.parse_auction_row` 漏了 ×100（`f5` 是手），
-> `2026-11-20` 与 `2026-11-24` 两天的竞价量因此按手入库（ratio 0.010，其余交易日 1.000）；
-> 现已修好适配器，`CollectAuction` 遇到量级不对的 tick 会把 `auction_volume` 置 NULL
-> 并报 `volume_unit_suspect` gap（价格/金额仍保留）。**这两天历史行尚未回补**——
-> 修复脚本本片只覆盖 `kline_daily`，`auction_daily` 单位修正见 `docs/roadmap.md` 缺口表。
+> `auction_source.parse_auction_row` 曾漏了 ×100（`f5` 是手），`2026-11-20` 与 `2026-11-24`
+> 两天的竞价量因此按手入库（ratio 0.010，其余交易日 1.000）；适配器已修，`CollectAuction`
+> 遇到量级不对的 tick 会把 `auction_volume` 置 NULL 并报 `volume_unit_suspect` gap
+> （价格/金额仍保留）。**这两天历史行已于 2026-11-24 回补**（11083 行 ×100，
+> 备份 `backend/backups/auction_volume_unit_20261124T184606.json`），复跑 dry-run `nothing to fix`。
 
 ### index_meta（指数元数据）
 ```

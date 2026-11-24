@@ -47,3 +47,4 @@ backend/var/
 
 # 数据清理/回补的本地备份（含删除的数据，绝不入库）
 backend/cleanup-backup-*.json
+backend/backups/

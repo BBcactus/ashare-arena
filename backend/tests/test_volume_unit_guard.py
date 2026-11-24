@@ -291,7 +291,7 @@ def _seed(code: str, volume: int, *, close: str = "10.00", amount: str = "100000
         code=code,
         trade_date=DAY,
         volume=volume,
-        close=Decimal(close),
+        price=Decimal(close),
         amount=Decimal(amount),
     )
 
@@ -315,12 +315,27 @@ def test_planned_fix_restores_ratio_and_is_idempotent():
         code=row.code,
         trade_date=row.trade_date,
         volume=row.volume * HUNDRED_FACTOR,
-        close=row.close,
+        price=row.price,
         amount=row.amount,
     )
 
     fixable, manual = plan_fix([fixed])
 
     assert fixable == [] and manual == []  # 修完再跑不会重复改
-    assert volume_to_amount_ratio(fixed.volume, fixed.close, fixed.amount) == Decimal(1)
+    assert volume_to_amount_ratio(fixed.volume, fixed.price, fixed.amount) == Decimal(1)
     assert VOLUME_UNIT_RATIO_MIN < Decimal(1) < VOLUME_UNIT_RATIO_MAX
+
+
+def test_threshold_binds_unconstrained_numeric():
+    """阈值不能继承 `amount` 的 `Numeric(18,2)`：`0.005` 会被服务端舍成 `0.01`。
+
+    2026-11-24 首次 `--apply` 只改了 763/5701 行，根因就是绑定成了
+    `$n::NUMERIC(18, 2)`——整百倍下界 0.005 变 0.01，ratio≈0.010 的行全被漏掉。
+    """
+    from sqlalchemy.dialects.postgresql import asyncpg
+
+    from scripts.fix_volume_unit import KLINE, _whole_hundred_condition
+
+    sql = str(_whole_hundred_condition(KLINE).compile(dialect=asyncpg.dialect()))
+    assert "::NUMERIC" in sql
+    assert "::NUMERIC(18, 2)" not in sql

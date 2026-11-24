@@ -16,7 +16,7 @@ from app.analysis.application.pattern_screen import (
     PatternUniverse,
     StockMeta,
 )
-from app.analysis.domain.patterns import Bar, normalize_volume
+from app.analysis.domain.patterns import Bar
 from app.marketdata.infrastructure.models import KlineDaily, Security, ZtPool
 
 
@@ -94,21 +94,17 @@ class SqlPatternMarket:
         }
 
         bars: dict[str, tuple[Bar, ...]] = {}
-        fixed_bars = 0
         for row in rows:
             if row.code not in stocks:
                 continue
-            close = float(row.close)
-            volume, fixed = normalize_volume(int(row.volume), close, _as_float(row.amount))
-            fixed_bars += int(fixed)
             bars.setdefault(row.code, []).append(
                 Bar(
                     trade_date=row.trade_date,
                     open=float(row.open),
                     high=float(row.high),
                     low=float(row.low),
-                    close=close,
-                    volume=volume,
+                    close=float(row.close),
+                    volume=int(row.volume),
                     amount=_as_float(row.amount),
                     change_pct=_as_float(row.change_pct),
                 )
@@ -134,5 +130,4 @@ class SqlPatternMarket:
             stocks={code: stocks[code] for code in bars},
             bars={code: tuple(items) for code, items in bars.items()},
             limit_up=limit_up,
-            volume_unit_fixed_bars=fixed_bars,
         )
