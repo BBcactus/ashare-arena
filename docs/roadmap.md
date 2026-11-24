@@ -57,7 +57,7 @@ code_anchor: []
 | D | **MCP 工具清单** | ✅ 已补 → `docs/mcp-tools.md`（23工具/交易6对齐柜台/统一返回） | 完成 |
 | E | **采集任务调度表** | ✅ 已补 → `docs/collection-schedule.md`（进程/时间轴/锁与租约） | 完成 |
 | F | **前端页面结构** | ✅ 已补 → `docs/frontend-pages.md`（8页/组件树/数据获取/图表封装） | 完成 |
-| G | **回测引擎** | ✅ 已补 → `docs/backtest-engine.md`（同链路重放/防未来函数/评估指标） | 完成 |
+| G | **回测引擎** | ✅ 已补 → `docs/backtest-engine.md`（同链路重放/防未来函数/评估指标）；✅ 首个可跑基线（快照回放 + MA20 放量，item 178）→ `docs/backtest-baseline.md` | 完成（五档撮合/除权修正仍缺，见文档 §八） |
 | H | **安全细则** | ✅ 已补 → `docs/security.md`（认证/授权/防自激/apikey/注入/隔离） | 完成 |
 | I | **通知通道** | ✅ 已补 → `docs/notification.md`（三方向/通道/可靠性/优先级） | 完成 |
 | K | **测试规范** | ✅ 已补 → `docs/testing.md`（金字塔/精确单测/对拍/数据质量） | 完成 |

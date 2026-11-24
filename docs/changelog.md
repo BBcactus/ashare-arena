@@ -12,6 +12,15 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：清理不可复现的回测成绩陈述 + 订正文档里的过期计数（item 182，2026-11-24）
+
+- 为什么做：README/文档里流传过「打板确认回测 366 笔、胜率 55.7%、累计 +118%、盈亏比 1.98」这组成绩，但仓库里既没有产生它的代码，`git log -S` 也追不到来源。这类数字一旦被当成事实，后面所有「策略能不能赚钱」的判断都建在沙子上。
+- 出现位置（全仓 grep + 全历史 `git log -S`）：只有两处——`docs/backtest-baseline.md`（反例表）与 `docs/changelog.md` 的 item 178 条目。**README.md 与 docs/roadmap.md 当前及历史提交里都没有这组数字**；item 178 条目里「README/roadmap 里…」的表述无法由 git 佐证，但 changelog 是 append-only，旧条目保留原样，以本条为准。
+- 处理：`docs/backtest-baseline.md` 的反例行改写为事实陈述——补齐四个数字（366 / 55.7% / +118% / 1.98），明确写「来自项目前身的一次观测，本仓库无实现、不可复现」，并指向可跑的替代基线 `backend/scripts/backtest_baseline.py`。没有删任何仍能复现的事实。
+- 顺带的过期计数（明确错误才改）：MCP 工具数 README 三处（32/32/63）与 `CLAUDE.md` 一处（40）统一为 **79**（`mcp_server.py` 注册数、`test_mcp_tools_inventory.py` 的 `EXPECTED_TOOL_COUNT`、`docs/mcp-tools.md` §八 三方一致）；README 的「578 / 551 个后端测试」「35 个迁移」「用户端 17 页 + 管理后台 6 页」改为**不带数字**的表述（测试与迁移数随库和环境漂移，页面数已与 `pages/` 实际不符），只留可验证入口。
+- 留待 owner 定的口径（本次未改）：README「日线 1837 万根」「240+ 端点」「规范文档 40 份」；`docs/tool-descriptions.md` 的「40 个工具」（该文是历史诊断，单改数字会谎报 description 覆盖率）；`docs/verification-2026-11-23.md`「63 个」、`docs/merge-audit-2026-11-24.md`「78 个工具」等 dated 审计快照。
+- 门禁：`scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
+
 ### ✅ 已落地：成交量单位事故查根因 + 采集侧守卫 + 回补脚本（item 181，2026-11-24）
 
 - 为什么做：item 177 已在读侧用 `amount/close` 兜底归一（`volume_unit_fixed_bars`），但库里 `2026-11-20` 那 5572 行 `volume` 仍是「手」。兜底只能骗过读接口，事实行还是错的；而且**同一类错误还能再发生一次**——写入口没有任何校验。本片补根因、写侧守卫和一次性回补脚本（**脚本本片不执行**，等 owner 拍板）。
@@ -2241,3 +2250,15 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 测试：`test_role_gate.py` 14 条（owner full 买单被拒且落 rejected 审计 + 事件 / 卖单与撤单放行 / 交易角色与无 gate 行为不变 / 默认档案 / tools-list 过滤在三态 / prompt 分支 / 映射表覆盖 79 工具）；`test_role_gate_db.py` 3 条真库（`/agent/me` 回 role_kind=research、**REST `POST /api/v1/order` 返回 403 且 `data.code=role.trading_disabled`**、换交易角色不被角色闸门拦）。另更新 `test_migrations`（单头）、`test_strategy_seed` / `test_identity_preset_subscriptions`（23 预设、迁移覆盖 20 + 新增 3）。
 - 门禁（本 worktree 原文）：`pytest -q` → **2526 passed, 1 skipped, 2 failed**——两条失败都在 `tests/test_pattern_screening.py`，依赖 2026-11-20 的 volume 单位异常数据；该日数据已被 item 181 的回补修好（`volume*close < amount*0.02` 的行 0/5572），**在基线 386cba5 的独立 worktree 上同样失败**，与本片无关；`pytest tests/test_role_gate.py tests/test_role_gate_db.py -q` → 17 passed in 3.17s；`ruff check app tests` → All checks passed；`alembic heads` → 20261227_role_kind（单头）；`scripts/check_docs.py` → 0 error(s), 0 warning(s)；前端 `npm run typecheck` 通过、`npm run build` → ✓ built in 10.38s。
 - 剩余风险：①`run_profile`/`budget`/`output_contract` 只是数据，listener 还没按它执行（S3）；②前端只加了响应字段，没做按 kind 分组与「禁交易」徽标；③旧版 listener 仍会自称交易 agent（下单仍被用例层拒）；④`test_pattern_screening` 的两条断言绑定了「坏数据存在」，数据修好后会红，应改为构造数据或删掉该断言（另开切片）；⑤角色按 `name` 字符串绑定，改名不同步 agent（既有问题，本片未动）。
+### ✅ 已落地：回测基线（市场快照回放 + 策略接口 + MA20 放量实测）（item 178，2026-11-24）
+
+- 为什么做：`docs/backtest-engine.md` 只有口径规范、没有一行实现，README/roadmap 里「打板回测 366 笔胜率 55.7%」在仓库内 grep 不到、`git log -S` 也没有，**不可复现**。这一片给「策略能不能赚钱」一把可复现的尺子：还原任意交易日 T 的决策快照 + 一条最简单、可逐笔人工核对的基线。只加读路径 + 纯函数 + 脚本，不改上游采集、不写实盘/模拟盘、不下单、不碰 trading 撮合、不加 MCP 工具、不做前端。
+- 分层（DDD 四层，domain 零 IO）：`backend/app/strategy/domain/backtest.py`（`Bar` / `MarketSnapshot` / `Strategy` 协议 / `Ma20VolumeBreakout` / `Trade` / `simulate_trade` / `max_drawdown` / `compound` / `BacktestReport`）→ `application/backtest.py`（`MarketReplay` 只读 SQL → 快照；`replay_strategy` 按日重放 + 结算）→ `scripts/backtest_baseline.py`（`--days 20` / `--start --end` / `--json` / `--show-snapshot`）。涨停价、费用、ST 判定、交易日历全部复用 `shared/kernel/trading_rules` 与 `shared/infra/calendar`，不复制第二份。
+- 快照回放：一次 `kline_daily between window_start and window_end` 查询 + 每票游标切片（**严格 ≤ T**）；涨停池（T 日 15:05 后最终口径，连板高度取 `limit_days`）、情绪（`emotion_daily`）、板块强度（`sector_daily` `kind='industry'` 按成交额份额前 10）、证券名称（`securities`）各一条查询；执行价（T+1/T+2 开盘）**不进快照**，由 `ReplayData.opens` 单独存，策略返回之后才查。缺失/异常写 `gaps` 不填 0。实测 2026-11-24 快照：5585 只有 bar、涨停 54、最高 4 板、炸板 69、跌停 2、情绪「退潮」。
+- **防未来函数（四道闸，5 条测试钉住）**：①`_load_bars` SQL 上界到 `max(signal_dates)`；②`MarketSnapshot.__post_init__` 遇到 `bar.trade_date > trade_date` 抛 `FutureDataError`（`code="future_data"`，HTTP 422），不静默截断；③`MarketReplay._validate` 对晚于行情最后一天的日期直接报错（「回测不能用未来数据」）、非交易日抛 `NoTradingDayError`；④`Strategy.select(self, snapshot)` 只接快照，`inspect.signature` 断言参数恰好 `["self", "snapshot"]`——谁加 `session` / `opens` 参数，`test_strategy_signature_only_takes_snapshot` 立刻红。
+- 基线（MA20 + 放量 1.5× + 成交额 ≥ 5000 万 + 非 ST/退 + 当日非涨停，按量比取前 5 等权，T 收盘出信号 → T+1 开盘买 → T+2 开盘卖，费用按 `calc_fee`）：**最近 20 个交易日（2026-10-28..2026-11-24）85 笔、胜 30 负 55、胜率 35.29%、平均净收益 −1.517%/笔（毛 −1.416%、费用 −0.101%）、中位 −1.452%、累计 −23.467%、最大回撤 −25.626%、等权基准 −8.699%（日均 −0.471%）、日均超额 −1.046%**。最好 002685 +13.80%、最差 920489 −16.22%；17 个有成交日里 5 正 12 负。**为负是合理的**——窗口是退潮市（等权基准 −8.7%），日线「放量突破」在退潮期买的是最后一波接盘；它的价值是基准线：以后任何策略跑同一窗口都要先证明显著优于 −23.5% / −1.5% 每笔。
+- 数据口径事故（写进 `gaps`，不当 0）：**2026-11-20 全市场成交量口径异常**——`volume` 合计仅 1.08e9 股（正常 ~9e10）、`amount` 正常 1.43e12、VWAP 中位数 1155 元（正常 ~12），只有「手」混进「股」能解释。当日 5572 只票被 `find_volume_anomalies`（VWAP 偏离前 5 日中位数 5 倍）剔除，0 个信号；2026-11-23 另有 4 只票同样处理。
+- 已知偏差（写进 `docs/backtest-baseline.md` §五）：按开盘价全额成交无滑点 / 无成交量占比、T+1 开盘涨停后回落的票仍按开盘价成交、`securities` 只有 active 的 5927 只（已退市不在池 = 幸存者偏差）、不复权原价（`adj_*` 约 46% NULL、`hfq_close` 在 11-23/24 全 NULL，不能当复权源）——前四条偏乐观；剔除当日涨停票、停牌直接跳过偏悲观。
+- 测试：新增 `backend/tests/test_strategy_backtest.py` **27 条**（快照拒绝未来 bar / 乱序 / 停牌无 bar、`_validate` 未来日期与非交易日与空日历、策略签名与 `isinstance(Strategy)`、选股正例 + 跌破均线/量比不足/成交额不足/涨停/ST/量能异常五条过滤反例、top_n 截断、量能异常检测三条、费用与非法价、最大回撤、重放的 T+1→T+2 结算 / 一字板跳过 / 停牌跳过 / 窗口末端无法结算）。
+- 门禁（本 worktree，末行原文）：`pytest -q` → `2467 passed, 1 skipped, 15 warnings in 41.82s`（基线 2440 + 27 条）；`ruff check app tests scripts/backtest_baseline.py` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。无迁移、无前端改动、未重启 8700、未写库。
+- 剩余风险：①五档快照撮合 / 滑点 / 封单模拟未做（`docs/backtest-engine.md` §五档吃单）；②除权修正待 `adj_*` 回补后接上；③样本只有 20 个交易日 / 85 笔，统计上不足以下结论，只能当管道连通性证明 + 基准线（`--days 250` 可跑）；④`kline_daily.volume` 的「手/股」口径问题应在采集侧修（本片只在消费侧识别并跳过）。
