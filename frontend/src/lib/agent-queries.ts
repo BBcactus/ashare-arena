@@ -37,6 +37,9 @@ export function useAgentMe(agentId: number | null) {
     enabled: agentId != null,
     retry: false,
     staleTime: 30_000,
+    // `online` 是 listener 心跳（服务端 TTL 90s）：15s 轮一次，执行端上下线
+    // 前端最多晚 15s 知道，不至于一直显示旧状态
+    refetchInterval: 15_000,
   });
 }
 

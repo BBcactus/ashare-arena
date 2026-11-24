@@ -100,6 +100,29 @@ listener 认领后**不再自己拼消息**（不调 start_message/chunk/finish�
 - 序号由服务端 `UPDATE agent_conversation SET last_sequence=last_sequence+N RETURNING` 原子分配，并发写不撞号。
 - `chat_message` 部分唯一索引 `(agent_id, batch_id) WHERE role='agent'`：一轮只物化一条气泡，重复 `done` 幂等。
 
+**发出去就有回执**：`SendDirective` 落完用户消息后立刻往本轮 batch 写一条 `progress`
+（`source_event_id={batch_id}:ack`，内容「已投递，等待 agent 认领」）。在此之前「发消息」到
+「listener 认领」之间服务端一条事件都没有，前端只能本地计时，看起来像卡住。
+
+### 3.2 离线队列：醒来把这批未处理消息合并成一轮
+
+agent 不在线时照常允许发消息，消息落 `chat_message` 不丢。合并规则（不新增表）：
+
+- **队列 = 未处理的用户消息**：`role=user` + 有 `batch_id` + **同 batch 还没有 `role=agent` 的
+  回复**，且消息 id ≥ 触发这次唤醒的那条（`after_id`）。id 下界保证上一轮已经合并过的旧消息
+  不会在下一轮被重复发送——不需要另写「已处理」标记。
+- **只醒一次**：`human.directive`（P0）也进合并闸——同一 agent 队列里已有一条未认领的 directive
+  唤醒时，后续消息只落事件、不再入队（`PublishEvent.COALESCED_WAKE_TYPES`）。事件本身逐条落库，
+  消息不丢；不能靠「一次认领多条」来合并，因为 listener 刻意 `limit=1`（多认领会把排队 run
+  留在无心跳状态被判超时，见 item 168 的重投环）。
+- **一轮 = 最新一条消息的 batch**：listener 认领后取未处理消息（`GET /agent/chat/pending`），
+  合并成一段 prompt（每条前面标发送时间，`_directive_lines` 渲染），`batch_id` 取**最新一条**
+  未处理消息的 batch。前端 `activeBatchId` 本来就是「最后一条还没有 agent 回复的用户消息」，
+  正好对上，不用改 SSE 协议。`done` 事件 payload 与物化后的 `chat_message.meta` 里带
+  `merged_batch_ids`，前端可据此把这几条气泡归到同一轮回复下。
+- 取舍：合并轮失败（`error` 终态）时被合并的旧消息仍算「未处理」，下一条消息会带着它们重试一次；
+  这是有意的——宁可多带一句上下文，也不要静默丢掉 owner 说过的话。
+
 ## 4. 事件中枢（shared/events）—— 核心组件
 
 平台与 agent 之间的一切通信都经过**持久化事件中枢**，不是进程内瞬时总线：

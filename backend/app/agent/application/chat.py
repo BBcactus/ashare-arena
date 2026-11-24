@@ -19,10 +19,11 @@ from app.agent.domain.models import (
     RECALL_WINDOW_SECONDS,
     ChatMessage,
     ChatRole,
+    ConversationEventKind,
     RecallActor,
     direct_message_recallable,
 )
-from app.agent.domain.ports import AgentRepositoryPort
+from app.agent.domain.ports import AgentRepositoryPort, ConversationRepositoryPort
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound
@@ -59,6 +60,9 @@ def _message(message: ChatMessage) -> dict:
 
 ATTACHMENT_PLACEHOLDER = "[附件]"
 
+#: 发消息回执的文案（前端渲染成状态行，不是正文）
+ACK_PENDING = "已投递，等待 agent 认领"
+
 
 def _attachment_brief(items) -> list[dict]:
     """给事件 payload 用的附件摘要：listener 会把它整段打进 prompt，agent 才知道用户传了什么。"""
@@ -85,6 +89,28 @@ class ListMessages:
         return [_message(m) for m in messages]
 
 
+class ListPendingDirectives:
+    """还没被处理的用户指令（listener 合并发送用）。
+
+    owner 离线时照常能发消息：消息落在 `chat_message` 里等唤醒。agent 回来后的**第一轮**
+    把这一批合并成一次 prompt（见 `docs/agent-bridge.md` §4），而不是一条消息起一轮
+    CLI——不合并的话「离线发 5 条」= 回来跑 5 轮，每轮都要重灌四段上下文。
+    """
+
+    def __init__(self, repo: AgentRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(
+        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+    ) -> list[dict]:
+        if limit < 1 or limit > 200:
+            raise InvalidArgument("limit 必须在 1..200")
+        messages = await self.repo.list_pending_directives(
+            agent_id=agent_id, after_id=after_id, limit=limit
+        )
+        return [_message(m) for m in messages]
+
+
 class SendDirective:
     """用户指令：落库 + 投 `human.directive` 定向事件（唤醒该 agent，权限 full）。"""
 
@@ -93,10 +119,13 @@ class SendDirective:
         repo: AgentRepositoryPort,
         events: PublishEvent,
         store: AttachmentStore | None = None,
+        conversations: ConversationRepositoryPort | None = None,
     ) -> None:
         self.repo = repo
         self.events = events
         self.store = store or AttachmentStore()
+        # 不传就不写回执（旧调用方 / 单测）：回执是「让前端 1 秒内有状态」，不是投递前提
+        self.conversations = conversations
 
     async def execute(
         self,
@@ -165,6 +194,7 @@ class SendDirective:
                 trace_id=trace_id,
             )
         )
+        await self._ack(agent_id=agent_id, batch_id=batch_id)
         return {
             "message": _message(message),
             "event_id": receipt.event.id,
@@ -172,6 +202,31 @@ class SendDirective:
             "batch_id": batch_id,
             "deduped": False,
         }
+
+    async def _ack(self, *, agent_id: int, batch_id: str | None) -> None:
+        """发消息即回执：往本轮 batch 写一条 `progress`。
+
+        「发出去」到「listener 认领」之间服务端原本一条事件都没有，前端只能本地计时，
+        看起来像卡住。这条 progress 让状态条立刻有内容；listener 认领时会发 `reset`，
+        状态自然切到「开始跑」。没有 batch（老入口不发 client_message_id）就跳过。
+        """
+        if not batch_id or self.conversations is None:
+            return
+        conversation = await self.conversations.get_or_create_conversation(
+            agent_id=agent_id
+        )
+        # source_event_id 固定 → 同一 client_message_id 重发不会堆出多条回执
+        await self.conversations.append_events(
+            conversation_id=conversation.id,
+            batch_id=batch_id,
+            events=[
+                (
+                    ConversationEventKind.PROGRESS,
+                    {"message": ACK_PENDING},
+                    f"{batch_id}:ack",
+                )
+            ],
+        )
 
 
 class AppendAgentReply:

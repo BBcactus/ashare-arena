@@ -660,6 +660,45 @@ class SqlAgentRepository:
             for m in messages
         ]
 
+    async def list_pending_directives(
+        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+    ) -> list[ChatMessage]:
+        """未处理的用户指令（按 id 升序）：同 `batch_id` 还没有 agent 回复。
+
+        `after_id` 是触发这次唤醒的那条消息 id——只取它及其之后的，成功合并过一轮的
+        旧消息（id 更小）自然不再入选，不需要另写「已处理」标记。
+        """
+        answered = (
+            select(ChatRow.batch_id)
+            .where(
+                ChatRow.agent_id == agent_id,
+                ChatRow.role == ChatRole.AGENT.value,
+                ChatRow.batch_id.is_not(None),
+            )
+            .scalar_subquery()
+        )
+        stmt = (
+            select(ChatRow)
+            .where(
+                ChatRow.agent_id == agent_id,
+                ChatRow.role == ChatRole.USER.value,
+                ChatRow.batch_id.is_not(None),
+                ChatRow.batch_id.not_in(answered),
+            )
+            .order_by(ChatRow.id)
+            .limit(limit)
+        )
+        if after_id is not None:
+            stmt = stmt.where(ChatRow.id >= after_id)
+        messages = [_chat(row) for row in (await self.session.execute(stmt)).scalars()]
+        if not messages:
+            return []
+        by_message = await self.chat_attachments(message_ids=[m.id for m in messages])
+        return [
+            replace(m, attachments=by_message.get(m.id, [])) if m.id in by_message else m
+            for m in messages
+        ]
+
     async def latest_chat_messages(
         self, *, agent_ids: list[int]
     ) -> dict[int, ChatMessage]:

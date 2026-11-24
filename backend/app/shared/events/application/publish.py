@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 # 回灌防护窗口在 `domain/matching.py`（重放共用同一口径），这里保留可导入的名字。
 __all__ = [
+    "COALESCED_WAKE_TYPES",
     "DEFAULT_MAX_WAKES_PER_DAY",
     "REFLOW_GUARD_SECONDS",
     "SKIP_COALESCED",
@@ -72,6 +73,12 @@ SKIP_WAKE_BUDGET = "wake_budget"
 SKIP_TOKEN_BUDGET = "token_budget"
 SKIP_COALESCED = "coalesced"
 SKIP_ENQUEUE_CONFLICT = "enqueue_conflict"
+
+#: P1/P2 之外也要合并唤醒的事件类型：人发来的指令离线排队时只叫醒一次。
+#: 事件本身照旧逐条落库（消息不丢），listener 醒来把「同 batch 还没回复的用户消息」
+#: 合成一轮 prompt（`agent/application/chat.py` 的 `ListPendingDirectives`）——
+#: 不加这一条，owner 离线连发 5 条 = agent 回来跑 5 轮 CLI。
+COALESCED_WAKE_TYPES = frozenset({"human.directive"})
 
 # 事件落库后的旁路钩子（(store, event) -> None）。辅助链路必须自己兜异常：
 # 事件中枢是核心链路，一个通知失败不能让整条业务链回滚。
@@ -304,10 +311,14 @@ class PublishEvent:
                     if tokens >= token_limit:
                         skip(policy.agent_id, SKIP_TOKEN_BUDGET)
                         continue
-            # 合并：P1/P2 同类事件只留一条未认领的唤醒（agent 醒来后读事件流看全量）
-            if record.severity != 0 and await self.store.has_pending_wake(
-                policy.agent_id, record.type
-            ):
+            # 合并：同类事件只留一条未认领的唤醒（agent 醒来后读事件流看全量）。
+            # P1/P2 无差别合并；单聊 `human.directive` 也合并——agent 离线时连发多条，
+            # 醒来由 listener 合并成一轮，队列里只留一条唤醒（否则 N 条消息 = N 轮 CLI）。
+            # 群聊 directive 带 `room_id`（语义是「这条消息 @ 了你」），不能并。
+            coalesce = record.severity != 0 or (
+                record.type in COALESCED_WAKE_TYPES and not record.payload.get("room_id")
+            )
+            if coalesce and await self.store.has_pending_wake(policy.agent_id, record.type):
                 skip(policy.agent_id, SKIP_COALESCED)
                 continue
             enqueued = await self.store.enqueue_wake(
