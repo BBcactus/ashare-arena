@@ -126,14 +126,15 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 
 ## 5. 常用命令
 
-- **一键起前后端**：项目根目录 `.\start-dev.ps1`（会先清掉旧的 8700 进程树，再各开一个窗口；关窗口即停；`npm run dev` 与启动脚本检测到 `frontend\node_modules\.bin\vite.cmd` 缺失时会自动 `npm install`）
-- 后端：`cd backend && .venv/Scripts/activate && python run.py`
+- **一键起前后端**：项目根目录 `.\start-dev.ps1 [-SkipMiddlewareCheck]`（Windows）/ `./start-dev.sh [--skip-middleware-check]`（macOS/Linux，未实测）。会先清掉旧的 8700 进程树再起服务；中间件地址从 `backend/.env` 的 `DATABASE_URL` / `REDIS_URL` 解析；前端依赖缺失时自动 `npm install`
+- 后端：`cd backend && source .venv/bin/activate && python run.py`（Windows：`.\.venv\Scripts\activate`）
   - `run.py` 不用 `uvicorn --reload`：它用 watchfiles 盯 `app/`，有改动就 kill 旧 worker 再拉起新的。Windows 上 uvicorn 的 reload 靠给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE/事件流长连接会让它永久卡在「Reloading...」，新 worker 永不启动。
-  - ⚠️ 停后端**不要用 `Stop-Process -Id`**：`--reload` 在 Windows 上是 reloader + worker 两进程，只杀父会让 worker 变孤儿继续占着 8700，而 netstat 显示的是已死父 PID（「幽灵进程」）。用 `taskkill /F /T /PID <pid>` 或直接跑 `.\start-dev.ps1`
+  - ⚠️ 停后端（Windows）**不要用 `Stop-Process -Id`**：reloader + worker 两进程，只杀父会让 worker 变孤儿继续占着 8700，而 netstat 显示的是已死父 PID（「幽灵进程」）。用 `taskkill /F /T /PID <pid>` 或直接跑 `.\start-dev.ps1`
 - 前端：`cd frontend && npm run dev`（代理 `/api` → 8700）
-- 数据库：`cd docker && docker compose up -d`
-- 历史数据回补：`cd backend && .venv/Scripts/activate && python -m scripts.bootstrap_history --years 3`（首次部署必跑，只补缺可重跑；见 `docs/data-bootstrap.md`）
-- Listener（本地唤醒执行端）：`cd backend && .venv/Scripts/activate && python -m app.agent.listener --cli claude --notes ~/notes.md`
+- 中间件：WSL 里的 PG16（`127.0.0.1:5432`）或 `cd docker && docker compose up -d`（宿主机 **15432**（PG）/ **16379**（Redis），改端口要同步 `backend/.env`）。Redis 是目标态依赖，**当前代码不连，可以不启**
+- **首次数据顺序**（不能换，跳过会安静采空）：`alembic upgrade head` → `python -m scripts.sync_marketdata --what index`（交易日历）→ `--what float-shares`（`securities` 主数据 + 流通股本）→ `python -m scripts.bootstrap_history --dry-run` → `--years 3`（见 `docs/data-bootstrap.md`）
+- 五平台（Windows+WSL / Windows 原生 / Windows+Docker / macOS / Linux）完整命令、验证门、坑表：`docs/deploy-local.md`
+- Listener（本地唤醒执行端）：`cd backend && source .venv/bin/activate && python -m app.agent.listener --cli claude --notes ~/notes.md`（Windows 激活命令同上）
 
 ## 6. 开发工作流
 

@@ -2,9 +2,9 @@
 title: 历史数据回补
 aliases: [Data Bootstrap, 历史数据初始化, 回补]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-25
 tags: [doc/spec, domain/marketdata, domain/system]
-code_anchor: [backend/scripts/bootstrap_history.py, backend/app/marketdata/application/collect_daily_kline.py, backend/app/main.py]
+code_anchor: [backend/scripts/bootstrap_history.py, backend/scripts/sync_marketdata.py, backend/app/marketdata/application/sync_runner.py, backend/app/marketdata/application/collect_daily_kline.py, backend/app/shared/infra/calendar.py, backend/app/main.py]
 ---
 
 # 历史数据回补（Data Bootstrap）
@@ -38,28 +38,44 @@ code_anchor: [backend/scripts/bootstrap_history.py, backend/app/marketdata/appli
    全库（后端、MCP、前端）统一用 ratio；存成 `1.59` 会让页面放大 100 倍。
    `f58` 是振幅，别拿错。
 
-## 3. 初次部署：三步
+## 3. 初次部署：五步，顺序不能换
 
-```powershell
+```bash
 cd backend
-# 1. 起库（WSL 或 docker）并建表
+source .venv/bin/activate          # Windows: .\.venv\Scripts\activate
+
+# 1. 建表
 alembic upgrade head
-
-# 2. 先看要发多少请求、大概多久（不发真实请求）
-.venv/Scripts/python.exe -m scripts.bootstrap_history --dry-run
-
-# 3. 真回补：默认 3 年、全市场 active 代码
-.venv/Scripts/python.exe -m scripts.bootstrap_history --years 3
+# 2. 交易日历：index_kline 全历史（默认 sh/sz/cyb/kc50/bj50/hs300 六条指数）
+python -m scripts.sync_marketdata --what index
+# 3. 证券主数据 + 流通股本（写入 securities：上市日 + float_shares）
+python -m scripts.sync_marketdata --what float-shares
+# 4. 先看要发多少请求、大概多久（不发真实请求）
+python -m scripts.bootstrap_history --dry-run
+# 5. 真回补：默认 3 年、全市场 active 代码
+python -m scripts.bootstrap_history --years 3
 ```
 
+**为什么第 2、3 步必须排在回补前面**（跳过它们不会报错，只会悄悄采空）：
+
+- `bootstrap_history` 的股票池来自 `securities` 表；表空时 universe 为空，
+  `collect_daily_kline` 直接返回 gap、一条都不采
+  （`backend/app/marketdata/application/collect_daily_kline.py:141-151`：`securities 里没有 active 代码，先初始化证券主数据`）。
+  所以第 4 步 `--dry-run` 要看 `codes_from`：正常是 `"securities"`；显示 `"全市场规模估算"`
+  就说明第 3 步没落库（此时 `codes` 是写死的估算值，不是真实股票池），别往下跑。
+- 历史交易日来源是 `index_kline` 里出现过的日期（`backend/app/shared/infra/calendar.py:3`）。
+  指数日线没采，交易日历就是空表，「昨日」回溯、盘中/盘后判断、采集对齐全部失准。
+- 第 3 步的任务名是历史的 `float-shares`，落的是 `securities` 表；`securities` 是同一任务的规范别名
+  （`backend/app/marketdata/application/sync_runner.py` 的 `DAILY_TABLE_WHAT`），两个名字只跑一次。
+
 - **耗时**：全市场约 5900 只、一只一个请求、默认 0.9s 节流，**约 1–2 小时**；
-  `--dry-run` 会按行数估一个值。
+  `--dry-run` 按股票数估一个值（`requests` / `estimated_minutes`），不发真实请求。
 - **可中断可重跑**：随时 Ctrl-C，重跑只补没写进去的日期；单只失败只记 gap，不中断整轮。
 - **只补缺不覆盖**：已有的历史行是权威，回补不会改写它们。
 
 常用变体：
 
-```powershell
+```bash
 # 只补指定代码（调试 / 单票补洞）
 python -m scripts.bootstrap_history --years 1 --codes 600000,000001
 
@@ -91,7 +107,7 @@ python -m scripts.bootstrap_history --years 3 --throttle 1.2
 | `zt_pool` / `zb_pool` / `dt_pool` / `lhb_*` / `sector_daily` / `index_kline` … | ✅ `sync_marketdata.py` 对应 `--what` |
 | `auction_daily` / `margin_trade_daily` / `market_intraday` / `news` | ❌ 时点快照，上游不提供历史，缺就写 gap |
 | `pool_flow` / `overseas_kline` | ⚠️ 有日更生产者（`pool-flow` / `overseas`，见 `docs/collection-schedule.md`），但**不做历史回补**：`overseas` 每次带近 520 根可自愈近期缺口，`pool-flow` 只能按「已落库的池子×成分×资金流」重算当日 |
-| `securities` | ❌ 无采集入口，需人工导入 |
+| `securities` | ✅ `python -m scripts.sync_marketdata --what float-shares`（同一任务的规范别名）；全市场证券主数据 + 流通股本，新股拿到真实上市日才 INSERT |
 
 ## 7. 单位与口径速查
 

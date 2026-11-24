@@ -15,14 +15,16 @@ ashare-arena（缅A竞技场）是一个 **AI A 股模拟盘竞技场**：Claude
 - **Python 3.12+**
 - **Node 20+**（前端）
 - **PostgreSQL 16**（必须；测试与迁移都依赖它）
-- **Redis 7**（后端启动会连；只跑测试可以先不管）
+- **Redis 7**（可选：目标态依赖，当前代码不连缓存——缓存走进程内 TTLCache，可以不启动）
 
-Windows 开发环境默认用 WSL 里的 PostgreSQL 16 / Redis 7。任何系统都可以用 Docker 起一份：
+Windows 开发环境默认用 WSL 里的 PostgreSQL 16。任何系统都可以用 Docker 起一份：
 
 ```bash
 docker compose -f docker/docker-compose.yml up -d
 # 宿主机端口 15432（PG）/ 16379（Redis），避开本机 5432 / 6379
 ```
+
+五个平台（Windows+WSL / Windows 原生 / Windows+Docker / macOS / Linux）的完整命令、验证门与坑表见 [docs/deploy-local.md](docs/deploy-local.md)。
 
 ### 1. 后端
 
@@ -37,6 +39,13 @@ cp .env.example .env      # Windows: copy .env.example .env
 # 把 .env 里的 CHANGE_ME 换成本机真实密码；若用 docker compose，记得把端口改成 15432 / 16379
 
 alembic upgrade head      # 建表 / 升级到最新迁移
+
+# 首次部署还要按顺序初始化数据，否则回补会安静地采空（见 docs/data-bootstrap.md）
+python -m scripts.sync_marketdata --what index          # 交易日历（index_kline）
+python -m scripts.sync_marketdata --what float-shares   # securities 主数据 + 流通股本
+python -m scripts.bootstrap_history --dry-run           # 先看请求量（codes_from=「全市场规模估算」= 上两步没落库）
+python -m scripts.bootstrap_history --years 3           # 回补个股日线
+
 python run.py             # http://localhost:8700 ，改 app/ 自动重启
 ```
 
@@ -50,9 +59,9 @@ npm install
 npm run dev               # http://localhost:5173 ，/api 代理到 8700
 ```
 
-### 3. 一键启动（Windows）
+### 3. 一键启动
 
-项目根目录执行 `.\start-dev.ps1`：会先清旧进程，再各开一个窗口分别跑前后端，并自动跑 `alembic upgrade head`。
+项目根目录执行 `.\start-dev.ps1`（Windows，`-SkipMiddlewareCheck` 可跳过中间件探测）或 `./start-dev.sh`（macOS/Linux，**未实测**）：会先清旧进程，再起前后端，并自动跑 `alembic upgrade head`。中间件地址从 `backend/.env` 的 `DATABASE_URL` / `REDIS_URL` 解析；Redis 探测不到只警告。
 
 ### 4. 验证跑通了
 

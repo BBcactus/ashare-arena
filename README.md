@@ -97,42 +97,47 @@ graph TD
 
 ## 快速开始
 
-本地中间件默认用 WSL（Ubuntu-24.04）里的 PostgreSQL 16 + Redis 7：库 `ashare_arena`、角色 `ashare_arena_app`，连接串写在 `backend/.env`（不入库）。两个服务随发行版启动自动拉起。
+需要 Python 3.12、Node.js LTS、PostgreSQL 16。Redis 是目标态依赖，**当前代码不连**（缓存走进程内 TTLCache），可以不启动。
+
+**路径 A：中间件在 WSL（Ubuntu-24.04），代码在 Windows**
 
 ```powershell
-# 0. 确认 WSL 中间件在跑
+# 0. 确认 WSL 里的 PG 在跑（库 ashare_arena、角色 ashare_arena_app，服务随发行版自启）
 wsl -d Ubuntu-24.04 -u root service postgresql status
-wsl -d Ubuntu-24.04 -u root service redis-server status
 
 # 1. 后端
 cd backend
 python -m venv .venv && .\.venv\Scripts\activate
 pip install -e ".[dev]"
-copy .env.example .env    # 把 CHANGE_ME 换成本机真实密码（PG / Redis 各一套）
-alembic upgrade head      # 迁移集中在 backend/alembic，URL 取自 .env
+copy .env.example .env    # DATABASE_URL 里的 CHANGE_ME 换成本机真实密码
+
+# 2. 建表 → 交易日历 → 证券主数据 → 回补个股日线（顺序不能换，理由见 docs/data-bootstrap.md）
+alembic upgrade head
+python -m scripts.sync_marketdata --what index
+python -m scripts.sync_marketdata --what float-shares
+python -m scripts.bootstrap_history --dry-run   # 先看请求量与耗时；codes_from 是「全市场规模估算」= 上两步没落库
+python -m scripts.bootstrap_history --years 3   # 全市场约 1–2 小时，可中断可重跑
 python run.py             # 端口 8700；watchfiles 监督，改 app/ 自动重启
-```
 
-```powershell
-# 1.5 初始化历史数据（首次部署必跑；全市场约 1–2 小时，可中断可重跑）
-python -m scripts.bootstrap_history --dry-run   # 先看请求量与预估耗时
-python -m scripts.bootstrap_history --years 3   # 真回补个股日线，只补缺不覆盖
-```
-
-历史行情不随仓库分发，由部署方从公开源自己采一遍（口径、耗时、增量任务见 [docs/data-bootstrap.md](docs/data-bootstrap.md)）。
-
-```powershell
-# 2. 前端
+# 3. 前端（另开一个窗口）
 cd frontend
-npm install               # 首次安装；npm run dev 检测到 node_modules/.bin/vite 缺失时也会自动补
-npm run dev               # http://localhost:5173，/api 代理到 8700
+npm install && npm run dev   # http://localhost:5173，/api 代理到 8700
 ```
 
-也可以直接在项目根目录跑 `.\start-dev.ps1`：先清掉旧的 8700 进程树，再给前后端各开一个窗口，关窗口即停。前端依赖缺失（`node_modules\.bin\vite.cmd` 不存在）时，脚本会先在 `frontend` 下自动 `npm install`，不需要手动装。
+**路径 B：中间件用 Docker**（避开 WSL 的 5432 / 6379，宿主机端口 15432 / 16379）
 
-> ⚠️ 不要用 `uvicorn --reload`：Windows 上它给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE 长连接会让它永久卡在「Reloading...」。停服务也不要只 `Stop-Process`，`--reload` 是父子两进程，用 `taskkill /F /T /PID <pid>`。
->
-> 需要与 WSL 服务隔离的干净环境时用 Docker：`docker compose -f docker/docker-compose.yml up -d`，宿主机端口 15432 / 16379（避开 WSL 的 5432 / 6379），用 `DATABASE_URL` / `REDIS_URL` 覆盖 `.env`。
+```powershell
+docker compose -f docker/docker-compose.yml up -d
+# backend/.env 换成 docker 口径（compose 默认用户 postgres / 密码 postgres / 库 ashare_arena）：
+#   DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:15432/ashare_arena
+# 之后与路径 A 的第 1–3 步完全一致
+```
+
+也可以直接在项目根目录跑 `.\start-dev.ps1`（Windows；中间件地址从 `backend/.env` 读，`-SkipMiddlewareCheck` 跳过检查）或 `./start-dev.sh`（macOS/Linux，未实测）：先清掉旧的 8700 进程树，再起前后端。
+
+> ⚠️ 不要用 `uvicorn --reload`：Windows 上它给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE 长连接会让它永久卡在「Reloading...」。停服务用 `taskkill /F /T /PID <pid>`，只 `Stop-Process` 会留下孤儿 worker。
+
+其它平台（Windows 原生 PG16 / macOS / Linux）的命令、验证步骤与坑表见 [docs/deploy-local.md](docs/deploy-local.md)。
 
 ### 接入一个 agent
 

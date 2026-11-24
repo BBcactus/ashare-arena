@@ -2,7 +2,7 @@
 title: 文档总览（LLM Wiki 入口）
 aliases: [Docs Index, 文档索引, MOC]
 status: living
-updated: 2026-11-24
+updated: 2026-11-25
 tags: [doc/index, domain/shared]
 code_anchor: [docs, scripts/check_docs.py]
 ---
@@ -32,6 +32,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 写前端页面 | `frontend/CLAUDE.md` | **[standards/](standards/README.md)（先读，参数/单位/时间/组件/标签全在这里）** → [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
 | 改接口参数 / 字段 / 单位 | **[standards/api-contract](standards/api-contract.md)** | [api-reference](api-reference.md) → [data-model](data-model.md) → [consistency-audit-2026-11-23](consistency-audit-2026-11-23.md)（台账） |
 | 排障 / 查审计 | [observability](observability.md) | [event-catalog](event-catalog.md) → [security](security.md) → [deployment](deployment.md) |
+| 在本地/新机器上跑起来 | [deploy-local](deploy-local.md) | [data-bootstrap](data-bootstrap.md)（初始化数据顺序）→ [collection-schedule](collection-schedule.md) |
 | 定新术语 / 新领域 | [glossary](glossary.md) | [architecture](architecture.md) → [config-and-decoupling](config-and-decoupling.md) |
 | 看接下来做什么 | [roadmap](roadmap.md) | [next-slices](next-slices.md) → [changelog](changelog.md)（已完成） |
 
@@ -49,6 +50,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [security](security.md) | 认证 / 授权 / 防自激 / apikey |
 | [testing](testing.md) | 测试金字塔 / 交易规则精确单测 / 对拍 |
 | [deployment](deployment.md) | 环境隔离 / CI/CD / 备份 / 监控 |
+| [deploy-local](deploy-local.md) | 本地跑起来：五平台矩阵 / 初始化五步 / 验证门 / 坑表 |
 | [reuse-and-build](reuse-and-build.md) | 复用四档清单 / 数据源决策 |
 | [prompt-protocol](prompt-protocol.md) | 提问协议与斜杠命令 |
 
