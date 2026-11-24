@@ -49,7 +49,8 @@ from app.marketdata.domain.models import (
     SectorFlow,
     SectorFlowPoint,
     SectorMember,
-    ShareCapital,
+    SecurityMaster,
+    SecuritySyncResult,
     SprintStock,
     StockExtras,
     ZbStock,
@@ -68,7 +69,7 @@ from app.marketdata.domain.ports import (
     NewsSourcePort,
     QuotePort,
     RankingPort,
-    ShareCapitalPort,
+    SecurityMasterPort,
     StockProfilePort,
     SyncRepository,
     TradingCalendarPort,
@@ -82,7 +83,7 @@ PROTOCOLS = (
     ZtReasonPort,
     StockProfilePort,
     RankingPort,
-    ShareCapitalPort,
+    SecurityMasterPort,
     DepthPort,
     DepthBatchPort,
     KlinePort,
@@ -185,16 +186,16 @@ class TemplateAdapter:
         """
         raise _todo("get_ranking")
 
-    # ---- ShareCapitalPort：流通股本 -----------------------------------------
+    # ---- SecurityMasterPort：证券主数据 --------------------------------------
 
-    async def get_share_capital(self) -> list[ShareCapital]:
-        """全市场流通股本（换手率的分母）。
+    async def get_security_master(self) -> list[SecurityMaster]:
+        """全市场证券主数据（代码/名称/行业/上市日/股本）。
 
-        返回：`list[ShareCapital]`；停牌/无价的代码不出现（宁缺不填 0）。
-        口径：`float_shares` 单位是**股**；`as_of` 是这份股本的快照时刻。
-        不实现：`/market/ranking` 的换手率恒为 null（分母拿不到），排行仍可读其它列。
+        返回：`list[SecurityMaster]`；停牌/待上市的票也返回，但股本与自己拿不到的字段为 None。
+        口径：`listed_date` 只认上游真实值；`float_shares` 单位是**股**。
+        不实现：`securities` 无写入源 → 换手率分母与新股上市日都拿不到。
         """
-        raise _todo("get_share_capital")
+        raise _todo("get_security_master")
 
     # ---- DepthPort / DepthBatchPort：五档盘口 --------------------------------
 
@@ -423,20 +424,20 @@ class TemplateAdapter:
         """重算当日题材聚合。返回写入行数。"""
         raise _todo("rebuild_theme_daily")
 
-    async def update_float_shares(
+    async def sync_security_master(
         self,
-        rows: Sequence[ShareCapital],
+        rows: Sequence[SecurityMaster],
         *,
         as_of_date: date,
         ingested_at: datetime,
-    ) -> tuple[int, list[str]]:
-        """刷新已有证券行的流通股本。
+    ) -> SecuritySyncResult:
+        """落证券主数据：新代码有上市日才插；已有行只补 NULL 上市日 + 刷股本。
 
-        返回：`(更新行数, 库里没有的代码)`——后者进 gap，别插半成品主数据。
-        口径：只 UPDATE `securities` 已有行（`float_shares` 单位股、`float_shares_as_of` 是快照日）。
+        口径：`listed_date` 非空值一律不覆盖；股本 `float_shares` 单位股、
+        `float_shares_as_of` 是快照日；上游没给就留空，不猜。
         不实现：换手率分母拿不到 → `/market/ranking` 的 `turnover_rate` 为 null。
         """
-        raise _todo("update_float_shares")
+        raise _todo("sync_security_master")
 
     async def upsert_market_intraday(self, row, *, ingested_at: datetime) -> int:
         """写一行盘中情绪快照。返回写入行数；按 (trade_date, captured_at) 幂等。"""

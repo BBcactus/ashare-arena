@@ -10,7 +10,8 @@
 `emotion`（盘面情绪日表）、`flows`（个股资金流）、`themes`（题材标签+题材榜）、`minute`（5 分钟线）、
 `seal`（封单快照）、`kline`（个股日线回补最近 30 天，只补缺）、
 `overseas`（10 条外盘指数日线）、`margin`（两融最新一行）、`pool-flow`（按同交易日已落库数据重算池内资金流）、
-`float-shares`（全市场流通股本 → `securities.float_shares`，换手率的分母；只刷已有行，不建主数据）。
+`float-shares`（全市场证券主数据 + 流通股本 → `securities`：新股拿到真实上市日才插入，已有行只补
+NULL 上市日、刷 `float_shares`；`securities` 是同一任务的规范别名）。
 默认全跑（不含 flows/themes/minute/seal/kline，它们按池子/全市场逐只取，单独触发更合适；
 `overseas`/`margin`/`pool-flow`/`float-shares` 也不在默认里：外盘与大表重刷代价高、
 流通股本是日更主数据，交给调度或单独触发）。
@@ -53,7 +54,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=",".join(ALL_WHAT),
         help=(
             "逗号分隔：pools,lhb,sector,sector-flow,members,index,emotion,flows,themes,"
-            "minute,seal,kline,float-shares"
+            "minute,seal,kline,float-shares,securities"
         ),
     )
     parser.add_argument("--date", default=None, help="交易日 YYYY-MM-DD（pools/lhb/sector 用）")

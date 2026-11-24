@@ -27,7 +27,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
 | 15:10 | `kline-daily` 个股日线回补（收盘后当日截面走 `clist` 批量快照，历史缺口逐只只补缺，见下节） | `kline_daily` |
-| 15:15 | `float-shares` 全市场流通股本（`clist` 的 `f21`÷`f2`，只 UPDATE 已有 `securities` 行） | `securities.float_shares` |
+| 15:15 | `float-shares` 证券主数据 + 流通股本（`clist` 的 `f26` 上市日、`f21`÷`f2` 股本；新代码拿到上市日才 INSERT，已有行只补 NULL 上市日 + 刷股本） | `securities` |
 | 15:20 / 15:21 | `flows` 个股资金流（**全市场**：当日 `kline_daily` 全体代码）/ `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
@@ -69,6 +69,10 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > （`KLINE_READY`），股本必须比定格早到，否则会出现「日线有了、分母还没有」的空窗；15:15 与 15:10 的日线回补、15:20 的
 > 资金流各错开 5 分钟。任务是**只 UPDATE 不 INSERT**：股本列不构成主数据，缺的代码进 `gap` 等人工补 `securities`，
 > 免得插进 `market/board/listed_date` 全空的半成品行让日线采集误判。跑一次约 56 秒（60 页 × 0.9s 节流）。
+>
+> **item 193（2026-11-24）**：同一任务现在也写证券主数据——`clist` 同时取 `f14`/`f26`/`f100`，新代码**拿到真实上市日才 INSERT**，
+> 已有行只在 `listed_date IS NULL` 时补、非空一律不覆盖（上游不一致只 warning）；股本列仍只在上游有值时刷。
+> 上面 item 172 的「只 UPDATE 不 INSERT」只描述当时的范围，现行口径以本条为准。CLI 也可用 `--what securities`（同一任务，跑一次）。
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）。
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。

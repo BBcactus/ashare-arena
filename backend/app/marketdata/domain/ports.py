@@ -27,7 +27,8 @@ from app.marketdata.domain.models import (
     SectorFlow,
     SectorFlowPoint,
     SectorMember,
-    ShareCapital,
+    SecurityMaster,
+    SecuritySyncResult,
     SprintStock,
     StockExtras,
     ZbStock,
@@ -81,14 +82,15 @@ class RankingPort(Protocol):
 
 
 @runtime_checkable
-class ShareCapitalPort(Protocol):
-    """全市场流通股本（一次批量，~5900 只）。
+class SecurityMasterPort(Protocol):
+    """全市场 A 股证券主数据（一次批量，~5900 只）。
 
-    只给「有价有市值」的票：停牌 / 无最新价的票拿不到流通市值，派不出股本，这里就不返回它，
-    让库里那行保持 NULL（缺数据不当 0）。
+    只负责「上游有什么就给什么」：停牌/待上市的票没有最新价，`float_shares` 为 None；
+    上游没有上市日，`listed_date` 为 None。是补是留空由用例和仓储按 `docs/data-model.md` 的
+    口径决定，端口本身不猜。
     """
 
-    async def get_share_capital(self) -> list[ShareCapital]: ...
+    async def get_security_master(self) -> list[SecurityMaster]: ...
 
 
 @runtime_checkable
@@ -211,9 +213,9 @@ class SyncRepository(Protocol):
 
     async def rebuild_theme_daily(self, trade_date, *, ingested_at) -> int: ...
 
-    async def update_float_shares(
-        self, rows: Sequence[ShareCapital], *, as_of_date: date, ingested_at: datetime
-    ) -> tuple[int, list[str]]: ...  # 只更新已有 securities 行；返回（更新行数，库里没有的代码）
+    async def sync_security_master(
+        self, rows: Sequence[SecurityMaster], *, as_of_date: date, ingested_at: datetime
+    ) -> SecuritySyncResult: ...  # 新代码拿到上市日才插；已有行只补 NULL 上市日 + 刷股本
 
     async def commit(self) -> None: ...
 

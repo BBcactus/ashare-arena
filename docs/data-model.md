@@ -38,6 +38,12 @@ float_shares        bigint NULL  -- 流通股本（股）；停牌/无价时 NUL
 float_shares_as_of  date   NULL  -- 该股本值的快照日（= 采集时的最新交易日，不是除权日）
 ```
 
+> **上市日写入（2026-11-24，item 193）**：`listed_date` 由每日 15:15 的 `float-shares` 任务（CLI 别名 `securities`）
+> 从东财 `clist/get` 的 `f26`（YYYYMMDD）写入：新代码**拿到真实上市日才 INSERT**；已有行只在 `listed_date IS NULL`
+> 时补，已有非空值一律不覆盖（与上游不一致只 warning，不改库）。**上市日由主数据同步写入，兜底顺序不变**：
+> `securities.listed_date` → `kline_daily` 最早日 → 东财 F10 `LISTING_DATE`（`infrastructure/listing.py`）。
+> 上游没给（待上市/申购中，`f26` 为 `-`）就留 NULL，绝不用 kline 首日或「今天」顶替。
+>
 > **流通股本与换手率（2026-11-24，item 172）**：`float_shares` 由每日 15:15 的 `float-shares` 任务刷新，
 > 来源是东财 `clist/get` 的 `f21`（流通市值）÷ `f2`（最新价），逐只与 `stock/get` 的 `f85` 核对一致（平安银行 19,405,684,991）。
 > **换手率不在库里存列，读出时算**：`turnover_rate = 当日 volume(股) / float_shares(股)`，

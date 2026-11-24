@@ -794,19 +794,49 @@ class MarginTradeRow:
 
 
 @dataclass(frozen=True, slots=True)
-class ShareCapital:
-    """一只票的流通股本快照（`securities.float_shares` 的采集源）。
+class SecurityMaster:
+    """一只 A 股的证券主数据快照（`securities` 行的采集源）。
 
-    股本不用单独向上游要：东财 `clist` 只给流通市值 `f21` 和最新价 `f2`，两者相除就是流通股本
-    （实测与逐只 `stock/get` 的 `f85` 逐位一致）。市值/价一起带回来，出分歧时能复核是价错了
-    还是股本变了——`clist` 的 `f84/f85` 是资金流字段，别拿去当股本。
+    东财 `clist` 一次翻页同时给出代码 / 名称 / 细分行业 / 上市日 / 流通市值 + 最新价，
+    所以主数据与流通股本同源、同一次请求：
+
+    - `listed_date` 取 `f26`（YYYYMMDD 整数）。拿不到就是 `None`——**不拿 kline 首日或
+      「今天」顶替**；缺口的兜底顺序仍然只在 `infrastructure/listing.py` 里。
+    - `float_shares = f21 ÷ f2`；缺价/缺市值（停牌、待上市）就是 `None`，不填 0。
+    - `market` 由代码前缀派生（`shared.kernel.trading_rules.market_of`），
+      `board` 是细分行业（`f100`），可能为空。
     """
 
     code: str
-    float_shares: int
+    name: str
+    market: str
+    board: str | None
+    is_st: bool
+    listed_date: date | None
+    float_shares: int | None = None
     float_cap: AMOUNT | None = None
     price: PRICE | None = None
     as_of: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SecuritySyncResult:
+    """一次证券主数据同步的结果（仓储只报数，fact/gap 由用例翻译）。
+
+    - `inserted`：新入库的 `(code, listed_date)`；只有拿到**真实上市日**的新代码才入库
+    - `listed_filled`：库内原本为 NULL、这次补上的 `(code, listed_date)`
+    - `listed_conflicts`：库内非空且与上游不一致的 `(code, 库内值, 上游值)`——只报告，不覆盖
+    - `skipped_no_date`：上游是新代码但没给上市日（多为待上市/申购中），本次不入库
+    - `float_updated`：流通股本刷新行数
+    """
+
+    upstream: int = 0
+    inserted: tuple[tuple[str, date], ...] = ()
+    float_updated: int = 0
+    listed_filled: tuple[tuple[str, date], ...] = ()
+    listed_conflicts: tuple[tuple[str, date, date], ...] = ()
+    skipped_no_date: tuple[str, ...] = ()
+    listed_null_before: int = 0  # 同步前 securities.listed_date 的空值行数（对比用）
 
 
 @dataclass(frozen=True, slots=True)

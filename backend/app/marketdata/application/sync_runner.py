@@ -37,7 +37,7 @@ from app.marketdata.application.sync_extras import (
     SyncStockThemes,
     pool_universe,
 )
-from app.marketdata.application.sync_securities import SyncShareCapital
+from app.marketdata.application.sync_securities import SyncSecurities
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.kernel.result import ToolResult, missing, ok
@@ -55,10 +55,11 @@ ALL_WHAT = (
     "sprint",
 )
 EXTRA_WHAT = ("flows", "themes", "minute", "seal")
-#: 日更、且不需要股票池的表（item 115 / 172）。`overseas` 是 10 条外盘指数、
+#: 日更、且不需要股票池的表（item 115 / 172 / 193）。`overseas` 是 10 条外盘指数、
 #: `margin` 只取上游最新一行、`pool-flow` 从同交易日已落库的四张表派生、
-#: `float-shares` 是全市场流通股本（换手率的分母，UPDATE `securities`）。
-DAILY_TABLE_WHAT = ("overseas", "margin", "pool-flow", "float-shares")
+#: `float-shares` 是全市场证券主数据 + 流通股本（item 193 起新股会 INSERT；任务名沿用历史名，
+#: `securities` 是同一件事的规范别名，两者只跑一次）。
+DAILY_TABLE_WHAT = ("overseas", "margin", "pool-flow", "float-shares", "securities")
 #: 个股日线（全市场逐只，5900 只十几分钟到一两个小时），默认不跑，要显式指定。
 #: 不放进 EXTRA_WHAT：那批按「池子并集」取股票，日线要的是全市场。
 KLINE_WHAT = ("kline",)
@@ -225,12 +226,15 @@ async def run_sync(
                     ).execute(trade_date=trade_date),
                 )
             )
-        if "float-shares" in what:
-            # 全市场流通股本：clist 逐页取 f21/f2，UPDATE 已有 securities 行（不插主数据）
+        if "float-shares" in what or "securities" in what:
+            # 全市场证券主数据 + 股本：clist 逐页取 f14/f26/f21/f2；
+            # 新代码仅在拿到真实上市日时 INSERT，已有行只补 NULL 上市日、刷股本
             tasks.append(
                 (
+                    # 任务名沿用 `float-shares`：调度/数据健康/手动触发都按它取结果，
+                    # 换名会让今晚的头一次健康检查误报「今天没跑」。`securities` 只是 CLI 别名。
                     "float-shares",
-                    await SyncShareCapital(container.eastmoney, repo).execute(
+                    await SyncSecurities(container.eastmoney, repo).execute(
                         trade_date=trade_date
                     ),
                 )
