@@ -20,11 +20,13 @@ from typing import Any
 from app.agent.application.activity import category_filter, event_item
 from app.agent.application.history import EVIDENCE as HISTORY_EVIDENCE
 from app.agent.application.history import run_item
+from app.agent.application.plan_history import load_plan_history
 from app.agent.application.workspace import GetDesk
 from app.agent.domain.feed import ActionEntry, AgentActionPort, AgentEventPort
 from app.agent.domain.history import HistoryEntry, HistoryKind
 from app.agent.domain.models import AgendaStatus, PlanStatus
 from app.agent.domain.ports import AgentRepositoryPort
+from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
 from app.shared.kernel.result import ToolResult, ok
 from app.shared.kernel.time import now_cn, to_beijing_iso, to_cn
@@ -173,6 +175,8 @@ class GetAgentMemory:
     """
 
     agents: AgentRepositoryPort
+    #: 有 events 才把状态变更关联到唤醒轮次（执行过程）；没有只给 session_id
+    events: EventStorePort | None = None
 
     async def execute(self, agent_id: int) -> ToolResult:
         # 没建过 desk 的 agent 也要能看（复用 GetDesk 的空 desk 口径，不在这里再定一份）
@@ -198,6 +202,12 @@ class GetAgentMemory:
             if note_id is not None and note_id not in agenda_notes:
                 agenda_notes[note_id] = await self.agents.get_note(note_id)
         note_count = await self.agents.count_notes(agent_id)
+        history = await load_plan_history(
+            self.agents,
+            agent_id=agent_id,
+            plan_ids=[plan.plan_id for plan in open_plans],
+            events=self.events,
+        )
 
         def agenda_entry(item, note) -> dict[str, Any]:
             created_at = (
@@ -256,6 +266,7 @@ class GetAgentMemory:
                     "status": plan.status,
                     "expiry": to_beijing_iso(plan.expiry) if plan.expiry else None,
                     "triggers": plan.triggers,
+                    "history": history.get(plan.plan_id, []),
                 }
                 for plan in open_plans
             ],

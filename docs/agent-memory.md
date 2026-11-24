@@ -52,9 +52,10 @@ code_anchor: [backend/app/agent/listener, backend/app/agent/application, backend
 
 - 一句话：下单前必须先有的五段式意图（thesis / triggers / sizing / stop / invalidations）+ 状态机。
 - 真实列：`plan_id`(text PK，agent 自己起且唯一) / `agent_id` / `thesis` / `evidence`(text) / `triggers` / `sizing` / `stop` / `invalidations`(jsonb) / `expiry` / `status` / `created_at` / `updated_at`。
-- 谁写：`plan_create` 建（`draft`）；`plan_update` 走状态机：主链 `draft → active → triggered → executed`，`draft`/`active`/`triggered` 都可 `invalidated`，`active`/`triggered` 可 `expired`；跳步或回退 409。
+- 谁写：`plan_create` 建（`draft`）；`plan_update` 走状态机：主链 `draft → active → triggered → executed`，`draft`/`active`/`triggered` 都可 `invalidated`，`active`/`triggered` 可 `expired`；跳步或回退 409。`plan_update` 可带可选 `reason`（≤500 字），随状态变更记进时间线。
 - 谁读：`plan_list`、前端「记忆」tab 的「活着的计划」。**唤醒 prompt 不读计划**（`docs/agent-wake-flow.md` §4.1），agent 不主动 `plan_list` 就看不到。
-- 失效：`plan_create` 不传 `expiry` 时默认 5 个自然日；调度器到期自动置 `expired`（`backend/app/agent/application/wake.py:151`）。
+- 失效：`plan_create` 不传 `expiry` 时默认 5 个自然日；调度器到期自动置 `expired`（`backend/app/agent/application/wake.py:151`），留痕触发者记 `system`。
+- **状态时间线**：每次状态变更落一条 `audit_log`（`subject_type='plan'`、`action='plan.create'|'plan.update'`、`detail={from,to,reason?,session_id?}`），**不另建历史表**——项目已把「改计划必须记审计」定为横切约定（`docs/observability.md`），再建表会让同一事实有两个来源。`GET /plans` 与 `GET /my/agents/{id}/memory` 的每条计划新增 `history` 数组（升序，`from` 为空=创建）；能对上 `run_record` 的变更带 `run`（来源是 `X-Arena-Session` 头，即 `wake:{id}`），对不上就是 `run: null`，不做时间窗硬猜。跳步被拒（409）不写审计，因此不留痕。
 
 ### agenda_item（议程）—— “我回头要查什么”
 

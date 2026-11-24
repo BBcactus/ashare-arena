@@ -1,6 +1,7 @@
 """`AgentRepositoryPort` 的 PostgreSQL 实现。"""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
@@ -24,6 +25,7 @@ from app.agent.domain.models import (
     Note,
     Plan,
     PlanStatus,
+    PlanStatusChange,
     WatchItem,
     WatchOnTrigger,
     WatchSource,
@@ -58,6 +60,11 @@ from app.agent.infrastructure.models import (
 from app.agent.infrastructure.models import (
     WatchItem as WatchRow,
 )
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
+from app.shared.infra.models import AuditLog as AuditLogRow
+
+_PLAN_STATUS_VALUES = frozenset(status.value for status in PlanStatus)
 
 
 def _desk(row: DeskRow) -> Desk:
@@ -433,19 +440,90 @@ class SqlAgentRepository:
         return _plan(row) if row is not None else None
 
     async def expire_plans(self, now: datetime) -> int:
-        stmt = (
-            update(PlanRow)
-            .where(
-                PlanRow.status.in_(
-                    [PlanStatus.DRAFT.value, PlanStatus.ACTIVE.value, PlanStatus.TRIGGERED.value]
-                ),
-                PlanRow.expiry.is_not(None),
-                PlanRow.expiry <= now,
+        stale = (
+            PlanRow.status.in_(
+                [PlanStatus.DRAFT.value, PlanStatus.ACTIVE.value, PlanStatus.TRIGGERED.value]
+            ),
+            PlanRow.expiry.is_not(None),
+            PlanRow.expiry <= now,
+        )
+        # 先取待过期的行，UPDATE 之后再逐条留痕：审计要知道每条计划**从哪个状态**过来的，
+        # 只拿 rowcount 补不出 from。到期收口没有 agent 会话，触发者记 system。
+        rows = (
+            await self.session.execute(
+                select(PlanRow.plan_id, PlanRow.status).where(*stale)
             )
+        ).all()
+        if not rows:
+            return 0
+        result = await self.session.execute(
+            update(PlanRow)
+            .where(*stale)
             .values(status=PlanStatus.EXPIRED.value, updated_at=func.now())
         )
-        result = await self.session.execute(stmt)
+        for plan_id, from_status in rows:
+            await audit_record(
+                self.session,
+                AuditRecord(
+                    actor_type="system",
+                    actor_id="plan-expiry",
+                    action="plan.update",
+                    subject_type="plan",
+                    subject_id=plan_id,
+                    result="success",
+                    detail={
+                        "from": from_status,
+                        "to": PlanStatus.EXPIRED.value,
+                        "reason": "到期自动收口",
+                    },
+                ),
+            )
         return int(result.rowcount or 0)
+
+    async def list_plan_status_changes(
+        self, plan_ids: Sequence[str], *, limit_per_plan: int = 50
+    ) -> list[PlanStatusChange]:
+        wanted = [plan_id for plan_id in plan_ids if plan_id]
+        if not wanted:
+            return []
+        rows = (
+            await self.session.execute(
+                select(AuditLogRow)
+                .where(
+                    AuditLogRow.subject_type == "plan",
+                    AuditLogRow.subject_id.in_(wanted),
+                    AuditLogRow.action.in_(("plan.create", "plan.update")),
+                )
+                .order_by(AuditLogRow.subject_id, AuditLogRow.created_at, AuditLogRow.id)
+            )
+        ).scalars()
+        by_plan: dict[str, list[PlanStatusChange]] = {plan_id: [] for plan_id in wanted}
+        for row in rows:
+            detail = row.detail if isinstance(row.detail, dict) else {}
+            to_status = detail.get("to")
+            if to_status not in _PLAN_STATUS_VALUES:
+                # 本片之前写的老审计只有 fields，没有 from/to；不猜，跳过。
+                continue
+            from_status = detail.get("from")
+            if from_status == to_status:
+                continue
+            by_plan[row.subject_id].append(
+                PlanStatusChange(
+                    plan_id=row.subject_id,
+                    from_status=from_status,
+                    to_status=to_status,
+                    at=row.created_at,
+                    reason=detail.get("reason"),
+                    actor_type=row.actor_type,
+                    actor_id=row.actor_id,
+                    session_id=detail.get("session_id"),
+                )
+            )
+        return [
+            change
+            for plan_id in wanted
+            for change in by_plan[plan_id][-limit_per_plan:]
+        ]
 
     # -- chat -------------------------------------------------------------
 

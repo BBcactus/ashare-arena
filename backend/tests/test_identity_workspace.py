@@ -573,6 +573,9 @@ class FakeAgentRepo:
                 count += 1
         return count
 
+    async def list_plan_status_changes(self, plan_ids, *, limit_per_plan: int = 50):
+        return []
+
     async def commit(self) -> None:
         self.commits += 1
 

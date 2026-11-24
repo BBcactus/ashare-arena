@@ -69,6 +69,7 @@ from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
+from app.shared.events.infrastructure.access import SESSION_HEADER
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
@@ -139,6 +140,8 @@ class PlanBody(BaseModel):
 
 class PlanPatch(BaseModel):
     status: PlanStatus | None = None
+    #: 改状态时的一句话原因（可空；落进审计，owner 在时间线上能看见为什么变）
+    reason: str | None = Field(None, max_length=500)
     thesis: str | None = None
     triggers: dict | None = None
     sizing: dict | None = None
@@ -421,9 +424,9 @@ async def list_plans(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ):
     async with session_scope() as session:
-        items = await ListPlans(SqlAgentRepository(session)).execute(
-            agent_id=identity.agent.id, status=status, limit=limit
-        )
+        items = await ListPlans(
+            SqlAgentRepository(session), SqlEventStore(session)
+        ).execute(agent_id=identity.agent.id, status=status, limit=limit)
     return ok(fact={"items": items, "count": len(items)}, evidence="plan 表")
 
 
@@ -450,7 +453,8 @@ async def create_plan(body: PlanBody, identity: AgentIdentityDep):
                 subject_type="plan",
                 subject_id=body.plan_id,
                 result="success",
-                detail={"thesis": body.thesis[:200]},
+                # to=draft 让历史时间线从创建开始；from 为空表示起点
+                detail={"thesis": body.thesis[:200], "to": PlanStatus.DRAFT.value},
             ),
         )
         await session.commit()
@@ -458,7 +462,12 @@ async def create_plan(body: PlanBody, identity: AgentIdentityDep):
 
 
 @router.patch("/plans/{plan_id}")
-async def update_plan(plan_id: str, body: PlanPatch, identity: AgentIdentityDep):
+async def update_plan(
+    plan_id: str,
+    body: PlanPatch,
+    request: Request,
+    identity: AgentIdentityDep,
+):
     async with session_scope() as session:
         fact = await UpdatePlan(SqlAgentRepository(session)).execute(
             agent_id=identity.agent.id,
@@ -471,6 +480,25 @@ async def update_plan(plan_id: str, body: PlanPatch, identity: AgentIdentityDep)
             invalidations=body.invalidations,
             expiry=body.expiry,
         )
+        # 执行过程：listener 唤起时注入 `X-Arena-Session`（`wake:{id}`），记下来才能
+        # 从「计划什么时候变的」回到「哪一轮醒着时变的」。会话号可枚举，必须校验归属，
+        # 免得 A agent 把变更挂到别人的轮次上。
+        session_id = request.headers.get(SESSION_HEADER) or None
+        if session_id:
+            run = await SqlEventStore(session).get_run_by_session(session_id)
+            if run is None or run.agent_id != identity.agent.id:
+                session_id = None
+        detail: dict = {"fields": fact["updated_fields"]}
+        if fact["previous_status"] != fact["status"]:
+            detail.update(
+                {
+                    "from": fact["previous_status"],
+                    "to": fact["status"],
+                    "reason": body.reason,
+                }
+            )
+        if session_id:
+            detail["session_id"] = session_id
         await audit_record(
             session,
             AuditRecord(
@@ -480,7 +508,7 @@ async def update_plan(plan_id: str, body: PlanPatch, identity: AgentIdentityDep)
                 subject_type="plan",
                 subject_id=plan_id,
                 result="success",
-                detail={"fields": fact["updated_fields"]},
+                detail=detail,
             ),
         )
         await session.commit()

@@ -36,6 +36,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { formatDate, formatTime } from "@/lib/format";
 import {
+  planHistoryRows,
+  planRecentlyChanged,
+} from "@/lib/plan-history";
+import {
   AGENDA_KIND_LABEL,
   AGENDA_STATUS_LABEL,
   AGENT_OUTPUT_KIND_LABEL,
@@ -529,6 +533,12 @@ export function AgentMemory({ agentId }: { agentId: number }) {
                 <Badge variant="outline" className="text-[10px] font-normal">
                   {labelOf(PLAN_STATUS_LABEL, plan.status)}
                 </Badge>
+                {planRecentlyChanged(plan.history) ? (
+                  <span
+                    className="size-1.5 shrink-0 rounded-full bg-primary"
+                    title="24 小时内变过"
+                  />
+                ) : null}
                 {plan.expiry ? (
                   <span className="text-[11px] tabular-nums text-muted-foreground">
                     {plan.expiry} 到期
@@ -704,6 +714,49 @@ export function AgentMemory({ agentId }: { agentId: number }) {
                 {formatRecordTime(selected.plan.expiry)}
               </RecordField>
               <CopyableId label="plan_id" value={selected.plan.plan_id} />
+            </RecordSection>
+            <RecordSection title="状态变化">
+              {selected.plan.history.length === 0 ? (
+                <p className="text-[12px] text-muted-foreground">
+                  本功能上线前的变更没有记录。
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {planHistoryRows(selected.plan.history).map((entry, index) => (
+                    <div
+                      key={`${entry.at}-${index}`}
+                      className="flex items-start gap-3"
+                    >
+                      <span className="w-24 shrink-0 pt-0.5 text-[11px] tabular-nums text-muted-foreground">
+                        {formatRecordTime(entry.at)}
+                      </span>
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1 text-[12px]">
+                          {entry.from ? (
+                            <>
+                              <span className="text-muted-foreground">
+                                {labelOf(PLAN_STATUS_LABEL, entry.from)}
+                              </span>
+                              <span className="text-muted-foreground">→</span>
+                            </>
+                          ) : null}
+                          <span className="font-medium">
+                            {labelOf(PLAN_STATUS_LABEL, entry.to)}
+                          </span>
+                          <span className="text-[11px] text-muted-foreground">
+                            {entry.source}
+                          </span>
+                        </div>
+                        {entry.reason ? (
+                          <p className="text-[11px] text-muted-foreground">
+                            {entry.reason}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </RecordSection>
             {selected.plan.triggers ? (
               <RecordSection title="触发条件">

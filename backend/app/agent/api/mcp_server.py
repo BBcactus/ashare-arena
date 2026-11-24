@@ -1212,6 +1212,7 @@ async def plan_create(
 @server.tool(
     description="改计划状态：draft→active→triggered→executed，或任意状态→invalidated/expired。"
     "跳步会被拒；触发条件没成立不要提前置 triggered。"
+    "改状态时给一句 reason（为什么失效/为什么执行），owner 会在计划时间线上看到。"
     "返回：fact.plan_id/status。失败：非法迁移 409，先 plan 详情（或按报错）确认当前状态。"
 )
 async def plan_update(
@@ -1220,9 +1221,15 @@ async def plan_update(
         str,
         Field(description="draft|active|triggered|executed|invalidated|expired"),
     ],
+    reason: Annotated[
+        str | None, Field(description="改状态的原因，可选但建议写")
+    ] = None,
 ) -> dict[str, Any]:
+    body: dict[str, Any] = {"status": status}
+    if reason:
+        body["reason"] = reason
     try:
-        return await _request("PATCH", f"/api/v1/plans/{plan_id}", json={"status": status})
+        return await _request("PATCH", f"/api/v1/plans/{plan_id}", json=body)
     except ArenaError as exc:
         return _gap(exc)
 

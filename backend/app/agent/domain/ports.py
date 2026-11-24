@@ -1,6 +1,7 @@
 """编排领域仓储端口（domain 层，零框架依赖）。"""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Protocol
 
@@ -20,6 +21,7 @@ from app.agent.domain.models import (
     Note,
     Plan,
     PlanStatus,
+    PlanStatusChange,
     RoomAttachment,
     RoomMessage,
     RoomSender,
@@ -141,6 +143,10 @@ class AgentRepositoryPort(Protocol):
     async def update_plan(self, plan_id: str, fields: dict) -> Plan | None: ...
 
     async def expire_plans(self, now: datetime) -> int: ...
+
+    async def list_plan_status_changes(
+        self, plan_ids: Sequence[str], *, limit_per_plan: int = 50
+    ) -> list[PlanStatusChange]: ...
 
     # -- chat -------------------------------------------------------------
 

@@ -418,6 +418,9 @@ class FakeWorkspace:
     async def get_note(self, note_id: int):
         return next((note for note in self.notes if note.id == note_id), None)
 
+    async def list_plan_status_changes(self, plan_ids, *, limit_per_plan: int = 50):
+        return []
+
 
 async def test_notes_paginate_newest_first_with_total():
     workspace = FakeWorkspace(notes=[_note(i) for i in range(1, 6)])

@@ -375,7 +375,9 @@ async def my_agent_memory(user: UserDep, agent_id: int):
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         await GetMyAgent(repo).execute(user.user.id, agent_id)
-        result = await GetAgentMemory(SqlAgentRepository(session)).execute(agent_id)
+        result = await GetAgentMemory(
+            SqlAgentRepository(session), SqlEventStore(session)
+        ).execute(agent_id)
     return api_ok(result.fact)
 
 

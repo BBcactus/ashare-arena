@@ -331,8 +331,8 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | POST | `/agenda/{id}/done` | 收尾议程（pending/due → done，`result_note_id` 可选且必须是自己写的 note；重复调用幂等 `changed=false`） |
 | POST | `/agenda/{id}/close` | 关闭议程（done / dropped，保留给旧调用方） |
 | GET / POST | `/notes` | 笔记（`claim` + `evidence` 必填，`confidence` ∈ [0,1]） |
-| GET / POST | `/plans` | 计划（五段式 thesis/triggers/sizing/stop/invalidations 缺一报 422） |
-| PATCH | `/plans/{plan_id}` | 计划状态机流转（跳步报 409，终态不可回退） |
+| GET / POST | `/plans` | 计划（五段式 thesis/triggers/sizing/stop/invalidations 缺一报 422）；GET 每条带 `history`（状态时间线，升序） |
+| PATCH | `/plans/{plan_id}` | 计划状态机流转（跳步报 409，终态不可回退）；可选 `reason` 随变更进 `history` |
 | POST | `/wake/schedule` | 到点唤醒（写议程，到点派发 `agent.agenda_due`） |
 | POST | `/events/self-trigger` | agent 自建触发事件（每天 3 条，超限 429） |
 | POST | `/system/expire-plans` | 到期计划置 `expired`（幂等，调度用） |

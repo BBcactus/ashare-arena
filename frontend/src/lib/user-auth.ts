@@ -300,6 +300,29 @@ export interface AgentAgendaResult {
   created_at: string;
 }
 
+/** 状态变更发生时 agent 跑在哪一轮（后端按 `X-Arena-Session` 回查 run_record）。 */
+export interface AgentPlanRun {
+  session_id: string;
+  state: string;
+  outcome: string | null;
+  origin: string;
+  access: string;
+  started_at: string;
+  ended_at: string | null;
+}
+
+/** 计划状态历史的一条：`from` 为空表示创建；`reason` 是 agent 改状态时写的原因。 */
+export interface AgentPlanHistoryEntry {
+  from: string | null;
+  to: string;
+  at: string;
+  reason: string | null;
+  actor_type: string;
+  actor_id: string | null;
+  session_id: string | null;
+  run: AgentPlanRun | null;
+}
+
 /** 记忆快照：立场 / 未收尾计划 / 议程（未结在前、最近收尾在后）/ 笔记数。 */
 export interface AgentMemory {
   desk: {
@@ -316,6 +339,7 @@ export interface AgentMemory {
     status: string;
     expiry: string | null;
     triggers: unknown;
+    history: AgentPlanHistoryEntry[];
   }[];
   agenda: {
     agenda_id: number;

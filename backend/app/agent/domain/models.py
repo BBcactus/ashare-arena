@@ -123,6 +123,24 @@ class Plan:
         return target in PLAN_TRANSITIONS[self.status]
 
 
+@dataclass(frozen=True, slots=True)
+class PlanStatusChange:
+    """计划状态变更的一条留痕（落在 `audit_log`，见 `docs/observability.md`）。
+
+    `from_status` 为空表示这条是创建（draft 起点）；`session_id` 是唤起 agent 的
+    `wake:{id}` 会话号，用它可以回到那一轮 run_record（执行过程）。
+    """
+
+    plan_id: str
+    from_status: str | None
+    to_status: str
+    at: datetime
+    reason: str | None = None
+    actor_type: str = "agent"
+    actor_id: str | None = None
+    session_id: str | None = None
+
+
 class ChatRole(StrEnum):
     """一条对话消息的发出方。"""
 

@@ -166,7 +166,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 30 | `agenda_done` | agenda_id, result_note_id? | 收尾一件惦记的事：pending/due → done。执行完就调，否则一直挂未结议程并占记忆快照；重复调用幂等（`changed=false`，不覆盖原结论） |
 | 31 | `note_add` | subject, claim, evidence, confidence | append-only，写错只能再写一条更正 |
 | 32 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
-| 33 | `plan_update` | plan_id, status | draft→active→triggered→executed，或置 invalidated/expired |
+| 33 | `plan_update` | plan_id, status, reason? | draft→active→triggered→executed，或置 invalidated/expired；`reason` 可选，写进计划状态时间线（owner 在「记忆」tab 能看到） |
 | 34 | `watch_create` | code, note, source=agent | 盯盘：条件满足时被唤醒，与 wake_schedule 分工 |
 | 35 | `watch_cancel` | code, source=agent | 按代码取消，幂等 |
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from app.agent.application.plan_history import load_plan_history
 from app.agent.domain.agenda_origin import (
     is_owner_origin,
     owner_origin,
@@ -27,6 +28,7 @@ from app.agent.domain.models import (
     PlanStatus,
 )
 from app.agent.domain.ports import AgentRepositoryPort
+from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc, to_beijing_iso
 
@@ -541,6 +543,7 @@ class UpdatePlan:
         plan = await self.repo.get_plan(plan_id)
         if plan is None or plan.agent_id != agent_id:
             raise NotFound("计划不存在", detail={"plan_id": plan_id})
+        previous_status = plan.status.value
         fields: dict = {}
         if status is not None:
             target = PlanStatus(status)
@@ -565,6 +568,8 @@ class UpdatePlan:
         return {
             "plan_id": plan_id,
             "status": updated.status.value if updated else None,
+            # 路由据此判断这次调用是否真的改了状态，只有真变更才落一条历史
+            "previous_status": previous_status,
             "updated_fields": sorted(fields),
         }
 
@@ -572,12 +577,20 @@ class UpdatePlan:
 @dataclass(slots=True)
 class ListPlans:
     repo: AgentRepositoryPort
+    #: 不给 events 就只返回当前字段（老调用/单测口径不变）；给了才回查 run 拼执行过程
+    events: EventStorePort | None = None
 
     async def execute(
         self, *, agent_id: int, status: PlanStatus | str | None = None, limit: int = 50
     ) -> list[dict]:
         plans: list[Plan] = await self.repo.list_plans(
             agent_id=agent_id, status=status, limit=limit
+        )
+        history = await load_plan_history(
+            self.repo,
+            agent_id=agent_id,
+            plan_ids=[p.plan_id for p in plans],
+            events=self.events,
         )
         return [
             {
@@ -589,6 +602,7 @@ class ListPlans:
                 "stop": p.stop,
                 "invalidations": p.invalidations,
                 "expiry": to_beijing_iso(p.expiry) if p.expiry else None,
+                "history": history.get(p.plan_id, []),
             }
             for p in plans
         ]
