@@ -2131,6 +2131,17 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **item 172 合入后的接线**（rebase 到 `b75848f`）：`sector_member_rows` 的 LATERAL 子查询补 `KlineDaily.volume`，行里直接调 `turnover_rate(volume, float_shares)`，**不另写除法**；换手率用该股自己最后一根日线的量，而不是全市场最新日截面（停牌股不会把旧量对到新一天）。纯函数层透传 `turnover_pct` 并统计 `turnover_missing_count`，`gap_fields.turnover_pct` 文案改成「有股本出数、缺股本 null、不要当 0」，仍在缺口清单里。
 - 门禁：`pytest -q` → **2392 passed, 1 skipped**（develop 基线 2381 + 本片 11 条）；`ruff check app tests` → All checks passed!；`scripts/check_docs.py` → **0 error(s), 0 warning(s)**。
 - 剩余风险：① `kline-daily` 当日截面不齐（roadmap #9）会让盘中/盘后早期的成分行情停在上一交易日，`stale` 只能提示不能修复；② 全库 98368 行成分里 419 行换手率为 `null`（0.43%，其中 343 行根本没有日线、主要 B 股；76 行有日线但无流通股本），计入 `turnover_missing_count`；③ 前端成分页仍读 `/profile` 只显示代码/名称，行情列是下一片。
+
+### ✅ 已落地：连板数自证（用日线自己数 + 与 `zt_pool.limit_days` 全量对拍）（item 175，2026-11-24）
+
+- 为什么做：`zt_pool.limit_days`（对外 `board_count`）一直全信上游东财 `lbc`，没有任何交叉校验。`kline_daily` 已经全市场全量，收盘价 + 涨跌停规则足够自己数一遍；这一片只做「自证 + 对拍 + 出报告」，**不改上游采集、不改 `zt_pool` 写入、不改读路径、不加迁移**。
+- 纯函数 `backend/app/marketdata/domain/board_count.py`（零框架依赖）：`count_consecutive_limit_up(code, bars, *, as_of, name, market_dates)` 返回 `BoardCountResult{count, days, break_reason, break_detail, suspected_corporate_action}`，每天带 `matched_by`（`price` / `change_pct`）、`limit_price`、`skipped_sessions`；`guess_mismatch_cause()` 把不一致归到「除权除息 / 涨停口径差异 / 历史不足 / 当日无日线 / 上游偏低」。涨跌幅限制直接复用 `shared.kernel.trading_rules.limit_pct`（主板 10% / ST 5% / 创业科创 20% / 北交 30%），不另写一份。
+- 对拍脚本 `backend/scripts/board_count_audit.py`（只读，`--date/--days/--limit/--json/--fail-on-mismatch`）：`python -m scripts.board_count_audit --days 40`。逐日汇总一致率 + 不一致明细 + 成因分布 + 兜底/停牌统计。
+- **对拍结果（2026-11-24，库内 `zt_pool` 全量）**：28 个交易日 / 1654 行（`limit_days` 无 NULL，最大 11）→ **一致 1654、不一致 0（100%）**；3 天靠 `change_pct` 兜底（2 只）、17 处连板段跨停牌日（8 只）。首轮（简单实现：市场日历相邻 + 全板块四舍五入）先后报过 7 条不一致，逐条查下来全部是**口径**不是数据错：002122 / 002872 是停牌缺 bar（市场日历相邻假设错），603040 / 002827 是除权除息（原始价算的涨停价对不上），920489 / 920096 / 920896 是北交所取整（见下）。
+- **四条口径结论**（已写进 `docs/data-model.md`「连板数口径」+ `docs/glossary.md` 连板行）：① 涨停判定 `close == 涨停价`；② 取整分板块——沪深创科四舍五入到分，**北交所向下取整到分**（全市场 2026-09..11 日线验证：北交所 12 个涨停日全部等于向下取整值、0 个等于四舍五入值；沪深创科 836 vs 0）；③ 除权除息日按上游 `change_pct` 兜底（原始涨幅与 `change_pct` 差 > 0.05pp 且 `change_pct` 触及限制）；④ **停牌不打断连板**，按该股自己的相邻日线回溯，跳过的市场交易日只记 `skipped_sessions` 做说明。
+- 结论与建议：自算值可作为独立校验/回补手段，但**暂不替代上游**——历史 ST 名称变更不可回溯（只拿得到目标日名称）、除权日依赖上游 `change_pct`（不是纯本地推导），替代前要先补这两块。北交所取整差异已记入 `docs/roadmap.md` 缺口 #15（`trading_rules.limit_prices` 仍按四舍五入；向下取整的涨停价更严，不会放过越界单，故下单链路不动）。
+- 测试：新增 `backend/tests/test_board_count.py` 13 条（三板/ST/GEM/BSE 幅度、四舍五入与北交所向下取整、非涨停断板、停牌不断板、除权兜底与除权日不误判、`as_of` 无 bar、历史不足、乱序去重截断、成因分类）。
+- 门禁：`pytest -q` → **2408 passed, 1 skipped**（基线 2395 + 13）；`ruff check app tests` → All checks passed!；`scripts/check_docs.py` → 0 error(s), 0 warning(s)；无迁移、无前端改动、未重启 8700。
 ### ✅ 已落地：剩余的 agent 级页面改用户视角（账户 / 持仓 / 订单 / 流水、角色、打法、活动）（item 78，2026-11-24）
 
 - 为什么做：item 78 要收掉「页面隐式跟随最近选中的会话 agent」的尾巴。盘点下来主体工作其实已被前三片吃掉：item 154 把账户详情改成按账户绑定的 agent 取数（`accountTradeScope`），item 157 删了全局选中 agent 与 `X-Arena-Agent` 的隐式兜底，item 158 加了按用户聚合的 `/my/activity`；角色/打法从用户通道上线起就是 user JWT + `can_edit`。本片做的是逐页核实、把三处仍在「猜归属」的漂移收口，并把口径写进文档。
