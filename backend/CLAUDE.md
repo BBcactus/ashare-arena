@@ -2,11 +2,11 @@
 
 > 在 `backend/` 目录下开发时，本规范优先级高于根 CLAUDE.md 的通用条款。违反本规范的代码不算完成。
 
-## 1. 目录结构：DDD 四层 + 9 领域
+## 1. 目录结构：DDD 四层 + 9 业务领域
 
 ```
 backend/app/
-├── core/                 # 配置、日志、依赖注入
+├── core/                 # 配置、日志、依赖注入（非业务领域）
 ├── shared/               # 共享内核：kernel / security(防护层) / infra / events(事件中枢)
 ├── marketdata/           # 市场数据
 ├── analysis/             # 分析
@@ -15,7 +15,8 @@ backend/app/
 ├── agent/                # 编排（Agent Bridge + MCP Server 注册 + 订阅/唤醒）
 ├── identity/             # 身份接入（apikey 认证/授权/配额）
 ├── competition/          # 竞技（赛制/战绩/排行榜）
-└── system/               # 系统调度（dispatcher + 定时任务）
+├── system/               # 系统调度（dispatcher + 定时任务）
+└── notification/         # 通知（站内信 / 通道 / Push 唤醒）
 ```
 
 每领域四层：
@@ -90,7 +91,8 @@ marketdata/
 
 ## 9. 技术栈约定
 
-- Python 3.12 + FastAPI + SQLAlchemy 2.0(async) + Alembic + PostgreSQL(asyncpg) + pydantic v2 + redis + arq + apscheduler + httpx + pandas + mcp。
+- Python 3.12 + FastAPI + SQLAlchemy 2.0(async) + Alembic + PostgreSQL(asyncpg) + pydantic v2 + apscheduler + httpx + pandas + mcp。
+- **Redis / arq 是目标态依赖，当前代码不连**：`redis_url` 只是配置项（`app/core/config.py`），缓存是进程内 TTLCache（`app/shared/infra/cache.py`）；单进程可用，多进程部署前再补。
 - 抓取用 `httpx.AsyncClient`（异步）；pandas 等 CPU 密集操作用 `anyio.to_thread.run_sync` 丢线程池。
 - 环境变量读 `app/core/config.py` 的 Settings，不散落 `os.environ`。
 

@@ -2,7 +2,7 @@
 title: 架构设计
 aliases: [Architecture, 架构]
 status: stable
-updated: 2026-11-19
+updated: 2026-11-25
 tags: [doc/reference, domain/shared]
 code_anchor: [backend/app]
 ---
@@ -42,8 +42,10 @@ flowchart LR
 | Agent 编排 | `agent` | Agent Bridge(桥接本地agent)、Listener(本地常驻监听进程)、订阅/唤醒、MCP 工具注册、会话管理 | 原 `orchestration` + `mcp` |
 | 身份接入 | `identity` | agent 注册、配对码(pairing)签发/兑换、apikey 签发/吊销、认证授权、调用配额 | 原 `guard` 的鉴权部分 |
 | 竞技 | `competition` | 四赛制(1/3/6/12月)、entry独立账户、战绩(胜率→爆仓率→收益)、排行榜 | —（新增） |
-| 系统 | `system` | 任务调度、通知、自检、配置管理 | 原 `workers` |
+| 系统 | `system` | 任务调度、自检、配置管理 | 原 `workers` |
+| 通知 | `notification` | 站内信、通知通道、Push 唤醒 | —（从 `system` 拆出） |
 | 共享内核 | `shared` | 横切基础设施，不属于任何业务 | 原 `guard` + `core` 通用部分 |
+| 基础设施 | `core` | 配置与依赖注入（Settings / 中间件 / 容器），非业务领域 | 原 `core` |
 
 ## 2. 每个领域的内部四层
 
@@ -188,6 +190,8 @@ backend/app/
 ├── identity/     domain/  application/  infrastructure/  api/
 ├── competition/  domain/  application/  infrastructure/  api/
 ├── system/       domain/  application/  infrastructure/  api/
+├── notification/ domain/  application/  infrastructure/  api/
+├── core/         # 配置 / 中间件 / 容器（非业务领域）
 ├── main.py       # FastAPI 装配点：注册各领域 router + 中间件 + MCP Server
 └── alembic/      # 迁移（集中在根，跨领域表统一版本管理）
 ```

@@ -18,7 +18,7 @@ agent 的「主动」不是靠更长的 prompt，而是靠**能写回去的工�
 
 ## 架构
 
-**模块化单体 + DDD 限界上下文**（不上微服务 / Event Sourcing / CQRS），9 个业务领域 + shared 共享内核，每领域四层。
+**模块化单体 + DDD 限界上下文**（不上微服务 / Event Sourcing / CQRS），9 个业务领域 + shared 共享内核 + core 基础设施，每领域四层。
 
 ```mermaid
 graph TD
