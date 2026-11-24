@@ -604,9 +604,6 @@ export interface MarginFact {
   margin_balance: string | null;
   margin_finance: string | null;
   margin_securities: string | null;
-  margin_stock_count: number | null;
-  north_deal_amount: string | null;
-  north_quota_balance: string | null;
 }
 
 export interface ThemeRow {

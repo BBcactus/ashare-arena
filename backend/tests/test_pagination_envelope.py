@@ -196,10 +196,15 @@ async def test_lhb_dates_total_is_history_not_page(api_client) -> None:
 
 @module_loop
 async def test_limit_up_dates_marks_complete_not_truncated(api_client) -> None:
-    """日期列表是全量返回：27 个交易日（emotion ∩ zt_pool），要标 complete 避免瞎猜。"""
+    """日期列表是全量返回（emotion ∩ zt_pool），要标 complete 避免瞎猜。
+
+    条数不写死：每天收盘后多一个交易日（27 → 28 就会误报），断的是「全量返回」这个契约。
+    """
     fact = _fact(await api_client.get("/api/v1/market/limit-up/dates"))
-    assert fact["total"] == fact["pagination"]["total"] == 27
-    assert fact["count"] == len(fact["items"]) == 27
+    total = fact["pagination"]["total"]
+    assert total > 0
+    assert fact["total"] == total
+    assert fact["count"] == len(fact["items"]) == total
     assert fact["complete"] is True and fact["truncated"] is False
 
 
@@ -246,11 +251,15 @@ async def test_auction_pages_through_all_quotes(api_client) -> None:
 
 @module_loop
 async def test_sprint_pool_is_complete_by_default(api_client) -> None:
-    """强势股池：真库当日 56 条（上游上限 300），默认 200 一页即全量。"""
+    """强势股池：真库当日全量（上游上限 300），默认 200 一页即全量。
+
+    条数不写死：池子每天随行情变化（56 → 72 就会误报），断的是「一页装得下」这个契约。
+    """
     fact = _fact(await api_client.get("/api/v1/market/sprint-pool"))
-    assert fact["pagination"]["total"] == 56
+    total = fact["pagination"]["total"]
+    assert total > 0
     assert fact["complete"] is True and fact["truncated"] is False
-    _assert_envelope(fact, alias="stocks", page=1, page_size=200, total=56)
+    _assert_envelope(fact, alias="stocks", page=1, page_size=200, total=total)
 
 
 @module_loop
@@ -261,8 +270,9 @@ async def test_small_lists_clamp_out_of_range_page(api_client) -> None:
             "/api/v1/market/sprint-pool", params={"page": 99, "page_size": 10}
         )
     )
-    assert sprint["pagination"]["page"] == sprint["pagination"]["total_pages"] == 6
-    assert len(sprint["items"]) == 6
+    p = sprint["pagination"]
+    assert p["page"] == p["total_pages"] and p["page_size"] == 10
+    assert len(sprint["items"]) == p["total"] - (p["total_pages"] - 1) * 10
 
     # 龙虎榜日期：页码本身有效时按页切，越界收敛到末页
     dates = _fact(

@@ -36,18 +36,24 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 16:10 | `lhb` 龙虎榜 + 席位 + 派生统计 | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
 | 16:15 | `pool-flow` 池内资金流（读同日已落库的池子/成分/资金流聚合，不打上游） | `pool_flow` |
 | 16:20 | `overseas` 外盘指数日线（9 条，按 `(secid, us_date)` 幂等） | `overseas_kline` |
-| 16:25 | `margin` 两融余额（东财 datacenter 最新一行，T+1 发布；排在 16:30 新鲜度守卫之前） | `margin_north_daily` |
+| 16:25 | `margin` 两融余额（东财 datacenter 最新一行，T+1 发布；排在 16:30 新鲜度守卫之前） | `margin_trade_daily` |
 | 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
+| 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
 
 > **item 115（2026-11-23）**：上表 `pool-flow` / `overseas` / `margin` / `intraday-snapshot` 是这次补上来的日更生产者。
 > 此前这四张表只有 11-19 的一次性 bootstrap 写入，没有任何任务续写，于是「表存在、数据停在 11-19」。四张表的
 > 新鲜度与可修性同时接进了「数据健康」看板：`pool_flow` 走 `pool-flow` 重算（可按日指定），`overseas_kline` 走
-> `overseas` 重拉，`margin_north_daily` / `market_intraday` 仍登记为不可回补（上游不提供历史，见 `docs/data-bootstrap.md`）。
+> `overseas` 重拉，`margin_trade_daily` / `market_intraday` 仍登记为不可回补（上游不提供历史，见 `docs/data-bootstrap.md`）。
 >
-> **为什么 `margin` 放 16:25 而不是与 `data-freshness` 同点 16:30**：后者是只读守卫，会读 `margin_north_daily` 判新鲜度。
+> **为什么 `margin` 放 16:25 而不是与 `data-freshness` 同点 16:30**：后者是只读守卫，会读 `margin_trade_daily` 判新鲜度。
 > 让 `margin` 先写完、守卫再读，守卫的结论反映一次已完成的写入；若同点触发，两者执行顺序由调度器堆序决定（不确定），
 > 守卫可能在 `margin` 落库前就判它滞后。16:25 与 16:20 的 `overseas` 错开 5 分钟，单次 HTTP 足够跑完。
+>
+> **item 148（2026-11-24）**：`margin_north_daily` 已瘦身改名为 `margin_trade_daily`（删北向三列，见 `docs/data-model.md`）；
+> `market_intraday` 加 90 天保留期，每天 16:35（`data-freshness` 之后）由 `intraday-purge` 清理，
+> 按 `trade_date < 今天 − 90 天` 删、边界日保留，删除条数进 `task_run.result.deleted`。`pool-flow`（16:15）的
+> 生产者与 `TABLE_SPECS` 新鲜度检查保留不动。
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）。
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。
@@ -66,7 +72,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 收盘采集（最晚 `lhb` 16:10）跑完后，任务会拿数据健康看板的判定逻辑（`app/system/application/data_health.py` + `domain/data_health.py`）体检全部 23 张表 **以及 09:20 基准 / 09:25 竞价两个时点任务**（`report.schedule`）：业务日期列的最新值落后最近交易日、最新一天行数低于基线、空表，或时点任务到点没产出（含「任务成功但表当天 0 行」），都会折成告警写进 `task_run.result`（`{ok, alert_count, summary, alerts[]}`，每条带 `kind=table|schedule`），同时逐条打 `warning` 日志。
 
 - **为什么需要它**：看板是「人打开才看」的页面。任务每日记 `ok`、库里却没进新数据时，只有主动跑一遍新鲜度检查才会把问题顶到日志和任务页（2026-11-23 板块资金流停在 11-20 就是这样暴露的）。
-- **口径不做白名单**：`pool_flow` / `market_intraday` / `margin_north_daily` / `securities` 这类没有日更生产者的表也是真实缺口，藏起来只会让看板「看起来很健康」。
+- **口径不做白名单**：`pool_flow` / `market_intraday` / `margin_trade_daily` / `securities` 也照查——前三个已有日更生产者，但守卫不因此免检；`securities` 还没有采集入口，更该暴露。
 - 复用而非另造：判定（`trading_lag` / `classify_status`）与文案（`freshness_message`）都在 `system/domain/data_health.py`，守卫只负责「什么时候跑、怎么留痕」。
 
 ### 铁律：同步用例只连上游，不读本库

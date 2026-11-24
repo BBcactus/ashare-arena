@@ -399,13 +399,14 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "两融余额",
         time(16, 25),
         "margin",
-        description="东财 datacenter RPTA_RZRQ_LSHJ 最新一行，落 margin_north_daily",
+        description="东财 datacenter RPTA_RZRQ_LSHJ 最新一行，落 margin_trade_daily",
         url="https://datacenter-web.eastmoney.com/api/data/v1/get",
         at_min=time(16, 25),
         job_names=("margin",),
         note=(
-            "T+1 发布：取到的最新一行是上一交易日；排在 16:30 新鲜度守卫前，北向净买入 2024-08 起停发、"
-            "额度余额恒 null、两融标的数不在报表内，三列按 gap 留空"
+            "T+1 发布：取到的最新一行是上一交易日；排在 16:30 新鲜度守卫前（16:25 跑）。"
+            "北向成交额 / 额度余额 / 两融标的数结构性不可得（2024-08 起停发、额度不再披露、"
+            "标的数不在该报表内），三列已从表里删掉，不做 gap"
         ),
     ),
     _daily(

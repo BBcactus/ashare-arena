@@ -61,6 +61,7 @@ from app.marketdata.application.collect_auction import CollectAuction
 from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SECONDS
 from app.marketdata.application.collect_news import CollectNews
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
+from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
 from app.marketdata.domain.snapshot import SCOPE_ACTIVE, SCOPE_POSITION, SCOPE_WATCH
 from app.marketdata.infrastructure.container import MarketDataContainer
@@ -283,6 +284,19 @@ async def lifespan(app: FastAPI):
             ).execute()
 
     scheduler.add_daily_job("data-freshness", time(16, 30), _check_data_freshness)
+
+    # 盘中情绪快照保留期：每 3 分钟一行，只保留最近 `market_intraday_retention_days` 天。
+    # 排在 16:30 新鲜度守卫之后，避开收盘采集；按 trade_date 删，重跑删 0 行。
+    async def _purge_intraday() -> dict:
+        async with session_scope() as session:
+            return (
+                await PurgeMarketIntraday(
+                    SqlSyncRepository(session),
+                    retention_days=settings.market_intraday_retention_days,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job("intraday-purge", time(16, 35), _purge_intraday)
 
     await scheduler.start()
     app.state.scheduler = scheduler

@@ -273,7 +273,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | `manual` | 不是数据同步问题 | 孤儿类（`principal` / `capital_account` / `user_capital` / `wake_policy` / `oms_position`）→ `scripts/cleanup_dirty_data.py`，人工确认后清理 |
 | `none` | 不可回补 | `securities`（没有采集入口） |
 
-- **判定依据是"上游还提不提供"**，不是"我们想不想修"：`market_intraday` 是盘中每 5 分钟的情绪脉冲，`auction_daily` 的竞价快照只有 9:25 那一瞬，过了时点上游就不再返回——这类表**宁可显示"不可回补"并写清原因，也不伪造"已修复"**：`auction_daily` / `margin_north_daily` / `market_intraday` / `news` 归 `none`，原因指回 `docs/data-bootstrap.md`。个股日线 `kline_daily` 归 `kline`，按代码逐只回补缺口。
+- **判定依据是"上游还提不提供"**，不是"我们想不想修"：`market_intraday` 是盘中每 5 分钟的情绪脉冲，`auction_daily` 的竞价快照只有 9:25 那一瞬，过了时点上游就不再返回——这类表**宁可显示"不可回补"并写清原因，也不伪造"已修复"**：`auction_daily` / `margin_trade_daily` / `market_intraday` / `news` 归 `none`，原因指回 `docs/data-bootstrap.md`。个股日线 `kline_daily` 归 `kline`，按代码逐只回补缺口。
 - **`dry_run` 是默认**：只算计划（哪些表、哪几个交易日、用什么 `--what`），一行数据都不动；`apply` 才真跑。
 - **按 `--what` 分组去重**：`zt_pool` / `zb_pool` / `dt_pool` 共用 `pools`，只跑一次，不是三遍。
 - **日期范围从 `latest + 1` 到最近交易日**（`TradingCalendarPort`，不自己算周末），单次上限 `MAX_REPAIR_DAYS = 10`，超出部分在 `detail` 里明说「更早的 N 个交易日需人工处理」。`supports_date=False` 的 what 无视日期整体跑一次。

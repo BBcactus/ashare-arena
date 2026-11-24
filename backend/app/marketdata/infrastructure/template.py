@@ -413,9 +413,13 @@ class TemplateAdapter:
         """写一行盘中情绪快照。返回写入行数；按 (trade_date, captured_at) 幂等。"""
         raise _todo("upsert_market_intraday")
 
-    async def upsert_margin_north(self, row, *, ingested_at: datetime) -> int:
-        """写一行两融/北向日表。返回写入行数；按 trade_date 幂等。"""
-        raise _todo("upsert_margin_north")
+    async def delete_market_intraday_before(self, cutoff: date) -> int:
+        """删除 trade_date < cutoff 的盘中快照。返回删除行数；重跑幂等（删 0 行）。"""
+        raise _todo("delete_market_intraday_before")
+
+    async def upsert_margin_trade(self, row, *, ingested_at: datetime) -> int:
+        """写一行两融交易余额日表。返回写入行数；按 trade_date 幂等。"""
+        raise _todo("upsert_margin_trade")
 
     async def replace_pool_flow(
         self, trade_date: date, rows: Sequence, *, ingested_at: datetime

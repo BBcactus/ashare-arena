@@ -258,6 +258,10 @@ ingested_at     timestamptz
 > **生产者（2026-11-23 起）**：`intraday-snapshot` 周期任务（180 秒，配置项 `collection.market_intraday.interval_seconds`），
 > 只在连续竞价时段落库（`is_continuous_trading`），`captured_at` 按分钟取整 —— 同一分钟内重跑撞同一主键走 upsert，
 > 不会写出两行同样的事实。三个池子任一拿不到时该列为 NULL 且 `payload.gaps` 记录原因，不写 0。
+>
+> **保留期（2026-11-24 起，item 148）**：只保留最近 `MARKET_INTRADAY_RETENTION_DAYS` 天（默认 90），
+> 每天 16:35 的 `intraday-purge` 任务按 `trade_date < 今天 − 90 天` 删除，边界日保留；重跑幂等（删 0 行）。
+> 删除条数进 `task_run.result.deleted` 与 info 日志。
 
 ### seal_snapshot（封单快照，4 个时点）
 ```
@@ -348,6 +352,15 @@ ingested_at     timestamptz
 > （ratio 四位小数，分母为 0 或超出 `Decimal(7,4)` 容量时留 NULL）。一只票同属多个概念板块会命中多行，
 > 因此行数远多于池子家数。写入是「按日先删后插」，同一天重跑不会留残行。
 > 历史行（11-19 及之前）来自已删除的 `scripts/import_from_longtou.py`，口径未留下记录，可能与上述不同。
+>
+> **为什么保留（item 148 复盘）**：owner 2026-11-24 决定保留这张表：它是「当日已落库的池子 × 成分 × 资金流」
+> 的聚合结果，`pool-flow` 任务不打上游、只读库重算，成本接近零；`sector_flow_daily` 存的是全市场板块口径，
+> 不能替代涨停池口径。它挂在 `TABLE_SPECS` 里（`trade_date` 列，无额外滞后容忍），16:15 生产、16:30
+> `data-freshness` 守卫读取，链路完整。
+>
+> ⚠️ **诚实备注**：截至 2026-11-24，全仓 `grep pool_flow` 找不到业务读路径（只有写入、健康检查、后台「重算」
+> 入口），也就是说目前没有页面 / MCP 工具在读它。保留它是为「池内资金流」留一份可直查的聚合结果，
+> 不是因为有现存消费者；若长期不接读侧，应重新评估这张表的去留。
 
 ### stock_flow（个股资金流）
 ```
@@ -372,24 +385,25 @@ ingested_at     timestamptz
 ```
 > `sector_daily` / `sector_member` 只存 `board_code`，**板块名称与拼音的唯一来源是这张表**——不要在别处再抄一份名称映射。
 
-### margin_north_daily（两融 + 北向日频）
+### margin_trade_daily（两融交易余额日频，原名 margin_north_daily）
 ```
 trade_date          date PK
-margin_balance      Decimal(18,2)  -- 两融余额
-margin_finance      Decimal(18,2)  -- 融资余额
-margin_securities   Decimal(18,2)  -- 融券余额
-margin_stock_count  int
-north_deal_amount   Decimal(18,2)  -- 北向成交额
-north_quota_balance Decimal(18,2)
+margin_balance      Decimal(18,2)  -- 两融余额（融资 + 融券），单位元
+margin_finance      Decimal(18,2)  -- 融资余额，单位元
+margin_securities   Decimal(18,2)  -- 融券余额，单位元
 ingested_at         timestamptz
 ```
-> 北向逐股数据 2024-08 起停止披露，只能拿到总量；两融是 T+1 盘后口径。
+> **2026-11 瘦身改名（item 148）**：表里从来没有北向数据，北向三列结构性不可得——北向净买入 2024-08 起停发、
+> 额度余额不再披露、两融标的数不在 `RPTA_RZRQ_LSHJ` 返回里。三列已删，表名从 `margin_north_daily` 改成
+> `margin_trade_daily`（ALTER TABLE RENAME，存量行保留），名实一致。北向口径若将来要接，另建表，不要往这里塞。
 >
 > **生产者（2026-11-23 起）**：`margin` 日更任务，16:25（排在 16:30 新鲜度守卫之前）从东财 datacenter `RPTA_RZRQ_LSHJ` 取**最新一行**
-> upsert（按 `trade_date` 幂等，只补最新、不做历史回补）。实测上游只提供三列：`RZYE` 融资余额、`RQYE` 融券余额、
-> `RZRQYE` 两融余额，单位**元**；`north_deal_amount` / `north_quota_balance` 上游恒 null（北向净买入 2024-08 停发、
-> 额度上限取消后不再披露），`margin_stock_count` 不在该报表内 —— 这三列按 NULL 落库并在 `fact.gap_fields` 说明，
-> **不写 0**。新鲜度判定容一天滞后（`TableSpec.allowed_lag_days=1`），因为 T+1 发布本身就会比最近交易日慢一天。
+> upsert（按 `trade_date` 幂等，只补最新、不做历史回补）。上游只提供三列：`RZYE` 融资余额、`RQYE` 融券余额、
+> `RZRQYE` 两融余额，单位**元**。新鲜度判定容一天滞后（`TableSpec.allowed_lag_days=1`），因为 T+1 发布本身就会比最近交易日慢一天。
+>
+> **存量口径提醒**：11-06 ~ 11-18 的 9 行来自 2026-11-19 的旧 importer，金额列存的是「亿元」（如 `margin_balance=21898.41`），
+> 与现契约「元」不一致；11-20 起的新行是元。读侧只有 `latest_margin()`（取最新一行，即新行），这 9 行不在展示路径上。
+> 若要拿它们做历史比较，先 ×1e8 归一，或重导。
 
 ### lhb_record / lhb_seat / lhb_org（龙虎榜原始三表）
 

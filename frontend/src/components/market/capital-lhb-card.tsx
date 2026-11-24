@@ -11,11 +11,12 @@ import { changeClass, formatAmount, formatRatioPct } from "@/lib/format";
 import { useBoardHistory, useLhbDetail } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
-/** 两融/北向在库里以「亿元」为单位存，这里统一折算成易读的万亿/亿。 */
+/** 两融余额在库里以「元」为单位存，这里统一折算成易读的万亿/亿。 */
 function yiLabel(raw: string | null | undefined): string {
   if (!raw) return "-";
-  const yi = Number(raw);
-  if (!Number.isFinite(yi)) return "-";
+  const yuan = Number(raw);
+  if (!Number.isFinite(yuan)) return "-";
+  const yi = yuan / 1e8;
   return yi >= 10000 ? `${(yi / 10000).toFixed(2)} 万亿` : `${yi.toFixed(0)} 亿`;
 }
 
@@ -46,7 +47,6 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
     { label: "两融余额", value: yiLabel(margin?.margin_balance) },
     { label: "融资余额", value: yiLabel(margin?.margin_finance) },
     { label: "融券余额", value: yiLabel(margin?.margin_securities) },
-    { label: "北向成交额", value: yiLabel(margin?.north_deal_amount) },
   ];
 
   return (

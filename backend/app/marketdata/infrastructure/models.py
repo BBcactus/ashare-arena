@@ -574,18 +574,20 @@ class StockFlow(Base):
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
-class MarginNorthDaily(Base):
-    """两融与北向日频。北向净买入 2024-08 起停发，只存成交额与额度余额。"""
+class MarginTradeDaily(Base):
+    """两融交易余额日频（融资 / 融券 / 合计），单位元。
 
-    __tablename__ = "margin_north_daily"
+    北向三列（两融标的数、北向成交额、额度余额）上游已结构性不可得：
+    标的数不在 RPTA_RZRQ_LSHJ 返回里，北向净买入 2024-08 起停发、额度余额不再披露。
+    曾用名 `margin_north_daily`，2026-11 瘦身改名。
+    """
+
+    __tablename__ = "margin_trade_daily"
 
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
     margin_balance: Mapped[Decimal | None] = mapped_column(AMOUNT)
     margin_finance: Mapped[Decimal | None] = mapped_column(AMOUNT)
     margin_securities: Mapped[Decimal | None] = mapped_column(AMOUNT)
-    margin_stock_count: Mapped[int | None] = mapped_column(Integer)
-    north_deal_amount: Mapped[Decimal | None] = mapped_column(AMOUNT)
-    north_quota_balance: Mapped[Decimal | None] = mapped_column(AMOUNT)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

@@ -27,7 +27,7 @@ from app.marketdata.application.sync import (
     SyncSprintPool,
     SyncZtReasons,
 )
-from app.marketdata.application.sync_daily_tables import SyncMarginNorth, SyncPoolFlow
+from app.marketdata.application.sync_daily_tables import SyncMarginTrade, SyncPoolFlow
 from app.marketdata.application.sync_extras import (
     SyncEmotion,
     SyncMinuteBars,
@@ -202,7 +202,7 @@ async def run_sync(
             tasks.append(
                 (
                     "margin",
-                    await SyncMarginNorth(
+                    await SyncMarginTrade(
                         container.eastmoney, repo, container.calendar
                     ).execute(trade_date=trade_date),
                 )

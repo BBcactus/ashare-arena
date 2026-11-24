@@ -28,7 +28,7 @@ from app.marketdata.domain.models import (
     Kline,
     LhbDetail,
     LhbSeat,
-    MarginNorthRow,
+    MarginTradeRow,
     MinuteBar,
     News,
     Quote,
@@ -1228,7 +1228,7 @@ class EastmoneyAdapter:
         return points
 
     # ------------------------------------------------------------- 两融北向
-    async def get_margin_trades(self, days: int = 5) -> list[MarginNorthRow]:
+    async def get_margin_trades(self, days: int = 5) -> list[MarginTradeRow]:
         """融资融券历史汇总（datacenter `RPTA_RZRQ_LSHJ`，单位元，T+1 发布）。
 
         只给两融三列：`RZYE` 融资余额、`RQYE` 融券余额、`RZRQYE` 两融余额（元）。
@@ -1255,13 +1255,13 @@ class EastmoneyAdapter:
         rows = (result or {}).get("data") or []
         if not rows:
             raise DataUnavailable("东财两融汇总未返回数据")
-        out: list[MarginNorthRow] = []
+        out: list[MarginTradeRow] = []
         for row in rows:
             trade_date = _date_of(row.get("DIM_DATE"))
             if trade_date is None:
                 continue
             out.append(
-                MarginNorthRow(
+                MarginTradeRow(
                     trade_date=trade_date,
                     margin_balance=_dec(row.get("RZRQYE")) or _sum_optional(
                         _dec(row.get("RZYE")), _dec(row.get("RQYE"))

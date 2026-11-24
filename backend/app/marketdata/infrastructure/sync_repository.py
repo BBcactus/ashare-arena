@@ -44,7 +44,7 @@ from app.marketdata.infrastructure.models import (
     LhbSeatAlias,
     LhbSeatStats,
     LhbStockStat,
-    MarginNorthDaily,
+    MarginTradeDaily,
     MarketIntraday,
     News,
     OverseasKline,
@@ -833,17 +833,14 @@ class SqlSyncRepository:
             await self._session.execute(insert(PoolFlow).values(chunk))
         return len(values)
 
-    # -------------------------------------------------------------- 两融北向
-    async def upsert_margin_north(self, row, *, ingested_at: datetime) -> int:
-        table = MarginNorthDaily
+    # -------------------------------------------------------------- 两融交易
+    async def upsert_margin_trade(self, row, *, ingested_at: datetime) -> int:
+        table = MarginTradeDaily
         values = {
             "trade_date": row.trade_date,
             "margin_balance": row.margin_balance,
             "margin_finance": row.margin_finance,
             "margin_securities": row.margin_securities,
-            "margin_stock_count": row.margin_stock_count,
-            "north_deal_amount": row.north_deal_amount,
-            "north_quota_balance": row.north_quota_balance,
             "ingested_at": ingested_at,
         }
         stmt = insert(table).values(values)
@@ -1021,6 +1018,11 @@ class SqlSyncRepository:
         )
         await self._session.execute(stmt)
         return 1
+
+    async def delete_market_intraday_before(self, cutoff: date) -> int:
+        stmt = delete(MarketIntraday).where(MarketIntraday.trade_date < cutoff)
+        result = await self._session.execute(stmt)
+        return int(result.rowcount or 0)
 
     # -------------------------------------------------------------- 指数/外盘
     async def upsert_index_meta(self, rows, *, ingested_at: datetime) -> int:
@@ -1239,7 +1241,7 @@ class SqlSyncRepository:
         return int(await self._session.scalar(stmt) or 0)
 
     async def latest_margin(self) -> dict | None:
-        stmt = select(MarginNorthDaily).order_by(MarginNorthDaily.trade_date.desc()).limit(1)
+        stmt = select(MarginTradeDaily).order_by(MarginTradeDaily.trade_date.desc()).limit(1)
         row = (await self._session.execute(stmt)).scalars().first()
         if row is None:
             return None
@@ -1248,9 +1250,6 @@ class SqlSyncRepository:
             "margin_balance": row.margin_balance,
             "margin_finance": row.margin_finance,
             "margin_securities": row.margin_securities,
-            "margin_stock_count": row.margin_stock_count,
-            "north_deal_amount": row.north_deal_amount,
-            "north_quota_balance": row.north_quota_balance,
             "ingested_at": row.ingested_at,
         }
 

@@ -1,7 +1,8 @@
 """四张「此前没有日更生产者」的表的落库用例（item 115）。
 
 owner 2026-11-23 决定这四张表**接上日更**，而不是登记成已知空表。本模块负责其中三张：
-`market_intraday`（盘中情绪快照）、`margin_north_daily`（两融日表）、`pool_flow`（板块池内资金流）；
+`market_intraday`（盘中情绪快照）、`margin_trade_daily`（两融交易余额日表，原名
+`margin_north_daily`，item 148 瘦身改名）、`pool_flow`（板块池内资金流）；
 第四张 `overseas_kline` 的用例本来就在 `sync_extras.SyncOverseasKline`，只在 `sync_runner`
 里把它接进调度，不在这里重写一遍。
 
@@ -19,7 +20,7 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Protocol
 
-from app.marketdata.domain.models import IntradayRow, MarginNorthRow, PoolFlowRow
+from app.marketdata.domain.models import IntradayRow, MarginTradeRow, PoolFlowRow
 from app.marketdata.domain.ports import SyncRepository, TradingCalendarPort
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing, ok
@@ -42,7 +43,7 @@ class PoolPort(Protocol):
 class MarginPort(Protocol):
     """两融汇总（`EastmoneyAdapter.get_margin_trades`）。"""
 
-    async def get_margin_trades(self, days: int = ...) -> list[MarginNorthRow]: ...
+    async def get_margin_trades(self, days: int = ...) -> list[MarginTradeRow]: ...
 
 
 class PoolFlowRepositoryPort(Protocol):
@@ -174,15 +175,15 @@ class SyncMarketIntraday:
         )
 
 
-class SyncMarginNorth:
+class SyncMarginTrade:
     """两融日表：写「上游最新发布的那一行」（`RPTA_RZRQ_LSHJ`，单位元，T+1 发布）。
 
-    - 幂等：`upsert_margin_north` 按 `trade_date` 冲突更新，同一天重复跑只更新不新增；
+    - 幂等：`upsert_margin_trade` 按 `trade_date` 冲突更新，同一天重复跑只更新不新增；
     - 只写最新一行，不做历史回补（边界见任务书；回补口径见 `docs/data-bootstrap.md`）；
-    - 北向两列与两融标的数上游拿不到（净买入 2024-08 停发、额度上限取消后额度余额恒 null），
-      按 None 落库并在结果里写明 gap —— 不写 0；
+    - 2026-11 瘦身：北向成交额 / 额度余额 / 两融标的数结构性不可得，这三列已从
+      `margin_trade_daily` 删掉，不再以 None 落库，也不写 0；
     - 最新一行仍落后最近交易日时，`lag_trading_days` 会进 task_run 结果；16:30 的数据健康
-      守卫（`TABLE_SPECS` 里 `margin_north_daily`）会把这行标成 stale，两条痕迹互为兜底。
+      守卫（`TABLE_SPECS` 里 `margin_trade_daily`）会把这行标成 stale，两条痕迹互为兜底。
     """
 
     def __init__(
@@ -216,7 +217,7 @@ class SyncMarginNorth:
         latest = max(rows, key=lambda item: item.trade_date)
         expected, lag = await self._lag(latest.trade_date, target)
         ingested_at = now_utc()
-        written = await self._repo.upsert_margin_north(latest, ingested_at=ingested_at)
+        written = await self._repo.upsert_margin_trade(latest, ingested_at=ingested_at)
         await self._repo.commit()
         return ok(
             {
@@ -224,9 +225,9 @@ class SyncMarginNorth:
                 "expected_trade_date": None if expected is None else expected.isoformat(),
                 "lag_trading_days": lag,
                 "written": written,
-                "gap_fields": (
-                    "north_deal_amount / north_quota_balance / margin_stock_count 上游不提供"
-                    "（北向净买入 2024-08 起停发、额度余额恒 null、两融标的数不在该报表内）"
+                "structural_gaps": (
+                    "北向成交额 / 额度余额 / 两融标的数结构性不可得，已从 margin_trade_daily 移除"
+                    "（北向净买入 2024-08 起停发、额度余额不再披露、标的数不在该报表内）"
                 ),
             },
             evidence="东财 datacenter RPTA_RZRQ_LSHJ（金额单位元，T+1 发布）",

@@ -760,14 +760,13 @@ class StockFlowRow:
 
 
 @dataclass(frozen=True, slots=True)
-class MarginNorthRow:
+class MarginTradeRow:
+    """两融交易余额（融资 / 融券 / 合计），单位元。"""
+
     trade_date: date
     margin_balance: AMOUNT | None = None
     margin_finance: AMOUNT | None = None
     margin_securities: AMOUNT | None = None
-    margin_stock_count: int | None = None
-    north_deal_amount: AMOUNT | None = None
-    north_quota_balance: AMOUNT | None = None
 
     def to_payload(self) -> dict:
         return {
@@ -775,9 +774,6 @@ class MarginNorthRow:
             "margin_balance": None if self.margin_balance is None else str(self.margin_balance),
             "margin_finance": None if self.margin_finance is None else str(self.margin_finance),
             "margin_securities": None if self.margin_securities is None else str(self.margin_securities),
-            "margin_stock_count": self.margin_stock_count,
-            "north_deal_amount": None if self.north_deal_amount is None else str(self.north_deal_amount),
-            "north_quota_balance": None if self.north_quota_balance is None else str(self.north_quota_balance),
         }
 
 

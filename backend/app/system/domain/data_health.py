@@ -257,7 +257,7 @@ class TableSpec:
     allowed_lag_days: int = 0
 
 
-#: 有 `trade_date` 的 19 张表（`margin_north_daily` 上游 T+1 发布，容一天滞后）。
+#: 有 `trade_date` 的 19 张表（`margin_trade_daily` 上游 T+1 发布，容一天滞后）。
 TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
     TableSpec(table=name, date_column="trade_date")
     for name in (
@@ -280,7 +280,7 @@ TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
         "stock_flow",
         "candidates",
     )
-) + (TableSpec(table="margin_north_daily", date_column="trade_date", allowed_lag_days=1),)
+) + (TableSpec(table="margin_trade_daily", date_column="trade_date", allowed_lag_days=1),)
 
 #: 只有入库时间、没有业务日期的 4 张表。
 INGESTED_AT_TABLES: tuple[TableSpec, ...] = tuple(
@@ -461,7 +461,7 @@ REPAIR_BY_TABLE: Mapping[str, RepairSpec] = {
 
 #: 不能自动修的表 → 中文原因（给人看，说清为什么补不了）。
 #:
-#: `auction_daily` / `margin_north_daily` / `market_intraday` / `news` 是时点快照：
+#: `auction_daily` / `margin_trade_daily` / `market_intraday` / `news` 是时点快照：
 #: 上游只在当时提供，事后拿不到历史，本项目也不伪造这些行。
 UNREPAIRABLE_REASON: Mapping[str, str] = {
     "securities": (
@@ -472,9 +472,9 @@ UNREPAIRABLE_REASON: Mapping[str, str] = {
         "集合竞价快照只在 9:25 那一瞬有效，上游不提供历史；"
         "历史数据需回补，见 docs/data-bootstrap.md。"
     ),
-    "margin_north_daily": (
+    "margin_trade_daily": (
         "东财两融汇总只给当前最新一行（T+1 发布），历史缺口无法从现有采集入口回补；"
-        "日更已接入（16:30 的 margin 任务），历史数据需回补，见 docs/data-bootstrap.md。"
+        "日更已接入（16:25 的 margin 任务），历史数据需回补，见 docs/data-bootstrap.md。"
     ),
     "market_intraday": (
         "盘中情绪脉冲只在当时提供，上游不提供历史；"

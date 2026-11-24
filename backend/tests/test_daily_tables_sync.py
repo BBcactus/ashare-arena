@@ -14,11 +14,11 @@ from decimal import Decimal
 import pytest
 
 from app.marketdata.application.sync_daily_tables import (
-    SyncMarginNorth,
+    SyncMarginTrade,
     SyncMarketIntraday,
     SyncPoolFlow,
 )
-from app.marketdata.domain.models import MarginNorthRow, PoolFlowRow
+from app.marketdata.domain.models import MarginTradeRow, PoolFlowRow
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import missing, ok
 from app.shared.kernel.time import CN_TZ
@@ -44,7 +44,7 @@ class _Pool:
 
 
 class _MarginPort:
-    def __init__(self, rows: list[MarginNorthRow] | None, *, fail: Exception | None = None):
+    def __init__(self, rows: list[MarginTradeRow] | None, *, fail: Exception | None = None):
         self._rows = rows
         self._fail = fail
         self.calls = 0
@@ -79,14 +79,14 @@ class _Repo:
         self._board_flow = board_flow or {}
         self._stock_flow = stock_flow or {}
 
-    # market_intraday / margin_north_daily
+    # market_intraday / margin_trade_daily
     async def upsert_market_intraday(self, row, *, ingested_at):
         key = ("market_intraday", row.trade_date, row.captured_at)
         self.rows[key] = row
         return 1
 
-    async def upsert_margin_north(self, row, *, ingested_at):
-        key = ("margin_north_daily", row.trade_date)
+    async def upsert_margin_trade(self, row, *, ingested_at):
+        key = ("margin_trade_daily", row.trade_date)
         self.rows[key] = row
         return 1
 
@@ -188,9 +188,9 @@ async def test_intraday_cancellation_propagates() -> None:
     assert repo.rows == {}
 
 
-# ---------------------------------------------------------- margin_north_daily
-def _margin(day: date, *, finance: str = "2150862026620") -> MarginNorthRow:
-    return MarginNorthRow(
+# ---------------------------------------------------------- margin_trade_daily
+def _margin(day: date, *, finance: str = "2150862026620") -> MarginTradeRow:
+    return MarginTradeRow(
         trade_date=day,
         margin_balance=Decimal(finance) + Decimal(28934345992),
         margin_finance=Decimal(finance),
@@ -201,7 +201,7 @@ def _margin(day: date, *, finance: str = "2150862026620") -> MarginNorthRow:
 async def test_margin_writes_only_latest_row_and_is_idempotent() -> None:
     repo = _Repo()
     port = _MarginPort([_margin(DAY), _margin(date(2026, 11, 19))])
-    use_case = SyncMarginNorth(port, repo)  # type: ignore[arg-type]
+    use_case = SyncMarginTrade(port, repo)  # type: ignore[arg-type]
 
     first = await use_case.execute(trade_date=DAY)
     second = await use_case.execute(trade_date=DAY)
@@ -210,17 +210,18 @@ async def test_margin_writes_only_latest_row_and_is_idempotent() -> None:
     assert len(repo.rows) == 1, "只写最新一行，同一天重复跑不新增"
     assert first.fact["trade_date"] == DAY.isoformat()
     assert second.fact["written"] == 1
-    # 上游不提供的三列如实留空，不写 0
-    assert first.fact["margin_stock_count"] is None
-    assert first.fact["north_deal_amount"] is None
-    assert "gap_fields" in first.fact
+    # 北向三列已从表里删掉：不再出现在 payload 里，也不再作为 gap 上报
+    assert "margin_stock_count" not in first.fact
+    assert "north_deal_amount" not in first.fact
+    assert "north_quota_balance" not in first.fact
+    assert "structural_gaps" in first.fact
 
 
 async def test_margin_reports_t_plus_one_lag_against_calendar() -> None:
     """两融 T+1：最新一行落后最近交易日 1 个交易日是正常的，lag 如实写进 task_run 结果。"""
     calendar = _CalendarAdapter((date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20)))
     repo = _Repo()
-    use_case = SyncMarginNorth(
+    use_case = SyncMarginTrade(
         _MarginPort([_margin(date(2026, 11, 19))]),
         repo,  # type: ignore[arg-type]
         calendar,  # type: ignore[arg-type]
@@ -233,7 +234,7 @@ async def test_margin_reports_t_plus_one_lag_against_calendar() -> None:
 
 async def test_margin_unavailable_is_gap_not_zero() -> None:
     repo = _Repo()
-    use_case = SyncMarginNorth(
+    use_case = SyncMarginTrade(
         _MarginPort(None, fail=DataUnavailable("datacenter 502")), repo  # type: ignore[arg-type]
     )
     result = await use_case.execute(trade_date=DAY)
@@ -246,7 +247,7 @@ async def test_margin_unavailable_is_gap_not_zero() -> None:
 
 async def test_margin_cancellation_propagates() -> None:
     repo = _Repo()
-    use_case = SyncMarginNorth(
+    use_case = SyncMarginTrade(
         _MarginPort(None, fail=asyncio.CancelledError()), repo  # type: ignore[arg-type]
     )
     with pytest.raises(asyncio.CancelledError):

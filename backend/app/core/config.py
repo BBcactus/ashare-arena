@@ -94,6 +94,8 @@ class Settings(BaseSettings):
     news_page_size: int = 50  # 上游单页上限 50
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
+    # 盘中情绪快照（market_intraday）保留期：每 3 分钟一行，超过这个天数的每天 16:35 清掉
+    market_intraday_retention_days: int = 90
 
     # 长任务超时按任务类型分档（owner 2026-11-23）：`类型=秒`，逗号分隔。
     # 只有一个来源——唤醒代关、采集任务孤儿回收、事件流自检都读这里，别在调用点写死。
