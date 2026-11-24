@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -74,11 +75,15 @@ def test_detect_order_configured_env_path_home(tmp_path: Path, monkeypatch) -> N
     exe.write_text("", encoding="utf-8")
     home = tmp_path / "home"
     (home / "node_modules" / ".bin").mkdir(parents=True)
-    # Windows 上 `node_modules/.bin` 同时有 .cmd 垫片与无扩展名的 sh 脚本：必须挑 .cmd，
-    # 否则 `create_subprocess_exec` 直接 [WinError 193]
-    home_exe = home / "node_modules" / ".bin" / "claude-agent-acp.cmd"
+    # `node_modules/.bin` 里 npm 用同一个名字放了两份：Windows 上是 `.cmd` 垫片 + 无扩展名的
+    # sh 脚本（必须挑 .cmd，否则 `create_subprocess_exec` 直接 [WinError 193]）；Linux/macOS
+    # 上只有无扩展名那一份。期望值因此按平台算，别把 Windows 的后缀写死进断言。
+    bin_dir = home / "node_modules" / ".bin"
+    plain = bin_dir / "claude-agent-acp"
+    home_exe = Path(f"{plain}.cmd") if os.name == "nt" else plain
     home_exe.write_text("", encoding="utf-8")
-    (home / "node_modules" / ".bin" / "claude-agent-acp").write_text("", encoding="utf-8")
+    if os.name == "nt":
+        plain.write_text("", encoding="utf-8")
 
     # 显式配置 > 环境变量 > PATH > 约定目录
     _patch_lookup(monkeypatch, which=lambda name: "/fake/bin/" + name, home=home)
