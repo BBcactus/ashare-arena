@@ -18,6 +18,7 @@ import type { NewsItem } from "@/lib/types";
 import { useNewsList, useNewsStats } from "@/lib/queries";
 import { formatDate, formatTime } from "@/lib/format";
 import {
+  beijingToday,
   formatBeijingDate,
   formatBeijingHour,
   formatBeijingMonthDay,
@@ -88,11 +89,6 @@ function isImportant(item: NewsItem): boolean {
     item.source === "cls" &&
     (item.topics?.level === "A" || item.topics?.level === "S")
   );
-}
-
-/** 上海时区的今天（YYYY-MM-DD），避免用浏览器本地时区跨天错位。 */
-function todayCN(): string {
-  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });
 }
 
 /** 在本地正午做日期加减，避开时区/夏令时导致的前后一天错位。 */
@@ -216,7 +212,7 @@ function SectorChip({
  */
 export function NewsPage() {
   const [params, setParams] = useSearchParams();
-  const today = todayCN();
+  const today = beijingToday();
 
   const rawSource = (params.get("source") ?? "").trim();
   const source = SOURCES.some((item) => item.value === rawSource)

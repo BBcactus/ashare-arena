@@ -45,6 +45,7 @@ import type {
   ActivityItem,
   ActivityKind,
 } from "@/lib/agent-types";
+import { formatBeijingMonthDay, formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 const KIND_META: Record<
@@ -75,28 +76,15 @@ const SEVERITY_LABEL: Record<number, { text: string; className: string }> = {
   2: { text: "P2", className: "bg-muted text-muted-foreground" },
 };
 
+/** 列表里的紧凑时间：`11-24 17:30`（北京时间，不跟随浏览器时区）。 */
 function formatTime(iso: string): string {
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return iso;
-  return at.toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  const clock = formatBeijingTime(iso, { fallback: "" });
+  if (!clock) return iso;
+  return `${formatBeijingMonthDay(iso)} ${clock}`;
 }
 
 function formatFullTime(iso: string): string {
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return iso;
-  return at.toLocaleString("zh-CN", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  return formatBeijingTime(iso, { date: true, seconds: true, fallback: "" }) || iso;
 }
 
 /** 把 detail 里最有信息量的一行挑出来展示，不铺全量 JSON。 */

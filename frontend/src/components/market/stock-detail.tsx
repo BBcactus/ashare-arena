@@ -30,7 +30,7 @@ import {
   useStockProfile,
 } from "@/lib/queries";
 import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
-import { formatBeijingTime } from "@/lib/time";
+import { beijingToday, formatBeijingTime } from "@/lib/time";
 import type {
   LhbDetail,
   Quote,
@@ -68,11 +68,6 @@ const MINUTE_DAYS = 20;
 function sealTime(value: string | null | undefined): string {
   if (!value) return "-";
   return value.includes("T") ? formatBeijingTime(value) : value;
-}
-
-/** 上海时区的今天（YYYY-MM-DD），避免浏览器时区跨天错位。 */
-function todayCN(): string {
-  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });
 }
 
 function Field({
@@ -392,7 +387,7 @@ export function StockDetailContent({ code }: { code: string }) {
   const bars = klineQuery.data?.fact?.bars ?? [];
   const minuteBars = minuteQuery.data?.fact?.bars ?? [];
 
-  const today = todayCN();
+  const today = beijingToday();
   const tradingDays = minuteDatesQuery.data?.fact?.dates ?? [];
   const earliest = tradingDays[tradingDays.length - 1] ?? "";
   const activeDate = minuteDate ?? today;

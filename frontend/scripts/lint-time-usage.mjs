@@ -17,9 +17,9 @@
  * 数字格式化（`1234.5.toLocaleString()`）不是本规则目标：只匹配带时间语义的
  * `toLocaleString` 调用（选项里出现 hour/minute/second 等，或 receiver 是 Date）。
  *
- * 用法：`npm run lint`。现存违规以 warn 报告（退出码 0），
- * `AdminContestsPage.tsx` 曾有的 UTC 切片是 error——它已修复，所以现在应 0 error。
- * 后续切片把 warn 清零后，可把 `ERROR_FILES` 清空并把 warn 升为 error。
+ * 用法：`npm run lint`。存量已在 item 106 清零，**任何违规都判 error 并以退出码 1
+ * 失败**——CI 靠退出码拦截，不再有「先记 warn 以后再说」这一档（那一档让 11 条
+ * 违规在仓库里躺了一个月）。
  */
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
@@ -28,8 +28,6 @@ import { join, relative, resolve, sep } from "node:path";
 const ROOT = resolve(import.meta.dirname, "..");
 const SRC = join(ROOT, "src");
 const EXEMPT = new Set(["src/lib/time.ts"]);
-/** 这些文件里的违规直接判 error（本切片要求修掉的真错，修完应保持 0）。 */
-const ERROR_FILES = new Set(["src/pages/admin/AdminContestsPage.tsx"]);
 
 const TIME_OPTION_RE =
   /\b(hour|minute|second|hourCycle|timeZone|weekday|timeZoneName|month|year|day)\s*:/;
@@ -104,18 +102,13 @@ for (const full of walk(SRC)) {
   });
 }
 
-const errors = violations.filter((item) => ERROR_FILES.has(item.file));
-const warnings = violations.filter((item) => !ERROR_FILES.has(item.file));
-
-for (const item of warnings) {
-  console.warn(`warn  ${item.file}:${item.line}  [${item.rule}] ${item.hint}`);
-}
-for (const item of errors) {
+for (const item of violations) {
   console.error(`error ${item.file}:${item.line}  [${item.rule}] ${item.hint}`);
 }
 
 console.log(
-  `\n时间出口 lint：${errors.length} error / ${warnings.length} warn ` +
-    `（口径 docs/standards/time.md §4.2；现存 warn 记在 docs 缺口表，后续切片清零）`
+  `
+时间出口 lint：${violations.length} 处违规 ` +
+    `（口径 docs/standards/time.md §4.2；时间出口是 src/lib/time.ts，别处不许另算时区）`
 );
-process.exit(errors.length > 0 ? 1 : 0);
+process.exit(violations.length > 0 ? 1 : 0);

@@ -42,6 +42,7 @@ import {
 import { useMyAgents } from "@/lib/user-queries";
 import { cn } from "@/lib/utils";
 import { ENTRY_STATUS_LABEL, labelOf, type EntryState } from "@/lib/labels";
+import { formatBeijingTime } from "@/lib/time";
 
 export function ArenaPage() {
   const agentsQuery = useMyAgents();
@@ -233,9 +234,7 @@ export function ArenaPage() {
                 <CardTitle className="text-base">排行榜</CardTitle>
                 <CardDescription>
                   {fact.contest.entries ?? rows.length} 位参赛 · 更新于{" "}
-                  {new Date(fact.updated_at).toLocaleTimeString("zh-CN", {
-                    hour12: false,
-                  })}
+                  {formatBeijingTime(fact.updated_at, { seconds: true })}
                   {fact.gaps.length > 0 ? ` · ${fact.gaps.length} 项缺数据` : ""}
                 </CardDescription>
               </div>

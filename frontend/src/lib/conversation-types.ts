@@ -6,7 +6,12 @@
  * - `room:<roomId>` —— 群聊房间（`/rooms/{id}/messages`）。
  */
 import type { ChatRoom, InboxItem, RoomPreview } from "@/lib/room-types";
+// 相对导入 + 显式 .ts：本模块被 `node --test` 直接跑（没有 vite 别名），`@/lib/time` 会解析失败
+import { beijingToday, formatBeijingDate, formatBeijingTime } from "./time.ts";
 import type { MyAgent } from "@/lib/user-auth";
+
+/** 一天的毫秒数：「昨天」按北京时间日界算，不依赖本地时区。 */
+const DAY_MS = 86_400_000;
 
 export interface ConversationPreview {
   messageId?: number;
@@ -135,37 +140,24 @@ export function buildConversations({
   });
 }
 
-/** 相对时间：今天显示 HH:mm，昨天「昨天」，更早显示 M月d日。 */
+/**
+ * 相对时间：今天显示 HH:mm，昨天「昨天」，更早显示 M月d日。
+ *
+ * 日界按**北京时间**判：浏览器在别的时区时，「今天」必须还是 A 股的今天，
+ * 否则同一会话在不同机器上会差一天（比较用 `YYYY-MM-DD` 串，不用本地 `getDate()`）。
+ */
 export function formatListTime(value: string | null | undefined): string {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const now = new Date();
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
-  if (sameDay) {
-    return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
-  }
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (
-    date.getFullYear() === yesterday.getFullYear() &&
-    date.getMonth() === yesterday.getMonth() &&
-    date.getDate() === yesterday.getDate()
-  ) {
-    return "昨天";
-  }
-  if (date.getFullYear() === now.getFullYear()) {
-    return `${date.getMonth() + 1}月${date.getDate()}日`;
-  }
-  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
+  const day = formatBeijingDate(value, "");
+  if (!day) return "";
+  const today = beijingToday();
+  if (day === today) return formatBeijingTime(value, { fallback: "" });
+  const yesterday = beijingToday(new Date(Date.now() - DAY_MS));
+  if (day === yesterday) return "昨天";
+  const [year, month, date] = day.split("-");
+  if (year === today.slice(0, 4)) return `${Number(month)}月${Number(date)}日`;
+  return `${year}/${Number(month)}/${Number(date)}`;
 }
 
 export function formatMessageTime(value: string | null | undefined): string {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  return formatBeijingTime(value, { fallback: "" });
 }

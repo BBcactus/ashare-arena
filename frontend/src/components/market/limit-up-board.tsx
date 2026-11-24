@@ -9,18 +9,13 @@ import type { LadderFact, LadderLevelItem, LadderStockItem } from "@/lib/types";
 import { useLimitUpLadder } from "@/lib/queries";
 import { changeClass, formatAmount, formatPrice, formatRatioPct } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { formatBeijingTime } from "@/lib/time";
 
 /** 后端时间戳是带时区 ISO（UTC 或 +08:00）→ 统一显示北京时间 HH:MM。 */
 function sealClock(value: string | null | undefined): string {
   if (!value) return "—";
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return value.slice(0, 5);
-  return parsed.toLocaleTimeString("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    timeZone: "Asia/Shanghai",
-  });
+  // 非法值退回原始的 `HH:MM` 前缀（后端给的是纯时间串），合法值统一走北京时间
+  return formatBeijingTime(value, { fallback: "" }) || value.slice(0, 5);
 }
 
 /** 单只涨停卡（名称/代码 → 价/涨幅 → 封单额/封单比 → 行业/首封 → 原因）。 */

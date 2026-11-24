@@ -32,6 +32,7 @@ import {
   useSprintPool,
 } from "@/lib/queries";
 import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
+import { beijingToday } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 type PoolKey = "zt" | "zb" | "dt" | "sprint";
@@ -42,11 +43,6 @@ const POOL_TABS: { key: PoolKey; label: string }[] = [
   { key: "dt", label: "跌停池" },
   { key: "sprint", label: "强势股" },
 ];
-
-/** 上海时区的今天（YYYY-MM-DD），避免用浏览器本地时区跨天错位。 */
-function todayCN(): string {
-  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });
-}
 
 /** 在本地正午做日期加减，避开时区/夏令时导致的前后一天错位。 */
 function shiftDay(iso: string, delta: number): string {
@@ -150,7 +146,7 @@ export function LimitUpPage() {
   const dates = datesQuery.data?.fact?.dates ?? [];
   const storedLatest = dates[0] ?? "";
   const earliest = dates[dates.length - 1] ?? "";
-  const activeDate = dateParam || fact?.trade_date || storedLatest || todayCN();
+  const activeDate = dateParam || fact?.trade_date || storedLatest || beijingToday();
   const upperDate =
     fact?.trade_date && fact.trade_date > storedLatest ? fact.trade_date : storedLatest;
   const dateIndex = dates.indexOf(activeDate);

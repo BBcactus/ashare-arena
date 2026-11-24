@@ -18,15 +18,11 @@ import { BlockCards, splitBlocks, ThinkingBlock } from "@/components/chat/messag
 import type { ChatAttachment, MessageBlock, MessageRole } from "@/lib/agent-types";
 import type { TurnStreamState } from "@/lib/agent-queries";
 import { cn } from "@/lib/utils";
+import { formatBeijingTime } from "@/lib/time";
 
+/** 消息时间：北京时间 `HH:mm`（不跟随浏览器时区）。 */
 function formatTime(value: string | null | undefined): string {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleTimeString("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return formatBeijingTime(value, { fallback: "" });
 }
 
 const ROLE_LABEL: Record<MessageRole, string> = {
