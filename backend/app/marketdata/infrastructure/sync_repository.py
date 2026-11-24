@@ -26,7 +26,8 @@ from app.marketdata.domain.models import (
     NewsItem,
     SectorFlow,
     SectorFlowPoint,
-    ShareCapital,
+    SecurityMaster,
+    SecuritySyncResult,
     ZbStock,
     ZtStock,
 )
@@ -2746,37 +2747,101 @@ class SqlSyncRepository:
             grouped.setdefault(row["secid"], []).append(dict(row))
         return grouped
 
-    async def update_float_shares(
-        self, rows: Sequence[ShareCapital], *, as_of_date: date, ingested_at: datetime
-    ) -> tuple[int, list[str]]:
-        """刷已有 `securities` 行的流通股本；返回（更新行数，库里没有的代码）。
+    async def sync_security_master(
+        self, rows: Sequence[SecurityMaster], *, as_of_date: date, ingested_at: datetime
+    ) -> SecuritySyncResult:
+        """落证券主数据：新代码拿到上市日才插；已有行只补 NULL 上市日 + 刷新流通股本。
 
-        为什么不是 upsert：这一跑拿得到股本，拿不到 `market / board / listed_date`。插一行半成品
-        主数据比不插更糟——kline 采集会把它当成「有这只票」。库里没有的代码原样返回，由用例写进 gap。
+        三条硬约束（item 193）：
+        1. `listed_date` 只在**库内为 NULL** 时写；已有非空值一律不覆盖，上游不一致只报告；
+        2. 上游是新代码但没给上市日（待上市/申购中）就不入库——不插半成品主数据，
+           避免 kline 采集把它当成「已上市」；
+        3. 股本同样只在上游有值时才写，绝不拿 NULL 覆盖已有值。
+
+        整表读一次现状：`securities` 5900 行量级，读一次比逐只 EXISTS 便宜；也正因为是
+        读-算-写，同一进程内的并发调用不会互相踩，跨进程仍是 at-least-once（写操作本身幂等）。
         """
         if not rows:
-            return 0, []
-        codes = [row.code for row in rows]
-        existing: set[str] = set()
-        for i in range(0, len(codes), 1000):
-            found = await self._session.scalars(
-                select(Security.code).where(Security.code.in_(codes[i : i + 1000]))
+            return SecuritySyncResult()
+        securities = Security.__table__
+        current: dict[str, date | None] = dict(
+            (await self._session.execute(select(Security.code, Security.listed_date))).all()
+        )
+        inserts: list[dict] = []
+        inserted_by_code: dict[str, date] = {}
+        fills: list[dict] = []
+        listed_filled: list[tuple[str, date]] = []
+        conflicts: list[tuple[str, date, date]] = []
+        skipped: list[str] = []
+        float_updates: list[dict] = []
+        for row in rows:
+            if row.code not in current:
+                if row.listed_date is None:
+                    skipped.append(row.code)
+                    continue
+                from app.shared.kernel.pinyin import pinyin_of
+
+                full, initials = pinyin_of(row.name)
+                inserts.append(
+                    {
+                        "code": row.code,
+                        "name": row.name,
+                        "market": row.market,
+                        "board": row.board,
+                        "is_st": row.is_st,
+                        "name_pinyin": full,
+                        "name_initials": initials,
+                        "listed_date": row.listed_date,
+                        "status": "active",
+                        "float_shares": row.float_shares,
+                        "float_shares_as_of": as_of_date if row.float_shares is not None else None,
+                        "ingested_at": ingested_at,
+                    }
+                )
+                inserted_by_code[row.code] = row.listed_date
+                continue
+            if row.float_shares is not None:
+                float_updates.append(
+                    {
+                        "b_code": row.code,
+                        "b_float_shares": row.float_shares,
+                        "b_float_shares_as_of": as_of_date,
+                        "b_ingested_at": ingested_at,
+                    }
+                )
+            db_listed = current[row.code]
+            if row.listed_date is None:
+                continue
+            if db_listed is None:
+                fills.append(
+                    {
+                        "b_code": row.code,
+                        "b_listed_date": row.listed_date,
+                        "b_ingested_at": ingested_at,
+                    }
+                )
+                listed_filled.append((row.code, row.listed_date))
+            elif db_listed != row.listed_date:
+                conflicts.append((row.code, db_listed, row.listed_date))
+
+        inserted: tuple[tuple[str, date], ...] = ()
+        if inserts:
+            # 冲突即忽略：另一个进程可能刚插了同一只票。那种情况下本轮不改它（不覆盖别人的值），
+            # 上市日/股本留给下一轮增量按「只补空」补齐。
+            returned = await self._session.scalars(
+                insert(securities)
+                .values(inserts)
+                .on_conflict_do_nothing(index_elements=[securities.c.code])
+                .returning(securities.c.code)
             )
-            existing.update(found.all())
-        updates = [
-            {
-                "b_code": row.code,
-                "b_float_shares": row.float_shares,
-                "b_float_shares_as_of": as_of_date,
-                "b_ingested_at": ingested_at,
-            }
-            for row in rows
-            if row.code in existing
-        ]
-        if updates:
+            done = set(returned.all())
+            inserted = tuple(
+                (code, listed) for code, listed in inserted_by_code.items() if code in done
+            )
+
+        if float_updates:
             # 走 Core Table 的 update：ORM 实体的 executemany update 会被当成「按主键批量 UPDATE」，
             # 而这里的 where 是 `code == :b_code`（值在参数里），并且不回读 ORM 对象。
-            securities = Security.__table__
             await self._session.execute(
                 securities.update()
                 .where(securities.c.code == bindparam("b_code"))
@@ -2785,10 +2850,34 @@ class SqlSyncRepository:
                     float_shares_as_of=bindparam("b_float_shares_as_of"),
                     ingested_at=bindparam("b_ingested_at"),
                 ),
-                updates,
+                float_updates,
             )
-        missing = [row.code for row in rows if row.code not in existing]
-        return len(updates), missing
+
+        if fills:
+            # 关键：`listed_date IS NULL` 同时在 SQL 里兜一道。就算上面的现状快照过时了，
+            # 这条 update 也只会命中空值行——非空上市日永远不会被覆盖。
+            await self._session.execute(
+                securities.update()
+                .where(
+                    securities.c.code == bindparam("b_code"),
+                    securities.c.listed_date.is_(None),
+                )
+                .values(
+                    listed_date=bindparam("b_listed_date"),
+                    ingested_at=bindparam("b_ingested_at"),
+                ),
+                fills,
+            )
+
+        return SecuritySyncResult(
+            upstream=len(rows),
+            inserted=inserted,
+            float_updated=len(float_updates),
+            listed_filled=tuple(listed_filled),
+            listed_conflicts=tuple(conflicts),
+            skipped_no_date=tuple(skipped),
+            listed_null_before=sum(1 for value in current.values() if value is None),
+        )
 
     async def commit(self) -> None:
         await self._session.commit()

@@ -39,7 +39,7 @@ from app.marketdata.domain.models import (
     SectorFlow,
     SectorFlowPoint,
     SectorMember,
-    ShareCapital,
+    SecurityMaster,
     SprintStock,
     StockExtras,
     StockFlowRow,
@@ -63,7 +63,13 @@ from app.shared.kernel.time import (
     snapshot_as_of,
     to_cn,
 )
-from app.shared.kernel.trading_rules import exchange_of, limit_prices, normalize_code
+from app.shared.kernel.trading_rules import (
+    exchange_of,
+    is_st,
+    limit_prices,
+    market_of,
+    normalize_code,
+)
 from app.shared.net import edge
 
 logger = logging.getLogger(__name__)
@@ -131,10 +137,12 @@ RANKING_SORT_FID = {
 }
 RANKING_FIELDS = "f2,f3,f5,f6,f8,f12,f14,f124"
 
-# 流通股本派生：`f21`(流通市值, 元) ÷ `f2`(最新价, 元/股)。
+# 证券主数据：`f12` 代码 / `f14` 名称 / `f100` 细分行业 / `f26` 上市日(YYYYMMDD)
+# + 流通股本派生用 `f21`(流通市值, 元) ÷ `f2`(最新价, 元/股)。
 # 别用 f84/f85——在 clist 里它们是**小单净流入/小单净占比**，只有 stock/get 的 f84/f85
 # 才是总股本/流通股本，逐只 5900 次请求不可行（见 docs/data-source-inventory.md §坑）。
-SHARE_CAPITAL_FIELDS = "f2,f12,f21"
+# `f26` 是 item 193 实测出来的：clist/ulist 有上市日、stock/get 没有（item 190 只验了后者）。
+SECURITY_MASTER_FIELDS = "f2,f12,f14,f21,f26,f100"
 
 
 def _num(value: Any) -> float | None:
@@ -226,24 +234,52 @@ def _sum_optional(left: Decimal | None, right: Decimal | None) -> Decimal | None
     return left + right
 
 
-def parse_share_capital(row: dict[str, Any], *, as_of: datetime) -> ShareCapital | None:
-    """`clist` 一行 → 流通股本；缺价/缺市值返回 `None`（缺数据不当 0）。
+def parse_listed_date(value: Any) -> date | None:
+    """东财 `f26` → 上市日。上游格式是 YYYYMMDD 整数（`20261110`）。
 
-    单位：`f21` 元 ÷ `f2` 元/股 = 股。两边都带小数（fltt=2），用 Decimal 算再四舍五入到整数股；
-    走 float 除法会把 19,405,684,991 算成 19,405,684,687 这种末位漂移。
+    容错：`-` / 空 / 0 / 非 8 位 / 非法日期一律 `None`。**不拿 kline 首日或「今天」顶替**，
+    缺口的兜底链在 `infrastructure/listing.py`。
+    """
+    raw = str(value if value is not None else "").strip()
+    if len(raw) != 8 or not raw.isdigit():
+        return None
+    try:
+        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
+    except ValueError:
+        return None
+
+
+def parse_security_master(row: dict[str, Any], *, as_of: datetime) -> SecurityMaster | None:
+    """`clist` 一行 → 证券主数据；缺代码/缺名称返回 `None`。
+
+    名称缺失的行不是主数据（上游偶发半行），整条丢掉，不插一行没有名字的证券。
+    缺价/缺市值只影响 `float_shares`（None，不填 0）；缺上市日只影响 `listed_date`（None）。
     """
     raw_code = str(row.get("f12") or "").strip()
     if not raw_code.isdigit():
         return None
+    code = normalize_code(raw_code)
+    name = str(row.get("f14") or "").strip()
+    if not name:
+        return None
+    board = str(row.get("f100") or "").strip()
+    if board in ("", "-"):
+        board = None
     price = _dec(row.get("f2"))
     float_cap = _dec(row.get("f21"))
-    if price is None or float_cap is None or price <= 0 or float_cap <= 0:
-        return None
-    shares = int((float_cap / price).quantize(Decimal(1), rounding=ROUND_HALF_UP))
-    if shares <= 0:
-        return None
-    return ShareCapital(
-        code=normalize_code(raw_code),
+    shares: int | None = None
+    if price is not None and float_cap is not None and price > 0 and float_cap > 0:
+        # 单位：元 ÷ 元/股 = 股。两边都带小数（fltt=2），用 Decimal 算再四舍五入到整数股；
+        # 走 float 除法会把 19,405,684,991 算成 19,405,684,687 这种末位漂移。
+        derived = int((float_cap / price).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+        shares = derived if derived > 0 else None
+    return SecurityMaster(
+        code=code,
+        name=name,
+        market=market_of(code),
+        board=board,
+        is_st=is_st(name),
+        listed_date=parse_listed_date(row.get("f26")),
         float_shares=shares,
         float_cap=float_cap,
         price=price,
@@ -755,15 +791,16 @@ class EastmoneyAdapter:
         return RankingPage(items=items, total=total_value)
 
     # ---------------------------------------------------------------- 流通股本
-    async def get_share_capital(self) -> list[ShareCapital]:
-        """全市场流通股本：逐页 clist 取 `f2` 最新价 + `f21` 流通市值，股本 = 市值 ÷ 价。
+    async def get_security_master(self) -> list[SecurityMaster]:
+        """全市场证券主数据：逐页 clist 取代码/名称/细分行业/上市日 + 最新价/流通市值。
 
-        上游每页硬上限 100 条（`pz` 调大无效），全市场 ~5900 只 → 约 59 次请求 × 0.9s 限速，
-        所以只在采集任务里跑（15:35 一次），**不要挂到请求路径上**。停牌/无价的票 `f2` 为 `-`，
-        派不出股本就不返回它，库里那行保持 NULL（缺数据不当 0）。
+        上市日是 `f26`（YYYYMMDD）；流通股本 = `f21` ÷ `f2`。上游每页硬上限 100 条
+        （`pz` 调大无效），全市场 ~5900 只 → 约 60 次请求 × 0.9s 限速，所以只在采集任务里跑
+        （15:15 一次），**不要挂到请求路径上**。停牌/待上市的票 `f2`/`f21`/`f26` 为 `-`：
+        股本和上市日都给 `None`，由仓储按「只补空、不覆盖」的口径处理（缺数据不当 0）。
         """
         as_of = now_utc()
-        out: list[ShareCapital] = []
+        out: list[SecurityMaster] = []
         pn = 1
         while True:
             payload = await self._get_json(
@@ -777,16 +814,16 @@ class EastmoneyAdapter:
                     "invt": "2",
                     "fid": "f12",  # 按代码排序：固定顺序才翻得动页
                     "fs": ALL_A_SHARE_FS,
-                    "fields": SHARE_CAPITAL_FIELDS,
+                    "fields": SECURITY_MASTER_FIELDS,
                 },
-                endpoint="clist/get/share-capital",
+                endpoint="clist/get/security-master",
             )
             data = (payload or {}).get("data") or {}
             diff = data.get("diff") or []
             if isinstance(diff, dict):  # 有的接口返回 { "0": {...} }
                 diff = list(diff.values())
             for row in diff:
-                parsed = parse_share_capital(row, as_of=as_of)
+                parsed = parse_security_master(row, as_of=as_of)
                 if parsed is not None:
                     out.append(parsed)
             total = data.get("total")
@@ -796,7 +833,7 @@ class EastmoneyAdapter:
             pn += 1
             await asyncio.sleep(0.9)  # 上游限流：跨页才等
         if not out:
-            raise DataUnavailable("全市场流通股本无数据")
+            raise DataUnavailable("全市场证券主数据无数据")
         return out
 
     # ------------------------------------------------------------------ 五档

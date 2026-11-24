@@ -97,6 +97,24 @@ def board_of(code: str) -> Board:
     return Board.MAIN
 
 
+#: `securities.market` 的中文取值：与 `Board` 一一对应，库里存中文而不是枚举值。
+MARKET_LABELS: dict[Board, str] = {
+    Board.MAIN: "主板",
+    Board.GEM: "创业板",
+    Board.STAR: "科创板",
+    Board.BSE: "北交所",
+}
+
+
+def market_of(code: str) -> str:
+    """按代码判定 `securities.market`（主板/创业板/科创板/北交所）。
+
+    与 `board_of` 共用同一套前缀规则，只把枚举换成人可读、库里也在用的中文标签。
+    新增证券主数据时用它填 `market`，别在采集层另写一份前缀表。
+    """
+    return MARKET_LABELS[board_of(code)]
+
+
 def exchange_of(code: str) -> str:
     """按代码判断交易所：`SH` 沪 / `SZ` 深 / `BJ` 北交所。
 

@@ -305,14 +305,18 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "全市场流通股本",
         time(15, 15),
         "share_capital",
-        description="clist 的 f21÷f2 派生流通股本，只 UPDATE securities 已有行（不建主数据）",
+        description=(
+            "clist 的 f26 上市日 + f21÷f2 流通股本：新股拿到真实上市日才插入，"
+            "已有行只补 NULL 上市日、刷股本"
+        ),
         url="https://push2.eastmoney.com/api/qt/clist/get",
         at_min=time(15, 10),
         at_max=time(15, 30),
         job_names=("float-shares",),
         note=(
             "排行的换手率分母。必须早于 15:30 的日线定格（KLINE_READY），"
-            "否则会出现「日线有了、分母还没有」的空窗；停牌/无价的股票整条丢弃，库里保持 NULL"
+            "否则会出现「日线有了、分母还没有」的空窗；停牌/无价只让股本保持 NULL，"
+            "上市日照写；已有非空 listed_date 一律不覆盖"
         ),
     ),
     _daily(
