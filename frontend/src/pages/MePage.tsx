@@ -25,6 +25,7 @@ import { useCalendar } from "@/lib/calendar-queries";
 import { useCapitalPool } from "@/lib/capital-queries";
 import type { CapitalPool } from "@/lib/capital-types";
 import { listPlaybooks, listRoles } from "@/lib/strategy-api";
+import { isOwnStrategy } from "@/lib/strategy-ownership";
 import {
   formatAmount,
   formatSignedAmount,
@@ -306,9 +307,7 @@ export function MePage() {
             },
             {
               label: "我建的",
-              value: String(
-                roleItems.filter((role) => role.source === "agent").length,
-              ),
+              value: String(roleItems.filter(isOwnStrategy).length),
             },
           ]}
         />
@@ -326,9 +325,7 @@ export function MePage() {
             },
             {
               label: "我建的",
-              value: String(
-                playbookItems.filter((item) => item.can_edit).length,
-              ),
+              value: String(playbookItems.filter(isOwnStrategy).length),
             },
           ]}
         />

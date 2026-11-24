@@ -54,21 +54,15 @@ import {
   labelOf,
   PRIVATE_BADGE,
   PUBLIC_BADGE,
-  STRATEGY_SOURCE_LABEL,
   STRATEGY_STATUS_LABEL,
 } from "@/lib/labels";
+import { strategyOwnershipLabel } from "@/lib/strategy-ownership";
 import type {
   StrategyPlaybook,
   StrategyPlaybookSummary,
   StrategyPlaybookUpdateBody,
 } from "@/lib/strategy-types";
 const PLAYBOOKS_KEY = ["strategy", "playbooks"] as const;
-
-/** 来源列：预设是平台基线；其余按后端 can_edit 区分「我的」与「他人」。 */
-function sourceLabel(playbook: StrategyPlaybookSummary): string {
-  if (playbook.source === "preset") return labelOf(STRATEGY_SOURCE_LABEL, "preset");
-  return playbook.can_edit ? "我的" : "他人";
-}
 
 /** 可见性列：预设恒公开；自己的与别人的公开条目都显示公开/私有。 */
 function visibilityLabel(playbook: StrategyPlaybookSummary): string {
@@ -267,7 +261,7 @@ export function PlaybooksPage() {
                           variant={mine ? "default" : "secondary"}
                           className="text-[10px] font-normal"
                         >
-                          {sourceLabel(playbook)}
+                          {strategyOwnershipLabel(playbook)}
                         </Badge>
                       </TableCell>
                       <TableCell>

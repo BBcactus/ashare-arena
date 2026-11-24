@@ -228,6 +228,25 @@ export function AccountDetailPage() {
                 {labelOf(AGENT_STATUS_LABEL, boundAgent.status)}
               </Badge>
             </div>
+          ) : account.bound_agent_id != null ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Link
+                to={`/me/agents/${account.bound_agent_id}`}
+                className="flex items-center gap-2 text-sm hover:underline"
+              >
+                <Bot className="size-4 text-muted-foreground" />
+                agent #{account.bound_agent_id}
+              </Link>
+              {agentsQuery.isError ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => void agentsQuery.refetch()}
+                >
+                  重试
+                </Button>
+              ) : null}
+            </div>
           ) : (
             <span className="text-sm text-muted-foreground">未绑定</span>
           )}

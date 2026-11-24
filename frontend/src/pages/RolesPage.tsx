@@ -44,6 +44,7 @@ import {
   PUBLIC_BADGE,
   STRATEGY_STATUS_LABEL,
 } from "@/lib/labels";
+import { strategyOwnershipLabel } from "@/lib/strategy-ownership";
 import {
   aiDraftRole,
   createRole,
@@ -73,11 +74,6 @@ function mandateSummary(mandate: StrategyMandate): string {
     `日止损 ${pctText(mandate.max_daily_loss_pct)}`,
     `日交易 ${mandate.max_trades_per_day} 笔`,
   ].join(" · ");
-}
-
-function sourceLabel(role: StrategyRole): string {
-  if (role.source === "preset") return "内置";
-  return role.can_edit ? "我的" : "他人";
 }
 
 function visibilityLabel(role: StrategyRole): string {
@@ -272,7 +268,7 @@ export function RolesPage() {
                         variant={role.can_edit ? "default" : "secondary"}
                         className="text-[10px] font-normal"
                       >
-                        {sourceLabel(role)}
+                        {strategyOwnershipLabel(role)}
                       </Badge>
                     </TableCell>
                     <TableCell>

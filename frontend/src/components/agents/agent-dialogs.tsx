@@ -28,6 +28,7 @@ import {
 } from "@/components/strategy/create-dialogs";
 import { listPlaybooks, listRoles } from "@/lib/strategy-api";
 import { mergeSelectedIds, withoutMain } from "@/lib/playbook-selection";
+import { strategyOwnershipLabel } from "@/lib/strategy-ownership";
 import {
   useAgentDeletePreview,
   useDeleteMyAgent,
@@ -110,7 +111,7 @@ export function EditAgentDialog({
   const roleOptions = (roles.data?.fact?.items ?? []).map((item) => ({
     value: item.name,
     label: item.name,
-    hint: item.source === "preset" ? "内置" : "我的",
+    hint: strategyOwnershipLabel(item),
   }));
   const playbookChoices = (playbooks.data?.fact?.items ?? []).flatMap((item) =>
     item.id == null ? [] : [{ id: item.id, name: item.name, hint: item.key }],

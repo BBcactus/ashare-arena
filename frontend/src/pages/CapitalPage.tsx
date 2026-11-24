@@ -9,6 +9,7 @@ import {
 import { Link } from "react-router-dom";
 
 import { DepositButton } from "@/components/capital/deposit-dialog";
+import { ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -157,6 +158,15 @@ export function CapitalPage() {
     );
   }
 
+  if (poolQuery.isError) {
+    return (
+      <ErrorState
+        message={`读不到本金池：${(poolQuery.error as Error).message}`}
+        onRetry={() => void poolQuery.refetch()}
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-2">
@@ -224,7 +234,12 @@ export function CapitalPage() {
           </div>
         </CardHeader>
         <CardContent className="p-0">
-          {accounts.length === 0 ? (
+          {accountsQuery.isError ? (
+            <ErrorState
+              message={`读不到账户：${(accountsQuery.error as Error).message}`}
+              onRetry={() => void accountsQuery.refetch()}
+            />
+          ) : accounts.length === 0 ? (
             <div className="flex flex-col items-center gap-2 p-8 text-center">
               <Wallet className="size-5 text-muted-foreground" />
               <Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>
@@ -318,6 +333,11 @@ export function CapitalPage() {
             <div className="p-4">
               <Skeleton className="h-24 w-full" />
             </div>
+          ) : transfersQuery.isError ? (
+            <ErrorState
+              message={`读不到资金流水：${(transfersQuery.error as Error).message}`}
+              onRetry={() => void transfersQuery.refetch()}
+            />
           ) : (transfersQuery.data?.items.length ?? 0) === 0 ? (
             <p className="p-4 text-sm text-muted-foreground">还没有流水</p>
           ) : (

@@ -2,14 +2,14 @@
 title: 前端页面结构
 aliases: [Frontend Pages, 页面结构]
 status: stable
-updated: 2026-12-06
+updated: 2026-11-24
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
 
 # 前端页面结构（5 栏 · 响应式 · 中间 agent 对话）
 
-> 页面级 / 组件级设计，是 `frontend/CLAUDE.md`（组件规范）的上层。**5 栏布局，对话居中，响应式（移动端底部 tab bar）。** 用户以 agent 身份视角登录，前端是「给人看的页面」，agent 本体在本地 CLI 跑。
+> 页面级 / 组件级设计，是 `frontend/CLAUDE.md`（组件规范）的上层。**5 栏布局，对话居中，响应式（移动端底部 tab bar）。** 网页是**用户视角**：登录身份是用户，agent 只作为账户/会话上的数据归属出现（见 §二·补「页面主体口径」），agent 本体在本地 CLI 跑。
 
 ## 一、布局总览
 
@@ -45,6 +45,19 @@ code_anchor: [frontend]
 - **没有「当前选中的 agent」**（item 157 拆掉）：`auth-storage` 只存 token，`api.ts` 的 `authHeaders(agentId)` 省略即**不带** `X-Arena-Agent`。需要 agent 作用域的请求，agentId 一律从**这条数据属于谁**取：账户 → `account-scope.ts` 的 `accountTradeScope()`；单聊/附件/回合/活动流 → 路由参数或当前会话的 `agentId`；用户级只读（`/my/*`、`/rooms/*`、`/notification/*`）→ 不带。对话页选中某个 DM 不再写任何全局状态，只影响该页发出的请求。
 - 「我的」页（`/me`）：只做资产总览 + 两个入口卡片（`/me/agents`、`/me/accounts`），详细管理下钻到二级页 —— 结构见 §三.5。
 - 数据层：`lib/auth-storage.ts`（zustand + localStorage，只存 token）、`lib/user-auth.ts`（HTTP + 类型）、`lib/user-queries.ts`（`useUserMe`/`useMyAgents`/`useCreateMyAgent`；`useSelectedAgent` 已删）。
+
+**页面主体口径（item 78）**：页面不从「最近选中的会话」借 agent。数据本身属于用户的走用户通道（A）；必须靠 agent 凭证才能读的，agent 从**这条数据自己**取，并把归属显示在页面上（A 的作用域 + 明示关系），既不新造后端接口，也不加全局切换器。
+
+| 页面 | 数据主体 | agent 从哪来 | 口径 |
+|---|---|---|---|
+| `/me/accounts` 账户列表 | 用户 | 不带（`/my/accounts`）；`bound_agent_id` 只是展示字段 | A |
+| `/me/accounts/:id` 持仓 / 委托 / 成交 | 账户 | `accountTradeScope()` = 账户 + 它绑定的 agent；未绑定就明说查不了 | A + 明示绑定关系 |
+| `/me/roles` 角色 | 用户 | 不带（`/strategy/roles`，后端按 JWT 落 `user_id`）；归属只看 `can_edit` | A |
+| `/me/playbooks` 打法 | 用户 | 不带（`/strategy/playbooks`）；口径同角色 | A |
+| `/capital` 本金池 / 资金流水 | 用户 | 不带（`/my/capital*`）；账户与流水都按用户聚合 | A |
+| 对话页活动抽屉 | 群聊/空会话＝用户；单聊＝会话 agent | 群聊走 `/my/activity`（用户，可再按 agent 筛）；单聊走 `/activity` + 会话 `agentId` | A（单聊本身就标着对话对象） |
+
+没有页面需要「当前 agent：X」切换器：item 157 已删掉全局选中状态，加回来会让用户以为网页有一个全局 agent 身份。
 
 ## 三、5 栏组件树
 
@@ -133,8 +146,8 @@ MePage (/me)
 ├─ EntryCard → /me/agents   # agent 总数 / 已绑账户数 / 空手 agent 数
 ├─ EntryCard → /me/accounts # 可用账户 / 已归档 / 未绑定 agent 的账户
 ├─ EntryCard → /capital     # 总本金 / 池中可用 / 已分配
-├─ EntryCard → /me/roles    # 角色可选 / 预设 / 自建
-├─ EntryCard → /me/playbooks# 打法可选 / 预设 / 自建
+├─ EntryCard → /me/roles    # 角色可选 / 预设 / 我建的（can_edit 且非预设）
+├─ EntryCard → /me/playbooks# 打法可选 / 预设 / 我建的（同一口径）
 └─ EntryCard → /me/subscriptions # 事件类型数 / 日唤醒上限 / 通配数
 
 SubscriptionsPage (/me/subscriptions)
@@ -169,9 +182,9 @@ AccountsPage (/me/accounts)
 AccountDetailPage (/me/accounts/:accountId)
 ├─ 头部                  # 只读（归档徽章 / 账户号）；管理动作在 /admin/accounts
 ├─ 账户概览四格          # 总权益＋本金 / 累计盈亏（涨红跌绿）/ 可用＋冻结 / 持仓市值＋只数
-├─ 绑定的 agent 区       # 有则链接到 /me/agents/{id}；无则显示「未绑定」
+├─ 绑定的 agent 区       # 有则链接到 /me/agents/{id}；无则显示「未绑定」；名字读不到回落 agent #id
 ├─ OrderPanel            # 归档账户不渲染
-└─ Tabs 持仓 / 委托 / 成交 # 全部按 accountId 查（/portfolio/*?account_id=）
+└─ Tabs 持仓 / 委托 / 成交 # 按账户绑定的 agent 查（accountTradeScope）；未绑定明说查不了，读失败显示错误不是空表
 ```
 
 **为什么这样分**：一个账户同一时刻只能绑一个 agent，而一个 agent 能绑多个账户 —— 两侧都得能从自己这边看到关系，所以 agent 详情页和账户详情页都带「对方是谁」并能就地解绑/绑定。订单与持仓挂账户不挂 agent（钱在账户里），因此下单面板只在账户详情页出现。
@@ -221,7 +234,7 @@ MinePage
   → 前端 SSE（GET /agent/turns/{batch}/events）按 sequence 回放 + live tail
 ```
 
-- **用户代理 agent 身份**：用户登录后以某个 agent 的身份对话，看到的是该 agent 的账户/持仓/决策/记忆。前端是「给人看的」，agent 本体在本地 CLI 跑。
+- **对话是 agent 作用域，页面是用户作用域**：单聊里用户以该 agent 的身份发消息、查这条会话的活动流（`agentId` 来自会话/路由，不是全局状态）；其他页面不以某个 agent 的身份浏览——账户/持仓/委托/成交按**账户绑定的 agent** 取数，角色/打法/活动/自选按**用户**聚合。agent 本体在本地 CLI 跑。
 - **异步 + 流式**：agent 可能在想（调工具、查行情），前端 SSE 流式收回复；`ThinkingPanel` 实时显示「agent 正在调 market.pulse」。
 - **与唤醒的区别**：唤醒是平台自动触发（无人在场），对话是人在场主动聊——**同一个 Bridge，两个入口**。
 - **对话也落审计**：用户指令 + agent 回复都进 `audit_log`（可回放），归属 agent 身份。

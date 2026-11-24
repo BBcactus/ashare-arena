@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Bot, ChevronLeft, ChevronRight, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
+import { ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,6 +25,9 @@ export function AccountsPage() {
   const agentName = (agentId: number | null) =>
     (agentsQuery.data?.items ?? []).find((a) => a.agent_id === agentId)?.name ??
     `agent #${agentId}`;
+  // 池子读不到时显示「—」而不是 ¥0.00：缺数据不是零余额。
+  const poolText = (value?: number) =>
+    poolQuery.isError || value == null ? "—" : `¥${formatAmount(value)}`;
 
   return (
     <div className="space-y-4">
@@ -44,8 +48,8 @@ export function AccountsPage() {
         </div>
         <div className="flex items-center gap-3">
           <div className="text-right text-[11px] tabular-nums text-muted-foreground">
-            <div>池中可用 ¥{formatAmount(poolQuery.data?.available_capital ?? 0)}</div>
-            <div>已分配 ¥{formatAmount(poolQuery.data?.allocated_capital ?? 0)}</div>
+            <div>池中可用 {poolText(poolQuery.data?.available_capital)}</div>
+            <div>已分配 {poolText(poolQuery.data?.allocated_capital)}</div>
           </div>
           <Button asChild size="sm" variant="outline">
             <Link to="/capital">我的本金</Link>
@@ -64,7 +68,7 @@ export function AccountsPage() {
           {includeArchived ? "含已归档" : "只看可用"}
         </Button>
         <span className="text-[11px] text-muted-foreground">
-          共 {accountsQuery.data?.count ?? 0} 个
+          共 {accountsQuery.isError ? "—" : (accountsQuery.data?.count ?? 0)} 个
         </span>
       </div>
 
@@ -73,6 +77,15 @@ export function AccountsPage() {
           <Skeleton className="h-16 w-full" />
           <Skeleton className="h-16 w-full" />
         </div>
+      ) : accountsQuery.isError ? (
+        <Card>
+          <CardContent className="p-4">
+            <ErrorState
+              message={`读不到账户列表：${(accountsQuery.error as Error).message}`}
+              onRetry={() => void accountsQuery.refetch()}
+            />
+          </CardContent>
+        </Card>
       ) : items.length === 0 ? (
         <Card>
           <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
