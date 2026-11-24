@@ -24,6 +24,7 @@ code_anchor: [docs, scripts/check_docs.py]
 |---|---|---|
 | 改撮合 / 交易账务 | [trading-engine](trading-engine.md) | [trading-rules-reference](trading-rules-reference.md) → [account-ledger](account-ledger.md) → [risk-control](risk-control.md) → [data-model](data-model.md) 交易节 → [testing](testing.md) |
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
+| 做选股 / 形态筛选 | [pattern-screening](pattern-screening.md) | [glossary](glossary.md) → [data-model](data-model.md) kline 节 → [testing](testing.md) |
 | 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
 | 写前端页面 | `frontend/CLAUDE.md` | **[standards/](standards/README.md)（先读，参数/单位/时间/组件/标签全在这里）** → [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
 | 改接口参数 / 字段 / 单位 | **[standards/api-contract](standards/api-contract.md)** | [api-reference](api-reference.md) → [data-model](data-model.md) → [consistency-audit-2026-11-23](consistency-audit-2026-11-23.md)（台账） |
@@ -57,6 +58,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [data-source-inventory](data-source-inventory.md) | 240+ 端点 / schema / 9 条坑 |
 | [collection-schedule](collection-schedule.md) | 采集进程 / 时间轴 / 锁与租约 |
 | [data-bootstrap](data-bootstrap.md) | 历史数据回补：数据从哪来 / 初次部署 / 日常增量 / 单位约定 |
+| [pattern-screening](pattern-screening.md) | 选股形态筛选：条件注册表 / 口径 / REST / 防未来函数 / 全市场实测 |
 | [relative-strength](relative-strength.md) | 个股相对强度 RS：窗口/锚点/基准（一级行业等权或指数）/超额公式 / 分位与位次 / 接口与实测耗时 |
 
 ### 交易、账务与风控

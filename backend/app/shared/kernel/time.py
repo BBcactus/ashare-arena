@@ -25,6 +25,7 @@ CLOSING_AUCTION_START = time(14, 57)
 MARKET_CLOSE = time(15, 0)
 
 ZT_POOL_READY = time(15, 5)       # 涨停池当日完整名单
+KLINE_READY = time(15, 30)        # 日线当日定格（收盘集合竞价后留 30 分钟余量）
 REFLECT_AT = time(15, 10)         # agent 复盘时刻
 DRAGON_TIGER_READY = time(16, 0)  # 当日龙虎榜公布
 RESEARCH_AT = time(20, 0)         # agent 研究时刻

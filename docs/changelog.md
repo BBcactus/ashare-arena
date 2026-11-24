@@ -2181,6 +2181,19 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 剩余风险：①本片只跑了构建与纯函数用例，没起 8700 真库在浏览器手点五类页面（任务要求不重启 8700）；②「用户级持仓/订单/成交只读接口」仍缺，账户未绑定 agent 时这三张表按设计查不了；③`MePage` 的「预设」计数仍按 `source === "preset"`，若后端将来给预设换 source 值要同步。
 
 
+### ✅ 已落地：选股 / 形态筛选（站上均线、放量新高、首阴、回踩）（item 177，2026-11-24）
+
+- 为什么做：此前 agent 要判断「站上 20 日线 / 放量新高 / 首阴 / 回踩」只能自己翻日线，一次几百只、口径各写一遍，容易漏前视和单位坑。本片把常见形态做成**可组合条件 + 一个只读 REST**：数字归工具，选不选仍归 agent。
+- **为什么是纯函数而不是 SQL**：所有条件共享同一份「每票最近 N 根日线」窗口，一次装进内存后逐票求值；不动态拼 WHERE（无注入面、无参数组合爆炸），谓词是纯函数可精确单测，新条件只需实现函数并注册。代价是内存与 Python 遍历（全市场 0.6–2.6s），批量扫全历史应下沉 SQL/列存，而不是调大窗口硬扛。
+- **条件注册表**：`backend/app/analysis/domain/patterns.py` 的 `CONDITION_SPECS` 注册 `above_ma5/above_ma10/above_ma20`（收盘 ≥ N 日简单均线，等号算站上）、`volume_breakout`（量 ≥ 前 N 日均量 × M 且收盘 > 前 W 日最高收盘；默认 N=5、M=2、W=20，均量/新高都不含当日）、`first_yin`（前一交易日 `zt_pool.limit_days ≥ min_limit_days` 且当日 close < open；默认 1 板，严格二板传 2）、`pullback_to_ma`（最近 N 个交易日内有涨停，当日最低 ≤ M 日均线 ≤ 收盘；默认 10 日 / MA5）。每个 spec 带 `title/definition/required_bars/evaluate`，路由、分页、排序、命中原因自动复用。
+- **接口**：`GET /api/v1/analysis/patterns?conditions=above_ma5,volume_breakout&match=all&sort=change_pct&page=1&page_size=50`（analysis 域，复用 `TradeDateParam` 与统一信封）。返回 `{fact,gap,evidence,as_of}`，每条含 `code/name/market/board/close/change_pct/volume_ratio/amount/hit_count/hits[{condition,reason}]`；`match=all|any`、排序 6 字段、分页 `page_fact` 信封、窗口不足计入 `insufficient_history_count` 且不当成「不满足」，指定日无日线走 `gap` 并给出库内最新交易日。
+- **防未来函数**：窗口只取 `trade_date ≤ as_of`，`bars[0]` 必须等于所筛日；均线按该票最近 N 根（停牌日自然跳过）；放量基准与新高窗口都排除当日；首阴只看前一日涨停，回踩的涨停事实截至前一日。`as_of` 用 `KLINE_READY=15:30`（新增于 `shared/kernel/time.py`，`db_snapshot.py` 改为引用，避免两处定义漂移）。
+- **发现并兜底的真实数据缺陷**：2026-11-20 全市场 `kline_daily.volume` 被按「手」入库（其余日为股；Σvolume 约 1.08B vs 正常约 100B，5572 根满足 `volume*close < amount*0.02`）。读路径 `normalize_volume` 仅对明显单位错的行 ×100，`amount` 缺失不猜，响应 `volume_unit_fixed_bars` 给出修复根数（11-24 窗口含 11-20 时 5,572）。**未改上游采集**，根因修复需另开切片；这是读侧可观测兜底，不静默改数。
+- 文档：新增 `docs/pattern-screening.md`（设计取舍 / 条件口径与默认值 / 防未来函数 / 参数与响应 / 新增条件步骤 / 已知限制）；同步 `docs/glossary.md`（形态筛选、站上均线、放量新高、回踩）、`docs/README.md`（任务路由 + 市场索引）、`docs/api-reference.md`（接口小节）。
+- 测试：新增 `backend/tests/test_pattern_screening.py` 33 条——6 个条件正例/反例、等号边界（MA 等号命中、量比等号命中、收盘持平前高不算新高）、新股窗口不足、停牌导致前一根不是上一交易日、回踩最低未触均线不算、`normalize_volume` 三态、组合 all/any + 排序空值最后 + 分页信封 + 未知条件/参数 422 + gap 两分支，以及两条真库用例（归一后 `0.5 ≤ volume/(amount/close) ≤ 2.0` 不变量、REST 契约与真库命中数 >1000）。
+- 全市场实测（2026-11-24，universe 5,575；含装窗口+计算，未含序列化）：`above_ma5` 1,416（不足 3，0.70s）、`above_ma10` 531（11，1.02s）、`above_ma20` 540（23，2.14s）、`volume_breakout` 14（24，2.08s）、`first_yin` 67（6，0.64s）、`pullback_to_ma` 10日/MA5 66（2，1.05s）；`first_yin` 严格 2 板 5 只、3 板 2 只，回踩 MA10 45 只、MA20 28 只；`above_ma20,volume_breakout` all 14 只 / any 544 只。ASGI 端到端 0.80–2.62s，30 根窗口冷装 2.84s。
+- 门禁（末行原文）：`pytest -q` → **2441 passed, 1 skipped, 15 warnings in 46.64s**；`ruff check app tests` → `All checks passed!`；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`。无迁移、无前端改动、未重启 8700、只读查库未写库。
+- 剩余风险：①不复权价在除权日附近会让均线跳变，等 `adj_close` 当日可用后再改双口径；②2026-11-20 的 volume 单位问题只做了读路径归一，采集根因与历史回补未修；③默认不排除 ST/退市/低流动性，需要时应加显式参数而不是在谓词里偷偷改 universe。
 ### ✅ 已落地：修 `SqlContestRepository.get_entry_by_id` 引用不存在的 `self._entry`（item 180，2026-11-24）
 
 - 为什么做：item 173 盘点时发现既有 bug——`get_entry_by_id` 写成 `self._entry(row)`，而 `_entry` 是模块级函数、类上并无该属性，走到就 `AttributeError`。同类 `get_entry` / `list_entries` 一直用模块级 `_entry`，这里是笔误。

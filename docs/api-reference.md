@@ -270,6 +270,14 @@ code_anchor: [backend/app]
 
 > 数据来自 `candidates` 派生表，由 `RefreshCandidates` 用例在盘后（`zt_pool` 15:05 完整后）覆盖式重算；未生成时 `gap` 明说，不返回空数组冒充「没有龙头」。注意本域日期参数名是 `trade_date`（与 `/market/*` 的 `date` 不同）。
 
+### 选股形态筛选（analysis，只读）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/analysis/patterns?conditions=above_ma5,volume_breakout&match=all&sort=change_pct&page=1&page_size=50` | 全市场形态筛选。`conditions` 必填、逗号分隔：`above_ma5`/`above_ma10`/`above_ma20`/`volume_breakout`/`first_yin`/`pullback_to_ma`；`match` ∈ `all`/`any`；`sort` ∈ `change_pct`/`volume_ratio`/`amount`/`close`/`hit_count`/`code`；参数 `vol_ratio`(2)/`vol_window`(5)/`high_window`(20)/`pullback_days`(10)/`pullback_ma`(5)/`min_limit_days`(1) |
+
+> 返回 `{trade_date,conditions,options,items,count,pagination,...}`，每条含 `code/name/board/close/change_pct/volume_ratio/hits[{condition,reason}]`；窗口不足的票不进结果并计入 `insufficient_history_count`，指定日无日线走 `gap`。条件口径、防未来函数与实测见 [pattern-screening](pattern-screening.md)。`trade_date` 缺省取库内最新日线日，同时接受别名 `date`。
+
 ### 自选（watchlist，前端「自选」栏）
 
 自选 = **观察池**（还没买），区别于「我的 → 持仓」（已买）。行情由前端按代码批量补 `/market/quotes`。
