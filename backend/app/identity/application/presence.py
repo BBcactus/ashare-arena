@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta
 
 from app.shared.kernel.time import now_utc, to_beijing_iso
@@ -75,6 +76,32 @@ async def listener_capability_gap(repo, *, agent_id: int) -> tuple[str, list[str
     if installed == __version__ and not missing:
         return None
     return (installed or "unknown", missing)
+
+
+_CLAIM_WINDOW_SECONDS = 300.0
+#: agent_id → {listener 进程标识: 最近一次认领的 monotonic 秒}（**进程内**观测窗口）
+_claimers: dict[int, dict[str, float]] = {}
+
+
+def note_claim_listener(
+    agent_id: int, listener_id: str, *, now: float | None = None
+) -> list[str]:
+    """记下这次认领的 listener 进程，返回窗口内**仍在认领的其它** process id（双跑现场）。
+
+    为什么服务端也要看：单实例锁只在「同一把锁」上互斥，不同 apikey 的两个 listener 各握
+    各的锁，互相看不见——但「同一个 agent 被两个进程同时认领」在服务端一眼就能看出来。
+    item 183 的现场就是这样：19:07:43 一个进程发了 wake.done（报 unmeasured），19:07:51
+    另一个进程才写完 `stdout.log`。进程内内存足够：这是**观测**不是权限，进程重启丢窗口
+    无所谓，不需要迁移，也不能拿它做准入判断。
+    """
+    at = time.monotonic() if now is None else now
+    seen = _claimers.setdefault(agent_id, {})
+    for key, last in list(seen.items()):
+        if at - last > _CLAIM_WINDOW_SECONDS:
+            del seen[key]
+    others = sorted(key for key in seen if key != listener_id)
+    seen[listener_id] = at
+    return others
 
 
 async def presence_map(repo, agent_ids, *, now: datetime | None = None) -> dict[int, dict[str, object]]:

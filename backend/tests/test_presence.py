@@ -8,9 +8,11 @@ from types import SimpleNamespace
 from app.agent.listener import CAPABILITIES, __version__
 from app.identity.application.presence import (
     ONLINE_TTL_SECONDS,
+    _claimers,
     heartbeat,
     is_online,
     listener_capability_gap,
+    note_claim_listener,
     presence_map,
 )
 from app.shared.kernel.time import now_utc
@@ -106,3 +108,25 @@ async def test_listener_capability_gap_reports_missing_token_usage() -> None:
 async def test_listener_capability_gap_ignores_agent_without_channel() -> None:
     """老 listener 不心跳：没有通道行就没有版本可比，不该刷一条假告警。"""
     assert await listener_capability_gap(FakeRepo(), agent_id=9) is None
+
+
+def test_note_claim_listener_reports_dual_runners() -> None:
+    """同一个 agent 被两个 listener 进程同时认领 = 双跑（item 183 的现场）。"""
+    _claimers.clear()
+    try:
+        assert note_claim_listener(3, "pid100", now=1000.0) == []
+        assert note_claim_listener(3, "pid100", now=1001.0) == []  # 同一个进程反复轮询不算双跑
+        assert note_claim_listener(3, "pid200", now=1002.0) == ["pid100"]
+        assert note_claim_listener(4, "pid300", now=1003.0) == []  # 别的 agent 互不影响
+    finally:
+        _claimers.clear()
+
+
+def test_note_claim_listener_forgets_stale_processes() -> None:
+    """窗口外的老进程不再算在场：否则一次重启会永久刷告警。"""
+    _claimers.clear()
+    try:
+        note_claim_listener(3, "pid100", now=1000.0)
+        assert note_claim_listener(3, "pid200", now=1000.0 + 301.0) == []
+    finally:
+        _claimers.clear()

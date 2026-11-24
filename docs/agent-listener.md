@@ -397,13 +397,16 @@ agent**。旧版抢到唤醒后按老代码收尾（压根没有 usage 字段）
 2. `ListenerConfig.lock_paths` / `InstallSpec.lock_paths()` **同时抢旧指纹锁**（`legacy_lock_path`）——
    0.5.0 及更早的残留进程只认它，抢不到就退出并提示先停旧进程。旧进程清干净后这条过渡逻辑连同
    `legacy_lock_path` 一起删；
-3. 服务端认领时留痕：`POST /api/v1/wakes/claim` 调 `presence.listener_capability_gap()` 比对心跳自报的
-   `listener_version` / `capabilities` 与 `app.agent.listener.__version__` / `CAPABILITIES`，落后就
-   `logger.warning("listener 能力落后 agent=... missing=...")`。不同 key 的老进程抢不到同一把锁，
-   只能靠这条日志暴露「静默降级」。
+3. 服务端认领时留痕，两条：①`POST /api/v1/wakes/claim` 调 `presence.note_claim_listener()`——
+   按 `x-arena-listener`（默认 `pid<pid>`）在 5 分钟窗口内统计「同一个 agent 有几个 listener 进程
+   在认领」，多于一个就 `logger.warning("同一 agent 有多个 listener 在认领 …")`。这是**唯一不依赖
+   锁**的检测手段（不同 apikey 的两个进程各握各的锁，互相看不见），进程内内存即可，不做准入判断；
+   ②`presence.listener_capability_gap()` 比对心跳自报的 `listener_version` / `capabilities` 与
+   `app.agent.listener.__version__` / `CAPABILITIES`，落后就 `logger.warning("listener 能力落后 …")`。
 
 单测：`test_listener_lock_is_keyed_by_agent_not_api_key`、`test_installer_lock_identifier_ignores_api_key_rotation`、
-`test_lock_held_treats_legacy_lock_as_running`、`test_listener_capability_gap_reports_missing_token_usage`。
+`test_lock_held_treats_legacy_lock_as_running`、`test_listener_capability_gap_reports_missing_token_usage`、
+`test_note_claim_listener_reports_dual_runners`。
 
 卸载/重装都会在 `/End` 之后按 **`--workdir`** 精确清理进程（`Get-CimInstance` 筛
 `python.exe` + `CommandLine -like '*app.agent.listener*' + '*<workdir>*'` → `taskkill /F /T`；POSIX 用

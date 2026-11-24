@@ -20,7 +20,10 @@ from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, extract_key
-from app.identity.application.presence import listener_capability_gap
+from app.identity.application.presence import (
+    listener_capability_gap,
+    note_claim_listener,
+)
 from app.identity.domain.models import AgentStatus
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.events.application.publish import PublishEvent
@@ -402,6 +405,19 @@ async def claim_wakes(
                 len(claimed),
                 [wake.id for wake, _ in claimed],
             )
+            # 同一个 agent 被多个 listener 进程同时认领 = 双跑（item 183 的现场：一个进程
+            # 发了 wake.done 报 unmeasured，另一个进程 8 秒后才写完日志）。锁只在同一把锁
+            # 上互斥，不同 apikey 的两个进程各握各的锁，只有服务端能把它们对上。
+            listener = request.headers.get("x-arena-listener") or "-"
+            others = note_claim_listener(agent_id, listener)
+            if others:
+                logger.warning(
+                    "同一 agent 有多个 listener 在认领 agent=%s 本进程=%s 其它=%s"
+                    "（旧版收尾报不出用量，先停旧进程再重装）",
+                    agent_id,
+                    listener,
+                    others,
+                )
             # 认领方缺能力 = 这一轮收尾会静默降级（典型：旧版 listener 报不出 token 用量，
             # 服务端只能记 token_measured=false + 估算入账，账上完全看不出「跑的是旧进程」，
             # 只能翻机器进程表才查得出来——item 183）。认领这一刻留痕，降级才有据可查。
