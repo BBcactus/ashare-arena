@@ -63,6 +63,10 @@ EXPECTED_ROLES = {
     "刘格菘": ["trend_follow", "sector_rotate"],
     "朱少醒": ["trend_follow", "sector_rotate"],
     "谢治宇": ["trend_follow", "sector_rotate"],
+    # item 111 / S2：3 个非交易预设不绑打法（没有可执行交易动作）
+    "研报挖掘": [],
+    "风控调研": [],
+    "盘后复盘": [],
 }
 
 
@@ -121,7 +125,7 @@ def test_preset_roles_have_tags() -> None:
     tags 是展示用分类（游资 / 基金经理 / 短线…），前端据此分组，不参与风控判定。
     """
     tags = {item["name"]: item["tags"] for item in PRESET_ROLES}
-    assert len(tags) == 20
+    assert len(tags) == 23
     for name, value in tags.items():
         cleaned, warnings = validate_tags(value)
         assert cleaned, f"{name} 缺 tags"
@@ -130,6 +134,9 @@ def test_preset_roles_have_tags() -> None:
     # 两类角色的数量口径：14 个游资风格（3 个基础 + 11 个新增）+ 5 个基金经理风格 + 1 个纯趋势
     assert sum("游资" in value for value in tags.values()) == 14
     assert sum("基金经理" in value for value in tags.values()) == 5
+    # item 111 / S2：3 个非交易角色统一带「非交易」标签，前端据此分组
+    for name in ("研报挖掘", "风控调研", "盘后复盘"):
+        assert "非交易" in tags[name]
     # 基金经理只允许中线打法，短线打法全禁用（风格近似，不是真实持仓复刻）
     for item in PRESET_ROLES:
         if "基金经理" in item["tags"]:
@@ -159,6 +166,7 @@ def test_preset_roles_16_migration_matches_seed() -> None:
     """
     module = _load_migration(PRESET_ROLES_16_MIGRATION, "preset_roles_16")
     seeded = {item["name"]: item for item in PRESET_ROLES}
+    covered = set(module.PRESET_ROLE_TAGS) | {role["name"] for role in module.PRESET_NEW_ROLES}
 
     assert module.PRESET_ROLE_TAGS == BASE_ROLE_TAGS
     assert len(module.PRESET_NEW_ROLES) == 16
@@ -170,7 +178,12 @@ def test_preset_roles_16_migration_matches_seed() -> None:
     # name -> tags 全集两侧必须相等：多一个、少一个、标签改一个字都算漂移
     migration_tags = {**module.PRESET_ROLE_TAGS}
     migration_tags.update({role["name"]: role["tags"] for role in module.PRESET_NEW_ROLES})
-    assert migration_tags == {name: item["tags"] for name, item in seeded.items()}
+    # 只比对迁移覆盖的 20 个角色；S2 新增的 3 个非交易角色只走 seed，
+    # 断言剩下没被迁移覆盖的**正好**是它们，防止以后又漏同步却不自知。
+    assert migration_tags == {
+        name: item["tags"] for name, item in seeded.items() if name in covered
+    }
+    assert set(seeded) - covered == {"研报挖掘", "风控调研", "盘后复盘"}
 
 
 def _load_migration(path: Path, name: str) -> Any:

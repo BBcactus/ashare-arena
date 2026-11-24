@@ -69,6 +69,10 @@ from app.trading.domain.models import (
 from app.trading.domain.ports import MarketReadPort, TradingRepository
 from app.trading.domain.rejections import scope_of
 
+#: 角色闸门拒单码（item 111 / S2）：角色没开交易，开仓被最外层拒。
+#: **撤单与平仓不走这条**——见 `place_order` 里的判据与 `docs/role-kinds.md` §闸门。
+CODE_ROLE_TRADING_DISABLED = "role.trading_disabled"
+
 
 @dataclass(frozen=True, slots=True)
 class PlaceOrderCommand:
@@ -282,6 +286,29 @@ async def place_order(
             )
 
     try:
+        # ---- 角色闸门（item 111 / S2）：最外层，先于 kill switch/额度/行情判定 ----
+        # 为什么在最外层：非交易角色「能不能下单」是**身份问题**，不是行情或资金问题；
+        # 放在 any 一道行情检查之后，就会在行情缺失时返回 quote.stale 这种误导性理由。
+        # 为什么 owner full 也拒：mandate/autoexec 是 owner 可放宽的策略闸，角色类型不是；
+        # 一个研究角色被 owner 要求下单，正确做法是换角色，而不是让「研究角色」产生成交。
+        # 为什么 sell / cancel 放行：本闸门的目标是「不让非交易角色开新仓」，不是
+        # 「不让它处理已有持仓」——挡住平仓会造出裸仓，违背风控第一原则。
+        if cmd.agent_id is not None:
+            gate = await repo.agent_role_gate(cmd.agent_id)
+            if gate is not None and side is Side.BUY and not gate.can_open:
+                raise Forbidden(
+                    f"角色「{gate.role}」（kind={gate.kind}）未开启交易，不能开仓；"
+                    "平仓与撤单不受限",
+                    code=CODE_ROLE_TRADING_DISABLED,
+                    detail={
+                        "role": gate.role,
+                        "kind": gate.kind,
+                        "trading_enabled": gate.trading_enabled,
+                        "capabilities": list(gate.capabilities),
+                        "side": str(side),
+                        "hint": "换一个交易类角色，或让管理员在角色里开启交易",
+                    },
+                )
         # 全局紧急停止：事故态下不看行情、不算额度，直接拒（撤单不经过这里）
         await ensure_not_killed(repo)
         # 自动执行总开关（item 136）：平台唤醒（held）且 agent 没开 autoexec 时，

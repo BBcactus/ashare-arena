@@ -1477,7 +1477,7 @@ INDEX ix_playbook_user (user_id)
 ### role（授权对象模板，供用户选 / 自定义）
 ```
 id                bigserial PK
-name              text NOT NULL   -- 预设 20 个（4 基础 + 11 游资 + 5 基金经理风格），name 唯一
+name              text NOT NULL   -- 预设 23 个（20 交易：4 基础 + 11 游资 + 5 基金经理；3 非交易：研报挖掘/风控调研/盘后复盘），name 唯一
 mandate           jsonb NOT NULL  -- max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day
 allowed_playbooks jsonb NOT NULL  -- playbook key 数组，空数组=不限；未知 key 只 warning 不拒
 forbidden         jsonb NOT NULL DEFAULT '[]'  -- ["ST","次新"] 之类
@@ -1491,6 +1491,12 @@ user_id           bigint NULL     -- 创建者用户；改删权限看它（NULL
 visibility        text NOT NULL DEFAULT 'private'  -- private 只有创建者可见 / public 他人只读可选
 status            text NOT NULL DEFAULT 'active'  -- active 启用 / draft 草稿
 shared            boolean NOT NULL DEFAULT false  -- 兼容列，与 visibility 同步（public ⇔ true）
+kind              text NOT NULL DEFAULT 'trading'  -- trading / research / risk / review（见 role-kinds.md）
+capabilities      jsonb NOT NULL DEFAULT '["*"]'  -- 能力词表；"*"=全量；交易角色默认 ["*"]，非交易默认读+策略写
+trading_enabled   boolean NOT NULL DEFAULT true   -- 交易开关，与 capabilities 的 trading.write 是「与」关系
+budget            jsonb NOT NULL DEFAULT '{}'     -- 角色级预算档案（交易角色留空，沿用 agent/room 三级硬闸）
+run_profile       jsonb NOT NULL DEFAULT '{}'     -- 运行档案：run_timeout_seconds/max_wakes_per_day/max_run_tokens/checkpoint_required/resume_limit/model（S3 执行）
+output_contract   jsonb NOT NULL DEFAULT '{}'     -- 产出契约：deliverable/format/sections/requires_evidence
 created_at / updated_at timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_role_name (name)
 INDEX ix_role_status_source (status, source)

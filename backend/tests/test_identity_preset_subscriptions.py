@@ -304,7 +304,13 @@ def test_migration_backfill_matches_seed() -> None:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.PRESET_ROLE_SUBSCRIPTIONS == PRESET_ROLE_SUBSCRIPTIONS
+    # S2 新增的 3 个非交易角色只走 seed（老库启动期 seed_presets 会补），不进历史迁移；
+    # 迁移覆盖的 20 个角色必须逐字一致。
+    covered = set(module.PRESET_ROLE_SUBSCRIPTIONS)
+    assert module.PRESET_ROLE_SUBSCRIPTIONS == {
+        name: events for name, events in PRESET_ROLE_SUBSCRIPTIONS.items() if name in covered
+    }
+    assert set(PRESET_ROLE_SUBSCRIPTIONS) - covered == {"研报挖掘", "风控调研", "盘后复盘"}
     assert module.PRESET_PLAYBOOK_SUBSCRIPTIONS == PRESET_PLAYBOOK_SUBSCRIPTIONS
 
 

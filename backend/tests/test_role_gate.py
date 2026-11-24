@@ -1,0 +1,262 @@
+"""角色类型 + 非交易硬闸（item 111 / S2）。
+
+钉住四件事：
+
+1. **用例层最外层拒开仓**：非交易角色即使 owner full（auto_level=L2 + access=full）
+   下单，也返回 `role.trading_disabled`；平仓与撤单不受限（不留裸仓）。
+2. **工具清单过滤**：非交易角色的 `tools/list` 里没有 `order_*`，交易角色数量不变。
+3. **档案默认值**：非交易角色不允许 `trading_enabled=true`（配置自相矛盾直接 400）。
+4. **迁移/映射完整性**：79 个 MCP 工具每个都有能力归属。
+
+为什么这些测试不用真库：拒单发生在用例入口、工具过滤是纯函数，用假仓储能精确断言
+「没有入队、没有冻结、落了 rejected 审计」；真库路径由 `test_migration_*` 与门禁里的
+alembic 往返覆盖。
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import date, datetime
+from decimal import Decimal
+
+import pytest
+
+from app.agent.api import mcp_server
+from app.agent.domain.tool_capabilities import (
+    MARKET_READ_TOOLS,
+    TOOL_CAPABILITIES,
+    visible_tool_names,
+)
+from app.agent.listener.prompt import WakeContext, build_prompt
+from app.shared.kernel.capabilities import CAP_ALL
+from app.shared.kernel.errors import Forbidden, InvalidArgument
+from app.shared.kernel.time import CN_TZ
+from app.strategy.domain.role_profile import default_profile, resolve_trading_enabled
+from app.trading.application.orders import (
+    CODE_ROLE_TRADING_DISABLED,
+    PlaceOrderCommand,
+    cancel_order,
+    place_order,
+)
+from app.trading.domain.models import OrderStatus, Position
+from app.trading.domain.ports import RoleTradingGate
+from tests.test_trading_order_flow import FakeMarket, _bind, _quote, _settings, _setup
+
+NOW = datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)
+TODAY = date(2026, 11, 19)
+
+RESEARCH_CAPS = ("market.read", "account.read", "strategy.read", "strategy.write")
+RESEARCH_GATE = RoleTradingGate(
+    role="研报挖掘",
+    kind="research",
+    trading_enabled=False,
+    capabilities=RESEARCH_CAPS,
+)
+TRADING_GATE = RoleTradingGate(
+    role="稳健打板手", kind="trading", trading_enabled=True, capabilities=(CAP_ALL,)
+)
+
+
+def _cmd(*, agent_id: int = 2, side: str = "buy", **overrides) -> PlaceOrderCommand:
+    cmd = PlaceOrderCommand(
+        code="600000",
+        side=side,
+        price=Decimal("10.00"),
+        qty=100,
+        agent_id=agent_id,
+        auto_level="L2",
+        session_access="full",
+        reason="test",
+    )
+    return replace(cmd, **overrides) if overrides else cmd
+
+
+def _repo(gate: RoleTradingGate | None):
+    repo, _ = _setup()
+    _bind(repo, 2)
+    repo.agent_autoexec[2] = True
+    if gate is not None:
+        repo.role_gates[2] = gate
+    return repo, FakeMarket(replace(_quote(), as_of=NOW, trade_date=TODAY))
+
+
+# ---------------------------------------------------------------- 用例层硬闸
+
+
+@pytest.mark.asyncio
+async def test_non_trading_role_buy_rejected_even_owner_full():
+    """owner full（auto_level=L2 + access=full）也不能让研究角色开仓。"""
+    repo, market = _repo(RESEARCH_GATE)
+
+    with pytest.raises(Forbidden) as exc:
+        await place_order(repo, market, _settings(), _cmd(), now=NOW)
+
+    assert exc.value.code == CODE_ROLE_TRADING_DISABLED == "role.trading_disabled"
+    assert repo.orders == {}  # 拒单不入队
+    assert repo.accounts[1].frozen_cash == Decimal("0.00")  # 没有冻结资金
+    assert repo.audits[-1].result == "rejected"
+    assert repo.audits[-1].detail["error"] == CODE_ROLE_TRADING_DISABLED
+    # 拒单要进事件流，agent 才能被叫醒知道自己被拒
+    assert repo.events and repo.events[-1].type == "trading.order_rejected"
+
+
+@pytest.mark.asyncio
+async def test_non_trading_role_sell_allowed_no_naked_position():
+    """平仓放行：挡住卖出 = 造裸仓，比「角色不交易」更危险。"""
+    repo, market = _repo(RESEARCH_GATE)
+    repo.positions[(1, "600000")] = Position(
+        account_id=1, code="600000", qty_total=500, qty_available=500
+    )
+
+    await place_order(repo, market, _settings(), _cmd(side="sell", qty=200), now=NOW)
+
+    assert repo.positions[(1, "600000")].frozen_qty == 200
+
+
+@pytest.mark.asyncio
+async def test_non_trading_role_cancel_allowed():
+    """撤单不经过下单用例，角色闸门管不到也不该管。"""
+    repo, market = _repo(RESEARCH_GATE)
+    order = await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(code="600000", side="buy", price=Decimal("10.00"), qty=100),
+        now=NOW,
+    )
+    await cancel_order(repo, _settings(), order.fact["id"], agent_id=2, now=NOW)
+    assert next(iter(repo.orders.values())).status is OrderStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_trading_role_behaviour_unchanged():
+    repo, market = _repo(TRADING_GATE)
+    result = await place_order(repo, market, _settings(), _cmd(), now=NOW)
+    assert result.fact["status"] == "submitted"
+    assert repo.accounts[1].frozen_cash > 0
+
+
+@pytest.mark.asyncio
+async def test_missing_role_row_keeps_legacy_behaviour():
+    """角色行缺失（老库/删角色）→ 无闸门，存量 agent 行为不变。"""
+    repo, market = _repo(None)
+    result = await place_order(repo, market, _settings(), _cmd(), now=NOW)
+    assert result.fact["status"] == "submitted"
+
+
+# ---------------------------------------------------------------- 档案默认值
+
+
+def test_profile_defaults_and_conflict():
+    research = default_profile("research")
+    assert research["trading_enabled"] is False
+    assert "trading.write" not in research["capabilities"]
+    assert research["output_contract"]["deliverable"] == "research_report"
+
+    trading = default_profile("trading")
+    assert trading["trading_enabled"] is True
+    assert trading["capabilities"] == ["*"]
+
+    # 非交易角色写 trading_enabled=true 是配置自相矛盾：直接 400，不静默改
+    with pytest.raises(InvalidArgument) as exc:
+        resolve_trading_enabled("research", True)
+    assert exc.value.code == "strategy.role.invalid_trading_enabled"
+
+
+# ---------------------------------------------------------------- 工具过滤
+
+
+def test_non_trading_role_does_not_see_order_tools():
+    names = ["order_place", "order_cancel", "account_query", "agent_whoami", "wake_done"]
+    visible = visible_tool_names(names, RESEARCH_CAPS, trading_enabled=False)
+    assert visible == ["account_query", "agent_whoami", "wake_done"]
+
+
+def test_trading_role_sees_order_tools():
+    names = ["order_place", "order_cancel", "account_query"]
+    assert visible_tool_names(names, (CAP_ALL,), trading_enabled=True) == names
+
+
+def test_tool_capability_map_covers_every_registered_tool():
+    registered = {info.name for info in mcp_server.server._tool_manager.list_tools()}
+    mapped = set(TOOL_CAPABILITIES) | set(MARKET_READ_TOOLS)
+    assert registered - mapped == set(), f"未登记能力的工具: {sorted(registered - mapped)}"
+    assert mapped - registered == set(), f"登记了不存在的工具: {sorted(mapped - registered)}"
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_list_filtered_by_role(monkeypatch):
+    async def _fake_request(method, path, **kwargs):
+        assert path == "/api/v1/agent/me"
+        return {
+            "fact": {
+                "capabilities": list(RESEARCH_CAPS),
+                "trading_enabled": False,
+            }
+        }
+
+    monkeypatch.setattr(mcp_server, "_request", _fake_request)
+    tools = await mcp_server.server.list_tools()
+    assert tools, "过滤后仍应有读/写策略工具"
+    names = {t.name for t in tools}
+    # order_query 是只读查单，研究角色仍需要；被藏的只有会动钱的 order_place/order_cancel
+    assert "order_place" not in names
+    assert "order_cancel" not in names
+    assert "order_query" in names
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_list_full_for_trading_role(monkeypatch):
+    async def _fake_request(method, path, **kwargs):
+        return {"fact": {"capabilities": ["*"], "trading_enabled": True}}
+
+    monkeypatch.setattr(mcp_server, "_request", _fake_request)
+    tools = await mcp_server.server.list_tools()
+    assert len(tools) == 79
+    assert {t.name for t in tools} >= {"order_place", "order_cancel"}
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_list_falls_back_to_full_when_me_unavailable(monkeypatch):
+    async def _fake_request(method, path, **kwargs):
+        raise RuntimeError("backend down")
+
+    monkeypatch.setattr(mcp_server, "_request", _fake_request)
+    tools = await mcp_server.server.list_tools()
+    assert len(tools) == 79
+
+
+# ---------------------------------------------------------------- prompt 分支
+
+
+def _ctx(**overrides) -> WakeContext:
+    base = WakeContext(
+        agent_id=7,
+        agent_name="研报小助手",
+        session_id="run-1",
+        origin="market:limit_up",
+        access="held",
+        mandate={},
+        now_text="2026-11-19 10:00:00",
+    )
+    return replace(base, **overrides)
+
+
+def test_prompt_for_non_trading_role_does_not_claim_trader():
+    prompt = build_prompt(
+        _ctx(
+            role_kind="research",
+            trading_enabled=False,
+            capabilities=RESEARCH_CAPS,
+            output_contract=default_profile("research")["output_contract"],
+        )
+    )
+    assert "交易 agent" not in prompt
+    assert "不参与交易" in prompt
+    assert "role.trading_disabled" in prompt
+    assert "研究 agent" in prompt
+
+
+def test_prompt_for_trading_role_unchanged():
+    prompt = build_prompt(_ctx(role_kind="trading", trading_enabled=True, capabilities=(CAP_ALL,)))
+    assert "交易 agent" in prompt
+    assert "order_place" in prompt

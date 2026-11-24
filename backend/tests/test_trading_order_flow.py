@@ -62,6 +62,8 @@ class FakeRepo:
         self.bindings: dict[tuple[int, int], AccountBinding] = {}
         # item 136：agent_id → autoexec_enabled；缺省 None = 假仓储没有这个 agent
         self.agent_autoexec: dict[int, bool] = {}
+        # item 111 / S2：agent_id → 角色闸门；缺省 None = 角色缺失/老库，按无闸门处理
+        self.role_gates: dict[int, object] = {}
         self.securities = {"600000": Security("600000", "浦发银行", "SH", "main", False, "listed")}
         self._next_order_id = 1
         self.commits = 0
@@ -99,6 +101,9 @@ class FakeRepo:
 
     async def agent_autoexec_enabled(self, agent_id: int) -> bool | None:
         return self.agent_autoexec.get(agent_id)
+
+    async def agent_role_gate(self, agent_id: int):
+        return self.role_gates.get(agent_id)
 
     async def security(self, code: str):
         return self.securities.get(code)

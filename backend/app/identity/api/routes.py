@@ -337,11 +337,15 @@ async def me(identity: AgentIdentityDep):
     ids = [agent.playbook_id] if agent.playbook_id is not None else []
     ids.extend(agent.additional_playbook_ids)
     catalog: dict[int, object] = {}
-    if ids:
-        async with session_scope() as session:
-            catalog = await SqlRoleCatalog(session).visible_playbooks(
+    # 角色闸门（item 111 / S2）：listener 拼 prompt、MCP 过滤 tools/list 都读这里。
+    # 角色行不存在 → gate=None，按「交易角色、全量能力」返回，保持存量 agent 行为。
+    async with session_scope() as session:
+        role_catalog = SqlRoleCatalog(session)
+        if ids:
+            catalog = await role_catalog.visible_playbooks(
                 ids, viewer_user_id=viewer_user_id
             )
+        gate = await role_catalog.role_gate(agent.role)
 
     def _ref(playbook_id: int | None) -> dict[str, object] | None:
         if playbook_id is None:
@@ -378,6 +382,13 @@ async def me(identity: AgentIdentityDep):
                 "max_daily_loss_pct": float(agent.mandate.max_daily_loss_pct),
                 "max_trades_per_day": agent.mandate.max_trades_per_day,
             },
+            # ---- 角色闸门（item 111 / S2，只加字段，不改老键语义）
+            "role_kind": gate.kind if gate is not None else "trading",
+            "trading_enabled": gate.trading_enabled if gate is not None else True,
+            "capabilities": list(gate.capabilities) if gate is not None else ["*"],
+            "budget": gate.budget if gate is not None else {},
+            "run_profile": gate.run_profile if gate is not None else {},
+            "output_contract": gate.output_contract if gate is not None else {},
             "dev_mode": not settings.api_auth_required,
         }
     )

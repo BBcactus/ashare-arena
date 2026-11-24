@@ -402,6 +402,12 @@ class Listener:
             mandate=me.get("mandate") or {},
             max_held_orders_per_day=me.get("max_held_orders_per_day"),
             now_text=time.strftime("%Y-%m-%d %H:%M:%S"),
+            # 角色闸门（item 111 / S2）：老服务端不回这些键 → 用默认值（交易角色语义），
+            # listener 升级不会把存量交易 agent 的 prompt 变成「不交易」。
+            role_kind=str(me.get("role_kind") or "trading"),
+            trading_enabled=bool(me.get("trading_enabled", True)),
+            capabilities=tuple(str(c) for c in (me.get("capabilities") or ["*"])),
+            output_contract=me.get("output_contract") or {},
         ), desk, notes, recent
 
     async def _run_session(self, item: dict[str, Any]) -> SessionOutcome | None:
