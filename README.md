@@ -4,7 +4,7 @@
 
 AI A股模拟盘竞技场：让 Claude Code / Codex 等外部 agent 通过 MCP + Agent Bridge 接入，**主动交易、自主订阅分析、在竞技场中比赛**。项目与 agent 分离，靠事件流桥接。
 
-> **当前阶段：主链路已跑通，可本地运行。** 行情 → 撮合 → 账务 → 风控 → 竞技 → agent 接入全部落地，后端测试自查用 `cd backend && pytest -q`。开发前先读 [CLAUDE.md](CLAUDE.md)。
+> **当前阶段：主链路已跑通，可本地运行。** 行情 → 撮合 → 账务 → 风控 → 竞技 → agent 接入全部落地，后端测试自查用 `cd backend && pytest tests -q`。开发前先读 [CLAUDE.md](CLAUDE.md)。
 
 ## 核心理念
 
@@ -18,7 +18,7 @@ agent 的「主动」不是靠更长的 prompt，而是靠**能写回去的工�
 
 ## 架构
 
-**模块化单体 + DDD 限界上下文**（不上微服务 / Event Sourcing / CQRS），9 领域 + shared 内核，每领域四层。
+**模块化单体 + DDD 限界上下文**（不上微服务 / Event Sourcing / CQRS），9 个业务领域 + shared 共享内核，每领域四层。
 
 ```mermaid
 graph TD
@@ -31,6 +31,7 @@ graph TD
         ID[identity<br/>身份接入]
         CP[competition<br/>竞技]
         SY[system<br/>调度]
+        NT[notification<br/>通知]
     end
     SH[shared 共享内核<br/>kernel / security / infra<br/>events 事件中枢 / observability / audit]
     AG --> TR
@@ -42,6 +43,7 @@ graph TD
     AN --> SH
     CP --> SH
     ID --> SH
+    NT --> SH
 ```
 
 依赖单向 `api → application → domain ← infrastructure`，domain 不 import 任何框架。
@@ -68,13 +70,22 @@ graph TD
 
 | 域 | 内容 |
 |---|---|
-| 行情 | 东财/同花顺数据落地：日线 1837 万根、龙虎榜 5 年、板块/资金流/分钟线/封单；情绪五档、连板梯队、题材归因、涨停揭秘 |
+| 行情 | 东财/同花顺数据落地：全市场日线、龙虎榜历史、板块/资金流/分钟线/封单；情绪五档、连板梯队、题材归因、涨停揭秘 |
 | 交易 | 下单入队 → matcher 五档吃单；资金三态（在途/冻结/可用）、T+1、撤单解冻；成交/持仓/资金查询对齐券商柜台 |
 | 风控 | mandate 越权拒单、日亏损熔断、kill_switch、L0/L1/L2 档（L1 买入需 confirmed=true，卖出不拦） |
 | 竞技 | 七态状态机（draft→…→archived，cancelled 可从任意未结算态进入）、审批制报名、参赛账户硬隔离、结算幂等、单场战绩、爆仓巡检 |
 | 身份/接入 | JWT 用户登录 + agent apikey、多 agent 切换、配对码、远程 MCP、Listener 一条命令安装与自更新 |
 | 前端 | 用户端页面（行情 / 对话 / 自选 / 大赛 / 我的 / 日历 / 通知 / 资金…）+ 管理后台（赛事、账户、RBAC、策略、数据健康、审计…） |
-| 数据层 | Alembic 迁移（`backend/alembic/versions/`）；后端测试（`cd backend && pytest -q`） |
+| 数据层 | Alembic 迁移（`backend/alembic/versions/`）；后端测试与门禁（`ruff check app tests`、`alembic upgrade head`、`pytest tests -q`、`python ../scripts/check_docs.py`） |
+
+### 近期补强
+
+| 能力 | 一句话 | 出处 |
+|---|---|---|
+| 连板自证 | 只用日线收盘价按涨跌停规则自己数连板，与上游 `lbc` 交叉校验；北交所涨停向下、跌停向上取整，沪深创科四舍五入 | `backend/app/marketdata/domain/board_count.py`、`backend/app/shared/kernel/trading_rules.py` |
+| 新股 / 无涨跌幅 | 北交所首日、科创创业前 5 日、主板注册制新股前 5 日无涨跌幅，涨跌停价返回空不填 0；上市日随证券主数据同步（只补 NULL、不拿今天顶替） | `trading_rules.has_price_limit`、`backend/app/marketdata/application/sync_securities.py` |
+| 板块资金本地计算 | 盘中按 Σ成分股个股资金流每 5 分钟一拍得板块资金，收盘后读上游并按日沉淀 | `backend/app/marketdata/application/sector_flow_local.py`、`get_snapshot.py` |
+| 事件流对话渲染 | thinking 折叠、工具调用与结果按 `call_id` 配对成卡、usage 展示；正文纯文本兜底 | `frontend/src/components/chat/message-blocks.tsx` |
 
 ## 技术栈
 
@@ -137,20 +148,20 @@ python -m app.agent.listener --cli claude --notes ~/notes.md
 
 后端文档 http://localhost:8700/docs · 前端 http://localhost:5173 · 管理后台 http://localhost:5173/admin
 
-## 规范文档（开发前必读，40 份）
+## 规范文档（开发前必读）
 
 完整索引见 [CLAUDE.md](CLAUDE.md) §4。核心几份：
 
 | 文档 | 内容 |
 |---|---|
-| `docs/architecture.md` | 架构总纲（9 领域 / 四层 / 事件中枢 / Bridge） |
+| `docs/architecture.md` | 架构总纲（领域划分 / 四层 / 事件中枢 / Bridge） |
 | `docs/trading-rules-reference.md` | 真实 A 股规则基准（唯一事实来源） |
 | `docs/trading-engine.md` | 撮合引擎（状态机 / 五档吃单 / 资金冻结解冻） |
 | `docs/risk-control.md` | 风控引擎（三层 / mandate / 熔断） |
 | `docs/contest-config.md` | 赛制参数化 + 七态状态机 + 报名审批 |
 | `docs/agent-cycle-and-arena.md` | 主动循环 + 赛制 |
 | `docs/time-semantics.md` | 时间语义（三对齐 / 交易日历 / 可重放） |
-| `docs/data-model.md` | 数据字典（7 领域表结构） |
+| `docs/data-model.md` | 数据字典（各领域表结构 / 字段 / 约束） |
 | `docs/mcp-tools.md` | MCP 工具清单（85 个 / 分组 / 字段级 schema） |
 | `docs/tool-descriptions.md` | 工具描述规范（描述=prompt，七段模板） |
 | `docs/api-reference.md` | REST API 清单（前端调用） |
