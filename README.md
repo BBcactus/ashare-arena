@@ -65,6 +65,7 @@ graph TD
 | 风控 | 三层（交易所/券商/平台）+ mandate 授权对象 + 日亏损熔断 + kill_switch | `risk-control.md` |
 | 赛制 | 七态状态机 + 审批制报名 + 账户硬隔离 + 结算幂等 | `contest-config.md` |
 | agent 接入 | MCP 远程 Streamable HTTP（85 工具），接入方无需克隆仓库 | `mcp-tools.md` |
+| ACP 传输 | listener 默认 `transport=auto`：探测到 adapter 就走 ACP，起不来该轮降级 cli 并在 progress 写明原因 | `agent-listener.md` §13.8 |
 
 ## 已实现
 
@@ -86,6 +87,7 @@ graph TD
 | 新股 / 无涨跌幅 | 北交所首日、科创创业前 5 日、主板注册制新股前 5 日无涨跌幅，涨跌停价返回空不填 0；上市日随证券主数据同步（只补 NULL、不拿今天顶替） | `trading_rules.has_price_limit`、`backend/app/marketdata/application/sync_securities.py` |
 | 板块资金本地计算 | 盘中按 Σ成分股个股资金流每 5 分钟一拍得板块资金，收盘后读上游并按日沉淀 | `backend/app/marketdata/application/sector_flow_local.py`、`get_snapshot.py` |
 | 事件流对话渲染 | thinking 折叠、工具调用与结果按 `call_id` 配对成卡、usage 展示；正文纯文本兜底 | `frontend/src/components/chat/message-blocks.tsx` |
+| 中文控制台编码 | 安装器按输出流能力选 UTF-8 或 ASCII 符号，GBK 控制台不再因 `UnicodeEncodeError` 退出 | `backend/app/agent/listener/console_output.py` |
 
 ## 技术栈
 
@@ -143,6 +145,8 @@ cd backend
 .\.venv\Scripts\activate
 python -m app.agent.listener --cli claude --notes ~/notes.md
 ```
+
+Listener 传输层默认 `transport=auto`：探测到本机 ACP adapter（`claude-agent-acp` / `codex-acp`）就走 ACP，探测不到、adapter 起不来、鉴权失败或协议错时**该轮自动降级 cli**，原因写进 `progress` 事件（前端可见「本轮降级 cli」）；显式 `transport=acp` 时失败记 `error`，不静默降级。开关是 `--transport` 或 `ARENA_AGENT_TRANSPORT=auto|acp|cli`，adapter 路径用 `ARENA_ACP_CLAUDE` / `ARENA_ACP_CODEX` 指定。平台不打包、不代装 adapter：由接入方或 agent 按 `install.md` 4.1/4.2 装并自检（安装器的 `--install-acp` 只是本机可选项，默认不装），体检第 5 项 `acp` 只提示不阻断。listener ≥ 0.6.0 具备 ACP 传输能力，**实际是否启用由本机 adapter 探测决定**；验证过的版本是 `claude-agent-acp@0.110.1` / `codex-acp@2.11.0`，不强制锁死。细节见 `docs/agent-listener.md` §13.8、§15.1（控制台编码）。
 
 接入后的第一步是 `agent_whoami`（85 个工具见 `docs/mcp-tools.md`，技能模板见 `backend/app/identity/api/SKILL.md`）。
 
