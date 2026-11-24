@@ -1,0 +1,21 @@
+# arena-backend 门禁的已知存量白名单（baseline）
+#
+# 为什么有这份文件：check-layering.py / check-migration.py 在 clean 的 develop 上就会
+# 命中若干历史遗留（跨域 application→infrastructure、迁移里 import 应用代码）。
+# 本片只做骨架与门禁，不改业务代码；这些条目先白名单化，脚本只对「新增」退出 1。
+# 每一条都应是「有意为之 + 有理由」；清掉一条就在 PR 里说明，别静默删。
+#
+# 格式：<相对仓库根的路径>::<被 import 的模块 / 迁移里的 import 语句>
+# 重新生成：见 SKILL.md「存量白名单」节。
+
+# --- check-layering.py：application 层 import 其他域 infrastructure ---
+# 均为「组合根 / 一次性脚本 / 种子读取」，历史上直接摸了对端 infra。
+backend/app/identity/application/skill_package.py::app.strategy.infrastructure.seed
+backend/app/strategy/application/backtest.py::app.marketdata.infrastructure.models
+backend/app/system/application/data_repair.py::app.analysis.infrastructure.repository
+backend/app/system/application/scheduler.py::app.marketdata.infrastructure.container
+
+# --- check-migration.py：迁移 import 应用代码 ---
+# 20261120 的回填写在函数内 import，upgrade 能跑，但 `alembic upgrade head --sql`
+# （离线渲染）会崩——见 CONTRIBUTING.md 的说明。改历史迁移风险更高，先白名单。
+backend/alembic/versions/20261120_e96689f307e0_security_pinyin_and_sector_meta.py::from app.shared.kernel.pinyin import ...
