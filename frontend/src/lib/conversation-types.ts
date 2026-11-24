@@ -78,7 +78,7 @@ function dmPreview(item: InboxItem | undefined): ConversationPreview | null {
   return {
     messageId: last.id,
     senderLabel: last.role === "user" ? "我" : "agent",
-    text: last.recalled ? "该消息已撤回" : last.content.slice(0, 80),
+    text: last.recalled ? "该消息已撤回" : last.content,
     at: last.created_at ?? "",
   };
 }

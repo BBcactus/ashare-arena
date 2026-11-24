@@ -141,7 +141,7 @@ export function ChatPage() {
         <div
           className={`${
             active ? "hidden md:flex" : "flex"
-          } min-h-0`}
+          } min-h-0 min-w-0`}
         >
           <ConversationList
             conversations={conversations}

@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AttachmentList } from "@/components/chat/attachments";
+import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import { BlockCards, splitBlocks, ThinkingBlock } from "@/components/chat/message-blocks";
 import type { ChatAttachment, MessageBlock, MessageRole } from "@/lib/agent-types";
 import type { TurnStreamState } from "@/lib/agent-queries";
@@ -146,11 +147,16 @@ export function MessageBubble({
             )}
           >
             {isUser ? (
-              <div className="text-sm break-words whitespace-pre-wrap">
+              <CollapsibleContent
+                fadeClassName="from-primary"
+                contentClassName="text-sm break-words whitespace-pre-wrap"
+              >
                 {content}
-              </div>
+              </CollapsibleContent>
             ) : (
-              <Markdown className="markdown">{content}</Markdown>
+              <CollapsibleContent fadeClassName="from-card">
+                <Markdown className="markdown">{content}</Markdown>
+              </CollapsibleContent>
             )}
           </div>
         ) : null}

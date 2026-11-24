@@ -5,6 +5,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AttachmentList } from "@/components/chat/attachments";
+import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import { Markdown } from "@/components/ui/markdown";
 import { canRecallMessage } from "@/lib/chat-recall";
 import { formatMessageTime } from "@/lib/conversation-types";
@@ -202,9 +203,16 @@ function MessageRow({
             {recalled ? (
               <span className="text-xs">该消息已撤回</span>
             ) : isUser ? (
-              <MentionText text={message.content} names={names} />
+              <CollapsibleContent
+                fadeClassName="from-primary"
+                contentClassName="break-words whitespace-pre-wrap"
+              >
+                <MentionText text={message.content} names={names} />
+              </CollapsibleContent>
             ) : (
-              <Markdown className="markdown">{message.content}</Markdown>
+              <CollapsibleContent fadeClassName="from-muted/70">
+                <Markdown className="markdown">{message.content}</Markdown>
+              </CollapsibleContent>
             )}
           </div>
         ) : null}

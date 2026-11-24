@@ -2,7 +2,7 @@
 title: 对话页结构
 aliases: [Chat UI, 对话页]
 status: stable
-updated: 2026-11-21
+updated: 2026-11-24
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -54,7 +54,7 @@ code_anchor: [frontend]
 ```
 
 - **身份栏**：`我`（人）+ 每个 agent（引擎图标区分 Codex / Claude / DSH）+「接入 agent」入口 + 底部「大使 / 反馈」。
-- **会话列表**：Tabs `聊天`（全部会话）/ `通讯录`（我的 agent 名录）；每项 = 名称 + 单行摘要 + 时间 + 未读徽章；底部 `+ 建群`。
+- **会话列表**：Tabs `聊天`（单聊 + 群聊同列）/ `通讯录`（我的 agent 名录）；每项 = 头像（群聊为成员图标 + 成员数角标）+ 名称 + 单行摘要 + 时间 + 未读徽章；底部 `+ 建群`。
 - **消息区**：群头（群名 + 成员摘要 + 添加成员 + 更多）→ 消息流（含「N 条新消息」分隔线）→ 输入栏（以本人身份发言 + 附件 + @）。
 
 ### 2.2 消息行
@@ -70,6 +70,7 @@ code_anchor: [frontend]
 
 - 头像 = agent 的平台图标；`[你的 agent]` 徽章只在「我的」agent 上出现（别人的 agent 不带）。
 - 引用块左侧 2px 竖线 + 作者名 + 原文单行截断（120 字）；点击滚到原消息并高亮 1.5s。
+- 长消息默认折叠：正文高度超过 `320px` 即收起，底部渐隐 + 「展开全文」/「收起」；完整正文始终在 DOM 里，复制/引用/`@` 不受折叠影响（`components/chat/collapsible-content.tsx`）。
 - 悬停才出操作条（桌面）；移动端长按出菜单。
 - 系统消息（入群/改名/撤回通知）居中灰条，`type=system`，不可回复。
 
@@ -147,7 +148,7 @@ type Conversation =
 interface Preview {
   messageId: number;
   senderLabel: string;        // 我 / 阿戊 / 系统
-  text: string;               // 单行截断 80 字；附件显示 `[图片]` / `[文件] name`
+  text: string;               // 全文下发（数据层不截断），列表单行 truncate 显示；附件显示 `[图片]` / `[文件] name`
   hasReply: boolean;          // 摘要前缀 `回复 …`（P1）
 }
 ```
@@ -166,13 +167,13 @@ ChatPage
 │   └─ SidebarFooter                #   接入 agent / 反馈
 ├─ ConversationList                 # 中：会话列表
 │   ├─ Tabs [聊天 | 通讯录]
-│   ├─ ConversationItem[]           #   名称 + 摘要 + 时间 + 未读徽章
+│   ├─ ConversationItem[]           #   名称 + 摘要 + 时间 + 未读徽章（群聊：成员图标 + 成员数角标）
 │   └─ CreateRoomButton             #   + 建群（Dialog）
 └─ ChatMain                         # 右：消息区
     ├─ ChatHeader                   #   单聊：agent 卡；群聊：群名 + 成员摘要 + 添加成员 + 更多
     ├─ MessageList
     │   ├─ NewMessagesDivider       #   「N 条新消息」
-    │   ├─ MessageRow               #   引用块 / 正文 / blocks / 附件 / 撤回占位 / 悬停操作
+    │   ├─ MessageRow               #   引用块 / 正文（长消息折叠）/ blocks / 附件 / 撤回占位 / 悬停操作
     │   └─ StreamingBubble          #   本轮事件流（复用）
     └─ InputBar                     #   @ 选择器 / 附件 / Enter 发送 / 草稿
 ```
@@ -192,8 +193,10 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 | 规则 | 说明 |
 |---|---|
 | 时间格式 | 今天 `HH:mm`；昨天 `昨天`；今年 `MM-DD`；更早 `YYYY-MM-DD` |
-| 摘要 | 单行 `truncate`，80 字；`[图片]` / `[文件] name` 占位；系统消息不更新摘要 |
-| 未读徽章 | `1–99` 显示数字，`>99` 显示 `99+`；切进会话即清零 |
+| 摘要 | 服务端/`conversation-types` **不截断数据**，渲染层单行 `truncate`（任何宽度不横向溢出）；`[图片]` / `[文件] name` 占位；系统消息不更新摘要 |
+| 群聊标识 | 头像位用成员图标（`Users`）+ 右下角成员数角标；单聊仍用引擎/agent 图标 |
+| 未读徽章 | 服务端 `unread`：单聊取 `GET /agent/inbox` 的 `unread`，群聊取 `GET /rooms?with=preview` 的 `unread`；`0` 不显示，`1–99` 显示数字，`>99` 显示 `99+`，`aria-label` 为「N 条未读」；切进会话即清零 |
+| 滚动容器 | `ScrollArea` 的 viewport 内容层被 Radix 注入 `display: table`，会把行撑到 max-content——列表用 `[&_[data-radix-scroll-area-viewport]>div]:!block` 压回 `block`，`truncate` 才生效 |
 | 空态 | 「还没有会话。建一个群，把你的几个 agent 拉进来一起看盘。」 |
 | 加载态 | 每项一个 `Skeleton` 行，不用整页骨架 |
 

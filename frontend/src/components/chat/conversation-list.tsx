@@ -31,11 +31,21 @@ export interface ConversationListProps {
 function UnreadBadge({ count }: { count: number }) {
   if (count <= 0) return null;
   return (
-    <span className="ml-2 flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-medium leading-4 text-destructive-foreground">
+    <span
+      aria-label={`${count} 条未读`}
+      className="ml-2 flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-medium leading-4 text-destructive-foreground"
+    >
       {count > 99 ? "99+" : count}
     </span>
   );
 }
+
+/**
+ * Radix ScrollArea 会给 viewport 里的内容注入一个 `display: table` 的包裹层，
+ * 它按内容宽度撑开，列表里的 `truncate` 因此失效（行被撑到 1200px，未读角标被裁掉）。
+ * 锁成块级后宽度才跟随 288px 的容器。
+ */
+const SCROLL_VIEWPORT_CLASS = "h-full [&_[data-radix-scroll-area-viewport]>div]:!block";
 
 function Row({
   active,
@@ -44,6 +54,8 @@ function Row({
   time,
   unread,
   icon,
+  cornerBadge,
+  cornerBadgeLabel,
   onClick,
 }: {
   active: boolean;
@@ -52,6 +64,9 @@ function Row({
   time: string;
   unread: number;
   icon: React.ReactNode;
+  /** 头像右下角小角标（群聊人数） */
+  cornerBadge?: React.ReactNode;
+  cornerBadgeLabel?: string;
   onClick: () => void;
 }) {
   return (
@@ -59,13 +74,21 @@ function Row({
       type="button"
       onClick={onClick}
       className={cn(
-        "flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors",
+        "flex w-full min-w-0 items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors",
         "hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
         active && "bg-accent",
       )}
     >
-      <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
+      <span className="relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
         {icon}
+        {cornerBadge ? (
+          <span
+            aria-label={cornerBadgeLabel}
+            className="absolute -bottom-1 -right-1 flex min-w-4 items-center justify-center rounded-full border border-background bg-background px-1 text-[9px] font-medium leading-4 text-muted-foreground"
+          >
+            {cornerBadge}
+          </span>
+        ) : null}
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex items-baseline gap-1">
@@ -100,7 +123,7 @@ export function ConversationList({
   );
 
   return (
-    <div className="flex h-full w-[288px] shrink-0 flex-col border-r bg-background max-md:w-full">
+    <div className="flex h-full w-full min-w-0 flex-col border-r bg-background md:w-[288px] md:shrink-0">
       <div className="flex items-center gap-2 px-3 pb-2 pt-3">
         <h2 className="text-sm font-semibold">对话</h2>
         <Tabs value={tab} onValueChange={setTab} className="ml-auto">
@@ -120,7 +143,7 @@ export function ConversationList({
           value="chats"
           className="mt-0 min-h-0 flex-1 data-[state=inactive]:hidden"
         >
-          <ScrollArea className="h-full">
+          <ScrollArea className={SCROLL_VIEWPORT_CLASS}>
             <div className="space-y-0.5 px-2 pb-3">
               {loading ? (
                 [0, 1, 2].map((i) => (
@@ -158,6 +181,8 @@ export function ConversationList({
                       icon={
                         isRoom ? <Users className="size-4" /> : <Bot className="size-4" />
                       }
+                      cornerBadge={isRoom ? room.memberCount : undefined}
+                      cornerBadgeLabel={isRoom ? `${room.memberCount} 个成员` : undefined}
                       onClick={() => onSelect(conversation.id)}
                     />
                   );
@@ -171,7 +196,7 @@ export function ConversationList({
           value="contacts"
           className="mt-0 min-h-0 flex-1 data-[state=inactive]:hidden"
         >
-          <ScrollArea className="h-full">
+          <ScrollArea className={SCROLL_VIEWPORT_CLASS}>
             <div className="space-y-0.5 px-2 pb-3">
               {contacts.length === 0 ? (
                 <p className="px-2 py-6 text-center text-xs text-muted-foreground">
