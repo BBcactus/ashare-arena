@@ -65,6 +65,8 @@ export interface TurnToolCard {
   /** 结果里带的结构化卡片（trade / quote） */
   blocks: MessageBlock[];
   mcp: { server: string; tool: string } | null;
+  /** 结论缺失：轮次结束时仍没等到结果（不是失败，是没回传） */
+  unreported: boolean;
 }
 
 /** 一轮的用量（`usage` 事件 / `done.payload.usage`）。 */
@@ -248,7 +250,26 @@ function blankToolCard(callId: string): TurnToolCard {
     bytes: null,
     blocks: [],
     mcp: null,
+    unreported: false,
   };
+}
+
+/**
+ * 轮次终态兜底：一轮结束了，还在转圈的工具卡一律收成「未回传」。
+ *
+ * 服务端会在 done/error 之前补一条 `tool_result(unreported: true)`（`turns.py`），正常链路
+ * 到这里已经没有 pending；这里兜住两件事——刷新回来读到的是旧数据、或别的 adapter 又丢帧。
+ * 状态给 `error` 而不是 `ok`：没见过结果就不能算成功。
+ */
+export function closeOpenToolCards(tools: TurnToolCard[]): TurnToolCard[] {
+  if (!tools.some((item) => item.status === "pending" || item.status === "running")) {
+    return tools;
+  }
+  return tools.map((item) =>
+    item.status === "pending" || item.status === "running"
+      ? { ...item, status: "error" as const, unreported: true }
+      : item
+  );
 }
 
 function mcpOf(value: unknown): { server: string; tool: string } | null {
@@ -534,20 +555,19 @@ export function applyTurnEvent(
     case "tool_call": {
       const callId = toolCallIdOf(payload);
       if (!callId) return { ...prev, lastEventAt: at };
-      return {
-        ...prev,
-        tools: mergeToolCard(prev.tools, callId, {
-          name: stringOrNull(payload.name) ?? undefined,
-          provider: stringOrNull(payload.provider) ?? undefined,
-          title: stringOrNull(payload.title) ?? undefined,
-          kind: stringOrNull(payload.kind) ?? undefined,
-          // 二次补发的 input 覆盖旧值；这次没带就保留
-          input: payload.input,
-          status: toolStatusOf(payload.status) ?? undefined,
-          mcp: mcpOf(payload.mcp) ?? undefined,
-        }),
-        lastEventAt: at,
-      };
+      const tools = mergeToolCard(prev.tools, callId, {
+        name: stringOrNull(payload.name) ?? undefined,
+        provider: stringOrNull(payload.provider) ?? undefined,
+        title: stringOrNull(payload.title) ?? undefined,
+        kind: stringOrNull(payload.kind) ?? undefined,
+        // 二次补发的 input 覆盖旧值；这次没带就保留
+        input: payload.input,
+        status: toolStatusOf(payload.status) ?? undefined,
+        mcp: mcpOf(payload.mcp) ?? undefined,
+      });
+      // 终态之后才到的卡（乱序 / 迟到的 tool_call）：直接收尾，不能再转圈
+      const closed = prev.status === "done" || prev.status === "error";
+      return { ...prev, tools: closed ? closeOpenToolCards(tools) : tools, lastEventAt: at };
     }
 
     case "tool_result": {
@@ -559,6 +579,8 @@ export function applyTurnEvent(
         tools: mergeToolCard(prev.tools, callId, {
           name: stringOrNull(payload.name) ?? undefined,
           status: toolStatusOf(payload.status) === "error" ? "error" : "ok",
+          // 服务端收尾补的终态带这个标记：卡可以关，但不写成功
+          unreported: payload.unreported === true,
           content: toolResultText(payload) ?? undefined,
           truncated: payload.truncated === true,
           bytes: numberOrNull(payload.bytes) ?? undefined,
@@ -601,6 +623,7 @@ export function applyTurnEvent(
         usage: usage ? parseTurnUsage(usage) : prev.usage,
         progress: null,
         status: "done",
+        tools: closeOpenToolCards(prev.tools),
         lastEventAt: at,
       };
     }
@@ -613,6 +636,7 @@ export function applyTurnEvent(
         error: String(payload.message ?? "执行失败"),
         cancelled: Boolean(payload.cancelled),
         timedOut: Boolean(payload.timed_out),
+        tools: closeOpenToolCards(prev.tools),
         lastEventAt: at,
       };
 
