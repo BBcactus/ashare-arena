@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from app.agent.listener import __version__
+from app.agent.listener.banner import CliBannerFilter
 from app.agent.listener.runner import (
     CANCEL_POLL_SECONDS,
     CHAT_DISALLOWED_TOOLS,
@@ -322,7 +323,13 @@ class AcpEvent:
 
 
 class AcpMapper:
-    """`session/update` → turn 事件（纯函数式，喂构造数据即可单测）。"""
+    """`session/update` → turn 事件（纯函数式，喂构造数据即可单测）。
+
+    `agent_message_chunk` 里混进 CLI 自带公告是常态（claude-agent-acp 原样转发
+    assistant 文本流，见 `listener/banner.py`），所以在**进入事件之前**剥掉：
+    公告那段不产 `text`，只产一条 `progress` 留痕。CLI 传输走 `StreamParser` 的
+    同一个过滤器，两条链路各一个入口、共用一套判定。
+    """
 
     def __init__(self, provider: str) -> None:
         self.provider = provider
@@ -330,11 +337,28 @@ class AcpMapper:
         self._tool_names: dict[str, str] = {}
         self._tool_meta: dict[str, dict[str, Any]] = {}
         self._tool_updates: dict[str, int] = {}
+        self._banner = CliBannerFilter()
         self.cost_usd: float = 0.0
 
     def _next(self, kind: str) -> str:
         self._counts[kind] = self._counts.get(kind, 0) + 1
         return str(self._counts[kind])
+
+    def _text_events(self, pieces: list[tuple[str, str]]) -> list[AcpEvent]:
+        """过滤器片段 → 事件：正文给 `text`，剥公告的留痕给 `progress`。"""
+        events: list[AcpEvent] = []
+        for piece_kind, piece in pieces:
+            if piece_kind == "text":
+                events.append(AcpEvent("text", {"text": piece}, self._next("text")))
+            else:
+                events.append(
+                    AcpEvent("progress", {"message": piece}, self._next("progress"))
+                )
+        return events
+
+    def flush(self) -> list[AcpEvent]:
+        """一轮收尾：倒出还压在过滤器里的候选段落（公告丢掉、正文照常给）。"""
+        return self._text_events(self._banner.flush())
 
     def map_update(self, update: Mapping[str, Any]) -> list[AcpEvent]:
         if not isinstance(update, Mapping):
@@ -344,7 +368,7 @@ class AcpMapper:
             text = _content_text(update.get("content"))
             if not text:
                 return []
-            return [AcpEvent("text", {"text": text}, self._next("text"))]
+            return self._text_events(self._banner.feed(text))
         if kind == "agent_thought_chunk":
             text = _content_text(update.get("content"))
             if not text:
@@ -958,6 +982,13 @@ async def run_acp_streaming(
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
         await _shutdown(process, reader, stderr_task)
+
+    # 收尾：把还压在公告过滤器里的候选段落倒出来（真公告丢掉、正文放行）
+    try:
+        for event in mapper.flush():
+            await dispatch(event)
+    except Exception:
+        logger.warning("ACP 收尾倒出悬挂文本失败", exc_info=True)
 
     duration = time.monotonic() - started
     stderr_text = redact_secrets("\n".join(stderr_chunks))[-MAX_STDERR_CHARS:]

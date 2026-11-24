@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-25
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -574,6 +574,40 @@ adapter 的版本与升级由接入方自负，平台不代管也不自动升级
 | 能握手能开会话，第一轮就报认证错误 | 本机 `claude` / `codex` 是否登录 | 跑一次交互确认登录态 |
 | 工具卡「运行中」 | listener 日志里有没有对应 `session/update` | 没有＝adapter 没发；首帧带终态的由 mapper 补结果，全程没结果的由 turn 收尾补 `unreported` |
 | 整轮没输出 | listener 的「CLI 无输出超时」兜底 | 会落 `error`（`timed_out=true`），不是 ACP 特有 |
+| 回复里夹着 `> **Warning:** We're changing auto mode …` | CLI 自己往 assistant 文本流里插的公告（不是 agent 写的），见 §13.9 | 已在事件层剥掉；历史上落库的旧事件不会追溯清洗 |
+
+### 13.9 正文里混进 CLI 自带公告（`listener/banner.py`）
+
+Claude Code 会在 assistant 文本流里插入一段「auto mode 计费变更」公告（`> **Warning:** We're
+changing auto mode …`，本机走 `127.0.0.1:18789` 代理时说本 session 不适用）。`claude-agent-acp`
+把它原样转成 `agent_message_chunk`，listener 照单收进 `text`，`done.text` 也拼了进去，前端当成
+agent 正文渲染——库里的证据是 `agent_conversation_events` 里 `kind=text` 的 payload 就带这段。
+
+**收口在哪**：listener 的两条传输各一个入口、共用一套判定——ACP 在
+`AcpMapper.map_update`（`agent_message_chunk` → 事件之前），CLI 在 `StreamParser.feed`
+（`_clean_deltas` 里，所有 delta 的唯一出口）。**不放服务端 `turns.py`**：那是事后清洗，
+`text` 事件的 payload（用户实时看到的）和库里的原文仍带公告；两条传输各有唯一入口，不算
+「同一路径削两刀」。每轮一个 `CliBannerFilter` 实例，状态跨 chunk 保留（partial 模式会把公告
+拆成多个 delta）。
+
+**跨 chunk 边界**：段落起点按「已收到文本的尾巴」判断（留最近 16 个字符），不是只看当前
+chunk——partial 模式下 `
+
+` 会被拆到两个 delta 里，只看当前 chunk 就会漏判「这里是段落
+起点」，整段公告被当正文放出去（第一版实现踩过这个坑，用例已补）。
+
+**判定口径（保守）**：整段以 `Warning:` 开头（可带 `>` 引用、`**` 加粗，大小写不敏感），
+**且**段落里出现 `Claude Code` 或 `auto mode` 才算公告；命中才整段丢弃。普通 `Warning:`
+段落、正文里的引用块、代码块一律不动——宁可漏剥，也不吃掉 agent 的真回复。因为公告可能被
+拆开，按段落缓冲、到段落结束（空行）再判定；判定不命中就把缓冲原样交还，不丢字节；1200
+字符内还没出现公告特征就放行，避免卡住流式。
+
+CLI 那条路径的 stdout 兜底（`daemon.py` 里的 `parseable_output`）也过同一个判定
+（`strip_cli_banners`）：CLI 一条 delta 都没产出、只剩公告时，不会把公告当正文物化。
+
+**留痕**：剥掉时产出一条 `progress`（`已忽略 CLI 公告：Warning: …`，一行、截断），走
+`TurnWriter.progress` 落库，前端进度条可见，日志里也有 `已忽略 CLI 自带公告` 一行。不静默消失
+——以后同类问题能直接从事件流里看出「这轮确实收到过公告」。
 
 ## 14. 从服务器安装（用户视角，无需仓库）
 

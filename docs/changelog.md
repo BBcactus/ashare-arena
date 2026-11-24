@@ -1458,6 +1458,9 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 
 - **现象**：`auction_daily` 11-20 之后全空，今天 09:25 那次因交易日历 bug 漏了（不可回补）。
 - **修法**：`_needs_another_round` 同时接管瞬时跳过——`skipped ∈ {"empty", "fetch_failed"}`（`RETRYABLE_SKIPS`）不记 `_done`，20s 后重试。竞价窗口 09:25–09:31 内每 20s 重试一次，窗口一关返回 `outside_auction_window`（不可重试态）自然收敛，不会无限重试。
+- **跨 chunk 边界**：段落起点靠「已收文本的尾巴」判断（保留最近 16 字符），不是只看当前 chunk——partial 模式下 `
+
+` 会被拆到两个 delta，只看当前 chunk 就会漏判段落起点、把整段公告当正文放出去（第一版实现踩到，已修并补用例）。
 - **留痕**：`task_run.result` 里本来就有 `skipped` 字段（`TaskRunWriter.finished(result=...)` 只在 `ok` 时写），所以「报 ok 但空跑」其实可查——真库最近 5 条 `auction-snapshot` 全是 `status=ok` + `result.skipped="outside_auction_window"`。缺的是「跳过之后还会再试」这一层，`_needs_another_round` 补上。
 - **明天会不会跑（依据）**：`TradingCalendar.is_trading_day(2026-11-24) == True`（周二，不在 `infrastructure/holidays.json` 的 53 条休市日里）；`settings.auction_enabled == True`；`scheduler._is_trading_day(2026-11-24) == True`。任务在 `main.lifespan` 里以 `add_daily_job("auction-snapshot", time(9,25,5))` 注册，**明天 09:25:05 会触发**。
 
@@ -2453,3 +2456,15 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - **改法**：README「快速开始」重写成两条主路径（Windows+WSL / Windows+Docker 中间件）＋链到新文档，整节 44 行；`docs/data-bootstrap.md` §3 从「三步」改成五步并写清顺序为什么不能换、§6 里 `securities` 从「❌ 无采集入口」改为 `--what float-shares`；新增 `docs/deploy-local.md`（五平台矩阵 + 可复制命令 + 验证门 + 坑表 + 未验证清单），进 `docs/README.md` 的任务路由与领域索引；`start-dev.ps1` 的中间件检查改成从 `backend/.env` 的 `DATABASE_URL` / `REDIS_URL` 解析 host/port（解析不到才退回 5432/6379），新增 `-SkipMiddlewareCheck`，Redis 不可达从 `exit 1` 降为 warning，缺 `.venv` 的报错写清怎么建且明说不会退回系统 python；新增 `start-dev.sh`（macOS/Linux，后端前台 + 前端后台 + 退出收尾）；`CONTRIBUTING.md` 与 `CLAUDE.md` §5 同步口径。
 - **验证**：`python ../scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`bash -n start-dev.sh` 通过（shellcheck 本机未装）；`start-dev.sh --help` / 未知参数退出码 0 / 2，`.env` 解析与端口探测函数用抽取出的真函数手测（CRLF、带引号、缺键回退、无端口 URL）；`powershell -File start-dev.ps1` 三个分支实跑——PG 可达 + Redis 不可达 → Redis 只 WARNING、继续跑迁移；PG 不可达 → 退出 1；`-SkipMiddlewareCheck` → 打印跳过；删掉 `.venv` → 可读报错。（测试用的临时 `.env` 与 venv junction 已删。）
 - **未覆盖**：macOS / Linux 端到端、Windows 原生 PG16、Windows+Docker 中间件从零走通都**没实测**，`docs/deploy-local.md` §2 与 §7 逐条标了「未验证」；`start-dev.sh` 只做了静态验证。
+
+### ✅ 已落地：剥掉 CLI 自带公告（`> **Warning:**` auto mode 计费提示不再进对话正文，2026-11-25）
+
+- **根因**：Claude Code 会把「auto mode 计费变更」公告写进 assistant 文本流，`claude-agent-acp` 原样转成 `agent_message_chunk`，listener 的 `on_text` 直接 `writer.delta`，`text` 事件与 `done.text` 都带上它，前端当 agent 正文渲染。真库证据：`agent_conversation_events` 的 `turn-2c6b21f3-6b2f-4512-b3f7-b6719c1cd7b4` sequence 504（`kind=text` 整段公告）与同 batch sequence 722（`done.text` 以公告开头），`turn-824f2952-fa8c-4cfe-9ba3-4ebd72e7dfbb` sequence 489/493（公告在正文之后到达）。公告不是我们发起的：本机请求走 `127.0.0.1:18789` 代理，所以提示说本 session 不适用。
+- **收口层**：新增 `backend/app/agent/listener/banner.py` 的 `CliBannerFilter`（流式状态机）；**listener 两条传输各一个入口、共用一套判定**——ACP 在 `AcpMapper.map_update`（`agent_message_chunk` → 事件之前），CLI 在 `StreamParser.feed`（`_clean_deltas`，所有 delta 的唯一出口）。不放服务端 `turns.py`：那是事后清洗，`text` 事件的 payload（用户实时看到的）与库里原文仍带公告；两条传输本来各有唯一入口，不算同一路径削两刀。每轮一个实例，跨 chunk 保留状态（partial 模式会把公告拆成多个 delta）。
+- **判定（保守）**：`_WARNING_START_RE = re.compile(r"(?i)[ \t]*(?:>[ \t]*)?(?:\*\*)?warning:(?:\*\*)?")` 命中段首 **且** 段落 lower 里含 `("claude code", "auto mode")` 之一才整段丢弃。按段落缓冲、到空行再判；判定不命中原样交还，不丢字节；1200 字符内没出现公告特征就放行，不卡流式。`daemon.py` 的 stdout 兜底（`parseable_output`）也过 `strip_cli_banners`，CLI 只吐公告时不会把公告当正文物化。
+- **留痕**：剥掉时产出一条 `progress`（`已忽略 CLI 公告：Warning: …`，单行、截断 120 字符）走 `TurnWriter.progress` 落库，日志另有一条 `已忽略 CLI 自带公告`。收尾 `parser.flush()` / `mapper.flush()` 把还压着的候选段落倒出来，避免最后一段正文被吞。
+- **测试**：新增 `backend/tests/test_listener_cli_banner.py` 17 条——带公告留正文、公告在正文后、整段只有公告（正文为空不报错）、公告跨 chunk 拆分（含 `
+
+` 被拆到两个 delta、关键字被截断后同 chunk 还有正文）、正常文本一字不动、无公告特征的 `Warning:` 不动、`is_cli_banner_paragraph` / `banner_notice` 单行、四种段首变体、ACP 假 chunk（`agent_message_chunk`）、CLI stream-json delta、stdout 兜底。
+- **文档**：`docs/agent-listener.md` 新增 §13.9（收口层选择与判定口径）＋ §13.8 排障表加一行「回复里夹着 `> **Warning:**`」。
+- **未覆盖**：历史库里已落库的旧事件不追溯清洗（只影响新产生的轮次）；判定是段落级的——若公告与正文挤在**同一段**（中间没有空行），整段会被当成公告丢弃（实测公告总是独立段落，且比「吃掉真回复」的代价小，刻意如此）。

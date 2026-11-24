@@ -36,6 +36,7 @@ from app.agent.listener.acp import (
     resolve_transport,
     run_acp_streaming,
 )
+from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
 from app.agent.listener.runner import (
@@ -1122,7 +1123,13 @@ class Listener:
             # 只认 parser 产出的正文或 stdout 里人能读的行；解析器一条都没有、stdout 又全是
             # stream-json 行时**不兜底**——那一轮就是失败，让前端显示原因，而不是把 JSON
             # 当成 agent 的回复物化进气泡。
-            text = "".join(streamed).strip() or parseable_output(result.stdout)
+            text = "".join(streamed).strip()
+            if not text:
+                # stdout 兜底同样过一遍公告剥离：CLI 只吐公告时不能把它当正文
+                text, banner_notices = strip_cli_banners(parseable_output(result.stdout))
+                text = text.strip()
+                for notice in banner_notices:
+                    await writer.progress(notice)
             if result.cancelled:
                 # 用户主动中断：已流出的半截内容保留（前端标「已中断」可重试）
                 await writer.error(
