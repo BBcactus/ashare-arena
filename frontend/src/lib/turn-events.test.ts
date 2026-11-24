@@ -10,7 +10,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { TurnStreamEvent, TurnStreamState } from "./turn-events.ts";
+import type {
+  TurnStreamEvent,
+  TurnStreamState,
+  TurnToolCard,
+} from "./turn-events.ts";
 import {
   applyTurnEvent,
   createTurnState,
@@ -18,6 +22,7 @@ import {
   IDLE_TURN,
   parseTurnUsage,
   progressLabel,
+  summarizeToolCalls,
   thinkingSummary,
   toolCallSummary,
   toolResultText,
@@ -451,4 +456,111 @@ test("终态之后才到的 tool_call 也立即收尾（乱序兜底）", () => 
   assert.equal(state.tools.length, 1);
   assert.equal(state.tools[0].unreported, true);
   assert.equal(state.tools[0].status, "error");
+});
+
+/* ------------------------------------------------- 工具调用合并成组 */
+
+function toolCard(
+  name: string,
+  status: TurnToolCard["status"],
+  extra: Partial<TurnToolCard> = {}
+): TurnToolCard {
+  return {
+    callId: `${name}-${status}-${Math.random()}`,
+    name,
+    provider: null,
+    title: null,
+    kind: null,
+    input: undefined,
+    status,
+    content: null,
+    truncated: false,
+    bytes: null,
+    blocks: [],
+    mcp: null,
+    unreported: false,
+    ...extra,
+  };
+}
+
+test("合组摘要：总数 + 按首次出现顺序的名字×次数", () => {
+  const group = summarizeToolCalls([
+    toolCard("ToolSearch", "ok"),
+    toolCard("Terminal", "ok"),
+    toolCard("ToolSearch", "ok"),
+    toolCard("Load skill", "ok"),
+    toolCard("ToolSearch", "ok"),
+    toolCard("Terminal", "ok"),
+  ]);
+
+  assert.equal(group.count, 6);
+  assert.deepEqual(group.byName, [
+    { name: "ToolSearch", count: 3 },
+    { name: "Terminal", count: 2 },
+    { name: "Load skill", count: 1 },
+  ]);
+  assert.equal(group.names, "ToolSearch×3 Terminal×2 Load skill×1");
+  assert.equal(group.runningTool, null);
+  assert.equal(group.status, "ok");
+});
+
+test("合组摘要：名字超过上限用「…」收掉，但总数仍是全量", () => {
+  const group = summarizeToolCalls(
+    [
+      toolCard("A", "ok"),
+      toolCard("B", "ok"),
+      toolCard("C", "ok"),
+      toolCard("D", "ok"),
+      toolCard("E", "ok"),
+    ],
+    2
+  );
+
+  assert.equal(group.count, 5);
+  assert.equal(group.names, "A×1 B×1 …");
+  assert.equal(group.byName.length, 5);
+});
+
+test("合组摘要：有工具在跑 → 组头露出正在跑的那个名字", () => {
+  const group = summarizeToolCalls([
+    toolCard("Read", "ok"),
+    toolCard("Grep", "running"),
+    toolCard("Bash", "pending"),
+  ]);
+
+  assert.equal(group.status, "running");
+  // 并发时取最后一个开始的：Bash 才是最新的「现在在跑」
+  assert.equal(group.runningTool, "Bash");
+});
+
+test("合组摘要：没在跑但有失败 → error；全完成 → ok", () => {
+  const failed = summarizeToolCalls([
+    toolCard("Read", "ok"),
+    toolCard("Bash", "error"),
+    toolCard("Bash", "error"),
+  ]);
+  assert.equal(failed.status, "error");
+  assert.equal(failed.errorCount, 2);
+  assert.equal(failed.runningTool, null);
+
+  const done = summarizeToolCalls([toolCard("Read", "ok")]);
+  assert.equal(done.status, "ok");
+  assert.equal(done.errorCount, 0);
+});
+
+test("合组摘要：标题优先于 name（适配器给的人话）", () => {
+  const group = summarizeToolCalls([
+    toolCard("Read", "ok", { title: "读取文件" }),
+    toolCard("Read", "ok", { title: "读取文件" }),
+  ]);
+
+  assert.equal(group.names, "读取文件×2");
+});
+
+test("合组摘要：空轮次返回零值（调用方据此不渲染）", () => {
+  const group = summarizeToolCalls([]);
+  assert.equal(group.count, 0);
+  assert.equal(group.names, "");
+  assert.equal(group.runningTool, null);
+  assert.equal(group.status, "ok");
 });

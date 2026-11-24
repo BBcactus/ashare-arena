@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Bot, PlugZap, Plus, Users } from "lucide-react";
+import { Bot, Menu, PlugZap, Plus, Users } from "lucide-react";
 
 import { AgentAvatar } from "@/components/chat/agent-avatar";
 import { Button } from "@/components/ui/button";
@@ -21,6 +21,9 @@ export interface ConversationListProps {
   onCreateRoom: () => void;
   /** 「接入 agent」：弹的是与 agent 管理页同一套的接入表单 */
   onConnectAgent: () => void;
+  /** 右侧活动栏是否展开（三横开关的按下态） */
+  activityOpen?: boolean;
+  onToggleActivity?: () => void;
   /** 列表加载中（首次进入显示骨架行） */
   loading?: boolean;
 }
@@ -92,6 +95,8 @@ export function ConversationList({
   onSelect,
   onCreateRoom,
   onConnectAgent,
+  activityOpen = false,
+  onToggleActivity,
   loading = false,
 }: ConversationListProps) {
   const [tab, setTab] = useState("chats");
@@ -118,6 +123,17 @@ export function ConversationList({
             </TabsTrigger>
           </TabsList>
         </Tabs>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className={cn("size-7 shrink-0", activityOpen && "bg-accent")}
+          aria-label="活动栏"
+          aria-pressed={activityOpen}
+          onClick={onToggleActivity}
+        >
+          <Menu className="size-4" />
+        </Button>
       </div>
 
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">

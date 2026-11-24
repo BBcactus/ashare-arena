@@ -1,4 +1,4 @@
-import { Activity, CircleHelp, Megaphone, Plus } from "lucide-react";
+import { CircleHelp, Megaphone, Menu, Plus } from "lucide-react";
 
 import { AgentAvatar } from "@/components/chat/agent-avatar";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -18,7 +18,9 @@ export interface IdentityRailProps {
   activeId: string | null;
   onSelect: (id: string) => void;
   onConnectAgent: () => void;
-  onOpenActivity?: () => void;
+  /** 右活动栏是否展开（三横开关的按下态） */
+  activityOpen?: boolean;
+  onToggleActivity?: () => void;
   compact?: boolean;
 }
 
@@ -70,7 +72,8 @@ export function IdentityRail({
   activeId,
   onSelect,
   onConnectAgent,
-  onOpenActivity,
+  activityOpen = false,
+  onToggleActivity,
   compact = false,
 }: IdentityRailProps) {
   const dmItems = conversations.filter((c) => c.kind === "dm");
@@ -154,14 +157,17 @@ export function IdentityRail({
               type="button"
               variant="ghost"
               size="icon"
-              aria-label="活动"
-              className="size-9 rounded-xl"
-              onClick={onOpenActivity}
+              aria-label="活动栏"
+              aria-pressed={activityOpen}
+              className={cn("size-9 rounded-xl", activityOpen && "bg-accent")}
+              onClick={onToggleActivity}
             >
-              <Activity className="size-4" />
+              <Menu className="size-4" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="right">活动流</TooltipContent>
+          <TooltipContent side="right">
+            {activityOpen ? "收起活动栏" : "展开活动栏"}
+          </TooltipContent>
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>

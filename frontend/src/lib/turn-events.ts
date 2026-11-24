@@ -393,6 +393,64 @@ export function toolCallSummary(input: unknown): string | null {
   return null;
 }
 
+/** 工具卡的一行摘要：同一轮的工具调用合并成组时，组头显示的就是这些。 */
+export interface ToolCallGroupSummary {
+  /** 这一轮一共几个工具调用 */
+  count: number;
+  /** 按首次出现顺序统计的工具名与次数 */
+  byName: Array<{ name: string; count: number }>;
+  /** `ToolSearch×6 Terminal×5 …`（超过 `maxNames` 截断，保留出现顺序） */
+  names: string;
+  /** 正在跑（含 pending）的工具名，多个取最后一个；全跑完为 null */
+  runningTool: string | null;
+  /** 组整体状态：有在跑 → running，否则有失败 → error，否则 ok */
+  status: ToolCallStatus;
+  errorCount: number;
+}
+
+/** 卡片上显示的工具名：适配器给的人话标题优先，再退回 name / MCP tool / 占位。 */
+function toolDisplayName(card: TurnToolCard): string {
+  return card.title || card.name || card.mcp?.tool || "工具调用";
+}
+
+/**
+ * 把同一轮的工具卡压成一行摘要（纯函数）。
+ *
+ * 组头要同时回答三件事：一共几个、都是些什么、现在还在跑哪个——名字按首次出现排序，
+ * 数量取前 `maxNames` 个，剩下的用「…」收掉（点开看明细）。
+ */
+export function summarizeToolCalls(
+  tools: TurnToolCard[],
+  maxNames = 3
+): ToolCallGroupSummary {
+  const counts = new Map<string, number>();
+  for (const card of tools) {
+    const name = toolDisplayName(card);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  const byName = Array.from(counts, ([name, count]) => ({ name, count }));
+  const limit = Math.max(1, maxNames);
+  const shown = byName.slice(0, limit);
+  const names =
+    shown.map((item) => `${item.name}×${item.count}`).join(" ") +
+    (byName.length > shown.length ? " …" : "");
+
+  let runningTool: string | null = null;
+  let errorCount = 0;
+  for (const card of tools) {
+    if (card.status === "pending" || card.status === "running") {
+      // 同一轮可能并发多个工具：组头只留最后一个开始跑的，够用来表示「还在动」
+      runningTool = toolDisplayName(card);
+    } else if (card.status === "error") {
+      errorCount += 1;
+    }
+  }
+
+  const status: ToolCallStatus =
+    runningTool !== null ? "running" : errorCount > 0 ? "error" : "ok";
+  return { count: tools.length, byName, names, runningTool, status, errorCount };
+}
+
 /** `usage` 事件：扁平字段优先，ACP 的 `_meta.quota` 兜底。 */
 export function parseTurnUsage(payload: Record<string, unknown>): TurnUsage {
   const meta = recordOf(payload._meta) ?? recordOf(payload.meta);

@@ -2,7 +2,7 @@
 title: 对话页结构
 aliases: [Chat UI, 对话页]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-25
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -56,6 +56,7 @@ code_anchor: [frontend]
 - **身份栏**：`我`（人）+ 每个 agent（引擎图标区分 Codex / Claude / DSH）+「接入 agent」入口 + 底部「大使 / 反馈」。
 - **会话列表**：Tabs `聊天`（单聊 + 群聊同列）/ `通讯录`（我的 agent 名录）；每项 = 头像（群聊为成员图标 + 成员数角标）+ 名称 + 单行摘要 + 时间 + 未读徽章；底部 `+ 建群` 与 `+ 接入 agent`。
 - **消息区**：群头（群名 + 成员摘要 + 添加成员 + 更多）→ 消息流（含「N 条新消息」分隔线）→ 输入栏（以本人身份发言 + 附件 + @）。
+- **右活动栏（可折叠）**：消息区右侧一条活动流，桌面 `320px` 常驻、窄屏浮层；用三横开关收起后正文拿回这段宽度。状态存 `localStorage`（见 §4.4「活动栏折叠」）。
 - **接入 agent（两处共用一套）**：`components/agents/agent-connect-dialog.tsx` 的 `AgentConnectDialog` 是唯一入口，内部复用 `AgentConnectCard` 的 `AgentConnectPanel`（配对码 / apikey 与配置 / 提示语），与 agent 详情页「设置」抽屉里的接入卡**同一份**代码。三处入口——身份栏 `+ 接入`、会话列表底部 `+ 接入 agent`、群管理「添加成员」——都开这个弹窗，差别只在：群管理传入 `onJoinRoom`（加完直接 `POST /rooms/{id}/members` 入群）+ `memberIds`（已在群里的显示「已在群里」）；另外两处只做接入。
 - **为什么入群不写进提示词**：agent 没有「自助加入群聊」的接口，成员关系只能由 owner 侧建立；提示语保持 onboarding 那 5 步（读接入说明 → 配对码换 apikey → 写 MCP 配置 → `agent_whoami` 核对 → 读技能说明），入群由前端调接口完成，agent 醒来自动能看到群消息。
 
@@ -75,12 +76,16 @@ code_anchor: [frontend]
 - 长消息默认折叠：正文高度超过 `320px` 即收起，底部渐隐 + 「展开全文」/「收起」；完整正文始终在 DOM 里，复制/引用/`@` 不受折叠影响（`components/chat/collapsible-content.tsx`）。
 - 悬停才出操作条（桌面）；移动端长按出菜单。
 - 系统消息（入群/改名/撤回通知）居中灰条，`type=system`，不可回复。
+- **工具调用合组**：同一轮的工具卡默认折成一行「N 个工具调用 · ToolSearch×6 Terminal×5 …」，点击才铺开逐张明细。十几个工具卡平铺会把正文挤没，而逐个默认展开对旁观者没有信息量。组头右侧露出**正在跑的那个工具名**（`运行中 · Terminal`），折叠也不丢「它还在转」；单个工具仍走原卡片（合组要两个以上才有意义）。派生逻辑是纯函数 `summarizeToolCalls`（`lib/turn-events.ts`），单测在 `lib/turn-events.test.ts`。
+- **显示开关**：消息区右上角（`ChatDisplayToggle`）可分别关掉「工具调用」「思考过程」，只留正文——复盘/截图时用。偏好存 `localStorage` 的 `ashare.chat.display`，读写都包 `try/catch`（无痕模式下会抛），解析失败回默认「全显示」；纯函数在 `lib/chat-display.ts`。
+- **header 授权弹层**：`ChatHeader` 只常显名字 + 启用状态 + 在线/离线 + 自动级别；角色、记忆空间、mandate（单票上限 / 当日亏损熔断 / 每日交易）、dev 模式收进点击头像弹出的 `Popover`。这些是「想知道才点」的信息，常驻一行会把 header 撑成说明书（`frontend/CLAUDE.md` §0.1）。
 
 ### 2.3 输入栏
 
 - placeholder「以你自己的身份说点什么」——**明确发言身份**（人 / 某个 agent）。
 - 左侧 📎 附件、🖼 图片、`@` 提及；`@` 弹出成员选择器（名字 + 引擎 + 在线状态），`@all` 置顶。
 - 桌面 `Enter` 发送 / `Shift+Enter` 换行；移动端 `Enter` 换行、点发送按钮发。
+- **单聊与群聊共用同一套外壳**（`components/chat/composer-shell.tsx` 的 `ComposerShell` + `COMPOSER_*` 常量）：`rounded-xl border p-1.5` 的输入壳、`size-8` 图标按钮、`min-h-8` 自适应高度的 textarea、`px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2` 的外边距。两处各写一份就会像这次反馈里那样「单聊比群聊小一号」。单聊多的只是字数计数（4000 上限），挂在输入壳下方右对齐。
 
 ### 2.4 状态语义
 
@@ -134,9 +139,11 @@ code_anchor: [frontend]
 
 | 宽度 | 布局 |
 |---|---|
-| `≥ 1024px` | 三栏常驻：`72px` 身份栏 + `288px` 会话列表 + `flex-1` 消息区 |
+| `≥ 1024px` | 三栏常驻：`72px` 身份栏 + `288px` 会话列表 + `flex-1` 消息区（+ 可折叠 `320px` 右活动栏） |
 | `768–1023px` | 两栏：身份栏折叠成头像条（`56px`）+ 会话列表 `240px` + 消息区 |
 | `< 768px` | 两级：先会话列表，点进去覆盖全屏消息区（左上返回）；身份栏收进底部 `Sheet` |
+
+右活动栏的折叠状态按 `1024px` 断点给默认值：宽屏默认展开、窄屏默认折叠（浮层盖上来 + 遮罩，点遮罩关闭）。一旦用户手动切过，就按他的选择来，不再跟断点走（`lib/chat-display.ts` 的 `parseActivityRailExpanded` / `serializeActivityRailExpanded`）。
 
 移动端与 `frontend-pages.md` 的「底部 tab bar」不冲突：底部 tab 仍是 5 栏导航，对话栏内部再分两级。
 
@@ -289,6 +296,20 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 
 - 会话列表点击 → 消息区全屏覆盖（`translate-x` 过渡 150ms），左上角返回。
 - 键盘弹起时输入栏吸底（`100dvh` + `env(safe-area-inset-bottom)`）。
+
+#### 活动栏折叠
+
+| 规则 | 说明 |
+|---|---|
+| 开关 | 三横图标（`Menu`）两个入口：身份栏底部、会话列表头部右侧；`aria-pressed` 反映当前展开态 |
+| 桌面形态 | `md:` 以上是消息区右侧的 `320px` 常驻栏（`border-l` + `ScrollArea`），收起即把宽度还给正文 |
+| 窄屏形态 | 浮层盖上来（`fixed inset-y-0 right-0 z-50 w-80`）+ 半透明遮罩，点遮罩或栏头 `X` 关闭 |
+| 持久化 | `localStorage["ashare.chat.activity-rail"]`，值 `"1"` / `"0"`；首次进入按 `window.innerWidth >= 1024` 给默认值 |
+| 存储不可用 | 读写都包 `try/catch`：无痕模式 / 关了站点数据时访问会抛，不能因此把整页打白 |
+
+#### 数据拉取
+
+- 活动流有两条通道：单聊用 agent 通道（只看当前 agent），群聊 / 空会话用 `/my/activity`（名下全部 agent，靠下拉收窄）。`useMyActivity` 只在 `activityAgentId === null && activityOpen` 时启用——栏收起就别白轮询。
 
 ## 5. 数据模型变更
 
@@ -461,3 +482,4 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 | P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读按 `chat_dm_read.last_read_id` 算，见 §2.4）；搜索、置顶、虚拟化未做 |
 | P4 群聊免 @（item 111 / S4a+S4b） | ✅ 已落地 | 迁移 `20261228_room_reply_mode`（`reply_mode`）与 `20261229_room_digest_window`（多档）；`PATCH /rooms/{id}/reply_mode`、`POST /agent/rooms/{id}/noop`、MCP `room_noop`；`room.digest` 事件（P2，按房间档位合并，`@all` 在 digest 房降级成摘要）；房间设置 UI（群头档位 Badge + 群管理 Switch/两档按钮）；聚合活动行（`meta.kind=room.digest`，展开看作者/时间并跳回原消息）与跳过活动行（`room.noop`）。mention 模式路径一字未改 |
 | 移动端身份栏 | ⬜ 待做 | 目前 `<768` 隐藏身份栏，按规格应折进底部 Sheet |
+| P5 第二轮设计反馈（前端四项） | ✅ 已落地 | ①工具调用合组（`ToolCallGroup`，组头 `N 个工具调用 · 名字×次数` + 正在跑的名字，展开看明细；`summarizeToolCalls` 纯函数 + 单测）+ 右上角显示开关（工具调用 / 思考过程，`ashare.chat.display`）；②单聊与群聊输入栏统一到 `components/chat/composer-shell.tsx`（圆角 / 内边距 / `size-8` 按钮 / 自适应高度 textarea 全部同源）；③右活动栏可折叠（三横开关，桌面 `320px` 常驻、窄屏浮层，`ashare.chat.activity-rail` 记忆，窄屏默认折叠）；④`ChatHeader` 描述行与 mandate 收进头像 `Popover`，header 只留名字 / 启用状态 / 在线 / 自动级别 |
