@@ -299,20 +299,11 @@ def _collect_blocks(events) -> list[dict]:
     thinking = ""
     cards: list[dict] = []
     seen: set[str] = set()
-    for event in events:
-        if event.sequence <= reset_sequence or _kind(event) != ConversationEventKind.BLOCK.value:
-            continue
-        block = event.payload.get("block")
-        if not isinstance(block, dict):
-            continue
+
+    def add_card(block: dict) -> None:
         btype = block.get("type")
-        if btype == "thinking":
-            value = str(block.get("text") or "")
-            if value:
-                thinking = value[:MAX_THINKING_CHARS]
-            continue
         if btype not in ("trade", "quote"):
-            continue
+            return
         key = str(block.get("tool_use_id") or "")
         if not key:
             key = ":".join(
@@ -320,9 +311,31 @@ def _collect_blocks(events) -> list[dict]:
                 for field in ("type", "order_id", "code", "as_of")
             )
         if key in seen:
-            continue
+            return
         seen.add(key)
         cards.append(block)
+
+    for event in events:
+        if event.sequence <= reset_sequence:
+            continue
+        kind = _kind(event)
+        # ACP 传输把卡片挂在 tool_result.blocks 上（CLI 传输走 block 事件），两条都收
+        if kind == ConversationEventKind.TOOL_RESULT.value:
+            for item in event.payload.get("blocks") or []:
+                if isinstance(item, dict):
+                    add_card(item)
+            continue
+        if kind != ConversationEventKind.BLOCK.value:
+            continue
+        block = event.payload.get("block")
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "thinking":
+            value = str(block.get("text") or "")
+            if value:
+                thinking = value[:MAX_THINKING_CHARS]
+            continue
+        add_card(block)
 
     out: list[dict] = []
     if thinking:

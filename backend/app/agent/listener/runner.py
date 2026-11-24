@@ -185,6 +185,11 @@ class RunResult:
     token_usage: TokenUsage = field(default_factory=TokenUsage)
     #: 本轮撞到单 run token 上限被 listener 掐断（与超时/中断区分：这是预算判定）
     token_cutoff: bool = False
+    #: ACP 的 `session/prompt` 收尾原因（end_turn / max_tokens / refusal / cancelled…）；
+    #: CLI 传输不产这个字段，保持空串（线上 payload 零变化）
+    stop_reason: str = ""
+    #: 传输层内部的错误分类（auth / rate_limit / timeout / crash / protocol），供事件 code
+    error_code: str = ""
 
     @property
     def ok(self) -> bool:

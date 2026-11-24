@@ -157,10 +157,21 @@ def _detect(
     """优先转调传输层的 `detect_adapter`；它还没合并时用本地同序探测。"""
     upstream = _upstream_detect()
     if upstream is not None:
-        try:
-            raw = upstream(adapter.engine, configured=configured, env=env, probe_version=False)
-        except Exception:  # noqa: BLE001 - 探测失败不能拖垮安装，退本地实现
-            raw = None
+        # 注入的 `which` / `prefix` 必须传给传输层，否则体检探测的东西和真正起进程时用的
+        # 不是同一条路径（装了 adapter 的机器上单测也钉不住）。传输层签名对不上就逐级退化，
+        # 不能因为多传一个关键字把体检搞挂。
+        raw: object = None
+        for extra in ({"which": which, "home": prefix}, {"which": which}, {}):
+            try:
+                raw = upstream(
+                    adapter.engine, configured=configured, env=env, probe_version=False, **extra
+                )
+            except TypeError:  # 老签名的 detect_adapter：去掉注入再试
+                raw = None
+                continue
+            except Exception:  # noqa: BLE001 - 探测失败不能拖垮安装，退本地实现
+                raw = None
+            break
         normalized = _normalize(raw, adapter)
         if normalized is not None:
             if prefix is None or Path(prefix).expanduser() == DEFAULT_PREFIX:
@@ -190,12 +201,24 @@ def _normalize(raw: object, adapter: AcpAdapter) -> dict[str, object] | None:
         return None
     if "available" not in data:
         return None
+    source = str(data.get("source") or data.get("kind") or "")
+    path = str(data.get("path") or "")
     return {
         "available": bool(data.get("available")),
-        "path": str(data.get("path") or ""),
-        "source": str(data.get("source") or data.get("kind") or ""),
+        "path": path,
+        "source": _source_label(source, path),
         "reason": str(data.get("reason") or _missing_reason(adapter)),
     }
+
+
+def _source_label(source: str, path: str) -> str:
+    """传输层的来源是最小 token（config/env/PATH/home），体检要展示成人话。
+
+    约定目录那条要带目录本身：接入方常见困惑是「明明装了却在别的 prefix」。
+    """
+    if source == "home":
+        return f"约定目录 {Path(path).parent if path else DEFAULT_PREFIX}"
+    return source
 
 
 def _dataclass_fields(raw: object) -> tuple[str, ...]:

@@ -1,0 +1,580 @@
+"""ACP 传输层的纯单测：不依赖真 adapter，喂构造/录制的 `session/update` 序列。
+
+端到端（真 adapter）走 `scripts/acp_smoke.py` 手工冒烟，不放这里（CI 没有 adapter）。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from app.agent.listener import acp
+from app.agent.listener.acp import (
+    AcpAdapterNotFound,
+    AcpMapper,
+    detect_adapter,
+    permission_outcome,
+    redact_secrets,
+    resolve_adapter_command,
+    resolve_transport,
+    run_acp_streaming,
+    tool_allowed,
+)
+from app.agent.listener.runner import CHAT_DISALLOWED_TOOLS
+from app.agent.listener.turn import TurnWriter
+
+# ---------------------------------------------------------------- 选择与解析
+
+_NO_HOME = Path("/nonexistent/arena-runs/acp")
+
+
+def test_transport_defaults_to_auto(monkeypatch) -> None:
+    """默认 auto：不配置也能跑，探测交给 detect_adapter（探测不到就降级 cli）。"""
+    from app.agent.listener.acp import detect
+
+    monkeypatch.setattr(detect, "ACP_HOME_DIR", _NO_HOME)
+    assert resolve_transport("claude", env={}) == "auto"
+    assert resolve_transport("echo", env={}) == "auto"
+
+
+def test_transport_explicit_config_wins_over_env() -> None:
+    assert resolve_transport("claude", configured="acp", env={}) == "acp"
+    assert resolve_transport("claude", configured="cli", env={}) == "cli"
+    # 显式配了 cli 就压过环境变量（便于临时排查）
+    assert (
+        resolve_transport("claude", configured="cli", env={"ARENA_AGENT_TRANSPORT": "acp"})
+        == "cli"
+    )
+    assert resolve_transport("claude", env={"ARENA_AGENT_TRANSPORT": "ACP "}) == "acp"
+    assert resolve_transport("claude", env={"ARENA_AGENT_TRANSPORT": "auto"}) == "auto"
+
+
+def test_transport_rejects_unknown_value_and_unsupported_cli() -> None:
+    with pytest.raises(ValueError, match="未知 transport"):
+        resolve_transport("claude", configured="socket", env={})
+    with pytest.raises(ValueError, match="只支持 claude, codex"):
+        resolve_transport("echo", configured="acp", env={})
+
+
+def _patch_lookup(monkeypatch, *, which, home=_NO_HOME) -> None:
+    from app.agent.listener.acp import detect
+
+    # 真 `shutil.which` 对绝对路径只查存在性；探测代码依赖这点来「指了路径就不往下找」
+    def lookup(name: str) -> str | None:
+        return None if Path(name).is_absolute() else which(name)
+
+    monkeypatch.setattr(detect.shutil, "which", lookup)
+    monkeypatch.setattr(detect, "ACP_HOME_DIR", home)
+
+
+def test_detect_order_configured_env_path_home(tmp_path: Path, monkeypatch) -> None:
+    exe = tmp_path / "claude-agent-acp.exe"
+    exe.write_text("", encoding="utf-8")
+    home = tmp_path / "home"
+    (home / "node_modules" / ".bin").mkdir(parents=True)
+    # `node_modules/.bin` 里 npm 用同一个名字放了两份：Windows 上是 `.cmd` 垫片 + 无扩展名的
+    # sh 脚本（必须挑 .cmd，否则 `create_subprocess_exec` 直接 [WinError 193]）；Linux/macOS
+    # 上只有无扩展名那一份。期望值因此按平台算，别把 Windows 的后缀写死进断言。
+    bin_dir = home / "node_modules" / ".bin"
+    plain = bin_dir / "claude-agent-acp"
+    home_exe = Path(f"{plain}.cmd") if os.name == "nt" else plain
+    home_exe.write_text("", encoding="utf-8")
+    if os.name == "nt":
+        plain.write_text("", encoding="utf-8")
+
+    # 显式配置 > 环境变量 > PATH > 约定目录
+    _patch_lookup(monkeypatch, which=lambda name: "/fake/bin/" + name, home=home)
+    assert detect_adapter("claude", configured=str(exe), env={})["path"] == str(exe)
+    assert (
+        detect_adapter("claude", env={"ARENA_ACP_CLAUDE": str(exe)})["path"] == str(exe)
+    )
+    assert detect_adapter("claude", env={})["path"] == "/fake/bin/claude-agent-acp"
+    # PATH 没有 → 约定目录（npm 局部安装的位置）
+    _patch_lookup(monkeypatch, which=lambda name: None, home=home)
+    found = detect_adapter("claude", env={})
+    assert found["available"] is True
+    assert found["path"] == str(home_exe)
+    assert found["source"] == "home"
+
+
+def test_detect_missing_is_not_available_and_reason_is_readable(tmp_path: Path, monkeypatch) -> None:
+    """auto 模式下靠这个 reason 给人看：必须说明查过哪儿、该怎么办。"""
+    _patch_lookup(monkeypatch, which=lambda name: None)
+    missing = detect_adapter("claude", env={})
+    assert missing["available"] is False
+    assert missing["path"] == ""
+    assert "claude-agent-acp" in missing["reason"]
+    assert "ARENA_ACP_CLAUDE" in missing["reason"]
+    # 指了路径却不存在 → 就地失败，不再往 PATH 找（否则更难排查）
+    _patch_lookup(monkeypatch, which=lambda name: "/fake/bin/" + name)
+    broken = detect_adapter("claude", configured=str(tmp_path / "nope.exe"), env={})
+    assert broken["available"] is False
+    assert "不存在或不可执行" in broken["reason"]
+    # 没有对应 adapter 的 cli
+    assert detect_adapter("echo", env={})["available"] is False
+
+
+def test_resolve_adapter_command_fail_fast(tmp_path: Path, monkeypatch) -> None:
+    _patch_lookup(monkeypatch, which=lambda name: None)
+    with pytest.raises(AcpAdapterNotFound, match="找不到 ACP adapter claude-agent-acp"):
+        resolve_adapter_command("claude", env={})
+    with pytest.raises(AcpAdapterNotFound, match="没有对应的 ACP adapter"):
+        resolve_adapter_command("echo", env={})
+
+
+def test_detect_probes_version_only_when_asked(monkeypatch) -> None:
+    _patch_lookup(monkeypatch, which=lambda name: None)
+    plain = detect_adapter("claude", configured=sys.executable, env={})
+    assert plain["available"] is True
+    assert plain["version"] == ""
+    probed = detect_adapter("claude", configured=sys.executable, env={}, probe_version=True)
+    assert probed["version"].startswith("Python")
+
+
+def test_redact_secrets_masks_keys() -> None:
+    raw = "Authorization: Bearer sk-abcdef123456 api_key=secretsecret123"
+    masked = redact_secrets(raw)
+    assert "sk-abcdef123456" not in masked
+    assert "secretsecret123" not in masked
+    assert "***" in masked
+
+
+def test_spawn_argv_wraps_windows_cmd_shims() -> None:
+    """npm 装出来的 .cmd 必须经 cmd /c 才能起；普通可执行文件原样传。"""
+    import os
+
+    from app.agent.listener.acp import transport as transport_mod
+
+    shim = "C:/tools/claude-agent-acp.cmd"
+    wrapped = transport_mod.spawn_argv(shim)
+    plain = transport_mod.spawn_argv(["node", "adapter.js"])
+    if os.name == "nt":
+        assert wrapped == ("cmd", "/c", shim)
+    else:
+        assert wrapped == (shim,)
+    assert plain == ("node", "adapter.js")
+
+
+# ---------------------------------------------------------------- 权限策略
+
+
+def _call(name: str, kind: str = "other") -> dict:
+    return {"toolCallId": "c1", "title": name, "kind": kind, "rawInput": {}}
+
+
+def _options(*kinds: str) -> list[dict]:
+    return [
+        {"optionId": f"opt-{kind}", "kind": kind, "name": kind} for kind in kinds
+    ]
+
+
+def test_permission_allows_mcp_tool_once() -> None:
+    params = {
+        "toolCall": _call("mcp__ashare-arena__quote_get"),
+        "options": _options("reject_once", "allow_once"),
+    }
+    assert permission_outcome(params) == {
+        "outcome": {"outcome": "selected", "optionId": "opt-allow_once"}
+    }
+
+
+def test_permission_denies_disallowed_builtin_tools() -> None:
+    for name, kind in (("Bash", "execute"), ("Read", "read"), ("Write", "edit")):
+        params = {"toolCall": _call(name, kind), "options": _options("allow_once", "reject_once")}
+        assert permission_outcome(params) == {
+            "outcome": {"outcome": "selected", "optionId": "opt-reject_once"}
+        }, name
+
+
+def test_permission_matches_cli_disallowed_list() -> None:
+    assert "Bash" in CHAT_DISALLOWED_TOOLS
+    assert not tool_allowed(_call("Bash", "execute"))
+    assert not tool_allowed({"toolCallId": "c", "title": "Bash: 跑个命令", "kind": "other"})
+    assert tool_allowed(_call("mcp__ashare-arena__order_place"))
+    # 与 `--disallowedTools` 同一批：TodoWrite 这类也只当工具名比对
+    assert not tool_allowed(_call("TodoWrite", "other"))
+    # 不在禁用表、kind 也不是文件/执行类：放行
+    assert tool_allowed(_call("SomeFutureTool", "other"))
+
+
+def test_permission_without_options_is_cancelled() -> None:
+    assert permission_outcome({"toolCall": _call("mcp__x__y"), "options": []}) == {
+        "outcome": {"outcome": "cancelled"}
+    }
+    # 拒绝不降级成 allow_always
+    params = {"toolCall": _call("Bash", "execute"), "options": _options("allow_once")}
+    assert permission_outcome(params) == {"outcome": {"outcome": "cancelled"}}
+
+
+# ---------------------------------------------------------------- 事件映射
+
+
+def _update(session_update: str, **fields) -> dict:
+    return {"sessionUpdate": session_update, **fields}
+
+
+def test_mapper_maps_text_thinking_and_progress() -> None:
+    mapper = AcpMapper("claude")
+    out = mapper.map_update(
+        _update("agent_message_chunk", content={"type": "text", "text": "你好"})
+    )
+    assert [(e.kind, e.payload, e.native_id) for e in out] == [
+        ("text", {"text": "你好"}, "1")
+    ]
+    out = mapper.map_update(
+        _update("agent_thought_chunk", content={"type": "text", "text": "想想"})
+    )
+    assert out[0].kind == "thinking"
+    assert out[0].payload == {"text": "想想", "mode": "delta"}
+    out = mapper.map_update(_update("plan", entries=[{"content": "a"}, {"content": "b"}]))
+    assert out[0].kind == "progress"
+    assert "2" in out[0].payload["message"]
+    assert mapper.map_update(_update("available_commands_update")) == []
+
+
+def test_mapper_maps_tool_call_and_result() -> None:
+    mapper = AcpMapper("claude")
+    out = mapper.map_update(
+        _update(
+            "tool_call",
+            toolCallId="call-1",
+            title="mcp__ashare-arena__quote_get",
+            kind="other",
+            status="pending",
+            rawInput={"code": "600000"},
+            _meta={"claudeCode": {"toolName": "mcp__ashare-arena__quote_get"}},
+        )
+    )
+    payload = out[0].payload
+    assert out[0].kind == "tool_call"
+    assert out[0].native_id == "call-1"
+    assert payload["name"] == "mcp__ashare-arena__quote_get"
+    assert payload["kind"] == "mcp"
+    assert payload["mcp"] == {"server": "ashare-arena", "tool": "quote_get"}
+    assert payload["status"] == "pending"
+    assert payload["input"] == {"code": "600000"}
+
+    # 参数后到：同一个 call_id 再发一次 tool_call（前端按 call_id 覆盖）
+    again = mapper.map_update(
+        _update("tool_call_update", toolCallId="call-1", status="in_progress", rawInput={"code": "000001"})
+    )
+    assert again[0].kind == "tool_call"
+    assert again[0].native_id == "call-1:1"
+    assert again[0].payload["status"] == "running"
+    assert again[0].payload["input"] == {"code": "000001"}
+
+    done = mapper.map_update(
+        _update(
+            "tool_call_update",
+            toolCallId="call-1",
+            status="completed",
+            content=[{"type": "text", "text": '{"fact":"10.00"}'}],
+        )
+    )
+    assert done[0].kind == "tool_result"
+    assert done[0].native_id == "call-1:2"
+    assert done[0].payload["status"] == "ok"
+    assert done[0].payload["content"] == '{"fact":"10.00"}'
+    assert done[0].payload["truncated"] is False
+
+    failed = mapper.map_update(
+        _update("tool_call_update", toolCallId="call-1", status="failed", rawOutput="boom")
+    )
+    assert failed[0].payload["status"] == "error"
+    assert failed[0].payload["content"] == "boom"
+
+
+def test_mapper_maps_usage_from_quota_meta() -> None:
+    mapper = AcpMapper("claude")
+    out = mapper.map_update(
+        _update(
+            "usage_update",
+            used=1000,
+            size=200000,
+            cost={"amount": 0.0123, "currency": "USD"},
+            _meta={
+                "quota": {
+                    "model": "claude-sonnet-4-5",
+                    "token_count": {
+                        "inputTokens": 10,
+                        "outputTokens": 20,
+                        "cachedInputTokens": 3,
+                        "cachedWriteTokens": 1,
+                    },
+                }
+            },
+        )
+    )
+    payload = out[0].payload
+    assert out[0].kind == "usage"
+    assert payload == {
+        "input_tokens": 10,
+        "output_tokens": 20,
+        "cache_read_tokens": 3,
+        "cache_write_tokens": 1,
+        "measured": True,
+        "source": "acp",
+        "cost_usd": 0.0123,
+        "model": "claude-sonnet-4-5",
+    }
+    # 只有上下文窗口、没有任何分项/花费：直接不发（前端整体替换，全 0 会把已显示的清零）
+    bare = mapper.map_update(_update("usage_update", used=10, size=100))
+    assert bare == []
+    # 有花费但没分项：照发，measured=False 明说「不知道」
+    cost_only = mapper.map_update(
+        _update("usage_update", used=10, size=100, cost={"amount": 0.5, "currency": "USD"})
+    )
+    assert cost_only[0].payload["measured"] is False
+    assert cost_only[0].payload["cost_usd"] == 0.5
+
+
+# ---------------------------------------------------------------- TurnWriter
+
+
+class _FakeClient:
+    def __init__(self) -> None:
+        self.events: list[dict] = []
+
+    async def turn_events(self, batch_id: str, events: list[dict]) -> dict:
+        self.events.extend(events)
+        return {"count": len(events)}
+
+
+async def test_turn_writer_acp_kinds_and_native_ids() -> None:
+    client = _FakeClient()
+    writer = TurnWriter(client, batch_id="b1", run_id="run-9", text_kind="text", native_ids=True)
+    await writer.start()
+    await writer.delta("你")
+    await writer.delta("好")
+    await writer.flush()
+    await writer.thinking_delta("想")
+    await writer.thinking_delta("想")
+    await writer.flush_thinking_delta()
+    await writer.tool_call({"call_id": "c1", "name": "Bash", "status": "pending"})
+    await writer.tool_result({"call_id": "c1", "status": "ok"})
+    usage = {"input_tokens": 1, "output_tokens": 2, "measured": True, "source": "acp"}
+    await writer.usage(usage)
+    await writer.usage(dict(usage))  # 同一份快照重复上报 → 只发一次
+    await writer.done("你好", stop_reason="end_turn")
+
+    kinds = [event["kind"] for event in client.events]
+    assert kinds == [
+        "reset",
+        "text",
+        "thinking",
+        "tool_call",
+        "tool_result",
+        "usage",
+        "done",
+    ]
+    ids = [event["source_event_id"] for event in client.events]
+    assert ids[0] == "run-9:reset:1"
+    assert ids[1] == "run-9:text:2"
+    assert ids[3] == "run-9:tool_call:c1"
+    assert ids[4] == "run-9:tool_result:c1:result"
+    assert client.events[2]["payload"] == {"text": "想想", "mode": "delta"}
+    assert client.events[-1]["payload"]["stop_reason"] == "end_turn"
+
+
+def test_cli_writer_keeps_delta_kind() -> None:
+    """CLI 传输的事件形状必须逐字不变（存量前端/服务端零改动）。"""
+    client = _FakeClient()
+    writer = TurnWriter(client, batch_id="b1", run_id="run-1")
+    assert writer.text_kind == "delta"
+    assert writer._send_args("delta", {"text": "x"}) == {
+        "kind": "delta",
+        "payload": {"text": "x"},
+        "source_event_id": "run-1:delta1",
+    }
+
+
+# ---------------------------------------------------------------- 端到端（假 adapter）
+
+_FAKE_ADAPTER = r'''
+import json
+import sys
+
+# 真实 adapter 都是 UTF-8（Node）；测试用 Python 进程，显式统一编码，别让代码页干扰
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+session = {}
+
+def update(payload):
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": session["id"], "update": payload}})
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"mcpCapabilities": {"http": True, "sse": True}},
+        }})
+    elif method == "session/new":
+        session["id"] = "sess-acp-1"
+        session["mcp"] = msg["params"].get("mcpServers")
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "sess-acp-1"}})
+    elif method == "session/prompt":
+        session["prompt_id"] = msg["id"]
+        update({"sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "想一想"}})
+        update({"sessionUpdate": "tool_call", "toolCallId": "call-1",
+                "title": "mcp__ashare-arena__quote_get", "kind": "other", "status": "pending",
+                "rawInput": {"code": "600000"},
+                "_meta": {"claudeCode": {"toolName": "mcp__ashare-arena__quote_get"}}})
+        send({"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission",
+              "params": {"sessionId": session["id"],
+                         "toolCall": {"toolCallId": "call-1",
+                                      "title": "mcp__ashare-arena__quote_get",
+                                      "kind": "other"},
+                         "options": [{"optionId": "opt-allow", "kind": "allow_once", "name": "允许"},
+                                     {"optionId": "opt-deny", "kind": "reject_once", "name": "拒绝"}]}})
+    elif msg.get("id") == 9001:
+        answer = json.dumps(msg.get("result"), ensure_ascii=False)
+        update({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+                "status": "completed",
+                "content": [{"type": "text", "text": answer}]})
+        update({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "你好"}})
+        update({"sessionUpdate": "usage_update", "used": 100, "size": 200000,
+                "_meta": {"quota": {"token_count": {"inputTokens": 10, "outputTokens": 20}}}})
+        # 真实 adapter（v1/acp-agent.ts turnOutcome）把本轮分项与 _meta.quota 挂在响应上
+        send({"jsonrpc": "2.0", "id": session["prompt_id"], "result": {
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 12, "outputTokens": 25,
+                      "cachedReadTokens": 3, "cachedWriteTokens": 5, "totalTokens": 45},
+            "_meta": {"quota": {"token_count": {
+                "inputTokens": 12, "outputTokens": 25, "cachedInputTokens": 3,
+                "cachedWriteTokens": 5, "totalTokens": 45},
+                "model_usage": [{"model": "sonnet", "token_count": {}}]}}}})
+'''
+
+
+async def test_run_acp_streaming_end_to_end_with_fake_adapter(tmp_path: Path) -> None:
+    script = tmp_path / "fake_acp.py"
+    script.write_text(_FAKE_ADAPTER, encoding="utf-8")
+    texts: list[str] = []
+    thinking: list[str] = []
+    tools: list[dict] = []
+    results: list[dict] = []
+    usages: list[dict] = []
+    progress: list[str] = []
+
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="看一下 600000",
+        cwd=tmp_path,
+        session_id="wake:1",
+        mcp_servers=acp.arena_mcp_servers(
+            "http://127.0.0.1:8700", api_key="k-123", session_id="wake:1"
+        ),
+        timeout=30,
+        on_text=lambda text: _append(texts, text),
+        on_thinking=lambda text: _append(thinking, text),
+        on_tool_call=lambda payload: _append(tools, payload),
+        on_tool_result=lambda payload: _append(results, payload),
+        on_usage_event=lambda payload: _append(usages, payload),
+        on_progress=lambda message: _append(progress, message),
+    )
+
+    assert result.ok, result.stderr
+    assert result.stop_reason == "end_turn"
+    assert result.session_id == "sess-acp-1"
+    assert texts == ["你好"]
+    assert thinking == ["想一想"]
+    assert tools[0]["name"] == "mcp__ashare-arena__quote_get"
+    assert results[0]["status"] == "ok"
+    # 客户端必须应答 request_permission：假 adapter 把收到的 result 原样回灌
+    assert '"optionId": "opt-allow"' in results[0]["content"]
+    assert usages[0]["measured"] is True
+    # 响应里的分项要并进本轮用量：只认 usage_update 的话这里只有 30
+    assert usages[-1]["measured"] is True
+    assert usages[-1]["model"] == "sonnet"
+    assert result.token_usage.total == 45
+    assert result.token_usage.measured is True
+    assert progress == [] or isinstance(progress[0], str)
+
+
+def test_usage_from_prompt_result_prefers_quota_token_count() -> None:
+    payload = acp.usage_from_prompt_result(
+        {
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 2},
+            "_meta": {
+                "quota": {
+                    "token_count": {
+                        "inputTokens": 12,
+                        "outputTokens": 25,
+                        "cachedInputTokens": 3,
+                        "cachedWriteTokens": 5,
+                        "totalTokens": 45,
+                    },
+                    "model_usage": [{"model": "sonnet"}],
+                }
+            },
+        }
+    )
+    assert payload is not None
+    assert payload["input_tokens"] == 12
+    assert payload["cache_read_tokens"] == 3
+    assert payload["cache_write_tokens"] == 5
+    assert payload["measured"] is True
+    assert payload["source"] == "acp"
+    assert payload["model"] == "sonnet"
+
+
+def test_usage_from_prompt_result_returns_none_without_counts() -> None:
+    assert acp.usage_from_prompt_result({"stopReason": "end_turn"}) is None
+    assert acp.usage_from_prompt_result({"usage": {}}) is None
+
+
+async def test_run_acp_streaming_missing_adapter_reports_error(tmp_path: Path) -> None:
+    result = await run_acp_streaming(
+        cli="claude",
+        command=str(tmp_path / "no-such-adapter.exe"),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+    )
+    assert result.exit_code == 127
+    assert result.error_code == "crash"
+    assert "启动失败" in result.stderr
+    assert not result.ok
+
+
+async def test_run_acp_streaming_protocol_error_when_session_new_fails(tmp_path: Path) -> None:
+    script = tmp_path / "bad_acp.py"
+    script.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    if msg.get('method') == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif msg.get('method') == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'error': {'code': -32000, 'message': 'not logged in'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="hi",
+        cwd=tmp_path,
+        timeout=10,
+    )
+    assert result.error_code == "auth"
+    assert "not logged in" in result.stderr
+
+
+async def _append(bucket: list, value) -> None:
+    bucket.append(value)

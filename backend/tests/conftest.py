@@ -35,6 +35,28 @@ ALLOW_EMPTY_DB_ENV = "ARENA_TEST_ALLOW_EMPTY_DB"
 #: 标记名：依赖真库行情数据的契约用例；空库时被 skip。
 ENV_DATA_MARKER = "env_data"
 
+@pytest.fixture(autouse=True)
+def _hermetic_acp_detection(monkeypatch):
+    """测试不摸真机：ACP adapter 探测默认「本机没装」。
+
+    listener 的默认 transport 是 `auto`（探测到 adapter 就走 ACP）。装了
+    `claude-agent-acp` 的开发机上，这会让一批单测真的去 spawn adapter——慢、卡、
+    还可能读用户的登录态。这里把探测的输入面（约定目录 + PATH 查找）钉成空，
+    需要 ACP 的用例自己 override（见 tests/test_listener.py 的 auto 用例）。
+    """
+    from app.agent.listener.acp import detect
+
+    monkeypatch.setattr(detect, "ACP_HOME_DIR", detect.Path("/nonexistent/arena-runs/acp"))
+    real_which = detect.shutil.which
+
+    def which(name: str, *args, **kwargs):
+        if name in detect.ACP_CLI_NAMES.values():
+            return None
+        return real_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(detect.shutil, "which", which)
+
+
 _EMPTY_DB_SKIP_REASON = (
     f"CI 空库（{ALLOW_EMPTY_DB_ENV}=1，securities / kline_daily 无行）："
     "真库数据契约在本机回补后跑"
