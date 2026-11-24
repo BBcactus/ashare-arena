@@ -698,3 +698,42 @@ async def test_reap_timeouts_closes_stale_runs_and_requeues() -> None:
     assert store.wakes[0].status == WakeStatus.QUEUED.value
     assert store.wakes[0].run_after == moment + timedelta(seconds=RETRY_BACKOFF_SECONDS[0])
     assert wake.id
+
+
+async def test_redelivery_closes_current_run_and_ends_the_loop() -> None:
+    """item 168 现场复盘：重投多轮，`wake.done` 只能关**当前**那条 run。
+
+    线上 `wake:529` 攒了 4 条 `timeout`、同一个 batch 回放 4 次「已中断」：认领即开
+    run，排队中的 run 没有心跳 → 判超时回队 → 再认领再开一条，而 `wake.done` 关的
+    是最早那条旧 run（幂等 200），正在跑的那条永远关不掉。修好后：历史 run 原样保留，
+    当前那条被关掉，唤醒转 done 且不再被认领。
+    """
+    store = FakeStore()
+    wake = await _queued(store)
+
+    # 第一轮：认领后长时间没轮到自己（线上排了 4 分钟），被 reaper 收成 timeout 回队
+    (_, first) = (await ClaimWakes(store).execute(now=NOW))[0]
+    reaped_at = NOW + timedelta(seconds=RUN_HARD_CAP_SECONDS + 1)
+    await ReapTimeouts(store).execute(now=reaped_at)
+    assert store.runs[first.id].state == RunState.TIMEOUT.value
+
+    # 重投第二轮（退避 5 秒后）：开了一条新 run
+    later = reaped_at + timedelta(seconds=RETRY_BACKOFF_SECONDS[0])
+    (_, second) = (await ClaimWakes(store).execute(now=later))[0]
+    assert second.id != first.id
+
+    # 这一轮真的跑完：done 必须关 second
+    fact = await CompleteWake(store).execute(
+        session_id=session_of(wake), outcome="acted", now=later
+    )
+    assert fact["idempotent"] is False
+    assert store.runs[second.id].state == RunState.OK.value
+    assert store.runs[first.id].state == RunState.TIMEOUT.value  # 历史行不动
+    assert store.wakes[0].status == WakeStatus.DONE.value
+
+    # 重复 done（网络重试/重投）走幂等；这条唤醒也不会再被认领
+    again = await CompleteWake(store).execute(
+        session_id=session_of(wake), outcome="acted", now=later
+    )
+    assert again["idempotent"] is True
+    assert await ClaimWakes(store).execute(now=later + timedelta(hours=1)) == []
