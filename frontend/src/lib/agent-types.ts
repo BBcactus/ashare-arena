@@ -148,6 +148,12 @@ export interface AgentMe {
    *  `status` 是身份状态，不是「执行端活着」——字段缺失（老后端）按离线处理。 */
   online?: boolean;
   last_seen_at?: string | null;
+  /** 本机技能包版本（listener 心跳自报）；没装/老 listener 不报时为 null。 */
+  skill_version?: string | null;
+  /** 服务端比对结果：本机 skill 落后于当前包。老后端/老 listener 不返回，按 false。 */
+  skill_outdated?: boolean;
+  /** 服务端当前技能包版本，提示「落后到哪一版」用。 */
+  latest_skill_version?: string;
 }
 
 export type ChatMessagesResult = ToolResult<ChatFact>;

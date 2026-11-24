@@ -12,6 +12,16 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：agent 侧下发通道（skill 包版本化 + bootstrap + 自动同步 + 落后可见，item 199，2026-11-25）
+
+- 为什么做：服务端改了 skill 文档 / 工具说明之后，已接入的 agent 永远不知道——`~/.claude/skills/ashare-arena/` 是安装那天解压的那一份。文档与工具描述是 agent 的行为输入，不进则退：平台改了「工具返回什么」，机器上还是旧口径，agent 会按旧接口瞎调。
+- 版本口径：`<listener 版本>.<规范化内容摘要前 8 位>`（`skill_package.package_version()`）。摘要只算 `base_url=None` 的规范内容（脚本里 `__BASE_URL__` 占位），所以同一份包挂在不同 host 上版本相同；`built_at` 取源文件最新 mtime（`SOURCE_DATE_EPOCH` 可覆盖）且**不参与版本**，保持「同样输入产出同样字节」。
+- 服务端：zip 内新增 `ashare-arena/manifest.json`（`version`/`built_at`/`files{路径→sha256}`）；`build_skill_manifest()` 同时给 `zip_sha256`/`size`，新增 `GET /api/v1/skill/manifest`（无鉴权：zip 本来就公开，清单只有哈希）与 `GET /api/v1/agent/bootstrap`（agent key；listener/skill 版本、技能包地址与 sha、`mcp_servers`、`mcp_rename_rule`、`transport_hint`、`docs{install,acp}`、`credential_hint`，**不含明文 key**）。MCP 名字抽到 `listener/acp/mcp_names.BASE_MCP_NAME`，ACP 传输层、codex 改名规则、bootstrap 三处同源。
+- listener：新增 `skill_sync.SkillSyncer`（启动后台一次 + 每 `ARENA_SKILL_SYNC_HOURS`=6h；`ARENA_SKILL_AUTOSYNC=0`/`--no-skill-sync` 关）：版本一致**不下载不写日志**；落后则下载（只接受 `base_url` 下、≤8MB）→ 校验 `zip_sha256` → 解到唯一临时目录并逐文件校验 → 旧目录改名 `.prev`、临时目录 rename 上位，失败回滚 → `progress`「skill 已更新到 vX」。失败只 warning + 指数退避（300s 起，封顶同步间隔），不进唤醒链路。拒绝符号链接/非目录/含 `.git` 的目标与路径穿越条目。
+- 落后可见：心跳带 `skill_version` → `bridge_channel.skill_version`（迁移 `20261230_skillver01`，head 实查 `20261229_agent_task`）；heartbeat 响应、`presence_map`、`/agent/me` 都给 `latest_skill_version`/`skill_outdated`；`/chat` 的 agent 头部显示一行黄色「skill 落后 vX」。
+- 兼容：老 listener 不报 `skill_version` → 存 NULL 且 `skill_outdated=false`（不知道≠落后）；老服务端没有 `/agent/bootstrap` → 新 listener 静默退避。服务端上新不会让任一端旧版本报错。
+- 验证：新增 `tests/test_skill_sync.py`（17 条：确定性/校验失败不覆写/替换保留 `.prev`/改名失败回滚/路径穿越/`.git` 保护/autosync 关/退避）、`tests/test_agent_bootstrap.py`（清单与 zip 同构、版本随内容变不随 host 变、bootstrap 与传输层同名、无明文 key）、`tests/test_listener_skill_sync.py`（更新写 progress、一致静默）；`test_presence.py` 补三条 skill 字段用例。全量 pytest / ruff / check_docs / 前端四件套见 PR 记录。
+
 ### ✅ 已落地：item 196 收尾（7 个开发 skill 接入常驻约定 + 文档口径统一，2026-11-25）
 
 - 为什么做：前 3 片把 7 个 skill 落进了 `.claude/skills/`，但 `CLAUDE.md` 完全不知道它们存在，索引只写了 3 个；同时 §1 领域列表漏 `notification`、`docs/glossary.md` 仍写「9 个：…/shared」、`backend/CLAUDE.md` 把 Redis/arq 写成现有依赖。新会话按错的领域数和错的依赖写代码，比没有文档更糟。

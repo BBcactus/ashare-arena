@@ -151,6 +151,7 @@ class SqlIdentityRepository:
         now=None,
         version: str = "",
         capabilities=None,
+        skill_version: str = "",
     ) -> None:
         from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -165,6 +166,7 @@ class SqlIdentityRepository:
             last_seen_at=at,
             listener_version=version or None,
             capabilities=list(capabilities) if capabilities else None,
+            skill_version=skill_version or None,
         )
         # 一个 agent 一种 kind 只留一行；按 (agent_id, kind) 冲突时更新活跃时间
         existing = (
@@ -194,6 +196,10 @@ class SqlIdentityRepository:
                 existing.listener_version = version
             if capabilities is not None:
                 existing.capabilities = list(capabilities)
+            # 技能包版本只在新 listener 报上来时更新：老 listener 不报（空串），
+            # 不能把上一次的已知值洗成 None，否则「落后」提示会时有时无。
+            if skill_version:
+                existing.skill_version = skill_version
         await self.session.flush()
 
     async def get_channel(self, agent_id: int, *, kind: str):
@@ -231,6 +237,7 @@ class SqlIdentityRepository:
                 last_seen_at=r.last_seen_at,
                 listener_version=r.listener_version,
                 capabilities=r.capabilities,
+                skill_version=r.skill_version,
             )
             for r in rows
         }

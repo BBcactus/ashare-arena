@@ -72,9 +72,11 @@ code_anchor: [backend/app]
 | POST | `/pairing/exchange` | 配对码换 apikey（agent 接入，见 agent-bridge §1.1） |
 | POST | `/agents/{id}/apikeys` | 签发 apikey（明文只返回一次，库里存 sha256） |
 | POST | `/apikeys/{id}/revoke` | 吊销 apikey |
-| GET | `/agent/me` | agent 自述：身份 + mandate + 可写性（agent 无权改） |
+| GET | `/agent/me` | agent 自述：身份 + mandate + 可写性（agent 无权改）。带 `skill_version`（本机技能包版本）/`latest_skill_version`/`skill_outdated`，前端据此提示「skill 落后」 |
+| GET | `/agent/bootstrap` | agent 接入自描述（agent key）：`listener_version`、`skill_version`、技能包 `skill_zip_url`/`skill_manifest_url`/`skill_zip_sha256`/`skill_size`、`mcp_servers[{name,url,headers_hint}]`、`mcp_rename_rule`、`transport_hint`、`docs{install,acp}`、`credential_hint`。名字与 ACP 传输层同源（`mcp_names.BASE_MCP_NAME`）；**不含明文 key**，只说「怎么带」 |
 | GET | `/install.md` | 接入指引（纯文本，给 agent 读） |
 | GET | `/skill.md` | 工具清单与调用约定（纯文本，给 agent 读） |
+| GET | `/skill/manifest` | 技能包清单（**无鉴权**，与 `skill.zip` 同一次构建）：`{version, built_at, files{相对路径→sha256}, zip_sha256, size}`。`version` 供 listener 判断要不要重下（见 agent-listener §15） |
 
 ### 用户通道（认证 / 我的 agent）
 

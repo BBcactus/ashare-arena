@@ -24,16 +24,33 @@ class FakeRepo:
         self.commits = 0
         self.version: str = ""
         self.capabilities: list[str] | None = None
+        self.skill_version: str = ""
 
-    async def touch_channel(self, agent_id, *, kind, endpoint="", now=None, version="", capabilities=None):
+    async def touch_channel(
+        self,
+        agent_id,
+        *,
+        kind,
+        endpoint="",
+        now=None,
+        version="",
+        capabilities=None,
+        skill_version="",
+    ):
         self.seen[agent_id] = now
         self.version = version
         self.capabilities = capabilities
+        self.skill_version = skill_version
 
     async def list_channels(self, agent_ids, *, kind):
         # 真实仓储返回通道行（有 last_seen_at / listener_version / capabilities 属性）
         return {
-            a: SimpleNamespace(last_seen_at=self.seen[a], listener_version=self.version, capabilities=self.capabilities)
+            a: SimpleNamespace(
+                last_seen_at=self.seen[a],
+                listener_version=self.version,
+                capabilities=self.capabilities,
+                skill_version=self.skill_version or None,
+            )
             for a in agent_ids
             if a in self.seen
         }
@@ -108,6 +125,40 @@ async def test_listener_capability_gap_reports_missing_token_usage() -> None:
 async def test_listener_capability_gap_ignores_agent_without_channel() -> None:
     """老 listener 不心跳：没有通道行就没有版本可比，不该刷一条假告警。"""
     assert await listener_capability_gap(FakeRepo(), agent_id=9) is None
+
+
+# ------------------------------------------------ 技能包版本：落后可见（item 199）
+
+
+async def test_heartbeat_reports_skill_version_and_outdated() -> None:
+    from app.identity.application.skill_package import current_skill_version
+
+    repo = FakeRepo()
+    payload = await heartbeat(repo, agent_id=3, skill_version="0.6.0.deadbeef")
+    assert repo.skill_version == "0.6.0.deadbeef"
+    assert payload["latest_skill_version"] == current_skill_version()
+    assert payload["skill_outdated"] is True
+
+
+async def test_heartbeat_without_skill_version_is_unknown_not_outdated() -> None:
+    """老 listener 不报 skill 版本：按「不知道」处理，别把不知道判成落后。"""
+    repo = FakeRepo()
+    payload = await heartbeat(repo, agent_id=3)
+    assert payload["skill_outdated"] is False
+    mapping = await presence_map(repo, [3])
+    assert mapping[3]["skill_version"] is None
+    assert mapping[3]["skill_outdated"] is False
+
+
+async def test_presence_map_marks_skill_up_to_date() -> None:
+    from app.identity.application.skill_package import current_skill_version
+
+    repo = FakeRepo()
+    await heartbeat(repo, agent_id=3, skill_version=current_skill_version())
+    mapping = await presence_map(repo, [3])
+    assert mapping[3]["skill_version"] == current_skill_version()
+    assert mapping[3]["skill_outdated"] is False
+    assert mapping[3]["latest_skill_version"] == current_skill_version()
 
 
 def test_note_claim_listener_reports_dual_runners() -> None:

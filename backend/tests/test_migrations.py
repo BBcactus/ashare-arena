@@ -109,7 +109,13 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261229_agent_task"], heads
+    assert heads == ["20261230_skillver01"], heads
+
+
+def test_channel_skill_version_sits_on_agent_task() -> None:
+    """item 199：bridge_channel 加 skill_version，挂在当前链尾（只加列，不改历史迁移）。"""
+    revisions, _ = _chain()
+    assert revisions["20261230_skillver01"] == "20261229_agent_task"
 
 
 def test_playbook_owner_sits_on_role_owner() -> None:

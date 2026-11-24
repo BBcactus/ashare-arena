@@ -21,6 +21,7 @@ from pathlib import Path
 
 from app.agent.listener.daemon import Listener, ListenerConfig
 from app.agent.listener.runner import PRESETS
+from app.agent.listener.skill_sync import DEFAULT_INTERVAL_HOURS
 from app.shared.kernel.agent_naming import env_var_name
 
 
@@ -29,6 +30,31 @@ def _auto_update_enabled(args: argparse.Namespace) -> bool:
     if getattr(args, "no_auto_update", False):
         return False
     return os.environ.get("ARENA_NO_AUTO_UPDATE", "").strip().lower() not in ("1", "true", "yes")
+
+
+def _skill_sync_settings(args: argparse.Namespace) -> tuple[bool, float, Path]:
+    """技能包同步三件套：开关 / 间隔小时 / 技能目录根。
+
+    环境变量与参数都是「说关就关」，且**不改默认行为**：默认 6 小时、目录
+    `~/.claude/skills`（与 Claude Code 的 skill 加载路径一致）。`ARENA_SKILL_DIR` 让
+    非 claude 客户端（或测试）指向别处，免得动到真机安装。
+    """
+    enabled = not getattr(args, "no_skill_sync", False)
+    if os.environ.get("ARENA_SKILL_AUTOSYNC", "").strip().lower() in ("0", "false", "no", "off"):
+        enabled = False
+    hours = float(getattr(args, "skill_sync_hours", 0.0) or 0.0)
+    if hours <= 0:
+        try:
+            hours = float(os.environ.get("ARENA_SKILL_SYNC_HOURS") or DEFAULT_INTERVAL_HOURS)
+        except ValueError:
+            hours = DEFAULT_INTERVAL_HOURS
+    if hours <= 0:
+        hours = DEFAULT_INTERVAL_HOURS
+    raw_dir = str(getattr(args, "skills_dir", "") or "").strip() or os.environ.get(
+        "ARENA_SKILL_DIR", ""
+    ).strip()
+    root = Path(raw_dir).expanduser() if raw_dir else Path.home() / ".claude" / "skills"
+    return enabled, hours, root
 
 
 def parse_args(argv: list[str] | None = None) -> ListenerConfig:
@@ -111,11 +137,28 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
         action="store_true",
         help="关掉自动更新（默认空闲时会自己换成服务端最新版并退出等重启）",
     )
+    parser.add_argument(
+        "--no-skill-sync",
+        action="store_true",
+        help="关掉技能包自动同步（ARENA_SKILL_AUTOSYNC=0 同效）",
+    )
+    parser.add_argument(
+        "--skill-sync-hours",
+        type=float,
+        default=0.0,
+        help=f"技能包比对间隔小时（默认 {DEFAULT_INTERVAL_HOURS:g}，取 ARENA_SKILL_SYNC_HOURS）",
+    )
+    parser.add_argument(
+        "--skills-dir",
+        default="",
+        help="客户端技能目录根（默认 ~/.claude/skills，取 ARENA_SKILL_DIR）",
+    )
     args = parser.parse_args(argv)
 
     keys = _resolve_keys(args)
+    skill_sync, skill_hours, skills_dir = _skill_sync_settings(args)
     if len(keys) > 1:
-        return _multi_configs(args, keys)
+        return _multi_configs(args, keys, skill_sync=skill_sync, skill_hours=skill_hours, skills_dir=skills_dir)
     return ListenerConfig(
         base_url=args.base_url,
         api_key=keys[0],
@@ -131,6 +174,9 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
         auto_update=_auto_update_enabled(args),
         transport=args.transport,
         acp_command=args.acp_command,
+        skill_sync=skill_sync,
+        skill_sync_hours=skill_hours,
+        skills_dir=skills_dir,
     )
 
 
@@ -164,7 +210,14 @@ def _resolve_keys(args: argparse.Namespace) -> list[str]:
     return [""]
 
 
-def _multi_configs(args: argparse.Namespace, keys: list[str]) -> list[ListenerConfig]:
+def _multi_configs(
+    args: argparse.Namespace,
+    keys: list[str],
+    *,
+    skill_sync: bool,
+    skill_hours: float,
+    skills_dir: Path,
+) -> list[ListenerConfig]:
     """一个进程服务多个 agent：每个 apikey 一份配置，各自独立工作目录与单实例锁。"""
     base = Path(args.workdir).expanduser()
     return [
@@ -183,6 +236,10 @@ def _multi_configs(args: argparse.Namespace, keys: list[str]) -> list[ListenerCo
             auto_update=_auto_update_enabled(args),
             transport=getattr(args, "transport", ""),
             acp_command=getattr(args, "acp_command", ""),
+            # 多 agent 共享同一份技能目录：文件内容一样，先到先换、后到看到版本一致就跳过。
+            skill_sync=skill_sync,
+            skill_sync_hours=skill_hours,
+            skills_dir=skills_dir,
         )
         for i, key in enumerate(keys)
     ]

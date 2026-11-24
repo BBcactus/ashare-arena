@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from app.agent.listener.acp.mcp_names import RENAME_SUFFIX
 from app.agent.listener.usage import CLI_CODEX
 
 logger = logging.getLogger(__name__)
@@ -32,8 +33,15 @@ logger = logging.getLogger(__name__)
 #: codex 配置里 MCP 声明的表名（`[mcp_servers.<name>]` / `mcp_servers = { ... }`）
 MCP_TABLE = "mcp_servers"
 
-#: 撞名时给我们的 server 加的后缀：既区分来源，又提示这是「本 agent 的凭据」
-RENAME_SUFFIX = "-agent"
+#: 撞名时给我们的 server 加的后缀（真源在 `mcp_names.py`，这里保留旧导入名）
+__all__ = [
+    "MAX_NOTICE_CHARS",
+    "MCP_TABLE",
+    "RENAME_SUFFIX",
+    "avoid_mcp_name_conflict",
+    "codex_config_path",
+    "codex_mcp_server_names",
+]
 
 #: 单条 progress 文案上限：进度只看一行，太长会被 TurnWriter 截断丢失后缀
 MAX_NOTICE_CHARS = 300

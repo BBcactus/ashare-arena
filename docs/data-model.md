@@ -791,7 +791,12 @@ agent_id        bigint
 kind            text        -- webhook/sse/poll
 endpoint        text
 status          text        -- connected 已连接 / disconnected 未连接
+listener_version text       -- 心跳自报的 listener 版本（判「运行包落后」）
+skill_version   text        -- 心跳自报的技能包版本（判「skill 落后」，见 agent-listener §15）
+capabilities    jsonb       -- 心跳自报的能力位（缺能力 → 静默降级可观测）
+last_seen_at    timestamptz
 ```
+后三项都是「知道才写」：老 listener 不报就留空，服务端按「不知道」处理，不当成落后。
 
 ### pairing_code（一次性配对码）
 ```

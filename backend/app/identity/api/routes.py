@@ -28,8 +28,13 @@ from app.identity.application.agents import (
     IssuePairingCode,
     RevokeApiKey,
 )
+from app.identity.application.bootstrap import build_bootstrap
 from app.identity.application.presence import presence_map
-from app.identity.application.skill_package import build_skill_zip, render_skill_body
+from app.identity.application.skill_package import (
+    build_skill_manifest,
+    build_skill_zip,
+    render_skill_body,
+)
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
@@ -397,9 +402,27 @@ async def me(identity: AgentIdentityDep):
             # ---- 执行端在线状态（与 `/my/agents` 同口径：bridge_channel 心跳，TTL 90s）
             "online": bool(presence["online"]),
             "last_seen_at": presence["last_seen_at"],
+            # ---- 本机技能包（item 199）：listener 心跳自报，服务端比对后给小字提示用
+            "skill_version": presence["skill_version"],
+            "skill_outdated": bool(presence["skill_outdated"]),
+            "latest_skill_version": presence["latest_skill_version"],
             "dev_mode": not settings.api_auth_required,
         }
     )
+
+
+@router.get("/agent/bootstrap")
+async def agent_bootstrap(request: Request, identity: AgentIdentityDep):
+    """agent 启动自检包：该跑哪一版 listener / 技能包、MCP 挂哪、文档在哪。
+
+    **只说事实、不发凭据**：`mcp_servers` 里的 header 是占位说明，真 key 由 listener
+    从本机凭据读（`docs/security.md`）。agent key 鉴权只为「查自己的 agent」，不传 id。
+    返回体保持加字段兼容：旧 listener 不认这个接口时 404，按「服务端太老」静默跳过。
+    """
+    payload = build_bootstrap(_base_url(request))
+    payload["agent_id"] = identity.agent.id
+    payload["agent_name"] = identity.agent.name
+    return api_ok(payload)
 
 
 # ---------------------------------------------------------------- 接入文档
@@ -458,6 +481,17 @@ async def skill_zip(request: Request) -> Response:
             "content-disposition": 'attachment; filename="ashare-arena-skill.zip"',
         },
     )
+
+
+@router.get("/skill/manifest", include_in_schema=False)
+async def skill_manifest(request: Request) -> dict:
+    """技能包清单：`{version, built_at, files:{路径:sha256}, zip_sha256, size}`。
+
+    **无鉴权**：包本身（`/skill.zip`）就是公开安装物，清单里只有哈希与版本，没有任何
+    凭据；给它加 key 反而挡住「还没配对就想先看看版本」的场景。listener 下载 zip 后拿
+    `zip_sha256` 校验字节、拿 `files` 逐文件校验解压结果。
+    """
+    return build_skill_manifest(_base_url(request))
 
 
 OwnerKeyDep = Annotated[str, Depends(require_owner)]
