@@ -32,7 +32,9 @@ code_anchor: [docs, scripts/check_docs.py]
 | 写前端页面 | `frontend/CLAUDE.md` | **[standards/](standards/README.md)（先读，参数/单位/时间/组件/标签全在这里）** → [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
 | 改接口参数 / 字段 / 单位 | **[standards/api-contract](standards/api-contract.md)** | [api-reference](api-reference.md) → [data-model](data-model.md) → [consistency-audit-2026-11-23](consistency-audit-2026-11-23.md)（台账） |
 | 排障 / 查审计 | [observability](observability.md) | [event-catalog](event-catalog.md) → [security](security.md) → [deployment](deployment.md) |
-| 在本地/新机器上跑起来 | [deploy-local](deploy-local.md) | [data-bootstrap](data-bootstrap.md)（初始化数据顺序）→ [collection-schedule](collection-schedule.md) |
+| 在本地/新机器上跑起来 | [deploy-local](deploy-local.md) | [data-bootstrap](data-bootstrap.md)（初始化数据顺序）→ [collection-schedule](collection-schedule.md) → `.claude/skills/arena-onboard/SKILL.md`（体检与判据） |
+| 不确定该跑什么门禁 / CI 红了 | `.claude/skills/arena-verify/SKILL.md` | [testing](testing.md) → `.github/workflows/ci.yml`（真实命令） |
+| 开分支 / 写 commit / 开 PR / 处理 worktree | `.claude/skills/arena-git/SKILL.md` | `CONTRIBUTING.md`（分支 / commit / 合并 / PR 四节） |
 | 定新术语 / 新领域 | [glossary](glossary.md) | [architecture](architecture.md) → [config-and-decoupling](config-and-decoupling.md) |
 | 看接下来做什么 | [roadmap](roadmap.md) | [next-slices](next-slices.md) → [changelog](changelog.md)（已完成） |
 
@@ -42,7 +44,7 @@ code_anchor: [docs, scripts/check_docs.py]
 
 | 文档 | 内容 |
 |---|---|
-| [architecture](architecture.md) | 9 领域 × 四层 / 事件中枢 / 依赖方向 |
+| [architecture](architecture.md) | 9 业务领域 + shared + core × 四层 / 事件中枢 / 依赖方向 |
 | [glossary](glossary.md) | 术语唯一事实来源，禁止别名 |
 | [time-semantics](time-semantics.md) | 双时间戳 / 三对齐 / 交易日历 |
 | [config-and-decoupling](config-and-decoupling.md) | 高内聚低耦合 / 配置四分类 |
