@@ -23,6 +23,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 要做的事 | 先读 | 再读 |
 |---|---|---|
 | 改撮合 / 交易账务 | [trading-engine](trading-engine.md) | [trading-rules-reference](trading-rules-reference.md) → [account-ledger](account-ledger.md) → [risk-control](risk-control.md) → [data-model](data-model.md) 交易节 → [testing](testing.md) |
+| 写策略 / 做历史回测 | [backtest-baseline](backtest-baseline.md) | [backtest-engine](backtest-engine.md) → [testing](testing.md) §四 → [time-semantics](time-semantics.md) |
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
 | 做选股 / 形态筛选 | [pattern-screening](pattern-screening.md) | [glossary](glossary.md) → [data-model](data-model.md) kline 节 → [testing](testing.md) |
 | 改 token 计量 / 预算闸 | [cost-budget](cost-budget.md) | [agent-listener](agent-listener.md) 计量与单 run 闸 → [event-catalog](event-catalog.md) 的 `budget.*` → [data-model](data-model.md) run_record |
@@ -71,6 +72,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [account-ledger](account-ledger.md) | 资金三态 / 四表 / T+1 / 对账不变量 |
 | [risk-control](risk-control.md) | 三层 / mandate / 熔断 / 初始配额（限额与四闸门不建设） |
 | [backtest-engine](backtest-engine.md) | 同链路重放 / 防未来函数 |
+| [backtest-baseline](backtest-baseline.md) | 市场快照回放 / 策略接口 / MA20+放量基线实测 / 已知偏差 |
 
 ### Agent 与桥接
 
