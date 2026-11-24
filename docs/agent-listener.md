@@ -757,6 +757,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 | 安装脚本说「已连上 vX」，但那个版本号是上一次的 | 在线状态有 90 秒 TTL，`Wait-Online` 只看 `online` 就读到了旧实例的心跳 | `Wait-Online` 增加 `$Expect`，要求 `listener_version` 与服务端发布版本一致 |
 | 重装报「已连上」，实际一个新实例都没起 | 同版本重装时旧心跳同时满足 `online` 与 `$Expect`；旧进程占锁让新进程以退出码 2 静默退出 | 装完另看本机进程与日志启动时间；根治要 `last_seen_at >= 安装开始` 或 `boot_id`（见 `docs/audit-2026-11-24-rebind.md` §A1） |
 | 计划任务里日志全是乱码 | 无控制台时 Windows 按 ANSI 代码页编码 stdout | `run.cmd` 里 `chcp 65001` + `PYTHONUTF8/PYTHONIOENCODING`，bootstrap 里再 `reconfigure(encoding="utf-8")` |
+| 中文 Windows 跑 `python -m app.agent.listener.installer check` 直接 traceback 退出 | 体检输出用 `✓`/`✗`，控制台代码页 936（GBK）没有这两个字符，`UnicodeEncodeError` 冒到 CLI；用户侧 agent 把「崩了」读成「装失败」并错误降级 cli | `console_output.py`：入口按流探测编码，能安全切 UTF-8 就 `reconfigure`（Windows 真控制台先 `SetConsoleOutputCP(65001)`，切不成回滚代码页），否则符号退化成 `[OK]`/`[!!]` 且 `errors="replace"`；所有输出经 `emit()` 兜底，任何路径都不抛编码异常 |
 | 同机两个 agent 接同一客户端，后装的把先装的顶掉 | MCP server 名都叫 `ashare-arena`，`claude mcp add` 同名即覆盖；安装脚本又都 `setx ARENA_API_KEY` 写同一个用户变量 | server 名 `arena-agent-<id>`、env 名 `ARENA_API_KEY_AGENT_<id>`、key 落 `<workdir>/api-key`；配置追加合并且装前校验 key 归属 |
 
 ### 15.2 验收脚本（本机端到端）
