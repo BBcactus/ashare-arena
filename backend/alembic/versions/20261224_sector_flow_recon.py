@@ -33,9 +33,15 @@ branch_labels = None
 depends_on = None
 
 
+def _offline() -> bool:
+    """`alembic upgrade --sql` 没有可反省的连接（MockConnection），只能按规范前态直出语句。"""
+    return bool(op.get_context().as_sql)
+
+
 def upgrade() -> None:
-    # 迁移可能被重复执行（本地开发常跑两次），已存在就跳过，与其它 revision 的 inspect 守卫一致
-    if inspect(op.get_bind()).has_table("sector_flow_recon"):
+    # 迁移可能被重复执行（本地开发常跑两次），已存在就跳过，与其它 revision 的 inspect 守卫一致；
+    # 离线 SQL 没有可反省的连接，直接生成建表语句（幂等判断只在连库执行时做）。
+    if not _offline() and inspect(op.get_bind()).has_table("sector_flow_recon"):
         return
     op.create_table(
         "sector_flow_recon",
