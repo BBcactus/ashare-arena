@@ -2180,3 +2180,12 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 门禁（本 worktree，末行原文）：`npm run build` → `✓ built in 9.59s`；`npm test` → `tests 63 / pass 63 / fail 0`（基线 60 + 3 条新增）；`npm run lint` → `时间出口 lint：0 处违规` + `UI 标准 lint：46 个图标按钮 / 0 处违规`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。后端未改，未跑 pytest（本 worktree 无 `backend/.venv`）。
 - 剩余风险：①本片只跑了构建与纯函数用例，没起 8700 真库在浏览器手点五类页面（任务要求不重启 8700）；②「用户级持仓/订单/成交只读接口」仍缺，账户未绑定 agent 时这三张表按设计查不了；③`MePage` 的「预设」计数仍按 `source === "preset"`，若后端将来给预设换 source 值要同步。
 
+
+### ✅ 已落地：修 `SqlContestRepository.get_entry_by_id` 引用不存在的 `self._entry`（item 180，2026-11-24）
+
+- 为什么做：item 173 盘点时发现既有 bug——`get_entry_by_id` 写成 `self._entry(row)`，而 `_entry` 是模块级函数、类上并无该属性，走到就 `AttributeError`。同类 `get_entry` / `list_entries` 一直用模块级 `_entry`，这里是笔误。
+- **调用方盘点（2 条，都是活代码）**：`ApproveEntry.execute`（`application/contests.py:635`）与 `RejectEntry.execute`（`:710`）；两者唯一上层入口是后台报名审批 `POST /api/v1/admin/contests/{contest_id}/entries/{entry_id}/approve` / `.../reject`（`api/admin_routes.py:254` / `:278`）。路由层只多包一层 `audit_record`，没有其它分支或早退能绕过这两次 `get_entry_by_id` 调用。结论：**不是死代码**，后台点「拒绝/通过待审批报名」必崩。
+- 修法：`self._entry(row)` → `_entry(row)`（`infrastructure/sql_repository.py:207`），与同文件 `get_entry` / `list_entries` 的写法一致；不新增依赖、不改端口签名、不动 160/173 行为。
+- 为什么没被测试挡住：`tests/test_competition.py` 的 `FakeContestRepo` 自带 `get_entry_by_id` 实现，审批用例全部走 Fake，SQL 实现这一行从未执行过。新增 `tests/test_contest_entry_by_id_db.py` 2 条真库用例：直接按 id 取（含不存在 id 返回 `None`），以及 `RejectEntry` + 真仓储走完整链路（取数 → 置 `rejected` → 发 `contest.entry_rejected` → 落库）；临时回退该行验证过两条用例会以 `AttributeError: 'SqlContestRepository' object has no attribute '_entry'` 失败。未走 HTTP 的原因是后台路由要管理员会话 Cookie + CSRF，而路由与用例之间只差审计写库，覆盖用例层即覆盖该行。
+- 门禁（本 worktree，末行原文）：`pytest -q` → **2416 passed, 1 skipped**（基线 2414 + 本片 2 条）；`ruff check app tests` → `All checks passed!`；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`。无迁移、无前端改动、未重启 8700。
+- 剩余风险：后台审批仍没有 HTTP 级用例（管理员会话/CSRF 装配成本高），路由到用例的胶水代码（审计记录字段）不在本片覆盖范围。
