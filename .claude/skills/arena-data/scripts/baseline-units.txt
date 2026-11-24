@@ -1,0 +1,9 @@
+# arena-data check-units 的已知存量白名单（baseline）
+#
+# 本片不改业务代码，clean develop 上的已知单位问题先白名单化；
+# 脚本只对「新增」退出 1。清掉一条就在 PR 里说明，别静默删。
+#
+# 白名单之外还有 scripts/points.txt：静态查不出的点位，人工维护。
+# 格式：<路径>::<函数作用域>::<单行化源码片段>#<同片段序号>（不含行号）
+# 重新生成：python .claude/skills/arena-data/scripts/check-units.py --write-baseline
+backend/app/marketdata/infrastructure/sina.py::SinaSectorAdapter.parse_sector_flow::"leader_change_pct": str(_dec(parts[9])) if len(parts) > 9 and _dec(parts[9]) is not None else None,#1
