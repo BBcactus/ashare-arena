@@ -6,9 +6,17 @@ number 声明——单测 payload 字典发现不了，必须看最终 JSON。
 
 DB 不可用时 `pytest.skip`（CI 无库也能跑其余单测）；本机有库时必须真跑，
 见 `docs/standards/api-contract.md` §4。
+
+**CI 空库**：CI 的 `postgres` 服务 `alembic upgrade head` 后一行行情数据都没有，
+但「连得上库」不等于「有数据」——上面那段只挡连不上。一批契约用例断言的是
+「真库里有某几个交易日的行情」，空库下必然红，而它们又不是代码 bug。
+用 `ARENA_TEST_ALLOW_EMPTY_DB=1`（只在 CI 里设）打开「允许空库」开关：探测到
+`securities` / `kline_daily` 一行都没有时，把标了 `@pytest.mark.env_data` 的用例
+skip 掉。本机不设该变量 → 行为不变（缺数据就是失败，不许悄悄跳过）。
 """
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator
 
 import pytest
@@ -19,8 +27,65 @@ from sqlalchemy import text
 # 整个测试会话共用一个事件循环 + 一份容器：`app.shared.infra.db` 的全局 async
 # engine 把连接池绑在创建它的事件循环上，换 loop 会报 "Event loop is closed" /
 # "attached to a different loop"。用 session 级循环，多个模块的用例才能共用真库。
-# 使用本夹具的用例需标 `@pytest.mark.asyncio(loop_scope="session")`。
+# 使用本夹具需标 `@pytest.mark.asyncio(loop_scope="session")`。
 LOOP_SCOPE = "session"
+
+#: 环境变量名：值 `1` 表示「允许空库」（只在 CI 设，本机默认不设）。
+ALLOW_EMPTY_DB_ENV = "ARENA_TEST_ALLOW_EMPTY_DB"
+#: 标记名：依赖真库行情数据的契约用例；空库时被 skip。
+ENV_DATA_MARKER = "env_data"
+
+_EMPTY_DB_SKIP_REASON = (
+    f"CI 空库（{ALLOW_EMPTY_DB_ENV}=1，securities / kline_daily 无行）："
+    "真库数据契约在本机回补后跑"
+)
+
+
+def _db_is_empty() -> bool | None:
+    """探测真库有没有行情数据。
+
+    返回 `True` = 连上了但一行没有；`False` = 有数据；`None` = 探不到
+    （连不上 / 表不存在）。只有明确 `True` 才 skip——探不到时保持旧行为
+    （真正缺库由 `api_client` 夹具的 skip 兜底），不把「探测失败」当「空库」。
+    """
+    import asyncio
+
+    async def _probe() -> int:
+        import asyncpg
+
+        from app.core.config import settings
+
+        dsn = settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
+        conn = await asyncpg.connect(dsn)
+        try:
+            return int(
+                await conn.fetchval(
+                    "select (select count(*) from securities)"
+                    " + (select count(*) from kline_daily)"
+                )
+                or 0
+            )
+        finally:
+            await conn.close()
+
+    try:
+        return asyncio.run(_probe()) == 0
+    except Exception:  # noqa: BLE001 - 探测失败不是「空库」，交回旧行为
+        return None
+
+
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    """CI 空库时，只 skip 标了 `env_data` 的用例（不无差别 skip 所有 api_client 用例）。"""
+    if os.environ.get(ALLOW_EMPTY_DB_ENV) != "1":
+        return
+    if _db_is_empty() is not True:
+        return
+    skip = pytest.mark.skip(reason=_EMPTY_DB_SKIP_REASON)
+    for item in items:
+        if item.get_closest_marker(ENV_DATA_MARKER) is not None:
+            item.add_marker(skip)
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope=LOOP_SCOPE)

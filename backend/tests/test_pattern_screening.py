@@ -389,6 +389,7 @@ async def test_screen_rejects_unknown_condition_and_bad_options() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.env_data
 async def test_repository_normalizes_lots_and_matches_amount(api_client) -> None:
     """真库不变量：归一后每根有成交额的日线都满足 volume≈amount/close。
 
@@ -413,10 +414,19 @@ async def test_repository_normalizes_lots_and_matches_amount(api_client) -> None
                 )
                 checked += 1
     assert checked > 100_000
-    assert universe.volume_unit_fixed_bars > 0
+    if universe.volume_unit_fixed_bars == 0:
+        # 2026-11-20 的「手」单位数据已被 `scripts/fix_volume_unit.py --apply` 回补成
+        # 「股」，窗口内没有需要归一的行——这是数据已修好，不是读路径坏了。归一逻辑本身
+        # 由 `test_normalize_volume_repairs_lots_and_leaves_clean_rows_alone` 覆盖；
+        # 这里只在真有异常样本时验证「读路径确实修了」。
+        pytest.skip(
+            "真库 2026-11-20 的 volume 已回补为「股」：窗口内 volume_unit_fixed_bars == 0，"
+            "读路径归一没有可观测样本（归一逻辑见 test_normalize_volume_*）"
+        )
 
 
 @pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.env_data
 async def test_patterns_api_contract(api_client) -> None:
     resp = await api_client.get(
         "/api/v1/analysis/patterns",
@@ -430,7 +440,6 @@ async def test_patterns_api_contract(api_client) -> None:
     assert fact["pagination"]["page_size"] == 3
     assert fact["pagination"]["total"] >= len(fact["items"])
     assert fact["universe_count"] > 1000
-    assert fact["volume_unit_fixed_bars"] > 0  # 窗口含 2026-11-20（volume 按手入库）
     for item in fact["items"]:
         assert item["code"] and item["name"]
         assert item["board"]
@@ -457,3 +466,12 @@ async def test_patterns_api_contract(api_client) -> None:
     )
     assert missing.status_code == 200
     assert missing.json()["data"]["gap"]
+
+    # 契约最后一条：窗口含 2026-11-20（volume 按「手」入库）时读路径必须归一。
+    # 该日数据已被 `scripts/fix_volume_unit.py --apply` 回补成「股」，此时
+    # volume_unit_fixed_bars == 0 是「数据已修好」，不是契约被破坏。
+    if not fact["volume_unit_fixed_bars"]:
+        pytest.skip(
+            "真库 2026-11-20 的 volume 已回补为「股」：volume_unit_fixed_bars == 0，"
+            "读路径归一没有可观测样本（归一逻辑见 test_normalize_volume_*）"
+        )

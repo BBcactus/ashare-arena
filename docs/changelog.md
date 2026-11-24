@@ -12,6 +12,16 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：修 develop 的 backend pytest（CI 空库 + 两处真实缺陷，2026-11-24）
+
+- 为什么做：`ci` workflow 的 backend job 在 develop 上红（run 45381583744：`30 failed, 2518 passed, 8 skipped`），前端与 docs workflow 绿。30 条里只有 2 条是代码 bug，其余是「用例断言真库里有某几个交易日的行情」——CI 的 postgres service 只跑 `alembic upgrade head`，一行数据都没有，而 `api_client` 夹具只在**连不上库**时 skip，所以连得上但空库时照跑全红。
+- 根因 A（环境依赖）的修法：新增 `@pytest.mark.env_data` 标记（注册在 `backend/pyproject.toml` 的 `[tool.pytest.ini_options].markers`），只打在 CI 里失败的那批用例上；`backend/tests/conftest.py` 的 `pytest_collection_modifyitems` 在 `ARENA_TEST_ALLOW_EMPTY_DB=1` 且探测到 `securities`/`kline_daily` 无行时统一 skip 带该标记的用例（原因写明「CI 空库，真库数据契约在本机回补后跑」）。该变量只在 `.github/workflows/ci.yml` 的 backend job 设，本机不设 → 缺数据就是失败，行为不变。**探测失败（连不上/表不存在）不当空库**，交回 `api_client` 夹具的 skip；不无差别 skip 所有 api_client 用例——`test_argument_guard` 这类不依赖数据的必须继续在 CI 跑。约定写进 `docs/testing.md` §六。
+- 根因 B-1（真实缺陷）：`marketdata/application/emotion.py` 第 60 行 `ToolResult.missing("…", as_of=moment, gap=["zt.empty"])`——`ToolResult.missing` 的第一个位置参数**就叫** `gap`，再传关键字直接 `TypeError: got multiple values for argument 'gap'`。消费方核查：`frontend/src/lib/types.ts` 声明 `gap: string | null`，`emotion-summary.tsx` 在 `!fact` 时渲染「情绪数据暂不可用：{gap ?? "上游未返回"}」——即 gap 是**面向用户的中文消息**，不是错误码。故保留中文说明、删掉 `gap=` 关键字（不是改成 `"zt.empty"`，否则用户会看到「情绪数据暂不可用：zt.empty」），同时满足「gap 不能是 list」的类型契约。
+- 根因 B-2（真实缺陷）：`tests/test_dev_runner.py` 两处 `creationflags=subprocess.CREATE_NEW_PROCESS_GROUP` 在 Linux CI 直接 `AttributeError`（该常量只有 Windows 有）。改成模块级 `_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)`（与 `backend/run.py` 的 `_NEW_GROUP` 同一写法），依赖 CTRL_BREAK 语义的用例原本就有 `@windows_only`，`test_stop_worker_on_exited_process_is_noop` 在 POSIX 上现在也能真跑。
+- 顺带（本地数据漂移暴露的两条写死条数）：`test_lhb_dates_total_is_history_not_page` 与 `test_small_lists_clamp_out_of_range_page` 把龙虎榜日期总数写死成 `1239`/`39`，真库涨到 1240 就误报；改成按 `pagination.total` 推导（与 `test_limit_up_dates_marks_complete_not_truncated` 的「条数不写死」同口径），断的仍是「total 覆盖全量 / 默认页只截 200 条」。
+- 另：`test_pattern_screening` 两条真库用例原断言 `volume_unit_fixed_bars > 0`——`2026-11-20` 的「手」单位数据已被 `scripts/fix_volume_unit.py --apply` 回补成「股」，窗口内没有需要归一的样本，本地因此红。改成「无异常样本时 skip 并说明」，归一逻辑本身由 `test_normalize_volume_repairs_lots_and_leaves_clean_rows_alone` 覆盖。
+- 验证：本机真库 `pytest tests -q` → **2553 passed, 3 skipped**；空库模式（临时库 + `alembic upgrade head` + `ARENA_TEST_ALLOW_EMPTY_DB=1`）→ **2523 passed, 33 skipped, 0 failed**（30 条 env_data + 2 条 news 自跳 + 1 条 Windows-only）；`ruff check app tests` → All checks passed；`scripts/check_docs.py` → 0 error 0 warning；`alembic heads` → 单头 `20261227_role_kind`（本片不加迁移）。
+
 ### ✅ 已落地：清理不可复现的回测成绩陈述 + 订正文档里的过期计数（item 182，2026-11-24）
 
 - 为什么做：README/文档里流传过「打板确认回测 366 笔、胜率 55.7%、累计 +118%、盈亏比 1.98」这组成绩，但仓库里既没有产生它的代码，`git log -S` 也追不到来源。这类数字一旦被当成事实，后面所有「策略能不能赚钱」的判断都建在沙子上。

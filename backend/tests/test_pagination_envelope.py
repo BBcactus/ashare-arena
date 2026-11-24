@@ -18,6 +18,8 @@ from __future__ import annotations
 import pytest
 
 module_loop = pytest.mark.asyncio(loop_scope="session")
+#: 依赖真库行情数据；CI 空库时由 tests/conftest.py 统一 skip。
+env_data = pytest.mark.env_data
 
 #: 真库里有完整数据的交易日（item 139 实测龙虎榜 68 条）。
 TRADE_DATE = "2026-11-23"
@@ -46,6 +48,7 @@ def _assert_envelope(
 
 
 @module_loop
+@env_data
 async def test_dragon_tiger_default_request_returns_every_row(api_client) -> None:
     """不带分页参数时（MCP `dragon_tiger_get` 的调用方式）必须一次拿全 68 条。"""
     response = await api_client.get(
@@ -58,6 +61,7 @@ async def test_dragon_tiger_default_request_returns_every_row(api_client) -> Non
 
 
 @module_loop
+@env_data
 async def test_dragon_tiger_second_page_keeps_total(api_client) -> None:
     """有下一页时 `total` 是总条数、`items`/`rows` 是当页。"""
     response = await api_client.get(
@@ -70,6 +74,7 @@ async def test_dragon_tiger_second_page_keeps_total(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_limit_up_pool_envelope_matches_stocks(api_client) -> None:
     """涨停池：旧键 `stocks` 与本页 `items` 同值，`count` 是当日涨停总家数。"""
     response = await api_client.get(
@@ -82,6 +87,7 @@ async def test_limit_up_pool_envelope_matches_stocks(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_broken_board_pool_single_page_envelope(api_client) -> None:
     """炸板池：一页装得下时 items/stocks/count/total 四个数相等。"""
     response = await api_client.get(
@@ -94,6 +100,7 @@ async def test_broken_board_pool_single_page_envelope(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_auction_board_envelope_matches_rows(api_client) -> None:
     """竞价全表：`rows`（前端读）与 `items`（agent 读）同为当页，total 是全表只数。"""
     response = await api_client.get(
@@ -123,6 +130,7 @@ async def test_news_envelope_matches_news(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_sector_board_total_covers_all_996_boards(api_client) -> None:
     """板块榜：行业 496 + 概念 500 = 996（2026-11-23 实测），旧 limit=600 只回 600。
 
@@ -148,6 +156,7 @@ async def test_sector_board_total_covers_all_996_boards(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_sector_board_clamps_out_of_range_page(api_client) -> None:
     """页码越界收敛到最后一页，不能返回空页让调用方以为板块没了。"""
     fact = _fact(
@@ -161,6 +170,7 @@ async def test_sector_board_clamps_out_of_range_page(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_lhb_seats_and_profiles_return_all(api_client) -> None:
     """活跃席位 184 / 画像 93 都是小表：默认一次取全，不再被 limit=50 切掉。"""
     seats = _fact(await api_client.get("/api/v1/market/lhb/seats"))
@@ -180,21 +190,28 @@ async def test_lhb_seats_and_profiles_return_all(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_lhb_dates_total_is_history_not_page(api_client) -> None:
-    """龙虎榜日期条：旧 limit=12 只给 12 个日期且不说总量；total 是全部 1239 天。"""
+    """龙虎榜日期条：total 是全部历史天数，不是本页条数（旧 limit=12 只给 12 个且不说总量）。
+
+    条数不写死：每个交易日收盘后多一条（1239 → 1240 就会误报），断的是「total 覆盖全量、
+    默认页只截 200 条」这个契约，与 `test_limit_up_dates_marks_complete_not_truncated` 同口径。
+    """
     default = _fact(await api_client.get("/api/v1/market/lhb/dates"))
-    assert default["count"] == default["pagination"]["total"] == 1239
+    total = default["pagination"]["total"]
+    assert default["count"] == total > 200
     assert len(default["items"]) == 200  # 默认页大小 MAX_PAGE_SIZE
     assert default["truncated"] is True and default["complete"] is False
     assert "本页" in default["page_note"]
 
     legacy = _fact(await api_client.get("/api/v1/market/lhb/dates", params={"limit": 12}))
     assert len(legacy["items"]) == 12
-    assert legacy["pagination"]["total"] == 1239
+    assert legacy["pagination"]["total"] == total
     assert legacy["truncated"] is True
 
 
 @module_loop
+@env_data
 async def test_limit_up_dates_marks_complete_not_truncated(api_client) -> None:
     """日期列表是全量返回（emotion ∩ zt_pool），要标 complete 避免瞎猜。
 
@@ -209,6 +226,7 @@ async def test_limit_up_dates_marks_complete_not_truncated(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_auction_pages_through_all_quotes(api_client) -> None:
     """集合竞价：单日 5523 条，旧 limit=50/200 只给头部且没有 total。"""
     first = _fact(
@@ -250,6 +268,7 @@ async def test_auction_pages_through_all_quotes(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_sprint_pool_is_complete_by_default(api_client) -> None:
     """强势股池：真库当日全量（上游上限 300），默认 200 一页即全量。
 
@@ -265,6 +284,7 @@ async def test_sprint_pool_is_complete_by_default(api_client) -> None:
 
 
 @module_loop
+@env_data
 async def test_small_lists_clamp_out_of_range_page(api_client) -> None:
     """小列表越界页收敛到最后一页（不是空页、不是 500）。"""
     sprint = _fact(
@@ -276,15 +296,16 @@ async def test_small_lists_clamp_out_of_range_page(api_client) -> None:
     assert p["page"] == p["total_pages"] and p["page_size"] == 10
     assert len(sprint["items"]) == p["total"] - (p["total_pages"] - 1) * 10
 
-    # 龙虎榜日期：页码本身有效时按页切，越界收敛到末页
+    # 龙虎榜日期：页码本身有效时按页切，越界收敛到末页（条数不写死，随交易日增长）
     dates = _fact(
         await api_client.get(
             "/api/v1/market/lhb/dates", params={"page": 999, "page_size": 200}
         )
     )
-    assert dates["pagination"]["page"] == dates["pagination"]["total_pages"] == 7
-    assert len(dates["items"]) == 39
-    assert dates["count"] == 1239
+    p = dates["pagination"]
+    assert p["page"] == p["total_pages"]
+    assert dates["count"] == p["total"]
+    assert len(dates["items"]) == p["total"] - (p["total_pages"] - 1) * 200
 
 
 @module_loop
