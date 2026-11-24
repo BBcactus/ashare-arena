@@ -942,7 +942,21 @@ async def remove_watchlist(
 
 
 class TurnEventBody(BaseModel):
-    kind: Literal["delta", "progress", "done", "error", "reset"]
+    # 白名单（表是 TEXT 无 CHECK，这里只挡乱码 kind）。`text/thinking/tool_call/tool_result/usage`
+    # 是 ACP 传输新增的；`block` 是 CLI 传输的结构化卡片（trade/quote/thinking），别漏。
+    kind: Literal[
+        "delta",
+        "text",
+        "thinking",
+        "tool_call",
+        "tool_result",
+        "usage",
+        "block",
+        "progress",
+        "done",
+        "error",
+        "reset",
+    ]
     payload: dict = Field(default_factory=dict)
     source_event_id: str = Field(min_length=1, max_length=200)
 

@@ -213,6 +213,13 @@ class ConversationEventKind(StrEnum):
     """
 
     DELTA = "delta"  # 增量文本
+    # ACP 传输（listener/acp.py）写入的类型化事件：正文/思考/工具/用量是一等公民，
+    # 不再靠解析 CLI stdout 猜。`text` 与 `delta` 同义（前端两个都收），新传输只发 `text`。
+    TEXT = "text"
+    THINKING = "thinking"  # 思考片段（payload.mode = delta | snapshot）
+    TOOL_CALL = "tool_call"  # 工具调用开始（payload.call_id 配对）
+    TOOL_RESULT = "tool_result"  # 工具调用结果（同 call_id 回填）
+    USAGE = "usage"  # token 用量（轮内累计，前端整体替换）
     PROGRESS = "progress"  # 过程提示（工具调用、等待）
     DONE = "done"  # 本轮终态（服务端据此物化 agent 气泡）
     ERROR = "error"  # 本轮失败

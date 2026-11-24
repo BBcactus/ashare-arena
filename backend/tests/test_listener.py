@@ -4,9 +4,30 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 from app.agent.listener.daemon import FileLock
 from app.agent.listener.prompt import WakeContext, build_prompt
 from app.agent.listener.runner import PRESETS, CliPreset, run_cli, run_cli_streaming
+
+
+@pytest.fixture(autouse=True)
+def _no_real_acp_adapter(monkeypatch):
+    """测试不摸真机：默认当作「本机没装 ACP adapter」，需要 ACP 的用例自己 override。"""
+    from app.agent.listener import daemon as daemon_mod
+
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {
+            "available": False,
+            "path": "",
+            "kind": cli,
+            "version": "",
+            "reason": f"找不到 ACP adapter {cli}-acp",
+            "source": "",
+        },
+    )
 
 
 def _ctx(**kwargs) -> WakeContext:
@@ -386,6 +407,304 @@ async def test_run_session_uses_turn_events_when_batch_present(
     assert client.batches[-1][1]["payload"]["text"] == "PONG"
     assert client.batches[-1][1]["payload"]["timing"]["resumed"] is False
     assert client.session_writes == ["sid-1"]  # 会话号落库，下一轮可续用
+
+
+async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypatch) -> None:
+    """transport=acp：正文/思考/工具/用量映射成新 kind，done 带 stop_reason。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+    from app.agent.listener.usage import TokenUsage
+
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {
+            "available": True,
+            "path": "/fake/claude-agent-acp",
+            "kind": cli,
+            "version": "",
+            "reason": "找到 /fake/claude-agent-acp",
+            "source": "PATH",
+        },
+    )
+    seen: dict[str, object] = {}
+
+    async def fake_acp(**kwargs):
+        seen.update(kwargs)
+        await kwargs["on_text"]("PO")
+        await kwargs["on_thinking"]("想一下")
+        await kwargs["on_tool_call"]({"call_id": "c1", "name": "mcp__a__quote_get", "status": "pending"})
+        await kwargs["on_tool_result"]({"call_id": "c1", "status": "ok", "content": "{}"})
+        await kwargs["on_usage_event"](
+            {"input_tokens": 5, "output_tokens": 7, "measured": True, "source": "acp"}
+        )
+        return RunResult(
+            exit_code=0,
+            stdout="",
+            stderr="",
+            duration_s=0.3,
+            first_output_s=0.1,
+            session_id="sess-acp",
+            token_usage=TokenUsage(input=5, output=7, measured=True, source="acp"),
+            stop_reason="end_turn",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_acp_streaming", fake_acp)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(
+            agent_id=7, cli="claude", workdir=tmp_path, transport="acp"
+        )
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-acp"}), {"thesis": ""}, [], [])
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:91", "run_id": 46, "agent_id": 7, "event_payload": {"batch_id": "turn-acp"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    # 正文/思考是攒批发的（与 CLI 一样的节流），所以顺序不固定；关键是 kind 齐全
+    kinds = client.kinds()
+    assert kinds[0] == "reset" and kinds[-1] == "done"
+    assert set(kinds[1:-1]) == {
+        "progress",
+        "text",
+        "thinking",
+        "tool_call",
+        "tool_result",
+        "usage",
+    }
+    assert "delta" not in kinds
+    assert client.batches[-1][1]["payload"]["text"] == "PO"
+    assert client.batches[-1][1]["payload"]["stop_reason"] == "end_turn"
+    # ACP 的 adapter 会话号不写回服务端（下次唤醒是新 adapter 会话）
+    assert client.session_writes == []
+    # 传给 ACP 的 MCP 配置里要带竞技场端点与 session 头
+    servers = seen["mcp_servers"]
+    assert servers[0]["url"].endswith("/mcp")
+    assert [h["name"] for h in servers[0]["headers"]] == ["X-Arena-Session"]
+
+
+async def test_run_session_acp_missing_adapter_writes_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """adapter 缺失/配置错：本轮落 error 事件，daemon 不抛、不回退 cli。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.acp import detect as detect_mod
+
+    # 这条要真探测：显式路径不存在必须就地失败（不能被上面的「无 adapter」兜底夹具顶掉）
+    monkeypatch.setattr(daemon_mod, "detect_adapter", detect_mod.detect_adapter)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(
+            agent_id=7,
+            cli="claude",
+            workdir=tmp_path,
+            transport="acp",
+            acp_command=str(tmp_path / "no-such-adapter.exe"),
+        )
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-acp2"}), {"thesis": ""}, [], [])
+
+    listener._context = fake_context  # type: ignore[method-assign]
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:92", "run_id": 47, "agent_id": 7, "event_payload": {"batch_id": "turn-acp2"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "blocked"
+    assert client.kinds()[-1] == "error"
+    error = client.batches[-1][1]["payload"]
+    assert error["code"] == "crash"
+    assert "不存在或不可执行" in error["message"]
+    assert "delta" not in client.kinds()  # 没有悄悄回退 cli
+
+
+async def test_run_session_acp_unknown_transport_is_per_turn_error(tmp_path: Path) -> None:
+    """transport 配错只坏这一轮：写 error，不让 daemon 崩，也不改 cli 默认。"""
+    from app.agent.listener import daemon as daemon_mod
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(
+            agent_id=7, cli="echo", workdir=tmp_path, transport="acp"
+        )
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-acp3"}), {"thesis": ""}, [], [])
+
+    listener._context = fake_context  # type: ignore[method-assign]
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:93", "run_id": 48, "agent_id": 7, "event_payload": {"batch_id": "turn-acp3"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "blocked"
+    assert "ACP 传输只支持" in client.batches[-1][1]["payload"]["message"]
+
+
+def _patch_cli_run(monkeypatch, *, text: str = "PONG") -> None:
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    async def fake_run(
+        preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
+        on_progress=None, on_session=None, on_thinking=None, on_block=None,
+        cancel_check=None, token_limit=None, on_usage=None,
+    ):
+        if on_line is not None:
+            await on_line(text)
+        return RunResult(
+            exit_code=0, stdout=text, stderr="", duration_s=0.2,
+            first_output_s=0.1, session_id="sid-1",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+
+def _auto_listener(tmp_path: Path, transport: str = "auto"):
+    from app.agent.listener import daemon as daemon_mod
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path, transport=transport)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-auto"}), {"thesis": ""}, [], [])
+
+    listener._context = fake_context  # type: ignore[method-assign]
+    return listener, client
+
+
+async def test_run_session_auto_uses_acp_when_adapter_found(tmp_path: Path, monkeypatch) -> None:
+    """auto + 探测到 adapter：走 ACP（正文用 text，带 stop_reason）。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {"available": True, "path": "/fake/adapter", "reason": "", "source": "PATH"},
+    )
+    called: list[str] = []
+
+    async def fake_acp(**kwargs):
+        called.append(kwargs["command"])
+        await kwargs["on_text"]("PO")
+        return RunResult(exit_code=0, stdout="", stderr="", duration_s=0.2, stop_reason="end_turn")
+
+    monkeypatch.setattr(daemon_mod, "run_acp_streaming", fake_acp)
+    listener, client = _auto_listener(tmp_path)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:a1", "run_id": 60, "agent_id": 7, "event_payload": {"batch_id": "turn-auto"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    assert called == ["/fake/adapter"]
+    assert "text" in client.kinds() and "delta" not in client.kinds()
+
+
+async def test_run_session_auto_falls_back_to_cli_when_adapter_missing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """auto + 探测不到 adapter：降级 cli，并把可读原因写进该轮 progress。"""
+    from app.agent.listener import daemon as daemon_mod
+
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {"available": False, "path": "", "reason": "找不到 ACP adapter claude-agent-acp", "source": ""},
+    )
+
+    async def boom(**kwargs):  # 降级后绝不该被调用
+        raise AssertionError("auto 降级后不该再走 ACP")
+
+    monkeypatch.setattr(daemon_mod, "run_acp_streaming", boom)
+    _patch_cli_run(monkeypatch)
+    listener, client = _auto_listener(tmp_path)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:a2", "run_id": 61, "agent_id": 7, "event_payload": {"batch_id": "turn-auto"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    kinds = client.kinds()
+    assert "delta" in kinds and "text" not in kinds
+    messages = [e[1]["payload"].get("message", "") for e in client.batches]
+    assert any("已降级 cli" in m and "找不到 ACP adapter" in m for m in messages)
+
+
+async def test_run_session_auto_falls_back_to_cli_when_adapter_crashes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """auto + adapter 起不来：本轮就地翻成 cli 跑完，不把这一轮对话弄丢。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {"available": True, "path": "/fake/adapter", "reason": "", "source": "PATH"},
+    )
+    calls: list[str] = []
+
+    async def fake_acp(**kwargs):
+        calls.append("acp")
+        await kwargs["on_text"]("半截")
+        return RunResult(exit_code=1, stdout="", stderr="adapter 崩了", duration_s=0.1, error_code="crash")
+
+    async def fake_cli(*args, **kwargs):
+        calls.append("cli")
+        await kwargs["on_line"]("PONG")
+        return RunResult(exit_code=0, stdout="PONG", stderr="", duration_s=0.2)
+
+    monkeypatch.setattr(daemon_mod, "run_acp_streaming", fake_acp)
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_cli)
+    listener, client = _auto_listener(tmp_path)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:a3", "run_id": 62, "agent_id": 7, "event_payload": {"batch_id": "turn-auto"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    assert calls == ["acp", "cli"]
+    kinds = client.kinds()
+    assert kinds[-1] == "done" and "delta" in kinds
+    assert client.batches[-1][1]["payload"]["text"] == "PONG"
+
+
+async def test_run_session_cli_never_probes_adapter(tmp_path: Path, monkeypatch) -> None:
+    """显式 cli 绝不探测/尝试 ACP：探测函数直接炸也该照常跑。"""
+    from app.agent.listener import daemon as daemon_mod
+
+    def boom(*args, **kwargs):
+        raise AssertionError("transport=cli 不该调用 detect_adapter")
+
+    monkeypatch.setattr(daemon_mod, "detect_adapter", boom)
+    _patch_cli_run(monkeypatch)
+    listener, client = _auto_listener(tmp_path, transport="cli")
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:a4", "run_id": 63, "agent_id": 7, "event_payload": {"batch_id": "turn-auto"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    assert "delta" in client.kinds()
 
 
 def test_parseable_output_drops_stream_json_lines() -> None:

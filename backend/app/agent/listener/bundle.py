@@ -60,10 +60,13 @@ def build_zip(base_url: str) -> bytes:
         # 包内保留 app.agent.listener 的层次，绝对导入才不会断
         zf.writestr("app/__init__.py", "")
         zf.writestr("app/agent/__init__.py", pkg.parent.joinpath("__init__.py").read_text(encoding="utf-8"))
-        for f in sorted(pkg.glob("*.py")):
-            if f.name in EXCLUDED:
+        # 递归：listener 下已有子包（acp/ 拆成 detect + transport），只打平级 *.py 会让
+        # 运行包里的 `from app.agent.listener.acp import ...` 直接 ImportError。
+        for f in sorted(pkg.rglob("*.py")):
+            rel = f.relative_to(pkg).as_posix()
+            if rel in EXCLUDED:
                 continue
-            zf.writestr(f"app/agent/listener/{f.name}", f.read_text(encoding="utf-8"))
+            zf.writestr(f"app/agent/listener/{rel}", f.read_text(encoding="utf-8"))
         # listener 与身份域共用同一份命名规则（`app.shared.kernel.agent_naming`），
         # 包里必须带上，否则 `--api-key-file` 的默认值在用户机器上 ImportError。
         app_dir = pkg.parent.parent

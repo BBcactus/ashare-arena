@@ -156,7 +156,7 @@ class FakeConversationRepo:
         for event in await self.list_events(
             conversation_id=conversation_id, batch_id=batch_id, limit=10000
         ):
-            if event.kind == ConversationEventKind.DELTA:
+            if event.kind in (ConversationEventKind.DELTA, ConversationEventKind.TEXT):
                 buf += str(event.payload.get("text") or "")
             elif event.kind == ConversationEventKind.RESET:
                 buf = str(event.payload.get("text") or "")
@@ -296,6 +296,66 @@ async def test_done_materializes_blocks_into_message_meta() -> None:
     assert [block["type"] for block in blocks] == ["thinking", "quote", "trade"]
     assert blocks[0]["text"] == "看盘口"
     assert chat.chat[0].meta["blocks"] == blocks
+
+
+async def test_done_collects_cards_from_tool_result_blocks() -> None:
+    """ACP 传输：卡片挂在 `tool_result.blocks` 上，也要进 `meta.blocks`（并与 block 事件去重）。"""
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+
+    fact = await use_case.execute(
+        agent_id=1,
+        batch_id="turn-b-3",
+        events=[
+            (
+                ConversationEventKind.TOOL_RESULT,
+                {"call_id": "c1", "status": "ok", "blocks": [
+                    {"type": "quote", "tool_use_id": "c1", "code": "600000"},
+                ]},
+                "t1",
+            ),
+            (
+                ConversationEventKind.TOOL_RESULT,
+                {"call_id": "c2", "status": "ok", "blocks": [
+                    {"type": "trade", "tool_use_id": "c2", "order_id": 11},
+                ]},
+                "t2",
+            ),
+            # 同一个卡片再来一次（重放）：去重
+            (
+                ConversationEventKind.TOOL_RESULT,
+                {"call_id": "c2", "status": "ok", "blocks": [
+                    {"type": "trade", "tool_use_id": "c2", "order_id": 11},
+                ]},
+                "t3",
+            ),
+            (ConversationEventKind.TEXT, {"text": "查完了"}, "t4"),
+            (ConversationEventKind.DONE, {"text": "查完了"}, "t5"),
+        ],
+    )
+
+    assert [block["type"] for block in fact["message"]["blocks"]] == ["quote", "trade"]
+
+
+async def test_batch_text_concatenates_text_kind() -> None:
+    """done 没带全文时按已落库的 `text` 事件拼接（ACP 传输不写 delta）。"""
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+
+    fact = await use_case.execute(
+        agent_id=1,
+        batch_id="turn-c-3",
+        events=[
+            (ConversationEventKind.TEXT, {"text": "你好"}, "x1"),
+            (ConversationEventKind.RESET, {"reason": "retry", "text": ""}, "x2"),
+            (ConversationEventKind.TEXT, {"text": "重启后"}, "x3"),
+            (ConversationEventKind.DONE, {}, "x4"),
+        ],
+    )
+
+    assert fact["message"]["content"] == "重启后"
 
 
 async def test_blocks_before_last_reset_are_dropped() -> None:

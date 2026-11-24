@@ -535,6 +535,11 @@ export const WATCH_ON_TRIGGER_LABEL: Record<WatchOnTrigger, string> = {
 /** agent 单轮对话的 SSE 事件种类（`ConversationEventKind`）。 */
 export type ConversationEventKind =
   | "delta"
+  | "text"
+  | "thinking"
+  | "tool_call"
+  | "tool_result"
+  | "usage"
   | "progress"
   | "done"
   | "error"
@@ -544,6 +549,11 @@ export type ConversationEventKind =
 
 export const CONVERSATION_EVENT_LABEL: Record<ConversationEventKind, string> = {
   delta: "增量文本",
+  text: "正文片段",
+  thinking: "思考片段",
+  tool_call: "工具调用",
+  tool_result: "工具结果",
+  usage: "token 用量",
   progress: "过程提示",
   done: "本轮完成",
   error: "本轮失败",

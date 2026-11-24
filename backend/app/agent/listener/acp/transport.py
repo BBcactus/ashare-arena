@@ -1,0 +1,995 @@
+"""ACP 传输层：把 `claude-agent-acp` / `codex-acp` 接成和 CLI 一样的一轮唤醒。
+
+为什么手写 JSON-RPC 而不引入 `agent-client-protocol` SDK：listener 分发包只带 httpx
+（`bundle.REQUIREMENTS`），多一个运行依赖就多一处「用户机器上装不上」的风险；ACP v1
+的 client 侧只有 initialize / session/new / session/prompt 三个请求和两类通知，
+一百多行就够，且能精确控制超时、取消、权限应答（`docs/agent-bridge.md`）。
+
+**怎么启用**：transport 默认 `auto`（`detect.resolve_transport`）——探测到 adapter 就走
+本模块，探测不到/起不来由 daemon 降级 cli 并把原因写进该轮 progress；显式
+`--transport acp` 时 adapter 缺失是**该轮错误**（不降级），`--transport cli` 则永不尝试 ACP。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import re
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from app.agent.listener import __version__
+from app.agent.listener.runner import (
+    CANCEL_POLL_SECONDS,
+    CHAT_DISALLOWED_TOOLS,
+    DEFAULT_RUN_TIMEOUT_SECONDS,
+    STREAM_LIMIT_BYTES,
+    RunResult,
+    _kill_tree,
+    block_from_tool_result,
+    normalize_tool_name,
+    stderr_progress,
+)
+from app.agent.listener.usage import TokenUsage
+
+logger = logging.getLogger(__name__)
+
+#: ACP 协议版本：只实现 v1（v2 仍是 Preview，不声明即不会被协商）
+ACP_PROTOCOL_VERSION = 1
+#: 握手（initialize / session/new）超时：adapter 起不来不该让用户等满整轮 run_timeout
+HANDSHAKE_TIMEOUT_SECONDS = 60.0
+#: 已发 session/cancel 后等 adapter 自己收尾的宽限期
+CANCEL_GRACE_SECONDS = 5.0
+#: stderr 只留这么多（写日志/事件用），避免 adapter 刷屏吃内存
+MAX_STDERR_CHARS = 64_000
+#: 单条工具结果正文上限（事件 payload 是 JSONB，别把整篇文件塞进去）
+MAX_TOOL_RESULT_CHARS = 6_000
+#: `source_event_id` 列上限 200
+MAX_SOURCE_ID_CHARS = 200
+
+TextSink = Callable[[str], Awaitable[None]]
+JsonSink = Callable[[dict[str, Any]], Awaitable[None]]
+UsageSink = Callable[[TokenUsage], Awaitable[None]]
+
+
+class AcpProtocolError(RuntimeError):
+    """adapter 不按协议回应（握手失败、session 建立失败等）。"""
+
+
+class AcpAdapterExited(RuntimeError):
+    """adapter 在响应前退出。"""
+
+
+class _AcpRpcError(RuntimeError):
+    def __init__(self, method: str, error: Mapping[str, Any]) -> None:
+        self.code = error.get("code")
+        message = str(error.get("message") or error)
+        super().__init__(f"{method} 失败：{message}")
+
+
+# ---------------------------------------------------------------- MCP 挂载
+
+
+def arena_mcp_servers(
+    base_url: str, api_key: str = "", session_id: str = "", *, name: str = "ashare-arena"
+) -> list[dict[str, Any]]:
+    """把竞技场的远程 MCP（streamable HTTP）转成 ACP 的 `mcpServers` 形状。
+
+    ACP v1 的 HTTP/SSE MCP 声明是 `{type, name, url, headers:[{name,value}]}`；
+    与 `claude_session_args` 里 `--mcp-config` 的 JSON 保持同一份端点/头。
+    """
+    headers: list[dict[str, str]] = []
+    if api_key:
+        headers.append({"name": "Authorization", "value": f"Bearer {api_key}"})
+    if session_id:
+        headers.append({"name": "X-Arena-Session", "value": session_id})
+    return [
+        {
+            "type": "http",
+            "name": name,
+            "url": base_url.rstrip("/") + "/mcp",
+            "headers": headers,
+        }
+    ]
+
+
+# ---------------------------------------------------------------- 密钥打码
+
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"sk-[A-Za-z0-9_\-]{6,}"),
+    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}"),
+    re.compile(r"(?i)((?:api[_-]?key|apikey)[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]{6,}"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """日志/事件里一律打码 apikey（错误信息可能夹带命令行或配置片段）。"""
+    out = text
+    for pattern in _SECRET_PATTERNS:
+        out = pattern.sub(
+            lambda match: (match.group(1) if match.lastindex else "") + "***", out
+        )
+    return out
+
+
+# ---------------------------------------------------------------- 工具与权限
+
+_TOOL_KINDS: dict[str, str] = {
+    "read": "read",
+    "search": "other",
+    "edit": "write",
+    "delete": "write",
+    "move": "write",
+    "execute": "exec",
+    "fetch": "other",
+    "think": "other",
+    "other": "other",
+}
+#: 这些 ACP 工具类别在本项目的对话轮里一律拒绝（与 `--disallowedTools` 同一语义）
+_DENY_ACP_KINDS = frozenset({"read", "edit", "delete", "move", "execute", "search", "fetch"})
+
+
+def tool_name_of(call: Mapping[str, Any]) -> str:
+    """从 ACP 的 toolCall 里挖出**原始工具名**（title 只是人类可读描述）。"""
+    meta = call.get("_meta")
+    if isinstance(meta, Mapping):
+        for provider in ("claudeCode", "codex"):
+            inner = meta.get(provider)
+            if not isinstance(inner, Mapping):
+                continue
+            for key in ("toolName", "tool_name", "name"):
+                value = inner.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+    for key in ("toolName", "tool_name", "name"):
+        value = call.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    raw_input = call.get("rawInput")
+    if isinstance(raw_input, Mapping):
+        value = raw_input.get("toolName") or raw_input.get("name")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    title = call.get("title")
+    return title.strip() if isinstance(title, str) else ""
+
+
+def _mcp_ref(name: str) -> dict[str, str] | None:
+    """`mcp__server__tool` → `{server, tool}`；不是 MCP 工具返回 None。"""
+    if not name.startswith("mcp__"):
+        return None
+    parts = name.split("__")
+    if len(parts) < 3 or not parts[1] or not parts[2]:
+        return None
+    return {"server": parts[1], "tool": "__".join(parts[2:])}
+
+
+def _matches_disallowed(raw: str, disallowed: Sequence[str]) -> bool:
+    low = raw.strip().lower()
+    if not low:
+        return False
+    normalized = normalize_tool_name(low).lower()
+    for bad in disallowed:
+        want = bad.lower()
+        if normalized == want or low == want:
+            return True
+        # ACP 的 title 常是「Bash: 执行 ...」「Read file」这种描述，按词首匹配
+        if low.startswith((want + " ", want + ":", want + "(")):
+            return True
+    return False
+
+
+def tool_allowed(
+    call: Mapping[str, Any], *, disallowed: Sequence[str] = CHAT_DISALLOWED_TOOLS
+) -> bool:
+    """这一个工具调用是否允许：MCP 工具放行，内置工具按 `--disallowedTools` 语义拒绝。"""
+    name = tool_name_of(call)
+    if name.lower().startswith("mcp__"):
+        return True
+    if _matches_disallowed(name, disallowed):
+        return False
+    kind = str(call.get("kind") or "").lower()
+    return kind not in _DENY_ACP_KINDS
+
+
+def permission_outcome(
+    params: Mapping[str, Any], *, disallowed: Sequence[str] = CHAT_DISALLOWED_TOOLS
+) -> dict[str, Any]:
+    """构造 `session/request_permission` 的 result（独立函数，便于单测）。
+
+    允许的工具选 `allow_once`，禁的工具选 `reject_once`；adapter 没给一次性选项时
+    允许退到 `allow`/`reject`，但**不允许**把「拒绝」降级成 `allow_always`。
+    一个可用选项都没有时回 `cancelled`（等价于不授权）。
+    """
+    call = params.get("toolCall")
+    if not isinstance(call, Mapping):
+        call = {}
+    allowed = tool_allowed(call, disallowed=disallowed)
+    wanted = ("allow_once", "allow") if allowed else ("reject_once", "reject_always", "reject")
+    options = params.get("options")
+    if isinstance(options, Sequence):
+        for kind in wanted:
+            for option in options:
+                if not isinstance(option, Mapping):
+                    continue
+                if str(option.get("kind") or "") != kind:
+                    continue
+                option_id = option.get("optionId")
+                if isinstance(option_id, str) and option_id:
+                    return {"outcome": {"outcome": "selected", "optionId": option_id}}
+    return {"outcome": {"outcome": "cancelled"}}
+
+
+# ---------------------------------------------------------------- 事件归一化
+
+_STOP_REASON_ALIASES: dict[str, str] = {
+    "end_turn": "end_turn",
+    "max_tokens": "max_tokens",
+    "max_token": "max_tokens",
+    "refusal": "refusal",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "error": "error",
+    "timeout": "timeout",
+}
+
+
+def map_stop_reason(
+    raw: Any, *, timed_out: bool = False, cancelled: bool = False
+) -> str:
+    if timed_out:
+        return "timeout"
+    if cancelled:
+        return "cancelled"
+    return _STOP_REASON_ALIASES.get(str(raw or "").strip().lower(), "end_turn")
+
+
+def classify_error(message: str) -> str:
+    """把 adapter 的错误文本归到事件 schema 的 code 里。"""
+    low = message.lower()
+    if any(
+        key in low
+        for key in (
+            "auth",
+            "login",
+            "log in",
+            "logged",
+            "credential",
+            "unauthorized",
+            "401",
+            "api key",
+            "not signed",
+        )
+    ):
+        return "auth"
+    if any(key in low for key in ("rate limit", "ratelimit", "429", "too many request")):
+        return "rate_limit"
+    if any(key in low for key in ("timeout", "timed out")):
+        return "timeout"
+    return "protocol"
+
+
+def _int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _content_text(content: Any) -> str:
+    """ACP ContentBlock（content / rawOutput）→ 纯文本。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, Mapping):
+        if content.get("type") == "text":
+            return str(content.get("text") or "")
+        if "content" in content:
+            return _content_text(content.get("content"))
+        return ""
+    if isinstance(content, (list, tuple)):
+        return "".join(_content_text(item) for item in content)
+    return ""
+
+
+@dataclass(slots=True)
+class AcpEvent:
+    kind: str
+    payload: dict[str, Any]
+    native_id: str
+
+
+class AcpMapper:
+    """`session/update` → turn 事件（纯函数式，喂构造数据即可单测）。"""
+
+    def __init__(self, provider: str) -> None:
+        self.provider = provider
+        self._counts: dict[str, int] = {}
+        self._tool_names: dict[str, str] = {}
+        self._tool_meta: dict[str, dict[str, Any]] = {}
+        self._tool_updates: dict[str, int] = {}
+        self.cost_usd: float = 0.0
+
+    def _next(self, kind: str) -> str:
+        self._counts[kind] = self._counts.get(kind, 0) + 1
+        return str(self._counts[kind])
+
+    def map_update(self, update: Mapping[str, Any]) -> list[AcpEvent]:
+        if not isinstance(update, Mapping):
+            return []
+        kind = str(update.get("sessionUpdate") or "")
+        if kind == "agent_message_chunk":
+            text = _content_text(update.get("content"))
+            if not text:
+                return []
+            return [AcpEvent("text", {"text": text}, self._next("text"))]
+        if kind == "agent_thought_chunk":
+            text = _content_text(update.get("content"))
+            if not text:
+                return []
+            # ACP 原生逐字增量：mode=delta（CLI 那条路是累计快照 mode=snapshot）
+            return [AcpEvent("thinking", {"text": text, "mode": "delta"}, self._next("thinking"))]
+        if kind == "tool_call":
+            return self._tool_call(update)
+        if kind == "tool_call_update":
+            return self._tool_call_update(update)
+        if kind == "usage_update":
+            payload = self.usage_payload(update)
+            if payload is None:
+                return []
+            # 只有上下文窗口百分比、既无分项也无花费时别发：前端对 usage 是「整体替换」，
+            # 一条全 0 的 measured=false 事件会把已经显示的 token 数清零。
+            tokens = (
+                payload.get("input_tokens"),
+                payload.get("output_tokens"),
+                payload.get("cache_read_tokens"),
+                payload.get("cache_write_tokens"),
+            )
+            if not payload.get("measured") and not payload.get("cost_usd") and not any(tokens):
+                return []
+            return [AcpEvent("usage", payload, self._next("usage"))]
+        if kind == "plan":
+            entries = update.get("entries")
+            count = len(entries) if isinstance(entries, (list, tuple)) else 0
+            message = f"计划已更新（{count} 步）" if count else "计划已更新"
+            return [AcpEvent("progress", {"phase": "thinking", "message": message}, self._next("progress"))]
+        return []
+
+    # -- 工具调用 -------------------------------------------------------
+
+    def _tool_call(self, update: Mapping[str, Any]) -> list[AcpEvent]:
+        call_id = str(update.get("toolCallId") or update.get("tool_call_id") or "")
+        if not call_id:
+            call_id = f"tool-{self._next('tool_call')}"
+        name = tool_name_of(update)
+        self._tool_names[call_id] = name
+        kind = str(update.get("kind") or "").lower()
+        status = str(update.get("status") or "").lower()
+        payload: dict[str, Any] = {
+            "call_id": call_id,
+            "name": name or str(update.get("title") or "工具"),
+            "provider": self.provider,
+            "kind": "mcp" if name.startswith("mcp__") else _TOOL_KINDS.get(kind, "other"),
+            "status": "running" if status in ("in_progress", "running") else "pending",
+        }
+        title = str(update.get("title") or "")
+        if title:
+            payload["title"] = title
+        mcp = _mcp_ref(name)
+        if mcp is not None:
+            payload["mcp"] = mcp
+        raw_input = update.get("rawInput")
+        if isinstance(raw_input, (Mapping, list)):
+            payload["input"] = raw_input
+        elif isinstance(raw_input, str) and raw_input:
+            payload["input"] = raw_input[:2000]
+        self._tool_meta[call_id] = dict(payload)
+        return [AcpEvent("tool_call", payload, call_id)]
+
+    def _tool_call_update(self, update: Mapping[str, Any]) -> list[AcpEvent]:
+        call_id = str(update.get("toolCallId") or update.get("tool_call_id") or "")
+        if not call_id:
+            return []
+        seq = self._tool_updates.get(call_id, 0) + 1
+        self._tool_updates[call_id] = seq
+        status = str(update.get("status") or "").lower()
+        if status in ("completed", "failed"):
+            text = _content_text(update.get("content")) or _content_text(
+                update.get("rawOutput")
+            )
+            truncated = len(text) > MAX_TOOL_RESULT_CHARS
+            text = text[:MAX_TOOL_RESULT_CHARS]
+            payload: dict[str, Any] = {
+                "call_id": call_id,
+                "status": "ok" if status == "completed" else "error",
+                "content": text,
+                "truncated": truncated,
+                "bytes": len(text.encode("utf-8")),
+            }
+            name = self._tool_names.get(call_id) or tool_name_of(update)
+            block = block_from_tool_result(name, text, tool_use_id=call_id)
+            if block is not None:
+                payload["blocks"] = [block]
+            return [AcpEvent("tool_result", payload, f"{call_id}:{seq}")]
+        # 参数后到 / 状态推进：同一个 call_id 再发一次 tool_call，前端按 call_id 覆盖
+        payload = dict(
+            self._tool_meta.get(call_id)
+            or {
+                "call_id": call_id,
+                "name": tool_name_of(update) or "工具",
+                "provider": self.provider,
+                "kind": "other",
+                "status": "pending",
+            }
+        )
+        if status in ("in_progress", "running"):
+            payload["status"] = "running"
+        raw_input = update.get("rawInput")
+        if isinstance(raw_input, (Mapping, list)):
+            payload["input"] = raw_input
+        elif isinstance(raw_input, str) and raw_input:
+            payload["input"] = raw_input[:2000]
+        return [AcpEvent("tool_call", payload, f"{call_id}:{seq}")]
+
+    # -- 用量 -----------------------------------------------------------
+
+    def usage_payload(self, update: Mapping[str, Any]) -> dict[str, Any] | None:
+        """`usage_update` + `_meta.quota.token_count` → schema 的 usage payload。
+
+        只有上下文窗口 `used/size`（没有分项）时 `measured=False`：不能把「不知道」
+        当 0 报给服务端，否则预算闸永远不生效（`docs/cost-budget.md`）。
+        """
+        meta = update.get("_meta")
+        quota = meta.get("quota") if isinstance(meta, Mapping) else None
+        counts: Mapping[str, Any] = {}
+        if isinstance(quota, Mapping):
+            raw_counts = quota.get("token_count") or quota.get("tokenCount")
+            if isinstance(raw_counts, Mapping):
+                counts = raw_counts
+        if not counts and isinstance(meta, Mapping):
+            raw_counts = meta.get("token_count") or meta.get("tokenCount")
+            if isinstance(raw_counts, Mapping):
+                counts = raw_counts
+        measured = bool(counts)
+        payload: dict[str, Any] = {
+            "input_tokens": _int(counts.get("inputTokens") or counts.get("input_tokens")),
+            "output_tokens": _int(counts.get("outputTokens") or counts.get("output_tokens")),
+            "cache_read_tokens": _int(
+                counts.get("cachedInputTokens") or counts.get("cache_read_tokens")
+            ),
+            "cache_write_tokens": _int(
+                counts.get("cachedWriteTokens") or counts.get("cache_write_tokens")
+            ),
+            "measured": measured,
+            "source": "acp",
+        }
+        cost = update.get("cost")
+        if isinstance(cost, Mapping) and str(cost.get("currency") or "").upper() in (
+            "USD",
+            "$",
+        ):
+            amount = cost.get("amount")
+            if isinstance(amount, (int, float)):
+                payload["cost_usd"] = float(amount)
+                self.cost_usd = max(self.cost_usd, float(amount))
+        model = None
+        if isinstance(quota, Mapping):
+            model = quota.get("model")
+        if not model and isinstance(counts, Mapping):
+            model = counts.get("model")
+        if isinstance(model, str) and model:
+            payload["model"] = model
+        # 上下文窗口用量只进日志，不进 schema（表不动）
+        used = update.get("used")
+        size = update.get("size")
+        if isinstance(used, int) and isinstance(size, int) and size > 0:
+            logger.debug("ACP 上下文窗口 %d/%d (%.0f%%)", used, size, used / size * 100)
+        return payload
+
+
+def token_usage_of(payload: Mapping[str, Any]) -> TokenUsage:
+    return TokenUsage(
+        input=_int(payload.get("input_tokens")),
+        output=_int(payload.get("output_tokens")),
+        cache_read=_int(payload.get("cache_read_tokens")),
+        cache_write=_int(payload.get("cache_write_tokens")),
+        measured=bool(payload.get("measured")),
+        source="acp",
+    )
+
+
+def usage_from_prompt_result(result: Mapping[str, Any]) -> dict[str, Any] | None:
+    """`session/prompt` 响应里本轮的分项用量 → usage payload。
+
+    claude-agent-acp 0.110.1 的 `usage_update` 通知只带上下文窗口 `used/size` 与
+    `cost`，分项挂在**响应**上（`v1/acp-agent.ts` 的 `turnOutcome`：`usage` 与
+    `_meta.quota.token_count`）。只认通知的话本轮 token 永远是 0，预算闸不生效。
+    """
+    counts: Mapping[str, Any] = {}
+    meta = result.get("_meta")
+    quota = meta.get("quota") if isinstance(meta, Mapping) else None
+    if isinstance(quota, Mapping):
+        raw = quota.get("token_count") or quota.get("tokenCount")
+        if isinstance(raw, Mapping):
+            counts = raw
+    usage = result.get("usage")
+    if not counts and isinstance(usage, Mapping):
+        counts = usage
+    payload: dict[str, Any] = {
+        "input_tokens": _int(counts.get("inputTokens") or counts.get("input_tokens")),
+        "output_tokens": _int(counts.get("outputTokens") or counts.get("output_tokens")),
+        "cache_read_tokens": _int(
+            counts.get("cachedInputTokens") or counts.get("cache_read_tokens")
+        ),
+        "cache_write_tokens": _int(
+            counts.get("cachedWriteTokens") or counts.get("cache_write_tokens")
+        ),
+    }
+    if not any(payload.values()):
+        return None
+    payload["measured"] = True
+    payload["source"] = "acp"
+    model = quota.get("model") if isinstance(quota, Mapping) else None
+    if not model and isinstance(quota, Mapping):
+        model_usage = quota.get("model_usage") or quota.get("modelUsage")
+        if isinstance(model_usage, Sequence) and model_usage:
+            first = model_usage[0]
+            if isinstance(first, Mapping):
+                model = first.get("model")
+    if isinstance(model, str) and model:
+        payload["model"] = model
+    return payload
+
+
+# ---------------------------------------------------------------- 运行一轮
+
+
+def spawn_argv(command: str | Sequence[str]) -> tuple[str, ...]:
+    """把 adapter 命令变成能直接 `create_subprocess_exec` 的 argv。
+
+    Windows 上 npm 装出来的是 `claude-agent-acp.cmd` 垫片，直接起会 `[WinError 193]
+    不是有效的 Win32 应用程序`——必须经 `cmd /c` 转一手。其它平台原样返回。
+    """
+    argv = (command,) if isinstance(command, str) else tuple(str(part) for part in command)
+    if os.name == "nt" and argv and Path(argv[0]).suffix.lower() in (".cmd", ".bat"):
+        return ("cmd", "/c", *argv)
+    return argv
+
+
+async def run_acp_streaming(
+    *,
+    cli: str,
+    command: str | Sequence[str],
+    prompt: str,
+    cwd: Path,
+    session_id: str = "",
+    mcp_servers: Sequence[Mapping[str, Any]] = (),
+    env: Mapping[str, str] | None = None,
+    timeout: float = DEFAULT_RUN_TIMEOUT_SECONDS,
+    token_limit: int | None = None,
+    on_text: TextSink | None = None,
+    on_thinking: TextSink | None = None,
+    on_tool_call: JsonSink | None = None,
+    on_tool_result: JsonSink | None = None,
+    on_usage_event: JsonSink | None = None,
+    on_progress: TextSink | None = None,
+    on_usage: UsageSink | None = None,
+    cancel_check: Callable[[], Awaitable[bool]] | None = None,
+) -> RunResult:
+    """起一个 ACP adapter 跑完一轮，回调形状与 `run_cli_streaming` 对齐。
+
+    和 CLI 传输的差异只在这里：prompt 走 `session/prompt`，输出走 `session/update`
+    通知；`result.stdout` 永远为空（ACP 没有 stdout 正文），正文由 `on_text` 流出。
+    """
+    started = time.monotonic()
+    argv = spawn_argv(command)
+    if not argv or not str(argv[0]).strip():
+        return RunResult(
+            exit_code=127,
+            stdout="",
+            stderr="ACP adapter 命令为空",
+            duration_s=0.0,
+            error_code="protocol",
+        )
+    full_env = dict(os.environ)
+    if env:
+        full_env.update(env)
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd),
+            env=full_env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=STREAM_LIMIT_BYTES,
+        )
+    except (FileNotFoundError, PermissionError, OSError) as exc:
+        message = redact_secrets(f"ACP adapter 启动失败：{argv[0]}（{exc}）")
+        return RunResult(
+            exit_code=127,
+            stdout="",
+            stderr=message,
+            duration_s=time.monotonic() - started,
+            error_code="crash",
+        )
+
+    mapper = AcpMapper(cli)
+    usage = TokenUsage(measured=False, source="acp")
+    pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+    write_lock = asyncio.Lock()
+    request_seq = 0
+    stderr_chunks: list[str] = []
+    status: dict[str, Any] = {
+        "session_id": "",
+        "stop_reason": "",
+        "error": "",
+        "error_code": "",
+        "timed_out": False,
+        "cancelled": False,
+        "cutoff": False,
+        "first_output_s": None,
+    }
+    prompt_future: asyncio.Future[dict[str, Any]] | None = None
+
+    async def write_message(message: Mapping[str, Any]) -> None:
+        if process.stdin is None or process.stdin.is_closing():
+            return
+        data = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+        async with write_lock:
+            try:
+                process.stdin.write(data)
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                logger.debug("ACP stdin 已关闭，忽略写入")
+
+    def new_request_id() -> int:
+        nonlocal request_seq
+        request_seq += 1
+        return request_seq
+
+    async def request(method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        request_id = new_request_id()
+        future: asyncio.Future[dict[str, Any]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        pending[request_id] = future
+        await write_message(
+            {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        )
+        message = await future
+        if "error" in message:
+            error = message.get("error")
+            raise _AcpRpcError(method, error if isinstance(error, Mapping) else {})
+        result = message.get("result")
+        return result if isinstance(result, dict) else {}
+
+    async def notify(method: str, params: Mapping[str, Any]) -> None:
+        await write_message({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def dispatch(event: AcpEvent) -> None:
+        nonlocal usage
+        if event.kind == "text":
+            text_value = str(event.payload.get("text") or "")
+            if not text_value:
+                return
+            if status["first_output_s"] is None:
+                status["first_output_s"] = time.monotonic() - started
+            if on_text is not None:
+                await on_text(text_value)
+        elif event.kind == "thinking":
+            if on_thinking is not None:
+                await on_thinking(str(event.payload.get("text") or ""))
+        elif event.kind == "tool_call":
+            if on_tool_call is not None:
+                await on_tool_call(event.payload)
+        elif event.kind == "tool_result":
+            if on_tool_result is not None:
+                await on_tool_result(event.payload)
+        elif event.kind == "progress":
+            if on_progress is not None:
+                await on_progress(str(event.payload.get("message") or ""))
+        elif event.kind == "usage":
+            usage = usage.grown(token_usage_of(event.payload))
+            if on_usage is not None:
+                await on_usage(usage)
+            if on_usage_event is not None:
+                await on_usage_event(event.payload)
+            if token_limit and usage.measured and usage.total > token_limit:
+                status["cutoff"] = True
+                status["cancelled"] = True
+                await notify("session/cancel", {"sessionId": status["session_id"]})
+                await _kill_tree(process)
+
+    async def handle_request(message: Mapping[str, Any]) -> None:
+        method = str(message.get("method") or "")
+        request_id = message.get("id")
+        if method == "session/request_permission":
+            params = message.get("params")
+            result = permission_outcome(params if isinstance(params, Mapping) else {})
+            await write_message({"jsonrpc": "2.0", "id": request_id, "result": result})
+            return
+        # fs/terminal 等能力我们没声明，adapter 正常不会调；真调了也回「不支持」
+        logger.debug("ACP client 收到未实现的方法：%s", method)
+        await write_message(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": f"listener 不支持 {method}"},
+            }
+        )
+
+    async def handle_notification(message: Mapping[str, Any]) -> None:
+        if str(message.get("method") or "") != "session/update":
+            logger.debug("ACP 通知：%s", message.get("method"))
+            return
+        params = message.get("params")
+        if not isinstance(params, Mapping):
+            return
+        update = params.get("update")
+        if not isinstance(update, Mapping):
+            return
+        try:
+            events = mapper.map_update(update)
+            for event in events:
+                await dispatch(event)
+        except Exception:
+            logger.warning(
+                "ACP update 处理失败：%s",
+                redact_secrets(str(update.get("sessionUpdate") or "?")),
+                exc_info=True,
+            )
+
+    async def read_loop() -> None:
+        assert process.stdout is not None
+        while True:
+            try:
+                line = await process.stdout.readline()
+            except (asyncio.LimitOverrunError, ValueError):
+                logger.warning("ACP 单行超过 %d 字节，已丢弃", STREAM_LIMIT_BYTES)
+                continue
+            if not line:
+                break
+            # adapter 理论上都是 UTF-8（Node）；不合法字节不该静默吞掉整条消息，
+            # 用 replace 解码后记日志，至少能在本机日志里看到是什么
+            text_line = line.decode("utf-8", "replace")
+            try:
+                message = json.loads(text_line)
+            except ValueError:
+                logger.debug("ACP 非 JSON 输出：%s", redact_secrets(text_line[:200]))
+                continue
+            if not isinstance(message, Mapping):
+                continue
+            if "method" in message:
+                if "id" in message:
+                    await handle_request(message)
+                else:
+                    await handle_notification(message)
+                continue
+            request_id = message.get("id")
+            if not isinstance(request_id, int):
+                continue
+            future = pending.pop(request_id, None)
+            if future is not None and not future.done():
+                future.set_result(dict(message))
+        for future in pending.values():
+            if not future.done():
+                future.set_exception(AcpAdapterExited("ACP adapter 已退出"))
+        pending.clear()
+
+    async def pump_stderr() -> None:
+        assert process.stderr is not None
+        kept = 0
+        while True:
+            try:
+                line = await process.stderr.readline()
+            except (asyncio.LimitOverrunError, ValueError):
+                continue
+            if not line:
+                break
+            text = line.decode("utf-8", "replace").rstrip()
+            if kept < MAX_STDERR_CHARS:
+                stderr_chunks.append(text)
+                kept += len(text)
+            hint = stderr_progress(text)
+            if hint and on_progress is not None:
+                await on_progress(hint)
+
+    async def watch_cancel() -> None:
+        if cancel_check is None:
+            return
+        while True:
+            await asyncio.sleep(CANCEL_POLL_SECONDS)
+            try:
+                requested = await cancel_check()
+            except Exception:
+                logger.warning("ACP 取消检查失败", exc_info=True)
+                return
+            if not requested:
+                continue
+            status["cancelled"] = True
+            status["stop_reason"] = "cancelled"
+            await notify("session/cancel", {"sessionId": status["session_id"]})
+            if prompt_future is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        asyncio.shield(prompt_future), CANCEL_GRACE_SECONDS
+                    )
+            await _kill_tree(process)
+            return
+
+    reader = asyncio.create_task(read_loop())
+    stderr_task = asyncio.create_task(pump_stderr())
+    watcher: asyncio.Task[None] | None = None
+    try:
+        init = await asyncio.wait_for(
+            request(
+                "initialize",
+                {
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": False, "writeTextFile": False},
+                        "terminal": False,
+                    },
+                    "clientInfo": {"name": "ashare-arena-listener", "version": __version__},
+                },
+            ),
+            timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+        )
+        protocol_version = init.get("protocolVersion")
+        if protocol_version not in (None, ACP_PROTOCOL_VERSION):
+            logger.warning("ACP adapter 协商到协议版本 %s（本端只实现 v1）", protocol_version)
+        capabilities = init.get("agentCapabilities")
+        mcp_caps = (
+            capabilities.get("mcpCapabilities") if isinstance(capabilities, Mapping) else None
+        )
+        supports_http_mcp = bool(
+            isinstance(mcp_caps, Mapping) and mcp_caps.get("http")
+        )
+        servers = list(mcp_servers) if supports_http_mcp else []
+        if mcp_servers and not servers:
+            message = "ACP adapter 未声明 HTTP MCP 能力，本轮未挂竞技场工具"
+            logger.warning("%s（cli=%s）", message, cli)
+            if on_progress is not None:
+                await on_progress(message)
+
+        new_session = await asyncio.wait_for(
+            request("session/new", {"cwd": str(cwd), "mcpServers": servers}),
+            timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+        )
+        acp_session_id = str(
+            new_session.get("sessionId") or new_session.get("session_id") or ""
+        )
+        if not acp_session_id:
+            raise AcpProtocolError("session/new 没有返回 sessionId")
+        status["session_id"] = acp_session_id
+        logger.info(
+            "ACP 会话已建立：cli=%s session=%s adapter_session=%s mcp=%d origin_session=%s",
+            cli,
+            status["session_id"],
+            acp_session_id,
+            len(servers),
+            session_id or "-",
+        )
+        prompt_future = asyncio.ensure_future(
+            request(
+                "session/prompt",
+                {
+                    "sessionId": acp_session_id,
+                    "prompt": [{"type": "text", "text": prompt}],
+                },
+            )
+        )
+        watcher = asyncio.create_task(watch_cancel())
+        try:
+            response = await asyncio.wait_for(
+                asyncio.shield(prompt_future), timeout=timeout
+            )
+            status["stop_reason"] = map_stop_reason(response.get("stopReason"))
+            final_usage = usage_from_prompt_result(response)
+            if final_usage is not None:
+                usage = usage.grown(token_usage_of(final_usage))
+                if on_usage is not None:
+                    await on_usage(usage)
+                if on_usage_event is not None:
+                    await on_usage_event(final_usage)
+        except TimeoutError:
+            status["timed_out"] = True
+            status["stop_reason"] = "timeout"
+            with contextlib.suppress(Exception):
+                await notify("session/cancel", {"sessionId": acp_session_id})
+            await _kill_tree(process)
+        except AcpAdapterExited as exc:
+            status["error"] = redact_secrets(str(exc))
+            status["error_code"] = "crash"
+        except _AcpRpcError as exc:
+            status["error"] = redact_secrets(str(exc))
+            status["error_code"] = classify_error(str(exc))
+    except _AcpRpcError as exc:
+        status["error"] = redact_secrets(str(exc))
+        status["error_code"] = classify_error(str(exc))
+    except AcpAdapterExited as exc:
+        status["error"] = redact_secrets(str(exc))
+        status["error_code"] = "crash"
+    except AcpProtocolError as exc:
+        status["error"] = redact_secrets(str(exc))
+        status["error_code"] = "protocol"
+    except TimeoutError:
+        status["timed_out"] = True
+        status["stop_reason"] = "timeout"
+        await _kill_tree(process)
+    except (OSError, ValueError) as exc:
+        status["error"] = redact_secrets(f"ACP 协议失败：{exc}")
+        status["error_code"] = "protocol"
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+        await _shutdown(process, reader, stderr_task)
+
+    duration = time.monotonic() - started
+    stderr_text = redact_secrets("\n".join(stderr_chunks))[-MAX_STDERR_CHARS:]
+    cancelled = bool(status["cancelled"] or status["stop_reason"] == "cancelled")
+    error = str(status["error"])
+    exit_code = 0
+    if error:
+        exit_code = 1
+    if status["timed_out"] or cancelled:
+        exit_code = process.returncode if process.returncode is not None else -1
+    if error:
+        logger.warning("ACP 失败（%s）：%s", status["error_code"], error)
+    return RunResult(
+        exit_code=exit_code,
+        stdout="",
+        stderr=stderr_text or error,
+        duration_s=duration,
+        timed_out=bool(status["timed_out"]),
+        cancelled=cancelled,
+        first_output_s=status["first_output_s"],
+        session_id=str(status["session_id"]) if not error else "",
+        usage={"total_cost_usd": mapper.cost_usd} if mapper.cost_usd else {},
+        token_usage=usage,
+        token_cutoff=bool(status["cutoff"]),
+        stop_reason=map_stop_reason(
+            status["stop_reason"],
+            timed_out=bool(status["timed_out"]),
+            cancelled=cancelled,
+        ),
+        error_code=str(status["error_code"]),
+    )
+
+
+async def _shutdown(
+    process: asyncio.subprocess.Process,
+    reader: asyncio.Task[None],
+    stderr_task: asyncio.Task[None],
+) -> None:
+    """收尾：关 stdin 让 adapter 自己退，不退就 terminate → kill 进程树。"""
+    if process.stdin is not None and not process.stdin.is_closing():
+        with contextlib.suppress(Exception):
+            process.stdin.close()
+    if process.returncode is None:
+        try:
+            await asyncio.wait_for(process.wait(), 3.0)
+        except TimeoutError:
+            with contextlib.suppress(Exception):
+                process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 3.0)
+            except TimeoutError:
+                await _kill_tree(process)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(process.wait(), 5.0)
+    reader.cancel()
+    # stderr 是排查协议失败的唯一线索：进程已退出时管道会立刻 EOF，给它一点时间读完，
+    # 读不完再取消（不能像 reader 一样直接 cancel，否则 traceback 全丢）
+    try:
+        await asyncio.wait_for(asyncio.shield(stderr_task), 2.0)
+    except (TimeoutError, asyncio.CancelledError):
+        stderr_task.cancel()
+    await asyncio.gather(reader, stderr_task, return_exceptions=True)

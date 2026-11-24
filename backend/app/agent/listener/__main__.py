@@ -89,6 +89,24 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
     parser.add_argument("--no-sse", action="store_true", help="只用轮询，不开长连接")
     parser.add_argument("--once", action="store_true", help="跑完一批就退出（自测/手跑）")
     parser.add_argument(
+        "--transport",
+        default="",
+        choices=("", "auto", "cli", "acp"),
+        help=(
+            "唤起传输层：auto（默认，探测到 claude-agent-acp / codex-acp 就走 ACP，"
+            "探测不到或起不来降级 cli 并在进度里说明）/ cli（只跑 CLI）/ "
+            "acp（强制 ACP，adapter 缺失算本轮错误）。留空读 ARENA_AGENT_TRANSPORT"
+        ),
+    )
+    parser.add_argument(
+        "--acp-command",
+        default="",
+        help=(
+            "ACP adapter 可执行文件路径（最高优先级）；留空读 ARENA_ACP_CLAUDE / "
+            "ARENA_ACP_CODEX，再退回 PATH 里的 claude-agent-acp / codex-acp"
+        ),
+    )
+    parser.add_argument(
         "--no-auto-update",
         action="store_true",
         help="关掉自动更新（默认空闲时会自己换成服务端最新版并退出等重启）",
@@ -111,6 +129,8 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
         use_sse=not args.no_sse,
         once=args.once,
         auto_update=_auto_update_enabled(args),
+        transport=args.transport,
+        acp_command=args.acp_command,
     )
 
 
@@ -161,6 +181,8 @@ def _multi_configs(args: argparse.Namespace, keys: list[str]) -> list[ListenerCo
             use_sse=not args.no_sse,
             once=args.once,
             auto_update=_auto_update_enabled(args),
+            transport=getattr(args, "transport", ""),
+            acp_command=getattr(args, "acp_command", ""),
         )
         for i, key in enumerate(keys)
     ]

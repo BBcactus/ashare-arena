@@ -26,12 +26,23 @@ from typing import Any
 import httpx
 
 from app.agent.listener import updater
+from app.agent.listener.acp import (
+    ACP_CLI_NAMES,
+    TRANSPORT_ACP,
+    TRANSPORT_AUTO,
+    TRANSPORT_CLI,
+    arena_mcp_servers,
+    detect_adapter,
+    resolve_transport,
+    run_acp_streaming,
+)
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
 from app.agent.listener.runner import (
     CHAT_RUN_TIMEOUT_SECONDS,
     PRESETS,
     CliPreset,
+    RunResult,
     claude_session_args,
     resume_command,
     run_cli_streaming,
@@ -59,6 +70,12 @@ UPDATE_RETRY_SECONDS = 600.0
 MAX_DRAIN_CLAIMS = 20
 #: 离线队列合并上限：一次最多把多少条未处理用户消息合成一轮 prompt
 MERGE_MAX_DIRECTIVES = 50
+#: ACP 起不来时给人看的一句话（error_code → 中文归因，进 progress 与日志）
+_ACP_FAILURE_HINTS = {
+    "crash": "adapter 启动失败",
+    "auth": "adapter 未登录或认证失败",
+    "protocol": "adapter 协议不兼容",
+}
 
 
 def parseable_output(text: str) -> str:
@@ -152,6 +169,12 @@ class ListenerConfig:
     #: 自动更新开关：环境变量 `ARENA_NO_AUTO_UPDATE=1` 或 `--no-auto-update` 关掉。
     #: 关掉后只在 `/listener/status` 里提示"可更新"，由用户手动 `-Action update`。
     auto_update: bool = True
+    #: 传输层：`auto`（默认：探测到 adapter 就走 ACP，探测不到/起不来降级 cli 并说明原因）/
+    #: `cli`（强制现有行为）/ `acp`（强制 ACP，adapter 缺失算该轮错误）。见 listener/acp/detect.py。
+    transport: str = "auto"
+    #: ACP adapter 可执行文件（最高优先级）；留空则 ARENA_ACP_CLAUDE/ARENA_ACP_CODEX → PATH
+    #: → `~/.arena-runs/acp/`。
+    acp_command: str = ""
 
     @property
     def preset(self) -> CliPreset:
@@ -745,10 +768,40 @@ class Listener:
         )
         preset = self.config.preset
         cli = self.config.cli
+        # 传输层选择（chat 完整档 · ACP）：默认 `auto`——探测到 adapter 就走 ACP，
+        # 探测不到/起不来降级 cli，并把可读原因写进该轮 progress 与日志。显式 `acp` 时
+        # adapter 缺失算**这一轮的错误**（写 error 事件，不悄悄改道）；显式 `cli` 永不尝试 ACP。
+        # 无论哪条路，都只影响这一轮，daemon 不退出、同机其它 agent 不受影响。
+        transport_error = ""
+        transport = TRANSPORT_CLI
+        requested = TRANSPORT_CLI
+        acp_reason = ""
+        try:
+            requested = resolve_transport(cli, configured=self.config.transport)
+        except ValueError as exc:
+            transport_error = str(exc)
+        acp_command = ""
+        # echo / qwen / dsh 之类根本没有 ACP adapter：auto 下就当没这回事，不刷进度噪音
+        if not transport_error and requested != TRANSPORT_CLI and cli in ACP_CLI_NAMES:
+            detection = detect_adapter(cli, configured=self.config.acp_command)
+            if detection["available"]:
+                transport = TRANSPORT_ACP
+                acp_command = str(detection["path"])
+                logger.info(
+                    "transport=acp adapter=%s source=%s", acp_command, detection["source"]
+                )
+            elif requested == TRANSPORT_ACP:
+                transport_error = str(detection["reason"])
+            else:
+                acp_reason = f"ACP 不可用：{detection['reason']}，已降级 cli"
+                logger.warning("transport=cli %s", acp_reason)
+        logger.info(
+            "transport=%s（请求 %s）adapter=%s", transport, requested, acp_command or "-"
+        )
         # claude 的全局配置里没有竞技场 MCP：每次唤起显式挂上（--strict-mcp-config 顺带挡掉无关 MCP）；
         # 对话轮（human）再裁掉与交易无关的内置工具，压 token（见 docs/agent-chat-latency.md §D）。
         extra_args: tuple[str, ...] = ()
-        if cli == "claude":
+        if transport == TRANSPORT_CLI and cli == "claude":
             extra_args = claude_session_args(
                 python=sys.executable,
                 backend_dir=str(Path(__file__).resolve().parents[3]),
@@ -768,8 +821,15 @@ class Listener:
                 self.client,
                 batch_id=batch_id,
                 run_id=str(item.get("run_id") or session_id),
+                # ACP 用 schema 里的 `text` 与原生 id（{run}:{kind}:{native_id}）；
+                # CLI 保持 `delta` + 递增序号，老前端/老服务端零变化。
+                text_kind="text" if transport == TRANSPORT_ACP else "delta",
+                native_ids=transport == TRANSPORT_ACP,
             )
             await writer.start()
+            if acp_reason:
+                # 降级要让人看得见：前端进度条上一句可读的话，日志里同时有全因
+                await writer.progress(acp_reason)
         else:
             # 旧链路：先开一条 agent 消息，CLI 每吐一行就往回追加
             message_id = await self.client.start_message("…")
@@ -783,6 +843,16 @@ class Listener:
             elif message_id is not None:
                 await self.client.chunk(message_id, delta)
 
+        async def on_turn_text(text: str) -> None:
+            # ACP 的 agent_message_chunk：正文同样进 streamed（done 时服务端物化消息）
+            if not text:
+                return
+            streamed.append(text)
+            if writer is not None:
+                await writer.delta(text)
+            elif message_id is not None:
+                await self.client.chunk(message_id, text)
+
         async def on_progress(message: str) -> None:
             if writer is not None:
                 await writer.progress(message)
@@ -792,10 +862,27 @@ class Listener:
             if writer is not None:
                 await writer.thinking(text)
 
+        async def on_thinking_delta(text: str) -> None:
+            # ACP 的 agent_thought_chunk 是逐字增量；对话轮直传 delta，唤醒轮不展示
+            if writer is not None:
+                await writer.thinking_delta(text)
+
         async def on_block(block: dict) -> None:
             # MCP 工具结果映射的结构化卡片（trade / quote）
             if writer is not None:
                 await writer.block(block)
+
+        async def on_tool_call(payload: dict[str, Any]) -> None:
+            if writer is not None:
+                await writer.tool_call(payload)
+
+        async def on_tool_result(payload: dict[str, Any]) -> None:
+            if writer is not None:
+                await writer.tool_result(payload)
+
+        async def on_usage_event(payload: dict[str, Any]) -> None:
+            if writer is not None:
+                await writer.usage(payload)
 
         async def cancel_requested() -> bool:
             # 用户点「中断」→ 平台写 cancel 事件 → 这里轮询到就杀进程树
@@ -808,11 +895,23 @@ class Listener:
                     self._active_tokens.get(run_id, 0), usage.total
                 )
 
-        # 续用上一轮 CLI 会话（优化项 C）：只补增量 prompt，不重灌四段上下文
-        resume_id = await self.client.cli_session(cli) if preset.resume else ""
+        # 续用上一轮 CLI 会话（优化项 C）：只补增量 prompt，不重灌四段上下文。
+        # ACP 每次唤醒新建 adapter 会话（见 listener/acp.py），不走这条续用路径。
+        resume_id = (
+            await self.client.cli_session(cli)
+            if preset.resume and transport == TRANSPORT_CLI
+            else ""
+        )
+        # ACP 的 adapter 会话号只在**内存里**用于续一段（一轮内多段续跑）；不落服务端
+        acp_session_id = ""
+        # 本轮实际在跑哪条传输：auto 模式下 ACP 起不来会**就地翻成 cli**（见下面降级分支），
+        # 之后的续用/会话号/stop_reason 都按这个变量判断，而不是按最初的选择。
+        use_acp = transport == TRANSPORT_ACP
         attempt = 0
         while True:
-            resumed_command = resume_command(preset, resume_id)
+            resumed_command = (
+                resume_command(preset, resume_id) if not use_acp else None
+            )
             command = (resumed_command or preset.command) + extra_args
             prompt = (
                 build_resume_prompt(ctx, owner_notes=owner_notes)
@@ -825,7 +924,12 @@ class Listener:
                 prompt, encoding="utf-8"
             )
             if writer is not None:
-                await writer.progress("续用上一轮会话" if command else "加载上下文")
+                # CLI 传输保持原文案（command 恒真）；ACP 没有会话续用，按实际状态说
+                await writer.progress(
+                    "续用上一轮会话"
+                    if resumed_command or not use_acp
+                    else "加载上下文"
+                )
             spawn_at = time.monotonic()
             # 对话轮等不起 15 分钟：超时即失败，前端给重试；唤醒轮用平台下发的角色档位
             run_timeout = (
@@ -833,21 +937,80 @@ class Listener:
                 if ctx.origin.startswith("human")
                 else claim_timeout
             )
-            result = await run_cli_streaming(
-                preset,
-                prompt,
-                cwd=agent_dir,
-                env=env,
-                timeout=run_timeout,
-                command=command,
-                token_limit=run_token_limit,
-                on_line=on_line,
-                on_progress=on_progress,
-                on_thinking=on_thinking,
-                on_block=on_block,
-                on_usage=on_usage,
-                cancel_check=cancel_requested if writer is not None else None,
-            )
+            if use_acp or transport_error:
+                if transport_error:
+                    # adapter 缺失/配置错：把可读原因作为本轮结果，交给下面统一的失败分支落事件
+                    result = RunResult(
+                        exit_code=127,
+                        stdout="",
+                        stderr=transport_error,
+                        duration_s=0.0,
+                        error_code="auth" if "认证" in transport_error else "crash",
+                    )
+                else:
+                    result = await run_acp_streaming(
+                        cli=cli,
+                        command=acp_command,
+                        prompt=prompt,
+                        cwd=agent_dir,
+                        session_id=acp_session_id or session_id,
+                        mcp_servers=arena_mcp_servers(
+                            self.config.base_url,
+                            api_key=self.config.api_key,
+                            session_id=session_id,
+                        ),
+                        env=env,
+                        timeout=run_timeout,
+                        token_limit=run_token_limit,
+                        on_text=on_turn_text,
+                        on_thinking=on_thinking_delta,
+                        on_tool_call=on_tool_call,
+                        on_tool_result=on_tool_result,
+                        on_usage_event=on_usage_event,
+                        on_progress=on_progress,
+                        on_usage=on_usage,
+                        cancel_check=cancel_requested if writer is not None else None,
+                    )
+                    acp_session_id = result.session_id or acp_session_id
+            else:
+                result = await run_cli_streaming(
+                    preset,
+                    prompt,
+                    cwd=agent_dir,
+                    env=env,
+                    timeout=run_timeout,
+                    command=command,
+                    token_limit=run_token_limit,
+                    on_line=on_line,
+                    on_progress=on_progress,
+                    on_thinking=on_thinking,
+                    on_block=on_block,
+                    on_usage=on_usage,
+                    cancel_check=cancel_requested if writer is not None else None,
+                )
+            # auto 模式：ACP 起不来（adapter 崩了 / 没登录 / 协议对不上）就**本轮降级 cli**，
+            # 装了 adapter 却跑不通时至少这一轮对话不丢；显式 --transport acp 不降级（上面已落错）。
+            if (
+                requested == TRANSPORT_AUTO
+                and use_acp
+                and result.error_code in ("crash", "auth", "protocol")
+            ):
+                logger.warning(
+                    "ACP 起不来（%s），本轮降级 cli：%s",
+                    result.error_code,
+                    result.stderr.strip()[-200:] or result.error_code,
+                )
+                use_acp = False
+                transport = TRANSPORT_CLI
+                streamed.clear()
+                if writer is not None:
+                    writer.use_cli_transport()
+                    await writer.start()  # reset：覆盖刚才 ACP 流出去的半截内容
+                    await writer.progress(
+                        f"ACP 起不来（{_ACP_FAILURE_HINTS.get(result.error_code, result.error_code)}），"
+                        "本轮已降级 cli 继续"
+                    )
+                continue
             # 用户中断/超时不是「会话过期」，别重跑（重跑会立刻又被杀，白烧一次）
             if (
                 resumed_command
@@ -881,6 +1044,8 @@ class Listener:
                 # 对话轮不续跑：owner 在等回话，240s 到了就该给他「重试」而不是再挂 4 分钟
                 and not ctx.origin.startswith("human")
                 and preset.resume
+                # 续跑靠的是 CLI 会话号，ACP 没有这条路径（adapter 进程已死）
+                and not use_acp
                 and result.session_id
                 and resumes_used < resume_budget
             ):
@@ -911,7 +1076,8 @@ class Listener:
                 continue
             break
 
-        if result.session_id and not result.cancelled:
+        # ACP 的会话号不进服务端：一轮内多段续跑用它，但下一轮重新 session/new
+        if result.session_id and not result.cancelled and not use_acp:
             # 中断的会话号不值得续用（下次还是新的一轮）
             await self.client.set_cli_session(cli, result.session_id)
         # 「跑到档位上限被中止」= partial：唤醒轮才适用。对话轮超时仍是失败（owner 在等回话）。
@@ -987,11 +1153,26 @@ class Listener:
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
+            elif result.error_code and (use_acp or transport_error):
+                # ACP 传输层失败（adapter 缺失 / 认证 / 协议）：分类进事件 payload，
+                # 前端据此提示「去登录」「重试」而不是笼统一句失败。
+                failed_output = True
+                await writer.error(
+                    parseable_output(result.stderr)[-800:]
+                    or "ACP adapter 失败，见本机日志",
+                    code=result.error_code,
+                    retryable=result.error_code in ("rate_limit", "timeout", "crash"),
+                    exit_code=result.exit_code,
+                    duration_s=round(result.duration_s, 1),
+                    timing=timing,
+                )
             elif text:
                 turn_extra: dict[str, Any] = {}
                 merged_batch_ids = ctx.event_payload.get("merged_batch_ids")
                 if merged_batch_ids:
                     turn_extra["merged_batch_ids"] = list(merged_batch_ids)
+                if use_acp and result.stop_reason:
+                    turn_extra["stop_reason"] = result.stop_reason
                 await writer.done(
                     text,
                     exit_code=result.exit_code,

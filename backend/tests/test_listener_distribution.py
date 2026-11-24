@@ -32,6 +32,10 @@ def test_zip_keeps_package_layout_for_absolute_imports() -> None:
     assert "run_listener.py" in names
     # 命名规则在 shared/kernel：listener 包与安装脚本共用同一份，不能各写各的
     assert "app/shared/kernel/agent_naming.py" in names
+    # 子包也要打进去（ACP 拆成了 acp/detect.py + acp/transport.py），漏了运行包直接 ImportError
+    assert "app/agent/listener/acp/__init__.py" in names
+    assert "app/agent/listener/acp/detect.py" in names
+    assert "app/agent/listener/acp/transport.py" in names
 
 
 def test_zip_is_self_contained() -> None:

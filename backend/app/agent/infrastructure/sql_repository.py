@@ -1060,7 +1060,8 @@ class SqlConversationRepository:
         )
         buf = ""
         for event in events:
-            if event.kind == ConversationEventKind.DELTA:
+            # `text` 是 ACP 传输的正文 kind（与 `delta` 同义），两条都拼
+            if event.kind in (ConversationEventKind.DELTA, ConversationEventKind.TEXT):
                 buf += str(event.payload.get("text") or "")
             elif event.kind == ConversationEventKind.RESET:
                 buf = str(event.payload.get("text") or "")
