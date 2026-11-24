@@ -105,6 +105,14 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
               {online ? "在线" : "离线"}
             </Badge>
             <Badge variant="outline">{me.auto_level}</Badge>
+            {me.skill_outdated ? (
+              <span
+                className="text-[11px] text-amber-600"
+                title={`本机 ${me.skill_version ?? "未知"}，服务端已到 ${me.latest_skill_version ?? ""}；listener 会自动同步`}
+              >
+                skill 落后 v{me.latest_skill_version ?? "?"}
+              </span>
+            ) : null}
           </div>
         </div>
       </div>

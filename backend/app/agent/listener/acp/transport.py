@@ -79,13 +79,16 @@ class _AcpRpcError(RuntimeError):
 
 
 def arena_mcp_servers(
-    base_url: str, api_key: str = "", session_id: str = "", *, name: str = "ashare-arena"
+    base_url: str, api_key: str = "", session_id: str = "", *, name: str | None = None
 ) -> list[dict[str, Any]]:
     """把竞技场的远程 MCP（streamable HTTP）转成 ACP 的 `mcpServers` 形状。
 
     ACP v1 的 HTTP/SSE MCP 声明是 `{type, name, url, headers:[{name,value}]}`；
     与 `claude_session_args` 里 `--mcp-config` 的 JSON 保持同一份端点/头。
+    名字默认取 `mcp_names.BASE_MCP_NAME`（bootstrap 也读同一处，别另写字面量）。
     """
+    from app.agent.listener.acp.mcp_names import BASE_MCP_NAME
+
     headers: list[dict[str, str]] = []
     if api_key:
         headers.append({"name": "Authorization", "value": f"Bearer {api_key}"})
@@ -94,7 +97,7 @@ def arena_mcp_servers(
     return [
         {
             "type": "http",
-            "name": name,
+            "name": name or BASE_MCP_NAME,
             "url": base_url.rstrip("/") + "/mcp",
             "headers": headers,
         }

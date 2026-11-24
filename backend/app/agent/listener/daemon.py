@@ -48,6 +48,7 @@ from app.agent.listener.runner import (
     resume_command,
     run_cli_streaming,
 )
+from app.agent.listener.skill_sync import SkillSyncer
 from app.agent.listener.turn import TurnWriter
 from app.agent.listener.usage import TokenUsage
 
@@ -176,6 +177,13 @@ class ListenerConfig:
     #: ACP adapter 可执行文件（最高优先级）；留空则 ARENA_ACP_CLAUDE/ARENA_ACP_CODEX → PATH
     #: → `~/.arena-runs/acp/`。
     acp_command: str = ""
+    #: 技能包自动同步（item 199）：启动时 + 每 `skill_sync_hours` 比对服务端版本，
+    #: 不一致就下载并原子替换 `<skills_dir>/ashare-arena/`。`ARENA_SKILL_AUTOSYNC=0` 关闭。
+    skill_sync: bool = True
+    skill_sync_hours: float = 6.0
+    #: 客户端技能目录根（Claude Code 是 `~/.claude/skills`；包解到其下的 ashare-arena/）。
+    #: 用 `ARENA_SKILL_DIR` 可指向别的客户端目录；测试也用它隔离，绝不碰真机目录。
+    skills_dir: Path = field(default_factory=lambda: Path.home() / ".claude" / "skills")
 
     @property
     def preset(self) -> CliPreset:
@@ -320,6 +328,14 @@ class Listener:
         #: 一轮 20 分钟的研究在 `wake.done` 之前也能看到进度（item 111 / S3）。
         self._active_tokens: dict[int, int] = {}
         self._last_update_try = 0.0
+        #: 技能包同步（item 199）：启动时 force 一次，之后每 `skill_sync_hours` 比对一次。
+        #: 与运行包自更新是两条独立链路：skill 是文档，换完不用重启进程。
+        self._skill_sync = SkillSyncer(
+            config.skills_dir,
+            self.client,
+            enabled=config.skill_sync,
+            interval_hours=config.skill_sync_hours,
+        )
         #: 退出码：自更新后返回 75，让计划任务 / systemd 把新版本拉起来
         self._exit_code = 0
 
@@ -347,7 +363,9 @@ class Listener:
             heartbeat_task = asyncio.create_task(
                 self._heartbeat_loop(), name="listener-heartbeat"
             )
-            await self.client.heartbeat()
+            # 启动时对齐一次 skill（后台跑，不挡唤醒）；之后由心跳循环按间隔触发。
+            asyncio.create_task(self._maybe_sync_skill(force=True), name="listener-skill-sync")
+            await self.client.heartbeat(skill_version=self.skill_version())
             await self._greet()
             try:
                 await self._main_loop()
@@ -445,11 +463,34 @@ class Listener:
         while not self._stop.is_set():
             try:
                 runs, tokens = self._heartbeat_args()
-                payload = await self.client.heartbeat(runs, tokens)
+                payload = await self.client.heartbeat(
+                    runs, tokens, skill_version=self.skill_version()
+                )
                 await self._maybe_auto_update(payload)
+                await self._maybe_sync_skill()
             except Exception:  # noqa: BLE001
                 logger.debug("心跳失败，下轮重试")
             await asyncio.sleep(HEARTBEAT_SECONDS)
+
+    def skill_version(self) -> str:
+        """本机技能包版本（心跳自报，服务端据此提示「skill 落后」）。
+
+        **读盘而不是记内存**：同步器换完目录，下一次心跳就该是新值；没装/清单坏了返回
+        空串，服务端按「不知道」处理，不把老 listener 误判成落后。
+        """
+        return self._skill_sync.local_version()
+
+    async def _maybe_sync_skill(self, *, force: bool = False) -> None:
+        """把本机 skill 对齐服务端（启动一次 + 每 `skill_sync_hours` 一次）。
+
+        失败只 warning（`SkillSyncer` 内部退避），**不进唤醒链路**：技能包旧了照样能
+        下单，网络抖一下不能让 listener 退出或漏掉一轮唤醒。
+        """
+        if not self.config.skill_sync:
+            return
+        new_version = await self._skill_sync.maybe_sync(force=force)
+        if new_version:
+            await self.client.say(f"skill 已更新到 v{new_version}")
 
     async def _maybe_auto_update(self, payload: dict | None) -> None:
         """空闲时把运行包换成服务端最新版，然后退出等待重启（见 updater 模块头）。"""

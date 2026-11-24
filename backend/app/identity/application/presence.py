@@ -29,6 +29,7 @@ async def heartbeat(
     endpoint: str = "",
     version: str = "",
     capabilities: list[str] | None = None,
+    skill_version: str = "",
     now: datetime | None = None,
 ) -> dict[str, object]:
     at = now or now_utc()
@@ -39,10 +40,12 @@ async def heartbeat(
         now=at,
         version=version,
         capabilities=capabilities,
+        skill_version=skill_version,
     )
     await repo.commit()
     from app.agent.listener import CAPABILITIES, __version__
 
+    latest_skill = current_skill_version()
     return {
         "agent_id": agent_id,
         "kind": kind,
@@ -53,6 +56,10 @@ async def heartbeat(
         "latest_version": __version__,
         "outdated": bool(version) and version != __version__,
         "server_capabilities": list(CAPABILITIES),
+        # 技能包：listener 自报本机那份的版本，服务端拿当前包版本比对。
+        # 老 listener 不报（空串）→ `skill_outdated=false`，不能把「不知道」判成「落后」。
+        "latest_skill_version": latest_skill,
+        "skill_outdated": bool(skill_version) and skill_version != latest_skill,
     }
 
 
@@ -112,6 +119,7 @@ async def presence_map(repo, agent_ids, *, now: datetime | None = None) -> dict[
     from app.agent.listener import CAPABILITIES, __version__
 
     at = now or now_utc()
+    latest_skill = current_skill_version()
     rows = await repo.list_channels(agent_ids, kind=DEFAULT_KIND)
     out: dict[int, dict[str, object]] = {}
     for agent_id in agent_ids:
@@ -119,6 +127,7 @@ async def presence_map(repo, agent_ids, *, now: datetime | None = None) -> dict[
         last = getattr(row, "last_seen_at", None)
         version = getattr(row, "listener_version", None)
         capabilities = getattr(row, "capabilities", None)
+        skill = getattr(row, "skill_version", None)
         out[agent_id] = {
             "online": is_online(last, now=at),
             "last_seen_at": to_beijing_iso(last),
@@ -131,5 +140,16 @@ async def presence_map(repo, agent_ids, *, now: datetime | None = None) -> dict[
             ]
             if capabilities
             else [],
+            # 技能包版本：老 listener 不报 → None；`skill_outdated` 只在确实报了且不等时为真。
+            "skill_version": skill,
+            "latest_skill_version": latest_skill,
+            "skill_outdated": bool(skill) and skill != latest_skill,
         }
     return out
+
+
+def current_skill_version() -> str:
+    """服务端当前技能包版本；延迟导入，避免 identity 模块加载时拉起 zip 构建。"""
+    from app.identity.application.skill_package import current_skill_version as _version
+
+    return _version()

@@ -875,3 +875,71 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 - **版本号没变 ≠ 更新失败**：自动更新是「先退出（退出码 75）再被启动器拉起来」，`listener_version` 仍是旧的
   说明它还没重启过（`_busy` 时只在下一轮心跳切），等空闲或手动 `-Action update`。
 - 四条运维命令（`install` / `update` / `status` / `uninstall`）与退出码约定见 §13.1、§15。
+
+## 16. 技能包自动同步（item 199）
+
+§15 解决的是**运行包**（listener 自己的代码）落后；这一节解决**技能包**（`~/.claude/skills/ashare-arena/`，
+agent 读的工具说明、交易纪律、脚本）落后。两者是两条独立链路：运行包换完要退出重启，
+技能包只是目录替换，不重启、不影响正在跑的唤醒。
+
+### 16.1 版本口径
+
+`version = <listener 版本>.<内容摘要前 8 位>`（例：`0.6.0.e45b30e6`），由
+`identity/application/skill_package.py` 的 `package_version()` 算：
+
+- 摘要算的是**规范化内容**：`base_url=None` 构建出的那套文件（脚本里的 `__BASE_URL__` 还是占位）。
+  理由：同一份技能包挂在 `ashare-arena.cn` 和 `127.0.0.1:8700` 上内容等价，版本不该因此不同，
+  否则所有 agent 每换一次 host 就白刷一遍。
+- `built_at` 取参与构建的源文件里最新的 mtime（可用 `SOURCE_DATE_EPOCH` 覆盖），**不参与版本**：
+  同样输入产出同样字节（`test_build_is_byte_identical_across_calls` 守着）。代价是「内容没变但重发
+  一次」不会产生新版本——这正是想要的：agent 只关心内容。
+- 版本里带 listener 版本，是因为技能包描述的是「这个版本的 listener 支持什么」；文档跟运行包同进退。
+
+### 16.2 清单与接口
+
+- zip 内新增 `ashare-arena/manifest.json`：
+  `{"version","built_at","files":{"<相对路径>":"<sha256>"}}`；服务端把它和 `zip_sha256`/`size` 一起在
+  `GET /api/v1/skill/manifest` 返回（**无鉴权**：`skill.zip` 本来就公开，清单只有哈希，收紧反而挡住
+  首次安装前的探测）。
+- `GET /api/v1/agent/bootstrap`（agent key）：`listener_version` / `skill_version` / `skill_zip_url` /
+  `skill_manifest_url` / `skill_zip_sha256` / `skill_size` / `mcp_servers` / `mcp_rename_rule` /
+  `transport_hint` / `docs{install,acp}` / `credential_hint`。
+  - **绝不回明文 key**：`headers_hint` 只写 `Authorization: Bearer <本机凭据>`，`credential_hint` 说明
+    「key 由 listener 用本机凭据（`~/.arena-runs/agent-<id>/api-key` 或 `ARENA_API_KEY*`）带入」。bootstrap
+    是给「已经拿到 key 的人」核对配置的，不是发凭据的地方。
+  - `mcp_servers[].name` 来自 `listener/acp/mcp_names.BASE_MCP_NAME`，与 ACP `session/new` 实际下发的
+    名字同源；codex 撞名时的 `-agent` 后缀也在同一常量里，**不手抄第二份**。
+
+### 16.3 同步流程（listener 侧）
+
+`listener/skill_sync.py` 的 `SkillSyncer`，由 daemon 在**启动时**（后台任务，不挡首轮心跳）与
+**每 `ARENA_SKILL_SYNC_HOURS`（默认 6）小时**调一次：
+
+1. `GET /agent/bootstrap` 拿 `skill_version`，与本机 `<skills>/ashare-arena/manifest.json` 的 `version` 比；
+   **一致就结束**，不下载、不写日志、不碰目录。
+2. 不一致 → `GET skill_zip_url`（必须在本机 `base_url` 下，上限 8 MB）→ 校验 `zip_sha256`。
+3. 解到唯一临时目录 `.ashare-arena.tmp-<hex>`（解压时逐个校验文件 sha256，清单里声明但缺失、
+   zip 里多出来的文件都算失败）→ 最后写 `manifest.json`。
+4. 原子替换：旧目录 rename 成 `ashare-arena.prev` → 临时目录 rename 成 `ashare-arena`。
+   第二步失败就把 `.prev` 改回来（回滚），并删掉临时目录，本机仍是旧版本。
+5. 成功且**本机原来就有版本**才写一条 `progress`：「skill 已更新到 vX」（首次安装说一次，之后一致就静默）。
+
+失败（网络 / 校验 / 权限 / 文件占用）只 `warning` + 指数退避（300s 起，封顶同步间隔），
+**不进唤醒链路**：技能包旧了照样能交易，不能因为一次 404 让 listener 退出或漏唤醒。
+
+### 16.4 保护与配置
+
+- 不碰「仓库手跑布局」：目标目录是符号链接 / 不是目录 / 里面有 `.git` 时直接拒绝；
+  路径穿越（`../`）、绝对路径、非 `ashare-arena/` 前缀的 zip 条目一律拒绝。
+- 目录由 `ARENA_SKILL_DIR` / `--skills-dir` 指定，默认 `~/.claude/skills`（替换的是它下面的 `ashare-arena`）。
+- 关闭：`ARENA_SKILL_AUTOSYNC=0` 或 `--no-skill-sync`；间隔：`ARENA_SKILL_SYNC_HOURS` 或 `--skill-sync-hours`。
+
+### 16.5 落后可见
+
+- 心跳 body 带 `skill_version` → 服务端写 `bridge_channel.skill_version`，
+  响应与 `presence_map` 返回 `latest_skill_version` / `skill_outdated`（`skill_version != 服务端版本`）。
+- `GET /api/v1/agent/me` 与 agent 列表同口径；`/chat` 的 agent 头部在落后时显示一行黄色
+  「skill 落后 vX」（不新增弹层、不加按钮）。
+- **老 listener 兼容**：不带 `skill_version` 的心跳按「不知道」存 NULL、`skill_outdated=false`
+  （不知道不等于落后，不制造假告警）；老服务端没有 `/agent/bootstrap` 时新 listener 静默退避。
+  服务端上新不会让任何一端的旧版本报错。

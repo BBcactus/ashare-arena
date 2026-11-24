@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 #: SSE 读超时要比服务端心跳间隔（15s）宽，否则会把正常静默当断线
 SSE_READ_TIMEOUT_SECONDS = 60.0
+#: 技能包下载上限：正常包几百 KB，超过这个数说明下到了错误页面/代理，直接拒绝
+MAX_SKILL_ZIP_BYTES = 8 * 1024 * 1024
 
 
 class ArenaError(RuntimeError):
@@ -166,6 +168,7 @@ class ArenaClient:
         self,
         active_runs: Sequence[int] = (),
         run_tokens: Mapping[int, int] | None = None,
+        skill_version: str = "",
     ) -> dict | None:
         """打一次在线心跳（失败静默：在线只是观测，不影响干活）。
 
@@ -175,6 +178,9 @@ class ArenaClient:
 
         `run_tokens`（`{run_id: 本轮累计 token}`，item 111 / S3）只报**正在跑的**那几条：
         一轮 20 分钟的研究在收尾前也要能看到进度。老平台不认这个字段，多传无副作用。
+
+        `skill_version`（item 199）是本机技能包版本，服务端拿它比对当前包并给出
+        「skill 落后」提示；读不到 manifest 时传空串，服务端按「不知道」处理。
         """
         from app.agent.listener import CAPABILITIES, __version__
 
@@ -184,6 +190,8 @@ class ArenaClient:
             "capabilities": list(CAPABILITIES),
             "active_runs": sorted(active_runs),
         }
+        if skill_version:
+            body["skill_version"] = skill_version
         progress = {
             int(run_id): int(tokens)
             for run_id, tokens in (run_tokens or {}).items()
@@ -207,6 +215,51 @@ class ArenaClient:
             return response.content
         except Exception:  # noqa: BLE001 - 更新失败只是这次不更，下次心跳再试
             return None
+
+    async def bootstrap(self) -> dict[str, Any] | None:
+        """服务端下发的启动自检包：版本 / 技能包地址与哈希 / MCP 挂载。
+
+        向后兼容的两边都在这儿：老平台没有这个接口 → 404 → 返回 None，listener 静默
+        跳过技能包同步，唤醒与对话完全不受影响；新版 listener 也不会因为平台旧而报错。
+        """
+        try:
+            response = await self._shared().get(
+                self._url("/agent/bootstrap"), headers=self._headers
+            )
+        except Exception:  # noqa: BLE001 - 网络抖动按「这次不同步」处理
+            return None
+        if response.status_code == 404:
+            return None
+        try:
+            response.raise_for_status()
+            return self._unwrap(response.json())
+        except (httpx.HTTPError, ValueError, ArenaError):
+            logger.debug("bootstrap 不可用：%s", response.status_code)
+            return None
+
+    async def fetch_skill_zip(self, url: str) -> bytes | None:
+        """按 bootstrap 给的地址下载技能包；只允许平台自己的域名，失败返回 None。
+
+        为什么要限域名：`skill_zip_url` 来自服务端响应，万一被改成外部地址，listener
+        会带着 apikey 去请求第三方——这里硬拦一道，只认 `base_url` 下的地址。
+        """
+        base = self.base_url + "/"
+        if not url.startswith(base):
+            logger.warning("技能包地址不在平台域名下，拒绝下载：%s", url)
+            return None
+        try:
+            response = await self._shared().get(url, headers=self._headers)
+            response.raise_for_status()
+        except Exception:  # noqa: BLE001 - 下载失败由调用方退避重试
+            return None
+        if len(response.content) > MAX_SKILL_ZIP_BYTES:
+            logger.warning(
+                "技能包异常大（%d 字节 > %d），拒绝安装",
+                len(response.content),
+                MAX_SKILL_ZIP_BYTES,
+            )
+            return None
+        return response.content
 
     async def say(self, content: str) -> dict | None:
         """往会话里发一条 agent 消息（listener 上线/下线都该让用户看得见）。"""

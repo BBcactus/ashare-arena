@@ -18,19 +18,27 @@ description，agent 不会主动用它。
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import io
+import json
 import logging
+import os
 import re
 import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "MANIFEST_NAME",
     "PACKAGE_NAME",
     "REFERENCE_SIZE_BUDGET",
     "SKILL_FRONTMATTER",
     "TOOL_REF_FILES",
+    "build_skill_manifest",
     "build_skill_zip",
+    "current_skill_version",
     "render_skill_body",
     "render_skill_md",
 ]
@@ -38,6 +46,8 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 PACKAGE_NAME = "ashare-arena"
+#: 包内清单：版本 + 每个文件的 sha256。listener 靠它判断「本机这份是不是最新」。
+MANIFEST_NAME = "manifest.json"
 #: 固定时间戳（zip 最小可表示时间）：保证同样输入产出同样字节，测试可直接断言。
 _FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 #: 单份 reference 的字节上限（10KB ≈ 3k token）。拆分的唯一目的是让 agent 只读用得上的一份。
@@ -487,13 +497,107 @@ def _package_files(base_url: str | None) -> dict[str, str]:
     return files
 
 
-def build_skill_zip(base_url: str | None = None) -> bytes:
-    """整个技能包（`ashare-arena/…`）。`base_url` 为空时脚本里保留 `__BASE_URL__` 占位。"""
+# ---------------------------------------------------------------- 版本与清单
+#
+# 版本口径：`<listener 版本>.<内容摘要前 8 位>`。
+# - 内容摘要算的是**规范化**内容（`base_url=None`，脚本里是 `__BASE_URL__` 占位）：
+#   同一个包装在不同域名的平台上版本必须一样，否则「本机落后」会被 host 差异刷成假警报。
+# - 摘要只覆盖包内文件（不含 `manifest.json` 自己），所以「内容变了版本才变」。
+# - `built_at` 取构建源文件的最新 mtime（可用 SOURCE_DATE_EPOCH 钉死），**不参与版本**：
+#   它只回答「这份包是什么时候的源」，克隆一次时间就变，拿它算版本会让每次部署都换版本。
+_PACKAGE_SOURCE_DOCS = ("mcp-tools.md", "risk-control.md", "agent-wake-flow.md", "agent-memory.md")
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _built_at() -> str:
+    """构建时刻（UTC，秒级）：源文件最新 mtime；都没有就退回 epoch。
+
+    为什么不取 `now()`：`build_skill_zip` 的既有约束是「同样的输入产出同样的字节」，
+    两次请求必须字节相等，否则 ETag / 缓存 / 客户端校验全是假的。
+    """
+    epoch = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    if epoch.isdigit():
+        return datetime.fromtimestamp(int(epoch), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stamps: list[float] = []
+    root = _repo_root()
+    candidates = [_SKILL_FILE, Path(__file__)]
+    if root is not None:
+        candidates.extend(root / "docs" / name for name in _PACKAGE_SOURCE_DOCS)
+        candidates.append(root / "backend" / "app" / "agent" / "listener" / "install_scripts.py")
+        candidates.append(root / "backend" / "app" / "strategy" / "infrastructure" / "seed.py")
+    for path in candidates:
+        try:
+            stamps.append(path.stat().st_mtime)
+        except OSError:
+            continue
+    if not stamps:
+        return "1970-01-01T00:00:00Z"
+    return datetime.fromtimestamp(max(stamps), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def package_version(files: dict[str, str]) -> str:
+    """`<listener 版本>.<内容摘要 8 位>`；`files` 必须是规范化内容（`base_url=None`）。"""
+    from app.agent.listener import __version__ as listener_version
+
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(_sha256_hex(files[name].encode("utf-8")).encode("ascii"))
+        digest.update(b"\n")
+    return f"{listener_version}.{digest.hexdigest()[:8]}"
+
+
+def _manifest_for(files: dict[str, str], *, version: str) -> dict[str, Any]:
+    return {
+        "version": version,
+        "built_at": _built_at(),
+        "files": {name: _sha256_hex(content.encode("utf-8")) for name, content in files.items()},
+    }
+
+
+def _build_package(base_url: str | None) -> tuple[bytes, dict[str, Any]]:
+    """一次构建产出（zip 字节, 清单）；清单额外带 `zip_sha256` 供 listener 下载后校验。"""
+    files = _package_files(base_url)
+    manifest = _manifest_for(files, version=package_version(_package_files(None)))
+    payload = dict(files)
+    # 清单本身不在 `files` 里：它不能给自己算哈希。写进 zip 时用稳定序列化。
+    payload[MANIFEST_NAME] = json.dumps(
+        manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ) + "\n"
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name, content in _package_files(base_url).items():
+        for name, content in payload.items():
             info = zipfile.ZipInfo(f"{PACKAGE_NAME}/{name}", date_time=_FIXED_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             archive.writestr(info, content.encode("utf-8"))
-    return buffer.getvalue()
+    data = buffer.getvalue()
+    return data, {**manifest, "zip_sha256": _sha256_hex(data), "size": len(data)}
+
+
+def build_skill_zip(base_url: str | None = None) -> bytes:
+    """整个技能包（`ashare-arena/…`）。`base_url` 为空时脚本里保留 `__BASE_URL__` 占位。"""
+    return _build_package(base_url)[0]
+
+
+def build_skill_manifest(base_url: str | None = None) -> dict[str, Any]:
+    """`/api/v1/skill/manifest` 的返回：zip 内清单 + `zip_sha256` / `size`。
+
+    `zip_sha256` 只能在包外给——它算的是整个 zip，没法写进 zip 自己。
+    """
+    return _build_package(base_url)[1]
+
+
+@functools.lru_cache(maxsize=1)
+def current_skill_version() -> str:
+    """服务端当前技能包版本（不依赖 host，见上面的口径）。
+
+    进程内缓存：包内容来自 `docs/` 与 `SKILL.md`，运行期不会变；改完要重启后端才刷新。
+    心跳/在线状态每个 agent 30 秒查一次，不缓存会把 `docs/mcp-tools.md` 反复读爆。
+    """
+    return package_version(_package_files(None))
+

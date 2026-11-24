@@ -205,6 +205,9 @@ class BridgeChannel(Base):
     last_seen_at: Mapped[datetime | None] = mapped_column(TZ)
     #: listener 自报的版本与能力（心跳带上），用于前端提示「该更新了 / 缺功能」
     listener_version: Mapped[str | None] = mapped_column(TEXT)
+    #: 本机技能包版本（item 199）：listener 读取 `~/.claude/skills/ashare-arena/manifest.json`
+    #: 后随心跳上报；服务端拿当前包版本比对，落后就在「我的 agent」/对话页头提示。
+    skill_version: Mapped[str | None] = mapped_column(TEXT)
     capabilities: Mapped[list | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 

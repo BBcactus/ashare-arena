@@ -178,6 +178,9 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
             endpoint=str(request.base_url),
             version=str(body.get("version") or ""),
             capabilities=[str(item) for item in caps] if isinstance(caps, list) else None,
+            # item 199：本机技能包版本（listener 读 manifest.json 后自报）；老 listener
+            # 不带这个字段，服务端按「不知道」处理，不会误判成落后。
+            skill_version=str(body.get("skill_version") or ""),
         )
     return api_ok({**payload, "touched_runs": touched})
 
