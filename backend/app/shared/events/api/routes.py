@@ -20,7 +20,9 @@ from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, extract_key
+from app.identity.application.presence import listener_capability_gap
 from app.identity.domain.models import AgentStatus
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.wake import (
     ClaimWakes,
@@ -400,6 +402,24 @@ async def claim_wakes(
                 len(claimed),
                 [wake.id for wake, _ in claimed],
             )
+            # 认领方缺能力 = 这一轮收尾会静默降级（典型：旧版 listener 报不出 token 用量，
+            # 服务端只能记 token_measured=false + 估算入账，账上完全看不出「跑的是旧进程」，
+            # 只能翻机器进程表才查得出来——item 183）。认领这一刻留痕，降级才有据可查。
+            try:
+                gap = await listener_capability_gap(
+                    SqlIdentityRepository(session), agent_id=agent_id
+                )
+            except Exception:  # 观测不能挡认领
+                logger.warning("listener 能力查询失败 agent=%s", agent_id, exc_info=True)
+            else:
+                if gap is not None:
+                    logger.warning(
+                        "listener 能力落后 agent=%s version=%s missing=%s"
+                        "（这一轮收尾可能报不出用量，账单按未计量估算）",
+                        agent_id,
+                        gap[0],
+                        gap[1],
+                    )
         if claimer.rejected:
             await _announce_budget_blocked(
                 PublishEvent(store, audience=SqlAccountAudience(session)),

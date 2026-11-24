@@ -158,6 +158,49 @@ def test_listener_lock_is_independent_of_cwd(tmp_path: Path) -> None:
     assert other.lock_path != first.lock_path
 
 
+def test_listener_lock_is_keyed_by_agent_not_api_key(tmp_path: Path) -> None:
+    """重装会补发新 apikey——锁按 key 指纹分文件的话，新旧 listener 会同时轮询同一 agent。
+
+    item 183 的现场：旧进程握旧指纹锁、新进程握新指纹锁，两把锁互不相干；旧版抢到唤醒后
+    按老代码收尾（报不出 usage），服务端只能记 `token_measured=false` + 估算入账。
+    """
+    from app.agent.listener.daemon import ListenerConfig
+
+    before = ListenerConfig(api_key="k-old", agent_id=3, workdir=tmp_path / "a")
+    after = ListenerConfig(api_key="k-new", agent_id=3, workdir=tmp_path / "b")
+
+    assert before.lock_path == after.lock_path
+    assert before.lock_path == Path.home() / ".arena-runs" / "listener-agent-3.lock"
+    # 旧指纹锁也抢：0.5.0 及更早的残留进程只认它（同 key 重装 / 滚动升级的现场）
+    assert before.legacy_lock_path is not None
+    assert before.lock_paths[0] == before.lock_path
+    assert before.legacy_lock_path in before.lock_paths
+    assert len(set(after.lock_paths)) == len(after.lock_paths)  # 两把锁不重名
+
+
+def test_listener_exits_when_legacy_lock_is_held(tmp_path: Path, monkeypatch) -> None:
+    """旧版 listener 占着旧指纹锁：新版必须退出，且**不能留自己的锁**（否则下次启动被残留挡住）。"""
+    from app.agent.listener.daemon import Listener, ListenerConfig
+
+    identity = tmp_path / "listener-agent-3.lock"
+    legacy = tmp_path / "listener-legacy.lock"
+    monkeypatch.setattr(
+        ListenerConfig, "lock_paths", property(lambda _self: (identity, legacy))
+    )
+
+    listener = Listener(ListenerConfig(api_key="k-new", agent_id=3, workdir=tmp_path))
+    holder = FileLock(legacy)
+    assert holder.acquire()
+    try:
+        assert listener._acquire_locks() is False
+        assert listener._locks == []
+        probe = FileLock(identity)
+        assert probe.acquire()  # 身份锁已被放掉
+        probe.release()
+    finally:
+        holder.release()
+
+
 def test_prompt_lists_recent_events_when_coalesced() -> None:
     """一次唤醒可能代表一批事件（合并投递），prompt 必须把这一批列出来。"""
     ctx = WakeContext(

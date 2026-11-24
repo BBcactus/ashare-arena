@@ -77,18 +77,57 @@ class ListenerConfig:
         return PRESETS[self.cli]
 
     @property
-    def lock_path(self) -> Path:
-        """单实例锁固定放在 ~/.arena-runs，按 apikey 区分。
+    def lock_identifier(self) -> str:
+        """单实例锁标识：**按 agent 身份**，不按 apikey 指纹。
 
-        坑：锁原来跟着 `workdir`（默认 `Path.cwd()/.arena-runs`）走，于是在两个不同目录
-        启动的两个 listener 不互斥——同一个 agent 会被两个进程重复 claim、重复唤起 CLI。
-        锁位置必须与启动目录无关；按 apikey 哈希分文件，才不会挡住同机器多 agent 并行。
+        锁的语义是「一个 agent 只能有一个 listener 在跑」，那键就该是 agent 身份；两把
+        踩过的坑都写在这儿，别再改回去：
+
+        坑 1（item 135）：锁原来跟着 `workdir`（默认 `Path.cwd()/.arena-runs`）走，在两个
+        不同目录启动的两个 listener 不互斥——同一个 agent 会被两个进程重复 claim、重复
+        唤起 CLI。锁位置必须与启动目录无关。
+
+        坑 2（item 183）：改成 `sha256(apikey)[:12]` 后又踩了一个——**重装会补发新 key**。
+        旧进程握着旧指纹、新进程握着新指纹，两把锁互不相干，于是旧版 listener 和新版同时
+        轮询同一个 agent；旧版抢到唤醒后按老代码收尾（压根没有 usage 字段），服务端只能记
+        `token_measured=false` + 估算入账。查了一整轮才发现跑的是旧进程，原始日志还被覆盖。
+        键换成 agent id，重装换 key 都撞同一把锁。
+
+        agent id 在解析身份之前可能是 0，此时退回 apikey 指纹（`lock_paths` 会同时抢两把）。
         """
+        if self.agent_id:
+            return f"agent-{self.agent_id}"
         if self.api_key:
-            key = hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:12]
-        else:
-            key = f"agent-{self.agent_id}"
-        return Path.home() / ".arena-runs" / f"listener-{key}.lock"
+            return hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:12]
+        return "anonymous"
+
+    @property
+    def lock_path(self) -> Path:
+        """单实例锁固定放在 `~/.arena-runs`，与启动目录无关。"""
+        return Path.home() / ".arena-runs" / f"listener-{self.lock_identifier}.lock"
+
+    @property
+    def legacy_lock_path(self) -> Path | None:
+        """旧算法（`sha256(apikey)[:12]`）那把锁——**升级过渡期也要抢**。
+
+        0.5.0 及更早的 listener 只认这把锁（见 `installer.InstallSpec.lock_identifier`）。
+        新版只抢 agent 身份锁的话，机器上残留的旧进程就彻底看不见了——那正是 item 183 的
+        现场。抢不到说明确实有旧版在跑，退出并让用户先停掉；等旧进程清干净后，这个属性
+        连同 `lock_paths` 里的过渡分支一起删。
+        """
+        if not self.api_key:
+            return None
+        digest = hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:12]
+        return Path.home() / ".arena-runs" / f"listener-{digest}.lock"
+
+    @property
+    def lock_paths(self) -> tuple[Path, ...]:
+        """要抢的全部单实例锁：身份锁在前，旧指纹锁兜过渡期（去重）。"""
+        paths = [self.lock_path]
+        legacy = self.legacy_lock_path
+        if legacy is not None and legacy not in paths:
+            paths.append(legacy)
+        return tuple(paths)
 
 
 class FileLock:
@@ -140,6 +179,14 @@ class FileLock:
         self._handle = None
 
 
+def _read_lock_holder(path: Path) -> str:
+    """锁文件里写着持有者 pid（`FileLock.acquire` 写的）；抢不到时读出来给运维指路。"""
+    try:
+        return path.read_text(encoding="utf-8").strip() or "?"
+    except OSError:
+        return "?"
+
+
 @dataclass(slots=True)
 class SessionOutcome:
     session_id: str
@@ -154,7 +201,7 @@ class Listener:
         self.client = ArenaClient(config.base_url, config.api_key)
         self._wake_signal = asyncio.Event()
         self._stop = asyncio.Event()
-        self._lock = FileLock(config.lock_path)
+        self._locks: list[FileLock] = []
         #: 正在跑一次唤醒：此时绝不换代码（同一轮前后半段逻辑不一致最难查）
         self._busy = False
         #: 本机正在跑的 run（run_id → 开始的 monotonic 秒）。心跳带上它，服务端据此
@@ -167,11 +214,12 @@ class Listener:
     # -- 入口 -----------------------------------------------------------
 
     async def run(self) -> int:
-        if not self._lock.acquire():
-            logger.error("已有 listener 在运行（锁 %s），本次退出", self._lock.path)
-            return 2
         try:
+            # 身份先于锁：单实例锁按 agent 分文件（`lock_paths`），没身份就定位不到锁。
+            # 反过来（先锁后身份）就退化成 apikey 指纹，重装换 key 又会出现双跑。
             await self._resolve_identity()
+            if not self._acquire_locks():
+                return 2
             logger.info(
                 "listener 启动：agent=%s(%s) cli=%s base=%s",
                 self.config.agent_name,
@@ -199,12 +247,48 @@ class Listener:
                         await sse_task
         finally:
             await self.client.aclose()
-            self._lock.release()
+            self._release_locks()
         return self._exit_code
 
     def stop(self) -> None:
         self._stop.set()
         self._wake_signal.set()
+
+    # -- 单实例锁 -------------------------------------------------------
+
+    def _acquire_locks(self) -> bool:
+        """抢单实例锁：agent 身份锁 + 旧指纹锁（过渡期）。任一抢不到就退出。
+
+        为什么要抢两把：身份锁挡得住「新版 vs 新版」（重装换 key 也撞），旧指纹锁挡得住
+        「新版 vs 0.5.0 及更早的残留进程」——那种进程认领唤醒后报不出用量，服务端只能记
+        `token_measured=false`（item 183）。两把都抢到才算这一个 agent 只有我在跑。
+        """
+        for path in self.config.lock_paths:
+            lock = FileLock(path)
+            if lock.acquire():
+                self._locks.append(lock)
+                continue
+            self._release_locks()
+            if path != self.config.lock_path:
+                logger.error(
+                    "机器上还有旧版 listener 在跑（占用旧指纹锁 %s，PID %s）：先停掉它再启动，"
+                    "否则两个进程会同时认领同一个 agent 的唤醒、token 用量记成未计量",
+                    path,
+                    _read_lock_holder(path),
+                )
+            else:
+                logger.error(
+                    "已有 listener 在运行（锁 %s，PID %s），本次退出",
+                    path,
+                    _read_lock_holder(path),
+                )
+            return False
+        return True
+
+    def _release_locks(self) -> None:
+        for lock in self._locks:
+            lock.release()
+        self._locks.clear()
 
     # -- 身份 -----------------------------------------------------------
 

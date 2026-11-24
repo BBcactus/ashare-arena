@@ -55,6 +55,28 @@ async def heartbeat(
     }
 
 
+async def listener_capability_gap(repo, *, agent_id: int) -> tuple[str, list[str]] | None:
+    """认领方 listener 的版本与**缺失能力**；没有通道行（老 listener 不心跳）返回 None。
+
+    为什么要在认领这一刻问：listener 版本不同，能报的东西就不同。旧版认领唤醒也能跑，
+    只是收尾时报不出 token 用量，服务端只能记 `token_measured=false` + 估算入账——账没错，
+    但「跑的是旧进程」这件事没有任何痕迹，只能靠翻机器上的进程表才查得出来（item 183）。
+    把「谁在认领、缺什么能力」写进日志，这类静默降级才有据可查。
+    """
+    from app.agent.listener import CAPABILITIES, __version__
+
+    rows = await repo.list_channels([agent_id], kind=DEFAULT_KIND)
+    row = rows.get(agent_id)
+    if row is None:
+        return None
+    installed = str(getattr(row, "listener_version", "") or "")
+    capabilities = list(getattr(row, "capabilities", None) or [])
+    missing = [item for item in CAPABILITIES if item not in capabilities]
+    if installed == __version__ and not missing:
+        return None
+    return (installed or "unknown", missing)
+
+
 async def presence_map(repo, agent_ids, *, now: datetime | None = None) -> dict[int, dict[str, object]]:
     """批量取在线状态；没有通道记录的 agent 视为离线（不回 0 顶，显式 `online=false`）。
 

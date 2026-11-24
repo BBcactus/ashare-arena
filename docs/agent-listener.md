@@ -230,7 +230,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 
 | 文件 | 职责 |
 |---|---|
-| `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{apikey 哈希}.lock`，与启动目录无关**（锁跟着 `--workdir` 走的话，换个目录启动的两个 listener 不互斥，同一 agent 会被双跑） |
+| `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{agent-<id>}.lock`，与启动目录、apikey 都无关**（跟着 `--workdir` 走会挡不住换目录双跑；跟着 apikey 指纹走会挡不住重装换 key 双跑，见 §13.6 坑 4）。`agent_id` 未知时先解析身份再抢锁 |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
 | `prompt.py` | 四段 prompt（你是谁 / 什么情况 / 有什么工具 / 上次留了什么）+ owner 持久指令 + 收尾规则；`access=held` 时第 2、3 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」 |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
@@ -347,8 +347,9 @@ key 在 `~/.arena-runs/agent-<id>/api-key`（见 13.3），会话记录落在 `~
 
 写入启动器 → 触发一次 → 每 2s 探三条**事实**，任一成立即算连上：
 
-1. 单实例锁被持有：`~/.arena-runs/listener-<apikey 哈希>.lock`，锁标识必须与
-   `ListenerConfig.lock_path` **逐字同算法**（优先 `sha256(apikey)[:12]`，见 §13.6 的坑）；
+1. 单实例锁被持有：`~/.arena-runs/listener-<agent 身份>.lock`（`agent-<id>`，见 §13.6 的坑 4），
+   锁标识必须与 `ListenerConfig.lock_identifier()` **逐字同算法**；升级过渡期还要看旧指纹锁
+   `listener-<sha256(apikey)[:12]>.lock`（`lock_paths()`）；
 2. 平台侧在线：`GET /api/v1/listener/status`（带该 agent 的 apikey）返回 `online: true`，
    且 `last_seen_at` 晚于本次安装开始时刻（安装前旧实例的心跳不能算这次成功）；
 3. 日志侧心跳：`listener.log` 中**安装开始之后新追加**的部分出现 `agent/heartbeat` + `200`。
@@ -380,8 +381,29 @@ python 也可能在 kill 之后才起来。所以回滚必须「杀 → 轮询�
 
 **坑 3：锁名两处拼法不一致**（item 135）。安装器原来优先用 `agent-<id>` 当锁标识，而 listener 用的是
 `sha256(apikey)[:12]`（按 apikey 分文件，才不会挡住同机多 agent），于是安装器永远探不到 listener 拿的
-那把锁，60s 后照样误判失败。现在 `InstallSpec.lock_identifier()` 与 `ListenerConfig.lock_path` 同算法，
-单测 `test_installer_lock_path_matches_listener_algorithm` 守着这条契约。
+那把锁，60s 后照样误判失败。现在 `InstallSpec.lock_identifier()` 与 `ListenerConfig.lock_identifier()`
+同算法，单测 `test_installer_lock_path_matches_listener_algorithm` 守着这条契约。
+
+**坑 4：锁标识不能取 apikey 指纹——重装会补发新 key**（item 183）。锁的语义是「一个 agent 只能有一个
+listener」，那键就该是 **agent 身份**（`listener-agent-<id>.lock`）；按 apikey 指纹分文件时，重装补发
+新 key 后旧进程握旧指纹锁、新进程握新指纹锁，两把锁互不相干，于是**新旧两个 listener 同时轮询同一个
+agent**。旧版抢到唤醒后按老代码收尾（压根没有 usage 字段），服务端只能记 `token_measured=false` +
+`usage_source='unmeasured'` + 估算入账（`DEFAULT_UNMEASURED_RUN_TOKENS`），账没错但完全看不出「跑的是
+旧进程」——只能靠翻机器进程表才查得出来，而且它的 `stdout.log` 会被后一个进程覆盖，原始用量永久丢失。
+
+修法三条，缺一不可：
+
+1. `ListenerConfig.lock_identifier` 优先 `agent-<id>`（`agent_id` 为 0 时才退回 apikey 指纹）；
+2. `ListenerConfig.lock_paths` / `InstallSpec.lock_paths()` **同时抢旧指纹锁**（`legacy_lock_path`）——
+   0.5.0 及更早的残留进程只认它，抢不到就退出并提示先停旧进程。旧进程清干净后这条过渡逻辑连同
+   `legacy_lock_path` 一起删；
+3. 服务端认领时留痕：`POST /api/v1/wakes/claim` 调 `presence.listener_capability_gap()` 比对心跳自报的
+   `listener_version` / `capabilities` 与 `app.agent.listener.__version__` / `CAPABILITIES`，落后就
+   `logger.warning("listener 能力落后 agent=... missing=...")`。不同 key 的老进程抢不到同一把锁，
+   只能靠这条日志暴露「静默降级」。
+
+单测：`test_listener_lock_is_keyed_by_agent_not_api_key`、`test_installer_lock_identifier_ignores_api_key_rotation`、
+`test_lock_held_treats_legacy_lock_as_running`、`test_listener_capability_gap_reports_missing_token_usage`。
 
 卸载/重装都会在 `/End` 之后按 **`--workdir`** 精确清理进程（`Get-CimInstance` 筛
 `python.exe` + `CommandLine -like '*app.agent.listener*' + '*<workdir>*'` → `taskkill /F /T`；POSIX 用
