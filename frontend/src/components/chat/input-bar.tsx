@@ -2,6 +2,7 @@ import { forwardRef, useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Paperclip, Send, Square } from "lucide-react";
 
 import { PendingAttachmentList } from "@/components/chat/attachments";
+import { ChatCommandMenu } from "@/components/chat/chat-command-menu";
 import {
   COMPOSER_ICON_BUTTON_CLASS,
   COMPOSER_OUTER_CLASS,
@@ -10,6 +11,11 @@ import {
 } from "@/components/chat/composer-shell";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  matchChatCommands,
+  parseChatInput,
+  type ChatCommandSpec,
+} from "@/lib/chat-commands";
 import type { UploadedAttachment } from "@/lib/room-types";
 
 const MAX_CHARS = 4000;
@@ -54,6 +60,10 @@ export const InputBar = forwardRef<
     uploadError?: string | null;
     onPickFiles?: (files: File[]) => void;
     onRemoveAttachment?: (storageKey: string) => void;
+    /** 发一条原生指令（`/new`、`/resume`）；不传时指令按不支持处理 */
+    onCommand?: (text: string) => void;
+    /** 本地拦下的不支持的指令：由页面提示「不支持」，不发给服务端 */
+    onUnsupported?: (name: string, reason: string) => void;
   }
 >(function InputBar(
   {
@@ -70,16 +80,22 @@ export const InputBar = forwardRef<
     uploadError = null,
     onPickFiles,
     onRemoveAttachment,
+    onCommand,
+    onUnsupported,
   },
   ref
 ) {
   const [inner, setInner] = useState("");
   const [composing, setComposing] = useState(false);
+  const [menuIndex, setMenuIndex] = useState(0);
+  const [menuDismissed, setMenuDismissed] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const text = value === undefined ? inner : value;
   const setText = (next: string) => {
+    setMenuIndex(0);
+    setMenuDismissed(false);
     if (value === undefined) setInner(next);
     onValueChange?.(next);
   };
@@ -101,11 +117,38 @@ export const InputBar = forwardRef<
     el.style.height = `${Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
   }, [text]);
   const canSend = text.trim() !== "" || attachments.length > 0;
+  // 只有一个词时才是指令/指令前缀；带了空格说明在填参数，菜单让位给正文
+  const typingCommand = text.trimStart().startsWith("/") && !/\s/.test(text.trim());
+  const menuItems = typingCommand ? matchChatCommands(text) : [];
+  const menuOpen =
+    menuItems.length > 0 && !menuDismissed && !disabled && !sending;
+  // 本轮还在跑：`/new`、`/resume` 都会被服务端拒，菜单置灰说原因（不是藏起来）
+  const commandBlockedReason = running ? "本轮回复进行中，先中断" : null;
+
+  const runCommand = (command: ChatCommandSpec) => {
+    setText(command.usage + (command.name === "resume" ? " " : ""));
+    textareaRef.current?.focus();
+  };
 
   const submit = () => {
     const trimmed = text.trim();
     if ((!trimmed && attachments.length === 0) || sending || running || disabled)
       return;
+    const parsed = parseChatInput(trimmed);
+    if (parsed.kind === "unknown") {
+      onUnsupported?.(parsed.name, parsed.reason);
+      return;
+    }
+    if (parsed.kind === "partial") return;
+    if (parsed.kind === "command") {
+      if (!onCommand) {
+        onUnsupported?.(parsed.name, "这里不支持指令");
+        return;
+      }
+      onCommand(parsed.text);
+      setText("");
+      return;
+    }
     onSend(trimmed, attachments);
     setText("");
   };
@@ -134,7 +177,15 @@ export const InputBar = forwardRef<
   };
 
   return (
-    <div className={COMPOSER_OUTER_CLASS}>
+    <div className={`relative ${COMPOSER_OUTER_CLASS}`}>
+      {menuOpen ? (
+        <ChatCommandMenu
+          items={menuItems}
+          activeIndex={menuIndex}
+          disabledReason={commandBlockedReason}
+          onPick={runCommand}
+        />
+      ) : null}
       {attachments.length || uploading ? (
         <div className="mb-2">
           <PendingAttachmentList
@@ -192,6 +243,30 @@ export const InputBar = forwardRef<
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
           onKeyDown={(event) => {
+            if (menuOpen) {
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                setMenuIndex(
+                  (index) =>
+                    (index + step + menuItems.length) % menuItems.length
+                );
+                return;
+              }
+              if (event.key === "Escape") {
+                setMenuDismissed(true);
+                return;
+              }
+              // 前缀（`/re`）时 Enter 先补全，补全后已经是完整指令再按一次才执行
+              if (event.key === "Enter" && !event.shiftKey) {
+                const active = menuItems[menuIndex];
+                if (active && active.usage !== text.trim().toLowerCase()) {
+                  event.preventDefault();
+                  runCommand(active);
+                  return;
+                }
+              }
+            }
             if (event.key !== "Enter" || event.shiftKey) return;
             // 中文输入法选词时的 Enter 不发送
             if (composing || event.nativeEvent.isComposing) return;

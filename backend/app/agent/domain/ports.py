@@ -184,6 +184,10 @@ class AgentRepositoryPort(Protocol):
         self, *, agent_id: int, after_id: int | None = None, limit: int = 50
     ) -> list[ChatMessage]: ...
 
+    async def user_text_for_batch(self, *, agent_id: int, batch_id: str) -> str:
+        """该 batch 里用户的第一条消息正文（`/resume` 历史摘要用，不做全表扫）。"""
+        ...
+
     async def list_pending_directives(
         self, *, agent_id: int, after_id: int | None = None, limit: int = 50
     ) -> list[ChatMessage]:
@@ -342,6 +346,22 @@ class ConversationRepositoryPort(Protocol):
 
     async def set_cli_session(self, *, agent_id: int, cli: str, session_id: str) -> None:
         """记录 CLI 会话号；`session_id` 为空 = 清掉（续用失败时降级）。"""
+        ...
+
+    async def get_acp_reuse_enabled(self, *, agent_id: int) -> bool:
+        """服务端配置的 ACP 会话复用开关（默认开；`ARENA_ACP_REUSE` 是本机覆盖）。"""
+        ...
+
+    async def set_acp_reuse_enabled(self, *, agent_id: int, enabled: bool) -> None:
+        """改复用开关；关掉**不清**已存会话，重开还能接上（与 listener 本地开关口径一致）。"""
+        ...
+
+    async def latest_open_batch(self, *, agent_id: int) -> dict | None:
+        """最近一个没有 done/error 的 batch：`{batch_id, last_at}`；没有则 None。"""
+        ...
+
+    async def latest_batch_id(self, *, agent_id: int) -> str:
+        """最近一个写过事件的 batch（不论是否收尾），`/new` 归档时补摘要用。"""
         ...
 
 

@@ -9,12 +9,15 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiDelete, apiGet, apiPost, apiUpload } from "@/lib/api";
+import { apiDelete, apiGet, apiPost, apiPut, apiUpload } from "@/lib/api";
 import type { UploadedAttachment } from "@/lib/room-types";
 import type {
+  AcpReuseResult,
+  AcpSessionListResult,
   ActivityCategory,
   ActivityFact,
   AgentMe,
+  ChatCommandResult,
   ChatMessagesResult,
   EventDetailFact,
   MyWatchlistResult,
@@ -412,3 +415,55 @@ export function useEventTrace(eventId: number | null, agentId: number | null) {
   });
 }
 
+
+/**
+ * `/resume` 的历史会话（打开选择器时才拉）。
+ *
+ * 服务端读的是 `agent_conversation.cli_sessions` 里的 `acp:<cli>:history`，
+ * 最多 10 条，最新的在前——所以 `staleTime` 短一点，切完会话回来能看到变化。
+ */
+export function useAcpSessions(agentId: number | null, enabled = true) {
+  return useQuery({
+    queryKey: ["agent", "acp-sessions", agentId],
+    queryFn: () =>
+      apiGet<AcpSessionListResult>("/chat/acp-sessions", undefined, { agentId }),
+    enabled: agentId != null && enabled,
+    staleTime: 5_000,
+  });
+}
+
+/** ACP 会话复用开关（服务端配置；`ARENA_ACP_REUSE` 是 listener 本机覆盖）。 */
+export function useAcpReuse(agentId: number | null) {
+  return useQuery({
+    queryKey: ["agent", "acp-reuse", agentId],
+    queryFn: () =>
+      apiGet<AcpReuseResult>("/chat/acp-reuse", undefined, { agentId }),
+    enabled: agentId != null,
+    staleTime: 60_000,
+  });
+}
+
+/** 改开关：只影响下一轮，不清已存会话；重开还能接上。 */
+export function useSetAcpReuse(agentId: number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (enabled: boolean) =>
+      apiPut<AcpReuseResult>("/chat/acp-reuse", { enabled }, { agentId }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "acp-reuse", agentId] });
+    },
+  });
+}
+
+/**
+ * 发一条 chat 原生指令（`/new`、`/resume`）。
+ *
+ * 指令**不落 chat_message**：服务端把它解析成会话操作（清记录 / 写回记录），
+ * 返回 `applied` 与一句给人看的话。未知指令服务端会拒（422 `chat.unknown_command`）。
+ */
+export function useRunChatCommand(agentId: number | null) {
+  return useMutation({
+    mutationFn: (text: string) =>
+      apiPost<ChatCommandResult>("/chat/commands", { text }, { agentId }),
+  });
+}

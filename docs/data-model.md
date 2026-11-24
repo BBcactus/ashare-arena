@@ -1057,7 +1057,9 @@ id             bigint PK
 agent_id       bigint UNIQUE
 title          text
 last_sequence  bigint  -- 事件序号水位，UPDATE ... RETURNING 原子分配
-cli_sessions   jsonb   -- {cli_name: session_id}，listener 下一轮 --resume 续用
+cli_sessions   jsonb   -- {cli_name: session_id}，listener 下一轮 --resume 续用；
+                       -- ACP 记录键 acp:<cli>，历史键 acp:<cli>:history（最近 10 条，最新在前）
+acp_reuse_enabled boolean NOT NULL DEFAULT true  -- 会话复用开关（item 202，服务端配置；ARENA_ACP_REUSE 是本机覆盖）
 created_at / updated_at  timestamptz
 ```
 

@@ -660,6 +660,20 @@ class SqlAgentRepository:
             for m in messages
         ]
 
+    async def user_text_for_batch(self, *, agent_id: int, batch_id: str) -> str:
+        """该 batch 里用户的第一条正文；`/resume` 历史摘要只取这一条。"""
+        stmt = (
+            select(ChatRow.content)
+            .where(
+                ChatRow.agent_id == agent_id,
+                ChatRow.batch_id == batch_id,
+                ChatRow.role == str(ChatRole.USER),
+            )
+            .order_by(ChatRow.id.asc())
+            .limit(1)
+        )
+        return str((await self.session.execute(stmt)).scalar() or "")
+
     async def list_pending_directives(
         self, *, agent_id: int, after_id: int | None = None, limit: int = 50
     ) -> list[ChatMessage]:
@@ -953,6 +967,7 @@ def _conversation(row: ConversationRow) -> AgentConversation:
         title=row.title or "",
         last_sequence=row.last_sequence or 0,
         cli_sessions=dict(row.cli_sessions or {}),
+        acp_reuse_enabled=bool(row.acp_reuse_enabled),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -1126,3 +1141,55 @@ class SqlConversationRepository:
             .where(ConversationRow.id == conversation.id)
             .values(cli_sessions=expression, updated_at=func.now())
         )
+
+    async def get_acp_reuse_enabled(self, *, agent_id: int) -> bool:
+        # 只读：listener 每轮开跑前都会问一次（经 `GetCliSession`），
+        # 不能为了读一个默认值顺手 upsert 一行会话
+        value = await self.session.scalar(
+            select(ConversationRow.acp_reuse_enabled).where(
+                ConversationRow.agent_id == agent_id
+            )
+        )
+        return True if value is None else bool(value)
+
+    async def set_acp_reuse_enabled(self, *, agent_id: int, enabled: bool) -> None:
+        conversation = await self.get_or_create_conversation(agent_id=agent_id)
+        await self.session.execute(
+            update(ConversationRow)
+            .where(ConversationRow.id == conversation.id)
+            .values(acp_reuse_enabled=enabled, updated_at=func.now())
+        )
+
+    async def latest_open_batch(self, *, agent_id: int) -> dict | None:
+        """最近一个没有 done/error 的 batch；按最后一条事件时间取，不扫全表。
+
+        `bool_and` 不方便跨库，这里用 `count(*) filter (where kind in ('done','error'))`：
+        计数为 0 就是没终态。坏数据（空 batch_id）跳过。
+        """
+        conversation = await self.get_or_create_conversation(agent_id=agent_id)
+        terminals = func.count().filter(
+            EventRow.kind.in_((ConversationEventKind.DONE.value, ConversationEventKind.ERROR.value))
+        )
+        last_at = func.max(EventRow.created_at).label("last_at")
+        stmt = (
+            select(EventRow.batch_id, last_at)
+            .where(EventRow.conversation_id == conversation.id, EventRow.batch_id != "")
+            .group_by(EventRow.batch_id)
+            .having(terminals == 0)
+            .order_by(last_at.desc())
+            .limit(1)
+        )
+        row = (await self.session.execute(stmt)).first()
+        if row is None:
+            return None
+        return {"batch_id": str(row.batch_id), "last_at": row.last_at}
+
+    async def latest_batch_id(self, *, agent_id: int) -> str:
+        conversation = await self.get_or_create_conversation(agent_id=agent_id)
+        stmt = (
+            select(EventRow.batch_id)
+            .where(EventRow.conversation_id == conversation.id, EventRow.batch_id != "")
+            .order_by(EventRow.created_at.desc(), EventRow.id.desc())
+            .limit(1)
+        )
+        return str((await self.session.execute(stmt)).scalar() or "")

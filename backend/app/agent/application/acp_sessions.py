@@ -1,0 +1,438 @@
+"""chat 原生指令：`/new`、`/resume` 与 ACP 会话历史（item 202）。
+
+会话记录格式由 listener 侧的 `session_reuse.encode_record` 定义（紧凑 JSON
+`s/d/t/r/n/u/c/ra/rr`）。服务端**不解业务语义**，只做三件事：
+
+1. 把 listener 每轮写回的记录另存一份到 `acp:<cli>:history`（环形，最多
+   `HISTORY_LIMIT` 条，最新在前）；
+2. `/resume` 把选中的那条**原样**写回 `acp:<cli>`，下一轮 listener 仍走
+   现有的复用闸与 `session/load`，本模块不重复实现任何复用判断；
+3. `/new` 把当前记录归档进历史后清空 `acp:<cli>` 与 CLI 裸键 `<cli>`。
+
+历史里只存原始记录字符串（外加产生它的 `batch_id`），不复制时间/轮数/吞吐，
+避免与记录格式漂移。脏数据（非 JSON、缺 `s`/`d`）一律当没有，读历史时自愈
+丢弃，不影响 `/new`。
+
+为什么放 `cli_sessions` 而不是新表：一条历史记录 ≈ 120 字符，10 条 ≈ 1.2KB，
+和现有会话号同生命周期、同事务、同清理入口；新表要迁移、要级联、要仓储，
+收益只有"可查询"，而这里的需求是"列最近 10 条给人选"。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from app.agent.domain.ports import AgentRepositoryPort, ConversationRepositoryPort
+
+#: 每个 `(agent, cli)` 保留的历史条数。够看清"最近做过什么"，又不会把 JSONB 撑大。
+HISTORY_LIMIT = 10
+#: ACP 会话记录键前缀，与 listener `session_reuse.session_key` 保持一致。
+ACP_KEY_PREFIX = "acp:"
+#: 有 ACP 适配器的 CLI（`listener/acp/transport.py` 的 `ACP_CLI_NAMES`）。
+ACP_REUSE_CLIS = frozenset({"claude", "codex"})
+#: 一轮最长 15 分钟（平台唤醒的 claim 超时），加 2 分钟收尾宽限。
+#: 最近一个 batch 没写 `done/error` 且落在这段时间内，视为"本轮还在跑"。
+ACTIVE_TURN_SECONDS = 17 * 60
+#: 历史摘要取用户首条消息的前 N 个字符。
+SUMMARY_CHARS = 60
+
+
+def acp_key(cli: str) -> str:
+    return f"{ACP_KEY_PREFIX}{cli}"
+
+
+def history_key(cli: str) -> str:
+    return f"{ACP_KEY_PREFIX}{cli}:history"
+
+
+def _positive_int(value: object) -> int:
+    """脏数据（bool / 负数 / 字符串）一律按 0，不让历史列表崩。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _timestamp(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return 0.0
+    return float(value)
+
+
+def _short_str(value: object, *, limit: int = 200) -> str:
+    return value[:limit] if isinstance(value, str) else ""
+
+
+def _iso(seconds: float) -> str:
+    if seconds <= 0:
+        return ""
+    return datetime.fromtimestamp(seconds, tz=UTC).isoformat()
+
+
+def decode_session(raw: object) -> dict[str, Any] | None:
+    """解一条 listener 记录；格式不对、缺会话号或 workdir 都返回 None。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    session_id = data.get("s")
+    workdir = data.get("d")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    if not isinstance(workdir, str) or not workdir:
+        return None
+    return {
+        "raw": raw,
+        "session_id": session_id,
+        "workdir": workdir,
+        "ended_at": _timestamp(data.get("t")),
+        "stop_reason": _short_str(data.get("r"), limit=32),
+        "turns": _positive_int(data.get("n")),
+        "context_tokens": _positive_int(data.get("u")),
+        "total_tokens": _positive_int(data.get("c")),
+        "rotate_requested_at": _timestamp(data.get("ra")),
+        "rotate_reason": _short_str(data.get("rr"), limit=200),
+    }
+
+
+def decode_history(raw: object) -> list[dict[str, Any]]:
+    """解 `acp:<cli>:history`；任何一条坏记录只丢它自己。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        items = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    decoded: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        record = decode_session(item.get("raw"))
+        if record is None:
+            continue
+        batch_id = item.get("b")
+        record["batch_id"] = batch_id if isinstance(batch_id, str) else ""
+        decoded.append(record)
+    return decoded
+
+
+def encode_history(items: list[dict[str, Any]]) -> str:
+    return json.dumps(
+        [{"raw": item["raw"], "b": item.get("batch_id", "")} for item in items],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def upsert_history(
+    raw: object,
+    record_raw: str,
+    *,
+    batch_id: str = "",
+    limit: int = HISTORY_LIMIT,
+) -> str:
+    """把一条记录放到历史最前；同 session_id 去重，超过上限淘汰最旧。
+
+    幂等：同一轮重复写只移动位置，不产生重复条目。坏输入原样返回，绝不让
+    一次收尾写失败连带丢掉整段历史。
+    """
+    if decode_session(record_raw) is None:
+        return raw if isinstance(raw, str) else ""
+    session_id = str(json.loads(record_raw)["s"])
+    previous = decode_history(raw)
+    # 同一会话再次归档时别把原来的 batch_id 抹掉：/new 归档时可能拿不到产生它的那轮
+    stored_batch = batch_id or next(
+        (item["batch_id"] for item in previous if item["session_id"] == session_id), ""
+    )
+    items = [item for item in previous if item["session_id"] != session_id]
+    items.insert(0, {"raw": record_raw, "batch_id": stored_batch})
+    return encode_history(items[: max(0, limit)])
+
+
+def _summary(text: str) -> str:
+    flat = " ".join(text.split())
+    if len(flat) <= SUMMARY_CHARS:
+        return flat
+    return f"{flat[:SUMMARY_CHARS]}…"
+
+
+@dataclass(frozen=True, slots=True)
+class ChatCommand:
+    """服务端解析后的斜杠指令；`kind=unknown` 带拒绝原因。"""
+
+    kind: Literal["new", "resume", "unknown"]
+    name: str = ""
+    arg: str = ""
+    reason: str = ""
+
+
+def parse_chat_command(text: str) -> ChatCommand:
+    """只认 `/new` 与 `/resume [序号|id]`，其余一律拒绝（不透传给 CLI）。"""
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return ChatCommand("unknown", reason="不是斜杠指令")
+    parts = stripped[1:].split(None, 1)
+    name = parts[0].lower() if parts else ""
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if name == "new":
+        if arg:
+            return ChatCommand("unknown", name=name, arg=arg, reason="/new 不接受参数")
+        return ChatCommand("new", name=name)
+    if name == "resume":
+        if arg and len(arg.split()) > 1:
+            return ChatCommand(
+                "unknown", name=name, arg=arg, reason="/resume 只接受一个序号或会话 id"
+            )
+        return ChatCommand("resume", name=name, arg=arg)
+    if not name:
+        return ChatCommand("unknown", reason="指令为空")
+    return ChatCommand("unknown", name=name, reason=f"不支持的指令 /{name}")
+
+
+async def _running_batch(
+    conversations: ConversationRepositoryPort, *, agent_id: int
+) -> dict[str, Any] | None:
+    """最近一个未收尾且仍在活跃窗口内的 batch；超时视为监听端已失联，不拦用户。"""
+    latest = await conversations.latest_open_batch(agent_id=agent_id)
+    if latest is None:
+        return None
+    last_at = latest.get("last_at")
+    now = datetime.now(tz=UTC)
+    if last_at is not None:
+        # 驱动/容器可能是 naive 时间；按 UTC 解释，别让比较直接抛 TypeError
+        if last_at.tzinfo is None:
+            last_at = last_at.replace(tzinfo=UTC)
+        if (now - last_at).total_seconds() > ACTIVE_TURN_SECONDS:
+            return None
+    return latest
+
+
+class ListAcpSessions:
+    """`/resume` 无参：列出最近的历史会话（时间 / 轮数 / 吞吐 / 首条摘要）。"""
+
+    def __init__(
+        self, conversations: ConversationRepositoryPort, chat: AgentRepositoryPort
+    ) -> None:
+        self.conversations = conversations
+        self.chat = chat
+
+    async def execute(self, *, agent_id: int, cli: str | None) -> dict[str, Any]:
+        supported = bool(cli) and cli in ACP_REUSE_CLIS
+        enabled = (
+            await self.conversations.get_acp_reuse_enabled(agent_id=agent_id)
+            if cli
+            else True
+        )
+        current = None
+        items: list[dict[str, Any]] = []
+        if cli:
+            current = decode_session(
+                await self.conversations.get_cli_session(
+                    agent_id=agent_id, cli=acp_key(cli)
+                )
+            )
+            history = decode_history(
+                await self.conversations.get_cli_session(
+                    agent_id=agent_id, cli=history_key(cli)
+                )
+            )
+            for index, record in enumerate(history[:HISTORY_LIMIT], start=1):
+                summary = ""
+                if record.get("batch_id"):
+                    text = await self.chat.user_text_for_batch(
+                        agent_id=agent_id, batch_id=str(record["batch_id"])
+                    )
+                    summary = _summary(text)
+                items.append(
+                    {
+                        "index": index,
+                        "session_id": record["session_id"],
+                        "ended_at": _iso(float(record["ended_at"])),
+                        "turns": record["turns"],
+                        "total_tokens": record["total_tokens"],
+                        "context_tokens": record["context_tokens"],
+                        "summary": summary,
+                        "current": bool(
+                            current and current["session_id"] == record["session_id"]
+                        ),
+                    }
+                )
+        return {
+            "command": "resume",
+            "list": True,
+            "supported": supported,
+            "enabled": enabled,
+            "cli": cli or "",
+            "limit": HISTORY_LIMIT,
+            "items": items,
+            "message": (
+                ""
+                if supported
+                else "当前执行端没有 ACP 会话（仅 claude / codex 支持）"
+            ),
+        }
+
+
+class ResumeAcpSession:
+    """`/resume <序号|id>`：把选中记录原样写回 `acp:<cli>`，下一轮走 session/load。"""
+
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(
+        self, *, agent_id: int, cli: str | None, target: str
+    ) -> dict[str, Any]:
+        if not cli or cli not in ACP_REUSE_CLIS:
+            return {
+                "command": "resume",
+                "applied": False,
+                "reason": "当前执行端没有 ACP 会话（仅 claude / codex 支持）",
+            }
+        running = await _running_batch(self.conversations, agent_id=agent_id)
+        if running is not None:
+            return {
+                "command": "resume",
+                "applied": False,
+                "reason": "本轮回复仍在进行，先中断再切换会话",
+            }
+        history = decode_history(
+            await self.conversations.get_cli_session(
+                agent_id=agent_id, cli=history_key(cli)
+            )
+        )
+        if not history:
+            return {
+                "command": "resume",
+                "applied": False,
+                "reason": "暂无历史会话",
+            }
+        selected: dict[str, Any] | None = None
+        if target.isdigit():
+            index = int(target)
+            if 1 <= index <= len(history):
+                selected = history[index - 1]
+            else:
+                return {
+                    "command": "resume",
+                    "applied": False,
+                    "reason": f"没有第 {index} 条历史会话（共 {len(history)} 条）",
+                }
+        else:
+            matched = [
+                item
+                for item in history
+                if item["session_id"] == target
+                or item["session_id"].startswith(target)
+            ]
+            if len(matched) == 1:
+                selected = matched[0]
+            elif not matched:
+                return {
+                    "command": "resume",
+                    "applied": False,
+                    "reason": "没有匹配的历史会话",
+                }
+            else:
+                return {
+                    "command": "resume",
+                    "applied": False,
+                    "reason": "匹配到多个会话，请输入更长的 id",
+                }
+        assert selected is not None
+        await self.conversations.set_cli_session(
+            agent_id=agent_id, cli=acp_key(cli), session_id=selected["raw"]
+        )
+        return {
+            "command": "resume",
+            "applied": True,
+            "session_id": selected["session_id"],
+            "turns": selected["turns"],
+            "message": "已切回该会话，下一轮接着它继续",
+        }
+
+
+class ResetAcpSession:
+    """`/new`：归档当前记录 → 清 `acp:<cli>` 与 CLI 裸键 `<cli>`。"""
+
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(self, *, agent_id: int, cli: str | None) -> dict[str, Any]:
+        if not cli:
+            return {
+                "command": "new",
+                "applied": False,
+                "reason": "agent 未绑定执行端，无法确定要清理哪个会话",
+            }
+        running = await _running_batch(self.conversations, agent_id=agent_id)
+        if running is not None:
+            return {
+                "command": "new",
+                "applied": False,
+                "reason": "本轮回复仍在进行，先中断再开新会话",
+            }
+        current_raw = await self.conversations.get_cli_session(
+            agent_id=agent_id, cli=acp_key(cli)
+        )
+        current = decode_session(current_raw)
+        archived = False
+        if current is not None and current["turns"] >= 1:
+            batch_id = await self.conversations.latest_batch_id(agent_id=agent_id)
+            history = await self.conversations.get_cli_session(
+                agent_id=agent_id, cli=history_key(cli)
+            )
+            await self.conversations.set_cli_session(
+                agent_id=agent_id,
+                cli=history_key(cli),
+                session_id=upsert_history(
+                    history,
+                    current_raw,
+                    batch_id=batch_id,
+                    limit=HISTORY_LIMIT,
+                ),
+            )
+            archived = True
+        await self.conversations.set_cli_session(
+            agent_id=agent_id, cli=acp_key(cli), session_id=""
+        )
+        # CLI 传输的 `--resume` 键与 ACP 分开存，但 `/new` 对用户是同一个语义
+        await self.conversations.set_cli_session(
+            agent_id=agent_id, cli=cli, session_id=""
+        )
+        return {
+            "command": "new",
+            "applied": True,
+            "archived": archived,
+            "message": "已切换新会话，下一轮从空白上下文开始",
+        }
+
+
+class GetAcpReuse:
+    """详情页开关读取；`ARENA_ACP_REUSE` 是 listener 本机覆盖，不改这个值。"""
+
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(self, *, agent_id: int, cli: str | None) -> dict[str, Any]:
+        return {
+            "enabled": await self.conversations.get_acp_reuse_enabled(agent_id=agent_id),
+            "supported": bool(cli) and cli in ACP_REUSE_CLIS,
+            "cli": cli or "",
+            "retention": HISTORY_LIMIT,
+        }
+
+
+class SetAcpReuse:
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(self, *, agent_id: int, enabled: bool) -> dict[str, Any]:
+        await self.conversations.set_acp_reuse_enabled(agent_id=agent_id, enabled=enabled)
+        return {"enabled": enabled}

@@ -397,7 +397,10 @@ class ReuseClient(FakeTurnClient):
     async def cli_session(self, cli: str) -> str:
         return self.sessions.get(cli, "")
 
-    async def set_cli_session(self, cli: str, session_id: str) -> None:
+    async def set_cli_session(
+        self, cli: str, session_id: str, *, batch_id: str = ""
+    ) -> None:
+        self.session_batch_id = batch_id
         self.sessions[cli] = session_id
         self.session_writes.append(session_id)
         self.session_keys.append(cli)

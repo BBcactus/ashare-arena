@@ -13,6 +13,14 @@ from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.agent.application.acp_sessions import (
+    GetAcpReuse,
+    ListAcpSessions,
+    ResetAcpSession,
+    ResumeAcpSession,
+    SetAcpReuse,
+    parse_chat_command,
+)
 from app.agent.application.activity import GetActivity
 from app.agent.application.attachments import AttachmentStore, chat_scope
 from app.agent.application.chat import (
@@ -66,6 +74,7 @@ from app.agent.infrastructure.sql_repository import (
 )
 from app.identity.api.deps import AgentIdentityDep, UserDep
 from app.identity.application.users import ListMyAgents
+from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -975,6 +984,16 @@ class MessageBody(BaseModel):
 class CliSessionBody(BaseModel):
     cli: str = Field(min_length=1, max_length=50)
     session_id: str = Field("", max_length=200)
+    #: 产生这条记录的那一轮（`/resume` 历史摘要用；老 listener 不传）
+    batch_id: str = Field("", max_length=200)
+
+
+class ChatCommandBody(BaseModel):
+    text: str = Field(min_length=1, max_length=200)
+
+
+class AcpReuseBody(BaseModel):
+    enabled: bool
 
 
 @router.get("/cli-session")
@@ -995,10 +1014,115 @@ async def set_cli_session(body: CliSessionBody, identity: AgentIdentityDep):
     """listener 收尾时写回 CLI 会话号；空串 = 清掉（续用失败降级）。"""
     async with session_scope() as session:
         fact = await SetCliSession(SqlConversationRepository(session)).execute(
-            agent_id=identity.agent.id, cli=body.cli, session_id=body.session_id
+            agent_id=identity.agent.id,
+            cli=body.cli,
+            session_id=body.session_id,
+            batch_id=body.batch_id,
         )
         await session.commit()
     return ok(fact=fact, evidence="agent_conversation.cli_sessions 已更新")
+
+
+def _agent_cli(identity: AgentIdentity) -> str | None:
+    """当前 agent 绑定的执行端；未绑定 = 不知道要清理/列出哪个 cli。"""
+    engine = identity.agent.engine
+    return engine.value if engine is not None else None
+
+
+@router.get("/chat/acp-sessions")
+async def list_acp_sessions(identity: AgentIdentityDep):
+    """`/resume` 的列表数据：最近若干 ACP 会话（时间 / 轮数 / 吞吐 / 首条摘要）。"""
+    async with session_scope() as session:
+        fact = await ListAcpSessions(
+            SqlConversationRepository(session), SqlAgentRepository(session)
+        ).execute(agent_id=identity.agent.id, cli=_agent_cli(identity))
+    return ok(fact=fact, evidence="agent_conversation.cli_sessions")
+
+
+@router.get("/chat/acp-reuse")
+async def get_acp_reuse(identity: AgentIdentityDep):
+    """详情页开关：服务端配置值（`ARENA_ACP_REUSE` 是 listener 本机覆盖）。"""
+    async with session_scope() as session:
+        fact = await GetAcpReuse(SqlConversationRepository(session)).execute(
+            agent_id=identity.agent.id, cli=_agent_cli(identity)
+        )
+    return ok(fact=fact, evidence="agent_conversation.acp_reuse_enabled")
+
+
+@router.put("/chat/acp-reuse")
+async def set_acp_reuse(body: AcpReuseBody, identity: AgentIdentityDep):
+    """关掉只改下一轮行为，**不清**已存会话；重开还能接上。"""
+    async with session_scope() as session:
+        agent_id = identity.agent.id
+        fact = await SetAcpReuse(SqlConversationRepository(session)).execute(
+            agent_id=agent_id, enabled=body.enabled
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(agent_id),
+                action="chat.acp_reuse",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={"enabled": body.enabled},
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_conversation.acp_reuse_enabled 已更新")
+
+
+@router.post("/chat/commands")
+async def run_chat_command(body: ChatCommandBody, identity: AgentIdentityDep):
+    """chat 原生指令（`/new`、`/resume`）。
+
+    指令在这里解析成会话操作，**绝不落成 chat_message 也不透传给 CLI**：
+    claude 与 codex 的斜杠命令集不同，透传会让同一个入口行为不一致。
+    """
+    command = parse_chat_command(body.text)
+    if command.kind == "unknown":
+        raise InvalidArgument(
+            command.reason or "不支持的指令", code="chat.unknown_command"
+        )
+    agent_id = identity.agent.id
+    cli = _agent_cli(identity)
+    async with session_scope() as session:
+        conversations = SqlConversationRepository(session)
+        action = ""
+        if command.kind == "new":
+            fact = await ResetAcpSession(conversations).execute(
+                agent_id=agent_id, cli=cli
+            )
+            action = "chat.command.new"
+        elif command.arg:
+            fact = await ResumeAcpSession(conversations).execute(
+                agent_id=agent_id, cli=cli, target=command.arg
+            )
+            action = "chat.command.resume"
+        else:
+            fact = await ListAcpSessions(
+                conversations, SqlAgentRepository(session)
+            ).execute(agent_id=agent_id, cli=cli)
+        if action and fact.get("applied"):
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="owner",
+                    actor_id=str(agent_id),
+                    action=action,
+                    subject_type="agent",
+                    subject_id=str(agent_id),
+                    result="success",
+                    detail={
+                        "command": command.name,
+                        "arg": command.arg,
+                        "session_id": fact.get("session_id", ""),
+                    },
+                ),
+            )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_conversation.cli_sessions")
 
 
 @router.post("/messages")

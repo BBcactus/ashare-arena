@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     ForeignKey,
@@ -171,6 +172,10 @@ class AgentConversation(Base):
     #: `{cli_name: session_id}`——listener 下一轮 `--resume` 续用（省一次上下文重灌）
     cli_sessions: Mapped[dict] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: ACP 会话复用开关（服务端配置，默认开；listener 的 `ARENA_ACP_REUSE` 是本机覆盖）
+    acp_reuse_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
     )
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

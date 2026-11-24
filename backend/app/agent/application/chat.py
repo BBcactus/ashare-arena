@@ -141,6 +141,13 @@ class SendDirective:
             raise InvalidArgument("指令不能为空")
         if client_message_id is not None and not client_message_id.strip():
             raise InvalidArgument("client_message_id 不能为空字符串")
+        # 斜杠指令由 `/chat/commands` 解析成会话操作，绝不透传给 CLI：claude 与 codex
+        # 的斜杠命令集不同，透传会让同一个入口在两个执行端行为不一致。
+        if text.startswith("/"):
+            raise InvalidArgument(
+                "斜杠指令不走消息通道，请使用 /new 或 /resume",
+                code="chat.command_not_message",
+            )
         # 正文先过不可见字符检查再落附件：校验失败不留半条消息，也不留孤儿文件
         if text:
             ensure_plain_text(text, field="指令")
