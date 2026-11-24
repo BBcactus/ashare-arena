@@ -34,7 +34,22 @@ board           text        -- 细分板块
 is_st           bool
 listed_date     date
 status          text        -- active 在市 / delisted 已退市
+float_shares        bigint NULL  -- 流通股本（股）；停牌/无价时 NULL，不填 0
+float_shares_as_of  date   NULL  -- 该股本值的快照日（= 采集时的最新交易日，不是除权日）
 ```
+
+> **流通股本与换手率（2026-11-24，item 172）**：`float_shares` 由每日 15:15 的 `float-shares` 任务刷新，
+> 来源是东财 `clist/get` 的 `f21`（流通市值）÷ `f2`（最新价），逐只与 `stock/get` 的 `f85` 核对一致（平安银行 19,405,684,991）。
+> **换手率不在库里存列，读出时算**：`turnover_rate = 当日 volume(股) / float_shares(股)`，
+> 返回 RATIO（0.0150 = 1.50%），量化到小数点后 4 位；任一侧缺失或 ≤0 → **NULL**（不是 0）。
+> 纯函数在 `backend/app/marketdata/domain/turnover.py`，`kline_daily` 截面 join `securities` 出数。
+>
+> **为什么不算「均量」也不用百分数**：换手率的行业口径就是「当日成交量 / 流通股本」；
+> 存成百分数会和 `candidates.turnover`（ratio）重演 B3 那类同名不同单位事故（见 `docs/standards/api-contract.md` §5.1.1）。
+> **已知偏差**：`float_shares_as_of` 早于日线日时（股本变动但任务没跑），换手率会成倍偏大——读侧只保证「快照日是哪天」，不做单位换算。
+> 覆盖率实测（2026-11-24）：全市场 `clist` 返回 5578 只有值，与库内 `securities` 交集 5577 只；
+> 当日 `kline_daily` 截面 5575 只**全部**有流通股本 → 当日可交易股票的换手率 100% 可算。
+> 库里 5927 只中约 350 只（多为长期停牌/退市整理）没有值，它们的日线通常也没有，排行里不出现。
 
 ### kline_daily（个股日线，原价 + 前复权派生）
 ```

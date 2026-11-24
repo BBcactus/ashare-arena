@@ -39,6 +39,7 @@ from app.marketdata.domain.models import (
     SectorFlow,
     SectorFlowPoint,
     SectorMember,
+    ShareCapital,
     SprintStock,
     StockExtras,
     StockFlowRow,
@@ -130,6 +131,11 @@ RANKING_SORT_FID = {
 }
 RANKING_FIELDS = "f2,f3,f5,f6,f8,f12,f14,f124"
 
+# 流通股本派生：`f21`(流通市值, 元) ÷ `f2`(最新价, 元/股)。
+# 别用 f84/f85——在 clist 里它们是**小单净流入/小单净占比**，只有 stock/get 的 f84/f85
+# 才是总股本/流通股本，逐只 5900 次请求不可行（见 docs/data-source-inventory.md §坑）。
+SHARE_CAPITAL_FIELDS = "f2,f12,f21"
+
 
 def _num(value: Any) -> float | None:
     """东财字段容错：`-` / 空 / 非法 → None。"""
@@ -218,6 +224,31 @@ def _sum_optional(left: Decimal | None, right: Decimal | None) -> Decimal | None
     if left is None or right is None:
         return None
     return left + right
+
+
+def parse_share_capital(row: dict[str, Any], *, as_of: datetime) -> ShareCapital | None:
+    """`clist` 一行 → 流通股本；缺价/缺市值返回 `None`（缺数据不当 0）。
+
+    单位：`f21` 元 ÷ `f2` 元/股 = 股。两边都带小数（fltt=2），用 Decimal 算再四舍五入到整数股；
+    走 float 除法会把 19,405,684,991 算成 19,405,684,687 这种末位漂移。
+    """
+    raw_code = str(row.get("f12") or "").strip()
+    if not raw_code.isdigit():
+        return None
+    price = _dec(row.get("f2"))
+    float_cap = _dec(row.get("f21"))
+    if price is None or float_cap is None or price <= 0 or float_cap <= 0:
+        return None
+    shares = int((float_cap / price).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    if shares <= 0:
+        return None
+    return ShareCapital(
+        code=normalize_code(raw_code),
+        float_shares=shares,
+        float_cap=float_cap,
+        price=price,
+        as_of=as_of,
+    )
 
 
 def _ranking_window(page: int, page_size: int) -> tuple[int, int, int]:
@@ -696,6 +727,51 @@ class EastmoneyAdapter:
             except DataUnavailable:
                 continue
         return RankingPage(items=items, total=total_value)
+
+    # ---------------------------------------------------------------- 流通股本
+    async def get_share_capital(self) -> list[ShareCapital]:
+        """全市场流通股本：逐页 clist 取 `f2` 最新价 + `f21` 流通市值，股本 = 市值 ÷ 价。
+
+        上游每页硬上限 100 条（`pz` 调大无效），全市场 ~5900 只 → 约 59 次请求 × 0.9s 限速，
+        所以只在采集任务里跑（15:35 一次），**不要挂到请求路径上**。停牌/无价的票 `f2` 为 `-`，
+        派不出股本就不返回它，库里那行保持 NULL（缺数据不当 0）。
+        """
+        as_of = now_utc()
+        out: list[ShareCapital] = []
+        pn = 1
+        while True:
+            payload = await self._get_json(
+                f"{self._base}/api/qt/clist/get",
+                {
+                    "pn": str(pn),
+                    "pz": str(RANKING_PAGE_SIZE),
+                    "po": "0",
+                    "np": "1",
+                    "fltt": "2",
+                    "invt": "2",
+                    "fid": "f12",  # 按代码排序：固定顺序才翻得动页
+                    "fs": ALL_A_SHARE_FS,
+                    "fields": SHARE_CAPITAL_FIELDS,
+                },
+                endpoint="clist/get/share-capital",
+            )
+            data = (payload or {}).get("data") or {}
+            diff = data.get("diff") or []
+            if isinstance(diff, dict):  # 有的接口返回 { "0": {...} }
+                diff = list(diff.values())
+            for row in diff:
+                parsed = parse_share_capital(row, as_of=as_of)
+                if parsed is not None:
+                    out.append(parsed)
+            total = data.get("total")
+            total_value = int(total) if isinstance(total, (int, float)) and total > 0 else None
+            if not diff or (total_value is not None and pn * RANKING_PAGE_SIZE >= total_value):
+                break
+            pn += 1
+            await asyncio.sleep(0.9)  # 上游限流：跨页才等
+        if not out:
+            raise DataUnavailable("全市场流通股本无数据")
+        return out
 
     # ------------------------------------------------------------------ 五档
     async def get_depth(self, code: str) -> Depth:  # 东财不提供五档 → 明确拒绝

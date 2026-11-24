@@ -582,6 +582,9 @@ class DataScheduler:
         async def _margin() -> dict:
             return await self._sync("margin", market, "margin")
 
+        async def _share_capital() -> dict:
+            return await self._sync("float-shares", market, "float-shares")
+
         jobs = [
             # 每槽一个任务名：`seal:10:00` 只管 10:00 那一槽，补跑不串槽
             Job("seal:10:00", time(10, 0), _seal_job("10:00"), slot="10:00"),
@@ -594,6 +597,9 @@ class DataScheduler:
             Job("reasons", time(15, 6), _reasons),
             Job("emotion", time(15, 7), _emotion),
             Job("minute", time(15, 10), _minute),
+            # 流通股本（换手率的分母）：必须早于 15:30 的日线定格——盘后第一次读 `/market/ranking`
+            # 就要能算换手率，晚于定格会出现「日线有了、分母还没有」的空窗
+            Job("float-shares", time(15, 15), _share_capital),
             Job("flows", time(15, 20), _flows),
             Job("themes", time(15, 21), _themes),
             Job("sector", time(15, 25), _sector),

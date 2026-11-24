@@ -792,6 +792,22 @@ class MarginTradeRow:
 
 
 @dataclass(frozen=True, slots=True)
+class ShareCapital:
+    """一只票的流通股本快照（`securities.float_shares` 的采集源）。
+
+    股本不用单独向上游要：东财 `clist` 只给流通市值 `f21` 和最新价 `f2`，两者相除就是流通股本
+    （实测与逐只 `stock/get` 的 `f85` 逐位一致）。市值/价一起带回来，出分歧时能复核是价错了
+    还是股本变了——`clist` 的 `f84/f85` 是资金流字段，别拿去当股本。
+    """
+
+    code: str
+    float_shares: int
+    float_cap: AMOUNT | None = None
+    price: PRICE | None = None
+    as_of: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class MarketFlowTickBatch:
     """一拍全市场逐只快照 + 缺批统计。
 

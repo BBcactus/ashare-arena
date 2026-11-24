@@ -12,22 +12,27 @@ from app.shared.kernel.result import ToolResult, missing, ok
 SORTS = {"change_pct", "volume", "amount", "turnover_rate"}
 DIRECTIONS = {"asc", "desc"}
 _FIELDS = ("price", "change_pct", "volume", "amount", "turnover_rate")
-_EVIDENCE = "东财 push2 clist/get（沪深京 A 股；涨跌幅/换手率 ÷100 转比例）"
+#: 端口没声明 `source_note` 时的兜底证据口径（东财适配器就是这个）。
+_UPSTREAM_EVIDENCE = "东财 push2 clist/get（沪深京 A 股；涨跌幅/换手率 ÷100 转比例）"
 
 
 class GetRanking:
-    """排行仍读上游（item 117 审计结论，不是图省事）。
+    """全市场行情排行。走库还是走上游，由注入的端口决定（item 172）。
 
-    想读的库其实是有的（`kline_daily` 截面有涨跌幅/量额，alpha 索引只扫 5000 行），但两个硬缺口：
-    ①`kline_daily` 当日截面长期不齐——全市场 5900 只按 0.9s/只节流要 1.5 小时，日更任务单次预算只有
-    15 分钟（`KLINE_TASK_BUDGET_SECONDS`），当日只能补到约 1/6，用它排行会默默缺票；
-    ②换手率要流通股本，`securities` 里没有这一列。
-    两件事都属于采集片的活（盘后一次全市场 clist 快照 + 股本列），补齐后再切 DB-first。
-    在这里先只降轮询：前端收盘后不再 3 秒拉一次（见 `frontend/src/lib/queries.ts` 的 useMarketLive）。
+    - 盘后 15:30 之后：`LockedFirstRanking` → `DbRankingAdapter`，读 `kline_daily` 当日截面 +
+      `securities.float_shares`，换手率在库内算（item 117 时这里还读上游，因为当时两件硬缺口都在：
+      当日截面补不齐、`securities` 没有流通股本；两件都补齐了才切过来）；
+    - 盘中：东财实时源。盘中那半根日线不是终值，读库会把「当时的价」当收盘价；
+    - 换手率口径不在这里算（`domain/turnover.py` 一处实现），上游给的 f8 也只在盘中用。
+
+    `evidence` 跟着实际走的那条路走（`source_note`），别在结果里写死上游。
     """
 
     def __init__(self, port: RankingPort) -> None:
         self._port = port
+
+    def _evidence(self) -> str:
+        return getattr(self._port, "source_note", _UPSTREAM_EVIDENCE)
 
     async def execute(
         self,
@@ -38,6 +43,7 @@ class GetRanking:
         page_size: int = 20,
         count: int | None = None,
     ) -> ToolResult:
+        evidence = self._evidence()
         if sort not in SORTS:
             raise InvalidArgument(f"sort 仅支持 {sorted(SORTS)}")
         if direction not in DIRECTIONS:
@@ -52,7 +58,7 @@ class GetRanking:
                     sort=sort, direction=direction, count=count
                 )
             except DataUnavailable as exc:
-                return missing(str(exc), evidence=_EVIDENCE)
+                return missing(str(exc), evidence=evidence)
             total: int | None = len(items)
             page, page_size = 1, count
         else:
@@ -65,14 +71,14 @@ class GetRanking:
                     sort=sort, direction=direction, page=page, page_size=page_size
                 )
             except DataUnavailable as exc:
-                return missing(str(exc), evidence=_EVIDENCE)
+                return missing(str(exc), evidence=evidence)
             items, total = result.items, result.total
             if total is None:
                 total = (page - 1) * page_size + len(items)
                 notes.append("上游未返回 total，总数为当前页推算下界")
 
         if not items:
-            return missing("该页无数据（已到末尾 / 非交易日）", evidence=_EVIDENCE)
+            return missing("该页无数据（已到末尾 / 非交易日）", evidence=evidence)
         fact = {
             "count": len(items),
             "total": total,
@@ -88,9 +94,9 @@ class GetRanking:
             notes.insert(0, gap)
         if notes:
             return ToolResult(
-                fact=fact, gap="；".join(notes), evidence=_EVIDENCE, as_of=as_of
+                fact=fact, gap="；".join(notes), evidence=evidence, as_of=as_of
             )
-        return ok(fact, evidence=_EVIDENCE, as_of=as_of)
+        return ok(fact, evidence=evidence, as_of=as_of)
 
 
 def _missing_gap(items: list[RankingItem]) -> str | None:

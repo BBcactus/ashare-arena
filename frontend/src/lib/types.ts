@@ -879,6 +879,8 @@ export interface SectorProfileMember {
   code: string;
   name: string;
   board_name?: string | null;
+  /** 换手率（比例，0.0150 = 1.50%）；当日无日线或无流通股本时为 null。 */
+  turnover_pct?: string | null;
 }
 
 export interface SectorProfileFact {

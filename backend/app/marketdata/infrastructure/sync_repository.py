@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import case, delete, exists, func, or_, select, text, true
+from sqlalchemy import bindparam, case, delete, exists, func, or_, select, text, true, update
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,10 +25,12 @@ from app.marketdata.domain.models import (
     NewsItem,
     SectorFlow,
     SectorFlowPoint,
+    ShareCapital,
     ZbStock,
     ZtStock,
 )
 from app.marketdata.domain.sentiment import normalize_premium_ratio
+from app.marketdata.domain.turnover import turnover_rate
 from app.marketdata.infrastructure.models import (
     AuctionDaily,
     DtPool,
@@ -2005,19 +2007,38 @@ class SqlSyncRepository:
         }
 
     async def sector_member_rows(self, board_code: str, *, limit: int = 5000) -> list[dict]:
+        """成分股 + 最新日线截面的换手率（缺日线或流通股本 → None，不填 0）。"""
         board_code = board_code.upper()
+        latest_day = select(func.max(KlineDaily.trade_date)).scalar_subquery()
         rows = (
             await self._session.execute(
-                select(SectorMember.code, SectorMember.board_name, Security.name)
+                select(
+                    SectorMember.code,
+                    SectorMember.board_name,
+                    Security.name,
+                    KlineDaily.volume,
+                    Security.float_shares,
+                )
                 .join(Security, Security.code == SectorMember.code, isouter=True)
+                .join(
+                    KlineDaily,
+                    (KlineDaily.code == SectorMember.code)
+                    & (KlineDaily.trade_date == latest_day),
+                    isouter=True,
+                )
                 .where(SectorMember.board_code == board_code)
                 .order_by(SectorMember.code)
                 .limit(limit)
             )
         ).all()
         return [
-            {"code": code, "name": name or code, "board_name": board_name}
-            for code, board_name, name in rows
+            {
+                "code": code,
+                "name": name or code,
+                "board_name": board_name,
+                "turnover_pct": turnover_rate(volume, float_shares),
+            }
+            for code, board_name, name, volume, float_shares in rows
         ]
 
     async def sector_water(self, *, kind: str = "industry", limit: int = 8) -> dict:
@@ -2621,6 +2642,47 @@ class SqlSyncRepository:
         for row in rows:
             grouped.setdefault(row["secid"], []).append(dict(row))
         return grouped
+
+    async def update_float_shares(
+        self, rows: Sequence[ShareCapital], *, as_of_date: date, ingested_at: datetime
+    ) -> tuple[int, list[str]]:
+        """刷已有 `securities` 行的流通股本；返回（更新行数，库里没有的代码）。
+
+        为什么不是 upsert：这一跑拿得到股本，拿不到 `market / board / listed_date`。插一行半成品
+        主数据比不插更糟——kline 采集会把它当成「有这只票」。库里没有的代码原样返回，由用例写进 gap。
+        """
+        if not rows:
+            return 0, []
+        codes = [row.code for row in rows]
+        existing: set[str] = set()
+        for i in range(0, len(codes), 1000):
+            found = await self._session.scalars(
+                select(Security.code).where(Security.code.in_(codes[i : i + 1000]))
+            )
+            existing.update(found.all())
+        updates = [
+            {
+                "b_code": row.code,
+                "b_float_shares": row.float_shares,
+                "b_float_shares_as_of": as_of_date,
+                "b_ingested_at": ingested_at,
+            }
+            for row in rows
+            if row.code in existing
+        ]
+        if updates:
+            await self._session.execute(
+                update(Security)
+                .where(Security.code == bindparam("b_code"))
+                .values(
+                    float_shares=bindparam("b_float_shares"),
+                    float_shares_as_of=bindparam("b_float_shares_as_of"),
+                    ingested_at=bindparam("b_ingested_at"),
+                ),
+                updates,
+            )
+        missing = [row.code for row in rows if row.code not in existing]
+        return len(updates), missing
 
     async def commit(self) -> None:
         await self._session.commit()

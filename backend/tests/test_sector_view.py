@@ -79,7 +79,7 @@ class FakeRepo:
         }
 
     async def sector_member_rows(self, board_code: str, *, limit: int = 5000) -> list[dict]:
-        return [{"code": "688981", "name": "中芯国际", "board_name": "半导体"}]
+        return [{"code": "688981", "name": "中芯国际", "board_name": "半导体", "turnover_pct": Decimal("0.0150")}]
 
 
 def scope_factory(repo: FakeRepo):
@@ -124,6 +124,8 @@ async def test_profile_and_not_found() -> None:
     assert result.gap is None
     assert result.fact["board"]["board_name"] == "半导体"
     assert result.fact["members"][0]["code"] == "688981"
+    # 换手率跟着成分行走（缺日线/股本时是 None，不填 0）
+    assert result.fact["members"][0]["turnover_pct"] == Decimal("0.0150")
     assert result.fact["share_window"]["avg"] == 0.051
 
     with pytest.raises(NotFound):

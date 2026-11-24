@@ -49,6 +49,7 @@ from app.marketdata.domain.models import (
     SectorFlow,
     SectorFlowPoint,
     SectorMember,
+    ShareCapital,
     SprintStock,
     StockExtras,
     ZbStock,
@@ -67,6 +68,7 @@ from app.marketdata.domain.ports import (
     NewsSourcePort,
     QuotePort,
     RankingPort,
+    ShareCapitalPort,
     StockProfilePort,
     SyncRepository,
     TradingCalendarPort,
@@ -80,6 +82,7 @@ PROTOCOLS = (
     ZtReasonPort,
     StockProfilePort,
     RankingPort,
+    ShareCapitalPort,
     DepthPort,
     DepthBatchPort,
     KlinePort,
@@ -181,6 +184,17 @@ class TemplateAdapter:
         不实现：情绪/领涨股等聚合指标缺一块。
         """
         raise _todo("get_ranking")
+
+    # ---- ShareCapitalPort：流通股本 -----------------------------------------
+
+    async def get_share_capital(self) -> list[ShareCapital]:
+        """全市场流通股本（换手率的分母）。
+
+        返回：`list[ShareCapital]`；停牌/无价的代码不出现（宁缺不填 0）。
+        口径：`float_shares` 单位是**股**；`as_of` 是这份股本的快照时刻。
+        不实现：`/market/ranking` 的换手率恒为 null（分母拿不到），排行仍可读其它列。
+        """
+        raise _todo("get_share_capital")
 
     # ---- DepthPort / DepthBatchPort：五档盘口 --------------------------------
 
@@ -408,6 +422,21 @@ class TemplateAdapter:
     ) -> int:
         """重算当日题材聚合。返回写入行数。"""
         raise _todo("rebuild_theme_daily")
+
+    async def update_float_shares(
+        self,
+        rows: Sequence[ShareCapital],
+        *,
+        as_of_date: date,
+        ingested_at: datetime,
+    ) -> tuple[int, list[str]]:
+        """刷新已有证券行的流通股本。
+
+        返回：`(更新行数, 库里没有的代码)`——后者进 gap，别插半成品主数据。
+        口径：只 UPDATE `securities` 已有行（`float_shares` 单位股、`float_shares_as_of` 是快照日）。
+        不实现：换手率分母拿不到 → `/market/ranking` 的 `turnover_rate` 为 null。
+        """
+        raise _todo("update_float_shares")
 
     async def upsert_market_intraday(self, row, *, ingested_at: datetime) -> int:
         """写一行盘中情绪快照。返回写入行数；按 (trade_date, captured_at) 幂等。"""

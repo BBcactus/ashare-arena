@@ -37,6 +37,7 @@ from app.marketdata.application.sync_extras import (
     SyncStockThemes,
     pool_universe,
 )
+from app.marketdata.application.sync_securities import SyncShareCapital
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.kernel.result import ToolResult, missing, ok
@@ -54,9 +55,10 @@ ALL_WHAT = (
     "sprint",
 )
 EXTRA_WHAT = ("flows", "themes", "minute", "seal")
-#: 四张「此前没有日更生产者」的表（item 115）。`overseas` 是 10 条外盘指数、
-#: `margin` 只取上游最新一行、`pool-flow` 从同交易日已落库的四张表派生，都不需要股票池。
-DAILY_TABLE_WHAT = ("overseas", "margin", "pool-flow")
+#: 日更、且不需要股票池的表（item 115 / 172）。`overseas` 是 10 条外盘指数、
+#: `margin` 只取上游最新一行、`pool-flow` 从同交易日已落库的四张表派生、
+#: `float-shares` 是全市场流通股本（换手率的分母，UPDATE `securities`）。
+DAILY_TABLE_WHAT = ("overseas", "margin", "pool-flow", "float-shares")
 #: 个股日线（全市场逐只，5900 只十几分钟到一两个小时），默认不跑，要显式指定。
 #: 不放进 EXTRA_WHAT：那批按「池子并集」取股票，日线要的是全市场。
 KLINE_WHAT = ("kline",)
@@ -221,6 +223,16 @@ async def run_sync(
                     await SyncMarginTrade(
                         container.eastmoney, repo, container.calendar
                     ).execute(trade_date=trade_date),
+                )
+            )
+        if "float-shares" in what:
+            # 全市场流通股本：clist 逐页取 f21/f2，UPDATE 已有 securities 行（不插主数据）
+            tasks.append(
+                (
+                    "float-shares",
+                    await SyncShareCapital(container.eastmoney, repo).execute(
+                        trade_date=trade_date
+                    ),
                 )
             )
         if "pool-flow" in what:

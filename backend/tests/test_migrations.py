@@ -62,7 +62,7 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261225_contest_prompt"], heads
+    assert heads == ["20261225_security_float_shares"], heads
 
 
 def test_playbook_owner_sits_on_role_owner() -> None:

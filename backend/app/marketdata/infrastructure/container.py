@@ -69,6 +69,7 @@ from app.marketdata.infrastructure.auction_source import EastmoneyAuctionAdapter
 from app.marketdata.infrastructure.daily_snapshot_source import (
     EastmoneyDailySnapshotAdapter,
 )
+from app.marketdata.infrastructure.db_ranking import DbRankingAdapter, LockedFirstRanking
 from app.marketdata.infrastructure.db_snapshot import (
     DbKlineAdapter,
     DbQuoteAdapter,
@@ -323,7 +324,11 @@ class MarketDataContainer:
         self.get_lhb_dates = GetLhbDates(market_repo_scope)
         self.get_lhb_seats = GetLhbSeats(market_repo_scope)
         self.get_lhb_profiles = GetLhbProfiles(market_repo_scope)
-        self.get_ranking = GetRanking(self.primary)
+        # 排行：盘后 15:30 读库（kline_daily 截面 + securities.float_shares），盘中走 primary。
+        # 库空仍允许回源（首次部署还没采当日日线时，宁可慢一次也别给空列表）。
+        self.get_ranking = GetRanking(
+            LockedFirstRanking(DbRankingAdapter(session_scope), self.primary)
+        )
         self.get_emotion = GetEmotion(
             zt_pool=self.get_zt_pool,
             zb_pool=self.get_zb_pool,

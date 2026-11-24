@@ -9,9 +9,11 @@
 `sector-flow`（板块资金流历史回填）、`members`（板块成分股）、`index`（指数全历史日线）、
 `emotion`（盘面情绪日表）、`flows`（个股资金流）、`themes`（题材标签+题材榜）、`minute`（5 分钟线）、
 `seal`（封单快照）、`kline`（个股日线回补最近 30 天，只补缺）、
-`overseas`（10 条外盘指数日线）、`margin`（两融最新一行）、`pool-flow`（按同交易日已落库数据重算池内资金流）。
+`overseas`（10 条外盘指数日线）、`margin`（两融最新一行）、`pool-flow`（按同交易日已落库数据重算池内资金流）、
+`float-shares`（全市场流通股本 → `securities.float_shares`，换手率的分母；只刷已有行，不建主数据）。
 默认全跑（不含 flows/themes/minute/seal/kline，它们按池子/全市场逐只取，单独触发更合适；
-`overseas`/`margin`/`pool-flow` 也不在默认里：外盘与大表重刷代价高，交给调度或单独触发）。
+`overseas`/`margin`/`pool-flow`/`float-shares` 也不在默认里：外盘与大表重刷代价高、
+流通股本是日更主数据，交给调度或单独触发）。
 每个用例自己 commit，互不影响。
 
 采集编排已搬到 `app.marketdata.application.sync_runner`，供 CLI 与 API（数据健康闭环修复）共用；
@@ -49,7 +51,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--what",
         default=",".join(ALL_WHAT),
-        help="逗号分隔：pools,lhb,sector,sector-flow,members,index,emotion,flows,themes,minute,seal,kline",
+        help=(
+            "逗号分隔：pools,lhb,sector,sector-flow,members,index,emotion,flows,themes,"
+            "minute,seal,kline,float-shares"
+        ),
     )
     parser.add_argument("--date", default=None, help="交易日 YYYY-MM-DD（pools/lhb/sector 用）")
     parser.add_argument(

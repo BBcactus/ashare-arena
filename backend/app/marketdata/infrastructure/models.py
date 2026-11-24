@@ -52,6 +52,11 @@ class Security(Base):
     name_initials: Mapped[str | None] = mapped_column(TEXT)
     listed_date: Mapped[date | None] = mapped_column(Date)
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    # 流通股本（股）= 换手率的分母。NULL 表示还没采到（停牌没价、次新未入主数据），**不当 0**。
+    float_shares: Mapped[int | None] = mapped_column(ID)
+    # 采到这个股本快照的交易日：股本只在送转/解禁时变，但派生它的流通市值每天在变，
+    # 记下快照日，对账时能回答「这个分母是哪天采的」，也不会把它误读成除权日。
+    float_shares_as_of: Mapped[date | None] = mapped_column(Date)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

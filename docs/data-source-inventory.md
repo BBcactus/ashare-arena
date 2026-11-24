@@ -125,6 +125,7 @@ code_anchor: [backend/app/marketdata]
 15. **腾讯不覆盖北证 50 历史**：`param=bj899050,day,,,640,` 只回 1 根且 HTTP 200，不能靠异常发现；全历史兜底链按「返回根数 < 100 视为该源不可用」换源，最终新浪 `CN_MarketDataService.getKLineData`（`datalen` 上限 1023）补齐。
 16. **池子字段刷新必须用 `excluded`**：`insert ... on conflict do update set_={col: table.c[col]}` 是「保持旧值」的空操作，只有 `stmt.excluded[col]` 才会用本次抓到的值（曾导致涨停池的 `name/封单` 一直是 NULL）。
 17. **asyncpg 单语句参数上限 32767**：批量入库按 1000 行分批，否则 `InterfaceError: the number of query arguments cannot exceed 32767`。
+18. **同一个 `f84`/`f85` 在不同端点上是两个东西**：`stock/get`（单只）里 `f84`=总股本、`f85`=流通股本；而 `clist/get`（列表）里 `f84`=小单净流入、`f85`=小单净占比——**列表里根本没有股本字段**。全市场流通股本只能用 `clist` 的 `f21`（流通市值）÷ `f2`（最新价）推：实测 `000001` 238,689,925,389.3 / 12.3 = 19,405,684,991，与 `stock/get` 的 `f85` 逐位一致；`688981` 得到的 2,000,593,909 是**科创板 A 股流通股本**（不是总股本）。停牌/无价时 `f2` 返回 `"-"`，此时整条丢弃、库里保持 NULL（不填 0）。
 
 ### 采集入库（Sync）
 

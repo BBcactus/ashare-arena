@@ -27,6 +27,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
 | 15:10 | `kline-daily` 个股日线回补（收盘后当日截面走 `clist` 批量快照，历史缺口逐只只补缺，见下节） | `kline_daily` |
+| 15:15 | `float-shares` 全市场流通股本（`clist` 的 `f21`÷`f2`，只 UPDATE 已有 `securities` 行） | `securities.float_shares` |
 | 15:20 / 15:21 | `flows` 个股资金流（**全市场**：当日 `kline_daily` 全体代码）/ `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
@@ -43,8 +44,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
 | 连续竞价每 5 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 内存聚合，**不落库**） | 无（内存 `SectorLiveCache`） |
 
-> **item 115（2026-11-23）**：上表 `pool-flow` / `overseas` / `margin` / `intraday-snapshot` 是这次补上来的日更生产者。
-> 此前这四张表只有 11-19 的一次性 bootstrap 写入，没有任何任务续写，于是「表存在、数据停在 11-19」。四张表的
+> **item 115（2026-11-23）**：上表 `pool-flow` / `overseas` / `margin` / `intraday-snapshot` 是这次补上来的日更生产者。> 此前这四张表只有 11-19 的一次性 bootstrap 写入，没有任何任务续写，于是「表存在、数据停在 11-19」。四张表的
 > 新鲜度与可修性同时接进了「数据健康」看板：`pool_flow` 走 `pool-flow` 重算（可按日指定），`overseas_kline` 走
 > `overseas` 重拉，`margin_trade_daily` / `market_intraday` 仍登记为不可回补（上游不提供历史，见 `docs/data-bootstrap.md`）。
 >
@@ -63,6 +63,12 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > 逐板块对拍并留 5 天记录。三个新任务的开关与间隔：`SECTOR_LIVE_ENABLED`（默认 true）、`SECTOR_LIVE_INTERVAL_SECONDS`
 > （默认 300）；`sector-flow-recon` 随 `SECTOR_LIVE_ENABLED` 一起注册。它们与 `pulse`（默认 300s）各占自己的
 > interval job 名，互不抢占。
+>
+> **item 172（2026-11-24）**：新增 `float-shares`（15:15，`securities.float_shares`）：`/market/ranking` 的换手率需要一个
+> 分母「流通股本」，此前 `securities` 没有这一列，排行只能整表打上游。**为什么是 15:15**：排行读库的定格时点是 15:30
+> （`KLINE_READY`），股本必须比定格早到，否则会出现「日线有了、分母还没有」的空窗；15:15 与 15:10 的日线回补、15:20 的
+> 资金流各错开 5 分钟。任务是**只 UPDATE 不 INSERT**：股本列不构成主数据，缺的代码进 `gap` 等人工补 `securities`，
+> 免得插进 `market/board/listed_date` 全空的半成品行让日线采集误判。跑一次约 56 秒（60 页 × 0.9s 节流）。
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）。
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。

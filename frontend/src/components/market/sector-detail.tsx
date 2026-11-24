@@ -97,6 +97,7 @@ export function SectorDetail({
               <TableRow>
                 <TableHead className="h-7 px-2 text-[11px]">代码</TableHead>
                 <TableHead className="h-7 px-2 text-[11px]">名称</TableHead>
+                <TableHead className="h-7 px-2 text-right text-[11px]">换手</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -108,6 +109,11 @@ export function SectorDetail({
                 >
                   <TableCell className="px-2 py-1 text-[11px] tabular-nums">{member.code}</TableCell>
                   <TableCell className="px-2 py-1 text-[11px]">{member.name}</TableCell>
+                  <TableCell className="px-2 py-1 text-right text-[11px] tabular-nums">
+                    {member.turnover_pct == null
+                      ? "—"
+                      : formatRatioPct(member.turnover_pct, 2, false)}
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>

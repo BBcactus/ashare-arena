@@ -27,6 +27,7 @@ from app.marketdata.domain.models import (
     SectorFlow,
     SectorFlowPoint,
     SectorMember,
+    ShareCapital,
     SprintStock,
     StockExtras,
     ZbStock,
@@ -78,9 +79,19 @@ class RankingPort(Protocol):
 
 
 @runtime_checkable
+class ShareCapitalPort(Protocol):
+    """全市场流通股本（一次批量，~5900 只）。
+
+    只给「有价有市值」的票：停牌 / 无最新价的票拿不到流通市值，派不出股本，这里就不返回它，
+    让库里那行保持 NULL（缺数据不当 0）。
+    """
+
+    async def get_share_capital(self) -> list[ShareCapital]: ...
+
+
+@runtime_checkable
 class DepthPort(Protocol):
     """五档盘口（东财不提供，走腾讯/新浪）。"""
-
     async def get_depth(self, code: str) -> Depth: ...
 
 
@@ -197,6 +208,10 @@ class SyncRepository(Protocol):
     async def upsert_zt_reasons(self, rows, *, ingested_at) -> int: ...
 
     async def rebuild_theme_daily(self, trade_date, *, ingested_at) -> int: ...
+
+    async def update_float_shares(
+        self, rows: Sequence[ShareCapital], *, as_of_date: date, ingested_at: datetime
+    ) -> tuple[int, list[str]]: ...  # 只更新已有 securities 行；返回（更新行数，库里没有的代码）
 
     async def commit(self) -> None: ...
 
