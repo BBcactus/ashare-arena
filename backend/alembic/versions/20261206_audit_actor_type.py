@@ -50,6 +50,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_constraint("ck_audit_log_result", "audit_log", type_="check")
-    op.drop_constraint("ck_audit_log_actor_type", "audit_log", type_="check")
+    # 与 upgrade 对称：这里同样传裸名，`ck_%(table_name)s_%(constraint_name)s` 会补成
+    # `ck_audit_log_result` / `ck_audit_log_actor_type`。传全名会被再补一次前缀，得到
+    # 不存在的 `ck_audit_log_ck_audit_log_result`，回滚直接报错。
+    op.drop_constraint("result", "audit_log", type_="check")
+    op.drop_constraint("actor_type", "audit_log", type_="check")
     # 不还原数据：归并是单向的（见模块 docstring，反向 UPDATE 会污染归并前的 55 行 owner）。

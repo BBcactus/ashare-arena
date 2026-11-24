@@ -47,6 +47,53 @@ def _chain() -> tuple[dict[str, object], dict[str, set[str]]]:
     return revisions, parents
 
 
+def _check_constraint_names(path: pathlib.Path) -> list[tuple[int, str]]:
+    """抽 `create_check_constraint` / `drop_constraint(type_="check")` 的约束名。
+
+    返回 `(行号, 传给 op 的名字)`。名字不是字面量时跳过（无法静态判定）。
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        attr = node.func.attr
+        if attr == "create_check_constraint":
+            pass
+        elif attr == "drop_constraint":
+            type_kw = next((kw.value for kw in node.keywords if kw.arg == "type_"), None)
+            if not (isinstance(type_kw, ast.Constant) and type_kw.value == "check"):
+                continue
+        else:
+            continue
+        if not node.args or not isinstance(node.args[0], ast.Constant):
+            continue
+        if isinstance(node.args[0].value, str):
+            found.append((node.lineno, node.args[0].value))
+    return found
+
+
+def test_check_constraint_names_are_bare() -> None:
+    """CHECK 约束两侧都传裸名，不传 `ck_<table>_<name>` 全名。
+
+    `NAMING_CONVENTION["ck"]` 是 `ck_%(table_name)s_%(constraint_name)s`：只要传了名字，
+    SQLAlchemy 就把它塞进 `%(constraint_name)s` 再补一次前缀。所以
+    `op.create_check_constraint("result", "audit_log", ...)` 在库里叫
+    `ck_audit_log_result`，而 `op.drop_constraint("result", ...)` 解析出来的也是这个名；
+    传全名会得到 `ck_audit_log_ck_audit_log_result`——upgrade 能跑、downgrade 报错。
+    """
+    offenders = [
+        f"{path.name}:{lineno} -> {name!r}"
+        for path in sorted(VERSIONS.glob("*.py"))
+        for lineno, name in _check_constraint_names(path)
+        if name.startswith("ck_")
+    ]
+    assert not offenders, (
+        "CHECK 约束要传裸名（naming_convention 会补 `ck_<table>_` 前缀），"
+        f"这些传了全名：{offenders}"
+    )
+
+
 def test_no_dangling_down_revision() -> None:
     revisions, parents = _chain()
     dangling = {
