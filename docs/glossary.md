@@ -2,7 +2,7 @@
 title: 术语表
 aliases: [Glossary, 术语]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-25
 tags: [doc/reference, domain/shared]
 code_anchor: []
 ---
@@ -132,11 +132,12 @@ code_anchor: []
 
 | 术语 | 定义 |
 |---|---|
-| **领域（限界上下文）** | 9 个：marketdata/analysis/strategy/trading/agent/identity/competition/system/shared |
+| **领域（限界上下文）** | 9 个业务领域：marketdata/analysis/strategy/trading/agent/identity/competition/system/notification；另加 shared 共享内核、core 基础设施（非业务领域） |
 | **四层** | domain(纯业务零依赖) / application(用例) / infrastructure(adapter) / api(REST+MCP) |
 | **用例（application service）** | 命名用动词：`GetKline` / `SyncZtPool` / `PlaceOrder` |
 | **adapter / port** | infrastructure 的 adapter 实现 domain 定义的 port（依赖倒置） |
 | **共享内核（shared）** | kernel / security 防护层 / infra / events 事件中枢 / observability 可观测门面 / audit 审计 |
+| **基础设施（core）** | 配置与依赖注入（Settings / 中间件 / 容器），不承载业务规则 |
 
 ## 八、可观测性域（observability / audit）
 

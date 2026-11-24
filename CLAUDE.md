@@ -33,9 +33,18 @@ AI A股模拟盘竞技场：让 Claude Code / Codex 等外部 agent 通过 MCP +
 ## 1. 核心架构（详见 docs/architecture.md）
 
 - **模块化单体 + DDD 限界上下文**（不上微服务 / Event Sourcing / CQRS）
-- 9 个领域：`marketdata`(市场数据) / `analysis`(分析) / `strategy`(策略) / `trading`(交易) / `agent`(编排) / `identity`(身份接入) / `competition`(竞技) / `system`(系统调度) / `shared`(共享内核)
+- **9 个业务领域 + shared 共享内核 + core 基础设施**：`marketdata`(市场数据) / `analysis`(分析) /
+  `strategy`(策略) / `trading`(交易) / `agent`(编排) / `identity`(身份接入) /
+  `competition`(竞技) / `system`(系统调度) / `notification`(通知) / `shared`(共享内核) / `core`(配置与依赖注入)
 - 每领域四层：`domain`(纯业务零依赖) → `application`(用例) → `api`(REST+MCP)；`infrastructure`(数据源/仓储 adapter) 实现 domain 的 port
 - 依赖单向：`api → application → domain ← infrastructure`
+
+### 1.1 改动落点（拿不准时）
+
+- **先查** `docs/glossary.md`（术语）与 `docs/architecture.md`（边界），别按直觉新建目录。
+- 跨域只读用 `table()` 投影，不 import 对方 ORM；跨域写只能发事件（`shared/events`）。
+- `domain` 零框架依赖；`infrastructure` 只实现 `domain` 的 port；`api` 不写业务判断。
+- 新页面/新接口/新迁移分别先读 `docs/standards/` 对应那份（见 §3.1）。
 
 ## 2. 灵魂：创建-订阅-唤醒循环 + Agent Bridge（详见 docs/agent-cycle-and-arena.md、docs/agent-bridge.md、docs/agent-listener.md）
 
@@ -87,7 +96,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `docs/standards/README.md` | **前端对接标准（入口）**：语义对照表 / 参数命名 / 时间 / 单位 / 组件 / 标签 / 检查清单 |
 | `docs/roadmap.md` | 路线图与梳理清单（已梳理 ✅ / 待补强 ⚠️ / 缺口 ❌）；历史落地记录在 `docs/changelog.md` |
 | `docs/glossary.md` | 术语表（概念统一，开发一致性之根） |
-| `docs/architecture.md` | 架构设计（9 领域 + 四层 + 事件中枢） |
+| `docs/architecture.md` | 架构设计（9 业务领域 + shared + core + 四层 + 事件中枢） |
 | `docs/trading-engine.md` | 撮合引擎（订单状态机 + 五档吃单时序图 + 账务规则） |
 | `docs/trading-rules-reference.md` | 真实 A 股交易规则基准（撮合/账务/风控的唯一事实来源） |
 | `docs/risk-control.md` | 风控引擎（三层 / mandate / 熔断 / 四闸门） |
@@ -124,6 +133,35 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `backend/CLAUDE.md` | 后端规范 |
 | `frontend/CLAUDE.md` | 前端规范（组件统一） |
 
+### 4.1 项目级 skill（按需加载，不是常驻规则）
+
+> 位置：`.claude/skills/<name>/SKILL.md`，索引与脚本总表在 `.claude/skills/README.md`。**CLAUDE.md 只记索引；命中触发条件时再加载 skill，不要把 skill 正文复制进来。** `.claude/hooks/route-prompt.ps1` 目前**未接线**（缺 `.claude/settings.json`），不要假设提示会自动出现。
+
+| skill | 什么时候加载 |
+|---|---|
+| `arena-backend` | 改 domain/application/adapter/REST/MCP/迁移 |
+| `arena-frontend` | 改页面/组件/查询/表单/分页/单位/时间展示 |
+| `arena-ui-design` | 新页面、改布局、去掉说明书式文案、移动端破版 |
+| `arena-data` | 加数据源、改采集、单位/口径/gap 排查 |
+| `arena-onboard` | 新会话/新人问「怎么跑」、数据为空、端口/进程异常 |
+| `arena-git` | 开分支、写 commit、开 PR、合并前检查、worktree |
+| `arena-verify` | 交付前跑门禁、CI 红、线上 500 |
+
+约定：skill 只做路由与门禁，事实仍在 `docs/`；与 `docs/standards/` 冲突时以 standards 为准。用户级 `~/.claude/skills/ashare-arena` 是交易技能，与开发 skill 不重叠、不要同名。
+
+### 4.2 契约同步（漏了 CI 会红或线上会错）
+
+| 改了什么 | 必须同步 |
+|---|---|
+| 表结构/字段 | `docs/data-model.md` + 迁移 |
+| 事件类型/payload | `docs/event-catalog.md` |
+| MCP 工具（增删/改名/数量） | `docs/mcp-tools.md`（`check_docs.py` 校验工具名与总数） |
+| REST 路由/参数/返回 | `docs/api-reference.md`；参数/单位/时间另看 `docs/standards/api-contract.md` |
+| 术语 | `docs/glossary.md`（禁止自造同义词） |
+| 交付记录 | `docs/changelog.md` 顶部追加一段（append-only） |
+
+门禁：`python scripts/check_docs.py` 0 error 0 warning；`(cd backend && python -m scripts.check_changelog_monotonic)`。
+
 ## 5. 常用命令
 
 - **一键起前后端**：项目根目录 `.\start-dev.ps1 [-SkipMiddlewareCheck]`（Windows）/ `./start-dev.sh [--skip-middleware-check]`（macOS/Linux，未实测）。会先清掉旧的 8700 进程树再起服务；中间件地址从 `backend/.env` 的 `DATABASE_URL` / `REDIS_URL` 解析；前端依赖缺失时自动 `npm install`
@@ -144,3 +182,12 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 4. 新增 Agent Bridge 实现：实现 `AgentBridge` 接口，容错契约（at-least-once / 租约 / 重试 / 死信 / 幂等）必须遵守。
 5. 前端新组件：先查 shadcn/ui 有没有，有就用，没有才自建且进 `components/ui` 统一管理。
 6. 交付前：跑通 typecheck / 迁移 / 对账，说"已落地"前先验证。
+
+## 7. 多人 / 多 worktree 协作
+
+- 主分支 `develop`；功能从 `develop` 开 `feature/` / `fix/`，PR 回 `develop`；`main` 只从 `develop` 合。
+- 一个 worktree 一件事；worktree 使用主 checkout 的 `backend/.venv` 与 `backend/.env`，不要各自装一份。
+- **禁止裸 `git stash` / `stash pop`**：多 worktree 共享 stash 栈，会拿到别人的改动。需要暂存时用 `git stash push -u -m <tag>`，记下 SHA，用完 `git stash apply <sha>` 再 drop。
+- 不提交 `.env`、apikey、`node_modules`、`data/raw/`。
+- 调研/方案类产出放 `docs/plan/`（draft 状态），落地后把结论并进正式文档，不长期留两份。
+- 交付时说清三件事：改了什么、怎么验证的（命令 + 输出）、还剩什么没做/未验证。
