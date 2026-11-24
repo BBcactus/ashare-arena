@@ -1,0 +1,10 @@
+# arena-data check-units 的人工点位清单（静态查不出的单位疑点）
+#
+# 格式：<相对仓库根的路径>::<符号> | <原因 / 处理状态>
+# 脚本会检查「::」前的文件是否存在；文件消失会打 [stale]，提示删掉这条。
+# 新增条目必须写清「为什么静态查不出」和「下一步谁改」。
+backend/app/marketdata/infrastructure/sina.py::SinaSectorAdapter.parse_sector_flow::level.leader_change_pct | 裸百分数（新浪 parts[9]），同层 gap=net_inflow_missing 不覆盖它；存量为 raw-pct 命中，待清理：改成 /100 或删除该字段并加 gap
+backend/app/marketdata/infrastructure/sina.py::SinaSectorAdapter.parse_sector_flow::net_inflow | 新浪不提供主力净流入，写 Decimal(0) 并用 level.gap=net_inflow_missing 标记；这是 gap 语义例外，下游必须先看 gap，见 reference/gaps.md
+backend/app/marketdata/infrastructure/eastmoney.py::EastmoneyAdapter._ratio | 缺值返回 Decimal(0)：换算本身正确（百分数/100），错在把「缺」写成 0，见 check-gap baseline
+backend/app/trading/api/binding_routes.py::overview::total_pnl_pct | 出口 ×100 百分数；docs/standards/api-contract.md §5.2 唯一遗留例外，未排期清理
+backend/scripts/normalize_pct_columns.py::normalize | emotion_daily.premium_avg 在 2026-11-23 前存百分数、之后存 ratio；库内历史数据不可静态判定，只能靠该脚本幂等地板（|v|>0.05 视为百分数）
