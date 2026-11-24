@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：ACP 传输跨轮复用 adapter 会话（item 201 片 1，2026-11-25）
+
+- 为什么做：ACP 每轮唤醒都 `session/new`，跨轮没有会话级记忆、每轮重灌四段上下文；CLI 传输早就有「一个 agent 一个 cli 记一个会话号」的续用，ACP 却每次都断，同一件事两种体验。
+- 落库：不新增列，复用 `agent_conversation.cli_sessions`（CLI 的 `--resume` 已在用的 JSONB），ACP 用独立键 `acp:<cli>`，值是紧凑 JSON `{s,d,t,r,n,u,c,ra,rr}`（会话号 / workdir sha1 / 结束时间 / 结束原因 / 轮数 / 最近上下文用量 / 累计吞吐 / 轮换标记时间 / 轮换原因），编码在 `backend/app/agent/listener/acp/session_reuse.py`，长度稳在服务端 `/cli-session` 的 200 字符上限内；CLI 续用路径完全没动。
+- 复用闸（对齐 CLI 的长期续用）：`ARENA_ACP_REUSE=0` 才关；同 workdir、上轮 `end_turn` 才 `session/load`；`ARENA_ACP_REUSE_MINUTES` 默认 0＝不设空闲窗口，显式 >0 才按分钟过期。异常收尾（error/cancel/timeout）、脏数据、工作目录变了都会清记录并新开。
+- 传输：`backend/app/agent/listener/acp/transport.py` 在读到的 `agentCapabilities.loadSession===true` 时才发 `session/load {sessionId,cwd,mcpServers}`；load 期间丢弃所有 `session/update`——两个 adapter 都会回放整段历史，不抑制会把旧回答当新 `text` 再流一遍。load 失败（不支持/不存在/协议错）同进程降级 `session/new`；load 超时先杀进程树再让 daemon 重跑一次（`error_code=reuse_timeout`），progress 都写「上一轮会话不可用，已新开本轮会话」。
+- 增量 prompt：命中用 `build_resume_prompt`，未命中用 `build_prompt`；两份都落 `runs/<session>/prompt.md` 与 `prompt.full.md`（复用失败时能对账实际发了什么）。
+- 可观测：`turn.timing.acp_session_reused`；listener 一行 `acp.session session=… cli=… reused=… reason=…`；agent 请求轮换时另有一行 `acp.session rotate_requested`。
+- 为动态轮换留的地基（**本轮不实现轮换**）：记录带已跑轮数 `n`、累计吞吐 `c`（每轮 `TokenUsage.total`＝input+cache_read+cache_write+output，含缓存输入，将来按默认 200M 阈值判）、agent 的轮换标记 `ra`/`rr`；daemon 在每轮开始复用闸处读到并原样写回，真正生效逻辑另开一片。轮换/切换只允许发生在轮次边界。
+- 验证：`pytest` **2819 passed, 1 skipped**（rebase 到 develop 后含 item 199 的用例；本片新增 `backend/tests/test_acp_session_reuse.py` 29 例：编码/脏数据/开关、假 adapter 断言收到 `session/load` 且 prompt 是增量版、回放被丢弃、load 报错与超时降级、daemon 复用命中与异常不复用、`ARENA_ACP_REUSE=0` 不清记录）；`ruff check app tests` 全绿；`alembic heads` 单头 `20261230_skillver01`；`scripts/check_docs.py` 0 error 0 warning。真 adapter 冒烟（本机 `claude-agent-acp` 0.110.1，临时目录，未动 8700）：第一轮新开会话拿到 `6ec06073-…` → 第二轮 `session/load` 命中并答出上一轮记住的令牌 `KUMQUAT42`，历史回放未重复 → 第三轮塞不存在的会话号，load 报 `Resource not found` 后新开会话，`stop_reason=end_turn`，轮次成功。
+- 未做：前端复用策略配置、`/new` `/resume` 指令（item 202，另开）；轮换策略（阈值/触发/交接摘要，另开）。`session/new` 本身失败仍是原有错误路径（协议错/进程退出 → `error_code`，auto 模式本轮降级 cli），本片没有改这条链。
+
 ### ✅ 已落地：agent 侧下发通道（skill 包版本化 + bootstrap + 自动同步 + 落后可见，item 199，2026-11-25）
 
 - 为什么做：服务端改了 skill 文档 / 工具说明之后，已接入的 agent 永远不知道——`~/.claude/skills/ashare-arena/` 是安装那天解压的那一份。文档与工具描述是 agent 的行为输入，不进则退：平台改了「工具返回什么」，机器上还是旧口径，agent 会按旧接口瞎调。
@@ -21,7 +33,6 @@ code_anchor: []
 - 落后可见：心跳带 `skill_version` → `bridge_channel.skill_version`（迁移 `20261230_skillver01`，head 实查 `20261229_agent_task`）；heartbeat 响应、`presence_map`、`/agent/me` 都给 `latest_skill_version`/`skill_outdated`；`/chat` 的 agent 头部显示一行黄色「skill 落后 vX」。
 - 兼容：老 listener 不报 `skill_version` → 存 NULL 且 `skill_outdated=false`（不知道≠落后）；老服务端没有 `/agent/bootstrap` → 新 listener 静默退避。服务端上新不会让任一端旧版本报错。
 - 验证：新增 `tests/test_skill_sync.py`（17 条：确定性/校验失败不覆写/替换保留 `.prev`/改名失败回滚/路径穿越/`.git` 保护/autosync 关/退避）、`tests/test_agent_bootstrap.py`（清单与 zip 同构、版本随内容变不随 host 变、bootstrap 与传输层同名、无明文 key）、`tests/test_listener_skill_sync.py`（更新写 progress、一致静默）；`test_presence.py` 补三条 skill 字段用例。全量 pytest / ruff / check_docs / 前端四件套见 PR 记录。
-
 ### ✅ 已落地：item 196 收尾（7 个开发 skill 接入常驻约定 + 文档口径统一，2026-11-25）
 
 - 为什么做：前 3 片把 7 个 skill 落进了 `.claude/skills/`，但 `CLAUDE.md` 完全不知道它们存在，索引只写了 3 个；同时 §1 领域列表漏 `notification`、`docs/glossary.md` 仍写「9 个：…/shared」、`backend/CLAUDE.md` 把 Redis/arq 写成现有依赖。新会话按错的领域数和错的依赖写代码，比没有文档更糟。

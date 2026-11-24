@@ -189,6 +189,9 @@ class RunResult:
     #: ACP 的 `session/prompt` 收尾原因（end_turn / max_tokens / refusal / cancelled…）；
     #: CLI 传输不产这个字段，保持空串（线上 payload 零变化）
     stop_reason: str = ""
+    #: 本轮 ACP 是否**真的**复用了上一轮 adapter 会话（`session/load` 成功）；
+    #: CLI 传输恒为 False（它有自己的 `--resume`，语义不混）
+    session_reused: bool = False
     #: 传输层内部的错误分类（auth / rate_limit / timeout / crash / protocol），供事件 code
     error_code: str = ""
 
