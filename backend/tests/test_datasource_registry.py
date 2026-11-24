@@ -18,6 +18,7 @@ from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.db_snapshot import LockedFirstKline, LockedFirstQuote
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.listing import ListingAwareQuotePort
 from app.marketdata.infrastructure.news_source import (
     ClsNewsAdapter,
     ThsNewsAdapter,
@@ -148,9 +149,13 @@ async def test_default_wiring_matches_previous_types() -> None:
         # 主源 / 五档源
         assert isinstance(container.eastmoney, EastmoneyAdapter)
         assert isinstance(container.tencent, TencentAdapter)
-        # 行情链：LockedFirstQuote(db, FallbackQuotePort(东财, 腾讯))
-        assert isinstance(container.quote_port, LockedFirstQuote)
-        quote_chain = container.quote_port._live
+        # 行情链：ListingAwareQuotePort(LockedFirstQuote(db, FallbackQuotePort(东财, 腾讯)))
+        # item 190：最外层按上市位置重算涨跌停价（拿不到上市日时结果与原来一致）
+        assert isinstance(container.quote_port, ListingAwareQuotePort)
+        assert container.quote_port._listing is container.listing
+        locked = container.quote_port._inner
+        assert isinstance(locked, LockedFirstQuote)
+        quote_chain = locked._live
         assert isinstance(quote_chain, FallbackQuotePort)
         assert isinstance(quote_chain._primary, EastmoneyAdapter)
         assert isinstance(quote_chain._secondary, TencentAdapter)
@@ -205,8 +210,10 @@ async def test_primary_source_is_configurable_via_plugin() -> None:
     try:
         assert isinstance(container.primary, EastmoneyAdapter)
         # 新浪没有 get_quote → 行情链只剩主源本身
-        assert isinstance(container.quote_port, LockedFirstQuote)
-        assert isinstance(container.quote_port._live, EastmoneyAdapter)
+        assert isinstance(container.quote_port, ListingAwareQuotePort)
+        locked = container.quote_port._inner
+        assert isinstance(locked, LockedFirstQuote)
+        assert isinstance(locked._live, EastmoneyAdapter)
         # 新浪按 capability 换成 SinaKlineAdapter 参与 K 线降级
         kline_chain = container.kline_port._live
         assert [type(port) for port in kline_chain._ports] == [

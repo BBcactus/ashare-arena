@@ -10,13 +10,48 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal
 from enum import StrEnum
+from typing import NamedTuple
 
 from app.shared.kernel.errors import InvalidArgument
 
 CENT = Decimal("0.01")
 _MILLI = Decimal("0.001")
+
+# 全面注册制（沪深主板新股前 5 个交易日无涨跌幅）自 2023-02-17 起施行。
+# 主板老股不受影响，所以主板是否适用「上市初期无涨跌幅」必须看上市日。
+REGISTRATION_IPO_START = date(2023, 2, 17)
+#: 创业板注册制改革日：此前的创业板新股首日不是无涨跌幅（回测老数据必须区分）。
+GEM_REGISTRATION_START = date(2020, 8, 24)
+#: 科创板开市日：科创板新股自开市起前 5 个交易日无涨跌幅。
+STAR_REGISTRATION_START = date(2019, 7, 22)
+
+# 上市初期无涨跌幅的交易日数：北交所首日；科创板/创业板前 5 日；主板注册制新股前 5 日。
+# 具体判定见 `no_limit_sessions()`（主板要看上市日，不能只按板块）。
+
+
+class PriceLimits(NamedTuple):
+    """一只股票的涨跌停价；`(None, None)` 表示当日无涨跌幅限制。
+
+    具名结构而不是裸 tuple：调用点要显式处理「无涨跌幅」，
+    `limit_prices(...)[0]` 与 `up, down = limit_prices(...)` 仍然可用。
+    """
+
+    up: Decimal | None
+    down: Decimal | None
+
+
+class ListingPosition(NamedTuple):
+    """某只股票在某个交易日的上市位置。
+
+    `trade_index` 是上市以来第 N 个交易日（1 = 首日），`listed_date` 是上市日。
+    两者都允许 `None`：**未知不等于首日**，未知时一律按有涨跌幅处理。
+    """
+
+    trade_index: int | None = None
+    listed_date: date | None = None
 
 
 class Board(StrEnum):
@@ -106,12 +141,65 @@ def round_price(value: Decimal | int | str) -> Decimal:
     return Decimal(value).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
+def no_limit_sessions(code: str, *, listed_date: date | None = None) -> int:
+    """上市初期无涨跌幅的交易日数（0 表示一直有涨跌幅）。
+
+    - 北交所：上市首日 1 个交易日；
+    - 科创板：2019-07-22 开市起，新股前 5 个交易日；
+    - 创业板：2020-08-24 注册制改革起，新股前 5 个交易日（改革前的首日不是无涨跌幅）；
+    - 主板：只有全面注册制（2023-02-17）之后上市的新股才适用前 5 个交易日，
+      老股返回 0。没有上市日就无法判断是否注册制新股，按老股处理（不放开）。
+
+    科创板 / 创业板同理：`listed_date` 早于各自改革日就返回 0，避免回测 2015 年的
+    创业板新股时把首日误当无涨跌幅。`listed_date` 为 `None` 时按改革后处理——
+    调用方既然给了 `trade_index`，说明它确认这是上市初期。
+    """
+    board = board_of(code)
+    if board is Board.BSE:
+        return 1
+    if board is Board.STAR:
+        if listed_date is not None and listed_date < STAR_REGISTRATION_START:
+            return 0
+        return 5
+    if board is Board.GEM:
+        if listed_date is not None and listed_date < GEM_REGISTRATION_START:
+            return 0
+        return 5
+    if listed_date is not None and listed_date >= REGISTRATION_IPO_START:
+        return 5
+    return 0
+
+
+def has_price_limit(
+    code: str,
+    name: str | None = None,
+    *,
+    listing_trade_index: int | None = None,
+    listed_date: date | None = None,
+) -> bool:
+    """当日是否有涨跌幅限制。
+
+    `listing_trade_index` 是「上市以来的第 N 个交易日」（1 = 上市首日），
+    按交易日历数，不是自然日。**拿不到上市日（`None`）时必须视为有涨跌幅**：
+    把未知当首日会给普通股票放开涨跌停，比误拒一笔委托危险得多。
+    """
+    if listing_trade_index is None:
+        return True
+    window = no_limit_sessions(code, listed_date=listed_date)
+    if window <= 0:
+        return True
+    return not 1 <= listing_trade_index <= window
+
+
 def limit_prices(
     prev_close: Decimal | int | str,
     code: str,
     name: str | None = None,
-) -> tuple[Decimal, Decimal]:
-    """按交易所口径计算 (涨停价, 跌停价)，精确到分。
+    *,
+    listing_trade_index: int | None = None,
+    listed_date: date | None = None,
+) -> PriceLimits:
+    """按交易所口径计算 (涨停价, 跌停价)，精确到分；无涨跌幅时返回 (None, None)。
 
     - 沪深创科（含 ST）：`round(昨收 × (1 ± pct), 2)`，ROUND_HALF_UP。
     - 北交所：涨停**向下**取整、跌停**向上**取整。依据是交易所行情字段实测
@@ -119,17 +207,23 @@ def limit_prices(
       涨停分叉 29 只全为 floor、跌停分叉 22 只全为 ceil，0 例四舍五入；
       全市场日线对涨停池/跌停池对拍同向、零反例。两向取整只会让可报区间更窄，
       不会让越界委托通过，也不会误杀任何合法的分价委托。
+    - 上市初期（北交所首日 / 科创创业前 5 日 / 主板注册制新股前 5 日）无涨跌幅，
+      返回 `(None, None)`；`listing_trade_index=None`（拿不到上市日）不放开。
     """
+    if not has_price_limit(
+        code, name, listing_trade_index=listing_trade_index, listed_date=listed_date
+    ):
+        return PriceLimits(up=None, down=None)
     base = Decimal(prev_close)
     pct = limit_pct(code, name)
     raw_up = base * (Decimal(1) + pct)
     raw_down = base * (Decimal(1) - pct)
     if board_of(code) is Board.BSE:
-        return (
-            raw_up.quantize(CENT, rounding=ROUND_DOWN),
-            raw_down.quantize(CENT, rounding=ROUND_UP),
+        return PriceLimits(
+            up=raw_up.quantize(CENT, rounding=ROUND_DOWN),
+            down=raw_down.quantize(CENT, rounding=ROUND_UP),
         )
-    return round_price(raw_up), round_price(raw_down)
+    return PriceLimits(up=round_price(raw_up), down=round_price(raw_down))
 
 
 @dataclass(frozen=True, slots=True)

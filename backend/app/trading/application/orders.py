@@ -384,16 +384,21 @@ async def place_order(
             prev_close=quote.prev_close,
         )
         if gaps:
-            raise InvalidArgument(
-                f"{code} 申报价 {price} 超出有效区间"
-                f"（跌停 {quote.limit_down} ~ 涨停 {quote.limit_up}）",
-                code="risk.price_out_of_cage",
-                detail={
+            # 上市初期无涨跌幅：此时唯一的拦截来源是价格笼子，提示里不能说「跌停 None」
+            if quote.limit_up is None or quote.limit_down is None:
+                message = f"{code} 申报价 {price} 超出价格笼子（当日无涨跌幅，上市初期）"
+                detail = {"price": str(price), "limit_up": None, "limit_down": None}
+            else:
+                message = (
+                    f"{code} 申报价 {price} 超出有效区间"
+                    f"（跌停 {quote.limit_down} ~ 涨停 {quote.limit_up}）"
+                )
+                detail = {
                     "price": str(price),
                     "limit_up": str(quote.limit_up),
                     "limit_down": str(quote.limit_down),
-                },
-            )
+                }
+            raise InvalidArgument(message, code="risk.price_out_of_cage", detail=detail)
 
         # ---- 资金 / 持仓 ----
         amount = money(price * cmd.qty)

@@ -902,6 +902,52 @@ class SqlSyncRepository:
                     latest[code] = last_date
         return latest
 
+    async def all_listed_dates(self) -> dict[str, date | None]:
+        """全部证券的上市日（`securities.listed_date`），上市位置解析器的批量入口。"""
+        result = await self._session.execute(select(Security.code, Security.listed_date))
+        return {code: listed_date for code, listed_date in result.all()}
+
+    async def listed_dates(self, codes: Sequence[str]) -> dict[str, date | None]:
+        """`securities.listed_date`（上市日）。
+
+        只返回库里有行的代码，值为 `None` 表示行在但上市日没导入；没行的代码
+        不出现。调用方要用「未知不等于首日」的口径处理缺失。
+        """
+        wanted = [normalize_code(code) for code in codes if code]
+        if not wanted:
+            return {}
+        found: dict[str, date | None] = {}
+        for start in range(0, len(wanted), _CHUNK):
+            chunk = wanted[start : start + _CHUNK]
+            statement = select(Security.code, Security.listed_date).where(
+                Security.code.in_(chunk)
+            )
+            for code, listed_date in (await self._session.execute(statement)).all():
+                found[code] = listed_date
+        return found
+
+    async def earliest_kline_dates(self, codes: Sequence[str]) -> dict[str, date]:
+        """每个代码库里最早一根日线的日期（上市日缺失时的兜底）。
+
+        `kline_daily` 是全历史回补口径，绝大多数股票首根日线就是上市日；
+        但对采集晚几天的老股会偏晚，所以只作为兜底、并把来源写进 evidence。
+        """
+        wanted = [normalize_code(code) for code in codes if code]
+        if not wanted:
+            return {}
+        earliest: dict[str, date] = {}
+        for start in range(0, len(wanted), _CHUNK):
+            chunk = wanted[start : start + _CHUNK]
+            statement = (
+                select(KlineDaily.code, func.min(KlineDaily.trade_date))
+                .where(KlineDaily.code.in_(chunk))
+                .group_by(KlineDaily.code)
+            )
+            for code, first_date in (await self._session.execute(statement)).all():
+                if first_date is not None:
+                    earliest[code] = first_date
+        return earliest
+
     # -------------------------------------------------------------- 分钟线
     async def replace_kline_minute(self, code: str, trade_date, bars, *, ingested_at: datetime) -> int:
         code = normalize_code(code)

@@ -12,16 +12,19 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from app.marketdata.domain.volume_unit import is_volume_unit_suspect, volume_unit_gap
 from app.shared.kernel.time import now_cn, to_beijing_iso, to_cn, trade_date_of
+from app.shared.kernel.trading_rules import ListingPosition, limit_prices, normalize_code
 
 if TYPE_CHECKING:
     from app.marketdata.domain.models import AuctionTick
     from app.marketdata.domain.ports import (
         AuctionRepositoryPort,
         AuctionSourcePort,
+        ListingIndexPort,
         TradingCalendarPort,
     )
 
@@ -65,10 +68,12 @@ class CollectAuction:
         repository: AuctionRepositoryPort,
         *,
         calendar: TradingCalendarPort | None = None,
+        listing: ListingIndexPort | None = None,
     ) -> None:
         self._source = source
         self._repository = repository
         self._calendar = calendar
+        self._listing = listing
 
     async def execute(
         self, *, now: datetime | None = None, force: bool = False
@@ -115,6 +120,8 @@ class CollectAuction:
         if not valid:
             return self._skipped("empty", as_of, trade_date, gaps)
 
+        valid = await self._apply_listing_limits(valid, trade_date)
+
         written = await self._repository.upsert_auction(
             valid, trade_date=trade_date, captured_at=as_of, ingested_at=as_of
         )
@@ -127,6 +134,41 @@ class CollectAuction:
             gaps=tuple(gaps),
             as_of=as_of,
         )
+
+    async def _apply_listing_limits(
+        self, rows: list[AuctionTick], trade_date: date
+    ) -> list[AuctionTick]:
+        """按上市位置重算涨跌停价：上市初期无涨跌幅的标的一律 `limit_up=None`。
+
+        解析器（`parse_auction_row`）拿不到上市日，只能按板块比例算；这里用上市日
+        覆盖。解析器算的普通股票结果与这里完全一致，所以老股一行都不会变。
+        """
+        if self._listing is None:
+            return rows
+        positions = await self._listing.positions([row.code for row in rows], trade_date)
+        out: list[AuctionTick] = []
+        for row in rows:
+            position = positions.get(normalize_code(row.code), ListingPosition())
+            if row.prev_close is None or row.prev_close <= 0:
+                out.append(row)
+                continue
+            limits = limit_prices(
+                row.prev_close,
+                row.code,
+                row.name,
+                listing_trade_index=position.trade_index,
+                listed_date=position.listed_date,
+            )
+            out.append(
+                replace(
+                    row,
+                    limit_up=limits.up,
+                    is_limit=bool(
+                        limits.up is not None and row.auction_price >= limits.up - Decimal("0.005")
+                    ),
+                )
+            )
+        return out
 
     async def _is_trading_day(self, as_of: datetime, gaps: list[str]) -> bool:
         if self._calendar is None:

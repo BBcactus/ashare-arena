@@ -113,3 +113,19 @@ class TradingCalendar:
     def count_between(self, start: date, end: date) -> int:
         """[start, end] 闭区间内交易日数量。"""
         return len(self.trading_days_between(start, end))
+
+    def trade_index_since(self, start: date, end: date) -> int | None:
+        """`end` 是 `start` 之后的第几个交易日（1 = 同一天）。
+
+        用于「上市以来的第 N 个交易日」。`start > end` 返回 `None`。
+        日历来源于指数日线，今天的日线要收盘后才有：`end` 晚于日历最后一天时，
+        按离线休市表补上这一天（`end` 是交易日才补），否则上市首日盘中会算成 0。
+        日历落后多个交易日时会少算，只影响「上市初期」判断（少算 → 仍按有涨跌幅处理）。
+        """
+        if start > end:
+            return None
+        self._ensure_non_empty()
+        count = self.count_between(start, end)
+        if end > self.days[-1] and _is_trading_day(end):
+            count += 1
+        return count

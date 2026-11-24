@@ -9,6 +9,7 @@ from app.marketdata.domain.board_count import (
     count_consecutive_limit_up,
     guess_mismatch_cause,
 )
+from app.shared.kernel.trading_rules import ListingPosition
 
 D = Decimal
 
@@ -181,3 +182,61 @@ def test_guess_mismatch_cause_upstream_lower():
     bars2 = [_bar("2026-11-20", "10.00"), _bar("2026-11-23", "11.50", "0.1500")]
     result2 = count_consecutive_limit_up("600000", bars2, as_of=date(2026, 11, 23))
     assert guess_mismatch_cause(2, result2) == "涨停口径差异"
+
+
+# ---------------------------------------------------------------- 上市初期无涨跌幅（item 190）
+
+
+def test_listing_day_is_not_counted_as_limit_up():
+    """北交所 920067 上市首日涨 +66%：没有涨跌幅，不能算涨停（更不是连板）。"""
+    bars = [_bar("2026-11-20", "23.52"), _bar("2026-11-23", "39.10", "0.6624")]
+    result = count_consecutive_limit_up(
+        "920067",
+        bars,
+        as_of=date(2026, 11, 23),
+        listing={date(2026, 11, 23): ListingPosition(1, date(2026, 11, 23))},
+    )
+    assert result.count == 0
+    assert result.break_reason == "not_limit_up"
+    assert result.break_detail is not None and "无涨跌幅" in result.break_detail
+
+
+def test_recovered_limit_up_after_no_limit_window_counts():
+    """创业板第 6 个交易日恢复 20%：这一天涨停才算第 1 板。"""
+    bars = [
+        _bar("2026-10-21", "20.00"),
+        _bar("2026-10-22", "24.00", "0.2000"),  # 第 1 个交易日，无涨跌幅
+        _bar("2026-10-23", "28.80", "0.2000"),
+        _bar("2026-10-26", "34.56", "0.2000"),
+        _bar("2026-10-27", "41.47", "0.2000"),
+        _bar("2026-10-28", "49.76", "0.2000"),
+        _bar("2026-10-29", "59.71", "0.2000"),  # 第 6 个交易日，20% 涨停
+    ]
+    listing = {
+        date(2026, 10, 22): ListingPosition(1, date(2026, 10, 22)),
+        date(2026, 10, 23): ListingPosition(2, date(2026, 10, 22)),
+        date(2026, 10, 26): ListingPosition(3, date(2026, 10, 22)),
+        date(2026, 10, 27): ListingPosition(4, date(2026, 10, 22)),
+        date(2026, 10, 28): ListingPosition(5, date(2026, 10, 22)),
+        date(2026, 10, 29): ListingPosition(6, date(2026, 10, 22)),
+    }
+    result = count_consecutive_limit_up(
+        "301999", bars, as_of=date(2026, 10, 29), listing=listing
+    )
+    assert result.count == 1
+    assert result.days[0].trade_date == date(2026, 10, 29)
+    assert result.days[0].limit_price == D("59.71")
+
+
+def test_without_listing_info_old_behavior_kept():
+    """拿不到上市日 → 按板块比例：北交所首日 +30% 的旧口径仍算涨停（安全默认，不放开）。"""
+    bars = [_bar("2026-11-20", "23.52"), _bar("2026-11-23", "30.57", "0.2997")]
+    unknown = count_consecutive_limit_up("920067", bars, as_of=date(2026, 11, 23))
+    assert unknown.count == 1
+    known = count_consecutive_limit_up(
+        "920067",
+        bars,
+        as_of=date(2026, 11, 23),
+        listing={date(2026, 11, 23): ListingPosition(1, date(2026, 11, 23))},
+    )
+    assert known.count == 0

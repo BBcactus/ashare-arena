@@ -165,12 +165,18 @@ function HeaderCard({
             <Field label="最高" value={formatPrice(quote.high)} />
             <Field label="最低" value={formatPrice(quote.low)} />
             <Field label="昨收" value={formatPrice(quote.prev_close)} />
-            <Field label="涨停" value={formatPrice(quote.limit_up)} className="text-up" />
-            <Field
-              label="跌停"
-              value={formatPrice(quote.limit_down)}
-              className="text-down"
-            />
+            {quote.limit_up == null || quote.limit_down == null ? (
+              <Field label="涨跌停" value="无涨跌幅" />
+            ) : (
+              <>
+                <Field label="涨停" value={formatPrice(quote.limit_up)} className="text-up" />
+                <Field
+                  label="跌停"
+                  value={formatPrice(quote.limit_down)}
+                  className="text-down"
+                />
+              </>
+            )}
             <Field label="振幅" value={formatRatioPct(amp, 2, false)} />
             <Field label="成交量" value={formatLots(quote.volume)} />
             <Field label="成交额" value={formatAmount(quote.amount)} />

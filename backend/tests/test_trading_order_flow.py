@@ -1205,3 +1205,57 @@ async def test_script_without_identity_keeps_access():
     assert await can_access_account(repo, 1) is True
     await cancel_order(repo, _settings(), order.id, now=NOW)
     assert repo.orders[order.id].status is OrderStatus.CANCELLED
+
+
+# ------------------------------------------------ 上市初期无涨跌幅（item 190）
+
+
+@pytest.mark.asyncio
+async def test_place_order_allowed_when_no_price_limit():
+    """北交所上市首日无涨跌幅：真实成交价不能按板块比例判越界拒单。"""
+    repo, market = _setup()
+    repo.securities["920067"] = Security("920067", "某北交所新股", "BJ", "bse", False, "listed")
+    market._quote = replace(
+        _quote(),
+        code="920067",
+        name="某北交所新股",
+        price=Decimal("39.10"),
+        prev_close=Decimal("23.52"),
+        limit_up=None,
+        limit_down=None,
+    )
+    result = await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(code="920067", side="buy", price=Decimal("39.10"), qty=100),
+        now=NOW,
+    )
+    assert result.fact["status"] == "submitted"
+    assert repo.orders[1].code == "920067"
+
+
+@pytest.mark.asyncio
+async def test_place_order_rejected_when_limits_known_and_price_out_of_range():
+    """回归对照：同样的价格，有涨跌幅时仍然按越界拒单。"""
+    repo, market = _setup()
+    repo.securities["920067"] = Security("920067", "某北交所新股", "BJ", "bse", False, "listed")
+    market._quote = replace(
+        _quote(),
+        code="920067",
+        name="某北交所新股",
+        price=Decimal("39.10"),
+        prev_close=Decimal("23.52"),
+        limit_up=Decimal("30.58"),
+        limit_down=Decimal("16.46"),
+    )
+    with pytest.raises(InvalidArgument) as exc:
+        await place_order(
+            repo,
+            market,
+            _settings(),
+            PlaceOrderCommand(code="920067", side="buy", price=Decimal("39.10"), qty=100),
+            now=NOW,
+        )
+    assert exc.value.code == "risk.price_out_of_cage"
+    assert repo.orders == {}

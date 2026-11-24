@@ -178,8 +178,14 @@ export function QuoteBlock({ block }: { block: QuoteBlockData }) {
         </div>
         <div className="grid grid-cols-3 gap-x-3 text-[10px] text-muted-foreground">
           <span>昨收 {fmtPrice(block.prev_close)}</span>
-          <span className="text-up">涨停 {fmtPrice(block.limit_up)}</span>
-          <span className="text-down">跌停 {fmtPrice(block.limit_down)}</span>
+          {block.limit_up == null || block.limit_down == null ? (
+            <span className="col-span-2">无涨跌幅</span>
+          ) : (
+            <>
+              <span className="text-up">涨停 {fmtPrice(block.limit_up)}</span>
+              <span className="text-down">跌停 {fmtPrice(block.limit_down)}</span>
+            </>
+          )}
         </div>
         <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
           {block.source ? (

@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import json
 import sys
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
@@ -25,15 +26,16 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.marketdata.domain.board_count import (
     DailyBar,
     count_consecutive_limit_up,
     guess_mismatch_cause,
 )
-from app.marketdata.infrastructure.models import KlineDaily, ZtPool
+from app.marketdata.infrastructure.models import KlineDaily, Security, ZtPool
 from app.shared.infra.db import dispose_engine, session_scope
+from app.shared.kernel.trading_rules import ListingPosition
 
 #: 回溯窗口：连板很少超过 30 个交易日，留 200 个自然日足够，也避免拉全历史。
 LOOKBACK_DAYS = 200
@@ -119,10 +121,61 @@ async def _load(session, target_date: date | None, days: int):
             )
         ).scalars().all()
     )
-    return dates, pool_rows, bars_by_code, market_dates
+    listed = await _listed_dates(session, codes)
+    return dates, pool_rows, bars_by_code, market_dates, listed
 
 
-def _audit(dates, pool_rows, bars_by_code, market_dates, limit: int) -> dict:
+async def _listed_dates(session, codes: list[str]) -> dict[str, date | None]:
+    """上市日：`securities.listed_date` 优先，缺失（库里的空值 / 无行）用日线首日兜底。
+
+    与 `ListingIndexResolver` 同一口径，但这里只服务对拍脚本、不需要回源上游；
+    两条都拿不到的代码保持 `None`，按「有涨跌幅」处理（不猜首日）。
+    """
+    listed: dict[str, date | None] = {}
+    if not codes:
+        return listed
+    rows = await session.execute(
+        select(Security.code, Security.listed_date).where(Security.code.in_(codes))
+    )
+    listed.update(dict(rows.all()))
+    missing = [code for code in codes if listed.get(code) is None]
+    if missing:
+        first = await session.execute(
+            select(KlineDaily.code, func.min(KlineDaily.trade_date))
+            .where(KlineDaily.code.in_(missing))
+            .group_by(KlineDaily.code)
+        )
+        for code, first_date in first.all():
+            listed[code] = first_date
+    return listed
+
+
+def _listing_maps(
+    listed: dict[str, date | None], market_dates: list[date]
+) -> dict[str, dict[date, ListingPosition]]:
+    """只给「窗口内上市」的代码建交易日 → 上市位置映射。
+
+    窗口外的老股不需要判断（永远有涨跌幅），不建映射也走安全默认。
+    """
+    if not market_dates:
+        return {}
+    start = market_dates[0]
+    out: dict[str, dict[date, ListingPosition]] = {}
+    for code, listed_date in listed.items():
+        if listed_date is None or listed_date < start:
+            continue
+        out[code] = {
+            day: ListingPosition(
+                trade_index=bisect_right(market_dates, day) - bisect_left(market_dates, listed_date),
+                listed_date=listed_date,
+            )
+            for day in market_dates
+            if day >= listed_date
+        }
+    return out
+
+
+def _audit(dates, pool_rows, bars_by_code, market_dates, listed, limit: int) -> dict:
     per_date: list[dict] = []
     mismatches: list[dict] = []
     causes: dict[str, int] = defaultdict(int)
@@ -131,6 +184,7 @@ def _audit(dates, pool_rows, bars_by_code, market_dates, limit: int) -> dict:
     suspension_gaps = 0
     suspension_codes: set[str] = set()
     upstream_missing = 0
+    listing_maps = _listing_maps(listed, market_dates)
 
     for trade_date in dates:
         rows = [r for r in pool_rows if r.trade_date == trade_date]
@@ -145,6 +199,7 @@ def _audit(dates, pool_rows, bars_by_code, market_dates, limit: int) -> dict:
                 as_of=trade_date,
                 name=row.name,
                 market_dates=market_dates,
+                listing=listing_maps.get(row.code),
             )
             for day in result.days:
                 if day.matched_by == "change_pct":
@@ -246,14 +301,20 @@ async def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     target = date.fromisoformat(args.date) if args.date else None
     async with session_scope() as session:
-        dates, pool_rows, bars_by_code, market_dates = await _load(session, target, args.days)
+        (
+            dates,
+            pool_rows,
+            bars_by_code,
+            market_dates,
+            listed,
+        ) = await _load(session, target, args.days)
     await dispose_engine()
 
     if not dates or not pool_rows:
         print(f"没有可对拍的数据：dates={[d.isoformat() for d in dates]} rows={len(pool_rows)}")
         return 1
 
-    report = _audit(dates, pool_rows, bars_by_code, market_dates, args.limit)
+    report = _audit(dates, pool_rows, bars_by_code, market_dates, listed, args.limit)
     _print_report(report)
     if args.json:
         Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

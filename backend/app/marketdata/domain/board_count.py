@@ -28,12 +28,12 @@
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from app.shared.kernel.trading_rules import limit_pct, limit_prices
+from app.shared.kernel.trading_rules import ListingPosition, limit_pct, limit_prices
 
 __all__ = [
     "CHANGE_PCT_TOL",
@@ -108,19 +108,37 @@ def _normalize_bars(bars: Iterable[DailyBar], as_of: date) -> list[DailyBar]:
     return [by_date[d] for d in sorted(by_date)]
 
 
-def _route(bar: DailyBar, prev: DailyBar, code: str, name: str | None) -> tuple[bool, str, Decimal, Decimal]:
-    """判断 `bar` 是否涨停；返回 (是否涨停, 判定依据, 涨停价, 涨跌幅限制)。"""
+def _route(
+    bar: DailyBar,
+    prev: DailyBar,
+    code: str,
+    name: str | None,
+    position: ListingPosition,
+) -> tuple[bool, str, Decimal | None, Decimal, bool]:
+    """判断 `bar` 是否涨停。
+
+    返回 (是否涨停, 判定依据, 涨停价, 涨跌幅限制, 当日是否无涨跌幅)。
+    无涨跌幅日（上市初期）不算涨停，`limit_price` 为 `None`。
+    """
     pct = limit_pct(code, name)
-    limit_price, _ = limit_prices(prev.close, code, name)
+    limit_price = limit_prices(
+        prev.close,
+        code,
+        name,
+        listing_trade_index=position.trade_index,
+        listed_date=position.listed_date,
+    ).up
+    if limit_price is None:
+        return False, "", None, pct, True
     if bar.close == limit_price:
-        return True, _MATCHED_BY_PRICE, limit_price, pct
+        return True, _MATCHED_BY_PRICE, limit_price, pct, False
     if bar.change_pct is not None:
         raw_ratio = bar.close / prev.close - Decimal(1)
         corporate_action = abs(raw_ratio - bar.change_pct) > CORPORATE_ACTION_EPS
         at_limit = abs(bar.change_pct - pct) <= CHANGE_PCT_TOL
         if corporate_action and at_limit:
-            return True, _MATCHED_BY_CHANGE_PCT, limit_price, pct
-    return False, "", limit_price, pct
+            return True, _MATCHED_BY_CHANGE_PCT, limit_price, pct, False
+    return False, "", limit_price, pct, False
 
 
 def _count_skipped(prev_date: date, cur_date: date, market_dates: Sequence[date] | None) -> int:
@@ -136,13 +154,16 @@ def count_consecutive_limit_up(
     as_of: date,
     name: str | None = None,
     market_dates: Sequence[date] | None = None,
+    listing: Mapping[date, ListingPosition] | None = None,
 ) -> BoardCountResult:
     """数截至 `as_of` 的连板数（`as_of` 当天必须是涨停日，否则为 0）。
 
     - `bars` 可以乱序、可含重复日、可含 `as_of` 之后的日期，内部会排序去重截断；
     - `name` 用于 ST 判定，传**目标日**的名称（历史 ST 变更无法回溯，见文档口径）；
     - `market_dates` 可选，全市场交易日序列，仅用于标注停牌跳过的交易日数，
-      不参与连板判定。
+      不参与连板判定；
+    - `listing` 可选，交易日 → 上市位置（上市第 N 个交易日 + 上市日）。上市初期
+      无涨跌幅的日子不算涨停；不传 = 全部按有涨跌幅处理（拿不到上市日时的安全默认）。
     """
     ordered = _normalize_bars(bars, as_of)
     if not ordered or ordered[-1].trade_date != as_of:
@@ -160,14 +181,22 @@ def count_consecutive_limit_up(
     suspected_corporate_action = False
     for idx in range(len(ordered) - 1, 0, -1):
         cur, prev = ordered[idx], ordered[idx - 1]
-        matched, matched_by, limit_price, pct = _route(cur, prev, code, name)
+        position = (listing or {}).get(cur.trade_date, ListingPosition())
+        matched, matched_by, limit_price, pct, no_limit = _route(
+            cur, prev, code, name, position
+        )
         if not matched:
             raw_ratio = cur.close / prev.close - Decimal(1) if prev.close else Decimal(0)
             corp = (
                 cur.change_pct is not None
                 and abs(raw_ratio - cur.change_pct) > CORPORATE_ACTION_EPS
             )
-            if corp:
+            if no_limit:
+                detail = (
+                    f"{cur.trade_date} 上市第 {position.trade_index} 个交易日，"
+                    f"无涨跌幅（上市初期），不计涨停"
+                )
+            elif corp:
                 suspected_corporate_action = True
                 detail = (
                     f"{cur.trade_date} 未涨停：原始涨幅 {raw_ratio:.4%} 与 change_pct "

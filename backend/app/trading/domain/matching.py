@@ -98,15 +98,23 @@ def check_price(
     *,
     side: Side,
     price: Decimal,
-    limit_up: Decimal,
-    limit_down: Decimal,
+    limit_up: Decimal | None,
+    limit_down: Decimal | None,
     book: BookView,
     last_price: Decimal | None = None,
     prev_close: Decimal | None = None,
 ) -> list[str]:
-    """涨跌停校验 + 价格笼子，返回违规 gap 列表（空 = 合法）。"""
+    """涨跌停校验 + 价格笼子，返回违规 gap 列表（空 = 合法）。
+
+    `limit_up` / `limit_down` 为 `None` 表示当日无涨跌幅（上市初期），
+    此时跳过涨跌停校验；价格笼子（科创创业）照旧生效。
+    """
     gaps: list[str] = []
-    if price < limit_down or price > limit_up:
+    if (
+        limit_up is not None
+        and limit_down is not None
+        and (price < limit_down or price > limit_up)
+    ):
         gaps.append("risk.price_out_of_cage")
     cage = price_cage(
         code, side=side, book=book, last_price=last_price, prev_close=prev_close

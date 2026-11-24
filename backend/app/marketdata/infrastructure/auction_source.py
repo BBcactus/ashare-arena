@@ -80,6 +80,7 @@ def parse_auction_row(item: dict) -> AuctionTick | None:
         limit_up=limit_up,
         is_limit=bool(limit_up is not None and price >= limit_up - Decimal("0.005")),
         match_ratio=None,
+        name=name,
     )
 
 

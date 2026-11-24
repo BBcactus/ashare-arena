@@ -25,7 +25,13 @@ from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
 from app.shared.kernel.errors import DomainError, InvalidArgument
-from app.shared.kernel.trading_rules import Side, calc_fee, is_st, limit_prices
+from app.shared.kernel.trading_rules import (
+    ListingPosition,
+    Side,
+    calc_fee,
+    is_st,
+    limit_prices,
+)
 
 #: 判定「成交量单位异常」的 VWAP 偏离倍数。VWAP = 成交额 / 成交量，对拆股/分红
 #: 免疫（两者同比例缩放），所以 VWAP 跳变只会来自成交量或成交额的单位/口径错误。
@@ -158,6 +164,8 @@ class MarketSnapshot:
     sectors: tuple[SectorStrength, ...] = ()
     #: 当日不可信的量价口径（如成交量单位错），策略据此跳过这些票。
     unreliable_volume: frozenset[str] = frozenset()
+    #: 当日各票的上市位置（只装上市初期的少数票；缺省 = 有涨跌幅）。
+    listing: Mapping[str, ListingPosition] = field(default_factory=dict)
     #: 数据缺口说明（缺数据写 gap，不当 0）。
     gaps: tuple[str, ...] = ()
 
@@ -308,9 +316,17 @@ class Ma20VolumeBreakout:
             if ratio is None or ratio < self.volume_ratio:
                 continue
             # 当日涨停：收盘就是涨停价，买不到（不是「买得贵」而是根本无卖盘）。
+            # 上市初期无涨跌幅的票没有涨停价，不能按涨停过滤。
             prev_close = series[-2].close
-            limit_up, _ = limit_prices(prev_close, code, name)
-            if bar.close >= limit_up:
+            position = snapshot.listing.get(code, ListingPosition())
+            limit_up = limit_prices(
+                prev_close,
+                code,
+                name,
+                listing_trade_index=position.trade_index,
+                listed_date=position.listed_date,
+            ).up
+            if limit_up is not None and bar.close >= limit_up:
                 continue
             intents.append(
                 BuyIntent(
