@@ -182,6 +182,9 @@ export function ChatPage() {
             </div>
           ) : active.kind === "dm" ? (
             <DmView
+              // 切会话必须重挂载：组件实例复用会把上一个 agent 的乐观回合、草稿和
+              // 事件流订阅带过来（2026-11-24 串台），语义与 RoomView 的 key 一致
+              key={`dm-${active.agentId}`}
               agentId={active.agentId}
               userId={userMe.data?.id ?? null}
               onBack={() => setActiveId(null)}

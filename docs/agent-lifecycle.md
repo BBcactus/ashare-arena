@@ -180,7 +180,7 @@ reset → (delta|progress)* → done | error | cancelled
 ### S2 已完成
 
 - 事件流第 6 类 `kind='cancel'`（`ConversationEventKind.CANCEL`），`has_event_kind` 仓储方法。
-- 端点：`POST /api/v1/turns/{batch_id}/cancel`（写事件 + 审计 `turn.cancel`，已结束的轮次幂等返回 `reason=finished`）、`GET /api/v1/turns/{batch_id}/cancel`（listener 只读轮询）。
+- 端点：`POST /api/v1/turns/{batch_id}/cancel`（写事件 + 审计 `turn.cancel`，已结束的轮次幂等返回 `reason=finished`）、`GET /api/v1/turns/{batch_id}/cancel`（listener 只读轮询）。两个端点都校验 **batch 归属**：该 batch 的事件不在 `identity.agent_id` 的会话里、也没有带该 batch 的 `chat_message` 时 → 409 `turn.batch_mismatch` 且不写事件（2026-11-24 修：前端切会话复用组件实例，曾把 agent 4 的 batch 以 agent 3 身份取消，落了一条错会话的 cancel 事件）。
 - listener：`run_cli_streaming(..., cancel_check=)` 每 1s（`CANCEL_POLL_SECONDS`）问平台，命中即 `_kill_tree`；`RunResult.cancelled=True` → `writer.error("已中断（用户取消）", cancelled=True)`，保留已流出的半截内容。
 - 前端：`TurnStreamState` 增 `cancelRequested / startedAt / lastEventAt / cancelled / timedOut / batchId`，状态 `cancelling`；`StreamingBubble` 显示「已等待 12s」+ 静默 30s 提示 / 90s「可能卡住」+ `中断` 按钮（点了置灰「正在中断」）；`useCancelTurn(batchId)`。
 - 终态不再占用流式气泡（item 164）：`stream.batchId === activeBatchId` 才认领当前轮（换 batch 的那一帧 effect 还没重跑，避免闪上一轮终态）；`AgentChat` 只在 `streaming / cancelling` 时渲染 `StreamingBubble`，`error` 折叠成 `TurnFailureRow` 一行小字（`已中断` / `超时已中止` / `本轮失败`，全部取自事件 payload 的 `cancelled / timed_out / message`，点开或 title 看原始错误），已流出的半截内容保留。前端不替后端编「用户取消」这类归因。

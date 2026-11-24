@@ -25,7 +25,7 @@ from app.agent.domain.ports import (
     ConversationRepositoryPort,
     RoomRepositoryPort,
 )
-from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import to_beijing_iso
 
 MAX_TURN_EVENTS = 200
@@ -211,6 +211,9 @@ class RequestTurnCancel:
     async def execute(self, *, agent_id: int, batch_id: str) -> dict:
         if not batch_id.strip():
             raise InvalidArgument("batch_id 不能为空")
+        await _ensure_batch_belongs_to_agent(
+            self.conversations, agent_id=agent_id, batch_id=batch_id
+        )
         conversation = await self.conversations.get_or_create_conversation(agent_id=agent_id)
         if await self.conversations.has_terminal_event(
             conversation_id=conversation.id, batch_id=batch_id
@@ -244,6 +247,9 @@ class GetTurnCancel:
         self.conversations = conversations
 
     async def execute(self, *, agent_id: int, batch_id: str) -> dict:
+        await _ensure_batch_belongs_to_agent(
+            self.conversations, agent_id=agent_id, batch_id=batch_id
+        )
         conversation = await self.conversations.get_or_create_conversation(agent_id=agent_id)
         finished = await self.conversations.has_terminal_event(
             conversation_id=conversation.id, batch_id=batch_id
@@ -256,6 +262,24 @@ class GetTurnCancel:
                 kind=ConversationEventKind.CANCEL,
             )
         return {"batch_id": batch_id, "cancelled": cancelled, "finished": finished}
+
+
+async def _ensure_batch_belongs_to_agent(
+    conversations: ConversationRepositoryPort, *, agent_id: int, batch_id: str
+) -> None:
+    """batch 必须属于该 agent，否则 409 且不写事件。
+
+    前端切换会话时曾把上一个 agent 的 batch 带过来，以当前 agent 身份取消：
+    事件写进了当前 agent 的会话，把另一个 agent 的回合标成 cancel
+    （2026-11-24 的 `agent_conversation_events` id 946）。归属不明（库里一条
+    事件都没有）同样拒绝——宁可让前端刷新后重试，也不猜着写。
+    """
+    if not await conversations.batch_belongs_to_agent(agent_id=agent_id, batch_id=batch_id):
+        raise Conflict(
+            "batch 不属于该 agent",
+            code="turn.batch_mismatch",
+            detail={"batch_id": batch_id, "agent_id": agent_id},
+        )
 
 
 class GetCliSession:

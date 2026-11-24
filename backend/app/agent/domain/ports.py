@@ -327,6 +327,15 @@ class ConversationRepositoryPort(Protocol):
         """该 batch 是否已出现终态事件（done/error）：决定 SSE 能否收尾。"""
         ...
 
+    async def batch_belongs_to_agent(self, *, agent_id: int, batch_id: str) -> bool:
+        """该 batch 是否属于这个 agent（跨 agent 操作的兜底）。
+
+        归属凭据有两条：事件落在这个 agent 的会话里，或 `chat_message` 里有
+        `(agent_id, batch_id)` 的行（刚发出、listener 还没写事件的单聊 batch）。
+        两条都查不到 = 归属不明，调用方应当拒绝而不是猜。
+        """
+        ...
+
     async def get_cli_session(self, *, agent_id: int, cli: str) -> str:
         """取该 agent 在某个 CLI 上的上一轮会话号（空 = 没有，走全量 prompt）。"""
         ...

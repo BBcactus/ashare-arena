@@ -26,6 +26,7 @@ import type {
 
 import { applyTurnEvent, createTurnState, IDLE_TURN } from "@/lib/turn-events";
 import type { TurnStreamState } from "@/lib/turn-events";
+import { deriveChatTurns } from "@/lib/chat-turns";
 import { streamTurnEvents } from "@/lib/turn-stream";
 import type { ToolResult } from "@/lib/types";
 
@@ -89,6 +90,8 @@ export function useRecallChatMessage(agentId: number | null) {
 export interface OptimisticTurn {
   clientMessageId: string;
   batchId: string;
+  /** 这一轮发给了哪个 agent（发起时捕获）：切会话后旧回合不能算到新 agent 头上 */
+  agentId: number | null;
   content: string;
   /** 随消息一起发出的附件（乐观气泡直接展示文件名） */
   attachments?: UploadedAttachment[];
@@ -126,14 +129,26 @@ export function newClientMessageId(): string {
  * - 乐观消息先以 `pending-{clientMessageId}` 的身份出现在列表里；
  * - 失败保留在列表里可原地重试（同一个 client_message_id，后端幂等）；
  * - 服务端出现同 `client_message_id` 的消息后，乐观气泡自动让位。
+ * - 乐观回合按 agent 隔离：切会话时清空，派生时再按 `agentId` 过滤一遍
+ *   （见 `chat-turns.ts`，两重保险，防止以后别的调用点漏了 key）。
  */
 export function useAgentChat(limit = 200, agentId: number | null) {
   const qc = useQueryClient();
   const messages = useChatMessages(limit, agentId);
   const [turns, setTurns] = useState<OptimisticTurn[]>([]);
 
+  // agent 变了就清空：上一个 agent 的乐观回合不属于这个会话
+  useEffect(() => {
+    setTurns([]);
+  }, [agentId]);
+
   const send = useMutation({
-    mutationFn: (input: { content: string; clientMessageId: string; attachments?: UploadedAttachment[] }) =>
+    mutationFn: (input: {
+      content: string;
+      clientMessageId: string;
+      agentId: number | null;
+      attachments?: UploadedAttachment[];
+    }) =>
       apiPost<ToolResult<SendMessageResult>>(
         "/messages",
         {
@@ -146,7 +161,7 @@ export function useAgentChat(limit = 200, agentId: number | null) {
             mime: item.mime,
           })),
         },
-        { agentId }
+        { agentId: input.agentId }
       ),
     onSuccess: (data, input) => {
       const batchId =
@@ -176,17 +191,24 @@ export function useAgentChat(limit = 200, agentId: number | null) {
     const files = attachments ?? [];
     if (!trimmed && files.length === 0) return null;
     const clientMessageId = newClientMessageId();
+    const turnAgentId = agentId;
     setTurns((prev) => [
       ...prev,
       {
         clientMessageId,
         batchId: `turn-${clientMessageId}`,
+        agentId: turnAgentId,
         content: trimmed,
         attachments: files,
         status: "sending",
       },
     ]);
-    send.mutate({ content: trimmed, clientMessageId, attachments: files });
+    send.mutate({
+      content: trimmed,
+      clientMessageId,
+      agentId: turnAgentId,
+      attachments: files,
+    });
     return clientMessageId;
   };
 
@@ -203,32 +225,18 @@ export function useAgentChat(limit = 200, agentId: number | null) {
     send.mutate({
       content: turn.content,
       clientMessageId,
+      agentId: turn.agentId,
       attachments: turn.attachments,
     });
   };
 
   const items = messages.data?.fact?.items ?? [];
-  const serverClientIds = new Set(
-    items
-      .map((item) => item.client_message_id)
-      .filter((value): value is string => Boolean(value))
+  // 只派生当前 agent 的回合：别的 agent 的 pending / batch 既不渲染也不订阅
+  const { pending, activeBatchId } = deriveChatTurns(
+    turns.map((turn) => ({ agentId: turn.agentId, turn })),
+    items,
+    agentId
   );
-  const pending = turns.filter(
-    (turn) => !serverClientIds.has(turn.clientMessageId)
-  );
-
-  // 本轮的 batch：刚发出的那轮优先；刷新后若最后一轮还没落 agent 气泡，也接上
-  const lastSent = [...turns].reverse().find((turn) => turn.status === "sent");
-  const lastUser = [...items]
-    .reverse()
-    .find((item) => item.role === "user" && item.batch_id);
-  const lastUserAnswered = lastUser
-    ? items.some(
-        (item) => item.role === "agent" && item.batch_id === lastUser.batch_id
-      )
-    : true;
-  const activeBatchId =
-    lastSent?.batchId ?? (!lastUserAnswered ? lastUser?.batch_id : null) ?? null;
 
   return {
     messages,

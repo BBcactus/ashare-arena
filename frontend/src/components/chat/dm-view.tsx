@@ -66,7 +66,9 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
     stream.batchId === chat.activeBatchId &&
     (stream.status === "streaming" || stream.status === "cancelling");
   const cancelActiveTurn = () => {
-    if (chat.activeBatchId) cancelTurn.mutate(chat.activeBatchId);
+    // 只中断「当前 agent 且本轮确实在跑」的 batch：activeBatchId 已按 agent 隔离
+    // （`chat-turns.ts`），这里再确认一轮在跑，避免对已结束/归属不明的 batch 写 cancel
+    if (turnRunning && chat.activeBatchId) cancelTurn.mutate(chat.activeBatchId);
   };
 
   useEffect(() => {
