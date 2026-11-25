@@ -403,6 +403,47 @@ class SessionOutcome:
     duration_s: float
 
 
+def build_prompt_report_base(
+    *,
+    run_id: int | None,
+    session_id: str,
+    batch_id: str,
+    attempt: int,
+    ctx: WakeContext,
+    transport: str,
+    cli: str,
+    session_info: dict[str, Any],
+) -> dict[str, Any]:
+    """prompt 上报 body 的「与变体无关」半边（`docs/prompt-management.md` §6.2）。
+
+    变体相关的 `variant` / `used` / `content` / `sections` 由 `_report_prompts` 逐条拼；
+    这里只负责两边共用的字段。**提成模块级函数是为了契约测试直接复用真实构造**——
+    测试里手抄一份 body 会漂移，2026-11 的 422（`PromptReportBody` 混进 `subject_id`）
+    就是靠「测试没走真实 body」漏过去的。
+    """
+    trigger_event_id: int | None = None
+    raw_event_id = (ctx.event_payload or {}).get("event_id")
+    if raw_event_id is not None:
+        try:
+            trigger_event_id = int(raw_event_id)
+        except (TypeError, ValueError):
+            trigger_event_id = None
+    return {
+        "run_id": run_id,
+        "session_id": session_id,
+        "batch_id": batch_id,
+        "attempt": attempt,
+        "transport": transport,
+        "cli": cli,
+        "listener_version": __version__,
+        "origin": ctx.origin,
+        "access": ctx.access,
+        "trigger_event_id": trigger_event_id,
+        "session": session_info,
+        "reported_at": now_utc().isoformat(),
+    }
+
+
 class Listener:
     def __init__(self, config: ListenerConfig) -> None:
         self.config = config
@@ -834,27 +875,16 @@ class Listener:
         **任何失败都只记 warning**：审计是旁路，不能因为平台 500 / 断网就不干本轮交易。
         日志里只打 run/variant/错误，绝不打正文（正文含持仓、笔记）。
         """
-        trigger_event_id: int | None = None
-        raw_event_id = (ctx.event_payload or {}).get("event_id")
-        if raw_event_id is not None:
-            try:
-                trigger_event_id = int(raw_event_id)
-            except (TypeError, ValueError):
-                trigger_event_id = None
-        base: dict[str, Any] = {
-            "run_id": run_id,
-            "session_id": session_id,
-            "batch_id": batch_id,
-            "attempt": attempt,
-            "transport": transport,
-            "cli": cli,
-            "listener_version": __version__,
-            "origin": ctx.origin,
-            "access": ctx.access,
-            "trigger_event_id": trigger_event_id,
-            "session": session_info,
-            "reported_at": now_utc().isoformat(),
-        }
+        base = build_prompt_report_base(
+            run_id=run_id,
+            session_id=session_id,
+            batch_id=batch_id,
+            attempt=attempt,
+            ctx=ctx,
+            transport=transport,
+            cli=cli,
+            session_info=session_info,
+        )
         reports: list[tuple[str, str, list[PromptSection], bool]] = [
             ("full", full_prompt, full_sections, not resume_prompt)
         ]

@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：prompt 上报不再 422——两个 Pydantic 模型被粘在一起的收尾（item 221 收尾，2026-11-25）
+
+- 为什么做：item 221 上线后 listener 每轮都打 `POST /api/v1/agent/prompts` → `422 Unprocessable Entity`（`WARNING app.agent.listener.daemon prompt 上报失败 run=1075 variant=full`），`run_prompt` 表**一行数据都没有**，后台 prompt 审计页必然空白。
+- 根因（两处，同一刀切出来的）：`backend/app/agent/api/routes.py` 的 `PromptReportBody` 里混进了 `SelfTriggerBody` 的 `subject_id` / `payload` / `reason`——`subject_id` 是**必填**，而 listener 的 body（`build_prompt_report_base`）里没有它，校验必 422；即使校验放行，路由 `report_prompt` 走 `ReportPrompt(...).execute(agent_id=..., **body.model_dump())`，`ReportPrompt.execute` 不接收这三个参数，也会 `TypeError: unexpected keyword argument`。修法是把三行移回 `SelfTriggerBody`，`PromptReportBody` 只留 `docs/prompt-management.md` §6.2 定义的字段。
+- 同类粘连排查（全仓 98 个 `BaseModel`）：①「同文件重复必填签名」只剩 `identity/api/user_routes.py` 的 `RegisterBody`/`LoginBody` 共用 `username`/`password`、`trading/api/capital_routes.py` 的 `OpenAccountBody`/`AmountBody`/`DepositBody` 共用 `amount`，都是合法同形；②「handler 没用到的 body 字段」只剩 `update_my_agent`（`exclude_unset=True` 全量透传 `UpdateAgentProfile.execute`，签名收得下）、`wake_done`（`WakeDoneBody.to_usage()` 消费）、`report_prompt`（已修）；③MCP 侧 `WakeContext` 构造与各 body 模型无缺字段。**没有第二个被切断的模型**。
+- 可测性：把 listener 上报 body 的「与变体无关」半边提成模块级 `build_prompt_report_base(...)`（`backend/app/agent/listener/daemon.py`），`_report_prompts` 与契约测试共用同一份构造——手抄 body 正是上一版漏掉 422 的原因。
+- 验证原文（本 worktree）：`pytest -q` → `3039 passed, 1 skipped, 15 warnings in 60.44s`（0 failed）；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。新增 `backend/tests/test_prompt_report_contract.py` 4 条：两个模型的字段集合钉死（`PromptReportBody` / `SelfTriggerBody` 各一份白名单）、listener 真实 body 打 `POST /api/v1/agent/prompts` 必须 200 且落一行、`POST /api/v1/events/self-trigger` 四字段透传、缺 `subject_id` 仍 422。**回滚验证**：把 `routes.py` 恢复成修复前，上述 4 条全红（422 / `'SelfTriggerBody' object has no attribute 'subject_id'`）；修复后全绿。
+- 未做 / 风险：不动表结构、不动 listener 逻辑；`docs/prompt-management.md` §6.2 的契约本来就对，无需改。
+
 ### ✅ 已落地：/chat 两条——原始 CLI JSON 不再进气泡 + 向上滚动加载历史（item 223，2026-11-25）
 
 - 为什么做：owner 在 /chat 看到一条 4000 字的 Claude Code hook JSON 撑破气泡，且历史只能在首屏那一条里看，更早的翻不到。
