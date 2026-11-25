@@ -253,7 +253,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 功能 | 说明 |
 |---|---|
 | 新鲜度 | 23 张有业务日期的表：行数 / 最后数据日 / 最近交易日 / **落后交易日数**（用 `TradingCalendarPort`，不是自然日） |
-| 状态 | `ok` 正常 / `stale` 落后 / `empty` 无数据 / `dirty` 脏数据（最后一天不是交易日）/ `incomplete` 不完整 |
+| 状态 | `ok` 正常 / `stale` 落后 / `empty` 无数据 / `dirty` 脏数据（最后一天不是交易日）/ `incomplete` 不完整 / `waiting` 等上游发布（龙虎榜 18:00 后才有，不算异常） |
 | 完整性 | `kline_daily`≈`securities` 行数、`index_kline`=`index_meta` 行数、`sector_daily` 取近 5 个交易日中位数为基线；**低于基线 85%** 判 `incomplete` |
 | 孤儿 | `principal`（无 user_account/agent 引用）、`capital_account` / `user_capital` 的 `principal_id`、`wake_policy.agent_id`、`oms_position.code`——全部 `NOT EXISTS` |
 | 异常清单 | 把三类结果翻成中文单句，`fail` 在前、`warn` 次之；页面用 Badge 标红/黄 |
@@ -281,6 +281,38 @@ POST /api/v1/admin/auth/login  {username, password}
 - **日期范围从 `latest + 1` 到最近交易日**（`TradingCalendarPort`，不自己算周末），单次上限 `MAX_REPAIR_DAYS = 10`，超出部分在 `detail` 里明说「更早的 N 个交易日需人工处理」。`supports_date=False` 的 what 无视日期整体跑一次。
 - **交易时段不回补当日**：`apply` 时若当前时间在 9:15–15:00 且要补的是当天，直接拒绝（`detail` 说明），避免与正在跑的采集抢写。
 - **一张表失败不影响其余**：每张表独立 try/except，异常文本进 `detail`；`apply` 每跑完一个 what 落一条 `audit_log`（`action=admin.data_health.repair`，`subject_type=system`）。
+
+**发布时点（2026-11-25，item 225）**：有的表不是「交易日一过就该有」，而是当晚才知道。
+
+| 时间点 | 当日数据 | 状态 | 算不算异常 |
+|---|---|---|---|
+| 交易日 17:59 | 缺 | `waiting` 等发布 | 否（页面提示「18:00 后才有」） |
+| 交易日 18:01 | 缺 | `stale` 落后 | 是 |
+| 次日 10:00 | 前一交易日仍缺 | `stale` 落后 | 是（不因为跨过零点就放行） |
+| 非交易日 | 最近交易日有 | `ok` | 否 |
+| 非交易日 | 最近交易日缺 | `stale` | 是 |
+
+- 只有声明了 `TableSpec.publish_after` 的表走这层判断，当前就是 `lhb_record` / `lhb_stock_stat`（`LHB_TABLES` + `LHB_PUBLISH_AFTER = time(18, 0)`，见 `backend/app/system/domain/data_health.py`）。判定函数 `waits_for_publish()` 只在「期望交易日 == 今天」时生效。
+- `lag_days` 照实显示，不因为「还在等发布」改成 0；`allowed_lag_days` 的既有语义（如 `margin_trade_daily = 1`）一个没动。
+- **以后哪张表要加时点**：把表名加进 `LHB_TABLES` 那组集合、在 `_trade_date_spec()` 里按时点返回即可；页面与 SQL 都不按表名特判。
+
+**异常分三类（同一条 anomalies，给人不同的下一步）**：
+
+| `repair.mode` | 含义 | 谁来做 | 例子 |
+|---|---|---|---|
+| `auto` | 表级缺口，点一下就能补 | 「修复全部」或行内修复按钮 | `zt_pool` 落后、`kline_daily` 缺几个交易日 |
+| `manual` | 机器不知道该怎么决定 | 人确认后动手 | 孤儿 `capital_account`（是测试数据还是真实资产）、时点任务漏跑、板块资金对拍 |
+| `none` | 上游已不提供，知道就行 | 谁也不用做 | `auction_daily`（9:25 过后拿不到）、`market_intraday` |
+
+- 每条 anomaly 带 `repair = {mode, action, reason}`：`action` 是下一步点什么，`reason` 是为什么不能自动。页面用徽章「能自动修 / 需要你决定 / 只能知道」显示，`reason` 放 tooltip。
+- 「修复全部」（`POST /repair-all`）只跑 `auto` 的表，其余原样进 `skipped`（带 `anomaly` 与 `reason`），前端列成「需要你决定 · N」——**不静默跳过**，否则用户会以为全修完了。
+
+**孤儿账户归档（2026-11-25，item 225）**：`POST /admin/data-health/orphan-accounts/{id}/archive`，`dry_run`（默认）只回预览，`apply` 才写。
+
+- 语义只有一条：给 `capital_account.archived_at` 写时间戳——**永不删行**，资金与流水都在，可恢复；审计 `admin.data_health.orphan-archive`。
+- 预览要能看清：归档哪一条、名下现金 / 冻结 / 未平仓持仓、有效账户数 `before → after`、删除行数恒为 0。
+- 四种情况拒绝：已归档 / `principal` 还在（不是孤儿，归档会误伤真实账户）/ 有未平仓持仓 / 有非零冻结资金。前两条是「别误伤」，后两条是「别动一个还在交易的账户」。
+- 前端只在 `capital_account` 孤儿异常行上给「归档该账户」按钮，二次确认里逐项列上面这些事实；服务端重新算一遍守卫，不信任前端传的预览。
 
 > **已落地（2026-11-23）**：`backend/app/system/domain/data_health.py`（表清单 + 判定 + 文案）、`infrastructure/data_health_repository.py`（一条 `UNION ALL` 查 23 张表）、`application/data_health.py`（`GetDataHealth`）、`api/admin_data_health_routes.py`、`frontend/src/pages/admin/AdminDataHealthPage.tsx`。真库实测一次抓出五类问题：`kline_daily` 等停在 11-19（落后 1 个交易日）、`sector_daily` 11-20 只有 996/1205 行、`zt_pool` 等 5 张表 11-21（周六）有数据、`principal` 67 行中 60 行无引用、`capital_account #1` 的 principal 不存在却挂 997,849.98 元。
 
@@ -471,10 +503,16 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/data-health` | `config:param:read` |
 | GET | `/admin/data-health/tables` | `config:param:read` |
 | POST | `/admin/data-health/repair` | `config:param:write` |
+| POST | `/admin/data-health/repair-all` | `config:param:write` |
+| POST | `/admin/data-health/orphan-accounts/{id}/archive` | `config:param:write` |
 
 响应 `data`：`{as_of, latest_trade_date, summary:{ok,warn,fail}, tables[], orphans{}, anomalies[]}`；日期一律 `YYYY-MM-DD`，`as_of` 为带时区 ISO。每张表另带 `repair`（`{kind,what,supports_date,description}` 或 `null`）与 `unrepairable_reason`（字符串或 `null`），两者互斥且必有一个非空。
 
 修复请求体 `{tables: [...], mode: "dry_run" | "apply"}`（`mode` 缺省 `dry_run`），响应 `data`：`{outcomes: [{table, kind, ok, detail, missing_dates[]}], mode}`。`tables` 为空或含未知表名一律 **422**。
+
+`POST /admin/data-health/repair-all` 不需要表清单：服务端重新体检一遍，只对 `repair.mode=auto` 的表跑修复，其余原样返回。请求体 `{mode}`，响应 `data`：`{outcomes[], skipped: [{anomaly, severity, repair:{mode,reason}, reason, table}], mode}`；一条能自动修的都没有时 `outcomes` 为空、**不触发任何采集**。
+
+`POST /admin/data-health/orphan-accounts/{id}/archive` 请求体 `{dry_run}`（缺省 `true`），响应 `data`：`{applied, dry_run, allowed, refusal, preview:{account_id, principal_id, name, cash, frozen_cash, open_positions[], would_archive_rows, deletes_rows:false, active_accounts_before, active_accounts_after}}`。`allowed=false` 时 `refusal` 说清是哪条守卫拦下的；账户不存在 404 `not_found`。
 
 ### 事件
 

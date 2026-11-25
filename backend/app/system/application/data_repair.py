@@ -340,8 +340,93 @@ class RepairDataHealth:
             logger.warning("数据修复审计写入失败 what=%s: %s", plan.what, exc)
 
 
+# ---------------------------------------------------------------------------
+# 一键「修复全部」：只动能自动修的，其余原样列进 skipped 交给人
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class SkippedRepair:
+    """被跳过的异常。不静默丢弃：前端要把它列成「需要你决定」。"""
+
+    message: str
+    severity: str
+    repair_mode: str
+    reason: str
+    table: str | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "anomaly": self.message,
+            "severity": self.severity,
+            "repair": {
+                "mode": self.repair_mode,
+                "reason": self.reason,
+            },
+            "reason": self.reason,
+            "table": self.table,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RepairAllResult:
+    outcomes: tuple[RepairOutcome, ...]
+    skipped: tuple[SkippedRepair, ...]
+    mode: str
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "outcomes": [outcome.to_payload() for outcome in self.outcomes],
+            "skipped": [item.to_payload() for item in self.skipped],
+            "mode": self.mode,
+        }
+
+
+class RepairAllDataHealth:
+    """看板上的「修复全部」：先跑一遍体检，再只对 `repair.mode == auto` 的表执行修复。
+
+    为什么要在服务端重新体检而不是让前端传表名：前端手里的报告可能是几分钟前的，
+    期间某张表已经被定时采集补上了，按旧报告再修一次是白跑（还可能触发交易时段守卫）。
+    """
+
+    def __init__(self, health: Any, repair: RepairDataHealth) -> None:
+        self._health = health
+        self._repair = repair
+
+    async def execute(
+        self, *, mode: Literal["dry_run", "apply"] = "dry_run"
+    ) -> RepairAllResult:
+        report = await self._health.execute()
+        auto_tables: list[str] = []
+        skipped: list[SkippedRepair] = []
+        for anomaly in report.anomalies:
+            advice = anomaly.repair
+            if advice.mode == "auto" and anomaly.table:
+                if anomaly.table not in auto_tables:
+                    auto_tables.append(anomaly.table)
+                continue
+            skipped.append(
+                SkippedRepair(
+                    message=anomaly.message,
+                    severity=anomaly.severity,
+                    repair_mode=advice.mode,
+                    reason=advice.reason or advice.action,
+                    table=anomaly.table,
+                )
+            )
+        outcomes: tuple[RepairOutcome, ...] = ()
+        if auto_tables:
+            outcomes = tuple(
+                await self._repair.execute(auto_tables, mode=mode)
+            )
+        return RepairAllResult(
+            outcomes=outcomes, skipped=tuple(skipped), mode=mode
+        )
+
+
 __all__ = [
     "MAX_REPAIR_DAYS",
+    "RepairAllDataHealth",
+    "RepairAllResult",
     "RepairDataHealth",
     "RepairOutcome",
+    "SkippedRepair",
 ]

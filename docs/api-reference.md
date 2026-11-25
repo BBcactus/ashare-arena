@@ -485,6 +485,18 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 > 老 listener 不上报是正常态：列表 `listener.can_report_prompts=false`、时间线 `prompt.reported=false`，页面显示「本轮无 prompt 记录」，不报错。
 
+### 管理端数据健康（/admin/data-health，只有管理后台能读）
+
+> 页面 `/admin/data-health`（`frontend/src/pages/admin/AdminDataHealthPage.tsx`），口径见 `admin-console.md` §3.5a / §四。读 `config:param:read`、写 `config:param:write`；不新增权限点、不新增迁移。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/data-health` | 整份体检报告。`data` = `{as_of, latest_trade_date, summary:{ok,warn,fail}, tables[], orphans{}, anomalies[]}`。每张表带 `repair`（`{kind,what,supports_date,description}` 或 `null`）与 `unrepairable_reason`（互斥且必有一个非空），另带 `publish_after`（`HH:MM` 或 `null`：该表当日数据的上游发布时点，目前只有龙虎榜是 `18:00`）。`status=waiting` 表示「今天还没到发布时点」，**不计入 anomalies**。每条 anomaly 带 `repair:{mode:auto\|manual\|none, action, reason}`、`table`（表级异常）与 `subject:{type,id}`（行级异常，如 `capital_account`）。 |
+| GET | `/admin/data-health/tables` | 只要表数组（字段同上，无 summary / anomalies）。 |
+| POST | `/admin/data-health/repair` | 补采 / 重算指定表。body `{tables:[...], mode:"dry_run"\|"apply"}`（缺省 `dry_run`），响应 `data={outcomes:[{table,kind,ok,detail,missing_dates[]}], mode}`；`tables` 为空或含未知表名 422。 |
+| POST | `/admin/data-health/repair-all` | 一键修复：服务端重新体检，只跑 `repair.mode=auto` 的表；其余进 `skipped`。body `{mode}`，响应 `data={outcomes[], skipped:[{anomaly,severity,repair:{mode,reason},reason,table}], mode}`。没有可自动修的表时不触发采集。 |
+| POST | `/admin/data-health/orphan-accounts/{id}/archive` | 归档一个孤儿 `capital_account`：只写 `archived_at`，**不删任何行**。body `{dry_run}`（缺省 `true`），响应 `data={applied,dry_run,allowed,refusal,preview:{account_id,principal_id,name,cash,frozen_cash,open_positions[],would_archive_rows,deletes_rows:false,active_accounts_before,active_accounts_after}}`。`allowed=false` 时 `refusal` 说明原因（已归档 / 不是孤儿 / 有未平仓持仓 / 有冻结资金）；账户不存在 404。审计 `admin.data_health.orphan-archive`。 |
+
 ### 管理端事件（/admin/events，只有管理后台能读）
 
 > 页面 `/admin/events`（`frontend/src/pages/admin/AdminEventsPage.tsx`），口径见 `admin-console.md` §3.6。读走 `event:stream:read`、重放走 `event:stream:replay`、死信处置走 `event:dlq:write`；**订阅只读，没有写端点**（改 `on`/`where`/`priority`/`budget` 跳 Agent 详情）。

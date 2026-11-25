@@ -27,6 +27,7 @@ from sqlalchemy import (
     table,
     type_coerce,
     union_all,
+    update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import TableClause
@@ -34,6 +35,7 @@ from sqlalchemy.sql.selectable import TableClause
 from app.shared.kernel.time import CN_TZ
 from app.system.domain.data_health import (
     TABLE_SPECS,
+    AccountArchiveFacts,
     OrphanAccountRef,
     SectorFlowReconSnapshot,
     TableSpec,
@@ -288,6 +290,64 @@ _ORPHAN_STATEMENTS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# 孤儿账户归档：预览要看的账，apply 只写 `archived_at`（绝不 DELETE）
+# ---------------------------------------------------------------------------
+_ACCOUNT_ARCHIVE = health_table(
+    "capital_account",
+    "id",
+    "principal_id",
+    "name",
+    "cash",
+    "frozen_cash",
+    "archived_at",
+)
+_ACCOUNT_POSITION = health_table("oms_position", "account_id", "code", "qty_total")
+_ACCOUNT_ACTIVE = health_table("capital_account", "id", "archived_at")
+
+
+def account_facts_statement(account_id: int) -> Select:
+    """一个账户的归档前事实 + 该系统当前未归档账户数（一次往返）。"""
+    return select(
+        _ACCOUNT_ARCHIVE.c.id,
+        _ACCOUNT_ARCHIVE.c.principal_id,
+        _ACCOUNT_ARCHIVE.c.name,
+        _ACCOUNT_ARCHIVE.c.cash,
+        _ACCOUNT_ARCHIVE.c.frozen_cash,
+        _ACCOUNT_ARCHIVE.c.archived_at,
+        exists(
+            select(literal(1))
+            .select_from(_PRINCIPAL)
+            .where(_PRINCIPAL.c.id == _ACCOUNT_ARCHIVE.c.principal_id)
+        ).label("principal_exists"),
+        select(func.count())
+        .select_from(_ACCOUNT_ACTIVE)
+        .where(_ACCOUNT_ACTIVE.c.archived_at.is_(None))
+        .scalar_subquery()
+        .label("active_accounts"),
+    ).where(_ACCOUNT_ARCHIVE.c.id == account_id)
+
+
+def open_positions_statement(account_id: int) -> Select:
+    """还没卖光的持仓（`qty_total > 0`）：有仓位就不许归档。"""
+    return (
+        select(_ACCOUNT_POSITION.c.code, _ACCOUNT_POSITION.c.qty_total)
+        .where(_ACCOUNT_POSITION.c.account_id == account_id)
+        .where(_ACCOUNT_POSITION.c.qty_total > 0)
+        .order_by(_ACCOUNT_POSITION.c.code)
+    )
+
+
+def archive_account_statement(account_id: int, at: datetime):
+    """只置 `archived_at`，且只对还没归档的行生效（重复调用不会改时间戳）。"""
+    return (
+        update(_ACCOUNT_ARCHIVE)
+        .where(_ACCOUNT_ARCHIVE.c.id == account_id)
+        .where(_ACCOUNT_ARCHIVE.c.archived_at.is_(None))
+        .values(archived_at=at)
+    )
+
+
 class SqlDataHealthRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
@@ -350,6 +410,41 @@ class SqlDataHealthRepository:
             for row in rows
         )
 
+    async def account_facts(self, account_id: int) -> AccountArchiveFacts | None:
+        """归档预览用的事实快照；账户不存在返回 None。"""
+        row = (await self.session.execute(account_facts_statement(account_id))).first()
+        if row is None:
+            return None
+        positions = (
+            await self.session.execute(open_positions_statement(account_id))
+        ).all()
+        return AccountArchiveFacts(
+            id=int(row.id),
+            principal_id=None if row.principal_id is None else int(row.principal_id),
+            name="" if row.name is None else str(row.name),
+            cash=Decimal(str(row.cash)) if row.cash is not None else None,
+            frozen_cash=(
+                Decimal(str(row.frozen_cash)) if row.frozen_cash is not None else None
+            ),
+            archived_at=row.archived_at,
+            principal_exists=bool(row.principal_exists),
+            open_positions=tuple(
+                (
+                    str(position.code),
+                    None
+                    if position.qty_total is None
+                    else Decimal(str(position.qty_total)),
+                )
+                for position in positions
+            ),
+            active_accounts=int(row.active_accounts or 0),
+        )
+
+    async def archive_account(self, account_id: int, at: datetime) -> int:
+        """置 `archived_at`（只归档不删行），返回实际改动的行数。"""
+        result = await self.session.execute(archive_account_statement(account_id, at))
+        return int(result.rowcount or 0)
+
     async def task_runs_on(
         self, day: date, task_names: Sequence[str]
     ) -> tuple[TaskRunSnapshot, ...]:
@@ -404,12 +499,15 @@ def _as_date(value: object) -> date | None:
 
 __all__ = [
     "SqlDataHealthRepository",
+    "account_facts_statement",
+    "archive_account_statement",
     "capital_account_orphan_rows_statement",
     "capital_account_orphan_statement",
     "count_on_statement",
     "count_rows_statement",
     "health_table",
     "oms_position_orphan_statement",
+    "open_positions_statement",
     "principal_orphan_statement",
     "principal_total_statement",
     "recent_counts_statement",

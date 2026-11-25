@@ -30,13 +30,23 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import {
+  archiveOrphanAccount,
   getAdminDataHealth,
+  repairAllDataHealth,
   repairDataHealth,
+  type AdminArchiveResult,
+  type AdminDataHealthAnomaly,
   type AdminDataHealthStatus,
   type AdminDataHealthTable,
   type AdminRepairOutcome,
+  type AdminSkippedRepair,
 } from "@/lib/admin-api";
-import { DATA_HEALTH_LABEL, REPAIR_KIND_LABEL, labelOf } from "@/lib/labels";
+import {
+  DATA_HEALTH_LABEL,
+  REPAIR_KIND_LABEL,
+  REPAIR_MODE_LABEL,
+  labelOf,
+} from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -46,11 +56,13 @@ const STATUS_RANK: Record<AdminDataHealthStatus, number> = {
   dirty: 0,
   incomplete: 1,
   stale: 2,
+  waiting: 3,
   ok: 3,
 };
 
 const STATUS_BADGE: Record<AdminDataHealthStatus, string> = {
   ok: "text-muted-foreground",
+  waiting: "text-muted-foreground",
   stale: "border-amber-500/50 text-amber-600",
   incomplete: "border-amber-500/50 text-amber-600",
   empty: "border-destructive/50 text-destructive",
@@ -89,6 +101,70 @@ function repairBlocker(table: AdminDataHealthTable): string | null {
   return null;
 }
 
+function AnomalyRow({
+  anomaly,
+  busy,
+  onArchive,
+}: {
+  anomaly: AdminDataHealthAnomaly;
+  busy: boolean;
+  onArchive: (accountId: number) => void;
+}) {
+  const fail = anomaly.severity === "fail";
+  const Icon = fail ? XCircle : AlertTriangle;
+  const advice = anomaly.repair;
+  const accountId =
+    anomaly.subject?.type === "capital_account" ? anomaly.subject.id : null;
+  return (
+    <li className="flex items-start gap-2 px-4 py-2">
+      <Icon
+        className={cn(
+          "mt-0.5 size-4 shrink-0",
+          fail ? "text-destructive" : "text-amber-600",
+        )}
+      />
+      <div className="min-w-0 flex-1">
+        <span className="text-sm">{anomaly.message}</span>
+        {advice.mode === "manual" ? (
+          <p className="text-[11px] text-muted-foreground">{advice.action}</p>
+        ) : null}
+      </div>
+      {accountId !== null ? (
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7 shrink-0 px-2 text-xs"
+          disabled={busy}
+          onClick={() => onArchive(accountId)}
+        >
+          归档该账户
+        </Button>
+      ) : null}
+      <Badge
+        variant="outline"
+        title={advice.reason ?? advice.action}
+        className={cn(
+          "shrink-0 text-[10px] font-normal",
+          MODE_BADGE[advice.mode],
+        )}
+      >
+        {labelOf(REPAIR_MODE_LABEL, advice.mode)}
+      </Badge>
+      <Badge
+        variant="outline"
+        className={cn(
+          "shrink-0 text-[10px] font-normal",
+          fail
+            ? "border-destructive/50 text-destructive"
+            : "border-amber-500/50 text-amber-600",
+        )}
+      >
+        {fail ? "异常" : "告警"}
+      </Badge>
+    </li>
+  );
+}
+
 function OutcomeList({ outcomes }: { outcomes: AdminRepairOutcome[] }) {
   if (outcomes.length === 0) {
     return <p className="text-sm text-muted-foreground">没有要修的表</p>;
@@ -121,10 +197,51 @@ function OutcomeList({ outcomes }: { outcomes: AdminRepairOutcome[] }) {
   );
 }
 
+const MODE_BADGE: Record<"auto" | "manual" | "none", string> = {
+  auto: "border-down/40 text-down",
+  manual: "border-amber-500/50 text-amber-600",
+  none: "text-muted-foreground",
+};
+
+function SkippedList({ items }: { items: AdminSkippedRepair[] }) {
+  if (items.length === 0) return null;
+  return (
+    <div className="space-y-1.5 border-t pt-2">
+      <p className="text-xs text-muted-foreground tabular-nums">
+        需要你决定 · {items.length}
+      </p>
+      <ul className="max-h-56 space-y-1.5 overflow-y-auto">
+        {items.map((item, index) => (
+          <li
+            key={`${item.table ?? "row"}-${index}`}
+            className="flex items-start gap-2 text-xs"
+          >
+            <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-amber-500" />
+            <span className="min-w-0 flex-1">
+              <span className="block">{item.anomaly}</span>
+              <span className="block text-muted-foreground">{item.reason}</span>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 type RepairDialogState = {
   tables: string[];
+  /** true = 走 /repair-all（服务端重新体检后挑表），false = 修这几张表。 */
+  all?: boolean;
   plan?: AdminRepairOutcome[];
   result?: AdminRepairOutcome[];
+  /** 一键修复时不动手的那些：需要人决定，列出来而不是静默跳过。 */
+  skipped?: AdminSkippedRepair[];
+};
+
+type ArchiveDialogState = {
+  accountId: number;
+  /** `dry_run` 的预览与 `apply` 的结果是同一结构，只有 `applied` 不同。 */
+  result: AdminArchiveResult;
 };
 
 export function AdminDataHealthPage() {
@@ -139,6 +256,9 @@ export function AdminDataHealthPage() {
   const [dialog, setDialog] = useState<RepairDialogState | null>(null);
   const [pending, setPending] = useState(false);
   const [repairError, setRepairError] = useState<string | null>(null);
+  const [archive, setArchive] = useState<ArchiveDialogState | null>(null);
+  const [archivePending, setArchivePending] = useState(false);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
 
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: ["admin", "data-health"] });
@@ -148,9 +268,12 @@ export function AdminDataHealthPage() {
   const anomalies = data?.anomalies ?? [];
   const summary = data?.summary ?? { ok: 0, warn: 0, fail: 0 };
 
-  // 一键修复只收「有回补入口 + 当前不 ok」的行。
+  // 一键修复只算「有回补入口 + 当前不 ok」的行；`waiting` 是上游还没发货，修不了。
   const repairable = tables.filter(
-    (table) => table.status !== "ok" && repairBlocker(table) === null,
+    (table) =>
+      table.status !== "ok" &&
+      table.status !== "waiting" &&
+      repairBlocker(table) === null,
   );
 
   async function runRepair(selected: string[], mode: "dry_run" | "apply") {
@@ -171,6 +294,59 @@ export function AdminDataHealthPage() {
     }
   }
 
+  /** 一键修复：表由服务端重新体检后挑，跳过的原样带回来给人决定。 */
+  async function runRepairAll(mode: "dry_run" | "apply") {
+    setPending(true);
+    setRepairError(null);
+    try {
+      const response = await repairAllDataHealth(mode);
+      setDialog({
+        tables: repairable.map((table) => table.table),
+        all: true,
+        plan: mode === "dry_run" ? response.outcomes : undefined,
+        result: mode === "apply" ? response.outcomes : undefined,
+        skipped: response.skipped,
+      });
+      if (mode === "apply") await refresh();
+    } catch (error) {
+      setRepairError((error as Error).message);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function inspectAccount(accountId: number) {
+    setArchivePending(true);
+    setArchiveError(null);
+    try {
+      const preview = await archiveOrphanAccount(accountId, true);
+      setArchive({ accountId, result: preview });
+    } catch (error) {
+      setArchiveError((error as Error).message);
+    } finally {
+      setArchivePending(false);
+    }
+  }
+
+  async function confirmArchive() {
+    if (!archive) return;
+    setArchivePending(true);
+    setArchiveError(null);
+    try {
+      const response = await archiveOrphanAccount(archive.accountId, false);
+      if (response.applied) {
+        setArchive(null);
+        await refresh();
+      } else {
+        setArchive({ accountId: archive.accountId, result: response });
+      }
+    } catch (error) {
+      setArchiveError((error as Error).message);
+    } finally {
+      setArchivePending(false);
+    }
+  }
+
   return (
     <div className="space-y-4">
       <Card>
@@ -187,12 +363,7 @@ export function AdminDataHealthPage() {
                 size="sm"
                 className="gap-1.5"
                 disabled={pending}
-                onClick={() =>
-                  void runRepair(
-                    repairable.map((table) => table.table),
-                    "dry_run",
-                  )
-                }
+                onClick={() => void runRepairAll("dry_run")}
               >
                 <Wrench className="size-3.5" />
                 修复全部
@@ -258,35 +429,14 @@ export function AdminDataHealthPage() {
             <p className="p-4 text-sm text-muted-foreground">没有发现异常</p>
           ) : (
             <ul className="divide-y">
-              {anomalies.map((item, index) => {
-                const fail = item.severity === "fail";
-                const Icon = fail ? XCircle : AlertTriangle;
-                return (
-                  <li
-                    key={`${item.severity}-${index}`}
-                    className="flex items-start gap-2 px-4 py-2"
-                  >
-                    <Icon
-                      className={cn(
-                        "mt-0.5 size-4 shrink-0",
-                        fail ? "text-destructive" : "text-amber-600",
-                      )}
-                    />
-                    <span className="min-w-0 flex-1 text-sm">{item.message}</span>
-                    <Badge
-                      variant="outline"
-                      className={cn(
-                        "shrink-0 text-[10px] font-normal",
-                        fail
-                          ? "border-destructive/50 text-destructive"
-                          : "border-amber-500/50 text-amber-600",
-                      )}
-                    >
-                      {fail ? "异常" : "告警"}
-                    </Badge>
-                  </li>
-                );
-              })}
+              {anomalies.map((item, index) => (
+                <AnomalyRow
+                  key={`${item.severity}-${index}`}
+                  anomaly={item}
+                  busy={archivePending}
+                  onArchive={inspectAccount}
+                />
+              ))}
             </ul>
           )}
         </CardContent>
@@ -360,18 +510,25 @@ export function AdminDataHealthPage() {
                         {table.lag_days ?? "-"}
                       </TableCell>
                       <TableCell>
-                        <Badge
-                          variant="outline"
-                          className={cn(
-                            "text-[10px] font-normal",
-                            STATUS_BADGE[table.status],
-                          )}
-                        >
-                          {table.status === "ok" ? (
-                            <CheckCircle2 className="mr-1 size-3" />
+                        <div className="flex items-center gap-1.5">
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              "text-[10px] font-normal",
+                              STATUS_BADGE[table.status],
+                            )}
+                          >
+                            {table.status === "ok" ? (
+                              <CheckCircle2 className="mr-1 size-3" />
+                            ) : null}
+                            {labelOf(DATA_HEALTH_LABEL, table.status)}
+                          </Badge>
+                          {table.status === "waiting" && table.publish_after ? (
+                            <span className="text-[11px] text-muted-foreground tabular-nums">
+                              {table.publish_after} 后才有
+                            </span>
                           ) : null}
-                          {labelOf(DATA_HEALTH_LABEL, table.status)}
-                        </Badge>
+                        </div>
                       </TableCell>
                       <TableCell className="text-right">
                         <span title={hint} className="inline-block">
@@ -379,7 +536,11 @@ export function AdminDataHealthPage() {
                             size="sm"
                             variant="ghost"
                             className="h-7 gap-1 px-2 text-xs"
-                            disabled={blocker !== null || pending}
+                            disabled={
+                              blocker !== null ||
+                              pending ||
+                              table.status === "waiting"
+                            }
                             onClick={() => void runRepair([table.table], "dry_run")}
                           >
                             <Wrench className="size-3" />
@@ -426,7 +587,10 @@ export function AdminDataHealthPage() {
                 : "先看计划，确认后才真正采集。交易时段不会回补当日数据。"}
             </DialogDescription>
           </DialogHeader>
-          <OutcomeList outcomes={dialog?.result ?? dialog?.plan ?? []} />
+          <div className="space-y-2">
+            <OutcomeList outcomes={dialog?.result ?? dialog?.plan ?? []} />
+            <SkippedList items={dialog?.skipped ?? []} />
+          </div>
           <DialogFooter>
             {dialog?.result ? (
               <Button size="sm" onClick={() => setDialog(null)}>
@@ -446,9 +610,11 @@ export function AdminDataHealthPage() {
                   size="sm"
                   className="gap-1.5"
                   disabled={pending}
-                  onClick={() =>
-                    dialog ? void runRepair(dialog.tables, "apply") : undefined
-                  }
+                  onClick={() => {
+                    if (!dialog) return;
+                    if (dialog.all) void runRepairAll("apply");
+                    else void runRepair(dialog.tables, "apply");
+                  }}
                 >
                   {pending ? <Loader2 className="size-3.5 animate-spin" /> : null}
                   开始修复
@@ -458,6 +624,85 @@ export function AdminDataHealthPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <Dialog
+        open={archive !== null}
+        onOpenChange={(open) => {
+          if (!open && !archivePending) setArchive(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>归档账户 #{archive?.accountId}</DialogTitle>
+            <DialogDescription>
+              只写 archived_at，不删除任何一行；资金与流水都留着，可恢复。
+            </DialogDescription>
+          </DialogHeader>
+          {archive ? (
+            <div className="space-y-1 text-sm">
+              <ArchiveRow
+                label="归属"
+                value={`${archive.result.preview.name || "未命名"} · principal ${archive.result.preview.principal_id ?? "缺失"}`}
+              />
+              <ArchiveRow
+                label="现金"
+                value={`¥${archive.result.preview.cash}`}
+              />
+              <ArchiveRow
+                label="冻结"
+                value={`¥${archive.result.preview.frozen_cash}`}
+              />
+              <ArchiveRow
+                label="未平仓持仓"
+                value={String(archive.result.preview.open_positions.length)}
+              />
+              <ArchiveRow
+                label="有效账户"
+                value={`${archive.result.preview.active_accounts_before} → ${archive.result.preview.active_accounts_after}`}
+              />
+              <ArchiveRow
+                label="删除行数"
+                value={`${archive.result.preview.deletes_rows ? "有" : "0"}`}
+              />
+            </div>
+          ) : null}
+          {archive && !archive.result.allowed ? (
+            <p className="text-sm text-destructive">{archive.result.refusal}</p>
+          ) : null}
+          {archiveError ? (
+            <p className="text-sm text-destructive">{archiveError}</p>
+          ) : null}
+          <DialogFooter>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={archivePending}
+              onClick={() => setArchive(null)}
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              disabled={
+                archivePending || (archive ? !archive.result.allowed : true)
+              }
+              onClick={() => void confirmArchive()}
+            >
+              {archivePending ? <Loader2 className="size-3.5 animate-spin" /> : null}
+              归档该账户
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+function ArchiveRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-baseline justify-between gap-4">
+      <span className="text-xs text-muted-foreground">{label}</span>
+      <span className="text-sm tabular-nums">{value}</span>
     </div>
   );
 }

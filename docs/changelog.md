@@ -20,6 +20,17 @@ code_anchor: []
 - 验证原文（本 worktree）：`pytest -q` → `3039 passed, 1 skipped, 15 warnings in 60.44s`（0 failed）；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。新增 `backend/tests/test_prompt_report_contract.py` 4 条：两个模型的字段集合钉死（`PromptReportBody` / `SelfTriggerBody` 各一份白名单）、listener 真实 body 打 `POST /api/v1/agent/prompts` 必须 200 且落一行、`POST /api/v1/events/self-trigger` 四字段透传、缺 `subject_id` 仍 422。**回滚验证**：把 `routes.py` 恢复成修复前，上述 4 条全红（422 / `'SelfTriggerBody' object has no attribute 'subject_id'`）；修复后全绿。
 - 未做 / 风险：不动表结构、不动 listener 逻辑；`docs/prompt-management.md` §6.2 的契约本来就对，无需改。
 
+### ✅ 已落地：数据健康两条反馈——龙虎榜按 18:00 判异常 + 修复能力透明化（item 225，2026-11-25）
+
+- 为什么做：owner 两句话——「检查数据健康的问题，能不能修复」「lhb 龙虎榜数据发布的时间不确定，异常判断应该是 18 点后没有 lhb 算异常」。改前看板 8 条异常里，龙虎榜两条其实是「今天还没到发布时点」，噪音盖住了真问题；而「能不能修」也没有答案，页面只有一个修复按钮，修不了的行什么都不说。
+- A 发布时点：`TableSpec.publish_after: time | None` + `LHB_PUBLISH_AFTER = time(18, 0)` / `LHB_TABLES = {lhb_record, lhb_stock_stat}`，`_trade_date_spec()` 统一构造，`waits_for_publish()` 只在「期望交易日 == 今天」时生效；状态加 `waiting`（`STATUS_SEVERITY` 归 `ok`，不进 anomalies）。口径：交易日 17:59 当日缺 → `waiting` 不报；18:01 缺 → `stale`；次日 10:00 前一交易日仍缺 → `stale`（不因跨过零点放行）；非交易日最近交易日有数据 → 不报。`lag_days` 照实显示（仍是 1），`margin_trade_daily` 的 `allowed_lag_days=1` 未动。**以后哪张表要加时点**：改 `_trade_date_spec()` 一处，页面与 SQL 都不按表名特判。
+- B 三类修复能力：每条 anomaly 带 `repair={mode, action, reason}`——表级缺口（`REPAIR_BY_TABLE.kind` 非 `manual`/`none`）→ `auto`；孤儿账户（`capital_account` / `user_capital` / `principal`）、时点任务（09:20 / 09:25）、板块资金对拍 → `manual`；`wake_policy` 与没有采集入口的表 → `none`。`POST /admin/data-health/repair-all` 服务端重新体检，只跑 `auto` 的表，其余原样进 `skipped`（带 `anomaly` + `reason`）；一条能修的都没有时不触发采集。
+- 孤儿账户受控动作 `POST /admin/data-health/orphan-accounts/{id}/archive`：只写 `capital_account.archived_at`，**永不删行**；`dry_run`（默认）回预览（现金 / 冻结 / 未平仓持仓 / 有效账户 before→after / 删除行数恒 0），`apply` 才写并落审计 `admin.data_health.orphan-archive`。四道守卫：已归档 / `principal` 还在（不是孤儿，会误伤真实账户）/ 有未平仓持仓 / 有非零冻结资金。
+- 前端：`AdminDataHealthPage` 状态列 `waiting` 显示「等发布 · 18:00 后才有」并禁用该行修复按钮；异常行加「能自动修 / 需要你决定 / 只能知道」徽章（`reason` 在 tooltip）、`capital_account` 孤儿行给「归档该账户」（dry_run 预览 → 二次确认）；「修复全部」改走 repair-all，对话框里单列「需要你决定 · N」。
+- 真实库只读复核（2026-11-25 17:00，同一份 DB；改前 = HEAD `544c3cd`，改后 = 本分支）：改前 8 条 anomalies、`summary {ok:22, warn:2, fail:0}`（其中 `lhb_record` / `lhb_stock_stat` 停在 11-24、落后 1 个交易日 → warn）；改后 6 条、`summary {ok:24, warn:0, fail:0}`，lhb 两张转 `waiting` 且 `publish_after=18:00`、`lag_days` 仍为 1。剩下 6 条＝2 条自助入账验证留下的孤儿 `capital_account`（#314 / #320，`principal_id=999151`）+ principal 无引用 + 3 条板块资金对拍，全部 `manual`，**没有归档任何真实数据**。
+- 验证原文（本 worktree）：`pytest -q` → `3043 passed, 1 skipped, 16 warnings in 59.69s`；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；前端 `tsc -b` 无输出、`npm run lint` 0 处违规、`npm test` 165 pass / 0 fail、`npm run build` → `✓ built in 9.09s`。新增用例：`tests/test_admin_data_health.py` 的 §8（龙虎榜四个时间点 + 异常带 repair 建议）与 §9（孤儿归档 dry_run / apply / 三种拒绝），`tests/test_data_health_repair.py` 的 repair-all 两条（只跑 auto、全 manual 不采集）。
+- 未做 / 风险：①`waiting` 计入 summary 的 `ok` 桶（页面用「等发布」区分），汇总口径不单列；②归档只写 `archived_at`，恢复要人工清该列，没有反向端点；③板块资金对拍仍是 `manual`，工具只给对拍明细不替人判断；④18:00 是代码常量（不是每环境可配），不同环境不该有不同答案。
+
 ### ✅ 已落地：/chat 两条——原始 CLI JSON 不再进气泡 + 向上滚动加载历史（item 223，2026-11-25）
 
 - 为什么做：owner 在 /chat 看到一条 4000 字的 Claude Code hook JSON 撑破气泡，且历史只能在首屏那一条里看，更早的翻不到。

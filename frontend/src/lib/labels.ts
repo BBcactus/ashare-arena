@@ -12,6 +12,7 @@
 import type {
   AdminDataHealthStatus,
   AdminRepairKind,
+  AdminRepairMode,
   AdminTaskKind,
 } from "./admin-api";
 import type { ActivityCategory } from "./agent-types";
@@ -479,9 +480,17 @@ export const DATA_HEALTH_LABEL: Record<AdminDataHealthStatus, string> = {
   empty: "无数据",
   dirty: "脏数据",
   incomplete: "不完整",
+  waiting: "等发布",
 };
 
 /** 修复方式（`system/domain/data_health.py` 的 `RepairKind`）。 */
+/** 异常的三类修复能力（`RepairAdvice.mode`）：能自动修 / 需要人决定 / 只能知道。 */
+export const REPAIR_MODE_LABEL: Record<AdminRepairMode, string> = {
+  auto: "能自动修",
+  manual: "需要你决定",
+  none: "只能知道",
+};
+
 export const REPAIR_KIND_LABEL: Record<AdminRepairKind, string> = {
   sync: "重新采集",
   kline: "回补个股日线",
