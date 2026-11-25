@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：prompt 上报不再 500——`ON CONFLICT` 撞的是唯一索引不是唯一约束（item 221 收尾·第二片，2026-11-25）
+
+- 为什么做：上一片修掉 422 之后，真机 `POST /api/v1/agent/prompts` 每轮变 **500**——`run_prompt` 仍然一行不落。
+- 根因（两种东西长得像但不是一回事）：迁移 `backend/alembic/versions/20261234_prompt01_run_prompt.py:77` 用 `op.create_index("uq_run_prompt_turn", ..., unique=True)` 建的是**唯一索引**，而 `backend/app/agent/infrastructure/prompt_repository.py:63` 用的是 `.on_conflict_do_nothing(constraint="uq_run_prompt_turn")`——`ON CONFLICT ON CONSTRAINT` 只认 `pg_constraint` 里的真约束，开发库 `pg_constraint` 只有 `pk_run_prompt`（`uq_run_prompt_turn` 在 `pg_indexes` 里），于是每次上报 `constraint "uq_run_prompt_turn" for table "run_prompt" does not exist`。修法：改 `index_elements=["agent_id", "session_id", "variant", "attempt"]`（按列推断，唯一索引/唯一约束两种形态都能用，不再依赖名字）。**不加迁移、不改表结构**。
+- 为什么 3039 条测试没拦住：上一片的 `tests/test_prompt_report_contract.py` 把 `SqlPromptStore` 整个换成了假 store，那条「200 且落库」的契约用例**一次数据库都没碰**——CI 的 backend job 明明有 Postgres 服务，却永远绿。
+- 补真库契约：新增 `tests/test_prompt_report_db.py` 2 条（不 monkeypatch 存储层，真 `session_scope()` + 真 `SqlPromptStore` + 真 `ReportPrompt` + 真 HTTP 路由）：①同一 `(agent_id, session_id, variant, attempt)` 连插两次 → `created=True` / `created=False` 且共用同一 id；②真路由两次上报都 200（第二次 `created=false`），库里只有一行。探针 `session_id` 用 `wake:probe-<uuid>` 并在 `finally` 删行，不污染统计。
+- 同类写法体检（全仓）：`on_conflict_do_nothing` / `do_update` 只剩 `app/agent/infrastructure/sql_repository.py`（chat_message 两条部分唯一索引）、`app/marketdata/infrastructure/sync_repository.py`（kline_daily）、`app/notification/infrastructure/repository.py`（notification dedupe）、`app/trading/infrastructure/sql_repository.py`（account_equity_daily）——除最后一条用的是**真唯一约束**（`pg_constraint` 里确有 `uq_account_equity_daily_account_date`，`constraint=` 正确）外，其余本来就写的是 `index_elements`。**没有第二处不匹配**。
+- 遗留（本次不动，等 owner 定）：`app/agent/infrastructure/models.py:416` 的 `UniqueConstraint(..., name="uq_run_prompt_turn")` 与实际库形态（唯一索引）不一致，`alembic check` 会报「remove_index + add_constraint」；要统一需另开一条迁移（`ALTER TABLE ... ADD CONSTRAINT ... UNIQUE USING INDEX ...`，重建同名索引与约束不能同时存在）。`alembic check` 另有 8 处历史漂移（`sector_flow_recon` 数值精度、`playbook/role.user_id` 类型、若干未建索引、`margin_north_daily_bak_20261124` 备份表），均与本片无关，未处理。
+- 验证原文（本 worktree）：`pytest -q` → `3053 passed, 1 skipped, 16 warnings in 62.03s`；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。**回滚验证**：把 `prompt_repository.py` 恢复成 `constraint=` 后，新加的 2 条真库用例全红，报的正是真机那条 `constraint "uq_run_prompt_turn" for table "run_prompt" does not exist`；改回 `index_elements` 后全绿。
+- 未做 / 风险：不改表结构、不加迁移、不碰交易/行情/前端。本 PR **不自行合并**（owner 要亲自验证真机一轮 `run_prompt` 落行）。
+
 ### ✅ 已落地：prompt 上报不再 422——两个 Pydantic 模型被粘在一起的收尾（item 221 收尾，2026-11-25）
 
 - 为什么做：item 221 上线后 listener 每轮都打 `POST /api/v1/agent/prompts` → `422 Unprocessable Entity`（`WARNING app.agent.listener.daemon prompt 上报失败 run=1075 variant=full`），`run_prompt` 表**一行数据都没有**，后台 prompt 审计页必然空白。
