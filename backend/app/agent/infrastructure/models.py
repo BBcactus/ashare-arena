@@ -458,7 +458,7 @@ class RunPrompt(Base):
     sections: Mapped[list] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
-    #: 静态段走的通道（item 227）：acp_session_new / acp_session_load / cli_flag / inline。
+    #: 静态段走的通道（item 227）：acp_session_new / cli_flag / inline / reused。
     #: NULL = 老 listener 没上报，**不等于 inline**（历史行的真值未知）。
     system_channel: Mapped[str | None] = mapped_column(TEXT, nullable=True)
     #: 进 system 段的字数；inline 时为 0（静态段仍在 content 里），未上报为 NULL。

@@ -1395,11 +1395,17 @@ acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17）�
 - **CLI**：`CliPreset.system_prompt_flag` 是能力位，只有 `claude` 有（`--append-system-prompt`）。
   有 flag 时 static 走 flag，stdin 只给 dynamic；没有就整份 inline（与改造前逐字节相同）。
 - **ACP**：`initialize` 的 `agentCapabilities.sessionCapabilities.systemPrompt.mode` 里有 `append` 才算有能力；
-  `session/new` / `session/load` 上带 `systemPrompt: {"mode":"append","content":[…]}`，被拒就 pop 重试，
-  仍不行本轮 inline 并在 progress 写原因——**探测/协议问题永远只降级，不让这一轮失败**。
+  `systemPrompt` **只在 `session/new` 注入一次**（`{"mode":"append","content":[…]}`），`session/load` 与
+  `session/prompt` 都不带——复用轮再发一遍会让服务端前缀缓存整段失效，通道记 `reused`。带上去被拒就 pop
+  重试，仍不行本轮 inline 并在 progress 写原因——**探测/协议问题永远只降级，不让这一轮失败**。
+- **system 段变了就换会话**：`prompt.static_fingerprint(static)`（sha256 前 12 位）随会话记录落库
+  （ACP 存在记录 JSON 的 `sh`，CLI 存在 `sh:<cli>` 键）。每轮先比指纹：相等 → 复用不注入；不等 →
+  不 resume、新开会话并注入，progress 写「system 段变更（old→new），已换新会话」；老记录没有 `sh`
+  按不一致处理。前提取舍见 `docs/prompt-management.md` §15.2。
 - **长度守卫**：static ≥ 20000 字一律退回 inline 并打 warning（常量段涨这么大说明有人塞了动态内容）。
-- **审计**：这一轮走哪条通道会随 prompt 快照上报（`run_prompt.system_channel` / `system_chars`），
-  后台 Prompt 审计 tab 的徽章就来自这两列；老 listener 不传时为空，页面不画徽章。
+- **审计**：这一轮走哪条通道会随 prompt 快照上报（`run_prompt.system_channel` / `system_chars`，
+  通道取值 `inline` / `cli_flag` / `acp_session_new` / `reused`），后台 Prompt 审计 tab 的徽章就来自这两列；
+  老 listener 不传时为空，页面不画徽章。
 - **真机生效前提**：prompt 在 listener 侧拼，**不重装 listener 不生效**；`ARENA_PROMPT_SYSTEM=off`
   可随时回滚到「整份当用户消息」。
 

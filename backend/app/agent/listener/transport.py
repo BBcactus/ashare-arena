@@ -145,11 +145,12 @@ class TurnRequest:
     turn_id: str = ""
     #: 本轮要上 system 通道的静态段（item 227）。为空 = 没有可上通道的内容。
     system_prompt: str = ""
-    #: 复用会话（`session/load`）时的静态段：通常只剩收尾契约。
-    resume_system_prompt: str = ""
-    #: 动态段：走了 system 通道时，用户消息只发这一段（否则发全量 prompt）。
+    #: **本轮正文**（`prompt`）对应的动态段：走了 system 通道时用户消息只发这一段。
     prompt_dynamic: str = ""
-    resume_prompt_dynamic: str = ""
+    #: 全量 prompt 的动态段（ACP 新开会话时用：它可能因 load 失败从增量退回全量）。
+    full_dynamic: str = ""
+    #: 增量 prompt 的动态段（ACP 复用成功时用）。
+    resume_dynamic: str = ""
     #: `ARENA_PROMPT_SYSTEM`：auto / off / force。
     system_mode: str = "auto"
     #: 通道决定后的回调（daemon 用来记 `run_prompt.system_channel`）。
@@ -343,11 +344,11 @@ class AcpTransport:
             prompt=request.prompt_for_acp(),
             resume_session_id=request.resume_session_id,
             resume_prompt=request.resume_prompt,
-            # item 227：ACP 自己按 initialize 广播的能力决定走通道还是 inline
+            # item 227：ACP 自己按 initialize 广播的能力决定走通道还是 inline；
+            # system 段只在 session/new 注入一次，复用轮一个字节都不发。
             system_prompt=request.system_prompt,
-            resume_system_prompt=request.resume_system_prompt,
-            prompt_dynamic=request.prompt_dynamic,
-            resume_prompt_dynamic=request.resume_prompt_dynamic,
+            prompt_dynamic=request.full_dynamic,
+            resume_prompt_dynamic=request.resume_dynamic,
             system_mode=request.system_mode,
             on_system_prompt=request.on_system_prompt,
             cwd=request.cwd,

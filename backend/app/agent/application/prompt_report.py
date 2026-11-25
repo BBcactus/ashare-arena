@@ -93,7 +93,7 @@ class ReportPrompt:
         channel = _text(system_channel, limit=32) or None
         if channel is not None and channel not in SYSTEM_CHANNELS:
             raise InvalidArgument(
-                "system_channel 只能是 inline / acp_session_new / acp_session_load / cli_flag",
+                "system_channel 只能是 inline / cli_flag / acp_session_new / reused",
                 detail={"field": "system_channel", "value": channel},
             )
         static_chars = _optional_int(system_chars)

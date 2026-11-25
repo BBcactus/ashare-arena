@@ -29,10 +29,10 @@ from app.agent.listener.acp.transport import (
 from app.agent.listener.prompt import (
     STATIC_PROMPT_MAX_CHARS,
     STATIC_SECTION_KEYS,
-    SYSTEM_CHANNEL_ACP_LOAD,
     SYSTEM_CHANNEL_ACP_NEW,
     SYSTEM_CHANNEL_CLI_FLAG,
     SYSTEM_CHANNEL_INLINE,
+    SYSTEM_CHANNEL_REUSED,
     PromptSection,
     PromptSystemUnavailable,
     build_prompt,
@@ -41,6 +41,7 @@ from app.agent.listener.prompt import (
     render,
     split_prompt,
     split_sections,
+    static_fingerprint,
     system_prompt_channel,
 )
 from app.agent.listener.runner import PRESETS, RunResult
@@ -405,6 +406,21 @@ async def _run_fake_adapter(
     )
 
 
+# 假 adapter 的 session/load 分支（复用时替换掉原来的 session/new）
+LOAD_BRANCH = (
+    '    elif method == "session/load":\n'
+    '        dump(NEW_PARAMS, msg["params"])\n'
+    '        session["id"] = msg["params"]["sessionId"]\n'
+    '        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})\n'
+)
+
+# load 被 adapter 拒绝：降级新开会话，必须重新注入 static
+LOAD_FAIL_BRANCH = (
+    '    elif method == "session/load":\n'
+    '        send({"jsonrpc": "2.0", "id": msg["id"],\n'
+    '              "error": {"code": -32000, "message": "no such session"}})\n'
+)
+
 APPEND_CAPS = {"sessionCapabilities": {"systemPrompt": {"mode": {"override": {}}}}}
 
 
@@ -513,19 +529,19 @@ async def test_acp_mode_off_never_uses_channel(
     assert prompt_params["prompt"] == [{"type": "text", "text": "full prompt"}]
 
 
-async def test_acp_session_load_carries_system_prompt(
+async def test_acp_session_load_never_resends_system_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """复用路径（`session/load`）同样带 static 段，通道记成 `acp_session_load`。"""
+    """复用路径（`session/load`）**一个字节的 systemPrompt 都不发**，通道记 `reused`。
+
+    会话里上一轮 `session/new` 已经注入过；再发一遍会改写前缀，把服务端的 prefix
+    cache 整段打断（owner 追加要求）。system 段换了由 daemon 的 static_hash 换会话。
+    """
     script = tmp_path / "fake_acp_load.py"
     script.write_text(
         _FAKE_ADAPTER.replace(
             '    elif method == "session/new":',
-            '    elif method == "session/load":\n'
-            '        dump(NEW_PARAMS, msg["params"])\n'
-            '        session["id"] = msg["params"]["sessionId"]\n'
-            '        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})\n'
-            '    elif method == "session/new":',
+            LOAD_BRANCH + '    elif method == "session/new":',
         ),
         encoding="utf-8",
     )
@@ -549,8 +565,7 @@ async def test_acp_session_load_carries_system_prompt(
     async def on_system_prompt(channel: str) -> None:
         channels.append(channel)
 
-    static = "## 收尾（必须）\n\n- 写增量"
-    dynamic = "## 新的一轮唤醒"
+    dynamic = "## 新的一轮唤醒\n\n接着上次的会话继续"
     result = await run_acp_streaming(
         cli="claude",
         command=(sys.executable, str(script)),
@@ -558,9 +573,8 @@ async def test_acp_session_load_carries_system_prompt(
         cwd=tmp_path,
         session_id="wake:1",
         resume_session_id="sess-old",
-        resume_prompt="## 新的一轮唤醒",
+        resume_prompt="## 新的一轮唤醒（全量）",
         system_prompt="## 一、你是谁",
-        resume_system_prompt=static,
         prompt_dynamic="## 二、现在什么情况",
         resume_prompt_dynamic=dynamic,
         on_system_prompt=on_system_prompt,
@@ -576,11 +590,87 @@ async def test_acp_session_load_carries_system_prompt(
 
     assert result.ok, result.stderr
     loaded = json.loads(new_params.read_text(encoding="utf-8"))
-    assert loaded["systemPrompt"] == {
+    assert "systemPrompt" not in loaded
+    # 用户消息只发增量的动态段（静态段仍在会话的 system 里）
+    assert json.loads(prompt_text.read_text(encoding="utf-8"))["prompt"] == [
+        {"type": "text", "text": dynamic}
+    ]
+    assert channels == [SYSTEM_CHANNEL_REUSED]
+
+
+async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """load 失败 → 新开会话并注入；用户消息退回全量的动态段（不能丢 situation/memory）。"""
+    script = tmp_path / "fake_acp_load_fail.py"
+    script.write_text(
+        _FAKE_ADAPTER.replace(
+            '    elif method == "session/new":',
+            LOAD_FAIL_BRANCH + '    elif method == "session/new":',
+        ),
+        encoding="utf-8",
+    )
+    new_params = tmp_path / "new_params.json"
+    prompt_text = tmp_path / "prompt_params.json"
+    caps = {
+        "loadSession": True,
+        "sessionCapabilities": {"systemPrompt": {"mode": {"override": {}}}},
+    }
+    monkeypatch.setenv("ARENA_FAKE_ACP_CAPS", json.dumps(caps))
+    monkeypatch.setenv("ARENA_FAKE_ACP_NEW_PARAMS", str(new_params))
+    monkeypatch.setenv("ARENA_FAKE_ACP_PROMPT_TEXT", str(prompt_text))
+    channels: list[str] = []
+
+    async def _noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def _noop_text(_text: str) -> None:
+        return None
+
+    async def on_system_prompt(channel: str) -> None:
+        channels.append(channel)
+
+    static = "## 一、你是谁\n\n你是 **研报机**。"
+    full_dynamic = "## 二、现在什么情况\n\n09:40 唤醒"
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="full",
+        cwd=tmp_path,
+        session_id="wake:1",
+        resume_session_id="sess-old",
+        resume_prompt="## 新的一轮唤醒",
+        system_prompt=static,
+        prompt_dynamic=full_dynamic,
+        on_system_prompt=on_system_prompt,
+        timeout=30,
+        on_text=_noop_text,
+        on_thinking=_noop_text,
+        on_tool_call=_noop,
+        on_tool_result=_noop,
+        on_usage_event=_noop,
+        on_progress=_noop_text,
+        on_usage=_noop,
+    )
+
+    assert result.ok, result.stderr
+    assert json.loads(new_params.read_text(encoding="utf-8"))["systemPrompt"] == {
         "mode": "append",
         "content": [{"type": "text", "text": static}],
     }
     assert json.loads(prompt_text.read_text(encoding="utf-8"))["prompt"] == [
-        {"type": "text", "text": dynamic}
+        {"type": "text", "text": full_dynamic}
     ]
-    assert channels == [SYSTEM_CHANNEL_ACP_LOAD]
+    assert channels == [SYSTEM_CHANNEL_ACP_NEW]
+
+
+async def test_static_prompt_is_deterministic() -> None:
+    """同配置连续构造两次，static 必须逐字节相同——否则每轮都会误判「system 段变了」。"""
+    for name, (context, full_kwargs, _resume_kwargs) in CASES.items():
+        first = split_prompt(context, **full_kwargs).static
+        second = split_prompt(context, **full_kwargs).static
+        assert first == second, name
+        assert static_fingerprint(first) == static_fingerprint(second), name
+        # 段内不许出现唤醒时间/会话号这类东西
+        for marker in (context.now_text, context.session_id):
+            assert not marker or marker not in first, name

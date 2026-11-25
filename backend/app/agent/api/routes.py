@@ -209,7 +209,7 @@ class PromptReportBody(BaseModel):
     #: 静态段实际走的通道（item 227）。**可空**：老 listener 不传就是 NULL，不能
     #: 因为加字段让升级前的老客户端 422（上线的先后顺序不归我们控制）。
     system_channel: Literal[
-        "acp_session_new", "acp_session_load", "cli_flag", "inline"
+        "acp_session_new", "cli_flag", "inline", "reused"
     ] | None = None
     system_chars: int | None = Field(None, ge=0)
 

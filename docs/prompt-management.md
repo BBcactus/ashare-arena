@@ -577,22 +577,38 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   非 inline 时 `--append-system-prompt` 拿 static，stdin 只拿 dynamic。
 - **ACP 路径**：`initialize` 结果里 `agentCapabilities.sessionCapabilities.systemPrompt.mode` 含
   `append` 才算有能力（claude-agent-acp / codex-acp 都广播 `{mode:{override:{}}}` 这类形状；认不出的形状
-  一律当没能力，不猜）。`session/new` 与 `session/load` 都带
+  一律当没能力，不猜）。**systemPrompt 只在 `session/new` 注入一次**：
   `systemPrompt: {"mode": "append", "content": [{"type": "text", "text": static}]}`；static 为空时**不发**
   （空 content 会被 adapter 判 `invalidParams`）。带上去被 adapter 拒（`_AcpRpcError`）时先 pop 再重试一次，
-  仍不行就本轮 inline，并把 `system_prompt_rejected` 写进 progress——**任何协议错误都不让这一轮失败**。
+  仍不行就本轮 inline，并在 progress 写原因——**任何协议错误都不让这一轮失败**。
   `--exclude-dynamic-system-prompt-sections` 不用，保持 preset 默认。
-- **审计**：`run_prompt` 加 `system_channel`（`inline` / `cli_flag` / `acp_session_new` / `acp_session_load`）
-  与 `system_chars`（进 system 段的字数；inline 记 0）。两列都 nullable：`null` = 老 listener 没上报，
+- **为什么复用轮一个字节都不发**：会话里的 system 段在 `session/new` 那次就固定了，`session/load`
+  再发一遍会让服务端的前缀缓存**整段失效**（对话前缀从第一句就变了），而内容其实没变——纯亏。
+  所以复用轮 `session/load` 不带 `systemPrompt`，`session/prompt` 也从不带，通道记 `reused`。
+  CLI 每轮新进程、绕不开每次都带 `--append-system-prompt`，那就把**文本本身**固定住：static 段只由
+  角色/mandate/工具表/收尾契约决定，不含时间、run id、会话号（`test_static_prompt_is_deterministic` 钉死）。
+- **system 段变了就换会话**：static 的指纹 `prompt.static_fingerprint(text)`（sha256 前 12 位）跟着会话记录走——
+  ACP 存在 `acp:<cli>` 紧凑 JSON 的 `sh` 字段，CLI 单独存在 `sh:<cli>` 键（裸键只放纯会话号，前端/服务端
+  按纯字符串读）。每轮唤醒先比指纹：相等 → 复用、不注入；不等 → **不 resume，直接新开会话并注入**，并在
+  本轮 progress 写「system 段变更（old→new），已换新会话」。老记录没有 `sh` 时按不一致处理（换一次会话），
+  不能把「上一轮的旧 system 段」当成一致继续用——那会让 agent 带着旧契约跑。
+  progress 只在有 `batch_id` 的轮次可见（唤醒轮没有对话消息，进度只落日志）。
+- **审计**：`run_prompt` 加 `system_channel`（`inline` / `cli_flag` / `acp_session_new` / `reused`）
+  与 `system_chars`（进 system 段的字数；`inline` 与 `reused` 都记 0——前者没进 system，后者本轮没注入）。
+  两列都 nullable：`null` = 老 listener 没上报，
   **不等于 inline**，页面据此不渲染徽章而不是画成灰色的「inline」。迁移
   `20261235_sysprompt01_run_prompt_system_channel`，`down_revision="20261234_prompt01"`，只加列。
 - **验证**：`backend/tests/test_prompt_system_channel.py` 钉六件事——①未探测到能力时 inline 输出与改造前
   逐字节一致（复用 `prompt_golden.json`）；②ACP 有能力时 `session/new` 带 `systemPrompt.mode == "append"`
   且内容等于 static；③capability 缺失/形状未知不带 `systemPrompt` 且本轮不报错；④`ARENA_PROMPT_SYSTEM=off`
   永远 inline；⑤`claude` preset 带 `--append-system-prompt`，其余不带；⑥static 超 20000 字退回 inline 且日志有记录。
+  `backend/tests/test_prompt_static_hash.py` 再钉四条：复用轮 `session/load` 不带 `systemPrompt` 且通道为
+  `reused`；static 改一个字符 → 换新会话、重新注入、progress 有说明；CLI 两次唤醒的 system 文本逐字节相同；
+  老记录没有 `sh` 按变更处理。
 - **未做 / 风险**：①codex / qwen / dsh 没有 system 入口，保持 inline；②`force` 只用于排查，开了等于让不支持
   的客户端本轮失败；③static 段预算不做内容裁剪（只守住 20000 字上限），超了先查是谁往里加东西；
-  ④老 listener 不上报 `system_channel`，页面显示为空，不代表当时是 inline。
+  ④老 listener 不上报 `system_channel`，页面显示为空，不代表当时是 inline；
+  ⑤换会话会丢一次对话上下文（代价是 agent 不会带着旧契约跑），指纹只覆盖 static，dynamic 变了不换会话。
 
 ## 16. 参考
 

@@ -2186,7 +2186,7 @@ export type AdminPromptVariant = "full" | "resume";
 export type AdminPromptSystemChannel =
   | "inline"
   | "acp_session_new"
-  | "acp_session_load"
+  | "reused"
   | "cli_flag";
 
 /** 正文里的一段（`docs/prompt-management.md` §5 / §9.3）。区间是半开 `[start, end)`。 */

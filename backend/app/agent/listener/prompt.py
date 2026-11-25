@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from dataclasses import dataclass, field
@@ -104,10 +105,23 @@ PROMPT_SYSTEM_ENV = "ARENA_PROMPT_SYSTEM"
 PROMPT_SYSTEM_MODES: tuple[str, ...] = ("auto", "off", "force")
 
 #: 本轮 static 段实际走的通道（同时是 `run_prompt.system_channel` 的取值）。
+#: - `inline`：static 留在用户消息里（没有 system 通道，或本轮没注入）；
+#: - `cli_flag`：本次进程用 `--append-system-prompt` 带上了；
+#: - `acp_session_new`：`session/new` 时注入进 ACP 会话；
+#: - `reused`：沿用会话里已有的 static，本轮**不注入任何东西**（前缀缓存友好）。
 SYSTEM_CHANNEL_INLINE = "inline"
 SYSTEM_CHANNEL_CLI_FLAG = "cli_flag"
 SYSTEM_CHANNEL_ACP_NEW = "acp_session_new"
-SYSTEM_CHANNEL_ACP_LOAD = "acp_session_load"
+SYSTEM_CHANNEL_REUSED = "reused"
+
+
+def static_fingerprint(static_text: str) -> str:
+    """static 段的指纹（前 12 位 sha256），存进会话记录判断「system 提示词换过没有」。
+
+    system 段一旦变了，旧会话里的前缀缓存整段作废，而且新旧提示词在同一会话里逐轮
+    混着发会让 agent 看到两套契约——所以指纹变了就换一个新会话，重新注入一次。
+    """
+    return hashlib.sha256(static_text.encode("utf-8")).hexdigest()[:12]
 
 
 class PromptSystemUnavailable(RuntimeError):

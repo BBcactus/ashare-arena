@@ -97,8 +97,12 @@ test("system 通道徽章：null 不画成 inline，有能力走通道才给字�
     "ACP 新建"
   );
   assert.equal(
-    promptSystemChannelBadge({ system_channel: "acp_session_load", system_chars: 900 })?.tone,
+    promptSystemChannelBadge({ system_channel: "reused", system_chars: 0 })?.tone,
     "system"
+  );
+  assert.equal(
+    promptSystemChannelBadge({ system_channel: "reused", system_chars: 0 })?.label,
+    "沿用"
   );
 });
 

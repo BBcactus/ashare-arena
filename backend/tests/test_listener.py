@@ -269,6 +269,10 @@ class FakeTurnClient:
         self.say_calls = 0
         self.session_id = ""
         self.session_writes: list[str] = []
+        # `sh:<cli>` 键存的 static 段指纹（item 227）；与裸会话号互不覆盖
+        self.static_hashes: dict[str, str] = {}
+        # prompt 审计上报（`_report_prompts` 的 payload 快照）
+        self.reported: list[dict] = []
         # 最近对话（会话轮换的交接摘要从这里取；默认没有历史）
         self.messages: list[dict] = []
         # batch → turn 状态（重投幂等检查用；默认「没跑过、没取消」）
@@ -293,6 +297,8 @@ class FakeTurnClient:
         self.say_calls += 1
 
     async def cli_session(self, cli: str) -> str:
+        if cli.startswith("sh:"):
+            return self.static_hashes.get(cli, "")
         return self.session_id
 
     async def chat_messages(self, limit: int = 8) -> list[dict]:
@@ -300,9 +306,16 @@ class FakeTurnClient:
             return []
         return self.messages[-limit:]
 
+    async def report_prompt(self, body: dict, **_: object) -> dict:
+        self.reported.append(body)
+        return {"created": True}
+
     async def set_cli_session(
         self, cli: str, session_id: str, *, batch_id: str = ""
     ) -> None:
+        if cli.startswith("sh:"):
+            self.static_hashes[cli] = session_id
+            return
         self.session_batch_id = batch_id
         self.session_id = session_id
         self.session_writes.append(session_id)
@@ -1268,6 +1281,16 @@ async def test_turn_writer_throttles_duplicate_progress() -> None:
     assert client.kinds() == ["progress"]
 
 
+def _seed_static_hash(client: FakeTurnClient, ctx: WakeContext, cli: str = "claude") -> None:
+    """模拟「上一轮存过同样的 system 段」：不种指纹的话 CLI 本轮会判定变更并换会话。"""
+    from app.agent.listener.acp.session_reuse import cli_static_key
+    from app.agent.listener.prompt import split_prompt, static_fingerprint
+
+    client.static_hashes[cli_static_key(cli)] = static_fingerprint(
+        split_prompt(ctx).static
+    )
+
+
 async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> None:
     from app.agent.listener import daemon as daemon_mod
     from app.agent.listener.runner import RunResult
@@ -1295,9 +1318,11 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     client = FakeTurnClient()
     client.session_id = "sid-old"
     listener.client = client
+    ctx = _ctx(event_payload={"batch_id": "turn-r1"})
+    _seed_static_hash(client, ctx)
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-r1"}), {}, [], [])
+        return (ctx, {}, [], [])
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -1353,9 +1378,11 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     client = FakeTurnClient()
     client.session_id = "sid-dead"
     listener.client = client
+    ctx = _ctx(event_payload={"batch_id": "turn-r2"})
+    _seed_static_hash(client, ctx)
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-r2"}), {}, [], [])
+        return (ctx, {}, [], [])
 
     monkeypatch.setattr(listener, "_context", fake_context)
 

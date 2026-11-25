@@ -23,7 +23,7 @@ VARIANTS = frozenset({"full", "resume"})
 #: 跨进程协议，不 import 同一份常量，改名字必须同时改。
 #: `inline` = 静态段还在用户消息里（老行为）；其余三条 = 进了 system 提示词。
 SYSTEM_CHANNELS = frozenset(
-    {"acp_session_new", "acp_session_load", "cli_flag", "inline"}
+    {"acp_session_new", "cli_flag", "inline", "reused"}
 )
 
 #: 密钥擦洗：键值对整体替换成 `***`，避免把 apikey 写进 90 天的审计库。

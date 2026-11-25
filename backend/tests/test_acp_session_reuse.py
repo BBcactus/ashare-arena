@@ -474,10 +474,18 @@ def _result(
     return RunResult(**base)
 
 
+def _static_hash() -> str:
+    from app.agent.listener.prompt import split_prompt, static_fingerprint
+
+    return static_fingerprint(split_prompt(_ctx(event_payload={"batch_id": "turn-1"})).static)
+
+
 def _seeded_client(tmp_path: Path, **over: Any) -> ReuseClient:
     record = _record(
         workdir=workdir_key(tmp_path / "agent-7"),
         ended_at=over.pop("ended_at", time.time()),
+        # 上一轮存的 system 段指纹要和本轮一致，否则会被判成「system 段变更」换会话
+        static_hash=over.pop("static_hash", _static_hash()),
         **over,
     )
     return ReuseClient({session_key("claude"): encode_record(record)})

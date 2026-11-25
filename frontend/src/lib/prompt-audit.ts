@@ -76,7 +76,7 @@ const SYSTEM_CHANNEL_LABEL: Record<string, { label: string; hint: string }> = {
   inline: { label: "inline", hint: "静态段仍在用户消息里（等价旧行为）" },
   cli_flag: { label: "CLI flag", hint: "--append-system-prompt" },
   acp_session_new: { label: "ACP 新建", hint: "session/new 带 systemPrompt" },
-  acp_session_load: { label: "ACP 复用", hint: "session/load 带 systemPrompt" },
+  reused: { label: "沿用", hint: "会话里已有 system 段，本轮未注入" },
 };
 
 /**
@@ -90,7 +90,7 @@ export function promptSystemChannelBadge(
   if (channel == null) return null;
   const known = SYSTEM_CHANNEL_LABEL[channel] ?? { label: String(channel), hint: "" };
   const size =
-    channel === "inline"
+    channel === "inline" || channel === "reused"
       ? ""
       : row.system_chars != null
         ? ` · ${formatChars(row.system_chars)} 字`
