@@ -53,6 +53,7 @@ import {
   TabsList,
   TabsTrigger,
 } from "@/components/ui/tabs";
+import { PromptTab } from "@/pages/admin/AdminPromptTab";
 import {
   getAdminAgent,
   getAdminAgentCost,
@@ -1158,6 +1159,7 @@ function AgentSheet({
                 <TabsTrigger value="apikeys">凭据</TabsTrigger>
                 <TabsTrigger value="runs">运行账</TabsTrigger>
                 <TabsTrigger value="cost">成本</TabsTrigger>
+                <TabsTrigger value="prompts">Prompt</TabsTrigger>
                 <TabsTrigger value="memory">记忆</TabsTrigger>
                 <TabsTrigger value="audit">审计</TabsTrigger>
               </TabsList>
@@ -1175,6 +1177,9 @@ function AgentSheet({
               </TabsContent>
               <TabsContent value="cost" className="mt-3">
                 <CostTab agentId={detail.data.id} />
+              </TabsContent>
+              <TabsContent value="prompts" className="mt-3">
+                <PromptTab agentId={detail.data.id} />
               </TabsContent>
               <TabsContent value="memory" className="mt-3">
                 <MemoryTab agentId={detail.data.id} />

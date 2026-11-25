@@ -1,5 +1,6 @@
 /** 管理后台 REST 客户端：Cookie 会话 + CSRF 头，与面向 agent 的 `lib/api.ts` 分开。 */
 import { API_PREFIX } from "@/lib/api";
+import { promptListSearch, type AdminPromptListParams } from "@/lib/prompt-audit";
 import type {
   Contest,
   ContestDuration,
@@ -2090,4 +2091,142 @@ export function repairDataHealth(
     tables,
     mode,
   });
+}
+
+/* ---------------- Prompt 审计（/admin/agents/{id}/prompts） ---------------- */
+
+export type AdminPromptVariant = "full" | "resume";
+
+/** 正文里的一段（`docs/prompt-management.md` §5 / §9.3）。区间是半开 `[start, end)`。 */
+export interface AdminPromptSection {
+  key: string;
+  title: string;
+  /** 段来源枚举，中文名走 `@/lib/labels` 的 `PROMPT_SECTION_SOURCE_LABEL`。 */
+  source: string;
+  start: number;
+  end: number;
+  /** 正文超上限时该段被截断（正文尾部没了）。 */
+  truncated?: boolean;
+  /** 详情接口才带：该段实际文本。列表接口为 undefined。 */
+  text?: string;
+}
+
+/**
+ * 会话事实（§8）。`verdict` / `rotate_reason` 是 listener 给的判定原文，
+ * 页面不翻译，避免把「为什么复用」改写成另一套口径。
+ *
+ * 字段全可选：老 listener 不上报 session 事实时后端给 `{}`（`session_info or {}`），
+ * 不能假设每个键都在。
+ */
+export interface AdminPromptSession {
+  reuse_hit?: boolean;
+  verdict?: string;
+  key?: string;
+  /** session id 前缀；空 = 新会话。 */
+  prefix?: string;
+  turns?: number;
+  total_tokens?: number;
+  workdir_changed?: boolean;
+  rotated?: boolean;
+  rotate_reason?: string;
+  rotate_requested_at?: number;
+}
+
+/**
+ * listener 状态（列表接口顶层 `listener`）：区分「老 listener 没上报」与「上报失败」。
+ * 只有 `can_report_prompts=false` 才能说「listener 旧」；能力位是 `prompt_audit`。
+ */
+export interface AdminPromptListener {
+  version: string;
+  capabilities: string[];
+  can_report_prompts: boolean;
+}
+
+/** 列表行：**不含正文**，只给元信息 + 分段数（正文只在详情里按次读、按次审计）。 */
+export interface AdminPromptRun {
+  id: number;
+  agent_id: number;
+  run_id: number | null;
+  session_id: string;
+  batch_id: string;
+  variant: AdminPromptVariant;
+  attempt: number;
+  /** 这一轮实际用了这条 prompt（没被选中时 false）。 */
+  used: boolean;
+  /** 想续用但没接上，退回了全量。 */
+  fallback: boolean;
+  rotated: boolean;
+  transport: "cli" | "acp" | string;
+  cli: string;
+  listener_version: string;
+  origin: string;
+  access: string;
+  trigger_event_id: number | null;
+  content_chars: number;
+  content_sha256: string;
+  truncated: boolean;
+  /** 分段数（列表不返回分段区间本身）。 */
+  section_count: number;
+  /** 有没有分段：false 时详情页显示「无分段」，正文按段落切块。 */
+  has_sections: boolean;
+  session: AdminPromptSession;
+  reported_at: string | null;
+  ingested_at: string | null;
+}
+
+/** 详情：列表行 + 正文 + 分段切片（每段带 `text`）。 */
+export interface AdminPromptDetail extends AdminPromptRun {
+  content: string;
+  sections: AdminPromptSection[];
+  /** 上报时有没有分段：空数组有两种来源（没报分段 / 分段非法被丢），只有它能区分。 */
+  sections_reported: boolean;
+}
+
+export interface AdminPromptDiffSide {
+  id: number;
+  session_id: string;
+  variant: AdminPromptVariant;
+  content_chars: number;
+}
+
+/** 段级 diff（`prompt_audit.diff_sections` 按 `key` 对齐，只给 key 与字数变化）。 */
+export interface AdminPromptDiffSection {
+  key: string;
+  /** `missing` = 有一侧没有这段。 */
+  status: "same" | "changed" | "missing";
+  /** 右轮字数 − 左轮字数。 */
+  chars_delta: number;
+}
+
+export interface AdminPromptDiff {
+  left: AdminPromptDiffSide;
+  right: AdminPromptDiffSide;
+  sections: AdminPromptDiffSection[];
+  /** `difflib.unified_diff` 文本；超 200KB 时后端截断并置 `truncated`。 */
+  diff: string;
+  truncated: boolean;
+}
+
+export function listAdminAgentPrompts(
+  agentId: number,
+  params: AdminPromptListParams = {}
+) {
+  return adminRequest<{
+    items: AdminPromptRun[];
+    count: number;
+    pagination: PaginationMeta;
+    /** 该 agent 的 listener 上报能力：空态据此区分「老 listener」与「本轮没跑」。 */
+    listener: AdminPromptListener;
+  }>("GET", `/admin/agents/${agentId}/prompts?${promptListSearch(params)}`);
+}
+
+export function getAdminPrompt(promptId: number) {
+  return adminRequest<AdminPromptDetail>("GET", `/admin/prompts/${promptId}`);
+}
+
+export function getAdminPromptDiff(left: number, right: number) {
+  return adminRequest<AdminPromptDiff>(
+    "GET",
+    `/admin/prompts/diff?left=${left}&right=${right}`
+  );
 }

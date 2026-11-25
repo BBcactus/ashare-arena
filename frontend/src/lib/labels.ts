@@ -706,3 +706,38 @@ export function formatOrigin(origin: string | null | undefined): string {
   const kind = ORIGIN_KIND_LABEL[origin.slice(0, index)] ?? origin.slice(0, index);
   return `${kind} #${origin.slice(index + 1)}`;
 }
+
+/* ---------------- Prompt 审计（docs/prompt-management.md §7–§10） ---------------- */
+
+/** `run_prompt.variant`：全量 / 续用。轮换与退回由行上的布尔决定，不进枚举。 */
+export const PROMPT_VARIANT_LABEL: Record<string, string> = {
+  full: "全量",
+  resume: "续用",
+};
+
+/**
+ * 分段来源（`PromptSection.source`，§7）。**开放值域**：后端加段先上、这里后补译，
+ * 未知值原样输出（`labelOf` 兜底），不要为了「译不出来」把它塞进 unknown。
+ */
+export const PROMPT_SECTION_SOURCE_LABEL: Record<string, string> = {
+  "agent.me": "角色设定",
+  "wake.claim": "唤醒上下文",
+  "static.prompt": "固定提示词",
+  "event.recent": "最近事件",
+  "owner.notes": "owner 指令",
+  "desk+note": "记忆与笔记",
+  "session.handoff": "交接摘要",
+};
+
+/** 执行端口：ACP（常驻会话）/ CLI（每轮唤起）。 */
+export const PROMPT_TRANSPORT_LABEL: Record<string, string> = {
+  acp: "ACP",
+  cli: "CLI",
+};
+
+/** 两轮 diff 的段状态（§9.3）。`missing` = 右轮没有这段，`added` = 左轮没有。 */
+export const PROMPT_DIFF_STATUS_LABEL: Record<string, string> = {
+  same: "未变",
+  changed: "有变化",
+  missing: "段缺失",
+};
