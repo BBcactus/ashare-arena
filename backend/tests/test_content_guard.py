@@ -102,6 +102,31 @@ def test_jsonl_of_cli_events_is_folded_as_a_batch() -> None:
     assert cli_event_summary(text) == "CLI 原始事件 2 条（正文已省略）"
 
 
+#: 库里那条真实脏数据（chat_message id=455）的形状：JSONL 多行事件，末行被 [:4000] 切断
+TRUNCATED_HOOK_JSONL = (
+    f"{HOOK_EVENT}\n{HOOK_EVENT}\n"
+    '{"type":"system","subtype":"init","session_id":"9e0d1c58-2d3b-4a1c-8e3f-5c7a1b2d3e4f",'
+    '"cwd":"D:/projects/ashare-arena","tools":["Read","Write","mcp_'
+)
+
+
+def test_truncated_jsonl_folds_even_when_the_tail_line_is_cut() -> None:
+    # 老 listener 的 [:4000] 从中间切开，末行 json 一定 parse 不了，不能因此放弃折叠
+    assert (
+        cli_event_summary(TRUNCATED_HOOK_JSONL)
+        == "CLI 原始事件 3 条，末条被截断（正文已省略）"
+    )
+
+
+def test_jsonl_with_prose_tail_is_not_folded() -> None:
+    assert cli_event_summary(f"{HOOK_EVENT}\n这就是我想说的") is None
+
+
+def test_truncated_middle_line_breaks_the_batch() -> None:
+    # 只有末行允许不完整：中间行不完整说明这段不是纯事件流，宁可原样保留
+    assert cli_event_summary(f"{TRUNCATED_HOOK_EVENT}\n{HOOK_EVENT}") is None
+
+
 def test_system_event_without_hook_name_uses_subtype_label() -> None:
     assert (
         cli_event_summary('{"type":"system","subtype":"init","session_id":"s-1"}')

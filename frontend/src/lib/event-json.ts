@@ -100,18 +100,48 @@ function recordLabel(record: Record<string, unknown>): string {
 
 function truncatedSummary(text: string): EventJsonSummary | null {
   if (text.length < TRUNCATED_MIN_CHARS || text.includes("\n")) return null;
-  const match = TYPE_AT_START.exec(text);
+  return truncatedLineSummary(text);
+}
+
+/** 单行被截断的事件：只要开头能认出 `{"type":"…"` 且带 subtype/hook_name。 */
+function truncatedLineSummary(line: string): EventJsonSummary | null {
+  const match = TYPE_AT_START.exec(line);
   if (!match) return null;
   const type = match[1] ?? "";
-  const subtype = stringField(text, "subtype");
-  const hookName = stringField(text, "hook_name");
+  const subtype = stringField(line, "subtype");
+  const hookName = stringField(line, "hook_name");
   if (type !== "system" && !CLI_EVENT_TYPES.has(type)) return null;
   if (!subtype && !hookName) return null;
   return {
     label: `${eventLabel({ type, subtype, hook_name: hookName })}（原始事件已截断，正文不再展开）`,
-    raw: text,
+    raw: line,
     truncated: true,
   };
+}
+
+/**
+ * 多行 JSONL：每行一条事件，**只允许最后一行**被 4000 字上限截断——库里那条真实
+ * 脏数据（chat_message id=455）就是这样，末行停在 `"mcp_`。
+ */
+function batchSummary(lines: string[]): EventJsonSummary | null {
+  const raw = lines.join("\n");
+  let truncatedTail = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    const parsed = parseJson(line);
+    if (parsed === undefined) {
+      const tail = index === lines.length - 1 ? truncatedLineSummary(line) : null;
+      if (!tail) return null;
+      truncatedTail = true;
+      continue;
+    }
+    if (!isCliEventRecord(parsed)) return null;
+  }
+  const count = lines.length;
+  const label = truncatedTail
+    ? `CLI 原始事件 ${count} 条，末条被截断（正文已省略）`
+    : `CLI 原始事件 ${count} 条（正文已省略）`;
+  return { label, raw, count, ...(truncatedTail ? { truncated: true } : {}) };
 }
 
 /**
@@ -126,17 +156,7 @@ export function parseCliEventJson(content: string): EventJsonSummary | null {
     .map((line) => line.trim())
     .filter(Boolean);
 
-  if (lines.length > 1) {
-    const parsed = lines.map(parseJson);
-    if (parsed.every(isCliEventRecord)) {
-      return {
-        label: `CLI 原始事件 ${lines.length} 条（正文已省略）`,
-        raw: text,
-        count: lines.length,
-      };
-    }
-    return truncatedSummary(text);
-  }
+  if (lines.length > 1) return batchSummary(lines);
 
   const single = parseJson(text);
   if (single !== undefined) {

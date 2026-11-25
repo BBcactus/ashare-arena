@@ -47,6 +47,25 @@ test("多行 JSONL（一拍多条事件）按条数折叠", () => {
   assert.equal(summary.count, 2);
 });
 
+/** 库里那条真实脏数据的形状：JSONL 多行事件，末行被 [:4000] 从中间切断。 */
+const TRUNCATED_HOOK_JSONL =
+  `${HOOK_EVENT}\n${HOOK_EVENT}\n` +
+  '{"type":"system","subtype":"init","session_id":"9e0d1c58-2d3b-4a1c-8e3f-5c7a1b2d3e4f",' +
+  '"cwd":"D:/projects/ashare-arena","tools":["Read","Write","mcp_';
+
+test("末行被截断的 JSONL 也要折叠（真实老数据就是这种）", () => {
+  const summary = parseCliEventJson(TRUNCATED_HOOK_JSONL);
+  assert.ok(summary);
+  assert.equal(summary.label, "CLI 原始事件 3 条，末条被截断（正文已省略）");
+  assert.equal(summary.count, 3);
+  assert.equal(summary.truncated, true);
+});
+
+test("JSONL 尾巴是散文、或中间行就截断了，都不折叠", () => {
+  assert.equal(parseCliEventJson(`${HOOK_EVENT}\n这就是我想说的`), null);
+  assert.equal(parseCliEventJson(`${TRUNCATED_HOOK_EVENT}\n${HOOK_EVENT}`), null);
+});
+
 test("没有 hook_name 的 system 事件用 type:subtype 做摘要", () => {
   const summary = parseCliEventJson(
     '{"type":"system","subtype":"init","session_id":"s-1"}'

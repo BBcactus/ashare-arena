@@ -132,57 +132,78 @@ def _event_label(record: dict) -> str:
     return f"系统事件 {type_}"
 
 
+def _looks_truncated_event(line: str) -> bool:
+    """`json.loads` 失败的末行：只认以事件 `type` 开头且带 `subtype`/`hook_name` 的。
+
+    老 listener 的 `[:4000]` 是从中间切开的，末行必然不完整；短行也照样认
+    （切点落在行尾时残行可能只有几十字），但要求前几行都是完整事件，误伤很低。
+    """
+    match = _TRUNCATED_TYPE_RE.match(line)
+    if not match:
+        return False
+    type_ = match.group(1)
+    if type_ != "system" and type_ not in _CLI_EVENT_TYPES:
+        return False
+    return bool(_string_field(line, "subtype") or _string_field(line, "hook_name"))
+
+
 def _truncated_event_summary(text: str) -> str | None:
     """老 listener 按 4000 字截断后落库的事件行：JSON 不完整，但开头还能认。"""
     if len(text) < _TRUNCATED_MIN_CHARS or "\n" in text:
         return None
-    match = _TRUNCATED_TYPE_RE.match(text)
-    if not match:
+    if not _looks_truncated_event(text):
         return None
-    type_ = match.group(1)
+    type_ = _TRUNCATED_TYPE_RE.match(text).group(1)  # type: ignore[union-attr]
     subtype = _string_field(text, "subtype")
     hook_name = _string_field(text, "hook_name")
-    if type_ != "system" and type_ not in _CLI_EVENT_TYPES:
-        return None
-    if not subtype and not hook_name:
-        return None
     label = _event_label({"type": type_, "subtype": subtype, "hook_name": hook_name})
     return f"{label}（原始事件已截断，正文不再展开）"
+
+
+def _event_batch_summary(lines: list[str]) -> str | None:
+    """多行 JSONL：每行一条事件，**只允许最后一行**被截断（真实老数据就是这样）。"""
+    objects: list[dict] = []
+    truncated_tail = False
+    for index, line in enumerate(lines):
+        try:
+            decoded = json.loads(line)
+        except json.JSONDecodeError:
+            if index != len(lines) - 1 or not _looks_truncated_event(line):
+                return None
+            truncated_tail = True
+            continue
+        if not isinstance(decoded, dict) or not _is_cli_event(decoded):
+            return None
+        objects.append(decoded)
+    total = len(objects) + (1 if truncated_tail else 0)
+    if total == 0:
+        return None
+    if total == 1 and not truncated_tail:
+        return f"{_event_label(objects[0])}（原始事件已省略）"
+    tail = "，末条被截断" if truncated_tail else ""
+    return f"CLI 原始事件 {total} 条{tail}（正文已省略）"
 
 
 def cli_event_summary(text: str) -> str | None:
     """整段正文就是 CLI 原始事件 JSON 时，返回一句人话；否则 `None`。
 
-    支持三种形态：单行完整 JSON、多行 JSONL（每行一条事件）、被 4000 字上限
-    截断的单行 JSON。散文里夹 JSON（代码块 / 正常回复）一律不匹配。
+    支持四种形态：单行完整 JSON、多行 JSONL（每行一条事件）、被 4000 字上限
+    截断的单行 JSON、被截断的 JSONL（末行不完整）。散文里夹 JSON（代码块 /
+    正常回复）一律不匹配。
     """
     stripped = text.strip()
     if not stripped.startswith("{"):
         return None
     lines = [line.strip() for line in stripped.splitlines() if line.strip()]
-    objects: list[dict] = []
     if len(lines) > 1:
-        try:
-            decoded = [json.loads(line) for line in lines]
-        except json.JSONDecodeError:
-            return _truncated_event_summary(stripped)
-        if not all(isinstance(item, dict) for item in decoded):
-            return None
-        objects = decoded  # type: ignore[assignment]
-    else:
-        try:
-            decoded_one = json.loads(stripped)
-        except json.JSONDecodeError:
-            return _truncated_event_summary(stripped)
-        if not isinstance(decoded_one, dict):
-            return None
-        objects = [decoded_one]
-
-    if not objects or not all(_is_cli_event(item) for item in objects):
+        return _event_batch_summary(lines)
+    try:
+        decoded = json.loads(stripped)
+    except json.JSONDecodeError:
+        return _truncated_event_summary(stripped)
+    if not isinstance(decoded, dict) or not _is_cli_event(decoded):
         return None
-    if len(objects) > 1:
-        return f"CLI 原始事件 {len(objects)} 条（正文已省略）"
-    return f"{_event_label(objects[0])}（原始事件已省略）"
+    return f"{_event_label(decoded)}（原始事件已省略）"
 
 
 def fold_cli_event_text(text: str) -> tuple[str, bool]:
