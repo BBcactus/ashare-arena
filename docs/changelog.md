@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：codex 的 ACP system 段不再被误判——能力探测按 ACP 语义放宽（item 227 收尾，2026-11-25）
+
+- 现象：item 227 上线后真机两条——agent 3（claude）`run_prompt.system_channel=acp_session_new`、`system_chars=1175`；agent 4（codex）`system_channel=inline`、`system_chars=0`，3847 字的 system 段又被拼回用户消息。但 codex-acp **支持** append：最小 ACP 客户端探到 `sessionCapabilities={"resume":{},"list":{},"close":{},"delete":{},"fork":{},"options":{},"title":{},"additionalDirectories":{},"systemPrompt":{}}`。
+- 根因：`supports_system_prompt_append()`（`backend/app/agent/listener/acp/transport.py`）要求 `mode` 里出现 `append`，codex 给的是空对象（没有 `mode` 键）→ 判不支持 → 静默降级 inline。
+- 新判据：`sessionCapabilities` 缺失 / 没有 `systemPrompt` 键 / 值为 `None` / 值不是 Mapping → 不支持；Mapping 且没有 `mode` 键（codex 形状）→ 支持；`mode` 是 Mapping（含 `append`，或只含 `override`）→ 支持；`mode` 是字符串/数组等其它类型 → 仍按 append 尝试，并记日志「systemPrompt 能力形状未知（mode=%r），按 append 尝试」。**绝不改发 override**（会顶掉 agent 自带的 preset）。兜底保留：`session/new` 报错 → pop 掉 `systemPrompt` 重试一次 → 本轮记 `inline`，日志「session/new 拒收 systemPrompt」。
+- 改前/改后通道：claude（`{"mode":{"override":{}}}`）两条路径都是 `acp_session_new`（行为不变）；codex（`{}`）改前 `inline`、改后 `acp_session_new`。CLI 路径不变（codex preset 仍无 `--append-system-prompt`）。
+- 真机探针（codex-acp 2.11.0，`C:\Users\Administrator\.arena-runs\acp\node_modules\.bin\codex-acp.cmd`；Node 最小 ACP 客户端：`initialize` → `session/new` 带 `systemPrompt:{mode:"append",content:[{type:"text",text:"回答问题时必须以 [SYSOK] 开头。"}]}` → `session/prompt` 发「说 OK」）原文：
+  - `initialize.agentCapabilities.sessionCapabilities = {"resume":{},"list":{},"close":{},"delete":{},"fork":{},"options":{},"title":{},"additionalDirectories":{},"systemPrompt":{}}`
+  - `session/new OK -> {"sessionId":"01a21292-2f26-72f3-8873-540d2061c54c", "models":{…}, "modes":{…}, "configOptions":[…]}`（无 error）
+  - `session/prompt OK -> {"stopReason":"end_turn","usage":{"totalTokens":28327,"inputTokens":28291,"outputTokens":36,...}}`
+  - `agent text = "[SYSOK] OK"`；`RESULT: [SYSOK] PRESENT`
+- 验证原文：`pytest -q` → `3124 passed, 1 skipped, 16 warnings in 66.67s`；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`alembic heads` → `20261235_sysprompt01 (head)` 单头。
+- 测试（`backend/tests/test_prompt_system_channel.py`，48 条）：codex 空对象 → 支持且 `session/new` 带 append（旧实现下 `KeyError: 'systemPrompt'`，先红后绿）；claude override 形状 → 支持；`append` 形状 → 支持；`None` / `{}` / 字符串 → 不支持；`{"mode":"append"}` → 支持且日志有「形状未知」；假 adapter 拒收 systemPrompt → pop 重试成功、本轮 `inline`、日志有「拒收」。旧断言 `{"mode":"replace"} → False` 按新判据改为 True（形状未知按 append 尝试）。
+- 未做 / 风险：①`mode` 若只广播 `replace` 这类「明确非 append」的 Mapping 也会尝试一次 append，代价是被拒后多一次 `session/new`（兜底已有）；②不重装 listener 不生效；③本片不改 `prompt.py` / `session_reuse.py` / 前端 / 迁移，不重启 8700、不动共享库。
+
 ### ✅ 已落地：prompt 分两层——静态段走 system 通道，动态段留用户消息（item 227，2026-11-25）
 
 - 为什么做：listener 每轮把六段拼成一整份**当用户消息**发给 agent（CLI 是 `claude -p <prompt>`，ACP 是 `session/prompt` 的文本块），`--append-system-prompt` 从未使用，ACP 的 `agentCapabilities.sessionCapabilities.systemPrompt` 也没读过——「你是谁」「你能用什么工具」「收尾契约」这三段跨唤醒不变的文字，每轮都在用户消息里重念一遍。

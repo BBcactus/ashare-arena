@@ -71,32 +71,51 @@ UsageSink = Callable[[TokenUsage], Awaitable[None]]
 def supports_system_prompt_append(capabilities: object) -> bool:
     """adapter 是否声明支持把静态段追加进 system 提示词（item 227）。
 
-    `claude-agent-acp` / `codex-acp` 在 `initialize` 里广播
-    `agentCapabilities.sessionCapabilities.systemPrompt`，形状是「模式名 → 描述」的
-    对象（实际抓包是 `{"mode": {"override": {}}}`）。只要这个容器是**非空对象**，
-    就说明 adapter 认 `systemPrompt` 参数，可以按 `mode: "append"` 发；显式写成
-    `"mode": "append"` 或 `["append"]` 的版本也认。
+    输入是 `initialize` 结果里的 `agentCapabilities.sessionCapabilities`。
+    `claude-agent-acp` / `codex-acp` 都在这里广播 `systemPrompt` 能力，但形状不同：
 
-    **认不出的形状一律当不支持**：探测失败的结果只能是「本轮 inline」，绝不能让一个
-    可选的通道把整轮对话弄失败。真发出去被拒也有兜底（见 `run_acp_streaming` 里
-    「pop 掉 systemPrompt 重试一次」）。
+    - `codex-acp` 2.11.0：`{"systemPrompt": {}}`——**空对象，没有 `mode`**。能力键
+      存在即表示 adapter 认这个参数，且 codex-acp 的校验器只接受 `mode: "append"`。
+    - `claude-agent-acp`：`{"systemPrompt": {"mode": {"override": {}}}}`——广播的是
+      override 能力，但实测接受 append。我们**只用 append**：override 会顶掉 agent
+      自带的 preset，绝不能用。
+
+    判据（按 ACP 语义，不自己发明）：
+
+    1. 没有 `sessionCapabilities` 或里面没有 `systemPrompt` 键 → 不支持。
+    2. `systemPrompt` 是 `None` 或不是 Mapping → 不支持。
+    3. `systemPrompt` 是 Mapping：
+       - 没有 `mode` 键 → 支持 append（codex 的形状）。
+       - `mode` 是 Mapping → 支持 append（含 `append` 最好；只含 `override` 也按
+         append 试，理由同上；其它键同样尝试）。
+       - `mode` 是别的类型（字符串、列表…）→ 支持 append，但记一条「形状未知」的
+         warning：这是**尽力而为**，不是确定的协议承诺。
+
+    **探测到「可能不支持」时不直接放弃**：照常发 append，只有 adapter 真的拒绝才
+    降级（见 `run_acp_streaming` 里「pop 掉 systemPrompt 重试一次」）。可选通道永远
+    不能把整轮对话弄失败。
     """
     if not isinstance(capabilities, Mapping):
         return False
     session_capabilities = capabilities.get("sessionCapabilities")
     if not isinstance(session_capabilities, Mapping):
         return False
+    if "systemPrompt" not in session_capabilities:
+        return False
     system_prompt = session_capabilities.get("systemPrompt")
     if not isinstance(system_prompt, Mapping):
         return False
+    if "mode" not in system_prompt:
+        # `{"systemPrompt": {}}`（codex 的真实形状）：键存在即认这个参数
+        return True
     mode = system_prompt.get("mode")
-    if isinstance(mode, str):
-        return mode == "append"
     if isinstance(mode, Mapping):
-        return bool(mode)
-    if isinstance(mode, (list, tuple, set, frozenset)):
-        return "append" in mode
-    return False
+        return True
+    logger.warning(
+        "ACP adapter 的 systemPrompt 能力形状未知（mode=%r），按 append 尝试",
+        mode,
+    )
+    return True
 
 
 def system_prompt_params(static_text: str) -> dict[str, Any]:

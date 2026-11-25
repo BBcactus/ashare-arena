@@ -1394,10 +1394,14 @@ acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17）�
   + 客户端能力位 + static 字数决定。`transport.py` 不认识任何客户端，只把结果交给实现。
 - **CLI**：`CliPreset.system_prompt_flag` 是能力位，只有 `claude` 有（`--append-system-prompt`）。
   有 flag 时 static 走 flag，stdin 只给 dynamic；没有就整份 inline（与改造前逐字节相同）。
-- **ACP**：`initialize` 的 `agentCapabilities.sessionCapabilities.systemPrompt.mode` 里有 `append` 才算有能力；
+- **ACP**：`initialize` 的 `agentCapabilities.sessionCapabilities` 里有 `systemPrompt` 键、且值不是 `None`，
+  就按 append 尝试（2026-11-25 放宽）：`codex-acp` 2.11.0 广播 `{"systemPrompt": {}}`（空对象、没有
+  `mode`，能力键存在即认这个参数），`claude-agent-acp` 广播 `{"mode":{"override":{}}}`（只声明 override，
+  但实测接受 append；我们绝不用 override——会顶掉 agent 自带的 preset）。`mode` 是字符串/数组等认不出的
+  形状也保守发 append，只在日志记一条「systemPrompt 能力形状未知」；没有这个键或值为 `None` 才降级 inline。
   `systemPrompt` **只在 `session/new` 注入一次**（`{"mode":"append","content":[…]}`），`session/load` 与
-  `session/prompt` 都不带——复用轮再发一遍会让服务端前缀缓存整段失效，通道记 `reused`。带上去被拒就 pop
-  重试，仍不行本轮 inline 并在 progress 写原因——**探测/协议问题永远只降级，不让这一轮失败**。
+  `session/prompt` 都不带——复用轮再发一遍会让服务端前缀缓存整段失效，通道记 `reused`。带上去被 adapter
+  拒收就 pop 重试，仍不行本轮 inline 并在日志写原因——**探测/协议问题永远只降级，不让这一轮失败**。
 - **system 段变了就换会话**：`prompt.static_fingerprint(static)`（sha256 前 12 位）随会话记录落库
   （ACP 存在记录 JSON 的 `sh`，CLI 存在 `sh:<cli>` 键）。每轮先比指纹：相等 → 复用不注入；不等 →
   不 resume、新开会话并注入，progress 写「system 段变更（old→new），已换新会话」；老记录没有 `sh`
