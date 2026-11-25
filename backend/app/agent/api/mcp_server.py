@@ -693,7 +693,7 @@ async def limit_up_pool_get(
 
 @server.tool(
     description="龙虎榜。参数：trade_date 交易日（`date` 也接受，是历史别名），省略取最近交易日；"
-    "16:00 前当日数据未最终，别据此下结论。"
+    "盘后当晚才陆续发布（通常 19:20 后才稳定），没落库前别据此下结论。"
     "返回：fact.trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；"
     "rows 是同页别名）+ pagination。分页信封：count 是当日上榜总家数（=pagination.total），"
     "本工具不带分页参数，按 REST 默认取前 200 条（MAX_PAGE_SIZE）；count>200 时 "
@@ -889,7 +889,7 @@ async def auction_get(
     description="龙虎榜席位明细：每只上榜股的买入/卖出营业部与金额（谁买谁卖）。"
     "何时用：验证游资是否真进场——判断「角色像不像章盟主」的 ground truth。"
     "参数：trade_date 省略=最近交易日；code 可选，给 6 位代码只看这一只。"
-    "时点：16:00 后当日榜才最终；is_final=false 是盘中快照。"
+    "时点：当日榜盘后当晚才落库（通常 19:20 后）；is_final=false 是盘中快照。"
     "返回：fact.stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]）。"
     "失败：给了 code 但该股当日没上榜 → gap 说明；整榜为空表示当日还没发布。"
 )

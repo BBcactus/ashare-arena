@@ -470,7 +470,7 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | 端点 | 数据来源 / 定格时点 | 库空时 |
 |---|---|---|
 | `/market/limit-up-pool`、`/limit-down-pool`、`/broken-board-pool`、`/sprint-pool` | `zt_pool`/`zb_pool`/`dt_pool`/`sprint_pool`，当日 15:05–15:06 定格 | `gap`，不回源 |
-| `/market/dragon-tiger`、`/dragon-tiger/detail`、`/lhb/detail`、`/lhb/*` | `lhb_record`/`lhb_seat`，当日 16:10 定格 | `gap`，不回源 |
+| `/market/dragon-tiger`、`/dragon-tiger/detail`、`/lhb/detail`、`/lhb/*` | `lhb_record`/`lhb_seat`，当日盘后窗口轮询落库后定格 | `gap`，不回源 |
 | `/market/zt-reasons` | `zt_reason`，当日 15:06 定格 | `gap`，不回源 |
 | `/market/emotion`、`/sector-board`、`/sector-water`、`/sector-pool`、`/sector/{code}/profile`、`/board-history`、`/auction*`、`/news*` | 本地库（此前已如此） | `gap` |
 | `/market/sector/{sector_code}/flow-history` | `sector_flow_daily`（15:40 采集）；**没有实时源** | `gap`，不回源 |

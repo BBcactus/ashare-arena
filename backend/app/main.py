@@ -298,7 +298,8 @@ async def lifespan(app: FastAPI):
             "listener-watch", settings.listener_watch_interval_seconds, _watch_listeners
         )
 
-    # 盘后数据新鲜度守卫：收盘采集（lhb 16:10 最晚）跑完后再体检一遍。
+    # 盘后数据新鲜度守卫：收盘采集跑完后再体检一遍（龙虎榜窗口轮询到 20:00，20:00 前
+    # 缺当日数据是 `waiting` 不是异常）。
     # 用 task_run 结果 + warning 日志留痕，避免「任务全 ok、页面停在旧日期」再次无声发生。
     async def _check_data_freshness() -> dict:
         async with session_scope() as session:

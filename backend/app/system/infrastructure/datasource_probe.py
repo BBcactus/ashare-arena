@@ -173,7 +173,7 @@ class MarketDatasourceProber:
 
     async def _probe_lhb(self, market: MarketProbeTarget, today: date) -> str:
         rows = await market.eastmoney.get_dragon_tiger(today)
-        return f"{today} 龙虎榜 {_count(rows)} 条（16:00 后才公布）"
+        return f"{today} 龙虎榜 {_count(rows)} 条（盘后陆续发布，通常 19:20 后才稳定）"
 
     async def _probe_overseas(self, market: MarketProbeTarget, today: date) -> str:
         bars = await market.eastmoney.get_overseas_kline("100.NDX", count=5)

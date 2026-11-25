@@ -196,15 +196,31 @@ class SyncLhb:
         self._port = port
         self._repo = repo
 
-    async def execute(self, *, trade_date: date | None = None) -> ToolResult:
+    async def execute(
+        self, *, trade_date: date | None = None, skip_if_landed: bool = False
+    ) -> ToolResult:
+        """`skip_if_landed`：该交易日已在库里就直接返回，不再爬东财。
+
+        只给调度器的窗口轮询用（17:00–20:00 每 5 分钟一次）。手动 `sync_marketdata
+        --what lhb` 不传这个开关，重跑仍然先删后插，能刷新上游订正。
+        """
         target = trade_date or trade_date_of(now_cn())
         ingested_at = now_utc()
+        if skip_if_landed and await self._repo.lhb_landed(target):
+            return ok(
+                {"trade_date": target.isoformat(), "landed": True},
+                evidence="lhb_record 当天已有数据",
+                as_of=ingested_at,
+            )
         try:
             details: list[LhbDetail] = await self._port.get_lhb_detail(target)
         except DataUnavailable as exc:
             return missing(str(exc), evidence="东财 datacenter RPT_DAILYBILLBOARD_DETAILSNEW")
         if not details:
-            return missing(f"{target} 无龙虎榜数据（16:00 后才公布）", as_of=ingested_at)
+            return missing(
+                f"{target} 龙虎榜尚未发布（东财盘后陆续出，通常 19:20 后才稳定）",
+                as_of=ingested_at,
+            )
         records, seats = await self._repo.replace_lhb(
             target, details, ingested_at=ingested_at
         )

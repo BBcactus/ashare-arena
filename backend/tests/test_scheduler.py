@@ -199,6 +199,89 @@ def test_restart_skips_tasks_already_successful_today():
     assert history.since_calls, "启动必须从 task_run 读当天成功记录"
 
 
+def test_lhb_job_is_configured_as_a_publish_window():
+    """龙虎榜是窗口轮询：17:00 起每 5 分钟，到 20:00 收尾（东财盘后陆续发布）。"""
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    lhb = next(job for job in scheduler._jobs if job.name == "lhb")
+
+    assert lhb.at == time(17, 0)
+    assert lhb.every == 300.0
+    assert lhb.until == time(20, 0)
+
+
+def test_window_job_polls_every_interval_until_close():
+    """窗口内按间隔重试，20:00 收尾那一次跑过就不再触发。
+
+    冷却用的是事件循环的单调时钟（真实只过了几毫秒），测试里抹掉
+    `_last_run` 等价于「已经过了 5 分钟」。
+    """
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("lhb")
+        return {"skipped": "empty"}  # 尚未发布：ok 但没跑完 → 5 分钟后再来
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("lhb", time(17, 0), _run, every=300.0, until=time(20, 0))]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(16, 59)) == []
+        assert await scheduler.tick(now=_at(17, 0)) == ["lhb"]
+        await asyncio.sleep(0.01)
+        # 冷却没到：20 秒一轮的 tick 不能真去打东财
+        assert await scheduler.tick(now=_at(17, 1)) == []
+        # 过了间隔 → 再来一次；尚未发布不算跑完
+        scheduler._last_run.pop("lhb", None)
+        assert await scheduler.tick(now=_at(19, 25)) == ["lhb"]
+        await asyncio.sleep(0.01)
+        assert scheduler._done.get("lhb") is None
+        # 20:00 收尾那一次
+        scheduler._last_run.pop("lhb", None)
+        assert await scheduler.tick(now=_at(20, 0)) == ["lhb"]
+        await asyncio.sleep(0.01)
+        assert scheduler._window_closed == {"lhb": date(2026, 11, 20)}
+        # 收尾之后当天不再尝试
+        scheduler._last_run.pop("lhb", None)
+        assert await scheduler.tick(now=_at(20, 10)) == []
+
+    asyncio.run(scenario())
+    assert calls == ["lhb", "lhb", "lhb"]
+
+
+def test_window_job_stops_once_data_landed():
+    """当天一旦落库就停手：后面的时点不再爬东财。"""
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("lhb")
+        return {"lhb": {"fact": {"trade_date": "2026-11-20", "records": 3}, "gap": None}}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("lhb", time(17, 0), _run, every=300.0, until=time(20, 0))]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(17, 0)) == ["lhb"]
+        await asyncio.sleep(0.01)
+        for hour, minute in ((17, 5), (19, 0), (20, 0)):
+            scheduler._last_run.pop("lhb", None)
+            assert await scheduler.tick(now=_at(hour, minute)) == []
+
+    asyncio.run(scenario())
+    assert calls == ["lhb"]
+
+
+def test_window_job_skipped_on_non_trading_day():
+    """非交易日整条调度链都不跑，窗口也不例外。"""
+
+    async def _run() -> dict:
+        raise AssertionError("非交易日不应执行")
+
+    scheduler = _scheduler(trading=False)
+    scheduler._jobs = [Job("lhb", time(17, 0), _run, every=300.0, until=time(20, 0))]
+
+    assert asyncio.run(scheduler.tick(now=_at(19, 30))) == []
+
+
 def test_history_unreadable_does_not_fall_back_to_full_collection():
     """task_run 读失败时不能把「读不到」当成「今天没跑过」——那会重启全量采集。"""
     calls: list[str] = []

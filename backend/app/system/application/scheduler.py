@@ -54,6 +54,12 @@ RETRYABLE_SKIPS = frozenset({"empty", "fetch_failed"})
 #: 「进程没死、任务却被静默取消（没走收尾）」的行——那种行只有年龄阈值能判出来。
 ORPHAN_SWEEP_SECONDS = 1800.0
 
+#: 龙虎榜窗口轮询：17:00 起每 5 分钟试一次，到 20:00 收尾（`Job.every` / `Job.until`）。
+#: 东财盘后**陆续**发布，16:10 那一次经常拿到空列表（2026-11-24 实测 19:22 才落库，
+#: 11-25 18:10 仍然没有），定死一个时点等于把当天的龙虎榜赌在运气上。
+LHB_POLL_SECONDS = 300.0
+LHB_WINDOW_END = time(20, 0)
+
 
 def _error_text(exc: BaseException) -> str:
     text = f"{type(exc).__name__}: {exc}"
@@ -107,12 +113,20 @@ class Job:
 
     `slot`：目标时点（`HH:MM`）。目前只有封单快照用——一个任务名固定写一槽，
     补跑时才不会拿"当前时钟"去反推时点（10:00 的任务 21:31 补跑会解析不到任何槽）。
+
+    `every` / `until`：**窗口轮询**（目前只有龙虎榜）。`at` 起每 `every` 秒试一次，
+    `until` 之后的第一轮是收尾尝试，跑完当天不再触发。为什么不给 37 个时点各注册
+    一个 Job：`task_run` 会被同一天 37 行「空结果」刷满，执行历史反而看不出哪天真缺数据。
     """
 
     name: str
     at: time
     run: Callable[[], Awaitable[dict]]
     slot: str | None = None
+    #: 轮询间隔（秒）；None = 只在 `at` 之后跑一次。
+    every: float | None = None
+    #: 窗口收尾时点；None = 不收尾（配合 `every` 使用）。
+    until: time | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +167,8 @@ class DataScheduler:
         self._jobs = self._build_jobs()
         self._interval_jobs: list[IntervalJob] = []
         self._last_run: dict[str, float] = {}
+        #: 窗口轮询任务的收尾日期：`until` 之后那一次跑完就记进来，当天不再触发。
+        self._window_closed: dict[str, date] = {}
         # 后台数据接口页注入的开关（None = 全部按 env 默认跑）
         self._is_enabled = is_enabled
         self._interval_of = interval_of
@@ -409,12 +425,38 @@ class DataScheduler:
                 continue
             if not self.enabled(job.name):
                 continue
-            if moment.timetz().replace(tzinfo=None) < self._effective_at(job):
+            time_of_day = moment.timetz().replace(tzinfo=None)
+            if time_of_day < self._effective_at(job):
+                continue
+            if not self._window_due(job, day, time_of_day):
                 continue
             self._running.add(job.name)
             asyncio.create_task(self._run(job, day), name=f"market-job:{job.name}")
             started.append(job.name)
         return started
+
+    def _window_due(self, job: Job, day: date, time_of_day: time) -> bool:
+        """窗口轮询的到点判定：冷却过了、且当天窗口还没收尾。
+
+        非窗口任务恒 True。窗口任务（`Job.every` 非空）：
+        - 上一次尝试距今不足 `every` 秒 → 跳过；
+        - 已到 `until` → 这是收尾尝试，跑完记进 `_window_closed`，当天不再触发。
+          收尾那次仍拿不到数据也只是「尚未发布」（不抛错、不重试），数据健康页按
+          `publish_after=20:00` 转异常。
+        """
+        if job.every is None:
+            return True
+        if self._window_closed.get(job.name) == day:
+            return False
+        if job.until is not None and time_of_day >= job.until:
+            self._window_closed[job.name] = day
+            return True
+        loop_now = asyncio.get_running_loop().time()
+        last = self._last_run.get(job.name)
+        if last is not None and loop_now - last < job.every:
+            return False
+        self._last_run[job.name] = loop_now
+        return True
 
     async def _tick_intervals(self) -> list[str]:
         """常驻节律任务：按 monotonic 冷却时间触发，与交易日无关。"""
@@ -571,7 +613,22 @@ class DataScheduler:
             return await self._sync("index", market, "index")
 
         async def _lhb() -> dict:
-            return await self._sync("lhb", market, "lhb")
+            """龙虎榜：盘后东财陆续发布，17:00–20:00 每 5 分钟轮询一次。
+
+            - 当天数据已在库（本调度器 / 手动 CLI / 历史回补都算）→ 直接跳过，不再爬东财；
+            - 拉回来是空列表 → 记一条「尚未发布」的 task_run 让下一槽（5 分钟后）再来，
+              **不算失败**（`_needs_another_round` 认 `skipped="empty"`）；
+            - 网络 / 解析异常照旧抛出，落成 error。
+            """
+            result = await self._sync("lhb", market, "lhb", skip_if_landed=True)
+            payload = result.get("lhb") if isinstance(result, dict) else None
+            if isinstance(payload, dict) and payload.get("fact"):
+                return result
+            return {
+                "skipped": "empty",
+                "trade_date": now_cn().date().isoformat(),
+                "gap": payload.get("gap") if isinstance(payload, dict) else None,
+            }
 
         async def _pool_flow() -> dict:
             return await self._sync("pool-flow", market, "pool-flow")
@@ -606,8 +663,9 @@ class DataScheduler:
             Job("index", time(15, 30), _index),
             Job("sector-flow", time(15, 40), _sector_flow),
             Job("members", time(16, 0), _members),
-            # 东财龙虎榜 16:00 之后陆续出，16:10 比 16:05 稳（16:05 常拿到空列表）
-            Job("lhb", time(16, 10), _lhb),
+            # 东财龙虎榜盘后陆续发布（19:20 左右才稳定）：17:00 起每 5 分钟轮询到 20:00，
+            # 当天一旦落库就停。20:00 仍没有 → 数据健康页亮异常。
+            Job("lhb", time(17, 0), _lhb, every=LHB_POLL_SECONDS, until=LHB_WINDOW_END),
             # 池内资金流：吃当天已落库的池子(15:05)/个股资金流(15:20)/板块资金流(15:40)/成分(16:00)
             Job("pool-flow", time(16, 15), _pool_flow),
             # 外盘日线：美股收盘后任意时点都能拿到最近一根已收盘的日线，排在 A 股采集之后
@@ -619,9 +677,19 @@ class DataScheduler:
         return jobs
 
     async def _sync(
-        self, label: str, market: MarketDataContainer, what: str, *, slot: str | None = None
+        self,
+        label: str,
+        market: MarketDataContainer,
+        what: str,
+        *,
+        slot: str | None = None,
+        skip_if_landed: bool = False,
     ) -> dict:
-        """复用 CLI 的任务表：一条 session 内串行跑该 what 对应的用例。"""
+        """复用 CLI 的任务表：一条 session 内串行跑该 what 对应的用例。
+
+        `skip_if_landed`：当天数据已在库就跳过（不重复爬上游），只有窗口轮询的
+        龙虎榜用得到，见 `SyncLhb.execute`。
+        """
         from scripts.sync_marketdata import run_sync  # 延迟导入，避免运行期循环依赖
 
         results = await run_sync(
@@ -631,6 +699,7 @@ class DataScheduler:
             trade_date=now_cn().date(),
             indexes=DEFAULT_INDEXES,
             seal_slot=slot,
+            skip_if_landed=(what,) if skip_if_landed else (),
         )
         logger.debug("采集 %s @ %s", label, now_utc())
         return results

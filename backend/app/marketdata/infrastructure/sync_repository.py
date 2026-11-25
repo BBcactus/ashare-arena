@@ -620,6 +620,19 @@ class SqlSyncRepository:
         )
         return int(result.rowcount or 0)
 
+    async def lhb_landed(self, trade_date: date) -> bool:
+        """该交易日是否已有榜单行（只读一次存在性，不拉全表）。
+
+        调度器窗口轮询用它判断「今天已经落过库就停」——手动 CLI 补过、历史回补过
+        的日期也算，避免 17:00–20:00 每 5 分钟重复爬东财。
+        """
+        stmt = (
+            select(LhbRecord.trade_date)
+            .where(LhbRecord.trade_date == trade_date)
+            .limit(1)
+        )
+        return (await self._session.execute(stmt)).first() is not None
+
     async def replace_lhb(
         self,
         trade_date,

@@ -306,7 +306,7 @@ class TemplateAdapter:
         """龙虎榜。
 
         返回：`list[DragonTiger]`。
-        口径：16:00 后才完整；`trade_date` 是上榜交易日。
+        口径：盘后当晚陆续发布；`trade_date` 是上榜交易日。
         不实现：龙虎榜页面转 gap。
         """
         raise _todo("get_dragon_tiger")
@@ -315,7 +315,7 @@ class TemplateAdapter:
         """龙虎榜明细（含买卖席位）。
 
         返回：`list[LhbDetail]`，席位金额单位元。
-        口径：16:00 后；金额是成交额不是净额，净额由上层算。
+        口径：盘后当晚陆续发布；金额是成交额不是净额，净额由上层算。
         不实现：龙虎榜明细转 gap。
         """
         raise _todo("get_lhb_detail")
@@ -405,6 +405,10 @@ class TemplateAdapter:
     async def list_sector_flow_latest(self) -> dict[str, date]:
         """每个板块最近一次资金流日期。返回 `{board_code: trade_date}`。"""
         raise _todo("list_sector_flow_latest")
+
+    async def lhb_landed(self, trade_date: date) -> bool:
+        """该交易日是否已有龙虎榜（采集窗口 17:00–20:00 轮询据此停手）。"""
+        raise _todo("lhb_landed")
 
     async def replace_lhb(
         self, trade_date: date, details: Sequence, *, ingested_at: datetime

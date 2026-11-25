@@ -132,6 +132,7 @@ async def run_sync(
     boards: list[str] | None = None,
     universe: list[str] | None = None,
     seal_slot: str | None = None,
+    skip_if_landed: tuple[str, ...] = (),
     now: datetime | None = None,
 ) -> dict[str, dict]:
     """按 `what` 跑采集，返回 {任务名: 结果 payload}。调用方负责 container 生命周期。
@@ -140,6 +141,10 @@ async def run_sync(
     进程重启后补跑时，时钟早已过了时点窗口，靠当下时刻反推会返回
     `outside_seal_slot` 把这一槽静默丢掉（2026-11-23 10:00 槽就是这么没的）。
     显式传时点后，补跑的数据以 `late=True` 落库，不丢也不冒充准时。
+
+    `skip_if_landed`：这些 `what` 当天数据已在库就跳过（不重复爬上游）。目前只有
+    `lhb` 实现了这一步——它盘后窗口轮询 5 分钟一次，手动 CLI 补过的数不该再爬。
+    新增其它 `what` 进来时必须自己实现同样的跳过，否则这个参数对它无效。
 
     `now`：本次采集的墙钟时刻。生产不传时取 `now_cn()`（行为不变）；测试注入固定
     时刻，让「补跑是否迟到」「缺省交易日是哪天」不再取决于跑测试的时间。
@@ -197,7 +202,12 @@ async def run_sync(
             day = trade_date or moment.date()
             tasks.append(("reasons", await SyncZtReasons(container.ths, repo).execute(day)))
         if "lhb" in what:
-            tasks.append(("lhb", await SyncLhb(container.eastmoney, repo).execute(trade_date=trade_date)))
+            tasks.append((
+                "lhb",
+                await SyncLhb(container.eastmoney, repo).execute(
+                    trade_date=trade_date, skip_if_landed="lhb" in skip_if_landed
+                ),
+            ))
         if "sector" in what:
             tasks.append(("sector", await SyncSectorDaily(container.eastmoney, repo).execute(trade_date=trade_date)))
         if "sector-flow" in what:

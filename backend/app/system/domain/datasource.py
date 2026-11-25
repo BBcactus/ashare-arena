@@ -14,7 +14,7 @@
 - 端口本身（东财 / 腾讯 / 新浪 / 同花顺）仍是 marketdata 的事实，这里只引用名字。
 
 口径约束（不可被本页参数破坏，见 `docs/collection-schedule.md` §五）：
-- 竞价只在 09:25–09:31 窗口内有效，涨停池 15:05 前不是最终版，龙虎榜 16:00 后才公布，
+- 竞价只在 09:25–09:31 窗口内有效，涨停池 15:05 前不是最终版，龙虎榜盘后当晚才陆续发布，
   财联社不翻页必须定时落库——所以**时点只能在铁律窗口内往后调**：每个 daily 端点带
   `at_min` / `at_max` 硬边界（校验不过直接 422），`seal` 因为一天四个时点、单个 `at`
   表达不了而整体不开放时点编辑；
@@ -433,13 +433,16 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "lhb",
         "eastmoney",
         "龙虎榜 + 席位",
-        time(18, 0),
+        time(17, 0),
         "lhb",
         description="龙虎榜 + 席位 + 派生统计，落 lhb_record / lhb_seat / lhb_*_stat",
         url="https://datacenter-web.eastmoney.com/api/data/v1/get",
-        at_min=time(16, 0),
+        at_min=time(17, 0),
         job_names=("lhb",),
-        note="16:00 后才公布（铁律 3）",
+        note=(
+            "盘后东财陆续发布，通常 19:20 后才稳定；采集是 17:00–20:00 每 5 分钟"
+            "窗口轮询（当天落库即停），20:00 仍没有才算缺失"
+        ),
     ),
     EndpointSpec(
         id="quote_snapshot",
@@ -652,7 +655,7 @@ def validate_at(spec: EndpointSpec, value: Any) -> str:
     """时点校验：只允许在铁律窗口内调整（`at_min` / `at_max` 是硬门禁）。
 
     接受 `"HH:MM"` 字符串或 `datetime.time`，归一化成 `"HH:MM"` 落 config。
-    提前 = 数据还没最终版（涨停池 15:05 / 龙虎榜 16:00 / 竞价 09:25）；
+    提前 = 数据还没最终版（涨停池 15:05 / 龙虎榜 17:00 起窗口轮询 / 竞价 09:25）；
     推后不设上限的端点也不能跨日，前端只让选当天时点。
     """
     if isinstance(value, time):

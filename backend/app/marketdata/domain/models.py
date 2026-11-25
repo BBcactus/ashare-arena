@@ -400,7 +400,7 @@ class SprintStock:
 
 @dataclass(frozen=True, slots=True)
 class DragonTiger:
-    """龙虎榜个股（16:00 后才公布当日数据）。"""
+    """龙虎榜个股（盘后当晚才陆续发布，通常 19:20 后才稳定）。"""
 
     code: str
     name: str
