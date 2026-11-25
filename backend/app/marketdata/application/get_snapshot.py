@@ -2,7 +2,7 @@
 
 时点规则由 `trading_dates.resolve_trade_date` 统一处理：
 - 涨停池 15:05 后才最终，盘中拿到的可能是「截至当前」快照；
-- 龙虎榜 16:00 后才公布当日，盘前/盘中默认看上一交易日。
+- 龙虎榜盘后当晚才陆续发布（通常 19:20 后才稳定），盘前/盘中默认看上一交易日。
 """
 from __future__ import annotations
 
@@ -280,7 +280,7 @@ class GetDragonTiger:
             return missing(str(exc), evidence="东财 datacenter 龙虎榜")
         if not rows:
             return missing(
-                f"{resolved.trade_date} 龙虎榜为空（16:00 前未公布 / 当日无上榜）",
+                f"{resolved.trade_date} 龙虎榜为空（盘后尚未发布 / 当日无上榜）",
                 evidence="东财 datacenter 龙虎榜",
             )
         source = rows[0].source
@@ -301,7 +301,7 @@ class GetDragonTiger:
             gap_fields = [
                 (
                     "实时榜单接口（东财 datacenter 列表）不带席位，buy_inst/sell_inst 恒为空数组；"
-                    "16:00 采集落库后读库路径才有席位名称，完整席位看 /market/dragon-tiger/detail。"
+                    "采集落库后读库路径才有席位名称，完整席位看 /market/dragon-tiger/detail。"
                 )
             ]
         return ok(
@@ -313,9 +313,9 @@ class GetDragonTiger:
                 "gap_fields": gap_fields,
             },
             evidence=(
-                "本地 lhb_record + lhb_seat（东财 datacenter 16:10 采集）"
+                "本地 lhb_record + lhb_seat（东财 datacenter 盘后窗口轮询采集）"
                 if source == "db"
-                else "东财 datacenter 龙虎榜（16:00 后公布当日数据）"
+                else "东财 datacenter 龙虎榜（盘后当晚陆续发布）"
             ),
             as_of=snapshot_as_of(resolved.trade_date, DRAGON_TIGER_READY, now=now),
         )

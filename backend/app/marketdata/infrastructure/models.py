@@ -432,7 +432,7 @@ class AuctionDaily(Base):
 
 
 class LhbRecord(Base):
-    """龙虎榜个股榜单（16:00 后公布）。
+    """龙虎榜个股榜单（盘后当晚陆续发布）。
 
     主键 `(trade_date, trade_id)`：东财一条 TRADE_ID 就是一条上榜记录（同一只股票可能因
     「日涨幅偏离」「连续三日」等多个原因各出一条），**金额不可跨记录相加**，所以不能按

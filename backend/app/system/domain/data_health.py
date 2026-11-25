@@ -266,9 +266,10 @@ class TableSpec:
     publish_after: time | None = None
 
 
-#: 龙虎榜的发布时点：东财 16:00 后才陆续出，18:00 仍没有就按缺失算。
+#: 龙虎榜的发布时点：东财盘后**陆续**发布，通常 19:20 左右才稳定（2026-11-24 实测
+#: 19:22 落库），所以采集窗口一直轮询到 20:00——20:00 仍没有才按缺失算。
 #: 只影响「当天」——次日还没补上必须继续红。
-LHB_PUBLISH_AFTER = time(18, 0)
+LHB_PUBLISH_AFTER = time(20, 0)
 LHB_TABLES = frozenset({"lhb_record", "lhb_stock_stat"})
 
 
@@ -384,7 +385,7 @@ REPAIR_BY_TABLE: Mapping[str, RepairSpec] = {
         kind="sync",
         what="lhb",
         supports_date=True,
-        description="从东方财富重新采集龙虎榜明细（可指定交易日，16:00 后数据才完整）。",
+        description="从东方财富重新采集龙虎榜明细（可指定交易日；盘后当晚陆续发布，通常 19:20 后才稳定）。",
     ),
     "lhb_stock_stat": RepairSpec(
         kind="sync",

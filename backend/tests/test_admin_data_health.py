@@ -595,7 +595,7 @@ async def test_schedule_running_after_due_is_warn(db):
 
 
 # ---------------------------------------------------------------------------
-# 8. 上游发布时点：龙虎榜 18:00 之前缺当日数据不算异常
+# 8. 上游发布时点：龙虎榜 20:00 之前缺当日数据不算异常
 # ---------------------------------------------------------------------------
 def _insert_lhb(session: Session, metadata: MetaData, latest: date) -> None:
     for table in ("lhb_record", "lhb_stock_stat"):
@@ -612,15 +612,15 @@ def _lhb_tables(report):
 
 
 async def test_lhb_before_publish_time_waits_instead_of_stale(db):
-    """交易日 17:59、当日龙虎榜还没出 → 「等上游发布」，不是异常。"""
+    """交易日 19:30、当日龙虎榜还没出（东财盘后陆续发布）→ 「等上游发布」，不是异常。"""
     metadata, session = db
     _insert_lhb(session, metadata, date(2026, 11, 19))
 
-    report = await _run(session, now=_clock("2026-11-20", "17:59:00"))
+    report = await _run(session, now=_clock("2026-11-20", "19:30:00"))
 
     for table in _lhb_tables(report):
         assert table.status == "waiting", table
-        assert table.to_payload()["publish_after"] == "18:00"
+        assert table.to_payload()["publish_after"] == "20:00"
         # lag_days 如实显示（落后一个交易日），只是状态不判异常
         assert table.lag_days == 1
     assert not [
@@ -631,11 +631,11 @@ async def test_lhb_before_publish_time_waits_instead_of_stale(db):
 
 
 async def test_lhb_after_publish_time_is_stale(db):
-    """同一交易日 18:01 仍没有 → 照旧算落后异常。"""
+    """同一交易日 20:01 仍没有（采集窗口已收尾）→ 照旧算落后异常。"""
     metadata, session = db
     _insert_lhb(session, metadata, date(2026, 11, 19))
 
-    report = await _run(session, now=_clock("2026-11-20", "18:01:00"))
+    report = await _run(session, now=_clock("2026-11-20", "20:01:00"))
 
     for table in _lhb_tables(report):
         assert table.status == "stale", table

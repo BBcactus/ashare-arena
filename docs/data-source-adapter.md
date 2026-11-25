@@ -138,7 +138,7 @@ curl http://127.0.0.1:8700/api/v1/market/kline/600000
 | `RankingPort` | `get_ranking_page(sort=, direction=, page=, page_size=) → RankingPage`<br>`get_ranking(sort=, direction=, count=) → list[RankingItem]` | 排序字段名用我们约定的枚举，不把上游字段名透传 |
 | `DepthPort` / `DepthBatchPort` | `get_depth(code) → Depth`<br>`get_depths(codes) → dict` | `qty` **股**；`ts` 是盘口时刻（撮合按它算年龄）；东财不提供五档。源按 `marketdata_depth_source`（环境变量 `MARKETDATA_DEPTH_SOURCE`，默认 `tencent`）选，默认行为不变 |
 | `KlinePort` | `get_kline_daily(code, count, adjust, period)`<br>`get_index_kline(index, count, adjust, period)`<br>`get_index_kline_all(index, adjust)` | `adjust`：`qfq` 前复权 / `none` 不复权；日线主存**不复权原价**，`hfq_*` 只是派生列 |
-| `MarketSnapshotPort` | 涨停/炸板/跌停/强势池、龙虎榜、板块资金流/成分/历史（9 个方法） | 池子按 `trade_date`；15:05 后才是当日最终；龙虎榜 16:00 后 |
+| `MarketSnapshotPort` | 涨停/炸板/跌停/强势池、龙虎榜、板块资金流/成分/历史（9 个方法） | 池子按 `trade_date`；15:05 后才是当日最终；龙虎榜盘后当晚陆续发布 |
 | `SyncRepository` | 11 个 `upsert_*` / `replace_*` / `list_*` / `commit` | 仓储能力；含 `ingested_at` 关键字，返回写入行数 |
 | `NewsPort` | `get_news(topic, since) → list[News]` | 读模型（带 `ingested_at`）；`since` 是带时区的时间 |
 | `NewsSourcePort` | `fetch_latest(limit=50) → list[NewsItem]` | 写模型（无 `ingested_at`）；`id` 必须 `<源>-<源 id>` 且稳定 |
@@ -225,6 +225,6 @@ curl -s http://127.0.0.1:8700/api/v1/market/kline/600000
 | Port 设计原则、返回模型、Adapter 清单、硬约束 | `data-source-port.md` |
 | 各数据源端点清单与坑 | `data-source-inventory.md` |
 | 时间语义（as_of / ingested_at / 三对齐） | `time-semantics.md` |
-| 采集调度（涨停池 15:05、龙虎榜 16:00、竞价 09:25） | `collection-schedule.md` |
+| 采集调度（涨停池 15:05、龙虎榜 17:00–20:00 窗口轮询、竞价 09:25） | `collection-schedule.md` |
 | 交易规则基准（涨跌停/复权/费用） | `trading-rules-reference.md` |
 | 术语（ratio、池子、时点） | `glossary.md` |

@@ -41,7 +41,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `market.limit_down` | 跌停 | P1 | 跌停池新增 | `{code, limit_down_time}` | 持有该股的 agent | `limit_down:{code}:{day}` |
 | `market.watch_hit` | 观察池命中 | P1 | 观察池标的触及涨跌停 | `{watch_item_id, agent_id, target_agent_id, code, name, trigger, price, change_pct, as_of}` | 该 watch 的 owner（定向） | `watch_hit:{agent}:{code}:{day}:{trigger}` |
 | `market.sector_surge` | 板块异动 | P1 | 板块水位异动 | `{board_code, kind, rank_pct, share_delta}` | 板块轮动打法 | `sector_surge:{board}:{day}` |
-| `market.lhb_publish` | 龙虎榜公布 | P2 | 16:00 龙虎榜公布 | `{trade_date}` | 研究循环（reflect/research） | `lhb:{day}` |
+| `market.lhb_publish` | 龙虎榜公布 | P2 | 盘后东财陆续发布并落库（通常 19:20 后） | `{trade_date}` | 研究循环（reflect/research） | `lhb:{day}` |
 | `market.zt_pool_final` | 涨停池定版 | P2 | 15:05 涨停池最终版 | `{trade_date}` | 研究循环 | `zt_final:{day}` |
 | `market.news_flash` | 财联社快讯 | P1 | 财联社快讯落库 | `{news_id, title, topics}` | 订阅该题材的 agent | `news:{news_id}` |
 

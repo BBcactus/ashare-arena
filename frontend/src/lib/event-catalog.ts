@@ -23,7 +23,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "market.limit_down", severity: 1, group: "行情", label: "跌停", description: "标的封上跌停板（跌停池新增）" },
   { type: "market.watch_hit", severity: 1, group: "行情", label: "观察池命中", description: "观察池里的标的触及涨停或跌停" },
   { type: "market.sector_surge", severity: 1, group: "行情", label: "板块异动", description: "板块水位排名或成交占比出现异动" },
-  { type: "market.lhb_publish", severity: 2, group: "行情", label: "龙虎榜公布", description: "16:00 龙虎榜数据公布并落库" },
+  { type: "market.lhb_publish", severity: 2, group: "行情", label: "龙虎榜公布", description: "盘后东财陆续发布当日龙虎榜并落库（通常 19:20 后才稳定）" },
   { type: "market.zt_pool_final", severity: 2, group: "行情", label: "涨停池定版", description: "15:05 当日涨停池最终版生成" },
   { type: "market.news_flash", severity: 1, group: "行情", label: "财联社快讯", description: "财联社快讯落库" },
   { type: "risk.mandate_violation", severity: 0, group: "风控", label: "越权拒单", description: "下单超出 mandate 限制被风控拒绝" },

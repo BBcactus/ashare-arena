@@ -108,7 +108,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `limit_up_ladder_get`：与 `limit_up_pool_get` 分工——那个是平铺池（含封单/换手），这个按连板数分层；`is_final=false` 是盘中快照。`trade_date` 省略=最近交易日。
 - **列表类工具统一分页信封**（`limit_up_pool_get` / `dragon_tiger_get` / `sector_flow_get` / `broken_board_pool_get` / `sprint_pool_get` / `auction_get` / `news_get`）：`fact.items` 是当页数据，`fact.count` 恒等于 `pagination.total`（**总条数**），本页条数看 `len(items)`；旧键（`stocks`/`rows`/`sectors`/`news`）是同页别名。别把 `count` 当本页条数。`fact.truncated` 反过来说 `fact.complete`（两者都写），`page_note` 给可读提示。
 - 分页参数的默认值：`limit_up_pool_get` / `sector_flow_get` / `broken_board_pool_get` / `sprint_pool_get` 默认 `page_size=200`（`MAX_PAGE_SIZE`，一次取全），超过 200 条时 `truncated=true`，按 `pagination.page/total_pages` 翻页。
-- `dragon_tiger_get` / `lhb_seats_get`：16:00 后当日榜才最终。参数名统一 `trade_date`（旧名 `date` 仍收，`meta.resolved_aliases` 会标）；返回 `fact.trade_date` + `fact.items[]`。`lhb_seats_get` 给 `code`（6 位）只看这一只，该股当日没上榜时返回 gap（不是空 fact）。
+- `dragon_tiger_get` / `lhb_seats_get`：当日榜盘后当晚才落库（通常 19:20 后稳定），此前看的是上一交易日。参数名统一 `trade_date`（旧名 `date` 仍收，`meta.resolved_aliases` 会标）；返回 `fact.trade_date` + `fact.items[]`。`lhb_seats_get` 给 `code`（6 位）只看这一只，该股当日没上榜时返回 gap（不是空 fact）。
 - `sector_flow_get`：`kind` 只有 `industry`（默认，行业）/`concept`（概念），**要概念必须显式传**——省略拿到的是行业口径，`fact.kind` 会回显实际值。返回 `fact.trade_date` + `fact.items[]`；`page_size` 默认 200（上限），板块总数可超过 200（2026-11-23 行业 496 / 概念 500），按 `pagination.total` 翻页。`stale=true` 表示库里还没有当日数据（`gap` 会写最新日期），别当当日资金流。
 - `sector_water_get`：`kind` 只能是 `industry`（默认）/`concept`；`limit` 1–60，默认 8。读法：`rank_pct`≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。数据来自本地板块日表，历史不够时返回 gap。
 - `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。

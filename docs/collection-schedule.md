@@ -35,7 +35,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |
 | 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要） | `sector_flow_recon` |
 | 16:00 | `members` 板块成分股 | `sector_member` |
-| 16:10 | `lhb` 龙虎榜 + 席位 + 派生统计 | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
+| 17:00–20:00（每 5 分钟） | `lhb` 龙虎榜 + 席位 + 派生统计（当天落库即停） | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
 | 16:15 | `pool-flow` 池内资金流（读同日已落库的池子/成分/资金流聚合，不打上游） | `pool_flow` |
 | 16:20 | `overseas` 外盘指数日线（9 条，按 `(secid, us_date)` 幂等） | `overseas_kline` |
 | 16:25 | `margin` 两融余额（东财 datacenter 最新一行，T+1 发布；排在 16:30 新鲜度守卫之前） | `margin_trade_daily` |
@@ -88,7 +88,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 ### 盘后数据新鲜度守卫（`data-freshness`，16:30）
 
-收盘采集（最晚 `lhb` 16:10）跑完后，任务会拿数据健康看板的判定逻辑（`app/system/application/data_health.py` + `domain/data_health.py`）体检全部 23 张表 **以及 09:20 基准 / 09:25 竞价两个时点任务**（`report.schedule`）：业务日期列的最新值落后最近交易日、最新一天行数低于基线、空表，或时点任务到点没产出（含「任务成功但表当天 0 行」），都会折成告警写进 `task_run.result`（`{ok, alert_count, summary, alerts[]}`，每条带 `kind=table|schedule`），同时逐条打 `warning` 日志。
+收盘采集（最晚 `lhb` 20:00 收尾）跑完后，任务会拿数据健康看板的判定逻辑（`app/system/application/data_health.py` + `domain/data_health.py`）体检全部 23 张表 **以及 09:20 基准 / 09:25 竞价两个时点任务**（`report.schedule`）：业务日期列的最新值落后最近交易日、最新一天行数低于基线、空表，或时点任务到点没产出（含「任务成功但表当天 0 行」），都会折成告警写进 `task_run.result`（`{ok, alert_count, summary, alerts[]}`，每条带 `kind=table|schedule`），同时逐条打 `warning` 日志。
 
 - **为什么需要它**：看板是「人打开才看」的页面。任务每日记 `ok`、库里却没进新数据时，只有主动跑一遍新鲜度检查才会把问题顶到日志和任务页（2026-11-23 板块资金流停在 11-20 就是这样暴露的）。
 - **口径不做白名单**：`pool_flow` / `market_intraday` / `margin_trade_daily` / `securities` 也照查——前三个已有日更生产者，但守卫不因此免检；`securities` 还没有采集入口，更该暴露。
@@ -214,7 +214,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 09:30–11:30 / 13:00–15:00 | 五档盘口 + 现价 | collector（`quote-snapshot`，≤200 只 tick / ≤50 只五档） | 每 30 秒（旧链路为 3 秒，见上节边界） |
 | 24×7（每 20 分钟） | 资讯 | `news-collect`（同花顺 7×24） | 全天采，盘前/盘后公告同样影响决策；不翻页必须定时抓 |
 | 15:05 后 | 涨停池（最终版） | 东财 | 15:05 才给当日完整名单 |
-| 16:00 后 | 龙虎榜 | 东财/交易所 | 16:00 后公布 |
+| 盘后当晚 | 龙虎榜 | 东财/交易所 | 陆续发布，通常 19:20 后才稳定 |
 | 16:15 | 池内资金流 | 本库同日四张表聚合（`pool-flow`） | 依赖 15:05 三池 + 15:20 个股资金流 + 15:40 板块资金流 + 16:00 成分 |
 | 16:20 | 外盘 9 条指数日线 | 东财 push2his（`overseas`） | 日线日期是美股当地交易日 `us_date`，A 股收盘后即可取最近一根已收盘日线 |
 | 16:25 | 两融余额 | 东财 datacenter `RPTA_RZRQ_LSHJ`（`margin`） | **T+1 发布**：取到的最新一行是上一交易日；排在 16:30 新鲜度守卫前，北向净买入 2024-08 起停发 |
@@ -236,7 +236,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 1. **竞价静默 09:25–09:31:30 不可绕过**，让位给竞价采集。
 2. **涨停池 15:05 前不是最终版**：盘前/盘中用昨日最终，盘后用当日（15:05 后）。
-3. **龙虎榜 16:00 后才公布**，之前拿不到当日龙虎榜。
+3. **龙虎榜盘后当晚才陆续发布**（通常 19:20 后才稳定），20:00 仍没有才算缺失。
 4. **财联社不能翻页**，必须定时落库。
 5. **交易日历以 index_kline 最大日期为准**，不是自然日。
 6. **单实例锁拿不到就退出，不排队**。

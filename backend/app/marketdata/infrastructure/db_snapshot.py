@@ -1,7 +1,7 @@
 """盘后读库适配器：盘面数据在「锁定时刻」之后一律从本地库读，不再打上游。
 
 为什么要这样（见 `docs/time-semantics.md`）：
-- 涨停池 15:05 后才最终、龙虎榜 16:00 后才公布，盘后上游返回的就是当日终值，反复请求只会
+- 涨停池 15:05 后才最终、龙虎榜盘后当晚才陆续发布（通常 19:20 后），盘后上游返回的就是当日终值，反复请求只会
   被限流，还拿不到更多信息；
 - 日线在收盘后补一次就是终值，盘中拉到的「当天那根」是当时的价，不能当收盘价用。
 
@@ -65,7 +65,8 @@ logger = logging.getLogger(__name__)
 PoolScope = Callable[[], AbstractAsyncContextManager[object]]
 
 # 盘后「数据已定格」的时刻：KLINE_READY 定义在 shared/kernel/time.py（日线 15:30），
-# 这里保留同名导入给本模块既有调用方；三池 15:05、龙虎榜 16:00 同样在 shared 常量表。
+# 这里保留同名导入给本模块既有调用方；三池 15:05 同样在 shared 常量表；龙虎榜的最早
+# 落库时刻同样是 16:00（真实发布在盘后当晚，采集窗口轮询到 20:00，见 scheduler.LHB_*）。
 
 
 def _cn_at(day: date, at: time) -> datetime:
@@ -247,7 +248,10 @@ class DbSnapshotAdapter:
                 )
             ).scalars().all()
         if not records:
-            raise DataUnavailable(f"本地库没有 {trade_date} 龙虎榜数据（每日 16:10 采集后可用）")
+            raise DataUnavailable(
+                f"本地库没有 {trade_date} 龙虎榜数据（盘后当晚陆续发布，通常 19:20 后才落库；"
+                "20:00 仍没有才算缺失）"
+            )
         # 同一天同一只票可能有多条上榜记录（不同 TRADE_ID），席位必须按 trade_id 归组，
         # 否则「买一/卖一」与机构/北向合计会把另一条榜单的席位混进来。
         by_trade: dict[tuple[str, str], dict[str, list[LhbSeat]]] = {}
@@ -323,7 +327,8 @@ class DbSnapshotAdapter:
             ).scalars().all()
         if not records:
             raise DataUnavailable(
-                f"本地库没有 {trade_date} 龙虎榜数据（每日 16:10 采集后可用）"
+                f"本地库没有 {trade_date} 龙虎榜数据（盘后当晚陆续发布，通常 19:20 后才落库；"
+                "20:00 仍没有才算缺失）"
             )
         inst_names = _inst_seat_names(seats)
         merged: dict[str, DragonTiger] = {}
@@ -604,6 +609,9 @@ class DbKlineAdapter:
 
 class LockedFirstSnapshot:
     """定格后只读库（DB-first）：三池 15:05、龙虎榜 16:00、板块资金流 15:30。
+
+    龙虎榜的 16:00 是「最早可能落库」的下界，真实发布在盘后当晚（通常 19:20 后）；
+    采集窗口 17:00–20:00 每 5 分钟轮询，库空就是还没发布，照旧转 gap（不回源）。
 
     **库空不回源**（item 117，2026-11-23 owner 口径）：盘后上游能给的也是同一份终值，
     缺的只是采集任务那一跑；行情页对同一接口 3–10 秒轮询一次，回源会变成持续重试。

@@ -166,7 +166,7 @@ flowchart LR
   ③重启后只捞 `status=pending` 的议程，已 `due` 的不会再发。
 - **降级**：若某事件类型后来从 catalog 移除，`AgendaDispatcher` 打 warning 并按普通议程发 `agent.agenda_due`，
   宁可多叫一次也不静默丢唤醒。
-- **边界**：`backend/app/system/**/scheduler.py` 里既有的采集调度（涨停池 15:05、龙虎榜 16:00 等）不受影响，
+- **边界**：`backend/app/system/**/scheduler.py` 里既有的采集调度（涨停池 15:05、龙虎榜 17:00–20:00 窗口轮询等）不受影响，
   本机制只管「agent 的节律事件」，不新建全局盘后任务。
 
 ### 1.7 注意力预算（默认值与执行现状）

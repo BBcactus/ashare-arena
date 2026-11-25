@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：龙虎榜采集改 17:00–20:00 窗口轮询 + 全库「lhb 发布时点」口径纠正（item 228，2026-11-25）
+
+- 为什么做：11-24 的 `lhb_record` 是 **19:22** 才落库的；11-25 18:10 agent 3 醒来复盘，`lhb_seats_get(2026-11-25)` 返回 `fact: null`，白醒一轮。根因不是「采集坏了」，是**定死一个时点当发布时刻**：东财盘后陆续发布，16:10 那一次经常拿到空列表，而空列表又不算失败（`skipped="empty"` 可重试），于是 `_done["lhb"]` 永远不置位、当天也不会再试——数据只能靠人手动补。
+- 采集方案（两条路里选了「给 `Job` 加窗口语义」）：**一个任务名 `lhb`，不注册 37 个时点**——`task_run` 会被同一天 37 行「空结果」刷满，执行历史反而看不出哪天真缺数据。`Job` 新增 `every`（轮询间隔秒）/ `until`（窗口收尾时点）两个字段，`DataScheduler._window_due()` 负责判定：非窗口任务恒 True；窗口任务过了 `every` 才再来一次；到 `until` 那一次是**收尾尝试**，跑完记进 `_window_closed`，当天不再触发。`lhb` 注册为 `Job("lhb", time(17, 0), _lhb, every=300.0, until=time(20, 0))`。
+- 幂等 / 可见性：`SyncLhb.execute(skip_if_landed=True)` 先查 `SyncRepository.lhb_landed(trade_date)`（`select lhb_record ... limit 1`，**不加表**），当天已落库直接返回 `{trade_date, landed:true}`、不再爬东财——本调度器补过、手动 CLI 补过、历史回补过的日期都算。空列表 → `fact=None` + gap「尚未发布」+ `skipped="empty"`，**不记 error**（`RETRYABLE_SKIPS` 不放行 `_done`）；网络/解析异常照旧抛成 error。手动 `sync_marketdata --what lhb` 不带开关，重跑仍先删后插，能刷新上游订正。
+- 口径纠正（全库统一成「盘后当晚陆续发布，通常 19:20 后才稳定；20:00 仍没有才算缺失」）：`data_health.LHB_PUBLISH_AFTER` **18:00 → 20:00**（数据健康页因此 19:30 是 `waiting`、20:01 才转 `stale`）；`datasource` 注册表 lhb 端点 `at`/`at_min` 18:00/16:00 → **17:00**；`shared/events` 的事件标签、`get_snapshot` / `db_snapshot` / `mcp_server` / `datasource_probe` / `template` / `models` 的文案与 `docs/` 13 篇（collection-schedule、time-semantics、glossary、event-catalog、api-reference、standards/api-contract、backtest-engine、testing、data-source-port、data-source-adapter、admin-console、agent-wake-flow、mcp-tools）+ 前端 `event-catalog.ts` 同一行。**历史留档（`changelog` 旧条目、`data-audit-2026-11-23`、`retro-2026-11-23`）不改**，它们记录的是当时的认知。
+- 一个明确的边界：`DRAGON_TIGER_READY` 仍是 `16:00`（「最早可能落库」下界），所以 16:00–19:20 之间读接口走 DB-first 拿到的是空表 → `gap`。这**不损失数据**（上游那时也没有当日榜），只是缺口说明比之前早 50 分钟出现。
+- 验证原文（本 worktree，`set -a; . D:/projects/ashare-arena/backend/.env; set +a` 后跑）：`pytest -q` → `3069 passed, 1 skipped, 16 warnings in 59.59s`；`ruff check app tests scripts` → `Found 6 errors`（全部在 `scripts/`，与本片无关的既有项：`bootstrap_history.py` LOG015、`cleanup_dirty_data.py` RUF015、`reconcile_capital_pool.py` F401/RUF100/S110、`smoke_account_management.py` BLE001）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`alembic heads` → `20261234_prompt01 (head)` 单头。
+- 新增测试：`backend/tests/test_scheduler.py` 4 条（`lhb` Job 配置是 17:00/300s/20:00；窗口内按间隔重试、20:00 收尾后当天不再触发；当天落库后后续时点跳过；非交易日整条链不跑）+ `backend/tests/test_lhb_sync_window.py` 3 条（已落库跳过上游；空列表是「尚未发布」不是失败；手动重跑仍先删后插）+ `test_admin_data_health.py` 的发布时点断言 17:59/18:01/18:00 → 19:30/20:01/20:00。断言里不再出现「16:10」。
+- 未做 / 风险：①窗口只覆盖 17:00–20:00，20:00 之后东财才发布的日子仍要人工补（数据健康页会亮 `stale`）；②`collection.lhb.at` 若在后台被改成早于 17:00 的值，`validate_at` 的下界已抬到 17:00，但**已存的旧值不会被回写**，需要时手动改成 17:00；③不加迁移、不碰撮合/交易/前端逻辑（只同步了事件目录一行文案）。
+
 ### ✅ 已落地：规则唤醒不再复述——prompt 收尾写「增量原则」+ 整份 100k 预算兜底（item 219，2026-11-25）
 
 - 为什么做：真库 `run_prompt` 快照（agent 3）显示 `## 四、上次你留了什么` 段 run 1130 = 2450 字 / run 1131 = 2891 字，占整份 4544 / 4975 字的一半以上；agent 每轮把 memory 里已有的判断、持仓、盯的标的再写进聊天消息（`noop` 的 run 1062 仍发 456 字持仓/委托表格复述）。相邻两条 agent 消息文本相似度只有 0.01–0.09，**不是近重复**，平台侧按相似度吞消息已否决——重复是 agent 每轮重抄常驻状态，只能在 prompt 收尾约束。

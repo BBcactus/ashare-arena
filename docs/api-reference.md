@@ -231,7 +231,7 @@ code_anchor: [backend/app]
 | GET | `/market/limit-down-pool?date=&page=&page_size=` | 跌停池（含连续跌停天数）。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日跌停总家数；`page_size` 默认 200（=上限），`truncated` 标记本页是否被裁剪，`page_size>200` 报 422 |
 | GET | `/market/sprint-pool?page=&page_size=` | 强势股池（涨幅 ≥7%，**不可回查历史**；上游单日最多 300）。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日强势股总数（2026-11-23 实测 56），`page_size` 默认 200（=上限），一页装得下时 `complete=true`/`truncated=false` |
 | GET | `/market/zt-reasons?date=` | 涨停原因（同花顺涨停揭秘，reason 整串 + tags 拆分 + 首封/几天几板） |
-| GET | `/market/dragon-tiger?date=&page=&page_size=` | 龙虎榜榜单（16:00 后才算定格：先读本地 `lhb_record` + `lhb_seat`，库内没有该日数据再回落东财 datacenter）。分页信封：`fact.rows`（前端读）与 `fact.items`（agent 读）同为当页，`fact.count`/`pagination.total` 是当日上榜总家数，默认 `page_size=200`（MCP 无分页参数，一次取全）。同一只票多个上榜原因按 code 去重保留 \|净买入\| 最大的一条；`buy_inst`/`sell_inst` 是该条榜单**买/卖五席中机构专用（`seat_type=inst`）的席位名称**（按名去重、保持名次顺序），空数组表示该侧五席没有机构专用席位（游资/营业部不算），不是席位没采集——完整五席看 `/market/dragon-tiger/detail`；实时源（16:00 前）列表接口不带席位，此时两字段为空数组，`fact.gap_fields` 会说明 |
+| GET | `/market/dragon-tiger?date=&page=&page_size=` | 龙虎榜榜单（盘后落库后才算定格：先读本地 `lhb_record` + `lhb_seat`，库内没有该日数据再回落东财 datacenter）。分页信封：`fact.rows`（前端读）与 `fact.items`（agent 读）同为当页，`fact.count`/`pagination.total` 是当日上榜总家数，默认 `page_size=200`（MCP 无分页参数，一次取全）。同一只票多个上榜原因按 code 去重保留 \|净买入\| 最大的一条；`buy_inst`/`sell_inst` 是该条榜单**买/卖五席中机构专用（`seat_type=inst`）的席位名称**（按名去重、保持名次顺序），空数组表示该侧五席没有机构专用席位（游资/营业部不算），不是席位没采集——完整五席看 `/market/dragon-tiger/detail`；实时源（当日尚未落库）列表接口不带席位，此时两字段为空数组，`fact.gap_fields` 会说明 |
 | GET | `/market/dragon-tiger/detail?date=` | 龙虎榜买入/卖出各五席位 + 机构/北向分类 |
 | GET | `/market/lhb/detail?date=` | 同上（龙虎榜页别名），每条记录带派生列：机构/北向/游资/普通净额、净占比、买一卖一（含游资别名）、`trade_id`/`is_primary` |
 | GET | `/market/lhb/dates?limit=&page=&page_size=` | 日期条：最近 N 个榜单日的净买额/机构净额/上榜家数/资金状态。**全量小表**：`limit`（旧前端）= 首页页大小，翻页用 `page`/`page_size`；`fact.count`/`pagination.total` 是全部榜单日数（2026-11-24 实测 1239），默认页大小 200，因此默认请求 `truncated=true`，要看全按 `total_pages` 翻页 |
@@ -261,7 +261,7 @@ code_anchor: [backend/app]
 
 > 日期参数统一用 `?date=YYYY-MM-DD`（内部别名 `date`，写 `trade_date` 会被忽略）。
 >
-> 盘后读库：15:05 后三池、16:00 后龙虎榜、15:30 后板块与日线行情/K 线自动从本地 PG 读取（`source="db"`），库里没有才回退上游；盘中仍走实时源。日线行情在当日日线入库前会回退实时源。
+> 盘后读库：15:05 后三池、15:30 后板块与日线行情/K 线、龙虎榜盘后轮询落库后自动从本地 PG 读取（`source="db"`），库里没有才回退上游；盘中仍走实时源。日线行情在当日日线入库前会回退实时源。
 
 ### 龙头候选池（analysis，只读）
 
@@ -491,7 +491,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/admin/data-health` | 整份体检报告。`data` = `{as_of, latest_trade_date, summary:{ok,warn,fail}, tables[], orphans{}, anomalies[]}`。每张表带 `repair`（`{kind,what,supports_date,description}` 或 `null`）与 `unrepairable_reason`（互斥且必有一个非空），另带 `publish_after`（`HH:MM` 或 `null`：该表当日数据的上游发布时点，目前只有龙虎榜是 `18:00`）。`status=waiting` 表示「今天还没到发布时点」，**不计入 anomalies**。每条 anomaly 带 `repair:{mode:auto\|manual\|none, action, reason}`、`table`（表级异常）与 `subject:{type,id}`（行级异常，如 `capital_account`）。 |
+| GET | `/admin/data-health` | 整份体检报告。`data` = `{as_of, latest_trade_date, summary:{ok,warn,fail}, tables[], orphans{}, anomalies[]}`。每张表带 `repair`（`{kind,what,supports_date,description}` 或 `null`）与 `unrepairable_reason`（互斥且必有一个非空），另带 `publish_after`（`HH:MM` 或 `null`：该表当日数据的上游发布时点，目前只有龙虎榜是 `20:00`）。`status=waiting` 表示「今天还没到发布时点」，**不计入 anomalies**。每条 anomaly 带 `repair:{mode:auto\|manual\|none, action, reason}`、`table`（表级异常）与 `subject:{type,id}`（行级异常，如 `capital_account`）。 |
 | GET | `/admin/data-health/tables` | 只要表数组（字段同上，无 summary / anomalies）。 |
 | POST | `/admin/data-health/repair` | 补采 / 重算指定表。body `{tables:[...], mode:"dry_run"\|"apply"}`（缺省 `dry_run`），响应 `data={outcomes:[{table,kind,ok,detail,missing_dates[]}], mode}`；`tables` 为空或含未知表名 422。 |
 | POST | `/admin/data-health/repair-all` | 一键修复：服务端重新体检，只跑 `repair.mode=auto` 的表；其余进 `skipped`。body `{mode}`，响应 `data={outcomes[], skipped:[{anomaly,severity,repair:{mode,reason},reason,table}], mode}`。没有可自动修的表时不触发采集。 |
