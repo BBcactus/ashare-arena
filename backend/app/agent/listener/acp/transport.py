@@ -27,6 +27,13 @@ from typing import Any
 from app.agent.listener import __version__
 from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
 from app.agent.listener.banner import CliBannerFilter
+from app.agent.listener.prompt import (
+    SYSTEM_CHANNEL_ACP_NEW,
+    SYSTEM_CHANNEL_INLINE,
+    SYSTEM_CHANNEL_REUSED,
+    PromptSystemUnavailable,
+    system_prompt_channel,
+)
 from app.agent.listener.runner import (
     CANCEL_POLL_SECONDS,
     CHAT_DISALLOWED_TOOLS,
@@ -59,6 +66,53 @@ MAX_SOURCE_ID_CHARS = 200
 TextSink = Callable[[str], Awaitable[None]]
 JsonSink = Callable[[dict[str, Any]], Awaitable[None]]
 UsageSink = Callable[[TokenUsage], Awaitable[None]]
+
+
+def supports_system_prompt_append(capabilities: object) -> bool:
+    """adapter 是否声明支持把静态段追加进 system 提示词（item 227）。
+
+    `claude-agent-acp` / `codex-acp` 在 `initialize` 里广播
+    `agentCapabilities.sessionCapabilities.systemPrompt`，形状是「模式名 → 描述」的
+    对象（实际抓包是 `{"mode": {"override": {}}}`）。只要这个容器是**非空对象**，
+    就说明 adapter 认 `systemPrompt` 参数，可以按 `mode: "append"` 发；显式写成
+    `"mode": "append"` 或 `["append"]` 的版本也认。
+
+    **认不出的形状一律当不支持**：探测失败的结果只能是「本轮 inline」，绝不能让一个
+    可选的通道把整轮对话弄失败。真发出去被拒也有兜底（见 `run_acp_streaming` 里
+    「pop 掉 systemPrompt 重试一次」）。
+    """
+    if not isinstance(capabilities, Mapping):
+        return False
+    session_capabilities = capabilities.get("sessionCapabilities")
+    if not isinstance(session_capabilities, Mapping):
+        return False
+    system_prompt = session_capabilities.get("systemPrompt")
+    if not isinstance(system_prompt, Mapping):
+        return False
+    mode = system_prompt.get("mode")
+    if isinstance(mode, str):
+        return mode == "append"
+    if isinstance(mode, Mapping):
+        return bool(mode)
+    if isinstance(mode, (list, tuple, set, frozenset)):
+        return "append" in mode
+    return False
+
+
+def system_prompt_params(static_text: str) -> dict[str, Any]:
+    """`session/new` 的 `systemPrompt` 参数（ACP v1 append 模式）。
+
+    **只在新建会话时带一次**：会话里已经有的 system 段不在 `session/load` /
+    `session/prompt` 里重复发——重复发会改写前缀，把服务端的 prefix cache 打断。
+    system 段换了靠 `static_hash` 换新会话（`acp/session_reuse.py`）。
+
+    `content` 不能为空——空列表会被 adapter 判 `invalidParams`，所以调用方只在
+    static 非空时才带这个字段。
+    """
+    return {
+        "mode": "append",
+        "content": [{"type": "text", "text": static_text}],
+    }
 
 
 class AcpProtocolError(RuntimeError):
@@ -689,6 +743,11 @@ async def run_acp_streaming(
     session_id: str = "",
     resume_session_id: str = "",
     resume_prompt: str = "",
+    system_prompt: str = "",
+    prompt_dynamic: str = "",
+    resume_prompt_dynamic: str = "",
+    system_mode: str = "auto",
+    on_system_prompt: TextSink | None = None,
     mcp_servers: Sequence[Mapping[str, Any]] = (),
     env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_RUN_TIMEOUT_SECONDS,
@@ -984,6 +1043,8 @@ async def run_acp_streaming(
         if protocol_version not in (None, ACP_PROTOCOL_VERSION):
             logger.warning("ACP adapter 协商到协议版本 %s（本端只实现 v1）", protocol_version)
         capabilities = init.get("agentCapabilities")
+        # item 227：adapter 是否支持把静态段追加进 system 提示词。探测失败只降级 inline。
+        system_capable = supports_system_prompt_append(capabilities)
         mcp_caps = (
             capabilities.get("mcpCapabilities") if isinstance(capabilities, Mapping) else None
         )
@@ -1003,6 +1064,8 @@ async def run_acp_streaming(
                 await on_progress(message)
 
         acp_session_id = ""
+        # item 227：本轮 static 段实际走的通道（inline / acp_session_new / reused）。
+        system_channel = SYSTEM_CHANNEL_INLINE
         # 跨轮复用：先 `session/load` 接上一轮的 adapter 会话（协议见 ACP v1
         # session-setup#loading-sessions，参数 {cwd, mcpServers, sessionId}）。
         # 复用只是省一次上下文重灌，失败必须降级而不是让本轮失败。
@@ -1020,20 +1083,22 @@ async def run_acp_streaming(
                     await on_progress("adapter 不支持会话复用，已新开本轮会话")
             else:
                 status["suppress_updates"] = True
+                # 复用路径**不带 systemPrompt**：会话里上一轮 `session/new` 已经注入过，
+                # 再发一遍会改写前缀，把服务端的 prefix cache 整段打断（item 227 追加）。
+                # system 段变了不会走到这里——daemon 用 static_hash 直接换新会话。
+                load_params: dict[str, Any] = {
+                    "sessionId": resume_session_id,
+                    "cwd": str(cwd),
+                    "mcpServers": servers,
+                }
                 try:
                     await asyncio.wait_for(
-                        request(
-                            "session/load",
-                            {
-                                "sessionId": resume_session_id,
-                                "cwd": str(cwd),
-                                "mcpServers": servers,
-                            },
-                        ),
+                        request("session/load", load_params),
                         timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
                     )
                     acp_session_id = resume_session_id
                     status["session_reused"] = True
+                    system_channel = SYSTEM_CHANNEL_REUSED
                     logger.info(
                         "ACP 会话复用成功：cli=%s adapter_session=%s origin_session=%s",
                         cli,
@@ -1057,24 +1122,57 @@ async def run_acp_streaming(
                     OSError,
                     ValueError,
                 ) as exc:
-                    reason = redact_secrets(str(exc)) or exc.__class__.__name__
                     logger.warning(
                         "ACP 会话复用失败（session=%s）：%s；本轮新开会话",
                         resume_session_id,
-                        reason,
+                        redact_secrets(str(exc)) or exc.__class__.__name__,
                     )
                     if on_progress is not None:
                         await on_progress("上一轮会话不可用，已新开本轮会话")
         if not acp_session_id:
-            new_session = await asyncio.wait_for(
-                request("session/new", {"cwd": str(cwd), "mcpServers": servers}),
-                timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
-            )
+            new_params: dict[str, Any] = {"cwd": str(cwd), "mcpServers": servers}
+            try:
+                new_channel = system_prompt_channel(
+                    mode=system_mode,
+                    capable=system_capable,
+                    static_text=system_prompt,
+                    channel_when_capable=SYSTEM_CHANNEL_ACP_NEW,
+                )
+            except PromptSystemUnavailable as exc:
+                raise AcpProtocolError(str(exc)) from exc
+            if new_channel != SYSTEM_CHANNEL_INLINE:
+                new_params["systemPrompt"] = system_prompt_params(system_prompt)
+            try:
+                new_session = await asyncio.wait_for(
+                    request("session/new", new_params),
+                    timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                )
+            except (
+                _AcpRpcError,
+                AcpProtocolError,
+                AcpAdapterExited,
+                OSError,
+                ValueError,
+            ) as exc:
+                if "systemPrompt" not in new_params:
+                    raise
+                # 宁可这一轮没有 system 段，也不能让它把会话建不起来
+                logger.warning(
+                    "session/new 拒收 systemPrompt（%s），本轮改 inline",
+                    redact_secrets(str(exc)) or exc.__class__.__name__,
+                )
+                new_params.pop("systemPrompt")
+                new_channel = SYSTEM_CHANNEL_INLINE
+                new_session = await asyncio.wait_for(
+                    request("session/new", new_params),
+                    timeout=min(timeout, HANDSHAKE_TIMEOUT_SECONDS),
+                )
             acp_session_id = str(
                 new_session.get("sessionId") or new_session.get("session_id") or ""
             )
             if not acp_session_id:
                 raise AcpProtocolError("session/new 没有返回 sessionId")
+            system_channel = new_channel
         status["session_id"] = acp_session_id
         logger.info(
             "ACP 会话%s：cli=%s session=%s adapter_session=%s mcp=%d origin_session=%s",
@@ -1087,19 +1185,24 @@ async def run_acp_streaming(
         )
         # 回放窗口到此为止：历史已经在上面丢弃，之后 adapter 发的才是本轮新内容
         status["suppress_updates"] = False
+        # item 227：通道已定（static 上 system / 动态段留用户消息），先回调给审计侧
+        if on_system_prompt is not None:
+            await on_system_prompt(system_channel)
+        used_resume = bool(status["session_reused"] and resume_prompt)
+        prompt_text = resume_prompt if used_resume else prompt
+        if system_channel != SYSTEM_CHANNEL_INLINE:
+            # 静态段已经在会话的 system 里（本轮新注入，或上一轮遗留），用户消息只发动态段；
+            # 动态段为空时退回全量——宁可重复，不可丢内容。
+            dynamic_text = (
+                resume_prompt_dynamic if used_resume else prompt_dynamic
+            )
+            prompt_text = dynamic_text or prompt_text
         prompt_future = asyncio.ensure_future(
             request(
                 "session/prompt",
                 {
                     "sessionId": acp_session_id,
-                    "prompt": [
-                        {
-                            "type": "text",
-                            "text": resume_prompt
-                            if status["session_reused"] and resume_prompt
-                            else prompt,
-                        }
-                    ],
+                    "prompt": [{"type": "text", "text": prompt_text}],
                 },
             )
         )

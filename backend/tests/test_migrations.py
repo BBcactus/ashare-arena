@@ -109,7 +109,7 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261234_prompt01"], heads
+    assert heads == ["20261235_sysprompt01"], heads
 
 
 def test_channel_skill_version_sits_on_agent_task() -> None:

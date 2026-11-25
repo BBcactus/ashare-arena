@@ -47,6 +47,9 @@ PROMPT_REPORT_FIELDS = {
     "sections",
     "session",
     "reported_at",
+    # item 227：静态段通道（可空，老 listener 不传）
+    "system_channel",
+    "system_chars",
 }
 SELF_TRIGGER_FIELDS = {"subject_type", "subject_id", "payload", "reason"}
 
@@ -144,6 +147,9 @@ def _listener_report_body(variant: str = "full") -> dict:
         "used": variant == "resume",
         "content": content,
         "sections": section_spans(sections, content),
+        # 新 listener 一定带这两个（item 227）；老 listener 不带也要能过，见下条用例
+        "system_channel": "acp_session_new",
+        "system_chars": 10,
     }
 
 
@@ -166,6 +172,46 @@ def test_listener_report_body_is_accepted_and_persists(monkeypatch: pytest.Monke
     assert snapshot.session_id == "wake:1234"
     assert snapshot.variant == "full"
     assert snapshot.trigger_event_id == 98765
+    assert snapshot.system_channel == "acp_session_new"
+    assert snapshot.system_chars == 10
+
+
+def test_old_listener_body_without_channel_still_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """老 listener（升级前）不带 `system_channel` / `system_chars`：200 且落 NULL。
+
+    两个字段是**可空**的：发布顺序不归我们控制，加字段不能让老客户端 422。
+    落 NULL 而不是默认 `inline`——历史行的真值我们并不知道。
+    """
+    store = _FakePromptStore()
+    session = _FakeSession()
+    monkeypatch.setattr(agent_routes, "SqlPromptStore", lambda _session: store)
+    body = _listener_report_body("full")
+    body.pop("system_channel")
+    body.pop("system_chars")
+
+    with _client(monkeypatch, session) as client:
+        response = client.post(PROMPTS_URL, json=body)
+
+    assert response.status_code == 200, response.text
+    snapshot = store.rows[0]
+    assert snapshot.system_channel is None
+    assert snapshot.system_chars is None
+
+
+def test_unknown_channel_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """通道是闭集：拼错的通道名 422，别让 `inlne` 这种脏值悄悄进审计表。"""
+    store = _FakePromptStore()
+    session = _FakeSession()
+    monkeypatch.setattr(agent_routes, "SqlPromptStore", lambda _session: store)
+    body = {**_listener_report_body("full"), "system_channel": "inlne"}
+
+    with _client(monkeypatch, session) as client:
+        response = client.post(PROMPTS_URL, json=body)
+
+    assert response.status_code == 422
+    assert store.rows == []
 
 
 def test_self_trigger_accepts_documented_body(monkeypatch: pytest.MonkeyPatch) -> None:

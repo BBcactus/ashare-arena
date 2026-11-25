@@ -206,6 +206,12 @@ class PromptReportBody(BaseModel):
     sections: list[dict] | None = None
     session: dict | None = None
     reported_at: datetime | None = None
+    #: 静态段实际走的通道（item 227）。**可空**：老 listener 不传就是 NULL，不能
+    #: 因为加字段让升级前的老客户端 422（上线的先后顺序不归我们控制）。
+    system_channel: Literal[
+        "acp_session_new", "cli_flag", "inline", "reused"
+    ] | None = None
+    system_chars: int | None = Field(None, ge=0)
 
 
 class ChatAttachmentBody(BaseModel):

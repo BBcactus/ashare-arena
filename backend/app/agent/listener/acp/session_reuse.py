@@ -48,6 +48,8 @@ logger = logging.getLogger(__name__)
 
 #: 落库键前缀：`acp:<cli>`，与 CLI 索引用同一个 JSONB 字段但互不覆盖
 SESSION_KEY_PREFIX = "acp:"
+#: CLI 会话的 static 段指纹键前缀：`sh:<cli>`（裸键只放纯会话号）
+SESSION_STATIC_KEY_PREFIX = "sh:"
 #: 空闲窗口（分钟）：0 = 不设窗口，会话一直复用（对齐 CLI 的长期续用）
 DEFAULT_REUSE_MINUTES = 0
 #: 可选的空闲窗口；只有显式配 >0 才生效
@@ -73,6 +75,17 @@ HANDOFF_MESSAGE_CHARS = 500
 def session_key(cli: str) -> str:
     """`agent_conversation.cli_sessions` 里 ACP 记录的键。"""
     return f"{SESSION_KEY_PREFIX}{cli}"
+
+
+def cli_static_key(cli: str) -> str:
+    """CLI 会话的 static 段指纹键（与裸 `<cli>` 键并列，不覆盖会话号）。
+
+    CLI 的裸键存的是**纯会话号**（服务端接口/前端按字符串直接展示），塞不下元数据，
+    所以指纹单独一个键。CLI 每轮都是新进程、`--append-system-prompt` 每轮都带，
+    之所以也跟着换会话：保持「system 段变了就换会话」这一条对所有客户端一致，
+    不让两种传输在同一个 agent 上留下两套会话语义。
+    """
+    return f"{SESSION_STATIC_KEY_PREFIX}{cli}"
 
 
 def workdir_key(workdir: str | Path) -> str:
@@ -104,6 +117,11 @@ class SessionRecord:
     rotate_requested_at: float = 0.0
     #: 轮换原因（agent 自己写的短句，最多保留 24 字符，避免撑爆 200 字符上限）
     rotate_reason: str = ""
+    #: 写入这条会话时的 static 段指纹（`prompt.static_fingerprint`，12 位）。
+    #: 唤醒时与当前指纹比对：变了就**不 resume**，新开会话重新注入 system 段——
+    #: system 提示词只在会话新建时注入一次，改了必须换会话才能生效（且保住前缀缓存）。
+    #: 老记录没有这个字段 → 空串 → 按「不一致」处理，换一次会话。
+    static_hash: str = ""
 
 
 def encode_record(record: SessionRecord) -> str:
@@ -119,6 +137,7 @@ def encode_record(record: SessionRecord) -> str:
             "c": record.total_tokens,
             "ra": round(record.rotate_requested_at, 3),
             "rr": record.rotate_reason[:ROTATE_REASON_MAX],
+            "sh": record.static_hash,
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -153,6 +172,7 @@ def decode_record(raw: object) -> SessionRecord | None:
     total_tokens = data.get("c", 0)
     rotate_requested_at = data.get("ra", 0)
     rotate_reason = data.get("rr", "")
+    static_hash = data.get("sh", "")
     # 老记录（没有这些键）按 0/空读；写了但类型不对就是脏数据
     if isinstance(turns, bool) or not isinstance(turns, int) or turns < 0:
         return None
@@ -176,6 +196,8 @@ def decode_record(raw: object) -> SessionRecord | None:
         return None
     if not isinstance(rotate_reason, str):
         return None
+    if not isinstance(static_hash, str):
+        return None
     return SessionRecord(
         session_id=session_id.strip(),
         workdir=workdir,
@@ -186,6 +208,7 @@ def decode_record(raw: object) -> SessionRecord | None:
         total_tokens=total_tokens,
         rotate_requested_at=float(rotate_requested_at),
         rotate_reason=rotate_reason,
+        static_hash=static_hash,
     )
 
 
@@ -216,11 +239,16 @@ def reuse_verdict(
     now: float,
     minutes: int,
     enabled: bool = True,
+    static_hash: str | None = None,
 ) -> str:
     """返回空串 = 可以复用；否则是**给人看的不复用原因**（进日志/进度）。
 
     判断顺序按「先排除不可能复用的」排，原因要具体到能排查（开关关了 vs 工作目录变了
-    vs 上轮没正常结束 vs 显式窗口过期）。`minutes<=0` = 不设窗口：不做过期判断。
+    vs system 段换了 vs 上轮没正常结束 vs 显式窗口过期）。`minutes<=0` = 不设窗口。
+
+    `static_hash` 传了才校验 system 段指纹：静态段只在 `session/new` 注入一次，
+    指纹变了必须换新会话才能生效（`docs/agent-listener.md` §18.1）。老记录没有指纹，
+    按不一致处理——宁可换一次会话，也不要让旧会话带着过期契约继续跑。
     """
     if not enabled:
         return f"{REUSE_ENABLED_ENV}=0（会话复用已关闭）"
@@ -228,6 +256,9 @@ def reuse_verdict(
         return "没有上一轮会话记录"
     if record.workdir != workdir:
         return "工作目录已变"
+    if static_hash is not None and record.static_hash != static_hash:
+        old = record.static_hash or "无"
+        return f"system 段变更（{old}→{static_hash}）"
     if record.stop_reason not in REUSABLE_STOP_REASONS:
         return f"上轮结束状态为 {record.stop_reason or '未知'}"
     age = now - record.ended_at

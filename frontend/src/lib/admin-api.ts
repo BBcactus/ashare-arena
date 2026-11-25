@@ -2179,6 +2179,16 @@ export function archiveOrphanAccount(accountId: number, dryRun = true) {
 
 export type AdminPromptVariant = "full" | "resume";
 
+/**
+ * 静态段（你是谁 / 工具 / 收尾）走的通道（item 227）。
+ * `inline` = 静态段还在用户消息里（老行为）；其余三条 = 进了 system 提示词。
+ */
+export type AdminPromptSystemChannel =
+  | "inline"
+  | "acp_session_new"
+  | "reused"
+  | "cli_flag";
+
 /** 正文里的一段（`docs/prompt-management.md` §5 / §9.3）。区间是半开 `[start, end)`。 */
 export interface AdminPromptSection {
   key: string;
@@ -2251,6 +2261,13 @@ export interface AdminPromptRun {
   section_count: number;
   /** 有没有分段：false 时详情页显示「无分段」，正文按段落切块。 */
   has_sections: boolean;
+  /**
+   * 静态段（你是谁 / 工具 / 收尾）走的通道（item 227）。
+   * `null` = 老 listener 没上报这个字段，**不等于 inline**——别把「没记录」显示成「退回用户消息」。
+   */
+  system_channel: AdminPromptSystemChannel | null;
+  /** 进 system 段的字数；`null` = 未上报。 */
+  system_chars: number | null;
   session: AdminPromptSession;
   reported_at: string | null;
   ingested_at: string | null;

@@ -63,8 +63,46 @@ export function promptVariantBadge(
     : { label: "全量", tone: "full" };
 }
 
-/** 千分位。不用 `toLocaleString`（lint-time-usage 禁），也避免不同环境分组符不一致。 */
-export function formatChars(value: number | null | undefined): string {
+export type PromptSystemChannelTone = "inline" | "system";
+
+export interface PromptSystemChannelBadge {
+  label: string;
+  tone: PromptSystemChannelTone;
+  /** 悬浮说明：这一轮的静态段（你是谁 / 工具 / 收尾）到底进了哪个通道。 */
+  hint: string;
+}
+
+const SYSTEM_CHANNEL_LABEL: Record<string, { label: string; hint: string }> = {
+  inline: { label: "inline", hint: "静态段仍在用户消息里（等价旧行为）" },
+  cli_flag: { label: "CLI flag", hint: "--append-system-prompt" },
+  acp_session_new: { label: "ACP 新建", hint: "session/new 带 systemPrompt" },
+  reused: { label: "沿用", hint: "会话里已有 system 段，本轮未注入" },
+};
+
+/**
+ * 通道徽章（item 227）。`null` = 老 listener 没上报，**不要**画成 `inline`：
+ * 「没记录」和「退回用户消息」是两件事，画错会让人以为分层没生效。
+ */
+export function promptSystemChannelBadge(
+  row: Pick<AdminPromptRun, "system_channel" | "system_chars">
+): PromptSystemChannelBadge | null {
+  const channel = row.system_channel;
+  if (channel == null) return null;
+  const known = SYSTEM_CHANNEL_LABEL[channel] ?? { label: String(channel), hint: "" };
+  const size =
+    channel === "inline" || channel === "reused"
+      ? ""
+      : row.system_chars != null
+        ? ` · ${formatChars(row.system_chars)} 字`
+        : "";
+  return {
+    label: known.label,
+    tone: channel === "inline" ? "inline" : "system",
+    hint: `${known.hint}${size}`,
+  };
+}
+
+/** 千分位。不用 `toLocaleString`（lint-time-usage 禁），也避免不同环境分组符不一致。 */export function formatChars(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "—";
   return String(Math.trunc(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }

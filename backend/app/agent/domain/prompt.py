@@ -18,6 +18,14 @@ MAX_CONTENT_CHARS = 65_536
 #: 合法变体。attempt 是同一轮的重试序号（0 = 首轮）。
 VARIANTS = frozenset({"full", "resume"})
 
+#: 静态段实际走的通道（item 227）。与 listener 侧
+#: `app/agent/listener/prompt.py` 的 `SYSTEM_CHANNEL_*` 常量逐字对应——两边是
+#: 跨进程协议，不 import 同一份常量，改名字必须同时改。
+#: `inline` = 静态段还在用户消息里（老行为）；其余三条 = 进了 system 提示词。
+SYSTEM_CHANNELS = frozenset(
+    {"acp_session_new", "cli_flag", "inline", "reused"}
+)
+
 #: 密钥擦洗：键值对整体替换成 `***`，避免把 apikey 写进 90 天的审计库。
 #: 只擦已知形态（项目 env / sk- / 中转站 header），不做「看起来像密钥」的模糊匹配。
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -79,6 +87,10 @@ class PromptSnapshot:
     access: str = "held"
     trigger_event_id: int | None = None
     session: dict[str, Any] = field(default_factory=dict)
+    #: 静态段实际走的通道（item 227）；None = 老 listener 没上报，不等于 inline
+    system_channel: str | None = None
+    #: 进 system 段的字数；None = 未上报
+    system_chars: int | None = None
 
 
 class PromptStorePort(Protocol):

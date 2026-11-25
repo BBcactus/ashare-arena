@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Any
 
 from app.agent.domain.prompt import (
+    SYSTEM_CHANNELS,
     VARIANTS,
     PromptSnapshot,
     PromptStorePort,
@@ -68,6 +69,8 @@ class ReportPrompt:
         sections: list[dict[str, Any]] | None = None,
         session: dict[str, Any] | None = None,
         reported_at: datetime | None = None,
+        system_channel: str | None = None,
+        system_chars: int | None = None,
     ) -> dict[str, Any]:
         session_id = str(session_id or "").strip()
         if not session_id:
@@ -85,6 +88,19 @@ class ReportPrompt:
             raise InvalidArgument("attempt 超出范围", detail={"field": "attempt"})
         if not isinstance(content, str):
             raise InvalidArgument("content 必须是字符串", detail={"field": "content"})
+        # system 通道（item 227）：空/缺省 = 老 listener 没上报，落 NULL 而不是编一个
+        # inline 进去（历史行真值未知）；给了就必须是四条已知通道之一。
+        channel = _text(system_channel, limit=32) or None
+        if channel is not None and channel not in SYSTEM_CHANNELS:
+            raise InvalidArgument(
+                "system_channel 只能是 inline / cli_flag / acp_session_new / reused",
+                detail={"field": "system_channel", "value": channel},
+            )
+        static_chars = _optional_int(system_chars)
+        if static_chars is not None and static_chars < 0:
+            raise InvalidArgument(
+                "system_chars 不能为负", detail={"field": "system_chars"}
+            )
 
         cleaned, digest, chars, truncated, scrub_spans = normalize_content(content)
         spans, sections_ok = validate_sections(
@@ -115,6 +131,8 @@ class ReportPrompt:
             access="full" if access == "full" else "held",
             trigger_event_id=_optional_int(trigger_event_id),
             session=session if isinstance(session, dict) else {},
+            system_channel=channel,
+            system_chars=static_chars,
         )
         row_id, created = await self.store.insert_if_absent(snapshot)
         return {

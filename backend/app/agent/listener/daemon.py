@@ -36,6 +36,7 @@ from app.agent.listener.acp.session_reuse import (
     REUSABLE_STOP_REASONS,
     SessionRecord,
     build_handoff_summary,
+    cli_static_key,
     decode_record,
     encode_record,
     handoff_turns,
@@ -50,13 +51,17 @@ from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.outbox import Outbox, OutboxFlusher
 from app.agent.listener.prompt import (
-    HANDOFF_TITLE,
+    SYSTEM_CHANNEL_INLINE,
+    SYSTEM_CHANNEL_REUSED,
     PromptSection,
     WakeContext,
-    build_prompt_sections,
     build_resume_sections,
+    prompt_system_mode,
     render,
     section_spans,
+    split_prompt,
+    split_sections,
+    static_fingerprint,
 )
 from app.agent.listener.runner import (
     CHAT_RUN_TIMEOUT_SECONDS,
@@ -77,6 +82,7 @@ from app.agent.listener.transport import (
     EVENT_TOOL_CALL,
     EVENT_TOOL_RESULT,
     EVENT_USAGE,
+    SystemPromptSink,
     TurnEvent,
     TurnRequest,
     select_transport,
@@ -851,6 +857,19 @@ class Listener:
         )
         return {**item, "event_payload": merged}
 
+    def _prompt_reporter(self, **fields: Any) -> SystemPromptSink:
+        """把「静态段通道已定」的回调包成 `_report_prompts` 的延迟调用（item 227）。
+
+        写成方法而不是在 `_run_session` 的循环体里闭包：循环变量的闭包绑定容易被
+        重试/降级分支改掉（ruff B023），这里显式快照本轮字段，回调触发时只补
+        `channel`。
+        """
+
+        async def report(channel: str) -> None:
+            await self._report_prompts(**fields, system_channel=channel)
+
+        return report
+
     async def _report_prompts(
         self,
         *,
@@ -866,15 +885,27 @@ class Listener:
         transport: str,
         cli: str,
         session_info: dict[str, Any],
+        system_channel: str = SYSTEM_CHANNEL_INLINE,
     ) -> None:
         """把本轮实际使用的 prompt 上报给平台（best-effort，`docs/prompt-management.md` §6）。
 
         每轮最多两条：full 必报，resume 只有在真拼了（本次会用增量）时才报。重试轮
         `attempt>0` 照报——唯一键含 attempt，不会和首轮打架，事后也能看出「这轮换过 prompt」。
 
+        `system_channel` 是**本轮实际**走通的静态段通道（item 227）：ACP 要等
+        `session/new` / `session/load` 回来才知道，所以上报必须晚于「通道已定」那一刻，
+        不能像以前那样先报后跑。
+
         **任何失败都只记 warning**：审计是旁路，不能因为平台 500 / 断网就不干本轮交易。
         日志里只打 run/variant/错误，绝不打正文（正文含持仓、笔记）。
         """
+        if system_channel in (SYSTEM_CHANNEL_INLINE, SYSTEM_CHANNEL_REUSED):
+            # inline = 静态段还留在用户消息里；reused = 会话里早就有，本轮没注入。
+            # 两种情况本轮都没有「发出去的 system 文本」，字数记 0，避免把上一轮的量
+            # 算到这一轮头上。
+            static_chars = 0
+        else:
+            static_chars = len(split_sections(full_sections).static)
         base = build_prompt_report_base(
             run_id=run_id,
             session_id=session_id,
@@ -897,6 +928,8 @@ class Listener:
                 "used": used,
                 "content": content,
                 "sections": section_spans(sections, content),
+                "system_channel": system_channel,
+                "system_chars": static_chars,
             }
             try:
                 await self.client.report_prompt(payload)
@@ -1002,6 +1035,13 @@ class Listener:
             "ARENA_SESSION": session_id,
             "ARENA_ACCESS": ctx.access,
         }
+        # item 227：static 段指纹先算出来——它不依赖 handoff/轮次，决定「能不能复用上一轮
+        # 会话」。system 提示词只在会话新建时注入一次，指纹变了就换会话，否则旧会话会带着
+        # 过期契约继续跑，前缀缓存也命中不了。
+        static_text = split_prompt(
+            ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+        ).static
+        static_hash = static_fingerprint(static_text)
         logger.info(
             "唤起 %s：session=%s origin=%s access=%s",
             self.config.cli,
@@ -1147,6 +1187,24 @@ class Listener:
             if preset.resume and active.profile.is_cli
             else ""
         )
+        # item 227：static 段变了就别续用——会话里的 system 提示词是旧的，续上等于让
+        # agent 在两套契约之间跳。换新会话（下次落库时把新指纹一起写回去）。
+        if resume_id:
+            stored_static = await self.client.cli_session(cli_static_key(cli))
+            if stored_static != static_hash:
+                logger.info(
+                    "CLI 会话 system 段变更（%s→%s），本轮新开会话：cli=%s session=%s",
+                    stored_static or "无",
+                    static_hash,
+                    cli,
+                    resume_id,
+                )
+                if writer is not None:
+                    await writer.progress(
+                        f"system 段变更（{stored_static or '无'}→{static_hash}），"
+                        "已换新会话"
+                    )
+                resume_id = ""
         # ACP 的 adapter 会话号只在**内存里**用于续一段（一轮内多段续跑）；落库走
         # `cli_sessions` 的 `acp:<cli>` 键（与 CLI 的裸会话号分开，互不覆盖）。
         acp_session_id = ""
@@ -1188,7 +1246,19 @@ class Listener:
                     now=time.time(),
                     minutes=reuse_minutes(),
                     enabled=enabled,
+                    # static 段变了：旧会话里的 system 提示词已经过期，换新会话重新注入
+                    static_hash=static_hash,
                 )
+                if acp_reuse_reason.startswith("system 段变更"):
+                    logger.info(
+                        "ACP 会话 system 段变更，本轮换新会话：cli=%s session=%s",
+                        cli,
+                        record.session_id if record is not None else "-",
+                    )
+                    if writer is not None:
+                        await writer.progress(
+                            f"{acp_reuse_reason}，已换新会话"
+                        )
                 if not acp_reuse_reason and record is not None:
                     rotate_reason = rotate_verdict(
                         record, threshold=rotate_tokens(), now=time.time()
@@ -1240,18 +1310,19 @@ class Listener:
                 resume_command(preset, resume_id) if not use_acp else None
             )
             command = (resumed_command or preset.command) + extra_args
-            full_sections = build_prompt_sections(
-                ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+            # item 227：静态段（你是谁 / 工具 / 收尾）与动态段（现在什么情况 /
+            # 上次留了什么 / 交接）分开攒。能走 system 通道的客户端就别每轮在用户
+            # 消息里重念一遍固定内容；探测不到能力的客户端仍发整份 full（字节不变）。
+            full_split = split_prompt(
+                ctx,
+                desk=desk,
+                notes=notes,
+                owner_notes=owner_notes,
+                recent=recent,
+                handoff=handoff,
             )
-            full_prompt = render(full_sections)
-            if handoff:
-                # 轮换轮：新会话没有旧上下文，先把交接摘要塞进全量 prompt。
-                # 手动补两个换行而不是 append 后整体 render：改造前就是这个字节形状
-                # （build_prompt 末尾已带两个换行），改了 agent 看到的内容就变了。
-                full_prompt = f"{full_prompt}\n\n{handoff}"
-                full_sections.append(
-                    PromptSection("handoff", HANDOFF_TITLE, "session.handoff", handoff)
-                )
+            full_prompt = full_split.full
+            full_sections = list(full_split.sections)
             # 复用命中时只补增量（上一轮的会话里已经有四段上下文）；load 失败时
             # transport 会退回 full_prompt，所以这里两份都要备着。
             resume_sections = (
@@ -1260,6 +1331,10 @@ class Listener:
                 else []
             )
             resume_prompt = render(resume_sections) if resume_sections else ""
+            # 没有增量（全新会话）时动态段就是全量那份：通道带走的 static 一样
+            resume_split = (
+                split_sections(resume_sections) if resume_sections else full_split
+            )
             prompt = resume_prompt or full_prompt
             prompt_name = "prompt.md" if attempt == 0 else f"prompt.retry{attempt}.md"
             (run_dir / prompt_name).write_text(prompt, encoding="utf-8")
@@ -1269,8 +1344,11 @@ class Listener:
                     full_prompt, encoding="utf-8"
                 )
             # 审计上报：写盘之后、spawn 之前。失败只 warning，绝不影响本轮交易
-            # （`docs/prompt-management.md` §6.3）。
-            await self._report_prompts(
+            # （`docs/prompt-management.md` §6.3）。静态段实际走哪条通道要等
+            # 传输层探测完才知道（CLI 看 preset 能力位、ACP 看 initialize 广播的
+            # sessionCapabilities），所以先快照本轮字段，等回调补 `channel` 再上报
+            # （item 227）。
+            on_system_prompt = self._prompt_reporter(
                 run_id=run_id,
                 session_id=session_id,
                 batch_id=batch_id,
@@ -1319,6 +1397,15 @@ class Listener:
             request = TurnRequest(
                 prompt=prompt,
                 full_prompt=full_prompt,
+                # 静态段与动态段各备一份：传输层支持 system 通道时后者才是用户消息。
+                # `system_prompt` 用会话决策时算好的那份——它的指纹已经写进会话记录，
+                # 两处必须是同一份文本，否则下一轮会误判「system 段变了」。
+                system_prompt=static_text,
+                prompt_dynamic=resume_split.dynamic,
+                full_dynamic=full_split.dynamic,
+                resume_dynamic=resume_split.dynamic,
+                system_mode=prompt_system_mode(),
+                on_system_prompt=on_system_prompt,
                 command=command,
                 cwd=agent_dir,
                 env=env,
@@ -1451,6 +1538,8 @@ class Listener:
         # CLI 会话号：中断的不值得续用（下次还是新的一轮）
         if result.session_id and not result.cancelled and not use_acp:
             await self.client.set_cli_session(cli, result.session_id, batch_id=batch_id)
+            # 记下本轮 system 段指纹：下一轮指纹一致才续用
+            await self.client.set_cli_session(cli_static_key(cli), static_hash)
         if use_acp:
             # ACP 会话号落库（`acp:<cli>` 键），下一轮先试 session/load。只有「正常说完」
             # 的会话才值得续：失败/取消/超时/撞 token 上限留下的都是半截会话，续上只会
@@ -1486,6 +1575,8 @@ class Listener:
                             rotate_reason=(
                                 acp_rotate_reason if result.session_reused else ""
                             ),
+                            # system 段指纹跟着会话走：下一轮拿它判断能不能复用
+                            static_hash=static_hash,
                         )
                     ),
                     batch_id=batch_id,

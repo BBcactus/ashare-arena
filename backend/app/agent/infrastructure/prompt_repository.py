@@ -55,6 +55,8 @@ class SqlPromptStore:
             "truncated": snapshot.truncated,
             "sections": [section.as_dict() for section in snapshot.sections],
             "session": snapshot.session,
+            "system_channel": snapshot.system_channel,
+            "system_chars": snapshot.system_chars,
             "reported_at": snapshot.reported_at,
         }
         statement = (
