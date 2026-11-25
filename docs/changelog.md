@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：listener 进程匹配加路径边界（P2 评审问题，2026-11-26）
+
+- 问题：安装器探活/停止按 workdir 模糊匹配，`agent-3` 会命中 `agent-30`（前缀关系）；agent 3 已退出但心跳在 90s TTL 内时，`wait_online` 采信服务端 stale online，agent 30 的进程又通过存活检查，安装器把 agent 3 记成健康；卸载同样会误杀 agent 30。
+- 修法：PowerShell 新增 `Test-CommandLineHasPath`（`[regex]::Escape` + 前后分隔符断言），`Get-ListenerProcs` 的 Root/Work 两路与 `Stop-Listener` 的 run.cmd 匹配全部改走它；sh 侧抽 `listener_pid_pattern()` 供 `pkill`/`pgrep` 共用，模式末尾加 `([ /"']|$)` 边界。
+- 回归：新增 `test_ps_listener_proc_match_requires_path_boundary`（在 Windows 上真跑发布脚本里的匹配函数，覆盖 agent 3/30 双向）与 `test_sh_listener_pattern_requires_workdir_boundary`（取 sh 模板里的真实函数生成 ERE 再匹配样例命令行）。
+- 验证：`pytest tests/test_listener_distribution.py` 15 passed（无 skip）；三文件 124 passed；ruff All checks passed。
+
 ### ✅ 已落地：listener 运行包按 import 闭包打包（0.7.0 装完即崩 → 0.7.1，2026-11-26）
 
 - 现象（owner 真机）：分发脚本四步全成功、报「已连上 v0.7.0」，listener 随即 `ModuleNotFoundError: No module named 'app.shared.kernel.capabilities'` 反复重启。根因：`bundle.py` 用手写白名单，只打 listener 自身 + `app/shared/kernel/agent_naming.py`；`prompt.py` 的 `from app.shared.kernel.capabilities import ...`、`daemon.py` 懒导入的 `app.agent.application.acp_sessions` 及其 domain 闭包全没进包（原包 35 条目 / 31 个 .py；仓库 `app/shared/kernel/` 16 个文件只进 2 个）。

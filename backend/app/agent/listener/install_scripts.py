@@ -175,13 +175,22 @@ function Find-Python {
     throw "没找到 Python 3.10+。装一个再来：https://www.python.org/downloads/"
 }
 
+function Test-CommandLineHasPath([string]$CommandLine, [string]$Path) {
+    # 路径前后必须是分隔符/引号/行尾：`*$Path*` 会让 agent-3 匹配 agent-30
+    # （前缀关系），把别的 agent 的进程当成自己的——安装时报健康、卸载时误杀。
+    if (-not $CommandLine -or -not $Path) { return $false }
+    $boundary = '(^|[\s"/\\])' + [regex]::Escape($Path) + '($|[\s"/\\])'
+    return [bool]($CommandLine -match $boundary)
+}
+
 function Get-ListenerProcs([string]$Work) {
     # venv 的 python.exe 只是 launcher，真正跑起来的进程命令行里带的是 --workdir <Work>，
-    # 不含安装根目录，所以要两个特征都认；Root/Work 都带 agent id，不会误伤别的实例。
+    # 不含安装根目录，所以要两个特征都认；两边都按路径边界匹配，别被 agent-30 骗到。
     Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.CommandLine -like "*run_listener.py*" -and
-            ($_.CommandLine -like "*$Root*" -or ($Work -and $_.CommandLine -like "*$Work*"))
+            ((Test-CommandLineHasPath $_.CommandLine $Root) -or
+             ($Work -and (Test-CommandLineHasPath $_.CommandLine $Work)))
         }
 }
 
@@ -194,7 +203,7 @@ function Stop-Listener {
     # 先杀守护循环的 cmd.exe（它不在 python 列表里，漏了就一直在旧目录里反复拉起进程），
     # 再杀 python；顺序反了会被循环立刻补一个回来。
     Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like "*$Root*run.cmd*" } |
+        Where-Object { Test-CommandLineHasPath $_.CommandLine $RunScript } |
         ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
     Get-ListenerProcs -Work $WorkDir | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
 }
@@ -599,13 +608,19 @@ write_key_file() {
     chmod 600 "$KEY_FILE" )
 }
 
+listener_pid_pattern() {
+  # --workdir 后面必须是路径边界：`--workdir /.../agent-3` 不能匹配 `.../agent-30`
+  # （前缀误判会让别的 agent 的进程被当成自己的：误报健康、卸载误杀）。
+  printf '%s' "run_listener.py .*--workdir \"?$WORK_DIR([ /\"']|$)"
+}
+
 stop_listener() {
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user stop "$UNIT_NAME" 2>/dev/null || true
     systemctl --user disable "$UNIT_NAME" 2>/dev/null || true
   fi
-  # 只杀本 agent 的进程：按 --workdir 精确匹配，老脚本的 `pkill -f run_listener.py` 会误杀同机别的 agent
-  pkill -f "run_listener.py .*--workdir $WORK_DIR" 2>/dev/null || true
+  # 只杀本 agent 的进程：老脚本的 `pkill -f run_listener.py` 会误杀同机别的 agent
+  pkill -f "$(listener_pid_pattern)" 2>/dev/null || true
   sleep 1
 }
 
@@ -646,7 +661,7 @@ assert_package_imports() {
 
 listener_alive() {
   command -v pgrep >/dev/null 2>&1 || return 0
-  pgrep -f "run_listener.py .*--workdir $WORK_DIR" >/dev/null 2>&1
+  pgrep -f "$(listener_pid_pattern)" >/dev/null 2>&1
 }
 
 write_run_script() {

@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -197,6 +198,95 @@ def test_install_sh_inlines_base_url_and_systemd() -> None:
     assert 'KEY_FILE="$WORK_DIR/api-key"' in script
     assert "--api-key-file" in script
     assert "chmod 600" in script
+
+
+def _sh_function(script: str, name: str) -> str:
+    start = script.index(f"{name}() {{")
+    return script[start:].split("\n}", 1)[0] + "\n}"
+
+
+def _powershell_exe() -> str | None:
+    for exe in ("powershell", "pwsh"):
+        found = shutil.which(exe)
+        if found:
+            return found
+    return None
+
+
+def test_ps_listener_proc_match_requires_path_boundary(tmp_path: Path) -> None:
+    """agent 3 与 agent 30 共存时，谁也不能认领对方的进程（前缀关系误判）。
+
+    0.7.x 的 `-like "*$Root*"` 会让 `...agent-3` 匹配 `...agent-30`：安装器可能把
+    另一个 agent 的进程当成自己的，误报「已连上」，卸载时又误杀。这里真跑一遍
+    发布脚本里的匹配函数，不是断言字符串长得对。
+    """
+    ps = _powershell_exe()
+    if ps is None:
+        pytest.skip("本机没有 PowerShell")
+    script = render_install_ps1("https://arena.example.com")
+    start = script.index("function Test-CommandLineHasPath")
+    func = script[start:].split("\n}", 1)[0] + "\n}"
+
+    root = r"C:\Users\u\.arena\listener\agent-3"
+    work = r"C:\Users\u\.arena-runs\agent-3"
+    other_root = r"C:\Users\u\.arena\listener\agent-30"
+    other_work = r"C:\Users\u\.arena-runs\agent-30"
+    cases = [
+        ("own run.cmd", f'cmd.exe /c "{root}\\run.cmd"', root, "True"),
+        ("other run.cmd", f'cmd.exe /c "{other_root}\\run.cmd"', root, "False"),
+        ("own listener", f'python.exe run_listener.py --workdir "{work}"', work, "True"),
+        ("other listener", f'python.exe run_listener.py --workdir "{other_work}"', work, "False"),
+        # 反向：agent 30 的检查也不能认领 agent 3 的进程
+        ("reverse listener", f'python.exe run_listener.py --workdir "{work}"', other_work, "False"),
+        ("reverse run.cmd", f'cmd.exe /c "{root}\\run.cmd"', other_root, "False"),
+    ]
+    lines = [func, ""]
+    for name, cmdline, path, want in cases:
+        lines.append(
+            f"$got = Test-CommandLineHasPath '{cmdline}' '{path}'; "
+            f"if ($got -ne ${want}) {{ Write-Output 'FAIL: {name}'; exit 1 }}"
+        )
+    lines.append("Write-Output 'ok'; exit 0")
+    runner = tmp_path / "match.ps1"
+    runner.write_text("\n".join(lines), encoding="utf-8")
+    result = subprocess.run(
+        [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ok" in result.stdout
+
+
+def test_sh_listener_pattern_requires_workdir_boundary() -> None:
+    # 同一套边界规则在 sh 侧：pkill/pgrep 的 ERE 里 agent-3 不能匹配 agent-30
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("本机没有 sh")
+    script = render_install_sh("https://arena.example.com")
+    func = _sh_function(script, "listener_pid_pattern")
+    for work, other in (
+        ("/home/u/.arena-runs/agent-3", "/home/u/.arena-runs/agent-30"),
+        ("/home/u/.arena-runs/agent-30", "/home/u/.arena-runs/agent-3"),
+    ):
+        code = f"WORK_DIR='{work}'\n{func}\nlistener_pid_pattern\n"
+        result = subprocess.run(
+            [sh, "-c", code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        pattern = result.stdout
+        assert re.search(pattern, f'python run_listener.py --workdir "{work}"')
+        assert re.search(pattern, f"python run_listener.py --workdir {work}")
+        assert re.search(pattern, f"python run_listener.py --workdir {work} --other 1")
+        assert not re.search(pattern, f'python run_listener.py --workdir "{other}"')
 
 
 def test_install_sh_errors_with_expected_key_path(tmp_path: Path) -> None:
