@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-25
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -132,6 +132,25 @@ cd backend && .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke --to-r
   这一步是唯一能证明新 `downgrade()` 可用的东西。
 - 脚本自身的判定逻辑由 `backend/tests/test_alembic_roundtrip_smoke.py` 守着：用假迁移目录造一个
   「传全名」的坏降级，断言脚本判失败且报出被二次加前缀的真约束名；外加一条对照组证明不是见谁都报红。
+
+### `alembic check`：模型声明 vs 库结构（CI 门禁，item 230 / 2c）
+
+迁移链能跑到 head，不代表**模型声明**和库里的结构一致。`ci.yml` 的「alembic 漂移检查」在
+`alembic upgrade head` 之后、pytest 之前跑 `python -m alembic check`（工作目录 `backend`）：
+有 diff 就非 0 退出，命令直接跑、不 `| tail`、不 `|| true`——红绿看真实退出码。
+
+- 它比的是 ORM 模型（`Base.metadata`）与库：模型漏声明一个索引、列类型/可空性对不上、
+  库里多出模型没有的表，都会红。库不在 head 时先报 `Target database is not up to date`，
+  所以上一步必须先 `alembic upgrade head`。
+- **备份表豁免**：手工建的数据备份表按 `*_bak_*` 命名（表名中缀 `_bak_`，如
+  `margin_north_daily_bak_20261124`），由 `backend/alembic/env.py` 的
+  `include_object=autogenerate_include_object` 连同它的列/索引/约束一起跳过
+  （实现与单测：`backend/app/shared/infra/autogenerate_filters.py` /
+  `backend/tests/test_autogenerate_filters.py`）。**备份表是数据不是 schema**，代码 0 引用；
+  规则只认 `_bak_` 中缀，`backup_orders` 这类正常表照常参与 diff。
+- **备份表留到 owner 决定删时**：写一条显式迁移 `op.drop_table(...)`，并在同一条 PR 里删掉/收窄
+  豁免规则。不要为了让它从 `alembic check` 消失而「补模型声明」，也不要在迁移里删数据。
+- 本地复现：`cd backend && python -m alembic check`（需要 `DATABASE_URL` 指向已 upgrade 到 head 的库）。
 
 ## 七、防跑偏铁律
 
