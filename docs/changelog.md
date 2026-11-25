@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：规则唤醒不再复述——prompt 收尾写「增量原则」+ 整份 100k 预算兜底（item 219，2026-11-25）
+
+- 为什么做：真库 `run_prompt` 快照（agent 3）显示 `## 四、上次你留了什么` 段 run 1130 = 2450 字 / run 1131 = 2891 字，占整份 4544 / 4975 字的一半以上；agent 每轮把 memory 里已有的判断、持仓、盯的标的再写进聊天消息（`noop` 的 run 1062 仍发 456 字持仓/委托表格复述）。相邻两条 agent 消息文本相似度只有 0.01–0.09，**不是近重复**，平台侧按相似度吞消息已否决——重复是 agent 每轮重抄常驻状态，只能在 prompt 收尾约束。
+- prompt 收尾 v2（静态段，所有 agent 同时生效）：`backend/app/agent/listener/prompt.py:67` `CLOSING_RULES` 加「**增量原则（开口前先判断）**」——只有新发现 / 新动作 / 状态变化 / 被证伪的判断才写消息；没有新东西就**不发消息**、直接 `wake_done outcome=noop`，禁止「核对完毕，持仓 0 只，委托全部终结」这类复述；真要写只写增量，已写过的判断/持仓/标的交代一句「不变」，不重排持仓/委托表。
+- 整份预算兜底：`ARENA_PROMPT_MAX_CHARS`（默认 `100000`，`0` = 关闭），`build_prompt_sections` 末尾 `_trim_prompt_sections` 只在总长超预算时动手，顺序 memory（从最旧笔记折起，保留「还挂着的疑问」与「主线判断」）→ recent（最旧事件往前丢）→ tools（先丢「返回统一 `{fact, gap, evidence, as_of}`」说明段）。`who` / `situation` / `closing` 永不裁（会话号、当次授权、收尾契约运行必需）。被裁段正文写 `……（已按 100k 预算折叠更早的笔记 N 条）` / `……（已按 100k 预算折叠更早的事件 M 条）`，`PromptSection.truncated` 只标实际被裁的段，`section_spans` 照它上报。**原「memory 段 2400 字上限」按 owner 口径作废**（一轮正常 prompt 已 4.5–5k，2400 太紧）。
+- 真机口径：run 1130 full 4544（memory 2450）→ run 1131 full 4975（memory 2891，+441），memory 每轮在涨但离 100k 很远。所以本片真正削掉的是「每轮抄一遍」的行为，预算只防爆；未超预算时 prompt 与改动前逐字节相同（有测试钉死）。
+- 黄金快照：重写 `backend/tests/prompt_golden.json`。5 个 case **只有收尾段变化**（212 → 459 字，+247），其余各段逐字节一致（脚本断言截掉收尾段后前缀完全相同）。full 段总长：2291→2538 / 1123→1370 / 1219→1466 / 1430→1677 / 1462→1709；resume 同样 +247。
+- 验证原文（本 worktree，`set -a; . D:/projects/ashare-arena/backend/.env; set +a` 后跑）：`pytest -q` → `3062 passed, 1 skipped, 16 warnings in 61.62s`；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → `[OK]`（原有序未变，只在顶部插入一段）。
+- 新增测试 `backend/tests/test_prompt_memory_cap.py` 9 条：CLOSING_RULES 关键字（新东西 / 没有新东西就不发消息 / 只写增量 / 不要重抄，不抄整段文本）；未超预算时全段不裁、无「预算折叠」标记、memory 逐字节等于旧输出；默认 100k 触发时标记是「100k」；memory 折叠保留疑问与主线判断；recent 其次折叠；tools 最后裁且只标自己；who/situation/closing 永不裁（含 section_spans 复验）；`ARENA_PROMPT_MAX_CHARS=0` 关闭裁剪；非法值回落默认。
+- 未做 / 风险：①100k 对单个 agent 日常轮次基本不会触发（memory 每轮约 +440 字），它是兜底不是瘦身手段；②段内上限仍是硬编码 5/10/3 条；③prompt 在 listener 侧拼，**不重装 listener 不生效**；④不碰 `daemon.py` / `acp/` / `runner.py`、交易 / 行情 / 前端，无迁移、无表结构变化。
+
 ### ✅ 已落地：prompt 上报不再 500——`ON CONFLICT` 撞的是唯一索引不是唯一约束（item 221 收尾·第二片，2026-11-25）
 
 - 为什么做：上一片修掉 422 之后，真机 `POST /api/v1/agent/prompts` 每轮变 **500**——`run_prompt` 仍然一行不落。

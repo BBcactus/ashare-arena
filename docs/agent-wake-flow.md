@@ -348,7 +348,7 @@ flowchart LR
 
 ### 4.1 实际结构
 
-`build_prompt`（`backend/app/agent/listener/prompt.py:321`）拼的是**四段固定内容 + 两段可选 + 收尾**，
+`build_prompt`（`backend/app/agent/listener/prompt.py:588` → `build_prompt_sections` `:552`）拼的是**四段固定内容 + 两段可选 + 收尾**，
 顺序不变：
 
 | 段 | 标题 | 数据来源 | 拿不到时 | 截断 |
@@ -356,17 +356,29 @@ flowchart LR
 | 一 | `## 一、你是谁` | `GET /agent/me` → `name` + `mandate` | mandate 缺失时各字段显示 `?`（见 §4.3 修复口径） | 无 |
 | 二 | `## 二、现在什么情况` | claim 返回的 `origin/event_type/session_id/event_payload` + listener 本机时间 `now_text` + `access` | 时间缺失显示「见 MCP 工具返回的 as_of，不要凭记忆猜时间」 | 无 |
 | 三 | `## 三、你能用什么工具` | `prompt.py` 静态常量 | — | 无 |
-| 四 | `## 四、上次你留了什么` | `GET /desk`（`thesis/open_questions/watchlist`）+ `GET /notes?limit=3` | 全空显示「你还没有留下任何东西（desk 是空的、没有笔记）——先弄清楚再动手。」 | `open_questions` 前 5、`watchlist` 前 10、notes 前 3 |
-| 附 | `## 最近事件（倒序，最新在前）` | `GET /events?limit=10` | 无事件则整段不出现 | 10 条；超出追加「…… 还有 N 条，用 `event_list` 工具查全量」 |
+| 四 | `## 四、上次你留了什么` | `GET /desk`（`thesis/open_questions/watchlist`）+ `GET /notes?limit=3` | 全空显示「你还没有留下任何东西（desk 是空的、没有笔记）——先弄清楚再动手。」 | `open_questions` 前 5、`watchlist` 前 10、notes 前 3；超整份预算时再折叠更早的笔记 |
+| 附 | `## 最近事件（倒序，最新在前）` | `GET /events?limit=10` | 无事件则整段不出现 | 10 条；超出追加「…… 还有 N 条，用 `event_list` 工具查全量」；超整份预算时从最旧的往前丢 |
 | 五 | `## 五、owner 的持久指令（只读，不许改）` | listener 启动参数 `--notes` 指向的本地 markdown 文件 | 文件空/不存在则整段不出现 | 无（文件本身由 owner 控制） |
-| 尾 | `## 收尾（必须）` | `CLOSING_RULES` 静态常量 | — | 无 |
+| 尾 | `## 收尾（必须）` | `CLOSING_RULES` 静态常量 | — | 无（v2 起含**增量原则**：没有新东西就不发消息、要发只写增量） |
+
+**整份 prompt 的预算（item 219）**：`build_prompt_sections` 拼完后按 `ARENA_PROMPT_MAX_CHARS`
+（默认 `100000`，`0` = 关闭）检查总长度，**只有超了才裁**：
+
+1. `memory`：从最旧的笔记开始折叠，保留「还挂着的疑问」与「主线判断」；
+2. `recent`：从最旧的往前丢；
+3. `tools`：先丢「返回统一 `{fact, gap, evidence, as_of}`」这段说明，仍超才截尾部。
+
+`who` / `situation` / `closing` **永不裁**——会话号、当次授权、收尾契约是运行必需。
+被裁的段正文留 `……（已按 100k 预算折叠更早的笔记 N 条）` / `……（已按 100k 预算折叠更早的事件 M 条）`，
+`PromptSection.truncated=true` 只落在**实际被裁**的段上（分段上报照此展示）。100k 是上限不是目标：
+正常一轮约 5k，未超预算时输出与裁剪前逐字节相同。
 
 **更正两个常见误解**：
 
 1. 任务/旧文档里说的「六段、授权块独立」与代码不符。**授权块（held/full）嵌在第二段里**，
    不是独立标题；「四、上次你留了什么」**不调** `plan_list` / `agenda_list`，只读 desk + 最近 3 条笔记。
    计划和议程要 agent 自己用 MCP 工具去查。
-2. 续用会话（`--resume`）走的是 `build_resume_prompt`（`prompt.py:283`）：只给「这一轮新发生了什么 +
+2. 续用会话（`--resume`）走的是 `build_resume_prompt`（`prompt.py:477`）：只给「这一轮新发生了什么 +
    当次授权 + owner 指令 + 收尾」，身份/desk/笔记由 CLI 会话自己带回来，避免每轮重灌约 3.6KB。
 
 **第 9 段：交接摘要（只在轮换轮出现）**。命中会话轮换（`rotate_verdict`，item 203）时，listener 会把
@@ -432,6 +444,13 @@ gap 不是 0**，不要自己估算补齐。
 - `outcome=acted`：真的做了（写 note / 排 agenda / 建或改 plan / 下单）
 - `outcome=noop`：看了一圈没有值得动的
 - `outcome=blocked`：被权限或数据缺失挡住（说明卡在哪）
+
+**增量原则（开口前先判断）**：
+- 只有出现**新东西**才写消息：新发现 / 新动作 / 状态变化 / 被证伪的判断。
+- **没有新东西就不发消息**：直接 `wake_done outcome=noop`，不要写「核对完毕，持仓 0 只，
+  委托全部终结」这类复述——不发消息不影响记账，硬写只会稀释你的输出。
+- 真要写就**只写增量**：「上次你留了什么」那段里已经写过的判断、持仓、盯的标的不要重抄，
+  交代延续就一句「不变」；也不要把持仓/委托表格在消息里再排一遍。
 连续空转会被平台降频，所以 `noop` 也要如实写，不要硬凑动作。
 ```
 
@@ -442,7 +461,9 @@ gap 不是 0**，不要自己估算补齐。
   mandate 缺失时不再列这一行，而不是显示「本金 ?」「单票上限 ?」。
 - **「本金」不在 prompt 里**：`_who` 只列四个 mandate 比例/笔数，没有本金字段。若在别处看到
   「本金 ?」，那是更早版本或别的模板，不要以它为准。
-- **截断是硬编码**：10/5/10/3 这几个数字只在这里改；改口径要同步 `docs/agent-listener.md` §5。
+- **段内上限是硬编码**：10/5/10/3 这几个数字只在这里改；改口径要同步 `docs/agent-listener.md` §5。
+- **整份预算默认 100k**：`ARENA_PROMPT_MAX_CHARS` 覆盖（`0` 关闭）。上限不是目标——正常一轮约 5k，
+  没超就不裁；裁的顺序与标记见 §4.1，别在别处另写一套截断逻辑。
 
 ### 4.4 一次唤醒的往返时序
 
