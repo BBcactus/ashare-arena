@@ -1148,3 +1148,55 @@ CREATE TABLE outbox_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- 丢弃
 **补发只在离线路径上**：在线时 `_send` 里没有多任何一次 I/O（`if self.outbox is not None
 and self._offline` 先短路），正常延迟不受影响。
 
+## 18. 传输边界：`AgentTransport`（S2）
+
+> 代码：`backend/app/agent/listener/transport.py`；验收：`backend/tests/test_transport_conformance.py`。
+> 方案出处：`docs/plan/core-assets-plan.md` §4.4 / §5.1 S2。
+
+**为什么抽**：一轮对话「怎么送到 agent、怎么把事件送回来」原来散在 `daemon.py` 的
+`if use_acp or transport_error` 分派里——CLI（每轮一个进程）和 ACP（常驻 adapter）各走
+一条分支。两条真实实现已经稳定，符合「两个实现才抽」的判据；后续要接长连接机器人时，
+不该再往 daemon 里加第三条 `elif`。
+
+**边界定义**（`transport.py`）：
+
+| 维度 | 内容 |
+|---|---|
+| 输入 | `TurnRequest`：`prompt`（CLI 用）/ `full_prompt`（ACP 用）、`command`、`cwd`、`env`、`timeout`、`token_limit`、`session_id`、`resume_session_id`、`resume_prompt`、`mcp_servers`、`turn_id` |
+| 输出 | `TurnEvent(kind, payload, seq, ts, turn_id)` 异步事件流；`seq` 从 1 递增，`turn_id` 全局唯一 |
+| 结果 | `async run(request, sink, *, cancel_check=None) -> RunResult`：一轮结束后的结果/错误（`ok`、`error_code`、`stop_reason`、用量…） |
+| 终态 | **不**在事件流里发 `done`/`error`——终态由 daemon 依据 `RunResult` 落一次，保证「唯一终态」 |
+| 事件 kind | `text` / `thinking`（CLI 快照累计）/ `thinking_delta`（ACP 逐字）/ `tool_call` / `tool_result` / `usage` / `token_usage` / `progress` / `block`；写入平台的 turn 事件 kind 不变 |
+| 错误 | 通过 `RunResult.error_code` 表达；`crash`/`auth`/`protocol` 属于可降级集合，`rate_limit`/`timeout` 等由 daemon 决定重试语义 |
+
+**三个实现**：
+
+| 实现 | 位置 | 说明 |
+|---|---|---|
+| `CliTransport` | `transport.py` | 包 `runner.run_cli_streaming`；`profile.text_kind="delta"`、递增 id（老前端/老服务端零变化），纯空白行不落正文 |
+| `AcpTransport` | `transport.py` | 包 `acp.transport.run_acp_streaming`；`profile.text_kind="text"`、原生 id；把 ACP 回调原样映射到边界事件 |
+| `FailedTransport` | `transport.py` | 显式 ACP 但 adapter 不可用 / 配置非法时的一轮：直接返回 127 错误，不发事件 |
+| （测试）`FakeRobotTransport` | `backend/tests/test_transport_conformance.py` | 只实现 Protocol、不接网络，与 CLI/ACP 跑同一组断言——证明接长连接机器人时能直接复用验收 |
+
+**工厂与降级**：`select_transport()` 复刻原来的探测顺序（`resolve_transport` → 仅 ACP 引擎
+`detect_adapter`：`acp_command` → `ARENA_ACP_*` → PATH → `~/.arena-runs/acp`），并返回
+`TransportSelection`：
+
+- 显式 `acp` 探测不到 → `FailedTransport` + `error`（该轮写 error，**不静默改道**）；
+- `auto` 探测不到 → `CliTransport` + `fallback_reason`（该轮 progress 写明原因后照跑）；
+- 运行期 adapter 起不来（`crash`/`auth`/`protocol`）→ `selection.fallback_after_failure()`
+  只在 `auto` 且当前是 ACP 时给出 `CliTransport` + 中文归因；显式 ACP 永不降级。
+
+daemon 侧只持有 `active: AgentTransport` 与 `selection`，不再出现「cli 走 runner / else 走
+acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17），传输层只交付事件，不碰磁盘。
+
+**行为等价性怎么守**：`test_transport_conformance.py` 对 CLI / ACP / 假 robot 跑同一组断言
+（kind 合法、`seq` 连续、`turn_id` 一致、终态唯一、`tool_call`/`tool_result` 按 `call_id` 配对、
+用量归一化为 `TokenUsage`）；原有 `test_listener*.py` / `test_acp_*.py` 不改断言即可全绿，
+覆盖 `auto` 探测顺序、降级 progress 文案、显式 ACP 失败语义、turn 事件 kind 与 outbox 补发。
+
+**尚未做**：真机长连接机器人实现（本片只留 Protocol 与假实现）；每 agent 独立的 transport
+配置项（当前仍是 listener 级 `transport=auto|cli|acp`，按 `docs/plan/core-assets-plan.md` §4.4
+的目标态逐步推进）。
+
+
