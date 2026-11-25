@@ -36,6 +36,7 @@ from app.system.domain.data_health import (
     schedule_anomalies,
     sector_flow_recon_anomalies,
     trading_lag,
+    waits_for_publish,
 )
 
 
@@ -156,6 +157,11 @@ class GetDataHealth:
                 check_dirty=check_dirty,
                 latest_rows=latest_rows.get(spec.table),
                 baseline=baselines.get(spec.table),
+                # 龙虎榜这类「当天要等到某个时点才有」的表：没到点不算异常，
+                # 过了点或到了次日仍缺，`waiting` 不成立，自然落回 stale。
+                waiting_publish=waits_for_publish(
+                    spec, latest=stat.latest, expected=expected, now=as_of
+                ),
             )
             freshness.append(
                 TableFreshness(
@@ -166,6 +172,7 @@ class GetDataHealth:
                     expected=expected,
                     lag_days=lag_days,
                     status=status,
+                    publish_after=spec.publish_after,
                 )
             )
 

@@ -2006,7 +2006,14 @@ export function sendAdminTestNotification(input: AdminTestNotificationInput = {}
 /* ---------------- 数据健康看板（/admin/data-health） ---------------- */
 
 /** `system/domain/data_health.py` 的 `DataHealthStatus`。 */
-export type AdminDataHealthStatus = "ok" | "stale" | "empty" | "dirty" | "incomplete";
+export type AdminDataHealthStatus =
+  | "ok"
+  | "stale"
+  | "empty"
+  | "dirty"
+  | "incomplete"
+  /** 上游今天还没到发布时点（龙虎榜 18:00），不算异常。 */
+  | "waiting";
 export type AdminDataHealthSeverity = "ok" | "warn" | "fail";
 
 /** `system/domain/data_health.py` 的 `RepairKind`。 */
@@ -2038,11 +2045,29 @@ export interface AdminDataHealthTable {
   repair: AdminRepairSpec | null;
   /** 不能修时的中文原因（竞价快照这类过了时点就没了）。 */
   unrepairable_reason: string | null;
+  /** 上游发布时点 `HH:MM`；只有龙虎榜这类「当天晚些才有」的表有。 */
+  publish_after: string | null;
+}
+
+/** 异常能不能修：能自动修 / 需要人决定 / 只能知道。 */
+export type AdminRepairMode = "auto" | "manual" | "none";
+
+export interface AdminRepairAdvice {
+  mode: AdminRepairMode;
+  /** 人话：下一步该点什么。 */
+  action: string;
+  /** 为什么不能自动修；`auto` 时为 null。 */
+  reason: string | null;
 }
 
 export interface AdminDataHealthAnomaly {
   severity: AdminDataHealthSeverity;
   message: string;
+  repair: AdminRepairAdvice;
+  /** 表级异常带表名，能直接定位到修复按钮。 */
+  table: string | null;
+  /** 行级异常（孤儿账户）带主体，能定位到具体那条记录。 */
+  subject: { type: string; id: number } | null;
 }
 
 export interface AdminDataHealthReport {
@@ -2073,6 +2098,45 @@ export interface AdminRepairResult {
   mode: "dry_run" | "apply";
 }
 
+/** 一键修复时被跳过的异常：不静默丢弃，列成「需要你决定」。 */
+export interface AdminSkippedRepair {
+  anomaly: string;
+  severity: AdminDataHealthSeverity;
+  repair: { mode: AdminRepairMode; reason: string };
+  reason: string;
+  table: string | null;
+}
+
+export interface AdminRepairAllResult {
+  outcomes: AdminRepairOutcome[];
+  skipped: AdminSkippedRepair[];
+  mode: "dry_run" | "apply";
+}
+
+/** 孤儿账户归档预览：`dry_run` 与 `apply` 返回同一结构，只有 `applied` 不同。 */
+export interface AdminArchivePreview {
+  account_id: number;
+  principal_id: number | null;
+  name: string;
+  cash: string;
+  frozen_cash: string;
+  open_positions: { code: string; qty_total: string | null }[];
+  /** 恒为 false：这个动作只写 `archived_at`，绝不删行。 */
+  deletes_rows: boolean;
+  would_archive_rows: number;
+  active_accounts_before: number;
+  active_accounts_after: number;
+}
+
+export interface AdminArchiveResult {
+  applied: boolean;
+  dry_run: boolean;
+  allowed: boolean;
+  /** 守卫拒绝时的中文原因（还有持仓 / 有冻结资金 / 不是孤儿）。 */
+  refusal: string | null;
+  preview: AdminArchivePreview;
+}
+
 export function getAdminDataHealth() {
   return adminRequest<AdminDataHealthReport>("GET", "/admin/data-health");
 }
@@ -2091,6 +2155,24 @@ export function repairDataHealth(
     tables,
     mode,
   });
+}
+
+/** 一键修复：服务端重新体检，只修「能自动修」的，其余进 `skipped`。 */
+export function repairAllDataHealth(mode: "dry_run" | "apply" = "dry_run") {
+  return adminRequest<AdminRepairAllResult>(
+    "POST",
+    "/admin/data-health/repair-all",
+    { mode }
+  );
+}
+
+/** 归档一个孤儿账户：`dry_run` 只回预览，`apply` 才写 `archived_at`（不删行）。 */
+export function archiveOrphanAccount(accountId: number, dryRun = true) {
+  return adminRequest<AdminArchiveResult>(
+    "POST",
+    `/admin/data-health/orphan-accounts/${accountId}/archive`,
+    { dry_run: dryRun }
+  );
 }
 
 /* ---------------- Prompt 审计（/admin/agents/{id}/prompts） ---------------- */

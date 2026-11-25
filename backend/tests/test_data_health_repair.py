@@ -18,14 +18,19 @@ from app.shared.kernel.time import CN_TZ
 from app.system.application import data_repair
 from app.system.application.data_repair import (
     MAX_REPAIR_DAYS,
+    RepairAllDataHealth,
     RepairDataHealth,
 )
 from app.system.domain.data_health import (
+    ORPHAN_REPAIR,
     REPAIR_BY_TABLE,
+    SCHEDULE_REPAIR,
     TABLE_SPECS,
     UNREPAIRABLE_REASON,
+    Anomaly,
     TableFreshness,
     TableStat,
+    table_repair_advice,
 )
 
 NOW = datetime(2026, 11, 23, 1, 20, tzinfo=CN_TZ)  # 周日凌晨，最近交易日 = 11-20
@@ -480,3 +485,80 @@ async def test_recompute_calls_refresh_candidates(
     assert outcomes[0].kind == "recompute"
     assert outcomes[0].ok is True
 
+
+
+# ---------------------------------------------------------------------------
+# 11. 一键「修复全部」：只修 auto，其余进 skipped 并说明原因
+# ---------------------------------------------------------------------------
+class FakeHealth:
+    """只回答 anomalies；体检口径本身由 test_admin_data_health 覆盖。"""
+
+    def __init__(self, anomalies: tuple[Anomaly, ...]) -> None:
+        self._anomalies = anomalies
+
+    async def execute(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(anomalies=self._anomalies)
+
+
+def _anomalies() -> tuple[Anomaly, ...]:
+    return (
+        Anomaly(
+            "fail",
+            "zt_pool 停在 2026-11-13，落后最近交易日 2026-11-20 共 5 个交易日",
+            repair=table_repair_advice("zt_pool"),
+            table="zt_pool",
+        ),
+        Anomaly(
+            "fail",
+            "capital_account #314 的 principal_id=999151 在 principal 表不存在，"
+            "挂 200000.00 元现金",
+            repair=ORPHAN_REPAIR["capital_account"],
+        ),
+        Anomaly(
+            "warn",
+            "mandate-baseline 到 09:20 仍未执行",
+            repair=SCHEDULE_REPAIR,
+        ),
+    )
+
+
+async def test_repair_all_only_runs_auto_tables(
+    monkeypatch: pytest.MonkeyPatch, patched: list[Any]
+) -> None:
+    recorder = Recorder()
+    monkeypatch.setattr(data_repair, "_run_sync", recorder.run_sync)
+
+    result = await RepairAllDataHealth(
+        FakeHealth(_anomalies()),
+        _repair(FakeStore({"zt_pool": date(2026, 11, 13)})),
+    ).execute(mode="apply")
+
+    assert [outcome.table for outcome in result.outcomes] == ["zt_pool"]
+    assert recorder.whats == ["pools"] * 5
+    assert len(result.skipped) == 2
+    assert [item.repair_mode for item in result.skipped] == ["manual", "manual"]
+    assert "孤儿账户需要人确认" in result.skipped[0].reason
+    assert "时点任务" in result.skipped[1].reason
+    payload = result.to_payload()
+    assert payload["mode"] == "apply"
+    assert payload["skipped"][0]["anomaly"].startswith("capital_account #314")
+    assert payload["skipped"][0]["repair"]["mode"] == "manual"
+
+
+async def test_repair_all_with_nothing_automatic_skips_collection(
+    monkeypatch: pytest.MonkeyPatch, patched: list[Any]
+) -> None:
+    async def fail(*_: Any, **__: Any) -> Any:
+        raise AssertionError("没有能自动修的异常时不该触发采集")
+
+    monkeypatch.setattr(data_repair, "_run_sync", fail)
+    result = await RepairAllDataHealth(
+        FakeHealth(_anomalies()[1:]),
+        _repair(FakeStore()),
+    ).execute(mode="apply")
+
+    assert result.outcomes == ()
+    assert len(result.skipped) == 2
+    assert patched == []

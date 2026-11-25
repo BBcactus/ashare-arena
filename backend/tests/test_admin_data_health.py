@@ -33,7 +33,12 @@ from app.shared.kernel.errors import Forbidden, Unauthorized
 from app.shared.kernel.time import CN_TZ
 from app.system.api import admin_data_health_routes
 from app.system.application.data_health import GetDataHealth
-from app.system.domain.data_health import SCHEDULE_CHECKS, TABLE_SPECS, TRADE_DATE_TABLES
+from app.system.domain.data_health import (
+    SCHEDULE_CHECKS,
+    TABLE_SPECS,
+    TRADE_DATE_TABLES,
+    TableFreshness,
+)
 from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
 
 NOW = datetime(2026, 11, 23, 1, 20, tzinfo=CN_TZ)  # 周日凌晨，最近交易日 = 11-20
@@ -67,6 +72,10 @@ class _Result:
 
     def first(self):
         return self._result.first()
+
+    @property
+    def rowcount(self) -> int:
+        return self._result.rowcount
 
 
 class _SyncSession:
@@ -105,11 +114,21 @@ def _schema() -> MetaData:
         metadata,
         Column("id", Integer),
         Column("principal_id", Integer),
+        Column("name", Text),
         Column("cash", Numeric(20, 2)),
+        Column("frozen_cash", Numeric(20, 2)),
+        Column("archived_at", DateTime(timezone=True)),
     )
     Table("user_capital", metadata, Column("id", Integer), Column("principal_id", Integer))
     Table("wake_policy", metadata, Column("agent_id", Integer))
-    Table("oms_position", metadata, Column("id", Integer), Column("code", Text))
+    Table(
+        "oms_position",
+        metadata,
+        Column("id", Integer),
+        Column("account_id", Integer),
+        Column("code", Text),
+        Column("qty_total", Numeric(20, 2)),
+    )
     Table(
         "task_run",
         metadata,
@@ -573,3 +592,268 @@ async def test_schedule_running_after_due_is_warn(db):
     check = _schedule(report)["mandate-baseline"]
     assert check.status == "running"
     assert check.severity == "warn"
+
+
+# ---------------------------------------------------------------------------
+# 8. 上游发布时点：龙虎榜 18:00 之前缺当日数据不算异常
+# ---------------------------------------------------------------------------
+def _insert_lhb(session: Session, metadata: MetaData, latest: date) -> None:
+    for table in ("lhb_record", "lhb_stock_stat"):
+        _insert_dates(session, metadata, table, "trade_date", [latest])
+    session.commit()
+
+
+def _lhb_tables(report):
+    return [
+        table
+        for table in report.tables
+        if table.table in ("lhb_record", "lhb_stock_stat")
+    ]
+
+
+async def test_lhb_before_publish_time_waits_instead_of_stale(db):
+    """交易日 17:59、当日龙虎榜还没出 → 「等上游发布」，不是异常。"""
+    metadata, session = db
+    _insert_lhb(session, metadata, date(2026, 11, 19))
+
+    report = await _run(session, now=_clock("2026-11-20", "17:59:00"))
+
+    for table in _lhb_tables(report):
+        assert table.status == "waiting", table
+        assert table.to_payload()["publish_after"] == "18:00"
+        # lag_days 如实显示（落后一个交易日），只是状态不判异常
+        assert table.lag_days == 1
+    assert not [
+        item
+        for item in report.anomalies
+        if item.table in ("lhb_record", "lhb_stock_stat")
+    ]
+
+
+async def test_lhb_after_publish_time_is_stale(db):
+    """同一交易日 18:01 仍没有 → 照旧算落后异常。"""
+    metadata, session = db
+    _insert_lhb(session, metadata, date(2026, 11, 19))
+
+    report = await _run(session, now=_clock("2026-11-20", "18:01:00"))
+
+    for table in _lhb_tables(report):
+        assert table.status == "stale", table
+    messages = [item.message for item in report.anomalies]
+    assert any("lhb_record 停在 2026-11-19" in message for message in messages)
+
+
+async def test_lhb_missing_previous_day_is_still_stale(db):
+    """到了次日 10:00 前一交易日仍缺 → 继续红，不能因为过了零点就放行。"""
+    metadata, session = db
+    _insert_lhb(session, metadata, date(2026, 11, 19))
+
+    report = await _run(session, now=_clock("2026-11-21", "10:00:00"))
+
+    for table in _lhb_tables(report):
+        assert table.status == "stale", table
+    assert any(item.table == "lhb_record" for item in report.anomalies)
+
+
+async def test_lhb_not_reported_on_non_trading_day(db):
+    """非交易日：最近交易日的数据齐了就不报异常。"""
+    metadata, session = db
+    _insert_lhb(session, metadata, EXPECTED_TRADE_DATE)
+
+    report = await _run(session)  # NOW = 周日 11-23 01:20
+
+    for table in _lhb_tables(report):
+        assert table.status == "ok", table
+    assert not [
+        item
+        for item in report.anomalies
+        if item.table in ("lhb_record", "lhb_stock_stat")
+    ]
+
+
+def test_anomalies_carry_a_repair_advice():
+    """每条异常都要能回答「能不能修」：三分类之外没有第四种。"""
+    from app.system.domain.data_health import REPAIR_BY_TABLE, build_anomalies
+
+    tables = tuple(
+        TableFreshness(
+            table=name,
+            date_column="trade_date",
+            rows=1,
+            latest=date(2026, 11, 19),
+            expected=EXPECTED_TRADE_DATE,
+            lag_days=1,
+            status="stale",
+        )
+        for name in ("zt_pool", "news")
+    )
+    anomalies = build_anomalies(
+        tables,
+        latest_rows={},
+        baselines={},
+        dirty_rows={},
+        orphans={"capital_account": 1, "wake_policy": 2},
+        principal_total=16,
+        orphan_accounts=(),
+    )
+    assert {item.repair.mode for item in anomalies} <= {"auto", "manual", "none"}
+    zt_pool = next(item for item in anomalies if item.table == "zt_pool")
+    assert zt_pool.repair.mode == "auto"
+    assert zt_pool.repair.action == REPAIR_BY_TABLE["zt_pool"].description
+    news = next(item for item in anomalies if item.table == "news")
+    assert news.repair.mode == "none"
+    assert news.repair.reason and "上游" in news.repair.reason
+    assert all(
+        item.repair.mode == "auto" or item.repair.reason for item in anomalies
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. 孤儿账户归档：只归档不删行，守卫拦「还在交易的账户」
+# ---------------------------------------------------------------------------
+async def _archive(session, account_id: int, *, dry_run: bool, audited=None):
+    from app.system.application.orphan_account_archive import ArchiveOrphanAccount
+
+    async def _audit_entry(entry):
+        if audited is not None:
+            audited.append(entry)
+
+    return await ArchiveOrphanAccount(
+        SqlDataHealthRepository(_SyncSession(session))
+    ).execute(
+        account_id,
+        dry_run=dry_run,
+        audit=_audit_entry,
+        actor_id="7",
+        actor_name="admin:root",
+    )
+
+
+def _account_row(session: Session, metadata: MetaData, account_id: int = 0) -> dict:
+    table = metadata.tables["capital_account"]
+    query = table.select()
+    if account_id:
+        query = query.where(table.c.id == account_id)
+    return dict(session.execute(query).mappings().one())
+
+
+async def test_orphan_archive_dry_run_previews_without_writing(db):
+    metadata, session = db
+    session.execute(
+        metadata.tables["capital_account"].insert(),
+        [
+            {
+                "id": 314,
+                "principal_id": 999151,
+                "name": "自助入账验证",
+                "cash": Decimal("200000.00"),
+                "frozen_cash": Decimal(0),
+            },
+            {
+                "id": 315,
+                "principal_id": 1,
+                "name": "真实账户",
+                "cash": Decimal(1),
+                "frozen_cash": Decimal(0),
+            },
+        ],
+    )
+    session.commit()
+
+    outcome = await _archive(session, 314, dry_run=True)
+
+    assert outcome.applied is False
+    assert outcome.dry_run is True
+    assert outcome.allowed is True
+    preview = outcome.preview
+    assert preview["account_id"] == 314
+    assert preview["deletes_rows"] is False
+    assert preview["would_archive_rows"] == 1
+    assert preview["active_accounts_before"] == 2
+    assert preview["active_accounts_after"] == 1
+    assert preview["cash"] == "200000.00"
+    assert _account_row(session, metadata, 314)["archived_at"] is None  # dry_run 一行没写
+
+
+async def test_orphan_archive_sets_archived_at_only(db):
+    metadata, session = db
+    session.execute(
+        metadata.tables["capital_account"].insert(),
+        {
+            "id": 320,
+            "principal_id": 999151,
+            "name": "自助入账验证",
+            "cash": Decimal("200000.00"),
+            "frozen_cash": Decimal(0),
+        },
+    )
+    session.commit()
+    audited: list = []
+
+    outcome = await _archive(session, 320, dry_run=False, audited=audited)
+
+    assert outcome.applied is True
+    # 只归档：行和钱都还在，只是多了归档时间
+    row = _account_row(session, metadata, 320)
+    assert row["archived_at"] is not None
+    assert row["cash"] == Decimal("200000.00")
+    assert len(audited) == 1
+    assert audited[0].action == "admin.data_health.orphan-archive"
+    assert audited[0].subject_id == "320"
+
+
+async def test_orphan_archive_refuses_account_with_open_positions(db):
+    metadata, session = db
+    session.execute(
+        metadata.tables["capital_account"].insert(),
+        {"id": 1, "principal_id": 99, "name": "有仓位", "cash": Decimal(1000)},
+    )
+    session.execute(
+        metadata.tables["oms_position"].insert(),
+        {"id": 1, "account_id": 1, "code": "600000", "qty_total": Decimal(100)},
+    )
+    session.commit()
+
+    outcome = await _archive(session, 1, dry_run=False)
+
+    assert outcome.applied is False
+    assert outcome.allowed is False
+    assert "未平仓持仓" in (outcome.refusal or "")
+    assert _account_row(session, metadata)["archived_at"] is None
+
+
+async def test_orphan_archive_refuses_account_with_frozen_cash(db):
+    metadata, session = db
+    session.execute(
+        metadata.tables["capital_account"].insert(),
+        {
+            "id": 2,
+            "principal_id": 99,
+            "name": "挂单中",
+            "cash": Decimal(1000),
+            "frozen_cash": Decimal(500),
+        },
+    )
+    session.commit()
+
+    outcome = await _archive(session, 2, dry_run=True)
+
+    assert outcome.allowed is False
+    assert "冻结资金" in (outcome.refusal or "")
+
+
+async def test_orphan_archive_refuses_a_live_account(db):
+    """principal 还在的账户不是孤儿，归档会误伤真实用户资产。"""
+    metadata, session = db
+    session.execute(metadata.tables["principal"].insert(), {"id": 1})
+    session.execute(
+        metadata.tables["capital_account"].insert(),
+        {"id": 3, "principal_id": 1, "name": "真实账户", "cash": Decimal(1000)},
+    )
+    session.commit()
+
+    outcome = await _archive(session, 3, dry_run=False)
+
+    assert outcome.allowed is False
+    assert "不是孤儿账户" in (outcome.refusal or "")
+    assert _account_row(session, metadata)["archived_at"] is None

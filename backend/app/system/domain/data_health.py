@@ -30,7 +30,7 @@ from app.shared.kernel.time import CN_TZ, to_beijing_iso
 # operator / analyst 都已持有，不会把只读看板挡在门外。
 READ_PERMISSION = "config:param:read"
 
-DataHealthStatus = Literal["ok", "stale", "empty", "dirty", "incomplete"]
+DataHealthStatus = Literal["ok", "stale", "empty", "dirty", "incomplete", "waiting"]
 HealthSeverity = Literal["ok", "warn", "fail"]
 
 #: 最新交易日行数低于基线的这个比例即判不完整。取 85% 而不是 80%：
@@ -53,6 +53,9 @@ STATUS_SEVERITY: Mapping[DataHealthStatus, HealthSeverity] = {
     "incomplete": "warn",
     "empty": "fail",
     "dirty": "fail",
+    # 上游今天还没到发布时点（如龙虎榜 18:00）。不是异常，但也不是「已就绪」，
+    # 单独一个状态让看板说明「18:00 后才有」。
+    "waiting": "ok",
 }
 
 # ---------------------------------------------------------------- 时点任务到点检查
@@ -217,7 +220,7 @@ def evaluate_schedule(
 def schedule_anomalies(checks: Sequence[ScheduleCheck]) -> tuple[Anomaly, ...]:
     """时点检查里只把 warn/fail 翻成人话（ok/pending/skipped 不刷屏）。"""
     return tuple(
-        Anomaly(severity=check.severity, message=check.message)
+        Anomaly(severity=check.severity, message=check.message, repair=SCHEDULE_REPAIR)
         for check in checks
         if check.severity != "ok"
     )
@@ -250,16 +253,36 @@ class TableSpec:
     `allowed_lag_days` 是「发布节奏本身造成的合理滞后」：只在**声明过**的表上放宽 stale 判定，
     免得两融这类 T+1 发布的数据每天都被标成「今天该有但没有」。诊断结果里的 `lag_days`
     仍然如实显示真实滞后，只有状态判定用放宽后的值。
+
+    `publish_after` 是「当天的数据最早几点才可能有」：只对**当天**生效。今天还没到点时
+    缺当日数据不是异常（状态 `waiting`），过了时点或到了次日仍缺就照旧算 stale/异常。
+    以后哪张表要加发布时点，就在下面 `_LHB_*` 那种写法里给 `TableSpec` 补这个字段，
+    不要在看板逻辑里按表名特判。
     """
 
     table: str
     date_column: str
     allowed_lag_days: int = 0
+    publish_after: time | None = None
+
+
+#: 龙虎榜的发布时点：东财 16:00 后才陆续出，18:00 仍没有就按缺失算。
+#: 只影响「当天」——次日还没补上必须继续红。
+LHB_PUBLISH_AFTER = time(18, 0)
+LHB_TABLES = frozenset({"lhb_record", "lhb_stock_stat"})
+
+
+def _trade_date_spec(name: str) -> TableSpec:
+    return TableSpec(
+        table=name,
+        date_column="trade_date",
+        publish_after=LHB_PUBLISH_AFTER if name in LHB_TABLES else None,
+    )
 
 
 #: 有 `trade_date` 的 19 张表（`margin_trade_daily` 上游 T+1 发布，容一天滞后）。
 TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
-    TableSpec(table=name, date_column="trade_date")
+    _trade_date_spec(name)
     for name in (
         "kline_daily",
         "index_kline",
@@ -506,6 +529,93 @@ class OrphanAccountRef:
 
 
 @dataclass(frozen=True, slots=True)
+class AccountArchiveFacts:
+    """归档一个 `capital_account` 前要先看清的事实，全是只读快照。"""
+
+    id: int
+    principal_id: int | None
+    name: str
+    cash: Decimal | None
+    frozen_cash: Decimal | None
+    archived_at: datetime | None
+    #: principal 是否还活着。活着说明这不是孤儿账户，归档会误伤真账户。
+    principal_exists: bool
+    open_positions: tuple[tuple[str, Decimal | None], ...] = ()
+    #: 当前该系统里未归档的账户数，用来展示「归档后有效账户数」。
+    active_accounts: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class AccountArchivePlan:
+    """归档预览 + 能不能归档。`allowed=False` 时 `refusal` 说清为什么。"""
+
+    allowed: bool
+    preview: dict[str, Any]
+    refusal: str | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "refusal": self.refusal,
+            "preview": self.preview,
+        }
+
+
+def plan_orphan_archive(facts: AccountArchiveFacts) -> AccountArchivePlan:
+    """孤儿账户归档的守卫：只归档、不删行，且不能归档一个还在交易的账户。
+
+    守卫顺序（先拦硬的）：已归档 → 不是孤儿（principal 还在）→ 有未平仓持仓 →
+    有冻结资金。前两条是「别误伤」，后两条是「别归档一个还在用的账户」。
+    """
+    frozen = Decimal(facts.frozen_cash or 0)
+    preview: dict[str, Any] = {
+        "account_id": facts.id,
+        "principal_id": facts.principal_id,
+        "name": facts.name,
+        "cash": _money(facts.cash),
+        "frozen_cash": _money(frozen),
+        "open_positions": [
+            {"code": code, "qty_total": None if qty is None else str(qty)}
+            for code, qty in facts.open_positions
+        ],
+        "would_archive_rows": 0 if facts.archived_at is not None else 1,
+        # 只写 archived_at，不 DELETE 任何行；列出来是给二次确认看。
+        "deletes_rows": False,
+        "active_accounts_before": facts.active_accounts,
+        "active_accounts_after": (
+            facts.active_accounts
+            if facts.archived_at is not None
+            else max(facts.active_accounts - 1, 0)
+        ),
+    }
+
+    def refuse(reason: str) -> AccountArchivePlan:
+        return AccountArchivePlan(allowed=False, preview=preview, refusal=reason)
+
+    if facts.archived_at is not None:
+        return refuse(
+            f"该账户已在 {to_beijing_iso(facts.archived_at)} 归档，无需重复操作"
+        )
+    if facts.principal_exists:
+        return refuse(
+            f"principal #{facts.principal_id} 仍存在，这不是孤儿账户；"
+            "归档会误伤真实账户，请改用正常的账户停用流程"
+        )
+    if facts.open_positions:
+        codes = "、".join(code for code, _ in facts.open_positions[:5])
+        return refuse(
+            f"该账户还有 {len(facts.open_positions)} 个未平仓持仓（{codes}），"
+            "先清仓再归档"
+        )
+    if frozen != 0:
+        return refuse(
+            f"该账户还有 {_money(frozen)} 元冻结资金（挂单/待结算），"
+            "先撤单或结算再归档"
+        )
+    return AccountArchivePlan(allowed=True, preview=preview)
+
+
+@dataclass(frozen=True, slots=True)
 class TableFreshness:
     table: str
     date_column: str
@@ -514,6 +624,8 @@ class TableFreshness:
     expected: date | None  # 最近交易日
     lag_days: int | None  # 交易日差（不是自然日）
     status: DataHealthStatus
+    #: 当日发布时点（`HH:MM`）；只有声明过时点的表才有。前端用它解释 `waiting`。
+    publish_after: time | None = None
 
     def to_payload(self) -> dict[str, Any]:
         repair = REPAIR_BY_TABLE.get(self.table)
@@ -525,6 +637,11 @@ class TableFreshness:
             "expected": _iso(self.expected),
             "lag_days": self.lag_days,
             "status": self.status,
+            "publish_after": (
+                None
+                if self.publish_after is None
+                else self.publish_after.strftime("%H:%M")
+            ),
             # 能修给修复方式，不能修给原因；两者互斥且必有一个非空（单测钉住）。
             "repair": (
                 None
@@ -542,15 +659,56 @@ class TableFreshness:
         }
 
 
+RepairMode = Literal["auto", "manual", "none"]
+
+
+@dataclass(frozen=True, slots=True)
+class RepairAdvice:
+    """一条异常能不能自动修。
+
+    三分类是给管理员看的（`docs/admin-console.md`「异常分三类」）：
+    - `auto`：点一下就补，`action` 说会跑什么；
+    - `manual`：有明确的人工动作，但需要人确认（归档账户、重跑时点任务）；
+    - `none`：只能知道，上游不提供历史/没有入口，`action` 说明去哪儿看。
+    """
+
+    mode: RepairMode
+    action: str
+    #: `manual` / `none` 为什么不能自动做；`auto` 为 None。
+    reason: str | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        return {"mode": self.mode, "action": self.action, "reason": self.reason}
+
+
 @dataclass(frozen=True, slots=True)
 class Anomaly:
     """一条人话异常。severity 跟着每一行走，前端才能逐条标红/标黄。"""
 
     severity: HealthSeverity
     message: str
+    #: 默认按「只能知道」处理：新增异常来源时不给修复建议也不会谎称可修。
+    repair: RepairAdvice = RepairAdvice(
+        mode="none", action="没有可用的修复入口", reason="该异常还没有配修复方式"
+    )
+    #: 表级异常带上表名，「修复全部」据此挑选可自动修的表。
+    table: str | None = None
+    #: 可定位到具体对象时给出来（如 `capital_account` 的 id），前端才能挂受控动作。
+    subject_type: str | None = None
+    subject_id: int | None = None
 
-    def to_payload(self) -> dict[str, str]:
-        return {"severity": self.severity, "message": self.message}
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "severity": self.severity,
+            "message": self.message,
+            "repair": self.repair.to_payload(),
+            "table": self.table,
+            "subject": (
+                None
+                if self.subject_type is None or self.subject_id is None
+                else {"type": self.subject_type, "id": self.subject_id}
+            ),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -586,6 +744,7 @@ def sector_flow_recon_anomalies(
                         "全部对不上上游，本地 Σ成分股口径疑似失效（成分表过期或资金流没采全），"
                         "读路径已回退上游值"
                     ),
+                    repair=SECTOR_FLOW_REPAIR,
                 )
             )
             continue
@@ -599,6 +758,7 @@ def sector_flow_recon_anomalies(
                         f"个板块本地值与上游差 >5% 或符号相反{worst}（详见 sector_flow_recon.details，"
                         "动态板块与 sw1/sw2 已按设计排除）"
                     ),
+                    repair=SECTOR_FLOW_REPAIR,
                 )
             )
     return tuple(anomalies)
@@ -662,6 +822,27 @@ def median_baseline(counts: Mapping[date, int]) -> int | None:
     return (values[middle - 1] + values[middle]) // 2
 
 
+def waits_for_publish(
+    spec: TableSpec,
+    *,
+    latest: date | None,
+    expected: date,
+    now: datetime,
+) -> bool:
+    """今天是交易日、当天的数据还没到发布时点、且之前的数据都在 → 「等上游发布」。
+
+    只对当天生效：次日（`expected < today`）还没补上，必须继续算落后，不能因为过了
+    零点就放行。空表（`latest is None`）也不算等待——从没采过数据是真问题。
+    """
+    if spec.publish_after is None or latest is None:
+        return False
+    moment = now.astimezone(CN_TZ)
+    today = moment.date()
+    if expected != today or latest >= expected:
+        return False
+    return moment.timetz().replace(tzinfo=None) < spec.publish_after
+
+
 def classify_status(
     *,
     rows: int,
@@ -671,13 +852,17 @@ def classify_status(
     check_dirty: bool,
     latest_rows: int | None = None,
     baseline: int | None = None,
+    waiting_publish: bool = False,
 ) -> DataHealthStatus:
-    """判定优先级：empty > dirty > incomplete > stale > ok。
+    """判定优先级：empty > waiting > dirty > incomplete > stale > ok。
 
     `incomplete` 放在 `stale` 前面：最新一天行数腰斩时，"不完整"比"落后"更可行动。
+    `waiting` 只表示「上游今天还没到发布时点」，不计异常；过了时点自然落回 stale。
     """
     if rows <= 0 or latest is None:
         return "empty"
+    if waiting_publish:
+        return "waiting"
     if check_dirty and not is_trading_day:
         return "dirty"
     if (
@@ -732,6 +917,62 @@ def freshness_message(
     )
 
 
+def table_repair_advice(table: str) -> RepairAdvice:
+    """表级异常的修复建议：能自动修指向一键修复，不能修说清为什么。"""
+    spec = REPAIR_BY_TABLE.get(table)
+    if spec is not None:
+        if spec.kind in ("manual", "none"):
+            return RepairAdvice(mode=spec.kind, action=spec.description)
+        return RepairAdvice(mode="auto", action=spec.description)
+    return RepairAdvice(
+        mode="none",
+        action="只能知道：上游不提供历史，看板无法补采",
+        reason=UNREPAIRABLE_REASON.get(table, "该表没有可用的修复方式"),
+    )
+
+
+#: 孤儿检查的修复建议。`capital_account` 有受控动作（归档），其余只能人工核对。
+ORPHAN_REPAIR: Mapping[str, RepairAdvice] = {
+    "principal": RepairAdvice(
+        mode="manual",
+        action="核对无引用的 principal 是否为历史注册残留，确认后人工清理",
+        reason="多为注册残留、不影响在跑的账户，但删改前要人确认没有外部引用",
+    ),
+    "capital_account": RepairAdvice(
+        mode="manual",
+        action="先预览再归档该账户（只归档不删除，可恢复）",
+        reason="孤儿账户需要人确认是测试数据还是真实资产",
+    ),
+    "user_capital": RepairAdvice(
+        mode="manual",
+        action="确认归属后补建 principal 或归档该行",
+        reason="资金记录挂在缺失的 principal 上，改动直接影响账务，需人工核对",
+    ),
+    "wake_policy": RepairAdvice(
+        mode="none",
+        action="只能知道：唤醒策略挂在缺失的 agent 上，删除需人确认",
+        reason="删掉会改变 agent 的唤醒行为，没有安全的自动恢复路径",
+    ),
+    "oms_position": RepairAdvice(
+        mode="manual",
+        action="核对代码并补 securities 主数据，或确认后清理该行",
+        reason="持仓是账务数据，不能自动删改",
+    ),
+}
+
+#: 时点任务 / 板块对拍：错过窗口后只能人工补，自动跑会写出错误时点的数据。
+SCHEDULE_REPAIR = RepairAdvice(
+    mode="manual",
+    action="确认上游仍可取后，在窗口内手动补跑该时点任务",
+    reason="时点任务错过窗口无法自动补采（如竞价快照上游不提供历史）",
+)
+SECTOR_FLOW_REPAIR = RepairAdvice(
+    mode="manual",
+    action="核对板块成分表是否过期、个股资金流是否采全，再重跑对拍",
+    reason="本地 Σ成分股口径与上游的差异需要人判断是哪一侧错了",
+)
+
+
 def build_anomalies(
     tables: Sequence[TableFreshness],
     *,
@@ -742,7 +983,11 @@ def build_anomalies(
     principal_total: int,
     orphan_accounts: Sequence[OrphanAccountRef],
 ) -> tuple[Anomaly, ...]:
-    """把三类检查结果翻成人话，fail 在前、warn 次之、ok 不列。"""
+    """把三类检查结果翻成人话，fail 在前、warn 次之、ok 不列。
+
+    每条异常都带 `repair`：看板据此分成「能自动修 / 需要人决定 / 只能知道」三块，
+    「修复全部」只挑 `mode="auto"` 的，其余原样列进 skipped 交给人。
+    """
     anomalies: list[Anomaly] = []
 
     for table in tables:
@@ -763,6 +1008,8 @@ def build_anomalies(
                     baseline=baselines.get(table.table),
                     dirty_rows=dirty_rows.get(table.table),
                 ),
+                repair=table_repair_advice(table.table),
+                table=table.table,
             )
         )
 
@@ -775,6 +1022,7 @@ def build_anomalies(
                     f"principal 表 {principal_total} 行中 {principal_orphans} 行"
                     "没有任何 user_account/agent 引用"
                 ),
+                repair=ORPHAN_REPAIR["principal"],
             )
         )
 
@@ -787,6 +1035,9 @@ def build_anomalies(
                     f"capital_account #{account.id} 的 principal_id={account.principal_id} "
                     f"在 principal 表不存在，挂 {_money(account.cash)} 元现金"
                 ),
+                repair=ORPHAN_REPAIR["capital_account"],
+                subject_type="capital_account",
+                subject_id=account.id,
             )
         )
     if account_orphans > len(orphan_accounts[:ORPHAN_DETAIL_LIMIT]):
@@ -795,6 +1046,7 @@ def build_anomalies(
             Anomaly(
                 severity=ORPHAN_SEVERITY["capital_account"],
                 message=f"capital_account 另有 {remaining} 个孤儿账户未列出",
+                repair=ORPHAN_REPAIR["capital_account"],
             )
         )
 
@@ -807,7 +1059,11 @@ def build_anomalies(
         count = orphans.get(check, 0)
         if count:
             anomalies.append(
-                Anomaly(severity=ORPHAN_SEVERITY[check], message=template.format(n=count))
+                Anomaly(
+                    severity=ORPHAN_SEVERITY[check],
+                    message=template.format(n=count),
+                    repair=ORPHAN_REPAIR[check],
+                )
             )
 
     return tuple(
@@ -829,26 +1085,35 @@ __all__ = [
     "BASELINE_WINDOW",
     "INCOMPLETE_THRESHOLD",
     "INGESTED_AT_TABLES",
+    "LHB_PUBLISH_AFTER",
+    "LHB_TABLES",
     "MAX_REPAIR_DAYS",
     "MEDIAN_BASELINE_TABLES",
     "ORPHAN_CHECKS",
     "ORPHAN_DETAIL_LIMIT",
+    "ORPHAN_REPAIR",
     "ORPHAN_SEVERITY",
     "READ_PERMISSION",
     "REFERENCE_BASELINE_TABLES",
     "REPAIR_BY_TABLE",
     "SCHEDULE_CHECKS",
+    "SCHEDULE_REPAIR",
     "SCHEDULE_STATUS_SEVERITY",
+    "SECTOR_FLOW_REPAIR",
     "STATUS_SEVERITY",
     "TABLE_SPECS",
     "TRADE_DATE_TABLES",
     "UNREPAIRABLE_REASON",
+    "AccountArchiveFacts",
+    "AccountArchivePlan",
     "Anomaly",
     "DataHealthReport",
     "DataHealthStatus",
     "HealthSeverity",
     "OrphanAccountRef",
+    "RepairAdvice",
     "RepairKind",
+    "RepairMode",
     "RepairSpec",
     "ScheduleCheck",
     "ScheduleCheckSpec",
@@ -862,7 +1127,9 @@ __all__ = [
     "evaluate_schedule",
     "freshness_message",
     "median_baseline",
+    "plan_orphan_archive",
     "recent_trading_days",
     "schedule_anomalies",
     "trading_lag",
+    "waits_for_publish",
 ]

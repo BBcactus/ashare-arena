@@ -25,7 +25,11 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.query import reject_unknown_query_params
 from app.system.application.data_health import CalendarPort, GetDataHealth
-from app.system.application.data_repair import RepairDataHealth
+from app.system.application.data_repair import RepairAllDataHealth, RepairDataHealth
+from app.system.application.orphan_account_archive import (
+    ArchiveOrphanAccount,
+    audit_with,
+)
 from app.system.domain.config import WRITE_PERMISSION
 from app.system.domain.data_health import READ_PERMISSION
 from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
@@ -49,6 +53,22 @@ class RepairBody(BaseModel):
     )
     mode: Literal["dry_run", "apply"] = Field(
         default="dry_run", description="dry_run 只算计划；apply 才真正采集"
+    )
+
+
+class RepairAllBody(BaseModel):
+    """一键修复：表由服务端重新体检后挑，前端不传。"""
+
+    mode: Literal["dry_run", "apply"] = Field(
+        default="dry_run", description="dry_run 只算计划；apply 才真正采集"
+    )
+
+
+class ArchiveAccountBody(BaseModel):
+    """归档孤儿账户。默认 `dry_run`：只回预览，不动库。"""
+
+    dry_run: bool = Field(
+        default=True, description="true 只预览；false 才置 archived_at（只归档不删行）"
     )
 
 
@@ -107,3 +127,47 @@ async def admin_data_health_repair(
             "mode": body.mode,
         }
     )
+
+
+@router.post("/repair-all")
+async def admin_data_health_repair_all(
+    body: RepairAllBody,
+    _admin: _WriteDep,
+    session: _SessionDep,
+    request: Request,
+):
+    """一键修复：只修「能自动修」的表，其余异常原样列进 `skipped` 交给人决定。"""
+    calendar = _calendar(request)
+    if calendar is None:
+        raise DataUnavailable("交易日历不可用，无法判断数据新鲜度")
+    store = SqlDataHealthRepository(session)
+    result = await RepairAllDataHealth(
+        GetDataHealth(store, calendar),
+        RepairDataHealth(store, _container(request), calendar),
+    ).execute(mode=body.mode)
+    return api_ok(result.to_payload())
+
+
+@router.post("/orphan-accounts/{account_id}/archive")
+async def admin_archive_orphan_account(
+    account_id: int,
+    body: ArchiveAccountBody,
+    admin: _WriteDep,
+    session: _SessionDep,
+):
+    """归档一个孤儿账户：`dry_run`（默认）只回预览，`apply` 才写 `archived_at`。
+
+    只归档、绝不删行；有未平仓持仓或冻结资金一律拒绝并说明原因。
+    """
+    outcome = await ArchiveOrphanAccount(
+        SqlDataHealthRepository(session)
+    ).execute(
+        account_id,
+        dry_run=body.dry_run,
+        audit=audit_with(session),
+        actor_id=str(admin.user.id),
+        actor_name=f"admin:{admin.user.username}",
+    )
+    if outcome.applied:
+        await session.commit()
+    return api_ok(outcome.to_payload())
