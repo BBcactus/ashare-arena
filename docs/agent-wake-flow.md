@@ -2,7 +2,7 @@
 title: 唤醒流转与会话管理
 aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
 status: implemented
-updated: 2026-11-23
+updated: 2026-11-25
 tags: [domain/agent, domain/events, doc/design]
 code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
 ---
@@ -192,6 +192,29 @@ flowchart LR
 2026-11-23 诊断口径（`python -m scripts.diagnose_wakes`）：单 agent 单日最高 84 次，
 没有撞到 100 上限，所以这次不动 `max_wakes_per_day`；token 上限从 800k 抬到 100M
 是因为长会话一天百万起步，80 万会在下午把 agent 压成只读。
+
+### 1.8 存储层语义契约（由 `backend/tests/test_event_store_conformance.py` 固化）
+
+上面第 5 / 6 / 10 / 11 步的可靠性，全部压在三张表（`event` / `wake_queue` / `run_record`）的语义上。
+这些语义不写在 `SqlEventStore` 的方法注释里，而是由 `backend/tests/test_event_store_conformance.py`
+用 `EventStorePort` 的公开方法钉住——**换存储/换队列实现时照跑这组断言即可**（分片 S5，
+见 `docs/plan/core-assets-plan.md` §5.1；架构层视角见 `docs/architecture.md` §4.6）。
+
+| 对应步骤 | 契约 | 破约的后果 |
+|---|---|---|
+| 5 入队 | 同一 `(event_id, agent_id)` 只入队一次，重复入队返回 `False`，不产生第二条 | 重投/重放会叫醒两次，烧双倍 token |
+| 6 领取 | 一条唤醒离开 `queued` 后**不能被第二个消费者再领**（`claimed`/`running` 不是可领状态） | 两个 listener 同时跑同一轮，写操作重复 |
+| 11 失败 | 失败回队必须**复用同一行**、`attempts` 累计，到上限进 `dead`；不能丢、不能复制 | 失败被静默吞掉，或死信判定永远到不了 |
+| 10 收尾 | `run_record` 的 `running → ok/failed/timeout` 终态**不可回退**，`ended_at` 不被后到回调重置 | 运行时长/成功率统计被迟到回调改写 |
+| 11 失败 | 失败原因（`FailWake(reason=...)`）事后可查 | 死信只剩「失败了」，排查只能靠翻日志 |
+
+**当前两条不满足**（测试里标了 `@pytest.mark.xfail(strict=True)`，原因写在 reason 里）：
+
+- `SqlEventStore.close_run` 无终态守卫：已 `ok` 的 run 再 `close_run(state="running")` 会回到 running；
+- `FailWake` 的 `reason` 没有落库（三张表都没有该列），失败原因直接丢。
+
+两条都只加测试、没改生产代码：`backend/app/**` 在 `run.py` 的 watchfiles 监看范围内，盘中改动会重启后端
+打断采集；修的时候把 xfail 摘掉即可，`strict=True` 会在修好时以 XPASS 提醒。
 
 ## 2. 反例：一条事件为什么会被投给别人
 
