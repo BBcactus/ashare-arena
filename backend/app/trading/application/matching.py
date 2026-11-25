@@ -38,7 +38,15 @@ from app.shared.kernel.time import (
 )
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.events import order_event
-from app.trading.domain.matching import MatchPlan, book_gap, fee_delta, plan_fills
+from app.trading.domain.fill_probability import estimate_fill_probability
+from app.trading.domain.matching import (
+    MatchPlan,
+    QueueState,
+    book_gap,
+    fee_delta,
+    is_sealed,
+    plan_order_fills,
+)
 from app.trading.domain.models import (
     Account,
     BookView,
@@ -398,20 +406,83 @@ class OrderMatcher:
                     fresh.remaining_qty, position.frozen_qty, position.qty_available
                 )
 
-            plan = plan_fills(
+            # 贴板成交概率：只有贴板且挂在板价上才需要特征；缺特征 → None → 确定性队列。
+            probability: float | None = None
+            if self._settings.match_fill_probability_enabled and is_sealed(
+                book,
+                side=fresh.side,
+                limit_up=quote.limit_up,
+                limit_down=quote.limit_down,
+            ):
+                probability = estimate_fill_probability(
+                    await repo.load_fill_features(
+                        fresh.code,
+                        trade_date=book.trade_date or quote.trade_date,
+                        now=now,
+                    )
+                )
+
+            outcome = plan_order_fills(
                 side=fresh.side,
                 limit_price=fresh.price,
                 remaining_qty=fresh.remaining_qty,
                 book=book,
+                limit_up=quote.limit_up,
+                limit_down=quote.limit_down,
+                state=QueueState(
+                    queue_ahead=fresh.queue_ahead,
+                    ref_volume=fresh.queue_ref_volume,
+                    ref_seal=fresh.queue_ref_seal,
+                    queued_at=fresh.queued_at,
+                ),
+                let_ratio=self._settings.match_limit_up_let_ratio,
+                volume_now=quote.volume,
                 prior_amount=fresh.filled_amount,
                 cash_for_order=cash_for_order,
                 qty_for_order=qty_for_order,
-                limit_up=quote.limit_up,
-                limit_down=quote.limit_down,
+                queue_enabled=self._settings.match_queue_enabled,
+                fill_probability=probability,
+                order_key=str(fresh.id),
+                now=now,
             )
+            plan = outcome.plan
             for gap_code in plan.gaps:
                 summary.skip(f"{order.code}:{gap_code}")
+            if outcome.queued:
+                summary.queue_progress.append(
+                    {
+                        "code": fresh.code,
+                        "order_id": fresh.id,
+                        "queue_ahead": outcome.state.queue_ahead,
+                        "progressed": outcome.progressed,
+                        "volume_delta": outcome.volume_delta,
+                        "seal": outcome.seal_now,
+                        "filled_qty": sum(fill.qty for fill in plan.fills),
+                        "fill_probability": outcome.fill_probability,
+                        "fill_gated": outcome.fill_gated,
+                    }
+                )
+            # 队列状态与成交同事务落库：开板/关闸会清空，贴板每轮更新基准与剩余队列。
+            state_changed = (
+                fresh.queue_ahead,
+                fresh.queue_ref_volume,
+                fresh.queue_ref_seal,
+                fresh.queued_at,
+            ) != (
+                outcome.state.queue_ahead,
+                outcome.state.ref_volume,
+                outcome.state.ref_seal,
+                outcome.state.queued_at,
+            )
+            if state_changed:
+                fresh.queue_ahead = outcome.state.queue_ahead
+                fresh.queue_ref_volume = outcome.state.ref_volume
+                fresh.queue_ref_seal = outcome.state.ref_seal
+                fresh.queued_at = outcome.state.queued_at
             if not plan.fills:
+                if state_changed:
+                    await repo.save_order(fresh)
+                    await repo.commit()
                 return
 
             await self._settle(

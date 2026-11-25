@@ -7,8 +7,9 @@
 标的；其余标的的盘中明细没有消费方。
 
 优先级（守门顺序，超出上限时后面的先丢）：
-`position`（持仓，风控/估值要用）→ `watch`（agent 观察池，唤醒判定要用）
-→ `config`（运维手工指定）→ `active`（当日强势股池，只作补充）。
+`position`（持仓，风控/估值要用）→ `order`（有在途委托，贴板排队要封单量）
+→ `watch`（agent 观察池，唤醒判定要用）→ `config`（运维手工指定）
+→ `active`（当日强势股池，只作补充）。
 
 纯领域模块：只做归一化、去重、排序、截断，不连库不联网。
 """
@@ -25,6 +26,7 @@ from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.trading_rules import normalize_code
 
 SCOPE_POSITION = "position"
+SCOPE_ORDER = "order"
 SCOPE_WATCH = "watch"
 SCOPE_CONFIG = "config"
 SCOPE_ACTIVE = "active"
@@ -32,6 +34,7 @@ SCOPE_ACTIVE = "active"
 # 守门优先级：越靠前越先进入采集范围
 SCOPE_PRIORITY: tuple[str, ...] = (
     SCOPE_POSITION,
+    SCOPE_ORDER,
     SCOPE_WATCH,
     SCOPE_CONFIG,
     SCOPE_ACTIVE,

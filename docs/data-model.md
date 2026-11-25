@@ -1240,7 +1240,14 @@ submitted_at    timestamptz
 filled_at       timestamptz NULL
 cancelled_at    timestamptz NULL   -- 主动撤单时间
 expired_at      timestamptz NULL   -- 收盘废单时间（日终 15:05 作业写入）
+queue_ahead     int NULL           -- 贴板排队：本单前面还有多少股；NULL = 不在队列
+queued_at       timestamptz NULL   -- 首次入队时刻（队列基准的起点）
+queue_ref_volume bigint NULL       -- 上一快照的当日累计成交量（差分算区间成交）
+queue_ref_seal  int NULL           -- 上一快照的封单量（涨停价买一 / 跌停价卖一）
 ```
+
+> `queue_*` 四列是「贴板排队」状态（`docs/trading-engine.md` §5.1）：贴板时入队，
+> 开板/关闸/限价没到板即清空为 NULL；老订单与未贴板的单恒为 NULL，不参与任何账务。
 
 > `expired` = 收盘废单：A 股委托当日有效，收盘后未成交部分自动失效（不是撤单），
 > 与撤单走同一套解冻账务，事件 `trading.order_expired`。

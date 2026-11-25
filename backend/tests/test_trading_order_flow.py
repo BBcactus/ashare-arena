@@ -22,6 +22,7 @@ from app.trading.application.orders import (
 )
 from app.trading.application.portfolio import get_order as get_order_uc
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER, BreakerStatus
+from app.trading.domain.fill_probability import FillFeatures
 from app.trading.domain.kill_switch import CODE_KILL_SWITCH, KillSwitch
 from app.trading.domain.mandate import (
     CODE_DAILY_LOSS,
@@ -145,6 +146,10 @@ class FakeRepo:
 
     async def list_open_orders(self, limit: int = 50):
         return [o for o in self.orders.values() if o.status.is_open][:limit]
+
+    async def load_fill_features(self, code, *, trade_date, now):
+        """默认不给特征 → 撮合退化成确定性队列（概率测试自己塞 FakeFillRepo）。"""
+        return FillFeatures()
 
     async def add_trade(self, trade):
         self.trades.append(trade)
@@ -1384,3 +1389,257 @@ async def test_matcher_error_keeps_exception_type_in_summary():
     assert summary.scanned == 1
     assert summary.skipped == {"600000:error:RuntimeError": 1}
     assert summary.filled_orders == 0
+
+
+# ------------------------------------------------------- 贴板排队（item 209）
+
+
+def _limit_up_quote(volume: int | None) -> QuoteView:
+    return QuoteView(
+        code="600000",
+        name="浦发银行",
+        price=Decimal("10.00"),
+        prev_close=Decimal("9.09"),
+        limit_up=Decimal("10.00"),
+        limit_down=Decimal("8.18"),
+        as_of=NOW,
+        ingested_at=NOW,
+        trade_date=TODAY,
+        volume=volume,
+    )
+
+
+def _sealed_book(seal: int) -> BookView:
+    return BookView(
+        code="600000",
+        bids=(BookLevel(Decimal("10.00"), seal),),
+        asks=(),
+        ts=NOW,
+        ingested_at=NOW,
+        trade_date=TODAY,
+        source="test",
+    )
+
+
+async def _limit_up_buy_setup(volume: int = 1_000_000, *, repo=None):
+    repo = repo if repo is not None else FakeRepo()
+    repo.add_account(
+        Account(
+            id=None,
+            principal_id=1,
+            initial_capital=Decimal("100000.00"),
+            cash=Decimal("100000.00"),
+            withdrawable_cash=Decimal("100000.00"),
+        )
+    )
+    quote = _limit_up_quote(volume)
+    market = FakeMarket(quote)
+    await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(code="600000", side="buy", price=Decimal("10.00"), qty=1000),
+        now=NOW,
+    )
+    order = repo.orders[1]
+    return repo, market, order
+
+
+@pytest.mark.asyncio
+async def test_limit_up_buy_enters_queue_and_persists_state():
+    """贴板首轮只入队：记下封单量与累计成交基准，不成交。"""
+    repo, _market, order = await _limit_up_buy_setup(volume=1_000_000)
+    book = _sealed_book(1000)
+    matcher = _matcher(repo, FakeMarket(_limit_up_quote(1_000_000), book))
+    summary = MatchSummary()
+
+    await matcher._apply(
+        order=order, quote=_limit_up_quote(1_000_000), book=book, now=NOW, summary=summary
+    )
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.filled_qty == 0
+    assert fresh.queue_ahead == 1000
+    assert fresh.queue_ref_volume == 1_000_000
+    assert fresh.queue_ref_seal == 1000
+    assert fresh.queued_at == NOW
+    assert summary.filled_orders == 0
+    assert summary.skipped == {"600000:book.limit_up_queued": 1}
+    assert summary.queue_progress[0]["queue_ahead"] == 1000
+
+
+@pytest.mark.asyncio
+async def test_limit_up_buy_fills_after_queue_is_consumed():
+    """第二轮区间成交 2000 股吃掉前面 1000 股，剩余 1000 股成交在涨停价。"""
+    repo, _market, order = await _limit_up_buy_setup(volume=1_000_000)
+    book = _sealed_book(1000)
+    matcher = _matcher(repo, FakeMarket(_limit_up_quote(1_000_000), book))
+    await matcher._apply(
+        order=order,
+        quote=_limit_up_quote(1_000_000),
+        book=book,
+        now=NOW,
+        summary=MatchSummary(),
+    )
+
+    # 同一盘口快照、累计成交量前移 2000 股：只靠成交量推进（盘口 30 秒才更新一次）
+    quote = _limit_up_quote(1_002_000)
+    summary = MatchSummary()
+    fresh = repo.orders[order.id]
+    await matcher._apply(order=fresh, quote=quote, book=book, now=NOW, summary=summary)
+
+    filled = repo.orders[order.id]
+    assert filled.status is OrderStatus.FILLED
+    assert filled.filled_qty == 1000
+    assert filled.queue_ahead == 0
+    assert summary.filled_orders == 1
+    assert summary.filled_trades == 1
+    (trade,) = repo.trades
+    assert trade.price == Decimal("10.00")
+    assert repo.accounts[1].cash < Decimal("91000.00")
+    assert repo.positions[(1, "600000")].qty_total == 1000
+
+
+@pytest.mark.asyncio
+async def test_limit_up_buy_without_volume_never_advances():
+    """累计成交量拿不到 → 队列不推进（不猜 0），仍不成交。"""
+    repo, _market, order = await _limit_up_buy_setup(volume=None)
+    book = _sealed_book(1000)
+    matcher = _matcher(repo, FakeMarket(_limit_up_quote(None), book))
+
+    await matcher._apply(
+        order=order, quote=_limit_up_quote(None), book=book, now=NOW, summary=MatchSummary()
+    )
+    await matcher._apply(
+        order=repo.orders[order.id],
+        quote=_limit_up_quote(None),
+        book=book,
+        now=NOW,
+        summary=MatchSummary(),
+    )
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.queue_ahead == 1000
+    assert fresh.queue_ref_volume is None
+
+
+@pytest.mark.asyncio
+async def test_queue_disabled_restores_plain_limit_up_skip():
+    """关闸后回到旧口径：贴板只记 book.limit_up，不入队。"""
+    repo, _market, order = await _limit_up_buy_setup(volume=1_000_000)
+
+    @asynccontextmanager
+    async def scope():
+        yield repo
+
+    book = _sealed_book(1000)
+    matcher = OrderMatcher(
+        repo_scope=scope,
+        market=FakeMarket(_limit_up_quote(1_000_000), book),
+        settings=Settings(
+            dev_principal_id=1, matcher_force_session=True, match_queue_enabled=False
+        ),
+    )
+    summary = MatchSummary()
+    await matcher._apply(
+        order=order, quote=_limit_up_quote(1_000_000), book=book, now=NOW, summary=summary
+    )
+
+    fresh = repo.orders[order.id]
+    assert fresh.queue_ahead is None
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert summary.skipped == {"600000:book.limit_up": 1}
+
+
+class _FeatureRepo(FakeRepo):
+    """带贴板概率特征的假仓储：记录特征被读了几次。"""
+
+    def __init__(self, features: FillFeatures) -> None:
+        super().__init__()
+        self.features = features
+        self.feature_calls = 0
+
+    async def load_fill_features(self, code, *, trade_date, now):
+        self.feature_calls += 1
+        return self.features
+
+
+@pytest.mark.asyncio
+async def test_fill_probability_gates_front_of_queue(monkeypatch):
+    """排到队首但骰子没中 → 本轮不成交，队列位置保持 0、基准前移，下轮重抽。"""
+    repo = _FeatureRepo(FillFeatures(seal_ratio=0.02, sealed_minutes=10))
+    repo, _market, order = await _limit_up_buy_setup(volume=1_000_000, repo=repo)
+    book = _sealed_book(1000)
+    matcher = _matcher(repo, FakeMarket(_limit_up_quote(1_000_000), book))
+    monkeypatch.setattr(
+        "app.trading.domain.matching.bernoulli_uniform", lambda *_a, **_kw: 0.99
+    )
+
+    await matcher._apply(
+        order=order,
+        quote=_limit_up_quote(1_000_000),
+        book=book,
+        now=NOW,
+        summary=MatchSummary(),
+    )
+    summary = MatchSummary()
+    await matcher._apply(
+        order=repo.orders[order.id],
+        quote=_limit_up_quote(1_002_000),
+        book=book,
+        now=NOW,
+        summary=summary,
+    )
+
+    fresh = repo.orders[order.id]
+    assert fresh.status is OrderStatus.SUBMITTED
+    assert fresh.filled_qty == 0
+    assert fresh.queue_ahead == 0            # 位置没丢：下一轮仍在队首
+    assert fresh.queue_ref_volume == 1_002_000
+    assert repo.trades == []
+    assert repo.feature_calls == 2
+    assert summary.queue_progress[-1]["fill_probability"] == 0.08
+    assert summary.queue_progress[-1]["fill_gated"] is True
+
+
+@pytest.mark.asyncio
+async def test_fill_probability_switch_off_is_deterministic_queue():
+    """关掉概率模型 → 不读特征、排到就成交（纯确定性队列）。"""
+    repo = _FeatureRepo(FillFeatures(seal_ratio=0.5, sealed_minutes=240))
+    repo, _market, order = await _limit_up_buy_setup(volume=1_000_000, repo=repo)
+    book = _sealed_book(1000)
+
+    @asynccontextmanager
+    async def scope():
+        yield repo
+
+    matcher = OrderMatcher(
+        repo_scope=scope,
+        market=FakeMarket(_limit_up_quote(1_000_000), book),
+        settings=Settings(
+            dev_principal_id=1,
+            matcher_force_session=True,
+            match_fill_probability_enabled=False,
+        ),
+    )
+    await matcher._apply(
+        order=order,
+        quote=_limit_up_quote(1_000_000),
+        book=book,
+        now=NOW,
+        summary=MatchSummary(),
+    )
+    await matcher._apply(
+        order=repo.orders[order.id],
+        quote=_limit_up_quote(1_002_000),
+        book=book,
+        now=NOW,
+        summary=MatchSummary(),
+    )
+
+    fresh = repo.orders[order.id]
+    assert repo.feature_calls == 0
+    assert fresh.status is OrderStatus.FILLED
+    assert fresh.filled_qty == 1000

@@ -64,7 +64,12 @@ from app.marketdata.application.collect_news import CollectNews
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
-from app.marketdata.domain.snapshot import SCOPE_ACTIVE, SCOPE_POSITION, SCOPE_WATCH
+from app.marketdata.domain.snapshot import (
+    SCOPE_ACTIVE,
+    SCOPE_ORDER,
+    SCOPE_POSITION,
+    SCOPE_WATCH,
+)
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.quote_snapshot_repository import (
     SqlQuoteSnapshotRepository,
@@ -364,7 +369,7 @@ async def lifespan(app: FastAPI):
     if settings.sector_live_enabled:
         scheduler.add_daily_job("sector-flow-recon", time(15, 45), _reconcile_sector_flow)
 
-    # 盘中行情快照：持仓 ∪ agent 观察池 ∪ 当日强势股 ∪ 手工配置 → quote_tick / quote_book。
+    # 盘中行情快照：持仓 ∪ 在途委托 ∪ agent 观察池 ∪ 当日强势股 ∪ 手工配置 → quote_tick / quote_book。
     # 范围与上限是硬约束（全市场 5000+ 只每 30 秒会打爆库与上游），理由见
     # docs/collection-schedule.md「行情快照采集」。
     async def _position_codes() -> list[str]:
@@ -375,6 +380,11 @@ async def lifespan(app: FastAPI):
                     if position.qty_total > 0:
                         codes.add(position.code)
         return sorted(codes)
+
+    async def _order_codes() -> list[str]:
+        """有在途委托（submitted/partial）的代码：贴板排队要知道封单量怎么变。"""
+        async with trading.repo_scope() as repo:
+            return await repo.list_open_order_codes()
 
     async def _watch_codes() -> list[str]:
         async with session_scope() as session:
@@ -390,6 +400,7 @@ async def lifespan(app: FastAPI):
     snapshot_scope = CompositeSnapshotScope(
         [
             (SCOPE_POSITION, _position_codes),
+            (SCOPE_ORDER, _order_codes),
             (SCOPE_WATCH, _watch_codes),
             (SCOPE_ACTIVE, _active_codes),
         ]

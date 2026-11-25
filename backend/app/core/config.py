@@ -70,6 +70,16 @@ class Settings(BaseSettings):
     matcher_batch_size: int = 50
     matcher_book_max_age_seconds: float = 10.0  # 盘口年龄闸门（真实规则）
     matcher_force_session: bool = False  # dev 演示：非交易时段也撮合，盘前盘后跑
+    # 贴板排队（item 209）：涨停/跌停贴板时按队列推进，而不是一律不成交。
+    # 关掉 = 旧口径（贴板只记 book.limit_up / book.limit_down，不成交）。
+    match_queue_enabled: bool = True
+    # 撤单让位率：封单量每减少 1 股，假设有多少比例是撤单（让出队列位置）。
+    # 0（默认）最保守，只认区间成交量消耗；1.0 = 封单减少全按撤单算（可能重复计算成交）。
+    match_limit_up_let_ratio: float = 0.0
+    # 贴板成交概率（owner 2026-11-25）：排队到队首后，再按「封单强度 / 封板时长 /
+    # 开板次数」估一个 0~1 的放行概率，用 (order_id, 快照时间) 稳定哈希抽样。
+    # 关掉 = 纯确定性队列（排到就成交）。特征缺失时自动退化成确定性队列。
+    match_fill_probability_enabled: bool = True
     risk_quote_max_age_seconds: float = 60.0
 
     # 行情数据定时采集（system 域）
