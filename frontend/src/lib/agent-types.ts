@@ -92,6 +92,16 @@ export interface ChatFact {
   count: number;
 }
 
+/** `GET /api/v1/chat/active-turn`：该 agent 当前正在跑的一轮（没有就全 null）。 */
+export interface ActiveTurnFact {
+  batch_id: string | null;
+  session_id: string | null;
+  origin: string | null;
+  started_at: string | null;
+}
+
+export type ActiveTurnResult = ToolResult<ActiveTurnFact>;
+
 export interface WatchItem {
   id: number;
   code: string;

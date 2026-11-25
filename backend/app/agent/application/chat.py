@@ -89,6 +89,35 @@ class ListMessages:
         return [_message(m) for m in messages]
 
 
+class GetActiveTurn:
+    """该 agent 当前正在跑的一轮（没有就 `batch_id=null`）。
+
+    前端用它决定「要不要订阅 turn 事件流」：规则唤醒没有用户消息，派生不出 batch，
+    但这一轮同样有思考 / 工具调用事件。**只有 `run_record.state=running` 才返回**——
+    跑完立刻回 null，已结束的历史轮次不重放（否则每次进页面都要拉一遍旧流）。
+    只看服务端事实，不按消息时间猜「是不是还在跑」。
+    """
+
+    def __init__(self, repo: AgentRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, agent_id: int) -> dict:
+        turn = await self.repo.latest_running_turn(agent_id)
+        if turn is None:
+            return {
+                "batch_id": None,
+                "session_id": None,
+                "origin": None,
+                "started_at": None,
+            }
+        return {
+            "batch_id": turn.batch_id,
+            "session_id": turn.session_id,
+            "origin": turn.origin,
+            "started_at": to_beijing_iso(turn.started_at),
+        }
+
+
 class ListPendingDirectives:
     """还没被处理的用户指令（listener 合并发送用）。
 

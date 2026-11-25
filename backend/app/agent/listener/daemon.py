@@ -120,6 +120,20 @@ def parseable_output(text: str) -> str:
     return "\n".join(kept).strip()
 
 
+def turn_batch_of(item: Mapping[str, Any]) -> str:
+    """认领回执里这一轮的 turn batch。
+
+    载荷里的 `batch_id`（人工指令 `turn-{cmid}`）优先；平台规则唤醒没有用户消息，
+    回执顶层带 `turn-run-{run_id}`（见 `shared/events/domain/turn_batch.py`）。
+    老服务端没有顶层字段 → 空串，listener 照旧走「直接写 chat_message」的老路径。
+    """
+    return str(
+        (item.get("event_payload") or {}).get("batch_id")
+        or item.get("batch_id")
+        or ""
+    )
+
+
 def claim_tier(item: Mapping[str, Any], fallback: float) -> tuple[float, int, bool]:
     """认领回执的执行档位 → `(单 run 超时秒数, 续跑次数, 是否要求 checkpoint)`。
 
@@ -823,7 +837,9 @@ class Listener:
         # 这次投递只是 at-least-once 的重复——不跑 CLI、不写 reset、不写 error（写了就是
         # 又回放一条「已中断」/重复回答），直接 ack done(blocked) 结束这条唤醒。
         # 放在 mkdir / 取上下文之前：重复投递不该有任何副作用（item 168）。
-        batch_id = str((item.get("event_payload") or {}).get("batch_id") or "")
+        # 顶层 `batch_id` 是平台给这一轮的 turn batch（人工轮 = 载荷里的 turn-{cmid}，
+        # 规则唤醒 = turn-run-{run_id}）；载荷优先，保证人工语义不变。
+        batch_id = turn_batch_of(item)
         if batch_id and (await self.client.turn_state(batch_id))["finished"]:
             logger.info(
                 "batch %s 已有终态事件，重投跳过：session=%s", batch_id, session_id

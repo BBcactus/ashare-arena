@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.domain.models import (
+    ActiveTurn,
     AgendaItem,
     AgendaKind,
     AgendaStatus,
@@ -62,9 +63,25 @@ from app.agent.infrastructure.models import (
 )
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
+from app.shared.events.domain.models import RunState
+from app.shared.events.domain.turn_batch import turn_batch_for_wake
+from app.shared.events.infrastructure.models import Event as WakeEventRow
+from app.shared.events.infrastructure.models import RunRecord, WakeQueue
 from app.shared.infra.models import AuditLog as AuditLogRow
 
 _PLAN_STATUS_VALUES = frozenset(status.value for status in PlanStatus)
+
+_WAKE_SESSION_PREFIX = "wake:"
+
+
+def _wake_id_of(session_id: str) -> int | None:
+    """`run_record.session_id` 形如 `wake:{wake_id}`（`session_of`），解析回唤醒 id。"""
+    if not session_id.startswith(_WAKE_SESSION_PREFIX):
+        return None
+    try:
+        return int(session_id[len(_WAKE_SESSION_PREFIX) :])
+    except ValueError:
+        return None
 
 
 def _desk(row: DeskRow) -> Desk:
@@ -712,6 +729,40 @@ class SqlAgentRepository:
             replace(m, attachments=by_message.get(m.id, [])) if m.id in by_message else m
             for m in messages
         ]
+
+    async def latest_running_turn(self, agent_id: int) -> ActiveTurn | None:
+        """最近一条 `state=running` 的 run（规则唤醒的 batch 由 run 主键派生）。"""
+        run = (
+            await self.session.execute(
+                select(RunRecord)
+                .where(
+                    RunRecord.agent_id == agent_id,
+                    RunRecord.state == RunState.RUNNING.value,
+                )
+                .order_by(RunRecord.started_at.desc(), RunRecord.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if run is None:
+            return None
+        # 人工指令的 batch 写在唤醒事件载荷里（发布时生成的 turn-{cmid}），优先用它；
+        # 规则唤醒载荷没有 batch，按 run 主键派生，与 `/wakes/claim` 回执同一口径。
+        payload: dict | None = None
+        wake_id = _wake_id_of(run.session_id)
+        if wake_id is not None:
+            payload = (
+                await self.session.execute(
+                    select(WakeEventRow.payload)
+                    .join(WakeQueue, WakeQueue.event_id == WakeEventRow.id)
+                    .where(WakeQueue.id == wake_id)
+                )
+            ).scalar_one_or_none()
+        return ActiveTurn(
+            batch_id=turn_batch_for_wake(run.id, payload),
+            session_id=run.session_id,
+            origin=run.origin,
+            started_at=run.started_at,
+        )
 
     async def latest_chat_messages(
         self, *, agent_ids: list[int]

@@ -304,6 +304,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/chat/messages?after_id=&limit=` | 历史消息（id 升序，`after_id` 增量拉取，limit 1–200）；每条含 `attachments[]`（`url=/api/v1/chat/attachments/{id}`，需带凭证取） |
+| GET | `/chat/active-turn` | **当前正在跑的一轮**（agent 通道，item 219）：`{batch_id, session_id, origin, started_at}`，来自 `run_record.state=running`；没有在跑的轮次时 `batch_id=null`。规则唤醒没有用户消息、`/chat/messages` 派生不出 batch，前端据此订阅 `GET /turns/{batch_id}/events`；跑完立即回 null，**不重放**已结束的历史轮次，也不按消息时间猜「是不是还在跑」 |
 | POST | `/messages` | 发消息（幂等）`{content(≤4000, 只发附件时可为空), client_message_id?, trace_id?, attachments?}` → 落库 + 投 `human.directive`（payload 带附件摘要）；同 id 重试返回 `deduped:true`、不再唤醒、附件仍返回。**以 `/` 开头的正文不走这里** → 422 `chat.command_not_message`（斜杠指令走 `/chat/commands`，不透传给 CLI） |
 | POST | `/chat/commands` | **chat 原生指令**（item 202）`{text(≤200)}`：`/new` 归档当前 ACP 记录并清 `acp:<cli>` 与裸 `<cli>`（不唤醒）；`/resume [序号\|id]` 无参返回列表、带参切回（原样写回记录，下一轮走 `session/load`）。未知指令 422 `chat.unknown_command`；进行中的轮次返回 `applied:false` + `reason`；指令**不落 chat_message**，落库成功才写审计 `chat.command.new` / `chat.command.resume` |
 | GET | `/chat/acp-sessions` | `/resume` 的列表数据：`{command:"resume", list:true, supported, enabled, cli, limit:10, items:[{index, session_id, ended_at, turns, total_tokens, context_tokens, summary, current}], message}`；`supported=false` 表示当前执行端没有 ACP 适配器（仅 claude / codex） |
@@ -330,7 +331,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/events?types=&subject_type=&subject_id=&since=&limit=` | 事件流查询（可重放、可审计）。**按 agent 身份读时只返回「与自己有关」的事件**：`subject_type='agent'` 是别人、或 `payload.agent_id` 点名的不是自己 → 不返回；市场/交易/风控等公共事件照常返回 |
 | GET | `/events/{event_id}?trace_limit=50` | 单条事件详情 + 同 `trace_id` 上下游链路 `{event, chain, agent_id}`（活动流详情面板用） |
 | GET | `/agent/events/stream?agent_id=` | SSE 唤醒推送（listener 长连接，2s 心跳） |
-| POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once）；返回 `session_id/origin/access/event_type/event_payload` 与执行档位 `run_timeout_seconds/resume_limit/checkpoint_required`（来自角色 `run_profile`，item 111/S3），listener 据此写 prompt 并决定超时与续跑 |
+| POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once）；返回 `session_id/origin/access/event_type/event_payload/batch_id` 与执行档位 `run_timeout_seconds/resume_limit/checkpoint_required`（来自角色 `run_profile`，item 111/S3），listener 据此写 prompt 并决定超时与续跑。`batch_id`（item 219）是这一轮的 turn 事件流标识：人工指令 = 载荷里的 `turn-{client_message_id}`，平台规则唤醒 = `turn-run-{run_id}`（同一 run 重投复用，事件靠 `source_event_id` 幂等）；**只放在回执顶层，不写进 `event_payload`**（载荷会原样进 prompt） |
 | GET | `/wakes?status=&agent_id=` | 唤醒队列查看 |
 | POST | `/agent/wake/done` | 收尾 `{session_id, outcome, summary, next_at, token_used}`（幂等） |
 | POST | `/wakes/reap` | 超时代关（`timeout_seconds`，默认 300s）+ 超租约（120s）回队 + 孤儿行清理；响应 `{reaped, requeued, orphans, runs, wakes}`，`orphans` 按表分组 `{wake_queue, wake_policy, run_record, total}`，判据是 agent 行已不存在（不是软删） |

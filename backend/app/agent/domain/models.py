@@ -205,6 +205,22 @@ class ChatMessage:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class ActiveTurn:
+    """该 agent 当前正在跑的一轮（`run_record.state=running` 的只读投影）。
+
+    `batch_id` 是这一轮的 turn 事件流标识：人工指令是 `turn-{client_message_id}`，
+    平台规则唤醒没有用户消息，按 run 主键派生 `turn-run-{run_id}`（见
+    `shared/events/domain/turn_batch.py`）。前端只在有正在跑的轮次时才订阅它
+    （`GET /api/v1/chat/active-turn`），跑完返回 `None`，不重放历史流。
+    """
+
+    batch_id: str
+    session_id: str
+    origin: str
+    started_at: datetime
+
+
 class ConversationEventKind(StrEnum):
     """turn 事件流的载荷：SSE 只回放这些。
 

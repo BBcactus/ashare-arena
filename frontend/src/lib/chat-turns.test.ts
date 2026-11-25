@@ -84,3 +84,36 @@ test("当前 agent 最后一条用户消息没被回复时接上它的 batch", (
 
   assert.equal(derived.activeBatchId, "turn-2");
 });
+
+test("规则唤醒：没有用户消息，服务端说还在跑就订阅它的 batch", () => {
+  // 平台规则唤醒的轮次没有 user 消息，chat_message 里只有上几轮的 agent 回复；
+  // batch 只能来自服务端「这一轮还在跑」的事实（GET /chat/active-turn）
+  const items = [
+    message("agent", { batch_id: "turn-run-41" }),
+    message("agent", { batch_id: "turn-run-42" }),
+  ];
+
+  const derived = deriveChatTurns([], items, 4, "turn-run-43");
+
+  assert.equal(derived.activeBatchId, "turn-run-43");
+});
+
+test("规则唤醒结束（服务端回 null）时不订阅，历史轮次不重放", () => {
+  const items = [message("agent", { batch_id: "turn-run-42" })];
+
+  const derived = deriveChatTurns([], items, 4, null);
+
+  // 最后一条 agent 消息虽带 batch_id，但那一轮已经结束——订阅只会重放旧流
+  assert.equal(derived.activeBatchId, null);
+});
+
+test("用户轮优先于服务端的在跑轮次", () => {
+  const items = [message("user", { client_message_id: "c-1", batch_id: "turn-1" })];
+  const turns: AgentScopedTurn<TurnLike>[] = [
+    { agentId: 4, turn: turn("c-1", "turn-1") },
+  ];
+
+  const derived = deriveChatTurns(turns, items, 4, "turn-run-99");
+
+  assert.equal(derived.activeBatchId, "turn-1");
+});
