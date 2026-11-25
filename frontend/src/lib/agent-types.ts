@@ -104,12 +104,32 @@ export interface ActiveTurnFact {
 
 export type ActiveTurnResult = ToolResult<ActiveTurnFact>;
 
+/** 自选条件的三个维度（与后端 `app/agent/domain/watch.py` 的 CONDITION_METRICS 对齐）。 */
+export type WatchConditionMetric = "price" | "change_pct" | "limit_up" | "limit_down";
+
+export type WatchConditionOp = ">=" | "<=" | ">" | "<";
+
+/** 一条阈值。`value` 是字符串化的 Decimal：涨跌幅是比例（0.05 = 5%），价格是元。 */
+export interface WatchCondition {
+  metric: WatchConditionMetric;
+  op: WatchConditionOp;
+  value: string;
+}
+
+/** 命中后：every 每天再报（同一方向每日一次），once 只报一次并自动到期。 */
+export type WatchOnTrigger = "every" | "once";
+
 export interface WatchItem {
   id: number;
   code: string;
   name: string;
   source: WatchSource;
   note: string;
+  /** 到期时间（北京 ISO）；null = 不过期（历史数据） */
+  expires_at: string | null;
+  /** AND 语义；空数组 = 按涨跌停提醒 */
+  conditions: WatchCondition[];
+  on_trigger: WatchOnTrigger;
   created_at: string | null;
 }
 

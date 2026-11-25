@@ -84,7 +84,7 @@ code_anchor: []
 | **预设订阅（preset_subscriptions）** | 角色 / 打法上配的「选它就该关注这几条」的事件类型清单（`role.preset_subscriptions`、`playbook.template.preset_subscriptions`）。**只是默认值不是规则**：绑定角色时只在 agent 订阅为空时写入一次，之后用户与 agent 照常增删；已有订阅时只回 `suggested_subscriptions` 当建议，绝不覆盖。角色 ∪ 打法取并集去重，**`schedule.*` 不进预设**（agent 没声明 agenda 就不会有节律事件） |
 | **安全底线（safety floor）** | 带出预设时**必定附加**的 P0 事件集（`P0_SUBSCRIPTIONS`：owner 指令 / 熔断 / 亏损上限 / 计划失效 / 淘汰…）。按角色定制订阅不能顺手剪掉安全网，所以它不进角色的预设表、由带出逻辑统一附加 |
 | **事件（event）** | 平台与 agent 之间的最小通信单位（type/severity/subject_type/subject_id/payload/dedupe_key/origin/trace_id） |
-| **watch** | 观察条件（code/thesis/conditions/on_trigger/expires_at），命中生成事件或直接下单。**当前实现**：`watch_item` 已有 `conditions[]`（`{metric,op,value}`，AND，`price`/`change_pct`/`limit_up`/`limit_down`）、`on_trigger`（`every`/`once`）、`expires_at`；评估器判自定义阈值（`trigger=custom`）或客观涨跌停（`trigger=limit_up/limit_down`）并发 `market.watch_hit` 定向唤醒 owner。`once` 靠「命中即把 `expires_at` 置为命中时刻」实现，不额外存状态；`source=user` 自选仍不评估 |
+| **watch** | 观察条件（code/thesis/conditions/on_trigger/expires_at），命中生成事件或直接下单。**当前实现**：`watch_item` 已有 `conditions[]`（`{metric,op,value}`，AND，`price`/`change_pct`/`limit_up`/`limit_down`）、`on_trigger`（`every`/`once`）、`expires_at`（新增自选不传即默认 now+30 天，过去时间回 422；列可空以兼容历史数据）；评估器判自定义阈值（`trigger=custom`）或客观涨跌停（`trigger=limit_up/limit_down`）并发 `market.watch_hit` 定向唤醒 owner，**两类来源都评估**（`source=user` 是用户自选提醒，同样唤醒该条自选所属 agent）。`once` 靠「命中即把 `expires_at` 置为命中时刻」实现，不额外存状态 |
 | **trigger_card** | watch 触发瞬间的市场快照（price/vwap/pct/l2/orderbook_imbalance/tape_1m/bounce/sector_rank） |
 | **agenda** | agent 自己排的"回头要查"（agenda_item：kind/question/due_at/priority/status），到期生成事件 |
 | **desk** | agent 工作台（thesis/watchlist/open_questions/constraints/last_review） |

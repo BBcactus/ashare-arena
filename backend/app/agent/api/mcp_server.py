@@ -1352,9 +1352,10 @@ async def plan_update(
     "参数：code 6 位代码；note 为什么盯；source 固定 agent；"
     "conditions 自定义阈值列表 [{metric,op,value}]，metric=price|change_pct|limit_up|limit_down，"
     "op=>=|<=|>|<，change_pct 用比例（0.05=5%），多条之间 AND；不传则只判客观涨跌停；"
-    "on_trigger=every（每交易日再发）|once（只发一次）；expires_at 到期时间 ISO，过期不再判。"
+    "on_trigger=every（每交易日再发）|once（只发一次）；expires_at 到期时间 ISO，"
+    "省略默认 30 天后到期，必须晚于当前时间（过去时间回 422）。"
     "返回：fact.code/conditions/on_trigger/expires_at。"
-    "失败：重复添加幂等返回；条件/时间格式非法 400，按提示改参数重试。"
+    "失败：重复添加幂等返回；条件/时间格式非法 400，到期时间已过 422，按提示改参数重试。"
 )
 async def watch_create(
     code: Annotated[str, Field(description="6 位股票代码")],
@@ -1368,7 +1369,8 @@ async def watch_create(
         str, Field(description="every 每交易日再发 / once 只发一次")
     ] = "every",
     expires_at: Annotated[
-        str | None, Field(description="到期时间 ISO，过期不再评估，可省略")
+        str | None,
+        Field(description="到期时间 ISO，省略默认 30 天后；必须晚于当前时间"),
     ] = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {"code": code, "note": note, "source": source}
