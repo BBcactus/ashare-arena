@@ -759,11 +759,17 @@ class SqlEventStore:
         `WHERE state = 'running'` 是终态守卫：迟到/重复的收尾回调（重投、超时代关与
         listener 回调撞车）命中 0 行即**幂等空操作**，不会把已 `ok` 的 run 拉回别的
         状态，也不会重置 `ended_at`。契约见 `docs/agent-wake-flow.md` §1.8 第 10 条。
+
+        唯一的例外是 **token 账**：命中终态守卫、而库里这一轮还是「未计量」、这次又
+        真带了实测用量时，走 :meth:`backfill_run_usage` 把明细补上（item 224）。
+        因为 agent 在轮内自己调 MCP `wake_done` 会先一步把账关成「未计量」（那个入口
+        拿不到 token 数），listener 进程退出时才带着实测用量回调——不补写就等于把这
+        一轮的用量丢掉，预算只能按估算的 5 万记。
         """
         usage, charge = billed(
             usage, token_used=token_used, unmeasured_run_tokens=unmeasured_charge
         )
-        await self.session.execute(
+        closed = await self.session.execute(
             update(RunRecordRow)
             .where(RunRecordRow.id == run_id, RunRecordRow.state == RunState.RUNNING.value)
             .values(
@@ -783,6 +789,51 @@ class SqlEventStore:
                 ended_at=ended_at or now_utc(),
             )
         )
+        if closed.rowcount == 0:
+            await self.backfill_run_usage(run_id, usage=usage)
+
+    async def backfill_run_usage(self, run_id: int, *, usage: TokenUsage) -> bool:
+        """把**迟到的实测用量**补写到已关账的 run 上（item 224）。
+
+        为什么会有迟到：`origin=scheduler/rule/agenda` 的自动唤醒轮，agent 在轮内自己
+        调 MCP `wake_done` 收尾——那个入口只有 `session_id/outcome/summary`，拿不到
+        token 数，于是这一轮先被记成「未计量」（`usage_source='unmeasured'`，预算按
+        `DEFAULT_UNMEASURED_RUN_TOKENS` 估算入账）。listener 进程退出时 `client.done()`
+        才带着 `RunResult.token_usage` 回调，用户轮那条路（listener 收尾）本来就是正常
+        的，两边差的就是这一步补写。
+
+        口径：
+        - 只补 `token_*` / `usage_source`，**不动** `state/outcome/summary/ended_at`
+          （谁先关的账算谁的，重投与代关的幂等语义不变）；
+        - 只接受 `usage.measured=True`：未计量回调不许覆盖，也绝不写估算值；
+        - 只补一次（`token_measured = false` 进 WHERE）：重复投递不累加、不翻倍，
+          先到的那份实测快照为准（同一轮的多条 usage 已在 listener 侧按「取最大累计
+          值」归一，见 `listener/usage.py` 的 `grown`）。
+
+        返回是否真的写入了一行（用于路由层回执与排查）。
+        """
+        if not usage.measured:
+            return False
+        result = await self.session.execute(
+            update(RunRecordRow)
+            .where(
+                RunRecordRow.id == run_id,
+                RunRecordRow.state != RunState.RUNNING.value,
+                RunRecordRow.token_measured.is_(False),
+            )
+            .values(
+                # 实测用量按实际值入账：`charge()` 对 measured 就是总量
+                token_used=usage.total,
+                token_measured=True,
+                token_input=usage.input,
+                token_output=usage.output,
+                token_cache_read=usage.cache_read,
+                token_cache_write=usage.cache_write,
+                token_billed=usage.total,
+                usage_source=usage.source,
+            )
+        )
+        return bool(result.rowcount)
 
     async def list_reapable_runs(
         self,

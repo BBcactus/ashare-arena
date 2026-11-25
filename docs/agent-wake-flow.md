@@ -207,6 +207,7 @@ flowchart LR
 | 11 失败 | 失败回队必须**复用同一行**、`attempts` 累计，到上限进 `dead`；不能丢、不能复制 | 失败被静默吞掉，或死信判定永远到不了 |
 | 10 收尾 | `run_record` 的 `running → ok/failed/timeout` 终态**不可回退**，`ended_at` 不被后到回调重置 | 运行时长/成功率统计被迟到回调改写 |
 | 11 失败 | 失败原因（`FailWake(reason=...)`）事后可查 | 死信只剩「失败了」，排查只能靠翻日志 |
+| 10 收尾 | 终态 run 的 `token_*` **允许且只允许补写一次**：迟到回调带实测用量时补齐（`token_measured` false→true），未计量回调不许覆盖 | 自动唤醒轮的真实用量被 5 万估算顶替，预算与成本视图失准（item 224） |
 
 **上面最后两条曾经不满足，item 215 已补齐**（原来钉着 `@pytest.mark.xfail(strict=True)`，现在断言原样保留、标记已摘）：
 
@@ -224,6 +225,30 @@ flowchart LR
 「这一轮失败了」这个事实；系统侧卡死由 `ReapTimeouts` 按心跳活性判。真接上要先在 listener 侧区分退出码
 并新增一次上报——生造一条「随时会失败」的服务端路径只会制造假失败。契约（重试退避 + 原因落库）由
 conformance 与单测直接调 `FailWake` 钉住，接上时实现不用再动。
+
+### 1.8.1 token 账为什么允许「补写一次」（item 224）
+
+终态守卫（上面第 10 条）管的是 `state` / `outcome` / `ended_at`，**不管 token 列**——这两件事在同一轮里
+由**两条不同的上报路径**先后来写：
+
+| 谁 | 什么时候 | 带 token 吗 | 落到哪 |
+|---|---|---|---|
+| agent 轮内调 MCP `wake_done`（`backend/app/agent/api/mcp_server.py` 的 `wake_done` 工具） | 每轮收尾时 agent 自己调 | ❌ 只有 `session_id/outcome/summary` | `run_record` 先关成 `token_measured=false` + `token_billed=50000`（估算） |
+| listener 进程退出时 `client.done(...)`（`backend/app/agent/listener/daemon.py` 的 `_run_session` 收尾） | 幂等收尾 | ✅ `RunResult.token_usage`（四个计数 + `source`） | 补写 `token_input/output/cache_*` / `token_billed` / `usage_source` |
+
+人工对话轮（owner 发消息那种）agent 不调 `wake_done`，由 listener 一次收尾，所以从来不出问题；
+`origin=scheduler/rule/agenda` 的自动轮两条路径都会走，先到的那条没有 token 数——**这就是 item 224 里
+「`token_measured=false` 而同一轮 SSE 里明明有 `usage` 事件」的成因**。
+
+所以 `SqlEventStore.close_run` 命中终态守卫时不是纯空操作，而是转 `backfill_run_usage`：
+
+- 只改 token 列，`state/outcome/ended_at` 保持第一次收尾的值；
+- 只接受 `usage.measured=True`，且 `WHERE token_measured = false`（重投不累加、先到的实测快照为准）；
+- 未计量回调（比如服务端代关补发）一律不改：把实测值覆盖回 5 万估算等于把预算里的真实消耗抹掉。
+
+`CompleteWake` 的幂等分支（`backend/app/shared/events/application/wake.py`）负责调这次补写，回执里带
+`usage_backfilled` 便于排查。两条 transport 的归一（ACP `usage_update` 累计快照 / CLI `result` usage）
+都在 listener 侧（`backend/app/agent/listener/usage.py` 的 `grown`），服务端只认归一后的四个计数。
 
 ## 2. 反例：一条事件为什么会被投给别人
 

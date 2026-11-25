@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -321,6 +322,24 @@ class FakeStore:
             started_at=run.started_at,
             ended_at=ended_at or self._now,
         )
+
+    async def backfill_run_usage(self, run_id: int, *, usage: TokenUsage) -> bool:
+        """与 `SqlEventStore.backfill_run_usage` 同口径（item 224）：终态 + 未计量 + 实测才补。"""
+        run = self.runs[run_id]
+        if not usage.measured or run.state == RunState.RUNNING.value or run.token_measured:
+            return False
+        self.runs[run_id] = replace(
+            run,
+            token_used=usage.total,
+            token_measured=True,
+            token_input=usage.input,
+            token_output=usage.output,
+            token_cache_read=usage.cache_read,
+            token_cache_write=usage.cache_write,
+            token_billed=usage.total,
+            usage_source=usage.source,
+        )
+        return True
 
     async def list_reapable_runs(
         self,

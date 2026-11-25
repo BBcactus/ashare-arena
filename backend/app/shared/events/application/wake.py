@@ -245,13 +245,20 @@ class CompleteWake:
         if run is None:
             raise NotFound("会话不存在", detail={"session_id": session_id})
         if run.state != RunState.RUNNING.value:
-            # 幂等：重复收尾不再改账
+            # 幂等：重复收尾不再改 state/outcome/summary。**但迟到的实测用量要补写**：
+            # agent 轮内自己调 MCP `wake_done` 会先一步把账关成「未计量」（那个入口
+            # 没有 token 数），listener 进程退出时才带着真实用量回调。不补写就等于把
+            # 这一轮的真实消耗丢掉、预算按估算值记（item 224）。
+            backfilled = usage is not None and await self.store.backfill_run_usage(
+                run.id, usage=usage
+            )
             await self.store.commit()
             return {
                 "run_closed": True,
                 "outcome": run.outcome,
                 "next_scheduled": None,
                 "idempotent": True,
+                "usage_backfilled": backfilled,
             }
         await self.store.close_run(
             run.id,
@@ -272,6 +279,7 @@ class CompleteWake:
             "summary": summary,
             "next_scheduled": to_beijing_iso(next_at) if next_at else None,
             "idempotent": False,
+            "usage_backfilled": False,
         }
 
 

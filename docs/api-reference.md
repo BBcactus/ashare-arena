@@ -333,7 +333,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/agent/events/stream?agent_id=` | SSE 唤醒推送（listener 长连接，2s 心跳） |
 | POST | `/wakes/claim` | 认领唤醒（`FOR UPDATE SKIP LOCKED`，at-least-once）；返回 `session_id/origin/access/event_type/event_payload/batch_id` 与执行档位 `run_timeout_seconds/resume_limit/checkpoint_required`（来自角色 `run_profile`，item 111/S3），listener 据此写 prompt 并决定超时与续跑。`batch_id`（item 219）是这一轮的 turn 事件流标识：人工指令 = 载荷里的 `turn-{client_message_id}`，平台规则唤醒 = `turn-run-{run_id}`（同一 run 重投复用，事件靠 `source_event_id` 幂等）；**只放在回执顶层，不写进 `event_payload`**（载荷会原样进 prompt） |
 | GET | `/wakes?status=&agent_id=` | 唤醒队列查看 |
-| POST | `/agent/wake/done` | 收尾 `{session_id, outcome, summary, next_at, token_used}`（幂等） |
+| POST | `/agent/wake/done` | 收尾 `{session_id, outcome, summary, next_at, token_used}`（幂等）。**token 账允许补写一次**：`run_record` 已终态、库中该轮还是 `token_measured=false`、这次带了实测 `token_input/output/cache_read/cache_write` 时补写（仅 token 列，`state/outcome/ended_at` 不动），回执 `fact.usage_backfilled=true`；未计量回调不覆盖实测值（item 224，见 `agent-wake-flow.md` §1.8.1） |
 | POST | `/wakes/reap` | 超时代关（`timeout_seconds`，默认 300s）+ 超租约（120s）回队 + 孤儿行清理；响应 `{reaped, requeued, orphans, runs, wakes}`，`orphans` 按表分组 `{wake_queue, wake_policy, run_record, total}`，判据是 agent 行已不存在（不是软删） |
 | GET | `/agent/subscription` | agent 读自己的订阅（契约同 `/my/agents/{id}/subscription`），MCP `subscribe_list` 走这条 |
 | PATCH | `/agent/subscription` | **部分更新**：body 只带要改的 `on` / `where` / `priority` / `budget`，缺省字段保持原值；没有策略行时 `on` 必填。写审计 `agent.subscription.update`（`actor_type=agent`） |
