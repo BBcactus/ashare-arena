@@ -43,6 +43,8 @@ class NotificationKind(StrEnum):
     BUST = "bust"
     CONTEST = "contest"
     ANOMALY = "anomaly"
+    #: 执行端失联（item 204）：本机 listener 没了，agent 不再跑任何节律
+    LISTENER = "listener"
     TEST = "test"
 
 
@@ -61,6 +63,7 @@ NOTIFICATION_KIND_LABELS: dict[NotificationKind, str] = {
     NotificationKind.BUST: "爆仓",
     NotificationKind.CONTEST: "赛况",
     NotificationKind.ANOMALY: "异常",
+    NotificationKind.LISTENER: "执行端",
     NotificationKind.TEST: "测试消息",
 }
 

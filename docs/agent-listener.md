@@ -321,6 +321,61 @@ payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`）
 - **老 listener 兼容靠能力标记**：`capabilities` 不含 `run_liveness` 的通道，其 run 只走 6 小时硬上限，
   行为与改造前一致——升级服务端不会把老 listener 的 run 90 秒杀掉。
 
+### 12.1 平台侧：失联检测（`system.listener_lost`）
+
+心跳停了怎么知道「它死了」而不是「它只是没活干」？看**最后一次心跳距今多久**。
+判定是纯函数（`identity/application/presence.py::classify_listener`），四态：
+
+| `listener_state` | 条件 | 语义 |
+|---|---|---|
+| `online` | 静默 ≤ 90s | 在线（心跳 30s × 3） |
+| `stale` | 90s < 静默 ≤ 300s | 略微迟到，不提示（可能正在升级/重启） |
+| `lost` | 静默 > 300s | **执行端失联**：本机没有进程在跑了 |
+| `absent` | 从没打过心跳 | 装过但从没连上，与「失联」分开 |
+
+默认阈值（可用环境变量调）：`LISTENER_WATCH_INTERVAL_SECONDS=60`（巡检间隔）、
+`LISTENER_LOST_THRESHOLD_SECONDS=300`（判失联）、`LISTENER_MANUAL_AFTER_SECONDS=1800`
+（超过 30 分钟仍没回来 → `listener_need_manual`，建议人工上手）。
+
+巡检挂在**既有的进程内调度器**上，不另起线程模型：`system/application/scheduler.py::DataScheduler`
+的 interval job `listener-watch`（`backend/app/main.py` 里与 `agenda-dispatch` / `wake-reap` 同一处注册）：
+
+```python
+async def _watch_listeners() -> dict:
+    async with session_scope() as session:
+        return await WatchListeners(SqlIdentityRepository(session), SqlEventStore(session)).execute()
+
+if settings.listener_watch_enabled:
+    scheduler.add_interval_job("listener-watch", settings.listener_watch_interval_seconds, _watch_listeners)
+```
+
+`WatchListeners.execute()` 每轮做的事：读全部 `bridge_channel(kind="listener")` → 逐个 `classify_listener`
+→ 命中 `lost` 的投一条 `system.listener_lost`（P1，dedupe_key 带**最后一次心跳时间**，所以同一段静默只喊一次）
+→ 通知域按 `NOTIFY_EVENT_TYPES` 把它渲染成一条 owner 站内信。返回 `{checked, lost, manual, alerted, failed}`，
+进任务的运行记录；**单个 agent 出异常只 `failed += 1`，不中断整轮**，整个 job 的异常由调度器兜住——
+巡检自己是观测器，不能变成新的故障源。
+
+三条边界（写在这里省得下次重新推）：
+
+- **不新建表**。「谁在跑」的唯一真源是 `bridge_channel.last_seen_at`；再存一张 `listener_status` 表就是两个真源，
+  早晚漂移。历史交给事件中枢（`system.listener_lost` 可查可重放）。
+- **平台不能远程拉起本机进程**。所以文案只写「已尝试自动恢复」（本机 `run.cmd` 看门狗那一层），
+  绝不写「已重启」——平台没有、也不该有那个能力。
+- **不投「恢复」事件**。新心跳进来就是恢复，前端读 `listener_state` 自动变回 `online`，
+  多一类事件只会多一份要维护的状态机。
+
+### 12.2 前端：两处红，不打扰
+
+| 位置 | 触发条件 | 形态 |
+|---|---|---|
+| `/chat` 顶部 | 任一 agent `listener_state === "lost"`（且未删除） | 一条 `Alert variant="destructive"` 横条：谁 / 最后心跳时间（静默多久）/ 已尝试自动恢复·需要人工处理；多个时「首个名字 等 N 个 agent」 |
+| 会话列表 / 通讯录头像 | 同上 | 头像右下角红点（盖掉绿/灰在线点），副标题写「执行端失联」 |
+
+判定全在后端：前端只按 `listener_state` 渲染，自己不再算一遍阈值（否则会出现「后端说失联、前端说在线」）。
+列表 30 秒刷新一次，**恢复后红条与红点自动消失**，没有「已读」「关闭」按钮，也不弹窗——
+失联是状态，不是一次性事件。`stale` 与 `absent` 一律不提示：前者是正常抖动，后者是「还没装」，
+该在接入向导里说，不该在对话页长红。
+
 ## 13. 安装器（`python -m app.agent.listener.installer`）
 
 常驻进程不该靠"记一条 uvicorn 命令"来跑。安装器把「装成开机自启 + 证明它活着 + 失败回滚」做成一件事。
@@ -734,6 +789,101 @@ ashare-arena-agent 以带上本 agent 的凭据`），让人知道工具为什�
 `status` 只有 `ok/error` 两态，塞第三种前端 `ToolCallStatus` 认不出来，卡会一直停在
 「运行中」。**真正的工具失败不受影响**——`failed` 依旧是 `tool_result.status=error` 的红卡
 （`tests/test_acp_transport.py::test_mapper_maps_tool_call_and_result` 守住这条）。
+
+### 13.11 `run.cmd` 是看门狗循环，不是单次启动（item 204）
+
+2026-11-25 00:02:55，agent 4（awu-beta）的 listener **静默死亡**：日志没有 traceback、没有退出行，
+进程就没了，平台也不知道——直到有人手工重装。根因不是某一处 bug，而是**没有任何一层负责「它该一直在」**：
+schtask `ArenaAgentListener-<id>`（`/SC ONLOGON`）只负责「开机启动一次」，`run.cmd` 里是一行
+`python -m app.agent.listener`，进程退出后没有人再拉起。
+
+现在 `render_run_script` 生成的 `run.cmd` 是一个循环（`backend/app/agent/listener/installer.py`）：
+
+```
+@echo off
+:arena_restart
+  call :arena_now ARENA_T0
+  python -m app.agent.listener ... >> listener.log 2>&1
+  set "ARENA_RC=%ERRORLEVEL%"
+  ...
+  goto arena_restart
+:arena_end
+```
+
+退避规则（**不是**固定 5 秒死循环，否则崩一次就是一场风暴）：
+
+| 情形 | 行为 |
+|---|---|
+| 退出码 `0` / `2` / `77` | 正常收尾 / 重复启动 / 找不到 apikey——**不重启**，`exit /b` 收工 |
+| 这次跑满 ≥ 600 秒 | 视为「稳定过一段」，快速失败计数清零 |
+| 上次存活 < 600 秒 | 记为一次快速失败，计数 +1 |
+| 快速失败 ≤ 5 次 | 每次都等 **5 秒**再起（短暂网络抖动 / 升级够用，不吵） |
+| 第 6 次起 | 指数退避：5s → 10s → 20s → 40s → 80s → 160s，**封顶 300 秒** |
+
+每次重启都往 `listener.log` 写一行，带次数、退出码、等待时长：
+
+```
+[2026-11-25 00:10:03.12] watchdog 重启（第 3 次，退出码 1，20 秒后重试）
+```
+
+**两处 cmd 语法坑（本机真机跑出来才发现的，回归测试写死了）**：
+
+1. `set /a x=5*(1<<n)`：`<<` 被 cmd 当成重定向，报「系统找不到指定的文件」，**整个脚本当场退出**
+   ——正是「看起来装了守护、其实第 6 次崩溃就彻底没了」。所以退避用 `:arena_double` 循环逐次 `*2`，
+   不用移位。
+2. 退避那几行**不能放进 `( … )`**：cmd 进入括号块时整体展开一次，块内 `set /a ARENA_SHIFT=…` 的
+   新值对同一块里的 `%ARENA_SHIFT%` 不可见，展开成空串后报 `6 was unexpected at this time`，
+   同样直接干掉脚本。改用 `goto arena_wait` / `goto arena_double` 跳转，每行各自展开。
+
+真机冒烟（临时目录、假后端、`python -m app.agent.listener` 必然 401 退出，脚本连跑 80 秒）：
+
+```
+[周三 2026/11/25  9:00:42.06] watchdog 重启（第 1 次，退出码 1，5 秒后重试）
+…（第 2–5 次同样 5 秒）…
+[周三 2026/11/25  9:01:09.29] watchdog 重启（第 6 次，退出码 1，10 秒后重试）
+[周三 2026/11/25  9:01:19.78] watchdog 重启（第 7 次，退出码 1，20 秒后重试）
+[周三 2026/11/25  9:01:40.36] watchdog 重启（第 8 次，退出码 1，40 秒后重试）
+```
+
+删掉 `api-key` 再跑：只写一行「找不到 apikey 文件」，进程退出、**不再拉起**（退出码 77）。
+
+**为什么等待用 `ping -n` 而不是 `timeout /t`**：计划任务没有控制台，`timeout` 在无 stdio 时
+立刻返回（`ERROR: Input redirection is not supported`），等于没有等待——退避形同虚设，反而变成
+快速重启风暴。`ping -n N 127.0.0.1` 在无控制台时照常阻塞约 N-1 秒，是 cmd 里唯一可靠的 sleep。
+
+**Linux/macOS 不加这层**：POSIX 分支仍是 `exec python ...`，守护交给
+`systemd --user` 的 `Restart=on-failure` / `RestartSec=10`。两层重启叠加会变成
+「退避窗口里被 systemd 立刻拉起」，白算退避。
+
+**它救不了什么**：整机宕机、CLI 侧长期 401、apikey 被删（后者按 77 故意不重启，避免刷日志）。
+这些只能靠平台侧检测 + 站内信（§12.1）。
+
+### 13.12 codex 的 `config.toml` 片段：只打印，不代写（item 204）
+
+`install --cli codex` 结束时会打印一段可复制的 `~/.codex/config.toml` 片段（同一份也落在
+`~/.arena-runs/listener/agent-<id>/codex-config.toml.snippet`），内容来自 `GET /api/v1/agent/bootstrap`
+的 `mcp_servers`（渲染逻辑是纯函数 `installer/codex_config.py::render_codex_toml_snippet`）：
+
+```toml
+# 由 `python -m app.agent.listener.installer install --cli codex` 打印，**安装器不会自动写入**
+# 这里**故意没有 key**：agent 的凭据是本机文件 ~/.arena-runs/agent-4/api-key，
+# 由 listener 启动时自己读。
+[mcp_servers.ashare-arena]
+url = "http://127.0.0.1:8700/api/v1/mcp"
+bearer_token_env_var = "ARENA_AGENT_KEY"
+```
+
+三条取舍：
+
+1. **不自动改写用户的配置文件**。`~/.codex/config.toml` 是**用户**的文件：可能已有同名 MCP
+   （撞名时 codex 会整份丢掉我们的 server，见 13.10）、可能是别的工具生成的、可能被 dotfiles 同步。
+   安装器偷偷改它 = 在别人的文件上做不可见的手改，出问题时没人知道是谁动的。所以只渲染，人看一眼再粘。
+2. **片段里不写 owner 的 key**。agent 的凭据是本机 `api-key` 文件，由 listener 每次启动自己读；
+   写进 `config.toml` 就等于把凭据摊在一个会备份、会同步、会被贴进 issue 的普通文本里，
+   而且 owner 看到一份带 key 的配置会误以为「平台把 owner 的凭据下发给 agent 了」——权限边界被文本抹平。
+   片段里只出现环境变量名 `ARENA_AGENT_KEY`，值由人自己导出（片段注释里给了 PowerShell 与 bash 两种写法）。
+3. **撞名按 `RENAME_SUFFIX` 改名**（`ashare-arena-agent`），与运行期 `acp/codex_mcp.py` 的避让规则
+   共用同一份常量（`acp/mcp_names.py`），不另造第二套命名规则。
 
 ## 14. 从服务器安装（用户视角，无需仓库）
 

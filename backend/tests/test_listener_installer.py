@@ -672,3 +672,54 @@ def test_status_reports_state_before_install(spec: InstallSpec, monkeypatch) -> 
     assert payload["task_registered"] is False
     assert payload["running"] is False
     assert payload["log_tail"] == []
+
+
+# ---------------------------------------------------------------- 看门狗循环（item 204）
+
+
+def test_run_script_windows_is_a_watchdog_loop(spec: InstallSpec) -> None:
+    """run.cmd 必须是守护循环而不是一次 exec：静默死亡没人拉起就是 item 204 的原始事故。"""
+    script = installer.render_run_script(spec)
+    assert ":arena_restart" in script
+    assert "goto arena_restart" in script
+    # 每次重启必须留一行字：日志里什么都没有才是最难查的那种死法
+    assert "watchdog 重启（第 %ARENA_RESTARTS% 次" in script
+    # 快速失败要退避，且封顶 5 分钟，不能变成崩溃风暴
+    assert ":arena_double" in script
+    assert 'if %ARENA_WAIT% gtr 300 set "ARENA_WAIT=300"' in script
+    # 等待用 ping 而不是 timeout：计划任务没有控制台时 timeout 会立刻返回
+    assert "ping -n %ARENA_PING% 127.0.0.1" in script
+    assert "timeout /t" not in script
+    # 用「两次取秒相减」判这轮跑了多久（不依赖启动时刻变量被循环改坏）
+    assert "call :arena_now ARENA_T0" in script and "call :arena_now ARENA_T1" in script
+
+
+def test_run_script_avoids_cmd_syntax_traps(spec: InstallSpec) -> None:
+    """两处 cmd 语法坑（本机真机跑过才发现的），写死不许回归。
+
+    1) 不用 `set /a x=5*(1<<n)`：`<<` 被当成重定向，报「系统找不到指定的文件」，脚本当场退出；
+    2) 退避那几行不放进 `( … )`：块在进入时整体展开，块内 `set /a` 的新值对同块里的
+       `%VAR%` 不可见，空串会让 `if  gtr 6` 报 “6 was unexpected at this time”。
+    """
+    script = installer.render_run_script(spec)
+    assert "<<" not in script
+    assert "6 was unexpected" not in script  # 只是防注释里复制了这句反过来误导
+    # 退避的每一行都是顶层语句（行首无缩进），不在括号块里
+    for line in script.splitlines():
+        if "ARENA_SHIFT" in line or "ARENA_WAIT" in line:
+            assert not line.startswith("  "), f"退避语句不该在括号块里：{line!r}"
+
+
+def test_run_script_does_not_restart_after_human_stop(spec: InstallSpec) -> None:
+    """0/2/77 是人主动停或 key 缺失：这时再拉起 = 每 5 秒刷一行日志。"""
+    script = installer.render_run_script(spec)
+    for code in ("0", "2", "77"):
+        assert f'if "%ARENA_RC%"=="{code}" goto arena_end' in script
+    assert ":arena_end" in script
+
+
+def test_codex_snippet_is_only_for_codex(spec: InstallSpec, monkeypatch) -> None:
+    called: list[int] = []
+    monkeypatch.setattr(installer, "fetch_bootstrap", lambda *_a, **_kw: called.append(1))
+    assert installer.codex_config_snippet(spec) == ""
+    assert called == []  # 非 codex 连网络都不碰

@@ -4,7 +4,13 @@
  * `severity` 与事件中枢同源：0=P0 / 1=P1 / 2=P2。`read_at` 为 null 即未读。
  */
 
-export type NotificationKind = "risk_alert" | "bust" | "contest" | "anomaly";
+export type NotificationKind =
+  | "risk_alert"
+  | "bust"
+  | "contest"
+  | "anomaly"
+  // 执行端失联（item 204）：本机 listener 没了，agent 不再跑节律
+  | "listener";
 
 export interface NotificationItem {
   id: number;
@@ -39,6 +45,7 @@ export const NOTIFICATION_KINDS: { value: NotificationKind; label: string }[] = 
   { value: "bust", label: "爆仓" },
   { value: "contest", label: "赛况" },
   { value: "anomaly", label: "异常" },
+  { value: "listener", label: "执行端" },
 ];
 
 export function kindLabel(kind: string): string {

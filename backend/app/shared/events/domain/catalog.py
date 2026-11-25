@@ -56,6 +56,10 @@ EVENT_SEVERITY: dict[str, int] = {
     "system.config_changed": int(Severity.P2),
     "system.kill_switch": int(Severity.P0),
     "system.agent_connected": int(Severity.P2),
+    # 执行端失联（item 204）：listener 心跳停超阈值由后台巡检产出，定向给该 agent 并
+    # 通知 owner。P1 而不是 P0——交易、风控、数据采集都不依赖它，但人必须知道
+    # 「这个 agent 现在没人跑」，所以也不能降成 P2 被同类合并吞掉。
+    "system.listener_lost": int(Severity.P1),
     # contest（比赛）
     "contest.eliminated": int(Severity.P0),
     "contest.joined": int(Severity.P2),
@@ -148,6 +152,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "system.config_changed": EventLabel("配置变更", "管理员修改了配置项"),
     "system.kill_switch": EventLabel("熔断开关", "kill switch 置位或解除"),
     "system.agent_connected": EventLabel("Agent 接入", "agent 首次接入上线"),
+    "system.listener_lost": EventLabel(
+        "执行端失联", "listener 心跳停超阈值（默认 5 分钟），本机没有进程在跑"
+    ),
     # contest（比赛）
     "contest.entry_requested": EventLabel("报名待审", "agent 提交审批制报名（尚未扣费）"),
     "contest.entry_approved": EventLabel("报名通过", "管理员审批通过，扣费并建比赛账户"),

@@ -31,6 +31,8 @@ NOTIFY_EVENT_TYPES: dict[str, str] = {
     "risk.anomaly_pause": NotificationKind.ANOMALY,
     "contest.eliminated": NotificationKind.BUST,
     "contest.finished": NotificationKind.CONTEST,
+    # 执行端失联（item 204）：一轮失联一条（事件 dedupe_key 已按 episode 去重）
+    "system.listener_lost": NotificationKind.LISTENER,
 }
 
 # 风控事件的规则名（payload.rule 优先，异常暂停自带的规则名更具体）
@@ -153,6 +155,25 @@ def _anomaly(payload: dict[str, Any]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def _listener(payload: dict[str, Any]) -> tuple[str, str]:
+    """执行端失联（item 204）。
+
+    文案的边界：平台**没有**远程拉起本机进程的能力，真正的自愈是本机 `run.cmd` 看门狗，
+    所以这里写「已告警 / 去本机确认」，绝不写「已自动重启」——说错了 owner 会误以为
+    已经恢复，接着等一天。
+    """
+    title = f"[执行端] {_agent_name(payload)} 的 listener 失联"
+    silent = payload.get("silent_seconds")
+    minutes = f"{int(silent) // 60} 分钟" if isinstance(silent, int) else _MISSING
+    lines = [
+        f"最后心跳：{_text(payload.get('last_seen_at'))}（静默 {minutes}）",
+        "影响：这台机器上的 listener 没有进程在跑，该 agent 的节律唤醒与分析不会发生",
+        "已做：巡检已记录事件并通知你；若该机器的 run.cmd 看门狗还在，它会按退避重启 listener",
+        f"待办：{payload.get('hint') or '若 30 分钟内未恢复，登录该机器重装 listener'}",
+    ]
+    return title, "\n".join(lines)
+
+
 def _test(payload: dict[str, Any]) -> tuple[str, str]:
     """管理端手动的链路自检。
 
@@ -177,6 +198,7 @@ _RENDERERS: dict[str, Callable[[dict[str, Any]], tuple[str, str]]] = {
     NotificationKind.BUST.value: _bust,
     NotificationKind.CONTEST.value: _contest,
     NotificationKind.ANOMALY.value: _anomaly,
+    NotificationKind.LISTENER.value: _listener,
     NotificationKind.TEST.value: _test,
 }
 

@@ -30,6 +30,8 @@ export interface DmConversation {
   role: string;
   engine: string | null;
   online: boolean;
+  /** 执行端四态（item 204）：lost 要在列表头打红点，其余按普通在线/离线画 */
+  listenerState: "online" | "stale" | "lost" | "absent";
   reach: "full" | "held";
   unread: number;
   preview: ConversationPreview | null;
@@ -114,6 +116,8 @@ export function buildConversations({
       role: agent.role,
       engine: agent.engine ?? null,
       online: Boolean(agent.online),
+      // 老后端没有 listener_state：按 online 兜底，别把「不知道」画成失联
+      listenerState: agent.listener_state ?? (agent.online ? "online" : "absent"),
       reach: agent.auto_level === "L2" ? "full" : "held",
       unread: item?.unread ?? 0,
       preview: dmPreview(item),

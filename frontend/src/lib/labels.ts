@@ -623,6 +623,7 @@ export type NotificationKind =
   | "bust"
   | "contest"
   | "anomaly"
+  | "listener"
   | "test";
 
 export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
@@ -630,6 +631,7 @@ export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
   bust: "爆仓",
   contest: "赛况",
   anomaly: "异常",
+  listener: "执行端",
   test: "测试消息",
 };
 
