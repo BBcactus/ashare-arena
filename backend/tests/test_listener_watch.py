@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 from app.identity.application.listener_watch import (
@@ -24,7 +24,6 @@ from app.identity.application.presence import (
     classify_listener,
     presence_map,
 )
-from app.shared.kernel.time import now_utc
 
 
 class FakeStore:
@@ -74,12 +73,16 @@ class ExplodingRepo(FakeRepo):
             1: SimpleNamespace(last_seen_at=None),
             # last_seen_at 是字符串而不是 datetime → classify 里减法会抛 TypeError
             2: SimpleNamespace(last_seen_at="2026-11-25T00:02:55+08:00"),
-            3: SimpleNamespace(last_seen_at=now_utc() - timedelta(hours=2)),
+            # 3 号必须跟巡检用同一个假时钟 `_now()`：拿 now_utc() 混进去，
+            # 真实时间一旦晚于 _now()+2h，silent 变负数被夹成 0 就成了 online，
+            # 这条「脏数据算 lost、其余照常」的断言会随运行时刻变红。
+            3: SimpleNamespace(last_seen_at=_now() - timedelta(hours=2)),
         }
 
 
 def _now() -> datetime:
-    return datetime(2026, 11, 25, 9, 30, tzinfo=now_utc().tzinfo)
+    """整份用例共用的假时钟；所有 last_seen_at 都必须由它派生，别掺真实时间。"""
+    return datetime(2026, 11, 25, 9, 30, tzinfo=UTC)
 
 
 def test_heartbeat_within_ttl_is_online() -> None:
