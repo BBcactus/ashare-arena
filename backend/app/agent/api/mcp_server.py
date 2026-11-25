@@ -1495,6 +1495,8 @@ async def room_noop(
     description="收尾（每轮必须调）：session_id + outcome(acted 做了事|noop 没动|blocked 被拒)，"
     "summary 写下轮需要的上下文，next_at 可排下一次。"
     "不调则按超时分档回收（agent 会话档默认 6 小时，到时记 timeout 并重排）。"
+    "token 用量不在这里报：listener 进程退出时带着 CLI 自报的 usage 回写，"
+    "所以本工具先关的账是「未计量」，真实用量稍后补上（不用你操心，也别自己编数）。"
     "返回：fact.session_id/status。失败：session 已关也返回成功（幂等）。"
 )
 async def wake_done(

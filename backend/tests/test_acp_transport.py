@@ -25,6 +25,7 @@ from app.agent.listener.acp import (
 )
 from app.agent.listener.runner import CHAT_DISALLOWED_TOOLS
 from app.agent.listener.turn import TurnWriter
+from app.agent.listener.usage import TokenUsage
 
 # ---------------------------------------------------------------- 选择与解析
 
@@ -605,6 +606,58 @@ def test_usage_from_prompt_result_prefers_quota_token_count() -> None:
 def test_usage_from_prompt_result_returns_none_without_counts() -> None:
     assert acp.usage_from_prompt_result({"stopReason": "end_turn"}) is None
     assert acp.usage_from_prompt_result({"usage": {}}) is None
+
+
+def test_usage_update_snapshots_are_maxed_not_summed() -> None:
+    """ACP 的 `usage_update` 是**累计快照**：一轮里两条通知取大，不能相加。
+
+    真机（item 224，`turn-run-1029`）一轮就有两条 usage 事件：先是一条只有
+    `cost_usd=5.0153` 的未计量通知，再是带四个计数的实测快照。口径：
+
+    - 未计量的那条不许把 `measured` 翻成 true，也不许把计数写成 0（它说的是「花了
+      5.0153 美元」，不是「消耗 0 token」）；
+    - 实测快照之间取大（相加会把上下文算两遍，预算直接翻倍）。
+    """
+    usage = TokenUsage().grown(
+        acp.token_usage_of({"source": "acp", "cost_usd": 5.0153, "measured": False})
+    )
+    assert usage.measured is False
+    assert usage.total == 0
+
+    usage = usage.grown(
+        acp.token_usage_of(
+            {
+                "source": "acp",
+                "measured": True,
+                "input_tokens": 373_270,
+                "output_tokens": 2_936,
+                "cache_read_tokens": 968_832,
+                "cache_write_tokens": 0,
+            }
+        )
+    )
+    assert usage.measured is True
+    assert (usage.input, usage.output, usage.cache_read, usage.cache_write) == (
+        373_270,
+        2_936,
+        968_832,
+        0,
+    )
+    assert usage.total == 1_345_038
+
+    # 再来一条更大的累计快照（真机是 `session/prompt` 响应里的分项）：取大，不累加
+    usage = usage.grown(
+        acp.token_usage_of(
+            {
+                "source": "acp",
+                "measured": True,
+                "input_tokens": 400_000,
+                "output_tokens": 3_000,
+                "cache_read_tokens": 968_832,
+            }
+        )
+    )
+    assert usage.total == 400_000 + 3_000 + 968_832
 
 
 async def test_run_acp_streaming_missing_adapter_reports_error(tmp_path: Path) -> None:

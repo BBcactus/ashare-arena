@@ -268,6 +268,21 @@ class EventStorePort(Protocol):
         再调是幂等空操作（不抛、不改 state、不重置 `ended_at`）——at-least-once 下
         迟到的回调不能被当成第二次收尾。`failure_reason` 只在 failed/timeout 时有意义，
         落库后经 `RunRecord.failure_reason` 事后可查（conformance 契约）。
+
+        唯一的例外是 token 账：命中终态守卫、库里这一轮还是 `token_measured=False`、
+        这次又带了实测用量时，补写 `token_*`（见 `backfill_run_usage`）。因为 agent
+        在轮内自己调 MCP `wake_done` 会先一步关账（那个入口没有 token 数），listener
+        退出时才是真实用量到达的时刻——不补写就等于把这一轮丢掉。
+        """
+        ...
+
+    async def backfill_run_usage(self, run_id: int, *, usage: TokenUsage) -> bool:
+        """把迟到的**实测**用量补写到已关账的 run 上（item 224）。
+
+        只改 `token_*` / `usage_source`，不动 `state/outcome/ended_at`；只接受
+        `usage.measured=True`，且只补一次（`token_measured=False` 进 WHERE，重复投递
+        不累加）。返回是否真的写入。未计量的回调一律返回 `False`——估算值由
+        `close_run` 负责，这里不许凭空造数。
         """
         ...
 

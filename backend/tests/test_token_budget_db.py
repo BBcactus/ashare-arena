@@ -190,6 +190,16 @@ class LiveSchema:
         ).mappings().one()
         return dict(row)
 
+    async def run_state(self, run_id: int) -> tuple[str, str | None, Any]:
+        """(state, outcome, ended_at)——补写实测用量时用来钉「状态/收尾时间没被动过」。"""
+        row = (
+            await self.session.execute(
+                text("SELECT state, outcome, ended_at FROM run_record WHERE id = :rid"),
+                {"rid": run_id},
+            )
+        ).mappings().one()
+        return row["state"], row["outcome"], row["ended_at"]
+
 
 async def _claim(
     session: Any, *, limits: BudgetLimits
@@ -383,3 +393,120 @@ async def test_room_id_makes_room_budget_sum_work() -> None:
         since = NOW - timedelta(hours=1)
         assert await store.sum_room_tokens_since(OTHER_ROOM_ID, since) == 700
         assert await store.sum_room_tokens_since(OTHER_ROOM_ID + 1, since) == 0
+
+
+# --------------------------------------------- 迟到的实测用量（item 224）
+
+
+async def _open_scheduler_run(live: LiveSchema, *, session_id: str = "wake:1645") -> int:
+    """开一条**自动唤醒**（`origin=scheduler`）的运行账，返回 run.id。"""
+    from app.shared.events.infrastructure.sql_store import SqlEventStore
+
+    run = await SqlEventStore(live.session).open_run(
+        agent_id=AGENT_ID, session_id=session_id, origin="scheduler", access="held"
+    )
+    await live.session.commit()
+    return run.id
+
+
+async def test_scheduler_agent_wake_done_then_listener_usage_backfills_tokens() -> None:
+    """自动唤醒轮：agent 轮内调 MCP `wake_done`（拿不到 token 数）先关账，listener 退出
+    时才带着 ACP 实测用量回调 → token 列必须补成真实值，5 万估算被覆盖。
+
+    这就是 item 224 的现象：`run_record.token_measured=false` + `token_billed=50000`，
+    而同一轮 SSE 里明明有 `usage` 事件（`measured=true`）。
+    """
+    async with LiveSchema() as live:
+        from app.shared.events.application.wake import CompleteWake
+        from app.shared.events.infrastructure.sql_store import SqlEventStore
+
+        store = SqlEventStore(live.session)
+        run_id = await _open_scheduler_run(live)
+
+        # ① 轮内 MCP 工具：只有 outcome/summary，没有 token 数（真机 turn-run-1029 第一次收尾）
+        first = await CompleteWake(store).execute(
+            session_id="wake:1645", outcome="acted", summary="看完盘，挂了两笔条件单"
+        )
+        assert first["idempotent"] is False
+        unmeasured = await live.run_columns(run_id)
+        assert unmeasured["token_measured"] is False
+        assert unmeasured["token_billed"] == 50_000  # 估算入账，不是 0
+        assert unmeasured["usage_source"] == "unmeasured"
+        state_before = await live.run_state(run_id)
+
+        # ② listener 收尾：ACP `usage_update` 的累计快照（真机 turn-run-1029 第二次收尾）
+        acp = TokenUsage(
+            input=373_270,
+            output=2_936,
+            cache_read=968_832,
+            cache_write=0,
+            measured=True,
+            source="acp",
+        )
+        second = await CompleteWake(store).execute(
+            session_id="wake:1645", outcome="acted", usage=acp
+        )
+
+        assert second["idempotent"] is True  # 状态机没重开
+        assert second["usage_backfilled"] is True  # 但 token 账补上了
+        columns = await live.run_columns(run_id)
+        assert columns["token_measured"] is True
+        assert columns["token_input"] == 373_270
+        assert columns["token_output"] == 2_936
+        assert columns["token_cache_read"] == 968_832
+        assert columns["token_cache_write"] == 0
+        assert columns["token_billed"] == acp.total == 1_345_038  # 不再按 5 万估算
+        assert columns["token_used"] == 1_345_038  # 历史列同步
+        assert columns["usage_source"] == "acp"
+        # 补写只补 token 账：state/outcome/ended_at 仍是第一次收尾的值
+        assert await live.run_state(run_id) == state_before
+
+
+async def test_late_unmeasured_callback_never_overwrites_measured_usage() -> None:
+    """先到的实测用量不许被后到的未计量回调覆盖回估算值。
+
+    at-least-once 下 listener 的 `done` 会重投；重投的那份如果没有 usage（比如服务端
+    代关补发），把它写成 5 万估算就等于把预算里的真实消耗抹掉。
+    """
+    async with LiveSchema() as live:
+        from app.shared.events.application.wake import CompleteWake
+        from app.shared.events.infrastructure.sql_store import SqlEventStore
+
+        store = SqlEventStore(live.session)
+        run_id = await _open_scheduler_run(live)
+        measured = TokenUsage(input=1_000, output=200, measured=True, source="claude-result")
+        await CompleteWake(store).execute(session_id="wake:1645", outcome="acted", usage=measured)
+        billed_columns = await live.run_columns(run_id)
+        assert billed_columns["token_billed"] == 1_200
+
+        late = await CompleteWake(store).execute(
+            session_id="wake:1645", outcome="acted", usage=TokenUsage.unmeasured("unmeasured")
+        )
+
+        assert late["idempotent"] is True
+        assert late["usage_backfilled"] is False
+        assert await live.run_columns(run_id) == billed_columns
+
+
+async def test_repeated_measured_snapshots_are_not_summed() -> None:
+    """同一条 run 的补写只发生一次：重投的实测快照**不累加**，先到的那份为准。
+
+    「取最大（累计快照）/不累加」在 listener 侧由 `TokenUsage.grown` 保证，这里钉的是
+    服务端不重复入账——否则重投一次预算就翻倍。
+    """
+    async with LiveSchema() as live:
+        from app.shared.events.application.wake import CompleteWake
+        from app.shared.events.infrastructure.sql_store import SqlEventStore
+
+        store = SqlEventStore(live.session)
+        run_id = await _open_scheduler_run(live)
+        first = TokenUsage(input=1_000, output=200, measured=True, source="acp")
+        await CompleteWake(store).execute(session_id="wake:1645", outcome="acted", usage=first)
+        again = await CompleteWake(store).execute(
+            session_id="wake:1645",
+            outcome="acted",
+            usage=TokenUsage(input=5_000, output=900, measured=True, source="acp"),
+        )
+
+        assert again["usage_backfilled"] is False
+        assert (await live.run_columns(run_id))["token_billed"] == 1_200

@@ -163,6 +163,34 @@ class FakeStore:
             last_heartbeat_at=run.last_heartbeat_at,
         )
 
+    async def backfill_run_usage(self, run_id: int, *, usage: TokenUsage) -> bool:
+        """与 `SqlEventStore.backfill_run_usage` 同口径（item 224）：终态 + 未计量 + 实测才补。"""
+        run = self.runs[run_id]
+        if not usage.measured or run.state == RunState.RUNNING.value or run.token_measured:
+            return False
+        self.runs[run_id] = RunRecord(
+            id=run.id,
+            agent_id=run.agent_id,
+            session_id=run.session_id,
+            state=run.state,
+            outcome=run.outcome,
+            failure_reason=run.failure_reason,
+            token_used=usage.total,
+            started_at=run.started_at,
+            ended_at=run.ended_at,
+            origin=run.origin,
+            access=run.access,
+            last_heartbeat_at=run.last_heartbeat_at,
+            token_measured=True,
+            token_input=usage.input,
+            token_output=usage.output,
+            token_cache_read=usage.cache_read,
+            token_cache_write=usage.cache_write,
+            token_billed=usage.total,
+            usage_source=usage.source,
+        )
+        return True
+
     async def list_reapable_runs(
         self,
         *,

@@ -110,6 +110,10 @@ class FakeRunStore:
         self.closed.append((run_id, state))
         self.failure_reasons.append(failure_reason)
 
+    async def backfill_run_usage(self, run_id: int, *, usage: TokenUsage) -> bool:
+        """本 fake 只关心「谁被代关」，不建账；补写口径见 `SqlEventStore.backfill_run_usage`。"""
+        return False
+
     async def update_wake(self, wake_id: int, **changes: object) -> None:
         self.wake_updates.append((wake_id, str(changes.get("status")), dict(changes)))
 

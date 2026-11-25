@@ -12,6 +12,17 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：自动唤醒轮的 token 记账不再被 5 万估算顶替（item 224，2026-11-25）
+
+- 为什么做：owner 实测两条自动唤醒轮（`run_record.id=1024` agent 4 codex / `id=1029` agent 3 claude，都是 `origin=scheduler`）跑完是 `token_measured=false` + `token_billed=50000` + 四个计数全 0 + `usage_source='unmeasured'`，但**同一轮的 SSE 里明明有 `usage` 事件**（`turn-run-1029` 两条、`turn-run-1024` 一条，`measured:true` / `source:"acp"`）。人工对话轮正常。listener 日志也证明 listener 侧拿对了：`turn.tokens session=wake:1645 cli=claude measured=True total=1345038`、`wake:1642 cli=codex measured=True total=2649987`——**真值在服务端被丢弃**。
+- 根因（一条链）：自动唤醒轮 agent 会在轮内自己调 MCP `wake_done`（`backend/app/agent/api/mcp_server.py` 的 `wake_done`，只发 `session_id/outcome/summary`，**没有 token 数**）→ `WakeDoneBody.to_usage()` 四个计数全 `None` → `TokenUsage.unmeasured("unmeasured")` → `close_run` 落 `token_measured=false` + `token_billed=DEFAULT_UNMEASURED_RUN_TOKENS=50000`。listener 进程退出时 `client.done(..., usage=usage.wire())` 带着实测用量再回调，命中 `CompleteWake` 的 `run.state != RUNNING` 幂等分支直接 return（`backend/app/shared/events/application/wake.py`），真实用量被丢掉。真机佐证：`turn-run-1029` 的 `ended_at=08:04:24.563` **早于**该轮 text/usage/done 事件（08:04:27–08:04:31）。人工轮 agent 不调 `wake_done`，由 listener 一次收尾，所以从来没出问题——差别只在「谁先关账」。
+- 修法（服务端补写，不是让 `wake_done` 别关账）：`SqlEventStore.close_run` 命中终态守卫（`rowcount==0`）时转新方法 `backfill_run_usage`——只改 `token_*` / `usage_source`，`state/outcome/ended_at` 保持第一次的值；只接受 `usage.measured=True` 且 `WHERE token_measured=false`（重投不累加，先到的实测快照为准，未计量回调不许把实测值覆盖回估算）。`CompleteWake` 的幂等分支负责调它，回执新增 `usage_backfilled`。为什么不让 `wake_done` 只标记 outcome 等 listener 关账：listener 进程卡死/崩掉时 run 会一直 `running`，`ReapTimeouts` 会把 agent 已经报过 `acted` 的轮记成 `timeout`，并把真实用量彻底丢掉——补写更小也更符合「at-least-once 迟到回调」的既有契约。
+- 两种 transport 的口径（listener 侧早已归一，本片只钉契约）：ACP 的 `usage_update` 是**累计快照**（`TokenUsage.grown` 逐项取大，不累加；`session/prompt` 响应里的分项再 `grown` 一次，claude-agent-acp 0.110.1 的 `usage_update` 通知只带上下文窗口与 cost）；CLI 的 `result` usage 走 `StreamParser` 的「同调用内取大、跨调用相加」。未计量时只带 `usage_source`，绝不写 0 也不写 5 万当真实值。
+- 契约同步：`docs/agent-wake-flow.md` §1.8 表格加「终态 run 的 token 账允许且只允许补写一次」一行 + 新增 §1.8.1 说明两条上报路径的时序；`EventStorePort.backfill_run_usage` 进 port 文档；4 个 fake store（`tests/test_event_hub.py` / `test_run_liveness.py` / `test_task_timeouts.py` / `test_wake_timeout_retry.py`）补齐方法；MCP `wake_done` 工具描述写明「token 用量不在这里报，别自己编数」。**未改表结构**（列已够用）、**未改历史数据**（不回填）。
+- 验证（本 worktree 原文）：`pytest -q` → `3019 passed, 1 skipped, 15 warnings in 70.66s`；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。新增 4 条：`test_scheduler_agent_wake_done_then_listener_usage_backfills_tokens`（scheduler 轮两条路径先后收尾 → `token_measured=true` / `token_billed=1345038` / state 与 ended_at 不变）、`test_late_unmeasured_callback_never_overwrites_measured_usage`、`test_repeated_measured_snapshots_are_not_summed`（真库 `test_token_budget_db.py`）、`test_usage_update_snapshots_are_maxed_not_summed`（ACP 快照取大口径，`test_acp_transport.py`）。
+- 真机：合入 develop 后给 agent 排一次自动唤醒，`run_record.token_*` 与 `usage` 事件数值对照见 PR 正文。
+- 未做 / 风险：①`token_billed` 对已在生产库里的自动轮历史行仍是 5 万估算（不回填，owner 未要求）；②同一 run 若两条**不同**的实测快照先后到达，先到的为准（不取大）——listener 侧已按轮归一，正常情况下不会发生；③`total_cost_usd` 来自 ACP 的 `usage_update.cost`（claude 有、codex 无），与 token 计数**同源不同字段**，本片未动。
+
 ### ✅ 已落地：prompt 只读审计 P0——每轮快照上报 + 后台按轮查看（item 221，2026-11-25）
 
 - 为什么做：owner 想确认 agent 那轮到底收到什么，只能登机器翻 `.arena-runs/.../prompt.md`；本片把「实际组装的 prompt」按轮落库，并给管理后台只读查询。设计见 `docs/prompt-management.md` §5–§9。
