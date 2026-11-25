@@ -19,7 +19,7 @@ code_anchor: []
 - **拿不到行情不阻断建 watch**：端口缺席 / 该代码无报价 / 源抛 `DataUnavailable` → 三列全 `NULL` 并照常返回成功。「快照缺失」≠「价格为 0」，也不该让用户因为行情源抖动加不了自选。
 - **序列化口径**：`_item()` 把 Decimal 量化到库列小数位再转字符串（`"10.5000"` / `"0.051200"`）。不量化的话同一条 watch 刚建时（内存 Decimal 原样）与再读时（`Numeric` 回读补位）会给出两种写法，前端对比/缓存会莫名不一致。
 - 迁移 `20261237_watchprice01`（父 `20261236_driftalign01`，单头）：只 `add_column` 三列 + 反向 `drop_column`；历史行三列为 NULL，不猜历史价。
-- 验证（本 worktree 原文）：`alembic upgrade head` → `alembic current` / `alembic heads` 均 `20261237_watchprice01`；`pytest tests -q` → 待填；新增 `tests/test_watch_add_price.py`（AddWatch 有行情 / 无端口 / 代码未命中 / 源抛 DataUnavailable 四例 + 真库路由例：`POST` 与 `GET` 都回三字段、并断言行情端口确实取自 `app.state.marketdata.quote_port`）；`tests/test_migrations.py::test_single_head` 与新链断言已同步。
+- 验证（本 worktree 原文）：`alembic upgrade head` → `alembic current` / `alembic heads` 均 `20261237_watchprice01`（单头）；`python -m scripts.alembic_roundtrip_smoke --from-rev 20261236_driftalign01 --to-rev head` → 4 步全 ok（临时 schema 上 upgrade → downgrade → recover）；`pytest tests -q` → **3167 passed, 1 skipped**（skip 是既有的 `test_listener_installer.py:199` Windows ACL 文档用例，与本次无关）；`ruff check app tests` → All checks passed。新增 `tests/test_watch_add_price.py`（AddWatch 有行情 / 无端口 / 代码未命中 / 源抛 DataUnavailable 四例 + 真库路由例：`POST` 与 `GET` 都回三字段、并断言行情端口确实取自 `app.state.marketdata.quote_port`）；`tests/test_migrations.py::test_single_head` 与新链断言已同步。
 - 文档：`data-model.md` watch_item、`api-reference.md` 自选段。
 - 未做（有意）：不碰 `frontend/`（另一路在改）；「加入后涨跌幅」不落库；不给历史行回填快照（无当时行情，回填等于编数据）。
 
