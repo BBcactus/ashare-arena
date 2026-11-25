@@ -48,7 +48,7 @@ async def listener_version() -> dict:
 
 @router.get("/package")
 async def listener_package(request: Request) -> Response:
-    """运行包（zip）：解压即用，`pip install httpx` 就够，不需要本仓库。"""
+    """运行包（zip）：解压即用，`pip install -r requirements.txt` 就够，不需要本仓库。"""
     from app.agent.listener.bundle import build_zip
 
     blob = build_zip(_base_url(request))

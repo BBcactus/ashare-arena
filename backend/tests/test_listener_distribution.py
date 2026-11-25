@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import os
 import shutil
 import subprocess
+import sys
 import zipfile
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -36,6 +39,116 @@ def test_zip_keeps_package_layout_for_absolute_imports() -> None:
     assert "app/agent/listener/acp/__init__.py" in names
     assert "app/agent/listener/acp/detect.py" in names
     assert "app/agent/listener/acp/transport.py" in names
+
+
+def _zip_module_index(archive: zipfile.ZipFile) -> dict[str, str]:
+    """包内 `.py` 条目 → 模块名（`app/a/b.py` → `app.a.b`，包的 `__init__.py` 归到包名）。"""
+    index: dict[str, str] = {}
+    for name in archive.namelist():
+        if not name.endswith(".py") or not name.startswith("app/"):
+            continue
+        module = name[:-3].replace("/", ".").removesuffix(".__init__")
+        index[module] = name
+    return index
+
+
+def _missing_app_imports(archive: zipfile.ZipFile) -> list[str]:
+    """从 listener 入口走一遍 import 闭包，返回包内缺失的 `app.*` 模块。
+
+    0.7.0 的教训：手写白名单只带了 `app/shared/kernel/agent_naming.py`，
+    `prompt.py` 的 `from app.shared.kernel.capabilities import ...` 在用户机器上直接
+    ModuleNotFoundError。这个检查按真实 import 关系验证包自洽，不是断言某几个文件名。
+    """
+    index = _zip_module_index(archive)
+    seen: set[str] = set()
+    missing: set[str] = set()
+    queue: deque[str] = deque(
+        [
+            "app.agent.listener.__main__",
+            "app.agent.listener.prompt",
+            "app.shared.kernel.capabilities",
+        ]
+    )
+    while queue:
+        module = queue.popleft()
+        if module in seen or module not in index:
+            continue
+        seen.add(module)
+        tree = ast.parse(archive.read(index[module]).decode("utf-8"), filename=index[module])
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if not alias.name.startswith("app."):
+                        continue
+                    if alias.name in index:
+                        queue.append(alias.name)
+                    else:
+                        missing.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                if not node.module.startswith("app"):
+                    continue
+                if node.module in index:
+                    queue.append(node.module)
+                else:
+                    missing.add(node.module)
+                # `from app.shared.kernel import capabilities`：name 也可能是子模块
+                for alias in node.names:
+                    full = f"{node.module}.{alias.name}"
+                    if full in index:
+                        queue.append(full)
+    return sorted(missing)
+
+
+def test_zip_contains_full_import_closure() -> None:
+    archive = zipfile.ZipFile(io.BytesIO(build_zip("http://arena.local")))
+    assert _missing_app_imports(archive) == []
+
+
+def test_zip_ships_whole_shared_kernel() -> None:
+    names = _names(build_zip("http://arena.local"))
+    # listener 与平台共用内核语义；以后 import 任何一个 kernel 模块都不该再漏
+    kernel = sorted(n for n in names if n.startswith("app/shared/kernel/") and n.endswith(".py"))
+    assert "app/shared/kernel/capabilities.py" in names
+    assert "app/shared/kernel/time.py" in names
+    assert len(kernel) >= 16
+
+
+def test_extracted_package_imports_without_repo_sources(tmp_path: Path) -> None:
+    """解压到空目录后只靠包内源码就能 import——这是 0.7.0 崩溃的真实场景。"""
+    zipfile.ZipFile(io.BytesIO(build_zip("http://arena.local"))).extractall(tmp_path)
+    code = (
+        "import sys; sys.path.insert(0, '.'); "
+        "import app.agent.listener.__main__, app.agent.listener.prompt, "
+        "app.shared.kernel.capabilities"
+    )
+    env = {key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONHOME")}
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_extracted_bootstrap_runs_help(tmp_path: Path) -> None:
+    zipfile.ZipFile(io.BytesIO(build_zip("http://arena.local"))).extractall(tmp_path)
+    env = {key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONHOME")}
+    result = subprocess.run(
+        [sys.executable, "run_listener.py", "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_zip_is_self_contained() -> None:
@@ -65,6 +178,8 @@ def test_install_ps1_inlines_base_url_and_actions() -> None:
     # 自启与探活是这套脚本的核心承诺（用 ScheduledTasks 模块，避免 schtasks.exe 的引号坑）
     assert "Register-ScheduledTask" in script
     assert "/api/v1/listener/status" in script
+    # 启动前 import 自检：能启动但 import 失败的包（0.7.0）必须在安装阶段就拦住
+    assert "Assert-PackageImports" in script
 
 
 def test_install_sh_inlines_base_url_and_systemd() -> None:
@@ -75,6 +190,9 @@ def test_install_sh_inlines_base_url_and_systemd() -> None:
     assert 'UNIT_NAME="arena-listener-$AGENT_ID.service"' in script
     assert 'systemctl --user enable --now "$UNIT_NAME"' in script
     assert "wait_online" in script
+    # 启动前 import 自检 + 心跳后进程存活确认
+    assert "assert_package_imports" in script
+    assert "listener_alive" in script
     # key 落盘到 agent workdir，不再是共享环境变量
     assert 'KEY_FILE="$WORK_DIR/api-key"' in script
     assert "--api-key-file" in script

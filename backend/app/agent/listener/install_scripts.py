@@ -222,9 +222,28 @@ function Ensure-Venv([string]$Python) {
         & $Python -m venv $Venv
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $cfg)) { throw "创建虚拟环境失败（$Python -m venv）" }
     }
-    Say "安装依赖（httpx）..."
-    & $VenvPy -m pip install --quiet --disable-pip-version-check httpx
-    if ($LASTEXITCODE -ne 0) { throw "pip install httpx 失败" }
+    Say "安装依赖（httpx, tzdata）..."
+    # tzdata 必装：time.py 在 import 时 ZoneInfo("Asia/Shanghai")，Windows 没有系统时区库
+    & $VenvPy -m pip install --quiet --disable-pip-version-check httpx tzdata
+    if ($LASTEXITCODE -ne 0) { throw "pip install httpx tzdata 失败" }
+}
+
+function Assert-PackageImports([string]$PackageDir) {
+    # 0.7.0 的包少了 app/shared/kernel/capabilities.py：进程能起、心跳能发，第一次唤醒
+    # import prompt 才崩——「已连上」根本管不到这种「能启动但 import 失败」。启动前把运行包
+    # 核心模块真 import 一遍，坏了当场回滚，不让用户去翻日志。
+    Say "运行包 import 自检 ..."
+    Push-Location $PackageDir
+    try {
+        $output = & $VenvPy -c "import app.agent.listener.__main__, app.agent.listener.daemon, app.agent.listener.prompt, app.shared.kernel.capabilities" 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    if ($code -ne 0) {
+        $output | ForEach-Object { Say "  $_" "Red" }
+        throw "运行包不完整：核心模块 import 失败（退出码 $code）"
+    }
 }
 
 function Write-RunScript {
@@ -320,6 +339,9 @@ function Invoke-Install([bool]$IsUpdate) {
     Section "依赖"
     Ensure-Venv $python
 
+    Section "自检"
+    Assert-PackageImports $pkg
+
     Section "自启"
     Stop-Listener
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
@@ -344,6 +366,14 @@ function Invoke-Install([bool]$IsUpdate) {
     if (-not $status) {
         Stop-Listener
         Say "没连上服务端。日志：$LogFile" "Red"
+        if (Test-Path $LogFile) { Get-Content $LogFile -Tail 20 }
+        throw "安装失败（已回滚）"
+    }
+    # 心跳先于崩溃也会满足 Wait-Online（在线状态有 90 秒 TTL，0.7.0 正是这样骗过安装器）：
+    # 再确认一次进程真的还活着。
+    if (@(Get-ListenerProcs -Work $WorkDir).Count -eq 0) {
+        Stop-Listener
+        Say "进程起来后立刻退出了。日志：$LogFile" "Red"
         if (Test-Path $LogFile) { Get-Content $LogFile -Tail 20 }
         throw "安装失败（已回滚）"
     }
@@ -597,8 +627,26 @@ install_package() {
 ensure_venv() {
   python="$1"
   [ -x "$VENV/bin/python" ] || { say "创建独立环境 ..."; "$python" -m venv "$VENV"; }
-  say "安装依赖（httpx）..."
-  "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check httpx
+  say "安装依赖（httpx, tzdata）..."
+  # tzdata 必装：time.py 在 import 时 ZoneInfo("Asia/Shanghai")，Windows 没有系统时区库
+  "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check httpx tzdata
+}
+
+assert_package_imports() {
+  # 0.7.0 的包少了 app/shared/kernel/capabilities.py：进程能起、心跳能发，第一次唤醒
+  # import prompt 才崩。启动前真 import 一遍，坏了当场回滚。
+  package_dir="$1"
+  say "运行包 import 自检 ..."
+  if ! ( cd "$package_dir" && "$VENV/bin/python" -c \
+      "import app.agent.listener.__main__, app.agent.listener.daemon, app.agent.listener.prompt, app.shared.kernel.capabilities" ); then
+    say "运行包不完整：核心模块 import 失败" "Red"
+    exit 1
+  fi
+}
+
+listener_alive() {
+  command -v pgrep >/dev/null 2>&1 || return 0
+  pgrep -f "run_listener.py .*--workdir $WORK_DIR" >/dev/null 2>&1
 }
 
 write_run_script() {
@@ -645,8 +693,10 @@ do_install() {
   fi
   RUN_TIMEOUT="${RUN_TIMEOUT:-900}"
   say "单 run 兜底超时: ${RUN_TIMEOUT}s"
-  section "运行包"; install_package "$(remote_version)"
+  pkg_version="$(remote_version)"
+  section "运行包"; install_package "$pkg_version"
   section "依赖"; ensure_venv "$python"
+  section "自检"; assert_package_imports "$PKG_ROOT/$pkg_version"
   section "自启"
   write_key_file
   mkdir -p "$WORK_DIR"; stop_listener; write_run_script
@@ -675,9 +725,14 @@ EOF
   fi
   section "验证"
   if wait_online; then
+    if ! listener_alive; then
+      stop_listener
+      say "进程起来后立刻退出了，已回滚。日志：$LOG_FILE" "Red"; tail -20 "$LOG_FILE" 2>/dev/null || true
+      exit 1
+    fi
     say "已连上服务端（agent $AGENT_ID）"
     printf '{"version":"%s","cli":"%s","base_url":"%s","agent_id":%s,"workdir":"%s","key_file":"%s","unit_name":"%s","run_timeout":%s,"installed_at":"%s"}\n' \
-      "$(remote_version)" "$CLI" "$BASE_URL" "$AGENT_ID" "$WORK_DIR" "$KEY_FILE" "$UNIT_NAME" "$RUN_TIMEOUT" "$(date -u +%FT%TZ)" > "$INSTALL_FILE"
+      "$pkg_version" "$CLI" "$BASE_URL" "$AGENT_ID" "$WORK_DIR" "$KEY_FILE" "$UNIT_NAME" "$RUN_TIMEOUT" "$(date -u +%FT%TZ)" > "$INSTALL_FILE"
   else
     stop_listener
     say "没连上服务端，已回滚。日志：$LOG_FILE"; tail -20 "$LOG_FILE" 2>/dev/null || true

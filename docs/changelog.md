@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-25
+updated: 2026-11-26
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,18 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：listener 运行包按 import 闭包打包（0.7.0 装完即崩 → 0.7.1，2026-11-26）
+
+- 现象（owner 真机）：分发脚本四步全成功、报「已连上 v0.7.0」，listener 随即 `ModuleNotFoundError: No module named 'app.shared.kernel.capabilities'` 反复重启。根因：`bundle.py` 用手写白名单，只打 listener 自身 + `app/shared/kernel/agent_naming.py`；`prompt.py` 的 `from app.shared.kernel.capabilities import ...`、`daemon.py` 懒导入的 `app.agent.application.acp_sessions` 及其 domain 闭包全没进包（原包 35 条目 / 31 个 .py；仓库 `app/shared/kernel/` 16 个文件只进 2 个）。
+- 修法：`build_zip` 改为**按 import 闭包收集**——从 listener 全部源码静态解析 `app.*` 导入（含函数内懒导入）递归解析到文件，沿途包补 `__init__.py`；`app/shared/kernel/**` 整目录作为额外载荷（内核是共用语义层，以后 import 任一 kernel 模块不必再改打包逻辑；不跟着展开其 import，避免把 `app.core.config` 拖进包）。**不是补 14 个文件的黑名单**，新增 import 自动进包。
+- 附带发现（干净环境门禁抓到，同一类「能启动但 import 失败」）：`app/shared/kernel/time.py` 在模块级 `ZoneInfo("Asia/Shanghai")`，Windows 无系统 IANA 时区库，只装 httpx 的干净 venv 直接 `ZoneInfoNotFoundError`。`requirements.txt` 与两套安装器的 pip 命令都补 `tzdata`。
+- 加固装后自检：PS1 `Assert-PackageImports` / SH `assert_package_imports` 在启动前用 venv python 在包目录 import `__main__`/`daemon`/`prompt`/`capabilities`，失败当场回滚；`Wait-Online` 成功后 PS1 再查 `Get-ListenerProcs`、SH 查 `pgrep`，防「心跳先于崩溃」骗过 90 秒在线 TTL（0.7.0 正是这样显示已连上）。
+- 版本：`app/agent/listener/__init__.py::__version__` 0.7.0 → 0.7.1（版本唯一真相；`/api/v1/listener/version`、心跳、安装器都读它）。
+- 验证（原始）：zip 59 条目 / 56 个 .py（listener 26 + kernel 16 + `app.agent.application.acp_sessions` + 5 个 agent.domain 文件）；解压到空目录后新建 venv 只装 httpx+tzdata：`from app.shared.kernel.capabilities import CAP_ALL, can_trade` exit 0、`import app.agent.listener.prompt` exit 0、`import ...daemon` exit 0、`run_listener.py --help` exit 0；指向 `http://127.0.0.1:1` 起 listener → 走完导入后 `httpx.ConnectError`（非 ImportError）。`pytest tests/test_listener_distribution.py tests/test_listener_updater.py tests/test_mcp_tools_inventory.py` → 122 passed；`ruff check` 改动文件 → All checks passed。
+- 回归测试：新增 `test_zip_contains_full_import_closure`（按 zip 内真实 import 关系走闭包）、`test_zip_ships_whole_shared_kernel`、`test_extracted_package_imports_without_repo_sources`、`test_extracted_bootstrap_runs_help`，挡住再次漏文件。
+- 文档：`docs/agent-listener.md` §13.4 分清两套安装器的目录（分发脚本 `~/.arena/listener/agent-<id>/`，仓库内 installer `~/.arena-runs/listener/agent-<id>/`；workdir 统一 `~/.arena-runs/agent-<id>/`），§14 安装流程补 import 自检与 `tzdata`。
+- 未做：只开 PR、未合并、未动 `frontend/`；无数据库迁移。
 
 ### ✅ 已落地：alembic 漂移第 3 片——备份表豁免 + `alembic check` 进 CI（item 230 / 2c，2026-11-25）
 
