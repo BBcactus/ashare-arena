@@ -416,7 +416,7 @@ async def lifespan(app: FastAPI):
                     marketdata.quote_port,
                     SqlQuoteSnapshotRepository(session),
                     scope=snapshot_scope,
-                    depths=marketdata.tencent,
+                    depths=marketdata.depth_batch_port,
                     calendar=marketdata.calendar,
                     extra_codes=extra_snapshot_codes,
                     max_symbols=settings.snapshot_max_symbols,

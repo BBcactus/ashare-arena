@@ -142,12 +142,15 @@ class MarketDataContainer:
         self.primary: Any | None = None
         # 兼容老装配点（调度/探活按属性名取适配器）；主源不是东财时为 None
         self.eastmoney: Any | None = None
-        self.tencent: Any | None = None
         self.calendar: EastmoneyCalendarAdapter | None = None
 
         self.quote_port: Any | None = None
         self.kline_port: Any | None = None
         self.snapshot_port: Any | None = None
+        # 五档盘口：按 `marketdata_depth_source` 从注册表选（默认腾讯，主源不提供五档）
+        self.depth_port: Any | None = None
+        # 批量五档是可选能力：选中的源没有 get_depths 时为 None，快照只落 tick
+        self.depth_batch_port: Any | None = None
         self.sina: Any | None = None
         self.sina_kline: Any | None = None
         # 资讯源按 settings 顺序装配；同题归并时第一个是主源
@@ -208,9 +211,15 @@ class MarketDataContainer:
         primary_name = s.marketdata_source.strip()
         if not primary_name:
             raise ValueError("marketdata_source 不能为空；请填注册表里的源名")
+        depth_name = s.marketdata_depth_source.strip()
+        if not depth_name:
+            raise ValueError(
+                "marketdata_depth_source 不能为空；请填注册表里的源名"
+            )
 
         # 先解析主源类：源名写错时在建 client / 装 edge 之前就报清楚
         primary_cls = registry.adapter_class(primary_name, plugins=plugins)
+        registry.adapter_class(depth_name, capability="depth", plugins=plugins)
         self._client = build_client(
             headers=registry.default_headers(primary_cls),
             timeout=s.http_timeout,
@@ -229,9 +238,21 @@ class MarketDataContainer:
         if primary_name == "eastmoney":
             self.eastmoney = self.primary
 
-        # 五档盘口固定走腾讯（东财不返回五档）；管理端探活也按这个属性取。
-        self.tencent = self._source("tencent", plugins)
-        registry.require_methods(self.tencent, ("get_depth",), name="tencent")
+        # 五档盘口：按配置从注册表选源（默认腾讯，东财不返回五档）；管理端探活
+        # 与快照采集都按 depth_port / depth_batch_port 取，不再固定指向腾讯。
+        self.depth_port = self._source(depth_name, plugins, capability="depth")
+        registry.require_methods(
+            self.depth_port,
+            registry.DEPTH_METHODS,
+            name=depth_name,
+            capability="depth",
+        )
+        # 批量五档是可选能力：源没有实现 get_depths 时快照降级为只落 tick
+        self.depth_batch_port = (
+            self.depth_port
+            if registry.supports(self.depth_port, "get_depths")
+            else None
+        )
 
         self.calendar = EastmoneyCalendarAdapter(self.primary, cache=self.cache)
 
@@ -303,7 +324,7 @@ class MarketDataContainer:
         )
         self.get_quote = GetQuote(self.quote_port)
         self.get_quotes = GetQuotes(self.quote_port)
-        self.get_depth = GetDepth(self.tencent)
+        self.get_depth = GetDepth(self.depth_port)
         self.get_kline = GetKline(self.kline_port)
         self.get_index_kline = GetIndexKline(self.kline_port)
         self.get_zt_reasons = GetZtReasons(

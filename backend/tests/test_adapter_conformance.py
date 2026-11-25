@@ -14,6 +14,7 @@ from typing import Self, get_args, get_origin
 import httpx
 import pytest
 
+from app.core.config import Settings
 from app.marketdata.domain.ports import (
     AuctionSourcePort,
     DepthBatchPort,
@@ -206,6 +207,31 @@ def _failing_client() -> httpx.AsyncClient:
         raise httpx.ConnectError("boom", request=request)
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=0.1)
+
+
+@pytest.mark.asyncio
+async def test_depth_selection_goes_through_registry_capability() -> None:
+    """五档选型与其它能力同一条注册表路径：按源名 + capability="depth" 构建。
+
+    容器默认 `marketdata_depth_source=tencent`；这里离线验证该路径仍解析到腾讯，
+    且实现满足 DepthPort（不联网）。
+    """
+    client = _failing_client()
+    try:
+        ctx = registry.SourceContext(
+            client=client, settings=Settings(em_edge_enabled=False)
+        )
+        adapter = registry.build("tencent", ctx, capability="depth")
+        assert isinstance(adapter, TencentAdapter)
+        assert isinstance(adapter, DepthPort)
+        registry.require_methods(
+            adapter,
+            registry.DEPTH_METHODS,
+            name="tencent",
+            capability="depth",
+        )
+    finally:
+        await client.aclose()
 
 
 FAILURE_CASES = [

@@ -30,7 +30,7 @@ class MarketProbeTarget(Protocol):
     """`MarketDataContainer` 里探活用得到的部分（属性名即事实，不 import 实现）。"""
 
     eastmoney: Any
-    tencent: Any
+    depth_port: Any
     ths: Any
     sina: Any
     sina_kline: Any
@@ -101,10 +101,10 @@ class MarketDatasourceProber:
         return f"东财行情 {_count(quotes)} 只（样例 600519 价 {price}）"
 
     async def _probe_depth(self, market: MarketProbeTarget, today: date) -> str:
-        depth = await market.tencent.get_depth("600519")
+        depth = await market.depth_port.get_depth("600519")
         bids = getattr(depth, "bids", None) or []
         asks = getattr(depth, "asks", None) or []
-        return f"腾讯五档 600519：买 {_count(bids)} 档 / 卖 {_count(asks)} 档"
+        return f"五档 600519：买 {_count(bids)} 档 / 卖 {_count(asks)} 档"
 
     async def _probe_pool(self, market: MarketProbeTarget, today: date) -> str:
         rows = await market.eastmoney.get_zt_pool(today)
@@ -190,11 +190,11 @@ class MarketDatasourceProber:
         )
 
     async def _probe_snapshot(self, market: MarketProbeTarget, today: date) -> str:
-        """行情快照 = tick（东财）+ 五档（腾讯），两边都要通。"""
+        """行情快照 = tick（主源）+ 五档（`marketdata_depth_source`），两边都要通。"""
         quotes = await market.eastmoney.get_quotes(list(PROBE_CODES))
-        depth = await market.tencent.get_depth("600519")
+        depth = await market.depth_port.get_depth("600519")
         bids = getattr(depth, "bids", None) or []
-        return f"东财 tick {_count(quotes)} 只 + 腾讯五档 600519 买 {_count(bids)} 档"
+        return f"东财 tick {_count(quotes)} 只 + 五档 600519 买 {_count(bids)} 档"
 
     async def _probe_news(self, market: MarketProbeTarget, today: date) -> str:
         """三源并发探活：任一源可用即连通（单源失败隔离是既有契约）。"""

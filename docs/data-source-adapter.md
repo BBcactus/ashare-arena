@@ -136,7 +136,7 @@ curl http://127.0.0.1:8700/api/v1/market/kline/600000
 | `ZtReasonPort` | `get_zt_reasons(trade_date) → list[ZtReason]` | `reason` 原样存整串，`tags` 是拆分结果；不改涨停池口径 |
 | `StockProfilePort` | `get_stock_extras(code) → StockExtras` | 行业/概念/市值；拿不到写空字段，不抛 0 |
 | `RankingPort` | `get_ranking_page(sort=, direction=, page=, page_size=) → RankingPage`<br>`get_ranking(sort=, direction=, count=) → list[RankingItem]` | 排序字段名用我们约定的枚举，不把上游字段名透传 |
-| `DepthPort` / `DepthBatchPort` | `get_depth(code) → Depth`<br>`get_depths(codes) → dict` | `qty` **股**；`ts` 是盘口时刻（撮合按它算年龄）；东财不提供五档 |
+| `DepthPort` / `DepthBatchPort` | `get_depth(code) → Depth`<br>`get_depths(codes) → dict` | `qty` **股**；`ts` 是盘口时刻（撮合按它算年龄）；东财不提供五档。源按 `marketdata_depth_source`（环境变量 `MARKETDATA_DEPTH_SOURCE`，默认 `tencent`）选，默认行为不变 |
 | `KlinePort` | `get_kline_daily(code, count, adjust, period)`<br>`get_index_kline(index, count, adjust, period)`<br>`get_index_kline_all(index, adjust)` | `adjust`：`qfq` 前复权 / `none` 不复权；日线主存**不复权原价**，`hfq_*` 只是派生列 |
 | `MarketSnapshotPort` | 涨停/炸板/跌停/强势池、龙虎榜、板块资金流/成分/历史（9 个方法） | 池子按 `trade_date`；15:05 后才是当日最终；龙虎榜 16:00 后 |
 | `SyncRepository` | 11 个 `upsert_*` / `replace_*` / `list_*` / `commit` | 仓储能力；含 `ingested_at` 关键字，返回写入行数 |
