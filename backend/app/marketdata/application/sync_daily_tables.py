@@ -20,7 +20,13 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Protocol
 
-from app.marketdata.domain.models import IntradayRow, MarginTradeRow, PoolFlowRow
+from app.marketdata.domain.models import (
+    MARGIN_YUAN_FLOOR,
+    IntradayRow,
+    MarginTradeRow,
+    PoolFlowRow,
+    margin_amounts_look_yuan,
+)
 from app.marketdata.domain.ports import SyncRepository, TradingCalendarPort
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing, ok
@@ -215,6 +221,19 @@ class SyncMarginTrade:
                 as_of=now_utc(),
             )
         latest = max(rows, key=lambda item: item.trade_date)
+        # 单位守卫（item 155）：契约是「元」。上游若返回亿元量级（≈2e4），拒写并报 gap，
+        # 不把脏数据落库——2026-11-19 的旧 importer 就是没这道守卫，写进 9 行亿元。
+        if not margin_amounts_look_yuan(
+            latest.margin_balance, latest.margin_finance, latest.margin_securities
+        ):
+            return missing(
+                "两融金额数量级不像契约口径「元」（疑似把亿元写成了元）："
+                f"{latest.trade_date} balance={latest.margin_balance} "
+                f"finance={latest.margin_finance} securities={latest.margin_securities}；"
+                f"元口径单日两融余额应在万亿量级，低于 {MARGIN_YUAN_FLOOR} 一律拒写",
+                evidence="东财 datacenter RPTA_RZRQ_LSHJ",
+                as_of=now_utc(),
+            )
         expected, lag = await self._lag(latest.trade_date, target)
         ingested_at = now_utc()
         written = await self._repo.upsert_margin_trade(latest, ingested_at=ingested_at)
