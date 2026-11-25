@@ -26,6 +26,7 @@ from app.agent.listener.acp.session_reuse import (
 )
 from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_ACP_NEW,
+    SYSTEM_CHANNEL_INLINE,
     SYSTEM_CHANNEL_REUSED,
     split_prompt,
     static_fingerprint,
@@ -44,7 +45,13 @@ def _install_fake_acp(
     channels: list[str],
     *,
     session_id: str = "sess-acp",
+    scripted_channels: list[str] | None = None,
 ) -> None:
+    """装假 ACP 传输。
+
+    `scripted_channels` 按调用顺序预置通道（用一条 pop 一条），用于复现「adapter
+    不支持 systemPrompt → inline」；用完后回到真实语义按 resume 有无推导。
+    """
     monkeypatch.setattr(
         daemon_mod,
         "detect_adapter",
@@ -62,7 +69,8 @@ def _install_fake_acp(
         calls.append(kwargs)
         # 真 transport 由 initialize 能力 + 有没有 resume 决定通道，这里等价复现：
         # 复用轮 = reused（一个字节的 systemPrompt 都不发），新会话 = 注入一次。
-        channel = (
+        # 预置通道用完前优先用它，用来复现「adapter 不支持 systemPrompt → inline」。
+        channel = scripted_channels.pop(0) if scripted_channels else (
             SYSTEM_CHANNEL_REUSED
             if kwargs["resume_session_id"]
             else SYSTEM_CHANNEL_ACP_NEW
@@ -85,10 +93,12 @@ def _install_fake_acp(
     monkeypatch.setattr(daemon_mod, "run_acp_streaming", fake_acp)
 
 
-def _listener(tmp_path: Path, *, transport: str, contexts: list[Any]):
+def _listener(
+    tmp_path: Path, *, transport: str, contexts: list[Any], cli: str = "claude"
+):
     listener = daemon_mod.Listener(
         daemon_mod.ListenerConfig(
-            agent_id=7, cli="claude", workdir=tmp_path, transport=transport
+            agent_id=7, cli=cli, workdir=tmp_path, transport=transport
         )
     )
     client = FakeTurnClient()
@@ -256,3 +266,175 @@ def test_reuse_verdict_treats_legacy_record_without_hash_as_changed() -> None:
     assert verdict.startswith("system 段变更")
     # 不传 static_hash 的调用方（老测试/其它路径）行为不变
     assert reuse_verdict(record, workdir="w", now=2.0, minutes=0) == ""
+
+
+# -- item 227 追加：没有真注入过的轮次不许写指纹 ---------------------------------
+
+
+def _run_item(batch: str) -> dict:
+    return {
+        "session_id": f"wake:{batch}",
+        "run_id": 60,
+        "agent_id": 7,
+        "event_payload": {"batch_id": batch},
+    }
+
+
+async def test_inline_round_does_not_record_static_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """inline 轮（本轮没往 session/new 带 systemPrompt）落库不写指纹。
+
+    会话记录里的 `sh` 是「这个会话里已经有 system 提示词」的凭据；inline 轮根本
+    没注入过，记了就会让下一轮把「没注入」当成「注入过、可复用」，而复用路径刻意
+    不带 systemPrompt——两轮都拿不到角色契约（agent 4 / codex 的事故）。
+    """
+    ctx = _ctx(event_payload={"batch_id": "turn-s4"})
+    listener, client = _listener(
+        tmp_path, transport="acp", contexts=[ctx], cli="codex"
+    )
+    calls: list[dict] = []
+    channels: list[str] = []
+    _install_fake_acp(
+        monkeypatch, calls, channels, scripted_channels=[SYSTEM_CHANNEL_INLINE]
+    )
+
+    await listener._run_session(_run_item("turn-s4"))
+
+    record = decode_record(client.session_id)
+    assert record is not None and record.session_id == "sess-acp"
+    assert record.static_hash == ""
+
+
+async def test_inline_round_then_capable_round_opens_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """inline 轮没记指纹 → 下一轮能力恢复时必须判「system 段变更」并新开会话。
+
+    复现线上时序：19:53 inline 轮（旧探测误判 codex 不支持 systemPrompt）落了指纹，
+    20:06 拿相同指纹 session/load 复用，复用不带 systemPrompt → 整轮丢契约。
+    修好后记录里没有指纹，复用闸判变更，重新 session/new 注入一次。
+    """
+    ctx = _ctx(event_payload={"batch_id": "turn-s5"})
+    listener, client = _listener(
+        tmp_path, transport="acp", contexts=[ctx, ctx], cli="codex"
+    )
+    calls: list[dict] = []
+    channels: list[str] = []
+    _install_fake_acp(
+        monkeypatch, calls, channels, scripted_channels=[SYSTEM_CHANNEL_INLINE]
+    )
+
+    item = _run_item("turn-s5")
+    await listener._run_session(item)
+    first = decode_record(client.session_id)
+    assert first is not None and first.static_hash == ""
+
+    await listener._run_session(item)
+
+    # 上一轮没注入过 → 不能复用；这一轮按新会话走，真正注入 system 段
+    assert calls[1]["resume_session_id"] == ""
+    assert channels == [SYSTEM_CHANNEL_INLINE, SYSTEM_CHANNEL_ACP_NEW]
+    progress = [
+        payload["message"]
+        for _, event in client.batches
+        if event["kind"] == "progress"
+        for payload in [event["payload"]]
+    ]
+    assert any("system 段变更" in message and "已换新会话" in message for message in progress)
+    fresh = decode_record(client.session_id)
+    assert fresh is not None and fresh.static_hash == _static_hash(ctx)
+
+
+async def test_acp_new_and_reused_rounds_keep_static_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`acp_session_new` / `reused` 两轮指纹照旧落库（reused 沿用会话里的那次注入）。"""
+    ctx = _ctx(event_payload={"batch_id": "turn-s6"})
+    listener, client = _listener(tmp_path, transport="acp", contexts=[ctx, ctx])
+    calls: list[dict] = []
+    channels: list[str] = []
+    _install_fake_acp(monkeypatch, calls, channels)
+
+    item = _run_item("turn-s6")
+    await listener._run_session(item)
+    assert channels == [SYSTEM_CHANNEL_ACP_NEW]
+    created = decode_record(client.session_id)
+    assert created is not None and created.static_hash == _static_hash(ctx)
+
+    await listener._run_session(item)
+    assert channels == [SYSTEM_CHANNEL_ACP_NEW, SYSTEM_CHANNEL_REUSED]
+    reused = decode_record(client.session_id)
+    assert reused is not None and reused.static_hash == _static_hash(ctx)
+
+
+def _fake_cli_run(commands: list[tuple[str, ...]]):
+    async def fake_run(
+        preset,
+        prompt,
+        *,
+        cwd,
+        env=None,
+        timeout=0,
+        command=None,
+        on_line=None,
+        on_progress=None,
+        on_session=None,
+        on_thinking=None,
+        on_block=None,
+        cancel_check=None,
+        token_limit=None,
+        on_usage=None,
+    ):
+        commands.append(tuple(command or ()))
+        return RunResult(
+            exit_code=0,
+            stdout="ok",
+            stderr="",
+            duration_s=0.1,
+            session_id=f"sid-{len(commands)}",
+        )
+
+    return fake_run
+
+
+async def test_cli_inline_round_does_not_record_static_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """codex CLI 没有 system 提示词入口：inline 轮不落指纹，下一轮也就不续用。
+
+    续用只发增量 prompt（`build_resume_sections` 不含静态段），inline 客户端复用
+    等于整轮缺角色契约；所以「记录无指纹 → 判变更 → 新会话全量 prompt」是自洽的，
+    代价是这类客户端放弃跨轮 resume（要续用就得先有 system 通道）。
+    """
+    ctx = _ctx(event_payload={"batch_id": "turn-s7"})
+    listener, client = _listener(
+        tmp_path, transport="cli", contexts=[ctx, ctx], cli="codex"
+    )
+    commands: list[tuple[str, ...]] = []
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", _fake_cli_run(commands))
+
+    item = _run_item("turn-s7")
+    await listener._run_session(item)
+    assert client.static_hashes[cli_static_key("codex")] == ""
+
+    await listener._run_session(item)
+    # 上一轮有会话号，但没指纹 → 不续用；否则这轮用户消息里没有静态段
+    assert "resume" not in commands[1]
+
+
+async def test_cli_inline_by_mode_does_not_record_static_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`ARENA_PROMPT_SYSTEM=off` 时 claude 也退回 inline：同样不落指纹。"""
+    monkeypatch.setenv("ARENA_PROMPT_SYSTEM", "off")
+    ctx = _ctx(event_payload={"batch_id": "turn-s8"})
+    listener, client = _listener(tmp_path, transport="cli", contexts=[ctx])
+    commands: list[tuple[str, ...]] = []
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", _fake_cli_run(commands))
+
+    await listener._run_session(_run_item("turn-s8"))
+
+    assert commands[0][-2] != "--append-system-prompt"
+    assert client.static_hashes[cli_static_key("claude")] == ""
+

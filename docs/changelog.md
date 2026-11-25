@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：inline 轮不再把 system 段指纹写进会话记录（item 227 追加片，2026-11-25）
+
+- 现象（合并 #52 后 codex 真机抓到）：`daemon.py` 的 ACP 会话落库**无条件**写 `static_hash`。agent 4 的 19:53 轮因旧能力探测误判走了 `session/new` 不带 `systemPrompt`（通道 `inline`，静态段拼在用户消息里），落库却记下 `sh=33b7de428632`；20:06 轮（#52 已修探测）拿 `sh` 一比相同 → `session/load` 复用 → 通道 `reused`、`system_chars=0`，而复用路径**刻意不带 `systemPrompt`**（前提是上一轮 `session/new` 注入过）——这一轮 agent 既没拿到 system 段、用户消息里也没有，整轮丢角色契约；会话记录还声称「提示词就位」，审计说假话。
+- 判据：**只有真注入过才记指纹**。传输层（CLI `transport.py` 回调 / ACP `acp/transport.py`）本来就会把本轮通道报给 daemon，现在用单元素 `channel_state` 快照接收，`active.run()` 返回后取 `resolved_channel`：ACP 落库 `static_hash if resolved_channel != inline else ""`，CLI 对称改成 `static_hash if resolved_channel == cli_flag else ""`（`acp_session_new` / `reused` 行为不变——reused 沿用会话里那次注入）。握手前就失败、或一个 attempt 失败后重试的，以最后一次实际运行为准；从未回调则保持 `inline`（没有注入）。
+- **二阶影响（有意接受）**：inline 客户端（codex CLI 无 `--append-system-prompt`；claude 在 `ARENA_PROMPT_SYSTEM=off` 或静态段 ≥20000 字时）本轮记录为空 → 下一轮 `reuse_verdict` 判「system 段变更」→ 新开会话、全量 prompt（含 inline 静态段）。契约不再丢，代价是这类客户端失去跨轮 resume——续用只发增量 prompt（不含静态段），原本就会悄悄丢契约；「没有 system 通道就别声称会话可复用」是自洽结果，不是副作用。
+- 验证原文（本 worktree）：先红——把实现留在 HEAD、只加新测试，`pytest tests/test_prompt_static_hash.py -q` → `4 failed, 5 passed in 0.42s`，失败断言 `assert '464f8cb4b21c' == ''`；改后同文件 → `9 passed in 0.17s`；相关套件（`test_listener` / `test_acp_session_reuse` / `test_acp_session_rotation` / `test_prompt_system_channel` / `test_acp_transport`）→ `181 passed in 3.40s`。全量 `pytest -q` → `1 failed, 3007 passed, 120 skipped, 16 warnings, 2 errors in 306.96s`，3 条红均为 `tests/test_token_budget_admin_db.py` 的 `asyncpg: password authentication failed for user "postgres"`（本 worktree 无 `backend/.env`，连接阶段即失败，与本片无关；按任务约束未改共享库）。`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`alembic heads` → `20261235_sysprompt01 (head)` 单头，本片不新增迁移。
+- 新增测试（`backend/tests/test_prompt_static_hash.py`，+5）：ACP inline 轮记录无指纹；inline 后能力恢复的下一轮不复用、`channels==[inline, acp_session_new]`、progress 有「system 段变更…已换新会话」且新记录指纹正确；`acp_session_new`/`reused` 两轮指纹照旧落库；codex CLI inline 轮不落指纹且下一轮不带 `resume`；`ARENA_PROMPT_SYSTEM=off` 的 claude 也不落指纹。`_install_fake_acp` 加 `scripted_channels` 以复现 inline 轮，`_listener` 加 `cli` 参数。
+- 未做 / 风险：①不重装 listener 不生效（本片只开 PR、不合并、不碰 8700 与共享库）；②inline 客户端放弃跨轮 resume 是有意取舍，若将来 codex 提供 system 入口则自动恢复续用（走 `cli_flag`/`acp_session_new` 即重新记指纹）；③已有脏记录需清一次（owner 已用 `PUT /api/v1/cli-session` 把 `acp:codex` 置空根治当前实例）。
+
 ### ✅ 已落地：codex 的 ACP system 段不再被误判——能力探测按 ACP 语义放宽（item 227 收尾，2026-11-25）
 
 - 现象：item 227 上线后真机两条——agent 3（claude）`run_prompt.system_channel=acp_session_new`、`system_chars=1175`；agent 4（codex）`system_channel=inline`、`system_chars=0`，3847 字的 system 段又被拼回用户消息。但 codex-acp **支持** append：最小 ACP 客户端探到 `sessionCapabilities={"resume":{},"list":{},"close":{},"delete":{},"fork":{},"options":{},"title":{},"additionalDirectories":{},"systemPrompt":{}}`。
