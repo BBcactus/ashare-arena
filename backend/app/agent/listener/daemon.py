@@ -51,6 +51,7 @@ from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.outbox import Outbox, OutboxFlusher
 from app.agent.listener.prompt import (
+    SYSTEM_CHANNEL_CLI_FLAG,
     SYSTEM_CHANNEL_INLINE,
     SYSTEM_CHANNEL_REUSED,
     PromptSection,
@@ -857,15 +858,26 @@ class Listener:
         )
         return {**item, "event_payload": merged}
 
-    def _prompt_reporter(self, **fields: Any) -> SystemPromptSink:
+    def _prompt_reporter(
+        self,
+        *,
+        channel_state: list[str] | None = None,
+        **fields: Any,
+    ) -> SystemPromptSink:
         """把「静态段通道已定」的回调包成 `_report_prompts` 的延迟调用（item 227）。
 
         写成方法而不是在 `_run_session` 的循环体里闭包：循环变量的闭包绑定容易被
         重试/降级分支改掉（ruff B023），这里显式快照本轮字段，回调触发时只补
         `channel`。
+
+        `channel_state` 是本轮通道的快照位（单元素 list，每个 attempt 各建一个）：
+        传输层回调时写入实际通道，`_run_session` 跑完据此判断本轮有没有真把静态段
+        注入进会话——只有注入过才允许把指纹写进会话记录。
         """
 
         async def report(channel: str) -> None:
+            if channel_state is not None:
+                channel_state[0] = channel
             await self._report_prompts(**fields, system_channel=channel)
 
         return report
@@ -1305,6 +1317,9 @@ class Listener:
                 self.client, rotation, reason=rotation_reason, before_id=trigger_id
             )
         attempt = 0
+        # 本轮最终走通的静态段通道：由传输层回调写入，重试/降级以最后一次运行为准。
+        # 默认 inline = 没注入过（握手前就失败的轮次也保持这个值）。
+        resolved_channel = SYSTEM_CHANNEL_INLINE
         while True:
             resumed_command = (
                 resume_command(preset, resume_id) if not use_acp else None
@@ -1348,7 +1363,11 @@ class Listener:
             # 传输层探测完才知道（CLI 看 preset 能力位、ACP 看 initialize 广播的
             # sessionCapabilities），所以先快照本轮字段，等回调补 `channel` 再上报
             # （item 227）。
+            # 本轮通道的实际值由传输层回调写入这个快照位；每个 attempt 各建一个，
+            # 上一次失败 attempt 的通道不会污染这一轮的落库判断。
+            channel_state: list[str] = [SYSTEM_CHANNEL_INLINE]
             on_system_prompt = self._prompt_reporter(
+                channel_state=channel_state,
                 run_id=run_id,
                 session_id=session_id,
                 batch_id=batch_id,
@@ -1430,6 +1449,7 @@ class Listener:
                 on_transport_event,
                 cancel_check=cancel_requested if writer is not None else None,
             )
+            resolved_channel = channel_state[0]
             if use_acp:
                 acp_session_id = result.session_id or acp_session_id
                 acp_session_reused = result.session_reused
@@ -1538,8 +1558,15 @@ class Listener:
         # CLI 会话号：中断的不值得续用（下次还是新的一轮）
         if result.session_id and not result.cancelled and not use_acp:
             await self.client.set_cli_session(cli, result.session_id, batch_id=batch_id)
-            # 记下本轮 system 段指纹：下一轮指纹一致才续用
-            await self.client.set_cli_session(cli_static_key(cli), static_hash)
+            # 记下本轮 system 段指纹：下一轮指纹一致才续用。
+            # 只有本轮真走了 `--append-system-prompt`（cli_flag）才记——inline 轮
+            # （codex 没有 system 提示词入口、claude 静态段超长或被关掉）从没注入过，
+            # 记了会让下一轮误判「可续用」；而续用只发增量 prompt（不含静态段），
+            # agent 会整轮丢角色契约（item 227 追加）。
+            await self.client.set_cli_session(
+                cli_static_key(cli),
+                static_hash if resolved_channel == SYSTEM_CHANNEL_CLI_FLAG else "",
+            )
         if use_acp:
             # ACP 会话号落库（`acp:<cli>` 键），下一轮先试 session/load。只有「正常说完」
             # 的会话才值得续：失败/取消/超时/撞 token 上限留下的都是半截会话，续上只会
@@ -1575,8 +1602,17 @@ class Listener:
                             rotate_reason=(
                                 acp_rotate_reason if result.session_reused else ""
                             ),
-                            # system 段指纹跟着会话走：下一轮拿它判断能不能复用
-                            static_hash=static_hash,
+                            # system 段指纹跟着会话走：下一轮拿它判断能不能复用。
+                            # 只有真注入过（session/new 带 systemPrompt 且 adapter
+                            # 接受，或上一轮注入后本轮 reused）才记；inline 轮记了
+                            # 会让下一轮把「没注入过」当成「注入过、可复用」，复用
+                            # 路径又刻意不带 systemPrompt——等于两轮都拿不到契约
+                            # （item 227 追加）。
+                            static_hash=(
+                                static_hash
+                                if resolved_channel != SYSTEM_CHANNEL_INLINE
+                                else ""
+                            ),
                         )
                     ),
                     batch_id=batch_id,

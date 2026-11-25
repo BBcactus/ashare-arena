@@ -1403,9 +1403,12 @@ acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17）�
   `session/prompt` 都不带——复用轮再发一遍会让服务端前缀缓存整段失效，通道记 `reused`。带上去被 adapter
   拒收就 pop 重试，仍不行本轮 inline 并在日志写原因——**探测/协议问题永远只降级，不让这一轮失败**。
 - **system 段变了就换会话**：`prompt.static_fingerprint(static)`（sha256 前 12 位）随会话记录落库
-  （ACP 存在记录 JSON 的 `sh`，CLI 存在 `sh:<cli>` 键）。每轮先比指纹：相等 → 复用不注入；不等 →
+  （ACP 存在记录 JSON 的 `sh`，CLI 存在 `sh:<cli>` 键），**但只在本轮真注入过时写**：ACP 要求通道为
+  `acp_session_new`（会话新建时带上了 `systemPrompt`），CLI 要求通道为 `cli_flag`（真加了
+  `--append-system-prompt`）；`inline` 轮写空串。每轮先比指纹：相等 → 复用不注入；不等 →
   不 resume、新开会话并注入，progress 写「system 段变更（old→new），已换新会话」；老记录没有 `sh`
-  按不一致处理。前提取舍见 `docs/prompt-management.md` §15.2。
+  按不一致处理。因此 inline 客户端（codex CLI、`ARENA_PROMPT_SYSTEM=off`、静态段超长）不跨轮 resume——
+  续用只发增量（不含静态段），复用等于丢契约。前提取舍见 `docs/prompt-management.md` §15.2。
 - **长度守卫**：static ≥ 20000 字一律退回 inline 并打 warning（常量段涨这么大说明有人塞了动态内容）。
 - **审计**：这一轮走哪条通道会随 prompt 快照上报（`run_prompt.system_channel` / `system_chars`，
   通道取值 `inline` / `cli_flag` / `acp_session_new` / `reused`），后台 Prompt 审计 tab 的徽章就来自这两列；
