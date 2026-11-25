@@ -109,13 +109,19 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261236_driftalign01"], heads
+    assert heads == ["20261237_watchprice01"], heads
 
 
 def test_channel_skill_version_sits_on_agent_task() -> None:
     """item 199：bridge_channel 加 skill_version，挂在 agent_task 之后（只加列，不改历史迁移）。"""
     revisions, _ = _chain()
     assert revisions["20261230_skillver01"] == "20261229_agent_task"
+
+
+def test_watch_item_add_price_sits_on_driftalign() -> None:
+    """自选创建时快照三列：接在 20261236_driftalign01 之后（只加列，不改历史迁移）。"""
+    revisions, _ = _chain()
+    assert revisions["20261237_watchprice01"] == "20261236_driftalign01"
 
 
 def test_acp_reuse_sits_on_skill_version() -> None:

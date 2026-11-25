@@ -184,6 +184,9 @@ def _watch(row: WatchRow) -> WatchItem:
         conditions=list(row.conditions or []),
         on_trigger=WatchOnTrigger(row.on_trigger),
         expires_at=row.expires_at,
+        add_price=row.add_price,
+        add_change_pct=row.add_change_pct,
+        add_quote_at=row.add_quote_at,
     )
 
 
@@ -930,6 +933,9 @@ class SqlAgentRepository:
         conditions: list[dict] | None = None,
         on_trigger: WatchOnTrigger | str = WatchOnTrigger.EVERY,
         expires_at: datetime | None = None,
+        add_price: Decimal | None = None,
+        add_change_pct: Decimal | None = None,
+        add_quote_at: datetime | None = None,
     ) -> WatchItem:
         row = WatchRow(
             agent_id=agent_id,
@@ -940,6 +946,9 @@ class SqlAgentRepository:
             conditions=list(conditions or []),
             on_trigger=str(on_trigger),
             expires_at=expires_at,
+            add_price=add_price,
+            add_change_pct=add_change_pct,
+            add_quote_at=add_quote_at,
         )
         self.session.add(row)
         await self.session.flush()

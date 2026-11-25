@@ -291,9 +291,14 @@ agent 身份（MCP `watchlist_get` 在用）与用户身份（网页在用）。
 | 方法 | 路径 | 身份 | 说明 |
 |---|---|---|---|
 | GET | `/watchlist?source=user\|agent` | agent | 该 agent 的自选列表（来源过滤；省略 = 全部） |
-| POST | `/watchlist` | agent | 加自选 `{code, name?, source?, note?, conditions?, on_trigger?, expires_at?}`（重复 / 超 50 只报 409；`conditions` 非法或 `expires_at` 格式非法报 400，`expires_at` 早于当前时间报 **422**，不传则默认 30 天后到期；返回 `fact` 带 `conditions/on_trigger/expires_at`） |
+| POST | `/watchlist` | agent | 加自选 `{code, name?, source?, note?, conditions?, on_trigger?, expires_at?}`（重复 / 超 50 只报 409；`conditions` 非法或 `expires_at` 格式非法报 400，`expires_at` 早于当前时间报 **422**，不传则默认 30 天后到期；返回 `fact` 带 `conditions/on_trigger/expires_at` **与创建时快照** `add_price`/`add_change_pct`/`add_quote_at`） |
 | DELETE | `/watchlist/{code}?source=` | agent | 删自选（`source=agent` 只读，删报 404） |
 | GET | `/my/watchlist?agent_id=&source=` | 用户 | 用户名下**全部 agent** 的自选，每条额外带 `agent_id`/`agent_name`；`agent_id` 传了只返回该 agent（不在名下 → 空列表）；没有 agent → 空列表不报错 |
+
+> 自选两条读路径返回的每一条都带 `add_price`（创建时价格，字符串 Decimal，4 位小数）、
+> `add_change_pct`（创建时涨跌幅**比例**，6 位小数，`0.0512`=+5.12%）、`add_quote_at`（快照对应的行情时间）。
+> 三字段由后端在 `POST /watchlist` 时用 `quote_port` 自动快照，**请求体不传**；创建时拿不到行情则为 `null`。
+> 「加入后涨跌幅」后端不存：前端用现价与 `add_price` 现算 `(现价 − add_price) / add_price`。
 
 ### 对话（chat，前端「对话」栏）
 

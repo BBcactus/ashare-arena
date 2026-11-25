@@ -78,6 +78,7 @@ from app.agent.infrastructure.sql_repository import (
     SqlAgentRepository,
     SqlConversationRepository,
 )
+from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
 from app.identity.api.deps import AgentIdentityDep, UserDep
 from app.identity.application.users import ListMyAgents
 from app.identity.domain.models import AgentIdentity
@@ -959,9 +960,11 @@ async def my_watchlist(
 
 
 @router.post("/watchlist")
-async def add_watchlist(body: WatchBody, identity: AgentIdentityDep):
+async def add_watchlist(body: WatchBody, request: Request, identity: AgentIdentityDep):
+    # 创建时快照行情：此时拿不到也能建 watch，只是三字段为 None
+    quotes = MarketWatchQuoteAdapter(request.app.state.marketdata.quote_port)
     async with session_scope() as session:
-        fact = await AddWatch(SqlAgentRepository(session)).execute(
+        fact = await AddWatch(SqlAgentRepository(session), quotes).execute(
             agent_id=identity.agent.id,
             code=body.code,
             name=body.name,

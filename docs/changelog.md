@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：自选加「加入时快照」三列（add_price / add_change_pct / add_quote_at，2026-11-26）
+
+- 背景：owner 要自选池显示「加入时间、加入时的股价、加入后涨跌幅」。加入时间 = `created_at`（已有）；缺的是**创建时刻的行情快照**——只存 `created_at` 无法区分「加入时 10.5 元」和「加入时 12 元」，前端算不出「加入后涨跌幅」的基准价。
+- **加三列，不加计算列/收益率列**：`watch_item.add_price numeric(18,4)`、`add_change_pct numeric(18,6)`（比例，`0.0512`=+5.12%）、`add_quote_at timestamptz`（快照对应的行情 `as_of`，不是写入时间）。「加入后涨跌幅」是**派生**——前端用现价与 `add_price` 现算 `(现价−add_price)/add_price`；落库会为每只自选维护一份冗余收益率，且永远滞后于行情。
+- **价格由后端快照，请求体不传**：`POST /watchlist` 路由从 `request.app.state.marketdata.quote_port` 取行情、包成 `MarketWatchQuoteAdapter` 注入 `AddWatch`（新增可选入参 `quotes: WatchQuotePort | None`）。这样 MCP `watch_create`（走同一 HTTP 路由）与网页都自动带快照，agent 也不能自报一个「加入价」骗自己。
+- **拿不到行情不阻断建 watch**：端口缺席 / 该代码无报价 / 源抛 `DataUnavailable` → 三列全 `NULL` 并照常返回成功。「快照缺失」≠「价格为 0」，也不该让用户因为行情源抖动加不了自选。
+- **序列化口径**：`_item()` 把 Decimal 量化到库列小数位再转字符串（`"10.5000"` / `"0.051200"`）。不量化的话同一条 watch 刚建时（内存 Decimal 原样）与再读时（`Numeric` 回读补位）会给出两种写法，前端对比/缓存会莫名不一致。
+- 迁移 `20261237_watchprice01`（父 `20261236_driftalign01`，单头）：只 `add_column` 三列 + 反向 `drop_column`；历史行三列为 NULL，不猜历史价。
+- 验证（本 worktree 原文）：`alembic upgrade head` → `alembic current` / `alembic heads` 均 `20261237_watchprice01`；`pytest tests -q` → 待填；新增 `tests/test_watch_add_price.py`（AddWatch 有行情 / 无端口 / 代码未命中 / 源抛 DataUnavailable 四例 + 真库路由例：`POST` 与 `GET` 都回三字段、并断言行情端口确实取自 `app.state.marketdata.quote_port`）；`tests/test_migrations.py::test_single_head` 与新链断言已同步。
+- 文档：`data-model.md` watch_item、`api-reference.md` 自选段。
+- 未做（有意）：不碰 `frontend/`（另一路在改）；「加入后涨跌幅」不落库；不给历史行回填快照（无当时行情，回填等于编数据）。
+
 ### ✅ 已落地：自选池到期时间与异动提醒打通到前端与事件池（item 234，2026-11-26）
 
 - 背景：`watch_item` 早有 `conditions/on_trigger/expires_at`，但前端表单只能填代码/备注，用户无法建带阈值的提醒；评估器又只评估 `source=agent`，用户自选等于摆设。owner 定案：到期时间必填（默认 30 天）、条件命中要进事件池。
