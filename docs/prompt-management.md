@@ -529,6 +529,28 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
 6. **不做的事**：不把 prompt 当聊天记录渲染（`docs/chat-ui.md` 是另一回事）；不提供按 prompt 全文检索（P1 不做，正文是自由文本，
    全文索引会把库容翻倍；真要查先按 origin/时间/agent 缩小再读）。
 
+## 15.1 实现注记（item 221，2026-11-25）
+
+- **逐字节一致**：`build_prompt_sections` / `build_resume_sections` + `render()` 拼出的字符串与改造前
+  `build_prompt` / `build_resume_prompt` 完全一致，用 `backend/tests/prompt_golden.json` 的 5 个场景
+  （交易/非交易、授权 full/held、有/无 owner notes、多指令、recent 截断）对 sha256 校验。
+- **handoff 的换行**：改造前 daemon 是 `f"{build_prompt(...)}
+
+{handoff}"`，而 `build_prompt` 末尾本身
+  已有两个换行，所以 closing 与 handoff 之间实际是 4 个换行。为不改变 agent 看到的字节，daemon 仍先
+  `render(full_sections)` 再拼 handoff，然后把 `PromptSection(key="handoff", ...)` 追加进上报用 sections；
+  `section_spans()` 按 `content.find(text, cursor)` 重新定位区间，因此 4 个换行不会导致分段错位。
+- **审计对象类型**：详情接口按 `action=admin.prompt.read` 落审计，`subject_type` 复用已登记的 `agent`
+  （`subject_id=agent_id`，`detail.prompt_id`）。原因：`prompt` 尚未进入前端 `labels.ts` 的审计枚举，
+  本片按任务约束不改前端；后续前端补枚举后可切回 `prompt`。
+- **迁移验证**：共享开发库账号无 CREATEDB 权限，未在公共 schema 执行 `upgrade`。验证方式是在同库建
+  一次性 schema `item221_tmp` + 桩 `admin_role`，`alembic stamp 20261233_runfail01` 后 `upgrade head`，
+  检查 24 列与 5 个索引，再 `downgrade 20261233_runfail01` 并 drop schema；公共表数据未动。
+- **上报失败**：listener 每条独立 try/except，`ArenaClient.report_prompt` 3s 超时、失败重试 1 次，仍失败
+  `logger.warning("prompt 上报失败 run=... variant=...")` 后继续 spawn；服务端只做落库，不参与风控、不写审计。
+- **能力位**：listener `CAPABILITIES` 加 `prompt_audit`，版本 0.7.0；读侧用 `bridge_channel.capabilities`
+  三态区分「旧 listener / 上报失败 / 无分段」。
+
 ## 16. 参考
 
 - 唤醒链路与 prompt 拼接：[agent-wake-flow](agent-wake-flow.md) §4

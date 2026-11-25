@@ -65,6 +65,77 @@ CLOSING_RULES = """\
 连续空转会被平台降频，所以 `noop` 也要如实写，不要硬凑动作。
 """
 
+#: 交接摘要的标题（`acp/session_reuse.py` 的 `build_handoff_summary` 首行）。
+#: 单独导出是因为 daemon 把摘要作为一段 append 进 sections 时要用它当 title。
+HANDOFF_TITLE = "## 交接摘要（上一会话已轮换，你是接手的新会话）"
+
+
+@dataclass(frozen=True, slots=True)
+class PromptSection:
+    """prompt 的一段（`docs/prompt-management.md` §7）。
+
+    `text` 是**已经渲染好的** markdown，段与段之间统一用两个换行拼接；`render()` 与
+    改造前的 `build_prompt` 逐字节一致。`source` 是这段数据的来源（只做审计展示，
+    不参与拼装）。
+    """
+
+    key: str
+    title: str
+    source: str
+    text: str
+
+
+#: 段来源枚举（后台按来源解释「这段为什么长这样」）
+SECTION_SOURCES: dict[str, str] = {
+    "agent.me": "agent 身份与 mandate",
+    "wake.claim": "本轮唤醒事实（来源/事件/时权）",
+    "static.prompt": "listener 内置静态文案",
+    "desk+note": "agent 自己维护的桌面与最近笔记",
+    "event.recent": "本轮之前最近 10 条事件",
+    "owner.notes": "owner 维护的持久指令",
+    "session.handoff": "上一会话的交接摘要（轮换轮才有）",
+}
+
+
+def render(sections: list[PromptSection]) -> str:
+    """把 sections 拼成最终 prompt：段间空行 + 末尾换行。
+
+    与改造前 `build_prompt` 的 `"\\n\\n".join(parts) + "\\n"` 完全一致；收尾段本身
+    以换行结尾，所以结果末尾是两个换行——不要「顺手」rstrip，字节变了 agent 看到
+    的内容就变了。
+    """
+    return "\n\n".join(section.text for section in sections) + "\n"
+
+
+def section_spans(
+    sections: list[PromptSection], content: str
+) -> list[dict[str, Any]]:
+    """按出现顺序算出每段在 content 里的 `[start, end)`，供上报侧存区间。
+
+    用 `find(text, cursor)` 而不是「上一段 end + 2」：轮换轮的 handoff 段与上一段之间
+    是 4 个换行（`build_prompt` 自身末尾的 2 个 + daemon 又补的 2 个），按固定间隔
+    推算会错位。找不到的段直接跳过（宁可少一段，也不能上报错位区间）。
+    """
+    spans: list[dict[str, Any]] = []
+    cursor = 0
+    for section in sections:
+        start = content.find(section.text, cursor)
+        if start < 0:
+            continue
+        end = start + len(section.text)
+        spans.append(
+            {
+                "key": section.key,
+                "title": section.title,
+                "source": section.source,
+                "start": start,
+                "end": end,
+                "truncated": False,
+            }
+        )
+        cursor = end
+    return spans
+
 
 @dataclass(frozen=True, slots=True)
 class WakeContext:
@@ -280,42 +351,105 @@ def _last_time(desk: dict[str, Any] | None, notes: list[dict[str, Any]] | None) 
     return "## 四、上次你留了什么\n\n" + "\n".join(lines)
 
 
-def build_resume_prompt(ctx: WakeContext, *, owner_notes: str = "") -> str:
-    """续用会话时的增量 prompt（`docs/agent-chat-latency.md` 优化项 C）。
+def build_resume_sections(
+    ctx: WakeContext, *, owner_notes: str = ""
+) -> list[PromptSection]:
+    """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
 
     `--resume` 已经把上一轮的身份、desk、笔记、owner 指令全部带回来了，
     这里只补「这一轮新发生了什么 + 当次授权」，避免每次重灌 3.6KB 上下文。
     """
-    lines = [
-        "## 新的一轮唤醒（接着上次的会话继续，不要重复自我介绍）",
-        "",
+    delta_lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
         f"- 触发事件：`{ctx.event_type or '未指定'}`",
         f"- 会话号：`{ctx.session_id}`",
         f"- 现在：{ctx.now_text or '以 MCP 工具返回的 as_of 为准'}",
     ]
-    lines.extend(_directive_lines(ctx))
+    delta_lines.extend(_directive_lines(ctx))
     if ctx.access == "held":
         quota = ctx.max_held_orders_per_day
         quota_text = "额度以服务端为准" if quota is None else f"今日最多自主下 {quota} 笔"
-        lines.append(
+        delta_lines.append(
             "- **当次授权：held**（连续竞价 09:30–11:30 / 13:00–14:57 内可自主下单，"
             f"{quota_text}，受 mandate 约束；集合竞价与非交易时段会被拒；撤单不受限）"
         )
     else:
-        lines.append("- **当次授权：full**（按 mandate 全权，仍受风控前置检查）")
+        delta_lines.append("- **当次授权：full**（按 mandate 全权，仍受风控前置检查）")
     if not is_trader(ctx):
-        lines.append(
+        delta_lines.append(
             f"- **角色：{_kind_label(ctx.role_kind)}（不交易）**——`order_*` 不在工具清单里，"
             "下单会被拒 `role.trading_disabled`；这轮只读数据、写结论。"
         )
+    sections = [
+        PromptSection(
+            key="delta",
+            title="## 新的一轮唤醒（接着上次的会话继续，不要重复自我介绍）",
+            source="wake.claim",
+            text=(
+                "## 新的一轮唤醒（接着上次的会话继续，不要重复自我介绍）\n\n"
+                + "\n".join(delta_lines)
+            ),
+        )
+    ]
     if owner_notes.strip():
-        lines.append("")
-        lines.append("## owner 的持久指令（只读，不许改）")
-        lines.append(owner_notes.strip())
-    lines.append("")
-    lines.append(CLOSING_RULES)
-    return "\n".join(lines) + "\n"
+        sections.append(
+            PromptSection(
+                key="owner_notes",
+                title="## owner 的持久指令（只读，不许改）",
+                source="owner.notes",
+                text="## owner 的持久指令（只读，不许改）\n" + owner_notes.strip(),
+            )
+        )
+    sections.append(
+        PromptSection(
+            key="closing",
+            title="## 收尾（必须）",
+            source="static.prompt",
+            text=CLOSING_RULES,
+        )
+    )
+    return sections
+
+
+def build_resume_prompt(ctx: WakeContext, *, owner_notes: str = "") -> str:
+    """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
+    return render(build_resume_sections(ctx, owner_notes=owner_notes))
+
+
+def build_prompt_sections(
+    ctx: WakeContext,
+    *,
+    desk: dict[str, Any] | None = None,
+    notes: list[dict[str, Any]] | None = None,
+    owner_notes: str = "",
+    recent: list[dict[str, Any]] | None = None,
+) -> list[PromptSection]:
+    """拼出一次唤醒的完整 prompt 分段（四段 + 最近事件 + owner 持久指令 + 收尾规则）。"""
+    sections = [
+        PromptSection("who", "## 一、你是谁", "agent.me", _who(ctx)),
+        PromptSection("situation", "## 二、现在什么情况", "wake.claim", _situation(ctx)),
+        PromptSection("tools", "## 三、你能用什么工具", "static.prompt", _tools(ctx)),
+        PromptSection("memory", "## 四、上次你留了什么", "desk+note", _last_time(desk, notes)),
+    ]
+    if recent:
+        sections.append(
+            PromptSection(
+                "recent", "## 最近事件（倒序，最新在前）", "event.recent", _recent(recent)
+            )
+        )
+    if owner_notes.strip():
+        sections.append(
+            PromptSection(
+                "owner_notes",
+                "## 五、owner 的持久指令（只读，不许改）",
+                "owner.notes",
+                "## 五、owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip(),
+            )
+        )
+    sections.append(
+        PromptSection("closing", "## 收尾（必须）", "static.prompt", CLOSING_RULES)
+    )
+    return sections
 
 
 def build_prompt(
@@ -326,13 +460,9 @@ def build_prompt(
     owner_notes: str = "",
     recent: list[dict[str, Any]] | None = None,
 ) -> str:
-    """拼出一次唤醒的完整 prompt（四段 + 最近事件 + owner 持久指令 + 收尾规则）。"""
-    parts = [_who(ctx), _situation(ctx), _tools(ctx), _last_time(desk, notes)]
-    if recent:
-        parts.append(_recent(recent))
-    if owner_notes.strip():
-        parts.append(
-            "## 五、owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip()
+    """拼出一次唤醒的完整 prompt 字符串（薄壳，内容由 `build_prompt_sections` 决定）。"""
+    return render(
+        build_prompt_sections(
+            ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
         )
-    parts.append(CLOSING_RULES)
-    return "\n\n".join(parts) + "\n"
+    )

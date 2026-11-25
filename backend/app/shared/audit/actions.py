@@ -55,6 +55,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "admin.agent.update": "修改 Agent 绑定",
     "risk.mandate.updated": "修改 Agent 风控参数",
     "admin.apikey.revoke": "吊销 Agent API Key",
+    "admin.prompt.read": "查看 Agent 唤醒 prompt",
     # ---- 管理端：风控 ----
     "admin.risk.kill_switch": "全站熔断开关",
     "admin.risk.breaker.clear": "人工解除熔断",
@@ -191,6 +192,7 @@ AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
     "plan": "交易计划",
     "playbook": "打法",
     "principal": "资金主体",
+    "prompt": "唤醒 prompt",
     "role": "角色",
     "room": "群聊房间",
     "stock": "股票",

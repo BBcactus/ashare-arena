@@ -466,6 +466,25 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/config` | 配置列表（④类参数） |
 | PUT | `/config/{key}` | 改配置（owner，审计） |
 
+### Agent prompt 上报与审计（item 221，P0 只读）
+
+**上报（agent key）**：listener 在拼好 prompt、拉起 CLI 之前 best-effort 调用；失败只 warning，绝不阻断本轮。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/agent/prompts` | `AgentIdentityDep` 鉴权。body `{run_id?, session_id, batch_id?, variant:"full"\|"resume", attempt=0, used?, transport?, cli?, listener_version?, origin?, access?, trigger_event_id?, content, sections?, session?, reported_at?}`。服务端自己算 `content_sha256`/`content_chars`，擦洗密钥，按 `(agent_id, session_id, variant, attempt)` 幂等：首次 `created=true`，重复 200 `created=false` 并返回已存在 `id`。`sections` 区间非法时整组丢弃、正文照存，响应 `sections_ok=false`；超 65536 字符截断 `truncated=true`。返回 `data.fact={id, created, sections_ok, truncated, content_chars}` |
+
+**读侧（admin Cookie，权限 `agent:prompt:read`，只读）**：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/agents/{agent_id}/prompts?page=&page_size=&origin=&variant=&session_id=&run_id=&from=&to=` | 列表，**不含正文**；`items[]={id, run_id, session_id, variant, attempt, used, origin, access, content_chars, content_sha256, truncated, section_count, has_sections, reported_at, ingested_at, ...}`；`listener{version, capabilities, can_report_prompts}` 用能力位区分「旧 listener」与「上报失败」 |
+| GET | `/admin/prompts/{prompt_id}` | 详情：正文 + 按 `sections` 切好的分段 + `session` 会话事实；写审计 `admin.prompt.read`（`subject_type=agent`，`detail.prompt_id`）。不存在 404 `prompt.not_found` |
+| GET | `/admin/prompts/diff?left=&right=` | 两轮 prompt 对比：`unified` 文本 diff（超 200KB 截断）+ 按段 key 对齐的 `sections[{key,status:same\|changed\|missing,chars_delta}]` |
+| GET | `/admin/agents/{agent_id}/prompt-sessions?page=&page_size=&from=&to=` | 会话时间线：每轮 `run_record` 一行，带 `prompt{reported,count,variants,used_variant,prompt_id,has_sections}` 与 `/new`、`/resume` 命令审计；老 listener 无记录时 `reported=false` |
+
+> 老 listener 不上报是正常态：列表 `listener.can_report_prompts=false`、时间线 `prompt.reported=false`，页面显示「本轮无 prompt 记录」，不报错。
+
 ### 管理端事件（/admin/events，只有管理后台能读）
 
 > 页面 `/admin/events`（`frontend/src/pages/admin/AdminEventsPage.tsx`），口径见 `admin-console.md` §3.6。读走 `event:stream:read`、重放走 `event:stream:replay`、死信处置走 `event:dlq:write`；**订阅只读，没有写端点**（改 `on`/`where`/`priority`/`budget` 跳 Agent 详情）。

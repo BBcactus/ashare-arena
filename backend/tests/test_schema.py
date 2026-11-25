@@ -21,6 +21,7 @@ EXPECTED_TABLES = {
     "wake_policy",
     "wake_queue",
     "run_record",
+    "run_prompt",
     # marketdata
     "securities",
     "kline_daily",
@@ -127,6 +128,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "wake_policy",
     "wake_queue",
     "run_record",
+    "run_prompt",
     # trading 表有自己的时间列（submitted_at/traded_at/created_at），无 ingested_at
     "capital_account",
     "oms_order",
