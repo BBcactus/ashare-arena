@@ -166,6 +166,9 @@ class FakeAgentRepo:
         conditions: list[dict] | None = None,
         on_trigger: WatchOnTrigger | str = WatchOnTrigger.EVERY,
         expires_at: datetime | None = None,
+        add_price=None,
+        add_change_pct=None,
+        add_quote_at: datetime | None = None,
     ) -> WatchItem:
         item = WatchItem(
             id=self._next_watch,
@@ -178,6 +181,9 @@ class FakeAgentRepo:
             conditions=list(conditions or []),
             on_trigger=WatchOnTrigger(str(on_trigger)),
             expires_at=expires_at,
+            add_price=add_price,
+            add_change_pct=add_change_pct,
+            add_quote_at=add_quote_at,
         )
         self._next_watch += 1
         self.watch.append(item)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Protocol
 
 from app.agent.domain.calendar import CalendarEntry, DayStats, EquityPoint
@@ -271,6 +272,9 @@ class AgentRepositoryPort(Protocol):
         conditions: list[dict] | None = None,
         on_trigger: WatchOnTrigger | str = WatchOnTrigger.EVERY,
         expires_at: datetime | None = None,
+        add_price: Decimal | None = None,
+        add_change_pct: Decimal | None = None,
+        add_quote_at: datetime | None = None,
     ) -> WatchItem: ...
 
     async def list_watch_items(

@@ -102,7 +102,7 @@ def to_beijing_iso(dt: datetime | None) -> str | None:
 | `backend/app/agent/application/chat.py` | `:37`、`:205` | `created_at` | **高**（聊天时间戳，用户直接看） |
 | `backend/app/agent/application/turns.py` | `:113`、`:312` | `created_at` | **高** |
 | `backend/app/agent/application/rooms.py` | `:537`、`:544` | `recalled_at` | 中 |
-| `backend/app/agent/application/watchlist.py` | `:47`、`:48` | `expires_at`、`created_at` | 中 |
+| `backend/app/agent/application/watchlist.py` | `:63`、`:64` | `expires_at`、`created_at` | 中 |
 | `backend/app/agent/application/workspace.py` | `:130` | `due_at` | **高**（agenda 到期时间） |
 | `backend/app/agent/application/wake.py` | `:133` | `due_at` | **高** |
 | `backend/app/agent/application/feed.py` | `:232`、`:249`、`:257` | `at`、`last_review`、`expiry` | 中 |

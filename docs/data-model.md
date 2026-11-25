@@ -980,11 +980,19 @@ note            text default ''
 conditions      jsonb default '[]'    -- 自定义阈值 [{"metric","op","value"}]，多条 AND
 on_trigger      text default 'every'  -- every 每交易日再发 / once 只发一次（CHECK）
 expires_at      timestamptz NULL      -- 过期后不再评估；once 命中后置为命中时刻
+add_price       numeric(18,4) NULL    -- 加入自选时的价格（创建时快照，不再更新）
+add_change_pct  numeric(18,6) NULL    -- 加入自选时的涨跌幅（比例，0.0512=+5.12%）
+add_quote_at    timestamptz NULL      -- 上述快照对应的行情时间（as_of，不是写入时间）
 created_at      timestamptz
 UNIQUE(agent_id, code, source)
 索引 ix_watch_item_agent_source(agent_id, source)
 ```
 > 两种来源分列存：agent 的 desk 自选是它自己的观察池、用户不能改；用户加的不影响 agent 判断。
+>
+> `add_*` 三列是**创建时刻的行情快照**：`POST /watchlist` / MCP `watch_create` 时后端自动取
+> （`quote_port`），调用方不用传。创建时拿不到行情（源不可用 / 停牌 / 代码写错 / **价格 <= 0**）就三列全 NULL，
+> 不拿 0 冒充（零价快照会让前端派生收益拿到 0 分母）。**「加入后涨跌幅」不落库**：前端用现价与 `add_price` 现算
+> `(现价 − add_price) / add_price`，避免为每个自选维护一份冗余收益率。历史行三列为 NULL。
 >
 > `conditions` 的 `metric` ∈ `price`/`change_pct`/`limit_up`/`limit_down`，`op` ∈ `>=`/`<=`/`>`/`<`，
 > `value` 存**字符串**（jsonb 里保精度，比较前转 `Decimal`；`change_pct` 用比例，`0.05`=5%）。

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import Decimal
 from enum import StrEnum
 
 from app.shared.kernel.time import to_beijing_iso
@@ -294,6 +295,11 @@ class WatchItem:
     conditions: list[dict] = field(default_factory=list)
     on_trigger: WatchOnTrigger = WatchOnTrigger.EVERY
     expires_at: datetime | None = None
+    # 创建时的行情快照（拿不到行情则 None，不拿 0 冒充）；
+    # 「加入后涨跌幅」 = (现价 - add_price) / add_price，由前端派生，不落库。
+    add_price: Decimal | None = None
+    add_change_pct: Decimal | None = None
+    add_quote_at: datetime | None = None
 
 
 class RoomSender(StrEnum):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
@@ -10,6 +11,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     UniqueConstraint,
     desc,
@@ -231,6 +233,11 @@ class WatchItem(Base):
     )
     on_trigger: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'every'"))
     expires_at: Mapped[datetime | None] = mapped_column(TZ)
+    # 创建时的行情快照：加入价 / 加入时涨跌幅（ratio）/ 行情时间。
+    # 写入后不再更新；「加入后涨跌幅」由前端用现价与 add_price 现算，不落库。
+    add_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    add_change_pct: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    add_quote_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from app.agent.domain.models import (
     MAX_WATCH_ITEMS,
@@ -21,8 +22,8 @@ from app.agent.domain.models import (
     WatchOnTrigger,
     WatchSource,
 )
-from app.agent.domain.ports import AgentRepositoryPort
-from app.agent.domain.watch import InvalidWatchCondition, normalize_conditions
+from app.agent.domain.ports import AgentRepositoryPort, WatchQuotePort
+from app.agent.domain.watch import InvalidWatchCondition, WatchQuote, normalize_conditions
 from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
 from app.shared.kernel.time import now_cn, to_beijing_iso, to_utc
 from app.shared.kernel.trading_rules import normalize_code
@@ -45,6 +46,11 @@ class WatchAlreadyExpired(DomainError):
     http_status = 422
 
 
+#: `add_price` / `add_change_pct` 的库列小数位（alembic 20261237_watchprice01）
+_PRICE_SCALE = Decimal("0.0001")
+_PCT_SCALE = Decimal("0.000001")
+
+
 def _item(item: WatchItem) -> dict:
     return {
         "id": item.id,
@@ -56,6 +62,20 @@ def _item(item: WatchItem) -> dict:
         "on_trigger": item.on_trigger.value,
         "expires_at": to_beijing_iso(item.expires_at) if item.expires_at else None,
         "created_at": to_beijing_iso(item.created_at) if item.created_at else None,
+        # 创建时快照：Decimal 转字符串保精度。量化到库列的小数位（add_price 4 位、
+        # add_change_pct 6 位，见 alembic 20261237_watchprice01），否则同一条 watch
+        # 刚建时（内存 Decimal）与再读时（Numeric 回读）会给出 "10.50"/"10.5000" 两种写法。
+        "add_price": (
+            str(item.add_price.quantize(_PRICE_SCALE)) if item.add_price is not None else None
+        ),
+        "add_change_pct": (
+            str(item.add_change_pct.quantize(_PCT_SCALE))
+            if item.add_change_pct is not None
+            else None
+        ),
+        "add_quote_at": (
+            to_beijing_iso(item.add_quote_at) if item.add_quote_at else None
+        ),
     }
 
 
@@ -135,8 +155,11 @@ class ListWatchForAgents:
 
 
 class AddWatch:
-    def __init__(self, repo: AgentRepositoryPort) -> None:
+    def __init__(
+        self, repo: AgentRepositoryPort, quotes: WatchQuotePort | None = None
+    ) -> None:
         self.repo = repo
+        self.quotes = quotes
 
     async def execute(
         self,
@@ -176,6 +199,8 @@ class AddWatch:
         if used >= MAX_WATCH_ITEMS:
             raise Conflict(f"自选已满 {MAX_WATCH_ITEMS} 只，先删一些")
 
+        quote = await self._quote(c)
+
         item = await self.repo.create_watch_item(
             agent_id=agent_id,
             code=c,
@@ -185,8 +210,28 @@ class AddWatch:
             conditions=rules,
             on_trigger=triggers,
             expires_at=deadline,
+            add_price=quote.price if quote else None,
+            add_change_pct=quote.change_pct if quote else None,
+            add_quote_at=quote.as_of if quote else None,
         )
         return _item(item)
+
+    async def _quote(self, code: str) -> WatchQuote | None:
+        """取创建时刻的行情快照；拿不到（源不可用 / 无该代码 / 无有效价）返回 None，不阻断建 watch。
+
+        `price <= 0` 视为**无有效行情**（与 `domain/watch.py` `evaluate_watch`、
+        `watch_evaluator` 同口径；`GetQuotes` 也把 `price <= 0` 当缺失）：零价快照
+        会给前端派生收益一个 0 分母，还会留下一条非法快照，宁可不记。
+        """
+        if self.quotes is None:
+            return None
+        try:
+            quote = (await self.quotes.get_quotes([code])).get(code)
+        except DomainError:
+            return None
+        if quote is None or quote.price <= 0:
+            return None
+        return quote
 
 
 class RemoveWatch:
