@@ -75,6 +75,8 @@ class FakeRunStore:
         self.wakes = wakes or {}
         self.liveness = liveness
         self.closed: list[tuple[int, str]] = []
+        # 收尾时落下的失败原因（item 215：timeout 也要能事后说清为什么被收）
+        self.failure_reasons: list[str | None] = []
         self.wake_updates: list[tuple[int, str, dict]] = []
         self.commits = 0
 
@@ -101,10 +103,12 @@ class FakeRunStore:
         state: str,
         outcome: str | None,
         ended_at: datetime,
+        failure_reason: str | None = None,
         usage: TokenUsage | None = None,
         unmeasured_charge: int | None = None,
     ) -> None:
         self.closed.append((run_id, state))
+        self.failure_reasons.append(failure_reason)
 
     async def update_wake(self, wake_id: int, **changes: object) -> None:
         self.wake_updates.append((wake_id, str(changes.get("status")), dict(changes)))
@@ -220,6 +224,9 @@ async def test_reap_records_kind_elapsed_and_limit(caplog) -> None:
     assert record.limit_source == "tier"
     assert record.elapsed_seconds == 7 * 3600
     assert store.closed == [(1, "timeout")]
+    assert store.failure_reasons == [
+        "run=1 session=wake:5 agent=1 kind=agent_wake 实际=25200s 上限=21600s 来源=tier"
+    ], "超时收尾要把判据落成失败原因，事后不用翻日志"
     # 超时仍走重试收尾（可恢复故障不直接进死信）
     assert store.wake_updates[0][1] == "queued"
     line = caplog.records[-1].getMessage()

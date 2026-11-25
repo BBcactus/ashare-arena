@@ -676,6 +676,7 @@ agent_id              bigint
 session_id            text
 state                 text        -- running/ok/failed/timeout
 outcome               text        -- acted/noop/blocked/partial（由 wake.done 写；partial=跑到角色档位上限被中止，断点已存）
+failure_reason        text NULL   -- 失败原因：FailWake(reason) / ReapTimeouts 的超时判据（item 215；空串转 NULL）
 token_used            int         -- 计入预算的量：实测总量，或未计量时的估算值
 token_measured        boolean     -- 本轮用量是不是真测到的（false = CLI 没报）
 token_input           bigint      -- 以下是 CLI 原始计数，未计量时全 0

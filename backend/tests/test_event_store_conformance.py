@@ -182,9 +182,9 @@ def _event(
 def _failure_reason(run: RunRecord) -> str | None:
     """从运行账里取失败原因。
 
-    契约只要求「失败原因事后可查」，不规定字段名：新实现把原因放在
+    契约只要求「失败原因事后可查」，不规定字段名：实现把原因放在
     `failure_reason` / `error` / `reason` 任一属性（或在 `RunRecord` 上加等价字段）
-    都算满足。当前实现三者都没有，所以这条语义是破的（见下面 xfail）。
+    都算满足。当前实现落在 `RunRecord.failure_reason`（column `run_record.failure_reason`）。
     """
     for attr in ("failure_reason", "error", "reason"):
         value = getattr(run, attr, None)
@@ -392,13 +392,6 @@ class TestRunHistorySemantics:
         assert failed.outcome is None
         assert failed.ended_at == NOW, "失败的运行账也要有结束时间，才能算耗时"
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "SqlEventStore.close_run 无条件覆盖 state：已 ok 的 run 再被 close_run(state='running') "
-            "会拉回 running 并重置 ended_at。终态应不可回退（迟到/重复的失败回调不能改写已完成的账）。"
-        ),
-    )
     async def test_terminal_run_cannot_return_to_running(self, harness: StoreHarness):
         ns = harness.namespace
         session_id = ns.session_id("terminal")
@@ -421,13 +414,6 @@ class TestRunHistorySemantics:
         assert reloaded.state == "ok", "已结束的 run 不能被改回 running"
         assert reloaded.ended_at == NOW, "终态时间不能被后到的回调重置"
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "FailWake.execute(reason=...) 收了 reason 却没用：run_record 没有 reason/error 列，"
-            "wake_queue 也没有，失败原因直接丢失。契约要求失败原因事后可查。"
-        ),
-    )
     async def test_failure_reason_is_retained(self, harness: StoreHarness):
         ns = harness.namespace
         reason = "CLI 退出码 3：上游 429"

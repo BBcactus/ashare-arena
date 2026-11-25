@@ -251,6 +251,7 @@ class EventStorePort(Protocol):
         *,
         state: str,
         outcome: str | None = None,
+        failure_reason: str | None = None,
         token_used: int = 0,
         usage: TokenUsage | None = None,
         unmeasured_charge: int | None = None,
@@ -262,6 +263,11 @@ class EventStorePort(Protocol):
           `token_billed = usage.total`（口径见 `usage.py`）；
         - 没有 usage 或 `measured=False`（超时收尸 / listener 没上报 / CLI 不吐）：
           落 `token_measured=False` + `token_billed = unmeasured_charge`，**不写 0**。
+
+        **终态守卫**：只允许 `running → ok/failed/timeout` 迁移一次。对已终态的 run
+        再调是幂等空操作（不抛、不改 state、不重置 `ended_at`）——at-least-once 下
+        迟到的回调不能被当成第二次收尾。`failure_reason` 只在 failed/timeout 时有意义，
+        落库后经 `RunRecord.failure_reason` 事后可查（conformance 契约）。
         """
         ...
 

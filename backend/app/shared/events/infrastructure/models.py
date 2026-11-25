@@ -114,6 +114,9 @@ class RunRecord(Base):
         TEXT, nullable=False, server_default=text("'running'")
     )  # running/ok/failed/timeout
     outcome: Mapped[str | None] = mapped_column(TEXT)  # acted/noop/blocked/partial
+    #: 失败原因（`FailWake(reason=...)` / 超时代关的判据）。只在 failed/timeout 上有值；
+    #: 空串转 NULL——「没给原因」与「原因为空」不该在事后查询里长得一样。
+    failure_reason: Mapped[str | None] = mapped_column(TEXT)
     token_used: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
     # 成本计量（item 111 / S1）：`token_used` 是预算分子的历史别名，保留不动；
     # 拆列是为了把「这一轮到底烧了多少」按 input/output/cache 分开核对。

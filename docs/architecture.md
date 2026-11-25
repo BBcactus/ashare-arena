@@ -129,18 +129,21 @@ POST /orders ──► 前置风控(7项，拒单不入队) ──► insert oms
 | **唤醒队列** | ① `(event_id, agent_id)` 唯一：重复入队返回 `False`，不产生第二条；② 一条唤醒**只能被认领一次**（认领后立即离开 `queued`）；③ 消费失败必须**回队重投同一条**（`attempts` 累计），不能丢、不能复制出新唤醒 | `TestWakeQueueSemantics` 三条 |
 | **运行账** | ① `open_run` 落 `running`，`close_run` 落 `ok/failed/timeout` + `ended_at`，`list_runs`/`get_run_by_session` 事后可查；② 终态（ok/failed/timeout）**不可回退**到 running；③ 失败原因可查 | `TestRunHistorySemantics` 三条 |
 
-**当前实现的两条已知缺口**（测试里是 `@pytest.mark.xfail(strict=True)`，不是环境问题）：
+**运行账的那两条语义曾经缺失，item 215 已补齐**（原来钉着 `@pytest.mark.xfail(strict=True)`，
+现在断言原样保留、标记已摘）：
 
-1. `SqlEventStore.close_run`（`backend/app/shared/events/infrastructure/sql_store.py`）无条件覆盖 `state`：
-   已 `ok` 的 run 再被 `close_run(state="running")` 会真的回到 `running` 并重置 `ended_at`。终态没有守卫，
-   迟到/重复的回调能改写已结束的账。
-2. `FailWake.execute(reason=...)` 收了 `reason` 却没用（`backend/app/shared/events/application/wake.py`），
-   `run_record`/`wake_queue` 都没有存失败原因的列，失败原因直接丢失（该用例目前没有生产调用点，
-   属于休眠破口，但契约先钉住）。
+1. `SqlEventStore.close_run`（`backend/app/shared/events/infrastructure/sql_store.py`）的 `UPDATE`
+   带 `WHERE state = 'running'`：终态 run 再被收尾是**幂等空操作**，`state` 不回退、`ended_at` 不被重置。
+2. `run_record.failure_reason`（迁移 `20261233_runfail01`）存失败原因：`FailWake(reason=...)` 与
+   `ReapTimeouts`（落超时判据）都写它，`RunRecord.failure_reason` 事后可查。没复用 `outcome`——
+   那是 acted/noop/blocked/partial 枚举、被结果统计复用。
+
+`FailWake` 仍无生产调用点（listener 把 CLI 失败折成 `wake.done(outcome="blocked")`，服务端没有失败入口；
+系统侧卡死走 `ReapTimeouts`），判断理由见 `docs/agent-wake-flow.md` §1.8。
 
 **换实现怎么做**：在测试文件的 `STORE_IMPLEMENTATIONS` 里注册一个新 harness（`open()` 返回该实现的
-`EventStorePort`、`cleanup()` 清掉本次写入的行），三类断言原样复用。`strict=True` 的 xfail 在缺口被修好时
-会变成 XPASS 报红，提醒把标记摘掉——契约不会悄悄过期。
+`EventStorePort`、`cleanup()` 清掉本次写入的行），三类断言原样复用。新实现违约时这些断言的执行点
+（原 xfail 位置）会直接报红，提醒要么修实现、要么显式降级并更新本表——契约不会悄悄过期。
 
 ## 5. MCP、防护层与多租户 Agent 接入
 
