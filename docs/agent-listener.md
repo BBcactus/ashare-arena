@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-11-25
+updated: 2026-11-26
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -230,7 +230,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 ### 7.1.3 旧包不报 usage（本机实况）
 
 `token_used` 长期为 0 的根因不是解析器：**装着的那版 listener 包里根本没有上报代码**。
-`~/.arena/listener/pkg/0.4.0/app/agent/listener/daemon.py` 全文没有 `token_used`，收尾只发
+`~/.arena/listener/agent-<id>/pkg/0.4.0/app/agent/listener/daemon.py` 全文没有 `token_used`，收尾只发
 `session_id/outcome/summary` 三个字段；上报是 item 132（2026-11-24）才加进仓库的。
 所以「换引擎/改代码」不会让老包开始计量，必须 `install-listener.ps1 -Action update` 把包换成新版本。
 
@@ -441,11 +441,22 @@ python -m app.agent.listener.installer uninstall --agent-id 3
 
 ### 13.4 产物位置
 
-| 平台 | 启动器 | 目录 |
+**两套安装器，目录不同，别混**（`agent_naming.py` 里是两个常量）：
+
+| 安装器 | 安装根目录 | 放什么 |
 |---|---|---|
-| Windows | 计划任务 `ArenaAgentListener-<id>`（登录触发、XML 注册隐藏窗口、不需管理员；见 §19） | `~/.arena-runs/listener/agent-<id>/{run.cmd,launch.vbs,task.xml,install.json,listener.log}` |
-| Linux/macOS | `systemd --user` 单元 `arena-listener-<id>.service`（`Restart=on-failure`） | 同上 + `~/.config/systemd/user/` |
-| 临时/调试 | `--cli echo` 前台跑，不注册任何东西 | 同上 |
+| 分发脚本（用户机器，`install-listener.ps1/.sh`，见 §14） | `~/.arena/listener/agent-<id>/` | `pkg/<version>/`、`venv/`、`current.txt`、`run.cmd`/`run.sh`、`launch.vbs`、`install.json`、`listener.log` |
+| 仓库内开发安装器（`python -m app.agent.listener.installer`，见 §13.1） | `~/.arena-runs/listener/agent-<id>/` | `run.cmd`、`launch.vbs`、`task.xml`、`install.json`、`listener.log` |
+
+两种安装器**都把 workdir 放在 `~/.arena-runs/agent-<id>/`**——会话记录、notes、outbox 和 apikey 在那里，
+和「程序装在哪」本来就该分开（重装程序不清数据）。所以看到 `run.cmd` 在 `.arena/listener`、
+数据在 `.arena-runs` 不是写错，是设计。
+
+| 平台 | 启动器 | 注册位置 |
+|---|---|---|
+| Windows | 计划任务 `ArenaAgentListener-<id>`（登录触发、XML 注册隐藏窗口、不需管理员；见 §19） | 任务计划程序 |
+| Linux/macOS | `systemd --user` 单元 `arena-listener-<id>.service`（`Restart=always`） | `~/.config/systemd/user/` |
+| 临时/调试 | `--cli echo` 前台跑，不注册任何东西 | — |
 
 key 在 `~/.arena-runs/agent-<id>/api-key`（见 13.3），会话记录落在 `~/.arena-runs/agent-<id>/`。
 
@@ -957,11 +968,15 @@ curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <api
 不会猜一个 id 装下去（猜错就是两个 agent 互相覆盖）。
 
 脚本做的事（与 §13 的语义一致，只是不依赖仓库）：确认 agent 身份与 key 归属一致 → 找 3.10+ 的
-Python → 下载运行包到 `~/.arena/listener/agent-<id>/pkg/<version>/` → 建独立 venv 装 `httpx` →
+Python → 下载运行包到 `~/.arena/listener/agent-<id>/pkg/<version>/` → 建独立 venv 装 `httpx` + `tzdata`
+（`tzdata` 必装：`time.py` 在 import 时 `ZoneInfo("Asia/Shanghai")`，Windows 没有系统时区库）→
+**用 venv 的 python 在包目录里 import 一遍核心模块（缺文件当场回滚，不等用户去翻日志）** →
 **把 key 写进 `~/.arena-runs/agent-<id>/api-key`（600）** → 写 `run.cmd`/`run.sh` 与 `install.json`
 （`--api-key-file`，key 不落命令行）→ 注册开机自启（Windows 计划任务 `ArenaAgentListener-<id>` /
 Linux systemd user unit `arena-listener-<id>.service`）→ **轮询 `/api/v1/listener/status` 直到
-`online:true` 且 `agent_id` 匹配**，60 秒连不上就停任务、卸注册并报错。
+`online:true` 且 `agent_id` 匹配**，并确认 listener 进程仍在跑（心跳有 90 秒 TTL，光看 `online`
+会把「发完心跳就崩」的实例当成装好了，0.7.0 就因此骗过了安装器）；60 秒连不上或进程秒退就停任务、
+卸注册并报错。
 
 运行的传输**不由脚本决定**：分发包里不带 ACP adapter，装了 adapter 且 listener 探测到就走 ACP，
 没装/起不来就走 cli，两者都能正常接入（细节与装法见 §13.8；接入文档 `install.md` 第 4.1 节有面向
