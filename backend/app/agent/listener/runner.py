@@ -67,6 +67,9 @@ class CliPreset:
     parser: str = PARSER_RAW
     #: 续用上一轮会话的命令模板（`{session_id}` 占位）；空 = 不支持续用
     resume: tuple[str, ...] = ()
+    #: 传 system 提示词的 flag（item 227）；`None` = 该 CLI 没有稳定公开入口。
+    #: 只在 `ARENA_PROMPT_SYSTEM` 允许且 static 段不超长时追加，值紧跟 static 文本。
+    system_prompt_flag: tuple[str, ...] | None = None
 
 
 #: 已支持的 CLI（新增实现加一行；`echo` 用于自测，不调模型）
@@ -85,6 +88,8 @@ PRESETS: dict[str, CliPreset] = {
         parser=PARSER_CLAUDE,
         resume=("claude", "-p", "--output-format", "stream-json", "--verbose",
                 "--include-partial-messages", "--resume", "{session_id}"),
+        # 只有 claude 有稳定的 system 提示词入口；其余 CLI 走 inline
+        system_prompt_flag=("--append-system-prompt",),
     ),
     "codex": CliPreset(
         name="codex",

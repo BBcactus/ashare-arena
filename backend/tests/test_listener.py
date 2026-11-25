@@ -1366,7 +1366,11 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     assert outcome is not None and outcome.outcome == "acted"
     assert commands[0] is not None and "--resume" in commands[0]
     assert commands[1] is not None and "--resume" not in commands[1]
-    assert "## 一、你是谁" in prompts[1]  # 退回全量四段 prompt
+    # 重跑 = 全新会话：静态段（你是谁/工具/收尾）走 system 通道，
+    # 动态段（现在什么情况/上次留下什么）留在用户消息里（item 227）。
+    assert commands[1][-2] == "--append-system-prompt"
+    assert "## 一、你是谁" in commands[1][-1]
+    assert "## 二、现在什么情况" in prompts[1]
     # 先清掉坏会话号，再写入新一轮的
     assert client.session_writes == ["", "sid-2"]
     assert client.kinds().count("reset") == 2  # 重跑前 reset，覆盖半截内容

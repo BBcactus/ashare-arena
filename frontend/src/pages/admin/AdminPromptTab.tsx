@@ -65,6 +65,7 @@ import {
   promptReuseLabel,
   promptSectionBlockKey,
   promptSessionPrefix,
+  promptSystemChannelBadge,
   promptTransportLabel,
   promptVariantBadge,
   summarizePromptDiff,
@@ -151,6 +152,24 @@ function VariantBadge({ row }: { row: AdminPromptRun }) {
       variant={VARIANT_VARIANT[badge.tone]}
       className="font-normal"
       title={`variant=${row.variant}${row.fallback ? " · fallback" : ""}`}
+    >
+      {badge.label}
+    </Badge>
+  );
+}
+
+/**
+ * 静态段走的通道（item 227）。`system_channel` 为空 = 老 listener 没上报，整块不渲染——
+ * 画成 `inline` 会让人以为分层没生效。
+ */
+function SystemChannelBadge({ row }: { row: AdminPromptRun }) {
+  const badge = promptSystemChannelBadge(row);
+  if (!badge) return null;
+  return (
+    <Badge
+      variant={badge.tone === "inline" ? "secondary" : "default"}
+      className="font-normal"
+      title={badge.hint}
     >
       {badge.label}
     </Badge>
@@ -390,7 +409,10 @@ export function PromptTab({ agentId }: { agentId: number }) {
                       ) : null}
                     </TableCell>
                     <TableCell>
-                      <VariantBadge row={row} />
+                      <div className="flex flex-wrap items-center gap-1">
+                        <VariantBadge row={row} />
+                        <SystemChannelBadge row={row} />
+                      </div>
                     </TableCell>
                     <TableCell>
                       <div className="font-mono text-xs">
@@ -504,6 +526,7 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
       <div className="space-y-4">
         <div className="flex flex-wrap items-center gap-2">
           <VariantBadge row={detail} />
+          <SystemChannelBadge row={detail} />
           <Badge variant="outline" className="font-normal">
             {formatChars(detail.content_chars)} 字
           </Badge>
@@ -534,6 +557,11 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
               : "否"}
           </Meta>
           <Meta label="端口">{promptTransportLabel(detail)}</Meta>
+          <Meta label="system 段">
+            {detail.system_channel == null
+              ? "—"
+              : `${promptSystemChannelBadge(detail)?.label ?? detail.system_channel} · ${formatChars(detail.system_chars)} 字`}
+          </Meta>
           <Meta label="来源">
             {formatOrigin(detail.origin)} ·{" "}
             {labelOf(ACCESS_LEVEL_LABEL, detail.access)}

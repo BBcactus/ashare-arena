@@ -11,11 +11,14 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any
 
 from app.shared.kernel.capabilities import CAP_ALL, can_trade
+
+logger = logging.getLogger(__name__)
 
 #: 角色类型 → prompt 里的自称（item 111 / S2）。trading 之外的都**不交易**。
 KIND_LABELS: dict[str, str] = {
@@ -85,6 +88,74 @@ CLOSING_RULES = """\
 #: 交接摘要的标题（`acp/session_reuse.py` 的 `build_handoff_summary` 首行）。
 #: 单独导出是因为 daemon 把摘要作为一段 append 进 sections 时要用它当 title。
 HANDOFF_TITLE = "## 交接摘要（上一会话已轮换，你是接手的新会话）"
+
+#: 走 system 提示词通道的**静态段**（跨唤醒不变）：身份、工具清单、收尾契约。
+#: 其余段（situation / memory / recent / owner_notes / handoff）是动态段，留在用户消息里。
+STATIC_SECTION_KEYS: frozenset[str] = frozenset({"who", "tools", "closing"})
+
+#: static 段长度上限：超了说明有人往「不变」的段里塞了动态内容，本轮退回 inline。
+STATIC_PROMPT_MAX_CHARS = 20_000
+
+#: system 通道开关（`docs/prompt-management.md`）：
+#: - `auto`（默认）：客户端有能力就走 system 通道，没有就 inline；
+#: - `off`：永远 inline（等价于改造前的行为）；
+#: - `force`：没有能力也报错退出该轮（只给排查用）。
+PROMPT_SYSTEM_ENV = "ARENA_PROMPT_SYSTEM"
+PROMPT_SYSTEM_MODES: tuple[str, ...] = ("auto", "off", "force")
+
+#: 本轮 static 段实际走的通道（同时是 `run_prompt.system_channel` 的取值）。
+SYSTEM_CHANNEL_INLINE = "inline"
+SYSTEM_CHANNEL_CLI_FLAG = "cli_flag"
+SYSTEM_CHANNEL_ACP_NEW = "acp_session_new"
+SYSTEM_CHANNEL_ACP_LOAD = "acp_session_load"
+
+
+class PromptSystemUnavailable(RuntimeError):
+    """`ARENA_PROMPT_SYSTEM=force` 但当前客户端没有 system 提示词通道。"""
+
+
+def prompt_system_mode() -> str:
+    """读 `ARENA_PROMPT_SYSTEM`：非法值按 `auto` 处理（不让配置错误炸掉每一轮）。"""
+    raw = os.environ.get(PROMPT_SYSTEM_ENV, "").strip().lower()
+    if not raw:
+        return "auto"
+    if raw in PROMPT_SYSTEM_MODES:
+        return raw
+    logger.warning("%s 取值非法（%s），本轮按 auto 处理", PROMPT_SYSTEM_ENV, raw)
+    return "auto"
+
+
+def system_prompt_channel(
+    *,
+    mode: str,
+    capable: bool,
+    static_text: str,
+    channel_when_capable: str,
+) -> str:
+    """决定本轮 static 段走哪条通道，返回 `SYSTEM_CHANNEL_*` 之一。
+
+    - `off` / static 为空 / static 超长 → `inline`：static 仍留在用户消息里，
+      客户端看到的内容与改造前逐字节一致；
+    - 客户端有能力 → `channel_when_capable`；
+    - `force` 且没能力 → 抛 `PromptSystemUnavailable`（本轮报错退出）。
+    """
+    if mode == "off" or not static_text:
+        return SYSTEM_CHANNEL_INLINE
+    if len(static_text) > STATIC_PROMPT_MAX_CHARS:
+        logger.warning(
+            "system 段超长（%d 字，上限 %d），本轮退回用户消息",
+            len(static_text),
+            STATIC_PROMPT_MAX_CHARS,
+        )
+        return SYSTEM_CHANNEL_INLINE
+    if capable:
+        return channel_when_capable
+    if mode == "force":
+        raise PromptSystemUnavailable(
+            f"{PROMPT_SYSTEM_ENV}=force 但当前客户端没有 system 提示词通道"
+            f"（静态段 {len(static_text)} 字无法上通道）"
+        )
+    return SYSTEM_CHANNEL_INLINE
 
 
 @dataclass(frozen=True, slots=True)
@@ -600,4 +671,83 @@ def build_prompt(
         build_prompt_sections(
             ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
         )
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PromptSplit:
+    """一轮 prompt 的两层视图（item 227）。
+
+    - `static`：跨唤醒不变的段（`STATIC_SECTION_KEYS`），有 system 通道的客户端走通道；
+    - `dynamic`：本轮才变的段，留在用户消息里；
+    - `full`：改造前的完整 prompt（段顺序、字节都不变）——**inline 时用的就是它**。
+
+    注意：`static + "\\n\\n" + dynamic` **不等于** `full`。改造前的段顺序是
+    who / situation / tools / memory / …，static 与 dynamic 是交错的；任何重新拼接
+    都会改动 agent 看到的字节。所以只有 `full` 能当正文，`static` / `dynamic` 只用于
+    「静态段上 system 通道、动态段留用户消息」这一种分发。
+    """
+
+    full: str
+    static: str
+    dynamic: str
+    sections: tuple[PromptSection, ...]
+
+    @property
+    def static_chars(self) -> int:
+        return len(self.static)
+
+
+def _partition(sections: list[PromptSection]) -> tuple[str, str]:
+    """按 `STATIC_SECTION_KEYS` 把段分成 (static 文本, dynamic 文本)。"""
+    static_sections = [s for s in sections if s.key in STATIC_SECTION_KEYS]
+    dynamic_sections = [s for s in sections if s.key not in STATIC_SECTION_KEYS]
+    return (
+        render(static_sections) if static_sections else "",
+        render(dynamic_sections) if dynamic_sections else "",
+    )
+
+
+def split_sections(sections: list[PromptSection]) -> PromptSplit:
+    """把已构造好的 sections 分成两层（`full` 仍是原顺序渲染）。"""
+    static, dynamic = _partition(sections)
+    return PromptSplit(
+        full=render(sections),
+        static=static,
+        dynamic=dynamic,
+        sections=tuple(sections),
+    )
+
+
+def split_prompt(
+    ctx: WakeContext,
+    *,
+    desk: dict[str, Any] | None = None,
+    notes: list[dict[str, Any]] | None = None,
+    owner_notes: str = "",
+    recent: list[dict[str, Any]] | None = None,
+    handoff: str = "",
+) -> PromptSplit:
+    """拼出一次唤醒的两层 prompt（item 227）。
+
+    `full` 与改造前的 `build_prompt()` 逐字节一致（含轮换轮 handoff 的手工拼接形状）：
+    `build_prompt` 末尾已带两个换行，handoff 段再补两个换行，不加末尾换行。
+    """
+    sections = list(
+        build_prompt_sections(
+            ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+        )
+    )
+    full = render(sections)
+    if handoff:
+        full = f"{full}\n\n{handoff}"
+        sections.append(
+            PromptSection("handoff", HANDOFF_TITLE, "session.handoff", handoff)
+        )
+    static, dynamic = _partition(sections)
+    return PromptSplit(
+        full=full,
+        static=static,
+        dynamic=dynamic,
+        sections=tuple(sections),
     )

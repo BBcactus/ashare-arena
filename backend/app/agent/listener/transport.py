@@ -38,6 +38,12 @@ from app.agent.listener.acp import (
     resolve_transport,
     run_acp_streaming,
 )
+from app.agent.listener.prompt import (
+    SYSTEM_CHANNEL_CLI_FLAG,
+    SYSTEM_CHANNEL_INLINE,
+    PromptSystemUnavailable,
+    system_prompt_channel,
+)
 from app.agent.listener.runner import CliPreset, RunResult, run_cli_streaming
 from app.agent.listener.usage import TokenUsage
 
@@ -137,6 +143,17 @@ class TurnRequest:
     resume_prompt: str = ""
     mcp_servers: Sequence[Mapping[str, Any]] = ()
     turn_id: str = ""
+    #: 本轮要上 system 通道的静态段（item 227）。为空 = 没有可上通道的内容。
+    system_prompt: str = ""
+    #: 复用会话（`session/load`）时的静态段：通常只剩收尾契约。
+    resume_system_prompt: str = ""
+    #: 动态段：走了 system 通道时，用户消息只发这一段（否则发全量 prompt）。
+    prompt_dynamic: str = ""
+    resume_prompt_dynamic: str = ""
+    #: `ARENA_PROMPT_SYSTEM`：auto / off / force。
+    system_mode: str = "auto"
+    #: 通道决定后的回调（daemon 用来记 `run_prompt.system_channel`）。
+    on_system_prompt: SystemPromptSink | None = None
 
     def prompt_for_acp(self) -> str:
         """ACP 永远发全量 prompt（复用失败时由它自己退回），CLI 由 daemon 选择增量/全量。"""
@@ -167,6 +184,8 @@ class TurnEmitter:
 
 
 CancelCheck = Callable[[], Awaitable[bool]]
+#: 通道决定后的回调：入参是 `SYSTEM_CHANNEL_*`（item 227 的审计字段）。
+SystemPromptSink = Callable[[str], Awaitable[None]]
 
 
 @runtime_checkable
@@ -208,6 +227,34 @@ class CliTransport:
     ) -> RunResult:
         emitter = TurnEmitter(sink, request.turn_id)
 
+        # item 227：有能力（preset 有公开 flag）且 static 段合规才上 system 通道；
+        # 否则 inline——正文就是改造前的 `request.prompt`，一个字节都不变。
+        try:
+            channel = system_prompt_channel(
+                mode=request.system_mode,
+                capable=self._preset.system_prompt_flag is not None,
+                static_text=request.system_prompt,
+                channel_when_capable=SYSTEM_CHANNEL_CLI_FLAG,
+            )
+        except PromptSystemUnavailable as exc:
+            return RunResult(
+                exit_code=1,
+                stdout="",
+                stderr=str(exc),
+                duration_s=0.0,
+                error_code="protocol",
+            )
+        system_args: tuple[str, ...] = ()
+        if channel == SYSTEM_CHANNEL_CLI_FLAG and self._preset.system_prompt_flag:
+            system_args = (*self._preset.system_prompt_flag, request.system_prompt)
+        if request.on_system_prompt is not None:
+            await request.on_system_prompt(channel)
+        prompt = request.prompt
+        if channel != SYSTEM_CHANNEL_INLINE and request.prompt_dynamic:
+            # 静态段已经在 system 里，用户消息只发动态段
+            prompt = request.prompt_dynamic
+        base_command = request.command or self._preset.command
+
         async def on_line(text: str) -> None:
             # 与旧 daemon 的 on_line 一致：纯空白行不落正文
             if not text.strip():
@@ -228,11 +275,11 @@ class CliTransport:
 
         return await self._runner(
             self._preset,
-            request.prompt,
+            prompt,
             cwd=request.cwd,
             env=request.env,
             timeout=request.timeout,
-            command=request.command,
+            command=(*base_command, *system_args),
             token_limit=request.token_limit,
             on_line=on_line,
             on_progress=on_progress,
@@ -296,6 +343,13 @@ class AcpTransport:
             prompt=request.prompt_for_acp(),
             resume_session_id=request.resume_session_id,
             resume_prompt=request.resume_prompt,
+            # item 227：ACP 自己按 initialize 广播的能力决定走通道还是 inline
+            system_prompt=request.system_prompt,
+            resume_system_prompt=request.resume_system_prompt,
+            prompt_dynamic=request.prompt_dynamic,
+            resume_prompt_dynamic=request.resume_prompt_dynamic,
+            system_mode=request.system_mode,
+            on_system_prompt=request.on_system_prompt,
             cwd=request.cwd,
             session_id=request.session_id,
             mcp_servers=request.mcp_servers,

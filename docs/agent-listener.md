@@ -1380,6 +1380,29 @@ acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17）�
 配置项（当前仍是 listener 级 `transport=auto|cli|acp`，按 `docs/plan/core-assets-plan.md` §4.4
 的目标态逐步推进）。
 
+### 18.1 prompt 分两层：静态段走 system 通道（item 227）
+
+> 代码：`listener/prompt.py`（切分 + 通道决策）、`listener/transport.py`（`TurnRequest` 新字段）、
+> `listener/runner.py`（`CliPreset.system_prompt_flag`）、`listener/acp/transport.py`（能力探测）。
+> 详细取舍见 `docs/prompt-management.md` §15.2。
+
+一轮唤醒的 prompt 分两份：**static**（`## 一、你是谁` / `## 三、你能用什么工具` / `## 收尾（必须）`）
+与 **dynamic**（`## 二、现在什么情况` / `## 四、上次你留了什么` / `## 最近事件` / `## 五、owner 的持久指令` /
+交接摘要）。static 跨唤醒不变，dynamic 每轮都变。
+
+- **谁来选通道**：核心层 `prompt.system_prompt_channel()`，按 `ARENA_PROMPT_SYSTEM`（`auto|off|force`）
+  + 客户端能力位 + static 字数决定。`transport.py` 不认识任何客户端，只把结果交给实现。
+- **CLI**：`CliPreset.system_prompt_flag` 是能力位，只有 `claude` 有（`--append-system-prompt`）。
+  有 flag 时 static 走 flag，stdin 只给 dynamic；没有就整份 inline（与改造前逐字节相同）。
+- **ACP**：`initialize` 的 `agentCapabilities.sessionCapabilities.systemPrompt.mode` 里有 `append` 才算有能力；
+  `session/new` / `session/load` 上带 `systemPrompt: {"mode":"append","content":[…]}`，被拒就 pop 重试，
+  仍不行本轮 inline 并在 progress 写原因——**探测/协议问题永远只降级，不让这一轮失败**。
+- **长度守卫**：static ≥ 20000 字一律退回 inline 并打 warning（常量段涨这么大说明有人塞了动态内容）。
+- **审计**：这一轮走哪条通道会随 prompt 快照上报（`run_prompt.system_channel` / `system_chars`），
+  后台 Prompt 审计 tab 的徽章就来自这两列；老 listener 不传时为空，页面不画徽章。
+- **真机生效前提**：prompt 在 listener 侧拼，**不重装 listener 不生效**；`ARENA_PROMPT_SYSTEM=off`
+  可随时回滚到「整份当用户消息」。
+
 
 
 ## 19. Windows 静默运行（隐藏窗口 + 无控制台子进程）

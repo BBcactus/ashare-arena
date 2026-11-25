@@ -458,6 +458,11 @@ class RunPrompt(Base):
     sections: Mapped[list] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
+    #: 静态段走的通道（item 227）：acp_session_new / acp_session_load / cli_flag / inline。
+    #: NULL = 老 listener 没上报，**不等于 inline**（历史行的真值未知）。
+    system_channel: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    #: 进 system 段的字数；inline 时为 0（静态段仍在 content 里），未上报为 NULL。
+    system_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
     #: 列名是 `session`（文档 DDL），属性叫 session_info 以避免和 ORM Session 混淆
     session_info: Mapped[dict] = mapped_column(
         "session", JSONB, nullable=False, server_default=text("'{}'::jsonb")

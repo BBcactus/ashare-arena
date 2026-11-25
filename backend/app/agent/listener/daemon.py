@@ -50,13 +50,15 @@ from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.outbox import Outbox, OutboxFlusher
 from app.agent.listener.prompt import (
-    HANDOFF_TITLE,
+    SYSTEM_CHANNEL_INLINE,
     PromptSection,
     WakeContext,
-    build_prompt_sections,
     build_resume_sections,
+    prompt_system_mode,
     render,
     section_spans,
+    split_prompt,
+    split_sections,
 )
 from app.agent.listener.runner import (
     CHAT_RUN_TIMEOUT_SECONDS,
@@ -77,6 +79,7 @@ from app.agent.listener.transport import (
     EVENT_TOOL_CALL,
     EVENT_TOOL_RESULT,
     EVENT_USAGE,
+    SystemPromptSink,
     TurnEvent,
     TurnRequest,
     select_transport,
@@ -851,6 +854,19 @@ class Listener:
         )
         return {**item, "event_payload": merged}
 
+    def _prompt_reporter(self, **fields: Any) -> SystemPromptSink:
+        """把「静态段通道已定」的回调包成 `_report_prompts` 的延迟调用（item 227）。
+
+        写成方法而不是在 `_run_session` 的循环体里闭包：循环变量的闭包绑定容易被
+        重试/降级分支改掉（ruff B023），这里显式快照本轮字段，回调触发时只补
+        `channel`。
+        """
+
+        async def report(channel: str) -> None:
+            await self._report_prompts(**fields, system_channel=channel)
+
+        return report
+
     async def _report_prompts(
         self,
         *,
@@ -866,15 +882,25 @@ class Listener:
         transport: str,
         cli: str,
         session_info: dict[str, Any],
+        system_channel: str = SYSTEM_CHANNEL_INLINE,
     ) -> None:
         """把本轮实际使用的 prompt 上报给平台（best-effort，`docs/prompt-management.md` §6）。
 
         每轮最多两条：full 必报，resume 只有在真拼了（本次会用增量）时才报。重试轮
         `attempt>0` 照报——唯一键含 attempt，不会和首轮打架，事后也能看出「这轮换过 prompt」。
 
+        `system_channel` 是**本轮实际**走通的静态段通道（item 227）：ACP 要等
+        `session/new` / `session/load` 回来才知道，所以上报必须晚于「通道已定」那一刻，
+        不能像以前那样先报后跑。
+
         **任何失败都只记 warning**：审计是旁路，不能因为平台 500 / 断网就不干本轮交易。
         日志里只打 run/variant/错误，绝不打正文（正文含持仓、笔记）。
         """
+        if system_channel == SYSTEM_CHANNEL_INLINE:
+            # inline = 静态段还留在用户消息里；否则这段进了 system，用户消息只剩动态段
+            static_chars = 0
+        else:
+            static_chars = len(split_sections(full_sections).static)
         base = build_prompt_report_base(
             run_id=run_id,
             session_id=session_id,
@@ -897,6 +923,8 @@ class Listener:
                 "used": used,
                 "content": content,
                 "sections": section_spans(sections, content),
+                "system_channel": system_channel,
+                "system_chars": static_chars,
             }
             try:
                 await self.client.report_prompt(payload)
@@ -1240,18 +1268,19 @@ class Listener:
                 resume_command(preset, resume_id) if not use_acp else None
             )
             command = (resumed_command or preset.command) + extra_args
-            full_sections = build_prompt_sections(
-                ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+            # item 227：静态段（你是谁 / 工具 / 收尾）与动态段（现在什么情况 /
+            # 上次留了什么 / 交接）分开攒。能走 system 通道的客户端就别每轮在用户
+            # 消息里重念一遍固定内容；探测不到能力的客户端仍发整份 full（字节不变）。
+            full_split = split_prompt(
+                ctx,
+                desk=desk,
+                notes=notes,
+                owner_notes=owner_notes,
+                recent=recent,
+                handoff=handoff,
             )
-            full_prompt = render(full_sections)
-            if handoff:
-                # 轮换轮：新会话没有旧上下文，先把交接摘要塞进全量 prompt。
-                # 手动补两个换行而不是 append 后整体 render：改造前就是这个字节形状
-                # （build_prompt 末尾已带两个换行），改了 agent 看到的内容就变了。
-                full_prompt = f"{full_prompt}\n\n{handoff}"
-                full_sections.append(
-                    PromptSection("handoff", HANDOFF_TITLE, "session.handoff", handoff)
-                )
+            full_prompt = full_split.full
+            full_sections = list(full_split.sections)
             # 复用命中时只补增量（上一轮的会话里已经有四段上下文）；load 失败时
             # transport 会退回 full_prompt，所以这里两份都要备着。
             resume_sections = (
@@ -1260,6 +1289,10 @@ class Listener:
                 else []
             )
             resume_prompt = render(resume_sections) if resume_sections else ""
+            # 没有增量（全新会话）时动态段就是全量那份：通道带走的 static 一样
+            resume_split = (
+                split_sections(resume_sections) if resume_sections else full_split
+            )
             prompt = resume_prompt or full_prompt
             prompt_name = "prompt.md" if attempt == 0 else f"prompt.retry{attempt}.md"
             (run_dir / prompt_name).write_text(prompt, encoding="utf-8")
@@ -1269,8 +1302,11 @@ class Listener:
                     full_prompt, encoding="utf-8"
                 )
             # 审计上报：写盘之后、spawn 之前。失败只 warning，绝不影响本轮交易
-            # （`docs/prompt-management.md` §6.3）。
-            await self._report_prompts(
+            # （`docs/prompt-management.md` §6.3）。静态段实际走哪条通道要等
+            # 传输层探测完才知道（CLI 看 preset 能力位、ACP 看 initialize 广播的
+            # sessionCapabilities），所以先快照本轮字段，等回调补 `channel` 再上报
+            # （item 227）。
+            on_system_prompt = self._prompt_reporter(
                 run_id=run_id,
                 session_id=session_id,
                 batch_id=batch_id,
@@ -1319,6 +1355,13 @@ class Listener:
             request = TurnRequest(
                 prompt=prompt,
                 full_prompt=full_prompt,
+                # 静态段与动态段各备一份：传输层支持 system 通道时后者才是用户消息
+                system_prompt=full_split.static,
+                resume_system_prompt=resume_split.static,
+                prompt_dynamic=resume_split.dynamic,
+                resume_prompt_dynamic=resume_split.dynamic,
+                system_mode=prompt_system_mode(),
+                on_system_prompt=on_system_prompt,
                 command=command,
                 cwd=agent_dir,
                 env=env,

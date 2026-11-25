@@ -551,6 +551,49 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
 - **能力位**：listener `CAPABILITIES` 加 `prompt_audit`，版本 0.7.0；读侧用 `bridge_channel.capabilities`
   三态区分「旧 listener / 上报失败 / 无分段」。
 
+## 15.2 实现注记（item 227，2026-11-25）：prompt 分两层，静态段走 system 通道
+
+- **为什么做**：listener 每轮把六段 markdown 拼成一份，整份当**用户消息**交给 agent（CLI 是
+  `claude -p <prompt>`，ACP 是 `session/prompt` 的文本块）。`--append-system-prompt` 从没用过，
+  `agentCapabilities.sessionCapabilities.systemPrompt` 也从没读过——所以「你是谁」「你能用什么工具」
+  「收尾契约」这三段跨唤醒不变的文字，每轮都在用户消息里重念一遍。
+- **分层**（只按段 `key` 切，不复制渲染逻辑）：static = `who` / `tools` / `closing`；
+  dynamic = `situation` / `memory` / `recent` / `owner_notes`，交接摘要（`handoff`）也算 dynamic。
+  `prompt.split_prompt()` 返回 `PromptSplit(full, static, dynamic, sections)`，`split_sections()` 是
+  只看段列表的版本（daemon 上报时用它算 static 字数）。
+- **为什么不把 static + dynamic 拼回用户消息**：改造前段顺序是 who→situation→tools→memory→recent→
+  owner_notes→closing，static 与 dynamic 是**交错**的，任何「先 static 再 dynamic」的拼接都会改变字节。
+  所以 inline 路径仍然用 `render(full_sections)`（旧输出原样），只有确实走了 system 通道时，用户消息
+  才换成 `dynamic`。**探测不到能力的客户端，看到的东西和改造前逐字节相同**——这条比「段顺序更整齐」重要。
+- **能力探测与降级**统一在 `prompt.system_prompt_channel(mode, capable, static_text, channel_when_capable)`：
+  - `ARENA_PROMPT_SYSTEM=auto`（默认）：有能力就给通道名，没能力给 `inline`；
+  - `off`：永远 `inline`（等价旧行为，回滚开关）；
+  - `force`：没能力直接抛 `PromptSystemUnavailable`，本轮失败（只给排查用，正常别开）；
+  - static 段正文长度 ≥ 20000 字：**不管什么模式都退回 inline**，并写一条
+    `system 段超长（N 字，上限 20000），本轮退回用户消息` —— static 是常量，涨到这么大只可能是有人往里塞了动态内容。
+- **CLI 路径**：`runner.CliPreset.system_prompt_flag` 是唯一的能力位。`claude` 填
+  `("--append-system-prompt",)`，`codex` / `qwen` / `dsh` / `workerbuddy` 留 `None`（没有稳定公开入口）。
+  flag 追加在 `command` 末尾，`--resume` 那条命令走同一个 `CliTransport.run`，所以首次与续用都带。
+  非 inline 时 `--append-system-prompt` 拿 static，stdin 只拿 dynamic。
+- **ACP 路径**：`initialize` 结果里 `agentCapabilities.sessionCapabilities.systemPrompt.mode` 含
+  `append` 才算有能力（claude-agent-acp / codex-acp 都广播 `{mode:{override:{}}}` 这类形状；认不出的形状
+  一律当没能力，不猜）。`session/new` 与 `session/load` 都带
+  `systemPrompt: {"mode": "append", "content": [{"type": "text", "text": static}]}`；static 为空时**不发**
+  （空 content 会被 adapter 判 `invalidParams`）。带上去被 adapter 拒（`_AcpRpcError`）时先 pop 再重试一次，
+  仍不行就本轮 inline，并把 `system_prompt_rejected` 写进 progress——**任何协议错误都不让这一轮失败**。
+  `--exclude-dynamic-system-prompt-sections` 不用，保持 preset 默认。
+- **审计**：`run_prompt` 加 `system_channel`（`inline` / `cli_flag` / `acp_session_new` / `acp_session_load`）
+  与 `system_chars`（进 system 段的字数；inline 记 0）。两列都 nullable：`null` = 老 listener 没上报，
+  **不等于 inline**，页面据此不渲染徽章而不是画成灰色的「inline」。迁移
+  `20261235_sysprompt01_run_prompt_system_channel`，`down_revision="20261234_prompt01"`，只加列。
+- **验证**：`backend/tests/test_prompt_system_channel.py` 钉六件事——①未探测到能力时 inline 输出与改造前
+  逐字节一致（复用 `prompt_golden.json`）；②ACP 有能力时 `session/new` 带 `systemPrompt.mode == "append"`
+  且内容等于 static；③capability 缺失/形状未知不带 `systemPrompt` 且本轮不报错；④`ARENA_PROMPT_SYSTEM=off`
+  永远 inline；⑤`claude` preset 带 `--append-system-prompt`，其余不带；⑥static 超 20000 字退回 inline 且日志有记录。
+- **未做 / 风险**：①codex / qwen / dsh 没有 system 入口，保持 inline；②`force` 只用于排查，开了等于让不支持
+  的客户端本轮失败；③static 段预算不做内容裁剪（只守住 20000 字上限），超了先查是谁往里加东西；
+  ④老 listener 不上报 `system_channel`，页面显示为空，不代表当时是 inline。
+
 ## 16. 参考
 
 - 唤醒链路与 prompt 拼接：[agent-wake-flow](agent-wake-flow.md) §4

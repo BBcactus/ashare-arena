@@ -39,6 +39,9 @@ def _prompt_brief(row: RunPrompt) -> dict[str, Any]:
         "truncated": row.truncated,
         "section_count": len(row.sections or []),
         "has_sections": bool(row.sections),
+        # 静态段通道（item 227）：NULL = 老 listener 没上报，前端要区分「没记录」和 inline
+        "system_channel": row.system_channel,
+        "system_chars": row.system_chars,
         "reported_at": to_beijing_iso(row.reported_at),
         "ingested_at": to_beijing_iso(row.ingested_at),
         "session": row.session_info or {},

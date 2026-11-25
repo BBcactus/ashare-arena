@@ -21,6 +21,7 @@ import {
   promptReuseLabel,
   promptSectionBlockKey,
   promptSessionPrefix,
+  promptSystemChannelBadge,
   promptTransportLabel,
   promptVariantBadge,
   summarizePromptDiff,
@@ -77,8 +78,31 @@ test("变体徽章：轮换 > 退回 > 续用/全量", () => {
   );
 });
 
-test("字数：千分位、负数、空值", () => {
-  assert.equal(formatChars(0), "0");
+test("system 通道徽章：null 不画成 inline，有能力走通道才给字数", () => {
+  // 老 listener 没上报：null 而不是 inline——「没记录」≠「退回用户消息」。
+  assert.equal(
+    promptSystemChannelBadge({ system_channel: null, system_chars: null }),
+    null
+  );
+  const inline = promptSystemChannelBadge({ system_channel: "inline", system_chars: 0 });
+  assert.equal(inline?.label, "inline");
+  assert.equal(inline?.tone, "inline");
+  const cli = promptSystemChannelBadge({ system_channel: "cli_flag", system_chars: 12345 });
+  assert.equal(cli?.tone, "system");
+  assert.equal(cli?.label, "CLI flag");
+  assert.match(cli?.hint ?? "", /--append-system-prompt/);
+  assert.match(cli?.hint ?? "", /12,345 字/);
+  assert.equal(
+    promptSystemChannelBadge({ system_channel: "acp_session_new", system_chars: 900 })?.label,
+    "ACP 新建"
+  );
+  assert.equal(
+    promptSystemChannelBadge({ system_channel: "acp_session_load", system_chars: 900 })?.tone,
+    "system"
+  );
+});
+
+test("字数：千分位、负数、空值", () => {  assert.equal(formatChars(0), "0");
   assert.equal(formatChars(1234567), "1,234,567");
   assert.equal(formatChars(-1234), "-1,234");
   assert.equal(formatChars(null), "—");
