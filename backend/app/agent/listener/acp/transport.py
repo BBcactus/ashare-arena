@@ -39,6 +39,7 @@ from app.agent.listener.runner import (
     stderr_progress,
 )
 from app.agent.listener.usage import TokenUsage
+from app.agent.listener.windowless import no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -735,6 +736,9 @@ async def run_acp_streaming(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=STREAM_LIMIT_BYTES,
+            # adapter 是 .cmd 垫片（再经 cmd /c）：不压控制台就会在屏幕上闪窗；
+            # JSON-RPC 走的是上面这三根管道，与窗口分配无关
+            **no_window_kwargs(),
         )
     except (FileNotFoundError, PermissionError, OSError) as exc:
         message = redact_secrets(f"ACP adapter 启动失败：{argv[0]}（{exc}）")

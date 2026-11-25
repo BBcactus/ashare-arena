@@ -432,9 +432,67 @@ def test_install_writes_script_registers_and_starts(spec: InstallSpec, monkeypat
     assert spec.run_script.exists()
     assert spec.config_path.exists()
     joined = " | ".join(runner.commands)
-    assert "schtasks /Create" in joined
-    assert "ONLOGON" in joined
+    # 走 XML 注册：schtasks 命令行没有隐藏窗口的参数，任务定义只能整份放进 XML
+    assert f"schtasks /Create /TN {task_name(7)} /XML {spec.task_xml_path} /F" in joined
     assert "schtasks /Run" in joined
+
+
+def test_register_writes_hidden_task_xml_and_launcher(spec: InstallSpec, monkeypatch) -> None:
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer, "_wait_connected", lambda _s, **_kw: (True, "假心跳"))
+    runner = FakeRunner()
+    spec.runner = runner
+    assert installer.install(spec, wait=0.1).ok is True
+
+    # wscript 与 schtasks 都按 ANSI 读无 BOM 文件，两个文件必须 UTF-16（带 BOM）
+    assert spec.launcher_script.read_bytes()[:2] == b"\xff\xfe"
+    assert spec.task_xml_path.read_bytes()[:2] == b"\xff\xfe"
+
+    xml = spec.task_xml_path.read_text(encoding="utf-16")
+    # 登录触发 + 最小权限 + 单实例，语义与原来的 /SC ONLOGON /RL LIMITED /F 一致
+    assert "<LogonTrigger>" in xml
+    assert "<LogonType>InteractiveToken</LogonType>" in xml
+    assert "<RunLevel>LeastPrivilege</RunLevel>" in xml
+    assert "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>" in xml
+    # 隐藏：任务条目隐藏 + 真正让窗口不出现的是 wscript 垫片
+    assert "<Hidden>true</Hidden>" in xml
+    assert "<Command>wscript.exe</Command>" in xml
+    assert str(spec.launcher_script) in xml
+
+    vbs = spec.launcher_script.read_text(encoding="utf-16")
+    # cmd.exe /c run.cmd 这一层保留；窗口样式 0 = 隐藏；True = 等结束并回传退出码。
+    # 必须是函数调用式 `sh.Run(...)`——语句式 `sh.Run "..."` 不能取返回值，
+    # cscript 会报「语句未结束」（Windows 11 实测）。
+    assert f'rc = sh.Run("cmd.exe /c ""{spec.run_script}""", 0, True)' in vbs
+    assert "WScript.Quit rc" in vbs
+    assert 'sh.Run "cmd.exe' not in vbs
+
+
+def test_render_task_xml_escapes_paths(tmp_path: Path) -> None:
+    spec = InstallSpec(
+        agent_id=97,
+        home=tmp_path / "a&b",
+        backend_dir=tmp_path / "backend",
+        os_name="nt",
+    )
+    xml = installer.render_task_xml(spec, start_boundary="2026-11-25T12:00:00")
+    assert "&amp;b" in xml
+    assert "2026-11-25T12:00:00" in xml
+    assert "\\ArenaAgentListener-97" in xml
+
+
+def test_uninstall_removes_launcher_and_task_xml(spec: InstallSpec, monkeypatch) -> None:
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(installer, "_wait_connected", lambda _s, **_kw: (True, "假心跳"))
+    spec.runner = FakeRunner()
+    assert installer.install(spec, wait=0.1).ok is True
+    assert spec.launcher_script.exists() and spec.task_xml_path.exists()
+
+    assert installer.uninstall(spec).ok is True
+    assert not spec.launcher_script.exists()
+    assert not spec.task_xml_path.exists()
 
 
 def test_install_refuses_when_lock_held(spec: InstallSpec, monkeypatch) -> None:
@@ -458,6 +516,9 @@ def test_install_rolls_back_when_start_fails(spec: InstallSpec, monkeypatch) -> 
     joined = " | ".join(runner.commands)
     assert "schtasks /Delete" in joined
     assert not spec.run_script.exists()
+    # 注册阶段写下的隐藏垫片与任务 XML 也一并回滚
+    assert not spec.launcher_script.exists()
+    assert not spec.task_xml_path.exists()
     # 这次安装新建的 key 文件也回滚掉，避免留下一个跟平台状态无关的凭据
     assert not spec.key_path.exists()
 
@@ -723,3 +784,23 @@ def test_codex_snippet_is_only_for_codex(spec: InstallSpec, monkeypatch) -> None
     monkeypatch.setattr(installer, "fetch_bootstrap", lambda *_a, **_kw: called.append(1))
     assert installer.codex_config_snippet(spec) == ""
     assert called == []  # 非 codex 连网络都不碰
+
+
+def test_find_listener_processes_covers_python_cmd_and_wscript(spec: InstallSpec) -> None:
+    """卸载/回滚要能把守护循环的外壳一起杀掉：只认 python 会被 cmd 循环立刻拉回来。
+
+    `schtasks /End` 只结束任务直接启动的 wscript，`cmd.exe`（run.cmd 的 `:loop`）与它
+    拉起的 python 会活下来（Windows 11 实测）；所以查找必须同时覆盖 cmd 与 wscript，
+    再由 `_terminate` 的 `taskkill /T` 整树杀。
+    """
+    fake = FakeRunner(outputs={"powershell": "111\n222\n333\n"})
+    spec.runner = fake
+
+    assert installer._find_listener_processes(spec) == [111, 222, 333]
+
+    query = " ".join(fake.calls[0])
+    assert str(spec.resolved_workdir) in query  # python 本体按 workdir
+    assert str(spec.run_script) in query  # cmd.exe 按 run.cmd 路径
+    assert str(spec.launcher_script) in query  # wscript.exe 按 launch.vbs 路径
+    assert "'cmd.exe'" in query
+    assert "'wscript.exe'" in query

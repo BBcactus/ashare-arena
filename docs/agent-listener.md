@@ -443,7 +443,7 @@ python -m app.agent.listener.installer uninstall --agent-id 3
 
 | 平台 | 启动器 | 目录 |
 |---|---|---|
-| Windows | 计划任务 `ArenaAgentListener-<id>`（登录触发、无窗口、不需管理员） | `~/.arena-runs/listener/agent-<id>/{run.cmd,install.json,listener.log}` |
+| Windows | 计划任务 `ArenaAgentListener-<id>`（登录触发、XML 注册隐藏窗口、不需管理员；见 §19） | `~/.arena-runs/listener/agent-<id>/{run.cmd,launch.vbs,task.xml,install.json,listener.log}` |
 | Linux/macOS | `systemd --user` 单元 `arena-listener-<id>.service`（`Restart=on-failure`） | 同上 + `~/.config/systemd/user/` |
 | 临时/调试 | `--cli echo` 前台跑，不注册任何东西 | 同上 |
 
@@ -1350,3 +1350,84 @@ acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17）�
 的目标态逐步推进）。
 
 
+
+## 19. Windows 静默运行（隐藏窗口 + 无控制台子进程）
+
+owner 反馈「本机经常弹出 cmd 窗口」。根因有两层，必须同时修，只做一层仍会闪窗：
+
+1. **计划任务本身带可见控制台**：`schtasks /Create /TR 'cmd.exe /c run.cmd'` 注册出来的任务，
+   登录后常驻一个可见的 `cmd.exe` 窗口（`user32` 枚举得到 `PseudoConsoleWindow` 类）。
+2. **子进程每轮新建控制台**：listener 拉起 `claude` / `codex` CLI、ACP adapter，以及
+   `taskkill` 时都没有抑制控制台分配，每次唤醒闪一下。
+
+### 19.1 注册：隐藏任务 + wscript 垫片
+
+`schtasks` 的命令行参数**没有**隐藏窗口的开关，`<Hidden>true</Hidden>` 也**只隐藏任务计划
+程序界面里的条目**（Windows 11 22631 实测：加了这个节点，任务拉起的 `cmd.exe` 仍有可见
+窗口）。所以注册改走 XML，并且把启动方式整体换掉：
+
+- `installer.py` 生成 `task.xml`（UTF-16，`schtasks /Create /TN <task> /XML task.xml /F`）：
+  `Principal` 仍是 `InteractiveToken` + `LeastPrivilege`（等价原 `/RL LIMITED`），触发器仍是
+  `LogonTrigger`（等价 `/SC ONLOGON`），`Settings` 复刻 `schtasks` 默认值（含
+  `MultipleInstancesPolicy=IgnoreNew`），另加 `<Hidden>true</Hidden>`。
+- `Action` 改为 `wscript.exe //B //Nologo "<home>\launch.vbs"`。`launch.vbs` 用
+  `CreateObject("WScript.Shell").Run(...)` 以**窗口样式 0（SW_HIDE）** 拉起
+  `cmd.exe /c "<home>\run.cmd"`，第三个参数 `True` 表示等它结束 —— 任务状态仍算 Running，
+  与原来「cmd 常驻」一致，且退出码通过 `WScript.Quit rc` 回传，失败重启语义不变。
+- `run.cmd` 里的 `>> listener.log 2>&1` 重定向**不受影响**（隐藏的是窗口，不是句柄）。
+  日志仍在 `~/.arena-runs/listener/agent-<id>/listener.log`。
+- 分发包的 PowerShell 安装器（`install_scripts.py`）同构：`Write-LauncherScript` 写同一份
+  VBS，`New-ScheduledTaskSettingsSet -Hidden`，`Action` 为 `wscript.exe`。
+
+两个 VBS 踩过的坑：
+
+- **取返回值必须写函数调用式** `rc = sh.Run("cmd.exe /c ""...""", 0, True)`。省略括号的
+  语句式 `sh.Run "..."` 只能当独立语句；赋值给变量时 `cscript` 报
+  `(5, 13) 语句未结束`——这个只有真机跑任务才暴露，单测只能钉字符串形态。
+- 文件必须写 **UTF-16（带 BOM）**：wscript 按 ANSI 读无 BOM 文件，路径里有中文会乱码。
+
+**停止/卸载必须整树杀**：`schtasks /End` 只结束任务**直接启动**的那个进程。换成 wscript
+之后，被结束的是 wscript，而 `run.cmd` 的守护循环（item 204）和里面的 python 会活下来；
+只杀 python 的话循环 5 秒后又把它拉回来。所以 `_find_listener_processes` 同时按
+`--workdir` 匹配 python、按 `run.cmd` 匹配 `cmd.exe`、按 `launch.vbs` 匹配 `wscript.exe`，
+`_terminate` 用 `taskkill /F /T` 整树杀（Windows 11 实测：只做 `/End` 时循环 cmd 残留，
+修复后停止前后进程集合从 3 个降为 0）。
+
+### 19.2 子进程：`CREATE_NO_WINDOW`
+
+新增 `backend/app/agent/listener/windowless.py`：
+
+```python
+def no_window_kwargs(os_name: str | None = None) -> dict[str, int]:
+    """Windows 下让子进程不分配控制台；其它平台返回空 dict（不传 flag）。"""
+```
+
+覆盖点（漏一处就还会闪窗）：
+
+| 位置 | 用途 |
+|---|---|
+| `runner.py` `run_cli` / `run_cli_streaming` | 每轮拉起 CLI（`claude` / `codex` 是 `.cmd` 垫片） |
+| `runner.py` `_kill_tree` | 超时掐断时的 `taskkill` |
+| `acp/transport.py` `run_acp_streaming` | ACP adapter（`cmd /c *.cmd` 垫片） |
+| `acp/detect.py` `_probe_version` | 安装/选择传输时跑 `adapter --version` |
+| `win_console.py` `run_win` | 安装器的 `schtasks` / `taskkill` / `powershell` / `icacls` |
+
+`CREATE_NO_WINDOW` 只影响控制台窗口的分配，**不影响** stdin/stdout/stderr 管道 ——
+ACP 的 JSON-RPC 走管道，CLI 的 prompt 也走管道，语义不变
+（`test_transport_conformance.py` 与 `test_acp_transport.py` 的假 adapter 端到端用例验证）。
+
+### 19.3 单测与真机验证
+
+- `backend/tests/test_listener_windowless.py`：平台映射（nt → `CREATE_NO_WINDOW`，posix → 空）
+  + 上表每个转发点用 monkeypatch 捕获 kwargs 断言 flag 确实传下去。
+- `backend/tests/test_listener_installer.py`：`task.xml` 含 `<Hidden>true</Hidden>` / 登录触发 /
+  最小权限 / `wscript.exe`，`launch.vbs` 是 UTF-16 且用 `sh.Run(...)`，卸载与回滚都不留这两个文件。
+- 真机验收（一次性 agent-id，验完立刻卸载；**不要**拿正在交易的 agent 做实验）：
+  1. `install` 后 `Export-ScheduledTask -TaskName ArenaAgentListener-<id>` 应看到
+     `<Hidden>true</Hidden>`、`<Command>wscript.exe</Command>`、`<Arguments>//B //Nologo "...\launch.vbs"</Arguments>`；
+  2. `schtasks /Run` 后 `Get-ScheduledTaskInfo` 的 `State` 为 `Running`；
+  3. 用 `user32 EnumWindows` 枚举该任务进程树（wscript / cmd）的可见窗口，应为空；
+     对照组（旧格式的 `ArenaAgentListener-3`）的 `cmd.exe` 能枚举到 `PseudoConsoleWindow`，
+     证明检测本身有效；
+  4. `installer uninstall --agent-id <id>` 后任务与脚本消失，进程为 0——包括 wscript、
+     循环中的 `cmd.exe` 与 python（`schtasks /End` 只杀掉 wscript，必须整树清）。

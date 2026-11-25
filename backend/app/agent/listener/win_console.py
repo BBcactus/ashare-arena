@@ -24,6 +24,8 @@ import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from app.agent.listener.windowless import no_window_kwargs
+
 #: 命令找不到时的退出码（与 shell 惯例一致）
 EXIT_NOT_FOUND = 127
 #: 命令超时时的退出码（与 GNU timeout 一致）
@@ -87,6 +89,9 @@ def run_win(
     """
     run = runner or subprocess.run
     kwargs: dict[str, object] = {"check": False, "capture_output": True, "text": False}
+    # schtasks / taskkill / powershell 都是控制台程序：安装器自己若在隐藏上下文里跑，
+    # 每一条系统命令都别再新建窗口（输出走管道，标志不影响解码）
+    kwargs.update(no_window_kwargs())
     if timeout is not None:
         kwargs["timeout"] = timeout
     if cwd is not None:
