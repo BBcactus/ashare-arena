@@ -169,7 +169,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 42 | `note_add` | subject, claim, evidence, confidence | append-only，写错只能再写一条更正 |
 | 43 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
 | 44 | `plan_update` | plan_id, status, reason? | draft→active→triggered→executed，或置 invalidated/expired；`reason` 可选，写进计划状态时间线（owner 在「记忆」tab 能看到） |
-| 45 | `watch_create` | code, note, source=agent | 盯盘：条件满足时被唤醒，与 wake_schedule 分工 |
+| 45 | `watch_create` | code, note, source=agent, conditions?, on_trigger=every, expires_at? | 盯盘：条件满足时被唤醒，与 wake_schedule 分工；`expires_at` 省略默认 30 天后，过去时间回 422 |
 | 46 | `watch_cancel` | code, source=agent | 按代码取消，幂等 |
 
 参数边界：

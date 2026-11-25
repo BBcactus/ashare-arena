@@ -291,7 +291,7 @@ agent 身份（MCP `watchlist_get` 在用）与用户身份（网页在用）。
 | 方法 | 路径 | 身份 | 说明 |
 |---|---|---|---|
 | GET | `/watchlist?source=user\|agent` | agent | 该 agent 的自选列表（来源过滤；省略 = 全部） |
-| POST | `/watchlist` | agent | 加自选 `{code, name?, source?, note?}`（重复 / 超 50 只报 409） |
+| POST | `/watchlist` | agent | 加自选 `{code, name?, source?, note?, conditions?, on_trigger?, expires_at?}`（重复 / 超 50 只报 409；`conditions` 非法或 `expires_at` 格式非法报 400，`expires_at` 早于当前时间报 **422**，不传则默认 30 天后到期；返回 `fact` 带 `conditions/on_trigger/expires_at`） |
 | DELETE | `/watchlist/{code}?source=` | agent | 删自选（`source=agent` 只读，删报 404） |
 | GET | `/my/watchlist?agent_id=&source=` | 用户 | 用户名下**全部 agent** 的自选，每条额外带 `agent_id`/`agent_name`；`agent_id` 传了只返回该 agent（不在名下 → 空列表）；没有 agent → 空列表不报错 |
 

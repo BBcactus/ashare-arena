@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：自选池到期时间与异动提醒打通到前端与事件池（item 234，2026-11-26）
+
+- 背景：`watch_item` 早有 `conditions/on_trigger/expires_at`，但前端表单只能填代码/备注，用户无法建带阈值的提醒；评估器又只评估 `source=agent`，用户自选等于摆设。owner 定案：到期时间必填（默认 30 天）、条件命中要进事件池。
+- **不新增 `watch.triggered`**：仓库已有 `market.watch_hit`（P1、定向 owner、`render.py` 有专属文案、订阅面板从 `available_types` 读），再造一个同义 type 违反 glossary 铁律 3（禁自造同义词）。改为**扩展**它——payload 补 `conditions`（命中时的条件快照，事件能自解释凭什么算异动）与 `triggered_at`，`render` 把它拼成「涨幅≥5.00%」；条件快照比单值 `metric/value` 更全，且不会与多条件 AND 自相矛盾。
+- **用户自选纳入评估**：`EvaluateWatches` 去掉 `source` 过滤，`list_all_watch_items()` 拉全量；`source=user` 的阈值由用户给，命中同样定向唤醒该条自选所属 agent（用户建了提醒却永远收不到，比多叫醒一次更糟）。
+- **dedupe 加 `watch_item_id`**：原来按 `agent+code+方向+日`，同一 agent 对同一代码建两条不同阈值会互相压掉提醒；改成 `watch_hit:{agent}:{watch_item}:{code}:{day}:{trigger}`。
+- **到期时间**：`AddWatch.execute` 新增 `now` 参与判断；未传 `expires_at` → `now + DEFAULT_WATCH_EXPIRY_DAYS(30)`；传了且 `<= now` → 新增 `WatchAlreadyExpired`（`watch.expires_at_in_past`，HTTP **422**）；格式非法仍是 400。DB 列保持可空以兼容历史行。MCP `watch_create` 描述同步（默认 30 天 / 过去时间 422）。
+- **前端**：`WatchItem` 增 `expires_at/conditions/on_trigger`（`WatchCondition`/`WatchOnTrigger` 类型），`AddWatchInput` 三参透传；表单加到期日（`<Input type="date">`，默认北京今天 +30 天，提交补 `T23:59:59+08:00`）、条件行（涨跌幅按 `%` 录入、提交换算成后端比例；价格按元）、`Switch`「只提醒一次」；新增 `lib/watch-conditions.ts` 统一「条件 → 中文」；表格加「条件」（空条件显示「涨跌停」，once 标「· 一次」）与「到期」列（过期 `text-destructive`）。条件只暴露 `price`/`change_pct`：`limit_up`/`limit_down` 语义是「涨停价 vs 某个数」，用户无法预知涨停价，空条件即涨跌停提醒（已写进 roadmap）。
+- **别名同步**：`frontend/src/lib/event-catalog.ts` 的 `market.watch_hit` 说明改一字不差（`backend/tests/test_labels_inventory.py` 强制改名/说明前后端一致）——这是本次唯一碰到的 admin 侧文件，仅一行文案。
+- 验证（本 worktree 原文）：后端 `pytest -q` → **3153 passed, 3 skipped**（含新 `test_user_source_watch_is_evaluated_too`、`test_add_watch_defaults_to_thirty_days`、`test_add_watch_rejects_expiry_in_the_past_with_422`；首次跑 2 failed + 2 error 均为 worktree 缺 `backend/.env` 导致 PG 密码认证失败 + 前端目录文案不一致，补齐 `.env`、同步 `event-catalog.ts` 后全绿）；`ruff check app tests` → All checks passed（`ruff check .` 的 60 条全在 `scripts/`，基线同 60 条，非本次引入）；前端 `npx tsc --noEmit` 无输出、`npm run build` → built in 9.20s（chunk >500kB 为既有警告）；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)。
+- 文档：`event-catalog.md`（watch 段 + 事件表 payload/dedupe）、`glossary.md`（watch 行）、`roadmap.md` §三 #1、`api-reference.md` 自选段、`mcp-tools.md` 第 45 行。
+- 未做：不评估 `limit_up`/`limit_down` 作为用户可填阈值（见上）；未动 admin 页面与后台接口；无数据库迁移（列已存在）。
+
 ### ✅ 已落地：listener 进程匹配加路径边界（P2 评审问题，2026-11-26）
 
 - 问题：安装器探活/停止按 workdir 模糊匹配，`agent-3` 会命中 `agent-30`（前缀关系）；agent 3 已退出但心跳在 90s TTL 内时，`wait_online` 采信服务端 stale online，agent 30 的进程又通过存活检查，安装器把 agent 3 记成健康；卸载同样会误杀 agent 30。

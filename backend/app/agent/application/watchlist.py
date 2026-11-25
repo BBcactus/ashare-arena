@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from app.agent.domain.models import (
     MAX_WATCH_ITEMS,
@@ -24,8 +24,11 @@ from app.agent.domain.models import (
 from app.agent.domain.ports import AgentRepositoryPort
 from app.agent.domain.watch import InvalidWatchCondition, normalize_conditions
 from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
-from app.shared.kernel.time import to_beijing_iso, to_utc
+from app.shared.kernel.time import now_cn, to_beijing_iso, to_utc
 from app.shared.kernel.trading_rules import normalize_code
+
+#: 不传 `expires_at` 时的默认有效期：盘面在换，一个月前的阈值不该继续叫醒人
+DEFAULT_WATCH_EXPIRY_DAYS = 30
 
 
 class WatchBadRequest(DomainError):
@@ -33,6 +36,13 @@ class WatchBadRequest(DomainError):
 
     code = "watch.bad_request"
     http_status = 400
+
+
+class WatchAlreadyExpired(DomainError):
+    """到期时间已过去 → 422：建一条永远不触发的 watch 是配置错误，不当成成功。"""
+
+    code = "watch.expires_at_in_past"
+    http_status = 422
 
 
 def _item(item: WatchItem) -> dict:
@@ -139,6 +149,7 @@ class AddWatch:
         conditions: list[dict] | None = None,
         on_trigger: WatchOnTrigger | str = WatchOnTrigger.EVERY,
         expires_at: datetime | str | None = None,
+        now: datetime | None = None,
     ) -> dict:
         c = normalize_code(code)
         if not c:
@@ -147,7 +158,15 @@ class AddWatch:
             raise InvalidArgument("备注最多 200 字")
         triggers = _on_trigger(on_trigger)
         rules = _conditions(conditions)
+        moment = to_utc(now) if now is not None else now_cn()
         deadline = _expires_at(expires_at)
+        if deadline is None:
+            deadline = moment + timedelta(days=DEFAULT_WATCH_EXPIRY_DAYS)
+        elif deadline <= moment:
+            raise WatchAlreadyExpired(
+                "expires_at 必须晚于当前时间；不传则默认 "
+                f"{DEFAULT_WATCH_EXPIRY_DAYS} 天后到期"
+            )
 
         existing = await self.repo.get_watch_item(agent_id=agent_id, code=c, source=source)
         if existing is not None:
