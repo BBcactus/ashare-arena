@@ -389,7 +389,15 @@ class DataScheduler:
                 self._history_warned_for = day
             return False
         completed = 0
+        # 窗口轮询任务（`Job.every`）不看历史结果，只看库：重启后第一轮用
+        # `lhb_landed()` 判「今天到底有没有」，代价是一次 index 查询。
+        # 为什么不能信历史：旧版本任务成功但 fact 为 null（空列表）也会被记成
+        # 「已跑完」，重启后正好把当天窗口整段吃掉——2026-11-25 就是被 16:10 那条
+        # 空结果顶掉的。
+        window_jobs = {job.name for job in self._jobs if job.every is not None}
         for name, result in results.items():
+            if name in window_jobs:
+                continue
             if _completed_in_history(result):
                 self._done[name] = day
                 completed += 1

@@ -147,6 +147,12 @@ class _History:
         self.since_calls.append(since)
         return self.results
 
+    async def started(self, *args: object, **kwargs: object) -> int:
+        return 1
+
+    async def finished(self, *args: object, **kwargs: object) -> None:
+        return None
+
 
 def _history_scheduler(results: dict[str, object] | None) -> DataScheduler:
     scheduler = DataScheduler(
@@ -280,6 +286,31 @@ def test_window_job_skipped_on_non_trading_day():
     scheduler._jobs = [Job("lhb", time(17, 0), _run, every=300.0, until=time(20, 0))]
 
     assert asyncio.run(scheduler.tick(now=_at(19, 30))) == []
+
+
+def test_restart_does_not_let_history_swallow_the_publish_window():
+    """旧版那条「成功但 fact=null」的 16:10 记录，不能把当天窗口整段吃掉。
+
+    2026-11-25：16:10 空列表被记成跑完，重启后 `_done` 恢复 → 17:00–20:00 一次
+    都不试。窗口任务只看库（`lhb_landed`），不信历史结果。
+    """
+    history = _History({"lhb": {"lhb": {"fact": None, "gap": "尚未发布", "as_of": None}}})
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("lhb")
+        return {"skipped": "empty"}
+
+    scheduler = DataScheduler(settings, _Market(), history=history)  # type: ignore[arg-type]
+    scheduler._jobs = [Job("lhb", time(17, 0), _run, every=300.0, until=time(20, 0))]
+
+    async def scenario() -> list[str]:
+        started = await scheduler.tick(now=_at(19, 30))
+        await asyncio.sleep(0.01)
+        return started
+
+    assert asyncio.run(scenario()) == ["lhb"]
+    assert calls == ["lhb"]
 
 
 def test_history_unreadable_does_not_fall_back_to_full_collection():
