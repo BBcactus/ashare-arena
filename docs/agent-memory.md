@@ -107,9 +107,9 @@ sequenceDiagram
 
 关键点：
 
-- **有会话号就只补增量**：`build_resume_prompt`（`backend/app/agent/listener/prompt.py:156`）不带 desk / note。上一轮的身份与记忆由 CLI 会话自己带着。
-- **没有会话号就重灌四段**：`build_prompt`（`backend/app/agent/listener/prompt.py:187`）的第四段只读 `GET /desk` + `GET /notes?limit=3`；**不读 plan，也不读 agenda**。
-- **续用失败会自动降级**：`backend/app/agent/listener/daemon.py:536` 在 CLI 非 0 退出或没有输出时清空会话号、退回全量 prompt 重跑一次，成功后把新会话号 `PUT` 回服务端（`daemon.py:559`）。
+- **有会话号就只补增量**：`build_resume_prompt`（`backend/app/agent/listener/prompt.py:283`）不带 desk / note。上一轮的身份与记忆由 CLI 会话自己带着。
+- **没有会话号就重灌四段**：`build_prompt`（`backend/app/agent/listener/prompt.py:321`）的第四段只读 `GET /desk` + `GET /notes?limit=3`；**不读 plan，也不读 agenda**。
+- **续用失败会自动降级**：`backend/app/agent/listener/daemon.py:1242` 在 CLI 非 0 退出或没有输出时清空会话号、退回全量 prompt 重跑一次，成功后把新会话号 `PUT` 回服务端（`daemon.py:1293`）。
 - **cwd 必须稳定**：claude/codex 的会话按 cwd 归档，换目录就 resume 不上（`daemon.py:414` 的注释就是为这个坑写的）；所以每轮的 prompt / 日志另放 `runs/<session>`，不动 cwd。
 
 ## 5. 换机器、换客户端、换 agent 会丢什么
