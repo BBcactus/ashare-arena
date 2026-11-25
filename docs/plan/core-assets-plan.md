@@ -411,9 +411,9 @@ backend/app/marketdata/domain/snapshot.py:99:class QuoteSnapshotRepositoryPort(P
 
 - 平台↔listener 是 HTTP + SSE：SSE 只通知，认领走 `POST /wakes/claim`，收尾走 `POST /agent/wake/done`（`docs/agent-wake-flow.md:28-38`）。
 - listener 有两条真实传输：CLI preset（`runner.py:72`）与 ACP（`acp/transport.py:682`），`transport=auto` 探测降级（`acp/detect.py:52/73`；`docs/agent-listener.md:480-524`）。
-- 没有 `Transport` Protocol，分支在 `daemon.py:837`；没有长连接机器人实现。
+- 已有 `AgentTransport` Protocol 与工厂（`backend/app/agent/listener/transport.py`，S2 已落地），CLI/ACP 各是一个实现，daemon 只依赖边界；conformance 见 `backend/tests/test_transport_conformance.py`（CLI/ACP/假 robot 同一组断言）。没有长连接机器人实现。
 
-**目标 Port 边界（建议叫 `AgentTransport`，不叫 AgentBridge，避免与文档里的概念接口混淆）**
+**目标 Port 边界（`AgentTransport`，S2 已落地；不叫 AgentBridge，避免与文档里的概念接口混淆）**
 
 | 维度 | 要点 |
 |---|---|
@@ -448,7 +448,7 @@ backend/app/marketdata/domain/snapshot.py:99:class QuoteSnapshotRepositoryPort(P
 | 片 | 目标 | 改哪些文件（粗粒度） | 验收判据 | 风险 |
 |---|---|---|---|---|
 | **S1 五档选型统一** | `DepthPort` 走注册表与 config，trading 不再直接取腾讯 | `marketdata/infrastructure/container.py`（新增 `depth_port`/`depth_source`）、`registry.py`（capability `depth`）、`trading/infrastructure/market_adapter.py`（用注入的 depth port）、`backend/tests/test_adapter_conformance.py`/`test_datasource_registry.py` | `MARKETDATA_DEPTH_SOURCE` 生效；未配置时默认腾讯且行为不变；trading 的 `book()` 不再 import 容器内部属性；conformance 覆盖选型 | 低：只改装配，不改撮合规则 |
-| **S2 listener 传输边界** | 把 CLI/ACP 的分支收进 `AgentTransport`，为长连接机器人留位 | `agent/listener/daemon.py`（只依赖边界）、`runner.py`/`acp/transport.py`（各包一个实现）、新增 `agent/listener/transport.py`（Protocol/工厂）、`backend/tests/test_acp_transport.py` + 新增 conformance | CLI/ACP 行为不变；`transport=auto` 仍按原顺序探测降级；新增一个 robot 的空实现能通过同一组 conformance；turn 事件 kind 不变 | 中：动的是唤醒执行端，需回归 listener 全链路 |
+| **S2 listener 传输边界** ✅ | 把 CLI/ACP 的分支收进 `AgentTransport`，为长连接机器人留位（**2026-11-25 已落地**：`transport.py` + 三个实现 + `test_transport_conformance.py`，见 `docs/agent-listener.md` §18） | `agent/listener/daemon.py`（只依赖边界）、`runner.py`/`acp/transport.py`（各包一个实现）、新增 `agent/listener/transport.py`（Protocol/工厂）、`backend/tests/test_acp_transport.py` + 新增 conformance | CLI/ACP 行为不变；`transport=auto` 仍按原顺序探测降级；新增一个 robot 的空实现能通过同一组 conformance；turn 事件 kind 不变 | 中：动的是唤醒执行端，需回归 listener 全链路 |
 | **S3 Level2 契约** | 只定 `Level2Port` 与 gap 码，不接供应商 | `marketdata/domain/ports.py`（新增 Protocol）、`marketdata/domain/models.py`（tick 模型）、`docs/data-source-port.md`、`docs/data-source-adapter.md`、新增 conformance 测试骨架 | 文档与 Protocol 一致；无配置时不启用；回落到五档并标 `feed=snapshot`；缺口/断流错误码有测试 | 低：不接线，只定契约 |
 | **S4 排队/成交模型设计** | 决定打板单语义：产品声明 or 补排队模型 | `trading/domain/matching.py`（仅设计稿与测试先行）、`docs/trading-engine.md`、`docs/trading-rules-reference.md`、`backend/tests/test_trading_matching.py` | owner 选择一条路；若补模型，需先有封单量/队列位置数据源与 fixture；`book.limit_up` 口径有测试锁定 | 中高：改变产品语义，必须先拍板 |
 | **S5 事件存储 conformance**（✅ 已落地 2026-11-25） | 不拆 port，先把三类语义断言写出来 | `backend/tests/test_event_store_conformance.py`（新建）、`docs/architecture.md`/`docs/agent-wake-flow.md` | 事件日志/唤醒队列/运行账三类断言独立；未来第二个存储实现可直接跑 | 低：只加测试 |

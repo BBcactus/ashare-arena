@@ -1,0 +1,442 @@
+"""一轮对话的**传输边界**：投递任务 → 拿回 turn 事件流 → 结束时给出结果。
+
+这个模块只回答一个问题：*把这一轮 prompt 送到 agent，并把它的产出按统一事件送回*。
+具体怎么送（一轮一进程的 CLI / 常驻的 ACP adapter / 以后的长连接机器人）是边界背后的实现；
+daemon 只依赖 :class:`AgentTransport`，不再出现「cli 走 runner、否则走 acp」的分支。
+
+边界之内**不包含**：
+- outbox 的落盘/补发——那属于「事件送回平台」的另一层（``turn.TurnWriter`` / ``outbox``），
+  传输层只负责产出事件，断连兜底与幂等由它自己保证；
+- 终态的落库与物化——传输层用 :class:`runner.RunResult` 表达「这一轮怎么结束」，
+  daemon 再按它写 ``done`` / ``error``（终态只出现一次，不在事件流里重复）。
+
+三个实现共用同一组不变量（``backend/tests/test_transport_conformance.py`` 对它们跑同一套断言）：
+
+1. 事件 kind 只能是 :data:`TURN_EVENT_KINDS` 里的值，``done`` / ``error`` 不出现在流里；
+2. 每条事件带单调递增的 ``seq``、产生时刻 ``ts`` 与本轮 ``turn_id``；
+3. 工具调用与结果按 ``call_id`` 配对（实现只透传，不造配对）；
+4. 一轮只有一个 :class:`RunResult`，它就是终态；取消/超时/错误都落在 result 上。
+
+新增一个传输（例如长连接机器人）只需要：实现 ``run``（往 sink 发事件、返回 RunResult）、
+给出 ``profile``（平台侧用哪种正文 kind），然后在 :func:`select_transport` 里登记探测方式。
+"""
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, ClassVar, Protocol, runtime_checkable
+
+from app.agent.listener.acp import (
+    ACP_CLI_NAMES,
+    TRANSPORT_ACP,
+    TRANSPORT_AUTO,
+    TRANSPORT_CLI,
+    detect_adapter,
+    resolve_transport,
+    run_acp_streaming,
+)
+from app.agent.listener.runner import CliPreset, RunResult, run_cli_streaming
+from app.agent.listener.usage import TokenUsage
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------- 事件词汇表
+#: 传输层向 daemon 交付的事件 kind。与平台 turn 事件 kind 一一对应，但**不是**平台 kind：
+#: ``delta``/``text`` 的差异由 ``TransportProfile.text_kind`` 表达，终态由 RunResult 表达。
+EVENT_TEXT = "text"
+EVENT_THINKING = "thinking"  # CLI 的累计快照（daemon 负责节流合并）
+EVENT_THINKING_DELTA = "thinking_delta"  # ACP 的逐字增量
+EVENT_TOOL_CALL = "tool_call"
+EVENT_TOOL_RESULT = "tool_result"
+EVENT_USAGE = "usage"  # adapter 的用量快照（进平台 usage 事件）
+EVENT_TOKEN_USAGE = "token_usage"  # 归一化 TokenUsage（心跳/预算用）
+EVENT_PROGRESS = "progress"
+EVENT_BLOCK = "block"
+
+TURN_EVENT_KINDS: frozenset[str] = frozenset(
+    {
+        EVENT_TEXT,
+        EVENT_THINKING,
+        EVENT_THINKING_DELTA,
+        EVENT_TOOL_CALL,
+        EVENT_TOOL_RESULT,
+        EVENT_USAGE,
+        EVENT_TOKEN_USAGE,
+        EVENT_PROGRESS,
+        EVENT_BLOCK,
+    }
+)
+#: 终态不进事件流：由 daemon 根据 RunResult 只写一次。
+TERMINAL_EVENT_KINDS: frozenset[str] = frozenset({"done", "error"})
+
+#: ACP 在 auto 模式下「起不来」的错误码：只降级这一轮，不把对话弄丢。
+ACP_FALLBACK_ERROR_CODES: tuple[str, ...] = ("crash", "auth", "protocol")
+#: error_code → 给人看的一句话（进 progress 与日志）。
+ACP_FAILURE_HINTS: dict[str, str] = {
+    "crash": "adapter 启动失败",
+    "auth": "adapter 未登录或认证失败",
+    "protocol": "adapter 协议不兼容",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class TurnEvent:
+    """传输层交付的一条事件。"""
+
+    kind: str
+    payload: Mapping[str, Any]
+    seq: int
+    ts: float
+    turn_id: str
+
+
+@runtime_checkable
+class TurnEventSink(Protocol):
+    """daemon 提供的事件接收端；实现只负责 ``emit``，不关心传输方式。"""
+
+    async def __call__(self, event: TurnEvent) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class TransportProfile:
+    """传输的平台侧形状：决定 daemon 用哪种正文 kind / 事件 id 策略。"""
+
+    name: str
+    text_kind: str
+    native_ids: bool
+
+    @property
+    def is_cli(self) -> bool:
+        return self.name == TRANSPORT_CLI
+
+    @property
+    def is_acp(self) -> bool:
+        return self.name == TRANSPORT_ACP
+
+
+CLI_PROFILE = TransportProfile(name=TRANSPORT_CLI, text_kind="delta", native_ids=False)
+ACP_PROFILE = TransportProfile(name=TRANSPORT_ACP, text_kind="text", native_ids=True)
+
+
+@dataclass(frozen=True, slots=True)
+class TurnRequest:
+    """投递一轮所需的全部输入（上下文、命令、预算、会话续用信息）。"""
+
+    prompt: str
+    full_prompt: str = ""
+    command: tuple[str, ...] | None = None
+    cwd: Path = Path()
+    env: Mapping[str, str] | None = None
+    timeout: float = 900.0
+    token_limit: int | None = None
+    session_id: str = ""
+    resume_session_id: str = ""
+    resume_prompt: str = ""
+    mcp_servers: Sequence[Mapping[str, Any]] = ()
+    turn_id: str = ""
+
+    def prompt_for_acp(self) -> str:
+        """ACP 永远发全量 prompt（复用失败时由它自己退回），CLI 由 daemon 选择增量/全量。"""
+        return self.full_prompt or self.prompt
+
+
+class TurnEmitter:
+    """给实现用的发事件助手：统一补 seq / ts / turn_id，并挡掉未知 kind。"""
+
+    def __init__(self, sink: TurnEventSink, turn_id: str) -> None:
+        self._sink = sink
+        self._turn_id = turn_id
+        self._seq = 0
+
+    async def emit(self, kind: str, payload: Mapping[str, Any] | None = None) -> None:
+        if kind not in TURN_EVENT_KINDS:
+            raise ValueError(f"未知传输事件 kind: {kind!r}")
+        self._seq += 1
+        await self._sink(
+            TurnEvent(
+                kind=kind,
+                payload=dict(payload or {}),
+                seq=self._seq,
+                ts=time.time(),
+                turn_id=self._turn_id,
+            )
+        )
+
+
+CancelCheck = Callable[[], Awaitable[bool]]
+
+
+@runtime_checkable
+class AgentTransport(Protocol):
+    """传输边界：投递一轮、交付事件流、返回唯一终态。"""
+
+    profile: TransportProfile
+
+    async def run(
+        self,
+        request: TurnRequest,
+        sink: TurnEventSink,
+        *,
+        cancel_check: CancelCheck | None = None,
+    ) -> RunResult: ...
+
+
+# ---------------------------------------------------------------- 实现
+class CliTransport:
+    """现有 CLI 执行端（``runner.run_cli_streaming``）的边界实现。"""
+
+    profile: ClassVar[TransportProfile] = CLI_PROFILE
+
+    def __init__(
+        self,
+        preset: CliPreset,
+        *,
+        runner: Callable[..., Awaitable[RunResult]] | None = None,
+    ) -> None:
+        self._preset = preset
+        self._runner = runner or run_cli_streaming
+
+    async def run(
+        self,
+        request: TurnRequest,
+        sink: TurnEventSink,
+        *,
+        cancel_check: CancelCheck | None = None,
+    ) -> RunResult:
+        emitter = TurnEmitter(sink, request.turn_id)
+
+        async def on_line(text: str) -> None:
+            # 与旧 daemon 的 on_line 一致：纯空白行不落正文
+            if not text.strip():
+                return
+            await emitter.emit(EVENT_TEXT, {"text": text})
+
+        async def on_progress(message: str) -> None:
+            await emitter.emit(EVENT_PROGRESS, {"message": message})
+
+        async def on_thinking(text: str) -> None:
+            await emitter.emit(EVENT_THINKING, {"text": text})
+
+        async def on_block(block: dict[str, Any]) -> None:
+            await emitter.emit(EVENT_BLOCK, {"block": block})
+
+        async def on_usage(usage: TokenUsage) -> None:
+            await emitter.emit(EVENT_TOKEN_USAGE, {"usage": usage})
+
+        return await self._runner(
+            self._preset,
+            request.prompt,
+            cwd=request.cwd,
+            env=request.env,
+            timeout=request.timeout,
+            command=request.command,
+            token_limit=request.token_limit,
+            on_line=on_line,
+            on_progress=on_progress,
+            on_thinking=on_thinking,
+            on_block=on_block,
+            on_usage=on_usage,
+            cancel_check=cancel_check,
+        )
+
+
+class AcpTransport:
+    """ACP 常驻 adapter 的边界实现（``acp.transport.run_acp_streaming``）。"""
+
+    profile: ClassVar[TransportProfile] = ACP_PROFILE
+
+    def __init__(
+        self,
+        *,
+        cli: str,
+        command: str,
+        runner: Callable[..., Awaitable[RunResult]] | None = None,
+    ) -> None:
+        self._cli = cli
+        self._command = command
+        self._runner = runner or run_acp_streaming
+
+    async def run(
+        self,
+        request: TurnRequest,
+        sink: TurnEventSink,
+        *,
+        cancel_check: CancelCheck | None = None,
+    ) -> RunResult:
+        emitter = TurnEmitter(sink, request.turn_id)
+
+        async def on_text(text: str) -> None:
+            await emitter.emit(EVENT_TEXT, {"text": text})
+
+        async def on_thinking(text: str) -> None:
+            # ACP 的 agent_thought_chunk 是逐字增量
+            await emitter.emit(EVENT_THINKING_DELTA, {"text": text})
+
+        async def on_tool_call(payload: dict[str, Any]) -> None:
+            await emitter.emit(EVENT_TOOL_CALL, {"payload": payload})
+
+        async def on_tool_result(payload: dict[str, Any]) -> None:
+            await emitter.emit(EVENT_TOOL_RESULT, {"payload": payload})
+
+        async def on_usage_event(payload: dict[str, Any]) -> None:
+            await emitter.emit(EVENT_USAGE, {"payload": payload})
+
+        async def on_progress(message: str) -> None:
+            await emitter.emit(EVENT_PROGRESS, {"message": message})
+
+        async def on_usage(usage: TokenUsage) -> None:
+            await emitter.emit(EVENT_TOKEN_USAGE, {"usage": usage})
+
+        return await self._runner(
+            cli=self._cli,
+            command=self._command,
+            prompt=request.prompt_for_acp(),
+            resume_session_id=request.resume_session_id,
+            resume_prompt=request.resume_prompt,
+            cwd=request.cwd,
+            session_id=request.session_id,
+            mcp_servers=request.mcp_servers,
+            env=request.env,
+            timeout=request.timeout,
+            token_limit=request.token_limit,
+            on_text=on_text,
+            on_thinking=on_thinking,
+            on_tool_call=on_tool_call,
+            on_tool_result=on_tool_result,
+            on_usage_event=on_usage_event,
+            on_progress=on_progress,
+            on_usage=on_usage,
+            cancel_check=cancel_check,
+        )
+
+
+class FailedTransport:
+    """探测/配置阶段就失败的一轮：不启动任何进程，只把原因作为终态返回。
+
+    profile 与 cli 相同（旧的 ``transport_error`` 分支也保持正文用 ``delta``、会话续用按
+    cli 判断），所以 daemon 不需要为「失败」再写一条特殊路径。
+    """
+
+    profile: ClassVar[TransportProfile] = CLI_PROFILE
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    async def run(
+        self,
+        request: TurnRequest,
+        sink: TurnEventSink,
+        *,
+        cancel_check: CancelCheck | None = None,
+    ) -> RunResult:
+        return RunResult(
+            exit_code=127,
+            stdout="",
+            stderr=self.reason,
+            duration_s=0.0,
+            error_code="auth" if "认证" in self.reason else "crash",
+        )
+
+
+# ---------------------------------------------------------------- 工厂
+@dataclass(frozen=True)
+class TransportSelection:
+    """一次唤醒选中的传输，以及「这一轮还能不能降级」的判定。"""
+
+    transport: AgentTransport
+    requested: str
+    acp_command: str = ""
+    error: str = ""
+    fallback_reason: str = ""
+    _cli_fallback: Callable[[], AgentTransport] | None = field(default=None, repr=False)
+
+    def fallback_after_failure(
+        self, active: AgentTransport, result: RunResult
+    ) -> tuple[AgentTransport, str] | None:
+        """auto + 正在跑 ACP + 起不来 → 返回 (cli 实现, 给人看的原因)。
+
+        显式 acp 不降级（错误由 daemon 落 error 事件）；已经降级过（active 不是 ACP）也不再降。
+        """
+        if self.requested != TRANSPORT_AUTO or not active.profile.is_acp:
+            return None
+        if result.error_code not in ACP_FALLBACK_ERROR_CODES:
+            return None
+        if self._cli_fallback is None:  # pragma: no cover - 工厂总会给
+            return None
+        hint = ACP_FAILURE_HINTS.get(result.error_code, result.error_code)
+        return self._cli_fallback(), hint
+
+
+def select_transport(
+    cli: str,
+    preset: CliPreset,
+    *,
+    configured: str = "",
+    acp_command: str = "",
+    cli_runner: Callable[..., Awaitable[RunResult]] | None = None,
+    acp_runner: Callable[..., Awaitable[RunResult]] | None = None,
+    detect: Callable[..., Mapping[str, Any]] | None = None,
+    resolve: Callable[..., str] | None = None,
+) -> TransportSelection:
+    """按配置/探测选出一条传输。**探测与降级判定都在这里，daemon 不再关心实现细节。**
+
+    行为与抽边界前逐字等价：
+    - ``transport=cli`` → 直接 cli，绝不调用探测；
+    - ``transport=auto``（默认）→ 有 adapter 走 ACP；没有就 cli，并把原因写进 ``fallback_reason``；
+    - ``transport=acp`` → adapter 缺失/配置错写进 ``error``（该轮错误，不静默改道）；
+    - 未知 transport / 强制 acp 但 CLI 没有 adapter → ``resolve_transport`` 的 ValueError 进 ``error``。
+    """
+    detect_fn = detect or detect_adapter
+    resolve_fn = resolve or resolve_transport
+    def make_cli() -> AgentTransport:
+        return CliTransport(preset, runner=cli_runner)
+
+    active: AgentTransport = make_cli()
+    error = ""
+    fallback_reason = ""
+    requested = TRANSPORT_CLI
+    detected_command = ""
+    try:
+        requested = resolve_fn(cli, configured=configured)
+    except ValueError as exc:
+        error = str(exc)
+
+    if not error and requested != TRANSPORT_CLI and cli in ACP_CLI_NAMES:
+        detection = detect_fn(cli, configured=acp_command)
+        if detection["available"]:
+            active = AcpTransport(
+                cli=cli,
+                command=str(detection["path"]),
+                runner=acp_runner,
+            )
+            detected_command = str(detection["path"])
+            logger.info(
+                "transport=acp adapter=%s source=%s",
+                detected_command,
+                detection.get("source", ""),
+            )
+        elif requested == TRANSPORT_ACP:
+            error = str(detection["reason"])
+        else:
+            fallback_reason = f"ACP 不可用：{detection['reason']}，已降级 cli"
+            logger.warning("transport=cli %s", fallback_reason)
+
+    if error:
+        active = FailedTransport(error)
+    logger.info(
+        "transport=%s（请求 %s）adapter=%s",
+        active.profile.name,
+        requested,
+        detected_command or "-",
+    )
+    return TransportSelection(
+        transport=active,
+        requested=requested,
+        acp_command=detected_command,
+        error=error,
+        fallback_reason=fallback_reason,
+        _cli_fallback=make_cli,
+    )
