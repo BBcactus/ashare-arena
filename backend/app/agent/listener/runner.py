@@ -34,6 +34,7 @@ from pathlib import Path
 
 from app.agent.listener.banner import CliBannerFilter
 from app.agent.listener.usage import CLI_CLAUDE, CLI_CODEX, TokenUsage
+from app.agent.listener.windowless import no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +226,8 @@ async def _kill_tree(process: asyncio.subprocess.Process) -> None:
                 "/F",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                # taskkill 也是控制台程序：不建窗口，别让「掐断这一轮」也闪一下
+                **no_window_kwargs(),
             )
             out, err = await killer.communicate()
             logger.debug(
@@ -262,6 +265,7 @@ async def run_cli(
             cwd=str(cwd),
             env=merged_env,
             limit=STREAM_LIMIT_BYTES,
+            **no_window_kwargs(),
         )
     except FileNotFoundError as exc:
         return RunResult(
@@ -342,6 +346,7 @@ async def run_cli_streaming(
             cwd=str(cwd),
             env=merged_env,
             limit=STREAM_LIMIT_BYTES,
+            **no_window_kwargs(),
         )
     except FileNotFoundError:
         return RunResult(exit_code=127, stdout="", stderr=f"命令不存在：{argv[0]}", duration_s=0.0)

@@ -12,6 +12,19 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：listener 在 Windows 上静默运行（隐藏计划任务 + 无控制台子进程，2026-11-25）
+
+- 为什么做（owner 原话）：「经常弹出 cmd 窗口」。根因两层：① `schtasks /Create /TR 'cmd.exe /c run.cmd'` 注册的登录任务常驻一个**可见** `cmd.exe`（user32 枚举到 `PseudoConsoleWindow`）；② listener 每轮拉起 CLI / ACP adapter / `taskkill` 都没抑制控制台分配，唤醒一次闪一次。仓库里 `CREATE_NO_WINDOW|creationflags|startupinfo|SW_HIDE` 在 listener 下零命中。
+- 注册：`installer.py` 改为 `schtasks /Create /TN <task> /XML task.xml /F`。`task.xml` 保持 `InteractiveToken` + `LeastPrivilege`（原 `/RL LIMITED`）、`LogonTrigger`（原 `/SC ONLOGON`）、`IgnoreNew`，加 `<Hidden>true</Hidden>`，Action 改为 `wscript.exe //B //Nologo launch.vbs`；`launch.vbs` 以 `SW_HIDE` 拉起 `cmd.exe /c run.cmd` 并等待结束、回传退出码（`WScript.Quit rc`），所以任务仍算 Running、失败重启语义不变，`run.cmd` 的 `>> listener.log 2>&1` 照常。分发包 PS1 同构（`Write-LauncherScript` + `-Hidden`）。
+  - 实测否定了一个看似够用的方案：只加 `<Hidden>true</Hidden>`（cmd 直启）任务拉起的 cmd 仍有可见窗口；`schtasks` 命令行也没有隐藏开关。
+  - 踩坑：`rc = sh.Run "..."` 是非法 VBScript（必须 `sh.Run(...)`，否则 cscript 报 `(5, 13) 语句未结束`）；VBS/XML 必须 UTF-16 带 BOM。
+- 停止/卸载：`schtasks /End` 只结束 wscript，run.cmd 的守护循环（item 204）与 python 会残留、5 秒后还把 python 拉回来。`_find_listener_processes` 扩为同时匹配 python（workdir）、`cmd.exe`（run.cmd 路径）、`wscript.exe`（launch.vbs 路径），`taskkill /F /T` 整树杀；真机验证停止前后 3 个进程 → 0。
+- 子进程：新增 `backend/app/agent/listener/windowless.py` 的 `no_window_kwargs()`（仅 nt → `creationflags=CREATE_NO_WINDOW`，其它平台空），接入 `runner.py`（`run_cli` / `run_cli_streaming` / `_kill_tree` 的 taskkill）、`acp/transport.py`（ACP spawn）、`acp/detect.py`（`--version` 探测）、`win_console.py`（`run_win`）。`CREATE_NO_WINDOW` 只影响控制台窗口，不影响管道，ACP/CLI 传输语义不变。
+- 验证（本 worktree 原文）：新增 `backend/tests/test_listener_windowless.py`（8 条：平台映射 + 每个转发点 monkeypatch 捕获 kwargs）；`test_listener_installer.py` 新增 3 条并改 1 条断言（XML 含 Hidden/触发器/权限、两个文件 UTF-16、VBS 用 `sh.Run(...)`、卸载/回滚不留垫片）。`pytest tests -q -k "listener or install or transport"` → **289 passed, 1 skipped**；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error 0 warning。
+- 真机验收（agent-id 97，未碰 agent-3/-4/Watchdog）：`Export-ScheduledTask` 见 `<Hidden>true</Hidden>`、`wscript.exe` + `//B //Nologo ...\launch.vbs`；`schtasks /Run` 后 State=Running，任务进程树 `wscript 48508 → cmd 26772`，`EnumWindows` 可见窗口为空；对照组 `ArenaAgentListener-3` 的 `cmd.exe (6600)` 能枚举到 `PseudoConsoleWindow`（检测有效）。随后 `uninstall --agent-id 97` 卸载，任务与脚本清零，agent-3/-4 仍 Running。
+- 未做：`ArenaListenerWatchdog` 由仓库外脚本注册，本片未改（其若仍用 cmd 直启会继续有窗口，需 owner 侧同一套 XML/VBS 重注册）；Windows 上若用 `pythonw.exe` 包装则不在本片范围。
+- 文档：`docs/agent-listener.md` 新增 §19「Windows 静默运行」，§13.4 产物表补 `launch.vbs` / `task.xml`。
+
 ### ✅ 已落地：listener 离线兜底——断连期间 turn 事件先落本地 outbox，重连后幂等补发（item 208，2026-11-25）
 
 - 为什么做（owner 原话）：「能不能在 listener 中做消息队列。如果服务端断了，agent 还有消息没回复上来的，可以先存到队列中，等连上服务器后进行发送。」之前 `TurnWriter._send` 是 `except Exception: # noqa: BLE001 - 事件流写失败不该打断 CLI 执行`，只加一个失败计数——服务端重启/断网那几分钟，agent 已经把活干完（该下的单已经下了），但 `thinking`/`tool_call`/`tool_result`/`delta`/`done`/`error` **全部静默丢失**，平台侧那一轮永远停在「思考中」，日志里只有一条 warning。

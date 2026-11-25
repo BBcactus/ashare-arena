@@ -137,6 +137,16 @@ class InstallSpec:
         return self.install_home / f"run{suffix}"
 
     @property
+    def launcher_script(self) -> Path:
+        """Windows 隐藏启动垫片：wscript 以 0 号窗口样式拉起 `run.cmd`（见 `windowless`）。"""
+        return self.install_home / "launch.vbs"
+
+    @property
+    def task_xml_path(self) -> Path:
+        """`schtasks /Create /XML` 的输入文件；留在安装目录便于事后核对任务定义。"""
+        return self.install_home / "task.xml"
+
+    @property
     def config_path(self) -> Path:
         return self.install_home / "install.json"
 
@@ -563,6 +573,100 @@ def _date_time() -> str:
     return "%DATE% %TIME%"
 
 
+def render_launcher_script(spec: InstallSpec) -> str:
+    """Windows 隐藏启动垫片（VBScript）。
+
+    为什么不能只给计划任务加 `<Hidden>true</Hidden>`：实测（Windows 11 22631）该设置
+    只隐藏任务计划程序界面里的条目，任务拉起的 `cmd.exe /c run.cmd` 照样有可见的
+    控制台窗口（user32 枚举得到 `PseudoConsoleWindow`）。`schtasks` 也没有隐藏窗口的
+    参数，所以让 wscript 以**窗口样式 0**（隐藏）拉起 cmd：
+
+    - `0` = SW_HIDE：cmd 及其子进程（python / claude / codex）共用隐藏控制台，
+      `run.cmd` 里的 `>> listener.log 2>&1` 重定向不受影响；
+    - 第三个参数 `True` = 等子进程结束：任务状态仍是 Running（与原 cmd 常驻一致），
+      `WScript.Quit rc` 把退出码回传给计划任务，安装包依赖的「失败重启」语义不变。
+
+    文件必须写成 UTF-16（带 BOM）：wscript 按 ANSI 读无 BOM 文件，路径里有中文会乱码。
+    """
+    path = str(spec.run_script).replace('"', '""')
+    return (
+        "' 由 ashare-arena listener 安装器生成：隐藏窗口并等待 run.cmd 结束\r\n"
+        'Set sh = CreateObject("WScript.Shell")\r\n'
+        # 取返回值必须写成函数调用式 `sh.Run(...)`；省略括号的语句式 `sh.Run "..."` 只能
+        # 当独立语句用，赋值给 rc 会在字符串处报「语句未结束」（cscript 实测 (5,13)）。
+        f'rc = sh.Run("cmd.exe /c ""{path}""", 0, True)\r\n'
+        "WScript.Quit rc\r\n"
+    )
+
+
+def _xml_escape(value: object) -> str:
+    return (
+        str(value)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def render_task_xml(spec: InstallSpec, *, start_boundary: str = "") -> str:
+    """计划任务 XML（`schtasks /Create /XML` 的输入）。
+
+    与原来那条 `/SC ONLOGON /RL LIMITED` 命令语义逐项对齐（导出 agent-3 的 XML 核对过）：
+    `LogonType=InteractiveToken`（登录才跑）、`LeastPrivilege`（LIMITED）、
+    `MultipleInstancesPolicy=IgnoreNew`（`/F` 重建 + 同名只跑一个）、
+    `DisallowStartIfOnBatteries` / `StopIfGoingOnBatteries` 保持 schtasks 默认值。
+    新增两处：
+
+    - `<Hidden>true</Hidden>`：任务计划程序界面里不显示（不是窗口隐藏的全部手段）；
+    - Action 改为 `wscript.exe //B //Nologo launch.vbs`，由垫片以隐藏窗口拉起
+      `cmd.exe /c run.cmd`——`cmd` 这一层保留不动。
+
+    `<UserId>` 不写：schtasks 会用**当前注册者**的 SID 补全（实测），
+    等价于原来不带 `/RU` 的 `/Create`，不会把任务搬到别的账户下。
+    """
+    boundary = start_boundary or datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    arguments = f'//B //Nologo "{spec.launcher_script}"'
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <RegistrationInfo>\n"
+        f"    <URI>\\{_xml_escape(task_name(spec.agent_id))}</URI>\n"
+        "  </RegistrationInfo>\n"
+        "  <Principals>\n"
+        '    <Principal id="Author">\n'
+        "      <LogonType>InteractiveToken</LogonType>\n"
+        "      <RunLevel>LeastPrivilege</RunLevel>\n"
+        "    </Principal>\n"
+        "  </Principals>\n"
+        "  <Settings>\n"
+        "    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <IdleSettings>\n"
+        "      <Duration>PT10M</Duration>\n"
+        "      <WaitTimeout>PT1H</WaitTimeout>\n"
+        "      <StopOnIdleEnd>true</StopOnIdleEnd>\n"
+        "      <RestartOnIdle>false</RestartOnIdle>\n"
+        "    </IdleSettings>\n"
+        "    <Hidden>true</Hidden>\n"
+        "  </Settings>\n"
+        "  <Triggers>\n"
+        "    <LogonTrigger>\n"
+        f"      <StartBoundary>{_xml_escape(boundary)}</StartBoundary>\n"
+        "      <Enabled>true</Enabled>\n"
+        "    </LogonTrigger>\n"
+        "  </Triggers>\n"
+        '  <Actions Context="Author">\n'
+        "    <Exec>\n"
+        "      <Command>wscript.exe</Command>\n"
+        f"      <Arguments>{_xml_escape(arguments)}</Arguments>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+    )
+
+
 def render_systemd_unit(spec: InstallSpec) -> str:
     lines = [
         "[Unit]",
@@ -670,26 +774,19 @@ def _run(
 def _register(spec: InstallSpec) -> tuple[bool, str]:
     task = task_name(spec.agent_id)
     if spec.os_name == "nt":
+        # 走 XML 而不是 /TR：schtasks 命令行没有「隐藏窗口」参数，只能写进 XML。
+        # 两个文件都留着（安装目录里可直接核对），卸载时随脚本一起清掉。
+        spec.install_home.mkdir(parents=True, exist_ok=True)
+        # 垫片必须 UTF-16（wscript 不认无 BOM 的 UTF-8），任务 XML 同样
+        spec.launcher_script.write_text(render_launcher_script(spec), encoding="utf-16")
+        spec.task_xml_path.write_text(render_task_xml(spec), encoding="utf-16")
         result = _run(
             spec,
-            [
-                "schtasks",
-                "/Create",
-                "/TN",
-                task,
-                "/TR",
-                # .cmd 不是可执行文件，必须经 cmd.exe 转一手，否则任务一起即失败
-                f'cmd.exe /c "{spec.run_script}"',
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "LIMITED",
-                "/F",
-            ],
+            ["schtasks", "/Create", "/TN", task, "/XML", str(spec.task_xml_path), "/F"],
         )
         if result.returncode != 0:
             return False, (result.stderr or result.stdout or "").strip()[:300]
-        return True, "已注册登录计划任务"
+        return True, "已注册登录计划任务（隐藏窗口）"
 
     spec.unit_path.parent.mkdir(parents=True, exist_ok=True)
     spec.unit_path.write_text(render_systemd_unit(spec), encoding="utf-8")
@@ -719,17 +816,28 @@ def _pids(text: str | None) -> list[int]:
 
 
 def _find_listener_processes(spec: InstallSpec) -> list[int]:
-    """按 workdir 找 listener 进程（`-m app.agent.listener ... --workdir <workdir>`）。
+    """找这个 agent 的 listener 进程：python 本体 + 它的 cmd / wscript 外壳。
 
-    用 `--workdir` 匹配是因为安装器总会带上 `--agent-id`，workdir 里带 agent id，
-    天然不会误伤同一台机器上别的 agent。
+    python 用 workdir 匹配（安装器总会带 `--agent-id`，workdir 里带 agent id），
+    cmd / wscript 按安装目录里的 `run.cmd` / `launch.vbs` 路径匹配，互不误伤。
+
+    **为什么要连带外壳**：任务 Action 是 `wscript.exe launch.vbs`，而 `schtasks /End`
+    只结束任务直接启动的那个进程——wscript 没了，它拉起的 `cmd.exe`（run.cmd 的守护
+    循环，item 204）和里面的 python 会活下来；只杀 python 的话循环 5 秒后又把它拉起来，
+    卸载/回滚后 listener 还在跑。**杀外壳要带 `/T`**（树杀），见 `_terminate`。
     """
     needle = str(spec.resolved_workdir)
+    run_script = str(spec.run_script)
+    launcher = str(spec.launcher_script)
     if spec.os_name == "nt":
         script = (
-            "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
-            f"Where-Object {{ $_.CommandLine -like '*app.agent.listener*' -and $_.CommandLine -like '*{needle}*' }} | "
-            "ForEach-Object { $_.ProcessId }"
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { "
+            f"($_.Name -eq 'python.exe' -and $_.CommandLine -like '*app.agent.listener*' "
+            f"-and $_.CommandLine -like '*{needle}*') -or "
+            f"($_.Name -eq 'cmd.exe' -and $_.CommandLine -like '*{run_script}*') -or "
+            f"($_.Name -eq 'wscript.exe' -and $_.CommandLine -like '*{launcher}*') "
+            "} | ForEach-Object { $_.ProcessId }"
         )
         query = _run(
             spec, ["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout=20.0
@@ -1259,7 +1367,8 @@ def _restrict_windows_key_file(spec: InstallSpec) -> None:
 
 
 def _cleanup_files(spec: InstallSpec, *, remove_key: bool = False) -> None:
-    for path in (spec.run_script, spec.config_path):
+    scripts = (spec.run_script, spec.launcher_script, spec.task_xml_path, spec.config_path)
+    for path in scripts:
         if path.exists():
             path.unlink()
     # codex 片段是给人抄的，不是运行时依赖：文件在，链接就还在；卸载时留着不添乱

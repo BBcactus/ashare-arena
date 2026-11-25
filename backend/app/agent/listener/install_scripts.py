@@ -110,6 +110,7 @@ $PkgRoot     = Join-Path $Root "pkg"
 $Venv        = Join-Path $Root "venv"
 $VenvPy      = Join-Path $Venv "Scripts\python.exe"
 $RunScript   = Join-Path $Root "run.cmd"
+$Launcher    = Join-Path $Root "launch.vbs"
 $LogFile     = Join-Path $Root "listener.log"
 $InstallFile = Join-Path $Root "install.json"
 $TaskName    = "ArenaAgentListener-$AgentId"
@@ -260,6 +261,21 @@ function Write-RunScript {
     Set-Content -Path $RunScript -Value $body -Encoding ascii
 }
 
+function Write-LauncherScript {
+    # 计划任务的 -Hidden 只隐藏任务计划程序里的条目，任务拉起的 cmd.exe 仍有可见窗口
+    # （Windows 11 实测：user32 枚举得到 PseudoConsoleWindow）。所以用 wscript 以窗口
+    # 样式 0（隐藏）拉起 run.cmd；第三个参数 True = 等它结束并回传退出码，
+    # RestartCount 依赖的「任务失败」语义不变。
+    # 必须写成 UTF-16（-Encoding Unicode）：wscript 不认无 BOM 的 UTF-8，中文路径会乱码。
+    $vbs = @"
+' 由 ashare-arena listener 安装器生成：隐藏窗口并等待 run.cmd 结束
+Set sh = CreateObject("WScript.Shell")
+rc = sh.Run("cmd.exe /c ""$RunScript""", 0, True)
+WScript.Quit rc
+"@
+    Set-Content -Path $Launcher -Value $vbs -Encoding Unicode
+}
+
 function Wait-Online([int]$Seconds = 60, [string]$Expect = "") {
     # 必须同时满足版本：上一个实例的在线状态有 90 秒 TTL，只看 online 会把旧实例当成新的连上了。
     # 也校验 agent_id：两个 agent 同时装时，别把另一个实例的心跳当成自己的。
@@ -309,13 +325,16 @@ function Invoke-Install([bool]$IsUpdate) {
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
     Write-KeyFile
     Write-RunScript
-    $action  = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$RunScript`""
+    Write-LauncherScript
+    # cmd.exe /c run.cmd 这一层保留，只是改由 wscript 以隐藏窗口拉起
+    $action  = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "//B //Nologo `"$Launcher`""
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     # 自更新后 listener 以 75 退出，靠这里的重启策略把新版本拉起来；时限设为 0（不限）
     # 否则默认 72 小时会把常驻进程砍掉。
+    # -Hidden：任务计划程序界面里不显示（隐藏控制台窗口还得靠上面的 wscript 垫片）。
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries -RestartCount 3 `
-        -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+        -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -Hidden
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
         -Settings $settings -RunLevel Limited -Force -ErrorAction Stop | Out-Null
     Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop

@@ -20,6 +20,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from app.agent.listener.windowless import no_window_kwargs
+
 #: `auto` = 探测得到就 ACP、探测不到/起不来就降级 cli（默认）；`cli` / `acp` 是强制
 TRANSPORT_AUTO = "auto"
 TRANSPORT_CLI = "cli"
@@ -170,6 +172,7 @@ def _probe_version(path: str, timeout: float) -> str:
             capture_output=True,
             timeout=timeout,
             check=False,
+            **no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return ""
