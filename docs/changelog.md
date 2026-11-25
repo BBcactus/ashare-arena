@@ -12,6 +12,16 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 修复：卖单永远不成交（`Order.frozen_qty` 不存在，撮合整条卖单支路从未跑通，item 207，2026-11-25）
+
+- 症状：owner 报 agent 09:47 挂 000678 卖 3000@18.50，同时刻市价 18.67，一直「未成交」。更早的 614@18.68、615@18.60 同样未成交（agent 自己撤了）。
+- 根因（一行）：`backend/app/trading/application/matching.py` `_apply` 的卖单分支写的是 `position.sellable_qty + fresh.frozen_qty`，而 `Order` 上没有 `frozen_qty`（只有买侧的 `frozen_total` / `frozen_remaining()`，卖单不冻资金；`frozen_qty` 是 `Position` 的字段）→ 每轮 `AttributeError`。买入分支用的是 `fresh.frozen_remaining()`，所以只有卖单炸。该行自切片B（commit 7f74601）首版起就存在，`oms_trade` 历史里一条 sell 都没有，与「全库从未成交过卖单」的证据吻合。
+- 为什么没被发现：`_run_once` 的 `except Exception: logger.exception(...)` 把异常吞成 `summary.skip("000678:error")`，`task_run.result` 只留 `skipped: {"000678:error": 1}`，真 traceback 只在后端 stdout（`start-dev.ps1` 独立窗口、无日志文件）；纯函数 `plan_fills` 用真实盘口跑是正常的，所以只看判据看不出问题。
+- 修法：`qty_for_order = min(fresh.remaining_qty, position.frozen_qty, position.qty_available)`。卖单只能吃自己冻的量，而本单自己冻的恒等于 `remaining_qty`（`_settle` 同一事务递减 `frozen_qty`、累加 `filled_qty`），取三者最小 = 不吃别的委托冻的量、不超可卖量；冻结数据缺失时宁可少卖也不超卖。
+- 顺手止血（同文件）：兜底 `except Exception` 现在把异常类型写进本轮 summary（`000678:error:AttributeError`），`/admin/tasks` 和 `task_run.result` 里能直接看出是哪类异常，不再只剩一个 `error`。前端 `skipped` 是 `Record<string, number>`，无解析依赖，不影响页面。
+- 验证：真库只读复现（`MarketDataContainer` + 真实腾讯五档，repo 的 `commit` 覆写成 `rollback`，不写任何数据）——修前 `AttributeError: 'Order' object has no attribute 'frozen_qty'`；修后同一笔 616 用实时盘口产出成交计划并走完 `_settle`（`filled_orders=1`，两档 18.58×2900 + 18.57×100 各一笔）。`pytest -q` **2852 passed, 2 skipped**；新增 `backend/tests/test_trading_order_flow.py` 三条：卖单买盘高于限价必须成交（旧代码必红）、只冻 2000 时最多成交 2000 不超卖、兜底异常类型进 summary；`ruff check app tests` 全绿。
+- 未做：盘口缺失/过期时订单静默挂着这件事本身没有改成「给用户提示」——现在仍只在 `task_run.result` 里留 `book.missing` / `book.stale`，`docs/roadmap.md` 记缺口，收盘后另开一片。
+
 ### ✅ 已落地：chat 原生指令 `/new`、`/resume` + 会话历史 + 复用开关（item 202，2026-11-25）
 
 - 为什么做：item 201 让 ACP 能跨轮续用，但用户没有「换一个话题」「回到上周那次讨论」的入口——只能等记录因异常失效，或者干脆改工作目录。斜杠命令也不能直接透传给 CLI：claude 与 codex 的命令集不同，同一条输入在两端行为不一致（codex 的 `/new` 是清屏）。所以指令由**服务端解析成会话记录操作**，listener 侧仍是 ACP 协议调用，两个 CLI 行为一致。

@@ -1,6 +1,7 @@
 """下单/撤单/T+1 的应用层单测：冻结不变量 + 拒单码 + 幂等。"""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -11,7 +12,7 @@ from app.core.config import Settings
 from app.shared.kernel.errors import Conflict, Forbidden, Frozen, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ, combine_cn
 from app.shared.kernel.trading_rules import Side, calc_fee
-from app.trading.application.matching import roll_t1
+from app.trading.application.matching import OrderMatcher, roll_t1
 from app.trading.application.orders import (
     PlaceOrderCommand,
     can_access_account,
@@ -35,6 +36,7 @@ from app.trading.domain.models import (
     AccountBinding,
     BookLevel,
     BookView,
+    MatchSummary,
     Order,
     OrderStatus,
     Position,
@@ -1259,3 +1261,126 @@ async def test_place_order_rejected_when_limits_known_and_price_out_of_range():
         )
     assert exc.value.code == "risk.price_out_of_cage"
     assert repo.orders == {}
+
+
+# --------------------------------------------------------------------------- 撮合卖单路径
+# item 207：卖单分支 `fresh.frozen_qty` 抛 AttributeError，被 _run_once 的兜底吞成
+# `000678:error`，导致撮合引擎从未成交过任何卖单。下面三条把这条支路钉住。
+
+
+def _matcher(repo: FakeRepo, market: FakeMarket) -> OrderMatcher:
+    @asynccontextmanager
+    async def scope():
+        yield repo
+
+    return OrderMatcher(
+        repo_scope=scope,
+        market=market,
+        settings=Settings(dev_principal_id=1, matcher_force_session=True),
+    )
+
+
+async def _sell_setup(
+    *, qty_total: int = 3000, qty_available: int = 3000, frozen_qty: int = 3000
+) -> tuple[FakeRepo, int, Order]:
+    """账户 1 持 000678 那类历史持仓：已挂一张卖单把 `frozen_qty` 冻住。"""
+    repo = FakeRepo()
+    account = repo.add_account(
+        Account(
+            id=None,
+            principal_id=1,
+            initial_capital=Decimal("100000.00"),
+            cash=Decimal("0.00"),
+            withdrawable_cash=Decimal("0.00"),
+        )
+    )
+    assert account.id is not None
+    repo.positions[(account.id, "600000")] = Position(
+        account_id=account.id,
+        code="600000",
+        qty_total=qty_total,
+        qty_available=qty_available,
+        frozen_qty=frozen_qty,
+        cost_price=Decimal("9.0000"),
+        last_price=Decimal("9.9000"),
+    )
+    order = Order(
+        account_id=account.id,
+        code="600000",
+        side=Side.SELL,
+        price=Decimal("9.50"),
+        qty=qty_total,
+        submitted_at=NOW,
+    )
+    await repo.add_order(order)
+    assert order.id is not None
+    return repo, account.id, order
+
+
+def _sell_book(*bids: tuple[str, int]) -> BookView:
+    return BookView(
+        code="600000",
+        bids=tuple(BookLevel(price=Decimal(p), qty=q) for p, q in bids),
+        asks=(),
+        ts=NOW,
+        ingested_at=NOW,
+        trade_date=TODAY,
+        source="test",
+    )
+
+
+@pytest.mark.asyncio
+async def test_sell_limit_below_market_fills():
+    """卖单限价低于买盘 → 必须成交（回归 AttributeError: frozen_qty）。"""
+    repo, account_id, order = await _sell_setup()
+    book = _sell_book(("9.99", 2000), ("9.98", 1000))
+    matcher = _matcher(repo, FakeMarket(_quote(), book))
+    summary = MatchSummary()
+
+    await matcher._apply(order=order, quote=_quote(), book=book, now=NOW, summary=summary)
+
+    filled = repo.orders[order.id]
+    assert filled.status is OrderStatus.FILLED
+    assert filled.filled_qty == 3000
+    assert summary.filled_orders == 1
+    assert summary.filled_trades == 2
+    assert summary.skipped == {}
+    position = repo.positions[(account_id, "600000")]
+    assert (position.qty_total, position.qty_available, position.frozen_qty) == (0, 0, 0)
+    # 卖出成交款进账：两档成交额 29960 − 费用
+    assert repo.accounts[account_id].cash > Decimal("29000.00")
+
+
+@pytest.mark.asyncio
+async def test_sell_never_oversells_when_only_part_frozen():
+    """冻结只覆盖 2000 股时，本单最多卖 2000（min 上限生效，不吃别人的量）。"""
+    repo, account_id, order = await _sell_setup(frozen_qty=2000)  # sellable = 1000
+    book = _sell_book(("9.99", 9000))
+    matcher = _matcher(repo, FakeMarket(_quote(), book))
+    summary = MatchSummary()
+
+    await matcher._apply(order=order, quote=_quote(), book=book, now=NOW, summary=summary)
+
+    filled = repo.orders[order.id]
+    assert filled.filled_qty == 2000
+    assert filled.status is OrderStatus.PARTIAL
+    position = repo.positions[(account_id, "600000")]
+    assert (position.qty_total, position.frozen_qty) == (1000, 0)
+
+
+@pytest.mark.asyncio
+async def test_matcher_error_keeps_exception_type_in_summary():
+    """撮合兜底不再只留一个 `error`：异常类型要进本轮 summary（页面/库里能查）。"""
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    repo, _account_id, _order = await _sell_setup()
+    repo.get_position = boom  # type: ignore[method-assign]
+    matcher = _matcher(repo, FakeMarket(_quote(), _book()))
+
+    summary = await matcher._run_once(now=NOW)
+
+    assert summary.scanned == 1
+    assert summary.skipped == {"600000:error:RuntimeError": 1}
+    assert summary.filled_orders == 0

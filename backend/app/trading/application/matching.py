@@ -302,9 +302,12 @@ class OrderMatcher:
                 )
             except DomainError as exc:
                 summary.skip(f"{order.code}:{exc.code}")
-            except Exception:
+            except Exception as exc:
+                # 兜底不能让原因消失：task_run 里只剩下一个 "error" 时，
+                # 无从判断是撮合判据、数据还是账务写库炸了（item 207 就是这样
+                # 静默了半小时）。把异常类型带进本轮 summary，页面/库里都能查。
                 logger.exception("match order %s failed", order.id)
-                summary.skip(f"{order.code}:error")
+                summary.skip(f"{order.code}:error:{type(exc).__name__}")
         if summary.filled_trades:
             logger.info(
                 "matcher: scanned=%d orders=%d trades=%d",
@@ -386,7 +389,14 @@ class OrderMatcher:
             else:
                 assert position is not None
                 cash_for_order = None
-                qty_for_order = position.sellable_qty + fresh.frozen_qty
+                # 卖单：本单可交付 = 本单自己冻住的那部分（`Order` 上没有这个字段，
+                # 卖单不冻资金，冻结只记在 `position.frozen_qty` 里；`_settle` 每笔成交
+                # 同一事务里递减 frozen_qty 与累加 filled_qty，所以本单自己冻的恒等于
+                # `remaining_qty`）。取三者最小：不超过本单剩余、不吃别的委托冻的量、
+                # 不超过可卖量——冻结丢了的时候宁可少卖也不超卖（item 207）。
+                qty_for_order = min(
+                    fresh.remaining_qty, position.frozen_qty, position.qty_available
+                )
 
             plan = plan_fills(
                 side=fresh.side,
