@@ -36,7 +36,13 @@ export interface ChatTurnDerivation<T extends TurnLike> {
 export function deriveChatTurns<T extends TurnLike>(
   turns: AgentScopedTurn<T>[],
   items: Pick<ChatMessage, "role" | "batch_id" | "client_message_id">[],
-  agentId: number | null
+  agentId: number | null,
+  /**
+   * 服务端事实：该 agent 当前正在跑的一轮的 batch（`GET /chat/active-turn`）。
+   * 规则唤醒没有用户消息，`items` 里派生不出 batch——这一轮的思考 / 工具调用
+   * 要靠它订阅。跑完服务端回 null，历史轮次不重放。
+   */
+  activeTurnBatchId: string | null = null
 ): ChatTurnDerivation<T> {
   // 只认当前 agent 的回合：别的 agent 的回合既不渲染也不订阅
   const scoped = turns
@@ -62,8 +68,11 @@ export function deriveChatTurns<T extends TurnLike>(
         (item) => item.role === "agent" && item.batch_id === lastUser.batch_id
       )
     : true;
-  const activeBatchId =
+  const userBatchId =
     lastSent?.batchId ?? (!lastUserAnswered ? lastUser?.batch_id : null) ?? null;
+  // 用户轮优先（刚发的那轮 / 还没回复的那轮）；都没有时才信服务端的「正在跑」。
+  // 规则唤醒就是这种情况：没有 user 消息，但平台 run 还在跑，事件流照订。
+  const activeBatchId = userBatchId ?? activeTurnBatchId ?? null;
 
   return { pending, activeBatchId };
 }

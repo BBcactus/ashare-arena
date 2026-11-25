@@ -26,6 +26,7 @@ from app.agent.application.activity import GetActivity
 from app.agent.application.attachments import AttachmentStore, chat_scope
 from app.agent.application.chat import (
     AppendAgentReply,
+    GetActiveTurn,
     ListMessages,
     ListPendingDirectives,
     RecallDirectMessage,
@@ -630,6 +631,20 @@ async def list_chat_messages(
             agent_id=identity.agent.id, after_id=after_id, limit=limit
         )
     return ok(fact={"items": items, "count": len(items)}, evidence="chat_message 表（append-only）")
+
+
+@router.get("/chat/active-turn")
+async def get_active_turn(identity: AgentIdentityDep):
+    """当前正在跑的一轮（agent 通道，前端据此决定要不要订阅 turn 事件流）。
+
+    规则唤醒没有用户消息，`/chat/messages` 里派生不出 batch；这里给平台侧的
+    `run_record.state=running` 事实。跑完回 `batch_id=null`——已结束的轮次不重放。
+    """
+    async with session_scope() as session:
+        fact = await GetActiveTurn(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id
+        )
+    return ok(fact=fact, evidence="run_record（state=running）+ 唤醒事件载荷的 batch_id")
 
 
 @router.get("/chat/pending")

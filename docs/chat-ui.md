@@ -453,7 +453,8 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 | 长列表 | `> 200` 条引入 `@tanstack/react-virtual`（P3） |
 | 发送 | 乐观插入 `pending-{clientMessageId}`，失败保留气泡 + 重试（已有） |
 | 切会话隔离 | 乐观回合带**发起时的 agentId**（`OptimisticTurn.agentId`），派生 `pending` / `activeBatchId` 只认当前 agent（`lib/chat-turns.ts` 的 `deriveChatTurns`）；`ChatPage` 给 `DmView` 也带 `key={dm-${agentId}}`（与 `RoomView` 一致）。两重保险：状态随 `agentId` 清空 + 派生再过滤。2026-11-24 之前没有这两层，切到另一个 agent 会把上一轮的乐观气泡重复渲染、拿上一个 agent 的 batch 配当前身份订阅事件流（「思考中」常驻），点中断还会把别人的 batch 取消掉（后端现在以 409 `turn.batch_mismatch` 兜底） |
-| 流式 | 单聊走 turn 事件流（`GET /agent/turns/{batch}/events`）；群聊里每个被 @ 的 agent 各一轮，回灌后按普通消息渲染 |
+| 流式 | 单聊走 turn 事件流（`GET /turns/{batch}/events`）；群聊里每个被 @ 的 agent 各一轮，回灌后按普通消息渲染 |
+| 自动唤醒轮 | 平台规则唤醒（origin=rule）没有用户消息，`deriveChatTurns` 派生不出 batch → 用 `GET /chat/active-turn` 的 `batch_id`（`run_record.state=running` 的只读投影）补上，思考 / 工具调用与用户轮次走**同一条** `AgentChat` + `message-block` 渲染路径，不另做一套。跑完服务端回 null、事件流终态再主动 invalidate 一次，前端立刻退订：历史轮次不重放，进页面也不会重拉旧流（item 219） |
 | 请求合并 | 同一房间同时只有一个消息请求（`enabled` + 轮询天然串行） |
 
 ## 8. 分阶段与验收

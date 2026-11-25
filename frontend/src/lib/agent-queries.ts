@@ -16,6 +16,7 @@ import type {
   AcpSessionListResult,
   ActivityCategory,
   ActivityFact,
+  ActiveTurnResult,
   AgentMe,
   ChatCommandResult,
   ChatMessagesResult,
@@ -72,6 +73,22 @@ export function useChatMessages(limit = 100, agentId: number | null) {
     queryKey: ["agent", "messages", agentId, limit],
     queryFn: () =>
       apiGet<ChatMessagesResult>("/chat/messages", { limit }, { agentId }),
+    enabled: agentId != null,
+    refetchInterval: 3000,
+  });
+}
+
+/**
+ * 当前正在跑的一轮（服务端事实，不是按消息时间猜的）。
+ *
+ * 平台规则唤醒没有用户消息，`/chat/messages` 派生不出 batch；这个接口给
+ * `run_record.state=running` 对应的 turn batch。轮次结束服务端立刻回 `batch_id=null`，
+ * 前端据此退订——已结束的历史轮次不会重放事件流。
+ */
+export function useActiveTurn(agentId: number | null) {
+  return useQuery({
+    queryKey: ["agent", "active-turn", agentId],
+    queryFn: () => apiGet<ActiveTurnResult>("/chat/active-turn", undefined, { agentId }),
     enabled: agentId != null,
     refetchInterval: 3000,
   });
@@ -138,6 +155,7 @@ export function newClientMessageId(): string {
 export function useAgentChat(limit = 200, agentId: number | null) {
   const qc = useQueryClient();
   const messages = useChatMessages(limit, agentId);
+  const activeTurn = useActiveTurn(agentId);
   const [turns, setTurns] = useState<OptimisticTurn[]>([]);
 
   // agent 变了就清空：上一个 agent 的乐观回合不属于这个会话
@@ -234,11 +252,13 @@ export function useAgentChat(limit = 200, agentId: number | null) {
   };
 
   const items = messages.data?.fact?.items ?? [];
-  // 只派生当前 agent 的回合：别的 agent 的 pending / batch 既不渲染也不订阅
+  // 只派生当前 agent 的回合：别的 agent 的 pending / batch 既不渲染也不订阅。
+  // 第四个参数是服务端「这一轮还在跑」的事实：规则唤醒没有 user 消息，只能靠它订阅。
   const { pending, activeBatchId } = deriveChatTurns(
     turns.map((turn) => ({ agentId: turn.agentId, turn })),
     items,
-    agentId
+    agentId,
+    activeTurn.data?.fact?.batch_id ?? null
   );
 
   return {
@@ -280,6 +300,8 @@ export function useTurnStream(
         setState((prev) => applyTurnEvent(prev, event, Date.now()));
         if (event.kind === "done" || event.kind === "error") {
           void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+          // 终态到了就把「正在跑」也刷新掉：规则唤醒结束后立刻退订，不等下一次轮询
+          void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
         }
       },
     }).catch((error: unknown) => {
@@ -310,6 +332,7 @@ export function useCancelTurn(agentId: number | null) {
     onSuccess: () => {
       // 事件流会把 cancel 推回来；顺手刷新一轮确保状态同步
       void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
     },
   });
 }

@@ -45,6 +45,7 @@ from app.shared.events.domain.budget import (
 from app.shared.events.domain.models import NewEvent, WakeOutcome
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
+from app.shared.events.domain.turn_batch import turn_batch_for_wake
 from app.shared.events.domain.usage import TokenUsage
 from app.shared.events.infrastructure.directory import SqlAccountAudience
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -509,6 +510,11 @@ async def claim_wakes(
     items: list[dict[str, Any]] = []
     for wake, run in claimed:
         event = events.get(wake.event_id)
+        payload = event.payload if event is not None else {}
+        # 这一轮的 turn batch（顶层字段，与载荷分开）：人工指令自带 `turn-{cmid}`；
+        # 规则唤醒没有用户消息，按 run 主键派生（见 `turn_batch.py`）。
+        # 只走回执，不进 `event_payload`——载荷会原样进 prompt，多一个字段就改了提示词。
+        batch_id = turn_batch_for_wake(run.id, payload)
         # 这一轮的执行档位（角色 run_profile 下发，item 111 / S3）：一次认领只查一次角色
         items.append(
             {
@@ -519,10 +525,11 @@ async def claim_wakes(
                 "priority": wake.priority,
                 "session_id": run.session_id,
                 "run_id": run.id,
+                "batch_id": batch_id,
                 "origin": run.origin,
                 "access": run.access,
                 "event_type": event.type if event is not None else "",
-                "event_payload": event.payload if event is not None else {},
+                "event_payload": payload,
                 # 单 run 上限由平台给（listener 只是执行端，落库配置变了不用重装它）：
                 # 从这一轮开始计，超过 listener 就掐断进程树
                 "token_budget": limits.max_run_tokens,

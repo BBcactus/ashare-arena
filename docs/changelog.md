@@ -12,6 +12,20 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：自动唤醒轮次也能看到思考 / 工具调用流（item 219，2026-11-25）
+
+- 为什么做：规则唤醒（`origin=rule`，没有用户消息）在 /chat 里只看到最后那条消息，看不到该轮的工具调用与（若数据源提供）思考。
+- 根因（比「前端没订阅」更深一层）：平台**根本没给规则唤醒分配 batch_id**。`shared/events` 全域只把 batch 写进 `human.directive` 的载荷（`turn-{client_message_id}`），规则唤醒的 `event_payload` 里没有；listener `daemon.py` 只在 `batch_id` 非空时建 `TurnWriter`，其余回调一律 `if writer is not None` 才发事件 → 思考 / `tool_call` / `tool_result` / 正文 delta 全被丢弃，直接走老链路写一条最终消息。所以单改前端派生不可能看到流。
+- 做法（服务端）：`POST /wakes/claim` 回执新增**顶层** `batch_id`——载荷里已有（人工指令）就沿用，否则 `turn-run-{run_id}`（新增 `app/shared/events/domain/turn_batch.py`：`wake_turn_batch` / `turn_batch_for_wake`）。**不写进 `event_payload`**：payload 会原样进 prompt 的「事件内容」，塞进去会污染 prompt。listener 侧 `turn_batch_of(item)` 保持载荷优先、顶层兜底，人工指令语义不变。幂等靠 `run.id` 唯一（重投同一 run 复用同一 batch）+ 事件 `source_event_id` 唯一索引 `uq_conversation_event_source`。
+- 做法（「还在跑」的服务端依据）：新增 `GET /api/v1/chat/active-turn`（agent 凭证，只读自己的）：`{batch_id, session_id, origin, started_at}` ← `run_record.state=running` 的最新一条 + 唤醒载荷，`batch_id` 与 claim 同源。没有在跑的轮次回 `batch_id=null`。`RunState` 只有 `running/ok/failed/timeout`，没有 queued，所以不存在「排队中也算在跑」的歧义。
+- 做法（前端）：`deriveChatTurns(turns, items, agentId, activeTurnBatchId)` 新增第 4 参；用户轮 batch 优先，没有用户轮时用 active-turn 的 batch。`useActiveTurn` 3s 轮询、事件流 `done/error` 与 `cancel` 成功时主动 invalidate，跑完立刻退订 → 历史轮次不重放、进页面不重拉旧流。渲染仍走 `AgentChat` + `message-block` 的同一条路径，没有为 rule 轮次另做一套。
+- codex 的思考是数据源缺，不是前端缺：真库 `agent_conversation_events` 里 agent 3（claude ACP）每个 batch 都有 `thinking`（turn-cb7b211f：thinking×16 / text×19 / tool_call×9 / tool_result×9），agent 4（codex ACP）三个 batch（turn-f3e4f739 / turn-fd09d8b6 / turn-fe99e571）**都没有 thinking**；`acp/transport.py` 的 `map_update` 对 `agent_thought_chunk` 有明确映射（claude 能出即证明映射可用），而 `@agentclientprotocol/codex-acp@2.11.0` 的 dist 里 `agent_thought_chunk` 只出现在 schema / guard / 排除列表，没有发出的路径。**不做前端假思考气泡**，记为已知缺口（数据源）。
+- prompt 不变：`app/agent/listener/prompt.py` 中 `batch_id` 命中 0 处，`WakeContext` 逐字段取名、不整包透传回执；两轮规则唤醒的 `~/.arena-runs/agent-4/agent-4/runs/wake-1554|1555/prompt.md` 差集只有 `触发事件 / 会话号 / 事件内容` 三项，`batch_id` 命中 0 行；同一 item 加上 `batch_id` 顶层字段后 `build_prompt` 输出逐字节相同（1410B，`prompt identical: True`）。
+- 验证：后端 `pytest -q` → **2967 passed, 1 skipped**（新增 `tests/test_active_turn.py` 5 条：`turn-run-{id}` 生成、载荷优先、`batch_id` 缺失、`GetActiveTurn` running / None）；`ruff check app tests` → All checks passed；`scripts/check_docs.py` → 0 error 0 warning。前端 `tsc -b` 干净、`npm run lint` 0 违规、`npm test -- --run` **130 passed / 0 failed**（`chat-turns.test.ts` 新增 4 条）、`npm run build` 成功。
+- 文档：`docs/api-reference.md` 补 `GET /chat/active-turn` 与 `/wakes/claim` 的 `batch_id`；`docs/chat-ui.md` §7 加「自动唤醒轮」一行。
+- 未做：codex 侧的 reasoning 要等 adapter 发 `agent_thought_chunk`（`item/reasoning/*Delta` 已有，但 2.11 未映射成 ACP 更新）；规则唤醒的「noop 轮要不要发 chat 消息」另议（本片不碰）。
+
+
 ### ✅ 已落地：ACP 会话动态轮换——按累计吞吐自动换新 + agent 主动请求，轮次边界执行并带交接摘要（item 203，2026-11-25）
 
 - 为什么做：item 200 已经把「累计吞吐（含缓存输入）」和 `ra`/`rr` 两个轮换标记写进会话记录，但没有任何地方读它们——一个 agent 的 ACP 会话可以无限续用，`session/load` 越拖越慢、上下文越滚越长，而 agent 自己也没法说「这轮之后换个新会话」。本片把判据、执行、交接摘要和 agent 入口补齐。
@@ -24,7 +38,6 @@ code_anchor: []
 - 两处注册表补齐（任务目录外，属契约同步）：`backend/app/agent/domain/tool_capabilities.py` 把 `session_rotate` 归 `strategy.write` 并加入 `ALWAYS_VISIBLE_TOOLS`（会话生命线，任何角色都该能轮换自己的上下文）；`backend/app/shared/audit/actions.py` 加 `chat.session_rotate` 中文标签。不同步这两处 `test_role_gate` / `test_labels_inventory` 会红。
 - 验证（本 worktree 原文）：`pytest -q` → `2994 passed, 2 skipped, 15 warnings in 64.63s`（2 条 skip 与本片无关：停牌样本、Windows ACL 的 POSIX mode）；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → `[OK] 原有段落一字不差，顺序变化干净`；`alembic heads` → `20261233_runfail01 (head)` 单头（**本片无迁移**，`ra`/`rr` 复用既有 `cli_sessions` 字段位置）。新增 `backend/tests/test_acp_session_rotation.py` 30 条：阈值/环境变量/格式化/脏记录等纯函数八类、交接摘要（角色过滤/last K/500 字截断/无消息）、daemon 四类（agent 请求→归档+清键+progress+摘要+新记录从零；阈值命中；阈值 0 继续复用；脏记录不轮换）、服务端（applied 与四种 applied=false、`current` 快照、`:history` 不嵌套）。改了 3 处既有测试：`test_acp_session_reuse.py` 的复用用例不再种 `ra`/`rr`（那两条断言是 item 203 之前的占位语义，现由轮换用例覆盖）、`test_listener.py` 的 `FakeTurnClient` 补 `chat_messages`、`test_mcp_tools_inventory.py` 总数 85→86 并登记新工具的 REST 端点。
 - 未做 / 风险：①**阈值只有 env 单源**（`ARENA_ACP_ROTATE_TOKENS` 只能在本机 listener 上配），服务端没有独立配置项——owner 没要求管理员页可调，且加配置要动 `app/core/config.py`（任务范围外），先留 env；②可观测只到 `acp-reuse.current`，前端未展示（本片不做前端）；③轮换后第一轮的交接摘要会占用新会话上下文（约 8 条对话，单条 ≤500 字），如果 owner 觉得重就把 `ARENA_ACP_HANDOFF_TURNS` 调小；④`session_rotate` 在非 ACP 传输上返回 `applied=false` 而不是隐藏工具（能力过滤按角色，不按传输），描述里已写明。
-
 
 
 ### ✅ 已落地：listener 在 Windows 上静默运行（隐藏计划任务 + 无控制台子进程，2026-11-25）

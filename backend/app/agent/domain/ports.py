@@ -9,6 +9,7 @@ from app.agent.domain.calendar import CalendarEntry, DayStats, EquityPoint
 from app.agent.domain.models import (
     DIGEST_WINDOW_SECONDS,
     REPLY_MODE_MENTION,
+    ActiveTurn,
     AgendaItem,
     AgendaKind,
     AgendaStatus,
@@ -196,6 +197,14 @@ class AgentRepositoryPort(Protocol):
         listener 唤醒时用它把「owner 离线期间连发的多条」合并成一轮 prompt
         （`docs/agent-bridge.md` §4 离线队列）；`after_id` 只取触发这次唤醒的那条
         消息及其之后的，已经合并过一轮的旧消息（id 更小）不会再被重复发送。
+        """
+        ...
+
+    async def latest_running_turn(self, agent_id: int) -> ActiveTurn | None:
+        """该 agent 当前正在跑的一轮（`run_record.state=running` 里最近的一条）。
+
+        只读投影：`run.id` 用来派生规则唤醒的 batch（`turn-run-{run_id}`），
+        唤醒事件载荷里的 `batch_id`（人工指令）优先。没有在跑的轮次就返回 `None`。
         """
         ...
 
