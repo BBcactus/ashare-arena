@@ -12,6 +12,21 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：ACP 会话动态轮换——按累计吞吐自动换新 + agent 主动请求，轮次边界执行并带交接摘要（item 203，2026-11-25）
+
+- 为什么做：item 200 已经把「累计吞吐（含缓存输入）」和 `ra`/`rr` 两个轮换标记写进会话记录，但没有任何地方读它们——一个 agent 的 ACP 会话可以无限续用，`session/load` 越拖越慢、上下文越滚越长，而 agent 自己也没法说「这轮之后换个新会话」。本片把判据、执行、交接摘要和 agent 入口补齐。
+- 判据（owner 定死，未改）：`c`（`total_tokens`，`input + cache_read + output` 逐轮累加）`>= ARENA_ACP_ROTATE_TOKENS`，默认 **200,000,000**，`0`＝关闭自动轮换。**这是保险丝不是日常策略**——30~100M 都算小对话，不按 context 窗口做文章。优先级：**agent 主动请求（`ra > 0`）> 阈值**。纯函数 `rotate_verdict(record, *, threshold, now)`（`backend/app/agent/listener/acp/session_reuse.py`）返回空串＝继续复用，否则返回给人看的原因（`agent 请求：<rr>` / `累计 2.1e8 ≥ 阈值 2.0e8`）；**脏记录不轮换**（`now` 非有限/≤0、`t`/`ra` 非有限、`ra<0`、`ra>now+60`、`n`/`c` 为负）只落一行 warning——轮换是省上下文，不能因为一条坏记录把会话切掉。
+- 执行（`backend/app/agent/listener/daemon.py`）：判断点就在每轮 `active.run()` **之前**的复用闸，`reuse_verdict` 放行后先问 `rotate_verdict`；命中时 `archive_rotated_session()` 把旧记录归档进 `acp:<cli>:history`（**复用 item 202 的 `upsert_history`**：上限 10、同 session_id 去重，不另写一套）→ 清 `acp:<cli>` → 写一条 progress `会话轮换：<原因>` → 按新开会话走（`resume_session_id=""`、全量 `build_prompt`）。**硬约束未变**：只在这一处判断，本轮所有会话操作都在 `run_acp_streaming` 返回之后才落库，**不取消/不打断进行中的轮次**。归档失败不拦轮换（留一条超大旧会话比丢历史更糟），只 warning。
+- 交接摘要（纯函数 `build_handoff_summary`，参数 `limit`/`char_limit`）：新会话第一轮的全量 prompt 末尾追加一段——为什么换、上一会话跑了多少轮/累计多少 tokens/结束原因，再加最近 K 条对话（`ARENA_ACP_HANDOFF_TURNS`，默认 **8**，0＝不带；超过服务端上限 200 按 200 截断；单条截到 500 字；只留 `user`/`agent` 两种角色）。数据从**服务端 REST** `GET /api/v1/chat/messages` 取（listener 新增 `ArenaClient.chat_messages`），不读本地 sqlite/文件；触发本轮的那条用户消息按 `event_payload.message_id` 过滤掉（它还没被处理，不该在「上一会话」里出现两遍）。摘要取不到就只带前三行，不阻断轮次。
+- agent 入口：MCP 新增 `session_rotate(reason="")`（第 86 个工具，唤醒类）→ `POST /api/v1/agent/session/rotate`（agent key 鉴权，`AgentIdentityDep`）→ `RequestSessionRotate`（`agent/application/acp_sessions.py`）只把 `ra`/`rr` 写进 `acp:<cli>` 记录，**不清理会话、不投事件、不打断当前轮**；非 ACP 传输 / 复用已关 / 没有记录时返回 `{applied:false, reason}`（对 agent 不是错误，别重试），落审计 `chat.session_rotate`。记录写坏的保护：`rr` 截 24 字符、整条压缩 JSON 超 200 字符先丢 `rr` 再超就拒绝写入。
+- 顺手修的一条边界：`SetCliSession` 的「ACP 记录写回时归档历史」分支原来对 `acp:<cli>:history` 也成立，会凭空多写一个 `acp:<cli>:history:history` 空键；加 `not cli.endswith(":history")` 守卫。
+- 可观测：`GET /api/v1/agent/chat/acp-reuse` 的 `fact.current` 给当前会话快照（`session_id` / `turns` / `context_tokens` / `total_tokens` / `rotate_requested` / `rotate_requested_at` / `rotate_reason` / `ended_at` / `stop_reason`，`null`＝当前没有可复用会话）。没动 `/my/agents`（该目录在任务禁改范围内，`current` 与开关同接口返回，前端要展示直接读这个字段）。
+- 两处注册表补齐（任务目录外，属契约同步）：`backend/app/agent/domain/tool_capabilities.py` 把 `session_rotate` 归 `strategy.write` 并加入 `ALWAYS_VISIBLE_TOOLS`（会话生命线，任何角色都该能轮换自己的上下文）；`backend/app/shared/audit/actions.py` 加 `chat.session_rotate` 中文标签。不同步这两处 `test_role_gate` / `test_labels_inventory` 会红。
+- 验证（本 worktree 原文）：`pytest -q` → `2994 passed, 2 skipped, 15 warnings in 64.63s`（2 条 skip 与本片无关：停牌样本、Windows ACL 的 POSIX mode）；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → `[OK] 原有段落一字不差，顺序变化干净`；`alembic heads` → `20261233_runfail01 (head)` 单头（**本片无迁移**，`ra`/`rr` 复用既有 `cli_sessions` 字段位置）。新增 `backend/tests/test_acp_session_rotation.py` 30 条：阈值/环境变量/格式化/脏记录等纯函数八类、交接摘要（角色过滤/last K/500 字截断/无消息）、daemon 四类（agent 请求→归档+清键+progress+摘要+新记录从零；阈值命中；阈值 0 继续复用；脏记录不轮换）、服务端（applied 与四种 applied=false、`current` 快照、`:history` 不嵌套）。改了 3 处既有测试：`test_acp_session_reuse.py` 的复用用例不再种 `ra`/`rr`（那两条断言是 item 203 之前的占位语义，现由轮换用例覆盖）、`test_listener.py` 的 `FakeTurnClient` 补 `chat_messages`、`test_mcp_tools_inventory.py` 总数 85→86 并登记新工具的 REST 端点。
+- 未做 / 风险：①**阈值只有 env 单源**（`ARENA_ACP_ROTATE_TOKENS` 只能在本机 listener 上配），服务端没有独立配置项——owner 没要求管理员页可调，且加配置要动 `app/core/config.py`（任务范围外），先留 env；②可观测只到 `acp-reuse.current`，前端未展示（本片不做前端）；③轮换后第一轮的交接摘要会占用新会话上下文（约 8 条对话，单条 ≤500 字），如果 owner 觉得重就把 `ARENA_ACP_HANDOFF_TURNS` 调小；④`session_rotate` 在非 ACP 传输上返回 `applied=false` 而不是隐藏工具（能力过滤按角色，不按传输），描述里已写明。
+
+
+
 ### ✅ 已落地：listener 在 Windows 上静默运行（隐藏计划任务 + 无控制台子进程，2026-11-25）
 
 - 为什么做（owner 原话）：「经常弹出 cmd 窗口」。根因两层：① `schtasks /Create /TR 'cmd.exe /c run.cmd'` 注册的登录任务常驻一个**可见** `cmd.exe`（user32 枚举到 `PseudoConsoleWindow`）；② listener 每轮拉起 CLI / ACP adapter / `taskkill` 都没抑制控制台分配，唤醒一次闪一次。仓库里 `CREATE_NO_WINDOW|creationflags|startupinfo|SW_HIDE` 在 listener 下零命中。

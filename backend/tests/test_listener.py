@@ -269,6 +269,8 @@ class FakeTurnClient:
         self.say_calls = 0
         self.session_id = ""
         self.session_writes: list[str] = []
+        # 最近对话（会话轮换的交接摘要从这里取；默认没有历史）
+        self.messages: list[dict] = []
         # batch → turn 状态（重投幂等检查用；默认「没跑过、没取消」）
         self.turn_states: dict[str, dict[str, bool]] = {}
 
@@ -292,6 +294,11 @@ class FakeTurnClient:
 
     async def cli_session(self, cli: str) -> str:
         return self.session_id
+
+    async def chat_messages(self, limit: int = 8) -> list[dict]:
+        if limit <= 0:
+            return []
+        return self.messages[-limit:]
 
     async def set_cli_session(
         self, cli: str, session_id: str, *, batch_id: str = ""

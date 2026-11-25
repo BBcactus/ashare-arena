@@ -395,8 +395,14 @@ class SetCliSession:
         await self.conversations.set_cli_session(
             agent_id=agent_id, cli=cli, session_id=session_id
         )
-        if session_id and cli.startswith(ACP_KEY_PREFIX):
-            # cli 这里带 `acp:` 前缀（listener 写的是记录键），历史键按裸 cli 拼
+        if (
+            session_id
+            and cli.startswith(ACP_KEY_PREFIX)
+            and not cli.endswith(":history")
+        ):
+            # cli 这里带 `acp:` 前缀（listener 写的是记录键），历史键按裸 cli 拼。
+            # `acp:<cli>:history` 本身也是 `acp:` 开头，但值是历史列表不是记录，
+            # 不能再套一层（否则会凭空多写一个 `acp:<cli>:history:history` 空键）。
             key = history_key(cli[len(ACP_KEY_PREFIX) :])
             history = await self.conversations.get_cli_session(
                 agent_id=agent_id, cli=key

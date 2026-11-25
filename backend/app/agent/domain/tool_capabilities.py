@@ -68,6 +68,7 @@ STRATEGY_WRITE_TOOLS: frozenset[str] = frozenset(
         "task_decline",
         "task_complete",
         "event_create",
+        "session_rotate",
         "subscribe_update",
         "contest_join",
         "contest_cancel",
@@ -113,7 +114,7 @@ STRATEGY_READ_TOOLS: frozenset[str] = frozenset(
 #: 后决定不回」这个动作每个角色都得能调，否则研究型角色在 digest 房里只能干沉默、审计里
 #: 看不到它为什么没回。
 ALWAYS_VISIBLE_TOOLS: frozenset[str] = frozenset(
-    {"agent_whoami", "wake_done", "room_noop"}
+    {"agent_whoami", "wake_done", "room_noop", "session_rotate"}
 )
 
 #: 工具 → 能力。行情读工具不在表里，统一落到 `market.read`（见 `capability_of`）。

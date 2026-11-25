@@ -643,6 +643,8 @@ ACP 每轮都能 `session/new`，但那样跨轮没有会话级记忆、每轮�
 |---|---|---|
 | `ARENA_ACP_REUSE` | 开 | `0` / `false` / `off` / `no` 关闭复用（下一轮 `session/new`）。关开关**不清**已存记录，重开还能接上 |
 | `ARENA_ACP_REUSE_MINUTES` | `0` | `0`＝不设空闲窗口（长期复用）；显式 `>0` 才按「距上轮结束超过 N 分钟就重开」执行 |
+| `ARENA_ACP_ROTATE_TOKENS` | `200000000` | 自动轮换阈值（累计吞吐，含缓存输入）。`0` 关闭**自动**轮换，agent 主动请求仍生效；配错按默认，不拆保险丝 |
+| `ARENA_ACP_HANDOFF_TURNS` | `8` | 轮换时交接摘要带几条最近对话（`0`＝不带对话，超过服务端上限 200 按 200 截断） |
 
 优先级：环境变量（`ARENA_ACP_REUSE`）> 服务端 agent 配置（`agent_conversation.acp_reuse_enabled`，
 前端设置抽屉里那个开关）> 默认值（开）。任一为关即不复用，但**都不清**已存记录。
@@ -666,18 +668,47 @@ ACP 用独立键 `acp:<cli>`，值是一段紧凑 JSON（服务端 `/cli-session
 | `n` | 已跑轮数 | 命中时继承上一轮的值 +1，新开会话从 1 重新数 |
 | `u` | 最近一次 usage 的上下文用量 | 取本轮 `TokenUsage.total`（ACP `usage_update` 的 `totalTokens` 与平台 usage payload 的 `total_tokens` 是同一个量），换成新会话就跟着归零、不从旧会话继承 |
 | `c` | **累计吞吐（含缓存输入）** | 每轮 `TokenUsage.total` 逐轮相加：`input + cache_read + cache_write + output`（`listener/usage.py` 的线格式口径；codex 的 `input` 已扣掉缓存子集，不会重复计）。轮换判据按这个比阈值（默认 200M），不按上下文占用——缓存命中让长会话的成本很低，30~100M 都还算小对话，200M 只是保险丝 |
-| `ra` | `rotate_requested_at`（epoch 秒，0＝未请求） | agent 将来通过 MCP 工具打「下一个轮次边界换新会话」的标记；本片只留位与读取，**不实现轮换** |
+| `ra` | `rotate_requested_at`（epoch 秒，0＝未请求） | agent 通过 MCP `session_rotate` 打的「下一个轮次边界换新会话」标记，由 `POST /api/v1/agent/session/rotate` 写入；只在轮次边界生效，**不打断进行中的轮次** |
 | `rr` | `rotate_reason`（最多 24 字符） | agent 自己写的轮换理由，连同 `ra` 一起留在记录里 |
 
 老记录没有 `n` / `u` / `c` / `ra` / `rr` 时按 0 / 空读，升级不用迁移；字段写了但类型不对
 （bool、负数、非整数、原因不是字符串）按脏数据处理＝不复用并清掉。
 
-**轮换（预留，未实现）**：`backend/app/agent/listener/daemon.py` 在每轮开始的复用闸里读记录
-（`acp_rotate_requested_at = record.rotate_requested_at`，约 `:959`，命中时打一行
-`acp.session rotate_requested`），随后原样跟着会话写回。真正「什么时候清会话号、怎么写
-progress、交接摘要怎么带」另开一片做，阈值与触发时机以那片为准。硬约束不变：轮换/切换只能
-发生在**轮次边界**（下一次唤醒或下一次用户主动对话），不得打断正在跑的轮——本轮所有会话操作
-都在 `run_acp_streaming` 返回之后才落库。
+**轮换（item 203）**：动态会话轮换，**只在轮次边界执行**——判断点在每轮
+`run_acp_streaming` 之前（daemon 的复用闸），本轮任何会话操作都在 `run_acp_streaming` 返回
+之后才落库，**绝不取消/打断正在跑的轮**。
+
+| 触发 | 判据 | 环境变量 |
+|---|---|---|
+| agent 主动请求 | 记录里 `ra > 0` | 无（MCP 工具 `session_rotate` → `POST /api/v1/agent/session/rotate`） |
+| 累计吞吐到阈值 | `c (total_tokens) >= ARENA_ACP_ROTATE_TOKENS` | `ARENA_ACP_ROTATE_TOKENS`，默认 200M，`0`＝关闭自动轮换 |
+
+判据优先级：**agent 请求 > 阈值**。`rotate_verdict(record, *, threshold, now)` 是纯函数，
+返回空串＝继续复用，否则返回给人看的原因（`agent 请求：<rr>` / `累计 2.1e8 ≥ 阈值 2.0e8`）。
+**脏记录不轮换**（`now` 非有限/≤0、`t`/`ra` 非有限、`ra < 0`、`ra > now + 60`、`n`/`c` 为负）：
+只打一行 warning——轮换是省上下文，不能因为一条坏记录把会话切掉。
+
+命中后 daemon 的执行顺序（`daemon.archive_rotated_session` / `rotation_handoff`）：
+
+1. 旧记录归档进 `acp:<cli>:history`（复用 item 202 的 `upsert_history`，上限 10、同 session_id
+   去重——不另存一份历史）；
+2. 清 `acp:<cli>`（只清 ACP 键，CLI 裸键不动）；
+3. 写一条 `progress` 事件：`会话轮换：<原因>`；
+4. 按新开会话走：`resume_session_id=""`、全量 `build_prompt` + 交接摘要追加在四段上下文之后。
+
+**交接摘要**（纯函数 `build_handoff_summary`）让新会话不是从零开始：为什么换、上一会话跑了多少轮
+/累计多少 tokens/结束原因，再加最近 K 条对话（`ARENA_ACP_HANDOFF_TURNS`，默认 8；只留
+`user`/`agent` 两种角色，单条截到 500 字）。数据从服务端 `GET /api/v1/agent/chat/messages`
+取（listener 的 `ArenaClient.chat_messages`），**不读本地 sqlite/文件**；取不到就只带前三行，
+不阻断轮次。
+
+**服务端只登记标记**：`RequestSessionRotate`（`agent/application/acp_sessions.py`）把 `ra`/`rr`
+写进 `acp:<cli>` 记录，不做任何会话操作；非 ACP 传输 / 复用已关 / 没有记录时返回
+`applied=false` + 原因（对 agent 不是错误，别重试）。
+
+**可观测**：`GET /api/v1/agent/chat/acp-reuse` 的 `current` 给当前会话快照
+（`session_id` / `turns` / `context_tokens` / `total_tokens` / `rotate_requested` /
+`rotate_reason` / `ended_at` / `stop_reason`），`null`＝当前没有可复用会话。
 
 **复用闸**（`backend/app/agent/listener/acp/session_reuse.py` 的 `reuse_verdict`，不满足的原因
 都会进日志与 `turn.timing`）：复用总开关打开 → 有记录 → 同 workdir → 上轮 `end_turn` →

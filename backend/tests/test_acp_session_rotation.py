@@ -1,0 +1,438 @@
+"""ACP 动态会话轮换（item 203）：判据 / 交接摘要 / 轮次边界执行 / 服务端标记。
+
+锁的行为口径：
+
+- 判据是**累计吞吐**（`input + cache_read + output` 逐轮累加），默认阈值 200M，
+  `ARENA_ACP_ROTATE_TOKENS=0` 关闭自动轮换；agent 主动请求优先于阈值。
+- 脏记录（时间异常/计数为负）不轮换——轮换是省上下文，不该因为一条坏记录切会话。
+- 轮换只在**轮次边界**（daemon 的复用闸）执行：归档旧记录 → 清 `acp:<cli>` → 新开，
+  新会话第一轮 prompt 末尾带交接摘要；进行中的轮次不受影响。
+- 服务端只登记标记（`ra`/`rr`），不做任何会话操作。
+"""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from app.agent.application.acp_sessions import (
+    GetAcpReuse,
+    RequestSessionRotate,
+    decode_history,
+    history_key,
+)
+from app.agent.listener.acp.session_reuse import (
+    DEFAULT_HANDOFF_TURNS,
+    DEFAULT_ROTATE_TOKENS,
+    SessionRecord,
+    build_handoff_summary,
+    decode_record,
+    format_tokens,
+    handoff_turns,
+    rotate_tokens,
+    rotate_verdict,
+    session_key,
+    workdir_key,
+)
+from tests.test_acp_session_reuse import (
+    _ITEM,
+    _daemon,
+    _done_payload,
+    _fake_acp,
+    _result,
+    _seeded_client,
+)
+from tests.test_acp_sessions import AGENT, FakeConversations, record
+
+NOW = 1_800_000_000.0
+
+
+def _record(**over: object) -> SessionRecord:
+    base: dict[str, object] = {
+        "session_id": "sess-old",
+        "workdir": workdir_key("/tmp/agent-7"),
+        "ended_at": NOW,
+        "stop_reason": "end_turn",
+    }
+    base.update(over)
+    return SessionRecord(**base)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------- 纯函数：阈值
+
+
+def test_rotate_threshold_defaults_and_env_override() -> None:
+    assert rotate_tokens({}) == DEFAULT_ROTATE_TOKENS == 200_000_000
+    assert rotate_tokens({"ARENA_ACP_ROTATE_TOKENS": "250000000"}) == 250_000_000
+    # 允许写科学计数法；负数按 0（关闭自动轮换）
+    assert rotate_tokens({"ARENA_ACP_ROTATE_TOKENS": "2.5e8"}) == 250_000_000
+    assert rotate_tokens({"ARENA_ACP_ROTATE_TOKENS": "0"}) == 0
+    assert rotate_tokens({"ARENA_ACP_ROTATE_TOKENS": "-5"}) == 0
+    # 配错按默认，不因为一个 typo 把保险丝拆了
+    assert rotate_tokens({"ARENA_ACP_ROTATE_TOKENS": "abc"}) == DEFAULT_ROTATE_TOKENS
+
+
+def test_handoff_turn_count_is_clamped() -> None:
+    assert handoff_turns({}) == DEFAULT_HANDOFF_TURNS == 8
+    assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "3"}) == 3
+    assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "0"}) == 0
+    assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "-2"}) == 0
+    # 服务端 /chat/messages 的 limit 上限是 200
+    assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "9999"}) == 200
+    assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "abc"}) == DEFAULT_HANDOFF_TURNS
+
+
+def test_format_tokens_is_human_readable() -> None:
+    assert format_tokens(0) == "0"
+    assert format_tokens(1234) == "1234"
+    assert format_tokens(10_000) == "1.0万"
+    assert format_tokens(210_000_000) == "2.1e8"
+
+
+# ---------------------------------------------------------------- 纯函数：判据
+
+
+def test_rotate_verdict_keeps_small_conversation() -> None:
+    """30~100M 都算小对话：不到阈值继续复用。"""
+    assert rotate_verdict(_record(total_tokens=99_000_000), threshold=200_000_000, now=NOW) == ""
+    assert rotate_verdict(_record(total_tokens=0), threshold=200_000_000, now=NOW) == ""
+
+
+def test_rotate_verdict_triggers_at_and_above_threshold() -> None:
+    assert rotate_verdict(
+        _record(total_tokens=1001), threshold=1000, now=NOW
+    ) == "累计 1001 ≥ 阈值 1000"
+    # 恰好等于也算到点（保险丝是「≥」）
+    assert "≥" in rotate_verdict(_record(total_tokens=1000), threshold=1000, now=NOW)
+    assert "2.1e8" in rotate_verdict(
+        _record(total_tokens=210_000_000), threshold=200_000_000, now=NOW
+    )
+
+
+def test_rotate_verdict_prefers_agent_request() -> None:
+    verdict = rotate_verdict(
+        _record(total_tokens=1, rotate_requested_at=NOW - 5, rotate_reason="换话题"),
+        threshold=200_000_000,
+        now=NOW,
+    )
+    assert verdict == "agent 请求：换话题"
+    # 没写原因也给一个能读的理由
+    assert rotate_verdict(
+        _record(rotate_requested_at=NOW - 5), threshold=200_000_000, now=NOW
+    ) == "agent 请求"
+
+
+def test_rotate_verdict_agent_request_wins_over_threshold() -> None:
+    verdict = rotate_verdict(
+        _record(total_tokens=999_999_999, rotate_requested_at=NOW - 1, rotate_reason="旧上下文干扰"),
+        threshold=1000,
+        now=NOW,
+    )
+    assert verdict == "agent 请求：旧上下文干扰"
+
+
+def test_rotate_verdict_threshold_zero_disables_auto_rotation_only() -> None:
+    huge = _record(total_tokens=DEFAULT_ROTATE_TOKENS * 10)
+    assert rotate_verdict(huge, threshold=0, now=NOW) == ""
+    # 关掉自动轮换不等于禁掉 agent 主动请求
+    assert rotate_verdict(
+        _record(total_tokens=0, rotate_requested_at=NOW - 1), threshold=0, now=NOW
+    ) == "agent 请求"
+
+
+def test_rotate_verdict_no_record_never_rotates() -> None:
+    assert rotate_verdict(None, threshold=1, now=NOW) == ""
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        _record(total_tokens=10**9, rotate_requested_at=NOW + 3600),  # 标记在未来
+        _record(total_tokens=10**9, rotate_requested_at=-1),  # 标记为负
+        _record(total_tokens=10**9, ended_at=float("nan")),
+        _record(total_tokens=10**9, rotate_requested_at=float("inf")),
+        _record(total_tokens=-1),
+    ],
+)
+def test_rotate_verdict_dirty_record_does_not_rotate(bad: SessionRecord) -> None:
+    assert rotate_verdict(bad, threshold=1, now=NOW) == ""
+
+
+def test_rotate_verdict_dirty_now_does_not_rotate() -> None:
+    assert rotate_verdict(_record(total_tokens=10**9), threshold=1, now=0) == ""
+
+
+# ---------------------------------------------------------------- 纯函数：交接摘要
+
+
+def test_handoff_summary_carries_reason_scale_and_recent_turns() -> None:
+    messages = [
+        {"id": 1, "role": "user", "content": "先看 600519"},
+        {"id": 2, "role": "agent", "content": "看完了，量能不足"},
+        {"id": 3, "role": "system", "content": "系统提示不该进来"},
+        {"id": 4, "role": "user", "content": "那就 300750"},
+    ]
+
+    text = build_handoff_summary(
+        _record(turns=7, total_tokens=210_000_000, stop_reason="end_turn"),
+        messages,
+        reason="累计 2.1e8 ≥ 阈值 2.0e8",
+    )
+
+    assert "## 交接摘要" in text
+    assert "累计 2.1e8 ≥ 阈值 2.0e8" in text
+    assert "跑了 7 轮" in text and "2.1e8 tokens" in text and "end_turn" in text
+    assert "[user] 先看 600519" in text and "[agent] 看完了，量能不足" in text
+    assert "[system]" not in text and "系统提示不该进来" not in text
+
+
+def test_handoff_summary_takes_last_k_and_truncates_long_message() -> None:
+    messages = [
+        {"id": index, "role": "user", "content": f"第{index}条"} for index in range(50)
+    ]
+    messages.append({"id": 99, "role": "user", "content": "长" * 900})
+
+    text = build_handoff_summary(_record(), messages, reason="agent 请求", limit=2)
+
+    assert "第49条" in text
+    assert "第48条" not in text
+    assert "第47条" not in text    # 单条截到 500 字 + 省略号
+    assert "长" * 500 + "…" in text
+    assert "长" * 501 not in text
+
+
+def test_handoff_summary_survives_missing_record_and_messages() -> None:
+    text = build_handoff_summary(None, None, reason="agent 请求")
+
+    assert "跑了 0 轮" in text and "没有可用的最近对话" in text
+
+
+def test_handoff_summary_without_messages_still_explains_handoff() -> None:
+    text = build_handoff_summary(_record(), [], reason="agent 请求", limit=0)
+
+    assert "你是接手的新会话" in text
+    assert "没有可用的最近对话" in text
+
+
+# ---------------------------------------------------------------- daemon：轮次边界执行
+
+
+async def test_daemon_rotates_on_agent_request_and_hands_off_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.agent.listener import daemon as listener_mod
+
+    client = _seeded_client(
+        tmp_path,
+        turns=3,
+        total_tokens=12_000,
+        rotate_requested_at=time.time() - 5,
+        rotate_reason="话题换了",
+    )
+    old_raw = client.sessions[session_key("claude")]
+    client.messages = [
+        {"id": 1, "role": "user", "content": "旧话题的开头"},
+        {"id": 2, "role": "agent", "content": "旧话题的结论"},
+    ]
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod, "run_acp_streaming", _fake_acp(calls, [_result(tokens=50)])
+    )
+
+    outcome = await listener._run_session(_ITEM)
+
+    assert outcome is not None and outcome.outcome == "acted"
+    # 不复用旧会话：按新会话说 full prompt，并把交接摘要接在四段上下文之后
+    assert calls[0]["resume_session_id"] == ""
+    assert calls[0]["prompt"].count("## 交接摘要") == 1
+    assert calls[0]["prompt"].index("## 四、") < calls[0]["prompt"].index("## 交接摘要")
+    assert "agent 请求：话题换了" in calls[0]["prompt"]
+    assert "[user] 旧话题的开头" in calls[0]["prompt"]
+    # 旧记录先归档到 history，再清 acp 键（顺序与 /new 一致）
+    history = decode_history(client.sessions[history_key("claude")])
+    assert [item["session_id"] for item in history] == ["sess-old"]
+    assert client.session_keys[:2] == [history_key("claude"), session_key("claude")]
+    assert _done_payload(client)["timing"]["acp_session_reused"] is False
+    assert any(
+        event.get("payload", {}).get("message") == "会话轮换：agent 请求：话题换了"
+        for _, event in client.batches
+        if event.get("kind") == "progress"
+    )
+    # 新会话记录从零累计，轮换标记不跟着走（否则会无限轮换）
+    stored = decode_record(client.sessions[session_key("claude")])
+    assert stored is not None
+    assert stored.session_id == "sess-new" and stored.turns == 1
+    assert stored.total_tokens == 50 and stored.rotate_requested_at == 0.0
+    assert client.sessions[history_key("claude")] != old_raw
+
+
+async def test_daemon_rotates_when_total_crosses_configured_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.agent.listener import daemon as listener_mod
+
+    client = _seeded_client(tmp_path, turns=9, total_tokens=2_000)
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod, "run_acp_streaming", _fake_acp(calls, [_result(tokens=1)])
+    )
+    monkeypatch.setenv("ARENA_ACP_ROTATE_TOKENS", "1000")
+
+    await listener._run_session(_ITEM)
+
+    assert calls[0]["resume_session_id"] == ""
+    assert "累计 2000 ≥ 阈值 1000" in calls[0]["prompt"]
+
+
+async def test_daemon_threshold_zero_keeps_reusing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.agent.listener import daemon as listener_mod
+
+    client = _seeded_client(tmp_path, total_tokens=10**9)
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(reused=True, session_id="sess-old", tokens=5)]),
+    )
+    monkeypatch.setenv("ARENA_ACP_ROTATE_TOKENS", "0")
+
+    await listener._run_session(_ITEM)
+
+    assert calls[0]["resume_session_id"] == "sess-old"
+    stored = decode_record(client.sessions[session_key("claude")])
+    assert stored is not None and stored.session_id == "sess-old"
+    assert stored.total_tokens == 10**9 + 5
+
+
+async def test_daemon_dirty_record_rotates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """标记在未来 = 脏记录：继续复用，不归档、不清会话。"""
+    from app.agent.listener import daemon as listener_mod
+
+    client = _seeded_client(
+        tmp_path, total_tokens=10, rotate_requested_at=time.time() + 3600, rotate_reason="脏"
+    )
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(reused=True, session_id="sess-old", tokens=1)]),
+    )
+
+    await listener._run_session(_ITEM)
+
+    assert calls[0]["resume_session_id"] == "sess-old"
+    assert history_key("claude") not in client.session_keys
+
+
+# ---------------------------------------------------------------- 服务端：标记登记
+
+
+async def test_server_records_rotate_request_without_touching_session() -> None:
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-1", turns=4, total=12_000)
+
+    fact = await RequestSessionRotate(conversations).execute(
+        agent_id=AGENT, cli="claude", reason="  话题  换了  ", now=NOW
+    )
+
+    assert fact["applied"] is True
+    assert fact["session_id"] == "sess-1" and fact["turns"] == 4
+    assert fact["rotate_reason"] == "话题 换了"
+    raw = conversations.sessions[(AGENT, "acp:claude")]
+    assert len(raw) <= 200
+    data = json.loads(raw)
+    assert data["s"] == "sess-1" and data["ra"] == NOW
+    assert data["rr"] == "话题 换了"
+    # 会话本身原样保留：换新由 listener 在轮次边界做
+    assert decode_record(raw) is not None
+    assert decode_record(raw).session_id == "sess-1"  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    ("cli", "reuse", "seeded", "expect"),
+    [
+        (None, True, True, "未绑定执行端"),
+        ("openhands", True, True, "非 ACP 传输"),
+        ("claude", False, True, "会话复用已关闭"),
+        ("claude", True, False, "没有可轮换的会话记录"),
+    ],
+)
+async def test_server_declines_when_rotation_makes_no_sense(
+    cli: str | None, reuse: bool, seeded: bool, expect: str
+) -> None:
+    conversations = FakeConversations()
+    conversations.reuse = reuse
+    if seeded:
+        conversations.sessions[(AGENT, "acp:claude")] = record("sess-1")
+
+    fact = await RequestSessionRotate(conversations).execute(
+        agent_id=AGENT, cli=cli, reason="换"
+    )
+
+    assert fact["applied"] is False
+    assert expect in fact["reason"]
+    if seeded:
+        assert (AGENT, "acp:claude") in conversations.sessions  # 什么都没写坏
+
+
+async def test_server_get_reuse_exposes_current_session_progress() -> None:
+    conversations = FakeConversations()
+    conversations.sessions[(AGENT, "acp:claude")] = json.dumps(
+        {
+            "s": "sess-1",
+            "d": "a" * 40,
+            "t": NOW,
+            "r": "end_turn",
+            "n": 6,
+            "u": 80_000,
+            "c": 210_000_000,
+            "ra": NOW,
+            "rr": "换话题",
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+    fact = await GetAcpReuse(conversations).execute(agent_id=AGENT, cli="claude")
+
+    current = fact["current"]
+    assert current is not None
+    assert current["session_id"] == "sess-1"
+    assert current["turns"] == 6 and current["total_tokens"] == 210_000_000
+    assert current["rotate_requested"] is True and current["rotate_reason"] == "换话题"
+    assert current["ended_at"].startswith("2027-")  # epoch → ISO
+
+
+async def test_server_get_reuse_without_record_has_no_current() -> None:
+    conversations = FakeConversations()
+
+    fact = await GetAcpReuse(conversations).execute(agent_id=AGENT, cli="claude")
+
+    assert fact["current"] is None
+    assert fact["supported"] is True
+    # 非 ACP CLI 不读记录
+    other = await GetAcpReuse(conversations).execute(agent_id=AGENT, cli="openhands")
+    assert other["supported"] is False and other["current"] is None
+
+
+async def test_set_cli_session_does_not_nest_history_keys() -> None:
+    """`acp:<cli>:history` 本身以 `acp:` 开头，不能再归档成 `...:history:history`。"""
+    from app.agent.application.turns import SetCliSession
+
+    conversations = FakeConversations()
+
+    await SetCliSession(conversations).execute(
+        agent_id=AGENT, cli=history_key("claude"), session_id='[{"raw":"x","b":""}]'
+    )
+
+    assert (AGENT, "acp:claude:history:history") not in conversations.sessions

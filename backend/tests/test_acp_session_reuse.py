@@ -499,8 +499,6 @@ async def test_daemon_reuses_previous_session_with_resume_prompt(
         turns=2,
         context_tokens=100,
         total_tokens=1000,
-        rotate_requested_at=1795541400.0,
-        rotate_reason="上下文该换了",
     )
     listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
     calls: list[dict] = []
@@ -522,13 +520,13 @@ async def test_daemon_reuses_previous_session_with_resume_prompt(
     stored = decode_record(client.sessions[session_key("claude")])
     assert stored is not None and stored.session_id == "sess-old"
     assert stored.stop_reason == "end_turn"
-    # 为将来的动态轮换留的字段：轮数接上、上下文用量取最近一轮、
-    # 累计吞吐按轮相加（含缓存输入）、agent 的轮换标记跟着会话走
+    # 轮数接上、上下文用量取最近一轮、累计吞吐按轮相加（含缓存输入）；
+    # 没请求轮换时标记保持清空（请求轮换的路径见 test_acp_session_rotation.py）
     assert stored.turns == 3
     assert stored.context_tokens == 12
     assert stored.total_tokens == 1012
-    assert stored.rotate_requested_at == 1795541400.0
-    assert stored.rotate_reason == "上下文该换了"
+    assert stored.rotate_requested_at == 0.0
+    assert stored.rotate_reason == ""
 
 
 async def test_daemon_does_not_reuse_session_after_abnormal_stop(
