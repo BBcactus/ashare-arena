@@ -8,7 +8,7 @@ import pytest
 
 from app.marketdata.application.get_quote import GetKline, GetQuote
 from app.marketdata.application.get_ranking import GetRanking
-from app.marketdata.application.get_snapshot import GetDragonTiger, GetZtPool
+from app.marketdata.application.get_snapshot import GetDragonTiger, GetSprintPool, GetZtPool
 from app.marketdata.domain.models import Quote, RankingItem, RankingPage, ZtStock
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
@@ -272,3 +272,39 @@ async def test_get_ranking_rejects_invalid_sort_and_count():
         await use_case.execute(sort="prev_close")
     with pytest.raises(InvalidArgument):
         await use_case.execute(count=0)
+
+
+class FakeSprintPort:
+    """强势股池端口：只实现这一个方法（上游只认当日，不能回查历史）。"""
+
+    def __init__(self, rows: list | None = None, error: Exception | None = None):
+        self.rows = rows or []
+        self.error = error
+
+    async def get_sprint_pool(self, trade_date=None):
+        if self.error:
+            raise self.error
+        return self.rows
+
+
+async def test_sprint_pool_empty_before_open_is_zero_fact_not_crash():
+    """盘前上游当日池为空（2026-11-25 09:07 实测）：count=0 是事实，不能炸也不能乱填。"""
+    now = datetime(2026, 11, 25, 9, 7, tzinfo=CN_TZ)
+
+    result = await GetSprintPool(FakeSprintPort()).execute(now=now)
+
+    assert result.fact is not None
+    assert result.fact["count"] == 0
+    assert result.fact["trade_date"] == "2026-11-25"
+    assert result.fact["is_final"] is False
+
+
+async def test_sprint_pool_locked_db_empty_is_gap_not_zero():
+    """15:05 后读库、库里还没有当日行：缺口是 gap，不降级成 count=0 的 fact。"""
+    now = datetime(2026, 11, 25, 15, 30, tzinfo=CN_TZ)
+    port = FakeSprintPort(error=DataUnavailable("本地库没有 2026-11-25 强势股池数据"))
+
+    result = await GetSprintPool(port).execute(now=now)
+
+    assert result.fact is None
+    assert result.gap

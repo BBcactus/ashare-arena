@@ -274,13 +274,23 @@ async def test_sprint_pool_is_complete_by_default(api_client) -> None:
 
     条数不写死：池子每天随行情变化（56 → 72 → 83 都会误报），断的是「一页装得下」这个契约；
     超过 200 条时必须自报截断（`page_fact` 的 `truncated = returned < total`）。
+
+    空池跟着口径走（2026-11-25 09:07 实测 `count=0, is_final=false`）：强势股池上游
+    `getTopicQSPool` 只认当日、不能回查历史，盘前/开盘初期当日确实还没有强势股——
+    那是事实不是故障。定格后（15:05 起读库）库空会整响应变 gap，`_fact` 先拦下，
+    所以 fact 里出现 `count=0` 只可能是未定格快照。
     """
     fact = _fact(await api_client.get("/api/v1/market/sprint-pool"))
     total = fact["pagination"]["total"]
-    assert total > 0
     _assert_envelope(fact, alias="stocks", page=1, page_size=200, total=total)
     assert fact["complete"] is (total <= 200)
     assert fact["truncated"] is (total > 200)
+    if total == 0:
+        assert fact["is_final"] is False
+        pytest.skip(
+            f"强势股池 {fact['trade_date']} 当日还没有数据（盘前/开盘初期上游当日池为空），"
+            "完整性断言只在有数据时成立"
+        )
 
 
 @module_loop
