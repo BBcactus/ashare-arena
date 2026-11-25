@@ -8,7 +8,8 @@
 2. 写入路径：上游给亿元时 `SyncMarginTrade` 报 gap 不落库，仓储收口点直接拒写；
 3. 真库不变量：整张两融表（含读侧会取到的行）不允许存在亿元量级的金额。
 
-第 3 组需要真库，连不上就 skip（与 `tests/conftest.py` 同口径）。
+第 3 组需要真库里有行，连不上就 skip（与 `tests/conftest.py` 同口径）；并标了
+`@pytest.mark.env_data`，CI 空库时由 conftest 的 collection hook 带原因 skip。
 """
 from __future__ import annotations
 
@@ -154,8 +155,13 @@ def test_plan_reports_ambiguous_amounts_instead_of_touching_them() -> None:
 # ------------------------------------------------------------ 真库不变量
 
 
+@pytest.mark.env_data
 async def test_live_margin_table_has_no_yi_rows() -> None:
-    """整张两融表都不许有亿元量级的金额（读侧只取最新一行，这里连历史行一起断言）。"""
+    """整张两融表都不许有亿元量级的金额（读侧只取最新一行，这里连历史行一起断言）。
+
+    依赖真库里有行：CI 空库（`alembic upgrade head` 后无数据）下没有行可验，由
+    `tests/conftest.py` 的 `pytest_collection_modifyitems` 按 `env_data` 标记 skip。
+    """
     from app.core.config import settings
 
     engine = create_async_engine(settings.database_url)
