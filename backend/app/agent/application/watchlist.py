@@ -217,13 +217,21 @@ class AddWatch:
         return _item(item)
 
     async def _quote(self, code: str) -> WatchQuote | None:
-        """取创建时刻的行情快照；拿不到（源不可用 / 无该代码）返回 None，不阻断建 watch。"""
+        """取创建时刻的行情快照；拿不到（源不可用 / 无该代码 / 无有效价）返回 None，不阻断建 watch。
+
+        `price <= 0` 视为**无有效行情**（与 `domain/watch.py` `evaluate_watch`、
+        `watch_evaluator` 同口径；`GetQuotes` 也把 `price <= 0` 当缺失）：零价快照
+        会给前端派生收益一个 0 分母，还会留下一条非法快照，宁可不记。
+        """
         if self.quotes is None:
             return None
         try:
-            return (await self.quotes.get_quotes([code])).get(code)
+            quote = (await self.quotes.get_quotes([code])).get(code)
         except DomainError:
             return None
+        if quote is None or quote.price <= 0:
+            return None
+        return quote
 
 
 class RemoveWatch:

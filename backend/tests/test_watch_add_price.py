@@ -5,7 +5,8 @@
 
 覆盖：
 1. `AddWatch` 有行情 → 三字段落库并回显（Decimal 走字符串，时间走北京时间 ISO）；
-2. 没有行情端口 / 端口取不到该代码 → 三字段 None，但 watch 照建（不拿 0 冒充快照）；
+2. 没有行情端口 / 端口取不到该代码 / **行情价 <= 0** → 三字段 None，但 watch 照建
+   （不拿 0 冒充快照）；
 3. 行情源抛 `DataUnavailable` → 同上，失败不影响建 watch；
 4. 路由链路（真库 + 真 app）：`POST /api/v1/watchlist` 与 `GET /api/v1/watchlist`
    都带这三个字段；端口从 `app.state.marketdata.quote_port` 注入。
@@ -72,6 +73,26 @@ async def test_add_watch_with_quote_miss_keeps_snapshot_null(repo: FakeAgentRepo
 
     assert fact["add_price"] is None
     assert fact["add_quote_at"] is None
+
+
+async def test_add_watch_zero_price_is_not_a_snapshot(repo: FakeAgentRepo) -> None:
+    """零价（`stock/get` 偶发返回 price=0）不是有效行情：三列全 NULL，不写 0。
+
+    写 0 会让前端的派生收益拿到 0 分母，还在库里留下一条非法快照。口径与
+    `domain/watch.py::evaluate_watch` 一致（`price <= 0` = 缺数据）。
+    """
+    quotes = FakeQuotes(
+        {"600000": _quote(price="0", limit_up=None, limit_down=None, change_pct="0")}
+    )
+
+    fact = await AddWatch(repo, quotes).execute(agent_id=1, code="600000", now=NOW)
+
+    assert fact["add_price"] is None
+    assert fact["add_change_pct"] is None
+    assert fact["add_quote_at"] is None
+    assert repo.watch[0].add_price is None
+    assert repo.watch[0].add_change_pct is None
+    assert repo.watch[0].add_quote_at is None
 
 
 async def test_add_watch_survives_quote_source_failure(repo: FakeAgentRepo) -> None:
