@@ -412,8 +412,16 @@ class RunPrompt(Base):
 
     __tablename__ = "run_prompt"
     __table_args__ = (
-        UniqueConstraint(
-            "agent_id", "session_id", "variant", "attempt", name="uq_run_prompt_turn"
+        # 库里是**唯一索引**（迁移 `20261234_prompt01_run_prompt` 用 create_index 建），
+        # 不是 UNIQUE 约束；声明成 Index(unique=True) 与库形态一致。应用层写冲突走
+        # `index_elements=[...]`（见 `prompt_repository.py`），两种形态都能命中。
+        Index(
+            "uq_run_prompt_turn",
+            "agent_id",
+            "session_id",
+            "variant",
+            "attempt",
+            unique=True,
         ),
         Index(
             "ix_run_prompt_agent_time",
