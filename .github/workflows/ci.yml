@@ -65,6 +65,14 @@ jobs:
         working-directory: backend
         run: alembic upgrade head
 
+      # 模型声明与库必须一致：有漂移就非 0 退出。直接跑、不 `| tail`、不 `|| true`，
+      # 判红绿用真实退出码（item 230 / 2c）。手工建的数据备份表按 `*_bak_*` 命名，
+      # 由 `backend/alembic/env.py` 的 include_object 豁免；CI 是新空库，本来就没有
+      # 备份表，豁免对它是无害的。库不在 head 时 check 会先报 not up to date，上一步已挡住。
+      - name: alembic 漂移检查
+        working-directory: backend
+        run: python -m alembic check
+
       - name: 断言 alembic 单头
         working-directory: backend
         run: |

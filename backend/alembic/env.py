@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
 from app.core.config import settings
+from app.shared.infra.autogenerate_filters import autogenerate_include_object
 from app.shared.infra.db import Base, import_all_models
 
 config = context.config
@@ -28,6 +29,16 @@ config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"
 import_all_models()
 target_metadata = Base.metadata
 
+# 备份表豁免（item 230 / 2c）：手工建的数据备份表（如
+# `margin_north_daily_bak_20261124`）只存在于开发库，模型里没有，autogenerate /
+# `alembic check` 会把它误报成 `remove_table`。它是**数据**不是 schema，代码 0 引用，
+# 删不删由 owner 决定，所以不写迁移删它，而是在 diff 阶段跳过（连同它的列/索引/约束）。
+#
+# 新增同类表：按 `*_bak_*` 命名（表名中段带 `_bak_`）即自动豁免，不用改这里。
+# 真要删一张备份表：先由 owner 确认数据已归档，再写一条显式迁移 `op.drop_table(...)`，
+# 并在同一条 PR 里删掉/收窄本豁免规则——不要留一条让同类表被静默忽略的规则。
+# 规则只认 `_bak_` 中缀，`backup_orders` 这类正常表不受影响。
+
 
 def run_migrations_offline() -> None:
     """离线模式：只生成 SQL，不连库（`alembic upgrade head --sql`）。"""
@@ -38,6 +49,7 @@ def run_migrations_offline() -> None:
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
         include_schemas=False,
+        include_object=autogenerate_include_object,
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -49,6 +61,7 @@ def do_run_migrations(connection: Connection) -> None:
         target_metadata=target_metadata,
         compare_type=True,
         include_schemas=False,
+        include_object=autogenerate_include_object,
     )
     with context.begin_transaction():
         context.run_migrations()

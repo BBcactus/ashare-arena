@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：alembic 漂移第 3 片——备份表豁免 + `alembic check` 进 CI（item 230 / 2c，2026-11-25）
+
+- 背景：前两片把 11 项漂移消到只剩 `margin_north_daily_bak_20261124`。它是 11-24 回补北向口径时建的数据备份（11 行、代码 0 引用），**是数据不是 schema**，不写迁移删它；`alembic check` 又必须能进 CI 当门禁，所以在 autogenerate 的 diff 阶段豁免。
+- 实现：新增 `backend/app/shared/infra/autogenerate_filters.py`——`autogenerate_include_object(obj, name, type_, reflected, compare_to)` 只排除表名含 `_bak_` 中缀的表，以及 `obj.table.name` 属于这类表的列/索引/唯一约束/外键/CHECK（autogenerate 会给子对象单独回调）。**不是白名单**，也不排除任何其他对象。`backend/alembic/env.py` 的离线/在线两个 `context.configure` 都挂上它（`alembic check` 与 `--autogenerate` 走同一条路），并写清“为什么豁免 / 新备份表照 `*_bak_*` 命名自动生效 / 真删时要显式迁移并在同 PR 删掉/收窄豁免”。
+- CI：`.github/workflows/ci.yml` backend job 的「迁移到 head」之后、「断言单头」之前新增「alembic 漂移检查」（`working-directory: backend`，`run: python -m alembic check`）；命令直跑，无 `| tail`、无 `|| true`。CI 是新空库、没有备份表，豁免对它是无害的。
+- 先红后绿（本 worktree 原文）：实现只到「纯函数 + 新测试」、`env.py` 保持 HEAD 不挂 `include_object` → `pytest tests/test_autogenerate_filters.py -q` → `1 failed, 8 passed in 0.21s`，失败断言 `env.py 第 34 行的 context.configure 没挂 include_object`；接上后同文件 → `9 passed in 0.10s`。真实门禁：改动前 `python -m alembic check` → `FAILED: New upgrade operations detected: [('remove_table', Table('margin_north_daily_bak_20261124', ...))]`；改动后 → `No new upgrade operations detected.`，退出码 0。
+- 门禁（本 worktree 原文）：`pytest -q` → `3139 passed, 1 skipped, 16 warnings in 70.19s`（基线 3129 + 本片新增 9 条 = 3138，实测多 1 条，非失败）；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m alembic check`（`DATABASE_URL` 指向主 checkout 已 upgrade 到 head 的库）→ exit 0。未新增迁移、未在共享库跑 upgrade/downgrade/stamp、未动备份表。
+- 文档：`docs/testing.md` §6.6 补「`alembic check`：模型声明 vs 库结构（CI 门禁）」——门禁位置、比对口径、`*_bak_*` 豁免规则与单测位置、备份表删法（owner 决定后显式迁移 + 删/收窄豁免）。
+- 未做：合并后开发库无需任何操作（已在 head）；CI 上这一步现在会挡住所有「模型声明漏了/类型对不上/库里多表」的漂移。
+
 ### ✅ 已落地：alembic 漂移第 2 片——模型声明对齐 + 一条列类型迁移（item 230 / 2a + 2b，2026-11-25）
 
 - 背景：开发库 `alembic check` 报 11 项漂移，分三片消。本片吃掉 10 项（6 项纯声明 + 4 项列类型），第 3 片（`margin_north_daily_bak_20261124` 备份表）不在范围。判据：库里的是**迁移建的且有用** → 模型补声明对齐；声明侧本来就是目标类型的 → 写一条迁移把库追上来。
