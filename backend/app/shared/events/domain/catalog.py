@@ -107,7 +107,7 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "market.limit_up": EventLabel("涨停", "标的封上涨停板（涨停池新增）"),
     "market.break_board": EventLabel("炸板", "涨停板被打开（封单撤走或被砸开）"),
     "market.limit_down": EventLabel("跌停", "标的封上跌停板（跌停池新增）"),
-    "market.watch_hit": EventLabel("观察池命中", "观察池里的标的触及涨停或跌停"),
+    "market.watch_hit": EventLabel("观察池命中", "观察池 / 自选里的标的命中涨跌停或自定义阈值"),
     "market.sector_surge": EventLabel("板块异动", "板块水位排名或成交占比出现异动"),
     "market.lhb_publish": EventLabel(
         "龙虎榜公布", "盘后东财陆续发布当日龙虎榜并落库（通常 19:20 后才稳定）"

@@ -4,13 +4,14 @@
 - **数字归工具，判断归 agent**：判定规则在 `domain/watch.py`（自定义阈值优先，
   空条件退回客观涨跌停），这里负责取数、投事件、写自过期；
 - **事件定向**：payload 带 `target_agent_id`，只唤醒 watch 的 owner，不惊动其他 agent；
-- **防自激**：同一 agent + 同一代码 + 同一方向每天只投一次（`dedupe_key`），
-  过期行情（as_of 超过 `MAX_QUOTE_AGE_SECONDS`）不当事实使用，只记 gap；
+- **防自激**：同一 watch + 同一方向每天只投一次（`dedupe_key`），过期行情（as_of
+  超过 `MAX_QUOTE_AGE_SECONDS`）不当事实使用，只记 gap；
 - **只发一次**：`on_trigger="once"` 的 watch 首次命中后把 `expires_at` 置为本次评估
   时刻（命中即自过期），下一轮直接跳过——与 `dedupe_key` 同处一个事务，不会「发了没标」。
 
-只评估 `source=agent` 的观察池：`source=user` 是用户自己的自选展示，不对 agent 构成判断承诺
-（`docs/data-model.md` 的 watch_item 口径）。
+两类来源都评估：`source=agent` 是 agent 自己的观察池；`source=user` 是用户在自选页
+建的提醒（阈值由用户给，agent 只负责把它当事实转成事件、定向唤醒自己）——
+用户建了提醒却永远收不到，比多叫醒一次更糟。
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from app.agent.domain.models import WatchOnTrigger, WatchSource
+from app.agent.domain.models import WatchOnTrigger
 from app.agent.domain.ports import AgentRepositoryPort, WatchQuotePort
 from app.agent.domain.watch import WatchQuote, evaluate_watches, is_expired
 from app.marketdata.domain.trading_days import is_trading_day
@@ -76,8 +77,6 @@ class EvaluateWatches:
     repo: AgentRepositoryPort
     quotes: WatchQuotePort
     events: EventStorePort
-    #: 只评估 agent 自己的观察池；用户自选不构成 agent 的判断承诺
-    source: WatchSource | None = WatchSource.AGENT
 
     async def execute(
         self, *, now: datetime | None = None, force: bool = False
@@ -96,7 +95,7 @@ class EvaluateWatches:
             return result
 
         result.ran = True
-        items = await self.repo.list_all_watch_items(source=self.source)
+        items = await self.repo.list_all_watch_items()
         # 已过期的 watch（含 `once` 命中后自过期的）不再评估，也不占行情批次
         active = [item for item in items if not is_expired(item, as_of)]
         result.expired = len(items) - len(active)
@@ -115,6 +114,7 @@ class EvaluateWatches:
         day = trade_date_of(as_of).isoformat()
         publisher = PublishEvent(self.events)
         for hit in hits:
+            fired = by_id.get(hit.watch_item_id)
             receipt = await publisher.execute(
                 NewEvent(
                     type=WATCH_HIT_EVENT,
@@ -130,10 +130,14 @@ class EvaluateWatches:
                         "trigger": hit.trigger.value,
                         "price": str(hit.price),
                         "change_pct": str(hit.change_pct),
+                        # 条件快照：事件要能自解释「凭什么算异动」，不能只留一个 trigger
+                        "conditions": list(fired.conditions) if fired else [],
                         "as_of": to_beijing_iso(hit.as_of),
+                        "triggered_at": to_beijing_iso(as_of),
                     },
                     dedupe_key=(
-                        f"watch_hit:{hit.agent_id}:{hit.code}:{day}:{hit.trigger.value}"
+                        f"watch_hit:{hit.agent_id}:{hit.watch_item_id}:"
+                        f"{hit.code}:{day}:{hit.trigger.value}"
                     ),
                     origin="rule",
                     severity=severity_of(WATCH_HIT_EVENT),
@@ -143,7 +147,6 @@ class EvaluateWatches:
             )
             if receipt.created:
                 result.published += 1
-            fired = by_id.get(hit.watch_item_id)
             if fired is not None and fired.on_trigger is WatchOnTrigger.ONCE:
                 # 命中即自过期；写与事件同一事务（`events.commit()`）落库
                 await self.repo.mark_watch_fired(hit.watch_item_id, as_of)

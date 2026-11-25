@@ -13,7 +13,7 @@ from decimal import Decimal
 import pytest
 
 from app.agent.application.watch_evaluator import EvaluateWatches
-from app.agent.application.watchlist import AddWatch, WatchBadRequest
+from app.agent.application.watchlist import AddWatch, WatchAlreadyExpired, WatchBadRequest
 from app.agent.domain.models import WatchOnTrigger
 from app.agent.domain.watch import (
     InvalidWatchCondition,
@@ -137,7 +137,11 @@ async def test_custom_hit_publishes_custom_trigger() -> None:
 
     assert (result.evaluated, result.hits, result.published) == (1, 1, 1)
     assert store.events[0].payload["trigger"] == "custom"
-    assert store.events[0].dedupe_key == "watch_hit:1:600000:2026-11-20:custom"
+    assert store.events[0].payload["conditions"] == [
+        {"metric": "change_pct", "op": ">=", "value": "0.05"}
+    ]
+    # watch_item_id 进 dedupe：同一 agent 同一代码的不同阈值不能互相压掉
+    assert store.events[0].dedupe_key == "watch_hit:1:1:600000:2026-11-20:custom"
 
 
 async def test_custom_hit_is_deduped_per_day() -> None:
@@ -234,6 +238,7 @@ async def test_add_watch_persists_conditions_and_trigger() -> None:
         conditions=[_cond("change_pct", ">=", 0.05)],
         on_trigger="once",
         expires_at="2026-11-30T15:00:00+08:00",
+        now=NOW,
     )
 
     assert fact["conditions"] == [{"metric": "change_pct", "op": ">=", "value": "0.05"}]
@@ -244,11 +249,25 @@ async def test_add_watch_persists_conditions_and_trigger() -> None:
     assert stored.expires_at == datetime(2026, 11, 30, 7, 0, tzinfo=UTC)
 
 
-async def test_add_watch_defaults_keep_old_behaviour() -> None:
+async def test_add_watch_defaults_to_thirty_days() -> None:
+    """到期时间必填是前端契约：后端不传就默认 30 天，历史调用方不用改。"""
     repo = FakeAgentRepo()
-    fact = await AddWatch(repo).execute(agent_id=1, code="600000")
+    fact = await AddWatch(repo).execute(agent_id=1, code="600000", now=NOW)
 
-    assert (fact["conditions"], fact["on_trigger"], fact["expires_at"]) == ([], "every", None)
+    assert (fact["conditions"], fact["on_trigger"]) == ([], "every")
+    expected = datetime(2026, 12, 20, 2, 0, tzinfo=UTC)  # NOW + 30d，按北京口径回读
+    assert fact["expires_at"] == to_beijing_iso(expected)
+    assert repo.watch[0].expires_at == expected
+
+
+async def test_add_watch_rejects_expiry_in_the_past_with_422() -> None:
+    repo = FakeAgentRepo()
+    with pytest.raises(WatchAlreadyExpired) as excinfo:
+        await AddWatch(repo).execute(
+            agent_id=1, code="600000", expires_at="2026-11-19T15:00:00+08:00", now=NOW
+        )
+    assert excinfo.value.http_status == 422
+    assert repo.watch == []
 
 
 async def test_add_watch_rejects_invalid_condition_with_400() -> None:
@@ -276,7 +295,7 @@ async def test_add_watch_rejects_invalid_expires_at() -> None:
 async def test_add_watch_accepts_naive_expires_at_as_shanghai_wall_time() -> None:
     repo = FakeAgentRepo()
     fact = await AddWatch(repo).execute(
-        agent_id=1, code="600000", expires_at="2026-11-30T15:00:00"
+        agent_id=1, code="600000", expires_at="2026-11-30T15:00:00", now=NOW
     )
     # 不带时区按上海墙上时间解析，落库前统一 UTC（15:00+08:00 == 07:00Z）
     assert fact["expires_at"] == to_beijing_iso(datetime(2026, 11, 30, 7, 0, tzinfo=UTC))

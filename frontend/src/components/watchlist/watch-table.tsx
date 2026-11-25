@@ -20,7 +20,8 @@ import {
   formatPrice,
   formatRatioPct,
 } from "@/lib/format";
-import { formatBeijingTime } from "@/lib/time";
+import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
+import { conditionsText } from "@/lib/watch-conditions";
 import { cn } from "@/lib/utils";
 
 const SOURCE_LABEL: Record<MyWatchItem["source"], string> = {
@@ -73,8 +74,10 @@ export function WatchTable({
           <TableHead className="text-right">现价</TableHead>
           <TableHead className="text-right">涨跌幅</TableHead>
           <TableHead className="hidden text-right md:table-cell">行情时间</TableHead>
+          <TableHead className="hidden lg:table-cell">条件</TableHead>
           <TableHead className="w-[140px]">所属 agent</TableHead>
           <TableHead className="w-[90px]">来源</TableHead>
+          <TableHead className="hidden lg:table-cell">到期</TableHead>
           <TableHead className="hidden md:table-cell">备注</TableHead>
           <TableHead className="w-[60px] text-right">操作</TableHead>
         </TableRow>
@@ -83,6 +86,9 @@ export function WatchTable({
         {items.map((item) => {
           const quote = quotes.get(item.code);
           const isMissing = !quote && missing.includes(item.code);
+          const expired =
+            item.expires_at !== null &&
+            new Date(item.expires_at).getTime() <= Date.now();
           return (
             <TableRow
               key={item.id}
@@ -111,6 +117,15 @@ export function WatchTable({
               <TableCell className="hidden text-right text-xs tabular-nums text-muted-foreground md:table-cell">
                 {isMissing || !quote?.as_of ? "-" : formatBeijingTime(quote.as_of)}
               </TableCell>
+              <TableCell
+                className="hidden max-w-[240px] truncate text-xs text-muted-foreground lg:table-cell"
+                title={conditionsText(item.conditions)}
+              >
+                {conditionsText(item.conditions)}
+                {item.on_trigger === "once" ? (
+                  <span className="ml-1 text-[10px]">· 一次</span>
+                ) : null}
+              </TableCell>
               <TableCell className="max-w-[140px] truncate text-xs">
                 {item.agent_name}
               </TableCell>
@@ -121,6 +136,14 @@ export function WatchTable({
                 >
                   {SOURCE_LABEL[item.source]}
                 </Badge>
+              </TableCell>
+              <TableCell
+                className={cn(
+                  "hidden text-xs tabular-nums lg:table-cell",
+                  expired ? "text-destructive" : "text-muted-foreground"
+                )}
+              >
+                {item.expires_at ? formatBeijingDate(item.expires_at) : "不过期"}
               </TableCell>
               <TableCell className="hidden max-w-[280px] truncate text-xs text-muted-foreground md:table-cell">
                 {item.note || "-"}

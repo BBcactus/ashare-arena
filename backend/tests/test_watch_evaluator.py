@@ -224,6 +224,9 @@ async def test_hit_publishes_targeted_event_and_wakes_owner() -> None:
     assert store.events[0].type == "market.watch_hit"
     assert store.events[0].payload["target_agent_id"] == 1
     assert store.events[0].payload["trigger"] == "limit_up"
+    # 事件要能自解释「凭什么算异动」：空条件 + 触发时刻
+    assert store.events[0].payload["conditions"] == []
+    assert store.events[0].payload["triggered_at"] == "2026-11-20T10:00:00+08:00"
     assert store.wakes == [(1, 1)]
 
 
@@ -285,7 +288,8 @@ async def test_non_trading_hours_skips_unless_forced() -> None:
     assert forced.hits == 1
 
 
-async def test_user_source_watch_is_not_evaluated() -> None:
+async def test_user_source_watch_is_evaluated_too() -> None:
+    """用户自选也是提醒：用户建了阈值就得收到事件（否则前端表单等于摆设）。"""
     store = FakeEventStore()
     store.subscribe(1)
     case = EvaluateWatches(
@@ -296,8 +300,9 @@ async def test_user_source_watch_is_not_evaluated() -> None:
 
     result = await case.execute(now=NOW)
 
-    assert result.evaluated == 0
-    assert store.events == []
+    assert result.evaluated == 1
+    assert result.published == 1
+    assert store.events[0].payload["target_agent_id"] == 1
 
 
 async def test_missing_quote_records_gap() -> None:

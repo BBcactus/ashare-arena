@@ -25,7 +25,9 @@ import type {
   MyWatchlistResult,
   QuotesResult,
   SendMessageResult,
+  WatchCondition,
   WatchItem,
+  WatchOnTrigger,
   WatchSource,
 } from "@/lib/agent-types";
 
@@ -414,6 +416,12 @@ export interface AddWatchInput {
   name?: string;
   source?: WatchSource;
   note?: string;
+  /** AND 语义的阈值；不传 = 按涨跌停提醒 */
+  conditions?: WatchCondition[];
+  /** every（默认）/ once（只报一次） */
+  on_trigger?: WatchOnTrigger;
+  /** 到期时间（ISO，须晚于当前）；不传后端默认 30 天 */
+  expires_at?: string;
   /** 写到哪个 agent 名下（用户页面跨 agent 时必须显式指定） */
   agentId: number;
 }

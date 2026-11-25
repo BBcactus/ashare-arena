@@ -39,6 +39,14 @@ _WATCH_TRIGGER_LABELS: dict[str, str] = {
     "limit_down": "跌停",
     "custom": "自定义阈值",
 }
+#: watch 条件的中文口径（与 `app/agent/domain/watch.py` 的 metric 同名同义）
+_WATCH_METRIC_LABELS: dict[str, str] = {
+    "price": "价格",
+    "change_pct": "涨幅",
+    "limit_up": "涨停价",
+    "limit_down": "跌停价",
+}
+_WATCH_OP_LABELS: dict[str, str] = {">=": "≥", "<=": "≤", ">": ">", "<": "<"}
 _OUTCOME_LABELS: dict[str, str] = {
     "acted": "有动作",
     "noop": "空转",
@@ -197,7 +205,10 @@ def _render_limit_down(payload: dict[str, Any]) -> tuple[str, str]:
 def _render_watch_hit(payload: dict[str, Any]) -> tuple[str, str]:
     code, name = _text(payload, "code"), _text(payload, "name")
     trigger = _text(payload, "trigger")
+    conditions = _watch_conditions(payload.get("conditions"))
     detail = [_WATCH_TRIGGER_LABELS.get(trigger, trigger)] if trigger else []
+    if conditions:
+        detail.append(conditions)
     summary = _join(
         f"现价 {_price(payload.get('price'))} 元" if payload.get("price") is not None else "",
         f"涨幅 {_percent(payload.get('change_pct'))}" if payload.get("change_pct") is not None else "",
@@ -205,6 +216,29 @@ def _render_watch_hit(payload: dict[str, Any]) -> tuple[str, str]:
     return _head(code, name, "观察池命中", [item for item in detail if item]), clip(
         summary, SUMMARY_MAX
     )
+
+
+def _watch_conditions(raw: Any) -> str:
+    """条件快照 → `涨幅≥5.00%、价格≤10.00`；形状不对就少写，不抛异常。"""
+    if not isinstance(raw, list):
+        return ""
+    parts: list[str] = []
+    for condition in raw:
+        if not isinstance(condition, dict):
+            continue
+        metric = _flatten(condition.get("metric"))
+        op = _WATCH_OP_LABELS.get(_flatten(condition.get("op")), "")
+        label = _WATCH_METRIC_LABELS.get(metric, metric)
+        if not label or not op:
+            continue
+        value = (
+            _percent(condition.get("value"))
+            if metric == "change_pct"
+            else _price(condition.get("value"))
+        )
+        if value:
+            parts.append(f"{label}{op}{value}")
+    return clip("、".join(parts), SUMMARY_MAX)
 
 
 def _render_sector_surge(payload: dict[str, Any]) -> tuple[str, str]:
