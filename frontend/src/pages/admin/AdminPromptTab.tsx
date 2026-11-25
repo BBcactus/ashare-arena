@@ -13,6 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
+import { Markdown } from "@/components/ui/markdown";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Pagination } from "@/components/ui/pagination";
@@ -403,7 +404,7 @@ export function PromptTab({ agentId }: { agentId: number }) {
                       </Button>
                     </TableCell>
                     <TableCell className="text-muted-foreground">
-                      <div>{formatBeijingTime(row.ingested_at)}</div>
+                      <div>{formatBeijingTime(row.ingested_at, { date: true })}</div>
                       {row.run_id != null ? (
                         <div className="text-xs">run #{row.run_id}</div>
                       ) : null}
@@ -544,7 +545,7 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
         </div>
 
         <div className="grid grid-cols-2 gap-3">
-          <Meta label="时间">{formatBeijingTime(detail.ingested_at)}</Meta>
+          <Meta label="时间">{formatBeijingTime(detail.ingested_at, { date: true })}</Meta>
           <Meta label="会话">
             <span className="font-mono text-xs">{detail.session_id || "—"}</span>
           </Meta>
@@ -600,7 +601,9 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
                       data-state={highlight === blockKey ? "selected" : undefined}
                       onClick={() => setHighlight(blockKey)}
                     >
-                      <TableCell className="text-sm">{section.title || section.key}</TableCell>
+                      <TableCell>
+                        <Markdown>{section.title || section.key}</Markdown>
+                      </TableCell>
                       <TableCell className="text-xs text-muted-foreground">
                         {labelOf(PROMPT_SECTION_SOURCE_LABEL, section.source) || "—"}
                       </TableCell>
@@ -638,14 +641,16 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
                 )}
               >
                 {block.title && block.title !== "（无归属）" ? (
-                  <div className="mb-1 flex items-center gap-2 text-xs text-muted-foreground">
-                    <span className="font-medium text-foreground">{block.title}</span>
+                  <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    {block.text.trimStart().split("\n", 1)[0].trimEnd() !== block.title.trim() ? (
+                      <Markdown className="text-xs font-medium text-foreground">
+                        {block.title}
+                      </Markdown>
+                    ) : null}
                     <span>{labelOf(PROMPT_SECTION_SOURCE_LABEL, block.source)}</span>
                   </div>
                 ) : null}
-                <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">
-                  {block.text}
-                </pre>
+                <Markdown className="text-xs">{block.text}</Markdown>
               </div>
             ))}
             {hiddenCount > 0 ? (

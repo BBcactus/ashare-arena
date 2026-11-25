@@ -2850,3 +2850,32 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 门禁：`pytest -q` **2357 passed, 1 skipped**；`ruff check app tests` → **All checks passed**；`scripts/check_docs.py` → **0 error(s), 0 warning(s)**；无迁移，`alembic heads` 仍是单头 `20261224_sector_flow_recon`。
 - CI 收尾（2026-11-25）：真库整表断言用例挂 `@pytest.mark.env_data`。CI 是 `alembic upgrade head` 后的空库，`margin_trade_daily` 一行没有，原先「表里必须有行」的断言在空库下必红（PR #56 backend job：`tests/test_margin_units.py:189: AssertionError: margin_trade_daily 没有行，无法验证口径`）。标记后由 `tests/conftest.py` 的 `pytest_collection_modifyitems` 在 `ARENA_TEST_ALLOW_EMPTY_DB=1` 且 `securities` / `kline_daily` 无行时带原因 skip；本机默认模式照跑（9 passed，不许因标记跳过），空库模式 8 passed / 1 skipped（`-rs` 显示 conftest 的 skip 原因）。纯函数与构造数据用例不挂标记。
 - 剩余风险：①dev 库的 `alembic_version` 已是 `20261224_sector_flow_recon`（声称 head），但实际没有 `margin_trade_daily`、仍是 `margin_north_daily` 且北向三列未删——item 148 的重命名迁移在这台库上没有真正生效（环境漂移；按任务要求未对真库执行 upgrade，脚本与真库测试对两种表名都兼容，修后的行在 RENAME 后会原样带过去）；②11-09 那一行仍是全 NULL（源库缺数，不是单位问题），历史序列会缺一天；③守卫是数量级判断，若哪天全市场两融余额真的跌破 10 亿元会误拒（A 股不可能，届时调 `MARGIN_YUAN_FLOOR`）；④脚本按 `[1e9, 1e14]` 圈定「像元」的区间，恰好落在这个区间外的脏值只报不改。
+
+
+### 2026-11-25 · 管理后台 Agent 运行详情、记忆阅读与成本分项
+
+- 运行账支持点击或键盘打开详情，展示会话、状态、授权、起止时间、耗时、失败原因、心跳和单次 Token 分项。
+- 记忆页按立场、议程、判断和计划分区显示摘要；点击阅读完整 Markdown、证据和计划条件。
+- 成本接口按北京时间运行开始日汇总实测输入、输出、缓存读写；页面展示今日与逐日明细和缓存命中率。未计量运行不参与分项及命中率，无明细显示占位。
+- 验证：后端成本与运行接口真库测试 5 项、前端测试 168 项通过；ruff、前端 lint、typecheck 与 build 通过；本地页面核对运行详情、记忆与成本视图。
+
+
+### 2026-11-26 · 后台 Agent 在线状态改用 listener 心跳
+
+- 根因：后台 Agent 列表和总览将最近唤醒时间当作在线状态；空闲但持续发送心跳的 listener 会被误报离线。检查 dev 库时，awu-alpha / awu-beta 的心跳均在 90 秒 TTL 内。
+- 修正：Agent 聚合优先按 `bridge_channel.last_seen_at` 的 90 秒 TTL 判在线，只有没有 listener 通道记录的旧 agent 才回退到唤醒时间；响应追加最近 listener 心跳时间。
+- 验证：新增三条在线判定测试（新鲜、超时、无心跳回退），后端测试与 ruff 通过；直接读取后台 Agent 列表接口确认两只测试 agent 均返回 online。
+
+
+### 2026-11-26 · 事件订阅清单改为响应式摘要卡片
+
+- 订阅页从多列挤压表格改成响应式 Agent 卡片，事件优先显示中文名并保留代码，过长订阅折叠为数量提示；优先级固定单行。
+- 预算字段翻译成人话并格式化静默时段、合并窗口和 Token 上限；条件摘要限宽显示，点击卡片仍可查看完整详情。
+- 验证：本地 933px 页面核对；前端 typecheck、lint、168 项测试与生产构建通过。
+
+
+### 2026-11-26 · 后台 Agent 详情改为独立页面
+
+- Agent 列表行导航到 `/admin/agents/{id}`，保留原有概览、风控、凭据、运行账、成本、Prompt、记忆、审计标签与操作；标签状态写入查询参数，链接可直达。
+- 运行账关联 `wake_queue` 与原事件，预览显示事件中文类型和完整日期时间；列表、审计、凭据与 Prompt 时间统一补日期。
+- 验证：后台页面实际点开 awu-beta 并检查运行账；前端 typecheck/lint/build 与后端关联类型用例通过。

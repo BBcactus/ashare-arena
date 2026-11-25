@@ -32,16 +32,18 @@ from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
 from app.competition.infrastructure.models import Contest, ContestEntry
 from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
+from app.identity.application.presence import ONLINE_TTL_SECONDS, is_online
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.domain.models import ApiKey, Mandate
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.models import AgentPlaybookLink as AgentPlaybookLinkRow
 from app.identity.infrastructure.models import UserAccount as UserAccountRow
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.domain.budget import BudgetLimits, day_start
 from app.shared.events.domain.usage import UsageSummary
-from app.shared.events.infrastructure.models import RunRecord, WakePolicy, WakeQueue
+from app.shared.events.infrastructure.models import Event, RunRecord, WakePolicy, WakeQueue
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
@@ -68,7 +70,7 @@ _MandateDep = Annotated[AdminPrincipal, Depends(require_admin("risk:mandate:writ
 _CredentialDep = Annotated[AdminPrincipal, Depends(require_admin("agent:credential:rotate"))]
 _AuditDep = Annotated[AdminPrincipal, Depends(require_admin("audit:log:read"))]
 
-# 存活判定没有心跳字段，按最近一次唤醒时间推（口径写进 docs/admin-console.md）
+# 没有 listener 心跳记录的旧 agent，继续用最近唤醒作为降级口径。
 ONLINE_WINDOW = timedelta(minutes=2)
 IDLE_WINDOW = timedelta(minutes=10)
 PENDING_STATUSES = ("queued", "claimed", "running")
@@ -91,6 +93,24 @@ def _liveness(last_started: datetime | None, *, running: bool, now: datetime) ->
     if age <= IDLE_WINDOW:
         return "idle"
     return "offline"
+
+
+def _agent_liveness(
+    last_started: datetime | None,
+    *,
+    running: bool,
+    listener_seen_at: datetime | None,
+    has_listener_channel: bool,
+    now: datetime,
+) -> str:
+    """优先按 listener 心跳判在线；只有没有心跳通道记录时才退回唤醒时间。"""
+    if has_listener_channel:
+        return (
+            "online"
+            if is_online(listener_seen_at, now=now, ttl_seconds=ONLINE_TTL_SECONDS)
+            else "offline"
+        )
+    return _liveness(last_started, running=running, now=now)
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -120,6 +140,9 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, An
     }
     for agent in agents:
         core[agent.id]["owner_username"] = owners.get(agent.owner_user_id)
+
+    # listener 心跳才代表执行端在线；最近唤醒只是旧 agent / 未安装 listener 时的降级信号。
+    listener_channels = await SqlIdentityRepository(session).list_channels(ids, kind="listener")
 
     # 附加打法（item 122）：一次查完，避免逐 agent 查询
     additional: dict[int, list[int]] = {}
@@ -253,11 +276,19 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, An
 
     for agent in agents:
         account_id, is_default = bindings.get(agent.id, (None, False))
+        listener = listener_channels.get(agent.id)
+        listener_seen_at = getattr(listener, "last_seen_at", None)
+        liveness = _agent_liveness(
+            last_runs.get(agent.id),
+            running=agent.id in running,
+            listener_seen_at=listener_seen_at,
+            has_listener_channel=listener is not None,
+            now=now,
+        )
         core[agent.id].update(
             {
-                "liveness": _liveness(
-                    last_runs.get(agent.id), running=agent.id in running, now=now
-                ),
+                "liveness": liveness,
+                "listener_last_seen_at": _iso(listener_seen_at),
                 "last_wake_at": _iso(last_runs.get(agent.id)),
                 "pending_events": int(pending.get(agent.id, 0)),
                 "dead_events": int(dead.get(agent.id, 0)),
@@ -301,6 +332,7 @@ def _agent_payload(agent: AgentRow, core: dict[str, Any]) -> dict[str, Any]:
         "status": agent.status,
         "deleted_at": _iso(agent.deleted_at),
         "liveness": core.get("liveness", "offline"),
+        "listener_last_seen_at": core.get("listener_last_seen_at"),
         "auto_level": agent.auto_level,
         "autoexec_enabled": agent.autoexec_enabled,
         "engine": agent.engine,
@@ -639,12 +671,36 @@ async def admin_agent_runs(
                 )
             ).scalars()
         )
+        wake_ids = [
+            int(run.session_id.removeprefix("wake:"))
+            for run in rows
+            if run.session_id.startswith("wake:")
+            and run.session_id.removeprefix("wake:").isdigit()
+        ]
+        wake_event_types = {}
+        if wake_ids:
+            wake_event_types = dict(
+                (
+                    await session.execute(
+                        select(WakeQueue.id, Event.type)
+                        .join(Event, Event.id == WakeQueue.event_id)
+                        .where(
+                            WakeQueue.agent_id == agent_id,
+                            WakeQueue.id.in_(wake_ids),
+                        )
+                    )
+                ).all()
+            )
     items = [
         {
             "id": r.id,
             "session_id": r.session_id,
+            "event_type": wake_event_types.get(
+                int(r.session_id.removeprefix("wake:"))
+            ) if r.session_id.startswith("wake:") and r.session_id.removeprefix("wake:").isdigit() else None,
             "state": r.state,
             "outcome": r.outcome,
+            "failure_reason": r.failure_reason,
             "origin": r.origin,
             "access": r.access,
             "token_used": int(r.token_used),
@@ -661,6 +717,7 @@ async def admin_agent_runs(
             "room_id": r.room_id,
             "started_at": _iso(r.started_at),
             "ended_at": _iso(r.ended_at),
+            "last_heartbeat_at": _iso(r.last_heartbeat_at),
         }
         for r in rows
     ]
@@ -712,6 +769,15 @@ async def admin_agent_cost(
                         .filter(RunRecord.token_measured.is_(True))
                         .label("measured_runs"),
                         func.coalesce(func.sum(RunRecord.token_billed), 0).label("tokens"),
+                        *[
+                            func.coalesce(
+                                func.sum(getattr(RunRecord, field))
+                                .filter(RunRecord.token_measured.is_(True)), 0,
+                            ).label(field)
+                            for field in (
+                                "token_input", "token_output", "token_cache_read", "token_cache_write"
+                            )
+                        ],
                     )
                     .where(
                         RunRecord.agent_id == agent_id,
@@ -726,12 +792,19 @@ async def admin_agent_cost(
         policy.budget if policy is not None else None
     )
     billed = today.billed
+    usage_fields = ("token_input", "token_output", "token_cache_read", "token_cache_write")
+    today_usage = next(
+        ({field: int(getattr(row, field)) for field in usage_fields}
+         for row in series if row.day.date() == window_start.date()),
+        dict.fromkeys(usage_fields, 0),
+    )
     fact = {
         "agent_id": agent_id,
         "agent_name": agent.name,
         "day": window_start.date().isoformat(),
         "today": {
             **today.as_dict(),
+            **today_usage,
             "skipped_wakes": int(skipped_today or 0),
         },
         "limits": {
@@ -756,6 +829,7 @@ async def admin_agent_cost(
                 "runs": int(row.runs),
                 "measured_runs": int(row.measured_runs),
                 "total_tokens": int(row.tokens),
+                **{field: int(getattr(row, field)) for field in usage_fields},
             }
             for row in series
         ],

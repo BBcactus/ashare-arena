@@ -456,6 +456,8 @@ export interface AdminAgentRow {
   deleted_at: string | null;
   /** 存活推导：online / idle / offline。 */
   liveness: string;
+  /** 最近一次 listener 心跳；为空时该 agent 没有 listener 通道记录。 */
+  listener_last_seen_at?: string | null;
   auto_level: string;
   autoexec_enabled: boolean;
   engine: string | null;
@@ -491,8 +493,13 @@ export interface AdminAgentDetail extends AdminAgentRow {
 export interface AdminAgentRun {
   id: number;
   session_id: string;
+  /** 由 wake:<id> 关联到的原始事件类型；手动/历史孤儿轮次可能为空。 */
+  event_type?: string | null;
   state: string;
   outcome: string | null;
+  failure_reason?: string | null;
+  last_heartbeat_at?: string | null;
+  token_live?: number;
   origin: string;
   access: string;
   /** 计入预算的 token（实测值；未计量轮次是估算值）。 */
@@ -513,7 +520,14 @@ export interface AdminAgentRun {
 }
 
 /** 一个 agent 当日用量：实测与未计量估算分开给，避免「已用 0」的两种含义混淆。 */
-export interface AdminAgentCostToday {
+export interface AdminAgentTokenBreakdown {
+  token_input?: number;
+  token_output?: number;
+  token_cache_read?: number;
+  token_cache_write?: number;
+}
+
+export interface AdminAgentCostToday extends AdminAgentTokenBreakdown {
   runs: number;
   measured_runs: number;
   measured_tokens: number;
@@ -525,7 +539,7 @@ export interface AdminAgentCostToday {
   skipped_wakes: number;
 }
 
-export interface AdminAgentCostDay {
+export interface AdminAgentCostDay extends AdminAgentTokenBreakdown {
   date: string;
   runs: number;
   measured_runs: number;

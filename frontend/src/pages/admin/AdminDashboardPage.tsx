@@ -1,330 +1,176 @@
 import { useQuery } from "@tanstack/react-query";
-import {
-  Activity,
-  ArrowRight,
-  CalendarClock,
-  Database,
-  ShieldCheck,
-  Trophy,
-  Users,
-  type LucideIcon,
-} from "lucide-react";
-import type { ReactNode } from "react";
+import { Activity, AlertTriangle, Bot, Coins, Radio, Timer } from "lucide-react";
 import { Link } from "react-router-dom";
 
-import { ADMIN_NAV_ITEMS } from "@/components/admin/admin-nav";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { apiGet } from "@/lib/api";
 import {
-  adminMeQueryOptions,
   fetchHealth,
-  listAdminSessions,
+  listAdminAgentPage,
+  listAdminCostOverview,
+  listAdminDeadLetters,
+  listAdminEvents,
+  listAdminTasks,
 } from "@/lib/admin-api";
-import { CONTEST_STATUS_LABEL, labelOf } from "@/lib/labels";
+import { eventTypeLabel } from "@/lib/event-catalog";
+import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
+import { formatBeijingTime } from "@/lib/time";
 
-interface ContestSummary {
-  id: number;
-  name: string;
-  status: string;
-  start_date: string;
-  end_date?: string | null;
+function formatTokens(value: number) {
+  if (value >= 1e8) return `${(value / 1e8).toFixed(2)}亿`;
+  if (value >= 1e4) return `${(value / 1e4).toFixed(1)}万`;
+  return value.toLocaleString("zh-CN");
 }
 
-interface ContestList {
-  items: ContestSummary[];
-  count: number;
-}
-
-/* 状态中文名用 `lib/labels.ts` 的 `CONTEST_STATUS_LABEL`：这里以前另写了一份，
-   键还是旧的 `pending`，导致 draft/published/applying/settling/archived 裸露英文。 */
-
-/**
- * 切片进度：与 `admin-nav.ts` 的 slice 编号一一对应。
- * 状态以实际交付为准——已交付的别再挂「待建设」，未做的收敛到最后一条。
- */
-const SLICES = [
-  {
-    key: "A",
-    title: "认证底座",
-    detail: "登录 / 会话 / 改密 / 路由守卫",
-    done: true,
-  },
-  {
-    key: "B",
-    title: "只读运营台",
-    detail: "Dashboard / Agent 只读 / 审计只读检索",
-    done: true,
-  },
-  {
-    key: "C",
-    title: "配置与数据接口",
-    detail: "配置中心 / 数据接口",
-    done: true,
-  },
-  {
-    key: "D",
-    title: "比赛与账户",
-    detail: "比赛全流程 / 账户管理",
-    done: true,
-  },
-  {
-    key: "E",
-    title: "事件 / 任务 / 风控",
-    detail: "事件管理 / 任务管理 / kill_switch 与熔断解除",
-    done: true,
-  },
-  {
-    key: "F",
-    title: "账号与策略",
-    detail:
-      "管理员账号 / 审计 trace·导出·来源 IP / 龙头识别打分卡（候选池）/ Role·Playbook 管理",
-    done: true,
-  },
-  {
-    key: "G",
-    title: "通知通道",
-    detail: "通知通道（站内信 ✅ 投递+管理端 / 邮件短信待做）",
-    done: true,
-  },
-  {
-    key: "—",
-    title: "待建设",
-    detail: "watch 自选 · listener 运维化 · 行情遗留与 CI · 优化项",
-    done: false,
-  },
-];
-
-function StatCard({
+function Metric({
   title,
+  value,
+  detail,
   icon: Icon,
-  children,
+  href,
+  alert = false,
 }: {
   title: string;
-  icon: LucideIcon;
-  children: ReactNode;
+  value: string | number;
+  detail: string;
+  icon: typeof Activity;
+  href: string;
+  alert?: boolean;
 }) {
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-        <CardTitle className="text-sm font-medium text-muted-foreground">
-          {title}
-        </CardTitle>
-        <Icon className="h-4 w-4 text-muted-foreground" />
-      </CardHeader>
-      <CardContent>{children}</CardContent>
-    </Card>
+    <Link to={href} className="block min-w-0">
+      <Card className="h-full transition-colors hover:bg-accent/40">
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="text-sm font-medium text-muted-foreground">{title}</CardTitle>
+          <Icon className={`size-4 ${alert ? "text-destructive" : "text-muted-foreground"}`} />
+        </CardHeader>
+        <CardContent>
+          <div className={`text-2xl font-semibold tabular-nums ${alert ? "text-destructive" : ""}`}>{value}</div>
+          <p className="mt-1 truncate text-xs text-muted-foreground">{detail}</p>
+        </CardContent>
+      </Card>
+    </Link>
   );
+}
+
+function LoadingRows() {
+  return <div className="space-y-2">{[0, 1, 2].map((key) => <Skeleton key={key} className="h-10 w-full" />)}</div>;
 }
 
 export function AdminDashboardPage() {
-  const { data: principal } = useQuery(adminMeQueryOptions);
-  const health = useQuery({
-    queryKey: ["admin", "health"],
-    queryFn: fetchHealth,
-    refetchInterval: 30_000,
+  const health = useQuery({ queryKey: ["admin", "health"], queryFn: fetchHealth, refetchInterval: 30_000 });
+  const agents = useQuery({
+    queryKey: ["admin", "dashboard", "agents"],
+    queryFn: () => listAdminAgentPage({ page: 1, page_size: 200 }),
+    refetchInterval: 15_000,
   });
-  const contests = useQuery({
-    queryKey: ["admin", "contests-overview"],
-    queryFn: () => apiGet<ContestList>("/contests", { limit: 20 }),
-    retry: 1,
-  });
-  const sessions = useQuery({
-    queryKey: ["admin", "sessions"],
-    queryFn: listAdminSessions,
-  });
+  const costs = useQuery({ queryKey: ["admin", "dashboard", "cost"], queryFn: () => listAdminCostOverview(1, 50), refetchInterval: 30_000 });
+  const deadLetters = useQuery({ queryKey: ["admin", "dashboard", "dead-letters"], queryFn: () => listAdminDeadLetters(1, 10), refetchInterval: 15_000 });
+  const events = useQuery({ queryKey: ["admin", "dashboard", "events"], queryFn: () => listAdminEvents({ page: 1, page_size: 8 }), refetchInterval: 15_000 });
+  const tasks = useQuery({ queryKey: ["admin", "dashboard", "tasks"], queryFn: listAdminTasks, refetchInterval: 30_000 });
 
-  const contestItems = contests.data?.items ?? [];
-  const running = contestItems.filter((item) => item.status === "running").length;
-  const activeSessions = (sessions.data?.sessions ?? []).filter(
-    (item) => !item.revoked_at && new Date(item.idle_expires_at) > new Date()
-  );
+  const agentRows = agents.data?.items ?? [];
+  const online = agentRows.filter((agent) => agent.liveness === "online").length;
+  const active = agentRows.filter((agent) => agent.status === "active").length;
+  const pendingWakes = agentRows.reduce((total, agent) => total + agent.pending_events, 0);
+  const billed = (costs.data?.items ?? []).reduce((total, item) => total + item.total_tokens, 0);
+  const unmeasured = (costs.data?.items ?? []).reduce((total, item) => total + item.unmeasured_runs, 0);
+  const failingTasks = (tasks.data?.items ?? []).filter((task) => task.last?.state === "error");
+  const queueAgents = agentRows.filter((agent) => agent.pending_events > 0 || agent.dead_events > 0)
+    .sort((a, b) => b.dead_events - a.dead_events || b.pending_events - a.pending_events).slice(0, 6);
 
   return (
-    <div className="space-y-4">
-      <div>
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight">运行总览</h1>
+        <div className="flex items-center gap-2 text-sm">
+          <span className={`size-2 rounded-full ${health.data?.ok ? "bg-down" : "bg-destructive"}`} />
+          <span>{health.isLoading ? "检查中" : health.data?.ok ? "服务正常" : "服务异常"}</span>
+          {health.data?.time ? <span className="text-xs text-muted-foreground">{formatBeijingTime(health.data.time, { date: true })}</span> : null}
+        </div>
       </div>
 
-      {health.isError && (
-        <Alert variant="destructive">
-          <ShieldCheck className="h-4 w-4" />
-          <AlertTitle>后端未连通</AlertTitle>
-          <AlertDescription>{(health.error as Error).message}</AlertDescription>
-        </Alert>
-      )}
-
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard title="系统健康" icon={Activity}>
-          {health.isLoading ? (
-            <Skeleton className="h-7 w-20" />
-          ) : health.data?.ok ? (
-            <div className="space-y-1">
-              <Badge>正常</Badge>
-              <p className="text-xs text-muted-foreground">
-                {health.data.app} · {health.data.env}
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-1">
-              <Badge variant="destructive">异常</Badge>
-              <p className="text-xs text-muted-foreground">健康检查未通过</p>
-            </div>
-          )}
-        </StatCard>
-
-        <StatCard title="当前身份" icon={Users}>
-          <p className="text-lg font-semibold">
-            {principal?.admin.display_name || principal?.admin.username || "—"}
-          </p>
-          <p className="text-xs text-muted-foreground">
-            {principal?.role.name || "—"} · {principal?.permissions.length ?? 0} 个权限点
-          </p>
-        </StatCard>
-
-        <StatCard title="比赛" icon={Trophy}>
-          {contests.isLoading ? (
-            <Skeleton className="h-7 w-16" />
-          ) : contests.isError ? (
-            <p className="text-sm text-muted-foreground">数据未取到</p>
-          ) : (
-            <div className="space-y-1">
-              <p className="text-lg font-semibold">{contests.data?.count ?? 0} 场</p>
-              <p className="text-xs text-muted-foreground">{running} 场进行中</p>
-            </div>
-          )}
-        </StatCard>
-
-        <StatCard title="我的活跃会话" icon={CalendarClock}>
-          {sessions.isLoading ? (
-            <Skeleton className="h-7 w-12" />
-          ) : sessions.isError ? (
-            <p className="text-sm text-muted-foreground">数据未取到</p>
-          ) : (
-            <div className="space-y-1">
-              <p className="text-lg font-semibold">{activeSessions.length} 个</p>
-              <p className="text-xs text-muted-foreground">
-                {activeSessions.find((item) => item.current)?.ip || "当前设备"}
-              </p>
-            </div>
-          )}
-        </StatCard>
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <Metric title="Agent 在线" value={agents.isLoading ? "—" : `${online} / ${active}`} detail={`活跃 ${active} · 当前列表共 ${agents.data?.pagination.total ?? 0} 个`} icon={Bot} href="/admin/agents" />
+        <Metric title="待处理唤醒" value={agents.isLoading ? "—" : pendingWakes} detail="活跃 Agent 队列中的事件" icon={Radio} href="/admin/agents" />
+        <Metric title="死信待处理" value={deadLetters.isLoading ? "—" : deadLetters.data?.total ?? 0} detail="失败投递，可在事件管理中重试" icon={AlertTriangle} href="/admin/events" alert={(deadLetters.data?.total ?? 0) > 0} />
+        <Metric title="今日 Token 记账" value={costs.isLoading ? "—" : formatTokens(billed)} detail={`未计量估算 ${unmeasured} 次 · ${costs.data?.day ?? ""}`} icon={Coins} href="/admin/agents" />
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-4 xl:grid-cols-2">
         <Card>
-          <CardHeader>
-            <CardTitle>权限点</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="flex flex-wrap gap-1.5">
-              {(principal?.permissions ?? []).map((permission) => (
-                <Badge key={permission} variant="outline" className="font-mono text-xs">
-                  {permission}
-                </Badge>
-              ))}
-              {principal?.permissions.length === 0 && (
-                <p className="text-sm text-muted-foreground">无授权</p>
-              )}
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>切片进度</CardTitle>
+          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+            <CardTitle className="text-base">需要关注的任务</CardTitle>
+            <Button asChild size="sm" variant="outline"><Link to="/admin/tasks">全部任务</Link></Button>
           </CardHeader>
           <CardContent className="space-y-2">
-            {SLICES.map((slice) => (
-              <div
-                key={slice.key}
-                className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
-              >
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium">
-                    {slice.key} · {slice.title}
-                  </p>
-                  <p className="truncate text-xs text-muted-foreground">{slice.detail}</p>
-                </div>
-                <Badge variant={slice.done ? "default" : "secondary"}>
-                  {slice.done ? "已交付" : "待建设"}
-                </Badge>
+            {tasks.isLoading ? <LoadingRows /> : tasks.isError ? <p className="text-sm text-destructive">任务状态暂不可用</p> : failingTasks.length ? failingTasks.slice(0, 6).map((task) => (
+              <Link key={task.name} to="/admin/tasks" className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 hover:bg-accent/40">
+                <span className="min-w-0 truncate text-sm font-medium">{task.name}</span>
+                <span className="shrink-0 text-xs text-destructive" title={task.last?.error ?? undefined}>{task.last?.error || "最近执行失败"}</span>
+              </Link>
+            )) : <div className="flex items-center gap-2 py-2 text-sm"><Badge variant="secondary">正常</Badge><span className="text-muted-foreground">没有最近执行失败的任务 · {(tasks.data?.items ?? []).filter((task) => task.running).length} 个正在运行</span></div>}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+            <CardTitle className="text-base">Agent 队列积压</CardTitle>
+            <Button asChild size="sm" variant="outline"><Link to="/admin/agents">Agent 管理</Link></Button>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {agents.isLoading ? <LoadingRows /> : agents.isError ? <p className="text-sm text-destructive">Agent 状态暂不可用</p> : queueAgents.length ? queueAgents.map((agent) => (
+              <Link key={agent.id} to="/admin/agents" className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 hover:bg-accent/40">
+                <span className="min-w-0 truncate text-sm font-medium">{agent.name}</span>
+                <span className="flex shrink-0 items-center gap-2 text-xs">
+                  {agent.pending_events > 0 ? <span className="text-muted-foreground">待处理 {agent.pending_events}</span> : null}
+                  {agent.dead_events > 0 ? <Badge variant="destructive">死信 {agent.dead_events}</Badge> : null}
+                  <Badge variant="outline">{labelOf(AGENT_STATUS_LABEL, agent.status)}</Badge>
+                </span>
+              </Link>
+            )) : <p className="py-2 text-sm text-muted-foreground">当前列表没有积压或死信</p>}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+            <CardTitle className="text-base">最近事件</CardTitle>
+            <Button asChild size="sm" variant="outline"><Link to="/admin/events">事件管理</Link></Button>
+          </CardHeader>
+          <CardContent className="space-y-1">
+            {events.isLoading ? <LoadingRows /> : events.isError ? <p className="text-sm text-destructive">事件流暂不可用</p> : (events.data?.items ?? []).map((event) => (
+              <div key={event.id} className="flex min-w-0 items-center gap-2 border-b py-2 last:border-0">
+                <Badge variant={event.severity === 0 ? "destructive" : "outline"} className="shrink-0 font-normal">{`P${event.severity}`}</Badge>
+                <span className="min-w-0 flex-1 truncate text-sm" title={event.type}>{event.type_label || eventTypeLabel(event.type)}</span>
+                {event.delivery.failed > 0 ? <Badge variant="destructive" className="shrink-0 font-normal">失败 {event.delivery.failed}</Badge> : event.delivery.pending > 0 ? <Badge variant="secondary" className="shrink-0 font-normal">待投递 {event.delivery.pending}</Badge> : null}
+                <time className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatBeijingTime(event.created_at)}</time>
               </div>
             ))}
+            {!events.isLoading && !events.isError && !events.data?.items.length ? <p className="py-2 text-sm text-muted-foreground">暂无事件</p> : null}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+            <CardTitle className="text-base">今日消耗较高</CardTitle>
+            <Button asChild size="sm" variant="outline"><Link to="/admin/agents">查看 Agent</Link></Button>
+          </CardHeader>
+          <CardContent className="space-y-1">
+            {costs.isLoading ? <LoadingRows /> : costs.isError ? <p className="text-sm text-destructive">成本数据暂不可用</p> : (costs.data?.items ?? []).filter((item) => item.total_tokens > 0).slice(0, 6).map((item) => (
+              <div key={item.agent_id} className="flex items-center gap-3 border-b py-2 last:border-0">
+                <span className="min-w-0 flex-1 truncate text-sm font-medium">{item.agent_name}</span>
+                <span className="text-xs text-muted-foreground">实测 {formatTokens(item.measured_tokens)}</span>
+                {item.unmeasured_runs > 0 ? <span className="text-xs text-amber-600">估算 {item.unmeasured_runs} 次</span> : null}
+                <span className="w-16 text-right text-sm tabular-nums">{formatTokens(item.total_tokens)}</span>
+              </div>
+            ))}
+            {!costs.isLoading && !costs.isError && !(costs.data?.items ?? []).some((item) => item.total_tokens > 0) ? <p className="py-2 text-sm text-muted-foreground">今日暂无记账用量</p> : null}
           </CardContent>
         </Card>
       </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>快捷入口</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {ADMIN_NAV_ITEMS.filter((item) => !item.end).map((item) => (
-              <Link
-                key={item.to}
-                to={item.to}
-                className="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm transition-colors hover:bg-accent"
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <item.icon className="h-4 w-4 shrink-0 text-muted-foreground" />
-                  <span className="truncate">{item.label}</span>
-                </span>
-                <Badge variant="outline">切片 {item.slice}</Badge>
-                <ArrowRight className="h-4 w-4 shrink-0 text-muted-foreground" />
-              </Link>
-            ))}
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>最近比赛</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-2">
-          {contests.isLoading ? (
-            <>
-              <Skeleton className="h-10 w-full" />
-              <Skeleton className="h-10 w-full" />
-            </>
-          ) : contests.isError ? (
-            <Alert>
-              <Database className="h-4 w-4" />
-              <AlertTitle>比赛数据未取到</AlertTitle>
-              <AlertDescription>{(contests.error as Error).message}</AlertDescription>
-            </Alert>
-          ) : contestItems.length === 0 ? (
-            <p className="text-sm text-muted-foreground">暂无比赛。</p>
-          ) : (
-            contestItems.slice(0, 5).map((contest) => (
-              <div
-                key={contest.id}
-                className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
-              >
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium">{contest.name}</p>
-                  <p className="text-xs text-muted-foreground">
-                    {contest.start_date}
-                    {contest.end_date ? ` → ${contest.end_date}` : ""}
-                  </p>
-                </div>
-                <Badge variant="secondary">
-                  {labelOf(CONTEST_STATUS_LABEL, contest.status)}
-                </Badge>
-              </div>
-            ))
-          )}
-        </CardContent>
-      </Card>
+      <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Timer className="size-3.5" />运行与队列数据每 15 秒刷新，成本和任务每 30 秒刷新</p>
     </div>
   );
 }

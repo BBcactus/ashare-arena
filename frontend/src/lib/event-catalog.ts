@@ -90,15 +90,22 @@ export function eventSeverityLabel(severity: number): string {
 
 /** 事件类型的中文名；未知类型原样返回（露出 code 比显示「未知」好排查）。 */
 export function eventTypeLabel(type: string): string {
+  if (type === "*") return "全部事件";
+  if (type.endsWith(".*")) return `${eventTypeGroup(type)}全部事件`;
   return EVENT_TYPES.find((item) => item.type === type)?.label ?? type;
 }
 
 /** 事件类型的一句话说明；未知类型返回空串。 */
 export function eventTypeDescription(type: string): string {
+  if (type === "*") return "订阅全部类型的事件";
+  if (type.endsWith(".*")) return `订阅 ${type.slice(0, -1)} 下的全部事件`;
   return EVENT_TYPES.find((item) => item.type === type)?.description ?? "";
 }
 
 export function eventTypeGroup(type: string): string {
+  if (type === "*") return "全部事件";
   const prefix = type.split(".")[0] ?? "";
-  return EVENT_TYPES.find((item) => item.type === type)?.group ?? prefix;
+  return EVENT_TYPES.find((item) => item.type === type)?.group
+    ?? EVENT_TYPES.find((item) => item.type.startsWith(`${prefix}.`))?.group
+    ?? prefix;
 }

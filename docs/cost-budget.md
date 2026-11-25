@@ -104,6 +104,13 @@ CLI 没报 usage 时（老版本 listener、未知 CLI、进程被杀来不及�
 `today` 一律分实测与估算两栏（`measured_*` / `unmeasured_*`），`measured` 布尔表示「今天全是实测值」。
 不分栏的「今天用了 23 万」在有一半是估算时是误导。
 
+管理后台成本页的 `today` 和 `days[]` 另带 `token_input`、`token_output`、
+`token_cache_read`、`token_cache_write`，只汇总 `token_measured=true` 的运行，按北京时间的运行开始日分组。
+缓存命中率 = `token_cache_read / (token_input + token_cache_read + token_cache_write)`；
+分母不含输出。无实测运行、缺少明细或分母为零时显示「—」，估算不参与命中率。
+运行账可点击打开单次详情，展示会话、时间、失败原因、心跳、预算记账与上述实测分项；
+接口额外返回 `failure_reason`、`last_heartbeat_at`。
+
 ## 5. 本片的边界（S1 没做，S2–S5 依赖）
 
 1. **没有站内信模板**：`budget.exceeded` 只进事件流 + 后台接口，不发通知。要做站内信要动

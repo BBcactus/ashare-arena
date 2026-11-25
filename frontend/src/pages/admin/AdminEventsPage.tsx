@@ -72,6 +72,7 @@ import {
 import {
   EVENT_TYPES,
   MANUAL_PUBLISH_SEVERITIES,
+  eventTypeDescription,
   eventTypeLabel,
 } from "@/lib/event-catalog";
 import {
@@ -712,15 +713,39 @@ function DeadLettersTab() {
 
 /* ---------------------------------- 订阅 ---------------------------------- */
 
-/** `budget` / `where` 是自由 JSON：压成一串 `k=v`，空对象给 `—`。 */
+const SUBSCRIPTION_FIELD_LABEL: Record<string, string> = {
+  coalesce_ms: "合并窗口",
+  quiet_hours: "静默时段",
+  max_wakes_per_day: "每日唤醒上限",
+  max_tokens_per_day: "每日 Token 上限",
+};
+
+function subscriptionValue(key: string, value: unknown): string {
+  if (key === "quiet_hours" && Array.isArray(value) && value.length === 2) {
+    return `${String(value[0]).padStart(2, "0")}:00–${String(value[1]).padStart(2, "0")}:00`;
+  }
+  if (key === "coalesce_ms" && typeof value === "number") {
+    return value >= 1000 ? `${value / 1000} 秒` : `${value} 毫秒`;
+  }
+  if (key === "max_tokens_per_day" && typeof value === "number" && value >= 10000) {
+    return `${(value / 10000).toFixed(value % 10000 === 0 ? 0 : 1)} 万`;
+  }
+  if (value === null || value === undefined) return "—";
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
+function subscriptionEntries(value: Record<string, unknown>) {
+  return Object.entries(value ?? {}).map(([key, item]) => ({
+    key,
+    label: SUBSCRIPTION_FIELD_LABEL[key] ?? key,
+    value: subscriptionValue(key, item),
+  }));
+}
+
+/** `budget` / `where` 是自由 JSON；压成标签-值对，保留未知字段便于排查。 */
 function formatConditions(value: Record<string, unknown>): string {
-  const entries = Object.entries(value ?? {});
-  if (entries.length === 0) return "—";
-  return entries
-    .map(([key, item]) =>
-      `${key}=${typeof item === "object" ? JSON.stringify(item) : String(item)}`
-    )
-    .join(" · ");
+  const entries = subscriptionEntries(value);
+  return entries.length ? entries.map(({ label, value: item }) => `${label} ${item}`).join(" · ") : "—";
 }
 
 /** 通配（`market.*`）用实心 badge 区分，精确类型用描边。 */
@@ -728,9 +753,11 @@ function SubscriptionBadge({ pattern }: { pattern: string }) {
   return (
     <Badge
       variant={pattern.includes("*") ? "secondary" : "outline"}
-      className="text-[10px] font-normal"
+      className="gap-1 font-normal"
+      title={eventTypeDescription(pattern) || pattern}
     >
-      {pattern}
+      <span>{eventTypeLabel(pattern)}</span>
+      <span className="font-mono text-[10px] text-muted-foreground">{pattern}</span>
     </Badge>
   );
 }
@@ -843,65 +870,61 @@ function SubscriptionsTab({
                 : "还没有任何 agent 配置订阅"}
             </p>
           ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Agent</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead>订阅</TableHead>
-                  <TableHead>优先级</TableHead>
-                  <TableHead>预算</TableHead>
-                  <TableHead>条件</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {items.map((row) => {
-                  // `agent` 行已不存在：整行置灰并明说，别让管理员以为这是个真 agent
-                  const orphan = row.agent_name === null;
-                  return (
-                    <TableRow
-                      key={row.agent_id}
-                      className={cn("cursor-pointer", orphan && "opacity-60")}
-                      onClick={() => setSelected(row.agent_id)}
-                    >
-                      <TableCell className="text-sm">
-                        <span className="flex items-center gap-1.5">
-                          {row.agent_name ?? (
-                            <span className="text-muted-foreground">
-                              #{row.agent_id}
-                            </span>
-                          )}
-                          {orphan ? (
-                            <Badge variant="outline" className="text-xs">
-                              agent 已删除
-                            </Badge>
-                          ) : null}
-                        </span>
-                      </TableCell>
-                      <TableCell>
-                        <AgentStatusBadge status={row.agent_status} />
-                      </TableCell>
-                      <TableCell>
-                        <span className="flex flex-wrap gap-1">
-                          {row.on.map((pattern) => (
-                            <SubscriptionBadge key={pattern} pattern={pattern} />
-                          ))}
-                        </span>
-                      </TableCell>
-                      <TableCell className="text-sm">
+            <div className="grid gap-2 p-3 md:grid-cols-2">
+              {items.map((row) => {
+                const orphan = row.agent_name === null;
+                const visiblePatterns = row.on.slice(0, 8);
+                const budget = subscriptionEntries(row.budget);
+                const conditions = subscriptionEntries(row.where);
+                return (
+                  <Button
+                    key={row.agent_id}
+                    type="button"
+                    variant="ghost"
+                    className={cn(
+                      "h-auto min-w-0 flex-col items-stretch gap-3 whitespace-normal rounded-md border px-3 py-3 text-left font-normal hover:bg-accent/40",
+                      orphan && "opacity-60",
+                    )}
+                    aria-label={`查看 ${row.agent_name ?? `已删除 Agent ${row.agent_id}`} 的订阅详情`}
+                    onClick={() => setSelected(row.agent_id)}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+                        {row.agent_name ?? `#${row.agent_id}`}
+                      </span>
+                      {orphan ? <Badge variant="outline" className="shrink-0">已删除</Badge> : null}
+                      <AgentStatusBadge status={row.agent_status} />
+                      <Badge variant="secondary" className="shrink-0 whitespace-nowrap font-normal">
                         {labelOf(SEVERITY_LABEL, String(row.priority))}
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {formatConditions(row.budget)}
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {formatConditions(row.where)}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
+                      </Badge>
+                    </span>
+
+                    <span className="flex w-full flex-wrap gap-1.5">
+                      {visiblePatterns.map((pattern) => (
+                        <SubscriptionBadge key={pattern} pattern={pattern} />
+                      ))}
+                      {row.on.length > visiblePatterns.length ? (
+                        <Badge variant="outline" className="font-normal">+{row.on.length - visiblePatterns.length}</Badge>
+                      ) : null}
+                    </span>
+
+                    <span className="grid w-full gap-x-3 gap-y-1 border-t pt-2 text-xs sm:grid-cols-2">
+                      <span className="min-w-0">
+                        <span className="mr-1 text-muted-foreground">预算</span>
+                        {budget.length ? budget.slice(0, 2).map(({ key, label, value }) => (
+                          <span key={key} className="mr-2 inline-block max-w-full truncate align-bottom text-foreground" title={`${label}: ${value}`}>{label} {value}</span>
+                        )) : <span className="text-muted-foreground">—</span>}
+                        {budget.length > 2 ? <span className="text-muted-foreground">+{budget.length - 2}</span> : null}
+                      </span>
+                      <span className="min-w-0 truncate" title={formatConditions(row.where)}>
+                        <span className="mr-1 text-muted-foreground">条件</span>
+                        <span className="text-foreground">{conditions.length ? formatConditions(row.where) : "—"}</span>
+                      </span>
+                    </span>
+                  </Button>
+                );
+              })}
+            </div>
           )}
           {subscriptions.data ? (
             <div className="px-4 pb-3 pt-1">

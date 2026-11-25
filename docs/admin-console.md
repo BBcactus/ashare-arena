@@ -154,7 +154,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.2 Agent 管理（agent + identity）
 
-> **已落地（2026-11-22）**：`/admin/agents` 页面 + `/api/v1/admin/agents`、`/agents/{id}`、`/agents/{id}/runs|memory|audit` 只读；写侧落了 `PATCH /agents/{id}`（角色 + 打法绑定）、`PATCH /agents/{id}/status`（暂停/恢复/停用）、`PATCH /agents/{id}/mandate`（风控四项 + 自动执行开关）、`GET /agents/{id}/apikeys` 与 `POST /agents/{id}/apikeys/{key_id}/revoke`（凭据）。读 `agent:agent:read`（审计子页另要 `audit:log:read`），绑定 `agent:agent:write`，状态 `agent:agent:freeze`，mandate `risk:mandate:write`，凭据 `agent:credential:rotate`（`operator` 角色默认全有，见迁移 `20261120_b7c1d2e3f4a5` / `20261201_agentperm01`）。列表按统一分页内核 `page/page_size`。**强制撤销全部 session / 重签 apikey 仍未建设**。
+> **已落地（2026-11-22）**：`/admin/agents` Agent 列表 + `/admin/agents/{id}` 独立详情页（概览 / 风控 / 凭据 / 运行账 / 成本 / Prompt / 记忆 / 审计），以及 `/api/v1/admin/agents`、`/agents/{id}`、`/agents/{id}/runs|memory|audit` 只读；写侧落了 `PATCH /agents/{id}`（角色 + 打法绑定）、`PATCH /agents/{id}/status`（暂停/恢复/停用）、`PATCH /agents/{id}/mandate`（风控四项 + 自动执行开关）、`GET /agents/{id}/apikeys` 与 `POST /agents/{id}/apikeys/{key_id}/revoke`（凭据）。读 `agent:agent:read`（审计子页另要 `audit:log:read`），绑定 `agent:agent:write`，状态 `agent:agent:freeze`，mandate `risk:mandate:write`，凭据 `agent:credential:rotate`（`operator` 角色默认全有，见迁移 `20261120_b7c1d2e3f4a5` / `20261201_agentperm01`）。列表按统一分页内核 `page/page_size`。**强制撤销全部 session / 重签 apikey 仍未建设**。
 
 | 功能 | 说明 |
 |---|---|
@@ -162,7 +162,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 详情 · 概览 | 归属、角色、打法、执行端（engine + 绑定时间）、资金（现金 / 市值 / 总资产 / 今日盈亏 / 缺价只数）、mandate 四项上限、唤醒订阅 |
 | 详情 · 风控 | mandate 四项编辑：比例按百分数输入（`0.2` 显示 `20`），`max_position_pct <= max_gross_pct` 交叉校验，保存后重取详情 |
 | 详情 · 凭据 | 该 agent principal 名下 apikey：名称 / 状态 / 最后使用 / 创建时间 + 逐把吊销（已吊销置灰）；库里只有 sha256，**无明文可查看** |
-| 详情 · 运行账 | `run_record` 分页：状态、结果、来源、权限档（full/held）、耗词、起止时间 |
+| 详情 · 运行账 | `run_record` 分页：触发事件类型、状态、结果、来源、权限档（full/held）、耗词、起止日期时间；通过 `session_id=wake:{id}` 关联 `wake_queue` 与原事件 |
 | 详情 · 记忆 | desk（立场 / 自选 / 未决问题 / 约束）、未完成 agenda、最近 note（信心）、未结束 plan 只读浏览 |
 | 详情 · 审计 | 该 agent 的 `audit_log` 流水（`subject_type='agent'`） |
 | 详情 · Prompt | 只读审计：轮次列表（时间 / 变体 / 会话 / 来源 / 字数 / 组装）→ 详情（完整正文 + 分段表 + 会话事实）→ 两轮 diff。契约见 `prompt-management.md` §8–§10 与 `api-reference.md` 的 admin prompts 四端点 |
@@ -175,7 +175,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - **状态机**（`PATCH /agents/{id}/status`，审计 `agent.status_changed`）：只允许 `active→paused`、`paused→active`、`active|paused→disabled`。`disabled` 是终态——连「再停一次」也返回 409 `agent.status_terminal`，因为重复点不该得到成功回执；要恢复只能走吊销凭据 + 重新接入。目标等于当前是幂等成功（`changed=false`，不写库、不发事件）。库里若存了枚举外的值，返回 409 `agent.status_invalid` 而不是替他猜一个目标态。
 - **mandate**（`PATCH /agents/{id}/mandate`，审计 `risk.mandate.updated`）：五个字段（四个风控比例/笔数 + `autoexec_enabled`）都可选，只改传了的；比例先按列精度 `0.0001` 量化再校验 `(0, 1]`（否则 `0.00001` 会以 0 落库），越界 422 `agent.mandate_invalid`。交叉校验 `max_position_pct <= max_gross_pct` 用的是**合并后的值**——只改 gross 时旧 position 也参与判断，否则单票上限能大于总仓上限；不合法 422 `agent.mandate_inconsistent`。
 - **apikey**：列表只回 `id/name/status/expires_at/last_used_at/created_at/revoked_at`，**永不返回 `key_hash`**，也不提供明文查看（签发时才有一次）。吊销只置 `status='revoked'` + `revoked_at`，不删行（审计要留痕）；已吊销再吊销返回成功（`changed=false`）。跨 agent 的 `key_id` 与不存在的 `key_id` 同一个 404 `apikey.not_found`，不泄露别的 agent 有没有这把 key。审计 `admin.apikey.revoke`。
-- **存活口径**：看 `run_record` 最近一次开始/结束时间与 `wake_queue` 的排队情况——2 分钟内 `online`、10 分钟内 `idle`、否则 `offline`，不新增心跳列。`pending_events` 只数 `queued/claimed/running`，死信单独给 `dead_events`。
+- **存活口径**：优先看 `bridge_channel(kind=listener).last_seen_at`，90 秒内 `online`，超时为 `offline`；只有没有 listener 通道记录的旧 agent 才按最近唤醒时间降级判断（2 分钟内 `online`、10 分钟内 `idle`、否则 `offline`）。`pending_events` 只数 `queued/claimed/running`，死信单独给 `dead_events`。
 - **资金口径**：总资产 = 现金 + 持仓市值（持仓按最新价，缺价写 `unpriced` 计数、不当 0）；今日盈亏 = 现值 − 当日开盘快照（`day_start_equity`），跨日快照未生成时返回 `null`，前端显示「—」而不是 0。
 - **账户选取**：优先 `is_default`，没有默认账户时取最早绑定；一个 agent 多账户时列表只显示这一个，详情里也是。
 - **跨域只读聚合放在 api 层**（identity / trading / shared.events / agent 四域一次组装），不往各领域里塞「只为后台服务」的仓储方法。
