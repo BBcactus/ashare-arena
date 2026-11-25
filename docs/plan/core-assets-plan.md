@@ -451,7 +451,7 @@ backend/app/marketdata/domain/snapshot.py:99:class QuoteSnapshotRepositoryPort(P
 | **S2 listener 传输边界** | 把 CLI/ACP 的分支收进 `AgentTransport`，为长连接机器人留位 | `agent/listener/daemon.py`（只依赖边界）、`runner.py`/`acp/transport.py`（各包一个实现）、新增 `agent/listener/transport.py`（Protocol/工厂）、`backend/tests/test_acp_transport.py` + 新增 conformance | CLI/ACP 行为不变；`transport=auto` 仍按原顺序探测降级；新增一个 robot 的空实现能通过同一组 conformance；turn 事件 kind 不变 | 中：动的是唤醒执行端，需回归 listener 全链路 |
 | **S3 Level2 契约** | 只定 `Level2Port` 与 gap 码，不接供应商 | `marketdata/domain/ports.py`（新增 Protocol）、`marketdata/domain/models.py`（tick 模型）、`docs/data-source-port.md`、`docs/data-source-adapter.md`、新增 conformance 测试骨架 | 文档与 Protocol 一致；无配置时不启用；回落到五档并标 `feed=snapshot`；缺口/断流错误码有测试 | 低：不接线，只定契约 |
 | **S4 排队/成交模型设计** | 决定打板单语义：产品声明 or 补排队模型 | `trading/domain/matching.py`（仅设计稿与测试先行）、`docs/trading-engine.md`、`docs/trading-rules-reference.md`、`backend/tests/test_trading_matching.py` | owner 选择一条路；若补模型，需先有封单量/队列位置数据源与 fixture；`book.limit_up` 口径有测试锁定 | 中高：改变产品语义，必须先拍板 |
-| **S5 事件存储 conformance** | 不拆 port，先把三类语义断言写出来 | `backend/tests/test_event_store_conformance.py`（新建）、`docs/architecture.md`/`docs/agent-wake-flow.md` | 事件日志/唤醒队列/运行账三类断言独立；未来第二个存储实现可直接跑 | 低：只加测试 |
+| **S5 事件存储 conformance**（✅ 已落地 2026-11-25） | 不拆 port，先把三类语义断言写出来 | `backend/tests/test_event_store_conformance.py`（新建）、`docs/architecture.md`/`docs/agent-wake-flow.md` | 事件日志/唤醒队列/运行账三类断言独立；未来第二个存储实现可直接跑 | 低：只加测试 |
 
 ### 5.2 排序理由
 

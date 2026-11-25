@@ -116,6 +116,32 @@ POST /orders ──► 前置风控(7项，拒单不入队) ──► insert oms
 
 `arq` 的取消是**协作式**：worker 在关键检查点读取消标记才中断，不能硬杀；所以长任务（如回测）内部要埋检查点。
 
+## 4.6 存储层语义契约（由 `backend/tests/test_event_store_conformance.py` 固化）
+
+事件中枢的存储层（`shared.events.domain.ports.EventStorePort`，当前实现 `SqlEventStore`）对外承诺
+三类语义，交接点只有 port 方法、不认 `SqlEventStore` 的内部实现。`backend/tests/test_event_store_conformance.py`
+把这三类写成可复用的 conformance 断言——以后换库、换队列实现时，它就是验收标准（分片 S5，
+见 `docs/plan/core-assets-plan.md` §5.1）。
+
+| 语义 | 契约 | 测试 |
+|---|---|---|
+| **事件日志** | ① `append` 提交后**换一个会话也读得到**（进程内缓存不算持久）；② 同一条链路按**追加顺序**回放（`list_events_by_trace` 按 id 升序，不看 `as_of`）；③ 同 `dedupe_key` 的第二次追加返回 `created=False` 和**首条**事件，不覆盖、不新增 | `TestEventLogSemantics` 三条 |
+| **唤醒队列** | ① `(event_id, agent_id)` 唯一：重复入队返回 `False`，不产生第二条；② 一条唤醒**只能被认领一次**（认领后立即离开 `queued`）；③ 消费失败必须**回队重投同一条**（`attempts` 累计），不能丢、不能复制出新唤醒 | `TestWakeQueueSemantics` 三条 |
+| **运行账** | ① `open_run` 落 `running`，`close_run` 落 `ok/failed/timeout` + `ended_at`，`list_runs`/`get_run_by_session` 事后可查；② 终态（ok/failed/timeout）**不可回退**到 running；③ 失败原因可查 | `TestRunHistorySemantics` 三条 |
+
+**当前实现的两条已知缺口**（测试里是 `@pytest.mark.xfail(strict=True)`，不是环境问题）：
+
+1. `SqlEventStore.close_run`（`backend/app/shared/events/infrastructure/sql_store.py`）无条件覆盖 `state`：
+   已 `ok` 的 run 再被 `close_run(state="running")` 会真的回到 `running` 并重置 `ended_at`。终态没有守卫，
+   迟到/重复的回调能改写已结束的账。
+2. `FailWake.execute(reason=...)` 收了 `reason` 却没用（`backend/app/shared/events/application/wake.py`），
+   `run_record`/`wake_queue` 都没有存失败原因的列，失败原因直接丢失（该用例目前没有生产调用点，
+   属于休眠破口，但契约先钉住）。
+
+**换实现怎么做**：在测试文件的 `STORE_IMPLEMENTATIONS` 里注册一个新 harness（`open()` 返回该实现的
+`EventStorePort`、`cleanup()` 清掉本次写入的行），三类断言原样复用。`strict=True` 的 xfail 在缺口被修好时
+会变成 XPASS 报红，提醒把标记摘掉——契约不会悄悄过期。
+
 ## 5. MCP、防护层与多租户 Agent 接入
 
 - **MCP**：不是独立一层，而是**各领域 `api/` 里把自己的用例暴露成 MCP 工具**，由 `agent` 领域统一注册成 MCP Server，供 Claude 等 agent 调用。
