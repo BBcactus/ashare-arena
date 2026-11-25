@@ -4,8 +4,8 @@
 1. 写一个类实现需要的 Port（从 `app/marketdata/infrastructure/template.py` 复制）；
 2. 在 `settings.marketdata_source_plugins` 里登记
    `mysource=my_pkg.my_module:MyAdapter`（`;` 分隔多个，或写成一个 JSON 对象）；
-3. 把 `marketdata_source` / `marketdata_news_sources` / `marketdata_fallback_sources`
-   指向 `mysource`。
+3. 把 `marketdata_source` / `marketdata_depth_source` / `marketdata_news_sources` /
+   `marketdata_fallback_sources` 指向 `mysource`。
 
 构造函数约定（会按参数名自动注入，不需要也**不应该**读全局 settings）：
 - 第一个位置参数：`httpx.AsyncClient`（由容器的 transport 统一建好，生命周期由容器管）；
@@ -14,6 +14,7 @@
 一个源可能提供多个适配器（同名文件里两个类），用 `CAPABILITY_FACTORIES` 按用途区分：
 - `news`：资讯源（要实现 `NewsSourcePort.fetch_latest`）；
 - `kline`：K 线源（要实现 `KlinePort`）；
+- `depth`：五档盘口源（要实现 `DepthPort.get_depth`）；
 - 不传 capability 时用 `SOURCE_FACTORIES` 里的默认类。
 
 为什么用 `"module:Class"` 而不是 `importlib.metadata.entry_points`：
@@ -55,6 +56,9 @@ SOURCE_FACTORIES: dict[str, str] = {
 CAPABILITY_FACTORIES: dict[tuple[str, str], str] = {
     ("ths", "news"): "app.marketdata.infrastructure.news_source:ThsNewsAdapter",
     ("sina", "kline"): "app.marketdata.infrastructure.sina:SinaKlineAdapter",
+    # 五档与主源默认类相同，这里显式登记是为了让 `capability="depth"` 可被
+    # 外部源按名字构建，也让 `marketdata_depth_source` 的选型走统一入口。
+    ("tencent", "depth"): "app.marketdata.infrastructure.tencent:TencentAdapter",
 }
 
 # 主源必须能独立承担的读路径（容器会把它们接到行情/快照/排行/个股详情上）。
@@ -81,6 +85,7 @@ PRIMARY_METHODS: tuple[str, ...] = (
 QUOTE_METHODS: tuple[str, ...] = ("get_quote", "get_quotes")
 KLINE_METHODS: tuple[str, ...] = ("get_index_kline",)
 NEWS_METHODS: tuple[str, ...] = ("fetch_latest",)
+DEPTH_METHODS: tuple[str, ...] = ("get_depth",)
 
 
 @dataclass(frozen=True, slots=True)

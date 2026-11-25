@@ -5,6 +5,7 @@ trading 不直接依赖 marketdata 的 domain 对象，跨领域只通过自己�
 """
 from __future__ import annotations
 
+from app.marketdata.domain.ports import DepthPort
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.listing import ListingIndexResolver
 from app.shared.kernel.errors import DataUnavailable
@@ -14,8 +15,16 @@ from app.trading.domain.models import BookLevel, BookView, QuoteView
 
 
 class MarketDataMarketAdapter:
-    def __init__(self, container: MarketDataContainer) -> None:
+    def __init__(
+        self,
+        container: MarketDataContainer,
+        *,
+        depth_port: DepthPort | None = None,
+    ) -> None:
         self._container = container
+        # 五档源由 marketdata 容器按 `marketdata_depth_source` 选好后注入；
+        # trading 不自己决定从哪家取盘口，也不直接访问容器的数据源属性。
+        self._depth_port = depth_port
 
     async def quote(self, code: str) -> QuoteView:
         port = self._container.quote_port or self._container.eastmoney
@@ -106,10 +115,9 @@ class MarketDataMarketAdapter:
         return out
 
     async def book(self, code: str) -> BookView:
-        tencent = self._container.tencent
-        if tencent is None:
+        if self._depth_port is None:
             raise DataUnavailable("五档适配器尚未启动")
-        depth = await tencent.get_depth(code)
+        depth = await self._depth_port.get_depth(code)
         bids = tuple(
             BookLevel(price=level.price, qty=level.qty)
             for level in sorted(depth.bids, key=lambda x: x.price, reverse=True)

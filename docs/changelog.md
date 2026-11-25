@@ -24,6 +24,14 @@ code_anchor: []
 - 验证：`backend/tests/test_listener_outbox.py` 新增 9 条（断连用无人监听的 `127.0.0.1:9`，重连用 `httpx.MockTransport` 假服务端，按真实语义去重并返回 `fact.count`）：断连一轮 → 按序 `reset/block/delta/done` 落盘；在线不写库；同一 `source_event_id` 只入队一次；补发按序 4 条 + 1 条 progress 且表清空；服务端「已有」时 `count=0` 也删行；第二轮补发不发请求；重开库仍能补发；失败记 `attempts`/`last_error` 且退避期内不重试；超限只留最新 N 条且日志与 progress 都写明丢了 2 条。`pytest -q` 见下、`ruff check app tests` 全绿、`python scripts/check_docs.py` 0 error 0 warning。文档：`docs/agent-listener.md` 新增 §17（含表结构、边界、验证表），§8「兜底与收尾」加互链。
 - 未做：断连期间的唤醒补齐（要靠服务端重投，与本片正交）；outbox 的可观测指标（`outbox.count()` 目前只有日志，没进心跳/`/health`）。
 
+### ✅ 已落地：五档选型统一走注册表与 config（S1，2026-11-25）
+
+- 为什么做：五档源写死 `container.tencent`（`container.py` 原 232-234）且 trading 的 `book()` 直接取 `container.tencent`，既不跟 `marketdata_*` 的换源约定，也没法在不改代码的情况下换盘口源。东财不提供五档，盘口是最需要独立选源的一类数据。
+- 改法：`Settings` 新增 `marketdata_depth_source: str = "tencent"`；`registry` 新增 `DEPTH_METHODS = ("get_depth",)` 与 `("tencent", "depth")` capability（外部源仍可用 `name=module:Class` 覆盖）；容器新增 `depth_port` 与 `depth_batch_port`（源实现了 `get_depths` 才复用同一对象，否则为 None），启动时按 config 构建并 `require_methods(..., ("get_depth",))`，源名写错在建 client 之前就报「未知数据源」。`MarketDataMarketAdapter` 改为构造注入 `depth_port`，`book()` 不再访问 `container.tencent`，缺 port 时仍抛 `DataUnavailable("五档适配器尚未启动")`。管理端探活（`MarketProbeTarget.depth_port`）与快照采集（`depths=marketdata.depth_batch_port`）一并改为按属性取，探活文案不再写死「腾讯」。
+- 默认行为：不配置新变量时 `MARKETDATA_DEPTH_SOURCE=tencent`，`depth_port` 仍是 `TencentAdapter`，快照仍带批量五档；撮合规则未改。
+- 验证：新增 `tests/test_trading_market_adapter.py`（缺 port 抛 `DataUnavailable`、注入 port 后 BookView 排序/过滤）；`test_datasource_registry.py` 新增未知五档源与插件选型用例、默认装配断言改 `depth_port`；`test_adapter_conformance.py` 新增按 `capability="depth"` 构建并校验 `DepthPort` 的离线用例。详见 PR 门禁输出。
+- 未做：`docs/data-source-adapter.md` 的「15 个 Port」标题与实际 24 个的漂移不在本片范围（`docs/plan/core-assets-plan.md` 另有记录）。
+
 ### ✅ 修复：卖单永远不成交（`Order.frozen_qty` 不存在，撮合整条卖单支路从未跑通，item 207，2026-11-25）
 
 - 症状：owner 报 agent 09:47 挂 000678 卖 3000@18.50，同时刻市价 18.67，一直「未成交」。更早的 614@18.68、615@18.60 同样未成交（agent 自己撤了）。

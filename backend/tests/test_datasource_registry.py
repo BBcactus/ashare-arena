@@ -140,15 +140,51 @@ def test_start_reports_unknown_configured_source() -> None:
     asyncio.run(run())
 
 
+def test_start_reports_unknown_depth_source() -> None:
+    """五档源名写错也要在装配期说清，不能安静退回腾讯。"""
+    import asyncio
+
+    async def run() -> None:
+        container = MarketDataContainer(
+            Settings(marketdata_depth_source="no_such_depth", em_edge_enabled=False)
+        )
+        with pytest.raises(ValueError, match="未知数据源") as excinfo:
+            await container.start()
+        assert "no_such_depth" in str(excinfo.value)
+        assert container.depth_port is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_depth_source_is_configurable_via_plugin() -> None:
+    """五档源按 marketdata_depth_source 从注册表选，而不是写死腾讯。"""
+    spec = "app.marketdata.infrastructure.tencent:TencentAdapter"
+    settings = Settings(
+        marketdata_depth_source="depth_alt",
+        marketdata_source_plugins=f"depth_alt={spec}",
+        em_edge_enabled=False,
+    )
+    container = MarketDataContainer(settings)
+    await container.start()
+    try:
+        assert isinstance(container.depth_port, TencentAdapter)
+        # 该源实现了 get_depths，快照可以复用同一个对象
+        assert container.depth_batch_port is container.depth_port
+    finally:
+        await container.stop()
+
+
 @pytest.mark.asyncio
 async def test_default_wiring_matches_previous_types() -> None:
     settings = Settings(em_edge_enabled=False)  # 测试进程不装全局 DNS 补丁
     container = MarketDataContainer(settings)
     await container.start()
     try:
-        # 主源 / 五档源
+        # 主源 / 五档源（默认仍是腾讯，行为不变）
         assert isinstance(container.eastmoney, EastmoneyAdapter)
-        assert isinstance(container.tencent, TencentAdapter)
+        assert isinstance(container.depth_port, TencentAdapter)
+        assert container.depth_batch_port is container.depth_port
         # 行情链：ListingAwareQuotePort(LockedFirstQuote(db, FallbackQuotePort(东财, 腾讯)))
         # item 190：最外层按上市位置重算涨跌停价（拿不到上市日时结果与原来一致）
         assert isinstance(container.quote_port, ListingAwareQuotePort)

@@ -34,7 +34,7 @@ class TradingContainer:
         matcher_task_enabled: bool = True,
         task_run_history: TaskRunWriterPort | None = None,
     ) -> TradingContainer:
-        market = MarketDataMarketAdapter(marketdata)
+        market = MarketDataMarketAdapter(marketdata, depth_port=marketdata.depth_port)
         matcher = OrderMatcher(
             repo_scope=trading_repo_scope,
             market=market,
