@@ -303,7 +303,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/chat/messages?after_id=&limit=` | 历史消息（id 升序，`after_id` 增量拉取，limit 1–200）；每条含 `attachments[]`（`url=/api/v1/chat/attachments/{id}`，需带凭证取） |
+| GET | `/chat/messages?after_id=&before_id=&limit=` | 历史消息（id 升序）；无游标=最新一页，`after_id` 增量（3s 轮询），`before_id` 向上翻历史（item 223）；信封 `{items,count,has_more}`，`has_more`＝这个方向还有更早的（对齐 `/rooms/{id}/messages`）；`limit` 默认 30、上限 50（200 是读侧全量拉的场景，别混用），`after_id` 与 `before_id` 同传 422 `invalid_argument`。每条含 `attachments[]`（`url=/api/v1/chat/attachments/{id}`，需带凭证取） |
 | GET | `/chat/active-turn` | **当前正在跑的一轮**（agent 通道，item 219）：`{batch_id, session_id, origin, started_at}`，来自 `run_record.state=running`；没有在跑的轮次时 `batch_id=null`。规则唤醒没有用户消息、`/chat/messages` 派生不出 batch，前端据此订阅 `GET /turns/{batch_id}/events`；跑完立即回 null，**不重放**已结束的历史轮次，也不按消息时间猜「是不是还在跑」 |
 | POST | `/messages` | 发消息（幂等）`{content(≤4000, 只发附件时可为空), client_message_id?, trace_id?, attachments?}` → 落库 + 投 `human.directive`（payload 带附件摘要）；同 id 重试返回 `deduped:true`、不再唤醒、附件仍返回。**以 `/` 开头的正文不走这里** → 422 `chat.command_not_message`（斜杠指令走 `/chat/commands`，不透传给 CLI） |
 | POST | `/chat/commands` | **chat 原生指令**（item 202）`{text(≤200)}`：`/new` 归档当前 ACP 记录并清 `acp:<cli>` 与裸 `<cli>`（不唤醒）；`/resume [序号\|id]` 无参返回列表、带参切回（原样写回记录，下一轮走 `session/load`）。未知指令 422 `chat.unknown_command`；进行中的轮次返回 `applied:false` + `reason`；指令**不落 chat_message**，落库成功才写审计 `chat.command.new` / `chat.command.resume` |

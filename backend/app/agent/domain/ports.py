@@ -182,7 +182,12 @@ class AgentRepositoryPort(Protocol):
         ...
 
     async def list_chat_messages(
-        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+        self,
+        *,
+        agent_id: int,
+        after_id: int | None = None,
+        before_id: int | None = None,
+        limit: int = 50,
     ) -> list[ChatMessage]: ...
 
     async def user_text_for_batch(self, *, agent_id: int, batch_id: str) -> str:

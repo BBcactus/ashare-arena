@@ -19,7 +19,7 @@ from app.agent.application.acp_sessions import (
     history_key,
     upsert_history,
 )
-from app.agent.application.content_guard import strip_invisible_chars
+from app.agent.application.content_guard import fold_cli_event_text, strip_invisible_chars
 from app.agent.application.rooms import AppendRoomAgentReply, parse_room_batch_id
 from app.agent.domain.models import (
     MAX_CHAT_CHARS,
@@ -108,6 +108,15 @@ class AppendTurnEvents:
                 logger.warning(
                     "turn 物化正文含不可见字符，已清洗 removed=%d agent=%s batch=%s",
                     removed,
+                    agent_id,
+                    batch_id,
+                )
+            text, folded_event = fold_cli_event_text(text)
+            if folded_event:
+                # 兜底：适配器把 CLI 的原始事件 JSON（hook_started 之类）当成了 reply 正文。
+                # 落库前换成一句人话，别让用户气泡里出现一屏 JSON（item 223）。
+                logger.warning(
+                    "turn 物化正文是 CLI 原始事件 JSON，已折叠成说明 agent=%s batch=%s",
                     agent_id,
                     batch_id,
                 )

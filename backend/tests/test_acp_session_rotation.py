@@ -79,8 +79,8 @@ def test_handoff_turn_count_is_clamped() -> None:
     assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "3"}) == 3
     assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "0"}) == 0
     assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "-2"}) == 0
-    # 服务端 /chat/messages 的 limit 上限是 200
-    assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "9999"}) == 200
+    # 服务端 /chat/messages 的 limit 上限是 50（item 223）
+    assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "9999"}) == 50
     assert handoff_turns({"ARENA_ACP_HANDOFF_TURNS": "abc"}) == DEFAULT_HANDOFF_TURNS
 
 

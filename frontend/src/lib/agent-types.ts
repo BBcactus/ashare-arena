@@ -90,6 +90,8 @@ export function parseMessageBlocks(raw: unknown): MessageBlock[] {
 export interface ChatFact {
   items: ChatMessage[];
   count: number;
+  /** 这个方向还有更早的消息（`before_id` 向上翻页用；老后端不返回时按 false） */
+  has_more?: boolean;
 }
 
 /** `GET /api/v1/chat/active-turn`：该 agent 当前正在跑的一轮（没有就全 null）。 */

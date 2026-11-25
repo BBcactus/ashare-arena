@@ -121,11 +121,18 @@ class FakeAgentRepo:
         return message, True
 
     async def list_chat_messages(
-        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+        self,
+        *,
+        agent_id: int,
+        after_id: int | None = None,
+        before_id: int | None = None,
+        limit: int = 50,
     ) -> list[ChatMessage]:
         rows = [m for m in self.chat if m.agent_id == agent_id]
         if after_id is not None:
             rows = [m for m in rows if m.id > after_id]
+        if before_id is not None:
+            rows = [m for m in rows if m.id < before_id]
         return rows[-limit:]
 
     async def list_pending_directives(
@@ -430,14 +437,45 @@ async def test_list_messages_orders_and_supports_after_id() -> None:
         await repo.create_chat_message(agent_id=1, role=ChatRole.USER, content=f"m{i}")
     await repo.create_chat_message(agent_id=2, role=ChatRole.USER, content="other")
 
-    rows = await ListMessages(repo).execute(agent_id=1)
-    assert [r["content"] for r in rows] == ["m0", "m1", "m2", "m3", "m4"]
+    page = await ListMessages(repo).execute(agent_id=1)
+    assert [r["content"] for r in page["items"]] == ["m0", "m1", "m2", "m3", "m4"]
+    assert page["count"] == 5
+    assert page["has_more"] is False
 
     tail = await ListMessages(repo).execute(agent_id=1, after_id=3)
-    assert [r["content"] for r in tail] == ["m3", "m4"]
+    assert [r["content"] for r in tail["items"]] == ["m3", "m4"]
+    assert tail["has_more"] is False
 
     with pytest.raises(InvalidArgument):
         await ListMessages(repo).execute(agent_id=1, limit=0)
+    # 对话页是展示用的游标分页，上限 50（item 223）；200 是读侧全量拉的场景，别混用
+    with pytest.raises(InvalidArgument):
+        await ListMessages(repo).execute(agent_id=1, limit=51)
+
+
+async def test_list_messages_before_id_pages_backwards() -> None:
+    repo = FakeAgentRepo()
+    for i in range(5):
+        await repo.create_chat_message(agent_id=1, role=ChatRole.USER, content=f"m{i}")
+    ids = [m.id for m in repo.chat]
+    last = ids[-1]
+
+    # 末页：游标是最新一条（不含），往前翻 2 条 → 返回最靠近游标的 m2,m3，更早的还有
+    first = await ListMessages(repo).execute(agent_id=1, before_id=last, limit=2)
+    assert [r["content"] for r in first["items"]] == ["m2", "m3"]
+    assert first["has_more"] is True
+
+    # 继续往前：游标换成这一页最早一条，翻到只剩两条（m0,m1），前面没有了
+    older = await ListMessages(repo).execute(agent_id=1, before_id=first["items"][0]["id"], limit=2)
+    assert [r["content"] for r in older["items"]] == ["m0", "m1"]
+    assert older["has_more"] is False
+
+    # 空页：游标已经是第一条，前面没有消息
+    empty = await ListMessages(repo).execute(agent_id=1, before_id=ids[0], limit=2)
+    assert empty == {"items": [], "count": 0, "has_more": False}
+
+    with pytest.raises(InvalidArgument):
+        await ListMessages(repo).execute(agent_id=1, after_id=1, before_id=last)
 
 
 async def test_append_agent_reply_keeps_role_and_meta() -> None:

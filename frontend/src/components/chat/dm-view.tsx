@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { AcpSessionPicker } from "@/components/chat/acp-session-picker";
 import { AgentChat, AgentChatSkeleton } from "@/components/chat/agent-chat";
 import { ChatHeader } from "@/components/chat/chat-header";
+import { INITIAL_PAGE_SIZE } from "@/lib/chat-history";
 import { InputBar } from "@/components/chat/input-bar";
 import { Button } from "@/components/ui/button";
 import {
@@ -35,7 +36,7 @@ export interface DmViewProps {
  */
 export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
   const me = useAgentMe(agentId);
-  const chat = useAgentChat(200, agentId);
+  const chat = useAgentChat(INITIAL_PAGE_SIZE, agentId);
   const stream = useTurnStream(chat.activeBatchId, agentId);
   const cancelTurn = useCancelTurn(agentId);
   const upload = useUploadChatAttachment(agentId);
@@ -172,6 +173,10 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
             agentId={agentId}
             onRecall={(message) => recall.mutate(message.id)}
             recallingId={recall.isPending ? recall.variables ?? null : null}
+            hasOlder={chat.hasOlder}
+            loadingOlder={chat.loadingOlder}
+            olderError={chat.olderError}
+            onLoadOlder={chat.loadOlder}
           />
         )}
       </div>

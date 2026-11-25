@@ -62,10 +62,10 @@ ROTATE_REASON_MAX = 24
 ROTATE_TOKENS_ENV = "ARENA_ACP_ROTATE_TOKENS"
 #: 默认 2e8：保险丝，不是日常策略（30~100M 都还算小对话）
 DEFAULT_ROTATE_TOKENS = 200_000_000
-#: 交接摘要带多少条最近对话；服务端 `/chat/messages` 的 limit 上限是 200
+#: 交接摘要带多少条最近对话；服务端 `/chat/messages` 的 limit 上限是 50（item 223）
 HANDOFF_TURNS_ENV = "ARENA_ACP_HANDOFF_TURNS"
 DEFAULT_HANDOFF_TURNS = 8
-MAX_HANDOFF_TURNS = 200
+MAX_HANDOFF_TURNS = 50
 #: 单条对话在摘要里的最大字数（长回答只留开头，避免摘要自己撑爆 prompt）
 HANDOFF_MESSAGE_CHARS = 500
 
@@ -254,7 +254,7 @@ def rotate_tokens(env: Mapping[str, str] | None = None) -> int:
 
 
 def handoff_turns(env: Mapping[str, str] | None = None) -> int:
-    """读交接摘要带几条对话；没配/配错按 8，超过服务端上限按 200 截断。"""
+    """读交接摘要带几条对话；没配/配错按 8，超过服务端上限按 50 截断。"""
     source = os.environ if env is None else env
     raw = str(source.get(HANDOFF_TURNS_ENV, "") or "").strip()
     if not raw:
