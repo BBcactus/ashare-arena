@@ -25,7 +25,7 @@ from typing import Any
 
 import httpx
 
-from app.agent.listener import updater
+from app.agent.listener import __version__, updater
 from app.agent.listener.acp import (
     arena_mcp_servers,
     detect_adapter,
@@ -49,7 +49,15 @@ from app.agent.listener.acp.session_reuse import (
 from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient
 from app.agent.listener.outbox import Outbox, OutboxFlusher
-from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
+from app.agent.listener.prompt import (
+    HANDOFF_TITLE,
+    PromptSection,
+    WakeContext,
+    build_prompt_sections,
+    build_resume_sections,
+    render,
+    section_spans,
+)
 from app.agent.listener.runner import (
     CHAT_RUN_TIMEOUT_SECONDS,
     PRESETS,
@@ -75,6 +83,7 @@ from app.agent.listener.transport import (
 )
 from app.agent.listener.turn import TurnWriter
 from app.agent.listener.usage import TokenUsage
+from app.shared.kernel.time import now_utc
 
 logger = logging.getLogger(__name__)
 
@@ -801,6 +810,71 @@ class Listener:
         )
         return {**item, "event_payload": merged}
 
+    async def _report_prompts(
+        self,
+        *,
+        run_id: int | None,
+        session_id: str,
+        batch_id: str,
+        attempt: int,
+        full_prompt: str,
+        full_sections: list[PromptSection],
+        resume_prompt: str,
+        resume_sections: list[PromptSection],
+        ctx: WakeContext,
+        transport: str,
+        cli: str,
+        session_info: dict[str, Any],
+    ) -> None:
+        """把本轮实际使用的 prompt 上报给平台（best-effort，`docs/prompt-management.md` §6）。
+
+        每轮最多两条：full 必报，resume 只有在真拼了（本次会用增量）时才报。重试轮
+        `attempt>0` 照报——唯一键含 attempt，不会和首轮打架，事后也能看出「这轮换过 prompt」。
+
+        **任何失败都只记 warning**：审计是旁路，不能因为平台 500 / 断网就不干本轮交易。
+        日志里只打 run/variant/错误，绝不打正文（正文含持仓、笔记）。
+        """
+        trigger_event_id: int | None = None
+        raw_event_id = (ctx.event_payload or {}).get("event_id")
+        if raw_event_id is not None:
+            try:
+                trigger_event_id = int(raw_event_id)
+            except (TypeError, ValueError):
+                trigger_event_id = None
+        base: dict[str, Any] = {
+            "run_id": run_id,
+            "session_id": session_id,
+            "batch_id": batch_id,
+            "attempt": attempt,
+            "transport": transport,
+            "cli": cli,
+            "listener_version": __version__,
+            "origin": ctx.origin,
+            "access": ctx.access,
+            "trigger_event_id": trigger_event_id,
+            "session": session_info,
+            "reported_at": now_utc().isoformat(),
+        }
+        reports: list[tuple[str, str, list[PromptSection], bool]] = [
+            ("full", full_prompt, full_sections, not resume_prompt)
+        ]
+        if resume_prompt:
+            reports.append(("resume", resume_prompt, resume_sections, True))
+        for variant, content, sections, used in reports:
+            payload = {
+                **base,
+                "variant": variant,
+                "used": used,
+                "content": content,
+                "sections": section_spans(sections, content),
+            }
+            try:
+                await self.client.report_prompt(payload)
+            except Exception as exc:  # noqa: BLE001 - 审计旁路，任何异常都不许中断本轮
+                logger.warning(
+                    "prompt 上报失败 run=%s variant=%s err=%s", run_id, variant, exc
+                )
+
     async def _run_session(self, item: dict[str, Any]) -> SessionOutcome | None:
         claimed_at = time.monotonic()
         session_id = str(item.get("session_id") or "")
@@ -1064,6 +1138,8 @@ class Listener:
         acp_total_tokens = 0
         acp_rotate_requested_at = 0.0
         acp_rotate_reason = ""
+        #: 上一会话的 workdir 与本轮不同（换目录 = 上下文失效），只做审计展示
+        acp_workdir_changed = False
         # 本轮是不是「轮换轮」：命中后旧记录归档、清键、按新开会话走，first prompt 带交接摘要
         rotation: SessionRecord | None = None
         rotation_reason = ""
@@ -1074,6 +1150,7 @@ class Listener:
                 record_raw = await self.client.cli_session(session_reuse.session_key(cli))
                 acp_record_raw = record_raw
                 record = decode_record(record_raw)
+                acp_workdir_changed = bool(record and record.workdir != acp_workdir)
                 enabled = reuse_enabled()
                 acp_reuse_reason = reuse_verdict(
                     record,
@@ -1133,19 +1210,26 @@ class Listener:
                 resume_command(preset, resume_id) if not use_acp else None
             )
             command = (resumed_command or preset.command) + extra_args
-            full_prompt = build_prompt(
+            full_sections = build_prompt_sections(
                 ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
             )
+            full_prompt = render(full_sections)
             if handoff:
-                # 轮换轮：新会话没有旧上下文，先把交接摘要塞进全量 prompt
+                # 轮换轮：新会话没有旧上下文，先把交接摘要塞进全量 prompt。
+                # 手动补两个换行而不是 append 后整体 render：改造前就是这个字节形状
+                # （build_prompt 末尾已带两个换行），改了 agent 看到的内容就变了。
                 full_prompt = f"{full_prompt}\n\n{handoff}"
+                full_sections.append(
+                    PromptSection("handoff", HANDOFF_TITLE, "session.handoff", handoff)
+                )
             # 复用命中时只补增量（上一轮的会话里已经有四段上下文）；load 失败时
             # transport 会退回 full_prompt，所以这里两份都要备着。
-            resume_prompt = (
-                build_resume_prompt(ctx, owner_notes=owner_notes)
+            resume_sections = (
+                build_resume_sections(ctx, owner_notes=owner_notes)
                 if (resumed_command or (use_acp and acp_reuse_id))
-                else ""
+                else []
             )
+            resume_prompt = render(resume_sections) if resume_sections else ""
             prompt = resume_prompt or full_prompt
             prompt_name = "prompt.md" if attempt == 0 else f"prompt.retry{attempt}.md"
             (run_dir / prompt_name).write_text(prompt, encoding="utf-8")
@@ -1154,6 +1238,36 @@ class Listener:
                 (run_dir / prompt_name.replace(".md", ".full.md")).write_text(
                     full_prompt, encoding="utf-8"
                 )
+            # 审计上报：写盘之后、spawn 之前。失败只 warning，绝不影响本轮交易
+            # （`docs/prompt-management.md` §6.3）。
+            await self._report_prompts(
+                run_id=run_id,
+                session_id=session_id,
+                batch_id=batch_id,
+                attempt=attempt,
+                full_prompt=full_prompt,
+                full_sections=full_sections,
+                resume_prompt=resume_prompt,
+                resume_sections=resume_sections,
+                ctx=ctx,
+                transport="acp" if use_acp else "cli",
+                cli=cli,
+                session_info={
+                    "key": session_reuse.session_key(cli) if use_acp else "",
+                    # 轮换轮的新会话还没建，prefix 必须是空（不是旧会话的前缀）
+                    "prefix": "" if rotation is not None else acp_reuse_id[:8],
+                    "reuse_hit": bool(acp_reuse_id),
+                    "turns": acp_session_turns,
+                    "total_tokens": acp_total_tokens,
+                    "verdict": acp_reuse_reason,
+                    "rotated": rotation is not None,
+                    "rotate_reason": rotation_reason,
+                    "rotate_requested_at": (
+                        rotation.rotate_requested_at if rotation is not None else 0
+                    ),
+                    "workdir_changed": acp_workdir_changed,
+                },
+            )
             if writer is not None:
                 # CLI 传输保持原文案（command 恒真）；ACP 按「有没有上一轮会话可接」说
                 if resumed_command or not use_acp:

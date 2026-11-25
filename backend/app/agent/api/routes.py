@@ -33,6 +33,7 @@ from app.agent.application.chat import (
     SendDirective,
 )
 from app.agent.application.content_guard import ensure_plain_text
+from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.turns import (
     AppendTurnEvents,
     GetCliSession,
@@ -69,6 +70,7 @@ from app.agent.domain.models import (
     RecallActor,
     WatchSource,
 )
+from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.agent.infrastructure.sql_repository import (
     SqlAgentRepository,
@@ -174,6 +176,31 @@ class ScheduleWakeBody(BaseModel):
 
 class SelfTriggerBody(BaseModel):
     subject_type: str = Field(..., min_length=1, max_length=32)
+
+
+class PromptReportBody(BaseModel):
+    """listener 每轮上报的实际 prompt（`docs/prompt-management.md` §6.2）。
+
+    派生字段（`content_sha256` / `content_chars`）故意不接收：服务端自己算，客户端上报的
+    一律不信。`sections` 是区间列表，正文只存一份。
+    """
+
+    run_id: int | None = Field(None, ge=1)
+    session_id: str = Field(..., min_length=1, max_length=200)
+    batch_id: str = Field("", max_length=200)
+    variant: Literal["full", "resume"]
+    attempt: int = Field(0, ge=0, le=32767)
+    used: bool = False
+    transport: str = Field("", max_length=32)
+    cli: str = Field("", max_length=64)
+    listener_version: str = Field("", max_length=32)
+    origin: str = Field("", max_length=200)
+    access: str = Field("held", max_length=16)
+    trigger_event_id: int | None = None
+    content: str
+    sections: list[dict] | None = None
+    session: dict | None = None
+    reported_at: datetime | None = None
     subject_id: str = Field(..., min_length=1, max_length=64)
     payload: dict = Field(default_factory=dict)
     reason: str = Field("", max_length=200)
@@ -586,6 +613,23 @@ async def self_trigger(body: SelfTriggerBody, identity: AgentIdentityDep):
         )
         await session.commit()
     return ok(fact=fact, evidence="event 表已追加（agent.self_trigger）")
+
+
+@router.post("/agent/prompts")
+async def report_prompt(body: PromptReportBody, identity: AgentIdentityDep):
+    """prompt 审计上报（listener 调用）。
+
+    **旁路语义**：这不是交易链路的一环，落库失败也只影响审计——listener 侧 catch 后继续
+    唤醒。重复上报走 `ON CONFLICT DO NOTHING`，返回 200 + `created=false`，不报 409。
+    """
+    async with session_scope() as session:
+        fact = await ReportPrompt(SqlPromptStore(session)).execute(
+            agent_id=identity.agent.id, **body.model_dump()
+        )
+    return ok(
+        fact=fact,
+        evidence="run_prompt 表；幂等键 agent_id+session_id+variant+attempt",
+    )
 
 
 @router.post("/system/expire-plans")

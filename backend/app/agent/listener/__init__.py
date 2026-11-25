@@ -16,7 +16,7 @@ agent 自己的机器上。本包就是那个常驻进程：
 # 版本只有一个真相：这里。`GET /api/v1/listener/version` 直接读它，安装脚本和心跳都拿它比对，
 # 用户因此能在「我的 agent」上看到「跑的是哪一版、比服务器旧多少」。
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 #: 本版 listener 具备的能力。服务端据此判断「这个 agent 能不能收 turn 流 / 会不会回群聊」，
 #: 也用于前端提示「你的 listener 太旧，缺少 xxx」。
@@ -35,6 +35,9 @@ CAPABILITIES: tuple[str, ...] = (
     "token_usage",
     # codex 走 `codex exec --json`，才能拿到结构化 usage（人类可读的 `tokens used` 不吃）
     "codex_json",
+    # 每轮上报实际 prompt（`docs/prompt-management.md`）：没有这条能力的旧 listener
+    # 读侧显示「本轮无 prompt 记录（listener 旧版）」，而不是误判成上报失败。
+    "prompt_audit",
 )
 
 #: 需要的最低 Python 版本（安装脚本据此拦一下，省得装完才发现跑不起来）。

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -190,6 +191,35 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 摘要拿不全只是少一段背景，不许拖垮轮次
             logger.warning("读最近会话消息失败（limit=%s）", limit)
             return []
+
+    async def report_prompt(
+        self,
+        body: dict[str, Any],
+        *,
+        timeout: float = 3.0,
+        retries: int = 1,
+    ) -> dict[str, Any] | None:
+        """上报本轮实际使用的 prompt（`docs/prompt-management.md` §6）。
+
+        **不走共享 client**：它是 30s 超时，prompt 上报必须在 spawn 之前完成，绝不能让
+        「审计」把「干活」拖住。失败重试一次（间隔 1s）后抛给调用方，由 daemon 记
+        warning 继续跑——这里不吞异常，测试才能看见失败路径。
+        """
+        last: Exception | None = None
+        for index in range(max(0, retries) + 1):
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    response = await client.post(
+                        self._url("/agent/prompts"), json=body, headers=self._headers
+                    )
+                    response.raise_for_status()
+                    return self._unwrap(response.json())
+            except Exception as exc:  # noqa: BLE001 - 网络/服务端错误一视同仁，交给调用方降级
+                last = exc
+                if index < retries:
+                    await asyncio.sleep(1)
+        assert last is not None
+        raise last
 
     async def heartbeat(
         self,

@@ -701,6 +701,44 @@ CREATE INDEX ix_run_record_room_started (room_id, started_at)   -- 单房间日�
 > `budget_unmeasured_run_tokens`（默认 5 万）估算入账。理由：写 0 等于「这轮免费」，会让预算永远
 > 撞不到；写估算值是上界方向的一致假设，并且 `token_measured=false` 让后台能看出这是估的。
 
+### run_prompt（每轮唤醒实际使用的 prompt 快照，item 221）
+```
+id                    bigint PK identity
+agent_id              bigint
+run_id                bigint NULL      -- 引用 run_record.id，不建跨域外键
+session_id            text
+batch_id              text             -- 合批标识，P0 先写空串
+variant               text             -- full / resume
+attempt               smallint         -- 0=首轮，>0=同一轮的重试
+used                  boolean          -- 本轮真正执行的是不是这一份
+fallback              boolean          -- 续用被退回全量（P1.5 才回写）
+rotated               boolean          -- 本轮是否发生 ACP 会话轮换
+transport / cli       text             -- cli | acp / 具体 CLI 名
+listener_version      text
+origin / access       text             -- 唤醒来源 / full|held
+trigger_event_id      bigint NULL
+content               text             -- 擦洗密钥后的正文，最长 65536 字符
+content_chars         int
+content_sha256        char(64)         -- 服务端重算，不信任客户端
+truncated             boolean
+sections              jsonb            -- [{key,title,source,start,end,truncated}]
+session               jsonb            -- 会话事实（prefix/turns/tokens/reuse_verdict/rotate_reason…）
+reported_at           timestamptz      -- listener 组装时刻
+ingested_at           timestamptz      -- 服务端落库时刻
+UNIQUE (agent_id, session_id, variant, attempt)          -- 幂等键，重复上报 created=false
+CREATE INDEX ix_run_prompt_agent_time (agent_id, ingested_at DESC, id DESC)
+CREATE INDEX ix_run_prompt_session (session_id)
+CREATE INDEX ix_run_prompt_sha (content_sha256)
+```
+
+> **为什么存正文**：owner 现在只能登 agent 的机器翻 `.arena-runs/.../prompt.md`；按轮次落库后，
+> 后台读接口直接按 `agent_id + session_id` 聚合，不用再问人。正文含 agent 私有上下文（持仓、笔记），
+> 只给 `agent:prompt:read`（super_admin / analyst）看，读详情写 `admin.prompt.read` 审计；普通日志只记长度与哈希。
+>
+> **幂等键为什么是四元组**：同一轮重试会生成新的 `prompt.retryN.md`，`attempt` 区分后才不会把重试
+> 覆盖掉首轮；`variant` 区分全量与续用两份。服务端 `INSERT ... ON CONFLICT DO NOTHING`，重复上报返回
+> 已存在的 `id` + `created=false`，listener 不因重复而报错。
+
 ## 3. 身份与接入（identity）
 
 ### principal（主体，owner / user / agent）

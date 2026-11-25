@@ -1,0 +1,530 @@
+"""prompt 审计（item 221）：拼接黄金一致、上报幂等与失败不阻断、读侧权限。
+
+不连库的部分用 FakeStore / FakeClient；读侧权限只验「路由挂对了权限点 + 无权限 403」，
+不验 SQL（SQL 由 alembic 与手工一次性库验证）。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from starlette.requests import Request
+
+from app.agent.api import admin_prompt_routes
+from app.agent.api import routes as agent_routes
+from app.agent.application.prompt_audit import detail_item, diff_payload
+from app.agent.application.prompt_report import ReportPrompt
+from app.agent.domain.prompt import MAX_CONTENT_CHARS, PromptSnapshot, SectionSpan
+from app.agent.infrastructure.models import RunPrompt
+from app.agent.listener import daemon as daemon_module
+from app.agent.listener.prompt import (
+    PromptSection,
+    WakeContext,
+    build_prompt,
+    build_prompt_sections,
+    build_resume_prompt,
+    build_resume_sections,
+    render,
+    section_spans,
+)
+from app.core.config import settings
+from app.identity.api import admin_deps
+from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
+from app.shared.kernel.errors import Forbidden, InvalidArgument
+
+GOLDEN = Path(__file__).parent / "prompt_golden.json"
+
+MANDATE = {
+    "max_position_pct": 0.2,
+    "max_gross_pct": 0.6,
+    "max_daily_loss_pct": 0.03,
+    "max_trades_per_day": 8,
+}
+DESK = {
+    "thesis": "半导体设备是主线，等回踩",
+    "open_questions": ["中报预告什么时候出？", "北向还在买吗？"],
+    "watchlist": ["600519", "000001", "300750"],
+}
+NOTES = [
+    {"subject": "600519", "claim": "批价企稳", "confidence": 0.72},
+    {"subject": "300750", "claim": "产能利用率回升", "confidence": 0.61},
+    {"subject": "000001", "claim": "息差见底", "confidence": 0.55},
+    {"subject": "不看", "claim": "超出 3 条上限", "confidence": 0.1},
+]
+RECENT = [
+    {
+        "type": "market.limit_up_pool",
+        "subject_id": f"{600000 + i:06d}",
+        "payload": {"name": f"样本{i}号" if i % 2 else ""},
+        "as_of": f"2026-11-25T09:{30 + i:02d}:00+08:00",
+    }
+    for i in range(12)
+]
+OWNER = "只做自己看得懂的主线；单日亏 2% 就停手。\n不要把仓位打满。"
+
+
+def _ctx(**overrides) -> WakeContext:
+    base = {
+        "agent_id": 7,
+        "agent_name": "研报机",
+        "session_id": "wake:1234",
+        "origin": "rule:limit_up",
+        "access": "held",
+        "event_type": "market.limit_up_pool",
+        "event_payload": {"batch_id": "turn-run-12", "message_id": 88},
+        "mandate": MANDATE,
+        "max_held_orders_per_day": 5,
+        "now_text": "2026-11-25 09:40 (Asia/Shanghai)",
+    }
+    base.update(overrides)
+    return WakeContext(**base)
+
+
+#: 与一次性脚本 `gen_prompt_golden.py`（改造前实现生成）逐字对应
+CASES = {
+    "trading_held_full_context": (
+        _ctx(),
+        {"desk": DESK, "notes": NOTES, "owner_notes": OWNER, "recent": RECENT},
+        {"owner_notes": OWNER},
+    ),
+    "trading_full_plain": (
+        _ctx(
+            origin="human:12",
+            access="full",
+            event_type="human.directive",
+            event_payload={},
+        ),
+        {},
+        {},
+    ),
+    "merged_directives": (
+        _ctx(
+            origin="human:12",
+            access="full",
+            event_type="human.directive",
+            event_payload={
+                "directives": [
+                    {"sent_at": "2026-11-25 09:30", "content": "看下半导体"},
+                    {"sent_at": "2026-11-25 09:32", "content": "顺便把仓位降一点"},
+                    {"sent_at": "2026-11-25 09:35", "content": "回答完排个收盘唤醒"},
+                ]
+            },
+            mandate={},
+            max_held_orders_per_day=None,
+        ),
+        {"desk": {"thesis": "空仓等信号"}, "notes": None, "owner_notes": "", "recent": []},
+        {"owner_notes": ""},
+    ),
+    "non_trader_research": (
+        _ctx(
+            agent_name="研究猿",
+            origin="scheduler",
+            access="held",
+            event_type="schedule.pre_plan",
+            event_payload={},
+            role_kind="research",
+            trading_enabled=False,
+            capabilities=(),
+            output_contract={
+                "deliverable": "研究简报",
+                "sections": ["结论", "证据", "证伪"],
+                "requires_evidence": True,
+            },
+        ),
+        {
+            "desk": {"open_questions": ["AI 服务器订单能见度"]},
+            "notes": NOTES[:1],
+            "owner_notes": OWNER,
+        },
+        {"owner_notes": OWNER},
+    ),
+    "non_trader_risk_no_owner": (
+        _ctx(
+            agent_name="风控员",
+            origin="risk:alert",
+            access="full",
+            event_type="risk.alert",
+            event_payload={"level": "warn"},
+            role_kind="risk",
+            trading_enabled=False,
+            capabilities=(),
+            output_contract={},
+            mandate={},
+        ),
+        {"desk": None, "notes": [], "owner_notes": "", "recent": RECENT[:2]},
+        {"owner_notes": ""},
+    ),
+}
+
+
+def test_prompt_is_byte_identical_to_pre_refactor_golden() -> None:
+    """改造前生成的黄金文件：任何字节变化都会改变 agent 行为，必须直接红。"""
+    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    assert set(golden) == set(CASES)
+    for name, (context, full_kwargs, resume_kwargs) in CASES.items():
+        full = build_prompt(context, **full_kwargs)
+        resume = build_resume_prompt(context, **resume_kwargs)
+        assert full == golden[name]["full"], name
+        assert resume == golden[name]["resume"], name
+        assert hashlib.sha256(full.encode()).hexdigest() == golden[name]["full_sha256"]
+        assert (
+            hashlib.sha256(resume.encode()).hexdigest()
+            == golden[name]["resume_sha256"]
+        )
+
+
+def test_render_sections_equals_prompt_and_spans_slice_back() -> None:
+    context, full_kwargs, resume_kwargs = CASES["trading_held_full_context"]
+    full_sections = build_prompt_sections(context, **full_kwargs)
+    full = render(full_sections)
+    assert full == build_prompt(context, **full_kwargs)
+    spans = section_spans(full_sections, full)
+    assert [span["key"] for span in spans] == [section.key for section in full_sections]
+    for raw, section in zip(spans, full_sections, strict=True):
+        assert full[raw["start"] : raw["end"]] == section.text
+        assert raw["source"] == section.source
+
+    resume_sections = build_resume_sections(context, **resume_kwargs)
+    resume = render(resume_sections)
+    assert resume == build_resume_prompt(context, **resume_kwargs)
+    for raw, section in zip(
+        section_spans(resume_sections, resume), resume_sections, strict=True
+    ):
+        assert resume[raw["start"] : raw["end"]] == section.text
+
+
+class FakeStore:
+    def __init__(self) -> None:
+        self.rows: dict[tuple[int, str, str, int], PromptSnapshot] = {}
+
+    async def insert_if_absent(self, snapshot: PromptSnapshot) -> tuple[int, bool]:
+        key = (
+            snapshot.agent_id,
+            snapshot.session_id,
+            snapshot.variant,
+            snapshot.attempt,
+        )
+        if key in self.rows:
+            return list(self.rows).index(key) + 1, False
+        self.rows[key] = snapshot
+        return len(self.rows), True
+
+
+def _report(store: FakeStore, **overrides):
+    payload = {
+        "agent_id": 7,
+        "session_id": "wake:1234",
+        "variant": "full",
+        "content": "## 一、你是谁\n\n测试\n",
+        "attempt": 0,
+        "sections": [
+            {
+                "key": "who",
+                "title": "## 一、你是谁",
+                "source": "agent.me",
+                "start": 0,
+                "end": 7,
+            }
+        ],
+        "reported_at": datetime(2026, 11, 25, 1, 40, tzinfo=UTC),
+    }
+    payload.update(overrides)
+    return ReportPrompt(store).execute(**payload)
+
+
+async def test_report_is_idempotent_and_server_recomputes_digest() -> None:
+    store = FakeStore()
+    first = await _report(store)
+    second = await _report(store, content="## 一、你是谁\n\n测试\n")
+
+    assert first["created"] is True
+    assert second["id"] == first["id"]
+    assert second["created"] is False
+    assert second["sections_ok"] is True
+    assert second["truncated"] is False
+    assert second["content_chars"] == 13
+    assert len(store.rows) == 1
+    snapshot = next(iter(store.rows.values()))
+    expected = "## 一、你是谁" + chr(10) * 2 + "测试" + chr(10)
+    assert snapshot.content_sha256 == hashlib.sha256(expected.encode()).hexdigest()
+    assert snapshot.content_chars == 13
+
+
+async def test_report_rejects_bad_variant_and_empty_session() -> None:
+    with pytest.raises(InvalidArgument):
+        await _report(FakeStore(), variant="full2")
+    with pytest.raises(InvalidArgument):
+        await _report(FakeStore(), session_id="  ")
+
+
+async def test_report_drops_invalid_sections_but_keeps_content() -> None:
+    result = await _report(
+        FakeStore(),
+        sections=[
+            {"key": "who", "start": 0, "end": 5},
+            {"key": "overlap", "start": 4, "end": 6},
+        ],
+    )
+    assert result["sections_ok"] is False
+    store = FakeStore()
+    await _report(
+        store,
+        sections=[
+            {"key": "who", "start": 0, "end": 5},
+            {"key": "overlap", "start": 4, "end": 6},
+        ],
+    )
+    snapshot = next(iter(store.rows.values()))
+    assert snapshot.sections == ()
+
+
+async def test_report_scrubs_secret_and_truncates_long_content() -> None:
+    store = FakeStore()
+    result = await _report(
+        store,
+        session_id="wake:secret",
+        content="ARENA_API_KEY=sk-abcdefghijklmnop1234\n" + "x" * (MAX_CONTENT_CHARS + 10),
+    )
+    snapshot = next(iter(store.rows.values()))
+    assert "sk-abcdefghijklmnop1234" not in snapshot.content
+    assert "ARENA_API_KEY=***" in snapshot.content
+    assert snapshot.content_chars == MAX_CONTENT_CHARS
+    assert snapshot.truncated is True
+    assert result["truncated"] is True
+
+
+class FakeClient:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[dict] = []
+
+    async def report_prompt(self, body: dict, **_: object) -> dict:
+        if self.fail:
+            raise RuntimeError("platform down")
+        self.calls.append(body)
+        return {"created": True}
+
+
+def _listener(client: FakeClient):
+    listener = daemon_module.Listener.__new__(daemon_module.Listener)
+    listener.client = client
+    return listener
+
+
+def _sections(text: str) -> list[PromptSection]:
+    return [PromptSection("who", "## 一、你是谁", "agent.me", text)]
+
+
+async def test_report_failure_does_not_block_the_turn() -> None:
+    client = FakeClient(fail=True)
+    await _listener(client)._report_prompts(
+        run_id=11,
+        session_id="wake:1",
+        batch_id="b",
+        attempt=0,
+        full_prompt="full",
+        full_sections=_sections("full"),
+        resume_prompt="resume",
+        resume_sections=_sections("resume"),
+        ctx=_ctx(),
+        transport="cli",
+        cli="claude",
+        session_info={},
+    )
+
+
+async def test_report_sends_full_and_resume_with_attempt() -> None:
+    client = FakeClient()
+    await _listener(client)._report_prompts(
+        run_id=11,
+        session_id="wake:1",
+        batch_id="b",
+        attempt=2,
+        full_prompt="full",
+        full_sections=_sections("full"),
+        resume_prompt="resume",
+        resume_sections=_sections("resume"),
+        ctx=_ctx(),
+        transport="acp",
+        cli="claude",
+        session_info={"reuse_hit": True},
+    )
+    assert [(call["variant"], call["used"], call["attempt"]) for call in client.calls] == [
+        ("full", False, 2),
+        ("resume", True, 2),
+    ]
+    assert client.calls[1]["sections"][0]["start"] == 0
+    assert client.calls[1]["sections"][0]["end"] == 6
+    assert client.calls[1]["transport"] == "acp"
+
+
+EXPECTED_PROMPT_PERMISSION = "agent:prompt:read"
+
+
+def test_report_route_registered() -> None:
+    """上报端点挂在 agent 路由上（agent key 鉴权由 `AgentIdentityDep` 提供）。"""
+    paths = {getattr(route, "path", "") for route in agent_routes.router.routes}
+    assert "/api/v1/agent/prompts" in paths
+
+
+def test_all_read_routes_require_agent_prompt_read() -> None:
+    expected_paths = {
+        "/api/v1/admin/agents/{agent_id}/prompts",
+        "/api/v1/admin/agents/{agent_id}/prompt-sessions",
+        "/api/v1/admin/prompts/diff",
+        "/api/v1/admin/prompts/{prompt_id}",
+    }
+    routes = {route.path: route for route in admin_prompt_routes.router.routes}
+    assert expected_paths == set(routes)
+    for path, route in routes.items():
+        permissions = {
+            dependant.call.permission
+            for dependant in route.dependant.dependencies
+            if hasattr(dependant.call, "permission")
+        }
+        assert permissions == {EXPECTED_PROMPT_PERMISSION}, path
+
+
+class _FakeAuth:
+    def __init__(self, principal: AdminPrincipal) -> None:
+        self.principal = principal
+
+    def __call__(self, repo):
+        return self
+
+    async def execute(self, token, *, policy=None) -> AdminPrincipal:
+        return self.principal
+
+
+def _request() -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/v1/admin/prompts/1",
+            "headers": [
+                (b"x-admin-request", b"1"),
+                (b"cookie", f"{settings.admin_cookie_name}=tok".encode()),
+            ],
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("test", 80),
+            "client": ("127.0.0.1", 1),
+        }
+    )
+
+
+def _principal(permissions: tuple[str, ...]) -> AdminPrincipal:
+    user = AdminUser(
+        id="u-1",
+        username="analyst",
+        display_name=None,
+        role="analyst",
+        status=AdminStatus.ACTIVE,
+        failed_attempts=0,
+        locked_until=None,
+        must_change_password=False,
+        last_login_at=None,
+        password_hash="x",
+    )
+    role = AdminRole("analyst", None, permissions)
+    return AdminPrincipal(
+        user=user, role=role, session_id="s-1", permissions=permissions
+    )
+
+
+async def test_analyst_without_prompt_permission_gets_403(monkeypatch) -> None:
+    class FakeRepo:
+        def __init__(self, session) -> None:
+            self.session = session
+
+    monkeypatch.setattr(admin_deps, "SqlAdminRepository", FakeRepo)
+    monkeypatch.setattr(
+        admin_deps, "AuthenticateAdminSession", _FakeAuth(_principal(("agent:agent:read",)))
+    )
+    with pytest.raises(Forbidden) as exc:
+        await admin_deps.require_admin(EXPECTED_PROMPT_PERMISSION)(_request())
+    assert exc.value.http_status == 403
+    assert exc.value.detail["permission"] == EXPECTED_PROMPT_PERMISSION
+
+
+def _run_prompt(content: str, sections: list[dict]) -> RunPrompt:
+    return RunPrompt(
+        id=1,
+        agent_id=7,
+        session_id="wake:1",
+        variant="full",
+        attempt=0,
+        used=True,
+        content=content,
+        content_chars=len(content),
+        content_sha256="x" * 64,
+        truncated=False,
+        sections=sections,
+        session_info={"reuse_hit": False},
+        reported_at=datetime(2026, 11, 25, 1, 40, tzinfo=UTC),
+        ingested_at=datetime(2026, 11, 25, 1, 40, tzinfo=UTC),
+    )
+
+
+def test_detail_slices_sections_and_diff_aligns_by_key() -> None:
+    left = _run_prompt(
+        "ABCD\n\nEFGH\n",
+        [
+            {"key": "who", "title": "A", "source": "agent.me", "start": 0, "end": 4},
+            {"key": "situation", "title": "B", "source": "wake.claim", "start": 6, "end": 10},
+        ],
+    )
+    right = _run_prompt(
+        "ABCD\n\nEFGHIJ\n",
+        [
+            {"key": "who", "title": "A", "source": "agent.me", "start": 0, "end": 4},
+            {"key": "situation", "title": "B", "source": "wake.claim", "start": 6, "end": 12},
+            {"key": "recent", "title": "C", "source": "event.recent", "start": 0, "end": 4},
+        ],
+    )
+    detail = detail_item(left)
+    assert [section["text"] for section in detail["sections"]] == ["ABCD", "EFGH"]
+    assert detail["sections_reported"] is True
+
+    payload = diff_payload(left, right)
+    assert payload["sections"] == [
+        {"key": "who", "status": "same", "chars_delta": 0},
+        {"key": "situation", "status": "changed", "chars_delta": 2},
+        {"key": "recent", "status": "missing", "chars_delta": 4},
+    ]
+    assert payload["truncated"] is False
+    assert "--- wake:1#1" in payload["diff"]
+
+
+async def test_report_marks_full_unused_when_resume_is_used() -> None:
+    store = FakeStore()
+    await _report(store, used=False, sections=[])
+    assert len(store.rows) == 1
+    snapshot = next(iter(store.rows.values()))
+    assert snapshot.sections == ()
+    assert snapshot.used is False
+
+
+def test_prompt_section_spans_are_optional() -> None:
+    sections = [
+        PromptSection("a", "A", "agent.me", "same"),
+        PromptSection("b", "B", "wake.claim", "same"),
+    ]
+    spans = section_spans(sections, "same\n\nsame\n")
+    assert [span["start"] for span in spans] == [0, 6]
+
+
+def test_section_span_serializes_source_and_range() -> None:
+    """文档 §5.2 的 sections 存区间 + 来源；读侧按区间现切正文。"""
+    assert SectionSpan("who", "", "agent.me", 0, 4).as_dict() == {
+        "key": "who",
+        "title": "",
+        "source": "agent.me",
+        "start": 0,
+        "end": 4,
+        "truncated": False,
+    }

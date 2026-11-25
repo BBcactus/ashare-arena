@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.agent.api.admin_agent_routes import router as admin_agent_router
+from app.agent.api.admin_prompt_routes import router as admin_prompt_router
 from app.agent.api.calendar_routes import router as calendar_router
 from app.agent.api.listener_routes import router as listener_router
 from app.agent.api.mcp_http import McpPathMiddleware
@@ -632,6 +633,7 @@ app.include_router(admin_user_router)
 # 后台管理员账号管理（仅 super_admin：增删改查 / 角色 / 启停用 / 重置密码 / 强制登出），见 docs/admin-console.md §3.9
 app.include_router(admin_admin_router)
 app.include_router(admin_agent_router)
+app.include_router(admin_prompt_router)
 app.include_router(agent_router)
 app.include_router(calendar_router)
 app.include_router(rooms_router)

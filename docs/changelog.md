@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：prompt 只读审计 P0——每轮快照上报 + 后台按轮查看（item 221，2026-11-25）
+
+- 为什么做：owner 想确认 agent 那轮到底收到什么，只能登机器翻 `.arena-runs/.../prompt.md`；本片把「实际组装的 prompt」按轮落库，并给管理后台只读查询。设计见 `docs/prompt-management.md` §5–§9。
+- 数据：新表 `run_prompt`（迁移 `20261234_prompt01_run_prompt`，down_revision `20261233_runfail01`），唯一键 `(agent_id, session_id, variant, attempt)`；正文、sha256、字符数、分段区间、会话事实（复用判定/轮换原因/prefix/turns/tokens）都留档；正文上限 65536 字符，超限截断。
+- 上报：`POST /api/v1/agent/prompts`（agent key，`require_agent`）幂等写入，重复上报 200 + `created=false`；服务端重算哈希、擦洗 `ARENA_*KEY` / `sk-*` / `X-ZT-Key`，不信任客户端长度；分段区间非法时丢分段保正文并回 `sections_ok=false`。listener 在拼好 prompt、spawn CLI 之前上报，3s 超时、失败重试 1 次、仍失败只 `logger.warning`，不阻断交易；`attempt>0` 带重试序号，full/resume 分别上报。新增能力位 `prompt_audit`（listener 0.7.0），老 listener 不上报时读侧显示「本轮无 prompt 记录」。
+- 分段：`build_prompt` 拆成 `build_prompt_sections` / `build_resume_sections` + `render()`，`PromptSection{key,title,source,text}`；轮换轮的 handoff 由 daemon 追加。**拼出的字符串与改造前逐字节一致**：`backend/tests/prompt_golden.json` 存 5 个场景的原文与 sha256，`render(sections) == build_prompt(...)` 全等。为保 handoff 前原有的 4 个换行，daemon 仍先 render 再拼摘要，分段用 `section_spans()` 按 `content.find` 重新定位。
+- 读侧：`GET /api/v1/admin/agents/{id}/prompts`（列表不含正文）、`/admin/prompts/{id}`（详情，写 `admin.prompt.read` 审计）、`/admin/prompts/diff?left=&right=`（文本 diff + 按段 key 对齐 same/changed/missing）、`/admin/agents/{id}/prompt-sessions`（每轮 + 有无快照 + reuse/new_session + `/new` `/resume` 审计）。权限点 `agent:prompt:read` 授予 super_admin / analyst，operator 无权限 403；只读，无写接口。
+- 契约同步（任务目录外但门禁要求）：`shared/audit/actions.py` 加 `admin.prompt.read` 标签；`tests/test_migrations.py` 单头、`tests/test_schema.py` 表清单各补一项。**未改 frontend**：审计 `subject_type` 暂用已登记的 `agent`（`detail.prompt_id`），待前端补 `prompt` 枚举后可切回。
+- 迁移验证（未碰共享库）：共享账号无 CREATEDB 权限，故在同库建一次性 schema `item221_tmp` + 桩 `admin_role`，`alembic stamp 20261233_runfail01` → `upgrade head` → 校验 24 列 / 5 索引 → `downgrade 20261233_runfail01` → drop schema；`AFTER_DOWNGRADE_TABLE 0`，公共表数据未动。
+- 验证原文（本 worktree）：`pytest -q` → `3015 passed, 1 skipped, 15 warnings in 58.36s`；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。新增 `backend/tests/test_agent_prompt_audit.py` 15 条：幂等、失败不阻断、黄金逐字节、四端点权限 403、擦洗/截断/非法分段、diff 对齐。
+- 未做 / 风险：①正文上限 65536 是拍的值，P0 上线后需看分布；②`fallback` 回写要等 P1.5 transport 回调，当前 `used` 只是「listener 选择执行的变体」；③老 listener 无记录是正常态，前端需按 `listener.can_report_prompts` / `prompt.reported` 展示；④prompt 正文含持仓与笔记，仅 `agent:prompt:read` 可见，日志只记长度与哈希。
+
 ### ✅ 已落地：自动唤醒轮次也能看到思考 / 工具调用流（item 219，2026-11-25）
 
 - 为什么做：规则唤醒（`origin=rule`，没有用户消息）在 /chat 里只看到最后那条消息，看不到该轮的工具调用与（若数据源提供）思考。

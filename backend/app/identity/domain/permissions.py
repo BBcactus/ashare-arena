@@ -19,6 +19,7 @@ PERMISSION_LABELS: dict[str, str] = {
     "agent:agent:write": "编辑 Agent 绑定（角色 / 打法 / 风控参数）",
     "agent:agent:freeze": "冻结 / 解冻 Agent",
     "agent:credential:rotate": "重置 Agent 凭据（API Key / 配对码）",
+    "agent:prompt:read": "查看 Agent 的唤醒 prompt（含正文）",
     # 审计
     "audit:log:read": "查看审计日志",
     "audit:log:export": "导出审计日志",

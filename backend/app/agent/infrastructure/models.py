@@ -10,7 +10,9 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    String,
     UniqueConstraint,
+    desc,
     func,
     text,
 )
@@ -397,4 +399,70 @@ class AgentTask(Base):
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class RunPrompt(Base):
+    """一轮唤醒实际使用的 prompt 快照（`docs/prompt-management.md` §5）。
+
+    **只增不改**：写入用 `ON CONFLICT DO NOTHING`，同一 `(agent_id, session_id, variant,
+    attempt)` 永远只有第一条。正文含 agent 私有上下文（持仓、笔记），只给 admin 读，
+    普通日志不得打印。
+    """
+
+    __tablename__ = "run_prompt"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id", "session_id", "variant", "attempt", name="uq_run_prompt_turn"
+        ),
+        Index(
+            "ix_run_prompt_agent_time",
+            "agent_id",
+            desc("ingested_at"),
+            desc("id"),
+        ),
+        Index("ix_run_prompt_session", "session_id"),
+        Index("ix_run_prompt_sha", "content_sha256"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    #: 不建跨域外键（`docs/prompt-management.md` §5.1）：run 记录在 shared.events
+    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    run_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    batch_id: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    variant: Mapped[str] = mapped_column(TEXT, nullable=False)  # full / resume
+    attempt: Mapped[int] = mapped_column(SMALLINT, nullable=False, server_default=text("0"))
+    used: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    fallback: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    rotated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    transport: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    cli: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    listener_version: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    origin: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    access: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'held'"))
+    trigger_event_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    content: Mapped[str] = mapped_column(TEXT, nullable=False)
+    content_chars: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: 服务端自己算（忽略客户端上报），用于跨会话比对同一段文本
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    truncated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    sections: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    #: 列名是 `session`（文档 DDL），属性叫 session_info 以避免和 ORM Session 混淆
+    session_info: Mapped[dict] = mapped_column(
+        "session", JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    reported_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
     )
