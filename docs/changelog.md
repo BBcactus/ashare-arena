@@ -35,6 +35,17 @@ code_anchor: []
 - 验证原文（本 worktree）：`pytest -q` → `3015 passed, 1 skipped, 15 warnings in 58.36s`；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。新增 `backend/tests/test_agent_prompt_audit.py` 15 条：幂等、失败不阻断、黄金逐字节、四端点权限 403、擦洗/截断/非法分段、diff 对齐。
 - 未做 / 风险：①正文上限 65536 是拍的值，P0 上线后需看分布；②`fallback` 回写要等 P1.5 transport 回调，当前 `used` 只是「listener 选择执行的变体」；③老 listener 无记录是正常态，前端需按 `listener.can_report_prompts` / `prompt.reported` 展示；④prompt 正文含持仓与笔记，仅 `agent:prompt:read` 可见，日志只记长度与哈希。
 
+### ✅ 已落地：admin 后台 Prompt 审计只读页（item 222，2026-11-25）
+
+- 为什么做：`prompt-management.md` §8–§10 定了「每轮 prompt 落库 + 分段上报」，但没有页面能看——出问题时只能翻库。本片把审计面补上，**只读，不改后端**（写侧 item 221 已先行合入）。
+- 落点：按设计文档不新建页面壳，`AdminAgentsPage` 详情新增 `Prompt` tab（`frontend/src/pages/admin/AdminPromptTab.tsx`），列表 → 详情 → 两轮 diff 三层。API 客户端在 `admin-api.ts` 新增 `listAdminAgentPrompts` / `getAdminPrompt` / `getAdminPromptDiff`；纯逻辑（过滤参数、分段切块、diff 选择与结论、空态文案、变体徽章）抽到 `lib/prompt-audit.ts`，用 Node 原生 `node:test` 钉住，不依赖 DOM。
+- 契约对齐（以 221 实际代码为准，与设计文档 §9.2 有三处出入）：①列表项给 `section_count` / `has_sections`，**不返回分段区间**，区间与每段 `text` 只在详情里拿；②详情用 `sections_reported` 区分「没报分段」与「分段被丢」，段区间字段是 `start` / `end`；③列表顶层有 `listener{version,capabilities,can_report_prompts}`，空态据此区分「老 listener 未上报」与「有上报能力但这轮没快照（可能上报失败）」；④`origin` 后端按**整串** `==` 匹配，页面因此用输入框 + 候选（`rule` / `human:room` / `scheduler` / `system`），固定按钮会把 `rule:limit_up` 静默筛空。
+- 长文本：正文按 `sections` 切块，**一块一个 DOM 节点**（没有分段时按空行聚合、单块 ≤2000 字），首屏 5 块 + 「展开其余 N 段」；diff 首屏 400 行。分段区间必须有序、不重叠、落在正文内，任何一条不满足就整份退化成段落切块（徽章写「分段区间不可用」）——宁可少高亮，不能错位高亮。
+- 三态与权限：权限点 `agent:prompt:read`（`*` 直通），tab 与请求都先看权限，无权限给说明卡而不是 403 白屏；`truncated` 时加「正文已截断」；正文为空时写「正文为空」。
+- 文档：`docs/admin-console.md` §3.2 补 Prompt 审计行与五条口径；`docs/api-reference.md` 补 3 个只读端点与列表顶层 `listener` 字段。
+- 验证原文：`cd frontend && npm run typecheck`（`tsc -b`）→ 0 error；`npm run lint` → 「时间出口 lint：0 处违规」「UI 标准 lint：52 个图标按钮 / 0 处违规」；`npm test -- --run` → **150 passed / 0 failed**（新增 `lib/prompt-audit.test.ts` 20 条）；`npm run build` → `✓ built in 8.68s`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
+- 未做 / 风险：①「是否有 thinking / 工具调用」列**没做**——221 的列表/详情契约里没有这两个字段（要 turn 事件流，得后端补），列删掉而不是拿 `—` 糊过去；②会话时间线接口（`/prompt-sessions`）本片未接，详情页只用行上的会话事实；③`fallback` 回写要等 P1.5，徽章文案写「选中的变体」而非「实际发送」；④分段 diff 只有段 key 与字数变化，没有段标题（后端不解析），页面不替它编中文名。
+
 ### ✅ 已落地：自动唤醒轮次也能看到思考 / 工具调用流（item 219，2026-11-25）
 
 - 为什么做：规则唤醒（`origin=rule`，没有用户消息）在 /chat 里只看到最后那条消息，看不到该轮的工具调用与（若数据源提供）思考。

@@ -478,7 +478,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/admin/agents/{agent_id}/prompts?page=&page_size=&origin=&variant=&session_id=&run_id=&from=&to=` | 列表，**不含正文**；`items[]={id, run_id, session_id, variant, attempt, used, origin, access, content_chars, content_sha256, truncated, section_count, has_sections, reported_at, ingested_at, ...}`；`listener{version, capabilities, can_report_prompts}` 用能力位区分「旧 listener」与「上报失败」 |
+| GET | `/admin/agents/{agent_id}/prompts?page=&page_size=&origin=&variant=&session_id=&run_id=&from=&to=` | 列表，**不含正文**；`origin` 按**整串精确匹配**（`rule:limit_up` 不会被 `rule` 命中，要筛带后缀的来源就传整串）；`items[]={id, run_id, session_id, variant, attempt, used, origin, access, content_chars, content_sha256, truncated, section_count, has_sections, reported_at, ingested_at, ...}`（**不含分段区间**，区间只在详情里）；`listener{version, capabilities, can_report_prompts}` 用能力位区分「旧 listener」与「上报失败」 |
 | GET | `/admin/prompts/{prompt_id}` | 详情：正文 + 按 `sections` 切好的分段 + `session` 会话事实；写审计 `admin.prompt.read`（`subject_type=agent`，`detail.prompt_id`）。不存在 404 `prompt.not_found` |
 | GET | `/admin/prompts/diff?left=&right=` | 两轮 prompt 对比：`unified` 文本 diff（超 200KB 截断）+ 按段 key 对齐的 `sections[{key,status:same\|changed\|missing,chars_delta}]` |
 | GET | `/admin/agents/{agent_id}/prompt-sessions?page=&page_size=&from=&to=` | 会话时间线：每轮 `run_record` 一行，带 `prompt{reported,count,variants,used_variant,prompt_id,has_sections}` 与 `/new`、`/resume` 命令审计；老 listener 无记录时 `reported=false` |

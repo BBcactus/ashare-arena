@@ -165,6 +165,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 详情 · 运行账 | `run_record` 分页：状态、结果、来源、权限档（full/held）、耗词、起止时间 |
 | 详情 · 记忆 | desk（立场 / 自选 / 未决问题 / 约束）、未完成 agenda、最近 note（信心）、未结束 plan 只读浏览 |
 | 详情 · 审计 | 该 agent 的 `audit_log` 流水（`subject_type='agent'`） |
+| 详情 · Prompt | 只读审计：轮次列表（时间 / 变体 / 会话 / 来源 / 字数 / 组装）→ 详情（完整正文 + 分段表 + 会话事实）→ 两轮 diff。契约见 `prompt-management.md` §8–§10 与 `api-reference.md` 的 admin prompts 四端点 |
 | 绑定角色 / 打法 | 行内「绑定」按钮开弹窗：角色按 tags 分组下拉（数据来自 `GET /strategy/roles`），打法下拉（`GET /strategy/playbooks`，按 id 映射成名字），选角色时显示该角色 `brief.persona` 前 80 字 |
 | 暂停 / 恢复 / 停用 | 行内状态菜单（`DropdownMenu`）：`active ↔ paused` 可逆，`→ disabled` 需二次确认且不可逆；`disabled` 行的菜单置灰。列表中非 `active` 的行显示状态徽章（绿 / 黄 / 红） |
 
@@ -180,6 +181,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - **跨域只读聚合放在 api 层**（identity / trading / shared.events / agent 四域一次组装），不往各领域里塞「只为后台服务」的仓储方法。
 - **agent 不能改自己的 mandate / wake_policy / auto_level**——后台是唯一修改入口（`security.md` §二）；mandate 编辑已接，wake_policy / auto_level 仍未建设。
 - 冻结 = 拒绝后续唤醒 + 撤销会话，不删除数据。
+- **Prompt 审计 tab 的几条口径**：①权限点 `agent:prompt:read`，`operator` 默认没有——tab 与请求都先看 `permissions`（`*` 直通），无权限显示一张说明卡而不是 403 白屏，后端 403 也落到同一张卡（不白屏）；②列表顶层 `listener.can_report_prompts` 决定空态：`false` 是老 listener，小字带版本号；`true` 却没行是本轮没快照（可能上报失败）——两种都只写「本轮无 prompt 记录」，不解释能力位；有过滤条件时换成「没有符合条件的轮次」；③正文按 `sections` 切块，一块一个 DOM 节点（分段缺失时按空行聚合、单块 ≤2000 字），首屏只渲染 5 块，其余折叠；diff 首屏 400 行；④分段区间必须有序、不重叠、落在正文内，任何一条不满足就整份退化成段落切块（徽章写「分段区间不可用」）——宁可少高亮，不能错位高亮；⑤`origin` 后端是整串精确匹配，页面用输入框 + 候选（`rule` / `human:room` / `scheduler` / `system`），不做前缀按钮；⑥「是否有 thinking / 工具调用」本片没做：221 的读侧契约里没有这两个字段，需要 turn 事件流（`batch_id` 关联），列先删掉而不是拿「—」糊过去。
 - 原绑定弹窗用的最小 `GET /admin/agents`（在 `trading/api/admin_account_routes.py`）已并入本路由，返回里保留 `agent_id` / `principal_id` 别名，前端不受影响。
 
 ### 3.3 配置中心（config）
