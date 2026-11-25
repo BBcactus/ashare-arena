@@ -299,6 +299,7 @@ class FakeStore:
         *,
         state: str,
         outcome: str | None = None,
+        failure_reason: str | None = None,
         token_used: int = 0,
         ended_at: datetime | None = None,
         usage: TokenUsage | None = None,
@@ -306,12 +307,16 @@ class FakeStore:
     ) -> None:
         usage, token_used = billed(usage, token_used=token_used, unmeasured_run_tokens=unmeasured_charge)
         run = self.runs[run_id]
+        # 终态守卫（与 `SqlEventStore.close_run` 的 `WHERE state='running'` 对齐）
+        if run.state != RunState.RUNNING.value:
+            return
         self.runs[run_id] = RunRecord(
             id=run.id,
             agent_id=run.agent_id,
             session_id=run.session_id,
             state=state,
             outcome=outcome,
+            failure_reason=failure_reason or None,
             token_used=token_used,
             started_at=run.started_at,
             ended_at=ended_at or self._now,

@@ -208,13 +208,22 @@ flowchart LR
 | 10 收尾 | `run_record` 的 `running → ok/failed/timeout` 终态**不可回退**，`ended_at` 不被后到回调重置 | 运行时长/成功率统计被迟到回调改写 |
 | 11 失败 | 失败原因（`FailWake(reason=...)`）事后可查 | 死信只剩「失败了」，排查只能靠翻日志 |
 
-**当前两条不满足**（测试里标了 `@pytest.mark.xfail(strict=True)`，原因写在 reason 里）：
+**上面最后两条曾经不满足，item 215 已补齐**（原来钉着 `@pytest.mark.xfail(strict=True)`，现在断言原样保留、标记已摘）：
 
-- `SqlEventStore.close_run` 无终态守卫：已 `ok` 的 run 再 `close_run(state="running")` 会回到 running；
-- `FailWake` 的 `reason` 没有落库（三张表都没有该列），失败原因直接丢。
+- **终态守卫**：`SqlEventStore.close_run` 的 `UPDATE` 带 `WHERE state = 'running'`。对已收尾的 run 再调是
+  幂等空操作（不抛、不改 `state`、不重置 `ended_at`）——at-least-once 下迟到的收尾回调不能被当成第二次收尾。
+  没加 DB 约束：`close_run` 是 `run_record` 状态列的**唯一写者**，把守卫放在语句里比放约束里更好排错。
+- **失败原因**：`run_record.failure_reason`（TEXT，可空，迁移 `20261233_runfail01`）。`FailWake` 传
+  `reason or None`；`ReapTimeouts` 顺手把 `describe_stale(...)` 的判据（类型 / 实际时长 / 上限档 / 来源）
+  落进同一列——两个收尾路径共用一列，事后翻一行就知道是「心跳停了」还是「撞了硬上限」。
+  空串转 NULL：不把「没给原因」和「原因为空」写成一样。**没放进 `outcome`**：`outcome` 是枚举
+  （acted/noop/blocked/partial）且被结果分布复用，自由文本塞进去会把统计口径搞脏。
 
-两条都只加测试、没改生产代码：`backend/app/**` 在 `run.py` 的 watchfiles 监看范围内，盘中改动会重启后端
-打断采集；修的时候把 xfail 摘掉即可，`strict=True` 会在修好时以 XPASS 提醒。
+`FailWake` 至今**没有生产调用点**，这是有意的：listener 的失败分支统一 `wake.done(outcome="blocked")`
+（`backend/app/agent/listener/daemon.py` 里 `result.ok and not failed_output` 三目），服务端拿不到
+「这一轮失败了」这个事实；系统侧卡死由 `ReapTimeouts` 按心跳活性判。真接上要先在 listener 侧区分退出码
+并新增一次上报——生造一条「随时会失败」的服务端路径只会制造假失败。契约（重试退避 + 原因落库）由
+conformance 与单测直接调 `FailWake` 钉住，接上时实现不用再动。
 
 ## 2. 反例：一条事件为什么会被投给别人
 

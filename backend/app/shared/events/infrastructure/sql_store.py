@@ -37,6 +37,7 @@ from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
     RunRecord,
+    RunState,
     WakeItem,
     WakePolicyRecord,
 )
@@ -102,6 +103,7 @@ def _run(row: RunRecordRow) -> RunRecord:
         session_id=row.session_id,
         state=row.state,
         outcome=row.outcome,
+        failure_reason=row.failure_reason,
         token_used=int(row.token_used),
         started_at=row.started_at,
         ended_at=row.ended_at,
@@ -746,20 +748,29 @@ class SqlEventStore:
         *,
         state: str,
         outcome: str | None = None,
+        failure_reason: str | None = None,
         token_used: int = 0,
         usage: TokenUsage | None = None,
         unmeasured_charge: int | None = None,
         ended_at: datetime | None = None,
     ) -> None:
+        """收尾写账（只许 `running → ok/failed/timeout` 走一次）。
+
+        `WHERE state = 'running'` 是终态守卫：迟到/重复的收尾回调（重投、超时代关与
+        listener 回调撞车）命中 0 行即**幂等空操作**，不会把已 `ok` 的 run 拉回别的
+        状态，也不会重置 `ended_at`。契约见 `docs/agent-wake-flow.md` §1.8 第 10 条。
+        """
         usage, charge = billed(
             usage, token_used=token_used, unmeasured_run_tokens=unmeasured_charge
         )
         await self.session.execute(
             update(RunRecordRow)
-            .where(RunRecordRow.id == run_id)
+            .where(RunRecordRow.id == run_id, RunRecordRow.state == RunState.RUNNING.value)
             .values(
                 state=state,
                 outcome=outcome,
+                # 空串等同没给原因：`fail_wake` 的 reason 默认值是空串
+                failure_reason=failure_reason or None,
                 # `token_used` 是历史列（Bridge/历史页在读），与口径总量保持同步
                 token_used=charge,
                 token_measured=usage.measured,

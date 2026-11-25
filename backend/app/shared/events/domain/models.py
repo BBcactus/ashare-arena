@@ -159,6 +159,9 @@ class RunRecord:
     token_used: int
     started_at: datetime
     ended_at: datetime | None
+    #: 失败原因（failed 时由 `FailWake` 落，timeout 时由 `ReapTimeouts` 落判据）。
+    #: 契约只要求「事后可查」，不要拿它当错误码用。
+    failure_reason: str | None = None
     origin: str = ""
     access: str = AccessLevel.HELD.value
     #: listener 最近一次自报「这个 run 还在跑」的时间（存活判定，见 `ReapTimeouts`）

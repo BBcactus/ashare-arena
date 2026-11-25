@@ -137,6 +137,7 @@ class FakeStore:
         *,
         state: str,
         outcome: str | None = None,
+        failure_reason: str | None = None,
         token_used: int = 0,
         ended_at: datetime | None = None,
         usage: TokenUsage | None = None,
@@ -144,12 +145,16 @@ class FakeStore:
     ) -> None:
         usage, token_used = billed(usage, token_used=token_used, unmeasured_run_tokens=unmeasured_charge)
         run = self.runs[run_id]
+        # 终态守卫（与 `SqlEventStore.close_run` 的 `WHERE state='running'` 对齐）
+        if run.state != RunState.RUNNING.value:
+            return
         self.runs[run_id] = RunRecord(
             id=run.id,
             agent_id=run.agent_id,
             session_id=run.session_id,
             state=state,
             outcome=outcome,
+            failure_reason=failure_reason or None,
             token_used=token_used,
             started_at=run.started_at,
             ended_at=ended_at or NOW,
@@ -273,9 +278,13 @@ async def test_fail_wake_keeps_same_backoff_and_failed_state() -> None:
     store = FakeStore()
     wake, run = store.seed(attempts=1)
 
-    state = await FailWake(store).execute(wake_id=wake.id, run_id=run.id, now=NOW)
+    state = await FailWake(store).execute(
+        wake_id=wake.id, run_id=run.id, reason="CLI 退出码 3", now=NOW
+    )
 
     assert state == RunState.FAILED.value
     assert store.runs[run.id].state == RunState.FAILED.value
+    # item 215：reason 必须落进运行账，不能收了就丢（契约见 conformance 同名断言）
+    assert store.runs[run.id].failure_reason == "CLI 退出码 3"
     assert store.wakes[0].status == WakeStatus.QUEUED.value
     assert store.wakes[0].run_after == NOW + timedelta(seconds=RETRY_BACKOFF_SECONDS[0])

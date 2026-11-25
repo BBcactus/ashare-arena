@@ -277,7 +277,22 @@ class CompleteWake:
 
 @dataclass(slots=True)
 class FailWake:
-    """一次唤醒失败（agent 主动报错）：按退避重试，用完额度进死信（状态 dead）。"""
+    """一次唤醒失败（agent 主动报错）：按退避重试，用完额度进死信（状态 dead）。
+
+    **当前没有生产调用点**，这是有意保留的契约实现，不是漏接：
+
+    - listener 的失败分支（CLI 退出码非 0 / 无产出）统一走
+      `wake.done(outcome="blocked")` → `CompleteWake`，它分不清「agent 判定被挡下」
+      与「CLI 崩了」，也没有失败原因字段；
+    - 系统侧的卡死由 `ReapTimeouts` 按心跳活性判，两者共用 `_retry_or_dead` 的
+      重试/死信口径；
+    - 所以今天没有任何入口会携带「这一轮失败了」这个事实。真要接上，得先在
+      listener 侧区分退出码并新增一次上报，属于另一片工作量——生造一条「随时会
+      失败」的服务端路径只会制造假失败。
+
+    本用例仍被 conformance（`test_failure_reason_is_retained`）与单元测试直接调用，
+    契约（重试退避 + 失败原因落 `run_record.failure_reason`）在这里钉住。
+    """
 
     store: EventStorePort
 
@@ -289,7 +304,11 @@ class FailWake:
         attempts = wakes[0].attempts if wakes else MAX_ATTEMPTS
         await _retry_or_dead(self.store, wake_id=wake_id, attempts=attempts, now=now)
         await self.store.close_run(
-            run_id, state=RunState.FAILED.value, outcome=None, ended_at=now
+            run_id,
+            state=RunState.FAILED.value,
+            outcome=None,
+            failure_reason=reason or None,
+            ended_at=now,
         )
         await self.store.commit()
         return RunState.FAILED.value
@@ -334,7 +353,13 @@ class ReapTimeouts:
             run = item.run
             logger.warning("唤醒超时回收：%s", describe_stale(item))
             await self.store.close_run(
-                run.id, state=RunState.TIMEOUT.value, outcome=None, ended_at=now
+                run.id,
+                state=RunState.TIMEOUT.value,
+                outcome=None,
+                # 判据原样落库（类型 / 实际时长 / 上限档 / 来源）：事后翻 run_record
+                # 就知道这条是「心跳停了」还是「撞了分档硬上限」，不用再去猜日志
+                failure_reason=describe_stale(item),
+                ended_at=now,
             )
             wake_id = _wake_id(run.session_id)
             if wake_id is not None:

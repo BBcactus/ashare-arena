@@ -175,15 +175,20 @@ class FakeStore:
         *,
         state: str,
         outcome: str | None = None,
+        failure_reason: str | None = None,
         token_used: int = 0,
         ended_at: datetime | None = None,
         usage: TokenUsage | None = None,
         unmeasured_charge: int | None = None,
     ) -> None:
+        # 终态守卫（与 `SqlEventStore.close_run` 的 `WHERE state='running'` 对齐）
+        if self.runs[run_id].state != RunState.RUNNING.value:
+            return
         self.runs[run_id] = _replace(
             self.runs[run_id],
             state=state,
             outcome=outcome,
+            failure_reason=failure_reason or None,
             token_used=billed(usage, token_used=token_used, unmeasured_run_tokens=unmeasured_charge)[1],
             ended_at=ended_at or NOW,
         )
