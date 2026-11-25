@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：prompt 分两层——静态段走 system 通道，动态段留用户消息（item 227，2026-11-25）
+
+- 为什么做：listener 每轮把六段拼成一整份**当用户消息**发给 agent（CLI 是 `claude -p <prompt>`，ACP 是 `session/prompt` 的文本块），`--append-system-prompt` 从未使用，ACP 的 `agentCapabilities.sessionCapabilities.systemPrompt` 也没读过——「你是谁」「你能用什么工具」「收尾契约」这三段跨唤醒不变的文字，每轮都在用户消息里重念一遍。
+- 分层（只按段 `key` 切，不复制渲染逻辑）：static = `who` / `tools` / `closing`；dynamic = `situation` / `memory` / `recent` / `owner_notes` + 交接摘要。`prompt.split_prompt()` 返回 `PromptSplit(full, static, dynamic, sections)`，`split_sections()` 是只看段列表的版本。
+- **关键取舍**：改造前段顺序是 who→situation→tools→memory→recent→owner_notes→closing，static 与 dynamic 交错，所以「先 static 再 dynamic」的拼接必然改变字节。因此 **inline 路径仍用旧 `render(full_sections)`**，只有确实走了 system 通道时用户消息才换成 dynamic——探测不到能力的客户端，看到的东西与改造前逐字节相同（`prompt_golden.json` 五个场景钉死）。
+- 通道决策集中在 `prompt.system_prompt_channel()`：`ARENA_PROMPT_SYSTEM=auto`（默认）/ `off`（永远 inline，回滚开关）/ `force`（没能力就让本轮失败，只给排查）。static 正文 ≥ 20000 字**不分模式一律退回 inline**，并写 `system 段超长（N 字，上限 20000），本轮退回用户消息`。
+- CLI 路径：`runner.CliPreset.system_prompt_flag` 是唯一能力位，`claude` 填 `("--append-system-prompt",)`，`codex`/`qwen`/`dsh`/`workerbuddy` 留 `None`（无稳定公开入口）。flag 追加在 command 末尾，首次与 `--resume` 走同一个 `CliTransport.run`，两条都带。
+- ACP 路径：`initialize` 的 `agentCapabilities.sessionCapabilities.systemPrompt.mode` 含 `append` 才算有能力（`{mode:{override:{}}}` 这类形状按「认不出 = 没能力」处理，不猜）。`session/new` 与 `session/load` 都带 `systemPrompt: {"mode":"append","content":[{"type":"text","text":static}]}`；static 为空不发（空 content 会被判 `invalidParams`）；带上去被拒就 pop 重试一次，仍不行本轮 inline 并在 progress 写原因——**任何探测/协议问题只降级，不让这一轮失败**。`--exclude-dynamic-system-prompt-sections` 不动。
+- 审计：`run_prompt` 加 `system_channel`（`inline`/`cli_flag`/`acp_session_new`/`acp_session_load`，nullable）与 `system_chars`（inline 记 0）；迁移 `20261235_sysprompt01_run_prompt_system_channel`，`down_revision="20261234_prompt01"`，只加列。`POST /api/v1/agent/prompts` 两个可选字段（老 listener 不传仍 200，落 NULL），仓储透传、admin 只读端点返回；前端 Prompt 审计 tab 列表与详情显示通道徽章（`null` = 老 listener 不上报，**不画**成 inline）。
+- 验证原文（本 worktree，rebase 到 `origin/develop@56fe221` 后）：`pytest -q` → `2 failed, 3109 passed, 1 skipped, 16 warnings in 64.17s`；**两条红都是 `tests/test_prompt_report_db.py`，因为共享开发库按任务约束没有 apply 迁移**（两列不存在 → `UndefinedColumn`），同两条在一次性 schema `item227_tmp`（`alembic upgrade head` 后）跑 `pytest -q tests/test_prompt_report_db.py` → `2 passed in 2.48s`。`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`alembic heads` → `20261235_sysprompt01 (head)` 单头；`python -m scripts.alembic_roundtrip_smoke --from-rev 20261233_runfail01` → `7 步全 ok`，`public: 20261234_prompt01 -> 20261234_prompt01 (未改动)`。前端：`node node_modules/typescript/bin/tsc -b` 无输出（0 error）、`npm run lint` → `0 处违规`、`npm test` → `tests 166 pass 166 fail 0`。
+- 新增测试 `backend/tests/test_prompt_system_channel.py` 39 条：未探测到能力时 inline 与 golden 逐字节一致、ACP 有能力时 `session/new` 带 `systemPrompt.mode=="append"` 且内容 = static、`session/load` 复用路径同样带、capability 缺失/形状未知不带且不报错、带上去被拒降级 inline、`ARENA_PROMPT_SYSTEM=off` 永远 inline、`force` 无能力报错、`claude` preset 带 `--append-system-prompt` 其余不带、static 超 20000 字退回 inline 且日志有记录。契约：`test_prompt_report_contract.py` 的 `PROMPT_REPORT_FIELDS` 同步两字段，并新增「老 listener 不传 → 200 落 NULL」「未知通道 → 422」。
+- 未做 / 风险：①codex / qwen / dsh 没有稳定 system 入口，保持 inline；②`force` 只给排查，开了等于让不支持的客户端本轮失败；③static 只守 20000 字上限，不做内容裁剪（真超了说明有人往里塞动态内容）；④老 listener 不上报 `system_channel`，页面为空不等于当时是 inline；⑤**不重装 listener 不生效**，回滚用 `ARENA_PROMPT_SYSTEM=off`；⑥本片不合并、不重启 8700、不动共享库（迁移由 owner apply）。
+
 ### ✅ 已落地：龙虎榜采集改 17:00–20:00 窗口轮询 + 全库「lhb 发布时点」口径纠正（item 228，2026-11-25）
 
 - 为什么做：11-24 的 `lhb_record` 是 **19:22** 才落库的；11-25 18:10 agent 3 醒来复盘，`lhb_seats_get(2026-11-25)` 返回 `fact: null`，白醒一轮。根因不是「采集坏了」，是**定死一个时点当发布时刻**：东财盘后陆续发布，16:10 那一次经常拿到空列表，而空列表又不算失败（`skipped="empty"` 可重试），于是 `_done["lhb"]` 永远不置位、当天也不会再试——数据只能靠人手动补。
