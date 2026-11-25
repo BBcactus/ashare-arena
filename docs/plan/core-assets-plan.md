@@ -18,7 +18,7 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 **三条核心结论（PR 用）**
 
 1. **核心不是「三个目录」，而是四类语义**：事件类型与订阅语义、撮合/账务/风控规则、权限与审计、A 股时点口径。它们换掉就等于换产品；`listener` 的协议与权限属于核心，`listener` 的传输实现不属于。
-2. **可替换性已经有样板，不需要另造框架**：`marketdata` 的 21 个 Protocol + 显式注册表 + conformance（覆盖 12 类）+ 降级链，是本项目唯一跑通的「可替换层」；事件存储（`EventStorePort`）、行情喂入（`MarketReadPort`）、ACP 传输都只是这个样板的不同成熟度。
+2. **可替换性已经有样板，不需要另造框架**：`marketdata` 的 24 个 Protocol（`ports.py` 22 + `snapshot.py` 2）+ 显式注册表 + conformance（覆盖 12 类）+ 降级链，是本项目唯一跑通的「可替换层」；事件存储（`EventStorePort`）、行情喂入（`MarketReadPort`）、ACP 传输都只是这个样板的不同成熟度。
 3. **当前最该先修的不是「抽更多 port」，而是三处不一致**：五档源在容器里焊死腾讯、trading 又绕过容器直接取腾讯；`AgentBridge` 只存在于文档、代码里没有这个抽象；「打板单」口径不一致（挂低于涨停价永不成交、挂涨停价反而假成交）是核心语义缺口，不是实现可替换问题。
 
 **一张图看清分层**
@@ -84,7 +84,7 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 
 | 接触面 | 位置 | port/抽象 | 选实现 | 契约测试 | 判定 |
 |---|---|---|---|---|---|
-| 行情/报价 | `backend/app/marketdata/domain/ports.py` 的 `QuotePort`；容器 `container.py:296` | 有（`ports.py` 共 21 个 Protocol；`docs/data-source-adapter.md:19/129` 仍写 15，已漂移） | config `marketdata_source` + `registry.build`（`registry.py:242`） | `test_adapter_conformance.py`（覆盖 12 类） | 已可替换 |
+| 行情/报价 | `backend/app/marketdata/domain/ports.py` 的 `QuotePort`；容器 `container.py:296` | 有（`ports.py` 22 + `snapshot.py` 2 = 24 个 Protocol；`docs/data-source-adapter.md:19/129` 仍写 15，已漂移） | config `marketdata_source` + `registry.build`（`registry.py:242`） | `test_adapter_conformance.py`（覆盖 12 类） | 已可替换 |
 | K 线 | `ports.py` `KlinePort`；`container.py:300` | 有 | 主源 + `FallbackKlinePort`（`container.py:282`） | 同上 | 已可替换 |
 | 排行/个股详情/三池/龙虎榜/板块 | `ports.py` `RankingPort`/`StockProfilePort`/`MarketSnapshotPort`；`container.py:312-343` | 有 | 主源 + fallback（`marketdata_fallback_sources`） | 同上 | 已可替换 |
 | 五档盘口 | `ports.py:97` `DepthPort`、`:106` `DepthBatchPort`；`container.py:233,306` | 有 | **硬编码腾讯**：`self.tencent = self._source("tencent")`，`get_depth = GetDepth(self.tencent)` | `test_adapter_conformance.py` 覆盖 DepthPort 契约 | 半可替换（port 有，选型焊死） |
@@ -95,6 +95,18 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 | 东财边缘钉 IP | `backend/app/shared/net/edge.py` | 无 | config `em_edge_*`，可关 | 无 | 焊死（外部网络 workaround） |
 
 补充事实：注册表内置 6 个源 `eastmoney/tencent/sina/ths/cls/wscn`（`registry.py:43`），主源必须实现 16 个 `PRIMARY_METHODS`（`registry.py:63`），缺一个启动报错（`registry.py:177`）。插件用 `module:Class` 字符串登记，解析在 `registry.py:147`，**没有用 entry-points**。
+
+**计数依据（2026-11-25 实测）**
+
+```text
+$ grep -c "^class .*(Protocol)" backend/app/marketdata/domain/ports.py
+22
+$ grep -rn "^class .*(Protocol)" backend/app/marketdata/domain/ | grep -v "/ports.py"
+backend/app/marketdata/domain/snapshot.py:92:class SnapshotScopePort(Protocol):
+backend/app/marketdata/domain/snapshot.py:99:class QuoteSnapshotRepositoryPort(Protocol):
+```
+
+即 `ports.py` 22 个 + `snapshot.py` 2 个 = marketdata 域共 24 个 Protocol。
 
 ### 2.3 analysis / strategy
 
@@ -264,7 +276,7 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 
 - 限价是拦截线：买 `price <= limit`、卖 `price >= limit`（`matching.py:203-208`），无 eligible 记 `book.no_fill_in_limit`。
 - 五档吃单：逐档 `min(remaining, level.qty, budget_qty)`，成交价取档价，均价=总额/总量（`matching.py:219-248`）。
-- 贴板不硬撮（规则意图）：买侧所有 ask ≥ 涨停价 → 应记 `book.limit_up` 不成交；卖侧对称（`matching.py:189-201`）。**当前实现只记 gap 不阻断，见本节末尾**。这是 `docs/trading-rules-reference.md:50` 明确的口径：五档快照无法模拟同价位排队。
+- 贴板不硬撮（规则意图）：买侧所有 ask ≥ 涨停价 → 应记 `book.limit_up` 不成交；卖侧对称（`matching.py:189-205`）。**当前实现只记 gap 不阻断，见本节末尾**。这是 `docs/trading-rules-reference.md:50` 明确的口径：五档快照无法模拟同价位排队。
 - 资金/费用约束：按委托累计成交额计费、最低佣金只收一次、买侧按含费现金二分截断（`matching.py:130-167, 230-242`）。
 - T+1、账户锁、成交与账务同事务：`application/matching.py` 的 `run_once` 与 repo 事务边界。
 
@@ -279,9 +291,10 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 
 这是**核心语义尚未实现**，不是「实现可换」：
 
-- 代码事实：`plan_fills` 在买侧所有档价 ≥ 涨停价时先记 `book.limit_up`（`matching.py:189-201`），但**没有 return**，接着仍走 eligible 过滤（`:203-209`）。因此结果取决于挂单价：
+- 代码事实：`plan_fills` 在买侧所有档价 ≥ 涨停价时先记 `book.limit_up`（`matching.py:189-205`），但**没有 return**；`gap` 只记录不阻断，后面 `:203-206` 照常算 `eligible` 并撮合。因此结果取决于挂单价：
   - 挂单价 **等于**涨停价：涨停档仍然 eligible（`price <= limit_price`），会**按涨停价成交**——即使记了 `book.limit_up`。这等于假设「你一定能排到」，是假成交。
   - 挂单价 **低于**涨停价：涨停档全部被限价过滤，没有 eligible，记 `book.no_fill_in_limit`，**永不成交**。
+- 关键细节：两条分支的差异只来自价格过滤（`price <= limit_price`），不来自涨停保护；`book.limit_up` 只出现在 gap/summary，不参与成交判断。
 - 另一 chat 报告的「打板单永远成交不了」只对第二种成立；第一种反而是「贴板也硬撮」。两者共同根因是**没有排队模型**：五档快照没有「你前面有多少封单/队列位置」，`docs/trading-rules-reference.md:50` 已经承认「无法模拟同价位排队」。
 - 当前文档口径是「涨停封死不硬撮」（`docs/trading-engine.md:367`），但代码只记 gap 不阻断，**口径与实现不一致**。这不是换实现能解决的，是**规则本身没定义完整**；也不能靠删掉 `book.limit_up` 分支来「修」——那会把假成交变成常态。
 - 因此本文把它归为「核心语义缺口」，并给出两条路（§6 决策点 3）：
@@ -297,7 +310,7 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 
 **现状**
 
-- `backend/app/marketdata/domain/ports.py` 现有 21 个 Protocol；`docs/data-source-adapter.md:19/129` 仍写「15 个 Port」，属于文档漂移；conformance 实际覆盖 12 类。容器在 `container.py:203` 按 `marketdata_source` 建主源，`marketdata_fallback_sources` 建降级链（`:264-282`），`marketdata_news_sources` 建多资讯源（`:246-256`）。
+- `backend/app/marketdata/domain/ports.py` 22 个 + `backend/app/marketdata/domain/snapshot.py` 2 个 = marketdata 域共 24 个 Protocol；`docs/data-source-adapter.md:19/129` 仍写「15 个 Port」，属于文档漂移；conformance 实际覆盖 12 类。容器在 `container.py:203` 按 `marketdata_source` 建主源，`marketdata_fallback_sources` 建降级链（`:264-282`），`marketdata_news_sources` 建多资讯源（`:246-256`）。
 - 内置 6 个 adapter：eastmoney/tencent/sina/ths/cls/wscn（`registry.py:43`）；主源必须覆盖 16 个 `PRIMARY_METHODS`（`registry.py:63`）。
 - 六步接入（`docs/data-source-adapter.md:32-128`）覆盖：复制模板 → 填方法 → 登记 → 配 settings → 跑 `test_datasource_registry.py` + `test_adapter_conformance.py` → 起服务验 REST。**覆盖到「新增一个主源/备源」是完整的**；没覆盖的是五档的独立选型、Level2、以及「同一源的不同能力」的显式声明（现在靠 `CAPABILITY_FACTORIES` 与 `supports` 探测）。
 
