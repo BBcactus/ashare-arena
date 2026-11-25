@@ -5,12 +5,13 @@
 1. **你是谁**：身份 + mandate 边界
 2. **现在什么情况**：唤醒来源、事件、时点、当次授权（full / held）
 3. **你能用什么工具**：MCP 工具 + held 的限制（写进 prompt，让 agent 自己别越界）
-4. **上次你留了什么**：desk（thesis / open questions）+ 最近笔记
+4. **上次你留了什么**：desk（thesis / open questions）+ 最近笔记（有字符上限，超限折叠最老的笔记）
 
 再加一段 **owner 的持久指令**（`notes.md`），由 owner 维护、run 不改。
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -39,8 +40,14 @@ SOURCE_LABELS: dict[str, str] = {
 }
 
 #: 四段之外的收尾指令（每次都要求，否则唤醒没有闭环）
-def _recent(events: list[dict[str, Any]], limit: int = 10) -> str:
-    """一次性事件洪峰（如一轮 28 只涨停）只唤醒一次，这里把这一批补齐。"""
+def _recent(
+    events: list[dict[str, Any]], limit: int = 10, *, folded: int = 0, label: str = ""
+) -> str:
+    """一次性事件洪峰（如一轮 28 只涨停）只唤醒一次，这里把这一批补齐。
+
+    `folded > 0` 表示这轮为了压 100k 预算把更早的事件也折掉了：此时用预算标记替代
+    「还有 N 条去查全量」的提示（两者说的是同一件事，不该同时出现）。
+    """
     lines = ["## 最近事件（倒序，最新在前）", ""]
     for event in events[:limit]:
         subject = event.get("subject_id") or ""
@@ -50,7 +57,9 @@ def _recent(events: list[dict[str, Any]], limit: int = 10) -> str:
         lines.append(
             f"- [{stamp}] {event.get('type')} · {subject} {detail}".rstrip()
         )
-    if len(events) > limit:
+    if folded:
+        lines.append(PROMPT_FOLDED_EVENTS.format(label=label, count=folded))
+    elif len(events) > limit:
         lines.append(f"- …… 还有 {len(events) - limit} 条，用 `event_list` 工具查全量")
     return "\n".join(lines)
 
@@ -62,6 +71,14 @@ CLOSING_RULES = """\
 - `outcome=acted`：真的做了（写 note / 排 agenda / 建或改 plan / 下单）
 - `outcome=noop`：看了一圈没有值得动的
 - `outcome=blocked`：被权限或数据缺失挡住（说明卡在哪）
+
+**增量原则（开口前先判断）**：
+- 只有出现**新东西**才写消息：新发现 / 新动作 / 状态变化 / 被证伪的判断。
+- **没有新东西就不发消息**：直接 `wake_done outcome=noop`，不要写「核对完毕，持仓 0 只，
+  委托全部终结」这类复述——不发消息不影响记账，硬写只会稀释你的输出。
+- 真要写就**只写增量**：「上次你留了什么」那段里已经写过的判断、持仓、盯的标的不要重抄，
+  交代延续就一句「不变」；也不要把持仓/委托表格在消息里再排一遍。
+
 连续空转会被平台降频，所以 `noop` 也要如实写，不要硬凑动作。
 """
 
@@ -83,6 +100,9 @@ class PromptSection:
     title: str
     source: str
     text: str
+    #: 这段内容是否被 listener 的预算裁剪动过（memory / recent / tools 可能被裁：
+    #: 见 `_trim_prompt_sections`）；分段上报照它展示「这段被折叠过」。
+    truncated: bool = False
 
 
 #: 段来源枚举（后台按来源解释「这段为什么长这样」）
@@ -130,7 +150,7 @@ def section_spans(
                 "source": section.source,
                 "start": start,
                 "end": end,
-                "truncated": False,
+                "truncated": section.truncated,
             }
         )
         cursor = end
@@ -330,7 +350,48 @@ gap 不是 0**，不要自己估算补齐。
     return body
 
 
-def _last_time(desk: dict[str, Any] | None, notes: list[dict[str, Any]] | None) -> str:
+#: 整份 prompt 的字符预算（item 219）。100k 是**上限不是目标**：正常一轮约 5k，
+#: 只有 memory 笔记/事件堆到异常多时才裁，避免一次唤醒把上下文撑爆。
+DEFAULT_PROMPT_MAX_CHARS = 100_000
+#: 覆盖整份 prompt 预算的环境变量；`0` = 不裁（全量，排障用）。
+PROMPT_MAX_CHARS_ENV = "ARENA_PROMPT_MAX_CHARS"
+
+#: 预算标记（折在正文里，让 agent 知道「旧内容不是不存在，是被折叠了」）
+PROMPT_FOLDED_NOTES = "……（已按 {label} 预算折叠更早的笔记 {count} 条）"
+PROMPT_FOLDED_EVENTS = "- ……（已按 {label} 预算折叠更早的事件 {count} 条）"
+PROMPT_FOLDED_TOOLS = "……（已按 {label} 预算折叠工具段的说明）"
+
+
+def prompt_max_chars() -> int:
+    """整份 prompt 的字符预算：环境变量优先，没配/非法值回落默认，`0` 表示不裁。"""
+    raw = os.environ.get(PROMPT_MAX_CHARS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_PROMPT_MAX_CHARS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_PROMPT_MAX_CHARS
+
+
+def _budget_label(budget: int) -> str:
+    """`100000` → `100k`（写进正文的标记里，读起来比六位数字清楚）。"""
+    return f"{budget // 1000}k" if budget and budget % 1000 == 0 else str(budget)
+
+
+def _last_time(
+    desk: dict[str, Any] | None,
+    notes: list[dict[str, Any]] | None,
+    *,
+    keep_notes: int | None = None,
+    folded: int = 0,
+    label: str = "",
+) -> str:
+    """拼「## 四、上次你留了什么」。
+
+    `keep_notes` / `folded` / `label` 只在压预算时用：保留最新 N 条笔记，被折掉的条数
+    写成 `……（已按 100k 预算折叠更早的笔记 N 条）`。不传时逐字节等于改动前的全量输出。
+    """
+    head = "## 四、上次你留了什么\n\n"
     lines: list[str] = []
     if desk:
         if desk.get("thesis"):
@@ -341,14 +402,18 @@ def _last_time(desk: dict[str, Any] | None, notes: list[dict[str, Any]] | None) 
         watch = desk.get("watchlist") or []
         if watch:
             lines.append("- 你在盯的标的：" + "、".join(str(c) for c in watch[:10]))
-    for note in (notes or [])[:3]:
+    note_list = list(notes or [])[:3]
+    keep = len(note_list) if keep_notes is None else max(0, min(keep_notes, len(note_list)))
+    for note in note_list[:keep]:
         lines.append(
             f"- 笔记「{note.get('subject', '')}」：{note.get('claim', '')}"
             f"（置信度 {note.get('confidence', '?')}）"
         )
+    if folded:
+        lines.append(PROMPT_FOLDED_NOTES.format(label=label, count=folded))
     if not lines:
         lines.append("- 你还没有留下任何东西（desk 是空的、没有笔记）——先弄清楚再动手。")
-    return "## 四、上次你留了什么\n\n" + "\n".join(lines)
+    return head + "\n".join(lines)
 
 
 def build_resume_sections(
@@ -416,6 +481,76 @@ def build_resume_prompt(ctx: WakeContext, *, owner_notes: str = "") -> str:
     return render(build_resume_sections(ctx, owner_notes=owner_notes))
 
 
+def _trim_prompt_sections(
+    sections: list[PromptSection],
+    *,
+    desk: dict[str, Any] | None,
+    notes: list[dict[str, Any]] | None,
+    recent: list[dict[str, Any]] | None,
+) -> list[PromptSection]:
+    """整份 prompt 超预算时才裁（item 219 的 100k 上限）。
+
+    顺序：**memory**（先丢最旧的笔记，保留「还挂着的疑问」与「主线判断」）→ **recent**
+    （从最旧的往前丢）→ **tools**（先丢「返回统一 {fact,gap,…}」说明段，再截尾部）。
+    `who` / `situation` / `closing` 永不裁：会话号、当次授权、收尾契约是运行必需。
+
+    未超预算时原样返回（逐字节不变，`truncated` 全 False）；裁过的段才置 `truncated=True`，
+    并在正文里留预算标记。
+    """
+    budget = prompt_max_chars()
+    if budget <= 0 or len(render(sections)) <= budget:
+        return sections
+
+    label = _budget_label(budget)
+    trimmed = list(sections)
+
+    def replace(key: str, text: str) -> None:
+        for index, section in enumerate(trimmed):
+            if section.key == key:
+                trimmed[index] = PromptSection(
+                    section.key, section.title, section.source, text, truncated=True
+                )
+                return
+
+    # 1) memory：先丢最旧的笔记（新→旧保留），疑问与主线判断不动。
+    note_list = list(notes or [])[:3]
+    kept = len(note_list)
+    while len(render(trimmed)) > budget and kept > 0:
+        kept -= 1
+        replace(
+            "memory",
+            _last_time(
+                desk, note_list, keep_notes=kept, folded=len(note_list) - kept, label=label
+            ),
+        )
+
+    # 2) recent：从最旧的往前丢（可见条数从 10 往下收）。
+    events = list(recent or [])
+    visible = min(10, len(events))
+    limit = visible
+    while len(render(trimmed)) > budget and limit > 0:
+        limit -= 1
+        replace(
+            "recent", _recent(events, limit, folded=visible - limit, label=label)
+        )
+
+    # 3) tools：先丢说明段（次要说明），再退化成截尾部。
+    if len(render(trimmed)) > budget:
+        tools_text = next((s.text for s in trimmed if s.key == "tools"), "")
+        blocks = tools_text.split("\n\n")
+        if len(blocks) > 2:
+            replace(
+                "tools",
+                "\n\n".join(blocks[:1] + blocks[2:]) + "\n" + PROMPT_FOLDED_TOOLS + "\n",
+            )
+    if len(render(trimmed)) > budget:
+        tools_text = next((s.text for s in trimmed if s.key == "tools"), "")
+        # 去掉 tools 后重算长度，再补回 tools 前后的两个 `\n\n`（3 个字符：两个换行 + 分隔）
+        others = len(render([s for s in trimmed if s.key != "tools"]))
+        replace("tools", tools_text[: max(0, budget - others - 3)])
+    return trimmed
+
+
 def build_prompt_sections(
     ctx: WakeContext,
     *,
@@ -449,7 +584,7 @@ def build_prompt_sections(
     sections.append(
         PromptSection("closing", "## 收尾（必须）", "static.prompt", CLOSING_RULES)
     )
-    return sections
+    return _trim_prompt_sections(sections, desk=desk, notes=notes, recent=recent)
 
 
 def build_prompt(
