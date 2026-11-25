@@ -6,13 +6,20 @@
 
 幂等：`source_event_id` 由 run_id + 序号组成——同一次唤醒重发不会写两遍，
 换一次唤醒（run_id 不同）则从 `reset` 重新开始，不残留上次的增量。
+
+离线兜底：服务端不可达时事件不再静默丢弃，改成落本地 outbox（`listener/outbox.py`），
+连上后由后台协程按序幂等补发。一旦本轮有过一次发送失败，**后面的所有事件都直接走
+outbox**（不在中途插回直连）——正文是增量拼接，中途插队会把句子打散。
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # pragma: no cover - 只用于类型标注，避免运行期循环 import
+    from app.agent.listener.outbox import Outbox
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +45,7 @@ class TurnWriter:
         run_id: str = "",
         text_kind: str = "delta",
         native_ids: bool = False,
+        outbox: Outbox | None = None,
     ) -> None:
         self.client = client
         self.batch_id = batch_id
@@ -46,6 +54,10 @@ class TurnWriter:
         self.text_kind = text_kind
         #: source_event_id 是否用 `{run}:{kind}:{id}` 形式（ACP 原生 id 需要跨 kind 唯一）
         self.native_ids = native_ids
+        #: 断连兜底：发送失败的事件落到这里，由后台补发（None = 老行为，只记日志）
+        self.outbox = outbox
+        #: 本轮已经确认断连：之后的事件不再直连，统一排队保序
+        self._offline = False
         self._seq = 0
         self._buffer: list[str] = []
         self._chars = 0
@@ -101,18 +113,44 @@ class TurnWriter:
         self, kind: str, payload: dict[str, Any], native_id: str = ""
     ) -> bool:
         event = self._send_args(kind, payload, native_id)
+        if self.outbox is not None and self._offline:
+            # 本轮已经断过一次：不再直连（插回直连会让事件乱序），统一排队
+            self._spill(event)
+            return False
         try:
             await self.client.turn_events(self.batch_id, [event])
             return True
-        except Exception:  # noqa: BLE001 - 事件流写失败不该打断 CLI 执行
+        except Exception as exc:  # noqa: BLE001 - 事件流写失败不该打断 CLI 执行
             self._failed += 1
             logger.warning(
-                "turn 事件写入失败（kind=%s batch=%s，累计 %d 次）",
+                "turn 事件写入失败（kind=%s batch=%s，累计 %d 次）：%s",
                 kind,
                 self.batch_id,
                 self._failed,
+                exc,
             )
+            if self.outbox is not None:
+                self._offline = True
+                self._spill(event)
             return False
+
+    def _spill(self, event: dict[str, Any]) -> None:
+        """把发不出去的事件落到本地 outbox（`done`/`error` 也走这里，保证终态不丢）。"""
+        if self.outbox is None:  # pragma: no cover - 调用方已判空
+            return
+        try:
+            self.outbox.enqueue(
+                self.batch_id,
+                kind=str(event["kind"]),
+                payload=event["payload"],
+                source_event_id=str(event["source_event_id"]),
+            )
+        except Exception:  # 兜底链路自己失败只能记日志，不能打断 CLI
+            logger.exception(
+                "turn 事件落 outbox 失败（kind=%s batch=%s），这条会丢",
+                event.get("kind"),
+                self.batch_id,
+            )
 
     # -- 对外 -----------------------------------------------------------
 

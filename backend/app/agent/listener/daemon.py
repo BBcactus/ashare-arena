@@ -49,6 +49,7 @@ from app.agent.listener.acp.session_reuse import (
 )
 from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient
+from app.agent.listener.outbox import Outbox, OutboxFlusher
 from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
 from app.agent.listener.runner import (
     CHAT_RUN_TIMEOUT_SECONDS,
@@ -349,6 +350,11 @@ class Listener:
         )
         #: 退出码：自更新后返回 75，让计划任务 / systemd 把新版本拉起来
         self._exit_code = 0
+        #: 断连兜底（`docs/agent-listener.md` §17）：发不出去的 turn 事件先落本地 sqlite，
+        #: 后台协程（挂在心跳旁边，不是新线程）连上后按序幂等补发。进程重启后库还在，
+        #: 所以「服务端重启那几分钟」的结果不会丢。
+        self.outbox = Outbox(config.workdir / "outbox.db")
+        self._outbox_flusher = OutboxFlusher(self.outbox, self.client)
 
     # -- 入口 -----------------------------------------------------------
 
@@ -374,6 +380,10 @@ class Listener:
             heartbeat_task = asyncio.create_task(
                 self._heartbeat_loop(), name="listener-heartbeat"
             )
+            # 离线事件补发：和心跳并列的后台协程（服务端恢复后几秒内把积压的 turn 事件补上）
+            outbox_task = asyncio.create_task(
+                self._outbox_flusher.run(self._stop), name="listener-outbox"
+            )
             # 启动时对齐一次 skill（后台跑，不挡唤醒）；之后由心跳循环按间隔触发。
             asyncio.create_task(self._maybe_sync_skill(force=True), name="listener-skill-sync")
             await self.client.heartbeat(skill_version=self.skill_version())
@@ -382,12 +392,16 @@ class Listener:
                 await self._main_loop()
             finally:
                 heartbeat_task.cancel()
+                outbox_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await outbox_task
                 if sse_task is not None:
                     sse_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await sse_task
         finally:
             await self.client.aclose()
+            self.outbox.close()
             self._release_locks()
         return self._exit_code
 
@@ -878,6 +892,8 @@ class Listener:
                 # CLI 保持 `delta` + 递增序号，老前端/老服务端零变化。
                 text_kind="text" if transport == TRANSPORT_ACP else "delta",
                 native_ids=transport == TRANSPORT_ACP,
+                # 断连时事件落 outbox，连上后由 `_outbox_flusher` 按序补发
+                outbox=self.outbox,
             )
             await writer.start()
             if acp_reason:

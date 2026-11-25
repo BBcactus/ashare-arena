@@ -238,6 +238,8 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 
 - **存活判定代关**：listener 每 30s 心跳时带上本机在跑的 `run_id`（`active_runs`），平台给这些 run 打 `last_heartbeat_at`。**90 秒**（30s × 3 次）没被报活 → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。上限按任务类型分档（agent 会话 6 小时 / 模型调用 1 小时 / 采集 30 分钟，认不出的落默认档），只防「listener 活着但一直不报这个 run」。
 - **断连恢复**：Listener 崩溃/重启后，从事件流断点续传，未完成 session 标记 `crashed` 或由平台代关。
+- **事件不丢**：服务端不可达时 turn 事件先落本地 outbox（`<workdir>/outbox.db`），连上后按序
+  幂等补发；「已经认领的回合」不会因为断连而丢结果。见 §17。
 - **产出回收**：run 结束必须有 outcome（`acted/noop/blocked/partial`；`partial` = 跑到档位上限被中止、断点已存），没产出物记 `idle`，连续 3 次 idle 降频。
 
 ## 9. 与调度器的关系（决策端 vs 执行端）
@@ -1037,3 +1039,112 @@ agent 读的工具说明、交易纪律、脚本）落后。两者是两条独�
 - **老 listener 兼容**：不带 `skill_version` 的心跳按「不知道」存 NULL、`skill_outdated=false`
   （不知道不等于落后，不制造假告警）；老服务端没有 `/agent/bootstrap` 时新 listener 静默退避。
   服务端上新不会让任何一端的旧版本报错。
+
+## 17. 离线兜底：turn 事件的本地 outbox（item 208）
+
+> owner 原话：「能不能在 listener 中做消息队列。如果服务端断了，agent 还有消息没回复上来的，
+> 可以先存到队列中，等连上服务器后进行发送。」
+>
+> 实现：`backend/app/agent/listener/outbox.py`（`Outbox` + `OutboxFlusher`）。
+
+### 17.1 为什么（原来会丢什么）
+
+`TurnWriter._send` 原来是 `except Exception: # noqa: BLE001 - 事件流写失败不该打断 CLI 执行`，
+只加一个失败计数就返回。服务端重启 / 断网的那几分钟里：
+
+- agent **已经把活干完**（该下的单已经下了），但 `thinking` / `tool_call` / `tool_result` /
+  `delta` / `done` / `error` **全部丢失**；
+- 平台侧那一轮永远停在「思考中」，或者干脆没有结果；
+- 而且**没有任何信号**说明东西丢了——日志里只有一条 warning。
+
+outbox 把「发不出去」变成「晚点发出去」。**这一层只管「已经认领的回合不丢结果」**：
+断连期间服务端推不过来新唤醒，那是另一件事（要等连上），不在本切片范围内。
+
+### 17.2 写入路径
+
+| 层 | 行为 |
+|---|---|
+| 正常在线 | 直连 `POST /turns/{batch}/events`，**不写 outbox**（少一次磁盘写，也不留空库） |
+| 首次失败（网络 / 5xx / 超时） | 记 warning → 该条事件落 outbox → **本轮后续所有事件都走 outbox**（`TurnWriter._offline` 粘住） |
+| 终态 `done` / `error` | 同上，保证终态一定落盘（「回复不丢」的底线） |
+| 写 outbox 自己失败 | `logger.exception` 明说「这条会丢」，绝不静默 |
+
+**为什么一旦失败就整轮粘住**：正文是增量拼接（`delta`/`text`），中途插回直连会让「第 6 条
+先到、第 1–5 条后到」，服务端拼出来的句子是乱的。粘住之后由后台补发按 `id` 升序发，
+顺序天然正确。
+
+### 17.3 补发
+
+- 一条后台协程（`asyncio.create_task(self._outbox_flusher.run(self._stop), name="listener-outbox")`），
+  **挂在心跳旁边，不起线程**；每 2 秒试一轮。
+- 按 `id` 升序、按 `batch_id` 分组、单次请求最多 200 条（服务端 `TurnEventsBody.events`
+  的 `max_length=200`）。**同一 `batch_id` 内严格保序**：某条在退避，同批后面的行一起等。
+- **幂等**：服务端 `append_events` 用 `on_conflict_do_nothing(index_elements=["source_event_id"])`
+  （唯一索引 `uq_conversation_event_source`），重复提交返回 **HTTP 200 且 `fact.count` 变小**
+  ——不是 409、也没有 `created:false`。所以「已存在 = 成功」，补发成功就删行。
+- 失败：`attempts += 1` + 写 `last_error`，指数退避 1s → 2 → 4 → … 封顶 60s。
+  **退避只在内存里**（`_next_try`）：进程重启后立刻重试，服务端一恢复就能补发。
+- 补发成功后往那一批补一条 `progress`：「离线期间补发 N 条事件」（有丢弃时追加
+  「；离线事件过多，已丢弃 N 条」），让 owner 看得出「刚才断过」。
+- **进程重启不丢**：库在磁盘上（`<workdir>/outbox.db`），重启后接着补发。
+
+### 17.4 上限与丢弃
+
+- 默认 **5000 条或 20MB** 先到者为准（`Outbox(max_rows=…, max_bytes=…)`）。
+- 超了**丢最旧的**，并且**明说**：`logger.warning("outbox 超过上限（%d 条 / %d 字节），已丢弃最旧的 %d 条离线事件")`
+  + 丢弃条数记在 `outbox_meta.dropped` 里，下一次补发成功后拼进那条 `progress`。
+  宁可明说丢，不许悄悄丢。
+- 补发成功即删行，已完成批次不留垃圾。
+
+### 17.5 边界（有意不做的）
+
+- **不解决「断连时还能接活」**：新唤醒靠服务端 SSE/轮询推，断连期间就是收不到。
+- **`chat` 消息 / `skill` 上报等其它 POST 仍走原来的静默兜底**：它们都不是「一轮对话的
+  结果」，重放语义没想清楚前不扩（真要做，得先定义「一条 chat 消息重发几次算重复」）。
+- **并发假设**：listener 有单实例锁（`daemon.FileLock`），sqlite 单写者成立。真有两个进程
+  共用一个 workdir（配置错误），sqlite 自己的文件锁 + `timeout=5` 能兜住写冲突，但两个
+  agent 会互相补发对方的 batch——所以 workdir 必须按 agent 隔离（`installer` 已经是这么做的）。
+- `conversation_id` 列目前**恒为空串**：listener 侧不知道会话 id（服务端按 `agent_id` +
+  `batch_id` 自己解析），列留着是为了排查时能直接对上库。
+
+### 17.6 表结构
+
+```sql
+CREATE TABLE outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,       -- 就是发给服务端的 payload
+    source_event_id TEXT NOT NULL,    -- 服务端幂等键
+    created_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    sent_at TEXT                       -- 预留（成功即删行，正常不会有非空值）
+);
+CREATE UNIQUE INDEX uq_outbox_batch_source ON outbox (batch_id, source_event_id);
+CREATE TABLE outbox_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- 丢弃记账
+```
+
+**不写 api key、不写完整 prompt**：payload 就是「本来要发给服务端的那些字段」，
+没多没少。
+
+### 17.7 验证
+
+`backend/tests/test_listener_outbox.py`（9 条，不连真服务端）：
+
+| 用例 | 断言 |
+|---|---|
+| `test_offline_turn_events_land_in_outbox_in_order` | 断连跑一轮 → outbox 按序 `reset/block/delta/done`，`done` 的 text 在 |
+| `test_online_turn_does_not_touch_outbox` | 在线不建库、不写行 |
+| `test_same_source_event_id_enqueued_once` | 同一 `source_event_id` 重复入队只 1 行 |
+| `test_replay_sends_in_order_and_clears_table` | 假服务端按序收到 4 条 + 1 条 progress，表清空 |
+| `test_replay_is_idempotent_when_server_already_has_events` | 服务端「已有」时 `count=0` 也删行 |
+| `test_second_flush_sends_nothing` | 第二轮补发不发请求 |
+| `test_outbox_survives_process_restart` | 重开库仍能补发 |
+| `test_failed_flush_records_attempt_and_backs_off` | `attempts=1` + `last_error` 有内容 + 退避期内不重试 |
+| `test_overflow_drops_oldest_and_says_so` | 只留最新 N 条 + 日志与 progress 都写明丢了 2 条 |
+
+**补发只在离线路径上**：在线时 `_send` 里没有多任何一次 I/O（`if self.outbox is not None
+and self._offline` 先短路），正常延迟不受影响。
+

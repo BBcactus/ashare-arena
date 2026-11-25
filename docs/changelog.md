@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 > 按写入顺序排列，非严格时间序。
 
+### ✅ 已落地：listener 离线兜底——断连期间 turn 事件先落本地 outbox，重连后幂等补发（item 208，2026-11-25）
+
+- 为什么做（owner 原话）：「能不能在 listener 中做消息队列。如果服务端断了，agent 还有消息没回复上来的，可以先存到队列中，等连上服务器后进行发送。」之前 `TurnWriter._send` 是 `except Exception: # noqa: BLE001 - 事件流写失败不该打断 CLI 执行`，只加一个失败计数——服务端重启/断网那几分钟，agent 已经把活干完（该下的单已经下了），但 `thinking`/`tool_call`/`tool_result`/`delta`/`done`/`error` **全部静默丢失**，平台侧那一轮永远停在「思考中」，日志里只有一条 warning。
+- 实现（`backend/app/agent/listener/outbox.py`，新增）：`Outbox`（sqlite3，`<workdir>/outbox.db`，表 `outbox` + 唯一索引 `(batch_id, source_event_id)` + `outbox_meta` 丢弃记账；**懒连接**，从没断连过的进程不留空库）+ `OutboxFlusher`（后台协程，挂在心跳旁，`asyncio.create_task(..., name="listener-outbox")`，每 2s 补发一轮）。
+- 写入路径：在线直连不写 outbox；**首次失败后整轮粘住**（`TurnWriter._offline`）——之后所有事件都入队，不在中途插回直连。原因是正文是增量拼接，插回直连会让「第 6 条先到、第 1–5 条后到」，服务端拼出来的句子是乱的；粘住后由补发按 `id` 升序发，顺序天然正确。`done`/`error` 同样走这条路，保证终态落盘。写 outbox 自己失败要 `logger.exception` 明说「这条会丢」，不再吞。
+- 幂等（实测服务端真实返回，不是猜）：`SqlConversationRepository.append_events` 用 `on_conflict_do_nothing(index_elements=["source_event_id"])`，重复提交返回 **HTTP 200 + `fact.count` = 实际写入数**（**不是 409、也没有 `created:false`**）。所以「已存在 = 成功」，补发成功就删行；`done` payload 由入参（不是 `stored`）解析，即使事件行是重复的也会走物化分支，`ensure_chat_message`/`_append_room_reply` 按 `batch_id` 幂等，重放不会造出第二条消息。
+- 补发策略：按 `id` 升序、按 `batch_id` 分组、单请求 ≤200 条（服务端 `TurnEventsBody.events` 的 `max_length=200`）；**同批严格保序**（某条退避时同批后面的行一起等）。失败 `attempts += 1` + 写 `last_error`，指数退避 1s → 2 → 4 → … 封顶 60s；退避只存在内存（`_next_try`），进程重启后立刻重试。补发成功后往那一批补一条 `progress`：「离线期间补发 N 条事件」（有丢弃时追加「；离线事件过多，已丢弃 N 条」）。
+- 上限：默认 5000 条或 20MB 先到者为准，超了丢最旧的并 `logger.warning` + 记账，下一次补发的 progress 里明说丢了几条——宁可明说丢，不许悄悄丢。补发成功即删行。
+- 边界（有意不做的）：不解决「断连时还能接活」（新唤醒靠服务端推，断连期间本来收不到）；`chat` 消息 / `skill` 上报等其它 POST 仍走原来的静默兜底（重放语义没想清楚前不扩）。并发假设：listener 单实例锁保证 sqlite 单写者；两个进程共用一个 workdir 是配置错误（workdir 必须按 agent 隔离），这时 sqlite 文件锁不炸，但会互相补发对方的 batch。
+- 验证：`backend/tests/test_listener_outbox.py` 新增 9 条（断连用无人监听的 `127.0.0.1:9`，重连用 `httpx.MockTransport` 假服务端，按真实语义去重并返回 `fact.count`）：断连一轮 → 按序 `reset/block/delta/done` 落盘；在线不写库；同一 `source_event_id` 只入队一次；补发按序 4 条 + 1 条 progress 且表清空；服务端「已有」时 `count=0` 也删行；第二轮补发不发请求；重开库仍能补发；失败记 `attempts`/`last_error` 且退避期内不重试；超限只留最新 N 条且日志与 progress 都写明丢了 2 条。`pytest -q` 见下、`ruff check app tests` 全绿、`python scripts/check_docs.py` 0 error 0 warning。文档：`docs/agent-listener.md` 新增 §17（含表结构、边界、验证表），§8「兜底与收尾」加互链。
+- 未做：断连期间的唤醒补齐（要靠服务端重投，与本片正交）；outbox 的可观测指标（`outbox.count()` 目前只有日志，没进心跳/`/health`）。
+
 ### ✅ 修复：卖单永远不成交（`Order.frozen_qty` 不存在，撮合整条卖单支路从未跑通，item 207，2026-11-25）
 
 - 症状：owner 报 agent 09:47 挂 000678 卖 3000@18.50，同时刻市价 18.67，一直「未成交」。更早的 614@18.68、615@18.60 同样未成交（agent 自己撤了）。
