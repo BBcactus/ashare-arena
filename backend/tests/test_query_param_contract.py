@@ -370,31 +370,47 @@ def _as_number(value: Any) -> float | None:
     return None
 
 
-def _ratio_violations(value: Any, path: str, exempt: dict[str, str]) -> list[str]:
-    """递归找 `*_pct` / `*_rate` 字段，值必须是 ratio；返回越界清单。"""
+def _ratio_violations(
+    value: Any, path: str, exempt: dict[str, str]
+) -> tuple[list[str], int]:
+    """递归找 `*_pct` / `*_rate` 字段，值必须是 ratio；返回（越界清单, 实际校验值个数）。
+
+    `None` 是「当日缺数据」（盘前上游字段为空 / 板块当日无行情），按铁律缺数据写 gap、
+    不当 0，也不是「单位写成百分数」——跳过不计；接口的 `gap` 已说明缺了哪些字段。
+    `checked` 只统计真正拿到的数值：全 null 的一天不能算「校验通过」，由调用方 skip。
+    """
     hits: list[str] = []
+    checked = 0
     if isinstance(value, dict):
         for key, item in value.items():
             field = f"{path}.{key}" if path else key
             if key.endswith(("_pct", "_rate")) and (
                 key not in exempt
             ):
+                if item is None:
+                    continue
                 number = _as_number(item)
                 if number is None:
                     hits.append(
                         f"{field} = {item!r}（比例字段应是 number 或数值字符串）"
                     )
-                elif abs(number) > 1:
+                    continue
+                checked += 1
+                if abs(number) > 1:
                     hits.append(
                         f"{field} = {item!r} 超出 [-1,1]：ratio 字段存 0.2 不是 20"
                         "（docs/standards/api-contract.md §5.1）"
                     )
             else:
-                hits.extend(_ratio_violations(item, field, exempt))
+                sub_hits, sub_checked = _ratio_violations(item, field, exempt)
+                hits.extend(sub_hits)
+                checked += sub_checked
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            hits.extend(_ratio_violations(item, f"{path}[{index}]", exempt))
-    return hits
+            sub_hits, sub_checked = _ratio_violations(item, f"{path}[{index}]", exempt)
+            hits.extend(sub_hits)
+            checked += sub_checked
+    return hits, checked
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -412,11 +428,33 @@ async def test_ratio_fields_stay_within_unit_range(api_client: Any) -> None:
                 rows.extend(fact[key])
         if not rows:
             continue  # 真库这天没数据：不是契约错，跳过
-        checked += len(rows)
-        problems.extend(_ratio_violations(rows, path, exempt))
-    if checked == 0:
-        pytest.skip("真库没有可用于 ratio 校验的行情数据（非交易日/未采集）")
+        endpoint_problems, endpoint_checked = _ratio_violations(rows, path, exempt)
+        problems.extend(endpoint_problems)
+        checked += endpoint_checked
+    if checked == 0 and not problems:
+        # 盘前（2026-11-25 09:07 实测）排行 items 的 price/change_pct 全 null：
+        # 上游当日行情还没开始，接口如实给 null + gap；这一天没有可校验的数值。
+        pytest.skip("真库当日没有可校验的 ratio 数值（盘前/非交易日：接口如实给 null + gap）")
     assert not problems, "比例字段混进了百分数：\n" + "\n".join(problems)
+
+
+def test_ratio_checker_ignores_missing_values_but_still_catches_percent() -> None:
+    """盘前排行全是 null 不能被判成单位错；真把 10 写进 ratio 仍要红。
+
+    2026-11-25 09:07 实测 `/api/v1/market/ranking` 5931 条 price/change_pct 全 null、
+    turnover_rate 是 `"0.0000"`：缺数据不是「比例存成百分数」，接口用 gap 说明缺字段。
+    """
+    pre_open = [
+        {"code": "600000", "price": None, "change_pct": None, "turnover_rate": "0.0000"}
+    ]
+    hits, checked = _ratio_violations(pre_open, "/api/v1/market/ranking", {})
+    assert hits == []
+    assert checked == 1  # 只有 turnover_rate 是真值，null 不算「校验过」
+
+    percent = [{"code": "600000", "change_pct": 10.0}]
+    hits, checked = _ratio_violations(percent, "/api/v1/market/ranking", {})
+    assert checked == 1
+    assert hits and "超出 [-1,1]" in hits[0]
 
 
 # -- 枚举标签覆盖：后端每个 StrEnum 成员，前端都要有中文名 -------------------------
