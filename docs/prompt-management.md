@@ -575,13 +575,17 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   `("--append-system-prompt",)`，`codex` / `qwen` / `dsh` / `workerbuddy` 留 `None`（没有稳定公开入口）。
   flag 追加在 `command` 末尾，`--resume` 那条命令走同一个 `CliTransport.run`，所以首次与续用都带。
   非 inline 时 `--append-system-prompt` 拿 static，stdin 只拿 dynamic。
-- **ACP 路径**：`initialize` 结果里 `agentCapabilities.sessionCapabilities.systemPrompt.mode` 含
-  `append` 才算有能力（claude-agent-acp / codex-acp 都广播 `{mode:{override:{}}}` 这类形状；认不出的形状
-  一律当没能力，不猜）。**systemPrompt 只在 `session/new` 注入一次**：
-  `systemPrompt: {"mode": "append", "content": [{"type": "text", "text": static}]}`；static 为空时**不发**
-  （空 content 会被 adapter 判 `invalidParams`）。带上去被 adapter 拒（`_AcpRpcError`）时先 pop 再重试一次，
-  仍不行就本轮 inline，并在 progress 写原因——**任何协议错误都不让这一轮失败**。
-  `--exclude-dynamic-system-prompt-sections` 不用，保持 preset 默认。
+- **ACP 路径**：`initialize` 结果里 `agentCapabilities.sessionCapabilities` 有 `systemPrompt` 键、且值不是
+  `None`，就按 append 尝试（item 227 收尾，2026-11-25 放宽）。真实广播有两种：`codex-acp` 2.11.0 是
+  `{"systemPrompt": {}}`（空对象、没有 `mode`——能力键存在即认这个参数，它的校验器只接受 `mode:"append"`，
+  真机探针已证明收到 append 后 system 文本生效）；`claude-agent-acp` 是
+  `{"systemPrompt":{"mode":{"override":{}}}}`（只广播 override，但实测接受 append；**绝不用 override**，
+  它会顶掉 agent 自带的 preset）。`mode` 是字符串/数组等认不出的形状也保守发 append，只在日志写一条
+  「systemPrompt 能力形状未知」；没有这个键或值是 `None` 才降级 inline。**systemPrompt 只在 `session/new`
+  注入一次**：`systemPrompt: {"mode": "append", "content": [{"type": "text", "text": static}]}`；static 为空时
+  **不发**（空 content 会被 adapter 判 `invalidParams`）。带上去被 adapter 拒（`_AcpRpcError`）时先 pop
+  再重试一次，仍不行就本轮 inline，并在日志写「session/new 拒收 systemPrompt」——**任何协议错误都不让这
+  一轮失败**。`--exclude-dynamic-system-prompt-sections` 不用，保持 preset 默认。
 - **为什么复用轮一个字节都不发**：会话里的 system 段在 `session/new` 那次就固定了，`session/load`
   再发一遍会让服务端的前缀缓存**整段失效**（对话前缀从第一句就变了），而内容其实没变——纯亏。
   所以复用轮 `session/load` 不带 `systemPrompt`，`session/prompt` 也从不带，通道记 `reused`。
@@ -600,12 +604,14 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   `20261235_sysprompt01_run_prompt_system_channel`，`down_revision="20261234_prompt01"`，只加列。
 - **验证**：`backend/tests/test_prompt_system_channel.py` 钉六件事——①未探测到能力时 inline 输出与改造前
   逐字节一致（复用 `prompt_golden.json`）；②ACP 有能力时 `session/new` 带 `systemPrompt.mode == "append"`
-  且内容等于 static；③capability 缺失/形状未知不带 `systemPrompt` 且本轮不报错；④`ARENA_PROMPT_SYSTEM=off`
+  且内容等于 static；③capability 缺失 / `systemPrompt: None` 才不带 `systemPrompt` 且本轮不报错（`mode` 是
+  字符串等「形状未知」的按 append 尝试并留日志；adapter 真拒收时 pop 重试、本轮记 inline 且日志有「拒收」）；④`ARENA_PROMPT_SYSTEM=off`
   永远 inline；⑤`claude` preset 带 `--append-system-prompt`，其余不带；⑥static 超 20000 字退回 inline 且日志有记录。
   `backend/tests/test_prompt_static_hash.py` 再钉四条：复用轮 `session/load` 不带 `systemPrompt` 且通道为
   `reused`；static 改一个字符 → 换新会话、重新注入、progress 有说明；CLI 两次唤醒的 system 文本逐字节相同；
   老记录没有 `sh` 按变更处理。
-- **未做 / 风险**：①codex / qwen / dsh 没有 system 入口，保持 inline；②`force` 只用于排查，开了等于让不支持
+- **未做 / 风险**：①CLI 路径下 codex / qwen / dsh 没有 `--append-system-prompt` 入口，保持 inline
+  （codex 走 ACP 时已有 system 通道）；②`force` 只用于排查，开了等于让不支持
   的客户端本轮失败；③static 段预算不做内容裁剪（只守住 20000 字上限），超了先查是谁往里加东西；
   ④老 listener 不上报 `system_channel`，页面显示为空，不代表当时是 inline；
   ⑤换会话会丢一次对话上下文（代价是 agent 不会带着旧契约跑），指纹只覆盖 static，dynamic 变了不换会话。

@@ -100,17 +100,22 @@ def test_static_and_dynamic_partition_cover_all_sections() -> None:
 @pytest.mark.parametrize(
     ("capabilities", "expected"),
     [
-        # claude-agent-acp / codex-acp 广播的形状
+        # codex-acp 2.11.0 的真实广播：空对象、没有 mode（能力键存在即认这个参数）
+        ({"sessionCapabilities": {"systemPrompt": {}}}, True),
+        # claude-agent-acp 的真实广播：只声明 override，但实测接受 append
         ({"sessionCapabilities": {"systemPrompt": {"mode": {"override": {}}}}}, True),
+        ({"sessionCapabilities": {"systemPrompt": {"mode": {"append": {}}}}}, True),
+        # mode 是字符串/数组/数字：形状未知，但保守按 append 试（日志另行断言）
         ({"sessionCapabilities": {"systemPrompt": {"mode": "append"}}}, True),
+        ({"sessionCapabilities": {"systemPrompt": {"mode": "replace"}}}, True),
         ({"sessionCapabilities": {"systemPrompt": {"mode": ["append", "override"]}}}, True),
-        # 认得出结构但明确只支持覆盖/替换 → 不支持 append
-        ({"sessionCapabilities": {"systemPrompt": {"mode": "replace"}}}, False),
-        # 形状不认识 / 字段缺失 / 类型不对 → 一律当不支持（降级 inline）
+        ({"sessionCapabilities": {"systemPrompt": {"mode": 1}}}, True),
+        # 没有能力键 / 值为 None / 类型不对 → 不支持，降级 inline
         ({"sessionCapabilities": {}}, False),
-        ({"sessionCapabilities": None}, False),
+        ({"sessionCapabilities": {"systemPrompt": None}}, False),
+        ({"sessionCapabilities": {"systemPrompt": "yes"}}, False),
         ({"sessionCapabilities": {"systemPrompt": "append"}}, False),
-        ({"sessionCapabilities": {"systemPrompt": {"mode": 1}}}, False),
+        ({"sessionCapabilities": None}, False),
         ({"mcpCapabilities": {"http": True}}, False),
         ({}, False),
         (None, False),
@@ -119,6 +124,16 @@ def test_static_and_dynamic_partition_cover_all_sections() -> None:
 )
 def test_supports_system_prompt_append(capabilities: object, expected: bool) -> None:
     assert supports_system_prompt_append(capabilities) is expected
+
+
+def test_unknown_mode_shape_logs_and_still_tries_append(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`{"mode": "append"}` 不是协议里的形状，但含 append 之意：尝试并留日志。"""
+    caps = {"sessionCapabilities": {"systemPrompt": {"mode": "append"}}}
+    with caplog.at_level(logging.WARNING, logger="app.agent.listener.acp.transport"):
+        assert supports_system_prompt_append(caps) is True
+    assert any("形状未知" in record.getMessage() for record in caplog.records)
 
 
 def test_system_prompt_params_shape() -> None:
@@ -454,6 +469,112 @@ async def test_acp_sends_system_prompt_when_capable(
     assert channels == [SYSTEM_CHANNEL_ACP_NEW]
 
 
+async def test_acp_sends_system_prompt_for_codex_empty_capability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """codex-acp 的真实广播是 `{"systemPrompt": {}}`：也必须走 `session/new` 注入。"""
+    static = "## 一、你是谁\n\n你是 **研报机**。"
+    channels: list[str] = []
+
+    async def on_system_prompt(channel: str) -> None:
+        channels.append(channel)
+
+    result, new_params, prompt_params = await _run_fake_adapter(
+        tmp_path,
+        monkeypatch,
+        capabilities={"sessionCapabilities": {"systemPrompt": {}}},
+        system_prompt=static,
+        prompt_dynamic="## 二、现在什么情况\n\n09:40",
+        on_system_prompt=on_system_prompt,
+    )
+
+    assert result.ok, result.stderr
+    assert new_params["systemPrompt"] == {
+        "mode": "append",
+        "content": [{"type": "text", "text": static}],
+    }
+    assert prompt_params["prompt"] == [
+        {"type": "text", "text": "## 二、现在什么情况\n\n09:40"}
+    ]
+    assert channels == [SYSTEM_CHANNEL_ACP_NEW]
+
+
+# 假 adapter 的 session/new 分支：带 systemPrompt 就拒收，不带才建会话
+REJECT_SYSTEM_BRANCH = (
+    '    elif method == "session/new":\n'
+    '        if "systemPrompt" in msg["params"]:\n'
+    '            send({"jsonrpc": "2.0", "id": msg["id"],\n'
+    '                  "error": {"code": -32602, "message": "systemPrompt not supported"}})\n'
+    '        else:\n'
+    '            dump(NEW_PARAMS, msg["params"])\n'
+    '            session["id"] = "sess-sys-1"\n'
+    '            send({"jsonrpc": "2.0", "id": msg["id"],\n'
+    '                  "result": {"sessionId": "sess-sys-1"}})\n'
+)
+
+
+async def test_acp_rejected_system_prompt_retries_inline_and_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """adapter 真拒收 append：pop 掉 systemPrompt 重试一次，本轮记 inline 并留日志。"""
+    script = tmp_path / "fake_acp_reject.py"
+    script.write_text(
+        _FAKE_ADAPTER.replace(
+            '    elif method == "session/new":\n'
+            '        dump(NEW_PARAMS, msg["params"])\n'
+            '        session["id"] = "sess-sys-1"\n'
+            '        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "sess-sys-1"}})\n',
+            REJECT_SYSTEM_BRANCH,
+        ),
+        encoding="utf-8",
+    )
+    new_params = tmp_path / "new_params.json"
+    prompt_text = tmp_path / "prompt_params.json"
+    caps = {"sessionCapabilities": {"systemPrompt": {}}}
+    monkeypatch.setenv("ARENA_FAKE_ACP_CAPS", json.dumps(caps))
+    monkeypatch.setenv("ARENA_FAKE_ACP_NEW_PARAMS", str(new_params))
+    monkeypatch.setenv("ARENA_FAKE_ACP_PROMPT_TEXT", str(prompt_text))
+    channels: list[str] = []
+
+    async def _noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def _noop_text(_text: str) -> None:
+        return None
+
+    async def on_system_prompt(channel: str) -> None:
+        channels.append(channel)
+
+    with caplog.at_level(logging.WARNING, logger="app.agent.listener.acp.transport"):
+        result = await run_acp_streaming(
+            cli="codex",
+            command=(sys.executable, str(script)),
+            prompt="full prompt",
+            cwd=tmp_path,
+            session_id="wake:1",
+            system_prompt="## 一、你是谁",
+            prompt_dynamic="## 二、现在什么情况",
+            on_system_prompt=on_system_prompt,
+            timeout=30,
+            on_text=_noop_text,
+            on_thinking=_noop_text,
+            on_tool_call=_noop,
+            on_tool_result=_noop,
+            on_usage_event=_noop,
+            on_progress=_noop_text,
+            on_usage=_noop,
+        )
+
+    assert result.ok, result.stderr
+    assert "systemPrompt" not in json.loads(new_params.read_text(encoding="utf-8"))
+    # 降级后用户消息必须回到全量（静态段不能丢）
+    assert json.loads(prompt_text.read_text(encoding="utf-8"))["prompt"] == [
+        {"type": "text", "text": "full prompt"}
+    ]
+    assert channels == [SYSTEM_CHANNEL_INLINE]
+    assert any("拒收" in record.getMessage() for record in caplog.records)
+
+
 async def test_acp_skips_system_prompt_when_capability_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -481,11 +602,11 @@ async def test_acp_skips_system_prompt_when_capability_absent(
 async def test_acp_skips_system_prompt_when_shape_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """广播了字段但形状不认识（这里只有 replace）：当不支持，不许拿它去试。"""
+    """`systemPrompt: None` 是明确的「没有」：当不支持，不带 systemPrompt。"""
     result, new_params, _prompt = await _run_fake_adapter(
         tmp_path,
         monkeypatch,
-        capabilities={"sessionCapabilities": {"systemPrompt": {"mode": "replace"}}},
+        capabilities={"sessionCapabilities": {"systemPrompt": None}},
         system_prompt="## 一、你是谁",
         prompt_dynamic="## 二、现在什么情况",
     )
