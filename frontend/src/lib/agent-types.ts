@@ -131,6 +131,12 @@ export interface WatchItem {
   conditions: WatchCondition[];
   on_trigger: WatchOnTrigger;
   created_at: string | null;
+  /** 加入时快照：现价（元），null = 创建时无有效行情 */
+  add_price: string | null;
+  /** 加入时当日涨跌幅（ratio，0.0512 = +5.12%），null = 无快照 */
+  add_change_pct: string | null;
+  /** 加入时行情 as_of（北京 ISO），null = 无快照 */
+  add_quote_at: string | null;
 }
 
 export interface WatchFact {

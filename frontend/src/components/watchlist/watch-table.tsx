@@ -38,6 +38,8 @@ const WATCH_COLUMNS = [
   { key: "name", label: "名称", width: 140 },
   { key: "price", label: "现价", width: 100 },
   { key: "change", label: "涨跌幅", width: 105 },
+  { key: "addPrice", label: "加入价", width: 105 },
+  { key: "sinceAdd", label: "加入后涨跌幅", width: 120 },
   { key: "time", label: "行情时间", width: 155 },
   { key: "conditions", label: "条件", width: 220 },
   { key: "agent", label: "所属 agent", width: 135 },
@@ -73,7 +75,17 @@ function readPreferences(): WatchTablePreferences {
     const order = Array.isArray(saved.order)
       ? [...new Set(saved.order.filter((key): key is WatchColumn => WATCH_COLUMN_KEYS.has(key)))]
       : [];
-    for (const column of WATCH_COLUMNS) if (!order.includes(column.key)) order.push(column.key);
+    // 老 localStorage 里没有的新列：插到默认顺序中前一个已存在列的后面，而不是一律追加到末尾。
+    for (const column of WATCH_COLUMNS) {
+      if (order.includes(column.key)) continue;
+      const defaultIndex = DEFAULT_PREFERENCES.order.indexOf(column.key);
+      let insertAt = order.length;
+      for (let index = defaultIndex - 1; index >= 0; index -= 1) {
+        const predecessorIndex = order.indexOf(DEFAULT_PREFERENCES.order[index]);
+        if (predecessorIndex >= 0) { insertAt = predecessorIndex + 1; break; }
+      }
+      order.splice(insertAt, 0, column.key);
+    }
     const widths = { ...DEFAULT_PREFERENCES.widths };
     for (const [key, value] of Object.entries(saved.widths ?? {})) {
       if (WATCH_COLUMN_KEYS.has(key as WatchColumn) && typeof value === "number" && Number.isFinite(value)) {
@@ -101,6 +113,14 @@ function numberValue(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+/** 加入后涨跌幅 = (现价 − 加入价) / 加入价；缺快照或缺行情时返回 null（显示「—」）。 */
+function sinceAddValue(item: MyWatchItem, quote: Quote | undefined): number | null {
+  const addPrice = numberValue(item.add_price);
+  const currentPrice = numberValue(quote?.price);
+  if (addPrice === null || addPrice === 0 || currentPrice === null) return null;
+  return (currentPrice - addPrice) / addPrice;
+}
+
 function columnValue(
   column: SortColumn,
   item: MyWatchItem,
@@ -111,6 +131,8 @@ function columnValue(
     case "name": return quote?.name || item.name;
     case "price": return numberValue(quote?.price);
     case "change": return numberValue(quote?.change_pct);
+    case "addPrice": return numberValue(item.add_price);
+    case "sinceAdd": return sinceAddValue(item, quote);
     case "time": return quote?.as_of ?? null;
     case "conditions": return conditionsText(item.conditions);
     case "agent": return item.agent_name;
@@ -248,6 +270,11 @@ export function WatchTable({
       case "name": return <TableCell className="whitespace-nowrap font-medium">{quote?.name || item.name || "—"}</TableCell>;
       case "price": return <TableCell className="whitespace-nowrap text-right tabular-nums">{isMissing ? <span className="text-xs text-muted-foreground">缺</span> : formatPrice(quote?.price)}</TableCell>;
       case "change": return <TableCell className={cn("whitespace-nowrap text-right tabular-nums", changeClass(quote?.change_pct))}>{isMissing ? "—" : formatRatioPct(quote?.change_pct)}</TableCell>;
+      case "addPrice": return <TableCell className="whitespace-nowrap text-right tabular-nums">{item.add_price ? formatPrice(item.add_price) : "—"}</TableCell>;
+      case "sinceAdd": {
+        const value = sinceAddValue(item, quote);
+        return <TableCell className={cn("whitespace-nowrap text-right tabular-nums", changeClass(value))}>{value === null ? "—" : formatRatioPct(value)}</TableCell>;
+      }
       case "time": return <TableCell className="whitespace-nowrap text-right text-xs tabular-nums text-muted-foreground">{isMissing || !quote?.as_of ? "—" : formatBeijingTime(quote.as_of)}</TableCell>;
       case "conditions": {
         const text = `${conditionsText(item.conditions)}${item.on_trigger === "once" ? " · 只提醒一次" : ""}`;
