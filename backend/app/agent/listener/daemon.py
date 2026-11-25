@@ -35,11 +35,15 @@ from app.agent.listener.acp import (
 from app.agent.listener.acp.session_reuse import (
     REUSABLE_STOP_REASONS,
     SessionRecord,
+    build_handoff_summary,
     decode_record,
     encode_record,
+    handoff_turns,
     reuse_enabled,
     reuse_minutes,
     reuse_verdict,
+    rotate_tokens,
+    rotate_verdict,
     workdir_key,
 )
 from app.agent.listener.banner import strip_cli_banners
@@ -316,6 +320,56 @@ def _read_lock_holder(path: Path) -> str:
         return path.read_text(encoding="utf-8").strip() or "?"
     except OSError:
         return "?"
+
+
+async def archive_rotated_session(
+    client: ArenaClient, cli: str, record_raw: str, *, batch_id: str
+) -> None:
+    """把要轮换掉的 ACP 会话归档进 `acp:<cli>:history`，再清掉 `acp:<cli>`。
+
+    归档复用 item 202 的 `upsert_history`（同一份去重/上限语义，不另写一套）。归档失败
+    不拦轮换：留着一条超大旧会话比丢一条历史更糟，失败只留日志；清键由
+    `set_cli_session` 自己吞异常，最坏情况是下一轮再轮换一次。
+    """
+    # 延迟 import：服务端应用层只在这一处复用；listener 平时不需要它
+    from app.agent.application.acp_sessions import (
+        HISTORY_LIMIT,
+        history_key,
+        upsert_history,
+    )
+
+    try:
+        history = await client.cli_session(history_key(cli))
+        await client.set_cli_session(
+            history_key(cli),
+            upsert_history(history, record_raw, batch_id=batch_id, limit=HISTORY_LIMIT),
+        )
+    except Exception:
+        logger.warning("轮换归档失败（cli=%s），继续新开会话", cli, exc_info=True)
+    await client.set_cli_session(session_reuse.session_key(cli), "")
+
+
+async def rotation_handoff(
+    client: ArenaClient,
+    record: SessionRecord,
+    *,
+    reason: str,
+    before_id: int = 0,
+) -> str:
+    """取最近几条对话拼交接摘要（服务端 REST，不读本地库）。
+
+    `before_id` 是触发本轮的那条用户消息：它还没被处理，不该出现在「上一会话的最近
+    对话」里，否则新会话收到两遍指令。摘要取不到就只给元数据——轮换不因摘要失败而失败。
+    """
+    limit = handoff_turns()
+    messages: list[Mapping[str, Any]] = []
+    if limit > 0:
+        # 多取一条：触发消息可能也在最近 N 条里，过滤后正好剩 N 条
+        messages = await client.chat_messages(limit=min(limit + 1, 200))
+        if before_id:
+            messages = [m for m in messages if int(m.get("id") or 0) < before_id]
+        messages = messages[-limit:]
+    return build_handoff_summary(record, messages, reason=reason, limit=limit)
 
 
 @dataclass(slots=True)
@@ -990,10 +1044,13 @@ class Listener:
         acp_session_reused = False
         # 这条会话已经跑过多少轮（复用命中时继承，新开会话从 0 起）
         acp_session_turns = 0
-        # 累计吞吐（含缓存输入）与轮换标记：只读写字段，轮换策略另开一片做。
+        # 累计吞吐（含缓存输入）与轮换标记：轮换判据用 `rotate_verdict`，执行在本轮开跑前
         acp_total_tokens = 0
         acp_rotate_requested_at = 0.0
         acp_rotate_reason = ""
+        # 本轮是不是「轮换轮」：命中后旧记录归档、清键、按新开会话走，first prompt 带交接摘要
+        rotation: SessionRecord | None = None
+        rotation_reason = ""
         if use_acp:
             if not preset.resume:
                 acp_reuse_reason = "当前 CLI 不支持续用"
@@ -1010,24 +1067,50 @@ class Listener:
                     enabled=enabled,
                 )
                 if not acp_reuse_reason and record is not None:
-                    acp_reuse_id = record.session_id
-                    acp_reuse_attempted = True
-                    acp_session_turns = record.turns
-                    acp_total_tokens = record.total_tokens
-                    acp_rotate_requested_at = record.rotate_requested_at
-                    acp_rotate_reason = record.rotate_reason
-                    if record.rotate_requested_at:
-                        # 只读 + 留痕：真正「下一个轮次边界换新会话」的逻辑还没做（另开一片）
+                    rotate_reason = rotate_verdict(
+                        record, threshold=rotate_tokens(), now=time.time()
+                    )
+                    if rotate_reason:
+                        # 轮次边界：这一段在 `active.run()` 之前执行，旧会话上一轮已收尾，
+                        # 不取消/中断任何正在跑的轮次。归档旧记录后按「新开会话」走。
+                        acp_reuse_reason = f"会话轮换：{rotate_reason}"
+                        rotation = record
+                        rotation_reason = rotate_reason
+                        await archive_rotated_session(
+                            self.client, cli, record_raw, batch_id=batch_id
+                        )
                         logger.info(
-                            "acp.session rotate_requested session=%s cli=%s reason=%s",
+                            "acp.session rotate session=%s cli=%s reason=%s turns=%s total=%s",
                             record.session_id,
                             cli,
-                            record.rotate_reason or "-",
+                            rotate_reason,
+                            record.turns,
+                            record.total_tokens,
                         )
+                        if writer is not None:
+                            await writer.progress(f"会话轮换：{rotate_reason}")
+                    else:
+                        acp_reuse_id = record.session_id
+                        acp_reuse_attempted = True
+                        acp_session_turns = record.turns
+                        acp_total_tokens = record.total_tokens
+                        acp_rotate_requested_at = record.rotate_requested_at
+                        acp_rotate_reason = record.rotate_reason
                 elif record_raw and enabled:
                     # 脏数据/上轮异常结束/显式窗口过期：清掉，别让下一轮再拿它试。
                     # 开关关着时保留记录（重新打开还能接上），与 /new 的清除语义分开。
                     await self.client.set_cli_session(session_reuse.session_key(cli), "")
+        # 交接摘要只算一次：重试/降级都要带着走（新会话从零开始，靠它接上旧上下文）
+        handoff = ""
+        if rotation is not None:
+            trigger_id = 0
+            try:
+                trigger_id = int(ctx.event_payload.get("message_id") or 0)
+            except (TypeError, ValueError):
+                trigger_id = 0
+            handoff = await rotation_handoff(
+                self.client, rotation, reason=rotation_reason, before_id=trigger_id
+            )
         attempt = 0
         while True:
             resumed_command = (
@@ -1037,6 +1120,9 @@ class Listener:
             full_prompt = build_prompt(
                 ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
             )
+            if handoff:
+                # 轮换轮：新会话没有旧上下文，先把交接摘要塞进全量 prompt
+                full_prompt = f"{full_prompt}\n\n{handoff}"
             # 复用命中时只补增量（上一轮的会话里已经有四段上下文）；load 失败时
             # transport 会退回 full_prompt，所以这里两份都要备着。
             resume_prompt = (

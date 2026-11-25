@@ -2316,6 +2316,39 @@ async def playbook_share(
         return _gap(exc)
 
 
+# --------------------------------------------------------------------- 会话 1
+
+
+@server.tool(
+    description="请求在**下一个轮次开始时**换一个新会话（ACP 传输专用）。"
+    "不会打断当前轮：这里只给服务端会话记录打标记（ra/rr），listener 在本轮收尾后的"
+    "下一个轮次边界执行「归档旧会话 → 清记录 → 新开会话」，新会话第一轮带交接摘要。"
+    "何时用：话题彻底换了、旧上下文只会干扰判断时；或你判断这条会话已经太长。"
+    "不用为了省 token 频繁调——累计吞吐到 200M 有自动保险丝（listener 侧阈值可配）。"
+    "参数：reason 可选，一句话说明为什么换（最多 24 字符会进记录、进度与日志）。"
+    "返回：fact.applied=true + session_id/turns/total_tokens/rotate_requested_at/"
+    "rotate_reason/message（已登记，下一轮生效）。"
+    "不适用时 applied=false + fact.reason：非 ACP 传输（cli 传输没有会话可换）/ 没有可轮换的"
+    "会话记录（下一轮本来就是新会话）/ ACP 会话复用已关闭。这些不是错误，不要重试。"
+    "失败：走 gap；标记一次就够，重复调用只是刷新时间戳与原因。"
+)
+async def session_rotate(
+    reason: Annotated[
+        str,
+        Field(
+            description="为什么换会话（一句话；会截到 24 字符写进会话记录）",
+            max_length=200,
+        ),
+    ] = "",
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST", "/api/v1/agent/session/rotate", json={"reason": reason}
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
 def main() -> None:
     """stdio 启动（Claude Code / Codex CLI 会以子进程方式拉起）。"""
     server.run(transport="stdio")

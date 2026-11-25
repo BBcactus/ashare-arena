@@ -18,10 +18,13 @@
 不复用的场景只剩：用户 `/new`、agent unbind/删除、上轮异常收尾、load 失败降级、
 （若显式配了窗口）空闲超时。
 
-记录里除了会话号与复用闸要用的元数据，还带三样**为将来动态轮换预留**的字段：
-`turns`（已跑轮数）、`total_tokens`（累计吞吐，含缓存输入）、`rotate_requested_at` /
-`rotate_reason`（agent 请求在下一个轮次边界换新会话的标记）。本模块只负责编码与读取，
-不决定何时轮换——轮换策略（阈值/触发/交接摘要）另开一片实现。
+记录里除了会话号与复用闸要用的元数据，还带三样轮换用的字段：`turns`（已跑轮数）、
+`total_tokens`（累计吞吐，含缓存输入）、`rotate_requested_at` / `rotate_reason`（agent
+请求在下一个轮次边界换新会话的标记）。本模块的 `rotate_verdict` 决定「这个轮次边界要不要
+换新会话」，`build_handoff_summary` 拼交接摘要；真正的归档/清记录/新开在 daemon 里执行。
+
+**轮换是保险丝，不是日常策略**：判据是累计吞吐（含缓存输入），默认 200M；缓存命中让长会话
+成本很低，30~100M 都还算小对话。上下文窗口的占用由客户端压缩负责，不按它做文章。
 
 记录落在 `agent_conversation.cli_sessions`（JSONB `{key: value}`），键用
 `acp:<cli>` **与 CLI 的 `<cli>` 分开**：CLI 的 `--resume` 读的是裸会话号，ACP 存的是
@@ -33,10 +36,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
 
 #: 落库键前缀：`acp:<cli>`，与 CLI 索引用同一个 JSONB 字段但互不覆盖
 SESSION_KEY_PREFIX = "acp:"
@@ -50,6 +58,16 @@ REUSE_ENABLED_ENV = "ARENA_ACP_REUSE"
 REUSABLE_STOP_REASONS = frozenset({"end_turn"})
 #: 轮换原因在记录里的最大长度（记录要稳在服务端 200 字符上限内）
 ROTATE_REASON_MAX = 24
+#: 自动轮换阈值：累计吞吐（含缓存输入）达到它就换新会话；`0` 关闭自动轮换
+ROTATE_TOKENS_ENV = "ARENA_ACP_ROTATE_TOKENS"
+#: 默认 2e8：保险丝，不是日常策略（30~100M 都还算小对话）
+DEFAULT_ROTATE_TOKENS = 200_000_000
+#: 交接摘要带多少条最近对话；服务端 `/chat/messages` 的 limit 上限是 200
+HANDOFF_TURNS_ENV = "ARENA_ACP_HANDOFF_TURNS"
+DEFAULT_HANDOFF_TURNS = 8
+MAX_HANDOFF_TURNS = 200
+#: 单条对话在摘要里的最大字数（长回答只留开头，避免摘要自己撑爆 prompt）
+HANDOFF_MESSAGE_CHARS = 500
 
 
 def session_key(cli: str) -> str:
@@ -82,7 +100,7 @@ class SessionRecord:
     #: 含缓存输入）逐轮相加。轮换判据将来按这个值比阈值（默认 200M），不按上下文占用。
     total_tokens: int = 0
     #: 轮换标记：agent 通过 MCP 工具请求「下一个轮次边界换新会话」时写入（epoch 秒，0 = 未请求）。
-    #: 本片只留字段与读取，**不实现轮换**——生效逻辑（清会话号、progress、交接摘要）另开一片。
+    #: 生效只在轮次边界（daemon 的复用闸），**不打断进行中的轮次**。
     rotate_requested_at: float = 0.0
     #: 轮换原因（agent 自己写的短句，最多保留 24 字符，避免撑爆 200 字符上限）
     rotate_reason: str = ""
@@ -219,3 +237,136 @@ def reuse_verdict(
     if minutes > 0 and age > minutes * 60:
         return f"距上轮结束已 {age / 60:.0f} 分钟（上限 {minutes}）"
     return ""
+
+
+def rotate_tokens(env: Mapping[str, str] | None = None) -> int:
+    """读自动轮换阈值；没配/配错按默认 2e8，负数按 0（关闭自动轮换）。"""
+    source = os.environ if env is None else env
+    raw = str(source.get(ROTATE_TOKENS_ENV, "") or "").strip()
+    if not raw:
+        return DEFAULT_ROTATE_TOKENS
+    try:
+        # 允许写 `2e8` / `200000000.0`，最终按整数 tokens 比
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_ROTATE_TOKENS
+    return max(0, value)
+
+
+def handoff_turns(env: Mapping[str, str] | None = None) -> int:
+    """读交接摘要带几条对话；没配/配错按 8，超过服务端上限按 200 截断。"""
+    source = os.environ if env is None else env
+    raw = str(source.get(HANDOFF_TURNS_ENV, "") or "").strip()
+    if not raw:
+        return DEFAULT_HANDOFF_TURNS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_HANDOFF_TURNS
+    return max(0, min(MAX_HANDOFF_TURNS, value))
+
+
+def format_tokens(value: int) -> str:
+    """给人看的 token 数：`2.1e8` / `35.0万` / `1234`（日志与 progress 用）。"""
+    if value >= 100_000_000:
+        return f"{value / 1e8:.1f}e8"
+    if value >= 10_000:
+        return f"{value / 10_000:.1f}万"
+    return str(value)
+
+
+def _dirty(record: SessionRecord, *, now: float) -> str:
+    """脏记录返回原因（进日志），干净返回空串。脏记录**不轮换**：宁可继续用旧会话。"""
+    if not math.isfinite(now) or now <= 0:
+        return f"当前时间异常（now={now!r}）"
+    if not math.isfinite(record.ended_at):
+        return f"结束时间异常（t={record.ended_at!r}）"
+    if not math.isfinite(record.rotate_requested_at):
+        return f"轮换标记时间异常（ra={record.rotate_requested_at!r}）"
+    if record.rotate_requested_at < 0:
+        return f"轮换标记为负数（ra={record.rotate_requested_at}）"
+    if record.rotate_requested_at > now + 60:
+        return f"轮换标记在未来（ra={record.rotate_requested_at:.0f}, now={now:.0f}）"
+    if record.turns < 0 or record.total_tokens < 0:
+        return f"计数为负（n={record.turns}, c={record.total_tokens}）"
+    return ""
+
+
+def rotate_verdict(
+    record: SessionRecord | None,
+    *,
+    threshold: int,
+    now: float,
+) -> str:
+    """返回空串 = 继续复用；否则是**给人看的轮换原因**（进 progress/日志）。
+
+    顺序：先看 agent 主动请求（`ra`），再看累计吞吐是否到阈值。`threshold<=0` 只关闭
+    自动轮换，不影响 agent 请求。脏记录（时间异常/字段非法）不轮换，只记 warning——
+    轮换是为了省上下文，不能因为一条坏记录把会话切掉。
+    """
+    if record is None:
+        return ""
+    dirty = _dirty(record, now=now)
+    if dirty:
+        logger.warning("acp.session rotate_record_dirty reason=%s", dirty)
+        return ""
+    if record.rotate_requested_at > 0:
+        reason = " ".join(str(record.rotate_reason or "").split())
+        return f"agent 请求：{reason}" if reason else "agent 请求"
+    if threshold > 0 and record.total_tokens >= threshold:
+        return (
+            f"累计 {format_tokens(record.total_tokens)} ≥ "
+            f"阈值 {format_tokens(threshold)}"
+        )
+    return ""
+
+
+def _handoff_line(message: Mapping[str, Any], char_limit: int) -> str:
+    role = str(message.get("role") or "").strip().lower()
+    if role not in {"user", "agent"}:
+        return ""
+    content = " ".join(str(message.get("content") or "").split())
+    if not content:
+        return ""
+    if len(content) > char_limit:
+        content = f"{content[:char_limit]}…"
+    return f"[{role}] {content}"
+
+
+def build_handoff_summary(
+    record: SessionRecord | None,
+    messages: Iterable[Mapping[str, Any]] | None,
+    *,
+    reason: str,
+    limit: int = DEFAULT_HANDOFF_TURNS,
+    char_limit: int = HANDOFF_MESSAGE_CHARS,
+) -> str:
+    """拼轮换轮次的「交接摘要」：为什么换 + 上一会话规模 + 最近几条对话。
+
+    纯函数，数据由调用方从服务端取（`GET /chat/messages`），不读本地库/文件。只保留
+    user/agent 两种角色（工具/系统消息对下一会话没价值，还占 token）；单条截到
+    `char_limit`，只取最后 `limit` 条。没有记录/对话时也返回一段可读摘要，让新会话知道
+    「这是接手，不是从零开始」。
+    """
+    turns = record.turns if record is not None else 0
+    total = record.total_tokens if record is not None else 0
+    stop_reason = (record.stop_reason if record is not None else "") or "未知"
+    lines = [
+        "## 交接摘要（上一会话已轮换，你是接手的新会话）",
+        f"- 为什么换：{reason or '未说明'}",
+        (
+            f"- 上一会话：跑了 {turns} 轮，累计 {format_tokens(total)} tokens，"
+            f"结束原因 {stop_reason}"
+        ),
+    ]
+    kept = max(0, int(limit))
+    tail = list(messages or [])
+    if kept:
+        tail = tail[-kept:]
+    rendered = [line for line in (_handoff_line(m, char_limit) for m in tail) if line]
+    if rendered:
+        lines.append(f"- 最近 {len(rendered)} 条对话（只作背景，别逐条复述；要细节用工具去查）：")
+        lines.extend(rendered)
+    else:
+        lines.append("- 没有可用的最近对话，需要背景就用工具重新查。")
+    return "\n".join(lines)

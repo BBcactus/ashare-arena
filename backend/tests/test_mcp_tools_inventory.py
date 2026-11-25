@@ -30,11 +30,13 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: + 行情补全 7（item 147：个股详情/排行/指数/板块榜/资金池/跌停池/涨停原因）。
 #: + 群聊摘要跳过 1（item 111 S4a：room_noop）。
 #: + 任务板 5（item 111 S5：task_assign/list/accept/decline/complete）。
-EXPECTED_TOOL_COUNT = 85
+#: + 会话轮换 1（item 203：session_rotate）。
+EXPECTED_TOOL_COUNT = 86
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
     "ledger_get": ("GET", "/api/v1/portfolio/ledger"),
+    "session_rotate": ("POST", "/api/v1/agent/session/rotate"),
     "risk_status_get": ("GET", "/api/v1/risk/kill-switch"),
     "risk_breakers_get": ("GET", "/api/v1/risk/breakers"),
     "emotion_get": ("GET", "/api/v1/market/emotion"),

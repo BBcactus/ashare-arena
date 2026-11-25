@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from app.agent.application.acp_sessions import (
     GetAcpReuse,
     ListAcpSessions,
+    RequestSessionRotate,
     ResetAcpSession,
     ResumeAcpSession,
     SetAcpReuse,
@@ -988,6 +989,11 @@ class CliSessionBody(BaseModel):
     batch_id: str = Field("", max_length=200)
 
 
+class SessionRotateBody(BaseModel):
+    #: 为什么换：会截到 24 字符写进记录、在 progress/日志里给人看
+    reason: str = Field("", max_length=200)
+
+
 class ChatCommandBody(BaseModel):
     text: str = Field(min_length=1, max_length=200)
 
@@ -1071,6 +1077,38 @@ async def set_acp_reuse(body: AcpReuseBody, identity: AgentIdentityDep):
         )
         await session.commit()
     return ok(fact=fact, evidence="agent_conversation.acp_reuse_enabled 已更新")
+
+
+@router.post("/agent/session/rotate")
+async def request_session_rotate(body: SessionRotateBody, identity: AgentIdentityDep):
+    """agent 请求在**下一个轮次边界**换新 ACP 会话（MCP `session_rotate` 的落点）。
+
+    只写记录里的 `ra`/`rr`：不清理会话、不投事件、不打断当前轮；真正执行在 listener
+    每轮 `active.run()` 之前的复用闸。非 ACP 传输返回 `applied=false` + 原因。
+    """
+    agent_id = identity.agent.id
+    async with session_scope() as session:
+        fact = await RequestSessionRotate(
+            SqlConversationRepository(session)
+        ).execute(agent_id=agent_id, cli=_agent_cli(identity), reason=body.reason)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(agent_id),
+                action="chat.session_rotate",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success" if fact.get("applied") else "rejected",
+                detail={
+                    "reason": body.reason[:200],
+                    "applied": bool(fact.get("applied")),
+                    "note": fact.get("reason") or fact.get("rotate_reason") or "",
+                },
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_conversation.cli_sessions.ra/rr")
 
 
 @router.post("/chat/commands")

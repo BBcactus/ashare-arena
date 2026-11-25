@@ -173,6 +173,24 @@ class ArenaClient:
         response.raise_for_status()
         return self._unwrap(response.json())
 
+    async def chat_messages(self, limit: int = 8) -> list[dict[str, Any]]:
+        """读最近几条会话消息（升序）；拿不到返回空列表。
+
+        只给轮换交接摘要用：数据从服务端 REST 拿，listener 不读本地库/文件。
+        """
+        try:
+            response = await self._shared().get(
+                self._url("/chat/messages"),
+                params={"limit": max(1, min(int(limit), 200))},
+                headers=self._headers,
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            return list(fact.get("items") or [])
+        except Exception:  # noqa: BLE001 - 摘要拿不全只是少一段背景，不许拖垮轮次
+            logger.warning("读最近会话消息失败（limit=%s）", limit)
+            return []
+
     async def heartbeat(
         self,
         active_runs: Sequence[int] = (),

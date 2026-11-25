@@ -7,7 +7,9 @@
    `HISTORY_LIMIT` 条，最新在前）；
 2. `/resume` 把选中的那条**原样**写回 `acp:<cli>`，下一轮 listener 仍走
    现有的复用闸与 `session/load`，本模块不重复实现任何复用判断；
-3. `/new` 把当前记录归档进历史后清空 `acp:<cli>` 与 CLI 裸键 `<cli>`。
+3. `/new` 把当前记录归档进历史后清空 `acp:<cli>` 与 CLI 裸键 `<cli>`；
+4. agent 主动请求轮换时只写记录里的 `ra`/`rr`（`RequestSessionRotate`），真正
+   换新会话由 listener 在下一个轮次边界执行，服务端不碰进行中的轮次。
 
 历史里只存原始记录字符串（外加产生它的 `batch_id`），不复制时间/轮数/吞吐，
 避免与记录格式漂移。脏数据（非 JSON、缺 `s`/`d`）一律当没有，读历史时自愈
@@ -20,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -37,6 +40,10 @@ ACP_REUSE_CLIS = frozenset({"claude", "codex"})
 ACTIVE_TURN_SECONDS = 17 * 60
 #: 历史摘要取用户首条消息的前 N 个字符。
 SUMMARY_CHARS = 60
+#: 轮换原因在记录里的上限，与 listener `session_reuse.ROTATE_REASON_MAX` 对齐。
+ROTATE_REASON_CHARS = 24
+#: 服务端 `cli_sessions` 值字段上限（`docs/agent-listener.md` §13.8.1）。
+CLI_SESSION_CHARS = 200
 
 
 def acp_key(cli: str) -> str:
@@ -415,17 +422,108 @@ class ResetAcpSession:
 
 
 class GetAcpReuse:
-    """详情页开关读取；`ARENA_ACP_REUSE` 是 listener 本机覆盖，不改这个值。"""
+    """详情页开关读取；`ARENA_ACP_REUSE` 是 listener 本机覆盖，不改这个值。
+
+    `current` 是当前 `acp:<cli>` 记录的只读快照（轮数 / 累计吞吐 / 是否请求轮换），
+    给「我的 agent」详情展示用——与开关同一个接口，不再单开一个只读端点。
+    """
 
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
     async def execute(self, *, agent_id: int, cli: str | None) -> dict[str, Any]:
+        supported = bool(cli) and cli in ACP_REUSE_CLIS
+        current = None
+        if supported:
+            raw = await self.conversations.get_cli_session(
+                agent_id=agent_id, cli=acp_key(cli or "")
+            )
+            record = decode_session(raw)
+            if record is not None:
+                current = {
+                    "session_id": record["session_id"],
+                    "turns": record["turns"],
+                    "context_tokens": record["context_tokens"],
+                    "total_tokens": record["total_tokens"],
+                    "rotate_requested": record["rotate_requested_at"] > 0,
+                    "rotate_requested_at": _iso(record["rotate_requested_at"]),
+                    "rotate_reason": record["rotate_reason"],
+                    "ended_at": _iso(record["ended_at"]),
+                    "stop_reason": record["stop_reason"],
+                }
         return {
             "enabled": await self.conversations.get_acp_reuse_enabled(agent_id=agent_id),
-            "supported": bool(cli) and cli in ACP_REUSE_CLIS,
+            "supported": supported,
             "cli": cli or "",
             "retention": HISTORY_LIMIT,
+            "current": current,
+        }
+
+
+class RequestSessionRotate:
+    """agent 请求「下一个轮次边界换新会话」（MCP `session_rotate` 落点）。
+
+    只写 `ra`/`rr` 两个字段，**不清理会话、不投事件、不打断当前轮**：真正执行在
+    listener 的 `rotate_verdict`（每轮 `active.run()` 之前的复用闸）。非 ACP 传输
+    没有「会话」可换，返回 `applied=false` 并说明，不制造假成功。
+    """
+
+    def __init__(self, conversations: ConversationRepositoryPort) -> None:
+        self.conversations = conversations
+
+    async def execute(
+        self,
+        *,
+        agent_id: int,
+        cli: str | None,
+        reason: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if not cli:
+            return {"applied": False, "reason": "agent 未绑定执行端，无法轮换会话"}
+        if cli not in ACP_REUSE_CLIS:
+            return {
+                "applied": False,
+                "reason": f"非 ACP 传输（cli={cli}），没有可轮换的 ACP 会话",
+            }
+        if not await self.conversations.get_acp_reuse_enabled(agent_id=agent_id):
+            return {
+                "applied": False,
+                "reason": "ACP 会话复用已关闭，下一轮本来就是新会话",
+            }
+        raw = await self.conversations.get_cli_session(
+            agent_id=agent_id, cli=acp_key(cli)
+        )
+        record = decode_session(raw)
+        if record is None:
+            return {
+                "applied": False,
+                "reason": "没有可轮换的会话记录（下一轮本来就是新会话）",
+            }
+        # decode_session 已保证是 dict；原样改两个键，别让服务端重编码整条记录
+        data = json.loads(record["raw"])
+        text = " ".join(str(reason or "").split())[:ROTATE_REASON_CHARS]
+        stamp = time.time() if now is None else float(now)
+        data["ra"] = round(stamp, 3)
+        data["rr"] = text
+        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) > CLI_SESSION_CHARS:
+            # 原因占的空间换不回来就丢原因，标记本身比理由重要
+            data["rr"] = ""
+            encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) > CLI_SESSION_CHARS:
+            return {"applied": False, "reason": "会话记录过长，无法写入轮换标记"}
+        await self.conversations.set_cli_session(
+            agent_id=agent_id, cli=acp_key(cli), session_id=encoded
+        )
+        return {
+            "applied": True,
+            "session_id": record["session_id"],
+            "turns": record["turns"],
+            "total_tokens": record["total_tokens"],
+            "rotate_requested_at": _iso(stamp),
+            "rotate_reason": text,
+            "message": "已登记；下一个轮次边界换新会话，当前轮不中断",
         }
 
 

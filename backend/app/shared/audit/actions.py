@@ -104,6 +104,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "chat.command.new": "人开新会话（/new）",
     "chat.command.resume": "人切回历史会话（/resume）",
     "chat.acp_reuse": "人改会话复用开关",
+    "chat.session_rotate": "Agent 请求换新会话（下一轮边界生效）",
     "chat.reply": "Agent 回复对话",
     "room.noop": "Agent 跳过群聊摘要（显式不回）",
     "room.reply_mode": "修改群聊唤醒口径",
