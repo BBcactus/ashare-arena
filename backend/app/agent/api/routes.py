@@ -178,6 +178,9 @@ class ScheduleWakeBody(BaseModel):
 
 class SelfTriggerBody(BaseModel):
     subject_type: str = Field(..., min_length=1, max_length=32)
+    subject_id: str = Field(..., min_length=1, max_length=64)
+    payload: dict = Field(default_factory=dict)
+    reason: str = Field("", max_length=200)
 
 
 class PromptReportBody(BaseModel):
@@ -203,9 +206,6 @@ class PromptReportBody(BaseModel):
     sections: list[dict] | None = None
     session: dict | None = None
     reported_at: datetime | None = None
-    subject_id: str = Field(..., min_length=1, max_length=64)
-    payload: dict = Field(default_factory=dict)
-    reason: str = Field("", max_length=200)
 
 
 class ChatAttachmentBody(BaseModel):
