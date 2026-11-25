@@ -7,8 +7,10 @@ export interface AgentAvatarProps {
   name: string;
   /** 群聊等场景用图标代替首字 */
   icon?: React.ReactNode;
-  /** 不传则不画在线点（会话列表不需要） */
+  /** 不传则不画在线点（群聊行不需要） */
   online?: boolean;
+  /** 执行端失联（item 204）：画红点，盖掉「在线/离线」的灰绿二选一 */
+  lost?: boolean;
   /** 未读数，>0 时右上角画角标 */
   unread?: number;
   /** 头像右下角小角标（群聊人数） */
@@ -29,6 +31,7 @@ export function AgentAvatar({
   name,
   icon,
   online,
+  lost = false,
   unread = 0,
   cornerBadge,
   cornerBadgeLabel,
@@ -49,11 +52,16 @@ export function AgentAvatar({
           {icon ?? name.slice(0, 1)}
         </AvatarFallback>
       </Avatar>
-      {online === undefined ? null : (
+      {online === undefined && !lost ? null : (
         <span
+          aria-label={lost ? "执行端失联" : online ? "在线" : "离线"}
           className={cn(
             "absolute bottom-0 right-0 size-2.5 rounded-full border-2 border-background",
-            online ? "bg-emerald-500" : "bg-muted-foreground/40",
+            lost
+              ? "bg-destructive"
+              : online
+                ? "bg-emerald-500"
+                : "bg-muted-foreground/40",
           )}
         />
       )}

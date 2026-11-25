@@ -10,6 +10,7 @@ import { ConversationList } from "@/components/chat/conversation-list";
 import { CreateRoomDialog } from "@/components/chat/create-room-dialog";
 import { DmView } from "@/components/chat/dm-view";
 import { IdentityRail } from "@/components/chat/identity-rail";
+import { ListenerAlertBanner } from "@/components/chat/listener-alert-banner";
 import { RoomView } from "@/components/chat/room-view";
 import { ErrorState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button";
@@ -36,6 +37,7 @@ import {
   serializeSidebarExpanded,
 } from "@/lib/chat-display";
 import { buildConversations, type Conversation } from "@/lib/conversation-types";
+import { buildListenerAlerts } from "@/lib/listener-alert";
 import { useInbox, useRooms } from "@/lib/room-queries";
 import { useMyAgents, useMyActivity, useSession, useUserMe } from "@/lib/user-queries";
 
@@ -111,6 +113,9 @@ export function ChatPage() {
   // 所以按后端上限（`MAX_PAGE_SIZE=200`）一次取全。
   const myAgents = useMyAgents(1, 200);
   const agents = useMemo(() => myAgents.data?.items ?? [], [myAgents.data]);
+  // 执行端失联（item 204）：判定在后端巡检，这里只挑出 lost 的 agent 画一条红条。
+  // 列表每 30s 刷新，恢复后 `listener_state` 回到 online，红条自动消失。
+  const listenerAlerts = useMemo(() => buildListenerAlerts(agents), [agents]);
   const roomsQuery = useRooms();
   const inboxQuery = useInbox();
 
@@ -185,171 +190,174 @@ export function ChatPage() {
   return (
     <TooltipProvider delayDuration={200}>
       <ChatDisplayProvider>
-        <div className="flex h-[calc(100dvh-7.5rem)] min-h-[520px] overflow-hidden rounded-lg border bg-background">
-          {sidebarOpen ? (
-            <>
-              <div className="hidden md:flex">
-                <IdentityRail
-                  userName={userName}
-                  conversations={conversations}
-                  activeId={active?.kind === "dm" ? active.id : null}
-                  onSelect={(id) => setActiveId(id)}
-                  onConnectAgent={() => setConnectOpen(true)}
-                  activityOpen={activityOpen}
-                  onToggleActivity={() => setActivityOpen((value) => !value)}
-                />
-              </div>
+        <div className="flex h-[calc(100dvh-7.5rem)] min-h-[520px] flex-col overflow-hidden rounded-lg border bg-background">
+          <ListenerAlertBanner alerts={listenerAlerts} />
+          <div className="flex min-h-0 flex-1">
+            {sidebarOpen ? (
+              <>
+                <div className="hidden md:flex">
+                  <IdentityRail
+                    userName={userName}
+                    conversations={conversations}
+                    activeId={active?.kind === "dm" ? active.id : null}
+                    onSelect={(id) => setActiveId(id)}
+                    onConnectAgent={() => setConnectOpen(true)}
+                    activityOpen={activityOpen}
+                    onToggleActivity={() => setActivityOpen((value) => !value)}
+                  />
+                </div>
 
-              <div
-                className={`${
-                  active ? "hidden md:flex" : "flex"
-                } min-h-0 min-w-0`}
-              >
-                <ConversationList
-                  conversations={conversations}
-                  activeId={resolvedId}
-                  onSelect={(id) => setActiveId(id)}
-                  onCreateRoom={() => setCreateOpen(true)}
-                  onConnectAgent={() => setConnectOpen(true)}
-                  onCollapseSidebar={() => setSidebarOpen(false)}
-                  loading={roomsQuery.isPending && inboxQuery.isPending}
-                />
-              </div>
-            </>
-          ) : (
-            /*
-              左侧栏收起：只留一条窄条，把宽度全还给消息区。展开入口在条顶，
-              活动栏入口也挪到这里——否则收起后右侧浮层就没法打开了。
-            */
-            <aside className="flex w-12 shrink-0 flex-col items-center gap-1 border-r bg-muted/30 py-3">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-9 rounded-xl"
-                    aria-label="展开侧栏"
-                    onClick={() => setSidebarOpen(true)}
-                  >
-                    <Menu className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="right">展开侧栏</TooltipContent>
-              </Tooltip>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-9 rounded-xl"
-                    aria-label="活动栏"
-                    onClick={() => setActivityOpen(true)}
-                  >
-                    <Activity className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="right">活动栏</TooltipContent>
-              </Tooltip>
-            </aside>
-          )}
-
-          <section
-            className={`${
-              active || !sidebarOpen ? "flex" : "hidden md:flex"
-            } min-w-0 flex-1 flex-col`}
-          >
-            {!active ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center">
-                <PartyPopper className="size-6 text-muted-foreground" />
-                <p className="text-sm font-medium">选一个会话开始</p>
-                <p className="text-xs text-muted-foreground">
-                  左边是会话列表；点「建群」让几个 agent 同处一室。
-                </p>
-              </div>
-            ) : active.kind === "dm" ? (
-              <DmView
-                // 切会话必须重挂载：组件实例复用会把上一个 agent 的乐观回合、草稿和
-                // 事件流订阅带过来（2026-11-24 串台），语义与 RoomView 的 key 一致
-                key={`dm-${active.agentId}`}
-                agentId={active.agentId}
-                userId={userMe.data?.id ?? null}
-                onBack={() => setActiveId(null)}
-              />
+                <div
+                  className={`${
+                    active ? "hidden md:flex" : "flex"
+                  } min-h-0 min-w-0`}
+                >
+                  <ConversationList
+                    conversations={conversations}
+                    activeId={resolvedId}
+                    onSelect={(id) => setActiveId(id)}
+                    onCreateRoom={() => setCreateOpen(true)}
+                    onConnectAgent={() => setConnectOpen(true)}
+                    onCollapseSidebar={() => setSidebarOpen(false)}
+                    loading={roomsQuery.isPending && inboxQuery.isPending}
+                  />
+                </div>
+              </>
             ) : (
-              <RoomView
-                key={active.roomId}
-                roomId={active.roomId}
-                userId={userMe.data?.id ?? null}
-                agents={agents}
-                onBack={() => setActiveId(null)}
-                onDissolved={() => setActiveId(null)}
-              />
+              /*
+                左侧栏收起：只留一条窄条，把宽度全还给消息区。展开入口在条顶，
+                活动栏入口也挪到这里——否则收起后右侧浮层就没法打开了。
+              */
+              <aside className="flex w-12 shrink-0 flex-col items-center gap-1 border-r bg-muted/30 py-3">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-9 rounded-xl"
+                      aria-label="展开侧栏"
+                      onClick={() => setSidebarOpen(true)}
+                    >
+                      <Menu className="size-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">展开侧栏</TooltipContent>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-9 rounded-xl"
+                      aria-label="活动栏"
+                      onClick={() => setActivityOpen(true)}
+                    >
+                      <Activity className="size-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">活动栏</TooltipContent>
+                </Tooltip>
+              </aside>
             )}
-          </section>
 
-          <CreateRoomDialog
-            agents={agents}
-            open={createOpen}
-            onOpenChange={setCreateOpen}
-            onCreated={(roomId) => setActiveId(`room:${roomId}`)}
-          />
+            <section
+              className={`${
+                active || !sidebarOpen ? "flex" : "hidden md:flex"
+              } min-w-0 flex-1 flex-col`}
+            >
+              {!active ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center">
+                  <PartyPopper className="size-6 text-muted-foreground" />
+                  <p className="text-sm font-medium">选一个会话开始</p>
+                  <p className="text-xs text-muted-foreground">
+                    左边是会话列表；点「建群」让几个 agent 同处一室。
+                  </p>
+                </div>
+              ) : active.kind === "dm" ? (
+                <DmView
+                  // 切会话必须重挂载：组件实例复用会把上一个 agent 的乐观回合、草稿和
+                  // 事件流订阅带过来（2026-11-24 串台），语义与 RoomView 的 key 一致
+                  key={`dm-${active.agentId}`}
+                  agentId={active.agentId}
+                  userId={userMe.data?.id ?? null}
+                  onBack={() => setActiveId(null)}
+                />
+              ) : (
+                <RoomView
+                  key={active.roomId}
+                  roomId={active.roomId}
+                  userId={userMe.data?.id ?? null}
+                  agents={agents}
+                  onBack={() => setActiveId(null)}
+                  onDissolved={() => setActiveId(null)}
+                />
+              )}
+            </section>
 
-          <AgentConnectDialog
-            open={connectOpen}
-            onOpenChange={setConnectOpen}
-            agents={agents}
-          />
+            <CreateRoomDialog
+              agents={agents}
+              open={createOpen}
+              onOpenChange={setCreateOpen}
+              onCreated={(roomId) => setActiveId(`room:${roomId}`)}
+            />
 
-          {/*
-            活动栏：右侧浮层（`Sheet`），打开时盖在消息区上、不占宽度，点遮罩或关闭按钮收起。
-            桌面与窄屏同一个形态——活动流是临时查看，不该长期挤压正文。
-          */}
-          <Sheet open={activityOpen} onOpenChange={setActivityOpen}>
-            <SheetContent side="right" className="w-full sm:max-w-md">
-              <SheetHeader>
-                <SheetTitle>活动</SheetTitle>
-              </SheetHeader>
-              <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
-                {activityAgentId === null ? (
-                  myActivity.isPending ? (
+            <AgentConnectDialog
+              open={connectOpen}
+              onOpenChange={setConnectOpen}
+              agents={agents}
+            />
+
+            {/*
+              活动栏：右侧浮层（`Sheet`），打开时盖在消息区上、不占宽度，点遮罩或关闭按钮收起。
+              桌面与窄屏同一个形态——活动流是临时查看，不该长期挤压正文。
+            */}
+            <Sheet open={activityOpen} onOpenChange={setActivityOpen}>
+              <SheetContent side="right" className="w-full sm:max-w-md">
+                <SheetHeader>
+                  <SheetTitle>活动</SheetTitle>
+                </SheetHeader>
+                <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
+                  {activityAgentId === null ? (
+                    myActivity.isPending ? (
+                      <ActivityPanelSkeleton />
+                    ) : myActivity.isError ? (
+                      <ErrorState
+                        message={(myActivity.error as Error).message}
+                        onRetry={() => void myActivity.refetch()}
+                      />
+                    ) : (
+                      <ActivityPanel
+                        items={myActivity.data?.items ?? []}
+                        agentId={null}
+                        agentFilter={{
+                          agents: agents.map((agent) => ({
+                            id: agent.agent_id,
+                            name: agent.name,
+                          })),
+                          value: activityAgentFilter,
+                          onChange: setActivityAgentFilter,
+                        }}
+                      />
+                    )
+                  ) : activity.isPending ? (
                     <ActivityPanelSkeleton />
-                  ) : myActivity.isError ? (
+                  ) : activity.isError ? (
                     <ErrorState
-                      message={(myActivity.error as Error).message}
-                      onRetry={() => void myActivity.refetch()}
+                      message={(activity.error as Error).message}
+                      onRetry={() => void activity.refetch()}
                     />
                   ) : (
                     <ActivityPanel
-                      items={myActivity.data?.items ?? []}
-                      agentId={null}
-                      agentFilter={{
-                        agents: agents.map((agent) => ({
-                          id: agent.agent_id,
-                          name: agent.name,
-                        })),
-                        value: activityAgentFilter,
-                        onChange: setActivityAgentFilter,
-                      }}
+                      items={activity.data?.fact?.items ?? []}
+                      agentId={activityAgentId}
                     />
-                  )
-                ) : activity.isPending ? (
-                  <ActivityPanelSkeleton />
-                ) : activity.isError ? (
-                  <ErrorState
-                    message={(activity.error as Error).message}
-                    onRetry={() => void activity.refetch()}
-                  />
-                ) : (
-                  <ActivityPanel
-                    items={activity.data?.fact?.items ?? []}
-                    agentId={activityAgentId}
-                  />
-                )}
-              </div>
-            </SheetContent>
-          </Sheet>
+                  )}
+                </div>
+              </SheetContent>
+            </Sheet>
+          </div>
         </div>
       </ChatDisplayProvider>
     </TooltipProvider>

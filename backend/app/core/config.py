@@ -98,6 +98,12 @@ class Settings(BaseSettings):
     # watch 评估（agent 观察池命中涨跌停 → market.watch_hit 定向唤醒 owner）
     watch_eval_enabled: bool = True
     watch_eval_interval_seconds: float = 30.0
+    # 执行端失联巡检（item 204）：心跳停 > lost 秒判「执行端失联」并发一条告警；
+    # 停 > manual 秒仍未回，前端改口「需要人工处理」（进程可能连看门狗都没活）。
+    listener_watch_enabled: bool = True
+    listener_watch_interval_seconds: float = 60.0
+    listener_lost_threshold_seconds: float = 300.0
+    listener_manual_after_seconds: float = 1800.0
     # 盘中行情快照（quote_tick / quote_book）：只采有持仓/观察/配置的标的，不采全市场
     snapshot_enabled: bool = True
     snapshot_interval_seconds: float = 30.0

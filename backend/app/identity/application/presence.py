@@ -2,23 +2,86 @@
 
 在线是**观测**不是权限：离线也能下单、也能被投递事件，只是没人来领。
 90 秒（心跳 30s × 3）内算在线。
+
+item 204 起多一层「执行端失联」判定：心跳停了多久决定四态（online/stale/lost/absent），
+以及「还能等看门狗自愈」还是「得人上手」。阈值与判定写成纯函数
+（`classify_listener`），巡检与 `/my/agents` 共用同一份判定，不各写一套。
 """
 
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from app.core.config import settings
 from app.shared.kernel.time import now_utc, to_beijing_iso
 
 ONLINE_TTL_SECONDS = 90
 DEFAULT_KIND = "listener"
+
+#: 心跳停多久算「执行端失联」。选 5 分钟：远大于 30s 心跳与 90s TTL，不会把一次网络
+#: 抖动判成失联；又短到收盘前能发现（采集/唤醒停摆半小时的代价比误报大）。
+LISTENER_LOST_THRESHOLD_SECONDS = 300.0
+#: 失联超过这么久还没回来 → 「需要人工处理」（本机看门狗一般 5 分钟内就能拉起）。
+LISTENER_MANUAL_AFTER_SECONDS = 1800.0
+
+#: 四态：在线 / 抖动（还没到失联阈值）/ 失联 / 从没心跳过（没装或没连上）
+STATE_ONLINE = "online"
+STATE_STALE = "stale"
+STATE_LOST = "lost"
+STATE_ABSENT = "absent"
+
+
+@dataclass(frozen=True, slots=True)
+class ListenerLiveness:
+    """一次判定的结果；`silent_seconds` 为 `None` 表示**从来没有心跳过**。"""
+
+    state: str
+    silent_seconds: int | None
+    need_manual: bool
 
 
 def is_online(last_seen_at: datetime | None, *, now: datetime, ttl_seconds: int = ONLINE_TTL_SECONDS) -> bool:
     if last_seen_at is None:
         return False
     return now - last_seen_at <= timedelta(seconds=ttl_seconds)
+
+
+def classify_listener(
+    last_seen_at: datetime | None,
+    *,
+    now: datetime,
+    ttl_seconds: float = ONLINE_TTL_SECONDS,
+    lost_after_seconds: float = LISTENER_LOST_THRESHOLD_SECONDS,
+    manual_after_seconds: float = LISTENER_MANUAL_AFTER_SECONDS,
+) -> ListenerLiveness:
+    """纯函数：最后心跳时间 → 执行端四态 + 需不需要人。
+
+    为什么不用「在/不在线」两态：ttl 之后到失联阈值之间那条缝里，listener 多半正在被
+    看门狗重启（`run.cmd` 的循环 5 秒一次），这时报「失联」会让对话页一直闪红条。
+    分成 stale 是为了把「正在自愈」和「真的没了」分开表达。
+    """
+    if last_seen_at is None:
+        return ListenerLiveness(STATE_ABSENT, None, False)
+    silent = (now - last_seen_at).total_seconds()
+    # 时钟回拨 / 未来时间：按 0 算，不给出负数秒（前端会显示「-3 秒前」）
+    silent = max(0.0, silent)
+    seconds = int(silent)
+    if silent <= ttl_seconds:
+        return ListenerLiveness(STATE_ONLINE, seconds, False)
+    if silent <= lost_after_seconds:
+        return ListenerLiveness(STATE_STALE, seconds, False)
+    return ListenerLiveness(STATE_LOST, seconds, silent > manual_after_seconds)
+
+
+def lost_after_seconds() -> float:
+    """失联阈值（可配）；巡检与接口都从这里取，避免两处默认值漂移。"""
+    return float(settings.listener_lost_threshold_seconds)
+
+
+def manual_after_seconds() -> float:
+    return float(settings.listener_manual_after_seconds)
 
 
 async def heartbeat(
@@ -111,14 +174,25 @@ def note_claim_listener(
     return others
 
 
-async def presence_map(repo, agent_ids, *, now: datetime | None = None) -> dict[int, dict[str, object]]:
+async def presence_map(
+    repo,
+    agent_ids,
+    *,
+    now: datetime | None = None,
+    lost_after: float | None = None,
+    manual_after: float | None = None,
+) -> dict[int, dict[str, object]]:
     """批量取在线状态；没有通道记录的 agent 视为离线（不回 0 顶，显式 `online=false`）。
 
     附带 listener 自报的版本与能力：前端据此显示「v0.2.0 · 可更新」这类提示。
+    item 204 起再附 `listener_state` / `listener_silent_seconds` / `listener_need_manual`：
+    对话页据此决定要不要闪红条，判定与后台巡检完全同源（都是 `classify_listener`）。
     """
     from app.agent.listener import CAPABILITIES, __version__
 
     at = now or now_utc()
+    lost = lost_after if lost_after is not None else lost_after_seconds()
+    manual = manual_after if manual_after is not None else manual_after_seconds()
     latest_skill = current_skill_version()
     rows = await repo.list_channels(agent_ids, kind=DEFAULT_KIND)
     out: dict[int, dict[str, object]] = {}
@@ -128,6 +202,9 @@ async def presence_map(repo, agent_ids, *, now: datetime | None = None) -> dict[
         version = getattr(row, "listener_version", None)
         capabilities = getattr(row, "capabilities", None)
         skill = getattr(row, "skill_version", None)
+        liveness = classify_listener(
+            last, now=at, lost_after_seconds=lost, manual_after_seconds=manual
+        )
         out[agent_id] = {
             "online": is_online(last, now=at),
             "last_seen_at": to_beijing_iso(last),
@@ -144,6 +221,10 @@ async def presence_map(repo, agent_ids, *, now: datetime | None = None) -> dict[
             "skill_version": skill,
             "latest_skill_version": latest_skill,
             "skill_outdated": bool(skill) and skill != latest_skill,
+            # 执行端四态：online/stale/lost/absent；absent = 从没心跳过（没装或没连上）
+            "listener_state": liveness.state,
+            "listener_silent_seconds": liveness.silent_seconds,
+            "listener_need_manual": liveness.need_manual,
         }
     return out
 

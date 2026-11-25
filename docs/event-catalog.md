@@ -124,6 +124,12 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `system.config_changed` | 配置变更 | P2 | 配置变更 | `{key, old_value, new_value, by}` | owner | `cfg:{key}:{ts}` |
 | `system.kill_switch` | 熔断开关 | P0 | 熔断开关置位 | `{enabled, by}` | 全部（立即停新仓） | `kill:{ts}` |
 | `system.agent_connected` | Agent 接入 | P2 | agent 接入/上线 | `{agent_id}` | owner | `connect:{agent}` |
+| `system.listener_lost` | 执行端失联 | P1 | 本机 listener 心跳停超阈值（默认 5 分钟） | `{agent_id, last_seen_at, silent_seconds, lost_after_seconds, need_manual}` | owner（站内信） | `system.listener_lost:{agent}:<最后心跳 ISO>` |
+
+`system.listener_lost` 由平台巡检（`WatchListeners`，每 60 秒一轮）投出，**不是本机自报**：进程被杀时它没机会写任何东西，
+所以只能由平台按「心跳停了多久」反推。dedupe_key 带**最后一次心跳时间**，因此同一段静默只喊一次；
+进程若被人重装起来（新心跳 → 新 key），下一轮恢复正常就不再投——不需要「已恢复」事件，
+「继续有心跳」本身就是恢复信号。`need_manual=true` 表示静默已超 30 分钟，本机看门狗大概率也没把它拉起来。
 
 ### contest（比赛事件，origin=rule）
 

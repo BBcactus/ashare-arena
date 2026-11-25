@@ -37,6 +37,8 @@ from pathlib import Path
 
 import httpx
 
+from app.agent.listener.acp.codex_mcp import codex_mcp_server_names
+from app.agent.listener.acp.transport import arena_mcp_servers
 from app.agent.listener.acp_probe import (
     ADAPTERS as ACP_ADAPTERS,
 )
@@ -52,9 +54,11 @@ from app.agent.listener.acp_probe import (
     AdapterProbe,
     probe_adapter,
 )
+from app.agent.listener.codex_config import render_codex_toml_snippet
 from app.agent.listener.console_output import configure_stdout_and_stderr, emit
 from app.agent.listener.daemon import FileLock
 from app.agent.listener.runner import PRESETS
+from app.agent.listener.usage import CLI_CODEX
 from app.agent.listener.win_console import decode_console, run_win
 from app.shared.kernel.agent_naming import (
     LEGACY_TASK_NAME,
@@ -257,6 +261,8 @@ class InstallResult:
     transport: str = "cli"
     #: 一行总结（走 ACP 还是降级 cli、为什么），安装结束打到终端
     transport_note: str = ""
+    #: codex 专属：可复制的 `~/.codex/config.toml` 片段（item 204；非 codex 为空）
+    codex_snippet: str = ""
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -268,6 +274,7 @@ class InstallResult:
             "reaped_processes": self.reaped_processes,
             "transport": self.transport,
             "transport_note": self.transport_note,
+            "codex_snippet": self.codex_snippet,
         }
 
 
@@ -441,7 +448,19 @@ def _acp_env(spec: InstallSpec) -> list[tuple[str, str]]:
 
 
 def render_run_script(spec: InstallSpec) -> str:
-    """生成启动脚本：编码、目录、日志重定向都写死，避免任务计划里再拼参数。"""
+    """生成启动脚本：编码、目录、日志重定向都写死，避免任务计划里再拼参数。
+
+    Windows 版是**守护循环**而不是一次 `exec`（item 204）：2026-11-25 00:02:55 agent 4 的
+    listener 静默死亡——日志里既没有 traceback 也没有退出行，进程就那么没了，而 schtasks
+    只负责登录时启动一次，没人拉起也没人报，直到 owner 手工重装。所以这里自己做看门狗：
+
+    - 进程退出就 5 秒后重来；
+    - 「快速失败」连续超过 5 次（每次跑不到 10 分钟就退）按 5s→10s→20s→…→300s 指数退避，
+      上限 5 分钟，避免配置坏了的时候把机器刷成崩溃风暴；
+    - 每次重来在日志写一行「watchdog 重启（第 N 次）」——静默死亡反过来说就是**必须有字**；
+    - 退出码 0 / 2 / 77 是人主动停（77 = apikey 文件缺失）→ 不再拉起，否则填错 key 会
+      每 5 秒刷一行日志。
+    """
     args = " ".join(_quote_arg(a) for a in spec.launch_args())
     python = _quote_arg(spec.python)
     log = _quote_arg(str(spec.log_path))
@@ -465,7 +484,61 @@ def render_run_script(spec: InstallSpec) -> str:
             "  exit /b 77\r\n"
             ")\r\n"
             f'cd /d {_quote_arg(str(spec.backend_dir))} || exit /b 1\r\n'
+            "set \"ARENA_RESTARTS=0\"\r\n"
+            "set \"ARENA_FAST=0\"\r\n"
+            ":arena_restart\r\n"
+            "call :arena_now ARENA_T0\r\n"
             f"{python} {args} >> {log} 2>&1\r\n"
+            "set \"ARENA_RC=%ERRORLEVEL%\"\r\n"
+            "call :arena_now ARENA_T1\r\n"
+            "rem 0/2/77 是人主动停：人停的不该被拉起来\r\n"
+            'if "%ARENA_RC%"=="0" goto arena_end\r\n'
+            'if "%ARENA_RC%"=="2" goto arena_end\r\n'
+            'if "%ARENA_RC%"=="77" goto arena_end\r\n'
+            "set /a ARENA_RAN=ARENA_T1-ARENA_T0\r\n"
+            "if %ARENA_RAN% lss 0 set /a ARENA_RAN+=86400\r\n"
+            "set /a ARENA_RESTARTS+=1\r\n"
+            "rem 跑满 10 分钟算「这回活过来了」，快速失败计数归零；只有连着炸才累计\r\n"
+            'if %ARENA_RAN% geq 600 set "ARENA_FAST=0"\r\n'
+            "set /a ARENA_FAST+=1\r\n"
+            'set "ARENA_WAIT=5"\r\n'
+            # 这里两个坑都在本机实测踩到（见 docs/agent-listener.md §13.11）：
+            # 1) 不用括号块：cmd 进入 `( … )` 时一次性展开整块，块内 `set /a ARENA_SHIFT=…`
+            #    对同一块里的 `%ARENA_SHIFT%` 不可见，空串会让 `if  gtr 6` 报
+            #    “6 was unexpected at this time” 并干掉整个脚本；
+            # 2) 不用 `set /a x=5*(1<<n)`：`<<` 会被当成重定向，报「系统找不到指定的文件」。
+            "if %ARENA_FAST% leq 5 goto arena_wait\r\n"
+            "set /a ARENA_SHIFT=ARENA_FAST-5\r\n"
+            'if %ARENA_SHIFT% gtr 6 set "ARENA_SHIFT=6"\r\n'
+            ":arena_double\r\n"
+            "if %ARENA_SHIFT% leq 0 goto arena_wait\r\n"
+            "set /a ARENA_WAIT=ARENA_WAIT*2\r\n"
+            "set /a ARENA_SHIFT-=1\r\n"
+            "goto arena_double\r\n"
+            ":arena_wait\r\n"
+            'if %ARENA_WAIT% gtr 300 set "ARENA_WAIT=300"\r\n'
+            f"echo [{_date_time()}] watchdog 重启（第 %ARENA_RESTARTS% 次，"
+            "退出码 %ARENA_RC%，%ARENA_WAIT% 秒后重试） >> "
+            f"{log}\r\n"
+            # 用 ping 而不是 timeout：计划任务没有控制台，`timeout` 在 stdin 不可用时
+            # 立刻返回（等于不等待）——那正是崩溃风暴；ping 的计数天然是「秒」
+            "set /a ARENA_PING=ARENA_WAIT+1\r\n"
+            "ping -n %ARENA_PING% 127.0.0.1 >nul 2>&1\r\n"
+            "goto arena_restart\r\n"
+            ":arena_end\r\n"
+            "exit /b 0\r\n"
+            ":arena_now\r\n"
+            "rem 当天秒数：cmd 没有时间函数，H:M:S 逐段补足两位再算；\r\n"
+            "rem 去前导零用 1xx-100（set /a 会把 08 当八进制算错）\r\n"
+            "setlocal EnableDelayedExpansion\r\n"
+            'for /f "tokens=1-3 delims=:., " %%a in ("%TIME%") do (\r\n'
+            '  set "_ah=0%%a"\r\n'
+            '  set "_am=0%%b"\r\n'
+            '  set "_as=0%%c"\r\n'
+            ")\r\n"
+            "set /a _at=(1!_ah:~-2!-100)*3600+(1!_am:~-2!-100)*60+(1!_as:~-2!-100)\r\n"
+            'endlocal & set "%1=%_at%"\r\n'
+            "goto :eof\r\n"
         )
     return (
         "#!/bin/sh\n"
@@ -478,6 +551,9 @@ def render_run_script(spec: InstallSpec) -> str:
         "  exit 77\n"
         "fi\n"
         f"cd {_shell_quote(str(spec.backend_dir))} || exit 1\n"
+        # POSIX 侧的守护交给 systemd（`Restart=on-failure` + `RestartSec=10`，见
+        # `render_systemd_unit`）：任务本身就是 `Type=simple` 常驻，自己再套一层循环
+        # 会和 systemd 的重启叠成两层，日志里也说不清是谁拉起的。
         f"exec {python} {args} >> {log} 2>&1\n"
     )
 
@@ -506,6 +582,68 @@ def render_systemd_unit(spec: InstallSpec) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- codex 配置片段
+
+
+def CODEX_SNIPPET_FILE(spec: InstallSpec) -> Path:
+    """codex 片段落盘位置：与 `run.cmd` / `install.json` 同目录，卸载时一起清掉。"""
+    return spec.install_home / "codex-config.toml.snippet"
+
+
+def fetch_bootstrap(spec: InstallSpec, *, timeout: float = 8.0) -> dict[str, object] | None:
+    """读平台的 `GET /api/v1/agent/bootstrap`（item 204）。
+
+    只为了拿到 `mcp_servers`——名字/URL/会话头这三样会先于本机安装器变化，
+    所以**平台是唯一真源**，安装器不自己拼。取不到返回 `None`（调用方退化成本地一份，
+    绝不让「平台一时不可达」变成「装完拿不到可复制的配置」）。
+    """
+    if not spec.api_key:
+        return None
+    url = f"{spec.base_url.rstrip('/')}/api/v1/agent/bootstrap"
+    try:
+        response = httpx.get(
+            url,
+            headers={"authorization": f"Bearer {spec.api_key}"},
+            timeout=timeout,
+        )
+    except httpx.HTTPError:
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        data = response.json().get("data")
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def codex_config_snippet(spec: InstallSpec) -> str:
+    """codex 安装结束时打印的 `~/.codex/config.toml` 片段；非 codex 返回空串。
+
+    **只打印、不写用户的配置文件**：那份配置可能已有同名 MCP、可能被 dotfiles 同步，
+    安装器改它就是在别人的文件上做不可见手改（判断理由见 `codex_config.py` 模块头）。
+    """
+    if spec.cli != CLI_CODEX:
+        return ""
+    data = fetch_bootstrap(spec)
+    servers = (data or {}).get("mcp_servers")
+    if not servers:
+        # 退化：本机按同一份 `arena_mcp_servers()` 拼，名字与平台下发的完全一致
+        servers = [
+            {
+                "name": item["name"],
+                "url": item["url"],
+                "headers_hint": [f"{h['name']}: {h['value']}" for h in item.get("headers", [])],
+            }
+            for item in arena_mcp_servers(spec.base_url)
+        ]
+    return render_codex_toml_snippet(
+        servers,  # type: ignore[arg-type]
+        key_path=spec.key_path,
+        taken=codex_mcp_server_names(),
+    )
 
 
 def _quote_arg(value: str) -> str:
@@ -970,6 +1108,14 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
         spec, since=since, log_offset=log_offset, timeout=timeout
     )
     if connected:
+        snippet = codex_config_snippet(spec)
+        if snippet:
+            # 同一份片段也落一份文件：终端会滚走，人回头还得能复制。
+            # 写不进去不影响安装结果（片段已经打印到终端），只提示路径没落盘。
+            try:
+                CODEX_SNIPPET_FILE(spec).write_text(snippet, encoding="utf-8")
+            except OSError as exc:
+                emit(f"（codex 片段没能落盘：{exc}）", stream=sys.stderr)
         return InstallResult(
             True,
             f"已安装并启动（{evidence}），日志：{spec.log_path}",
@@ -978,6 +1124,7 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
             True,
             transport=transport,
             transport_note=note,
+            codex_snippet=snippet,
         )
 
     tail = " | ".join(_tail(spec.log_path, lines=3))
@@ -1115,6 +1262,7 @@ def _cleanup_files(spec: InstallSpec, *, remove_key: bool = False) -> None:
     for path in (spec.run_script, spec.config_path):
         if path.exists():
             path.unlink()
+    # codex 片段是给人抄的，不是运行时依赖：文件在，链接就还在；卸载时留着不添乱
     if remove_key and spec.key_path.exists():
         spec.key_path.unlink()
 
@@ -1273,6 +1421,11 @@ def main(argv: list[str] | None = None) -> int:
         emit(style.mark(result.ok) + " " + result.message)
         if result.transport_note:
             emit(f"传输：{result.transport_note}")
+        if result.codex_snippet:
+            # 只打印，不写 `~/.codex/config.toml`：那是别人的配置文件
+            emit("")
+            emit(f"codex 配置片段（手动粘进 codex 的 config.toml，已存 {CODEX_SNIPPET_FILE(spec)}）：")
+            emit(result.codex_snippet)
     return 0 if result.ok else 1
 
 

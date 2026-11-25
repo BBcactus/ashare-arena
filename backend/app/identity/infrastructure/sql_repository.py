@@ -242,6 +242,34 @@ class SqlIdentityRepository:
             for r in rows
         }
 
+    async def list_channels_by_kind(self, *, kind: str) -> dict[int, object]:
+        """取某种通道的**全部**行（巡检用：不存在 agent 列表可传）。
+
+        与 `list_channels` 同一份返回形状；一个 agent 并发首心跳留下的重复行按 id 升序
+        覆盖，取到的就是最新那条——判失联看的是最新心跳，重复行不能把人的结论带偏。
+        """
+        from app.identity.infrastructure.models import BridgeChannel
+
+        rows = (
+            await self.session.execute(
+                select(BridgeChannel)
+                .where(BridgeChannel.kind == kind)
+                .order_by(BridgeChannel.id)
+            )
+        ).scalars().all()
+        from types import SimpleNamespace
+
+        return {
+            r.agent_id: SimpleNamespace(
+                last_seen_at=r.last_seen_at,
+                listener_version=r.listener_version,
+                capabilities=r.capabilities,
+                skill_version=r.skill_version,
+                status=r.status,
+            )
+            for r in rows
+        }
+
     async def commit(self) -> None:
         await self.session.commit()
 

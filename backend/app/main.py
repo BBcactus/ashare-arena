@@ -56,7 +56,9 @@ from app.identity.api.admin_user_routes import router as admin_user_router
 from app.identity.api.routes import router as identity_router
 from app.identity.api.user_routes import router as user_router
 from app.identity.application.admin_auth import AdminAuthPolicy, ensure_bootstrap_admin
+from app.identity.application.listener_watch import WatchListeners
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.marketdata.api.routes import router as market_router
 from app.marketdata.application.collect_auction import CollectAuction
 from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SECONDS
@@ -279,6 +281,20 @@ async def lifespan(app: FastAPI):
     if settings.watch_eval_enabled:
         scheduler.add_interval_job(
             "watch-evaluate", settings.watch_eval_interval_seconds, _evaluate_watches
+        )
+
+    # 执行端失联巡检（item 204）：心跳停超阈值 → `system.listener_lost`（P1）喊 owner。
+    # 注册成普通 interval job 而不是新起线程：调度器已有冷却、防重入、task_run 留痕与
+    # 异常兜底，巡检只是又一个节律；异常由 `_run_interval` + 用例内部双重兜住。
+    async def _watch_listeners() -> dict:
+        async with session_scope() as session:
+            return await WatchListeners(
+                SqlIdentityRepository(session), SqlEventStore(session)
+            ).execute()
+
+    if settings.listener_watch_enabled:
+        scheduler.add_interval_job(
+            "listener-watch", settings.listener_watch_interval_seconds, _watch_listeners
         )
 
     # 盘后数据新鲜度守卫：收盘采集（lhb 16:10 最晚）跑完后再体检一遍。

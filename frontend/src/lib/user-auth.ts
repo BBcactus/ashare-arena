@@ -85,6 +85,15 @@ export interface MyAgent {
   /** 在线状态来自 listener 心跳（30s 一次，90s 无心跳算离线） */
   online?: boolean;
   last_seen_at?: string | null;
+  /**
+   * 执行端四态（item 204）：`online` / `stale`（还没到失联阈值）/ `lost`（失联）/
+   * `absent`（从没心跳过）。由后端 `presence.classify_listener` 判定，前端不自己算阈值。
+   */
+  listener_state?: "online" | "stale" | "lost" | "absent" | null;
+  /** 最后一次心跳静默了多少秒；从没心跳过是 `null` */
+  listener_silent_seconds?: number | null;
+  /** 失联太久，看门狗自愈已经不指望，需要人上手 */
+  listener_need_manual?: boolean;
   /** listener 自报的版本与能力——用户据此判断要不要更新 */
   listener_version?: string | null;
   capabilities?: string[] | null;

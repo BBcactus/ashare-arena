@@ -48,6 +48,8 @@ function Row({
   icon,
   cornerBadge,
   cornerBadgeLabel,
+  online,
+  lost,
   onClick,
 }: {
   active: boolean;
@@ -56,6 +58,10 @@ function Row({
   time: string;
   unread: number;
   icon: React.ReactNode;
+  /** 在线点：群聊行不传（不画） */
+  online?: boolean;
+  /** 执行端失联（item 204）：红点盖掉在线点 */
+  lost?: boolean;
   /** 头像右下角小角标（群聊人数） */
   cornerBadge?: React.ReactNode;
   cornerBadgeLabel?: string;
@@ -74,6 +80,8 @@ function Row({
       <AgentAvatar
         name={title}
         icon={icon}
+        online={online}
+        lost={lost}
         unread={unread}
         cornerBadge={cornerBadge}
         cornerBadgeLabel={cornerBadgeLabel}
@@ -172,9 +180,11 @@ export function ConversationList({
                     ? `${conversation.preview.senderLabel === "我" ? "我：" : isRoom && conversation.preview.senderLabel !== "系统" ? `${conversation.preview.senderLabel}：` : ""}${conversation.preview.text}`
                     : isRoom
                       ? `${room.memberCount} 个 agent · 还没说过话`
-                      : dm.online
-                        ? "在线 · 还没说过话"
-                        : "离线";
+                      : dm.listenerState === "lost"
+                        ? "执行端失联 · 还没说过话"
+                        : dm.online
+                          ? "在线 · 还没说过话"
+                          : "离线";
                   return (
                     <Row
                       key={conversation.id}
@@ -188,6 +198,8 @@ export function ConversationList({
                       }
                       cornerBadge={isRoom ? room.memberCount : undefined}
                       cornerBadgeLabel={isRoom ? `${room.memberCount} 个成员` : undefined}
+                      online={isRoom ? undefined : dm.online}
+                      lost={!isRoom && dm.listenerState === "lost"}
                       onClick={() => onSelect(conversation.id)}
                     />
                   );
@@ -213,12 +225,14 @@ export function ConversationList({
                     key={dm.id}
                     active={dm.id === activeId}
                     title={dm.title}
-                    subtitle={`${engineLabel(dm.engine)} · ${dm.online ? "在线" : "离线"} · ${
-                      dm.reach === "full" ? "可自主下单" : "下单需确认"
-                    }`}
+                    subtitle={`${engineLabel(dm.engine)} · ${
+                      dm.listenerState === "lost" ? "执行端失联" : dm.online ? "在线" : "离线"
+                    } · ${dm.reach === "full" ? "可自主下单" : "下单需确认"}`}
                     time=""
                     unread={0}
                     icon={<Bot className="size-4" />}
+                    online={dm.online}
+                    lost={dm.listenerState === "lost"}
                     onClick={() => onSelect(dm.id)}
                   />
                 ))
