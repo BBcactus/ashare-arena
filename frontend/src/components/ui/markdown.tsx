@@ -20,10 +20,12 @@ export function Markdown({
   return (
     <div
       className={cn(
-        "text-sm leading-relaxed break-words",
+        // `overflow-wrap:anywhere`：长 URL / 一长串 base64 / 截断 JSON 之类的不可断词串
+        // 必须能断开，否则会把气泡撑出聊天窗口（item 223）。代码块单独走横向滚动。
+        "text-sm leading-relaxed break-words [overflow-wrap:anywhere]",
         "[&_a]:text-primary [&_a]:underline [&_a]:underline-offset-2",
         "[&_blockquote]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:pl-3 [&_blockquote]:text-muted-foreground",
-        "[&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:text-[0.85em]",
+        "[&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:text-[0.85em] [&_code]:[overflow-wrap:anywhere]",
         "[&_h1]:mt-3 [&_h1]:text-base [&_h1]:font-semibold",
         "[&_h2]:mt-3 [&_h2]:text-sm [&_h2]:font-semibold",
         "[&_h3]:mt-2 [&_h3]:text-sm [&_h3]:font-medium",

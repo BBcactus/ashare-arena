@@ -10,6 +10,17 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：/chat 两条——原始 CLI JSON 不再进气泡 + 向上滚动加载历史（item 223，2026-11-25）
+
+- 为什么做：owner 在 /chat 看到一条 4000 字的 Claude Code hook JSON 撑破气泡，且历史只能在首屏那一条里看，更早的翻不到。
+- 根因（到文件行号）：老 listener 的 stdout 兜底把整行事件当正文——`backend/app/agent/listener/daemon.py:1599-1602` 的 `plain = parseable_output(result.stdout)`（全空时仍取原文）+ `client.say(plain[:4000])`；`[:4000]` 把收尾的 `}` 切掉，而前端 `frontend/src/components/chat/message-bubble.tsx` 当时的判据要求 `trim` 后 `endsWith("}")`，于是原文直通 Markdown。源头已在 `4c5668a` 去掉（`parseable_output` 全空则走 `writer.error` 不物化）；库里历史脏数据只有 1 条（`chat_message` id=455，`batch_id=NULL`，length=4000）。本片补的是「以后再漏」与「老数据怎么渲染」。
+- 落库侧：`backend/app/agent/application/content_guard.py` 新增 `fold_cli_event_text`（判据：整段每行都是一个 dict 且带 `type` + `subtype`/`hook_name`，或被 `[:4000]` 截断后仍能认出起始 `{"type":…`），折成「系统钩子 SessionStart:resume（原始事件已省略／已截断）」；`application/turns.py` 在物化 chat_message 前调用并 `logger.warning` 留痕，不删除、不静默。
+- 渲染侧：新增 `frontend/src/lib/event-json.ts`（`parseCliEventJson` 认完整对象 / 被截断 / JSONL 批量；`summarizeLongToken` 把无空白且 ≥200 字的串折成「超长文本 · N 字」）；`message-bubble.tsx` 的 agent/user/system 三条分支统一走它，默认一行摘要、点击展开原文；`components/ui/markdown.tsx` 加 `overflow-wrap:anywhere`（正文与行内 code），任何内容都不再撑破容器。正常回复里贴的 JSON 代码块不误伤（判据要 `type` + `subtype`/`hook_name`）。
+- 分页接口：`GET /api/v1/chat/messages` 增加 `before_id`，信封改 `{items,count,has_more}`（对齐 `/rooms/{room_id}/messages`），`limit` 默认 30、上限 50；`after_id` 与 `before_id` 同传 422 `invalid_argument`；`ListMessages` 多取一条判 `has_more`。listener 交接摘要的 `MAX_HANDOFF_TURNS` 与 `ArenaClient.chat_messages` 的 clamp 一并从 200 收到 50——否则配置调大就会撞 400、静默拿空。
+- 前端：`frontend/src/lib/chat-history.ts`（`mergeChatHistory` 按 id 去重且 live 优先、`shouldLoadOlder` 距顶 160px、`OLDER_PAGE_SIZE=30`、`INITIAL_PAGE_SIZE=50`）；`useAgentChat` 增加 `loadOlder` / `hasOlder` / `loadingOlder` / `olderError`；`agent-chat.tsx` 加载前记 `scrollHeight`、插入后按差值补 `scrollTop` 保持视口，自动滚底改按「最新一条 id」而非 `items.length`（否则翻页在前插消息会跳到底），顶部给加载中 / 没有更早 / 失败重试（失败后不自动重试，避免死循环）。首次进入从 200 条改为服务端上限 50 条。
+- 验证原文（本 worktree）：`pytest -q` → `3028 passed, 1 skipped, 15 warnings in 66.35s`；`ruff check app tests` → `All checks passed!`；`npx tsc -b` 无输出（通过）；`npm run lint` → 时间出口 0 处违规、UI 标准 51 个图标按钮 0 处违规；`npm test -- --run` → `pass 143, fail 0`；`npm run build` → `✓ built in 10.65s`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。新增测试：`backend/tests/test_content_guard.py`（CLI 事件折叠正反例、截断、JSONL、正常 JSON 不误伤、物化路径）、`backend/tests/test_chat_watchlist.py`（`before_id` 首页/末页/空页、游标互斥、limit 上限）、`frontend/src/lib/event-json.test.ts`（6 条）、`frontend/src/lib/chat-history.test.ts`（8 条）。
+- 未做 / 风险：①滚动保位只有纯函数单测，DOM 行为靠浏览器手验（仓库未装 jsdom）；②`/chat/stream` 的 limit 仍是 200（SSE 全量回放场景，未动）；③历史那条脏数据没删也没回填，靠渲染层折叠，原文仍可展开查证。
 > 按写入顺序排列，非严格时间序。
 
 ### ✅ 已落地：prompt 只读审计 P0——每轮快照上报 + 后台按轮查看（item 221，2026-11-25）

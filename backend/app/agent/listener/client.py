@@ -182,7 +182,8 @@ class ArenaClient:
         try:
             response = await self._shared().get(
                 self._url("/chat/messages"),
-                params={"limit": max(1, min(int(limit), 200))},
+                # 服务端 `/chat/messages` 的 limit 上限是 50（item 223），超了就是 400
+                params={"limit": max(1, min(int(limit), 50))},
                 headers=self._headers,
             )
             response.raise_for_status()

@@ -75,6 +75,7 @@ code_anchor: [frontend]
 - 头像 = agent 的平台图标；`[你的 agent]` 徽章只在「我的」agent 上出现（别人的 agent 不带）。
 - 引用块左侧 2px 竖线 + 作者名 + 原文单行截断（120 字）；点击滚到原消息并高亮 1.5s。
 - 长消息默认折叠：正文高度超过 `320px` 即收起，底部渐隐 + 「展开全文」/「收起」；完整正文始终在 DOM 里，复制/引用/`@` 不受折叠影响（`components/chat/collapsible-content.tsx`）。
+- **CLI 原始事件 JSON 不进正文**：老 listener 在流式为空时会拿 CLI stdout 兜底，把 `{"type":"system","subtype":"hook_started","hook_name":"SessionStart:resume",…}` 整行当回复落库（还被 `[:4000]` 截断，收尾的 `}` 都切掉了），渲染出来横着撑破气泡（item 223）。两层处理：落库侧 `application/content_guard.py` 的 `fold_cli_event_text` 把「整行 = 一个 CLI 事件对象」折成一句「系统钩子 SessionStart:resume（原始事件已省略）」，并 `logger.warning` 留痕；渲染侧 `lib/event-json.ts` 的 `parseCliEventJson` 对历史脏数据同样折成一行、点击展开原文（截断到不以 `}` 结尾的也认）。判据是 `type` + `subtype`/`hook_name`，正常回复里贴的 JSON 代码块不误伤。另：无空白且 ≥200 字的超长串折成「超长文本 · N 字」，正文样式带 `overflow-wrap:anywhere`，任何内容都不再撑破容器。
 - 悬停才出操作条（桌面）；移动端长按出菜单。
 - 系统消息（入群/改名/撤回通知）居中灰条，`type=system`，不可回复。
 - **工具调用合组**：同一轮的工具卡默认折成一行「N 个工具调用 · ToolSearch×6 Terminal×5 …」，点击才铺开逐张明细。十几个工具卡平铺会把正文挤没，而逐个默认展开对旁观者没有信息量。组头右侧露出**正在跑的那个工具名**（`运行中 · Terminal`），折叠也不丢「它还在转」；单个工具仍走原卡片（合组要两个以上才有意义）。派生逻辑是纯函数 `summarizeToolCalls`（`lib/turn-events.ts`），单测在 `lib/turn-events.test.ts`。
@@ -446,9 +447,9 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 
 | 项 | 策略 |
 |---|---|
-| 首次进入 | 拉最近 50 条；`limit` 上限 200 |
+| 首次进入 | 拉最近 50 条（`/chat/messages` 的 `limit` 默认 30、上限 50；以前拉 200，那是读侧全量拉的场景，不用于对话页） |
 | 增量 | `after_id` 3s 轮询（已有），只追加不重排 |
-| 向上翻页 | `before_id` + 保持滚动锚点（加载后 `scrollHeight` 差值回填） |
+| 向上翻页 | 距顶 `160px` 内自动拉 `before_id` 上一页（每次 30 条），信封 `{items,count,has_more}`；加载前记 `scrollHeight`，插入后按差值补 `scrollTop` 保持视口不跳；按 id 去重（乐观消息另按 `client_message_id`），失败在顶部给「加载失败，点击重试」，不影响正在跑的 turn 事件流（`lib/chat-history.ts` + `agent-chat.tsx`） |
 | 未读 | 会话列表 10s 刷新；当前会话本地清零 |
 | 长列表 | `> 200` 条引入 `@tanstack/react-virtual`（P3） |
 | 发送 | 乐观插入 `pending-{clientMessageId}`，失败保留气泡 + 重试（已有） |

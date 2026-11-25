@@ -660,12 +660,19 @@ class SqlAgentRepository:
         return _chat(row)
 
     async def list_chat_messages(
-        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+        self,
+        *,
+        agent_id: int,
+        after_id: int | None = None,
+        before_id: int | None = None,
+        limit: int = 50,
     ) -> list[ChatMessage]:
-        """取最近 limit 条（按 id 升序返回，前端直接渲染）；`after_id` 用于增量拉取。"""
+        """取一页对话（按 id 升序返回）；`after_id` 增量、`before_id` 向上翻历史。"""
         stmt = select(ChatRow).where(ChatRow.agent_id == agent_id).order_by(ChatRow.id.desc())
         if after_id is not None:
             stmt = stmt.where(ChatRow.id > after_id)
+        elif before_id is not None:
+            stmt = stmt.where(ChatRow.id < before_id)
         stmt = stmt.limit(limit)
         rows = list((await self.session.execute(stmt)).scalars())
         messages = [_chat(r) for r in reversed(rows)]

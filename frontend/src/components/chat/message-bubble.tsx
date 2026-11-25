@@ -26,6 +26,8 @@ import {
 } from "@/components/chat/message-blocks";
 import type { ChatAttachment, MessageBlock, MessageRole } from "@/lib/agent-types";
 import type { TurnStreamState } from "@/lib/agent-queries";
+import type { EventJsonSummary } from "@/lib/event-json";
+import { parseCliEventJson, summarizeLongToken } from "@/lib/event-json";
 import { cn } from "@/lib/utils";
 import { formatBeijingTime } from "@/lib/time";
 
@@ -57,41 +59,12 @@ function Avatar({ role }: { role: MessageRole }) {
   );
 }
 
-interface EventJsonSummary {
-  /** 一行摘要：`hook_started · SessionStart:resume` / `system:init` */
-  label: string;
-  /** 原始 JSON 全文（展开后展示） */
-  raw: string;
-}
-
 /**
- * 识别 `{"type":"system","subtype":"hook_started",...}` 这类 CLI 事件行。
- *
- * raw 解析器会把整行事件原样塞进消息正文，直接 Markdown 渲染会撑破气泡；
- * 只认带 `type` 且是 system / hook / 带 subtype 的事件，普通 JSON 回复照常渲染。
+ * 折叠展示：CLI 原始事件 JSON（识别逻辑见 `lib/event-json.ts`）与「超长无空白正文」。
+ * 老数据已经在库里，渲染层只折叠不删除，点开仍能看原文（item 223）。
  */
-function parseEventJson(content: string): EventJsonSummary | null {
-  const text = content.trim();
-  if (!text.startsWith("{") || !text.endsWith("}")) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const record = parsed as Record<string, unknown>;
-  const type = typeof record.type === "string" ? record.type : null;
-  const subtype = typeof record.subtype === "string" ? record.subtype : null;
-  const hookName =
-    typeof record.hook_name === "string" ? record.hook_name : null;
-  if (!type || (type !== "system" && !subtype && !hookName)) return null;
-  const label = hookName
-    ? `${subtype ?? type} · ${hookName}`
-    : subtype
-      ? `${type}:${subtype}`
-      : type;
-  return { label, raw: text };
+function foldedSummary(content: string): EventJsonSummary | null {
+  return parseCliEventJson(content) ?? summarizeLongToken(content);
 }
 
 /** 事件 JSON 默认折叠成一行摘要：点开看全文，再点收起（高度封顶，不撑长对话）。 */
@@ -164,7 +137,7 @@ export function MessageBubble({
   onRetry,
 }: MessageBubbleProps) {
   if (role === "system") {
-    const event = parseEventJson(content);
+    const event = foldedSummary(content);
     return (
       <div className="flex justify-center">
         <div className="flex min-w-0 max-w-[90%] items-start gap-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
@@ -189,8 +162,8 @@ export function MessageBubble({
   const files = recalled ? [] : (attachments ?? []);
   // 只发了附件：正文是占位符，不渲染空气泡
   const showText = !(isUser && content.trim() === "[附件]" && files.length > 0);
-  // CLI 原始事件 JSON：折叠成一行摘要，别把整段 JSON 铺开
-  const event = !isUser && !recalled ? parseEventJson(content) : null;
+  // CLI 原始事件 JSON / 超长无空白串：折叠成一行摘要，别把整段原文铺开
+  const event = recalled ? null : foldedSummary(content);
   return (
     <div
       className={cn(
@@ -226,15 +199,15 @@ export function MessageBubble({
               failed && "border-destructive/40"
             )}
           >
-            {isUser ? (
+            {event ? (
+              <EventJsonContent event={event} />
+            ) : isUser ? (
               <CollapsibleContent
                 fadeClassName="from-primary"
-                contentClassName="text-sm break-words whitespace-pre-wrap"
+                contentClassName="text-sm break-words whitespace-pre-wrap [overflow-wrap:anywhere]"
               >
                 {content}
               </CollapsibleContent>
-            ) : event ? (
-              <EventJsonContent event={event} />
             ) : (
               <CollapsibleContent fadeClassName="from-card">
                 <Markdown className="markdown">{content}</Markdown>

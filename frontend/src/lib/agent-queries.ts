@@ -6,7 +6,7 @@
  * 省略 = 不属于任何 agent，查询直接不发（`enabled: agentId != null`）。
  * 没有「全局选中的 agent」兜底——以前那个兜底会让 `awu-alpha` 的账户读到 `awu-beta` 的持仓（item 154）。
  */
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiDelete, apiGet, apiPost, apiPut, apiUpload } from "@/lib/api";
@@ -19,6 +19,7 @@ import type {
   ActiveTurnResult,
   AgentMe,
   ChatCommandResult,
+  ChatMessage,
   ChatMessagesResult,
   EventDetailFact,
   MyWatchlistResult,
@@ -31,6 +32,12 @@ import type {
 import { applyTurnEvent, createTurnState, IDLE_TURN } from "@/lib/turn-events";
 import type { TurnStreamState } from "@/lib/turn-events";
 import { deriveChatTurns } from "@/lib/chat-turns";
+import {
+  INITIAL_PAGE_SIZE,
+  OLDER_PAGE_SIZE,
+  mergeChatHistory,
+  oldestMessageId,
+} from "@/lib/chat-history";
 import { streamTurnEvents } from "@/lib/turn-stream";
 import type { ToolResult } from "@/lib/types";
 
@@ -68,7 +75,7 @@ export function useCreateAgent() {
  * `agentId` 显式指定会话属于哪个 agent——queryKey 里也带上它，否则切会话会先看到
  * 上一个 agent 的缓存消息。
  */
-export function useChatMessages(limit = 100, agentId: number | null) {
+export function useChatMessages(limit = INITIAL_PAGE_SIZE, agentId: number | null) {
   return useQuery({
     queryKey: ["agent", "messages", agentId, limit],
     queryFn: () =>
@@ -151,17 +158,39 @@ export function newClientMessageId(): string {
  * - 服务端出现同 `client_message_id` 的消息后，乐观气泡自动让位。
  * - 乐观回合按 agent 隔离：切会话时清空，派生时再按 `agentId` 过滤一遍
  *   （见 `chat-turns.ts`，两重保险，防止以后别的调用点漏了 key）。
+ * - 向上翻页（item 223）：首屏仍只拉最新 `limit` 条；`loadOlder` 用 `before_id`
+ *   往前翻 `OLDER_PAGE_SIZE` 条，合并后按 id 去重。翻页请求独立于轮询 query，
+ *   失败只影响顶部提示，不会打断正在跑的 turn 事件流。
  */
-export function useAgentChat(limit = 200, agentId: number | null) {
+export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: number | null) {
   const qc = useQueryClient();
   const messages = useChatMessages(limit, agentId);
   const activeTurn = useActiveTurn(agentId);
   const [turns, setTurns] = useState<OptimisticTurn[]>([]);
+  // 已加载的更早消息（不含首屏）与「更早的还有没有」；null = 还没翻过页，看首屏 has_more
+  const [olderItems, setOlderItems] = useState<ChatMessage[]>([]);
+  const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
 
-  // agent 变了就清空：上一个 agent 的乐观回合不属于这个会话
+  const olderPage = useMutation({
+    mutationFn: (beforeId: number) =>
+      apiGet<ChatMessagesResult>(
+        "/chat/messages",
+        { before_id: beforeId, limit: OLDER_PAGE_SIZE },
+        { agentId }
+      ),
+  });
+
+  // agent 变了就清空：上一个 agent 的乐观回合与历史页不属于这个会话
   useEffect(() => {
     setTurns([]);
+    setOlderItems([]);
+    setOlderHasMore(null);
+    olderPage.reset();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在切 agent 时重置
   }, [agentId]);
+
+  const hasOlder =
+    olderHasMore ?? Boolean(messages.data?.fact?.has_more ?? false);
 
   const send = useMutation({
     mutationFn: (input: {
@@ -251,7 +280,25 @@ export function useAgentChat(limit = 200, agentId: number | null) {
     });
   };
 
-  const items = messages.data?.fact?.items ?? [];
+  const liveItems = messages.data?.fact?.items ?? [];
+  const items = useMemo(
+    () => mergeChatHistory(olderItems, liveItems),
+    [olderItems, liveItems]
+  );
+
+  /** 滚到顶部时调用：加载上一页。已在飞/没有更早/还没有服务端消息时是空操作。 */
+  const loadOlder = () => {
+    if (olderPage.isPending || !hasOlder) return;
+    const beforeId = oldestMessageId(items);
+    if (beforeId === null) return;
+    olderPage.mutate(beforeId, {
+      onSuccess: (data) => {
+        setOlderItems((prev) => mergeChatHistory(prev, data.fact?.items ?? []));
+        setOlderHasMore(Boolean(data.fact?.has_more));
+      },
+    });
+  };
+
   // 只派生当前 agent 的回合：别的 agent 的 pending / batch 既不渲染也不订阅。
   // 第四个参数是服务端「这一轮还在跑」的事实：规则唤醒没有 user 消息，只能靠它订阅。
   const { pending, activeBatchId } = deriveChatTurns(
@@ -269,6 +316,10 @@ export function useAgentChat(limit = 200, agentId: number | null) {
     submit,
     retry,
     sending: send.isPending,
+    loadOlder,
+    hasOlder,
+    loadingOlder: olderPage.isPending,
+    olderError: olderPage.error ? (olderPage.error as Error).message : null,
   };
 }
 

@@ -72,21 +72,43 @@ def _attachment_brief(items) -> list[dict]:
     ]
 
 
+#: 对话历史单页上限：读侧是展示用的游标分页，和 rooms 消息一致，不放 200（那是全量拉场景）
+CHAT_MESSAGES_MAX_LIMIT = 50
+CHAT_MESSAGES_DEFAULT_LIMIT = 30
+
+
 class ListMessages:
-    """取最近 N 条对话（按 id 升序返回，`after_id` 用于增量拉取）。"""
+    """取一页对话（按 id 升序返回）。
+
+    三个入口同一个用例：无游标=最新一页；`after_id`=增量（轮询）；`before_id`=向上翻历史
+    （item 223，前端滚到顶时每次 30 条）。信封与 `GET /rooms/{id}/messages` 对齐：
+    `{items, count, has_more}`，`has_more` 指「这个方向还有更早的」。
+    """
 
     def __init__(self, repo: AgentRepositoryPort) -> None:
         self.repo = repo
 
     async def execute(
-        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
-    ) -> list[dict]:
-        if limit < 1 or limit > 200:
-            raise InvalidArgument("limit 必须在 1..200")
+        self,
+        *,
+        agent_id: int,
+        after_id: int | None = None,
+        before_id: int | None = None,
+        limit: int = CHAT_MESSAGES_DEFAULT_LIMIT,
+    ) -> dict:
+        if after_id is not None and before_id is not None:
+            raise InvalidArgument("after_id 与 before_id 不能同时传")
+        if limit < 1 or limit > CHAT_MESSAGES_MAX_LIMIT:
+            raise InvalidArgument(f"limit 必须在 1..{CHAT_MESSAGES_MAX_LIMIT}")
         messages = await self.repo.list_chat_messages(
-            agent_id=agent_id, after_id=after_id, limit=limit
+            agent_id=agent_id, after_id=after_id, before_id=before_id, limit=limit + 1
         )
-        return [_message(m) for m in messages]
+        has_more = len(messages) > limit
+        if has_more:
+            # 多取一条只为判断「还有没有」，返回的这一页永远是最靠近游标的 limit 条
+            messages = messages[1:] if before_id is not None else messages[-limit:]
+        items = [_message(m) for m in messages]
+        return {"items": items, "count": len(items), "has_more": has_more}
 
 
 class GetActiveTurn:

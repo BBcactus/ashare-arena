@@ -12,6 +12,9 @@ C0 其余部分、DEL 与 C1、双向文本控制符（U+202A–202E / U+2066–
 """
 from __future__ import annotations
 
+import json
+import re
+
 from app.shared.kernel.errors import DomainError
 
 
@@ -70,6 +73,124 @@ def ensure_plain_text(text: str, *, field: str = "消息正文") -> None:
         "常见原因是客户端把反引号/转义序列当成了字面量，请检查后重发。",
         detail={"index": index, "codepoint": codepoint},
     )
+
+
+#: CLI（claude / codex / acp）会输出的事件 `type`。只有这些值才可能是「整段正文
+#: 其实是一条原始事件」；普通回复里出现的 `{"type":"order"}` 不在此列。
+_CLI_EVENT_TYPES = frozenset(
+    {
+        "system",
+        "assistant",
+        "user",
+        "result",
+        "stream_event",
+        "progress",
+        "control_request",
+        "control_response",
+        "rate_limit_event",
+        "tool_use",
+        "tool_result",
+    }
+)
+
+#: 整行 JSON 的 `type` 必须在最前面（截断兜底只认这种开头，避免误伤散文里的 JSON）
+_TRUNCATED_TYPE_RE = re.compile(r'^\{\s*"type"\s*:\s*"([A-Za-z_]+)"')
+_STRING_FIELD_RE = r'"{key}"\s*:\s*"([^"\\]{{0,200}})"'
+#: 截断兜底的最小长度：几百字以内不会是真被 4000 字上限截断的事件行
+_TRUNCATED_MIN_CHARS = 200
+
+
+def _string_field(text: str, key: str) -> str:
+    match = re.search(_STRING_FIELD_RE.format(key=re.escape(key)), text)
+    return match.group(1) if match else ""
+
+
+def _is_cli_event(record: object) -> bool:
+    """判据：有 `type`，且是 system / 带 hook_name / 带 subtype 的已知 CLI 事件。
+
+    只认 `type` + (`subtype` / `hook_name`)，不因为「长得像 JSON」就当成事件——
+    agent 正常回复里贴一个 `{"type":"order"}` 不能被折叠掉。
+    """
+    if not isinstance(record, dict):
+        return False
+    type_ = record.get("type")
+    if not isinstance(type_, str) or not type_:
+        return False
+    if type_ == "system" or isinstance(record.get("hook_name"), str):
+        return True
+    return type_ in _CLI_EVENT_TYPES and isinstance(record.get("subtype"), str)
+
+
+def _event_label(record: dict) -> str:
+    type_ = str(record.get("type") or "")
+    subtype = str(record.get("subtype") or "")
+    hook_name = str(record.get("hook_name") or "")
+    if hook_name:
+        return f"系统钩子 {hook_name}"
+    if subtype:
+        return f"系统事件 {type_}:{subtype}"
+    return f"系统事件 {type_}"
+
+
+def _truncated_event_summary(text: str) -> str | None:
+    """老 listener 按 4000 字截断后落库的事件行：JSON 不完整，但开头还能认。"""
+    if len(text) < _TRUNCATED_MIN_CHARS or "\n" in text:
+        return None
+    match = _TRUNCATED_TYPE_RE.match(text)
+    if not match:
+        return None
+    type_ = match.group(1)
+    subtype = _string_field(text, "subtype")
+    hook_name = _string_field(text, "hook_name")
+    if type_ != "system" and type_ not in _CLI_EVENT_TYPES:
+        return None
+    if not subtype and not hook_name:
+        return None
+    label = _event_label({"type": type_, "subtype": subtype, "hook_name": hook_name})
+    return f"{label}（原始事件已截断，正文不再展开）"
+
+
+def cli_event_summary(text: str) -> str | None:
+    """整段正文就是 CLI 原始事件 JSON 时，返回一句人话；否则 `None`。
+
+    支持三种形态：单行完整 JSON、多行 JSONL（每行一条事件）、被 4000 字上限
+    截断的单行 JSON。散文里夹 JSON（代码块 / 正常回复）一律不匹配。
+    """
+    stripped = text.strip()
+    if not stripped.startswith("{"):
+        return None
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    objects: list[dict] = []
+    if len(lines) > 1:
+        try:
+            decoded = [json.loads(line) for line in lines]
+        except json.JSONDecodeError:
+            return _truncated_event_summary(stripped)
+        if not all(isinstance(item, dict) for item in decoded):
+            return None
+        objects = decoded  # type: ignore[assignment]
+    else:
+        try:
+            decoded_one = json.loads(stripped)
+        except json.JSONDecodeError:
+            return _truncated_event_summary(stripped)
+        if not isinstance(decoded_one, dict):
+            return None
+        objects = [decoded_one]
+
+    if not objects or not all(_is_cli_event(item) for item in objects):
+        return None
+    if len(objects) > 1:
+        return f"CLI 原始事件 {len(objects)} 条（正文已省略）"
+    return f"{_event_label(objects[0])}（原始事件已省略）"
+
+
+def fold_cli_event_text(text: str) -> tuple[str, bool]:
+    """把「整段 = CLI 事件 JSON」的正文换成一句人话，返回 `(新正文, 是否折叠)`。"""
+    summary = cli_event_summary(text)
+    if summary is None:
+        return text, False
+    return summary, True
 
 
 def strip_invisible_chars(text: str) -> tuple[str, int]:

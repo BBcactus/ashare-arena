@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef } from "react";
-import { Bot } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { Bot, Loader2, RotateCcw } from "lucide-react";
 
 import {
   MessageBubble,
@@ -7,9 +7,11 @@ import {
   StreamingBubble,
   TurnFailureRow,
 } from "@/components/chat/message-bubble";
+import { Button } from "@/components/ui/button";
 import type { OptimisticTurn, TurnStreamState } from "@/lib/agent-queries";
 import { parseMessageBlocks, type ChatMessage } from "@/lib/agent-types";
 import { canRecallMessage } from "@/lib/chat-recall";
+import { shouldLoadOlder } from "@/lib/chat-history";
 
 export interface AgentChatProps {
   items: ChatMessage[];
@@ -27,9 +29,17 @@ export interface AgentChatProps {
   agentId?: number | null;
   onRecall?: (message: ChatMessage) => void;
   recallingId?: number | null;
+  /** 更早的消息还有没有（首屏 `has_more` 或上一页的 `has_more`） */
+  hasOlder?: boolean;
+  /** 上一页正在加载 */
+  loadingOlder?: boolean;
+  /** 上一页加载失败的原因；有值时顶部给重试入口 */
+  olderError?: string | null;
+  /** 触发加载上一页（滚到顶部附近时自动调用） */
+  onLoadOlder?: () => void;
 }
 
-/** 对话列表：服务端历史 + 乐观消息 + 本轮实时事件流（自动滚底）。 */
+/** 对话列表：服务端历史 + 乐观消息 + 本轮实时事件流（自动滚底、顶部向上翻页）。 */
 export function AgentChat({
   items,
   pending,
@@ -42,8 +52,17 @@ export function AgentChat({
   agentId = null,
   onRecall,
   recallingId = null,
+  hasOlder = false,
+  loadingOlder = false,
+  olderError = null,
+  onLoadOlder,
 }: AgentChatProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollerRef = useRef<HTMLElement | null>(null);
+  // 向上翻页前的位置锚点：加载完后用 scrollHeight 差值把视口钉在原地
+  const anchorRef = useRef<{ firstId: number | null; height: number; top: number } | null>(
+    null
+  );
 
   // 本轮 agent 气泡落库后就不再用流式内容（避免重复显示）
   const lastAgent = [...items].reverse().find((item) => item.role === "agent");
@@ -62,13 +81,63 @@ export function AgentChat({
     !materialized &&
     activeStream?.status === "error";
 
-  const tailKey = `${items.length}:${pending.length}:${stream.text.length}:${stream.status}`;
+  const firstId = items.length > 0 ? items[0]!.id : null;
+  const newestId = items.length > 0 ? items[items.length - 1]!.id : null;
+  // 用「最新一条 id」而不是 length：向上翻页会在前面插消息，length 一变就会滚到底
+  const tailKey = `${newestId}:${pending.length}:${stream.text.length}:${stream.status}`;
+
+  const requestOlder = useCallback(() => {
+    if (!onLoadOlder || !hasOlder || loadingOlder) return;
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    anchorRef.current = { firstId, height: scroller.scrollHeight, top: scroller.scrollTop };
+    onLoadOlder();
+  }, [firstId, hasOlder, loadingOlder, onLoadOlder]);
 
   // 滚动的是外层 TabsContent（列表自己不再开第二个滚动容器，否则滚不到底）
   useLayoutEffect(() => {
     const scroller = bottomRef.current?.closest<HTMLElement>("[data-chat-scroller]");
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
   }, [tailKey]);
+
+  // 历史页插到前面后补回 scrollHeight 差值：视口不动，不会跳回顶部再触发下一 页
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current;
+    const anchor = anchorRef.current;
+    if (!scroller || !anchor) return;
+    if (anchor.firstId === firstId) {
+      // 这一页没带来新消息（失败 / 去重后为空）：丢掉锚点，等下次再记
+      if (!loadingOlder) anchorRef.current = null;
+      return;
+    }
+    const delta = scroller.scrollHeight - anchor.height;
+    if (delta > 0) scroller.scrollTop = anchor.top + delta;
+    anchorRef.current = null;
+  }, [firstId, loadingOlder]);
+
+  // 顶部附近触发加载；滚到底部/中间不触发。失败后不再自动重试（否则每次
+  // 失败都会因为 loadingOlder 翻转再触发一次），只留顶部的手动重试。
+  useEffect(() => {
+    const scroller = bottomRef.current?.closest<HTMLElement>("[data-chat-scroller]");
+    if (!scroller) return;
+    scrollerRef.current = scroller;
+    const handleScroll = () => {
+      if (olderError) return;
+      if (
+        shouldLoadOlder({
+          scrollTop: scroller.scrollTop,
+          hasOlder,
+          loading: loadingOlder,
+        })
+      ) {
+        requestOlder();
+      }
+    };
+    scroller.addEventListener("scroll", handleScroll, { passive: true });
+    // 首屏不足一屏（或刚好一屏）时滚不动，scroll 事件永远不会来：挂上就先探一次
+    handleScroll();
+    return () => scroller.removeEventListener("scroll", handleScroll);
+  }, [hasOlder, loadingOlder, olderError, requestOlder]);
 
   if (items.length === 0 && pending.length === 0 && !showStream) {
     return (
@@ -81,6 +150,27 @@ export function AgentChat({
 
   return (
     <div className="flex flex-col gap-4 p-4">
+      <div className="flex min-h-6 items-center justify-center text-[11px] text-muted-foreground">
+        {loadingOlder ? (
+          <span className="flex items-center gap-1.5">
+            <Loader2 className="size-3 animate-spin" />
+            加载更早的消息…
+          </span>
+        ) : olderError ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 gap-1 px-1.5 text-[11px] font-normal"
+            onClick={requestOlder}
+          >
+            <RotateCcw className="size-3" />
+            加载失败，点击重试
+          </Button>
+        ) : hasOlder ? null : (
+          <span>没有更早的消息了</span>
+        )}
+      </div>
       {items.map((message) => {
         const recalled = Boolean(message.recalled_at);
         return (

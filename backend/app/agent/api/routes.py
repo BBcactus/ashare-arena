@@ -25,6 +25,8 @@ from app.agent.application.acp_sessions import (
 from app.agent.application.activity import GetActivity
 from app.agent.application.attachments import AttachmentStore, chat_scope
 from app.agent.application.chat import (
+    CHAT_MESSAGES_DEFAULT_LIMIT,
+    CHAT_MESSAGES_MAX_LIMIT,
     AppendAgentReply,
     GetActiveTurn,
     ListMessages,
@@ -667,14 +669,21 @@ async def get_activity(
 async def list_chat_messages(
     identity: AgentIdentityDep,
     after_id: Annotated[int | None, Query(ge=1)] = None,
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    before_id: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=CHAT_MESSAGES_MAX_LIMIT)] = CHAT_MESSAGES_DEFAULT_LIMIT,
 ):
-    """对话消息（升序）：`after_id` 做增量拉取，前端首屏不带 after_id。"""
+    """对话消息（升序）：无游标=最新一页；`after_id` 增量；`before_id` 向上翻历史。
+
+    信封 `{items, count, has_more}`，`has_more` 指该方向还有更早的（对齐 rooms 消息）。
+    """
     async with session_scope() as session:
-        items = await ListMessages(SqlAgentRepository(session)).execute(
-            agent_id=identity.agent.id, after_id=after_id, limit=limit
+        fact = await ListMessages(SqlAgentRepository(session)).execute(
+            agent_id=identity.agent.id,
+            after_id=after_id,
+            before_id=before_id,
+            limit=limit,
         )
-    return ok(fact={"items": items, "count": len(items)}, evidence="chat_message 表（append-only）")
+    return ok(fact=fact, evidence="chat_message 表（append-only）")
 
 
 @router.get("/chat/active-turn")

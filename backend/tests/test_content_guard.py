@@ -15,8 +15,10 @@ import pytest
 from app.agent.application.chat import AppendAgentReply, SendDirective
 from app.agent.application.content_guard import (
     ContentHasControlChars,
+    cli_event_summary,
     ensure_plain_text,
     first_invisible_char,
+    fold_cli_event_text,
     strip_invisible_chars,
 )
 from app.agent.application.rooms import AppendRoomAgentReply, SendRoomMessage
@@ -62,6 +64,72 @@ def test_strip_removes_controls_and_keeps_allowed_whitespace() -> None:
     cleaned, removed = strip_invisible_chars("配置\x1b成功\x07\n\t下一行\u200b")
     assert cleaned == "配置成功\n\t下一行"
     assert removed == 3
+
+
+# ---------------------------------------------------------------- CLI 原始事件（item 223）
+
+
+HOOK_EVENT = (
+    '{"type":"system","subtype":"hook_started","hook_id":"df8a58c1-0e0e-4d1e-9a54-2bd4a1d0a1f7",'
+    '"hook_name":"SessionStart:resume","hook_event":"SessionStart","uuid":"13918fec-4bb6-4c01-b5d3-4a2d0a5f2a11"}'
+)
+#: 老 listener 按 4000 字截断后落库的真实形状：JSON 不完整，末尾停在 mcp 工具名中间
+TRUNCATED_HOOK_EVENT = (
+    '{"type":"system","subtype":"hook_started","hook_id":"df8a58c1-0e0e-4d1e-9a54-2bd4a1d0a1f7",'
+    '"hook_name":"SessionStart:resume","hook_event":"SessionStart","uuid":"13918fec-4bb6-4c01-b5d3-4a2d0a5f2a11",'
+    '"session_id":"9e0d1c58-2d3b-4a1c-8e3f-5c7a1b2d3e4f","cwd":"D:/projects/ashare-arena",'
+    '"tool_name":"mcp__ashare-arena__playbook_update","mcp_'
+)
+
+
+def test_cli_hook_event_is_folded_to_one_line() -> None:
+    assert cli_event_summary(HOOK_EVENT) == "系统钩子 SessionStart:resume（原始事件已省略）"
+    text, folded = fold_cli_event_text(f"  {HOOK_EVENT}\n")
+    assert folded is True
+    assert "{" not in text and "hook_id" not in text
+
+
+def test_truncated_cli_event_is_still_recognized() -> None:
+    assert len(TRUNCATED_HOOK_EVENT) >= 200
+    summary = cli_event_summary(TRUNCATED_HOOK_EVENT)
+    assert summary is not None
+    assert "系统钩子 SessionStart:resume" in summary
+    assert "截断" in summary
+
+
+def test_jsonl_of_cli_events_is_folded_as_a_batch() -> None:
+    text = f"{HOOK_EVENT}\n{HOOK_EVENT}"
+    assert cli_event_summary(text) == "CLI 原始事件 2 条（正文已省略）"
+
+
+def test_system_event_without_hook_name_uses_subtype_label() -> None:
+    assert (
+        cli_event_summary('{"type":"system","subtype":"init","session_id":"s-1"}')
+        == "系统事件 system:init（原始事件已省略）"
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # 正常回复：散文里贴 JSON 不能被折叠
+        '行情快照：\n```json\n{"type":"system","subtype":"init"}\n```\n如上。',
+        # 业务 JSON：有 type 也有 subtype，但不是 CLI 事件
+        '{"type":"order","subtype":"filled","symbol":"600000","qty":100}',
+        # 没有 CLI 特征字段
+        '{"symbol":"600000","price":10.5}',
+        # JSON 数组
+        '[{"type":"system","subtype":"init"}]',
+        # 太短的截断（多半是用户手打的半截 JSON，不该当成事件行）
+        '{"type":"system","subtype":"hook_st',
+        # 多行里混了散文：不是纯 JSONL，也不是单行截断
+        '{"type":"system","subtype":"init"}\n这里是我要说的话',
+        "普通回复，什么都不含。",
+    ],
+)
+def test_normal_content_is_not_folded(text: str) -> None:
+    assert cli_event_summary(text) is None
+    assert fold_cli_event_text(text) == (text, False)
 
 
 # ---------------------------------------------------------------- 写入口
@@ -166,6 +234,21 @@ class RecordingChatRepo:
     async def ensure_chat_message(self, *, agent_id, role, content, batch_id, meta):
         self.contents.append(content)
         return SimpleNamespace(id=99, content=content, created_at=NOW), True
+
+
+@pytest.mark.asyncio
+async def test_turn_materialization_folds_cli_event_json(caplog) -> None:
+    """适配器把原始事件当正文时，落库前换成人话，用户气泡里不再出现一屏 JSON。"""
+    repo = RecordingChatRepo()
+    use = AppendTurnEvents(FakeConversations(), repo)
+    fact = await use.execute(
+        agent_id=7,
+        batch_id="turn-c10",
+        events=[(ConversationEventKind.DONE, {"text": TRUNCATED_HOOK_EVENT}, "evt-1")],
+    )
+    assert repo.contents == ["系统钩子 SessionStart:resume（原始事件已截断，正文不再展开）"]
+    assert fact["message"]["content"] == repo.contents[0]
+    assert any("CLI 原始事件" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio
