@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：alembic 漂移第 2 片——模型声明对齐 + 一条列类型迁移（item 230 / 2a + 2b，2026-11-25）
+
+- 背景：开发库 `alembic check` 报 11 项漂移，分三片消。本片吃掉 10 项（6 项纯声明 + 4 项列类型），第 3 片（`margin_north_daily_bak_20261124` 备份表）不在范围。判据：库里的是**迁移建的且有用** → 模型补声明对齐；声明侧本来就是目标类型的 → 写一条迁移把库追上来。
+- 2a（只改模型，零 DB 变更）：`agent_playbook_link` 补 `ix_agent_playbook_link_playbook`、`capital_account` 补部分索引 `ix_capital_account_personal_active`（`WHERE archived_at IS NULL AND source = 'personal'`）、`event` 补 `ix_event_trace_id`、`run_record` 补 `ix_run_record_room_started`；`run_prompt.uq_run_prompt_turn` 由 `UniqueConstraint` 改成 `Index(..., unique=True)`（库里是唯一索引，应用层一直用 `index_elements` 冲突目标，两种形态都能命中）；`run_record.token_live` 补列注释，文字**与库里 `col_description` 逐字一致**（30 字，hex 比对过）。
+- 2b（一条迁移 `20261236_driftalign01`，挂 `20261235_sysprompt01` 之后）：`playbook.user_id` / `role.user_id` → `BigInteger`；`sector_flow_recon.max_rel_diff` / `median_rel_diff` → `Numeric(7,4)`（收窄）。存量实测安全：playbook 32 行（非空 23、max=101）、role 24 行（全 NULL）、recon 6 行（max abs=0.7378、有效小数超过 4 位的行 = 0）。PG 上 `int4→int8` 与 `numeric(18,10)→(7,4)` 都是**重写整表 + ACCESS EXCLUSIVE 锁**，表都 ≤32 行、毫秒级，但语义上是短时排他锁——避开盘中写入高峰跑。`downgrade()` 改回 int4 / numeric(18,10)。
+- 效果：合并并在开发库跑完 `alembic upgrade head` 后，`alembic check` 只剩 `margin_north_daily_bak_20261124` 一项。注意：本片未改开发库版本号，**合并后不先 upgrade 的话 `alembic check` 会直接报 `Target database is not up to date`**（它是「库不在 head 就拒答」，不再列出漂移清单）。
+- 验证（原始输出，本 worktree）：
+  - 声明对齐：把新迁移文件临时移开后 `alembic check` → 只剩 `Detected removed table 'margin_north_daily_bak_20261124'` + 4 条 `Detected type change`（4 个索引 / `uq_run_prompt_turn` 形态 / `token_live` 注释三类漂移全部消失，含部分索引 WHERE 文本归一化）。
+  - 一次性 schema 往返（临时脚本，`CREATE SCHEMA item230_tmp` → `alembic upgrade head` → `alembic check` → `downgrade -1` → `upgrade head` → `DROP SCHEMA ... CASCADE`）：临时 schema 建出 90 张表、`alembic check` → `No new upgrade operations detected.`、downgrade 后四列回到 `integer` / `numeric(18,10)`、再 upgrade 回到 `bigint` / `numeric(7,4)`、`current` → `20261236_driftalign01 (head)`；前后对 `public` 的断言 `[assert] public 未被改动： PASS`（`alembic_version` 仍 `20261235_sysprompt01`、91 张表、四列类型不变）。
+  - 门禁：`pytest -q` → `1 failed, 3008 passed, 120 skipped, 16 warnings, 2 errors in 301.43s`（3 条红全是 `tests/test_token_budget_admin_db.py` 的 `asyncpg.exceptions.InvalidPasswordError: password authentication failed for user "postgres"`，连接阶段失败，本 worktree 无该库的口令，与本片无关）；`ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`alembic heads` → `20261236_driftalign01 (head)` 单头。
+  - 新增/改测试：`tests/test_migrations.py` 的 `test_single_head` 换成新头，并加 `test_drift_align_sits_on_sysprompt`（链尾挂载断言），`pytest tests/test_migrations.py -q` → `15 passed in 0.78s`。
+- **踩坑（写下来免得下次再犯）**：一次性 schema 隔离时 `search_path` **只能放临时 schema，不能带 `public`**。第一版写成 `item230_tmp,public`：alembic 从 `public.alembic_version` 读到当前版本（`item230_tmp` 里没有版本表）→ 只跑链尾一条迁移、根本没建表；未限定名的 `ALTER TABLE playbook` 沿 `search_path` 回落到 `public.playbook`，于是 4 个 `ALTER` 与版本号都打到了公共库上（已当场 `alembic downgrade -1` 精确回退并复核：四列类型/可空性/默认值、91 张表、`alembic_version` 全部回到原状）。只放 `item230_tmp` 时 alembic 从 base 全量建表，且任何漏改的全限定名会直接报错而不是静默改公共库。附带一坑：外部连接跑 alembic 时它不替调用方 `commit`，量测要另开连接前先 `commit`（否则只见 0 张表）。
+- 未做：第 3 片（备份表 `margin_north_daily_bak_20261124` 的 `env.py` 豁免）；真实开发库的 `alembic upgrade head` 由 owner 合并后执行（本片只开 PR、不合并、不写共享库）。
+
 ### ✅ 已落地：inline 轮不再把 system 段指纹写进会话记录（item 227 追加片，2026-11-25）
 
 - 现象（合并 #52 后 codex 真机抓到）：`daemon.py` 的 ACP 会话落库**无条件**写 `static_hash`。agent 4 的 19:53 轮因旧能力探测误判走了 `session/new` 不带 `systemPrompt`（通道 `inline`，静态段拼在用户消息里），落库却记下 `sh=33b7de428632`；20:06 轮（#52 已修探测）拿 `sh` 一比相同 → `session/load` 复用 → 通道 `reused`、`system_chars=0`，而复用路径**刻意不带 `systemPrompt`**（前提是上一轮 `session/new` 注入过）——这一轮 agent 既没拿到 system 段、用户消息里也没有，整轮丢角色契约；会话记录还声称「提示词就位」，审计说假话。

@@ -109,7 +109,7 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261235_sysprompt01"], heads
+    assert heads == ["20261236_driftalign01"], heads
 
 
 def test_channel_skill_version_sits_on_agent_task() -> None:
@@ -168,3 +168,9 @@ def test_agent_playbook_link_sits_on_role_preset_subs() -> None:
 def test_room_digest_window_sits_on_room_reply_mode() -> None:
     revisions, _ = _chain()
     assert revisions["20261229_room_digest_window"] == "20261228_room_reply_mode"
+
+
+def test_drift_align_sits_on_sysprompt() -> None:
+    """item 230：两列 user_id 升 BigInteger + 两块比例收窄到 Numeric(7,4)，挂在链尾（只改类型）。"""
+    revisions, _ = _chain()
+    assert revisions["20261236_driftalign01"] == "20261235_sysprompt01"

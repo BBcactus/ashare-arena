@@ -31,6 +31,8 @@ class Event(Base):
         Index("ix_event_severity_created_at", "severity", "created_at"),
         # 事件重放/补账：按时间窗扫描全类型
         Index("ix_event_created_at", "created_at"),
+        # 按 trace_id 追一条业务链路（迁移 `20261203_audit_client` 建）
+        Index("ix_event_trace_id", "trace_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -105,6 +107,8 @@ class RunRecord(Base):
             "last_heartbeat_at",
             postgresql_where=text("state = 'running'"),
         ),
+        # 群聊房间按时间回查运行账（迁移 `20261226_run_token_usage` 建）
+        Index("ix_run_record_room_started", "room_id", "started_at"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -132,7 +136,12 @@ class RunRecord(Base):
     token_billed: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
     #: 心跳上报的本轮**进行中**累计 token（item 111 / S3）：run 还没收尾时后台据此看进度。
     #: 收尾后以 `token_*` 为准——它不是账目列，不参与预算汇总。
-    token_live: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    token_live: Mapped[int] = mapped_column(
+        ID,
+        nullable=False,
+        server_default=text("0"),
+        comment="心跳上报的本轮进行中累计 token（进度展示，不参与预算）",
+    )
     #: 口径来源（claude-result / codex-turn / unmeasured…），对账时先看它
     usage_source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     #: 群聊轮次的房间号（单 room 日限额的汇总键）；私聊与自主轮次为 NULL

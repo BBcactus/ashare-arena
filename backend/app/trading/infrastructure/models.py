@@ -43,6 +43,12 @@ class CapitalAccount(Base):
         Index("ix_capital_account_contest", "contest_id"),
         Index("ix_capital_account_principal", "principal_id"),
         Index("ix_capital_account_principal_archived", "principal_id", "archived_at"),
+        # 数活跃个人账户用（最多 5 个的判断），迁移 `20261201_capital_pool` 建的部分索引。
+        Index(
+            "ix_capital_account_personal_active",
+            "principal_id",
+            postgresql_where=text("archived_at IS NULL AND source = 'personal'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)

@@ -95,6 +95,10 @@ class AgentPlaybookLink(Base):
     """
 
     __tablename__ = "agent_playbook_link"
+    __table_args__ = (
+        # 迁移 `20261215_agent_playbook_link` 建的：按打法反查关联的 agent。
+        Index("ix_agent_playbook_link_playbook", "playbook_id"),
+    )
 
     agent_id: Mapped[int] = mapped_column(
         ID, ForeignKey("agent.id", ondelete="CASCADE"), primary_key=True
