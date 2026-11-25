@@ -153,7 +153,7 @@ export function AppLayout() {
             <Menu />
           </Button>
           <span className="hidden shrink-0 text-sm font-semibold sm:inline">缅A竞技台</span>
-          <GlobalSearch className="min-w-0 w-auto flex-1" />
+          <GlobalSearch />
           <NotificationBell />
           <UserMenu collapsed />
           <MarketClock />

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bot, Loader2, Plus, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { useAddWatch } from "@/lib/agent-queries";
+import { useMarketSearch } from "@/lib/queries";
 import type {
   WatchCondition,
   WatchConditionMetric,
@@ -68,11 +69,27 @@ export function AddWatchForm({
   disabled = false,
 }: AddWatchFormProps) {
   const [code, setCode] = useState("");
+  const [searchText, setSearchText] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
   const [note, setNote] = useState("");
   const [expiry, setExpiry] = useState(defaultExpiry);
   const [once, setOnce] = useState(false);
   const [drafts, setDrafts] = useState<ConditionDraft[]>([]);
   const add = useAddWatch();
+  const searchRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearchText(code.trim()), 220);
+    return () => window.clearTimeout(timer);
+  }, [code]);
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      if (!searchRef.current?.contains(event.target as Node)) setSearchOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, []);
+  const search = useMarketSearch(searchText, 8);
+  const stockMatches = search.data?.fact?.stocks ?? [];
 
   const target = agents.find((agent) => agent.agent_id === agentId);
   // 填了一半的条件不算数也不默默丢掉：阈值不合法就不让提交
@@ -122,19 +139,48 @@ export function AddWatchForm({
   return (
     <div className="space-y-2">
       <div className="flex flex-col gap-2 sm:flex-row">
-        <Input
-          value={code}
-          maxLength={16}
-          placeholder="代码 / 拼音，如 600000、pfyh"
-          className="sm:max-w-[220px]"
-          disabled={disabled}
-          onChange={(event) => setCode(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-              submit();
-            }
-          }}
-        />
+        <div ref={searchRef} className="relative sm:max-w-[260px] sm:flex-1">
+          <Input
+            value={code}
+            maxLength={16}
+            placeholder="搜索股票代码、名称或拼音"
+            disabled={disabled}
+            onFocus={() => setSearchOpen(true)}
+            onChange={(event) => {
+              setCode(event.target.value);
+              setSearchOpen(true);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") setSearchOpen(false);
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                if (stockMatches.length && searchOpen) {
+                  setCode(stockMatches[0].code);
+                  setSearchOpen(false);
+                } else submit();
+              }
+            }}
+          />
+          {searchOpen && searchText && stockMatches.length > 0 ? (
+            <div className="absolute left-0 top-full z-30 mt-1 max-h-64 w-full overflow-y-auto rounded-md border bg-popover p-1 shadow-md">
+              {stockMatches.map((stock) => (
+                <Button
+                  key={stock.code}
+                  type="button"
+                  variant="ghost"
+                  className="h-8 w-full justify-start gap-2 px-2 text-left text-xs"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    setCode(stock.code);
+                    setSearchOpen(false);
+                  }}
+                >
+                  <span className="min-w-0 flex-1 truncate">{stock.name}</span>
+                  <span className="font-mono text-muted-foreground">{stock.code}</span>
+                </Button>
+              ))}
+            </div>
+          ) : null}
+        </div>
         <Input
           value={note}
           maxLength={200}
