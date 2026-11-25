@@ -32,7 +32,7 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 | 5 | 入队 | `publish.py:186` → `SqlEventStore.enqueue_wake` | `wake_queue.status=queued`，`run_after=now + coalesce_ms/1000` |
 | 6 | 领取 | `backend/app/shared/events/api/routes.py:274` `POST /wakes/claim` → `ClaimWakes`（`wake.py:68`） | `claim_wakes` 先置 `claimed`，`ClaimWakes` 再置 `running` 并 `open_run`（`run_record.state=running`） |
 | 7 | listener 起 CLI | `backend/app/agent/listener/daemon.py:301` `_drain`；`runner.py:268` `run_cli_streaming` | 单实例、串行；SSE 只是通知，**不认领**（`PeekWakes`） |
-| 8 | prompt 拼装 | `backend/app/agent/listener/prompt.py:187` `build_prompt` | 详见 §4 |
+| 8 | prompt 拼装 | `backend/app/agent/listener/prompt.py:321` `build_prompt` | 详见 §4 |
 | 9 | CLI 干活 | `backend/app/agent/api/mcp_server.py` | 统一返回 `{fact, gap, evidence, as_of}` |
 | 10 | 收尾 | `routes.py:356` `POST /agent/wake/done` → `CompleteWake`（`wake.py:103`） | `outcome=acted\|noop\|blocked\|partial`；`run_record.state=ok` + `wake_queue.status=done` |
 | 11 | 失败 / 超时 | `wake.py:152` `FailWake`、`wake.py:172` `ReapTimeouts`、`wake.py:226` `ReapStaleClaims` | 退避 5s/30s/120s，4 次后 `dead`；心跳 90s 无更新 / **该任务类型的分档上限**收尸（§1.5） |
@@ -74,7 +74,7 @@ flowchart TD
   L --> R["wake_queue: claimed → running<br/>open_run: run_record state=running<br/>session_id=wake:<id>"]
   R --> D["⑦ listener daemon._drain<br/>daemon.py:301"]
   D --> CMD["runner.run_cli_streaming<br/>runner.py:268<br/>注入 prompt + ARENA_* 环境"]
-  CMD --> T["⑧ prompt 拼装<br/>prompt.py:187 build_prompt"]
+  CMD --> T["⑧ prompt 拼装<br/>prompt.py:321 build_prompt"]
   T --> CLI["⑨ CLI 干活"]
   CLI --> MCP["MCP 工具<br/>mcp_server.py<br/>返回 fact/gap/evidence/as_of"]
   MCP --> HB["旁路：POST /listener/heartbeat<br/>刷新 run_record.last_heartbeat_at"]
@@ -319,10 +319,11 @@ flowchart LR
 ## 4. Prompt 拼接
 
 > 记忆的分层、存在哪、换机器 / 换 agent 会丢什么，见 [agent-memory](agent-memory.md)。
+> prompt 怎么变成可查询的平台数据（分段上报、后台按轮查看、两轮 diff），见 [prompt-management](prompt-management.md)。
 
 ### 4.1 实际结构
 
-`build_prompt`（`backend/app/agent/listener/prompt.py:187`）拼的是**四段固定内容 + 两段可选 + 收尾**，
+`build_prompt`（`backend/app/agent/listener/prompt.py:321`）拼的是**四段固定内容 + 两段可选 + 收尾**，
 顺序不变：
 
 | 段 | 标题 | 数据来源 | 拿不到时 | 截断 |
@@ -340,8 +341,14 @@ flowchart LR
 1. 任务/旧文档里说的「六段、授权块独立」与代码不符。**授权块（held/full）嵌在第二段里**，
    不是独立标题；「四、上次你留了什么」**不调** `plan_list` / `agenda_list`，只读 desk + 最近 3 条笔记。
    计划和议程要 agent 自己用 MCP 工具去查。
-2. 续用会话（`--resume`）走的是 `build_resume_prompt`（`prompt.py:156`）：只给「这一轮新发生了什么 +
+2. 续用会话（`--resume`）走的是 `build_resume_prompt`（`prompt.py:283`）：只给「这一轮新发生了什么 +
    当次授权 + owner 指令 + 收尾」，身份/desk/笔记由 CLI 会话自己带回来，避免每轮重灌约 3.6KB。
+
+**第 9 段：交接摘要（只在轮换轮出现）**。命中会话轮换（`rotate_verdict`，item 203）时，listener 会把
+`## 交接摘要（上一会话已轮换，你是接手的新会话）` 追加到**全量 prompt 末尾**——它由 `daemon.py` 在
+`build_prompt` 之外拼（`backend/app/agent/listener/daemon.py:1125`，内容来自 `GET /chat/messages` 的最近 N 条），
+所以不在上表、也不在 `prompt.py` 里。看到这一段说明「上一会话已归档，这是新会话接手」，不是 prompt 拼错了。
+细节见 [agent-listener](agent-listener.md) 的轮换节。
 
 ### 4.2 一个完整样例（数据全部虚构）
 
