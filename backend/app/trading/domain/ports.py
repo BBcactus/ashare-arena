@@ -21,6 +21,7 @@ from app.trading.domain.capital import (
     UserCapitalPool,
 )
 from app.trading.domain.equity_daily import EquityDaily
+from app.trading.domain.fill_probability import FillFeatures
 from app.trading.domain.kill_switch import KillSwitch
 from app.trading.domain.mandate import AgentProfile
 from app.trading.domain.models import (
@@ -178,6 +179,19 @@ class TradingRepository(Protocol):
     ) -> list[Order]: ...
 
     async def list_open_orders(self, limit: int = 50) -> list[Order]: ...
+
+    async def list_open_order_codes(self) -> list[str]:
+        """有在途委托的代码（去重）。行情快照范围要包含它们，否则贴板后采不到封单量。"""
+
+    async def load_fill_features(
+        self, code: str, *, trade_date: date, now: datetime
+    ) -> FillFeatures:
+        """贴板成交概率的特征（封单强度/封板时长/开板次数/当日封单分位/距收盘）。
+
+        数据来自 marketdata 的 `seal_snapshot`（次选 `zt_pool`）与自己的
+        `quote_book` 封单量历史，只读投影、不 import 对方 ORM。取不到就是 `None`，
+        调用方据此退化成确定性队列（不给假概率）。
+        """
 
     # 成交 / 流水
     async def add_trade(self, trade: Trade) -> Trade: ...

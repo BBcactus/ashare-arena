@@ -109,7 +109,7 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261231_acpreuse01"], heads
+    assert heads == ["20261232_limitqueue01"], heads
 
 
 def test_channel_skill_version_sits_on_agent_task() -> None:
@@ -122,6 +122,12 @@ def test_acp_reuse_sits_on_skill_version() -> None:
     """item 202：agent_conversation 加 acp_reuse_enabled，挂在链尾（只加列）。"""
     revisions, _ = _chain()
     assert revisions["20261231_acpreuse01"] == "20261230_skillver01"
+
+
+def test_limit_queue_sits_on_acp_reuse() -> None:
+    """item 209：oms_order 加贴板排队四列，挂在 acp 会话复用之后（只加列）。"""
+    revisions, _ = _chain()
+    assert revisions["20261232_limitqueue01"] == "20261231_acpreuse01"
 
 
 def test_playbook_owner_sits_on_role_owner() -> None:

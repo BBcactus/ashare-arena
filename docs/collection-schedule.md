@@ -141,7 +141,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 项 | 取值 | 理由 |
 |---|---|---|
 | 运行时段 | 连续竞价（09:30–11:30 / 13:00–14:57）且交易日 | 与 `PulseEngine` / `watch-evaluator` 同口径，用 `shared.kernel.time.is_continuous_trading` + 交易日历；interval 任务本身不判交易日，由用例判 |
-| 标的范围 | 持仓 ∪ agent 观察池 ∪ `SNAPSHOT_SYMBOLS` 手工配置 ∪ 当日强势股池，去重后按「持仓 → 观察 → 配置 → 强势股」优先排序 | 全市场 5000+ 只每 30 秒落库 ≈ 240 万 tick/天、60 万 book/天；只采「有敞口或有判断」的标的，数据才有消费方 |
+| 标的范围 | 持仓 ∪ **有在途委托（`submitted`/`partial`）** ∪ agent 观察池 ∪ `SNAPSHOT_SYMBOLS` 手工配置 ∪ 当日强势股池，去重后按「持仓 → 在途委托 → 观察 → 配置 → 强势股」优先排序 | 全市场 5000+ 只每 30 秒落库 ≈ 240 万 tick/天、60 万 book/天；只采「有敞口或有判断」的标的，数据才有消费方。在途委托单列一档是因为贴板排队要靠封单量变化推进（`docs/trading-engine.md` §5.1）——挂了不在池子里的板，不采就永远排不到 |
 | tick 上限 | `SNAPSHOT_MAX_SYMBOLS=200` | 200 × 30s × 4h ≈ 9.6 万行/天，与 `quote_tick` 的「高频事实流」定位相符 |
 | 五档上限 | `SNAPSHOT_BOOK_MAX_SYMBOLS=50`，取排序后的前 50 只 | 腾讯批量接口一轮 ~50 只；book 一行 20 列，必须比 tick 更省 |
 | 五档数据源 | 腾讯 `qt.gtimg.cn` 批量响应（`TencentAdapter.get_depths`） | 东财不返回五档；五档与现价共用同一份响应，不多打上游 |
@@ -197,7 +197,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 | 进程 | 周期 | 单实例锁 | 租约心跳 | 职责 |
 |---|---|---|---|---|
-| collector | 30 秒（默认，可配） | 无（单进程 interval 任务 `quote-snapshot`） | — | 采「持仓/观察池/配置/强势股」并集：≤200 只 tick + ≤50 只五档，落 `quote_tick` / `quote_book` |
+| collector | 30 秒（默认，可配） | 无（单进程 interval 任务 `quote-snapshot`） | — | 采「持仓/在途委托/观察池/配置/强势股」并集：≤200 只 tick + ≤50 只五档，落 `quote_tick` / `quote_book` |
 | news | 20 分钟（默认，可配） | 无（同一调度器 interval 任务 `news-collect`） | — | 同花顺 7×24 快讯，24×7 全天采，去重落 `news` |
 | auction | 每交易日 09:25:05 | 无（同一调度器 daily 任务 `auction-snapshot`） | — | 东财全市场竞价快照，09:25–09:31 窗口内跑一次，落 `auction_daily` |
 | matcher | 3 秒 | 无（扫 `oms_order` 表） | — | 撮合委托队列 |

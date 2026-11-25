@@ -220,6 +220,12 @@ class Order:
     cancelled_at: datetime | None = None
     expired_at: datetime | None = None  # 收盘废单时间（日终作业写入）
     agent_id: int | None = None      # 哪个 agent 下的单（归因；脚本路径为 None）
+    # 贴板排队状态（item 209）：涨停/跌停贴板时按队列推进，而不是一律不成交。
+    # `queue_ahead is None` = 不在队列；四个字段同事务随成交/推进落库。
+    queue_ahead: int | None = None       # 本单前面还有多少股（含让位后的剩余）
+    queued_at: datetime | None = None    # 首次入队时刻
+    queue_ref_volume: int | None = None  # 上一轮的累计成交量基准（差分出区间成交）
+    queue_ref_seal: int | None = None    # 上一轮的封单量基准（差分出撤单让位）
 
     @property
     def remaining_qty(self) -> int:
@@ -276,6 +282,8 @@ class Order:
             "filled_at": self.filled_at,
             "cancelled_at": self.cancelled_at,
             "expired_at": self.expired_at,
+            "queue_ahead": self.queue_ahead,
+            "queued_at": self.queued_at,
         }
 
 
@@ -368,6 +376,9 @@ class QuoteView:
     as_of: datetime
     ingested_at: datetime
     trade_date: date
+    # 当日累计成交量（股）：贴板排队用「本轮累计量 − 上轮累计量」推算区间成交。
+    # 数据源没给就是 None（不当 0——那会让队列原地不动还看不出原因）。
+    volume: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,6 +433,9 @@ class MatchSummary:
     filled_trades: int = 0
     skipped: dict[str, int] = field(default_factory=dict)
     gaps: list[str] = field(default_factory=list)
+    # 贴板排队的逐单进度（queue_ahead / 本轮推进量 / 区间成交量），便于 agent 与
+    # 后台看出「在队里，前面还有 N 股」。不进 skipped（那是 gap 计数）。
+    queue_progress: list[dict] = field(default_factory=list)
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1

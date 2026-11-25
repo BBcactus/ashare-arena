@@ -8,7 +8,11 @@
 - **单笔成交费按委托累计成交额计**：佣金最低 5 元是「每笔委托」而不是「每档成交」，
   分档成交时 `fee(本次) = fee(累计成交额) − fee(之前累计成交额)`，否则拆成 5 档会被
   收 5 次最低佣金，和冻结的预估费用对不上；
-- **资金/可卖数量是硬约束**：买不到就不成交，形成 `risk.cash` gap，绝不透支。
+- **资金/可卖数量是硬约束**：买不到就不成交，形成 `risk.cash` gap，绝不透支；
+- **贴板排队**（item 209）：涨停/跌停贴板时真实市场是排队，五档快照只能看到封单量，
+  看不到队列位置。`plan_order_fills` 按「区间成交量消耗队列 + 撤单让位」推进队列，
+  排到队首且区间还有余量才成交（价格固定为涨停/跌停价）。口径见本文件
+  `plan_seal_queue` 的注释（唯一事实源）与 `docs/trading-engine.md` §5。
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ from app.shared.kernel.trading_rules import (
     calc_fee,
     round_price,
 )
+from app.trading.domain.fill_probability import bernoulli_uniform
 from app.trading.domain.models import BookView, money
 
 
@@ -285,4 +290,386 @@ def plan_fills(
         benchmark=benchmark,
         avg_price=avg_price,
         slippage=slippage,
+    )
+
+
+# --------------------------------------------------------------------------- 贴板排队
+
+
+@dataclass(frozen=True, slots=True)
+class QueueState:
+    """贴板排队状态（持久化在 `oms_order` 上，跨撮合轮次延续）。
+
+    `queue_ahead is None` 表示**不在队列**（未贴板 / 已开板 / 关闸）。
+    `ref_volume` / `ref_seal` 是上一轮的累计成交量与封单量基准：本轮用两者与当前值
+    的差分推算「区间成交多少股」「撤掉多少封单」，队列据此推进。
+    """
+
+    queue_ahead: int | None = None
+    ref_volume: int | None = None
+    ref_seal: int | None = None
+    queued_at: datetime | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.queue_ahead is not None
+
+
+@dataclass(frozen=True, slots=True)
+class QueueMatchPlan:
+    """一次撮合尝试的结果：成交计划 + 本轮结束后的队列状态 + 推进量（可观测）。"""
+
+    plan: MatchPlan = MatchPlan()
+    state: QueueState = QueueState()
+    sealed: bool = False          # 本轮盘口是否贴板
+    queued: bool = False          # 是否走了排队路径（含本轮刚入队）
+    progressed: int = 0           # 本轮队列前进股数（撤单让位 + 成交消耗）
+    volume_delta: int | None = None  # 本轮区间成交股数（拿不到为 None）
+    seal_now: int | None = None   # 本轮封单量（拿不到为 None）
+    fill_probability: float | None = None  # 本轮队首放行概率（未启用/缺特征为 None）
+    fill_draw: float | None = None         # 本轮抽到的均匀数（未抽样为 None）
+    fill_gated: bool = False      # 队首可成交但被概率挡下（进度已到、本轮没放行）
+
+
+def is_sealed(
+    book: BookView,
+    *,
+    side: Side,
+    limit_up: Decimal | None,
+    limit_down: Decimal | None,
+) -> bool:
+    """盘口是否贴板（买侧全在涨停价、卖侧全在跌停价）。
+
+    五档快照在贴板时有两种形态，都算贴板：
+    - 一字板：ask 全空、bid1 == 涨停价（卖方无挂单，买方封死在涨停）；
+    - 有零星卖单：asks 非空且全部 == 涨停价。
+    只要存在一档 ask < 涨停价，就是开板——回到普通五档吃单，队列必须清零。
+    """
+    if side is Side.BUY:
+        if limit_up is None:
+            return False
+        if any(level.price < limit_up for level in book.asks):
+            return False
+        return bool(book.asks) or book.bid1 == limit_up
+    if limit_down is None:
+        return False
+    if any(level.price > limit_down for level in book.bids):
+        return False
+    return bool(book.bids) or book.ask1 == limit_down
+
+
+def seal_volume(
+    book: BookView,
+    *,
+    side: Side,
+    limit_up: Decimal | None,
+    limit_down: Decimal | None,
+) -> int | None:
+    """贴板一侧的封单量（股）；拿不到返回 `None`（**不当 0**）。
+
+    买侧封单 = 涨停价那一档的 bid 量（一字板时 ask 全空，只能从 bid1 读）；
+    卖侧封单 = 跌停价那一档的 ask 量。档位价格对不上就说明没有封单可读，
+    这时候不入队——宁可不成交，也不拿假封单量算假排队。
+    """
+    if side is Side.BUY:
+        if limit_up is None or not book.bids or book.bids[0].price != limit_up:
+            return None
+        return book.bids[0].qty
+    if limit_down is None or not book.asks or book.asks[0].price != limit_down:
+        return None
+    return book.asks[0].qty
+
+
+def reaches_limit(
+    side: Side,
+    limit_price: Decimal,
+    *,
+    limit_up: Decimal | None,
+    limit_down: Decimal | None,
+) -> bool:
+    """委托限价是否达到贴板价——只有挂在板价上的单才进得了这条队列。
+
+    买单价 ≥ 涨停价（合法委托下即等于），卖单价 ≤ 跌停价（即等于）。
+    限价没到板价的单即使在队列位置上也吃不到板价成交，走普通五档逻辑。
+    """
+    if side is Side.BUY:
+        return limit_up is not None and limit_price >= limit_up
+    return limit_down is not None and limit_price <= limit_down
+
+
+def plan_seal_queue(
+    *,
+    side: Side,
+    limit_price: Decimal,
+    remaining_qty: int,
+    book: BookView,
+    limit_up: Decimal | None,
+    limit_down: Decimal | None,
+    state: QueueState,
+    let_ratio: float = 0.0,
+    volume_now: int | None = None,
+    prior_amount: Decimal = Decimal(0),
+    cash_for_order: Decimal | None = None,
+    qty_for_order: int | None = None,
+    fill_probability: float | None = None,
+    order_key: str | None = None,
+    now: datetime | None = None,
+) -> QueueMatchPlan:
+    """贴板排队推进（**队列口径的唯一事实源**，改动必须同步 `docs/trading-engine.md`）。
+
+    规则（按顺序）：
+
+    1. **入队**：第一次贴板时 `queue_ahead = 当前封单量`——我们排在所有封单后面。
+       入队这一轮不推进（以此刻累计成交量为基准），只落状态。
+       封单量读不到 → 返回 `book.limit_up` / `book.limit_down`，不入队、不成交。
+    2. **区间成交**：`V = 累计成交量_now − 累计成交量_prev`。累计量拿不到（`None`）
+       或数据源重置（变小）→ 本轮整段保守跳过，只重设基准，**不猜 0**。
+    3. **撤单让位**：`yield_qty = max(0, 封单量_prev − 封单量_now) × let_ratio`。
+       封单减少一部分是撤单（让出队列位置），一部分是成交（下面用 V 消耗）；
+       五档看不到逐笔，只能按比例拆。`let_ratio=0`（默认）只认成交消耗，最保守；
+       调大等于假设更多封单减少来自撤单。注意：封单减少本身也含成交造成的消耗，
+       因此 `let_ratio>0` 可能把同一批成交算两次，属已知近似（宁可排得略快）。
+    4. **先让位再消耗**：`queue_ahead = max(0, queue_ahead − yield_qty)`；
+       `eaten = min(queue_ahead, V)`，`queue_ahead −= eaten`，`V −= eaten`。
+    5. **成交**：`queue_ahead == 0` 且还剩 `V > 0` → 成交
+       `min(remaining_qty, V, 资金/可卖额度)`，价格 = 涨停价（买）/ 跌停价（卖），
+       费用走 `fee_delta`（按委托累计成交额，最低佣金只收一次）。
+       排到队首但本轮 `V == 0` → 继续等，不成交。
+    6. **成交概率**（`fill_probability`，见 `fill_probability.py`）：队首可成交时再
+       抽一次骰子（种子 = `order_key | 快照时间`，稳定可复现），抽不中本轮不成交、
+       队列位置保持 0、本轮 `V` 作废（那些量被别人吃掉了，不顺延）。传 `None`
+       表示不启用概率，按确定性队列成交。
+    7. **开板**由调用方处理：`is_sealed` 为假时清空队列状态、回到 `plan_fills`。
+
+    本函数不读写数据库、不读时钟（`now` 由调用方传入），可精确单测。
+    """
+    is_buy = side is Side.BUY
+    board_price = limit_up if is_buy else limit_down
+    queued_gap = "book.limit_up_queued" if is_buy else "book.limit_down_queued"
+    sealed_gap = "book.limit_up" if is_buy else "book.limit_down"
+    seal_now = seal_volume(book, side=side, limit_up=limit_up, limit_down=limit_down)
+
+    # 封单量读不到：不入队，保持旧口径（不成交）。
+    if seal_now is None or board_price is None:
+        return QueueMatchPlan(
+            plan=MatchPlan(gaps=(sealed_gap,)),
+            state=QueueState(),
+            sealed=True,
+            queued=False,
+            seal_now=seal_now,
+        )
+
+    ratio = min(1.0, max(0.0, float(let_ratio)))
+
+    # 首次贴板：排在当前封单量后面，本轮只入队不推进。
+    if not state.active:
+        return QueueMatchPlan(
+            plan=MatchPlan(gaps=(queued_gap,)),
+            state=QueueState(
+                queue_ahead=seal_now,
+                ref_volume=volume_now,
+                ref_seal=seal_now,
+                queued_at=now,
+            ),
+            sealed=True,
+            queued=True,
+            seal_now=seal_now,
+        )
+
+    gaps: list[str] = []
+    queue_ahead = max(0, int(state.queue_ahead or 0))
+    seal_prev = state.ref_seal if state.ref_seal is not None else seal_now
+    delta: int | None = None
+    progressed = 0
+
+    if volume_now is None:
+        # 累计成交量拿不到：整段保守跳过（基准保持不动，下一轮补齐差额）。
+        pass
+    elif state.ref_volume is None or volume_now < state.ref_volume:
+        # 首次拿到基准 / 数据源重置：只重设基准，不推进。
+        pass
+    else:
+        delta = volume_now - state.ref_volume
+        yield_qty = int(max(0, seal_prev - seal_now) * ratio)
+        yielded = min(queue_ahead, yield_qty)
+        queue_ahead -= yielded
+        eaten = min(queue_ahead, delta)
+        queue_ahead -= eaten
+        delta -= eaten
+        progressed = yielded + eaten
+
+    fills: list[FillPlan] = []
+    fill_draw: float | None = None
+    fill_gated = False
+    probability = (
+        None
+        if fill_probability is None
+        else min(1.0, max(0.0, float(fill_probability)))
+    )
+    if queue_ahead == 0 and delta is not None and delta > 0 and remaining_qty > 0:
+        # 队首放行抽样：同一订单 + 同一快照 → 同一结果，重放不翻案。
+        if probability is not None and probability < 1.0 and order_key:
+            fill_draw = bernoulli_uniform(order_key, book.ts or now)
+            fill_gated = fill_draw >= probability
+        if not fill_gated:
+            take = min(remaining_qty, delta)
+            if qty_for_order is not None:
+                if qty_for_order < take:
+                    gaps.append("risk.available")
+                take = min(take, max(0, qty_for_order))
+            if is_buy:
+                budget = (
+                    cash_for_order if cash_for_order is not None else Decimal(999999999999)
+                )
+                affordable = _max_affordable(side, board_price, take, budget, prior_amount)
+                if affordable < take:
+                    gaps.append("risk.cash")
+                take = affordable
+            if take > 0:
+                amount = money(board_price * take)
+                fills.append(
+                    FillPlan(
+                        price=board_price,
+                        qty=take,
+                        amount=amount,
+                        fee=fee_delta(side, prior_amount, amount),
+                        level=0,
+                    )
+                )
+
+    gaps.append(queued_gap)
+    deduped = tuple(dict.fromkeys(gaps))
+
+    if not fills:
+        return QueueMatchPlan(
+            plan=MatchPlan(gaps=deduped),
+            state=QueueState(
+                queue_ahead=queue_ahead,
+                ref_volume=volume_now if volume_now is not None else state.ref_volume,
+                ref_seal=seal_now,
+                queued_at=state.queued_at,
+            ),
+            sealed=True,
+            queued=True,
+            progressed=progressed,
+            volume_delta=delta,
+            seal_now=seal_now,
+            fill_probability=probability,
+            fill_draw=fill_draw,
+            fill_gated=fill_gated,
+        )
+
+    total_qty = sum(fill.qty for fill in fills)
+    total_amount = sum((fill.amount for fill in fills), Decimal("0.00"))
+    avg_price = money(total_amount / Decimal(total_qty))
+    benchmark = book.mid
+    slippage = None
+    if benchmark and benchmark > 0:
+        raw = (avg_price - benchmark) / benchmark
+        slippage = raw if is_buy else -raw
+        if slippage > Decimal("0.002"):
+            deduped = tuple(dict.fromkeys((*deduped, "slippage")))
+    return QueueMatchPlan(
+        plan=MatchPlan(
+            fills=tuple(fills),
+            gaps=deduped,
+            benchmark=benchmark,
+            avg_price=avg_price,
+            slippage=slippage,
+        ),
+        state=QueueState(
+            queue_ahead=queue_ahead,
+            ref_volume=volume_now if volume_now is not None else state.ref_volume,
+            ref_seal=seal_now,
+            queued_at=state.queued_at,
+        ),
+        sealed=True,
+        queued=True,
+        progressed=progressed,
+        volume_delta=delta,
+        seal_now=seal_now,
+        fill_probability=probability,
+        fill_draw=fill_draw,
+        fill_gated=fill_gated,
+    )
+
+
+def plan_order_fills(
+    *,
+    side: Side,
+    limit_price: Decimal,
+    remaining_qty: int,
+    book: BookView,
+    limit_up: Decimal | None = None,
+    limit_down: Decimal | None = None,
+    state: QueueState = QueueState(),
+    let_ratio: float = 0.0,
+    volume_now: int | None = None,
+    prior_amount: Decimal = Decimal(0),
+    cash_for_order: Decimal | None = None,
+    qty_for_order: int | None = None,
+    queue_enabled: bool = True,
+    fill_probability: float | None = None,
+    order_key: str | None = None,
+    now: datetime | None = None,
+) -> QueueMatchPlan:
+    """撮合入口：贴板且限价到板 → 排队推进；其余情况回到普通五档吃单。
+
+    三条回退路径都会**清空队列状态**（开板 / 关闸 / 限价没到板价），避免把上一次
+    贴板的队列位置带到下一次贴板里。
+    """
+    sealed = is_sealed(book, side=side, limit_up=limit_up, limit_down=limit_down)
+    use_queue = (
+        queue_enabled
+        and sealed
+        and reaches_limit(
+            side, limit_price, limit_up=limit_up, limit_down=limit_down
+        )
+    )
+    if use_queue:
+        return plan_seal_queue(
+            side=side,
+            limit_price=limit_price,
+            remaining_qty=remaining_qty,
+            book=book,
+            limit_up=limit_up,
+            limit_down=limit_down,
+            state=state,
+            let_ratio=let_ratio,
+            volume_now=volume_now,
+            prior_amount=prior_amount,
+            cash_for_order=cash_for_order,
+            qty_for_order=qty_for_order,
+            fill_probability=fill_probability,
+            order_key=order_key,
+            now=now,
+        )
+
+    gaps: list[str] = []
+    if sealed:
+        # 排队关闸 / 限价没到板价：按既定口径「贴板不硬撮」，只记 gap 不成交。
+        # 开闸前这里就是旧行为（`book.limit_up` / `book.limit_down`）。
+        gaps.append("book.limit_up" if side is Side.BUY else "book.limit_down")
+        return QueueMatchPlan(
+            plan=MatchPlan(gaps=tuple(gaps)),
+            state=QueueState(),
+            sealed=True,
+            queued=False,
+        )
+
+    return QueueMatchPlan(
+        plan=plan_fills(
+            side=side,
+            limit_price=limit_price,
+            remaining_qty=remaining_qty,
+            book=book,
+            prior_amount=prior_amount,
+            cash_for_order=cash_for_order,
+            qty_for_order=qty_for_order,
+            limit_up=limit_up,
+            limit_down=limit_down,
+        ),
+        state=QueueState(),
+        sealed=False,
+        queued=False,
     )

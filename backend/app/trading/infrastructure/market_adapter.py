@@ -45,6 +45,7 @@ class MarketDataMarketAdapter:
             as_of=quote.as_of,
             ingested_at=quote.ingested_at,
             trade_date=trade_date_of(quote.as_of),
+            volume=quote.volume,
         )
 
     async def quotes(self, codes: list[str]) -> dict[str, QuoteView]:
@@ -76,6 +77,7 @@ class MarketDataMarketAdapter:
                 as_of=quote.as_of,
                 ingested_at=quote.ingested_at,
                 trade_date=trade_date_of(quote.as_of),
+                volume=quote.volume,
             )
         return result
 

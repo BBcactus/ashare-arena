@@ -12,6 +12,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Date,
     ForeignKey,
@@ -111,6 +112,12 @@ class OmsOrder(Base):
     filled_at: Mapped[datetime | None] = mapped_column(TZ)
     cancelled_at: Mapped[datetime | None] = mapped_column(TZ)
     expired_at: Mapped[datetime | None] = mapped_column(TZ)
+    # 贴板排队状态（item 209）：与成交同事务落库，跨撮合轮次延续。
+    # `queue_ahead IS NULL` = 不在队列；累计成交量可能超过 INT，用 BIGINT。
+    queue_ahead: Mapped[int | None] = mapped_column(Integer)
+    queued_at: Mapped[datetime | None] = mapped_column(TZ)
+    queue_ref_volume: Mapped[int | None] = mapped_column(BigInteger)
+    queue_ref_seal: Mapped[int | None] = mapped_column(Integer)
 
 
 class OmsTrade(Base):

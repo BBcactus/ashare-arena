@@ -2,7 +2,7 @@
 title: 撮合引擎
 aliases: [Trading Engine, 撮合]
 status: stable
-updated: 2026-11-20
+updated: 2026-11-25
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -153,7 +153,7 @@ sequenceDiagram
 | 盘口有交易日 | `book.no_trade_date` | `trade_date` 为空 |
 | 盘口是今天 | `book.not_today` | `trade_date != 今天` |
 | 盘口新鲜 | `book.stale` | 盘口年龄 > **10 秒** |
-| 贴板 | `book.limit_up` / `book.limit_down` / `book.empty_asks` / `book.empty_bids` | 买侧全贴涨停 / 卖侧全贴跌停 / 一侧五档空 |
+| 贴板 | `book.limit_up` / `book.limit_down` / `book.limit_up_queued` / `book.limit_down_queued` / `book.empty_asks` / `book.empty_bids` | 买侧全贴涨停 / 卖侧全贴跌停（在队列中见 §5.1） / 一侧五档空 |
 
 > 铁律：**缺盘口只跳过、不成交，绝不拿「现价」兜底**。停牌/涨停封死时一侧五档为空 → 按「无对手盘」返回，**不拿 0 当价格**。
 
@@ -216,6 +216,48 @@ flowchart TD
 
 买盘 bid1 有 600 股 → 卖出成交 600 股，订单变 `partial`，剩余 400 股继续挂在队列等下一轮。若始终无人接，agent 可撤单，撤掉剩余 400 股。
 
+### 5.1 贴板排队（涨停买入 / 跌停卖出，item 209）
+
+五档快照看不到同价位的「时间优先」，但**「贴板就一律不成交」会让打板策略永远买不进、跌停永远跑不掉**。本节是这道题的唯一口径（实现：`backend/app/trading/domain/matching.py` 的 `plan_seal_queue` / `plan_order_fills`，纯函数可单测）。
+
+**判定**（`is_sealed`）：买侧不存在 `ask.price < limit_up` 的档 → 买侧贴板；卖侧不存在 `bid.price > limit_down` 的档 → 卖侧贴板。只有「限价到板」（买 `price ≥ limit_up`、卖 `price ≤ limit_down`）才走排队；限价没到板的委托按普通五档处理（此时仍是不成交）。
+
+**封单量** = 涨停价那一档的买一量（`bid1`，价格必须等于涨停价）/ 跌停价那一档的卖一量（`ask1`）。读不到封单量 → 不入队，保持 `book.limit_up` / `book.limit_down` 不成交（宁可不成交，不算假成交）。
+
+**推进规则**（`MATCH_QUEUE_ENABLED=true` 时）：
+
+1. **入队**：第一次贴板 `queue_ahead = 当前封单量`（我们排在所有封单后面），记 `queued_at`，本轮不推进。
+2. **区间成交量**：`V = 累计成交量_now − 累计成交量_prev`（实时行情的当日累计成交量）。拿不到累计量 → 本轮整段保守跳过（不猜 0），下一轮补齐；累计量变小视为换日/数据源重置 → 只重设基准。
+3. **撤单让位**：`yield_qty = max(0, 封单量_prev − 封单量_now) × MATCH_LIMIT_UP_LET_RATIO`。封单减少一部分是撤单（让位）、一部分是成交；五档看不到逐笔，只能按比例拆。默认 **0**（只认成交消耗，最保守）。**已知近似**：封单减少本身也含成交造成的消耗，比例 > 0 时可能把同一批成交算两次（宁可排得略快）。
+4. **先让位再消耗**：`queue_ahead = max(0, queue_ahead − yield_qty)`；`eaten = min(queue_ahead, V)`，`queue_ahead −= eaten`，`V −= eaten`。
+5. **成交**：`queue_ahead == 0` 且 `V > 0` → 先过 §5.2 的成交概率抽样（`MATCH_FILL_PROBABILITY_ENABLED`），放行后成交 `min(剩余量, V, 资金/可卖额度)`，价格固定 = 涨停价（买）/ 跌停价（卖），费用走既有 `fee_delta`（按本单累计成交额，最低佣金只收一次）。排到队首但本轮无新增成交 → 继续等。
+6. **开板**：买侧出现 `ask.price < limit_up`（卖侧出现 `bid.price > limit_down`）→ 清空队列状态，回到普通五档吃单，不做任何特殊处理。
+7. **持久化**：队列状态与成交同事务写 `oms_order.queue_ahead / queued_at / queue_ref_volume / queue_ref_seal`；每轮撮合都刷新基准（封单量、累计成交量）。
+
+| 参数（`backend/app/core/config.py`） | 默认 | 含义 |
+|---|---|---|
+| `MATCH_QUEUE_ENABLED` | `true` | 关掉 = 回到「贴板只记 `book.limit_up` / `book.limit_down`，不成交」 |
+| `MATCH_LIMIT_UP_LET_RATIO` | `0.0` | 撤单让位率 0~1；0 = 只有真成交能消耗队列 |
+| `MATCH_FILL_PROBABILITY_ENABLED` | `true` | 队首放行概率；关掉 = 纯确定性队列（排到就成交） |
+
+### 5.2 成交概率（队首放行，item 209 追加）
+
+确定性队列回答「前面还有多少股」，但同样排到队首，封得死的板和松动的板抢到的概率并不一样。`fill_probability.py` 在**队首可成交那一轮**再加一次抽样：
+
+- **特征**：`seal_ratio`（封单额 / 流通市值，取当日最近的 `seal_snapshot`，没有则退到 `zt_pool`）、已封板时长（`first_limit_time`）、当日开板次数（`break_count`）、当日封单量分位（`quote_book.bid1_vol` 在当日贴板快照里的排位）、距收盘分钟数。
+- **映射**：封单强度分档 → 时长/开板/分位/尾盘乘数 → 夹逼到 `[0.02, 0.9]`。档位先验来自 `scripts/calibrate_fill_probability.py` 的实测（2026-11-25，最近 5 天 77 只贴板票、模拟 100 股、`let_ratio=0` 的**结构可成交率**）：≤1% 19 票 42%、1%~3% 30 票 7%、3%~8% 18 票 0%、>8% 10 票 0% → 先验取 0.35 / 0.08 / 0.03 / 0.02，方向单调、数值低于结构上限。**样本量不足以下点估计结论**，调档必须重跑脚本并更新这里的样本量。
+- **抽样**：骰子 = `sha256(order_id | 快照时间) → [0,1)`（`bernoulli_uniform`）。同一订单同一快照重放结果一致（重启不翻案、回测可复现），不同快照之间相互独立。
+- **挡下时**：本轮不成交，`queue_ahead` 保持 0（位置不丢），本轮区间成交量作废（已经被别人吃掉了，不顺延）；下一轮用新快照重抽。
+- **特征缺失**：`seal_ratio` 拿不到 → 概率 `None`，直接走确定性队列，**不给假概率**。
+- **局限**：概率只作用于「已排到队首」这一轮，不改变队列位置与成交价；分档是先验不是拟合；`seal_snapshot` 只有 10:00 / 11:00 / 14:30 / 15:00 四个时点，10:00 之前通常还没有当日封单强度 → 那段时间等价于确定性队列。
+
+**数据局限（必须诚实标注）**：
+- 五档 30 秒一个快照（`SNAPSHOT_INTERVAL_SECONDS=30`），两轮之间只能靠累计成交量差分推断；队列推进精度到快照级，不是逐笔队列。
+- 只有「持仓 ∪ 有在途委托 ∪ 观察池 ∪ 强势股 ∪ 手工配置」内的票才保证有封单量（`docs/collection-schedule.md`）；范围外连封单量都看不到 → 入不了队，保持不成交。
+- `let_ratio=0` 偏保守：真实封单里撤单占比往往不低，模型会**低估**成交概率，回测成交率应理解为下界。
+
+**对在途订单的影响**：老订单 `queue_*` 为 NULL，贴板行为不变；新逻辑只在「贴板 + 限价到板 + 拿得到封单量」时生效，其余一律回到原五档/跳单路径；成交账务与冻结规则完全复用 `_settle`，没有新增资金口径。
+
 ## 六、账务规则（`oms.py`，纯函数内核）
 
 | 规则 | 值 | 出处 |
@@ -265,7 +307,8 @@ mid = (买一价 + 卖一价) / 2
 | `book.not_today` | book | 盘口不是今天 |
 | `book.stale` | book | 盘口年龄 > 10s |
 | `book.empty_asks` / `book.empty_bids` | book | 一侧五档空（停牌/涨停封死） |
-| `book.limit_up` / `book.limit_down` | book | 贴板（买侧全贴涨停 / 卖侧全贴跌停） |
+| `book.limit_up` / `book.limit_down` | book | 贴板但**无法入队**（拿不到封单量 / `MATCH_QUEUE_ENABLED=false`）→ 不成交 |
+| `book.limit_up_queued` / `book.limit_down_queued` | book | 贴板在队列中（`summary.queue_progress` 带 `queue_ahead`、本轮推进量、封单量、`fill_probability` 与 `fill_gated`） |
 | `book.no_fill_in_limit` | book | 限价内无成交（info 级） |
 | `risk.cash` | risk | 撮合时现金不足 |
 | `risk.available` | risk | 撮合时可卖不足 |
@@ -364,7 +407,7 @@ sequenceDiagram
 1. **异步撮合**：下单成功 ≠ 成交。成交由 matcher 每 3 秒异步处理。
 2. **限价是拦截线**：买只吃 `≤ 限价` 的档、卖只吃 `≥ 限价` 的档；不存在「超限价也按限价成交」。
 3. **成交价 = 盘口价**（加权均价），不是委托价/触发价/最新价。
-4. **涨停封死不硬撮**：买侧全贴涨停价（`asks` 全 ≥ 涨停价）→ 不成交，记 `book.limit_up`。ST 用 `securities.name` 判 5%。
+4. **涨停封板不硬撮，改为排队推进**：买侧全贴涨停价 → 按封单量与区间成交量推进队列（见 §5.1），排到队首才以涨停价成交；封单量拿不到或 `MATCH_QUEUE_ENABLED=false` → 不成交，记 `book.limit_up`。跌停卖出对称。ST 用 `securities.name` 判 5%。
 5. **缺盘口只跳过、不成交**：绝不拿现价兜底。
 6. **停牌/涨停封死一侧空** → 无对手盘返回 None，**不拿 0 当价格**。
 7. **资金/持仓占用**：挂买单冻结现金（`_FROZEN_CASH_SQL`），挂卖单冻结可卖（`_FROZEN_SELL_SQL`），前置风控和撮合都要算。

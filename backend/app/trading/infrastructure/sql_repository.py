@@ -27,7 +27,7 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import ConfigEntry
 from app.shared.kernel.errors import NotFound
-from app.shared.kernel.time import combine_cn, now_utc, to_utc
+from app.shared.kernel.time import CN_TZ, MARKET_CLOSE, combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.breaker import Breaker, BreakerKind, BreakerStatus
 from app.trading.domain.capital import (
@@ -37,6 +37,7 @@ from app.trading.domain.capital import (
     UserCapitalPool,
 )
 from app.trading.domain.equity_daily import FLOW_LEDGER_TYPES, EquityDaily
+from app.trading.domain.fill_probability import FillFeatures
 from app.trading.domain.kill_switch import (
     KEY_KILL_SWITCH,
     SCOPE_GLOBAL,
@@ -192,6 +193,10 @@ def _order(row: OmsOrder) -> Order:
         filled_at=row.filled_at,
         cancelled_at=row.cancelled_at,
         expired_at=row.expired_at,
+        queue_ahead=row.queue_ahead,
+        queued_at=row.queued_at,
+        queue_ref_volume=row.queue_ref_volume,
+        queue_ref_seal=row.queue_ref_seal,
     )
 
 
@@ -225,6 +230,34 @@ _ROLE_TABLE = table(
     column("kind"),
     column("trading_enabled"),
     column("capabilities", JSONB),
+)
+
+
+#: 贴板成交概率用到的三张 marketdata 表的只读投影（不 import 对方 ORM、不建 FK）。
+_SEAL_FEATURE_TABLE = table(
+    "seal_snapshot",
+    column("code"),
+    column("trade_date"),
+    column("seal_ratio"),
+    column("break_count"),
+    column("first_limit_time"),
+    column("ts"),
+)
+_ZT_FEATURE_TABLE = table(
+    "zt_pool",
+    column("code"),
+    column("trade_date"),
+    column("seal_ratio"),
+    column("break_count"),
+    column("first_limit_time"),
+)
+_BOOK_SEAL_TABLE = table(
+    "quote_book",
+    column("code"),
+    column("ts"),
+    column("bid1_price"),
+    column("bid1_vol"),
+    column("ask1_price"),
 )
 
 
@@ -513,6 +546,10 @@ class SqlTradingRepository:
             reason=order.reason,
             idempotency_key=order.idempotency_key,
             submitted_at=order.submitted_at or now_utc(),
+            queue_ahead=order.queue_ahead,
+            queued_at=order.queued_at,
+            queue_ref_volume=order.queue_ref_volume,
+            queue_ref_seal=order.queue_ref_seal,
         )
         self.session.add(row)
         await self.session.flush()
@@ -552,6 +589,10 @@ class SqlTradingRepository:
         row.filled_at = order.filled_at
         row.cancelled_at = order.cancelled_at
         row.expired_at = order.expired_at
+        row.queue_ahead = order.queue_ahead
+        row.queued_at = order.queued_at
+        row.queue_ref_volume = order.queue_ref_volume
+        row.queue_ref_seal = order.queue_ref_seal
 
     async def list_orders(
         self,
@@ -577,6 +618,94 @@ class SqlTradingRepository:
             )
         ).scalars().all()
         return [_order(row) for row in rows]
+
+    async def list_open_order_codes(self) -> list[str]:
+        """在途委托代码（`submitted/partial`，去重）。
+
+        行情快照范围用它补「挂了单但不在持仓/观察池」的票：贴板排队要知道封单量，
+        不采就永远没有队列基准。
+        """
+        rows = (
+            await self.session.execute(
+                select(OmsOrder.code)
+                .where(OmsOrder.status.in_(["submitted", "partial"]))
+                .distinct()
+            )
+        ).scalars().all()
+        return sorted(rows)
+
+    async def load_fill_features(
+        self, code: str, *, trade_date: date, now: datetime
+    ) -> FillFeatures:
+        """贴板概率特征：封单强度 / 封板时长 / 开板次数 / 当日封单分位 / 距收盘。
+
+        - `seal_ratio` 优先取当日最近的 `seal_snapshot`（10:00/11:00/14:30/15:00 四个
+          时点），没有今日快照再退到 `zt_pool`（15:05 后才有当日行）；仍没有就是
+          `None` → 上游不给概率、按确定性队列走。
+        - 封单量分位用自己采的 `quote_book.bid1_vol`（当日贴板快照），捕捉「封单还在
+          加厚」的形态；没有历史快照就是 `None`。
+        """
+        local = now.astimezone(CN_TZ)
+        seal_ratio: float | None = None
+        break_count: int | None = None
+        first_limit: datetime | None = None
+        for projection in (_SEAL_FEATURE_TABLE, _ZT_FEATURE_TABLE):
+            stmt = select(
+                projection.c.seal_ratio,
+                projection.c.break_count,
+                projection.c.first_limit_time,
+            ).where(
+                projection.c.code == code,
+                projection.c.trade_date == trade_date,
+            )
+            stamp = projection.c.get("ts")  # zt_pool 没有 ts 列，按 trade_date 取即可
+            if stamp is not None:
+                stmt = stmt.order_by(stamp.desc().nullslast())
+            row = (await self.session.execute(stmt.limit(1))).first()
+            if row is not None:
+                seal_ratio = float(row[0]) if row[0] is not None else None
+                break_count = int(row[1]) if row[1] is not None else None
+                first_limit = row[2]
+                break
+
+        day_start = combine_cn(local.date(), time.min)
+        volumes = (
+            (
+                await self.session.execute(
+                    select(_BOOK_SEAL_TABLE.c.bid1_vol)
+                    .where(
+                        _BOOK_SEAL_TABLE.c.code == code,
+                        _BOOK_SEAL_TABLE.c.ts >= day_start,
+                        _BOOK_SEAL_TABLE.c.bid1_price.is_not(None),
+                        _BOOK_SEAL_TABLE.c.bid1_vol > 0,
+                        (_BOOK_SEAL_TABLE.c.ask1_price.is_(None))
+                        | (_BOOK_SEAL_TABLE.c.ask1_price <= _BOOK_SEAL_TABLE.c.bid1_price),
+                    )
+                    .order_by(_BOOK_SEAL_TABLE.c.ts)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        seal_qty = int(volumes[-1]) if volumes else None
+        seal_rank = None
+        if volumes and seal_qty is not None:
+            seal_rank = sum(1 for value in volumes if value <= seal_qty) / len(volumes)
+
+        sealed_minutes = None
+        if first_limit is not None:
+            sealed_minutes = max(0, int((local - first_limit).total_seconds() // 60))
+        close_at = combine_cn(local.date(), MARKET_CLOSE)
+        minutes_to_close = max(0, int((close_at - local).total_seconds() // 60))
+
+        return FillFeatures(
+            seal_ratio=seal_ratio,
+            seal_qty=seal_qty,
+            seal_qty_rank=seal_rank,
+            sealed_minutes=sealed_minutes,
+            break_count=break_count,
+            minutes_to_close=minutes_to_close,
+        )
 
     # ------------------------------------------------------------------ 成交 / 流水
 
