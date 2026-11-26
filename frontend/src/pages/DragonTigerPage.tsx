@@ -56,7 +56,7 @@ function SignedAmount({ value }: { value: string | null | undefined }) {
     return <span className="tabular-nums text-muted-foreground">—</span>;
   }
   return (
-    <span className={cn("tabular-nums", amount > 0 ? "text-up" : amount < 0 ? "text-down" : "text-muted-foreground")}>
+    <span className={cn("tabular-nums", changeClass(amount))}>
       {formatSignedAmount(amount)}
     </span>
   );
@@ -89,7 +89,7 @@ function DatesBar({
             )}
           >
             <span className="tabular-nums text-[11px] font-medium">{row.trade_date.slice(5)}</span>
-            <span className={cn("tabular-nums text-[10px]", num(row.net_amt) >= 0 ? "text-up" : "text-down")}>
+            <span className={cn("tabular-nums text-[10px]", changeClass(row.net_amt))}>
               {formatAmount(row.net_amt)}
             </span>
           </button>

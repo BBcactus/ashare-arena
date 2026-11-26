@@ -3,9 +3,9 @@ import type { WeatherCell } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const STATE_STYLE: Record<WeatherCell["state"], string> = {
-  good: "border-l-[#e64545] text-up",
+  good: "border-l-up text-up",
   mid: "border-l-muted-foreground/40",
-  bad: "border-l-[#0aa869] text-down",
+  bad: "border-l-down text-down",
 };
 
 export function WeatherGrid({ cells }: { cells: WeatherCell[] }) {

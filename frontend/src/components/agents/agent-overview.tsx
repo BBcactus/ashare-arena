@@ -26,6 +26,7 @@ import {
 import { useAgentDynamicStream } from "@/lib/agent-dynamic-queries";
 import { useCalendar } from "@/lib/calendar-queries";
 import {
+  changeClass,
   formatAmount,
   formatRatioPct,
   formatSignedAmount,
@@ -111,13 +112,7 @@ function TodayCard({
   ].filter((item) => item.value > 0);
   const offCalendarRuns = stats ? stats.runs - stats.wakes : 0;
   const pnl = day?.pnl ?? null;
-  const pnlAmount = pnl ? Number(pnl.amount_net) : 0;
-  const pnlTone =
-    !Number.isFinite(pnlAmount) || pnlAmount === 0
-      ? "text-muted-foreground"
-      : pnlAmount > 0
-        ? "text-up"
-        : "text-down";
+  const pnlTone = changeClass(pnl?.amount_net);
 
   return (
     <Card>

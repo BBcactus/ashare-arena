@@ -110,7 +110,7 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
             <span
               className={cn(
                 "w-16 shrink-0 text-right tabular-nums text-xs",
-                num(row.net_buy) >= 0 ? "text-up" : "text-down",
+                changeClass(row.net_buy),
               )}
             >
               {formatAmount(row.net_buy)}

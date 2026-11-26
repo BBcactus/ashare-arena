@@ -2,6 +2,7 @@ import { CardTitle, Card, CardContent, CardHeaderRow, CardHeader } from "@/compo
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useBoardHistory } from "@/lib/queries"
 import { Skeleton } from "@/components/ui/skeleton"
+import { DOWN_COLOR, UP_COLOR, ZB_COLOR } from "@/components/charts/chart-theme"
 import { formatRatioPct } from "@/lib/format"
 import type { EmotionPoint } from "@/lib/types"
 
@@ -29,9 +30,9 @@ export function EmotionTrend() {
   const width = 320
   const height = 96
   const series: { key: "zt_count" | "zb_count" | "dt_count"; color: string; label: string }[] = [
-    { key: "zt_count", color: "#e64545", label: "涨停" },
-    { key: "zb_count", color: "#ff9f0a", label: "炸板" },
-    { key: "dt_count", color: "#0aa869", label: "跌停" },
+    { key: "zt_count", color: UP_COLOR, label: "涨停" },
+    { key: "zb_count", color: ZB_COLOR, label: "炸板" },
+    { key: "dt_count", color: DOWN_COLOR, label: "跌停" },
   ]
   const max = Math.max(
     1,

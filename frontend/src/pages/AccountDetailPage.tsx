@@ -25,7 +25,7 @@ import {
 } from "@/components/ui/tooltip";
 import { useAccountDetail } from "@/lib/account-queries";
 import { accountTradeScope } from "@/lib/account-scope";
-import { formatAmount, formatSignedAmount } from "@/lib/format";
+import { changeClass, formatAmount, formatSignedAmount } from "@/lib/format";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import {
   useOrders,
@@ -182,8 +182,7 @@ export function AccountDetailPage() {
             <div
               className={cn(
                 "text-lg font-semibold tabular-nums",
-                (account.total_pnl ?? 0) > 0 && "text-[#e64545]",
-                (account.total_pnl ?? 0) < 0 && "text-[#0aa869]",
+                changeClass(account.total_pnl),
               )}
             >
               {formatSignedAmount(account.total_pnl ?? 0)}

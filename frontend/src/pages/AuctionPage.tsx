@@ -17,7 +17,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { changeClass, formatAmount, formatPrice, formatRatioPct } from "@/lib/format"
+import { changeClass, formatAmount, formatPrice, formatRatioPct, toneClass } from "@/lib/format"
 import { useAuctionBoard } from "@/lib/queries"
 
 type Order = "amount" | "pct" | "desc"
@@ -117,8 +117,7 @@ export function AuctionPage() {
           <CardContent className="space-y-3">
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
               {BUCKETS.map((bucket) => {
-                const tone =
-                  bucket.tone === "up" ? "text-up" : bucket.tone === "down" ? "text-down" : "text-foreground"
+                const tone = toneClass(bucket.tone) || "text-foreground"
                 return (
                   <div key={bucket.key} className="rounded-md border p-2">
                     <div className="text-[11px] text-muted-foreground">{bucket.label}</div>

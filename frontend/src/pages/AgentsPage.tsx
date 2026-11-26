@@ -117,7 +117,7 @@ function AgentRow({
                 aria-label={agent.online ? "listener 在线" : "listener 不在线"}
                 className={cn(
                   "size-1.5 rounded-full",
-                  agent.online ? "bg-[#0aa869]" : "bg-muted-foreground/40",
+                  agent.online ? "bg-down" : "bg-muted-foreground/40",
                 )}
                 title={agent.online ? "listener 在线" : "listener 不在线"}
               />

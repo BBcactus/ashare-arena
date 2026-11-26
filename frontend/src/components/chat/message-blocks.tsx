@@ -42,7 +42,7 @@ import type {
   TurnUsage,
   UnknownTurnEvent,
 } from "@/lib/turn-events";
-import { changeClass, formatRatioPct, toNumber } from "@/lib/format";
+import { changeClass, formatRatioPct, sideClass, toNumber } from "@/lib/format";
 import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -400,8 +400,7 @@ export function TradeBlock({ block }: { block: TradeBlockData }) {
   const sideLabel = SIDE_LABEL[side] ?? block.side ?? "委托";
   const status = String(block.status || "").toLowerCase();
   const statusLabel = STATUS_LABEL[status] ?? block.status ?? "";
-  const sideClass =
-    side === "buy" ? "text-up" : side === "sell" ? "text-down" : "";
+  const sideTone = sideClass(side);
   const filledQty = toNumber(block.filled_qty) ?? 0;
   const qty = toNumber(block.qty) ?? 0;
   const avgPrice = toNumber(block.avg_fill_price);
@@ -410,7 +409,7 @@ export function TradeBlock({ block }: { block: TradeBlockData }) {
     <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="trade">
       <CardContent className="space-y-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className={cn("font-semibold", sideClass)}>{sideLabel}</span>
+          <span className={cn("font-semibold", sideTone)}>{sideLabel}</span>
           <span className="font-medium">{block.code}</span>
           {block.name ? (
             <span className="text-muted-foreground">{block.name}</span>
