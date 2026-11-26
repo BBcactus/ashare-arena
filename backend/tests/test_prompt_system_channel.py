@@ -35,6 +35,7 @@ from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_REUSED,
     PromptSection,
     PromptSystemUnavailable,
+    SystemPromptState,
     build_prompt,
     build_prompt_sections,
     prompt_system_mode,
@@ -280,8 +281,8 @@ async def test_cli_transport_passes_flag_and_dynamic_prompt() -> None:
     runner = _RecordingRunner()
     channels: list[str] = []
 
-    async def on_system_prompt(channel: str) -> None:
-        channels.append(channel)
+    async def on_system_prompt(state: SystemPromptState) -> None:
+        channels.append(state.channel)
 
     request = _cli_request(on_system_prompt=on_system_prompt)
     await CliTransport(PRESETS["claude"], runner=runner).run(request, _noop_sink)
@@ -299,8 +300,8 @@ async def test_cli_transport_inline_keeps_full_prompt_bytes() -> None:
     runner = _RecordingRunner()
     channels: list[str] = []
 
-    async def on_system_prompt(channel: str) -> None:
-        channels.append(channel)
+    async def on_system_prompt(state: SystemPromptState) -> None:
+        channels.append(state.channel)
 
     request = _cli_request(on_system_prompt=on_system_prompt)
     preset = PRESETS["codex"]
@@ -447,8 +448,8 @@ async def test_acp_sends_system_prompt_when_capable(
     dynamic = "## 二、现在什么情况\n\n09:40"
     channels: list[str] = []
 
-    async def on_system_prompt(channel: str) -> None:
-        channels.append(channel)
+    async def on_system_prompt(state: SystemPromptState) -> None:
+        channels.append(state.channel)
 
     result, new_params, prompt_params = await _run_fake_adapter(
         tmp_path,
@@ -476,8 +477,8 @@ async def test_acp_sends_system_prompt_for_codex_empty_capability(
     static = "## 一、你是谁\n\n你是 **研报机**。"
     channels: list[str] = []
 
-    async def on_system_prompt(channel: str) -> None:
-        channels.append(channel)
+    async def on_system_prompt(state: SystemPromptState) -> None:
+        channels.append(state.channel)
 
     result, new_params, prompt_params = await _run_fake_adapter(
         tmp_path,
@@ -542,8 +543,8 @@ async def test_acp_rejected_system_prompt_retries_inline_and_logs(
     async def _noop_text(_text: str) -> None:
         return None
 
-    async def on_system_prompt(channel: str) -> None:
-        channels.append(channel)
+    async def on_system_prompt(state: SystemPromptState) -> None:
+        channels.append(state.channel)
 
     with caplog.at_level(logging.WARNING, logger="app.agent.listener.acp.transport"):
         result = await run_acp_streaming(
@@ -581,8 +582,8 @@ async def test_acp_skips_system_prompt_when_capability_absent(
     """没有能力：不带 systemPrompt、发全量 prompt，且本轮不报错（行为零变化）。"""
     channels: list[str] = []
 
-    async def on_system_prompt(channel: str) -> None:
-        channels.append(channel)
+    async def on_system_prompt(state: SystemPromptState) -> None:
+        channels.append(state.channel)
 
     result, new_params, prompt_params = await _run_fake_adapter(
         tmp_path,
@@ -676,6 +677,7 @@ async def test_acp_session_load_never_resends_system_prompt(
     monkeypatch.setenv("ARENA_FAKE_ACP_NEW_PARAMS", str(new_params))
     monkeypatch.setenv("ARENA_FAKE_ACP_PROMPT_TEXT", str(prompt_text))
     channels: list[str] = []
+    states: list[SystemPromptState] = []
 
     async def _noop(*_args: object, **_kwargs: object) -> None:
         return None
@@ -683,8 +685,9 @@ async def test_acp_session_load_never_resends_system_prompt(
     async def _noop_text(_text: str) -> None:
         return None
 
-    async def on_system_prompt(channel: str) -> None:
-        channels.append(channel)
+    async def on_system_prompt(state: SystemPromptState) -> None:
+        channels.append(state.channel)
+        states.append(state)
 
     dynamic = "## 新的一轮唤醒\n\n接着上次的会话继续"
     result = await run_acp_streaming(
@@ -717,6 +720,9 @@ async def test_acp_session_load_never_resends_system_prompt(
         {"type": "text", "text": dynamic}
     ]
     assert channels == [SYSTEM_CHANNEL_REUSED]
+    # 复用轮报的就是被复用的那个 CLI 会话号，load 没失败
+    assert states[0].context_session_id == "sess-old"
+    assert states[0].load_failed is False
 
 
 async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
@@ -741,6 +747,7 @@ async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
     monkeypatch.setenv("ARENA_FAKE_ACP_NEW_PARAMS", str(new_params))
     monkeypatch.setenv("ARENA_FAKE_ACP_PROMPT_TEXT", str(prompt_text))
     channels: list[str] = []
+    states: list[SystemPromptState] = []
 
     async def _noop(*_args: object, **_kwargs: object) -> None:
         return None
@@ -748,8 +755,9 @@ async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
     async def _noop_text(_text: str) -> None:
         return None
 
-    async def on_system_prompt(channel: str) -> None:
-        channels.append(channel)
+    async def on_system_prompt(state: SystemPromptState) -> None:
+        channels.append(state.channel)
+        states.append(state)
 
     static = "## 一、你是谁\n\n你是 **研报机**。"
     full_dynamic = "## 二、现在什么情况\n\n09:40 唤醒"
@@ -783,6 +791,9 @@ async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
         {"type": "text", "text": full_dynamic}
     ]
     assert channels == [SYSTEM_CHANNEL_ACP_NEW]
+    # 回退的新会话照样有 id，但 `load_failed` 必须置真——它是回退率的分子
+    assert states[0].context_session_id == "sess-sys-1"
+    assert states[0].load_failed is True
 
 
 async def test_static_prompt_is_deterministic() -> None:

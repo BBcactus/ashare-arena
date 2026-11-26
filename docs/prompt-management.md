@@ -618,6 +618,42 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   ④老 listener 不上报 `system_channel`，页面显示为空，不代表当时是 inline；
   ⑤换会话会丢一次对话上下文（代价是 agent 不会带着旧契约跑），指纹只覆盖 static，dynamic 变了不换会话。
 
+## 15.3 实现注记（item 243 S1a + S1b，2026-11-26）：静态段彻底不随授权变 + CLI 会话 id 落库
+
+- **根因（S1a）**：`prompt._tools()` 里混了一句随 `access` 变的 `order_place` 说明——
+  `held` 时是「本次 held：owner 开了「自动执行」才能在连续竞价内下……」，`full` 时只有
+  `` `order_place` ``。于是同一 agent 的 `static_hash` 每换一次唤醒来源就翻转（owner 发言
+  `human:N` → `full`，下一条平台事件 → `held`），续用闸判「system 段变更」→ 放弃复用、
+  `session/new` 重发全量。线上实测（2026-11-25~26，2 个 agent、63 行 `run_prompt`）15 次
+  全量里 **10 次**是这条，占已发送轮次的 1/4。
+- **改法**：`_tools()` 只留工具名（``- 动作：`order_place` `order_cancel` `watch_create` `watch_cancel` ``），
+  那句 held 限制挪进 `_situation()` 的 `elif ctx.access == "held":` 分支（该分支本来就在讲
+  「当次授权」，是它该待的地方）。**静态段从此只由角色/mandate/工具表/收尾契约决定**，
+  `test_static_section_ignores_wake_access` 钉死「human/full 与平台/held 的 static 逐字节相同」，
+  同时钉死「授权差异仍出现在 dynamic 里、`risk.autoexec_disabled` 不能丢」。
+- **一次性成本**：static 变了，部署后每个 agent 第一次唤醒会换一次会话（`session/new` + 全量）。
+  这是预期行为，不是回归——不换反而说明指纹没生效。`backend/tests/prompt_golden.json` 里
+  `trading_held_full_context.full` 的 sha256 因此变化（`aac9c618…` → `90a1d8cd…`），其余四个
+  case 逐字节不变。
+- **可观测（S1b）**：`run_prompt` 加 `context_session_id text NULL`——**本轮实际使用的 CLI 会话 id**：
+  ACP 是 `session/new` 返回的 `sessionId` 或 `session/load` 复用的那个 id，CLI 是 `--resume` 的 id，
+  没有会话（inline / 首轮 CLI 还不知道自己的会话号）就是 NULL。数据来源是传输层回调
+  `SystemPromptState(channel, context_session_id, load_failed)`——它本来就在 spawn 之前把
+  「这一轮走了哪个 system 通道」报给 daemon，会话 id 是同一时刻的同一份事实，所以扩这个回调
+  而不是新加一条上报路径。索引 `(agent_id, context_session_id, ingested_at DESC)` + `(batch_id)`：
+  前者给「按 CLI 会话分组」的聚合，后者给「按合批 join `chat_message` / `agent_conversation_events`」。
+  迁移 `20261238_ctxsession01_run_prompt_context_session`，`down_revision="20261237_watchprice01"`，只加列 + 索引。
+- **`session_info.load_failed`**：`session/load` 失败回退 `session/new` 时置真（`acp/transport.py` 的
+  `except (_AcpRpcError, AcpProtocolError, AcpAdapterExited, OSError, ValueError)` 分支）。它和
+  「判定换会话」是两回事：前者是会话接不上，后者是主动换。不分开就算不出真实回退率。
+  `session/load` 超时（`AcpReuseTimeout`）**不置真**——那条路径会 kill 进程重跑，走的是另一条分支。
+- **老行不回填**：历史 `run_prompt` 只有 `session->>'prefix'` 的 8 位前缀，凑不出完整 id；拿前缀
+  当 id 会让「两个不同会话」看起来是同一个，比「不知道」更坏。读侧 NULL 显示「未分组（老 listener）」。
+- **验证**：`backend/tests/test_prompt_static_hash.py` 新增三条（授权无关的 static 哈希、有会话时
+  `context_session_id` 两轮都是同一 id、inline 轮落 NULL）；`test_prompt_system_channel.py` 在复用轮
+  与 load 失败回退轮各断言 `context_session_id` / `load_failed`；`test_prompt_report_contract.py`
+  的字段契约集合加 `context_session_id`。
+
 ## 16. 参考
 
 - 唤醒链路与 prompt 拼接：[agent-wake-flow](agent-wake-flow.md) §4

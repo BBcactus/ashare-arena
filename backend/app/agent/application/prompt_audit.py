@@ -42,6 +42,9 @@ def _prompt_brief(row: RunPrompt) -> dict[str, Any]:
         # 静态段通道（item 227）：NULL = 老 listener 没上报，前端要区分「没记录」和 inline
         "system_channel": row.system_channel,
         "system_chars": row.system_chars,
+        # 本轮实际用的 CLI 会话 id（item 243 S1b）：NULL = 本轮没有会话或老 listener
+        # 不上报——两种都不可知，读侧显示「未分组」，不拿 8 位 prefix 编一个。
+        "context_session_id": row.context_session_id,
         "reported_at": to_beijing_iso(row.reported_at),
         "ingested_at": to_beijing_iso(row.ingested_at),
         "session": row.session_info or {},

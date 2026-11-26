@@ -438,6 +438,15 @@ class RunPrompt(Base):
         ),
         Index("ix_run_prompt_session", "session_id"),
         Index("ix_run_prompt_sha", "content_sha256"),
+        # 按「CLI 会话」聚合（item 243 S1b）：一个会话里发了几轮、其中几次走了全量。
+        # 老行 context_session_id 是 NULL（真值不可知，不回填），聚合时单独一组。
+        Index(
+            "ix_run_prompt_context_session",
+            "agent_id",
+            "context_session_id",
+            desc("ingested_at"),
+        ),
+        Index("ix_run_prompt_batch", "batch_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -478,6 +487,10 @@ class RunPrompt(Base):
     system_channel: Mapped[str | None] = mapped_column(TEXT, nullable=True)
     #: 进 system 段的字数；inline 时为 0（静态段仍在 content 里），未上报为 NULL。
     system_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: 本轮**实际使用**的 CLI 会话 id（item 243 S1b）：ACP 是 `session/new` 返回 /
+    #: `session/load` 成功的 id，CLI 是 `--resume` 的会话号。NULL = 本轮没有会话
+    #: （inline / 起进程就失败）**或**老 listener 不上报——两种都不可知，不回填。
+    context_session_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
     #: 列名是 `session`（文档 DDL），属性叫 session_info 以避免和 ORM Session 混淆
     session_info: Mapped[dict] = mapped_column(
         "session", JSONB, nullable=False, server_default=text("'{}'::jsonb")

@@ -57,6 +57,7 @@ class SqlPromptStore:
             "session": snapshot.session,
             "system_channel": snapshot.system_channel,
             "system_chars": snapshot.system_chars,
+            "context_session_id": snapshot.context_session_id,
             "reported_at": snapshot.reported_at,
         }
         statement = (

@@ -55,6 +55,7 @@ from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_INLINE,
     SYSTEM_CHANNEL_REUSED,
     PromptSection,
+    SystemPromptState,
     WakeContext,
     build_resume_sections,
     prompt_system_mode,
@@ -884,17 +885,22 @@ class Listener:
 
         写成方法而不是在 `_run_session` 的循环体里闭包：循环变量的闭包绑定容易被
         重试/降级分支改掉（ruff B023），这里显式快照本轮字段，回调触发时只补
-        `channel`。
+        `channel` / `context_session_id` / `load_failed` 这三个**只有传输层才知道**的值。
 
         `channel_state` 是本轮通道的快照位（单元素 list，每个 attempt 各建一个）：
         传输层回调时写入实际通道，`_run_session` 跑完据此判断本轮有没有真把静态段
         注入进会话——只有注入过才允许把指纹写进会话记录。
         """
 
-        async def report(channel: str) -> None:
+        async def report(state: SystemPromptState) -> None:
             if channel_state is not None:
-                channel_state[0] = channel
-            await self._report_prompts(**fields, system_channel=channel)
+                channel_state[0] = state.channel
+            await self._report_prompts(
+                **fields,
+                system_channel=state.channel,
+                context_session_id=state.context_session_id,
+                load_failed=state.load_failed,
+            )
 
         return report
 
@@ -914,6 +920,8 @@ class Listener:
         cli: str,
         session_info: dict[str, Any],
         system_channel: str = SYSTEM_CHANNEL_INLINE,
+        context_session_id: str = "",
+        load_failed: bool = False,
     ) -> None:
         """把本轮实际使用的 prompt 上报给平台（best-effort，`docs/prompt-management.md` §6）。
 
@@ -922,7 +930,8 @@ class Listener:
 
         `system_channel` 是**本轮实际**走通的静态段通道（item 227）：ACP 要等
         `session/new` / `session/load` 回来才知道，所以上报必须晚于「通道已定」那一刻，
-        不能像以前那样先报后跑。
+        不能像以前那样先报后跑。同理 `context_session_id`（item 243 S1b）也是传输层
+        在那一刻给的：空串 = 本轮没有会话（inline / 起进程就失败），落 NULL 而不是编一个。
 
         **任何失败都只记 warning**：审计是旁路，不能因为平台 500 / 断网就不干本轮交易。
         日志里只打 run/variant/错误，绝不打正文（正文含持仓、笔记）。
@@ -958,6 +967,10 @@ class Listener:
                 "sections": section_spans(sections, content),
                 "system_channel": system_channel,
                 "system_chars": static_chars,
+                "context_session_id": context_session_id or None,
+                # `load_failed` 只有「复用判定通过、`session/load` 又失败」才为真，
+                # 它是回退率的分子；`session_info` 的其余字段在 spawn 前就定死了。
+                "session": {**session_info, "load_failed": load_failed},
             }
             try:
                 await self.client.report_prompt(payload)
@@ -1448,7 +1461,11 @@ class Listener:
                 timeout=run_timeout,
                 token_limit=run_token_limit,
                 session_id=acp_session_id or session_id,
-                resume_session_id=acp_reuse_id,
+                # 本轮续用的客户端会话号：ACP 交给 `session/load`，CLI 交给 `--resume`。
+                # 两条传输各自只读自己那份；它同时是 `run_prompt.context_session_id`
+                # 的来源（item 243 S1b）——CLI 的会话号要等进程吐出来才知道，而快照是
+                # spawn 前上报的，所以 CLI 的「新开会话」那轮只能是 NULL。
+                resume_session_id=acp_reuse_id if use_acp else resume_id,
                 resume_prompt=resume_prompt,
                 mcp_servers=(
                     arena_mcp_servers(
