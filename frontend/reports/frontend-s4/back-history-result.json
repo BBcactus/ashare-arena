@@ -1,0 +1,11 @@
+﻿{
+  "id": "0646b889-158c-489e-a817-0a845d99e6d2",
+  "ok": true,
+  "result": {
+    "result": "/market/stocks",
+    "origin": "http://127.0.0.1:5188/market/stocks"
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

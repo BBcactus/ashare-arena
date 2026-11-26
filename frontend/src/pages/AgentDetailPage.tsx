@@ -1,12 +1,7 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import {
-  AlertTriangle,
-  ChevronLeft,
-  RefreshCw,
-  Settings,
-  Star,
-} from "lucide-react";
+import { AlertTriangle, RefreshCw, Settings, Star } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { AgentDynamic } from "@/components/agents/agent-dynamic";
@@ -160,101 +155,91 @@ export function AgentDetailPage() {
   );
 
   if (agentQuery.isLoading) {
-    return <Skeleton className="h-40 w-full" />;
+    return (
+      <div className="space-y-4">
+        <PageHeader title="Agent 详情" back={{ to: "/me/agents" }} />
+        <Skeleton className="h-40 w-full" />
+      </div>
+    );
   }
 
   if (!agent) {
     return (
-      <Card>
-        <CardContent className="text-sm text-muted-foreground">
-          {agentQuery.error
-            ? (agentQuery.error as Error).message
-            : "找不到这个 agent（可能已经删了）。"}
-          <Link to="/me/agents" className="ml-1 underline">
-            回列表
-          </Link>
-        </CardContent>
-      </Card>
+      <div className="space-y-4">
+        <PageHeader title="Agent 详情" back={{ to: "/me/agents" }} />
+        <Card>
+          <CardContent className="text-sm text-muted-foreground">
+            {agentQuery.error
+              ? (agentQuery.error as Error).message
+              : "找不到这个 agent（可能已经删了）。"}
+            <Link to="/me/agents" className="ml-1 underline">
+              回列表
+            </Link>
+          </CardContent>
+        </Card>
+      </div>
     );
   }
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            aria-label="返回 agent 列表"
-          >
-            <Link to="/me/agents">
-              <ChevronLeft className="size-4" />
-            </Link>
-          </Button>
-          <div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <h1 className="text-base font-semibold">{agent.name}</h1>
-              <Badge
-                variant={agent.status === "active" ? "secondary" : "outline"}
-                className="text-[10px] font-normal"
-              >
-                {labelOf(AGENT_STATUS_LABEL, agent.status)}
-              </Badge>
-              <Badge variant="outline" className="text-[10px] font-normal">
-                {engineLabel(agent.engine)}
-              </Badge>
-              <span
-                className={`size-1.5 rounded-full ${
-                  agent.online ? "bg-emerald-500" : "bg-muted-foreground/40"
-                }`}
-                title={agent.online ? "listener 在线" : "listener 离线"}
-              />
-              {agent.listener_version ? (
-                <Hint content={agent.outdated ? "会自动更新" : "已是最新"}>
-                  <Badge
-                    variant={agent.outdated ? "outline" : "secondary"}
-                    className="gap-1 text-[10px] font-normal"
-                  >
-                    listener v{agent.listener_version}
-                    {agent.outdated ? ` → v${agent.latest_version}` : ""}
-                    {agent.outdated ? <RefreshCw className="size-3" /> : null}
-                  </Badge>
-                </Hint>
-              ) : (
+      <PageHeader
+        title={<>{agent.name}</>}
+        back={{ to: "/me/agents", label: "返回 agent 列表" }}
+        badges={
+          <>
+            <Badge
+              variant={agent.status === "active" ? "secondary" : "outline"}
+              className="text-[10px] font-normal"
+            >
+              {labelOf(AGENT_STATUS_LABEL, agent.status)}
+            </Badge>
+            <Badge variant="outline" className="text-[10px] font-normal">
+              {engineLabel(agent.engine)}
+            </Badge>
+            <span
+              className={`size-1.5 rounded-full ${
+                agent.online ? "bg-emerald-500" : "bg-muted-foreground/40"
+              }`}
+              title={agent.online ? "listener 在线" : "listener 离线"}
+            />
+            {agent.listener_version ? (
+              <Hint content={agent.outdated ? "会自动更新" : "已是最新"}>
                 <Badge
-                  variant="outline"
-                  className="text-[10px] font-normal text-muted-foreground"
+                  variant={agent.outdated ? "outline" : "secondary"}
+                  className="gap-1 text-[10px] font-normal"
                 >
-                  未安装 listener
+                  listener v{agent.listener_version}
+                  {agent.outdated ? ` → v${agent.latest_version}` : ""}
+                  {agent.outdated ? <RefreshCw className="size-3" /> : null}
                 </Badge>
-              )}
-              {agent.missing_capabilities &&
-              agent.missing_capabilities.length > 0 ? (
-                <Hint
-                  content={`缺少 ${agent.missing_capabilities.length} 项能力`}
-                >
-                  <Badge
-                    variant="outline"
-                    className="gap-1 text-[10px] font-normal"
-                  >
-                    <AlertTriangle className="size-3" />
-                    缺能力
-                  </Badge>
-                </Hint>
-              ) : null}
-            </div>
+              </Hint>
+            ) : (
+              <Badge
+                variant="outline"
+                className="text-[10px] font-normal text-muted-foreground"
+              >
+                未安装 listener
+              </Badge>
+            )}
+            {agent.missing_capabilities && agent.missing_capabilities.length > 0 ? (
+              <Hint content={`缺少 ${agent.missing_capabilities.length} 项能力`}>
+                <Badge variant="outline" className="gap-1 text-[10px] font-normal">
+                  <AlertTriangle className="size-3" />
+                  缺能力
+                </Badge>
+              </Hint>
+            ) : null}
+          </>
+        }
+        description={
+          <>
             <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
               <span>
                 {agent.role || "未设角色"} · 历史 {agent.history_summary.total} 条
               </span>
-              {agent.playbook_id != null &&
-              playbookNames.has(agent.playbook_id) ? (
-                <Badge
-                  variant="secondary"
-                  className="gap-1 text-[10px] font-normal"
-                >
+              {agent.playbook_id != null && playbookNames.has(agent.playbook_id) ? (
+                <Badge variant="secondary" className="gap-1 text-[10px] font-normal">
                   <Star className="size-3 fill-current" />
                   {playbookNames.get(agent.playbook_id)}
                 </Badge>
@@ -270,22 +255,26 @@ export function AgentDetailPage() {
                     >
                       {playbookNames.get(playbookId)}
                     </Badge>
-                  ) : null
+                  ) : null,
                 )}
             </div>
-          </div>
-        </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="icon"
-          className="size-8"
-          aria-label="agent 设置"
-          onClick={() => setSettingsOpen(true)}
-        >
-          <Settings className="size-4" />
-        </Button>
-      </div>
+          </>
+        }
+        actions={
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              className="size-8"
+              aria-label="agent 设置"
+              onClick={() => setSettingsOpen(true)}
+            >
+              <Settings className="size-4" />
+            </Button>
+          </>
+        }
+      />
 
       <Tabs value={tab} onValueChange={changeTab} className="space-y-3">
         <TabsList className="h-auto w-full flex-wrap justify-start gap-1">

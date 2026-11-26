@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * 我的角色（/me/roles）：用户看 / 建 / 改 / 删角色模板。
@@ -151,7 +152,16 @@ export function RolesPage() {
     onError: (error: Error) => setFormError(error.message),
   });
 
-  if (playbooks.isError) return <ErrorState message={playbooks.error?.message} onRetry={() => void playbooks.refetch()} />;
+  if (playbooks.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="我的角色" />
+        <ErrorState
+          message={playbooks.error?.message}
+          onRetry={() => void playbooks.refetch()}
+        />
+      </div>
+    );
   function submitCreate() {
     setFormError(null);
     const body = buildRoleBody(form);
@@ -177,20 +187,24 @@ export function RolesPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <h1 className="text-base font-semibold">我的角色</h1>
-        <Button
-          size="sm"
-          onClick={() => {
-            setFormError(null);
-            setForm({ ...EMPTY_ROLE_FORM });
-            setCreateOpen(true);
-          }}
-        >
-          <Plus className="size-4" />
-          新建角色
-        </Button>
-      </div>
+      <PageHeader
+        title={<>我的角色</>}
+        actions={
+          <>
+            <Button
+              size="sm"
+              onClick={() => {
+                setFormError(null);
+                setForm({ ...EMPTY_ROLE_FORM });
+                setCreateOpen(true);
+              }}
+            >
+              <Plus className="size-4" />
+              新建角色
+            </Button>
+          </>
+        }
+      />
 
       {warnings.length > 0 ? (
         <p className="text-xs text-muted-foreground">

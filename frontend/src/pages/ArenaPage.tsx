@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useMemo, useState } from "react";
 import { Bot, Trophy } from "lucide-react";
 import { Link } from "react-router-dom";
@@ -182,15 +183,21 @@ export function ArenaPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="flex items-center gap-2 text-lg font-semibold">
-          <Trophy className="h-5 w-5 text-primary" />
-          大赛
-        </h1>
-        <Button asChild size="sm" variant="outline">
-          <Link to="/records">战绩榜</Link>
-        </Button>
-      </div>
+      <PageHeader
+        title={
+          <span className="inline-flex items-center gap-2">
+            <Trophy className="h-5 w-5 text-primary" />
+            大赛
+          </span>
+        }
+        actions={
+          <>
+            <Button asChild size="sm" variant="outline">
+              <Link to="/records">战绩榜</Link>
+            </Button>
+          </>
+        }
+      />
 
       {contests.isLoading ? (
         <Skeleton className="h-16 w-full" />

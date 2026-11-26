@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { LineChart, LogIn, ShieldAlert, UserPlus } from "lucide-react";
@@ -5,12 +6,7 @@ import { Navigate, useLocation, useNavigate } from "react-router-dom";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -63,14 +59,14 @@ export function LoginPage() {
   const error = login.error ?? register.error;
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-muted/30 p-4">
+    <div className="space-y-4 flex min-h-screen items-center justify-center bg-muted/30 p-4">
       <Card className="w-full max-w-md">
         <CardHeader>
           <div className="flex items-center gap-2">
             <span className="grid size-9 place-items-center rounded-md bg-foreground text-background">
               <LineChart className="size-5" />
             </span>
-            <CardTitle>缅A竞技台</CardTitle>
+            <PageHeader title="登录 / 注册" />
           </div>
         </CardHeader>
         <CardContent>

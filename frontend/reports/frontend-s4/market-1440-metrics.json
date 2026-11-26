@@ -1,0 +1,11 @@
+﻿{
+  "id": "9d41f4ba-ca83-491e-aae1-4cee08cd5074",
+  "ok": true,
+  "result": {
+    "result": "[{\"title\":\"行情\",\"font\":\"16px\",\"weight\":\"600\",\"x\":158.5,\"y\":76,\"header\":\"flex flex-wrap items-center justify-between gap-2 min-h-8\",\"root\":\"space-y-4\",\"space\":\"16px\",\"headerWidth\":1168,\"overflow\":false}]",
+    "origin": "http://127.0.0.1:5188/market"
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

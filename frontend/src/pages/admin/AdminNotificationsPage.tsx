@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, Send } from "lucide-react";
@@ -186,7 +187,8 @@ export function AdminNotificationsPage() {
   const kindLabels = fact?.kind_labels ?? {};
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
+      <PageHeader title="通知通道" />
       <div className="flex flex-wrap items-center gap-2">
         <Input
           className="h-8 w-28"

@@ -1,7 +1,7 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { ArrowLeft } from "lucide-react";
+import { useNavigate } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -334,9 +334,16 @@ export function DragonTigerPage() {
     });
   }, [fact?.stocks, keyword, sort, filter]);
 
-  if (dates.isError) return <ErrorState message={dates.error?.message} onRetry={() => void dates.refetch()} />;
+  if (dates.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="龙虎榜" />
+        <ErrorState message={dates.error?.message} onRetry={() => void dates.refetch()} />
+      </div>
+    );
   return (
     <div className="space-y-4">
+      <PageHeader title="龙虎榜" back={{ to: "/market" }} />
       <Card className="flex min-h-[calc(100vh-120px)] flex-col">
         <CardHeaderRow>
           <div>
@@ -345,11 +352,7 @@ export function DragonTigerPage() {
               {activeDate ?? "-"} · 上榜 {fact?.count ?? "-"} 家 · 16:00 后公布
             </CardDescription>
           </div>
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/market">
-              <ArrowLeft /> 返回行情
-            </Link>
-          </Button>
+
         </CardHeaderRow>
         <CardContent className="flex min-h-0 flex-1 flex-col gap-3">
           <DatesBar dates={dates.data?.fact?.dates ?? []} active={activeDate} onPick={setDate} />

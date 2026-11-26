@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useMemo, useState } from "react";
 import { Activity, Menu, PartyPopper, PlugZap } from "lucide-react";
 import { Link } from "react-router-dom";
@@ -173,16 +174,22 @@ export function ChatPage() {
 
   if (!token) {
     return (
-      <div className="mx-auto max-w-xl py-10">
-        <LoginCard />
+      <div className="space-y-4">
+        <PageHeader title="对话" />
+        <div className="mx-auto max-w-xl py-10">
+          <LoginCard />
+        </div>
       </div>
     );
   }
 
   if (myAgents.isSuccess && agents.length === 0) {
     return (
-      <div className="mx-auto max-w-2xl py-6">
-        <OnboardingCard />
+      <div className="space-y-4">
+        <PageHeader title="对话" />
+        <div className="mx-auto max-w-2xl py-6">
+          <OnboardingCard />
+        </div>
       </div>
     );
   }
@@ -190,7 +197,9 @@ export function ChatPage() {
   return (
     <TooltipProvider delayDuration={200}>
       <ChatDisplayProvider>
-        <div className="flex h-[calc(100dvh-7.5rem)] min-h-[520px] flex-col overflow-hidden rounded-lg border bg-background">
+        <div className="flex h-[calc(100dvh-7.5rem)] min-h-[520px] flex-col gap-4">
+          <div className="shrink-0"><PageHeader title="对话" /></div>
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-background">
           <ListenerAlertBanner alerts={listenerAlerts} />
           <div className="flex min-h-0 flex-1">
             {sidebarOpen ? (
@@ -357,6 +366,7 @@ export function ChatPage() {
                 </div>
               </SheetContent>
             </Sheet>
+          </div>
           </div>
         </div>
       </ChatDisplayProvider>

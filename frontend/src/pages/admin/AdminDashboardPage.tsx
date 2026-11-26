@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, AlertTriangle, Bot, Coins, Radio, Timer } from "lucide-react";
@@ -67,8 +68,26 @@ export function AdminDashboardPage() {
   const events = useQuery({ queryKey: ["admin", "dashboard", "events"], queryFn: () => listAdminEvents({ page: 1, page_size: 8 }), refetchInterval: 15_000 });
   const tasks = useQuery({ queryKey: ["admin", "dashboard", "tasks"], queryFn: listAdminTasks, refetchInterval: 30_000 });
 
-  if (health.isError) return <ErrorState message={health.error?.message} onRetry={() => void health.refetch()} />;
-  if (deadLetters.isError) return <ErrorState message={deadLetters.error?.message} onRetry={() => void deadLetters.refetch()} />;
+  if (health.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="运行总览" />
+        <ErrorState
+          message={health.error?.message}
+          onRetry={() => void health.refetch()}
+        />
+      </div>
+    );
+  if (deadLetters.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="运行总览" />
+        <ErrorState
+          message={deadLetters.error?.message}
+          onRetry={() => void deadLetters.refetch()}
+        />
+      </div>
+    );
   const agentRows = agents.data?.items ?? [];
   const online = agentRows.filter((agent) => agent.liveness === "online").length;
   const active = agentRows.filter((agent) => agent.status === "active").length;
@@ -80,15 +99,27 @@ export function AdminDashboardPage() {
     .sort((a, b) => b.dead_events - a.dead_events || b.pending_events - a.pending_events).slice(0, 6);
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold tracking-tight">运行总览</h1>
-        <div className="flex items-center gap-2 text-sm">
-          <span className={`size-2 rounded-full ${health.data?.ok ? "bg-down" : "bg-destructive"}`} />
-          <span>{health.isLoading ? "检查中" : health.data?.ok ? "服务正常" : "服务异常"}</span>
-          {health.data?.time ? <span className="text-xs text-muted-foreground">{formatBeijingTime(health.data.time, { date: true })}</span> : null}
-        </div>
-      </div>
+    <div className="space-y-4">
+      <PageHeader
+        title={<>运行总览</>}
+        actions={
+          <>
+            <div className="flex items-center gap-2 text-sm">
+              <span
+                className={`size-2 rounded-full ${health.data?.ok ? "bg-down" : "bg-destructive"}`}
+              />
+              <span>
+                {health.isLoading ? "检查中" : health.data?.ok ? "服务正常" : "服务异常"}
+              </span>
+              {health.data?.time ? (
+                <span className="text-xs text-muted-foreground">
+                  {formatBeijingTime(health.data.time, { date: true })}
+                </span>
+              ) : null}
+            </div>
+          </>
+        }
+      />
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Metric title="Agent 在线" value={agents.isLoading ? "—" : `${online} / ${active}`} detail={`活跃 ${active} · 当前列表共 ${agents.data?.pagination.total ?? 0} 个`} icon={Bot} href="/admin/agents" />

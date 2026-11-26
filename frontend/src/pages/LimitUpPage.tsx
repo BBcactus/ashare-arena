@@ -1,7 +1,8 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useEffect, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowLeft, ChevronLeft, ChevronRight } from "lucide-react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 
 import { FactorPanel, LimitUpBoard } from "@/components/market/limit-up-board";
 import { Badge } from "@/components/ui/badge";
@@ -163,12 +164,66 @@ export function LimitUpPage() {
     const first = fact?.ladder?.[0]?.stocks?.[0];
     if (first?.code) setSelected(first as unknown as LadderStockItem);
   }, [fact?.ladder, selected]);
-  if (ladder.isError) return <ErrorState message={ladder.error?.message} onRetry={() => void ladder.refetch()} />;
-  if (emotion.isError) return <ErrorState message={emotion.error?.message} onRetry={() => void emotion.refetch()} />;
-  if (broken.isError) return <ErrorState message={broken.error?.message} onRetry={() => void broken.refetch()} />;
-  if (limitDown.isError) return <ErrorState message={limitDown.error?.message} onRetry={() => void limitDown.refetch()} />;
-  if (sprint.isError) return <ErrorState message={sprint.error?.message} onRetry={() => void sprint.refetch()} />;
-  if (datesQuery.isError) return <ErrorState message={datesQuery.error?.message} onRetry={() => void datesQuery.refetch()} />;
+  if (ladder.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={ladder.error?.message}
+          onRetry={() => void ladder.refetch()}
+        />
+      </div>
+    );
+  if (emotion.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={emotion.error?.message}
+          onRetry={() => void emotion.refetch()}
+        />
+      </div>
+    );
+  if (broken.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={broken.error?.message}
+          onRetry={() => void broken.refetch()}
+        />
+      </div>
+    );
+  if (limitDown.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={limitDown.error?.message}
+          onRetry={() => void limitDown.refetch()}
+        />
+      </div>
+    );
+  if (sprint.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={sprint.error?.message}
+          onRetry={() => void sprint.refetch()}
+        />
+      </div>
+    );
+  if (datesQuery.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={datesQuery.error?.message}
+          onRetry={() => void datesQuery.refetch()}
+        />
+      </div>
+    );
   const counts: Record<PoolKey, number | null> = {
     zt: emotionFact?.zt_count ?? fact?.count ?? null,
     zb: emotionFact?.zb_count ?? null,
@@ -184,6 +239,7 @@ export function LimitUpPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="涨停全景" back={{ to: "/market" }} />
       <Card>
         <CardHeaderRow>
           <div className="min-w-0 space-y-2">
@@ -241,11 +297,7 @@ export function LimitUpPage() {
               ) : null}
             </div>
           </div>
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/market">
-              <ArrowLeft /> 返回行情
-            </Link>
-          </Button>
+
         </CardHeaderRow>
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-center gap-1.5">

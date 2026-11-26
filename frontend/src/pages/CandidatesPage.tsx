@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
@@ -255,6 +256,7 @@ export function CandidatesPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="候选池" />
       <Card>
         <CardHeaderRow>
           <div className="min-w-0 space-y-1">

@@ -1,0 +1,5 @@
+origin/develop 2ef5c3a; isolated unchanged outputs-tab.tsx and unchanged checker
+src/components/agents/outputs-tab.tsx:158: Header layout and spacing belong to the three shared header forms.
+src/components/agents/outputs-tab.tsx:191: Header layout and spacing belong to the three shared header forms.
+Card spacing: FAIL (2 violations)
+exit=1

@@ -155,9 +155,11 @@ function OutputDetail({ agentId, slug, onBack }: { agentId: number; slug: string
       <Button size="sm" variant="ghost" onClick={onBack}><ChevronLeft />返回产出列表</Button>
       {query.isLoading ? <TableSkeleton rows={6} /> : query.isError ? <ErrorState message={outputErrorMessage(query.error)} onRetry={() => void query.refetch()} /> : output ? (
         <Card>
-          <CardHeader className="space-y-3">
-            <div className="flex items-start justify-between gap-3"><CardTitle className="min-w-0 break-words text-base">{output.title}</CardTitle><Button variant="destructive" size="sm" onClick={() => setConfirmDelete(true)}><Trash2 />删除</Button></div>
-            <OutputMeta output={output} />
+          <CardHeader>
+            <div className="space-y-3">
+              <div className="flex items-start justify-between gap-3"><CardTitle className="min-w-0 break-words text-base">{output.title}</CardTitle><Button variant="destructive" size="sm" onClick={() => setConfirmDelete(true)}><Trash2 />删除</Button></div>
+              <OutputMeta output={output} />
+            </div>
           </CardHeader>
           <CardContent className="min-w-0 space-y-6">
             {output.content_md ? <Markdown>{output.content_md}</Markdown> : <EmptyState message="正文为空" action={<Button variant="outline" size="sm" onClick={() => void query.refetch()}>刷新</Button>} />}
@@ -188,13 +190,15 @@ export function AgentOutputs({ agentId }: { agentId: number }) {
     <div className="min-w-0 space-y-3">
       {slug ? <OutputDetail key={slug} agentId={agentId} slug={slug} onBack={() => setSlug(null)} /> : (
         <Card>
-          <CardHeader className="space-y-3 pb-3">
-            <div className="flex flex-wrap items-center justify-between gap-2"><CardTitle className="text-sm">产出{query.data && !query.isError ? <span className="ml-2 font-normal text-muted-foreground">{query.data.fact.count} 条</span> : null}</CardTitle>{newButton}</div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Options label="按产出类型筛选" value={kind} values={["all", ...OUTPUT_KINDS]} labels={{ all: "全部类型", ...OUTPUT_KIND_LABEL }} onChange={setKind} />
-              <form className="flex min-w-0 flex-1 gap-2" onSubmit={(event) => { event.preventDefault(); setQ(search.trim()); }}>
-                <Input aria-label="搜索产出" placeholder="搜索标题或行内正文" value={search} onChange={(event) => setSearch(event.target.value)} className="min-w-0" /><Button size="sm" variant="outline" type="submit">搜索</Button>
-              </form>
+          <CardHeader>
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2"><CardTitle className="text-sm">产出{query.data && !query.isError ? <span className="ml-2 font-normal text-muted-foreground">{query.data.fact.count} 条</span> : null}</CardTitle>{newButton}</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Options label="按产出类型筛选" value={kind} values={["all", ...OUTPUT_KINDS]} labels={{ all: "全部类型", ...OUTPUT_KIND_LABEL }} onChange={setKind} />
+                <form className="flex min-w-0 flex-1 gap-2" onSubmit={(event) => { event.preventDefault(); setQ(search.trim()); }}>
+                  <Input aria-label="搜索产出" placeholder="搜索标题或行内正文" value={search} onChange={(event) => setSearch(event.target.value)} className="min-w-0" /><Button size="sm" variant="outline" type="submit">搜索</Button>
+                </form>
+              </div>
             </div>
           </CardHeader>
           <CardContent>

@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -349,6 +350,7 @@ export function AdminDataHealthPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="数据健康" />
       <Card>
         <CardHeaderRow>
           <CardTitle className="text-sm">检查结果</CardTitle>

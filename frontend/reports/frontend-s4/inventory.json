@@ -1,0 +1,272 @@
+[
+  {
+    "name": "AccountDetailPage",
+    "file": "AccountDetailPage.tsx",
+    "title": "账户详情",
+    "hadH1": true
+  },
+  {
+    "name": "AccountsPage",
+    "file": "AccountsPage.tsx",
+    "title": "股票账户",
+    "hadH1": true
+  },
+  {
+    "name": "AgentDetailPage",
+    "file": "AgentDetailPage.tsx",
+    "title": "Agent 详情",
+    "hadH1": true
+  },
+  {
+    "name": "AgentsPage",
+    "file": "AgentsPage.tsx",
+    "title": "Agent 管理",
+    "hadH1": true
+  },
+  {
+    "name": "ArenaPage",
+    "file": "ArenaPage.tsx",
+    "title": "大赛",
+    "hadH1": true
+  },
+  {
+    "name": "AuctionPage",
+    "file": "AuctionPage.tsx",
+    "title": "集合竞价",
+    "hadH1": false
+  },
+  {
+    "name": "CalendarPage",
+    "file": "CalendarPage.tsx",
+    "title": "日历",
+    "hadH1": false
+  },
+  {
+    "name": "CandidatesPage",
+    "file": "CandidatesPage.tsx",
+    "title": "候选池",
+    "hadH1": false
+  },
+  {
+    "name": "CapitalPage",
+    "file": "CapitalPage.tsx",
+    "title": "我的本金",
+    "hadH1": true
+  },
+  {
+    "name": "ChatPage",
+    "file": "ChatPage.tsx",
+    "title": "对话",
+    "hadH1": false
+  },
+  {
+    "name": "DragonTigerPage",
+    "file": "DragonTigerPage.tsx",
+    "title": "龙虎榜",
+    "hadH1": false
+  },
+  {
+    "name": "IndexDetailPage",
+    "file": "IndexDetailPage.tsx",
+    "title": "指数详情",
+    "hadH1": false
+  },
+  {
+    "name": "LimitUpPage",
+    "file": "LimitUpPage.tsx",
+    "title": "涨停全景",
+    "hadH1": false
+  },
+  {
+    "name": "LoginPage",
+    "file": "LoginPage.tsx",
+    "title": "登录 / 注册",
+    "hadH1": false
+  },
+  {
+    "name": "MarketPage",
+    "file": "MarketPage.tsx",
+    "title": "行情",
+    "hadH1": false
+  },
+  {
+    "name": "MePage",
+    "file": "MePage.tsx",
+    "title": "我的",
+    "hadH1": false
+  },
+  {
+    "name": "NewsPage",
+    "file": "NewsPage.tsx",
+    "title": "资讯",
+    "hadH1": false
+  },
+  {
+    "name": "NotificationsPage",
+    "file": "NotificationsPage.tsx",
+    "title": "通知",
+    "hadH1": true
+  },
+  {
+    "name": "PlaybooksPage",
+    "file": "PlaybooksPage.tsx",
+    "title": "我的打法",
+    "hadH1": true
+  },
+  {
+    "name": "RecordsPage",
+    "file": "RecordsPage.tsx",
+    "title": "战绩榜",
+    "hadH1": true
+  },
+  {
+    "name": "RolesPage",
+    "file": "RolesPage.tsx",
+    "title": "我的角色",
+    "hadH1": true
+  },
+  {
+    "name": "SectorsPage",
+    "file": "SectorsPage.tsx",
+    "title": "板块资金",
+    "hadH1": false
+  },
+  {
+    "name": "StockDetailPage",
+    "file": "StockDetailPage.tsx",
+    "title": "个股详情",
+    "hadH1": false
+  },
+  {
+    "name": "StocksPage",
+    "file": "StocksPage.tsx",
+    "title": "个股",
+    "hadH1": false
+  },
+  {
+    "name": "SubscriptionsPage",
+    "file": "SubscriptionsPage.tsx",
+    "title": "订阅与唤醒",
+    "hadH1": false
+  },
+  {
+    "name": "WatchlistPage",
+    "file": "WatchlistPage.tsx",
+    "title": "自选",
+    "hadH1": false
+  },
+  {
+    "name": "AdminAccountsPage",
+    "file": "admin\\AdminAccountsPage.tsx",
+    "title": "账户管理",
+    "hadH1": false
+  },
+  {
+    "name": "AdminAdminsPage",
+    "file": "admin\\AdminAdminsPage.tsx",
+    "title": "管理员账号",
+    "hadH1": false
+  },
+  {
+    "name": "AdminAgentDetailPage",
+    "file": "admin\\AdminAgentsPage.tsx",
+    "title": "Agent 详情",
+    "hadH1": true
+  },
+  {
+    "name": "AdminAgentsPage",
+    "file": "admin\\AdminAgentsPage.tsx",
+    "title": "Agent 管理",
+    "hadH1": false
+  },
+  {
+    "name": "AdminAuditPage",
+    "file": "admin\\AdminAuditPage.tsx",
+    "title": "审计日志",
+    "hadH1": false
+  },
+  {
+    "name": "AdminConfigPage",
+    "file": "admin\\AdminConfigPage.tsx",
+    "title": "配置中心",
+    "hadH1": false
+  },
+  {
+    "name": "AdminContestsPage",
+    "file": "admin\\AdminContestsPage.tsx",
+    "title": "比赛管理",
+    "hadH1": true
+  },
+  {
+    "name": "AdminContextSessionPage",
+    "file": "admin\\AdminContextSessionPage.tsx",
+    "title": "上下文会话",
+    "hadH1": false
+  },
+  {
+    "name": "AdminDashboardPage",
+    "file": "admin\\AdminDashboardPage.tsx",
+    "title": "运行总览",
+    "hadH1": true
+  },
+  {
+    "name": "AdminDataHealthPage",
+    "file": "admin\\AdminDataHealthPage.tsx",
+    "title": "数据健康",
+    "hadH1": false
+  },
+  {
+    "name": "AdminDatasourcesPage",
+    "file": "admin\\AdminDatasourcesPage.tsx",
+    "title": "数据接口",
+    "hadH1": false
+  },
+  {
+    "name": "AdminEventsPage",
+    "file": "admin\\AdminEventsPage.tsx",
+    "title": "事件管理",
+    "hadH1": false
+  },
+  {
+    "name": "AdminForbiddenPage",
+    "file": "admin\\AdminForbiddenPage.tsx",
+    "title": "没有访问权限",
+    "hadH1": false
+  },
+  {
+    "name": "AdminLoginPage",
+    "file": "admin\\AdminLoginPage.tsx",
+    "title": "管理后台",
+    "hadH1": false
+  },
+  {
+    "name": "AdminNotificationsPage",
+    "file": "admin\\AdminNotificationsPage.tsx",
+    "title": "通知通道",
+    "hadH1": false
+  },
+  {
+    "name": "AdminRiskPage",
+    "file": "admin\\AdminRiskPage.tsx",
+    "title": "风控与运维",
+    "hadH1": false
+  },
+  {
+    "name": "AdminStrategyPage",
+    "file": "admin\\AdminStrategyPage.tsx",
+    "title": "策略管理",
+    "hadH1": false
+  },
+  {
+    "name": "AdminTasksPage",
+    "file": "admin\\AdminTasksPage.tsx",
+    "title": "任务管理",
+    "hadH1": false
+  },
+  {
+    "name": "AdminUsersPage",
+    "file": "admin\\AdminUsersPage.tsx",
+    "title": "用户管理",
+    "hadH1": false
+  }
+]

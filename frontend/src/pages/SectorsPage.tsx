@@ -1,12 +1,13 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowLeft, Search } from "lucide-react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { Search } from "lucide-react";
 
 import { PoolRows, SectorRankList, SortSwitch } from "@/components/market/sector-rank-list";
 import { SectorDetail } from "@/components/market/sector-detail";
 import { SectorFlowSource } from "@/components/market/sector-flow-source";
-import { Button } from "@/components/ui/button";
+
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -85,13 +86,10 @@ export function SectorsPage() {
   };
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
+      <PageHeader title="板块资金" back={{ to: "/market" }} />
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="ghost" size="sm" asChild>
-          <Link to="/market">
-            <ArrowLeft /> 返回行情
-          </Link>
-        </Button>
+
         <div className="flex items-center gap-1 rounded-md bg-muted p-0.5">
           {KINDS.map((item) => (
             <button

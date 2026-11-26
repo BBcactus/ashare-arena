@@ -1,7 +1,8 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState } from "@/components/market/data-state";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ArrowLeft, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Search, X } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -325,6 +326,7 @@ export function NewsPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="资讯" back={{ to: "/market" }} />
       <Card>
         <CardHeaderRow>
           <div className="space-y-1">
@@ -339,11 +341,7 @@ export function NewsPage() {
               {asOf ? ` · ${formatDate(asOf)} ${formatTime(asOf)} 更新` : ""}
             </div>
           </div>
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/market">
-              <ArrowLeft /> 返回行情
-            </Link>
-          </Button>
+
         </CardHeaderRow>
         <CardContent className="space-y-3">
           <div className="relative max-w-sm">

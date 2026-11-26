@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * 旧订阅入口（/me/subscriptions）已并入 agent 详情页的「订阅」分区。
@@ -14,14 +15,26 @@ import { useMyAgents } from "@/lib/user-queries";
 
 export function SubscriptionsPage() {
   const agentsQuery = useMyAgents();
-  if (agentsQuery.isError) return <ErrorState message={agentsQuery.error?.message} onRetry={() => void agentsQuery.refetch()} />;
+  if (agentsQuery.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="订阅与唤醒" />
+        <ErrorState
+          message={agentsQuery.error?.message}
+          onRetry={() => void agentsQuery.refetch()}
+        />
+      </div>
+    );
   const agents = agentsQuery.data?.items ?? [];
 
   if (agentsQuery.isPending) {
     return (
       <div className="space-y-4">
-        <Skeleton className="h-9 w-56" />
-        <Skeleton className="h-64 w-full" />
+        <PageHeader title="订阅与唤醒" />
+        <div className="space-y-4">
+          <Skeleton className="h-9 w-56" />
+          <Skeleton className="h-64 w-full" />
+        </div>
       </div>
     );
   }
@@ -34,9 +47,21 @@ export function SubscriptionsPage() {
 
   if (agents.length === 0) {
     return (
-      <Card>
-        <CardContent><EmptyState message="还没有 agent" action={<Button asChild size="sm" variant="outline"><Link to="/me/agents">创建 agent</Link></Button>} /></CardContent>
-      </Card>
+      <div className="space-y-4">
+        <PageHeader title="订阅与唤醒" />
+        <Card>
+          <CardContent>
+            <EmptyState
+              message="还没有 agent"
+              action={
+                <Button asChild size="sm" variant="outline">
+                  <Link to="/me/agents">创建 agent</Link>
+                </Button>
+              }
+            />
+          </CardContent>
+        </Card>
+      </div>
     );
   }
 

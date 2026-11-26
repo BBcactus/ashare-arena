@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pause, Play, RefreshCw, RotateCcw } from "lucide-react";
@@ -212,6 +213,7 @@ export function AdminTasksPage() {
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="space-y-4">
+      <PageHeader title="任务管理" />
       <div className="flex items-center justify-between gap-2">
         <TabsList>
           <TabsTrigger value="tasks">任务</TabsTrigger>

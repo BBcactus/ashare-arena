@@ -1,7 +1,7 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useEffect, useState } from "react"
-import { Link, useNavigate, useSearchParams } from "react-router-dom"
-import { ArrowLeft } from "lucide-react"
+import { useNavigate, useSearchParams } from "react-router-dom"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -78,7 +78,16 @@ export function AuctionPage() {
 
   const dataQuery = useAuctionBoard(page, pageSize, order, filter, keyword);
   const { data, isLoading } = dataQuery
-  if (dataQuery.isError) return <ErrorState message={dataQuery.error?.message} onRetry={() => void dataQuery.refetch()} />;
+  if (dataQuery.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="集合竞价" />
+        <ErrorState
+          message={dataQuery.error?.message}
+          onRetry={() => void dataQuery.refetch()}
+        />
+      </div>
+    );
   const fact = data?.fact
   const summary = fact?.summary
   const rows = fact?.items ?? []
@@ -86,6 +95,7 @@ export function AuctionPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="集合竞价" back={{ to: "/market" }} />
       <Card>
         <CardHeaderRow>
           <div className="space-y-1">
@@ -99,11 +109,7 @@ export function AuctionPage() {
               {fact?.trade_date ?? "无数据"} · 09:25 撮合快照
             </CardDescription>
           </div>
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/market">
-              <ArrowLeft /> 返回行情
-            </Link>
-          </Button>
+
         </CardHeaderRow>
       </Card>
 

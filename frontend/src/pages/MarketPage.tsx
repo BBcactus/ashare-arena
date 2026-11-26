@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { ErrorState } from "@/components/market/data-state";
 import { Link } from "react-router-dom";
@@ -46,6 +47,7 @@ export function MarketPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="行情" />
       <IndexBar />
       <OverseasCard />
       {fact ? <WeatherGrid cells={fact.weather} /> : null}

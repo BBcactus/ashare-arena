@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useState } from "react";
@@ -5,13 +6,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { loginAdmin } from "@/lib/admin-api";
@@ -40,7 +35,7 @@ export function AdminLoginPage() {
   });
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-muted/30 p-4">
+    <div className="space-y-4 flex min-h-screen items-center justify-center bg-muted/30 p-4">
       <Card className="w-full max-w-sm">
         <CardHeader variant="description">
           <div className="mb-2 flex items-center gap-2">
@@ -49,7 +44,7 @@ export function AdminLoginPage() {
               缅A竞技台
             </span>
           </div>
-          <CardTitle className="text-xl">管理后台</CardTitle>
+          <PageHeader title="管理后台" />
           <CardDescription>仅限管理员 · 操作留痕</CardDescription>
         </CardHeader>
         <CardContent>

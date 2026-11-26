@@ -1,9 +1,9 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowLeft } from "lucide-react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { StockTable } from "@/components/market/stock-table";
-import { Button } from "@/components/ui/button";
+
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import type { RankingSort } from "@/lib/types";
@@ -62,16 +62,12 @@ export function StocksPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="个股" back={{ to: "/market" }} />
       <Card className="flex min-h-0 flex-col min-[900px]:h-[calc(100vh-140px)]">
         <CardHeaderRow>
           <div>
             <CardTitle>个股行情</CardTitle>
           </div>
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/market">
-              <ArrowLeft /> 返回行情
-            </Link>
-          </Button>
         </CardHeaderRow>
         <CardContent className="flex min-h-0 flex-1 flex-col gap-2">
           <Input

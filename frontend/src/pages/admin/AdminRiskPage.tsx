@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, Loader2, XCircle } from "lucide-react";
@@ -190,6 +191,7 @@ export function AdminRiskPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="风控与运维" />
       <Card>
         <CardHeaderRow>
           <CardTitle className="text-sm">紧急停止</CardTitle>

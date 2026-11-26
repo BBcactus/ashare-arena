@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { Fragment, useMemo, useState } from "react";
 import { ChevronDown, Trophy } from "lucide-react";
 
@@ -55,13 +56,21 @@ export function RecordsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="flex items-center gap-2 text-lg font-semibold">
-          <Trophy className="h-5 w-5 text-primary" />
-          战绩榜
-        </h1>
-        <span className="tabular-nums text-xs text-muted-foreground">共 {pagination.total} 位</span>
-      </div>
+      <PageHeader
+        title={
+          <span className="inline-flex items-center gap-2">
+            <Trophy className="h-5 w-5 text-primary" />
+            战绩榜
+          </span>
+        }
+        actions={
+          <>
+            <span className="tabular-nums text-xs text-muted-foreground">
+              共 {pagination.total} 位
+            </span>
+          </>
+        }
+      />
 
       <Card>
         <CardHeader>

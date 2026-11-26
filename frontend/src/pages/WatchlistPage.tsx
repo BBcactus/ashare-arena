@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { Bot, Star } from "lucide-react";
@@ -83,23 +84,27 @@ export function WatchlistPage() {
 
   if (!agentsQuery.isPending && agents.length === 0) {
     return (
-      <Card>
-        <CardHeader variant="description">
-          <CardTitle className="flex items-center gap-2">
-            <Star className="size-4 text-primary" />
-            自选
-          </CardTitle>
-          <CardDescription>还没有 agent。</CardDescription>
-          <Button variant="outline" size="sm" className="mt-2" asChild>
-            <Link to="/chat">去「对话」接入</Link>
-          </Button>
-        </CardHeader>
-      </Card>
+      <div className="space-y-4">
+        <PageHeader title="自选" />
+        <Card>
+          <CardHeader variant="description">
+            <CardTitle className="flex items-center gap-2">
+              <Star className="size-4 text-primary" />
+              自选
+            </CardTitle>
+            <CardDescription>还没有 agent。</CardDescription>
+            <Button variant="outline" size="sm" className="mt-2" asChild>
+              <Link to="/chat">去「对话」接入</Link>
+            </Button>
+          </CardHeader>
+        </Card>
+      </div>
     );
   }
 
   return (
     <div className="space-y-4">
+      <PageHeader title="自选" />
       <Card>
         <CardHeaderRow>
           <div className="space-y-1.5">

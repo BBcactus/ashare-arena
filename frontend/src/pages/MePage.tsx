@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import {
   BookOpen,
   Bot,
@@ -175,10 +176,13 @@ export function MePage() {
   if (overview.isLoading) {
     return (
       <div className="space-y-4">
-        <Skeleton className="h-40 w-full" />
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Skeleton className="h-32 w-full" />
-          <Skeleton className="h-32 w-full" />
+        <PageHeader title="我的" />
+        <div className="space-y-4">
+          <Skeleton className="h-40 w-full" />
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Skeleton className="h-32 w-full" />
+            <Skeleton className="h-32 w-full" />
+          </div>
         </div>
       </div>
     );
@@ -189,6 +193,7 @@ export function MePage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="我的" />
       <Card>
         <CardHeader>
           <div className="flex items-center justify-between">

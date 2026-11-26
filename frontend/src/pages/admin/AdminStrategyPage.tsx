@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useEffect, useState } from "react";
 import {
@@ -865,6 +866,7 @@ export function AdminStrategyPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="策略管理" />
       <Tabs defaultValue="roles" className="space-y-4">
         <TabsList>
           <TabsTrigger value="roles">角色</TabsTrigger>

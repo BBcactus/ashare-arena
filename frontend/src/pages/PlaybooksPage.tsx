@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * 我的打法（/me/playbooks）：用户看 / 建 / 改 / 删打法模板。
@@ -191,13 +192,17 @@ export function PlaybooksPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <h1 className="text-base font-semibold">我的打法</h1>
-        <Button size="sm" onClick={() => setCreateOpen(true)}>
-          <Plus className="size-4" />
-          新建打法
-        </Button>
-      </div>
+      <PageHeader
+        title={<>我的打法</>}
+        actions={
+          <>
+            <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus className="size-4" />
+              新建打法
+            </Button>
+          </>
+        }
+      />
 
       <Card>
         <CardContent><div className="-mx-4 -mb-4">

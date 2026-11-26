@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 
 import {
@@ -46,25 +47,31 @@ export function NotificationsPage() {
   };
 
   return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between gap-2">
-        <h1 className="text-lg font-semibold">
-          通知
-          {list.data ? (
-            <span className="ml-2 text-xs font-normal text-muted-foreground">
-              {list.data.total} 条
-            </span>
-          ) : null}
-        </h1>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={markAll.isPending || totalUnread === 0}
-          onClick={() => markAll.mutate()}
-        >
-          全部已读
-        </Button>
-      </div>
+    <div className="space-y-4">
+      <PageHeader
+        title={
+          <>
+            通知
+            {list.data ? (
+              <span className="ml-2 text-xs font-normal text-muted-foreground">
+                {list.data.total} 条
+              </span>
+            ) : null}
+          </>
+        }
+        actions={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={markAll.isPending || totalUnread === 0}
+              onClick={() => markAll.mutate()}
+            >
+              全部已读
+            </Button>
+          </>
+        }
+      />
 
       <div className="flex flex-wrap items-center gap-1">
         <Button
@@ -89,36 +96,31 @@ export function NotificationsPage() {
       </div>
 
       <Card>
-        <CardContent><div className="-mx-4 -mb-4">
-          {list.isLoading ? (
-            <div className="p-3">
-              <TableSkeleton rows={6} />
-            </div>
-          ) : list.isError ? (
-            <ErrorState
-              message="通知加载失败"
-              onRetry={() => void list.refetch()}
-            />
-          ) : items.length === 0 ? (
-            <EmptyState message={unreadOnly ? "没有未读通知" : "还没有通知"} />
-          ) : (
-            items.map((item) => (
-              <NotificationRow
-                key={item.id}
-                item={item}
-                onRead={(id) => markRead.mutate(id)}
-              />
-            ))
-          )}
-        </div></CardContent>
+        <CardContent>
+          <div className="-mx-4 -mb-4">
+            {list.isLoading ? (
+              <div className="p-3">
+                <TableSkeleton rows={6} />
+              </div>
+            ) : list.isError ? (
+              <ErrorState message="通知加载失败" onRetry={() => void list.refetch()} />
+            ) : items.length === 0 ? (
+              <EmptyState message={unreadOnly ? "没有未读通知" : "还没有通知"} />
+            ) : (
+              items.map((item) => (
+                <NotificationRow
+                  key={item.id}
+                  item={item}
+                  onRead={(id) => markRead.mutate(id)}
+                />
+              ))
+            )}
+          </div>
+        </CardContent>
       </Card>
 
       {list.data && list.data.total > PAGE_SIZE ? (
-        <Pagination
-          pagination={list.data}
-          onChange={setPage}
-          unit="条"
-        />
+        <Pagination pagination={list.data} onChange={setPage} unit="条" />
       ) : null}
     </div>
   );
