@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：按 CLI 会话看上下文的读接口（item 243 S2，2026-11-26）
+
+- 背景：S1b 已把「本轮实际用的 CLI 会话 id」落进 `run_prompt.context_session_id`，但读侧只有「一行 prompt」视角（§9.2 的四个端点），回答不了「这个会话一共醒了多少轮、几次全量几次续用、token 涨了多少」。设计稿 `docs/design/agent-context-management.md` §5.5 / §6.3 / §6.4 定了页面要什么，本片只补后端接口，不动 `frontend/`。
+- **四个新端点**（`backend/app/agent/api/admin_context_routes.py`，`tags=["admin-context"]`，权限沿用 `agent:prompt:read`，不新造权限点）：
+  - `GET /api/v1/admin/agents/{agent_id}/context-sessions`：`GROUP BY run_prompt.context_session_id`，一个 CLI 会话一行。**游标分页**（`cursor` + `limit`，默认 20）而不是 page/page_size——聚合列表按 offset 翻页会随新写入漂移；`total` 是会话数。每行给起止（`min/max(ingested_at)`）、`turns`（`count(distinct coalesce(run_id, session_id))`）、`full_used`/`resume_used`（只数 `used=true`）、`unused_full`（未发送的 full 备选，单独一列）、`tokens{total,delta,samples}`（`session->>'total_tokens'` 的末值/末−首/样本数）、`origins{origin:轮数}`、`load_failed`（`session->>'load_failed'='true'` 的行数）、`last_verdict`（最近一条 `used=true` 的 full 的 verdict）、`cli/transport/listener_version`（该组最新一行）。
+  - `GET /api/v1/admin/agents/{agent_id}/context-sessions/{session_key}`：聚合头 + `turns[]`。每轮按 `run_id` 认（老数据没有 run 退回 `session_id`），给 `used`（实际发送的变体，重试取最后一条 `used=true`）、`variants[]`（全部 attempt，含 `used=false`）、`unused_full`、`run_record` 的 state/outcome/failure_reason、`tool_calls`（该 batch 的 `tool_call` 去重计数）。
+  - `GET /api/v1/admin/runs/{run_id}/context`：单轮完整上下文。**`sent[]` 只放 `used=true`，`alternates[]` 放 `used=false` 的 full 备选**（`sent=false`），绝不混一列；`messages{user,assistant}` 来自 `chat_message`；`tools` 按 `call_id` 配对 `tool_call`/`tool_result` 并按 `tool_page`/`tool_page_size` 分页；`gap` 明说缺什么（没有 `used=true` / 没分段 / 平台唤醒轮没有用户消息）。分段按 `sections` 的 start/end 现切，`segment` 按 `who/tools/closing` 标静态、其余标动态。
+  - `GET /api/v1/admin/runs/{run_id}/events`：一轮的原始事件流（`agent_conversation_events`，`sequence` 游标，`kind` 白名单校验），给「看某次 tool_result 全文」用。设计稿 §5.5 只列了前三个；加这个是因为单轮详情默认把 tool_result 截到 600 字符，没有按需取全文的入口，前端就得再要一个「大字段接口」。
+- **老数据不伪造分组**：`context_session_id IS NULL` 的行统一归到 `session_key="__ungrouped__"` 一行（`reported=false`），不按 8 位 prefix 猜会话（S1b 已定：前缀当 id 会让两个会话看起来是同一个）。SQL 侧 `partition by context_session_id` 天然把全部 NULL 当一个分区。
+- **大字段默认摘要**：prompt 正文、user/assistant 消息（8K）、tool_result（600）、事件 payload 都要 `include=content` 才给全文（硬上限 200KB）；`payload` 里的 `content` 被移到独立字段，避免同一段正文出现两遍。
+- **审计**：新增 3 个 action `admin.context.session.read` / `admin.context.run.read` / `admin.context.events.read`（`backend/app/shared/audit/actions.py` 已登记中文名），`subject_type=agent`（复用已登记枚举，`prompt`/`context_session` 还没进前端审计枚举），**detail 只放 id/计数/参数，不放正文**。列表不写审计——翻页会把审计刷成噪音，且列表响应没有任何正文（与 §9.2 的 prompt 列表同口径）。
+- **无迁移**：S1b 的 `context_session_id`/`run_prompt` 索引已够用；`context_repository.py` 用窗口函数 `row_number() over (partition by context_session_id order by ingested_at desc, id desc)` 而不是 `DISTINCT ON`（后者在 SQLAlchemy 2.0 已弃用，`row_number` 的 NULL 分区语义也正好是未分组桶）。
+- 文档：`docs/api-reference.md` 新增「管理端上下文读接口（item 243 S2，只读）」表；`docs/prompt-management.md` 新增 §9.4（口径与「为什么这样分组」）。
+- 验证（本 worktree 原文）：`pytest -q` → **3224 passed, 1 skipped**（skip 是既有的 Windows ACL 用例；worktree 不带 `.env`，先 `load_dotenv('D:/projects/ashare-arena/backend/.env')`）；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)；`python -m scripts.check_changelog_monotonic` → ok。新增用例：`backend/tests/test_agent_context_read.py`（18 条纯函数：同一轮 full没用/resume已用的拆分、重试不算两轮、无 run 退回 session_id、未分组桶、token delta、分段静态/动态、工具配对与分页/截断、游标 roundtrip 与非法值、`include` 非法值 422、四条新路由的权限点）；`backend/tests/test_agent_context_read_db.py`（6 条真库：三组会话分组与 `unused_full`/`load_failed`/`origins`/token 差值、NULL 老数据单独一组、会话详情与轮次倒序、游标翻页不重不漏、路由信封 + 审计落库 + 404/422）。
+- **Codex review（P2×2，已修）**：① `turns_total` 原来取 `len(prompts)`，续用轮有 full+resume 两行会虚报轮数 → 改成 `len(turns)`；② `_sanitize_payload` 原样保留 `payload["text"]`，4000 字正文能绕过 600 字符预览闸 → `text` 提升为统一的 `content` 字段（跟 600 字符 / `include=content` 同一道闸），`thinking`/`delta` 也改成预览 + `<key>_chars`/`<key>_truncated`。两条都补了用例。
+- 未做（有意）：不碰 `frontend/`（S3 的上下文页面另开一片）；不改造 §9.2 的四个老端点（`/prompts/{id}` 仍写 `admin.prompt.read`，两套读法并存，S3 之后再决定是否合并）；不做 `run_prompt`/`agent_conversation_events` 保留期清理（设计稿 §9 列为不做）；不新建 `tool` 表，工具调用继续从事件流配对。
 ### ✅ 已落地：记忆与事件不再注入 prompt，改由工具按需拉（item 243 S4，2026-11-26）
 
 - 背景：设计稿 `docs/design/agent-context-management.md` §4 O1（PR #66）。S1a/S1b（#67）修好了「静态指纹随 access 翻转」的根因，续用已经能连续命中；S4 是在此之上**再砍一轮体积**——每轮不再全量重发 desk / 最近 3 条笔记 / 最近 10 条事件，改由 agent 自己用 `desk_get` / `note_list` / `event_list` 拉。

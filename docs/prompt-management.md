@@ -2,9 +2,9 @@
 title: Prompt 管理（组装 / 上报 / 审计 / 模板）
 aliases: [prompt-management, prompt 审计, prompt 快照, 唤醒 prompt 查看]
 status: draft
-updated: 2026-11-25
+updated: 2026-11-26
 tags: [domain/agent, doc/design]
-code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, frontend/src/pages/admin/AdminAgentsPage.tsx]
+code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/admin_context_routes.py, backend/app/agent/application/context_audit.py, frontend/src/pages/admin/AdminAgentsPage.tsx]
 ---
 
 # Prompt 管理
@@ -408,6 +408,29 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 - 服务端用 `difflib.unified_diff` 生成文本 diff；**截断到 200KB**，超了返回 `truncated=true` 让前端提示。
 - 段级比对按 `key` 对齐（不按顺序），这样「全量 vs 续用」也能比：缺的段标 `missing`，不是 `removed`（语义不同）。
+
+### 9.4 按 CLI 会话看上下文（item 243 S2）
+
+§9.2 的主键是「一行 prompt」，回答不了「这个 CLI 会话一共醒了多少轮、每轮是不是全量重发」。S2 加一组按会话/轮次聚合的只读端点，权限仍是 `agent:prompt:read`：
+
+| 端点 | 主键 | 关键返回 |
+|---|---|---|
+| `GET /api/v1/admin/agents/{agent_id}/context-sessions` | 一个 `context_session_id` 一行 | 起止、`turns`、`full_used`/`resume_used`/`unused_full`、`tokens{total,delta,samples}`、`origins{}`、`load_failed`、`last_verdict`；游标 `cursor` + `limit` |
+| `GET /api/v1/admin/agents/{agent_id}/context-sessions/{session_key}` | 会话 | 聚合头 + `turns[]`（每轮 `used` 变体 / `variants[]` / `unused_full` / `verdict` / `tool_calls`） |
+| `GET /api/v1/admin/runs/{run_id}/context` | 一轮（run） | `sent[]`（`used=true`）与 `alternates[]`（`used=false` 的备选，通常是 full）分开、`messages{user,assistant}`、`tools`（配对 + 分页）、`events.by_kind`、`gap` |
+| `GET /api/v1/admin/runs/{run_id}/events` | 一轮的事件流 | `kind` 过滤 + `sequence` 游标；`content`/`text` 提升为统一正文并默认截断 600 字符，`include=content` 才给全文（每页收到 20 条） |
+
+口径（每条都是踩过的坑，别改）：
+
+- **分组键是 `run_prompt.context_session_id`，不是 `session->>'prefix'`**。历史行只有 8 位前缀，凑不出完整 id；拿前缀当 id 会把两个不同会话并成一个，比「不知道」更坏。`context_session_id IS NULL` 统一进 `session_key="__ungrouped__"` 一行，接口照实给 `reported=false`。
+- **「一轮」用 `run_id` 认，老数据没有 run 时退回 `session_id`（`wake:1234`）**。不能用 `'turn-run-'||run_id` 拼 batch 去 join：人工轮的 batch 是 `turn-<client_message_id>`（§5.4），拼出来永远 join 不上。
+- **`used` 是唯一事实**。一轮里 `full used=false` + `resume used=true` 是「续用轮」，实际发送的是 resume；`full_used` 只数 `used=true` 的 full，未发送的备选单列 `unused_full`，并在详情里放 `alternates`——混在一列会让「换了多少会话」变成「拼了多少次全量」。
+- **token 用 `session->>'total_tokens'`**（CLI 会话累计吞吐），不是 `run_record.token_used`（那是单轮消耗）。`total` 取最新值，`delta` = 末 − 首，`samples` 是取到值的行数——老 listener 没这个字段时是 `null`，不填 0。
+- **大字段默认摘要**：prompt 正文、消息（8K）、tool_result（600）、事件 payload 都要 `include=content` 才给全文（硬上限 200KB）；敏感内容（持仓、本机路径）不进列表响应，也不进审计 detail。
+- **工具调用按 `call_id` 配对**（兼容 `tool_call_id` / `tool_use_id`），缺结果的一条也保留（`result=null` + `status=running/error`），不静默丢掉；`tool_result` 的兜底行带 `unreported=true`。
+
+为什么没有做「事件清理 / 跨 agent 对比 / 在线编辑 prompt」：见设计稿 §9「不做」——本片只补读接口。
+
 
 ## 10. 前端页面
 

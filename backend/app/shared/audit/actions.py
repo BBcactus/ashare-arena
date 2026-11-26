@@ -56,6 +56,9 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "risk.mandate.updated": "修改 Agent 风控参数",
     "admin.apikey.revoke": "吊销 Agent API Key",
     "admin.prompt.read": "查看 Agent 唤醒 prompt",
+    "admin.context.session.read": "查看 Agent 上下文会话详情",
+    "admin.context.run.read": "查看 Agent 单轮上下文",
+    "admin.context.events.read": "查看 Agent 单轮事件流",
     # ---- 管理端：风控 ----
     "admin.risk.kill_switch": "全站熔断开关",
     "admin.risk.breaker.clear": "人工解除熔断",
