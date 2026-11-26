@@ -1613,20 +1613,32 @@ async def event_create(
 
 
 @server.tool(
-    description="读最近事件（合并投递后补上下文）。参数：types 逗号分隔；subject_id 过滤单个标的；"
-    "limit 默认 20、上限 100。返回按时间倒序：fact.items[]（type/subject/payload/created_at）。"
-    "失败：空列表 = 该条件下没有事件，不是接口坏了；放宽 types 再查。"
+    description="读事件流。参数：types 逗号分隔；subject_id 过滤单个标的；limit 默认 20、上限 100；"
+    "since 只要该 ISO 时间（含）之后的事件；after_id 只要 id 大于该值的事件（拿自上次以来的增量用）。"
+    "since 与 after_id 同时给时两个条件都生效（交集），一般只给 after_id。"
+    "返回按时间倒序：fact.items[]（type/subject/payload/created_at）、count。"
+    "失败：空列表 = 该条件下没有事件，不是接口坏了；放宽 types / 去掉 since 再查。"
 )
 async def event_list(
     types: Annotated[str, Field(description="事件类型，逗号分隔，如 trading.order_filled")] = "",
     subject_id: Annotated[str, Field(description="只看某个标的，如 600000")] = "",
     limit: Annotated[int, Field(description="最多几条，默认 20，上限 100", ge=1, le=100)] = 20,
+    since: Annotated[
+        str, Field(description="只要该 ISO 时间（含）之后的事件，如 2026-11-26T09:30:00+08:00")
+    ] = "",
+    after_id: Annotated[
+        int | None, Field(description="只要 id 大于该值的事件（增量拉取，推荐）", gt=0)
+    ] = None,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"limit": limit}
     if types:
         params["types"] = [t.strip() for t in types.split(",") if t.strip()]
     if subject_id:
         params["subject_id"] = subject_id
+    if since:
+        params["since"] = since
+    if after_id is not None:
+        params["after_id"] = after_id
     try:
         data = await _request("GET", "/api/v1/events", params=params)
     except ArenaError as exc:
@@ -1635,7 +1647,9 @@ async def event_list(
     events = fact.get("events") or []
     return {
         "fact": {"items": events, "count": fact.get("count", len(events))},
-        "gap": None if events else "该条件下没有事件｜下一步：放宽 types 或去掉 subject_id",
+        "gap": None
+        if events
+        else "该条件下没有事件｜下一步：放宽 types、去掉 since/after_id 或调大 limit",
         "evidence": "事件中枢持久化事件流（倒序最新在前）",
         "as_of": fact.get("as_of"),
     }

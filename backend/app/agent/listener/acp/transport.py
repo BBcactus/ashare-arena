@@ -819,7 +819,7 @@ async def run_acp_streaming(
 
     **跨轮复用**：`resume_session_id` 非空且 adapter 声明了 `loadSession` 时，先
     `session/load` 接上次的会话，成功后用 `resume_prompt`（增量）而不是 `prompt`
-    （全量四段）。任何失败（不支持/会话不存在/协议错/超时）都降级：
+    （全量 prompt）。任何失败（不支持/会话不存在/协议错/超时）都降级：
     - 普通失败：同一个 adapter 进程里 `session/new` 新开，并给一条 progress；
     - 超时：adapter 可能卡住，杀进程后抛 `AcpReuseTimeout`，由 daemon 换新进程重跑
       （`error_code=reuse_timeout`），不让复用把整轮拖死。

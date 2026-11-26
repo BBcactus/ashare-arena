@@ -329,6 +329,7 @@ class SqlEventStore:
         subject_id: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        after_id: int | None = None,
         viewer_agent_id: int | None = None,
         limit: int = 100,
         offset: int = 0,
@@ -344,6 +345,8 @@ class SqlEventStore:
             stmt = stmt.where(Event.created_at >= since)
         if until:
             stmt = stmt.where(Event.created_at <= until)
+        if after_id is not None:
+            stmt = stmt.where(Event.id > after_id)
         if viewer_agent_id is not None:
             # agent 只该看到「与自己有关」的事件（`docs/agent-bridge.md` §4）：
             # subject 是别的 agent、或 payload.agent_id 是别人的，都不返回。

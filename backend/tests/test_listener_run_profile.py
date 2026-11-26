@@ -18,7 +18,7 @@ from typing import Any
 
 from app.agent.listener import daemon as daemon_mod
 from app.agent.listener.daemon import Listener, ListenerConfig, claim_tier
-from app.agent.listener.prompt import WakeContext
+from app.agent.listener.prompt import EventDelta, WakeContext
 from app.agent.listener.runner import RunResult
 from app.agent.listener.usage import TokenUsage
 
@@ -113,7 +113,7 @@ def _run_dir(tmp_path: Path, session_id: str) -> Path:
 
 async def _patch_context(monkeypatch: Any, listener: Listener) -> None:
     async def fake_context(item: dict[str, Any]):
-        return (_ctx(), {"thesis": ""}, [], [])
+        return (_ctx(), EventDelta(window=2, new=2, since_last_wake=True))
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -354,7 +354,7 @@ async def test_chat_timeout_is_still_blocked_and_never_resumes(
     listener = _listener(tmp_path)
 
     async def chat_context(item: dict[str, Any]):
-        return (_ctx(origin="human:directive", access="full"), {}, [], [])
+        return (_ctx(origin="human:directive", access="full"), EventDelta(window=2, new=2, since_last_wake=True))
 
     monkeypatch.setattr(listener, "_context", chat_context)
 

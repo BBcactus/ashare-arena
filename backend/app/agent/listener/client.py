@@ -405,18 +405,12 @@ class ArenaClient:
             logger.warning("读未处理指令失败（按单条执行）：%s", exc)
             return []
 
-    async def desk(self) -> dict[str, Any]:
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(self._url("/desk"), headers=self._headers)
-                response.raise_for_status()
-                return self._unwrap(response.json()).get("fact") or {}
-        except (httpx.HTTPError, ArenaError) as exc:  # 上下文包缺失不该挡住唤醒
-            logger.warning("读 desk 失败：%s", exc)
-            return {}
+    async def recent_events(self, limit: int = 10) -> list[dict[str, Any]] | None:
+        """最近事件（S4 起 prompt 不再贴内容，只用来算「自上次唤醒新增 N 条」）。
 
-    async def recent_events(self, limit: int = 10) -> list[dict[str, Any]]:
-        """最近事件：合并投递后一次唤醒可能代表一批事件，读回来补全上下文。"""
+        返回 `None` 表示这次没拉到（HTTP 错误/结构不对）——调用方要说「用 event_list 查」，
+        不能把「不知道」写成「0 条」。
+        """
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.get(
@@ -427,22 +421,7 @@ class ArenaClient:
                 response.raise_for_status()
                 return list(self._unwrap(response.json()).get("events") or [])
         except (httpx.HTTPError, KeyError, ValueError):
-            return []
-
-    async def notes(self, limit: int = 3) -> list[dict[str, Any]]:
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(
-                    self._url("/notes"),
-                    params={"limit": limit},
-                    headers=self._headers,
-                )
-                response.raise_for_status()
-                fact = self._unwrap(response.json()).get("fact") or {}
-                return list(fact.get("items") or [])
-        except (httpx.HTTPError, ArenaError) as exc:
-            logger.warning("读 notes 失败：%s", exc)
-            return []
+            return None
 
     async def me(self) -> dict[str, Any]:
         """`GET /agent/me` 的 data 是扁平的（agent_id/name/mandate/auto_level…）。"""

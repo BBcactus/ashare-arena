@@ -21,6 +21,7 @@ from app.agent.domain.prompt import MAX_CONTENT_CHARS, PromptSnapshot, SectionSp
 from app.agent.infrastructure.models import RunPrompt
 from app.agent.listener import daemon as daemon_module
 from app.agent.listener.prompt import (
+    EventDelta,
     PromptSection,
     WakeContext,
     build_prompt,
@@ -43,17 +44,7 @@ MANDATE = {
     "max_daily_loss_pct": 0.03,
     "max_trades_per_day": 8,
 }
-DESK = {
-    "thesis": "半导体设备是主线，等回踩",
-    "open_questions": ["中报预告什么时候出？", "北向还在买吗？"],
-    "watchlist": ["600519", "000001", "300750"],
-}
-NOTES = [
-    {"subject": "600519", "claim": "批价企稳", "confidence": 0.72},
-    {"subject": "300750", "claim": "产能利用率回升", "confidence": 0.61},
-    {"subject": "000001", "claim": "息差见底", "confidence": 0.55},
-    {"subject": "不看", "claim": "超出 3 条上限", "confidence": 0.1},
-]
+#: S4 起记忆（desk / 笔记）与事件内容不再进 prompt，这里只用条数验「自上次唤醒新增 N 条」。
 RECENT = [
     {
         "type": "market.limit_up_pool",
@@ -83,12 +74,13 @@ def _ctx(**overrides) -> WakeContext:
     return WakeContext(**base)
 
 
-#: 与一次性脚本 `gen_prompt_golden.py`（改造前实现生成）逐字对应
+#: 与一次性脚本 `gen_prompt_golden.py` 逐字对应。S4（删 memory / recent 两段）时按新实现
+#: 整体重生成了一次——段结构变了 agent 会换一次会话，这属于预期内的行为变更。
 CASES = {
     "trading_held_full_context": (
         _ctx(),
-        {"desk": DESK, "notes": NOTES, "owner_notes": OWNER, "recent": RECENT},
-        {"owner_notes": OWNER},
+        {"owner_notes": OWNER, "event_delta": EventDelta(len(RECENT), len(RECENT), True)},
+        {"owner_notes": OWNER, "event_delta": EventDelta(len(RECENT), len(RECENT), True)},
     ),
     "trading_full_plain": (
         _ctx(
@@ -115,8 +107,8 @@ CASES = {
             mandate={},
             max_held_orders_per_day=None,
         ),
-        {"desk": {"thesis": "空仓等信号"}, "notes": None, "owner_notes": "", "recent": []},
-        {"owner_notes": ""},
+        {},
+        {},
     ),
     "non_trader_research": (
         _ctx(
@@ -134,12 +126,8 @@ CASES = {
                 "requires_evidence": True,
             },
         ),
-        {
-            "desk": {"open_questions": ["AI 服务器订单能见度"]},
-            "notes": NOTES[:1],
-            "owner_notes": OWNER,
-        },
-        {"owner_notes": OWNER},
+        {"owner_notes": OWNER, "event_delta": EventDelta(0, 0, True)},
+        {"owner_notes": OWNER, "event_delta": EventDelta(0, 0, True)},
     ),
     "non_trader_risk_no_owner": (
         _ctx(
@@ -154,8 +142,8 @@ CASES = {
             output_contract={},
             mandate={},
         ),
-        {"desk": None, "notes": [], "owner_notes": "", "recent": RECENT[:2]},
-        {"owner_notes": ""},
+        {"event_delta": EventDelta(2, 2, True)},
+        {},
     ),
 }
 

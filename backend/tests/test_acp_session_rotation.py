@@ -245,10 +245,12 @@ async def test_daemon_rotates_on_agent_request_and_hands_off_summary(
     outcome = await listener._run_session(_ITEM)
 
     assert outcome is not None and outcome.outcome == "acted"
-    # 不复用旧会话：按新会话说 full prompt，并把交接摘要接在四段上下文之后
+    # 不复用旧会话：按新会话说 full prompt，并把交接摘要接在整份上下文之后
     assert calls[0]["resume_session_id"] == ""
     assert calls[0]["prompt"].count("## 交接摘要") == 1
-    assert calls[0]["prompt"].index("## 四、") < calls[0]["prompt"].index("## 交接摘要")
+    assert calls[0]["prompt"].index("## 收尾（必须）") < calls[0]["prompt"].index(
+        "## 交接摘要"
+    )
     assert "agent 请求：话题换了" in calls[0]["prompt"]
     assert "[user] 旧话题的开头" in calls[0]["prompt"]
     # 旧记录先归档到 history，再清 acp 键（顺序与 /new 一致）

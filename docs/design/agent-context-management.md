@@ -379,7 +379,7 @@ owner 发言（origin=human:N → access=full）
 | **S1b** | `run_prompt.context_session_id` 列 + 上报实际 CLI 会话 id + 索引；`session_info` 补 `load_failed` | 迁移 | 否 | 1 天 |
 | **S2** | 后端读接口：context-sessions 列表 / session 详情 / 单轮详情 / 事件分页；复用 `agent:prompt:read` + 审计 | S1b（分组可靠）；S1a 可选 | 否 | 2 天 |
 | **S3** | 前端：tab 改名、session 列表、session 详情独立路由、单轮详情、未发送 full 折叠 | S2 | 视觉/IA 可先给 owner 看 | 2-3 天 |
-| **S4** | 可选：从新建会话的 prompt 删 `memory`+`recent`，改用 `desk_get`/`note_list`/`event_list`；`event_list` 加 `since`/`after_id`；A/B 度量 | S1a | **是**：是否接受每轮多几次工具调用 | 1-2 天 + 观察 |
+| **S4** ✅ | 已落地：从 prompt 删 `memory`+`recent`，改用 `desk_get`/`note_list`/`event_list`；`event_list` 加 `since`/`after_id`；`situation` 只留计数提示。A/B 判据见 changelog 同条目 | S1a | 已拍板 | 1 天 + 观察 |
 | **S5** | 保留/清理任务：`run_prompt` 90 天、事件 90 天或 tool_result 截断 | S2 | **是**：保留天数/是否截断正文 | 1 天 |
 
 **建议 owner 先确认的三件事：**

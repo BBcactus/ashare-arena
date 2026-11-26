@@ -72,6 +72,7 @@ class EventStorePort(Protocol):
         subject_id: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        after_id: int | None = None,
         viewer_agent_id: int | None = None,
         limit: int = 100,
         offset: int = 0,
@@ -81,6 +82,9 @@ class EventStorePort(Protocol):
         `viewer_agent_id` 是「谁在读」：带它时只返回这个 agent 有资格看到的事件
         （subject 是别的 agent、或 payload.agent_id 是别人的，都过滤掉）。过滤放在
         SQL 里做，`limit/offset` 的分页语义才不会被事后裁剪打乱。
+
+        `since`（含）与 `after_id`（`id > after_id`）是增量拉取的两个入口：给 `after_id`
+        不会因时钟偏差漏事件，给 `since` 不用先知道 id。两个同时给是**交集**。
         """
 
     async def list_events_by_ids(self, ids: Sequence[int]) -> list[EventRecord]:
