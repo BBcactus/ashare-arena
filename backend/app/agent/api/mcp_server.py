@@ -240,6 +240,10 @@ CODE_HINT: dict[str, str] = {
     "strategy.role.name_conflict": "换一个角色名，或用 role_get 看已存在的定义",
     "strategy.role.invalid_mandate": "mandate 四个字段都要给："
     "max_position_pct/max_gross_pct/max_daily_loss_pct 在 (0,1]、max_trades_per_day>=0",
+    # item 236 D1：apikey 有效但没有用户通道权限（资金管理等 owner-only 操作）。
+    # 与 auth.token_invalid 分开——那个才是凭证真坏了，别引 agent 去查 key/重新登录。
+    "auth.forbidden": "你的 apikey 有效，但这是 owner 用户接口：资金分配/转出等只有 owner "
+    "能操作；不要重试，把这件事留给 owner 在用户端做",
     "forbidden": "预设角色/打法只有管理员能改；要自定义请 POST 一个新建",
     "playbook.preset_protected": "预设打法是公共基线，删不了；"
     "要停用就 playbook_update 把 status 改成 draft",
@@ -447,7 +451,7 @@ async def order_place(
     "失败：order.already_filled 撤不了，改查 trade_query；order.state_changed 重新查单。"
 )
 async def order_cancel(
-    order_id: Annotated[int, Field(description="委托 id", ge=1)],
+    order_id: Annotated[int, Field(description="委托 id（整数）", ge=1)],
     account_id: AccountId = None,
 ) -> dict[str, Any]:
     try:
@@ -461,12 +465,13 @@ async def order_cancel(
     description="查单。传 order_id 查单笔；不传返回当日全部委托（含状态与未成交原因）。"
     "何时用：下单/撤单后确认状态；别用 trade_query 查未成交单。"
     "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
-    "返回：单笔字段或 fact.items[]，每行 order_id/code/side/price/qty/filled_qty/status/reason；"
-    "另回显 account_id/account_name/source。"
+    "返回：单笔字段或 fact.items[]，每行 id（委托主键）/code/side/price/qty/filled_qty/status/reason；"
+    "另回显 account_id/account_name/source。注意 items[] 里没有 order_id——那是 trade_query "
+    "的字段（成交指向的委托）；委托本身用 id。"
     "失败：order.not_found 表示 id 不对或不属于你（或不在指定户上），去掉参数查当日列表。"
 )
 async def order_query(
-    order_id: Annotated[int | None, Field(description="委托 id；省略则查当日全部", ge=1)] = None,
+    order_id: Annotated[int | None, Field(description="委托 id（整数）；省略则查当日全部", ge=1)] = None,
     account_id: AccountId = None,
 ) -> dict[str, Any]:
     try:
@@ -485,7 +490,8 @@ async def order_query(
     description="成交回报：当日逐笔成交。何时用：下单后确认是否真的成交、算实际费用。"
     "与 order_query 分工：那边看委托状态，这边看已成交明细。"
     "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
-    "返回：fact.items[]，每行 code/side/price/qty/fee/traded_at/order_id；"
+    "返回：fact.items[]，每行 id（成交主键）/code/side/price/qty/fee/traded_at/order_id"
+    "（该笔成交指向的委托，可拿去 order_query 查委托终态）；"
     "另回显 account_id/account_name/source。"
     "失败：空列表表示当日还没有成交，不是数据缺失。"
 )
@@ -1225,16 +1231,28 @@ async def desk_set(
 @server.tool(
     description="排一件惦记的事，到点用 agent.agenda_due 唤醒。due_at 必须是未来 ISO；"
     "question 写到点要回答什么；kind=plan|risk|review|research|opportunity，"
-    "priority 1 高 2 中 3 低。与 wake_schedule 分工：这里惦记事，那里只管时间。"
-    "返回 agenda_id/due_at；due_at 已过会 422，改成未来时间。"
+    "priority 0 低 / 1 中 / 2 高。与 wake_schedule 分工：这里惦记事，那里只管时间。"
+    "返回 agenda_id/due_at；due_at 已过或超过最远 30 天会 422，改成未来 30 天内的时间。"
 )
 async def agenda_add(
     question: Annotated[str, Field(description="到点要回答的问题", min_length=1)],
-    due_at: Annotated[str, Field(description="未来时间，ISO 8601")],
+    due_at: Annotated[
+        str,
+        Field(
+            description="未来时间，ISO 8601；最远 30 天，超出报 422「due_at 最远 30 天」"
+        ),
+    ],
     kind: Annotated[
         str, Field(description="plan|risk|review|research|opportunity，默认 plan")
     ] = "plan",
-    priority: Annotated[int, Field(description="1 高 / 2 中 / 3 低", ge=1, le=3)] = 2,
+    priority: Annotated[
+        int,
+        Field(
+            description="0=低 / 1=中 / 2=高，默认 2（高）；只接受 0–2，超出报 422",
+            ge=0,
+            le=2,
+        ),
+    ] = 2,
 ) -> dict[str, Any]:
     body = {"question": question, "due_at": due_at, "kind": kind, "priority": priority}
     try:
@@ -1252,9 +1270,9 @@ async def agenda_add(
     "失败：别人的/不存在的 agenda_id 404，result_note_id 不是自己的 note 也 404。"
 )
 async def agenda_done(
-    agenda_id: Annotated[int, Field(description="agenda_list 拿到的议程 id")],
+    agenda_id: Annotated[int, Field(description="agenda_list 拿到的议程 id（整数）")],
     result_note_id: Annotated[
-        int | None, Field(description="可选：结论 note 的 id，必须是自己写的")
+        int | None, Field(description="可选：结论 note 的 id（整数），必须是自己写的")
     ] = None,
 ) -> dict[str, Any]:
     body = {"result_note_id": result_note_id}
@@ -1483,7 +1501,7 @@ async def wake_schedule(
     "注意：回不回都该调——沉默和「没收到」在事件流里必须能区分。"
 )
 async def room_noop(
-    room_id: Annotated[int, Field(description="房间 id")],
+    room_id: Annotated[int, Field(description="房间 id（整数）")],
     reason: Annotated[str, Field(description="为什么跳过", max_length=200)] = "",
 ) -> dict[str, Any]:
     body = {"reason": reason}
@@ -1582,7 +1600,7 @@ async def event_list(
     "task.self_assign=不能派给自己。任务通知只叫醒对方，不给对方任何额外权限。"
 )
 async def task_assign(
-    to_agent_id: Annotated[int, Field(description="目标 agent id", gt=0)],
+    to_agent_id: Annotated[int, Field(description="目标 agent id（整数）", gt=0)],
     title: Annotated[str, Field(description="一句话说清要做什么", min_length=1, max_length=120)],
     brief: Annotated[str, Field(description="具体要求/验收标准", max_length=2000)] = "",
     parent_task_id: Annotated[
@@ -1634,7 +1652,7 @@ async def task_list(
     "先 task_list 看当前状态。接受任务不会给你下单权或 full 权限，交易仍按你自己的 mandate 与开关。"
 )
 async def task_accept(
-    task_id: Annotated[int, Field(description="任务 id", gt=0)],
+    task_id: Annotated[int, Field(description="任务 id（整数）", gt=0)],
 ) -> dict[str, Any]:
     try:
         return await _request("POST", f"/api/v1/agent/tasks/{task_id}/accept")
@@ -1649,7 +1667,7 @@ async def task_accept(
     "失败：task.not_owned=不是派给你的；task.invalid_state=已经接受/拒绝了，不要重复调用。"
 )
 async def task_decline(
-    task_id: Annotated[int, Field(description="任务 id", gt=0)],
+    task_id: Annotated[int, Field(description="任务 id（整数）", gt=0)],
     reason: Annotated[str, Field(description="为什么拒绝，一句话", max_length=2000)] = "",
 ) -> dict[str, Any]:
     try:
@@ -1667,7 +1685,7 @@ async def task_decline(
     "失败：task.invalid_state=还没接受或已完成，先 task_accept 或 task_list 看状态。"
 )
 async def task_complete(
-    task_id: Annotated[int, Field(description="任务 id", gt=0)],
+    task_id: Annotated[int, Field(description="任务 id（整数）", gt=0)],
     result: Annotated[str, Field(description="交付说明/产出摘要", max_length=2000)] = "",
 ) -> dict[str, Any]:
     try:
@@ -1855,7 +1873,7 @@ async def contest_list(
     "绑定的那一版，不是最新模板）；contest.not_found 说明 id 不对，先 contest_list。"
 )
 async def contest_get(
-    contest_id: Annotated[int, Field(description="比赛 id", ge=1)],
+    contest_id: Annotated[int, Field(description="比赛 id（整数）", ge=1)],
 ) -> dict[str, Any]:
     try:
         return await _request("GET", f"/api/v1/contests/{contest_id}")
@@ -1870,7 +1888,7 @@ async def contest_get(
     "失败：contest.not_found 先 contest_list；其余按 gap 处理。"
 )
 async def contest_me(
-    contest_id: Annotated[int, Field(description="比赛 id", ge=1)],
+    contest_id: Annotated[int, Field(description="比赛 id（整数）", ge=1)],
 ) -> dict[str, Any]:
     try:
         return await _request("GET", f"/api/v1/contests/{contest_id}/me")
@@ -1886,7 +1904,7 @@ async def contest_me(
     "失败：contest.insufficient_funds 先 account_query；重复报名 409 不要重试。"
 )
 async def contest_join(
-    contest_id: Annotated[int, Field(description="比赛 id", ge=1)],
+    contest_id: Annotated[int, Field(description="比赛 id（整数）", ge=1)],
 ) -> dict[str, Any]:
     try:
         return await _request("POST", f"/api/v1/contests/{contest_id}/join")
@@ -1901,7 +1919,7 @@ async def contest_join(
     "失败：contest.already_started 改用 withdraw；contest.entry_not_found 你本来没报名。"
 )
 async def contest_cancel(
-    contest_id: Annotated[int, Field(description="比赛 id", ge=1)],
+    contest_id: Annotated[int, Field(description="比赛 id（整数）", ge=1)],
 ) -> dict[str, Any]:
     try:
         return await _request("POST", f"/api/v1/contests/{contest_id}/cancel")
@@ -1915,7 +1933,7 @@ async def contest_cancel(
     "返回：fact.status=withdrawn。失败：contest.not_running 看当前状态，别重复调用。"
 )
 async def contest_withdraw(
-    contest_id: Annotated[int, Field(description="比赛 id", ge=1)],
+    contest_id: Annotated[int, Field(description="比赛 id（整数）", ge=1)],
     reason: Annotated[str, Field(description="退赛原因，进审计")] = "",
 ) -> dict[str, Any]:
     try:
@@ -1933,7 +1951,7 @@ async def contest_withdraw(
     "失败：空榜单表示还没有有效账户快照，不是没选手。"
 )
 async def contest_leaderboard(
-    contest_id: Annotated[int, Field(description="比赛 id", ge=1)],
+    contest_id: Annotated[int, Field(description="比赛 id（整数）", ge=1)],
     limit: Annotated[int, Field(description="最多几行，默认 50，上限 200", ge=1, le=200)] = 50,
 ) -> dict[str, Any]:
     params = {"limit": max(1, min(limit, 200))}
@@ -2087,7 +2105,11 @@ async def playbook_create(
     name: Annotated[str, Field(description="中文名，如 突破回踩", min_length=1, max_length=64)],
     template: Annotated[
         dict[str, Any],
-        Field(description="声明式模板，至少含 mode/sizing_pct/stop_loss_pct"),
+        Field(
+            description="声明式模板，至少含 mode/sizing_pct/stop_loss_pct；"
+            "stop_loss_pct 必须是负数（-5 表示亏 5% 走），传正数会 422 "
+            "strategy.playbook.invalid_template"
+        ),
     ],
     description: Annotated[str | None, Field(description="一句话说明适用场景")] = None,
 ) -> dict[str, Any]:
@@ -2212,7 +2234,7 @@ async def capital_pool_get() -> dict[str, Any]:
     "capital.too_many_accounts 已开满 5 个。"
 )
 async def capital_allocate(
-    account_id: Annotated[int, Field(description="账户 id，来自 capital_pool_get 或 account_query")],
+    account_id: Annotated[int, Field(description="账户 id（整数），来自 capital_pool_get 或 account_query")],
     amount: Annotated[float, Field(gt=0, description="分配金额（元），正数")],
 ) -> dict[str, Any]:
     try:
@@ -2232,7 +2254,7 @@ async def capital_allocate(
     "返回转出后池与账户余额。失败：capital.insufficient_cash 账户可用现金不足。"
 )
 async def capital_withdraw(
-    account_id: Annotated[int, Field(description="账户 id，来自 capital_pool_get 或 account_query")],
+    account_id: Annotated[int, Field(description="账户 id（整数），来自 capital_pool_get 或 account_query")],
     amount: Annotated[float, Field(gt=0, description="转出金额（元），正数")],
 ) -> dict[str, Any]:
     try:
@@ -2261,7 +2283,10 @@ async def playbook_update(
     key: Annotated[str, Field(description="打法 key，如 daban", min_length=2, max_length=64)],
     template: Annotated[
         dict[str, Any] | None,
-        Field(description="新的声明式模板（整段替换），省略=不改"),
+        Field(
+            description="新的声明式模板（整段替换），省略=不改；至少含 "
+            "mode/sizing_pct/stop_loss_pct，stop_loss_pct 必须是负数（-5 表示亏 5% 走）"
+        ),
     ] = None,
     description: Annotated[str | None, Field(description="一句话说明，省略=不改")] = None,
     name: Annotated[

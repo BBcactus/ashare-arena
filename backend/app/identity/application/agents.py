@@ -71,6 +71,11 @@ def hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
+#: agent apikey 的固定前缀。签发与「凭证类型判定」（`require_user` 区分 apikey/JWT）共用，
+#: 别在两处各写一个字面量——改前缀时只改这里。
+APIKEY_PREFIX = "zt_"
+
+
 def new_secret(prefix: str = "") -> str:
     return f"{prefix}{secrets.token_urlsafe(32)}"
 
@@ -246,7 +251,7 @@ class ExchangePairingCode:
             for key in await self.repo.list_api_keys(agent.principal_id):
                 if key.status == ApiKeyStatus.ACTIVE:
                     await self.repo.revoke_api_key(key.id, now)
-        plain = new_secret("zt_")
+        plain = new_secret(APIKEY_PREFIX)
         api_key = await self.repo.create_api_key(
             principal_id=pairing.principal_id,
             key_hash=hash_secret(plain),
@@ -279,7 +284,7 @@ class IssueApiKey:
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
-        plain = new_secret("zt_")
+        plain = new_secret(APIKEY_PREFIX)
         api_key = await self.repo.create_api_key(
             principal_id=agent.principal_id,
             key_hash=hash_secret(plain),
@@ -750,6 +755,7 @@ def _to_decimal(value: float | str) -> Decimal:
 
 
 __all__ = [
+    "APIKEY_PREFIX",
     "AgentProfileUpdate",
     "Authenticate",
     "CreateAgent",
