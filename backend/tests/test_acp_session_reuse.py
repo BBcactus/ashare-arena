@@ -430,7 +430,7 @@ def _daemon(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-1"}), {"thesis": ""}, [], [])
+        return (_ctx(event_payload={"batch_id": "turn-1"}), 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
     return listener
@@ -521,8 +521,8 @@ async def test_daemon_reuses_previous_session_with_resume_prompt(
     assert outcome is not None and outcome.outcome == "acted"
     assert len(calls) == 1
     assert calls[0]["resume_session_id"] == "sess-old"
-    assert "## 四、" in calls[0]["prompt"]
-    assert "## 四、" not in calls[0]["resume_prompt"]
+    assert "## 一、你是谁" in calls[0]["prompt"]
+    assert "## 一、你是谁" not in calls[0]["resume_prompt"]
     assert _done_payload(client)["timing"]["acp_session_reused"] is True
 
     stored = decode_record(client.sessions[session_key("claude")])
@@ -590,7 +590,7 @@ async def test_daemon_dirty_record_falls_back_to_new_session(
 
     assert outcome is not None and outcome.outcome == "acted"
     assert calls[0]["resume_session_id"] == ""
-    assert "## 四、" in calls[0]["prompt"]
+    assert "## 一、你是谁" in calls[0]["prompt"]
     # 脏数据在开头就被清掉，不是拿来试 load
     assert client.session_writes[0] == ""
     stored = decode_record(client.sessions[session_key("claude")])

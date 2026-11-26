@@ -11,6 +11,30 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：记忆与事件不再注入 prompt，改由工具按需拉（item 243 S4，2026-11-26）
+
+- 背景：设计稿 `docs/design/agent-context-management.md` §4 O1（PR #66）。S1a/S1b（#67）修好了「静态指纹随 access 翻转」的根因，续用已经能连续命中；S4 是在此之上**再砍一轮体积**——每轮不再全量重发 desk / 最近 3 条笔记 / 最近 10 条事件，改由 agent 自己用 `desk_get` / `note_list` / `event_list` 拉。
+- **删两段**：`backend/app/agent/listener/prompt.py` 的 `build_prompt_sections()` 去掉 `memory`（原「## 四、上次你留了什么」，desk + 笔记）与 `recent`（原「## 最近事件」，最近 10 条 + 「还有 N 条」）两段；`_recent()`、`_last_time()`、`PROMPT_FOLDED_NOTES`、`PROMPT_FOLDED_EVENTS`、`SECTION_SOURCES` 里的 `desk+note` / `event.recent` 一并删除。`build_resume_sections()` 本来就没有这两段（核对过），只是补上同样的计数提示。`STATIC_SECTION_KEYS`（`who` / `tools` / `closing`）不动；`owner_notes` 仍全量 + 续用都发（只读契约）。段序变成 who / situation / tools / owner_notes / closing，owner 指令从「五」改回「四」（删段后不留缺号）。
+- **只留一行计数**：新增 `EVENT_INCREMENT_WINDOW = 10` 与 `_event_hint(count)`，插在 `situation` 的 `_directive_lines` 之后、授权块之前，原文：
+  - 有增量：`- 自上次唤醒新增 2 条事件，用 \`event_list\` 查`
+  - 顶到窗口：`- 自上次唤醒新增至少 10 条事件（只看了最近 10 条），用 \`event_list\` 查`（不把「还有更多」说成准确值）
+  - 没有：`- 自上次唤醒没有新事件`
+  - 拉取失败：`- 事件增量用 \`event_list\` 查（\`since\` 传上次的时间、\`after_id\` 传上次看到的最大事件 id）`
+  - **计数怎么算**：`daemon._context()` 调一次 `client.recent_events(limit=10)`（`GET /events?limit=10`，与删掉的 `recent` 段同一份数据），N = 返回条数；`client.recent_events()` 的失败返回值由 `[]` 改成 `None`（S4 起「0 条」是事实、「拉不到」是未知，不能混），所以 `_context()` 返回 `(WakeContext, int | None)`，`None` 走最后那条只说入口的话。顺带省掉每轮两次 HTTP（`desk()` / `notes()`）。
+- **`event_list` 加增量参数**：`backend/app/agent/api/mcp_server.py` 的 `event_list` 新增 `since`（ISO 字符串，含边界）与 `after_id`（int，`id >`），与 `types` / `subject_id` / `limit` 共存，空值不传给 REST；描述写明「拿自上次以来的增量用」。`backend/app/shared/events/api/routes.py` 的 `GET /events` 与 `SqlEventStore.list_events()` / `EventStorePort.list_events()` 同步加 `since` / `after_id`（store 里 `Event.created_at >= since`、`Event.id > after_id`）。**两个同时给是交集**（SQL 两个 where 都生效）；一般只给 `after_id`——不受时钟偏差影响；只知道时间、不知道 id 时用 `since`。
+- **预算裁剪退化**：记忆/事件段删掉后，`_trim_prompt_sections()` 只剩 tools 两种裁法（先丢说明段，再截尾部），`who` / `situation` / `owner_notes` / `closing` 照旧永不裁；参数 `desk` / `notes` / `recent` 随之删除。
+- **行为变更（合并后必读）**：段结构与静态段不变量变了 → `static_fingerprint` 变，**重启 listener 后每个 agent 会换一次会话**（`session/new` + 全量），这是预期的一次性成本，之后续用照常命中。
+- **A/B 判据**（合并后看 2–3 天，基线 = 合并前一周）：
+  1. `run_prompt` 的 `context_sessions`：每会话轮数应上升（全量占比下降），`verdict=system 段变更` 应只剩一次性那一批。
+  2. 每轮 MCP 调用数（`tool_result` 计数 / 事件流）：每轮 +1~3 次属预期（`desk_get` / `note_list` / `event_list`）；连续多轮 0 次说明 agent 根本没拉 → 这是要回滚的信号。
+  3. `wake_done` 的 `acted` / `noop` 比例：acted 率明显下滑、或出现「不知道最近事件」类的重复劳动，视为漏事件。
+  4. `event_list` 调用里带 `after_id` / `since` 的比例：长期 0 说明 agent 没用增量、在反复拉全量。
+  **回滚方式**：把 `memory` / `recent` 两段注回 `build_prompt_sections()`（`_recent` / `_last_time` 从 git 历史取回），计数提示留着也无害；**无数据迁移、无 schema 变更**，重启 listener 即生效。`event_list` 的 `since` / `after_id` 是纯新增参数，回滚后可继续留着。
+- 文档：`docs/agent-listener.md`（§5 prompt 分段 + §18.1 静态/动态段清单 + 新增「记忆与事件不自注入」条）、`docs/mcp-tools.md`（`event_list` 行 + 参数边界）、`docs/design/agent-context-management.md`（S4 分片表标 ✅）、本篇。
+- 验证（本 worktree 原文）：`pytest -q` → **3206 passed, 1 skipped**（skip 是既有的 Windows ACL 用例；worktree 不带 `.env`，先 `cp D:/projects/ashare-arena/backend/.env backend/.env`，否则真库用例连 `postgres` 会认证失败）；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)；`python -m scripts.check_changelog_monotonic` → ok。新增/改写用例：`tests/test_prompt_memory_cap.py`（整份重写：新 prompt 段集合 = who/situation/tools/owner_notes/closing、不含 `## 四、上次你留了什么` / `## 最近事件`、`situation` 四种计数文案、续用轮也带计数、超预算只裁 tools、`who`/`situation`/`owner_notes`/`closing` 永不裁、`=0` 关闭裁剪）、`tests/test_listener.py`（旧 memory/recent 断言改成「不含这两段 + 有计数与 `event_list` 入口」；段序标记改用 `## 收尾（必须）`）、`tests/test_mcp_event_list.py`（新增：默认参数逐字不变、`since` / `after_id` 透传、与 `types` / `subject_id` 共存）、`tests/test_agent_events_scope.py`（新增：`after_id` 只回更新的、`since` 含边界、两个同时给是交集）、`tests/test_agent_prompt_audit.py` + `tests/prompt_golden.json`（golden 按新实现整体重生成，`trading_held_full_context` 的 full sha256 `90a1d8cd…` → `1672f3bb…`、resume `be675de5…` → `4ff027ae…`）、`tests/test_acp_session_reuse.py` / `tests/test_acp_session_rotation.py` / `tests/test_listener_run_profile.py` / `tests/test_prompt_static_hash.py`（`_context` 假实现返回值改成二元组；「全量标记」从 `## 四、` 改成 `## 一、你是谁` / `## 收尾（必须）`）。
+- 未做（有意）：不碰 `frontend/`；不新增迁移（`since` / `after_id` 只走已有 `Event.created_at` / `Event.id` 索引）；`owner_notes` 不改成工具（只读契约，见设计稿 §4）；`prompt_audit.py` / `prompt_report.py` 对分段 key 是通用透传，无需改；真机 A/B 要 owner 合并、重启 listener 后积 2–3 天数据再判。
+
+
 ### ✅ 已落地：prompt 静态段去授权依赖 + CLI 会话 id 落库（item 243 S1a/S1b，2026-11-26）
 
 - 背景：设计稿 `docs/design/agent-context-management.md`（PR #66）实测，同一 agent 每 2 轮就有一次全量重发——63 行 `run_prompt` 里 15 次全量，其中 **10 次**的 verdict 是「system 段变更」。根因是 `backend/app/agent/listener/prompt.py:417` 的 `_tools()` 里混了一句随 `access` 变的 `order_place` 说明（`held` 时 75 字、`full` 时 6 字），于是 `static_fingerprint` 每换一次唤醒来源就翻转 → `session_reuse.reuse_verdict` 判「system 段变更」→ 放弃复用、`session/new` 重发全量。

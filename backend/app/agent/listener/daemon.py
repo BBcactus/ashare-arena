@@ -799,10 +799,11 @@ class Listener:
 
     async def _context(
         self, item: dict[str, Any]
-    ) -> tuple[WakeContext, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-        desk = await self.client.desk()
-        notes = await self.client.notes(limit=3)
+    ) -> tuple[WakeContext, int | None]:
+        # S4：记忆（desk / 笔记）与事件内容不再进 prompt，agent 用工具按需拉。
+        # 事件只留「最近 N 条」给 situation 的计数提示；拉不到时给 None，别说成 0。
         recent = await self.client.recent_events(limit=10)
+        recent_count = None if recent is None else len(recent)
         me = await self.client.me()
         return WakeContext(
             agent_id=int(item.get("agent_id") or self.config.agent_id),
@@ -824,7 +825,7 @@ class Listener:
             # item 242：本地工具总闸由服务端下（配置中心 agent.local_tools_allowed）。
             # 老服务端不回这个键 → 默认放行，与 owner「直接全放行」的口径一致。
             local_tools_allowed=me.get("local_tools_allowed", True) is not False,
-        ), desk, notes, recent
+        ), recent_count
 
     async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:
         """把这一轮要处理的未处理用户消息合并成一份 payload（离线队列）。
@@ -1065,7 +1066,7 @@ class Listener:
             resumes_used = 0
         resume_budget = max(0, claim_resumes - resumes_used)
 
-        ctx, desk, notes, recent = await self._context(item)
+        ctx, recent_count = await self._context(item)
         owner_notes = ""
         if self.config.notes_path and self.config.notes_path.exists():
             owner_notes = self.config.notes_path.read_text(encoding="utf-8")
@@ -1080,7 +1081,7 @@ class Listener:
         # 会话」。system 提示词只在会话新建时注入一次，指纹变了就换会话，否则旧会话会带着
         # 过期契约继续跑，前缀缓存也命中不了。
         static_text = split_prompt(
-            ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+            ctx, owner_notes=owner_notes, recent_count=recent_count
         ).static
         static_hash = static_fingerprint(static_text)
         logger.info(
@@ -1223,7 +1224,7 @@ class Listener:
                 if isinstance(usage, TokenUsage):
                     await on_usage(usage)
 
-        # 续用上一轮 CLI 会话（优化项 C）：只补增量 prompt，不重灌四段上下文。
+        # 续用上一轮 CLI 会话（优化项 C）：只补增量 prompt，不重灌全量上下文。
         resume_id = (
             await self.client.cli_session(cli)
             if preset.resume and active.profile.is_cli
@@ -1356,22 +1357,22 @@ class Listener:
             )
             command = (resumed_command or preset.command) + extra_args
             # item 227：静态段（你是谁 / 工具 / 收尾）与动态段（现在什么情况 /
-            # 上次留了什么 / 交接）分开攒。能走 system 通道的客户端就别每轮在用户
+            # owner 指令 / 交接）分开攒。能走 system 通道的客户端就别每轮在用户
             # 消息里重念一遍固定内容；探测不到能力的客户端仍发整份 full（字节不变）。
             full_split = split_prompt(
                 ctx,
-                desk=desk,
-                notes=notes,
                 owner_notes=owner_notes,
-                recent=recent,
+                recent_count=recent_count,
                 handoff=handoff,
             )
             full_prompt = full_split.full
             full_sections = list(full_split.sections)
-            # 复用命中时只补增量（上一轮的会话里已经有四段上下文）；load 失败时
+            # 复用命中时只补增量（上一轮的会话里已经有全量上下文）；load 失败时
             # transport 会退回 full_prompt，所以这里两份都要备着。
             resume_sections = (
-                build_resume_sections(ctx, owner_notes=owner_notes)
+                build_resume_sections(
+                    ctx, owner_notes=owner_notes, recent_count=recent_count
+                )
                 if (resumed_command or (use_acp and acp_reuse_id))
                 else []
             )

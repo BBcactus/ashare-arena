@@ -51,10 +51,10 @@ def _ctx(**kwargs) -> WakeContext:
     return WakeContext(**base)
 
 
-def test_prompt_has_four_sections_in_order() -> None:
+def test_prompt_sections_are_in_order() -> None:
     prompt = build_prompt(_ctx())
 
-    marks = ["## 一、你是谁", "## 二、现在什么情况", "## 三、你能用什么工具", "## 四、上次你留了什么"]
+    marks = ["## 一、你是谁", "## 二、现在什么情况", "## 三、你能用什么工具", "## 收尾（必须）"]
     positions = [prompt.index(mark) for mark in marks]
     assert positions == sorted(positions)
     assert "阿武" in prompt
@@ -92,26 +92,33 @@ def test_prompt_held_quota_comes_from_context() -> None:
     assert "每日自主下单上限以服务端返回为准" in build_prompt(_ctx(access="held"))
 
 
-def test_prompt_includes_desk_notes_and_owner_rules() -> None:
-    prompt = build_prompt(
-        _ctx(),
-        desk={"thesis": "主线在算力", "open_questions": ["成交量能不能续"], "watchlist": ["600000"]},
-        notes=[{"subject": "浦发", "claim": "换手不足", "confidence": 0.6}],
-        owner_notes="不追高，单票不超过 15%。",
-    )
+def test_prompt_includes_owner_rules_but_not_memory() -> None:
+    """S4：记忆与事件不再注入（agent 用 desk_get / note_list / event_list 拉）。"""
+    prompt = build_prompt(_ctx(), owner_notes="不追高，单票不超过 15%。")
 
-    assert "主线在算力" in prompt
-    assert "成交量能不能续" in prompt
-    assert "换手不足" in prompt
-    assert "## 五、owner 的持久指令（只读，不许改）" in prompt
+    assert "## 四、owner 的持久指令（只读，不许改）" in prompt
     assert "不追高，单票不超过 15%。" in prompt
+    # 记忆段（desk / 笔记）与最近事件段都不在了
+    assert "## 四、上次你留了什么" not in prompt
+    assert "## 最近事件" not in prompt
 
 
-def test_prompt_without_memory_says_so() -> None:
+def test_prompt_without_owner_notes_has_no_memory_section() -> None:
     prompt = build_prompt(_ctx())
 
-    assert "你还没有留下任何东西" in prompt
-    assert "## 五、owner 的持久指令" not in prompt
+    assert "你还没有留下任何东西" not in prompt
+    assert "owner 的持久指令" not in prompt
+
+
+def test_prompt_situation_reports_event_increment_only() -> None:
+    """只给计数与入口，不贴事件内容（计数 = listener 拉回的最近事件条数）。"""
+    prompt = build_prompt(_ctx(), recent_count=2)
+
+    assert "自上次唤醒新增 2 条事件，用 `event_list` 查" in prompt
+    # 顶到窗口时说「至少」，不把「还有更多」说成准确值
+    assert "自上次唤醒新增至少 10 条事件" in build_prompt(_ctx(), recent_count=10)
+    assert "自上次唤醒没有新事件" in build_prompt(_ctx(), recent_count=0)
+    assert "事件增量用 `event_list` 查" in build_prompt(_ctx(), recent_count=None)
 
 
 async def test_run_cli_feeds_prompt_through_stdin(tmp_path: Path) -> None:
@@ -234,8 +241,8 @@ def test_listener_exits_when_legacy_lock_is_held(tmp_path: Path, monkeypatch) ->
         holder.release()
 
 
-def test_prompt_lists_recent_events_when_coalesced() -> None:
-    """一次唤醒可能代表一批事件（合并投递），prompt 必须把这一批列出来。"""
+def test_prompt_does_not_inline_merged_event_batch() -> None:
+    """一次唤醒代表一批事件时，也只说「新增 N 条」——内容让 agent 自己用 event_list 拉。"""
     ctx = WakeContext(
         agent_id=2,
         agent_name="阿戊",
@@ -247,27 +254,11 @@ def test_prompt_lists_recent_events_when_coalesced() -> None:
         mandate={"max_position_pct": 0.2},
         now_text="2026-11-20 10:30:00",
     )
-    recent = [
-        {
-            "type": "market.limit_up",
-            "subject_id": "600001",
-            "payload": {"name": "甲"},
-            "as_of": "2026-11-20T10:29:00+08:00",
-        },
-        {
-            "type": "market.break_board",
-            "subject_id": "600002",
-            "payload": {},
-            "as_of": "2026-11-20T10:28:00+08:00",
-        },
-    ]
-    prompt = build_prompt(ctx, recent=recent)
+    prompt = build_prompt(ctx, recent_count=2)
 
-    assert "## 最近事件" in prompt
-    assert "market.limit_up · 600001 甲" in prompt
-    assert "market.break_board · 600002" in prompt
-    assert prompt.index("## 四、") < prompt.index("## 最近事件")
-    assert prompt.index("## 最近事件") < prompt.index("## 收尾")
+    assert "自上次唤醒新增 2 条事件" in prompt
+    assert "## 最近事件" not in prompt
+    assert "market.break_board" not in prompt
 
 
 # -- turn 事件映射（新链路：listener 只写事件，不拼消息）------------------------
@@ -422,12 +413,7 @@ async def test_run_session_uses_turn_events_when_batch_present(
     listener.client = client
 
     async def fake_context(item):
-        return (
-            _ctx(event_payload={"batch_id": "turn-m4"}),
-            {"thesis": ""},
-            [],
-            [],
-        )
+        return (_ctx(event_payload={"batch_id": "turn-m4"}), 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -495,7 +481,7 @@ async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypat
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-acp"}), {"thesis": ""}, [], [])
+        return (_ctx(event_payload={"batch_id": "turn-acp"}), 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -525,9 +511,9 @@ async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypat
     record = decode_record(client.session_writes[0])
     assert record is not None and record.session_id == "sess-acp"
     assert record.stop_reason == "end_turn"
-    # 没有可复用的上一轮会话：这次没请求 load，prompt 是全量四段
+    # 没有可复用的上一轮会话：这次没请求 load，prompt 是全量（带身份段）
     assert seen["resume_session_id"] == ""
-    assert "## 四、" in str(seen["prompt"])
+    assert "## 一、你是谁" in str(seen["prompt"])
     assert client.batches[-1][1]["payload"]["timing"]["acp_session_reused"] is False
     # 传给 ACP 的 MCP 配置里要带竞技场端点与 session 头
     servers = seen["mcp_servers"]
@@ -558,7 +544,7 @@ async def test_run_session_acp_missing_adapter_writes_error(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-acp2"}), {"thesis": ""}, [], [])
+        return (_ctx(event_payload={"batch_id": "turn-acp2"}), 2)
 
     listener._context = fake_context  # type: ignore[method-assign]
 
@@ -587,7 +573,7 @@ async def test_run_session_acp_unknown_transport_is_per_turn_error(tmp_path: Pat
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-acp3"}), {"thesis": ""}, [], [])
+        return (_ctx(event_payload={"batch_id": "turn-acp3"}), 2)
 
     listener._context = fake_context  # type: ignore[method-assign]
 
@@ -628,7 +614,7 @@ def _auto_listener(tmp_path: Path, transport: str = "auto"):
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-auto"}), {"thesis": ""}, [], [])
+        return (_ctx(event_payload={"batch_id": "turn-auto"}), 2)
 
     listener._context = fake_context  # type: ignore[method-assign]
     return listener, client
@@ -799,7 +785,7 @@ async def test_run_session_rejects_raw_stream_json_instead_of_done(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-m5"}), {"thesis": ""}, [], [])
+        return (_ctx(event_payload={"batch_id": "turn-m5"}), 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -860,7 +846,7 @@ async def test_run_session_reports_token_usage_to_done(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={}), {"thesis": ""}, [], [])
+        return (_ctx(event_payload={}), 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -916,7 +902,7 @@ async def test_run_session_reports_cutoff_usage_as_blocked(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={}), {"thesis": ""}, [], [])
+        return (_ctx(event_payload={}), 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -953,7 +939,7 @@ async def test_run_session_falls_back_to_legacy_without_batch(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={}), {"thesis": ""}, [], [])
+        return (_ctx(event_payload={}), 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -1334,7 +1320,7 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     _seed_static_hash(client, ctx)
 
     async def fake_context(item):
-        return (ctx, {}, [], [])
+        return (ctx, 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -1394,7 +1380,7 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     _seed_static_hash(client, ctx)
 
     async def fake_context(item):
-        return (ctx, {}, [], [])
+        return (ctx, 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -1447,7 +1433,7 @@ async def test_run_session_cancel_writes_error_without_retry(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-c3"}), {}, [], [])
+        return (_ctx(event_payload={"batch_id": "turn-c3"}), 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 

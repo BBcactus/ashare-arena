@@ -118,7 +118,7 @@ def _listener(
     pending = list(contexts)
 
     async def fake_context(item: dict) -> tuple:
-        return (pending.pop(0), {}, [], [])
+        return (pending.pop(0), 2)
 
     listener._context = fake_context  # type: ignore[method-assign]
     return listener, client

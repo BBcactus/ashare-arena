@@ -202,7 +202,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 51 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
 | 52 | `wake_done` | session_id, outcome, summary, next_at? | 每轮必须调；不调到该任务类型的超时上限（会话档默认 6 小时）记 timeout 并重排 |
 | 53 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
-| 54 | `event_list` | types?, subject_id?, limit=20 | 读最近事件（倒序，上限 100） |
+| 54 | `event_list` | types?, subject_id?, limit=20, since?, after_id? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集 |
 | 55 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
 | 56 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
 | 57 | `room_noop` | room_id, reason? | 跳过群聊摘要（digest 房免 @ 的显式放弃）：只落审计、**不投事件**，所以跳过本身不会触发下一轮；不调也可以，调了 owner 能在审计里看到你为什么没回 |
@@ -212,6 +212,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。
 - `wake_done.outcome`：`acted`（做了事）/`noop`（没动）/`blocked`（被拒）/`partial`（跑到本角色档位上限被中止，断点已存；listener 自动续跑最多 1 次）。
 - `subscribe_update.on`：只能写已注册事件类型或 `域.*` 通配（`market.*` / `schedule.*` …），不能为空数组；**通配会订阅该域全部事件，是唤醒过多的常见原因**，优先列具体类型。
+- `event_list.since` / `after_id`：增量入口（item 243 S4 起 prompt 不再贴最近事件，agent 用它们拉新增）。
+  `since` 是含边界的时间过滤，`after_id` 是 `id > after_id`；两个同时给是**交集**，一般只给 `after_id`
+  （不受时钟偏差影响）。拿不到 id 时的兜底是 `since` = 上次事件里的 `created_at`。
 - `subscribe_update.priority`：0/1/2；`budget.max_wakes_per_day` / `max_tokens_per_day` 为正整数，`quiet_hours` 是 `[start, end]` 且 0–23，`coalesce_ms >= 0`。整条替换请用用户端 `PUT /api/v1/my/agents/{id}/subscription`。
 
 ## 六之二、任务板（派活）

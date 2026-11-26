@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -57,6 +58,7 @@ class FakeStore:
         subject_id=None,
         since=None,
         until=None,
+        after_id=None,
         viewer_agent_id=None,
         limit: int = 100,
         offset: int = 0,
@@ -68,6 +70,12 @@ class FakeStore:
             rows = [e for e in rows if e.subject_type == subject_type]
         if subject_id:
             rows = [e for e in rows if e.subject_id == subject_id]
+        if since:
+            rows = [e for e in rows if e.created_at >= since]
+        if until:
+            rows = [e for e in rows if e.created_at <= until]
+        if after_id is not None:
+            rows = [e for e in rows if e.id > after_id]
         if viewer_agent_id is not None:
             rows = [e for e in rows if visible_to_agent(e, viewer_agent_id)]
         return rows[offset : offset + limit]
@@ -78,11 +86,13 @@ async def _fake_scope():
     yield None
 
 
-async def _read_as(monkeypatch, events: list[EventRecord], agent_id: int) -> list[dict]:
+async def _read_as(
+    monkeypatch, events: list[EventRecord], agent_id: int, **kwargs
+) -> list[dict]:
     monkeypatch.setattr(routes, "session_scope", _fake_scope)
     monkeypatch.setattr(routes, "SqlEventStore", lambda _session: FakeStore(events))
     identity = SimpleNamespace(agent=SimpleNamespace(id=agent_id))
-    result = await routes.list_events(identity=identity)
+    result = await routes.list_events(identity=identity, **kwargs)
     return result["data"]["events"]
 
 
@@ -131,3 +141,45 @@ async def test_market_events_stay_visible(monkeypatch) -> None:
     rows = await _read_as(monkeypatch, events, agent_id=3)
 
     assert [row["id"] for row in rows] == [1]
+
+
+async def test_after_id_returns_only_newer_events(monkeypatch) -> None:
+    """S4 增量入口：`after_id` 拿「自上次看到的事件之后」的新增，倒序返回。"""
+    events = [_record(i, "agent.status_changed", subject_id="3") for i in (5, 6, 7)]
+
+    rows = await _read_as(monkeypatch, events, agent_id=3, after_id=5)
+
+    assert [row["id"] for row in rows] == [7, 6]
+
+
+async def test_since_returns_events_at_or_after_the_time(monkeypatch) -> None:
+    """`since` 是含边界的（`created_at >= since`），按时间增量拉。"""
+    newer = replace(
+        _record(9, "agent.status_changed", subject_id="3"),
+        created_at=datetime(2026, 11, 23, 11, 0, tzinfo=UTC),
+    )
+    events = [_record(8, "agent.status_changed", subject_id="3"), newer]
+
+    rows = await _read_as(
+        monkeypatch,
+        events,
+        agent_id=3,
+        since=datetime(2026, 11, 23, 11, 0, tzinfo=UTC),
+    )
+
+    assert [row["id"] for row in rows] == [9]
+
+
+async def test_since_and_after_id_are_intersected(monkeypatch) -> None:
+    """两个都给就是交集：既在 since 之后、又比 after_id 新。"""
+    events = [_record(i, "agent.status_changed", subject_id="3") for i in (1, 2, 3)]
+
+    rows = await _read_as(
+        monkeypatch,
+        events,
+        agent_id=3,
+        since=datetime(2026, 11, 23, 10, 30, tzinfo=UTC),
+        after_id=2,
+    )
+
+    assert [row["id"] for row in rows] == [3]

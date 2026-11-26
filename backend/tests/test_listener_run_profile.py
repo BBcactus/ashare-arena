@@ -113,7 +113,7 @@ def _run_dir(tmp_path: Path, session_id: str) -> Path:
 
 async def _patch_context(monkeypatch: Any, listener: Listener) -> None:
     async def fake_context(item: dict[str, Any]):
-        return (_ctx(), {"thesis": ""}, [], [])
+        return (_ctx(), 2)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -354,7 +354,7 @@ async def test_chat_timeout_is_still_blocked_and_never_resumes(
     listener = _listener(tmp_path)
 
     async def chat_context(item: dict[str, Any]):
-        return (_ctx(origin="human:directive", access="full"), {}, [], [])
+        return (_ctx(origin="human:directive", access="full"), 2)
 
     monkeypatch.setattr(listener, "_context", chat_context)
 

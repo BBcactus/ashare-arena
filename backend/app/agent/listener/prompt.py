@@ -1,14 +1,17 @@
-"""四段 prompt 构造（`docs/agent-listener.md` §5）。
+"""唤醒 prompt 构造（`docs/agent-listener.md` §5）。
 
-固定四段，顺序不变——agent 每次被唤醒看到的结构一致，才不会「每次重新理解自己」：
+固定顺序，agent 每次被唤醒看到的结构一致，才不会「每次重新理解自己」：
 
 1. **你是谁**：身份 + mandate 边界
-2. **现在什么情况**：唤醒来源、事件、时点、当次授权（full / held）
+2. **现在什么情况**：唤醒来源、事件、时点、当次授权（full / held），以及
+   「自上次唤醒新增 N 条事件」的计数提示（事件内容不再注入）
 3. **你能用什么工具**：MCP 工具清单（**只列工具名，不写授权**——授权随 `access` 变，
    属于第 2 段；写在这里会污染 static 指纹，见 `_tools` 的 docstring）
-4. **上次你留了什么**：desk（thesis / open questions）+ 最近笔记（有字符上限，超限折叠最老的笔记）
+4. **owner 的持久指令**（`notes.md`）：由 owner 维护、run 不改
 
-再加一段 **owner 的持久指令**（`notes.md`），由 owner 维护、run 不改。
+**记忆与最近事件不再注入**（`docs/design/agent-context-management.md` §4 O1）：desk / 笔记 /
+事件内容会随时间变，每轮全量重发既占上下文又让新会话更贵。agent 需要时用 `desk_get` /
+`note_list` / `event_list` 自己拉；prompt 只留一句计数 + 入口。
 """
 from __future__ import annotations
 
@@ -44,31 +47,7 @@ SOURCE_LABELS: dict[str, str] = {
     "api": "人工经 API 发布",
 }
 
-#: 四段之外的收尾指令（每次都要求，否则唤醒没有闭环）
-def _recent(
-    events: list[dict[str, Any]], limit: int = 10, *, folded: int = 0, label: str = ""
-) -> str:
-    """一次性事件洪峰（如一轮 28 只涨停）只唤醒一次，这里把这一批补齐。
-
-    `folded > 0` 表示这轮为了压 100k 预算把更早的事件也折掉了：此时用预算标记替代
-    「还有 N 条去查全量」的提示（两者说的是同一件事，不该同时出现）。
-    """
-    lines = ["## 最近事件（倒序，最新在前）", ""]
-    for event in events[:limit]:
-        subject = event.get("subject_id") or ""
-        payload = event.get("payload") or {}
-        detail = payload.get("name") or payload.get("sector_name") or ""
-        stamp = str(event.get("as_of") or event.get("created_at") or "")[:19]
-        lines.append(
-            f"- [{stamp}] {event.get('type')} · {subject} {detail}".rstrip()
-        )
-    if folded:
-        lines.append(PROMPT_FOLDED_EVENTS.format(label=label, count=folded))
-    elif len(events) > limit:
-        lines.append(f"- …… 还有 {len(events) - limit} 条，用 `event_list` 工具查全量")
-    return "\n".join(lines)
-
-
+#: 收尾指令（每次唤醒都要求，否则唤醒没有闭环）
 CLOSING_RULES = """\
 ## 收尾（必须）
 
@@ -92,7 +71,7 @@ CLOSING_RULES = """\
 HANDOFF_TITLE = "## 交接摘要（上一会话已轮换，你是接手的新会话）"
 
 #: 走 system 提示词通道的**静态段**（跨唤醒不变）：身份、工具清单、收尾契约。
-#: 其余段（situation / memory / recent / owner_notes / handoff）是动态段，留在用户消息里。
+#: 其余段（situation / owner_notes / handoff）是动态段，留在用户消息里。
 STATIC_SECTION_KEYS: frozenset[str] = frozenset({"who", "tools", "closing"})
 
 #: static 段长度上限：超了说明有人往「不变」的段里塞了动态内容，本轮退回 inline。
@@ -207,8 +186,8 @@ class PromptSection:
     title: str
     source: str
     text: str
-    #: 这段内容是否被 listener 的预算裁剪动过（memory / recent / tools 可能被裁：
-    #: 见 `_trim_prompt_sections`）；分段上报照它展示「这段被折叠过」。
+    #: 这段内容是否被 listener 的预算裁剪动过（只有 tools 可能被裁：见
+    #: `_trim_prompt_sections`）；分段上报照它展示「这段被折叠过」。
     truncated: bool = False
 
 
@@ -217,8 +196,6 @@ SECTION_SOURCES: dict[str, str] = {
     "agent.me": "agent 身份与 mandate",
     "wake.claim": "本轮唤醒事实（来源/事件/时权）",
     "static.prompt": "listener 内置静态文案",
-    "desk+note": "agent 自己维护的桌面与最近笔记",
-    "event.recent": "本轮之前最近 10 条事件",
     "owner.notes": "owner 维护的持久指令",
     "session.handoff": "上一会话的交接摘要（轮换轮才有）",
 }
@@ -393,7 +370,33 @@ HELD_AUTOEXEC_LIMIT = (
 )
 
 
-def _situation(ctx: WakeContext) -> str:
+#: 事件计数提示（`docs/design/agent-context-management.md` §4 O1）：只给计数和入口，
+#: 不贴事件内容。`None` = 本轮没拿到计数（拉取失败），只说入口、不编「0 条」。
+EVENT_INCREMENT_WINDOW = 10
+
+
+def _event_hint(count: int | None) -> str:
+    """「自上次唤醒新增 N 条事件」那一行。
+
+    `count` 是 listener 拉回来的最近事件条数（最多 `EVENT_INCREMENT_WINDOW` 条）；
+    恰好顶到窗口时写「至少」，避免把「还有更多」说成准确值。
+    """
+    if count is None:
+        return (
+            "- 事件增量用 `event_list` 查（`since` 传上次的时间、"
+            "`after_id` 传上次看到的最大事件 id）"
+        )
+    if count <= 0:
+        return "- 自上次唤醒没有新事件"
+    if count >= EVENT_INCREMENT_WINDOW:
+        return (
+            f"- 自上次唤醒新增至少 {count} 条事件（只看了最近 {count} 条），"
+            "用 `event_list` 查"
+        )
+    return f"- 自上次唤醒新增 {count} 条事件，用 `event_list` 查"
+
+
+def _situation(ctx: WakeContext, *, recent_count: int | None = None) -> str:
     lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
         f"- 触发事件：`{ctx.event_type or '未指定'}`",
@@ -401,6 +404,7 @@ def _situation(ctx: WakeContext) -> str:
         f"- 现在：{ctx.now_text or '（见 MCP 工具返回的 as_of，不要凭记忆猜时间）'}",
     ]
     lines.extend(_directive_lines(ctx))
+    lines.append(_event_hint(recent_count))
     lines.append("")
     if not is_trader(ctx):
         lines.append(
@@ -472,14 +476,12 @@ gap 不是 0**，不要自己估算补齐。
 
 
 #: 整份 prompt 的字符预算（item 219）。100k 是**上限不是目标**：正常一轮约 5k，
-#: 只有 memory 笔记/事件堆到异常多时才裁，避免一次唤醒把上下文撑爆。
+#: 只有工具段异常膨胀时才裁，避免一次唤醒把上下文撑爆。
 DEFAULT_PROMPT_MAX_CHARS = 100_000
 #: 覆盖整份 prompt 预算的环境变量；`0` = 不裁（全量，排障用）。
 PROMPT_MAX_CHARS_ENV = "ARENA_PROMPT_MAX_CHARS"
 
 #: 预算标记（折在正文里，让 agent 知道「旧内容不是不存在，是被折叠了」）
-PROMPT_FOLDED_NOTES = "……（已按 {label} 预算折叠更早的笔记 {count} 条）"
-PROMPT_FOLDED_EVENTS = "- ……（已按 {label} 预算折叠更早的事件 {count} 条）"
 PROMPT_FOLDED_TOOLS = "……（已按 {label} 预算折叠工具段的说明）"
 
 
@@ -499,46 +501,8 @@ def _budget_label(budget: int) -> str:
     return f"{budget // 1000}k" if budget and budget % 1000 == 0 else str(budget)
 
 
-def _last_time(
-    desk: dict[str, Any] | None,
-    notes: list[dict[str, Any]] | None,
-    *,
-    keep_notes: int | None = None,
-    folded: int = 0,
-    label: str = "",
-) -> str:
-    """拼「## 四、上次你留了什么」。
-
-    `keep_notes` / `folded` / `label` 只在压预算时用：保留最新 N 条笔记，被折掉的条数
-    写成 `……（已按 100k 预算折叠更早的笔记 N 条）`。不传时逐字节等于改动前的全量输出。
-    """
-    head = "## 四、上次你留了什么\n\n"
-    lines: list[str] = []
-    if desk:
-        if desk.get("thesis"):
-            lines.append(f"- 你的主线判断：{desk['thesis']}")
-        questions = desk.get("open_questions") or []
-        if questions:
-            lines.append("- 还挂着的疑问：" + "；".join(str(q) for q in questions[:5]))
-        watch = desk.get("watchlist") or []
-        if watch:
-            lines.append("- 你在盯的标的：" + "、".join(str(c) for c in watch[:10]))
-    note_list = list(notes or [])[:3]
-    keep = len(note_list) if keep_notes is None else max(0, min(keep_notes, len(note_list)))
-    for note in note_list[:keep]:
-        lines.append(
-            f"- 笔记「{note.get('subject', '')}」：{note.get('claim', '')}"
-            f"（置信度 {note.get('confidence', '?')}）"
-        )
-    if folded:
-        lines.append(PROMPT_FOLDED_NOTES.format(label=label, count=folded))
-    if not lines:
-        lines.append("- 你还没有留下任何东西（desk 是空的、没有笔记）——先弄清楚再动手。")
-    return head + "\n".join(lines)
-
-
 def build_resume_sections(
-    ctx: WakeContext, *, owner_notes: str = ""
+    ctx: WakeContext, *, owner_notes: str = "", recent_count: int | None = None
 ) -> list[PromptSection]:
     """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
 
@@ -552,6 +516,7 @@ def build_resume_sections(
         f"- 现在：{ctx.now_text or '以 MCP 工具返回的 as_of 为准'}",
     ]
     delta_lines.extend(_directive_lines(ctx))
+    delta_lines.append(_event_hint(recent_count))
     if ctx.access == "held":
         quota = ctx.max_held_orders_per_day
         quota_text = "额度以服务端为准" if quota is None else f"今日最多自主下 {quota} 笔"
@@ -600,23 +565,21 @@ def build_resume_sections(
     return sections
 
 
-def build_resume_prompt(ctx: WakeContext, *, owner_notes: str = "") -> str:
+def build_resume_prompt(
+    ctx: WakeContext, *, owner_notes: str = "", recent_count: int | None = None
+) -> str:
     """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
-    return render(build_resume_sections(ctx, owner_notes=owner_notes))
+    return render(
+        build_resume_sections(ctx, owner_notes=owner_notes, recent_count=recent_count)
+    )
 
 
-def _trim_prompt_sections(
-    sections: list[PromptSection],
-    *,
-    desk: dict[str, Any] | None,
-    notes: list[dict[str, Any]] | None,
-    recent: list[dict[str, Any]] | None,
-) -> list[PromptSection]:
+def _trim_prompt_sections(sections: list[PromptSection]) -> list[PromptSection]:
     """整份 prompt 超预算时才裁（item 219 的 100k 上限）。
 
-    顺序：**memory**（先丢最旧的笔记，保留「还挂着的疑问」与「主线判断」）→ **recent**
-    （从最旧的往前丢）→ **tools**（先丢「返回统一 {fact,gap,…}」说明段，再截尾部）。
-    `who` / `situation` / `closing` 永不裁：会话号、当次授权、收尾契约是运行必需。
+    记忆/事件段已不再注入后，唯一会被裁的是 **tools**：先丢「返回统一 {fact,gap,…}」
+    说明段，再退化成截尾部。`who` / `situation` / `owner_notes` / `closing` 永不裁：
+    会话号、当次授权、只读契约、收尾契约是运行必需。
 
     未超预算时原样返回（逐字节不变，`truncated` 全 False）；裁过的段才置 `truncated=True`，
     并在正文里留预算标记。
@@ -636,36 +599,17 @@ def _trim_prompt_sections(
                 )
                 return
 
-    # 1) memory：先丢最旧的笔记（新→旧保留），疑问与主线判断不动。
-    note_list = list(notes or [])[:3]
-    kept = len(note_list)
-    while len(render(trimmed)) > budget and kept > 0:
-        kept -= 1
-        replace(
-            "memory",
-            _last_time(
-                desk, note_list, keep_notes=kept, folded=len(note_list) - kept, label=label
-            ),
-        )
-
-    # 2) recent：从最旧的往前丢（可见条数从 10 往下收）。
-    events = list(recent or [])
-    visible = min(10, len(events))
-    limit = visible
-    while len(render(trimmed)) > budget and limit > 0:
-        limit -= 1
-        replace(
-            "recent", _recent(events, limit, folded=visible - limit, label=label)
-        )
-
-    # 3) tools：先丢说明段（次要说明），再退化成截尾部。
+    # 1) tools：先丢说明段（次要说明），再退化成截尾部。
     if len(render(trimmed)) > budget:
         tools_text = next((s.text for s in trimmed if s.key == "tools"), "")
         blocks = tools_text.split("\n\n")
         if len(blocks) > 2:
             replace(
                 "tools",
-                "\n\n".join(blocks[:1] + blocks[2:]) + "\n" + PROMPT_FOLDED_TOOLS + "\n",
+                "\n\n".join(blocks[:1] + blocks[2:])
+                + "\n"
+                + PROMPT_FOLDED_TOOLS.format(label=label)
+                + "\n",
             )
     if len(render(trimmed)) > budget:
         tools_text = next((s.text for s in trimmed if s.key == "tools"), "")
@@ -678,52 +622,49 @@ def _trim_prompt_sections(
 def build_prompt_sections(
     ctx: WakeContext,
     *,
-    desk: dict[str, Any] | None = None,
-    notes: list[dict[str, Any]] | None = None,
     owner_notes: str = "",
-    recent: list[dict[str, Any]] | None = None,
+    recent_count: int | None = None,
 ) -> list[PromptSection]:
-    """拼出一次唤醒的完整 prompt 分段（四段 + 最近事件 + owner 持久指令 + 收尾规则）。"""
+    """拼出一次唤醒的完整 prompt 分段（身份 + 现场 + 工具 + owner 指令 + 收尾）。
+
+    记忆（desk / 笔记）与最近事件**故意不在段里**：改由 `desk_get` / `note_list` /
+    `event_list` 按需拉（`docs/design/agent-context-management.md` §4 O1），这里只在
+    `situation` 里留一行计数与入口。
+    """
     sections = [
         PromptSection("who", "## 一、你是谁", "agent.me", _who(ctx)),
-        PromptSection("situation", "## 二、现在什么情况", "wake.claim", _situation(ctx)),
+        PromptSection(
+            "situation",
+            "## 二、现在什么情况",
+            "wake.claim",
+            _situation(ctx, recent_count=recent_count),
+        ),
         PromptSection("tools", "## 三、你能用什么工具", "static.prompt", _tools(ctx)),
-        PromptSection("memory", "## 四、上次你留了什么", "desk+note", _last_time(desk, notes)),
     ]
-    if recent:
-        sections.append(
-            PromptSection(
-                "recent", "## 最近事件（倒序，最新在前）", "event.recent", _recent(recent)
-            )
-        )
     if owner_notes.strip():
         sections.append(
             PromptSection(
                 "owner_notes",
-                "## 五、owner 的持久指令（只读，不许改）",
+                "## 四、owner 的持久指令（只读，不许改）",
                 "owner.notes",
-                "## 五、owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip(),
+                "## 四、owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip(),
             )
         )
     sections.append(
         PromptSection("closing", "## 收尾（必须）", "static.prompt", CLOSING_RULES)
     )
-    return _trim_prompt_sections(sections, desk=desk, notes=notes, recent=recent)
+    return _trim_prompt_sections(sections)
 
 
 def build_prompt(
     ctx: WakeContext,
     *,
-    desk: dict[str, Any] | None = None,
-    notes: list[dict[str, Any]] | None = None,
     owner_notes: str = "",
-    recent: list[dict[str, Any]] | None = None,
+    recent_count: int | None = None,
 ) -> str:
     """拼出一次唤醒的完整 prompt 字符串（薄壳，内容由 `build_prompt_sections` 决定）。"""
     return render(
-        build_prompt_sections(
-            ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
-        )
+        build_prompt_sections(ctx, owner_notes=owner_notes, recent_count=recent_count)
     )
 
 
@@ -735,10 +676,10 @@ class PromptSplit:
     - `dynamic`：本轮才变的段，留在用户消息里；
     - `full`：改造前的完整 prompt（段顺序、字节都不变）——**inline 时用的就是它**。
 
-    注意：`static + "\\n\\n" + dynamic` **不等于** `full`。改造前的段顺序是
-    who / situation / tools / memory / …，static 与 dynamic 是交错的；任何重新拼接
-    都会改动 agent 看到的字节。所以只有 `full` 能当正文，`static` / `dynamic` 只用于
-    「静态段上 system 通道、动态段留用户消息」这一种分发。
+    注意：`static + "\\n\\n" + dynamic` **不等于** `full`。段顺序是
+    who / situation / tools / owner_notes / closing，static 与 dynamic 是交错的；任何
+    重新拼接都会改动 agent 看到的字节。所以只有 `full` 能当正文，`static` / `dynamic`
+    只用于「静态段上 system 通道、动态段留用户消息」这一种分发。
     """
 
     full: str
@@ -775,21 +716,17 @@ def split_sections(sections: list[PromptSection]) -> PromptSplit:
 def split_prompt(
     ctx: WakeContext,
     *,
-    desk: dict[str, Any] | None = None,
-    notes: list[dict[str, Any]] | None = None,
     owner_notes: str = "",
-    recent: list[dict[str, Any]] | None = None,
+    recent_count: int | None = None,
     handoff: str = "",
 ) -> PromptSplit:
     """拼出一次唤醒的两层 prompt（item 227）。
 
-    `full` 与改造前的 `build_prompt()` 逐字节一致（含轮换轮 handoff 的手工拼接形状）：
+    `full` 与 `build_prompt()` 逐字节一致（含轮换轮 handoff 的手工拼接形状）：
     `build_prompt` 末尾已带两个换行，handoff 段再补两个换行，不加末尾换行。
     """
     sections = list(
-        build_prompt_sections(
-            ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
-        )
+        build_prompt_sections(ctx, owner_notes=owner_notes, recent_count=recent_count)
     )
     full = render(sections)
     if handoff:

@@ -82,7 +82,7 @@ sequenceDiagram
     Note over LIS,CLI: ② 执行端——本机唤起
     LIS->>LIS: 校验 busy? 超每日上限? 权限?
     LIS->>CLI: 无头启动，stdin 注入 prompt
-    Note right of CLI: prompt = 四段 + notes + 权限声明
+    Note right of CLI: prompt = 固定分段 + notes + 权限声明
 
     Note over CLI,PLT: ③ agent 运行——看 → 记 → 排(→ 限量下单)
     CLI->>PLT: 调 MCP 工具(读行情 / 写笔记 / 排计划)
@@ -113,7 +113,7 @@ sequenceDiagram
 收到唤醒信号
   → 校验：agent 是否 busy？是否超每日上限？唤醒来源权限？
   → 创建 session（独立工作目录 <agent>.listen-run/<session_id>/）
-  → 注入 prompt（固定四段 + notes 持久指令 + 权限声明）
+  → 注入 prompt（固定分段 + notes 持久指令 + 权限声明）
   → 无头唤起 agent CLI：
        ClaudeCode : claude -p --output-format stream-json   (stdin 注入 prompt)
        Codex      : codex exec                              (stdin 注入 prompt)
@@ -131,7 +131,12 @@ sequenceDiagram
   把 owner 离线期间累计的未处理消息合并成一段 prompt（每条带发送时间），`batch_id` 取最新一条；
   详见 `agent-bridge.md` §3.2。
 
-- **prompt 固定四段**（与 `agent-cycle-and-arena.md` 一致）：你是谁 / 现在什么情况 / 你能用什么工具 / 上次你留了什么。
+- **prompt 固定分段**（与 `agent-cycle-and-arena.md` 一致）：你是谁 / 现在什么情况 / 你能用什么工具 /
+  [owner 的持久指令] / 收尾。**记忆（desk + 最近笔记）与最近事件不在 prompt 里**（item 243 S4）：
+  `situation` 段只写一行「自上次唤醒新增 N 条事件，用 `event_list` 查」，agent 需要时用
+  `desk_get` / `note_list` / `event_list`（`since` / `after_id`）自己拉。理由见
+  `docs/design/agent-context-management.md` §4（O1）：会变的数据每轮全量重发既占上下文，
+  又让新会话更贵。
 - **notes 注入**：每次唤起额外注入一份持久指令文件（本地持久指令文件，每次唤起注入），内容 = 这个 agent 的交易风格、禁忌、owner 特别交代，由 owner 维护，run 不改它。
 - **工作目录隔离**：每个 agent 独立目录，每次 session 独立子目录，agent 之间互不可见对方的文件。
 
@@ -297,7 +302,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 |---|---|
 | `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{agent-<id>}.lock`，与启动目录、apikey 都无关**（跟着 `--workdir` 走会挡不住换目录双跑；跟着 apikey 指纹走会挡不住重装换 key 双跑，见 §13.6 坑 4）。`agent_id` 未知时先解析身份再抢锁 |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
-| `prompt.py` | 四段 prompt（你是谁 / 什么情况 / 有什么工具 / 上次留了什么）+ owner 持久指令 + 收尾规则；`access=held` 时第 2、3 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」 |
+| `prompt.py` | 分段 prompt（你是谁 / 什么情况 / 有什么工具 / owner 持久指令 / 收尾规则）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」 |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
 | `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id 3 --api-key-file ~/.arena-runs/agent-3/api-key --workdir ~/.arena-runs/agent-3` |
 
@@ -673,7 +678,7 @@ adapter 的版本与升级由接入方自负，平台不代管也不自动升级
 
 #### 13.8.1 跨轮会话复用（一个 agent 一个会话，长期续用）
 
-ACP 每轮都能 `session/new`，但那样跨轮没有会话级记忆、每轮重灌四段上下文。现在与 CLI 传输
+ACP 每轮都能 `session/new`，但那样跨轮没有会话级记忆、每轮重灌全量上下文。现在与 CLI 传输
 对齐：**每个 agent 的每个 CLI 只记一个会话号，默认一直复用**，只有明确的失效信号才重开。
 
 | 开关 | 默认 | 语义 |
@@ -731,7 +736,7 @@ ACP 用独立键 `acp:<cli>`，值是一段紧凑 JSON（服务端 `/cli-session
    去重——不另存一份历史）；
 2. 清 `acp:<cli>`（只清 ACP 键，CLI 裸键不动）；
 3. 写一条 `progress` 事件：`会话轮换：<原因>`；
-4. 按新开会话走：`resume_session_id=""`、全量 `build_prompt` + 交接摘要追加在四段上下文之后。
+4. 按新开会话走：`resume_session_id=""`、全量 `build_prompt` + 交接摘要追加在整份上下文之后。
 
 **交接摘要**（纯函数 `build_handoff_summary`）让新会话不是从零开始：为什么换、上一会话跑了多少轮
 /累计多少 tokens/结束原因，再加最近 K 条对话（`ARENA_ACP_HANDOFF_TURNS`，默认 8；只留
@@ -756,7 +761,7 @@ ACP 用独立键 `acp:<cli>`，值是一段紧凑 JSON（服务端 `/cli-session
 2. **回放抑制**：两个 adapter 的 `session/load` 都会把整段历史以 `session/update` 回放，
    listener 在 load 期间丢弃所有 update，否则旧回答会当成新 `text` 再流一遍。
 3. 复用命中时本轮 prompt 用 `build_resume_prompt`（增量：来源/事件/会话号/现在/指令/授权），
-   不重灌 `build_prompt` 的四段上下文；未命中走全量。两个版本都落 `runs/<session>/prompt.md`
+   不重灌 `build_prompt` 的全量上下文；未命中走全量。两个版本都落 `runs/<session>/prompt.md`
    与 `prompt.full.md`，复用失败时能对账「实际发了什么」。
 4. load 失败（不支持、会话不存在、协议错、超时）**一律降级 `session/new`**，轮次不失败：
    - 普通失败：同一个 adapter 进程直接新开，发一条 progress「上一轮会话不可用，已新开本轮会话」；
@@ -1428,8 +1433,9 @@ acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17）�
 > 详细取舍见 `docs/prompt-management.md` §15.2。
 
 一轮唤醒的 prompt 分两份：**static**（`## 一、你是谁` / `## 三、你能用什么工具` / `## 收尾（必须）`）
-与 **dynamic**（`## 二、现在什么情况` / `## 四、上次你留了什么` / `## 最近事件` / `## 五、owner 的持久指令` /
-交接摘要）。static 跨唤醒不变，dynamic 每轮都变。
+与 **dynamic**（`## 二、现在什么情况` / `## 四、owner 的持久指令` / 交接摘要）。static 跨唤醒不变，
+dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N 条事件」的计数与 `event_list` 入口，
+不再贴事件内容（原先的 `## 最近事件` 段）也不再贴记忆（`## 上次你留了什么` 段）。
 
 - **谁来选通道**：核心层 `prompt.system_prompt_channel()`，按 `ARENA_PROMPT_SYSTEM`（`auto|off|force`）
   + 客户端能力位 + static 字数决定。`transport.py` 不认识任何客户端，只把结果交给实现。
@@ -1462,6 +1468,13 @@ acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17）�
   收尾契约决定；`access`（`full` / `held`）是「这一轮能干什么」，属于 `situation`（dynamic）。
   混进去的后果是 `static_hash` 每次换唤醒来源就翻转 → 判「system 段变更」→ 每 2 轮一次全量重发
   （线上实测：15 次全量里 10 次是它）。`test_static_section_ignores_wake_access` 钉死这条。
+- **记忆与事件不自注入**（item 243 S4）：`build_prompt_sections` 不再拼 `## 上次你留了什么`
+  （desk + 最近 3 条笔记）与 `## 最近事件` 两段；`situation` 里只写一行计数
+  「自上次唤醒新增 N 条事件，用 `event_list` 查」（N = listener 拉回的最近事件条数，顶到 10 条写
+  「至少」；拉取失败时只给入口、不写 0）。agent 要看内容自己调 `desk_get` / `note_list` /
+  `event_list`（`since` / `after_id` 增量）。超预算裁剪因此只剩 `tools` 一段。
+  **合并后每个 agent 会换一次会话**（静态段不变量 + 段结构变化 → 指纹变），这是预期行为；
+  回滚方式 = 把两段注回 `build_prompt_sections`，无数据迁移。
 - **真机生效前提**：prompt 在 listener 侧拼，**不重装 listener 不生效**；`ARENA_PROMPT_SYSTEM=off`
   可随时回滚到「整份当用户消息」。
 
