@@ -50,7 +50,7 @@ import {
   TabsList,
   TabsTrigger,
 } from "@/components/ui/tabs";
-import { PromptTab } from "@/pages/admin/AdminPromptTab";
+import { ContextTab } from "@/pages/admin/AdminContextTab";
 import {
   getAdminAgent,
   getAdminAgentCost,
@@ -1150,14 +1150,16 @@ function DisableDialog({
   );
 }
 
-const AGENT_DETAIL_TABS = ["overview", "mandate", "apikeys", "runs", "cost", "prompts", "memory", "audit"] as const;
+const AGENT_DETAIL_TABS = ["overview", "mandate", "apikeys", "runs", "cost", "context", "memory", "audit"] as const;
 
 export function AdminAgentDetailPage() {
   const { agentId: rawAgentId } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const parsedId = Number(rawAgentId);
   const agentId = Number.isSafeInteger(parsedId) && parsedId > 0 ? parsedId : null;
-  const requestedTab = searchParams.get("tab");
+  // 旧链接 `?tab=prompts` 落到新的「上下文」tab（item 243 S3）：老书签/外链不能 404。
+  const requestedTab =
+    searchParams.get("tab") === "prompts" ? "context" : searchParams.get("tab");
   const tab = AGENT_DETAIL_TABS.find((item) => item === requestedTab) ?? "overview";
   const detail = useQuery({
     queryKey: ["admin", "agent", agentId],
@@ -1207,7 +1209,7 @@ export function AdminAgentDetailPage() {
             <TabsTrigger value="apikeys">凭据</TabsTrigger>
             <TabsTrigger value="runs">运行账</TabsTrigger>
             <TabsTrigger value="cost">成本</TabsTrigger>
-            <TabsTrigger value="prompts">Prompt</TabsTrigger>
+            <TabsTrigger value="context">上下文</TabsTrigger>
             <TabsTrigger value="memory">记忆</TabsTrigger>
             <TabsTrigger value="audit">审计</TabsTrigger>
           </TabsList>
@@ -1227,8 +1229,8 @@ export function AdminAgentDetailPage() {
             <TabsContent value="cost" className="mt-0">
               <CostTab agentId={detail.data.id} />
             </TabsContent>
-            <TabsContent value="prompts" className="mt-0">
-              <PromptTab agentId={detail.data.id} />
+            <TabsContent value="context" className="mt-0">
+              <ContextTab agentId={detail.data.id} />
             </TabsContent>
             <TabsContent value="memory" className="mt-0">
               <MemoryTab agentId={detail.data.id} />

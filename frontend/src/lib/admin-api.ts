@@ -1,5 +1,9 @@
 /** 管理后台 REST 客户端：Cookie 会话 + CSRF 头，与面向 agent 的 `lib/api.ts` 分开。 */
 import { API_PREFIX } from "@/lib/api";
+import {
+  contextSessionSearch,
+  type ContextSessionListParams,
+} from "@/lib/context-audit";
 import { promptListSearch, type AdminPromptListParams } from "@/lib/prompt-audit";
 import type {
   Contest,
@@ -2341,5 +2345,304 @@ export function getAdminPromptDiff(left: number, right: number) {
   return adminRequest<AdminPromptDiff>(
     "GET",
     `/admin/prompts/diff?left=${left}&right=${right}`
+  );
+}
+
+/* ---------------- 上下文管理（按 CLI 会话，/admin/agents/{id}/context-sessions） ---------------- */
+
+/**
+ * 会话头的 token 汇总（`context_audit.session_item`）。
+ *
+ * `total` / `delta` 是**最新一轮**的上下文总量与本会话增量，不是求和；`samples` 是
+ * 有多少轮报了 token。任何一项为 `null` 都表示没上报，页面显示 `—` 而不是 0。
+ */
+export interface AdminContextTokenSummary {
+  total: number | null;
+  delta: number | null;
+  samples: number;
+}
+
+/**
+ * 会话列表行：一行一个 CLI 会话（item 243 S3）。
+ *
+ * `context_session_id` 为 `null` 时是**老数据**（listener 还没落 CLI 会话 id），
+ * 后端把它们聚成 `session_key="__ungrouped__"` 一个桶；页面不能拿它当会话 id 显示。
+ */
+export interface AdminContextSessionItem {
+  context_session_id: string | null;
+  /** 游标与详情路由用的键：真实 id，或 `__ungrouped__`。 */
+  session_key: string;
+  /** listener 有没有上报 CLI 会话 id；`false` 即老数据。 */
+  reported: boolean;
+  cli: string;
+  transport: string;
+  listener_version: string;
+  turns: number;
+  prompt_rows: number;
+  /** 注入计数：真正新开的会话轮数（`used && variant === "full"`）。 */
+  full_used: number;
+  /** 注入计数：续用接上的轮数（`used && variant === "resume"`）。 */
+  resume_used: number;
+  /** 生成了全量但没被选中的轮数，**不算进注入次数**。 */
+  unused_full: number;
+  first_at: string | null;
+  last_at: string | null;
+  duration_seconds: number | null;
+  tokens: AdminContextTokenSummary;
+  /** 唤醒来源 → 轮数（键是原始 `origin`）。 */
+  origins: Record<string, number>;
+  load_failed: number;
+  /** 最近一次「新会话」的判定原文；本会话全是续用时为 `null`。 */
+  last_verdict: string | null;
+}
+
+export interface AdminContextSessionPage {
+  items: AdminContextSessionItem[];
+  next_cursor: string | null;
+  has_more: boolean;
+  total: number;
+  limit: number;
+}
+
+/** 一轮里某条 prompt 的摘要（`context_audit._variant_brief`）。 */
+export interface AdminContextVariantBrief {
+  prompt_id: number | null;
+  variant: AdminPromptVariant | string;
+  attempt: number;
+  used: boolean;
+  content_chars: number;
+  truncated: boolean;
+  system_channel: AdminPromptSystemChannel | null;
+  system_chars: number | null;
+}
+
+/** 会话详情里的一轮（最近一轮在前）。 */
+export interface AdminContextTurn {
+  run_id: number | null;
+  session_id: string;
+  batch_id: string;
+  at: string | null;
+  origin: string;
+  access: string;
+  state: string | null;
+  outcome: string | null;
+  failure_reason: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  /** 这一轮**实际发送**的那条；`null` = 没发送（老数据 / 上报失败）。 */
+  used: AdminContextVariantBrief | null;
+  /** 本轮生成过的全部变体（含未发送的备选）。 */
+  variants: AdminContextVariantBrief[];
+  unused_full: number;
+  verdict: string | null;
+  total_tokens: number | null;
+  load_failed: boolean;
+  tool_calls: number | null;
+}
+
+export interface AdminContextSessionDetail {
+  session: AdminContextSessionItem;
+  turns: AdminContextTurn[];
+  turns_total: number;
+}
+
+/**
+ * 正文里的一段（`context_audit.prompt_context`）。区间是半开 `[start, end)`。
+ *
+ * 不拉正文时只有 `key/title/source/chars/segment`，`start`/`end` 为 `null`——
+ * 页面在拿到正文前不要用它做切片。
+ */
+export interface AdminContextSection {
+  key: string;
+  title: string;
+  source: string;
+  start: number | null;
+  end: number | null;
+  chars: number;
+  truncated: boolean;
+  /** 静态段（你是谁 / 工具 / 收尾）还是动态段。 */
+  segment: "static" | "dynamic";
+  text?: string;
+}
+
+export interface AdminContextSegmentTotals {
+  static_chars: number;
+  dynamic_chars: number;
+  static_sections: number;
+  dynamic_sections: number;
+}
+
+/**
+ * 单轮上下文里的一条 prompt。
+ *
+ * 与 `AdminPromptRun` 的差别：多了 `sent`（= 行上的 `used`）、`sections`、`segment_totals`，
+ * 且 `content` 只在 `include=content` 时有。列表里的 `content_chars` 是**上报时的字数**。
+ */
+export interface AdminContextPrompt extends AdminPromptRun {
+  sent: boolean;
+  sections: AdminContextSection[];
+  segment_totals: AdminContextSegmentTotals;
+  content?: string;
+  content_truncated?: boolean;
+}
+
+/** 一条消息（user / assistant）。`content` 是预览，`truncated` 表示超了预览上限。 */
+export interface AdminContextMessage {
+  id: number | null;
+  role: string;
+  chars: number;
+  content: string;
+  truncated: boolean;
+  created_at: string | null;
+  recalled: boolean;
+  recalled_reason: string | null;
+  meta?: Record<string, unknown>;
+  meta_keys?: string[];
+}
+
+export interface AdminContextToolResult {
+  status: string;
+  chars: number;
+  content: string;
+  truncated: boolean;
+  bytes: number | null;
+  /** 有调用没结果：`true` 时不要显示「空结果」。 */
+  unreported: boolean;
+}
+
+/** 一次工具调用 + 结果（按 `call_id` 配对；缺一半也保留）。 */
+export interface AdminContextToolPair {
+  call_id: string;
+  name: string;
+  title: string;
+  provider: string;
+  status: string;
+  input: unknown;
+  input_truncated: boolean;
+  started_at: string | null;
+  ended_at: string | null;
+  duration_ms: number | null;
+  result: AdminContextToolResult | null;
+  events: number;
+}
+
+export interface AdminContextRunInfo {
+  id: number | null;
+  agent_id: number | null;
+  session_id: string;
+  state: string | null;
+  outcome: string | null;
+  failure_reason: string | null;
+  origin: string | null;
+  access: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  tokens: Record<string, number | string | null>;
+}
+
+export interface AdminContextRunContext {
+  run: AdminContextRunInfo | null;
+  batch_ids: string[];
+  /** 实际发送的 prompt（`used=true`）。正常情况下只有一条。 */
+  sent: AdminContextPrompt[];
+  /** 未发送的备选（`used=false`）。页面必须明确标「未发送」。 */
+  alternates: AdminContextPrompt[];
+  messages: { user: AdminContextMessage[]; assistant: AdminContextMessage[] };
+  tools: {
+    items: AdminContextToolPair[];
+    pagination: PaginationMeta;
+    count: number;
+    truncated: boolean;
+    complete: boolean;
+    page_note: string;
+  };
+  events: { count: number; by_kind: Record<string, number> };
+  include_content: boolean;
+  /** 「这轮为什么没东西看」的后端原文（无 used / 无分段 / 无 user 消息）。 */
+  gap: string | null;
+}
+
+/** 原始事件（`context_audit.event_item`）。`content` 只在 `include=content` 时非空。 */
+export interface AdminContextEvent {
+  id: number | null;
+  batch_id: string | null;
+  sequence: number | null;
+  kind: string;
+  at: string | null;
+  call_id: string | null;
+  name: string | null;
+  title: string | null;
+  status: string | null;
+  chars: number;
+  content: string;
+  content_truncated: boolean;
+  payload: Record<string, unknown>;
+}
+
+export interface AdminContextEventPage {
+  items: AdminContextEvent[];
+  next_cursor: number | null;
+  has_more: boolean;
+  total: number;
+  limit: number;
+}
+
+/** 会话列表：游标分页（`cursor` + `limit`），不是 `page`/`page_size`。 */
+export function listAdminContextSessions(
+  agentId: number,
+  params: ContextSessionListParams = {}
+) {
+  return adminRequest<AdminContextSessionPage>(
+    "GET",
+    `/admin/agents/${agentId}/context-sessions?${contextSessionSearch(params)}`
+  );
+}
+
+export function getAdminContextSession(agentId: number, sessionKey: string) {
+  return adminRequest<AdminContextSessionDetail>(
+    "GET",
+    `/admin/agents/${agentId}/context-sessions/${encodeURIComponent(sessionKey)}`
+  );
+}
+
+/**
+ * 单轮上下文。**默认不拉正文**（`content` / `sections[].text` / 工具结果正文都为空），
+ * 只有用户点开正文时才传 `include: "content"`——一份 prompt 可能几十 KB。
+ */
+export function getAdminRunContext(
+  runId: number,
+  params: { include?: "content"; tool_page?: number; tool_page_size?: number } = {}
+) {
+  const search = new URLSearchParams();
+  if (params.include) search.set("include", params.include);
+  if (params.tool_page != null) search.set("tool_page", String(params.tool_page));
+  if (params.tool_page_size != null) {
+    search.set("tool_page_size", String(params.tool_page_size));
+  }
+  const query = search.toString();
+  return adminRequest<AdminContextRunContext>(
+    "GET",
+    `/admin/runs/${runId}/context${query ? `?${query}` : ""}`
+  );
+}
+
+export function listAdminRunEvents(
+  runId: number,
+  params: {
+    kind?: string;
+    cursor?: number;
+    limit?: number;
+    include?: "content";
+  } = {}
+) {
+  const search = new URLSearchParams();
+  if (params.kind) search.set("kind", params.kind);
+  if (params.cursor != null) search.set("cursor", String(params.cursor));
+  if (params.limit != null) search.set("limit", String(params.limit));
+  if (params.include) search.set("include", params.include);
+  const query = search.toString();
+  return adminRequest<AdminContextEventPage>(
+    "GET",
+    `/admin/runs/${runId}/events${query ? `?${query}` : ""}`
   );
 }

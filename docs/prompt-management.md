@@ -4,7 +4,7 @@ aliases: [prompt-management, prompt 审计, prompt 快照, 唤醒 prompt 查看]
 status: draft
 updated: 2026-11-26
 tags: [domain/agent, doc/design]
-code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/admin_context_routes.py, backend/app/agent/application/context_audit.py, frontend/src/pages/admin/AdminAgentsPage.tsx]
+code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/admin_context_routes.py, backend/app/agent/application/context_audit.py, frontend/src/pages/admin/AdminAgentsPage.tsx, frontend/src/pages/admin/AdminContextTab.tsx, frontend/src/pages/admin/AdminContextSessionPage.tsx, frontend/src/lib/context-audit.ts]
 ---
 
 # Prompt 管理
@@ -453,18 +453,50 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 ## 10. 前端页面
 
-不新建页面壳，落在既有后台（`frontend/src/pages/admin/AdminAgentsPage.tsx`）：
+页面壳仍在既有后台（`frontend/src/pages/admin/AdminAgentsPage.tsx`），主键从「一行 prompt」换成**一个 CLI 会话**（item 243 S3，设计稿 `docs/design/agent-context-management.md` §6）。
 
-1. **Agent 详情新增 `Prompt` tab**（现有 tab 列表 `:1156-1162`）。列表用 `Table` + 既有 `Pagination`，
-   徽章用 `Badge`，正文用 `react-markdown`（`components/ui/markdown.tsx`，与笔记同一份渲染）。
-2. **分段视图**：`Table` 三列（段 / 来源 / 字数），点一行滚到正文对应位置（用 `start/end` 定位）；
-   不写「下面是各段说明」这类小字（`frontend/CLAUDE.md` §0.1）。
-3. **两轮对比**：列表勾选两条 → 抽屉里两栏 diff（`same` 灰、`changed` 黄、`missing` 虚线），
-   顶部只给一个结论：`字数 +32，situation 变了`。
-4. **空态/异常态**：老 listener → 表格空态只写「listener 旧，未上报」+ 版本号；分段被拒 → 正文照常 + 一个 `无分段` 徽章。
-5. **owner 侧**（P2）：`/me/agents/:id` 加同一个只读面板，复用组件，只去掉跨 agent 的过滤能力。
+### 10.1 三个页面
 
-`admin-api.ts` 加 4 个 query 函数 + `queryKey: ["admin","agent",id,"prompts",...]`，与现有 `["admin","agent",id,"runs"]` 同构。
+| 路由 | 组件 | 看什么 |
+|---|---|---|
+| `/admin/agents/:agentId?tab=context` | `AdminContextTab.tsx` | 会话列表：一行一个 CLI 会话，点行进详情 |
+| `/admin/agents/:agentId/context/:sessionKey` | `AdminContextSessionPage.tsx` | 会话头 + 轮次表 + 选中轮详情 |
+| 同上 `?turn=<run_id>` | 同一个组件 | 单轮深链：实际发送 / 未发送备选 / 静态三段 / 工具时间线 / 消息 / 原始事件 |
+
+- tab 标签由 `Prompt` 改成「上下文」（`value="context"`）；**旧链接 `?tab=prompts` 在 `AdminAgentDetailPage` 里重定向到 `context`**，老书签不会 404。旧的 `AdminPromptTab.tsx` 先留着（`PromptDiffPane` 被会话详情复用），等新页面稳一轮再删。
+- 纯逻辑（每列显示什么、怎么截断、缺字段兜什么）全在 `frontend/src/lib/context-audit.ts`，`node --test` 钉住；页面组件只渲染，不再各自 `??`。
+
+### 10.2 列表每列的数据来源（字段名以后端 `context_audit.session_item` 为准）
+
+| 列 | 字段 | 备注 |
+|---|---|---|
+| 会话 | `context_session_id` 前 8 位 + `CopyButton` | `null` → 「未分组」且不提供复制（假 id 去 grep 只会搜不到） |
+| 起止 / 时长 | `first_at` → `last_at`、`duration_seconds` | 只给一端时不拼 `— →` |
+| 轮数 | `turns` | `count(distinct run_id)`，不是 prompt 行数 |
+| 注入 | `full_used` / `resume_used` | `unused_full` 另起一行「N 条未发送」，**不进**注入计数 |
+| 换会话原因 | `last_verdict` | 截 24 字 + `title` 给全文；全是续用时为 `null` → `—` |
+| token | `tokens.total` / `tokens.delta` | 最新总量 + 本会话增量，`null` 显示 `—` 不当 0 |
+| 来源 | `origins{origin: 轮数}` | `formatOrigin` 转人话，按轮数倒序 |
+| 端口 | `transport` / `cli` / `listener_version` | `reported=false` 或没版本时整行标灰（这类记录的计数不可信） |
+
+筛选：`from`/`to`（`datetime-local` → UTC ISO）、`cli`、`transport`、只看新会话（`full_used > 0`，**前端过滤**——后端没有这个参数）。分页是**游标**：`limit=20` + `next_cursor` 压栈，翻回上一页用栈里的游标，不换算 offset。
+
+### 10.3 「实际发送」与「未发送」怎么区分
+
+- 列表/轮次表：`used=null` 的轮次变体列写「未发送」（不是灰色全量）；`unused_full>0` 时额外一行「N 条未发送」。
+- 单轮详情：**① 实际发送**（`used=true`，默认展开，胶囊标 `system_channel`：新会话 / 沿用 / inline）与 **② 未发送的备选**（`used=false`，默认折叠，徽章写死「未发送」+ 一句「生成了但没有发送」）是两块独立卡片，不混一列。这条是本次要修的核心误读——原来 63 行里有 24 行是没发送的 full 备选。
+
+### 10.4 其余交互
+
+1. **分段视图**：`Table` 六列（段 / 静态·动态 / 来源 / 字数 / 占比 / 区间）；区间在没拉正文时是 `—`。
+2. **两轮对比**：保留，但改成**会话内**（同一 `sessionKey` 的相邻两轮），默认取最近两个带 prompt 的轮次；勾选两条可指定。
+3. **大字段按需**：进页面只拉摘要（`include` 不传）；点「加载正文」才带 `include=content`，工具结果全文走 `GET /admin/runs/{run_id}/events?kind=tool_result&include=content&limit=20`。原始事件默认折叠。
+4. **键盘**：轮次详情区 `↑`/`↓` 换轮（跳过没有 `run_id` 的老数据行，到边界停住），深链 `?turn=` 打开时自动滚到详情。
+5. **空态三种**：没跑过 / 老 listener 没上报（`listener.can_report_prompts === false`，带版本号）/ 筛选无结果；三者标题必须不同（下一步动作不同）。
+6. **owner 侧**（P2）：`/me/agents/:id` 复用同一面板，只去掉跨 agent 的过滤能力。
+
+`admin-api.ts` 新增 4 个请求函数（`listAdminContextSessions` / `getAdminContextSession` / `getAdminRunContext` / `listAdminRunEvents`）+ 对应类型，`queryKey` 走 `["admin","agent",id,"context-sessions"]` / `["admin","run",runId,"context"]`，与既有 `["admin","agent",id,"prompts"]` 同构。
+
 
 ## 11. 敏感信息与保留（取舍写清）
 

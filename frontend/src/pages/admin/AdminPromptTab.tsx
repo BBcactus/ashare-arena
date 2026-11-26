@@ -671,7 +671,8 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
   );
 }
 
-function PromptDiffPane({ left, right }: { left: number; right: number }) {
+/** 两轮 diff 面板：上下文管理页也在用（会话内对比），所以导出。 */
+export function PromptDiffPane({ left, right }: { left: number; right: number }) {
   const [showAll, setShowAll] = useState(false);
   const diff = useQuery({
     queryKey: ["admin", "prompt", "diff", left, right],
