@@ -185,14 +185,17 @@ def test_permission_allows_mcp_tool_once() -> None:
 
 
 def test_permission_allows_builtin_tools_by_default() -> None:
-    """item 242：本地工具默认全放行——文件 / 命令 / 联网都不再按 kind 拒。"""
+    """item 242：本地工具默认全放行——文件 / 命令不再按 kind 拒。
+
+    出网（S3）是唯一的例外：`WebFetch`/`WebSearch` 默认关，见
+    `tests/test_web_gate.py`，这里只钉「本地工具不受它影响」。
+    """
     for name, kind in (
         ("Bash", "execute"),
         ("Read", "read"),
         ("Write", "edit"),
         ("Edit", "edit"),
         ("Glob", "search"),
-        ("WebFetch", "fetch"),
         ("Delete", "delete"),
     ):
         params = {"toolCall": _call(name, kind), "options": _options("reject_once", "allow_once")}

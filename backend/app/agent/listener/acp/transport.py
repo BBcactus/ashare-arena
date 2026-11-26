@@ -25,6 +25,10 @@ from pathlib import Path
 from typing import Any
 
 from app.agent.domain.local_tools import LOCAL_TOOLS_DISABLED_HINT
+from app.agent.domain.web_gate import (
+    WEB_DISABLED_HINT,
+    is_web_tool_name,
+)
 from app.agent.listener import __version__
 from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
 from app.agent.listener.banner import CliBannerFilter
@@ -49,6 +53,7 @@ from app.agent.listener.runner import (
 )
 from app.agent.listener.usage import TokenUsage
 from app.agent.listener.windowless import no_window_kwargs
+from app.shared.net.ssrf import resolve_block_reason
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +323,57 @@ def _matches_disallowed(raw: str, disallowed: Sequence[str]) -> bool:
     return False
 
 
+def is_web_call(call: Mapping[str, Any]) -> bool:
+    """这个工具调用是不是出网工具（WebSearch / WebFetch）。"""
+    return is_web_tool_name(tool_name_of(call))
+
+
+def is_web_fetch_call(call: Mapping[str, Any]) -> bool:
+    return normalize_tool_name(tool_name_of(call)).lower() == "webfetch"
+
+
+def web_url_of(call: Mapping[str, Any]) -> str:
+    """WebFetch 的目标 URL（ACP `rawInput.url`）；没有就返回空串。"""
+    raw_input = call.get("rawInput")
+    if isinstance(raw_input, Mapping):
+        for key in ("url", "href"):
+            value = raw_input.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+#: WebFetch 没有可检查的 URL 时的拒因：SSRF 检查做不了就不放行（宁可不出网）。
+MISSING_WEB_URL_REASON = (
+    "WebFetch 请求里读不到目标 URL，无法做 SSRF 检查，已拒绝"
+)
+
+
+async def web_call_block_reason(
+    call: Mapping[str, Any], *, allow_web: bool
+) -> str:
+    """web 调用该不该拒；返回空串表示放行。
+
+    三层：总闸（`agent.allow_web`）→ 目标级 SSRF 检查（只对 WebFetch）→ 放行。
+    与本地工具策略正交：本地工具关掉时 web 也关，但 web 关掉不影响本机读写。
+    """
+    if not is_web_call(call):
+        return ""
+    if tool_name_of(call).lower().startswith("mcp__"):
+        # MCP 工具始终放行（权限在服务端按 apikey/mandate 判定）；只有内建的
+        # WebFetch/WebSearch 走这道闸。
+        return ""
+    if not allow_web:
+        return WEB_DISABLED_HINT
+    if not is_web_fetch_call(call):
+        return ""
+    url = web_url_of(call)
+    if not url:
+        return MISSING_WEB_URL_REASON
+    reason = await resolve_block_reason(url)
+    return f"WebFetch 目标被拒绝：{reason}" if reason else ""
+
+
 def local_tools_policy(
     local_tools_allowed: bool,
 ) -> tuple[tuple[str, ...], frozenset[str]]:
@@ -336,11 +392,18 @@ def tool_allowed(
     *,
     disallowed: Sequence[str] = (),
     deny_kinds: Collection[str] = _DENY_ACP_KINDS,
+    allow_web: bool = False,
 ) -> bool:
-    """这一个工具调用是否允许：MCP 工具始终放行，内置工具按本轮策略判定。"""
+    """这一个工具调用是否允许：MCP 工具始终放行，内置工具按本轮策略判定。
+
+    web 是独立于本地工具的总闸（`agent.allow_web`，默认关）：关闭时 WebSearch /
+    WebFetch 直接拒；打开时再走本地工具策略（本地工具关掉时 web 也一并关）。
+    """
     name = tool_name_of(call)
     if name.lower().startswith("mcp__"):
         return True
+    if is_web_tool_name(name) and not allow_web:
+        return False
     if _matches_disallowed(name, disallowed):
         return False
     kind = str(call.get("kind") or "").lower()
@@ -352,17 +415,24 @@ def permission_outcome(
     *,
     disallowed: Sequence[str] = (),
     deny_kinds: Collection[str] = _DENY_ACP_KINDS,
+    allow_web: bool = False,
+    web_reason: str = "",
 ) -> dict[str, Any]:
     """构造 `session/request_permission` 的 result（独立函数，便于单测）。
 
     允许的工具选 `allow_once`，禁的工具选 `reject_once`；adapter 没给一次性选项时
     允许退到 `allow`/`reject`，但**不允许**把「拒绝」降级成 `allow_always`。
     一个可用选项都没有时回 `cancelled`（等价于不授权）。
+
+    `web_reason` 非空表示调用方已判定该 web 调用必须拒（SSRF / 出网关闭），
+    即使 `allow_web=True` 也拒——SSRF 是目标级判定，不是开关级判定。
     """
     call = params.get("toolCall")
     if not isinstance(call, Mapping):
         call = {}
-    allowed = tool_allowed(call, disallowed=disallowed, deny_kinds=deny_kinds)
+    allowed = (not web_reason) and tool_allowed(
+        call, disallowed=disallowed, deny_kinds=deny_kinds, allow_web=allow_web
+    )
     wanted = ("allow_once", "allow") if allowed else ("reject_once", "reject_always", "reject")
     options = params.get("options")
     if isinstance(options, Sequence):
@@ -811,6 +881,7 @@ async def run_acp_streaming(
     on_usage: UsageSink | None = None,
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
     local_tools_allowed: bool = True,
+    allow_web: bool = False,
 ) -> RunResult:
     """起一个 ACP adapter 跑完一轮，回调形状与 `run_cli_streaming` 对齐。
 
@@ -959,7 +1030,11 @@ async def run_acp_streaming(
             disallowed, deny_kinds = local_tools_policy(local_tools_allowed)
             raw_call = params.get("toolCall")
             call = raw_call if isinstance(raw_call, Mapping) else {}
-            if not tool_allowed(call, disallowed=disallowed, deny_kinds=deny_kinds):
+            # web 与本地工具是两个闸：先算 web 的拒因（总闸 / SSRF），再看本地工具策略。
+            web_reason = await web_call_block_reason(call, allow_web=allow_web)
+            if web_reason or not tool_allowed(
+                call, disallowed=disallowed, deny_kinds=deny_kinds, allow_web=allow_web
+            ):
                 # 拒绝路径不能再报 adapter 的 `input must be a string`：先落一条带
                 # 类型摘要的日志（不落 rawInput 内容，可能有路径/密钥），再给前端一句
                 # 能看懂的指路，owner 不用猜是「工具坏了」还是「被关了」。
@@ -974,11 +1049,15 @@ async def run_acp_streaming(
                 )
                 if on_progress is not None:
                     await on_progress(
-                        f"{LOCAL_TOOLS_DISABLED_HINT}（本次被拒："
+                        f"{web_reason or LOCAL_TOOLS_DISABLED_HINT}（本次被拒："
                         f"{tool_name_of(call) or call.get('kind') or '未知工具'}）"
                     )
             result = permission_outcome(
-                params, disallowed=disallowed, deny_kinds=deny_kinds
+                params,
+                disallowed=disallowed,
+                deny_kinds=deny_kinds,
+                allow_web=allow_web,
+                web_reason=web_reason,
             )
             await write_message({"jsonrpc": "2.0", "id": request_id, "result": result})
             return

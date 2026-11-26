@@ -71,6 +71,7 @@ from app.agent.listener.runner import (
     PRESETS,
     CliPreset,
     claude_session_args,
+    codex_command,
     resume_command,
     run_cli_streaming,
 )
@@ -856,6 +857,9 @@ class Listener:
             # item 242：本地工具总闸由服务端下（配置中心 agent.local_tools_allowed）。
             # 老服务端不回这个键 → 默认放行，与 owner「直接全放行」的口径一致。
             local_tools_allowed=me.get("local_tools_allowed", True) is not False,
+            # S3：出网总闸（配置中心 agent.allow_web，默认关）。老服务端不回这个键 →
+            # 按关闭处理：升级 listener 不会把出网打开。
+            allow_web=me.get("allow_web", False) is True,
         ), event_delta
 
     async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:
@@ -1152,6 +1156,8 @@ class Listener:
                 api_key=self.config.api_key,
                 session_id=session_id,
                 trim_tools=claude_trim_tools(ctx),
+                # S3：web 独立于本地工具闸——本地放行时也要能单独关掉 WebSearch/WebFetch。
+                allow_web=ctx.allow_web,
             )
         # 新链路：一轮对话 = 一个 batch（`batch_id` 在上面做重投幂等检查时已取好），
         # 把 CLI 输出映射成 turn 事件写库，消息由服务端在 done 时物化；
@@ -1386,7 +1392,12 @@ class Listener:
             resumed_command = (
                 resume_command(preset, resume_id) if not use_acp else None
             )
-            command = (resumed_command or preset.command) + extra_args
+            # S3：codex 的 web_search 由 `-c tools.web_search=` 控制，默认 disabled；
+            # 打开也只给 cached（live 会绕过 WebFetch 的 SSRF 检查）。
+            base_command = resumed_command or preset.command
+            if cli == "codex":
+                base_command = codex_command(base_command, allow_web=ctx.allow_web)
+            command = base_command + extra_args
             # item 227：静态段（你是谁 / 工具 / 收尾）与动态段（现在什么情况 /
             # owner 指令 / 交接）分开攒。能走 system 通道的客户端就别每轮在用户
             # 消息里重念一遍固定内容；探测不到能力的客户端仍发整份 full（字节不变）。
@@ -1512,6 +1523,9 @@ class Listener:
                 # ACP 的 permission gate 也要按服务端的本地工具总闸走；CLI 路径用它决定
                 # 是否拼 `--disallowedTools`（本字段只在 ACP 传输里被读取）。
                 local_tools_allowed=ctx.local_tools_allowed,
+                # S3：出网总闸同理由服务端下；ACP 在 permission 回调里按它拒 WebSearch/
+                # WebFetch，CLI 路径拼进 `--disallowedTools` / codex 的 `-c`。
+                allow_web=ctx.allow_web,
             )
             result = await active.run(
                 request,

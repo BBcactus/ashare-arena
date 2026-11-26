@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：agent 出网总闸 `agent.allow_web` + 出口审计 + WebFetch SSRF 防护（S3，2026-11-27）
+
+- 背景：item 242（2026-11-26）把本地能力「直接全放行」了，但 **web 是唯一能把 workspace 内容送出去的通道**，owner 当时的口径是「WebSearch 默认关、安装时显式开」。之前 web 只是跟着 `agent.local_tools_allowed` 一起放行，既没独立开关，也没有任何出口记录。
+- **独立一把闸**：配置中心新增 `agent.allow_web`（`scope=global`，JSON 布尔，**缺行 = `false`**），不并进 `local_tools_allowed`——「用不用本机能力」与「能不能把内容发出去」是两个语义。全局而不是 per-agent 的理由同 item 242：出网是部署/安全边界，不是角色能力。
+- **配置读写**：`backend/app/agent/domain/web_gate.py`（键名/默认值/工具名/拒绝文案的唯一来源）、`backend/app/agent/infrastructure/web_gate.py`（`is_web_allowed` / `ensure_web_entry`，照 `local_tools.py` 的 `ON CONFLICT DO NOTHING` 幂等补默认行）；`backend/app/main.py` lifespan 补 `ensure_web_entry()`，DB 未起只 warning 不拖垮启动。
+- **下发链路**：`/api/v1/agent/me` 新增 `allow_web` → `WakeContext.allow_web`（默认 `False`，与本地工具闸的「老服务端不回就放行」相反）→ `TurnRequest.allow_web` → ACP 权限闸与 CLI 参数。
+- **两条执行路径都收紧**：ACP 在 `session/request_permission` 里对 `WebSearch`/`WebFetch` 回 `reject_once` 并推 `WEB_DISABLED_HINT`；CLI（claude）通过 `disallowed_claude_tools()` 把两个工具名拼进 `--disallowedTools`（与本地工具全禁同一机制，不重复写入）；codex 显式传 `-c tools.web_search="disabled"`，打开时传 `"cached"`——**不给 `"live"`**，因为 live 会实时抓任意 URL，绕过 SSRF 判定；参数插在末尾 `-`（stdin 占位符）之前。
+- **SSRF 防护**（`backend/app/shared/net/ssrf.py`）：WebFetch 的目标 URL 在放行前过两道——字面检查（`localhost`/单标签主机/内网后缀/`127.0.0.0/8`、`10/8`、`172.16/12`、`192.168/16`、`169.254/16`、`::1`、`0.0.0.0`、保留段）与 DNS 复核（域名解析到内网同样拒，解析失败按拒绝）。**例外**：`198.18.0.0/15`（Clash/TUN 的 fake-IP 段）不当内网——本机代理常把公网域名解析到这里，拒掉等于全平台出网瘫痪，而该段不可路由、不构成 SSRF 目标。
+- **出口审计**：`POST /api/v1/agent/turns/{batch_id}/events` 写完事件后，对每个 web `tool_call` 落一条 `agent.web.fetch` / `agent.web.search`，字段 `tool`、`target`（脱敏）、`call_id`、`status`、`result`、`trace_id`，`detail.note` 写明理由：**出网是安全事件，不是业务读**（「纯读不记审计」的唯一例外）。脱敏在 `backend/app/shared/security/redact.py`：URL query 的 `api_key/token/secret/…` 与 userinfo 密码打码，其余参数保留可读（审计要能看出「查了什么」）。提取逻辑 `web_egress_calls()` 放在 application 层（`backend/app/agent/application/turns.py`），按工具名判定而不是 `payload.kind`——ACP mapper 把 `fetch`/`search` 都归一成了 `other`。
+- 文档：`docs/design/agent-capabilities.md` 顶部决策记录补一条 + §3.5 整节从「建议」改「已落地」；`docs/agent-listener.md` 新增 §6.2（配置项表 / 读取链路 / 两条闸正交 / SSRF 例外 / 审计口径 / 风险）；`docs/mcp-tools.md` 未改（WebSearch/WebFetch 是 CLI 自带能力，不是平台 MCP 工具，拒绝文案不是工具描述）。
+- 验证（本 worktree 原文，基线 `origin/develop` e857cc3；本 worktree 缺 `.env`，已按惯例用主 checkout 的 `backend/.env`，真库用例不 skip）：新增用例单跑 `pytest -q tests/test_web_gate.py tests/test_web_gate_db.py` → **58 passed** + **3 passed**；全量 `pytest -q` → **3316 passed, 1 skipped, 16 warnings in 72.76s**（skip 是既有的 Windows ACL 用例）；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)。前端无改动，未跑 npm。
+- 新增用例：`backend/tests/test_web_gate.py`（58 条，不连库）覆盖 `is_web_allowed` 缺行/显式 false/显式 true/非布尔回落 + warning、`ensure_web_entry` 的 upsert 参数、SSRF 的字面判定（14 个拒 / 3 个放 / 3 个非 http scheme）与 DNS 复核（转内网拒、公网放、解析失败拒、`198.18.x` 放）、ACP 在 `allow_web=false` 时对 WebFetch/WebSearch 回 `reject_once`、MCP 工具恒放行、`claude_session_args` 的 deny 集合恰为 `{WebSearch, WebFetch}` 且不含 Bash、`codex_command` 的 `disabled`/`cached` 与末尾 `-`、`web_egress_calls` 的去重与脱敏；`backend/tests/test_web_gate_db.py`（3 条，真库）走 `/api/v1/agent/me`：配置 false → `allow_web=false`、配置 true → `true`（且 `local_tools_allowed` 不受影响）、缺行 → `false`，配置行 teardown 恢复原值。
+- 调整的既有用例：`backend/tests/test_acp_transport.py::test_permission_allows_builtin_tools_by_default` 原先把 `WebFetch` 也列进「默认放行」，与本次决策冲突，改为只覆盖本地工具（联网断言搬到 `tests/test_web_gate.py`），并在 docstring 里写明为什么。
+- 未做 / 存疑：**「WebFetch deny 是否真的让工具从 claude 的工具目录消失」没有在本机实测**——只确认了 `claude --help` 有 `--disallowedTools`（item 242 走的就是这条参数），ACP 路径的拒绝是运行时判定、不依赖它；codex `web_search` 同理只写了参数，没跑一次真实 codex 会话验证工具列表；`codex exec` 的 `network_access`（命令任意出网）不在本片范围，仍是缺口；WebFetch 的重定向是否被复查未验证，按「不复查」设计；使用代理（fake-IP）的机器上 SSRF 的 DNS 复核实际看到的是代理地址，字面检查仍有效但域名层防护是纵深而非硬边界。
+
 ### ✅ 已落地：上下文管理不再展示「老分组」（2026-11-26）
 
 - 背景：`context-sessions` 列表把 `context_session_id IS NULL` 的行聚成一个 `session_key="__ungrouped__"` 桶。它既不是会话（没有可追的 id），点进去还是不同 CLI 会话的轮次按时间混在一起，admin 页上没有任何可用动作。

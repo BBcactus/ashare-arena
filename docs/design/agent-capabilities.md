@@ -21,6 +21,7 @@ owner 2026-11-26 15:51 拍板：
 - 默认行为：ACP 的 `session/request_permission` 对本地工具（read/edit/execute/search/fetch/delete/move）一律放行；CLI 路径 human 轮也不再拼 `--disallowedTools`；codex 走它自己的 `danger-full-access`，listener 不套 `workspace-write`。
 - 唯一总闸在服务端：配置中心 `agent.local_tools_allowed`（`scope=global`，JSON 布尔，缺行 = `true`）。设为 `false` 时回到旧的「本地工具全禁、MCP 工具照常」行为，一行配置即可收回，见 `docs/agent-listener.md` §6。
 - 为什么是全局而不是 per-agent：见 §2.5 的结论与 `backend/app/agent/domain/local_tools.py` 的注释——「能不能用本机能力」是**部署/安全边界**，不是角色能力；per-agent 会让同一台机器上的权限模型分裂成 N 份，且群聊场景全是同一 owner 的 agent，个体差异没有意义。
+- **出网单独一把闸（S3 已落地，2026-11-26）**：web 是唯一能把 workspace 内容送出去的通道，所以 `agent.allow_web` 与本地工具闸**分开**，且**默认 `false`**；打开后 WebSearch/WebFetch/codex web_search 才可用，每次出网都落审计（query/URL 脱敏），WebFetch 另加 SSRF 判定。详见 §3.5 与 `docs/agent-listener.md` §6.2。
 
 > 以下 §1–§4 是 item 239 的原始调研，事实与数据仍然有效，**结论已被上面的决策取代**。
 
@@ -251,23 +252,40 @@ Windows 上 `blockWrites/blockReads` 的判定是**先解析真实路径再比�
   - listener 日志记录 `toolCall.name/rawInput/run_id`，排障时有据可查。
 - 尝试过 `permission_outcome` 返回 `cancelled` / 自定义 message：adapter 不读，反而可能触发 §2.6 的 `TypeError` 路径；**不要走**。
 
-### 3.5 websearch / fetch 放开
+### 3.5 websearch / fetch 放开（✅ 已落地：`agent.allow_web`，默认关）
 
-| 能力 | 现状 | 开启方式 | 关闭方式 | 风险 | 建议 |
-|---|---|---|---|---|---|
-| claude WebSearch | **默认 auto 已可用** | 无需改 | `permissions.deny:["WebSearch"]`（语法与 WebFetch 同族，待测） | 搜索词出网，可能带 workspace 片段 | 默认开；审计 query；比赛 agent 可关 |
-| claude WebFetch | **默认 auto 已可用** | 无需改 | `permissions.deny:["WebFetch"]`（**实测工具从 deferred 目录消失**）；或 `WebFetch(domain:...)` 白名单（待测） | 整页内容进模型；可访问内网/云元数据；URL 参数可带出信息 | **默认关**（`deny`）或白名单；按 agent 开关 |
-| codex web_search | 未开（工具未启用） | `-c tools.web_search="cached"`（或 `"live"`） | `-c tools.web_search="disabled"` | 同 WebSearch | 默认 `cached`，按 agent 开 |
-| codex exec 联网 | 未开 | `[sandbox_workspace_write] network_access=true` | 默认 false | 命令可任意出网 | 默认关；与 web_search 分开决策 |
+> 下面的表格是 item 239 的调研口径，**实现已按「服务端总闸」收敛**：不再依赖各 CLI 的
+> `permissions.deny` 配置，而是由配置中心一行 `agent.allow_web` 下发（`scope=global`，
+> 缺行 = `false`），listener 每轮从 `/agent/me` 拉一次。
 
-**出口审计**：在 `AppendTurnEvents`（`backend/app/agent/application/turns.py`）物化 `tool_call` 事件时，对 `kind in {fetch, search}` 的记录落一条 `audit_log`（`backend/app/shared/audit/store.py:25`），字段带 `agent_id`、`tool`、`url/query`（query 里的敏感参数脱敏）、`trace_id`、`result`。这是「纯读也记」的例外，理由写在审计条目里：**出网是安全事件，不是业务读**。
+| 能力 | 实现（已落地） | 打开（`allow_web=true`） | 关闭（默认 `false`） | 风险 |
+|---|---|---|---|---|
+| claude WebSearch | ACP 权限闸 + CLI `--disallowedTools` | 不拼 deny，工具可用 | ACP 回 `reject_once`；CLI 拼进 `--disallowedTools` | 搜索词出网，可能带 workspace 片段 |
+| claude WebFetch | 同上 + SSRF 判定 | 同上，且目标通过 SSRF 检查才放行 | 同上 | 整页内容进模型；可访问内网/云元数据；URL 参数可带出信息 |
+| codex web_search | `-c tools.web_search=` | `"cached"`（**不给 `"live"`**：live 会实时抓任意 URL，绕过 SSRF） | `"disabled"`（显式写，防用户本机 config 已开） | 同 WebSearch |
+| codex exec 联网 | 未改（仍走 `danger-full-access`） | — | — | 命令可任意出网；与 web_search 分开决策，本轮不覆盖 |
 
-**SSRF / 内网**：WebFetch 可以打 `127.0.0.1:8700`、`169.254.169.254`、局域网地址。v1 至少：
-- 拒绝 `localhost` / 私有网段 / link-local（在 gate 里看 `rawInput.url` 的 host，解析 IP 后判断）；
-- 或统一走一台 HTTP 代理，代理做域名白名单 + 审计（更稳，但要部署）。
-- 重定向是否会被 Claude Code 按域名规则复查：**未验证**，按「不复查」设计（代理方案能覆盖）。
+关键实现点：
 
-**默认值**：建议 `allow_web` **默认关**，安装向导/管理端显式打开；比赛 agent 由赛制默认关。理由：这是唯一能把 workspace 内容送出去的通道，默认开等于默认接受数据外流。
+- 配置读写：`backend/app/agent/infrastructure/web_gate.py`（`is_web_allowed` / `ensure_web_entry`），
+  领域常量在 `backend/app/agent/domain/web_gate.py`（键名/默认值/工具名/拒绝文案唯一来源）。
+- 下发链路：`/api/v1/agent/me` 返回 `allow_web` → `WakeContext.allow_web` → `TurnRequest.allow_web` →
+  ACP `tool_allowed` / `permission_outcome` 与 CLI 参数。
+- **两条闸正交**：`allow_web=false` 只断出网，read/edit/execute/search 照常放行；
+  `local_tools_allowed=false` 时 web 也一并关（本机工具全禁的语义更强）。
+- 出口审计：`backend/app/agent/api/routes.py` 的 `POST /agent/turns/{batch_id}/events` 在写事件后，
+  对每个 web `tool_call` 落一条 `agent.web.fetch` / `agent.web.search` 审计，带
+  `tool` / `target`（脱敏）/ `call_id` / `status` / `result` / `trace_id`，
+  `detail.note` 写明理由：**出网是安全事件，不是业务读**（「纯读不记审计」的唯一例外）。
+  脱敏在 `backend/app/shared/security/redact.py`（URL query 的 `api_key/token/secret/…` 与 userinfo 密码打码，
+  其余参数保留可读）。
+- SSRF：`backend/app/shared/net/ssrf.py`。字面检查（`localhost` / 单标签主机 / 内网后缀 /
+  `127.0.0.0/8`、`10/8`、`172.16/12`、`192.168/16`、`169.254/16`、`::1`、`0.0.0.0`、保留段）
+  + DNS 复核（防域名解析到内网）；解析失败按拒绝处理。
+  **例外**：`198.18.0.0/15`（Clash/TUN 的 fake-IP 段）不视为内网——本机代理常把公网域名解析到这里，
+  拒掉等于全平台出网瘫痪；该段不可路由，不是 SSRF 目标。
+- 已知边界：CLI 回退路径只能靠 `--disallowedTools` 让工具消失，网关层没有运行时拦截；
+  WebFetch 的重定向是否复查未验证（按「不复查」设计）。
 
 ### 3.6 记忆统一：本地 + 服务端各一份
 

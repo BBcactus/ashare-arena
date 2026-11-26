@@ -114,6 +114,9 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "room.reply_mode": "修改群聊唤醒口径",
     "turn.cancel": "撤销唤醒回合",
     "turn.events": "上报唤醒回合事件",
+    # 出网（S3）：agent 每次 WebFetch / WebSearch 都记一条，query/URL 已脱敏
+    "agent.web.fetch": "Agent 出网抓取网页",
+    "agent.web.search": "Agent 出网搜索",
     # ---- 我的（用户端） ----
     "my.agent.create": "用户新建 Agent",
     "my.agent.update": "用户修改 Agent",
