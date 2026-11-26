@@ -14,8 +14,6 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import {
-  ChevronLeft,
-  ChevronRight,
   Inbox,
   RefreshCw,
   ShieldAlert,
@@ -27,6 +25,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { CursorPagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -403,32 +402,15 @@ export function ContextTab({ agentId }: { agentId: number }) {
             </TableBody>
           </Table>
 
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-xs text-muted-foreground">
-              第 {pageIndex + 1} 页 · 共 {list.data?.total ?? 0} 个会话
-              {filters.onlyNew ? "（只看新会话）" : ""}
-            </div>
-            <div className="flex items-center gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={pageIndex === 0 || list.isFetching}
-                onClick={goPrevious}
-              >
-                <ChevronLeft />
-                上一页
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={!list.data?.has_more || list.isFetching}
-                onClick={goNext}
-              >
-                下一页
-                <ChevronRight />
-              </Button>
-            </div>
-          </div>
+          <CursorPagination
+            total={list.data?.total ?? 0}
+            hasPrevious={pageIndex > 0}
+            hasMore={list.data?.has_more ?? false}
+            isFetching={list.isFetching}
+            onPrevious={goPrevious}
+            onNext={goNext}
+            description={filters.onlyNew ? "（只看新会话）" : undefined}
+          />
         </>
       )}
 

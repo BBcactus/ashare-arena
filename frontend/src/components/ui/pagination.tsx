@@ -6,6 +6,65 @@ import type { PaginationMeta } from "@/lib/types"
 
 export type { PaginationMeta } from "@/lib/types"
 
+const paginationClassName =
+  "flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-[11px] text-muted-foreground"
+
+interface CursorPaginationProps {
+  total: number
+  hasPrevious: boolean
+  hasMore: boolean
+  isFetching?: boolean
+  onPrevious: () => void
+  onNext: () => void
+  unit?: string
+  description?: string
+  className?: string
+}
+
+/** 游标分页只提供前后翻页，不把游标栈当成可跳转的页码。 */
+export function CursorPagination({
+  total,
+  hasPrevious,
+  hasMore,
+  isFetching = false,
+  onPrevious,
+  onNext,
+  unit = "个会话",
+  description,
+  className,
+}: CursorPaginationProps) {
+  return (
+    <div className={cn(paginationClassName, className)}>
+      <span>
+        共 <b className="tabular-nums text-foreground">{total}</b> {unit}
+        {description}
+      </span>
+      <div className="flex flex-wrap items-center gap-1">
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7 px-2"
+          disabled={!hasPrevious || isFetching}
+          onClick={onPrevious}
+        >
+          <ChevronLeft />
+          上一页
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7 px-2"
+          disabled={!hasMore || isFetching}
+          onClick={onNext}
+        >
+          下一页
+          <ChevronRight />
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 interface PaginationProps {
   pagination: PaginationMeta | undefined
   onChange: (page: number) => void
@@ -46,7 +105,7 @@ export function Pagination({
   return (
     <div
       className={cn(
-        "flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-[11px] text-muted-foreground",
+        paginationClassName,
         className
       )}
     >
