@@ -7,6 +7,7 @@ import { AgentChat, AgentChatSkeleton } from "@/components/chat/agent-chat";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { INITIAL_PAGE_SIZE } from "@/lib/chat-history";
 import { InputBar } from "@/components/chat/input-bar";
+import { ErrorState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button";
 import {
   useAgentChat,
@@ -47,6 +48,11 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [sessionPickerOpen, setSessionPickerOpen] = useState(false);
+  const [commandError, setCommandError] = useState<{
+    agentId: number;
+    message: string;
+    command?: string;
+  } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const readSentFor = useRef<string>("");
   const draftKey = `chat:draft:dm:${agentId}`;
@@ -76,8 +82,13 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
     // （`chat-turns.ts`），这里再确认一轮在跑，避免对已结束/归属不明的 batch 写 cancel
     if (turnRunning && chat.activeBatchId) cancelTurn.mutate(chat.activeBatchId);
   };
-  /** `/new`、`/resume`：服务端解析成会话操作，结果用 toast 回一句。 */
+  const showCommandError = (message: string, command?: string) => {
+    setSessionPickerOpen(false);
+    setCommandError({ agentId, message, command });
+  };
+  /** `/new`、`/resume`：成功用 toast，失败留在输入区供重试。 */
   const sendCommand = (text: string) => {
+    setCommandError(null);
     runCommand.mutate(text, {
       onSuccess: (result) => {
         // 不带参数的 `/resume` 先给列表，选中后由这里再发一次带 id 的指令
@@ -90,9 +101,9 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
           toast.success(result.message || "已切换会话");
           return;
         }
-        toast.error(result.reason || "这条指令现在用不了");
+        showCommandError(result.reason || "这条指令现在用不了", text);
       },
-      onError: (error) => toast.error((error as Error).message),
+      onError: (error) => showCommandError((error as Error).message, text),
     });
   };
 
@@ -187,6 +198,22 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
         </p>
       ) : null}
 
+      {commandError?.agentId === agentId ? (
+        <div className="px-3 pb-2">
+          <ErrorState
+            inline
+            message={commandError.message}
+            onRetry={() => {
+              if (commandError.command) sendCommand(commandError.command);
+              else {
+                setCommandError(null);
+                textareaRef.current?.focus();
+              }
+            }}
+          />
+        </div>
+      ) : null}
+
       <InputBar
         ref={textareaRef}
         value={draft}
@@ -222,7 +249,7 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
           setPendingFiles([]);
         }}
         onCommand={sendCommand}
-        onUnsupported={(name, reason) => toast.error(reason || `不支持 ${name}`)}
+        onUnsupported={(name, reason) => showCommandError(reason || `不支持 ${name}`)}
       />
 
       <AcpSessionPicker

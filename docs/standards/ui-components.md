@@ -2,7 +2,7 @@
 title: 组件与交互规范
 aliases: [UI Components, 组件规范, 交互规范]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-27
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [frontend/src/components/ui, frontend/src/components/market/data-state.tsx, frontend/src/pages]
 ---
@@ -23,11 +23,21 @@ scroll-area  separator  sheet  skeleton  table  tabs
 textarea  tooltip
 ```
 
+**Toast / Snackbar 已有**：`components/ui/sonner.tsx` 封装 sonner，`main.tsx:26` 已挂载 `<Toaster />`。当前 4 个使用文件（路径相对 `frontend/src/`，行号指反馈调用）：
+
+| 文件 | 用途 |
+|---|---|
+| `components/agents/agent-connect-card.tsx:130` | 复制成功 |
+| `components/agents/agent-connect-dialog.tsx:95` | 加入群聊成功 |
+| `components/capital/deposit-dialog.tsx:78,82` | 已入账的幂等结果（`toast.info`）与新入账成功 |
+| `components/chat/dm-view.tsx:101` | 会话切换成功；指令拒绝、执行失败和不支持的指令使用内联 `ErrorState` |
+
+**反馈约定**：成功反馈 → sonner toast；错误反馈 → 内联 `ErrorState`（`components/market/data-state.tsx`，`role="alert"`、`text-destructive`，紧凑场景用 `inline`）。同一操作的同一结果只显示一种反馈，不同时弹 toast 和内联提示；失败分支不调用 `toast.error`。
+
 **没有的，就是没有**（不要自己造，也不要从别处拷）：
 
 | 缺什么 | 现状 | 替代 |
 |---|---|---|
-| **Toast / Snackbar** | 全仓 0 处（`grep -rln "sonner\|useToast"` 零命中） | 内联错误块（见 §4.3） |
 | **AlertDialog**（确认弹窗） | 只有静态 `alert.tsx`（一个横幅，不是弹窗） | `Dialog` + 两个按钮（见 §5） |
 | 日期选择器 | 无 | 原生 `<input type="date">` 或 `Select` |
 | 表单校验库 | 无（无 `react-hook-form` / `zod`） | 手写 `useState` + 内联错误 |
@@ -336,10 +346,10 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），现�
 
 | 规则 | 说明 |
 |---|---|
-| 错误文案在**输入框下方** | 不要弹 toast（没有）、不要只变红框 |
+| 错误文案在**输入框下方** | 用内联 `ErrorState`（紧凑场景用 `inline`），不要弹错误 toast、不要只变红框 |
 | 用 `text-xs text-destructive` | 统一字号与颜色 |
 | 必须 `aria-invalid` + `aria-describedby` | 无障碍 |
-| **提交失败的错误**放弹窗底部，不是字段下方 | 后端错误没有字段归属 |
+| **提交失败的错误**放弹窗底部，不是字段下方 | 后端错误没有字段归属，用内联 `ErrorState` |
 
 **现状问题**：大部分表单没有 `aria-invalid`/`aria-describedby`，只有视觉红字。
 
@@ -352,7 +362,7 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），现�
 | 数字列 | `text-right tabular-nums`（等宽，小数点对齐） |
 | 涨跌列 | `changeClass(value)`（`frontend/src/lib/format.ts`），红涨绿跌 |
 | 行内操作 | 图标按钮 + `aria-label` + `Tooltip`，最多 **3 个**，多的进 `DropdownMenu` |
-| 分页 | 用 `components/ui/pagination.tsx`，**不要自己写「上一页/下一页」** |
+| 分页 | 用 `components/ui/pagination.tsx` 的 `Pagination`（页码）或 `CursorPagination`（游标），**不要自己写「上一页/下一页」**；游标只显示总数和前后翻页，不显示页码，游标栈由业务组件维护 |
 
 **现状**：`components/ui/table.tsx` 与 `components/ui/pagination.tsx` 都有，但**并非所有列表页都用 pagination**（部分用「加载更多」）。两者都允许，同一页面只选一种。
 
