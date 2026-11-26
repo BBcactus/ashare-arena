@@ -19,11 +19,12 @@ import logging
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.agent.domain.local_tools import LOCAL_TOOLS_DISABLED_HINT
 from app.agent.listener import __version__
 from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
 from app.agent.listener.banner import CliBannerFilter
@@ -217,8 +218,14 @@ _TOOL_KINDS: dict[str, str] = {
     "think": "other",
     "other": "other",
 }
-#: 这些 ACP 工具类别在本项目的对话轮里一律拒绝（与 `--disallowedTools` 同一语义）
-_DENY_ACP_KINDS = frozenset({"read", "edit", "delete", "move", "execute", "search", "fetch"})
+#: 默认放行（item 242，owner 2026-11-26）：不再按 ACP 工具 kind 拒绝本地能力。
+#: 需要收紧时不要把这里改成非空——那是运行时策略，走 `local_tools_policy(False)`。
+_DENY_ACP_KINDS: frozenset[str] = frozenset()
+
+#: 收紧模式仍然拒绝的 ACP 工具类别（等价于旧的「全禁」）。
+LOCKED_ACP_KINDS = frozenset(
+    {"read", "edit", "delete", "move", "execute", "search", "fetch"}
+)
 
 #: ACP `ToolCallStatus` 里的终态：工具不会再有后续 update
 _TERMINAL_TOOL_STATUS = frozenset({"completed", "failed"})
@@ -306,21 +313,40 @@ def _matches_disallowed(raw: str, disallowed: Sequence[str]) -> bool:
     return False
 
 
+def local_tools_policy(
+    local_tools_allowed: bool,
+) -> tuple[tuple[str, ...], frozenset[str]]:
+    """本轮工具闸口的 `(disallowed, deny_kinds)`。
+
+    - 放行（默认）：两边都空，ACP 的 `session/request_permission` 一律选 `allow_once`；
+    - 关闭：回到 item 242 之前的「全禁」——内置工具按名字拒、ACP 按 kind 拒。
+    """
+    if local_tools_allowed:
+        return (), _DENY_ACP_KINDS
+    return CHAT_DISALLOWED_TOOLS, LOCKED_ACP_KINDS
+
+
 def tool_allowed(
-    call: Mapping[str, Any], *, disallowed: Sequence[str] = CHAT_DISALLOWED_TOOLS
+    call: Mapping[str, Any],
+    *,
+    disallowed: Sequence[str] = (),
+    deny_kinds: Collection[str] = _DENY_ACP_KINDS,
 ) -> bool:
-    """这一个工具调用是否允许：MCP 工具放行，内置工具按 `--disallowedTools` 语义拒绝。"""
+    """这一个工具调用是否允许：MCP 工具始终放行，内置工具按本轮策略判定。"""
     name = tool_name_of(call)
     if name.lower().startswith("mcp__"):
         return True
     if _matches_disallowed(name, disallowed):
         return False
     kind = str(call.get("kind") or "").lower()
-    return kind not in _DENY_ACP_KINDS
+    return kind not in deny_kinds
 
 
 def permission_outcome(
-    params: Mapping[str, Any], *, disallowed: Sequence[str] = CHAT_DISALLOWED_TOOLS
+    params: Mapping[str, Any],
+    *,
+    disallowed: Sequence[str] = (),
+    deny_kinds: Collection[str] = _DENY_ACP_KINDS,
 ) -> dict[str, Any]:
     """构造 `session/request_permission` 的 result（独立函数，便于单测）。
 
@@ -331,7 +357,7 @@ def permission_outcome(
     call = params.get("toolCall")
     if not isinstance(call, Mapping):
         call = {}
-    allowed = tool_allowed(call, disallowed=disallowed)
+    allowed = tool_allowed(call, disallowed=disallowed, deny_kinds=deny_kinds)
     wanted = ("allow_once", "allow") if allowed else ("reject_once", "reject_always", "reject")
     options = params.get("options")
     if isinstance(options, Sequence):
@@ -779,6 +805,7 @@ async def run_acp_streaming(
     on_progress: TextSink | None = None,
     on_usage: UsageSink | None = None,
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
+    local_tools_allowed: bool = True,
 ) -> RunResult:
     """起一个 ACP adapter 跑完一轮，回调形状与 `run_cli_streaming` 对齐。
 
@@ -922,8 +949,32 @@ async def run_acp_streaming(
         method = str(message.get("method") or "")
         request_id = message.get("id")
         if method == "session/request_permission":
-            params = message.get("params")
-            result = permission_outcome(params if isinstance(params, Mapping) else {})
+            raw_params = message.get("params")
+            params = raw_params if isinstance(raw_params, Mapping) else {}
+            disallowed, deny_kinds = local_tools_policy(local_tools_allowed)
+            raw_call = params.get("toolCall")
+            call = raw_call if isinstance(raw_call, Mapping) else {}
+            if not tool_allowed(call, disallowed=disallowed, deny_kinds=deny_kinds):
+                # 拒绝路径不能再报 adapter 的 `input must be a string`：先落一条带
+                # 类型摘要的日志（不落 rawInput 内容，可能有路径/密钥），再给前端一句
+                # 能看懂的指路，owner 不用猜是「工具坏了」还是「被关了」。
+                logger.debug(
+                    "ACP 拒绝工具：name=%s kind=%s rawInput=%s options=%s",
+                    tool_name_of(call),
+                    call.get("kind"),
+                    type(call.get("rawInput")).__name__,
+                    [str(option.get("kind") or "") for option in params.get("options") or ()]
+                    if isinstance(params.get("options"), Sequence)
+                    else type(params.get("options")).__name__,
+                )
+                if on_progress is not None:
+                    await on_progress(
+                        f"{LOCAL_TOOLS_DISABLED_HINT}（本次被拒："
+                        f"{tool_name_of(call) or call.get('kind') or '未知工具'}）"
+                    )
+            result = permission_outcome(
+                params, disallowed=disallowed, deny_kinds=deny_kinds
+            )
             await write_message({"jsonrpc": "2.0", "id": request_id, "result": result})
             return
         # fs/terminal 等能力我们没声明，adapter 正常不会调；真调了也回「不支持」

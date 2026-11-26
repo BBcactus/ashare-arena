@@ -178,6 +178,19 @@ def claim_tier(item: Mapping[str, Any], fallback: float) -> tuple[float, int, bo
     )
 
 
+def claude_trim_tools(ctx: WakeContext) -> bool:
+    """CLI 路径要不要给 claude 拼 `--disallowedTools`。
+
+    item 242（owner 2026-11-26）：默认全放行，所以**只有**「人类对话轮 + 服务端把
+    本地工具总闸关掉」才裁；唤醒轮从来不裁（与旧行为一致）。裁工具不再是压 token 的
+    手段——agent 要能读写文件、跑命令、联网。
+
+    注意 `origin` 不是裸 `"human"`：服务端写的是 `human:{agent_id}` / `human:room`
+    （见 `chat.py` / `rooms.py`），所以与同文件其它三处一样用 `startswith`。
+    """
+    return ctx.origin.startswith("human") and not ctx.local_tools_allowed
+
+
 def read_checkpoint(run_dir: Path) -> dict[str, Any]:
     """读上一条断点（没有 / 坏了都当空的：断点丢了只是从头再来，不该让唤醒失败）。"""
     try:
@@ -807,6 +820,9 @@ class Listener:
             trading_enabled=bool(me.get("trading_enabled", True)),
             capabilities=tuple(str(c) for c in (me.get("capabilities") or ["*"])),
             output_contract=me.get("output_contract") or {},
+            # item 242：本地工具总闸由服务端下（配置中心 agent.local_tools_allowed）。
+            # 老服务端不回这个键 → 默认放行，与 owner「直接全放行」的口径一致。
+            local_tools_allowed=me.get("local_tools_allowed", True) is not False,
         ), desk, notes, recent
 
     async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:
@@ -1080,7 +1096,8 @@ class Listener:
         transport_error = selection.error
         acp_reason = selection.fallback_reason
         # claude 的全局配置里没有竞技场 MCP：每次唤起显式挂上（--strict-mcp-config 顺带挡掉无关 MCP）；
-        # 对话轮（human）再裁掉与交易无关的内置工具，压 token（见 docs/agent-chat-latency.md §D）。
+        # 对话轮（human）只有在本地工具被服务端关掉时才裁工具。默认全放行（item 242），
+        # 「压 token」不再是裁工具的理由——agent 要能读写文件、跑命令、联网。
         extra_args: tuple[str, ...] = ()
         if active.profile.is_cli and cli == "claude":
             extra_args = claude_session_args(
@@ -1089,7 +1106,7 @@ class Listener:
                 base_url=self.config.base_url,
                 api_key=self.config.api_key,
                 session_id=session_id,
-                trim_tools=ctx.origin == "human",
+                trim_tools=claude_trim_tools(ctx),
             )
         # 新链路：一轮对话 = 一个 batch（`batch_id` 在上面做重投幂等检查时已取好），
         # 把 CLI 输出映射成 turn 事件写库，消息由服务端在 done 时物化；
@@ -1443,6 +1460,9 @@ class Listener:
                     else ()
                 ),
                 turn_id=batch_id or session_id,
+                # ACP 的 permission gate 也要按服务端的本地工具总闸走；CLI 路径用它决定
+                # 是否拼 `--disallowedTools`（本字段只在 ACP 传输里被读取）。
+                local_tools_allowed=ctx.local_tools_allowed,
             )
             result = await active.run(
                 request,

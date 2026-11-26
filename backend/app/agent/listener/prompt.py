@@ -263,6 +263,9 @@ class WakeContext:
     trading_enabled: bool = True
     capabilities: tuple[str, ...] = (CAP_ALL,)
     output_contract: dict[str, Any] = field(default_factory=dict)
+    #: 本机本地工具总闸（item 242）：服务端 `/agent/me` 的 `local_tools_allowed`。
+    #: 默认 True = 放行；老服务端不回这个键也按放行（升级 listener 不会把能力关掉）。
+    local_tools_allowed: bool = True
 
 
 def is_trader(ctx: WakeContext) -> bool:

@@ -150,6 +150,32 @@ sequenceDiagram
 - **没有会话头不等于 full**：REST 下单的判据是「凭证 + 会话头」，不是「有没有带头」。用户 JWT / 本地 dev → `full`；**agent 的 apikey 一律 `held`**（省掉 `X-Arena-Session` 不能给自己提权）。listener 唤起 CLI 时注入 `ARENA_SESSION`，MCP 会把它转成请求头，所以正常唤醒路径不受影响；受影响的是绕开 listener 用 apikey 直连 REST 的脚本——那本来就该走 held 规则。
 - **这条是防自激、防失控的硬约束**：平台自动触发的唤醒只能「限量自主」——额度（N）+ 时段（只连续竞价）+ mandate 三档，三道都不通过就拒；owner 显式说「去交易」才不受 N 限制（仍受 mandate）。边界表见 `risk-control.md` §五·补二。
 
+### 6.1 本地工具权限：默认全放行，服务端一行收回（item 242）
+
+**权限分级管的是「交易写操作」；本机能力（读写文件 / 跑命令 / 联网）不走这套额度，走一个独立的全局总闸。**
+
+owner 2026-11-26 拍板「直接全放行」，因此默认行为：
+
+| 路径 | 本地工具（read/edit/execute/search/fetch/delete/move） | 说明 |
+|---|---|---|
+| ACP（默认，探测到 adapter） | **全放行** | `permission_outcome()` 对 `session/request_permission` 选 `allow_once`；不再按工具 kind 拒绝 |
+| CLI 回退（claude） | **全放行** | human 轮不再拼 `--disallowedTools`；只有总闸关掉时才拼（`claude_trim_tools()`） |
+| codex | **full access** | codex 用自己 `~/.codex/config.toml` 的 `sandbox_mode = "danger-full-access"`；listener **不**加 `-s workspace-write` |
+| MCP 平台工具 | 始终放行 | 总闸只关本机能力，不影响平台自己的 85 个工具 |
+
+总闸（服务端配置中心，`scope=global`，JSON 布尔）：
+
+| key | 默认 | 作用 |
+|---|---|---|
+| `agent.local_tools_allowed` | `true` | `false` = 回到旧的「本地工具全禁」（ACP 拒 `LOCKED_ACP_KINDS`、CLI 拼 `CHAT_DISALLOWED_TOOLS`），MCP 工具照常 |
+
+- **为什么放全局而不是 per-agent**：「能不能用本机能力」是部署/安全边界（同一台机器、同一个 owner 的 agent 群），不是角色能力；per-agent 会让权限模型分裂成 N 份，且没有按 agent 差异化的真实需求。角色差异仍由 `role_kind` / `capabilities` / mandate 管（那是交易侧）。
+- **读取链路**：`/agent/me` 回 `local_tools_allowed`（缺行=放行）→ `WakeContext.local_tools_allowed` → `TurnRequest.local_tools_allowed` → `run_acp_streaming(local_tools_allowed=…)` / `claude_trim_tools()`。老服务端不回该字段时按放行处理，升级 listener 不会把能力关掉。
+- **改了配置何时生效**：下一次唤醒/对话轮（不缓存；`backend/app/agent/infrastructure/local_tools.py` 每次读配置表）。
+- **拒绝时的文案**：`LOCAL_TOOLS_DISABLED_HINT`（“本地工具已被服务端关闭（配置中心 agent.local_tools_allowed=false）…”）作为 progress 事件推到对话页；同时 listener 日志打一条 debug（工具名/kind/rawInput 类型），不再出现 `工具 read 调用失败：input must be a string`。
+- **风险**：放行等于把 listener 进程的 OS 权限交给 agent——它能读写该用户能读写的一切（含 `~/.ssh`、其它 agent 目录）。这是 owner 明确接受的取舍；要收紧就关总闸，不要回到改代码。
+
+
 ## 7. 限流与隔离
 
 | 约束 | 值 |

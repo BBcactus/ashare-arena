@@ -36,6 +36,7 @@ from app.agent.api.routes import router as agent_router
 from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
+from app.agent.infrastructure.local_tools import ensure_local_tools_entry
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
 from app.analysis.api.routes import router as analysis_router
@@ -203,6 +204,13 @@ async def lifespan(app: FastAPI):
             await seed_presets(session)
     except Exception:  # 迁移还没跑时表不存在，不能让整个后台起不来
         logger.exception("strategy 预设种子写入失败（检查是否已跑 alembic upgrade head）")
+    # 本地工具总闸（item 242）：补一行默认值（放行），让配置中心页面能看到并一键关闭。
+    # 已有行（管理员改过）不动；ON CONFLICT DO NOTHING 幂等，多 worker 同起也安全。
+    try:
+        async with session_scope() as session:
+            await ensure_local_tools_entry(session)
+    except Exception:  # 数据库未起 / 迁移没跑：按代码默认（放行）跑，别拖垮后台启动
+        logger.warning("本地工具开关默认行写入失败，按默认值（放行）运行", exc_info=True)
     marketdata = MarketDataContainer(settings)
     await marketdata.start()
     app.state.marketdata = marketdata
