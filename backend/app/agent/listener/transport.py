@@ -155,6 +155,8 @@ class TurnRequest:
     system_mode: str = "auto"
     #: 通道决定后的回调（daemon 用来记 `run_prompt.system_channel`）。
     on_system_prompt: SystemPromptSink | None = None
+    #: 本机本地工具总闸（服务端 `/agent/me` 的 `local_tools_allowed`）：默认放行。
+    local_tools_allowed: bool = True
 
     def prompt_for_acp(self) -> str:
         """ACP 永远发全量 prompt（复用失败时由它自己退回），CLI 由 daemon 选择增量/全量。"""
@@ -365,6 +367,7 @@ class AcpTransport:
             on_progress=on_progress,
             on_usage=on_usage,
             cancel_check=cancel_check,
+            local_tools_allowed=request.local_tools_allowed,
         )
 
 

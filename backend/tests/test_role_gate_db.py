@@ -218,6 +218,8 @@ async def test_agent_me_exposes_role_kind(
     assert data["trading_enabled"] is False
     assert "trading.write" not in data["capabilities"]
     assert data["run_profile"]["run_timeout_seconds"] == 3600
+    # item 242：本地工具总闸随 `/agent/me` 下发（缺行 = 放行）
+    assert data["local_tools_allowed"] is True
 
 
 async def test_non_trading_role_rest_order_rejected(

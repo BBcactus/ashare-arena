@@ -25,6 +25,7 @@ from app.agent.listener.acp.detect import (
 )
 from app.agent.listener.acp.transport import (
     ACP_PROTOCOL_VERSION,
+    LOCKED_ACP_KINDS,
     MAX_SOURCE_ID_CHARS,
     AcpAdapterExited,
     AcpEvent,
@@ -33,6 +34,7 @@ from app.agent.listener.acp.transport import (
     AcpReuseTimeout,
     arena_mcp_servers,
     classify_error,
+    local_tools_policy,
     map_stop_reason,
     permission_outcome,
     redact_secrets,
@@ -48,6 +50,7 @@ __all__ = [
     "ACP_ENV_VARS",
     "ACP_HOME_DIR",
     "ACP_PROTOCOL_VERSION",
+    "LOCKED_ACP_KINDS",
     "MAX_SOURCE_ID_CHARS",
     "TRANSPORTS",
     "TRANSPORT_ACP",
@@ -63,6 +66,7 @@ __all__ = [
     "arena_mcp_servers",
     "classify_error",
     "detect_adapter",
+    "local_tools_policy",
     "map_stop_reason",
     "permission_outcome",
     "redact_secrets",

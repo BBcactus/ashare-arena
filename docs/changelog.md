@@ -11,12 +11,26 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：agent 本地能力全放行 + 服务端总闸（item 242，2026-11-26）
+
+- 背景：owner 2026-11-26 15:51 拍板「直接全放行就好了，能在服务端配置权限就最好了」：ACP 路径按工具 kind 一律拒绝（`_DENY_ACP_KINDS`）、CLI 回退 human 轮拼 `--disallowedTools`，agent 实际用不了读写/命令/联网；item 239 的「workdir 围栏 + exec 平台矩阵」（S1/S2）作废，只留作备查。
+- **ACP gate 放行**：`backend/app/agent/listener/acp/transport.py` 的 `_DENY_ACP_KINDS` 改为空集合；旧集合保留为 `LOCKED_ACP_KINDS`，只在总闸关掉时启用。新增 `local_tools_policy(allowed) -> (disallowed 名单, 拒绝 kind 集合)`，`tool_allowed()` / `permission_outcome()` 默认放行；`run_acp_streaming()` 增 `local_tools_allowed: bool = True` 透传。
+- **CLI 放行**：新增 `backend/app/agent/listener/daemon.py:claude_trim_tools(ctx)`，只在「human 轮 + 总闸关掉」时拼 `--disallowedTools`（唤醒轮旧行为不变）；`TurnRequest` / `WakeContext` 各加 `local_tools_allowed: bool = True`（老服务端缺字段=放行）。
+- **codex**：确认 `backend/app/agent/listener/runner.py` 的 codex preset 不加 `-s/--sandbox`，走 `~/.codex/config.toml` 的 `sandbox_mode = "danger-full-access"`；listener 不再用 `workspace-write` 收紧。
+- **服务端总闸**：新增配置中心键 `agent.local_tools_allowed`（`scope=global`，JSON 布尔，默认 `true`，缺行=放行）。`backend/app/agent/domain/local_tools.py` 放常量与 `resolve_local_tools_allowed()`（只认 JSON 布尔，`"false"` 这类脏值回落默认并 warning，避免手写值把放行悄悄翻成禁用）；`backend/app/agent/infrastructure/local_tools.py` 放 `is_local_tools_allowed()`（每次读表、不缓存）与 `ensure_local_tools_entry()`（`ON CONFLICT DO NOTHING`，启动幂等补默认行，**不用** `SqlConfigRepository.upsert`——那是 DO UPDATE，会覆盖管理员改过的值）。`/agent/me` 回 `local_tools_allowed`，`main.py` lifespan 启动时补行。关掉即回到旧的全禁行为（ACP 拒 `LOCKED_ACP_KINDS`、CLI 拼 `CHAT_DISALLOWED_TOOLS`），MCP 平台工具不受影响。
+- **文案 bug**：拒绝路径不再只剩 adapter 的 `工具 read 调用失败：input must be a string`——listener 打 debug 日志（工具名/kind/rawInput 类型名/options kind，不记内容），并把 `LOCAL_TOOLS_DISABLED_HINT`（“本地工具已被服务端关闭（配置中心 agent.local_tools_allowed=false）…请 owner 打开”）作为 progress 推到对话页。
+- **为什么放全局不 per-agent**：「能不能用本机能力」是部署/安全边界，不是角色能力；群聊场景里全是同一 owner 的 agent，per-agent 只会把权限模型分裂成 N 份。角色差异仍由 `role_kind`/`capabilities`/mandate 管（交易侧）。
+- 文档：`docs/design/agent-capabilities.md` 顶部加「决策记录（2026-11-26）」并把 §3/§4 的 S1/S2 标记作废；`docs/agent-listener.md` 新增 §6.1（权限矩阵 + 总闸键 + 读取链路 + 风险）；`docs/api-reference.md` `/agent/me` 补字段。
+- 验证（本 worktree 原文）：`pytest -q` → **3194 passed, 1 skipped**（skip 是既有的 Windows ACL 用例；先 `load_dotenv('D:/projects/ashare-arena/backend/.env')`，worktree 不带 `.env`，否则 6 个真库用例连 `postgres:postgres` 失败）；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)；`python -m scripts.check_changelog_monotonic` → ok。新增/改写用例：`tests/test_acp_transport.py`（内置工具默认放行、总闸关掉时回到全禁、MCP 工具不受总闸影响、无可用选项才 cancelled、hint 文案）、`tests/test_local_tools_policy.py`（缺行/`false`/脏值/`claude_trim_tools` 三态）、`tests/test_role_gate_db.py`（`/agent/me` 下发字段）。
+- 未做（有意）：不碰 `frontend/`（codex 正在改 chat 卡片；配置中心页只列已有行，启动补默认行后即可在 UI 一键开关）；不改 MCP 工具签名、不动 alembic（配置走现有 `config` 表）；真机 ACP/CLI 全链路由 owner 合并后在 8700 复验。
+
 ### ✅ 已落地：对话页失败行挂在所属轮次之后（item 241 · PR #64，2026-11-26）
 
 - 背景：`TurnFailureRow`（「agent 超时已中止」）不挂在任何一轮上，而是渲染在 `items` + `pending` 之后的一条尾巴——失败后发新消息，它反而掉到新消息**下面**（读起来像新消息的回复）；刷新/切会话也仍在底部（`activeBatchId` 从最后一条 user 消息的 `batch_id` 重新派生 + SSE 回放 `error` 终态）。owner 反馈「每次有失败会卡在对话最下面」。
 - 改法：新增 `frontend/src/lib/chat-failed-turn.ts` 的 `placeFailedTurn()` 按 `batch_id` 认领，返回 `{ visible, afterIndex }`；`frontend/src/components/chat/agent-chat.tsx` 用 `Fragment` 把失败行插到该轮最后一条已落库消息之后（= agent 气泡位），`activeBatchId` 一变（下一轮开始）即退场；规则唤醒轮没有 user 消息可挂，`afterIndex` 回 `-1` 退回列表末尾。文案仍取事件 payload 的 `cancelled` / `timed_out` / `message`，展开仍看原始错误、已流出的半截内容不丢；不动后端与 MCP。
 - 验证（本 worktree 原文）：`npm run typecheck` 无输出；`npm test` → **179 passed**（含新增 `frontend/src/lib/chat-failed-turn.test.ts` 7 条）；`npm run lint` → 时间出口 0 处违规、UI 标准 0 处违规；`npm run build` → built in 8.53s（chunk >500kB 是既有告警）。
 - 未做（有意）：`StreamingBubble` 同样钉在列表末尾，但在线时 `InputBar` 的 `running` 会禁用发送、跑着的那轮必然是最后一轮，正常链路不可达，只留注释不另改。
+
 
 ### ✅ 已落地：指数快照补开高低 + 同码指数消歧（item 238，2026-11-26）
 

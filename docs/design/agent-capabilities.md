@@ -4,12 +4,27 @@ aliases: [agent-capabilities, 本地工具放开, 工作区沙箱, agent 产出]
 status: draft
 updated: 2026-11-26
 tags: [domain/agent, doc/design, doc/research]
-code_anchor: [backend/app/agent/listener/acp/transport.py, backend/app/agent/listener/runner.py, backend/app/agent/listener/daemon.py, backend/app/agent/domain/feed.py, backend/app/identity/infrastructure/models.py, backend/app/competition/domain/models.py, docs/agent-memory.md, docs/agent-listener.md]
+code_anchor: [backend/app/agent/listener/acp/transport.py, backend/app/agent/listener/runner.py, backend/app/agent/listener/daemon.py, backend/app/agent/domain/local_tools.py, backend/app/agent/infrastructure/local_tools.py, backend/app/agent/domain/feed.py, backend/app/identity/infrastructure/models.py, backend/app/competition/domain/models.py, docs/agent-memory.md, docs/agent-listener.md]
 ---
 
-# 放开 agent 本地能力（item 239 · 只调研）
+# 放开 agent 本地能力（item 239 调研 · item 242 决策）
 
-> 结论先行：**文件工具可以放开，而且应该用 CLI 自己的「工作目录围栏」做主闸，ACP 层做纵深；exec 要按平台分档，原生 Windows 不能放开；WebSearch/WebFetch 今天其实都已经能用，要决策的是默认开还是关；记忆的服务端底座已经存在，缺的是本地文件快照；产出模块需要一张新表 + 三个 MCP 工具，不能只靠文件。**
+## 决策记录（2026-11-26）：直接全放行
+
+owner 2026-11-26 15:51 拍板：
+
+> 直接全放行就好了。不要搞那么多限制。能在服务端配置权限就最好了。都是用户自己添加的 agent，能出什么大问题？而且群聊没有添加其他用户的能力，都是用户自己的 agent。以后也不会做用户社交能力。
+
+据此（item 242 已落地）：
+
+- **下文 §3 的 S1/S2 方案（workdir 路径围栏 + exec 平台矩阵）作废**，只作为「以后真要收紧时的备查资料」保留，**不要再按它实现**。
+- 默认行为：ACP 的 `session/request_permission` 对本地工具（read/edit/execute/search/fetch/delete/move）一律放行；CLI 路径 human 轮也不再拼 `--disallowedTools`；codex 走它自己的 `danger-full-access`，listener 不套 `workspace-write`。
+- 唯一总闸在服务端：配置中心 `agent.local_tools_allowed`（`scope=global`，JSON 布尔，缺行 = `true`）。设为 `false` 时回到旧的「本地工具全禁、MCP 工具照常」行为，一行配置即可收回，见 `docs/agent-listener.md` §6。
+- 为什么是全局而不是 per-agent：见 §2.5 的结论与 `backend/app/agent/domain/local_tools.py` 的注释——「能不能用本机能力」是**部署/安全边界**，不是角色能力；per-agent 会让同一台机器上的权限模型分裂成 N 份，且群聊场景全是同一 owner 的 agent，个体差异没有意义。
+
+> 以下 §1–§4 是 item 239 的原始调研，事实与数据仍然有效，**结论已被上面的决策取代**。
+
+> 结论先行（**已被 2026-11-26 决策取代，仅存历史**）：**文件工具可以放开，而且应该用 CLI 自己的「工作目录围栏」做主闸，ACP 层做纵深；exec 要按平台分档，原生 Windows 不能放开；WebSearch/WebFetch 今天其实都已经能用，要决策的是默认开还是关；记忆的服务端底座已经存在，缺的是本地文件快照；产出模块需要一张新表 + 三个 MCP 工具，不能只靠文件。**
 
 ## 0. 一句话
 
@@ -49,10 +64,13 @@ owner 2026-11-26 15:05 的方向，拆成可验收项：
 
 ### 2.2 ACP 的权限逻辑：看 kind，不看路径
 
-- `backend/app/agent/listener/acp/transport.py:221`：
+> **item 242 之后已改**：`_DENY_ACP_KINDS` 默认是空集合（全放行），下面这段是 item 239 调研时的旧代码，留作对比；当前实现见 `backend/app/agent/domain/local_tools.py`、`acp/transport.py` 的 `local_tools_policy()`。
+
+- `backend/app/agent/listener/acp/transport.py:221`（**旧**）：
   ```python
   _DENY_ACP_KINDS = frozenset({"read", "edit", "delete", "move", "execute", "search", "fetch"})
   ```
+  现在：`_DENY_ACP_KINDS = frozenset()`，被拒时的集合是 `LOCKED_ACP_KINDS`（内容与上面相同），只在 `agent.local_tools_allowed=false` 时启用。
 - `transport.py:209-219` `_TOOL_KINDS` 把 ACP kind 归一成事件 kind：`read→read`、`search→other`、`edit/delete/move→write`、`execute→exec`、`fetch→other`。
 - `transport.py:309-319` `tool_allowed()`：
   ```python
@@ -133,10 +151,7 @@ Windows 上 `blockWrites/blockReads` 的判定是**先解析真实路径再比�
   1. 旧版 adapter / 旧版 claude 在「拒绝」分支把 `undefined` 当字符串塞进 URL 或 telemetry 构造器，抛 `TypeError` 并被 agent 当成工具错误显示；新版已修，所以现在看不到。
   2. 某个工具输入本身不是字符串（如 `WebFetch` 的 `url` 为 null、`Read` 的 `file_path` 为数组）触发了 CLI 内部的同一处守卫——这与「拒绝」无关，是另一类输入校验错误。
   3. 前端把 `tool_result` 的 `content`（可能是 block 数组）当成字符串渲染/拼接时走了 CLI 的错误文案路径（但字符串来自二进制，前端只是转发）。
-- **修法（不猜、先取证）**：
-  - 在 `transport.py:931` 的拒绝分支加 debug 日志：`request_permission` 的 `toolCall.name/kind/rawInput` 类型、`options` 的 optionId、`run_id`、`session_id`（脱敏后落 `run_record` 或 listener 日志）。
-  - 前端工具卡保留 `rawInput` 的类型摘要（`typeof`），出现该文案时能直接定位是哪个工具、哪个字段。
-  - 本次方案落地后，文件工具的拒绝会先被 CLI 围栏用明确文案拦下；**如果 `input must be a string` 确实只出现在拒绝路径，它会随之消失**；如果它是输入校验错误（第 2 类），仍需按上面的日志/类型摘要取证。
+- **修法（item 242 已落地）**：拒绝分支现在会打 debug 日志（`toolCall.name/kind`、`rawInput` 的 Python 类型名、`options` 的 kind、adapter `run_id`，不记输入内容），并把 `LOCAL_TOOLS_DISABLED_HINT` 作为 progress 事件推给对话页——配置关掉时用户看到的是「本地工具已被服务端关闭（配置中心 agent.local_tools_allowed=false）」而不是 `input must be a string`。默认放行下拒绝路径基本不会走到；如果仍复现，按上面的日志/类型摘要继续取证。
 
 ### 2.7 记忆现状：服务端已有，本地只有 prompt/日志
 
@@ -171,7 +186,9 @@ Windows 上 `blockWrites/blockReads` 的判定是**先解析真实路径再比�
 
 ---
 
-## 3. 方案对比与推荐
+## 3. 方案对比与推荐（⚠️ 已被 2026-11-26 决策取代，仅作备查）
+
+> 本节 S1（workdir 路径围栏）/ S2（exec 平台矩阵）**作废**，不要实现。保留是为了以后真要收紧时有对比数据与实测细节；当前实际行为见顶部的「决策记录（2026-11-26）」。
 
 ### 3.1 核心问题：CLI 自带沙箱 vs ACP 层拦截
 
@@ -323,7 +340,9 @@ agent_output
 
 ---
 
-## 4. 具体改动清单（文件 / 函数级）
+## 4. 具体改动清单（⚠️ S1/S2 作废，仅作备查：不要按本节实现）
+
+> item 242 实际改动清单见 `docs/changelog.md` 顶部条目与 `docs/agent-listener.md` §6。
 
 ### 4.1 新增 `backend/app/agent/listener/acp/sandbox.py`（纯函数，易测）
 
@@ -434,7 +453,9 @@ except ValueError:      # 不同盘符 / UNC 与本地路径混用
 
 ---
 
-## 6. 需要 owner 拍板的取舍
+## 6. 需要 owner 拍板的取舍（2026-11-26 owner 已答：全部放开，见顶部决策记录）
+
+> 下面 12 条是 item 239 当时列的开放问题；owner 2026-11-26 的答复是「直接全放行，能在服务端配置权限最好」。因此第 1/2/3/7/11 条按「放行」处理，其余涉及未来模块（记忆双端、产出、比赛冻结）仍待各自条目决策，与本次放开不冲突。
 
 1. **Windows 上的 exec**：接受「claude 不放开、要 exec 用 codex 或 WSL2」（推荐），还是投入「低权用户 + ACL / `windows.sandbox=elevated`」的安装器改造？（后者要管理员权限，且每个 agent 机器都要预置）
 2. **`allow_web` 默认值**：默认关、安装时显式开（推荐）；还是默认开、比赛关？

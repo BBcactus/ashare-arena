@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
+from app.agent.infrastructure.local_tools import is_local_tools_allowed
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, OwnerDep, require_owner
 from app.identity.api.install_docs import (
@@ -356,6 +357,9 @@ async def me(identity: AgentIdentityDep):
         # listener 进程死了 status 仍是 active。online 取 bridge_channel 心跳（TTL 90s，
         # 与 `/my/agents` 同一份 presence.py），前端据此显示在线/离线。
         presence = (await presence_map(SqlIdentityRepository(session), [agent.id]))[agent.id]
+        # 本机本地工具总闸（item 242）：listener 用它决定 ACP 是否按 kind 拒绝、CLI 是否
+        # 拼 `--disallowedTools`。配置中心一行（scope=global），缺行=放行。
+        local_tools_allowed = await is_local_tools_allowed(session)
 
     def _ref(playbook_id: int | None) -> dict[str, object] | None:
         if playbook_id is None:
@@ -396,6 +400,9 @@ async def me(identity: AgentIdentityDep):
             "role_kind": gate.kind if gate is not None else "trading",
             "trading_enabled": gate.trading_enabled if gate is not None else True,
             "capabilities": list(gate.capabilities) if gate is not None else ["*"],
+            # item 242：本机本地工具（读写文件 / 执行命令 / 联网）的总闸。默认 true；
+            # 管理员在配置中心把 agent.local_tools_allowed 关掉后，listener 下一轮即收紧。
+            "local_tools_allowed": local_tools_allowed,
             "budget": gate.budget if gate is not None else {},
             "run_profile": gate.run_profile if gate is not None else {},
             "output_contract": gate.output_contract if gate is not None else {},
