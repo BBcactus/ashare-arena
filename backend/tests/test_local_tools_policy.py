@@ -80,9 +80,12 @@ def test_wake_context_defaults_to_allowed() -> None:
 
 
 def test_cli_trims_only_for_locked_human_turn() -> None:
-    assert claude_trim_tools(_ctx("human")) is False
-    assert claude_trim_tools(_ctx("human", allowed=False)) is True
+    """origin 是 `human:{agent_id}` / `human:room`，不是裸 `"human"`（否则总闸关掉时 CLI 不收）。"""
+    assert claude_trim_tools(_ctx("human:7")) is False
+    assert claude_trim_tools(_ctx("human:7", allowed=False)) is True
+    assert claude_trim_tools(_ctx("human:room", allowed=False)) is True
     # 唤醒轮从来不裁（旧行为）
+    assert claude_trim_tools(_ctx("wake:xxx", allowed=False)) is False
     assert claude_trim_tools(_ctx("schedule", allowed=False)) is False
 
 

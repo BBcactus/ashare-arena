@@ -184,8 +184,11 @@ def claude_trim_tools(ctx: WakeContext) -> bool:
     item 242（owner 2026-11-26）：默认全放行，所以**只有**「人类对话轮 + 服务端把
     本地工具总闸关掉」才裁；唤醒轮从来不裁（与旧行为一致）。裁工具不再是压 token 的
     手段——agent 要能读写文件、跑命令、联网。
+
+    注意 `origin` 不是裸 `"human"`：服务端写的是 `human:{agent_id}` / `human:room`
+    （见 `chat.py` / `rooms.py`），所以与同文件其它三处一样用 `startswith`。
     """
-    return ctx.origin == "human" and not ctx.local_tools_allowed
+    return ctx.origin.startswith("human") and not ctx.local_tools_allowed
 
 
 def read_checkpoint(run_dir: Path) -> dict[str, Any]:
