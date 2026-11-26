@@ -228,6 +228,79 @@ async def test_write_then_read_roundtrip(
     assert by_id["content_md"] == detail["content_md"]
 
 
+async def test_write_returns_trace_id_for_route_audit(
+    repo: FakeOutputRepository, store: OutputFileStore
+) -> None:
+    """回归：REST 成功审计段读 `fact["trace_id"]`，缺键会 KeyError → 500。
+
+    直接钉住路由审计段用到的每个键（`backend/app/agent/api/routes.py` 的
+    `write_agent_output`），不只 trace_id——否则下次少别的键照样 500。
+    """
+    fact = await _write(repo, store).execute(
+        agent_id=AGENT_ID,
+        actor="agent",
+        kind="diary",
+        title="盘后复盘",
+        content="正文",
+        slug="2026-11-26-盘后复盘",
+        as_of=AS_OF,
+        trace_id="trace-1",
+    )
+    assert fact["trace_id"] == "trace-1"
+    for key in (
+        "id",
+        "kind",
+        "slug",
+        "version",
+        "visibility",
+        "size_bytes",
+        "changed",
+        "source_path",
+    ):
+        assert key in fact
+
+
+async def test_write_trace_id_on_idempotent_update_and_none(
+    repo: FakeOutputRepository, store: OutputFileStore
+) -> None:
+    """同 slug 再写（幂等更新）也带 trace_id；trace_id 为 None 时键仍在（路由 `or ""` 安全）。"""
+    await _write(repo, store).execute(
+        agent_id=AGENT_ID,
+        actor="agent",
+        kind="diary",
+        title="盘后复盘",
+        content="正文",
+        slug="2026-11-26-盘后复盘",
+        as_of=AS_OF,
+        trace_id="trace-1",
+    )
+    updated = await _write(repo, store).execute(
+        agent_id=AGENT_ID,
+        actor="agent",
+        kind="diary",
+        title="盘后复盘",
+        content="正文",
+        slug="2026-11-26-盘后复盘",
+        as_of=AS_OF,
+        trace_id="trace-2",
+    )
+    assert updated["changed"] is False
+    assert updated["trace_id"] == "trace-2"
+
+    # 未传 trace_id：键必须存在（值为 None），路由 `str(fact["trace_id"] or "")` 才不炸。
+    no_trace = await _write(repo, store).execute(
+        agent_id=AGENT_ID,
+        actor="agent",
+        kind="note",
+        title="临时想法",
+        content="正文",
+        slug="2026-11-26-临时想法",
+        as_of=AS_OF,
+    )
+    assert "trace_id" in no_trace and no_trace["trace_id"] is None
+    assert str(no_trace["trace_id"] or "") == ""
+
+
 async def test_same_slug_keeps_version_when_content_unchanged(
     repo: FakeOutputRepository, store: OutputFileStore
 ) -> None:
