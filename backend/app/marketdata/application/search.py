@@ -188,7 +188,7 @@ class ResolveCode:
 
 
 class GetIndexSnapshot:
-    """6 个 A 股指数的最新点位 + 10 个外盘指数（供顶栏指数带与首页卡片）。"""
+    """6 个 A 股指数的最新点位与开高低 + 10 个外盘指数（供顶栏指数带与首页卡片）。"""
 
     def __init__(self, kline: KlinePort | None, repo_scope: RepoScope) -> None:
         self._kline = kline
@@ -221,7 +221,8 @@ class GetIndexSnapshot:
             rows = bars.get(key) or []
             if not rows:
                 indexes.append(
-                    {"key": key, "name": name, "price": None, "change": None,
+                    {"key": key, "name": name, "price": None, "open": None,
+                     "high": None, "low": None, "change": None,
                      "change_pct": None, "as_of": None, "source": None,
                      "stale": False}
                 )
@@ -246,7 +247,12 @@ class GetIndexSnapshot:
                 {
                     "key": key,
                     "name": name,
-                    "price": round(price, 2) if price is not None else None,
+                    "price": _round_price(price),
+                    # 开高低与 price 取同一根日线：agent 报「开+0.98%/高+1.48%」时不必去
+                    # quote_get 抓 OHLC，那会落到同码个股上（item 238）。
+                    "open": _round_price(last.get("open")),
+                    "high": _round_price(last.get("high")),
+                    "low": _round_price(last.get("low")),
                     "change": round(change, 2) if change is not None else None,
                     "change_pct": round(change_pct, 4) if change_pct is not None else None,
                     "as_of": jsonable(last.get("trade_date")),
@@ -326,10 +332,16 @@ class GetIndexSnapshot:
                 change_pct = float((close - previous) / previous)
             trade_date = bar.as_of.date() if hasattr(bar.as_of, "date") else bar.as_of
             rows.append(
-                {"code": key, "trade_date": trade_date, "close": close,
+                {"code": key, "trade_date": trade_date, "open": bar.open,
+                 "high": bar.high, "low": bar.low, "close": close,
                  "change_pct": change_pct, "source": "live"}
             )
         return rows
+
+
+def _round_price(value) -> float | None:
+    """价格统一两位小数；**拿不到就是 None**——0 会被 agent 当成真实开盘价（item 238）。"""
+    return round(float(value), 2) if value is not None else None
 
 
 def _is_stale(value, today: date) -> bool:

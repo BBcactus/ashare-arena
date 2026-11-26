@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：指数快照补开高低 + 同码指数消歧（item 238，2026-11-26）
+
+- 背景：agent 要「上证指数」，`index_snapshot_get` 只回点位/涨跌额/涨跌幅，报不出「开+0.98%/高+1.48%/低+0.08%」，于是转去 `quote_get("000001")`——那是平安银行（000001.SZ），上证指数是 `000001.SH`。数据层没错（`index_meta` / `index_kline` 六个指数都在），错在工具面缺字段。
+- **返回体加 open/high/low**：`backend/app/marketdata/infrastructure/sync_repository.py:2687` `latest_index_bars` 的 SQL 增选 `open/high/low`（与 close 同一根日线）；`backend/app/marketdata/application/search.py:190` `GetIndexSnapshot` 每行输出 `open/high/low`（`_round_price` 两位小数），盘中 `_live_index` 补的实时行同带三项。**取不到一律 null 不填 0**——0 会被 agent 当成真实开盘价。
+- **`quote_get` 同码消歧**：`backend/app/agent/api/mcp_server.py` 加本地常量 `_INDEX_CODE_DISAMBIGUATION`（000001 平安银行 / 上证指数 `000001.SH`；000688 国城矿业 / 科创50 `000688.SH`；399001 深证成指、399006 创业板指、000300 沪深300、899050 北证50）。纯指数代码不查个股上游，直接返回成功信封 `fact=null` + `gap=index.code:…`；撞码的 000001 / 000688 仍返回个股 fact，但 `gap=code.ambiguous:…` 点明指数代码。HTTP 与信封结构不变、不抛错、不加工具。
+- **工具描述 + skill 路由 + 文档**：`quote_get` / `index_snapshot_get` 的 description 写清「这是个股行情」与六个指数的同码对照；顺手修正 index_snapshot 描述里把第六个指数写成「中证500」的错（实际 `bj50` 北证50）；`backend/app/identity/application/skill_package.py:177` 的 tools-market-extra 路由加一句同码消歧；`docs/mcp-tools.md` §三 `quote_get` 行、§三之二 `index_snapshot_get` 行与参数边界同步。
+- 验证（本 worktree 原文）：`pytest tests -q` → **3178 passed, 1 skipped**（skip 是既有的 Windows ACL 文档用例，与本次无关）；`pytest tests/test_sync_source_ports.py tests/test_mcp_tools_inventory.py tests/test_serialization_contract.py -q` → 118 passed；`pytest tests/test_skill_package.py tests/test_agent_bootstrap.py -q` → 21 passed。新增假 repo 用例断言 open/high/low 与同一根日线一致、缺这三列为 null；新增 MCP 用例断言纯指数码不调后端且 gap 指路、000001 保留个股但 gap 带 `000001.SH`、普通个股 gap 仍为 null；真库 `api_client` 用例断言 `low <= open/price <= high` 且非 0/null。真实 app（ASGI，未占 8700）`GET /api/v1/market/index-snapshot` HTTP 200，`sh` 行：`{"price": 3476.88, "open": 3490.14, "high": 3497.81, "low": 3455.04, "as_of": "2026-11-26", "source": "live"}`。`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error 0 warning。
+- 未做（有意）：不碰 `frontend/`（新字段向前兼容）；不改 MCP 信封、不加工具、不动 alembic；真实 MCP 端到端调用由 owner 合并后在 8700 上验（worker 不起服务）。
+
 ### ✅ 已落地：MCP 全量实测偏差 D1–D7 + skill 漂移（item 236，2026-11-26）
 
 - 背景：2026-11-26 凌晨真库全量实测（85 工具）记账 7 处偏差，集中修 schema 描述与错误码语义，不改返回结构。

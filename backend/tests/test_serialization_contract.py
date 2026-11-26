@@ -234,6 +234,35 @@ async def test_index_snapshot_change_pct_is_ratio(api_client) -> None:
     _assert_all_times_beijing(data)
 
 
+@module_loop
+@env_data
+async def test_index_snapshot_carries_open_high_low(api_client) -> None:
+    """item 238：指数开高低与 price 取同一根 index_kline，agent 报「开/高/低」不必再调 quote_get。
+
+    本地没有该指数数据时三项必须是 null（不能填 0，0 会被当成真实开盘价）。
+    """
+    response = await api_client.get("/api/v1/market/index-snapshot")
+    assert response.status_code == 200, response.text
+    fact = response.json()["data"]["fact"]
+    checked = 0
+    for row in fact["indexes"]:
+        if row.get("price") is None:
+            assert row.get("open") is None and row.get("high") is None and row.get("low") is None, (
+                f"index-snapshot.indexes[{row['key']}] 没有 price 却给了开高低：{row!r}"
+            )
+            continue
+        for field in ("open", "high", "low"):
+            value = row.get(field)
+            assert isinstance(value, int | float) and value > 0, (
+                f"index-snapshot.indexes[{row['key']}].{field} = {value!r}，"
+                "应为 index_kline 的正数价格（item 238）"
+            )
+        assert row["low"] <= row["open"] <= row["high"], row
+        assert row["low"] <= row["price"] <= row["high"], row
+        checked += 1
+    assert checked, "指数快照没有一行带 price，无法验证开高低（真库缺数据）"
+
+
 # ---------------------------------------------------------------- marketdata
 
 

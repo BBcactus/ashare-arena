@@ -160,30 +160,36 @@ def test_sync_index_kline_writes_todays_bar_even_when_db_only_has_old_ones() -> 
 
 
 class _SnapshotRepo:
-    def __init__(self, trade_date: date) -> None:
+    def __init__(self, trade_date: date, *, with_ohlc: bool = True) -> None:
         self._trade_date = trade_date
+        self._with_ohlc = with_ohlc
 
     async def latest_index_bars(self, codes: list[str]) -> dict[str, list[dict]]:
-        return {
-            code: [
-                {
-                    "code": code,
-                    "trade_date": self._trade_date,
-                    "close": Decimal("3538.95"),
-                    "change_pct": Decimal("0.0015"),
+        rows: dict[str, list[dict]] = {}
+        for code in codes:
+            bar = {
+                "code": code,
+                "trade_date": self._trade_date,
+                "close": Decimal("3538.95"),
+                "change_pct": Decimal("0.0015"),
+            }
+            if self._with_ohlc:
+                bar |= {
+                    "open": Decimal("3520.11"),
+                    "high": Decimal("3555.66"),
+                    "low": Decimal("3510.01"),
                 }
-            ]
-            for code in codes
-        }
+            rows[code] = [bar]
+        return rows
 
     async def latest_overseas(self) -> list[dict]:
         return []
 
 
-def _snapshot(trade_date: date) -> dict:
+def _snapshot(trade_date: date, *, with_ohlc: bool = True) -> dict:
     @asynccontextmanager
     async def scope():
-        yield _SnapshotRepo(trade_date)
+        yield _SnapshotRepo(trade_date, with_ohlc=with_ohlc)
 
     result = asyncio.run(GetIndexSnapshot(None, scope).execute())
     assert result.fact is not None
@@ -200,6 +206,23 @@ def test_index_snapshot_marks_stale_when_latest_bar_is_not_today() -> None:
 def test_index_snapshot_is_not_stale_with_todays_bar() -> None:
     fact = _snapshot(now_cn().date())
     assert all(item["stale"] is False for item in fact["indexes"])
+
+
+def test_index_snapshot_carries_open_high_low_from_same_bar() -> None:
+    """item 238：开高低与 price 同一根日线，agent 报「开/高/低」不必再去 quote_get 抓个股 OHLC。"""
+    fact = _snapshot(now_cn().date())
+    for item in fact["indexes"]:
+        assert (item["open"], item["high"], item["low"]) == (3520.11, 3555.66, 3510.01)
+        assert item["price"] == 3538.95
+
+
+def test_index_snapshot_missing_ohlc_is_null_not_zero() -> None:
+    """开高低取不到就是 None——填 0 会被 agent 当成真实开盘价（item 238）。"""
+    fact = _snapshot(now_cn().date(), with_ohlc=False)
+    for item in fact["indexes"]:
+        assert item["open"] is None
+        assert item["high"] is None
+        assert item["low"] is None
 
 
 class _SpyCalendar:

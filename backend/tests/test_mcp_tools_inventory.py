@@ -353,6 +353,54 @@ async def test_lhb_seats_code_not_on_board_returns_gap(calls: _Recorder) -> None
     assert "龙虎榜没有 600519" in result["gap"]
 
 
+# ------------------------------------------------- 同码消歧（item 238）
+
+
+async def test_quote_get_pure_index_code_returns_gap_without_calling_backend(
+    calls: _Recorder,
+) -> None:
+    """纯指数代码没有同码个股：不查个股行情，直接给 gap 指路（仍是成功信封、不抛错）。"""
+    result = await mcp_server.quote_get(code="399001")
+    assert calls.calls == []
+    assert result["fact"] is None
+    assert "index.code:399001" in result["gap"]
+    assert "深证成指" in result["gap"]
+    assert "index_snapshot_get" in result["gap"]
+    assert set(result) == {"fact", "gap", "evidence", "as_of"}
+
+
+async def test_quote_get_ambiguous_code_keeps_stock_but_warns(calls: _Recorder) -> None:
+    """000001 深市是平安银行：个股事实照返回，但 gap 必须点明上证指数是 000001.SH。"""
+    calls.response = {
+        "fact": {
+            "items": [{"code": "000001", "name": "平安银行"}],
+            "as_of": "2026-11-25T15:00:00+08:00",
+        },
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": "2026-11-25T15:00:00+08:00",
+    }
+    result = await mcp_server.quote_get(code="000001")
+    assert result["fact"]["name"] == "平安银行"
+    assert "code.ambiguous:000001" in result["gap"]
+    assert "000001.SH" in result["gap"]
+    assert "index_snapshot_get" in result["gap"]
+    assert calls.calls[-1]["params"] == {"codes": "000001"}
+
+
+async def test_quote_get_normal_stock_has_no_gap(calls: _Recorder) -> None:
+    """没有同码歧义的个股保持原样：gap 仍是 null，不被消歧提示污染。"""
+    calls.response = {
+        "fact": {"items": [{"code": "600000", "name": "浦发银行"}], "as_of": None},
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": None,
+    }
+    result = await mcp_server.quote_get(code="600000")
+    assert result["gap"] is None
+    assert result["fact"]["name"] == "浦发银行"
+
+
 # ------------------------------------------------------------ 议程的读法
 
 
