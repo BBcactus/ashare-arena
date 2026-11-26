@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-26
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -490,6 +490,22 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/admin/agents/{agent_id}/prompt-sessions?page=&page_size=&from=&to=` | 会话时间线：每轮 `run_record` 一行，带 `prompt{reported,count,variants,used_variant,prompt_id,has_sections}` 与 `/new`、`/resume` 命令审计；老 listener 无记录时 `reported=false` |
 
 > 老 listener 不上报是正常态：列表 `listener.can_report_prompts=false`、时间线 `prompt.reported=false`，页面显示「本轮无 prompt 记录」，不报错。
+
+### 管理端上下文读接口（item 243 S2，只读）
+
+> 设计见 `docs/design/agent-context-management.md` §5.5 / §6.3 / §6.4，口径补充见 `docs/prompt-management.md` §9.4。
+> 权限沿用 `agent:prompt:read`（不新增权限点）；打开具体会话/轮次写审计 `admin.context.*`（`subject_type=agent`），**detail 里不放 prompt/message/tool 正文**。列表不写审计。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/agents/{agent_id}/context-sessions?limit=&cursor=&from=&to=&cli=&transport=` | 一个 CLI 会话一行（`GROUP BY run_prompt.context_session_id`）。**游标分页**（`limit` 1–200，默认 20）：返回 `{items, next_cursor, has_more, total, limit}`，`total` 是会话数。`context_session_id IS NULL` 的老数据归一为一行 `session_key="__ungrouped__"`（`reported=false`），不伪造 id。`items[]={context_session_id, session_key, reported, cli, transport, listener_version, turns, prompt_rows, full_used, resume_used, unused_full, first_at, last_at, duration_seconds, tokens{total,delta,samples}, origins{origin:turns}, load_failed, last_verdict}`。`full_used`/`resume_used` 只数 `used=true`；未发送的 full 备选单列 `unused_full`。`last_verdict` 取最近一条实际发送的 full 的 `session->>'verdict'`。**列表不写审计** |
+| GET | `/admin/agents/{agent_id}/context-sessions/{session_key}` | 会话详情：`{session, turns[], turns_total}`。`session` 是上面的一行；`turns[]` 按最近一轮在前，每轮 `{run_id, session_id, batch_id, at, origin, access, state, outcome, failure_reason, started_at, ended_at, used{variant,…}|null, variants[], unused_full, verdict, total_tokens, load_failed, tool_calls}`。`used` 是这轮实际发送的变体（重试时取最后一条 `used=true`），`variants[]` 保留全部 attempt（含 `used=false` 的 full 备选）。`session_key` 传 `__ungrouped__` 取老数据桶。写审计 `admin.context.session.read` |
+| GET | `/admin/runs/{run_id}/context?include=&tool_page=&tool_page_size=` | 单轮完整上下文：`{run, batch_ids, sent[], alternates[], messages{user[],assistant[]}, tools{items[],pagination}, events{count,by_kind}, include_content, gap}`。**`sent` 只放 `used=true` 的变体，`alternates` 放 `used=false` 的 full 备选**（`sent=false`），两者不混列。`include=content` 才返回 `content` 与分段 `text`（仍有 200KB 硬上限）；默认只给分段 `{key,title,source,start,end,chars,segment:"static"\|"dynamic"}` 与摘要。`segment` 按 `who/tools/closing` 判定静态段。`tools.items[]` 按 `call_id` 配对 `{call_id,name,title,provider,status,input,input_truncated,started_at,ended_at,duration_ms,result{status,chars,content,truncated,bytes,unreported},events}`，`tool_page_size` 1–200 默认 50。`gap` 说明缺什么（没有 `used=true` / 没有分段 / 平台唤醒轮没有用户消息）。写审计 `admin.context.run.read` |
+| GET | `/admin/runs/{run_id}/events?kind=&cursor=&limit=&include=` | 一轮的原始事件流（`agent_conversation_events`，游标=会话内 `sequence`）：`{items, next_cursor, has_more, total, limit}`。`kind` 必须在 `delta/text/thinking/tool_call/tool_result/usage/block/progress/done/error/reset` 内（否则 422）。默认正文截断 600 字符（`content_truncated`），`payload` 里去掉 `content`；`include=content` 给全文，此时每页上限收到 20 条（响应 `limit` 是生效值）。写审计 `admin.context.events.read` |
+
+> 大字段策略：prompt 正文、user/assistant 消息（默认 8K 字符）、tool_result（默认 600 字符）、事件 payload 默认都是摘要；要看全文用 `?include=content`（单轮详情）或 `GET /admin/runs/{run_id}/events`（按需取某条事件）。
+> `context_session_id`、`run_id` 都可能为 NULL（老 listener / 人工轮），接口不拿前缀猜会话，缺就照实标 NULL。
+
 
 ### 管理端数据健康（/admin/data-health，只有管理后台能读）
 
