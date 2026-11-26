@@ -1,11 +1,16 @@
 #!/usr/bin/env node
-// 文案门禁：说明书式空态、复述标题的 CardDescription、直接调 window.confirm。
+// 文案门禁：说明书式空态、复述标题的 CardDescription、直接调 window.confirm、空态带句号。
 //
 // 规则都是可判定的启发式，不判断「文案好不好」，只拦住已知的坏味道：
 //   window-confirm           代码里直接 window.confirm(...)
 //   card-description-restates CardDescription 文本包含同文件最近一个 CardTitle
 //   empty-copy-long          空态文案去标点后超过 16 字
 //   empty-copy-instructional 空态文案命中禁用词表（「请」「点击」「您可以」…）
+//   empty-copy-period        空态文案结尾带标点（。．.? ! ！ ？）
+//
+// 空态的三种来源都扫：`<EmptyState message="…">`、`empty="…"` 这类空态 prop、
+// 以及 `<p className="… text-muted-foreground">…</p>` 就地写的空态文案。
+// 一条文案可能同时踩多条规则（太长 + 带句号），每条独立报——只修一条时另一条要看得见。
 //
 // 用法：
 //   node .claude/skills/arena-ui-design/scripts/check-copy.mjs
@@ -53,9 +58,16 @@ const BANNED_WORDS = [
   "即可",
 ];
 
+/** 空态文案结尾不许有的标点：中文全角与 ASCII 都算（存量违规用的是「。」）。 */
+const TRAILING_PUNCT_RE = /[。．.?!！？]\s*$/;
+/** 就地写的空态：muted 文字 + 空态措辞，才认定是空态文案，避免把所有灰字都当空态。 */
+const EMPTY_COPY_HINT_RE = /还没有|还没|暂无|没有|为空|未绑|由管理员/;
+
 const CARD_RE =
   /<CardTitle\b[^>]*>([\s\S]*?)<\/CardTitle>|<CardDescription\b[^>]*>([\s\S]*?)<\/CardDescription>/g;
 const EMPTY_MESSAGE_RE = /<EmptyState\b[^>]*?\bmessage=(?:"([^"]*)"|'([^']*)'|\{[^}]*?"([^"]*)"[^}]*?\})/g;
+/** 空态 prop：`empty="还没有事件。"` / `empty={'…'}`，试过 FeedSection 这类自建空态组件。 */
+const EMPTY_PROP_RE = /\bempty=(?:"([^"]*)"|'([^']*)'|\{\s*"([^"]*)"\s*\})/g;
 const INLINE_EMPTY_RE =
   /<(p|div)\b[^>]*className=(?:"([^"]*)"|'([^']*)')[^>]*>([^<{]+)<\/\1>/g;
 
@@ -67,14 +79,19 @@ function textOf(jsx) {
     .trim();
 }
 
+/** 一条空态文案可能同时踩几条规则，全部返回，由调用方逐条 add。 */
 function inspectCopy(text) {
   const plain = text.trim();
-  if (!plain) return null;
+  if (!plain) return [];
+  const verdicts = [];
   const length = countChars(plain);
-  if (length > MAX_COPY_CHARS) return { rule: "empty-copy-long", length };
+  if (length > MAX_COPY_CHARS) verdicts.push({ rule: "empty-copy-long", length });
   const banned = BANNED_WORDS.find((word) => plain.includes(word));
-  if (banned) return { rule: "empty-copy-instructional", banned };
-  return null;
+  if (banned) verdicts.push({ rule: "empty-copy-instructional", banned });
+  if (TRAILING_PUNCT_RE.test(plain)) {
+    verdicts.push({ rule: "empty-copy-period", punct: plain.trim().slice(-1) });
+  }
+  return verdicts;
 }
 
 function scanFile(file, code, scanDir) {
@@ -123,20 +140,25 @@ function scanFile(file, code, scanDir) {
 
   for (const match of code.matchAll(EMPTY_MESSAGE_RE)) {
     const text = match.slice(1).find((part) => part !== undefined) ?? "";
-    const verdict = inspectCopy(text);
-    if (verdict) {
+    for (const verdict of inspectCopy(text)) {
+      add(match.index, verdict.rule, describe(verdict, text), text);
+    }
+  }
+
+  for (const match of code.matchAll(EMPTY_PROP_RE)) {
+    const text = match.slice(1).find((part) => part !== undefined) ?? "";
+    for (const verdict of inspectCopy(text)) {
       add(match.index, verdict.rule, describe(verdict, text), text);
     }
   }
 
   for (const match of code.matchAll(INLINE_EMPTY_RE)) {
     const className = match[2] ?? match[3] ?? "";
-    if (!className.includes("text-center") || !className.includes("text-muted-foreground")) {
-      continue;
-    }
+    if (!className.includes("text-muted-foreground")) continue;
     const text = textOf(match[4]);
-    const verdict = inspectCopy(text);
-    if (verdict) {
+    // 空态要么居中（text-center），要么文案本身就是空态措辞；否则只是普通说明文字。
+    if (!className.includes("text-center") && !EMPTY_COPY_HINT_RE.test(text)) continue;
+    for (const verdict of inspectCopy(text)) {
       add(match.index, verdict.rule, describe(verdict, text), text);
     }
   }
@@ -147,6 +169,9 @@ function scanFile(file, code, scanDir) {
 function describe(verdict, text) {
   if (verdict.rule === "empty-copy-long") {
     return `空态 ${verdict.length} 字（阈值 ${MAX_COPY_CHARS}）：「${text}」——一句话 + 一个按钮`;
+  }
+  if (verdict.rule === "empty-copy-period") {
+    return `空态文案结尾带「${verdict.punct}」：「${text}」——句末标点省掉（ui-components.md §4.3）`;
   }
   return `空态像说明书（含「${verdict.banned}」）：「${text}」`;
 }

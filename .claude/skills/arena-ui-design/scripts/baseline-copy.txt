@@ -2,5 +2,30 @@
 # 格式：<相对仓库根路径>::<规则>::<细节>；不含行号。
 # 新增条目必须在 PR 里说明为什么是存量、本片为什么不修。
 
-frontend/src/pages/AccountDetailPage.tsx::empty-copy-long::这个账户还没绑定agent持仓委托成交要按绑定的agent查
-frontend/src/pages/admin/AdminAccountsPage.tsx::window-confirm::windowconfirm
+frontend/src/components/agents/agent-connect-card.tsx::empty-copy-long::listener还没上报过心跳先在上面生成apikey并装好listener
+frontend/src/components/agents/agent-connect-card.tsx::empty-copy-period::listener还没上报过心跳先在上面生成apikey并装好listener
+frontend/src/components/agents/agent-connect-dialog.tsx::empty-copy-long::账号下还没有agent点新建先建一个
+frontend/src/components/agents/agent-connect-dialog.tsx::empty-copy-period::账号下还没有agent点新建先建一个
+frontend/src/components/agents/agent-dynamic.tsx::empty-copy-period::这一轮没有落库产出
+frontend/src/components/agents/agent-feed.tsx::empty-copy-period::它还没写下判断
+frontend/src/components/agents/agent-feed.tsx::empty-copy-period::本功能上线前的变更没有记录
+frontend/src/components/agents/agent-feed.tsx::empty-copy-period::还没有事件
+frontend/src/components/agents/agent-feed.tsx::empty-copy-period::还没有执行记录
+frontend/src/components/agents/agent-feed.tsx::empty-copy-period::还没留下任何东西
+frontend/src/components/agents/agent-overview.tsx::empty-copy-long::没有listener就不会被唤醒也不会自动交易
+frontend/src/components/agents/agent-overview.tsx::empty-copy-period::今天还没有记录
+frontend/src/components/agents/agent-overview.tsx::empty-copy-period::没有listener就不会被唤醒也不会自动交易
+frontend/src/components/agents/agent-overview.tsx::empty-copy-period::还没绑账户下不了单
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-long::没有静态段老listener不上报分段
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-long::生成了但没有发送本轮选中了另一条变体
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-long::这一轮没有发送prompt老数据或上报失败
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-long::这个会话里还没有两轮可对比的prompt
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-period::正文为空
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-period::没有上报分段
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-period::没有未发送的备选
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-period::没有静态段老listener不上报分段
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-period::生成了但没有发送本轮选中了另一条变体
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-period::这一轮没有发送prompt老数据或上报失败
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-period::这一轮没有工具调用
+frontend/src/pages/admin/AdminContextSessionPage.tsx::empty-copy-period::这个会话里还没有两轮可对比的prompt
+frontend/src/pages/admin/AdminPromptTab.tsx::empty-copy-period::正文为空

@@ -1,10 +1,15 @@
 #!/usr/bin/env node
 // 新页面自检里能自动化的部分。只做两条确定性规则：
 //
-//   raw-html           pages 下出现裸 <button>/<input>/<table>/<select>/<textarea>
+//   raw-html           pages 与 components（不含 components/ui）下出现
+//                      裸 <button>/<input>/<table>/<select>/<textarea>
 //                      （应使用 components/ui 的 Button/Input/Table…）
 //   swallowed-array    `.data?.items ?? []` 一类兜底，且整个文件没有任何错误态处理
 //                      （isError / ErrorState / .error）。启发式，宁少报不多报。
+//
+// 扫描范围：`src/pages/**` + `src/components/**`，**跳过 `src/components/ui/`**。
+// ui 组件本体就是用裸 <button>/<input>/<table>/<textarea> 做封装的，扫它只会得到误报；
+// 业务组件里出现裸标签才是真问题（S8 之前只扫 pages，components 里的 24 处一直是盲区）。
 //
 // 明确**不检查**（靠 docs/standards/frontend-integration-checklist.md 人工过）：
 //   - aria-label 是否齐全：lint-ui-standards.mjs 只查 <Button size="icon">，其余元素靠 checklist。
@@ -33,9 +38,25 @@ import {
 
 const BASELINE = join(SCRIPTS, "baseline-page.txt");
 
+/** ui 组件本体：裸标签是它的实现手段，不算违规。 */
+const UI_DIR = `/components/ui/`;
+
 const RAW_TAG_RE = /<(button|input|table|select|textarea)(?=[\s/>])/g;
 const SWALLOW_RE = /\.data\??\.(?:items|fact|roles)\s*\?\?\s*\[\]/g;
 const ERROR_SIGNAL_RE = /\bisError\b|\bErrorState\b|\.error\b/;
+
+/**
+ * 默认扫描根目录下要扫的子目录。`components/ui/` 里的文件由调用方过滤掉。
+ * `--scan-dir` 指到别处时（自测注入）整目录视为页面，不套这层目录约定。
+ */
+function collectFiles(scanDir) {
+  if (scanDir !== DEFAULT_SCAN_DIR) return walk(scanDir);
+  return [...walk(join(scanDir, "pages")), ...walk(join(scanDir, "components"))];
+}
+
+function isScoped(file) {
+  return !file.replace(/\\/g, "/").includes(UI_DIR);
+}
 
 function scanFile(file, code, scanDir) {
   const hits = [];
@@ -76,19 +97,16 @@ function scanFile(file, code, scanDir) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2), { defaultBaseline: BASELINE });
-  // 默认只扫 src/pages；--scan-dir 指到别处时（自测注入）整目录视为页面。
-  const pagesDir = args.scanDir === DEFAULT_SCAN_DIR ? join(args.scanDir, "pages") : args.scanDir;
-  const files = walk(pagesDir);
+  const files = collectFiles(args.scanDir).filter((file) => file.endsWith(".tsx") && isScoped(file));
   const violations = [];
   for (const file of files) {
-    if (!file.endsWith(".tsx")) continue;
     const code = stripComments(readFileSync(file, "utf8"));
     violations.push(...scanFile(file, code, args.scanDir));
   }
 
   const code = report({
     label: "check-page",
-    scanned: files.filter((file) => file.endsWith(".tsx")).length,
+    scanned: files.length,
     violations,
     args,
   });

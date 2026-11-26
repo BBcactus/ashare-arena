@@ -1,0 +1,19 @@
+# lint-ui-standards baseline（存量债，不计为新违规）
+# 格式：<相对 frontend 的路径>::<规则>::<细节>；不含行号。
+# 新增条目必须在 PR 里说明为什么是存量、本片为什么不修。
+
+src/components/agents/agent-feed.tsx::inline-empty-state::dynamic
+src/components/agents/agent-feed.tsx::inline-empty-state::本功能上线前的变更没有记录
+src/components/agents/agent-overview.tsx::inline-empty-state::还没绑账户下不了单
+src/pages/AccountsPage.tsx::inline-empty-state::账户由管理员开通
+src/pages/CapitalPage.tsx::inline-empty-state::setcreateopentrue新建账户
+src/pages/NewsPage.tsx::inline-empty-state::qtopicdate清除筛选null
+src/pages/admin/AdminAccountsPage.tsx::inline-empty-state::没有agent
+src/pages/admin/AdminAccountsPage.tsx::inline-empty-state::没有可归属的用户
+src/pages/admin/AdminAccountsPage.tsx::inline-empty-state::没有账户
+src/pages/admin/AdminDataHealthPage.tsx::inline-empty-state::没有发现异常
+src/pages/admin/AdminDataHealthPage.tsx::inline-empty-state::没有可检查的表
+src/pages/admin/AdminEventsPage.tsx::inline-empty-state::没有agent订阅这条事件
+src/pages/admin/AdminEventsPage.tsx::inline-empty-state::没有死信
+src/pages/admin/AdminPromptTab.tsx::inline-empty-state::正文为空
+src/pages/admin/AdminRiskPage.tsx::inline-empty-state::没有熔断记录
