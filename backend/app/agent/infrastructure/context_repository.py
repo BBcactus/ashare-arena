@@ -1,7 +1,8 @@
 """上下文读侧仓储（item 243 S2）：按 CLI 会话聚合 `run_prompt` + 读取单轮上下文。
 
 只读。和 `SqlPromptReader` 分开是因为这里的主键是「CLI 会话」而不是「一行 prompt」：
-聚合走 SQL `GROUP BY context_session_id`（老数据 NULL 单独一组），详情再按会话取
+聚合走 SQL `GROUP BY context_session_id`（`context_session_id IS NULL` 单独一组：老 listener、
+CLI 新开会话的首轮快照、以及会话无关的运行都可能没有会话号），详情再按会话取
 元数据行；正文列在会话/轮次列表里 `defer` 掉，避免一页几百 KB。
 
 跨域（`agent_conversation_events` / `chat_message` / `run_record`）都是本领域内或
@@ -110,17 +111,25 @@ class SqlContextReader:
         transport: str | None = None,
         cursor: tuple[datetime, str | None] | None = None,
         limit: int = 20,
+        include_ungrouped: bool = False,
     ) -> tuple[list[dict[str, Any]], bool, int]:
-        """一页会话（按最后一轮时间倒序），返回 `(items, has_more, total_sessions)`。"""
+        """一页会话（按最后一轮时间倒序），返回 `(items, has_more, total_sessions)`。
+
+        `context_session_id IS NULL` 的行默认不参与聚合（不出「未分组」桶）。注意它不全是
+        历史数据：CLI 新开会话的首轮快照在 spawn 前上报，那时还拿不到会话号，同样是 NULL。
+        `include_ungrouped=True` 只在排查时用，`total` 也跟着包含它。
+        """
         filters = self._filters(
             agent_id, since=since, until=until, cli=cli, transport=transport
         )
+        if not include_ungrouped:
+            filters.append(RunPrompt.context_session_id.is_not(None))
         return await self._session_items(filters, cursor=cursor, limit=limit)
 
     async def session(
         self, agent_id: int, context_session_id: str | None
     ) -> dict[str, Any] | None:
-        """单个会话的聚合头；`None` 表示「未分组（老 listener）」桶。"""
+        """单个会话的聚合头；`None` 表示未分组桶（老 listener、CLI 新会话首轮等没会话号的行）。"""
         filters = self._filters(agent_id)
         filters.append(
             RunPrompt.context_session_id.is_(None)

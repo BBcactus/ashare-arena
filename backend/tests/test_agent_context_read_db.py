@@ -112,7 +112,9 @@ def _prompt_row(
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
-async def test_sessions_group_by_context_session_and_bucket_nulls(db: None) -> None:
+async def test_sessions_group_by_context_session_and_hide_nulls_by_default(
+    db: None,
+) -> None:
     session_a, session_b = _sid(), _sid()
     try:
         async with session_scope() as session:
@@ -157,7 +159,7 @@ async def test_sessions_group_by_context_session_and_bucket_nulls(db: None) -> N
                         total_tokens=50,
                         at=T0 + timedelta(minutes=2),
                     ),
-                    # 老数据：context_session_id 为 NULL，必须单独一组而不是被拆散
+                    # 老数据：context_session_id 为 NULL，默认不进列表
                     _prompt_row(
                         context_session_id=None,
                         run_id=9004,
@@ -173,11 +175,21 @@ async def test_sessions_group_by_context_session_and_bucket_nulls(db: None) -> N
         async with session_scope() as session:
             reader = SqlContextReader(session)
             rows, has_more, total = await reader.sessions(PROBE_AGENT_ID, limit=10)
+            with_nulls, _, total_with_nulls = await reader.sessions(
+                PROBE_AGENT_ID, limit=10, include_ungrouped=True
+            )
 
-        assert total == 3
+        # 默认：只有真实会话，`total` 也不含老数据
+        assert total == 2
         assert has_more is False
-        by_sid = {row["context_session_id"]: session_item(row) for row in rows}
+        assert sorted(row["context_session_id"] for row in rows) == sorted(
+            [session_a, session_b]
+        )
 
+        assert total_with_nulls == 3
+        by_sid = {
+            row["context_session_id"]: session_item(row) for row in with_nulls
+        }
         assert set(by_sid) == {session_a, session_b, None}
         a = by_sid[session_a]
         assert a["reported"] is True
@@ -313,14 +325,25 @@ async def test_sessions_cursor_pagination_does_not_repeat(db: None) -> None:
 
         async with session_scope() as session:
             reader = SqlContextReader(session)
-            first, has_more, total = await reader.sessions(PROBE_AGENT_ID, limit=2)
+            # 默认：老数据不参与分页
+            default_rows, default_more, default_total = await reader.sessions(
+                PROBE_AGENT_ID, limit=2
+            )
+            first, has_more, total = await reader.sessions(
+                PROBE_AGENT_ID, limit=2, include_ungrouped=True
+            )
+            assert default_total == 2
+            assert default_more is False
+            assert len(default_rows) == 2
+            assert all(row["context_session_id"] is not None for row in default_rows)
+
             assert total == 3
             assert has_more is True
             cursor = decode_session_cursor(
                 encode_session_cursor(first[-1]["last_at"], first[-1]["context_session_id"])
             )
             second, has_more_2, _ = await reader.sessions(
-                PROBE_AGENT_ID, cursor=cursor, limit=2
+                PROBE_AGENT_ID, cursor=cursor, limit=2, include_ungrouped=True
             )
 
         assert has_more_2 is False
@@ -362,16 +385,28 @@ async def test_session_list_route_envelope_and_audit(db: None) -> None:
     session_a = _sid()
     try:
         async with session_scope() as session:
-            session.add(
-                _prompt_row(
-                    context_session_id=session_a,
-                    run_id=9301,
-                    variant="full",
-                    used=True,
-                    origin="scheduler",
-                    total_tokens=10,
-                    at=T0,
-                )
+            session.add_all(
+                [
+                    _prompt_row(
+                        context_session_id=session_a,
+                        run_id=9301,
+                        variant="full",
+                        used=True,
+                        origin="scheduler",
+                        total_tokens=10,
+                        at=T0,
+                    ),
+                    # 老数据（无 CLI 会话 id）默认不进列表，只在显式要求时出现
+                    _prompt_row(
+                        context_session_id=None,
+                        run_id=9302,
+                        variant="full",
+                        used=True,
+                        origin="human",
+                        total_tokens=5,
+                        at=T0 + timedelta(minutes=1),
+                    ),
+                ]
             )
 
         fact = await admin_context_routes.list_context_sessions(
@@ -391,6 +426,24 @@ async def test_session_list_route_envelope_and_audit(db: None) -> None:
         assert data["next_cursor"] is None
         assert data["items"][0]["context_session_id"] == session_a
         assert data["items"][0]["turns"] == 1
+
+        # 显式 include_ungrouped=true 才把老分组加回来（排查历史用）。
+        with_ungrouped = await admin_context_routes.list_context_sessions(
+            PROBE_AGENT_ID,
+            _principal(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            10,
+            True,
+        )
+        assert with_ungrouped["data"]["total"] == 2
+        assert {item["session_key"] for item in with_ungrouped["data"]["items"]} == {
+            session_a,
+            UNGROUPED_KEY,
+        }
 
         # 列表不写审计（翻页会刷噪音，且响应里没有正文）。
         async with session_scope() as session:
@@ -438,6 +491,14 @@ async def test_session_detail_route_404_and_bad_include(db: None) -> None:
         await admin_context_routes.get_context_session(
             PROBE_AGENT_ID, "no-such-session", _principal()
         )
+
+    # 老分组已下线：深链给 404 并带机器可读原因，不返回一堆混在一起的历史轮次。
+    with pytest.raises(NotFound) as retired:
+        await admin_context_routes.get_context_session(
+            PROBE_AGENT_ID, UNGROUPED_KEY, _principal()
+        )
+    assert retired.value.message == "老分组已不再展示"
+    assert retired.value.detail["reason"] == "ungrouped_retired"
 
     with pytest.raises(InvalidArgument):
         await admin_context_routes.get_run_context(1, _principal(), include="tools")

@@ -21,8 +21,8 @@ import { formatChars } from "./prompt-audit.ts";
 /**
  * 老数据（`context_session_id IS NULL`）的聚合键。
  *
- * 后端把它当**一个桶**，不是会话 id：listener 升级到落 CLI 会话 id 之前的记录都在这里。
- * 页面必须显示「未分组」，并且**不提供复制**——复制一个假 id 去 grep 只会什么都搜不到。
+ * 列表接口已默认不返回这一桶（老 listener 的历史轮次不再混成一个「会话」），
+ * 这里只留着识别**旧深链**：页面据此给「该分组已不再展示」，而不是去请求一个 404。
  */
 export const UNGROUPED_SESSION_KEY = "__ungrouped__";
 
@@ -59,7 +59,7 @@ export function isUngroupedSession(sessionKey: string | null | undefined): boole
   return (sessionKey ?? "").trim() === UNGROUPED_SESSION_KEY;
 }
 
-/** 会话 id 前 8 位（表格里只放得下这么多）；老数据给「未分组」，不给 8 个下划线。 */
+/** 会话 id 前 8 位（表格里只放得下这么多）；没有 id 的记录给「未分组」，不给 8 个下划线。 */
 export function sessionShortId(
   item: Pick<AdminContextSessionItem, "context_session_id" | "session_key">
 ): string {
@@ -69,7 +69,7 @@ export function sessionShortId(
   return item.session_key.slice(0, 8);
 }
 
-/** 可复制值：老数据返回 `null`，页面据此隐藏复制按钮。 */
+/** 可复制值：没有 CLI 会话 id 的记录返回 `null`，页面据此隐藏复制按钮。 */
 export function sessionCopyValue(
   item: Pick<AdminContextSessionItem, "context_session_id">
 ): string | null {
@@ -436,7 +436,8 @@ export type ContextEmptyKind =
   | "error"
   | "no-record"
   | "old-listener"
-  | "filtered";
+  | "filtered"
+  | "ungrouped-retired";
 
 export interface ContextEmptyState {
   title: string;
@@ -444,10 +445,10 @@ export interface ContextEmptyState {
 }
 
 /**
- * 空态三种（§6.2）：没跑过 / 老 listener 没上报 / 筛选无结果。
+ * 空态（§6.2）：没跑过 / 老 listener 没上报 / 筛选无结果 / 已下线的老分组。
  *
- * 三者标题必须不同——「没有记录」和「listener 不上报」的下一步完全不同
- * （前者等 agent 跑，后者升级 listener）。
+ * 标题必须两两不同——每种空态的下一步不一样（等 agent 跑、升级 listener、
+ * 换筛选、回列表），混成一个「暂无数据」等于没说。
  */
 export function contextEmptyState(
   kind: ContextEmptyKind,
@@ -472,6 +473,11 @@ export function contextEmptyState(
         hint: detail?.trim()
           ? `listener ${detail.trim()} 没有 prompt_audit 能力位，升级后新记录才按会话出现。`
           : "需要 prompt_audit 能力位，升级 listener 后新记录才按会话出现。",
+      };
+    case "ungrouped-retired":
+      return {
+        title: "该分组已不再展示",
+        hint: "没有 CLI 会话 id 的轮次（老 listener、CLI 新开会话首轮）不再混成一个会话；记录仍在，回列表按时间范围查新会话。",
       };
     default:
       return {

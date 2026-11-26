@@ -1,10 +1,11 @@
-"""上下文读接口（item 243 S2）的纯函数用例：分组、未分组桶、未发送备选、工具分页。
+"""上下文读接口（item 243 S2）的纯函数用例：分组、未发送备选、工具分页、老分组下线。
 
 不连库的部分放这里：`context_audit` 是纯整形，用 `SimpleNamespace` 造行就够；
-真库的分组行为在 `test_agent_context_read_db.py` 里另测。
+真库的分组/默认过滤行为在 `test_agent_context_read_db.py` 里另测。
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -25,10 +26,33 @@ from app.agent.application.context_audit import (
     tool_payload,
     turn_items,
 )
-from app.shared.kernel.errors import InvalidArgument
+from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
+from app.shared.kernel.errors import InvalidArgument, NotFound
 
 T0 = datetime(2026, 11, 26, 1, 0, tzinfo=UTC)
 EXPECTED_PERMISSION = "agent:prompt:read"
+
+
+def _principal() -> AdminPrincipal:
+    user = AdminUser(
+        id="u-probe",
+        username="analyst",
+        display_name=None,
+        role="analyst",
+        status=AdminStatus.ACTIVE,
+        failed_attempts=0,
+        locked_until=None,
+        must_change_password=False,
+        last_login_at=None,
+        password_hash="x",
+    )
+    permissions: tuple[str, ...] = (EXPECTED_PERMISSION,)
+    return AdminPrincipal(
+        user=user,
+        role=AdminRole("analyst", None, permissions),
+        session_id="s-probe",
+        permissions=permissions,
+    )
 
 
 def _row(**overrides: Any) -> SimpleNamespace:
@@ -452,6 +476,20 @@ def test_include_content_rejects_unknown_value() -> None:
     assert admin_context_routes._include_content("content") is True
     with pytest.raises(InvalidArgument):
         admin_context_routes._include_content("content,tools")
+
+
+def test_detail_route_rejects_retired_ungrouped_key() -> None:
+    """老分组深链 404（不碰库）：给机器可读原因，不返回混在一起的历史轮次。"""
+    with pytest.raises(NotFound) as retired:
+        asyncio.run(
+            admin_context_routes.get_context_session(
+                7, UNGROUPED_KEY, _principal()
+            )
+        )
+    assert retired.value.code == "not_found"
+    assert retired.value.detail["reason"] == "ungrouped_retired"
+    # 桶里可能有「CLI 新开会话首轮」这类当前数据：404 必须给出还能怎么看，不然像数据丢了。
+    assert "runs/{run_id}/context" in retired.value.detail["hint"]
 
 
 def test_context_routes_require_agent_prompt_read() -> None:

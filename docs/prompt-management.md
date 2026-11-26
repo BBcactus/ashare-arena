@@ -441,7 +441,7 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 口径（每条都是踩过的坑，别改）：
 
-- **分组键是 `run_prompt.context_session_id`，不是 `session->>'prefix'`**。历史行只有 8 位前缀，凑不出完整 id；拿前缀当 id 会把两个不同会话并成一个，比「不知道」更坏。`context_session_id IS NULL` 统一进 `session_key="__ungrouped__"` 一行，接口照实给 `reported=false`。
+- **分组键是 `run_prompt.context_session_id`，不是 `session->>'prefix'`**。历史行只有 8 位前缀，凑不出完整 id；拿前缀当 id 会把两个不同会话并成一个，比「不知道」更坏。`context_session_id IS NULL` 的行**默认不进列表**（不只是历史：CLI 新开会话的首轮快照在 spawn 前上报，同样没会话号）；排查时显式传 `include_ungrouped=true` 才归一为 `session_key="__ungrouped__"` 一行（`reported=false`），详情接口对该 key 返回 404，单轮上下文按 run 查。
 - **「一轮」用 `run_id` 认，老数据没有 run 时退回 `session_id`（`wake:1234`）**。不能用 `'turn-run-'||run_id` 拼 batch 去 join：人工轮的 batch 是 `turn-<client_message_id>`（§5.4），拼出来永远 join 不上。
 - **`used` 是唯一事实**。一轮里 `full used=false` + `resume used=true` 是「续用轮」，实际发送的是 resume；`full_used` 只数 `used=true` 的 full，未发送的备选单列 `unused_full`，并在详情里放 `alternates`——混在一列会让「换了多少会话」变成「拼了多少次全量」。
 - **token 用 `session->>'total_tokens'`**（CLI 会话累计吞吐），不是 `run_record.token_used`（那是单轮消耗）。`total` 取最新值，`delta` = 末 − 首，`samples` 是取到值的行数——老 listener 没这个字段时是 `null`，不填 0。
@@ -464,13 +464,14 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 | 同上 `?turn=<run_id>` | 同一个组件 | 单轮深链：实际发送 / 未发送备选 / 静态三段 / 工具时间线 / 消息 / 原始事件 |
 
 - tab 标签由 `Prompt` 改成「上下文」（`value="context"`）；**旧链接 `?tab=prompts` 在 `AdminAgentDetailPage` 里重定向到 `context`**，老书签不会 404。旧的 `AdminPromptTab.tsx` 先留着（`PromptDiffPane` 被会话详情复用），等新页面稳一轮再删。
+- 老分组已下线：列表不再出现 `session_key="__ungrouped__"`；旧书签访问 `/context/__ungrouped__` 时页面直接给「该分组已不再展示」空状态，不发请求（后端该 key 也是 404）。
 - 纯逻辑（每列显示什么、怎么截断、缺字段兜什么）全在 `frontend/src/lib/context-audit.ts`，`node --test` 钉住；页面组件只渲染，不再各自 `??`。
 
 ### 10.2 列表每列的数据来源（字段名以后端 `context_audit.session_item` 为准）
 
 | 列 | 字段 | 备注 |
 |---|---|---|
-| 会话 | `context_session_id` 前 8 位 + `CopyButton` | `null` → 「未分组」且不提供复制（假 id 去 grep 只会搜不到） |
+| 会话 | `context_session_id` 前 8 位 + `CopyButton` | 默认列表里没有 `null`；只在 `include_ungrouped=true` 时出现，显示「未分组」且不提供复制 |
 | 起止 / 时长 | `first_at` → `last_at`、`duration_seconds` | 只给一端时不拼 `— →` |
 | 轮数 | `turns` | `count(distinct run_id)`，不是 prompt 行数 |
 | 注入 | `full_used` / `resume_used` | `unused_full` 另起一行「N 条未发送」，**不进**注入计数 |
@@ -722,7 +723,7 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   「判定换会话」是两回事：前者是会话接不上，后者是主动换。不分开就算不出真实回退率。
   `session/load` 超时（`AcpReuseTimeout`）**不置真**——那条路径会 kill 进程重跑，走的是另一条分支。
 - **老行不回填**：历史 `run_prompt` 只有 `session->>'prefix'` 的 8 位前缀，凑不出完整 id；拿前缀
-  当 id 会让「两个不同会话」看起来是同一个，比「不知道」更坏。读侧 NULL 显示「未分组（老 listener）」。
+  当 id 会让「两个不同会话」看起来是同一个，比「不知道」更坏。读侧默认不把它们列进会话列表（`include_ungrouped=true` 才见「未分组」桶）。
 - **验证**：`backend/tests/test_prompt_static_hash.py` 新增三条（授权无关的 static 哈希、有会话时
   `context_session_id` 两轮都是同一 id、inline 轮落 NULL）；`test_prompt_system_channel.py` 在复用轮
   与 load 失败回退轮各断言 `context_session_id` / `load_failed`；`test_prompt_report_contract.py`

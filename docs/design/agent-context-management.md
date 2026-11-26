@@ -265,7 +265,7 @@ owner 发言（origin=human:N → access=full）
 - 上报：listener 在 transport 回调里拿到新会话 id 后写进 `session_info`，再随 prompt 上报；保留 `session.prefix` 兼容老读侧。
 - 索引：`(agent_id, context_session_id, ingested_at DESC)`；补 `batch_id` 索引（现在没有，单轮详情 join 会全表扫）。
 - 聚合：会话列表直接 `GROUP BY context_session_id`；轮数 = `count(distinct run_id)`，全量次数 = `count(*) filter (where variant='full' and used)`，续用次数 = `count(*) filter (where variant='resume' and used)`，起止 = `min/max(ingested_at)`，token = 最后一条 `session->>'total_tokens'`，最近换会话原因 = 最后一条 used full 的 `session->>'verdict'`。
-- 老数据：`context_session_id IS NULL` 的行统一进「未分组（老 listener）」桶，**不按 8 位 prefix 猜**。当前 63 行里 15 次新建会话、prefix 分组只能得到 9 个组 + 一个 `(new)` 桶，已经证明 prefix 不够。
+- 老数据：`context_session_id IS NULL` 的行**默认不进列表**（S3 后决定），排查时显式传 `include_ungrouped=true` 才见「未分组」桶，**不按 8 位 prefix 猜**。注意桶里不全是历史：CLI 新开会话的首轮快照在 spawn 前上报，那时还没有会话号；inline/会话无关的运行也是 NULL。当前 63 行里 15 次新建会话、prefix 分组只能得到 9 个组 + 一个 `(new)` 桶，已经证明 prefix 不够。
 
 **P2（体量上来再做）：`agent_context_session` 物化表。** 字段：`id`、`agent_id`、`cli`、`transport`、`external_session_id`（唯一）、`started_at`、`ended_at`、`turns`、`total_tokens`、`first_static_hash`、`last_static_hash`、`rotate_reason`、`listener_version`。收益是列表分页/筛选便宜；代价是迁移 + 双写一致性。以当前 10 agent × 96 轮/天 × 90 天 ≈ 8.6 万行的量级，**P1 的 group by 足够，先不建表**。
 
@@ -316,7 +316,7 @@ owner 发言（origin=human:N → access=full）
 
 | 列 | 内容 | 说明 |
 |---|---|---|
-| 会话 | `context_session_id` 前 8 位（mono，可复制完整值）；`NULL` 显示「未分组」 | 未分组单独桶，不猜 |
+| 会话 | `context_session_id` 前 8 位（mono，可复制完整值）；`NULL` 默认不出现 | 没有会话号的行（历史 / CLI 新会话首轮 / 会话无关运行）默认不进列表；显式 `include_ungrouped=true` 才见「未分组」桶 |
 | 起止 | 首轮 → 末轮时间 + 持续时长 | 按 `ingested_at` |
 | 轮数 | 实际唤醒数 | `count(distinct run_id)` |
 | 注入 | `新会话 N / 续用 M` | N>0 才值得看；不是「全量行数」 |
@@ -391,7 +391,7 @@ owner 发言（origin=human:N → access=full）
 ### 8.2 迁移
 
 - `S1b`：`ALTER TABLE run_prompt ADD COLUMN context_session_id TEXT`，nullable、无默认、不重写表；加 `(agent_id, context_session_id, ingested_at DESC)` 与 `batch_id` 索引。当前 63 行，线上 8.6 万行量级，普通 `CREATE INDEX` 可接受；若要求零锁，用 `CREATE INDEX CONCURRENTLY`（Alembic 里需 `autocommit_block`）。
-- 老行不回填：没有可靠来源；页面显示「未分组（老 listener）」即可。**不要用 8 位 prefix 回填**，会产生假分组。
+- 老行不回填：没有可靠来源；默认不进会话列表（排查时 `include_ungrouped=true` 才见桶；CLI 新会话首轮同理，拿到会话号后只影响后续轮）。**不要用 8 位 prefix 回填**，会产生假分组。
 - 回滚：新列/新端点都是加法；S1a 是 listener 行为变化，回滚即恢复旧位置，不涉及数据。
 
 ### 8.3 风险
@@ -400,7 +400,7 @@ owner 发言（origin=human:N → access=full）
 |---|---|---|
 | S1a 改变静态段字节 | 部署后每个 agent 会换一次会话（预期内的一次性成本） | 发布说明写清；观察 24h 全量占比 |
 | S4 删 memory/recent 后 agent 不主动拉 | 漏事件、重复劳动、决策质量下降 | 先加「自上次唤醒新增 N 条事件」提示；A/B 对比 acted 率/工具调用数；可随时回滚 |
-| 老数据无法可靠分组 | 历史 session 视图不完整 | 明确「未分组」桶；新数据从 S1b 起完整 |
+| 老数据无法可靠分组 | 历史 session 视图不完整 | 老数据默认不进列表；新数据从 S1b 起完整。没会话号的当前行（CLI 新会话首轮）后台暂无入口，记在 `docs/roadmap.md` 缺口 18 |
 | tool_result 正文过大 | 单轮详情响应几百 KB、库膨胀 | 默认摘要 + 按需展开；S5 截断 |
 | prompt/tool 参数含持仓、路径、可能的密钥 | 泄露给非 admin | 沿用 admin 权限点 + 审计；响应不写日志；后续可加脱敏 |
 | `session/load` 失败率未知 | 无法判断全量里有多少是回退 | S1b 在 `session_info` 记 `load_failed` |
