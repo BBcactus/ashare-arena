@@ -98,13 +98,38 @@ export function formatLots(shares: number | null | undefined): string {
   return `${Math.round(lots).toLocaleString()}手`;
 }
 
-/** 涨跌配色：>0 红、<0 绿、0 中性。 */
+/**
+ * 涨跌配色：>0 红（text-up）、<0 绿（text-down）、0 与缺失值都是中性灰
+ * （text-muted-foreground）。这是全仓涨跌数字的唯一入口——不要在组件里手写
+ * `value > 0 ? "text-up" : "text-down"`，否则 0 会一会儿灰一会儿绿。
+ */
 export function changeClass(
   value: string | number | null | undefined
 ): string {
   const num = toNumber(value);
   if (num === null || num === 0) return "text-muted-foreground";
   return num > 0 ? "text-up" : "text-down";
+}
+
+/**
+ * 买卖方向配色：买入红、卖出绿，其他（含空）不加色。
+ * 方向不是数值，不能套 changeClass——这里单独统一。
+ */
+export function sideClass(side: string | null | undefined): string {
+  const normalized = String(side ?? "").toLowerCase();
+  if (normalized === "buy") return "text-up";
+  if (normalized === "sell") return "text-down";
+  return "";
+}
+
+/**
+ * 已归一化的涨跌语义（"up"/"down"）→ 配色类；未知返回空，
+ * 由调用方补中性色（如竞价分桶的 "flat"）。
+ */
+export function toneClass(tone: string | null | undefined): string {
+  if (tone === "up") return "text-up";
+  if (tone === "down") return "text-down";
+  return "";
 }
 
 /** ISO 时间 → HH:mm（北京时间）。`Z`/`+00:00`/`+08:00` 都能正确解析。 */

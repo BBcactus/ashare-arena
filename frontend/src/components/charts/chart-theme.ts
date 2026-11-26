@@ -1,10 +1,16 @@
 /**
- * 图表配色与主题 token：ECharts 需要具体色值，统一从这里取，禁止散落 hex。
- * 涨红跌绿与 Tailwind 的 text-up / text-down 保持一致（#e64545 / #0aa869）。
+ * 图表配色与主题 token：ECharts / SVG 需要具体色值，统一从这里取。
+ *
+ * 这是全仓唯一允许出现涨跌 hex 的出处——`#e64545` / `#0aa869` 只在这里定义，
+ * 与 tailwind.config.js 的 colors.up / colors.down 及 text-up / text-down 保持一致。
+ * 业务组件（含 SVG 图表）不要内联 hex，改从这里 import 常量；
+ * echarts 的 option 也一律接收这里的值。
  */
 
 export const UP_COLOR = "#e64545";
 export const DOWN_COLOR = "#0aa869";
+/** 炸板色：非涨跌语义，仅用于情绪趋势等图表区分系列。 */
+export const ZB_COLOR = "#ff9f0a";
 
 /** 均线颜色（非涨跌语义色，仅用于区分 MA5/10/20）。 */
 export const MA_COLORS = {

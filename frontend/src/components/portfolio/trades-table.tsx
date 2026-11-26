@@ -7,7 +7,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { formatPrice, formatTime } from "@/lib/format";
+import { formatPrice, formatTime, sideClass } from "@/lib/format";
 import type { TradeItem } from "@/lib/types";
 
 export function TradesTable({ trades }: { trades: TradeItem[] }) {
@@ -38,7 +38,7 @@ export function TradesTable({ trades }: { trades: TradeItem[] }) {
             </TableCell>
             <TableCell className="font-medium">{trade.code}</TableCell>
             <TableCell>
-              <span className={trade.side === "buy" ? "text-up" : "text-down"}>
+              <span className={sideClass(trade.side)}>
                 {trade.side === "buy" ? "买入" : "卖出"}
               </span>
             </TableCell>

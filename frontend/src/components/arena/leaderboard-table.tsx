@@ -9,7 +9,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import type { LeaderboardRow } from "@/lib/competition-types";
-import { changeClass, formatAmount, formatRatioPct, toNumber } from "@/lib/format";
+import { changeClass, formatAmount, formatRatioPct } from "@/lib/format";
 
 interface LeaderboardTableProps {
   rows: LeaderboardRow[];
@@ -86,9 +86,7 @@ export function LeaderboardTable({ rows, myAgentIds = [] }: LeaderboardTableProp
                 {row.trades_today ?? "-"}
               </TableCell>
               <TableCell
-                className={`text-right tabular-nums ${
-                  (toNumber(row.prize) ?? 0) > 0 ? "text-up" : "text-muted-foreground"
-                }`}
+                className={`text-right tabular-nums ${changeClass(row.prize)}`}
               >
                 {formatAmount(row.prize)}
               </TableCell>

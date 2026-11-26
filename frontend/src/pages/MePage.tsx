@@ -29,6 +29,7 @@ import { isOwnStrategy } from "@/lib/strategy-ownership";
 import {
   formatAmount,
   formatSignedAmount,
+  toneClass,
 } from "@/lib/format";
 import { beijingToday } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -51,8 +52,7 @@ function Stat({
       <div
         className={cn(
           "text-lg font-semibold tabular-nums",
-          tone === "up" && "text-[#e64545]",
-          tone === "down" && "text-[#0aa869]",
+          toneClass(tone),
         )}
       >
         {value}

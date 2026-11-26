@@ -74,6 +74,9 @@
 }
 
 @layer utilities {
+  /* 涨跌语义色的裸类。颜色值与 tailwind.config.js 的 colors.up / colors.down
+     同源，bg-up/15、border-l-up 等带修饰/方向的类由 Tailwind 从同一颜色生成，
+     不需要在这里重复定义。业务组件一律走 text-up / text-down，不写 hex。 */
   .text-up {
     color: #e64545;
   }

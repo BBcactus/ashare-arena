@@ -10,11 +10,11 @@ import type { EmotionFact } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const SENTIMENT_STYLE: Record<string, string> = {
-  高潮: "bg-[#e64545] text-white",
-  修复: "bg-[#e64545]/15 text-[#e64545]",
+  高潮: "bg-up text-white",
+  修复: "bg-up/15 text-up",
   震荡: "bg-muted text-muted-foreground",
-  退潮: "bg-[#0aa869]/15 text-[#0aa869]",
-  冰点: "bg-[#0aa869] text-white",
+  退潮: "bg-down/15 text-down",
+  冰点: "bg-down text-white",
   unknown: "bg-muted text-muted-foreground",
 };
 

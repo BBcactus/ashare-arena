@@ -14,6 +14,7 @@ import {
 import {
   formatPrice,
   formatTime,
+  sideClass,
 } from "@/lib/format";
 import { useCancelOrder } from "@/lib/trading-queries";
 import type { TradeScope } from "@/lib/account-scope";
@@ -88,11 +89,7 @@ export function OrdersTable({
                 </TableCell>
                 <TableCell className="font-medium">{order.code}</TableCell>
                 <TableCell>
-                  <span
-                    className={
-                      order.side === "buy" ? "text-up" : "text-down"
-                    }
-                  >
+                  <span className={sideClass(order.side)}>
                     {order.side === "buy" ? "买入" : "卖出"}
                   </span>
                 </TableCell>

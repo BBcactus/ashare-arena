@@ -1,7 +1,7 @@
 import type { CalendarDay } from "@/lib/calendar-api";
 import { groupCalendarEntries } from "@/lib/calendar-cards";
 import { weekdayLabel } from "@/lib/calendar-month";
-import { formatRatioPct, formatSignedAmount } from "@/lib/format";
+import { changeClass, formatRatioPct, formatSignedAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
 import { CalendarEntryCard } from "@/components/calendar/calendar-entry-card";
@@ -89,13 +89,7 @@ function PnlRow({
   amount: string;
   pct: number | null;
 }) {
-  const num = Number(amount);
-  const tone =
-    !Number.isFinite(num) || num === 0
-      ? "text-muted-foreground"
-      : num > 0
-        ? "text-up"
-        : "text-down";
+  const tone = changeClass(amount);
   return (
     <div className="flex items-baseline gap-1.5 text-xs">
       <span className="text-muted-foreground">{label}</span>
