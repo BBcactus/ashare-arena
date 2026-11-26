@@ -747,6 +747,13 @@ CREATE INDEX ix_run_prompt_context_session (agent_id, context_session_id, ingest
 CREATE INDEX ix_run_prompt_batch (batch_id)
 ```
 
+> **保留期清理（item 243 S5）**：`agent-context-cleanup` 每日 04:10 把 `ingested_at < now() - 30 天`
+> 的行**正文置空**（`content=''`、`truncated=true`），`sections` 只留 `key/title/source`（区间失效后
+> 不再可信），清理时间写在现有 `session` JSONB 的 `purged_at` 键（不新加列）。元数据
+> （`content_chars/content_sha256/session` 里的 token/verdict/`batch_id/run_id`）**永久保留**，
+> 统计与「哪轮用了全量/续用」的回看不受影响。**不删行**；读侧把 `purged_at` 提成顶层字段，
+> 前端显示「正文已清理」而不是「正文为空」。配置见 `docs/prompt-management.md` §5.3。
+
 > **为什么存正文**：owner 现在只能登 agent 的机器翻 `.arena-runs/.../prompt.md`；按轮次落库后，
 > 后台读接口直接按 `agent_id + session_id` 聚合，不用再问人。正文含 agent 私有上下文（持仓、笔记），
 > 只给 `agent:prompt:read`（super_admin / analyst）看，读详情写 `admin.prompt.read` 审计；普通日志只记长度与哈希。
@@ -1140,11 +1147,17 @@ id               bigint PK
 conversation_id  bigint FK agent_conversation
 batch_id         text
 sequence         bigint   -- UNIQUE(conversation_id, sequence)
-kind             text     -- delta/progress/done/error/reset
-payload          jsonb    -- delta/reset 带 {text}
+kind             text     -- delta/progress/done/error/reset/tool_call/tool_result/text…
+payload          jsonb    -- delta/reset 带 {text}；tool_result 带 {call_id,status,bytes,content,truncated…}
 source_event_id  text UNIQUE  -- listener 生成，重发幂等（跳过，序号留洞）
 created_at       timestamptz
 ```
+
+> **`tool_result` 大字段保留期（item 243 S5）**：`kind='tool_result'` 的 `payload.content` 超过 30 天后
+> 由 `agent-context-cleanup` 截到 8KB（UTF-8 字节，不切半个汉字），payload 里写
+> `truncated=true` + `purged_at` + `purged_chars`；`call_id/status/bytes` 等元数据与事件行原样保留，
+> 行**不删**。选截断而非置空：事件流是 SSE 回放的唯一来源，前 8KB 能保住「调了什么、返回了什么形状、
+> 报错头是什么」，置空后这些都看不到。`chat_message`（owner 对话）不在清理范围。
 
 ### user_capital（用户本金池，一人一行）
 ```

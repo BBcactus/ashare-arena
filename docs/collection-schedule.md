@@ -20,6 +20,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 | 时点 | 任务 | 落库表 |
 |---|---|---|
+| 04:10 | `agent-context-cleanup` 清理 30 天前的 `run_prompt` 正文与 `tool_result` 大字段（保留期 `AGENT_CONTEXT_RETENTION_DAYS`；`AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认开，只统计不改数；只清大字段**不删行**，重跑幂等） | `run_prompt` / `agent_conversation_events` |
 | 10:00 / 11:00 / 14:30 / 15:00 | `seal` 封单快照 | `seal_snapshot` |
 | 15:05 | `pools` 涨停/炸板/跌停池 | `zt_pool` / `zb_pool` / `dt_pool` |
 | 15:06 | `sprint-pool` 强势股池定格 | `sprint_pool` |
@@ -43,6 +44,15 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
 | 连续竞价每 5 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 内存聚合，**不落库**） | 无（内存 `SectorLiveCache`） |
+
+> **item 243 S5（2026-11-26）**：新增 `agent-context-cleanup`（04:10，排在采集与盘中之前）。它沿用
+> `add_daily_job`，**只在交易日跑**——长假期间不跑不影响结果，下一个交易日补跑即可（扫描谓词按
+> `ingested_at/created_at < cutoff`，不依赖「昨天」）。它只清大字段、不删行：`run_prompt` 正文置空
+> 但保留元数据；`agent_conversation_events` 的 `tool_result.payload.content` 截到 8KB（按 UTF-8 字节，
+> 不切半个汉字）并写 `truncated/purged_at/purged_chars`。`AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认 `true`，
+> 首次部署只统计并把计数写进审计 `system.agent_context.cleanup`；确认无误后在 `.env` 关掉。单批
+> `AGENT_CONTEXT_CLEANUP_BATCH_SIZE`（默认 500），每批独立事务，重跑命中 0 行。语义详见
+> `docs/prompt-management.md` §5.3。
 
 > **item 115（2026-11-23）**：上表 `pool-flow` / `overseas` / `margin` / `intraday-snapshot` 是这次补上来的日更生产者。> 此前这四张表只有 11-19 的一次性 bootstrap 写入，没有任何任务续写，于是「表存在、数据停在 11-19」。四张表的
 > 新鲜度与可修性同时接进了「数据健康」看板：`pool_flow` 走 `pool-flow` 重算（可按日指定），`overseas_kline` 走

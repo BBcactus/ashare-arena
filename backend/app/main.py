@@ -35,8 +35,12 @@ from app.agent.api.mcp_http import lifespan as mcp_lifespan
 from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
 from app.agent.api.tasks_routes import router as tasks_router
+from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
+from app.agent.infrastructure.context_cleanup_repository import (
+    SqlContextCleanupRepository,
+)
 from app.agent.infrastructure.local_tools import ensure_local_tools_entry
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
@@ -330,6 +334,23 @@ async def lifespan(app: FastAPI):
             ).to_dict()
 
     scheduler.add_daily_job("intraday-purge", time(16, 35), _purge_intraday)
+
+    # Agent 上下文保留期（item 243 S5）：run_prompt 正文与 tool_result 大字段超期后
+    # 置空/截断，元数据全留；**不删行**。排在凌晨 04:10，避开采集与盘中。
+    # `AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认 true：只统计命中行数并写审计，不改数据。
+    async def _purge_agent_context() -> dict:
+        async with session_scope() as session:
+            return (
+                await PurgeAgentContext(
+                    SqlContextCleanupRepository(session),
+                    retention_days=settings.agent_context_retention_days,
+                    batch_size=settings.agent_context_cleanup_batch_size,
+                    dry_run=settings.agent_context_cleanup_dry_run,
+                    tool_result_max_bytes=settings.agent_context_tool_result_max_bytes,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job("agent-context-cleanup", time(4, 10), _purge_agent_context)
 
     await scheduler.start()
     app.state.scheduler = scheduler

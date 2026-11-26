@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：上下文保留期清理（默认 30 天 + dry-run，item 243 S5，2026-11-26）
+
+- 背景：设计稿 `docs/design/agent-context-management.md` §5.4 只写了保留期，**代码里没有任何清理任务**——`run_prompt` 每轮最多 2 份正文、`agent_conversation_events` 的 `tool_result` 可能几十 KB，会话页越全库越大。本片补上调度，并严守 §9 的边界：**只清大字段、不删数据行**；`chat_message`（owner 对话）不动；不改 `user_purge.py`。
+- **配置**（`backend/app/core/config.py`，enU 变量同名大写）：`AGENT_CONTEXT_RETENTION_DAYS=30`（保留天数）、`AGENT_CONTEXT_CLEANUP_DRY_RUN=true`（默认干跑：只统计 + 写审计，不改数据；`.env` 里写 `false` 才真清）、`AGENT_CONTEXT_CLEANUP_BATCH_SIZE=500`（单批行数）、`AGENT_CONTEXT_TOOL_RESULT_MAX_BYTES=8192`（tool_result 保留字节）。
+- **run_prompt 语义**：一条 `UPDATE` 把 `ingested_at < cutoff` 且 `content <> ''` 的行 `content=''`、`truncated=true`；`sections` 只留 `key/title/source`（`start/end` 指向空正文，留着会误导），清理时间写在现有 `session` JSONB 的 `purged_at`（**不新加列**，共享开发库无迁移也能跑）。元数据 `content_chars/content_sha256/session`（token/verdict/`batch_id/run_id`）全留，统计与「这轮为什么全量」的回看不受影响；读侧 `prompt_audit._prompt_brief` 把 `purged_at` 提成顶层字段，前端可显示「正文已清理」而不是「正文为空」。
+- **tool_result 语义（选截断而非置空）**：`kind='tool_result'` 且 `payload.content` 超 8KB 的，超 30 天后按 UTF-8 字节截到 8KB（SQL 切不干净多字节字符，取回 Python 截完再写回），payload 记 `truncated=true` + `purged_at` + `purged_chars`；`call_id/status/bytes` 与事件行原样。理由：事件流是 SSE 回放的唯一来源，置空后连「调了什么、返回什么形状、报错头是什么」都看不到。
+- **调度与幂等**：`app/main.py` 用现有 `scheduler.add_daily_job("agent-context-cleanup", time(4, 10), ...)`，与 `intraday-purge` 同模式（只在交易日跑，长假后补跑即可，扫描按 `ingested_at/created_at < cutoff` 不依赖「昨天」）。扫描谓词排除「正文已空 / 已截断」的行，keyset 按 id 前移、每批独立事务提交；`batch_size` 同时是单批扫描与 UPDATE 上限，重跑两张表 `hit` 都是 0。
+- **可观测**：每次运行一条 `logger.info` + 一条审计 `system.agent_context.cleanup`（`app/shared/audit/actions.py` 已登记中文名），detail 含 `retention_days/cutoff/dry_run/batch_size/tool_result_max_bytes` 与每张表的 `scanned/hit/processed/batches/skipped_batches`；dry-run 时 `processed=0`、`skipped_batches=batches`。
+- **无迁移**：清理时间复用 `session` JSONB，表结构零变更，`alembic heads` 仍是单头 `20261238_ctxsession01`；共享开发库不需要 `upgrade`。
+- **真库估算（2026-11-26，只读 count，未执行清理）**：`run_prompt` 共 64 行、最老 2026-11-25 → 30 天命中 **0**；`agent_conversation_events` 共 4722 行、最老 2026-11-20 → 30 天命中 **0**；其中 `tool_result` 945 条、正文超 8KB 的 **15** 条（满 30 天后会被截断）。当前库龄不足 30 天，dry-run 计数全 0 属预期。
+- 文档：`docs/prompt-management.md` §5.3 保留策略改写（30 天口径 + dry-run 开关 + 两表语义）、§11 保留表、§13 路线图、新增 §15.4 实现注记；`docs/data-model.md` 的 `run_prompt` / `agent_conversation_events` 各加一段保留期说明（顺带补全 events 的 `kind` 白名单）；`docs/collection-schedule.md` 加 04:10 一行与说明。
+- 验证（本 worktree 原文，已 rebase 到 S4 合入后的 `develop` c100427）：`pytest -q` → **3246 passed, 1 skipped**（skip 是既有的 Windows ACL 用例）；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)；`python -m scripts.check_changelog_monotonic` → `[OK] 原有段落一段不少`；`alembic heads` → 单头 `20261238_ctxsession01`（本片无迁移）。新增用例：`backend/tests/test_agent_context_cleanup.py`（10 条：dry-run 不调写方法、游标分批、重跑幂等、非法配置拒绝、UTF-8 截断不切半个汉字、报告字段）；`backend/tests/test_agent_context_cleanup_db.py`（3 条真库：dry-run 只统计不改数据、超期正文真空了且 sections 去区间/元数据全留、tool_result 截到 8KB 且未超期不动、重跑 0 行、`batch_size=2` 时 5 行分 3 批）。真库用例用探针 agent `993711` + 固定 `now` 限定范围，不碰共享库真数据。
+- 未做 / 存疑：行级物理删除（设计稿 §5.3 的 180 天）按 §9 另拍板，本片不做；`chat_message` 不在清理范围；前端「正文已清理」的展示等 S3/S4 页面落地时接 `purged_at`；每日任务只交易日跑（非交易日不补，不影响按时间窗口的结果）。
+
 ### ✅ 已落地：按 CLI 会话看上下文的读接口（item 243 S2，2026-11-26）
 
 - 背景：S1b 已把「本轮实际用的 CLI 会话 id」落进 `run_prompt.context_session_id`，但读侧只有「一行 prompt」视角（§9.2 的四个端点），回答不了「这个会话一共醒了多少轮、几次全量几次续用、token 涨了多少」。设计稿 `docs/design/agent-context-management.md` §5.5 / §6.3 / §6.4 定了页面要什么，本片只补后端接口，不动 `frontend/`。

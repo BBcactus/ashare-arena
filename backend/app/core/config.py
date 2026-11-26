@@ -118,6 +118,18 @@ class Settings(BaseSettings):
     auction_enabled: bool = True
     # 盘中情绪快照（market_intraday）保留期：每 3 分钟一行，超过这个天数的每天 16:35 清掉
     market_intraday_retention_days: int = 90
+    # Agent 上下文保留期（item 243 S5，docs/prompt-management.md §5.3）：
+    # run_prompt 正文与 agent_conversation_events 的 tool_result 大字段超过这个天数后
+    # 由 `agent-context-cleanup` 清空/截断，**只清大字段、不删行**。元数据（会话/轮次/
+    # verdict/token/字数/sha）永久保留。
+    agent_context_retention_days: int = 30
+    # 清理默认干跑：只统计命中行数并写审计，不改数据。首次部署先看计数再关。
+    agent_context_cleanup_dry_run: bool = True
+    # 单批上限：每次 UPDATE 处理多少行，分批提交，避免长事务锁表。
+    agent_context_cleanup_batch_size: int = 500
+    # tool_result 保留正文上限（UTF-8 字节）。设计稿 §5.4 的「8KB」；按字节截断，
+    # 不切半个汉字。同时写进 payload.truncated=true + purged_at，便于读侧标注。
+    agent_context_tool_result_max_bytes: int = 8192
 
     # 长任务超时按任务类型分档（owner 2026-11-23）：`类型=秒`，逗号分隔。
     # 只有一个来源——唤醒代关、采集任务孤儿回收、事件流自检都读这里，别在调用点写死。
