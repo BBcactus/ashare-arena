@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { MousePointerClick } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
+import { Badge, chipSmClass } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { LadderFact, LadderLevelItem, LadderStockItem } from "@/lib/types";
@@ -135,7 +135,8 @@ export function LimitUpBoard({
             type="button"
             onClick={() => setSector(null)}
             className={cn(
-              "rounded-full border px-2 py-0.5 text-[10px]",
+              "rounded-full border",
+              chipSmClass,
               sector === null ? "border-primary text-primary" : "border-border text-muted-foreground"
             )}
           >
@@ -147,7 +148,8 @@ export function LimitUpBoard({
               type="button"
               onClick={() => setSector(sector === name ? null : name)}
               className={cn(
-                "rounded-full border px-2 py-0.5 text-[10px]",
+                "rounded-full border",
+                chipSmClass,
                 sector === name ? "border-primary text-primary" : "border-border text-muted-foreground"
               )}
             >

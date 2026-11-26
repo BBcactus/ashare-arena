@@ -1,6 +1,7 @@
 import { PageHeader } from "@/components/layout/page-header";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
+import { Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Badge } from "@/components/ui/badge";
@@ -159,6 +160,7 @@ export function AdminUsersPage() {
               className="h-8 w-48"
             />
             <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus />
               新建用户
             </Button>
           </div>

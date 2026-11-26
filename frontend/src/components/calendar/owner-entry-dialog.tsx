@@ -63,7 +63,7 @@ export function OwnerEntryDialog({
         onClick={() => setOpen(true)}
         disabled={agents.length === 0}
       >
-        <Plus className="mr-1 size-4" />
+        <Plus />
         留一件事
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>

@@ -27,7 +27,7 @@ import {
   formatRecordTime,
 } from "@/components/agents/agent-record-sheet";
 import { CalendarPage } from "@/pages/CalendarPage";
-import { Badge } from "@/components/ui/badge";
+import { Badge, chipSmClass } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Markdown } from "@/components/ui/markdown";
@@ -451,7 +451,7 @@ function RunExpanded({
           {run.related.map((related) => (
             <span
               key={`${related.type}-${related.value}`}
-              className="rounded-full border px-2 py-0.5 text-[10px]"
+              className={cn("rounded-full border", chipSmClass)}
             >
               <span className="text-muted-foreground">{related.label} </span>
               <span className="font-mono">{related.value}</span>

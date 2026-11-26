@@ -2,23 +2,22 @@ import { PageHeader } from "@/components/layout/page-header";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Search } from "lucide-react";
 
 import { PoolRows, SectorRankList, SortSwitch } from "@/components/market/sector-rank-list";
 import { SectorDetail } from "@/components/market/sector-detail";
 import { SectorFlowSource } from "@/components/market/sector-flow-source";
 
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { SearchInput } from "@/components/ui/search-input";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useSectorBoard, useSectorFlowEnds, useSectorProfile } from "@/lib/queries";
 import { isUpstreamValueRow, rowValueHint } from "@/lib/sector-flow";
 import type { SectorBoardRow, SectorFlowFact, SectorFlowItem } from "@/lib/types";
-import { cn } from "@/lib/utils";
 
 const KINDS = [
-  { key: "industry", label: "行业" },
-  { key: "concept", label: "概念" },
+  { value: "industry", label: "行业" },
+  { value: "concept", label: "概念" },
 ] as const;
 
 /** 资金流行 → 资金池行。本地口径下没算出来的行标「上游」，缺值不补 0。 */
@@ -90,33 +89,20 @@ export function SectorsPage() {
       <PageHeader title="板块资金" back={{ to: "/market" }} />
       <div className="flex flex-wrap items-center gap-2">
 
-        <div className="flex items-center gap-1 rounded-md bg-muted p-0.5">
-          {KINDS.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => patch({ kind: item.key, board: null, page: null })}
-              className={cn(
-                "rounded px-2.5 py-1 text-xs text-muted-foreground",
-                kind === item.key && "bg-background text-foreground shadow-sm",
-              )}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-        <div className="relative ml-auto w-[260px]">
-          <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") submitKeyword();
-            }}
-            placeholder="板块名称 / 代码 / 拼音"
-            className="h-8 pl-7 text-xs"
-          />
-        </div>
+        <SegmentedControl
+          options={KINDS}
+          value={kind}
+          onValueChange={(next) => patch({ kind: next, board: null, page: null })}
+        />
+        <SearchInput
+          className="ml-auto w-[260px]"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") submitKeyword();
+          }}
+          placeholder="板块名称 / 代码 / 拼音"
+        />
         <SortSwitch value={sort} onChange={(next) => patch({ sort: next, page: null })} />
       </div>
 

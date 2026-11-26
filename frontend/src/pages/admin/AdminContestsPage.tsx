@@ -217,7 +217,7 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button size="sm">
-          <Plus className="mr-1 size-4" />
+          <Plus />
           新建赛事
         </Button>
       </DialogTrigger>

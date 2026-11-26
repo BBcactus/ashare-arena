@@ -239,7 +239,7 @@ export function AddWatchForm({
           {add.isPending ? (
             <Loader2 className="size-4 animate-spin" />
           ) : (
-            <Plus className="size-4" />
+            <Plus />
           )}
           加自选
         </Button>
@@ -329,7 +329,7 @@ export function AddWatchForm({
             ])
           }
         >
-          <Plus className="size-4" />
+          <Plus />
           条件
         </Button>
         <div className="flex items-center gap-1.5">

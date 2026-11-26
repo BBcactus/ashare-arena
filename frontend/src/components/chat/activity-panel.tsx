@@ -19,6 +19,7 @@ import {
   StickyNote,
 } from "lucide-react";
 
+import { chipClass, chipSmClass } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CopyButton } from "@/components/ui/copy-button";
 import {
@@ -155,7 +156,8 @@ function ActivityDetail({
           {item.severity !== null && item.severity !== undefined ? (
             <span
               className={cn(
-                "rounded px-1.5 py-0.5 text-[10px] font-medium",
+                "rounded font-medium",
+                chipSmClass,
                 SEVERITY_LABEL[item.severity]?.className
               )}
             >
@@ -203,7 +205,7 @@ function ActivityDetail({
             {(item.related ?? []).map((related) => (
               <span
                 key={`${related.type}-${related.value}`}
-                className="rounded-full border px-2 py-0.5 text-[11px]"
+                className={cn("rounded-full border", chipClass)}
               >
                 <span className="text-muted-foreground">{related.label} </span>
                 <span className="font-mono">{related.value}</span>
@@ -368,7 +370,8 @@ export function ActivityPanel({
                 type="button"
                 onClick={() => setCategory(filter.value)}
                 className={cn(
-                  "rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
+                  "rounded-full border transition-colors",
+                  chipClass,
                   active
                     ? "border-primary bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:bg-muted/60"

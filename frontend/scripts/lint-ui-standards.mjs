@@ -12,6 +12,9 @@
  *    运行时虽然有效，但静态检查看不到，所以要求写在 `<Button>` 上，由 Slot 透传。
  * 2. `§6.3 弹窗提交文案`：弹窗底部不许出现「新建 / 添加 / 新增」——
  *    新建→创建、编辑→保存、确认类→确认。「新建」只用于工具栏与弹窗标题。
+ * 3. `§3 新建按钮`：`<Plus />` 不许写 `className`。图标尺寸与间距由 Button 基类
+ *    （`gap-2` + `[&_svg]:size-4`）统一给，各处 `mr-1 size-3.5` 只会让间距一格格不齐。
+ * 4. `§10 弹窗`：禁 `window.confirm`——原生弹窗绕开主题与 i18n，用 `components/ui/dialog.tsx`。
  *
  * 解析方式：从 `<Button` 起按「花括号嵌套 + 引号」找开标签真正的 `>`。
  * 不能用 `/<Button[^>]*>/`——属性里的 `onClick={() => ...}` 会把正则提前截断，
@@ -66,6 +69,7 @@ function lineOf(text, index) {
 /** @type {{file: string, line: number, rule: string, hint: string}[]} */
 const violations = [];
 let iconButtons = 0;
+let plusIcons = 0;
 
 for (const full of walk(SRC)) {
   const file = relative(ROOT, full).split(sep).join("/");
@@ -96,6 +100,41 @@ for (const full of walk(SRC)) {
     }
   }
 
+  // Plus 图标：形状统一由 Button 基类给，写 className 就是各写各的尺寸
+  let plus = 0;
+  while ((plus = text.indexOf("<Plus", plus)) !== -1) {
+    const next = text[plus + 5];
+    if (next && !/[\s/>]/.test(next)) {
+      plus += 5; // <PlusCircle / <PlusSquare：不是 Plus 本体
+      continue;
+    }
+    const end = openTagEnd(text, plus);
+    if (end === -1) break;
+    const tag = text.slice(plus, end + 1);
+    const at = plus;
+    plus = end + 1;
+    plusIcons += 1;
+    if (/className=/.test(tag)) {
+      violations.push({
+        file,
+        line: lineOf(text, at),
+        rule: "plus-icon-classname",
+        hint: "<Plus /> 不写 className：尺寸与间距由 Button 基类（gap-2 + [&_svg]:size-4）统一给",
+      });
+    }
+  }
+
+  // 原生确认框：绕开主题与 i18n，也测不了；统一走 components/ui/dialog.tsx
+  const nativeConfirm = text.indexOf("window.confirm");
+  if (nativeConfirm !== -1) {
+    violations.push({
+      file,
+      line: lineOf(text, nativeConfirm),
+      rule: "no-window-confirm",
+      hint: "禁 window.confirm：用 components/ui/dialog.tsx 包确认弹窗，写清保留什么、失去什么",
+    });
+  }
+
   // 弹窗底部的新建类提交按钮：只扫 DialogFooter 区块，工具栏的「新建<对象>」不算
   let footer = text.indexOf("<DialogFooter");
   while (footer !== -1) {
@@ -121,7 +160,7 @@ for (const item of violations) {
 }
 
 console.log(
-  `\nUI 标准 lint：${iconButtons} 个图标按钮 / ${violations.length} 处违规 ` +
-    `（口径 docs/standards/ui-components.md §6.3 §7）`
+  `\nUI 标准 lint：${iconButtons} 个图标按钮 / ${plusIcons} 个 Plus 图标 / ` +
+    `${violations.length} 处违规（口径 docs/standards/ui-components.md §3 §6.3 §7 §10）`
 );
 process.exit(violations.length > 0 ? 1 : 0);

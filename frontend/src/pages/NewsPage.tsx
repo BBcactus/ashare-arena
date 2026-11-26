@@ -2,12 +2,13 @@ import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState } from "@/components/market/data-state";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ChevronLeft, ChevronRight, Search, X } from "lucide-react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { SearchInput } from "@/components/ui/search-input";
 import { Pagination } from "@/components/ui/pagination";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -344,27 +345,14 @@ export function NewsPage() {
 
         </CardHeaderRow>
         <CardContent className="space-y-3">
-          <div className="relative max-w-sm">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="搜索标题 / 正文"
-              aria-label="搜索资讯"
-              className="h-8 pl-8 pr-8 text-sm"
-            />
-            {search ? (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="absolute right-1 top-1/2 size-6 -translate-y-1/2"
-                onClick={() => setSearch("")}
-                aria-label="清空搜索"
-              >
-                <X className="size-3.5" />
-              </Button>
-            ) : null}
-          </div>
+          <SearchInput
+            className="w-full max-w-sm"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="搜索标题 / 正文"
+            aria-label="搜索资讯"
+            onClear={() => setSearch("")}
+          />
 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
             <div className="flex flex-wrap items-center gap-1.5">

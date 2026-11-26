@@ -199,7 +199,7 @@ export function RolesPage() {
                 setCreateOpen(true);
               }}
             >
-              <Plus className="size-4" />
+              <Plus />
               新建角色
             </Button>
           </>

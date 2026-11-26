@@ -97,7 +97,7 @@ export function DepositButton({
         className={className}
         onClick={() => changeOpen(true)}
       >
-        <Plus className="mr-1 size-3.5" />
+        <Plus />
         加钱
       </Button>
       <Dialog open={open} onOpenChange={changeOpen}>

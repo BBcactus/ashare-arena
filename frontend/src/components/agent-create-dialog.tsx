@@ -288,7 +288,7 @@ export function CreateAgentDialog({
       <DialogTrigger asChild>
         {trigger ?? (
           <Button size="sm">
-            <Plus className="mr-1 size-4" />
+            <Plus />
             新建 agent
           </Button>
         )}

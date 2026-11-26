@@ -197,7 +197,7 @@ export function PlaybooksPage() {
         actions={
           <>
             <Button size="sm" onClick={() => setCreateOpen(true)}>
-              <Plus className="size-4" />
+              <Plus />
               新建打法
             </Button>
           </>

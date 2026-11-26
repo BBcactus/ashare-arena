@@ -6,6 +6,7 @@ import { ArrowLeft } from "lucide-react";
 import { KlineChart } from "@/components/charts/KlineChart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatAmount, formatPrice, formatRatioPct, toNumber } from "@/lib/format";
 import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
@@ -88,23 +89,15 @@ export function IndexDetailPage() {
       <PageHeader title="指数详情" back={{ to: "/market" }} />
       <div className="flex flex-wrap items-center gap-2">
 
-        <div className="flex items-center gap-1 rounded-md bg-muted p-0.5">
-          {INDEX_ITEMS.map((item) => (
-            <Link
-              key={item.key}
-              to={`/market/index/${item.key}`}
-              replace
-              className={
-                "rounded px-2 py-0.5 text-[11px] " +
-                (item.key === meta.key
-                  ? "bg-background text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground")
-              }
-            >
-              {item.label}
-            </Link>
-          ))}
-        </div>
+        <SegmentedControl
+          options={INDEX_ITEMS.map((item) => ({
+            value: item.key,
+            label: item.label,
+            to: `/market/index/${item.key}`,
+          }))}
+          value={meta.key}
+          replace
+        />
       </div>
 
       <Card>
