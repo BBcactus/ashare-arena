@@ -1,3 +1,4 @@
+import { ErrorState } from "@/components/market/data-state";
 import { Link } from "react-router-dom";
 import { useNavigate } from "react-router-dom";
 
@@ -53,7 +54,7 @@ export function MarketPage() {
       <IndexBar />
       <OverseasCard />
       {fact ? <WeatherGrid cells={fact.weather} /> : null}
-      <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />
+      {emotion.isError ? <ErrorState message={emotion.error.message} onRetry={() => void emotion.refetch()} /> : <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />}
 
       <div className="grid gap-4 lg:grid-cols-12">
         <div className="space-y-4 lg:col-span-8">
@@ -76,14 +77,14 @@ export function MarketPage() {
               </div>
             </DashboardCardHeader>
             <DashboardCardBody scroll={false} className="p-3">
-              <LimitUpBoard
+              {ladder.isError ? <ErrorState message={ladder.error.message} onRetry={() => void ladder.refetch()} /> : <LimitUpBoard
                 selected={null}
                 onSelect={(stock) => openStock(stock.code)}
                 data={ladder.data?.fact ?? null}
                 isLoading={ladder.isLoading}
                 maxStocks={10}
                 compact
-              />
+              />}
             </DashboardCardBody>
           </DashboardCard>
 
@@ -97,6 +98,8 @@ export function MarketPage() {
             title="炸板股"
             data={brokenBoard.data}
             isLoading={brokenBoard.isLoading}
+            error={brokenBoard.error}
+            onRetry={() => void brokenBoard.refetch()}
             onSelect={openStock}
             hint={(row) => (row.open_times ? `炸 ${row.open_times} 次` : null)}
           />
@@ -104,6 +107,8 @@ export function MarketPage() {
             title="跌停股"
             data={limitDown.data}
             isLoading={limitDown.isLoading}
+            error={limitDown.error}
+            onRetry={() => void limitDown.refetch()}
             onSelect={openStock}
             hint={(row) => {
               const days = row.days ?? row.limit_days;

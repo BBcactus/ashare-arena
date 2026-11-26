@@ -1,3 +1,4 @@
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Link } from "react-router-dom";
 
 import {
@@ -21,6 +22,7 @@ const MINI_ROWS = 6;
 /** 行情页资讯入口：最近几条电报，整条点进 /market/news。 */
 export function NewsMiniCard() {
   const news = useNews("", MINI_ROWS);
+  if (news.isError) return <ErrorState message={news.error?.message} onRetry={() => void news.refetch()} />;
   const items = news.data?.fact?.news ?? [];
 
   return (
@@ -40,9 +42,7 @@ export function NewsMiniCard() {
             <Skeleton key={index} className="h-7 w-full" />
           ))
         ) : items.length === 0 ? (
-          <p className="py-6 text-center text-xs text-muted-foreground">
-            采集还没写入，稍后再取
-          </p>
+          <EmptyState message="还没有资讯" />
         ) : (
           items.map((item) => (
             <Link

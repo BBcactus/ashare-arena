@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useSectorWater } from "@/lib/queries"
 import { Badge } from "@/components/ui/badge"
 import { CardTitle } from "@/components/ui/card"
@@ -11,7 +12,9 @@ import { formatAmount } from "@/lib/format"
 
 /** 板块水位：成交额占比前 N 名 + 相对 5 日均值的 crowd（>1 放量、<1 缩量）。 */
 export function SectorWaterCard() {
-  const { data, isLoading } = useSectorWater()
+  const dataQuery = useSectorWater();
+  const { data, isLoading } = dataQuery
+  if (dataQuery.isError) return <ErrorState message={dataQuery.error?.message} onRetry={() => void dataQuery.refetch()} />;
   const fact = data?.fact
   const boards = fact?.boards ?? []
 
@@ -24,7 +27,7 @@ export function SectorWaterCard() {
         <span className="text-[11px] text-muted-foreground">{fact?.trade_date ?? "无数据"}</span>
       </DashboardCardHeader>
       <DashboardCardBody scroll={false} className="space-y-1.5">
-        {boards.length === 0 && <div className="text-xs text-muted-foreground">暂无板块数据</div>}
+        {boards.length === 0 && <EmptyState message="暂无板块数据" />}
         {boards.map((row) => (
           <div key={row.board_code} className="flex items-center justify-between gap-2 text-xs">
             <span className="min-w-0 truncate">

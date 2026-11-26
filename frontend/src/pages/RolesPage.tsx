@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * 我的角色（/me/roles）：用户看 / 建 / 改 / 删角色模板。
  *
@@ -150,6 +151,7 @@ export function RolesPage() {
     onError: (error: Error) => setFormError(error.message),
   });
 
+  if (playbooks.isError) return <ErrorState message={playbooks.error?.message} onRetry={() => void playbooks.refetch()} />;
   function submitCreate() {
     setFormError(null);
     const body = buildRoleBody(form);
@@ -205,22 +207,9 @@ export function RolesPage() {
               <Skeleton className="h-8 w-2/3" />
             </div>
           ) : roles.isError ? (
-            <div className="flex items-center justify-between gap-3 p-4 text-sm">
-              <span className="text-destructive">
-                {(roles.error as Error).message}
-              </span>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => void roles.refetch()}
-              >
-                重试
-              </Button>
-            </div>
+            <ErrorState message={roles.error.message} onRetry={() => void roles.refetch()} />
           ) : items.length === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">
-              还没有角色，右上角新建一个。
-            </p>
+            <EmptyState message="还没有角色" action={<Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>新建角色</Button>} />
           ) : (
             <Table>
               <TableHeader>

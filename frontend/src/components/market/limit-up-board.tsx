@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { MousePointerClick } from "lucide-react";
@@ -105,7 +106,7 @@ export function LimitUpBoard({
   }
   const ladder = (data?.ladder ?? []) as unknown as LadderLevelItem[];
   if (ladder.length === 0) {
-    return <p className="p-4 text-xs text-muted-foreground">暂无涨停数据</p>;
+    return <EmptyState message="暂无涨停数据" />;
   }
   const filtered = sector
     ? ladder

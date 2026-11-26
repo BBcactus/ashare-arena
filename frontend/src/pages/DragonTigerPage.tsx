@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
@@ -111,7 +112,7 @@ function StocksTable({
   const navigate = useNavigate();
   if (isLoading && rows.length === 0) return <Skeleton className="h-72 w-full" />;
   if (rows.length === 0) {
-    return <p className="py-10 text-center text-xs text-muted-foreground">当日无上榜个股</p>;
+    return <EmptyState message="当日无上榜个股" />;
   }
   return (
     <div className="min-h-0 flex-1 overflow-auto">
@@ -191,7 +192,7 @@ function SeatsTable({ rows, isLoading }: { rows: ReturnType<typeof useLhbSeats>[
   const seats = rows?.fact?.seats ?? [];
   if (isLoading && seats.length === 0) return <Skeleton className="h-72 w-full" />;
   if (seats.length === 0) {
-    return <p className="py-10 text-center text-xs text-muted-foreground">暂无席位画像</p>;
+    return <EmptyState message="暂无席位画像" />;
   }
   return (
     <div className="min-h-0 flex-1 overflow-auto">
@@ -246,7 +247,7 @@ function ProfilesTable({ data, isLoading }: { data: ReturnType<typeof useLhbProf
   const rows = data?.fact?.profiles ?? [];
   if (isLoading && rows.length === 0) return <Skeleton className="h-72 w-full" />;
   if (rows.length === 0) {
-    return <p className="py-10 text-center text-xs text-muted-foreground">暂无资金画像</p>;
+    return <EmptyState message="暂无资金画像" />;
   }
   return (
     <div className="space-y-2 overflow-y-auto">
@@ -335,6 +336,7 @@ export function DragonTigerPage() {
     });
   }, [fact?.stocks, keyword, sort, filter]);
 
+  if (dates.isError) return <ErrorState message={dates.error?.message} onRetry={() => void dates.refetch()} />;
   return (
     <div className="space-y-4">
       <Card className="flex min-h-[calc(100vh-120px)] flex-col">
@@ -401,10 +403,10 @@ export function DragonTigerPage() {
             ) : null}
           </div>
 
-          {tab === "stocks" ? <StocksTable rows={rows} isLoading={detail.isLoading} /> : null}
-          {tab === "seats" ? <SeatsTable rows={seats.data} isLoading={seats.isLoading} /> : null}
+          {tab === "stocks" && detail.isError ? <ErrorState message={detail.error.message} onRetry={() => void detail.refetch()} /> : tab === "stocks" ? <StocksTable rows={rows} isLoading={detail.isLoading} /> : null}
+          {tab === "seats" && seats.isError ? <ErrorState message={seats.error.message} onRetry={() => void seats.refetch()} /> : tab === "seats" ? <SeatsTable rows={seats.data} isLoading={seats.isLoading} /> : null}
           {tab === "profiles" ? (
-            <ProfilesTable data={profiles.data} isLoading={profiles.isLoading} />
+            profiles.isError ? <ErrorState message={profiles.error.message} onRetry={() => void profiles.refetch()} /> : <ProfilesTable data={profiles.data} isLoading={profiles.isLoading} />
           ) : null}
         </CardContent>
       </Card>

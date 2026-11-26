@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button";
 import {
   Table,
@@ -28,9 +29,7 @@ function pnlPct(position: PositionItem): number | null {
 export function PositionsTable({ positions, onSell }: PositionsTableProps) {
   if (positions.length === 0) {
     return (
-      <p className="py-8 text-center text-sm text-muted-foreground">
-        这个账户还没有持仓
-      </p>
+      <EmptyState message="这个账户还没有持仓" />
     );
   }
 

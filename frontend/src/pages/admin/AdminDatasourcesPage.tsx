@@ -1,3 +1,4 @@
+import { ErrorState } from "@/components/market/data-state";
 import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pause, Pencil, Play, RefreshCw, Wifi, Zap } from "lucide-react";
@@ -325,6 +326,8 @@ export function AdminDatasourcesPage() {
       }));
   }, [editing, draft]);
 
+  if (me.isError) return <ErrorState message={me.error?.message} onRetry={() => void me.refetch()} />;
+  if (scheduler.isError) return <ErrorState message={scheduler.error?.message} onRetry={() => void scheduler.refetch()} />;
   const intervalLimit = editing?.limits.interval_seconds;
   const intervalInvalid =
     draft !== null &&
@@ -428,11 +431,7 @@ export function AdminDatasourcesPage() {
             <div className="p-4">
               <Skeleton className="h-56 w-full" />
             </div>
-          ) : endpoints.error ? (
-            <p className="p-4 text-sm text-destructive">
-              {(endpoints.error as Error).message}
-            </p>
-          ) : (
+          ) : endpoints.isError ? (<ErrorState message={endpoints.error.message} onRetry={() => void endpoints.refetch()} />) : (
             <Table>
               <TableHeader>
                 <TableRow>

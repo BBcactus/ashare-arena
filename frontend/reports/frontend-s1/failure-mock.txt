@@ -1,0 +1,19 @@
+import { defineConfig, mergeConfig } from "vite";
+import base from "./vite.config";
+let count = 0;
+export default mergeConfig(base, defineConfig({
+  server: { port: 5178, strictPort: true },
+  plugins: [{ name: "temporary-s1-failure-mock", configureServer(server) {
+    server.middlewares.use((req, res, next) => {
+      if (req.url === "/__s1-count") { res.end(String(count)); return; }
+      if (req.url?.startsWith("/api/")) {
+        count++;
+        res.statusCode = 503;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ message: "S1 验证：网络暂不可用" }));
+        return;
+      }
+      next();
+    });
+  } }],
+}));

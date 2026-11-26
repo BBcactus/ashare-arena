@@ -1,3 +1,4 @@
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Link, useNavigate } from "react-router-dom";
 
 import {
@@ -33,6 +34,8 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
   const navigate = useNavigate();
   const history = useBoardHistory();
   const detail = useLhbDetail();
+  if (history.isError) return <ErrorState message={history.error?.message} onRetry={() => void history.refetch()} />;
+  if (detail.isError) return <ErrorState message={detail.error?.message} onRetry={() => void detail.refetch()} />;
   const margin = history.data?.fact?.margin ?? null;
   const marketLhb = history.data?.fact?.lhb_market?.[0] ?? null;
   const emotion = history.data?.fact?.emotion ?? [];
@@ -101,7 +104,7 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
 
         {detail.isLoading && !lhbFact ? <Skeleton className="h-20 w-full" /> : null}
         {!detail.isLoading && rows.length === 0 ? (
-          <p className="py-3 text-center text-[11px] text-muted-foreground">当日榜单未公布</p>
+          <EmptyState message="当日榜单未公布" />
         ) : null}
         {rows.map((row) => (
           <button

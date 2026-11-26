@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import {
   Bot,
@@ -232,19 +233,11 @@ export function AgentsPage() {
         </div>
       ) : agentsQuery.error ? (
         <Card>
-          <CardContent className="p-4 text-sm text-destructive">
-            {(agentsQuery.error as Error).message}
-          </CardContent>
+          <CardContent><ErrorState message={agentsQuery.error?.message} onRetry={() => void agentsQuery.refetch()} /></CardContent>
         </Card>
       ) : agents.length === 0 ? (
         <Card>
-          <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
-            <Bot className="size-6 text-muted-foreground" />
-            <p className="text-sm text-muted-foreground">
-              {status === "all" ? "还没有 agent" : "没有符合条件的 agent"}
-            </p>
-            {status === "all" ? <CreateAgentDialog /> : null}
-          </CardContent>
+          <CardContent><EmptyState message={status === "all" ? "还没有 agent" : "没有符合条件的 agent"} action={status === "all" ? <CreateAgentDialog /> : <Button variant="outline" size="sm" onClick={() => setStatus("all")}>清除筛选</Button>} /></CardContent>
         </Card>
       ) : (
         <div className="space-y-2">

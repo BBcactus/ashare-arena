@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
@@ -435,7 +436,7 @@ function EntriesCard({ contestId }: { contestId: number }) {
         {query.isLoading ? (
           <Skeleton className="h-16 w-full" />
         ) : items.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">还没有报名</p>
+          <EmptyState message="还没有报名" />
         ) : (
           <Table>
             <TableHeader>
@@ -589,9 +590,7 @@ export function AdminContestsPage() {
         <p className="text-sm text-destructive">{(list.error as Error).message}</p>
       ) : items.length === 0 ? (
         <Card>
-          <CardContent className="p-8 text-center text-sm text-muted-foreground">
-            还没有赛事
-          </CardContent>
+          <CardContent><EmptyState message="还没有赛事" /></CardContent>
         </Card>
       ) : (
         <div className="grid gap-4 lg:grid-cols-[320px_1fr]">

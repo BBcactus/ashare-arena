@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -50,9 +51,7 @@ export function OrdersTable({
 
   if (orders.length === 0) {
     return (
-      <p className="py-8 text-center text-sm text-muted-foreground">
-        暂无委托
-      </p>
+      <EmptyState message="暂无委托" />
     );
   }
 

@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useEffect, useState } from "react"
 import { Link, useNavigate, useSearchParams } from "react-router-dom"
 import { ArrowLeft } from "lucide-react"
@@ -81,7 +82,9 @@ export function AuctionPage() {
     return () => window.clearTimeout(timer)
   }, [search])
 
-  const { data, isLoading } = useAuctionBoard(page, pageSize, order, filter, keyword)
+  const dataQuery = useAuctionBoard(page, pageSize, order, filter, keyword);
+  const { data, isLoading } = dataQuery
+  if (dataQuery.isError) return <ErrorState message={dataQuery.error?.message} onRetry={() => void dataQuery.refetch()} />;
   const fact = data?.fact
   const summary = fact?.summary
   const rows = fact?.items ?? []
@@ -213,9 +216,7 @@ export function AuctionPage() {
           {isLoading ? (
             <Skeleton className="h-64 w-full" />
           ) : rows.length === 0 ? (
-            <div className="py-8 text-center text-xs text-muted-foreground">
-              暂无竞价数据
-            </div>
+            <EmptyState message="暂无竞价数据" />
           ) : (
             <div className="overflow-x-auto">
               <Table className="min-w-[720px]">

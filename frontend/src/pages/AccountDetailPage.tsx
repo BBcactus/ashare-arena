@@ -6,7 +6,7 @@ import { OrderPanel } from "@/components/portfolio/order-panel";
 import { OrdersTable } from "@/components/portfolio/orders-table";
 import { PositionsTable } from "@/components/portfolio/positions-table";
 import { TradesTable } from "@/components/portfolio/trades-table";
-import { ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { ErrorState, TableSkeleton, EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -258,9 +258,7 @@ export function AccountDetailPage() {
       <Card>
         <CardContent className="p-3 sm:p-4">
           {scope === null ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">
-              这个账户还没绑定 agent，持仓/委托/成交要按绑定的 agent 查
-            </p>
+            <EmptyState message="账户还没绑定 agent" action={<Button variant="outline" size="sm" asChild><Link to="/me/agents">绑定 agent</Link></Button>} />
           ) : (
             <Tabs defaultValue="positions">
               <TabsList className="grid w-full grid-cols-3">

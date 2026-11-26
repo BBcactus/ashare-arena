@@ -1,3 +1,4 @@
+import { ErrorState, EmptyState, TableSkeleton } from "@/components/market/data-state";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search } from "lucide-react";
@@ -56,7 +57,6 @@ export function GlobalSearch({ className }: { className?: string }) {
     ...stocks.map((row) => ({ kind: "stock", row }) as Hit),
     ...sectors.map((row) => ({ kind: "sector", row }) as Hit),
   ];
-  const ready = keyword.length >= 1 && !query.isFetching;
 
   useEffect(() => {
     setActive(0);
@@ -132,10 +132,8 @@ export function GlobalSearch({ className }: { className?: string }) {
 
       {open && keyword.length > 0 && (
         <div className="absolute right-0 top-full z-50 mt-2 max-h-[min(50vh,360px)] w-[340px] overflow-y-auto rounded-lg border bg-card p-1 shadow-xl">
-          {hits.length === 0 && (
-            <div className="px-3 py-4 text-center text-xs text-muted-foreground">
-              {ready ? `没有匹配「${keyword}」的个股或板块` : "搜索中…"}
-            </div>
+          {query.isError ? <ErrorState message={query.error.message} onRetry={() => void query.refetch()} /> : query.isFetching ? <TableSkeleton rows={3} /> : hits.length === 0 && (
+            <EmptyState message={`没有匹配「${keyword}」的结果`} action={<Button size="sm" variant="outline" onClick={() => { setText(""); setKeyword(""); inputRef.current?.focus(); }}>重新搜索</Button>} />
           )}
 
           {stocks.length > 0 && (

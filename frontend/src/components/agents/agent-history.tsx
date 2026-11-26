@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useState, type ReactNode } from "react";
 import { Bot, History, Zap } from "lucide-react";
 
@@ -112,7 +113,7 @@ export function AgentHistory({ agentId }: { agentId: number }) {
             {(query.error as Error).message}
           </p>
         ) : items.length === 0 ? (
-          <p className="py-3 text-sm text-muted-foreground">还没有记录。</p>
+          <EmptyState message="还没有记录" />
         ) : (
           <ol>
             {items.map((item, index) => (

@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ArrowLeft, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
@@ -577,9 +578,7 @@ export function NewsPage() {
             </CardHeader>
             <CardContent>
               {topics.length === 0 ? (
-                <p className="py-6 text-center text-xs text-muted-foreground">
-                  —
-                </p>
+                <EmptyState message="还没有记录" />
               ) : (
                 <div className="flex flex-wrap gap-1.5 lg:flex-col lg:gap-1">
                   {topics.map((item) => (
@@ -625,9 +624,7 @@ export function NewsPage() {
             </CardHeader>
             <CardContent>
               {byDay.length === 0 ? (
-                <p className="py-6 text-center text-xs text-muted-foreground">
-                  —
-                </p>
+                <EmptyState message="还没有记录" />
               ) : (
                 <div className="grid max-h-40 grid-cols-3 gap-1 overflow-y-auto lg:max-h-[60vh] lg:grid-cols-1">
                   {byDay.map((row) => {

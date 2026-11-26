@@ -1,3 +1,4 @@
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft, Search } from "lucide-react";
@@ -136,9 +137,7 @@ export function SectorsPage() {
             {flowQuery.isLoading ? (
               <Skeleton className="h-24 w-full" />
             ) : flowQuery.isError ? (
-              <p className="py-3 text-center text-[11px] text-muted-foreground">
-                {flowQuery.error?.message ?? "板块资金流不可用"}
-              </p>
+              <ErrorState message={flowQuery.error?.message ?? "板块资金流不可用"} onRetry={() => void flowQuery.refetch()} />
             ) : (
               <PoolRows rows={inflowRows} onSelect={(code) => patch({ board: code })} tone="in" />
             )}
@@ -148,9 +147,7 @@ export function SectorsPage() {
             {flowQuery.isLoading ? (
               <Skeleton className="h-24 w-full" />
             ) : flowQuery.isError ? (
-              <p className="py-3 text-center text-[11px] text-muted-foreground">
-                {flowQuery.error?.message ?? "板块资金流不可用"}
-              </p>
+              <ErrorState message={flowQuery.error?.message ?? "板块资金流不可用"} onRetry={() => void flowQuery.refetch()} />
             ) : (
               <PoolRows rows={outflowRows} onSelect={(code) => patch({ board: code })} tone="out" />
             )}
@@ -169,14 +166,14 @@ export function SectorsPage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="min-w-0 px-2 pb-3 pt-1">
-            <SectorRankList
+            {boardQuery.isError ? <ErrorState message={boardQuery.error.message} onRetry={() => void boardQuery.refetch()} /> : <SectorRankList
               rows={rows}
               selected={selectedCode}
               onSelect={pick}
               pagination={fact?.pagination}
               onPageChange={(next) => patch({ page: String(next) })}
               isLoading={boardQuery.isLoading}
-            />
+            />}
           </CardContent>
         </Card>
 
@@ -188,12 +185,10 @@ export function SectorsPage() {
                 <Skeleton className="h-24 w-full" />
                 <Skeleton className="h-40 w-full" />
               </div>
-            ) : profileQuery.data?.fact ? (
+            ) : profileQuery.isError ? (<ErrorState message={profileQuery.error.message} onRetry={() => void profileQuery.refetch()} />) : profileQuery.data?.fact ? (
               <SectorDetail fact={profileQuery.data.fact} onOpenStock={openStock} />
             ) : (
-              <div className="py-10 text-center text-xs text-muted-foreground">
-                {selected ? `板块「${selected.board_name}」暂无详情数据` : "暂无详情数据"}
-              </div>
+              <EmptyState message={selected ? `板块「${selected.board_name}」暂无详情数据` : "暂无详情数据"} />
             )}
           </CardContent>
         </Card>

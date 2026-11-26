@@ -1,3 +1,4 @@
+import { ErrorState } from "@/components/market/data-state";
 import { CardTitle } from "@/components/ui/card";
 import {
   DashboardCard,
@@ -13,6 +14,8 @@ export function LeadersCard({ onSelect }: { onSelect: (code: string) => void }) 
   const gainers = useRanking("change_pct");
   const amount = useRanking("amount");
 
+  if (gainers.isError) return <ErrorState message={gainers.error?.message} onRetry={() => void gainers.refetch()} />;
+  if (amount.isError) return <ErrorState message={amount.error?.message} onRetry={() => void amount.refetch()} />;
   const top = (gainers.data?.fact?.items ?? []).slice(0, 6);
   const heavy = (amount.data?.fact?.items ?? []).slice(0, 4);
 

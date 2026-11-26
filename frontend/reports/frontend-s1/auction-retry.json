@@ -1,0 +1,67 @@
+﻿{
+  "id": "4bfa3518-784a-40bc-84f7-5fba02c369e5",
+  "ok": true,
+  "result": {
+    "clicked": "@e303",
+    "effects": {
+      "settled": true,
+      "page": {
+        "lines": [
+          "- generic [ref=e292] clickable [onclick]",
+          "  - complementary",
+          "    - image",
+          "    - navigation",
+          "      - link \"行情\" [ref=e296]",
+          "        - image",
+          "      - link \"自选\" [ref=e297]",
+          "        - image",
+          "      - link \"对话\" [ref=e298]",
+          "        - image",
+          "      - link \"大赛\" [ref=e299]",
+          "        - image",
+          "      - link \"我的\" [ref=e300]",
+          "        - image",
+          "  - banner",
+          "    - button \"展开导航\" [expanded=false, ref=e294]",
+          "      - image",
+          "    - StaticText \"2026-11-27\"",
+          "    - StaticText \"盘前\"",
+          "    - alert",
+          "      - paragraph",
+          "        - StaticText \"S1 验证：网络暂不可用\"",
+          "      - button \"重试\" [ref=e301]",
+          "    - button \"打开全局搜索\" [ref=e302]",
+          "      - image",
+          "    - button \"登录\" [ref=e295]",
+          "      - image",
+          "      - StaticText \"登录\"",
+          "    - StaticText \"00:35:30\"",
+          "  - main",
+          "    - StaticText \"集合竞价\"",
+          "    - StaticText \"日线还原\"",
+          "    - generic",
+          "      - StaticText \"无数据 · 09:25 撮合快照\"",
+          "    - link \"返回行情\" [ref=e304]",
+          "      - image",
+          "      - StaticText \"返回行情\"",
+          "    - StaticText \"竞价明细\"",
+          "    - textbox \"代码 / 名称 / 拼音首字母，如 yhdz\" [ref=e305]",
+          "    - button \"竞价额\" [ref=e306]",
+          "    - button \"高开\" [ref=e307]",
+          "    - button \"低开\" [ref=e308]",
+          "    - button \"全部\" [ref=e309]",
+          "    - button \"竞价涨停\" [ref=e310]",
+          "    - button \"高开>3%\" [ref=e311]",
+          "    - button \"低开>3%\" [ref=e312]",
+          "  - region \"Notifications alt+T\" [ref=e293]"
+        ],
+        "removedLines": 0,
+        "full": true,
+        "truncated": false
+      }
+    }
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useSealSnapshot } from "@/lib/queries"
 import { CardTitle } from "@/components/ui/card"
 import {
@@ -10,7 +11,9 @@ import { formatAmount, formatRatioPct } from "@/lib/format"
 
 /** 封单走势：当日 4 个时点的封单总额与平均封单比（本地库 seal_snapshot）。 */
 export function SealTrendCard() {
-  const { data, isLoading } = useSealSnapshot()
+  const dataQuery = useSealSnapshot();
+  const { data, isLoading } = dataQuery
+  if (dataQuery.isError) return <ErrorState message={dataQuery.error?.message} onRetry={() => void dataQuery.refetch()} />;
   const fact = data?.fact
   const slots = fact?.slots ?? []
 
@@ -25,7 +28,7 @@ export function SealTrendCard() {
         <span className="text-[11px] text-muted-foreground">{fact?.trade_date ?? "无数据"}</span>
       </DashboardCardHeader>
       <DashboardCardBody className="space-y-2">
-        {slots.length === 0 && <div className="text-xs text-muted-foreground">暂无封单快照</div>}
+        {slots.length === 0 && <EmptyState message="暂无封单快照" />}
         {slots.map((slot) => (
           <div key={slot.slot} className="flex items-center gap-2 text-[11px]">
             <span className="w-10 shrink-0 text-muted-foreground">{slot.slot}</span>

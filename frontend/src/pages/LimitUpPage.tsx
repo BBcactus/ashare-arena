@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft, ChevronLeft, ChevronRight } from "lucide-react";
@@ -72,7 +73,7 @@ function PoolList({
   if (isLoading && !data) return <Skeleton className="h-64 w-full" />;
   const rows = data?.stocks ?? [];
   if (rows.length === 0) {
-    return <p className="py-10 text-center text-xs text-muted-foreground">{empty}</p>;
+    return <EmptyState message={empty} />;
   }
   return (
     <div className="min-h-0 flex-1 overflow-auto">
@@ -168,6 +169,12 @@ export function LimitUpPage() {
     const first = fact?.ladder?.[0]?.stocks?.[0];
     if (first?.code) setSelected(first as unknown as LadderStockItem);
   }, [fact?.ladder, selected]);
+  if (ladder.isError) return <ErrorState message={ladder.error?.message} onRetry={() => void ladder.refetch()} />;
+  if (emotion.isError) return <ErrorState message={emotion.error?.message} onRetry={() => void emotion.refetch()} />;
+  if (broken.isError) return <ErrorState message={broken.error?.message} onRetry={() => void broken.refetch()} />;
+  if (limitDown.isError) return <ErrorState message={limitDown.error?.message} onRetry={() => void limitDown.refetch()} />;
+  if (sprint.isError) return <ErrorState message={sprint.error?.message} onRetry={() => void sprint.refetch()} />;
+  if (datesQuery.isError) return <ErrorState message={datesQuery.error?.message} onRetry={() => void datesQuery.refetch()} />;
   const counts: Record<PoolKey, number | null> = {
     zt: emotionFact?.zt_count ?? fact?.count ?? null,
     zb: emotionFact?.zb_count ?? null,

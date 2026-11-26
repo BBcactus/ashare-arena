@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Fragment, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download, Globe } from "lucide-react";
@@ -225,13 +226,9 @@ export function AdminAuditPage() {
               <Skeleton className="h-40 w-full" />
             </div>
           ) : audit.error ? (
-            <p className="p-4 text-sm text-destructive">
-              {(audit.error as Error).message}
-            </p>
+            <ErrorState message={audit.error?.message} onRetry={() => void audit.refetch()} />
           ) : items.length === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">
-              {filtered ? "这组条件下没有记录" : "还没有审计记录"}
-            </p>
+            <EmptyState message={filtered ? "这组条件下没有记录" : "还没有审计记录"} />
           ) : (
             <Table>
               <TableHeader>

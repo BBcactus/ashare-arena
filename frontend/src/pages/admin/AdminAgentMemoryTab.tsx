@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AgentRecordSheet, JsonBlock, RecordField, RecordRow, RecordSection, formatRecordTime } from "@/components/agents/agent-record-sheet";
@@ -51,7 +52,7 @@ export function AdminAgentMemoryTab({ agentId }: { agentId: number }) {
                 <p className="text-xs text-muted-foreground">到期 {formatRecordTime(item.due_at)}</p>
               </div>
             </RecordRow>
-          )) : <p className="text-muted-foreground">暂无待回答议程。</p>}
+          )) : <EmptyState message="暂无待回答议程" />}
         </CardContent>
       </Card>
       <Card>
@@ -68,7 +69,7 @@ export function AdminAgentMemoryTab({ agentId }: { agentId: number }) {
                 <p className="text-xs text-muted-foreground">{formatRecordTime(item.created_at)}</p>
               </div>
             </RecordRow>
-          )) : <p className="text-muted-foreground">还没有笔记。</p>}
+          )) : <EmptyState message="还没有笔记" />}
         </CardContent>
       </Card>
       <Card>
@@ -82,7 +83,7 @@ export function AdminAgentMemoryTab({ agentId }: { agentId: number }) {
                 <p className="text-xs text-muted-foreground">到期 {formatRecordTime(item.expiry)}</p>
               </div>
             </RecordRow>
-          )) : <p className="text-muted-foreground">暂无未结束计划。</p>}
+          )) : <EmptyState message="暂无未结束计划" />}
         </CardContent>
       </Card>
       <AgentRecordSheet open={selected !== null} onOpenChange={(open) => { if (!open) setSelected(null); }} title={title} time={time} timeLabel={selected?.kind === "agenda" ? "到期 " : undefined}>

@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * Agent 详情 · 上下文管理 tab（item 243 S3）。
  *
@@ -93,20 +94,14 @@ function hasAnyFilter(filters: ContextFilters): boolean {
 
 function EmptyCard({
   state,
-  icon: Icon = Inbox,
+  icon: _icon = Inbox,
 }: {
   state: ContextEmptyState;
   icon?: typeof Inbox;
 }) {
   return (
     <Card>
-      <CardContent className="flex flex-col items-center gap-1 py-10 text-center">
-        <Icon className="h-5 w-5 text-muted-foreground" />
-        <div className="text-sm font-medium">{state.title}</div>
-        {state.hint ? (
-          <div className="max-w-md text-xs text-muted-foreground">{state.hint}</div>
-        ) : null}
-      </CardContent>
+      <CardContent><EmptyState message={state.title} /></CardContent>
     </Card>
   );
 }
@@ -211,7 +206,7 @@ export function ContextTab({ agentId }: { agentId: number }) {
     if (status === 403) {
       return <EmptyCard state={contextEmptyState("permission")} icon={ShieldAlert} />;
     }
-    return <EmptyCard state={contextEmptyState("error", list.error.message)} />;
+    return <ErrorState message={list.error.message} onRetry={() => void list.refetch()} />;
   }
   if (list.isLoading && !list.data) return <Skeleton className="h-40 w-full" />;
 

@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 /**
  * 角色表单（新建/编辑/agent 弹窗内新建共用）。
  *
@@ -290,7 +291,7 @@ export function RoleFields({
       <div className="space-y-1.5">
         <Label>允许打法</Label>
         {playbooks.length === 0 ? (
-          <p className="text-xs text-muted-foreground">还没有可用打法</p>
+          <EmptyState message="还没有可用打法" />
         ) : (
           <div className="flex flex-wrap gap-1">
             {playbooks.map((playbook) => (

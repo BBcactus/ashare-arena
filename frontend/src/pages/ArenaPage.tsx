@@ -247,6 +247,7 @@ export function ArenaPage() {
             agentNames={agentNames}
             loading={announcements.isLoading}
             error={announcements.error}
+            onRetry={() => void announcements.refetch()}
           />
 
           <Card>

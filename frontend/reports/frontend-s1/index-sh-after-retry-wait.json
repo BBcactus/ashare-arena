@@ -1,0 +1,11 @@
+﻿{
+  "id": "428a22f2-8536-43f2-9310-d266898781e9",
+  "ok": true,
+  "result": {
+    "selector": "main [role=alert]",
+    "waited": "selector"
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

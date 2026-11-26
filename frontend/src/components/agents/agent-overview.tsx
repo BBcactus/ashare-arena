@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 /**
  * 概览页四张卡：今天 / 账户与边界 / 最近发生 / 接入。
  *
@@ -183,9 +184,7 @@ function TodayCard({
                 </span>
               </div>
             ) : (
-              <p className="text-xs text-muted-foreground">
-                还没有今日权益快照。
-              </p>
+              <EmptyState message="还没有今日权益快照" />
             )}
           </>
         )}
@@ -330,7 +329,7 @@ function RecentCard({
             {(actionsError as Error).message}
           </p>
         ) : recent.length === 0 ? (
-          <p className="text-xs text-muted-foreground">还没有动态。</p>
+          <EmptyState message="还没有动态" />
         ) : (
           <div>
             {recent.map((row) => {

@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import {
   Card,
@@ -29,6 +30,7 @@ interface ContestDispatchCardProps {
   loading?: boolean;
   /** 拉取失败要说失败：「还没有报名」和「查不到」是两件事。 */
   error?: Error | null;
+  onRetry?: () => void;
 }
 
 /**
@@ -42,6 +44,7 @@ export function ContestDispatchCard({
   agentNames,
   loading = false,
   error = null,
+  onRetry,
 }: ContestDispatchCardProps) {
   const rows = dispatchRows(fact);
   const summary = dispatchSummary(rows);
@@ -60,15 +63,11 @@ export function ContestDispatchCard({
       </CardHeader>
       <CardContent>
         {error ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">
-            拉取失败：{error.message}
-          </p>
+          <ErrorState message={error.message} onRetry={onRetry} />
         ) : loading ? (
           <Skeleton className="h-24 w-full" />
         ) : rows.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">
-            还没有报名
-          </p>
+          <EmptyState message="还没有报名" />
         ) : (
           <Table>
             <TableHeader>
