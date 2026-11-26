@@ -1,0 +1,2 @@
+Expanded components scan: existing raw HTML tags before=32, after=32, introduced=0.
+check-components.txt uses pages-only baseline and therefore reports existing component primitives as NEW; baseline was not changed.

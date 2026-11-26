@@ -366,9 +366,9 @@ export function useSectorFlowEnds(
     inflow,
     outflow,
     isLoading: head.isLoading || tail.isLoading,
-    isError: head.isError,
-    error: head.error,
-    refetch: head.refetch,
+    isError: head.isError || tail.isError,
+    error: head.error ?? tail.error,
+    refetch: () => Promise.all([head.refetch(), tail.refetch()]),
   };
 }
 

@@ -1,3 +1,4 @@
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 /**
  * agent 活动流：一眼看到它被什么唤醒、记了什么、计划怎么变。
  *
@@ -8,7 +9,6 @@
  */
 import { useState } from "react";
 import {
-  Activity,
   ArrowRight,
   BellRing,
   CalendarClock,
@@ -142,6 +142,7 @@ function ActivityDetail({
 }) {
   // 有源事件才拉链路（笔记/计划/议程没有 trace）；聚合视图按条目自己的 agent 查
   const trace = useEventTrace(item.event_id ?? null, itemAgentId(item, agentId));
+  if (trace.isError) return <ErrorState message={trace.error?.message} onRetry={() => void trace.refetch()} />;
   const chain = trace.data?.chain ?? [];
   const payload = (item.detail?.payload ?? {}) as Record<string, unknown>;
   const agentLabel = itemAgentLabel(item);
@@ -386,10 +387,7 @@ export function ActivityPanel({
       </div>
 
       {visible.length === 0 ? (
-        <div className="flex flex-col items-center gap-2 p-6 text-center text-xs text-muted-foreground">
-          <Activity className="size-6 opacity-40" />
-          <p>{emptyHint}</p>
-        </div>
+        <EmptyState message={emptyHint} />
       ) : (
         <ol className="space-y-1 p-3">
           {visible.map((item, index) => {

@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -38,7 +39,7 @@ export function SectorRankList({
     );
   }
   if (rows.length === 0) {
-    return <p className="py-8 text-center text-xs text-muted-foreground">没有匹配的板块</p>;
+    return <EmptyState message="没有匹配的板块" />;
   }
   return (
     <TooltipProvider delayDuration={200}>
@@ -143,7 +144,7 @@ export function PoolRows({
   tone: "in" | "out";
 }) {
   if (rows.length === 0) {
-    return <p className="py-3 text-center text-[11px] text-muted-foreground">暂无数据</p>;
+    return <EmptyState message="暂无数据" />;
   }
   const max = Math.max(...rows.map((row) => Math.abs(toNumber(row.main_net) ?? 0)), 1);
   return (

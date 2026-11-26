@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 /**
  * agent 详情页的「动态」：一条按时间倒序的流水，一行一轮唤醒。
  *
@@ -176,9 +177,7 @@ function AgentDynamicList({
   if (filtered.length === 0) {
     return (
       <Card>
-        <CardContent className="p-6 text-center text-sm text-muted-foreground">
-          {filter === "all" ? "还没有动态。" : "这一档还没有记录。"}
-        </CardContent>
+        <CardContent><EmptyState message={filter === "all" ? "还没有动态" : "这一档还没有记录"} /></CardContent>
       </Card>
     );
   }

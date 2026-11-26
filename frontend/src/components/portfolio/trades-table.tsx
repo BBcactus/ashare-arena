@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import {
   Table,
   TableBody,
@@ -12,9 +13,7 @@ import type { TradeItem } from "@/lib/types";
 export function TradesTable({ trades }: { trades: TradeItem[] }) {
   if (trades.length === 0) {
     return (
-      <p className="py-8 text-center text-sm text-muted-foreground">
-        暂无成交
-      </p>
+      <EmptyState message="暂无成交" />
     );
   }
 

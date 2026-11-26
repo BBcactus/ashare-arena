@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Bot, Check, ChevronsUpDown, Link2, Power, RefreshCw, Search } from "lucide-react";
@@ -670,7 +671,7 @@ function RunsTab({ agentId }: { agentId: number }) {
   });
   if (runs.isLoading) return <Skeleton className="h-40 w-full" />;
   const items = runs.data?.items ?? [];
-  if (!items.length) return <p className="text-sm text-muted-foreground">还没有唤醒记录。</p>;
+  if (!items.length) return <EmptyState message="还没有唤醒记录" />;
   return (
     <div className="space-y-2">
       <Table>
@@ -879,7 +880,7 @@ function AuditTab({ agentId }: { agentId: number }) {
   });
   if (audit.isLoading) return <Skeleton className="h-40 w-full" />;
   const items = audit.data?.items ?? [];
-  if (!items.length) return <p className="text-sm text-muted-foreground">还没有审计记录。</p>;
+  if (!items.length) return <EmptyState message="还没有审计记录" />;
   return (
     <div className="space-y-2">
       <Table>
@@ -1047,7 +1048,7 @@ function ApiKeysTab({ agentId }: { agentId: number }) {
   if (keys.isLoading) return <Skeleton className="h-40 w-full" />;
   const items = keys.data?.items ?? [];
   if (!items.length) {
-    return <p className="text-sm text-muted-foreground">还没有 API key。</p>;
+    return <EmptyState message="还没有 API key" />;
   }
   return (
     <div className="space-y-2">
@@ -1336,7 +1337,7 @@ export function AdminAgentsPage() {
         ) : null}
         {agents.isLoading ? (
           <Skeleton className="h-48 w-full" />
-        ) : items.length ? (
+        ) : agents.isError ? (<ErrorState message={agents.error.message} onRetry={() => void agents.refetch()} />) : items.length ? (
           <AgentTable
             items={items}
             playbookName={playbookName}
@@ -1346,9 +1347,7 @@ export function AdminAgentsPage() {
             onDisable={(agent) => requestStatus(agent, "disabled")}
           />
         ) : (
-          <p className="py-10 text-center text-sm text-muted-foreground">
-            没有匹配的 Agent。
-          </p>
+          <EmptyState message="没有匹配的 Agent" />
         )}
         <Pagination pagination={agents.data?.pagination} onChange={setPage} unit="个" />
       </CardContent>

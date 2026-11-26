@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Lock } from "lucide-react";
@@ -465,7 +466,7 @@ export function AdminConfigPage() {
                 {(history.error as Error).message}
               </p>
             ) : (history.data?.items.length ?? 0) === 0 ? (
-              <p className="text-sm text-muted-foreground">还没有变更记录</p>
+              <EmptyState message="还没有变更记录" />
             ) : (
               history.data!.items.map((version) => (
                 <div

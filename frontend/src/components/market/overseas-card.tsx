@@ -1,3 +1,4 @@
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatRatioPct } from "@/lib/format";
@@ -7,6 +8,7 @@ import { cn } from "@/lib/utils";
 /** 外盘 9 个指数：紧贴指数条下方的紧凑横条（缺数据「—」，绝不换标的）。 */
 export function OverseasCard() {
   const query = useIndexSnapshot();
+  if (query.isError) return <ErrorState message={query.error?.message} onRetry={() => void query.refetch()} />;
   const rows = query.data?.fact?.overseas ?? [];
 
   if (query.isPending) {
@@ -14,9 +16,7 @@ export function OverseasCard() {
   }
   if (rows.length === 0) {
     return (
-      <p className="text-[11px] text-muted-foreground">
-        {query.data?.gap ?? "外盘数据暂不可用"}
-      </p>
+      <EmptyState message={query.data?.gap ?? "暂无外盘数据"} />
     );
   }
 

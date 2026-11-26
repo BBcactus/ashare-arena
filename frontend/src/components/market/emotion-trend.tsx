@@ -1,3 +1,4 @@
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useBoardHistory } from "@/lib/queries"
 import { CardTitle } from "@/components/ui/card"
 import {
@@ -11,7 +12,9 @@ import type { EmotionPoint } from "@/lib/types"
 
 /** 情绪趋势：涨停/炸板/跌停三条线的迷你走势（纯 SVG，避免为一张小图引入图表实例）。 */
 export function EmotionTrend() {
-  const { data, isLoading } = useBoardHistory()
+  const dataQuery = useBoardHistory();
+  const { data, isLoading } = dataQuery
+  if (dataQuery.isError) return <ErrorState message={dataQuery.error?.message} onRetry={() => void dataQuery.refetch()} />;
   const points = data?.fact?.emotion ?? []
 
   if (isLoading) return <Skeleton className="h-40 w-full" />
@@ -22,7 +25,7 @@ export function EmotionTrend() {
           <CardTitle className="text-sm">情绪趋势</CardTitle>
         </DashboardCardHeader>
         <DashboardCardBody className="text-xs text-muted-foreground">
-          本地库暂无情绪历史
+          <EmptyState message="暂无情绪历史" />
         </DashboardCardBody>
       </DashboardCard>
     )

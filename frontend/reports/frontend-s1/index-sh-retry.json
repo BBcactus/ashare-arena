@@ -1,0 +1,21 @@
+﻿{
+  "id": "b7f0705e-a173-4462-8b5c-980b5696549e",
+  "ok": true,
+  "result": {
+    "clicked": "@e413",
+    "effects": {
+      "settled": true,
+      "page": {
+        "lines": [
+          "    - StaticText \"00:35:51\""
+        ],
+        "removedLines": 1,
+        "full": false,
+        "truncated": false
+      }
+    }
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

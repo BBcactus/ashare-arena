@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useEffect, useState } from "react";
 import {
   useMutation,
@@ -710,7 +711,7 @@ export function AdminStrategyPage() {
       <div className="space-y-1.5">
         <Label>允许打法</Label>
         {playbookItems.length === 0 ? (
-          <p className="text-xs text-muted-foreground">还没有打法</p>
+          <EmptyState message="还没有打法" />
         ) : (
           <div className="flex flex-wrap gap-1">
             {playbookItems.map((playbook) => {
@@ -886,20 +887,9 @@ export function AdminStrategyPage() {
                   ))}
                 </div>
               ) : roles.isError ? (
-                <div className="flex flex-col items-center gap-3 py-8 text-sm text-destructive">
-                  <span>{(roles.error as Error).message}</span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void roles.refetch()}
-                  >
-                    重试
-                  </Button>
-                </div>
+                <ErrorState message={roles.error.message} onRetry={() => void roles.refetch()} />
               ) : roleItems.length === 0 ? (
-                <p className="py-8 text-center text-sm text-muted-foreground">
-                  还没有角色
-                </p>
+                <EmptyState message="还没有角色" />
               ) : (
                 <Table>
                   <TableHeader>
@@ -998,9 +988,7 @@ export function AdminStrategyPage() {
                 <p className="pt-2 text-xs text-muted-foreground">{notice}</p>
               ) : null}
               {removeRole.isError ? (
-                <p className="pt-2 text-sm text-destructive">
-                  {(removeRole.error as Error).message}
-                </p>
+                <p className="text-sm text-destructive">{removeRole.error.message}</p>
               ) : null}
             </CardContent>
           </Card>
@@ -1022,20 +1010,9 @@ export function AdminStrategyPage() {
                   ))}
                 </div>
               ) : playbooks.isError ? (
-                <div className="flex flex-col items-center gap-3 py-8 text-sm text-destructive">
-                  <span>{(playbooks.error as Error).message}</span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void playbooks.refetch()}
-                  >
-                    重试
-                  </Button>
-                </div>
+                <ErrorState message={playbooks.error.message} onRetry={() => void playbooks.refetch()} />
               ) : playbookItems.length === 0 ? (
-                <p className="py-8 text-center text-sm text-muted-foreground">
-                  还没有打法
-                </p>
+                <EmptyState message="还没有打法" />
               ) : (
                 <Table>
                   <TableHeader>
@@ -1170,9 +1147,7 @@ export function AdminStrategyPage() {
             </DialogDescription>
           </DialogHeader>
           {removeRole.isError ? (
-            <p className="text-sm text-destructive">
-              {(removeRole.error as Error).message}
-            </p>
+            <p className="text-sm text-destructive">{removeRole.error.message}</p>
           ) : null}
           <DialogFooter>
             <Button variant="outline" onClick={() => setRoleDeleteTarget(null)}>

@@ -1,3 +1,4 @@
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -239,13 +240,9 @@ export function AdminAdminsPage() {
               ))}
             </div>
           ) : admins.isError ? (
-            <p className="py-8 text-center text-sm text-destructive">
-              {(admins.error as Error).message}
-            </p>
+            <ErrorState message={(admins.error as Error).message} onRetry={() => void admins.refetch()} />
           ) : filtered.length === 0 ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">
-              没有匹配的管理员
-            </p>
+            <EmptyState message="没有匹配的管理员" />
           ) : (
             <Table>
               <TableHeader>

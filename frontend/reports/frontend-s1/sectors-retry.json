@@ -1,0 +1,53 @@
+﻿{
+  "id": "7441a2b1-f757-4854-9b28-094128a0d3f8",
+  "ok": true,
+  "result": {
+    "clicked": "@e371",
+    "effects": {
+      "settled": true,
+      "page": {
+        "lines": [
+          "    - StaticText \"00:35:41\"",
+          "  - main",
+          "    - link \"返回行情\" [ref=e354]",
+          "      - image",
+          "      - StaticText \"返回行情\"",
+          "    - button \"行业\" [ref=e355]",
+          "    - button \"概念\" [ref=e356]",
+          "    - generic",
+          "      - image",
+          "      - textbox \"板块名称 / 代码 / 拼音\" [ref=e367]",
+          "    - button \"占比\" [ref=e357]",
+          "    - button \"涨幅\" [ref=e358]",
+          "    - button \"涨停\" [ref=e359]",
+          "    - StaticText \"行业\"",
+          "    - StaticText \"资金\"",
+          "    - StaticText \"主力净流入\"",
+          "    - paragraph",
+          "      - StaticText \"净流入靠前\"",
+          "    - alert",
+          "      - paragraph",
+          "        - StaticText \"S1 验证：网络暂不可用\"",
+          "      - button \"重试\" [ref=e369]",
+          "    - paragraph",
+          "      - StaticText \"净流出靠前\"",
+          "    - alert",
+          "      - paragraph",
+          "        - StaticText \"S1 验证：网络暂不可用\"",
+          "      - button \"重试\" [ref=e370]",
+          "    - StaticText \"板块榜\"",
+          "    - StaticText \"—\"",
+          "    - StaticText \" · 共 \"",
+          "    - StaticText \"0\"",
+          "    - StaticText \" 个\""
+        ],
+        "removedLines": 37,
+        "full": false,
+        "truncated": false
+      }
+    }
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

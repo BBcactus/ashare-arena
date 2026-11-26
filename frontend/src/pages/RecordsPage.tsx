@@ -1,11 +1,7 @@
 import { Fragment, useMemo, useState } from "react";
 import { ChevronDown, Trophy } from "lucide-react";
 
-import {
-  EmptyState,
-  ErrorState,
-  TableSkeleton,
-} from "@/components/market/data-state";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import {
   Card,
@@ -202,7 +198,7 @@ function RecordDetailRow({
             />
           </div>
         ) : !fact || fact.items.length === 0 ? (
-          <p className="p-4 text-sm text-muted-foreground">暂无逐场战绩</p>
+          <EmptyState message="暂无逐场战绩" />
         ) : (
           <div className="px-4 py-3">
             <Table>

@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import {
   Table,
@@ -25,9 +26,7 @@ function rankCell(rank: number): string {
 export function LeaderboardTable({ rows, myAgentIds = [] }: LeaderboardTableProps) {
   if (rows.length === 0) {
     return (
-      <p className="py-8 text-center text-sm text-muted-foreground">
-        还没有参赛 agent
-      </p>
+      <EmptyState message="还没有参赛 agent" />
     );
   }
 

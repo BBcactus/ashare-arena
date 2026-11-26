@@ -1,3 +1,4 @@
+import { ErrorState } from "@/components/market/data-state";
 import { Navigate, Outlet, useLocation } from "react-router-dom";
 
 import { Skeleton } from "@/components/ui/skeleton";
@@ -41,9 +42,7 @@ export function RequireUser() {
       }
     }
     return (
-      <div className="py-10 text-center text-sm text-muted-foreground">
-        无法确认登录状态：{(query.error as Error).message}
-      </div>
+      <ErrorState message={`无法确认登录状态：${query.error.message}`} onRetry={() => void query.refetch()} />
     );
   }
 

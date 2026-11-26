@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { Bot, Menu, PlugZap, Plus, Users } from "lucide-react";
 
@@ -167,9 +168,7 @@ export function ConversationList({
                   />
                 ))
               ) : chats.length === 0 ? (
-                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  还没有会话
-                </p>
+                <EmptyState message="还没有会话" />
               ) : (
                 chats.map((conversation) => {
                   const isRoom = conversation.kind === "room";
@@ -216,9 +215,7 @@ export function ConversationList({
           <ScrollArea className={SCROLL_VIEWPORT_CLASS}>
             <div className="space-y-0.5 px-2 pb-3">
               {contacts.length === 0 ? (
-                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  账号下还没有 agent。
-                </p>
+                <EmptyState message="还没有 agent" />
               ) : (
                 contacts.map((dm) => (
                   <Row

@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowDown, ArrowUp, ArrowUpDown, Columns3, GripVertical, Trash2 } from "lucide-react";
@@ -220,7 +221,7 @@ export function WatchTable({
   if (loading) {
     return <div className="space-y-2 p-1">{Array.from({ length: 6 }).map((_, index) => <Skeleton key={index} className="h-9 w-full" />)}</div>;
   }
-  if (items.length === 0) return <div className="py-10 text-center text-sm text-muted-foreground">自选是空的</div>;
+  if (items.length === 0) return <EmptyState message="自选是空的" />;
 
   const beginDrag = (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0 || (event.target as HTMLElement).closest("button,[role=separator]")) return;

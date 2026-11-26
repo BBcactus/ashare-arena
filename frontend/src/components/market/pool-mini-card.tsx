@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button"
 import { CardTitle } from "@/components/ui/card"
 import {
@@ -12,6 +13,8 @@ import type { PoolFact, ToolResult } from "@/lib/types"
 interface PoolMiniCardProps {
   title: string
   data?: ToolResult<PoolFact>
+  error?: Error | null
+  onRetry?: () => void
   isLoading: boolean
   onSelect: (code: string) => void
   /** 右侧小字，例如「炸板 3 次」「连跌 2 天」。 */
@@ -19,7 +22,8 @@ interface PoolMiniCardProps {
 }
 
 /** 行情首页右栏的池子小卡（炸板股 / 跌停股），点击进个股详情。 */
-export function PoolMiniCard({ title, data, isLoading, onSelect, hint }: PoolMiniCardProps) {
+export function PoolMiniCard({ title, data, isLoading, onSelect, hint, error, onRetry }: PoolMiniCardProps) {
+  if (error) return <ErrorState message={error.message} onRetry={onRetry} />;
   const fact = data?.fact
   const rows = fact?.stocks ?? []
 
@@ -34,7 +38,7 @@ export function PoolMiniCard({ title, data, isLoading, onSelect, hint }: PoolMin
       <DashboardCardBody scroll={false} className="space-y-1.5">
         {isLoading && <Skeleton className="h-16 w-full" />}
         {!isLoading && rows.length === 0 && (
-          <div className="text-xs text-muted-foreground">暂无数据</div>
+          <EmptyState message="暂无数据" />
         )}
         {rows.slice(0, 6).map((row) => (
           <Button

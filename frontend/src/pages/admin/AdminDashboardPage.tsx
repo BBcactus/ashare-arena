@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, AlertTriangle, Bot, Coins, Radio, Timer } from "lucide-react";
 import { Link } from "react-router-dom";
@@ -66,6 +67,8 @@ export function AdminDashboardPage() {
   const events = useQuery({ queryKey: ["admin", "dashboard", "events"], queryFn: () => listAdminEvents({ page: 1, page_size: 8 }), refetchInterval: 15_000 });
   const tasks = useQuery({ queryKey: ["admin", "dashboard", "tasks"], queryFn: listAdminTasks, refetchInterval: 30_000 });
 
+  if (health.isError) return <ErrorState message={health.error?.message} onRetry={() => void health.refetch()} />;
+  if (deadLetters.isError) return <ErrorState message={deadLetters.error?.message} onRetry={() => void deadLetters.refetch()} />;
   const agentRows = agents.data?.items ?? [];
   const online = agentRows.filter((agent) => agent.liveness === "online").length;
   const active = agentRows.filter((agent) => agent.status === "active").length;
@@ -143,7 +146,7 @@ export function AdminDashboardPage() {
                 <time className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatBeijingTime(event.created_at)}</time>
               </div>
             ))}
-            {!events.isLoading && !events.isError && !events.data?.items.length ? <p className="py-2 text-sm text-muted-foreground">暂无事件</p> : null}
+            {!events.isLoading && !events.isError && !events.data?.items.length ? <EmptyState message="暂无事件" /> : null}
           </CardContent>
         </Card>
 

@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Link } from "react-router-dom";
 
 import { Card, CardContent } from "@/components/ui/card";
@@ -67,6 +68,8 @@ export function IndexBar() {
   const query = useIndexSnapshot();
   const indexes = query.data?.fact?.indexes;
 
+  if (query.isError) return <ErrorState message={query.error.message} onRetry={() => void query.refetch()} />;
+  if (!query.isLoading && !indexes?.length) return <EmptyState message={query.data?.gap ?? "暂无指数数据"} />;
   if (!indexes) {
     return (
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 xl:grid-cols-6">

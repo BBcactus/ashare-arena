@@ -9,7 +9,7 @@ import {
 import { Link } from "react-router-dom";
 
 import { DepositButton } from "@/components/capital/deposit-dialog";
-import { ErrorState } from "@/components/market/data-state";
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -339,7 +339,7 @@ export function CapitalPage() {
               onRetry={() => void transfersQuery.refetch()}
             />
           ) : (transfersQuery.data?.items.length ?? 0) === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">还没有流水</p>
+            <EmptyState message="还没有流水" />
           ) : (
             <Table>
               <TableHeader>

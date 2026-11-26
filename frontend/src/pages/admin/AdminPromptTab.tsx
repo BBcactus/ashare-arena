@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * Agent 详情 · Prompt 审计 tab（item 222）。
  *
@@ -128,20 +129,14 @@ function hasAnyFilter(filters: PromptFilters): boolean {
 
 function EmptyCard({
   state,
-  icon: Icon = Inbox,
+  icon: _icon = Inbox,
 }: {
   state: PromptEmptyState;
   icon?: typeof Inbox;
 }) {
   return (
     <Card>
-      <CardContent className="flex flex-col items-center gap-1 py-10 text-center">
-        <Icon className="h-5 w-5 text-muted-foreground" />
-        <div className="text-sm font-medium">{state.title}</div>
-        {state.hint ? (
-          <div className="text-xs text-muted-foreground">{state.hint}</div>
-        ) : null}
-      </CardContent>
+      <CardContent><EmptyState message={state.title} /></CardContent>
     </Card>
   );
 }
@@ -246,7 +241,7 @@ export function PromptTab({ agentId }: { agentId: number }) {
     if (status === 403) {
       return <EmptyCard state={promptEmptyState("permission")} icon={ShieldAlert} />;
     }
-    return <EmptyCard state={promptEmptyState("error", list.error.message)} />;
+    return <ErrorState message={list.error.message} onRetry={() => void list.refetch()} />;
   }
   if (list.isLoading) return <Skeleton className="h-40 w-full" />;
 
@@ -503,7 +498,7 @@ function PromptDetailPane({
   if (detail.isError) {
     return (
       <div className="mt-4">
-        <EmptyCard state={promptEmptyState("error", detail.error.message)} />
+        <ErrorState message={detail.error.message} onRetry={() => void detail.refetch()} />
       </div>
     );
   }
@@ -683,7 +678,7 @@ export function PromptDiffPane({ left, right }: { left: number; right: number })
   if (diff.isError) {
     return (
       <div className="mt-4">
-        <EmptyCard state={promptEmptyState("error", diff.error.message)} />
+        <ErrorState message={diff.error.message} onRetry={() => void diff.refetch()} />
       </div>
     );
   }

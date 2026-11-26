@@ -1,3 +1,4 @@
+import { ErrorState } from "@/components/market/data-state";
 import { useQueryClient } from "@tanstack/react-query";
 import { LogIn, LogOut, UserRound } from "lucide-react";
 import { useNavigate } from "react-router-dom";
@@ -62,9 +63,9 @@ export function UserMenu({ collapsed = false }: { collapsed?: boolean }) {
       <DropdownMenuContent align="end" className="w-56">
         <DropdownMenuLabel className="flex items-center justify-between gap-2">
           <span className="truncate">{name}</span>
-          <span className="text-xs font-normal text-muted-foreground">
-            {agents.length} 个 agent
-          </span>
+          <div className="text-xs font-normal text-muted-foreground">
+            {myAgents.isError ? <ErrorState message={myAgents.error.message} onRetry={() => void myAgents.refetch()} inline /> : `${agents.length} 个 agent`}
+          </div>
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
         <DropdownMenuItem

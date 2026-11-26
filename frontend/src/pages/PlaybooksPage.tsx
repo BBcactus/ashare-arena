@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * 我的打法（/me/playbooks）：用户看 / 建 / 改 / 删打法模板。
  *
@@ -207,22 +208,9 @@ export function PlaybooksPage() {
               <Skeleton className="h-8 w-2/3" />
             </div>
           ) : playbooks.isError ? (
-            <div className="flex items-center justify-between gap-3 p-4 text-sm">
-              <span className="text-destructive">
-                {(playbooks.error as Error).message}
-              </span>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => void playbooks.refetch()}
-              >
-                重试
-              </Button>
-            </div>
+            <ErrorState message={playbooks.error.message} onRetry={() => void playbooks.refetch()} />
           ) : items.length === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">
-              还没有打法，右上角新建一个。
-            </p>
+            <EmptyState message="还没有打法" action={<Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>新建打法</Button>} />
           ) : (
             <Table>
               <TableHeader>

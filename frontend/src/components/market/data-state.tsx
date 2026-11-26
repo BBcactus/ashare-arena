@@ -1,5 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import type { ReactNode } from "react";
+import { cn } from "@/lib/utils";
 
 /** 表格加载骨架。 */
 export function TableSkeleton({ rows = 8 }: { rows?: number }) {
@@ -14,10 +16,23 @@ export function TableSkeleton({ rows = 8 }: { rows?: number }) {
 }
 
 /** 空态：无数据时明说原因（后端 gap），不当 0。 */
-export function EmptyState({ message }: { message: string }) {
+export function EmptyState({
+  message,
+  action,
+  inline = false,
+}: {
+  message: string;
+  action?: ReactNode;
+  inline?: boolean;
+}) {
   return (
-    <div className="py-10 text-center text-sm text-muted-foreground">
-      {message || "暂无数据"}
+    <div className={cn("flex flex-col gap-3 py-10 text-sm text-muted-foreground", inline ? "flex-row items-center py-0" : "items-center text-center")}>
+      <p>{message || "暂无数据"}</p>
+      {action ?? (
+        <Button variant="outline" size="sm" onClick={() => window.location.reload()}>
+          刷新
+        </Button>
+      )}
     </div>
   );
 }
@@ -25,19 +40,19 @@ export function EmptyState({ message }: { message: string }) {
 /** 错误态：带重试。 */
 export function ErrorState({
   message,
-  onRetry,
+  onRetry = () => window.location.reload(),
+  inline = false,
 }: {
   message?: string;
   onRetry?: () => void;
+  inline?: boolean;
 }) {
   return (
-    <div className="flex flex-col items-center gap-3 py-10 text-sm text-muted-foreground">
-      <span>{message || "加载失败"}</span>
-      {onRetry ? (
-        <Button variant="outline" size="sm" onClick={onRetry}>
-          重试
-        </Button>
-      ) : null}
+    <div role="alert" className={cn("flex flex-col gap-3 py-10 text-sm", inline ? "flex-row items-center py-0" : "items-center text-center")}>
+      <p className="text-destructive">{message || "加载失败"}</p>
+      <Button variant="outline" size="sm" onClick={onRetry}>
+        重试
+      </Button>
     </div>
   );
 }

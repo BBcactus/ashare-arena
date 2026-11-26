@@ -1,0 +1,105 @@
+﻿{
+  "id": "0511387a-db2e-40d8-b0cb-d155a8ddbfaa",
+  "ok": true,
+  "result": {
+    "origin": "http://127.0.0.1:5178/market/sectors",
+    "refs": {
+      "e350": {
+        "name": "",
+        "role": "generic"
+      },
+      "e351": {
+        "name": "Notifications alt+T",
+        "role": "region"
+      },
+      "e352": {
+        "name": "展开导航",
+        "role": "button"
+      },
+      "e353": {
+        "name": "登录",
+        "role": "button"
+      },
+      "e354": {
+        "name": "返回行情",
+        "role": "link"
+      },
+      "e355": {
+        "name": "行业",
+        "role": "button"
+      },
+      "e356": {
+        "name": "概念",
+        "role": "button"
+      },
+      "e357": {
+        "name": "占比",
+        "role": "button"
+      },
+      "e358": {
+        "name": "涨幅",
+        "role": "button"
+      },
+      "e359": {
+        "name": "涨停",
+        "role": "button"
+      },
+      "e360": {
+        "name": "刷新",
+        "role": "button"
+      },
+      "e361": {
+        "name": "行情",
+        "role": "link"
+      },
+      "e362": {
+        "name": "自选",
+        "role": "link"
+      },
+      "e363": {
+        "name": "对话",
+        "role": "link"
+      },
+      "e364": {
+        "name": "大赛",
+        "role": "link"
+      },
+      "e365": {
+        "name": "我的",
+        "role": "link"
+      },
+      "e366": {
+        "name": "打开全局搜索",
+        "role": "button"
+      },
+      "e367": {
+        "name": "板块名称 / 代码 / 拼音",
+        "role": "textbox"
+      },
+      "e368": {
+        "name": "重试",
+        "role": "button"
+      },
+      "e369": {
+        "name": "重试",
+        "role": "button"
+      },
+      "e370": {
+        "name": "重试",
+        "role": "button"
+      },
+      "e371": {
+        "name": "重试",
+        "role": "button"
+      }
+    },
+    "removedRefs": [],
+    "snapshot": "- generic [ref=e350] clickable [onclick]\n  - complementary\n    - image\n    - navigation\n      - link \"行情\" [ref=e361]\n        - image\n      - link \"自选\" [ref=e362]\n        - image\n      - link \"对话\" [ref=e363]\n        - image\n      - link \"大赛\" [ref=e364]\n        - image\n      - link \"我的\" [ref=e365]\n        - image\n  - banner\n    - button \"展开导航\" [expanded=false, ref=e352]\n      - image\n    - StaticText \"2026-11-27\"\n    - StaticText \"盘前\"\n    - alert\n      - paragraph\n        - StaticText \"S1 验证：网络暂不可用\"\n      - button \"重试\" [ref=e368]\n    - button \"打开全局搜索\" [ref=e366]\n      - image\n    - button \"登录\" [ref=e353]\n      - image\n      - StaticText \"登录\"\n    - StaticText \"00:35:39\"\n  - main\n    - link \"返回行情\" [ref=e354]\n      - image\n      - StaticText \"返回行情\"\n    - button \"行业\" [ref=e355]\n    - button \"概念\" [ref=e356]\n    - generic\n      - image\n      - textbox \"板块名称 / 代码 / 拼音\" [ref=e367]\n    - button \"占比\" [ref=e357]\n    - button \"涨幅\" [ref=e358]\n    - button \"涨停\" [ref=e359]\n    - StaticText \"行业\"\n    - StaticText \"资金\"\n    - StaticText \"主力净流入\"\n    - paragraph\n      - StaticText \"净流入靠前\"\n    - alert\n      - paragraph\n        - StaticText \"S1 验证：网络暂不可用\"\n      - button \"重试\" [ref=e369]\n    - paragraph\n      - StaticText \"净流出靠前\"\n    - alert\n      - paragraph\n        - StaticText \"S1 验证：网络暂不可用\"\n      - button \"重试\" [ref=e370]\n    - StaticText \"板块榜\"\n    - StaticText \"—\"\n    - StaticText \" · 共 \"\n    - StaticText \"0\"\n    - StaticText \" 个\"\n    - alert\n      - paragraph\n        - StaticText \"S1 验证：网络暂不可用\"\n      - button \"重试\" [ref=e371]\n    - paragraph\n      - StaticText \"暂无详情数据\"\n    - button \"刷新\" [ref=e360]\n  - region \"Notifications alt+T\" [ref=e351]",
+    "browserPageId": "6fb28248-7683-495e-b50d-f7499de2b68c",
+    "url": "http://127.0.0.1:5178/market/sectors",
+    "title": "缅A竞技台"
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

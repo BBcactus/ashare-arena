@@ -1,0 +1,66 @@
+﻿{
+  "id": "21181367-6649-4404-9e23-16220648875e",
+  "ok": true,
+  "result": {
+    "url": "http://127.0.0.1:5178/market/auction",
+    "title": "缅A竞技台",
+    "effects": {
+      "settled": true,
+      "page": {
+        "lines": [
+          "- generic [ref=e273] clickable [onclick]",
+          "  - complementary",
+          "    - image",
+          "    - navigation",
+          "      - link \"行情\" [ref=e286]",
+          "        - image",
+          "      - link \"自选\" [ref=e287]",
+          "        - image",
+          "      - link \"对话\" [ref=e288]",
+          "        - image",
+          "      - link \"大赛\" [ref=e289]",
+          "        - image",
+          "      - link \"我的\" [ref=e290]",
+          "        - image",
+          "  - banner",
+          "    - button \"展开导航\" [expanded=false, ref=e275]",
+          "      - image",
+          "    - StaticText \"2026-11-27\"",
+          "    - StaticText \"盘前\"",
+          "    - button \"打开全局搜索\" [ref=e291]",
+          "      - image",
+          "    - button \"登录\" [ref=e276]",
+          "      - image",
+          "      - StaticText \"登录\"",
+          "    - StaticText \"00:35:27\"",
+          "  - main",
+          "    - StaticText \"集合竞价\"",
+          "    - StaticText \"日线还原\"",
+          "    - generic",
+          "      - StaticText \"无数据 · 09:25 撮合快照\"",
+          "    - link \"返回行情\" [ref=e277]",
+          "      - image",
+          "      - StaticText \"返回行情\"",
+          "    - StaticText \"竞价明细\"",
+          "    - textbox \"代码 / 名称 / 拼音首字母，如 yhdz\" [ref=e278]",
+          "    - button \"竞价额\" [ref=e279]",
+          "    - button \"高开\" [ref=e280]",
+          "    - button \"低开\" [ref=e281]",
+          "    - button \"全部\" [ref=e282]",
+          "    - button \"竞价涨停\" [ref=e283]",
+          "    - button \"高开>3%\" [ref=e284]",
+          "    - button \"低开>3%\" [ref=e285]",
+          "  - region \"Notifications alt+T\" [ref=e274]"
+        ],
+        "removedLines": 0,
+        "full": true,
+        "truncated": false
+      },
+      "url": "http://127.0.0.1:5178/market/auction?order=amount&filter=all",
+      "title": "缅A竞技台"
+    }
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

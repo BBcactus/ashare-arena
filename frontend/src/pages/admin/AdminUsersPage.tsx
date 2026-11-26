@@ -1,3 +1,4 @@
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -168,13 +169,9 @@ export function AdminUsersPage() {
               ))}
             </div>
           ) : users.isError ? (
-            <p className="py-8 text-center text-sm text-destructive">
-              {(users.error as Error).message}
-            </p>
+            <ErrorState message={(users.error as Error).message} onRetry={() => void users.refetch()} />
           ) : items.length === 0 ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">
-              没有匹配的用户
-            </p>
+            <EmptyState message="没有匹配的用户" />
           ) : (
             <Table>
               <TableHeader>

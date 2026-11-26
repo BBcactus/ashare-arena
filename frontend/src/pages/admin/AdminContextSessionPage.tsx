@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * 上下文管理 · 会话详情（item 243 S3）。
  *
@@ -111,16 +112,10 @@ function timeLabel(iso: string | null | undefined): string {
   return formatBeijingTime(iso, { date: true, fallback: "—" });
 }
 
-function EmptyCard({ state, icon: Icon = Inbox }: { state: ContextEmptyState; icon?: typeof Inbox }) {
+function EmptyCard({ state, icon: _icon = Inbox }: { state: ContextEmptyState; icon?: typeof Inbox }) {
   return (
     <Card>
-      <CardContent className="flex flex-col items-center gap-1 py-10 text-center">
-        <Icon className="h-5 w-5 text-muted-foreground" />
-        <div className="text-sm font-medium">{state.title}</div>
-        {state.hint ? (
-          <div className="max-w-md text-xs text-muted-foreground">{state.hint}</div>
-        ) : null}
-      </CardContent>
+      <CardContent><EmptyState message={state.title} /></CardContent>
     </Card>
   );
 }
@@ -500,7 +495,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
 
   if (context.isLoading && !context.data) return <Skeleton className="h-64 w-full" />;
   if (context.isError) {
-    return <EmptyCard state={contextEmptyState("error", context.error.message)} />;
+    return <ErrorState message={context.error.message} onRetry={() => void context.refetch()} />;
   }
   const data = context.data;
   if (!data) return null;
@@ -811,13 +806,7 @@ export function AdminContextSessionPage() {
   if (session.isError) {
     const status = session.error instanceof AdminApiError ? session.error.status : 0;
     return (
-      <EmptyCard
-        state={
-          status === 404
-            ? { title: "没有这个会话", hint: "会话 id 可能拼错，或记录已被清理。" }
-            : contextEmptyState("error", session.error.message)
-        }
-      />
+      <ErrorState message={status === 404 ? "没有这个会话" : session.error.message} onRetry={() => void session.refetch()} />
     );
   }
   const detail = session.data;

@@ -1,3 +1,4 @@
+import { ErrorState } from "@/components/market/data-state";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCheck,
@@ -451,9 +452,7 @@ export function RoomThread({
 
   if (error) {
     return (
-      <div className="flex flex-1 items-center justify-center px-4 text-center text-sm text-destructive">
-        {error}
-      </div>
+      <ErrorState message={error} />
     );
   }
 

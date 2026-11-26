@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Link, useParams } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 
@@ -35,6 +36,8 @@ export function IndexDetailPage() {
   const meta = INDEX_ITEMS.find((item) => item.key === key);
   const history = useIndexHistory((meta?.key ?? "sh") as IndexKey, 250);
   const snapshot = useIndexSnapshot();
+  if (history.isError) return <ErrorState message={history.error?.message} onRetry={() => void history.refetch()} />;
+  if (snapshot.isError) return <ErrorState message={snapshot.error?.message} onRetry={() => void snapshot.refetch()} />;
   const bars = history.data?.fact?.bars ?? [];
   const quote = snapshot.data?.fact?.indexes.find((item) => item.key === key);
   const stats = summarize(bars);
@@ -137,9 +140,7 @@ export function IndexDetailPage() {
           ) : bars.length > 0 ? (
             <KlineChart bars={bars} />
           ) : (
-            <p className="py-10 text-center text-xs text-muted-foreground">
-              {history.data?.gap ?? "暂无该指数日线"}
-            </p>
+            <EmptyState message={history.data?.gap ?? "暂无该指数日线"} />
           )}
         </CardContent>
       </Card>

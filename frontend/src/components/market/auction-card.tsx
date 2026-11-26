@@ -1,3 +1,4 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { ArrowUpRight } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 
@@ -17,7 +18,9 @@ import { cn } from "@/lib/utils";
 /** 行情首页的集合竞价迷你卡：竞价额前 12 名，整卡/单行点击进独立竞价页。 */
 export function AuctionCard() {
   const navigate = useNavigate();
-  const { data, isLoading } = useAuctionBoard(1, 10, "amount", "all");
+  const dataQuery = useAuctionBoard(1, 10, "amount", "all");
+  const { data, isLoading } = dataQuery;
+  if (dataQuery.isError) return <ErrorState message={dataQuery.error?.message} onRetry={() => void dataQuery.refetch()} />;
   const fact = data?.fact;
   const rows = (fact?.rows ?? fact?.items ?? []).slice(0, 10);
   const open = (code?: string) =>
@@ -41,7 +44,7 @@ export function AuctionCard() {
       <DashboardCardBody scroll={false} className="space-y-1">
         {isLoading && <Skeleton className="h-24 w-full" />}
         {!isLoading && rows.length === 0 && (
-          <div className="text-xs text-muted-foreground">暂无竞价数据</div>
+          <EmptyState message="暂无竞价数据" />
         )}
         {rows.map((row) => (
           <Button

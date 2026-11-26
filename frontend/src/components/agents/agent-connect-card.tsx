@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { Info, KeyRound, Link2, ShieldAlert, Terminal } from "lucide-react";
 import { toast } from "sonner";
@@ -231,7 +232,7 @@ function KeyList({ agentId }: { agentId: number }) {
 
   if (keys.isPending) return <Skeleton className="h-16 w-full" />;
   if ((keys.data?.items.length ?? 0) === 0) {
-    return <p className="text-sm text-muted-foreground">还没有 apikey。</p>;
+    return <EmptyState message="还没有 apikey" />;
   }
   return (
     <ul className="divide-y rounded-md border text-sm">

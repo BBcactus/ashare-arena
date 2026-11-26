@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { Fragment, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, RotateCcw, Send, Trash2 } from "lucide-react";
@@ -1021,7 +1022,7 @@ function SubscriptionDetail({ agentId }: { agentId: number }) {
       </div>
 
       {subscription.recent_wakes.length === 0 ? (
-        <p className="text-xs text-muted-foreground">还没有唤醒记录</p>
+        <EmptyState message="还没有唤醒记录" />
       ) : (
         <Table>
           <TableHeader>

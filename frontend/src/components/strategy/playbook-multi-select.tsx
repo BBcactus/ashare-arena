@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 /**
  * 打法多选：勾选 = 绑定（附加），星标 = 主用。
  *
@@ -48,9 +49,7 @@ export function PlaybookMultiSelect({
 
   if (choices.length === 0) {
     return (
-      <div className="rounded-md border border-dashed px-3 py-2 text-sm text-muted-foreground">
-        还没有可用的打法
-      </div>
+      <EmptyState message="还没有可用的打法" />
     );
   }
 
