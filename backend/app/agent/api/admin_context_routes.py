@@ -192,11 +192,13 @@ async def get_context_session(
                 "prompt_rows": len(prompts),
             },
         )
+    turns = turn_items(prompts, runs, tool_counts)
     return api_ok(
         {
             "session": session_item(aggregate),
-            "turns": turn_items(prompts, runs, tool_counts),
-            "turns_total": len(prompts),
+            "turns": turns,
+            # 轮数不是 prompt 行数：续用轮会同时有 full(used=false) + resume(used=true) 两行
+            "turns_total": len(turns),
         }
     )
 

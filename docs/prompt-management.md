@@ -417,8 +417,8 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 |---|---|---|
 | `GET /api/v1/admin/agents/{agent_id}/context-sessions` | 一个 `context_session_id` 一行 | 起止、`turns`、`full_used`/`resume_used`/`unused_full`、`tokens{total,delta,samples}`、`origins{}`、`load_failed`、`last_verdict`；游标 `cursor` + `limit` |
 | `GET /api/v1/admin/agents/{agent_id}/context-sessions/{session_key}` | 会话 | 聚合头 + `turns[]`（每轮 `used` 变体 / `variants[]` / `unused_full` / `verdict` / `tool_calls`） |
-| `GET /api/v1/admin/runs/{run_id}/context` | 一轮（run） | `sent[]`（`used=true`）与 `alternates[]`（`used=false` 的 full 备选）分开、`messages{user,assistant}`、`tools`（配对 + 分页）、`events.by_kind`、`gap` |
-| `GET /api/v1/admin/runs/{run_id}/events` | 一轮的事件流 | `kind` 过滤 + `sequence` 游标；正文默认截断 |
+| `GET /api/v1/admin/runs/{run_id}/context` | 一轮（run） | `sent[]`（`used=true`）与 `alternates[]`（`used=false` 的备选，通常是 full）分开、`messages{user,assistant}`、`tools`（配对 + 分页）、`events.by_kind`、`gap` |
+| `GET /api/v1/admin/runs/{run_id}/events` | 一轮的事件流 | `kind` 过滤 + `sequence` 游标；`content`/`text` 提升为统一正文并默认截断 600 字符，`include=content` 才给全文（每页收到 20 条） |
 
 口径（每条都是踩过的坑，别改）：
 

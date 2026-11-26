@@ -401,6 +401,37 @@ def test_event_item_moves_content_out_of_payload() -> None:
     assert "content" not in item["payload"]
 
 
+def test_event_item_gates_text_and_thinking_payloads() -> None:
+    """`text` 是 listener 的正文键：提升到 `content` 并跟着 600 字符闸走。
+
+    `thinking`/`delta` 留在 payload 里，但同样只给预览——否则 4000 字的 payload
+    原样返回，`include=content` 这道闸就形同虚设。
+    """
+    text_item = event_item(
+        _event(id=2, kind="text", payload={"text": "t" * 1000}),
+        include_content=False,
+    )
+    assert text_item["chars"] == 1000
+    assert len(text_item["content"]) == 600
+    assert text_item["content_truncated"] is True
+    assert "text" not in text_item["payload"]
+
+    full = event_item(
+        _event(id=2, kind="text", payload={"text": "t" * 1000}),
+        include_content=True,
+    )
+    assert full["content"] == "t" * 1000
+
+    thinking = event_item(
+        _event(id=3, kind="thinking", payload={"thinking": "z" * 1000}),
+        include_content=False,
+    )
+    assert thinking["chars"] == 0
+    assert thinking["payload"]["thinking_chars"] == 1000
+    assert len(thinking["payload"]["thinking"]) == 600
+    assert thinking["payload"]["thinking_truncated"] is True
+
+
 # ---------------------------------------------------------------- 游标 / 参数
 
 

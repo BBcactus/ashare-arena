@@ -26,7 +26,11 @@ from app.agent.application.context_audit import (
     turn_items,
 )
 from app.agent.infrastructure.context_repository import SqlContextReader
-from app.agent.infrastructure.models import RunPrompt
+from app.agent.infrastructure.models import (
+    AgentConversation,
+    AgentConversationEvent,
+    RunPrompt,
+)
 from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import InvalidArgument, NotFound
@@ -55,6 +59,10 @@ async def _cleanup() -> None:
     async with session_scope() as session:
         await session.execute(
             text("delete from run_prompt where agent_id = :aid"), {"aid": PROBE_AGENT_ID}
+        )
+        await session.execute(
+            text("delete from agent_conversation where agent_id = :aid"),
+            {"aid": PROBE_AGENT_ID},
         )
 
 
@@ -209,6 +217,16 @@ async def test_session_detail_and_turn_order(db: None) -> None:
                         total_tokens=10,
                         at=T0,
                     ),
+                    # 续用轮：同一 run 同时有 full(未发送) + resume(实际发送)
+                    _prompt_row(
+                        context_session_id=session_a,
+                        run_id=9102,
+                        variant="full",
+                        used=False,
+                        origin="human",
+                        total_tokens=40,
+                        at=T0 + timedelta(minutes=5),
+                    ),
                     _prompt_row(
                         context_session_id=session_a,
                         run_id=9102,
@@ -230,13 +248,29 @@ async def test_session_detail_and_turn_order(db: None) -> None:
 
         assert aggregate is not None
         assert missing is None
-        assert len(prompts) == 2
+        assert len(prompts) == 3  # 2 轮 3 行（续用轮有两行）
         turns: list[dict[str, Any]] = turn_items(prompts, {}, tool_counts)
         # 最近一轮在前
         assert [turn["run_id"] for turn in turns] == [9102, 9101]
         assert turns[0]["used"]["variant"] == "resume"
+        assert turns[0]["unused_full"] == 1
         assert turns[1]["unused_full"] == 0
+
+        # `turns_total` 是轮数，不是 prompt 行数（续用轮两行只算一轮）
+        described = await admin_context_routes.get_context_session(
+            PROBE_AGENT_ID, session_a, _principal()
+        )
+        assert described["data"]["turns_total"] == 2
+        assert len(described["data"]["turns"]) == 2
     finally:
+        async with session_scope() as session:
+            await session.execute(
+                text(
+                    "delete from audit_log where subject_id = :sid and action like "
+                    "'admin.context.%'"
+                ),
+                {"sid": str(PROBE_AGENT_ID)},
+            )
         await _cleanup()
 
 
@@ -419,3 +453,81 @@ async def test_session_detail_route_404_and_bad_include(db: None) -> None:
             None,
             10,
         )
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_events_route_truncates_by_default_and_include_clamps_page(
+    db: None,
+) -> None:
+    """事件流默认截断正文；`include=content` 给全文时每页只放 20 条。"""
+    run_id = 9401
+    long_result = "x" * 1000
+    try:
+        async with session_scope() as session:
+            session.add(
+                _prompt_row(
+                    context_session_id=_sid(),
+                    run_id=run_id,
+                    variant="full",
+                    used=True,
+                    origin="human",
+                    total_tokens=10,
+                    at=T0,
+                )
+            )
+            conversation = AgentConversation(
+                agent_id=PROBE_AGENT_ID,
+                title="probe",
+                last_sequence=3,
+                cli_sessions={},
+            )
+            session.add(conversation)
+            await session.flush()
+            for sequence, kind, payload in (
+                (1, "tool_call", {"call_id": "c1", "name": "quote", "status": "ok"}),
+                (
+                    2,
+                    "tool_result",
+                    {"call_id": "c1", "status": "ok", "content": long_result},
+                ),
+                (3, "text", {"content": "done"}),
+            ):
+                session.add(
+                    AgentConversationEvent(
+                        conversation_id=conversation.id,
+                        batch_id=f"turn-run-{run_id}",
+                        sequence=sequence,
+                        kind=kind,
+                        payload=payload,
+                        source_event_id=f"probe:{run_id}:{sequence}",
+                    )
+                )
+
+        preview = await admin_context_routes.list_run_events(run_id, _principal())
+        items = preview["data"]["items"]
+        assert [item["kind"] for item in items] == ["tool_call", "tool_result", "text"]
+        result_item = items[1]
+        assert result_item["chars"] == 1000
+        assert len(result_item["content"]) == 600
+        assert result_item["content_truncated"] is True
+
+        full = await admin_context_routes.list_run_events(
+            run_id, _principal(), None, None, 50, "content"
+        )
+        assert full["data"]["limit"] == 20  # include=content 时页面收紧
+        assert full["data"]["items"][1]["content"] == long_result
+
+        with pytest.raises(InvalidArgument):
+            await admin_context_routes.list_run_events(
+                run_id, _principal(), "unknown-kind"
+            )
+    finally:
+        async with session_scope() as session:
+            await session.execute(
+                text(
+                    "delete from audit_log where subject_id = :sid and action like "
+                    "'admin.context.%'"
+                ),
+                {"sid": str(PROBE_AGENT_ID)},
+            )
+        await _cleanup()

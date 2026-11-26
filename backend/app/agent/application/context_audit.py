@@ -449,11 +449,35 @@ def tool_payload(
     )
 
 
+#: 事件 payload 里承载正文的键：`content`/`text` 提升到 `event_item.content`，
+#: 其余（listener 对 thinking/delta 事件用的键）跟着预览闸走——否则「默认 600
+#: 字符摘要」会被 payload 里 4000 字的原文整段绕过去。
+_PAYLOAD_TEXT_KEYS = ("thinking", "delta")
+
+
 def _sanitize_payload(payload: dict[str, Any], *, include_content: bool) -> dict[str, Any]:
-    """事件 payload 去掉正文（单独的 `content` 字段承载），其余键保留。"""
+    """事件 payload 去掉正文（正文由单独的 `content` 字段承载），其余键保留。
+
+    `thinking`/`delta` 也是正文：不带 `include=content` 时只给 600 字符预览，并标
+    `<key>_chars` / `<key>_truncated`。
+    """
     out: dict[str, Any] = {}
     for key, value in payload.items():
-        if key == "content" and isinstance(value, str):
+        if key in ("content", "text") and isinstance(value, str):
+            # 两个键由 `event_item` 提升为统一的 `content`（见 `_event_text`）。
+            continue
+        if key in _PAYLOAD_TEXT_KEYS and isinstance(value, str):
+            out[f"{key}_chars"] = len(value)
+            if include_content:
+                shown, truncated = (
+                    value[:MAX_HARD_TEXT_CHARS],
+                    len(value) > MAX_HARD_TEXT_CHARS,
+                )
+            else:
+                shown, truncated = _clip_text(value, include_content=False)
+            out[key] = shown
+            if truncated:
+                out[f"{key}_truncated"] = True
             continue
         if key == "blocks" and not include_content:
             out["blocks_count"] = len(value or [])
@@ -472,9 +496,18 @@ def _sanitize_payload(payload: dict[str, Any], *, include_content: bool) -> dict
     }
 
 
+def _event_text(payload: dict[str, Any]) -> str:
+    """事件正文：显式 `content` 优先，其次是 listener 对 `text` 事件用的 `text`。"""
+    for key in ("content", "text"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def event_item(event: Any, *, include_content: bool) -> dict[str, Any]:
     payload = getattr(event, "payload", None) or {}
-    content = str(payload.get("content") or "")
+    content = _event_text(payload)
     shown, truncated = _clip_text(content, include_content=include_content)
     return {
         "id": getattr(event, "id", None),
