@@ -25,6 +25,20 @@ code_anchor: []
 - 验证（本 worktree 原文，已 rebase 到 S4 合入后的 `develop` c100427）：`pytest -q` → **3246 passed, 1 skipped**（skip 是既有的 Windows ACL 用例）；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)；`python -m scripts.check_changelog_monotonic` → `[OK] 原有段落一段不少`；`alembic heads` → 单头 `20261238_ctxsession01`（本片无迁移）。新增用例：`backend/tests/test_agent_context_cleanup.py`（10 条：dry-run 不调写方法、游标分批、重跑幂等、非法配置拒绝、UTF-8 截断不切半个汉字、报告字段）；`backend/tests/test_agent_context_cleanup_db.py`（3 条真库：dry-run 只统计不改数据、超期正文真空了且 sections 去区间/元数据全留、tool_result 截到 8KB 且未超期不动、重跑 0 行、`batch_size=2` 时 5 行分 3 批）。真库用例用探针 agent `993711` + 固定 `now` 限定范围，不碰共享库真数据。
 - 未做 / 存疑：行级物理删除（设计稿 §5.3 的 180 天）按 §9 另拍板，本片不做；`chat_message` 不在清理范围；前端「正文已清理」的展示等 S3/S4 页面落地时接 `purged_at`；每日任务只交易日跑（非交易日不补，不影响按时间窗口的结果）。
 
+### ✅ 已落地：admin「上下文管理」页——按 CLI 会话看（item 243 S3，2026-11-26）
+
+- 背景：S2 把「按 CLI 会话聚合」的读接口做齐了，但管理后台还是「一行 prompt」视角（`Prompt` tab 只是 `run_prompt` 平铺），24/63 行是**没发送**的 full 备选，看的人把「拼了 24 次全量」当成「换了 24 次会话」。本片按设计稿 `docs/design/agent-context-management.md` §6 把页面改成会话视角，**只动 `frontend/src/**`**，后端一行未改。
+- **tab 改名 + 旧链接兼容**：`AGENT_DETAIL_TABS` 的 `prompts` 换 `context`，标签「Prompt」→「上下文」；`AdminAgentDetailPage` 里 `?tab=prompts` 重定向到 `context`（老书签/外链不 404）。旧的 `AdminPromptTab.tsx` 保留（`PromptDiffPane` 被会话详情复用），新页面稳一轮再删。
+- **新增三处路由**：`/admin/agents/:agentId?tab=context`（`ContextTab`）、`/admin/agents/:agentId/context/:sessionKey`（`AdminContextSessionPage`）、单轮深链 `?turn=<run_id>`（同组件，`↑`/`↓` 换轮，跳过没有 `run_id` 的老数据行）。
+- **纯逻辑抽到 `frontend/src/lib/context-audit.ts`**（页面组件只渲染）：会话行每列（短 id / 是否老数据 / 区间 / 时长 / 注入计数 / verdict 截断 / token / 来源徽章 / 端口是否标灰）、变体徽章（**「未发送」独立一档**，不是灰色全量）、`partitionPrompts`（`sent && used` 才算发送）、static 段变更计数（只认 verdict 前缀 `system 段变更`，其它换会话原因不算）、会话内对比配对、键盘换轮、静态三段排序、工具耗时三档、空态五档（三种业务空态标题必须不同）。
+- **列表列 → 字段**：会话 `context_session_id`（`null` → 「未分组」且**不给复制**）/ 起止 `first_at→last_at` + `duration_seconds` / 轮数 `turns` / 注入 `full_used`+`resume_used`（`unused_full` 单列「N 条未发送」，**不进**注入计数）/ 换会话原因 `last_verdict`（截 24 字 + `title`）/ token `tokens.total`+`tokens.delta`（`null` 显示 `—` 不当 0）/ 来源 `origins{}` / 端口 `transport`+`cli`+`listener_version`（`reported=false` 或没版本整行标灰）。分页是**游标**（`limit=20` + `next_cursor` 压栈），不是 page/page_size。
+- **「实际发送」与「未发送」的 UI 区分**（这次要修的核心误读）：轮次表里 `used=null` 的变体列写「未发送」；单轮详情把 **① 实际发送**（`used=true`，默认展开，胶囊标 `system_channel`：新会话 / 沿用 / inline）与 **② 未发送的备选**（`used=false`，默认折叠，徽章写死「未发送」+「生成了但没有发送」）做成两块独立卡片。
+- **大字段默认不拉**：进页面只拉摘要（不传 `include`），点「加载正文」才 `include=content`；工具结果全文走 `GET /admin/runs/{run_id}/events?kind=tool_result&include=content&limit=20`；原始事件 JSON 默认折叠。
+- 筛选：`from`/`to`（`datetime-local` → UTC ISO）、`cli`、`transport`、只看新会话（`full_used > 0`，**前端过滤**——后端没有这个参数，已在报告里记为缺口）。
+- 文档：`docs/prompt-management.md` §10 重写成「三个页面 / 每列字段来源 / 未发送怎么标 / 其余交互」，`code_anchor` 补三个新前端文件。
+- 验证（本 worktree 原文）：`npm run typecheck`（`tsc -b`）通过；`npm test` → **198 passed, 0 failed**（其中 `src/lib/context-audit.test.ts` 19 条：会话行每列、老数据兜底、注入计数不含 `unused_full`、未发送标记、`partitionPrompts`、static 变更计数、相邻轮配对、键盘越界、静态段排序、时长三档、工具结果未上报、来源排序、查询串不带 `page`、空态三标题互不相同、截断）；`npm run lint` → 时间出口 0 处违规、UI 标准 55 个图标按钮 0 处违规；`python scripts/check_docs.py` → 0 error 0 warning。
+- 未做（有意）：不加后端参数；不做「按 agent 批量导出」；不删 `AdminPromptTab`（diff 组件还在用）；不做 session 头里没有的 static hash 值（后端没给，页面用 verdict 前缀计「static 段变更次数」）。
+
 ### ✅ 已落地：按 CLI 会话看上下文的读接口（item 243 S2，2026-11-26）
 
 - 背景：S1b 已把「本轮实际用的 CLI 会话 id」落进 `run_prompt.context_session_id`，但读侧只有「一行 prompt」视角（§9.2 的四个端点），回答不了「这个会话一共醒了多少轮、几次全量几次续用、token 涨了多少」。设计稿 `docs/design/agent-context-management.md` §5.5 / §6.3 / §6.4 定了页面要什么，本片只补后端接口，不动 `frontend/`。
