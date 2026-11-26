@@ -125,13 +125,13 @@ export function SectorsPage() {
       <SectorFlowSource fact={flowFact} asOf={flowQuery.asOf} className="px-0.5" />
 
       <Card>
-        <CardHeader className="space-y-0 pb-2 pt-4">
+        <CardHeader>
           <CardTitle className="flex items-center justify-between text-sm">
             <span>{kind === "concept" ? "概念" : "行业"}资金</span>
             <span className="text-[10px] font-normal text-muted-foreground">主力净流入</span>
           </CardTitle>
         </CardHeader>
-        <CardContent className="grid gap-x-6 gap-y-2 pb-3 sm:grid-cols-2">
+        <CardContent className="grid gap-x-6 gap-y-2 sm:grid-cols-2">
           <div>
             <p className="mb-1 text-[10px] text-muted-foreground">净流入靠前</p>
             {flowQuery.isLoading ? (
@@ -157,7 +157,7 @@ export function SectorsPage() {
 
       <div className="grid gap-3 lg:grid-cols-[360px_minmax(0,1fr)]">
         <Card className="min-w-0">
-          <CardHeader className="space-y-0 pb-2 pt-4">
+          <CardHeader>
             <CardTitle className="flex items-center justify-between text-sm">
               <span>板块榜</span>
               <span className="text-[10px] font-normal text-muted-foreground">
@@ -165,7 +165,7 @@ export function SectorsPage() {
               </span>
             </CardTitle>
           </CardHeader>
-          <CardContent className="min-w-0 px-2 pb-3 pt-1">
+          <CardContent className="min-w-0">
             {boardQuery.isError ? <ErrorState message={boardQuery.error.message} onRetry={() => void boardQuery.refetch()} /> : <SectorRankList
               rows={rows}
               selected={selectedCode}
@@ -178,19 +178,25 @@ export function SectorsPage() {
         </Card>
 
         <Card className="min-w-0">
-          <CardContent className="p-3">
-            {profileQuery.isLoading ? (
+          {profileQuery.isLoading ? (
+            <CardContent>
               <div className="space-y-2">
                 <Skeleton className="h-6 w-40" />
                 <Skeleton className="h-24 w-full" />
                 <Skeleton className="h-40 w-full" />
               </div>
-            ) : profileQuery.isError ? (<ErrorState message={profileQuery.error.message} onRetry={() => void profileQuery.refetch()} />) : profileQuery.data?.fact ? (
-              <SectorDetail fact={profileQuery.data.fact} onOpenStock={openStock} />
-            ) : (
+            </CardContent>
+          ) : profileQuery.isError ? (
+            <CardContent>
+              <ErrorState message={profileQuery.error.message} onRetry={() => void profileQuery.refetch()} />
+            </CardContent>
+          ) : profileQuery.data?.fact ? (
+            <SectorDetail fact={profileQuery.data.fact} onOpenStock={openStock} />
+          ) : (
+            <CardContent>
               <EmptyState message={selected ? `板块「${selected.board_name}」暂无详情数据` : "暂无详情数据"} />
-            )}
-          </CardContent>
+            </CardContent>
+          )}
         </Card>
       </div>
     </div>

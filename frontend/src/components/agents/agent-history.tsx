@@ -96,7 +96,7 @@ export function AgentHistory({ agentId }: { agentId: number }) {
 
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="flex items-center gap-1.5 text-sm">
           <History className="size-4 text-muted-foreground" />
           历史记录

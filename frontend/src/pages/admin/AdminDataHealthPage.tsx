@@ -11,7 +11,7 @@ import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -350,7 +350,7 @@ export function AdminDataHealthPage() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">检查结果</CardTitle>
           <div className="flex items-center gap-2">
             <span className="text-[11px] tabular-nums text-muted-foreground">
@@ -381,7 +381,7 @@ export function AdminDataHealthPage() {
               重新检查
             </Button>
           </div>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent>
           {report.isLoading ? (
             <Skeleton className="h-16 w-full" />
@@ -410,7 +410,7 @@ export function AdminDataHealthPage() {
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             异常
             {anomalies.length > 0 ? (
@@ -420,7 +420,7 @@ export function AdminDataHealthPage() {
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {report.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-20 w-full" />
@@ -439,11 +439,11 @@ export function AdminDataHealthPage() {
               ))}
             </ul>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             表新鲜度
             <span className="ml-1.5 text-xs font-normal text-muted-foreground">
@@ -451,7 +451,7 @@ export function AdminDataHealthPage() {
             </span>
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {report.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-64 w-full" />
@@ -556,7 +556,7 @@ export function AdminDataHealthPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       {repairError ? (

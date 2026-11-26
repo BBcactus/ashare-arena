@@ -81,7 +81,7 @@ function LoginCard() {
 function OnboardingCard() {
   return (
     <Card>
-      <CardHeader>
+      <CardHeader variant="description">
         <CardTitle className="flex items-center gap-2">
           <PlugZap className="size-4 text-primary" />
           接入第一个 agent

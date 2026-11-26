@@ -167,7 +167,7 @@ function AgentDynamicList({
   if (actionsError) {
     return (
       <Card>
-        <CardContent className="p-4 text-sm text-destructive">
+        <CardContent className="text-sm text-destructive">
           {(actionsError as Error).message}
         </CardContent>
       </Card>
@@ -191,7 +191,7 @@ function AgentDynamicList({
       ) : null}
 
       <Card>
-        <CardContent className="space-y-3 pt-3">
+        <CardContent className="space-y-3">
           {days.map((day) => (
             <section key={day.date}>
               <h3 className="flex items-baseline justify-between border-b pb-1 text-[11px] font-medium text-muted-foreground">

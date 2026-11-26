@@ -4,7 +4,7 @@ import { AlertTriangle, CheckCircle2, Loader2, XCircle } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -191,7 +191,7 @@ export function AdminRiskPage() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">紧急停止</CardTitle>
           <Badge
             variant={enabled ? "destructive" : "outline"}
@@ -199,7 +199,7 @@ export function AdminRiskPage() {
           >
             {status.isLoading ? "…" : enabled ? "已置位" : "未置位"}
           </Badge>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs text-muted-foreground">
             {enabled
@@ -223,7 +223,7 @@ export function AdminRiskPage() {
       </Card>
 
       <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">
             熔断
             {activeCount ? (
@@ -244,8 +244,8 @@ export function AdminRiskPage() {
               </Button>
             ))}
           </div>
-        </CardHeader>
-        <CardContent className="p-0">
+        </CardHeaderRow>
+        <CardContent><div className="-mx-4 -mb-4">
           {status.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-24 w-full" />
@@ -325,11 +325,11 @@ export function AdminRiskPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">初始配额</CardTitle>
           <Button
             size="sm"
@@ -338,7 +338,7 @@ export function AdminRiskPage() {
           >
             保存
           </Button>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="space-y-3">
           {config.isLoading ? (
             <Skeleton className="h-16 w-full" />
@@ -398,7 +398,7 @@ export function AdminRiskPage() {
       </Card>
 
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">自检</CardTitle>
           <Button
             size="sm"
@@ -410,7 +410,7 @@ export function AdminRiskPage() {
             {selfCheck.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}
             运行自检
           </Button>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="space-y-2">
           {selfCheck.isError ? (
             <p className="text-sm text-destructive">
@@ -440,12 +440,12 @@ export function AdminRiskPage() {
       </Card>
 
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">异常暂停规则</CardTitle>
           <Badge variant="outline" className="text-[10px] font-normal">
             只读
           </Badge>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="grid gap-2 text-sm sm:grid-cols-3">
           <Rule
             label="单笔金额"

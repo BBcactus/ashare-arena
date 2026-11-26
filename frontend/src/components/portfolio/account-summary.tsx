@@ -63,7 +63,7 @@ export function AccountSummary({
 
   return (
     <Card>
-      <CardHeader className="pb-3">
+      <CardHeader variant="description">
         <CardTitle className="flex items-baseline gap-2">
           账户
           {account ? (

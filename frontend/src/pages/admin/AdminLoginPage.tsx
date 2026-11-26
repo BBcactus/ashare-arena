@@ -42,7 +42,7 @@ export function AdminLoginPage() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-muted/30 p-4">
       <Card className="w-full max-w-sm">
-        <CardHeader className="space-y-1">
+        <CardHeader variant="description">
           <div className="mb-2 flex items-center gap-2">
             <ShieldCheck className="h-5 w-5" />
             <span className="text-sm font-medium text-muted-foreground">

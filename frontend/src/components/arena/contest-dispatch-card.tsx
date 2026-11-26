@@ -1,11 +1,6 @@
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -51,7 +46,7 @@ export function ContestDispatchCard({
 
   return (
     <Card>
-      <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
+      <CardHeaderRow>
         <CardTitle className="text-base">下发状态</CardTitle>
         {error ? null : (
           <span className="text-xs tabular-nums text-muted-foreground">
@@ -60,7 +55,7 @@ export function ContestDispatchCard({
               : `${summary.delivered}/${summary.total} 已下发`}
           </span>
         )}
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent>
         {error ? (
           <ErrorState message={error.message} onRetry={onRetry} />

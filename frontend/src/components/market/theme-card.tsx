@@ -1,12 +1,7 @@
+import { CardTitle, Card, CardContent, CardHeaderRow } from "@/components/ui/card";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useBoardHistory } from "@/lib/queries"
 import { Badge } from "@/components/ui/badge"
-import { CardTitle } from "@/components/ui/card"
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card"
 import { Skeleton } from "@/components/ui/skeleton"
 import type { ThemeRow } from "@/lib/types"
 
@@ -30,12 +25,12 @@ export function ThemeCard() {
   )[0] ?? ["", []]
 
   return (
-    <DashboardCard size="auto">
-      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+    <Card size="auto">
+      <CardHeaderRow>
         <CardTitle className="text-sm">题材归因</CardTitle>
         <span className="text-[11px] text-muted-foreground">{latestDate || "无数据"}</span>
-      </DashboardCardHeader>
-      <DashboardCardBody scroll={false} className="space-y-2">
+      </CardHeaderRow>
+      <CardContent scroll={false} className="space-y-2">
         {latestRows.length === 0 && (
           <EmptyState message="暂无题材数据" />
         )}
@@ -52,7 +47,7 @@ export function ThemeCard() {
             </span>
           </div>
         ))}
-      </DashboardCardBody>
-    </DashboardCard>
+      </CardContent>
+    </Card>
   )
 }

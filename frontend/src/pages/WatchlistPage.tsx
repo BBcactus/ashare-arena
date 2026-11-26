@@ -6,13 +6,7 @@ import { ErrorState } from "@/components/market/data-state";
 import { AddWatchForm } from "@/components/watchlist/add-watch-form";
 import { WatchTable } from "@/components/watchlist/watch-table";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -90,7 +84,7 @@ export function WatchlistPage() {
   if (!agentsQuery.isPending && agents.length === 0) {
     return (
       <Card>
-        <CardHeader>
+        <CardHeader variant="description">
           <CardTitle className="flex items-center gap-2">
             <Star className="size-4 text-primary" />
             自选
@@ -107,7 +101,7 @@ export function WatchlistPage() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader className="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-start sm:justify-between">
+        <CardHeaderRow>
           <div className="space-y-1.5">
             <CardTitle className="flex items-center gap-2">
               <Star className="size-4 text-primary" />
@@ -160,7 +154,7 @@ export function WatchlistPage() {
               </TabsList>
             </Tabs>
           </div>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="space-y-3">
           <AddWatchForm
             agents={agents}

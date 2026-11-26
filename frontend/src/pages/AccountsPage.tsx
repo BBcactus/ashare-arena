@@ -79,7 +79,7 @@ export function AccountsPage() {
         </div>
       ) : accountsQuery.isError ? (
         <Card>
-          <CardContent className="p-4">
+          <CardContent>
             <ErrorState
               message={`读不到账户列表：${(accountsQuery.error as Error).message}`}
               onRetry={() => void accountsQuery.refetch()}
@@ -88,7 +88,7 @@ export function AccountsPage() {
         </Card>
       ) : items.length === 0 ? (
         <Card>
-          <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
+          <CardContent className="flex flex-col items-center gap-3 text-center">
             <Wallet className="size-6 text-muted-foreground" />
             <p className="text-sm text-muted-foreground">账户由管理员开通</p>
           </CardContent>
@@ -107,7 +107,7 @@ export function AccountsPage() {
                   account.archived && "opacity-70",
                 )}
               >
-                <CardContent className="flex items-center gap-3 p-3 sm:p-4">
+                <CardContent className="flex items-center gap-3">
                   <span className="rounded-md bg-muted p-2 text-muted-foreground">
                     <Wallet className="size-4" />
                   </span>

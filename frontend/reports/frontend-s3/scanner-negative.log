@@ -1,0 +1,7 @@
+src/__card_spacing_probe.tsx:2: Header layout and spacing belong to the three shared header forms.
+src/__card_spacing_probe.tsx:2: Shared content inset cannot be overridden (sm:px-2); use an inner -mx-4 wrapper for edge-to-edge tables.
+src/__card_spacing_probe.tsx:3: Use static content classes so spacing can be checked.
+src/__card_spacing_probe.tsx:3: Keep inline styles on an inner element.
+Card spacing: FAIL (4 violations)
+
+exit 1 (expected 1)

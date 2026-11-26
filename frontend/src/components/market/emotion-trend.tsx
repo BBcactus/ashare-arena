@@ -1,11 +1,6 @@
+import { CardTitle, Card, CardContent, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useBoardHistory } from "@/lib/queries"
-import { CardTitle } from "@/components/ui/card"
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { formatRatioPct } from "@/lib/format"
 import type { EmotionPoint } from "@/lib/types"
@@ -20,14 +15,14 @@ export function EmotionTrend() {
   if (isLoading) return <Skeleton className="h-40 w-full" />
   if (points.length === 0) {
     return (
-      <DashboardCard size="sm">
-        <DashboardCardHeader>
+      <Card size="sm">
+        <CardHeader>
           <CardTitle className="text-sm">情绪趋势</CardTitle>
-        </DashboardCardHeader>
-        <DashboardCardBody className="text-xs text-muted-foreground">
+        </CardHeader>
+        <CardContent scroll className="text-xs text-muted-foreground">
           <EmptyState message="暂无情绪历史" />
-        </DashboardCardBody>
-      </DashboardCard>
+        </CardContent>
+      </Card>
     )
   }
 
@@ -57,8 +52,8 @@ export function EmotionTrend() {
   const first = points[0]
 
   return (
-    <DashboardCard size="sm">
-      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+    <Card size="sm">
+      <CardHeaderRow>
         <CardTitle className="text-sm">情绪趋势</CardTitle>
         <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
           {series.map((item) => (
@@ -68,8 +63,8 @@ export function EmotionTrend() {
             </span>
           ))}
         </div>
-      </DashboardCardHeader>
-      <DashboardCardBody className="space-y-2">
+      </CardHeaderRow>
+      <CardContent scroll className="space-y-2">
         <svg viewBox={`0 0 ${width} ${height}`} className="h-24 w-full" preserveAspectRatio="none">
           <line x1="0" y1={height - 4} x2={width} y2={height - 4} stroke="#e5e5ea" strokeWidth="1" />
           {series.map((item) => (
@@ -84,7 +79,7 @@ export function EmotionTrend() {
             {last.zb_rate == null ? "-" : formatRatioPct(last.zb_rate)}
           </span>
         </div>
-      </DashboardCardBody>
-    </DashboardCard>
+      </CardContent>
+    </Card>
   )
 }

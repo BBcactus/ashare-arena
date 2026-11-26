@@ -5,12 +5,7 @@ import { ArrowLeft, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Pagination } from "@/components/ui/pagination";
 import { Separator } from "@/components/ui/separator";
@@ -331,7 +326,7 @@ export function NewsPage() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+        <CardHeaderRow>
           <div className="space-y-1">
             <CardTitle className="flex items-center gap-2">
               资讯
@@ -349,7 +344,7 @@ export function NewsPage() {
               <ArrowLeft /> 返回行情
             </Link>
           </Button>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="space-y-3">
           <div className="relative max-w-sm">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -563,7 +558,7 @@ export function NewsPage() {
 
         <div className="order-1 h-fit space-y-4 lg:order-2 lg:sticky lg:top-[72px] lg:self-start">
           <Card>
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+            <CardHeaderRow>
               <CardTitle className="text-sm">题材榜</CardTitle>
               {topic ? (
                 <Button
@@ -575,7 +570,7 @@ export function NewsPage() {
                   清除
                 </Button>
               ) : null}
-            </CardHeader>
+            </CardHeaderRow>
             <CardContent>
               {topics.length === 0 ? (
                 <EmptyState message="还没有记录" />
@@ -609,7 +604,7 @@ export function NewsPage() {
           </Card>
 
           <Card>
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+            <CardHeaderRow>
               <CardTitle className="text-sm">按天</CardTitle>
               {date ? (
                 <Button
@@ -621,7 +616,7 @@ export function NewsPage() {
                   取消
                 </Button>
               ) : null}
-            </CardHeader>
+            </CardHeaderRow>
             <CardContent>
               {byDay.length === 0 ? (
                 <EmptyState message="还没有记录" />

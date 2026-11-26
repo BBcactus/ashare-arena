@@ -60,7 +60,7 @@ function ForcePasswordChange({ principal }: { principal: AdminPrincipal }) {
   return (
     <div className="flex min-h-screen items-center justify-center bg-muted/30 p-4">
       <Card className="w-full max-w-md">
-        <CardHeader>
+        <CardHeader variant="description">
           <CardTitle>首次登录需修改密码</CardTitle>
           <CardDescription>
             {principal.admin.display_name || principal.admin.username} · 改密后会话全部失效
@@ -154,7 +154,7 @@ export function RequireAdmin() {
     return (
       <div className="flex min-h-screen items-center justify-center p-4">
         <Card className="w-full max-w-md">
-          <CardHeader>
+          <CardHeader variant="description">
             <CardTitle>后台连接失败</CardTitle>
             <CardDescription>无法确认登录状态，请检查后端服务。</CardDescription>
           </CardHeader>

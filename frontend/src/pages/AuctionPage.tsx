@@ -5,13 +5,7 @@ import { ArrowLeft } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card"
+import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input"
 import { Pagination } from "@/components/ui/pagination"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -93,7 +87,7 @@ export function AuctionPage() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader className="flex flex-row items-start justify-between space-y-0">
+        <CardHeaderRow>
           <div className="space-y-1">
             <CardTitle className="flex items-center gap-2">
               集合竞价
@@ -110,14 +104,14 @@ export function AuctionPage() {
               <ArrowLeft /> 返回行情
             </Link>
           </Button>
-        </CardHeader>
+        </CardHeaderRow>
       </Card>
 
       {isLoading ? (
         <Skeleton className="h-40 w-full" />
       ) : (
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">竞价强弱</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
@@ -158,7 +152,7 @@ export function AuctionPage() {
       )}
 
       <Card>
-        <CardHeader className="gap-2 pb-2">
+        <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="text-sm">
               竞价明细{fact?.pagination ? ` · ${fact.pagination.total} 只` : ""}
@@ -212,7 +206,7 @@ export function AuctionPage() {
             </div>
           </div>
         </CardHeader>
-        <CardContent className="pt-0">
+        <CardContent>
           {isLoading ? (
             <Skeleton className="h-64 w-full" />
           ) : rows.length === 0 ? (

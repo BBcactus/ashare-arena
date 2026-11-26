@@ -88,7 +88,7 @@ function FeedSection<T>({
 }) {
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="flex items-center gap-1.5 text-sm">
           {icon}
           {title}
@@ -403,7 +403,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
   if (query.error) {
     return (
       <Card>
-        <CardContent className="p-4 text-sm text-destructive">
+        <CardContent className="text-sm text-destructive">
           {(query.error as Error).message}
         </CardContent>
       </Card>
@@ -469,7 +469,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
   return (
     <div className="space-y-2">
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="flex items-center gap-1.5 text-sm">
             <Brain className="size-4 text-muted-foreground" />
             记忆
@@ -518,7 +518,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
 
       {plans.length > 0 ? (
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">活着的计划</CardTitle>
           </CardHeader>
           <CardContent className="space-y-1.5">
@@ -552,7 +552,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
 
       {openAgenda.length > 0 ? (
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">惦记着的事</CardTitle>
           </CardHeader>
           <CardContent className="space-y-1.5">
@@ -596,7 +596,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
 
       {closedAgenda.length > 0 ? (
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <Button
               variant="ghost"
               size="sm"

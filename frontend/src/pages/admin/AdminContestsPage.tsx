@@ -5,12 +5,7 @@ import { Plus } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -595,7 +590,7 @@ export function AdminContestsPage() {
       ) : (
         <div className="grid gap-4 lg:grid-cols-[320px_1fr]">
           <Card className="overflow-hidden">
-            <CardContent className="p-0">
+            <CardContent><div className="-mx-4 -mb-4">
               {items.map((contest) => (
                 <button
                   key={contest.id}
@@ -621,13 +616,13 @@ export function AdminContestsPage() {
                   </span>
                 </button>
               ))}
-            </CardContent>
+            </div></CardContent>
           </Card>
 
           {selected ? (
             <div className="space-y-4">
               <Card>
-                <CardHeader className="flex-row items-start justify-between space-y-0">
+                <CardHeaderRow>
                   <div className="space-y-1">
                     <CardTitle className="text-base">{selected.name}</CardTitle>
                     <p className="text-xs text-muted-foreground tabular-nums">
@@ -666,7 +661,7 @@ export function AdminContestsPage() {
                       结算
                     </Button>
                   </div>
-                </CardHeader>
+                </CardHeaderRow>
                 <CardContent className="grid gap-2 text-sm sm:grid-cols-3">
                   <div>
                     <div className="text-xs text-muted-foreground">初始资金</div>

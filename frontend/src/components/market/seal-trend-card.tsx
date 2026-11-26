@@ -1,11 +1,6 @@
+import { CardTitle, Card, CardContent, CardHeaderRow } from "@/components/ui/card";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useSealSnapshot } from "@/lib/queries"
-import { CardTitle } from "@/components/ui/card"
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { formatAmount, formatRatioPct } from "@/lib/format"
 
@@ -22,12 +17,12 @@ export function SealTrendCard() {
   const max = Math.max(1, ...slots.map((slot) => slot.seal_amount))
 
   return (
-    <DashboardCard size="sm">
-      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+    <Card size="sm">
+      <CardHeaderRow>
         <CardTitle className="text-sm">封单走势</CardTitle>
         <span className="text-[11px] text-muted-foreground">{fact?.trade_date ?? "无数据"}</span>
-      </DashboardCardHeader>
-      <DashboardCardBody className="space-y-2">
+      </CardHeaderRow>
+      <CardContent scroll className="space-y-2">
         {slots.length === 0 && <EmptyState message="暂无封单快照" />}
         {slots.map((slot) => (
           <div key={slot.slot} className="flex items-center gap-2 text-[11px]">
@@ -53,7 +48,7 @@ export function SealTrendCard() {
             ))}
           </div>
         ) : null}
-      </DashboardCardBody>
-    </DashboardCard>
+      </CardContent>
+    </Card>
   )
 }

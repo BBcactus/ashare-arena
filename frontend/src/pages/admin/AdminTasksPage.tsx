@@ -4,7 +4,7 @@ import { Pause, Play, RefreshCw, RotateCcw } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -233,10 +233,10 @@ export function AdminTasksPage() {
 
       <TabsContent value="tasks">
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">调度任务</CardTitle>
           </CardHeader>
-          <CardContent className="p-0">
+          <CardContent><div className="-mx-4 -mb-4">
             {tasks.isLoading ? (
               <div className="p-4">
                 <Skeleton className="h-56 w-full" />
@@ -330,13 +330,13 @@ export function AdminTasksPage() {
                 </TableBody>
               </Table>
             )}
-          </CardContent>
+          </div></CardContent>
         </Card>
       </TabsContent>
 
       <TabsContent value="history">
         <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+          <CardHeaderRow>
             <CardTitle className="text-sm">执行历史</CardTitle>
             <div className="flex items-center gap-1.5">
               <Input
@@ -374,8 +374,8 @@ export function AdminTasksPage() {
                 </Button>
               ) : null}
             </div>
-          </CardHeader>
-          <CardContent className="p-0">
+          </CardHeaderRow>
+          <CardContent><div className="-mx-4 -mb-4">
             {history.isLoading ? (
               <div className="p-4">
                 <Skeleton className="h-56 w-full" />
@@ -471,7 +471,7 @@ export function AdminTasksPage() {
               }}
               pageSizeOptions={[20, 50, 100]}
             />
-          </CardContent>
+          </div></CardContent>
         </Card>
       </TabsContent>
 

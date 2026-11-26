@@ -4,13 +4,7 @@ import { useSearchParams } from "react-router-dom";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import {
   Table,
@@ -124,7 +118,7 @@ function CandidateDetail({ item }: { item: Candidate | null }) {
   if (!item) {
     return (
       <Card className="h-full">
-        <CardContent className="flex h-full items-center justify-center py-10 text-xs text-muted-foreground">
+        <CardContent className="flex h-full items-center justify-center text-xs text-muted-foreground">
           选一只候选看打分
         </CardContent>
       </Card>
@@ -134,7 +128,7 @@ function CandidateDetail({ item }: { item: Candidate | null }) {
   const dims = item.dims ?? {};
   return (
     <Card className="flex h-full min-h-0 flex-col">
-      <CardHeader className="space-y-2">
+      <CardHeader>
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <CardTitle className="flex items-baseline gap-2">
@@ -262,7 +256,7 @@ export function CandidatesPage() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+        <CardHeaderRow>
           <div className="min-w-0 space-y-1">
             <CardTitle>候选池</CardTitle>
             <CardDescription>
@@ -290,7 +284,7 @@ export function CandidatesPage() {
               </Button>
             ) : null}
           </div>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent>
           <div className="flex flex-wrap gap-1">
             {ROLE_FILTERS.map((role) => (
@@ -311,7 +305,7 @@ export function CandidatesPage() {
 
       <div className="grid min-h-[520px] gap-3 lg:grid-cols-[minmax(0,1fr)_380px]">
         <Card className="min-w-0">
-          <CardContent className="p-0">
+          <CardContent><div className="-mx-4 -mb-4">
             {candidates.isPending ? (
               <div className="p-4">
                 <TableSkeleton rows={8} />
@@ -380,7 +374,7 @@ export function CandidatesPage() {
                 </Table>
               </div>
             )}
-          </CardContent>
+          </div></CardContent>
         </Card>
 
         <CandidateDetail item={selected} />

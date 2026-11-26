@@ -28,7 +28,7 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
 import { Markdown } from "@/components/ui/markdown";
 import { Separator } from "@/components/ui/separator";
@@ -279,7 +279,7 @@ function SentPromptCard({
 }) {
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="default" className="font-normal">
             实际发送
@@ -576,7 +576,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
             {showAlternates
               ? alternates.map((prompt, index) => (
                   <Card key={prompt.id ?? `alt-${index}`} className="border-dashed">
-                    <CardContent className="space-y-2 pt-4">
+                    <CardContent className="space-y-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <Badge variant="outline" className="font-normal">
                           未发送
@@ -827,7 +827,7 @@ export function AdminContextSessionPage() {
       </div>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle className="font-mono text-sm break-all">
               {view.copyValue ?? view.sessionKey}
@@ -896,7 +896,7 @@ export function AdminContextSessionPage() {
       </Card>
 
       <Card>
-        <CardHeader className="flex-row items-center justify-between pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">轮次（最近一轮在前）</CardTitle>
           <div className="flex items-center gap-2">
             <Button
@@ -914,7 +914,7 @@ export function AdminContextSessionPage() {
               </Button>
             ) : null}
           </div>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent>
           {turns.length ? (
             <Table>
@@ -1020,7 +1020,7 @@ export function AdminContextSessionPage() {
       >
         {activeTurn && activeTurn.run_id != null ? (
           <Card>
-            <CardHeader className="pb-2">
+            <CardHeader>
               <div className="flex items-center justify-between gap-2">
                 <CardTitle className="text-sm">第 {activeIndex + 1} 轮详情</CardTitle>
                 <div className="flex items-center gap-1">

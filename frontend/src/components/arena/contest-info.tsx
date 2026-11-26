@@ -53,7 +53,7 @@ export function ContestInfo({ contest }: { contest: Contest }) {
   const params = contest.params ?? {};
   return (
     <Card>
-      <CardHeader className="pb-3">
+      <CardHeader>
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle className="text-base">{contest.name}</CardTitle>
           <Badge className={cn(STATUS_CLASS[contest.status])}>

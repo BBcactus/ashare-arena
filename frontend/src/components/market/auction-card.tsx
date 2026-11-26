@@ -1,16 +1,11 @@
+import { CardTitle, Card, CardContent, CardHeaderRow } from "@/components/ui/card";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { ArrowUpRight } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card";
 import { changeClass, formatAmount, formatPrice, formatRatioPct } from "@/lib/format";
 import { useAuctionBoard } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -27,8 +22,8 @@ export function AuctionCard() {
     navigate(code ? `/market/auction?q=${code}` : "/market/auction");
 
   return (
-    <DashboardCard size="auto">
-      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+    <Card size="auto">
+      <CardHeaderRow>
         <CardTitle className="text-sm">集合竞价</CardTitle>
         <div className="flex items-center gap-2">
           <span className="text-[11px] text-muted-foreground">
@@ -40,8 +35,8 @@ export function AuctionCard() {
             </Link>
           </Button>
         </div>
-      </DashboardCardHeader>
-      <DashboardCardBody scroll={false} className="space-y-1">
+      </CardHeaderRow>
+      <CardContent scroll={false} className="space-y-1">
         {isLoading && <Skeleton className="h-24 w-full" />}
         {!isLoading && rows.length === 0 && (
           <EmptyState message="暂无竞价数据" />
@@ -73,7 +68,7 @@ export function AuctionCard() {
             </span>
           </Button>
         ))}
-      </DashboardCardBody>
-    </DashboardCard>
+      </CardContent>
+    </Card>
   );
 }

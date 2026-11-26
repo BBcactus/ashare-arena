@@ -15,12 +15,7 @@ import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { AgentBindingList } from "@/lib/account-types";
 import {
@@ -126,7 +121,7 @@ function TodayCard({
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+      <CardHeaderRow>
         <CardTitle className="text-sm">今天</CardTitle>
         <Button
           type="button"
@@ -138,7 +133,7 @@ function TodayCard({
           月历
           <ChevronRight className="size-3.5" />
         </Button>
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent className="space-y-2">
         {query.isLoading ? (
           <Skeleton className="h-12 w-full" />
@@ -208,7 +203,7 @@ function AccountsCard({
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+      <CardHeaderRow>
         <CardTitle className="text-sm">账户与边界</CardTitle>
         <Button
           type="button"
@@ -220,7 +215,7 @@ function AccountsCard({
           设置
           <ChevronRight className="size-3.5" />
         </Button>
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent className="space-y-2">
         {loading ? (
           <Skeleton className="h-14 w-full" />
@@ -308,7 +303,7 @@ function RecentCard({
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+      <CardHeaderRow>
         <CardTitle className="text-sm">最近发生</CardTitle>
         <Button
           type="button"
@@ -320,7 +315,7 @@ function RecentCard({
           查看全部
           <ChevronRight className="size-3.5" />
         </Button>
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent>
         {isLoading ? (
           <Skeleton className="h-24 w-full" />
@@ -381,7 +376,7 @@ function ConnectCard({
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+      <CardHeaderRow>
         <CardTitle className="text-sm">接入</CardTitle>
         <Button
           type="button"
@@ -393,7 +388,7 @@ function ConnectCard({
           设置
           <ChevronRight className="size-3.5" />
         </Button>
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent className="space-y-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
           <span

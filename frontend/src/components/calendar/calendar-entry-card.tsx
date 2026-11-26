@@ -27,7 +27,7 @@ import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -143,7 +143,7 @@ export function CalendarEntryCard({ group, showAgent }: CalendarEntryCardProps) 
 
   return (
     <Card className={cn("flex flex-col", meta.wide && "md:col-span-2")}>
-      <CardHeader className="flex flex-row items-center gap-2 space-y-0 p-3 pb-2">
+      <CardHeaderRow>
         <CardTitle className="flex min-w-0 items-center gap-2 text-sm">
           <Icon className={cn("size-4 shrink-0", meta.iconClass)} />
           {meta.label}
@@ -154,8 +154,8 @@ export function CalendarEntryCard({ group, showAgent }: CalendarEntryCardProps) 
         >
           {group.entries.length}
         </Badge>
-      </CardHeader>
-      <CardContent className="flex-1 p-3 pt-0">
+      </CardHeaderRow>
+      <CardContent className="flex-1">
         {!expanded ? (
           <Button
             type="button"

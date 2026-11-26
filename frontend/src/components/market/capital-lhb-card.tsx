@@ -1,12 +1,7 @@
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Link, useNavigate } from "react-router-dom";
 
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card";
-import { CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatAmount, formatAmountShort, formatRatioPct } from "@/lib/format";
 import { useBoardHistory, useLhbDetail } from "@/lib/queries";
@@ -45,14 +40,14 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
   ];
 
   return (
-    <DashboardCard size="auto">
-      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+    <Card size="auto">
+      <CardHeaderRow>
         <CardTitle className="text-sm">资金面 · 龙虎榜</CardTitle>
         <span className="text-[11px] text-muted-foreground">
           {margin?.trade_date ?? lhbFact?.trade_date?.slice(5) ?? "无数据"}
         </span>
-      </DashboardCardHeader>
-      <DashboardCardBody scroll={false} className="space-y-2">
+      </CardHeaderRow>
+      <CardContent scroll={false} className="space-y-2">
         {history.isLoading ? (
           <Skeleton className="h-14 w-full" />
         ) : (
@@ -131,7 +126,7 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
             席位 · 活跃席位 · 资金画像 →
           </button>
         ) : null}
-      </DashboardCardBody>
-    </DashboardCard>
+      </CardContent>
+    </Card>
   );
 }

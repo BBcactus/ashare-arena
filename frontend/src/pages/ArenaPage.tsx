@@ -9,13 +9,7 @@ import { LeaderboardTable } from "@/components/arena/leaderboard-table";
 import { ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -251,7 +245,7 @@ export function ArenaPage() {
           />
 
           <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
+            <CardHeaderRow>
               <div>
                 <CardTitle className="text-base">排行榜</CardTitle>
                 <CardDescription>
@@ -261,7 +255,7 @@ export function ArenaPage() {
                 </CardDescription>
               </div>
               {action}
-            </CardHeader>
+            </CardHeaderRow>
             <CardContent className="space-y-2">
               {actionError ? (
                 <p className="text-sm text-destructive">

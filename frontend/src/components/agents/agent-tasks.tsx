@@ -116,7 +116,7 @@ export function AgentTasks({ agentId }: { agentId: number }) {
   return (
     <div className="grid gap-3 lg:grid-cols-2">
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="flex items-center gap-1.5 text-sm">
             <ArrowDownLeft className="size-4" />
             收到
@@ -135,7 +135,7 @@ export function AgentTasks({ agentId }: { agentId: number }) {
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="flex items-center gap-1.5 text-sm">
             <ArrowUpRight className="size-4" />
             发起

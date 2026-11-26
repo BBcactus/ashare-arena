@@ -81,7 +81,7 @@ function AgentRow({
   return (
     <Link to={`/me/agents/${agent.agent_id}`} className="group block">
       <Card className="transition-colors hover:bg-accent/40">
-        <CardContent className="flex items-center gap-3 p-3 sm:p-4">
+        <CardContent className="flex items-center gap-3">
           <span className="rounded-md bg-muted p-2 text-muted-foreground">
             <Bot className="size-4" />
           </span>

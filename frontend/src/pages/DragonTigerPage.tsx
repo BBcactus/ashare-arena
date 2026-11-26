@@ -5,13 +5,7 @@ import { ArrowLeft } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -344,7 +338,7 @@ export function DragonTigerPage() {
   return (
     <div className="space-y-4">
       <Card className="flex min-h-[calc(100vh-120px)] flex-col">
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+        <CardHeaderRow>
           <div>
             <CardTitle>龙虎榜</CardTitle>
             <CardDescription>
@@ -356,7 +350,7 @@ export function DragonTigerPage() {
               <ArrowLeft /> 返回行情
             </Link>
           </Button>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="flex min-h-0 flex-1 flex-col gap-3">
           <DatesBar dates={dates.data?.fact?.dates ?? []} active={activeDate} onPick={setDate} />
 

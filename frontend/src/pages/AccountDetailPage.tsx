@@ -108,7 +108,7 @@ export function AccountDetailPage() {
   if (!account) {
     return (
       <Card>
-        <CardContent className="p-4 text-sm text-muted-foreground">
+        <CardContent className="text-sm text-muted-foreground">
           找不到这个账户。
           <Link to="/me/accounts" className="ml-1 underline">
             回列表
@@ -164,7 +164,7 @@ export function AccountDetailPage() {
         </div>
       </div>
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">账户概览</CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -211,7 +211,7 @@ export function AccountDetailPage() {
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">绑定的 agent</CardTitle>
         </CardHeader>
         <CardContent>
@@ -256,7 +256,7 @@ export function AccountDetailPage() {
       {account.archived ? null : <OrderPanel preset={preset} scope={scope} />}
 
       <Card>
-        <CardContent className="p-3 sm:p-4">
+        <CardContent>
           {scope === null ? (
             <EmptyState message="账户还没绑定 agent" action={<Button variant="outline" size="sm" asChild><Link to="/me/agents">绑定 agent</Link></Button>} />
           ) : (

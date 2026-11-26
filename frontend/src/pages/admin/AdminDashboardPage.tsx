@@ -5,7 +5,7 @@ import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   fetchHealth,
@@ -38,10 +38,10 @@ function Metric({
   return (
     <Link to={href} className="block min-w-0">
       <Card className="h-full transition-colors hover:bg-accent/40">
-        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm font-medium text-muted-foreground">{title}</CardTitle>
           <Icon className={`size-4 ${alert ? "text-destructive" : "text-muted-foreground"}`} />
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent>
           <div className={`text-2xl font-semibold tabular-nums ${alert ? "text-destructive" : ""}`}>{value}</div>
           <p className="mt-1 truncate text-xs text-muted-foreground">{detail}</p>
@@ -99,10 +99,10 @@ export function AdminDashboardPage() {
 
       <div className="grid gap-4 xl:grid-cols-2">
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+          <CardHeaderRow>
             <CardTitle className="text-base">需要关注的任务</CardTitle>
             <Button asChild size="sm" variant="outline"><Link to="/admin/tasks">全部任务</Link></Button>
-          </CardHeader>
+          </CardHeaderRow>
           <CardContent className="space-y-2">
             {tasks.isLoading ? <LoadingRows /> : tasks.isError ? <p className="text-sm text-destructive">任务状态暂不可用</p> : failingTasks.length ? failingTasks.slice(0, 6).map((task) => (
               <Link key={task.name} to="/admin/tasks" className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 hover:bg-accent/40">
@@ -114,10 +114,10 @@ export function AdminDashboardPage() {
         </Card>
 
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+          <CardHeaderRow>
             <CardTitle className="text-base">Agent 队列积压</CardTitle>
             <Button asChild size="sm" variant="outline"><Link to="/admin/agents">Agent 管理</Link></Button>
-          </CardHeader>
+          </CardHeaderRow>
           <CardContent className="space-y-2">
             {agents.isLoading ? <LoadingRows /> : agents.isError ? <p className="text-sm text-destructive">Agent 状态暂不可用</p> : queueAgents.length ? queueAgents.map((agent) => (
               <Link key={agent.id} to="/admin/agents" className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 hover:bg-accent/40">
@@ -133,10 +133,10 @@ export function AdminDashboardPage() {
         </Card>
 
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+          <CardHeaderRow>
             <CardTitle className="text-base">最近事件</CardTitle>
             <Button asChild size="sm" variant="outline"><Link to="/admin/events">事件管理</Link></Button>
-          </CardHeader>
+          </CardHeaderRow>
           <CardContent className="space-y-1">
             {events.isLoading ? <LoadingRows /> : events.isError ? <p className="text-sm text-destructive">事件流暂不可用</p> : (events.data?.items ?? []).map((event) => (
               <div key={event.id} className="flex min-w-0 items-center gap-2 border-b py-2 last:border-0">
@@ -151,10 +151,10 @@ export function AdminDashboardPage() {
         </Card>
 
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+          <CardHeaderRow>
             <CardTitle className="text-base">今日消耗较高</CardTitle>
             <Button asChild size="sm" variant="outline"><Link to="/admin/agents">查看 Agent</Link></Button>
-          </CardHeader>
+          </CardHeaderRow>
           <CardContent className="space-y-1">
             {costs.isLoading ? <LoadingRows /> : costs.isError ? <p className="text-sm text-destructive">成本数据暂不可用</p> : (costs.data?.items ?? []).filter((item) => item.total_tokens > 0).slice(0, 6).map((item) => (
               <div key={item.agent_id} className="flex items-center gap-3 border-b py-2 last:border-0">

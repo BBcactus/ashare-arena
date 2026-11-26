@@ -210,7 +210,7 @@ export function AdminAuditPage() {
       ) : null}
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             审计流水
             {audit.data ? (
@@ -220,7 +220,7 @@ export function AdminAuditPage() {
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {audit.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
@@ -343,7 +343,7 @@ export function AdminAuditPage() {
               />
             </div>
           ) : null}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <AdminAuditTraceSheet

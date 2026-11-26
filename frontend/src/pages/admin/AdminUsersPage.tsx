@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -147,7 +147,7 @@ export function AdminUsersPage() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader className="flex-row items-center justify-between space-y-0">
+        <CardHeaderRow>
           <CardTitle>用户</CardTitle>
           <div className="flex items-center gap-2">
             <Input
@@ -160,7 +160,7 @@ export function AdminUsersPage() {
               新建用户
             </Button>
           </div>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent>
           {users.isPending ? (
             <div className="space-y-2">

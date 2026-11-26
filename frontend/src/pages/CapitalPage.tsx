@@ -201,7 +201,7 @@ export function CapitalPage() {
       </div>
 
       <Card>
-        <CardContent className="grid grid-cols-2 gap-4 p-4 sm:grid-cols-4">
+        <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-4">
           <PoolStat
             label="总本金"
             value={`¥${formatAmount(pool?.total_capital ?? 0)}`}
@@ -222,7 +222,7 @@ export function CapitalPage() {
       </Card>
 
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <div className="flex items-center justify-between">
             <CardTitle className="text-base">账户</CardTitle>
             <Link
@@ -233,7 +233,7 @@ export function CapitalPage() {
             </Link>
           </div>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {accountsQuery.isError ? (
             <ErrorState
               message={`读不到账户：${(accountsQuery.error as Error).message}`}
@@ -321,14 +321,14 @@ export function CapitalPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <CardTitle className="text-base">资金流水</CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {transfersQuery.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-24 w-full" />
@@ -378,7 +378,7 @@ export function CapitalPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Dialog
