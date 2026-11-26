@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AttachmentList } from "@/components/chat/attachments";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
-import { Markdown } from "@/components/ui/markdown";
+import { AgentMessageContent } from "@/components/chat/agent-message-content";
 import { canRecallMessage } from "@/lib/chat-recall";
 import { formatMessageTime } from "@/lib/conversation-types";
 import { formatBeijingTime } from "@/lib/time";
@@ -347,9 +347,7 @@ function MessageRow({
                 <MentionText text={message.content} names={names} />
               </CollapsibleContent>
             ) : (
-              <CollapsibleContent fadeClassName="from-muted/70">
-                <Markdown className="markdown">{message.content}</Markdown>
-              </CollapsibleContent>
+              <AgentMessageContent content={message.content} fadeClassName="from-muted/70" />
             )}
           </div>
         ) : null}

@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AttachmentList } from "@/components/chat/attachments";
+import { AgentMessageContent } from "@/components/chat/agent-message-content";
 import { useChatDisplay } from "@/components/chat/chat-display";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import {
@@ -192,7 +193,7 @@ export function MessageBubble({
         ) : showText ? (
           <div
             className={cn(
-              "rounded-lg border px-3 py-2",
+              "min-w-0 max-w-full rounded-lg border px-3 py-2",
               isUser
                 ? "bg-primary text-primary-foreground [&_.markdown]:text-primary-foreground"
                 : "bg-card",
@@ -209,9 +210,7 @@ export function MessageBubble({
                 {content}
               </CollapsibleContent>
             ) : (
-              <CollapsibleContent fadeClassName="from-card">
-                <Markdown className="markdown">{content}</Markdown>
-              </CollapsibleContent>
+              <AgentMessageContent content={content} />
             )}
           </div>
         ) : null}
@@ -365,7 +364,7 @@ export function StreamingBubble({ stream }: StreamingBubbleProps) {
           >
             {hasText ? (
               <>
-                <Markdown className="markdown">{stream.text}</Markdown>
+                <AgentMessageContent content={stream.text} collapse={false} />
                 {stream.status === "streaming" ? (
                   <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-emerald-500 align-middle" />
                 ) : null}
