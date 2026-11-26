@@ -93,6 +93,7 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ok as _tool_ok
+from app.shared.kernel.schemas import AwareDateTime
 
 _SSE_NL = chr(10)
 
@@ -119,7 +120,9 @@ class DeskBody(BaseModel):
 class AgendaBody(BaseModel):
     kind: AgendaKind = AgendaKind.PLAN
     question: str = Field(..., min_length=1, max_length=500)
-    due_at: datetime
+    #: naive 按上海墙上时间补时区（`AwareDateTime`）：agent 常忘带 `+08:00`，
+    #: 原样透传会让 `due_at <= now` 抛 TypeError 变成 500。
+    due_at: AwareDateTime
     priority: int = Field(2, ge=0, le=2)
 
 
@@ -168,7 +171,8 @@ class PlanPatch(BaseModel):
 
 
 class ScheduleWakeBody(BaseModel):
-    due_at: datetime
+    #: 同 `AgendaBody.due_at`：naive 按上海墙上时间补时区。
+    due_at: AwareDateTime
     reason: str = Field(..., min_length=1, max_length=500)
     kind: AgendaKind = AgendaKind.PLAN
     priority: int = Field(2, ge=0, le=2)

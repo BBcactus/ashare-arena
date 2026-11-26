@@ -1280,8 +1280,8 @@ async def desk_set(
 
 
 @server.tool(
-    description="排一件惦记的事，到点用 agent.agenda_due 唤醒。due_at 必须是未来 ISO；"
-    "question 写到点要回答什么；kind=plan|risk|review|research|opportunity，"
+    description="排一件惦记的事，到点用 agent.agenda_due 唤醒。due_at 必须是未来 ISO（省略时区按"
+    "+08:00 北京时间解释）；question 写到点要回答什么；kind=plan|risk|review|research|opportunity，"
     "priority 0 低 / 1 中 / 2 高。与 wake_schedule 分工：这里惦记事，那里只管时间。"
     "返回 agenda_id/due_at；due_at 已过或超过最远 30 天会 422，改成未来 30 天内的时间。"
 )
@@ -1519,7 +1519,7 @@ async def candidate_get(
 
 @server.tool(
     description="排一次未来唤醒：到点向你投 agent.agenda_due。"
-    "参数：due_at ISO 且必须是未来；reason 写清到点干什么；kind=plan|risk|review。"
+    "参数：due_at ISO 且必须是未来（省略时区按 +08:00 北京时间解释）；reason 写清到点干什么；kind=plan|risk|review。"
     "event_type 可选，填 schedule.close / schedule.reflect / schedule.research 等已注册的"
     "schedule.* 事件：到点发的是这条事件，只投给你（盘后要不要跑由你自己声明，系统不替所有"
     "agent 排固定盘后任务）。"
@@ -1574,7 +1574,10 @@ async def wake_done(
     session_id: Annotated[str, Field(description="本轮 session_id")],
     outcome: Annotated[str, Field(description="acted|noop|blocked")],
     summary: Annotated[str, Field(description="给下一轮自己的上下文")] = "",
-    next_at: Annotated[str | None, Field(description="下次唤醒时间 ISO，可省略")] = None,
+    next_at: Annotated[
+        str | None,
+        Field(description="下次唤醒时间 ISO，可省略；省略时区按 +08:00 解释"),
+    ] = None,
 ) -> dict[str, Any]:
     body = {
         "session_id": session_id,

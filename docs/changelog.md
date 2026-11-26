@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：`wake_schedule` / `agenda_add` 的无时区 `due_at` 不再 500（2026-11-26）
+
+- 背景：MCP `wake_schedule(due_at="2026-11-26T21:07:00")`（ISO 但不带时区）实测 500：`TypeError: can't compare offset-naive and offset-aware datetimes`，抛在 `backend/app/agent/application/workspace.py` 的 `if due_at <= now:`。工具描述只要求「ISO 且必须是未来」，agent 很容易漏 `+08:00`；同一个坑对 `agenda_add` 同样成立。
+- **入口规范化（逐个字段）**：`AgendaBody.due_at`（`POST /api/v1/agenda`）、`ScheduleWakeBody.due_at`（`POST /api/v1/wake/schedule`）、`WakeDoneBody.next_at`（`POST /api/v1/agent/wake/done`）改用新类型 `AwareDateTime`（`backend/app/shared/kernel/schemas.py`，`AfterValidator(to_cn)`）。MCP 的 `agenda_add` / `wake_schedule` / `wake_done` 都只是把字符串转给这三个 REST 接口，所以一处规范化同时覆盖 REST 与 MCP。
+- **naive 按哪个时区**：Asia/Shanghai（`+08:00`）。依据是 `to_cn` 的既有唯一约定（`backend/app/shared/kernel/time.py`：naive 视为「上海墙上时间」），与 `watch_create.expires_at`（`_expires_at`）同口径；aware 输入只做同瞬转换（`astimezone`），时刻不变。所以 `2026-12-01T09:30:00` 与 `2026-12-01T09:30:00+08:00` 落库是同一个 `timestamptz`。
+- **用例兜底**：`AddAgenda.execute` 在比较前 `now = to_cn(now or now_utc())` / `due_at = to_cn(due_at)`——即使调度器/测试绕过 HTTP 直接调用例，也不会再抛 TypeError；过去时间照旧是领域异常 `InvalidArgument`（HTTP 422，不再是 500）。`AddOwnerAgenda` 的 `owner_due_at` **保持严格**（owner 页面必须带时区），本次不放宽。
+- 文档：`docs/standards/time.md` §3.1 补「入口用 `AwareDateTime`」；`docs/mcp-tools.md` 参数边界写明「省略时区按北京时间解释、过去仍是 422 不是 500」；MCP 三个工具的描述同步。
+- 验证（本 worktree 原文，基线 `origin/develop` 1e29add）：`pytest -q tests/test_wake_due_at_tz.py` → **8 passed**；`pytest -q tests/test_schedule_events.py tests/test_owner_agenda.py tests/test_owner_agenda_db.py tests/test_wake_due_at_tz.py` → **34 passed**；全量 `pytest -q` → **3254 passed, 1 skipped**（skip 是既有的 Windows ACL 用例）；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)。
+- 新增用例（`backend/tests/test_wake_due_at_tz.py`）：naive/aware 三种 body 等价（`WakeDoneBody.next_at=None` 仍为 None）；`AddAgenda` 直接收 naive 未来成功且落库为上海时间；naive/aware 过去都是 `InvalidArgument`；REST 层 naive 过去 422（断言无 TypeError）、naive 未来 200 且读回的 `due_at` 与传入时刻相等（用例自清 `agenda_item`，假身份 agent id 取大值避开真实 agent）。
+- 未做 / 存疑：其它带时间入参的接口（`note_add.as_of`、`plan_create/plan_update.expiry`、`event_publish.as_of`）目前不参与 `now` 比较或已由各自用例兜底，本次未改；`watch_create.expires_at` 早已按上海口径解析，未动。历史库里若已有 naive 写入的 `agenda_item`（本次之前理论上进不来，除非绕过 HTTP），未做数据清理。
+
 ### ✅ 已落地：上下文保留期清理（默认 30 天 + dry-run，item 243 S5，2026-11-26）
 
 - 背景：设计稿 `docs/design/agent-context-management.md` §5.4 只写了保留期，**代码里没有任何清理任务**——`run_prompt` 每轮最多 2 份正文、`agent_conversation_events` 的 `tool_result` 可能几十 KB，会话页越全库越大。本片补上调度，并严守 §9 的边界：**只清大字段、不删数据行**；`chat_message`（owner 对话）不动；不改 `user_purge.py`。
