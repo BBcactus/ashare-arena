@@ -15,7 +15,14 @@ import type {
   AdminRepairMode,
   AdminTaskKind,
 } from "./admin-api";
-import type { ActivityCategory } from "./agent-types";
+import type { ActivityCategory, OutputKind, OutputVisibility } from "./agent-types";
+
+export const OUTPUT_KIND_LABEL: Record<OutputKind, string> = {
+  diary: "日记", plan_review: "计划复盘", daily_review: "日复盘", research: "深度研究", note: "笔记",
+};
+export const OUTPUT_VISIBILITY_LABEL: Record<OutputVisibility, string> = {
+  private: "私密 · agent + owner 可见", owner: "owner 已确认", room: "房间内共享",
+};
 import type { ContestStatus } from "./competition-types";
 import type { StrategySource, StrategyStatus } from "./strategy-types";
 

@@ -8,6 +8,59 @@
 import type { RoomAttachment, UploadedAttachment } from "@/lib/room-types";
 import type { Quote, ToolResult } from "@/lib/types";
 
+export type OutputKind = "diary" | "plan_review" | "daily_review" | "research" | "note";
+export type OutputVisibility = "private" | "owner" | "room";
+
+export interface AgentOutput {
+  id: number;
+  agent_id: number;
+  slug: string;
+  kind: OutputKind;
+  title: string;
+  as_of: string;
+  visibility: OutputVisibility;
+  room_id: number | null;
+  excerpt: string;
+  source_path: string | null;
+  version: number;
+  size_bytes: number;
+  content_sha256: string;
+  trace_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentOutputDetail extends AgentOutput {
+  content_md: string;
+}
+
+export interface AgentOutputsFact {
+  items: AgentOutput[];
+  count: number;
+  limit: number;
+}
+
+/** REST OutputWriteBody uses content/path; read results use content_md/source_path. */
+export interface OutputWriteBody {
+  kind: OutputKind;
+  title: string;
+  slug: string;
+  content: string;
+  path?: string | null;
+  visibility?: OutputVisibility | null;
+  room_id?: number | null;
+  confirm_share?: boolean;
+  as_of?: string;
+}
+
+export interface OutputWriteFact {
+  id: number;
+  slug: string;
+  created: boolean;
+  changed: boolean;
+  visibility: OutputVisibility;
+}
+
 export type MessageRole = "user" | "agent" | "system";
 export type WatchSource = "agent" | "user";
 

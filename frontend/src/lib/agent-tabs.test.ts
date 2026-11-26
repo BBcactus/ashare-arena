@@ -17,10 +17,10 @@ import {
   resolveDynamicView,
 } from "./agent-tabs.ts";
 
-test("内容 tab = 概览 / 动态 / 记忆 / 任务", () => {
+test("内容 tab = 概览 / 动态 / 记忆 / 任务 / 产出", () => {
   assert.deepEqual(
     AGENT_TABS.map((tab) => tab.value),
-    ["overview", "dynamic", "memory", "tasks"]
+    ["overview", "dynamic", "memory", "tasks", "outputs"]
   );
 });
 
@@ -28,6 +28,7 @@ test("新 tab 原样返回，缺省/未知回概览", () => {
   assert.equal(resolveAgentTab("dynamic"), "dynamic");
   assert.equal(resolveAgentTab("memory"), "memory");
   assert.equal(resolveAgentTab("tasks"), "tasks");
+  assert.equal(resolveAgentTab("outputs"), "outputs");
   assert.equal(resolveAgentTab(null), "overview");
   assert.equal(resolveAgentTab("nope"), "overview");
 });

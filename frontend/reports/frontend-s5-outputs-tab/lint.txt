@@ -1,0 +1,10 @@
+
+> ashare-arena-web@0.1.0 lint
+> node scripts/lint-time-usage.mjs && node scripts/lint-ui-standards.mjs
+
+
+时间出口 lint：0 处违规 （口径 docs/standards/time.md §4.2；时间出口是 src/lib/time.ts，别处不许另算时区）
+
+UI 标准 lint：55 个图标按钮 / 0 处违规 （口径 docs/standards/ui-components.md §6.3 §7）
+
+EXIT_CODE=0

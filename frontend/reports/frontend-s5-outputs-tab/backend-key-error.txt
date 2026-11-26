@@ -1,0 +1,174 @@
+﻿{
+  "id": "1e340a7a-8a39-4bbd-a49b-041bf5704a9f",
+  "ok": true,
+  "result": {
+    "terminal": {
+      "handle": "term_d039c798-744f-4fc8-829b-e682aa53a0fc",
+      "status": "running",
+      "tail": [
+        "  File \"D:\\projects\\ashare-arena\\backend\\.venv\\Lib\\site-packages\\fastapi\\routing.py\", line 1945, in _handle_selected",
+        "    await original_route.handle(scope, receive, send)",
+        "  File \"D:\\projects\\ashare-arena\\backend\\.venv\\Lib\\site-packages\\fastapi\\routing.py\", line 1373, in handle",
+        "    await effective_context.app(scope, receive, send)",
+        "  File \"D:\\projects\\ashare-arena\\backend\\.venv\\Lib\\site-packages\\fastapi\\routing.py\", line 175, in app",
+        "    await wrap_app_handling_exceptions(app, request)(scope, receive, send)",
+        "  File \"D:\\projects\\ashare-arena\\backend\\.venv\\Lib\\site-packages\\starlette\\_exception_handler.py\", line 53, in wrapped_app",
+        "    raise exc",
+        "  File \"D:\\projects\\ashare-arena\\backend\\.venv\\Lib\\site-packages\\starlette\\_exception_handler.py\", line 42, in wrapped_app",
+        "    await app(scope, receive, sender)",
+        "  File \"D:\\projects\\ashare-arena\\backend\\.venv\\Lib\\site-packages\\fastapi\\routing.py\", line 161, in app",
+        "    response = await f(request)",
+        "               ^^^^^^^^^^^^^^^^",
+        "  File \"D:\\projects\\ashare-arena\\backend\\.venv\\Lib\\site-packages\\fastapi\\routing.py\", line 762, in app",
+        "    raw_response = await run_endpoint_function(",
+        "                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        "  File \"D:\\projects\\ashare-arena\\backend\\.venv\\Lib\\site-packages\\fastapi\\routing.py\", line 381, in run_endpoint_function",
+        "    return await dependant.call(**values)",
+        "           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+        "  File \"C:\\Users\\Administrator\\orca\\workspaces\\ashare-arena\\basslet\\backend\\app\\trading\\api\\binding_routes.py\", line 279, in m",
+        "y_agent_accounts",
+        "    container = _container(request)",
+        "                ^^^^^^^^^^^^^^^^^^^",
+        "  File \"C:\\Users\\Administrator\\orca\\workspaces\\ashare-arena\\basslet\\backend\\app\\trading\\api\\binding_routes.py\", line 58, in _c",
+        "ontainer",
+        "    return request.app.state.trading",
+        "           ^^^^^^^^^^^^^^^^^^^^^^^^^",
+        "  File \"D:\\projects\\ashare-arena\\backend\\.venv\\Lib\\site-packages\\starlette\\datastructures.py\", line 699, in __getattr__",
+        "    raise AttributeError(message.format(self.__class__.__name__, key))",
+        "AttributeError: 'State' object has no attribute 'trading'"
+      ],
+      "truncated": true,
+      "limited": true,
+      "oldestCursor": "18745",
+      "nextCursor": "20745",
+      "latestCursor": "20745",
+      "returnedLineCount": 30,
+      "tailRows": [
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": true,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": true,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        }
+      ],
+      "source": "screen"
+    }
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

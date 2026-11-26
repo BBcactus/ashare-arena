@@ -11,6 +11,7 @@ export const AGENT_TABS = [
   { value: "dynamic", label: "动态" },
   { value: "memory", label: "记忆" },
   { value: "tasks", label: "任务" },
+  { value: "outputs", label: "产出" },
 ] as const;
 
 export type AgentTab = (typeof AGENT_TABS)[number]["value"];
