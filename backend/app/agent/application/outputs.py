@@ -179,6 +179,8 @@ class WriteOutput:
             "visibility": output.visibility,
             "room_id": output.room_id,
             "size_bytes": output.size_bytes,
+            # 路由成功审计段读 fact["trace_id"]，缺键会 KeyError → 500。
+            "trace_id": trace_id,
             "content_sha256": output.content_sha256,
             "source_path": output.source_path,
             "as_of": to_beijing_iso(output.as_of),
