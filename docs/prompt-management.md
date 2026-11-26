@@ -170,13 +170,32 @@ CREATE INDEX ix_run_prompt_sha       ON run_prompt (content_sha256);
 |---|---|---|---|
 | 10 agent × 96 轮/天 | ≈ 5.8 MB | ≈ 175 MB | ≈ 530 MB |
 
-保留策略（一条调度任务，P1 落地）：
+保留策略（调度任务 `agent-context-cleanup`，item 243 S5 已落地，每日 04:10）：
 
 | 数据 | 保留 | 到期动作 |
 |---|---|---|
-| 正文 `content` + `sections[].start/end` 的有效性 | 90 天 | 置 `content=''`、`truncated=true`，保留 `content_chars/content_sha256/sections[].key/title/source` |
-| 行（元数据：谁、哪轮、哪变体、多少字、复用判定） | 180 天 | 物理删除 |
+| `run_prompt` 正文 `content` + `sections[].start/end` 的有效性 | **30 天**（`AGENT_CONTEXT_RETENTION_DAYS`） | 置 `content=''`、`truncated=true`；`sections` 只留 `key/title/source`；清理时间写 `session.purged_at`（不新加列） |
+| `agent_conversation_events` 的 `tool_result.payload.content` | **30 天**（同一保留期） | 按 UTF-8 字节截到 **8KB**（`AGENT_CONTEXT_TOOL_RESULT_MAX_BYTES`），payload 里写 `truncated=true` + `purged_at` + `purged_chars`；事件行与 `call_id/status/bytes` 等元数据原样 |
+| 行（元数据：谁、哪轮、哪变体、多少字、复用判定） | 不在本片范围 | **不删行**（行级删除另拍板，设计稿 §9 明确本次不做） |
 | 单条上限 | 65536 字符 | 超限截断，`truncated=true`，越界的段从 `sections` 里去掉并在详情页标注「被截断」 |
+
+**为什么是 30 天而不是 90 天**：owner 在 S5 拍板。页面从「按轮看 prompt」升级成「按 CLI 会话看上下文」
+之后，正文只是排查窗口（「上周那轮为什么这么干」），长期资产是元数据——token/verdict/复用判定/字数/sha
+全部永久保留，统计与回看不受清理影响。库存量按 30 天算只有上表 90 天列的三分之一。
+
+**释放语义（只清大字段，绝不删行）**：
+`run_prompt` 清 `content` 与 `sections` 的有效区间，保留 `content_chars/content_sha256/sections[].key/title/source/session` 里除 `purged_at` 外的全部字段；
+读侧 `_prompt_brief` 把 `session.purged_at` 提成顶层 `purged_at`，前端据此显示「正文已清理」而不是「正文为空」。
+`tool_result` 选**截断**而不是置空：`agent_conversation_events` 是 SSE 回放的唯一来源，置空后连
+「调了什么工具、返回了什么形状、报错头是什么」都看不到；前 8KB 足够保留常见行情/订单 JSON 与错误摘要，
+完整内容仍在本机 listener 日志里。`chat_message`（owner 对话）**不在清理范围**。
+
+**dry-run 默认开**：`AGENT_CONTEXT_CLEANUP_DRY_RUN=true`（默认），只统计命中行数、写日志与审计，
+不改任何数据。首次部署后先看审计里的 `tables.*.hit` 再关：`.env` 里写 `AGENT_CONTEXT_CLEANUP_DRY_RUN=false`。
+单批上限 `AGENT_CONTEXT_CLEANUP_BATCH_SIZE`（默认 500）：每批一次事务提交，游标按 id 前移；
+扫描谓词本身排除「已清干净」的行，所以重跑命中 0 行。每次运行落一条审计
+`system.agent_context.cleanup`（detail = 保留期/cutoff/dry_run/各表 scanned·hit·processed·batches·skipped_batches）。
+
 
 **不按 prompt 内容做「合规删除」**：它是审计对象，删正文只按时间，不按内容（否则审计可被选择性抹掉）。
 
@@ -463,7 +482,7 @@ prompt 里有：mandate 比例、desk 主线判断、最近 3 条笔记（含 ev
 | 看正文要不要留痕 | **要**：详情接口写 `audit_log`（`action=admin.prompt.read`、`subject_type=prompt`、`subject_id`、`actor_type=admin`） | 读敏感数据本身是可审计事件；append-only，不提供「查看谁看过我的 prompt」以外的写入口 |
 | 脱敏 | **不做内容级脱敏**（会毁掉审计价值），但落库前做**密钥擦洗**：命中 `ARENA_[A-Z_]*KEY`、`sk-[A-Za-z0-9]{16,}`、`X-ZT-Key:` 的行替换为 `***` | 审计对象要原样，事故对象（误贴的 apikey）要抹掉 |
 | 是否导出 | 本期不给导出按钮/接口 | 导出会把私有上下文搬出可控边界；需要时按「一次一授权」另立接口 |
-| 正文保留 | 90 天（§5.3） | 覆盖「上周那轮为什么这么干」的排查窗口，控制库容 |
+| 正文保留 | 30 天（§5.3） | 覆盖「上周那轮为什么这么干」的排查窗口，控制库容；元数据永久保留 |
 | 日志级别 | listener 侧失败日志只记 `run_id/session/variant/error`，**不打正文**；服务端访问日志同样不打 body | 日志一旦带正文，保留期就被日志系统接管了 |
 
 ## 12. 模板管理：分期与理由
@@ -523,7 +542,7 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
 | **P0-d 读侧 API + 权限** | `backend/app/identity/domain/permissions.py`；迁移（角色加权限码）；`backend/app/agent/api/admin_prompt_routes.py`（列表/详情/diff）；`backend/app/main.py` 注册；`docs/api-reference.md`、`docs/admin-console.md` §3.2 | 无权限 403；列表不返回正文；详情写 `admin.prompt.read` 审计；diff 段级对齐（含 full vs resume） | 1 人日 | P0-a |
 | **P0-e 前端只读页** | `frontend/src/pages/admin/AdminAgentsPage.tsx`（Prompt tab）；`frontend/src/lib/admin-api.ts`；`frontend/src/lib/labels.ts`（段来源中文名/变体）；`docs/admin-console.md` | `npm run typecheck` + `build`；手机宽度不破版；老 listener/无分段/正文截断三态都有明确表现 | 1.5 人日 | P0-d |
 | **P0 合计** | — | — | **≈5.5 人日** | — |
-| **P1 保留期 + 会话时间线** | 调度任务 `prompt_cleanup`（`docs/collection-schedule.md` 登记）；`prompt-sessions` 端点 + 前端时间线 | 90 天外正文清空、元数据留 180 天；时间线能对上 `/new` `/resume` 审计 | 2 人日 | P0 |
+| **P1 保留期 + 会话时间线** | 调度任务 `agent-context-cleanup`（`docs/collection-schedule.md` 登记，item 243 S5 已落地）；`prompt-sessions` 端点 + 前端时间线（S2/S4） | 30 天外正文清空/截断，元数据保留；dry-run 默认开；时间线能对上 `/new` `/resume` 审计 | 2 人日 | P0 |
 | **P1.5 fallback 回写 + owner 侧** | `daemon.py` transport 回调 → 二次上报 `fallback=true`；`/api/v1/my/agents/{id}/prompts`（`UserDep` + `GetMyAgent`） | 退回全量的轮次页面标「全量(退回)」；owner 只能看自己的 agent（越权 404） | 1.5 人日 | P0 |
 | **P2 模板注册表 + 影子渲染** | 新表 + `backend/app/agent/application/prompt_template.py`（渲染器）+ admin 预览端点/页面；`docs/prompt-management.md` 补 P2 细节 | 影子 diff 能跑通现有 9 段（含 `handoff`）不丢段；不改变任何实际发送 | 3 人日 | P0 |
 | **P3 下发 + 灰度** | claim 响应扩字段；listener 渲染 + 回落；白名单开关；上报 `template_version` | 渲染失败自动回落且无异常；灰度开关能一键回滚；历史快照带模板版本 | 4~6 人日 | P2 |
@@ -676,6 +695,37 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   `context_session_id` 两轮都是同一 id、inline 轮落 NULL）；`test_prompt_system_channel.py` 在复用轮
   与 load 失败回退轮各断言 `context_session_id` / `load_failed`；`test_prompt_report_contract.py`
   的字段契约集合加 `context_session_id`。
+
+## 15.4 实现注记（item 243 S5，2026-11-26）：保留期清理落地 + dry-run 默认开
+
+- **代码**：领域规则 `app/agent/domain/context_cleanup.py`（保留期口径、UTF-8 截断、
+  `PURGED_AT_KEY`）；用例 `app/agent/application/context_cleanup.py`（`PurgeAgentContext`，
+  分批 + 游标 + dry-run + 审计）；adapter `app/agent/infrastructure/context_cleanup_repository.py`
+  （`SqlContextCleanupRepository`）。调度注册在 `app/main.py` 的 `scheduler.add_daily_job("agent-context-cleanup", time(4, 10), ...)`。
+- **配置**（`backend/app/core/config.py`，环境变量同名大写）：`AGENT_CONTEXT_RETENTION_DAYS=30`、
+  `AGENT_CONTEXT_CLEANUP_DRY_RUN=true`、`AGENT_CONTEXT_CLEANUP_BATCH_SIZE=500`、
+  `AGENT_CONTEXT_TOOL_RESULT_MAX_BYTES=8192`。
+- **SQL 语义**：`run_prompt` 一条 `UPDATE ... SET content='', truncated=true, sections=<只留 key/title/source>,
+  session = session || {"purged_at": ...} WHERE ingested_at < cutoff AND content <> ''`；
+  tool_result 先按 `kind='tool_result' AND jsonb_typeof(payload->'content')='string' AND
+  octet_length(payload->>'content') > 8192 AND created_at < cutoff` 取 id，逐行取 payload 在 Python
+  按 UTF-8 字节截断后 executemany 写回（SQL 切不干净多字节字符）。两表都**不 DELETE**。
+- **不新加列**：清理时间写在现有 `session` JSONB 的 `purged_at` 键，读侧
+  `prompt_audit._prompt_brief` 提成顶层 `purged_at`。共享开发库没有（也不需要）迁移；
+  没有 `alembic` 变更。
+- **批次与幂等**：扫描谓词排除「正文已空 / 已截断」的行，keyset 按 id 前移；`batch_size` 同时是
+  单批扫描上限与单批 UPDATE 上限。重跑时两张表的 `hit` 都是 0。
+- **可观测**：每次运行一条 `logger.info` + 一条审计 `system.agent_context.cleanup`，detail 含
+  `retention_days/cutoff/dry_run/batch_size/tool_result_max_bytes` 与每张表的
+  `scanned/hit/processed/batches/skipped_batches`。dry-run 时 `processed=0`、`skipped_batches=batches`。
+- **真库现状（2026-11-26，只读统计，未执行清理）**：`run_prompt` 共 64 行、最老 2026-11-25，
+  30 天命中 `0`；`agent_conversation_events` 共 4722 行、最老 2026-11-20，30 天命中 `0`；
+  其中 `tool_result` 945 条、正文超 8KB 的 15 条（满 30 天后会被截断）。当前库龄不足 30 天，
+  所以 dry-run 的计数会全是 0——这是预期，不是任务没跑。
+- **验证**：`backend/tests/test_agent_context_cleanup.py`（dry-run 不写、分批游标、幂等、UTF-8 边界）
+  + `test_agent_context_cleanup_db.py`（真库：正文真空了、sections 去区间、元数据全留、tool_result
+  截到 8KB、未超期不动、重跑 0 行、批次上限生效）。真库用例用探针 agent `993711` + 固定 `now`
+  限定范围，不碰共享库里的真数据。
 
 ## 16. 参考
 

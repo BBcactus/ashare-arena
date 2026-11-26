@@ -8,6 +8,7 @@ from __future__ import annotations
 import difflib
 from typing import Any
 
+from app.agent.domain.context_cleanup import PURGED_AT_KEY
 from app.agent.infrastructure.models import RunPrompt
 from app.shared.events.infrastructure.models import RunRecord
 from app.shared.kernel.time import to_beijing_iso
@@ -17,6 +18,10 @@ MAX_DIFF_CHARS = 200_000
 
 
 def _prompt_brief(row: RunPrompt) -> dict[str, Any]:
+    # 清理时间存在 `session` JSONB 的保留键里（不新加列，见 domain/context_cleanup.py）。
+    # 读侧提成顶层 `purged_at`，`session` 仍是 listener 上报的原样快照，不混入运维标记。
+    session_info = dict(row.session_info or {})
+    purged_at = session_info.pop(PURGED_AT_KEY, None)
     return {
         "id": row.id,
         "agent_id": row.agent_id,
@@ -47,7 +52,9 @@ def _prompt_brief(row: RunPrompt) -> dict[str, Any]:
         "context_session_id": row.context_session_id,
         "reported_at": to_beijing_iso(row.reported_at),
         "ingested_at": to_beijing_iso(row.ingested_at),
-        "session": row.session_info or {},
+        #: 正文被保留期清理掉的时间（item 243 S5）；null = 还没清 / 不在保留期外
+        "purged_at": purged_at,
+        "session": session_info,
     }
 
 

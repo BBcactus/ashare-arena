@@ -149,6 +149,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "task.complete": "完成任务",
     # ---- 系统 ----
     "system.kill_switch": "人工拨动熔断开关",
+    "system.agent_context.cleanup": "清理 Agent 上下文大字段",
 }
 
 
