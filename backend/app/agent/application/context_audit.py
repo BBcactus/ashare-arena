@@ -1,7 +1,8 @@
 """读侧：按 CLI 会话看上下文（item 243 S2）。
 
 纯整形，不碰数据库：仓储已经把聚合/分页做好，这里只负责
-- 把 `context_session_id IS NULL` 归成「未分组（老 listener）」桶（不伪造 id）；
+- 把 `context_session_id IS NULL` 归成「未分组」桶（不伪造 id；老 listener、CLI 新会话
+  首轮、会话无关的运行都会落这里）；
 - 一轮里 `used=true` 的变体与 `used=false` 的 full 备选**分开**（不能混成一列）；
 - 大字段（prompt 正文 / tool_result / assistant 消息）默认给摘要，`include=content` 才给全文；
 - tool_call / tool_result 按 `call_id` 配对，支持分页。

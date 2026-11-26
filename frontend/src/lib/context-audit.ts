@@ -477,7 +477,7 @@ export function contextEmptyState(
     case "ungrouped-retired":
       return {
         title: "该分组已不再展示",
-        hint: "没有 CLI 会话 id 的历史轮次不再混成一个会话；记录仍在，回列表按时间范围查新会话。",
+        hint: "没有 CLI 会话 id 的轮次（老 listener、CLI 新开会话首轮）不再混成一个会话；记录仍在，回列表按时间范围查新会话。",
       };
     default:
       return {

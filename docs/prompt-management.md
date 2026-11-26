@@ -441,7 +441,7 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 口径（每条都是踩过的坑，别改）：
 
-- **分组键是 `run_prompt.context_session_id`，不是 `session->>'prefix'`**。历史行只有 8 位前缀，凑不出完整 id；拿前缀当 id 会把两个不同会话并成一个，比「不知道」更坏。`context_session_id IS NULL` 的行**默认不进列表**；排查历史时显式传 `include_ungrouped=true` 才归一为 `session_key="__ungrouped__"` 一行（`reported=false`），详情接口对该 key 返回 404。
+- **分组键是 `run_prompt.context_session_id`，不是 `session->>'prefix'`**。历史行只有 8 位前缀，凑不出完整 id；拿前缀当 id 会把两个不同会话并成一个，比「不知道」更坏。`context_session_id IS NULL` 的行**默认不进列表**（不只是历史：CLI 新开会话的首轮快照在 spawn 前上报，同样没会话号）；排查时显式传 `include_ungrouped=true` 才归一为 `session_key="__ungrouped__"` 一行（`reported=false`），详情接口对该 key 返回 404，单轮上下文按 run 查。
 - **「一轮」用 `run_id` 认，老数据没有 run 时退回 `session_id`（`wake:1234`）**。不能用 `'turn-run-'||run_id` 拼 batch 去 join：人工轮的 batch 是 `turn-<client_message_id>`（§5.4），拼出来永远 join 不上。
 - **`used` 是唯一事实**。一轮里 `full used=false` + `resume used=true` 是「续用轮」，实际发送的是 resume；`full_used` 只数 `used=true` 的 full，未发送的备选单列 `unused_full`，并在详情里放 `alternates`——混在一列会让「换了多少会话」变成「拼了多少次全量」。
 - **token 用 `session->>'total_tokens'`**（CLI 会话累计吞吐），不是 `run_record.token_used`（那是单轮消耗）。`total` 取最新值，`delta` = 末 − 首，`samples` 是取到值的行数——老 listener 没这个字段时是 `null`，不填 0。

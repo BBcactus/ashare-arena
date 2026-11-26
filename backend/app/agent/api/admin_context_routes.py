@@ -127,11 +127,12 @@ async def list_context_sessions(
         bool, Query(description="把 context_session_id IS NULL 的老数据也当一行返回（默认 false）")
     ] = False,
 ) -> dict[str, Any]:
-    """一个 CLI 会话一行。默认**不返回**「未分组」桶（`context_session_id IS NULL` 的历史数据）。
+    """一个 CLI 会话一行。默认**不返回**「未分组」桶（`context_session_id IS NULL`）。
 
-    老 listener 没上报 CLI 会话 id 的行全部混在一个桶里，混进列表既点不开也解释不清，
-    所以默认只在真实会话里分页；排查历史时显式传 `include_ungrouped=true` 才把它加回来，
-    `total` 也跟着包含它。
+    这个桶里的行没有会话号——老 listener、CLI 新开会话的首轮快照（先于 spawn 上报）、
+    会话无关的运行都会落进来，把不同 CLI 会话按时间混在一起。它既不是会话也点不开，
+    所以默认只在真实会话里分页；按 run 看单轮上下文仍走 `/admin/runs/{run_id}/context`，
+    排查「库里还剩哪些没会话号的行」时显式传 `include_ungrouped=true`，`total` 同口径。
 
     游标分页而不是 page/page_size：列表是 `GROUP BY context_session_id` 的聚合，
     offset 会随新数据写入而漂移，`last_at + session_key` 才是稳定游标。`total` 是
@@ -177,10 +178,11 @@ async def get_context_session(
 ) -> dict[str, Any]:
     """会话详情：聚合头 + 每轮摘要（最近一轮在前）。
 
-    「未分组」桶（`__ungrouped__`）已从列表下线：它把不同 CLI 会话的历史轮次混在一起，
-    既不是会话也没有可追的 id。深链访问给 404 并说明原因——返回一堆历史轮次只会让人
-    误以为它们是同一个会话；原始数据仍在（见 `docs/changelog.md`），需要时走
-    `include_ungrouped=true` 列表或按 run 查。
+    「未分组」桶（`__ungrouped__`）已从列表下线：它把不同 CLI 会话的轮次混在一起
+    （老 listener、CLI 新开会话首轮等都没有会话号），既不是会话也没有可追的 id。
+    深链访问给 404 并说明原因——返回一堆历史轮次只会让人误以为它们是同一个会话。
+    原始数据仍在：单轮上下文走 `/admin/runs/{run_id}/context`，要看桶里有谁就
+    `include_ungrouped=true` 查列表。
     """
     sid = parse_session_key(session_key)
     if sid is None:
@@ -190,6 +192,10 @@ async def get_context_session(
                 "agent_id": agent_id,
                 "session_key": session_key,
                 "reason": "ungrouped_retired",
+                "hint": (
+                    "按 run_id 看单轮上下文：GET /api/v1/admin/runs/{run_id}/context；"
+                    "看这个桶里有哪些行：列表加 ?include_ungrouped=true"
+                ),
             },
         )
     async with session_scope() as session:

@@ -488,6 +488,8 @@ def test_detail_route_rejects_retired_ungrouped_key() -> None:
         )
     assert retired.value.code == "not_found"
     assert retired.value.detail["reason"] == "ungrouped_retired"
+    # 桶里可能有「CLI 新开会话首轮」这类当前数据：404 必须给出还能怎么看，不然像数据丢了。
+    assert "runs/{run_id}/context" in retired.value.detail["hint"]
 
 
 def test_context_routes_require_agent_prompt_read() -> None:

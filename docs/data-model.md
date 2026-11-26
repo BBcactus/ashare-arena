@@ -764,8 +764,9 @@ CREATE INDEX ix_run_prompt_batch (batch_id)
 >
 > **`context_session_id` 为什么不回填**（item 243 S1b）：它要的是**完整**的 CLI 会话 id（ACP
 > `session/new` 返回的 id / `session/load` 复用的 id / CLI `--resume` 的 id），历史行只有
-> `session->>'prefix'` 那 8 位。拿前缀去凑会被当成「同一个会话」，比「不知道」更坏——所以老行留
-> NULL，读侧默认不把它们列进会话列表（`include_ungrouped=true` 才见「未分组」桶）。
+> `session->>'prefix'` 那 8 位。拿前缀去凑会被当成「同一个会话」，比「不知道」更坏——所以没有
+> 可靠会话号就留 NULL（历史行、CLI 新开会话的首轮快照都如此），读侧默认不把它们列进会话列表
+> （`include_ungrouped=true` 才见「未分组」桶）。
 >
 > **`session->>'load_failed'`**：`session/load` 失败回退 `session/new` 时置真。它是回退率的分子——
 > 复用闸通过但会话接不上，和「判定换会话」是两回事，不分开就永远算不出真实回退率。
