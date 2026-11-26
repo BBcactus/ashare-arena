@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-26
+updated: 2026-11-27
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,19 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：记忆本地文件 + 服务端快照双份（item 243 S4，2026-11-27）
+
+- 背景：owner 2026-11-26 定口径「记忆**文件为准** + 服务端快照，冲突**保留两份**」。此前记忆全在服务端四张表（`desk`/`note`/`plan`/`agenda_item`），换机器不丢但 agent 只能一条条调工具写；长文/清单类内容既没地方放也装不下。本片在**文件层**加「本地一份 + 服务端快照」，四张表职责不变（不重造语义）。
+- **为什么不是「唤醒注入整段」**：设计稿 `docs/design/agent-capabilities.md` §3.6 原文是「唤醒时注入记忆」，但 item 243（c100427）已经把记忆/事件从 `system_prompt` 里拿掉、改成工具按需拉。所以本片只在 prompt 里注入 **≤2KB 索引**（`MEMORY.md` 的标题与每节第一行 + `memory/` 文件清单 + 冲突/超限提示），全文让 agent 用 Read 看——与 item 243 同向，不把刚省下的 token 又塞回去。
+- **表**：新表 `agent_memory_file`（迁移 `20261239_memfile01`，`down_revision=20261238_ctxsession01`）：`id/agent_id/path/content/sha256/version/size/updated_at`，`(agent_id, path)` 唯一，`version>=1`、`size>=0`；单文件 ≤256KB、单 agent 总量 ≤2MB。定义在 `backend/app/agent/domain/memory_files.py`（数据类 + 上限 + 路径校验）、`backend/app/agent/infrastructure/models.py`、`backend/app/agent/infrastructure/sql_repository.py`（`list_memory_files/get_memory_file/memory_files_size/write_memory_file`，写用 `SELECT … FOR UPDATE` 比 `base_version`，内容相同返 `unchanged` 不涨版本）。
+- **REST**：`GET/POST /api/v1/agents/{agent_id}/memory/files`（`backend/app/agent/api/routes.py`，agent 通道）。路径必须命中白名单（`MEMORY.md` 或 `memory/**/*.md`），非法 422 `memory.invalid_path`；超限 422 `memory.too_large`；`base_version` 对不上 409 `memory.conflict`，`detail.current` 带服务端当前全文；成功写入落审计 `action=memory.write`、`subject_type=agent_memory_file`（含 409 的 `result=rejected`）。`{agent_id}` 必须等于调用者自己，否则 404（不泄露别人 agent 是否存在）。
+- **listener**：新模块 `backend/app/agent/listener/memory_files.py`。唤醒时 `sync_from_server` 拉清单 → 本地缺失 / 版本更高 / 内容不同才 `os.replace` 原子写，`.arena-meta.json` 记 `{version, sha256}`；**本地有未上传改动就不覆盖**（例外：本地内容与服务端一致但没记过版本，直接认领版本号，否则每轮都从 base 0 起步白吃 409）。轮末 `upload_to_server` 只传内容变化的文件，409 时把服务端正文写成 `<path>.server.md` 并记 `{at, server_version, local_sha, server_copy}`；下一轮索引里多一行「记忆冲突，已保留两份」，agent 自己合；本地改过或删了副本 → 以记录的 `server_version` 为 base 重传；两边都没动 → 跳过不重复撞。接线在 `daemon.py` 的 `_memory_index`（唤醒前）、`_flush_memory`（轮末 `wake/done` 之前）、`_retire`（`rmtree(agent_dir)` 之前 best-effort 传一次）。开关 `ARENA_MEMORY_SYNC=0` 一键回退。
+- **prompt**：`_situation` 段末尾追加索引（`prompt.py`），resume 增量段同样带；索引为空时不加段，prompt 与旧版**逐字节一致**（`prompt_golden.json`、`test_prompt_static_hash.py` 不受影响）。
+- **文档**：`docs/agent-memory.md` 整篇改写口径（「本地只留 prompt/日志」→「文件为准 + 服务端快照 + 四张结构化表」），新增 §7 冲突口径与 §8 已知缺口；`docs/api-reference.md` 加两条端点；`docs/data-model.md` 加表与「为什么不替代四表」；`docs/design/agent-capabilities.md` §3.6 标已落地并写清三处差异。
+- **一处跨界（契约需要，不是 UI）**：`frontend/src/lib/labels.ts` 的 `AuditSubjectType` / `AUDIT_SUBJECT_LABEL` 各加一行 `agent_memory_file: "记忆文件"`——不登记审计门禁（`test_audit_enums.py` / `test_labels_inventory.py`）会红；页面渲染不动。
+- 验证（本 worktree 原文，`DATABASE_URL` 取自主 checkout `backend/.env`）：`pytest -q` → **3296 passed, 1 skipped, 16 warnings in 76.39s**；`ruff check app tests` → **All checks passed!**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**；迁移在隔离 schema（`CREATE SCHEMA memtest_*` + `SET search_path`，不动 `public`）里 `alembic upgrade head` + `command.check` → `heads=['20261239_memfile01']`、`current=20261239_memfile01`、`alembic check = no drift`、约束为 `ck_agent_memory_file_version_positive` / `ck_agent_memory_file_size_non_negative` / `uq_agent_memory_file_agent_path`，`RESULT=PASS`。新增用例 `backend/tests/test_memory_files.py` **40 passed in 0.48s**（首下发 / 版本更新 / 本地未上传不被覆盖 / 清单失败不动本地 / 轮末上传 / 409 两份保留 / 不在同一条上重复撞 / 删副本后以 server_version 重传 / 单文件与总量超限拒绝 / 非法路径 / 索引标题+首行与 ≤2048 截断 / `ARENA_MEMORY_SYNC` 开关 / 空索引时 prompt 不变）。
+- 未做 / 存疑：**删除不传播**（本地删文件，下次唤醒会被快照补回；要「彻底忘掉」得等删除接口/墓碑）；`freeze_memory`（比赛期只读 + 赛后合并）按设计稿属 S4 之后；两个 listener 抢同一个 agent 会持续产生 `.server.md` 冲突副本（不丢数据，但需人收拾）；本地改过但进程被杀的那一轮会丢（上传在 `wake/done` 之前，窗口已压到最小）。以上都写进 `docs/agent-memory.md` §8。
 
 ### ✅ 已落地：agent 出网总闸 `agent.allow_web` + 出口审计 + WebFetch SSRF 防护（S3，2026-11-27）
 

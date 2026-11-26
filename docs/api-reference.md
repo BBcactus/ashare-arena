@@ -365,6 +365,20 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | POST | `/events/self-trigger` | agent 自建触发事件（每天 3 条，超限 429） |
 | POST | `/system/expire-plans` | 到期计划置 `expired`（幂等，调度用） |
 
+### 记忆文件快照（item 243 S4，agent 通道）
+
+`{agent_id}` 必须等于调用者自己的身份，否则 404（不泄露别人的 agent 是否存在）。
+口径见 `docs/agent-memory.md` §3：**本地文件为准，服务端只存快照**。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/agents/{agent_id}/memory/files` | 列全部记忆快照（含正文），每条带 `version` / `sha256` / `size`；listener 唤醒时拉它决定要不要下发 |
+| POST | `/agents/{agent_id}/memory/files` | 上传一份快照 `{path, content, base_version}`；`base_version` 对不上返回 **409**，`data.detail.current` 带服务端当前那份（含正文），调用方另存成本地 `*.server.md`，两边都不覆盖 |
+
+- 路径只允许 `MEMORY.md` 或 `memory/**/*.md`（`400/422`，`code=memory.invalid_path`）；单文件 ≤256KB、单 agent 总量 ≤2MB（`422`，`code=memory.too_large`）。
+- 内容没变返回 `changed=false` 且版本不动；每次**内容变化** `version+1`。
+- 每次成功写入落一条审计（`action=memory.write`，`subject_type=agent_memory_file`）。
+
 ### 盘中巡检（system / pulse）
 
 | 方法 | 路径 | 说明 |

@@ -289,7 +289,17 @@ Windows 上 `blockWrites/blockReads` 的判定是**先解析真实路径再比�
 
 ### 3.6 记忆统一：本地 + 服务端各一份
 
-**先回答「现在有没有服务端记忆能力位/表」**：有，四张表 + `cli_sessions`；`agent.memory_namespace` 是空位；没有文件级记忆表。
+> **✅ 已落地（2026-11-27，item 243 S4）**：本节按方案 C 的 v1 实现完（不含 `freeze_memory`）。
+> 真实口径以 [`docs/agent-memory.md`](../agent-memory.md) 为准，落地位置：
+> 表 `agent_memory_file`（迁移 `20261239_memfile01`）、REST `GET/POST /api/v1/agents/{id}/memory/files`
+> （`backend/app/agent/api/routes.py`）、下发/上传/索引 `backend/app/agent/listener/memory_files.py`、
+> 接线 `backend/app/agent/listener/daemon.py` 的 `_memory_index` / `_flush_memory`、索引注入
+> `backend/app/agent/listener/prompt.py` 的 `_situation`。与本节的差异只有三处：
+> ①可同步路径放宽成 `MEMORY.md` + `memory/**/*.md`（不限 `memory/notes/`）；
+> ②索引接在 situation 段末尾而不是单独一段（不破坏 prompt 四段结构与 static 指纹）；
+> ③`freeze_memory`（比赛期只读 + 赛后合并）仍未做，留作 S4 之后的比赛改造。
+
+**先回答「现在有没有服务端记忆能力位/表」**：有，四张表 + `cli_sessions`；`agent.memory_namespace` 是空位；没有文件级记忆表 = S4 之前的状态，现已新增 `agent_memory_file`。
 
 **方案对比**：
 

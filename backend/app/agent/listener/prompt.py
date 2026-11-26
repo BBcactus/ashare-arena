@@ -422,7 +422,9 @@ def _event_hint(delta: EventDelta | None) -> str:
     return f"- 自上次唤醒新增 {delta.new} 条事件，用 `event_list` 查"
 
 
-def _situation(ctx: WakeContext, *, event_delta: EventDelta | None = None) -> str:
+def _situation(
+    ctx: WakeContext, *, event_delta: EventDelta | None = None, memory_index: str = ""
+) -> str:
     lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
         f"- 触发事件：`{ctx.event_type or '未指定'}`",
@@ -431,6 +433,11 @@ def _situation(ctx: WakeContext, *, event_delta: EventDelta | None = None) -> st
     ]
     lines.extend(_directive_lines(ctx))
     lines.append(_event_hint(event_delta))
+    if memory_index.strip():
+        # 记忆索引进动态段（item 243 S4）：只给标题+每节首行（≤2KB），全文让 agent 用
+        # Read 打开 workdir 里的 MEMORY.md；绝不把全文塞进 prompt。
+        lines.append("")
+        lines.append(memory_index.strip())
     lines.append("")
     if not is_trader(ctx):
         lines.append(
@@ -528,12 +535,17 @@ def _budget_label(budget: int) -> str:
 
 
 def build_resume_sections(
-    ctx: WakeContext, *, owner_notes: str = "", event_delta: EventDelta | None = None
+    ctx: WakeContext,
+    *,
+    owner_notes: str = "",
+    event_delta: EventDelta | None = None,
+    memory_index: str = "",
 ) -> list[PromptSection]:
     """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
 
     `--resume` 已经把上一轮的身份、desk、笔记、owner 指令全部带回来了，
     这里只补「这一轮新发生了什么 + 当次授权」，避免每次重灌 3.6KB 上下文。
+    记忆索引每轮都补：本地文件可能刚被同步/冲突另存，上一轮的索引已经过期。
     """
     delta_lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
@@ -543,6 +555,9 @@ def build_resume_sections(
     ]
     delta_lines.extend(_directive_lines(ctx))
     delta_lines.append(_event_hint(event_delta))
+    if memory_index.strip():
+        delta_lines.append("")
+        delta_lines.append(memory_index.strip())
     if ctx.access == "held":
         quota = ctx.max_held_orders_per_day
         quota_text = "额度以服务端为准" if quota is None else f"今日最多自主下 {quota} 笔"
@@ -592,11 +607,20 @@ def build_resume_sections(
 
 
 def build_resume_prompt(
-    ctx: WakeContext, *, owner_notes: str = "", event_delta: EventDelta | None = None
+    ctx: WakeContext,
+    *,
+    owner_notes: str = "",
+    event_delta: EventDelta | None = None,
+    memory_index: str = "",
 ) -> str:
     """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
     return render(
-        build_resume_sections(ctx, owner_notes=owner_notes, event_delta=event_delta)
+        build_resume_sections(
+            ctx,
+            owner_notes=owner_notes,
+            event_delta=event_delta,
+            memory_index=memory_index,
+        )
     )
 
 
@@ -650,12 +674,14 @@ def build_prompt_sections(
     *,
     owner_notes: str = "",
     event_delta: EventDelta | None = None,
+    memory_index: str = "",
 ) -> list[PromptSection]:
     """拼出一次唤醒的完整 prompt 分段（身份 + 现场 + 工具 + owner 指令 + 收尾）。
 
     记忆（desk / 笔记）与最近事件**故意不在段里**：改由 `desk_get` / `note_list` /
     `event_list` 按需拉（`docs/design/agent-context-management.md` §4 O1），这里只在
-    `situation` 里留一行计数与入口。
+    `situation` 里留一行计数与入口。`memory_index` 是 workdir 里 `MEMORY.md` 的
+    标题索引（≤2KB，item 243 S4）——同样只给入口，全文让 agent 用 Read 打开。
     """
     sections = [
         PromptSection("who", "## 一、你是谁", "agent.me", _who(ctx)),
@@ -663,7 +689,7 @@ def build_prompt_sections(
             "situation",
             "## 二、现在什么情况",
             "wake.claim",
-            _situation(ctx, event_delta=event_delta),
+            _situation(ctx, event_delta=event_delta, memory_index=memory_index),
         ),
         PromptSection("tools", "## 三、你能用什么工具", "static.prompt", _tools(ctx)),
     ]
@@ -687,10 +713,16 @@ def build_prompt(
     *,
     owner_notes: str = "",
     event_delta: EventDelta | None = None,
+    memory_index: str = "",
 ) -> str:
     """拼出一次唤醒的完整 prompt 字符串（薄壳，内容由 `build_prompt_sections` 决定）。"""
     return render(
-        build_prompt_sections(ctx, owner_notes=owner_notes, event_delta=event_delta)
+        build_prompt_sections(
+            ctx,
+            owner_notes=owner_notes,
+            event_delta=event_delta,
+            memory_index=memory_index,
+        )
     )
 
 
@@ -745,6 +777,7 @@ def split_prompt(
     owner_notes: str = "",
     event_delta: EventDelta | None = None,
     handoff: str = "",
+    memory_index: str = "",
 ) -> PromptSplit:
     """拼出一次唤醒的两层 prompt（item 227）。
 
@@ -752,7 +785,12 @@ def split_prompt(
     `build_prompt` 末尾已带两个换行，handoff 段再补两个换行，不加末尾换行。
     """
     sections = list(
-        build_prompt_sections(ctx, owner_notes=owner_notes, event_delta=event_delta)
+        build_prompt_sections(
+            ctx,
+            owner_notes=owner_notes,
+            event_delta=event_delta,
+            memory_index=memory_index,
+        )
     )
     full = render(sections)
     if handoff:

@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Protocol
 
 from app.agent.domain.calendar import CalendarEntry, DayStats, EquityPoint
+from app.agent.domain.memory_files import MemoryFile
 from app.agent.domain.models import (
     DIGEST_WINDOW_SECONDS,
     REPLY_MODE_MENTION,
@@ -153,6 +154,35 @@ class AgentRepositoryPort(Protocol):
     async def list_plan_status_changes(
         self, plan_ids: Sequence[str], *, limit_per_plan: int = 50
     ) -> list[PlanStatusChange]: ...
+
+    # -- memory files（本地文件的服务端快照，docs/agent-memory.md §3）---------
+
+    async def list_memory_files(self, agent_id: int) -> list[MemoryFile]: ...
+
+    async def get_memory_file(self, agent_id: int, path: str) -> MemoryFile | None: ...
+
+    async def memory_files_size(
+        self, agent_id: int, *, exclude_path: str | None = None
+    ) -> int:
+        """该 agent 记忆快照的字节总量（`exclude_path` 用于「覆盖写」时先减掉旧版）。"""
+        ...
+
+    async def write_memory_file(
+        self,
+        *,
+        agent_id: int,
+        path: str,
+        content: str,
+        sha256: str,
+        size: int,
+        base_version: int,
+    ) -> tuple[MemoryFile | None, str]:
+        """带乐观锁的写入，返回 `(服务端当前行, 结果)`。
+
+        结果四档：`created` / `updated` / `unchanged`（内容与 sha 都没变，不升版本）/
+        `conflict`（`base_version` 对不上，**未写入**，返回的行是服务端当前版）。
+        """
+        ...
 
     # -- chat -------------------------------------------------------------
 

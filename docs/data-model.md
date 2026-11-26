@@ -1160,6 +1160,22 @@ created_at       timestamptz
 > 行**不删**。选截断而非置空：事件流是 SSE 回放的唯一来源，前 8KB 能保住「调了什么、返回了什么形状、
 > 报错头是什么」，置空后这些都看不到。`chat_message`（owner 对话）不在清理范围。
 
+### agent_memory_file（记忆文件的服务端快照，item 243 S4）
+```
+agent_memory_file      -- 一份文件一行：workdir 里的 MEMORY.md / memory/**.md 的最近快照
+id              bigint PK
+agent_id        bigint      -- 归属 agent
+path            text        -- 相对 workdir：'MEMORY.md' 或 'memory/notes/x.md'
+content         text        -- 全文（本地文件为准，这里只是快照）
+sha256          char(64)    -- 服务端按收到的 UTF-8 字节重算，不信客户端上报
+version         integer default 1   -- 乐观锁；内容变化才 +1，内容相同不动
+size            integer default 0   -- UTF-8 字节数（单文件 ≤256KB、单 agent 总量 ≤2MB）
+updated_at      timestamptz default now()
+唯一 (agent_id, path)
+检查 version >= 1；size >= 0
+```
+> **为什么要有这张表，而不用现有的四张表**：agent 用 Read/Write/Grep 直接改文件最顺手，也天然带上下文；服务端只做跨机器、跨 workdir 的快照与审计。`desk` / `note` / `plan` / `agenda_item` 仍是**结构化**记忆，职责不变，这张表**不替代也不镜像**它们。冲突口径是 owner 定的「保留两份」：上传带 `base_version`，对不上 409，listener 把服务端正文另存成本地 `MEMORY.server.md`，本地版本原样保留，谁也不自动覆盖（见 `docs/agent-memory.md` §7）。口径细节：`docs/agent-memory.md` §3。
+
 ### user_capital（用户本金池，一人一行）
 ```
 id                bigint PK

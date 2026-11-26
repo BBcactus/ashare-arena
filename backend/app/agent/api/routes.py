@@ -35,6 +35,7 @@ from app.agent.application.chat import (
     SendDirective,
 )
 from app.agent.application.content_guard import ensure_plain_text
+from app.agent.application.memory_files import ListMemoryFiles, WriteMemoryFile
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.turns import (
     WEB_EGRESS_NOTE,
@@ -66,6 +67,7 @@ from app.agent.application.workspace import (
     UpdatePlan,
     WriteNote,
 )
+from app.agent.domain.memory_files import MAX_MEMORY_PATH_CHARS
 from app.agent.domain.models import (
     AgendaKind,
     AgendaStatus,
@@ -92,7 +94,7 @@ from app.shared.events.infrastructure.access import SESSION_HEADER
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ok as _tool_ok
 from app.shared.kernel.schemas import AwareDateTime
@@ -110,6 +112,12 @@ router = APIRouter(
 def ok(fact=None, **kwargs) -> dict:
     """本地薄封装：`{fact,gap,evidence,as_of}` 塞进 REST envelope 的 data。"""
     return api_ok(_tool_ok(fact, **kwargs).to_dict())
+
+
+def _require_own_agent(identity: AgentIdentity, agent_id: int) -> None:
+    """路径里的 `agent_id` 必须就是凭据对应的 agent；越权一律 404（不泄露存在性）。"""
+    if identity.agent.id != agent_id:
+        raise NotFound("agent 不存在", code="agent.not_found")
 
 
 class DeskBody(BaseModel):
@@ -1030,6 +1038,84 @@ async def remove_watchlist(
         )
         await session.commit()
     return ok(fact=fact, evidence="watch_item 已删除")
+
+
+# ----------------------------------------------------------- memory files
+#
+# 本地文件为准、服务端存快照（`docs/agent-memory.md` §3）。listener 唤醒时 GET 清单
+# 按 version 下发，轮末 POST 带 `base_version` 上传；对不上就 409，调用方把服务端
+# 版本另存成 `*.server.md`，本地版本保留——两边都不自动覆盖。
+
+
+class MemoryFileBody(BaseModel):
+    #: `MEMORY.md` 或 `memory/**/*.md`（domain 层 `normalize_memory_path` 校验）。
+    path: str = Field(..., min_length=1, max_length=MAX_MEMORY_PATH_CHARS)
+    content: str = Field(..., description="文件全文（UTF-8；单文件 ≤256KB、总量 ≤2MB）")
+    #: 本地这份内容基于的服务端版本；0 = 本地新建/首次上传。
+    base_version: int = Field(0, ge=0)
+
+
+@router.get("/agents/{agent_id}/memory/files")
+async def list_memory_files(agent_id: int, identity: AgentIdentityDep):
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        fact = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
+    return ok(fact=fact, evidence="agent_memory_file（服务端快照；正文以本地文件为准）")
+
+
+@router.post("/agents/{agent_id}/memory/files")
+async def write_memory_file(
+    body: MemoryFileBody, agent_id: int, identity: AgentIdentityDep
+):
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        try:
+            fact = await WriteMemoryFile(SqlAgentRepository(session)).execute(
+                agent_id=agent_id,
+                path=body.path,
+                content=body.content,
+                base_version=body.base_version,
+            )
+        except Conflict as exc:
+            current = exc.detail.get("current") or {}
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="agent",
+                    actor_id=str(identity.agent.id),
+                    action="memory.write",
+                    subject_type="agent_memory_file",
+                    subject_id=body.path,
+                    result="rejected",
+                    detail={
+                        "path": body.path,
+                        "base_version": body.base_version,
+                        "current_version": current.get("version"),
+                    },
+                ),
+            )
+            await session.commit()
+            raise
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="memory.write",
+                subject_type="agent_memory_file",
+                subject_id=body.path,
+                result="success",
+                detail={
+                    "path": fact["path"],
+                    "base_version": body.base_version,
+                    "version": fact["version"],
+                    "size": fact["size"],
+                    "changed": fact["changed"],
+                },
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_memory_file 已快照（本地文件未受影响）")
 
 
 # ---------------------------------------------------------------- turns

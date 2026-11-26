@@ -1,0 +1,413 @@
+"""workdir 里的记忆文件 + 服务端快照同步（item 243 S4，`docs/agent-memory.md` §3）。
+
+agent 在 workdir 里直接读写 `MEMORY.md` 与 `memory/**/*.md`；这里负责三件事：
+
+1. **唤醒时下发**：拉服务端清单，本地缺失、或本地自上次同步后没改过且服务端
+   `version` 更高，才原子写（`os.replace`）。本地有新改动但还没上传时**绝不覆盖**。
+2. **轮末上传**：扫 `MEMORY.md` + `memory/**/*.md`，带 `base_version` 上传；409 时把
+   服务端版本另存成 `*.server.md`，本地版本保留，并在下一轮 prompt 里告诉 agent。
+3. **索引**：把 `MEMORY.md` 的标题 + 每节首行压成 ≤2KB 的索引放进 prompt，全文让
+   agent 用 Read 打开——prompt 里永远不塞全文。
+
+同步状态存 `workdir/agent-<id>/.arena-meta.json`（base version + 上次同步的 sha），
+它是本地缓存而不是事实：丢了最坏结果是多传一次/多下一份，服务端 `version` 仍然兜底。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Protocol
+
+from app.agent.domain.memory_files import (
+    MAX_MEMORY_FILE_BYTES,
+    MEMORY_DIR_PREFIX,
+    MEMORY_ROOT_PATH,
+    MEMORY_SERVER_SUFFIX,
+    normalize_memory_path,
+    sha256_of,
+)
+from app.agent.listener.client import MemoryFileConflict
+from app.shared.kernel.errors import InvalidArgument
+
+logger = logging.getLogger(__name__)
+
+#: 本地同步状态文件（workdir 根目录；不进 `memory/**`，也不上传）。
+MEMORY_META_FILE = ".arena-meta.json"
+#: 索引硬上限（字符，按 Python len 算）。超过就截断并提示用 Read 看全文。
+MEMORY_INDEX_MAX_CHARS = 2048
+#: 索引里最多列多少个 MEMORY.md 小节（再多也放不下，截断提示兜底）。
+MEMORY_INDEX_MAX_SECTIONS = 24
+#: 索引里最多列多少个 memory/ 下的文件。
+MEMORY_INDEX_MAX_FILES = 12
+#: 每节首行截断长度。
+MEMORY_INDEX_FIRST_LINE_CHARS = 80
+#: 关掉同步的开关值（默认开；回滚时设 `ARENA_MEMORY_SYNC=0`）。
+_MEMORY_SYNC_OFF = frozenset({"0", "off", "false", "no", "disabled"})
+
+
+class MemoryFileClient(Protocol):
+    """listener 需要的两个平台能力（`ArenaClient` 实现；测试用假客户端）。"""
+
+    async def memory_files(self, agent_id: int) -> list[dict[str, Any]] | None: ...
+
+    async def upload_memory_file(
+        self, agent_id: int, *, path: str, content: str, base_version: int
+    ) -> dict[str, Any]: ...
+
+
+@dataclass(slots=True)
+class MemorySyncResult:
+    """一次同步/上传的结果；`index` 直接拼进 prompt。"""
+
+    index: str = ""
+    synced: list[str] = field(default_factory=list)
+    uploaded: list[str] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+    oversized: list[str] = field(default_factory=list)
+    error: str = ""
+
+
+def memory_sync_enabled() -> bool:
+    """`ARENA_MEMORY_SYNC=0/off/...` 时整块关闭（回滚开关，见 docs/agent-memory.md §6）。"""
+    raw = os.environ.get("ARENA_MEMORY_SYNC", "1").strip().lower()
+    return raw not in _MEMORY_SYNC_OFF
+
+
+# --------------------------------------------------------------- 本地状态
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def meta_path(agent_dir: Path) -> Path:
+    return agent_dir / MEMORY_META_FILE
+
+
+def load_meta(agent_dir: Path) -> dict[str, Any]:
+    """读同步状态；文件坏了就当空状态（多传一次，不会丢数据）。"""
+    try:
+        raw = json.loads(meta_path(agent_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"version": 1, "files": {}, "conflicts": {}}
+    if not isinstance(raw, dict):
+        return {"version": 1, "files": {}, "conflicts": {}}
+    files = raw.get("files")
+    conflicts = raw.get("conflicts")
+    return {
+        "version": 1,
+        "files": files if isinstance(files, dict) else {},
+        "conflicts": conflicts if isinstance(conflicts, dict) else {},
+    }
+
+
+def save_meta(agent_dir: Path, meta: dict[str, Any]) -> None:
+    _write_atomic(
+        meta_path(agent_dir),
+        json.dumps(meta, ensure_ascii=False, sort_keys=True, indent=1),
+    )
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """先写同目录临时文件再 `os.replace`：agent 随时可能在 Read，不能看到半截文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_local(agent_dir: Path, rel: str) -> str | None:
+    full = agent_dir / rel
+    if not full.is_file():
+        return None
+    try:
+        return full.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def scan_local_memory(agent_dir: Path) -> tuple[dict[str, str], list[str]]:
+    """扫描可上传的记忆文件：`MEMORY.md` + `memory/**/*.md`。
+
+    返回 `(路径→正文, 超限被跳过的路径)`。`*.server.md`（冲突副本）、隐藏段、
+    超过单文件上限的文件都不上传——副本不是独立记忆，超限的交给 agent 自己拆。
+    """
+    files: dict[str, str] = {}
+    oversized: list[str] = []
+    root = agent_dir / MEMORY_ROOT_PATH
+    if root.is_file():
+        if root.stat().st_size > MAX_MEMORY_FILE_BYTES:
+            oversized.append(MEMORY_ROOT_PATH)
+        else:
+            content = _read_local(agent_dir, MEMORY_ROOT_PATH)
+            if content is not None:
+                files[MEMORY_ROOT_PATH] = content
+    memory_dir = agent_dir / MEMORY_DIR_PREFIX.rstrip("/")
+    if memory_dir.is_dir():
+        for full in sorted(memory_dir.rglob("*.md")):
+            if not full.is_file():
+                continue
+            rel = full.relative_to(agent_dir).as_posix()
+            if rel.endswith(MEMORY_SERVER_SUFFIX) or _has_hidden_segment(rel):
+                continue
+            if _validated_memory_path(rel) is None:
+                continue
+            if full.stat().st_size > MAX_MEMORY_FILE_BYTES:
+                oversized.append(rel)
+                continue
+            content = _read_local(agent_dir, rel)
+            if content is not None:
+                files[rel] = content
+    return files, oversized
+
+
+def _has_hidden_segment(rel: str) -> bool:
+    return any(segment.startswith(".") for segment in rel.split("/"))
+
+
+def _validated_memory_path(path: str) -> str | None:
+    """合法则返回归一化路径，否则 None（领域规则在 `domain/memory_files.py`）。"""
+    try:
+        return normalize_memory_path(path)
+    except InvalidArgument:
+        return None
+
+
+def server_copy_path(path: str) -> str:
+    """冲突副本的相对路径：`MEMORY.md` → `MEMORY.server.md`。"""
+    return f"{path.removesuffix('.md')}{MEMORY_SERVER_SUFFIX}"
+
+
+# ----------------------------------------------------------------- 索引
+
+
+def build_memory_index(
+    agent_dir: Path,
+    *,
+    notices: Sequence[str] = (),
+    max_chars: int = MEMORY_INDEX_MAX_CHARS,
+) -> str:
+    """把本地记忆压成 ≤`max_chars` 的索引；没有任何记忆就返回空串（prompt 不加段）。
+
+    冲突提示排在最前：它是「两份都在」的唯一出口，不能被截断吃掉。
+    """
+    lines: list[str] = []
+    for path in pending_conflicts(agent_dir):
+        copy_rel = server_copy_path(path)
+        if not (agent_dir / copy_rel).is_file():
+            continue  # 副本已被 agent 删掉 = 正在解除冲突，下一轮上传会收尾
+        lines.append(
+            f"⚠️ 记忆冲突：`{path}` 的服务端版本已另存为 `{copy_rel}`，本地版本保留；"
+            "合并后删掉那个 .server.md 就会恢复上传。"
+        )
+    files, oversized = scan_local_memory(agent_dir)
+    limit_kb = MAX_MEMORY_FILE_BYTES // 1024
+    for path in oversized:
+        lines.append(f"⚠️ `{path}` 超过 {limit_kb}KB，没有上传；请拆成 memory/ 下多个文件。")
+    for notice in notices:
+        lines.append(f"⚠️ {notice}")
+    root_content = _read_local(agent_dir, MEMORY_ROOT_PATH)
+    if root_content is not None:
+        lines.append(
+            f"**记忆索引**（`{MEMORY_ROOT_PATH}` 的小节；全文用 Read 打开，别凭索引猜）："
+        )
+        lines.extend(_outline(root_content))
+    others = [path for path in files if path != MEMORY_ROOT_PATH]
+    if others:
+        if not lines:
+            lines.append("**记忆索引**（全文用 Read 打开，别凭索引猜）：")
+        for path in others[:MEMORY_INDEX_MAX_FILES]:
+            size_kb = len(files[path].encode("utf-8")) / 1024
+            lines.append(f"- `{path}`（{size_kb:.1f}KB）")
+        if len(others) > MEMORY_INDEX_MAX_FILES:
+            lines.append(f"- …还有 {len(others) - MEMORY_INDEX_MAX_FILES} 个文件，用 Grep/Glob 找")
+    if not lines:
+        return ""
+    return _fit(lines, max_chars)
+
+
+def pending_conflicts(agent_dir: Path) -> list[str]:
+    """还没解除的冲突路径（`.arena-meta.json` 里记着、副本还在的那批）。"""
+    meta = load_meta(agent_dir)
+    return sorted(str(path) for path in meta["conflicts"])
+
+
+def _outline(content: str) -> list[str]:
+    """标题 + 每节第一行；没有标题的正文给一行摘要，避免整份文件「看不见」。"""
+    lines = content.splitlines()
+    items: list[str] = []
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith("#"):
+            continue
+        heading = stripped.lstrip("#").strip()
+        if not heading:
+            continue
+        first = _first_body_line(lines[index + 1 :])
+        items.append(f"- {heading}：{first}" if first else f"- {heading}")
+        if len(items) >= MEMORY_INDEX_MAX_SECTIONS:
+            items.append("- …（小节太多，用 Read 看全文）")
+            break
+    if items:
+        return items
+    # 没有 markdown 标题：取前两行非空文本当预览（很多 agent 会写成纯文本日记）。
+    preview = [line.strip() for line in lines if line.strip()][:2]
+    return [f"- 正文：{line[:MEMORY_INDEX_FIRST_LINE_CHARS]}" for line in preview]
+
+
+def _first_body_line(lines: Sequence[str]) -> str:
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            return ""
+        text = stripped.lstrip("-*+> ").strip()
+        if len(text) > MEMORY_INDEX_FIRST_LINE_CHARS:
+            return text[:MEMORY_INDEX_FIRST_LINE_CHARS] + "…"
+        return text
+    return ""
+
+
+def _fit(lines: list[str], max_chars: int) -> str:
+    """按行累加，装不下就补一行截断提示；硬保证 `len(result) <= max_chars`。"""
+    out: list[str] = []
+    total = 0
+    tail = "…（索引已截断，完整内容用 Read 打开）"
+    for line in lines:
+        cost = len(line) + 1
+        if total + cost > max_chars:
+            while out and total + len(tail) + 1 > max_chars:
+                total -= len(out.pop()) + 1
+            out.append(tail)
+            break
+        out.append(line)
+        total += cost
+    return "\n".join(out)[:max_chars]
+
+
+# ------------------------------------------------------------- 下发 / 上传
+
+
+async def sync_from_server(
+    client: MemoryFileClient, agent_id: int, agent_dir: Path
+) -> MemorySyncResult:
+    """唤醒时按版本下发；本地有未上传改动时不覆盖。"""
+    result = MemorySyncResult()
+    listing = await client.memory_files(agent_id)
+    if listing is None:
+        result.error = "拉记忆清单失败，本轮沿用本地文件"
+        return result
+    meta = load_meta(agent_dir)
+    changed = False
+    for item in listing:
+        path = _validated_memory_path(str(item.get("path") or ""))
+        content = item.get("content")
+        if path is None or not isinstance(content, str):
+            continue
+        try:
+            version = int(item.get("version") or 0)
+        except (TypeError, ValueError):
+            continue
+        entry = meta["files"].get(path)
+        entry_version = int(entry.get("version") or 0) if isinstance(entry, dict) else 0
+        entry_sha = str(entry.get("sha256") or "") if isinstance(entry, dict) else ""
+        local = _read_local(agent_dir, path)
+        if local is None:
+            _write_atomic(agent_dir / path, content)
+            meta["files"][path] = {"version": version, "sha256": sha256_of(content)}
+            meta["conflicts"].pop(path, None)
+            result.synced.append(path)
+            changed = True
+            continue
+        local_sha = sha256_of(local)
+        if local_sha != entry_sha:
+            # 本地改过还没上传：不能拿服务端版本盖掉它，轮末上传时按冲突处理。
+            # 例外是「内容本来就一样、只是没记过版本」（首次升级 / 换机）：认领服务端
+            # 版本号，否则每次上传都从 base 0 起步，白白吃一次 409。
+            if local_sha == sha256_of(content):
+                meta["files"][path] = {"version": version, "sha256": local_sha}
+                meta["conflicts"].pop(path, None)
+                changed = True
+            continue
+        if version > entry_version or local_sha != sha256_of(content):
+            _write_atomic(agent_dir / path, content)
+            meta["files"][path] = {"version": version, "sha256": sha256_of(content)}
+            meta["conflicts"].pop(path, None)
+            result.synced.append(path)
+            changed = True
+    if changed:
+        save_meta(agent_dir, meta)
+    return result
+
+
+async def upload_to_server(
+    client: MemoryFileClient, agent_id: int, agent_dir: Path
+) -> MemorySyncResult:
+    """轮末上传本地改动；409 时保存服务端副本并记下冲突（不再自动重试同一条）。"""
+    result = MemorySyncResult()
+    files, oversized = scan_local_memory(agent_dir)
+    result.oversized = oversized
+    meta = load_meta(agent_dir)
+    dirty = False
+    for path in sorted(files):
+        content = files[path]
+        sha = sha256_of(content)
+        entry = meta["files"].get(path)
+        entry = entry if isinstance(entry, dict) else {}
+        base_version = int(entry.get("version") or 0)
+        conflict = meta["conflicts"].get(path)
+        if isinstance(conflict, dict):
+            conflict_sha = str(conflict.get("local_sha") or "")
+            copy_rel = str(conflict.get("server_copy") or server_copy_path(path))
+            unresolved = sha == conflict_sha and (agent_dir / copy_rel).is_file()
+            if unresolved:
+                # 两份都还在、本地也没改：保持现状，别每轮撞一次 409。
+                result.conflicts.append(path)
+                continue
+            # 本地改过（合并了）或删掉了服务端副本（明确「本地为准」）：以当时看到的
+            # 服务端版本为 base 重传；服务端若又变了，会再走一次 409 + 另存。
+            base_version = int(conflict.get("server_version") or 0)
+            meta["conflicts"].pop(path, None)
+            dirty = True
+        elif entry and str(entry.get("sha256") or "") == sha:
+            continue
+        try:
+            fact = await client.upload_memory_file(
+                agent_id, path=path, content=content, base_version=base_version
+            )
+        except MemoryFileConflict as exc:
+            current = exc.current or {}
+            copy_rel = server_copy_path(path)
+            server_content = current.get("content")
+            if isinstance(server_content, str):
+                _write_atomic(agent_dir / copy_rel, server_content)
+            meta["conflicts"][path] = {
+                "at": _now_iso(),
+                "server_version": int(current.get("version") or 0),
+                "local_sha": sha,
+                "server_copy": copy_rel,
+            }
+            result.conflicts.append(path)
+            dirty = True
+            logger.warning("记忆冲突 %s：服务端版本另存为 %s，本地保留", path, copy_rel)
+            continue
+        except Exception as exc:  # noqa: BLE001 - 上传失败不能影响本轮收尾
+            result.error = f"上传记忆 {path} 失败：{exc}"
+            logger.warning("上传记忆失败 path=%s err=%s", path, exc)
+            break
+        meta["files"][path] = {
+            "version": int(fact.get("version") or 0),
+            "sha256": str(fact.get("sha256") or sha),
+        }
+        meta["conflicts"].pop(path, None)
+        result.uploaded.append(path)
+        dirty = True
+    if dirty:
+        save_meta(agent_dir, meta)
+    return result

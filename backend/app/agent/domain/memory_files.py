@@ -1,0 +1,97 @@
+"""记忆文件的服务端快照模型（item 243 S4，`docs/agent-memory.md` §3）。
+
+口径：**文件为准、服务端只存快照**。agent 的 workdir 里有一份可读写的
+`MEMORY.md` + `memory/**/*.md`，服务端 `agent_memory_file` 存同一批文件的
+最近一次快照（带 `version` 乐观锁）。冲突时两边都保留，谁也不自动覆盖。
+
+路径规则是领域规则（不是 HTTP 校验）：
+- 根目录只认 `MEMORY.md` 一个文件；
+- 其余必须在 `memory/` 下、以 `.md` 结尾；
+- 不允许 `..` / 反斜杠 / 盘符 / 隐藏段 / 保留后缀 `.server.md`
+  （`.server.md` 是冲突副本的本地文件名，不能被当成独立记忆上传）。
+"""
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from datetime import datetime
+
+#: 单文件上限（字节）。超了拒绝并让 agent 拆分，不静默截断。
+MAX_MEMORY_FILE_BYTES = 256 * 1024
+#: 每个 agent 的记忆总量上限（字节）。够放几十份研报笔记，也防把 PG 当文件盘。
+MAX_MEMORY_TOTAL_BYTES = 2 * 1024 * 1024
+#: 路径上限（字符）：`memory/notes/<主题>.md` 足够用。
+MAX_MEMORY_PATH_CHARS = 200
+
+#: workdir 根目录下唯一允许的记忆文件。
+MEMORY_ROOT_PATH = "MEMORY.md"
+#: 其余记忆文件必须落的目录前缀。
+MEMORY_DIR_PREFIX = "memory/"
+#: 冲突时服务端版本另存到本地的后缀：`MEMORY.server.md` / `memory/notes/a.server.md`。
+MEMORY_SERVER_SUFFIX = ".server.md"
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryFile:
+    """一份记忆文件的服务端快照。
+
+    `version` 每次内容变化 +1；listener 上传时带 `base_version`，对不上就是 409。
+    `size` / `sha256` 由服务端按收到的字节重算，不信任客户端上报。
+    """
+
+    agent_id: int
+    path: str
+    content: str
+    sha256: str
+    version: int
+    size: int
+    updated_at: datetime
+
+
+def sha256_of(content: str) -> str:
+    """正文的 sha256（按 UTF-8 字节算；列表/上传两边用同一口径）。"""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def byte_size(content: str) -> int:
+    """UTF-8 字节数——上限按字节算，中文一个字 3 字节。"""
+    return len(content.encode("utf-8"))
+
+
+def normalize_memory_path(path: str) -> str:
+    """校验并归一化记忆文件路径；非法抛 `InvalidArgument`（api/用例层转 422）。
+
+    只做「允许哪些路径」的判断，不做磁盘存在性检查。
+    """
+    from app.shared.kernel.errors import InvalidArgument
+
+    raw = (path or "").strip()
+    if not raw:
+        raise InvalidArgument("path 必填（MEMORY.md 或 memory/**.md）", code="memory.invalid_path")
+    if len(raw) > MAX_MEMORY_PATH_CHARS:
+        raise InvalidArgument(
+            f"path 超过 {MAX_MEMORY_PATH_CHARS} 字符", code="memory.invalid_path"
+        )
+    if "\\" in raw or "\x00" in raw or ":" in raw:
+        raise InvalidArgument("path 只能用 / 分隔且不能带盘符", code="memory.invalid_path")
+    if raw.startswith("/") or raw.endswith("/"):
+        raise InvalidArgument("path 不能以 / 开头或结尾", code="memory.invalid_path")
+    if raw != MEMORY_ROOT_PATH and (
+        not raw.startswith(MEMORY_DIR_PREFIX) or not raw.endswith(".md")
+    ):
+        raise InvalidArgument(
+            "path 只允许 MEMORY.md 或 memory/ 下以 .md 结尾的文件",
+            code="memory.invalid_path",
+        )
+    segments = raw.split("/")
+    for segment in segments:
+        if segment in ("", ".", ".."):
+            raise InvalidArgument("path 不能含空段 / . / ..", code="memory.invalid_path")
+        if segment.startswith("."):
+            raise InvalidArgument("path 不能含隐藏段", code="memory.invalid_path")
+    if raw.endswith(MEMORY_SERVER_SUFFIX):
+        raise InvalidArgument(
+            f"`{MEMORY_SERVER_SUFFIX}` 是冲突副本的保留后缀，不能作为记忆路径",
+            code="memory.invalid_path",
+        )
+    return raw
