@@ -1,0 +1,15 @@
+
+> ashare-arena-web@0.1.0 lint:card-spacing
+> node scripts/lint-card-spacing.mjs
+
+node.exe : src/components/agents/outputs-tab.tsx:158: Header layout and spacing belong to the three shared header forms
+.
+所在位置 行:1 字符: 1
++ & "C:\Program Files\nodejs/node.exe" "C:\Program Files\nodejs/node_mo ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (src/components/...d header forms.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+src/components/agents/outputs-tab.tsx:191: Header layout and spacing belong to the three shared header forms.
+Card spacing: FAIL (2 violations)
+exit=1

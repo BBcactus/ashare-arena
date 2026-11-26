@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -146,6 +147,7 @@ export function AdminUsersPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="用户管理" />
       <Card>
         <CardHeaderRow>
           <CardTitle>用户</CardTitle>

@@ -1,14 +1,7 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
-import {
-  Bot,
-  ChevronLeft,
-  ChevronRight,
-  Clock,
-  Pause,
-  Play,
-  Wallet,
-} from "lucide-react";
+import { Bot, ChevronRight, Clock, Pause, Play, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { CreateAgentDialog } from "@/components/agent-create-dialog";
@@ -188,27 +181,17 @@ export function AgentsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            aria-label="返回我的"
-          >
-            <Link to="/me">
-              <ChevronLeft className="size-4" />
-            </Link>
-          </Button>
-          <div>
-            <h1 className="text-base font-semibold">Agent 管理</h1>
-          </div>
-        </div>
-        <div className="flex items-center gap-1">
-          <CreateAgentDialog />
-        </div>
-      </div>
+      <PageHeader
+        title={<>Agent 管理</>}
+        back={{ to: "/me", label: "返回我的" }}
+        actions={
+          <>
+            <div className="flex items-center gap-1">
+              <CreateAgentDialog />
+            </div>
+          </>
+        }
+      />
 
       <div className="flex flex-wrap items-center gap-1">
         {STATUS_FILTERS.map((item) => (
@@ -233,11 +216,29 @@ export function AgentsPage() {
         </div>
       ) : agentsQuery.error ? (
         <Card>
-          <CardContent><ErrorState message={agentsQuery.error?.message} onRetry={() => void agentsQuery.refetch()} /></CardContent>
+          <CardContent>
+            <ErrorState
+              message={agentsQuery.error?.message}
+              onRetry={() => void agentsQuery.refetch()}
+            />
+          </CardContent>
         </Card>
       ) : agents.length === 0 ? (
         <Card>
-          <CardContent><EmptyState message={status === "all" ? "还没有 agent" : "没有符合条件的 agent"} action={status === "all" ? <CreateAgentDialog /> : <Button variant="outline" size="sm" onClick={() => setStatus("all")}>清除筛选</Button>} /></CardContent>
+          <CardContent>
+            <EmptyState
+              message={status === "all" ? "还没有 agent" : "没有符合条件的 agent"}
+              action={
+                status === "all" ? (
+                  <CreateAgentDialog />
+                ) : (
+                  <Button variant="outline" size="sm" onClick={() => setStatus("all")}>
+                    清除筛选
+                  </Button>
+                )
+              }
+            />
+          </CardContent>
         </Card>
       ) : (
         <div className="space-y-2">

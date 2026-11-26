@@ -1,5 +1,6 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
-import { Bot, ChevronLeft, ChevronRight, Wallet } from "lucide-react";
+import { Bot, ChevronRight, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { ErrorState } from "@/components/market/data-state";
@@ -31,31 +32,23 @@ export function AccountsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            aria-label="返回我的"
-          >
-            <Link to="/me">
-              <ChevronLeft className="size-4" />
-            </Link>
-          </Button>
-          <h1 className="text-base font-semibold">股票账户</h1>
-        </div>
-        <div className="flex items-center gap-3">
-          <div className="text-right text-[11px] tabular-nums text-muted-foreground">
-            <div>池中可用 {poolText(poolQuery.data?.available_capital)}</div>
-            <div>已分配 {poolText(poolQuery.data?.allocated_capital)}</div>
-          </div>
-          <Button asChild size="sm" variant="outline">
-            <Link to="/capital">我的本金</Link>
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        title={<>股票账户</>}
+        back={{ to: "/me", label: "返回我的" }}
+        actions={
+          <>
+            <div className="flex items-center gap-3">
+              <div className="text-right text-[11px] tabular-nums text-muted-foreground">
+                <div>池中可用 {poolText(poolQuery.data?.available_capital)}</div>
+                <div>已分配 {poolText(poolQuery.data?.allocated_capital)}</div>
+              </div>
+              <Button asChild size="sm" variant="outline">
+                <Link to="/capital">我的本金</Link>
+              </Button>
+            </div>
+          </>
+        }
+      />
 
       <div className="flex items-center gap-2">
         <Button

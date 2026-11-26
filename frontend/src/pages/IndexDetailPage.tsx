@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Link, useParams } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
@@ -36,8 +37,26 @@ export function IndexDetailPage() {
   const meta = INDEX_ITEMS.find((item) => item.key === key);
   const history = useIndexHistory((meta?.key ?? "sh") as IndexKey, 250);
   const snapshot = useIndexSnapshot();
-  if (history.isError) return <ErrorState message={history.error?.message} onRetry={() => void history.refetch()} />;
-  if (snapshot.isError) return <ErrorState message={snapshot.error?.message} onRetry={() => void snapshot.refetch()} />;
+  if (history.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="指数详情" back={{ to: "/market" }} />
+        <ErrorState
+          message={history.error?.message}
+          onRetry={() => void history.refetch()}
+        />
+      </div>
+    );
+  if (snapshot.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="指数详情" back={{ to: "/market" }} />
+        <ErrorState
+          message={snapshot.error?.message}
+          onRetry={() => void snapshot.refetch()}
+        />
+      </div>
+    );
   const bars = history.data?.fact?.bars ?? [];
   const quote = snapshot.data?.fact?.indexes.find((item) => item.key === key);
   const stats = summarize(bars);
@@ -48,27 +67,27 @@ export function IndexDetailPage() {
 
   if (!meta) {
     return (
-      <Card>
-        <CardContent className="space-y-3 text-sm">
-          <p>未知指数：{key}</p>
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/market">
-              <ArrowLeft /> 返回行情
-            </Link>
-          </Button>
-        </CardContent>
-      </Card>
+      <div className="space-y-4">
+        <PageHeader title="指数详情" back={{ to: "/market" }} />
+        <Card>
+          <CardContent className="space-y-3 text-sm">
+            <p>未知指数：{key}</p>
+            <Button variant="outline" size="sm" asChild>
+              <Link to="/market">
+                <ArrowLeft /> 返回行情
+              </Link>
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
     );
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
+      <PageHeader title="指数详情" back={{ to: "/market" }} />
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="ghost" size="sm" asChild>
-          <Link to="/market">
-            <ArrowLeft /> 返回行情
-          </Link>
-        </Button>
+
         <div className="flex items-center gap-1 rounded-md bg-muted p-0.5">
           {INDEX_ITEMS.map((item) => (
             <Link

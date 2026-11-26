@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -564,20 +565,26 @@ export function AdminContestsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-base font-semibold">比赛管理</h1>
-          <p className="text-xs text-muted-foreground">
-            建赛、结算、取消都在这里；参赛者端只能报名、取消报名、退赛。
-          </p>
-        </div>
-        <CreateContestDialog
-          onCreated={() => {
-            setSelectedId(null);
-            void list.refetch();
-          }}
-        />
-      </div>
+      <PageHeader
+        title={<>比赛管理</>}
+        description={
+          <>
+            <p className="text-xs text-muted-foreground">
+              建赛、结算、取消都在这里；参赛者端只能报名、取消报名、退赛。
+            </p>
+          </>
+        }
+        actions={
+          <>
+            <CreateContestDialog
+              onCreated={() => {
+                setSelectedId(null);
+                void list.refetch();
+              }}
+            />
+          </>
+        }
+      />
 
       {list.isLoading ? (
         <Skeleton className="h-40 w-full" />

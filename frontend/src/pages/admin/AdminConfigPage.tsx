@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -194,6 +195,7 @@ export function AdminConfigPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="配置中心" />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
           {groups.map((value) => (

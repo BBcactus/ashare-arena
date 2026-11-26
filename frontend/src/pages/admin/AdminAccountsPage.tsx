@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -152,6 +153,7 @@ export function AdminAccountsPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="账户管理" />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
           {FILTERS.map((item) => (
@@ -448,7 +450,6 @@ function RenameButton({
     </Dialog>
   );
 }
-
 
 function BindButton({
   account,

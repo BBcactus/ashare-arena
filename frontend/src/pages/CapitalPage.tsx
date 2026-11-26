@@ -1,11 +1,6 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
-import {
-  ArrowDownToLine,
-  ArrowUpFromLine,
-  ChevronLeft,
-  Plus,
-  Wallet,
-} from "lucide-react";
+import { ArrowDownToLine, ArrowUpFromLine, Plus, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { DepositButton } from "@/components/capital/deposit-dialog";
@@ -151,54 +146,52 @@ export function CapitalPage() {
 
   if (poolQuery.isLoading) {
     return (
-      <div className="space-y-3">
-        <Skeleton className="h-28 w-full" />
-        <Skeleton className="h-48 w-full" />
+      <div className="space-y-4">
+        <PageHeader title="我的本金" />
+        <div className="space-y-3">
+          <Skeleton className="h-28 w-full" />
+          <Skeleton className="h-48 w-full" />
+        </div>
       </div>
     );
   }
 
   if (poolQuery.isError) {
     return (
-      <ErrorState
-        message={`读不到本金池：${(poolQuery.error as Error).message}`}
-        onRetry={() => void poolQuery.refetch()}
-      />
+      <div className="space-y-4">
+        <PageHeader title="我的本金" />
+        <ErrorState
+          message={`读不到本金池：${(poolQuery.error as Error).message}`}
+          onRetry={() => void poolQuery.refetch()}
+        />
+      </div>
     );
   }
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            aria-label="返回我的"
-          >
-            <Link to="/me">
-              <ChevronLeft className="size-4" />
-            </Link>
-          </Button>
-          <h1 className="text-base font-semibold">我的本金</h1>
-        </div>
-        <div className="flex items-center gap-2">
-          <DepositButton />
-          <Button
-            size="sm"
-            onClick={() => {
-              setError("");
-              setCreateOpen(true);
-            }}
-            disabled={atAccountLimit || createMax <= 0}
-          >
-            <Plus className="mr-1 size-3.5" />
-            新建账户
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        title={<>我的本金</>}
+        back={{ to: "/me", label: "返回我的" }}
+        actions={
+          <>
+            <div className="flex items-center gap-2">
+              <DepositButton />
+              <Button
+                size="sm"
+                onClick={() => {
+                  setError("");
+                  setCreateOpen(true);
+                }}
+                disabled={atAccountLimit || createMax <= 0}
+              >
+                <Plus className="mr-1 size-3.5" />
+                新建账户
+              </Button>
+            </div>
+          </>
+        }
+      />
 
       <Card>
         <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-4">

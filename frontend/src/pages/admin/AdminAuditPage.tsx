@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Fragment, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -140,6 +141,7 @@ export function AdminAuditPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="审计日志" />
       <div className="flex flex-wrap items-center gap-2">
         <Input
           className="h-8 w-44"

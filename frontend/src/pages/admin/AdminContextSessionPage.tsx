@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * 上下文管理 · 会话详情（item 243 S3）。
@@ -15,16 +16,8 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Link, useParams, useSearchParams } from "react-router-dom";
-import {
-  ArrowLeft,
-  ChevronDown,
-  ChevronUp,
-  GitCompare,
-  Inbox,
-  ShieldAlert,
-  Wrench,
-} from "lucide-react";
+import { useParams, useSearchParams } from "react-router-dom";
+import { ChevronDown, ChevronUp, GitCompare, Inbox, ShieldAlert, Wrench } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -795,18 +788,46 @@ export function AdminContextSessionPage() {
     );
   };
 
-  if (me.isLoading) return <Skeleton className="h-40 w-full" />;
+  if (me.isLoading)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="上下文会话" back={{ to: "/admin/agents" }} />
+        <Skeleton className="h-40 w-full" />
+      </div>
+    );
   if (!canRead) {
-    return <EmptyCard state={contextEmptyState("permission")} icon={ShieldAlert} />;
+    return (
+      <div className="space-y-4">
+        <PageHeader title="上下文会话" back={{ to: "/admin/agents" }} />
+        <EmptyCard state={contextEmptyState("permission")} icon={ShieldAlert} />
+      </div>
+    );
   }
   if (isUngroupedSession(sessionKey)) {
-    return <EmptyCard state={contextEmptyState("ungrouped-retired")} />;
+    return (
+      <div className="space-y-4">
+        <PageHeader title="上下文会话" back={{ to: "/admin/agents" }} />
+        <EmptyCard state={contextEmptyState("ungrouped-retired")} />
+      </div>
+    );
   }
-  if (session.isLoading && !session.data) return <Skeleton className="h-64 w-full" />;
+  if (session.isLoading && !session.data)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="上下文会话" back={{ to: "/admin/agents" }} />
+        <Skeleton className="h-64 w-full" />
+      </div>
+    );
   if (session.isError) {
     const status = session.error instanceof AdminApiError ? session.error.status : 0;
     return (
-      <ErrorState message={status === 404 ? "没有这个会话" : session.error.message} onRetry={() => void session.refetch()} />
+      <div className="space-y-4">
+        <PageHeader title="上下文会话" back={{ to: "/admin/agents" }} />
+        <ErrorState
+          message={status === 404 ? "没有这个会话" : session.error.message}
+          onRetry={() => void session.refetch()}
+        />
+      </div>
     );
   }
   const detail = session.data;
@@ -817,14 +838,7 @@ export function AdminContextSessionPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center gap-2">
-        <Button asChild size="sm" variant="ghost">
-          <Link to={`/admin/agents/${agentId}?tab=context`}>
-            <ArrowLeft />
-            返回上下文管理
-          </Link>
-        </Button>
-      </div>
+      <PageHeader title="上下文会话" back={{ to: `/admin/agents/${agentId}?tab=context` }} />
 
       <Card>
         <CardHeader>

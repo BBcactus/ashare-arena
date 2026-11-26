@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { ErrorState } from "@/components/market/data-state";
 import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -326,8 +327,23 @@ export function AdminDatasourcesPage() {
       }));
   }, [editing, draft]);
 
-  if (me.isError) return <ErrorState message={me.error?.message} onRetry={() => void me.refetch()} />;
-  if (scheduler.isError) return <ErrorState message={scheduler.error?.message} onRetry={() => void scheduler.refetch()} />;
+  if (me.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="数据接口" />
+        <ErrorState message={me.error?.message} onRetry={() => void me.refetch()} />
+      </div>
+    );
+  if (scheduler.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="数据接口" />
+        <ErrorState
+          message={scheduler.error?.message}
+          onRetry={() => void scheduler.refetch()}
+        />
+      </div>
+    );
   const intervalLimit = editing?.limits.interval_seconds;
   const intervalInvalid =
     draft !== null &&
@@ -368,6 +384,7 @@ export function AdminDatasourcesPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="数据接口" />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
           <Button

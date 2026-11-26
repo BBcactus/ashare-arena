@@ -1,8 +1,9 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Bot, Check, ChevronsUpDown, Link2, Power, RefreshCw, Search } from "lucide-react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Bot, Check, ChevronsUpDown, Link2, Power, RefreshCw, Search } from "lucide-react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Markdown } from "@/components/ui/markdown";
@@ -1172,30 +1173,39 @@ export function AdminAgentDetailPage() {
   };
 
   if (agentId === null) {
-    return <p className="text-sm text-destructive">Agent 编号无效。</p>;
+    return (
+      <div className="space-y-4">
+        <PageHeader title="Agent 详情" />
+        <p className="text-sm text-destructive">Agent 编号无效。</p>
+      </div>
+    );
   }
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <Button asChild variant="outline" size="sm">
-          <Link to="/admin/agents"><ArrowLeft />返回 Agent 管理</Link>
-        </Button>
-        {detail.data ? (
-          <div className="flex min-w-0 items-center gap-2">
-            <h1 className="truncate text-xl font-semibold">{detail.data.name}</h1>
-            <LivenessBadge value={detail.data.liveness} />
-            {detail.data.status !== "active" ? <StatusBadge value={detail.data.status} /> : null}
-          </div>
-        ) : <h1 className="text-xl font-semibold">Agent 详情</h1>}
-      </div>
+      <PageHeader
+        title={detail.data?.name ?? "Agent 详情"}
+        back={{ to: "/admin/agents", label: "返回 Agent 管理" }}
+        badges={
+          detail.data ? (
+            <>
+              <LivenessBadge value={detail.data.liveness} />
+              {detail.data.status !== "active" ? (
+                <StatusBadge value={detail.data.status} />
+              ) : null}
+            </>
+          ) : null
+        }
+      />
 
       {detail.isLoading ? (
         <Skeleton className="h-64 w-full" />
       ) : detail.isError || !detail.data ? (
-        <Card><CardContent className="text-sm text-destructive">
-          {(detail.error as Error | null)?.message ?? "找不到这个 Agent。"}
-        </CardContent></Card>
+        <Card>
+          <CardContent className="text-sm text-destructive">
+            {(detail.error as Error | null)?.message ?? "找不到这个 Agent。"}
+          </CardContent>
+        </Card>
       ) : (
         <Tabs value={tab} onValueChange={changeTab} className="space-y-4">
           <TabsList className="h-auto flex-wrap justify-start">
@@ -1286,6 +1296,7 @@ export function AdminAgentsPage() {
 
   return (
     <Card>
+      <PageHeader title="Agent 管理" />
       <CardHeaderRow>
         <CardTitle className="text-base">Agent 管理</CardTitle>
         <div className="flex items-center gap-2">

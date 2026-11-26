@@ -1,0 +1,11 @@
+﻿{
+  "id": "da0222ac-961b-42c3-a2a4-5ce9103353e0",
+  "ok": true,
+  "result": {
+    "result": "/market",
+    "origin": "http://127.0.0.1:5188/market"
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

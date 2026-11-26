@@ -1,5 +1,6 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useState, type ReactNode } from "react";
-import { Bot, ChevronLeft } from "lucide-react";
+import { Bot } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 
 import { OrderPanel } from "@/components/portfolio/order-panel";
@@ -93,76 +94,74 @@ export function AccountDetailPage() {
   };
 
   if (detail.isLoading) {
-    return <Skeleton className="h-64 w-full" />;
+    return (
+      <div className="space-y-4">
+        <PageHeader title="账户详情" back={{ to: "/me/accounts" }} />
+        <Skeleton className="h-64 w-full" />
+      </div>
+    );
   }
 
   if (detail.isError) {
     return (
-      <ErrorState
-        message={`读不到这个账户：${(detail.error as Error).message}`}
-        onRetry={() => void detail.refetch()}
-      />
+      <div className="space-y-4">
+        <PageHeader title="账户详情" back={{ to: "/me/accounts" }} />
+        <ErrorState
+          message={`读不到这个账户：${(detail.error as Error).message}`}
+          onRetry={() => void detail.refetch()}
+        />
+      </div>
     );
   }
 
   if (!account) {
     return (
-      <Card>
-        <CardContent className="text-sm text-muted-foreground">
-          找不到这个账户。
-          <Link to="/me/accounts" className="ml-1 underline">
-            回列表
-          </Link>
-        </CardContent>
-      </Card>
+      <div className="space-y-4">
+        <PageHeader title="账户详情" back={{ to: "/me/accounts" }} />
+        <Card>
+          <CardContent className="text-sm text-muted-foreground">
+            找不到这个账户。
+            <Link to="/me/accounts" className="ml-1 underline">
+              回列表
+            </Link>
+          </CardContent>
+        </Card>
+      </div>
     );
   }
 
   return (
     <TooltipProvider delayDuration={200}>
       <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            aria-label="返回账户列表"
-          >
-            <Link to="/me/accounts">
-              <ChevronLeft className="size-4" />
-            </Link>
-          </Button>
-          <div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <h1 className="text-base font-semibold">{account.name}</h1>
-              {account.archived ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span className="inline-flex" tabIndex={0}>
-                      <Badge
-                        variant="outline"
-                        className="text-[10px] font-normal"
-                      >
-                        已归档
-                      </Badge>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>不参与汇总，也不能下单</TooltipContent>
-                </Tooltip>
-              ) : (
-                <Badge variant="secondary" className="text-[10px] font-normal">
-                  可用
-                </Badge>
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              #{account.account_id}
-            </p>
-          </div>
-        </div>
-      </div>
+      <PageHeader
+        title={<>{account.name}</>}
+        back={{ to: "/me/accounts", label: "返回账户列表" }}
+        badges={
+          <>
+            {account.archived ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex" tabIndex={0}>
+                    <Badge variant="outline" className="text-[10px] font-normal">
+                      已归档
+                    </Badge>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>不参与汇总，也不能下单</TooltipContent>
+              </Tooltip>
+            ) : (
+              <Badge variant="secondary" className="text-[10px] font-normal">
+                可用
+              </Badge>
+            )}
+          </>
+        }
+        description={
+          <>
+            <p className="text-xs text-muted-foreground">#{account.account_id}</p>
+          </>
+        }
+      />
       <Card>
         <CardHeader>
           <CardTitle className="text-sm">账户概览</CardTitle>

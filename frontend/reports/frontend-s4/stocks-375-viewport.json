@@ -1,0 +1,13 @@
+﻿{
+  "id": "a10f465d-a86a-47c9-8653-435411c7425e",
+  "ok": true,
+  "result": {
+    "width": 375,
+    "height": 900,
+    "deviceScaleFactor": 1,
+    "mobile": false
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

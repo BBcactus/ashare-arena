@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState } from "@/components/market/data-state";
 import { Fragment, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -127,6 +128,7 @@ export function AdminEventsPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="事件管理" />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Tabs value={tab} onValueChange={(value) => setTab(value as EventsTabKey)}>
           <TabsList>
