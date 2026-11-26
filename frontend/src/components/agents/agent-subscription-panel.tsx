@@ -373,7 +373,7 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
                   title={item?.description}
                   onClick={() => adopt([pattern])}
                 >
-                  <Plus className="size-3" />
+                  <Plus />
                   {item?.label ?? pattern}
                   <span className="font-mono text-[10px] text-muted-foreground">
                     {pattern}

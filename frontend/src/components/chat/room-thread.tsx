@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
+import { Badge, chipClass } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AttachmentList } from "@/components/chat/attachments";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
@@ -133,7 +133,7 @@ function DigestActivity({
       <div className="flex justify-center">
         <button
           type="button"
-          className="flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted/80"
+          className={cn("flex items-center gap-1.5 rounded-full bg-muted text-muted-foreground transition-colors hover:bg-muted/80", chipClass)}
           aria-expanded={open}
           onClick={() => setOpen((value) => !value)}
         >
@@ -198,7 +198,7 @@ function NoopActivity({
       className="flex justify-center py-1"
       data-message-id={message.id}
     >
-      <span className="flex max-w-[min(680px,92%)] items-center gap-1.5 rounded-full border border-dashed px-2.5 py-1 text-[11px] text-muted-foreground">
+      <span className={cn("flex max-w-[min(680px,92%)] items-center gap-1.5 rounded-full border border-dashed text-muted-foreground", chipClass)}>
         <MinusCircle className="size-3 shrink-0" />
         <span className="shrink-0">{names.get(agentId) ?? `agent#${agentId}`} 已跳过</span>
         {reason ? (
@@ -264,7 +264,7 @@ function MessageRow({
         className="flex justify-center py-1"
         data-message-id={message.id}
       >
-        <span className="rounded-full bg-muted px-2.5 py-1 text-[11px] text-muted-foreground">
+        <span className={cn("rounded-full bg-muted text-muted-foreground", chipClass)}>
           {message.content}
         </span>
       </div>
@@ -468,7 +468,7 @@ export function RoomThread({
     <div ref={scrollerRef} className="flex-1 overflow-y-auto px-2 py-3 sm:px-4" data-chat-scroller>
       {woken.length > 0 ? (
         <div className="mb-2 flex justify-center">
-          <span className="rounded-full bg-primary/10 px-2.5 py-1 text-[11px] text-primary">
+          <span className={cn("rounded-full bg-primary/10 text-primary", chipClass)}>
             {woken.length} 个 agent 已接收，正在处理…
           </span>
         </div>

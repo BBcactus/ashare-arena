@@ -146,7 +146,7 @@ export function IdentityRail({
               className="size-9 rounded-xl"
               onClick={onConnectAgent}
             >
-              <Plus className="size-4" />
+              <Plus />
             </Button>
           </TooltipTrigger>
           <TooltipContent side="right">接入 agent</TooltipContent>

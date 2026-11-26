@@ -1,6 +1,7 @@
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useEffect, useState } from "react";
+import { Plus } from "lucide-react";
 import {
   useMutation,
   useQueries,
@@ -878,6 +879,7 @@ export function AdminStrategyPage() {
             <CardHeaderRow>
               <CardTitle>角色</CardTitle>
               <Button size="sm" onClick={openRoleCreate}>
+                <Plus />
                 新建角色
               </Button>
             </CardHeaderRow>
@@ -1001,6 +1003,7 @@ export function AdminStrategyPage() {
             <CardHeaderRow>
               <CardTitle>打法</CardTitle>
               <Button size="sm" onClick={openPlaybookCreate}>
+                <Plus />
                 新建打法
               </Button>
             </CardHeaderRow>

@@ -185,7 +185,7 @@ export function CapitalPage() {
                 }}
                 disabled={atAccountLimit || createMax <= 0}
               >
-                <Plus className="mr-1 size-3.5" />
+                <Plus />
                 新建账户
               </Button>
             </div>

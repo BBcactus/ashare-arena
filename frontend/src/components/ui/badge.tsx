@@ -33,4 +33,12 @@ function Badge({ className, variant, ...props }: BadgeProps) {
   )
 }
 
+/**
+ * 筛选 chip 的两种尺寸（口径见 docs/standards/ui-components.md §3、§5）。
+ * 只有常态 11px 与小号 10px 两档，padding 固定 `px-2 py-0.5`；
+ * 形状（rounded-full / rounded-md）与配色留给调用点，这里只锁尺寸。
+ */
+export const chipClass = "px-2 py-0.5 text-[11px]";
+export const chipSmClass = "px-2 py-0.5 text-[10px]";
+
 export { Badge, badgeVariants }

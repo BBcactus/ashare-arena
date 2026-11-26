@@ -1,5 +1,6 @@
 import { PageHeader } from "@/components/layout/page-header";
 import { useMemo, useState } from "react";
+import { Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Badge } from "@/components/ui/badge";
@@ -64,6 +65,7 @@ export function AdminAccountsPage() {
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<Filter>("all");
   const [createOpen, setCreateOpen] = useState(false);
+  const [removeTarget, setRemoveTarget] = useState<AdminAccount | null>(null);
   const [principalId, setPrincipalId] = useState<number | null>(null);
   const [name, setName] = useState("");
   const [capital, setCapital] = useState("1000000");
@@ -130,7 +132,10 @@ export function AdminAccountsPage() {
   });
   const remove = useMutation({
     mutationFn: deleteAdminAccount,
-    onSuccess: () => void refresh(),
+    onSuccess: () => {
+      setRemoveTarget(null);
+      void refresh();
+    },
   });
   const bind = useMutation({
     mutationFn: ({ id, agentId }: { id: number; agentId: number }) =>
@@ -168,6 +173,7 @@ export function AdminAccountsPage() {
           ))}
         </div>
         <Button size="sm" onClick={() => setCreateOpen(true)}>
+          <Plus />
           新建账户
         </Button>
       </div>
@@ -302,13 +308,8 @@ export function AdminAccountsPage() {
                           className="text-destructive"
                           disabled={remove.isPending}
                           onClick={() => {
-                            if (
-                              window.confirm(
-                                "删除后不可恢复；有交易记录的账户只能归档。"
-                              )
-                            ) {
-                              remove.mutate(account.account_id);
-                            }
+                            remove.reset();
+                            setRemoveTarget(account);
                           }}
                         >
                           删除
@@ -392,6 +393,39 @@ export function AdminAccountsPage() {
               onClick={() => create.mutate()}
             >
               {create.isPending ? "创建中…" : "创建"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={removeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoveTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>删除账户</DialogTitle>
+            <DialogDescription>
+              {removeTarget ? `「${removeTarget.name}」删除后不可恢复；有交易记录的账户只能归档。` : ""}
+            </DialogDescription>
+          </DialogHeader>
+          {remove.isError ? (
+            <p className="text-xs text-destructive">{(remove.error as Error).message}</p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRemoveTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={remove.isPending}
+              onClick={() => {
+                if (removeTarget) remove.mutate(removeTarget.account_id);
+              }}
+            >
+              {remove.isPending ? "删除中…" : "确认删除"}
             </Button>
           </DialogFooter>
         </DialogContent>

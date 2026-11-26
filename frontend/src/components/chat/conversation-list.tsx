@@ -246,7 +246,7 @@ export function ConversationList({
           className="w-full justify-start gap-2 text-xs"
           onClick={onCreateRoom}
         >
-          <Plus className="size-3.5" />
+          <Plus />
           建群
         </Button>
         <Button

@@ -1,6 +1,7 @@
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Link } from "react-router-dom";
 
+import { chipSmClass } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
@@ -14,7 +15,7 @@ function AsOfBadge({ item }: { item: IndexSnapshotItem }) {
   if (!item.stale || !item.as_of) return null;
   return (
     <span
-      className="rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground"
+      className={cn("rounded bg-muted font-normal text-muted-foreground", chipSmClass)}
       title={`最新数据日 ${item.as_of}`}
     >
       截至 {formatBeijingMonthDay(item.as_of)}

@@ -141,7 +141,7 @@ export function AgentConnectDialog({
             <CreateAgentDialog
               trigger={
                 <Button type="button" variant="outline">
-                  <Plus className="mr-1 size-4" />
+                  <Plus />
                   新建
                 </Button>
               }

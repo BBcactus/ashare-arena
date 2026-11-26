@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 
+import { chipClass } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 
 interface BeijingParts {
@@ -54,7 +55,8 @@ export function MarketSession() {
       <span className="tabular-nums">{parts.date}</span>
       <span
         className={cn(
-          "rounded-full px-2 py-0.5 text-[11px]",
+          "rounded-full",
+          chipClass,
           session.tone === "open" && "bg-up/10 text-up",
           session.tone === "break" && "bg-muted text-muted-foreground",
           session.tone === "closed" && "bg-muted text-muted-foreground"

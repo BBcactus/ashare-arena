@@ -2,7 +2,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, Check, ChevronsUpDown, Link2, Power, RefreshCw, Search } from "lucide-react";
+import { Bot, Check, ChevronsUpDown, Link2, Power, RefreshCw } from "lucide-react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
@@ -34,6 +34,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
+import { SearchInput } from "@/components/ui/search-input";
 import { Label } from "@/components/ui/label";
 import { Pagination } from "@/components/ui/pagination";
 import { Separator } from "@/components/ui/separator";
@@ -1300,18 +1301,15 @@ export function AdminAgentsPage() {
       <CardHeaderRow>
         <CardTitle className="text-base">Agent 管理</CardTitle>
         <div className="flex items-center gap-2">
-          <div className="relative">
-            <Search className="absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={keyword}
-              onChange={(event) => {
-                setKeyword(event.target.value);
-                setPage(1);
-              }}
-              placeholder="名称 / 角色"
-              className="h-8 w-44 pl-7"
-            />
-          </div>
+          <SearchInput
+            value={keyword}
+            onChange={(event) => {
+              setKeyword(event.target.value);
+              setPage(1);
+            }}
+            placeholder="名称 / 角色"
+            aria-label="搜索 agent 名称或角色"
+          />
           <div className="flex items-center gap-1">
             {[
               { value: "", label: "全部" },

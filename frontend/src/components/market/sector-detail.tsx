@@ -7,6 +7,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Sparkline } from "@/components/market/sparkline";
+import { chipSmClass } from "@/components/ui/badge";
 import { CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { changeClass, formatAmount, formatRatioPct, toNumber } from "@/lib/format";
 import type { SectorProfileFact } from "@/lib/types";
@@ -41,7 +42,7 @@ export function SectorDetail({
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle className="text-sm">{board.board_name}</CardTitle>
           <span className="text-[11px] text-muted-foreground">{board.board_code}</span>
-          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+          <span className={cn("rounded bg-muted text-muted-foreground", chipSmClass)}>
             {board.kind === "concept" ? "概念" : "行业"}
           </span>
         </div>
