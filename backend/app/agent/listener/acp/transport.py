@@ -33,6 +33,7 @@ from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_INLINE,
     SYSTEM_CHANNEL_REUSED,
     PromptSystemUnavailable,
+    SystemPromptState,
     system_prompt_channel,
 )
 from app.agent.listener.runner import (
@@ -67,6 +68,10 @@ MAX_SOURCE_ID_CHARS = 200
 TextSink = Callable[[str], Awaitable[None]]
 JsonSink = Callable[[dict[str, Any]], Awaitable[None]]
 UsageSink = Callable[[TokenUsage], Awaitable[None]]
+#: 通道决定后的回调（item 227/243）：通道 + 本轮实际用的会话 + load 是否失败。
+#: 与 `listener.transport.SystemPromptSink` 同形——那条是边界层的定义，这里不能反向
+#: 导入（`listener → acp` 单向），所以各自声明一份。
+SystemPromptSink = Callable[[SystemPromptState], Awaitable[None]]
 
 
 def supports_system_prompt_append(capabilities: object) -> bool:
@@ -792,7 +797,7 @@ async def run_acp_streaming(
     prompt_dynamic: str = "",
     resume_prompt_dynamic: str = "",
     system_mode: str = "auto",
-    on_system_prompt: TextSink | None = None,
+    on_system_prompt: SystemPromptSink | None = None,
     mcp_servers: Sequence[Mapping[str, Any]] = (),
     env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_RUN_TIMEOUT_SECONDS,
@@ -1136,6 +1141,8 @@ async def run_acp_streaming(
         acp_session_id = ""
         # item 227：本轮 static 段实际走的通道（inline / acp_session_new / reused）。
         system_channel = SYSTEM_CHANNEL_INLINE
+        # item 243 S1b：`session/load` 失败、已退回 `session/new` 全量（回退率要能算）
+        load_failed = False
         # 跨轮复用：先 `session/load` 接上一轮的 adapter 会话（协议见 ACP v1
         # session-setup#loading-sessions，参数 {cwd, mcpServers, sessionId}）。
         # 复用只是省一次上下文重灌，失败必须降级而不是让本轮失败。
@@ -1197,6 +1204,9 @@ async def run_acp_streaming(
                         resume_session_id,
                         redact_secrets(str(exc)) or exc.__class__.__name__,
                     )
+                    # 复用过闸通过、但 `session/load` 真的失败了——这是「回退全量」的
+                    # 唯一来源，记下来才能算回退率（超时那条路径直接换进程重跑，另算）。
+                    load_failed = True
                     if on_progress is not None:
                         await on_progress("上一轮会话不可用，已新开本轮会话")
         if not acp_session_id:
@@ -1255,9 +1265,17 @@ async def run_acp_streaming(
         )
         # 回放窗口到此为止：历史已经在上面丢弃，之后 adapter 发的才是本轮新内容
         status["suppress_updates"] = False
-        # item 227：通道已定（static 上 system / 动态段留用户消息），先回调给审计侧
+        # item 227：通道已定（static 上 system / 动态段留用户消息），先回调给审计侧。
+        # item 243 S1b：连「本轮实际用了哪个会话」一起回传——审计要按会话聚合，
+        # 而会话号只有这里（`session/new` / `session/load` 的返回）才知道。
         if on_system_prompt is not None:
-            await on_system_prompt(system_channel)
+            await on_system_prompt(
+                SystemPromptState(
+                    channel=system_channel,
+                    context_session_id=acp_session_id,
+                    load_failed=load_failed,
+                )
+            )
         used_resume = bool(status["session_reused"] and resume_prompt)
         prompt_text = resume_prompt if used_resume else prompt
         if system_channel != SYSTEM_CHANNEL_INLINE:

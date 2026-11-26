@@ -735,13 +735,16 @@ content_chars         int
 content_sha256        char(64)         -- 服务端重算，不信任客户端
 truncated             boolean
 sections              jsonb            -- [{key,title,source,start,end,truncated}]
-session               jsonb            -- 会话事实（prefix/turns/tokens/reuse_verdict/rotate_reason…）
+session               jsonb            -- 会话事实（prefix/turns/tokens/reuse_verdict/rotate_reason/load_failed…）
+context_session_id    text NULL        -- 本轮实际用的 CLI 会话 id（ACP session/load|new 的 id、CLI --resume 的 id）
 reported_at           timestamptz      -- listener 组装时刻
 ingested_at           timestamptz      -- 服务端落库时刻
 UNIQUE (agent_id, session_id, variant, attempt)          -- 幂等键，重复上报 created=false
 CREATE INDEX ix_run_prompt_agent_time (agent_id, ingested_at DESC, id DESC)
 CREATE INDEX ix_run_prompt_session (session_id)
 CREATE INDEX ix_run_prompt_sha (content_sha256)
+CREATE INDEX ix_run_prompt_context_session (agent_id, context_session_id, ingested_at DESC)
+CREATE INDEX ix_run_prompt_batch (batch_id)
 ```
 
 > **为什么存正文**：owner 现在只能登 agent 的机器翻 `.arena-runs/.../prompt.md`；按轮次落库后，
@@ -751,6 +754,14 @@ CREATE INDEX ix_run_prompt_sha (content_sha256)
 > **幂等键为什么是四元组**：同一轮重试会生成新的 `prompt.retryN.md`，`attempt` 区分后才不会把重试
 > 覆盖掉首轮；`variant` 区分全量与续用两份。服务端 `INSERT ... ON CONFLICT DO NOTHING`，重复上报返回
 > 已存在的 `id` + `created=false`，listener 不因重复而报错。
+>
+> **`context_session_id` 为什么不回填**（item 243 S1b）：它要的是**完整**的 CLI 会话 id（ACP
+> `session/new` 返回的 id / `session/load` 复用的 id / CLI `--resume` 的 id），历史行只有
+> `session->>'prefix'` 那 8 位。拿前缀去凑会被当成「同一个会话」，比「不知道」更坏——所以老行留
+> NULL，读侧显示「未分组（老 listener）」。
+>
+> **`session->>'load_failed'`**：`session/load` 失败回退 `session/new` 时置真。它是回退率的分子——
+> 复用闸通过但会话接不上，和「判定换会话」是两回事，不分开就永远算不出真实回退率。
 
 ## 3. 身份与接入（identity）
 

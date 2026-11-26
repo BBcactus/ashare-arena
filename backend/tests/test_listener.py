@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from app.agent.listener.daemon import FileLock
-from app.agent.listener.prompt import WakeContext, build_prompt
+from app.agent.listener.prompt import WakeContext, build_prompt, split_prompt
 from app.agent.listener.runner import PRESETS, CliPreset, run_cli, run_cli_streaming
 
 
@@ -68,9 +68,12 @@ def test_prompt_held_allows_limited_autonomy_in_continuous_session() -> None:
     assert "连续竞价" in held and "自主下单" in held
     assert "09:30–11:30 / 13:00–14:57" in held
     assert "撤单" in held
-    assert "order_place`（本次 held" in held
+    # item 243 S1a：这句是「当次授权」，必须活在 situation（动态段）；静态段里一个字都没有
+    assert "本次 held 额外限制" in held
+    assert "risk.autoexec_disabled" in held
+    assert "本次 held 额外限制" not in split_prompt(_ctx(access="held")).static
     assert "当次授权：full" in full
-    assert "（本次 held" not in full
+    assert "本次 held 额外限制" not in full
 
 
 def test_prompt_held_quota_comes_from_context() -> None:

@@ -213,6 +213,10 @@ class PromptReportBody(BaseModel):
         "acp_session_new", "cli_flag", "inline", "reused"
     ] | None = None
     system_chars: int | None = Field(None, ge=0)
+    #: 本轮**实际使用**的 CLI 会话 id（item 243 S1b）。**可空**：inline / 起进程就
+    #: 失败时真的没有会话；老 listener 也不传——落 NULL，读侧显示「未分组」，
+    #: 不拿 8 位 prefix 编一个（那个前缀只够定位、不够分组）。
+    context_session_id: str | None = Field(None, max_length=200)
 
 
 class ChatAttachmentBody(BaseModel):

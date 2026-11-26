@@ -1453,7 +1453,15 @@ acp」的分派。outbox 的落盘与补发仍由 `TurnWriter` 负责（§17）�
 - **长度守卫**：static ≥ 20000 字一律退回 inline 并打 warning（常量段涨这么大说明有人塞了动态内容）。
 - **审计**：这一轮走哪条通道会随 prompt 快照上报（`run_prompt.system_channel` / `system_chars`，
   通道取值 `inline` / `cli_flag` / `acp_session_new` / `reused`），后台 Prompt 审计 tab 的徽章就来自这两列；
-  老 listener 不传时为空，页面不画徽章。
+  老 listener 不传时为空，页面不画徽章。**同一份快照还带 `context_session_id`（item 243 S1b）**——
+  本轮实际用的 CLI 会话 id（ACP 是 `session/new` 返回的或 `session/load` 复用的 id，CLI 是 `--resume`
+  的 id，没有会话就是 NULL），以及 `session.load_failed`（`session/load` 失败回退新开会话时置真）。
+  传输层把这三件事一起放进 `SystemPromptState` 回调给 daemon——它们本来就是「spawn 前那一刻」的同一份
+  事实，多一条上报路径只会多一个能漂移的地方。
+- **静态段不许随授权变**（item 243 S1a）：`who` / `tools` / `closing` 三段只由角色、mandate、工具表、
+  收尾契约决定；`access`（`full` / `held`）是「这一轮能干什么」，属于 `situation`（dynamic）。
+  混进去的后果是 `static_hash` 每次换唤醒来源就翻转 → 判「system 段变更」→ 每 2 轮一次全量重发
+  （线上实测：15 次全量里 10 次是它）。`test_static_section_ignores_wake_access` 钉死这条。
 - **真机生效前提**：prompt 在 listener 侧拼，**不重装 listener 不生效**；`ARENA_PROMPT_SYSTEM=off`
   可随时回滚到「整份当用户消息」。
 

@@ -28,6 +28,7 @@ from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_ACP_NEW,
     SYSTEM_CHANNEL_INLINE,
     SYSTEM_CHANNEL_REUSED,
+    SystemPromptState,
     split_prompt,
     static_fingerprint,
 )
@@ -78,7 +79,18 @@ def _install_fake_acp(
         channels.append(channel)
         callback = kwargs.get("on_system_prompt")
         if callback is not None:
-            await callback(channel)
+            # 与真 transport 同形：复用轮沿用 `resume_session_id`，新开会话用新 id，
+            # inline 轮没有会话（NULL）
+            context_session_id = (
+                ""
+                if channel == SYSTEM_CHANNEL_INLINE
+                else (kwargs["resume_session_id"] or session_id)
+            )
+            await callback(
+                SystemPromptState(
+                    channel=channel, context_session_id=context_session_id
+                )
+            )
         await kwargs["on_text"]("本轮没有动作。")
         return RunResult(
             exit_code=0,
@@ -438,3 +450,68 @@ async def test_cli_inline_by_mode_does_not_record_static_hash(
     assert commands[0][-2] != "--append-system-prompt"
     assert client.static_hashes[cli_static_key("claude")] == ""
 
+
+
+# -- item 243 S1a：静态段只由「角色」决定，不随唤醒来源变 ----------------------
+
+
+def test_static_section_ignores_wake_access() -> None:
+    """owner 直接对话（full）与平台唤醒（held）拼出的静态段必须逐字节相同。
+
+    改前 `_tools` 里混了一句随 `access` 变的 `order_place` 说明：同一 agent 的
+    `static_hash` 每换一次唤醒来源就翻转，续用闸判「system 段变更」→ 放弃复用、
+    `session/new` 重发全量（实测 15 次全量里 10 次是它）。授权差异属于「现在什么
+    情况」，必须落在动态段。
+    """
+    human = _ctx(origin="human:12", access="full")
+    platform = _ctx(origin="rule:limit_up", access="held")
+
+    assert split_prompt(human).static == split_prompt(platform).static
+    assert _static_hash(human) == _static_hash(platform)
+    # 反过来：授权差异不能丢——agent 得知道这一轮能干什么
+    assert split_prompt(human).dynamic != split_prompt(platform).dynamic
+    held_dynamic = split_prompt(platform).dynamic
+    full_dynamic = split_prompt(human).dynamic
+    assert "risk.autoexec_disabled" in held_dynamic
+    assert "risk.autoexec_disabled" not in full_dynamic
+
+
+# -- item 243 S1b：`run_prompt.context_session_id` 的来源 -----------------------
+
+
+async def test_report_carries_context_session_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新开会话与复用会话都上报实际用的 ACP 会话 id（两轮同一个 id）。"""
+    ctx = _ctx(event_payload={"batch_id": "turn-c1"})
+    listener, client = _listener(tmp_path, transport="acp", contexts=[ctx, ctx])
+    calls: list[dict] = []
+    channels: list[str] = []
+    _install_fake_acp(monkeypatch, calls, channels, session_id="sess-ctx")
+
+    item = _run_item("turn-c1")
+    await listener._run_session(item)  # 新开会话
+    await listener._run_session(item)  # 复用上一轮
+
+    # 第一轮 full；第二轮 full（used=false 备选）+ resume 各一条
+    assert [r["variant"] for r in client.reported] == ["full", "full", "resume"]
+    assert {r["context_session_id"] for r in client.reported} == {"sess-ctx"}
+    # 两轮都没走 load 失败路径
+    assert [r["session"]["load_failed"] for r in client.reported] == [False] * 3
+
+
+async def test_report_context_session_id_is_null_without_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """inline 轮（没用 system 通道、也没有会话号）落 NULL，不编造空串。"""
+    ctx = _ctx(event_payload={"batch_id": "turn-c2"})
+    listener, client = _listener(tmp_path, transport="acp", contexts=[ctx], cli="codex")
+    calls: list[dict] = []
+    channels: list[str] = []
+    _install_fake_acp(
+        monkeypatch, calls, channels, scripted_channels=[SYSTEM_CHANNEL_INLINE]
+    )
+
+    await listener._run_session(_run_item("turn-c2"))
+
+    assert [r["context_session_id"] for r in client.reported] == [None]

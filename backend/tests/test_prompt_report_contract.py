@@ -50,6 +50,8 @@ PROMPT_REPORT_FIELDS = {
     # item 227：静态段通道（可空，老 listener 不传）
     "system_channel",
     "system_chars",
+    # item 243 S1b：本轮实际使用的 CLI 会话 id（可空，没有会话/老 listener 不传）
+    "context_session_id",
 }
 SELF_TRIGGER_FIELDS = {"subject_type", "subject_id", "payload", "reason"}
 

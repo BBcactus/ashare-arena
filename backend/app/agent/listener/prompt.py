@@ -4,7 +4,8 @@
 
 1. **你是谁**：身份 + mandate 边界
 2. **现在什么情况**：唤醒来源、事件、时点、当次授权（full / held）
-3. **你能用什么工具**：MCP 工具 + held 的限制（写进 prompt，让 agent 自己别越界）
+3. **你能用什么工具**：MCP 工具清单（**只列工具名，不写授权**——授权随 `access` 变，
+   属于第 2 段；写在这里会污染 static 指纹，见 `_tools` 的 docstring）
 4. **上次你留了什么**：desk（thesis / open questions）+ 最近笔记（有字符上限，超限折叠最老的笔记）
 
 再加一段 **owner 的持久指令**（`notes.md`），由 owner 维护、run 不改。
@@ -122,6 +123,27 @@ def static_fingerprint(static_text: str) -> str:
     混着发会让 agent 看到两套契约——所以指纹变了就换一个新会话，重新注入一次。
     """
     return hashlib.sha256(static_text.encode("utf-8")).hexdigest()[:12]
+
+
+@dataclass(frozen=True, slots=True)
+class SystemPromptState:
+    """静态段通道定下来的那一刻，传输层能提供的会话事实（item 243 S1b）。
+
+    `SystemPromptSink` 的入参。通道要等 `session/new` / `session/load` 回来才知道，
+    而「本轮实际用了哪个 CLI 会话」也在同一时刻才确定——两件事一起回传，审计才能把
+    这一轮的 prompt 快照挂到具体的客户端会话上（`run_prompt.context_session_id`）。
+
+    - `channel`：`SYSTEM_CHANNEL_*`，本轮 static 段走的通道；
+    - `context_session_id`：本轮**实际使用**的客户端会话号（ACP = `session/new`
+      返回或 `session/load` 成功的 id；CLI = 本轮 `--resume` 的会话号）。空串 =
+      本轮既没新建也没续用会话，**上报时落 NULL，不要编一个**；
+    - `load_failed`：`session/load` 失败、本轮已退回 `session/new` 全量注入
+      （留给「回退率」用；CLI 传输恒为 False）。
+    """
+
+    channel: str
+    context_session_id: str = ""
+    load_failed: bool = False
 
 
 class PromptSystemUnavailable(RuntimeError):
@@ -387,7 +409,9 @@ def _situation(ctx: WakeContext) -> str:
             "`risk.held_order_quota_exceeded`（消息里有已用/上限），别重试。\n"
             "集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不要下单——价格未定或盘已收，"
             "`order_place` 会被风控拒。持仓有风险时先写 note / 改 plan / 排 agenda，"
-            "必要时调 `order_cancel` 撤掉未成交的旧单（撤单任何时候都不受限）。"
+            "必要时调 `order_cancel` 撤掉未成交的旧单（撤单任何时候都不受限）。\n"
+            "**本次 held 额外限制**：`order_place` 只在 owner 开了「自动执行」时才放行；"
+            "没开会被拒 `risk.autoexec_disabled`，这种情况只能提醒 owner，不要重试。"
         )
     else:
         lines.append(
@@ -415,25 +439,26 @@ gap 不是 0**，不要自己估算补齐。
 
 
 def _tools(ctx: WakeContext) -> str:
+    """交易角色的工具段。
+
+    **这一段属于 static（走 system 通道），内容必须与 `ctx.access` 无关**：`access`
+    随唤醒来源在 full / held 之间翻，任何一处跟着它变都会让 `static_fingerprint`
+    每轮抖动，续用判定「system 段变更」→ 每两轮丢一次会话、重发全量（item 243 S1a）。
+    与授权相关的话写在 `_situation`（dynamic）里。
+    """
     if not is_trader(ctx):
         return _non_trader_tools()
-    blocked = (
-        "`order_place`（本次 held：owner 开了「自动执行」才能在连续竞价内下；"
-        "没开会被拒 `risk.autoexec_disabled`，只能提醒 owner）"
-        if ctx.access == "held"
-        else "`order_place`"
-    )
-    body = f"""\
+    body = """\
 ## 三、你能用什么工具
 
-全部经 MCP 提供，返回统一 `{{fact, gap, evidence, as_of}}`——**数字以 fact 为准，gap 表示拿不到，
+全部经 MCP 提供，返回统一 `{fact, gap, evidence, as_of}`——**数字以 fact 为准，gap 表示拿不到，
 gap 不是 0**，不要自己估算补齐。
 
 - 读：`quote_get` `kline_get` `overseas_get` `limit_up_pool_get` `dragon_tiger_get`
   `sector_flow_get` `news_get` `account_query` `position_query` `order_query` `trade_query` `desk_get`
 - 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
 - 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
-- 动作：{blocked} `order_cancel` `watch_create` `watch_cancel`
+- 动作：`order_place` `order_cancel` `watch_create` `watch_cancel`
 """
     return body
 

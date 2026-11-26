@@ -125,13 +125,20 @@ def test_over_budget_folds_oldest_events_after_notes(monkeypatch: pytest.MonkeyP
 
 
 def test_tools_is_the_last_thing_trimmed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """笔记与事件都折完还超，才动 tools 的次要说明（并只把它自己标成 truncated）。"""
-    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "1200")
+    """笔记与事件都折完还超，才动 tools 的次要说明（并只把它自己标成 truncated）。
+
+    预算取 1300：`who` / `situation` / `closing` 三段不可裁（≈1036 字），加上折叠后的
+    memory/recent 与分隔符，tools 至少还留得下一句话——1200 会把它压成空串，那样就
+    测不出「先丢说明段、再截尾部」这条规则了（item 243 S1a 把 held 授权说明从 tools
+    挪进 situation，整体下限抬高了约 90 字）。
+    """
+    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "1300")
     sections = build_prompt_sections(_ctx(), desk=_desk(), notes=_notes(), recent=_events())
     by_key = _by_key(sections)
 
-    assert len(render(sections)) <= 1200
+    assert len(render(sections)) <= 1300
     assert by_key["tools"].truncated is True
+    assert by_key["tools"].text.strip()  # 还有内容，不是被压成空串
     assert by_key["who"].truncated is False
     assert by_key["closing"].truncated is False
 

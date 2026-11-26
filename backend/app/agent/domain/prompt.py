@@ -91,6 +91,11 @@ class PromptSnapshot:
     system_channel: str | None = None
     #: 进 system 段的字数；None = 未上报
     system_chars: int | None = None
+    #: 本轮**实际使用**的客户端会话号（item 243 S1b）：ACP = `session/new` 返回或
+    #: `session/load` 成功的 id，CLI = 本轮 `--resume` 的会话号；None = 本轮没建也
+    #: 没续会话（inline / 起进程就失败）或老 listener 没上报——**不回填、不猜**，
+    #: 读侧把 None 显示成「未分组」。
+    context_session_id: str | None = None
 
 
 class PromptStorePort(Protocol):
