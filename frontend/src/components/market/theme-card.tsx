@@ -40,10 +40,10 @@ export function ThemeCard() {
           <div key={row.theme} className="flex items-center justify-between gap-2 text-xs">
             <span className="truncate">{row.theme}</span>
             <span className="flex shrink-0 items-center gap-1.5">
-              <Badge variant="secondary" className="num">
+              <Badge variant="secondary" className="tabular-nums">
                 {row.zt_count ?? 0} 家
               </Badge>
-              <span className="num text-[11px] text-muted-foreground">
+              <span className="tabular-nums text-[11px] text-muted-foreground">
                 最高 {row.max_board ?? "-"} 板
               </span>
             </span>

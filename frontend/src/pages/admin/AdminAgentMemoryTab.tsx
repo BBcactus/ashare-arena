@@ -8,12 +8,13 @@ import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getAdminAgentMemory, type AdminAgentMemory } from "@/lib/admin-api";
 import { PLAN_STATUS_LABEL, labelOf } from "@/lib/labels";
+import { formatRatioPct } from "@/lib/format";
 
 type Selection = { kind: "desk" } | { kind: "note"; item: AdminAgentMemory["notes"][number] }
   | { kind: "agenda"; item: AdminAgentMemory["agenda"][number] }
   | { kind: "plan"; item: AdminAgentMemory["plans"][number] };
 
-function confidence(value: number) { return `${(value * 100).toFixed(0)}%`; }
+function confidence(value: number) { return formatRatioPct(value, 0, false); }
 
 export function AdminAgentMemoryTab({ agentId }: { agentId: number }) {
   const [selected, setSelected] = useState<Selection | null>(null);

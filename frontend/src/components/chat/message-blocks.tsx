@@ -57,12 +57,12 @@ import { cn } from "@/lib/utils";
 
 function fmtPrice(value: unknown): string {
   const num = toNumber(value as string | number | null | undefined);
-  return num === null ? "--" : num.toFixed(2);
+  return num === null ? "—" : num.toFixed(2);
 }
 
 function fmtQty(value: unknown): string {
   const num = toNumber(value as string | number | null | undefined);
-  return num === null ? "--" : String(Math.round(num));
+  return num === null ? "—" : String(Math.round(num));
 }
 
 

@@ -60,11 +60,11 @@ export function AuctionCard() {
               ) : null}
             </span>
             <span className="flex shrink-0 items-center gap-2 tabular-nums">
-              <span className={cn("w-14 text-right", changeClass(row.change_pct))}>
+              <span className={cn("w-14 text-right tabular-nums", changeClass(row.change_pct))}>
                 {row.change_pct == null ? "-" : formatRatioPct(row.change_pct)}
               </span>
-              <span className="w-14 text-right">{formatPrice(row.auction_price)}</span>
-              <span className="w-16 text-right text-muted-foreground">
+              <span className="w-14 text-right tabular-nums">{formatPrice(row.auction_price)}</span>
+              <span className="w-16 text-right tabular-nums text-muted-foreground">
                 {formatAmount(row.auction_amount)}
               </span>
             </span>

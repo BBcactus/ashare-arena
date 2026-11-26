@@ -227,11 +227,11 @@ export function RolesPage() {
                 <TableRow>
                   <TableHead>角色</TableHead>
                   <TableHead>标签</TableHead>
-                  <TableHead className="text-right">打法</TableHead>
+                  <TableHead className="text-right tabular-nums">打法</TableHead>
                   <TableHead>归属</TableHead>
                   <TableHead>可见性</TableHead>
                   <TableHead>状态</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -282,7 +282,7 @@ export function RolesPage() {
                     <TableCell className="text-xs text-muted-foreground">
                       {labelOf(STRATEGY_STATUS_LABEL, role.status)}
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right tabular-nums">
                       {role.can_edit ? (
                         <div className="flex justify-end gap-1">
                           <Button

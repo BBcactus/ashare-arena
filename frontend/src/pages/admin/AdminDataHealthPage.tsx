@@ -464,12 +464,12 @@ export function AdminDataHealthPage() {
                 <TableRow>
                   <TableHead>表名</TableHead>
                   <TableHead>日期列</TableHead>
-                  <TableHead className="text-right">行数</TableHead>
+                  <TableHead className="text-right tabular-nums">行数</TableHead>
                   <TableHead>最后数据日</TableHead>
                   <TableHead>最近交易日</TableHead>
-                  <TableHead className="text-right">落后天数</TableHead>
+                  <TableHead className="text-right tabular-nums">落后天数</TableHead>
                   <TableHead>状态</TableHead>
-                  <TableHead className="text-right">修复</TableHead>
+                  <TableHead className="text-right tabular-nums">修复</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -530,7 +530,7 @@ export function AdminDataHealthPage() {
                           ) : null}
                         </div>
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right tabular-nums">
                         <span title={hint} className="inline-block">
                           <Button
                             size="sm"
@@ -560,7 +560,7 @@ export function AdminDataHealthPage() {
       </Card>
 
       {repairError ? (
-        <p className="text-right text-[11px] text-destructive">{repairError}</p>
+        <p className="text-right tabular-nums text-[11px] text-destructive">{repairError}</p>
       ) : null}
 
       {report.isFetching && !report.isLoading ? (

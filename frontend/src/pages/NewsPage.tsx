@@ -121,7 +121,7 @@ function NewsRow({
 
   return (
     <div className="flex gap-3 border-b px-4 py-3 last:border-b-0">
-      <span className="num w-10 shrink-0 pt-0.5 text-xs text-muted-foreground">
+      <span className="tabular-nums w-10 shrink-0 pt-0.5 text-xs text-muted-foreground">
         {formatTime(item.published_at)}
       </span>
       <div className="min-w-0 flex-1">
@@ -334,7 +334,7 @@ export function NewsPage() {
           <div className="space-y-1">
             <CardTitle className="flex items-center gap-2">
               资讯
-              <Badge variant="secondary" className="num">
+              <Badge variant="secondary" className="tabular-nums">
                 共 {totalCount} 条
               </Badge>
             </CardTitle>
@@ -454,7 +454,7 @@ export function NewsPage() {
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
               <span>
                 共{" "}
-                <b className="num text-foreground">{statsFact.total}</b> 条
+                <b className="tabular-nums text-foreground">{statsFact.total}</b> 条
               </span>
               {STAT_SOURCES.map((item) => {
                 const count = statsFact.by_source[item.value] ?? 0;
@@ -473,7 +473,7 @@ export function NewsPage() {
                     onClick={() => selectSource(active ? "" : item.value)}
                   >
                     {item.label}
-                    <span className="num">{count}</span>
+                    <span className="tabular-nums">{count}</span>
                   </Button>
                 );
               })}
@@ -526,10 +526,10 @@ export function NewsPage() {
               {visibleGroups.map((group) => (
                 <section key={group.key}>
                   <div className="sticky top-14 z-10 flex items-baseline gap-2 border-b bg-card px-4 py-2">
-                    <span className="num text-xs font-semibold">
+                    <span className="tabular-nums text-xs font-semibold">
                       {group.day}
                     </span>
-                    <span className="num text-xs text-muted-foreground">
+                    <span className="tabular-nums text-xs text-muted-foreground">
                       {Number(group.hour)} 时
                     </span>
                     <span className="text-[11px] text-muted-foreground">
@@ -599,7 +599,7 @@ export function NewsPage() {
                       <span className="max-w-[180px] truncate">
                         {item.name}
                       </span>
-                      <span className="num shrink-0 text-[11px] text-muted-foreground">
+                      <span className="tabular-nums shrink-0 text-[11px] text-muted-foreground">
                         {item.count}
                       </span>
                     </Button>
@@ -643,8 +643,8 @@ export function NewsPage() {
                           active && "bg-primary/10 text-primary"
                         )}
                       >
-                        <span className="num">{row.date.slice(5)}</span>
-                        <span className="num text-[11px] text-muted-foreground">
+                        <span className="tabular-nums">{row.date.slice(5)}</span>
+                        <span className="tabular-nums text-[11px] text-muted-foreground">
                           {row.count}
                         </span>
                       </Button>

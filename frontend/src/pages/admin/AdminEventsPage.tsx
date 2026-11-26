@@ -268,7 +268,7 @@ function EventsTab({
           <CardTitle className="text-sm">
             事件
             {events.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {events.data.total}
               </span>
             ) : null}
@@ -469,7 +469,7 @@ function EventDetail({
                 <TableCell>
                   <StatusBadge status={wake.status} />
                 </TableCell>
-                <TableCell className="text-sm num">{wake.attempts}</TableCell>
+                <TableCell className="text-sm tabular-nums">{wake.attempts}</TableCell>
                 <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                   {formatBeijingTime(wake.created_at)}
                 </TableCell>
@@ -560,7 +560,7 @@ function DeadLettersTab() {
         <CardTitle className="text-sm">
           死信
           {deadLetters.data ? (
-            <span className="ml-1.5 font-normal text-muted-foreground num">
+            <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
               {deadLetters.data.total}
             </span>
           ) : null}
@@ -592,7 +592,7 @@ function DeadLettersTab() {
             <TableBody>
               {items.map((row) => (
                 <TableRow key={row.id}>
-                  <TableCell className="text-sm num">{row.attempts}</TableCell>
+                  <TableCell className="text-sm tabular-nums">{row.attempts}</TableCell>
                   <TableCell className="text-sm">#{row.agent_id}</TableCell>
                   <TableCell className="text-sm">
                     {row.event.type_label ?? eventTypeLabel(row.event.type)}
@@ -614,7 +614,7 @@ function DeadLettersTab() {
                   <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                     {formatBeijingTime(row.created_at)}
                   </TableCell>
-                  <TableCell className="text-right">
+                  <TableCell className="text-right tabular-nums">
                     <Button
                       size="sm"
                       variant="ghost"
@@ -843,12 +843,12 @@ function SubscriptionsTab({
           <CardTitle className="text-sm">
             订阅
             {subscriptions.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {subscriptions.data.total}
               </span>
             ) : null}
             {!includeOrphans && (subscriptions.data?.orphan_count ?? 0) > 0 ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 +{subscriptions.data?.orphan_count} 条已删除 agent
               </span>
             ) : null}
@@ -1037,12 +1037,12 @@ function SubscriptionDetail({ agentId }: { agentId: number }) {
           <TableBody>
             {subscription.recent_wakes.map((wake) => (
               <TableRow key={wake.id}>
-                <TableCell className="text-sm num">#{wake.id}</TableCell>
-                <TableCell className="text-sm num">#{wake.event_id}</TableCell>
+                <TableCell className="text-sm tabular-nums">#{wake.id}</TableCell>
+                <TableCell className="text-sm tabular-nums">#{wake.event_id}</TableCell>
                 <TableCell>
                   <StatusBadge status={wake.status} />
                 </TableCell>
-                <TableCell className="text-sm num">{wake.attempts}</TableCell>
+                <TableCell className="text-sm tabular-nums">{wake.attempts}</TableCell>
                 <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                   {formatBeijingTime(wake.created_at)}
                 </TableCell>
@@ -1367,27 +1367,27 @@ function DeliveryBadges({
   return (
     <span className="flex flex-wrap items-center gap-1">
       {delivery.pending > 0 ? (
-        <Badge variant="secondary" className="text-[10px] font-normal num">
+        <Badge variant="secondary" className="text-[10px] font-normal tabular-nums">
           待 {delivery.pending}
         </Badge>
       ) : null}
       {delivery.delivered > 0 ? (
-        <Badge variant="outline" className="text-[10px] font-normal num">
+        <Badge variant="outline" className="text-[10px] font-normal tabular-nums">
           投 {delivery.delivered}
         </Badge>
       ) : null}
       {delivery.failed > 0 ? (
-        <Badge variant="destructive" className="text-[10px] font-normal num">
+        <Badge variant="destructive" className="text-[10px] font-normal tabular-nums">
           死 {delivery.failed}
         </Badge>
       ) : null}
       {delivery.discarded > 0 ? (
-        <Badge variant="outline" className="text-[10px] font-normal num text-muted-foreground">
+        <Badge variant="outline" className="text-[10px] font-normal tabular-nums text-muted-foreground">
           弃 {delivery.discarded}
         </Badge>
       ) : null}
       {delivery.unknown > 0 ? (
-        <Badge variant="outline" className="text-[10px] font-normal num text-destructive">
+        <Badge variant="outline" className="text-[10px] font-normal tabular-nums text-destructive">
           ? {delivery.unknown}
         </Badge>
       ) : null}

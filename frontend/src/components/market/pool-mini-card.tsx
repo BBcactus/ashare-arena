@@ -45,13 +45,13 @@ export function PoolMiniCard({ title, data, isLoading, onSelect, hint }: PoolMin
             className="h-auto w-full justify-between gap-2 px-1 py-1 text-xs font-normal"
           >
             <span className="min-w-0 truncate">
-              {row.name} <span className="num text-muted-foreground">{row.code}</span>
+              {row.name} <span className="tabular-nums text-muted-foreground">{row.code}</span>
             </span>
             <span className="flex shrink-0 items-center gap-2">
               {hint?.(row) ? (
                 <span className="text-[11px] text-muted-foreground">{hint(row)}</span>
               ) : null}
-              <span className={`num ${changeClass(row.change_pct)}`}>
+              <span className={`tabular-nums ${changeClass(row.change_pct)}`}>
                 {row.change_pct == null ? "-" : formatRatioPct(row.change_pct)}
               </span>
             </span>

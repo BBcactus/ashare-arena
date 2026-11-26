@@ -34,7 +34,7 @@ import { Markdown } from "@/components/ui/markdown";
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { formatDate, formatTime } from "@/lib/format";
+import { formatDate, formatRatioPct, formatTime } from "@/lib/format";
 import {
   planHistoryRows,
   planRecentlyChanged,
@@ -301,7 +301,7 @@ export function AgentNotes({ agentId }: { agentId: number }) {
                 <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                   <span className="text-sm font-medium">{note.subject}</span>
                   <Badge variant="outline" className="text-[10px] font-normal">
-                    置信 {(note.confidence * 100).toFixed(0)}%
+                    置信 {formatRatioPct(note.confidence, 0, false)}
                   </Badge>
                   <span className="ml-auto text-[11px] tabular-nums text-muted-foreground">
                     {formatDate(note.created_at)} {formatTime(note.created_at)}
@@ -329,7 +329,7 @@ export function AgentNotes({ agentId }: { agentId: number }) {
         badges={
           selected ? (
             <Badge variant="outline" className="text-[10px] font-normal">
-              置信 {(selected.confidence * 100).toFixed(0)}%
+              置信 {formatRatioPct(selected.confidence, 0, false)}
             </Badge>
           ) : null
         }
@@ -353,7 +353,7 @@ export function AgentNotes({ agentId }: { agentId: number }) {
               </RecordField>
               <RecordField label="主体">{selected.subject || "—"}</RecordField>
               <RecordField label="置信度">
-                {(selected.confidence * 100).toFixed(0)}%
+                {formatRatioPct(selected.confidence, 0, false)}
               </RecordField>
               <CopyableId label="note_id" value={String(selected.note_id)} />
             </RecordSection>

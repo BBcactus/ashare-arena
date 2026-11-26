@@ -251,10 +251,10 @@ export function CapitalPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>账户</TableHead>
-                  <TableHead className="text-right">现金</TableHead>
-                  <TableHead className="text-right">可用</TableHead>
-                  <TableHead className="text-right">本金</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">现金</TableHead>
+                  <TableHead className="text-right tabular-nums">可用</TableHead>
+                  <TableHead className="text-right tabular-nums">本金</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -284,7 +284,7 @@ export function CapitalPage() {
                     <TableCell className="text-right tabular-nums">
                       ¥{formatAmount(account.initial_capital)}
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right tabular-nums">
                       <div className="flex justify-end gap-1">
                         <Button
                           size="sm"
@@ -346,9 +346,9 @@ export function CapitalPage() {
                 <TableRow>
                   <TableHead>时间</TableHead>
                   <TableHead>类型</TableHead>
-                  <TableHead className="text-right">金额</TableHead>
-                  <TableHead className="text-right">池余额</TableHead>
-                  <TableHead className="text-right">账户</TableHead>
+                  <TableHead className="text-right tabular-nums">金额</TableHead>
+                  <TableHead className="text-right tabular-nums">池余额</TableHead>
+                  <TableHead className="text-right tabular-nums">账户</TableHead>
                   <TableHead>备注</TableHead>
                 </TableRow>
               </TableHeader>
@@ -367,7 +367,7 @@ export function CapitalPage() {
                     <TableCell className="text-right tabular-nums">
                       ¥{formatAmount(item.pool_balance_after)}
                     </TableCell>
-                    <TableCell className="text-right text-xs text-muted-foreground">
+                    <TableCell className="text-right tabular-nums text-xs text-muted-foreground">
                       {item.account_id != null ? `#${item.account_id}` : "—"}
                     </TableCell>
                     <TableCell className="max-w-48 truncate text-xs text-muted-foreground">

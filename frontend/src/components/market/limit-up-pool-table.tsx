@@ -63,14 +63,14 @@ export function LimitUpPoolTable() {
           <TableRow>
             <TableHead>代码</TableHead>
             <TableHead>名称</TableHead>
-            <TableHead className="text-right">现价</TableHead>
-            <TableHead className="text-right">涨跌幅</TableHead>
-            <TableHead className="text-right">连板</TableHead>
-            <TableHead className="text-right">首次涨停</TableHead>
-            <TableHead className="text-right">最后涨停</TableHead>
-            <TableHead className="text-right">炸板次数</TableHead>
-            <TableHead className="text-right">封单额</TableHead>
-            <TableHead className="text-right">换手率</TableHead>
+            <TableHead className="text-right tabular-nums">现价</TableHead>
+            <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
+            <TableHead className="text-right tabular-nums">连板</TableHead>
+            <TableHead className="text-right tabular-nums">首次涨停</TableHead>
+            <TableHead className="text-right tabular-nums">最后涨停</TableHead>
+            <TableHead className="text-right tabular-nums">炸板次数</TableHead>
+            <TableHead className="text-right tabular-nums">封单额</TableHead>
+            <TableHead className="text-right tabular-nums">换手率</TableHead>
             <TableHead>板块</TableHead>
           </TableRow>
         </TableHeader>
@@ -114,7 +114,7 @@ export function LimitUpPoolTable() {
                 {formatRatioPct(stock.turnover_pct, 2, false)}
               </TableCell>
               <TableCell className="whitespace-nowrap">
-                {stock.sector ?? "-"}
+                {stock.sector ?? "—"}
               </TableCell>
             </TableRow>
           ))}

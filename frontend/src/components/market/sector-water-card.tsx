@@ -7,7 +7,7 @@ import {
   DashboardCardHeader,
 } from "@/components/market/dashboard-card"
 import { Skeleton } from "@/components/ui/skeleton"
-import { formatAmount } from "@/lib/format"
+import { formatAmount, formatRatioPct } from "@/lib/format"
 
 /** 板块水位：成交额占比前 N 名 + 相对 5 日均值的 crowd（>1 放量、<1 缩量）。 */
 export function SectorWaterCard() {
@@ -28,15 +28,15 @@ export function SectorWaterCard() {
         {boards.map((row) => (
           <div key={row.board_code} className="flex items-center justify-between gap-2 text-xs">
             <span className="min-w-0 truncate">
-              <span className="num mr-1 text-muted-foreground">{row.rank}</span>
+              <span className="tabular-nums mr-1 text-muted-foreground">{row.rank}</span>
               {row.board_name}
             </span>
             <span className="flex shrink-0 items-center gap-2">
-              <span className="num text-[11px] text-muted-foreground">
+              <span className="tabular-nums text-[11px] text-muted-foreground">
                 {formatAmount(row.amount)}
               </span>
-              <Badge variant={row.crowd && row.crowd > 1.1 ? "default" : "secondary"} className="num">
-                {(row.share * 100).toFixed(1)}%
+              <Badge variant={row.crowd && row.crowd > 1.1 ? "default" : "secondary"} className="tabular-nums">
+                {formatRatioPct(row.share, 1, false)}
               </Badge>
             </span>
           </div>

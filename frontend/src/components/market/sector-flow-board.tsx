@@ -64,10 +64,10 @@ export function SectorFlowBoard({ compact = false, kind = "industry" }: SectorFl
       <Table className={compact ? "min-w-0" : "min-w-[520px]"}>
         <TableHeader>
           <TableRow>
-            <TableHead className="w-12 text-right">排名</TableHead>
+            <TableHead className="w-12 text-right tabular-nums">排名</TableHead>
             <TableHead>板块</TableHead>
-            <TableHead className="text-right">主力净流入</TableHead>
-            <TableHead className="text-right">净流入占比</TableHead>
+            <TableHead className="text-right tabular-nums">主力净流入</TableHead>
+            <TableHead className="text-right tabular-nums">净流入占比</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>

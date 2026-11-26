@@ -375,7 +375,7 @@ export function PromptTab({ agentId }: { agentId: number }) {
                 <TableHead>变体</TableHead>
                 <TableHead>会话</TableHead>
                 <TableHead>来源</TableHead>
-                <TableHead className="text-right">字数</TableHead>
+                <TableHead className="text-right tabular-nums">字数</TableHead>
                 <TableHead>组装</TableHead>
               </TableRow>
             </TableHeader>
@@ -585,9 +585,9 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
                 <TableRow>
                   <TableHead>段</TableHead>
                   <TableHead>来源</TableHead>
-                  <TableHead className="text-right">字数</TableHead>
-                  <TableHead className="text-right">占比</TableHead>
-                  <TableHead className="text-right">区间</TableHead>
+                  <TableHead className="text-right tabular-nums">字数</TableHead>
+                  <TableHead className="text-right tabular-nums">占比</TableHead>
+                  <TableHead className="text-right tabular-nums">区间</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -613,7 +613,7 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
                       <TableCell className="text-right tabular-nums">
                         {formatSectionShare(chars, detail.content_chars)}
                       </TableCell>
-                      <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                      <TableCell className="text-right tabular-nums font-mono text-xs text-muted-foreground">
                         {formatSectionSpan(section)}
                       </TableCell>
                     </TableRow>
@@ -737,7 +737,7 @@ function PromptDiffBody({
               <TableRow>
                 <TableHead>段</TableHead>
                 <TableHead>状态</TableHead>
-                <TableHead className="text-right">字数变化</TableHead>
+                <TableHead className="text-right tabular-nums">字数变化</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

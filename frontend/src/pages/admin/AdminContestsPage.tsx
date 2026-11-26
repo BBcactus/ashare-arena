@@ -460,7 +460,7 @@ function EntriesCard({ contestId }: { contestId: number }) {
                   <TableCell className="text-muted-foreground">
                     {formatBeijingTime(entry.joined_at, { date: true })}
                   </TableCell>
-                  <TableCell className="text-right">
+                  <TableCell className="text-right tabular-nums">
                     {entry.status === "pending" ? (
                       <div className="flex justify-end gap-2">
                         <Button

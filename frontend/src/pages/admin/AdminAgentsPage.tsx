@@ -75,6 +75,7 @@ import {
 import {
   changeClass,
   formatAmount,
+  formatAmountShort,
   formatDate,
   formatRatioPct,
   formatSignedAmount,
@@ -436,12 +437,12 @@ function AgentTable({
           <TableHead>归属</TableHead>
           <TableHead>存活</TableHead>
           <TableHead>自动档</TableHead>
-          <TableHead className="text-right">总资产</TableHead>
-          <TableHead className="text-right">今日盈亏</TableHead>
+          <TableHead className="text-right tabular-nums">总资产</TableHead>
+          <TableHead className="text-right tabular-nums">今日盈亏</TableHead>
           <TableHead>最后唤醒</TableHead>
-          <TableHead className="text-right">待处理</TableHead>
+          <TableHead className="text-right tabular-nums">待处理</TableHead>
           <TableHead>在赛</TableHead>
-          <TableHead className="text-right">操作</TableHead>
+          <TableHead className="text-right tabular-nums">操作</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -516,7 +517,7 @@ function AgentTable({
             <TableCell className="text-muted-foreground">
               {agent.contest ? agent.contest.name : "—"}
             </TableCell>
-            <TableCell className="text-right">
+            <TableCell className="text-right tabular-nums">
               <div className="flex items-center justify-end">
                 <Button
                   variant="ghost"
@@ -680,7 +681,7 @@ function RunsTab({ agentId }: { agentId: number }) {
             <TableHead>结果</TableHead>
             <TableHead>来源</TableHead>
             <TableHead>授权</TableHead>
-            <TableHead className="text-right">耗词</TableHead>
+            <TableHead className="text-right tabular-nums">耗词</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -736,23 +737,16 @@ function RunsTab({ agentId }: { agentId: number }) {
           </RecordSection>
           {selected.failure_reason ? <RecordSection title="失败原因"><Markdown>{selected.failure_reason}</Markdown></RecordSection> : null}
           <RecordSection title="Token 用量">
-            <RecordField label="计入预算">{formatTokens(selected.token_billed)}</RecordField>
+            <RecordField label="计入预算">{formatAmountShort(selected.token_billed)}</RecordField>
             <RecordField label="计量方式">{selected.token_measured ? "实测" : "未计量（预算按估算入账）"}</RecordField>
             <RecordField label="用量来源" mono>{selected.usage_source || "未上报"}</RecordField>
-            {selected.state === "running" ? <RecordField label="进行中累计">{selected.token_live == null ? "—" : formatTokens(selected.token_live)}</RecordField> : null}
+            {selected.state === "running" ? <RecordField label="进行中累计">{selected.token_live == null ? "—" : formatAmountShort(selected.token_live)}</RecordField> : null}
             <TokenBreakdown usage={selected} measuredRuns={selected.token_measured ? 1 : 0} />
           </RecordSection>
         </> : null}
       </AgentRecordSheet>
     </div>
   );
-}
-
-/** token 数按中文量级缩写：100M 的额度写成 1.0亿 才看得懂。 */
-function formatTokens(value: number): string {
-  if (value >= 1e8) return `${(value / 1e8).toFixed(2)}亿`;
-  if (value >= 1e4) return `${(value / 1e4).toFixed(1)}万`;
-  return value.toLocaleString("zh-CN");
 }
 
 function TokenBreakdown({ usage, measuredRuns }: { usage: AdminAgentTokenBreakdown; measuredRuns: number }) {
@@ -766,13 +760,13 @@ function TokenBreakdown({ usage, measuredRuns }: { usage: AdminAgentTokenBreakdo
         <div key={key}>
           <div className="text-xs text-muted-foreground">{label}</div>
           <div className="tabular-nums" title={usage[key]?.toLocaleString("zh-CN")}>
-            {measuredRuns > 0 && usage[key] != null ? formatTokens(usage[key]) : "—"}
+            {measuredRuns > 0 && usage[key] != null ? formatAmountShort(usage[key]) : "—"}
           </div>
         </div>
       ))}
       <div>
         <div className="text-xs text-muted-foreground">缓存命中率</div>
-        <div className="tabular-nums">{hitRate == null ? "—" : `${(hitRate * 100).toFixed(1)}%`}</div>
+        <div className="tabular-nums">{hitRate == null ? "—" : formatRatioPct(hitRate, 1, false)}</div>
       </div>
       <p className="col-span-2 text-xs text-muted-foreground">仅统计实测用量；命中率 = 缓存读取 ÷（输入 + 缓存读取 + 缓存写入）。</p>
     </div>
@@ -793,23 +787,23 @@ function CostTab({ agentId }: { agentId: number }) {
       <div className="grid grid-cols-2 gap-3 text-sm">
         <div>
           <div className="text-muted-foreground">今日合计</div>
-          <div className="text-lg tabular-nums">{formatTokens(today.total_tokens)}</div>
+          <div className="text-lg tabular-nums">{formatAmountShort(today.total_tokens)}</div>
         </div>
         <div>
           <div className="text-muted-foreground">今日剩余</div>
-          <div className="text-lg tabular-nums">{formatTokens(remaining.agent_day)}</div>
+          <div className="text-lg tabular-nums">{formatAmountShort(remaining.agent_day)}</div>
         </div>
         <div>
           <div className="text-muted-foreground">实测</div>
           <div className="tabular-nums">
-            {formatTokens(today.measured_tokens)}
+            {formatAmountShort(today.measured_tokens)}
             <span className="text-muted-foreground"> / {today.measured_runs} 次</span>
           </div>
         </div>
         <div>
           <div className="text-muted-foreground">未计量估算</div>
           <div className="tabular-nums">
-            {formatTokens(today.unmeasured_tokens)}
+            {formatAmountShort(today.unmeasured_tokens)}
             <span className="text-muted-foreground"> / {today.unmeasured_runs} 次</span>
           </div>
         </div>
@@ -820,30 +814,30 @@ function CostTab({ agentId }: { agentId: number }) {
       </Card>
       {today.unmeasured_runs ? (
         <p className="text-xs text-muted-foreground">
-          未计量 = CLI 没报 usage，按每次 {formatTokens(limits.unmeasured_run_tokens)} 估算入账
+          未计量 = CLI 没报 usage，按每次 {formatAmountShort(limits.unmeasured_run_tokens)} 估算入账
         </p>
       ) : null}
       <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted-foreground">
         <span>
-          单日上限 {formatTokens(limits.max_agent_tokens_per_day)}
+          单日上限 {formatAmountShort(limits.max_agent_tokens_per_day)}
           {limits.agent_day_source === "policy" ? "（本 agent 自定）" : ""}
         </span>
-        <span>单次上限 {formatTokens(limits.max_run_tokens)}</span>
-        <span>单房间日上限 {formatTokens(limits.max_room_tokens_per_day)}</span>
+        <span>单次上限 {formatAmountShort(limits.max_run_tokens)}</span>
+        <span>单房间日上限 {formatAmountShort(limits.max_room_tokens_per_day)}</span>
         <span>今日被拦 {today.skipped_wakes} 次</span>
       </div>
       <Table>
         <TableHeader>
           <TableRow>
             <TableHead>日期</TableHead>
-            <TableHead className="text-right">运行</TableHead>
-            <TableHead className="text-right">未计量</TableHead>
-            <TableHead className="text-right">合计</TableHead>
-            <TableHead className="text-right whitespace-nowrap">输入</TableHead>
-            <TableHead className="text-right whitespace-nowrap">输出</TableHead>
-            <TableHead className="text-right whitespace-nowrap">缓存读取</TableHead>
-            <TableHead className="text-right whitespace-nowrap">缓存写入</TableHead>
-            <TableHead className="text-right whitespace-nowrap">命中率</TableHead>
+            <TableHead className="text-right tabular-nums">运行</TableHead>
+            <TableHead className="text-right tabular-nums">未计量</TableHead>
+            <TableHead className="text-right tabular-nums">合计</TableHead>
+            <TableHead className="text-right tabular-nums whitespace-nowrap">输入</TableHead>
+            <TableHead className="text-right tabular-nums whitespace-nowrap">输出</TableHead>
+            <TableHead className="text-right tabular-nums whitespace-nowrap">缓存读取</TableHead>
+            <TableHead className="text-right tabular-nums whitespace-nowrap">缓存写入</TableHead>
+            <TableHead className="text-right tabular-nums whitespace-nowrap">命中率</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -855,15 +849,15 @@ function CostTab({ agentId }: { agentId: number }) {
                 {day.runs - day.measured_runs}
               </TableCell>
               <TableCell className="text-right tabular-nums">
-                {formatTokens(day.total_tokens)}
+                {formatAmountShort(day.total_tokens)}
               </TableCell>
               {(["token_input", "token_output", "token_cache_read", "token_cache_write"] as const).map((key) => (
                 <TableCell key={key} className="text-right tabular-nums" title={day[key]?.toLocaleString("zh-CN")}>
-                  {day.measured_runs > 0 && day[key] != null ? formatTokens(day[key]) : "—"}
+                  {day.measured_runs > 0 && day[key] != null ? formatAmountShort(day[key]) : "—"}
                 </TableCell>
               ))}
               <TableCell className="text-right tabular-nums">
-                {day.measured_runs > 0 && cacheHitRate(day) != null ? `${(cacheHitRate(day)! * 100).toFixed(1)}%` : "—"}
+                {day.measured_runs > 0 && cacheHitRate(day) != null ? formatRatioPct(cacheHitRate(day)!, 1, false) : "—"}
               </TableCell>
             </TableRow>
           ))}
@@ -1064,7 +1058,7 @@ function ApiKeysTab({ agentId }: { agentId: number }) {
             <TableHead>状态</TableHead>
             <TableHead>最后使用</TableHead>
             <TableHead>创建</TableHead>
-            <TableHead className="text-right">操作</TableHead>
+            <TableHead className="text-right tabular-nums">操作</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -1087,7 +1081,7 @@ function ApiKeysTab({ agentId }: { agentId: number }) {
                 <TableCell className="text-muted-foreground">
                   {key.created_at ? formatBeijingTime(key.created_at, { date: true }) : "—"}
                 </TableCell>
-                <TableCell className="text-right">
+                <TableCell className="text-right tabular-nums">
                   <Button
                     variant="ghost"
                     size="sm"

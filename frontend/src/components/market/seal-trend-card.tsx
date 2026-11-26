@@ -35,8 +35,8 @@ export function SealTrendCard() {
                 style={{ width: `${Math.round((slot.seal_amount / max) * 100)}%` }}
               />
             </div>
-            <span className="num w-16 shrink-0 text-right">{formatAmount(String(slot.seal_amount))}</span>
-            <span className="num w-14 shrink-0 text-right text-muted-foreground">
+            <span className="tabular-nums w-16 shrink-0 text-right">{formatAmount(String(slot.seal_amount))}</span>
+            <span className="tabular-nums w-14 shrink-0 text-right text-muted-foreground">
               {formatRatioPct(String(slot.avg_seal_ratio))}
             </span>
           </div>
@@ -44,7 +44,7 @@ export function SealTrendCard() {
         {fact?.top?.length ? (
           <div className="flex flex-wrap gap-x-3 gap-y-1 border-t pt-2 text-[11px] text-muted-foreground">
             {fact.top.slice(0, 3).map((row) => (
-              <span key={row.code} className="num">
+              <span key={row.code} className="tabular-nums">
                 {row.name} {formatAmount(row.seal_amount)}
               </span>
             ))}

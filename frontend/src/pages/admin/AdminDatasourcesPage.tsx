@@ -373,7 +373,7 @@ export function AdminDatasourcesPage() {
             onClick={() => setSource("")}
           >
             全部
-            <span className="ml-1.5 text-xs text-muted-foreground num">
+            <span className="ml-1.5 text-xs text-muted-foreground tabular-nums">
               {items.length}
             </span>
           </Button>
@@ -385,7 +385,7 @@ export function AdminDatasourcesPage() {
               onClick={() => setSource(item.id)}
             >
               {item.label}
-              <span className="ml-1.5 text-xs text-muted-foreground num">
+              <span className="ml-1.5 text-xs text-muted-foreground tabular-nums">
                 {items.filter((row) => row.source === item.id).length}
               </span>
             </Button>
@@ -439,11 +439,11 @@ export function AdminDatasourcesPage() {
                   <TableHead>端点</TableHead>
                   <TableHead>功能模块</TableHead>
                   <TableHead>时点</TableHead>
-                  <TableHead className="text-right">间隔</TableHead>
-                  <TableHead className="text-right">超时/重试</TableHead>
+                  <TableHead className="text-right tabular-nums">间隔</TableHead>
+                  <TableHead className="text-right tabular-nums">超时/重试</TableHead>
                   <TableHead>降级链</TableHead>
                   <TableHead>最近一次</TableHead>
-                  <TableHead className="sticky right-0 border-l bg-card text-right">
+                  <TableHead className="sticky right-0 border-l bg-card text-right tabular-nums">
                     操作
                   </TableHead>
                 </TableRow>
@@ -564,7 +564,7 @@ export function AdminDatasourcesPage() {
                         </div>
                       </TableCell>
                       <TableCell
-                        className="sticky right-0 border-l bg-card text-right align-top group-hover:bg-muted/50"
+                        className="sticky right-0 border-l bg-card text-right tabular-nums align-top group-hover:bg-muted/50"
                         onClick={(event) => event.stopPropagation()}
                       >
                         <div className="flex items-center justify-end gap-1">

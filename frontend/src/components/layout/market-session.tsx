@@ -51,7 +51,7 @@ export function MarketSession() {
 
   return (
     <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
-      <span className="num tabular-nums">{parts.date}</span>
+      <span className="tabular-nums">{parts.date}</span>
       <span
         className={cn(
           "rounded-full px-2 py-0.5 text-[11px]",

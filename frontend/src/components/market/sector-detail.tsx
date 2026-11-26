@@ -97,7 +97,7 @@ export function SectorDetail({
               <TableRow>
                 <TableHead className="h-7 px-2 text-[11px]">代码</TableHead>
                 <TableHead className="h-7 px-2 text-[11px]">名称</TableHead>
-                <TableHead className="h-7 px-2 text-right text-[11px]">换手</TableHead>
+                <TableHead className="h-7 px-2 text-right tabular-nums text-[11px]">换手</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

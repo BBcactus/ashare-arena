@@ -63,7 +63,7 @@ function TaskTable({
           <TableHead>标题</TableHead>
           <TableHead>{peerLabel}</TableHead>
           <TableHead>状态</TableHead>
-          <TableHead className="text-right">更新</TableHead>
+          <TableHead className="text-right tabular-nums">更新</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>

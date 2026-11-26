@@ -288,7 +288,7 @@ export function WatchTable({
       }
       case "created": return <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">{item.created_at ? formatBeijingTime(item.created_at, { date: true }) : "—"}</TableCell>;
       case "note": return <TableCell className="max-w-[240px] truncate whitespace-nowrap text-xs text-muted-foreground" title={item.note || undefined}>{item.note || "—"}</TableCell>;
-      case "actions": return <TableCell className="whitespace-nowrap text-right">{item.source === "user" ? <Button type="button" variant="ghost" size="icon" aria-label={`删除 ${item.code}`} disabled={remove.isPending} onClick={(event) => { event.stopPropagation(); remove.mutate({ code: item.code, source: "user", agentId: item.agent_id }); }}><Trash2 /></Button> : <span className="text-xs text-muted-foreground">只读</span>}</TableCell>;
+      case "actions": return <TableCell className="whitespace-nowrap text-right tabular-nums">{item.source === "user" ? <Button type="button" variant="ghost" size="icon" aria-label={`删除 ${item.code}`} disabled={remove.isPending} onClick={(event) => { event.stopPropagation(); remove.mutate({ code: item.code, source: "user", agentId: item.agent_id }); }}><Trash2 /></Button> : <span className="text-xs text-muted-foreground">只读</span>}</TableCell>;
     }
   };
 

@@ -187,10 +187,10 @@ export function AdminAccountsPage() {
                 <TableRow>
                   <TableHead>账户</TableHead>
                   <TableHead>归属</TableHead>
-                  <TableHead className="text-right">初始本金</TableHead>
-                  <TableHead className="text-right">现金</TableHead>
-                  <TableHead className="text-right">可用</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">初始本金</TableHead>
+                  <TableHead className="text-right tabular-nums">现金</TableHead>
+                  <TableHead className="text-right tabular-nums">可用</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -245,7 +245,7 @@ export function AdminAccountsPage() {
                     <TableCell className="text-right tabular-nums">
                       ¥{formatAmount(account.available_cash)}
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right tabular-nums">
                       <div className="flex flex-wrap justify-end gap-1">
                         <BindButton
                           account={account}

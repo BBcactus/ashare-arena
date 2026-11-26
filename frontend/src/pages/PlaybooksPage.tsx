@@ -229,11 +229,11 @@ export function PlaybooksPage() {
                 <TableRow>
                   <TableHead>Key</TableHead>
                   <TableHead>名称</TableHead>
-                  <TableHead className="text-right">版本</TableHead>
+                  <TableHead className="text-right tabular-nums">版本</TableHead>
                   <TableHead>来源</TableHead>
                   <TableHead>可见性</TableHead>
                   <TableHead>状态</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -277,7 +277,7 @@ export function PlaybooksPage() {
                       <TableCell className="text-xs text-muted-foreground">
                         {labelOf(STRATEGY_STATUS_LABEL, playbook.status)}
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right tabular-nums">
                         {mine ? (
                           <div className="flex justify-end gap-1">
                             <Button

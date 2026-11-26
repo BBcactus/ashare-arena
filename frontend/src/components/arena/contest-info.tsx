@@ -81,7 +81,7 @@ export function ContestInfo({ contest }: { contest: Contest }) {
           <Metric
             label="奖金分配"
             value={contest.prize_split
-              .map((part) => `${Math.round(part * 100)}%`)
+              .map((part) => formatRatioPct(part, 0, false))
               .join(" / ")}
           />
         </div>

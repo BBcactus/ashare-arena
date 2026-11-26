@@ -125,7 +125,7 @@ export function AuctionPage() {
                 return (
                   <div key={bucket.key} className="rounded-md border p-2">
                     <div className="text-[11px] text-muted-foreground">{bucket.label}</div>
-                    <div className={`num text-lg font-semibold ${tone}`}>{counts[bucket.key] ?? 0}</div>
+                    <div className={`tabular-nums text-lg font-semibold ${tone}`}>{counts[bucket.key] ?? 0}</div>
                   </div>
                 )
               })}
@@ -133,21 +133,21 @@ export function AuctionPage() {
             <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
               <div>
                 <div className="text-muted-foreground">平均竞价涨跌</div>
-                <div className={`num ${changeClass(summary?.avg_pct ?? null)}`}>
+                <div className={`tabular-nums ${changeClass(summary?.avg_pct ?? null)}`}>
                   {summary ? formatRatioPct(String(summary.avg_pct ?? 0), 2) : "—"}
                 </div>
               </div>
               <div>
                 <div className="text-muted-foreground">竞价总额</div>
-                <div className="num">{summary ? formatAmount(summary.amount) : "—"}</div>
+                <div className="tabular-nums">{summary ? formatAmount(summary.amount) : "—"}</div>
               </div>
               <div>
                 <div className="text-muted-foreground">覆盖只数</div>
-                <div className="num">{summary?.count ?? "—"}</div>
+                <div className="tabular-nums">{summary?.count ?? "—"}</div>
               </div>
               <div>
                 <div className="text-muted-foreground">高开占比</div>
-                <div className="num">{summary ? formatRatioPct(summary.up_ratio, 1) : "—"}</div>
+                <div className="tabular-nums">{summary ? formatRatioPct(summary.up_ratio, 1) : "—"}</div>
               </div>
             </div>
           </CardContent>
@@ -223,11 +223,11 @@ export function AuctionPage() {
                   <TableRow>
                     <TableHead className="w-14">#</TableHead>
                     <TableHead>股票</TableHead>
-                    <TableHead className="text-right">竞价涨跌</TableHead>
-                    <TableHead className="text-right">竞价价</TableHead>
-                    <TableHead className="text-right">竞价额</TableHead>
-                    <TableHead className="text-right">占昨额%</TableHead>
-                    <TableHead className="text-right">涨停价</TableHead>
+                    <TableHead className="text-right tabular-nums">竞价涨跌</TableHead>
+                    <TableHead className="text-right tabular-nums">竞价价</TableHead>
+                    <TableHead className="text-right tabular-nums">竞价额</TableHead>
+                    <TableHead className="text-right tabular-nums">占昨额%</TableHead>
+                    <TableHead className="text-right tabular-nums">涨停价</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -243,23 +243,23 @@ export function AuctionPage() {
                         className="cursor-pointer"
                         onClick={() => navigate(`/market/stock/${row.code}`)}
                       >
-                        <TableCell className="num text-muted-foreground">{rank}</TableCell>
+                        <TableCell className="tabular-nums text-muted-foreground">{rank}</TableCell>
                         <TableCell>
                           <div className="flex items-center gap-1.5">
                             <span>{row.name ?? row.code}</span>
                             {row.is_limit && <Badge>竞价涨停</Badge>}
                           </div>
-                          <div className="num text-[11px] text-muted-foreground">{row.code}</div>
+                          <div className="tabular-nums text-[11px] text-muted-foreground">{row.code}</div>
                         </TableCell>
-                        <TableCell className={`num text-right ${changeClass(pct)}`}>
+                        <TableCell className={`tabular-nums text-right ${changeClass(pct)}`}>
                           {formatRatioPct(row.change_pct, 2)}
                         </TableCell>
-                        <TableCell className="num text-right">{formatPrice(row.auction_price)}</TableCell>
-                        <TableCell className="num text-right">{formatAmount(row.auction_amount)}</TableCell>
-                        <TableCell className="num text-right text-muted-foreground">
-                          {row.match_ratio ? `${(Number(row.match_ratio) * 100).toFixed(1)}%` : "—"}
+                        <TableCell className="tabular-nums text-right">{formatPrice(row.auction_price)}</TableCell>
+                        <TableCell className="tabular-nums text-right">{formatAmount(row.auction_amount)}</TableCell>
+                        <TableCell className="tabular-nums text-right text-muted-foreground">
+                          {formatRatioPct(row.match_ratio, 1, false)}
                         </TableCell>
-                        <TableCell className="num text-right text-muted-foreground">
+                        <TableCell className="tabular-nums text-right text-muted-foreground">
                           {formatPrice(row.limit_up)}
                         </TableCell>
                       </TableRow>

@@ -61,9 +61,7 @@ export function EmotionSummary({ fact, gap }: { fact: EmotionFact | null; gap: s
     display:
       item.key === "zt_growth"
         ? formatRatioPct(fact.metrics?.zt_growth ?? null, 1)
-        : fact.metrics?.[item.key] == null
-          ? "-"
-          : `${(num(fact.metrics[item.key])! * 100).toFixed(0)}`,
+        : formatRatioPct(fact.metrics?.[item.key] ?? null, 0, false),
   }));
   return (
     <Card>

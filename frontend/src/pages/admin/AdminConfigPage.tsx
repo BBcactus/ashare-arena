@@ -221,7 +221,7 @@ export function AdminConfigPage() {
           <CardTitle className="text-sm">
             可调参数
             {config.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {items.length}
               </span>
             ) : null}
@@ -251,7 +251,7 @@ export function AdminConfigPage() {
                   <TableHead>类型</TableHead>
                   <TableHead>说明</TableHead>
                   <TableHead>更新</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -294,7 +294,7 @@ export function AdminConfigPage() {
                         {entry.updated_at ? formatBeijingTime(entry.updated_at) : ""}
                       </div>
                     </TableCell>
-                    <TableCell className="text-right align-top">
+                    <TableCell className="text-right tabular-nums align-top">
                       <div className="flex justify-end gap-1">
                         {canWrite ? (
                           <Button

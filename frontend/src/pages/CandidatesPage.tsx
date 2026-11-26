@@ -108,7 +108,7 @@ function ScoreBar({ label, value, max }: { label: string; value: number; max: nu
     <div className="space-y-1">
       <div className="flex items-baseline justify-between text-xs">
         <span className="text-muted-foreground">{label}</span>
-        <span className="num tabular-nums">
+        <span className="tabular-nums">
           {value.toFixed(1)}
           <span className="text-muted-foreground"> / {max}</span>
         </span>
@@ -139,7 +139,7 @@ function CandidateDetail({ item }: { item: Candidate | null }) {
           <div className="min-w-0">
             <CardTitle className="flex items-baseline gap-2">
               {item.name}
-              <span className="num text-xs font-normal text-muted-foreground">
+              <span className="tabular-nums text-xs font-normal text-muted-foreground">
                 {item.code}
               </span>
             </CardTitle>
@@ -148,8 +148,8 @@ function CandidateDetail({ item }: { item: Candidate | null }) {
               {item.sector ? ` · ${item.sector}` : ""}
             </CardDescription>
           </div>
-          <div className="text-right">
-            <div className="num text-xl font-semibold tabular-nums text-up">
+          <div className="text-right tabular-nums">
+            <div className="text-xl font-semibold tabular-nums text-up">
               {scoreText(item.score)}
             </div>
             <Badge variant={ROLE_VARIANT[item.role] ?? "outline"}>{item.role}</Badge>
@@ -158,27 +158,27 @@ function CandidateDetail({ item }: { item: Candidate | null }) {
         <div className="grid grid-cols-3 gap-x-2 gap-y-1 text-xs">
           <div>
             <span className="text-muted-foreground">连板 </span>
-            <span className="num tabular-nums">{item.board_count ?? "—"}</span>
+            <span className="tabular-nums">{item.board_count ?? "—"}</span>
           </div>
           <div>
             <span className="text-muted-foreground">封单比 </span>
-            <span className="num tabular-nums">{pctText(item.seal_pct)}</span>
+            <span className="tabular-nums">{pctText(item.seal_pct)}</span>
           </div>
           <div>
             <span className="text-muted-foreground">封单 </span>
-            <span className="num tabular-nums">{formatAmount(item.seal_amount)}</span>
+            <span className="tabular-nums">{formatAmount(item.seal_amount)}</span>
           </div>
           <div>
             <span className="text-muted-foreground">炸板 </span>
-            <span className="num tabular-nums">{item.break_count ?? "—"}</span>
+            <span className="tabular-nums">{item.break_count ?? "—"}</span>
           </div>
           <div>
             <span className="text-muted-foreground">换手 </span>
-            <span className="num tabular-nums">{pctText(item.turnover)}</span>
+            <span className="tabular-nums">{pctText(item.turnover)}</span>
           </div>
           <div>
             <span className="text-muted-foreground">首封 </span>
-            <span className="num tabular-nums">{item.first_seal ?? "—"}</span>
+            <span className="tabular-nums">{item.first_seal ?? "—"}</span>
           </div>
         </div>
       </CardHeader>
@@ -207,7 +207,7 @@ function CandidateDetail({ item }: { item: Candidate | null }) {
           </div>
         ) : null}
         {item.engine_version ? (
-          <div className="num text-[11px] text-muted-foreground">
+          <div className="tabular-nums text-[11px] text-muted-foreground">
             引擎 {item.engine_version}
           </div>
         ) : null}
@@ -336,11 +336,11 @@ export function CandidatesPage() {
                     <TableRow>
                       <TableHead className="w-16">代码</TableHead>
                       <TableHead>名称</TableHead>
-                      <TableHead className="text-right">总分</TableHead>
+                      <TableHead className="text-right tabular-nums">总分</TableHead>
                       <TableHead>角色</TableHead>
-                      <TableHead className="text-right">连板</TableHead>
+                      <TableHead className="text-right tabular-nums">连板</TableHead>
                       <TableHead>题材</TableHead>
-                      <TableHead className="text-right">封单比</TableHead>
+                      <TableHead className="text-right tabular-nums">封单比</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -353,11 +353,11 @@ export function CandidatesPage() {
                         )}
                         onClick={() => setSelectedCode(item.code)}
                       >
-                        <TableCell className="num text-xs text-muted-foreground">
+                        <TableCell className="tabular-nums text-xs text-muted-foreground">
                           {item.code}
                         </TableCell>
                         <TableCell className="text-xs font-medium">{item.name}</TableCell>
-                        <TableCell className="num text-right text-xs font-semibold tabular-nums">
+                        <TableCell className="text-right text-xs font-semibold tabular-nums">
                           {scoreText(item.score)}
                         </TableCell>
                         <TableCell>
@@ -365,13 +365,13 @@ export function CandidatesPage() {
                             {item.role}
                           </Badge>
                         </TableCell>
-                        <TableCell className="num text-right text-xs tabular-nums">
+                        <TableCell className="text-right text-xs tabular-nums">
                           {item.board_count ?? "—"}
                         </TableCell>
                         <TableCell className="max-w-[140px] truncate text-xs text-muted-foreground">
                           {item.sector ?? "—"}
                         </TableCell>
-                        <TableCell className="num text-right text-xs tabular-nums">
+                        <TableCell className="text-right text-xs tabular-nums">
                           {pctText(item.seal_pct)}
                         </TableCell>
                       </TableRow>

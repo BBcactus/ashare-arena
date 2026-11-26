@@ -51,9 +51,9 @@ export function Pagination({
       )}
     >
       <span>
-        第 <b className="num text-foreground">{from}</b>–
-        <b className="num text-foreground">{to}</b> {unit} · 共{" "}
-        <b className="num text-foreground">{total}</b> {unit} · 第 {page}/{totalPages} 页
+        第 <b className="tabular-nums text-foreground">{from}</b>–
+        <b className="tabular-nums text-foreground">{to}</b> {unit} · 共{" "}
+        <b className="tabular-nums text-foreground">{total}</b> {unit} · 第 {page}/{totalPages} 页
       </span>
       <div className="flex flex-wrap items-center gap-1">
         {onPageSizeChange && (

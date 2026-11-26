@@ -69,13 +69,13 @@ export function OrdersTable({
             <TableHead>时间</TableHead>
             <TableHead>股票</TableHead>
             <TableHead>方向</TableHead>
-            <TableHead className="text-right">价格</TableHead>
-            <TableHead className="text-right">委托</TableHead>
-            <TableHead className="hidden text-right sm:table-cell">
+            <TableHead className="text-right tabular-nums">价格</TableHead>
+            <TableHead className="text-right tabular-nums">委托</TableHead>
+            <TableHead className="hidden text-right tabular-nums sm:table-cell">
               成交
             </TableHead>
             <TableHead>状态</TableHead>
-            <TableHead className="text-right">操作</TableHead>
+            <TableHead className="text-right tabular-nums">操作</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -117,7 +117,7 @@ export function OrdersTable({
                     {STATUS_LABEL[order.status]}
                   </Badge>
                 </TableCell>
-                <TableCell className="text-right">
+                <TableCell className="text-right tabular-nums">
                   {open ? (
                     <Button
                       variant="outline"
