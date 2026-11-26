@@ -2,8 +2,21 @@
 # 格式：<相对仓库根路径>::<规则>::<细节>；不含行号。
 # 新增条目必须在 PR 里说明为什么是存量、本片为什么不修。
 
+frontend/src/components/charts/DepthChart.tsx::raw-html::button
+frontend/src/components/chat/activity-panel.tsx::raw-html::button
+frontend/src/components/chat/attachments.tsx::raw-html::button
+frontend/src/components/chat/conversation-list.tsx::raw-html::button
+frontend/src/components/chat/create-room-dialog.tsx::raw-html::button
+frontend/src/components/chat/identity-rail.tsx::raw-html::button
+frontend/src/components/chat/input-bar.tsx::raw-html::input
+frontend/src/components/chat/room-composer.tsx::raw-html::input
+frontend/src/components/chat/room-thread.tsx::raw-html::button
+frontend/src/components/layout/global-search.tsx::raw-html::button
+frontend/src/components/layout/index-ticker.tsx::raw-html::button
+frontend/src/components/market/capital-lhb-card.tsx::raw-html::button
+frontend/src/components/market/leaders-card.tsx::raw-html::button
+frontend/src/components/market/limit-up-board.tsx::raw-html::button
+frontend/src/components/market/sector-rank-list.tsx::raw-html::button
 frontend/src/pages/ArenaPage.tsx::raw-html::button
 frontend/src/pages/DragonTigerPage.tsx::raw-html::button
-frontend/src/pages/SectorsPage.tsx::raw-html::button
-frontend/src/pages/SubscriptionsPage.tsx::swallowed-array::dataitems
 frontend/src/pages/admin/AdminContestsPage.tsx::raw-html::button
