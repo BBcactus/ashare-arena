@@ -1,0 +1,19 @@
+GET http://127.0.0.1:8795/api/v1/agents/8061/outputs
+HTTP 200
+{"code":0,"message":"ok","data":{"fact":{"items":[{"id":1,"agent_id":8061,"kind":"note","title":"S5 REST probe","slug":"s5-probe","visibility":"private","room_id":null,"as_of":"2026-11-27T01:23:21.074038+08:00","trace_id":"b90546f454184e828938b70b4eb72f84","version":1,"size_bytes":4,"source_path":null,"content_sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","excerpt":"test","created_at":"2026-11-27T01:23:21.077631+08:00","updated_at":"2026-11-27T01:23:21.077631+08:00"}],"count":1,"limit":50},"gap":null,"evidence":"agent_output 表（按 as_of 倒序；软删除的不返回）","as_of":null}}
+
+POST http://127.0.0.1:8795/api/v1/agents/8061/outputs
+HTTP 403
+{"code":403,"message":"深度研究（research）可能含第三方版权内容，分享前必须 owner 显式确认（confirm_share=true）","data":{"code":"output.share_confirmation_required","message":"深度研究（research）可能含第三方版权内容，分享前必须 owner 显式确认（confirm_share=true）"}}
+
+POST http://127.0.0.1:8795/api/v1/agents/8061/outputs
+HTTP 500
+{"code":500,"message":"服务内部错误：KeyError","data":null}
+
+DELETE http://127.0.0.1:8795/api/v1/agents/8061/outputs/s5-probe
+HTTP 200
+{"code":0,"message":"ok","data":{"fact":{"slug":"s5-probe","deleted":true},"gap":null,"evidence":"agent_output 已软删除（deleted_at 置位）","as_of":null}}
+
+GET http://127.0.0.1:8795/api/v1/agents/8061/outputs
+HTTP 200
+{"code":0,"message":"ok","data":{"fact":{"items":[],"count":0,"limit":50},"gap":null,"evidence":"agent_output 表（按 as_of 倒序；软删除的不返回）","as_of":null}}

@@ -14,6 +14,7 @@ import { AgentOverview } from "@/components/agents/agent-overview";
 import { AgentSettingsSheet } from "@/components/agents/agent-settings-sheet";
 import { AgentMemory } from "@/components/agents/agent-feed";
 import { AgentTasks } from "@/components/agents/agent-tasks";
+import { AgentOutputs } from "@/components/agents/outputs-tab";
 import {
   BindEngineDialog,
   ConfirmAgentDialog,
@@ -47,7 +48,7 @@ import { useMyAgent } from "@/lib/user-queries";
 import { engineLabel } from "@/lib/user-auth";
 
 /**
- * agent 详情：内容 tab 只有概览 / 动态 / 记忆三片。
+ * agent 详情：内容 tab 从 AGENT_TABS 生成，产出提供 owner 的快照管理入口。
  *
  * - 订阅、接入、边界、危险操作收进页头齿轮抽屉（低频动作不占版面）。
  * - 「动态」= 事件 + 行动 + 日记合流，原子是一轮唤醒；日历是它的月历视图。
@@ -322,6 +323,10 @@ export function AgentDetailPage() {
 
         <TabsContent value="tasks">
           <AgentTasks agentId={id} />
+        </TabsContent>
+
+        <TabsContent value="outputs">
+          <AgentOutputs key={id} agentId={id} />
         </TabsContent>
       </Tabs>
 

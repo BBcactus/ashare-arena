@@ -1,0 +1,5 @@
+扫描文件：266
+baseline：2 条；本次命中 1 条；新增 0 条
+提示：baseline 有 1 条已不再命中，可跑 --write-baseline 收敛。
+  base frontend/src/pages/admin/AdminAccountsPage.tsx:304 [window-confirm] 用 Dialog 二次确认（ui-components §5），不要 window.confirm
+OK：没有新增问题。

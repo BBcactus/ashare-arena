@@ -1,0 +1,43 @@
+﻿page: 79eb8a16-34d5-4250-9305-27c9111d43c9
+缅A竞技台 — http://127.0.0.1:5286/me/agents/8061?tab=outputs
+- generic
+  - generic [ref=e149] clickable [onclick]
+    - region "Notifications alt+T" [ref=e150]
+  - dialog "新建产出"
+    - heading "新建产出" [level=2, ref=e243]
+    - paragraph
+      - StaticText "同一 agent 的 slug 必须唯一"
+    - form
+      - group
+        - LabelText
+          - StaticText "类型"
+        - button "选择产出类型" [expanded=false, ref=e247]
+          - StaticText "深度研究"
+        - LabelText
+          - StaticText "标题"
+        - textbox "标题" [required, ref=e248]: S5 分享确认校验
+          - StaticText "S5 分享确认校验"
+        - LabelText
+          - StaticText "slug"
+        - textbox "slug" [required, ref=e249]: s5-research-share-guard
+          - StaticText "s5-research-share-guard"
+        - paragraph
+          - StaticText "字母、数字、中文、下划线、短横线、点；禁止纯数字和 .."
+        - LabelText
+          - StaticText "正文（Markdown）"
+        - textbox "正文（Markdown）" [ref=e250]
+        - LabelText
+          - StaticText "可见性"
+        - button "选择可见性" [expanded=false, ref=e251]
+          - StaticText "房间内共享"
+        - LabelText
+          - StaticText "房间 ID"
+        - textbox "房间 ID" [required, ref=e260]: 42
+          - StaticText "42"
+        - checkbox "我已确认深度研究可能含第三方版权内容，并同意此次分享" [checked=true, ref=e261]
+      - alert
+        - StaticText "research 分享需确认；请勾选确认后重试"
+      - button "取消" [ref=e245]
+      - button "创建" [ref=e246]
+    - button "关闭" [ref=e244]
+      - StaticText "关闭"

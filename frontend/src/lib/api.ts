@@ -1,4 +1,5 @@
 import { currentToken, useAuthStore } from "@/lib/auth-storage";
+import { ApiError } from "@/lib/api-error";
 
 export const API_PREFIX = "/api/v1";
 
@@ -158,15 +159,15 @@ async function readEnvelope<T>(response: Response): Promise<T> {
       useAuthStore.getState().logout();
     }
     // 后端的业务错误也走统一 envelope（code/message），优先透出 message
-    throw new Error(
-      payload?.message || `请求失败：HTTP ${response.status}`
+    throw new ApiError(
+      payload?.message || `请求失败：HTTP ${response.status}`, response.status, payload?.data
     );
   }
   if (payload === null) {
     throw new Error("响应不是合法 JSON");
   }
   if (payload.code !== 0) {
-    throw new Error(payload.message || `请求失败：code ${payload.code}`);
+    throw new ApiError(payload.message || `请求失败：code ${payload.code}`, response.status, payload.data);
   }
   return payload.data;
 }
