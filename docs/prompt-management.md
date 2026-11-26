@@ -9,6 +9,8 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 
 # Prompt 管理
 
+> **2026-11-26 演进（item 243）**：本文的存储/上报/分段/diff（§5–§9）仍是底座；读侧页面 IA 从「按轮看 prompt」升级为「按 CLI 会话看上下文」，见 [`design/agent-context-management.md`](design/agent-context-management.md)。两份文档的关系与取代范围写在新文档 §7。另：§2.1 的「服务端 0%」是 item 220 当时的现状，item 221/222 已落地上报与查看，以 §15.1 为准。
+
 ## 1. 一句话
 
 **每轮实际发给 agent 的 prompt 必须成为平台数据，而不是 agent 本机的一个文件。**

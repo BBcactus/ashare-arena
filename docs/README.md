@@ -27,7 +27,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
 | 做选股 / 形态筛选 | [pattern-screening](pattern-screening.md) | [glossary](glossary.md) → [data-model](data-model.md) kline 节 → [testing](testing.md) |
 | 改 token 计量 / 预算闸 | [cost-budget](cost-budget.md) | [agent-listener](agent-listener.md) 计量与单 run 闸 → [event-catalog](event-catalog.md) 的 `budget.*` → [data-model](data-model.md) run_record |
-| 查某轮 agent 到底收到了什么 prompt | [prompt-management](prompt-management.md) | [agent-wake-flow](agent-wake-flow.md) §4 prompt 拼接 → [agent-memory](agent-memory.md) |
+| 查某轮 agent 到底收到了什么 prompt | [prompt-management](prompt-management.md) | [agent-context-management](design/agent-context-management.md)（按 CLI 会话看）→ [agent-wake-flow](agent-wake-flow.md) §4 prompt 拼接 → [agent-memory](agent-memory.md) |
 | 改角色类型 / 做非交易 agent | [role-kinds](role-kinds.md) | [risk-control](risk-control.md) 授权节 → [mcp-tools](mcp-tools.md) 工具清单闸 → [agent-listener](agent-listener.md) prompt 分支 → [data-model](data-model.md) role 节 |
 | 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
 | 写前端页面 | `frontend/CLAUDE.md` | **[standards/](standards/README.md)（先读，参数/单位/时间/组件/标签全在这里）** → [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
@@ -89,6 +89,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [agent-bridge](agent-bridge.md) | 桥接接口 / 会话生命周期 / 容错契约 |
 | [agent-wake-flow](agent-wake-flow.md) | 唤醒流转（事件→队列→claim→CLI→收尾）/ 四种会话 / prompt 拼接 |
 | [prompt-management](prompt-management.md) | prompt 管理与审计设计（draft）：分段结构化 / 每轮上报入库 / 后台按轮查看与 diff / 模板分期 |
+| [agent-context-management](design/agent-context-management.md) | 上下文管理（draft）：按 CLI 会话看 prompt / system_prompt 与易变内容的边界 / 全量注入根因 / session 视图数据模型与分片 |
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 / 安装器五项体检 / ACP adapter 与传输降级（§13.8） |
 | [cost-budget](cost-budget.md) | token 计量口径 / 三级硬闸（单 run·单 agent 日·单 room 日）/ 成本视图 |
