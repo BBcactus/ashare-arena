@@ -160,6 +160,8 @@ class TurnRequest:
     on_system_prompt: SystemPromptSink | None = None
     #: 本机本地工具总闸（服务端 `/agent/me` 的 `local_tools_allowed`）：默认放行。
     local_tools_allowed: bool = True
+    #: 出网总闸（服务端 `/agent/me` 的 `allow_web`）：默认关闭，与本地工具闸正交。
+    allow_web: bool = False
 
     def prompt_for_acp(self) -> str:
         """ACP 永远发全量 prompt（复用失败时由它自己退回），CLI 由 daemon 选择增量/全量。"""
@@ -381,6 +383,7 @@ class AcpTransport:
             on_usage=on_usage,
             cancel_check=cancel_check,
             local_tools_allowed=request.local_tools_allowed,
+            allow_web=request.allow_web,
         )
 
 

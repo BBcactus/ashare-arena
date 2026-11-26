@@ -12,6 +12,8 @@ listener 只把 CLI 输出映射成 `delta/progress/done/error/reset/...` 事件
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from app.agent.application.acp_sessions import (
     ACP_KEY_PREFIX,
@@ -31,13 +33,76 @@ from app.agent.domain.ports import (
     ConversationRepositoryPort,
     RoomRepositoryPort,
 )
+from app.agent.domain.web_gate import is_web_tool_name, normalize_web_tool_name
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import to_beijing_iso
+from app.shared.security.redact import egress_target
 
 MAX_TURN_EVENTS = 200
 #: 物化进 `meta.blocks` 的上限：卡片条数与思考全文长度（避免一条消息撑爆）
 MAX_BLOCKS = 20
 MAX_THINKING_CHARS = 8000
+
+#: 出网审计的动作码（`app/shared/audit/actions.py` 里有中文名）。
+WEB_FETCH_ACTION = "agent.web.fetch"
+WEB_SEARCH_ACTION = "agent.web.search"
+
+#: 为什么纯读也记审计：出网是安全事件，不是业务读（与「纯读不记审计」的唯一例外）。
+WEB_EGRESS_NOTE = (
+    "出网是安全事件，不是业务读：WebFetch/WebSearch 的调用一律落审计（S3）。"
+    "query/URL 里的敏感参数已脱敏，目标保留可读以便回溯。"
+)
+
+
+def _event_kind(kind: object) -> str:
+    """事件 kind 可能是枚举也可能是字符串（listener 回灌的两条路径）。"""
+    return str(getattr(kind, "value", kind) or "")
+
+
+def _egress_result(status: str) -> str:
+    """审计的 result 三态：工具自己报错算 failed，其余算 success（原始 status 进 detail）。"""
+    return "failed" if status.lower() in {"error", "failed"} else "success"
+
+
+def web_egress_calls(
+    events: Sequence[tuple[object, Mapping[str, Any], str]],
+) -> list[dict[str, Any]]:
+    """本批事件里要落审计的出网调用，每个 `call_id` 一条（保持首次出现顺序）。
+
+    ACP 一个工具调用会发多帧（pending → running → ok/error）：只取第一帧的入参
+    （带 URL/query），`status` 用最后一帧覆盖，作为这次出网的 result。
+
+    为什么按工具名而不是 payload 的 `kind`：ACP 的 `kind` 已被 mapper 归一成
+    read/write/exec/mcp/other（fetch 与 search 都落 "other"），拿不到原始种类。
+    """
+    calls: dict[str, dict[str, Any]] = {}
+    for kind, payload, source_event_id in events:
+        if _event_kind(kind) != ConversationEventKind.TOOL_CALL.value:
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        name = str(payload.get("name") or "")
+        if not is_web_tool_name(name):
+            continue
+        call_id = str(payload.get("call_id") or source_event_id or "")
+        status = str(payload.get("status") or "")
+        existing = calls.get(call_id)
+        if existing is not None:
+            if status:
+                existing["status"] = status
+                existing["result"] = _egress_result(status)
+            continue
+        is_fetch = normalize_web_tool_name(name) == "webfetch"
+        calls[call_id] = {
+            "call_id": call_id,
+            "tool": name,
+            "action": WEB_FETCH_ACTION if is_fetch else WEB_SEARCH_ACTION,
+            "target": egress_target(payload.get("input")),
+            "status": status,
+            "result": _egress_result(status),
+            "source_event_id": str(source_event_id or ""),
+        }
+    return list(calls.values())
 #: 收尾兜底扫一个 batch 已落库事件的条数上限（与 `batch_text` 同口径）
 TURN_EVENTS_SCAN_LIMIT = 10000
 #: 终态事件：一轮在这里结束，之后不会再有人补工具结果

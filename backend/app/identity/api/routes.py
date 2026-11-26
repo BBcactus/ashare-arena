@@ -12,6 +12,7 @@ from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from app.agent.infrastructure.local_tools import is_local_tools_allowed
+from app.agent.infrastructure.web_gate import is_web_allowed
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, OwnerDep, require_owner
 from app.identity.api.install_docs import (
@@ -360,6 +361,9 @@ async def me(identity: AgentIdentityDep):
         # 本机本地工具总闸（item 242）：listener 用它决定 ACP 是否按 kind 拒绝、CLI 是否
         # 拼 `--disallowedTools`。配置中心一行（scope=global），缺行=放行。
         local_tools_allowed = await is_local_tools_allowed(session)
+        # 出网总闸（S3）：与本地工具闸正交，缺行=关闭。listener 每轮拉一次，改配置
+        # 下一轮唤醒即生效。
+        allow_web = await is_web_allowed(session)
 
     def _ref(playbook_id: int | None) -> dict[str, object] | None:
         if playbook_id is None:
@@ -403,6 +407,9 @@ async def me(identity: AgentIdentityDep):
             # item 242：本机本地工具（读写文件 / 执行命令 / 联网）的总闸。默认 true；
             # 管理员在配置中心把 agent.local_tools_allowed 关掉后，listener 下一轮即收紧。
             "local_tools_allowed": local_tools_allowed,
+            # S3：agent 出网（WebSearch / WebFetch / codex web_search）总闸。默认 false；
+            # 关闭时本机读写/命令照常，只断出网。
+            "allow_web": allow_web,
             "budget": gate.budget if gate is not None else {},
             "run_profile": gate.run_profile if gate is not None else {},
             "output_contract": gate.output_contract if gate is not None else {},

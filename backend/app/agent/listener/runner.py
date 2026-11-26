@@ -127,6 +127,24 @@ CHAT_DISALLOWED_TOOLS: tuple[str, ...] = (
     "WebFetch", "WebSearch", "NotebookEdit", "TodoWrite", "Task",
 )
 
+#: web 工具在 claude 权限系统里的名字（`--disallowedTools` 用）。
+WEB_TOOLS: tuple[str, ...] = ("WebSearch", "WebFetch")
+
+
+def disallowed_claude_tools(*, trim_tools: bool, allow_web: bool) -> tuple[str, ...]:
+    """这一轮要给 claude 的 `--disallowedTools`。
+
+    两条独立的闸叠在一起，顺序稳定（便于单测与读日志）：
+
+    1. `trim_tools`：对话轮裁掉整批内置工具（item 242 的本地工具总闸，含 web）；
+    2. `allow_web=False`：只关 web（`agent.allow_web`，默认关）。本地工具照常，
+       所以不能复用 `trim_tools` —— 那会把 read/edit/execute 一起关掉。
+    """
+    names: list[str] = list(CHAT_DISALLOWED_TOOLS) if trim_tools else []
+    if not allow_web:
+        names.extend(tool for tool in WEB_TOOLS if tool not in names)
+    return tuple(names)
+
 
 def claude_session_args(
     *,
@@ -136,12 +154,16 @@ def claude_session_args(
     api_key: str,
     session_id: str,
     trim_tools: bool,
+    allow_web: bool = True,
 ) -> tuple[str, ...]:
     """claude 每次唤起都要显式挂竞技场 MCP（全局配置里没有），并按轮次裁内置工具。
 
     MCP 走**远程 Streamable HTTP**：listener 分发包里不带 MCP server，也不需要
     本机装 `app` 包；apikey 与会话号放 header，权限仍由后端按请求判定。
     `python`/`backend_dir` 保留参数只为兼容旧调用（本地 stdio 调试用不到）。
+
+    `allow_web` 默认 True 只为兼容没有这两个闸的旧调用方；daemon 一律显式传
+    `ctx.allow_web`（服务端默认关）。
     """
     mcp = {
         "mcpServers": {
@@ -160,10 +182,36 @@ def claude_session_args(
         json.dumps(mcp, ensure_ascii=False),
         "--strict-mcp-config",
     ]
-    if trim_tools:
+    if trim_tools or not allow_web:
+        names = disallowed_claude_tools(trim_tools=trim_tools, allow_web=allow_web)
         args.append("--disallowedTools")
-        args.extend(CHAT_DISALLOWED_TOOLS)
+        args.extend(names)
     return tuple(args)
+
+
+def codex_web_args(allow_web: bool) -> tuple[str, ...]:
+    """codex 的 web_search 开关（`-c tools.web_search=...`）。
+
+    打开也只给 `"cached"`（用 codex 自带的缓存索引），不给 `"live"`：live 会实时
+    抓任意 URL，绕过 WebFetch 的 SSRF 检查。关闭时显式写 `"disabled"`，因为用户
+    本机 `~/.codex/config.toml` 里可能已经开了。
+    """
+    value = '"cached"' if allow_web else '"disabled"'
+    return ("-c", f"tools.web_search={value}")
+
+
+def codex_command(
+    command: tuple[str, ...], *, allow_web: bool
+) -> tuple[str, ...]:
+    """把 `-c tools.web_search=...` 插到 codex 命令的最后一个 `-` 之前。
+
+    `codex exec --json -` 的 `-` 是「prompt 从 stdin 读」的占位符，必须留在最后；
+    直接 append 会被 codex 当成多余的 positional 参数。
+    """
+    args = list(command)
+    if args and args[-1] == "-":
+        return (*args[:-1], *codex_web_args(allow_web), "-")
+    return (*args, *codex_web_args(allow_web))
 
 
 def resume_command(preset: CliPreset, session_id: str) -> tuple[str, ...] | None:

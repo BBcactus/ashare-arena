@@ -37,12 +37,14 @@ from app.agent.application.chat import (
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.turns import (
+    WEB_EGRESS_NOTE,
     AppendTurnEvents,
     GetCliSession,
     GetTurnCancel,
     ListTurnEvents,
     RequestTurnCancel,
     SetCliSession,
+    web_egress_calls,
 )
 from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
 from app.agent.application.watchlist import (
@@ -94,6 +96,7 @@ from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ok as _tool_ok
 from app.shared.kernel.schemas import AwareDateTime
+from app.shared.kernel.trace import get_trace_id
 
 _SSE_NL = chr(10)
 
@@ -1290,6 +1293,9 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
     """listener 写事件：`source_event_id` 幂等；`done` 触发服务端物化 agent 气泡。"""
     async with session_scope() as session:
         agent_id = identity.agent.id
+        # 一份事件列表用两次：入库（会补 fallback 帧）与出网审计（只看原始帧）。
+        turn_events = [(e.kind, e.payload, e.source_event_id) for e in body.events]
+        egress_calls = web_egress_calls(turn_events)
         fact = await AppendTurnEvents(
             SqlConversationRepository(session),
             SqlAgentRepository(session),
@@ -1297,7 +1303,7 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
         ).execute(
             agent_id=agent_id,
             batch_id=batch_id,
-            events=[(e.kind, e.payload, e.source_event_id) for e in body.events],
+            events=turn_events,
         )
         await audit_record(
             session,
@@ -1315,6 +1321,30 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
                 },
             ),
         )
+        # S3：出网 = 安全事件，纯读也记（「纯读不记审计」的唯一例外）。逐次调用落一条，
+        # 与 turn.events 分开，便于按 action 过滤出「所有出网记录」。
+        for call in egress_calls:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="agent",
+                    actor_id=str(agent_id),
+                    action=call["action"],
+                    subject_type="agent_conversation",
+                    subject_id=str(fact["conversation_id"]),
+                    trace_id=get_trace_id(),
+                    result=call["result"],
+                    detail={
+                        "tool": call["tool"],
+                        "target": call["target"],
+                        "call_id": call["call_id"],
+                        "batch_id": batch_id,
+                        "source_event_id": call["source_event_id"],
+                        "status": call["status"],
+                        "note": WEB_EGRESS_NOTE,
+                    },
+                ),
+            )
         await session.commit()
     return ok(fact=fact, evidence="agent_conversation_events 已追加")
 
