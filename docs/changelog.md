@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：对话页失败行挂在所属轮次之后（item 241 · PR #64，2026-11-26）
+
+- 背景：`TurnFailureRow`（「agent 超时已中止」）不挂在任何一轮上，而是渲染在 `items` + `pending` 之后的一条尾巴——失败后发新消息，它反而掉到新消息**下面**（读起来像新消息的回复）；刷新/切会话也仍在底部（`activeBatchId` 从最后一条 user 消息的 `batch_id` 重新派生 + SSE 回放 `error` 终态）。owner 反馈「每次有失败会卡在对话最下面」。
+- 改法：新增 `frontend/src/lib/chat-failed-turn.ts` 的 `placeFailedTurn()` 按 `batch_id` 认领，返回 `{ visible, afterIndex }`；`frontend/src/components/chat/agent-chat.tsx` 用 `Fragment` 把失败行插到该轮最后一条已落库消息之后（= agent 气泡位），`activeBatchId` 一变（下一轮开始）即退场；规则唤醒轮没有 user 消息可挂，`afterIndex` 回 `-1` 退回列表末尾。文案仍取事件 payload 的 `cancelled` / `timed_out` / `message`，展开仍看原始错误、已流出的半截内容不丢；不动后端与 MCP。
+- 验证（本 worktree 原文）：`npm run typecheck` 无输出；`npm test` → **179 passed**（含新增 `frontend/src/lib/chat-failed-turn.test.ts` 7 条）；`npm run lint` → 时间出口 0 处违规、UI 标准 0 处违规；`npm run build` → built in 8.53s（chunk >500kB 是既有告警）。
+- 未做（有意）：`StreamingBubble` 同样钉在列表末尾，但在线时 `InputBar` 的 `running` 会禁用发送、跑着的那轮必然是最后一轮，正常链路不可达，只留注释不另改。
+
 ### ✅ 已落地：指数快照补开高低 + 同码指数消歧（item 238，2026-11-26）
 
 - 背景：agent 要「上证指数」，`index_snapshot_get` 只回点位/涨跌额/涨跌幅，报不出「开+0.98%/高+1.48%/低+0.08%」，于是转去 `quote_get("000001")`——那是平安银行（000001.SZ），上证指数是 `000001.SH`。数据层没错（`index_meta` / `index_kline` 六个指数都在），错在工具面缺字段。
