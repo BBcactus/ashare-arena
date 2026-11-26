@@ -250,6 +250,10 @@ export function AgentChat({
       {failedTurn.visible && failedTurn.afterIndex < 0 ? (
         <TurnFailureRow stream={stream} />
       ) : null}
+      {/* 流式气泡也钉在列表末尾，但不会错位：在线时 `running` 禁用发送
+          （`input-bar.tsx` 的 `submit` 直接 return），正在跑的那一轮必然是最后一轮。
+          失败行不同——轮次已经结束，用户紧接着就能发新消息，所以只有它按 batch_id
+          认领位置（见 `lib/chat-failed-turn.ts`）。 */}
       {showStream && activeStream ? (
         <StreamingBubble stream={activeStream} />
       ) : null}
