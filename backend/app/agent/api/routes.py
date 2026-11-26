@@ -36,6 +36,14 @@ from app.agent.application.chat import (
 )
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.application.memory_files import ListMemoryFiles, WriteMemoryFile
+from app.agent.application.outputs import (
+    DEFAULT_OUTPUT_LIMIT,
+    MAX_OUTPUT_LIMIT,
+    DeleteOutput,
+    ListOutputs,
+    ReadOutput,
+    WriteOutput,
+)
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.turns import (
     WEB_EGRESS_NOTE,
@@ -76,6 +84,8 @@ from app.agent.domain.models import (
     RecallActor,
     WatchSource,
 )
+from app.agent.domain.outputs import MAX_OUTPUT_TITLE_CHARS, OUTPUT_KINDS, OUTPUT_VISIBILITIES
+from app.agent.infrastructure.output_store import OutputFileStore
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.agent.infrastructure.sql_repository import (
@@ -83,7 +93,7 @@ from app.agent.infrastructure.sql_repository import (
     SqlConversationRepository,
 )
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
-from app.identity.api.deps import AgentIdentityDep, UserDep
+from app.identity.api.deps import AgentIdentityDep, AgentScope, AgentScopeDep, UserDep
 from app.identity.application.users import ListMyAgents
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -94,7 +104,7 @@ from app.shared.events.infrastructure.access import SESSION_HEADER
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ok as _tool_ok
 from app.shared.kernel.schemas import AwareDateTime
@@ -1116,6 +1126,188 @@ async def write_memory_file(
         )
         await session.commit()
     return ok(fact=fact, evidence="agent_memory_file 已快照（本地文件未受影响）")
+
+
+# -------------------------------------------------------------- outputs
+#
+# agent 产出（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记，`docs/design/agent-capabilities.md`
+# §3.7）。workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里是**索引 + 正文快照**。
+# 两条通道共用同一批路由：apikey（agent 自己）与用户 JWT（owner）——可见性权限不同
+# （agent 不能设 room，research 分享需 owner 确认），由 `WriteOutput` 的 `actor` 判定。
+
+
+class OutputWriteBody(BaseModel):
+    #: `diary | plan_review | daily_review | research | note`（domain 层校验）。
+    kind: Literal["diary", "plan_review", "daily_review", "research", "note"]
+    title: str = Field(..., min_length=1, max_length=MAX_OUTPUT_TITLE_CHARS)
+    #: 正文（UTF-8）。≤256KB 存库；更大的落 `data/outputs/<agent_id>/<id>/content.md`。
+    content: str = Field(..., description="产出全文（markdown，服务端按 UTF-8 计字节）")
+    #: workdir 相对路径 `outputs/<kind>/<date>-<slug>.md`；给了就按它推 slug。
+    path: str | None = Field(None, description="workdir 相对路径，形如 outputs/diary/2026-11-26-盘后复盘.md")
+    #: 服务端索引键；path 与 slug 至少给一个。
+    slug: str | None = Field(None, description="URL 索引键；不能是纯数字")
+    #: `private | owner | room`；缺省新建 private、更新沿用现有。room 只有 owner 能设。
+    visibility: Literal["private", "owner", "room"] | None = None
+    room_id: int | None = Field(None, description="visibility=room 时的房间 id")
+    #: 内容对应的市场时点；缺省为写入时刻（服务端时间）。
+    as_of: AwareDateTime | None = None
+    trace_id: str | None = None
+    #: owner 把 research 设为 owner/room 时必须显式确认（第三方版权）。
+    confirm_share: bool = False
+
+
+def _output_actor(scope: AgentScope) -> tuple[str, str]:
+    """审计用 `(actor_type, actor_id)`：agent 通道记 agent id，JWT 通道记用户 id。"""
+    if scope.actor == "owner":
+        return "owner", str(scope.user_id or "")
+    return "agent", str(scope.agent_id)
+
+
+@router.get("/agents/{agent_id}/outputs")
+async def list_agent_outputs(
+    scope: AgentScopeDep,
+    kind: Annotated[str | None, Query(description="按产出类型过滤")] = None,
+    since: Annotated[AwareDateTime | None, Query(description="只要 as_of >= since 的")] = None,
+    q: Annotated[str | None, Query(description="标题/正文关键词")] = None,
+    limit: Annotated[int, Query(ge=1, le=MAX_OUTPUT_LIMIT)] = DEFAULT_OUTPUT_LIMIT,
+):
+    """产出列表（不含正文，带 160 字摘要）。"""
+    if kind is not None and kind not in OUTPUT_KINDS:
+        raise InvalidArgument(
+            f"kind 只能是 {'/'.join(OUTPUT_KINDS)}", code="output.invalid_kind"
+        )
+    async with session_scope() as session:
+        fact = await ListOutputs(SqlAgentRepository(session)).execute(
+            agent_id=scope.agent_id, kind=kind, since=since, q=q, limit=limit
+        )
+    return ok(
+        fact=fact,
+        gap="q 只搜标题与行内正文；>256KB 的产出只按标题命中" if q else None,
+        evidence="agent_output 表（按 as_of 倒序；软删除的不返回）",
+    )
+
+
+@router.get("/agents/{agent_id}/outputs/{slug}")
+async def read_agent_output(scope: AgentScopeDep, slug: str):
+    """产出详情（带正文）。`slug` 是纯数字时按 `id` 取（MCP `output_read(id|slug)`）。"""
+    async with session_scope() as session:
+        fact = await ReadOutput(
+            SqlAgentRepository(session), OutputFileStore()
+        ).execute(agent_id=scope.agent_id, ref=slug)
+    return ok(fact=fact, evidence="agent_output 表 + 盘上大正文（>256KB）")
+
+
+@router.post("/agents/{agent_id}/outputs")
+async def write_agent_output(scope: AgentScopeDep, body: OutputWriteBody):
+    """写入产出（按 `(agent_id, slug)` upsert）。agent 通道也走这里。"""
+    if body.visibility is not None and body.visibility not in OUTPUT_VISIBILITIES:
+        raise InvalidArgument(
+            f"visibility 只能是 {'/'.join(OUTPUT_VISIBILITIES)}",
+            code="output.invalid_visibility",
+        )
+    actor_type, actor_id = _output_actor(scope)
+    async with session_scope() as session:
+        try:
+            fact = await WriteOutput(
+                SqlAgentRepository(session), OutputFileStore()
+            ).execute(
+                agent_id=scope.agent_id,
+                actor=scope.actor,
+                kind=body.kind,
+                title=body.title,
+                content=body.content,
+                path=body.path,
+                slug=body.slug,
+                visibility=body.visibility,
+                room_id=body.room_id,
+                as_of=body.as_of,
+                trace_id=body.trace_id or get_trace_id(),
+                confirm_share=body.confirm_share,
+            )
+        except DomainError as exc:
+            # 拒单也是事实：可见性越权 / research 未确认，留痕给 owner 查。
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    action="output.write",
+                    subject_type="agent_output",
+                    subject_id=body.slug or body.path or "",
+                    result="rejected",
+                    detail={
+                        "code": exc.code,
+                        "kind": body.kind,
+                        "slug": body.slug or body.path or "",
+                        "visibility": body.visibility,
+                    },
+                ),
+            )
+            await session.commit()
+            raise
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type=actor_type,
+                actor_id=actor_id,
+                action="output.write",
+                subject_type="agent_output",
+                subject_id=fact["slug"],
+                result="success",
+                trace_id=str(fact["trace_id"] or ""),
+                detail={
+                    "id": fact["id"],
+                    "kind": fact["kind"],
+                    "slug": fact["slug"],
+                    "version": fact["version"],
+                    "visibility": fact["visibility"],
+                    "size_bytes": fact["size_bytes"],
+                    "changed": fact["changed"],
+                    "source_path": fact["source_path"],
+                },
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_output 已快照（workdir 文件未受影响）")
+
+
+@router.delete("/agents/{agent_id}/outputs/{slug}")
+async def delete_agent_output(scope: AgentScopeDep, slug: str):
+    """软删除（盘上正文留档，可从备份恢复）；幂等——已删过返回 404。"""
+    actor_type, actor_id = _output_actor(scope)
+    async with session_scope() as session:
+        try:
+            fact = await DeleteOutput(SqlAgentRepository(session)).execute(
+                agent_id=scope.agent_id, slug=slug
+            )
+        except DomainError as exc:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    action="output.delete",
+                    subject_type="agent_output",
+                    subject_id=slug,
+                    result="rejected",
+                    detail={"code": exc.code},
+                ),
+            )
+            await session.commit()
+            raise
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type=actor_type,
+                actor_id=actor_id,
+                action="output.delete",
+                subject_type="agent_output",
+                subject_id=fact["slug"],
+                result="success",
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_output 已软删除（deleted_at 置位）")
 
 
 # ---------------------------------------------------------------- turns

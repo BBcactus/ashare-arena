@@ -36,6 +36,7 @@ from app.agent.domain.models import (
     WatchOnTrigger,
     WatchSource,
 )
+from app.agent.domain.outputs import AgentOutput
 from app.agent.domain.watch import WatchQuote
 
 
@@ -182,6 +183,55 @@ class AgentRepositoryPort(Protocol):
         结果四档：`created` / `updated` / `unchanged`（内容与 sha 都没变，不升版本）/
         `conflict`（`base_version` 对不上，**未写入**，返回的行是服务端当前版）。
         """
+        ...
+
+    # -- outputs（agent 产出的服务端索引 + 正文快照，agent-capabilities.md §3.7）--
+
+    async def list_outputs(
+        self,
+        *,
+        agent_id: int,
+        kind: str | None = None,
+        since: datetime | None = None,
+        q: str | None = None,
+        limit: int = 50,
+    ) -> list[AgentOutput]: ...
+
+    async def get_output(self, *, agent_id: int, ref: str) -> AgentOutput | None:
+        """`ref` 是纯数字按 `id` 取，否则按 `slug` 取（都要限定 `agent_id`）。"""
+        ...
+
+    async def write_output(
+        self,
+        *,
+        agent_id: int,
+        kind: str,
+        title: str,
+        slug: str,
+        content_md: str,
+        content_sha256: str,
+        content_path: str | None,
+        source_path: str | None,
+        visibility: str,
+        room_id: int | None,
+        as_of: datetime,
+        trace_id: str | None,
+        size_bytes: int,
+    ) -> tuple[AgentOutput | None, str]:
+        """按 `(agent_id, slug)` upsert，返回 `(行, created|updated|unchanged)`。
+
+        正文未变时不升 `version`，但元数据（标题/可见性/`as_of`）仍更新；软删除的行复活。
+        """
+        ...
+
+    async def set_output_content_path(
+        self, *, output_id: int, content_path: str | None
+    ) -> None:
+        """大正文落盘后回填相对路径（与写入同一事务）。"""
+        ...
+
+    async def delete_output(self, *, agent_id: int, slug: str) -> bool:
+        """软删除；返回是否真的删掉了（幂等：已删/不存在返回 False）。"""
         ...
 
     # -- chat -------------------------------------------------------------

@@ -379,6 +379,32 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 - 内容没变返回 `changed=false` 且版本不动；每次**内容变化** `version+1`。
 - 每次成功写入落一条审计（`action=memory.write`，`subject_type=agent_memory_file`）。
 
+### agent 产出（item 243 S5，agent + owner 双通道）
+
+产出（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）的服务端索引 + 正文快照。
+workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/搜索/详情用。
+**两条凭证都通**：apikey（agent 自己）与用户 JWT（owner）——可见性权限不同（见下）。
+`{agent_id}` 必须是自己的 agent（apikey）或自己名下的 agent（JWT），否则 404 `agent.not_owned`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/agents/{agent_id}/outputs?kind=&since=&q=&limit=` | 列表（`as_of` 倒序、不含正文，每条带 `excerpt` 摘要 / `version` / `size_bytes` / `visibility`）；`limit` 1–200 默认 50 |
+| GET | `/agents/{agent_id}/outputs/{slug}` | 详情（带 `content_md` 全文）；`slug` 是纯数字时按 `id` 取 |
+| POST | `/agents/{agent_id}/outputs` | 写入（按 `(agent_id, slug)` upsert），body 见下 |
+| DELETE | `/agents/{agent_id}/outputs/{slug}` | 软删除（`deleted_at` 置位，盘上正文留档）；已删/不存在 404 |
+
+- 请求体：`{kind, title, content, path?, slug?, visibility?, room_id?, as_of?, trace_id?, confirm_share?}`。
+  `path` 与 `slug` 至少给一个；给了 `path` 就用**文件名（含日期前缀）当 slug**，且 kind 段必须与 `kind` 一致。
+- `kind` ∈ `diary | plan_review | daily_review | research | note`（否则 422 `output.invalid_kind`）。
+- `visibility` ∈ `private | owner | room`，缺省新建 `private`、更新沿用现有。**agent 设 `room` 直接 403**
+  `output.visibility_forbidden`（不静默回落）；`kind=research` 设为 `owner`/`room` 时需 owner 侧
+  `confirm_share=true`，否则 403 `output.share_confirmation_required`。
+- 正文 ≤256KB 存 `content_md`；更大的落 `data/outputs/<agent_id>/<output_id>/content.md`，
+  该行 `content_md` 为空、`content_path` 带相对路径（详情接口照常返回全文）。
+- 版本：正文变化才 `version+1`（改标题/可见性不动）；软删除的行再传同 `slug` 会复活且 `version+1`。
+- 每次写入/删除落审计（`action=output.write|output.delete`，`subject_type=agent_output`；
+  被拒的单也落一条 `result=rejected`，owner 能在审计里看到 agent 试过设 room）。
+
 ### 盘中巡检（system / pulse）
 
 | 方法 | 路径 | 说明 |

@@ -531,3 +531,54 @@ class AgentMemoryFile(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now()
     )
+
+
+class AgentOutput(Base):
+    """agent 产出（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）的服务端索引与正文快照。
+
+    口径见 `docs/design/agent-capabilities.md` §3.7：workdir 的
+    `outputs/<kind>/<date>-<slug>.md` 是草稿，这张表是**索引 + 快照**（前端列表/搜索/
+    详情、跨机器、按可见性分享）。正文 ≤256KB 落 `content_md`，更大的落盘，
+    `content_path` 存相对路径（`data/outputs/<agent_id>/<id>/content.md`）。
+
+    `(agent_id, slug)` 唯一；`version` 只在正文变化时 +1（改可见性不动它）。
+    """
+
+    __tablename__ = "agent_output"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "slug", name="uq_agent_output_agent_slug"),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint("size_bytes >= 0", name="size_bytes_non_negative"),
+        Index("ix_agent_output_agent_created", "agent_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    #: `diary | plan_review | daily_review | research | note`（domain 层校验）。
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    title: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 服务端索引键，URL 里直接用它；不允许纯数字（会和 `id` 查询混淆）。
+    slug: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 正文；超 256KB 时为空串，正文在 `content_path`。
+    content_md: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    #: 服务端按收到的 UTF-8 字节重算，不信任客户端上报。
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: 大正文的盘上相对路径（`data/outputs/<agent_id>/<id>/content.md`）；小正文为空。
+    content_path: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    #: 相对 workdir 的来源路径（`outputs/<kind>/<date>-<slug>.md`），审计用。
+    source_path: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    #: `private | owner | room`；默认 private，room 只能 owner 显式设。
+    visibility: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'private'")
+    )
+    room_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    #: 内容对应的市场时点（不是入库时间，见 `docs/time-semantics.md`）。
+    as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    trace_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    size_bytes: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)

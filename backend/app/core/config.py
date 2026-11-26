@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     raw_store_enabled: bool = True
     # 房间附件（本地盘；`{attachment_dir}/{room_id}/{uuid}{ext}`）
     attachment_dir: str = "var/attachments"
+    # agent 产出的大正文（>256KB；`{output_dir}/{agent_id}/{output_id}/content.md`）
+    output_dir: str = "data/outputs"
     http_timeout: float = 10.0
     quote_ttl: float = 20.0
     kline_ttl: float = 20.0
