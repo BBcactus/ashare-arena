@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from app.agent.listener.daemon import FileLock
-from app.agent.listener.prompt import WakeContext, build_prompt, split_prompt
+from app.agent.listener.prompt import (
+    WakeContext,
+    build_prompt,
+    build_resume_prompt,
+    split_prompt,
+)
 from app.agent.listener.runner import PRESETS, CliPreset, run_cli, run_cli_streaming
 
 
@@ -72,6 +77,10 @@ def test_prompt_held_allows_limited_autonomy_in_continuous_session() -> None:
     assert "本次 held 额外限制" in held
     assert "risk.autoexec_disabled" in held
     assert "本次 held 额外限制" not in split_prompt(_ctx(access="held")).static
+    # 续用轮（session/load 复用）也只发 delta，限制必须跟着走，否则 agent 会去撞
+    # `risk.autoexec_disabled`（Codex review on #67）。
+    assert "risk.autoexec_disabled" in build_resume_prompt(_ctx(access="held"))
+    assert "risk.autoexec_disabled" not in build_resume_prompt(_ctx(access="full"))
     assert "当次授权：full" in full
     assert "本次 held 额外限制" not in full
 

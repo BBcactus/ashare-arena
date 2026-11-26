@@ -384,6 +384,15 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
     return []
 
 
+#: held 授权的「自动执行」限制（item 243 S1a 从 `_tools` 挪出来的那句）。
+#: 全量 prompt 走 `_situation`、续用 prompt 走 `build_resume_sections`——两条路都得带上，
+#: 否则续用轮里 agent 会照旧去撞 `risk.autoexec_disabled`（Codex review on #67）。
+HELD_AUTOEXEC_LIMIT = (
+    "**本次 held 额外限制**：`order_place` 只在 owner 开了「自动执行」时才放行；"
+    "没开会被拒 `risk.autoexec_disabled`，这种情况只能提醒 owner，不要重试。"
+)
+
+
 def _situation(ctx: WakeContext) -> str:
     lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
@@ -410,8 +419,7 @@ def _situation(ctx: WakeContext) -> str:
             "集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不要下单——价格未定或盘已收，"
             "`order_place` 会被风控拒。持仓有风险时先写 note / 改 plan / 排 agenda，"
             "必要时调 `order_cancel` 撤掉未成交的旧单（撤单任何时候都不受限）。\n"
-            "**本次 held 额外限制**：`order_place` 只在 owner 开了「自动执行」时才放行；"
-            "没开会被拒 `risk.autoexec_disabled`，这种情况只能提醒 owner，不要重试。"
+            + HELD_AUTOEXEC_LIMIT
         )
     else:
         lines.append(
@@ -551,6 +559,9 @@ def build_resume_sections(
             "- **当次授权：held**（连续竞价 09:30–11:30 / 13:00–14:57 内可自主下单，"
             f"{quota_text}，受 mandate 约束；集合竞价与非交易时段会被拒；撤单不受限）"
         )
+        # 续用轮也要带上授权限制：上一轮的静态段里没有它（S1a 已把它从 tools 挪走）。
+        if is_trader(ctx):
+            delta_lines.append(f"- {HELD_AUTOEXEC_LIMIT}")
     else:
         delta_lines.append("- **当次授权：full**（按 mandate 全权，仍受风控前置检查）")
     if not is_trader(ctx):
