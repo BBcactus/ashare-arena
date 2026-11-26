@@ -54,6 +54,7 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import jsonable
+from app.shared.kernel.schemas import AwareDateTime
 from app.shared.kernel.time import now_utc
 from app.strategy.domain.role_profile import resolve_run_profile
 
@@ -92,7 +93,9 @@ class WakeDoneBody(BaseModel):
     session_id: str
     outcome: WakeOutcome
     summary: str = Field("", max_length=2000)
-    next_at: datetime | None = None
+    #: naive 按上海墙上时间补时区（`AwareDateTime`）：这类「下次唤醒时间」字段迟早要和
+    #: `now` 比较，不能留 naive 在库/下游。
+    next_at: AwareDateTime | None = None
     token_used: int = Field(0, ge=0)
     #: 计量的拆分口径（item 111 / S1）。**都不传 = 未计量**，不是「消耗 0」：
     #: 服务端落 `token_measured=False` 并按每次估算记账（见 `domain/budget.py`）。

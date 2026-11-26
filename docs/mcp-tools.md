@@ -209,7 +209,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 86 | `session_rotate` | reason? | 请求**下一个轮次开始时**换新 ACP 会话（item 203）：只给会话记录打 `ra`/`rr` 标记，不打断当前轮；listener 在本轮收尾后的轮次边界归档旧会话、清记录、新开会话，新会话第一轮带交接摘要。累计吞吐到 200M 有自动保险丝（`ARENA_ACP_ROTATE_TOKENS`）；非 ACP 传输 / 复用已关 / 没有记录时返回 `applied=false` + 原因，不是错误、不要重试 |
 
 参数边界：
-- `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。
+- `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。**省略时区按北京时间（+08:00）解释**（`AwareDateTime`，见 `docs/time-semantics.md`），不会当成 UTC；过去时间仍回 422 而不是 500。
+- `wake_done.next_at`：可省略；给了 ISO 时间同样按上面的规则补时区。
 - `wake_done.outcome`：`acted`（做了事）/`noop`（没动）/`blocked`（被拒）/`partial`（跑到本角色档位上限被中止，断点已存；listener 自动续跑最多 1 次）。
 - `subscribe_update.on`：只能写已注册事件类型或 `域.*` 通配（`market.*` / `schedule.*` …），不能为空数组；**通配会订阅该域全部事件，是唤醒过多的常见原因**，优先列具体类型。
 - `event_list.since` / `after_id`：增量入口（item 243 S4 起 prompt 不再贴最近事件，agent 用它们拉新增）。

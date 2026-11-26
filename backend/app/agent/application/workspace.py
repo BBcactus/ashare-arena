@@ -30,7 +30,7 @@ from app.agent.domain.models import (
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
-from app.shared.kernel.time import now_utc, to_beijing_iso
+from app.shared.kernel.time import now_utc, to_beijing_iso, to_cn
 
 # 议程最远可排 30 天（防 agent 排到天荒地老）
 MAX_AGENDA_HORIZON_DAYS = 30
@@ -109,7 +109,11 @@ class AddAgenda:
         created_by: str = "agent",
         now: datetime | None = None,
     ) -> dict:
-        now = now or now_utc()
+        # 兜底：REST 入口已用 `AwareDateTime` 规范化，但用例也可能被调度器/测试直接调用，
+        # 不能让 naive due_at 在这里和 aware now 比较（`TypeError` → 500）。naive 一律按
+        # 上海墙上时间解释（`to_cn` 的唯一 naive 约定，见 docs/time-semantics.md）。
+        now = to_cn(now or now_utc())
+        due_at = to_cn(due_at)
         if not question.strip():
             raise InvalidArgument("agenda question 必填")
         if due_at <= now:
