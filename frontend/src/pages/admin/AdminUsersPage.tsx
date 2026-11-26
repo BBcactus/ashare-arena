@@ -181,11 +181,11 @@ export function AdminUsersPage() {
                 <TableRow>
                   <TableHead>用户</TableHead>
                   <TableHead>状态</TableHead>
-                  <TableHead className="text-right">Agent</TableHead>
-                  <TableHead className="text-right">账户</TableHead>
+                  <TableHead className="text-right tabular-nums">Agent</TableHead>
+                  <TableHead className="text-right tabular-nums">账户</TableHead>
                   <TableHead>最近登录</TableHead>
                   <TableHead>注册</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -218,7 +218,7 @@ export function AdminUsersPage() {
                     <TableCell className="text-sm text-muted-foreground">
                       {formatLocal(user.created_at)}
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right tabular-nums">
                       <div className="flex flex-wrap justify-end gap-1">
                         <Button
                           size="sm"

@@ -264,7 +264,7 @@ export function AdminRiskPage() {
                   <TableHead>种类</TableHead>
                   <TableHead>原因</TableHead>
                   <TableHead>时间</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -306,7 +306,7 @@ export function AdminRiskPage() {
                     <TableCell className="text-xs tabular-nums text-muted-foreground">
                       {formatBeijingTime(breakerClock(breaker))}
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right tabular-nums">
                       {breaker.active ? (
                         <Button
                           size="sm"

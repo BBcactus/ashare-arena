@@ -239,7 +239,7 @@ function Attribution({
       </Badge>
       <span
         className={cn(
-          "num text-xs tabular-nums",
+          "text-xs tabular-nums",
           source === "agent" ? "font-medium text-up" : "text-muted-foreground"
         )}
       >
@@ -912,7 +912,7 @@ export function AdminStrategyPage() {
                       <TableHead>风格 / 周期</TableHead>
                       <TableHead>来源</TableHead>
                       <TableHead>状态</TableHead>
-                      <TableHead className="text-right">操作</TableHead>
+                      <TableHead className="text-right tabular-nums">操作</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -965,7 +965,7 @@ export function AdminStrategyPage() {
                             {STATUS_LABEL[role.status] ?? role.status}
                           </Badge>
                         </TableCell>
-                        <TableCell className="text-right">
+                        <TableCell className="text-right tabular-nums">
                           <div className="flex flex-wrap justify-end gap-1">
                             <Button
                               size="sm"
@@ -1042,23 +1042,23 @@ export function AdminStrategyPage() {
                     <TableRow>
                       <TableHead>key</TableHead>
                       <TableHead>名称</TableHead>
-                      <TableHead className="text-right">版本</TableHead>
+                      <TableHead className="text-right tabular-nums">版本</TableHead>
                       <TableHead>说明</TableHead>
                       <TableHead>来源</TableHead>
                       <TableHead>状态</TableHead>
-                      <TableHead className="text-right">操作</TableHead>
+                      <TableHead className="text-right tabular-nums">操作</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {playbookItems.map((playbook) => (
                       <TableRow key={playbook.key}>
-                        <TableCell className="num text-xs text-muted-foreground">
+                        <TableCell className="tabular-nums text-xs text-muted-foreground">
                           {playbook.key}
                         </TableCell>
                         <TableCell className="text-sm font-medium">
                           {playbook.name}
                         </TableCell>
-                        <TableCell className="num text-right text-xs tabular-nums">
+                        <TableCell className="text-right text-xs tabular-nums">
                           v{playbook.version}
                         </TableCell>
                         <TableCell className="max-w-[280px] truncate text-xs text-muted-foreground">
@@ -1079,7 +1079,7 @@ export function AdminStrategyPage() {
                             {STATUS_LABEL[playbook.status] ?? playbook.status}
                           </Badge>
                         </TableCell>
-                        <TableCell className="text-right">
+                        <TableCell className="text-right tabular-nums">
                           <Button
                             size="sm"
                             variant="ghost"

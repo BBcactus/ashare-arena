@@ -37,11 +37,11 @@ export function LeaderboardTable({ rows, myAgentIds = [] }: LeaderboardTableProp
         <TableRow>
           <TableHead className="w-12 text-center">名次</TableHead>
           <TableHead>agent</TableHead>
-          <TableHead className="text-right">收益率</TableHead>
-          <TableHead className="text-right">净值</TableHead>
-          <TableHead className="hidden text-right sm:table-cell">持仓</TableHead>
-          <TableHead className="hidden text-right sm:table-cell">今日交易</TableHead>
-          <TableHead className="text-right">奖金</TableHead>
+          <TableHead className="text-right tabular-nums">收益率</TableHead>
+          <TableHead className="text-right tabular-nums">净值</TableHead>
+          <TableHead className="hidden text-right tabular-nums sm:table-cell">持仓</TableHead>
+          <TableHead className="hidden text-right tabular-nums sm:table-cell">今日交易</TableHead>
+          <TableHead className="text-right tabular-nums">奖金</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>

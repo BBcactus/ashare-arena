@@ -39,21 +39,21 @@ function LadderStockCard({
     >
       <div className="flex items-baseline justify-between gap-1">
         <span className="truncate text-xs font-medium">{stock.name}</span>
-        <span className="num shrink-0 text-[10px] text-muted-foreground">{stock.code}</span>
+        <span className="tabular-nums shrink-0 text-[10px] text-muted-foreground">{stock.code}</span>
       </div>
       <div className="flex items-baseline justify-between">
-        <span className="num text-sm font-semibold">{formatPrice(stock.price)}</span>
-        <span className={cn("num text-[11px]", changeClass(stock.change_pct))}>
+        <span className="tabular-nums text-sm font-semibold">{formatPrice(stock.price)}</span>
+        <span className={cn("tabular-nums text-[11px]", changeClass(stock.change_pct))}>
           {formatRatioPct(stock.change_pct, 2)}
         </span>
       </div>
       <div className="flex items-baseline justify-between text-[10px] text-muted-foreground">
-        <span className="num">封 {formatAmount(stock.seal_amount)}</span>
-        <span className="num">{formatRatioPct(stock.seal_ratio, 2)}</span>
+        <span className="tabular-nums">封 {formatAmount(stock.seal_amount)}</span>
+        <span className="tabular-nums">{formatRatioPct(stock.seal_ratio, 2)}</span>
       </div>
       <div className="flex items-baseline justify-between text-[10px] text-muted-foreground">
         <span className="truncate">{stock.sector ?? "—"}</span>
-        <span className="num shrink-0">{sealClock(stock.first_limit_time)}</span>
+        <span className="tabular-nums shrink-0">{sealClock(stock.first_limit_time)}</span>
       </div>
       <p className="line-clamp-1 text-[10px] text-muted-foreground">
         {stock.reason ?? stock.zt_stat ?? "—"}
@@ -150,7 +150,7 @@ export function LimitUpBoard({
                 sector === name ? "border-primary text-primary" : "border-border text-muted-foreground"
               )}
             >
-              {name} <span className="num">{count}</span>
+              {name} <span className="tabular-nums">{count}</span>
             </button>
           ))}
         </div>
@@ -159,9 +159,9 @@ export function LimitUpBoard({
       {visible.map((level: LadderLevelItem) => (
         <div key={level.days} className="grid grid-cols-[52px_minmax(0,1fr)] gap-2">
           <div className="flex flex-col items-center justify-start rounded-lg bg-muted/50 py-2">
-            <span className="num text-sm font-semibold">{level.days}</span>
+            <span className="tabular-nums text-sm font-semibold">{level.days}</span>
             <span className="text-[10px] text-muted-foreground">板</span>
-            <span className="num mt-1 text-[10px] text-muted-foreground">{level.count}只</span>
+            <span className="tabular-nums mt-1 text-[10px] text-muted-foreground">{level.count}只</span>
           </div>
           <div className="flex flex-wrap gap-2">
             {level.stocks.map((stock) => (
@@ -208,11 +208,11 @@ export function FactorPanel({ stock }: { stock: LadderStockItem | null }) {
       <div>
         <div className="flex items-baseline justify-between gap-2">
           <span className="text-sm font-semibold">{stock.name}</span>
-          <span className="num text-[11px] text-muted-foreground">{stock.code}</span>
+          <span className="tabular-nums text-[11px] text-muted-foreground">{stock.code}</span>
         </div>
         <div className="mt-1 flex items-baseline gap-2">
-          <span className="num text-lg font-semibold">{formatPrice(stock.price)}</span>
-          <span className={cn("num text-sm", changeClass(stock.change_pct))}>
+          <span className="tabular-nums text-lg font-semibold">{formatPrice(stock.price)}</span>
+          <span className={cn("tabular-nums text-sm", changeClass(stock.change_pct))}>
             {formatRatioPct(stock.change_pct, 2)}
           </span>
           {stock.zt_stat ? <Badge variant="secondary">{stock.zt_stat}</Badge> : null}
@@ -230,7 +230,7 @@ export function FactorPanel({ stock }: { stock: LadderStockItem | null }) {
         ].map(([label, value]) => (
           <div key={label} className="flex items-baseline justify-between rounded-md bg-muted/40 px-2 py-1">
             <span className="text-muted-foreground">{label}</span>
-            <span className="num">{value}</span>
+            <span className="tabular-nums">{value}</span>
           </div>
         ))}
       </div>

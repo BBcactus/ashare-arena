@@ -5,7 +5,7 @@ import { KlineChart } from "@/components/charts/KlineChart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { changeClass, formatAmount, formatPrice, toNumber } from "@/lib/format";
+import { changeClass, formatAmount, formatPrice, formatRatioPct, toNumber } from "@/lib/format";
 import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
 import { INDEX_ITEMS, useIndexHistory, useIndexSnapshot } from "@/lib/queries";
 import type { IndexKey } from "@/lib/queries";
@@ -94,7 +94,7 @@ export function IndexDetailPage() {
               {formatPrice(latest)}
             </span>
             <span className={"text-xs tabular-nums " + changeClass(pct)}>
-              {pct === null ? "-" : `${pct > 0 ? "+" : ""}${(pct * 100).toFixed(2)}%`}
+              {formatRatioPct(pct, 2)}
             </span>
             <span className="text-[10px] font-normal text-muted-foreground">
               {quote?.as_of
@@ -115,7 +115,7 @@ export function IndexDetailPage() {
               <div>
                 <p className="text-[10px] text-muted-foreground">区间涨跌</p>
                 <p className={"text-xs tabular-nums " + changeClass(stats.pct)}>
-                  {stats.pct === null ? "-" : `${(stats.pct * 100).toFixed(2)}%`}
+                  {formatRatioPct(stats.pct, 2, false)}
                 </p>
               </div>
               <div>

@@ -255,7 +255,7 @@ export function AdminAdminsPage() {
                   <TableHead>状态</TableHead>
                   <TableHead>最近登录</TableHead>
                   <TableHead>创建</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -301,7 +301,7 @@ export function AdminAdminsPage() {
                       <TableCell className="text-sm text-muted-foreground">
                         {formatLocal(item.created_at)}
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right tabular-nums">
                         <div className="flex flex-wrap justify-end gap-1">
                           <Button
                             size="sm"

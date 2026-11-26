@@ -50,7 +50,7 @@ export function NewsMiniCard() {
               to="/market/news"
               className="flex items-start gap-2 rounded-md px-1 py-1 transition-colors hover:bg-muted/60"
             >
-              <span className="num w-8 shrink-0 pt-px text-[11px] text-muted-foreground">
+              <span className="tabular-nums w-8 shrink-0 pt-px text-[11px] text-muted-foreground">
                 {formatTime(item.published_at)}
               </span>
               <span className="min-w-0 flex-1">

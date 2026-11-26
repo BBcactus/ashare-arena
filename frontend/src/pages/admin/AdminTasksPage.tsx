@@ -253,7 +253,7 @@ export function AdminTasksPage() {
                     <TableHead>计划</TableHead>
                     <TableHead>下次执行</TableHead>
                     <TableHead>最近一次</TableHead>
-                    <TableHead className="text-right">操作</TableHead>
+                    <TableHead className="text-right tabular-nums">操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -297,7 +297,7 @@ export function AdminTasksPage() {
                         {formatWhen(task.next_run)}
                       </TableCell>
                       <TableCell>{lastRunCell(task.last)}</TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right tabular-nums">
                         <div className="flex justify-end gap-1">
                           <Button
                             size="sm"
@@ -394,7 +394,7 @@ export function AdminTasksPage() {
                     <TableHead>状态</TableHead>
                     <TableHead>耗时</TableHead>
                     <TableHead>结果</TableHead>
-                    <TableHead className="text-right">操作</TableHead>
+                    <TableHead className="text-right tabular-nums">操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -443,7 +443,7 @@ export function AdminTasksPage() {
                             {row.error ?? summarize(row.result)}
                           </span>
                         </TableCell>
-                        <TableCell className="text-right">
+                        <TableCell className="text-right tabular-nums">
                           {row.status === "error" && task && canRun ? (
                             <Button
                               size="sm"

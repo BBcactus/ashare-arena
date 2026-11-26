@@ -213,7 +213,7 @@ export function AdminAuditPage() {
           <CardTitle className="text-sm">
             审计流水
             {audit.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {audit.data.total}
               </span>
             ) : null}

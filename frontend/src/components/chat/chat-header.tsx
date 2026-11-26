@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import type { AgentMe } from "@/lib/agent-types";
+import { formatRatioPct } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const STATUS_LABEL: Record<AgentMe["status"], string> = {
@@ -64,11 +65,11 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
               <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                 <dt className="text-muted-foreground">单票上限</dt>
                 <dd className="text-right tabular-nums text-foreground">
-                  {(me.mandate.max_position_pct * 100).toFixed(0)}%
+                  {formatRatioPct(me.mandate.max_position_pct, 0, false)}
                 </dd>
                 <dt className="text-muted-foreground">当日亏损熔断</dt>
                 <dd className="text-right tabular-nums text-foreground">
-                  {(me.mandate.max_daily_loss_pct * 100).toFixed(1)}%
+                  {formatRatioPct(me.mandate.max_daily_loss_pct, 1, false)}
                 </dd>
                 <dt className="text-muted-foreground">每日交易</dt>
                 <dd className="text-right tabular-nums text-foreground">

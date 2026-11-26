@@ -57,7 +57,7 @@ export function DragonTigerTable() {
           <TableRow>
             <TableHead>代码</TableHead>
             <TableHead>名称</TableHead>
-            <TableHead className="text-right">净买入</TableHead>
+            <TableHead className="text-right tabular-nums">净买入</TableHead>
             <TableHead>买入机构</TableHead>
             <TableHead>卖出机构</TableHead>
             <TableHead>上榜原因</TableHead>

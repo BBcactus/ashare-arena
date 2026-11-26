@@ -81,9 +81,9 @@ function PoolList({
           <TableRow>
             <TableHead className="w-16">代码</TableHead>
             <TableHead>名称</TableHead>
-            <TableHead className="text-right">现价</TableHead>
-            <TableHead className="text-right">涨跌幅</TableHead>
-            <TableHead className="text-right">{extraLabel}</TableHead>
+            <TableHead className="text-right tabular-nums">现价</TableHead>
+            <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
+            <TableHead className="text-right tabular-nums">{extraLabel}</TableHead>
             <TableHead>行业</TableHead>
           </TableRow>
         </TableHeader>
@@ -94,13 +94,13 @@ function PoolList({
               className="cursor-pointer"
               onClick={() => navigate(`/market/stock/${row.code}`)}
             >
-              <TableCell className="num text-xs text-muted-foreground">{row.code}</TableCell>
+              <TableCell className="tabular-nums text-xs text-muted-foreground">{row.code}</TableCell>
               <TableCell className="text-xs font-medium">{row.name}</TableCell>
-              <TableCell className="num text-right text-xs">{formatPrice(row.price)}</TableCell>
-              <TableCell className={cn("num text-right text-xs", changeClass(row.change_pct))}>
+              <TableCell className="tabular-nums text-right text-xs">{formatPrice(row.price)}</TableCell>
+              <TableCell className={cn("tabular-nums text-right text-xs", changeClass(row.change_pct))}>
                 {formatRatioPct(row.change_pct, 2)}
               </TableCell>
-              <TableCell className="num text-right text-xs">{extraValue(row)}</TableCell>
+              <TableCell className="tabular-nums text-right text-xs">{extraValue(row)}</TableCell>
               <TableCell className="max-w-[140px] truncate text-xs text-muted-foreground">
                 {row.sector ?? "—"}
               </TableCell>
@@ -258,7 +258,7 @@ export function LimitUpPage() {
               >
                 {tab.label}
                 {counts[tab.key] != null ? (
-                  <span className="num ml-1 opacity-70">{counts[tab.key]}</span>
+                  <span className="tabular-nums ml-1 opacity-70">{counts[tab.key]}</span>
                 ) : null}
               </Button>
             ))}

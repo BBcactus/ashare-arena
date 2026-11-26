@@ -40,6 +40,7 @@ import { Switch } from "@/components/ui/switch";
 import { autoexecBadgeLabel, autoexecHelpText } from "@/lib/autoexec";
 import { useAcpReuse, useSetAcpReuse } from "@/lib/agent-queries";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
+import { formatRatioPct } from "@/lib/format";
 import { useSetAgentStatus, useUpdateMyAgent } from "@/lib/user-queries";
 import { engineLabel, type MyAgentDetail } from "@/lib/user-auth";
 
@@ -104,7 +105,7 @@ export function AgentSettingsSheet({
                     单票上限
                   </div>
                   <div className="tabular-nums">
-                    {(agent.mandate.max_position_pct * 100).toFixed(0)}%
+                    {formatRatioPct(agent.mandate.max_position_pct, 0, false)}
                   </div>
                 </div>
                 <div>
@@ -112,7 +113,7 @@ export function AgentSettingsSheet({
                     总仓上限
                   </div>
                   <div className="tabular-nums">
-                    {(agent.mandate.max_gross_pct * 100).toFixed(0)}%
+                    {formatRatioPct(agent.mandate.max_gross_pct, 0, false)}
                   </div>
                 </div>
                 <div>
@@ -120,7 +121,7 @@ export function AgentSettingsSheet({
                     日亏熔断
                   </div>
                   <div className="tabular-nums">
-                    {(agent.mandate.max_daily_loss_pct * 100).toFixed(1)}%
+                    {formatRatioPct(agent.mandate.max_daily_loss_pct, 1, false)}
                   </div>
                 </div>
                 <div>

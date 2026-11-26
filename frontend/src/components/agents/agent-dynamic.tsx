@@ -47,7 +47,7 @@ import {
   type DynamicFilter,
   type DynamicView,
 } from "@/lib/agent-tabs";
-import { formatTime } from "@/lib/format";
+import { formatRatioPct, formatTime } from "@/lib/format";
 import {
   AGENT_OUTPUT_KIND_LABEL,
   RUN_STATE_LABEL,
@@ -287,7 +287,7 @@ function AgentDynamicList({
         badges={
           detailNote ? (
             <Badge variant="secondary" className="text-[10px] font-normal">
-              置信 {(detailNote.confidence * 100).toFixed(0)}%
+              置信 {formatRatioPct(detailNote.confidence, 0, false)}
             </Badge>
           ) : null
         }
@@ -313,7 +313,7 @@ function AgentDynamicList({
               </RecordField>
               <RecordField label="主体">{detailNote.subject}</RecordField>
               <RecordField label="置信度">
-                {(detailNote.confidence * 100).toFixed(0)}%
+                {formatRatioPct(detailNote.confidence, 0, false)}
               </RecordField>
               <CopyableId label="note_id" value={String(detailNote.note_id)} />
             </RecordSection>
@@ -566,7 +566,7 @@ function NoteRow({
               {AGENT_OUTPUT_KIND_LABEL.note}
             </Badge>
             <span className="text-[11px] text-muted-foreground">
-              置信 {(note.confidence * 100).toFixed(0)}%
+              置信 {formatRatioPct(note.confidence, 0, false)}
             </span>
           </div>
           <Markdown className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground">

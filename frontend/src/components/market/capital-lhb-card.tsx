@@ -7,18 +7,9 @@ import {
 } from "@/components/market/dashboard-card";
 import { CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { changeClass, formatAmount, formatRatioPct } from "@/lib/format";
+import { changeClass, formatAmount, formatAmountShort, formatRatioPct } from "@/lib/format";
 import { useBoardHistory, useLhbDetail } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-
-/** 两融余额在库里以「元」为单位存，这里统一折算成易读的万亿/亿。 */
-function yiLabel(raw: string | null | undefined): string {
-  if (!raw) return "-";
-  const yuan = Number(raw);
-  if (!Number.isFinite(yuan)) return "-";
-  const yi = yuan / 1e8;
-  return yi >= 10000 ? `${(yi / 10000).toFixed(2)} 万亿` : `${yi.toFixed(0)} 亿`;
-}
 
 const num = (value: string | null | undefined) => {
   const parsed = Number(value ?? 0);
@@ -43,10 +34,11 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
     .sort((a, b) => num(b.net_buy) - num(a.net_buy))
     .slice(0, 6);
 
+  // 两融余额在库里以「元」为单位存，交给 formatAmountShort 折算成万亿/亿。
   const cells = [
-    { label: "两融余额", value: yiLabel(margin?.margin_balance) },
-    { label: "融资余额", value: yiLabel(margin?.margin_finance) },
-    { label: "融券余额", value: yiLabel(margin?.margin_securities) },
+    { label: "两融余额", value: formatAmountShort(margin?.margin_balance) },
+    { label: "融资余额", value: formatAmountShort(margin?.margin_finance) },
+    { label: "融券余额", value: formatAmountShort(margin?.margin_securities) },
   ];
 
   return (
@@ -66,7 +58,7 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
               {cells.map((cell) => (
                 <div key={cell.label}>
                   <div className="text-[10px] text-muted-foreground">{cell.label}</div>
-                  <div className="num text-xs font-medium">{cell.value}</div>
+                  <div className="tabular-nums text-xs font-medium">{cell.value}</div>
                 </div>
               ))}
             </div>
@@ -112,14 +104,14 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
           >
             <span className="min-w-0 flex-1 truncate text-xs">
               {row.name}
-              <span className="num ml-1 text-[10px] text-muted-foreground">{row.code}</span>
+              <span className="tabular-nums ml-1 text-[10px] text-muted-foreground">{row.code}</span>
             </span>
             <span className="min-w-0 max-w-[38%] truncate text-[10px] text-muted-foreground">
               {row.top_buy?.alias ?? row.top_buy?.name ?? "—"}
             </span>
             <span
               className={cn(
-                "num w-16 shrink-0 text-right text-xs",
+                "w-16 shrink-0 text-right tabular-nums text-xs",
                 num(row.net_buy) >= 0 ? "text-up" : "text-down",
               )}
             >

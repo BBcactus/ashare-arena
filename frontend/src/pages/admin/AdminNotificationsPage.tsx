@@ -341,7 +341,7 @@ export function AdminNotificationsPage() {
           <CardTitle className="text-sm">
             通道
             {channels.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {channels.data.channels.filter((channel) => channel.enabled).length}/
                 {channels.data.channels.length}
               </span>
@@ -372,7 +372,7 @@ export function AdminNotificationsPage() {
           <CardTitle className="text-sm">
             通知
             {list.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {list.data.total}
               </span>
             ) : null}

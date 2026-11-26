@@ -17,12 +17,7 @@ import {
 import { eventTypeLabel } from "@/lib/event-catalog";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
-
-function formatTokens(value: number) {
-  if (value >= 1e8) return `${(value / 1e8).toFixed(2)}亿`;
-  if (value >= 1e4) return `${(value / 1e4).toFixed(1)}万`;
-  return value.toLocaleString("zh-CN");
-}
+import { formatAmountShort } from "@/lib/format";
 
 function Metric({
   title,
@@ -96,7 +91,7 @@ export function AdminDashboardPage() {
         <Metric title="Agent 在线" value={agents.isLoading ? "—" : `${online} / ${active}`} detail={`活跃 ${active} · 当前列表共 ${agents.data?.pagination.total ?? 0} 个`} icon={Bot} href="/admin/agents" />
         <Metric title="待处理唤醒" value={agents.isLoading ? "—" : pendingWakes} detail="活跃 Agent 队列中的事件" icon={Radio} href="/admin/agents" />
         <Metric title="死信待处理" value={deadLetters.isLoading ? "—" : deadLetters.data?.total ?? 0} detail="失败投递，可在事件管理中重试" icon={AlertTriangle} href="/admin/events" alert={(deadLetters.data?.total ?? 0) > 0} />
-        <Metric title="今日 Token 记账" value={costs.isLoading ? "—" : formatTokens(billed)} detail={`未计量估算 ${unmeasured} 次 · ${costs.data?.day ?? ""}`} icon={Coins} href="/admin/agents" />
+        <Metric title="今日 Token 记账" value={costs.isLoading ? "—" : formatAmountShort(billed)} detail={`未计量估算 ${unmeasured} 次 · ${costs.data?.day ?? ""}`} icon={Coins} href="/admin/agents" />
       </div>
 
       <div className="grid gap-4 xl:grid-cols-2">
@@ -161,9 +156,9 @@ export function AdminDashboardPage() {
             {costs.isLoading ? <LoadingRows /> : costs.isError ? <p className="text-sm text-destructive">成本数据暂不可用</p> : (costs.data?.items ?? []).filter((item) => item.total_tokens > 0).slice(0, 6).map((item) => (
               <div key={item.agent_id} className="flex items-center gap-3 border-b py-2 last:border-0">
                 <span className="min-w-0 flex-1 truncate text-sm font-medium">{item.agent_name}</span>
-                <span className="text-xs text-muted-foreground">实测 {formatTokens(item.measured_tokens)}</span>
+                <span className="text-xs text-muted-foreground">实测 {formatAmountShort(item.measured_tokens)}</span>
                 {item.unmeasured_runs > 0 ? <span className="text-xs text-amber-600">估算 {item.unmeasured_runs} 次</span> : null}
-                <span className="w-16 text-right text-sm tabular-nums">{formatTokens(item.total_tokens)}</span>
+                <span className="w-16 text-right text-sm tabular-nums">{formatAmountShort(item.total_tokens)}</span>
               </div>
             ))}
             {!costs.isLoading && !costs.isError && !(costs.data?.items ?? []).some((item) => item.total_tokens > 0) ? <p className="py-2 text-sm text-muted-foreground">今日暂无记账用量</p> : null}

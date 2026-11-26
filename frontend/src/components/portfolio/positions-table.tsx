@@ -7,7 +7,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { changeClass, formatPrice, toNumber } from "@/lib/format";
+import { changeClass, formatPrice, formatRatioPct, toNumber } from "@/lib/format";
 import { formatBeijingTime } from "@/lib/time";
 import type { PositionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -39,13 +39,13 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
       <TableHeader>
         <TableRow>
           <TableHead>股票</TableHead>
-          <TableHead className="text-right">持仓</TableHead>
-          <TableHead className="hidden text-right sm:table-cell">可用</TableHead>
-          <TableHead className="text-right">成本</TableHead>
-          <TableHead className="text-right">现价</TableHead>
-          <TableHead className="hidden text-right sm:table-cell">市值</TableHead>
-          <TableHead className="text-right">盈亏</TableHead>
-          <TableHead className="text-right">操作</TableHead>
+          <TableHead className="text-right tabular-nums">持仓</TableHead>
+          <TableHead className="hidden text-right tabular-nums sm:table-cell">可用</TableHead>
+          <TableHead className="text-right tabular-nums">成本</TableHead>
+          <TableHead className="text-right tabular-nums">现价</TableHead>
+          <TableHead className="hidden text-right tabular-nums sm:table-cell">市值</TableHead>
+          <TableHead className="text-right tabular-nums">盈亏</TableHead>
+          <TableHead className="text-right tabular-nums">操作</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -97,10 +97,10 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
               >
                 <div>{formatPrice(position.pnl)}</div>
                 <div className="text-xs">
-                  {pct === null ? "-" : `${(pct * 100).toFixed(2)}%`}
+                  {formatRatioPct(pct, 2, false)}
                 </div>
               </TableCell>
-              <TableCell className="text-right">
+              <TableCell className="text-right tabular-nums">
                 <Button
                   variant="destructive"
                   size="sm"

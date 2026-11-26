@@ -20,12 +20,12 @@ export function IndexTicker() {
           className="flex shrink-0 items-baseline gap-1.5 rounded px-1 text-xs hover:bg-muted/60"
         >
           <span className="text-muted-foreground">{item.name}</span>
-          <span className="num hidden tabular-nums min-[1700px]:inline">
+          <span className="hidden tabular-nums min-[1700px]:inline">
             {formatPrice(item.price)}
           </span>
           <span
             className={cn(
-              "num tabular-nums",
+              "tabular-nums",
               changeClass(item.change_pct)
             )}
           >

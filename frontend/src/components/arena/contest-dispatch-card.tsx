@@ -75,7 +75,7 @@ export function ContestDispatchCard({
               <TableRow>
                 <TableHead>agent</TableHead>
                 <TableHead className="w-20">状态</TableHead>
-                <TableHead className="text-right">下发时间</TableHead>
+                <TableHead className="text-right tabular-nums">下发时间</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

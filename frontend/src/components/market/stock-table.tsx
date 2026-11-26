@@ -128,11 +128,11 @@ export function StockTable({
                 <TableRow>
                   <TableHead>代码</TableHead>
                   <TableHead>名称</TableHead>
-                  <TableHead className="text-right">现价</TableHead>
-                  <TableHead className="text-right">涨跌幅</TableHead>
-                  <TableHead className="hidden text-right md:table-cell">成交量</TableHead>
-                  <TableHead className="text-right">成交额</TableHead>
-                  <TableHead className="text-right">换手率</TableHead>
+                  <TableHead className="text-right tabular-nums">现价</TableHead>
+                  <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
+                  <TableHead className="hidden text-right tabular-nums md:table-cell">成交量</TableHead>
+                  <TableHead className="text-right tabular-nums">成交额</TableHead>
+                  <TableHead className="text-right tabular-nums">换手率</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -196,11 +196,11 @@ export function StockTable({
               <TableRow>
                 <TableHead>代码</TableHead>
                 <TableHead>名称</TableHead>
-                <TableHead className="text-right">现价</TableHead>
-                <TableHead className="text-right">涨跌幅</TableHead>
-                <TableHead className="hidden text-right md:table-cell">成交量</TableHead>
-                <TableHead className="text-right">成交额</TableHead>
-                <TableHead className="text-right">换手率</TableHead>
+                <TableHead className="text-right tabular-nums">现价</TableHead>
+                <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
+                <TableHead className="hidden text-right tabular-nums md:table-cell">成交量</TableHead>
+                <TableHead className="text-right tabular-nums">成交额</TableHead>
+                <TableHead className="text-right tabular-nums">换手率</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

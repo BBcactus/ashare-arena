@@ -36,7 +36,7 @@ export function LeadersCard({ onSelect }: { onSelect: (code: string) => void }) 
               <span className="block truncate text-sm">{item.name}</span>
               <span className="block text-xs text-muted-foreground">{item.code}</span>
             </span>
-            <span className="shrink-0 text-right">
+            <span className="shrink-0 text-right tabular-nums">
               <span className={cn("block text-sm font-medium tabular-nums", changeClass(item.change_pct))}>
                 {formatRatioPct(item.change_pct, 2)}
               </span>

@@ -149,7 +149,7 @@ function AgentRow({
             </div>
           </div>
           <div
-            className="hidden text-right sm:block"
+            className="hidden text-right tabular-nums sm:block"
             title="绑定账户合计权益"
           >
             <div className="text-sm font-medium tabular-nums">

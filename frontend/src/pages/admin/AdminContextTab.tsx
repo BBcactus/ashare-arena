@@ -324,10 +324,10 @@ export function ContextTab({ agentId }: { agentId: number }) {
               <TableRow>
                 <TableHead>会话</TableHead>
                 <TableHead>起止 / 时长</TableHead>
-                <TableHead className="text-right">轮数</TableHead>
+                <TableHead className="text-right tabular-nums">轮数</TableHead>
                 <TableHead>注入</TableHead>
                 <TableHead>换会话原因</TableHead>
-                <TableHead className="text-right">token</TableHead>
+                <TableHead className="text-right tabular-nums">token</TableHead>
                 <TableHead>来源</TableHead>
                 <TableHead>端口</TableHead>
               </TableRow>

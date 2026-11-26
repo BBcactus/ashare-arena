@@ -259,19 +259,19 @@ function AccountsCard({
           <div>
             <div className="text-[11px] text-muted-foreground">单票</div>
             <div className="tabular-nums">
-              {(agent.mandate.max_position_pct * 100).toFixed(0)}%
+              {formatRatioPct(agent.mandate.max_position_pct, 0, false)}
             </div>
           </div>
           <div>
             <div className="text-[11px] text-muted-foreground">总仓</div>
             <div className="tabular-nums">
-              {(agent.mandate.max_gross_pct * 100).toFixed(0)}%
+              {formatRatioPct(agent.mandate.max_gross_pct, 0, false)}
             </div>
           </div>
           <div>
             <div className="text-[11px] text-muted-foreground">日亏熔断</div>
             <div className="tabular-nums">
-              {(agent.mandate.max_daily_loss_pct * 100).toFixed(1)}%
+              {formatRatioPct(agent.mandate.max_daily_loss_pct, 1, false)}
             </div>
           </div>
           <div>

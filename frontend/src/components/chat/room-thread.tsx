@@ -302,7 +302,7 @@ function MessageRow({
         </AvatarFallback>
       </Avatar>
 
-      <div className={cn("min-w-0 max-w-[min(680px,84%)]", isUser && "items-end text-right")}>
+      <div className={cn("min-w-0 max-w-[min(680px,84%)]", isUser && "items-end text-right tabular-nums")}>
         <div
           className={cn(
             "flex items-center gap-1.5 text-[11px] text-muted-foreground",

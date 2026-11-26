@@ -163,9 +163,9 @@ function SectionTable({
           <TableHead>段</TableHead>
           <TableHead>类型</TableHead>
           <TableHead>来源</TableHead>
-          <TableHead className="text-right">字数</TableHead>
-          <TableHead className="text-right">占比</TableHead>
-          <TableHead className="text-right">区间</TableHead>
+          <TableHead className="text-right tabular-nums">字数</TableHead>
+          <TableHead className="text-right tabular-nums">占比</TableHead>
+          <TableHead className="text-right tabular-nums">区间</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -189,7 +189,7 @@ function SectionTable({
             <TableCell className="text-right text-xs tabular-nums">
               {formatSectionShare(section.chars, totalChars)}
             </TableCell>
-            <TableCell className="text-right font-mono text-xs text-muted-foreground">
+            <TableCell className="text-right tabular-nums font-mono text-xs text-muted-foreground">
               {formatContextSectionSpan(section)}
             </TableCell>
           </TableRow>
@@ -401,7 +401,7 @@ function ToolTimeline({
           <TableRow>
             <TableHead>工具</TableHead>
             <TableHead>状态</TableHead>
-            <TableHead className="text-right">耗时</TableHead>
+            <TableHead className="text-right tabular-nums">耗时</TableHead>
             <TableHead>结果</TableHead>
           </TableRow>
         </TableHeader>
@@ -613,7 +613,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
             <TableHeader>
               <TableRow>
                 <TableHead>段</TableHead>
-                <TableHead className="text-right">字符数</TableHead>
+                <TableHead className="text-right tabular-nums">字符数</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -634,7 +634,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
                   <TableCell className="text-xs text-muted-foreground">
                     {STATIC_SECTION_TITLE[key] ?? key}
                   </TableCell>
-                  <TableCell className="text-right text-xs text-muted-foreground">
+                  <TableCell className="text-right tabular-nums text-xs text-muted-foreground">
                     —
                   </TableCell>
                 </TableRow>
@@ -936,8 +936,8 @@ export function AdminContextSessionPage() {
                   <TableHead>run</TableHead>
                   <TableHead>变体</TableHead>
                   <TableHead>来源</TableHead>
-                  <TableHead className="text-right">token</TableHead>
-                  <TableHead className="text-right">工具</TableHead>
+                  <TableHead className="text-right tabular-nums">token</TableHead>
+                  <TableHead className="text-right tabular-nums">工具</TableHead>
                   <TableHead>结论</TableHead>
                 </TableRow>
               </TableHeader>
