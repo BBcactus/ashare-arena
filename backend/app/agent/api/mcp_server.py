@@ -49,6 +49,8 @@ HTTP_TIMEOUT = float(os.environ.get("ARENA_HTTP_TIMEOUT", "30"))
 _CTX_KEY: ContextVar[str | None] = ContextVar("arena_api_key", default=None)
 _CTX_SESSION: ContextVar[str | None] = ContextVar("arena_session", default=None)
 _CTX_BASE: ContextVar[str | None] = ContextVar("arena_base_url", default=None)
+#: 产出工具要拼 `/agents/{agent_id}/outputs`；每轮第一次从 `agent/me` 拿，之后复用。
+_CTX_AGENT_ID: ContextVar[int | None] = ContextVar("arena_agent_id", default=None)
 
 #: 交易日参数：省略 = 最近交易日；各工具的描述里写清自己的时点口径。
 TradeDate = Annotated[date | None, Field(description="交易日 YYYY-MM-DD；省略=最近交易日")]
@@ -63,11 +65,14 @@ def bind_request(
         _CTX_KEY.set(api_key),
         _CTX_SESSION.set(session_id),
         _CTX_BASE.set(base_url),
+        _CTX_AGENT_ID.set(None),
     ]
     try:
         yield
     finally:
-        for var, token in zip((_CTX_KEY, _CTX_SESSION, _CTX_BASE), tokens, strict=True):
+        for var, token in zip(
+            (_CTX_KEY, _CTX_SESSION, _CTX_BASE, _CTX_AGENT_ID), tokens, strict=True
+        ):
             var.reset(token)
 
 
@@ -247,6 +252,17 @@ CODE_HINT: dict[str, str] = {
     "forbidden": "预设角色/打法只有管理员能改；要自定义请 POST 一个新建",
     "playbook.preset_protected": "预设打法是公共基线，删不了；"
     "要停用就 playbook_update 把 status 改成 draft",
+    # item 243 S5：产出（日记/复盘/研究）
+    "output.invalid_kind": "kind 只能是 diary / plan_review / daily_review / research / note",
+    "output.invalid_path": "path 必须形如 outputs/<kind>/<date>-<slug>.md，"
+    "且 kind 段与 kind 参数一致；只用 / 分隔，不能有 .. / 隐藏段",
+    "output.invalid_slug": "slug 用字母/数字/中文/下划线/短横线，**不能是纯数字**；"
+    "也可以直接给 path，服务端用文件名（含日期前缀）做 slug",
+    "output.visibility_forbidden": "agent 不能把产出设为 room：改 private 重传，"
+    "room 内共享由 owner 在用户端操作；不要重试",
+    "output.share_confirmation_required": "深度研究（research）可能含第三方版权内容，"
+    "分享必须 owner 在用户端带 confirm_share 确认；agent 侧不要重试",
+    "output.not_found": "先 output_list 看有没有这份产出；slug 大小写/日期前缀不对也会 404",
 }
 
 
@@ -296,6 +312,24 @@ def _gap(exc: Exception) -> dict[str, Any]:
             text = f"{text}｜下一步：{hint}"
         return {"fact": None, "gap": text, "evidence": "MCP → REST", "as_of": None}
     return {"fact": None, "gap": str(exc), "evidence": "MCP → REST", "as_of": None}
+
+
+async def _my_agent_id() -> int:
+    """当前 apikey 对应的 agent id（产出工具的 REST 路径带 `{agent_id}`）。
+
+    MCP 工具的参数里没有 agent_id（也不该让 agent 自己报），只能从 `agent/me` 取；
+    每轮第一次取完用 ContextVar 复用，避免每个产出调用多打一次后端。
+    """
+    cached = _CTX_AGENT_ID.get()
+    if cached:
+        return cached
+    payload = await _request("GET", "/api/v1/agent/me")
+    fact = payload.get("fact")
+    agent_id = fact.get("agent_id") if isinstance(fact, dict) else None
+    if not isinstance(agent_id, int):
+        raise ArenaError("拿不到当前 agent_id（agent/me 没有该字段）", code="agent.not_found")
+    _CTX_AGENT_ID.set(agent_id)
+    return agent_id
 
 
 def _account_params(account_id: int | None) -> dict[str, int] | None:
@@ -2408,6 +2442,111 @@ async def playbook_share(
     try:
         return await _request(
             "PUT", f"/api/v1/strategy/playbooks/{key}/share", json={"shared": shared}
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# --------------------------------------------------------------------- 产出：日记/复盘/研究
+
+
+@server.tool(
+    description="把一份产出（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）上传到服务端索引，"
+    "让 owner 与前端能看到、跨机器不丢。文件仍以 workdir 的 "
+    "`outputs/<kind>/<date>-<slug>.md` 为准，这里只是**快照**（同名 slug 再传就是更新）。"
+    "何时用：写完一份产出后立刻上传；轮末发现漏传的用 output_list 对账。"
+    "参数：path 是 workdir 相对路径（服务端拿文件名（含日期前缀）当 slug）；"
+    "kind 五选一；title 是给人看的一句话标题；content 是全文；"
+    "visibility 默认 private（只有你和 owner 看），**agent 不能设 room**（会被拒），"
+    "要不要 room 内共享由 owner 在用户端定；as_of 是内容对应的市场时点，省略=写入时刻。"
+    "返回：fact.id / fact.version / fact.changed（内容与上次一样时为 false）。"
+    "失败：output.invalid_path 路径不符合 `outputs/<kind>/<日期>-<名字>.md`；"
+    "output.invalid_slug 名字用了非法字符或纯数字；output.visibility_forbidden 你设了 room —— "
+    "改 private 重传，别重试；output.share_confirmation_required 是 research 分享需 owner 确认。"
+)
+async def output_write(
+    path: Annotated[
+        str,
+        Field(
+            description="workdir 相对路径，形如 outputs/diary/2026-11-26-盘后复盘.md",
+            min_length=1,
+            max_length=300,
+        ),
+    ],
+    kind: Annotated[
+        str,
+        Field(description="产出类型：diary | plan_review | daily_review | research | note"),
+    ],
+    title: Annotated[
+        str, Field(description="一句话标题（给人看，不要重复日期）", min_length=1, max_length=200)
+    ],
+    content: Annotated[str, Field(description="产出全文（markdown，服务端按 UTF-8 计字节）")],
+    visibility: Annotated[
+        str,
+        Field(description="private（默认，只有你和 owner）| owner（owner 可见）；room 只有 owner 能设"),
+    ] = "private",
+    as_of: Annotated[
+        str | None, Field(description="内容对应的市场时点（ISO8601 带时区），省略=写入时刻")
+    ] = None,
+) -> dict[str, Any]:
+    try:
+        agent_id = await _my_agent_id()
+        body: dict[str, Any] = {
+            "path": path,
+            "kind": kind,
+            "title": title,
+            "content": content,
+            "visibility": visibility,
+        }
+        if as_of:
+            body["as_of"] = as_of
+        return await _request("POST", f"/api/v1/agents/{agent_id}/outputs", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="列自己的产出（按内容时点倒序，只给摘要不给全文）。"
+    "何时用：写复盘前回看昨天怎么判断的；轮末对账有没有漏传；确认某份产出的 slug。"
+    "参数：kind 过滤类型（省略=全部）；since 只要该交易日（含）之后的；limit 默认 50、上限 200。"
+    "返回：fact.items（每项含 id/slug/kind/title/as_of/visibility/excerpt）+ fact.count。"
+    "失败：kind 非法会给 output.invalid_kind —— 从五类里选。"
+)
+async def output_list(
+    kind: Annotated[
+        str | None, Field(description="产出类型：diary | plan_review | daily_review | research | note")
+    ] = None,
+    since: Annotated[date | None, Field(description="只要 as_of >= 该日 00:00 的（上海时间）")] = None,
+    limit: Annotated[int, Field(ge=1, le=200, description="返回条数，默认 50")] = 50,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": limit}
+    if kind:
+        params["kind"] = kind
+    if since is not None:
+        params["since"] = f"{since.isoformat()}T00:00:00+08:00"
+    try:
+        agent_id = await _my_agent_id()
+        return await _request(
+            "GET", f"/api/v1/agents/{agent_id}/outputs", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="读一份产出的全文（顺手核对上次的判断与结论）。"
+    "何时用：写新复盘前先读上一份同类产出；owner 问「你当时怎么想的」时把原文贴回去。"
+    "参数：slug 是产出索引键（形如 2026-11-26-盘后复盘），也接受纯数字 id。"
+    "返回：fact.content_md 全文 + fact.version/size_bytes/as_of 等元信息。"
+    "失败：output.not_found 先 output_list 拿准 slug（大小写、日期前缀都要一致）。"
+)
+async def output_read(
+    slug: Annotated[str, Field(description="产出 slug 或 id", min_length=1, max_length=200)],
+) -> dict[str, Any]:
+    try:
+        agent_id = await _my_agent_id()
+        return await _request(
+            "GET", f"/api/v1/agents/{agent_id}/outputs/{slug}"
         )
     except ArenaError as exc:
         return _gap(exc)

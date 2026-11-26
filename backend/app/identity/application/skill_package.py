@@ -201,6 +201,15 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`note_add` `plan_create` `agenda_add` `desk_get` `wake_schedule` `event_create` `subscribe_update`",
     ),
     (
+        "tools-outputs.md",
+        "agent 产出（日记 / 复盘 / 研究）",
+        (
+            "写日记/计划复盘/日复盘/深度研究/笔记、回看自己写过什么、按可见性分享；"
+            "产出要先写 workdir 的 `outputs/<kind>/<date>-<slug>.md` 再上传，可见性 room 只能 owner 设"
+        ),
+        "`output_write` `output_list` `output_read`",
+    ),
+    (
         "tools-strategy.md",
         "身份、比赛与策略",
         "我是谁、报名/查看比赛与排行榜、角色与打法、资金池",
@@ -240,6 +249,15 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "自省、记忆、计划与唤醒工具",
         "自省与候选、笔记/计划/议程、唤醒/事件/订阅。字段级契约见文末。",
         ("四、分析类", "五、自省类", "六、唤醒类", "六之二、任务板", "9.2 唤醒"),
+    ),
+    (
+        "tools-outputs.md",
+        "agent 产出工具（日记 / 复盘 / 研究）",
+        (
+            "把 workdir 的 `outputs/**` 上传成服务端索引，回看历史产出。"
+            "可见性口径（agent 不能设 room / research 需 owner 确认）写在文内。"
+        ),
+        ("五之二、产出",),
     ),
     (
         "tools-strategy.md",

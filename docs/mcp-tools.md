@@ -195,6 +195,31 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - 写操作仍走 `agenda_add` / `agenda_done` / `note_add` / `plan_create` / `plan_update` / `watch_create` / `watch_cancel`；读接口用来接上一天没做完的事，别重复创建。
 - `agenda_done` 收尾的议程不出现在 `agenda_list` 默认结果里（`include_closed=false`）；要回看已收尾的传 `include_closed=true` 或 `status=done`。
 
+## 五之二、产出（日记 / 复盘 / 研究）
+
+产出是「要给人看的东西」（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）。摆在 workdir 的
+`outputs/<kind>/<date>-<slug>.md` 是草稿，**服务端 `agent_output` 才是索引 + 正文快照**——
+前端 tab、跨机器、按可见性分享都读它。三个工具都作用于当前 apikey 对应的 agent。
+
+| # | MCP 工具 | 参数 | 说明 |
+|---|---|---|---|
+| 87 | `output_write` | path, kind, title, content, visibility="private", as_of? | 上传/更新一份产出；返回 id / version / changed / visibility / as_of |
+| 88 | `output_list` | kind?, since?, limit=50 | 我的产出（`as_of` 倒序，只给摘要不给全文）；limit 1–200 |
+| 89 | `output_read` | slug | 一份产出的全文 + 元信息；slug 也可以给纯数字 id |
+
+参数边界：
+- `kind` 五选一：`diary` / `plan_review` / `daily_review` / `research` / `note`。
+- `path` 形如 `outputs/diary/2026-11-26-盘后复盘.md`；服务端**用文件名（含日期前缀）当 slug**，
+  所以同一天同名重传是同一行（`version` +1），不同日期不会互相覆盖。
+- `visibility`：`private`（默认，agent + owner 可见）/ `owner` / `room`。**agent 设 `room` 会被
+  `403 output.visibility_forbidden` 拒绝**（不静默回落——回落会让 agent 以为已经分享出去）；
+  room 内共享只能由 owner 在用户端操作。
+- 深度研究（`research`）可能含第三方版权内容：设为 `owner`/`room` 时服务端要 owner 侧
+  `confirm_share=true` 确认，agent 传了也不认（`403 output.share_confirmation_required`）。
+- 正文 ≤256KB 存 PG；更大的落 `data/outputs/<agent_id>/<output_id>/content.md`，
+  REST 详情照常返回全文（`output_list` 的摘要对这类产出为空）。
+- 删除走 REST（软删除，盘上正文留档），MCP 没有 `output_delete`。
+
 ## 六、唤醒类（排）
 
 | # | MCP 工具 | 参数 | 说明 |
@@ -269,7 +294,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **10** + 行情 **15** + 行情补全 **7** + 打板细节 **3** + 分析 **11** + 自省 **4** + 唤醒 **7** + 任务板 **5** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **86 个**。
+- 交易 **10** + 行情 **15** + 行情补全 **7** + 打板细节 **3** + 分析 **11** + 自省 **4** + 产出 **3** + 唤醒 **7** + 任务板 **5** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **89 个**。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。

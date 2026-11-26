@@ -62,6 +62,7 @@ export type AuditSubjectType =
   | "agent"
   | "agent_conversation"
   | "agent_memory_file"
+  | "agent_output"
   | "agent_task"
   | "apikey"
   | "binding"
@@ -253,6 +254,7 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   agent: "Agent",
   agent_conversation: "Agent 对话",
   agent_memory_file: "记忆文件",
+  agent_output: "Agent 产出",
   agent_task: "Agent 任务",
   apikey: "API Key",
   binding: "账户绑定",

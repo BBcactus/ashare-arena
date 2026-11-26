@@ -366,6 +366,24 @@ agent_output
 - 前端：agent 详情页新增「产出」tab（`frontend/src/components/agents/`），列表按 kind/日期过滤，详情渲染 markdown（需要 sanitizer），支持「分享到房间」按钮（owner 权限）。
 - 权限：默认 `private`（agent + owner）；`room` 需要 owner 显式操作；**agent 不能自己把产出设为 room**。深度研究报告可能含第三方版权内容，分享前给 owner 一次确认。
 
+**落地记录（2026-11-27，S5，后端已合入）**：表结构、领域规则、端口、仓储、应用服务、
+MCP 三工具（`output_write` / `output_list` / `output_read`）、REST 四条（列表/详情/写入/删除）
+都已实现，逐条口径见 `docs/data-model.md` 的 `agent_output` 段与 `docs/api-reference.md`
+的「agent 产出」段。与本节草案的三处差异，以及为什么：
+
+1. **slug 保留日期前缀**（`outputs/diary/2026-11-26-盘后复盘.md` → `2026-11-26-盘后复盘`）。
+   草案的「去掉日期」会让每天同名的日记/复盘挤成同一行互相覆盖；同一天重传才是同一份产出
+   （`version+1`）。
+2. **没有 `output_share` 工具**。可见性直接走 REST 写入体的 `visibility`：agent 通道（apikey）
+   传 `room` 直接 403 `output.visibility_forbidden`（**拒绝而不是静默回落**——回落会让 agent
+   以为已经分享出去）；owner 通道（用户 JWT）可以设 `room`，此时 `room_id` 必填或沿用原值。
+3. **research 确认钩子落在 `confirm_share` 字段上**：`kind=research` 且可见性为 `owner`/`room`
+   时，只有 owner 通道带 `confirm_share=true` 才放行（403 `output.share_confirmation_required`）；
+   agent 传了也不认。这样「确认」是一次真实的人为动作，而不是 agent 自己勾选。
+
+> 未做（留给下一片）：前端「产出」tab；listener 轮末兜底扫描 `outputs/**` 自动上传
+> （当前只支持 MCP 显式上传）；比赛期 `freeze_memory` 对产出的只读约束。
+
 ---
 
 ## 4. 具体改动清单（⚠️ S1/S2 作废，仅作备查：不要按本节实现）

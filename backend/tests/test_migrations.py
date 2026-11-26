@@ -109,7 +109,7 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261239_memfile01"], heads
+    assert heads == ["20261240_output01"], heads
 
 
 def test_context_session_id_sits_on_watch_price() -> None:
@@ -122,6 +122,12 @@ def test_memory_file_sits_on_context_session() -> None:
     """item 243 S4：新表 agent_memory_file，接在 context_session 之后（只加表）。"""
     revisions, _ = _chain()
     assert revisions["20261239_memfile01"] == "20261238_ctxsession01"
+
+
+def test_agent_output_sits_on_memory_file() -> None:
+    """item 243 S5：新表 agent_output，接在 memfile 之后（只加表）。"""
+    revisions, _ = _chain()
+    assert revisions["20261240_output01"] == "20261239_memfile01"
 
 
 def test_channel_skill_version_sits_on_agent_task() -> None:

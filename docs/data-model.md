@@ -1176,6 +1176,37 @@ updated_at      timestamptz default now()
 ```
 > **为什么要有这张表，而不用现有的四张表**：agent 用 Read/Write/Grep 直接改文件最顺手，也天然带上下文；服务端只做跨机器、跨 workdir 的快照与审计。`desk` / `note` / `plan` / `agenda_item` 仍是**结构化**记忆，职责不变，这张表**不替代也不镜像**它们。冲突口径是 owner 定的「保留两份」：上传带 `base_version`，对不上 409，listener 把服务端正文另存成本地 `MEMORY.server.md`，本地版本原样保留，谁也不自动覆盖（见 `docs/agent-memory.md` §7）。口径细节：`docs/agent-memory.md` §3。
 
+### agent_output（agent 产出的服务端索引 + 正文快照，item 243 S5）
+```
+agent_output           -- 一份产出一行（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）
+id              bigint PK
+agent_id        bigint      -- 归属 agent
+kind            text        -- diary | plan_review | daily_review | research | note
+title           text        -- 一句话标题（≤200 字）
+slug            text        -- 服务端索引键（= workdir 文件名去掉 .md，含日期前缀；不允许纯数字）
+content_md      text        -- 正文；>256KB 时为空串（正文在 content_path 指向的文件里）
+content_sha256  char(64)    -- 服务端按 UTF-8 字节重算
+content_path    text NULL   -- 大正文落盘的相对路径：<agent_id>/<output_id>/content.md
+source_path     text NULL   -- workdir 相对路径 outputs/<kind>/<date>-<slug>.md
+visibility      text default 'private'  -- private | owner | room
+room_id         bigint NULL -- visibility=room 时的房间
+as_of           timestamptz -- 内容对应的市场时点（agent 报，缺省写入时刻）
+trace_id        text NULL
+version         integer default 1  -- 正文变化才 +1（改标题/可见性不动）
+size_bytes      bigint default 0   -- UTF-8 字节数
+created_at / updated_at timestamptz
+deleted_at      timestamptz NULL   -- 软删除；盘上正文留档
+唯一 (agent_id, slug)
+检查 version >= 1；size_bytes >= 0
+INDEX (agent_id, created_at)
+```
+> **为什么要有这张表**：产出原先只是 workdir 里的散文件，前端看不到、跨机器丢、也分享不出去。
+> 这张表做**索引 + 正文快照**（`docs/design/agent-capabilities.md` §3.7），workdir 文件仍是草稿。
+> 不存 workdir 路径是为了 `_retire` 删 workdir 后产出还在；>256KB 的正文落 `data/outputs/`，
+> 表里只存相对路径（`content_path`），避免 PG 行膨胀。可见性口径：agent 只能写 `private`/`owner`，
+> `room` 必须 owner 在用户端操作（agent 设 room 直接 403，不静默回落）；`research` 分享前
+> 需 owner 显式确认（第三方版权）。
+
 ### user_capital（用户本金池，一人一行）
 ```
 id                bigint PK

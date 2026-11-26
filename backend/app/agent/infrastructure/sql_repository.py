@@ -7,7 +7,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +32,7 @@ from app.agent.domain.models import (
     WatchOnTrigger,
     WatchSource,
 )
+from app.agent.domain.outputs import AgentOutput
 from app.agent.infrastructure.models import (
     AgendaItem as AgendaRow,
 )
@@ -43,6 +44,9 @@ from app.agent.infrastructure.models import (
 )
 from app.agent.infrastructure.models import (
     AgentMemoryFile as MemoryFileRow,
+)
+from app.agent.infrastructure.models import (
+    AgentOutput as OutputRow,
 )
 from app.agent.infrastructure.models import (
     ChatDmRead as ChatDmReadRow,
@@ -139,6 +143,29 @@ def _memory_file(row: MemoryFileRow) -> MemoryFile:
         version=int(row.version),
         size=int(row.size),
         updated_at=row.updated_at,
+    )
+
+
+def _output(row: OutputRow) -> AgentOutput:
+    return AgentOutput(
+        id=row.id,
+        agent_id=row.agent_id,
+        kind=row.kind,
+        title=row.title,
+        slug=row.slug,
+        content_md=row.content_md,
+        content_sha256=row.content_sha256,
+        content_path=row.content_path,
+        source_path=row.source_path,
+        visibility=row.visibility,
+        room_id=row.room_id,
+        as_of=row.as_of,
+        trace_id=row.trace_id,
+        version=int(row.version),
+        size_bytes=int(row.size_bytes),
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        deleted_at=row.deleted_at,
     )
 
 
@@ -648,6 +675,158 @@ class SqlAgentRepository:
         row.updated_at = now_utc()
         await self.session.flush()
         return _memory_file(row), "updated"
+
+    # -- outputs ----------------------------------------------------------
+
+    async def list_outputs(
+        self,
+        *,
+        agent_id: int,
+        kind: str | None = None,
+        since: datetime | None = None,
+        q: str | None = None,
+        limit: int = 50,
+    ) -> list[AgentOutput]:
+        stmt = select(OutputRow).where(
+            OutputRow.agent_id == agent_id, OutputRow.deleted_at.is_(None)
+        )
+        if kind:
+            stmt = stmt.where(OutputRow.kind == kind)
+        if since is not None:
+            stmt = stmt.where(OutputRow.as_of >= since)
+        if q:
+            pattern = f"%{q}%"
+            stmt = stmt.where(
+                or_(OutputRow.title.ilike(pattern), OutputRow.content_md.ilike(pattern))
+            )
+        stmt = stmt.order_by(OutputRow.as_of.desc(), OutputRow.id.desc()).limit(limit)
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_output(row) for row in rows]
+
+    async def get_output(self, *, agent_id: int, ref: str) -> AgentOutput | None:
+        """按 `slug` 取；`ref` 是纯数字时按 `id` 取（MCP `output_read(id|slug)`）。"""
+        stmt = select(OutputRow).where(
+            OutputRow.agent_id == agent_id, OutputRow.deleted_at.is_(None)
+        )
+        stmt = stmt.where(OutputRow.id == int(ref)) if ref.isdigit() else stmt.where(
+            OutputRow.slug == ref
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _output(row) if row is not None else None
+
+    async def write_output(
+        self,
+        *,
+        agent_id: int,
+        kind: str,
+        title: str,
+        slug: str,
+        content_md: str,
+        content_sha256: str,
+        content_path: str | None,
+        source_path: str | None,
+        visibility: str,
+        room_id: int | None,
+        as_of: datetime,
+        trace_id: str | None,
+        size_bytes: int,
+    ) -> tuple[AgentOutput | None, str]:
+        """按 `(agent_id, slug)` upsert，返回 `(行, created|updated|unchanged)`。
+
+        正文未变（sha 与行内正文都相同）时**不涨 version**，但仍更新标题/可见性/`as_of`
+        ——owner 分享一份已有产出不该让 agent 看到「内容变了」。软删除的行会被复活
+        （`deleted_at` 清空，版本 +1），避免「删了再传同 slug」撞唯一约束。
+        """
+        stmt = (
+            select(OutputRow)
+            .where(OutputRow.agent_id == agent_id, OutputRow.slug == slug)
+            .with_for_update()
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        now = now_utc()
+        if row is None:
+            inserted = (
+                await self.session.execute(
+                    pg_insert(OutputRow)
+                    .values(
+                        agent_id=agent_id,
+                        kind=kind,
+                        title=title,
+                        slug=slug,
+                        content_md=content_md,
+                        content_sha256=content_sha256,
+                        content_path=content_path,
+                        source_path=source_path,
+                        visibility=visibility,
+                        room_id=room_id,
+                        as_of=as_of,
+                        trace_id=trace_id,
+                        version=1,
+                        size_bytes=size_bytes,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=[OutputRow.agent_id, OutputRow.slug]
+                    )
+                    .returning(OutputRow)
+                )
+            ).scalar_one_or_none()
+            if inserted is not None:
+                return _output(inserted), "created"
+            # 并发首传抢输了：拿回来按更新走（唯一约束保证能读到）。
+            row = (await self.session.execute(stmt)).scalar_one_or_none()
+            if row is None:
+                return None, "conflict"
+        changed = (
+            row.content_sha256 != content_sha256
+            or row.content_md != content_md
+            or (row.content_path is None) != (content_path is None)
+            or row.deleted_at is not None
+        )
+        row.kind = kind
+        row.title = title
+        row.content_md = content_md
+        row.content_sha256 = content_sha256
+        row.content_path = content_path
+        row.source_path = source_path
+        row.visibility = visibility
+        row.room_id = room_id
+        row.as_of = as_of
+        row.trace_id = trace_id
+        row.size_bytes = size_bytes
+        row.deleted_at = None
+        row.updated_at = now
+        if changed:
+            row.version = int(row.version) + 1
+        await self.session.flush()
+        return _output(row), "updated" if changed else "unchanged"
+
+    async def set_output_content_path(
+        self, *, output_id: int, content_path: str | None
+    ) -> None:
+        """大正文落盘后回填相对路径（与写入同一事务，失败一起回滚）。"""
+        await self.session.execute(
+            update(OutputRow)
+            .where(OutputRow.id == output_id)
+            .values(content_path=content_path, updated_at=now_utc())
+        )
+        await self.session.flush()
+
+    async def delete_output(self, *, agent_id: int, slug: str) -> bool:
+        """软删除（保留审计痕迹）；盘上正文不删，留档。"""
+        now = now_utc()
+        result = await self.session.execute(
+            update(OutputRow)
+            .where(
+                OutputRow.agent_id == agent_id,
+                OutputRow.slug == slug,
+                OutputRow.deleted_at.is_(None),
+            )
+            .values(deleted_at=now, updated_at=now)
+            .returning(OutputRow.id)
+        )
+        return result.scalar_one_or_none() is not None
 
     # -- chat -------------------------------------------------------------
 

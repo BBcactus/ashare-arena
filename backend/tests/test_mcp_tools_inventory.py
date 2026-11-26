@@ -31,7 +31,7 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: + 群聊摘要跳过 1（item 111 S4a：room_noop）。
 #: + 任务板 5（item 111 S5：task_assign/list/accept/decline/complete）。
 #: + 会话轮换 1（item 203：session_rotate）。
-EXPECTED_TOOL_COUNT = 86
+EXPECTED_TOOL_COUNT = 89
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -79,6 +79,10 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "task_accept": ("POST", "/api/v1/agent/tasks/{task_id}/accept"),
     "task_decline": ("POST", "/api/v1/agent/tasks/{task_id}/decline"),
     "task_complete": ("POST", "/api/v1/agent/tasks/{task_id}/complete"),
+    # item 243 S5：agent 产出（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）
+    "output_write": ("POST", "/api/v1/agents/{agent_id}/outputs"),
+    "output_list": ("GET", "/api/v1/agents/{agent_id}/outputs"),
+    "output_read": ("GET", "/api/v1/agents/{agent_id}/outputs/{slug}"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -98,6 +102,13 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "task_accept": {"task_id": 1},
     "task_decline": {"task_id": 1},
     "task_complete": {"task_id": 1},
+    "output_write": {
+        "path": "outputs/diary/2026-11-26-盘后复盘.md",
+        "kind": "diary",
+        "title": "盘后复盘",
+        "content": "# 盘后复盘\n\n空仓过夜。",
+    },
+    "output_read": {"slug": "2026-11-26-盘后复盘"},
 }
 
 
@@ -115,6 +126,9 @@ class _Recorder:
 
     async def __call__(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append({"method": method, "path": path, **kwargs})
+        if path == "/api/v1/agent/me":
+            # 产出工具靠 `agent/me` 的 fact.agent_id 拼 `/agents/{agent_id}/...`
+            return {**self.response, "fact": {"ok": True, "agent_id": 1}}
         return self.response
 
 
@@ -163,18 +177,18 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
     tool = getattr(mcp_server, tool_name)
     result = await tool(**REQUIRED_ARGS.get(tool_name, {}))
     method, path = NEW_TOOLS[tool_name]
-    if "{code}" in path:
-        path = path.format(code=REQUIRED_ARGS[tool_name]["code"])
-    if "{sector_code}" in path:
-        path = path.format(sector_code=REQUIRED_ARGS[tool_name]["code"])
-    if "{key}" in path:
-        path = path.format(key=REQUIRED_ARGS[tool_name]["key"])
-    if "{name}" in path:
-        path = path.format(name=REQUIRED_ARGS[tool_name]["name"])
-    if "{agenda_id}" in path:
-        path = path.format(agenda_id=REQUIRED_ARGS[tool_name]["agenda_id"])
-    if "{task_id}" in path:
-        path = path.format(task_id=REQUIRED_ARGS[tool_name]["task_id"])
+    required = REQUIRED_ARGS.get(tool_name, {})
+    # 一次填完所有占位符（分多次 format 会因未消费的占位符报 KeyError）
+    path = path.format(
+        code=required.get("code"),
+        sector_code=required.get("code"),
+        key=required.get("key"),
+        name=required.get("name"),
+        agenda_id=required.get("agenda_id"),
+        task_id=required.get("task_id"),
+        agent_id=1,
+        slug=required.get("slug"),
+    )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path
     assert result["fact"] is not None and result["gap"] is None
