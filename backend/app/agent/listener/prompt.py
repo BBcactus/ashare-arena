@@ -370,33 +370,55 @@ HELD_AUTOEXEC_LIMIT = (
 )
 
 
-#: 事件计数提示（`docs/design/agent-context-management.md` §4 O1）：只给计数和入口，
+#: 事件增量提示（`docs/design/agent-context-management.md` §4 O1）：只给计数和入口，
 #: 不贴事件内容。`None` = 本轮没拿到计数（拉取失败），只说入口、不编「0 条」。
 EVENT_INCREMENT_WINDOW = 10
 
 
-def _event_hint(count: int | None) -> str:
+@dataclass(frozen=True, slots=True)
+class EventDelta:
+    """最近事件窗口里的增量事实（S4）。
+
+    只报「最近窗口里有几条是上次唤醒之后新增的」——窗口本身不是增量：没有游标时
+    `len(recent)` 是历史条数，把它说成「新增」会让 agent 去处理早就看过的事件。
+    """
+
+    #: 窗口里拿到的事件条数（<= `EVENT_INCREMENT_WINDOW`）
+    window: int
+    #: 其中在上次唤醒之后新增的条数
+    new: int
+    #: 有没有上次唤醒的游标；listener 重启后的第一轮为 False（此时 `new` 不可信）
+    since_last_wake: bool
+
+
+def _event_hint(delta: EventDelta | None) -> str:
     """「自上次唤醒新增 N 条事件」那一行。
 
-    `count` 是 listener 拉回来的最近事件条数（最多 `EVENT_INCREMENT_WINDOW` 条）；
-    恰好顶到窗口时写「至少」，避免把「还有更多」说成准确值。
+    `window` 顶到上限（= `EVENT_INCREMENT_WINDOW`）时才写「至少」——更早的位置可能还有
+    新增；没有游标（重启第一轮）只给入口，不把窗口条数冒充新增。
     """
-    if count is None:
+    if delta is None:
         return (
             "- 事件增量用 `event_list` 查（`since` 传上次的时间、"
             "`after_id` 传上次看到的最大事件 id）"
         )
-    if count <= 0:
-        return "- 自上次唤醒没有新事件"
-    if count >= EVENT_INCREMENT_WINDOW:
+    if not delta.since_last_wake:
         return (
-            f"- 自上次唤醒新增至少 {count} 条事件（只看了最近 {count} 条），"
-            "用 `event_list` 查"
+            "- 事件增量用 `event_list` 查（`after_id` 传上次看到的最大事件 id；"
+            "本轮是重启后第一轮，没有上次的游标）"
         )
-    return f"- 自上次唤醒新增 {count} 条事件，用 `event_list` 查"
+    if delta.new <= 0:
+        return "- 自上次唤醒没有新事件"
+    if delta.window >= EVENT_INCREMENT_WINDOW:
+        # 窗口顶到上限：更早的位置可能还有新增，条数只能给下界。
+        return (
+            f"- 自上次唤醒新增至少 {delta.new} 条事件"
+            f"（最近 {delta.window} 条里 {delta.new} 条是新的），用 `event_list` 查"
+        )
+    return f"- 自上次唤醒新增 {delta.new} 条事件，用 `event_list` 查"
 
 
-def _situation(ctx: WakeContext, *, recent_count: int | None = None) -> str:
+def _situation(ctx: WakeContext, *, event_delta: EventDelta | None = None) -> str:
     lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
         f"- 触发事件：`{ctx.event_type or '未指定'}`",
@@ -404,7 +426,7 @@ def _situation(ctx: WakeContext, *, recent_count: int | None = None) -> str:
         f"- 现在：{ctx.now_text or '（见 MCP 工具返回的 as_of，不要凭记忆猜时间）'}",
     ]
     lines.extend(_directive_lines(ctx))
-    lines.append(_event_hint(recent_count))
+    lines.append(_event_hint(event_delta))
     lines.append("")
     if not is_trader(ctx):
         lines.append(
@@ -502,7 +524,7 @@ def _budget_label(budget: int) -> str:
 
 
 def build_resume_sections(
-    ctx: WakeContext, *, owner_notes: str = "", recent_count: int | None = None
+    ctx: WakeContext, *, owner_notes: str = "", event_delta: EventDelta | None = None
 ) -> list[PromptSection]:
     """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
 
@@ -516,7 +538,7 @@ def build_resume_sections(
         f"- 现在：{ctx.now_text or '以 MCP 工具返回的 as_of 为准'}",
     ]
     delta_lines.extend(_directive_lines(ctx))
-    delta_lines.append(_event_hint(recent_count))
+    delta_lines.append(_event_hint(event_delta))
     if ctx.access == "held":
         quota = ctx.max_held_orders_per_day
         quota_text = "额度以服务端为准" if quota is None else f"今日最多自主下 {quota} 笔"
@@ -566,11 +588,11 @@ def build_resume_sections(
 
 
 def build_resume_prompt(
-    ctx: WakeContext, *, owner_notes: str = "", recent_count: int | None = None
+    ctx: WakeContext, *, owner_notes: str = "", event_delta: EventDelta | None = None
 ) -> str:
     """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
     return render(
-        build_resume_sections(ctx, owner_notes=owner_notes, recent_count=recent_count)
+        build_resume_sections(ctx, owner_notes=owner_notes, event_delta=event_delta)
     )
 
 
@@ -623,7 +645,7 @@ def build_prompt_sections(
     ctx: WakeContext,
     *,
     owner_notes: str = "",
-    recent_count: int | None = None,
+    event_delta: EventDelta | None = None,
 ) -> list[PromptSection]:
     """拼出一次唤醒的完整 prompt 分段（身份 + 现场 + 工具 + owner 指令 + 收尾）。
 
@@ -637,7 +659,7 @@ def build_prompt_sections(
             "situation",
             "## 二、现在什么情况",
             "wake.claim",
-            _situation(ctx, recent_count=recent_count),
+            _situation(ctx, event_delta=event_delta),
         ),
         PromptSection("tools", "## 三、你能用什么工具", "static.prompt", _tools(ctx)),
     ]
@@ -660,11 +682,11 @@ def build_prompt(
     ctx: WakeContext,
     *,
     owner_notes: str = "",
-    recent_count: int | None = None,
+    event_delta: EventDelta | None = None,
 ) -> str:
     """拼出一次唤醒的完整 prompt 字符串（薄壳，内容由 `build_prompt_sections` 决定）。"""
     return render(
-        build_prompt_sections(ctx, owner_notes=owner_notes, recent_count=recent_count)
+        build_prompt_sections(ctx, owner_notes=owner_notes, event_delta=event_delta)
     )
 
 
@@ -717,7 +739,7 @@ def split_prompt(
     ctx: WakeContext,
     *,
     owner_notes: str = "",
-    recent_count: int | None = None,
+    event_delta: EventDelta | None = None,
     handoff: str = "",
 ) -> PromptSplit:
     """拼出一次唤醒的两层 prompt（item 227）。
@@ -726,7 +748,7 @@ def split_prompt(
     `build_prompt` 末尾已带两个换行，handoff 段再补两个换行，不加末尾换行。
     """
     sections = list(
-        build_prompt_sections(ctx, owner_notes=owner_notes, recent_count=recent_count)
+        build_prompt_sections(ctx, owner_notes=owner_notes, event_delta=event_delta)
     )
     full = render(sections)
     if handoff:

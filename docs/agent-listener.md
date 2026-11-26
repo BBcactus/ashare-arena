@@ -1469,10 +1469,12 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   混进去的后果是 `static_hash` 每次换唤醒来源就翻转 → 判「system 段变更」→ 每 2 轮一次全量重发
   （线上实测：15 次全量里 10 次是它）。`test_static_section_ignores_wake_access` 钉死这条。
 - **记忆与事件不自注入**（item 243 S4）：`build_prompt_sections` 不再拼 `## 上次你留了什么`
-  （desk + 最近 3 条笔记）与 `## 最近事件` 两段；`situation` 里只写一行计数
-  「自上次唤醒新增 N 条事件，用 `event_list` 查」（N = listener 拉回的最近事件条数，顶到 10 条写
-  「至少」；拉取失败时只给入口、不写 0）。agent 要看内容自己调 `desk_get` / `note_list` /
-  `event_list`（`since` / `after_id` 增量）。超预算裁剪因此只剩 `tools` 一段。
+  （desk + 最近 3 条笔记）与 `## 最近事件` 两段；`situation` 里只写一行增量
+  「自上次唤醒新增 N 条事件，用 `event_list` 查」。N 由 `Listener._event_delta()` 用**进程内游标**
+  `_last_event_id`（上次唤醒看到的最大事件 id）算 `#{id > 游标}`，不是「最近 10 条」的条数；
+  窗口顶到 10 条时写「至少」（更早可能还有），拉取失败或重启第一轮（没有游标）只给入口、
+  不把历史条数冒充新增。agent 要看内容自己调 `desk_get` / `note_list` / `event_list`
+  （`since` / `after_id` 增量）。超预算裁剪因此只剩 `tools` 一段。
   **合并后每个 agent 会换一次会话**（静态段不变量 + 段结构变化 → 指纹变），这是预期行为；
   回滚方式 = 把两段注回 `build_prompt_sections`，无数据迁移。
 - **真机生效前提**：prompt 在 listener 侧拼，**不重装 listener 不生效**；`ARENA_PROMPT_SYSTEM=off`

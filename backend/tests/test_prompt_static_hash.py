@@ -28,6 +28,7 @@ from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_ACP_NEW,
     SYSTEM_CHANNEL_INLINE,
     SYSTEM_CHANNEL_REUSED,
+    EventDelta,
     SystemPromptState,
     split_prompt,
     static_fingerprint,
@@ -118,7 +119,7 @@ def _listener(
     pending = list(contexts)
 
     async def fake_context(item: dict) -> tuple:
-        return (pending.pop(0), 2)
+        return (pending.pop(0), EventDelta(window=2, new=2, since_last_wake=True))
 
     listener._context = fake_context  # type: ignore[method-assign]
     return listener, client

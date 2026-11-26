@@ -54,6 +54,7 @@ from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_CLI_FLAG,
     SYSTEM_CHANNEL_INLINE,
     SYSTEM_CHANNEL_REUSED,
+    EventDelta,
     PromptSection,
     SystemPromptState,
     WakeContext,
@@ -480,6 +481,10 @@ class Listener:
         #: 正在跑的 run 的累计 token（run_id → 本轮到目前的用量）。心跳带上它，
         #: 一轮 20 分钟的研究在 `wake.done` 之前也能看到进度（item 111 / S3）。
         self._active_tokens: dict[int, int] = {}
+        #: 上次唤醒看到的**最大事件 id**（S4）：prompt 里那句「自上次唤醒新增 N 条」
+        #: 靠它算增量，不能拿「最近 10 条」冒充新增。只存在进程内——listener 重启后
+        #: 第一轮没有游标，prompt 会如实说「没有上次的游标、用 event_list 拉一次」。
+        self._last_event_id: int | None = None
         self._last_update_try = 0.0
         #: 技能包同步（item 199）：启动时 force 一次，之后每 `skill_sync_hours` 比对一次。
         #: 与运行包自更新是两条独立链路：skill 是文档，换完不用重启进程。
@@ -797,13 +802,39 @@ class Listener:
 
     # -- 一次唤醒 -------------------------------------------------------
 
+    def _event_delta(
+        self, recent: list[dict[str, Any]] | None
+    ) -> EventDelta | None:
+        """把「最近事件窗口」折成增量事实，并推进游标（S4）。
+
+        游标是上一次唤醒看到的**最大事件 id**：窗口条数不是增量——没有游标时
+        （listener 刚起）或窗口全是旧事件时，`len(recent)` 会把历史说成「新增」，
+        agent 就会去处理早就看过的事件。拉取失败返回 `None`（不知道 ≠ 0 条）。
+        """
+        if recent is None:
+            return None
+        ids = [
+            int(event["id"])
+            for event in recent
+            if isinstance(event, dict) and event.get("id") is not None
+        ]
+        cursor = self._last_event_id
+        new = 0 if cursor is None else sum(1 for i in ids if i > cursor)
+        if ids:
+            self._last_event_id = max(cursor or 0, *ids)
+        return EventDelta(
+            window=len(recent),
+            new=new,
+            since_last_wake=cursor is not None,
+        )
+
     async def _context(
         self, item: dict[str, Any]
-    ) -> tuple[WakeContext, int | None]:
+    ) -> tuple[WakeContext, EventDelta | None]:
         # S4：记忆（desk / 笔记）与事件内容不再进 prompt，agent 用工具按需拉。
-        # 事件只留「最近 N 条」给 situation 的计数提示；拉不到时给 None，别说成 0。
+        # 事件只留增量计数给 situation 的提示；拉不到时给 None，别说成 0。
         recent = await self.client.recent_events(limit=10)
-        recent_count = None if recent is None else len(recent)
+        event_delta = self._event_delta(recent)
         me = await self.client.me()
         return WakeContext(
             agent_id=int(item.get("agent_id") or self.config.agent_id),
@@ -825,7 +856,7 @@ class Listener:
             # item 242：本地工具总闸由服务端下（配置中心 agent.local_tools_allowed）。
             # 老服务端不回这个键 → 默认放行，与 owner「直接全放行」的口径一致。
             local_tools_allowed=me.get("local_tools_allowed", True) is not False,
-        ), recent_count
+        ), event_delta
 
     async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:
         """把这一轮要处理的未处理用户消息合并成一份 payload（离线队列）。
@@ -1066,7 +1097,7 @@ class Listener:
             resumes_used = 0
         resume_budget = max(0, claim_resumes - resumes_used)
 
-        ctx, recent_count = await self._context(item)
+        ctx, event_delta = await self._context(item)
         owner_notes = ""
         if self.config.notes_path and self.config.notes_path.exists():
             owner_notes = self.config.notes_path.read_text(encoding="utf-8")
@@ -1081,7 +1112,7 @@ class Listener:
         # 会话」。system 提示词只在会话新建时注入一次，指纹变了就换会话，否则旧会话会带着
         # 过期契约继续跑，前缀缓存也命中不了。
         static_text = split_prompt(
-            ctx, owner_notes=owner_notes, recent_count=recent_count
+            ctx, owner_notes=owner_notes, event_delta=event_delta
         ).static
         static_hash = static_fingerprint(static_text)
         logger.info(
@@ -1362,7 +1393,7 @@ class Listener:
             full_split = split_prompt(
                 ctx,
                 owner_notes=owner_notes,
-                recent_count=recent_count,
+                event_delta=event_delta,
                 handoff=handoff,
             )
             full_prompt = full_split.full
@@ -1371,7 +1402,7 @@ class Listener:
             # transport 会退回 full_prompt，所以这里两份都要备着。
             resume_sections = (
                 build_resume_sections(
-                    ctx, owner_notes=owner_notes, recent_count=recent_count
+                    ctx, owner_notes=owner_notes, event_delta=event_delta
                 )
                 if (resumed_command or (use_acp and acp_reuse_id))
                 else []

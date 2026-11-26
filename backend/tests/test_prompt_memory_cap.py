@@ -14,6 +14,7 @@ from app.agent.listener.prompt import (
     DEFAULT_PROMPT_MAX_CHARS,
     EVENT_INCREMENT_WINDOW,
     PROMPT_MAX_CHARS_ENV,
+    EventDelta,
     PromptSection,
     WakeContext,
     build_prompt,
@@ -42,6 +43,15 @@ def _ctx(**overrides) -> WakeContext:
     return WakeContext(**base)
 
 
+def _delta(new: int, *, window: int | None = None, since_last_wake: bool = True) -> EventDelta:
+    """窗口条数默认为 `new`（窗口里全是新的）；测「窗口里有旧事件」时显式传 window。"""
+    return EventDelta(
+        window=new if window is None else window,
+        new=new,
+        since_last_wake=since_last_wake,
+    )
+
+
 def _by_key(sections: list[PromptSection]) -> dict[str, PromptSection]:
     return {section.key: section for section in sections}
 
@@ -58,9 +68,9 @@ def test_closing_rules_require_increment_only_messages() -> None:
 
 def test_prompt_has_no_memory_or_recent_sections() -> None:
     """S4：记忆段（desk / 笔记）与最近事件段都不在 prompt 里了。"""
-    prompt = build_prompt(_ctx(), owner_notes="不追高，单票不超过 15%。", recent_count=2)
+    prompt = build_prompt(_ctx(), owner_notes="不追高，单票不超过 15%。", event_delta=_delta(2))
     sections = build_prompt_sections(
-        _ctx(), owner_notes="不追高，单票不超过 15%。", recent_count=2
+        _ctx(), owner_notes="不追高，单票不超过 15%。", event_delta=_delta(2)
     )
 
     assert [section.key for section in sections] == [
@@ -77,25 +87,52 @@ def test_prompt_has_no_memory_or_recent_sections() -> None:
 
 def test_situation_only_reports_event_count_and_entry() -> None:
     """只给计数与入口，不贴事件内容；顶到窗口说「至少」，拉不到时说入口不说 0 条。"""
-    situation = _by_key(build_prompt_sections(_ctx(), recent_count=2))["situation"].text
+    situation = _by_key(build_prompt_sections(_ctx(), event_delta=_delta(2)))[
+        "situation"
+    ].text
     assert "自上次唤醒新增 2 条事件，用 `event_list` 查" in situation
 
     at_window = _by_key(
-        build_prompt_sections(_ctx(), recent_count=EVENT_INCREMENT_WINDOW)
+        build_prompt_sections(
+            _ctx(), event_delta=_delta(EVENT_INCREMENT_WINDOW)
+        )
     )["situation"].text
     assert "自上次唤醒新增至少 10 条事件" in at_window
 
-    empty = _by_key(build_prompt_sections(_ctx(), recent_count=0))["situation"].text
+    # 窗口顶到 10 条、但只有 2 条是上次唤醒后新增：只说「至少 2 条」，不说 10 条。
+    partly_old = _by_key(
+        build_prompt_sections(_ctx(), event_delta=_delta(2, window=10))
+    )["situation"].text
+    assert "自上次唤醒新增至少 2 条事件" in partly_old
+    assert "新增 10 条" not in partly_old
+
+    # 窗口里全是旧事件：没有新增就是没有，别拿历史冒充。
+    stale = _by_key(
+        build_prompt_sections(_ctx(), event_delta=_delta(0, window=10))
+    )["situation"].text
+    assert "自上次唤醒没有新事件" in stale
+
+    empty = _by_key(build_prompt_sections(_ctx(), event_delta=_delta(0)))["situation"].text
     assert "自上次唤醒没有新事件" in empty
 
-    unknown = _by_key(build_prompt_sections(_ctx(), recent_count=None))["situation"].text
+    # listener 刚起、没有游标：只说入口，不把窗口条数说成新增。
+    cold = _by_key(
+        build_prompt_sections(
+            _ctx(), event_delta=_delta(0, window=6, since_last_wake=False)
+        )
+    )["situation"].text
+    assert "事件增量用 `event_list` 查" in cold
+    assert "重启后第一轮" in cold
+    assert "新增" not in cold
+
+    unknown = _by_key(build_prompt_sections(_ctx(), event_delta=None))["situation"].text
     assert "事件增量用 `event_list` 查" in unknown
     assert "自上次唤醒新增 0 条" not in unknown
 
 
 def test_resume_prompt_also_carries_event_hint() -> None:
     """续用轮同样只看计数：上一轮会话里有旧记忆，但这一轮新增了什么要说。"""
-    resume = render(build_resume_sections(_ctx(), recent_count=3))
+    resume = render(build_resume_sections(_ctx(), event_delta=_delta(3)))
 
     assert "自上次唤醒新增 3 条事件" in resume
     assert "## 四、上次你留了什么" not in resume
@@ -108,8 +145,8 @@ def test_under_budget_is_byte_identical_to_untrimmed(
     """100k 是上限不是目标：正常一轮（约 2k）不裁、不出现预算标记，逐字节等于全量拼装。"""
     monkeypatch.delenv(PROMPT_MAX_CHARS_ENV, raising=False)
     owner_notes = "不追高，单票不超过 15%。"
-    prompt = build_prompt(_ctx(), owner_notes=owner_notes, recent_count=2)
-    sections = build_prompt_sections(_ctx(), owner_notes=owner_notes, recent_count=2)
+    prompt = build_prompt(_ctx(), owner_notes=owner_notes, event_delta=_delta(2))
+    sections = build_prompt_sections(_ctx(), owner_notes=owner_notes, event_delta=_delta(2))
 
     assert prompt_max_chars() == DEFAULT_PROMPT_MAX_CHARS == 100_000
     assert len(prompt) < DEFAULT_PROMPT_MAX_CHARS

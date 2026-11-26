@@ -21,6 +21,7 @@ from app.agent.domain.prompt import MAX_CONTENT_CHARS, PromptSnapshot, SectionSp
 from app.agent.infrastructure.models import RunPrompt
 from app.agent.listener import daemon as daemon_module
 from app.agent.listener.prompt import (
+    EventDelta,
     PromptSection,
     WakeContext,
     build_prompt,
@@ -78,8 +79,8 @@ def _ctx(**overrides) -> WakeContext:
 CASES = {
     "trading_held_full_context": (
         _ctx(),
-        {"owner_notes": OWNER, "recent_count": len(RECENT)},
-        {"owner_notes": OWNER, "recent_count": len(RECENT)},
+        {"owner_notes": OWNER, "event_delta": EventDelta(len(RECENT), len(RECENT), True)},
+        {"owner_notes": OWNER, "event_delta": EventDelta(len(RECENT), len(RECENT), True)},
     ),
     "trading_full_plain": (
         _ctx(
@@ -125,8 +126,8 @@ CASES = {
                 "requires_evidence": True,
             },
         ),
-        {"owner_notes": OWNER, "recent_count": 0},
-        {"owner_notes": OWNER, "recent_count": 0},
+        {"owner_notes": OWNER, "event_delta": EventDelta(0, 0, True)},
+        {"owner_notes": OWNER, "event_delta": EventDelta(0, 0, True)},
     ),
     "non_trader_risk_no_owner": (
         _ctx(
@@ -141,7 +142,7 @@ CASES = {
             output_contract={},
             mandate={},
         ),
-        {"recent_count": 2},
+        {"event_delta": EventDelta(2, 2, True)},
         {},
     ),
 }

@@ -29,6 +29,7 @@ from app.agent.listener.acp.session_reuse import (
     workdir_key,
 )
 from app.agent.listener.acp.transport import run_acp_streaming
+from app.agent.listener.prompt import EventDelta
 from app.agent.listener.runner import RunResult
 from app.agent.listener.usage import TokenUsage
 from tests.test_listener import FakeTurnClient, _ctx
@@ -430,7 +431,7 @@ def _daemon(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-1"}), 2)
+        return (_ctx(event_payload={"batch_id": "turn-1"}), EventDelta(window=2, new=2, since_last_wake=True))
 
     monkeypatch.setattr(listener, "_context", fake_context)
     return listener
