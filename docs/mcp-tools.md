@@ -77,7 +77,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
-| 11 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of |
+| 11 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of（**个股**；指数见 `index_snapshot_get`） |
 | 12 | `kline_get` | code, period=1d, count=100, adjust=qfq | fact.code/period/adjust/count/bars[]（trade_date/open/high/low/close/volume/amount） |
 | 13 | `minute_get` | code, trade_date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated |
 | 14 | `limit_up_pool_get` | trade_date?, page=1, page_size=200 | date/count/max_board/items[]（code/name/board/streak；`stocks` 是同页别名）+ pagination/truncated/page_note |
@@ -130,7 +130,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 |---|---|---|---|
 | 26 | `stock_profile_get` | code | quote/extras/traits（board/is_st/industry）/limit_up/lhb/zt_reason/notes[] |
 | 27 | `ranking_get` | sort=change_pct, direction=desc, page=1, page_size=20 | items[]（code/name/price/change_pct/turnover_rate/amount）+ total + pagination |
-| 28 | `index_snapshot_get` | — | indexes[]（key/name/price/change/change_pct/as_of/source/stale）+ overseas[] |
+| 28 | `index_snapshot_get` | — | indexes[]（key/name/price/open/high/low/change/change_pct/as_of/source/stale）+ overseas[] |
 | 29 | `sector_board_get` | kind=industry, q?, sort=share, page=1, page_size=50 | boards[]（成交额占比/水位/分位/涨跌幅/涨停数）+ count + pagination |
 | 30 | `sector_pool_get` | kind=industry, limit=10 | kind/inflow[]/outflow[] + trade_date（资金流实际日） |
 | 31 | `limit_down_pool_get` | trade_date?, page=1, page_size=200 | trade_date/is_final/count/items[]（`stocks` 是同页别名）+ pagination/truncated/page_note |
@@ -139,7 +139,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 §三之二的参数边界：
 - `stock_profile_get` 是**聚合读**：行情走 quote 端口（盘后自动读库），附加字段走东财 ulist；`extras=null` 表示附加字段缺失（`notes` 写原因），`limit_up`/`lhb`/`zt_reason=null` 表示当日不在该榜——都是「没有这一项」，不是 0。
 - `ranking_get`：`sort` 只有 `change_pct|volume|amount|turnover_rate`，`direction` 只有 `desc|asc`；`page_size` 默认 20、上限 200（REST 服务端分页）。`change_pct`/`turnover_rate` 是 **ratio**（0.05=+5%），别再乘 100。
-- `index_snapshot_get`：6 个 A 股指数 + 外盘；`indexes[].as_of` 是**真实数据日**，`stale=true` 表示最新一根不是今天（读作「截至 MM-DD」）；`price=null` 表示本地还没有该指数数据，不是 0 点。
+- `index_snapshot_get`：6 个 A 股指数 + 外盘；`indexes[].as_of` 是**真实数据日**，`stale=true` 表示最新一根不是今天（读作「截至 MM-DD」）；`price`/`open`/`high`/`low=null` 表示本地还没有该指数这项数据，不是 0 点（开高低就取同一根日线，报「开/高/低」不用再调 `quote_get`）。**同码消歧**：6 位数字在指数/个股间会撞码——`000001` 是上证指数（`000001.SH`），深市同码是平安银行；`000688` 是科创50，深市同码是国城矿业；`399001`/`399006`/`000300`/`899050` 是纯指数代码。指数一律用本工具的 `key`（`sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`）；`quote_get` 收到这些代码时会在 `gap` 里回一条「这是指数代码」的提示，`fact` 仍是个股（`000001`/`000688`）或 `null`（纯指数码），别当指数点位用。
 - `sector_board_get`：`kind` 的别名是 `type`（命中写 `meta.resolved_aliases`）；`sort` 只有 `share`（默认，成交额占比）/`change`/`zt`；`q` 支持名称/拼音/首字母。`flow_missing=true` 的行 `change_pct`/`main_net` 为 `null`（**不是 0**），`fact.stale=true` 表示数据日不是今天。
 - `sector_pool_get`：`kind` 别名同上；`limit` 1–50，默认 10；只给「最新资金流日」的净流入/净流出前 N，不是当日实时。
 - `limit_down_pool_get`：与 `broken_board_pool_get` 同一套分页信封；`count` 是当日跌停总家数（`=pagination.total`），本页条数看 `len(items)`；15:05 前是盘中快照。

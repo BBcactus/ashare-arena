@@ -2685,14 +2685,14 @@ class SqlSyncRepository:
         return [dict(row) for row in rows]
 
     async def latest_index_bars(self, codes: Sequence[str]) -> dict[str, list[dict]]:
-        """每个指数最近两根日线（算涨跌额与涨跌幅）。"""
+        """每个指数最近两根日线（算涨跌额与涨跌幅，给 index_snapshot_get 的开高低）。"""
         if not codes:
             return {}
         sql = text(
             """
-            select code, trade_date, close, change_pct
+            select code, trade_date, open, high, low, close, change_pct
               from (
-                select code, trade_date, close, change_pct,
+                select code, trade_date, open, high, low, close, change_pct,
                        row_number() over (partition by code order by trade_date desc) as rn
                   from index_kline
                  where code = any(:codes)

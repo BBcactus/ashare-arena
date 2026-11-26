@@ -419,7 +419,7 @@ async def position_query(
     "成交查 trade_query，撤单用 order_cancel；风控码看 gap，别原样重试。"
 )
 async def order_place(
-    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+    code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
     side: Annotated[str, Field(description="buy 或 sell")],
     price: Annotated[float, Field(description="限价，必须在当日涨跌停价之间")],
     qty: Annotated[int, Field(description="数量，必须整手", ge=1)],
@@ -554,28 +554,75 @@ async def risk_breakers_get(
 # --------------------------------------------------------------------- 行情 22
 
 
+#: 同码消歧（item 238）：这些 6 位数字是指数代码，其中两个又和深市个股撞码。
+#: value=(深市同码个股名, 指数名, 带市场后缀的指数代码)；个股名 None = 纯指数代码。
+_INDEX_CODE_DISAMBIGUATION: dict[str, tuple[str | None, str, str]] = {
+    "000001": ("平安银行", "上证指数", "000001.SH"),
+    "000688": ("国城矿业", "科创50", "000688.SH"),
+    "399001": (None, "深证成指", "399001.SZ"),
+    "399006": (None, "创业板指", "399006.SZ"),
+    "000300": (None, "沪深300", "000300.SH"),
+    "899050": (None, "北证50", "899050.BJ"),
+}
+
+_INDEX_CODE_HINT = (
+    "指数点位/开高低用 index_snapshot_get（指数开高低就在返回体里），不要拿个股行情凑指数 OHLC"
+)
+
+
 @server.tool(
-    description="实时快照：现价/涨跌幅/成交额/换手/五档/涨跌停价。下单前确认价格与涨跌停；"
+    description="个股实时快照：现价/涨跌幅/成交额/换手/五档/涨跌停价。下单前确认价格与涨跌停；"
     "板块资金流看 sector_flow。盘前为昨收快照，盘中约 3 秒刷新，盘后为收盘快照。"
+    "**这是个股行情，不是指数**，6 位数字在指数/个股间会撞码：000001 深市是平安银行、"
+    "上证指数是 000001.SH；000688 深市是国城矿业、科创50 是 000688.SH；"
+    "399001=深证成指、399006=创业板指、000300=沪深300、899050=北证50 是纯指数代码。"
+    f"{_INDEX_CODE_HINT}。"
     "返回 price/name/limit_up/limit_down/bids/asks；quote.missing 表示源里没有该代码，"
     "不要当成停牌。"
 )
 async def quote_get(
-    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+    code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
 ) -> dict[str, Any]:
+    key = code.strip()
+    index_hint = _INDEX_CODE_DISAMBIGUATION.get(key)
+    if index_hint is not None and index_hint[0] is None:
+        # 纯指数代码：上游只按个股查，查不到会静默变 quote.missing；直接给 gap 指路，
+        # 仍是成功信封（fact=null + gap），不抛错（item 238）。
+        _, index_name, index_code = index_hint
+        return {
+            "fact": None,
+            "gap": f"index.code:{key} 是「{index_name}」({index_code}) 的指数代码，不是个股；"
+            f"{_INDEX_CODE_HINT}",
+            "evidence": "同码消歧（未请求个股行情）",
+            "as_of": None,
+        }
+    ambiguity = None
+    if index_hint is not None:
+        stock_name, index_name, index_code = index_hint
+        ambiguity = (
+            f"code.ambiguous:{key} 深市同码是「{stock_name}」，{index_name}是 {index_code}；"
+            f"本次返回的是个股行情，{_INDEX_CODE_HINT}"
+        )
     try:
-        data = await _request("GET", "/api/v1/market/quotes", params={"codes": code})
+        data = await _request("GET", "/api/v1/market/quotes", params={"codes": key})
         items = (data.get("fact") or {}).get("items") or []
         if not items:
             return {
                 "fact": None,
-                "gap": f"quote.missing:{code}｜下一步：核对代码，或稍后重试；不要当成停牌",
+                "gap": "｜".join(
+                    part
+                    for part in (
+                        ambiguity,
+                        f"quote.missing:{code}｜下一步：核对代码，或稍后重试；不要当成停牌",
+                    )
+                    if part
+                ),
                 "evidence": "东财批量行情",
                 "as_of": None,
             }
         return {
             "fact": items[0],
-            "gap": None,
+            "gap": ambiguity,
             "evidence": "东财批量行情",
             "as_of": (data.get("fact") or {}).get("as_of"),
         }
@@ -626,7 +673,7 @@ async def overseas_get(
     "换周期或减少 count，不要换代码硬试。"
 )
 async def kline_get(
-    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+    code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
     period: Annotated[
         str, Field(description="1d 日线 / 1w 周线 / 1m 月线，默认 1d")
     ] = "1d",
@@ -657,7 +704,7 @@ async def kline_get(
     "gap=后端不可达 是后端重启窗口（本机开发），等几秒重试一次即可，不是数据缺失。"
 )
 async def minute_get(
-    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+    code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
     trade_date: Annotated[
         date | None,
         Field(description="交易日 YYYY-MM-DD；省略=今日（非交易日按最近交易日）"),
@@ -956,7 +1003,7 @@ async def sector_water_get(
     "失败：gap=行情拿不到（代码写错/停牌/源不可用），按 gap 里的下一步做，不要当 0 价重试。"
 )
 async def stock_profile_get(
-    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+    code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
 ) -> dict[str, Any]:
     try:
         return await _request("GET", f"/api/v1/market/stock/{code}/profile")
@@ -997,11 +1044,15 @@ async def ranking_get(
 
 
 @server.tool(
-    description="大盘指数快照：6 个 A 股指数（上证/深证/创业板/科创50/沪深300/中证500）最新点位 + 外盘。"
-    "何时用：盘前/盘中先给大盘定调（顺风还是逆风）再决定打不打；个股价格用 quote_get，隔夜外盘方向用 overseas_get。"
-    "参数：无。返回：fact.indexes[]（key/name/price/change/change_pct/as_of/source/stale）+ fact.overseas[]。"
+    description="大盘指数快照：6 个 A 股指数（上证/深证/创业板/科创50/北证50/沪深300）"
+    "最新点位 + 开高低 + 外盘。"
+    "何时用：盘前/盘中先给大盘定调（顺风还是逆风）再决定打不打；指数点位与开高低就用本工具，"
+    "个股价格才用 quote_get，隔夜外盘方向用 overseas_get。"
+    "参数：无。返回：fact.indexes[]（key/name/price/open/high/low/change/change_pct/as_of/source/stale）"
+    "+ fact.overseas[]。"
     "**change_pct 是 ratio（0.0015=+0.15%）**；as_of 是真实数据日，stale=true 表示最新一根不是今天（按「截至 MM-DD」读）。"
-    "失败：price=null 表示该指数本地还没有数据（gap 会说明），不要当 0 点。"
+    "price/open/high/low=null 表示该指数本地还没有这一项数据（不是 0），不要当真实价格。"
+    "同码提醒：000001 是上证指数（000001.SH），深市同码的平安银行才用 quote_get。"
 )
 async def index_snapshot_get() -> dict[str, Any]:
     try:

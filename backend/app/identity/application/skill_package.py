@@ -176,7 +176,10 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     (
         "tools-market-extra.md",
         "个股详情、板块与排行",
-        "一次看全个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因（复盘找题材主线）",
+        (
+            "一次看全个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因（复盘找题材主线）；"
+            "指数点位/开高低用 index_snapshot_get——000001 是上证指数（000001.SH），深市同码的平安银行才走 quote_get"
+        ),
         "`stock_profile_get` `sector_board_get` `sector_pool_get` `ranking_get` `index_snapshot_get` `limit_down_pool_get` `zt_reasons_get`",
     ),
     (
