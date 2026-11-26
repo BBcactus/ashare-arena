@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：上下文管理不再展示「老分组」（2026-11-26）
+
+- 背景：`context-sessions` 列表把 `context_session_id IS NULL` 的老 listener 记录聚成一个 `session_key="__ungrouped__"` 桶。它既不是会话（没有可追的 id），点进去还是不同 CLI 会话的历史轮次混在一起，admin 页上没有任何可用动作。
+- 产生位置：`backend/app/agent/infrastructure/context_repository.py` 的 `SqlContextReader.sessions()` 只拼时间/CLI/transport 过滤，`_session_items()` 直接 `GROUP BY run_prompt.context_session_id`——Postgres 把全部 NULL 当一个分区，老数据天然成桶；`context_audit.session_key(None)` 再把它命名成 `__ungrouped__`。
+- **默认过滤，另留显式参数**：`sessions(..., include_ungrouped=False)` 默认加 `context_session_id IS NOT NULL`；路由新增 `GET /context-sessions?include_ungrouped=true`（默认 false），`total` 跟着同一套过滤。选参数而不是删能力：页面不需要这个桶，但排查「这条老数据还在不在库」仍需要一个入口，用 curl 传参数即可，不必为它保留 UI。
+- **详情 404 而不是空结果**：`get_context_session` 对 `__ungrouped__` 直接 `NotFound("老分组已不再展示", detail.reason="ungrouped_retired")`。理由：返回空结果要伪造一个没有 `session` 头的响应形状（`session` 字段无意义），而 404 才是「这个资源不再提供」的语义，也不会把几十轮历史拼进一次响应。
+- **前端**：列表 `SessionCell` 去掉「老 listener 未上报 CLI 会话 id」灰字分支（后端不再下发这类行）；详情页对旧深链 `/admin/agents/:id/context/__ungrouped__` 在发请求前给「该分组已不再展示」空态（`contextEmptyState("ungrouped-retired")`），不白屏也不弹 404 错误。
+- **数据零改动**：没有删行、没有回填、无迁移（`run_prompt` 一行没动）。
+- 文档：`docs/api-reference.md` 两个端点的参数与 404 说明、`docs/prompt-management.md` §9 口径与 §10 页面、`docs/data-model.md` 的 `context_session_id` 注、`docs/design/agent-context-management.md` §5.1/§6.2/§8.2/§8.3。
+- 验证（本 worktree 原文，基线 `origin/develop` ac8e147）：`pytest -q tests/test_agent_context_read.py tests/test_agent_context_read_db.py`（已 source 主 checkout 的 `backend/.env`，真库用例不 skip）→ **27 passed in 0.96s**；全量 `pytest -q` → **3255 passed, 1 skipped, 16 warnings in 63.67s**（skip 是既有的 Windows ACL 用例；第一次跑出现 `test_event_store_conformance.py::TestWakeQueueSemantics::test_failed_wake_is_requeued_not_lost[sql]` 一条红，单跑该用例 1 passed、重跑全量全绿，判断是共享 PG 上其它 worktree 并发写造成的抖动）；`ruff check app tests` → All checks passed；`npm run typecheck` → 通过；`npm test` → 198 pass / 0 fail；`npm run lint` → 0 处违规；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)。
+- 新增/调整用例：`backend/tests/test_agent_context_read.py` 增加 `test_detail_route_rejects_retired_ungrouped_key`（不连库，断言 `code=not_found` 与 `detail.reason=ungrouped_retired`）；`backend/tests/test_agent_context_read_db.py` 把分组用例改成「默认不含老分组 / `include_ungrouped=True` 才含」（默认 total=2、显式 total=3 且 `session_key=__ungrouped__`），游标翻页用例两种口径都覆盖，路由信封用例加了一条 NULL 行并断言默认 total=1、显式 total=2；前端 `context-audit.test.ts` 的空态用例扩成四种并钉住「该分组已不再展示」。
+- 未做 / 存疑：仓库里没有暴露 `include_ungrouped` 的前端开关（仅供 curl/脚本排查）；老分组的原始行仍按 S5 的保留期策略处理，不属于本次范围。
+
 ### ✅ 已落地：`wake_schedule` / `agenda_add` 的无时区 `due_at` 不再 500（2026-11-26）
 
 - 背景：MCP `wake_schedule(due_at="2026-11-26T21:07:00")`（ISO 但不带时区）实测 500：`TypeError: can't compare offset-naive and offset-aware datetimes`，抛在 `backend/app/agent/application/workspace.py` 的 `if due_at <= now:`。工具描述只要求「ISO 且必须是未来」，agent 很容易漏 `+08:00`；同一个坑对 `agenda_add` 同样成立。

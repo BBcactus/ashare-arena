@@ -123,8 +123,15 @@ async def list_context_sessions(
     transport: str | None = None,
     cursor: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 20,
+    include_ungrouped: Annotated[
+        bool, Query(description="把 context_session_id IS NULL 的老数据也当一行返回（默认 false）")
+    ] = False,
 ) -> dict[str, Any]:
-    """一个 CLI 会话一行；`context_session_id IS NULL` 的老数据归一为「未分组」桶。
+    """一个 CLI 会话一行。默认**不返回**「未分组」桶（`context_session_id IS NULL` 的历史数据）。
+
+    老 listener 没上报 CLI 会话 id 的行全部混在一个桶里，混进列表既点不开也解释不清，
+    所以默认只在真实会话里分页；排查历史时显式传 `include_ungrouped=true` 才把它加回来，
+    `total` 也跟着包含它。
 
     游标分页而不是 page/page_size：列表是 `GROUP BY context_session_id` 的聚合，
     offset 会随新数据写入而漂移，`last_at + session_key` 才是稳定游标。`total` 是
@@ -143,6 +150,7 @@ async def list_context_sessions(
             transport=transport,
             cursor=parsed,
             limit=limit,
+            include_ungrouped=include_ungrouped,
         )
     items = [session_item(row) for row in rows]
     next_cursor = None
@@ -167,8 +175,23 @@ async def get_context_session(
     session_key: str,
     admin: _ReadDep,
 ) -> dict[str, Any]:
-    """会话详情：聚合头 + 每轮摘要（最近一轮在前）。`__ungrouped__` 是老 listener 桶。"""
+    """会话详情：聚合头 + 每轮摘要（最近一轮在前）。
+
+    「未分组」桶（`__ungrouped__`）已从列表下线：它把不同 CLI 会话的历史轮次混在一起，
+    既不是会话也没有可追的 id。深链访问给 404 并说明原因——返回一堆历史轮次只会让人
+    误以为它们是同一个会话；原始数据仍在（见 `docs/changelog.md`），需要时走
+    `include_ungrouped=true` 列表或按 run 查。
+    """
     sid = parse_session_key(session_key)
+    if sid is None:
+        raise NotFound(
+            "老分组已不再展示",
+            detail={
+                "agent_id": agent_id,
+                "session_key": session_key,
+                "reason": "ungrouped_retired",
+            },
+        )
     async with session_scope() as session:
         reader = SqlContextReader(session)
         aggregate = await reader.session(agent_id, sid)

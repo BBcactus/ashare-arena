@@ -6,8 +6,8 @@
  * 契约来源 `docs/design/agent-context-management.md` §6.2，字段逐字对齐
  * `app/agent/application/context_audit.py` 的 `session_item`。
  *
- * 老数据（`context_session_id IS NULL`）聚成一个「未分组」桶，**不提供复制**——
- * 复制一个假 id 去 grep 只会什么都搜不到。
+ * 老数据（`context_session_id IS NULL`）不在列表里出现：没有 CLI 会话 id 的轮次
+ * 混成一个「未分组」既点不开也解释不清，后端默认过滤掉了（见 `include_ungrouped`）。
  */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -118,13 +118,7 @@ function SessionCell({ item }: { item: AdminContextSessionItem }) {
   return (
     <div className="min-w-0 space-y-0.5">
       <div className="flex items-center gap-1">
-        <span
-          className={cn(
-            "font-mono text-xs",
-            view.ungrouped && "text-muted-foreground"
-          )}
-          title={view.copyValue ?? view.sessionId}
-        >
+        <span className="font-mono text-xs" title={view.copyValue ?? view.sessionId}>
           {view.sessionId}
         </span>
         {view.copyValue ? (
@@ -136,9 +130,7 @@ function SessionCell({ item }: { item: AdminContextSessionItem }) {
           />
         ) : null}
       </div>
-      <div className="text-xs text-muted-foreground">
-        {view.ungrouped ? "老 listener 未上报 CLI 会话 id" : `${view.turns} 轮`}
-      </div>
+      <div className="text-xs text-muted-foreground">{view.turns} 轮</div>
     </div>
   );
 }

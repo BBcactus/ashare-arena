@@ -79,6 +79,7 @@ import {
   eventKindLabel,
   formatContextSectionSpan,
   formatDurationMs,
+  isUngroupedSession,
   pickAdjacentTurnPair,
   staticSections,
   toPromptSections,
@@ -746,7 +747,9 @@ export function AdminContextSessionPage() {
   const session = useQuery({
     queryKey: ["admin", "agent", agentId, "context-session", sessionKey],
     queryFn: () => getAdminContextSession(agentId, sessionKey),
-    enabled: canRead && Number.isFinite(agentId),
+    // 老分组已下线，旧深链不请求接口（后端会 404），直接给空状态。
+    enabled:
+      canRead && Number.isFinite(agentId) && !isUngroupedSession(sessionKey),
   });
 
   const [selected, setSelected] = useState<number[]>([]);
@@ -801,6 +804,9 @@ export function AdminContextSessionPage() {
   if (!canRead) {
     return <EmptyCard state={contextEmptyState("permission")} icon={ShieldAlert} />;
   }
+  if (isUngroupedSession(sessionKey)) {
+    return <EmptyCard state={contextEmptyState("ungrouped-retired")} />;
+  }
   if (session.isLoading && !session.data) return <Skeleton className="h-64 w-full" />;
   if (session.isError) {
     const status = session.error instanceof AdminApiError ? session.error.status : 0;
@@ -835,15 +841,11 @@ export function AdminContextSessionPage() {
         <CardHeader className="pb-2">
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle className="font-mono text-sm break-all">
-              {view.copyValue ?? "未分组"}
+              {view.copyValue ?? view.sessionKey}
             </CardTitle>
             {view.copyValue ? (
               <CopyButton value={view.copyValue} label="复制会话 id" variant="ghost" />
-            ) : (
-              <Badge variant="outline" className="font-normal">
-                老数据
-              </Badge>
-            )}
+            ) : null}
             <span
               className={cn(
                 "text-xs",

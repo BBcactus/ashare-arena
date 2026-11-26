@@ -379,14 +379,16 @@ test("contextSessionSearch：游标分页带 limit，不带 page", () => {
   );
 });
 
-test("空态三种标题互不相同", () => {
+test("空态四种标题互不相同，老分组下线有独立文案", () => {
   const titles = new Set(
-    (["no-record", "old-listener", "filtered"] as const).map(
+    (["no-record", "old-listener", "filtered", "ungrouped-retired"] as const).map(
       (kind) => contextEmptyState(kind).title
     )
   );
-  assert.equal(titles.size, 3);
+  assert.equal(titles.size, 4);
   assert.match(contextEmptyState("old-listener", "0.2.0").hint ?? "", /0\.2\.0/);
+  // 旧深链空态要说清「不再展示」，不是「没记录」。
+  assert.equal(contextEmptyState("ungrouped-retired").title, "该分组已不再展示");
 });
 
 test("truncateText：短文本不截，空文本给空串", () => {

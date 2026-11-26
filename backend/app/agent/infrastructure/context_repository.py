@@ -110,11 +110,18 @@ class SqlContextReader:
         transport: str | None = None,
         cursor: tuple[datetime, str | None] | None = None,
         limit: int = 20,
+        include_ungrouped: bool = False,
     ) -> tuple[list[dict[str, Any]], bool, int]:
-        """一页会话（按最后一轮时间倒序），返回 `(items, has_more, total_sessions)`。"""
+        """一页会话（按最后一轮时间倒序），返回 `(items, has_more, total_sessions)`。
+
+        `context_session_id IS NULL` 的老数据默认不参与聚合（不出「未分组」桶）；
+        `include_ungrouped=True` 只在排查历史时用，`total` 也跟着包含它。
+        """
         filters = self._filters(
             agent_id, since=since, until=until, cli=cli, transport=transport
         )
+        if not include_ungrouped:
+            filters.append(RunPrompt.context_session_id.is_not(None))
         return await self._session_items(filters, cursor=cursor, limit=limit)
 
     async def session(

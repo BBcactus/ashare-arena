@@ -2365,14 +2365,15 @@ export interface AdminContextTokenSummary {
 /**
  * 会话列表行：一行一个 CLI 会话（item 243 S3）。
  *
- * `context_session_id` 为 `null` 时是**老数据**（listener 还没落 CLI 会话 id），
- * 后端把它们聚成 `session_key="__ungrouped__"` 一个桶；页面不能拿它当会话 id 显示。
+ * `context_session_id` 为 `null` 时是**老数据**（listener 还没落 CLI 会话 id）。
+ * 列表默认不返回这桶，只有显式传 `include_ungrouped=true` 排查历史时才可能出现
+ * （`session_key="__ungrouped__"`）——页面不能把它当会话 id 显示。
  */
 export interface AdminContextSessionItem {
   context_session_id: string | null;
-  /** 游标与详情路由用的键：真实 id，或 `__ungrouped__`。 */
+  /** 游标与详情路由用的键：真实 id；`__ungrouped__` 已从详情接口下线（404）。 */
   session_key: string;
-  /** listener 有没有上报 CLI 会话 id；`false` 即老数据。 */
+  /** listener 有没有上报 CLI 会话 id；`false` 即老数据（默认列表里不出现）。 */
   reported: boolean;
   cli: string;
   transport: string;
