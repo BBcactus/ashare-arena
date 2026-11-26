@@ -11,7 +11,7 @@ from typing import Annotated
 from fastapi import Depends, Request
 
 from app.core.config import settings
-from app.identity.application.agents import Authenticate
+from app.identity.application.agents import APIKEY_PREFIX, Authenticate
 from app.identity.application.users import UserContext, load_user, pick_owned_agent
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -115,10 +115,21 @@ async def require_user(request: Request) -> UserContext:
     """需要用户身份（前端登录后的 `/my/*` 接口）：`Authorization: Bearer <jwt>`。
 
     与 agent 的 apikey 分开：一个 header，两种凭证，按前缀解出 `typ=user` 才算用户。
+
+    **apikey 不是「凭证坏了」**（item 236 D1）：agent 的 `zt_` apikey 本身有效，
+    只是没有用户通道权限（挪本金等 owner-only 操作）。以前这里统一报
+    `auth.token_invalid`（「登录凭证无效」），会把 agent/owner 引去查 apikey 或重新登录；
+    现在按凭证类型分开报：`auth.forbidden` = 没权限，`auth.token_invalid` = JWT 真坏了。
     """
     token = extract_key(request)
     if not token:
         raise Unauthorized("缺少登录凭证（Authorization: Bearer <token>）", code="auth.missing_token")
+    if not _looks_like_jwt(token) and token.startswith(APIKEY_PREFIX):
+        raise Forbidden(
+            "该 agent 的 apikey 没有用户通道权限：这类操作只接受 owner 登录凭证"
+            "（资金管理等 owner-only 操作请由 owner 在用户端完成）",
+            code="auth.forbidden",
+        )
     payload = decode_token(token, secret=settings.user_jwt_secret)
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)

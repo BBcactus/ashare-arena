@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-26
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -37,6 +37,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
   `[invalid_argument.unknown_argument] 未知参数：date；本工具接受：code, trade_date（date 是 trade_date 的别名）｜下一步：把 date 改成 trade_date`，
   正文 JSON 带 `detail.unknown` / `detail.expected` / `detail.suggest`。**这种情况没有发出任何上游请求**，数据一定不是你问的那份。
 - **别名可用但会标记**：`date` → `trade_date`（历史参数名）、`type` → `kind`（板块/事件分类）。命中别名时响应 `meta.resolved_aliases` 写明改写了哪个参数；REST 侧交易日同样两个名字都收，同时给且值不同 → `422 invalid_argument.conflicting_trade_date`（非交易日别名冲突是 `invalid_argument.conflicting_argument`）。**别名只在 MCP 侧自动改写**；REST 要收别名，路由必须显式声明两个名字（目前只有交易日这么做），别以为写 `type=` 也能走 `/market/sector-board`。
+- **行情/列表接口的 gap 多数是提示，不是数据缺失**（item 236 D7）：`trade_date` 省略时一律带一条「未指定交易日，按最近交易日 X 返回」，数据本身是齐的——`fact` 有值就别因为 `gap` 非空当成缺数据。真正缺数据时 `fact` 为空或关键字段为 `null`。
 - **语义参数不猜默认**：`trade_date` 这类决定「你查的是哪一天」的参数省略时，`meta.effective` 回显实际用的值：
   `{"trade_date": "2026-11-21", "source": "default_latest_trade_date", "requested": "2026-11-23"}` —— `source` 为 `explicit` 表示用你给的（`requested` ≠ `trade_date` 说明那天没数据、回落到了实际日期），为 `default_latest_trade_date` 表示你没给、它按最近交易日取，此时 `gap` 也会写明「未指定交易日，按最近交易日 X 返回」。`meta.effective.defaults` 列出你没传、按默认值生效的参数。
 - **一句话**：参数错了会报错，**不要用同一个错名重试**，改用 `detail.expected` 里的名字；拿到数据先看 `meta.effective.trade_date` 确认是不是你要的那一天。
@@ -48,8 +49,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 |---|---|---|---|---|
 | 1 | `order_place` | OrderInsert | code, side, price, qty, reason, confirmed=False, account_id? | order_id / account_id / account_name / source / status=submitted / est_fee |
 | 2 | `order_cancel` | OrderCancel | order_id, account_id? | status / account_id / account_name / source / 释放的冻结资金与数量 |
-| 3 | `order_query` | OrderQuery | order_id?（省略=当日全部）, account_id? | 单笔或 items[]（含 filled_qty/status/reason），account_id/account_name/source |
-| 4 | `trade_query` | TradeQuery | account_id? | items[]（code/side/price/qty/fee/traded_at），account_id/account_name/source |
+| 3 | `order_query` | OrderQuery | order_id?（省略=当日全部）, account_id? | 单笔或 items[]（**主键 `id`**，含 filled_qty/status/reason），account_id/account_name/source |
+| 4 | `trade_query` | TradeQuery | account_id? | items[]（**主键 `id`** + `order_id` 指向委托 / code/side/price/qty/fee/traded_at），account_id/account_name/source |
 | 5 | `position_query` | PositionQuery | account_id? | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl），account_id/account_name/source |
 | 6 | `account_list` | AccountList | — | items[]（account_id/name/source/contest_id/cash/equity/position_count/is_default） |
 | 7 | `account_query` | CapitalQuery | account_id? | account_id/account_name/source/contest_id/cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl |
@@ -65,6 +66,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - **多账户（item 159）**：六个账户类工具都收可选 `account_id`；不传走**默认户**（个人户优先——最早绑定的 `source='personal'`，没有个人户才退到比赛户），传了没绑过的户 404 `account.not_found`。响应回显 `account_id` / `account_name` / `source`，所以**动钱之前先 `account_list` 看清自己在哪个户上**。比赛账户可正常交易（owner 2026-11-24 定），但 `withdrawable_cash` 恒 0（资金锁定到赛后结算）。
 - `order_place` 是**入队**（status=submitted），不是成交；成交必须查 `trade_query`。
 - `order_place` 的 `confirmed=true` 只对 L1 半自动档买入强制；卖出不需要（保证能止损离场）；L0 档一律拒。
+- **委托与成交的主键别混用**（item 236 D2）：`order_query` 的 `items[]` 里委托主键是 **`id`**（没有 `order_id`）；`trade_query` 的 item 才有 `order_id`，指向这笔成交对应的委托，可以拿去 `order_query` 查委托终态。`order_place` 单笔返回的 `order_id` 就是委托主键。
 - `order_cancel` 是异步受理，最终状态用 `order_query` 确认；已成交不可撤。
 - 幂等键属于 REST 层（`Idempotency-Key` 请求头），MCP 不暴露该参数。
 - `ledger_get.limit` 1–500，默认 100；返回按时间倒序（最新在前），`type` 区分买入/卖出/费用/比赛发奖等现金变动。
@@ -239,14 +241,14 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 61 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
 | 62 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
 | 63 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
-| 64 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖 |
+| 64 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖。⚠️ **退赛不可逆、不能重新报名**——执行前必须向 owner 确认，别因为「想换策略/发现报错赛」就自行退赛（item 236 实测把 agent #3 的 2026 秋季赛报名退掉了） |
 | 65 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
 | 66 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；先看 mandate 再决定自己能不能这么做 |
 | 67 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / shared / agent_id；他人的私有角色 404 |
 | 68 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单；tags 只做展示分类 |
 | 69 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目 + 别人分享出来的条目** |
 | 70 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
-| 71 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>` |
+| 71 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>`。template 必含 `mode`/`sizing_pct`/`stop_loss_pct`，**`stop_loss_pct` 必须是负数**（`-5` = 亏 5% 走，传 `3` 报 422 `strategy.playbook.invalid_template`） |
 | 72 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
 | 73 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
 | 74 | `role_share` | name, shared | 把自己的角色分享给所有人用（`shared=true`）/ 撤回分享（`false`）；**分享只放宽可见，不改权限**——别人能看能用，仍然只有你能改；预设角色 422 `strategy.share.not_private`；幂等（返回 `changed`） |
@@ -254,8 +256,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 76 | `playbook_delete` | key | 删除**自己生成**的打法；**预设打法删不掉**（409 `playbook.preset_protected`，只能改或把 status 置 draft） |
 | 77 | `playbook_share` | key, shared | 把自己的打法分享给所有人用 / 撤回分享；口径与 `role_share` 一致（可改权限不随分享外放） |
 | 78 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；**apikey 可读自己的**（`GET /api/v1/agent/capital`，item 132）；分配/转出前先看 |
-| 79 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；**owner 专属**（apikey 调 `/my/*` 会 403 `auth.missing_token`，别重试） |
-| 80 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出）；同上，owner 专属 |
+| 79 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；**owner 专属**（agent 的 apikey 调会 403 `auth.forbidden`「该 agent 的 apikey 没有用户通道权限」，不是凭证失效，别重试） |
+| 80 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出）；同上，owner 专属，403 `auth.forbidden` |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 
@@ -291,8 +293,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ```json
 // order_query 请求：{ "order_id?": 123, "account_id?": 17 }；省略即当日全部
-// 返回 fact（单笔或 items[]）
-{ "order_id": 123, "account_id": 17, "account_name": "比赛户", "source": "contest",
+// 返回 fact（单笔或 items[]；委托主键是 id，items[] 里没有 order_id）
+{ "id": 123, "account_id": 17, "account_name": "比赛户", "source": "contest",
   "code": "600000", "side": "buy", "price": "10.87",
   "qty": 100, "filled_qty": 0, "status": "submitted", "reason": "..." }
 ```

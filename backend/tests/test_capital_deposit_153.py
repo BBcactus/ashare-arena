@@ -309,7 +309,8 @@ async def test_apikey_cannot_deposit(
             headers={"Authorization": f"Bearer {apikey}"},
         )
         assert response.status_code == 403, response.text
-        assert response.json()["data"]["code"] == "auth.token_invalid"
+        # item 236 D1：apikey 有效但没用户通道权限 = auth.forbidden，不是 token_invalid
+        assert response.json()["data"]["code"] == "auth.forbidden"
         pool = await _pool(api_client, fixture.headers)
         assert pool["total_capital"] == pytest.approx(1_000_000)
         assert await _transfers(api_client, fixture.headers) == []

@@ -209,7 +209,7 @@ code_anchor: [backend/app]
   超每日 422 `capital.deposit_over_daily_limit`（`detail` 带 `daily_limit` / `daily_used` / `amount`），**余额不变**。
 - 幂等：`Idempotency-Key` 头或 body `request_id`（头优先，≤64 字），按 `capital:deposit:<principal_id>:<key>`
   落 `dedupe_key`；重复提交返回**同一笔**（`duplicate=true`，HTTP 200），不会加两次。
-- 权限：只认用户 JWT（apikey 401/403 `auth.token_invalid`）；body 里 `principal_id` 与登录身份不一致 → 403
+- 权限：只认用户 JWT（agent 的 apikey 403 `auth.forbidden`「该 agent 的 apikey 没有用户通道权限」，不要误读成凭证失效；JWT 本身坏了才是 `auth.token_invalid`）；body 里 `principal_id` 与登录身份不一致 → 403
   `capital.not_owner`。审计 `my.capital.deposit`（actor `owner`，detail 带 before/after、金额、备注、幂等键）。
 - 返回 `{principal_id, transfer_id, kind:"deposit", amount, duplicate, note, created_at, total_capital,
   available_capital, allocated_capital, pool_balance_after, limits{...}}`。

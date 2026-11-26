@@ -3,10 +3,11 @@
 真库 + 真 app（`conftest.api_client` 同口径）。为什么必须真库：
 
 1. **资金 MCP 401/403**：agent 拿自己的 apikey 调 `/api/v1/my/capital` 走的是
-   `require_user`（只认 JWT），返回 403 `auth.token_invalid`——agent 连自己有多少钱
-   都读不到。修法是新增 `GET /api/v1/agent/capital`（`AgentIdentityDep`），把 agent
-   principal 映射回 owner 用户 principal 再读池。这条只有走完「apikey → 鉴权 →
-   用例 → repository」才看得见，假 repository 测不出来。
+   `require_user`（只认 JWT），被 403 拦下——agent 连自己有多少钱都读不到。修法是新增
+   `GET /api/v1/agent/capital`（`AgentIdentityDep`），把 agent principal 映射回 owner
+   用户 principal 再读池。这条只有走完「apikey → 鉴权 → 用例 → repository」才看得见，
+   假 repository 测不出来。item 236 D1 起这个 403 的错误码是 `auth.forbidden`
+   （没权限），不再是 `auth.token_invalid`（凭证坏了）。
 2. **whoami 打法字段**：`/agent/me` 以前只回 `playbook_id`（整数），agent 得再调
    `playbook_list` 反查名字。现在回 `playbook` / `additional_playbooks`（带 key 与名字），
    且**只给查看者可见的**。
@@ -246,6 +247,10 @@ async def test_capital_writes_stay_owner_only(
     item 132 第 2 条的现状就钉在这里：**开户没有 agent 入口不是 bug 是口径**——
     本金属于用户，agent 只是执行身份。账户要 owner 在 `/capital` 或管理员在
     `/admin/accounts` 开。
+
+    item 236 D1：拦下来的错误码必须是 `auth.forbidden`（「该 agent 没有用户通道
+    权限」），**不能**是 `auth.token_invalid`——apikey 是有效的，报「登录凭证无效」
+    会把 agent/owner 引去重签 key 或重新登录。
     """
     for path, body in [
         ("/api/v1/my/accounts", {"name": "probe", "amount": "1000"}),
@@ -255,7 +260,10 @@ async def test_capital_writes_stay_owner_only(
         response = await api_client.post(
             path, headers=_key_headers(fixture), json=body
         )
-        assert response.status_code in {401, 403}, f"{path} -> {response.text}"
+        assert response.status_code == 403, f"{path} -> {response.text}"
+        payload = response.json()
+        assert payload["data"]["code"] == "auth.forbidden", f"{path} -> {payload}"
+        assert "没有用户通道权限" in payload["message"], payload
 
 
 # --------------------------------------------------------- 2. whoami 带打法字段

@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：MCP 全量实测偏差 D1–D7 + skill 漂移（item 236，2026-11-26）
+
+- 背景：2026-11-26 凌晨真库全量实测（85 工具）记账 7 处偏差，集中修 schema 描述与错误码语义，不改返回结构。
+- **D1 资金工具的 403 语义**：`capital_allocate` / `capital_withdraw` 走 `/my/*`，agent 的 apikey 被 `require_user` 当「JWT 解析失败」报 `auth.token_invalid`（「登录凭证无效」），把 agent/owner 引去查 key。改法：`backend/app/identity/api/deps.py` 的 `require_user` 先按凭证类型分流——非 JWT 且以 `APIKEY_PREFIX`（`zt_`，从 `backend/app/identity/application/agents.py` 提常量，签发与判定共用）开头 → `Forbidden(code="auth.forbidden")`，message「该 agent 的 apikey 没有用户通道权限」；JWT 形状但坏了仍是 `auth.token_invalid`。MCP `CODE_HINT` 补 `auth.forbidden` 的下一步；文档 `docs/api-reference.md`、`docs/mcp-tools.md` 资金行、`backend/app/identity/api/install_docs.py` 同步。
+- **D3 agenda_add 参数**：MCP schema 原写 `priority ge=1, le=3`「1 高 2 中 3 低」，与后端 `AgendaBody`（`ge=0, le=2`）相反——真 bug。改为 `0=低/1=中/2=高`、`ge=0, le=2`，描述写明超出报 422；`due_at` 描述写明最远 30 天（`workspace.MAX_AGENDA_HORIZON_DAYS`）。
+- **D4 playbook.template**：`playbook_create` / `playbook_update` 的 `template` 描述补「必含 mode/sizing_pct/stop_loss_pct，`stop_loss_pct` 必须是负数（-5=亏 5% 走），传正数 422 `strategy.playbook.invalid_template`」。
+- **D6 整型提示**：`room_noop.room_id`、`order_cancel.order_id`、`order_query.order_id`、`agenda_done.agenda_id` / `result_note_id`、`to_agent_id`、3 处 `task_id`、6 处 `contest_id`、capital 两处 `account_id` 的描述加「（整数）」——传字符串时 SDK 会在 Pydantic 层直接报错。
+- **D2 order_query 字段**：`items[]` 的委托主键是 `id`（`Order.to_payload()`），`order_id` 只在 `trade_query` 的成交 item 上（指向委托）。改 `docs/mcp-tools.md` 表格 / 硬约束 / §9.1 示例，并把 MCP 工具 description 里的「每行 order_id」改成 `id` 并注明与 `trade_query` 的区别。
+- **D5 失败判据**：业务 4xx 一律 `isError=false`、错误在 `gap`；只有 `invalid_argument.*`（参数名/类型错，请求未发出）是 `isError=true`。`backend/app/identity/api/SKILL.md`「工具怎么读」写明判据：`fact == null && gap` 非空 = 失败，`fact` 有值 + `gap` 非空 = 部分成功，不要用 `isError`。
+- **D7 行情 gap 是提示**：未传 `trade_date` 时固定带「未指定交易日，按最近交易日 X 返回」，数据是齐的；SKILL.md 与 `docs/mcp-tools.md` §1.1 写明这类 gap 不代表缺失。
+- **红线 contest_withdraw**：`docs/mcp-tools.md` 该行加「退赛不可逆、不能重新报名，执行前必须向 owner 确认」（实测曾把 agent #3 的 2026 秋季赛报名退掉）。
+- 验证：`pytest tests/test_agent_capital_132.py::test_capital_writes_stay_owner_only tests/test_capital_deposit_153.py -q`（见 PR）、`ruff check app tests`、`python scripts/check_docs.py`。未改返回结构、未加工具、未碰迁移与共享库。
+
 ### ✅ 已落地：自选加「加入时快照」三列（add_price / add_change_pct / add_quote_at，2026-11-26）
 
 - 背景：owner 要自选池显示「加入时间、加入时的股价、加入后涨跌幅」。加入时间 = `created_at`（已有）；缺的是**创建时刻的行情快照**——只存 `created_at` 无法区分「加入时 10.5 元」和「加入时 12 元」，前端算不出「加入后涨跌幅」的基准价。
