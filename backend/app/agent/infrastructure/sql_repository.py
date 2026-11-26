@@ -11,6 +11,7 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.domain.memory_files import MemoryFile
 from app.agent.domain.models import (
     ActiveTurn,
     AgendaItem,
@@ -41,6 +42,9 @@ from app.agent.infrastructure.models import (
     AgentConversationEvent as EventRow,
 )
 from app.agent.infrastructure.models import (
+    AgentMemoryFile as MemoryFileRow,
+)
+from app.agent.infrastructure.models import (
     ChatDmRead as ChatDmReadRow,
 )
 from app.agent.infrastructure.models import (
@@ -68,6 +72,7 @@ from app.shared.events.domain.turn_batch import turn_batch_for_wake
 from app.shared.events.infrastructure.models import Event as WakeEventRow
 from app.shared.events.infrastructure.models import RunRecord, WakeQueue
 from app.shared.infra.models import AuditLog as AuditLogRow
+from app.shared.kernel.time import now_utc
 
 _PLAN_STATUS_VALUES = frozenset(status.value for status in PlanStatus)
 
@@ -122,6 +127,18 @@ def _note(row: NoteRow) -> Note:
         confidence=float(Decimal(str(row.confidence))),
         as_of=row.as_of,
         created_at=row.created_at,
+    )
+
+
+def _memory_file(row: MemoryFileRow) -> MemoryFile:
+    return MemoryFile(
+        agent_id=row.agent_id,
+        path=row.path,
+        content=row.content,
+        sha256=row.sha256,
+        version=int(row.version),
+        size=int(row.size),
+        updated_at=row.updated_at,
     )
 
 
@@ -544,6 +561,93 @@ class SqlAgentRepository:
             for plan_id in wanted
             for change in by_plan[plan_id][-limit_per_plan:]
         ]
+
+    # -- memory files -----------------------------------------------------
+
+    async def list_memory_files(self, agent_id: int) -> list[MemoryFile]:
+        stmt = (
+            select(MemoryFileRow)
+            .where(MemoryFileRow.agent_id == agent_id)
+            .order_by(MemoryFileRow.path)
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_memory_file(row) for row in rows]
+
+    async def get_memory_file(self, agent_id: int, path: str) -> MemoryFile | None:
+        stmt = select(MemoryFileRow).where(
+            MemoryFileRow.agent_id == agent_id, MemoryFileRow.path == path
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _memory_file(row) if row is not None else None
+
+    async def memory_files_size(
+        self, agent_id: int, *, exclude_path: str | None = None
+    ) -> int:
+        stmt = select(func.coalesce(func.sum(MemoryFileRow.size), 0)).where(
+            MemoryFileRow.agent_id == agent_id
+        )
+        if exclude_path:
+            stmt = stmt.where(MemoryFileRow.path != exclude_path)
+        return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def write_memory_file(
+        self,
+        *,
+        agent_id: int,
+        path: str,
+        content: str,
+        sha256: str,
+        size: int,
+        base_version: int,
+    ) -> tuple[MemoryFile | None, str]:
+        """乐观锁写入，返回 `(服务端当前行, created|updated|unchanged|conflict)`。
+
+        `SELECT ... FOR UPDATE` 锁住这一行再比 `base_version`：同一 agent 的两个
+        写入（listener 重投 / 手动调接口）不会互相覆盖。冲突**不写**，行原样返回。
+        插入用 `ON CONFLICT DO NOTHING` 兜并发首传，抢输的一方再按冲突逻辑走一遍。
+        """
+        stmt = (
+            select(MemoryFileRow)
+            .where(MemoryFileRow.agent_id == agent_id, MemoryFileRow.path == path)
+            .with_for_update()
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            now = now_utc()
+            inserted = (
+                await self.session.execute(
+                    pg_insert(MemoryFileRow)
+                    .values(
+                        agent_id=agent_id,
+                        path=path,
+                        content=content,
+                        sha256=sha256,
+                        size=size,
+                        version=1,
+                        updated_at=now,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=[MemoryFileRow.agent_id, MemoryFileRow.path]
+                    )
+                    .returning(MemoryFileRow)
+                )
+            ).scalar_one_or_none()
+            if inserted is not None:
+                return _memory_file(inserted), "created"
+            row = (await self.session.execute(stmt)).scalar_one_or_none()
+            if row is None:  # 唯一约束刚刚被插了又删：交给上层当冲突处理
+                return None, "conflict"
+        if int(row.version) != base_version:
+            return _memory_file(row), "conflict"
+        if row.sha256 == sha256 and row.content == content:
+            return _memory_file(row), "unchanged"
+        row.content = content
+        row.sha256 = sha256
+        row.size = size
+        row.version = int(row.version) + 1
+        row.updated_at = now_utc()
+        await self.session.flush()
+        return _memory_file(row), "updated"
 
     # -- chat -------------------------------------------------------------
 

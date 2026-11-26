@@ -31,6 +31,18 @@ class ArenaError(RuntimeError):
     """平台返回非 0 code 或网络不可达。"""
 
 
+class MemoryFileConflict(ArenaError):
+    """上传记忆快照撞版本（409）：`current` 是服务端当前那份（含正文）。
+
+    调用方必须把 `current.content` 另存成本地 `*.server.md`，本地版本保留——
+    「冲突保留两份」是 owner 定的口径，任何一边都不自动覆盖。
+    """
+
+    def __init__(self, message: str, *, current: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.current: dict[str, Any] = current or {}
+
+
 class ArenaClient:
     def __init__(
         self,
@@ -173,6 +185,45 @@ class ArenaClient:
         )
         response.raise_for_status()
         return self._unwrap(response.json())
+
+    # -- 记忆文件快照（item 243 S4，`docs/agent-memory.md` §3）-------------
+
+    async def memory_files(self, agent_id: int) -> list[dict[str, Any]] | None:
+        """拉服务端记忆快照（含正文）。失败返回 `None`：本轮沿用本地文件，绝不清空。"""
+        try:
+            response = await self._shared().get(
+                self._url(f"/agents/{int(agent_id)}/memory/files"),
+                headers=self._headers,
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            items = fact.get("items")
+            return list(items) if isinstance(items, list) else []
+        except Exception as exc:  # noqa: BLE001 - 同步失败不能挡住唤醒
+            logger.warning("拉记忆清单失败（agent=%s）：%s", agent_id, exc)
+            return None
+
+    async def upload_memory_file(
+        self, agent_id: int, *, path: str, content: str, base_version: int
+    ) -> dict[str, Any]:
+        """上传一份记忆快照；409 抛 `MemoryFileConflict`（带服务端当前正文）。"""
+        response = await self._shared().post(
+            self._url(f"/agents/{int(agent_id)}/memory/files"),
+            json={"path": path, "content": content, "base_version": int(base_version)},
+            headers=self._headers,
+        )
+        if response.status_code == 409:
+            try:
+                payload: dict[str, Any] = response.json()
+            except ValueError:
+                payload = {}
+            detail = (payload.get("data") or {}).get("detail") or {}
+            raise MemoryFileConflict(
+                str(payload.get("message") or "记忆版本冲突"),
+                current=detail.get("current") or {},
+            )
+        response.raise_for_status()
+        return dict(self._unwrap(response.json()).get("fact") or {})
 
     async def chat_messages(self, limit: int = 8) -> list[dict[str, Any]]:
         """读最近几条会话消息（升序）；拿不到返回空列表。

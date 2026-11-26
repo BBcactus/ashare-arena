@@ -49,6 +49,12 @@ from app.agent.listener.acp.session_reuse import (
 )
 from app.agent.listener.banner import strip_cli_banners
 from app.agent.listener.client import ArenaClient
+from app.agent.listener.memory_files import (
+    build_memory_index,
+    memory_sync_enabled,
+    sync_from_server,
+    upload_to_server,
+)
 from app.agent.listener.outbox import Outbox, OutboxFlusher
 from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_CLI_FLAG,
@@ -776,10 +782,44 @@ class Listener:
         except (TypeError, ValueError):
             return None
 
+    async def _memory_index(self, agent_id: int, agent_dir: Path) -> str:
+        """唤醒时同步记忆文件并生成 prompt 索引；任何失败都只降级成空串。"""
+        if not memory_sync_enabled() or not agent_id:
+            return ""
+        try:
+            result = await sync_from_server(self.client, agent_id, agent_dir)
+            if result.error:
+                logger.warning("记忆下发降级：%s", result.error)
+            elif result.synced:
+                logger.info("记忆下发 agent=%s files=%s", agent_id, result.synced)
+            return build_memory_index(agent_dir)
+        except Exception as exc:  # noqa: BLE001 - 记忆坏了也不能不唤醒
+            logger.warning("记忆索引生成失败 agent=%s err=%s", agent_id, exc)
+            return ""
+
+    async def _flush_memory(self, agent_id: int, agent_dir: Path) -> None:
+        """轮末上传本地记忆改动；冲突时服务端版本另存 `*.server.md`，下一轮提示 agent。"""
+        if not memory_sync_enabled() or not agent_id:
+            return
+        try:
+            result = await upload_to_server(self.client, agent_id, agent_dir)
+        except Exception as exc:  # noqa: BLE001 - 收尾失败不改变本轮结局
+            logger.warning("记忆上传失败 agent=%s err=%s", agent_id, exc)
+            return
+        if result.uploaded:
+            logger.info("记忆上传 agent=%s files=%s", agent_id, result.uploaded)
+        if result.conflicts:
+            logger.warning("记忆冲突 agent=%s files=%s（本地保留 + 服务端副本）", agent_id, result.conflicts)
+        if result.error:
+            logger.warning("记忆上传降级：%s", result.error)
+
     async def _retire(self, reason: str) -> None:
         """本机执行端退役：清工作目录（runs / cli 会话 / 日志）并停掉主循环。"""
         logger.warning("listener 退役：%s", reason)
         agent_dir = self.config.workdir / f"agent-{self.config.agent_id}"
+        # 退役前把记忆传上去：目录一删，agent 在这个 workdir 里写的东西就没了。
+        # 被解绑/删除时接口可能已经 401，best-effort，失败不改变退役流程。
+        await self._flush_memory(int(self.config.agent_id or 0), agent_dir)
         shutil.rmtree(agent_dir, ignore_errors=True)
         # 77 = 身份没了，重启也没用：启动脚本看到这个退出码就不再拉起来
         self._exit_code = 77
@@ -1091,6 +1131,12 @@ class Listener:
         agent_dir = self.config.workdir / f"agent-{item.get('agent_id') or self.config.agent_id}"
         run_dir = agent_dir / "runs" / session_id.replace(":", "-")
         run_dir.mkdir(parents=True, exist_ok=True)
+
+        # 记忆文件（item 243 S4）：唤醒时按版本下发本地 `MEMORY.md` / `memory/**`，
+        # 并压出 ≤2KB 索引塞进 prompt（全文让 agent 用 Read 看）。同步失败只降级，
+        # 不许挡住这一轮——唤醒比记忆新鲜更重要。
+        agent_id = int(item.get("agent_id") or self.config.agent_id or 0)
+        memory_index = await self._memory_index(agent_id, agent_dir)
 
         # 断点（item 111 / S3）：同一个 session 重投时 run_dir 不变，续跑次数要接着算——
         # 平台重投一次、listener 又续一次，合起来也不能无限续。
@@ -1406,6 +1452,7 @@ class Listener:
                 owner_notes=owner_notes,
                 event_delta=event_delta,
                 handoff=handoff,
+                memory_index=memory_index,
             )
             full_prompt = full_split.full
             full_sections = list(full_split.sections)
@@ -1413,7 +1460,10 @@ class Listener:
             # transport 会退回 full_prompt，所以这里两份都要备着。
             resume_sections = (
                 build_resume_sections(
-                    ctx, owner_notes=owner_notes, event_delta=event_delta
+                    ctx,
+                    owner_notes=owner_notes,
+                    event_delta=event_delta,
+                    memory_index=memory_index,
                 )
                 if (resumed_command or (use_acp and acp_reuse_id))
                 else []
@@ -1910,6 +1960,9 @@ class Listener:
                 usage,
                 source=("cutoff:" + (usage.source or cli)) if usage.measured else "cutoff",
             )
+        # 轮末把本地记忆改动传上去（item 243 S4）。放在 done 之前：done 一发出平台就
+        # 记账关轮，之后再传就成了「下轮的记忆」；失败只 warning，不影响本轮结账。
+        await self._flush_memory(agent_id, agent_dir)
         try:
             await self.client.done(
                 session_id=session_id,

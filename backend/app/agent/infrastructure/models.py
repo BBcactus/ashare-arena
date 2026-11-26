@@ -499,3 +499,35 @@ class RunPrompt(Base):
     ingested_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now()
     )
+
+
+class AgentMemoryFile(Base):
+    """agent 记忆文件的服务端快照（`docs/agent-memory.md` §3）。
+
+    口径是「文件为准 + 服务端快照」：agent 在 workdir 里读写 `MEMORY.md` /
+    `memory/**/*.md`，listener 轮末把变化上传到这里、唤醒时按 `version` 下发。
+    这张表**不替代** desk / note / plan——结构化记忆仍走那四张表，这里只镜像文件。
+
+    `(agent_id, path)` 唯一；`version` 是乐观锁，listener 上传必须带 `base_version`，
+    对不上就 409（服务端内容另存本地副本、本地版本保留，谁也不自动覆盖）。
+    """
+
+    __tablename__ = "agent_memory_file"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "path", name="uq_agent_memory_file_agent_path"),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint("size >= 0", name="size_non_negative"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    #: 相对 workdir 的路径：`MEMORY.md` 或 `memory/**/*.md`（domain 层校验）。
+    path: Mapped[str] = mapped_column(TEXT, nullable=False)
+    content: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 服务端按收到的 UTF-8 字节重算，不信任客户端上报。
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    size: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
