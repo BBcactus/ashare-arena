@@ -1,0 +1,888 @@
+[
+  {
+    "page": "market",
+    "width": 375,
+    "origin": "http://127.0.0.1:5183/market",
+    "cards": [
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "今日天气"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "连板梯队\n候选池 ↗\n历史 / 全景 ↗"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "情绪趋势\n涨停\n炸板\n跌停"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "封单走势\n2026-11-26"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "炸板股\n2026-11-26 · 28 只"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "跌停股\n2026-11-26 · 5 只"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "领涨与活跃"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "资讯\n电报流 ↗"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "主线板块\n板块全景 ↗"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "资金面 · 龙虎榜\n2026-11-25"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "集合竞价\n2026-11-26 · 5495 只\n查看全部"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "板块水位\n2026-11-26"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "题材归因\n2026-11-26"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "个股行情\n全市场筛选 ↗"
+      }
+    ]
+  },
+  {
+    "page": "market",
+    "width": 1440,
+    "origin": "http://127.0.0.1:5183/market",
+    "cards": [
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "今日天气"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "16px"
+        },
+        "gap": null,
+        "header": null
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "连板梯队\n候选池 ↗\n历史 / 全景 ↗"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "情绪趋势\n涨停\n炸板\n跌停"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "封单走势\n2026-11-26"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "炸板股\n2026-11-26 · 28 只"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "跌停股\n2026-11-26 · 5 只"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "领涨与活跃"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "资讯\n电报流 ↗"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "主线板块\n板块全景 ↗"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "资金面 · 龙虎榜\n2026-11-25"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "集合竞价\n2026-11-26 · 5495 只\n查看全部"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "板块水位\n2026-11-26"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "题材归因\n2026-11-26"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "个股行情\n全市场筛选 ↗"
+      }
+    ]
+  },
+  {
+    "page": "sectors",
+    "width": 375,
+    "origin": "http://127.0.0.1:5183/market/sectors",
+    "cards": [
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "行业资金\n主力净流入"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "板块榜\n2026-11-26 · 共 496 个"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "电子\nBK1201\n行业"
+      }
+    ]
+  },
+  {
+    "page": "sectors",
+    "width": 1440,
+    "origin": "http://127.0.0.1:5183/market/sectors",
+    "cards": [
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "行业资金\n主力净流入"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "板块榜\n2026-11-26 · 共 496 个"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "电子\nBK1201\n行业"
+      }
+    ]
+  },
+  {
+    "page": "admin",
+    "width": 375,
+    "origin": "http://127.0.0.1:5183/reports/frontend-s3/visual-admin.html",
+    "cards": [
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "Agent 在线"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "待处理唤醒"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "死信待处理"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "今日 Token 记账"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "需要关注的任务\n全部任务"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "Agent 队列积压\nAgent 管理"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "最近事件\n事件管理"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "今日消耗较高\n查看 Agent"
+      }
+    ]
+  },
+  {
+    "page": "admin",
+    "width": 1440,
+    "origin": "http://127.0.0.1:5183/reports/frontend-s3/visual-admin.html",
+    "cards": [
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "Agent 在线"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "待处理唤醒"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "死信待处理"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "今日 Token 记账"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "需要关注的任务\n全部任务"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "Agent 队列积压\nAgent 管理"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "最近事件\n事件管理"
+      },
+      {
+        "body": {
+          "left": "16px",
+          "right": "16px",
+          "top": "0px"
+        },
+        "gap": 0,
+        "header": {
+          "bottom": "8px",
+          "left": "16px",
+          "top": "16px"
+        },
+        "title": "今日消耗较高\n查看 Agent"
+      }
+    ]
+  }
+]

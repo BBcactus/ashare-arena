@@ -9,7 +9,7 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -873,12 +873,12 @@ export function AdminStrategyPage() {
 
         <TabsContent value="roles">
           <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0">
+            <CardHeaderRow>
               <CardTitle>角色</CardTitle>
               <Button size="sm" onClick={openRoleCreate}>
                 新建角色
               </Button>
-            </CardHeader>
+            </CardHeaderRow>
             <CardContent>
               {roles.isPending ? (
                 <div className="space-y-2">
@@ -996,12 +996,12 @@ export function AdminStrategyPage() {
 
         <TabsContent value="playbooks">
           <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0">
+            <CardHeaderRow>
               <CardTitle>打法</CardTitle>
               <Button size="sm" onClick={openPlaybookCreate}>
                 新建打法
               </Button>
-            </CardHeader>
+            </CardHeaderRow>
             <CardContent>
               {playbooks.isPending ? (
                 <div className="space-y-2">

@@ -89,7 +89,7 @@ export function NotificationsPage() {
       </div>
 
       <Card>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {list.isLoading ? (
             <div className="p-3">
               <TableSkeleton rows={6} />
@@ -110,7 +110,7 @@ export function NotificationsPage() {
               />
             ))
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       {list.data && list.data.total > PAGE_SIZE ? (

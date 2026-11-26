@@ -65,7 +65,7 @@ export function LoginPage() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-muted/30 p-4">
       <Card className="w-full max-w-md">
-        <CardHeader className="space-y-1">
+        <CardHeader>
           <div className="flex items-center gap-2">
             <span className="grid size-9 place-items-center rounded-md bg-foreground text-background">
               <LineChart className="size-5" />

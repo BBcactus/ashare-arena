@@ -1,12 +1,7 @@
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Link } from "react-router-dom";
 
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card";
-import { CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatTime } from "@/lib/format";
 import { useNews } from "@/lib/queries";
@@ -26,8 +21,8 @@ export function NewsMiniCard() {
   const items = news.data?.fact?.news ?? [];
 
   return (
-    <DashboardCard size="auto">
-      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+    <Card size="auto">
+      <CardHeaderRow>
         <CardTitle className="text-sm">资讯</CardTitle>
         <Link
           to="/market/news"
@@ -35,8 +30,8 @@ export function NewsMiniCard() {
         >
           电报流 ↗
         </Link>
-      </DashboardCardHeader>
-      <DashboardCardBody scroll={false} className="space-y-1">
+      </CardHeaderRow>
+      <CardContent scroll={false} className="space-y-1">
         {news.isLoading ? (
           Array.from({ length: MINI_ROWS }).map((_, index) => (
             <Skeleton key={index} className="h-7 w-full" />
@@ -69,7 +64,7 @@ export function NewsMiniCard() {
             </Link>
           ))
         )}
-      </DashboardCardBody>
-    </DashboardCard>
+      </CardContent>
+    </Card>
   );
 }

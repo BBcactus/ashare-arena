@@ -39,7 +39,7 @@ function TradeDecisionCard({ decision, raw }: { decision: TradeDecision; raw: st
   const [showRaw, setShowRaw] = useState(false);
   return (
     <Card className="w-full min-w-0 max-w-full overflow-hidden shadow-none">
-      <CardHeader className="gap-3 p-4">
+      <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <CardTitle className="text-xs font-medium text-muted-foreground">交易决策</CardTitle>
           <CopyButton value={raw} label="复制原文" variant="ghost" className="h-6 px-1.5 text-[11px]" />
@@ -52,7 +52,7 @@ function TradeDecisionCard({ decision, raw }: { decision: TradeDecision; raw: st
           </div>
         </div>
       </CardHeader>
-      <CardContent className="space-y-3 p-4 pt-0 text-sm leading-relaxed">
+      <CardContent className="space-y-3 text-sm leading-relaxed">
         <CollapsibleContent>
           <div className="space-y-4 border-t pt-3">
             {decision.fields.map(([label, value]) => (

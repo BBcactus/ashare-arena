@@ -14,7 +14,7 @@ export function AdminForbiddenPage() {
   return (
     <div className="flex min-h-[60vh] items-center justify-center">
       <Card className="w-full max-w-md">
-        <CardHeader>
+        <CardHeader variant="description">
           <ShieldAlert className="mb-2 h-6 w-6 text-destructive" />
           <CardTitle>没有访问权限</CardTitle>
           <CardDescription>

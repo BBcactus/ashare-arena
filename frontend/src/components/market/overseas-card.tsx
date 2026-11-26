@@ -22,7 +22,7 @@ export function OverseasCard() {
 
   return (
     <Card className="py-0">
-      <CardContent className="flex flex-col gap-1 px-3 py-2 sm:flex-row sm:items-center sm:gap-3">
+      <CardContent className="flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-3">
         <span className="shrink-0 text-[11px] text-muted-foreground">外盘</span>
         <div className="grid flex-1 grid-cols-3 gap-x-4 gap-y-1 sm:grid-cols-5 xl:grid-cols-9">
           {rows.map((row) => (

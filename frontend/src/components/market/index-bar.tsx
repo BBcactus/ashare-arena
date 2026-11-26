@@ -29,7 +29,7 @@ function IndexCard({ item, hint }: { item: IndexSnapshotItem; hint?: string }) {
 
   return (
     <Card className="transition-colors hover:border-primary/50">
-      <CardContent className="p-4" title={close === null ? hint : undefined}>
+      <CardContent title={close === null ? hint : undefined}>
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span className="flex items-center gap-1.5">
             {item.name}
@@ -75,7 +75,7 @@ export function IndexBar() {
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 xl:grid-cols-6">
         {Array.from({ length: 6 }).map((_, i) => (
           <Card key={i}>
-            <CardContent className="space-y-2 p-4">
+            <CardContent className="space-y-2">
               <Skeleton className="h-3 w-16" />
               <Skeleton className="h-7 w-24" />
               <Skeleton className="h-3 w-20" />

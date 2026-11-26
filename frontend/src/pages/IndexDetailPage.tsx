@@ -49,7 +49,7 @@ export function IndexDetailPage() {
   if (!meta) {
     return (
       <Card>
-        <CardContent className="space-y-3 p-6 text-sm">
+        <CardContent className="space-y-3 text-sm">
           <p>未知指数：{key}</p>
           <Button variant="outline" size="sm" asChild>
             <Link to="/market">
@@ -89,7 +89,7 @@ export function IndexDetailPage() {
       </div>
 
       <Card>
-        <CardHeader className="space-y-1 pb-2 pt-4">
+        <CardHeader>
           <CardTitle className="flex flex-wrap items-baseline gap-3 text-base">
             <span>{meta.label}</span>
             <span className="text-xs font-normal text-muted-foreground">{meta.key.toUpperCase()}</span>

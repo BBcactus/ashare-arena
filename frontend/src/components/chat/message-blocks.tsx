@@ -146,7 +146,7 @@ export function ToolCallCard({ card }: { card: TurnToolCard }) {
 
   return (
     <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="tool">
-      <CardContent className="space-y-1 px-2.5 py-1.5 text-xs">
+      <CardContent className="space-y-1 text-xs">
         <Button
           type="button"
           variant="ghost"
@@ -233,7 +233,7 @@ export function ToolCallGroup({ tools }: { tools: TurnToolCard[] }) {
 
   return (
     <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="tool-group">
-      <CardContent className="space-y-1 px-2.5 py-1.5 text-xs">
+      <CardContent className="space-y-1 text-xs">
         <Button
           type="button"
           variant="ghost"
@@ -408,7 +408,7 @@ export function TradeBlock({ block }: { block: TradeBlockData }) {
 
   return (
     <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="trade">
-      <CardContent className="space-y-1.5 px-2.5 py-2 text-xs">
+      <CardContent className="space-y-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className={cn("font-semibold", sideClass)}>{sideLabel}</span>
           <span className="font-medium">{block.code}</span>
@@ -452,7 +452,7 @@ export function TradeBlock({ block }: { block: TradeBlockData }) {
 export function QuoteBlock({ block }: { block: QuoteBlockData }) {
   return (
     <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="quote">
-      <CardContent className="space-y-1.5 px-2.5 py-2 text-xs">
+      <CardContent className="space-y-1.5 text-xs">
         <div className="flex flex-wrap items-baseline gap-1.5">
           <span className="font-medium">{block.code}</span>
           {block.name ? (

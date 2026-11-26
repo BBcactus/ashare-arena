@@ -8,7 +8,7 @@ import { KlineChart } from "@/components/charts/KlineChart";
 import { MinuteChart } from "@/components/charts/MinuteChart";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -117,7 +117,7 @@ function HeaderCard({
   const amp = amplitude(quote);
   return (
     <Card>
-      <CardContent className="pt-6">
+      <CardContent>
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -220,7 +220,7 @@ function HeaderCard({
 function LimitUpCard({ stock }: { stock: ZtStock & { trade_date?: string } }) {
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="flex items-center justify-between text-base">
           <span>涨停</span>
           <Badge>{stock.zt_stat ?? `${stock.board_count}连板`}</Badge>
@@ -289,7 +289,7 @@ function SeatList({
 function LhbCard({ lhb }: { lhb: LhbDetail & { trade_date?: string } }) {
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="flex items-center justify-between text-base">
           <span>龙虎榜</span>
           <Badge variant="secondary">{formatDate(lhb.trade_date)}</Badge>
@@ -316,7 +316,7 @@ function LhbCard({ lhb }: { lhb: LhbDetail & { trade_date?: string } }) {
 function ReasonCard({ row }: { row: ZtReasonRow & { trade_date?: string } }) {
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="flex items-center justify-between text-base">
           <span>涨停原因</span>
           <span className="flex gap-1">
@@ -352,7 +352,7 @@ function MoneyCard({
 }) {
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="text-base">资金 / 板块</CardTitle>
       </CardHeader>
       <CardContent className="space-y-2">
@@ -445,7 +445,7 @@ export function StockDetailContent({ code }: { code: string }) {
 
       <div className="grid gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
-          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2">
+          <CardHeaderRow>
             <CardTitle className="text-base">
               {isMinute ? "分时" : "K 线（前复权）"}
             </CardTitle>
@@ -507,7 +507,7 @@ export function StockDetailContent({ code }: { code: string }) {
                 ))}
               </div>
             </div>
-          </CardHeader>
+          </CardHeaderRow>
           <CardContent>
             {isMinute ? (
               minuteQuery.isPending ? (
@@ -541,12 +541,12 @@ export function StockDetailContent({ code }: { code: string }) {
         </Card>
 
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+          <CardHeaderRow>
             <CardTitle className="text-base">五档盘口</CardTitle>
             <span className="text-[10px] text-muted-foreground">
               5 秒自动刷新{depth?.ts ? ` · ${formatTime(depth.ts)}` : ""}
             </span>
-          </CardHeader>
+          </CardHeaderRow>
           <CardContent>
             {depthQuery.isPending ? (
               <Skeleton className="h-[260px] w-full" />

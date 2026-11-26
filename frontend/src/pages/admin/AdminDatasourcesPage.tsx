@@ -5,7 +5,7 @@ import { Pause, Pencil, Play, RefreshCw, Wifi, Zap } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -416,7 +416,7 @@ export function AdminDatasourcesPage() {
       </div>
 
       <Card>
-        <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">采集端点</CardTitle>
           <Badge
             variant="outline"
@@ -425,8 +425,8 @@ export function AdminDatasourcesPage() {
           >
             健康·基础版
           </Badge>
-        </CardHeader>
-        <CardContent className="p-0">
+        </CardHeaderRow>
+        <CardContent><div className="-mx-4 -mb-4">
           {endpoints.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-56 w-full" />
@@ -632,7 +632,7 @@ export function AdminDatasourcesPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       {toggleEnabled.isError ? (

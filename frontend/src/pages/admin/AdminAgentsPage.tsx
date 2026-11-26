@@ -9,7 +9,7 @@ import { Markdown } from "@/components/ui/markdown";
 import { AgentRecordSheet, RecordField, RecordSection, formatRecordTime, durationText } from "@/components/agents/agent-record-sheet";
 import { AdminAgentMemoryTab } from "@/pages/admin/AdminAgentMemoryTab";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Command,
   CommandEmpty,
@@ -810,7 +810,7 @@ function CostTab({ agentId }: { agentId: number }) {
         </div>
       </div>
       <Card>
-        <CardHeader className="pb-3"><CardTitle className="text-sm">今日实测明细</CardTitle></CardHeader>
+        <CardHeader><CardTitle className="text-sm">今日实测明细</CardTitle></CardHeader>
         <CardContent><TokenBreakdown usage={today} measuredRuns={today.measured_runs} /></CardContent>
       </Card>
       {today.unmeasured_runs ? (
@@ -1193,7 +1193,7 @@ export function AdminAgentDetailPage() {
       {detail.isLoading ? (
         <Skeleton className="h-64 w-full" />
       ) : detail.isError || !detail.data ? (
-        <Card><CardContent className="p-4 text-sm text-destructive">
+        <Card><CardContent className="text-sm text-destructive">
           {(detail.error as Error | null)?.message ?? "找不到这个 Agent。"}
         </CardContent></Card>
       ) : (
@@ -1286,7 +1286,7 @@ export function AdminAgentsPage() {
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between gap-3">
+      <CardHeaderRow>
         <CardTitle className="text-base">Agent 管理</CardTitle>
         <div className="flex items-center gap-2">
           <div className="relative">
@@ -1330,7 +1330,7 @@ export function AdminAgentsPage() {
             <RefreshCw className="size-4" />
           </Button>
         </div>
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent className="space-y-3">
         {statusError && !disabling ? (
           <p className="text-sm text-destructive">{statusError}</p>

@@ -265,7 +265,7 @@ function EventsTab({
       </div>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             事件
             {events.data ? (
@@ -275,7 +275,7 @@ function EventsTab({
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {events.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
@@ -378,7 +378,7 @@ function EventsTab({
               />
             </div>
           ) : null}
-        </CardContent>
+        </div></CardContent>
       </Card>
     </div>
   );
@@ -557,7 +557,7 @@ function DeadLettersTab() {
 
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="text-sm">
           死信
           {deadLetters.data ? (
@@ -567,7 +567,7 @@ function DeadLettersTab() {
           ) : null}
         </CardTitle>
       </CardHeader>
-      <CardContent className="p-0">
+      <CardContent><div className="-mx-4 -mb-4">
         {deadLetters.isLoading ? (
           <div className="p-4">
             <Skeleton className="h-40 w-full" />
@@ -660,7 +660,7 @@ function DeadLettersTab() {
             />
           </div>
         ) : null}
-      </CardContent>
+      </div></CardContent>
 
       <Dialog
         open={discarding !== null}
@@ -840,7 +840,7 @@ function SubscriptionsTab({
       </div>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             订阅
             {subscriptions.data ? (
@@ -855,7 +855,7 @@ function SubscriptionsTab({
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {subscriptions.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
@@ -944,7 +944,7 @@ function SubscriptionsTab({
               />
             </div>
           ) : null}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Sheet

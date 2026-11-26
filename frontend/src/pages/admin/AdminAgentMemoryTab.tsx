@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { AgentRecordSheet, JsonBlock, RecordField, RecordRow, RecordSection, formatRecordTime } from "@/components/agents/agent-record-sheet";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getAdminAgentMemory, type AdminAgentMemory } from "@/lib/admin-api";
@@ -34,17 +34,17 @@ export function AdminAgentMemoryTab({ agentId }: { agentId: number }) {
   return (
     <div className="space-y-4 text-sm">
       <Card>
-        <CardHeader className="flex-row items-center justify-between gap-2 pb-3">
+        <CardHeaderRow>
           <CardTitle className="text-sm">当前立场</CardTitle>
           <Button size="sm" variant="ghost" onClick={() => setSelected({ kind: "desk" })}>查看完整立场</Button>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent>
           <Markdown className="line-clamp-6">{data.desk.thesis || "还没有写下立场。"}</Markdown>
           <p className="mt-3 text-xs text-muted-foreground">更新于 {formatRecordTime(data.desk.updated_at)}</p>
         </CardContent>
       </Card>
       <Card>
-        <CardHeader className="pb-3"><CardTitle className="text-sm">待回答 <span className="text-muted-foreground">{data.agenda.length}</span></CardTitle></CardHeader>
+        <CardHeader><CardTitle className="text-sm">待回答 <span className="text-muted-foreground">{data.agenda.length}</span></CardTitle></CardHeader>
         <CardContent className="space-y-2">
           {data.agenda.length ? data.agenda.map((item) => (
             <RecordRow key={item.id} label={item.question} onOpen={() => setSelected({ kind: "agenda", item })}>
@@ -57,7 +57,7 @@ export function AdminAgentMemoryTab({ agentId }: { agentId: number }) {
         </CardContent>
       </Card>
       <Card>
-        <CardHeader className="pb-3"><CardTitle className="text-sm">最近判断 <span className="text-muted-foreground">{data.notes.length}</span></CardTitle></CardHeader>
+        <CardHeader><CardTitle className="text-sm">最近判断 <span className="text-muted-foreground">{data.notes.length}</span></CardTitle></CardHeader>
         <CardContent className="space-y-3">
           {data.notes.length ? data.notes.map((item) => (
             <RecordRow key={item.id} label={item.subject} onOpen={() => setSelected({ kind: "note", item })}>
@@ -74,7 +74,7 @@ export function AdminAgentMemoryTab({ agentId }: { agentId: number }) {
         </CardContent>
       </Card>
       <Card>
-        <CardHeader className="pb-3"><CardTitle className="text-sm">未结束的计划 <span className="text-muted-foreground">{data.plans.length}</span></CardTitle></CardHeader>
+        <CardHeader><CardTitle className="text-sm">未结束的计划 <span className="text-muted-foreground">{data.plans.length}</span></CardTitle></CardHeader>
         <CardContent className="space-y-3">
           {data.plans.length ? data.plans.map((item) => (
             <RecordRow key={item.plan_id} label={item.plan_id} onOpen={() => setSelected({ kind: "plan", item })}>

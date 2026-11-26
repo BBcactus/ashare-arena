@@ -200,7 +200,7 @@ export function PlaybooksPage() {
       </div>
 
       <Card>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {playbooks.isPending ? (
             <div className="space-y-2 p-4">
               <Skeleton className="h-8 w-full" />
@@ -317,7 +317,7 @@ export function PlaybooksPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <PlaybookCreateDialog

@@ -6,13 +6,7 @@ import { ArrowLeft, ChevronLeft, ChevronRight } from "lucide-react";
 import { FactorPanel, LimitUpBoard } from "@/components/market/limit-up-board";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -191,7 +185,7 @@ export function LimitUpPage() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+        <CardHeaderRow>
           <div className="min-w-0 space-y-2">
             <CardTitle className="flex items-center gap-2">
               涨停全景
@@ -252,7 +246,7 @@ export function LimitUpPage() {
               <ArrowLeft /> 返回行情
             </Link>
           </Button>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {POOL_TABS.map((tab) => (

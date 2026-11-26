@@ -64,7 +64,7 @@ export function RecordsPage() {
       </div>
 
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <CardTitle className="text-base">已结算比赛</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">

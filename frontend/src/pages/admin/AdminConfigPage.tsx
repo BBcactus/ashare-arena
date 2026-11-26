@@ -218,7 +218,7 @@ export function AdminConfigPage() {
       </div>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             可调参数
             {config.data ? (
@@ -228,7 +228,7 @@ export function AdminConfigPage() {
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {config.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
@@ -322,11 +322,11 @@ export function AdminConfigPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">写死配置（只读）</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">

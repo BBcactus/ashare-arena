@@ -44,7 +44,7 @@ export class ErrorBoundary extends Component<
 
     return (
       <Card>
-        <CardContent className="flex flex-col items-start gap-3 py-10">
+        <CardContent className="flex flex-col items-start gap-3">
           <div className="flex items-center gap-2 text-sm font-medium">
             <AlertTriangle className="size-4 text-destructive" />
             {this.props.title ?? "这个页面出错了"}

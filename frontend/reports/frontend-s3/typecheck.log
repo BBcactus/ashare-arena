@@ -1,0 +1,7 @@
+> npm run typecheck
+
+> ashare-arena-web@0.1.0 typecheck
+> tsc -b
+
+
+exit 0

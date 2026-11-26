@@ -171,10 +171,10 @@ export function AdminAccountsPage() {
       </div>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">账户</CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {accounts.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-24 w-full" />
@@ -318,7 +318,7 @@ export function AdminAccountsPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>

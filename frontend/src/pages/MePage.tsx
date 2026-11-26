@@ -81,7 +81,7 @@ function EntryCard({
   return (
     <Link to={to} className="group block">
       <Card className="h-full transition-colors hover:bg-accent/40">
-        <CardHeader className="pb-2">
+        <CardHeader>
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="rounded-md bg-muted p-1.5 text-muted-foreground">
@@ -97,7 +97,7 @@ function EntryCard({
             <ChevronRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
           </div>
         </CardHeader>
-        <CardContent className="grid grid-cols-3 gap-2 pt-0">
+        <CardContent className="grid grid-cols-3 gap-2">
           {stats.map((s) => (
             <div key={s.label}>
               <div className="text-[11px] text-muted-foreground">{s.label}</div>
@@ -114,7 +114,7 @@ function EntryCard({
 function CapitalPoolCard({ pool }: { pool?: CapitalPool }) {
   return (
     <Card className="h-full">
-      <CardHeader className="pb-2">
+      <CardHeader>
         <div className="flex items-center justify-between gap-2">
           <CardTitle className="flex items-center gap-2 text-sm font-medium">
             <Coins className="size-4" />
@@ -190,7 +190,7 @@ export function MePage() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <div className="flex items-center justify-between">
             <CardTitle className="text-base">资产总览</CardTitle>
             {data ? (

@@ -136,7 +136,7 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
 
       <div className="grid gap-3 xl:grid-cols-[minmax(0,400px)_minmax(0,1fr)] xl:items-start">
         <Card>
-          <CardContent className="p-3">
+          <CardContent>
             {calendar.isLoading ? (
               <Skeleton className="h-80 w-full" />
             ) : calendar.error ? (

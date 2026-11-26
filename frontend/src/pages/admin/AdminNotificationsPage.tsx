@@ -5,7 +5,7 @@ import { RefreshCw, Send } from "lucide-react";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -276,7 +276,7 @@ export function AdminNotificationsPage() {
 
       <div className="grid gap-3 md:grid-cols-3">
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">通知</CardTitle>
           </CardHeader>
           <CardContent className="flex items-end gap-6">
@@ -296,7 +296,7 @@ export function AdminNotificationsPage() {
         </Card>
 
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">按类型</CardTitle>
           </CardHeader>
           <CardContent className="space-y-1">
@@ -316,7 +316,7 @@ export function AdminNotificationsPage() {
         </Card>
 
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">按级别</CardTitle>
           </CardHeader>
           <CardContent className="space-y-1">
@@ -337,7 +337,7 @@ export function AdminNotificationsPage() {
       </div>
 
       <Card>
-        <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">
             通道
             {channels.data ? (
@@ -350,7 +350,7 @@ export function AdminNotificationsPage() {
           {notice ? (
             <span className="text-xs text-muted-foreground">{notice}</span>
           ) : null}
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="divide-y">
           {channels.isLoading ? (
             <TableSkeleton rows={4} />
@@ -368,7 +368,7 @@ export function AdminNotificationsPage() {
       </Card>
 
       <Card>
-        <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">
             通知
             {list.data ? (
@@ -402,8 +402,8 @@ export function AdminNotificationsPage() {
               发送测试通知
             </Button>
           </div>
-        </CardHeader>
-        <CardContent className="p-0">
+        </CardHeaderRow>
+        <CardContent><div className="-mx-4 -mb-4">
           {list.isLoading ? (
             <div className="p-4">
               <TableSkeleton rows={8} />
@@ -492,7 +492,7 @@ export function AdminNotificationsPage() {
             }}
             pageSizeOptions={[20, 50, 100]}
           />
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>

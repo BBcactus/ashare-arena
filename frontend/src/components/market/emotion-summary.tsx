@@ -49,7 +49,7 @@ export function EmotionSummary({ fact, gap }: { fact: EmotionFact | null; gap: s
   if (!fact) {
     return (
       <Card>
-        <CardContent className="p-4 text-sm text-muted-foreground">
+        <CardContent className="text-sm text-muted-foreground">
           情绪数据暂不可用：{gap ?? "上游未返回"}
         </CardContent>
       </Card>
@@ -65,7 +65,7 @@ export function EmotionSummary({ fact, gap }: { fact: EmotionFact | null; gap: s
   }));
   return (
     <Card>
-      <CardContent className="p-3 sm:p-4">
+      <CardContent>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-center gap-3">
             <span

@@ -165,7 +165,7 @@ export function AgentDetailPage() {
   if (!agent) {
     return (
       <Card>
-        <CardContent className="p-4 text-sm text-muted-foreground">
+        <CardContent className="text-sm text-muted-foreground">
           {agentQuery.error
             ? (agentQuery.error as Error).message
             : "找不到这个 agent（可能已经删了）。"}

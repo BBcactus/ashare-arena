@@ -92,7 +92,7 @@ export function AgentSettingsSheet({
           />
 
           <Card>
-            <CardHeader className="pb-2">
+            <CardHeader>
               <CardTitle className="flex items-center gap-1.5 text-sm">
                 <ShieldCheck className="size-4 text-muted-foreground" />
                 边界
@@ -165,7 +165,7 @@ export function AgentSettingsSheet({
           </Button>
 
           <Card>
-            <CardHeader className="pb-2">
+            <CardHeader>
               <CardTitle className="flex items-center gap-1.5 text-sm">
                 <ShieldAlert className="size-4 text-muted-foreground" />
                 危险操作
@@ -202,7 +202,7 @@ function AgentStatusCard({
 
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="text-sm">启停用</CardTitle>
       </CardHeader>
       <CardContent className="space-y-2">
