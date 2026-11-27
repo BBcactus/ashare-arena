@@ -415,6 +415,57 @@ async def test_quote_get_normal_stock_has_no_gap(calls: _Recorder) -> None:
     assert result["fact"]["name"] == "浦发银行"
 
 
+@pytest.mark.parametrize("code", ["sh000001", "SH.000001", "000001.SH", "sh.000001"])
+async def test_quote_get_market_qualified_index_code_never_returns_stock(
+    calls: _Recorder, code: str
+) -> None:
+    """item 263 回归：写成 sh000001 / 000001.SH 时，marketdata 的 normalize_code 会把市场
+    前缀剥成 000001 → 静默查出深市平安银行。带指数的市场就按指数处理，不查个股。"""
+    result = await mcp_server.quote_get(code=code)
+    assert calls.calls == []
+    assert result["fact"] is None
+    assert "index.code:000001.SH" in result["gap"]
+    assert "上证指数" in result["gap"]
+    assert "index_snapshot_get" in result["gap"]
+    assert "key=sh" in result["gap"]
+    assert set(result) == {"fact", "gap", "evidence", "as_of"}
+
+
+@pytest.mark.parametrize("code", ["399001.SZ", "sz399001"])
+async def test_quote_get_market_qualified_pure_index_code_returns_gap(
+    calls: _Recorder, code: str
+) -> None:
+    """纯指数代码带不带市场都不查个股：指数没有同码可撞，问了就指路。"""
+    result = await mcp_server.quote_get(code=code)
+    assert calls.calls == []
+    assert result["fact"] is None
+    assert "深证成指" in result["gap"]
+
+
+async def test_quote_get_market_qualified_stock_still_quotes(calls: _Recorder) -> None:
+    """写了市场就是消歧完成：sh600000 查浦发、sz000001 查平安银行且不再挂歧义提示。"""
+    calls.response = {
+        "fact": {"items": [{"code": "600000", "name": "浦发银行"}], "as_of": None},
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": None,
+    }
+    assert (await mcp_server.quote_get(code="sh600000"))["fact"]["name"] == "浦发银行"
+    assert calls.calls[-1]["params"] == {"codes": "600000"}
+
+    calls.response = {
+        "fact": {"items": [{"code": "000001", "name": "平安银行"}], "as_of": None},
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": None,
+    }
+    result = await mcp_server.quote_get(code="sz000001")
+    assert result["fact"]["name"] == "平安银行"
+    assert result["gap"] is None
+    assert calls.calls[-1]["params"] == {"codes": "000001"}
+
+
+
 # ------------------------------------------------------------ 议程的读法
 
 

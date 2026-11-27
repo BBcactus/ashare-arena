@@ -1163,7 +1163,63 @@ def test_stream_parser_claude_emits_thinking_and_quote_block() -> None:
     assert parser.feed(json.dumps(result)) == []
 
 
+def test_stream_parser_claude_skips_quote_block_when_code_ambiguous() -> None:
+    """item 263 回归：信封 gap 说「撞码」时不出行情卡。
+
+    agent 拿 000001 当上证指数查，会拿到平安银行的个股 fact + code.ambiguous 提示；
+    卡片只有一个名字，挂出去就是把「平安银行」摆到问指数的人眼前。
+    """
+    import json
+
+    from app.agent.listener.runner import PARSER_CLAUDE, StreamParser
+
+    parser = StreamParser(PARSER_CLAUDE)
+    parser.feed(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu-a",
+                            "name": "mcp__ashare-arena__quote_get",
+                            "input": {"code": "000001"},
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    envelope = json.dumps(
+        {
+            "fact": {"code": "000001", "name": "平安银行", "price": "12.26"},
+            "gap": "code.ambiguous:000001 深市同码是「平安银行」，上证指数是 000001.SH；",
+            "evidence": "东财批量行情",
+            "as_of": None,
+        }
+    )
+    events = parser.feed(
+        json.dumps(
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu-a",
+                            "content": [{"type": "text", "text": envelope}],
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    assert events == []
+
+
 def test_stream_parser_claude_maps_order_result_to_trade_block() -> None:
+
     import json
 
     from app.agent.listener.runner import PARSER_CLAUDE, StreamParser

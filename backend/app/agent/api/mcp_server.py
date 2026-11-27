@@ -603,6 +603,63 @@ _INDEX_CODE_HINT = (
     "指数点位/开高低用 index_snapshot_get（指数开高低就在返回体里），不要拿个股行情凑指数 OHLC"
 )
 
+#: 指数代码 → `index_snapshot_get` 的 key，gap 里直接告诉 agent 该查哪个指数。
+_INDEX_SNAPSHOT_KEYS: dict[str, str] = {
+    "000001.SH": "sh",
+    "399001.SZ": "sz",
+    "399006.SZ": "cyb",
+    "000688.SH": "kc50",
+    "899050.BJ": "bj50",
+    "000300.SH": "hs300",
+}
+
+_MARKETS: tuple[str, ...] = ("SH", "SZ", "BJ")
+
+
+def _split_market_code(raw: str) -> tuple[str, str | None]:
+    """拆出 (6 位代码, 市场)；`sh000001` / `000001.SH` / `SH.000001` 都认。
+
+    带市场的写法比裸代码更明确，但上游 `normalize_code` 会**剥掉**市场前缀再按 6 位
+    查个股：`sh000001` 因此悄悄变成深市平安银行。所以同码消歧必须先看市场，再决定
+    这是不是「要指数」（item 263 回归）。非法写法原样返回，交给上游报错。
+    """
+    text = raw.strip().upper()
+    market: str | None = None
+    for prefix in _MARKETS:
+        if text.startswith(prefix):
+            market = prefix
+            text = text[len(prefix) :].lstrip(".")
+            break
+    if "." in text:
+        head, _, tail = text.partition(".")
+        if tail not in _MARKETS:
+            return raw.strip(), market
+        market = tail
+        text = head
+    if not text.isdigit() or len(text) > 6:
+        return raw.strip(), market
+    return text.zfill(6), market
+
+
+def _index_code_gap(stock_name: str | None, index_name: str, index_code: str) -> dict[str, Any]:
+    """指数代码打到 quote_get：成功信封 fact=null + gap 指路，绝不回同码个股。"""
+    key = _INDEX_SNAPSHOT_KEYS.get(index_code)
+    where = f"（key={key}）" if key else ""
+    if stock_name is None:
+        cause = f"index.code:{index_code} 是「{index_name}」的指数代码，不是个股"
+    else:
+        cause = (
+            f"index.code:{index_code} 是「{index_name}」；{stock_name} 是深市同码个股，"
+            "不是同一个标的"
+        )
+    return {
+        "fact": None,
+        "gap": f"{cause}；指数点位/开高低用 index_snapshot_get{where}，"
+        "quote_get 只查个股（未请求个股行情）",
+        "evidence": "同码消歧（未请求个股行情）",
+        "as_of": None,
+    }
+
 
 @server.tool(
     description="个股实时快照：现价/涨跌幅/成交额/换手/五档/涨跌停价。下单前确认价格与涨跌停；"
@@ -610,35 +667,43 @@ _INDEX_CODE_HINT = (
     "**这是个股行情，不是指数**，6 位数字在指数/个股间会撞码：000001 深市是平安银行、"
     "上证指数是 000001.SH；000688 深市是国城矿业、科创50 是 000688.SH；"
     "399001=深证成指、399006=创业板指、000300=沪深300、899050=北证50 是纯指数代码。"
+    "带市场前缀/后缀的写法（sh000001、000001.SH）同样按指数处理，只回 gap 指路。"
     f"{_INDEX_CODE_HINT}。"
     "返回 price/name/limit_up/limit_down/bids/asks；quote.missing 表示源里没有该代码，"
     "不要当成停牌。"
 )
 async def quote_get(
-    code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
+    code: Annotated[
+        str,
+        Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get"),
+    ],
 ) -> dict[str, Any]:
-    key = code.strip()
+    key, market = _split_market_code(code)
     index_hint = _INDEX_CODE_DISAMBIGUATION.get(key)
-    if index_hint is not None and index_hint[0] is None:
-        # 纯指数代码：上游只按个股查，查不到会静默变 quote.missing；直接给 gap 指路，
-        # 仍是成功信封（fact=null + gap），不抛错（item 238）。
-        _, index_name, index_code = index_hint
-        return {
-            "fact": None,
-            "gap": f"index.code:{key} 是「{index_name}」({index_code}) 的指数代码，不是个股；"
-            f"{_INDEX_CODE_HINT}",
-            "evidence": "同码消歧（未请求个股行情）",
-            "as_of": None,
-        }
+    if index_hint is not None:
+        stock_name, index_name, index_code = index_hint
+        index_market = index_code.rsplit(".", 1)[-1]
+        if stock_name is None:
+            # 纯指数代码：上游只按个股查，查不到会静默变 quote.missing；任何写法都直接
+            # 给 gap 指路（item 238）。
+            return _index_code_gap(None, index_name, index_code)
+        if market is not None and market == index_market:
+            # sh000001 / 000001.SH：市场写的就是指数所在市场，要的是指数。若照旧查个股，
+            # normalize_code 会把前缀剥成 000001 → 深市平安银行（item 263 回归）。
+            return _index_code_gap(stock_name, index_name, index_code)
     ambiguity = None
     if index_hint is not None:
         stock_name, index_name, index_code = index_hint
-        ambiguity = (
-            f"code.ambiguous:{key} 深市同码是「{stock_name}」，{index_name}是 {index_code}；"
-            f"本次返回的是个股行情，{_INDEX_CODE_HINT}"
-        )
+        if market is None:
+            ambiguity = (
+                f"code.ambiguous:{key} 深市同码是「{stock_name}」，{index_name}是 {index_code}；"
+                f"本次返回的是个股行情，{_INDEX_CODE_HINT}"
+            )
+        # market 已指定深市（sz000001）：无歧义，正常查个股，不加提示。
+    # 有效代码走归一后的 key；非法写法原样上抛交给上游报错，与旧行为一致。
+    query_code = key if key.isdigit() else code.strip()
     try:
-        data = await _request("GET", "/api/v1/market/quotes", params={"codes": key})
+        data = await _request("GET", "/api/v1/market/quotes", params={"codes": query_code})
         items = (data.get("fact") or {}).get("items") or []
         if not items:
             return {
@@ -647,7 +712,7 @@ async def quote_get(
                     part
                     for part in (
                         ambiguity,
-                        f"quote.missing:{code}｜下一步：核对代码，或稍后重试；不要当成停牌",
+                        f"quote.missing:{query_code}｜下一步：核对代码，或稍后重试；不要当成停牌",
                     )
                     if part
                 ),
