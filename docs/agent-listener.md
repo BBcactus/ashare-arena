@@ -318,7 +318,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 |---|---|
 | `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{agent-<id>}.lock`，与启动目录、apikey 都无关**（跟着 `--workdir` 走会挡不住换目录双跑；跟着 apikey 指纹走会挡不住重装换 key 双跑，见 §13.6 坑 4）。`agent_id` 未知时先解析身份再抢锁 |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
-| `prompt.py` | 分段 prompt（你是谁 / 什么情况 / 有什么工具 / owner 持久指令 / 收尾规则）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」 |
+| `prompt.py` | 分段 prompt（你是谁 / 什么情况 / 有什么工具 / owner 持久指令 / 收尾规则）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染打法约束） |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
 | `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id 3 --api-key-file ~/.arena-runs/agent-3/api-key --workdir ~/.arena-runs/agent-3` |
 

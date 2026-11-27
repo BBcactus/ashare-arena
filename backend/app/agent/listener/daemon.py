@@ -900,6 +900,13 @@ class Listener:
             # S3：出网总闸（配置中心 agent.allow_web，默认关）。老服务端不回这个键 →
             # 按关闭处理：升级 listener 不会把出网打开。
             allow_web=me.get("allow_web", False) is True,
+            # 角色长文本描述（brief/style/horizon/打法约束）：老服务端不回这些键 →
+            # 空值，prompt 只少「角色设定」块；升级 listener 不会因此崩。
+            brief=me.get("brief") or {},
+            style=str(me.get("style") or ""),
+            horizon=str(me.get("horizon") or ""),
+            allowed_playbooks=[str(x) for x in (me.get("allowed_playbooks") or [])],
+            forbidden=[str(x) for x in (me.get("forbidden") or [])],
         ), event_delta
 
     async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:

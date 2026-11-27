@@ -283,6 +283,13 @@ class RoleCatalogPort(Protocol):
         `None` = 不限制；`[]` = **什么都不允许**。两者不是一回事，调用方不要用
         `or []` 把 `None` 折成空列表。
         """
+
+    async def role_profile(self, name: str) -> dict[str, Any] | None:
+        """角色的长文本描述：`brief/style/horizon/forbidden/allowed_playbooks`。
+
+        供 listener 拼 prompt 的「你是谁」段（软指导身份），**不参与权限判定**。
+        角色行不存在返回 `None`；缺字段原样缺着，默认值由调用方决定（同 `role_gate`）。
+        """
         ...
 
     async def visible_playbooks(

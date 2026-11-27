@@ -27,6 +27,12 @@ _ROLES = table(
     column("mandate", JSONB),
     column("allowed_playbooks", JSONB),
     column("preset_subscriptions", JSONB),
+    # 角色长文本描述（`role_profile`）：listener 拼「你是谁」段用。列由 strategy 域维护，
+    # 这里只做只读投影（同 `mandate` 的口径）。
+    column("brief", JSONB),
+    column("style"),
+    column("horizon"),
+    column("forbidden", JSONB),
     # item 111 / S2：角色闸门字段（列存在性由迁移保证；adapter 不 import strategy ORM）
     column("kind"),
     column("trading_enabled"),
@@ -102,6 +108,45 @@ class SqlRoleCatalog:
                 else {}
             ),
         )
+
+    async def role_profile(self, name: str) -> dict[str, Any] | None:
+        """角色的长文本描述（人设/买卖逻辑/风格/持有周期/打法约束），只读。
+
+        listener 把它拼进 prompt 的「你是谁」段——这些是**软指导**身份，与
+        `role_gate` 的硬闸门分开：不改权限判定，只决定 agent 怎么想。
+
+        口径同 `role_gate`：脏数据/缺列**原样缺着**，不替角色编默认值；角色行不存在
+        返回 `None`（调用方按「没有描述」处理）。`allowed_playbooks` 空数组 = 不限，
+        与 `allowed_playbooks()` 同口径，`forbidden` 属于该限制的一部分。
+        """
+        row = (
+            await self.session.execute(
+                select(
+                    _ROLES.c.brief,
+                    _ROLES.c.style,
+                    _ROLES.c.horizon,
+                    _ROLES.c.forbidden,
+                    _ROLES.c.allowed_playbooks,
+                ).where(_ROLES.c.name == name)
+            )
+        ).mappings().first()
+        if row is None:
+            return None
+        return {
+            "brief": dict(row["brief"]) if isinstance(row["brief"], dict) else {},
+            "style": str(row["style"] or ""),
+            "horizon": str(row["horizon"] or ""),
+            "forbidden": (
+                [str(x) for x in row["forbidden"]]
+                if isinstance(row["forbidden"], list)
+                else []
+            ),
+            "allowed_playbooks": (
+                [str(x) for x in row["allowed_playbooks"]]
+                if isinstance(row["allowed_playbooks"], list)
+                else []
+            ),
+        }
 
     async def run_profile_of_agent(self, agent_id: int) -> dict[str, Any] | None:
         """agent → 所属角色的 `{kind, run_profile}` 原始档案（item 111 / S3）。
