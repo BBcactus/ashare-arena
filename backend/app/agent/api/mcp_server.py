@@ -1723,7 +1723,7 @@ async def room_noop(
 
 
 @server.tool(
-    description="收尾（每轮必须调）：outcome(acted 做了事|noop 没动|blocked 被拒)，"
+    description="收尾（每轮必须调）：outcome(acted 做了事|noop 没动（静默）|blocked 被拒)，"
     "session_id 可省略（缺省=当前唤起的会话，从 x-arena-session 头取；本机 stdio 没绑会话时再显式传），"
     "summary 写下轮需要的上下文，next_at 可排下一次。"
     "不调则按超时分档回收（agent 会话档默认 6 小时，到时记 timeout 并重排）。"
