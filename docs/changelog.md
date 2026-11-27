@@ -11,6 +11,12 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：listener 运行包 bump 0.7.2（item 273 收尾，2026-11-28）
+
+- 背景：item 273 的 S1（11 段 system）/S2a/S2b（配置/资金事件）/S3（增量块）/S4（silent）全部合入 `develop`，但 listener 跑的是**冻结安装包 0.7.1**（`~/.arena/listener/agent-3/pkg/0.7.1`），不含这些改动——owner 实测新会话还是旧 prompt 结构。bump `__version__` 到 0.7.2 让 `/api/v1/listener/package` 用当前仓库代码重打包，安装脚本据此重装。
+- **改动**：仅 `backend/app/agent/listener/__init__.py` 的 `__version__ = "0.7.2"`。bundle.py 是 import 闭包打包（item 233），prompt/daemon/session_reuse 的改动自动进包。
+- **验证**：`GET /api/v1/listener/version` 返回 0.7.2；重装后 `GET /api/v1/listener/status` 的 `missing_capabilities=[]`、`online=true`。
+
 ### ✅ 已落地：user_prompt 增量块（event_delta + market_stream + owner_notes 哈希门控）（item 273 S3，2026-11-28）
 
 - 背景：S1 冻结了 system 段、S4 给了「行情流可静默」，但 `user_prompt` 的动态段仍是「每轮全量重念」——`situation` 里塞着唤醒来源/触发事件/行情快照/事件计数/记忆索引/当次授权，其中只有「来源/时间/授权」每轮真变。本片把**增量**真正拆出来：`event_delta`（事件增量计数）、`market_stream`（行情流增量）、`owner_notes`（哈希门控），兑现「前缀缓存 + 增量」设计。**只动 `backend/app/agent/listener/{prompt,daemon}.py` + `acp/session_reuse.py`，无迁移 / 无新端点 / 无新事件枚举 / 不动 system 11 段。**
