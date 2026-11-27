@@ -1,4 +1,12 @@
-import type { AgentOutputDetail, OutputKind, OutputVisibility, OutputWriteBody } from "./agent-types.ts";
+import type { AgentOutput, AgentOutputDetail, OutputKind, OutputVisibility, OutputWriteBody } from "./agent-types.ts";
+
+/** Keep source and stored body paths distinct; inline outputs have no stored body path. */
+export function sourceFields(output: Pick<AgentOutput, "source_path" | "content_path">) {
+  return ([
+    { key: "source_path", label: "来源路径", path: output.source_path },
+    { key: "content_path", label: "正文落盘", path: output.content_path },
+  ] as const).filter((field): field is typeof field & { path: string } => Boolean(field.path));
+}
 
 export const OUTPUT_KINDS: readonly OutputKind[] = ["diary", "plan_review", "daily_review", "research", "note"];
 export const OUTPUT_VISIBILITIES: readonly OutputVisibility[] = ["private", "owner", "room"];

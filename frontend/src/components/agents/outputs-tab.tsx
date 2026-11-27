@@ -12,7 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Markdown } from "@/components/ui/markdown";
 import { Textarea } from "@/components/ui/textarea";
 import { useAgentOutput, useAgentOutputs, useCreateAgentOutput, useDeleteAgentOutput, useSetAgentOutputVisibility } from "@/lib/agent-outputs";
-import { OUTPUT_KINDS, OUTPUT_VISIBILITIES, outputErrorMessage, outputSharingError, outputSlugError, requiresOutputShareConfirmation } from "@/lib/agent-output-utils";
+import { OUTPUT_KINDS, OUTPUT_VISIBILITIES, outputErrorMessage, outputSharingError, outputSlugError, requiresOutputShareConfirmation, sourceFields } from "@/lib/agent-output-utils";
 import type { AgentOutput, AgentOutputDetail, OutputKind, OutputVisibility } from "@/lib/agent-types";
 import { OUTPUT_KIND_LABEL, OUTPUT_VISIBILITY_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
@@ -43,6 +43,24 @@ function OutputMeta({ output }: { output: AgentOutput }) {
       <Badge variant="outline" title={output.visibility}>{labelOf(OUTPUT_VISIBILITY_LABEL, output.visibility)}</Badge>
       {output.visibility === "room" && output.room_id != null ? <span>房间 #{output.room_id}</span> : null}
       <time dateTime={output.as_of}>{formatBeijingTime(output.as_of, { date: true })}</time>
+    </div>
+  );
+}
+
+function OutputSource({ output }: { output: AgentOutput }) {
+  const fields = sourceFields(output);
+  if (!fields.length) return null;
+  return (
+    <div className="min-w-0 space-y-1 text-xs text-muted-foreground">
+      <p className="font-medium">来源</p>
+      <dl className="space-y-1">
+        {fields.map((field) => (
+          <div key={field.key} className="flex min-w-0 items-baseline gap-2">
+            <dt className="shrink-0">{field.label}</dt>
+            <dd className="min-w-0"><code className="block truncate font-mono" title={field.path}>{field.path}</code></dd>
+          </div>
+        ))}
+      </dl>
     </div>
   );
 }
@@ -159,6 +177,7 @@ function OutputDetail({ agentId, slug, onBack }: { agentId: number; slug: string
             <div className="space-y-3">
               <div className="flex items-start justify-between gap-3"><CardTitle className="min-w-0 break-words text-base">{output.title}</CardTitle><Button variant="destructive" size="sm" onClick={() => setConfirmDelete(true)}><Trash2 />删除</Button></div>
               <OutputMeta output={output} />
+              <OutputSource output={output} />
             </div>
           </CardHeader>
           <CardContent className="min-w-0 space-y-6">
@@ -206,10 +225,13 @@ export function AgentOutputs({ agentId }: { agentId: number }) {
               <EmptyState message={kind !== "all" || q ? "没有符合条件的产出" : "还没有产出"} action={<Button variant="outline" size="sm" onClick={() => setCreating(true)}>新建产出</Button>} />
             ) : (
               <div className="divide-y">{query.data.fact.items.map((item) => (
-                <div key={item.id} className="space-y-2 py-4 first:pt-0">
-                  <Button variant="link" className="h-auto max-w-full justify-start whitespace-normal p-0 text-left" onClick={() => setSlug(item.slug)}>{item.title}</Button>
-                  <OutputMeta output={item} />
-                  {item.excerpt ? <p className="line-clamp-2 break-words text-sm text-muted-foreground">{item.excerpt}</p> : null}
+                <div key={item.id} className="grid min-w-0 gap-3 py-4 first:pt-0 sm:grid-cols-2">
+                  <div className="min-w-0 space-y-2">
+                    <Button variant="link" className="h-auto max-w-full justify-start whitespace-normal p-0 text-left" onClick={() => setSlug(item.slug)}>{item.title}</Button>
+                    <OutputMeta output={item} />
+                    {item.excerpt ? <p className="line-clamp-2 break-words text-sm text-muted-foreground">{item.excerpt}</p> : null}
+                  </div>
+                  <OutputSource output={item} />
                 </div>
               ))}</div>
             )}
