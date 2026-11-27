@@ -461,6 +461,12 @@ export interface SubscriptionEventType {
   description: string;
   severity: number;
   group: string;
+  /** 事件产生方，来源于后端事件目录。 */
+  origin?: string;
+  /** 是否默认订阅。 */
+  default?: boolean;
+  /** 实际匹配本事件的订阅 pattern；null/缺失表示未订阅。 */
+  covered_by?: string[] | string | null;
 }
 
 /** `wake_policy.budget`：两个日上限、静默时段、合并窗口；其余键原样保留。 */
@@ -526,6 +532,11 @@ export function useAgentSubscription(agentId: number | null) {
     retry: false,
     staleTime: 15_000,
   });
+}
+
+/** 用户端详情页只读订阅视图；与编辑面板共享同一 GET 与缓存。 */
+export function useMyAgentSubscription(agentId: number | null) {
+  return useAgentSubscription(agentId);
 }
 
 /** 整条替换：后端 upsert 后把返回值写回缓存，页面不用再拉一次。 */

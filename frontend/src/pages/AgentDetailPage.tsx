@@ -16,6 +16,7 @@ import {
   EditAgentDialog,
 } from "@/components/agents/agent-dialogs";
 import { AgentToolsPanel } from "@/components/agents/agent-tools-panel";
+import { AgentSubscriptionReadonly } from "@/components/agents/agent-subscription-readonly";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -305,6 +306,10 @@ export function AgentDetailPage() {
             onViewChange={changeView}
             onFilterChange={changeFilter}
           />
+        </TabsContent>
+
+        <TabsContent value="subscription">
+          <AgentSubscriptionReadonly agentId={id} />
         </TabsContent>
 
         <TabsContent value="tools">
