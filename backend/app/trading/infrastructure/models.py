@@ -23,6 +23,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.shared.infra.columns import AMOUNT, ID, PRICE, TEXT, TZ
@@ -75,6 +76,33 @@ class CapitalAccount(Base):
     # 比赛账户归属：contest_id 非空 = 比赛专用账户（与个人账户硬隔离）
     contest_id: Mapped[int | None] = mapped_column(ID, nullable=True)
     owner_agent_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    # 账户级交易规则（item 275，`docs/design/account-level-config.md` §2.2）。
+    # 设计稿写明 numeric(6,4)（不是 shared 的 PCT=Numeric(5,4)）：留两位整数位，
+    # 栏杆"总仓 1.5 倍"之类的显式杠杆配置不用改类型。
+    max_position_pct: Mapped[Decimal] = mapped_column(
+        Numeric(6, 4), nullable=False, server_default=text("0.20")
+    )
+    max_gross_pct: Mapped[Decimal] = mapped_column(
+        Numeric(6, 4), nullable=False, server_default=text("1.00")
+    )
+    max_daily_loss_pct: Mapped[Decimal] = mapped_column(
+        Numeric(6, 4), nullable=False, server_default=text("0.03")
+    )
+    max_trades_per_day: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("5")
+    )
+    # 允许买入的板块：`{main}` 起步（fail-closed），`{main,gem,star,bse}` = 全板块
+    allowed_boards: Mapped[list[str]] = mapped_column(
+        ARRAY(TEXT), nullable=False, server_default=text("'{main}'::text[]")
+    )
+    # 允许使用的打法 slug；空数组 = 不限
+    allowed_playbooks: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    # 账户级禁买名单（板块/概念/个股），与 `Playbook.forbidden` 同口径
+    forbidden: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()

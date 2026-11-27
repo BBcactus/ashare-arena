@@ -21,6 +21,15 @@ code_anchor: []
 - **验证**：`pytest backend/tests/test_argument_guard.py backend/tests/test_mcp_tools_inventory.py backend/tests/test_mcp_order_contract.py backend/tests/test_role_gate.py -q` → **184 passed, 1 skipped**；`ruff check` 改动文件全过；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → OK。新增回归：7 条 per-tool 别名透传、difflib suggest、缺 `session_id` 用绑定会话 / 无上下文回 gap、`subject` 自动截取、`codes` 逗号批量、单只兼容、`code`+`codes` 冲突。
 - **未做**：工具合并、可见性分层、K 线+分时合并，均留给后续片（见设计稿 §3.1/§3.3）。
 
+### ✅ 已落地：账户级配置 S1（capital_account 加规则 7 列 + AccountRules 值对象，item 275，2026-11-27）
+
+- 背景：mandate 四档 / 板块权限 / 打法白名单原挂在 `role` 与 `agent` 上，同一赛制里所有 agent 被同一套上限框住；`docs/design/account-level-config.md` 定稿把它们下沉到**证券账户**。S1 只做「加列 + 回填 + 领域值对象 + 仓储映射」，**不改任何读路径与下单门禁**（S2 才切换），因此本片可独立合、随时回滚。
+- **迁移** `backend/alembic/versions/20261243_rules01_account_rules.py`（`down_revision = 20261242_water01`）：`capital_account` 加 7 列（`max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` 各 `numeric(6,4)`、`max_trades_per_day integer`、`allowed_boards text[]`、`allowed_playbooks jsonb`、`forbidden jsonb`），回填优先级 **比赛账户 `contest.params` > active 绑定 agent 的四档 > `Settings` 默认**，最后 `SET DEFAULT` + `SET NOT NULL`。`ADD COLUMN` 不带默认值（PG11+ 只改目录不重写表）；回填全部 `COALESCE(现值, 新值)`，重跑幂等。比赛参数的板块名只收 `main/gem/star/bse`（历史脏值不进 `text[]`，否则读路径归一化会抛错）。`downgrade()` 只删 7 列。
+- **领域** `backend/app/trading/domain/account_rules.py`：`AccountRules`（frozen dataclass，字段 `mandate: MandateLimits` / `allowed_boards: frozenset[Board]` / `allowed_playbooks: tuple[str,...]` / `forbidden: tuple[str,...]`，带 `board_values()` / `allows_board()` / `to_payload()`）；`normalize_allowed_boards(value)` 接受 `"all"` / 板块数组 / `None`（→`{main}`），裸板块名与未知板块抛 `InvalidArgument`，**不静默补全**。`Account` 新增 `rules` 字段（缺省工厂延迟 import，避开 `models → account_rules → mandate → models` 循环），`Account.to_payload()` 多输出 `rules`。
+- **仓储** `backend/app/trading/infrastructure/sql_repository.py`：`_account_rules(row)` 组装值对象（旧行全 NULL → 缺省规则兜底，板块 `{main}` fail-closed），`add_account` / `save_account` 拆列写回。
+- **验证**：`pytest backend/tests/ -q -k "account_rule or mandate or board"` → 182 passed, 5 skipped；`ruff check backend/app/trading/` 与新增测试/迁移文件全过；`python scripts/check_docs.py` 0 error 0 warning；迁移用 `alembic upgrade 20261242_water01:20261243_rules01 --sql` 离线生成核对 SQL。
+- **未做**：迁移**未在共享开发库执行**（共享库会被打到 develop 还没有的 revision），由主 checkout 收口时 `alembic upgrade head` + 往返验证；S2（下单门禁改读账户规则）/ S3（建户写规则）/ S4（prompt + golden）见设计稿 §9.1。
+
 ### ✅ 已落地：板块水位实时化（盘中 2 分钟全市场快照落库 + 水位实时聚合，item 270，2026-11-27）
 
 - 背景：`sector_water` 一直只读收盘 15:25 落库的 `sector_daily`，盘中 agent 看不到「截至当前」的水位；而 `sector-flow-live`（item 170）本来就在连续竞价每拍抓全市场 `ulist` 的 `amount`/`main_net`/`change_pct`，只是只放内存、不算水位。本片**不新增任何上游请求**：把已有的一拍逐只值落库，水位从这张表实时聚合。
