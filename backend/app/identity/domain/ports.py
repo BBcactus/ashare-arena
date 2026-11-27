@@ -277,6 +277,14 @@ class RoleCatalogPort(Protocol):
 
     async def playbook_exists(self, playbook_id: int) -> bool: ...
 
+    async def playbook_keys(self, playbook_ids: Sequence[int]) -> dict[int, str]:
+        """id → key（打法目录的主键与白名单键），不按可见性过滤。
+
+        只给「账户打法白名单」做绑定前校验用：主打法历史上只校验存在、不校验可见，
+        这里保持同一口径，免得新校验顺手把老数据卡死。不存在的 id 不出现在返回里。
+        """
+        ...
+
     async def allowed_playbooks(self, name: str) -> list[str] | None:
         """角色允许的打法 key 列表。
 
@@ -306,3 +314,30 @@ class RoleCatalogPort(Protocol):
         `strategy.playbook_not_visible`。
         """
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class AccountRulesSnapshot:
+    """agent 默认账户的交易规则（trading `capital_account` 的只读投影，item 275-S4）。
+
+    identity 侧只读、不解释规则语义：`mandate` 已转成 JSON 数字（与 `/agent/me`
+    的老契约一致），`allowed_boards/playbooks/forbidden` 是账户规则归一后的值。
+    `allowed_boards` 不会是空——账户未配时是 `("main",)`（fail-closed）。
+    """
+
+    account_id: int
+    mandate: dict[str, Any]
+    allowed_boards: tuple[str, ...]
+    allowed_playbooks: tuple[str, ...]
+    forbidden: tuple[str, ...]
+
+
+class AgentAccountRulesPort(Protocol):
+    """按 agent 取「默认账户」的账户规则（identity → trading 只读跨域通道）。
+
+    默认账户 = 绑定里 `is_default=true` 的那条；没有默认则按绑定创建时间取第一条
+    活跃绑定。**没有任何绑定返回 `None`**，调用方回退 `agent.mandate` /
+    role profile / settings 默认（设计 §7.1 的二级兜底）。
+    """
+
+    async def default_account_rules(self, agent_id: int) -> AccountRulesSnapshot | None: ...

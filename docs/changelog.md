@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：账户级配置 S4（prompt 渲染账户规则 + `/agent/me` 账户优先 + 绑定硬拒，item 275，2026-11-27）
+
+- 背景：S1 落值对象与七列、S2 让下单门禁读 `account.rules`、S3 让建户写规则，但**读面还停在 agent/role**——`/agent/me` 的 mandate 取 `agent.mandate`、打法/禁买取 role profile，prompt 的「允许打法」也来自角色，agent 看到的边界与风控实际执行的边界可能不一致；改主打法也没有白名单校验。本片把读路径切到默认账户，**无新迁移、不改 S2/S3 语义**。
+- **跨域端口**：identity 新增 `AgentAccountRulesPort.default_account_rules(agent_id)` 与 `AccountRulesSnapshot`（`backend/app/identity/domain/ports.py`）；adapter `backend/app/identity/infrastructure/account_rules.py::SqlAgentAccountRules` 用 `table()` 只读投影 `capital_account` + `agent_account_binding`，默认账户口径 `is_default DESC, created_at DESC, id DESC` limit 1，**无绑定返回 None**。选投影而不是复用 `SqlTradingRepository`：与 `SqlRoleCatalog` / events directory 同口径，避免 identity import trading ORM（backend/CLAUDE.md §1 单向依赖），adapter 只有只读 SELECT。
+- **`/agent/me`**：mandate 四档 / `allowed_playbooks` / `forbidden` 改读默认账户 `rules`；账户这两项为空才回退 role profile（item 261 的数据来源降为兜底）；新增 `allowed_boards`（账户规则 `board_values()`；无绑定/未配 → `["main"]`，fail-closed 不回退全放开）。字段名与形状不变（`mandate` 仍是四个 JSON 数字），只换取值来源。
+- **prompt 渲染**（`backend/app/agent/listener/prompt.py`）：`WakeContext` 新增 `allowed_boards`；`_role_description_lines` 在「允许打法」前输出「**允许板块**：主板 / 创业板 / 科创板 / 北交所」（`MARKET_LABELS` 中文名，空→主板），打法白名单空→「不限」，未知板块值原样保留。板块/打法行只落**半稳段 role**；`who` / `tools` / `closing` 静态前缀逐字节不变（板块数字不进 who，避免每次放开板块触发会话重建）。`daemon._context` 透传 `allowed_boards`（老服务端不回 → 空 → 主板）。
+- **绑定硬拒**：`UpdateAgentProfile` 新增可选 `account_rules` 端口；改主打法/附加打法时用 `catalog.playbook_keys` 取 key，不在默认账户 `allowed_playbooks`（空数组=不限）→ 403 `risk.mandate.playbook`（detail 带 `playbook` / `playbook_id` / `allowed_playbooks`）。无账户绑定 / 未注入端口时跳过（老数据不阻断）；role 侧 `allowed_playbooks` 仍只 warning，硬拦只在账户层。
+- **golden**：`backend/tests/prompt_golden.json` 用 `test_agent_prompt_audit.CASES` 重跑 `build_prompt` / `build_resume_prompt` 生成（非手改）；3 个 trading case 的 `full` 增「角色设定 / 允许板块 / 允许打法」块，`resume` 与两个非交易 case 逐字节不变。
+- **测试**：新增 `backend/tests/test_account_rules_read_path.py` 9 例（me 账户优先 / 无账户回退 agent+role / 账户空打法回退 role 但板块不回退 / 绑定越权拒绝 / 白名单内放行 / 无账户或空白名单跳过）；`backend/tests/test_prompt_layering.py` 扩 4 例（板块行只在半稳段、空板块→主板、空打法→不限、未知板块值保留）。
+- **验证**：`pytest tests/ -q` → `1 failed, 3459 passed, 138 skipped, 5 errors`（唯一的 failed 与 5 个 errors 全在 `test_token_budget_admin_db.py`，原因是 `password authentication failed for user "postgres"`，环境性；其余 0 失败）；`ruff check backend/app/` → All checks passed；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → OK。
+- **未做 / 风险**：`PulseEngine` 盘中日亏巡检仍按 agent mandate（账户维度巡检在后续切片）；`forbidden` 仍只是打法 key 黑名单（个股/ST/次新禁买池未实现）；板块收紧后已有仓位卖出放行、买入需管理端 `PATCH /admin/accounts/{id}/rules` 按账户放开（无批量接口）。
+
 ### ✅ 已落地：账户级配置 S3（建户写规则 + 管理端 PATCH rules，item 275，2026-11-27）
 
 - 背景：S1 把账户规则落成 `capital_account` 七列，S2 让下单门禁改读 `account.rules`，但**新建账户的规则没人写**——所有新户都落到数据库默认值，且存量账户被回填成 `{main}` 后没有批量放开入口。本片补「规则从哪来」的写路径和发布后放开入口，无新迁移。

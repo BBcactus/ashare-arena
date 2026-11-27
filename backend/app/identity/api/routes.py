@@ -37,6 +37,7 @@ from app.identity.application.skill_package import (
     build_skill_zip,
     render_skill_body,
 )
+from app.identity.infrastructure.account_rules import SqlAgentAccountRules
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
@@ -344,6 +345,11 @@ async def me(identity: AgentIdentityDep):
     `playbook` / `additional_playbooks`（item 132：带 key 与名字）。**只返回当前查看者
     可见的打法**（同一套 `is_visible_to_user`），看不到的不出现——agent 照 id 编不出
     名字，也拿不到别人的私有打法。
+
+    **mandate / 板块 / 打法 / 禁买读默认账户的规则**（item 275-S4，设计 §7.1）：
+    账户规则 > `agent.mandate` > `settings` 默认。没有账户绑定时 mandate 回退
+    `agent.mandate`；账户没配打法/禁买（空）再回退 role profile（item 261 的数据
+    来源只当兜底）。板块不回退「全放开」：账户未配时给 `["main"]`（fail-closed）。
     """
     agent = identity.agent
     viewer_user_id = identity.user_id or agent.owner_user_id
@@ -362,6 +368,8 @@ async def me(identity: AgentIdentityDep):
         # 角色长文本描述（人设/买卖逻辑/风格/持有周期/打法约束）：listener 拼 prompt
         # 「你是谁」段用。角色行不存在 → None，与 role_kind 一样按「没有描述」返回空值。
         profile = await role_catalog.role_profile(agent.role)
+        # 账户级规则（item 275-S4）：默认账户优先，无绑定返回 None 走三级兜底。
+        account = await SqlAgentAccountRules(session).default_account_rules(agent.id)
         # 真实在线判据：`status` 是身份状态（启用/暂停/停用），不是「执行端活着」——
         # listener 进程死了 status 仍是 active。online 取 bridge_channel 心跳（TTL 90s，
         # 与 `/my/agents` 同一份 presence.py），前端据此显示在线/离线。
@@ -372,6 +380,30 @@ async def me(identity: AgentIdentityDep):
         # 出网总闸（S3）：与本地工具闸正交，缺行=关闭。listener 每轮拉一次，改配置
         # 下一轮唤醒即生效。
         allow_web = await is_web_allowed(session)
+
+    # 取值优先级：账户规则 > agent.mandate > settings 默认；打法/禁买账户空时回退 role。
+    if account is not None:
+        mandate_payload = dict(account.mandate)
+    else:
+        mandate_payload = {
+            "max_position_pct": float(agent.mandate.max_position_pct),
+            "max_gross_pct": float(agent.mandate.max_gross_pct),
+            "max_daily_loss_pct": float(agent.mandate.max_daily_loss_pct),
+            "max_trades_per_day": agent.mandate.max_trades_per_day,
+        }
+    allowed_playbooks_payload = (
+        list(account.allowed_playbooks)
+        if account is not None and account.allowed_playbooks
+        else (profile or {}).get("allowed_playbooks") or []
+    )
+    forbidden_payload = (
+        list(account.forbidden)
+        if account is not None and account.forbidden
+        else (profile or {}).get("forbidden") or []
+    )
+    allowed_boards_payload = (
+        list(account.allowed_boards) if account is not None else ["main"]
+    )
 
     # 角色能力 + agent 级覆盖（item 274 片5）：覆盖非 NULL 时整份替换角色能力，
     # 让后台能只给一个 agent 开通 strategy.config，不影响同角色的其他 agent。
@@ -407,12 +439,7 @@ async def me(identity: AgentIdentityDep):
             ],
             "memory_namespace": agent.memory_namespace,
             "max_held_orders_per_day": agent.max_held_orders_per_day,
-            "mandate": {
-                "max_position_pct": float(agent.mandate.max_position_pct),
-                "max_gross_pct": float(agent.mandate.max_gross_pct),
-                "max_daily_loss_pct": float(agent.mandate.max_daily_loss_pct),
-                "max_trades_per_day": agent.mandate.max_trades_per_day,
-            },
+            "mandate": mandate_payload,
             # ---- 角色闸门（item 111 / S2，只加字段，不改老键语义）
             "role_kind": gate.kind if gate is not None else "trading",
             "trading_enabled": gate.trading_enabled if gate is not None else True,
@@ -451,8 +478,11 @@ async def me(identity: AgentIdentityDep):
             "brief": (profile or {}).get("brief") or {},
             "style": (profile or {}).get("style") or "",
             "horizon": (profile or {}).get("horizon") or "",
-            "forbidden": (profile or {}).get("forbidden") or [],
-            "allowed_playbooks": (profile or {}).get("allowed_playbooks") or [],
+            "forbidden": forbidden_payload,
+            "allowed_playbooks": allowed_playbooks_payload,
+            # 默认账户允许买入的板块（Board 枚举值）：listener 渲染「允许板块」行。
+            # 账户未配 / 老服务端 → `["main"]`，与账户规则 fail-closed 缺省一致。
+            "allowed_boards": allowed_boards_payload,
             # ---- 执行端在线状态（与 `/my/agents` 同口径：bridge_channel 心跳，TTL 90s）
             "online": bool(presence["online"]),
             "last_seen_at": presence["last_seen_at"],

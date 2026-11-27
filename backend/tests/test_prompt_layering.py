@@ -246,3 +246,36 @@ def test_role_kind_default_profiles_are_wired(kind: str) -> None:
     assert prompt_profile["lite"] == lite
     assert lite["event_types"] == ["agent.proactive_glance"]
     assert lite["enabled"] is (kind != "review")
+
+
+# ---- 账户板块（item 275-S4）：板块行落在半稳段，必稳段仍无数字 -------------
+
+
+def test_allowed_boards_render_in_role_section_only() -> None:
+    """账户板块渲染成中文名，放在半稳 role 段；必稳段不出现板块字样。"""
+    ctx = _ctx(allowed_boards=["main", "gem", "star", "bse"])
+    split = split_prompt(ctx)
+
+    assert "- **允许板块**：主板 / 创业板 / 科创板 / 北交所" in split.full
+    assert "允许板块" in split.dynamic
+    assert "允许板块" not in split.static
+    assert "主板" not in split.static
+    assert _static(ctx) == _static(_ctx())
+
+
+def test_empty_allowed_boards_default_to_main() -> None:
+    """老服务端不回 / 账户未配 → 空列表 → 按主板渲染（fail-closed，不是全放开）。"""
+    full = split_prompt(_ctx(allowed_boards=[])).full
+    assert "- **允许板块**：主板\n" in full
+
+
+def test_empty_allowed_playbooks_render_unlimited() -> None:
+    """账户打法白名单空数组 = 不限，明确写出来，避免 agent 以为「没有可用的」。"""
+    full = split_prompt(_ctx(allowed_playbooks=[])).full
+    assert "- **允许打法**：不限" in full
+
+
+def test_unknown_board_token_is_kept_visible() -> None:
+    """不认识的板块码不吞掉（宁可显示原始值，也不悄悄少一个板块）。"""
+    full = split_prompt(_ctx(allowed_boards=["main", "unknown_board"])).full
+    assert "主板 / unknown_board" in full
