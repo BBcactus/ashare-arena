@@ -1078,6 +1078,9 @@ async def lhb_seats_get(
     "读法：rankPct≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。"
     "参数：kind=industry/concept（默认 industry）；limit 默认 8、上限 60。"
     "返回：fact.kind/boards[]（name/amount_share/rank_pct/change_pct/crowd 等，以库为准）。"
+    "先看 fact.source：local=盘中实时（data_source=sector_flow_tick，每 2 分钟一拍全市场快照聚合，"
+    "as_of 是那一拍时点，只能当「截至此刻」，收盘前还会变），sector_daily=收盘 15:25 定格（当天的定论）。"
+    "盘中 crowd_gap/falling[] 里带 gap 的板块是没算出来的原因（历史不足/动态板块/无成交额），不是 0。"
     "失败：gap 表示本地板块日表还没积累够数据（需要历史），不是接口错误。"
 )
 async def sector_water_get(
