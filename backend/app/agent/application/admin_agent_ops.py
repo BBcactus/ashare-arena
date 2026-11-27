@@ -26,6 +26,8 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Protocol
 
 from app.identity.domain.models import AgentStatus, ApiKey, ApiKeyStatus, Mandate
+from app.shared.events.domain.config_diff import config_changed_event
+from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.capabilities import CAP_ALL, CAPABILITIES
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc
@@ -227,10 +229,16 @@ class UpdateAgentStatus:
 
 
 class UpdateAgentMandate:
-    """局部改 mandate；只校验传了的 + 改完之后的交叉约束。"""
+    """局部改 mandate；只校验传了的 + 改完之后的交叉约束。
 
-    def __init__(self, repo: AdminAgentPort) -> None:
+    `events` 用于发布 `agent.config_changed`（item 273-S2a）：mandate 是 rebuild 字段，
+    改完 agent 的 system 里那份就成了旧快照，必须在下一次唤醒告诉它。测试里不关心事件时
+    可以不传。
+    """
+
+    def __init__(self, repo: AdminAgentPort, events: EventStorePort | None = None) -> None:
         self._repo = repo
+        self._events = events
 
     async def execute(
         self,
@@ -289,6 +297,7 @@ class UpdateAgentMandate:
             )
 
         saved = await self._repo.set_mandate(agent_id, after) if mandate_changed else after
+        await self._announce(agent_id, state, saved, autoexec_after)
         return MandateChange(
             agent_id=agent_id,
             before=state.mandate,
@@ -298,6 +307,29 @@ class UpdateAgentMandate:
             autoexec_after=autoexec_after,
             autoexec_changed=autoexec_changed,
         )
+
+    async def _announce(
+        self,
+        agent_id: int,
+        state: AgentAdminState,
+        after: Mandate,
+        autoexec_after: bool,
+    ) -> None:
+        """发 `agent.config_changed`（P2 定向，与写库同一事务）。"""
+        if self._events is None:
+            return
+        event = config_changed_event(
+            agent_id=agent_id,
+            before=_mandate_snapshot(state.mandate, autoexec_enabled=state.autoexec_enabled),
+            after=_mandate_snapshot(after, autoexec_enabled=autoexec_after),
+            by="admin",
+            at=now_utc(),
+            # 管理员改的是「agent 的配置」，不是 agent 自己做了什么：用 `agent:{id}`
+            # 会被 matching.is_reflow 当成自触发回灌，60 秒内不派唤醒。
+            origin="admin:agent-config",
+        )
+        if event is not None:
+            await self._events.append(event)
 
 
 class RevokeAgentApiKey:
@@ -348,8 +380,9 @@ class UpdateAgentCapabilities:
     `trading.write` 从某个 agent 拿掉），布尔开关会把模型锁死在「只加不减」。
     """
 
-    def __init__(self, repo: AdminAgentPort) -> None:
+    def __init__(self, repo: AdminAgentPort, events: EventStorePort | None = None) -> None:
         self._repo = repo
+        self._events = events
 
     async def execute(
         self, agent_id: int, capabilities_override: list[str] | None
@@ -368,9 +401,31 @@ class UpdateAgentCapabilities:
                 agent_id=agent_id, before=before, after=after, changed=False
             )
         stored = await self._repo.set_capabilities_override(agent_id, after)
+        if self._events is not None:
+            event = config_changed_event(
+                agent_id=agent_id,
+                before={"capabilities": before},
+                after={"capabilities": stored},
+                by="admin",
+                at=now_utc(),
+                origin="admin:agent-config",
+            )
+            if event is not None:
+                await self._events.append(event)
         return CapabilitiesChange(
             agent_id=agent_id, before=before, after=stored, changed=True
         )
+
+
+def _mandate_snapshot(mandate: Mandate, *, autoexec_enabled: bool) -> dict[str, object]:
+    """mandate + 自动执行开关 → `config_diff.CONFIG_FIELDS` 认的扁平快照。"""
+    return {
+        "mandate.max_position_pct": mandate.max_position_pct,
+        "mandate.max_gross_pct": mandate.max_gross_pct,
+        "mandate.max_daily_loss_pct": mandate.max_daily_loss_pct,
+        "mandate.max_trades_per_day": mandate.max_trades_per_day,
+        "autoexec_enabled": autoexec_enabled,
+    }
 
 
 def _capabilities(value: list[str] | None) -> list[str] | None:

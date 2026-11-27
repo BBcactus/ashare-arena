@@ -1040,8 +1040,21 @@ async def test_starting_contest_announces_once_per_participant() -> None:
         "forbidden",
         "allow_transfer",
     }
-    # 参赛即订阅：不补这一条，比赛通知不会进唤醒队列
-    assert set(repo.subscriptions) == {(1, "contest.announced"), (2, "contest.announced")}
+    # 参赛即订阅：不补这一条，比赛通知不会进唤醒队列；
+    # 外加参赛生命周期（item 273-S2b：报名/退赛/淘汰/结算/取消要能叫醒 agent）
+    lifecycle = {
+        "contest.joined",
+        "contest.entry_approved",
+        "contest.withdrawn",
+        "contest.eliminated",
+        "contest.finished",
+        "contest.cancelled",
+    }
+    assert set(repo.subscriptions) == {
+        (agent_id, event_type)
+        for agent_id in (1, 2)
+        for event_type in {"contest.announced", *lifecycle}
+    }
     # 状态事件照旧发出，不被通知挤掉
     assert any(event.type == "contest.status_changed" for event in repo.emitted)
 

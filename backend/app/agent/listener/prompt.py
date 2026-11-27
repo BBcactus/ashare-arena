@@ -39,6 +39,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.shared.events.domain.config_diff import CONFIG_FIELDS
 from app.shared.kernel.capabilities import CAP_ALL, can_trade
 from app.shared.kernel.trading_rules import MARKET_LABELS, Board
 
@@ -122,6 +123,17 @@ EVENT_PLAYBOOKS: dict[str, str] = {
         "你订阅的标的触发了异动：这是「去看一眼」的信号，不是「必须交易」的指令。\n"
         "- 先确认是哪个标的、哪条阈值触发，再看现在盘口是否仍然成立。\n"
         "- 成立就按计划处理；不成立就在 note 里记一笔「假信号」并写明原因。"
+    ),
+    "agent.config_changed": (
+        "配置变了：平台改了你的角色 / 打法 / 订阅 / 额度中的一项或几项。\n"
+        "- 以 `config_delta` 那条为最新值；system 里的是旧快照，不要拿旧数字推算仓位与额度。\n"
+        "- 权限 / 额度类变更平台已生效，按新配置继续；觉得这次变更不该发生时，"
+        "用 `note_add` 记一笔并提醒 owner，不要自行改回。"
+    ),
+    "trading.capital_changed": (
+        "钱变了：账户入金 / 转出 / 报名费 / 奖金 / 退款 / 归档。钱变了不代表要动仓。\n"
+        "- 先用 `account_query` / `position_query` 核对真实的总额与可用，再决定要不要动作。\n"
+        "- 写着「已归档」「已结束」的账户不要再下单；名次只是结算快照，不是实时排名。"
     ),
     "agent.proactive_glance": (
         "这是你主动排的看盘，没有外部事件驱动。\n"
@@ -1070,6 +1082,10 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
             "  这些消息要**一起回答**：先归并相关的问题，再给一份完整回复，不要逐条重复客套。"
         )
         return lines
+    if ctx.event_type in DELTA_BLOCK_EVENT_TYPES:
+        # 配置/资金事件已经渲染成结构化增量块（`config_delta` / `capital_delta`）：
+        # 再把原始 payload 按 dict repr 贴一遍，既是重复又是机器话（§5.5 / §5.8.4）。
+        return ["- 本次变更的细节见下方增量块（不要照抄字段名，读结论）。"]
     if ctx.event_payload:
         return [f"- 事件内容：`{ctx.event_payload}`"]
     return []
@@ -1378,6 +1394,196 @@ def _situation(
     return "## 现在什么情况\n\n" + "\n".join(lines)
 
 
+#: 配置变更增量块的标题（**只在续用轮出现**，见 `_config_delta_text`）。
+CONFIG_DELTA_TITLE = "## 配置变更（增量）"
+
+#: 资金/比赛增量块的标题（全量轮也出现：钱变了要立刻醒目）。
+CAPITAL_DELTA_TITLE = "## 资金与比赛变化（增量）"
+
+#: 配置变更事件类型（`shared/events/domain/config_diff.py`）。
+CONFIG_DELTA_EVENT_TYPE = "agent.config_changed"
+
+#: 归到资金块的比赛事件（§5.8.4）：名次与赛程变化不值得单独开段。
+CAPITAL_BLOCK_EVENT_TYPES: frozenset[str] = frozenset(
+    {"trading.capital_changed", "contest.leaderboard_update", "contest.status_changed"}
+)
+
+#: 已经渲染成结构化增量块的事件类型：这些事件不再把原始 payload 贴进「事件内容」。
+DELTA_BLOCK_EVENT_TYPES: frozenset[str] = CAPITAL_BLOCK_EVENT_TYPES | {
+    CONFIG_DELTA_EVENT_TYPE
+}
+
+#: 配置块最多逐条列几项（其余折成一行指向工具）：一次批量改配置不该把段撑爆。
+CONFIG_DELTA_MAX_FIELDS = 12
+
+#: 资金块最多列几条（一轮可能合并了多条资金事件）。
+CAPITAL_DELTA_MAX_LINES = 12
+
+#: 单个新旧值的展示上限：配置里可能有长 brief，整段贴进来会挤掉真正重要的字段。
+DELTA_VALUE_MAX_CHARS = 60
+
+#: 比赛状态 → 中文（只用于资金块那一行；别处仍用枚举值）。
+_CONTEST_STATUS_LABELS: dict[str, str] = {
+    "draft": "草稿",
+    "announcing": "报名中",
+    "applying": "报名中",
+    "running": "进行中",
+    "settling": "结算中",
+    "finished": "已结束",
+    "archived": "已归档",
+    "cancelled": "已取消",
+}
+
+
+def _delta_value(value: Any) -> str:
+    """配置新旧值 → 一行可读文本；`None`/空串表示「未设置」，不写成 0 或空。"""
+    if value is None or value == "":
+        return "（未设置）"
+    if isinstance(value, bool):
+        return "开" if value else "关"
+    if isinstance(value, (list, tuple)):
+        items = [str(item) for item in value if str(item)]
+        return "、".join(items) if items else "（空）"
+    text = str(value)
+    if len(text) > DELTA_VALUE_MAX_CHARS:
+        return text[: DELTA_VALUE_MAX_CHARS - 1] + "…"
+    return text
+
+
+def _delta_money(value: Any) -> str:
+    """金额 → `¥100,000.00`；拿不到返回空串（资金块里就少那半句，不写 0）。"""
+    if value is None or isinstance(value, bool):
+        return ""
+    try:
+        amount = float(str(value))
+    except (TypeError, ValueError):
+        return ""
+    return f"¥{amount:,.2f}"
+
+
+def _config_delta_text(ctx: WakeContext) -> str:
+    """配置变更增量块（§5.5）。**只给续用轮**：重建轮的新会话 system 里已是最新配置。
+
+    payload 里没有 `changed`（老服务端 / 手工造的事件）时返回空串——宁可这段不出现，
+    也不写一句「有东西变了但说不清」让 agent 自己猜。
+    """
+    if ctx.event_type != CONFIG_DELTA_EVENT_TYPE:
+        return ""
+    payload = ctx.event_payload or {}
+    raw = payload.get("changed")
+    changed = [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+    if not changed:
+        return ""
+    lines = [CONFIG_DELTA_TITLE, ""]
+    summary = str(payload.get("summary") or "").strip()
+    head = summary or f"平台改了 {len(changed)} 项配置"
+    lines.append(f"- {head}（**以本条为准，system 里的旧快照作废**）")
+    for item in changed[:CONFIG_DELTA_MAX_FIELDS]:
+        name = str(item.get("field") or "")
+        label = CONFIG_FIELDS[name].label if name in CONFIG_FIELDS else ""
+        suffix = f"（{label}）" if label else ""
+        lines.append(
+            f"  - `{name}`{suffix}：{_delta_value(item.get('old'))} → "
+            f"{_delta_value(item.get('new'))}"
+        )
+    if len(changed) > CONFIG_DELTA_MAX_FIELDS:
+        rest = len(changed) - CONFIG_DELTA_MAX_FIELDS
+        lines.append(f"  - （还有 {rest} 项，用 `agent_whoami` 查完整现状）")
+    lines.append(
+        "- 权限 / 额度类变更平台已生效，按新配置继续；需要完整现状用 `agent_whoami` / "
+        "`subscribe_list`，不要用旧数字推算。"
+    )
+    return "\n".join(lines)
+
+
+def _capital_line(payload: Mapping[str, Any]) -> str:
+    """一条资金事件的渲染（§5.8.4）。"""
+    kind = str(payload.get("kind") or "")
+    account = payload.get("account_id")
+    account_text = f"账户 #{account}" if account else "账户"
+    if str(payload.get("account_kind") or "") == "contest":
+        account_text += "（比赛账户）"
+    contest = payload.get("contest_id")
+    if contest:
+        account_text += f"，比赛 #{contest}"
+    if kind == "account_archived":
+        # 归档必须显式说「别再用它下单」：钱已退回本金池，这个账户不再是它的可用资金
+        return f"- {account_text} 已归档，余额已退回本金池，**不要再用它下单**。"
+    head = {
+        "allocate": "入金",
+        "withdraw": "转出",
+        "pool_topup": "本金池充值",
+        "pool_withdraw": "本金池取回",
+        "contest_fund": "比赛入金",
+        "contest_fee": "报名费扣款",
+        "contest_prize": "比赛奖金",
+        "contest_refund": "比赛退款",
+    }.get(kind, kind or "资金变动")
+    amount = _delta_money(payload.get("amount"))
+    total = _delta_money(payload.get("total"))
+    available = _delta_money(payload.get("available"))
+    text = f"- {head}" + (f" {amount}" if amount else "")
+    parts = [account_text]
+    if total:
+        parts.append(f"总额 {total}")
+    if available:
+        parts.append(f"可用 {available}")
+    text += "（" + "；".join(parts) + "）"
+    tails = [
+        str(item).strip()
+        for item in (payload.get("as_of"), payload.get("reason"))
+        if str(item or "").strip()
+    ]
+    if tails:
+        text += "：" + "，".join(tails)
+    return text + "。"
+
+
+def _contest_line(payload: Mapping[str, Any], event_type: str) -> str:
+    """比赛排名 / 状态事件的渲染：名次只写「上次结算第 N」+ rank_as_of。"""
+    contest = payload.get("contest_id")
+    contest_text = f"比赛 #{contest}" if contest else "比赛"
+    rank = payload.get("rank")
+    if event_type == "contest.leaderboard_update" and rank is not None:
+        rank_as_of = str(payload.get("rank_as_of") or payload.get("as_of") or "").strip()
+        tail = f"（名次 as_of {rank_as_of}）" if rank_as_of else ""
+        return f"- {contest_text} 上次结算第 {rank} 名{tail}。"
+    status = str(payload.get("to") or payload.get("status") or "").strip()
+    label = _CONTEST_STATUS_LABELS.get(status, status)
+    return f"- {contest_text} 状态：{label}。" if label else ""
+
+
+def _capital_delta_text(ctx: WakeContext) -> str:
+    """资金/比赛增量块（§5.8.4）。全量轮也渲染：钱变了必须醒目。
+
+    payload 带 `events`（这一轮合并了多条资金事件）时逐条渲染，否则只渲染触发那条。
+    """
+    if ctx.event_type not in CAPITAL_BLOCK_EVENT_TYPES:
+        return ""
+    payload = ctx.event_payload or {}
+    if ctx.event_type == "trading.capital_changed":
+        raw = payload.get("events")
+        items = (
+            [item for item in raw if isinstance(item, dict)]
+            if isinstance(raw, list)
+            else [payload]
+        )
+        rendered = [line for line in (_capital_line(item) for item in items) if line]
+    else:
+        rendered = [line for line in [_contest_line(payload, ctx.event_type)] if line]
+    if not rendered:
+        return ""
+    lines = [CAPITAL_DELTA_TITLE, ""]
+    lines.extend(rendered[:CAPITAL_DELTA_MAX_LINES])
+    if len(rendered) > CAPITAL_DELTA_MAX_LINES:
+        rest = len(rendered) - CAPITAL_DELTA_MAX_LINES
+        lines.append(f"- （还有 {rest} 条，用 `account_query` 查当前余额）")
+    lines.append(
+        "- 金额以本条与工具返回为准；持仓与可用的实时值用 `account_query` / `position_query`。"
+    )
+    return "\n".join(lines)
+
+
 def _non_trader_tools() -> str:
     """非交易角色的工具段：只列读/记/排，并明说没有 order_*。"""
     return """## 你能用什么工具
@@ -1460,6 +1666,8 @@ def build_resume_sections(
     **静态段一概不发**（item 273 S1）：system 11 段在会话创建时注入过一次，续用轮
     再发会重复且破坏 `rebuild_key` 的语义（要更新 system 就重建会话，不是补发）。
     记忆索引每轮都补：本地文件可能刚被同步/冲突另存，上一轮的索引已经过期。
+    `config_delta` / `capital_delta`（item 273-S2）也在这里补：会话创建后发生的配置与
+    资金变化，system 里没有，只能靠增量块让 agent 知道「旧快照作废」。
     """
     delta_lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
@@ -1506,6 +1714,17 @@ def build_resume_sections(
             ),
         )
     ]
+    # 增量块（item 273-S2）：续用轮的 system 是**创建会话那一刻**的快照，之后的配置/资金
+    # 变化只能靠这里补。`config_delta` 只在这条路径出现——重建轮走 `build_prompt_sections`
+    # （新 session、system 已是最新），同一份变更再叠一遍会自相矛盾。
+    for key, title, text in (
+        ("config_delta", CONFIG_DELTA_TITLE, _config_delta_text(ctx)),
+        ("capital_delta", CAPITAL_DELTA_TITLE, _capital_delta_text(ctx)),
+    ):
+        if text:
+            sections.append(
+                PromptSection(key=key, title=title, source="event.payload", text=text)
+            )
     if owner_notes.strip():
         sections.append(
             PromptSection(
@@ -1668,6 +1887,18 @@ def build_prompt_sections(
                 _situation(ctx, event_delta=event_delta, memory_index=memory_index),
             )
         )
+    # 资金/比赛增量（item 273-S2b）：全量轮也渲染——钱变了必须立刻醒目，且这一段与
+    # system 里的配置快照无关，重建与否都成立。
+    # `config_delta` **故意不在这里**：全量轮就是新会话，system 段已是最新配置，
+    # 再叠加一份增量会让同一事实出现两次（§5.5「重建轮跳过 config_delta」）。
+    if "capital_delta" in wanted:
+        capital_text = _capital_delta_text(ctx)
+        if capital_text:
+            sections.append(
+                PromptSection(
+                    "capital_delta", CAPITAL_DELTA_TITLE, "event.payload", capital_text
+                )
+            )
     if "owner_notes" in wanted and owner_notes.strip():
         sections.append(
             PromptSection(

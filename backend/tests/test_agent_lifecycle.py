@@ -289,7 +289,7 @@ class FakeEvents:
 async def test_update_profile_merges_mandate_and_keeps_memory():
     repo = FakeIdentityRepo()
     repo.seed()
-    result = await UpdateAgentProfile(repo).execute(
+    result = await UpdateAgentProfile(repo, FakeEvents()).execute(
         agent_id=1, name="  新名字  ", max_position_pct=0.05
     )
     updated = result.agent
@@ -307,7 +307,7 @@ async def test_update_profile_rejects_blank_name():
     from app.shared.kernel.errors import InvalidArgument
 
     with pytest.raises(InvalidArgument):
-        await UpdateAgentProfile(repo).execute(agent_id=1, name="   ")
+        await UpdateAgentProfile(repo, FakeEvents()).execute(agent_id=1, name="   ")
 
 
 @pytest.mark.asyncio

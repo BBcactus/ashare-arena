@@ -23,6 +23,7 @@ class FakeStore:
     def __init__(self, policies: Sequence[WakePolicyRecord] = ()) -> None:
         self.policies = {policy.agent_id: policy for policy in policies}
         self.upserts: list[WakePolicyRecord] = []
+        self.appended: list[Any] = []
 
     async def list_policies(
         self, *, agent_ids: Sequence[int] | None = None
@@ -36,6 +37,10 @@ class FakeStore:
         self.upserts.append(policy)
         return policy
 
+    async def append(self, event: Any) -> bool:
+        self.appended.append(event)
+        return True
+
     async def commit(self) -> None:  # pragma: no cover - 用例不提交，显式留空
         pass
 
@@ -43,7 +48,7 @@ class FakeStore:
 def _policy(**overrides: Any) -> WakePolicyRecord:
     values: dict[str, Any] = {
         "agent_id": 7,
-        "subscribe_on": ["market.limit_up"],
+        "subscribe_on": ["market.limit_up", "agent.config_changed"],
         "subscribe_where": {"code": "600519"},
         "priority": 1,
         "budget": {"max_wakes_per_day": 50, "quiet_hours": [23, 8]},
@@ -60,7 +65,7 @@ async def test_get_returns_policy_and_full_catalog() -> None:
     data = await GetAgentSubscription(store).execute(7)
 
     assert data["has_policy"] is True
-    assert data["on"] == ["market.limit_up"]
+    assert data["on"] == ["market.limit_up", "agent.config_changed"]
     assert data["where"] == {"code": "600519"}
     assert data["priority"] == 1
     assert data["budget"] == {"max_wakes_per_day": 50, "quiet_hours": [23, 8]}
@@ -89,18 +94,18 @@ async def test_full_replace_writes_every_field() -> None:
     store = FakeStore([_policy()])
     data = await UpdateAgentSubscription(store).execute(
         agent_id=7,
-        on=["market.limit_up", "agent.agenda_due"],
+        on=["market.limit_up", "agent.agenda_due", "agent.config_changed"],
         where={"sector": "半导体"},
         priority=0,
         budget={"max_wakes_per_day": 10, "quiet_hours": [12, 13]},
         partial=False,
     )
 
-    assert data["on"] == ["market.limit_up", "agent.agenda_due"]
+    assert data["on"] == ["market.limit_up", "agent.agenda_due", "agent.config_changed"]
     assert data["where"] == {"sector": "半导体"}
     assert data["priority"] == 0
     assert store.upserts[-1] == _policy(
-        subscribe_on=["market.limit_up", "agent.agenda_due"],
+        subscribe_on=["market.limit_up", "agent.agenda_due", "agent.config_changed"],
         subscribe_where={"sector": "半导体"},
         priority=0,
         budget={"max_wakes_per_day": 10, "quiet_hours": [12, 13]},
@@ -111,13 +116,13 @@ async def test_wildcards_are_valid_and_duplicates_removed() -> None:
     store = FakeStore()
     data = await UpdateAgentSubscription(store).execute(
         agent_id=7,
-        on=[" market.* ", "market.limit_up", "market.*"],
+        on=[" market.* ", "market.limit_up", "market.*", " agent.* "],
         where=None,
         priority=2,
         budget=None,
         partial=False,
     )
-    assert data["on"] == ["market.*", "market.limit_up"]
+    assert data["on"] == ["market.*", "market.limit_up", "agent.*"]
 
 
 @pytest.mark.parametrize(
@@ -151,7 +156,7 @@ async def test_invalid_priority_rejected(priority: Any) -> None:
     with pytest.raises(InvalidArgument) as info:
         await UpdateAgentSubscription(FakeStore()).execute(
             agent_id=7,
-            on=["market.limit_up"],
+            on=["market.limit_up", "agent.config_changed"],
             where={},
             priority=priority,
             budget={},
@@ -181,7 +186,7 @@ async def test_invalid_budget_rejected(budget: dict[str, Any]) -> None:
     with pytest.raises(InvalidArgument) as info:
         await UpdateAgentSubscription(FakeStore()).execute(
             agent_id=7,
-            on=["market.limit_up"],
+            on=["market.limit_up", "agent.config_changed"],
             where={},
             priority=2,
             budget=budget,
@@ -194,7 +199,7 @@ async def test_where_must_be_object() -> None:
     with pytest.raises(InvalidArgument) as info:
         await UpdateAgentSubscription(FakeStore()).execute(
             agent_id=7,
-            on=["market.limit_up"],
+            on=["market.limit_up", "agent.config_changed"],
             where=["code", "600519"],  # type: ignore[arg-type]
             priority=2,
             budget={},
@@ -207,14 +212,14 @@ async def test_partial_update_keeps_untouched_fields() -> None:
     store = FakeStore([_policy()])
     data = await UpdateAgentSubscription(store).execute(
         agent_id=7,
-        on=["agent.agenda_due"],
+        on=["agent.agenda_due", "agent.config_changed"],
         where=None,
         priority=None,
         budget=None,
         partial=True,
     )
 
-    assert data["on"] == ["agent.agenda_due"]
+    assert data["on"] == ["agent.agenda_due", "agent.config_changed"]
     assert data["where"] == {"code": "600519"}
     assert data["priority"] == 1
     assert data["budget"] == {"max_wakes_per_day": 50, "quiet_hours": [23, 8]}
@@ -230,7 +235,7 @@ async def test_partial_budget_only_changes_budget() -> None:
         budget={"max_wakes_per_day": 5},
         partial=True,
     )
-    assert store.upserts[-1].subscribe_on == ["market.limit_up"]
+    assert store.upserts[-1].subscribe_on == ["market.limit_up", "agent.config_changed"]
     assert store.upserts[-1].budget == {"max_wakes_per_day": 5}
 
 

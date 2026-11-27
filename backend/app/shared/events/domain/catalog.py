@@ -35,6 +35,10 @@ EVENT_SEVERITY: dict[str, int] = {
     "trading.order_cancelled": int(Severity.P2),
     "trading.order_expired": int(Severity.P2),
     "trading.t1_missed": int(Severity.P2),
+    # 资金变化（item 273-S2b）：本金池分配/撤回、比赛入金/报名费/奖金/退款。P1 而不是 P2——
+    # 钱变了必须立刻让 agent 知道（`capital_delta`），不能等到「下次同类事件合并」才提醒。
+    # 必须定向（payload 带 `agent_id`），池级变化按 agent 各发一条。
+    "trading.capital_changed": int(Severity.P1),
     # agent（agent 自身）
     "agent.plan_invalidated": int(Severity.P0),
     "agent.agenda_due": int(Severity.P1),
@@ -45,6 +49,10 @@ EVENT_SEVERITY: dict[str, int] = {
     "agent.unbound": int(Severity.P1),
     "agent.deleted": int(Severity.P0),
     "agent.status_changed": int(Severity.P1),
+    # 配置变更（item 273-S2a）：角色/打法/订阅/额度/mandate 等被改。统一 P2——它不是安全
+    # 事件，也不该抢 P0/P1 的通道；已排队的同类唤醒直接合并，真正需要重建会话的下一次
+    # 唤醒用 `rebuild_key` 判定。**不可退订**（配置事实变更的唯一通知渠道）。
+    "agent.config_changed": int(Severity.P2),
     # schedule（节律）
     "schedule.open": int(Severity.P1),
     "schedule.pre_plan": int(Severity.P1),
@@ -130,6 +138,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "trading.order_cancelled": EventLabel("撤单成功", "委托被撤销"),
     "trading.order_expired": EventLabel("收盘废单", "日终 15:05 把当日未成交委托置为过期"),
     "trading.t1_missed": EventLabel("T+1 冻结异常", "T+1 可用量回滚时发现对不上的持仓"),
+    "trading.capital_changed": EventLabel(
+        "资金变化", "本金池分配/撤回、比赛入金/报名费/奖金/退款等账户资金变动"
+    ),
     # agent（agent 自身）
     "agent.plan_invalidated": EventLabel("计划失效", "交易计划命中自己写的失效条件"),
     "agent.agenda_due": EventLabel("议程到期", "agent 自己排的议程到点"),
@@ -139,6 +150,12 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "agent.unbound": EventLabel("解绑引擎", "agent 与 CLI 引擎解绑（换引擎前先断开）"),
     "agent.deleted": EventLabel("Agent 已删除", "agent 被软删除，本地要清目录"),
     "agent.status_changed": EventLabel("Agent 启停", "owner 暂停或恢复 agent 的唤醒"),
+    "agent.config_changed": EventLabel(
+        # 不能叫「配置变更」：`system.config_changed` 已占用（全局配置项），
+        # 两条同名会在订阅多选、审计与 CSV 导出里分不清「谁的配置」。
+        "Agent 配置变更",
+        "agent 的角色/打法/订阅/额度/mandate 等配置被修改",
+    ),
     "agent.self_trigger": EventLabel("自建触发", "agent 自己投一条事件提醒自己（每天上限 3 条）"),
     "agent.task_assigned": EventLabel(
         "收到任务", "另一个 agent 派来一条任务（只投给目标 agent，P2 走预算闸）"
@@ -201,6 +218,12 @@ P0_SUBSCRIPTIONS: tuple[str, ...] = tuple(
 
 # agent 不能自建的 schedule tick（防自激，见 security.md §四）
 SCHEDULE_TYPES = frozenset(t for t in EVENT_SEVERITY if t.startswith("schedule."))
+
+# **不可退订**的事件类型（item 273-S2a）：`agent.config_changed` 是「平台改了你的配置」
+# 的唯一通知渠道。退掉它，agent 会一直按 system prompt 里的旧快照（旧角色/旧额度/旧打法）
+# 行动，而且自己永远不知道。两条写入口（owner 整条替换 / agent 部分更新）与角色预设都要
+# 带上它；判覆盖时 `agent.*` 通配也算。
+REQUIRED_SUBSCRIPTIONS: tuple[str, ...] = ("agent.config_changed",)
 
 
 def severity_of(event_type: str) -> int:

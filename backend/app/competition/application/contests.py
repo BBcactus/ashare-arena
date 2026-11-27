@@ -416,6 +416,29 @@ async def _fund_contest_account(
     return account_id
 
 
+#: 参赛即需订阅的生命周期事件（item 273-S2b）。
+#:
+#: agent 默认订阅不含 `contest.*`；报名/退赛/淘汰/结算这些关系变化如果不进订阅，
+#: 事件只会落库、不会进唤醒队列，agent 会一直以为「我还在比赛里」。
+#: 只补这几条，不订 `leaderboard_update`（排名天天变，订阅了就是给自己刷唤醒）。
+CONTEST_LIFECYCLE_EVENTS: tuple[str, ...] = (
+    "contest.joined",
+    "contest.entry_approved",
+    "contest.withdrawn",
+    "contest.eliminated",
+    "contest.finished",
+    "contest.cancelled",
+)
+
+
+async def _ensure_lifecycle_subscriptions(
+    repo: ContestRepositoryPort, agent_id: int
+) -> None:
+    """把参赛生命周期事件并入该 agent 的订阅（只加不删，幂等）。"""
+    for event_type in CONTEST_LIFECYCLE_EVENTS:
+        await repo.ensure_wake_subscription(agent_id, event_type)
+
+
 class JoinContest:
     """报名：每场每 agent 一个 entry；比赛资金从用户本金池分配。"""
 
@@ -465,6 +488,8 @@ class JoinContest:
                     reason="待管理员审批",
                 )
             )
+            # 审批通过/被拒也是参赛关系变化，先把生命周期订阅补上再等审批
+            await _ensure_lifecycle_subscriptions(self.repo, agent_id)
             await self.repo.emit(
                 NewEvent(
                     type="contest.entry_requested",
@@ -504,6 +529,8 @@ class JoinContest:
                     account_id=account_id,
                 )
             )
+            # 参赛关系建立了：退赛/淘汰/结算都要能叫醒它（与报名同事务）
+            await _ensure_lifecycle_subscriptions(self.repo, agent_id)
             # 奖金池 = Σ 报名费（见 contest-config §2.2）
             contest.prize_pool = (contest.prize_pool + fee).quantize(Decimal("0.01"))
             await self.repo.save_contest(contest)
@@ -711,6 +738,8 @@ class ApproveEntry:
         entry.account_id = account_id
         entry.reason = "审批通过"
         await self.repo.save_entry(entry)
+        # 审批通过 = 参赛关系正式建立：退赛/淘汰/结算要能叫醒它
+        await _ensure_lifecycle_subscriptions(self.repo, entry.agent_id)
         contest.prize_pool = (contest.prize_pool + fee).quantize(Decimal("0.01"))
         await self.repo.save_contest(contest)
         await self.repo.emit(
@@ -836,6 +865,8 @@ class AnnounceContest:
         for entry in entries:
             # 参赛即订阅：默认订阅不含 contest.*，先把这一类并进 wake_policy。
             await self.repo.ensure_wake_subscription(entry.agent_id, self.EVENT_TYPE)
+            # 老赛事/存量报名没走上面的补订阅路径：开赛时按在册名单补齐生命周期（幂等）
+            await _ensure_lifecycle_subscriptions(self.repo, entry.agent_id)
             created = await self.repo.emit(
                 NewEvent(
                     type=self.EVENT_TYPE,

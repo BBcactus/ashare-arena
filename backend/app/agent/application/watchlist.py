@@ -32,11 +32,36 @@ from app.agent.domain.watch import (
     watch_target_kind,
     watch_target_name,
 )
+from app.shared.events.domain.config_diff import config_changed_event
+from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
-from app.shared.kernel.time import now_cn, to_beijing_iso, to_utc
+from app.shared.kernel.time import now_cn, now_utc, to_beijing_iso, to_utc
 
 #: 不传 `expires_at` 时的默认有效期：盘面在换，一个月前的阈值不该继续叫醒人
 DEFAULT_WATCH_EXPIRY_DAYS = 30
+
+
+async def _announce_watch_count(
+    events: EventStorePort | None, agent_id: int, *, before: int, after: int
+) -> None:
+    """盯盘数量变化 → `agent.config_changed`（§5.3 只通知组，prompt 里只报数量）。
+
+    数量没变（理论上只在「删一只又加回来同一只」这种分步操作里出现）就不发：
+    `config_changed_event` 自己会返回 None。
+    """
+    if events is None:
+        return
+    event = config_changed_event(
+        agent_id=agent_id,
+        before={"watch_count": before},
+        after={"watch_count": after},
+        by="owner",
+        at=now_utc(),
+        # agent 自己在加/删盯盘：标成自触发，别因为自己刚做的事再叫醒自己一轮。
+        origin=f"agent:{agent_id}",
+    )
+    if event is not None:
+        await events.append(event)
 
 
 class WatchBadRequest(DomainError):
@@ -178,10 +203,14 @@ class ListWatchForAgents:
 
 class AddWatch:
     def __init__(
-        self, repo: AgentRepositoryPort, quotes: WatchQuotePort | None = None
+        self,
+        repo: AgentRepositoryPort,
+        quotes: WatchQuotePort | None = None,
+        events: EventStorePort | None = None,
     ) -> None:
         self.repo = repo
         self.quotes = quotes
+        self.events = events
 
     async def execute(
         self,
@@ -235,6 +264,8 @@ class AddWatch:
             add_change_pct=quote.change_pct if quote else None,
             add_quote_at=quote.as_of if quote else None,
         )
+        # 盯盘清单也是配置面（§5.3 只通知组）：只报数量，不把票名塞进事件。
+        await _announce_watch_count(self.events, agent_id, before=used, after=used + 1)
         return _item(item)
 
     async def _quote(self, code: str) -> WatchQuote | None:
@@ -256,8 +287,11 @@ class AddWatch:
 
 
 class RemoveWatch:
-    def __init__(self, repo: AgentRepositoryPort) -> None:
+    def __init__(
+        self, repo: AgentRepositoryPort, events: EventStorePort | None = None
+    ) -> None:
         self.repo = repo
+        self.events = events
 
     async def execute(
         self, *, agent_id: int, code: str, source: WatchSource | str | None = None
@@ -268,4 +302,8 @@ class RemoveWatch:
         )
         if removed == 0:
             raise NotFound(f"{c} 不在自选里")
+        remaining = await self.repo.count_watch_items(agent_id=agent_id)
+        await _announce_watch_count(
+            self.events, agent_id, before=remaining + removed, after=remaining
+        )
         return {"code": c, "removed": removed}

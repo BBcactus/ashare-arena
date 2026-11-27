@@ -33,6 +33,7 @@ from app.identity.domain.ports import (
 )
 from app.shared.agent_purge.domain import AgentPurgePort
 from app.shared.events.domain.catalog import EVENT_SEVERITY
+from app.shared.events.domain.config_diff import config_changed_event
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
@@ -57,6 +58,13 @@ DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = (
     # （临时静默仍用 budget.quiet_hours），所以默认订、`subscription_update` 可退。
     # 存量 agent 的口径由迁移 `20261241_glance01` 对齐（只补还在收听节律的活 agent）。
     "agent.proactive_glance",
+    # 配置变更（item 273-S2a）：owner/管理员改了角色/打法/订阅/额度/mandate，agent 要在
+    # 下一次唤醒的 `config_delta` 里看到「system 里的是旧快照」。**不可退订**（见
+    # `shared.events.application.subscription.UpdateAgentSubscription`）。
+    "agent.config_changed",
+    # 资金变化（item 273-S2b）：本金池分配/撤回、比赛入金/报名费/奖金/退款。P1 定向事件，
+    # 只投给钱变了的那一个 agent；退订等于「不想知道自己的钱」，所以默认订。
+    "trading.capital_changed",
     "human.directive",
 )
 
@@ -387,6 +395,7 @@ class UpdateAgentProfile:
     """
 
     repo: IdentityRepositoryPort
+    events: EventStorePort
     catalog: RoleCatalogPort | None = None
     account_rules: AgentAccountRulesPort | None = None
 
@@ -510,11 +519,65 @@ class UpdateAgentProfile:
         )
         if additional is not None:
             await self.repo.replace_additional_playbooks(agent_id, additional)
-        await self.repo.commit()
-        fresh = await self.repo.get_agent(agent_id) if additional is not None else None
-        return AgentProfileUpdate(
-            agent=fresh or updated or agent, warnings=tuple(warnings)
+        after_agent = (
+            await self.repo.get_agent(agent_id) if additional is not None else None
+        ) or updated or agent
+        before = await self._profile_snapshot(agent)
+        after = await self._profile_snapshot(after_agent)
+        event = config_changed_event(
+            agent_id=agent_id,
+            before=before,
+            after=after,
+            by=f"user:{viewer_user_id}" if viewer_user_id is not None else "owner",
+            at=now_utc(),
+            # 不能写 `agent:{id}`：那是「agent 自己的副作用」，matching.is_reflow 会当成
+            # 回灌、60 秒内不给同一个 agent 派唤醒——owner 改配置就永远叫不醒它。
+            origin=f"user:{viewer_user_id}" if viewer_user_id is not None else "owner",
         )
+        if event is not None:
+            # 与写库同一个事务：改了配置却没发通知 = agent 会一直拿着 system 里的旧快照
+            await self.events.append(event)
+        await self.repo.commit()
+        return AgentProfileUpdate(agent=after_agent, warnings=tuple(warnings))
+
+    async def _profile_snapshot(self, agent: Agent) -> dict[str, object]:
+        """把 agent 的配置面拍平成 `config_diff.CONFIG_FIELDS` 认的键（`agent.config_changed`）。
+
+        打法用**目录 key**而不是 `#id`：agent 在 prompt 里看到的是名字，`playbook 34 → 37`
+        对它没有意义。目录端口没注入 / 查不到时退回 id，至少还能看出「变了」。
+        """
+        ids = {
+            playbook_id
+            for playbook_id in (
+                agent.playbook_id,
+                *agent.additional_playbook_ids,
+            )
+            if playbook_id is not None
+        }
+        keys: dict[int, str] = {}
+        if ids and self.catalog is not None:
+            keys = await self.catalog.playbook_keys(sorted(ids))
+
+        def _name(playbook_id: int | None) -> str:
+            if playbook_id is None:
+                return ""
+            return keys.get(playbook_id) or f"#{playbook_id}"
+
+        mandate = agent.mandate
+        return {
+            "role": agent.role,
+            "playbook": _name(agent.playbook_id),
+            "additional_playbooks": [_name(pid) for pid in agent.additional_playbook_ids],
+            "mandate.max_position_pct": mandate.max_position_pct,
+            "mandate.max_gross_pct": mandate.max_gross_pct,
+            "mandate.max_daily_loss_pct": mandate.max_daily_loss_pct,
+            "mandate.max_trades_per_day": mandate.max_trades_per_day,
+            "max_held_orders_per_day": agent.max_held_orders_per_day,
+            "autoexec_enabled": agent.autoexec_enabled,
+            "auto_level": str(agent.auto_level),
+            "owner_user_id": agent.owner_user_id,
+            "capabilities": agent.capabilities_override,
+        }
 
     async def _check_account_playbooks(
         self,

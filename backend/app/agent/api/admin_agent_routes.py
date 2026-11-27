@@ -638,7 +638,7 @@ async def admin_agent_capabilities(
         )
     async with session_scope() as session:
         change: CapabilitiesChange = await UpdateAgentCapabilities(
-            SqlAdminAgentRepository(session)
+            SqlAdminAgentRepository(session), SqlEventStore(session)
         ).execute(agent_id, body.capabilities_override)
         await audit_record(
             session,
@@ -781,7 +781,9 @@ async def admin_agent_mandate(
 ):
     """改 mandate（风控硬约束）与自动执行总开关：越界 422 `agent.mandate_invalid`，单票>总仓 422 `agent.mandate_inconsistent`。"""
     async with session_scope() as session:
-        change = await UpdateAgentMandate(SqlAdminAgentRepository(session)).execute(
+        change = await UpdateAgentMandate(
+            SqlAdminAgentRepository(session), SqlEventStore(session)
+        ).execute(
             agent_id,
             max_position_pct=body.max_position_pct,
             max_gross_pct=body.max_gross_pct,

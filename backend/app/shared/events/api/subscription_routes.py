@@ -107,6 +107,7 @@ async def put_my_agent_subscription(
             priority=body.priority,
             budget=body.budget,
             partial=False,
+            by=f"user:{user.username}",
         )
         await audit_record(
             session,
@@ -161,6 +162,7 @@ async def patch_agent_subscription(
             priority=body.priority,
             budget=body.budget,
             partial=True,
+            by=f"agent:{identity.agent.id}",
         )
         await audit_record(
             session,

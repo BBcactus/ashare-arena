@@ -24,7 +24,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.identity.domain.ports import RolePresetPort
-from app.shared.events.domain.catalog import EVENT_SEVERITY, P0_SUBSCRIPTIONS, is_registered
+from app.shared.events.domain.catalog import (
+    EVENT_SEVERITY,
+    P0_SUBSCRIPTIONS,
+    REQUIRED_SUBSCRIPTIONS,
+    is_registered,
+)
 from app.shared.events.domain.matching import match_type
 from app.shared.events.domain.models import WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
@@ -129,7 +134,8 @@ class ApplyRolePresetSubscriptions:
             # 角色/打法都没配预设：什么都不做，也不写一条只有安全底线的订阅。
             return {**base, "applied": [], "suggested": []}
 
-        on = merge_presets(view.preset, list(SAFETY_FLOOR))
+        # 不可退订的类型（配置变更通知）也一起带出：预设是新 agent 唯一的订阅来源。
+        on = merge_presets(view.preset, list(SAFETY_FLOOR), list(REQUIRED_SUBSCRIPTIONS))
         await self.events.upsert_policy(
             WakePolicyRecord(
                 agent_id=agent_id,

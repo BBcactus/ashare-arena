@@ -21,6 +21,7 @@ from app.identity.application.agents import CreateAgent
 from app.identity.domain.models import Agent, AgentStatus, AutoLevel, Mandate, Principal
 from app.identity.domain.ports import PlaybookRef
 from app.shared.kernel.errors import Conflict, Forbidden
+from tests.support_events import RecordingEventStore
 
 
 class RecordingRepo:
@@ -97,6 +98,10 @@ class FakeCatalog:
 
     async def playbook_exists(self, playbook_id: int) -> bool:
         return playbook_id in self.playbooks
+
+    async def playbook_keys(self, playbook_ids: list[int]) -> dict[int, str]:
+        # 配置变更事件用：id → 目录 key（这里只造个稳定的假名字）。
+        return {pid: f"pb{pid}" for pid in playbook_ids if pid in self.playbooks}
 
     async def allowed_playbooks(self, name: str) -> list[str] | None:
         return self.allowed
@@ -245,7 +250,9 @@ def _update_use_case(catalog: FakeCatalog | None = None):  # type: ignore[no-unt
     from app.identity.application.agents import UpdateAgentProfile
 
     repo = ProfileRepo()
-    return UpdateAgentProfile(repo, catalog or FakeCatalog()), repo
+    return UpdateAgentProfile(
+        repo, RecordingEventStore(), catalog or FakeCatalog()
+    ), repo
 
 
 async def test_update_agent_rejects_unknown_playbook_before_write():
@@ -310,7 +317,9 @@ def _link_use_case(catalog: FakeCatalog | None = None) -> tuple[Any, LinkRepo]:
     from app.identity.application.agents import UpdateAgentProfile
 
     repo = LinkRepo()
-    return UpdateAgentProfile(repo, catalog or FakeCatalog()), repo
+    return UpdateAgentProfile(
+        repo, RecordingEventStore(), catalog or FakeCatalog()
+    ), repo
 
 
 async def test_additional_excludes_main_and_dedupes():

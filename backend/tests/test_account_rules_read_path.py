@@ -29,6 +29,7 @@ from app.identity.domain.models import (
 )
 from app.identity.domain.ports import AccountRulesSnapshot, PlaybookRef
 from app.shared.kernel.errors import Forbidden
+from tests.support_events import RecordingEventStore
 
 AGENT_ID = 7
 
@@ -246,7 +247,7 @@ async def _update_playbook(
 ):
     repo = RecordingRepo(_agent())
     use = UpdateAgentProfile(
-        repo, FakeCatalog(), FakeAccountRules(snapshot)
+        repo, RecordingEventStore(), FakeCatalog(), FakeAccountRules(snapshot)
     )
     return await use.execute(
         agent_id=AGENT_ID,

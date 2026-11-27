@@ -999,7 +999,9 @@ async def add_watchlist(body: WatchBody, request: Request, identity: AgentIdenti
     # 创建时快照行情：此时拿不到也能建 watch，只是三字段为 None
     quotes = MarketWatchQuoteAdapter(request.app.state.marketdata.quote_port)
     async with session_scope() as session:
-        fact = await AddWatch(SqlAgentRepository(session), quotes).execute(
+        fact = await AddWatch(
+            SqlAgentRepository(session), quotes, SqlEventStore(session)
+        ).execute(
             agent_id=identity.agent.id,
             code=body.code,
             name=body.name,
@@ -1037,7 +1039,9 @@ async def remove_watchlist(
     source: Annotated[WatchSource | None, Query()] = None,
 ):
     async with session_scope() as session:
-        fact = await RemoveWatch(SqlAgentRepository(session)).execute(
+        fact = await RemoveWatch(
+            SqlAgentRepository(session), SqlEventStore(session)
+        ).execute(
             agent_id=identity.agent.id, code=code, source=source
         )
         await audit_record(
