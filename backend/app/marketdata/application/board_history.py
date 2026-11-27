@@ -13,6 +13,11 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from app.marketdata.application.sector_flow_local import (
+    WATER_HISTORY_DAYS,
+    live_capture_usable,
+    live_sector_water,
+)
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.pagination import (
     attach_pagination,
@@ -22,7 +27,7 @@ from app.shared.kernel.pagination import (
 )
 from app.shared.kernel.pinyin import pinyin_of
 from app.shared.kernel.result import ToolResult, jsonable
-from app.shared.kernel.time import combine_cn, now_utc
+from app.shared.kernel.time import combine_cn, now_cn, now_utc, to_cn, trade_date_of
 from app.shared.kernel.trading_rules import (
     ListingPosition,
     limit_prices,
@@ -33,6 +38,9 @@ if TYPE_CHECKING:
     from app.marketdata.domain.ports import ListingIndexPort
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
+
+#: 盘中快照多久算「实时」：轮询 300s，留一次重试余量（午休/盘后另有放宽，见 live_capture_usable）。
+DEFAULT_LIVE_MAX_AGE_SECONDS = 240.0
 
 #: seal_snapshot 的时点集合：说清楚「为什么没有记录」，别让 agent 以为脚本挂了
 _SEAL_EVIDENCE = "本地 seal_snapshot（10:00/11:00/14:30/15:00 四个时点采集）"
@@ -207,17 +215,110 @@ class GetSealSeries:
 
 
 class GetSectorWater:
-    """板块水位：成交额占比 + 相对 5 日均值的水位（crowd）。"""
+    """板块水位：成交额占比 + 相对 5 日均值的水位（crowd）。
 
-    def __init__(self, repo_scope: RepoScope) -> None:
+    两个数据源，口径一致、按时间自动切换：
+
+    - **盘中**：`sector_flow_tick`（`sector-flow-live` 每 5 分钟一拍的全市场逐只快照）
+      实时聚合，`source="local"`、`as_of` 是那一拍的采集时点；
+    - **收盘后**：`sector_daily` 15:25 定格值（`source="sector_daily"`）——只要今天这
+      kind 已经落库，就以它为准，盘中值和收盘值不会同一天并存。
+
+    读路径**只查库**，不现场打上游：后续接更多 agent 也不会放大东财压力
+    （owner 2026-11-27 明确要求）。
+    """
+
+    def __init__(
+        self,
+        repo_scope: RepoScope,
+        *,
+        clock: Callable[[], datetime] = now_cn,
+        live_max_age_seconds: float = DEFAULT_LIVE_MAX_AGE_SECONDS,
+    ) -> None:
         self._repo_scope = repo_scope
+        self._clock = clock
+        self._live_max_age = live_max_age_seconds
 
-    async def execute(self, *, kind: str = "industry", limit: int = 8) -> ToolResult:
+    async def execute(
+        self, *, kind: str = "industry", limit: int = 8, now: datetime | None = None
+    ) -> ToolResult:
+        moment = to_cn(now or self._clock())
+        today = trade_date_of(moment)
+        limit = max(int(limit), 1)
         async with self._repo_scope() as repo:
-            fact = await repo.sector_water(kind=kind, limit=limit)  # type: ignore[attr-defined]
+            latest_daily = await repo.sector_daily_latest(kind=kind)  # type: ignore[attr-defined]
+            if latest_daily is not None and latest_daily >= today:
+                return await self._closing(repo, kind=kind, limit=limit, day=latest_daily)
+
+            captured_at = await repo.latest_sector_flow_capture(trade_date=today)  # type: ignore[attr-defined]
+            if live_capture_usable(
+                captured_at=captured_at, now=moment, max_age_seconds=self._live_max_age
+            ):
+                live = await self._live(
+                    repo, kind=kind, limit=limit, today=today, captured_at=captured_at
+                )
+                if live is not None:
+                    return live
+
+            closing = await self._closing(repo, kind=kind, limit=limit, day=latest_daily)
+        if closing.ok:
+            closing.fact["live_gap"] = "sector_water.live_unavailable"
+            closing.fact["live_gap_detail"] = (
+                f"{today} 没有新鲜的全市场快照（sector-flow-live 未跑或落库失败），"
+                "下面是最近一个收盘定格"
+            )
+        return closing
+
+    async def _closing(
+        self, repo: object, *, kind: str, limit: int, day: date_type | None
+    ) -> ToolResult:
+        fact = await repo.sector_water(kind=kind, limit=limit)  # type: ignore[attr-defined]
         if not fact.get("boards"):
-            return ToolResult.missing("sector_water.empty", as_of=now_utc())
-        return ToolResult.ok_result(fact, as_of=now_utc(), evidence=f"sector_daily {fact['kind']}")
+            return ToolResult.missing(
+                "sector_water.empty",
+                as_of=now_utc(),
+                evidence="sector_daily（收盘 15:25 定格）+ sector_flow_tick（盘中 5 分钟快照）",
+            )
+        fact["data_source"] = "sector_daily"
+        fact["source"] = "sector_daily"
+        as_of = combine_cn(day, time(15, 25)) if day is not None else now_utc()
+        return ToolResult.ok_result(
+            fact, as_of=as_of, evidence=f"sector_daily {fact['kind']}（收盘定格）"
+        )
+
+    async def _live(
+        self,
+        repo: object,
+        *,
+        kind: str,
+        limit: int,
+        today: date_type,
+        captured_at: datetime,
+    ) -> ToolResult | None:
+        board = await repo.sector_live_board_amounts(captured_at=captured_at)  # type: ignore[attr-defined]
+        history = await repo.sector_share_history(kind=kind, before=today)  # type: ignore[attr-defined]
+        fact = live_sector_water(
+            amounts=board["amounts"],
+            board_names=board["names"],
+            board_kinds=board["kinds"],
+            history=history,
+            kind=kind,
+            limit=limit,
+        )
+        if not fact["boards"]:
+            return None
+        fact["trade_date"] = today.isoformat()
+        fact["captured_at"] = jsonable(captured_at)
+        fact["data_source"] = "sector_flow_tick"
+        fact["source"] = "local"
+        return ToolResult.ok_result(
+            fact,
+            as_of=to_cn(captured_at),
+            evidence=(
+                f"sector_flow_tick {kind}（盘中 5 分钟全市场快照，Σ成分股成交额 ÷ "
+                f"同 kind 板块成交额之和；crowd 分母为最近 {WATER_HISTORY_DAYS} 个交易日收盘 share 均值）"
+            ),
+        )
 
 
 # 同题去重的主源顺序：财联社题材最全 > 华尔街见闻 > 同花顺

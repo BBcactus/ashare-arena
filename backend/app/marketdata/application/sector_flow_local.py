@@ -25,7 +25,7 @@ import time as _time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Protocol
 
 from app.marketdata.domain.models import FlowTick, MarketFlowTickBatch, SectorFlow
@@ -41,8 +41,8 @@ SESSION_WINDOWS: tuple[tuple[time, time], ...] = (
     (time(13, 0), time(15, 0)),
 )
 
-#: 默认 5 分钟一轮（`settings.sector_live_interval_seconds` 可改）。
-DEFAULT_POLL_SECONDS = 300.0
+#: 默认 2 分钟一轮（owner 2026-11-27 定；`settings.sector_live_interval_seconds` 可改）。
+DEFAULT_POLL_SECONDS = 120.0
 
 #: 缓存硬过期：超过这个年龄的快照直接丢掉（防止进程常驻攒住隔夜的旧值）。
 SNAPSHOT_TTL_SECONDS = 1800.0
@@ -112,6 +112,19 @@ RECON_MIN_ABS = Decimal(50000000)
 
 #: 对拍留档天数（连续 5 天，作为切换信心）。
 RECON_KEEP_DAYS = 5
+
+#: 盘中水位：crowd 分母只能来自已收盘 `sector_daily` 的近 N 日 share（不足就不给值）。
+WATER_HISTORY_DAYS = 5
+#: share 精度与 `upsert_sector_daily` 一致（0.0001 = 0.01 个百分点），早晚切换不因精度跳变。
+WATER_SHARE_QUANT = Decimal("0.0001")
+#: crowd 精度与 `SqlSyncRepository.sector_water` 一致。
+WATER_CROWD_QUANT = Decimal("0.001")
+#: 午休（11:30–13:00）没有新数据，但仍可读上午最后一拍；上限 90 分钟，跨过午休即失效。
+LUNCH_MAX_AGE_SECONDS = 90 * 60
+
+GAP_WATER_DYNAMIC = "sector_water.dynamic_members"
+GAP_WATER_HISTORY = "sector_water.history_short"
+GAP_WATER_NO_AMOUNT = "sector_water.no_amount"
 
 #: 对拍明细里最多列多少个板块（其余只计数，避免响应体炸开）。
 RECON_DETAIL_LIMIT = 20
@@ -392,6 +405,19 @@ class SectorLiveSourcePort(Protocol):
 
     def cached_snapshot(self, *, now: datetime | None = None) -> SectorFlowSnapshot | None: ...
 
+    async def persist_ticks(
+        self,
+        *,
+        trade_date: date,
+        captured_at: datetime,
+        ticks: Mapping[str, FlowTick],
+    ) -> int:
+        """一拍逐只快照落 `sector_flow_tick`（盘中水位的唯一数据源）；返回写入行数。
+
+        失败不抛：返回 0，由调用侧记 gap（内存快照仍然可用，水位退回 gap 不给旧值）。
+        """
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class PollResult:
@@ -401,6 +427,7 @@ class PollResult:
     as_of: datetime | None = None
     snapshot: SectorFlowSnapshot | None = None
     gaps: tuple[str, ...] = ()
+    persisted_ticks: int = 0
 
     def to_payload(self) -> dict:
         payload: dict = {
@@ -408,6 +435,7 @@ class PollResult:
             "skipped": self.skipped,
             "trade_date": self.trade_date.isoformat() if self.trade_date else None,
             "as_of": jsonable(self.as_of),
+            "persisted_ticks": self.persisted_ticks,
         }
         if self.snapshot is not None:
             payload.update(
@@ -429,11 +457,12 @@ class PollResult:
 
 
 class PollSectorFlow:
-    """盘中每 N 秒一拍：全市场个股资金流 → 内存板块快照（不落库）。
+    """盘中每 N 秒一拍：全市场个股资金流 → 逐只快照落库 + 板块聚合放内存。
 
     与 `pulse` 完全解耦（各占自己的 interval job 名）：这里每拍只抓一次全市场 `ulist`
     （56 批×100 只），复用东财适配器的连接池与限流；单批失败只记 `stale_codes`，
-    整轮失败也不抛穿调度器（由调用侧记日志）。
+    整轮失败也不抛穿调度器（由调用侧记日志）。落库的是**逐只**原始值（`sector_flow_tick`），
+    板块水位读路径从库里聚合——板块级可以从个股级算出来，反过来不行。
     """
 
     NAME = "sector-flow-live"
@@ -512,15 +541,29 @@ class PollSectorFlow:
         if closing:
             self._closing_round_done = today
 
+        persisted = 0
+        if batch.ticks:
+            persisted = await self._port.persist_ticks(
+                trade_date=today, captured_at=moment, ticks=batch.ticks
+            )
+
         gaps: list[str] = []
         if not batch.ticks:
             gaps.append("sector_flow.tick_empty")
+        elif persisted == 0:
+            # 落库失败不影响内存快照（资金流仍可读），但盘中水位读不到这一拍，必须报出来
+            gaps.append("sector_flow.tick_not_persisted")
         if batch.failed_batches:
             gaps.append(f"sector_flow.batch_failed:{batch.failed_batches}")
         if batch.stale_codes:
             gaps.append(f"sector_flow.stale_from_previous:{batch.stale_codes}")
         return PollResult(
-            ran=True, trade_date=today, as_of=moment, snapshot=snapshot, gaps=tuple(gaps)
+            ran=True,
+            trade_date=today,
+            as_of=moment,
+            snapshot=snapshot,
+            gaps=tuple(gaps),
+            persisted_ticks=persisted,
         )
 
 
@@ -918,6 +961,168 @@ def _mark_not_derived(flow: SectorFlow, reason: str) -> SectorFlow:
     level = dict(flow.level or {})
     level.update({"flow_derived": False, "local_gap": reason})
     return replace(flow, level=level)
+
+
+# ---------------------------------------------------------------- 盘中板块水位
+
+
+@dataclass(frozen=True, slots=True)
+class SectorWaterRow:
+    """一个板块的盘中水位。`gap` 非空 = share 没算出来；`crowd_gap` = crowd 没算出来。"""
+
+    board_code: str
+    board_name: str
+    kind: str
+    amount: Decimal | None = None
+    share: Decimal | None = None
+    crowd: Decimal | None = None
+    crowd_base: Decimal | None = None
+    crowd_days: int = 0
+    rank: int = 0
+    gap: str | None = None
+    crowd_gap: str | None = None
+
+    def to_payload(self) -> dict:
+        payload: dict = {
+            "board_code": self.board_code,
+            "board_name": self.board_name,
+            "kind": self.kind,
+            "share": None if self.share is None else round(float(self.share), 4),
+            "crowd": None if self.crowd is None else round(float(self.crowd), 3),
+            "crowd_base": None if self.crowd_base is None else round(float(self.crowd_base), 4),
+            "crowd_days": self.crowd_days,
+            "amount": jsonable(self.amount),
+            "rank": self.rank,
+        }
+        if self.gap:
+            payload["gap"] = self.gap
+        if self.crowd_gap:
+            payload["crowd_gap"] = self.crowd_gap
+        return payload
+
+
+def live_sector_water(
+    *,
+    amounts: Mapping[str, Decimal],
+    board_names: Mapping[str, str],
+    board_kinds: Mapping[str, str],
+    history: Mapping[str, Sequence[Decimal]],
+    kind: str = "industry",
+    limit: int = 8,
+) -> dict:
+    """盘中水位：Σ成分股成交额 → share / crowd（与收盘 `sector_daily` 同口径）。
+
+    **share 分母 = 同 kind 全部板块（含动态板块）成交额之和**，与
+    `SqlSyncRepository.upsert_sector_daily` 的 `total = Σ amount` 逐字对齐（11-27 实测：
+    行业板块本地聚合/收盘 = 0.9999，概念含动态板块 = 1.0311）。分母里含动态板块是必须的：
+    概念板块若只按静态板块求和，share 会整体虚高 20%+，收盘切换时断崖式跳变。
+
+    **动态板块自己不给水位**：成分名单每天重算（昨日连板/大盘股这类），对不上当天快照，
+    硬算出来的值会让 agent 误判；只借它进分母，那几行照旧 gap。
+
+    **crowd 分母只用已收盘的 `sector_daily` 历史**：盘中当天的实时 share 不能进均值，
+    否则 crowd 恒等于 1。历史不足 5 日给 `None` + `crowd_gap`，不编造。
+    """
+    scoped = {
+        board_code: amount
+        for board_code, amount in amounts.items()
+        if board_kinds.get(board_code) == kind
+    }
+    denominator = sum(scoped.values(), Decimal(0))
+
+    rows: list[SectorWaterRow] = []
+    skipped_dynamic = 0
+    for board_code, amount in scoped.items():
+        name = board_names.get(board_code) or board_code
+        if is_dynamic_board(name):
+            skipped_dynamic += 1
+            rows.append(
+                SectorWaterRow(
+                    board_code=board_code,
+                    board_name=name,
+                    kind=kind,
+                    gap=GAP_WATER_DYNAMIC,
+                    crowd_gap=GAP_WATER_DYNAMIC,
+                )
+            )
+            continue
+        share: Decimal | None = None
+        gap: str | None = None
+        if denominator > 0:
+            share = (amount / denominator).quantize(WATER_SHARE_QUANT, rounding=ROUND_HALF_UP)
+        else:
+            gap = GAP_WATER_NO_AMOUNT
+
+        shares = tuple(history.get(board_code) or ())
+        base: Decimal | None = None
+        if len(shares) >= WATER_HISTORY_DAYS:
+            base = sum(shares, Decimal(0)) / Decimal(len(shares))
+        crowd = (
+            (share / base).quantize(WATER_CROWD_QUANT, rounding=ROUND_HALF_UP)
+            if share is not None and base is not None and base > 0
+            else None
+        )
+        rows.append(
+            SectorWaterRow(
+                board_code=board_code,
+                board_name=name,
+                kind=kind,
+                amount=amount,
+                share=share,
+                crowd=crowd,
+                crowd_base=base,
+                crowd_days=len(shares),
+                gap=gap,
+                crowd_gap=None if crowd is not None else GAP_WATER_HISTORY,
+            )
+        )
+
+    ranked = sorted(
+        (row for row in rows if row.share is not None),
+        key=lambda row: row.share,
+        reverse=True,
+    )
+    top = [replace(row, rank=index) for index, row in enumerate(ranked[: max(limit, 1)], 1)]
+    falling = [row for row in rows if row.share is None]
+    return {
+        "kind": kind,
+        "boards": [row.to_payload() for row in top],
+        "falling": [row.to_payload() for row in falling[: max(limit, 1)]],
+        "board_count": len(scoped),
+        "denominator": jsonable(denominator),
+        "history_days": WATER_HISTORY_DAYS,
+        "skipped_dynamic": skipped_dynamic,
+    }
+
+
+def live_capture_usable(
+    *,
+    captured_at: datetime | None,
+    now: datetime,
+    max_age_seconds: float = DEFAULT_POLL_SECONDS * 2,
+) -> bool:
+    """某一拍快照现在还能不能当「实时」用。
+
+    盘中最多容忍两拍（`max_age_seconds`，默认 10 分钟）；午休没有新拍卖 90 分钟，
+    上午最后一拍仍可读，但**跨过午休**（11:30 之后太久）就失效；15:00 之后到
+    `sector_daily` 定格之前沿用最后一拍（上限 `SNAPSHOT_TTL_SECONDS`），保证收盘后
+    不会因为「数据太旧」而整段空缺。
+    """
+    if captured_at is None:
+        return False
+    captured = to_cn(captured_at)
+    moment = to_cn(now)
+    if captured.date() != moment.date():
+        return False
+    age = (moment - captured).total_seconds()
+    if age < 0:
+        return False
+    clock = moment.time()
+    if time(11, 30) < clock < time(13, 0):
+        return age <= LUNCH_MAX_AGE_SECONDS
+    if clock > time(15, 0):
+        return age <= SNAPSHOT_TTL_SECONDS
+    return age <= max_age_seconds
 
 
 class SectorLocalReadPort(Protocol):

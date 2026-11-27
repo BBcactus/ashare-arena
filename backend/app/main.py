@@ -78,6 +78,7 @@ from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SEC
 from app.marketdata.application.collect_news import CollectNews
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
+from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTicks
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
 from app.marketdata.domain.snapshot import (
     SCOPE_ACTIVE,
@@ -374,6 +375,19 @@ async def lifespan(app: FastAPI):
             ).to_dict()
 
     scheduler.add_daily_job("intraday-purge", time(16, 35), _purge_intraday)
+
+    # 盘中逐只资金流快照（item 270）：一天约 27 万行，只留最近几天；
+    # 排在 intraday-purge 之后，避开收盘采集与对拍（15:45）。
+    async def _purge_sector_flow_ticks() -> dict:
+        async with session_scope() as session:
+            return (
+                await PurgeSectorFlowTicks(
+                    SqlSyncRepository(session),
+                    retention_days=settings.sector_flow_tick_retention_days,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job("sector-flow-tick-purge", time(16, 36), _purge_sector_flow_ticks)
 
     # Agent 上下文保留期（item 243 S5）：run_prompt 正文与 tool_result 大字段超期后
     # 置空/截断，元数据全留；**不删行**。排在凌晨 04:10，避开采集与盘中。

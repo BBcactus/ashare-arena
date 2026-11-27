@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
 from app.marketdata.domain.models import (
@@ -200,6 +201,22 @@ class SyncRepository(Protocol):
     async def upsert_market_intraday(self, row, *, ingested_at) -> int: ...
 
     async def delete_market_intraday_before(self, cutoff: date) -> int: ...
+
+    async def persist_sector_flow_ticks(
+        self, *, trade_date, captured_at, ticks, ingested_at
+    ) -> int: ...
+
+    async def delete_sector_flow_ticks_before(self, cutoff: date) -> int: ...
+
+    async def sector_daily_latest(self, *, kind: str) -> date | None: ...
+
+    async def latest_sector_flow_capture(self, *, trade_date: date) -> datetime | None: ...
+
+    async def sector_live_board_amounts(self, *, captured_at) -> dict: ...
+
+    async def sector_share_history(
+        self, *, kind: str, before: date, days: int = 5
+    ) -> dict[str, list[Decimal]]: ...
 
     async def upsert_margin_trade(self, row, *, ingested_at) -> int: ...
 

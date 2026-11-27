@@ -109,7 +109,7 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261241_glance01"], heads
+    assert heads == ["20261242_water01"], heads
 
 
 def test_context_session_id_sits_on_watch_price() -> None:
@@ -134,6 +134,12 @@ def test_proactive_glance_sits_on_agent_output() -> None:
     """item 265：订阅回填（无 DDL），挂在链尾（agent_output 之后）。"""
     revisions, _ = _chain()
     assert revisions["20261241_glance01"] == "20261240_output01"
+
+
+def test_sector_flow_tick_sits_on_proactive_glance() -> None:
+    """item 270：盘中逐只资金流快照表 sector_flow_tick，挂在链尾（glance01 之后，只加表）。"""
+    revisions, _ = _chain()
+    assert revisions["20261242_water01"] == "20261241_glance01"
 
 
 def test_channel_skill_version_sits_on_agent_task() -> None:

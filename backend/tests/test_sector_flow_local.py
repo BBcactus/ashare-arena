@@ -235,6 +235,7 @@ class _PollPort:
         self.reference_calls = 0
         self.fetch_calls = 0
         self.snapshots: list[SectorFlowSnapshot] = []
+        self.persisted: list[dict] = []
 
     async def load_reference(self, trade_date: date) -> SectorReference:
         self.reference_calls += 1
@@ -255,6 +256,12 @@ class _PollPort:
 
     def cached_snapshot(self, *, now: datetime | None = None) -> SectorFlowSnapshot | None:
         return self.snapshots[-1] if self.snapshots else None
+
+    async def persist_ticks(self, *, trade_date, captured_at, ticks) -> int:
+        self.persisted.append(
+            {"trade_date": trade_date, "captured_at": captured_at, "ticks": dict(ticks)}
+        )
+        return len(ticks)
 
 
 @pytest.fixture(autouse=True)
@@ -295,6 +302,34 @@ async def test_poll_runs_in_session_and_stores_snapshot() -> None:
     assert snapshot.as_of == _at(10, 5)
     assert snapshot.boards["BK0475"].main_net == Decimal(200)
     assert result.to_payload()["derived_boards"] == 1
+
+
+async def test_poll_persists_each_capture() -> None:
+    """每一拍都要落 `sector_flow_tick`：盘中水位只从库里读，不落库就没有实时值。"""
+    port = _PollPort()
+    result = await PollSectorFlow(port, interval_seconds=300).execute(now=_at(10, 5))
+
+    assert result.persisted_ticks == 2
+    assert len(port.persisted) == 1
+    assert port.persisted[0]["trade_date"] == DAY
+    assert port.persisted[0]["captured_at"] == _at(10, 5)
+    assert set(port.persisted[0]["ticks"]) == {"600519", "000001"}
+    assert result.to_payload()["persisted_ticks"] == 2
+
+
+async def test_poll_reports_gap_when_capture_not_persisted() -> None:
+    """落库失败：内存快照照旧可用，但必须报 gap，不能让水位静默读到旧值。"""
+
+    class _FailingPort(_PollPort):
+        async def persist_ticks(self, *, trade_date, captured_at, ticks) -> int:
+            return 0
+
+    port = _FailingPort()
+    result = await PollSectorFlow(port).execute(now=_at(10, 5))
+
+    assert result.ran is True
+    assert result.gaps == ("sector_flow.tick_not_persisted",)
+    assert port.snapshots[-1].boards["BK0475"].flow_derived is True
 
 
 async def test_poll_reports_batch_gaps() -> None:
@@ -623,8 +658,8 @@ async def test_get_market_flow_ticks_parses_f62_f6_f3() -> None:
         "data": {
             "total": 2,
             "diff": [
-                {"f12": "600519", "f62": 120000, "f6": 3000000, "f3": 2.35},
-                {"f12": "000001", "f62": -5000, "f6": 1000000, "f3": -0.42},
+                {"f12": "600519", "f62": 120000, "f6": 3000000, "f3": 2.35, "f2": 1688.5},
+                {"f12": "000001", "f62": -5000, "f6": 1000000, "f3": -0.42, "f2": "-"},
             ],
         },
     }
@@ -647,4 +682,6 @@ async def test_get_market_flow_ticks_parses_f62_f6_f3() -> None:
     assert batch.ticks["600519"].amount == Decimal(3000000)
     assert batch.ticks["600519"].change_pct == Decimal("0.023500")
     assert batch.ticks["000001"].change_pct == Decimal("-0.004200")
-    assert seen[0].url.params["fields"].split(",")[-2:] == ["f6", "f3"]
+    assert batch.ticks["600519"].price == Decimal("1688.5")
+    assert batch.ticks["000001"].price is None  # "-" 不是 0，缺就 None
+    assert seen[0].url.params["fields"].split(",")[-3:] == ["f6", "f3", "f2"]

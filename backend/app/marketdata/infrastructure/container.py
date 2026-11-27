@@ -344,7 +344,8 @@ class MarketDataContainer:
         self.sector_live = LocalSectorFlowAdapter(
             market_repo_scope,
             self.eastmoney,
-            max_age_seconds=max(s.sector_live_interval_seconds * 2, 600.0),
+            # 两拍（2 分钟一拍 → 4 分钟）算「还在更新」，退一步也留 4 分钟下限。
+            max_age_seconds=max(s.sector_live_interval_seconds * 2, 240.0),
         )
         self.poll_sector_flow = PollSectorFlow(
             self.sector_live, interval_seconds=s.sector_live_interval_seconds
@@ -407,7 +408,10 @@ class MarketDataContainer:
         self.get_limit_up_dates = GetLimitUpDates(market_repo_scope)
         self.get_seal_day = GetSealDay(market_repo_scope)
         self.get_seal_series = GetSealSeries(market_repo_scope)
-        self.get_sector_water = GetSectorWater(market_repo_scope)
+        self.get_sector_water = GetSectorWater(
+            market_repo_scope,
+            live_max_age_seconds=max(s.sector_live_interval_seconds * 2, 240.0),
+        )
         self.get_sector_board = GetSectorBoard(market_repo_scope)
         self.get_sector_pool = GetSectorPool(market_repo_scope)
         self.get_sector_profile = GetSectorProfile(market_repo_scope)
