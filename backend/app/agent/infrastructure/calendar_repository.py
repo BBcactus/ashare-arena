@@ -28,9 +28,10 @@ from app.agent.domain.calendar import (
     agenda_entry_kind,
 )
 from app.agent.infrastructure.models import AgendaItem, Note, Plan
+from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.shared.events.domain.render import first_sentence, render_event, render_wake
-from app.shared.events.infrastructure.models import RunRecord
+from app.shared.events.infrastructure.models import Event, RunRecord, WakeQueue
 from app.shared.kernel.time import to_cn
 from app.trading.infrastructure.models import AccountEquityDaily, AgentAccountBinding
 
@@ -166,7 +167,9 @@ class SqlCalendarRepository:
     ) -> list[CalendarEntry]:
         rows = (
             await self.session.execute(
-                select(Note.id, Note.agent_id, Note.subject, Note.created_at).where(
+                select(
+                    Note.id, Note.agent_id, Note.subject, Note.claim, Note.evidence, Note.created_at
+                ).where(
                     Note.agent_id.in_(agent_ids),
                     Note.created_at >= start,
                     Note.created_at < end,
@@ -183,6 +186,8 @@ class SqlCalendarRepository:
                 at=row.created_at,
                 status=None,
                 source="note",
+                body=row.claim,
+                details={"evidence": row.evidence},
             )
             for row in rows
         ]
@@ -200,6 +205,10 @@ class SqlCalendarRepository:
                     AgendaItem.status,
                     AgendaItem.created_by,
                     AgendaItem.body,
+                    Note.claim.label("result"),
+                ).outerjoin(
+                    Note,
+                    and_(Note.id == AgendaItem.result_note_id, Note.agent_id == AgendaItem.agent_id),
                 ).where(
                     AgendaItem.agent_id.in_(agent_ids),
                     AgendaItem.due_at >= start,
@@ -228,6 +237,13 @@ class SqlCalendarRepository:
                     source="agenda_item",
                     created_by=created_by,
                     body=row.body,
+                    details={
+                        "result": row.result,
+                        "origin": created_by,
+                        "event_type": event_type,
+                        "event_name": render_event(event_type, {})[0] if event_type else None,
+                        "event_summary": str(row.question) if event_type else None,
+                    },
                 )
             )
         return entries
@@ -244,6 +260,11 @@ class SqlCalendarRepository:
                     Plan.status,
                     Plan.created_at,
                     Plan.expiry,
+                    Plan.evidence,
+                    Plan.triggers,
+                    Plan.sizing,
+                    Plan.stop,
+                    Plan.invalidations,
                 ).where(
                     Plan.agent_id.in_(agent_ids),
                     or_(
@@ -253,14 +274,29 @@ class SqlCalendarRepository:
                 )
             )
         ).all()
+        # Reuse the plan endpoint's audit reader; one batch for the whole range.
+        changes = await SqlAgentRepository(self.session).list_plan_status_changes(
+            [row.plan_id for row in rows]
+        )
+        latest = {change.plan_id: change for change in changes}
         entries: list[CalendarEntry] = []
         for row in rows:
+            change = latest.get(row.plan_id)
             common = {
                 "kind": CalendarEntryKind.PLAN,
                 "agent_id": int(row.agent_id),
                 "agent_name": names.get(int(row.agent_id), ""),
                 "status": str(row.status),
                 "source": "plan",
+                "body": str(row.thesis),
+                "details": {
+                    "reason": change.reason if change and change.to_status == row.status else None,
+                    "evidence": row.evidence,
+                    "triggers": row.triggers,
+                    "sizing": row.sizing,
+                    "stop": row.stop,
+                    "invalidations": row.invalidations,
+                },
             }
             if start <= row.created_at < end:
                 entries.append(
@@ -296,6 +332,8 @@ class SqlCalendarRepository:
                     RunRecord.outcome,
                     RunRecord.origin,
                     RunRecord.started_at,
+                    RunRecord.session_id,
+                    RunRecord.failure_reason,
                 ).where(
                     RunRecord.agent_id.in_(agent_ids),
                     RunRecord.started_at >= start,
@@ -308,6 +346,21 @@ class SqlCalendarRepository:
                 )
             )
         ).all()
+        wake_ids = [
+            int(row.session_id[5:])
+            for row in rows
+            if row.session_id.startswith("wake:") and row.session_id[5:].isdigit()
+        ]
+        event_by_session = {}
+        if wake_ids:
+            events = (
+                await self.session.execute(
+                    select(WakeQueue.id, Event.type, Event.payload)
+                    .join(Event, Event.id == WakeQueue.event_id)
+                    .where(WakeQueue.id.in_(wake_ids), WakeQueue.agent_id.in_(agent_ids))
+                )
+            ).all()
+            event_by_session = {f"wake:{event.id}": event for event in events}
         return [
             CalendarEntry(
                 kind=CalendarEntryKind.WAKE,
@@ -318,9 +371,22 @@ class SqlCalendarRepository:
                 at=row.started_at,
                 status=str(row.outcome or row.state),
                 source="run_record",
+                details={
+                    "outcome": row.outcome,
+                    "origin": row.origin,
+                    "reason": row.failure_reason,
+                    **self._wake_event_details(event_by_session.get(row.session_id)),
+                },
             )
             for row in rows
         ]
+
+    @staticmethod
+    def _wake_event_details(event) -> dict:
+        if event is None:
+            return {}
+        title, summary = render_event(event.type, event.payload)
+        return {"event_type": event.type, "event_name": title, "event_summary": summary}
 
     # ------------------------------------------------ CalendarEquityPort（只读）
 
