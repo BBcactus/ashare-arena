@@ -328,25 +328,36 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 ### 7.2 段的实际清单（与 `docs/agent-wake-flow.md` §4.1 对齐）
 
-| key | 标题 | source | 全量 | 续用 | 备注 |
-|---|---|---|---|---|---|
-| `who` | `## 一、你是谁` | `agent.me` | ✓ | — | **必稳段**：只有身份句 + 权限口径；brief / mandate / 授权一律不在这里（item 267-S1）。非交易角色走 `_who_non_trader` |
-| `role` | `**角色设定**`（无 `##` 编号） | `agent.me` | 有则 ✓ | — | **半稳段**：brief / 风格 / 持有周期 / 打法约束 + mandate 硬边界；空角色不出现；超出档位 `max_chars` 先截这一段 |
-| `playbook` | `## 这一轮怎么打` | `playbook`（listener 内置） | ✓ | — | **半稳段**：按事件类型选模板（`EVENT_PLAYBOOKS`：`human.directive` / `market.watch_hit` / `agent.proactive_glance` / `risk.*` / `trading.*` / `competition.*` / `schedule.*` / 默认），角色档位 `playbooks` 可覆盖同名条目 |
-| `situation` | `## 二、现在什么情况` | `wake.claim` | ✓ | — | **动态段**：来源 / 事件 / 会话号 / 时间 / 事件增量 / **授权块（held/full）** |
-| `tools` | `## 三、你能用什么工具` | `static.prompt` | ✓ | — | **必稳段**：静态常量，**必须与 `access` 无关**；非交易角色换 `_non_trader_tools` |
-| `owner_notes` | `## 四、owner 的持久指令（只读，不许改）` | `owner.notes` | 有则 ✓ | 有则 ✓ | **动态段**：来自本机 `--notes` 文件 |
+> **item 273 S1 起口径变了**：system 段 = 下面 11 段全部（`PROMPT_SECTION_KEYS`，
+> `STATIC_SECTION_KEYS == frozenset(PROMPT_SECTION_KEYS)`），判据从「静态文本哈希」换成
+> `rebuild_key`（见 §15.6）。「必稳 / 半稳」二分只在 S1 之前的历史记录里有效。
+
+| # | key | 标题 | source | 全量 | 续用 | 备注 |
+|---|---|---|---|---|---|---|
+| 1 | `platform` | `## 平台：A股模拟盘竞技场` | `static.prompt` | ✓ | — | 常量 `PLATFORM_SECTION`：虚拟资金、3 秒撮合、交易时段、受 mandate 约束、数据以工具为准 |
+| 2 | `who` | `## 你是谁` | `agent.me` | ✓ | — | 只有身份句 + 权限口径；brief / mandate / 授权不在这里。非交易角色走 `_who_non_trader` |
+| 3 | `owner` | `## 你的 owner 与账户` | `agent.environment` | 有则 ✓ | — | **条件段**：没 owner 快照就整段消失；只给 display_name 与本金池，实时数字指向 `account_query` |
+| 4 | `competition` | `## 比赛` | `contest.snapshot` | 有则 ✓ | — | **条件段**：没 active 参赛整段消失；规则读 `contest.prompt_text`（版本化快照，标题降级嵌入）；>8 场截断给 `contest_list` 指针；账户映射异常记 gap |
+| 5 | `role` | `**角色设定**` | `agent.me` | 有则 ✓ | — | brief / 风格 / 持有周期 / 允许与禁止打法（mandate 已移到 `config`）；超出档位 `max_chars` 先截这一段 |
+| 6 | `playbook` | `## 这一轮怎么打` | `playbook`（listener 内置） | ✓ | — | 按事件类型选 `EVENT_PLAYBOOKS` 模板，角色档位 `playbooks` 可覆盖同名条目 |
+| 7 | `capabilities` | `## 你能做什么` | `agent.me` | ✓ | — | 六条：看 / 记 / 排 / 交易（可下单或只读）/ 本机 / 出网 + 技能包位置；由 `capabilities`、`trading_enabled`、`local_tools_allowed`、`allow_web` 拼 |
+| 8 | `tools` | `## 你能用什么工具` | `static.prompt` | ✓ | — | 静态常量，**必须与 `access` 无关**；非交易角色换 `_non_trader_tools` |
+| 9 | `subscriptions` | `## 你的订阅` | `agent.environment` | ✓ | — | `wake_policy` 快照：`on`（>12 条按域归并）/ `where` 摘要 / 优先级 |
+| 10 | `config` | `## 当前配置` | `agent.environment` + `agent.me` | ✓ | — | 角色 / 打法 / 附加打法 / mandate 四档 / 每日额度 / 自动执行 / 盯盘数 |
+| 11 | `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | — | `CLOSING_RULES`；续用轮不再重发（S1 起它也在 system 里） |
+| — | `situation` | `## 现在什么情况` | `wake.claim` | ✓ | — | **动态段**：来源 / 事件 / 会话号 / 时间 / 事件增量 / 授权块（held/full） |
+| — | `owner_notes` | `## owner 的持久指令（只读，不许改）` | `owner.notes` | 有则 ✓ | 有则 ✓ | **动态段**：来自本机 `--notes` 文件 |
 | `delta` | `## 新的一轮唤醒…` | `wake.claim` | — | ✓ | 来源/事件/会话号/时间/授权/角色提示 |
 | `handoff` | `## 交接摘要（上一会话已轮换…）` | `session.handoff` | 轮换轮才有 | — | 由 `daemon.py` 追加（`daemon.py:1125`），**不在 `build_prompt` 里**；内容是最近 8 条 DM（`ARENA_ACP_HANDOFF_TURNS`，单条截 500 字） |
-| `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | ✓ | **必稳段**：`CLOSING_RULES` |
+| — | `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | — | `CLOSING_RULES`；S1 起它也在 system 里，续用轮不再重发 |
 
 > 记忆（desk / 笔记）与最近事件**不再是段**（item 243-S4 起改由 `desk_get` / `note_list` / `event_list` 按需拉，
 > `situation` 只留计数与入口）。旧版这里的两行 `memory` / `recent` 已删除。
-> 必稳三段（`who` / `tools` / `closing`）= `STATIC_SECTION_KEYS`，决定 `static_fingerprint`，也是 system 通道发的全部内容；
-> `role` / `playbook` 只随用户消息走，改角色 brief 不再触发会话重建。
+> system 段 = `PROMPT_SECTION_KEYS` 的 11 段全部（`STATIC_SECTION_KEYS` 与它相等），session 内一次组装、
+> 之后逐字节不变；判据是 `rebuild_key`（`rebuild_fingerprint(me, competition_signature)`），不是静态文本哈希。
 
-> 续用只带 3 段（`delta`/`owner_notes`/`closing`），这正是「首次发送 vs 续用」在页面上的可见差异：
-> 同一个页面能算出「本轮省了 full 与 resume 的字数差」。
+> 续用只带动态段（`delta` / `owner_notes`，有交接轮再加 `handoff`），这正是「首次发送 vs 续用」在页面上的
+> 可见差异：同一个页面能算出「本轮省了 full 与 resume 的字数差」。
 
 **分段必须在 `daemon.py` 组装，不能只改 `prompt.py`**：`handoff` 是 `build_prompt` 之外追加的（`daemon.py:1125`），
 只改 `prompt.py` 会让轮换轮的分段丢掉最后一段，页面上「段区间不重叠、覆盖正文实质内容」这条自查就对不上。
@@ -676,7 +687,7 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   CLI 每轮新进程、绕不开每次都带 `--append-system-prompt`，那就把**文本本身**固定住：static 段只由
   角色骨架（`who`）/ 工具表 / 收尾契约决定（item 267-S1：mandate 与 brief 已移出，见 §15.5），
   不含时间、run id、会话号（`test_static_prompt_is_deterministic` 钉死）。
-- **system 段变了就换会话**：static 的指纹 `prompt.static_fingerprint(text)`（sha256 前 12 位）跟着会话记录走——
+- **system 段变了就换会话**：（item 273 S1 起这段换成 `rebuild_key`，见 §15.6；下面是当年的形状）static 的指纹 `prompt.static_fingerprint(text)`（sha256 前 12 位）跟着会话记录走——
   ACP 存在 `acp:<cli>` 紧凑 JSON 的 `sh` 字段，CLI 单独存在 `sh:<cli>` 键（裸键只放纯会话号，前端/服务端
   按纯字符串读）。每轮唤醒先比指纹：相等 → 复用、不注入；不等 → **不 resume，直接新开会话并注入**，并在
   本轮 progress 写「system 段变更（old→new），已换新会话」。老记录没有 `sh` 时按不一致处理（换一次会话），
@@ -775,7 +786,7 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
 静态前缀在两种事件类型、两种 `access` 下逐字节不变**——前缀缓存命中（每次省约 2.4 万 token）与
 「改角色不触发会话重建」（每次省约 18 万 token）都靠这条。
 
-- **三层归位**：必稳 = `who` / `tools` / `closing`（仍在 system 通道，参与 `static_fingerprint`）；
+- **三层归位**（**已被 item 273 S1 取代**：11 段全进 system、判据换 `rebuild_key`，见 §15.6）：必稳 = `who` / `tools` / `closing`（仍在 system 通道，参与 `static_fingerprint`）；
   半稳 = `role`（角色设定）+ `playbook`（这一轮怎么打），跟用户消息走、不进指纹；
   动态 = `situation`（含授权块）/ `owner_notes` / `delta`。
 - **`who` 只剩身份骨架**：一句身份 + 一句权限口径（「以 mandate 为准，越权会被拒单，不要自己推算」）。
@@ -799,6 +810,50 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   `human:directive`/full、`agent.proactive_glance`/held、`schedule.pre_plan`/full）static 逐字节相同且指纹相同；
   改 brief / 风格 / 打法 / mandate 后指纹不变（动态变）；`who/tools/closing` 里不含 access、角色文本、mandate 数字；
   必留段在最小 profile 下仍出现；半稳截断不碰必稳段；打法模板按事件类型切换。全量门禁与输出见 `docs/changelog.md`。
+
+## 15.6 实现注记（item 273 S1，2026-11-27）：system 组装 11 段 + `rebuild_key`
+
+设计稿 `docs/design/system-prompt-composition.md` §8 S1。目标：agent 一醒来就知道「我是谁、给谁打工、
+有多少钱、在比什么赛、能干什么、订阅了什么、边界在哪」，这些**全部进 system**，session 内一次组装、
+之后逐字节不变（前缀缓存）；**要不要重建**改由 `rebuild_key` 判，不再看静态文本。
+
+- **11 段**（`backend/app/agent/listener/prompt.py` 的 `PROMPT_SECTION_KEYS`，顺序即渲染顺序）：
+  `platform` → `who` → `owner` → `competition` → `role` → `playbook` → `capabilities` → `tools` →
+  `subscriptions` → `config` → `closing`。`STATIC_SECTION_KEYS = frozenset(PROMPT_SECTION_KEYS)`；
+  `DYNAMIC_SECTION_KEYS` = `situation` / `market_stream` / `event_delta` / `config_delta` /
+  `capital_delta` / `owner_notes` / `handoff`（后四个是 S2/S3 的预留键）。标题全部去编号。
+- **`owner` / `competition` 是条件段**：没有快照就整段不出现（连标题都没有），不硬凑。
+- **`competition` 不新造规则文案**：直接读 `contest.prompt_text`（版本化快照，`prompt_version` 一起渲染），
+  一级标题去掉、`##`→`####` 嵌入；无 active 参赛返回空串；多赛事按 `(start_date, contest_id)` 排序，
+  超 8 场只展开最近 8 场 + `contest_list` 指针；`ContestEntry.account_id` 映射坏了记 gap 行（不静默丢一场）。
+- **数据来源**：`GET /api/v1/agent/environment`（`backend/app/identity/infrastructure/agent_environment.py`
+  的 `environment_snapshot`，只组装时调一次）给 owner / 本金池 / 比赛账户 / 订阅 / 配置；
+  `GET /api/v1/agent/environment/rebuild-key`（`contest_rows`，轻查询，不读 `prompt_text`）每轮调。
+  后者仅返回 `competition_signature`，避免每轮把规则全文搬一遍。
+- **`rebuild_key`**：`rebuild_fingerprint(me, competition_signature)` = 对
+  `{v, role, role_kind, trading_enabled, capabilities, mandate, local_tools_allowed, allow_web,
+  owner_user_id, competition, sections, max_chars}` 做 `json.dumps(sort_keys)` 后 sha256 前 12 位。
+  **不含** brief / 打法文案 / 订阅 / 盯盘 / 净值名次——这些变只通知（S2a），不重建（owner 拍板：
+  不为文案更新扔掉 18 万 token 前缀缓存）。`PROMPT_BUILD_VERSION = 1`，段结构再变就 +1。
+- **`competition_signature`**：每场取 `(contest_id, account_id, account_name, prompt_version)`，
+  按 `(contest_id, account_id or 0)` 排序后哈希；无参赛 = 空串。报名 / 退赛 / 结算 / 换比赛账户 /
+  规则升版 → 签名变 → 重建；赛事改名、净值名次资金变 → 不变。
+- **会话记录**：`SessionRecord.static_hash` → `rebuild_key`，紧凑 JSON 键 `"sh"` → `"rk"`，
+  CLI 裸键前缀 `sh:` → `rk:`；`decode_record` 读 `data.get("rk", data.get("sh", ""))`——老记录存的是
+  静态文本哈希，算法不同必然不相等 → **每个 agent 首次唤醒换一次会话**（预期的一次性成本）。
+- **续用不再发静态段**：`build_resume_sections` 只发 `delta` + `owner_notes`（含 `closing` 也不发了，
+  它在 system 里）；`handoff` 仍由 `daemon.py` 追加。
+- **验证**：`backend/tests/test_prompt_layering.py`（22 条：`rebuild_key` 跨唤醒来源稳定、权限/账户/参赛变必重建、
+  文案与订阅变不重建）、`test_prompt_environment_sections.py`（19 条：条件段、排序截断、坏映射记 gap、
+  签名口径）、`test_prompt_rebuild_key.py`（12 条，替代已删除的 `test_prompt_static_hash.py`）、
+  `test_prompt_system_channel.py` / `test_acp_session_reuse.py` / `test_listener.py` / `prompt_golden.json`
+  同步重生成。`python scripts/check_docs.py` 0 error。
+- **未做（后续片）**：S2a（`agent.config_changed` 事件 + `config_delta`）、S2b（资金/比赛事件 + `capital_delta`）、
+  S3（`event_delta` / `market_stream` 拆分）、S4（silent 行为）、S5（`run_record.summary`，本期不做）。
+- **已知风险**：①`playbook` 按事件类型取模板但仍属 system，复用的会话看到的是**首次组装那轮**的打法模板
+  （设计稿 §3.6 的既定取舍：不为文案换会话，S3 由 `event_delta` 纠正）；②`competition` 段会把规则全文带进
+  system（单场 >4000 字截断），赛事多的 agent 首次成本更高；③老 listener 不认识新端点 → 三个新段缺席，
+  prompt 仍可跑（`_owner_lines` / `_competition` 空串）。
 
 ## 16. 参考
 

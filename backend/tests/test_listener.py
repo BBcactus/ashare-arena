@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from app.agent.listener.acp.session_reuse import cli_rebuild_key
 from app.agent.listener.daemon import FileLock
 from app.agent.listener.prompt import (
     EventDelta,
@@ -15,6 +16,9 @@ from app.agent.listener.prompt import (
     split_prompt,
 )
 from app.agent.listener.runner import PRESETS, CliPreset, run_cli, run_cli_streaming
+
+#: 测试里 `_context` 的假重建键：fake_context 返回它，`_seed_rebuild_key` 存它。
+_REBUILD_KEY = "rk:test"
 
 
 @pytest.fixture(autouse=True)
@@ -55,7 +59,7 @@ def _ctx(**kwargs) -> WakeContext:
 def test_prompt_sections_are_in_order() -> None:
     prompt = build_prompt(_ctx())
 
-    marks = ["## 一、你是谁", "## 二、现在什么情况", "## 三、你能用什么工具", "## 收尾（必须）"]
+    marks = ["## 你是谁", "## 你能用什么工具", "## 收尾（必须）", "## 现在什么情况"]
     positions = [prompt.index(mark) for mark in marks]
     assert positions == sorted(positions)
     assert "阿武" in prompt
@@ -107,10 +111,10 @@ def test_prompt_includes_owner_rules_but_not_memory() -> None:
     """S4：记忆与事件不再注入（agent 用 desk_get / note_list / event_list 拉）。"""
     prompt = build_prompt(_ctx(), owner_notes="不追高，单票不超过 15%。")
 
-    assert "## 四、owner 的持久指令（只读，不许改）" in prompt
+    assert "## owner 的持久指令（只读，不许改）" in prompt
     assert "不追高，单票不超过 15%。" in prompt
     # 记忆段（desk / 笔记）与最近事件段都不在了
-    assert "## 四、上次你留了什么" not in prompt
+    assert "## 上次你留了什么" not in prompt
     assert "## 最近事件" not in prompt
 
 
@@ -326,8 +330,8 @@ class FakeTurnClient:
         self.say_calls = 0
         self.session_id = ""
         self.session_writes: list[str] = []
-        # `sh:<cli>` 键存的 static 段指纹（item 227）；与裸会话号互不覆盖
-        self.static_hashes: dict[str, str] = {}
+        # `rk:<cli>` 键存的会话重建键（item 273 S1 起；此前是 static 段指纹，item 227）
+        self.rebuild_keys: dict[str, str] = {}
         # prompt 审计上报（`_report_prompts` 的 payload 快照）
         self.reported: list[dict] = []
         # 最近对话（会话轮换的交接摘要从这里取；默认没有历史）
@@ -354,8 +358,8 @@ class FakeTurnClient:
         self.say_calls += 1
 
     async def cli_session(self, cli: str) -> str:
-        if cli.startswith("sh:"):
-            return self.static_hashes.get(cli, "")
+        if cli.startswith("rk:"):
+            return self.rebuild_keys.get(cli, "")
         return self.session_id
 
     async def chat_messages(self, limit: int = 8) -> list[dict]:
@@ -370,8 +374,8 @@ class FakeTurnClient:
     async def set_cli_session(
         self, cli: str, session_id: str, *, batch_id: str = ""
     ) -> None:
-        if cli.startswith("sh:"):
-            self.static_hashes[cli] = session_id
+        if cli.startswith("rk:"):
+            self.rebuild_keys[cli] = session_id
             return
         self.session_batch_id = batch_id
         self.session_id = session_id
@@ -467,7 +471,7 @@ async def test_run_session_uses_turn_events_when_batch_present(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-m4"}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (_ctx(event_payload={"batch_id": "turn-m4"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -535,7 +539,7 @@ async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypat
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-acp"}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (_ctx(event_payload={"batch_id": "turn-acp"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -567,7 +571,7 @@ async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypat
     assert record.stop_reason == "end_turn"
     # 没有可复用的上一轮会话：这次没请求 load，prompt 是全量（带身份段）
     assert seen["resume_session_id"] == ""
-    assert "## 一、你是谁" in str(seen["prompt"])
+    assert "## 你是谁" in str(seen["prompt"])
     assert client.batches[-1][1]["payload"]["timing"]["acp_session_reused"] is False
     # 传给 ACP 的 MCP 配置里要带竞技场端点与 session 头
     servers = seen["mcp_servers"]
@@ -598,7 +602,7 @@ async def test_run_session_acp_missing_adapter_writes_error(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-acp2"}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (_ctx(event_payload={"batch_id": "turn-acp2"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     listener._context = fake_context  # type: ignore[method-assign]
 
@@ -627,7 +631,7 @@ async def test_run_session_acp_unknown_transport_is_per_turn_error(tmp_path: Pat
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-acp3"}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (_ctx(event_payload={"batch_id": "turn-acp3"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     listener._context = fake_context  # type: ignore[method-assign]
 
@@ -668,7 +672,7 @@ def _auto_listener(tmp_path: Path, transport: str = "auto"):
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-auto"}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (_ctx(event_payload={"batch_id": "turn-auto"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     listener._context = fake_context  # type: ignore[method-assign]
     return listener, client
@@ -839,7 +843,7 @@ async def test_run_session_rejects_raw_stream_json_instead_of_done(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-m5"}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (_ctx(event_payload={"batch_id": "turn-m5"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -900,7 +904,7 @@ async def test_run_session_reports_token_usage_to_done(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (_ctx(event_payload={}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -956,7 +960,7 @@ async def test_run_session_reports_cutoff_usage_as_blocked(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (_ctx(event_payload={}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -993,7 +997,7 @@ async def test_run_session_falls_back_to_legacy_without_batch(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (_ctx(event_payload={}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -1389,14 +1393,12 @@ async def test_turn_writer_throttles_duplicate_progress() -> None:
     assert client.kinds() == ["progress"]
 
 
-def _seed_static_hash(client: FakeTurnClient, ctx: WakeContext, cli: str = "claude") -> None:
-    """模拟「上一轮存过同样的 system 段」：不种指纹的话 CLI 本轮会判定变更并换会话。"""
-    from app.agent.listener.acp.session_reuse import cli_static_key
-    from app.agent.listener.prompt import split_prompt, static_fingerprint
-
-    client.static_hashes[cli_static_key(cli)] = static_fingerprint(
-        split_prompt(ctx).static
-    )
+def _seed_rebuild_key(
+    client: FakeTurnClient, cli: str = "claude", key: str = _REBUILD_KEY
+) -> str:
+    """模拟「上一轮存过同样的配置键」：不种的话 CLI 本轮会判定变更并换会话。"""
+    client.rebuild_keys[cli_rebuild_key(cli)] = key
+    return key
 
 
 async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> None:
@@ -1427,10 +1429,10 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     client.session_id = "sid-old"
     listener.client = client
     ctx = _ctx(event_payload={"batch_id": "turn-r1"})
-    _seed_static_hash(client, ctx)
+    _seed_rebuild_key(client)
 
     async def fake_context(item):
-        return (ctx, EventDelta(window=2, new=2, since_last_wake=True))
+        return (ctx, EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -1446,7 +1448,7 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     assert "ashare-arena" in command[command.index("--mcp-config") + 1]
     # 续用走增量 prompt：不再有四段上下文
     assert "新的一轮唤醒" in str(seen["prompt"])
-    assert "## 一、你是谁" not in str(seen["prompt"])
+    assert "## 你是谁" not in str(seen["prompt"])
     # 工作目录稳定在 agent 级（否则 --resume 找不到会话）
     assert str(seen["cwd"]).endswith("agent-7")
     assert client.session_writes == ["sid-new"]
@@ -1487,10 +1489,10 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     client.session_id = "sid-dead"
     listener.client = client
     ctx = _ctx(event_payload={"batch_id": "turn-r2"})
-    _seed_static_hash(client, ctx)
+    _seed_rebuild_key(client)
 
     async def fake_context(item):
-        return (ctx, EventDelta(window=2, new=2, since_last_wake=True))
+        return (ctx, EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -1504,8 +1506,8 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     # 重跑 = 全新会话：静态段（你是谁/工具/收尾）走 system 通道，
     # 动态段（现在什么情况/上次留下什么）留在用户消息里（item 227）。
     assert commands[1][-2] == "--append-system-prompt"
-    assert "## 一、你是谁" in commands[1][-1]
-    assert "## 二、现在什么情况" in prompts[1]
+    assert "## 你是谁" in commands[1][-1]
+    assert "## 现在什么情况" in prompts[1]
     # 先清掉坏会话号，再写入新一轮的
     assert client.session_writes == ["", "sid-2"]
     assert client.kinds().count("reset") == 2  # 重跑前 reset，覆盖半截内容
@@ -1543,7 +1545,7 @@ async def test_run_session_cancel_writes_error_without_retry(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-c3"}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (_ctx(event_payload={"batch_id": "turn-c3"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
