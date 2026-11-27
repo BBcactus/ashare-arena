@@ -28,7 +28,8 @@ from app.agent.application.admin_agent_ops import (
     UpdateAgentStatus,
 )
 from app.agent.application.admin_binding import KEEP, UpdateAgentBinding
-from app.agent.domain.tool_capabilities import capability_of, visible_tool_names
+from app.agent.domain.tool_capabilities import split_tools
+from app.agent.domain.tool_capabilities import tool_item as _tool_item
 from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
@@ -503,53 +504,6 @@ async def admin_update_agent_binding(
             "playbook_id": after.playbook_id,
         }
     )
-
-
-def _first_line(description: str | None) -> str:
-    """工具描述是一段给模型看的长文本；列表里只留第一行做副标题。"""
-    for line in (description or "").splitlines():
-        if line.strip():
-            return line.strip()
-    return ""
-
-
-def _tool_item(tool: Any) -> dict[str, str]:
-    return {
-        "name": tool.name,
-        "description": _first_line(getattr(tool, "description", None)),
-        "capability": capability_of(tool.name),
-    }
-
-
-def split_tools(
-    tools: list[dict[str, str]],
-    capabilities: list[str],
-    trading_enabled: bool,
-) -> dict[str, list[dict[str, str]]]:
-    """把工具全集切成「可见 / owner 配置面未开 / 其它不可见」三栏。
-
-    纯函数，便于单测：可见判定只走 `visible_tool_names`（与 MCP `tools/list` 同一口径），
-    「为何不可见」只是给后台加的人话分类，不参与权限判断。
-    """
-    visible_names = set(
-        visible_tool_names(
-            [tool["name"] for tool in tools], capabilities, trading_enabled
-        )
-    )
-    visible = [tool for tool in tools if tool["name"] in visible_names]
-    locked = [
-        tool
-        for tool in tools
-        if tool["name"] not in visible_names
-        and tool["capability"] == CAP_STRATEGY_CONFIG
-    ]
-    hidden = [
-        tool
-        for tool in tools
-        if tool["name"] not in visible_names
-        and tool["capability"] != CAP_STRATEGY_CONFIG
-    ]
-    return {"visible": visible, "locked": locked, "hidden": hidden}
 
 
 @router.get("/agents/{agent_id}/tools")

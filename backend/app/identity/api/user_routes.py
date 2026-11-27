@@ -29,6 +29,7 @@ from app.agent.application.workspace import (
     WriteNote,
 )
 from app.agent.domain.models import AgendaStatus
+from app.agent.domain.tool_capabilities import split_tools, tool_item
 from app.agent.infrastructure.feed_repository import (
     SqlAgentActionRepository,
     SqlAgentEventRepository,
@@ -79,6 +80,11 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.agent_naming import mcp_server_name
 from app.shared.kernel.base_url import public_base
+from app.shared.kernel.capabilities import (
+    CAP_STRATEGY_CONFIG,
+    effective_capabilities,
+    has_explicit_capability,
+)
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
@@ -328,6 +334,58 @@ async def get_my_agent(user: UserDep, agent_id: int):
         "latest_at": to_beijing_iso(summary.latest_at) if summary.latest_at is not None else None,
     }
     return api_ok(payload)
+
+
+@router.get("/my/agents/{agent_id}/tools")
+async def my_agent_tools(user: UserDep, agent_id: int):
+    """我这个 agent 的 MCP 工具清单（只读，item 286）。
+
+    口径与 MCP `tools/list` 完全一致（`visible_tool_names` + 同一份有效能力），
+    全部已注册工具都列出并标 `visible`；`strategy_config_granted` 回答 owner 配置面
+    （`strategy.config`）是否已显式开通。用户作用域不提供写入口——改可见性仍是 admin 的
+    `PATCH /agents/{id}/capabilities`。
+    """
+    # 延迟导入：mcp_server 会拉起全部工具模块，模块级导入会和 api 层成环。
+    from app.agent.api.mcp_server import registered_tools
+
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        # 归属校验在 SQL 里：不是自己的 id 直接 404，不泄露存在性
+        agent = await GetMyAgent(repo).execute(user.user.id, agent_id)
+        gate = await SqlRoleCatalog(session).role_gate(agent.role)
+
+    role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
+    trading_enabled = gate.trading_enabled if gate is not None else True
+    override = (
+        list(agent.capabilities_override)
+        if agent.capabilities_override is not None
+        else None
+    )
+    capabilities = effective_capabilities(tuple(role_capabilities), override)
+    items = [tool_item(tool) for tool in registered_tools()]
+    groups = split_tools(items, list(capabilities), trading_enabled)
+    visible_names = {item["name"] for item in groups["visible"]}
+    tools = [
+        {**item, "visible": item["name"] in visible_names} for item in items
+    ]
+    return api_ok(
+        {
+            "agent_id": agent_id,
+            "role": agent.role,
+            "trading_enabled": trading_enabled,
+            "capabilities": list(capabilities),
+            "capabilities_source": "agent" if override is not None else "role",
+            "strategy_config_granted": has_explicit_capability(
+                list(capabilities), CAP_STRATEGY_CONFIG
+            ),
+            "counts": {
+                "registered": len(items),
+                "visible": len(groups["visible"]),
+                "hidden": len(groups["locked"]) + len(groups["hidden"]),
+            },
+            "tools": tools,
+        }
+    )
 
 
 @router.get("/my/agents/{agent_id}/history")
