@@ -525,6 +525,10 @@ async def lifespan(app: FastAPI):
                     marketdata.news_sources,
                     SqlSyncRepository(session),
                     page_size=settings.news_page_size,
+                    # 资讯落库后逐条发 market.news_flash（item 271）：只落库不发事件，
+                    # 订阅了该事件的 agent 永远收不到资讯推送。
+                    events=SqlEventStore(session),
+                    wake_cooldown_seconds=int(settings.news_wake_cooldown_seconds),
                 ).execute()
             ).to_payload()
 

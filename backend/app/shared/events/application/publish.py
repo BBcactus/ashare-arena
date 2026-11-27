@@ -8,6 +8,9 @@
    `agent.*` 带 `agent_id` 时只投那个 agent（没带就回落为广播，见 `_scoped_agent_ids`）；
 4. **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent（防自激）；
 5. **注意力预算**：超每日唤醒配额只投 P0，P1/P2 丢弃（防刷屏）。
+5.5 **唤醒冷却**（可选，`wake_cooldowns={type: 秒}`）：同一 agent 在窗口内已被同类事件叫醒过
+   就只落库不叫醒。给「高频同质事件」用（如 3 分钟一轮的 `market.news_flash`）——
+   预算闸只能事后丢弃，冷却能在窗口内主动合流，不浪费当日配额。
 
 另外给「事件落库后」留了一个旁路钩子（`register_event_hook`）：站内信这类辅助链路
 在**同事务、独立 SAVEPOINT** 里跑，失败只回滚它自己，不影响事件提交。
@@ -56,6 +59,7 @@ __all__ = [
     "SKIP_SCOPED_OUT",
     "SKIP_TOKEN_BUDGET",
     "SKIP_WAKE_BUDGET",
+    "SKIP_WAKE_COOLDOWN",
     "PublishEvent",
     "register_event_hook",
 ]
@@ -73,6 +77,8 @@ SKIP_WAKE_BUDGET = "wake_budget"
 SKIP_TOKEN_BUDGET = "token_budget"
 SKIP_COALESCED = "coalesced"
 SKIP_ENQUEUE_CONFLICT = "enqueue_conflict"
+#: 唤醒冷却命中：事件已落库，只是这个 agent 在冷却窗口里已经被同类事件叫醒过了
+SKIP_WAKE_COOLDOWN = "wake_cooldown"
 
 #: P1/P2 之外也要合并唤醒的事件类型：人发来的指令离线排队时只叫醒一次。
 #: 事件本身照旧逐条落库（消息不丢），listener 醒来把「同 batch 还没回复的用户消息」
@@ -212,6 +218,11 @@ class PublishEvent:
     #: 三级 token 硬闸的取值（item 111 / S1）；`wake_policy.budget.max_tokens_per_day`
     #: 逐 agent 覆盖 agent 日档，没写就用这里的默认值（owner 定：100M 不动）
     limits: BudgetLimits = field(default_factory=BudgetLimits)
+    #: 逐事件的唤醒冷却窗口（`{event_type: 秒}`），缺省不冷却（保持历史行为）。
+    #: 只压「叫醒」不压「落库」：窗口内的事件照样进 `event` 表，agent 下次醒来一次读完。
+    #: 为什么放在发布侧而不是 wake_policy：这是「事件源的固有频率」，跟订阅方偏好无关；
+    #: 每个订阅者各配一遍 15 分钟，漏配一个就回到刷屏。
+    wake_cooldowns: dict[str, int] | None = None
 
     async def execute(
         self,
@@ -311,6 +322,18 @@ class PublishEvent:
                     if tokens >= token_limit:
                         skip(policy.agent_id, SKIP_TOKEN_BUDGET)
                         continue
+            # 唤醒冷却：窗口内已经叫醒过这个 agent 就不再叫（事件已落库）。
+            # 放在预算闸之后：预算用光了才是主因（回执里要给 owner 看得见的原因是 wake_budget）。
+            cooldown = (self.wake_cooldowns or {}).get(record.type, 0)
+            if (
+                cooldown > 0
+                and record.severity != 0  # P0（风控/止损）不受冷却约束，永远叫醒
+                and await self._woken_within(
+                    policy.agent_id, record.type, now, cooldown
+                )
+            ):
+                skip(policy.agent_id, SKIP_WAKE_COOLDOWN)
+                continue
             # 合并：同类事件只留一条未认领的唤醒（agent 醒来后读事件流看全量）。
             # P1/P2 无差别合并；单聊 `human.directive` 也合并——agent 离线时连发多条，
             # 醒来由 listener 合并成一轮，队列里只留一条唤醒（否则 N 条消息 = N 轮 CLI）。
@@ -340,6 +363,24 @@ class PublishEvent:
             skipped_agents=skipped,
             skipped_reasons=reasons,
         )
+
+    async def _woken_within(
+        self, agent_id: int, event_type: str, now: datetime, seconds: int
+    ) -> bool:
+        """该 agent 在 `seconds` 窗口内是否已被同类事件叫醒过。
+
+        判据是 `find_events(agent_id=...)`——它按 `wake_queue` 反查「投递给该 agent 的事件」，
+        也就是「真的入过队」，而不是「事件落库了」。为什么不看 `has_pending_wake`：那只认
+        `queued`，agent 一认领（claimed/running）窗口就失效，3 分钟一轮的资讯流照样次次叫醒。
+        `limit=1` 只为拿 count，不拉整页。
+        """
+        total, _ = await self.store.find_events(
+            types=[event_type],
+            agent_id=agent_id,
+            since=now - timedelta(seconds=seconds),
+            limit=1,
+        )
+        return total > 0
 
     async def recent_targets(
         self,

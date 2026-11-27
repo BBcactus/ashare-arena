@@ -283,10 +283,26 @@ def _render_sector_surge(payload: dict[str, Any]) -> tuple[str, str]:
     return title, clip(summary, SUMMARY_MAX)
 
 
+#: 资讯来源 → 唤醒卡片上的中文名。三源都发 `market.news_flash`（item 271），
+#: 一律写「财联社快讯」会让 agent 把华尔街见闻的宏观消息误判成题材快讯。
+_NEWS_SOURCE_LABELS = {
+    "cls": "财联社快讯",
+    "wscn": "华尔街见闻",
+    "ths": "同花顺快讯",
+    "em": "东财快讯",
+}
+
+
 def _render_news_flash(payload: dict[str, Any]) -> tuple[str, str]:
+    label = _NEWS_SOURCE_LABELS.get(_text(payload, "source"), "资讯快讯")
     headline = first_sentence(_text(payload, "title", "summary", "content"), TITLE_MAX - 7)
-    title = clip(f"财联社快讯 · {headline}" if headline else "财联社快讯", TITLE_MAX)
-    return title, clip(_text(payload, "content", "summary"), SUMMARY_MAX)
+    title = clip(f"{label} · {headline}" if headline else label, TITLE_MAX)
+    published = _text(payload, "published_at")
+    summary = _join(
+        _text(payload, "content", "summary"),
+        f"发布 {published}" if published else "",
+    )
+    return title, clip(summary, SUMMARY_MAX)
 
 
 def _render_stop_loss(payload: dict[str, Any]) -> tuple[str, str]:

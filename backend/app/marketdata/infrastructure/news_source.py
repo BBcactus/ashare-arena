@@ -49,7 +49,17 @@ CLS_NEWS_HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 
-WSCN_NEWS_URL = "https://api-one.wallstcn.com/apiv1/content/lives"
+# 华尔街见闻的 API 域名换过一族：旧域 `api-one.wallstcn.com` 2026-11 前后退役
+# （公共 DNS 直接 NXDOMAIN、TLS 握手连不上，见 item 271 的实测记录），官方站点现用
+# `*-wscn.awtmt.com`（行情 `api-ddc-wscn` / 图片 `wpimg-wscn` / 快讯 `api-one-wscn`）。
+# 保留旧域作备用：换域属于「域名级故障」，按顺序各试一次，比把整源判死更稳
+# （源挂了会让宏观/海外消息整段缺口，而国家队稳市这类消息只有这个源快）。
+WSCN_NEWS_URLS = (
+    "https://api-one-wscn.awtmt.com/apiv1/content/lives",
+    "https://api-one.wallstcn.com/apiv1/content/lives",
+)
+#: 主域（单测与旧引用按这个名字断言；多域顺序在 `WSCN_NEWS_URLS`）
+WSCN_NEWS_URL = WSCN_NEWS_URLS[0]
 WSCN_NEWS_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -375,18 +385,36 @@ class WscnNewsAdapter:
             "client": "pc",
             "limit": str(page_size),
         }
-        payload = await _get_json(
-            self._client,
-            WSCN_NEWS_URL,
-            params=params,
-            headers=WSCN_NEWS_HEADERS,
-            timeout=self._timeout,
-            retries=self._retries,
-            label="华尔街见闻资讯",
-        )
+        # 多域时每个域只试一次：域名退役/证书失效不是瞬时抖动，重试只会把这一轮
+        # 采集拖长几十秒；下一轮（3 分钟）本身就是天然重试，幂等靠 news 主键兜底。
+        retries = self._retries if len(WSCN_NEWS_URLS) == 1 else 1
+        payload: dict | None = None
+        failure: DataUnavailable | None = None
+        for url in WSCN_NEWS_URLS:
+            try:
+                payload = await _get_json(
+                    self._client,
+                    url,
+                    params=params,
+                    headers=WSCN_NEWS_HEADERS,
+                    timeout=self._timeout,
+                    retries=retries,
+                    label="华尔街见闻资讯",
+                )
+            except DataUnavailable as exc:
+                failure = exc
+                continue
+            # 空页也换域：「这个域返回空」与「这个域不可用」在运维上是同一件事，
+            # 别让一个返回 200 但没数据的域把整源堵死
+            if not ((payload.get("data") or {}).get("items")):
+                failure = DataUnavailable("华尔街见闻资讯为空")
+                payload = None
+                continue
+            break
+        if payload is None:
+            raise failure or DataUnavailable("华尔街见闻资讯不可用")
+
         items = ((payload.get("data") or {}).get("items")) or []
-        if not items:
-            raise DataUnavailable("华尔街见闻资讯为空")
 
         parsed: list[NewsItem] = []
         for item in items:
