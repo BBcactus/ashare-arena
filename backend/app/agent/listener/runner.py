@@ -825,7 +825,7 @@ def block_from_tool_result(
 ) -> dict | None:
     """MCP 工具结果 → 消息块（`trade` / `quote`）；不是这两类或数据不全返回 None。
 
-    统一信封是 `{fact, gap, evidence, as_of}`，取 `fact`；`kline_get` / `trade_query`
+    统一信封是 `{fact, gap, evidence, as_of}`，取 `fact`；`kline_get` / `order_query`
     这类列表结果暂不出卡（口径不统一，先不做），只保留单条行情与单笔委托。
     信封 gap 带同码消歧提示时不出行情卡：那张卡会把「平安银行」挂到问指数的人眼前。
     """

@@ -11,6 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：MCP 工具瘦身 片 3（同形族合并 8 组，87 → 76，item 274，2026-11-27）
+
+- 依据：`docs/design/mcp-tools-consolidation.md` §3.1。判据三条（参数形状同构 + 返回结构同构 + 描述已互相重复）全部满足才合并；**第 9 组（`kline_get` + `minute_get`，period 加 `1min`）押后不做**（唯一有风险的合并），§3.2 其他 P2 合并与 §3.3 可见性分层同样不做。
+- **合并方式统一**：一个工具 + 一个判别参数（`kind` / `view` / `action`），MCP 层 dispatch 到多条 REST，**后端路由一个没动**（§2.3 发现 1：不存在两个工具共用同一路由，所以合并只发生在 MCP 层）。每个合并工具的描述里都写了「什么时候用哪个 kind/view/action」。
+- **8 组**（−11）：
+  1. `limit_up_pool_get` + `limit_down_pool_get` + `broken_board_pool_get` + `sprint_pool_get` → **`pool_get(kind=zt|dt|broken|sprint, trade_date?, page=1, page_size=200)`**（−3；`sprint` 上游只支持当日，`trade_date` 对它不生效）
+  2. `account_list` + `account_query` → **`account_query(account_id?)`**（−1；无 `account_id` 即 `GET /portfolio/accounts` 列全部户）
+  3. `order_query` + `trade_query` → **`order_query(kind=orders|trades, order_id?, account_id?)`**（−1；`kind=trades` 走 `/portfolio/trade`）
+  4. `risk_status_get` + `risk_breakers_get` → **`risk_get(view=switch|breakers, status?, limit?)`**（−1；「能不能下单」与「撞了哪条线」两个视角）
+  5. `dragon_tiger_get` + `lhb_seats_get` → **`dragon_tiger_get(trade_date?, view=board|seats, code?)`**（−1；`view=seats` 是同一份龙虎榜的席位切面，`code` 在 MCP 层过滤并保留「该日没上榜」的 gap 口径）
+  6. `candidate_list` + `candidate_get` → **`candidate_get(code?, trade_date?, role?)`**（−1；无 `code` 即列表）
+  7. `stock_profile_get` + `resolve_code_get` → **`stock_get(code?, q?, limit=5)`**（−1；二选一，都不给返回 `gap` 指路；「名字→代码→资料」从此走同一套消歧）
+  8. `task_accept` + `task_decline` + `task_complete` → **`task_update(task_id, action=accept|decline|complete, note?)`**（−2；同一状态机的三个迁移，`note` 按 action 映射到 `reason`/`result`）
+- **同步位置**（每组都改，漏一个门禁就红）：`backend/app/agent/api/mcp_server.py`（新工具 + 删旧工具 + `server.instructions` + `CODE_HINT` + 各描述里的交叉引用）；`backend/app/agent/api/mcp_arguments.py`（per-tool 别名表键名跟着改）；`backend/app/agent/domain/tool_capabilities.py`（`ACCOUNT_READ_TOOLS` / `STRATEGY_WRITE_TOOLS` / `MARKET_READ_TOOLS`）；`backend/app/identity/application/skill_package.py`（`TOOL_REF_ROUTES` 代表工具；`_TOOL_REF_PLAN` 章节前缀未变）；`backend/app/identity/api/SKILL.md`；`backend/app/agent/listener/prompt.py`（交易/非交易两段工具清单）+ `backend/tests/prompt_golden.json`（整份重生成，`trading_held_full_context` 的 `resume` 段 sha256 未变，符合「工具段只进 full」）；`backend/app/agent/listener/runner.py`、`backend/app/agent/application/tasks.py`、`backend/app/marketdata/application/{board_history,get_snapshot}.py` 的 docstring/gap 指路；`backend/tests/test_mcp_tools_inventory.py`（`EXPECTED_TOOL_COUNT` 87 → 76、`NEW_TOOLS`、`REQUIRED_ARGS`、`test_default_params`、lhb 两条用例）、`test_argument_guard.py`、`test_mcp_order_contract.py`（`TRADING_PATHS` 改为 tool→(path, 额外 kwargs)，`order_query[kind=trades]` 单列）、`test_sector_members_seal_series.py`、`test_trading_account_route.py`（REST 用例改名 `test_accounts_route_*`）；`docs/mcp-tools.md` 全表重编号 1..76 + §八计数句 + §9.1/§9.3 字段示例。
+- **验证**：`pytest backend/tests/test_mcp_tools_inventory.py backend/tests/test_argument_guard.py backend/tests/test_mcp_order_contract.py backend/tests/test_role_gate.py -q` → **174 passed, 1 skipped**；`pytest test_agent_prompt_audit.py test_sector_members_seal_series.py test_trading_account_route.py -q` → **36 passed**；`ruff check backend/app/agent/ backend/tests/ backend/app/identity/ backend/app/marketdata/` → All checks passed；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → OK。`EXPECTED_TOOL_COUNT` 现值 **76**。
+- **未做**：§3.1 第 9 组（`kline_get` + `minute_get`）、§3.2 其他 P2 合并（比赛/角色/产出）、§3.3 可见性分层。
+
 ### ✅ 已落地：MCP 工具瘦身 P0（参数别名 + 签名放宽 + 说明改写 + 移除资本工具，item 274，2026-11-27）
 
 - 依据：`docs/design/mcp-tools-consolidation.md`。实测 35 次工具调用失败里 **32 次（91%）是参数层**：参数名靠猜 13、schema 未加载 13、缺必填 6。P0 只修参数层与 2 个结构性死工具，**不做合并（§3.1）、不做可见性分层（§3.3）、不改 K 线+分时（§3.1 #9）**。

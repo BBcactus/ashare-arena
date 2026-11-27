@@ -251,7 +251,7 @@ def test_tool_wrappers_report_endpoint_paths(monkeypatch):
     assert calls[-1].path == "/api/v1/market/sector/BK0475/members"
     assert calls[-1].kwargs["params"] == {"page": 2, "page_size": 50, "kind": "industry"}
 
-    asyncio.run(mcp_server.resolve_code_get("东晶电子"))
+    asyncio.run(mcp_server.stock_get(q="东晶电子"))
     assert calls[-1].path == "/api/v1/market/resolve"
     assert calls[-1].kwargs["params"] == {"q": "东晶电子", "limit": 5}
 

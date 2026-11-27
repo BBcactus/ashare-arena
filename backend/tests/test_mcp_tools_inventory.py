@@ -25,32 +25,33 @@ from app.identity.application.skill_package import build_skill_zip
 BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 
-#: 全量工具数。2026-11-27 item 274 P0 移除 capital_allocate / capital_withdraw
-#: （owner 走 REST/用户端，apikey 身份本来永远 403），资金池只留只读 capital_pool_get。
-EXPECTED_TOOL_COUNT = 87
+#: 全量工具数。2026-11-27 item 274 片 3 合并同形族 8 组：87 → 76
+#: （池四工具 / 账户两工具 / 委托成交 / 风控两视角 / 龙虎榜两切面 / 候选两粒度 /
+#: 标的入口 / 任务三动作）。P0 已移除 capital_allocate / capital_withdraw，资金池只留
+#: 只读 capital_pool_get。
+EXPECTED_TOOL_COUNT = 76
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
     "ledger_get": ("GET", "/api/v1/portfolio/ledger"),
     "session_rotate": ("POST", "/api/v1/agent/session/rotate"),
-    "risk_status_get": ("GET", "/api/v1/risk/kill-switch"),
-    "risk_breakers_get": ("GET", "/api/v1/risk/breakers"),
+    # item 274 片 3：同形族合并后的判别参数工具
+    "account_query": ("GET", "/api/v1/portfolio/accounts"),
+    "order_query": ("GET", "/api/v1/portfolio/order"),
+    "pool_get": ("GET", "/api/v1/market/limit-up-pool"),
+    "risk_get": ("GET", "/api/v1/risk/kill-switch"),
+    "dragon_tiger_get": ("GET", "/api/v1/market/dragon-tiger"),
+    "stock_get": ("GET", "/api/v1/market/stock/{code}/profile"),
+    "task_update": ("POST", "/api/v1/agent/tasks/{task_id}/accept"),
     "emotion_get": ("GET", "/api/v1/market/emotion"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
-    "sprint_pool_get": ("GET", "/api/v1/market/sprint-pool"),
-    "broken_board_pool_get": ("GET", "/api/v1/market/broken-board-pool"),
     "auction_get": ("GET", "/api/v1/market/auction"),
-    # 个股席位买卖明细在 /lhb/detail；/lhb/seats 是活跃席位画像（不同口径）
-    "lhb_seats_get": ("GET", "/api/v1/market/lhb/detail"),
     "sector_water_get": ("GET", "/api/v1/market/sector-water"),
-    "stock_profile_get": ("GET", "/api/v1/market/stock/{code}/profile"),
     "ranking_get": ("GET", "/api/v1/market/ranking"),
     "index_snapshot_get": ("GET", "/api/v1/market/index-snapshot"),
     "sector_board_get": ("GET", "/api/v1/market/sector-board"),
     "sector_pool_get": ("GET", "/api/v1/market/sector-pool"),
-    "limit_down_pool_get": ("GET", "/api/v1/market/limit-down-pool"),
     "zt_reasons_get": ("GET", "/api/v1/market/zt-reasons"),
-    "candidate_list": ("GET", "/api/v1/analysis/candidates"),
     "candidate_get": ("GET", "/api/v1/analysis/candidates/{code}"),
     "watchlist_get": ("GET", "/api/v1/watchlist"),
     "plan_list": ("GET", "/api/v1/plans"),
@@ -67,14 +68,10 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "subscribe_update": ("PATCH", "/api/v1/agent/subscription"),
     # item 152：打板细节 / 板块成分 / 名称解析
     "sector_members_get": ("GET", "/api/v1/market/sector/{sector_code}/members"),
-    "resolve_code_get": ("GET", "/api/v1/market/resolve"),
     "seal_snapshot_get": ("GET", "/api/v1/market/seal-snapshot/{code}"),
     # item 111 S5：任务板
     "task_assign": ("POST", "/api/v1/agent/tasks"),
     "task_list": ("GET", "/api/v1/agent/tasks"),
-    "task_accept": ("POST", "/api/v1/agent/tasks/{task_id}/accept"),
-    "task_decline": ("POST", "/api/v1/agent/tasks/{task_id}/decline"),
-    "task_complete": ("POST", "/api/v1/agent/tasks/{task_id}/complete"),
     # item 243 S5：agent 产出（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）
     "output_write": ("POST", "/api/v1/agents/{agent_id}/outputs"),
     "output_list": ("GET", "/api/v1/agents/{agent_id}/outputs"),
@@ -83,11 +80,11 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
 REQUIRED_ARGS: dict[str, dict[str, Any]] = {
+    "pool_get": {"kind": "zt"},
     "candidate_get": {"code": "600519"},
     "minute_get": {"code": "600519"},
-    "stock_profile_get": {"code": "600519"},
+    "stock_get": {"code": "600519"},
     "sector_members_get": {"code": "BK0475"},
-    "resolve_code_get": {"q": "东晶电子"},
     "seal_snapshot_get": {"code": "002199"},
     "agenda_done": {"agenda_id": 1},
     "note_add": {"claim": "缩量回踩", "evidence": "stub", "confidence": 0.5},
@@ -97,9 +94,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "role_share": {"name": "自定义低吸", "shared": True},
     "playbook_share": {"key": "agent_mine", "shared": True},
     "task_assign": {"to_agent_id": 2, "title": "调研银行板块"},
-    "task_accept": {"task_id": 1},
-    "task_decline": {"task_id": 1},
-    "task_complete": {"task_id": 1},
+    "task_update": {"task_id": 1, "action": "accept"},
     "output_write": {
         "path": "outputs/diary/2026-11-26-盘后复盘.md",
         "kind": "diary",
@@ -199,14 +194,18 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
 async def test_default_params(calls: _Recorder) -> None:
     await mcp_server.ledger_get()
     assert calls.calls[-1]["params"] == {"limit": 100}
-    await mcp_server.risk_breakers_get()
+    await mcp_server.risk_get()
+    assert calls.calls[-1]["path"] == "/api/v1/risk/kill-switch"
+    await mcp_server.risk_get(view="breakers")
     assert calls.calls[-1]["params"] == {"status": "active", "limit": 50}
-    await mcp_server.broken_board_pool_get()
+    await mcp_server.pool_get(kind="broken")
     assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
-    await mcp_server.limit_up_pool_get()
+    await mcp_server.pool_get(kind="zt")
     assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
-    await mcp_server.limit_up_pool_get(page=2, page_size=50)
+    await mcp_server.pool_get(kind="zt", page=2, page_size=50)
     assert calls.calls[-1]["params"] == {"page": 2, "page_size": 50}
+    await mcp_server.pool_get(kind="sprint", trade_date=None)
+    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
     await mcp_server.sector_flow_get()
     assert calls.calls[-1]["params"] == {"kind": "industry", "page": 1, "page_size": 200}
     await mcp_server.auction_get()
@@ -246,14 +245,12 @@ async def test_default_params(calls: _Recorder) -> None:
     }
     await mcp_server.sector_pool_get()
     assert calls.calls[-1]["params"] == {"kind": "industry", "limit": 10}
-    await mcp_server.limit_down_pool_get()
+    await mcp_server.pool_get(kind="dt")
     assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
     await mcp_server.index_snapshot_get()
     assert "params" not in calls.calls[-1]
     await mcp_server.zt_reasons_get()
     assert "params" not in calls.calls[-1]
-    await mcp_server.sprint_pool_get()
-    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
     await mcp_server.news_get()
     assert calls.calls[-1]["params"] == {"limit": 20, "page": 1}
     await mcp_server.news_get(limit=5, page=2)
@@ -295,7 +292,7 @@ async def test_trade_date_uses_canonical_market_name(calls: _Recorder) -> None:
 
     await mcp_server.emotion_get(trade_date=date(2026, 11, 21))
     assert calls.calls[-1]["params"] == {"trade_date": "2026-11-21"}
-    await mcp_server.candidate_list(trade_date=date(2026, 11, 21), role="真龙")
+    await mcp_server.candidate_get(trade_date=date(2026, 11, 21), role="真龙")
     assert calls.calls[-1]["params"] == {"trade_date": "2026-11-21", "role": "真龙"}
     await mcp_server.candidate_get(code="600519")
     assert calls.calls[-1]["path"] == "/api/v1/analysis/candidates/600519"
@@ -347,7 +344,7 @@ async def test_lhb_seats_filters_by_code(calls: _Recorder) -> None:
         "evidence": "龙虎榜明细",
         "as_of": "2026-11-21T16:30:00+08:00",
     }
-    result = await mcp_server.lhb_seats_get(code="600519")
+    result = await mcp_server.dragon_tiger_get(view="seats", code="600519")
     assert [item["code"] for item in result["fact"]["stocks"]] == ["600519"]
     assert result["fact"]["count"] == 1
     assert calls.calls[-1]["path"] == "/api/v1/market/lhb/detail"
@@ -360,7 +357,7 @@ async def test_lhb_seats_code_not_on_board_returns_gap(calls: _Recorder) -> None
         "evidence": "龙虎榜明细",
         "as_of": "2026-11-21T16:30:00+08:00",
     }
-    result = await mcp_server.lhb_seats_get(code="600519")
+    result = await mcp_server.dragon_tiger_get(view="seats", code="600519")
     assert result["fact"] is None
     assert "龙虎榜没有 600519" in result["gap"]
 

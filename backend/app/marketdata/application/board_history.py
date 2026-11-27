@@ -208,7 +208,7 @@ class GetSealSeries:
                 evidence=_SEAL_EVIDENCE,
                 notes=[
                     "只有当日进过涨停池、且落在 10:00/11:00/14:30/15:00 四个采集时点的票才有记录",
-                    "先确认它今天/那天是否涨停：用 limit_up_pool_get；盘中盘口（含五档）用 quote_get",
+                    "先确认它今天/那天是否涨停：用 pool_get(kind=zt)；盘中盘口（含五档）用 quote_get",
                 ],
             )
         return ToolResult.ok_result(fact, as_of=now_utc(), evidence=_SEAL_EVIDENCE)

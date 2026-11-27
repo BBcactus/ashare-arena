@@ -35,14 +35,11 @@ from app.shared.kernel.capabilities import (
 ACCOUNT_READ_TOOLS: frozenset[str] = frozenset(
     {
         "agent_whoami",
-        "account_list",
         "account_query",
         "position_query",
         "order_query",
-        "trade_query",
         "ledger_get",
-        "risk_status_get",
-        "risk_breakers_get",
+        "risk_get",
     }
 )
 
@@ -65,9 +62,7 @@ STRATEGY_WRITE_TOOLS: frozenset[str] = frozenset(
         "wake_done",
         "room_noop",
         "task_assign",
-        "task_accept",
-        "task_decline",
-        "task_complete",
+        "task_update",
         "event_create",
         "session_rotate",
         "subscribe_update",
@@ -133,29 +128,23 @@ MARKET_READ_TOOLS: frozenset[str] = frozenset(
         "overseas_get",
         "kline_get",
         "minute_get",
-        "limit_up_pool_get",
+        "pool_get",
         "dragon_tiger_get",
         "sector_flow_get",
         "news_get",
         "emotion_get",
         "limit_up_ladder_get",
-        "sprint_pool_get",
-        "broken_board_pool_get",
         "auction_get",
-        "lhb_seats_get",
         "sector_water_get",
-        "stock_profile_get",
+        "stock_get",
         "ranking_get",
         "index_snapshot_get",
         "sector_board_get",
         "sector_pool_get",
-        "limit_down_pool_get",
         "zt_reasons_get",
         "sector_members_get",
-        "resolve_code_get",
         "seal_snapshot_get",
         # 选股结果是「读市场筛选结果」，不是写策略；研究角色也需要看
-        "candidate_list",
         "candidate_get",
     }
 )

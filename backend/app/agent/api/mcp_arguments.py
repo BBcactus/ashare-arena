@@ -34,15 +34,15 @@ _PAGE_SIZE_ALIASES = {"limit": "page_size", "count": "page_size", "size": "page_
 _LIMIT_ALIASES = {"page_size": "limit", "count": "limit", "size": "limit"}
 
 TOOL_ARGUMENT_ALIASES: dict[str, dict[str, str]] = {
-    # agent 实测写 limit（kline_get/limit_up_pool_get）、page_size/count 混用；见
+    # agent 实测写 limit（kline_get/pool_get）、page_size/count 混用；见
     # docs/design/mcp-tools-consolidation.md §4 第 7 条。
     "kline_get": {"limit": "count", "page_size": "count", "size": "count"},
     "ledger_get": _LIMIT_ALIASES,
-    "risk_breakers_get": _LIMIT_ALIASES,
+    "risk_get": _LIMIT_ALIASES,
     "news_get": _LIMIT_ALIASES,
     "sector_water_get": _LIMIT_ALIASES,
     "sector_pool_get": _LIMIT_ALIASES,
-    "resolve_code_get": _LIMIT_ALIASES,
+    "stock_get": _LIMIT_ALIASES,
     "event_list": _LIMIT_ALIASES,
     "task_list": _LIMIT_ALIASES,
     "plan_list": _LIMIT_ALIASES,
@@ -51,11 +51,8 @@ TOOL_ARGUMENT_ALIASES: dict[str, dict[str, str]] = {
     "contest_list": _LIMIT_ALIASES,
     "contest_leaderboard": _LIMIT_ALIASES,
     "output_list": _LIMIT_ALIASES,
-    "limit_up_pool_get": _PAGE_SIZE_ALIASES,
+    "pool_get": _PAGE_SIZE_ALIASES,
     "sector_flow_get": _PAGE_SIZE_ALIASES,
-    "sprint_pool_get": _PAGE_SIZE_ALIASES,
-    "broken_board_pool_get": _PAGE_SIZE_ALIASES,
-    "limit_down_pool_get": _PAGE_SIZE_ALIASES,
     "ranking_get": _PAGE_SIZE_ALIASES,
     "sector_board_get": _PAGE_SIZE_ALIASES,
     # 板块代码长成 BK0475，agent 以为参数该叫 board_code（§4 第 11 条）。

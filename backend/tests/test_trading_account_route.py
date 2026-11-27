@@ -208,7 +208,7 @@ def test_default_account_falls_back_to_contest_when_no_personal():
 # ---------------------------------------------------------------- 账户维度列表
 
 
-def test_account_list_only_lists_own_bindings():
+def test_accounts_route_only_lists_own_bindings():
     """`/portfolio/accounts` 只列自己绑的：别人的账户**压根不出现**（不是 403）。"""
     repo = _default_repo()
     repo.accounts[3] = _account(3, 2, "9999.00", "别人的户")
@@ -222,7 +222,7 @@ def test_account_list_only_lists_own_bindings():
     assert all(item["account_id"] != 3 for item in fact["items"])
 
 
-def test_account_list_marks_default_and_reads_source_contest_id():
+def test_accounts_route_marks_default_and_reads_source_contest_id():
     """`is_default` 标在个人户上；比赛户带 `contest_id`，资金/持仓数一并给出。"""
     with _client(_default_repo()) as client:
         response = client.get(LIST_URL)
@@ -239,7 +239,7 @@ def test_account_list_marks_default_and_reads_source_contest_id():
     assert items[2]["contest_id"] == 1
 
 
-def test_account_list_requires_binding():
+def test_accounts_route_requires_binding():
     """没绑过任何账户 → 404 `account.not_bound`（不是空列表：空列表会被当成「没有账户」）。"""
     repo = FakeRepo(
         accounts=[_account(1, 1, "1000.00", "个人户")],

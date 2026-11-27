@@ -20,7 +20,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import httpx
 from mcp.server.mcpserver import Context, MCPServer
@@ -157,11 +157,12 @@ server = ArenaMCPServer(
         "接入后第一步调 agent_whoami，确认 agent_id/name 与预期一致，再看账户。\n"
         "循环：看(desk_get/quote_get) → 记(note_add/desk_set) → "
         "排(wake_schedule/agenda_add) → 收尾(wake_done)。\n"
-        "盘前定调：emotion_get（情绪）+ limit_up_pool_get（涨停池）→ candidate_list（候选池）→ "
-        "candidate_get（为什么得分）；游资真进没进看 lhb_seats_get，板块高低位看 sector_water_get。\n"
+        "盘前定调：emotion_get（情绪）+ pool_get(kind=zt)（涨停池）→ candidate_get（候选池列表）→ "
+        "candidate_get(code)（为什么得分）；游资真进没进看 dragon_tiger_get(view=seats)，"
+        "板块高低位看 sector_water_get。\n"
         "自省先读再写：watchlist_get / plan_list / note_list / agenda_list，别重复创建。\n"
-        "下单纪律：account_query → position_query → order_place → 成交看 trade_query；"
-        "撤单后 order_query 看终态。一轮里不要重复调同一个读工具，同一 as_of 结果不变。\n"
+        "下单纪律：account_query → position_query → order_place → 成交看 order_query(kind=trades)；"
+        "撤单后 order_query(kind=orders) 看终态。一轮里不要重复调同一个读工具，同一 as_of 结果不变。\n"
         "被平台事件唤醒时权限是 held：owner 已开启「自动执行」时，连续竞价（09:30–11:30 / 13:00–14:57）"
         "里可以限量自主下单（今日上限见 agent_whoami 的 max_held_orders_per_day），并受 mandate 三档约束；"
         "没开则下单拒 risk.autoexec_disabled（不要重试，让 owner 去 agent 详情打开）；"
@@ -216,7 +217,7 @@ CODE_HINT: dict[str, str] = {
     "risk.autoexec_disabled": "owner 没开这个 agent 的「自动执行」，平台唤醒不代下单；"
     "让 owner 在 agent 详情打开，或等 owner 直接指令（撤单不受影响）",
     "order.not_found": "order_id 不对或不属于你；order_query 不带参数看当日委托",
-    "order.already_filled": "已全部成交，撤不了；用 trade_query 看成交明细",
+    "order.already_filled": "已全部成交，撤不了；用 order_query(kind=trades) 看成交明细",
     "order.state_changed": "状态已变化；重新 order_query 再决定",
     "order.expired": "委托已过期，重新下单",
     "order.idempotency_conflict": "同一 idempotency_key 已被其他账户使用，换一个 key",
@@ -344,7 +345,7 @@ def _account_params(account_id: int | None) -> dict[str, int] | None:
 #: 账户类工具共用的 account_id 参数说明（口径统一，别每个工具各写一套）。
 AccountId = Annotated[
     int | None,
-    Field(description="账户 id；不传走默认户（个人户优先）。先用 account_list 看有哪些户", ge=1),
+    Field(description="账户 id；不传列全部户（个人户优先）。先用 account_query 看有哪些户", ge=1),
 ]
 
 
@@ -395,33 +396,23 @@ async def agent_whoami() -> dict[str, Any]:
 
 
 @server.tool(
-    description="列出你绑定的全部账户（多账户维度）。何时用：**下单前确认自己在哪个户上**——"
-    "账户可能不止一个（个人户 + 比赛户），下单/查持仓/查委托都默认落在同一个「默认户」上。"
-    "参数：无。"
-    "返回：fact.items[]（account_id/name/source=personal|contest/contest_id/cash/equity/"
-    "position_count/is_default）；is_default=true 就是不传 account_id 时命中的户。"
-    "失败：account.not_bound 表示还没绑户，找 owner 授权，不要重试下单。"
-)
-async def account_list() -> dict[str, Any]:
-    try:
-        return await _request("GET", "/api/v1/portfolio/accounts")
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
-    description="账户资金与总资产。何时用：下单前必看 available_cash；复盘看当日盈亏。"
-    "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
-    "返回：fact.cash/frozen_cash/available_cash/withdrawable_cash/market_value/equity/"
-    "total_pnl/positions，并回显 account_id/account_name/source（确认动的是哪个户）；"
-    "比赛账户 withdrawable_cash 恒 0。"
-    "失败：account.not_bound 找 owner 绑定账户，不要重试下单；account.not_found 是 "
-    "account_id 没绑过，用 account_list 看可选值。"
+    description="账户资金与总资产；不传 account_id 时列出你绑定的全部账户（多账户维度）。"
+    "何时用：**下单前先确认自己在哪个户上**——账户可能不止一个（个人户 + 比赛户），"
+    "下单/查持仓/查委托都默认落在同一个「默认户」上；不传 id 列全部户看 is_default 找默认户。"
+    "参数：account_id 可选（整数）；省略=列出全部账户。"
+    "返回：带 id 时 fact.cash/frozen_cash/available_cash/withdrawable_cash/market_value/equity/"
+    "total_pnl/positions，并回显 account_id/account_name/source（比赛账户 withdrawable_cash 恒 0）；"
+    "不传 id 时 fact.items[]（account_id/name/source=personal|contest/contest_id/cash/equity/"
+    "position_count/is_default），is_default=true 就是不传 account_id 时命中的户。"
+    "失败：account.not_bound 表示还没绑户（或该 account_id 没绑过），找 owner 授权，不要重试下单；"
+    "account.not_found 是 id 不对，去掉 account_id 看全部可选值。"
 )
 async def account_query(
     account_id: AccountId = None,
 ) -> dict[str, Any]:
     try:
+        if account_id is None:
+            return await _request("GET", "/api/v1/portfolio/accounts")
         return await _request("GET", "/api/v1/portfolio/account", params=_account_params(account_id))
     except ArenaError as exc:
         return _gap(exc)
@@ -449,8 +440,8 @@ async def position_query(
     "confirmed=true，L0 一律拒。held（平台唤醒）会话在连续竞价可下，受 mandate 与每日"
     "自主笔数上限约束；集合竞价与非交易时段拒。qty 整手（主板/创业/北交 100 倍数，"
     "科创 200 起），price 在涨跌停内。多账户时用 account_id 指定户，不传走默认户"
-    "（个人户优先，先用 account_list 确认）。返回 order_id/status=submitted/est_fee。"
-    "成交查 trade_query，撤单用 order_cancel；风控码看 gap，别原样重试。"
+    "（个人户优先，先用 account_query 确认）。返回 order_id/status=submitted/est_fee。"
+    "成交查 order_query(kind=trades)，撤单用 order_cancel；风控码看 gap，别原样重试。"
 )
 async def order_place(
     code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
@@ -482,7 +473,7 @@ async def order_place(
     description="撤单。只对未成交/部分成交的单有效；受理是异步的，终态用 order_query 确认。"
     "参数：order_id 来自 order_query 或下单返回；多账户时用 account_id 指定户，不传走默认户。"
     "返回：fact.status=cancelled 与释放的冻结资金/数量，并回显 account_id/account_name/source。"
-    "失败：order.already_filled 撤不了，改查 trade_query；order.state_changed 重新查单。"
+    "失败：order.already_filled 撤不了，改查 order_query(kind=trades)；order.state_changed 重新查单。"
 )
 async def order_cancel(
     order_id: Annotated[int, Field(description="委托 id（整数）", ge=1)],
@@ -496,19 +487,30 @@ async def order_cancel(
 
 
 @server.tool(
-    description="查单。传 order_id 查单笔；不传返回当日全部委托（含状态与未成交原因）。"
-    "何时用：下单/撤单后确认状态；别用 trade_query 查未成交单。"
+    description="查委托/成交。kind 选看什么：kind=orders（默认）查委托（含状态与未成交原因）；"
+    "kind=trades 查当日逐笔成交（确认是否真的成交、算实际费用）。"
+    "何时用：下单/撤单后用 orders 确认状态，成交明细用 trades；别用 trades 查未成交单。"
+    "参数：kind 默认 orders；order_id 仅 kind=orders 时用于查单笔（省略返回当日全部委托）；"
     "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
-    "返回：单笔字段或 fact.items[]，每行 id（委托主键）/code/side/price/qty/filled_qty/status/reason；"
-    "另回显 account_id/account_name/source。注意 items[] 里没有 order_id——那是 trade_query "
-    "的字段（成交指向的委托）；委托本身用 id。"
-    "失败：order.not_found 表示 id 不对或不属于你（或不在指定户上），去掉参数查当日列表。"
+    "返回：kind=orders 时单笔字段或 fact.items[]，每行 id（委托主键）/code/side/price/qty/"
+    "filled_qty/status/reason，注意 items[] 里没有 order_id——那是 trades 的字段（成交指向的委托），"
+    "委托本身用 id；kind=trades 时 fact.items[]，每行 id（成交主键）/code/side/price/qty/fee/"
+    "traded_at/order_id（可拿去 order_query 查委托终态）；都回显 account_id/account_name/source。"
+    "失败：order.not_found 表示 id 不对或不属于你（或不在指定户上），去掉参数查当日列表；"
+    "trades 空列表表示当日还没有成交，不是数据缺失。"
 )
 async def order_query(
+    kind: Annotated[
+        Literal["orders", "trades"], Field(description="orders 委托（默认）/ trades 成交")
+    ] = "orders",
     order_id: Annotated[int | None, Field(description="委托 id（整数）；省略则查当日全部", ge=1)] = None,
     account_id: AccountId = None,
 ) -> dict[str, Any]:
     try:
+        if kind == "trades":
+            return await _request(
+                "GET", "/api/v1/portfolio/trade", params=_account_params(account_id)
+            )
         if order_id is not None:
             return await _request(
                 "GET", f"/api/v1/order/{order_id}", params=_account_params(account_id)
@@ -521,26 +523,8 @@ async def order_query(
 
 
 @server.tool(
-    description="成交回报：当日逐笔成交。何时用：下单后确认是否真的成交、算实际费用。"
-    "与 order_query 分工：那边看委托状态，这边看已成交明细。"
-    "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
-    "返回：fact.items[]，每行 id（成交主键）/code/side/price/qty/fee/traded_at/order_id"
-    "（该笔成交指向的委托，可拿去 order_query 查委托终态）；"
-    "另回显 account_id/account_name/source。"
-    "失败：空列表表示当日还没有成交，不是数据缺失。"
-)
-async def trade_query(
-    account_id: AccountId = None,
-) -> dict[str, Any]:
-    try:
-        return await _request("GET", "/api/v1/portfolio/trade", params=_account_params(account_id))
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
     description="资金流水：每笔现金变动（买入/卖出/费用/进出），按时间倒序。"
-    "何时用：复盘「钱怎么没的」、核对账户现金变动；成交明细看 trade_query，本工具看的是钱。"
+    "何时用：复盘「钱怎么没的」、核对账户现金变动；成交明细看 order_query(kind=trades)，本工具看的是钱。"
     "参数：limit 默认 100、上限 500。"
     "返回：fact.entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note）。"
     "失败：空 entries 表示该账户还没有流水，不是接口错误。"
@@ -555,32 +539,31 @@ async def ledger_get(
 
 
 @server.tool(
-    description="全局熔断开关（kill_switch）状态。何时用：下单被拒时先看这里，别反复重试。"
-    "enabled=true 表示一切新委托被拒、只能平仓；置位与解除都是人工动作，等 owner 处理。"
-    "返回：fact.enabled/by/reason/since。失败：gap 说明后端不可达，稍后再查。"
+    description="风控状态，view 选看什么：view=switch（默认）看全局熔断开关（kill_switch）；"
+    "view=breakers 看熔断器列表（哪条 mandate 线被触发：当日亏损/仓位/交易次数）。"
+    "何时用：下单被拒时先看这里，别反复重试；enabled=true 表示一切新委托被拒、只能平仓，"
+    "置位与解除都是人工动作，等 owner 处理。"
+    "参数：view 默认 switch；view=breakers 时 status=active（默认，生效中）/cleared（已解除）/all，"
+    "limit 默认 50、上限 200（仅 breakers 用）。"
+    "返回：switch → fact.enabled/by/reason/since；breakers → fact.items[]（kind/status/day/account_id/"
+    "agent_id/loss_pct/limit_pct/equity/triggered_at）。"
+    "失败：gap 说明后端不可达，稍后再查；breakers 空 items 表示该状态下没有熔断器，不是接口错误。"
 )
-async def risk_status_get() -> dict[str, Any]:
-    try:
-        return await _request("GET", "/api/v1/risk/kill-switch")
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
-    description="熔断器列表：哪条 mandate 线被触发（当日亏损/仓位/交易次数）。"
-    "何时用：下单被 risk.mandate.* 拒后，看自己撞了哪条线、差多少；熔断当日只许平仓。"
-    "参数：status=active（默认，生效中）/cleared（已解除）/all；limit 默认 50、上限 200。"
-    "返回：fact.items[]（kind/status/day/account_id/agent_id/loss_pct/limit_pct/equity/triggered_at）。"
-    "失败：空 items 表示该状态下没有熔断器，不是接口错误。"
-)
-async def risk_breakers_get(
-    status: Annotated[str, Field(description="active（默认）/cleared/all")] = "active",
-    limit: Annotated[int, Field(description="最多几条，默认 50，上限 200", ge=1, le=200)] = 50,
+async def risk_get(
+    view: Annotated[
+        Literal["switch", "breakers"], Field(description="switch 熔断开关（默认）/ breakers 熔断器")
+    ] = "switch",
+    status: Annotated[str, Field(description="active（默认）/cleared/all，仅 breakers 用")] = "active",
+    limit: Annotated[
+        int, Field(description="最多几条，默认 50，上限 200，仅 breakers 用", ge=1, le=200)
+    ] = 50,
 ) -> dict[str, Any]:
     try:
-        return await _request(
-            "GET", "/api/v1/risk/breakers", params={"status": status, "limit": limit}
-        )
+        if view == "breakers":
+            return await _request(
+                "GET", "/api/v1/risk/breakers", params={"status": status, "limit": limit}
+            )
+        return await _request("GET", "/api/v1/risk/kill-switch")
     except ArenaError as exc:
         return _gap(exc)
 
@@ -919,18 +902,34 @@ async def minute_get(
         return _gap(exc)
 
 
+_POOL_ROUTES: dict[str, str] = {
+    "zt": "/api/v1/market/limit-up-pool",
+    "dt": "/api/v1/market/limit-down-pool",
+    "broken": "/api/v1/market/broken-board-pool",
+    "sprint": "/api/v1/market/sprint-pool",
+}
+
+
 @server.tool(
-    description="涨停池：当日涨停家数/最高板/连板梯队。"
-    "时点最关键：15:05 前返回的是上一交易日的最终版，盘中别当今日数据用。"
-    "参数：trade_date 省略=最近交易日；page 默认 1；page_size 默认 200（=上限，覆盖单日常态全量），"
-    "涨停超过 200 只时才需要翻页。"
-    "返回：fact.date/count/max_board/items[]（code/name/board/streak；stocks 是同页别名）+ pagination。"
-    "分页信封：count 是当日涨停总家数（=pagination.total），本页条数看 len(items) 而不是 count；"
+    description="涨停/跌停/炸板/强势四类池，用 kind 选池（一次只取一个池，参数与返回同形）。"
+    "kind=zt 涨停池（当日涨停家数/最高板/连板梯队；15:05 前返回上一交易日最终版，盘中别当今日）；"
+    "kind=dt 跌停池（亏钱效应与风险扩散，含连续跌停天数）；"
+    "kind=broken 炸板池（当日涨停后打开过，判断封板质量、看谁在出货）；"
+    "kind=sprint 强势股池（东财涨幅榜前 300 的非涨停股，找情绪票、看资金外溢，**只支持当日**）。"
+    "参数：kind 必填（zt|dt|broken|sprint）；trade_date 省略=最近交易日（**sprint 不认 trade_date**，"
+    "上游只给当日，历史日拿不到是限制不是 bug）；page 默认 1；page_size 默认 200（=上限，"
+    "覆盖单日常态全量），超过 200 只才需翻页。"
+    "返回：fact.date/count/items[]（code/name 等，以库为准；stocks 是同页别名）+ pagination；"
+    "count 是当日池总家数（=pagination.total），本页条数看 len(items) 而不是 count；"
     "fact.truncated=true 表示本页不是全部（按 pagination.page/total_pages 翻页），"
     "fact.page_note 给「本页几条/共几条」的可读提示。"
-    "失败：gap 表示当日池还没生成，等到 15:05 后再取。"
+    "失败：gap 表示当日池还没生成/上游未返回（15:05 后再取；dt 为空也可能当日无跌停，**别当 0 家**）。"
 )
-async def limit_up_pool_get(
+async def pool_get(
+    kind: Annotated[
+        Literal["zt", "dt", "broken", "sprint"],
+        Field(description="zt 涨停 / dt 跌停 / broken 炸板 / sprint 强势股"),
+    ],
     trade_date: TradeDate = None,
     page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
     page_size: Annotated[
@@ -938,29 +937,62 @@ async def limit_up_pool_get(
     ] = 200,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"page": page, "page_size": page_size}
-    if trade_date:
+    if trade_date and kind != "sprint":
         params["trade_date"] = trade_date.isoformat()
     try:
-        return await _request("GET", "/api/v1/market/limit-up-pool", params=params)
+        return await _request("GET", _POOL_ROUTES[kind], params=params)
     except ArenaError as exc:
         return _gap(exc)
 
 
 @server.tool(
-    description="龙虎榜。参数：trade_date 交易日（`date` 也接受，是历史别名），省略取最近交易日；"
-    "盘后当晚才陆续发布（通常 19:20 后才稳定），没落库前别据此下结论。"
-    "返回：fact.trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；"
-    "rows 是同页别名）+ pagination。分页信封：count 是当日上榜总家数（=pagination.total），"
-    "本工具不带分页参数，按 REST 默认取前 200 条（MAX_PAGE_SIZE）；count>200 时 "
-    "truncated=true，要看全需按 REST 的 page 翻页。"
-    "失败：空 items 且 count=0 表示该日无榜单（非交易日或未发布），换个日期。"
+    description="龙虎榜，view 选看哪个切面：view=board（默认）看当日榜单（每只上榜股的买卖额与上榜原因）；"
+    "view=seats 看席位明细（每只股的买入/卖出营业部与金额，谁买谁卖——验证游资是否真进场）。"
+    "参数：trade_date 交易日（`date` 也接受，是历史别名），省略取最近交易日；"
+    "view=seats 时 code 可选，给 6 位代码只看这一只。"
+    "时点：盘后当晚才陆续发布（通常 19:20 后才稳定），没落库前别据此下结论；is_final=false 是盘中快照。"
+    "返回：view=board 时 fact.trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/"
+    "net_amount；rows 是同页别名）+ pagination；view=seats 时 fact.stocks[]（code/name/net_buy/"
+    "buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]）。"
+    "分页信封：count 是当日上榜总家数（=pagination.total），本工具不带分页参数，按 REST 默认取前 200 条"
+    "（MAX_PAGE_SIZE）；count>200 时 truncated=true，要看全需按 REST 的 page 翻页。"
+    "失败：空 items 且 count=0 表示该日无榜单（非交易日或未发布），换个日期；"
+    "view=seats 给了 code 但该股当日没上榜 → gap 说明。"
 )
-async def dragon_tiger_get(trade_date: TradeDate = None) -> dict[str, Any]:
+async def dragon_tiger_get(
+    trade_date: TradeDate = None,
+    view: Annotated[
+        Literal["board", "seats"], Field(description="board 榜单（默认）/ seats 席位明细")
+    ] = "board",
+    code: Annotated[
+        str | None,
+        Field(description="view=seats 时可选，6 位股票代码只看这一只；省略=全榜", pattern=r"^\d{6}$"),
+    ] = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    if trade_date:
+        params["trade_date"] = trade_date.isoformat()
+    if view == "board":
+        try:
+            return await _request("GET", "/api/v1/market/dragon-tiger", params=params)
+        except ArenaError as exc:
+            return _gap(exc)
     try:
-        params = {"trade_date": trade_date.isoformat()} if trade_date else {}
-        return await _request("GET", "/api/v1/market/dragon-tiger", params=params)
+        data = await _request("GET", "/api/v1/market/lhb/detail", params=params)
     except ArenaError as exc:
         return _gap(exc)
+    if code is None:
+        return data
+    fact = data.get("fact") or {}
+    stocks = [item for item in (fact.get("stocks") or []) if str(item.get("code")) == code]
+    if not stocks:
+        return {
+            "fact": None,
+            "gap": f"该交易日龙虎榜没有 {code}｜下一步：去掉 code 看全榜，或换交易日",
+            "evidence": data.get("evidence") or "龙虎榜明细（lhb_detail）",
+            "as_of": data.get("as_of"),
+        }
+    return {**data, "fact": {**fact, "stocks": stocks, "count": len(stocks)}}
 
 
 @server.tool(
@@ -1046,7 +1078,7 @@ async def emotion_get(trade_date: TradeDate = None) -> dict[str, Any]:
 
 @server.tool(
     description="连板天梯：按连板数分组的涨停股，看高度与梯队断档。"
-    "与 limit_up_pool_get 分工：那个是平铺池（含封单/换手），这个按板数分层。"
+    "与 pool_get(kind=zt) 分工：那个是平铺池（含封单/换手），这个按板数分层。"
     "参数：trade_date 省略=最近交易日；is_final=false 表示盘中快照。"
     "返回：fact.trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]）。"
     "失败：gap 表示该日没有涨停数据（非交易日或未采集）。"
@@ -1055,57 +1087,6 @@ async def limit_up_ladder_get(trade_date: TradeDate = None) -> dict[str, Any]:
     params = {"trade_date": trade_date.isoformat()} if trade_date else {}
     try:
         return await _request("GET", "/api/v1/market/limit-up-ladder", params=params)
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
-    description="强势股池：东财涨幅榜前 300 的非涨停股，找情绪票、看资金外溢。"
-    "**只支持当日**：上游不认历史日期，所以没有 trade_date 参数；历史日拿不到是限制不是 bug。"
-    "参数：page 默认 1；page_size 默认 200（上限），上游单日最多 300，超过要翻页。"
-    "返回：fact.trade_date/count/stocks[]（code/name/change_pct/amount 等，以库为准）+ pagination。"
-    "分页信封：count 是当日强势股总数（=pagination.total），本页条数看 len(items)；"
-    "fact.truncated=true 表示本页不是全部（按 total_pages 翻页），fact.complete=true 表示取全。"
-    "失败：gap 说明上游当日还没出榜（盘中早段），稍后再取。"
-)
-async def sprint_pool_get(
-    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
-    page_size: Annotated[
-        int, Field(description="每页几条，默认 200（上限）", ge=1, le=200)
-    ] = 200,
-) -> dict[str, Any]:
-    try:
-        return await _request(
-            "GET",
-            "/api/v1/market/sprint-pool",
-            params={"page": page, "page_size": page_size},
-        )
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
-    description="炸板池：当日涨停后打开过的股票，判断封板质量、看谁在出货。"
-    "参数：trade_date 省略=最近交易日；page 默认 1；page_size 默认 200（=上限，覆盖单日常态全量）。"
-    "时点：15:05 前是盘中快照，收盘后再复盘才是最终名单。"
-    "返回：fact.trade_date/count/stocks[]（code/name/涨幅/开板次数等，以库为准）+ 分页信息。"
-    "count 是当日炸板总家数（=pagination.total），本页条数看 len(items)；"
-    "fact.truncated=true 表示本页不是全部（按 pagination.page/total_pages 翻页），"
-    "fact.page_note 给可读提示。"
-    "失败：空 stocks 表示该日没有炸板（或还没采集），不是接口错误。"
-)
-async def broken_board_pool_get(
-    trade_date: TradeDate = None,
-    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
-    page_size: Annotated[
-        int, Field(description="每页几条，默认 200（上限）", ge=1, le=200)
-    ] = 200,
-) -> dict[str, Any]:
-    params: dict[str, Any] = {"page": page, "page_size": page_size}
-    if trade_date:
-        params["trade_date"] = trade_date.isoformat()
-    try:
-        return await _request("GET", "/api/v1/market/broken-board-pool", params=params)
     except ArenaError as exc:
         return _gap(exc)
 
@@ -1141,41 +1122,6 @@ async def auction_get(
 
 
 @server.tool(
-    description="龙虎榜席位明细：每只上榜股的买入/卖出营业部与金额（谁买谁卖）。"
-    "何时用：验证游资是否真进场——判断「角色像不像章盟主」的 ground truth。"
-    "参数：trade_date 省略=最近交易日；code 可选，给 6 位代码只看这一只。"
-    "时点：当日榜盘后当晚才落库（通常 19:20 后）；is_final=false 是盘中快照。"
-    "返回：fact.stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]）。"
-    "失败：给了 code 但该股当日没上榜 → gap 说明；整榜为空表示当日还没发布。"
-)
-async def lhb_seats_get(
-    trade_date: TradeDate = None,
-    code: Annotated[
-        str | None, Field(description="6 位股票代码，只看这一只；省略=全榜", pattern=r"^\d{6}$")
-    ] = None,
-) -> dict[str, Any]:
-    params: dict[str, Any] = {}
-    if trade_date:
-        params["trade_date"] = trade_date.isoformat()
-    try:
-        data = await _request("GET", "/api/v1/market/lhb/detail", params=params)
-    except ArenaError as exc:
-        return _gap(exc)
-    if code is None:
-        return data
-    fact = data.get("fact") or {}
-    stocks = [item for item in (fact.get("stocks") or []) if str(item.get("code")) == code]
-    if not stocks:
-        return {
-            "fact": None,
-            "gap": f"该交易日龙虎榜没有 {code}｜下一步：去掉 code 看全榜，或换交易日",
-            "evidence": data.get("evidence") or "龙虎榜明细（lhb_detail）",
-            "as_of": data.get("as_of"),
-        }
-    return {**data, "fact": {**fact, "stocks": stocks, "count": len(stocks)}}
-
-
-@server.tool(
     description="板块水位：今日成交额占比、60 日分位（rankPct）、拥挤度、占比变化。"
     "何时用：判断板块在高位还是低位、钱是不是在往这里集中。"
     "读法：rankPct≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。"
@@ -1199,19 +1145,43 @@ async def sector_water_get(
 
 
 @server.tool(
-    description="个股详情一屏：行情 + 换手/量比/PE/PB/流通市值/主力净流入/行业 + 涨停身份 + 龙虎榜身份 + 涨停原因。"
-    "何时用：决定要不要做这只票之前一次看全（省掉 quote/kline/龙虎榜来回拼）；只要盘中价格用 quote_get。"
-    "参数：code 6 位股票代码。"
-    "返回：fact.quote/extras/traits（board/is_st/industry）/limit_up/lhb/zt_reason/notes[]。"
+    description="标的入口，二选一：给 q 把名称/拼音/代码片段消歧成代码（返回带 resolved）；"
+    "给 code 看个股一屏详情（行情 + 换手/量比/PE/PB/流通市值/主力净流入/行业 + 涨停身份 + "
+    "龙虎榜身份 + 涨停原因）。两个都不给报错，两个都给以 code 为准。"
+    "何时用：拿到的是名字而不是 6 位代码，且下一步要调 quote_get/kline_get/order_place 之前用 q；"
+    "决定要不要做这只票之前用 code 一次看全（省掉 quote/kline/龙虎榜来回拼），只要盘中价格用 quote_get。"
+    "参数：code 6 位股票代码（指数代码请用 index_snapshot_get）；q=名称/拼音/首字母/代码片段"
+    "（**参数名是 q**，传 name/keyword 会被拒）；limit 是 q 的候选上限（默认 5、上限 20）。"
+    "返回：给 code → fact.quote/extras/traits（board/is_st/industry）/limit_up/lhb/zt_reason/notes[]；"
     "extras=null 表示东财 ulist 没给附加字段（notes 写明原因），不是没有这只股票；"
     "limit_up/lhb/zt_reason=null 表示当日不在该榜（notes 说明），**别当成 0**。"
-    "失败：gap=行情拿不到（代码写错/停牌/源不可用），按 gap 里的下一步做，不要当 0 价重试。"
+    "给 q → fact.query/count/exact/ambiguous/resolved/candidates[]（code/name/exchange=SH|SZ|BJ/board/"
+    "is_st/price/change_pct）；exact=true 表示精确命中名字或代码；ambiguous=true 表示命中多个且没有精确命中，"
+    "**此时 resolved 为 null，要自己按板块/涨幅确认，不要拿 candidates[0] 当答案**。"
+    "失败：gap=行情拿不到（代码写错/停牌/源不可用），按 gap 里的下一步做，不要当 0 价重试；"
+    "给 q 时 gap 表示本地证券表没有匹配（换全称或拼音首字母再试，别用同一个说法重试）。"
 )
-async def stock_profile_get(
-    code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
+async def stock_get(
+    code: Annotated[
+        str | None,
+        Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get"),
+    ] = None,
+    q: Annotated[
+        str | None, Field(description="名称 / 拼音 / 首字母 / 代码片段，如 东晶电子、yhdz、0021")
+    ] = None,
+    limit: Annotated[int, Field(description="q 解析最多返回几个候选，默认 5，上限 20", ge=1, le=20)] = 5,
 ) -> dict[str, Any]:
     try:
-        return await _request("GET", f"/api/v1/market/stock/{code}/profile")
+        if code:
+            return await _request("GET", f"/api/v1/market/stock/{code}/profile")
+        if q:
+            return await _request("GET", "/api/v1/market/resolve", params={"q": q, "limit": limit})
+        return {
+            "fact": None,
+            "gap": "需要 code 或 q 二选一｜下一步：给 code 看个股详情，或给 q 先解析代码",
+            "evidence": "stock_get 入参校验",
+            "as_of": None,
+        }
     except ArenaError as exc:
         return _gap(exc)
 
@@ -1323,33 +1293,9 @@ async def sector_pool_get(
 
 
 @server.tool(
-    description="跌停池：当日跌停股（含连续跌停天数），看亏钱效应与风险扩散。"
-    "何时用：情绪定调时和涨停池一起看（跌停多家=退潮）；持仓跌停先看这里再决定砍不砍。"
-    "参数：trade_date 省略=最近交易日（`date` 也接受，是历史别名）；page 默认 1；"
-    "page_size 默认 200（=上限，覆盖单日常态全量）。"
-    "返回：fact.trade_date/is_final/count/items[]（code/name/跌幅/连续跌停天数等；stocks 是同页别名）+ "
-    "pagination/truncated/page_note。count 是当日跌停总家数（=pagination.total），本页条数看 len(items)；"
-    "15:05 前是盘中快照。"
-    "失败：gap 表示该日跌停池为空或上游未返回（非交易日也这样），**别当 0 家**。"
-)
-async def limit_down_pool_get(
-    trade_date: TradeDate = None,
-    page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
-    page_size: Annotated[int, Field(description="每页几条，默认 200（上限）", ge=1, le=200)] = 200,
-) -> dict[str, Any]:
-    params: dict[str, Any] = {"page": page, "page_size": page_size}
-    if trade_date:
-        params["trade_date"] = trade_date.isoformat()
-    try:
-        return await _request("GET", "/api/v1/market/limit-down-pool", params=params)
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
     description="涨停原因（同花顺涨停揭秘）：每只涨停股的题材理由 + 标签 + 首封时间 + 几天几板。"
-    "何时用：复盘/找题材主线时配合 limit_up_pool_get 看「为什么涨停」；"
-    "单只股票的原因已含在 stock_profile_get.zt_reason，不用再调这个。"
+    "何时用：复盘/找题材主线时配合 pool_get(kind=zt) 看「为什么涨停」；"
+    "单只股票的原因已含在 stock_get(code).zt_reason，不用再调这个。"
     "参数：trade_date 省略=最近交易日（`date` 也接受，是历史别名）。"
     "返回：fact.trade_date/is_final/count/stocks[]（code/name/reason/tags[]/limit_up_type/"
     "high_days/first_seal）+ notes[]。时点与涨停池一致：15:05 前是盘中快照。"
@@ -1369,8 +1315,8 @@ async def zt_reasons_get(trade_date: TradeDate = None) -> dict[str, Any]:
 @server.tool(
     description="板块成分股：某行业/概念板块当前的成分股列表（含最新收盘价、涨跌幅、成交额、换手率）。"
     "何时用：涨停池里出现新题材、想知道「这个板块还有谁没涨」时；板块水位/资金流用 sector_board_get、"
-    "sector_flow_get，个股详情用 stock_profile_get。"
-    "参数：code=板块代码（如 BK0475，**不是** 6 位股票代码，也不是板块名——名字先用 resolve_code_get 换成代码）；"
+    "sector_flow_get，个股详情用 stock_get。"
+    "参数：code=板块代码（如 BK0475，**不是** 6 位股票代码，也不是板块名——名字先用 stock_get(q=...) 换成代码）；"
     "kind 可选 industry/concept，**只做校验不筛选**：和本地板块分类对不上直接报错，防止拿错代码；"
     "page 默认 1；page_size 默认 200（上限）。"
     "返回：fact.sector_code/sector_name/kind/count/trade_date/missing_quote_count/stale_count/"
@@ -1399,30 +1345,10 @@ async def sector_members_get(
 
 
 @server.tool(
-    description="名称→代码解析：把「东晶电子」「yhdz」这类说法换成候选股票代码（带交易所与板块）。"
-    "何时用：拿到的是名字而不是 6 位代码，且下一步要调 quote_get/kline_get/order_place 之前；"
-    "已经知道代码就别调，直接传 code。"
-    "参数：q=名称/拼音/首字母/代码片段（**参数名是 q**，传 name/keyword 会被拒）；limit 默认 5、上限 20。"
-    "返回：fact.query/count/exact/ambiguous/resolved/candidates[]（code/name/exchange=SH|SZ|BJ/board/is_st/"
-    "price/change_pct）。`exact=true` 表示精确命中名字或代码；`ambiguous=true` 表示命中多个且没有精确命中，"
-    "**此时 resolved 为 null，要自己按板块/涨幅确认，不要拿 candidates[0] 当答案**。"
-    "失败：gap 表示本地证券表没有匹配（换全称或拼音首字母再试，别用同一个说法重试）。"
-)
-async def resolve_code_get(
-    q: Annotated[str, Field(description="名称 / 拼音 / 首字母 / 代码片段，如 东晶电子、yhdz、0021")],
-    limit: Annotated[int, Field(description="最多返回几个候选，默认 5，上限 20", ge=1, le=20)] = 5,
-) -> dict[str, Any]:
-    try:
-        return await _request("GET", "/api/v1/market/resolve", params={"q": q, "limit": limit})
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
     description="单票封单时序：某只票最近 N 个交易日、每个采集时点的封单额/封单比/炸板次数/连板数。"
     "何时用：判断封板质量（封单是不是越来越薄、有没有炸板），尤其接力打板前；"
-    "当日涨停/连板梯队用 limit_up_pool_get、limit_up_ladder_get，实时盘口（含五档）用 quote_get。"
-    "参数：code=6 位股票代码（名字先用 resolve_code_get）；trade_date 省略=最近 days 个交易日（`date` 是别名）；"
+    "当日涨停/连板梯队用 pool_get(kind=zt)、limit_up_ladder_get，实时盘口（含五档）用 quote_get。"
+    "参数：code=6 位股票代码（名字先用 stock_get(q=...)）；trade_date 省略=最近 days 个交易日（`date` 是别名）；"
     "days 默认 5、上限 20。"
     "返回：fact.code/name/dates[]/slots[]（trade_date/slot/ts/price/seal_amount/seal_ratio/break_count/"
     "board_count/first_limit_time/late）+ fact.daily[]（每日最后一个时点汇总）+ fact.latest_ts。"
@@ -1700,43 +1626,33 @@ async def watch_cancel(
 
 
 @server.tool(
-    description="龙头候选池（按分数降序）。何时用：盘后选股、决定明天打谁的第一入口。"
-    "参数：trade_date 省略=最近一个已打分的交易日；role 可筛七档之一——"
-    "真龙/空间板/卡位/跟风/补涨/伪龙头/观察（写别的值会被拒）。"
-    "返回：fact.trade_date/role/count/items[]（code/name/score/role/dims/reasons）。"
-    "失败：空 items 表示该日没打分（盘后才有），先看 gap 里的日期。"
+    description="龙头候选池，code 省略时看列表、给了 code 看单只完整打分（七维明细 + 打分理由）。"
+    "何时用：盘后选股、决定明天打谁的第一入口；列表里挑中某只后带 code 看它为什么得分、哪一维拖后腿。"
+    "参数：code 可选，6 位代码；省略=列表（可按 role 七档筛选：真龙/空间板/卡位/跟风/补涨/伪龙头/观察，"
+    "写别的值会被拒）；trade_date 省略=最近一个已打分的交易日。"
+    "返回：列表 fact.trade_date/role/count/items[]（code/name/score/role/dims/reasons）；"
+    "单只 fact.item（code/name/score/role/dims/reasons）。"
+    "失败：列表空 items 表示该日没打分（盘后才有），先看 gap 里的日期；"
+    "单只 404 表示该日没进候选池（不是不存在这只股票），先不带 code 确认日期。"
 )
-async def candidate_list(
+async def candidate_get(
+    code: Annotated[
+        str | None, Field(description="6 位股票代码，如 600000；省略=列表", pattern=r"^\d{6}$")
+    ] = None,
     trade_date: TradeDate = None,
     role: Annotated[
         str | None,
-        Field(description="真龙/空间板/卡位/跟风/补涨/伪龙头/观察；省略=全部"),
+        Field(description="真龙/空间板/卡位/跟风/补涨/伪龙头/观察；省略=全部（仅列表用）"),
     ] = None,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {}
     if trade_date:
         params["trade_date"] = trade_date.isoformat()
-    if role:
-        params["role"] = role
     try:
-        return await _request("GET", "/api/v1/analysis/candidates", params=params)
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
-    description="单只候选的完整打分（七维明细 + 打分理由）。"
-    "何时用：candidate_list 里挑中某只之后，看它为什么得分、哪一维拖后腿。"
-    "参数：code 是 6 位代码；trade_date 省略=最近一个已打分的交易日。"
-    "返回：fact.item（code/name/score/role/dims/reasons）。"
-    "失败：404 表示该日没进候选池（不是不存在这只股票）；先 candidate_list 确认日期。"
-)
-async def candidate_get(
-    code: Annotated[str, Field(description="6 位股票代码，如 600000", pattern=r"^\d{6}$")],
-    trade_date: TradeDate = None,
-) -> dict[str, Any]:
-    params = {"trade_date": trade_date.isoformat()} if trade_date else {}
-    try:
+        if code is None:
+            if role:
+                params["role"] = role
+            return await _request("GET", "/api/v1/analysis/candidates", params=params)
         return await _request("GET", f"/api/v1/analysis/candidates/{code}", params=params)
     except ArenaError as exc:
         return _gap(exc)
@@ -1960,51 +1876,36 @@ async def task_list(
 
 
 @server.tool(
-    description="接受派给你的任务（pending → accepted）。何时用：看了 task_list 的 brief，确认能做。"
-    "参数：task_id。返回：fact.task.status=accepted + 回执事件 id。"
-    "失败：task.not_owned=这条不是派给你的；task.invalid_state=已拒绝/已完成或已被并发处理，"
-    "先 task_list 看当前状态。接受任务不会给你下单权或 full 权限，交易仍按你自己的 mandate 与开关。"
+    description="推进派给你的任务状态，action 选动作：accept（pending → accepted）/ "
+    "decline（pending → declined，发起方下次唤醒能在 task_list 看到）/ "
+    "complete（accepted → done，把产出/结论写进 note）。"
+    "何时用：看了 task_list 的 brief 确认能做就 accept；超出 mandate、没数据、没时间做就 decline；"
+    "活干完了就 complete。接受任务不会给你下单权或 full 权限，交易仍按你自己的 mandate 与开关。"
+    "参数：task_id 任务 id；action 必填（accept|decline|complete）；note 一句话说明——"
+    "decline 写为什么拒绝、complete 写交付说明/产出摘要（≤2000 字，发起方 task_list 会看到）。"
+    "返回：fact.task.status + 回执事件 id（decline 带 decline_reason，complete 带 result）。"
+    "失败：task.not_owned=这条不是派给你的；task.invalid_state=状态不对（如已拒绝/已完成/还没接受），"
+    "先 task_list 看当前状态，不要重复调用。"
 )
-async def task_accept(
+async def task_update(
     task_id: Annotated[int, Field(description="任务 id（整数）", gt=0)],
+    action: Annotated[
+        Literal["accept", "decline", "complete"],
+        Field(description="accept 接受 / decline 拒绝 / complete 完成"),
+    ],
+    note: Annotated[
+        str, Field(description="decline 拒绝原因 / complete 交付说明（≤2000 字）", max_length=2000)
+    ] = "",
 ) -> dict[str, Any]:
     try:
-        return await _request("POST", f"/api/v1/agent/tasks/{task_id}/accept")
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
-    description="拒绝派给你的任务（pending → declined），发起方下次唤醒能在 task_list 看到。"
-    "何时用：超出 mandate、没数据、没时间做。参数：task_id；reason 一句话说明（强烈建议写）。"
-    "返回：fact.task.status=declined + decline_reason + 回执事件 id。"
-    "失败：task.not_owned=不是派给你的；task.invalid_state=已经接受/拒绝了，不要重复调用。"
-)
-async def task_decline(
-    task_id: Annotated[int, Field(description="任务 id（整数）", gt=0)],
-    reason: Annotated[str, Field(description="为什么拒绝，一句话", max_length=2000)] = "",
-) -> dict[str, Any]:
-    try:
+        if action == "accept":
+            return await _request("POST", f"/api/v1/agent/tasks/{task_id}/accept")
+        if action == "decline":
+            return await _request(
+                "POST", f"/api/v1/agent/tasks/{task_id}/decline", json={"reason": note}
+            )
         return await _request(
-            "POST", f"/api/v1/agent/tasks/{task_id}/decline", json={"reason": reason}
-        )
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
-    description="把已接受的任务标记完成（accepted → done）。何时用：活干完了，把产出/结论写进 result。"
-    "参数：task_id；result 交付说明（发起方 task_list 会看到）。"
-    "返回：fact.task.status=done + result + 回执事件 id。"
-    "失败：task.invalid_state=还没接受或已完成，先 task_accept 或 task_list 看状态。"
-)
-async def task_complete(
-    task_id: Annotated[int, Field(description="任务 id（整数）", gt=0)],
-    result: Annotated[str, Field(description="交付说明/产出摘要", max_length=2000)] = "",
-) -> dict[str, Any]:
-    try:
-        return await _request(
-            "POST", f"/api/v1/agent/tasks/{task_id}/complete", json={"result": result}
+            "POST", f"/api/v1/agent/tasks/{task_id}/complete", json={"result": note}
         )
     except ArenaError as exc:
         return _gap(exc)
