@@ -38,10 +38,12 @@ from app.shared.kernel.capabilities import (
     CAP_ACCOUNT_READ,
     CAP_ALL,
     CAP_MARKET_READ,
+    CAP_STRATEGY_CONFIG,
     CAP_STRATEGY_READ,
     CAP_STRATEGY_WRITE,
     CAP_TRADING_WRITE,
     CAPABILITIES,
+    CAPABILITIES_NOT_IMPLIED_BY_ALL,
     can_trade,
     has_capability,
 )
@@ -186,6 +188,12 @@ def default_trading_enabled(kind: str) -> bool:
 
 
 def default_capabilities(kind: str) -> list[str]:
+    """按 kind 的默认能力。
+
+    **默认不含 `strategy.config`**（owner 配置面：角色/打法/比赛/派活/本金池工具）：
+    交易角色默认 `*`，而 `*` 也不覆盖它——owner 要开就在角色 capabilities 里显式写
+    `strategy.config`。见 `docs/role-kinds.md` §二与 `agent/domain/tool_capabilities.py`。
+    """
     return [CAP_ALL] if kind == KIND_TRADING else list(READ_CAPABILITIES) + [CAP_STRATEGY_WRITE]
 
 
@@ -292,8 +300,12 @@ def resolve_capabilities(value: Any, kind: str) -> list[str]:
             items.append(name)
     if not items:
         raise InvalidArgument("capabilities 不能为空", code=_CAPABILITY_CODE)
-    # 通配符压掉其余项：`["*", "market.read"]` 与 `["*"]` 语义相同，不存两种写法
-    return [CAP_ALL] if CAP_ALL in items else items
+    # 通配符压掉其余项：`["*", "market.read"]` 与 `["*"]` 语义相同，不存两种写法。
+    # 例外是 `*` 不覆盖的能力（`strategy.config`）——它靠「字面写着」才生效，压掉就等于
+    # 没开（item 274 片4），所以 `["*", "strategy.config"]` 原样保留。
+    if CAP_ALL in items:
+        return [CAP_ALL, *[i for i in items if i in CAPABILITIES_NOT_IMPLIED_BY_ALL]]
+    return items
 
 
 def resolve_budget(value: Any, kind: str) -> dict[str, Any]:
@@ -407,6 +419,7 @@ __all__ = [
     "CAP_ACCOUNT_READ",
     "CAP_ALL",
     "CAP_MARKET_READ",
+    "CAP_STRATEGY_CONFIG",
     "CAP_STRATEGY_READ",
     "CAP_STRATEGY_WRITE",
     "CAP_TRADING_WRITE",

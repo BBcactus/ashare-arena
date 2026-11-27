@@ -279,9 +279,26 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 策略说明：预设 Role/Playbook 是**模板**，创建自定义角色/打法后仍需 owner 把它挂到 agent 上（接线见 `docs/agent-cycle-and-arena.md` §二）。`source=agent` 的角色/打法是**创建者私有**的：列表只给公开条目 + 自己的条目 + 别人 `shared=true` 分享出来的条目，读写删都只限自己（admin 除外）；分享（`role_share` / `playbook_share`）只放宽可见，不把修改权外放。归属一律来自 apikey，不接受请求体传 `agent_id`。`playbook_create.template` 必填 `mode` / `sizing_pct` / `stop_loss_pct`，其余键按 `docs/risk-control.md` 的模板字段填。
 
+## 七点五、可见性分层：owner 配置面默认不挂（item 274 片4）
+
+上表是**注册**的工具，不等于每个 agent 都看得见。`tools/list` 按 `role.capabilities` 过滤
+（判据在 `backend/app/agent/domain/tool_capabilities.py`），其中 21 个**owner 配置面**工具
+归能力 `strategy.config`，**默认谁都不挂**，只有 owner 在角色里显式写进去才出现：
+
+- 角色模板 6 个：`role_list` / `role_get` / `role_create` / `role_update` / `role_delete` / `role_share`
+- 打法模板 6 个：`playbook_list` / `playbook_get` / `playbook_create` / `playbook_update` / `playbook_delete` / `playbook_share`
+- 比赛 7 个：`contest_list` / `contest_get` / `contest_me` / `contest_leaderboard` / `contest_join` / `contest_cancel` / `contest_withdraw`
+- 派活 1 个：`task_assign`（`task_list` / `task_update` 保留——收活与回执是 agent 该做的）
+- 本金池 1 个：`capital_pool_get`
+
+口径：`strategy.config` **不被 `*` 覆盖**，必须字面写进 `role.capabilities`（如 `["*", "strategy.config"]`），
+理由与开通入口见 `docs/role-kinds.md` §二「owner 配置面」。`session_rotate` **不在此列**：
+它在 `ALWAYS_VISIBLE_TOOLS` 里，是会话生命线（任何角色都能轮换自己的上下文）。
+
 ## 八、工具总数与分组
 
 - 交易 **7** + 行情 **12** + 行情补全 **6** + 打板细节 **2** + 分析 **10** + 自省 **4** + 产出 **3** + 唤醒 **7** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **1** = **76 个**。
+- 76 是**注册**总数；`*` 交易角色默认看得见 55 个（76 − owner 配置面 21），剩下的靠 `strategy.config` 显式开通（§七点五）。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。
