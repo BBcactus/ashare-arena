@@ -57,6 +57,7 @@ from app.marketdata.application.lhb_history import (
     GetLhbSeats,
 )
 from app.marketdata.application.lhb_view import enrich_lhb_rows
+from app.marketdata.application.market_session import GetMarketSession
 from app.marketdata.application.relative_strength import (
     GetRelativeStrength,
     GetRelativeStrengthRanking,
@@ -164,6 +165,7 @@ class MarketDataContainer:
         # 当日全市场日线快照（收盘后一次 clist）；主源不是东财时为 None
         self.daily_snapshot_source: EastmoneyDailySnapshotAdapter | None = None
         self.get_quote: GetQuote | None = None
+        self.get_market_session: GetMarketSession | None = None
         self.get_quotes: GetQuotes | None = None
         self.get_depth: GetDepth | None = None
         self.get_kline: GetKline | None = None
@@ -324,6 +326,8 @@ class MarketDataContainer:
             self.source_kline_port,
         )
         self.get_quote = GetQuote(self.quote_port)
+        # 顶栏/agent 时间语境：纯函数（market_phase + 休市表），不依赖任何 adapter
+        self.get_market_session = GetMarketSession()
         self.get_quotes = GetQuotes(self.quote_port)
         self.get_depth = GetDepth(self.depth_port)
         self.get_kline = GetKline(self.kline_port)
