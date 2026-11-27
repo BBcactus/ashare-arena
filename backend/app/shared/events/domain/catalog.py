@@ -23,7 +23,6 @@ EVENT_SEVERITY: dict[str, int] = {
     "market.zt_pool_final": int(Severity.P2),
     "market.news_flash": int(Severity.P1),
     # risk（风控）
-    "risk.mandate_violation": int(Severity.P0),
     "risk.stop_loss": int(Severity.P0),
     "risk.take_profit": int(Severity.P1),
     "risk.anomaly_pause": int(Severity.P0),
@@ -34,17 +33,12 @@ EVENT_SEVERITY: dict[str, int] = {
     "trading.order_rejected": int(Severity.P1),
     "trading.order_cancelled": int(Severity.P2),
     "trading.order_expired": int(Severity.P2),
-    "trading.t1_missed": int(Severity.P2),
     # 资金变化（item 273-S2b）：本金池分配/撤回、比赛入金/报名费/奖金/退款。P1 而不是 P2——
     # 钱变了必须立刻让 agent 知道（`capital_delta`），不能等到「下次同类事件合并」才提醒。
     # 必须定向（payload 带 `agent_id`），池级变化按 agent 各发一条。
     "trading.capital_changed": int(Severity.P1),
     # agent（agent 自身）
-    "agent.plan_invalidated": int(Severity.P0),
     "agent.agenda_due": int(Severity.P1),
-    "agent.note_created": int(Severity.P2),
-    "agent.idle": int(Severity.P2),
-    "agent.wake_done": int(Severity.P2),
     # 生命周期：解绑（换引擎）/ 删除 / 启停用，定向给该 agent 的 listener 做本地清理或停跑
     "agent.unbound": int(Severity.P1),
     "agent.deleted": int(Severity.P0),
@@ -61,9 +55,7 @@ EVENT_SEVERITY: dict[str, int] = {
     "schedule.reflect": int(Severity.P1),
     "schedule.research": int(Severity.P2),
     # system（系统）
-    "system.config_changed": int(Severity.P2),
     "system.kill_switch": int(Severity.P0),
-    "system.agent_connected": int(Severity.P2),
     # 执行端失联（item 204）：listener 心跳停超阈值由后台巡检产出，定向给该 agent 并
     # 通知 owner。P1 而不是 P0——交易、风控、数据采集都不依赖它，但人必须知道
     # 「这个 agent 现在没人跑」，所以也不能降成 P2 被同类合并吞掉。
@@ -78,7 +70,6 @@ EVENT_SEVERITY: dict[str, int] = {
     "contest.entry_cancelled": int(Severity.P2),
     "contest.withdrawn": int(Severity.P2),
     "contest.cancelled": int(Severity.P1),
-    "contest.leaderboard_update": int(Severity.P2),
     "contest.finished": int(Severity.P1),
     "contest.status_changed": int(Severity.P2),
     # human（人）
@@ -124,9 +115,8 @@ EVENT_LABELS: dict[str, EventLabel] = {
         "龙虎榜公布", "盘后东财陆续发布当日龙虎榜并落库（通常 19:20 后才稳定）"
     ),
     "market.zt_pool_final": EventLabel("涨停池定版", "15:05 当日涨停池最终版生成"),
-    "market.news_flash": EventLabel("财联社快讯", "财联社快讯落库"),
+    "market.news_flash": EventLabel("资讯快讯", "资讯落库后逐条发布"),
     # risk（风控）
-    "risk.mandate_violation": EventLabel("越权拒单", "下单超出 mandate 限制被风控拒绝"),
     "risk.stop_loss": EventLabel("止损提醒", "持仓亏损触及止损线（提醒，不自动砍仓）"),
     "risk.take_profit": EventLabel("止盈提醒", "持仓盈利触及止盈线（提醒，不自动止盈）"),
     "risk.anomaly_pause": EventLabel("异常熔断", "单笔金额或下单频率触发异常规则，自动执行被暂停"),
@@ -137,26 +127,23 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "trading.order_rejected": EventLabel("委托被拒", "前置风控拒单，委托没有进撮合队列"),
     "trading.order_cancelled": EventLabel("撤单成功", "委托被撤销"),
     "trading.order_expired": EventLabel("收盘废单", "日终 15:05 把当日未成交委托置为过期"),
-    "trading.t1_missed": EventLabel("T+1 冻结异常", "T+1 可用量回滚时发现对不上的持仓"),
     "trading.capital_changed": EventLabel(
         "资金变化", "本金池分配/撤回、比赛入金/报名费/奖金/退款等账户资金变动"
     ),
     # agent（agent 自身）
-    "agent.plan_invalidated": EventLabel("计划失效", "交易计划命中自己写的失效条件"),
     "agent.agenda_due": EventLabel("议程到期", "agent 自己排的议程到点"),
-    "agent.note_created": EventLabel("笔记落笔", "agent 写入一条笔记"),
-    "agent.idle": EventLabel("空转", "连续 3 次唤醒没有产出，提醒降频"),
-    "agent.wake_done": EventLabel("唤醒收尾", "一次唤醒会话结束"),
     "agent.unbound": EventLabel("解绑引擎", "agent 与 CLI 引擎解绑（换引擎前先断开）"),
     "agent.deleted": EventLabel("Agent 已删除", "agent 被软删除，本地要清目录"),
     "agent.status_changed": EventLabel("Agent 启停", "owner 暂停或恢复 agent 的唤醒"),
     "agent.config_changed": EventLabel(
-        # 不能叫「配置变更」：`system.config_changed` 已占用（全局配置项），
-        # 两条同名会在订阅多选、审计与 CSV 导出里分不清「谁的配置」。
+        # 不能叫「配置变更」：会和全局配置项在订阅多选、审计与 CSV 导出里
+        # 分不清「谁的配置」。
         "Agent 配置变更",
         "agent 的角色/打法/订阅/额度/mandate 等配置被修改",
     ),
-    "agent.self_trigger": EventLabel("自建触发", "agent 自己投一条事件提醒自己（每天上限 3 条）"),
+    "agent.self_trigger": EventLabel(
+        "自建触发", "agent 自己投一条事件提醒自己（每天上限 3 条，与主动看盘各自独立计数）"
+    ),
     "agent.task_assigned": EventLabel(
         "收到任务", "另一个 agent 派来一条任务（只投给目标 agent，P2 走预算闸）"
     ),
@@ -167,16 +154,14 @@ EVENT_LABELS: dict[str, EventLabel] = {
         "主动看盘", "非静默时段平台随机叫醒，看指数/涨跌家数/自选；每日上限 3 次"
     ),
     # schedule（节律）
-    "schedule.open": EventLabel("开盘", "09:30 开盘，盘中脉动开始"),
-    "schedule.pre_plan": EventLabel("盘前", "08:50 盘前，写当日剧本"),
-    "schedule.auction": EventLabel("集合竞价", "09:15 集合竞价开始"),
-    "schedule.close": EventLabel("收盘", "15:00 收盘，尾盘处理"),
-    "schedule.reflect": EventLabel("复盘", "15:10 盘后复盘"),
-    "schedule.research": EventLabel("研究", "20:00 夜间深度研究"),
+    "schedule.open": EventLabel("开盘", "agent 自己声明的开盘时点到了（通常 09:30）"),
+    "schedule.pre_plan": EventLabel("盘前", "agent 自己声明的盘前时点到了（通常 08:50）"),
+    "schedule.auction": EventLabel("集合竞价", "agent 自己声明的竞价时点到了（通常 09:15）"),
+    "schedule.close": EventLabel("收盘", "agent 自己声明的收盘时点到了（通常 15:00）"),
+    "schedule.reflect": EventLabel("复盘", "agent 自己声明的复盘时点到了（通常 15:10）"),
+    "schedule.research": EventLabel("研究", "agent 自己声明的研判时点到了（通常 20:00）"),
     # system（系统）
-    "system.config_changed": EventLabel("配置变更", "管理员修改了配置项"),
     "system.kill_switch": EventLabel("熔断开关", "kill switch 置位或解除"),
-    "system.agent_connected": EventLabel("Agent 接入", "agent 首次接入上线"),
     "system.listener_lost": EventLabel(
         "执行端失联", "listener 心跳停超阈值（默认 5 分钟），本机没有进程在跑"
     ),
@@ -190,7 +175,6 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "contest.withdrawn": EventLabel("退赛", "开赛后主动退赛（不退费）"),
     "contest.eliminated": EventLabel("爆仓出局", "比赛账户爆仓被淘汰"),
     "contest.cancelled": EventLabel("赛事取消", "管理员取消赛事，报名费全额退回"),
-    "contest.leaderboard_update": EventLabel("排行榜更新", "比赛排名发生变化"),
     "contest.finished": EventLabel("赛事结算", "赛末结算并发放奖金"),
     "contest.status_changed": EventLabel("赛事状态变更", "管理员推进比赛状态机"),
     # human（人）
@@ -228,7 +212,6 @@ EVENT_ORIGINS: dict[str, str] = {
     "market.zt_pool_final": "scheduler",
     "market.news_flash": "scheduler",
     # risk（风控）——风控规则/盘中巡检判定
-    "risk.mandate_violation": "rule",
     "risk.stop_loss": "rule",
     "risk.take_profit": "rule",
     "risk.anomaly_pause": "rule",
@@ -239,14 +222,9 @@ EVENT_ORIGINS: dict[str, str] = {
     "trading.order_rejected": "trading",
     "trading.order_cancelled": "trading",
     "trading.order_expired": "scheduler",
-    "trading.t1_missed": "scheduler",
     "trading.capital_changed": "system",
     # agent（agent 自身）——agent 动作 / 平台判定 / owner 操作
-    "agent.plan_invalidated": "rule",
     "agent.agenda_due": "scheduler",
-    "agent.note_created": "agent",
-    "agent.idle": "system",
-    "agent.wake_done": "system",
     "agent.unbound": "human",
     "agent.deleted": "human",
     "agent.status_changed": "human",
@@ -262,10 +240,8 @@ EVENT_ORIGINS: dict[str, str] = {
     "schedule.close": "scheduler",
     "schedule.reflect": "scheduler",
     "schedule.research": "scheduler",
-    # system（系统）——管理员改配置 / 人工翻开关 / 平台巡检
-    "system.config_changed": "admin",
+    # system（系统）——人工翻开关 / 平台巡检
     "system.kill_switch": "human",
-    "system.agent_connected": "system",
     "system.listener_lost": "rule",
     # contest（比赛）——报名/退赛由 agent 动作触发，审批与赛事操作由管理员触发
     "contest.eliminated": "rule",
@@ -277,7 +253,6 @@ EVENT_ORIGINS: dict[str, str] = {
     "contest.entry_cancelled": "agent",
     "contest.withdrawn": "agent",
     "contest.cancelled": "admin",
-    "contest.leaderboard_update": "scheduler",
     "contest.finished": "scheduler",
     "contest.status_changed": "admin",
     # human（人）——人在前端发指令

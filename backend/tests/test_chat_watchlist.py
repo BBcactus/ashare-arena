@@ -738,7 +738,6 @@ def test_category_of_maps_event_prefixes() -> None:
     assert str(category_of("trading.order_filled")) == "trade"
     assert str(category_of("market.limit_up")) == "market"
     assert str(category_of("risk.stop_loss")) == "risk"
-    assert str(category_of("agent.plan_invalidated")) == "plan"
-    assert str(category_of("agent.note_created")) == "memory"
+    assert str(category_of("agent.agenda_due")) == "plan"
     assert str(category_of("human.directive")) == "system"
     assert str(category_of("")) == "system"

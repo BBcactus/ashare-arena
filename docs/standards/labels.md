@@ -18,7 +18,7 @@ code_anchor: [frontend/src/lib/labels.ts, backend/app/shared/events/domain/catal
 
 | # | 断言 | 覆盖 |
 |---|---|---|
-| 1 | `EVENT_LABELS` 与 `EVENT_SEVERITY` **全集相等**（不多不少） | **49** 个事件类型 |
+| 1 | `EVENT_LABELS` 与 `EVENT_SEVERITY` **全集相等**（不多不少） | **49** 个事件类型（以 `catalog.py` 为准） |
 | 2 | 扫 `app/**/*.py` 里所有 `action="..."` 字面量，必须在 `AUDIT_ACTION_LABELS` 里 | **94** 个审计动作 |
 | 3 | 扫 `"域:资源:动作"` 形状字面量，必须在 `PERMISSION_LABELS` 里 | **30** 个权限点 |
 | 4 | `NOTIFICATION_KIND_LABELS` 与 `NotificationKind` **全集相等** | **5** 个通知类型 |

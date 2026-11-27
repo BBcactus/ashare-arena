@@ -385,20 +385,6 @@ def _render_directive(payload: dict[str, Any]) -> tuple[str, str]:
     return title, clip(text, SUMMARY_MAX)
 
 
-def _render_plan_invalidated(payload: dict[str, Any]) -> tuple[str, str]:
-    plan_id = _text(payload, "plan_id")
-    reason = _text(payload, "reason", "message")
-    title = clip(f"计划失效 · {plan_id}" if plan_id else "计划失效", TITLE_MAX)
-    return title, clip(reason, SUMMARY_MAX)
-
-
-def _render_note_created(payload: dict[str, Any]) -> tuple[str, str]:
-    subject = _text(payload, "subject", "claim")
-    claim = _text(payload, "claim", "subject")
-    title = clip(f"笔记落笔 · {first_sentence(subject, TITLE_MAX - 6)}" if subject else "笔记落笔", TITLE_MAX)
-    return title, clip(claim, SUMMARY_MAX)
-
-
 def _render_wake_done(payload: dict[str, Any]) -> tuple[str, str]:
     """一次唤醒的收尾：人指令 > 异常态 > 有产出 > 兜底（就是原 `_wake_title` 的规则）。"""
     origin, state, outcome = _text(payload, "origin"), _text(payload, "state"), _text(payload, "outcome")
@@ -459,7 +445,6 @@ _RENDERERS: dict[str, Renderer] = {
     "market.news_flash": _render_news_flash,
     "risk.stop_loss": _render_stop_loss,
     "risk.take_profit": _render_take_profit,
-    "risk.mandate_violation": _render_rejected,
     "trading.order_filled": lambda p: _render_order(p, "成交"),
     "trading.order_partial": lambda p: _render_order(p, "部分成交"),
     "trading.order_cancelled": lambda p: _render_order(p, "撤单成功"),
@@ -468,9 +453,6 @@ _RENDERERS: dict[str, Renderer] = {
     "agent.agenda_due": _render_agenda_due,
     "agent.self_trigger": _render_self_trigger,
     "human.directive": _render_directive,
-    "agent.plan_invalidated": _render_plan_invalidated,
-    "agent.note_created": _render_note_created,
-    "agent.wake_done": _render_wake_done,
     "system.kill_switch": _render_switch,
     "agent.status_changed": lambda p: _render_agent_lifecycle("agent.status_changed", p),
     "agent.unbound": lambda p: _render_agent_lifecycle("agent.unbound", p),
@@ -525,12 +507,11 @@ def render_wake(
     outcome: str | None,
     summary: str | None = None,
 ) -> tuple[str, str]:
-    """运行账（`run_record`）没有源事件类型，用 `agent.wake_done` 的同一套规则渲染。
+    """运行账（`run_record`）没有源事件类型，用唤醒收尾的同一套规则渲染。
 
     日历 / 历史时间线拿到的是一次「唤醒」而不是一条事件：把 origin/state/outcome
-    塞进 wake_done 的 payload，标题规则仍然只有 `_render_wake_done` 一份。
+    直接交给 `_render_wake_done`，标题规则仍然只有它一份。
     """
-    return render_event(
-        "agent.wake_done",
-        {"origin": origin, "state": state, "outcome": outcome, "summary": summary},
+    return _render_wake_done(
+        {"origin": origin, "state": state, "outcome": outcome, "summary": summary}
     )

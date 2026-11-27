@@ -420,7 +420,7 @@ async def _fund_contest_account(
 #:
 #: agent 默认订阅不含 `contest.*`；报名/退赛/淘汰/结算这些关系变化如果不进订阅，
 #: 事件只会落库、不会进唤醒队列，agent 会一直以为「我还在比赛里」。
-#: 只补这几条，不订 `leaderboard_update`（排名天天变，订阅了就是给自己刷唤醒）。
+#: 只补参赛生命周期这几条，不订排行榜（排名天天变，订阅了就是给自己刷唤醒）。
 CONTEST_LIFECYCLE_EVENTS: tuple[str, ...] = (
     "contest.joined",
     "contest.entry_approved",
@@ -742,22 +742,9 @@ class ApproveEntry:
         await _ensure_lifecycle_subscriptions(self.repo, entry.agent_id)
         contest.prize_pool = (contest.prize_pool + fee).quantize(Decimal("0.01"))
         await self.repo.save_contest(contest)
-        await self.repo.emit(
-            NewEvent(
-                type="contest.joined",
-                subject_type="contest",
-                subject_id=str(contest_id),
-                payload={
-                    "contest_id": contest_id,
-                    "agent_id": entry.agent_id,
-                    "account_id": account_id,
-                    "entry_fee": str(fee),
-                },
-                dedupe_key=f"entry:{contest_id}:{entry.agent_id}",
-                origin="rule",
-                as_of=now_cn(),
-            )
-        )
+        # 审批通过只投 `contest.entry_approved` 一条：`contest.joined` 表示「agent 自己
+        # 直接报上名」，免审批路径投；审批路径再补一条 joined 会让同一个 agent 同一次
+        # 报名收到两条语义不同、订阅者却相同的唤醒（item 288 §3.1 双投治理）。
         await self.repo.emit(
             NewEvent(
                 type="contest.entry_approved",

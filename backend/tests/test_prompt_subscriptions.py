@@ -542,26 +542,6 @@ def test_capital_delta_block_renders_money_and_archive_warning() -> None:
     assert "不要再用它下单" in text
 
 
-def test_capital_delta_block_renders_contest_rank_once() -> None:
-    """名次只写「上次结算第 N」+ rank_as_of，不给出会被当成实时排名的数字。"""
-    payload = {
-        "agent_id": AGENT_ID,
-        "target_agent_id": AGENT_ID,
-        "contest_id": 3,
-        "rank": 7,
-        "rank_as_of": "2026-11-23T15:00:00+08:00",
-    }
-    text = "\n".join(
-        section.text
-        for section in build_prompt_sections(_ctx("contest.leaderboard_update", payload))
-        if section.key == "capital_delta"
-    )
-
-    assert CAPITAL_DELTA_TITLE in text
-    assert "上次结算第 7 名" in text
-    assert "名次 as_of 2026-11-23T15:00:00+08:00" in text
-
-
 def test_capital_delta_ignores_unrelated_events() -> None:
     """别的触发事件不该凭空长出资金块（段位与触发事件必须一一对应）。"""
     payload = {

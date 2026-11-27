@@ -42,6 +42,7 @@ from app.shared.audit.actions import (
     AUDIT_RESULT_LABELS,
     AUDIT_SUBJECT_TYPE_LABELS,
 )
+from app.shared.events.application.subscription import GROUP_LABELS
 from app.shared.events.domain.catalog import (
     EVENT_LABELS,
     EVENT_ORIGIN_VALUES,
@@ -77,6 +78,7 @@ _PERMISSION_RE = re.compile(r"""["']([a-z_]+:[a-z_]+:[a-z_]+)["']""")
 #: `{ type: "...", severity: 1, group: "...", label: "...", description: "..." }`
 _FRONTEND_ENTRY_RE = re.compile(
     r'\{\s*type:\s*"(?P<type>[a-z0-9_.]+)"'
+    r'.*?group:\s*"(?P<group>[^"]*)"'
     r'.*?label:\s*"(?P<label>[^"]*)"'
     r'.*?description:\s*"(?P<description>[^"]*)"\s*\}',
     re.DOTALL,
@@ -149,10 +151,11 @@ def test_event_origins_are_known_values():
 
 
 def test_frontend_event_catalog_matches_backend():
-    """前端 `event-catalog.ts` 的中文名与说明必须与后端一字不差。"""
+    """前端 `event-catalog.ts` 的分组、中文名与说明必须与后端一字不差。"""
     text = FRONTEND_CATALOG.read_text(encoding="utf-8")
     entries = {
         match.group("type"): (
+            match.group("group"),
             match.group("label"),
             match.group("description"),
         )
@@ -164,10 +167,14 @@ def test_frontend_event_catalog_matches_backend():
         "前端多": sorted(set(entries) - set(EVENT_LABELS)),
     }
     for event_type, label in EVENT_LABELS.items():
+        expected = (
+            GROUP_LABELS[event_type.split(".", 1)[0]],
+            label.name,
+            label.description,
+        )
         rendered = entries[event_type]
-        assert rendered == (label.name, label.description), (
-            f"{event_type} 前端与后端不一致：前端 {rendered}，后端 "
-            f"{(label.name, label.description)}"
+        assert rendered == expected, (
+            f"{event_type} 前端与后端不一致：前端 {rendered}，后端 {expected}"
         )
 
 

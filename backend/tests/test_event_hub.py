@@ -509,12 +509,12 @@ async def test_publish_reflow_guard_blocks_self_echo() -> None:
     store.subscribe(1, "agent.*")
     publisher = PublishEvent(store)
 
-    early = await publisher.execute(event("agent.note_created", origin="agent:1"), now=NOW)
+    early = await publisher.execute(event("agent.self_trigger", origin="agent:1"), now=NOW)
     assert early.woken_agents == []
     assert early.skipped_agents == [1]
 
     late = await publisher.execute(
-        event("agent.note_created", origin="agent:1", dedupe_key="late"),
+        event("agent.self_trigger", origin="agent:1", dedupe_key="late"),
         now=NOW + timedelta(seconds=REFLOW_GUARD_SECONDS + 1),
     )
     assert late.woken_agents == [1]
