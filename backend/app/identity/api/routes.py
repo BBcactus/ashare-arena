@@ -47,6 +47,10 @@ from app.shared.kernel.base_url import public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import to_beijing_iso
+from app.strategy.domain.role_profile import (
+    default_lite_profile,
+    default_prompt_profile,
+)
 
 router = APIRouter(
     prefix="/api/v1", tags=["identity"],
@@ -416,6 +420,16 @@ async def me(identity: AgentIdentityDep):
             "budget": gate.budget if gate is not None else {},
             "run_profile": gate.run_profile if gate is not None else {},
             "output_contract": gate.output_contract if gate is not None else {},
+            # ---- prompt 组装档位（item 267-S1）：可选段 / 半稳段上限 / 打法模板覆盖 /
+            # lite 档。`role` 表还没有这一列，S1 只按 kind 下发代码里的默认值；listener
+            # 不读也不影响（老 listener 只会少这两个键）。`lite_profile` 是
+            # `prompt_profile.lite` 的平铺副本，给「只关心静默轮」的读方少剥一层。
+            "prompt_profile": default_prompt_profile(
+                gate.kind if gate is not None else "trading"
+            ),
+            "lite_profile": default_lite_profile(
+                gate.kind if gate is not None else "trading"
+            ),
             # ---- 角色描述（软指导身份，只加字段，不参与权限判定）。
             # 老 listener 不读这些键，不影响；老服务端不回时 listener 侧按空处理。
             "brief": (profile or {}).get("brief") or {},

@@ -907,6 +907,11 @@ class Listener:
             horizon=str(me.get("horizon") or ""),
             allowed_playbooks=[str(x) for x in (me.get("allowed_playbooks") or [])],
             forbidden=[str(x) for x in (me.get("forbidden") or [])],
+            # 角色档位（item 267-S1）：prompt 段选择 / 半稳段上限 / 打法模板覆盖。
+            # 老服务端不回这个键 → 空 dict，`resolve_prompt_profile` 按七段全开处理，
+            # 内容与改造前一致（只是 role/playbook 换了位置）。`lite_profile` 是它的
+            # `lite` 子项的平铺副本，S4 的静默轮才读，这里不缓存。
+            prompt_profile=me.get("prompt_profile") or {},
         ), event_delta
 
     async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:

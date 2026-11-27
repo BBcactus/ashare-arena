@@ -438,7 +438,15 @@ def _wake_ctx() -> WakeContext:
 def test_prompt_carries_index_only() -> None:
     text = "**记忆索引**（`MEMORY.md` 的小节；全文用 Read 打开）：\n- 交易风格：右侧"
     sections = build_prompt_sections(_wake_ctx(), memory_index=text)
-    assert [section.key for section in sections] == ["who", "situation", "tools", "closing"]
+    # item 267-S1：半稳段（角色设定 / 打法模板）固定排在 situation 之前。
+    assert [section.key for section in sections] == [
+        "who",
+        "role",
+        "playbook",
+        "situation",
+        "tools",
+        "closing",
+    ]
     situation = next(section for section in sections if section.key == "situation")
     assert text in situation.text
 

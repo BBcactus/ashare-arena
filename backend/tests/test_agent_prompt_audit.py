@@ -76,6 +76,8 @@ def _ctx(**overrides) -> WakeContext:
 
 #: 与一次性脚本 `gen_prompt_golden.py` 逐字对应。S4（删 memory / recent 两段）时按新实现
 #: 整体重生成了一次——段结构变了 agent 会换一次会话，这属于预期内的行为变更。
+#: item 267-S1 又重生成了一次：角色设定 + mandate 从「你是谁」挪到半稳段、新增「这一轮
+#: 怎么打」打法模板，`resume` 一个字节没变（半稳段不进 resume）。
 CASES = {
     "trading_held_full_context": (
         _ctx(),

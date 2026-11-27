@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：prompt 三层分层 + 按角色组装（item 267-S1，2026-11-27）
+
+- 背景：设计稿 `docs/design/wake-cost-and-dynamic-prompt.md` §2 实测，一次 Claude Code 唤醒的固定地板约 2.6 万 token，靠前缀缓存压到 0.1 倍，**命中的前提是前缀逐字节稳定**；而当前 `who` 段混着 brief / mandate，改一次角色就是一次约 18 万 token 的会话重建（`role.brief` 在必稳段里）。本片把段按「必稳 / 半稳 / 动态」重新归位，不改任何 agent 行为语义。
+- **归位**（`backend/app/agent/listener/prompt.py`）：必稳 `who` / `tools` / `closing`（仍走 system 通道、参与 `static_fingerprint`）→ `who` 只留身份句 + 权限口径；半稳 `role`（`**角色设定**`，brief / 风格 / 持有周期 / 打法约束 + mandate 硬边界）与 `playbook`（`## 这一轮怎么打`）跟用户消息走、不进指纹；动态 `situation`（含 held/full 授权块）/ `owner_notes`。段顺序固定 `who → role → playbook → situation → tools → owner_notes → closing`，`## 一/二/三/四` 与 `## 收尾（必须）` 的既有标题编号一律不动（历史快照、页面分段与既有测试都按它对齐）。
+- **`EVENT_PLAYBOOKS`**：8 类事件各一段打法模板（`human.directive` / `market.watch_hit` / `agent.proactive_glance` / `risk.*` / `trading.*` / `competition.*` / `schedule.*` / `default`），按 `event_type` 精确匹配 → 域前缀 → 默认。模板是常量，同类事件逐字节相同。
+- **角色档位**（`backend/app/strategy/domain/role_profile.py`）：新增 `default_prompt_profile(kind)` = `{sections, max_chars, playbooks, lite}` 与 `default_lite_profile(kind)` = `{enabled, event_types, max_per_day, max_output_chars}`（默认只接 `agent.proactive_glance`，复盘角色默认关）。`role` 表没有这一列，**S1 不写迁移**，只由 `/agent/me` 下发代码默认值；未改 `default_profile()`（它被 `seed.py` 直接展开成 `RoleRow(**row)`，多键会炸）。
+- **组装**：`resolve_prompt_profile` 把 `who` / `tools` / `closing` 强制放回（收尾契约与权限口径不可被配置掉），`sections` 只筛可选段；`max_chars`（默认 4000，0 = 不限）只截半稳两段——先截角色设定、再截打法模板，截断处留说明标记，必稳段与动态段一字不动。
+- **下发链路**：`/agent/me`（`backend/app/identity/api/routes.py`，设计稿写的 `agent/api/routes.py` 是旧位置）新增 `prompt_profile` 与平铺副本 `lite_profile`；`daemon._context` 读进 `WakeContext.prompt_profile`，随 `split_prompt` 生效。老服务端不回这两个键 → 七段全开，信息量与改造前一致（只是段位置变了）。
+- **不变量**：同角色、同事件、同 `access` 下信息量不减少——brief / mandate / 授权 / 事件增量全部保留，只是换了段。新增默认打法模板是唯一「多出来」的内容（约 100 字，属半稳层，不进指纹、不需要重建会话时重发 system）。
+- 文档：`docs/glossary.md`（新增「唤醒槽 / 静态指纹 / 静默轮 / 轻唤醒（lite 轮）」）、`docs/prompt-management.md`（§7.2 段清单重写——顺带修掉 S4 之后仍写着 `memory` / `recent` 两段的旧表，新增 §15.5 实现注记）。`docs/mcp-tools.md`、`docs/data-model.md` 未动（无新工具、无表/列）。
+- 验证（本 worktree，venv 与 `.env` 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests -q` → **3471 passed, 1 skipped, 16 warnings in 64.68s**（skip 是既有的 Windows ACL 用例）；`ruff check app tests` → **All checks passed!**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**；`python -m scripts.check_changelog_monotonic` → **[OK]**。核心指纹测试：`pytest tests/test_prompt_layering.py -q` → **15 passed**，钉死「同角色 ×（`rule:limit_up`/held、`human.directive`/full、`agent.proactive_glance`/held、`schedule.pre_plan`/full）四组 static 逐字节相同且 `static_fingerprint` 相同」「改 brief / 风格 / 打法 / mandate 后指纹不变、动态段变」「`who`/`tools`/`closing` 里不含 access、角色文本、mandate 数字」。`backend/tests/prompt_golden.json` 五个 case 的 `full` 已重生成，**`resume` 五个 case 一字未变**（半稳段不进 resume）。
+- **行为变更（合并后必读）**：段结构与静态段字节变了 → 重启 listener 后每个 agent 换一次会话（`session/new` + 全量，约 18 万 token/agent）。选收盘后重启，重启后第一次唤醒完成重建，之后续用照常命中。
+- 未做 / 边界：lite 执行路径（0 工具、单次调用、`SILENT`/`WAKE` 单行）与批量投递、预算池都不在本片（S2–S4）；`role` 表加 `prompt_profile` 列留到 S4；未跑 `npm run typecheck`（frontend 无改动，worktree 也没有 `node_modules`）。
+
 ### ✅ 已落地：随机主动唤醒 `agent.proactive_glance`（item 265，2026-11-27）
 
 - 背景：此前 agent 只有三类唤醒来源——`event`（市场规则反射）、`schedule`（自己排的节律）、`agenda`（惦记）。没有「非静默时段平台偶尔叫我起来看盘」这一路，agent 只能等异动或自己准确排议程。本片按设计稿 `docs/design/random-proactive-wake.md` 加第四类：**平台随机**，服务端抽签投 P2 事件。**不加新字段、不加新工具、不加新表**，静默复用现成的 `quiet_hours` + 退订。

@@ -97,7 +97,7 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 |---|---|---|
 | **唤醒 prompt** | 平台为一次唤醒拼给 agent 的完整文本，本轮不再二次加工 | 提示词、system prompt、上下文包（「上下文包」是 Bridge 启动注入的另一物） |
 | **prompt 段（section）** | 唤醒 prompt 里一个连续区块（标题 + 正文） | 章节、模块、part |
-| **prompt 变体** | `full`（全量四段）与 `resume`（续用增量） | 完整版 / 精简版、长 prompt / 短 prompt |
+| **prompt 变体** | `full`（全量：按角色档位选段）与 `resume`（续用增量） | 完整版 / 精简版、长 prompt / 短 prompt |
 | **prompt 快照** | 上报入库的那一条记录（含正文、分段、会话事实） | 存档、dump |
 | **唤醒 prompt 模板** | 服务端可下发的段落骨架（P3 才存在），占位符引用各段文本 | 提示词模板、prompt 版本（与比赛的 `prompt_version` 冲突） |
 
@@ -306,15 +306,17 @@ claim → 拉四件套(desk/notes/events/agent.me) → 拼 full(+resume)
 ```python
 @dataclass(frozen=True, slots=True)
 class PromptSection:
-    key: str        # who / situation / tools / memory / recent / owner_notes / closing（续用：delta）
+    key: str        # who / role / playbook / situation / tools / owner_notes / closing（续用：delta；轮换：handoff）
     title: str      # 与正文里的 ## 标题一致
-    source: str     # agent.me / wake.claim / static.prompt / desk+note / event.recent / owner.notes
+    source: str     # agent.me / playbook / wake.claim / static.prompt / owner.notes / session.handoff
     text: str
 
-def build_prompt_sections(ctx, *, desk=None, notes=None, owner_notes="", recent=None) -> list[PromptSection]: ...
+def build_prompt_sections(ctx, *, owner_notes="", event_delta=None, memory_index="") -> list[PromptSection]: ...
 def build_prompt(...) -> str:            # 保留，内部 = render(build_prompt_sections(...))
-def build_resume_sections(ctx, *, owner_notes="") -> list[PromptSection]: ...
+def build_resume_sections(ctx, *, owner_notes="", event_delta=None, memory_index="") -> list[PromptSection]: ...
 def build_resume_prompt(...) -> str:     # 保留
+def resolve_prompt_profile(raw) -> dict  # 角色档位 → {sections, max_chars, playbooks}，必留段强制放回
+def split_prompt(ctx, ...) -> PromptSplit  # full / static / dynamic / sections，static 参与指纹
 def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 ```
 
@@ -328,15 +330,20 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 | key | 标题 | source | 全量 | 续用 | 备注 |
 |---|---|---|---|---|---|
-| `who` | `## 一、你是谁` | `agent.me` | ✓ | — | 非交易角色走 `_who_non_trader`（`prompt.py:122`） |
-| `situation` | `## 二、现在什么情况` | `wake.claim` | ✓ | — | **授权块（held/full）嵌在这一段里**，不是独立段 |
-| `tools` | `## 三、你能用什么工具` | `static.prompt` | ✓ | — | 静态常量；非交易角色换 `_non_trader_tools` |
-| `memory` | `## 四、上次你留了什么` | `desk+note` | ✓ | — | 截断：`open_questions` 5 / `watchlist` 10 / notes 3 |
-| `recent` | `## 最近事件（倒序）` | `event.recent` | 有则 ✓ | — | 10 条，超出追加「还有 N 条」 |
-| `owner_notes` | `## 五、owner 的持久指令` | `owner.notes` | 有则 ✓ | 有则 ✓ | 来自本机 `--notes` 文件 |
+| `who` | `## 一、你是谁` | `agent.me` | ✓ | — | **必稳段**：只有身份句 + 权限口径；brief / mandate / 授权一律不在这里（item 267-S1）。非交易角色走 `_who_non_trader` |
+| `role` | `**角色设定**`（无 `##` 编号） | `agent.me` | 有则 ✓ | — | **半稳段**：brief / 风格 / 持有周期 / 打法约束 + mandate 硬边界；空角色不出现；超出档位 `max_chars` 先截这一段 |
+| `playbook` | `## 这一轮怎么打` | `playbook`（listener 内置） | ✓ | — | **半稳段**：按事件类型选模板（`EVENT_PLAYBOOKS`：`human.directive` / `market.watch_hit` / `agent.proactive_glance` / `risk.*` / `trading.*` / `competition.*` / `schedule.*` / 默认），角色档位 `playbooks` 可覆盖同名条目 |
+| `situation` | `## 二、现在什么情况` | `wake.claim` | ✓ | — | **动态段**：来源 / 事件 / 会话号 / 时间 / 事件增量 / **授权块（held/full）** |
+| `tools` | `## 三、你能用什么工具` | `static.prompt` | ✓ | — | **必稳段**：静态常量，**必须与 `access` 无关**；非交易角色换 `_non_trader_tools` |
+| `owner_notes` | `## 四、owner 的持久指令（只读，不许改）` | `owner.notes` | 有则 ✓ | 有则 ✓ | **动态段**：来自本机 `--notes` 文件 |
 | `delta` | `## 新的一轮唤醒…` | `wake.claim` | — | ✓ | 来源/事件/会话号/时间/授权/角色提示 |
 | `handoff` | `## 交接摘要（上一会话已轮换…）` | `session.handoff` | 轮换轮才有 | — | 由 `daemon.py` 追加（`daemon.py:1125`），**不在 `build_prompt` 里**；内容是最近 8 条 DM（`ARENA_ACP_HANDOFF_TURNS`，单条截 500 字） |
-| `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | ✓ | `CLOSING_RULES`（`prompt.py:58`） |
+| `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | ✓ | **必稳段**：`CLOSING_RULES` |
+
+> 记忆（desk / 笔记）与最近事件**不再是段**（item 243-S4 起改由 `desk_get` / `note_list` / `event_list` 按需拉，
+> `situation` 只留计数与入口）。旧版这里的两行 `memory` / `recent` 已删除。
+> 必稳三段（`who` / `tools` / `closing`）= `STATIC_SECTION_KEYS`，决定 `static_fingerprint`，也是 system 通道发的全部内容；
+> `role` / `playbook` 只随用户消息走，改角色 brief 不再触发会话重建。
 
 > 续用只带 3 段（`delta`/`owner_notes`/`closing`），这正是「首次发送 vs 续用」在页面上的可见差异：
 > 同一个页面能算出「本轮省了 full 与 resume 的字数差」。
@@ -667,7 +674,8 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   再发一遍会让服务端的前缀缓存**整段失效**（对话前缀从第一句就变了），而内容其实没变——纯亏。
   所以复用轮 `session/load` 不带 `systemPrompt`，`session/prompt` 也从不带，通道记 `reused`。
   CLI 每轮新进程、绕不开每次都带 `--append-system-prompt`，那就把**文本本身**固定住：static 段只由
-  角色/mandate/工具表/收尾契约决定，不含时间、run id、会话号（`test_static_prompt_is_deterministic` 钉死）。
+  角色骨架（`who`）/ 工具表 / 收尾契约决定（item 267-S1：mandate 与 brief 已移出，见 §15.5），
+  不含时间、run id、会话号（`test_static_prompt_is_deterministic` 钉死）。
 - **system 段变了就换会话**：static 的指纹 `prompt.static_fingerprint(text)`（sha256 前 12 位）跟着会话记录走——
   ACP 存在 `acp:<cli>` 紧凑 JSON 的 `sh` 字段，CLI 单独存在 `sh:<cli>` 键（裸键只放纯会话号，前端/服务端
   按纯字符串读）。每轮唤醒先比指纹：相等 → 复用、不注入；不等 → **不 resume，直接新开会话并注入**，并在
@@ -703,7 +711,8 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   全量里 **10 次**是这条，占已发送轮次的 1/4。
 - **改法**：`_tools()` 只留工具名（``- 动作：`order_place` `order_cancel` `watch_create` `watch_cancel` ``），
   那句 held 限制挪进 `_situation()` 的 `elif ctx.access == "held":` 分支（该分支本来就在讲
-  「当次授权」，是它该待的地方）。**静态段从此只由角色/mandate/工具表/收尾契约决定**，
+  「当次授权」，是它该待的地方）。**静态段从此只由角色/mandate/工具表/收尾契约决定**
+  （item 267-S1 又把 mandate 与 brief 移出必稳段，见 §15.5），
   `test_static_section_ignores_wake_access` 钉死「human/full 与平台/held 的 static 逐字节相同」，
   同时钉死「授权差异仍出现在 dynamic 里、`risk.autoexec_disabled` 不能丢」。
 - **一次性成本**：static 变了，部署后每个 agent 第一次唤醒会换一次会话（`session/new` + 全量）。
@@ -759,6 +768,37 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   + `test_agent_context_cleanup_db.py`（真库：正文真空了、sections 去区间、元数据全留、tool_result
   截到 8KB、未超期不动、重跑 0 行、批次上限生效）。真库用例用探针 agent `993711` + 固定 `now`
   限定范围，不碰共享库里的真数据。
+
+## 15.5 实现注记（item 267-S1，2026-11-27）：prompt 三层分层 + 按角色组装
+
+设计稿 `docs/design/wake-cost-and-dynamic-prompt.md` §4.2/§4.3。目的不是「少写几个字」，而是让**同一角色的
+静态前缀在两种事件类型、两种 `access` 下逐字节不变**——前缀缓存命中（每次省约 2.4 万 token）与
+「改角色不触发会话重建」（每次省约 18 万 token）都靠这条。
+
+- **三层归位**：必稳 = `who` / `tools` / `closing`（仍在 system 通道，参与 `static_fingerprint`）；
+  半稳 = `role`（角色设定）+ `playbook`（这一轮怎么打），跟用户消息走、不进指纹；
+  动态 = `situation`（含授权块）/ `owner_notes` / `delta`。
+- **`who` 只剩身份骨架**：一句身份 + 一句权限口径（「以 mandate 为准，越权会被拒单，不要自己推算」）。
+  brief / 风格 / 持有周期 / 打法约束 / mandate 数字全部搬进 `role` 段——调一次额度不再换会话。
+- **`EVENT_PLAYBOOKS`**（`backend/app/agent/listener/prompt.py`）：8 类事件各一段「先看什么、什么时候不动手」，
+  按 `event_type` 精确匹配 → 域前缀（`risk.*` / `trading.*` …）→ `default`。模板是常量，同类事件逐字节相同。
+- **角色档位 `prompt_profile`**（`backend/app/strategy/domain/role_profile.py` 的 `default_prompt_profile(kind)`）：
+  `{sections, max_chars, playbooks, lite}`。`sections` 只筛可选段，`who` / `tools` / `closing` 由
+  `resolve_prompt_profile` 强制放回（收尾契约与权限口径不可被配置掉）；`max_chars`（默认 4000，0 = 不限）
+  只截半稳两段，先截角色再截打法，并留截断标记；`playbooks` 覆盖同名事件模板。
+- **下发链路**：`/agent/me`（`backend/app/identity/api/routes.py`，不是设计稿写的 `agent/api/routes.py`）
+  新增 `prompt_profile` 与它的平铺副本 `lite_profile`；`daemon._context` 读进 `WakeContext.prompt_profile`
+  再交给 `split_prompt`。`role` 表**没有** prompt_profile 列，S1 不写迁移，只按 kind 下发代码默认值；
+  老服务端不回这两个键 → `resolve_prompt_profile({})` 七段全开，信息量与改造前一致。
+- **lite 档位**：`default_lite_profile(kind)` 给出 `{enabled, event_types, max_per_day, max_output_chars}`，
+  默认只接 `agent.proactive_glance`，复盘角色默认关（`_LITE_DISABLED_KINDS`）。**执行路径不在本片**（S3/S4）。
+- **行为变更（合并后必读）**：段结构与静态段字节都变了 → 重启 listener 后每个 agent 换一次会话
+  （`session/new` + 全量，约 18 万 token/agent）。这是预期的一次性成本，选收盘后重启。
+  `backend/tests/prompt_golden.json` 五个 case 的 `full` 重生成；`resume` 一字未变（半稳段不进 resume）。
+- **验证**：新增 `backend/tests/test_prompt_layering.py` 15 条——同角色 × 4 组（`rule:limit_up`/held、
+  `human:directive`/full、`agent.proactive_glance`/held、`schedule.pre_plan`/full）static 逐字节相同且指纹相同；
+  改 brief / 风格 / 打法 / mandate 后指纹不变（动态变）；`who/tools/closing` 里不含 access、角色文本、mandate 数字；
+  必留段在最小 profile 下仍出现；半稳截断不碰必稳段；打法模板按事件类型切换。全量门禁与输出见 `docs/changelog.md`。
 
 ## 16. 参考
 

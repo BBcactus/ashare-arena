@@ -2,12 +2,25 @@
 
 固定顺序，agent 每次被唤醒看到的结构一致，才不会「每次重新理解自己」：
 
-1. **你是谁**：身份 + mandate 边界
-2. **现在什么情况**：唤醒来源、事件、时点、当次授权（full / held），以及
+1. **你是谁**（必稳段）：身份骨架 + 权限口径，**不含** brief / mandate / 授权
+2. **角色设定**（半稳段）：brief / 风格 / 持有周期 / 打法约束 + mandate 硬边界
+3. **这一轮怎么打**（半稳段）：按事件类取 `EVENT_PLAYBOOKS` 模板
+4. **现在什么情况**（动态段）：唤醒来源、事件、时点、当次授权（full / held），以及
    「自上次唤醒新增 N 条事件」的计数提示（事件内容不再注入）
-3. **你能用什么工具**：MCP 工具清单（**只列工具名，不写授权**——授权随 `access` 变，
-   属于第 2 段；写在这里会污染 static 指纹，见 `_tools` 的 docstring）
-4. **owner 的持久指令**（`notes.md`）：由 owner 维护、run 不改
+5. **你能用什么工具**（必稳段）：MCP 工具清单（**只列工具名，不写授权**——授权随
+   `access` 变，属于动态段；写在这里会污染 static 指纹，见 `_tools` 的 docstring）
+6. **owner 的持久指令**（动态段，`notes.md`）：由 owner 维护、run 不改
+7. **收尾**（必稳段）：`wake_done` 契约
+
+**为什么要分三层**（`docs/design/wake-cost-and-dynamic-prompt.md` §4.2）：system 段一旦
+逐字节变化，客户端会话里的前缀缓存整段作废，还要换新会话重发上下文（改一次角色约
+18 万 token）。所以凡是「按角色 / 按 access / 按事件变」的文字都挪出必稳段：
+
+- 必稳（`STATIC_SECTION_KEYS` = who / tools / closing）：走 system 通道，参与
+  `static_fingerprint`；同一角色的两种事件类型、两种 access 下逐字节相同。
+- 半稳（`HALF_STABLE_SECTION_KEYS` = role / playbook）：留在用户消息，按角色与事件类
+  稳定，不参与指纹——改 brief 不再触发会话重建。
+- 动态：`situation` / `owner_notes` / 续用轮的 `delta`，每轮本来就要变。
 
 **记忆与最近事件不再注入**（`docs/design/agent-context-management.md` §4 O1）：desk / 笔记 /
 事件内容会随时间变，每轮全量重发既占上下文又让新会话更贵。agent 需要时用 `desk_get` /
@@ -18,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -66,13 +80,106 @@ CLOSING_RULES = """\
 连续空转会被平台降频，所以 `noop` 也要如实写，不要硬凑动作。
 """
 
+#: 按事件类的打法模板（半稳层，`docs/design/wake-cost-and-dynamic-prompt.md` §4.2）。
+#:
+#: 为什么按事件类而不是按角色写：同一类唤醒逐轮重复，模板逐字节相同才可能命中前缀
+#: 缓存；按角色写会把「同一个 agent 的同一类唤醒」拆成多份前缀。键是 `event_type`
+#: 本身（精确匹配）或 `域.*`（按前缀匹配，见 `playbook_key`），角色可以在
+#: `prompt_profile.playbooks` 里覆盖同名键。
+#:
+#: 写法约束：只写「这一轮先做什么、判断顺序、什么时候可以什么都不做」，不写权限口径与
+#: 额度（那些在必稳段与 situation 里），也不要出现角色设定块的中文标签——空角色档位
+#: 下整段必须干净（`tests/test_listener_prompt.py::test_prompt_skips_empty_role_description`）。
+EVENT_PLAYBOOKS: dict[str, str] = {
+    "human.directive": (
+        "owner 在跟你说话：先回答他问的那件事，再决定要不要动仓位。\n"
+        "- 先用读工具把事实查清楚（行情 / 持仓 / 委托 / 账户），别凭上一轮的记忆回答。\n"
+        "- 问题与动作无关时可以只回答不动手；做完用 `wake_done` 记下结论。"
+    ),
+    "market.watch_hit": (
+        "你订阅的标的触发了异动：这是「去看一眼」的信号，不是「必须交易」的指令。\n"
+        "- 先确认是哪个标的、哪条阈值触发，再看现在盘口是否仍然成立。\n"
+        "- 成立就按计划处理；不成立就在 note 里记一笔「假信号」并写明原因。"
+    ),
+    "agent.proactive_glance": (
+        "这是你主动排的看盘，没有外部事件驱动。\n"
+        "- 只看几件事：持仓风险、自选异动、指数与涨跌家数；看不到变化就直接收尾。\n"
+        "- 没有新东西不要写消息；真要写只写增量。"
+    ),
+    "risk.*": (
+        "风控在提醒你：先把当前风险状态查清楚，再决定动不动。\n"
+        "- 看持仓、当日盈亏与已触发的限制，确认这件事的影响范围。\n"
+        "- 触及硬线的按已有边界处理；只是提醒的写进 note / 改 plan，不要自行砍仓。"
+    ),
+    "trading.*": (
+        "成交通知不是新判断：订单状态变了，计划不一定变。\n"
+        "- 核对成交价、成交量与剩余委托，更新持仓与可用资金的心算。\n"
+        "- 符合原计划就只记一笔；偏离计划的（滑点、部分成交）再决定改 plan 或撤余单。"
+    ),
+    "competition.*": (
+        "赛事状态变了：先确认这件事对你的赛程意味着什么。\n"
+        "- 看名次、规则与截止时间，再看自己的持仓是否还符合赛制。\n"
+        "- 赛制与既有边界冲突时以边界为准；不确定就写结论，不硬凑交易。"
+    ),
+    "schedule.*": (
+        "定时节律唤醒：这是你自己排的检查点，没有外部事件。\n"
+        "- 按这个时间点该做的事走（盘前定调 / 盘中巡检 / 盘后复盘），做完排下一次唤醒。\n"
+        "- 该时点没有值得动的，直接收尾。"
+    ),
+    "default": (
+        "按你的角色与计划处理这一轮：先看事实（读工具），再判断要不要动作。\n"
+        "- 没有新信息就不动作；有动作就按既有边界来。"
+    ),
+}
+
+#: 打法模板段的标题（不带编号：不动「一、二、三、四」的既有编号）。
+EVENT_PLAYBOOK_TITLE = "## 这一轮怎么打"
+
+#: 角色设定段的标题（半稳段，延续「你是谁」的正文，所以不带 `##` 编号）。
+ROLE_SECTION_TITLE = "**角色设定**"
+
 #: 交接摘要的标题（`acp/session_reuse.py` 的 `build_handoff_summary` 首行）。
 #: 单独导出是因为 daemon 把摘要作为一段 append 进 sections 时要用它当 title。
 HANDOFF_TITLE = "## 交接摘要（上一会话已轮换，你是接手的新会话）"
 
-#: 走 system 提示词通道的**静态段**（跨唤醒不变）：身份、工具清单、收尾契约。
-#: 其余段（situation / owner_notes / handoff）是动态段，留在用户消息里。
+#: 全部段键（含「这一轮」的拼接顺序）。`sections` 只认这里面的名字，白名单防 typo 静默失效。
+PROMPT_SECTION_KEYS: tuple[str, ...] = (
+    "who",
+    "role",
+    "playbook",
+    "situation",
+    "tools",
+    "owner_notes",
+    "closing",
+)
+
+#: 走 system 提示词通道的**静态段**（跨唤醒不变，参与 static 指纹）。
+#: 这三个键在任何角色档位下都强制保留：权限口径与收尾契约是运行必需。
 STATIC_SECTION_KEYS: frozenset[str] = frozenset({"who", "tools", "closing"})
+
+#: 半稳段：同一角色 + 同一事件类下逐字节稳定，跟着用户消息走、不参与指纹。
+#: 改 brief / mandate / 打法模板只影响这两段，不触发会话重建
+#: （`docs/design/wake-cost-and-dynamic-prompt.md` §4.2）。
+HALF_STABLE_SECTION_KEYS: frozenset[str] = frozenset({"role", "playbook"})
+
+#: 角色档位关不掉的段（`prompt_profile.sections` 里给了也会被放回）。
+REQUIRED_SECTION_KEYS: frozenset[str] = STATIC_SECTION_KEYS
+
+#: 半稳段的字符上限（`prompt_profile.max_chars` 的默认值）。4000 是**上限不是目标**：
+#: 正常角色 brief 约 1k 字，只有把五个 brief 区块都写满才可能触顶。
+DEFAULT_PROMPT_MAX_CHARS_HALF_STABLE = 4000
+
+#: 角色档位默认值（`/agent/me` 下发；DB 里还没有这一列，S1 只落默认形状）。
+DEFAULT_PROMPT_PROFILE: dict[str, Any] = {
+    "sections": list(PROMPT_SECTION_KEYS),
+    "max_chars": DEFAULT_PROMPT_MAX_CHARS_HALF_STABLE,
+    "playbooks": {},
+    "lite": {},
+}
+
+#: 半稳段被上限截断时补的标记（让 agent 知道「不是没有，是被截了」）。
+ROLE_TRUNCATED_MARK = "……（已按角色档位 max_chars={label} 截断角色设定）"
+PLAYBOOK_TRUNCATED_MARK = "……（已按角色档位 max_chars={label} 截断打法模板）"
 
 #: static 段长度上限：超了说明有人往「不变」的段里塞了动态内容，本轮退回 inline。
 STATIC_PROMPT_MAX_CHARS = 20_000
@@ -193,9 +300,10 @@ class PromptSection:
 
 #: 段来源枚举（后台按来源解释「这段为什么长这样」）
 SECTION_SOURCES: dict[str, str] = {
-    "agent.me": "agent 身份与 mandate",
+    "agent.me": "agent 身份 / 角色设定 / mandate",
     "wake.claim": "本轮唤醒事实（来源/事件/时权）",
     "static.prompt": "listener 内置静态文案",
+    "playbook": "listener 内置事件打法模板（角色可覆盖）",
     "owner.notes": "owner 维护的持久指令",
     "session.handoff": "上一会话的交接摘要（轮换轮才有）",
 }
@@ -277,6 +385,10 @@ class WakeContext:
     horizon: str = ""
     allowed_playbooks: list[str] = field(default_factory=list)
     forbidden: list[str] = field(default_factory=list)
+    #: 角色档位（item 267-S1）：`/agent/me` 的 `prompt_profile`——`sections` 可选段、
+    #: `max_chars` 半稳段上限、`playbooks` 模板覆盖、`lite` 静默轮档位。空 dict = 用默认
+    #: （七段全开、上限 4000），老服务端不回这个键时行为与改造前一致。
+    prompt_profile: dict[str, Any] = field(default_factory=dict)
 
 
 def is_trader(ctx: WakeContext) -> bool:
@@ -336,36 +448,39 @@ def _role_description_lines(
     return lines
 
 
-def _role_block(ctx: WakeContext, *, with_trade_limits: bool) -> list[str]:
-    """「角色设定」块（空行 + 标题 + 空行 + 字段行）；无可渲染内容时返回空列表。
+def _mandate_line(ctx: WakeContext) -> str:
+    """mandate 硬边界（半稳段）：只有交易角色且有 mandate 才出这一行。
 
-    位置在身份句之后、mandate 硬边界之前：brief/style/horizon 是**软指导身份**
-    （agent 怎么想、怎么挑标的），mandate 是**硬约束**（越权被拒单），两者不混。
+    从 `_who` 挪出来的原因：mandate 随角色变，留在必稳段会让「调一次额度」触发会话
+    重建（`docs/design/wake-cost-and-dynamic-prompt.md` §4.2）。
     """
-    items = _role_description_lines(ctx, with_trade_limits=with_trade_limits)
-    if not items:
-        return []
-    return ["", "**角色设定**", "", *items]
+    if not is_trader(ctx) or not ctx.mandate:
+        return ""
+    m = ctx.mandate
+    return (
+        "你的委托边界（mandate，越权会被风控直接拒单）："
+        f"单票上限 {m.get('max_position_pct', '?')}、"
+        f"总仓位上限 {m.get('max_gross_pct', '?')}、"
+        f"日亏上限 {m.get('max_daily_loss_pct', '?')}、"
+        f"每日最多 {m.get('max_trades_per_day', '?')} 笔。"
+    )
 
 
 def _who(ctx: WakeContext) -> str:
+    """身份骨架（必稳段）：只有「你是谁」+ 权限口径。
+
+    **brief / mandate / 当次授权一律不写**：它们随角色或唤醒来源变，写在这里会让
+    `static_fingerprint` 抖动（改角色 → 换会话重发约 18 万 token，item 267-S1）。
+    """
     if not is_trader(ctx):
         return _who_non_trader(ctx)
-    lines = [f"你是 **{ctx.agent_name}**（agent #{ctx.agent_id}），A股模拟盘竞技场里的交易 agent。"]
-    role_block = _role_block(ctx, with_trade_limits=True)
-    lines.extend(role_block)
-    if ctx.mandate:
-        m = ctx.mandate
-        mandate_line = (
-            "你的委托边界（mandate，越权会被风控直接拒单）："
-            f"单票上限 {m.get('max_position_pct', '?')}、"
-            f"总仓位上限 {m.get('max_gross_pct', '?')}、"
-            f"日亏上限 {m.get('max_daily_loss_pct', '?')}、"
-            f"每日最多 {m.get('max_trades_per_day', '?')} 笔。"
-        )
-        if role_block:
-            lines.append("")
-        lines.append(mandate_line)
+    lines = [
+        f"你是 **{ctx.agent_name}**（agent #{ctx.agent_id}），A股模拟盘竞技场里的交易 agent。",
+        (
+            "你的权限边界与委托额度以服务端下发的 mandate 为准：越权下单会被风控直接拒单，"
+            "不要自己推算额度。"
+        ),
+    ]
     return "## 一、你是谁\n\n" + "\n".join(lines)
 
 
@@ -377,11 +492,6 @@ def _who_non_trader(ctx: WakeContext) -> str:
             f"**{_kind_label(ctx.role_kind)} agent**——你的角色不参与交易。"
         )
     ]
-    # 非交易角色只给 brief/style/horizon：它们没有下单权限，打法约束没有意义。
-    role_block = _role_block(ctx, with_trade_limits=False)
-    if role_block:
-        lines.extend(role_block)
-        lines.append("")
     if ctx.role_kind == "research":
         lines.append(
             "你的产出是**可被别人执行的结论**（标的 / 逻辑 / 催化 / 证伪条件 / 证据），不是仓位。"
@@ -407,6 +517,116 @@ def _who_non_trader(ctx: WakeContext) -> str:
         "平台在用例层也会拒 `role.trading_disabled`——不要尝试绕过，也不要把「建议买入」写成已执行。"
     )
     return "## 一、你是谁\n\n" + "\n".join(lines)
+
+
+def _role_section(ctx: WakeContext) -> str:
+    """角色设定段（半稳）：brief / 风格 / 持有周期 / 打法约束 + mandate 硬边界。
+
+    段内顺序固定：先软指导身份（brief 等），再硬边界（mandate）——两者不混
+    （`tests/test_listener_prompt.py::test_prompt_role_description_precedes_mandate`）。
+    空角色档位返回空串，这一段整个不出现。
+    """
+    items = _role_description_lines(ctx, with_trade_limits=is_trader(ctx))
+    lines: list[str] = []
+    if items:
+        lines.extend(["**角色设定**", "", *items])
+    mandate_line = _mandate_line(ctx)
+    if mandate_line:
+        if lines:
+            lines.append("")
+        lines.append(mandate_line)
+    return "\n".join(lines)
+
+
+def playbook_key(event_type: str) -> str:
+    """事件类型 → `EVENT_PLAYBOOKS` 的键：先精确匹配，再按 `域.*`，最后 `default`。"""
+    name = (event_type or "").strip()
+    if name in EVENT_PLAYBOOKS:
+        return name
+    family = name.split(".", 1)[0]
+    if family and f"{family}.*" in EVENT_PLAYBOOKS:
+        return f"{family}.*"
+    return "default"
+
+
+def _playbook_section(ctx: WakeContext, profile: Mapping[str, Any]) -> str:
+    """打法模板段（半稳）：按事件类取模板，角色档位可覆盖同名键。"""
+    templates = {**EVENT_PLAYBOOKS, **dict(profile.get("playbooks") or {})}
+    text = (templates.get(playbook_key(ctx.event_type)) or templates["default"]).strip()
+    if not text:
+        return ""
+    return EVENT_PLAYBOOK_TITLE + "\n\n" + text
+
+
+def resolve_prompt_profile(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """把服务端下发的 `prompt_profile` 归一成一份可用的角色档位。
+
+    未知键忽略（向前兼容 S4 的字段）；`sections` 里的未知名字丢掉、必稳三段的键即使被
+    关掉也放回（权限口径与收尾契约不可配置）。`max_chars` 只收非负整数，0 = 不设上限。
+    """
+    profile: dict[str, Any] = {
+        "sections": list(PROMPT_SECTION_KEYS),
+        "max_chars": DEFAULT_PROMPT_MAX_CHARS_HALF_STABLE,
+        "playbooks": {},
+    }
+    if not isinstance(raw, Mapping):
+        return profile
+    sections = raw.get("sections")
+    if isinstance(sections, Sequence) and not isinstance(sections, str):
+        picked = {str(item) for item in sections}
+        profile["sections"] = [
+            key
+            for key in PROMPT_SECTION_KEYS
+            if key in REQUIRED_SECTION_KEYS or key in picked
+        ]
+    max_chars = raw.get("max_chars")
+    if isinstance(max_chars, int) and not isinstance(max_chars, bool) and max_chars >= 0:
+        profile["max_chars"] = max_chars
+    playbooks = raw.get("playbooks")
+    if isinstance(playbooks, Mapping):
+        profile["playbooks"] = {
+            str(key): value.strip()
+            for key, value in playbooks.items()
+            if isinstance(value, str) and value.strip()
+        }
+    return profile
+
+
+def _fit_half_stable(text: str, budget: int, mark: str, limit: int) -> str:
+    """半稳段文本收到 `budget` 字以内，截断时补上说明标记。"""
+    if budget <= 0:
+        return ""
+    if len(text) <= budget:
+        return text
+    marker = "\n" + mark.format(label=_budget_label(limit))
+    keep = max(0, budget - len(marker))
+    return text[:keep].rstrip() + marker
+
+
+def _cap_half_stable(
+    role_text: str, playbook_text: str, limit: int
+) -> tuple[str, str, bool, bool]:
+    """半稳两段合计超上限时收口：先截角色设定、再截打法模板。
+
+    只有半稳段会被这里裁：必稳段（权限口径 / 工具协议 / 收尾契约）与动态段（当次授权）
+    裁掉就不是「少几行字」的问题。未超上限时原样返回，`truncated` 全 False。
+    """
+    if limit <= 0 or len(role_text) + len(playbook_text) <= limit:
+        return role_text, playbook_text, False, False
+    original_role, original_playbook = role_text, playbook_text
+    role_text = _fit_half_stable(
+        role_text, max(0, limit - len(playbook_text)), ROLE_TRUNCATED_MARK, limit
+    )
+    if len(role_text) + len(playbook_text) > limit:
+        playbook_text = _fit_half_stable(
+            playbook_text, max(0, limit - len(role_text)), PLAYBOOK_TRUNCATED_MARK, limit
+        )
+    return (
+        role_text,
+        playbook_text,
+        role_text != original_role,
+        playbook_text != original_playbook,
+    )
 
 
 def _directive_lines(ctx: WakeContext) -> list[str]:
@@ -701,8 +921,10 @@ def _trim_prompt_sections(sections: list[PromptSection]) -> list[PromptSection]:
     """整份 prompt 超预算时才裁（item 219 的 100k 上限）。
 
     记忆/事件段已不再注入后，唯一会被裁的是 **tools**：先丢「返回统一 {fact,gap,…}」
-    说明段，再退化成截尾部。`who` / `situation` / `owner_notes` / `closing` 永不裁：
-    会话号、当次授权、只读契约、收尾契约是运行必需。
+    说明段，再退化成截尾部。`who` / `role` / `playbook` / `situation` / `owner_notes` /
+    `closing` 永不在这里裁：会话号、当次授权、只读契约、收尾契约是运行必需；半稳两段
+    有角色档位自己的 `max_chars`（`_cap_half_stable`），在这里再动会让「同类事件逐字节
+    相同」这条前提失效。
 
     未超预算时原样返回（逐字节不变，`truncated` 全 False）；裁过的段才置 `truncated=True`，
     并在正文里留预算标记。
@@ -749,24 +971,58 @@ def build_prompt_sections(
     event_delta: EventDelta | None = None,
     memory_index: str = "",
 ) -> list[PromptSection]:
-    """拼出一次唤醒的完整 prompt 分段（身份 + 现场 + 工具 + owner 指令 + 收尾）。
+    """拼出一次唤醒的完整 prompt 分段（身份 + 角色 + 打法 + 现场 + 工具 + 指令 + 收尾）。
+
+    段顺序固定。三层归位（`docs/design/wake-cost-and-dynamic-prompt.md` §4.2）：
+
+    - 必稳（who / tools / closing）：跟随 system 通道，参与 `static_fingerprint`，
+    **不得**随 access / brief / 事件类型变；
+    - 半稳（role / playbook）：跟着用户消息走，不参与指纹——改角色 brief 不再触发会话重建；
+    - 动态（situation / owner_notes）：每轮本来就要变。
+
+    `ctx.prompt_profile.sections` 决定哪些段出现（必稳三段的键强制保留），`max_chars`
+    是半稳两段的合计上限，`playbooks` 覆盖同名打法模板。
 
     记忆（desk / 笔记）与最近事件**故意不在段里**：改由 `desk_get` / `note_list` /
     `event_list` 按需拉（`docs/design/agent-context-management.md` §4 O1），这里只在
     `situation` 里留一行计数与入口。`memory_index` 是 workdir 里 `MEMORY.md` 的
     标题索引（≤2KB，item 243 S4）——同样只给入口，全文让 agent 用 Read 打开。
     """
-    sections = [
-        PromptSection("who", "## 一、你是谁", "agent.me", _who(ctx)),
-        PromptSection(
-            "situation",
-            "## 二、现在什么情况",
-            "wake.claim",
-            _situation(ctx, event_delta=event_delta, memory_index=memory_index),
-        ),
-        PromptSection("tools", "## 三、你能用什么工具", "static.prompt", _tools(ctx)),
-    ]
-    if owner_notes.strip():
+    profile = resolve_prompt_profile(ctx.prompt_profile)
+    wanted = set(profile["sections"])
+    role_text, playbook_text, role_truncated, playbook_truncated = _cap_half_stable(
+        _role_section(ctx), _playbook_section(ctx, profile), int(profile["max_chars"])
+    )
+
+    sections: list[PromptSection] = []
+    if "who" in wanted:
+        sections.append(PromptSection("who", "## 一、你是谁", "agent.me", _who(ctx)))
+    if "role" in wanted and role_text:
+        sections.append(
+            PromptSection("role", ROLE_SECTION_TITLE, "agent.me", role_text, role_truncated)
+        )
+    if "playbook" in wanted and playbook_text:
+        sections.append(
+            PromptSection(
+                "playbook",
+                EVENT_PLAYBOOK_TITLE,
+                "playbook",
+                playbook_text,
+                playbook_truncated,
+            )
+        )
+    if "situation" in wanted:
+        sections.append(
+            PromptSection(
+                "situation",
+                "## 二、现在什么情况",
+                "wake.claim",
+                _situation(ctx, event_delta=event_delta, memory_index=memory_index),
+            )
+        )
+    if "tools" in wanted:
+        sections.append(PromptSection("tools", "## 三、你能用什么工具", "static.prompt", _tools(ctx)))
+    if "owner_notes" in wanted and owner_notes.strip():
         sections.append(
             PromptSection(
                 "owner_notes",
@@ -775,9 +1031,10 @@ def build_prompt_sections(
                 "## 四、owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip(),
             )
         )
-    sections.append(
-        PromptSection("closing", "## 收尾（必须）", "static.prompt", CLOSING_RULES)
-    )
+    if "closing" in wanted:
+        sections.append(
+            PromptSection("closing", "## 收尾（必须）", "static.prompt", CLOSING_RULES)
+        )
     return _trim_prompt_sections(sections)
 
 
@@ -801,16 +1058,18 @@ def build_prompt(
 
 @dataclass(frozen=True, slots=True)
 class PromptSplit:
-    """一轮 prompt 的两层视图（item 227）。
+    """一轮 prompt 的两层视图（item 227 / 267-S1）。
 
-    - `static`：跨唤醒不变的段（`STATIC_SECTION_KEYS`），有 system 通道的客户端走通道；
-    - `dynamic`：本轮才变的段，留在用户消息里；
-    - `full`：改造前的完整 prompt（段顺序、字节都不变）——**inline 时用的就是它**。
+    - `static`：跨唤醒不变的段（`STATIC_SECTION_KEYS` = who / tools / closing），有
+      system 通道的客户端走通道，它的 `static_fingerprint` 决定「能不能复用会话」；
+    - `dynamic`：本轮才变的段（role / playbook / situation / owner_notes 与 handoff），
+      留在用户消息里；
+    - `full`：完整 prompt（段顺序、字节都不变）——**inline 时用的就是它**。
 
     注意：`static + "\\n\\n" + dynamic` **不等于** `full`。段顺序是
-    who / situation / tools / owner_notes / closing，static 与 dynamic 是交错的；任何
-    重新拼接都会改动 agent 看到的字节。所以只有 `full` 能当正文，`static` / `dynamic`
-    只用于「静态段上 system 通道、动态段留用户消息」这一种分发。
+    who / role / playbook / situation / tools / owner_notes / closing，static 与 dynamic
+    是交错的；任何重新拼接都会改动 agent 看到的字节。所以只有 `full` 能当正文，
+    `static` / `dynamic` 只用于「静态段上 system 通道、动态段留用户消息」这一种分发。
     """
 
     full: str
