@@ -122,10 +122,15 @@ class Settings(BaseSettings):
     snapshot_max_symbols: int = 200
     snapshot_book_max_symbols: int = 50
     snapshot_symbols: str = ""  # 逗号分隔，额外强制采集的代码
-    # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
+    # 资讯周期采集（三源并发 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
-    news_interval_seconds: float = 1200.0  # 20 分钟
+    news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多
     news_page_size: int = 50  # 上游单页上限 50
+    # 资讯唤醒冷却（item 271）：同一 agent 对 `market.news_flash` 在 N 秒内只叫醒一次，
+    # 事件照旧逐条落库（agent 下一次醒来能读到全部）。0 = 每条资讯都叫醒。
+    # 为什么必须冷却：3 分钟一轮 × 3 源最多 150 条/轮，实测三源日增量 ~1000 条；
+    # 不冷却的话开盘两小时就能吃完 100 次/日的唤醒预算（超限后 P1 事件整日只落库不唤醒）。
+    news_wake_cooldown_seconds: float = 900.0  # 15 分钟 ≤ 60 次/日资讯唤醒
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
     # 盘中情绪快照（market_intraday）保留期：每 3 分钟一行，超过这个天数的每天 16:35 清掉

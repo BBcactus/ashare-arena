@@ -10,6 +10,15 @@
 口径：`published_at` 用源站时间戳（财联社 `ctime` / 华尔街见闻 `display_time` / 同花顺 `ctime`），
 不拿采集时刻冒充；`ingested_at` 是落库时点。同题去重在**读路径**做（见 `GetNews`），
 库里保留各源原始记录，方便回溯与调口径。
+
+落库之后**逐条发 `market.news_flash` 事件**（item 271）：资讯是 agent 的「反射」输入，
+只落库不发事件等于订阅了 `market.news_flash` 的 agent 永远收不到推送（owner 2026-11-27
+国家队稳市消息踏空就是这个缺口）。三条口径：
+- 只发**本轮真正新增**的（仓储 `RETURNING id` 说了算），`dedupe_key=news:<id>` 再兜一层幂等；
+- 三个源都发，**不按题材过滤**——只有财联社带 A 股题材，华尔街见闻是宏观/海外主源，
+  按题材筛会把宏观消息整段剪掉；
+- 唤醒用冷却窗口收口（`wake_cooldown_seconds`）：事件条条落库，但不能条条叫醒 agent，
+  否则 3 分钟一轮的资讯流会把 100 次/日的唤醒预算在开盘两小时内吃光。
 """
 from __future__ import annotations
 
@@ -20,16 +29,42 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from app.shared.events.application.publish import PublishEvent
+from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.time import now_cn, to_beijing_iso
 
 if TYPE_CHECKING:
     from app.marketdata.domain.models import NewsItem
     from app.marketdata.domain.ports import NewsRepositoryPort, NewsSourcePort
+    from app.shared.events.domain.ports import EventStorePort
 
 logger = logging.getLogger(__name__)
 
 # 上游新闻接口单页上限 50；别与 `shared.kernel.pagination.DEFAULT_PAGE_SIZE`（接口默认页大小）混用。
 NEWS_SOURCE_PAGE_SIZE = 50
+
+#: 资讯落库事件的类型（注册在 `shared/events/domain/catalog.py`，P1）
+NEWS_FLASH_TYPE = "market.news_flash"
+
+#: payload 里摘要截断长度：事件是唤醒信号不是全文搬运，agent 觉得重要再按 news_id 查全文
+_NEWS_FLASH_SUMMARY_CHARS = 200
+
+
+def _news_flash_payload(item: NewsItem) -> dict:
+    """`market.news_flash` 的 payload（对齐 docs/event-catalog.md）。
+
+    agent 醒来看到的就是这几个字段 —— 必须**自解释**：标题能判断要紧不要紧，来源能判断
+    是题材快讯还是宏观（华尔街见闻），published_at 能判断是不是刚出的（不是的话可能是
+    补采，别当成新消息去追高）。`topics` 只有财联社带题材，另外两家为空是正常的。
+    """
+    return {
+        "news_id": item.id,
+        "title": item.title,
+        "topics": item.topics or {},
+        "source": item.source,
+        "published_at": to_beijing_iso(item.published_at),
+        "summary": (item.content or "").strip()[:_NEWS_FLASH_SUMMARY_CHARS],
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +77,8 @@ class NewsCollectResult:
     written: int
     gaps: tuple[str, ...]
     as_of: datetime
+    #: 本轮真正发出去的 `market.news_flash` 事件条数（未接事件端口 / 无新资讯时为 0）
+    published: int = 0
 
     def to_payload(self) -> dict:
         return {
@@ -49,6 +86,7 @@ class NewsCollectResult:
             "skipped": self.skipped,
             "fetched": self.fetched,
             "written": self.written,
+            "published": self.published,
             "gaps": list(self.gaps),
             "as_of": to_beijing_iso(self.as_of),
         }
@@ -59,6 +97,10 @@ class CollectNews:
 
     `sources` 里允许 `None`（容器未装配该源，如单测/未配凭证），等价于该源缺席，
     但「一个都没有」与「全部失败」要区分开：前者 `source_unavailable`，后者 `fetch_failed`。
+
+    `events` 是事件中枢端口（可选）：给了就在落库后逐条发 `market.news_flash`，
+    不给则只落库（单测、离线补数据场景）。`wake_cooldown_seconds` 透传给
+    `PublishEvent`，控制「同一条资讯都会落库，但同一 agent 多少秒内只被叫醒一次」。
     """
 
     def __init__(
@@ -67,10 +109,14 @@ class CollectNews:
         repository: NewsRepositoryPort,
         *,
         page_size: int = NEWS_SOURCE_PAGE_SIZE,
+        events: EventStorePort | None = None,
+        wake_cooldown_seconds: int = 0,
     ) -> None:
         self._sources = [source for source in sources if source is not None]
         self._repository = repository
         self._page_size = page_size
+        self._events = events
+        self._wake_cooldown_seconds = int(wake_cooldown_seconds)
 
     async def execute(self, *, now: datetime | None = None) -> NewsCollectResult:
         as_of = now or now_cn()
@@ -102,14 +148,65 @@ class CollectNews:
             return self._skipped("empty", as_of, gaps)
 
         written = await self._repository.upsert_news(list(unique.values()), ingested_at=as_of)
+        published = await self._publish_flash(written, unique, as_of)
         return NewsCollectResult(
             ran=True,
             skipped=None,
             fetched=len(items),
-            written=written,
+            written=len(written),
+            published=published,
             gaps=tuple(gaps),
             as_of=as_of,
         )
+
+    async def _publish_flash(
+        self, new_ids: list[str], items: dict[str, NewsItem], as_of: datetime
+    ) -> int:
+        """把本轮真正新增的资讯逐条发成 `market.news_flash`，返回实际发布条数。
+
+        发布走 `PublishEvent` 全流程（类型注册 / dedupe_key 幂等 / 订阅匹配 / 主角收敛 /
+        回灌防护 / 预算闸 / 合并），不直接写事件表：预算与幂等有一处旁路，事件流就不再可信。
+        `commit=False` 攒到最后统一提交，和落库共用同一个事务——资讯写进去了、事件没发出去
+        这种半截状态比整轮失败更难查。
+
+        唤醒冷却只压「叫醒」不压「落库」：`wake_cooldown_seconds > 0` 时同一 agent 在窗口内
+        只被叫醒一次，期间的事件照样进 `event` 表，agent 下次醒来能一次读完。
+        """
+        if self._events is None or not new_ids:
+            return 0
+        publisher = PublishEvent(
+            self._events,
+            wake_cooldowns=(
+                {NEWS_FLASH_TYPE: self._wake_cooldown_seconds}
+                if self._wake_cooldown_seconds > 0
+                else None
+            ),
+        )
+        published = 0
+        for news_id in new_ids:
+            item = items.get(news_id)
+            if item is None:  # 仓储返回了用例没见过的 id：口径不一致，宁可不发也不要瞎发
+                logger.warning("news_flash_unknown_id", extra={"news_id": news_id})
+                continue
+            receipt = await publisher.execute(
+                NewEvent(
+                    type=NEWS_FLASH_TYPE,
+                    subject_type="news",
+                    subject_id=item.id,
+                    payload=_news_flash_payload(item),
+                    dedupe_key=f"news:{item.id}",
+                    origin="rule",
+                    as_of=item.published_at,
+                ),
+                now=as_of,
+                commit=False,
+            )
+            if receipt.created:
+                published += 1
+            else:
+                logger.debug("news_flash_dedupe_skip", extra={"news_id": item.id})
+        await self._events.commit()
+        return published
 
     async def _fetch(
         self, source: NewsSourcePort

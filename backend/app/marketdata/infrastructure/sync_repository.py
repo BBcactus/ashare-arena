@@ -2651,13 +2651,14 @@ class SqlSyncRepository:
         return {"trade_date": day, "rows": [dict(row) for row in rows]}
 
     # ---------------------------------------------------------------- 资讯 / 竞价采集落库
-    async def upsert_news(self, items: Sequence[NewsItem], *, ingested_at: datetime) -> int:
+    async def upsert_news(self, items: Sequence[NewsItem], *, ingested_at: datetime) -> list[str]:
         """资讯幂等落库：按 `id` 去重，重复采集直接 `ON CONFLICT DO NOTHING`。
 
-        返回真正新写入的行数（已存在的 id 不计），方便用例判断「有没有新消息」。
+        返回**真正新写入的 id**（已存在的 id 不在结果里）：用例拿它逐条发
+        `market.news_flash` 事件，`RETURNING id` 是唯一不会跟并发写撞车的口径。
         """
         if not items:
-            return 0
+            return []
         values = [
             {
                 "id": item.id,
@@ -2670,11 +2671,16 @@ class SqlSyncRepository:
             }
             for item in items
         ]
-        total = 0
+        inserted: list[str] = []
         for chunk in _chunks(values):
-            stmt = insert(News).values(chunk).on_conflict_do_nothing(index_elements=["id"])
-            total += (await self._session.execute(stmt)).rowcount or 0
-        return total
+            stmt = (
+                insert(News)
+                .values(chunk)
+                .on_conflict_do_nothing(index_elements=["id"])
+                .returning(News.id)
+            )
+            inserted.extend((await self._session.execute(stmt)).scalars().all())
+        return inserted
 
     async def upsert_auction(
         self,

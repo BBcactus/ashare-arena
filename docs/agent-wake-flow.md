@@ -180,7 +180,14 @@ flowchart LR
 | `max_wakes_per_day` | 100 | `publish.py:290-297` | **生效**：P1/P2 在 `count_wakes_since >= 上限` 时丢弃（`skipped_reasons[agent]=wake_budget`），P0 永远投递；按 `wake_queue` 行数计，重跑同一条不重复计数 |
 | `max_tokens_per_day` | 100_000_000 | `publish.py:298-305` → `SqlEventStore.sum_tokens_since` | **生效**（item 132）：按当日 `run_record.token_used` 汇总，超限丢弃（原因 `token_budget`）。数据源是 listener 收尾时上报的 `input_tokens + output_tokens`（`daemon.py`）；没跑过当日 run 时汇总为 0，不会误伤 |
 | `coalesce_ms` | 0 | `publish.py:315-321` | 生效：`run_after = now + coalesce_ms/1000` |
-| `quiet_hours` | `[23, 8]` | `publish.py:282-288` | **生效**（item 132）：入队前按 `CN_TZ` 小时判断，静默窗口内 P1/P2 不唤醒（原因 `quiet_hours`）；`[start, start]` 视为「不静默」，支持 `[22, 6]` 跨零点 |
+| `quiet_hours` | `[23, 8]` | `publish.py`（静默闸） | **生效**（item 132）：入队前按 `CN_TZ` 小时判断，静默窗口内 P1/P2 不唤醒（原因 `quiet_hours`）；`[start, start]` 视为「不静默」，支持 `[22, 6]` 跨零点 |
+
+**唤醒冷却（item 271，发布侧参数，不读 `wake_policy`）**：`PublishEvent(wake_cooldowns={type: 秒})`
+对指定事件类型压「叫醒」频率——同一 agent 在窗口内已被同类事件叫醒过（`find_events(agent_id=…)` 按
+`wake_queue` 反查，不是 `has_pending_wake` 的 `queued` 单态）就只落库不入队，原因码 `wake_cooldown`；
+P0 不受冷却约束。为什么放在发布侧：这是「事件源的固有频率」，跟订阅方偏好无关，逐个 agent 配一遍
+漏配就回到刷屏。当前只有 `market.news_flash` 用（`NEWS_WAKE_COOLDOWN_SECONDS=900`）——3 分钟一轮
+三源资讯 ≈ 1000–1500 条/日，条条叫醒会在开盘两小时吃穿 100 次/日预算，还会把额度从别的 P1 事件那里抢走。
 
 **跳过原因可追**（item 132）：`PublishReceipt.skipped_reasons: dict[agent_id, reason]` 与
 `skipped_agents` 同序给出原因码（`reflow` / `scoped_out` / `quiet_hours` / `wake_budget` /
