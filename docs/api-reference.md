@@ -199,10 +199,13 @@ code_anchor: [backend/app]
 | POST | `/my/accounts` | 开户并从池分配 `{name?, amount, role_name?}`；`role_name` 回填角色 mandate / 打法 / 禁买，板块默认 `{main}` |
 | POST | `/my/accounts/{id}/allocate` | 从池追加到账户 `{amount}` |
 | POST | `/my/accounts/{id}/withdraw` | 从账户转回池 `{amount}` |
-| POST | `/my/capital/deposit` | **owner 自助模拟入账**（见下），只进池，不自动分配到账户 |
+| POST | `/my/capital/deposit` | ~~owner 自助模拟入账~~ **item 281 起停用**：默认 403 `capital.deposit_disabled`（路由保留，`CAPITAL_DEPOSIT_ENABLED` 可重开） |
 
-`POST /my/capital/deposit`（item 153）：
+`POST /my/capital/deposit`（item 153；**item 281 起默认停用**）：
 
+- 现状（2026-11-27）：owner 定案不允许用户主动加钱（默认 100 万够用，亏完说明策略不行），
+  端点默认返回 403 `capital.deposit_disabled`，不写库、不落审计；前端「加钱」按钮与弹窗已移除。
+  把 `CAPITAL_DEPOSIT_ENABLED` 置 `true` 可恢复下方行为（以后接 admin 申请流前保持关闭）。
 - body `{amount, note?, request_id?, principal_id?}`；`amount` > 0、两位小数。
 - **模拟盘**：这是给本金池写一笔模拟额度，不涉及任何真实资金，入账后仍需显式 `allocate` 才到账户。
 - 上限来自配置：`CAPITAL_DEPOSIT_MAX_PER_REQUEST`（默认 1,000,000）/ `CAPITAL_DEPOSIT_DAILY_LIMIT`

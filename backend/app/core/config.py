@@ -201,6 +201,10 @@ class Settings(BaseSettings):
     # 与 MAX_ACTIVE_ACCOUNTS 对齐——一天最多能筹措到「五个满仓账户」的量，再多没有去处。
     capital_deposit_max_per_request: float = 1_000_000.0
     capital_deposit_daily_limit: float = 5_000_000.0
+    # item 281 起停用：owner 定案不允许用户主动加钱（默认 100 万够用，亏完说明策略不行；
+    # 以后要加钱走 admin 申请流，尚未实现）。路由保留，重开只需把本开关置 True，
+    # 置 False 时 POST /my/capital/deposit 一律 403 capital.deposit_disabled。
+    capital_deposit_enabled: bool = False
     default_max_position_pct: float = 0.20
     default_max_gross_pct: float = 1.00
     default_max_daily_loss_pct: float = 0.03
