@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.shared.kernel.capabilities import CAP_ALL, can_trade
+from app.shared.kernel.trading_rules import MARKET_LABELS, Board
 
 logger = logging.getLogger(__name__)
 
@@ -385,6 +386,10 @@ class WakeContext:
     horizon: str = ""
     allowed_playbooks: list[str] = field(default_factory=list)
     forbidden: list[str] = field(default_factory=list)
+    #: 默认账户允许买入的板块（item 275-S4，`/agent/me` 的 `allowed_boards`，值为
+    #: `Board` 的枚举值）。空 = 老服务端没回 / 账户未配 → 渲染「主板」，与账户规则
+    #: 的 fail-closed 缺省（只放行主板）一致，不会因为缺字段放宽成「全板块」。
+    allowed_boards: list[str] = field(default_factory=list)
     #: 角色档位（item 267-S1）：`/agent/me` 的 `prompt_profile`——`sections` 可选段、
     #: `max_chars` 半稳段上限、`playbooks` 模板覆盖、`lite` 静默轮档位。空 dict = 用默认
     #: （七段全开、上限 4000），老服务端不回这个键时行为与改造前一致。
@@ -421,14 +426,35 @@ BRIEF_LABELS: dict[str, str] = {
 }
 
 
+def _board_labels(values: Sequence[str]) -> list[str]:
+    """`Board` 枚举值 → 中文板块名，保持服务端给的顺序。
+
+    空列表返回空（调用方补「主板」）；未知值原样保留——服务端加了新板块而 listener
+    还是旧版时，宁可显示枚举值，也不要把一条限制悄悄吞掉。
+    """
+    labels: list[str] = []
+    for raw in values:
+        token = (raw or "").strip()
+        if not token:
+            continue
+        try:
+            labels.append(MARKET_LABELS[Board(token.lower())])
+        except ValueError:
+            labels.append(token)
+    return labels
+
+
 def _role_description_lines(
     ctx: WakeContext, *, with_trade_limits: bool
 ) -> list[str]:
-    """角色描述（brief 五区块 + 风格 + 持有周期 + 打法约束）的 markdown 行。
+    """角色描述（brief 五区块 + 风格 + 持有周期 + 交易边界）的 markdown 行。
 
-    只渲染非空字段：空字段整块跳过（不打印空标题，也不替角色编默认值）。
-    `with_trade_limits=False` 用于非交易角色——它们不能下单，「允许打法 / 禁止」
-    对它们没有意义，塞进去只会误导。
+    brief / 风格 / 持有周期只渲染非空字段：空字段整块跳过（不打印空标题，也不替
+    角色编默认值）。`with_trade_limits=False` 用于非交易角色——它们不能下单，
+    「允许板块 / 允许打法 / 禁止」对它们没有意义，塞进去只会误导。
+
+    交易边界（item 275-S4）来自**默认账户**的 `rules`：允许板块空 → 「主板」
+    （fail-closed），允许打法空 → 「不限」（账户语义：空数组 = 不限）。
     """
     lines: list[str] = []
     brief = ctx.brief or {}
@@ -444,9 +470,10 @@ def _role_description_lines(
     if horizon:
         lines.append(f"- **持有周期**：{horizon}")
     if with_trade_limits:
+        boards = _board_labels(ctx.allowed_boards) or ["主板"]
+        lines.append(f"- **允许板块**：{' / '.join(boards)}")
         playbooks = [p.strip() for p in ctx.allowed_playbooks if p.strip()]
-        if playbooks:
-            lines.append(f"- **允许打法**：{' / '.join(playbooks)}")
+        lines.append(f"- **允许打法**：{' / '.join(playbooks) if playbooks else '不限'}")
         forbidden = [f.strip() for f in ctx.forbidden if f.strip()]
         if forbidden:
             lines.append(f"- **禁止**：{' / '.join(forbidden)}")

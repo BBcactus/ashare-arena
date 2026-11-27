@@ -66,6 +66,7 @@ from app.identity.application.users import (
     agent_payload,
 )
 from app.identity.domain.models import Agent, AgentEngine
+from app.identity.infrastructure.account_rules import SqlAgentAccountRules
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.agent_purge.sql_store import SqlAgentPurge
@@ -668,7 +669,9 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
     async with session_scope() as session:
         before = await _owned_agent(session, user, agent_id)
         outcome = await UpdateAgentProfile(
-            SqlIdentityRepository(session), SqlRoleCatalog(session)
+            SqlIdentityRepository(session),
+            SqlRoleCatalog(session),
+            SqlAgentAccountRules(session),
         ).execute(
             agent_id=agent_id,
             viewer_user_id=user.user.id,
