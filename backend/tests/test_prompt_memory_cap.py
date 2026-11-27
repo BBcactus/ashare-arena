@@ -73,8 +73,12 @@ def test_prompt_has_no_memory_or_recent_sections() -> None:
         _ctx(), owner_notes="不追高，单票不超过 15%。", event_delta=_delta(2)
     )
 
+    # item 267-S1：段顺序固定 who → role → playbook → situation → tools → owner_notes
+    # → closing（角色设定与打法模板只在这一轮有内容时出现）。
     assert [section.key for section in sections] == [
         "who",
+        "role",
+        "playbook",
         "situation",
         "tools",
         "owner_notes",
