@@ -743,8 +743,11 @@ export const PROMPT_VARIANT_LABEL: Record<string, string> = {
  */
 export const PROMPT_SECTION_SOURCE_LABEL: Record<string, string> = {
   "agent.me": "角色设定",
+  "agent.environment": "owner 与账户",
+  "contest.snapshot": "比赛规则快照",
   "wake.claim": "唤醒上下文",
   "static.prompt": "固定提示词",
+  playbook: "打法模板",
   "event.recent": "最近事件",
   "owner.notes": "owner 指令",
   "desk+note": "记忆与笔记",

@@ -8,7 +8,7 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
  *
  * - 顶部是**会话头**（完整 session id、端口、时长、static 段变更次数、最近 verdict）；
  * - 中间是**轮次表**，点一行把这一轮展开在下面，`↑`/`↓` 直接换轮；
- * - 单轮按「agent 实际看到什么」排：实际发送 → 未发送备选 → 静态三段 → 工具时间线 →
+ * - 单轮按「agent 实际看到什么」排：实际发送 → 未发送备选 → 静态段 → 工具时间线 →
  *   消息 → 原始事件。
  *
  * 大字段（prompt 正文、tool_result）**默认不拉**：`include=content` 只在用户点开时
@@ -86,10 +86,18 @@ import { PromptDiffPane } from "@/pages/admin/AdminPromptTab";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
-/** 静态三段的标题；`who/tools/closing` 是后端的 key，别在这里改名。 */
+/** 静态 system_prompt 各段的标题；key 是后端的段键，别在这里改名。 */
 const STATIC_SECTION_TITLE: Record<string, string> = {
+  platform: "平台",
   who: "你是谁",
+  owner: "owner 与账户",
+  competition: "比赛规则",
+  role: "角色设定",
+  playbook: "打法",
+  capabilities: "能力",
   tools: "工具",
+  subscriptions: "订阅",
+  config: "配置",
   closing: "收尾",
 };
 
@@ -656,7 +664,10 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
         )}
       </SectionBlock>
 
-      <SectionBlock title="③ 静态 system_prompt 三段">
+      <SectionBlock
+        title="③ 静态 system_prompt"
+        meta={`${STATIC_SECTION_KEYS.length} 段`}
+      >
         {staticList.length ? (
           <Table>
             <TableHeader>
