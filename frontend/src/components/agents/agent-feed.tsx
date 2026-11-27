@@ -20,6 +20,7 @@ import {
   formatRecordTime,
 } from "@/components/agents/agent-record-sheet";
 import { TimelineRow } from "@/components/agents/agent-history";
+import { MemoryFilesCard, PlanDetailFields } from "@/components/agents/agent-memory-details";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -50,6 +51,7 @@ import {
   useAgentActions,
   useAgentEvents,
   useAgentMemory,
+  useAgentMemoryFiles,
   useAgentNotes,
   useCloseAgentAgenda,
 } from "@/lib/user-queries";
@@ -365,6 +367,12 @@ export function AgentNotes({ agentId }: { agentId: number }) {
 }
 
 type MemoryPlan = AgentMemoryFact["plans"][number];
+
+function AgentMemoryFiles({ agentId }: { agentId: number }) {
+  const query = useAgentMemoryFiles(agentId);
+  return <MemoryFilesCard items={query.data?.items} loading={query.isLoading}
+    error={query.error} onRetry={() => void query.refetch()} />;
+}
 type MemoryAgenda = AgentMemoryFact["agenda"][number];
 
 /** 未结议程排序：到点的（due）在前，其次待办（pending）；同档按到期时间升序。 */
@@ -550,6 +558,8 @@ export function AgentMemory({ agentId }: { agentId: number }) {
         </Card>
       ) : null}
 
+      <AgentMemoryFiles agentId={agentId} />
+
       {openAgenda.length > 0 ? (
         <Card>
           <CardHeader>
@@ -706,6 +716,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
             <RecordSection title="计划正文">
               <Markdown>{selected.plan.thesis}</Markdown>
             </RecordSection>
+            <PlanDetailFields plan={selected.plan} />
             <RecordSection title="基本信息">
               <RecordField label="状态">
                 {labelOf(PLAN_STATUS_LABEL, selected.plan.status)}

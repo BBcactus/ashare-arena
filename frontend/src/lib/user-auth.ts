@@ -348,6 +348,10 @@ export interface AgentMemory {
     status: string;
     expiry: string | null;
     triggers: unknown;
+    evidence: string | string[];
+    sizing: Record<string, unknown>;
+    stop: Record<string, unknown>;
+    invalidations: unknown[];
     history: AgentPlanHistoryEntry[];
   }[];
   agenda: {
@@ -365,6 +369,26 @@ export interface AgentMemory {
 
 export function fetchAgentMemory(agentId: number) {
   return apiGet<AgentMemory>(`/my/agents/${agentId}/memory`);
+}
+
+export interface AgentMemoryFile {
+  path: string;
+  sha256: string;
+  size: number;
+  version: number | null;
+  updated_at: string | null;
+  source: "server" | "local";
+  conflict?: boolean;
+}
+
+export interface AgentMemoryFiles {
+  items: AgentMemoryFile[];
+  count: number;
+  total_size: number;
+}
+
+export function fetchAgentMemoryFiles(agentId: number) {
+  return apiGet<AgentMemoryFiles>(`/my/agents/${agentId}/memory/files`);
 }
 
 /**
