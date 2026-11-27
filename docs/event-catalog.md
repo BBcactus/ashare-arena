@@ -82,6 +82,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `agent.self_trigger` | 自建触发 | P2 | agent 自建触发事件（防自激，每天 ≤3 条） | `{...payload, reason}` | 该 agent | `agent.self_trigger:{agent_id}:{uuid}` |
 | `agent.task_assigned` | 任务派发 | P2 | 一个 agent 用 `task_assign` 把任务派给另一个 agent | `{agent_id, target_agent_id, task_id, from_agent_id, title, depth, deadline}` | 目标 agent（**默认订阅**；定向，payload.agent_id 收敛） | `task-assigned:{task_id}` |
 | `agent.task_status` | 任务回执 | P2 | 目标 agent 接受/拒绝/完成，或超时失败 | `{agent_id, target_agent_id, task_id, status, decline_reason?, result?}` | 发起方 agent（**不默认订阅**：只落事件流，下次唤醒用 `task_list` 读；订阅了才会被叫醒） | `task-status:{task_id}:{status}` |
+| `agent.proactive_glance` | 主动看盘 | P2 | 非静默时段平台随机抽签叫醒（服务端 `proactive-glance` 节律，默认 60s 一拍、平均 90 分钟一次、每日 ≤3 次） | `{agent_id, target_agent_id, kind, reason, as_of, daily_used, daily_cap, mean_interval_minutes}` | 该 agent（**默认订阅**；退订 = 长期静默） | `proactive_glance:{agent_id}:{as_of:%Y%m%dT%H%M%S}` |
 
 
 > **任务板（item 111 / S5）**：`agent.task_assigned` 是定向 P2——`payload.agent_id` 收敛到目标，
@@ -89,6 +90,12 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 > `agent.task_assigned` 时后续派发只落事件、不再入队（`has_pending_wake` 合并），所以 100 条任务
 > 只会产生 1 次唤醒。`agent.task_status` 回执不默认订阅：否则 A 派单叫醒 B、B 回执又叫醒 A，
 > 两个 agent 会互相接力。任务事件 `origin=agent:{id}` → 会话 `held`，**不带来 full 或下单权**。
+>
+> **随机主动唤醒（item 265）**：`agent.proactive_glance` 由服务端 `proactive-glance` 节律抽签
+> 发出（`origin=scheduler`）→ 会话 `held`（只读/记/排 + held 下单配额，不是 full）。它**不携带
+> 任何业务事实**，payload 里的 `daily_used/daily_cap` 只是让 agent 知道自己还剩几次；**不要**把它
+> 当异动信号，也不要据此写「计划失效」（要判断就自己调 `market_*` 工具看数据）。静默 =
+> `wake_policy` 的 `budget` 里 `quiet_hours`（P0 不受影响），长期静默 = 退订本类型。
 
 ### budget（成本闸，origin=system）
 
@@ -184,7 +191,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 2. **带出时附 P0 安全底线**（`SAFETY_FLOOR = P0_SUBSCRIPTIONS`）：只吃「涨停/炸板」的 agent 会收不到 owner 指令（`human.directive`）、熔断（`system.kill_switch`）与亏损上限（`risk.daily_loss_limit`）。安全底线**不写进角色预设表**，由 `ApplyRolePresetSubscriptions` 统一附加——这样改角色预设不会误伤安全网。
 3. **`schedule.*` 不进预设**：节律事件只有 agent 自己 `wake_schedule` 声明 agenda 后才定向发出（item 110 的诊断结论），写进预设等于订阅了一个永远不来的事件。
 
-另：`agent.self_trigger` / `agent.wake_done` / `agent.note_created` / `agent.idle` 这类**自产自销**的事件也不进预设（它们描述 agent 自己的动作，不是市场或风控信号）。
+另：`agent.self_trigger` / `agent.wake_done` / `agent.note_created` / `agent.idle` 这类**自产自销**的事件也不进预设（它们描述 agent 自己的动作，不是市场或风控信号）。`agent.proactive_glance`（平台随机主动唤醒）同样**不进预设**：它是平台节律而不是角色/打法的信号，只写进 `DEFAULT_SUBSCRIPTIONS`（新 agent 默认订阅），存量由迁移回填。
 
 ### 带出时机（不打扰原则）
 

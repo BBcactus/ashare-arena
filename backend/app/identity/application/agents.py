@@ -49,6 +49,10 @@ DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = (
     # 任务板（item 111 / S5）：只订「收到任务」，不订「任务回执」——发起方下次唤醒
     # 用 task_list 读状态，避免每条 accept/decline 再唤醒一次（100 条任务=100 次风暴）。
     "agent.task_assigned",
+    # 随机主动看盘（item 265）：平台按抽签叫醒「抬头看一眼」。退订 = 长期静默
+    # （临时静默仍用 budget.quiet_hours），所以默认订、`subscription_update` 可退。
+    # 存量 agent 的口径由迁移 `20261241_glance01` 对齐（只补还在收听节律的活 agent）。
+    "agent.proactive_glance",
     "human.directive",
 )
 

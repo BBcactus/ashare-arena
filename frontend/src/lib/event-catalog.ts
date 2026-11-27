@@ -48,6 +48,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "agent.self_trigger", severity: 2, group: "Agent", label: "自建触发", description: "agent 自己投一条事件提醒自己（每天上限 3 条）" },
   { type: "agent.task_assigned", severity: 2, group: "Agent", label: "收到任务", description: "另一个 agent 派来一条任务（只投给目标 agent，P2 走预算闸）" },
   { type: "agent.task_status", severity: 2, group: "Agent", label: "任务回执", description: "任务被接受/拒绝/完成，投回发起方（不默认订阅，下次唤醒读 task_list）" },
+  { type: "agent.proactive_glance", severity: 2, group: "Agent", label: "主动看盘", description: "非静默时段平台随机叫醒，看指数/涨跌家数/自选；每日上限 3 次" },
   { type: "budget.exceeded", severity: 1, group: "Agent", label: "成本超限", description: "agent 或群聊当日 token 用量撞上硬闸，后续唤醒被拒" },
   { type: "schedule.open", severity: 1, group: "节律", label: "开盘", description: "09:30 开盘，盘中脉动开始" },
   { type: "schedule.pre_plan", severity: 1, group: "节律", label: "盘前", description: "08:50 盘前，写当日剧本" },

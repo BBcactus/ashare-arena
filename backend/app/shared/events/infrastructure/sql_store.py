@@ -491,6 +491,21 @@ class SqlEventStore:
         )
         return (await self.session.execute(stmt)).first() is not None
 
+    #: 「未收尾」= 已经入队但还没落成终态（`WakeStatus` 里除 done/dead/coalesced/
+    #: discarded/skipped 之外的三态）
+    _OPEN_WAKE_STATUSES = ("queued", "claimed", "running")
+
+    async def has_any_pending_wake(self, agent_id: int) -> bool:
+        stmt = (
+            select(WakeQueue.id)
+            .where(
+                WakeQueue.agent_id == agent_id,
+                WakeQueue.status.in_(self._OPEN_WAKE_STATUSES),
+            )
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).first() is not None
+
     async def enqueue_wake(
         self,
         *,

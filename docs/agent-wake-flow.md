@@ -2,7 +2,7 @@
 title: 唤醒流转与会话管理
 aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
 status: implemented
-updated: 2026-11-25
+updated: 2026-11-27
 tags: [domain/agent, domain/events, doc/design]
 code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
 ---
@@ -249,6 +249,29 @@ conformance 与单测直接调 `FailWake` 钉住，接上时实现不用再动�
 `CompleteWake` 的幂等分支（`backend/app/shared/events/application/wake.py`）负责调这次补写，回执里带
 `usage_backfilled` 便于排查。两条 transport 的归一（ACP `usage_update` 累计快照 / CLI `result` usage）
 都在 listener 侧（`backend/app/agent/listener/usage.py` 的 `grown`），服务端只认归一后的四个计数。
+
+### 1.9 随机主动唤醒（item 265，第四类来源）
+
+前面 §1.6 说来源三分：`event`（市场规则反射）/ `schedule`（节律）/ `agenda`（惦记）。
+`agent.proactive_glance` 加了**第四类：平台随机**。但它不改变创建-订阅-唤醒循环——
+仍然是一条事件命中订阅 → 入队 → 唤醒，只是事件的产生者是调度器的抽签，不是市场规则，
+也不是 agent 自己排的议程（不复用 `agenda_item`：议程到点必然发事件，而绝大多数拍是「不叫」）。
+
+| 维度 | 事实 |
+|---|---|
+| 谁产出 | 服务端 `DataScheduler` 的 interval job `proactive-glance`（`backend/app/main.py`，默认 60s 一拍），用例是 `backend/app/identity/application/proactive_glance.py` 的 `ProactiveGlance` |
+| 节奏 | 每人每拍独立伯努利抽签，`p = 1 − exp(−Δt/mean)`；Δt=60s、mean=90min → 约 1.1%/人/分钟，期望 ≈2.4 次/交易日 |
+| 窗口 | 交易日 ∧ 连续竞价 ∧（09:50–11:20 或 13:00–14:50）。开盘后 20 分钟（`schedule.open` 刚叫过）与每段收盘前 10 分钟不抽 |
+| 种子 | `sha256(salt|交易日|agent_id|slot)`，按 slot 派生，无状态可复现（重启不会因为换了进程多叫一次）；salt 不进 payload、不进日志、无读口 |
+| 三道闸 | 日硬上限 `MAX_PER_DAY=3`（代码常量，**不进 budget**）→ 最小间隔 30min（比当日最近一条的 `created_at`）→ `has_any_pending_wake`（已经在醒着就跳过） |
+| 权限 | `origin=scheduler` → 会话 `held`（只读/记/排 + held 下单配额），**不是 full** |
+| 静默 | `wake_policy.budget.quiet_hours`（P0 不受影响）；长期静默 = 退订 `agent.proactive_glance`。**不加新字段、不加新工具** |
+| 订阅 | 新 agent 走 `DEFAULT_SUBSCRIPTIONS`；存量由迁移 `20261241_glance01` 回填，**只补 `on` 含 `market.*` 或 `schedule.*` 的活 agent**（已经完全退订市场/节律的不复活） |
+| 可观测 | 返回值进 `task_run.result`：`checked/drawn/sent/capped/gapped/busy/failed/skipped/as_of`；后台健康看板读 `scheduler.health()["proactive-glance"]` |
+
+为什么上限是代码常量而不是 budget key：budget 是 agent 自己能写的（`subscribe_update`），
+把防刷放进被限流方可写的字段等于没有防刷。agent 唯一能做的是**减少**自己被叫（退订 /
+`quiet_hours`），这是设计意图。设计取舍与概率推导见 `docs/design/random-proactive-wake.md`。
 
 ## 2. 反例：一条事件为什么会被投给别人
 

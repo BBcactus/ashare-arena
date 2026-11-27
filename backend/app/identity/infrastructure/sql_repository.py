@@ -410,6 +410,20 @@ class SqlIdentityRepository:
         rows = (await self.session.execute(select(AgentRow).order_by(AgentRow.id))).scalars()
         return await self._with_links([_agent(r) for r in rows])
 
+    async def list_active_agents(self) -> list[tuple[int, str]]:
+        """在册 agent 的 `(id, name)`：`status='active'` 且未软删（item 265 随机唤醒用）。
+
+        只取这两列、不装配 `Agent` 聚合：随机唤醒只需要「名单」，装配角色/订阅是每次
+        唤醒自己的事。判停用**只看 `deleted_at` + `status`**，不看是否在线——唤醒由平台
+        入队，agent 不在线时 listener 拉起来时自然补上。
+        """
+        rows = await self.session.execute(
+            select(AgentRow.id, AgentRow.name)
+            .where(AgentRow.status == "active", AgentRow.deleted_at.is_(None))
+            .order_by(AgentRow.id)
+        )
+        return [(int(row.id), str(row.name)) for row in rows]
+
     async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]:
         rows = (
             await self.session.execute(
