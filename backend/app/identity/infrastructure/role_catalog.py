@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import column, select, table
@@ -177,6 +178,16 @@ class SqlRoleCatalog:
             select(_PLAYBOOKS.c.id).where(_PLAYBOOKS.c.id == playbook_id)
         )
         return found is not None
+
+    async def playbook_keys(self, playbook_ids: Sequence[int]) -> dict[int, str]:
+        """id → key，只读目录表，不按可见性过滤（绑定校验的「存在性」口径）。"""
+        ids = list(dict.fromkeys(playbook_ids))
+        if not ids:
+            return {}
+        rows = await self.session.execute(
+            select(_PLAYBOOKS.c.id, _PLAYBOOKS.c.key).where(_PLAYBOOKS.c.id.in_(ids))
+        )
+        return {int(row.id): str(row.key) for row in rows}
 
     async def allowed_playbooks(self, name: str) -> list[str] | None:
         row = (

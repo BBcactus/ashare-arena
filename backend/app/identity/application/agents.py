@@ -26,7 +26,11 @@ from app.identity.domain.models import (
     PairingCode,
     PrincipalKind,
 )
-from app.identity.domain.ports import IdentityRepositoryPort, RoleCatalogPort
+from app.identity.domain.ports import (
+    AgentAccountRulesPort,
+    IdentityRepositoryPort,
+    RoleCatalogPort,
+)
 from app.shared.agent_purge.domain import AgentPurgePort
 from app.shared.events.domain.catalog import EVENT_SEVERITY
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
@@ -377,10 +381,14 @@ class UpdateAgentProfile:
     - 附加越出角色 `allowed_playbooks` 只 warning 不拦——`allowed_playbooks` 在角色侧
       本来就是软校验（`strategy.domain.models.check_allowed_playbooks`），硬拦会把
       已有 agent 卡死，也与「真正越权在交易风控做」的口径一致。
+    - **账户级打法白名单（item 275-S4）是硬拦**：改主打法 / 附加打法时 key 必须在
+      「该 agent 默认账户」的 `allowed_playbooks` 里（空数组 = 不限），否则 403
+      `risk.mandate.playbook`。没有账户绑定 / 没注入账户端口时跳过，保持老数据可改。
     """
 
     repo: IdentityRepositoryPort
     catalog: RoleCatalogPort | None = None
+    account_rules: AgentAccountRulesPort | None = None
 
     async def execute(
         self,
@@ -436,6 +444,15 @@ class UpdateAgentProfile:
                 viewer_is_admin=viewer_is_admin,
                 warnings=warnings,
             )
+        await self._check_account_playbooks(
+            agent_id,
+            main=(
+                int(playbook_id)  # type: ignore[arg-type]
+                if playbook_id is not _UNSET and playbook_id is not None
+                else None
+            ),
+            additional=additional,
+        )
         mandate_fields = {
             "max_position_pct": max_position_pct,
             "max_gross_pct": max_gross_pct,
@@ -498,6 +515,51 @@ class UpdateAgentProfile:
         return AgentProfileUpdate(
             agent=fresh or updated or agent, warnings=tuple(warnings)
         )
+
+    async def _check_account_playbooks(
+        self,
+        agent_id: int,
+        *,
+        main: int | None,
+        additional: list[int] | None,
+    ) -> None:
+        """账户打法白名单硬校验（item 275-S4）。
+
+        只校验**这次请求实际写入**的 id：没改主打法时不去复核存量主打法，免得账户
+        白名单一收紧就把「只想加一条附加」的旧 agent 全部卡死。默认账户没有规则 /
+        没有绑定 / 用例没注入账户端口 → 跳过（老数据与旧调用口径不变）。
+        """
+        if self.account_rules is None or self.catalog is None:
+            return
+        requested: list[int] = []
+        if main is not None:
+            requested.append(main)
+        if additional:
+            requested.extend(int(pid) for pid in additional)
+        requested = list(dict.fromkeys(requested))
+        if not requested:
+            return
+        snapshot = await self.account_rules.default_account_rules(agent_id)
+        if snapshot is None:
+            return
+        allowed = list(snapshot.allowed_playbooks)
+        if not allowed:
+            return  # 空数组 = 不限
+        keys = await self.catalog.playbook_keys(requested)
+        for playbook_id in requested:
+            key = keys.get(playbook_id)
+            if key is None:
+                continue
+            if key not in allowed:
+                raise Forbidden(
+                    f"打法 {key} 不在该 agent 默认账户的允许打法内（允许：{'、'.join(allowed)}）",
+                    code="risk.mandate.playbook",
+                    detail={
+                        "playbook": key,
+                        "playbook_id": playbook_id,
+                        "allowed_playbooks": allowed,
+                    },
+                )
 
     async def _normalize_additional(
         self,

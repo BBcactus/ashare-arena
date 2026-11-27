@@ -105,6 +105,28 @@ item 275 把这几档从 `role` / `agent` 下沉到 `capital_account`（`docs/de
 - **还没做**：`forbidden` 目前只按「打法 key 黑名单」判定，个股 / ST / 次新这类**标的禁买池没有实现**；
   `PulseEngine` 盘中日亏巡检仍按 agent mandate 口径（账户维度的巡检在后续切片）。
 
+### 读路径与 prompt 口径（S4）
+
+- **优先级固定为「账户规则 > `agent.mandate` > `Settings` 默认」**（设计稿 §7.1）：
+  - mandate 四档取该 agent **默认账户**（`agent_account_binding.is_default=true`；没有默认则取第一条
+    active 绑定）的 `rules.mandate`；**无任何账户绑定**才回退 `agent.mandate` → `Settings`。
+  - `allowed_playbooks` / `forbidden` 取默认账户 rules；账户这两项为空时回退 role profile
+    （item 261 的软描述），不把「未配」当成「禁止」。
+  - `allowed_boards` 取默认账户 `rules.allowed_boards`；**无绑定 / 账户未配一律 `["main"]`
+    （fail-closed）**，绝不回退成「全放开」。
+  - 跨域取数走 identity 的 `AgentAccountRulesPort`（`backend/app/identity/infrastructure/account_rules.py`），
+    adapter 用 `table()` 只读投影 `capital_account` + `agent_account_binding`，不 import trading 的 ORM。
+    选投影而非复用 `SqlTradingRepository`：与 `SqlRoleCatalog` / events directory 同口径，避免 identity
+    依赖 trading 的 ORM 会话边界（backend/CLAUDE.md §1 单向依赖）。
+- **prompt 渲染**（`backend/app/agent/listener/prompt.py`）：`_role_description_lines` 在「允许打法」前
+  输出「**允许板块**：主板 / 创业板 / 科创板 / 北交所」（按 `MARKET_LABELS` 取中文名；空 → 主板），
+  打法白名单空 → 「不限」。板块/打法行只落**半稳段 role**；`who` / `tools` / `closing` 静态前缀
+  逐字节不变（板块数字不进 who，否则每次开板块都会触发会话重建）。
+- **绑定硬校验**：`UpdateAgentProfile` 改主打法 / 附加打法时，`playbook.key` 必须在默认账户
+  `allowed_playbooks` 白名单内（空数组 = 不限）；不在 → 403 `risk.mandate.playbook`，detail 带
+  `playbook` / `playbook_id` / `allowed_playbooks`。**无账户绑定 / 未注入端口时跳过**（老 agent 不阻断）；
+  role 侧 `allowed_playbooks` 仍只 warning，硬拦只在账户层。
+
 > **没有「授权额度」这个基数**（2026-11-22 砍掉 `agent.capital`）：比例一律按账户权益
 > `equity = cash + Σ(qty_total × last_price)` 算，真钱只有 `user_capital` 池与账户资金；
 > 角色只定义打法 + 比例。

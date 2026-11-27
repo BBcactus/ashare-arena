@@ -120,24 +120,31 @@ def test_prompt_role_description_precedes_mandate() -> None:
     assert prompt.index("**角色设定**") < prompt.index("你的委托边界")
 
 
-def test_prompt_skips_empty_role_description() -> None:
-    """空 brief/style/horizon/playbooks：不打印任何空标题（存量角色不会多出空壳）。"""
+def test_prompt_skips_empty_role_text_but_keeps_account_limits() -> None:
+    """空 brief/style/horizon/playbooks：不打印空标题；账户边界（板块/打法）始终在。
+
+    账户规则是下单风控实际执行的那一份，即使角色描述为空也必须让 agent 看见；
+    这里锁的是「空字段不多出空壳」，不是「角色设定整块消失」（item 275-S4）。
+    """
     prompt = build_prompt(_ctx())
 
-    assert "角色设定" not in prompt
-    for label in ("人设", "买入逻辑", "卖出逻辑", "风控纪律", "注意事项", "风格", "持有周期", "允许打法", "禁止"):
+    for label in ("人设", "买入逻辑", "卖出逻辑", "风控纪律", "注意事项", "风格", "持有周期", "禁止"):
         assert label not in prompt
+    assert "**角色设定**" in prompt
+    assert "- **允许板块**：主板" in prompt
+    assert "- **允许打法**：不限" in prompt
 
 
 def test_prompt_renders_partial_role_description_only() -> None:
-    """只有部分字段时只渲染有值的那几行。"""
+    """只有部分字段时只渲染有值的那几行；账户边界行不受 brief 影响。"""
     prompt = build_prompt(
         replace(_ctx(), brief={"persona": "稳健型"}, style="", horizon="", allowed_playbooks=[])
     )
 
     assert "- **人设**：稳健型" in prompt
     assert "买入逻辑" not in prompt
-    assert "允许打法" not in prompt
+    assert "- **允许板块**：主板" in prompt
+    assert "- **允许打法**：不限" in prompt
     assert "禁止" not in prompt
 
 

@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-27
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -836,6 +836,9 @@ max_position_pct  Decimal(5,4)  -- 默认 0.20
 max_gross_pct     Decimal(5,4)  -- 默认 1.00
 max_daily_loss_pct Decimal(5,4) -- 默认 0.03
 max_trades_per_day int           -- 默认 5
+                                -- 以上四列 item 275 起**已废弃运行时不读**：仅作建户模板，
+                                -- 以及该 agent 无任何账户绑定时 /agent/me 的回退值；
+                                -- 下单/风控一律读 capital_account.rules.mandate
 playbook_id     bigint NULL     -- 主用打法：prompt 拼装 / 预设订阅 / 风控只读这一列
 status          text        -- active 活跃 / paused 暂停 / disabled 停用
 capabilities_override jsonb NULL -- 能力覆盖（item 274 片5）：NULL=跟随 role.capabilities；
