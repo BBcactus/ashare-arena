@@ -34,25 +34,25 @@ AGENT_ID = 7
 
 
 def _agent(**overrides) -> Agent:
-    base = dict(
-        id=AGENT_ID,
-        principal_id=11,
-        name="研报机",
-        role="稳健打板手",
-        mandate=Mandate(
+    base = {
+        "id": AGENT_ID,
+        "principal_id": 11,
+        "name": "研报机",
+        "role": "稳健打板手",
+        "mandate": Mandate(
             max_position_pct=Decimal("0.20"),
             max_gross_pct=Decimal("0.60"),
             max_daily_loss_pct=Decimal("0.03"),
             max_trades_per_day=8,
         ),
-        status=AgentStatus.ACTIVE,
-        auto_level=AutoLevel.L2,
-        autoexec_enabled=True,
-        memory_namespace="agent-7",
-        owner_user_id=3,
-        playbook_id=1,
-        additional_playbook_ids=(),
-    )
+        "status": AgentStatus.ACTIVE,
+        "auto_level": AutoLevel.L2,
+        "autoexec_enabled": True,
+        "memory_namespace": "agent-7",
+        "owner_user_id": 3,
+        "playbook_id": 1,
+        "additional_playbook_ids": (),
+    }
     base.update(overrides)
     return Agent(**base)
 
@@ -109,18 +109,18 @@ class FakeAccountRules:
 
 
 def _snapshot(**overrides) -> AccountRulesSnapshot:
-    base = dict(
-        account_id=9,
-        mandate={
+    base = {
+        "account_id": 9,
+        "mandate": {
             "max_position_pct": 0.05,
             "max_gross_pct": 0.3,
             "max_daily_loss_pct": 0.01,
             "max_trades_per_day": 2,
         },
-        allowed_boards=("main", "gem"),
-        allowed_playbooks=("dragon_head",),
-        forbidden=("average_down",),
-    )
+        "allowed_boards": ("main", "gem"),
+        "allowed_playbooks": ("dragon_head",),
+        "forbidden": ("average_down",),
+    }
     base.update(overrides)
     return AccountRulesSnapshot(**base)
 
