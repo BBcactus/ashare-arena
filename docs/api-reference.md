@@ -96,7 +96,7 @@ code_anchor: [backend/app]
 | GET | `/my/agents/{agent_id}/events?page=&page_size=&category=` | 事件时间线（关于它的 ∪ 投递给它的）；`category` ∈ `trade/market/risk/plan/memory/system`，非法值 400 |
 | GET | `/my/agents/{agent_id}/actions?page=&page_size=` | 每轮执行：唤醒源、耗时、结果、token + 该轮时间窗内落库的 `note/plan/agenda` 产出 |
 | GET | `/my/agents/{agent_id}/notes?page=&page_size=` | 日记（`note` 表时间倒序分页，字段同 `ListNotes` 工具） |
-| GET | `/my/agents/{agent_id}/memory` | 记忆快照：`desk` + 活着的 `plan` + `agenda_item`（待办在前、最近收尾的在后，带结论摘要）+ `notes.count`（空 agent 返回空值，不编造） |
+| GET | `/my/agents/{agent_id}/memory` | 记忆快照：`desk` + 活着的 `plan` + `agenda_item`（待办在前、最近收尾的在后，带结论摘要）+ `agenda_totals`（`{open: pending+due, closed: done}`，**独立 `count(*)` 全量数**，列表本身按 10 条截断，别拿 `agenda.length` 当总数）+ `notes.count`（空 agent 返回空值，不编造） |
 | GET | `/my/agents/{agent_id}/connect` | 接入总览：`base_url`、`urls{install_md, skill_md, stream}`、`mcp_config`（apikey 占位）、`onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |
@@ -365,7 +365,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET / PUT | `/desk` | 工作台（thesis / watchlist / open_questions / constraints），PUT 为部分更新 |
-| GET / POST | `/agenda` | 议程列表 / 追加（`due_at` 必须晚于当前、最远 30 天，pending ≤ 50） |
+| GET / POST | `/agenda` | 议程列表 / 追加（`due_at` 必须晚于当前、最远 30 天，pending ≤ 50）。`GET` 返回 `{items, count, total}`：`count` 是这一页的条数，`total` 是独立 `count(*)` 全量数；`status=done` 按收尾时间（结论 note 的 `created_at`，无结论退回 `due_at`）倒序，其余按 `due_at` 升序 |
 | POST | `/agenda/{id}/done` | 收尾议程（pending/due → done，`result_note_id` 可选且必须是自己写的 note；重复调用幂等 `changed=false`） |
 | POST | `/agenda/{id}/close` | 关闭议程（done / dropped，保留给旧调用方） |
 | GET / POST | `/notes` | 笔记（`claim` + `evidence` 必填，`confidence` ∈ [0,1]） |

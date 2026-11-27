@@ -10,6 +10,7 @@ code_anchor: backend/app/agent/application/feed.py
 # 276 调研：agent 功能「闭环」现状与缺口
 
 > 只读调研，未改代码、未提交。证据来自主 checkout 真库（`postgresql+asyncpg://ashare_arena_app@127.0.0.1:5432/ashare_arena`，WSL PG16）与源码，行号以本次 HEAD `838d755` 为准。
+> ⚠️ 行号是 276 快照；item 278 已改 `list_agenda`（done 倒排 + `count_agenda`）、`CLOSING_RULES`（agenda_done / output_write 两条）、`GetAgentMemory`（`agenda_totals`），按符号名 grep 而不是按行号定位。
 > owner 在 `/me/agents/3` 的反馈：计划/议程没闭环、收尾数量几天不变、计划在记忆和事件里都有、惦记的事没回执、脏数据、多 agent 派发没测通、产出没闭环。
 
 ---

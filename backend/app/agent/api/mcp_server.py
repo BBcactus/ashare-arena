@@ -2066,6 +2066,9 @@ async def agenda_list(
     items = list(fact.get("items") or [])
     if not include_closed:
         items = [item for item in items if item.get("status") not in ("done", "dropped")]
+        # 这一支把 done/dropped 过滤掉了，而 REST 的 total 是全部状态的全量数——透出去会被
+        # 读成「待办总数」（页里 3 条、total 40 条）。只留这一页的 count，别让 agent 猜。
+        fact = {k: v for k, v in fact.items() if k != "total"}
     items = items[:limit]
     return {**data, "fact": {**fact, "items": items, "count": len(items)}}
 

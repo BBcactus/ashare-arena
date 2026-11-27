@@ -348,10 +348,16 @@ async def list_agenda(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ):
     async with session_scope() as session:
-        items = await ListAgenda(SqlAgentRepository(session)).execute(
+        repo = SqlAgentRepository(session)
+        items = await ListAgenda(repo).execute(
             agent_id=identity.agent.id, status=status, limit=limit
         )
-    return ok(fact={"items": items, "count": len(items)}, evidence="agenda_item 表")
+        # total 是独立的 count(*)：count 只是这一页的条数，别当总数用
+        total = await repo.count_agenda(agent_id=identity.agent.id, status=status)
+    return ok(
+        fact={"items": items, "count": len(items), "total": total},
+        evidence="agenda_item 表",
+    )
 
 
 @router.post("/agenda")

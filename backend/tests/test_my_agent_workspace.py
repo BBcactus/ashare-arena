@@ -415,6 +415,18 @@ class FakeWorkspace:
             rows = [item for item in rows if item.status.value == str(status)]
         return rows[:limit]
 
+    async def count_agenda(self, *, agent_id: int, status=None) -> int:
+        if status is None:
+            return len(self.agenda)
+        return sum(1 for item in self.agenda if item.status.value == str(status))
+
+    async def count_pending_agenda(self, agent_id: int) -> int:
+        return sum(
+            1
+            for item in self.agenda
+            if item.status in (AgendaStatus.PENDING, AgendaStatus.DUE)
+        )
+
     async def get_note(self, note_id: int):
         return next((note for note in self.notes if note.id == note_id), None)
 
@@ -473,6 +485,8 @@ async def test_memory_orders_open_agenda_first_then_recent_done_with_result():
     assert closed["result"]["claim"] == "claim"
     assert closed["completed_at"] is not None
     assert fact["notes"] == {"count": 2}
+    # 计数是独立 count(*)：open = pending+due（dropped 不算），closed 只数 done
+    assert fact["agenda_totals"] == {"open": 2, "closed": 1}
     assert result.evidence == "desk + plan + agenda_item + note"
 
 

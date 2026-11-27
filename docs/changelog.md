@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：agenda 闭环修复 + 测试脏数据清理（item 278，2026-11-27）
+
+- 背景：owner 反馈「已收尾议程数量几天不变」，276 调研（`docs/plan/276-agent-loop-audit.md`）定位到 A1 / C1 / A4 三处。本片只动读面与提示词，**不改表结构、不改既有字段**。
+- **根因（A1-1）**：`SqlAgentRepository.list_agenda`（`backend/app/agent/infrastructure/sql_repository.py`）只有 `where(agent_id).order_by(due_at).limit(limit)`——先按 `due_at` 截断再返回，没有倒排也没有总数。`agenda_item` **没有 `done_at` 列**，收尾时间只能取 `result_note_id` 关联 note 的 `created_at`。于是「已收尾」永远是最老的那一页（agent 3 实测停在 due 11-20~11-23 的 10 条），前端再拿 `closedAgenda.length` 当总数，计数就冻在 10。
+- **新排序语义**：`list_agenda(status=done)` 走 `agenda_item left outer join note on note.id = result_note_id`，按 `coalesce(note.created_at, agenda_item.due_at) desc, agenda_item.id desc` 排（无结论的 done 按 `due_at` 兜底，同秒并列用 id 定序）；其余状态仍是 `due_at, id` 升序（未结议程最近到点的在前）。新增 `count_agenda(*, agent_id, status=None)` 走独立 `count(*)`，**不受 limit 影响**——这是「总数」的唯一来源，port（`backend/app/agent/domain/ports.py`）同步加签名。
+- **读面加字段（只加不改）**：`GetAgentMemory`（`backend/app/agent/application/feed.py`）新增 `fact["agenda_totals"] = {"open": count_pending_agenda, "closed": count_agenda(done)}`；`GET /api/v1/agenda` 新增 `total`。`/my/agents/{id}/memory` 与 `/agenda` 的旧字段一个没动，`done_sort_key` 的 Python 侧重排也保留（与新 SQL 排序一致，幂等）。
+- **前端**（`frontend/src/components/agents/agent-feed.tsx`）：「已收尾」计数与卡片显隐改读 `agenda_totals.closed`，「惦记着的事」标题旁显示 `agenda_totals.open`；`AgentMemory` 类型（`frontend/src/lib/user-auth.ts`）加 `agenda_totals`。仍然**不**改列表分页——列表本来只展示最近收尾的 10 条，计数与列表不再互相冒充。
+- **收尾段闭环（A1-2 / C-1）**：`CLOSING_RULES`（`backend/app/agent/listener/prompt.py`）加「收尾前补两件闭环」：① 处理了 `status=due` 的议程，先 `note_add` 落结论再 `agenda_done` 带 `result_note_id`（`agenda_done` 只接受 `agenda_id` + `result_note_id`，`result_claim` 是 owner 路由的口径）；② 有值得留档的结论调 `output_write` 存一份产出。只加两行，不铺说明书。
+- **prompt golden**：closing 属 static 段（参与 `static_fingerprint` 与 `resume` 通道），改文本后 `backend/tests/prompt_golden.json` 5 个 case 的 `full` / `resume` / 两个 sha256 全部重生成（`build_prompt` / `build_resume_prompt` + `sha256`，保留原键序与 `indent=2`）。`test_prompt_memory_cap.py::test_tools_is_the_only_trimmed_section` 的预算由 1500 调到 1800——protected 段合计已涨到约 1.56k，1500 会把 tools 压成空串，测不出「先丢说明段、再截尾部」。
+- **脏数据清理（A4）**：新增 `backend/scripts/clean_test_agenda.py`，默认只读，`--dry-run` 显式只读，`--apply` 才写。16 条测试议程（agent 3 的 `74/75/76/77/79/80/84/85/99/105/106/107/152` + agent 4 的 `81/82/83`）置 `dropped`，4 条脏任务（永久 pending `1977/5098/9157` + declined 乱码 `5411`）置 `failed`；只改 `status`（`agent_task` 另更 `updated_at`），原值先写 `clean-test-agenda-backup.json`，改完打印回滚 SQL。连库失败只打一行原因 + 指向 `docs/deploy-local.md`，不留 asyncpg 栈。
+- **测试**：新增 `backend/tests/test_agenda_paging_db.py`（真库契约：12 条 done 故意让「收尾时间倒序」与 `due_at` 倒序相反 + 1 条无结论 done + 2 条 pending，断言 done 页首条是最晚收尾、`count_agenda` 为 13 而页只有 10 条、pending 仍按 `due_at` 升序；本机无库时整体 skip）；`test_my_agent_workspace.py` 的 `FakeWorkspace` 补两个 count 并断言 `agenda_totals`。
+- **验证**：`pytest tests/test_agent_prompt_audit.py tests/test_my_agent_workspace.py tests/test_prompt_memory_cap.py tests/test_agenda_paging_db.py tests/test_listener_prompt.py -q` → 50 passed / 1 skipped；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → OK；`python -m scripts.clean_test_agenda --dry-run`（用主 checkout 的 `.env`）→ 16 议程 + 4 任务全部命中，退出码 0。
+- **未做 / 风险**：`/agenda` 仍**没有** offset/游标分页——本片只保证「最近收尾的在前 + 总数准」，翻历史页要另开切片；`clean_test_agenda.py` 的 id 是硬编码快照，跑 `--apply` 前应先 `--dry-run` 核对是否已有新数据混入；`ruff check app/ scripts/` 仍有 6 个既有告警（`scripts/bootstrap_history.py` / `cleanup_dirty_data.py` / `reconcile_capital_pool.py` / `smoke_account_management.py` 的 `BLE001` 等），非本片引入。
+
+
 ### ✅ 已落地：账户级配置 S3（建户写规则 + 管理端 PATCH rules，item 275，2026-11-27）
 
 - 背景：S1 把账户规则落成 `capital_account` 七列，S2 让下单门禁改读 `account.rules`，但**新建账户的规则没人写**——所有新户都落到数据库默认值，且存量账户被回填成 `{main}` 后没有批量放开入口。本片补「规则从哪来」的写路径和发布后放开入口，无新迁移。

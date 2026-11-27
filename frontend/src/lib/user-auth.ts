@@ -360,6 +360,8 @@ export interface AgentMemory {
     result: AgentAgendaResult | null;
     completed_at: string | null;
   }[];
+  /** 议程全量计数：列表按页截断，这两项是独立 count(*)，不要拿 `agenda.length` 当总数。 */
+  agenda_totals: { open: number; closed: number };
   notes: { count: number };
 }
 
