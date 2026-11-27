@@ -77,7 +77,11 @@ class _Wake(NamedTuple):
 
 
 class FakeWakeEvents:
-    """`EventStorePort` 的唤醒/订阅切片：够 `DeleteAgent` + `ReapOrphanWakes` 用。"""
+    """`EventStorePort` 的唤醒/订阅切片：够 `ReapOrphanWakes` 用。
+
+    `DeleteAgent` 已经不吃 `EventStorePort` 了（item 288 片2 改成仓储上的 `emit`），
+    所以这里只剩「孤儿清理」这一条用途。
+    """
 
     def __init__(
         self,
@@ -143,21 +147,16 @@ async def test_delete_agent_purges_runtime_rows_and_keeps_other_agent():
     repo = FakeIdentityRepo()
     repo.seed(agent_id=1)
     repo.seed(agent_id=2)
-    events = FakeWakeEvents(
-        [(1, "queued"), (1, "done"), (1, "dead"), (2, "queued")],
-        policies=[1, 2],
-        runs=[1, 1, 2],
-    )
     purge = FakePurge(has_history=False)
 
-    result = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    result = await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
 
     assert result.mode == "hard"
     # agent 1 的 principal 是 101（FakeIdentityRepo.seed）；apikey 按 principal 清
     assert purge.runtime_purged == [(1, 101)]
     assert purge.owned_purged == [1]
     assert purge.hard_deleted == [1]
-    (event,) = events.events
+    (event,) = repo.emitted
     assert event.type == "agent.deleted"
     assert event.payload["mode"] == "hard"
     assert repo.commits == 1
@@ -167,16 +166,15 @@ async def test_delete_agent_purges_runtime_rows_and_keeps_other_agent():
 async def test_delete_agent_is_idempotent_and_does_not_repurge():
     repo = FakeIdentityRepo()
     repo.seed(agent_id=1)
-    events = FakeWakeEvents([(1, "dead")], policies=[1], runs=[1])
     purge = FakePurge(has_history=True)
 
-    first = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    first = await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
     purged_once = list(purge.runtime_purged)
-    again = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    again = await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
 
     assert first.mode == "soft" and again.mode == "soft"
     assert purge.runtime_purged == purged_once == [(1, 101)]
-    assert [e.type for e in events.events].count("agent.deleted") == 1
+    assert [e.type for e in repo.emitted].count("agent.deleted") == 1
 
 
 @pytest.fixture()

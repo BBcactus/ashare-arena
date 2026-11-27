@@ -68,7 +68,7 @@ listener 的知识，服务端不该随 CLI 版本变化改代码；且 listener
   结束才生效，等于没闸。
 - **超限是「先知会、再拒绝」**：
   - 知会：`/wakes/claim` 回执里的 `rejected[{wake_id, code:"token_budget", level, limit, used, remaining}]`，
-    listener 据此知道是预算拦的不是故障；同时投一条 `budget.exceeded`（P1，同一 agent×level×天只投一条）
+    listener 据此知道是预算拦的不是故障；同时投一条 `budget.exceeded`（P2，同一 agent×level×天只投一条）
     给后台与事件流。
   - 拒绝：被拦的唤醒落 `wake_queue.status=skipped`（**不是 failed/dead**——它不是失败，也没重试价值），
     回执不返回它的 `session_id`，于是不会被认领开跑。

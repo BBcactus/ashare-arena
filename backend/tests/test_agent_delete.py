@@ -7,7 +7,7 @@
 
 用例分两层：
 
-- 应用层（`DeleteAgent`）用桩 repo / purge / events 验证分流、幂等与拦截；
+- 应用层（`DeleteAgent`）用桩 repo / purge 验证分流、幂等与拦截；
 - SQL 层用 sqlite 跑 `shared.agent_purge` 里同一批 statement，验证「只删该删的」——
   预设 role/playbook（`agent_id IS NULL`）与审计/事件不动，部分唯一索引放行同名重建。
 
@@ -48,15 +48,6 @@ from tests.test_agent_lifecycle import FakeIdentityRepo, FakePurge
 NOW = datetime(2026, 11, 23, 9, 30, tzinfo=UTC)
 
 
-class FakeEvents:
-    def __init__(self) -> None:
-        self.events: list = []
-
-    async def append(self, event):
-        self.events.append(event)
-        return object(), True
-
-
 class RecordingRepo(FakeIdentityRepo):
     """记录 `mark_agent_deleted` 是否被调过，用来区分两条路。"""
 
@@ -77,9 +68,8 @@ async def test_no_history_hard_deletes_and_releases_name():
     repo = RecordingRepo()
     agent = repo.seed(agent_id=1)
     purge = FakePurge(has_history=False)
-    events = FakeEvents()
 
-    result = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    result = await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
 
     assert result.mode == "hard"
     assert purge.hard_deleted == [1]
@@ -89,7 +79,7 @@ async def test_no_history_hard_deletes_and_releases_name():
     # 不写 deleted_at：行已经没了，软删水位没有意义
     assert repo.marked == []
     assert repo.agents[1].deleted_at is None
-    (event,) = events.events
+    (event,) = repo.emitted
     assert event.type == "agent.deleted" and event.payload["mode"] == "hard"
     assert agent.status is AgentStatus.ACTIVE  # 入参对象不被就地改写
 
@@ -99,9 +89,8 @@ async def test_history_soft_deletes_and_keeps_records():
     repo = RecordingRepo()
     repo.seed(agent_id=1)
     purge = FakePurge(counts={"note": 1})
-    events = FakeEvents()
 
-    result = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    result = await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
 
     assert result.mode == "soft"
     assert repo.marked == [1]
@@ -111,7 +100,7 @@ async def test_history_soft_deletes_and_keeps_records():
     assert purge.hard_deleted == []
     assert purge.owned_purged == []
     assert purge.runtime_purged == [(1, 101)]
-    (event,) = events.events
+    (event,) = repo.emitted
     assert event.payload["mode"] == "soft"
 
 
@@ -120,17 +109,16 @@ async def test_second_delete_is_idempotent():
     repo = RecordingRepo()
     repo.seed(agent_id=1)
     purge = FakePurge(has_history=True)
-    events = FakeEvents()
 
-    await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
     purged_once = list(purge.runtime_purged)
     marked_once = list(repo.marked)
-    again = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    again = await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
 
     assert again.mode == "soft"
     assert purge.runtime_purged == purged_once == [(1, 101)]
     assert repo.marked == marked_once == [1]
-    assert len(events.events) == 1
+    assert len(repo.emitted) == 1
 
 
 @pytest.mark.asyncio
@@ -141,7 +129,7 @@ async def test_admin_disabled_agent_without_deleted_at_can_be_deleted():
     repo.agents[1] = replace(agent, status=AgentStatus.DISABLED)
     purge = FakePurge(has_history=False)
 
-    result = await DeleteAgent(repo, FakeEvents(), purge).execute(agent_id=1, now=NOW)
+    result = await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
 
     assert result.mode == "hard"
     assert purge.hard_deleted == [1]
@@ -162,10 +150,9 @@ async def test_delete_blocked_while_holding_positions_or_open_orders(positions, 
     repo.seed(agent_id=1)
     key = repo.seed_key(repo.agents[1])
     purge = FakePurge(has_history=False, positions=positions, open_orders=open_orders, accounts=1)
-    events = FakeEvents()
 
     with pytest.raises(Conflict) as excinfo:
-        await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+        await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
 
     assert excinfo.value.code == "agent.delete_blocked"
     assert excinfo.value.http_status == 409
@@ -177,7 +164,7 @@ async def test_delete_blocked_while_holding_positions_or_open_orders(positions, 
     assert repo.agents[1].status is AgentStatus.ACTIVE
     assert repo.marked == []
     assert purge.runtime_purged == [] and purge.hard_deleted == [] and purge.owned_purged == []
-    assert events.events == []
+    assert repo.emitted == []
     assert repo.commits == 0
 
 
@@ -189,10 +176,10 @@ async def test_delete_allowed_after_positions_are_flat():
     blocked = FakePurge(has_history=False, positions=1, accounts=1)
 
     with pytest.raises(Conflict):
-        await DeleteAgent(repo, FakeEvents(), blocked).execute(agent_id=1, now=NOW)
+        await DeleteAgent(repo, blocked).execute(agent_id=1, now=NOW)
 
     flat = FakePurge(has_history=False, positions=0, open_orders=0, accounts=1)
-    result = await DeleteAgent(repo, FakeEvents(), flat).execute(agent_id=1, now=NOW)
+    result = await DeleteAgent(repo, flat).execute(agent_id=1, now=NOW)
 
     assert result.mode == "hard"
     assert flat.hard_deleted == [1]

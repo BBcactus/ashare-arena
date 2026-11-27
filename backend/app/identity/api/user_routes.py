@@ -683,9 +683,9 @@ async def set_my_agent_status(user: UserDep, agent_id: int, body: SetMyAgentStat
     已进队列的事件不丢，恢复后照常补送（`shared/events` 认领口按 status 过滤）。
     """
     async with session_scope() as session:
-        agent = await SetMyAgentStatus(
-            SqlIdentityRepository(session), SqlEventStore(session)
-        ).execute(user.user.id, agent_id, body.status)
+        agent = await SetMyAgentStatus(SqlIdentityRepository(session)).execute(
+            user.user.id, agent_id, body.status
+        )
         await audit_record(
             session,
             AuditRecord(
@@ -745,7 +745,6 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
         before = await _owned_agent(session, user, agent_id)
         outcome = await UpdateAgentProfile(
             SqlIdentityRepository(session),
-            SqlEventStore(session),
             SqlRoleCatalog(session),
             SqlAgentAccountRules(session),
         ).execute(
@@ -827,9 +826,9 @@ async def unbind_my_agent(user: UserDep, agent_id: int):
     """解绑引擎：吊销全部凭据 + 清 engine。记忆 / 笔记 / 计划 / 交割单不动。"""
     async with session_scope() as session:
         await _owned_agent(session, user, agent_id)
-        agent, revoked = await UnbindEngine(
-            SqlIdentityRepository(session), SqlEventStore(session)
-        ).execute(agent_id=agent_id)
+        agent, revoked = await UnbindEngine(SqlIdentityRepository(session)).execute(
+            agent_id=agent_id
+        )
         await audit_record(
             session,
             AuditRecord(
@@ -871,7 +870,7 @@ async def delete_my_agent(user: UserDep, agent_id: int):
     async with session_scope() as session:
         await _owned_agent(session, user, agent_id)
         result = await DeleteAgent(
-            SqlIdentityRepository(session), SqlEventStore(session), SqlAgentPurge(session)
+            SqlIdentityRepository(session), SqlAgentPurge(session)
         ).execute(agent_id=agent_id)
         await audit_record(
             session,

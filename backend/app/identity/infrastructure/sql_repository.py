@@ -46,6 +46,9 @@ from app.identity.infrastructure.models import (
 from app.identity.infrastructure.models import (
     UserAccount as UserAccountRow,
 )
+from app.shared.events.application.publish import PublishEvent
+from app.shared.events.domain.models import NewEvent
+from app.shared.events.infrastructure.sql_store import SqlEventStore
 
 
 def _principal(row: PrincipalRow) -> Principal:
@@ -277,6 +280,19 @@ class SqlIdentityRepository:
 
     async def commit(self) -> None:
         await self.session.commit()
+
+    # -- 事件派发 ----------------------------------------------------------
+
+    async def emit(self, event: NewEvent) -> bool:
+        """落一条事件并派发（`PublishEvent`：匹配订阅 → 写 wake_queue → 跑 hooks）。
+
+        **不要换成 `SqlEventStore.append`**：`append` 只 INSERT，不匹配订阅也不写
+        `wake_queue`，agent 永远收不到通知（item 288 片2，`docs/design/event-catalog-audit.md` §2.3）。
+        `commit=False`：与业务写入同一个事务，由调用方 `commit()` 收口；
+        `PublishEvent` 里的 store 由本仓储的 session 构造，所以不会跨事务。
+        """
+        receipt = await PublishEvent(SqlEventStore(self.session)).execute(event, commit=False)
+        return receipt.created
 
     # -- 附加打法（agent_playbook_link，item 122） -------------------------
 

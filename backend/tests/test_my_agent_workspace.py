@@ -66,6 +66,7 @@ class FakeIdentityRepo:
     def __init__(self, agents: list[Agent]) -> None:
         self.agents = agents
         self.committed = False
+        self.emitted = []
 
     async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
         for agent in self.agents:
@@ -87,17 +88,13 @@ class FakeIdentityRepo:
         self.agents = [updated if item.id == agent_id else item for item in self.agents]
         return updated
 
+    async def emit(self, event) -> bool:
+        """派发口径的桩（item 288 片2）：真实现走 `PublishEvent`，这里只记录。"""
+        self.emitted.append(event)
+        return True
+
     async def commit(self) -> None:
         self.committed = True
-
-
-class FakeEvents:
-    def __init__(self) -> None:
-        self.appended = []
-
-    async def append(self, event):
-        self.appended.append(event)
-        return len(self.appended)
 
 
 # ---------------------------------------------------------------- 管理（写）
@@ -105,13 +102,12 @@ class FakeEvents:
 
 async def test_pause_emits_status_event_and_commits():
     repo = FakeIdentityRepo([_agent(1, 1)])
-    events = FakeEvents()
-    agent = await SetMyAgentStatus(repo, events).execute(1, 1, "paused")
+    agent = await SetMyAgentStatus(repo).execute(1, 1, "paused")
 
     assert agent.status is AgentStatus.PAUSED
     assert repo.committed is True
-    assert len(events.appended) == 1
-    event = events.appended[0]
+    assert len(repo.emitted) == 1
+    event = repo.emitted[0]
     assert event.type == "agent.status_changed"
     assert event.subject_type == "agent"
     assert event.subject_id == "1"
@@ -122,27 +118,25 @@ async def test_pause_emits_status_event_and_commits():
 
 async def test_pause_is_idempotent_and_silent():
     repo = FakeIdentityRepo([_agent(1, 1, AgentStatus.PAUSED)])
-    events = FakeEvents()
-    agent = await SetMyAgentStatus(repo, events).execute(1, 1, "paused")
+    agent = await SetMyAgentStatus(repo).execute(1, 1, "paused")
 
     assert agent.status is AgentStatus.PAUSED
-    assert events.appended == []  # 重复点「暂停」不重复记账
+    assert repo.emitted == []  # 重复点「暂停」不重复记账
     assert repo.committed is False
 
 
 async def test_resume_from_paused():
     repo = FakeIdentityRepo([_agent(1, 1, AgentStatus.PAUSED)])
-    events = FakeEvents()
-    agent = await SetMyAgentStatus(repo, events).execute(1, 1, AgentStatus.ACTIVE)
+    agent = await SetMyAgentStatus(repo).execute(1, 1, AgentStatus.ACTIVE)
 
     assert agent.status is AgentStatus.ACTIVE
-    assert events.appended[0].payload == {"agent_id": 1, "from": "paused", "to": "active", "target_agent_id": 1}
+    assert repo.emitted[0].payload == {"agent_id": 1, "from": "paused", "to": "active", "target_agent_id": 1}
 
 
 async def test_disabled_is_rejected_not_implemented_as_pause():
     repo = FakeIdentityRepo([_agent(1, 1)])
     with pytest.raises(InvalidArgument) as exc:
-        await SetMyAgentStatus(repo, FakeEvents()).execute(1, 1, "disabled")
+        await SetMyAgentStatus(repo).execute(1, 1, "disabled")
     assert "停用不是删除" in exc.value.message
     assert repo.committed is False
 
@@ -151,7 +145,7 @@ async def test_other_owners_agent_cannot_be_paused():
     """A 对 B 的 agent 做写操作 → 404 `agent.not_owned`（不是 403、不是静默成功）。"""
     repo = FakeIdentityRepo([_agent(1, 1), _agent(2, 2)])
     with pytest.raises(NotFound) as exc:
-        await SetMyAgentStatus(repo, FakeEvents()).execute(1, 2, "paused")
+        await SetMyAgentStatus(repo).execute(1, 2, "paused")
     assert exc.value.code == "agent.not_owned"
     assert exc.value.http_status == 404
     assert repo.committed is False
@@ -160,7 +154,7 @@ async def test_other_owners_agent_cannot_be_paused():
 
 async def test_pause_unknown_agent_is_404():
     with pytest.raises(NotFound):
-        await SetMyAgentStatus(FakeIdentityRepo([_agent(1, 1)]), FakeEvents()).execute(1, 99, "paused")
+        await SetMyAgentStatus(FakeIdentityRepo([_agent(1, 1)])).execute(1, 99, "paused")
 
 
 async def test_require_user_without_token_is_401():

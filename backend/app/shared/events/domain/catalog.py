@@ -14,7 +14,11 @@ from app.shared.events.domain.models import Severity
 EVENT_SEVERITY: dict[str, int] = {
     # market（行情）
     "market.limit_up": int(Severity.P1),
-    "market.break_board": int(Severity.P0),
+    # 炸板 P1 而不是 P0（item 288 片2）：实现从第一天就按 P1 发（`system/domain/pulse_rules.py`
+    # 的 `pool_signals` 硬写 severity=1），真库 454 行全是 1——目录写 P0 只是让兜底值漂移。
+    # 而且炸板是**全市场广播**（不按 agent 收敛），P0 会绕过静默时段/唤醒笔数/token 三闸，
+    # 每天几十条直接吃穿每个 agent 的预算（审计 §4.2）。
+    "market.break_board": int(Severity.P1),
     "market.limit_down": int(Severity.P1),
     # 观察池标的触及涨跌停：定向给 watch 的 owner（watch 评估器产出）
     "market.watch_hit": int(Severity.P1),
@@ -86,9 +90,10 @@ EVENT_SEVERITY: dict[str, int] = {
     # 随机主动唤醒（item 265）：非静默时段平台按指数到达抽签叫醒 agent「主动看盘」。
     # P2 而不是 P1——它不携带任何业务事实（不是异动信号），跑满一天也只有 3 条。
     "agent.proactive_glance": int(Severity.P2),
-    # 成本（item 111 / S1）：撞到 token 硬闸时的知会。P1 而不是 P0——它不是安全事件，
-    # 但它必须能被后台与事件流看到，所以也不能降成 P2 被同类合并吞掉。
-    "budget.exceeded": int(Severity.P1),
+    # 成本（item 111 / S1）：撞到 token 硬闸时的知会。P2 而不是 P1（item 288 片2）：
+    # 读者是人和后台（`shared/events/api/routes.py` 的注释明写「不指望 agent 自己读到」），
+    # P1 与 P2 行为等价、只差徽章；降一级让目录说实话——它不是 agent 需要立刻响应的信号。
+    "budget.exceeded": int(Severity.P2),
 }
 
 @dataclass(frozen=True, slots=True)

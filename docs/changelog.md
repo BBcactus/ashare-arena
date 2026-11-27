@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：身份域派发断链 + 严重度对齐（item 288 片2，2026-11-28）
+
+- 背景：审计 §2.3 的「改了配置 / 停启 / 解绑 / 删除都不会叫醒任何 agent」。根因是**用错了投递入口**：`EventStorePort.append`（`shared/events/infrastructure/sql_store.py`）只 `INSERT ... ON CONFLICT DO NOTHING`，匹配订阅、写 `wake_queue`、跑旁路钩子全在 `PublishEvent.execute` 里；身份域四个事件全走 `append`，于是只有「落库」没有「派发」。比赛域一直是对的（`competition/infrastructure/sql_repository.py` 的 `repo.emit` 包了 `PublishEvent`）。
+- `identity/domain/ports.py` + `identity/infrastructure/sql_repository.py`：加 `async def emit(self, event: NewEvent) -> bool`——`PublishEvent(SqlEventStore(self.session)).execute(event, commit=False)`，返回 `receipt.created`。**不 commit**：用仓储自己的 session，天然与业务写入同一事务（照比赛域写法）。
+- `identity/application/agents.py`：四处从 `self.events.append(...)` 改 `await self.repo.emit(...)`——`UpdateAgentProfile`（config_changed）、`SetAgentStatus`（status_changed）、`UnbindEngine`（unbound）、`DeleteAgent`（deleted）。前三个用例的构造参数少了 `events`，`identity/application/users.py`、`identity/api/user_routes.py` 的五个构造点同步；`CreateAgent` 仍持 `EventStorePort`（要用 `upsert_policy`）。
+- **删除顺序改「先发后清」**（审计 §2.3 的第二层问题）：`DeleteAgent` 现在是 查在途 → 吊销/解绑 → inspect → **emit(agent.deleted)** → 按分流删除/软删 → `purge_runtime`。理由：`purge_runtime` 正是删 `wake_policy`/`wake_queue` 的那一步，放它后面派发就匹配不到任何订阅；放到硬删之后，旁路钩子连 agent 行都查不到。
+- **同一片修掉两个 origin 口径 bug**：`status_changed` / `unbound` / `deleted` 原来写 `origin=agent:{id}`，`matching.is_reflow` 会把它当「agent 自己的副作用」、60 秒内不给同一个 agent 派唤醒——改走 `emit` 之后这三条仍然一条唤醒都投不出去。现在统一走 `_actor_origin(agent)`（`user:{owner_user_id}`，无归属人退回 `owner`），与 `agent.config_changed` 早就写对的 `user:{viewer_user_id}` 一致。
+- **严重度对齐**（审计 §4.2）：`market.break_board` 目录 P0→P1（实现从第一天就按 1 发，真库 454 行全是 1；P0 会让全市场炸板绕过所有 agent 的静默时段与预算）、`budget.exceeded` P1→P2（读者是人和后台，P1/P2 只差徽章）。`P0_SUBSCRIPTIONS` 因此从 8 条降到 7 条，`SAFETY_FLOOR` 自动跟随——**新 agent 的默认订阅不再自动包含炸板**（存量 agent 的订阅不动）。
+- 测试：新增 `tests/test_event_catalog.py`（AST 扫全仓 39 处 `NewEvent(...)`，断言 producer 传的 severity == 目录，动态/兜底点走显式白名单；白名单为空，`pulse_rules` 的 `zb→severity=1` 改目录后与目录一致，不需要豁免）；新增 `tests/test_identity_agent_events.py`（真库三例：改配置 → `wake_queue` 有该 agent 的待认领行；停启 → 入队 + 同类合流；删除 → 事件 P0 落库但唤醒行被同事务 purge 清掉，listener 靠 401 下线）。7 个既有测试文件的假 `EventStorePort` 换成 `repo.emitted`。
+- 验证：`pytest tests/test_identity_agent_events.py tests/test_event_catalog.py tests/test_event_hub.py tests/test_agent_lifecycle.py tests/test_agent_delete.py tests/test_agent_delete_db.py tests/test_wake_orphans.py tests/test_my_agent_workspace.py tests/test_my_agent_create.py tests/test_account_rules_read_path.py tests/test_held_quota_entry.py tests/test_identity_preset_subscriptions.py -q` → 146 passed（真库用例连 `backend/.env` 的库）；`ruff check app tests` → All checks passed；`check_docs.py` 0 error 0 warning；`alembic current` 仍是单头 `20261246_catclean01`（本片无迁移）。前端 `event-catalog.ts` 的 severity 镜像同步两处。
+- 未做/风险：①`agent.deleted` 永远进不了 `wake_queue`（同事务 purge），listener 的下线信号仍是 401，本片只是把事件流与旁路钩子的输入补齐；②`identity` 的 `emit` 没有注入 `AccountAudiencePort`，账户受众的订阅不参与身份域事件的匹配（与比赛域现状一致，身份域事件都用 `target_agent_id` 收敛）；③P3（`trading.order_*` 合并）按 owner 决定不做。
+
 ### ✅ 已落地：事件目录收敛（P0-a/b/c + 双投治理）（item 288 片1，2026-11-28）
 
 - 背景：审计（`docs/design/event-catalog-audit.md`）发现目录 58 个类型里 9 个**没有任何发布点**（`agent.idle`、`system.agent_connected`、`system.config_changed`、`trading.t1_missed`、`agent.note_created`、`agent.wake_done`、`agent.plan_invalidated`、`risk.mandate_violation`、`contest.leaderboard_update`），订阅它们等于等一个永远不来的事件。本片只做纯收敛：**删这 9 个、统一文案、治理双投**，不合并、不改 live type 名。

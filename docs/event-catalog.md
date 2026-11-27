@@ -38,7 +38,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
 |---|---|---|---|---|---|---|
 | `market.limit_up` | 涨停 | P1 | 涨停池新增 | `{code, first_limit_time, limit_days, seal_amount}` | 打板/接力打法 | `limit_up:{code}:{day}` |
-| `market.break_board` | 炸板 | P0 | 封板后炸开 | `{code, break_time, open_times, seal_amount}` | 持有该股/关注的 agent | `break_board:{code}:{day}:{open_times}` |
+| `market.break_board` | 炸板 | P1 | 封板后炸开 | `{code, break_time, open_times, seal_amount}` | 持有该股/关注的 agent | `break_board:{code}:{day}:{open_times}` |
 | `market.limit_down` | 跌停 | P1 | 跌停池新增 | `{code, limit_down_time}` | 持有该股的 agent | `limit_down:{code}:{day}` |
 | `market.watch_hit` | 观察池命中 | P1 | 观察池 / 自选的个股、指数、全市场涨跌家数命中自定义阈值（个股空条件时判客观涨跌停） | `{watch_item_id, agent_id, target_agent_id, subject_kind, code, name, trigger, price, change_pct, metrics, conditions, as_of, triggered_at}` | 该 watch 的 owner（定向） | `watch_hit:{agent}:{watch_item}:{code}:{day}:{trigger}` |
 | `market.sector_surge` | 板块异动 | P1 | 板块水位异动 | `{board_code, kind, rank_pct, share_delta}` | 板块轮动打法 | `sector_surge:{board}:{day}` |
@@ -66,7 +66,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `trading.order_expired` | 收盘废单 | P2 | 收盘废单（日终 15:05 作业把当日未成交委托置 `expired`） | `{order_id, code, filled_qty, remain_qty, reason}` | 下单 agent | `order:{id}:expired:{filled_qty}` |
 | `trading.capital_changed` | 资金变化 | P1 | 本金池分配/撤回、账户归档、比赛入金/报名费/奖金/退款（`trading` 的 capital/binding 用例与 `competition` 的资金流水投出，**与账务同一事务**） | `{agent_id, account_id, account_kind, contest_id?, kind, amount?, total?, available?, as_of, reason, by}` | 该 agent（定向 `target_agent_id`；**默认订阅**，钱变了要立刻醒目） | `capital:{agent_id}:{account_id}:{kind}:{as_of}` |
 
-### agent（agent 自身事件，origin=agent:{id} 或 rule）
+### agent（agent 自身事件，origin=agent:{id}｜user:{id}（owner 操作）｜rule）
 
 | type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
 |---|---|---|---|---|---|---|
@@ -113,7 +113,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 | type | 中文名 | severity | 触发 | payload | 谁收到 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `budget.exceeded` | 成本超限 | P1 | 某 agent（或它的某个房间）当日用量撞上硬闸，`/wakes/claim` 拒掉了后续唤醒 | `{agent_id, level, limit, used, rejected, day}` | 后台与事件流（agent 自己已被拦，读不到也不算数） | `budget.exceeded:{agent_id}:{level}:{day}` |
+| `budget.exceeded` | 成本超限 | P2 | 某 agent（或它的某个房间）当日用量撞上硬闸，`/wakes/claim` 拒掉了后续唤醒 | `{agent_id, level, limit, used, rejected, day}` | 后台与事件流（agent 自己已被拦，读不到也不算数） | `budget.exceeded:{agent_id}:{level}:{day}` |
 
 > `level` 取 `agent_day` / `room_day`。同一 agent 同一 level 每天只投一条——撞上限后每一轮都被拒，
 > 逐轮投等于用预算打击预算。这块是「先知会再拒绝」：`/wakes/claim` 的回执里同时带
@@ -176,7 +176,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 ## 订阅关系速查
 
-- **P0 全订**（共 8 个 severity=0 事件）：`market.break_board`、`risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.deleted`、`system.kill_switch`、`contest.eliminated`、`human.directive`——这些默认推给对应 agent（不受预算裁剪，超预算也投）。清单以 `catalog.py` 的 `EVENT_SEVERITY` 为准，`P0_SUBSCRIPTIONS` 自动生成。
+- **P0 全订**（共 7 个 severity=0 事件）：`risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.deleted`、`system.kill_switch`、`contest.eliminated`、`human.directive`——这些默认推给对应 agent（不受预算裁剪，超预算也投）。清单以 `catalog.py` 的 `EVENT_SEVERITY` 为准，`P0_SUBSCRIPTIONS` 自动生成。
 - **预算裁剪**：P1/P2 事件超每日预算时，只投 P0（见 `agent-cycle-and-arena.md` 注意力预算）。
 - **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent；agent 不能自建 `schedule.tick`、不能改自己 `wake_policy`（见 `security.md`）。
 - **`room.digest` 三层收敛**（item 111 / S4a）：①`SendRoomMessage` 里的 10 分钟窗口（`room-digest:{room_id}:{agent_id}:{window}` 桶化 dedupe_key，查最近 `room.digest` 事件的 `target_agent_id`）——每 agent 每房间每 10 分钟最多 1 条；②`PublishEvent` 的同类型合并（同 agent 已有未认领的 `room.digest` 唤醒就不再加）；③P2 走全部预算关（静默 / 每日唤醒数 / token），payload 带 `room_id` 所以 S1 的房间日 token 闸也生效。**P0 那套「绕预算」不适用于摘要**——免 @ 的代价就是它会排队、会被拦。
