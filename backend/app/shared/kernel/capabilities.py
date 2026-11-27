@@ -12,13 +12,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-#: 通配：拥有它等于拥有全部能力。
+#: 通配：拥有它等于拥有全部能力（`strategy.config` 例外，见下）。
 CAP_ALL = "*"
 CAP_MARKET_READ = "market.read"
 CAP_ACCOUNT_READ = "account.read"
 CAP_TRADING_WRITE = "trading.write"
 CAP_STRATEGY_READ = "strategy.read"
 CAP_STRATEGY_WRITE = "strategy.write"
+#: owner 配置面：给 agent 定规矩的工具（角色 / 打法 / 比赛 / 派活 / 本金池）。
+#: **`*` 不覆盖它**——交易角色的默认能力就是 `*`，若 `*` 连它一起给，这层分层永远不生效。
+CAP_STRATEGY_CONFIG = "strategy.config"
 
 #: 已知能力全集（不允许自造：新增能力要同时改工具映射与文档）。
 CAPABILITIES: tuple[str, ...] = (
@@ -27,12 +30,31 @@ CAPABILITIES: tuple[str, ...] = (
     CAP_TRADING_WRITE,
     CAP_STRATEGY_READ,
     CAP_STRATEGY_WRITE,
+    CAP_STRATEGY_CONFIG,
 )
+
+#: 必须**字面写着**才生效的能力（`*` 不覆盖）。见 `has_explicit_capability`。
+CAPABILITIES_NOT_IMPLIED_BY_ALL: frozenset[str] = frozenset({CAP_STRATEGY_CONFIG})
 
 
 def has_capability(capabilities: Sequence[str], capability: str) -> bool:
-    """`*` 命中一切；否则精确匹配。空集合 = 什么都不许。"""
+    """`*` 命中一切；否则精确匹配。空集合 = 什么都不许。
+
+    注意：判 `strategy.config` **不要**用这个函数（`*` 会命中），用
+    `has_explicit_capability`——两个函数各管一段，混用是「能力静默放行」的经典入口。
+    """
     return CAP_ALL in capabilities or capability in capabilities
+
+
+def has_explicit_capability(capabilities: Sequence[str], capability: str) -> bool:
+    """owner 显式开的能力：`CAPABILITIES_NOT_IMPLIED_BY_ALL` 里的能力只有字面出现才算。
+
+    用途只有一个：`strategy.config`（owner 配置面）默认不挂给普通 agent，
+    即使它的角色能力是 `*`。其余能力仍走 `has_capability` 的 `*` 通吃语义。
+    """
+    if capability in CAPABILITIES_NOT_IMPLIED_BY_ALL:
+        return capability in capabilities
+    return has_capability(capabilities, capability)
 
 
 def can_trade(capabilities: Sequence[str], trading_enabled: bool) -> bool:
@@ -46,12 +68,15 @@ def can_trade(capabilities: Sequence[str], trading_enabled: bool) -> bool:
 
 __all__ = [
     "CAPABILITIES",
+    "CAPABILITIES_NOT_IMPLIED_BY_ALL",
     "CAP_ACCOUNT_READ",
     "CAP_ALL",
     "CAP_MARKET_READ",
+    "CAP_STRATEGY_CONFIG",
     "CAP_STRATEGY_READ",
     "CAP_STRATEGY_WRITE",
     "CAP_TRADING_WRITE",
     "can_trade",
     "has_capability",
+    "has_explicit_capability",
 ]
