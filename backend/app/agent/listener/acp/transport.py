@@ -134,7 +134,7 @@ def system_prompt_params(static_text: str) -> dict[str, Any]:
 
     **只在新建会话时带一次**：会话里已经有的 system 段不在 `session/load` /
     `session/prompt` 里重复发——重复发会改写前缀，把服务端的 prefix cache 打断。
-    system 段换了靠 `static_hash` 换新会话（`acp/session_reuse.py`）。
+    配置变了靠 `rebuild_key` 换新会话（`acp/session_reuse.py`）。
 
     `content` 不能为空——空列表会被 adapter 判 `invalidParams`，所以调用方只在
     static 非空时才带这个字段。
@@ -1241,7 +1241,7 @@ async def run_acp_streaming(
                 status["suppress_updates"] = True
                 # 复用路径**不带 systemPrompt**：会话里上一轮 `session/new` 已经注入过，
                 # 再发一遍会改写前缀，把服务端的 prefix cache 整段打断（item 227 追加）。
-                # system 段变了不会走到这里——daemon 用 static_hash 直接换新会话。
+                # 配置变了不会走到这里——daemon 用 rebuild_key 直接换新会话。
                 load_params: dict[str, Any] = {
                     "sessionId": resume_session_id,
                     "cwd": str(cwd),

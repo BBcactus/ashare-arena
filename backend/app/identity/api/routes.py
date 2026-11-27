@@ -38,6 +38,10 @@ from app.identity.application.skill_package import (
     render_skill_body,
 )
 from app.identity.infrastructure.account_rules import SqlAgentAccountRules
+from app.identity.infrastructure.agent_environment import (
+    contest_rows,
+    environment_snapshot,
+)
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
@@ -47,8 +51,9 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.base_url import public_base
 from app.shared.kernel.capabilities import effective_capabilities
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.prompt_key import competition_signature
 from app.shared.kernel.query import reject_unknown_query_params
-from app.shared.kernel.time import to_beijing_iso
+from app.shared.kernel.time import now_cn, to_beijing_iso
 from app.strategy.domain.role_profile import (
     default_lite_profile,
     default_prompt_profile,
@@ -422,6 +427,9 @@ async def me(identity: AgentIdentityDep):
         {
             "agent_id": agent.id,
             "principal_id": identity.principal.id,
+            # owner 的用户 id（`user_account.id`，不是 principal id）；平台公共 agent 为 None。
+            # item 273 S1：listener 的 rebuild_key 哈希它——换绑 owner 必须重建会话（权限边界变了）。
+            "owner_user_id": agent.owner_user_id,
             "name": agent.name,
             "role": agent.role,
             "status": agent.status.value,
@@ -491,6 +499,42 @@ async def me(identity: AgentIdentityDep):
             "skill_outdated": bool(presence["skill_outdated"]),
             "latest_skill_version": presence["latest_skill_version"],
             "dev_mode": not settings.api_auth_required,
+        }
+    )
+
+
+@router.get("/agent/environment")
+async def agent_environment(identity: AgentIdentityDep):
+    """system prompt 的环境快照（listener 组装 system 段时调，item 273 S1）。
+
+    四块事实各归各域：owner / 账户 / 本金池（identity + trading）、比赛（competition）、
+    订阅（events）。这里只读、逐块降级：缺的块给空值 + `gaps` 里一句人话，
+    listener 据此少渲染一段，但不许把「拿不到」写成「没有」。
+    """
+    async with session_scope() as session:
+        snapshot = await environment_snapshot(
+            session,
+            agent_id=identity.agent.id,
+            owner_user_id=identity.agent.owner_user_id,
+        )
+    return api_ok(snapshot)
+
+
+@router.get("/agent/environment/rebuild-key")
+async def agent_environment_rebuild_key(identity: AgentIdentityDep):
+    """会话重建键里「只有服务端知道」的那半：比赛签名（每轮调，轻查询）。
+
+    listener 把它连同 `/agent/me` 交给 `rebuild_fingerprint()`；签名不变就续用上一轮
+    会话（system 段逐字节不变，前缀缓存命中）。**不读规则全文**——那是
+    `/agent/environment` 的事，只在真渲染 system 段时才值得拉。
+    """
+    async with session_scope() as session:
+        rows = await contest_rows(session, agent_id=identity.agent.id)
+    return api_ok(
+        {
+            "competition_signature": competition_signature(rows),
+            "contest_count": len(rows),
+            "as_of": to_beijing_iso(now_cn()),
         }
     )
 

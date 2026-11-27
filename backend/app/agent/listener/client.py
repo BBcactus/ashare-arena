@@ -481,6 +481,43 @@ class ArenaClient:
             response.raise_for_status()
             return self._unwrap(response.json())
 
+    async def environment(self) -> dict[str, Any]:
+        """`GET /agent/environment`：owner / 账户 / 本金池 / 比赛 / 订阅快照。
+
+        只在**渲染 system 段**时有意义（owner、competition、subscriptions 三段）。
+        读失败返回空 dict：那三段不渲染，其余段照旧——老服务端没有这个端点，
+        升级 listener 不能因此唤起失败。
+        """
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    self._url("/agent/environment"), headers=self._headers
+                )
+                response.raise_for_status()
+                data = self._unwrap(response.json())
+            return data if isinstance(data, dict) else {}
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            logger.warning("读环境快照失败（环境段不渲染）：%s", exc)
+            return {}
+
+    async def rebuild_key(self) -> dict[str, Any]:
+        """`GET /agent/environment/rebuild-key`：每轮拉一次比赛签名（轻查询）。
+
+        失败返回空 dict（签名按「没有参赛」算）：本轮可能多想一次「配置变了」，
+        代价只是重建一次会话，比拿旧 system 段跑要好。
+        """
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    self._url("/agent/environment/rebuild-key"), headers=self._headers
+                )
+                response.raise_for_status()
+                data = self._unwrap(response.json())
+            return data if isinstance(data, dict) else {}
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            logger.warning("读重建键失败（本轮按无参赛算）：%s", exc)
+            return {}
+
     async def stream_wakes(self, *, agent_id: int) -> AsyncIterator[dict[str, Any]]:
         """SSE 长连接：服务端推一条唤醒就 yield 一次；断线由调用方退避重连。"""
         timeout = httpx.Timeout(self.timeout, read=SSE_READ_TIMEOUT_SECONDS)

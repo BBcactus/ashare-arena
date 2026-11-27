@@ -27,6 +27,7 @@ from app.agent.listener.acp.transport import (
     system_prompt_params,
 )
 from app.agent.listener.prompt import (
+    PROMPT_SECTION_KEYS,
     STATIC_PROMPT_MAX_CHARS,
     STATIC_SECTION_KEYS,
     SYSTEM_CHANNEL_ACP_NEW,
@@ -85,7 +86,9 @@ def test_static_and_dynamic_partition_cover_all_sections() -> None:
 
     static_keys = {s.key for s in split.sections if s.key in STATIC_SECTION_KEYS}
     dynamic_keys = {s.key for s in split.sections if s.key not in STATIC_SECTION_KEYS}
-    assert static_keys == {"who", "tools", "closing"}
+    # item 273 S1：system 段 = 11 段骨架（含 role / playbook），动态段只剩 situation /
+    # owner_notes；owner / competition 是条件段，没有环境快照时不出现。
+    assert set(PROMPT_SECTION_KEYS) - static_keys <= {"owner", "competition"}
     assert static_keys.isdisjoint(dynamic_keys)
     assert dynamic_keys  # 「现在什么情况」这些必须留在用户消息里
     # static 段里出现的每一个字都在 static_text 里（没被 dynamic 截走）
@@ -657,7 +660,7 @@ async def test_acp_session_load_never_resends_system_prompt(
     """复用路径（`session/load`）**一个字节的 systemPrompt 都不发**，通道记 `reused`。
 
     会话里上一轮 `session/new` 已经注入过；再发一遍会改写前缀，把服务端的 prefix
-    cache 整段打断（owner 追加要求）。system 段换了由 daemon 的 static_hash 换会话。
+    cache 整段打断（owner 追加要求）。system 段换了由 daemon 的 rebuild_key 换会话。
     """
     script = tmp_path / "fake_acp_load.py"
     script.write_text(

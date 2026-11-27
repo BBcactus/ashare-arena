@@ -1,13 +1,20 @@
-"""item 227 追加：system 段只在会话新建时注入一次，static 指纹变了就换会话。
+"""item 273 S1：会话重建判据从「static 文本哈希」换成 `rebuild_key`（配置指纹）。
 
-owner 的要求（原话）：「每次新会话或切换会话时，system_prompt 只要添加一次就够了，
-不然没法命中前缀缓存，systemprompt 不要轻易随便改动，要改和添加就切换会话」。
+owner 的要求没变（item 227 原话）：「每次新会话或切换会话时，system_prompt 只要添加
+一次就够了，不然没法命中前缀缓存」。变的是**什么时候算「配置变了」**：
 
-三条门禁：
+- 改前：静态文本哈希（role/playbook 文案里改一个字就换会话，白丢缓存）；
+- 改后：`prompt.rebuild_fingerprint(me, competition_signature)`——只有权限边界
+  （role_kind / trading_enabled / capabilities / mandate / 本机+出网闸 / owner /
+  参赛关系 / 段配置）变了才换会话；文案微调与订阅、盯盘数走 `agent.config_changed`
+  通知（S2a），不重建。
+
+这份文件守四条门禁：
 
 1. 第二次唤醒走复用且 **ACP 请求里没有** `systemPrompt`（复用轮 `system_channel=reused`）；
-2. static 文本变一个字符 → 下一次唤醒换新会话并注入，`progress` 里有说明；
-3. CLI 路径两次唤醒传的 system 文本逐字节相同（前缀缓存的前提）。
+2. 重建键变 → 下一次唤醒换新会话并注入，`progress` 里有说明；
+3. 重建键不变但静态文本变了 → **继续复用**（owner 拍板的「通知不重建」）；
+4. 没真注入过 system 段的轮次（inline）不写重建键。
 """
 from __future__ import annotations
 
@@ -19,7 +26,7 @@ import pytest
 from app.agent.listener import daemon as daemon_mod
 from app.agent.listener.acp.session_reuse import (
     SessionRecord,
-    cli_static_key,
+    cli_rebuild_key,
     decode_record,
     encode_record,
     reuse_verdict,
@@ -30,15 +37,31 @@ from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_REUSED,
     EventDelta,
     SystemPromptState,
+    WakeContext,
+    rebuild_fingerprint,
     split_prompt,
-    static_fingerprint,
 )
 from app.agent.listener.runner import RunResult
 from tests.test_listener import FakeTurnClient, _ctx
 
 
-def _static_hash(ctx: Any) -> str:
-    return static_fingerprint(split_prompt(ctx).static)
+def _me(ctx: WakeContext) -> dict[str, Any]:
+    """`/agent/me` 的等价投影：只取 `rebuild_fingerprint` 真正哈希的键。"""
+    return {
+        "role": "交易 Agent",
+        "role_kind": ctx.role_kind,
+        "trading_enabled": ctx.trading_enabled,
+        "capabilities": sorted(ctx.capabilities),
+        "mandate": ctx.mandate,
+        "local_tools_allowed": ctx.local_tools_allowed,
+        "allow_web": ctx.allow_web,
+        "owner_user_id": ctx.owner_user_id,
+        "prompt_profile": ctx.prompt_profile,
+    }
+
+
+def _key(ctx: WakeContext, competition_sig: str = "") -> str:
+    return rebuild_fingerprint(_me(ctx), competition_sig)
 
 
 def _install_fake_acp(
@@ -71,7 +94,6 @@ def _install_fake_acp(
         calls.append(kwargs)
         # 真 transport 由 initialize 能力 + 有没有 resume 决定通道，这里等价复现：
         # 复用轮 = reused（一个字节的 systemPrompt 都不发），新会话 = 注入一次。
-        # 预置通道用完前优先用它，用来复现「adapter 不支持 systemPrompt → inline」。
         channel = scripted_channels.pop(0) if scripted_channels else (
             SYSTEM_CHANNEL_REUSED
             if kwargs["resume_session_id"]
@@ -88,9 +110,7 @@ def _install_fake_acp(
                 else (kwargs["resume_session_id"] or session_id)
             )
             await callback(
-                SystemPromptState(
-                    channel=channel, context_session_id=context_session_id
-                )
+                SystemPromptState(channel=channel, context_session_id=context_session_id)
             )
         await kwargs["on_text"]("本轮没有动作。")
         return RunResult(
@@ -107,8 +127,13 @@ def _install_fake_acp(
 
 
 def _listener(
-    tmp_path: Path, *, transport: str, contexts: list[Any], cli: str = "claude"
+    tmp_path: Path,
+    *,
+    transport: str,
+    rounds: list[tuple[WakeContext, str]],
+    cli: str = "claude",
 ):
+    """`rounds` = 每轮 `(ctx, rebuild_key)`；fake `_context` 直接返回它们。"""
     listener = daemon_mod.Listener(
         daemon_mod.ListenerConfig(
             agent_id=7, cli=cli, workdir=tmp_path, transport=transport
@@ -116,13 +141,31 @@ def _listener(
     )
     client = FakeTurnClient()
     listener.client = client
-    pending = list(contexts)
+    pending = list(rounds)
 
     async def fake_context(item: dict) -> tuple:
-        return (pending.pop(0), EventDelta(window=2, new=2, since_last_wake=True))
+        ctx, key = pending.pop(0)
+        return (ctx, EventDelta(window=2, new=2, since_last_wake=True), key)
 
     listener._context = fake_context  # type: ignore[method-assign]
     return listener, client
+
+
+def _run_item(batch: str) -> dict:
+    return {
+        "session_id": f"wake:{batch}",
+        "run_id": 60,
+        "agent_id": 7,
+        "event_payload": {"batch_id": batch},
+    }
+
+
+def _progress_messages(client: FakeTurnClient) -> list[str]:
+    return [
+        event["payload"]["message"]
+        for _, event in client.batches
+        if event["kind"] == "progress"
+    ]
 
 
 async def test_second_wake_reuses_session_without_system_prompt(
@@ -130,22 +173,20 @@ async def test_second_wake_reuses_session_without_system_prompt(
 ) -> None:
     """第一次新建并注入；第二次复用，通道记 `reused`（transport 不再发 systemPrompt）。"""
     ctx = _ctx(event_payload={"batch_id": "turn-s1"})
-    listener, client = _listener(tmp_path, transport="acp", contexts=[ctx, ctx])
+    key = _key(ctx)
+    listener, client = _listener(
+        tmp_path, transport="acp", rounds=[(ctx, key), (ctx, key)]
+    )
     calls: list[dict] = []
     channels: list[str] = []
     _install_fake_acp(monkeypatch, calls, channels)
 
-    item = {
-        "session_id": "wake:95",
-        "run_id": 51,
-        "agent_id": 7,
-        "event_payload": {"batch_id": "turn-s1"},
-    }
+    item = _run_item("turn-s1")
     first = await listener._run_session(item)
     assert first is not None and first.outcome == "acted"
     record = decode_record(client.session_id)
     assert record is not None and record.session_id == "sess-acp"
-    assert record.static_hash == _static_hash(ctx)  # 指纹落进会话记录
+    assert record.rebuild_key == key  # 重建键落进会话记录
 
     second = await listener._run_session(item)
     assert second is not None and second.outcome == "acted"
@@ -156,32 +197,32 @@ async def test_second_wake_reuses_session_without_system_prompt(
     # 复用轮不再带一份「复用时的 static 段」：transport 侧根本不会发 systemPrompt
     assert "resume_system_prompt" not in calls[1]
     # 审计：第二轮系统通道是 reused，且本轮没有注入字数
-    second_reports = [r for r in client.reported if r["session_id"] == "wake:95"][-2:]
+    second_reports = [r for r in client.reported if r["session_id"] == "wake:turn-s1"][-2:]
     assert {r["system_channel"] for r in second_reports} == {SYSTEM_CHANNEL_REUSED}
     assert {r["system_chars"] for r in second_reports} == {0}
 
 
-async def test_static_change_opens_new_session_and_reports_progress(
+async def test_permission_change_opens_new_session_and_reports_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """static 变一个字符：不 resume、新开会话重新注入，并在本轮进度里说明。"""
-    first_ctx = _ctx(agent_name="阿武", event_payload={"batch_id": "turn-s2"})
-    changed_ctx = _ctx(agent_name="阿虎", event_payload={"batch_id": "turn-s2"})
-    assert _static_hash(first_ctx) != _static_hash(changed_ctx)
+    """权限边界变了（mandate 收紧 → 重建键变）：不 resume、新开并注入，并说明原因。"""
+    first_ctx = _ctx(event_payload={"batch_id": "turn-s2"})
+    changed_ctx = _ctx(
+        event_payload={"batch_id": "turn-s2"},
+        mandate={"max_position_pct": "0.1"},
+    )
+    assert _key(first_ctx) != _key(changed_ctx)
 
     listener, client = _listener(
-        tmp_path, transport="acp", contexts=[first_ctx, changed_ctx]
+        tmp_path,
+        transport="acp",
+        rounds=[(first_ctx, _key(first_ctx)), (changed_ctx, _key(changed_ctx))],
     )
     calls: list[dict] = []
     channels: list[str] = []
     _install_fake_acp(monkeypatch, calls, channels)
 
-    item = {
-        "session_id": "wake:96",
-        "run_id": 52,
-        "agent_id": 7,
-        "event_payload": {"batch_id": "turn-s2"},
-    }
+    item = _run_item("turn-s2")
     await listener._run_session(item)
     old_record = decode_record(client.session_id)
     assert old_record is not None
@@ -191,17 +232,43 @@ async def test_static_change_opens_new_session_and_reports_progress(
     # 不做 resume、直接新开并注入（会话里的 system 提示词是旧的，续上等于两套契约）
     assert calls[1]["resume_session_id"] == ""
     assert channels[-1] == SYSTEM_CHANNEL_ACP_NEW
-    progress = [
-        payload["message"]
-        for _, event in client.batches
-        if event["kind"] == "progress"
-        for payload in [event["payload"]]
-    ]
-    assert any("system 段变更" in message and "已换新会话" in message for message in progress)
+    assert any(
+        "配置需要重建会话" in message and "已换新会话" in message
+        for message in _progress_messages(client)
+    )
     new_record = decode_record(client.session_id)
     assert new_record is not None
-    assert new_record.static_hash == _static_hash(changed_ctx)
-    assert new_record.static_hash != old_record.static_hash
+    assert new_record.rebuild_key == _key(changed_ctx)
+    assert new_record.rebuild_key != old_record.rebuild_key
+
+
+async def test_text_only_change_keeps_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """只改 role/playbook 文案（键不变）→ 继续复用，不重建。
+
+    这是 owner 拍板的取舍：文案漂移的代价是一轮内措辞旧，重建的代价是整段 system
+    前缀缓存全废。前者由 `agent.config_changed` 通知纠正（S2a），后者无法挽回。
+    """
+    # 只改身份措辞（who 段），权限边界一个字没动
+    before = _ctx(event_payload={"batch_id": "turn-s2b"}, agent_name="阿武")
+    after = _ctx(event_payload={"batch_id": "turn-s2b"}, agent_name="阿虎")
+    key = _key(before)
+    assert _key(after) == key  # brief 不参与签名
+    assert split_prompt(before).static != split_prompt(after).static
+
+    listener, client = _listener(tmp_path, transport="acp", rounds=[(before, key), (after, key)])
+    calls: list[dict] = []
+    channels: list[str] = []
+    _install_fake_acp(monkeypatch, calls, channels)
+
+    item = _run_item("turn-s2b")
+    await listener._run_session(item)
+    await listener._run_session(item)
+
+    assert channels == [SYSTEM_CHANNEL_ACP_NEW, SYSTEM_CHANNEL_REUSED]
+    assert calls[1]["resume_session_id"] == "sess-acp"
+    assert not any("已换新会话" in message for message in _progress_messages(client))
 
 
 async def test_cli_system_prompt_text_is_byte_identical_across_wakes(
@@ -209,7 +276,8 @@ async def test_cli_system_prompt_text_is_byte_identical_across_wakes(
 ) -> None:
     """CLI 每轮新进程，但 `--append-system-prompt` 的文本必须逐字节稳定。"""
     ctx = _ctx(event_payload={"batch_id": "turn-s3"})
-    listener, client = _listener(tmp_path, transport="cli", contexts=[ctx, ctx])
+    key = _key(ctx)
+    listener, client = _listener(tmp_path, transport="cli", rounds=[(ctx, key), (ctx, key)])
     commands: list[tuple[str, ...]] = []
 
     async def fake_run(
@@ -240,12 +308,7 @@ async def test_cli_system_prompt_text_is_byte_identical_across_wakes(
 
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
 
-    item = {
-        "session_id": "wake:97",
-        "run_id": 53,
-        "agent_id": 7,
-        "event_payload": {"batch_id": "turn-s3"},
-    }
+    item = _run_item("turn-s3")
     await listener._run_session(item)
     await listener._run_session(item)
 
@@ -254,14 +317,13 @@ async def test_cli_system_prompt_text_is_byte_identical_across_wakes(
     # 逐字节相同：带了时间戳/轮次/随机值就会在这里红
     assert commands[0][-1] == commands[1][-1]
     assert commands[0][-1] == split_prompt(ctx).static
-    # 指纹一致 → 第二次照样 --resume，没有被误判成「system 段变了」
+    # 键一致 → 第二次照样 --resume，没有被误判成「配置变了」
     assert "--resume" in commands[1]
-    assert client.static_hashes[cli_static_key("claude")] == _static_hash(ctx)
+    assert client.rebuild_keys[cli_rebuild_key("claude")] == key
 
 
-def test_reuse_verdict_treats_legacy_record_without_hash_as_changed() -> None:
-    """老记录没有 `sh`：按不一致处理（换一次会话），不能当成一致。"""
-    ctx = _ctx()
+def test_reuse_verdict_treats_legacy_record_as_changed() -> None:
+    """老记录没写键（`sh` 之前那代）→ 按不一致处理，不能当成一致。"""
     record = decode_record(
         encode_record(
             SessionRecord(
@@ -272,39 +334,45 @@ def test_reuse_verdict_treats_legacy_record_without_hash_as_changed() -> None:
             )
         )
     )
-    assert record is not None and record.static_hash == ""
+    assert record is not None and record.rebuild_key == ""
     verdict = reuse_verdict(
-        record, workdir="w", now=2.0, minutes=0, static_hash=_static_hash(ctx)
+        record, workdir="w", now=2.0, minutes=0, rebuild_key="rk-new"
     )
-    assert verdict.startswith("system 段变更")
-    # 不传 static_hash 的调用方（老测试/其它路径）行为不变
+    assert verdict.startswith("配置需要重建会话")
+    # 不传 rebuild_key 的调用方（老测试/其它路径）行为不变
     assert reuse_verdict(record, workdir="w", now=2.0, minutes=0) == ""
 
 
-# -- item 227 追加：没有真注入过的轮次不许写指纹 ---------------------------------
+def test_legacy_static_hash_records_never_match() -> None:
+    """item 273 之前的记录存的是 static 文本哈希（键 `sh`）：读得出来，但必然不一致。
+
+    算法不同 → 首次唤醒重建一次会话。一次性成本，好过让旧会话带着过期契约继续跑。
+    """
+    decoded = decode_record(
+        '{"s":"sess-legacy","d":"w","t":1.0,"r":"end_turn","sh":"deadbeef1234"}'
+    )
+    assert decoded is not None and decoded.rebuild_key == "deadbeef1234"
+    verdict = reuse_verdict(
+        decoded, workdir="w", now=2.0, minutes=0, rebuild_key="rk-current"
+    )
+    assert verdict.startswith("配置需要重建会话")
 
 
-def _run_item(batch: str) -> dict:
-    return {
-        "session_id": f"wake:{batch}",
-        "run_id": 60,
-        "agent_id": 7,
-        "event_payload": {"batch_id": batch},
-    }
+# -- 没有真注入过的轮次不许写重建键 -------------------------------------------
 
 
-async def test_inline_round_does_not_record_static_hash(
+async def test_inline_round_does_not_record_rebuild_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """inline 轮（本轮没往 session/new 带 systemPrompt）落库不写指纹。
+    """inline 轮（本轮没往 session/new 带 systemPrompt）落库不写重建键。
 
-    会话记录里的 `sh` 是「这个会话里已经有 system 提示词」的凭据；inline 轮根本
-    没注入过，记了就会让下一轮把「没注入」当成「注入过、可复用」，而复用路径刻意
-    不带 systemPrompt——两轮都拿不到角色契约（agent 4 / codex 的事故）。
+    会话记录里的键是「这个会话里已经有 system 提示词」的凭据；inline 轮根本没注入过，
+    记了就会让下一轮把「没注入」当成「注入过、可复用」，而复用路径刻意不带
+    systemPrompt——两轮都拿不到角色契约（agent 4 / codex 的事故）。
     """
     ctx = _ctx(event_payload={"batch_id": "turn-s4"})
     listener, client = _listener(
-        tmp_path, transport="acp", contexts=[ctx], cli="codex"
+        tmp_path, transport="acp", rounds=[(ctx, _key(ctx))], cli="codex"
     )
     calls: list[dict] = []
     channels: list[str] = []
@@ -316,21 +384,21 @@ async def test_inline_round_does_not_record_static_hash(
 
     record = decode_record(client.session_id)
     assert record is not None and record.session_id == "sess-acp"
-    assert record.static_hash == ""
+    assert record.rebuild_key == ""
 
 
 async def test_inline_round_then_capable_round_opens_new_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """inline 轮没记指纹 → 下一轮能力恢复时必须判「system 段变更」并新开会话。
+    """inline 轮没写键 → 下一轮能力恢复时必须判「配置变了」并新开会话。
 
-    复现线上时序：19:53 inline 轮（旧探测误判 codex 不支持 systemPrompt）落了指纹，
-    20:06 拿相同指纹 session/load 复用，复用不带 systemPrompt → 整轮丢契约。
-    修好后记录里没有指纹，复用闸判变更，重新 session/new 注入一次。
+    复现线上时序：19:53 inline 轮（旧探测误判 codex 不支持 systemPrompt）落了键，
+    20:06 拿相同键 session/load 复用，复用不带 systemPrompt → 整轮丢契约。
     """
     ctx = _ctx(event_payload={"batch_id": "turn-s5"})
+    key = _key(ctx)
     listener, client = _listener(
-        tmp_path, transport="acp", contexts=[ctx, ctx], cli="codex"
+        tmp_path, transport="acp", rounds=[(ctx, key), (ctx, key)], cli="codex"
     )
     calls: list[dict] = []
     channels: list[str] = []
@@ -341,30 +409,28 @@ async def test_inline_round_then_capable_round_opens_new_session(
     item = _run_item("turn-s5")
     await listener._run_session(item)
     first = decode_record(client.session_id)
-    assert first is not None and first.static_hash == ""
+    assert first is not None and first.rebuild_key == ""
 
     await listener._run_session(item)
 
     # 上一轮没注入过 → 不能复用；这一轮按新会话走，真正注入 system 段
     assert calls[1]["resume_session_id"] == ""
     assert channels == [SYSTEM_CHANNEL_INLINE, SYSTEM_CHANNEL_ACP_NEW]
-    progress = [
-        payload["message"]
-        for _, event in client.batches
-        if event["kind"] == "progress"
-        for payload in [event["payload"]]
-    ]
-    assert any("system 段变更" in message and "已换新会话" in message for message in progress)
+    assert any(
+        "配置需要重建会话" in message and "已换新会话" in message
+        for message in _progress_messages(client)
+    )
     fresh = decode_record(client.session_id)
-    assert fresh is not None and fresh.static_hash == _static_hash(ctx)
+    assert fresh is not None and fresh.rebuild_key == key
 
 
-async def test_acp_new_and_reused_rounds_keep_static_hash(
+async def test_acp_new_and_reused_rounds_keep_rebuild_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`acp_session_new` / `reused` 两轮指纹照旧落库（reused 沿用会话里的那次注入）。"""
+    """`acp_session_new` / `reused` 两轮键照旧落库（reused 沿用会话里的那次注入）。"""
     ctx = _ctx(event_payload={"batch_id": "turn-s6"})
-    listener, client = _listener(tmp_path, transport="acp", contexts=[ctx, ctx])
+    key = _key(ctx)
+    listener, client = _listener(tmp_path, transport="acp", rounds=[(ctx, key), (ctx, key)])
     calls: list[dict] = []
     channels: list[str] = []
     _install_fake_acp(monkeypatch, calls, channels)
@@ -373,12 +439,12 @@ async def test_acp_new_and_reused_rounds_keep_static_hash(
     await listener._run_session(item)
     assert channels == [SYSTEM_CHANNEL_ACP_NEW]
     created = decode_record(client.session_id)
-    assert created is not None and created.static_hash == _static_hash(ctx)
+    assert created is not None and created.rebuild_key == key
 
     await listener._run_session(item)
     assert channels == [SYSTEM_CHANNEL_ACP_NEW, SYSTEM_CHANNEL_REUSED]
     reused = decode_record(client.session_id)
-    assert reused is not None and reused.static_hash == _static_hash(ctx)
+    assert reused is not None and reused.rebuild_key == key
 
 
 def _fake_cli_run(commands: list[tuple[str, ...]]):
@@ -411,73 +477,74 @@ def _fake_cli_run(commands: list[tuple[str, ...]]):
     return fake_run
 
 
-async def test_cli_inline_round_does_not_record_static_hash(
+async def test_cli_inline_round_does_not_record_rebuild_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """codex CLI 没有 system 提示词入口：inline 轮不落指纹，下一轮也就不续用。
+    """codex CLI 没有 system 提示词入口：inline 轮不落键，下一轮也就不续用。
 
     续用只发增量 prompt（`build_resume_sections` 不含静态段），inline 客户端复用
-    等于整轮缺角色契约；所以「记录无指纹 → 判变更 → 新会话全量 prompt」是自洽的，
+    等于整轮缺角色契约；所以「记录无键 → 判变更 → 新会话全量 prompt」是自洽的，
     代价是这类客户端放弃跨轮 resume（要续用就得先有 system 通道）。
     """
     ctx = _ctx(event_payload={"batch_id": "turn-s7"})
+    key = _key(ctx)
     listener, client = _listener(
-        tmp_path, transport="cli", contexts=[ctx, ctx], cli="codex"
+        tmp_path, transport="cli", rounds=[(ctx, key), (ctx, key)], cli="codex"
     )
     commands: list[tuple[str, ...]] = []
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", _fake_cli_run(commands))
 
     item = _run_item("turn-s7")
     await listener._run_session(item)
-    assert client.static_hashes[cli_static_key("codex")] == ""
+    assert client.rebuild_keys[cli_rebuild_key("codex")] == ""
 
     await listener._run_session(item)
-    # 上一轮有会话号，但没指纹 → 不续用；否则这轮用户消息里没有静态段
+    # 上一轮有会话号，但没键 → 不续用；否则这轮用户消息里没有静态段
     assert "resume" not in commands[1]
 
 
-async def test_cli_inline_by_mode_does_not_record_static_hash(
+async def test_cli_inline_by_mode_does_not_record_rebuild_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`ARENA_PROMPT_SYSTEM=off` 时 claude 也退回 inline：同样不落指纹。"""
+    """`ARENA_PROMPT_SYSTEM=off` 时 claude 也退回 inline：同样不落键。"""
     monkeypatch.setenv("ARENA_PROMPT_SYSTEM", "off")
     ctx = _ctx(event_payload={"batch_id": "turn-s8"})
-    listener, client = _listener(tmp_path, transport="cli", contexts=[ctx])
+    listener, client = _listener(
+        tmp_path, transport="cli", rounds=[(ctx, _key(ctx))]
+    )
     commands: list[tuple[str, ...]] = []
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", _fake_cli_run(commands))
 
     await listener._run_session(_run_item("turn-s8"))
 
     assert commands[0][-2] != "--append-system-prompt"
-    assert client.static_hashes[cli_static_key("claude")] == ""
+    assert client.rebuild_keys[cli_rebuild_key("claude")] == ""
 
 
-
-# -- item 243 S1a：静态段只由「角色」决定，不随唤醒来源变 ----------------------
+# -- 静态段只由「角色 + 配置」决定，不随唤醒来源变 -----------------------------
 
 
 def test_static_section_ignores_wake_access() -> None:
     """owner 直接对话（full）与平台唤醒（held）拼出的静态段必须逐字节相同。
 
     改前 `_tools` 里混了一句随 `access` 变的 `order_place` 说明：同一 agent 的
-    `static_hash` 每换一次唤醒来源就翻转，续用闸判「system 段变更」→ 放弃复用、
-    `session/new` 重发全量（实测 15 次全量里 10 次是它）。授权差异属于「现在什么
-    情况」，必须落在动态段。
+    重建键每换一次唤醒来源就翻转，续用闸判「配置变了」→ 放弃复用、`session/new`
+    重发全量（实测 15 次全量里 10 次是它）。授权差异属于「现在什么情况」。
     """
     human = _ctx(origin="human:12", access="full")
     platform = _ctx(origin="rule:limit_up", access="held")
 
     assert split_prompt(human).static == split_prompt(platform).static
-    assert _static_hash(human) == _static_hash(platform)
+    assert _key(human) == _key(platform)
     # 反过来：授权差异不能丢——agent 得知道这一轮能干什么
-    assert split_prompt(human).dynamic != split_prompt(platform).dynamic
     held_dynamic = split_prompt(platform).dynamic
     full_dynamic = split_prompt(human).dynamic
+    assert held_dynamic != full_dynamic
     assert "risk.autoexec_disabled" in held_dynamic
     assert "risk.autoexec_disabled" not in full_dynamic
 
 
-# -- item 243 S1b：`run_prompt.context_session_id` 的来源 -----------------------
+# -- `run_prompt.context_session_id` 的来源 ------------------------------------
 
 
 async def test_report_carries_context_session_id(
@@ -485,7 +552,8 @@ async def test_report_carries_context_session_id(
 ) -> None:
     """新开会话与复用会话都上报实际用的 ACP 会话 id（两轮同一个 id）。"""
     ctx = _ctx(event_payload={"batch_id": "turn-c1"})
-    listener, client = _listener(tmp_path, transport="acp", contexts=[ctx, ctx])
+    key = _key(ctx)
+    listener, client = _listener(tmp_path, transport="acp", rounds=[(ctx, key), (ctx, key)])
     calls: list[dict] = []
     channels: list[str] = []
     _install_fake_acp(monkeypatch, calls, channels, session_id="sess-ctx")
@@ -506,7 +574,9 @@ async def test_report_context_session_id_is_null_without_session(
 ) -> None:
     """inline 轮（没用 system 通道、也没有会话号）落 NULL，不编造空串。"""
     ctx = _ctx(event_payload={"batch_id": "turn-c2"})
-    listener, client = _listener(tmp_path, transport="acp", contexts=[ctx], cli="codex")
+    listener, client = _listener(
+        tmp_path, transport="acp", rounds=[(ctx, _key(ctx))], cli="codex"
+    )
     calls: list[dict] = []
     channels: list[str] = []
     _install_fake_acp(

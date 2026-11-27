@@ -36,7 +36,7 @@ from app.agent.listener.acp.session_reuse import (
     REUSABLE_STOP_REASONS,
     SessionRecord,
     build_handoff_summary,
-    cli_static_key,
+    cli_rebuild_key,
     decode_record,
     encode_record,
     handoff_turns,
@@ -66,11 +66,11 @@ from app.agent.listener.prompt import (
     WakeContext,
     build_resume_sections,
     prompt_system_mode,
+    rebuild_fingerprint,
     render,
     section_spans,
     split_prompt,
     split_sections,
-    static_fingerprint,
 )
 from app.agent.listener.runner import (
     CHAT_RUN_TIMEOUT_SECONDS,
@@ -871,12 +871,25 @@ class Listener:
 
     async def _context(
         self, item: dict[str, Any]
-    ) -> tuple[WakeContext, EventDelta | None]:
+    ) -> tuple[WakeContext, EventDelta | None, str]:
+        """本轮唤醒的输入事实 + 会话重建键。
+
+        三路服务端数据分工（item 273 S1）：
+        - `/agent/me`：身份、mandate、角色闸门、打法——每轮都要（权限可能每轮变）；
+        - `/agent/environment`：owner / 账户 / 本金池 / 比赛 / 订阅——system 段的内容源；
+        - `/agent/environment/rebuild-key`：比赛签名（轻查询，每轮）。
+        三者合成 `rebuild_key`，**只有它变才换会话**：静态文本里 role/playbook 文案变了、
+        但权限边界没变时，续用会话沿用旧段（owner 拍板：只通知不重建）。
+        """
         # S4：记忆（desk / 笔记）与事件内容不再进 prompt，agent 用工具按需拉。
         # 事件只留增量计数给 situation 的提示；拉不到时给 None，别说成 0。
         recent = await self.client.recent_events(limit=10)
         event_delta = self._event_delta(recent)
         me = await self.client.me()
+        env = await self.client.environment()
+        rebuild = await self.client.rebuild_key()
+        competition_sig = str(rebuild.get("competition_signature") or "")
+        owner = env.get("owner") or {}
         return WakeContext(
             agent_id=int(item.get("agent_id") or self.config.agent_id),
             agent_name=str(me.get("name") or self.config.agent_name),
@@ -910,7 +923,7 @@ class Listener:
             # 默认账户允许买入的板块（item 275-S4）：老服务端不回 → 空 → prompt 按
             # 「主板」渲染（fail-closed），不会因为缺字段放宽成「全板块」。
             allowed_boards=[str(x) for x in (me.get("allowed_boards") or [])],
-            # 角色档位（item 267-S1）：prompt 段选择 / 半稳段上限 / 打法模板覆盖。
+            # 角色档位（item 267-S1）：prompt 段选择 / 角色·打法两段上限 / 打法模板覆盖。
             # 老服务端不回这个键 → 空 dict，`resolve_prompt_profile` 按七段全开处理，
             # 内容与改造前一致（只是 role/playbook 换了位置）。`lite_profile` 是它的
             # `lite` 子项的平铺副本，S4 的静默轮才读，这里不缓存。
@@ -919,7 +932,30 @@ class Listener:
             # 只做渲染。老服务端 / 开关关闭 / 取数失败 → 没有这个键 → None →
             # prompt 里一个字都不多（与改造前逐字节一致）。
             quote_snapshot=item.get("quote_snapshot"),
-        ), event_delta
+            # ---- 环境快照（item 273 S1）。老服务端没有这两个端点 → 空 dict → owner /
+            # competition 两段整段不出现，其余段照常渲染。
+            owner_user_id=me.get("owner_user_id"),
+            owner_name=str(owner.get("display_name") or ""),
+            owner_is_platform=owner.get("is_platform") is True,
+            accounts=env.get("accounts") or {},
+            capital=env.get("capital") or {},
+            contests=[c for c in (env.get("contests") or []) if isinstance(c, dict)],
+            subscriptions=env.get("subscriptions") or {},
+            # ---- 「当前配置」段（system）：全部来自 `/agent/me`，老服务端缺键 → 空值。
+            role=str(me.get("role") or ""),
+            playbook_name=str((me.get("playbook") or {}).get("name") or ""),
+            additional_playbooks=[
+                str(ref.get("name"))
+                for ref in (me.get("additional_playbooks") or [])
+                if isinstance(ref, dict) and ref.get("name")
+            ],
+            autoexec_enabled=me.get("autoexec_enabled"),
+            auto_level=str(me.get("auto_level") or ""),
+            can_write=me.get("can_write"),
+            # 盯盘条数只有服务端数得出来（`watch_item`）；老服务端不给 → None → 不渲染
+            watch_count=env.get("watch_count"),
+            wake_budget=me.get("budget") or {},
+        ), event_delta, rebuild_fingerprint(me, competition_sig)
 
     async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:
         """把这一轮要处理的未处理用户消息合并成一份 payload（离线队列）。
@@ -1166,7 +1202,7 @@ class Listener:
             resumes_used = 0
         resume_budget = max(0, claim_resumes - resumes_used)
 
-        ctx, event_delta = await self._context(item)
+        ctx, event_delta, rebuild_key = await self._context(item)
         owner_notes = ""
         if self.config.notes_path and self.config.notes_path.exists():
             owner_notes = self.config.notes_path.read_text(encoding="utf-8")
@@ -1177,13 +1213,10 @@ class Listener:
             "ARENA_SESSION": session_id,
             "ARENA_ACCESS": ctx.access,
         }
-        # item 227：static 段指纹先算出来——它不依赖 handoff/轮次，决定「能不能复用上一轮
-        # 会话」。system 提示词只在会话新建时注入一次，指纹变了就换会话，否则旧会话会带着
-        # 过期契约继续跑，前缀缓存也命中不了。
-        static_text = split_prompt(
-            ctx, owner_notes=owner_notes, event_delta=event_delta
-        ).static
-        static_hash = static_fingerprint(static_text)
+        # item 273 S1：`rebuild_key` 来自 `_context`（`/agent/me` + 比赛签名），不依赖
+        # handoff/轮次，决定「能不能复用上一轮会话」。system 段只在会话新建时注入一次，
+        # 键变了就换会话，否则旧会话会带着过期权限边界继续跑。静态文本本身不再参与判据
+        # ——文案微调不换会话，前缀缓存也就不会因为改一句话全废。
         logger.info(
             "唤起 %s：session=%s origin=%s access=%s",
             self.config.cli,
@@ -1335,19 +1368,18 @@ class Listener:
         # item 227：static 段变了就别续用——会话里的 system 提示词是旧的，续上等于让
         # agent 在两套契约之间跳。换新会话（下次落库时把新指纹一起写回去）。
         if resume_id:
-            stored_static = await self.client.cli_session(cli_static_key(cli))
-            if stored_static != static_hash:
+            stored_key = await self.client.cli_session(cli_rebuild_key(cli))
+            if stored_key != rebuild_key:
                 logger.info(
-                    "CLI 会话 system 段变更（%s→%s），本轮新开会话：cli=%s session=%s",
-                    stored_static or "无",
-                    static_hash,
+                    "CLI 会话配置变更（%s→%s），本轮新开会话：cli=%s session=%s",
+                    stored_key or "无",
+                    rebuild_key,
                     cli,
                     resume_id,
                 )
                 if writer is not None:
                     await writer.progress(
-                        f"system 段变更（{stored_static or '无'}→{static_hash}），"
-                        "已换新会话"
+                        f"配置变更（{stored_key or '无'}→{rebuild_key}），已换新会话"
                     )
                 resume_id = ""
         # ACP 的 adapter 会话号只在**内存里**用于续一段（一轮内多段续跑）；落库走
@@ -1391,12 +1423,12 @@ class Listener:
                     now=time.time(),
                     minutes=reuse_minutes(),
                     enabled=enabled,
-                    # static 段变了：旧会话里的 system 提示词已经过期，换新会话重新注入
-                    static_hash=static_hash,
+                    # 配置变了：旧会话里的 system 提示词已经过期，换新会话重新注入
+                    rebuild_key=rebuild_key,
                 )
-                if acp_reuse_reason.startswith("system 段变更"):
+                if acp_reuse_reason.startswith("配置需要重建会话"):
                     logger.info(
-                        "ACP 会话 system 段变更，本轮换新会话：cli=%s session=%s",
+                        "ACP 会话配置变更，本轮换新会话：cli=%s session=%s",
                         cli,
                         record.session_id if record is not None else "-",
                     )
@@ -1559,9 +1591,9 @@ class Listener:
                 prompt=prompt,
                 full_prompt=full_prompt,
                 # 静态段与动态段各备一份：传输层支持 system 通道时后者才是用户消息。
-                # `system_prompt` 用会话决策时算好的那份——它的指纹已经写进会话记录，
-                # 两处必须是同一份文本，否则下一轮会误判「system 段变了」。
-                system_prompt=static_text,
+                # 重建判据是 `rebuild_key`（配置哈希），不是这段文本的哈希——所以直接用
+                # 本轮渲染结果：文案微调不会误触发换会话。
+                system_prompt=full_split.static,
                 prompt_dynamic=resume_split.dynamic,
                 full_dynamic=full_split.dynamic,
                 resume_dynamic=resume_split.dynamic,
@@ -1716,8 +1748,8 @@ class Listener:
             # 记了会让下一轮误判「可续用」；而续用只发增量 prompt（不含静态段），
             # agent 会整轮丢角色契约（item 227 追加）。
             await self.client.set_cli_session(
-                cli_static_key(cli),
-                static_hash if resolved_channel == SYSTEM_CHANNEL_CLI_FLAG else "",
+                cli_rebuild_key(cli),
+                rebuild_key if resolved_channel == SYSTEM_CHANNEL_CLI_FLAG else "",
             )
         if use_acp:
             # ACP 会话号落库（`acp:<cli>` 键），下一轮先试 session/load。只有「正常说完」
@@ -1760,8 +1792,8 @@ class Listener:
                             # 会让下一轮把「没注入过」当成「注入过、可复用」，复用
                             # 路径又刻意不带 systemPrompt——等于两轮都拿不到契约
                             # （item 227 追加）。
-                            static_hash=(
-                                static_hash
+                            rebuild_key=(
+                                rebuild_key
                                 if resolved_channel != SYSTEM_CHANNEL_INLINE
                                 else ""
                             ),

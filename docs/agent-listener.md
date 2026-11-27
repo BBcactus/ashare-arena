@@ -318,7 +318,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 |---|---|
 | `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{agent-<id>}.lock`，与启动目录、apikey 都无关**（跟着 `--workdir` 走会挡不住换目录双跑；跟着 apikey 指纹走会挡不住重装换 key 双跑，见 §13.6 坑 4）。`agent_id` 未知时先解析身份再抢锁 |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
-| `prompt.py` | 分段 prompt（你是谁 / 什么情况 / 有什么工具 / owner 持久指令 / 收尾规则）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4） |
+| `prompt.py` | 分段 prompt（system 11 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / owner 持久指令）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4） |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
 | `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id 3 --api-key-file ~/.arena-runs/agent-3/api-key --workdir ~/.arena-runs/agent-3` |
 
@@ -1465,13 +1465,26 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   `systemPrompt` **只在 `session/new` 注入一次**（`{"mode":"append","content":[…]}`），`session/load` 与
   `session/prompt` 都不带——复用轮再发一遍会让服务端前缀缓存整段失效，通道记 `reused`。带上去被 adapter
   拒收就 pop 重试，仍不行本轮 inline 并在日志写原因——**探测/协议问题永远只降级，不让这一轮失败**。
-- **system 段变了就换会话**：`prompt.static_fingerprint(static)`（sha256 前 12 位）随会话记录落库
+- **system 段变了就换会话**（item 273 S1 起判据换 `rebuild_key`，见下一条；这里保留旧链路说明）：
+  `prompt.static_fingerprint(static)`（sha256 前 12 位）随会话记录落库
   （ACP 存在记录 JSON 的 `sh`，CLI 存在 `sh:<cli>` 键），**但只在本轮真注入过时写**：ACP 要求通道为
   `acp_session_new`（会话新建时带上了 `systemPrompt`），CLI 要求通道为 `cli_flag`（真加了
   `--append-system-prompt`）；`inline` 轮写空串。每轮先比指纹：相等 → 复用不注入；不等 →
   不 resume、新开会话并注入，progress 写「system 段变更（old→new），已换新会话」；老记录没有 `sh`
   按不一致处理。因此 inline 客户端（codex CLI、`ARENA_PROMPT_SYSTEM=off`、静态段超长）不跨轮 resume——
   续用只发增量（不含静态段），复用等于丢契约。前提取舍见 `docs/prompt-management.md` §15.2。
+- **判据：`rebuild_key`，不是静态文本**（item 273 S1）：system 段从 3 段扩到 11 段（`platform` / `who` /
+  `owner` / `competition` / `role` / `playbook` / `capabilities` / `tools` / `subscriptions` / `config` /
+  `closing`），每轮重生一次静态文本，但**要不要换会话**只看
+  `prompt.rebuild_fingerprint(me, competition_signature)`（sha256 前 12 位）：它哈希权限边界（role_kind /
+  trading_enabled / capabilities / mandate / local_tools_allowed / allow_web）、账户归属（`owner_user_id`）、
+  参赛签名（`contest_id + account_id + account_name + prompt_version`）与 `prompt_profile.sections` /
+  `max_chars`，**不哈希** brief / 打法文案 / 订阅 / 盯盘 / 净值名次。于是「改一句角色描述」「多订阅一类事件」
+  只通知不重建（owner 拍板：文案更新不值得扔掉前缀缓存），而「改 mandate」「换 owner」「报名/退赛/升版规则」
+  必须重建。记录 JSON 键 `sh` → `rk`（CLI 裸键前缀 `sh:` → `rk:`），`decode_record` 读
+  `data.get("rk", data.get("sh", ""))`——老记录存的是静态文本哈希，算法不同必然不等，**每个 agent 首次唤醒
+  换一次会话**。`rebuild-key` 由 `GET /api/v1/agent/environment/rebuild-key` 每轮提供（轻查询，
+  `GET /api/v1/agent/environment` 才是组装时才调的完整快照）。
 - **长度守卫**：static ≥ 20000 字一律退回 inline 并打 warning（常量段涨这么大说明有人塞了动态内容）。
 - **审计**：这一轮走哪条通道会随 prompt 快照上报（`run_prompt.system_channel` / `system_chars`，
   通道取值 `inline` / `cli_flag` / `acp_session_new` / `reused`），后台 Prompt 审计 tab 的徽章就来自这两列；
@@ -1480,10 +1493,11 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   的 id，没有会话就是 NULL），以及 `session.load_failed`（`session/load` 失败回退新开会话时置真）。
   传输层把这三件事一起放进 `SystemPromptState` 回调给 daemon——它们本来就是「spawn 前那一刻」的同一份
   事实，多一条上报路径只会多一个能漂移的地方。
-- **静态段不许随授权变**（item 243 S1a）：`who` / `tools` / `closing` 三段只由角色、mandate、工具表、
-  收尾契约决定；`access`（`full` / `held`）是「这一轮能干什么」，属于 `situation`（dynamic）。
-  混进去的后果是 `static_hash` 每次换唤醒来源就翻转 → 判「system 段变更」→ 每 2 轮一次全量重发
-  （线上实测：15 次全量里 10 次是它）。`test_static_section_ignores_wake_access` 钉死这条。
+- **system 段不许随授权变**（item 243 S1a，S1 后仍然成立）：11 段的文字只由角色、mandate、工具表、
+  收尾契约、环境快照决定；`access`（`full` / `held`）是「这一轮能干什么」，属于 `situation`（dynamic）。
+  混进去的后果是每次换唤醒来源就翻新 system 文本 → 前缀缓存失效（线上实测：15 次全量里 10 次是它）。
+  两条钉死：`test_static_section_ignores_wake_access`（文本逐字节相同）、
+  `test_rebuild_key_is_stable_across_event_types_and_access`（`rebuild_key` 相同——复用轮连文本都不重发）。
 - **记忆与事件不自注入**（item 243 S4）：`build_prompt_sections` 不再拼 `## 上次你留了什么`
   （desk + 最近 3 条笔记）与 `## 最近事件` 两段；`situation` 里只写一行增量
   「自上次唤醒新增 N 条事件，用 `event_list` 查」。N 由 `Listener._event_delta()` 用**进程内游标**

@@ -43,10 +43,10 @@ def test_prompt_prints_the_agents_real_mandate() -> None:
     """委托边界打印的是这个 agent 的真实 mandate，不是 DEFAULT_MANDATE 的兜底值。"""
     prompt = build_prompt(_ctx())
 
-    assert "单票上限 0.2" in prompt
-    assert "总仓位上限 0.6" in prompt
-    assert "日亏上限 0.03" in prompt
-    assert "每日最多 8 笔" in prompt
+    assert "单票 ≤ 20%" in prompt
+    assert "总仓 ≤ 60%" in prompt
+    assert "日亏 ≤ 3%" in prompt
+    assert "每日 ≤ 8 笔" in prompt
 
 
 def test_prompt_follows_a_custom_mandate() -> None:
@@ -62,10 +62,10 @@ def test_prompt_follows_a_custom_mandate() -> None:
         )
     )
 
-    assert "单票上限 0.35" in prompt
-    assert "总仓位上限 0.9" in prompt
-    assert "日亏上限 0.05" in prompt
-    assert "每日最多 12 笔" in prompt
+    assert "单票 ≤ 35%" in prompt
+    assert "总仓 ≤ 90%" in prompt
+    assert "日亏 ≤ 5%" in prompt
+    assert "每日 ≤ 12 笔" in prompt
 
 
 # ---------------------------------------------------------------- 角色描述
@@ -117,7 +117,7 @@ def test_prompt_role_description_precedes_mandate() -> None:
     """软指导身份（brief）在 mandate 硬边界之前，两件事不混。"""
     prompt = build_prompt(_role_ctx())
 
-    assert prompt.index("**角色设定**") < prompt.index("你的委托边界")
+    assert prompt.index("**角色设定**") < prompt.index("委托边界")
 
 
 def test_prompt_skips_empty_role_text_but_keeps_account_limits() -> None:

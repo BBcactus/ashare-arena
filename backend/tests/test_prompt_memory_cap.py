@@ -62,8 +62,9 @@ def test_closing_rules_require_increment_only_messages() -> None:
     assert "没有新东西就不发消息" in CLOSING_RULES
     assert "只写增量" in CLOSING_RULES
     assert "不要重抄" in CLOSING_RULES
-    # 静态段同时进全量与续用两种 prompt
-    assert CLOSING_RULES in [section.text for section in build_resume_sections(_ctx())]
+    # item 273 S1：closing 也是 system 段（11 段之一）——全量里有，续用轮不再重发
+    assert CLOSING_RULES in [section.text for section in build_prompt_sections(_ctx())]
+    assert CLOSING_RULES not in [section.text for section in build_resume_sections(_ctx())]
 
 
 def test_prompt_has_no_memory_or_recent_sections() -> None:
@@ -73,16 +74,20 @@ def test_prompt_has_no_memory_or_recent_sections() -> None:
         _ctx(), owner_notes="不追高，单票不超过 15%。", event_delta=_delta(2)
     )
 
-    # item 267-S1：段顺序固定 who → role → playbook → situation → tools → owner_notes
-    # → closing（角色设定与打法模板只在这一轮有内容时出现）。
+    # item 273 S1：system 11 段（platform → … → closing）在前，动态段 situation →
+    # owner_notes 在后（owner / competition 是条件段，这个 ctx 没有环境快照）。
     assert [section.key for section in sections] == [
+        "platform",
         "who",
         "role",
         "playbook",
-        "situation",
+        "capabilities",
         "tools",
-        "owner_notes",
+        "subscriptions",
+        "config",
         "closing",
+        "situation",
+        "owner_notes",
     ]
     assert "## 四、上次你留了什么" not in prompt
     assert "## 最近事件" not in prompt
@@ -162,16 +167,15 @@ def test_under_budget_is_byte_identical_to_untrimmed(
 def test_tools_is_the_only_trimmed_section(monkeypatch: pytest.MonkeyPatch) -> None:
     """超预算只动 tools 的次要说明：先丢说明段，剩下的话还在。
 
-    预算取 1800：`who` / `role` / `playbook` / `situation` / `owner_notes` / `closing`
-    合计约 1.56k（item 278 给 closing 加了 agenda_done / output_write 两条闭环，
-    比原来多约 70 字），tools 还剩得下一句话——1500 会把它压成空串，测不出「先丢说明段、
-    再截尾部」这条规则。
+    预算取 2500：item 273 S1 的 11 段 system 骨架 + situation 合计约 2.3k，item 278 又给
+    closing 加了 agenda_done / output_write 两条闭环（约 +210 字），tools 还剩得下一句话——
+    取 2200 会先撞上骨架本身、把 tools 压成空串，测不出「先丢说明段、再截尾部」这条规则。
     """
-    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "1800")
+    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "2500")
     sections = build_prompt_sections(_ctx(), owner_notes="不追高，单票不超过 15%。")
     by_key = _by_key(sections)
 
-    assert len(render(sections)) <= 1800
+    assert len(render(sections)) <= 2500
     assert by_key["tools"].truncated is True
     assert by_key["tools"].text.strip()  # 还有内容，不是被压成空串
     for key in ("who", "situation", "owner_notes", "closing"):

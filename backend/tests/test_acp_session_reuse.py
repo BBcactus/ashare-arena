@@ -431,7 +431,11 @@ def _daemon(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-1"}), EventDelta(window=2, new=2, since_last_wake=True))
+        return (
+            _ctx(event_payload={"batch_id": "turn-1"}),
+            EventDelta(window=2, new=2, since_last_wake=True),
+            _rebuild_key(),
+        )
 
     monkeypatch.setattr(listener, "_context", fake_context)
     return listener
@@ -475,18 +479,17 @@ def _result(
     return RunResult(**base)
 
 
-def _static_hash() -> str:
-    from app.agent.listener.prompt import split_prompt, static_fingerprint
-
-    return static_fingerprint(split_prompt(_ctx(event_payload={"batch_id": "turn-1"})).static)
+def _rebuild_key() -> str:
+    """会话重建键（item 273 S1）：测试只关心「上一轮存的和本轮一致」。"""
+    return "rk:turn-1"
 
 
 def _seeded_client(tmp_path: Path, **over: Any) -> ReuseClient:
     record = _record(
         workdir=workdir_key(tmp_path / "agent-7"),
         ended_at=over.pop("ended_at", time.time()),
-        # 上一轮存的 system 段指纹要和本轮一致，否则会被判成「system 段变更」换会话
-        static_hash=over.pop("static_hash", _static_hash()),
+        # 上一轮存的重建键要和本轮一致，否则会被判成「配置需要重建会话」
+        rebuild_key=over.pop("rebuild_key", _rebuild_key()),
         **over,
     )
     return ReuseClient({session_key("claude"): encode_record(record)})
@@ -522,8 +525,8 @@ async def test_daemon_reuses_previous_session_with_resume_prompt(
     assert outcome is not None and outcome.outcome == "acted"
     assert len(calls) == 1
     assert calls[0]["resume_session_id"] == "sess-old"
-    assert "## 一、你是谁" in calls[0]["prompt"]
-    assert "## 一、你是谁" not in calls[0]["resume_prompt"]
+    assert "## 你是谁" in calls[0]["prompt"]
+    assert "## 你是谁" not in calls[0]["resume_prompt"]
     assert _done_payload(client)["timing"]["acp_session_reused"] is True
 
     stored = decode_record(client.sessions[session_key("claude")])
@@ -591,7 +594,7 @@ async def test_daemon_dirty_record_falls_back_to_new_session(
 
     assert outcome is not None and outcome.outcome == "acted"
     assert calls[0]["resume_session_id"] == ""
-    assert "## 一、你是谁" in calls[0]["prompt"]
+    assert "## 你是谁" in calls[0]["prompt"]
     # 脏数据在开头就被清掉，不是拿来试 load
     assert client.session_writes[0] == ""
     stored = decode_record(client.sessions[session_key("claude")])

@@ -84,7 +84,9 @@ code_anchor: []
 | **初始配额** | 新建角色时 mandate 的默认值（配置中心 `risk.default.max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`，scope `global`）；**只是默认值不是平台限额**——平台不做实时限额风控，风控口径由每个**资金账户**的 `rules` 决定（`risk-control.md` §四） |
 | **唤醒（wake）** | 平台经 Agent Bridge 激活某 agent 处理一件事；工具 `wake.schedule(at,reason)` / `wake.done(summary,next_at)` |
 | **唤醒槽（wake slot）** | 一次 claim 占用的执行名额：`/agent/{id}/wake/claim?limit=1` 每次只发一个槽，同一 agent 的槽串行执行（租约保证），槽内一次会话跑完才算结束。**槽数才是成本单位**——把多件事装进同一个槽（批量投递）比多发几个槽便宜一个数量级 |
-| **静态指纹（static fingerprint）** | `static_fingerprint(static) = sha256(system 段)[:12]`。listener 每轮先比指纹：相等 → 复用会话不重发，不等 → `session/new` 重发全量（约 18 万 token）。所以 system 段（`who` / `tools` / `closing`）**只能放角色骨架**，凡随 `access`、事件类型、brief、mandate 变的文字都属于半稳/动态层 |
+| **重建指纹（rebuild key）** | `rebuild_fingerprint(me, competition_signature) = sha256(json(权限边界 + 账户归属 + 参赛签名 + profile))[:12]`。listener 每轮先比它：相等 → 复用会话、system 不重发；不等 → `session/new` 重发全量（约 18 万 token）。它**不含** brief / 打法文案 / 订阅 / 盯盘 / 净值名次（那些变了只发通知），含 `role_kind` / `capabilities` / `mandate` / `local_tools_allowed` / `allow_web` / `owner_user_id` / 参赛签名 / `prompt_profile.sections`。会话记录键 `rk`（旧记录是 `sh`） |
+| **静态指纹（static fingerprint）** | `static_fingerprint(static) = sha256(system 段)[:12]`。item 273 S1 之前用它判重建；现在只作调试日志，判据是**重建指纹**。 |
+| **参赛签名（competition signature）** | 每场取 `(contest_id, account_id, account_name, prompt_version)`，按 `(contest_id, account_id)` 排序后哈希；无 active 参赛 = 空串。报名 / 退赛 / 结算 / 换比赛账户 / 规则升版会让它变，赛事改名与净值名次不会。 |
 | **静默轮** | 不产生聊天气泡、不流式、不打断正在进行的轮，但必须 `wake_done` 落库、运行账与「为什么没动作」可查的唤醒。**只是不显示，不是不记账** |
 | **轻唤醒（lite 轮）** | 静默轮的一种执行形态（S3/S4）：0 工具、单次模型调用、无会话（不建也不复用），只接 `agent.proactive_glance`，输出单行 ≤40 字 `SILENT <理由>` / `WAKE <理由>`；模型仍由 listener 起 CLI 走 ACP。计入轻唤醒池（池 B，默认 500 次/天），与完整轮的 96/24/12 档并行 |
 | **订阅（subscribe）** | agent 声明对某类事件的关注（`wake_policy`：on/where/priority + budget） |

@@ -120,8 +120,9 @@ item 275 把这几档从 `role` / `agent` 下沉到 `capital_account`（`docs/de
     依赖 trading 的 ORM 会话边界（backend/CLAUDE.md §1 单向依赖）。
 - **prompt 渲染**（`backend/app/agent/listener/prompt.py`）：`_role_description_lines` 在「允许打法」前
   输出「**允许板块**：主板 / 创业板 / 科创板 / 北交所」（按 `MARKET_LABELS` 取中文名；空 → 主板），
-  打法白名单空 → 「不限」。板块/打法行只落**半稳段 role**；`who` / `tools` / `closing` 静态前缀
-  逐字节不变（板块数字不进 who，否则每次开板块都会触发会话重建）。
+  打法白名单空 → 「不限」。板块/打法行只落 system 的 `role` 段（agent 会话内一次组装）；
+  `who` 段只写身份与权限口径（板块数字不进 `who`），改板块/打法只发 `agent.config_changed`（S2a），
+  不触发会话重建——重建判据是 `rebuild_key`，它不含这些文案。
 - **绑定硬校验**：`UpdateAgentProfile` 改主打法 / 附加打法时，`playbook.key` 必须在默认账户
   `allowed_playbooks` 白名单内（空数组 = 不限）；不在 → 403 `risk.mandate.playbook`，detail 带
   `playbook` / `playbook_id` / `allowed_playbooks`。**无账户绑定 / 未注入端口时跳过**（老 agent 不阻断）；
