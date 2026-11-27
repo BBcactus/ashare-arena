@@ -15,6 +15,7 @@ import {
   ConfirmAgentDialog,
   EditAgentDialog,
 } from "@/components/agents/agent-dialogs";
+import { AgentToolsPanel } from "@/components/agents/agent-tools-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -45,7 +46,7 @@ import { engineLabel } from "@/lib/user-auth";
 /**
  * agent 详情：内容 tab 从 AGENT_TABS 生成，产出提供 owner 的快照管理入口。
  *
- * - 订阅、接入、边界、危险操作收进页头齿轮抽屉（低频动作不占版面）。
+ * - 工具清单单独展示为只读 tab，页头齿轮抽屉保留运行配置、接入与危险操作。
  * - 「动态」= 事件 + 行动 + 日记合流，原子是一轮唤醒；日历是它的月历视图。
  * - tab / view / filter 全部进 URL；旧 `?tab=events|actions|notes|calendar`
  *   会 replace 到新位置，书签不 404（映射见 `lib/agent-tabs.ts`）。
@@ -304,6 +305,10 @@ export function AgentDetailPage() {
             onViewChange={changeView}
             onFilterChange={changeFilter}
           />
+        </TabsContent>
+
+        <TabsContent value="tools">
+          <AgentToolsPanel agentId={id} />
         </TabsContent>
 
         <TabsContent value="memory">
