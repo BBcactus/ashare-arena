@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-27
+updated: 2026-11-28
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,17 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：用户作用域工具清单端点 `GET /my/agents/{id}/tools`（item 286b，2026-11-28）
+
+- 背景：286 的前端「工具」tab 直接复用了 admin 的 `/agents/{id}/tools`，但那是管理员作用域——用户看自己的 agent 却要过管理员鉴权，口径也对不上（admin 响应分 visible/locked/hidden 三组，且带写能力）。本片补一个**只读**的用户作用域读面：属主看自己 agent 的工具可见面。**无新迁移、无新 MCP 工具、不动前端。**
+- **复用而不是重造**：`first_line` / `tool_item` / `split_tools` 原来私有在 `backend/app/agent/api/admin_agent_routes.py`，本片把它们下沉到 `backend/app/agent/domain/tool_capabilities.py`（与已在那里的 `capability_of` / `visible_tool_names` 同居，纯函数零框架依赖）；admin 路由改为 `from app.agent.domain.tool_capabilities import split_tools` + `from ... import tool_item as _tool_item`，本地实现删除、响应形状与既有 16 个 capability 单测一行未改。
+- **端点**（`backend/app/identity/api/user_routes.py`，紧跟 `/my/agents/{agent_id}` 详情）：归属校验走既有的 `GetMyAgent`——非属主与不存在**同一个响应** 404 `agent.not_owned`，不泄露存在性。能力判定 `effective_capabilities(role_capabilities, capabilities_override)` + `has_explicit_capability(..., CAP_STRATEGY_CONFIG)`，`visible` 直接取 `split_tools(...)["visible"]` 的 name 集合——**与 MCP `tools/list` 同一口径**（能力 + `trading_enabled` 与），不另算一套。
+- **响应**：`{agent_id, role, trading_enabled, capabilities, capabilities_source: "agent"|"role", strategy_config_granted, counts:{registered, visible, hidden}, tools:[{name, description(首行), capability, visible}]}`，`tools` 保持注册表顺序平铺（用户端不需要 admin 的三组结构）；`hidden` 是 `locked + hidden` 之和，保证 `registered == visible + hidden`。
+- **`strategy_config_granted` 的取舍**：用 `has_explicit_capability` 而不是 `CAP_STRATEGY_CONFIG in capabilities`——owner 配置面（`strategy.config`）是**显式开关**，角色能力里的 `"*"` 不覆盖它；默认不透出的正是「改自己的打法/配置」这类自授权能力。写入口没有跟着开：改可见性仍是 admin 的 `PATCH /agents/{id}/capabilities`，本端点只 GET。
+- **测试**：新增 `backend/tests/test_my_agent_tools.py` 5 例（函数级 `require_user` 覆写 + 裸 SQL 造/删临时 agent，无库时整体 skip）：`first_line` 纯函数；非属主 404 `agent.not_owned`；不存在的 id 同码（防枚举）；属主平铺清单结构（四字段齐全、`description` 无换行、`visible` 计数与 `counts` 自洽、`strategy.config` 工具默认全不可见、`strategy_config_granted=false`）；override `["market.read","strategy.config"]` 时 granted 为真、`role_update` / `quote_get` 可见而 `order_place` 仍不可见（能力是「与」不是「或」）。
+- **验证**：`pytest tests/test_my_agent_tools.py -q`（显式传主库 `DATABASE_URL`）→ 5 passed；`pytest tests/test_admin_agent_capabilities.py -q` → 16 passed（下沉没破 admin）；`ruff check app tests` → All checks passed。
+- **文档**：`docs/api-reference.md` 新增 `/my/agents/{agent_id}/tools` 契约行。前端接线由 286 的 codex worker 跟进，本片不留前端改动。
 
 ### ✅ 已落地：system 组装 11 段 + `rebuild_key`（item 273 S1，2026-11-27）
 
